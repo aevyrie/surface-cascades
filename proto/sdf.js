@@ -23,6 +23,8 @@
 //                           / ?clipVoxel= ?clipLevels= ?meshVoxel= ?sdfMovers=clip|direct
 //   scene.sdfVoxel          voxel size in metres (takes precedence), or
 //   scene.sdfRes / ?sdfRes= voxels along the longest bounds axis (default 160 analytic, 256 mesh)
+//   scene.sdfBounds        optional {min, size} bake region (default scene.bounds) for walls with openings that
+//                           extend past the bounds: outside the volume solid stays solid, sealing such openings
 //   GPU memory of the runtime field: 4 bytes/voxel. CPU copy for sdf(): 4 bytes/voxel.
 //
 // Mesh scenes: scene.mesh = {
@@ -464,7 +466,9 @@ export async function createSdf(gl, scene) {
   if (mode === 'clipmap') return createClipmapSdf(gl, scene, mesh);
 
   const res = +(param('sdfRes') || scene.sdfRes || (mesh ? 256 : 160));
-  const grid = makeGrid(gl, scene.bounds, param('sdfRes') ? 0 : scene.sdfVoxel, res);
+  // scene.sdfBounds: optional bake region when solid geometry with openings (e.g. a window through a wall) extends
+  // past scene.bounds; outside the volume solid stays solid, which would otherwise seal those openings.
+  const grid = makeGrid(gl, scene.sdfBounds || scene.bounds, param('sdfRes') ? 0 : scene.sdfVoxel, res);
   const N = grid.dims[0] * grid.dims[1] * grid.dims[2];
   const t0 = performance.now();
   let vol, dist, times, stats = {};

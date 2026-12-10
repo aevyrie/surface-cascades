@@ -165,6 +165,10 @@ vec3 sky(vec3 d){
 export default {
   name: 'House (two-story)',
   bounds: { min: [0, 0, 0], size: [10, 6, 6] },
+  // Bake the SDF over the whole shell (0.25 m walls; window cuts reach z = -0.5): outside the baked volume solid
+  // stays solid, so with the interior-only bounds the walls' edge would extend outwards and seal the windows
+  // (no sun or sky reached the inside along exact paths). Same 1/16 m voxel as the default 160 over 10 m.
+  sdfBounds: { min: [-0.5, -0.5, -0.5], size: [11, 7, 7] }, sdfVoxel: 0.0625,
   probes: { s0: 0.125, levels: 5 },
   camera: { target: [2.2, 1.6, 2.2], yaw: 0.6, pitch: 0.15, dist: 3.2, maxDist: 12 },
   // Moving objects with object-space probes (movers.js). The door's local frame is the GLSL's `l` (hinge at

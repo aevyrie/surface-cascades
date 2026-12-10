@@ -20,6 +20,10 @@ function ballPos(time) {
 export default {
   name: 'Window room (sun + sky only)',
   bounds: { min: [-3.0625, -0.0625, -2.5625], size: [6.125, 3.125, 5.125] },
+  // Bake the SDF over the whole shell (walls to |x| 3.3): outside the baked volume solid stays solid, so the walls'
+  // edge would otherwise extend outwards and seal the window. Bounds grown by 12 voxels a side: same voxel and grid
+  // alignment as the default (160 over 6.125 m).
+  sdfBounds: { min: [-3.521875, -0.521875, -3.021875], size: [7.04375, 4.04375, 6.04375] }, sdfVoxel: 6.125 / 160,
   probes: { s0: 0.0625, levels: 5 },
   camera: { target: [0.8, 0.9, -0.6], yaw: -1.13, pitch: 0.28, dist: 3.9, maxDist: 4.2 },
   // Moving objects with object-space probes (movers.js). pose() also drives the GLSL uniforms in bind().
