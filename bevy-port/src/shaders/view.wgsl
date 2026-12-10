@@ -213,7 +213,8 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   if (vu.near_dist.y > .5) {
     hist[2u * npx() + g_di] = vec4f(pn, pack_n(n));          // traced by near_main after this pass (read next frame)
     let e = near_from_quads(p, pn, n);
-    E = select(irr_at(pn, n, vis), e.rgb, e.x >= 0.);          // no matching quad (disocclusion, first frame): probes
+    // no matching quad (disocclusion, first frame): probes. A branch, not select(): select evaluates both sides
+    if (e.x >= 0.) { E = e.rgb; } else { E = irr_at(pn, n, vis); }
   } else {
     E = near_trace(pn, n, clamp(i32(vu.near.y), 1, 16), ign(g_px + fr), ign(g_px.yx + vec2f(17., 59.) + fr), ign(g_px * vec2f(1., -1.) + vec2f(97., 1023.) + 1.7 * fr), &occ);
   }
