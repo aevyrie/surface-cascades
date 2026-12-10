@@ -118,49 +118,61 @@ assets are fetched from `assets/`.
 - **Memory.** wasm32 memory is limited to 4 GB. Bistro-exterior, at 2.8M triangles, fits.
 
 ## Scenes
-test-room, sponza, cornell, furnace, window-room, courtyard, city, tunnel, house, gallery, foliage, gi-cove, gi-reflector, gi-leak,
+test-room, sponza, cornell, furnace, window-room, courtyard, city, tunnel, house, gallery, foliage, gi-showcase,
 bistro-exterior, bistro-interior. Mesh scenes load the glTF from `assets/`, which is gitignored at 3.2 GB:
 `assets/sponza/Sponza.gltf`, `assets/bistro/{interior/BistroInterior_Wine,exterior/BistroExterior}.gltf`, and
 `assets/bistro-src/` (the original downloads). Nothing is downloaded at runtime.
 
-### GI showcase scenes
-Three small analytic rooms in which indirect light is the point (`src/scenes/gi_*.rs`):
-- **gi-cove**: a closed room. Three sphere lights sit on a shelf behind a lip at the top of the back wall, so
+### GI showcase scene (gi-showcase)
+Three analytic rooms in which indirect light is the point (`src/scenes/gi_showcase.rs`). Each has a camera preset:
+`--room cove|reflector|leak` (or an index), `?room=` on the web, the I key to cycle, or "Room" in the web panel.
+There is no overview preset: the rooms are closed cavities in one solid block, so there is nothing to see from
+outside.
+- **cove**: a closed room. Three sphere lights sit on a shelf behind a lip at the top of the back wall, so
   they light only the ceiling. Everything else is lit by the ceiling's bounce. The light colour cycles
   white → red → white → blue (4 s each, 1.5 s blends), and the whole room's tint follows it.
-- **gi-reflector**: a closed white room. A vertical sunbeam comes through a small roof slot. There is no sky, so
-  the beam is the only light, and it lands entirely on a tilted orange card that turns about the vertical
-  (a mover). The card's bounce lobe sweeps round the walls.
-- **gi-leak**: two rooms share a wall. The sun comes through the west room's skylight onto its red floor and
+- **reflector**: a closed white room. A slanted sunbeam comes through a small roof slot and lands entirely on a
+  tilted orange card that turns about the vertical (a mover). The sky is dim, so the card's bounce lobe, sweeping
+  round the walls, is nearly all the room's light.
+- **leak**: two rooms share a wall. The sun comes through the west room's skylight onto its red floor and
   orange walls. The east room, where the camera is, has no direct light. It is fed only through a doorway and a
   slit, so it glows red. A sliding door closes and reopens the doorway (3 s holds, 2 s slides).
 
-Animation controls:
+The rooms are 4 m apart, so they stay light-tight from each other. With thinner walls the coarse cascades leak
+light between rooms: an interval that starts inside a wall is shaded at the nearest surface, which can belong to
+the neighbouring room. The roof top is black for the same reason.
+
+Animation controls (they drive all rooms):
 - `light` (L, "Moving objects / lights"): off holds the rest pose (neutral light, card at 0°, door open).
 - `freeze` / `--freeze-time ms` (Z, "Freeze time"): pauses, or picks a phase.
 - `--gi-speed f` / `?giSpeed=f`: speed multiplier.
-- `--gi-color cycle|white|red|blue` / `?giColor=`: light colour. The default is `cycle` in gi-cove and `white`
-  elsewhere; in gi-leak it tints the sun.
+- `--gi-color default|cycle|white|red|blue` / `?giColor=`: light colour. The default is `cycle` for the cove
+  lights and `white` for the sun.
 
-The last two are read once at startup from the command line or URL. The viewer logs them as unknown runtime
-settings, which is harmless. They are not in the web panel and can't be changed live; that needs a scene-setting
-hook in `viewer::apply_setting` and the panel.
+Screenshots (300 frames): `shots/gi_cove_{white,red,blue}.png` (t = 1, 6, 14 s),
+`shots/gi_reflector_{a,b,c}.png` (t = 1, 4, 7.3 s) and `shots/gi_leak_{open,closed}.png` (t = 1, 6.5 s).
 
-Screenshots: `shots/gi_cove_{white,red,blue}.png`, `shots/gi_reflector_{a,b,c}.png` (card at 0.5, 2.0 and
-3.65 rad), `shots/gi_leak_{open,closed}.png`, and `shots/gi_leak_ref.png` (RC | reference split).
+`./qgate.sh gi-showcase <spp> --room <room> --ref-depth 32` (t = 1 s). These closed, high-albedo rooms need deep
+reference paths; a shallow reference loses several bounces and reads too dark.
 
-`./qgate.sh <scene> <spp> --ref-depth 32` (t = 1 s). These closed, high-albedo rooms need deep reference paths. At the
-default `--ref-depth 6`, the reference loses several bounces and reads too dark.
-
-| scene | relL1 | MRE | note |
+| room | relL1 | MRE | note |
 |---|---|---|---|
-| gi-cove (256 spp) | 0.326 | 0.42 | right level and tint; 0.259 / 0.65 at depth 6 |
-| gi-leak (512 spp) | 0.266 | 0.20 | good; 0.643 at depth 6 |
-| gi-reflector (512 spp) | 0.410 | 0.98 | **RC about 2× too bright** |
+| cove (256 spp, ref reached 127) | 0.351 | 0.62 | right level and tint (standalone: 0.326 / 0.42) |
+| reflector (512 spp, ref reached 206) | 0.300 | 0.64 | better than the standalone 0.410 / 0.98, still brighter than the reference |
+| leak (512 spp, ref reached 247) | 0.516 | 0.41 | dark room, MAE 0.01; worse than the standalone 0.266 / 0.20 |
 
-In gi-reflector, the room's bounce light from the small, brightly lit moving card is about twice the reference
-(MRE ≈ 1). At 256 spp it is relL1 0.43 / MRE 1.40 with mover probes, and 1.10 / 2.07 with `--movers 0`, so the
-card's object-space probes help but don't fix it. This is a renderer issue (bounce from a small, intensely lit mover), not a scene setup issue.
+The reference didn't reach the requested spp in the frame budget (the GPU was shared), so these numbers are noisy.
+
+Cost: the combined scene has about as many probes as the three standalone rooms together (208k at level 0), and
+the cascades update every room's probes each frame. So viewing one room costs about the sum of the three
+standalone scenes, roughly 1.7–3.4× one room alone (GPU 95–140 ms at 1280×800 over 300 frames, measured while
+the GPU was shared). LOD settings recover some of it: in the reflector view, 168 ms becomes 137 ms with
+`--lod-rr 4` and 104 ms with `--lod-r 3 --lod-rr 4`. `ProbeConfig` only carries `lod_r`, so the scene can't set
+`lod_rr` itself.
+
+The SDF voxel must stay at 8.125 / 160 m. At 0.04 or 0.045 m, the leak room's bounce diverges to white within
+about 150 frames. Changing only the voxel in the old standalone gi-leak reproduced this, so it is a renderer
+issue.
 
 ## Differences from proto
 By design:

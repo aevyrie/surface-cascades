@@ -1,24 +1,24 @@
-SDF bake (analytic): 164x86x138 voxels (h = 0.038 m), 4 ms
-probe build 39 ms (snap 30 ms, link 8 ms); probes per level: [72734, 10120, 3322, 465, 84]
-[2m2026-12-10T19:44:52.330231Z[0m [32m INFO[0m [2mbevy_diagnostic::system_information_diagnostics_plugin::internal[0m[2m:[0m SystemInfo { os: "macOS 26.6.2 Tahoe", kernel: "25.6.0", cpu: "Apple M5", core_count: "10", memory: "16.0 GiB" }
-[2m2026-12-10T19:44:52.330482Z[0m [32m INFO[0m [2mbevy_app::terminal_ctrl_c_handler[0m[2m:[0m Skipping installing `Ctrl+C` handler as one was already installed. Please call `TerminalCtrlCHandlerPlugin::gracefully_exit` in your own `Ctrl+C` handler if you want Bevy to gracefully exit on `Ctrl+C`.
-[2m2026-12-10T19:44:52.369903Z[0m [32m INFO[0m [2mbevy_render::renderer[0m[2m:[0m AdapterInfo { name: "Apple M5", vendor: 0, device: 0, device_type: IntegratedGpu, device_pci_bus_id: "", driver: "", driver_info: "", backend: Metal, subgroup_min_size: 4, subgroup_max_size: 64, transient_saves_memory: Some(true), limit_bucket: None }
-[2m2026-12-10T19:44:52.392085Z[0m [32m INFO[0m [2mbevy_winit::system[0m[2m:[0m Creating new window Surface-attached radiance cascades — GI: cove (bounce only, colour cycling) (67v0)
-[2m2026-12-10T19:44:52.449376Z[0m [32m INFO[0m [2mbevy_render::batching::gpu_preprocessing[0m[2m:[0m GPU preprocessing is fully supported on this device.
+SDF bake (analytic): 326x90x287 voxels (h = 0.051 m), 34 ms
+probe build 93 ms (snap 72 ms, link 21 ms); probes per level: [208507, 29058, 12286, 1804, 421]
+[2m2026-12-10T21:23:08.441156Z[0m [32m INFO[0m [2mbevy_diagnostic::system_information_diagnostics_plugin::internal[0m[2m:[0m SystemInfo { os: "macOS 26.6.2 Tahoe", kernel: "25.6.0", cpu: "Apple M5", core_count: "10", memory: "16.0 GiB" }
+[2m2026-12-10T21:23:08.441350Z[0m [32m INFO[0m [2mbevy_app::terminal_ctrl_c_handler[0m[2m:[0m Skipping installing `Ctrl+C` handler as one was already installed. Please call `TerminalCtrlCHandlerPlugin::gracefully_exit` in your own `Ctrl+C` handler if you want Bevy to gracefully exit on `Ctrl+C`.
+[2m2026-12-10T21:23:08.487812Z[0m [32m INFO[0m [2mbevy_render::renderer[0m[2m:[0m AdapterInfo { name: "Apple M5", vendor: 0, device: 0, device_type: IntegratedGpu, device_pci_bus_id: "", driver: "", driver_info: "", backend: Metal, subgroup_min_size: 4, subgroup_max_size: 64, transient_saves_memory: Some(true), limit_bucket: None }
+[2m2026-12-10T21:23:08.564601Z[0m [32m INFO[0m [2mbevy_winit::system[0m[2m:[0m Creating new window Surface-attached radiance cascades — GI showcase (cove / reflector / leak rooms) (67v0)
+[2m2026-12-10T21:23:08.618083Z[0m [32m INFO[0m [2mbevy_render::batching::gpu_preprocessing[0m[2m:[0m GPU preprocessing is fully supported on this device.
 static direct lights: yes (soft shadows look up static ids) (1000 static ids checked)
-[2m2026-12-10T19:44:52.483893Z[0m [32m INFO[0m [2msurface_rc::render[0m[2m:[0m GPU setup (buffers + pipeline compile): 28 ms
-[2m2026-12-10T19:44:52.504098Z[0m [32m INFO[0m [2msurface_rc::viewer[0m[2m:[0m view pipeline (debug 0, primary 0) compiled in 10 ms
-screenshot blank (window not composited); saving the output image offscreen instead
-saved shots/gi_cove_blue.png (offscreen capture, no HUD)
-PERF GI: cove (bounce only, colour cycling) 1280x800 fps 9.2 gpu_total_ms 59.054
-PERF   cascade 4       3.114 ms
-PERF   cascade 3       3.738 ms
-PERF   cascade 2       7.585 ms
-PERF   cascade 1       5.983 ms
-PERF   cascade 0      16.972 ms
-PERF   irradiance      2.228 ms
-PERF   near field     11.672 ms
-PERF   near irradiance    0.231 ms
-PERF   view           19.127 ms
-PERF   near trace      2.605 ms
-[2m2026-12-10T19:45:04.458694Z[0m [33m WARN[0m [2mbevy_winit::state[0m[2m:[0m Skipped event Destroyed for unknown winit Window Id WindowId(30487877888)
+[2m2026-12-10T21:23:10.379944Z[0m [32m INFO[0m [2msurface_rc::render[0m[2m:[0m GPU setup (buffers + pipeline compile): 1757 ms
+[2m2026-12-10T21:23:11.294592Z[0m [32m INFO[0m [2msurface_rc::viewer[0m[2m:[0m view pipeline (debug 0, primary 0) compiled in 434 ms
+[2m2026-12-10T21:23:47.191716Z[0m [32m INFO[0m [2mbevy_render::view::window::screenshot[0m[2m:[0m Screenshot saved to shots/gi_cove_blue.png
+PERF GI showcase (cove / reflector / leak rooms) 1280x800 fps 8.7 gpu_total_ms 94.912
+PERF   cascade 4       8.189 ms
+PERF   cascade 3       8.092 ms
+PERF   cascade 2      15.175 ms
+PERF   cascade 1      10.678 ms
+PERF   cascade 0      20.845 ms
+PERF   irradiance      0.385 ms
+PERF   near field     12.594 ms
+PERF   near irradiance    0.343 ms
+PERF   movers          1.213 ms
+PERF   view           19.961 ms
+PERF   near trace      2.061 ms
+[2m2026-12-10T21:23:47.261538Z[0m [33m WARN[0m [2mbevy_winit::state[0m[2m:[0m Skipped event Destroyed for unknown winit Window Id WindowId(36669407872)

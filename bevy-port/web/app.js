@@ -66,7 +66,7 @@ function sld(min, max, step, key, fmt = v => v) {
 
 function sceneRow(cat, scene) {
   row('Scene', select(cat.scenes.map(([k, n]) => [k, `${n} (${k})`]), scene, v => {
-    params.set('scene', v); params.delete('cam');
+    params.set('scene', v); params.delete('cam'); params.delete('room');
     location.search = params.toString();   // like proto: a scene change reloads the page
   }));
 }
@@ -76,6 +76,7 @@ function buildControls(cat, st) {
   $('controls').innerHTML = '';
   sceneRow(cat, st.scene);
   cur = st.controls; const c = cur;
+  if (st.rooms && st.rooms.length) row('Room', sel(st.rooms.map(r => [r, r]), 'room'));   // scene camera presets (I key)
   row('Interpolation', sel(cat.interp.map(m => [m, m]), 'interp'));
   // Temporal reuse off: every frame from scratch (no cascade blend, no near-field history, near field traced per pixel)
   row('', chk('history'), ' Temporal reuse (off: raw per-frame result)');

@@ -438,6 +438,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "gpuTotal": p.total_ms, "timer": p.samples > 0,
         "ref": {"spp": p.ref_samples, "res": p.ref_res, "paths": p.ref_paths, "err": p.ref_err},
         "fly": c.fly, "speed": c.speed,
+        "rooms": crate::scenes::camera_presets(&cfg.scene_key).iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "interp": INTERP_MODES[c.interp as usize], "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
             "direct": c.direct, "refl": c.refl, "expo": c.expo, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
@@ -447,6 +448,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
             "probes": c.probes, "debug": DEBUG_KEYS[(c.debug as usize).min(DEBUG_KEYS.len() - 1)],
             "view": crate::reference::VIEWS[c.view as usize], "diff": if c.diff_abs { "abs" } else { "rel" },
             "diffScale": c.diff_scale, "split": c.split, "cam": if c.fly { "fly" } else { "orbit" }, "hud": c.hud,
+            "room": crate::scenes::camera_presets(&cfg.scene_key).get(ROOM.load(std::sync::atomic::Ordering::Relaxed)).map_or("", |r| r.0),
         },
     })
 }
@@ -502,11 +504,33 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "hud" => c.hud = b(),
         "camReset" => {
             let fly = c.fly;
-            reset_camera(c, cfg);
+            if !apply_room(c, cfg, ROOM.load(std::sync::atomic::Ordering::Relaxed)) {
+                reset_camera(c, cfg);
+            }
             c.set_fly(fly);
+        }
+        // scene camera preset by name or index (scenes::camera_presets)
+        "room" => {
+            let ps = crate::scenes::camera_presets(&cfg.scene_key);
+            let i = ps.iter().position(|r| r.0 == v).or_else(|| v.parse().ok()).unwrap_or(usize::MAX);
+            return apply_room(c, cfg, i);
         }
         _ => return false,
     }
+    true
+}
+
+/// Current camera preset (scenes::camera_presets) of the running scene.
+static ROOM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Orbit camera at the scene's camera preset `i`; false if the scene has no such preset.
+fn apply_room(c: &mut Controls, cfg: &ViewerConfig, i: usize) -> bool {
+    let Some((_, k)) = crate::scenes::camera_presets(&cfg.scene_key).get(i) else { return false };
+    ROOM.store(i, std::sync::atomic::Ordering::Relaxed);
+    c.fly = false;
+    (c.target, c.yaw, c.pitch, c.dist) = (k.target, k.yaw, k.pitch, k.dist);
+    c.max_dist = k.max_dist.unwrap_or((k.dist * 1.05).max(0.5));
+    c.sync_eye();
     true
 }
 
@@ -534,6 +558,7 @@ fn reset_camera(c: &mut Controls, cfg: &ViewerConfig) {
 fn apply_queued(mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, mut first: Local<bool>) {
     if !*first {
         *first = true;
+        apply_room(&mut c, &cfg, 0); // scenes with camera presets start orbiting the first
         for (k, v) in &cfg.opts.settings {
             if !apply_setting(&mut c, &cfg, k, v) {
                 warn!("unknown setting {k}={v}");
@@ -840,6 +865,10 @@ fn keys(
     if kb.just_pressed(KeyCode::KeyJ) {
         c.lod_rate = match c.lod_rate { r if r < 1.25 => 1.5, r if r < 1.75 => 2.0, r if r < 2.5 => 3.0, _ => 1.0 };
     }
+    if kb.just_pressed(KeyCode::KeyI) {
+        let n = crate::scenes::camera_presets(&cfg.scene_key).len().max(1);
+        apply_room(&mut c, &cfg, (ROOM.load(std::sync::atomic::Ordering::Relaxed) + 1) % n);
+    }
     if kb.just_pressed(KeyCode::KeyP) {
         c.probes = if c.probes + 1 >= cfg.levels as i32 { -1 } else { c.probes + 1 };
     }
@@ -1064,6 +1093,9 @@ fn hud(
         if c.probes < 0 { "none".to_string() } else { format!("c{}", c.probes) },
         c.expo
     );
+    if let Some(r) = crate::scenes::camera_presets(&cfg.scene_key).get(ROOM.load(std::sync::atomic::Ordering::Relaxed)) {
+        s += &format!("[I] room {}\n", r.0);
+    }
     s += "\ncasc  spacing  dirs    probes       rays\n";
     let mut total_rays = 0u64;
     for (i, ci) in cfg.cascades.iter().enumerate() {

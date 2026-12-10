@@ -16,9 +16,7 @@ pub mod foliage;
 pub mod furnace;
 pub mod gallery;
 pub mod gi_common;
-pub mod gi_cove;
-pub mod gi_leak;
-pub mod gi_reflector;
+pub mod gi_showcase;
 pub mod house;
 pub mod sponza;
 pub mod test_room;
@@ -189,14 +187,20 @@ pub fn registry() -> Vec<Scene> {
         foliage::scene(),
         bistro_exterior::scene(),
         bistro_interior::scene(),
-        gi_cove::scene(),
-        gi_reflector::scene(),
-        gi_leak::scene(),
+        gi_showcase::scene(),
     ]
 }
 
 pub fn find(key: &str) -> Option<Scene> {
     registry().into_iter().find(|s| s.key == key)
+}
+
+/// Named camera presets for a scene (viewer: `room=<name|index>` setting, I key, web panel "Room").
+pub fn camera_presets(key: &str) -> &'static [(&'static str, CameraConfig)] {
+    match key {
+        "gi-showcase" => gi_showcase::PRESETS,
+        _ => &[],
+    }
 }
 
 pub const DEFAULT_SCENE: &str = "test-room";
