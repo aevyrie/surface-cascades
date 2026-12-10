@@ -29,18 +29,18 @@ fn movers(time_ms: f64) -> Movers {
 
 fn north(x: f32, y: f32, z: f32) -> f32 {
     let mut d = sd_box(vec3(x, y - 3.15, z + 7.0), vec3(10.0, 3.15, 3.0));
-    d = d.max(-sd_box(vec3(x, y - 1.5, z + 8.1), vec3(9.7, 1.5, 1.6))); // ground room
+    d = d.max(-sd_box(vec3(x, y - 1.45, z + 8.1), vec3(9.7, 1.55, 1.6))); // ground room
     d = d.max(-sd_box(vec3(x, y - 4.65, z + 7.0), vec3(9.7, 1.35, 2.7))); // upper room
-    d = d.max(-sd_box(vec3(x, y - 1.5, z + 4.85), vec3(9.7, 1.5, 1.35))); // arcade
-    d = d.max(-(sd_box(vec3(mod_f(x + 2.5, 5.0) - 2.5, y - 1.1, z + 6.35), vec3(0.6, 1.1, 0.3)).max(x.abs() - 7.5))); // doors
+    d = d.max(-sd_box(vec3(x, y - 1.45, z + 4.85), vec3(9.7, 1.55, 1.35))); // arcade
+    d = d.max(-(sd_box(vec3(mod_f(x + 2.5, 5.0) - 2.5, y - 1.05, z + 6.35), vec3(0.6, 1.15, 0.3)).max(x.abs() - 7.5))); // doors
     d = d.max(-(sd_box(vec3(mod_f(x + 1.0, 2.0) - 1.0, y - 4.6, z + 4.15), vec3(0.5, 0.7, 0.3)).max(x.abs() - 9.0))); // windows
     d
 }
 
 fn west(x: f32, y: f32, z: f32) -> f32 {
     let mut d = sd_box(vec3(x + 7.5, y - 2.0, z - 3.0), vec3(2.5, 2.0, 7.0));
-    d = d.max(-sd_box(vec3(x + 7.5, y - 1.85, z - 3.0), vec3(2.2, 1.85, 6.7)));
-    d = d.max(-(sd_box(vec3(x + 5.15, y - 1.25, mod_f(z + 2.0, 4.0) - 2.0), vec3(0.3, 1.25, 1.0)).max((z - 4.0).abs() - 5.0))); // doorways
+    d = d.max(-sd_box(vec3(x + 7.5, y - 1.8, z - 3.0), vec3(2.2, 1.9, 6.7)));
+    d = d.max(-(sd_box(vec3(x + 5.15, y - 1.2, mod_f(z + 2.0, 4.0) - 2.0), vec3(0.3, 1.3, 1.0)).max((z - 4.0).abs() - 5.0))); // doorways
     d = d.max(-sd_box(vec3(x + 7.5, y - 3.85, z - 6.0), vec3(1.0, 0.3, 1.0))); // skylight
     d
 }
@@ -62,17 +62,17 @@ const WGSL: &str = r#"
 // The sphere lights' geometry/emission read frame.light_pos_r / frame.light_col (= uLightPosR / uLightCol).
 fn cy_north(p: vec3f) -> f32 {
   var d = sd_box(p - vec3f(0., 3.15, -7.), vec3f(10., 3.15, 3.));
-  d = max(d, -sd_box(p - vec3f(0., 1.5, -8.1), vec3f(9.7, 1.5, 1.6)));
+  d = max(d, -sd_box(p - vec3f(0., 1.45, -8.1), vec3f(9.7, 1.55, 1.6)));
   d = max(d, -sd_box(p - vec3f(0., 4.65, -7.), vec3f(9.7, 1.35, 2.7)));
-  d = max(d, -sd_box(p - vec3f(0., 1.5, -4.85), vec3f(9.7, 1.5, 1.35)));
-  d = max(d, -max(sd_box(vec3f(mod_f(p.x + 2.5, 5.) - 2.5, p.y - 1.1, p.z + 6.35), vec3f(.6, 1.1, .3)), abs(p.x) - 7.5));
+  d = max(d, -sd_box(p - vec3f(0., 1.45, -4.85), vec3f(9.7, 1.55, 1.35)));
+  d = max(d, -max(sd_box(vec3f(mod_f(p.x + 2.5, 5.) - 2.5, p.y - 1.05, p.z + 6.35), vec3f(.6, 1.15, .3)), abs(p.x) - 7.5));
   d = max(d, -max(sd_box(vec3f(mod_f(p.x + 1., 2.) - 1., p.y - 4.6, p.z + 4.15), vec3f(.5, .7, .3)), abs(p.x) - 9.));
   return d;
 }
 fn cy_west(p: vec3f) -> f32 {
   var d = sd_box(p - vec3f(-7.5, 2., 3.), vec3f(2.5, 2., 7.));
-  d = max(d, -sd_box(p - vec3f(-7.5, 1.85, 3.), vec3f(2.2, 1.85, 6.7)));
-  d = max(d, -max(sd_box(vec3f(p.x + 5.15, p.y - 1.25, mod_f(p.z + 2., 4.) - 2.), vec3f(.3, 1.25, 1.)), abs(p.z - 4.) - 5.));
+  d = max(d, -sd_box(p - vec3f(-7.5, 1.8, 3.), vec3f(2.2, 1.9, 6.7)));
+  d = max(d, -max(sd_box(vec3f(p.x + 5.15, p.y - 1.2, mod_f(p.z + 2., 4.) - 2.), vec3f(.3, 1.3, 1.)), abs(p.z - 4.) - 5.));
   d = max(d, -sd_box(p - vec3f(-7.5, 3.85, 6.), vec3f(1., .3, 1.)));
   return d;
 }
