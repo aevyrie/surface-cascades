@@ -346,6 +346,8 @@ fn run(args: Args) {
     init.ref_opts = args.ref_opts;
     init.vskip = args.vskip;
     let shot_mode = args.opts.shot.is_some() || args.opts.bench.is_some();
+    // scripted runs (shots, benches, ghost tests, fixed frame counts) open without taking focus from the user
+    let scripted = shot_mode || args.opts.ghost.is_some() || cli_args().iter().any(|a| a == "--frames");
     let view_cfg = viewer::ViewerConfig::new(&scene, init.info.clone(), args.scale, build_ms, args.opts);
 
     let frame = state::SharedFrame::default();
@@ -359,7 +361,7 @@ fn run(args: Args) {
                     title: format!("Surface-attached radiance cascades — {}", scene.name),
                     resolution: (1280, 800).into(),
                     // scripted screenshot runs shouldn't steal keyboard focus
-                    focused: !shot_mode,
+                    focused: !scripted,
                     present_mode: if args.novsync { PresentMode::AutoNoVsync } else { PresentMode::AutoVsync },
                     // web: render into the page's canvas, sized by its container
                     canvas: Some("#bevy".into()),
