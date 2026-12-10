@@ -43,16 +43,19 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
     let vis = .25 / ((NoL * (1. - k) + k) * (NoV * (1. - k) + k));
     let F = F0 + (1. - F0) * pow(1. - VoH, 5.);
     let E = frame.light_col[i].xyz * PI * L4.w * L4.w / (d * d) * NoL;
-    if (trace(p + n * .01, l, 0., d - L4.w - .02) >= 0.) { continue; }
-    acc += D * vis * F * E;
+    var sh = 1.;
+    if (g_vis_ok) { sh = g_vis[i]; } else if (trace(p + n * .01, l, 0., d - L4.w - .02) >= 0.) { continue; }
+    acc += D * vis * F * E * sh;
   }
   if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) {
     let l = normalize(frame.sun_dir.xyz); let NoL = dot(n, l);
-    if (NoL > 0. && trace(p + n * .01, l, 0., frame.t_max) < 0.) {
+    var sh = 1.;
+    if (g_vis_ok) { sh = g_vis[8]; } else if (NoL > 0. && trace(p + n * .01, l, 0., frame.t_max) >= 0.) { sh = 0.; }
+    if (NoL > 0. && sh > 0.) {
       let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
       let dd = NoH * NoH * (a * a - 1.) + 1.; let D = a * a / (PI * dd * dd);
       let vis = .25 / ((NoL * (1. - k) + k) * (NoV * (1. - k) + k));
-      acc += D * vis * (F0 + (1. - F0) * pow(1. - VoH, 5.)) * frame.sun_col.xyz * NoL;
+      acc += D * vis * (F0 + (1. - F0) * pow(1. - VoH, 5.)) * frame.sun_col.xyz * NoL * sh;
     }
   }
   return acc;
@@ -155,7 +158,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
       }
       if (dot(alb, alb) > 0.) {
         var Ed = vec3f(0.);
-        if (k < 0 || (VSKIP & 4u) == 0u) { Ed = direct_light(sp, sn); }
+        if (k < 0 || (VSKIP & 4u) == 0u) { g_vis_rec = k < 0; Ed = direct_light(sp, sn); g_vis_rec = false; }
         if (k < 0) { g_direct = Ed; g_has_direct = true; }
         else {
           if ((VSKIP & 8u) == 0u) { Ed += irr_at(sp, sn, false); }
@@ -185,7 +188,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
       if (k == 0 && dot(ja, ja) == 0.) { break; }
       if (k < 0 && !g_px_dl) { continue; }
       var Ed = vec3f(0.);
-      if (k < 0 || (VSKIP & 4u) == 0u) { Ed = direct_light(select(jp, pn, k < 0), select(jn, n, k < 0)); }
+      if (k < 0 || (VSKIP & 4u) == 0u) { g_vis_rec = k < 0; Ed = direct_light(select(jp, pn, k < 0), select(jn, n, k < 0)); g_vis_rec = false; }
       if (k < 0) { g_direct = Ed; g_has_direct = true; } else { Lh += ja * Ed; }
     }
   }
@@ -291,7 +294,7 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   if (g_has_alb) { mat.alb = g_alb; }
   let pn = p + n * frame.bias;   // primary hits are on the exact surface; the GI/shadow field may be offset by ~½ voxel
   var E = near_indirect(p, pn, n);
-  if (g_has_direct) { E += g_direct; } else { E += direct_light(pn, n); }
+  if (g_has_direct) { E += g_direct; } else { g_vis_rec = true; E += direct_light(pn, n); g_vis_rec = false; }
   *spec_out = vec3f(0.);
   if ((mat.metal < .01 && mat.rough > .95) || (VSKIP & 16u) != 0u) { return mat.em + mat.alb / PI * E; }   // plain Lambert
   let V = -rd; let NoV = max(dot(n, V), 1e-3);

@@ -164,12 +164,18 @@ fn sphere_illum(cos_t: f32, sin_a: f32) -> f32 {
   return max((cos_t * acos(y) - x * st) * s2 + atan(st / x), 0.);
 }
 // Irradiance from the sun + sphere lights, with SDF soft shadows (frame.direct = 0 turns it off for debugging).
+// The view pass records the pixel's own shadow factors (lights 0..7, sun at 8) so direct_spec reuses them instead of
+// tracing a second, hard shadow ray per light (g_vis_rec around the pixel's call; g_vis_ok once recorded).
+var<private> g_vis: array<f32, 9>;
+var<private> g_vis_rec: bool = false;
+var<private> g_vis_ok: bool = false;
 fn direct_light(p: vec3f, n: vec3f) -> vec3f {
   if (frame.direct == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * .01;
+  if (g_vis_rec) { g_vis = array<f32, 9>(); g_vis_ok = true; }
   if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) {
     let l = normalize(frame.sun_dir.xyz); let c = dot(n, l);
-    if (c > 0.) { var sh = 1.; if ((VSKIP & 1u) == 0u) { sh = soft_shadow(ro, l, 30., .02); } E += frame.sun_col.xyz * c * sh; }
+    if (c > 0.) { var sh = 1.; if ((VSKIP & 1u) == 0u) { sh = soft_shadow(ro, l, 30., .02); } E += frame.sun_col.xyz * c * sh; if (g_vis_rec) { g_vis[8] = sh; } }
   }
   for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) {
     let lv = frame.light_pos_r[i].xyz - p; let D = length(lv); let R = frame.light_pos_r[i].w; let l = lv / D;
@@ -179,6 +185,7 @@ fn direct_light(p: vec3f, n: vec3f) -> vec3f {
     var sh = 1.;
     if ((VSKIP & 2u) == 0u) { sh = soft_shadow(ro, l, max(D - R, .01), sin_a / sqrt(1. - sin_a * sin_a)); }
     E += frame.light_col[i].xyz * f * sh;
+    if (g_vis_rec) { g_vis[i] = sh; }
   }
   return E;
 }
