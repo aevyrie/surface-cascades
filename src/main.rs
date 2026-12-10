@@ -6,6 +6,7 @@
 
 mod assets;
 mod bake;
+mod bloom;
 mod clipmap;
 mod fields;
 mod gpu_util;
@@ -140,6 +141,9 @@ fn parse_args() -> Args {
             "--lod" => o.lod = Some(num::<u8>(&mut it, "--lod") != 0),
             "--lod-r" => o.lod_r = Some(num(&mut it, "--lod-r")),
             "--lod-rr" => o.lod_rr = Some(num(&mut it, "--lod-rr")),
+            "--lod-vis" => o.lod_vis = Some(num(&mut it, "--lod-vis")),
+            "--bloom" => o.bloom = Some(num::<u8>(&mut it, "--bloom") != 0),
+            "--bloom-k" => o.bloom_k = Some(num(&mut it, "--bloom-k")),
             "--lod-rate" => o.lod_rate = Some(num(&mut it, "--lod-rate")),
             "--movers" => o.movers = Some(num::<u8>(&mut it, "--movers") != 0),
             "--mover-contact" => o.mover_contact = Some(num(&mut it, "--mover-contact")),

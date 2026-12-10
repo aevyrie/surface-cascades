@@ -349,6 +349,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let res = frame.res;
   if (f32(gid.x) >= res.x || f32(gid.y) >= res.y) { return; }
   let pix = vec2i(gid.xy);
+  // contribution marks from one pixel per 2×2 block per frame, rotating (lod.rs holds marks over several frames)
+  g_mark = select(0u, 1u, frame.lod2.w > 0. && ((gid.x & 1u) | ((gid.y & 1u) << 1u)) == (u32(frame.lod2.w) & 3u));
   let uv = vec2f((f32(gid.x) + .5) / res.x, 1. - (f32(gid.y) + .5) / res.y) * 2. - 1.;
   let rd = normalize(frame.rt.xyz * uv.x * frame.tan_h * res.x / res.y + frame.up.xyz * uv.y * frame.tan_h + frame.fw.xyz);
   let eye = frame.eye.xyz;
@@ -403,6 +405,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 fn near_main(@builtin(global_invocation_id) gid: vec3u) {
   let nq = quads();
   if (gid.x >= nq.x || gid.y >= nq.y) { return; }
+  g_mark = select(0u, 1u, frame.lod2.w > 0.);
   let offs = array<vec2u, 4>(vec2u(0u, 0u), vec2u(1u, 1u), vec2u(1u, 0u), vec2u(0u, 1u));
   let rp = min(gid.xy * 2u + offs[vu.misc.x % 4u], vec2u(frame.res) - 1u);
   let s = hist[2u * npx() + rp.y * u32(frame.res.x) + rp.x];

@@ -26,6 +26,10 @@ cargo run --release -- --help
   - `seam`: the child's own interval as plain; where it escapes, each parent is reached through the short seam
     from the child ray's end to the parent ray's start; the blocked seams of a texel share one shaded hit. Default:
     about fix8's leak protection at about 1.5× plain's cascade cost (fix8: about 5×).
+- **Contribution scheduling** (`lodVis` V, off by default): shaders stamp the probes they read for visible
+  pixels, and the probes read at those probes' hits (one bounce deep); the stamps are read back a few frames later
+  and spread to linker parents. Probes with no recent stamp update V times slower (at most every 32 frames),
+  bounce-only probes V/4 times slower, and a probe that becomes needed again updates on the next frame.
 - **Irradiance** is integrated per probe from cascade 0 (cosine irradiance about the probe normal + L1 SH for
   arbitrary normals). Pixels interpolate nearby probes with normal-similarity and plane weights.
 - **Near field.** A per-pixel trace covers [0, start_1) ("cascade −1") at quarter rate (one pixel per 2×2 quad per
@@ -45,7 +49,8 @@ cargo run --release -- --help
 | `scenes/*.rs` | scenes: CPU SDF + WGSL (`scene_static`, `scene_dynamic`, `material`, `is_direct_light`, `sky`) + per-frame uniforms; `scene_lib.wgsl` shapes and ops |
 | `sdf.rs`, `bake.rs`, `fields.rs`, `clipmap.rs`, `mesh.rs` | SDF providers: baked volume, analytic, hybrid, brick fields, clipmaps; glTF loading and CPU bake |
 | `snapper.rs`, `linker.rs` | probe placement on surfaces; parent links |
-| `solver.rs`, `lod.rs` | cascades (one compute dispatch per level, all levels in shared storage buffers), irradiance, camera-relative LOD |
+| `solver.rs`, `lod.rs` | cascades (one compute dispatch per level, all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
+| `bloom.rs` | bloom on the displayed image |
 | `movers.rs` | object-space probes for moving objects |
 | `viewer.rs`, `render.rs`, `main.rs` | view pass (shading, near trace, reflections), controls, render-graph glue, CLI |
 | `raster.rs` | raster G-buffer for mesh scenes |
@@ -79,6 +84,7 @@ Overrides: `--interp`, `--temporal`, `--history 0|1`, `--near-hist n`, `--probes
 `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--near-res 1|2`, `--primary exact|sdf`,
 `--sdf baked|analytic|hybrid|clipmap` (`--clip-voxel m`, `--clip-levels n`, `--mesh-voxel m`,
 `--sdf-movers clip|direct`), `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
+`--lod-vis v` (contribution scheduling, 0 = off), `--bloom 0|1`, `--bloom-k k`,
 `--movers 0|1`, `--mover-contact x`, `--target x,y,z`, `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
 `--view rc|reference|split|diff`, `--diff rel|abs`, `--diff-scale f`, `--split 0..1`, `--freeze-time ms`,
 `--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-samples n` (256), `--ref-depth n` (1024; paths end by Russian

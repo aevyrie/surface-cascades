@@ -183,7 +183,7 @@ pub fn scene() -> Scene {
         name: "House (two-story)",
         bounds: Bounds { min: vec3(0.0, 0.0, 0.0), size: vec3(10.0, 6.0, 6.0) },
         probes: ProbeConfig { s0: 0.125, levels: 5, ..Default::default() },
-        camera: CameraConfig { target: vec3(2.2, 1.6, 2.2), yaw: 0.6, pitch: 0.15, dist: 3.2, max_dist: Some(12.0), eye: None, bench: &[] },
+        camera: CameraConfig { target: vec3(2.2, 1.6, 3.15), yaw: 0.6, pitch: 0.15, dist: 3.2, max_dist: Some(12.0), eye: None, bench: &[] },
         sdf,
         mesh: None,
         wgsl: WGSL,

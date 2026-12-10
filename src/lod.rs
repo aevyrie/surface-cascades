@@ -4,6 +4,18 @@
 //! active set costs ~ the active probes, and it is recomputed only when the camera moved > s0/4.
 //! Scheduling: level i updates every P = min(32, round(rate^i)) frames in P round-robin groups; far non-parent
 //! probes (outer half of the range) are slowed by `lodRR` = K more; newly active ("fresh") probes always update.
+//! Contribution (`lodVis` = V): shaders stamp every probe they read for a visible pixel ("direct"), and every probe
+//! read at the hits of a direct probe ("bounce": one bounce deep, so the marks don't spread through all connected
+//! space). The stamps come back a few frames later and spread to each probe's linker parents, per class. Probes with
+//! neither stamp in the last HOLD frames update V times slower, bounce-only probes V/4 times slower; a probe that
+//! becomes needed again updates on the next frame. Only direct probes mark their hits.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+
+/// a probe counts as needed if stamped within HOLD frames of the newest stamp read back (covers the 2×2 pixel
+/// rotation; measured in the readback's own frames, so readback latency doesn't matter)
+const HOLD: u32 = 16;
 
 pub struct LodGrid {
     s: f32,
@@ -21,6 +33,12 @@ pub struct LodGrid {
     act_stamp: Vec<i32>,
     par_stamp: Vec<i32>,
     last_act: Vec<i32>,
+    /// latest contribution stamps (LOD frame + 1): direct, bounce; and whether the probe counted as needed last frame
+    seen: Vec<[u32; 2]>,
+    was_need: Vec<bool>,
+    /// probes scheduled as needed / not needed on the last frame (stats)
+    pub n_need: usize,
+    pub n_direct: usize,
 }
 
 pub struct Lod {
@@ -30,11 +48,15 @@ pub struct Lod {
     frame: u32,
     pub last_cam: Option<[f32; 3]>,
     last_r: f32,
+    /// newest stamp in the latest readback (0 = none yet: everything counts as needed)
+    ref_stamp: u32,
 }
 
 /// Per-frame work: per level a segment (offset, count) of (probe << 1 | fresh) entries in `list`, then the level-0
 /// irradiance entries (global index << 1), then near-field entries for levels >= 1 (global index << 1).
 pub struct LodWork {
+    /// the value shaders stamp into the contribution marks this frame
+    pub stamp: u32,
     pub seg: Vec<(u32, u32)>,
     pub irr: (u32, u32),
     pub near: (u32, u32),
@@ -83,10 +105,14 @@ impl Lod {
                     act_stamp: vec![-9; n],
                     par_stamp: vec![-9; n],
                     last_act: vec![-9; n],
+                    seen: vec![[0; 2]; n],
+                    was_need: vec![true; n],
+                    n_need: 0,
+                    n_direct: 0,
                 }
             })
             .collect();
-        Self { grids, bmin, epoch: 0, frame: 0, last_cam: None, last_r: 0.0 }
+        Self { grids, bmin, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0 }
     }
 
     /// Recompute the active sets if the camera moved more than s0/4 (or R changed).
@@ -165,25 +191,71 @@ impl Lod {
         }
     }
 
+    /// Fold read-back contribution stamps (global probe index -> stamp) in, then spread them to linker parents.
+    pub fn apply_marks(&mut self, stamps: &[u32], bases: &[u32]) {
+        self.ref_stamp = self.ref_stamp.max(stamps.iter().copied().max().unwrap_or(0));
+        for (i, g) in self.grids.iter_mut().enumerate() {
+            let b = bases[i] as usize;
+            for (k, s) in g.seen.iter_mut().enumerate() {
+                for c in 0..2 {
+                    s[c] = s[c].max(stamps.get(2 * (b + k) + c).copied().unwrap_or(0));
+                }
+            }
+        }
+        for i in 0..self.grids.len().saturating_sub(1) {
+            let (lo, hi) = self.grids.split_at_mut(i + 1);
+            let (c, p) = (&lo[i], &mut hi[0]);
+            let Some(par) = &c.par else { continue };
+            for (k, &s) in c.seen.iter().enumerate() {
+                if s == [0, 0] {
+                    continue;
+                }
+                for &pk in &par[k * 8..k * 8 + 8] {
+                    if pk >= 0 {
+                        let q = &mut p.seen[pk as usize];
+                        *q = [q[0].max(s[0]), q[1].max(s[1])];
+                    }
+                }
+            }
+        }
+    }
+
     /// This frame's work list. `bases[i]` = global index of level i's first probe; `near_base` = bases[1].
-    pub fn schedule(&mut self, rr: u32, rate: f32, bases: &[u32]) -> LodWork {
+    /// `vis` = slow-down of probes that reach no visible pixel (0 = off).
+    pub fn schedule(&mut self, rr: u32, rate: f32, vis: u32, bases: &[u32]) -> LodWork {
         let frame = self.frame;
         self.frame = self.frame.wrapping_add(1);
+        let stamp = frame + 1;
+        let horizon = self.ref_stamp.saturating_sub(HOLD);
         let mut list = Vec::new();
         let mut seg = Vec::with_capacity(self.grids.len());
         for (i, g) in self.grids.iter_mut().enumerate() {
             let o = list.len() as u32;
             let p = rate.powi(i as i32).round().clamp(1.0, 32.0) as u32;
             let pf = p * if rr > 1 { rr } else { 1 };
+            g.n_need = 0;
+            g.n_direct = 0;
             for t in 0..g.n_act {
                 let (f, k) = (g.flags[t], g.act[t]);
-                if f & 1 == 0 {
-                    let per = if f == 2 { pf } else { p };
+                let sn = g.seen[k as usize];
+                let direct = vis == 0 || self.ref_stamp == 0 || sn[0] > horizon;
+                let need = direct || sn[1] > horizon;
+                let woke = need && !g.was_need[k as usize];
+                g.was_need[k as usize] = need;
+                g.n_need += need as usize;
+                g.n_direct += direct as usize;
+                if f & 1 == 0 && !woke {
+                    let mut per = if f == 2 { pf } else { p };
+                    if !need {
+                        per = (per * vis).min(32.max(per));
+                    } else if !direct {
+                        per = (per * (vis / 4).max(1)).min(16.max(per));   // bounce sources: in between
+                    }
                     if per > 1 && (k + frame) % per != 0 {
                         continue;
                     }
                 }
-                list.push((k << 1) | (f & 1) as u32);
+                list.push((k << 2) | (direct as u32) << 1 | (f & 1) as u32);
             }
             seg.push((o, list.len() as u32 - o));
             for t in 0..g.n_act {
@@ -193,22 +265,93 @@ impl Lod {
         let irr0 = list.len() as u32;
         for t in 0..seg[0].1 {
             let e = list[(seg[0].0 + t) as usize];
-            list.push((e >> 1) << 1);
+            list.push((e >> 2) << 1);
         }
         let irr = (irr0, list.len() as u32 - irr0);
         let near0 = list.len() as u32;
         for i in 1..seg.len() {
             let (o, m) = seg[i];
             for t in 0..m {
-                let k = list[(o + t) as usize] >> 1;
+                let k = list[(o + t) as usize] >> 2;
                 list.push((bases[i] + k) << 1);
             }
         }
         let near = (near0, list.len() as u32 - near0);
-        LodWork { seg, irr, near, list }
+        LodWork { stamp, seg, irr, near, list }
     }
 
     pub fn reset(&mut self) {
         self.last_cam = None;
+    }
+}
+
+/// Ring of staging buffers that read the contribution stamps back without stalling (a copy is skipped while every
+/// slot is in flight).
+pub struct NeedReadback {
+    slots: Vec<(wgpu::Buffer, Arc<AtomicU8>)>,
+    size: u64,
+    /// copy this frame (set by the solver when contribution scheduling is on)
+    pub want: bool,
+}
+
+const FREE: u8 = 0;
+const COPIED: u8 = 1;
+const MAPPING: u8 = 2;
+const MAPPED: u8 = 3;
+
+impl NeedReadback {
+    pub fn new(device: &wgpu::Device, n: u32) -> Self {
+        let size = (n as u64 * 4).max(16);
+        let slots = (0..3)
+            .map(|_| {
+                let b = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("probe need readback"),
+                    size,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                (b, Arc::new(AtomicU8::new(FREE)))
+            })
+            .collect();
+        Self { slots, size, want: false }
+    }
+
+    pub fn copy(&self, enc: &mut wgpu::CommandEncoder, src: &wgpu::Buffer) {
+        if !self.want {
+            return;
+        }
+        if let Some((b, st)) = self.slots.iter().find(|(_, st)| st.load(Ordering::Acquire) == FREE) {
+            enc.copy_buffer_to_buffer(src, 0, b, 0, self.size);
+            st.store(COPIED, Ordering::Release);
+        }
+    }
+
+    pub fn after_submit(&mut self) {
+        for (b, st) in &self.slots {
+            if st.load(Ordering::Acquire) == COPIED {
+                st.store(MAPPING, Ordering::Release);
+                let st = st.clone();
+                b.slice(..).map_async(wgpu::MapMode::Read, move |r| st.store(if r.is_ok() { MAPPED } else { FREE }, Ordering::Release));
+            }
+        }
+    }
+
+    /// The newest mapped stamps, if any (older mapped slots are released).
+    pub fn take(&mut self) -> Option<Vec<u32>> {
+        let mut out = None;
+        for (b, st) in &self.slots {
+            if st.load(Ordering::Acquire) != MAPPED {
+                continue;
+            }
+            if let Ok(v) = b.slice(..).get_mapped_range() {
+                let s: Vec<u32> = bytemuck::cast_slice(&v).to_vec();
+                if out.as_ref().is_none_or(|o: &Vec<u32>| s.iter().max() > o.iter().max()) {
+                    out = Some(s);
+                }
+            }
+            b.unmap();
+            st.store(FREE, Ordering::Release);
+        }
+        out
     }
 }

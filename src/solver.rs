@@ -185,6 +185,8 @@ pub struct LodParams {
     pub rr: u32,
     pub rate: f32,
     pub hit_c0: bool,
+    /// probes reaching no visible pixel update this many times slower (0 = every active probe at full rate)
+    pub vis: u32,
 }
 
 pub struct CascadeGpu {
@@ -224,6 +226,9 @@ pub struct Solver {
     near_bg: wgpu::BindGroup,
     near_u: wgpu::Buffer,
     work: wgpu::Buffer,
+    /// per-probe contribution stamps (group 0 binding 18) and their readback
+    need: wgpu::Buffer,
+    need_rb: crate::lod::NeedReadback,
     lod: crate::lod::Lod,
     /// global index of each level's first probe
     bases: Vec<u32>,
@@ -266,6 +271,7 @@ impl Solver {
                 uniform_entry(15),
                 tex3d_entry(16, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_entry(17, true),
+                storage_entry(18, false),
             ],
         );
         let (sdf_vol, sdf_mat, sdf_params) = baked_textures(device, queue, init.baked.as_ref());
@@ -333,6 +339,8 @@ impl Solver {
         let rad = storage_zeroed(device, "rad all", rad_base as u64 * 16);
         // LOD: per-frame work list, and RN×RN near-field tiles for every probe of level >= 1
         let work = storage_zeroed(device, "lod work", (3 * n_total as u64 + 16) * 4);
+        let need = storage_zeroed(device, "probe need", (2 * n_total as u64 + 4) * 4);
+        let need_rb = crate::lod::NeedReadback::new(device, 2 * n_total);
         let bases: Vec<u32> = (0..nl).map(|i| lu.a[i][2] as u32).collect();
         let near_base = if nl > 1 { bases[1] } else { n_total };
         let near_buf = storage_zeroed(device, "near field", ((n_total - near_base) as u64 * 64 * 16).max(64));
@@ -399,6 +407,7 @@ impl Solver {
                     fields.u.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&fields.pool_view),
                     fields.data.as_entire_binding(),
+                    need.as_entire_binding(),
                 ],
                 &[3, 8, 12],
             )
@@ -431,6 +440,7 @@ impl Solver {
                     fields.u.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&fields.pool_view),
                     fields.data.as_entire_binding(),
+                    need.as_entire_binding(),
                 ],
                 &[3, 8, 12],
             );
@@ -520,6 +530,8 @@ impl Solver {
             near_bg,
             near_u,
             work,
+            need,
+            need_rb,
             lod,
             bases,
             plan: Plan::Full { near_all: 0 },
@@ -568,7 +580,15 @@ impl Solver {
         }
         let r = lp.r.max(0.25);
         self.lod.update_active(lp.cam, r);
-        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), &self.bases);
+        if let Some(st) = self.need_rb.take() {
+            if std::env::var_os("LOD_DEBUG").is_some() {
+                let mx = *st.iter().max().unwrap_or(&0);
+                let rec = |c: usize| st.iter().skip(c).step_by(2).filter(|&&x| x + 16 > mx).count();
+                eprintln!("NEED max {mx} nonzero {} recent direct {} bounce {}", st.iter().filter(|&&x| x > 0).count(), rec(0), rec(1));
+            }
+            self.lod.apply_marks(&st, &self.bases);
+        }
+        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases);
         queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
         for (i, c) in self.cascades.iter_mut().enumerate() {
             c.u.list = [w.seg[i].0, w.seg[i].1, 1, 0];
@@ -580,12 +600,20 @@ impl Solver {
         queue.write_buffer(&self.irr_u_near, 0, bytemuck::bytes_of(&iu));
         queue.write_buffer(&self.near_u, 0, bytemuck::cast_slice(&[w.near.0, w.near.1, near_base, 0]));
         let cam = self.lod.last_cam.unwrap_or(lp.cam);
-        self.lod_u = [[cam[0], cam[1], cam[2], r], [1.0, 0.25, lp.hit_c0 as u32 as f32, 0.0]];
+        // w: the stamp shaders write into `need` this frame (0 = don't mark)
+        let stamp = if lp.vis > 0 { w.stamp as f32 } else { 0.0 };
+        self.lod_u = [[cam[0], cam[1], cam[2], r], [1.0, 0.25, lp.hit_c0 as u32 as f32, stamp]];
+        self.need_rb.want = lp.vis > 0;
         self.lod_stats = (0..nl).map(|i| [self.cascades[i].info.n, self.lod.grids[i].n_act as u32, w.seg[i].1]).collect();
         if std::env::var_os("LOD_DEBUG").is_some() {
-            eprintln!("LOD cam {:?} R {r} stats {:?} irr {:?} near {:?}", cam, self.lod_stats, w.irr, w.near);
+            eprintln!("LOD cam {:?} R {r} stats {:?} need {:?} irr {:?} near {:?}", cam, self.lod_stats, self.lod.grids.iter().map(|g| (g.n_direct, g.n_need)).collect::<Vec<_>>(), w.irr, w.near);
         }
         self.plan = Plan::Lod { seg: w.seg, irr: w.irr, near: w.near };
+    }
+
+    /// Call after the frame's command buffers were submitted (maps the contribution-mark readback).
+    pub fn after_submit(&mut self) {
+        self.need_rb.after_submit();
     }
 
     /// Encode one solver update: cascades top-down, then probe integration (and, with LOD, the near field of the
@@ -596,6 +624,9 @@ impl Solver {
             Plan::Lod { seg, irr, near } => Some((seg, *irr, *near)),
             Plan::Full { .. } => None,
         };
+        if lod.is_some() {
+            self.need_rb.copy(enc, &self.need);   // last frame's marks (view and cascades)
+        }
         for (i, c) in self.cascades.iter().enumerate().rev() {
             let rr = c.info.r * c.info.r;
             let count = match lod {

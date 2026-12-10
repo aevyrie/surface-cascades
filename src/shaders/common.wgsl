@@ -27,6 +27,11 @@ struct Frame {
 struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
+// Probe contribution marks (solver.rs, lod.rs): a pass with g_mark set stamps every probe it reads with this frame's
+// LOD frame number (frame.lod2.w); the CPU reads the stamps back to tell which probes reach the image.
+// Two stamps per probe: [2k] read for a visible pixel (g_mark 1), [2k+1] read at a hit of such a probe (g_mark 2).
+@group(0) @binding(18) var<storage, read_write> g_need: array<u32>;
+var<private> g_mark: u32 = 0u;
 // All levels concatenated (see solver.rs): cell -> global probe index, probe pos/nrm, probe data (5 per probe).
 @group(0) @binding(1) var<storage, read> g_index: array<i32>;
 // g_pn: probe positions [0, N), probe normals [N, 2N) (N = lvl.num.y), then mesh materials (2 vec4 each) — one

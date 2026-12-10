@@ -11,7 +11,7 @@ struct ParentLink { idx: array<vec4i, 2>, w: array<vec4f, 2> }
 @group(1) @binding(0) var<uniform> casc: Casc;
 @group(1) @binding(1) var<storage, read> c_par: array<ParentLink>;
 @group(1) @binding(2) var<storage, read_write> c_rad: array<vec4f>;   // all levels
-// LOD work list (per level a segment of (probe << 1) | fresh); unused when casc.list.z == 0
+// LOD work list (per level a segment of (probe << 2) | needed << 1 | fresh); unused when casc.list.z == 0
 @group(1) @binding(3) var<storage, read> work: array<u32>;
 
 fn upper_texel(pk: i32, puv: vec2u) -> vec3f {
@@ -23,6 +23,8 @@ fn upper_quad(pk: i32, puv: vec2u) -> vec3f {
 }
 
 const CONE_K: f32 = 0.;
+// highest level whose hits mark bounce sources (coarse levels' long rays would mark most of the scene)
+const BOUNCE_MARK_LV: i32 = 0;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let A = lvl.a[casc.lv]; let C = lvl.c[casc.lv];
@@ -34,7 +36,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     if (t >= casc.list.y) { return; }
     let e = work[casc.list.x + t];
     fresh = f32(e & 1u);
-    i = (e >> 1u) * rr + i % rr;
+      g_mark = select(0u, 2u, (e & 2u) != 0u && casc.lv <= BOUNCE_MARK_LV);   // a probe read for visible pixels: mark what its hits read
+    i = (e >> 2u) * rr + i % rr;
   } else if (i >= u32(A.w) * rr) { return; }
   // cone tracing: a direction's texel covers ~4π/r² sr, half-angle ~sqrt(π)/r; CONE_K scales it (solver.rs, CASC_CONE)
   g_cone = CONE_K * 1.7725 / f32(r);

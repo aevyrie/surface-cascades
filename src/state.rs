@@ -16,6 +16,8 @@ pub struct FrameState {
     /// direct sun + sphere lights (debug toggle)
     pub direct: bool,
     pub expo: f32,
+    pub bloom: bool,
+    pub bloom_k: f32,
     /// -1 = no overlay, else cascade level to draw
     pub probes: i32,
     /// 0 normal, 1 irradiance only, 2 normals
@@ -37,6 +39,7 @@ pub struct FrameState {
     pub lod: bool,
     pub lod_r: f32,
     pub lod_rr: u32,
+    pub lod_vis: u32,
     pub lod_rate: f32,
     pub lod_hit_c0: bool,
     /// object-space mover probes (settings movers / moverContact)

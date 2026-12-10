@@ -102,6 +102,8 @@ function buildControls(cat, st) {
   row('LOD hit bounce', sel([['lod', 'finest active level'], ['c0', 'cascade 0 (stale far)']], 'lodHit'));
   row('', chk('freezeCascades'), ' Freeze cascades');
   row('Exposure', ...sld(0.1, 6, 0.05, 'expo', v => v.toFixed(2)));
+  row('', chk('bloom'), ' Bloom');
+  row('Bloom strength', ...sld(0, 0.2, 0.005, 'bloomK', v => v.toFixed(3)));
   const lv = [['-1', 'none']]; for (let i = 0; i < st.levels; i++) lv.push([String(i), `cascade ${i}`]);
   row('Probe overlay', sel(lv, 'probes'));
   row('Debug view', sel(cat.debug, 'debug'));

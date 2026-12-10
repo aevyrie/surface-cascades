@@ -101,6 +101,7 @@ fn prepare_gi(
             cam: f.eye.to_array(),
             r: f.lod_r,
             rr: f.lod_rr,
+            vis: f.lod_vis,
             rate: f.lod_rate,
             hit_c0: f.lod_hit_c0,
         };
@@ -212,6 +213,7 @@ fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Re
     let Some(mut gi) = gi else { return };
     gi.timer.after_submit(&perf.0);
     gi.view.reference.after_submit(&perf.0);
+    gi.solver.after_submit();
     save_raw_captures(&mut gi);
     if let Some(done) = save_capture(&mut gi) {
         let mut f = shared.0.lock().unwrap();

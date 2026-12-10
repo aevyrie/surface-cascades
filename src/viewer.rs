@@ -95,6 +95,8 @@ pub struct ViewPasses {
     raster: Option<RasterPass>,
     /// path-traced reference + reference/split/diff composite
     pub reference: crate::reference::Reference,
+    /// bloom on the displayed RC image
+    bloom: crate::bloom::Bloom,
     time_dep: bool,
 }
 
@@ -171,7 +173,7 @@ impl ViewPasses {
             let sub = std::env::var("VIEW_AB").ok().map(|s| { let (a, b) = s.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) });
             let wb = wg("VIEW_WG_B");
             (sub.is_some() || wb.is_some()).then(|| { let (a, b) = sub.unwrap_or_default(); (a, b, wb.or(wg("VIEW_WG")).unwrap_or((8, 8))) })
-        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1 }
+        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1, bloom: crate::bloom::Bloom::new(device) }
     }
 
     /// Per-frame view uniform (near trace + reprojection camera + primary mode); call after `set_target`.
@@ -208,6 +210,7 @@ impl ViewPasses {
 
     pub fn prepare(&mut self, queue: &wgpu::Queue, f: &FrameState, perf: &crate::perf::SharedPerf) {
         self.reference.prepare(queue, f, self.time_dep, perf);
+        self.bloom.prepare(queue, f.bloom_k, f.expo);
         let cam = [f.eye, f.rt, f.up, f.fw];
         let key = (f.near, f.near_rays, f.near_lv, f.debug, f.primary, f.res);
         let (pc, ok) = match &self.prev {
@@ -305,6 +308,7 @@ impl ViewPasses {
             ],
         );
         self.reference.set_target(device, view, &hdr, res);
+        self.bloom.set_target(device, &hdr, view, res);
         self.target = Some(Target { id, res, bg_view, bg_overlay, bg_ov_mover, gbuf, _hdr: hdr });
     }
 
@@ -329,6 +333,10 @@ impl ViewPasses {
             pass.set_bind_group(0, &solver.g0, &[]);
             pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
             pass.dispatch_workgroups(t.res.x.div_ceil(2).div_ceil(8), t.res.y.div_ceil(2).div_ceil(8), 1);
+        }
+        // bloom: the RC view only (the reference views and debug views stay as they are)
+        if f.bloom && f.bloom_k > 0.0 && f.view == 0 && f.debug == 0 {
+            self.bloom.encode(enc, timer);
         }
         self.reference.encode(enc, timer, &solver.g0);
         if f.probes >= 0 && (f.probes as usize) < t.bg_overlay.len() {
@@ -373,6 +381,9 @@ pub struct Controls {
     pub temporal: f32,
     pub direct: bool,
     pub expo: f32,
+    /// bloom on, and its strength (mix toward the blurred image)
+    pub bloom: bool,
+    pub bloom_k: f32,
     pub probes: i32,
     pub debug: u32,
     pub refl: bool,
@@ -392,6 +403,8 @@ pub struct Controls {
     pub lod_rr: u32,
     pub lod_rate: f32,
     pub lod_hit_c0: bool,
+    /// probes that reach no visible pixel update this many times slower (0 = off)
+    pub lod_vis: u32,
     pub movers: bool,
     pub mover_contact: f32,
     pub freeze: bool,
@@ -440,9 +453,9 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "rooms": crate::scenes::camera_presets(&cfg.scene_key).iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "interp": INTERP_MODES[c.interp as usize], "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "refl": c.refl, "expo": c.expo, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
+            "direct": c.direct, "refl": c.refl, "expo": c.expo, "bloom": c.bloom, "bloomK": c.bloom_k, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
             "giSpeed": crate::scenes::gi_common::anim().speed, "giColor": crate::scenes::gi_common::color_name(),
-            "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodR": c.lod_r, "lodRR": c.lod_rr,
+            "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodR": c.lod_r, "lodRR": c.lod_rr, "lodVis": c.lod_vis,
             "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "moverContact": c.mover_contact, "freezeCascades": c.freeze, "freeze": c.time_frozen.is_some(),
             "probes": c.probes, "debug": DEBUG_KEYS[(c.debug as usize).min(DEBUG_KEYS.len() - 1)],
@@ -469,6 +482,8 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "direct" => c.direct = b(),
         "refl" => c.refl = b(),
         "expo" => match f() { Some(x) => c.expo = x.max(0.01), None => return false },
+        "bloom" => c.bloom = b(),
+        "bloomK" | "bloom-k" => match f() { Some(x) => c.bloom_k = x.clamp(0.0, 0.5), None => return false },
         "near" => match u() { Some(x) if x <= 2 => c.near = x, _ => return false },
         "nearRays" | "near-rays" => match u() { Some(x) => c.near_rays = x.clamp(1, 16), None => return false },
         "nearRes" | "near-res" => match u() { Some(x) => c.near_res = x.clamp(1, 2), None => return false },
@@ -481,6 +496,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "lod" => c.lod = b(),
         "lodR" | "lod-r" => match f() { Some(x) => c.lod_r = x.max(0.5), None => return false },
         "lodRR" | "lod-rr" => match u() { Some(x) => c.lod_rr = x, None => return false },
+        "lodVis" | "lod-vis" => match u() { Some(x) => c.lod_vis = x, None => return false },
         "lodRate" | "lod-rate" => match f() { Some(x) => c.lod_rate = x.max(1.0), None => return false },
         "lodHit" | "lod-hit" => c.lod_hit_c0 = v == "c0",
         "movers" => c.movers = b(),
@@ -653,6 +669,9 @@ pub struct CliOpts {
     pub lod: Option<bool>,
     pub lod_r: Option<f32>,
     pub lod_rr: Option<u32>,
+    pub lod_vis: Option<u32>,
+    pub bloom: Option<bool>,
+    pub bloom_k: Option<f32>,
     pub lod_rate: Option<f32>,
     pub lod_hit_c0: bool,
     pub movers: Option<bool>,
@@ -740,6 +759,8 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         temporal: o.temporal.unwrap_or(0.0),
         direct: true,
         expo: 1.2,
+        bloom: o.bloom.unwrap_or(false),
+        bloom_k: o.bloom_k.unwrap_or(0.04),
         probes: o.probes.unwrap_or(-1),
         debug: o.debug.unwrap_or(0),
         refl: !o.no_refl,
@@ -752,6 +773,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         lod: o.lod.unwrap_or(true),
         lod_r: o.lod_r.unwrap_or(cfg.lod_r),
         lod_rr: o.lod_rr.unwrap_or(0),
+        lod_vis: o.lod_vis.unwrap_or(0),
         lod_rate: o.lod_rate.unwrap_or(2.0),
         lod_hit_c0: o.lod_hit_c0,
         movers: o.movers.unwrap_or(true),
@@ -1013,6 +1035,8 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.history = c.history;
     f.direct = c.direct;
     f.expo = c.expo;
+    f.bloom = c.bloom;
+    f.bloom_k = c.bloom_k;
     f.probes = c.probes;
     f.debug = c.debug;
     f.refl = c.refl;
@@ -1026,6 +1050,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.lod = c.lod;
     f.lod_r = c.lod_r;
     f.lod_rr = c.lod_rr;
+    f.lod_vis = c.lod_vis;
     f.lod_rate = c.lod_rate;
     f.lod_hit_c0 = c.lod_hit_c0;
     f.movers = c.movers;
@@ -1196,7 +1221,8 @@ fn auto_shot(
 }
 
 /// Ghost test (--ghost cam|light:<prefix>): animation time frozen, GHOST_N0 frames to converge, then one step:
-/// `cam` turns the orbit camera by 20°, `light` jumps animation time by 1.5 s (the lamp and car move). Raw frames
+/// `cam` turns the orbit camera by 20° (`cam=<deg>` by that much), `light` jumps animation time by 1.5 s (the lamp
+/// and car move), `time=<ms>` sets it (e.g. a door opening). Raw frames
 /// (<prefix>_<k>.f16, see FrameState::capture_now) are dumped just before the step (k = pre), at k = 1, 2, 4, 8, 16,
 /// 32 frames after it, and 4 times once converged again (conv_0..3, 3 frames apart: their mean is the reference,
 /// their spread the noise floor).
@@ -1223,7 +1249,9 @@ fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>
         match mode {
             "cam" => c.yaw += 20f32.to_radians(),
             "light" => c.time_frozen = Some(c.time_frozen.unwrap_or(1000.0) + 1500.0),
-            m => panic!("--ghost mode must be cam or light, not {m}"),
+            m if m.starts_with("cam=") => c.yaw += m[4..].parse::<f32>().expect("cam=<degrees>").to_radians(),
+            m if m.starts_with("time=") => c.time_frozen = Some(m[5..].parse().expect("time=<ms>")),
+            m => panic!("--ghost mode must be cam, cam=<deg>, light or time=<ms>, not {m}"),
         }
     }
     if k >= 620 {
