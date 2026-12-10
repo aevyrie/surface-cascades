@@ -15,6 +15,10 @@ pub mod courtyard;
 pub mod foliage;
 pub mod furnace;
 pub mod gallery;
+pub mod gi_common;
+pub mod gi_cove;
+pub mod gi_leak;
+pub mod gi_reflector;
 pub mod house;
 pub mod sponza;
 pub mod test_room;
@@ -185,6 +189,9 @@ pub fn registry() -> Vec<Scene> {
         foliage::scene(),
         bistro_exterior::scene(),
         bistro_interior::scene(),
+        gi_cove::scene(),
+        gi_reflector::scene(),
+        gi_leak::scene(),
     ]
 }
 

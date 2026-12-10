@@ -1,0 +1,27 @@
+SDF bake (analytic): 188x90x110 voxels (h = 0.051 m), 62 ms
+probe build 74 ms (snap 57 ms, link 17 ms); probes per level: [76523, 11141, 3599, 502, 90]
+[2m2026-12-10T19:19:55.401298Z[0m [32m INFO[0m [2mbevy_diagnostic::system_information_diagnostics_plugin::internal[0m[2m:[0m SystemInfo { os: "macOS 26.6.2 Tahoe", kernel: "25.6.0", cpu: "Apple M5", core_count: "10", memory: "16.0 GiB" }
+[2m2026-12-10T19:19:55.401637Z[0m [32m INFO[0m [2mbevy_app::terminal_ctrl_c_handler[0m[2m:[0m Skipping installing `Ctrl+C` handler as one was already installed. Please call `TerminalCtrlCHandlerPlugin::gracefully_exit` in your own `Ctrl+C` handler if you want Bevy to gracefully exit on `Ctrl+C`.
+[2m2026-12-10T19:19:55.470807Z[0m [32m INFO[0m [2mbevy_render::renderer[0m[2m:[0m AdapterInfo { name: "Apple M5", vendor: 0, device: 0, device_type: IntegratedGpu, device_pci_bus_id: "", driver: "", driver_info: "", backend: Metal, subgroup_min_size: 4, subgroup_max_size: 64, transient_saves_memory: Some(true), limit_bucket: None }
+[2m2026-12-10T19:19:55.599873Z[0m [32m INFO[0m [2mbevy_winit::system[0m[2m:[0m Creating new window Surface-attached radiance cascades — GI: leak (dark room fed through a door) (67v0)
+[2m2026-12-10T19:19:55.682673Z[0m [32m INFO[0m [2mbevy_render::batching::gpu_preprocessing[0m[2m:[0m GPU preprocessing is fully supported on this device.
+static direct lights: none (soft shadows skip id lookups) (1000 static ids checked)
+[2m2026-12-10T19:19:55.766833Z[0m [32m INFO[0m [2msurface_rc::render[0m[2m:[0m GPU setup (buffers + pipeline compile): 72 ms
+[2m2026-12-10T19:19:58.403862Z[0m [32m INFO[0m [2msurface_rc::viewer[0m[2m:[0m view pipeline (debug 0, primary 0) compiled in 2632 ms
+screenshot blank (window not composited); saving the output image offscreen instead
+saved shots/gi_leak_ref.png (offscreen capture, no HUD)
+PERF GI: leak (dark room fed through a door) 1280x800 fps 23.7 gpu_total_ms 8.789
+PERF   cascade 4       0.345 ms
+PERF   cascade 3       0.410 ms
+PERF   cascade 2       0.668 ms
+PERF   cascade 1       0.862 ms
+PERF   cascade 0       2.028 ms
+PERF   irradiance      0.208 ms
+PERF   near field      0.629 ms
+PERF   near irradiance    0.056 ms
+PERF   movers          0.141 ms
+PERF   view            2.625 ms
+PERF   near trace      0.615 ms
+PERF   composite       0.200 ms
+PERF reference 512 spp (640x400): relL1 0.6430 MRE 0.4636 MAE 0.0077 RMSE 0.0194 (at 512 spp)
+[2m2026-12-10T19:20:59.148241Z[0m [33m WARN[0m [2mbevy_winit::state[0m[2m:[0m Skipped event Destroyed for unknown winit Window Id WindowId(39477500160)

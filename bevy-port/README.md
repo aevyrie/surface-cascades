@@ -118,10 +118,49 @@ assets are fetched from `assets/`.
 - **Memory.** wasm32 memory is limited to 4 GB. Bistro-exterior, at 2.8M triangles, fits.
 
 ## Scenes
-test-room, sponza, cornell, furnace, window-room, courtyard, city, tunnel, house, gallery, foliage,
+test-room, sponza, cornell, furnace, window-room, courtyard, city, tunnel, house, gallery, foliage, gi-cove, gi-reflector, gi-leak,
 bistro-exterior, bistro-interior. Mesh scenes load the glTF from `assets/`, which is gitignored at 3.2 GB:
 `assets/sponza/Sponza.gltf`, `assets/bistro/{interior/BistroInterior_Wine,exterior/BistroExterior}.gltf`, and
 `assets/bistro-src/` (the original downloads). Nothing is downloaded at runtime.
+
+### GI showcase scenes
+Three small analytic rooms in which indirect light is the point (`src/scenes/gi_*.rs`):
+- **gi-cove**: a closed room. Three sphere lights sit on a shelf behind a lip at the top of the back wall, so
+  they light only the ceiling. Everything else is lit by the ceiling's bounce. The light colour cycles
+  white → red → white → blue (4 s each, 1.5 s blends), and the whole room's tint follows it.
+- **gi-reflector**: a closed white room. A vertical sunbeam comes through a small roof slot. There is no sky, so
+  the beam is the only light, and it lands entirely on a tilted orange card that turns about the vertical
+  (a mover). The card's bounce lobe sweeps round the walls.
+- **gi-leak**: two rooms share a wall. The sun comes through the west room's skylight onto its red floor and
+  orange walls. The east room, where the camera is, has no direct light. It is fed only through a doorway and a
+  slit, so it glows red. A sliding door closes and reopens the doorway (3 s holds, 2 s slides).
+
+Animation controls:
+- `light` (L, "Moving objects / lights"): off holds the rest pose (neutral light, card at 0°, door open).
+- `freeze` / `--freeze-time ms` (Z, "Freeze time"): pauses, or picks a phase.
+- `--gi-speed f` / `?giSpeed=f`: speed multiplier.
+- `--gi-color cycle|white|red|blue` / `?giColor=`: light colour. The default is `cycle` in gi-cove and `white`
+  elsewhere; in gi-leak it tints the sun.
+
+The last two are read once at startup from the command line or URL. The viewer logs them as unknown runtime
+settings, which is harmless. They are not in the web panel and can't be changed live; that needs a scene-setting
+hook in `viewer::apply_setting` and the panel.
+
+Screenshots: `shots/gi_cove_{white,red,blue}.png`, `shots/gi_reflector_{a,b,c}.png` (card at 0.5, 2.0 and
+3.65 rad), `shots/gi_leak_{open,closed}.png`, and `shots/gi_leak_ref.png` (RC | reference split).
+
+`./qgate.sh <scene> <spp> --ref-depth 32` (t = 1 s). These closed, high-albedo rooms need deep reference paths. At the
+default `--ref-depth 6`, the reference loses several bounces and reads too dark.
+
+| scene | relL1 | MRE | note |
+|---|---|---|---|
+| gi-cove (256 spp) | 0.326 | 0.42 | right level and tint; 0.259 / 0.65 at depth 6 |
+| gi-leak (512 spp) | 0.266 | 0.20 | good; 0.643 at depth 6 |
+| gi-reflector (512 spp) | 0.410 | 0.98 | **RC about 2× too bright** |
+
+In gi-reflector, the room's bounce light from the small, brightly lit moving card is about twice the reference
+(MRE ≈ 1). At 256 spp it is relL1 0.43 / MRE 1.40 with mover probes, and 1.10 / 2.07 with `--movers 0`, so the
+card's object-space probes help but don't fix it. This is a renderer issue (bounce from a small, intensely lit mover), not a scene setup issue.
 
 ## Differences from proto
 By design:
