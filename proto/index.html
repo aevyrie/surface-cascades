@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Surface-attached radiance cascades</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;font:13px system-ui,sans-serif;color:#ddd}
+canvas{display:block;width:100%;height:100%;cursor:grab;outline:none}
+.panel{position:absolute;top:10px;background:rgba(20,20,20,.85);padding:8px 12px;border-radius:8px}
+#ui{left:10px;line-height:1.8;max-width:340px;max-height:calc(100% - 40px);overflow:auto}
+#ui label{display:flex;gap:6px;align-items:center;white-space:nowrap}
+#ui input[type=range]{flex:1;min-width:90px}
+#hud{right:10px;font:12px ui-monospace,monospace;max-height:calc(100% - 40px);overflow:auto}
+.val{font:12px ui-monospace,monospace;min-width:2.5em;text-align:right}
+table{border-collapse:collapse;margin-top:4px;font:12px ui-monospace,monospace}
+td,th{padding:1px 6px;text-align:right}
+td:first-child,th:first-child{text-align:left}
+th{font-weight:500;color:#aaa}
+tr.tot td{border-top:1px solid #555;color:#fff}
+td.bar{text-align:left;width:64px}
+td.bar i{display:inline-block;height:8px;background:#6a9;vertical-align:middle}
+.hudtitle,.dim{color:#999;font-size:11px}
+#msg,.err{color:#f88}
+#results{left:50%;top:auto;bottom:10px;transform:translateX(-50%);max-width:calc(100% - 40px);max-height:55%;overflow:auto}
+#results h3{margin:4px 0;font-size:13px;font-weight:600}
+#results .close{position:absolute;right:8px;top:6px}
+button{font:12px system-ui;padding:1px 8px}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0"></canvas>
+<div id="ui" class="panel">
+<div id="controls"></div>
+<div id="msg"></div>
+<div class="dim">Orbit: drag to rotate, wheel to zoom. Fly: WASD move, Q/E down/up, shift ×4, drag to look, wheel = speed.</div>
+</div>
+<div id="hud" class="panel"></div>
+<div id="results" class="panel" hidden></div>
+<script type="module" src="main.js"></script>
+</body>
+</html>

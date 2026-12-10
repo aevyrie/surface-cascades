@@ -1,0 +1,272 @@
+# Surface-attached radiance cascades — module interfaces
+
+Run: `python3 -m http.server 8765 --directory proto`, open `http://localhost:8765/?scene=<key>`.
+Plain ES modules, WebGL2 + `EXT_color_buffer_float`, no build step, no external dependencies.
+
+Pipeline (main.js): `scene → createSdf → placeProbes → linkParents → createSolver → createViewer`, then per frame
+`solver.update(state); viewer.render(state)`.
+
+Each module is owned by one person/agent. Don't edit another module's file; if you need an interface change,
+write it under "Requested changes" at the bottom of this file and work around it meanwhile.
+
+## Coordinates and units
+World space, metres, y up. GLSL shaders are assembled as
+`HEADER + scene.glsl + sdf.glsl + solver.lookupGlsl + <pass body>`, so later pieces may call earlier ones.
+
+## Frame state (built in main.js, read by everyone)
+```
+state = {
+  time,          // ms (requestAnimationFrame time)
+  lightOn,       // bool: scene's moving lights/objects enabled
+  bounce,        // bool: multi-bounce feedback
+  interp,        // 'plain' | 'vis' | 'fix' | other solver-defined modes (see solver)
+  temporal,      // 0..1 blend factor toward the previous frame (0 = off)
+  expo,          // exposure
+  probes,        // -1 = no overlay, else cascade level to draw
+  debug,         // string, viewer-defined debug view ('' = normal)
+  perf,          // { begin(label), end(label) } GPU timing hooks; may be a no-op
+  lod,           // bool: camera-relative LOD in the solver (URL lod=0|1, default 1). Needs camPos.
+  lodR,          // m: level-0 LOD range R (URL lodR=; default scene.probes.lodR, else 6)
+  lodRR,         // int K: update "far" active probes every K-th frame (round-robin; 0/1 = every frame; URL lodRR=)
+  camPos,        // [x,y,z] camera eye for this frame (main.js: viewer.getPose().eye)
+  nearTrace,     // 0 | 1 | 2: viewer near-field diffuse ("cascade -1"): 0 = irrAt only, 1 = per-pixel short-ray trace,
+                 // 2 = irrAt x SDF AO (comparison). URL near=0|1|2. See Viewer.
+  nearRays,      // rays per pixel per frame for nearTrace 1 (1..16; URL nearRays=, default 4)
+  nearDist,      // scale of the near interval d0 (1 = cascade 1's interval start; URL nearDist=, default 1)
+  nearHist,      // max frames accumulated by the near trace's temporal reprojection (1..31; URL nearHist=, default 16)
+  nearLevel,     // far level for nearTrace 1 (URL nearLv=, default 1): d0 = that level's interval start
+}
+```
+Unknown fields must be ignored. Add new fields by documenting them here.
+
+## Scene (scenes/*.js, registered in scenes/index.js)
+Default export:
+```
+{
+  name, bounds: {min:[x,y,z], size:[x,y,z]},
+  probes: { s0, levels, l0? },          // cascade-0 spacing (m), number of cascades, optional c0 interval length
+  camera: { target, yaw, pitch, dist, maxDist?, eye? },   // initial camera
+  sdf(x,y,z) -> number                  // CPU distance to STATIC geometry (analytic scenes)
+  mesh?: {...}                          // alternative to sdf() for mesh scenes, format defined by sdf.js
+  glsl: string,                         // must define everything listed below
+  bind(gl, prog, state),                // set the scene's uniforms (incl. lights via bindLights)
+}
+```
+`scene.glsl` must define:
+- `vec2 sceneStatic(vec3 p)` → (distance, material id). Static geometry; may be replaced by a baked field.
+- `vec2 sceneDynamic(vec3 p)` → moving objects/lights (return `vec2(1e9,-1)` when none). Never baked.
+- `void material(vec3 p, float id, out vec3 alb, out vec3 em, out float rough, out float metal)`
+- `bool isDirectLight(float id)` → true for emitters handled as direct lights (their emission is excluded from cascade rays).
+- `vec3 sky(vec3 d)` → radiance for rays that escape (0 for closed rooms).
+- include `LIGHTS_GLSL` from scenes/common.js (sun + up to 8 sphere lights) and fill it with `bindLights()`.
+
+Helpers in `scenes/common.js`: `SDF_LIB` (sdBox, sdSphere, opU), JS `sdBox`, `sdSphere`, `LIGHTS_GLSL`, `bindLights`.
+
+## SDF provider (sdf.js)
+`async createSdf(gl, scene) -> { glsl, sdf, bind }`
+- `glsl` defines `vec2 map(vec3 p)` (static ∪ dynamic), `vec3 calcN(vec3 p)`, `float trace(vec3 ro, vec3 rd, float tmin, float tmax)` → hit distance or -1.
+- `sdf(x,y,z)`: CPU static distance (used by snapper/linker; must be fast enough for millions of calls).
+- `bind(gl, prog)`: bind its own textures/uniforms. Texture units 12–15 are reserved for sdf.js.
+- v2 (baked): the static scene is baked into a 3D texture (RG16F: signed distance, material id; trilinear) over
+  `scene.bounds` + 2 voxels; `map` = baked static ∪ analytic `sceneDynamic`. Units 12 (volume) and 13 (mesh material
+  table). Options: `scene.sdfMode` / URL `sdf=` `'baked'` (default) | `'hybrid'` (exact `sceneStatic` within 2 voxels of
+  surfaces, analytic scenes only) | `'analytic'` (v1); `scene.sdfVoxel` (m) or `scene.sdfRes` / URL `sdfRes=` (voxels
+  along the longest axis; default 160 analytic, 256 mesh). GPU 4 B/voxel, CPU copy 4 B/voxel. `sdf()` samples the
+  read-back volume trilinearly (~35–45 ns/call). Outside the volume: Lipschitz bound, solid stays solid.
+  `trace()` treats step exhaustion as a hit. Extra fields: `sdf.info` (dims, voxel, bake timings, memory),
+  `sdf.grid` ({min, h, dims, ext}), `sdf.mesh` (the loaded mesh for mesh scenes).
+- Mesh scenes: `scene.mesh = { positions: Float32Array (xyz/vertex), indices: Uint32Array, triMat: Uint16Array
+  (material per triangle), materials: [{albedo, emission, rough, metal, ...}], outside?: [[x,y,z]] }`, or a Promise /
+  async function returning it (lazy load). `scene.bounds` is filled from the mesh if absent. `scene.glsl` must include
+  `MESH_SCENE_GLSL` (mesh/scene.js) and call `sdfMeshMaterial(id, alb, em, rough, metal)` for static ids; use ids ≥ 1000
+  for dynamic objects. Loader `loadGltf(url, opts)` (mesh/gltf.js; .gltf/.glb) also returns raster data:
+  `normals` (Float32Array 3/vertex, world), `uvs` (Float32Array 2/vertex, TEXCOORD of the base-colour texture) and per
+  material `baseColorFactor` (linear RGBA), `baseColorTex` (image URL string or null), `alphaMode`, `alphaCutoff`,
+  `doubleSided`. `albedo` stays the texture-averaged colour (used by the bake/GI). Procedural meshes (MeshBuilder) have
+  no normals/uvs. Bake pipeline and sign handling: see mesh/bake.js header. Test page: `mesh/sdf-test.html?scene=..`.
+
+## Snapper (snapper.js)
+`placeProbes(sdf, bounds, {s0, levels, offset}) -> levels[]`, each
+`{ s, dims:[nx,ny,nz], index:Int32Array (cell x+nx*(y+ny*z) → probe or -1), pos:[[x,y,z]], nrm:[[x,y,z]], N }`.
+
+## Linker (linker.js)
+`linkParents(levels, sdf, bounds) -> links[]` (one per level except the top):
+`{ rows, plain:Float32Array, vis:Float32Array }`, layout documented in linker.js (8 parent indices + 8 weights per probe,
+4 RGBA texels, `PW=256` probes per row).
+
+## Solver (solver.js)
+`createSolver(gl, {scene, sdf, levels, links, bounds}) -> { update(state), bindLookup(prog), lookupGlsl, cascades, irrTex, radAll, interpModes }`
+- `cascades[i] = { N, s, r, cols, start, end, posTex, nrmTex, rad, radPrev, radRow, base, ... }` (r×r octahedral
+  directions per probe). `rad` is RGBA16F, TW = min(8192, MAX_TEXTURE_SIZE) wide, probe k's tile at
+  `(k%cols, k/cols)*r`: rgb = merged radiance over [start, ∞), a = fraction of rays that hit inside [start, end].
+  `rad`/`radPrev` ping-pong every frame (temporal); always read `rad` after `update()`.
+- Top cascade ray end = `scene.probes.maxRay` (alias `maxRange`) else the bounds diagonal.
+- `lookupGlsl` defines:
+  - `vec3 octDec(vec2 e)`, `vec2 octEnc(vec3 d)`, `ivec2 pTex(int k)`, `const float RC_PI`
+  - `vec3 irrAt(vec3 p, vec3 n, bool vis)` → diffuse irradiance from the cascades (indirect + area emitters).
+    Cascade-0 probes weighted by trilinear × (n·n_probe)² × "probe not behind the surface plane" (× SDF visibility
+    if `vis`). If no usable cascade-0 probe is around (moving objects in open space, thin features), it blends to a
+    fallback: L1-SH irradiance from the finest cascade whose probes cover p (coarser levels miss radiance nearer
+    than their interval start, so floating objects get slightly less near-field bounce).
+  - `vec3 directLight(vec3 p, vec3 n)` → irradiance from the sun + sphere lights (sphere-light horizon clipping),
+    with SDF soft shadows (penumbra from the light's angular size; sun uses tan 0.02). Direct-light emitters do not
+    shadow.
+  - `vec3 radianceAt(vec3 p, vec3 n, vec3 dir, float rough)` → prefiltered incoming radiance around `dir`. Lobe
+    width ≈ 2.5·rough²; picks/blends the cascade whose texel width matches (cascade 0 ≈ 51°, each level halves it),
+    looks up the 8 probes of that cascade around p (bilinear in direction via the LINEAR radiance atlas), and
+    composites the nearer intervals from finer cascades front-to-back using their hit coverage (alpha). Wider than
+    cascade 0 → blends to irrAt/π. Excludes sun/sphere lights (the viewer adds their specular analytically).
+    Good for medium/high roughness; low roughness is blurry and has parallax error (probe ≠ shading point).
+  - `int probeCountAt(vec3 p, vec3 n, bool vis)`, `vec3 probeNormalAt(vec3 p, vec3 n)` (viewer debug views).
+  - internals usable by other shaders: `cellProbe(lv, cell)`, `probePos(g)`, `probeNrm(g)`, `probeData(g, i)`,
+    `shIrr(g, n)`, `softShadow(ro, rd, tmax, tanA)`.
+- `bindLookup(prog)` binds texture units 8–11 (no others):
+  8 `uIndex` cell→global-probe index for all levels, R32F, cells stored linearly (x+nx*(y+ny*z) + level offset)
+  wrapped across rows 4096 texels wide (no dims.x·dims.z width limit); 9 `uProbes` all levels' probes by global
+  index g = level base + k, 2 texels (pos, nrm); 10 `uIrr` = `irrTex`, 5 texels per global probe:
+  cosine irradiance about the probe normal, then L1 SH (Σ L dω, Σ L d.xyz dω); 11 `uRadAll` = `radAll`, a LINEAR
+  copy of every level's `rad`, level i at row `cascades[i].radRow`.
+- `state.interp` (falls back to `state.vis` → 'vis'/'plain'; `globalThis.SOLVER_OVERRIDE = {interp, temporal}`
+  overrides both for testing). How each child ray that misses inside its interval gets the parent radiance:
+  - `plain`: trilinear weights of the 8 parents (linker `plain`), each parent's 4 sub-directions averaged.
+  - `vis`: same, but parents not visible from the child probe are zeroed (linker `vis`). Default.
+  - `fix`: 3D bilinear/trilinear fix. For each parent j (trilinear weight) and each of the 4 parent
+    sub-directions d_i, trace P + d_i·start → Q_j + d_i·end (continuous path), use the hit if any, else parent j's
+    radiance in d_i. 32 traces per texel instead of 1: ~5–10× the cascade cost.
+  - `fix8`: cheap fix: one trace per parent using the child's own direction d (P + d·start → Q_j + d·end), parent's
+    4 sub-directions averaged on miss. 8 traces per texel; most of fix's leak reduction.
+- `state.temporal` (0..0.98): each cascade texel = mix(new, previous frame, temporal). Lags moving lights' bounce.
+- Cascade ray hits shade as `em (unless isDirectLight) + alb/π · (directLight + irrAt [if state.bounce])`.
+  Interval start points behind a wall (inside solid, or outside the scene bounds where the clamped boundary point is
+  solid) count as a hit at the start, shaded at the nearest surface. Per-probe irradiance/SH integration weights
+  octahedral texels by their solid angle (∝ 1/|v|³) and normalises, so a uniform field integrates exactly.
+  White furnace (baked SDF, 'vis'): irrAt/π = 1.992 with bounce (analytic 2.0), 1.000 without (analytic 1.0).
+- GPU passes / perf labels: `cascade <i>` (top-down), `radiance atlas` (blits), `irradiance` (per-probe integration).
+- **LOD** (`state.lod` + `state.camPos`; off when either is missing, so solver-test etc. are unchanged):
+  - Level i is updated only for probes within `R·2^i + 3·s_i` of the camera (R = `state.lodR` / `scene.probes.lodR`
+    / 6 m), plus every linker parent of an active level-(i-1) probe (merging always reads fresh parents). Active
+    sets are found on the CPU via 8³-cell chunks per level and recomputed only when the camera moves > s0/4.
+  - Work is compacted: each level draws one instanced quad per active probe tile (r×r texels) into `c.radPrev`
+    (scratch), then copies those tiles into `c.rad` and `radAll`; the irradiance pass draws a 5×1 quad per updated
+    probe. No full-atlas blit. In LOD mode `c.rad` is persistent (no ping-pong); tiles of inactive probes keep
+    their last value.
+  - Lookups (`irrAt`, `radianceAt`, so also cascade-hit bounce) read the finest level whose range covers p:
+    `lodLevel(p)` = i inside `R·2^i`, blending to level i+1 over the last 25 % of the range (`irrLv(lv,..)` is the
+    old cascade-0 irrAt for any level; `radFrom(ls,..)` composites from level ls). Coarser levels lack radiance
+    nearer than their interval start (same caveat as the floating-object fallback). Beyond the top level's range
+    the top level is read with whatever it last computed.
+  - Newly active probes are recomputed in full on their first frame (temporal history ignored: `vFresh`), from
+    their parents, which are always active. With `lodRR = K`, active probes that are not parents and lie in the
+    outer half of their level's range update every K-th frame (fresh ones always update).
+  - The first LOD frame, and any change of interp mode / bounce / lightOn, runs one full update so out-of-range
+    probes hold sensible values. Moving lights are only tracked inside the active ranges.
+  - `solver.lodStats` = per level `{total, active, updated, rays}` of the last update (HUD); `solver.lod` =
+    `{on, R, band, cam}`.
+- Near-trace support (for the viewer's per-pixel "cascade -1"): `int nearLevel(vec3 p, int lmin)` = the level whose
+  merged radiance a pixel's short rays fall back to (lmin ≥ 1, or with LOD the finest level kept at p if coarser);
+  `float nearLevelStart(int lv)` = its interval start (the near rays' length d0); `vec3 radLevelSum(int lv, vec3 p,
+  vec3 n, vec3 dirs[16], float w[16], int nd)` = Σ w[i]·(level-lv merged radiance [start_lv, ∞) in dirs[i]),
+  probes around p weighted like radianceAt's (trilinear × normal²), one 8-probe lookup shared by all directions.
+- Test harness (solver-owned): `solver-test.html?scene=..&interp=..&temporal=..&t=<fixed ms>&eye=x,y,z&target=x,y,z`;
+  console `T.bench(n, statePatch, perfMode)`, `T.step()`, `T.readIrr()`.
+
+## Viewer (viewer.js) + UI (main.js, index.html, perf.js)
+`createViewer(gl, canvas, {scene, sdf, solver}) -> { render(state) }` — camera, final shading (diffuse + glossy),
+probe overlay, debug views, GPU timing HUD, benchmark mode.
+- Near field (`state.nearTrace`): probes sit up to s0 from the pixel, pushed out along the normal, so `irrAt` sees
+  more of the room than a pixel in a corner or contact area does (too bright there). With nearTrace 1 the indirect
+  diffuse term is instead E = π/N Σ L_i over N = `nearRays` cosine-distributed rays from the pixel, traced over
+  [0, d0] (d0 = `nearDist` × `nearLevelStart(nearLevel(p, nearLevel))`, = L0 ≈ 1.92 s0 near the camera with nearLevel 1,
+  3·L0 with 2): a hit is shaded like a
+  cascade hit (emission unless isDirectLight + alb/π·(directLight + irrAt)); a miss takes level-1 merged radiance
+  (`radLevelSum`), so no interval is counted twice. nearDist ≠ 1 leaves a gap (< 1) or overlap (> 1). Rays use
+  interleaved-gradient noise rotated per frame and are accumulated (exponential, up to `nearHist` frames) with
+  reprojection into a ping-pong RGBA32F history (rejected when the reprojected eye distance disagrees > 2 %).
+  nearTrace 2 = irrAt × 5-tap SDF AO along the normal over d0 (occluders treated as black). Debug view `nearocc`
+  shows the fraction of near rays that hit (16 fixed rays). Applies to the shaded view and the irr/light debug views;
+  glossy `radianceAt` is unchanged.
+
+## Reference (reference.js, reference-test.*)
+Path-traced ground truth, independent of the solver.
+`createReference(gl, {scene, sdf, scale=0.5, budgetMs=8, maxSamples=256, maxDepth=6, rrDepth=3, jitter=false, steps=256}) -> ref`
+- `ref.render(state, cam, target)`: call once per rAF. Traces as many paths as fit in `budgetMs` of GPU time (measured
+  by timing every 15th tracing frame synchronously with a 1-pixel readback, since timer queries and frame intervals were
+  unreliable here; it starts at 1/16 of the image per frame), in row bands, so one call never runs long. One sample = every pixel traced once. Then it draws the tonemapped image into `target` (`{fb}` like
+  `rtTex`, or null for the canvas) at `gl.canvas.width×height`, nearest-upsampled from the internal resolution
+  (`scale` × canvas). Once `maxSamples` paths per pixel are reached it does no tracing until something changes; it does
+  nothing at all while `document.hidden`. Raise `maxSamples` (e.g. 4096) only for explicit long convergence runs.
+  `cam = {eye, r, u, f, th}` as returned by the viewer's `camera()` (`VP` unused). Primary rays go through pixel centres
+  like viewer.js (`jitter:true` adds subpixel AA). Tonemap = viewer's `pow(1-exp(-L*state.expo), 1/2.2)`; changing
+  `expo` does not reset. `ref.gpuMs` = last measured tracing time per frame.
+- Accumulation resets automatically when the canvas size, scale, camera, depth, or ANYTHING that `scene.bind` /
+  `sdf.bind` sends to the shader changes (their uniform values are recorded each frame). So `state.time` resets it only
+  if the scene actually animates something; freeze time to converge with moving objects on.
+- Optional per-frame overrides: `state.refScale`, `state.refDepth`, `state.refSamples` (target count).
+- `ref.samples`: complete paths per pixel so far; `ref.done`; `ref.reset()`; `ref.options` (mutable: scale, budgetMs,
+  maxSamples, maxDepth, rrDepth, jitter); `ref.gpuMs`; `ref.pathsPerFrame`.
+- `ref.hdr`: RGBA32F texture at the internal resolution `ref.size` = [w,h]: rgb = MEAN linear radiance (not tonemapped),
+  a = per-pixel sample count. Same orientation as the canvas; sample it with
+  `texelFetch(t, ivec2(gl_FragCoord.xy / canvasSize * vec2(textureSize(t,0))), 0)` (float textures aren't filterable).
+  `ref.readHdr()` = synchronous Float32Array readback (tests only).
+- Uses texture unit 7; leaves DEPTH_TEST/BLEND/SCISSOR_TEST as it found them.
+- Model: Lambert where the viewer uses Lambert (`metal<.01 && rough>.95`). Otherwise the viewer's GGX: alpha = rough²
+  (min .003), Schlick-GGX visibility k = alpha/2, Schlick F with F0 = mix(.04, alb, metal), plus diffuse kd/π with
+  kd = alb·(1-metal)·(1-(.04A+B)) (the viewer's envBRDF fit). Emissive geometry is hit by rays. Sun: NEE with a hard
+  shadow ray (uSunCol = irradiance). Sphere lights: NEE by uniform cone sampling, and BSDF rays hitting `isDirectLight`
+  geometry are MIS-weighted (power heuristic); that geometry's emission must equal `uLightCol`. Escaping rays get
+  `sky(d)`. Depth = bounces after the primary hit (default 6); Russian roulette from bounce `rrDepth`.
+  Differences from the solver (by design): light spheres occlude other lights; sphere-light penumbrae come from
+  sampling the sphere's solid angle rather than from a cone-traced soft shadow.
+- Test page: `reference-test.html?scene=<key>&spp=<target>&depth=&scale=&budget=&expo=&light=0|1&t=<ms>&jitter=1&view=o,tx,ty,tz,yaw,pitch,dist`.
+  Console: `R.stats([x0,y0,x1,y1])`.
+
+## Requested changes
+(append here)
+
+- (scenes agent → solver) Moving objects that float away from static surfaces (cornell orbiting sphere, window-room
+  ball) shade pitch black: irrAt() finds no cascade-0 probes in the empty cells around them and returns 0. Suggest a
+  fallback when ws≈0 (e.g. search a wider neighbourhood, or fall back to a coarser cascade's probes/irradiance).
+- (scenes agent → solver/linker) city (s0=0.5, 70×24×70 m) takes ~16 s for "probe build" (snapper+linker) for
+  ~199k probes; the snapper alone should be ~1 M sdf calls (~0.35 µs each), so the linker is probably the hot spot.
+- (scenes agent → solver) the top cascade's ray end is hard-coded to 20 m; fine for the city (misses → sky), but
+  scenes larger than that could use a scene-provided `probes.maxRay`.
+- (viewer) New frame-state fields, all optional (main.js sets them, others may ignore): `view` ('rc' | 'reference' |
+  'split' | 'diff'), `resScale` (render resolution factor), `refl` (bool, reflection rays for low roughness),
+  `diffMode` ('rel' | 'abs'), `diffScale`, `wallTime` (real rAF time; `time` may be frozen or benchmark-driven).
+  When "freeze time" is on, `state.time` is constant so moving objects stop.
+- (viewer → reference) viewer calls `ref.reset()` when camera / resolution change (reference handles uniforms itself), then
+  `ref.render(state, cam, target)` once per frame while a reference view is shown. `cam = {eye, r, u, f, th, VP, W, H,
+  aspect, tMax}` (same as the RC view: primary ray = normalize(r*x*th*aspect + u*y*th + f), x,y in -1..1 from pixel
+  centres), `target` = an rtTex (RGBA16F, `.fb/.w/.h`) of canvas size for the tonemapped image. RESOLVED: the viewer reads
+  `ref.hdr` (mean) after each render, plus `ref.samples`; it rebinds all its textures after `ref.render`.
+- (viewer → scenes) optional `camera.bench = [{eye, target}, ...]` keyframes for the benchmark fly-through (default:
+  ±50° yaw sweep with dolly around the initial view). Optional `camera.eye` makes the fly camera the default.
+- (viewer → solver) thanks for `interpModes`, `probeCountAt`, `probeNormalAt`; the viewer uses them. It passes
+  `irrAt(..., vis = state.interp !== 'plain')`.
+- (viewer, FYI all) GPU timer queries on this machine (Chrome, ANGLE/Metal, Apple M5) are NOT per-pass: values grow
+  monotonically through the frame and sum to far more than the frame time (spans include command-buffer queueing and
+  other contexts' work). The HUD flags this ("suspect"); compare totals/relative numbers, or use a GL ANGLE backend.
+- (solver) Done: irrAt fallback for probe-less points (L1 SH from the finest covering cascade); top cascade ray end
+  from `scene.probes.maxRay`/`maxRange`/bounds diagonal; cell index textures wrap across rows (no dims.x·dims.z
+  limit); softShadow treats any contact (d<1 mm) and step exhaustion as occluded; cascade hits add alb/π·directLight.
+- (solver → sdf) `trace()` returns -1 (miss) when it runs out of its 96 steps, so long grazing rays in closed scenes
+  count as escaping (sky / parent radiance). Suggest returning the current t (treat as hit) or a distinct value.
+- (viewer, FYI) Primary visibility no longer uses the SDF provider's map/trace: analytic scenes raymarch the exact
+  `sceneStatic ∪ sceneDynamic`; mesh scenes rasterise `sdf.mesh` (positions/indices/triMat, vertex-pulled from
+  textures, smooth normals except across >32° edges) into a G-buffer and composite `sceneDynamic` by raymarching,
+  depth-tested against the raster. GI/shadow/reflection rays still use `trace()`/`map()`. Lookups from exact hits are
+  offset by max(5 mm, ½ voxel). `state.primary = 'exact' | 'sdf'` (URL `primary=`) shows the SDF view on purpose.
+  The viewer relies on `sdf.mesh` being the loaded mesh object (it is today).
+- (solver → sdf) baked `sdfVolD()` returns a positive (empty-space) distance outside the bake volume even when the
+  boundary voxel is inside solid, so in closed scenes rays that start or end up outside the room's walls escape to
+  sky. The solver now guards its own interval traces, but viewer/reference rays and `trace()` users are still
+  affected. Suggest `return o>0. ? (d<0. ? d-o : max(o,d-o)) : d;` (outside stays solid if the boundary is solid).
+- (sdf) Done: trace() step exhaustion = hit (192 steps, near-surface step floor ⅛ voxel); out-of-volume solid stays
+  solid (GLSL + CPU); `sdf.mesh` exposes the loaded mesh incl. `uvs`, `normals`, `materials[i].baseColorTex` (URL) for
+  the viewer's raster pass (documented in the SDF provider section).
+- (solver → scenes, courtyard) Arcade/indoor floor speckle: the ground plane (id 0, terracotta) and the bottom face of
+  the north wing box (id 1, sandstone) coincide at y=0 because the arcade/room cut-outs stop exactly at y=0, so
+  map() ties and opU picks the material per pixel (44% terracotta on the arcade floor; same with sdf=analytic).
+  Lighting/irradiance/direct views are smooth. Fix in courtyard.js (JS sdf + GLSL): extend the interior cut-outs
+  below the ground (e.g. ground room, upper-room not needed, arcade, doors and the west-wing interior/doorways start
+  at y=-0.1), or start the wing boxes at y=-0.1 so the wing is solid below the floor and its face is never at y=0.

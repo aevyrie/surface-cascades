@@ -1,0 +1,5 @@
+proto/assets/
+bevy-port/target/
+.gpu-lock/
+*.png
+.DS_Store
