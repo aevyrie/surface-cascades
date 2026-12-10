@@ -28,6 +28,8 @@ struct Gi {
     capture: Option<(String, wgpu::Buffer, UVec2, u32, std::sync::Arc<std::sync::atomic::AtomicU8>)>,
     capture_tex: Option<wgpu::Texture>,
     captured: Vec<String>,
+    /// raw per-frame dumps in flight (FrameState::capture_now)
+    raw_caps: Vec<(String, wgpu::Buffer, UVec2, u32, std::sync::Arc<std::sync::atomic::AtomicU8>)>,
 }
 
 pub struct GiRenderPlugin {
@@ -65,7 +67,7 @@ fn prepare_gi(
         let view = ViewPasses::new(wdev, &queue, &solver.prelude.clone(), &solver, init.raster.as_ref(), (init.ref_opts, init.time_dep, init.diag), init.vskip);
         info!("GPU setup (buffers + pipeline compile): {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         let timer = GpuTimer::new(wdev, &queue, &perf.0);
-        commands.insert_resource(Gi { solver, view, timer, frame: FrameState::default(), have_image: false, capture: None, capture_tex: None, captured: vec![] });
+        commands.insert_resource(Gi { solver, view, timer, frame: FrameState::default(), have_image: false, capture: None, capture_tex: None, captured: vec![], raw_caps: vec![] });
         commands.remove_resource::<SolverInit>();
         return;
     };
@@ -157,6 +159,23 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>) {
     }
     if gi.have_image {
         gi.view.encode(enc, &mut gi.timer, &gi.solver, &gi.frame);
+        for path in std::mem::take(&mut gi.frame.capture_now) {
+            let Some(tex) = gi.capture_tex.clone() else { break };
+            let res = gi.frame.res;
+            let row = (res.x * 8).div_ceil(256) * 256;
+            let buf = ctx.render_device().wgpu_device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("raw capture"),
+                size: row as u64 * res.y as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            ctx.command_encoder().copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } },
+                wgpu::Extent3d { width: res.x, height: res.y, depth_or_array_layers: 1 },
+            );
+            gi.raw_caps.push((path, buf, res, row, Default::default()));
+        }
         // offscreen capture (scripted runs whose window isn't composited)
         if let (Some(path), Some(tex), None) = (gi.frame.capture.clone(), gi.capture_tex.as_ref(), gi.capture.as_ref()) {
             if !gi.captured.contains(&path) {
@@ -187,6 +206,7 @@ fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Re
     let Some(mut gi) = gi else { return };
     gi.timer.after_submit(&perf.0);
     gi.view.reference.after_submit(&perf.0);
+    save_raw_captures(&mut gi);
     if let Some(done) = save_capture(&mut gi) {
         let mut f = shared.0.lock().unwrap();
         if f.capture.as_deref() == Some(done.as_str()) {
@@ -194,8 +214,40 @@ fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Re
         }
     }
     // benchmarks wait for the GPU every frame, so every frame is timed (and none queue up behind slow ones)
-    let wait = gi.frame.bench != 0;
+    // BENCH_PIPELINED=1: no wait (CPU and GPU overlap as in interactive use; some frames may go untimed)
+    let wait = gi.frame.bench != 0 && !*BENCH_PIPELINED;
     let _ = device.wgpu_device().poll(if wait { wgpu::PollType::wait_indefinitely() } else { wgpu::PollType::Poll });
+}
+
+/// Raw dumps: map after submit, then write header (width, height: u32 LE) + unpadded Rgba16Float rows.
+fn save_raw_captures(gi: &mut Gi) {
+    use std::sync::atomic::Ordering;
+    gi.raw_caps.retain(|(path, buf, res, row, st)| match st.load(Ordering::Acquire) {
+        0 => {
+            st.store(1, Ordering::Release);
+            let s2 = st.clone();
+            buf.slice(..).map_async(wgpu::MapMode::Read, move |r| s2.store(if r.is_ok() { 2 } else { 3 }, Ordering::Release));
+            true
+        }
+        2 => {
+            let mut out = Vec::with_capacity(8 + (res.x * res.y * 8) as usize);
+            out.extend_from_slice(&res.x.to_le_bytes());
+            out.extend_from_slice(&res.y.to_le_bytes());
+            {
+                let data = buf.slice(..).get_mapped_range().expect("raw capture mapped");
+                for y in 0..res.y {
+                    out.extend_from_slice(&data[(y * row) as usize..(y * row + res.x * 8) as usize]);
+                }
+            }
+            buf.unmap();
+            if let Err(e) = std::fs::write(path, out) {
+                println!("raw capture {path}: {e}");
+            }
+            false
+        }
+        3 => false,
+        _ => true,
+    });
 }
 
 /// Map the capture buffer after submit; once mapped, write the PNG (linear Rgba16Float -> sRGB 8-bit).
@@ -263,3 +315,5 @@ fn save_capture(gi: &mut Gi) -> Option<String> {
     }
     None
 }
+
+static BENCH_PIPELINED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BENCH_PIPELINED").is_some_and(|v| v != "0"));

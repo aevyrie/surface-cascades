@@ -19,6 +19,7 @@ fn upper_quad(pk: i32, puv: vec2u) -> vec3f {
   return upper_texel(pk, puv) + upper_texel(pk, puv + vec2u(1u, 0u)) + upper_texel(pk, puv + vec2u(0u, 1u)) + upper_texel(pk, puv + vec2u(1u, 1u));
 }
 
+const CONE_K: f32 = 0.;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let A = lvl.a[casc.lv]; let C = lvl.c[casc.lv];
@@ -32,6 +33,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     fresh = f32(e & 1u);
     i = (e >> 1u) * rr + i % rr;
   } else if (i >= u32(A.w) * rr) { return; }
+  // cone tracing: a direction's texel covers ~4π/r² sr, half-angle ~sqrt(π)/r; CONE_K scales it (solver.rs, CASC_CONE)
+  g_cone = CONE_K * 1.7725 / f32(r);
   let k = i / rr; let j = i % rr; let uv = vec2u(j % r, j / r);
   let d = oct_dec((vec2f(uv) + .5) / f32(r) * 2. - 1.);
   let P = g_pn[A.z + i32(k)].xyz;

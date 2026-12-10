@@ -28,6 +28,8 @@ pub struct FrameState {
     pub near_res: u32,
     pub near_dist: f32,
     pub near_hist: u32,
+    /// master temporal switch: false = no history reused anywhere (cascade blend, near-field accumulation, quad reuse)
+    pub history: bool,
     pub near_lv: u32,
     /// primary visibility: 0 exact scene_static ∪ scene_dynamic, 1 SDF provider trace, 2 mesh raster G-buffer
     pub primary: u32,
@@ -52,6 +54,8 @@ pub struct FrameState {
     pub bench: u8,
     /// scripted runs: save the output image (read back from the GPU, without the HUD) to this path
     pub capture: Option<String>,
+    /// raw dump of this frame's output (Rgba16Float rows, header: width, height as u32), e.g. the ghost test
+    pub capture_now: Vec<String>,
     pub scene: SceneUniforms,
     // camera
     pub eye: Vec3,

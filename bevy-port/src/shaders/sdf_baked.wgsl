@@ -51,7 +51,7 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
       let q = ro + rd * t; d = sdf_vol_d(q);
       if (dyn - (t - t_e) <= d) { dyn = scene_dynamic(q).x; t_e = t; d = min(d, dyn); }
     }
-    if (d < .002) { return t; }
+    if (d < max(.002, g_cone * t)) { return t; }
     t += max(d, min(hmin, d * 4.)); if (t > tmax) { return -1.; }
   }
   return t;

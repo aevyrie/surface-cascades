@@ -101,6 +101,11 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, levels: &[Level], links: Vec<
             LOOKUP_WGSL,
         ]
         .join("\n");
+    // LIGHT_CUT=x overrides the negligible-light cutoff (lookup.wgsl; 0 = every light, A/B)
+    let prelude = match std::env::var("LIGHT_CUT").ok().and_then(|v| v.parse::<f32>().ok()) {
+        Some(c) => prelude.replace("const LIGHT_CUT: f32 = .004;", &format!("const LIGHT_CUT: f32 = {c:?};")),
+        None => prelude,
+    };
     let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
     SolverInit {
         prelude,
@@ -467,7 +472,8 @@ impl Solver {
         let casc_pipe = compute_pipeline(
             device,
             "cascade",
-            &format!("{}\n{}\n{}", prelude, include_str!("shaders/hit.wgsl"), include_str!("shaders/cascade.wgsl")),
+            &format!("{}\n{}\n{}", prelude, include_str!("shaders/hit.wgsl"), include_str!("shaders/cascade.wgsl"))
+                .replace("const CONE_K: f32 = 0.;", &format!("const CONE_K: f32 = {:?};", std::env::var("CASC_CONE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0))),
             &[&g0_layout, &casc_layout],
         );
         let irr_pipe = compute_pipeline(

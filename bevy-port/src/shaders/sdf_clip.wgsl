@@ -59,7 +59,7 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
   var t = tmin;
   for (var i = 0; i < 192; i++) {
     var h: f32; let d = map_dh(ro + rd * t, &h);
-    if (d < .002) { return t; }
+    if (d < max(.002, g_cone * t)) { return t; }
     t += max(d, min(.125 * h, d * 4.)); if (t > tmax) { return -1.; }
   }
   return t;

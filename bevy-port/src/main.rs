@@ -161,6 +161,7 @@ fn parse_args() -> Args {
             "--diff-scale" => a.opts.diff_scale = Some(num(&mut it, "--diff-scale")),
             "--split" => a.opts.split = Some(num(&mut it, "--split")),
             "--freeze-time" => a.opts.freeze_time = Some(num(&mut it, "--freeze-time")),
+            "--ghost" => a.opts.ghost = it.next(),
             "--ref-scale" => a.ref_opts.scale = num(&mut it, "--ref-scale"),
             "--ref-budget" => a.ref_opts.budget_ms = num(&mut it, "--ref-budget"),
             "--ref-samples" => a.ref_opts.max_samples = num(&mut it, "--ref-samples"),

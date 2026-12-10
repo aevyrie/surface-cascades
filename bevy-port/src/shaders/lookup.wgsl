@@ -169,6 +169,7 @@ fn sphere_illum(cos_t: f32, sin_a: f32) -> f32 {
 var<private> g_vis: array<f32, 9>;
 var<private> g_vis_rec: bool = false;
 var<private> g_vis_ok: bool = false;
+const LIGHT_CUT: f32 = .004;
 fn direct_light(p: vec3f, n: vec3f) -> vec3f {
   if (frame.direct == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * .01;
@@ -182,9 +183,12 @@ fn direct_light(p: vec3f, n: vec3f) -> vec3f {
     let sin_a = min(R / max(D, 1e-3), .999);
     let f = sphere_illum(dot(n, l), sin_a);
     if (f <= 0.) { continue; }
+    // negligible lights (far away; below LIGHT_CUT irradiance, faded in up to 2x) are dropped before their shadow ray
+    let Ei = frame.light_col[i].xyz * f; let w = smoothstep(LIGHT_CUT, 2. * LIGHT_CUT, dot(Ei, vec3f(.2126, .7152, .0722)));
+    if (w <= 0.) { continue; }
     var sh = 1.;
     if ((VSKIP & 2u) == 0u) { sh = soft_shadow(ro, l, max(D - R, .01), sin_a / sqrt(1. - sin_a * sin_a)); }
-    E += frame.light_col[i].xyz * f * sh;
+    E += Ei * (w * sh);
     if (g_vis_rec) { g_vis[i] = sh; }
   }
   return E;
@@ -231,6 +235,8 @@ fn rad_from(ls: i32, p: vec3f, n: vec3f, dir: vec3f, lf: f32) -> vec3f {
 fn radiance_at(p: vec3f, n: vec3f, dir: vec3f, rough: f32) -> vec3f {
   let a = rough * rough; let lobe = max(2.5 * a, .01);   // full lobe width (rad)
   let lf = log2(.89 / lobe);                              // .89 rad ~ texel width at r=4 (cascade 0)
+  // lobes wider than cascade 0's texel (lf <= -1) are irradiance only: skip the radiance walk (its weight is 0)
+  if (lf <= -1.) { return irr_at(p, n, false) / PI; }
   let lo = lod_level(p); let la = i32(lo); let fb = lo - f32(la);
   var Lr = rad_from(la, p, n, dir, lf);
   if (fb > .001) { Lr = mix(Lr, rad_from(min(la + 1, lvl.num.x - 1), p, n, dir, lf), fb); }

@@ -1,7 +1,11 @@
 // Control panel + HUD for the Bevy/WebGPU build, mirroring proto/main.js (buildControls) and its timing HUD.
 // URL parameters are the proto names (scene, interp, temporal, near, nearRays, view, debug, probes, ...); the Rust
 // side reads them at startup, and UI changes are written back so a reload keeps them.
-import init, { rc_set, rc_state, rc_catalog } from './pkg/surface-rc.js';
+// The pkg is loaded with a build id in its URLs (web/build.sh writes pkg/build-id.txt), so a browser can never pair a
+// cached old surface-rc.js with a new wasm (or the reverse), whatever cache headers the server sends.
+const BUILD = await fetch('./pkg/build-id.txt', { cache: 'no-store' }).then(r => r.ok ? r.text() : '').catch(() => '');
+const V = encodeURIComponent(BUILD.trim() || String(Date.now()));
+const { default: init, rc_set, rc_state, rc_catalog } = await import(`./pkg/surface-rc.js?v=${V}`);
 
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -73,13 +77,17 @@ function buildControls(cat, st) {
   sceneRow(cat, st.scene);
   cur = st.controls; const c = cur;
   row('Interpolation', sel(cat.interp.map(m => [m, m]), 'interp'));
-  row('Temporal', ...sld(0, 0.98, 0.01, 'temporal', v => v.toFixed(2)));
+  // Temporal reuse off: every frame from scratch (no cascade blend, no near-field history, near field traced per pixel)
+  row('', chk('history'), ' Temporal reuse (off: raw per-frame result)');
+  row('Cascade blend', ...sld(0, 0.98, 0.01, 'temporal', v => v.toFixed(2)));
+  row('Near history', ...sld(1, 31, 1, 'nearHist', v => v + ' frames'));
   row('', chk('bounce'), ' Bounce lighting');
   row('', chk('light'), ' Moving objects / lights');
   row('', chk('direct'), ' Direct light');
   row('', chk('refl'), ' Reflection rays (low roughness)');
   row('Near field', sel([['0', 'probes only'], ['1', 'pixel trace (cascade −1)'], ['2', 'SDF AO × probes']], 'near'),
     ...sld(1, 16, 1, 'nearRays', v => v + ' rays'));
+  row('Near-field rate', sel([['2', 'quarter (one pixel per 2×2 per frame)'], ['1', 'every pixel']], 'nearRes'));
   row('', chk('movers'), ' Mover probes');
   row('', chk('lod'), ' Camera-relative LOD');
   row('LOD range', ...sld(1, 48, 0.5, 'lodR', v => v.toFixed(1) + ' m'));
@@ -141,7 +149,7 @@ async function main() {
 }
 
 try {
-  await init();
+  await init({ module_or_path: `./pkg/surface-rc_bg.wasm?v=${V}` });
 } catch (e) {
   // winit's web event loop exits init() with an exception used for control flow; anything else is real
   if (!String(e).includes('Using exceptions for control flow')) { $('status').textContent = 'error: ' + e; throw e; }

@@ -52,3 +52,7 @@ fn mesh_mat(i: u32) -> MeshMat { let o = 2 * lvl.num.y + 2 * i32(i); return Mesh
 
 // Flattened invocation index for 1D dispatches that may be split over y.
 fn flat_id(gid: vec3u, nwg: vec3u) -> u32 { return gid.x + gid.y * nwg.x * 64u; }
+
+// trace(): hit tolerance growing with distance, as a cone of half-angle ~g_cone (cascade rays: their direction's
+// footprint; 0 = exact, every other pass)
+var<private> g_cone: f32 = 0.;

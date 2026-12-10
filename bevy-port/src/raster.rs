@@ -13,6 +13,8 @@ use rayon::prelude::*;
 /// CPU-side raster payload (built in the main world, uploaded in the render world).
 const CLUSTER: u32 = 512;
 
+static SMALL_CULL: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| std::env::var("RASTER_SMALL").ok().and_then(|v| v.parse().ok()));
+
 #[derive(Clone, Copy)]
 pub struct Cluster {
     start: u32,
@@ -174,6 +176,20 @@ impl RasterData {
                 index.push(v as u32);
             }
         }
+        // vertices in order of first use by the (cluster-ordered) index buffer: vertex fetch stays local in memory
+        let mut remap = vec![u32::MAX; vp.len()];
+        let (mut vp2, mut vn2, mut vmat2) = (Vec::with_capacity(vp.len()), Vec::with_capacity(vp.len()), Vec::with_capacity(vp.len()));
+        for ix in index.iter_mut() {
+            let v = *ix as usize;
+            if remap[v] == u32::MAX {
+                remap[v] = vp2.len() as u32;
+                vp2.push(vp[v]);
+                vn2.push(vn[v]);
+                vmat2.push(vmat[v]);
+            }
+            *ix = remap[v];
+        }
+        let (vp, vn, vmat) = (vp2, vn2, vmat2);
         println!("raster: {} triangles, {} alpha-masked, {} clusters; {dup} vertices duplicated (shared across materials)", tri.len(), tri.len() - n_opaque as usize, clusters.len());
         Self { vp, vn, vmat, index, mats, tex_size: s, layers, n_opaque, clusters, n_tri: tri.len() as u32 }
     }
@@ -414,6 +430,12 @@ impl RasterPass {
             let d = c.center - eye;
             if planes.iter().any(|n| n.dot(d) < -c.radius) {
                 continue;
+            }
+            if let Some(px) = *SMALL_CULL {
+                // experiment: projected radius in pixels (800 px viewport height)
+                if c.radius / d.length().max(1e-3) / tan_h * 400.0 < px {
+                    continue;
+                }
             }
             match self.draw.last_mut() {
                 Some(last) if last.1 == c.start && c.start != self.n_opaque => last.1 = c.end,

@@ -146,6 +146,11 @@ impl ViewPasses {
         assert!(prelude.contains(VSKIP0), "VSKIP line missing from lookup.wgsl");
         let prelude = &prelude.replace(VSKIP0, &format!("const VSKIP: u32 = {vskip}u;"));
         let view_src = format!("{prelude}\n{}", include_str!("shaders/view.wgsl"));
+        // NEAR_NB_GAMMA=x: near-history neighbourhood clip width (tuning; view.wgsl NB_GAMMA, 1e9 = no clipping)
+        let view_src = match std::env::var("NEAR_NB_GAMMA").ok().and_then(|v| v.parse::<f32>().ok()) {
+            Some(g) => view_src.replace("const NB_GAMMA: f32 = 1.5;", &format!("const NB_GAMMA: f32 = {g:?};")),
+            None => view_src,
+        };
         assert!(view_src.contains(DBG0) && view_src.contains(PRIM0), "view.wgsl specialization lines missing");
         let ov_pipe = compute_pipeline(
             device,
@@ -214,10 +219,11 @@ impl ViewPasses {
             prev_rt: pc[1].extend(0.0).to_array(),
             prev_up: pc[2].extend(0.0).to_array(),
             prev_fw: pc[3].extend(0.0).to_array(),
-            near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), f.near_hist.clamp(1, 31)],
+            // history off: one frame of near-field accumulation, nothing reprojected, per-pixel trace (no quad reuse)
+            near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), if f.history { f.near_hist.clamp(1, 31) } else { 1 }],
             // w: which half of the history buffer is read this frame (the bind group encode uses: cur after the flip)
-            misc: [self.frame_no, ok, f.primary, (self.cur ^ 1) as u32],
-            near_dist: [f.near_dist, (f.near == 1 && f.near_res >= 2) as u32 as f32, 0.0, 0.0],
+            misc: [self.frame_no, ok * f.history as u32, f.primary, (self.cur ^ 1) as u32],
+            near_dist: [f.near_dist, (f.near == 1 && f.near_res >= 2 && f.history) as u32 as f32, 0.0, 0.0],
         };
         queue.write_buffer(&self.view_u, 0, bytemuck::bytes_of(&u));
         let c = MOVER_PROBE_COLOR;
@@ -317,7 +323,7 @@ impl ViewPasses {
             let wg = if b { self.view_ab.as_ref().unwrap().2 } else { self.view_wg };
             pass.dispatch_workgroups(t.res.x.div_ceil(wg.0), t.res.y.div_ceil(wg.1), 1);
         }
-        if let (1, 2.., Some(pipe)) = (f.near, f.near_res, &self.near_pipe) {
+        if let (1, 2.., true, Some(pipe)) = (f.near, f.near_res, f.history, &self.near_pipe) {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace"), timestamp_writes: timer.writes("near trace") });
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, &solver.g0, &[]);
@@ -356,6 +362,9 @@ pub const DEBUG_VIEWS: [&str; 9] = [
 ];
 
 /// UI toggles (the checkboxes/sliders of index.html) and orbit camera.
+/// near-field history length (frames) by default; the neighbourhood clamp in near_indirect keeps it from ghosting
+pub const NEAR_HIST_DEFAULT: u32 = 31;
+
 #[derive(Resource)]
 pub struct Controls {
     pub light_on: bool,
@@ -371,6 +380,10 @@ pub struct Controls {
     pub near: u32,
     pub near_rays: u32,
     pub near_res: u32,
+    /// master temporal switch (UI: Temporal reuse, key T): off = every frame from scratch, no history anywhere
+    pub history: bool,
+    /// near-field history length in frames (1..31; ignored when `history` is off)
+    pub near_hist: u32,
     /// primary visibility: 0 exact (or raster for mesh scenes), 1 sdf
     pub primary_sdf: bool,
     /// camera-relative LOD (proto lod/lodR/lodRR/lodRate/lodHit)
@@ -426,7 +439,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "fly": c.fly, "speed": c.speed,
         "controls": {
             "interp": INTERP_MODES[c.interp as usize], "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "refl": c.refl, "expo": c.expo, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res,
+            "direct": c.direct, "refl": c.refl, "expo": c.expo, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodR": c.lod_r, "lodRR": c.lod_rr,
             "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "moverContact": c.mover_contact, "freezeCascades": c.freeze, "freeze": c.time_frozen.is_some(),
@@ -456,6 +469,8 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "near" => match u() { Some(x) if x <= 2 => c.near = x, _ => return false },
         "nearRays" | "near-rays" => match u() { Some(x) => c.near_rays = x.clamp(1, 16), None => return false },
         "nearRes" | "near-res" => match u() { Some(x) => c.near_res = x.clamp(1, 2), None => return false },
+        "history" => c.history = b(),
+        "nearHist" | "near-hist" => match u() { Some(x) => c.near_hist = x.clamp(1, 31), None => return false },
         "primary" => c.primary_sdf = v == "sdf",
         "lod" => c.lod = b(),
         "lodR" | "lod-r" => match f() { Some(x) => c.lod_r = x.max(0.5), None => return false },
@@ -620,6 +635,8 @@ pub struct CliOpts {
     pub diff_scale: Option<f32>,
     pub split: Option<f32>,
     pub freeze_time: Option<f64>,
+    /// ghost test (--ghost cam|light:<prefix>): step response of the near-field history, see ghost_test
+    pub ghost: Option<String>,
     /// benchmark: run the camera path for this many seconds, print the summary and exit
     pub bench: Option<f32>,
     /// bench camera path: sweep (proto benchPose), orbit (2 fast turns, distance pulsing through LOD levels), fly
@@ -665,7 +682,7 @@ impl Plugin for ViewerPlugin {
             .insert_resource(self.frame.clone())
             .insert_resource(PerfRes(self.perf.clone()))
             .add_systems(Startup, setup)
-            .add_systems(Update, (apply_queued, keys, orbit, bench_frame, (resize_output, publish_state).chain(), hud, auto_shot).chain());
+            .add_systems(Update, (apply_queued, keys, orbit, bench_frame, (resize_output, publish_state, ghost_test).chain(), hud, auto_shot).chain());
     }
 }
 
@@ -700,6 +717,8 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         near: o.near.unwrap_or(1),
         near_rays: o.near_rays.unwrap_or(4),
         near_res: o.near_res.unwrap_or(2),
+        history: true,
+        near_hist: NEAR_HIST_DEFAULT,
         primary_sdf: o.primary_sdf,
         lod: o.lod.unwrap_or(true),
         lod_r: o.lod_r.unwrap_or(cfg.lod_r),
@@ -760,7 +779,7 @@ fn keys(
         c.interp = (c.interp + 1) % INTERP_MODES.len() as u32;
     }
     if kb.just_pressed(KeyCode::KeyT) {
-        c.temporal = match c.temporal { t if t < 0.25 => 0.5, t if t < 0.75 => 0.9, _ => 0.0 };
+        c.history = !c.history;
     }
     if kb.just_pressed(KeyCode::KeyB) {
         c.bounce = !c.bounce;
@@ -956,7 +975,9 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.light_on = c.light_on;
     f.bounce = c.bounce;
     f.interp = c.interp;
-    f.temporal = c.temporal;
+    // temporal off: no history anywhere (the cascade blend too)
+    f.temporal = if c.history { c.temporal } else { 0.0 };
+    f.history = c.history;
     f.direct = c.direct;
     f.expo = c.expo;
     f.probes = c.probes;
@@ -966,7 +987,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.near_rays = c.near_rays;
     f.near_res = c.near_res;
     f.near_dist = 1.0;
-    f.near_hist = 16;
+    f.near_hist = c.near_hist;
     f.near_lv = 1;
     f.primary = if c.primary_sdf { 1 } else if cfg.raster { 2 } else { 0 };
     f.lod = c.lod;
@@ -1015,9 +1036,11 @@ fn hud(
     let res = shared.0.lock().unwrap().res;
     let mut s = format!("{}  {}x{}\n", cfg.scene_name, res.x, res.y);
     s += &format!(
-        "[V] interp {:<5} [T] temporal {:.2}  [B] bounce {}\n[L] light {}  [D] direct {}  [F] freeze {}  [R] refl {}\n[N] near {}  [M] {} rays  [K] primary {}\n[O] LOD {} R {:.1} m  [J] rate {}^i  [U] mover probes {}\n[G] view {}  [C] cam {}  [Z] time {}\n[X] {} [Y] diff {} [,/.] {:.2}\n[P/1-{}] probes {}  [ / ] expo {:.2}  [H] hud\n",
+        "[V] interp {:<5} [T] temporal {} (blend {:.2}, near {} fr)  [B] bounce {}\n[L] light {}  [D] direct {}  [F] freeze {}  [R] refl {}\n[N] near {}  [M] {} rays  [K] primary {}\n[O] LOD {} R {:.1} m  [J] rate {}^i  [U] mover probes {}\n[G] view {}  [C] cam {}  [Z] time {}\n[X] {} [Y] diff {} [,/.] {:.2}\n[P/1-{}] probes {}  [ / ] expo {:.2}  [H] hud\n",
         INTERP_MODES[c.interp as usize],
+        on(c.history),
         c.temporal,
+        c.near_hist,
         on(c.bounce),
         on(c.light_on),
         on(c.direct),
@@ -1132,6 +1155,42 @@ fn auto_shot(
         } else if p.ref_samples > 0 {
             println!("PERF reference {} spp ({}x{})", p.ref_samples, p.ref_res[0], p.ref_res[1]);
         }
+        exit.write(AppExit::Success);
+    }
+}
+
+/// Ghost test (--ghost cam|light:<prefix>): animation time frozen, GHOST_N0 frames to converge, then one step:
+/// `cam` turns the orbit camera by 20°, `light` jumps animation time by 1.5 s (the lamp and car move). Raw frames
+/// (<prefix>_<k>.f16, see FrameState::capture_now) are dumped just before the step (k = pre), at k = 1, 2, 4, 8, 16,
+/// 32 frames after it, and 4 times once converged again (conv_0..3, 3 frames apart: their mean is the reference,
+/// their spread the noise floor).
+/// web/ghost.py compares them.
+const GHOST_N0: u32 = 400;
+fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, mut exit: MessageWriter<AppExit>) {
+    let Some(spec) = &cfg.opts.ghost else { return };
+    let (mode, prefix) = spec.split_once(':').unwrap_or_else(|| panic!("--ghost needs cam:<prefix> or light:<prefix>"));
+    *n += 1;
+    if *n == 1 && c.time_frozen.is_none() {
+        c.time_frozen = Some(cfg.opts.freeze_time.unwrap_or(1000.0));
+    }
+    let k = *n as i64 - GHOST_N0 as i64; // frame published now relative to the step (1 = first frame after it)
+    let name = match k {
+        0 => Some("pre".to_string()),
+        1 | 2 | 4 | 8 | 16 | 32 => Some(k.to_string()),
+        600 | 603 | 606 | 609 => Some(format!("conv_{}", (k - 600) / 3)),
+        _ => None,
+    };
+    if let Some(name) = name {
+        shared.0.lock().unwrap().capture_now.push(format!("{prefix}_{name}.f16"));
+    }
+    if k == 0 {
+        match mode {
+            "cam" => c.yaw += 20f32.to_radians(),
+            "light" => c.time_frozen = Some(c.time_frozen.unwrap_or(1000.0) + 1500.0),
+            m => panic!("--ghost mode must be cam or light, not {m}"),
+        }
+    }
+    if k >= 620 {
         exit.write(AppExit::Success);
     }
 }
@@ -1315,6 +1374,9 @@ fn finish_bench(b: &Bench, cfg: &ViewerConfig, log: &[Vec<(String, f64)>], res: 
     }
     let mut cpu = b.cpu_ms.clone();
     let (cavg, c50, c95, cmax) = stat(&mut cpu);
+    // presented frames: a frame interval over 1.5 vsync periods (25 ms at 60 Hz) is a dropped frame
+    let dropped = b.cpu_ms.iter().filter(|&&x| x > 25.0).count();
+    println!("BENCH   dropped frames (interval > 25 ms): {dropped} of {}", b.cpu_ms.len());
     println!("BENCH   {:<18} {cavg:>8.3} {c50:>8.3} {c95:>8.3} {cmax:>8.3}", "frame (CPU)");
     let tot = passes.get("total").cloned().unwrap_or_default();
     println!("BENCH-SUMMARY {} gpu_avg {:.3} gpu_p95 {:.3} frame_avg {:.3}", cfg.scene_key, tot["avg"].as_f64().unwrap_or(0.0), tot["p95"].as_f64().unwrap_or(0.0), cavg);

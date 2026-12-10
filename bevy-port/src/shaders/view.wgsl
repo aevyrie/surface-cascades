@@ -98,6 +98,11 @@ fn pack_n(n: vec3f) -> f32 { return bitcast<f32>(pack2x16snorm(oct_enc(n))); }
 fn unpack_n(w: f32) -> vec3f { return oct_dec(unpack2x16snorm(bitcast<u32>(w))); }
 // Quarter-rate near field: the previous frame's near_main results of the 2x2 quads around p's reprojected pixel,
 // weighted bilinearly and by surface match (the traced pixel's position/normal against this pixel's). x < 0: none.
+var<private> g_nb_ok: bool = false;
+var<private> g_nb_lo: vec3f;
+var<private> g_nb_hi: vec3f;
+// neighbourhood clip width in standard deviations of the current quad samples (NEAR_NB_GAMMA, viewer.rs)
+const NB_GAMMA: f32 = 1.5;
 fn near_from_quads(p: vec3f, pn: vec3f, n: vec3f) -> vec4f {
   let d = p - vu.prev_eye.xyz; let z = dot(d, vu.prev_fw.xyz);
   if (z <= 0. || vu.misc.y == 0u) { return vec4f(-1.); }
@@ -107,16 +112,31 @@ fn near_from_quads(p: vec3f, pn: vec3f, n: vec3f) -> vec4f {
   let qf = (pf - .5) * .5; let q0 = vec2i(floor(qf)); let f = qf - vec2f(q0);
   let nq = vec2i(quads()); let fp = 2. * length(p - frame.eye.xyz) * frame.tan_h / res.y;   // pixel footprint
   var acc = vec3f(0.); var ws = 0.;
-  for (var j = 0; j < 4; j++) {
-    let o = vec2i(j & 1, j >> 1); let q = q0 + o;
+  // 4x4 quads: the inner 2x2 give the bilinear estimate; every quad on the same surface (looser footprint) feeds the
+  // neighbourhood moments that bound the reprojected history in near_indirect (variance clipping)
+  var m1 = vec3f(0.); var m2 = vec3f(0.); var mn = 0.;
+  for (var j = 0; j < 16; j++) {
+    let o = vec2i(j & 3, j >> 2) - 1; let q = q0 + o;
     if (any(q < vec2i(0)) || any(q >= nq)) { continue; }
     let k = 3u * npx() + 2u * u32(q.y * nq.x + q.x);
     let s = hist[k + 1u];
     if (s.x > 1e29) { continue; }
     let dp = s.xyz - pn;
-    if (abs(dot(dp, n)) > 1.5 * fp + .01 || length(dp) > 6. * fp + .03 || dot(unpack_n(s.w), n) < .8) { continue; }
-    let w = mix(1. - f.x, f.x, f32(o.x)) * mix(1. - f.y, f.y, f32(o.y)) + 1e-3;
-    acc += w * hist[k].rgb; ws += w;
+    let inner = all(o >= vec2i(0)) && all(o <= vec2i(1));
+    let sc = select(2., 1., inner);
+    if (abs(dot(dp, n)) > sc * 1.5 * fp + .01 || length(dp) > sc * 6. * fp + .03 || dot(unpack_n(s.w), n) < .8) { continue; }
+    let v = hist[k].rgb;
+    m1 += v; m2 += v * v; mn += 1.;
+    if (inner) {
+      let w = mix(1. - f.x, f.x, f32(o.x)) * mix(1. - f.y, f.y, f32(o.y)) + 1e-3;
+      acc += w * v; ws += w;
+    }
+  }
+  g_nb_ok = mn >= 4.;
+  if (g_nb_ok) {
+    let mu = m1 / mn; let sd = sqrt(max(m2 / mn - mu * mu, vec3f(0.)));
+    let r = NB_GAMMA * sd + .05 * mu + .002;
+    g_nb_lo = mu - r; g_nb_hi = mu + r;
   }
   if (ws <= 0.) { return vec4f(-1.); }
   return vec4f(acc / ws, 1.);
@@ -233,6 +253,14 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
         if (h.a >= 0. && abs(floor(h.a / 32.) / 1024. - dn) < .01 + .02 * dn) { cnt = h.a % 32.; H = h.rgb; }
       }
     }
+  }
+  // history outside the current neighbourhood (lighting changed, moved object, wrong surface): clip it into the
+  // range, and when the clip was large restart the average from few frames so the new value takes over quickly
+  if (cnt > 0. && g_nb_ok) {
+    let Hc = clamp(H, g_nb_lo, g_nb_hi);
+    let moved = length(Hc - H) / (length(Hc) + .01);
+    if (moved > .1) { cnt = min(cnt, 3.); }
+    H = Hc;
   }
   cnt = min(cnt + 1., f32(vu.near.w));
   E = mix(H, E, 1. / cnt);

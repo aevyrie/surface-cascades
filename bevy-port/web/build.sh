@@ -7,8 +7,10 @@ set -e
 cd "$(dirname "$0")/.."
 cargo build --profile web --target wasm32-unknown-unknown
 wasm-bindgen --target web --no-typescript --out-dir web/pkg target/wasm32-unknown-unknown/web/surface-rc.wasm
+# build id: app.js loads the pkg with it in the URL (no stale js/wasm pairs from the browser cache)
+shasum web/pkg/surface-rc_bg.wasm web/pkg/surface-rc.js | shasum | cut -c1-16 > web/pkg/build-id.txt
 ls -lh web/pkg/*.wasm
 [[ "$1" == "--no-serve" ]] && exit 0
 # Serve bevy-port/ itself: the page is web/, scene assets are fetched from assets/ (paths as in the scenes).
 echo "open http://localhost:8080/web/?scene=cornell"
-exec python3 -m http.server 8080 --bind 127.0.0.1
+exec python3 web/serve.py 8080

@@ -8,7 +8,7 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
   var t = tmin;
   for (var i = 0; i < 128; i++) {
     let d = map(ro + rd * t).x;
-    if (d < .002) { return t; }
+    if (d < max(.002, g_cone * t)) { return t; }
     t += d;
     if (t > tmax) { return -1.; }
   }
