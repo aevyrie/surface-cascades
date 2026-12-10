@@ -2,6 +2,7 @@
 // Also provides the lookups the viewer (and bounce light) use: irrAt, directLight, radianceAt. See INTERFACES.md.
 import { HEADER, VS_FULL, program, U, dataTex, rtTex, bindT, drawFull } from './gl.js';
 import { PW } from './linker.js';
+import { createMovers, MOVER_STUB } from './movers.js';
 
 const MAXLV = 8;
 const IW = 4096;   // index atlas width; cells are stored linearly and wrap across rows (no dims.x*dims.z limit)
@@ -109,11 +110,12 @@ vec3 irrLv(int lv, vec3 p, vec3 n, bool vis){
   return E;
 }
 // Cascade-0 irradiance (or, with LOD, the finest active level at p, blended across range boundaries).
+vec3 moverIrr(vec3 p, vec3 n, vec3 E);   // movers.js: viewer-side mover probes (identity in solver passes)
 vec3 irrAt(vec3 p, vec3 n, bool vis){
   float lo=lodLevel(p); int la=int(lo); float fb=lo-float(la);
   vec3 E=irrLv(la,p,n,vis);
   if(fb>.001) E=mix(E,irrLv(min(la+1,uNumLv-1),p,n,vis),fb);
-  return E;
+  return moverIrr(p,n,E);
 }
 
 // Debug helpers for the viewer: number of usable cascade-0 probes around p, and the nearest probe's normal.
@@ -257,6 +259,7 @@ vec3 radLevelSum(int lv, vec3 p, vec3 n, vec3 dirs[16], float w[16], int nd){
 // Ray-hit helpers shared by the cascade and LOD near-field passes.
 const HIT_GLSL = `
 uniform bool uBounce; uniform vec3 uBMin, uBMax;
+uniform bool uLodHitC0;   // LOD: bounce at ray hits reads cascade-0 irradiance everywhere (stale outside its range)
 // Interval trace. A start point behind a wall (the interval skips the wall) counts as a hit at the start: inside
 // solid, or outside the scene bounds where the boundary is solid (a baked SDF reports empty space outside its
 // volume, which made those rays escape to sky = 0 and lose energy in closed scenes).
@@ -275,7 +278,7 @@ vec3 shadeHit(vec3 q){
   if(dot(alb,alb)>0.){
     vec3 n=calcN(q);
     vec3 E=directLight(q,n);
-    if(uBounce) E+=irrAt(q+n*.01,n,false);
+    if(uBounce) E+=uLodHitC0?irrLv(0,q+n*.01,n,false):irrAt(q+n*.01,n,false);
     L+=alb*E/RC_PI;
   }
   return L;
@@ -452,7 +455,7 @@ export function createSolver(gl, { scene, sdf, levels, links, bounds }) {
   if (levels.length > MAXLV) throw new Error('solver supports at most ' + MAXLV + ' levels');
   const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
   const TW = Math.min(8192, maxTex);                  // radiance texture width (power of two)
-  const prelude = HEADER + scene.glsl + sdf.glsl + LOOKUP_GLSL;
+  const prelude = HEADER + scene.glsl + sdf.glsl + LOOKUP_GLSL + MOVER_STUB;
   const L0 = scene.probes.l0 ?? levels[0].s * 1.92;
   // Top cascade ray end: scene-provided, else the bounds diagonal.
   const maxRay = scene.probes.maxRay ?? scene.probes.maxRange ?? Math.hypot(...bounds.size);
@@ -631,6 +634,7 @@ export function createSolver(gl, { scene, sdf, levels, links, bounds }) {
     gl.useProgram(prog);
     scene.bind(gl, prog, state); sdf.bind(gl, prog); bindLookup(prog);
     gl.uniform1i(U(gl, prog, 'uBounce'), state.bounce ? 1 : 0);
+    gl.uniform1i(U(gl, prog, 'uLodHitC0'), lod.on && state.lodHit === 'c0' ? 1 : 0);
     gl.uniform1i(U(gl, prog, 'uMode'), mode);
     gl.uniform1f(U(gl, prog, 'uTemporal'), temporal);
     gl.uniform3fv(U(gl, prog, 'uBMin'), bounds.min);
@@ -690,6 +694,7 @@ export function createSolver(gl, { scene, sdf, levels, links, bounds }) {
     gl.useProgram(pNear);
     scene.bind(gl, pNear, state); sdf.bind(gl, pNear); bindLookup(pNear);
     gl.uniform1i(U(gl, pNear, 'uBounce'), state.bounce ? 1 : 0);
+    gl.uniform1i(U(gl, pNear, 'uLodHitC0'), lod.on && state.lodHit === 'c0' ? 1 : 0);
     gl.uniform3fv(U(gl, pNear, 'uBMin'), bounds.min);
     gl.uniform3fv(U(gl, pNear, 'uBMax'), bounds.min.map((v, i) => v + bounds.size[i]));
     gl.uniform1i(U(gl, pNear, 'uNearBase'), nearBase); gl.uniform1i(U(gl, pNear, 'uNearCols'), nearCols);
@@ -806,7 +811,10 @@ export function createSolver(gl, { scene, sdf, levels, links, bounds }) {
     updateLod(state, perf, mode, temporal, Math.max(0, state.lodRR | 0));
   }
 
-  return { update, bindLookup, lookupGlsl: LOOKUP_GLSL, cascades, irrTex, radAll, interpModes: INTERP_MODES,
+  // Mover probes (movers.js): object-space cascade-0 probes, updated after the static cascades, read only by pixels.
+  const movers = createMovers(gl, { scene, cascades, bindLookup, sdf, bounds, prelude, hitGlsl: HIT_GLSL });
+  return { update: st => { update(st); movers.update(st); }, bindMovers: movers.bind, movers,
+    bindLookup, lookupGlsl: LOOKUP_GLSL + movers.glsl, cascades, irrTex, radAll, interpModes: INTERP_MODES,
     get lodStats() { return lodStats; },             // per level {total, active, updated, rays} for the last update
     get lod() { return { on: lod.on, R: lod.R, band: lod.band, cam: lod.cam }; } };
 }

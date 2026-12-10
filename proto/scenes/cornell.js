@@ -18,6 +18,9 @@ export default {
   bounds: { min: [-1.0625, -0.0625, -1.0625], size: [2.125, 2.125, 2.125] },
   probes: { s0: 0.0625, levels: 5 },
   camera: { target: [0, 1, 0], yaw: 0, pitch: 0, dist: 3.4, maxDist: 5 },
+  // Moving objects with object-space probes (movers.js). pose() also drives the GLSL uniforms in bind().
+  movers: [{ name: 'blue sphere', mat: 4, bounds: { min: [-0.18, -0.18, -0.18], size: [0.36, 0.36, 0.36] },
+    sdf: (x, y, z) => sdSphere(x, y, z, 0.18), pose: s => ({ on: !!s.lightOn, pos: orbPos(s.time) }) }],
 
   sdf(x, y, z) {
     // open-front shell, 0.2 m thick (outside faces lie outside the probe bounds)
@@ -59,8 +62,9 @@ vec3 sky(vec3 d){ return vec3(0); }
 `,
 
   bind(gl, prog, state) {
-    gl.uniform3fv(gl.getUniformLocation(prog, 'uOrb'), orbPos(state.time));
-    gl.uniform1i(gl.getUniformLocation(prog, 'uOrbOn'), state.lightOn ? 1 : 0);
+    const orb = this.movers[0].pose(state);
+    gl.uniform3fv(gl.getUniformLocation(prog, 'uOrb'), orb.pos);
+    gl.uniform1i(gl.getUniformLocation(prog, 'uOrbOn'), orb.on ? 1 : 0);
     bindLights(gl, prog, {});
   },
 };

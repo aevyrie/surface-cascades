@@ -30,11 +30,15 @@ state = {
   lodRR,         // int K: update "far" active probes every K-th frame (round-robin; 0/1 = every frame; URL lodRR=)
   camPos,        // [x,y,z] camera eye for this frame (main.js: viewer.getPose().eye)
   nearTrace,     // 0 | 1 | 2: viewer near-field diffuse ("cascade -1"): 0 = irrAt only, 1 = per-pixel short-ray trace,
-                 // 2 = irrAt x SDF AO (comparison). URL near=0|1|2. See Viewer.
+                 // 2 = irrAt x SDF AO (comparison). URL near=0|1|2, default 1 (main.js). See Viewer.
   nearRays,      // rays per pixel per frame for nearTrace 1 (1..16; URL nearRays=, default 4)
   nearDist,      // scale of the near interval d0 (1 = cascade 1's interval start; URL nearDist=, default 1)
   nearHist,      // max frames accumulated by the near trace's temporal reprojection (1..31; URL nearHist=, default 16)
   nearLevel,     // far level for nearTrace 1 (URL nearLv=, default 1): d0 = that level's interval start
+  moverProbes,   // bool: object-space probes on scene.movers (movers.js; URL movers=0|1, default 1). false = exactly the
+                 // behaviour without movers (no mover passes, irrAt unchanged).
+  moverContact,  // m: static points within this distance of a mover blend in its probes' SH irradiance (URL
+                 // moverContact=, default 0 = off). See Movers.
 }
 ```
 Unknown fields must be ignored. Add new fields by documenting them here.
@@ -50,6 +54,14 @@ Default export:
   mesh?: {...}                          // alternative to sdf() for mesh scenes, format defined by sdf.js
   glsl: string,                         // must define everything listed below
   bind(gl, prog, state),                // set the scene's uniforms (incl. lights via bindLights)
+  movers?: [{                           // optional: moving objects that get object-space cascade-0 probes (movers.js)
+    name, mat,                          //   material id sceneDynamic returns for it (identifies its pixels; unique)
+    sdf(x,y,z),                         //   JS distance in the object's LOCAL frame
+    bounds: {min, size},                //   local AABB of the object (padded/snapped by movers.js)
+    s0?, offset?,                       //   probe spacing (default scene.probes.s0), surface offset (default 0.02)
+    probes?: false,                     //   pose only (e.g. direct-light emitters)
+    pose(state) -> {pos:[x,y,z], rot?:[9] row-major world-from-local (orthonormal, default identity), on?:bool},
+  }]
 }
 ```
 `scene.glsl` must define:
@@ -219,6 +231,30 @@ Path-traced ground truth, independent of the solver.
   sampling the sphere's solid angle rather than from a cone-traced soft shadow.
 - Test page: `reference-test.html?scene=<key>&spp=<target>&depth=&scale=&budget=&expo=&light=0|1&t=<ms>&jitter=1&view=o,tx,ty,tz,yaw,pitch,dist`.
   Console: `R.stats([x0,y0,x1,y1])`.
+
+## Movers (movers.js, created by the solver)
+Object-space cascade-0 probes for `scene.movers`. The scene's `bind()` must set its GLSL pose uniforms from the same
+`pose(state)` (cornell, window-room, courtyard, house and test-room do), so `sceneDynamic` and the probes agree.
+- Load: per mover, `placeProbes(mover.sdf, localGrid, {levels: 1})` once in the local frame (grid = bounds padded by
+  one cell, snapped to multiples of s). Each mover keeps its local cell → probe grid for lookups.
+- Per frame, after the static update (`solver.update` runs them; GPU perf label `movers`), only if `state.moverProbes`:
+  1. link: probe → world by the pose; 8 parents by cell lookup in the regular grid of the finest level ≥ 1 that is
+     kept up to date at the probe (LOD) and has trilinear parent mass ≥ 0.1 there (else the next level; floating
+     objects in open space use a coarser level). 'vis' zeroes parents hidden from the probe (map(), incl. movers).
+  2. cascade: r0×r0 directions in the OBJECT frame (so temporal history stays attached to the object); each ray
+     covers [0, start of the parent level] (no gap when parents are coarser than level 1); misses take the parents'
+     merged radiance (uRadAll, 4 bilinear taps over the texel footprint, rotated to world). fix/fix8 use one
+     continuous trace per parent (fix8-style). Temporal blend as the static cascades; reset when the mode, bounce,
+     lightOn or a mover's on-state changes.
+  3. irradiance: cosine irradiance about the local normal + L1 SH (local frame) per probe.
+- Feeds only pixels: `irrAt()` ends in `moverIrr(p, n, E)`, which is the identity in every solver pass and when
+  `moverProbes` is off. In the viewer it replaces E at points on a mover (nearest `sceneDynamic` surface within
+  max(0.1 m, s) has the mover's `mat`) by the mover probes' irradiance (irrLv weights in the local frame), and with
+  `moverContact` > 0 blends SH irradiance from mover probes into static points within that range.
+- Viewer: call `solver.bindMovers?.(prog, state)` after `bindLookup` (binds texture unit 3). `solver.movers.info` =
+  `{movers, probes, placeMs, list: [{name, s, probes, dims}]}`; `solver.movers.worldProbes(state)` (debug).
+- Not covered: near trace 1 pixels (their indirect comes from the per-pixel trace), glossy `radianceAt`, cascade-ray
+  hits on movers (they still use static probes / fallback; movers never feed the cascades).
 
 ## Requested changes
 (append here)

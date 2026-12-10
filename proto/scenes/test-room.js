@@ -11,6 +11,8 @@ export default {
   bounds: { min: [-2, 0, -2], size: [4, 3, 4] },
   probes: { s0: 0.0625, levels: 5 },
   camera: { target: [0, 1.2, 0], yaw: 0.35, pitch: 0.12, dist: 1.8 },
+  // The only moving object is the orange light: a direct-light emitter (black albedo), so pose only, no probes.
+  movers: [{ name: 'orange light', mat: 4, probes: false, pose: s => ({ on: !!s.lightOn, pos: lightPos(s.time) }) }],
 
   sdf(x, y, z) {
     let d = -sdBox(x, y - 1.5, z, 2, 1.5, 2);
@@ -50,7 +52,7 @@ vec3 sky(vec3 d){ return vec3(0); }
 `,
 
   bind(gl, prog, state) {
-    const lp = lightPos(state.time);
+    const lp = this.movers[0].pose(state).pos;
     gl.uniform3fv(gl.getUniformLocation(prog, 'uLight'), lp);
     gl.uniform1i(gl.getUniformLocation(prog, 'uLightOn'), state.lightOn ? 1 : 0);
     bindLights(gl, prog, { spheres: state.lightOn ? [{ pos: lp, r: 0.15, col: [12, 6.6, 2.4] }] : [] });

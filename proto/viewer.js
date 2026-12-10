@@ -704,6 +704,7 @@ export function createViewer(gl, canvas, { scene, sdf, solver, createReference }
     if (g) { bindT(gl, p, 'uGPos', 5, g.pos); bindT(gl, p, 'uGNrm', 6, g.nrm); bindT(gl, p, 'uGAlb', 7, g.alb); }
     gl.uniform1f(U(gl, p, 'uBias'), prim === 1 ? 0.005 : Math.max(0.005, 0.5 * voxel));
     scene.bind(gl, p, state); sdf.bind(gl, p); solver.bindLookup(p);
+    solver.bindMovers?.(p, state);   // mover probes (movers.js), texture unit 3
     gl.uniform2f(U(gl, p, 'uRes'), W, H);
     gl.uniform3fv(U(gl, p, 'uEye'), cam.eye); gl.uniform3fv(U(gl, p, 'uRt'), cam.r);
     gl.uniform3fv(U(gl, p, 'uUp'), cam.u); gl.uniform3fv(U(gl, p, 'uFw'), cam.f);

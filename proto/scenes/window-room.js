@@ -22,6 +22,9 @@ export default {
   bounds: { min: [-3.0625, -0.0625, -2.5625], size: [6.125, 3.125, 5.125] },
   probes: { s0: 0.0625, levels: 5 },
   camera: { target: [0.8, 0.9, -0.6], yaw: -1.13, pitch: 0.28, dist: 3.9, maxDist: 4.2 },
+  // Moving objects with object-space probes (movers.js). pose() also drives the GLSL uniforms in bind().
+  movers: [{ name: 'white ball', mat: 5, bounds: { min: [-0.35, -0.35, -0.35], size: [0.7, 0.7, 0.7] },
+    sdf: (x, y, z) => sdSphere(x, y, z, 0.35), pose: s => ({ on: !!s.lightOn, pos: ballPos(s.time) }) }],
 
   sdf(x, y, z) {
     let d = Math.max(sdBox(x, y - 1.5, z, 3.3, 1.8, 2.8), -sdBox(x, y - 1.5, z, 3, 1.5, 2.5));   // room shell
@@ -74,8 +77,9 @@ vec3 sky(vec3 d){
 `,
 
   bind(gl, prog, state) {
-    gl.uniform3fv(gl.getUniformLocation(prog, 'uBall'), ballPos(state.time));
-    gl.uniform1i(gl.getUniformLocation(prog, 'uBallOn'), state.lightOn ? 1 : 0);
+    const ball = this.movers[0].pose(state);
+    gl.uniform3fv(gl.getUniformLocation(prog, 'uBall'), ball.pos);
+    gl.uniform1i(gl.getUniformLocation(prog, 'uBallOn'), ball.on ? 1 : 0);
     bindLights(gl, prog, { sunDir: SUN, sunCol: [8, 7.2, 6] });
   },
 };

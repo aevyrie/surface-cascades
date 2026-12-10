@@ -45,6 +45,14 @@ export default {
   bounds: { min: [-10, -0.125, -10], size: [20, 7, 20] },
   probes: { s0: 0.125, levels: 5 },
   camera: { target: [-1, 1.5, -2], yaw: 0.75, pitch: 0.35, dist: 17, maxDist: 30 },
+  // Moving objects with object-space probes (movers.js). pose() also drives the GLSL uniforms in bind().
+  // (The two patrolling sphere lights are direct-light emitters: no probes.)
+  movers: [
+    { name: 'red ball', mat: 5, bounds: { min: [-0.7, -0.7, -0.7], size: [1.4, 1.4, 1.4] },
+      sdf: (x, y, z) => sdSphere(x, y, z, 0.7), pose: s => ({ on: !!s.lightOn, pos: movers(s.time).ball }) },
+    { name: 'yellow cart', mat: 6, bounds: { min: [-0.6, -0.5, -0.6], size: [1.2, 1.0, 1.2] },
+      sdf: (x, y, z) => sdBox(x, y, z, 0.6, 0.5, 0.6), pose: s => ({ on: !!s.lightOn, pos: movers(s.time).cart }) },
+  ],
 
   sdf(x, y, z) {
     let d = y;                                                                                       // ground
@@ -110,8 +118,8 @@ vec3 sky(vec3 d){
 
   bind(gl, prog, state) {
     const m = movers(state.time);
-    gl.uniform3fv(gl.getUniformLocation(prog, 'uBall'), m.ball);
-    gl.uniform3fv(gl.getUniformLocation(prog, 'uCart'), m.cart);
+    gl.uniform3fv(gl.getUniformLocation(prog, 'uBall'), this.movers[0].pose(state).pos);
+    gl.uniform3fv(gl.getUniformLocation(prog, 'uCart'), this.movers[1].pose(state).pos);
     gl.uniform1i(gl.getUniformLocation(prog, 'uMove'), state.lightOn ? 1 : 0);
     bindLights(gl, prog, {
       sunDir: SUN, sunCol: [6, 5.6, 5],

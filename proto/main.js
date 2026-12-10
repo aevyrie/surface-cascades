@@ -8,6 +8,8 @@
 //   (update far active probes every K-th frame; 0 = off),
 //   near=0|1|2 (per-pixel near-field trace "cascade -1": off | trace | SDF-AO multiplier), nearRays=<1..16>,
 //   nearDist=<scale of d0 = far level's interval start>, nearLv=<far level, default 1: d0 = its interval start>, nearHist=<max frames accumulated, 1..31>,
+//   movers=0|1 (object-space mover probes, default 1), moverContact=<m> (static points within this range of a mover
+//   blend in its probes; 0 = off),
 //   bench=1 (run the benchmark once after load) | bench=all (benchmark every scene in turn), benchSec=<seconds>.
 import { createGL } from './gl.js';
 import { SCENES, DEFAULT_SCENE } from './scenes/index.js';
@@ -26,7 +28,7 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;',
 const params = new URLSearchParams(location.search);
 const DEF = { scene: DEFAULT_SCENE, interp: 'vis', temporal: '0', bounce: '1', light: '1', expo: '1.2', probes: '-1', debug: '',
   cam: '', scale: '1', refl: '1', timing: 'auto', benchSec: '10', view: 'rc', freeze: '', diff: 'rel', diffScale: '0.5', split: '0.5', primary: 'exact',
-  lod: '1', lodR: '', lodRR: '0', near: '0', nearRays: '4', nearDist: '1', nearHist: '16', nearLv: '1' };
+  lod: '1', lodR: '', lodRR: '0', lodHit: 'lod', near: '1', nearRays: '4', nearDist: '1', nearHist: '16', nearLv: '1', movers: '1', moverContact: '0' };
 const get = k => params.has(k) ? params.get(k) : DEF[k];
 let urlTimer = 0;
 function setParam(k, v) {
@@ -40,8 +42,9 @@ const ui = {
   interp: get('interp'), temporal: +get('temporal'), bounce: get('bounce') !== '0', light: get('light') !== '0',
   expo: +get('expo'), probes: +get('probes'), debug: get('debug'), scale: +get('scale') || 1, refl: get('refl') !== '0',
   primary: get('primary'), view: get('view'), freeze: get('freeze') === '' ? null : +get('freeze'), diffMode: get('diff'), diffScale: +get('diffScale') || 0.5,
-  lod: get('lod') !== '0', lodR: +get('lodR') || 0, lodRR: +get('lodRR') || 0,
-  near: +get('near') || 0, nearRays: +get('nearRays') || 4, nearDist: +get('nearDist') || 1, nearHist: +get('nearHist') || 16, nearLv: +get('nearLv') || 1,
+  lod: get('lod') !== '0', lodR: +get('lodR') || 0, lodRR: +get('lodRR') || 0, lodHit: get('lodHit'),
+  near: +get('near'), nearRays: +get('nearRays') || 4, nearDist: +get('nearDist') || 1, nearHist: +get('nearHist') || 16, nearLv: +get('nearLv') || 1,
+  movers: get('movers') !== '0', moverContact: +get('moverContact') || 0,
 };
 
 // ---- controls ----------------------------------------------------------------------------------------------------
@@ -90,11 +93,14 @@ function buildControls(solver, viewer, perf) {
   row('Near field', select([['0', 'probes only'], ['1', 'pixel trace (cascade −1)'], ['2', 'SDF AO × probes']], String(ui.near),
     v => { ui.near = +v; setParam('near', v); }),
     ...slider(1, 16, 1, ui.nearRays, v => { ui.nearRays = v; setParam('nearRays', v); }, v => v + ' rays'));
+  if (solver.movers?.info?.probes) row('', check(ui.movers, v => { ui.movers = v; setParam('movers', v ? 1 : 0); }), ` Mover probes (${solver.movers.info.probes})`);
   row('', check(ui.lod, v => { ui.lod = v; setParam('lod', v ? 1 : 0); }), ' Camera-relative LOD');
   if (!ui.lodR) ui.lodR = solver.lod?.R || 6;
   row('LOD range', ...slider(1, 48, 0.5, ui.lodR, v => { ui.lodR = v; setParam('lodR', v); }, v => v.toFixed(1) + ' m'));
   row('LOD far rate', select([['0', 'every frame'], ['2', '1/2'], ['4', '1/4'], ['8', '1/8']], String(ui.lodRR),
     v => { ui.lodRR = +v; setParam('lodRR', v); }));
+  row('LOD hit bounce', select([['lod', 'finest active level'], ['c0', 'cascade 0 (stale far)']], ui.lodHit,
+    v => { ui.lodHit = v; setParam('lodHit', v); }));
   row('Exposure', ...slider(0.1, 6, 0.05, ui.expo, v => { ui.expo = v; setParam('expo', v); }, v => v.toFixed(2)));
   const lv = [['-1', 'none']]; solver.cascades.forEach((c, i) => lv.push([String(i), `cascade ${i}`]));
   if (ui.probes >= solver.cascades.length) ui.probes = -1;
@@ -309,8 +315,9 @@ async function main() {
       time: now, wallTime: now, lightOn: ui.light, bounce: ui.bounce, interp: ui.interp, vis: ui.interp !== 'plain',
       temporal: ui.temporal, expo: ui.expo, probes: ui.probes, debug: ui.debug, resScale: ui.scale, refl: ui.refl,
       view: ui.view, diffMode: ui.diffMode, diffScale: ui.diffScale, primary: ui.primary,
-      lod: ui.lod, lodR: ui.lodR, lodRR: ui.lodRR, camPos: viewer.getPose().eye,
+      lod: ui.lod, lodR: ui.lodR, lodRR: ui.lodRR, lodHit: ui.lodHit, camPos: viewer.getPose().eye,
       nearTrace: ui.near, nearRays: ui.nearRays, nearDist: ui.nearDist, nearHist: ui.nearHist, nearLevel: ui.nearLv,
+      moverProbes: ui.movers, moverContact: ui.moverContact,
     });
     lastTime = now;
     if (ui.freeze != null) state.time = ui.freeze;

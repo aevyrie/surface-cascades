@@ -167,13 +167,20 @@ export default {
   bounds: { min: [0, 0, 0], size: [10, 6, 6] },
   probes: { s0: 0.125, levels: 5 },
   camera: { target: [2.2, 1.6, 2.2], yaw: 0.6, pitch: 0.15, dist: 3.2, maxDist: 12 },
+  // Moving objects with object-space probes (movers.js). The door's local frame is the GLSL's `l` (hinge at
+  // (4,0,5)); world-from-local = [[s,0,-c],[0,1,0],[-c,0,-s]] (s,c = sin,cos uDoor; a reflection, its own inverse).
+  // Finer spacing than the scene's s0 so both faces of the 5 cm door get a probe layer. The lamp is a direct light.
+  movers: [{ name: 'door', mat: 7, s0: 0.0625, bounds: { min: [0.02, 0.01, -0.025], size: [0.96, 2.06, 0.05] },
+    sdf: (x, y, z) => sdBox(x - 0.5, y - 1.04, z, 0.48, 1.03, 0.025),
+    pose: s => { const a = doorAngle(s.time, s.lightOn), si = Math.sin(a), c = Math.cos(a);
+      return { pos: [4, 0, 5], rot: [si, 0, -c, 0, 1, 0, -c, 0, -si], angle: a }; } }],
 
   sdf: staticSdf,
   glsl: GLSL,
 
   bind(gl, prog, state) {
     const lp = lampPos(state.time);
-    gl.uniform1f(gl.getUniformLocation(prog, 'uDoor'), doorAngle(state.time, state.lightOn));
+    gl.uniform1f(gl.getUniformLocation(prog, 'uDoor'), this.movers[0].pose(state).angle);
     gl.uniform3fv(gl.getUniformLocation(prog, 'uLamp'), lp);
     gl.uniform1i(gl.getUniformLocation(prog, 'uLightOn'), state.lightOn ? 1 : 0);
     const sunDir = [-0.35, 0.6, -0.72], l = Math.hypot(...sunDir);
