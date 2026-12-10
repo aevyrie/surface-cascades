@@ -3,10 +3,14 @@
 <title>sdf bake tests</title>
 <pre id="out">running…</pre>
 <script type="module">
-// Bake / accuracy / timing checks for sdf.js. ?scene=<key>[&ref=<analytic scene key>][&probes=1]
+// Bake / accuracy / timing checks for sdf.js. ?scene=<key>[&ref=<analytic scene key>][&probes=1][&sdf=baked|clipmap]
 // Compares the baked CPU field with the reference scene's analytic sdf() on random points and times the
 // snapper + linker with both.
-import { createGL } from '../gl.js';
+//   &slice=y,1.5;z,0     CPU sdf() slices (what the snapper/linker see)
+//   &gslice=y,1.5;z,0    GPU slices of the static field the GI rays see (sdfBaked: baked volume or clipmaps);
+//                        &cam=x,y,z centres the clipmaps first; &win=x0,x1,y0,y1 crops (world units of the slice axes)
+//   &bench=1             clipmap mode: per-frame sdf.update() cost (GPU-synced) for a moving camera and for mesh movers
+import { createGL, HEADER, VS_FULL, program, U } from '../gl.js';
 import { SCENES } from '../scenes/index.js';
 import { createSdf } from '../sdf.js';
 import { placeProbes } from '../snapper.js';
@@ -16,9 +20,13 @@ const out = document.getElementById('out');
 const log = (...a) => { console.log(...a); out.textContent += '\n' + a.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' '); };
 out.textContent = '';
 const gl = createGL(document.createElement('canvas'));
+window.T = { gl };
 const key = q.get('scene') || 'test-room', scene = SCENES[key];
 const sdf = await createSdf(gl, scene);
+T.sdf = sdf; T.scene = scene;
 log('scene', key, sdf.info);
+const cam = q.get('cam') ? q.get('cam').split(',').map(Number) : null;
+if (cam && sdf.update) sdf.update({ time: 0, lightOn: false, camPos: cam });
 const ref = SCENES[q.get('ref') || (scene.sdf ? key : '')];
 const B = scene.bounds;
 const rnd = () => [0, 1, 2].map(a => B.min[a] + Math.random() * B.size[a]);
@@ -55,6 +63,56 @@ for (const sl of (q.get('slice') || '').split(';').filter(Boolean)) {
     im.data[o] = c[0] * band; im.data[o + 1] = c[1] * band; im.data[o + 2] = c[2] * band; im.data[o + 3] = 255;
   }
   cx.putImageData(im, 0, 0);
+}
+// GPU slices: sdfBaked(p).x on a plane (static field as the GI rays see it)
+for (const sl of (q.get('gslice') || '').split(';').filter(Boolean)) {
+  const [ax, v] = sl.split(','), a = 'xyz'.indexOf(ax);
+  const [Ua, Va] = a === 1 ? [0, 2] : a === 0 ? [2, 1] : [0, 1];
+  let w = q.get('win') ? q.get('win').split(',').map(Number) : [B.min[Ua], B.min[Ua] + B.size[Ua], B.min[Va], B.min[Va] + B.size[Va]];
+  const px = 900 / Math.max(w[1] - w[0], w[3] - w[2]);
+  const W = Math.round((w[1] - w[0]) * px), H = Math.round((w[3] - w[2]) * px);
+  const prog = program(gl, VS_FULL, HEADER + scene.glsl + sdf.glsl + `
+uniform vec3 uO, uU, uV; uniform vec2 uRes; out vec4 o;
+void main(){ vec2 f=gl_FragCoord.xy/uRes; vec3 p=uO+uU*f.x+uV*f.y; o=vec4(sdfBaked(p).x,0,0,1); }`);
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, W, H, 0, gl.RGBA, gl.FLOAT, null);
+  const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  gl.useProgram(prog); scene.bind(gl, prog, { time: 0, lightOn: false }); sdf.bind(gl, prog);
+  const O = [0, 0, 0], Uv = [0, 0, 0], Vv = [0, 0, 0];
+  O[a] = +v; O[Ua] = w[0]; O[Va] = w[2]; Uv[Ua] = w[1] - w[0]; Vv[Va] = w[3] - w[2];
+  gl.uniform3fv(U(gl, prog, 'uO'), O); gl.uniform3fv(U(gl, prog, 'uU'), Uv); gl.uniform3fv(U(gl, prog, 'uV'), Vv);
+  gl.uniform2f(U(gl, prog, 'uRes'), W, H);
+  gl.viewport(0, 0, W, H); gl.bindVertexArray(gl.fullVao); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const buf = new Float32Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.FLOAT, buf);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H; cv.title = 'gpu ' + sl; document.body.append(cv);
+  const cx = cv.getContext('2d'), im = cx.createImageData(W, H);
+  let neg = 0;
+  for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
+    const d = buf[4 * (i + W * (H - 1 - j))], band = 0.75 + 0.25 * Math.cos(d * Math.PI * 8), o = 4 * (i + W * j);
+    if (d < 0) neg++;
+    const c = Math.abs(d) < 0.01 ? [0, 0, 0] : d > 0 ? [90, 150, 255] : [255, 150, 60];
+    im.data[o] = c[0] * band; im.data[o + 1] = c[1] * band; im.data[o + 2] = c[2] * band; im.data[o + 3] = 255;
+  }
+  cx.putImageData(im, 0, 0);
+  log('gpu slice', sl, 'window', w.map(x => +x.toFixed(2)), 'px/m', +px.toFixed(1), 'inside fraction', +(neg / (W * H)).toFixed(3));
+}
+if (q.get('bench') && sdf.update) {
+  const px1 = new Uint8Array(4), sync = () => { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px1); };
+  const c0 = cam || scene.camera.target;
+  const run = (label, n, st) => {
+    sdf.update(st(-1)); sync();
+    const ms = [], vox = [];
+    for (let i = 0; i < n; i++) { const t0 = performance.now(); const r = sdf.update(st(i)); sync(); ms.push(performance.now() - t0); vox.push(r?.voxels || 0); }
+    const avg = a => a.reduce((x, y) => x + y, 0) / a.length;
+    log(label, { frames: n, avgMs: +avg(ms).toFixed(2), maxMs: +Math.max(...ms).toFixed(2), avgVoxels: Math.round(avg(vox)), maxVoxels: Math.max(...vox) });
+  };
+  const speed = +(q.get('speed') || 2);   // m/s camera speed, 60 fps
+  run('idle (static camera, movers off)', 30, () => ({ time: 0, lightOn: false, camPos: c0 }));
+  run(`camera moving ${speed} m/s along x (movers off)`, 120, i => ({ time: 0, lightOn: false, camPos: [c0[0] + speed * (i + 1) / 60, c0[1], c0[2]] }));
+  run('camera moving diagonally 2 m/s', 120, i => ({ time: 0, lightOn: false, camPos: [c0[0] + 1.2 * (i + 1) / 60, c0[1] + 0.4 * (i + 1) / 60, c0[2] + 1.6 * (i + 1) / 60] }));
+  if (sdf.info.meshMovers) run(`${sdf.info.meshMovers} mesh movers moving (static camera)`, 120, i => ({ time: 1000 + 16.7 * i, lightOn: true, camPos: c0 }));
 }
 if (sdf.mesh && q.get('brute')) {
   // brute-force exact unsigned distance to all triangles at random points vs |baked|

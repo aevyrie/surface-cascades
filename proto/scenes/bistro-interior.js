@@ -19,6 +19,7 @@ export default {
   probes: { s0: 0.25, levels: 5, maxRay: 30 },
   camera: { target: [5.5, 1.5, -2.5], yaw: 2.4, pitch: 0.15, dist: 4, maxDist: 10 },
   sdfRes: 320,
+  sdfClip: { voxel: 0.04 },       // ?sdf=clipmap: 4 cm finest clip level (baked: 9 cm)
   mesh: () => loadGltf(new URL('../assets/bistro/interior/BistroInterior_Wine.gltf', import.meta.url), { emissiveScale: 6 })
     .then(m => ({ ...m, outside: [[5.5, 1.5, -2.5]] })),
 

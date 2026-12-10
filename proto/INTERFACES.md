@@ -261,11 +261,13 @@ Object-space cascade-0 probes for `scene.movers`. The scene's `bind()` must set 
   3. irradiance: cosine irradiance about the local normal + L1 SH (local frame) per probe.
 - Feeds only pixels: `irrAt()` ends in `moverIrr(p, n, E)`, which is the identity in every solver pass and when
   `moverProbes` is off. In the viewer it replaces E at points on a mover (nearest `sceneDynamic` surface within
-  max(0.1 m, s) has the mover's `mat`) by the mover probes' irradiance (irrLv weights in the local frame), and with
-  `moverContact` > 0 blends SH irradiance from mover probes into static points within that range.
+  max(0.1 m, s) has the mover's `mat` and its gradient agrees with n) by the mover probes' irradiance (irrLv weights
+  in the local frame), and with `moverContact` > 0 blends SH irradiance from mover probes into static points within
+  that range. `bool moverAt(p, n)` (false when off): the viewer's near trace (nearTrace 1) sends mover pixels to
+  irrAt instead, since its short rays' misses read level-1 probes, which floating objects don't have.
 - Viewer: call `solver.bindMovers?.(prog, state)` after `bindLookup` (binds texture unit 3). `solver.movers.info` =
   `{movers, probes, placeMs, list: [{name, s, probes, dims}]}`; `solver.movers.worldProbes(state)` (debug).
-- Not covered: near trace 1 pixels (their indirect comes from the per-pixel trace), glossy `radianceAt`, cascade-ray
+- Not covered: glossy `radianceAt`, cascade-ray
   hits on movers (they still use static probes / fallback; movers never feed the cascades).
 
 ## Requested changes

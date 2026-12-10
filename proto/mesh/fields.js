@@ -7,12 +7,13 @@
 // keeps one conservative constant sign·(min|d| − 0.87h) in the indirection table. Outside the field box the value is
 // max(o, |d(q)| − o) (o = distance to the box, q = nearest box point): a lower bound of the distance to the field's
 // own triangles, never near zero where there is no geometry.
-//   Meshes larger than NBMAX bricks along an axis are split into TILES (each tile is a field of its own over a
-//   partition cell, holding the triangles that intersect the cell). Each tile's value is ≥ the true distance inside
-//   its cell and a lower bound of its own set outside, so the min over all tiles is conservative and exact near
-//   surfaces; no seams.
-// Baking: mesh/bake.js per field (dense, local frame; sign by flood fill within the field box), then compressed into
-// bricks on the CPU.
+// Baking: mesh/bake.js (dense, local frame; sign by flood fill within the baked box), compressed into bricks on the
+//   CPU. Meshes larger than NBMAX bricks along an axis are baked in CHUNKS of ≤ NBMAX³ bricks, each with an apron of
+//   MARGIN bricks of triangles around it (so band bricks are exact across chunk seams), plus one coarse bake of the
+//   whole mesh (≤ 48 lattice cells per axis) for the far field.
+// CPU far field: a lattice of exact distances at brick corners, (nb+1)³ per field (trilinear; chunked meshes cap
+//   it with the coarse bake), signed like the brick. The GPU keeps the per-brick constant (clip levels only need
+//   a few voxels of exact band; coarse levels just step less far).
 // Storage:
 //   GPU pool  3D RG8 texture of 8³-texel bricks (64 × PY × PZ bricks): r = distance, unorm over ±ENC·h,
 //             g = local material index (field's material table). 2 B/sample, 1 KB/brick.
@@ -27,7 +28,8 @@ import { bakeMesh } from './bake.js';
 export const BR = 7;          // sample intervals per brick
 const ENC = 8;                // GPU distance range ±ENC·h (unorm8: 0.063 h steps)
 const KEEP = 3;               // keep bricks whose min |d| < KEEP·h
-const NBMAX = 20;             // max bricks per axis per bake tile (dims 141³ max)
+const NBMAX = 20;             // max core bricks per axis per bake chunk
+const MARGIN = 2;             // apron (bricks) of triangles around a chunk, so band bricks are exact across chunk seams
 const TW = 4096;              // data texture width
 const PX = 64;                // pool bricks along x
 
@@ -76,13 +78,14 @@ export function createFieldLib() {
   const ind = new Grow(Float32Array, 1 << 16);       // pairs (brick index or -1, constant)
   const poolG = new Grow(Uint8Array, 1 << 20);        // 1024 B per brick, brick-major (i + 8(j + 8k)) × (r,g)
   const poolC = new Grow(Int16Array, 1 << 19);        // 512 per brick
+  const corners = new Grow(Float32Array, 1 << 16);    // CPU far field: exact distance at brick corners, (nb+1)³ per field
   const matMap = [];
   const instances = [];
   let nBricks = 0;
-  const stats = { bakes: 0, bakeMs: 0, compressMs: 0, denseVoxels: 0, tiles: 0 };
+  const stats = { bakes: 0, bakeMs: 0, compressMs: 0, denseVoxels: 0 };
 
   // src: { positions (local Float32Array xyz), indices, triMat (global material per tri), name }
-  // opts: { h, outside: [[x,y,z] local], single: no tiling (h grows instead) }  -> [field indices]
+  // opts: { h, outside: [[x,y,z] local], single: one bake only (h grows instead of chunking) } -> [field index]
   function addMesh(gl, src, opts) {
     const P = src.positions, I = src.indices, nT = I.length / 3;
     let h = opts.h;
@@ -95,44 +98,73 @@ export function createFieldLib() {
     const nbFor = h => mn.map((v, a) => Math.max(1, Math.ceil((mx[a] - v + 4 * h) / (BR * h))));
     let nb = nbFor(h);
     if (opts.single) while (Math.max(...nb) > NBMAX) { h *= 1.1; nb = nbFor(h); }
-    const B = BR * h;
+    const B = BR * h, outside = opts.outside || [];
     const fmin = mn.map((v, a) => (v + mx[a]) / 2 - nb[a] * B / 2);
-    // tiles: partition of the brick lattice
-    const ta = nb.map(n => Math.ceil(n / NBMAX)), tb = nb.map((n, a) => Math.ceil(n / ta[a]));
-    const nTiles = ta[0] * ta[1] * ta[2];
-    let lists;
-    if (nTiles === 1) lists = [null];
+    const nbb = nb[0] * nb[1] * nb[2], nc = nb.map(n => n + 1);
+    const f = { name: src.name, min: fmin, h, nb, ext: nb.map(n => n * B), indOff: ind.n / 2, cOff: corners.n,
+      matBase: 0, nMat: 0, bricks: 0, chunks: 1, lo: fmin, hi: fmin.map((v, a) => v + nb[a] * B), localOf: new Map(), mats: [] };
+    ind.reserve(2 * nbb); ind.n += 2 * nbb;
+    corners.reserve(nc[0] * nc[1] * nc[2]); corners.n += nc[0] * nc[1] * nc[2];
+    const ta = nb.map(n => Math.ceil(n / NBMAX));
+    if (ta[0] * ta[1] * ta[2] === 1) bakeChunk(gl, f, src, null, [0, 0, 0], nb, 0, outside, null);
     else {
-      lists = Array.from({ length: nTiles }, () => []);
-      const eps = 0.5 * h;
-      for (let k = 0; k < nT; k++) {
+      // Coarse whole-mesh bake (far field for the CPU corner lattice; chunks only see triangles near them).
+      const k = Math.max(1, Math.ceil(Math.max(...nb) / 48)), D = k * B, cd = nb.map(n => Math.ceil(n / k) + 1);
+      const t0 = performance.now();
+      const rc = bakeMesh(gl, src, { min: fmin.map(v => v - D / 2), h: D, dims: cd }, { outside, sync: false });
+      stats.bakes++; stats.bakeMs += performance.now() - t0; stats.denseVoxels += cd[0] * cd[1] * cd[2];
+      const coarse = (x, y, z) => {   // trilinear at brick-corner (x,y,z) of the coarse lattice, |d|
+        const gx = Math.min(x / k, cd[0] - 1.001), gy = Math.min(y / k, cd[1] - 1.001), gz = Math.min(z / k, cd[2] - 1.001);
+        const ix = gx | 0, iy = gy | 0, iz = gz | 0, tx = gx - ix, ty = gy - iy, tz = gz - iz, A = rc.dist, d0 = cd[0], d01 = cd[0] * cd[1];
+        const v = (i, j, l) => Math.abs(A[(ix + i) + d0 * (iy + j) + d01 * (iz + l)]);
+        const c0 = (v(0, 0, 0) * (1 - tx) + v(1, 0, 0) * tx) * (1 - ty) + (v(0, 1, 0) * (1 - tx) + v(1, 1, 0) * tx) * ty;
+        const c1 = (v(0, 0, 1) * (1 - tx) + v(1, 0, 1) * tx) * (1 - ty) + (v(0, 1, 1) * (1 - tx) + v(1, 1, 1) * tx) * ty;
+        return c0 * (1 - tz) + c1 * tz;
+      };
+      // chunks: partition of the brick lattice; each bakes its core plus a MARGIN-brick apron of triangles
+      const tb = nb.map((n, a) => Math.ceil(n / ta[a]));
+      const lists = Array.from({ length: ta[0] * ta[1] * ta[2] }, () => []);
+      const reach = MARGIN * B + 0.5 * h;
+      for (let t = 0; t < nT; t++) {
         const r = [0, 0, 0, 0, 0, 0];
         for (let a = 0; a < 3; a++) {
-          const v0 = P[I[3 * k] * 3 + a], v1 = P[I[3 * k + 1] * 3 + a], v2 = P[I[3 * k + 2] * 3 + a];
-          const lo = (Math.min(v0, v1, v2) - eps - fmin[a]) / (tb[a] * B), hi = (Math.max(v0, v1, v2) + eps - fmin[a]) / (tb[a] * B);
-          r[a] = Math.max(0, Math.floor(lo)); r[3 + a] = Math.min(ta[a] - 1, Math.floor(hi));
+          const v0 = P[I[3 * t] * 3 + a], v1 = P[I[3 * t + 1] * 3 + a], v2 = P[I[3 * t + 2] * 3 + a];
+          r[a] = Math.max(0, Math.floor((Math.min(v0, v1, v2) - reach - fmin[a]) / (tb[a] * B)));
+          r[3 + a] = Math.min(ta[a] - 1, Math.floor((Math.max(v0, v1, v2) + reach - fmin[a]) / (tb[a] * B)));
         }
         for (let z = r[2]; z <= r[5]; z++) for (let y = r[1]; y <= r[4]; y++) for (let x = r[0]; x <= r[3]; x++)
-          lists[x + ta[0] * (y + ta[1] * z)].push(k);
+          lists[x + ta[0] * (y + ta[1] * z)].push(t);
+      }
+      f.chunks = 0;
+      for (let z = 0; z < ta[2]; z++) for (let y = 0; y < ta[1]; y++) for (let x = 0; x < ta[0]; x++) {
+        const b0 = [x * tb[0], y * tb[1], z * tb[2]], n = b0.map((v, a) => Math.min(nb[a], v + tb[a]) - v);
+        const list = lists[x + ta[0] * (y + ta[1] * z)];
+        f.chunks++;
+        if (!list.length) { emptyChunk(f, b0, n, coarse); continue; }
+        bakeChunk(gl, f, src, list, b0, n, MARGIN, outside, coarse);
       }
     }
-    const out = [];
-    for (let tz = 0; tz < ta[2]; tz++) for (let ty = 0; ty < ta[1]; ty++) for (let tx = 0; tx < ta[0]; tx++) {
-      const list = lists[tx + ta[0] * (ty + ta[1] * tz)];
-      if (list && !list.length) continue;
-      const t3 = [tx, ty, tz];
-      const b0 = t3.map((t, a) => t * tb[a]), nbt = t3.map((t, a) => Math.min(nb[a], (t + 1) * tb[a]) - b0[a]);
-      if (nbt.some(n => n <= 0)) continue;
-      const tmin = fmin.map((v, a) => v + b0[a] * B);
-      const f = bakeTile(gl, src, list, tmin, h, nbt, opts.outside || [], nTiles > 1);
-      if (f >= 0) out.push(f);
-    }
-    if (nTiles > 1) stats.tiles += out.length;
-    return out;
+    f.matBase = matMap.length; matMap.push(...(f.mats.length ? f.mats : [src.triMat ? src.triMat[0] : 0]));
+    f.nMat = f.mats.length; delete f.localOf; delete f.mats;
+    fields.push(f);
+    return [fields.length - 1];
   }
 
-  function bakeTile(gl, src, list, tmin, h, nb, outside, cut) {
-    // compact sub-mesh
+  // chunk without triangles (inside the apron of none): all bricks far, from the coarse bake (sign +)
+  function emptyChunk(f, b0, n, coarse) {
+    const nb = f.nb, n0 = nb[0] + 1, n01 = n0 * (nb[1] + 1);
+    for (let z = 0; z < n[2]; z++) for (let y = 0; y < n[1]; y++) for (let x = 0; x < n[0]; x++) {
+      const gx = b0[0] + x, gy = b0[1] + y, gz = b0[2] + z, e = 2 * (f.indOff + gx + nb[0] * (gy + nb[1] * gz));
+      ind.a[e] = -1; ind.a[e + 1] = Math.max(0.5 * f.h, coarse(gx + .5, gy + .5, gz + .5) - BR * f.h);
+    }
+    for (let z = 0; z <= n[2]; z++) for (let y = 0; y <= n[1]; y++) for (let x = 0; x <= n[0]; x++) {
+      const gx = b0[0] + x, gy = b0[1] + y, gz = b0[2] + z;
+      corners.a[f.cOff + gx + n0 * gy + n01 * gz] = coarse(gx, gy, gz);
+    }
+  }
+
+  // Dense bake of bricks [b0, b0+n) (+ apron of M bricks) and compression into the field's bricks / corners.
+  function bakeChunk(gl, f, src, list, b0, n, M, outside, coarse) {
     let positions = src.positions, indices = src.indices, triMat = src.triMat;
     if (list) {
       const P = src.positions, I = src.indices, remap = new Map();
@@ -148,53 +180,51 @@ export function createFieldLib() {
       });
       positions = new Float32Array(pos); indices = idx; triMat = tm;
     }
-    const dims = nb.map(n => n * BR + 1);
-    const grid = { min: tmin.map(v => v - h / 2), h, dims };
+    const h = f.h, B = BR * h;
+    const dims = n.map(v => (v + 2 * M) * BR + 1);
+    const gmin = f.min.map((v, a) => v + (b0[a] - M) * B - h / 2);
     const t0 = performance.now();
-    const r = bakeMesh(gl, { positions, indices, triMat }, grid, { outside, sync: false });
+    const { dist, mat } = bakeMesh(gl, { positions, indices, triMat }, { min: gmin, h, dims }, { outside, sync: false });
     const t1 = performance.now();
     stats.bakes++; stats.bakeMs += t1 - t0; stats.denseVoxels += dims[0] * dims[1] * dims[2];
-    const { dist, mat } = r;
-    const D0 = dims[0], D01 = dims[0] * dims[1];
-    const nbb = nb[0] * nb[1] * nb[2];
-    const indOff = ind.n / 2;
-    ind.reserve(2 * nbb);
-    const localOf = new Map(), mats = [];
-    const keep = KEEP * h, slack = 0.87 * h, encS = 127.5 / (ENC * h), cpuS = 256 / h;
-    let kept = 0;
-    for (let bz = 0; bz < nb[2]; bz++) for (let by = 0; by < nb[1]; by++) for (let bx = 0; bx < nb[0]; bx++) {
-      const o0 = BR * bx + D0 * BR * by + D01 * BR * bz;
-      let mnA = Infinity, s0 = dist[o0];
+    const D0 = dims[0], D01 = dims[0] * dims[1], nb = f.nb, n0 = nb[0] + 1, n01 = n0 * (nb[1] + 1);
+    const keep = KEEP * h, slack = 0.87 * h, encS = 127.5 / (ENC * h), cpuS = 256 / h, off = BR * M;
+    // corner lattice (CPU far field): fine value, magnitude capped by the coarse whole-mesh bake (chunk sees only
+    // triangles near it)
+    for (let z = 0; z <= n[2]; z++) for (let y = 0; y <= n[1]; y++) for (let x = 0; x <= n[0]; x++) {
+      const d = dist[off + BR * x + D0 * (off + BR * y) + D01 * (off + BR * z)];
+      const gx = b0[0] + x, gy = b0[1] + y, gz = b0[2] + z;
+      corners.a[f.cOff + gx + n0 * gy + n01 * gz] = coarse ? Math.sign(d) * Math.min(Math.abs(d), Math.max(Math.abs(d) < keep ? Infinity : 0, coarse(gx, gy, gz))) : d;
+    }
+    for (let bz = 0; bz < n[2]; bz++) for (let by = 0; by < n[1]; by++) for (let bx = 0; bx < n[0]; bx++) {
+      const o0 = off + BR * bx + D0 * (off + BR * by) + D01 * (off + BR * bz);
+      let mnA = Infinity;
+      const s0 = dist[o0];
       for (let k = 0; k < 8; k++) for (let j = 0; j < 8; j++) {
         const o = o0 + D0 * j + D01 * k;
         for (let i = 0; i < 8; i++) { const a = Math.abs(dist[o + i]); if (a < mnA) mnA = a; }
       }
-      const e = ind.n; ind.n += 2;
+      const e = 2 * (f.indOff + (b0[0] + bx) + nb[0] * ((b0[1] + by) + nb[1] * (b0[2] + bz)));
       if (mnA >= keep) { ind.a[e] = -1; ind.a[e + 1] = (s0 < 0 ? -1 : 1) * (mnA - slack); continue; }
-      const b = nBricks++; kept++;
+      const b = nBricks++; f.bricks++;
       poolG.reserve(1024); poolC.reserve(512);
       const gB = poolG.n, cB = poolC.n; poolG.n += 1024; poolC.n += 512;
       for (let k = 0; k < 8; k++) for (let j = 0; j < 8; j++) for (let i = 0; i < 8; i++) {
         const o = o0 + i + D0 * j + D01 * k, s = i + 8 * (j + 8 * k), d = dist[o];
         const gm = mat[o];
-        let li = localOf.get(gm);
-        if (li === undefined) { li = Math.min(255, mats.length); if (mats.length < 256) { localOf.set(gm, li); mats.push(gm); } }
+        let li = f.localOf.get(gm);
+        if (li === undefined) { li = Math.min(255, f.mats.length); if (f.mats.length < 256) { f.localOf.set(gm, li); f.mats.push(gm); } }
         poolG.a[gB + 2 * s] = Math.max(0, Math.min(255, Math.round(d * encS + 127.5)));
         poolG.a[gB + 2 * s + 1] = li;
         poolC.a[cB + s] = Math.max(-32767, Math.min(32767, Math.round(d * cpuS)));
       }
       ind.a[e] = b; ind.a[e + 1] = 0;
     }
-    if (!mats.length) mats.push(src.triMat ? src.triMat[0] : 0);
-    const matBase = matMap.length; matMap.push(...mats);
     stats.compressMs += performance.now() - t1;
-    const ext = nb.map(n => n * BR * h);
-    fields.push({ name: src.name, min: tmin, h, nb, ext, indOff, matBase, nMat: mats.length, bricks: kept, cut,
-      lo: tmin, hi: tmin.map((v, a) => v + ext[a]) });
-    return fields.length - 1;
   }
 
-  // CPU sample of field f at local (x,y,z): same as the GLSL fieldD (but from the Int16 copy).
+  // CPU sample of field f at local (x,y,z): as the GLSL fieldD, but from the Int16 copy and with the corner lattice
+  // (trilinear, sign of the brick) instead of the per-brick constant in far bricks.
   function sample(f, x, y, z) {
     const h = f.h, E = f.ext;
     let lx = x - f.min[0], ly = y - f.min[1], lz = z - f.min[2], o2 = 0, t;
@@ -207,8 +237,16 @@ export function createFieldLib() {
     const e = 2 * (f.indOff + bx + nb[0] * (by + nb[1] * bz));
     const bi = ind.a[e];
     let d;
-    if (bi < 0) d = ind.a[e + 1];
-    else {
+    if (bi < 0) {
+      const n0 = nb[0] + 1, n01 = n0 * (nb[1] + 1), C = corners.a, c = f.cOff + bx + n0 * by + n01 * bz;
+      const tx = gx / BR - bx, ty = gy / BR - by, tz = gz / BR - bz;
+      const v = (o) => Math.abs(C[c + o]);
+      const c00 = v(0) + (v(1) - v(0)) * tx, c10 = v(n0) + (v(n0 + 1) - v(n0)) * tx;
+      const c01 = v(n01) + (v(n01 + 1) - v(n01)) * tx, c11 = v(n01 + n0) + (v(n01 + n0 + 1) - v(n01 + n0)) * tx;
+      const c0 = c00 + (c10 - c00) * ty, c1 = c01 + (c11 - c01) * ty;
+      const k = ind.a[e + 1];
+      d = (k < 0 ? -1 : 1) * Math.max(Math.abs(k), c0 + (c1 - c0) * tz);
+    } else {
       const fx = gx - BR * bx, fy = gy - BR * by, fz = gz - BR * bz;
       let ix = fx | 0, iy = fy | 0, iz = fz | 0;
       if (ix > 6) ix = 6; if (iy > 6) iy = 6; if (iz > 6) iz = 6;
@@ -313,7 +351,7 @@ export function createFieldLib() {
     gl.uniform3f(U(gl, prog, 'uFPoolInv'), 1 / gpu.poolDims[0], 1 / gpu.poolDims[1], 1 / gpu.poolDims[2]);
     gl.uniform1i(U(gl, prog, 'uFPY'), gpu.PY);
   }
-  const mem = () => ({ bricks: nBricks, poolGpuMB: +(nBricks * 1024 / 1048576).toFixed(1), poolCpuMB: +(nBricks * 1024 / 1048576).toFixed(1),
+  const mem = () => ({ bricks: nBricks, poolGpuMB: +(nBricks * 1024 / 1048576).toFixed(1), poolCpuMB: +((nBricks * 1024 + corners.n * 4) / 1048576).toFixed(1),
     indEntries: ind.n / 2, indMB: +(ind.n * 4 / 1048576).toFixed(1) });
 
   return { fields, instances, addMesh, addInstance, setPose, sample, instValue, upload, uploadInstances, bind, stats, mem,
@@ -336,7 +374,7 @@ float fieldD(int f, vec3 q, out ivec4 mc){
   else{
     int pb=int(en.x); ivec3 base=ivec3(pb&${PX - 1}, (pb>>6)%uFPY, pb/(${PX}*uFPY))*8;
     vec3 lf=g-vec3(bi*${BR});
-    d=(texture(uFPool,(vec3(base)+lf+.5)*uFPoolInv).r*2.-1.)*c.y;
+    d=(textureLod(uFPool,(vec3(base)+lf+.5)*uFPoolInv,0.).r*2.-1.)*c.y;
     mc=ivec4(base+ivec3(lf+.5), int(c.x));
   }
   return o>0. ? max(o, abs(d)-o) : d;

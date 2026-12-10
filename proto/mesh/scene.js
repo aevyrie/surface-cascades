@@ -4,8 +4,10 @@
 // later and implements sceneStatic() with the baked field. In material(), call
 //   sdfMeshMaterial(id, alb, em, rough, metal)
 // for static ids (0 .. materials.length-1) and handle your own dynamic ids (use >= 1000) yourself.
+// Mesh movers (scene.movers entries with a `mesh`): add sdfMeshMovers(p) to sceneDynamic (returns (d, mover.mat)).
 export const MESH_SCENE_GLSL = `
 vec2 sdfBaked(vec3 p);
+vec2 sdfMeshMovers(vec3 p);
 void sdfMeshMaterial(float id, out vec3 alb, out vec3 em, out float rough, out float metal);
 vec2 sceneStatic(vec3 p){ return sdfBaked(p); }
 `;

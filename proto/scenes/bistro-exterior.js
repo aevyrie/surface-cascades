@@ -23,6 +23,7 @@ function movers(time) {
 export default {
   name: 'Bistro exterior (glTF, 2.8M tris)',
   sdfRes: 384,
+  sdfClip: { voxel: 0.1 },        // ?sdf=clipmap: 10 cm finest clip level (baked: 48 cm)
   probes: { s0: 1.0, levels: 5, maxRay: 120 },
   camera: { target: [52, 2.5, 29], yaw: -1.35, pitch: 0.12, dist: 14, maxDist: 40 },
   mesh: () => loadGltf(new URL('../assets/bistro/exterior/BistroExterior.gltf', import.meta.url), { emissiveScale: 6 })

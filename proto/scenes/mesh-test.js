@@ -42,6 +42,7 @@ export default {
   probes: { s0: 0.0625, levels: 5 },
   camera: { target: [0, 1.2, 0], yaw: 0.35, pitch: 0.12, dist: 1.8 },
   sdfRes: 160,
+  sdfClip: { voxel: 0.02 },       // ?sdf=clipmap
   mesh: buildMesh,
 
   glsl: SDF_LIB + LIGHTS_GLSL + MESH_SCENE_GLSL + `

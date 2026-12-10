@@ -21,7 +21,7 @@ const MAXM = 8, MAXLV = 8, MW = PW * 5, MCOLS = 64;
 // Solver passes (and scenes without movers) get this: irrAt unchanged.
 export const MOVER_STUB = `
 vec3 moverIrr(vec3 p, vec3 n, vec3 E){ return E; }
-bool moverAt(vec3 p){ return false; }
+bool moverAt(vec3 p, vec3 n){ return false; }
 `;
 
 const COMMON = `
@@ -180,36 +180,43 @@ vec3 mvIrr(int m, vec3 pl, vec3 nl, bool sh, out float wr){
   }
   return ws>0.?acc/ws:vec3(0);
 }
-// Index of the active mover whose surface p is on (nearest sceneDynamic surface within max(.1 m, s) has the
-// mover's material id), else -1. moverAt(p): the viewer's near trace defers such pixels to irrAt (mover probes).
-int moverIndex(vec3 p, out float dist){
+// Index of the active mover whose surface p (normal n) is on, else -1: the nearest sceneDynamic surface is within
+// max(.1 m, s), has the mover's material id, and its gradient agrees with n (so static points at a contact are not
+// taken). dist = that distance. moverAt(p, n): the viewer's near trace defers such pixels to irrAt (mover probes).
+int moverIndex(vec3 p, vec3 n, out float dist){
   dist=1e9; if(!uMvOn) return -1;
   vec2 dy=sceneDynamic(p); dist=dy.x;
   for(int m=0;m<${MAXM};m++){
     if(m>=uMvN) break;
-    if(uMvInfo[m].y!=0 && abs(dy.y-uMvP[m].w)<.5) return m;
+    if(uMvInfo[m].y==0 || abs(dy.y-uMvP[m].w)>.5) continue;
+    if(dy.x>=max(.1,uMvGrid[m].w)) return -1;
+    vec2 e=vec2(.002,0);
+    vec3 g=vec3(sceneDynamic(p+e.xyy).x-sceneDynamic(p-e.xyy).x,sceneDynamic(p+e.yxy).x-sceneDynamic(p-e.yxy).x,
+                sceneDynamic(p+e.yyx).x-sceneDynamic(p-e.yyx).x);
+    return dot(g,n)>.7*length(g) ? m : -1;
   }
   return -1;
 }
-bool moverAt(vec3 p){ float d; int m=moverIndex(p,d); return m>=0 && d<max(.1,uMvGrid[m].w); }
+bool moverAt(vec3 p, vec3 n){ float d; return moverIndex(p,n,d)>=0; }
 // Points on a mover use its probes.
 // uMvContact: static points within uMvRange of a mover also blend in its probes' SH irradiance.
 vec3 moverIrr(vec3 p, vec3 n, vec3 E){
   if(!uMvOn) return E;
+  float dist; int m=moverIndex(p,n,dist); float wr;
+  if(m>=0){
+    mat3 Rt=transpose(uMvR[m]);
+    vec3 Em=mvIrr(m,Rt*(p-uMvP[m].xyz),Rt*n,false,wr);
+    return mix(E,Em,clamp(wr/.1,0.,1.));
+  }
+  if(uMvContact==0) return E;
   vec2 dy=sceneDynamic(p);
-  for(int m=0;m<${MAXM};m++){
-    if(m>=uMvN) break;
-    if(uMvInfo[m].y==0 || abs(dy.y-uMvP[m].w)>.5) continue;
-    mat3 Rt=transpose(uMvR[m]); vec3 pl=Rt*(p-uMvP[m].xyz), nl=Rt*n;
-    float wr;
-    if(dy.x<max(.1,uMvGrid[m].w)){
-      vec3 Em=mvIrr(m,pl,nl,false,wr);
-      return mix(E,Em,clamp(wr/.1,0.,1.));
-    }
-    if(uMvContact>0 && dy.x<uMvRange){
-      vec3 Em=mvIrr(m,pl,nl,true,wr);
-      return mix(E,Em,clamp(wr/.1,0.,1.)*(1.-smoothstep(0.,uMvRange,dy.x)));
-    }
+  if(dy.x>=uMvRange) return E;
+  for(int k=0;k<${MAXM};k++){
+    if(k>=uMvN) break;
+    if(uMvInfo[k].y==0 || abs(dy.y-uMvP[k].w)>.5) continue;
+    mat3 Rt=transpose(uMvR[k]);
+    vec3 Em=mvIrr(k,Rt*(p-uMvP[k].xyz),Rt*n,true,wr);
+    return mix(E,Em,clamp(wr/.1,0.,1.)*(1.-smoothstep(0.,uMvRange,dy.x)));
   }
   return E;
 }

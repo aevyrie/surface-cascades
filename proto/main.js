@@ -329,6 +329,7 @@ async function main() {
     if (synced) gpuSync(ctx.gl);
     perf.frameBegin(tag, now);
     const c0 = performance.now();
+    if (sdf.update) { state.perf?.begin?.('sdf update'); sdf.update(state); state.perf?.end?.('sdf update'); }   // clipmap scroll / mesh movers
     solver.update(state);
     viewer.render(state);
     const cpu = performance.now() - c0;

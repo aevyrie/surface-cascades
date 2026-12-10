@@ -2,9 +2,10 @@
 // artist-mesh test for the baked SDF (sdf.js + mesh/bake.js + mesh/gltf.js). Static geometry is the glTF
 // (materials: base colour × average texture colour); sun through the open roof, so most of the arcades and
 // galleries are lit by bounce light. Moving (state.lightOn): a red and a blue ball, a swinging yellow banner,
-// and a small orange sphere light (direct) patrolling the ground-floor arcade.
+// and a small orange sphere light (direct) patrolling the ground-floor arcade. Two wooden tables (one triangle mesh,
+// one shared field) slide and turn across the courtyard: mesh movers (scene.movers with `mesh`, see sdf.js).
 import { SDF_LIB, LIGHTS_GLSL, bindLights } from './common.js';
-import { MESH_SCENE_GLSL } from '../mesh/scene.js';
+import { MESH_SCENE_GLSL, MeshBuilder } from '../mesh/scene.js';
 import { loadGltf } from '../mesh/gltf.js';
 
 // Sun from -z at ~57° elevation. Sponza's courtyard is only ~4 m wide (z ∈ [-2.6, 1.4]) and ~11 m deep, so a sun
@@ -24,6 +25,20 @@ function movers(time) {
   };
 }
 
+// Mesh mover: a small table with a ball on it (local origin at the floor, centre of the table).
+const TABLE = (() => {
+  const B = new MeshBuilder(), m = B.material({ albedo: [.55, .35, .2] });
+  B.box([0, .78, 0], [.7, .04, .4], m);
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) B.box([.6 * sx, .37, .32 * sz], [.04, .37, .04], m);
+  B.sphere([.25, 1.0, 0], .18, m, 32);
+  return B.build();
+})();
+const rotY = a => { const c = Math.cos(a), s = Math.sin(a); return [c, 0, s, 0, 1, 0, -s, 0, c]; };
+function tables(time) {
+  const t = time * 0.0003;
+  return [{ pos: [5 * Math.sin(t), 0, -0.9], rot: rotY(0.8 * t) }, { pos: [-5 * Math.sin(0.7 * t + 1), 0, 0.3], rot: rotY(-0.5 * t) }];
+}
+
 export default {
   name: 'Sponza (glTF, 262k tris)',
   bounds: { min: [-15.45, -1.1, -9.55], size: [29.95, 12.65, 18.5] },
@@ -34,6 +49,9 @@ export default {
   camera: { target: [-4, 3.9, 2.9], yaw: 1.571, pitch: 0.12, dist: 6, maxDist: 14 },   // +z upper gallery, looking -x
   sdfRes: 320,
   mesh: () => loadGltf(new URL('../assets/sponza/Sponza.gltf', import.meta.url)).then(m => ({ ...m, outside: [[0, 3, 0], [0, 11, 0]] })),
+  sdfClip: { voxel: 0.05 },       // ?sdf=clipmap: 5 cm finest clip level (baked: 9.4 cm)
+  movers: [0, 1].map(k => ({ name: 'table ' + (k + 1), mat: 1004 + k, mesh: TABLE,
+    pose: s => ({ on: !!s.lightOn, ...tables(s.time)[k] }) })),
 
   glsl: SDF_LIB + LIGHTS_GLSL + MESH_SCENE_GLSL + `
 uniform vec3 uRed, uBlue, uLight; uniform float uSwing; uniform bool uOn;
@@ -45,6 +63,7 @@ vec2 sceneDynamic(vec3 p){
   vec3 q=p-vec3(0,9.5,0); float c=cos(uSwing), s=sin(uSwing); q.xy=mat2(c,s,-s,c)*q.xy;
   r=opU(r,vec2(sdBox(q-vec3(0,-2.2,0),vec3(1.1,1.6,.04)),1002.));
   r=opU(r,vec2(sdSphere(p-uLight,.12),1003.));
+  r=opU(r,sdfMeshMovers(p));   // tables (ids 1004, 1005)
   return r;
 }
 void material(vec3 p, float id, out vec3 alb, out vec3 em, out float rough, out float metal){
@@ -53,9 +72,10 @@ void material(vec3 p, float id, out vec3 alb, out vec3 em, out float rough, out 
   if(id<1000.5) alb=vec3(.8,.1,.08);
   else if(id<1001.5){ alb=vec3(.1,.25,.85); rough=.25; metal=1.; }
   else if(id<1002.5) alb=vec3(.9,.75,.15);
+  else if(id>1003.5){ alb=vec3(.55,.35,.2); rough=.7; }
   else { alb=vec3(0); em=vec3(1.,.55,.2)*40.; }
 }
-bool isDirectLight(float id){ return id>1002.5; }
+bool isDirectLight(float id){ return id>1002.5 && id<1003.5; }
 vec3 sky(vec3 d){ return mix(vec3(.9,.95,1.)*.2, vec3(.35,.55,1.)*.25, clamp(d.y,0.,1.)); }   // dim: GI from the sun dominates
 `,
 
