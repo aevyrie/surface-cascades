@@ -13,6 +13,9 @@
 //   skipTransparent (true) drop triangles of BLEND materials with alpha < 0.5 or transmission > 0.5 (glass, water)
 //   transform             optional 4×4 column-major matrix applied after the scene graph (e.g. scale/offset)
 //   onProgress(msg)       status callback
+// Structure (for per-mesh SDFs, sdf.js clipmap mode): mesh.parts = [{ name, mesh, node, tri0, nTri, matrix }], one per
+// glTF node with a mesh, in flattening order: triangles [tri0, tri0+nTri) of the flattened arrays belong to that node,
+// matrix = its world matrix (column-major 4x4, incl. opts.transform). Nodes that share a glTF mesh share `mesh`.
 // Raster data (for the viewer; unused by the SDF bake): mesh.normals (world, per vertex, zero if absent),
 // mesh.uvs (TEXCOORD of the base-colour texture), and per material baseColorFactor (linear RGBA),
 // baseColorTex (URL string of the base-colour image, object URL for embedded images; null if none), baseColorImage
@@ -156,10 +159,11 @@ export async function loadGltf(url, opts = {}) {
 
   // Geometry
   onProgress('geometry');
-  const prims = [];
+  const prims = [], parts = [];
   let nV = 0, nI = 0, skipped = 0;
   const visit = (ni, parent) => {
     const n = g.nodes[ni], M = parent ? mul4(parent, trs(n)) : trs(n);
+    if (n.mesh !== undefined) parts.push({ name: n.name || g.meshes[n.mesh].name || 'mesh' + n.mesh, mesh: n.mesh, node: ni, tri0: nI / 3, nTri: 0, matrix: M });
     if (n.mesh !== undefined) for (const p of g.meshes[n.mesh].primitives) {
       if ((p.mode ?? 4) !== 4 || p.attributes.POSITION === undefined) continue;
       if (p.extensions?.KHR_draco_mesh_compression) throw new Error('glTF: Draco compression not supported');
@@ -168,6 +172,7 @@ export async function loadGltf(url, opts = {}) {
       if (mi >= 0 && skip[mi]) { skipped += cnt / 3; continue; }
       if (g.accessors[p.attributes.POSITION].componentType !== 5126) throw new Error('glTF: quantized positions not supported');
       prims.push({ p, M, mi }); nV += g.accessors[p.attributes.POSITION].count; nI += cnt;
+      parts[parts.length - 1].nTri += cnt / 3;
     }
     for (const c of n.children || []) visit(c, M);
   };
@@ -217,7 +222,8 @@ export async function loadGltf(url, opts = {}) {
     vo += nv; io += cnt;
   }
   const ms = Math.round(performance.now() - T0);
-  const stats = { tris: nI / 3, verts: nV, materials: materials.length, skippedTransparentTris: skipped, loadMs: ms };
+  const used = parts.filter(p => p.nTri > 0);
+  const stats = { tris: nI / 3, verts: nV, materials: materials.length, parts: used.length, skippedTransparentTris: skipped, loadMs: ms };
   console.log('glTF loaded', url.pathname, JSON.stringify(stats));
-  return { positions, indices, triMat, materials, normals, uvs, stats };
+  return { positions, indices, triMat, materials, normals, uvs, parts: used, stats };
 }

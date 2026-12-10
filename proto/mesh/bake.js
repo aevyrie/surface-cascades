@@ -151,7 +151,7 @@ export function readSlices(gl, tex, dims, kind, pick) {
   gl.deleteFramebuffer(fb);
 }
 
-function syncGpu(gl) { const px = new Uint8Array(4); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); }
+function syncGpuNow(gl) { const px = new Uint8Array(4); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); }
 
 let progs = null;
 function programs(gl) {
@@ -162,13 +162,16 @@ function programs(gl) {
   return progs;
 }
 
-// mesh: { positions, indices, triMat }, grid: { min, h, dims }, opts: { outside: [[x,y,z]...] }
+// mesh: { positions, indices, triMat }, grid: { min, h, dims }, opts: { outside: [[x,y,z]...], sync = true }
+// opts.sync = false skips the per-stage GPU syncs (they only make the stage timings meaningful; the per-mesh field
+// bakes in mesh/fields.js run hundreds of small bakes and skip them).
 // Returns { dist: Float32Array (signed, per voxel x+nx*(y+ny*z)), mat: Float32Array, times, stats }.
 export function bakeMesh(gl, mesh, grid, opts = {}) {
   const T0 = performance.now(), times = {};
   const lap = (k, t) => { times[k] = Math.round(performance.now() - t); return performance.now(); };
   const { min: gmin, h, dims } = grid;
   const [nx, ny, nz] = dims;
+  const syncGpu = opts.sync === false ? () => {} : syncGpuNow;
   if (Math.max(nx, ny, nz) > 1023) throw new Error('sdf grid too large (max 1023 per axis)');
   const P = mesh.positions, I = mesh.indices, M = mesh.triMat;
   const nTriIn = I.length / 3;

@@ -28,6 +28,7 @@ state = {
   lod,           // bool: camera-relative LOD in the solver (URL lod=0|1, default 1). Needs camPos.
   lodR,          // m: level-0 LOD range R (URL lodR=; default scene.probes.lodR, else 6)
   lodRR,         // int K: update "far" active probes every K-th frame (round-robin; 0/1 = every frame; URL lodRR=)
+  lodRate,       // b >= 1: cascade i updates every b^i frames (cap 32), in round-robin groups (URL lodRate=, default 2)
   lodHit,        // 'lod' (default) | 'c0': bounce at cascade ray hits reads the finest active level, or always
                  // cascade 0 (stale outside its range; slightly closer to LOD-off for static lighting). URL lodHit=
   camPos,        // [x,y,z] camera eye for this frame (main.js: viewer.getPose().eye)
@@ -177,6 +178,10 @@ Helpers in `scenes/common.js`: `SDF_LIB` (sdBox, sdSphere, opU), JS `sdBox`, `sd
   - Newly active probes are recomputed in full on their first frame (temporal history ignored: `vFresh`), from
     their parents, which are always active. With `lodRR = K`, active probes that are not parents and lie in the
     outer half of their level's range update every K-th frame (fresh ones always update).
+  - `lodRate = b`: level i's active probes update every P = min(32, round(b^i)) frames, split into P round-robin
+    groups (probe k when (k + frame) % P == 0), so each frame costs ~1/P of the level. Far non-parent probes use
+    P·lodRR. Fresh probes always update. Children merge with whatever their parents last wrote (parents may be
+    staler). `lodStats[i].updated/rays` are this frame's counts. LOD-only (the full path updates everything).
   - The first LOD frame, and any change of interp mode / bounce / lightOn, runs one full update (+ near field for all coarse probes) so out-of-range
     probes hold sensible values. Moving lights are only tracked inside the active ranges.
   - `solver.lodStats` = per level `{total, active, updated, rays}` of the last update (HUD); `solver.lod` =

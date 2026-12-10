@@ -720,15 +720,22 @@ export function createSolver(gl, { scene, sdf, levels, links, bounds }) {
 
   // LOD path: only the active (and, with round-robin, scheduled) probes. c.rad is persistent; c.radPrev is scratch:
   // new tiles are rendered into it, then copied into c.rad and the radiance atlas (no full-atlas blit).
-  function updateLod(state, perf, mode, temporal, rr) {
+  // Per-level rate: level i updates every rate^i frames (capped at 32); its active probes are split into that many
+  // round-robin groups (k % period), one group per frame, so the per-frame cost is even. Far non-parent probes
+  // (lodRR = K) are additionally slowed by K. Fresh (newly active) probes always update. Children merge with
+  // whatever their (possibly staler) parents last wrote.
+  function updateLod(state, perf, mode, temporal, rr, rate) {
     const G = lod.grids, frame = lod.frame++;
     let n = 0;
     const seg = [];
     for (let i = 0; i < G.length; i++) {
-      const g = G[i], o = n;
+      const g = G[i], o = n, P = Math.min(32, Math.round(rate ** i)), PF = P * (rr > 1 ? rr : 1);
       for (let t = 0; t < g.nAct; t++) {
         const f = g.flags[t], k = g.act[t];
-        if (rr > 1 && f === 2 && (k + frame) % rr !== 0) continue;   // far, not fresh, not a parent: round-robin
+        if (!(f & 1)) {
+          const per = f === 2 ? PF : P;
+          if (per > 1 && (k + frame) % per !== 0) continue;
+        }
         inst[n++] = (k << 1) | (f & 1);
       }
       seg.push([o, n - o]);
@@ -808,7 +815,7 @@ export function createSolver(gl, { scene, sdf, levels, links, bounds }) {
       lod.lastCam = [...cam]; lod.lastR = R;
     }
     lod.on = true; lod.cam = lod.lastCam; lod.R = R;
-    updateLod(state, perf, mode, temporal, Math.max(0, state.lodRR | 0));
+    updateLod(state, perf, mode, temporal, Math.max(0, state.lodRR | 0), Math.max(1, +(state.lodRate ?? 1) || 1));
   }
 
   // Mover probes (movers.js): object-space cascade-0 probes, updated after the static cascades, read only by pixels.

@@ -4,6 +4,7 @@
 //   scene, interp, temporal, bounce, light, expo, probes, debug, cam (orbit|fly), pose (camera pose), scale (render
 //   resolution factor), refl (reflection rays), timing (timer|sync|off), view (rc|reference|split|diff),
 //   primary (exact|sdf: geometry for primary rays), freeze=<ms> (animation time frozen at that value), diff (rel|abs), diffScale, split (divider 0..1),
+//   lodRate=<b> (cascade i updates every b^i frames, round-robin groups; 1 = every frame, default 2),
 //   lod=0|1 (camera-relative LOD, default 1), lodR=<m> (level-0 range; default scene.probes.lodR or 6), lodRR=<K>
 //   (update far active probes every K-th frame; 0 = off),
 //   near=0|1|2 (per-pixel near-field trace "cascade -1": off | trace | SDF-AO multiplier), nearRays=<1..16>,
@@ -28,7 +29,7 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;',
 const params = new URLSearchParams(location.search);
 const DEF = { scene: DEFAULT_SCENE, interp: 'vis', temporal: '0', bounce: '1', light: '1', expo: '1.2', probes: '-1', debug: '',
   cam: '', scale: '1', refl: '1', timing: 'auto', benchSec: '10', view: 'rc', freeze: '', diff: 'rel', diffScale: '0.5', split: '0.5', primary: 'exact',
-  lod: '1', lodR: '', lodRR: '0', lodHit: 'lod', near: '1', nearRays: '4', nearDist: '1', nearHist: '16', nearLv: '1', movers: '1', moverContact: '0' };
+  lod: '1', lodR: '', lodRR: '0', lodRate: '2', lodHit: 'lod', near: '1', nearRays: '4', nearDist: '1', nearHist: '16', nearLv: '1', movers: '1', moverContact: '0' };
 const get = k => params.has(k) ? params.get(k) : DEF[k];
 let urlTimer = 0;
 function setParam(k, v) {
@@ -42,7 +43,7 @@ const ui = {
   interp: get('interp'), temporal: +get('temporal'), bounce: get('bounce') !== '0', light: get('light') !== '0',
   expo: +get('expo'), probes: +get('probes'), debug: get('debug'), scale: +get('scale') || 1, refl: get('refl') !== '0',
   primary: get('primary'), view: get('view'), freeze: get('freeze') === '' ? null : +get('freeze'), diffMode: get('diff'), diffScale: +get('diffScale') || 0.5,
-  lod: get('lod') !== '0', lodR: +get('lodR') || 0, lodRR: +get('lodRR') || 0, lodHit: get('lodHit'),
+  lod: get('lod') !== '0', lodR: +get('lodR') || 0, lodRR: +get('lodRR') || 0, lodRate: +get('lodRate') || 1, lodHit: get('lodHit'),
   near: +get('near'), nearRays: +get('nearRays') || 4, nearDist: +get('nearDist') || 1, nearHist: +get('nearHist') || 16, nearLv: +get('nearLv') || 1,
   movers: get('movers') !== '0', moverContact: +get('moverContact') || 0,
 };
@@ -99,6 +100,8 @@ function buildControls(solver, viewer, perf) {
   row('LOD range', ...slider(1, 48, 0.5, ui.lodR, v => { ui.lodR = v; setParam('lodR', v); }, v => v.toFixed(1) + ' m'));
   row('LOD far rate', select([['0', 'every frame'], ['2', '1/2'], ['4', '1/4'], ['8', '1/8']], String(ui.lodRR),
     v => { ui.lodRR = +v; setParam('lodRR', v); }));
+  row('LOD level rate', select([['1', 'every frame'], ['1.5', '1.5^i'], ['2', '2^i'], ['3', '3^i']], String(ui.lodRate),
+    v => { ui.lodRate = +v; setParam('lodRate', v); }));
   row('LOD hit bounce', select([['lod', 'finest active level'], ['c0', 'cascade 0 (stale far)']], ui.lodHit,
     v => { ui.lodHit = v; setParam('lodHit', v); }));
   row('Exposure', ...slider(0.1, 6, 0.05, ui.expo, v => { ui.expo = v; setParam('expo', v); }, v => v.toFixed(2)));
@@ -192,7 +195,7 @@ function finishBench() {
   const dbg = gl.getExtension('WEBGL_debug_renderer_info');
   const result = {
     scene: sceneKey, sceneName: SCENES[sceneKey]?.name, date: new Date().toISOString(),
-    settings: { near: ui.near, nearRays: ui.nearRays, lod: ui.lod, lodR: ui.lodR, lodRR: ui.lodRR, primary: ui.primary, interp: ui.interp, temporal: ui.temporal, bounce: ui.bounce, refl: ui.refl, debug: ui.debug, probes: ui.probes, scale: ui.scale },
+    settings: { near: ui.near, nearRays: ui.nearRays, lod: ui.lod, lodR: ui.lodR, lodRR: ui.lodRR, lodRate: ui.lodRate, primary: ui.primary, interp: ui.interp, temporal: ui.temporal, bounce: ui.bounce, refl: ui.refl, debug: ui.debug, probes: ui.probes, scale: ui.scale },
     resolution: [canvas.width, canvas.height], timing: perf.mode, timerSuspect: perf.suspect, warnings: perf.warnings(), disjoints: perf.disjoints - bench.disjoint0,
     hiddenFrames: perf.hiddenFrames - bench.hidden0, seconds: bench.seconds,
     gpu: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
@@ -315,7 +318,7 @@ async function main() {
       time: now, wallTime: now, lightOn: ui.light, bounce: ui.bounce, interp: ui.interp, vis: ui.interp !== 'plain',
       temporal: ui.temporal, expo: ui.expo, probes: ui.probes, debug: ui.debug, resScale: ui.scale, refl: ui.refl,
       view: ui.view, diffMode: ui.diffMode, diffScale: ui.diffScale, primary: ui.primary,
-      lod: ui.lod, lodR: ui.lodR, lodRR: ui.lodRR, lodHit: ui.lodHit, camPos: viewer.getPose().eye,
+      lod: ui.lod, lodR: ui.lodR, lodRR: ui.lodRR, lodRate: ui.lodRate, lodHit: ui.lodHit, camPos: viewer.getPose().eye,
       nearTrace: ui.near, nearRays: ui.nearRays, nearDist: ui.nearDist, nearHist: ui.nearHist, nearLevel: ui.nearLv,
       moverProbes: ui.movers, moverContact: ui.moverContact,
     });
