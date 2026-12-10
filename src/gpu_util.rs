@@ -1,4 +1,4 @@
-//! Small raw-wgpu helpers shared by the solver and viewer passes (the Rust counterpart of proto/gl.js).
+//! Small raw-wgpu helpers shared by the solver and viewer passes.
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -134,7 +134,8 @@ pub fn storage_zeroed(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Bu
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: size.max(16),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        // COPY_SRC: debug dumps (reference RC_DUMP reads the view's hdr buffer)
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     })
 }
@@ -201,7 +202,7 @@ pub fn dispatch_1d(pass: &mut wgpu::ComputePass, count: u32) {
 }
 
 /// WGSL module, without naga's runtime checks (bounds checks, forced loop bounding): they cost ~20% of the view
-/// pass on Metal (sponza 136 -> 107 ms). All shader loops here are bounded. Env `WGSL_CHECKED=1` restores them.
+/// pass on Metal (sponza). All shader loops here are bounded. Env `WGSL_CHECKED=1` restores them.
 pub fn shader_module(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModule {
     let desc = wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) };
     if std::env::var("WGSL_CHECKED").as_deref() != Ok("1") {

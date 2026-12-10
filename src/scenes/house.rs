@@ -49,7 +49,7 @@ fn sdf(p: Vec3) -> f32 {
     s = s.max(-sd_box(vec3(x - 4.8, y - 3.0, z - 2.3), vec3(0.7, 0.5, 2.2)));
     d = d.min(s);
     // interior walls (ground: y 0..3, upper: y 3..6), doorways cut out
-    let mut w = sd_box(vec3(x - 4.0, y - 1.5, z - 3.0), vec3(0.1, 1.5, 3.0)).max(-sd_box(vec3(x - 4.0, y - 1.05, z - 4.5), vec3(0.3, 1.05, 0.5)));
+    let mut w = sd_box(vec3(x - 4.0, y - 1.5, z - 3.0), vec3(0.1, 1.5, 3.0)).max(-sd_box(vec3(x - 4.0, y - 1.05, z - 5.45), vec3(0.3, 1.05, 0.5)));
     w = w.min(sd_box(vec3(x - 4.0, y - 4.5, z - 3.0), vec3(0.2, 1.5, 3.0)).max(-sd_box(vec3(x - 4.0, y - 4.15, z - 4.7), vec3(0.4, 1.05, 0.5))));
     w = w.min(sd_box(vec3(x - 7.0, y - 1.5, z - 3.0), vec3(0.03, 1.5, 3.0)).max(-sd_box(vec3(x - 7.0, y - 1.05, z - 1.5), vec3(0.2, 1.05, 0.5))));
     w = w.min(sd_box(vec3(x - 7.0, y - 4.5, z - 3.0), vec3(0.08, 1.5, 3.0)).max(-sd_box(vec3(x - 7.0, y - 4.15, z - 4.5), vec3(0.2, 1.05, 0.5))));
@@ -96,7 +96,7 @@ fn scene_static(p: vec3f) -> vec2f {
   s = max(s, -sd_box(p - vec3f(1.95, 3., 1.75), vec3f(1.95, .5, 1.75)));
   s = max(s, -sd_box(p - vec3f(4.8, 3., 2.3), vec3f(.7, .5, 2.2)));
   d = min(d, s);
-  var w = max(sd_box(p - vec3f(4., 1.5, 3.), vec3f(.1, 1.5, 3.)), -sd_box(p - vec3f(4., 1.05, 4.5), vec3f(.3, 1.05, .5)));
+  var w = max(sd_box(p - vec3f(4., 1.5, 3.), vec3f(.1, 1.5, 3.)), -sd_box(p - vec3f(4., 1.05, 5.45), vec3f(.3, 1.05, .5)));
   w = min(w, max(sd_box(p - vec3f(4., 4.5, 3.), vec3f(.2, 1.5, 3.)), -sd_box(p - vec3f(4., 4.15, 4.7), vec3f(.4, 1.05, .5))));
   w = min(w, max(sd_box(p - vec3f(7., 1.5, 3.), vec3f(.03, 1.5, 3.)), -sd_box(p - vec3f(7., 1.05, 1.5), vec3f(.2, 1.05, .5))));
   w = min(w, max(sd_box(p - vec3f(7., 4.5, 3.), vec3f(.08, 1.5, 3.)), -sd_box(p - vec3f(7., 4.15, 4.5), vec3f(.2, 1.05, .5))));
@@ -116,9 +116,9 @@ fn scene_static(p: vec3f) -> vec2f {
   return r;
 }
 fn scene_dynamic(p: vec3f) -> vec2f {
-  // door hinged at (4, z=5): angle 0 = closed in the doorway, pi/2 = open flat against z=5 in B
+  // door hinged at (4, z=5.95), beside the stairs: angle 0 = closed in the doorway, pi/2 = open flat along z=5.95 in B
   let door = frame.params[0].w;
-  let q = p - vec3f(4., 0., 5.);
+  let q = p - vec3f(4., 0., 5.95);
   let dir = vec2f(sin(door), -cos(door));
   let l = vec3f(dot(q.xz, dir), q.y, q.x * dir.y - q.z * dir.x);
   var r = vec2f(sd_box(l - vec3f(.5, 1.04, 0.), vec3f(.48, 1.03, .025)), 7.);
@@ -204,12 +204,12 @@ pub fn scene() -> Scene {
     }
 }
 
-/// The door's local frame is the WGSL's `l` (hinge at (4,0,5)); world-from-local = [[s,0,-c],[0,1,0],[-c,0,-s]]
+/// The door's local frame is the WGSL's `l` (hinge at (4,0,5.95)); world-from-local = [[s,0,-c],[0,1,0],[-c,0,-s]]
 /// (s,c = sin,cos of the door angle; a reflection, its own inverse). Finer spacing than the scene's s0 so both
 /// faces of the 5 cm door get a probe layer.
 fn door_pose(t: &SceneTime) -> Pose {
     let a = door_angle(t.time_ms, t.light_on);
     let (si, c) = a.sin_cos();
     let rot = bevy::math::Mat3::from_cols(vec3(si, 0.0, -c), vec3(0.0, 1.0, 0.0), vec3(-c, 0.0, -si));
-    Pose { pos: vec3(4.0, 0.0, 5.0), rot, on: true }
+    Pose { pos: vec3(4.0, 0.0, 5.95), rot, on: true }
 }

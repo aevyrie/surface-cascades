@@ -1,5 +1,5 @@
-// Control panel + HUD for the Bevy/WebGPU build, mirroring proto/main.js (buildControls) and its timing HUD.
-// URL parameters are the proto names (scene, interp, temporal, near, nearRays, view, debug, probes, ...); the Rust
+// Control panel + timing HUD for the Bevy/WebGPU build.
+// URL parameters are the setting names (scene, interp, temporal, near, nearRays, view, debug, probes, ...); the Rust
 // side reads them at startup, and UI changes are written back so a reload keeps them.
 // The pkg is loaded with a build id in its URLs (web/build.sh writes pkg/build-id.txt), so a browser can never pair a
 // cached old surface-rc.js with a new wasm (or the reverse), whatever cache headers the server sends.
@@ -16,7 +16,8 @@ function setParam(k, v) {
   urlTimer = setTimeout(() => history.replaceState(null, '', '?' + params.toString()), 100);
 }
 const set = (k, v) => { rc_set(k, String(v)); setParam(k, v); };
-window.rc = { set: rc_set, state: rc_state, catalog: rc_catalog };   // for scripting / web/shot.mjs
+// set() stringifies: the wasm export takes strings only, and a boolean or number there corrupts wasm memory
+window.rc = { set: (k, v) => rc_set(String(k), String(v)), state: rc_state, catalog: rc_catalog };   // for scripting / web/shot.mjs
 
 function row(label, ...els) {
   const l = document.createElement('label');
@@ -67,7 +68,7 @@ function sld(min, max, step, key, fmt = v => v) {
 function sceneRow(cat, scene) {
   row('Scene', select(cat.scenes.map(([k, n]) => [k, `${n} (${k})`]), scene, v => {
     params.set('scene', v); params.delete('cam'); params.delete('room');
-    location.search = params.toString();   // like proto: a scene change reloads the page
+    location.search = params.toString();   // a scene change reloads the page
   }));
 }
 
@@ -77,6 +78,10 @@ function buildControls(cat, st) {
   sceneRow(cat, st.scene);
   cur = st.controls; const c = cur;
   if (st.rooms && st.rooms.length) row('Room', sel(st.rooms.map(r => [r, r]), 'room'));   // scene camera presets (I key)
+  if (st.scene.startsWith('gi-')) {   // GI showcase scenes: animation speed and light colour (live)
+    row('GI anim', ...sld(0, 4, 0.05, 'giSpeed', v => (+v).toFixed(2) + '×'),
+      sel([['default', 'scene default'], ['cycle', 'colour cycle'], ['white', 'white'], ['red', 'red'], ['blue', 'blue']], 'giColor'));
+  }
   row('Interpolation', sel(cat.interp.map(m => [m, m]), 'interp'));
   // Temporal reuse off: every frame from scratch (no cascade blend, no near-field history, near field traced per pixel)
   row('', chk('history'), ' Temporal reuse (off: raw per-frame result)');

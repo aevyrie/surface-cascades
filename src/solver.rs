@@ -1,7 +1,7 @@
-//! Solver (port of proto/solver.js): traces and merges the cascades top-down, then integrates irradiance
+//! Solver: traces and merges the cascades top-down, then integrates irradiance
 //! per cascade-0 probe. Also owns the cascade-0 lookup data (group 0) every other pass binds.
 //!
-//! Data layout (storage buffers instead of the web version's atlases), all levels concatenated like proto:
+//! Data layout (storage buffers), all levels concatenated:
 //! - `index`: cell -> global probe index per level (offset `lvl.b[lv].w`), -1 = none.
 //! - `pos`/`nrm`: `vec4f` per global probe (level base `lvl.a[lv].z` + local index).
 //! - `rad`: `vec4f` per (probe, direction) at `lvl.a[lv].y + k*r*r + y*r + x` over an r×r octahedral map.
@@ -21,8 +21,8 @@ use bytemuck::{Pod, Zeroable};
 pub const COMMON_WGSL: &str = include_str!("shaders/common.wgsl");
 pub const SCENE_LIB_WGSL: &str = include_str!("shaders/scene_lib.wgsl");
 pub const LOOKUP_WGSL: &str = include_str!("shaders/lookup.wgsl");
-/// Merge/interpolation modes (frame.interp), same names and order as INTERP_MODES in proto/solver.js.
-pub const INTERP_MODES: [&str; 4] = ["plain", "vis", "fix", "fix8"];
+/// Merge/interpolation modes, indexed by frame.interp.
+pub const INTERP_MODES: [&str; 5] = ["plain", "vis", "fix", "fix8", "seam"];
 
 /// Description of one cascade, also shown in the HUD table.
 #[derive(Clone, Debug)]
@@ -46,7 +46,7 @@ pub struct SolverInit {
     /// per level: cell -> local probe index (-1 = none), grid dims
     pub index: Vec<Vec<i32>>,
     pub dims: Vec<[i32; 3]>,
-    /// scene bounds (min, max): traces starting outside them count as hits (traceI in proto)
+    /// scene bounds (min, max): traces starting outside them count as hits
     pub bounds: ([f32; 3], [f32; 3]),
     pub grid_min: [f32; 3],
     pub s0: f32,
@@ -65,7 +65,7 @@ pub struct SolverInit {
     pub ref_opts: crate::reference::RefOpts,
     pub ref_scene: crate::reference::RefScene,
     pub time_dep: bool,
-    /// view-pass profiling switches (`--vskip`, proto vskip): VSKIP bits in lookup.wgsl
+    /// view-pass profiling switches (`--vskip`): VSKIP bits in lookup.wgsl
     pub vskip: u32,
     pub diag: f32,
 }
@@ -135,7 +135,7 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, levels: &[Level], links: Vec<
 
 pub const MAXLV: usize = 8;
 
-/// Static per-level table (group 0, binding 9); mirrors uLvA/uLvB/uLvC in proto/solver.js.
+/// Static per-level table (group 0, binding 9).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LevelsUniform {
@@ -177,7 +177,7 @@ enum Plan {
     Lod { seg: Vec<(u32, u32)>, irr: (u32, u32), near: (u32, u32) },
 }
 
-/// LOD settings for one frame (proto state.lod/lodR/lodRR/lodRate/lodHit + camPos).
+/// LOD settings for one frame (settings lod/lodR/lodRR/lodRate/lodHit + camera position).
 pub struct LodParams {
     pub on: bool,
     pub cam: [f32; 3],
@@ -238,7 +238,7 @@ pub struct Solver {
     pub grid: ([i32; 3], [f32; 3], f32),
     /// (sdf_min.xyz + h, sdf_ext) for the frame uniform
     pub sdf_params: ([f32; 4], [f32; 4]),
-    /// primary-hit normal offset into the GI field, and primary ray length (proto viewer uBias / tMax)
+    /// primary-hit normal offset into the GI field, and primary ray length
     pub bias: f32,
     pub t_max: f32,
 }
@@ -474,7 +474,9 @@ impl Solver {
         let casc_pipe = compute_pipeline(
             device,
             "cascade",
-            &format!("{}\n{}\n{}", prelude, include_str!("shaders/hit.wgsl"), include_str!("shaders/cascade.wgsl"))
+            // ray hits on a mover take its irradiance from the mover's own probes (as the viewer does), not from world
+            // probes, which see the mover itself: a bright mover would light itself (gi-showcase reflector card: red 2x)
+            &format!("{}\n{}\n{}", prelude.replace(crate::movers::MOVER_STUB, include_str!("shaders/mover_lookup.wgsl")), include_str!("shaders/hit.wgsl"), include_str!("shaders/cascade.wgsl"))
                 .replace("const CONE_K: f32 = 0.;", &format!("const CONE_K: f32 = {:?};", std::env::var("CASC_CONE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0))),
             &[&g0_layout, &casc_layout],
         );
@@ -532,7 +534,7 @@ impl Solver {
         }
     }
 
-    /// Decide this frame's update (proto solver.update): a full update when LOD is off, on the first LOD frame and
+    /// Decide this frame's update: a full update when LOD is off, on the first LOD frame and
     /// whenever interp/bounce/lightOn change (then the near field for every coarse probe, so out-of-range probes hold
     /// sensible values); otherwise only the active, scheduled probes. Uploads the work list and per-pass uniforms.
     pub fn prepare(&mut self, queue: &wgpu::Queue, interp: u32, bounce: bool, light_on: bool, lp: &LodParams) {

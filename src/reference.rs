@@ -1,5 +1,4 @@
-//! Path-traced reference + the reference views (port of proto/reference.js and the composite/error parts of
-//! proto/viewer.js).
+//! Path-traced reference + the reference views (composite and error statistics).
 //!
 //! - `shaders/reference.wgsl`: progressive path tracer, accumulating the running mean of linear radiance per pixel
 //!   in a storage buffer at `scale` × the view resolution.
@@ -14,7 +13,7 @@
 //! - Reset whenever what it sees changes: camera, resolution, depth/scale, scene uniforms (params, lights, light
 //!   toggle) and, for scenes that animate through time (`time_dep`), the animation time (`--freeze-time` / Z key).
 //! - `shaders/composite.wgsl`: reference / split / diff over the view output (view 1/2/3), and per-8×8-block error
-//!   sums read back about twice a second (relL1, MRE, MAE, RMSE as proto's errorStats).
+//!   sums read back about twice a second (relL1, MRE, MAE, RMSE).
 
 #[path = "ref_bvh.rs"]
 mod bvh;
@@ -142,7 +141,7 @@ struct CompU {
     _q: f32,
 }
 
-/// Options (proto createReference opts; CLI --ref-*).
+/// Options (CLI --ref-*).
 #[derive(Clone, Copy)]
 pub struct RefOpts {
     pub scale: f32,
@@ -163,6 +162,8 @@ struct Target {
     res: UVec2,
     ref_res: UVec2,
     acc: wgpu::Buffer,
+    /// the view's linear radiance (RC_DUMP)
+    hdr: wgpu::Buffer,
     bg_trace: wgpu::BindGroup,
     bg_comp: wgpu::BindGroup,
     err: wgpu::Buffer,
@@ -187,6 +188,8 @@ pub struct Reference {
     movers: Vec<RefMover>,
     /// REF_DUMP=path (native): write the accumulation (f32 rgba, ref_res) once max_samples is reached
     dump: Option<(String, wgpu::Buffer, Arc<AtomicU8>)>,
+    /// RC_DUMP=path (native): the RC's linear radiance (f32 rgba, view res) at the same frame as REF_DUMP
+    rc_dump: Option<(String, wgpu::Buffer, Arc<AtomicU8>)>,
     target: Option<Target>,
     // progressive state
     key: Vec<u32>,
@@ -378,6 +381,7 @@ impl Reference {
             refg,
             movers,
             dump: None,
+            rc_dump: None,
             target: None,
             key: vec![],
             clear: true,
@@ -462,9 +466,19 @@ impl Reference {
             });
             self.dump = Some((path, buf, Arc::new(AtomicU8::new(FREE))));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(path) = std::env::var("RC_DUMP") {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rc dump"),
+                size: res.x as u64 * res.y as u64 * 16,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.rc_dump = Some((path, buf, Arc::new(AtomicU8::new(FREE))));
+        }
         // a mapping of the old readback buffer may still be in flight: start over with a fresh state
         self.err_state = Arc::new(AtomicU8::new(FREE));
-        self.target = Some(Target { res, ref_res, acc, bg_trace, bg_comp, err, err_read, err_n });
+        self.target = Some(Target { res, ref_res, acc, hdr: hdr.clone(), bg_trace, bg_comp, err, err_read, err_n });
         self.key.clear();
     }
 
@@ -530,7 +544,7 @@ impl Reference {
             self.row = 0;
             self.clear = true;
         }
-        // adapt the work to the budget from the measured reference time (proto: synchronous calibration)
+        // adapt the work to the budget from the measured reference time
         let (w, h) = (t.ref_res.x as f64, t.ref_res.y as f64);
         if self.work_px == 0.0 {
             self.work_px = w * h / 16.0;
@@ -612,6 +626,10 @@ impl Reference {
             if self.n >= self.opts.max_samples && st.load(Ordering::Acquire) == FREE {
                 enc.copy_buffer_to_buffer(&t.acc, 0, buf, 0, t.ref_res.x as u64 * t.ref_res.y as u64 * 16);
                 st.store(COPIED, Ordering::Release);
+                if let Some((_, rb, rst)) = &self.rc_dump {
+                    enc.copy_buffer_to_buffer(&t.hdr, 0, rb, 0, t.res.x as u64 * t.res.y as u64 * 16);
+                    rst.store(COPIED, Ordering::Release);
+                }
             }
         }
         // error statistics about every 30 frames, when the readback buffer is free
@@ -630,10 +648,12 @@ impl Reference {
         }
     }
 
-    /// After submit: map / read the error sums (proto errorStats: relL1, mre, mae, rmse).
+    /// After submit: map / read the error sums (relL1, mre, mae, rmse).
     pub fn after_submit(&mut self, perf: &SharedPerf) {
         let Some(t) = &self.target else { return };
-        if let Some((path, buf, st)) = &self.dump {
+        let dumps = [(&self.dump, "REF_DUMP", t.ref_res), (&self.rc_dump, "RC_DUMP", t.res)];
+        for (d, name, dres) in dumps {
+            let Some((path, buf, st)) = d else { continue };
             match st.load(Ordering::Acquire) {
                 COPIED => {
                     st.store(MAPPING, Ordering::Release);
@@ -646,10 +666,10 @@ impl Reference {
                     st.store(DONE, Ordering::Release);
                     #[cfg(not(target_arch = "wasm32"))]
                     match std::fs::write(path, &bytes) {
-                        Ok(()) => println!("REF_DUMP {path}: {}x{} rgba32f, {} spp", t.ref_res.x, t.ref_res.y, self.n),
-                        Err(e) => eprintln!("REF_DUMP {path}: {e}"),
+                        Ok(()) => println!("{name} {path}: {}x{} rgba32f, {} spp", dres.x, dres.y, self.n),
+                        Err(e) => eprintln!("{name} {path}: {e}"),
                     }
-                    let _ = (path, bytes);
+                    let _ = (path, bytes, name, dres);
                 }
                 _ => {}
             }

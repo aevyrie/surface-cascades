@@ -1,6 +1,9 @@
-// One cascade level (port of FS_CASCADE in proto/solver.js): trace this level's interval, merge with the level
+// One cascade level: trace this level's interval, merge with the level
 // above where the ray escapes. frame.interp: 0 plain, 1 vis (visibility-masked parent weights), 2 fix (per-parent
-// continuous path P+d*start -> Q+d*end over the 4 parent sub-directions), 3 fix8 (same, child direction only).
+// continuous path P+d*start -> Q+d*end over the 4 parent sub-directions), 3 fix8 (same, child direction only),
+// 4 seam: the child's own interval as plain; where it escapes, each parent is reached through the short seam
+// P+d*end -> Q+d*end (a blocked seam shades its hit, as fix8). Same leak protection as fix8 at about plain's cost:
+// the 8 extra traces are one probe spacing long instead of a whole interval.
 // Output rgb = merged radiance, a = hit coverage inside this level's own interval. Temporal blend is in place
 // (each invocation owns its texel; the upper level was written by the previous dispatch).
 struct Casc { lv: i32, ulv: i32, has_upper: u32, _p: u32, list: vec4u }   // list: offset, count, use list, -
@@ -51,7 +54,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let puv = uv * 2u;
   let mode = frame.interp;
   var q: vec3f;
-  if (has_upper && mode >= 2u && wsum > 0.) {
+  if (has_upper && (mode == 2u || mode == 3u) && wsum > 0.) {
     for (var jj = 0; jj < 8; jj++) {
       let pk = pl.idx[jj / 4][jj % 4]; let w = pl.w[jj / 4][jj % 4];
       if (pk < 0 || w <= 0.) { continue; }
@@ -77,11 +80,24 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     let t = trace_i(P, d, start, end, &q);
     if (t >= 0.) { L = shade_hit(q); a = 1.; }
     else if (has_upper) {
+      // seam: e (the child ray's end) is in free space, since the child's interval escaped; the empty ball of
+      // radius map(e) around it clears every seam shorter than that without a trace
+      let e = P + d * end;
+      var de = 0.; if (mode == 4u) { de = map(e).x; }
+      var bq = vec3f(0.); var bw = 0.;   // blocked seams: total weight, shaded once at the first one's hit
       for (var jj = 0; jj < 8; jj++) {
         let pk = pl.idx[jj / 4][jj % 4]; let w = pl.w[jj / 4][jj % 4];
         if (pk < 0 || w <= 0.) { continue; }
+        if (mode == 4u) {
+          var v = g_pn[ubase + pk].xyz + d * end - e; let len = length(v);
+          if (len > de) {
+            v /= len; let ts = trace(e, v, 0., len);
+            if (ts >= 0.) { if (bw == 0.) { bq = e + v * ts; } bw += w; continue; }
+          }
+        }
         L += w * .25 * upper_quad(pk, puv);
       }
+      if (bw > 0.) { L += bw * shade_hit(bq); a += bw; }
     } else { L = sky(d); }
   }
   let o = u32(A.y) + i;

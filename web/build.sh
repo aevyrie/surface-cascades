@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env bash
 # Build the web (wasm32 + WebGPU) version into web/pkg, then serve the workspace root:
 #   ./web/build.sh            build and serve the repo root on http://localhost:8080/web/?scene=cornell
 #   ./web/build.sh --no-serve build only

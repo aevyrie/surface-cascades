@@ -1,4 +1,4 @@
-//! Viewer (port of proto/viewer.js): orbit camera, final shading, probe overlay, HUD with GPU timings.
+//! Viewer: orbit camera, final shading, probe overlay, HUD with GPU timings.
 //!
 //! Render world: `ViewPasses` (compute passes writing an Rgba16Float storage image).
 //! Main world: `ViewerPlugin` (camera/input, output image shown as a full-window UI node, HUD text).
@@ -32,7 +32,7 @@ struct OvUniform {
     col: [f32; 4],
 }
 
-/// proto MOVER_PROBE_COLOR
+/// overlay colour of mover probes
 const MOVER_PROBE_COLOR: [f32; 3] = [1.0, 0.2, 0.85];
 
 #[repr(C)]
@@ -69,8 +69,7 @@ const WG0: &str = "@compute @workgroup_size(8, 8)   // the viewer rewrites this 
 pub struct ViewPasses {
     view_layout: wgpu::BindGroupLayout,
     ov_layout: wgpu::BindGroupLayout,
-    /// view pipelines specialized per (debug view, primary mode), compiled on first use (proto: one program per
-    /// DBG x PRIMARY); `view_src` is the full source with the specialization lines to rewrite
+    /// view pipelines specialized per (debug view, primary mode), compiled on first use; `view_src` is the full source with the specialization lines to rewrite
     view_pipes: std::collections::HashMap<(u32, u32, bool), wgpu::ComputePipeline>,
     /// quarter-rate near trace (view.wgsl near_main), compiled with the first view pipeline
     near_pipe: Option<wgpu::ComputePipeline>,
@@ -140,7 +139,7 @@ impl ViewPasses {
             &[storage_tex_entry(0, OUT_FORMAT), storage_entry(1, true), storage_entry(2, true), uniform_entry(3)],
         );
         // the viewer reads the mover probes (solver passes keep the identity stub)
-        const STUB: &str = "fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f { return E; }\nfn mover_at(p: vec3f, n: vec3f) -> bool { return false; }\n";
+        const STUB: &str = crate::movers::MOVER_STUB;
         assert!(prelude.contains(STUB), "mover stub missing from lookup.wgsl");
         let prelude = &prelude.replace(STUB, include_str!("shaders/mover_lookup.wgsl"));
         const VSKIP0: &str = "const VSKIP: u32 = 0u;";
@@ -349,7 +348,7 @@ impl ViewPasses {
 
 // ---------------------------------------------------------------- main world
 
-/// Debug views (frame.debug), same set and order of meaning as DEBUG_VIEWS in proto/viewer.js.
+/// Debug views, indexed by frame.debug.
 pub const DEBUG_VIEWS: [&str; 9] = [
     "shaded",
     "irradiance (cascades only)",
@@ -387,7 +386,7 @@ pub struct Controls {
     pub near_hist: u32,
     /// primary visibility: 0 exact (or raster for mesh scenes), 1 sdf
     pub primary_sdf: bool,
-    /// camera-relative LOD (proto lod/lodR/lodRR/lodRate/lodHit)
+    /// camera-relative LOD (settings lod/lodR/lodRR/lodRate/lodHit)
     pub lod: bool,
     pub lod_r: f32,
     pub lod_rr: u32,
@@ -397,15 +396,15 @@ pub struct Controls {
     pub mover_contact: f32,
     pub freeze: bool,
     pub hud: bool,
-    /// proto state.view (reference.rs VIEWS), diff mode/scale, split divider
+    /// view (reference.rs VIEWS), diff mode/scale, split divider
     pub view: u32,
     pub diff_abs: bool,
     pub diff_scale: f32,
     pub split: f32,
     split_drag: bool,
-    /// animation time frozen at this value (proto freeze=<ms>, for reference accumulation)
+    /// animation time frozen at this value (setting freeze=<ms>, for reference accumulation)
     pub time_frozen: Option<f64>,
-    // camera (proto viewer.js pose): orbit around `target`, or fly from `eye`; yaw/pitch give the direction from the
+    // camera: orbit around `target`, or fly from `eye`; yaw/pitch give the direction from the
     // target toward the eye (the fly camera looks along its negation)
     fly: bool,
     target: Vec3,
@@ -419,13 +418,13 @@ pub struct Controls {
     last_time: f64,
 }
 
-/// Proto debug view keys (DEBUG_VIEWS in proto/viewer.js), in the order of this port's DEBUG_VIEWS.
+/// URL keys of the debug views, in the order of DEBUG_VIEWS.
 pub const DEBUG_KEYS: [&str; 9] = ["", "irr", "light", "direct", "spec", "pnormal", "count", "normal", "nearocc"];
 
 /// Latest UI snapshot (JSON, see ui_snapshot), read by the web page.
 pub static UI_STATE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
-/// Controls (proto URL names) and HUD stats as JSON for the web page.
+/// Controls (URL names) and HUD stats as JSON for the web page.
 fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res: UVec2, fps: f64, ft: f64) -> serde_json::Value {
     let mut passes: Vec<(usize, String, f64)> = p.passes.iter().map(|((i, l), ms)| (*i, l.clone(), *ms)).collect();
     passes.sort_by_key(|x| x.0);
@@ -442,6 +441,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "controls": {
             "interp": INTERP_MODES[c.interp as usize], "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
             "direct": c.direct, "refl": c.refl, "expo": c.expo, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
+            "giSpeed": crate::scenes::gi_common::anim().speed, "giColor": crate::scenes::gi_common::color_name(),
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodR": c.lod_r, "lodRR": c.lod_rr,
             "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "moverContact": c.mover_contact, "freezeCascades": c.freeze, "freeze": c.time_frozen.is_some(),
@@ -456,7 +456,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
 /// Settings queued by the web page (or anything else) for `apply_queued`.
 pub static SETTINGS_QUEUE: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
-/// Apply one runtime setting by its proto URL name (index.html controls). Returns false for an unknown key/value.
+/// Apply one runtime setting by its URL name (index.html controls). Returns false for an unknown key/value.
 pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -> bool {
     let b = || v != "0" && v != "false";
     let f = || v.parse::<f32>().ok();
@@ -473,6 +473,9 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "nearRays" | "near-rays" => match u() { Some(x) => c.near_rays = x.clamp(1, 16), None => return false },
         "nearRes" | "near-res" => match u() { Some(x) => c.near_res = x.clamp(1, 2), None => return false },
         "history" => c.history = b(),
+        // GI showcase scenes (scenes/gi_common.rs): animation speed and light colour, live
+        "giSpeed" | "gi-speed" => match f() { Some(x) => crate::scenes::gi_common::set_speed(x as f64), None => return false },
+        "giColor" | "gi-color" => return crate::scenes::gi_common::set_color(v),
         "nearHist" | "near-hist" => match u() { Some(x) => c.near_hist = x.clamp(1, 31), None => return false },
         "primary" => c.primary_sdf = v == "sdf",
         "lod" => c.lod = b(),
@@ -483,7 +486,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "movers" => c.movers = b(),
         "moverContact" | "mover-contact" => match f() { Some(x) => c.mover_contact = x.max(0.0), None => return false },
         "freezeCascades" | "freeze-cascades" => c.freeze = b(), // key F: stop updating the cascades
-        // proto freeze=<ms>: animation time frozen at that value ("1" = now, "0"/"" = running)
+        // freeze=<ms>: animation time frozen at that value ("1" = now, "0"/"" = running)
         "freeze" | "freezeTime" | "freeze-time" => {
             c.time_frozen = match v {
                 "" | "0" | "off" => None,
@@ -534,7 +537,7 @@ fn apply_room(c: &mut Controls, cfg: &ViewerConfig, i: usize) -> bool {
     true
 }
 
-/// Camera back to the scene's initial pose (proto viewer.reset).
+/// Camera back to the scene's initial pose.
 fn reset_camera(c: &mut Controls, cfg: &ViewerConfig) {
     let mut k = cfg.camera;
     if let Some(eye) = k.eye {
@@ -573,7 +576,7 @@ fn apply_queued(mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, mut first: Loca
     }
 }
 
-/// proto dirOf: direction from the target toward the eye for orbit angles.
+/// Direction from the target toward the eye for orbit angles.
 fn dir_of(yaw: f32, pitch: f32) -> Vec3 {
     Vec3::new(pitch.cos() * yaw.sin(), pitch.sin(), pitch.cos() * yaw.cos())
 }
@@ -584,7 +587,7 @@ impl Controls {
             self.eye = self.target + dir_of(self.yaw, self.pitch) * self.dist;
         }
     }
-    /// proto setMode: switching to orbit orbits the point being looked at, at the current distance
+    /// switching to orbit orbits the point being looked at, at the current distance
     fn set_fly(&mut self, fly: bool) {
         if fly == self.fly {
             return;
@@ -627,7 +630,7 @@ pub struct ViewerConfig {
 /// Command-line overrides for the initial UI state, plus the scripted screenshot mode.
 #[derive(Clone, Default)]
 pub struct CliOpts {
-    /// runtime settings by proto URL name (`--key value` not known to the CLI, URL params): applied after setup
+    /// runtime settings by URL name (`--key value` not known to the CLI, URL params): applied after setup
     pub settings: Vec<(String, String)>,
     pub interp: Option<String>,
     /// --vskip refl: reflections start off
@@ -654,7 +657,7 @@ pub struct CliOpts {
     pub lod_hit_c0: bool,
     pub movers: Option<bool>,
     pub mover_contact: Option<f32>,
-    /// proto cam=orbit|fly
+    /// cam=orbit|fly
     pub cam: Option<String>,
     pub view: Option<u32>,
     pub diff_abs: bool,
@@ -665,7 +668,7 @@ pub struct CliOpts {
     pub ghost: Option<String>,
     /// benchmark: run the camera path for this many seconds, print the summary and exit
     pub bench: Option<f32>,
-    /// bench camera path: sweep (proto benchPose), orbit (2 fast turns, distance pulsing through LOD levels), fly
+    /// bench camera path: sweep (bench_pose), orbit (2 fast turns, distance pulsing through LOD levels), fly
     pub bench_path: String,
 }
 
@@ -722,7 +725,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
     }
     let o = &cfg.opts;
     let (yaw, pitch, dist) = (o.yaw.unwrap_or(c.yaw), o.pitch.unwrap_or(c.pitch), o.dist.unwrap_or(c.dist));
-    // proto initialPose: fly when the scene gives an eye or is large
+    // initial pose: fly when the scene gives an eye or is large
     let fly = match o.cam.as_deref() {
         Some("fly") => true,
         Some("orbit") => false,
@@ -731,7 +734,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
     commands.insert_resource(Controls {
         light_on: o.light.unwrap_or(true),
         bounce: o.bounce.unwrap_or(true),
-        interp: o.interp.as_ref().map_or(1, |m| {
+        interp: o.interp.as_ref().map_or(4, |m| {
             INTERP_MODES.iter().position(|x| x == m).unwrap_or_else(|| panic!("--interp must be one of {INTERP_MODES:?}")) as u32
         }),
         temporal: o.temporal.unwrap_or(0.0),
@@ -933,7 +936,7 @@ fn orbit(
     } else {
         c.drag = None;
     }
-    // fly: WASD, Q/E (or space) down/up, shift = 4x (proto moveFly)
+    // fly: WASD, Q/E (or space) down/up, shift = 4x
     if c.fly {
         let dt = time.delta_secs().min(0.1);
         let (_, r, _, f) = c.basis();
@@ -950,7 +953,7 @@ fn orbit(
             c.eye += m.normalize() * v;
         }
     }
-    // JS: dist += deltaY * 0.001 with ~100 px per wheel notch; deltaY > 0 = scroll down = move out.
+    // zoom: dist += deltaY * 0.001 with ~100 px per wheel notch; deltaY > 0 = scroll down = move out.
     let dy = match scroll.unit {
         MouseScrollUnit::Line => scroll.delta.y * 100.0,
         MouseScrollUnit::Pixel => scroll.delta.y,
@@ -992,7 +995,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     c.last_time = time.elapsed_secs_f64() * 1000.0;
     let mut time_ms = c.time_frozen.unwrap_or(c.last_time);
     if let Some(b) = &bench {
-        // deterministic animation time and camera path (proto benchFrame)
+        // deterministic animation time and camera path
         time_ms = b.run_ms.max(0.0);
     }
     let (eye, rt, up, fw) = match &bench {
@@ -1228,7 +1231,7 @@ fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>
     }
 }
 
-// ---------------------------------------------------------------- benchmark (proto main.js startBench/benchFrame)
+// ---------------------------------------------------------------- benchmark
 
 const WARM_MS: f64 = 1000.0;
 /// warm-up also waits for this many timed GPU frames; the measured run repeats the path until MIN_FRAMES
@@ -1286,7 +1289,7 @@ fn stress_pose(cam: &CameraConfig, path: u8, u: f32) -> (Vec3, Vec3, Vec3, Vec3)
     (eye, r, r.cross(f), f)
 }
 
-/// proto benchPose(u): keyframes (smoothstep between them) or a ±50° sweep around the initial view.
+/// Bench camera pose at u: keyframes (smoothstep between them) or a ±50° sweep around the initial view.
 fn bench_pose(cam: &CameraConfig, u: f32) -> (Vec3, Vec3, Vec3, Vec3) {
     let kf = cam.bench;
     let (eye, f) = if kf.len() > 1 {

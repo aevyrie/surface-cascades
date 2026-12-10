@@ -1,4 +1,4 @@
-//! Mover probes (port of proto/movers.js): object-space cascade-0 probes attached to moving objects (`scene.movers`).
+//! Mover probes: object-space cascade-0 probes attached to moving objects (`scene.movers`).
 //!
 //! Load: per mover with a local `sdf` + `bounds`, cascade-0 probes are snapped once in the object's LOCAL frame
 //! (snapper, one level, spacing `mover.s0` or the scene's s0) on a grid padded by one cell, with a local cell grid
@@ -10,6 +10,9 @@
 //! 3. irradiance: cosine irradiance about the local normal + L1 SH (local frame) per probe.
 //! They feed only pixels: the viewer's `irr_at` ends in `mover_irr` (shaders/mover_lookup.wgsl), and the near
 //! trace defers mover pixels to it (`mover_at`). Solver passes see the identity stub (lookup.wgsl).
+
+/// lookup.wgsl's identity mover lookup; passes that bind the mover probes swap in shaders/mover_lookup.wgsl.
+pub const MOVER_STUB: &str = "fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f { return E; }\nfn mover_at(p: vec3f, n: vec3f) -> bool { return false; }\n";
 
 use bevy::math::{Mat3, Vec3};
 use bytemuck::{Pod, Zeroable};

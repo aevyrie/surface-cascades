@@ -24,8 +24,8 @@ cargo run --release -- --help
   - `fix`/`fix8`: trace from the child's interval start to each parent's interval end (4 or 1 directions per
     parent). Leak-free but 8 long traces per texel.
   - `seam`: the child's own interval as plain; where it escapes, each parent is reached through the short seam
-    from the child ray's end to the parent ray's start. A blocked seam shades its hit, as fix8 does. Same leak
-    protection at about plain's cost.
+    from the child ray's end to the parent ray's start; the blocked seams of a texel share one shaded hit. Default:
+    about fix8's leak protection at about 1.5× plain's cascade cost (fix8: about 5×).
 - **Irradiance** is integrated per probe from cascade 0 (cosine irradiance about the probe normal + L1 SH for
   arbitrary normals). Pixels interpolate nearby probes with normal-similarity and plane weights.
 - **Near field.** A per-pixel trace covers [0, start_1) ("cascade −1") at quarter rate (one pixel per 2×2 quad per
@@ -114,6 +114,10 @@ cargo install wasm-bindgen-cli --version 0.2.130   # must match Cargo.lock's was
 
 Open <http://localhost:8080/web/?scene=cornell> in a browser with WebGPU. `./web/build.sh --no-serve` only builds.
 The page loads the wasm with a build id in its URLs, so a rebuilt pkg is never mixed with a cached one.
+
+**Deploy.** `.github/workflows/web.yml` builds the site with `./web/dist.sh` (staged in `dist/`) and deploys it to
+Netlify on pushes to main that touch `src/`, `web/` or the Cargo files; a newer push cancels a running build. It
+needs the repository secrets `NETLIFY_AUTH_TOKEN` and `NETLIFY_SITE_ID`, and stops in seconds without them.
 
 - **Panel and URL.** Every control is a URL parameter (`?scene=gi-showcase&room=leak&view=split&nearHist=8`);
   changes are written back to the URL. CLI flags work as parameters with the `--` dropped.

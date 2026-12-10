@@ -71,7 +71,13 @@ fn prepare_gi(
         commands.remove_resource::<SolverInit>();
         return;
     };
-    let f = shared.0.lock().unwrap().clone();
+    // raw captures are queued by the main world and taken here exactly once
+    let f = {
+        let mut s = shared.0.lock().unwrap();
+        let f = s.clone();
+        s.capture_now.clear();
+        f
+    };
 
     // Output image (recreated by the main world on resize).
     gi.have_image = false;
@@ -103,7 +109,7 @@ fn prepare_gi(
         gi.solver.movers.prepare(&queue, &st, f.movers, f.interp, f.bounce, f.temporal, f.mover_contact);
     }
     {
-        // proto sdf.update(state): clipmap scroll to the camera, mesh-mover poses
+        // clipmap scroll to the camera, mesh-mover poses
         let st = crate::scenes::SceneTime { time_ms: f.time_ms, light_on: f.light_on };
         gi.solver.fields.prepare(wdev, &queue, &st, f.eye, false);
     }

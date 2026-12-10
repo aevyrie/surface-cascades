@@ -1,10 +1,17 @@
-// Ray-hit helpers shared by the cascade and LOD near-field passes (HIT_GLSL in proto/solver.js).
+// Ray-hit helpers shared by the cascade and LOD near-field passes.
 // Interval trace. A start point behind a wall (inside solid, or outside the scene bounds where the boundary is
 // solid) counts as a hit at the start, so closed scenes don't leak sky through skipped walls.
 fn trace_i(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32, q: ptr<function, vec3f>) -> f32 {
   let A = ro + rd * tmin;
   let c = clamp(A, lvl.bmin.xyz + 1e-3, lvl.bmax.xyz - 1e-3);
-  if (map(c).x < 0. && (any(c != A) || tmin > 0.)) { *q = c; return tmin; }
+  if (map(c).x < 0. && (any(c != A) || tmin > 0.)) {
+    // Shade the face the ray entered through, not the nearest face: walk back along -rd (steps of the distance to
+    // the nearest surface, at least 1 cm; a small overshoot lands just outside the entry face, which shade_hit
+    // projects onto). The nearest face of a wall can be the next room's, or the sunlit top of a roof slab.
+    var e = c;
+    if (all(c == A)) { for (var i = 0; i < 24; i++) { let d = map(e).x; if (d > -.002) { break; } e -= rd * (max(-d, .01) + .001); } }
+    *q = e; return tmin;
+  }
   let t = trace(ro, rd, tmin, tmax); *q = ro + rd * max(t, 0.); return t;
 }
 // Outgoing radiance at a ray hit: emission (minus direct lights) + diffuse direct light + bounce.
