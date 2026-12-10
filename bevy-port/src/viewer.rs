@@ -106,10 +106,11 @@ impl ViewPasses {
         prelude: &str,
         solver: &Solver,
         raster: Option<&RasterData>,
-        ref_init: (crate::reference::RefOpts, bool, f32),
+        ref_init: (crate::reference::RefOpts, bool, f32, &crate::reference::RefScene),
         vskip: u32,
     ) -> Self {
-        let reference = crate::reference::Reference::new(device, prelude, &solver.g0_layout, ref_init.2, ref_init.0);
+        let raster_pass = raster.map(|d| RasterPass::new(device, queue, d));
+        let reference = crate::reference::Reference::new(device, &solver.g0_layout, ref_init.2, ref_init.0, ref_init.3, raster.zip(raster_pass.as_ref().map(|r| &r.base_tex)));
         let gtex = |b| wgpu::BindGroupLayoutEntry {
             binding: b,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -165,7 +166,7 @@ impl ViewPasses {
             .collect();
         let view_u = uniform_init(device, "view params", &ViewU::zeroed());
         let ov_mover_u = uniform_init(device, "overlay movers", &OvUniform::zeroed());
-        let raster = raster.map(|d| RasterPass::new(device, queue, d));
+        let raster = raster_pass;
         Self { view_layout, ov_layout, view_pipes: Default::default(), near_pipe: None, view_src, view_key: (0, 0), view_b: false, view_ab: {
             let wg = |v: &str| std::env::var(v).ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)) });
             let sub = std::env::var("VIEW_AB").ok().map(|s| { let (a, b) = s.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) });

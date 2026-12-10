@@ -219,6 +219,8 @@ pub struct RasterPass {
     clusters: Vec<Cluster>,
     /// visible triangle ranges this frame (merged), from cull()
     draw: Vec<(u32, u32)>,
+    /// base-colour texture array (shared with the path-traced reference)
+    pub base_tex: wgpu::TextureView,
 }
 
 pub struct GBuffer {
@@ -378,7 +380,7 @@ impl RasterPass {
         let pipe = mk("raster opaque", "fs_opaque", true, C::Less, CW::ALL);
         let pipe_masked = mk("raster masked", "fs", true, C::Less, CW::ALL);
         let all = vec![(0, d.n_tri)];
-        Self { pipe, pipe_masked, bg, u, ib, n_tri: d.n_tri, n_opaque: d.n_opaque, clusters: d.clusters.clone(), draw: all }
+        Self { pipe, pipe_masked, bg, u, ib, n_tri: d.n_tri, n_opaque: d.n_opaque, clusters: d.clusters.clone(), draw: all, base_tex: tv.clone() }
     }
 
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer, g: &GBuffer) {

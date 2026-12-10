@@ -55,7 +55,7 @@ Keyboard and mouse input are ignored and the window doesn't take focus. Override
 (`--clip-voxel m`, `--clip-levels n`, `--mesh-voxel m`, `--sdf-movers clip|direct`), `--lod 0|1`, `--lod-r m`, `--lod-rr k`,
 `--lod-rate b`, `--lod-hit c0`, `--movers 0|1`, `--mover-contact x`, `--target x,y,z`, `--cam orbit|fly`, `--view rc|reference|split|diff`, `--diff rel|abs`,
 `--diff-scale f`, `--split 0..1`, `--freeze-time ms`, `--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-samples n` (256),
-`--ref-depth n` (6), `--vskip list` (proto vskip: sun,lights,neardl,nearirr,gloss,vis,refl,legacy,nearinloop,
+`--ref-depth n` (1024: paths end by Russian roulette), `--vskip list` (proto vskip: sun,lights,neardl,nearirr,gloss,vis,refl,legacy,nearinloop,
 fixednoise,count,neartr,nearhit,nearmiss,neardlall,traceeager), `--shadow legacy`, `--near-dl all` (proto nearDL=all:
 direct light at every near-trace hit; default: one stochastic hit per pixel per frame), `--yaw/--pitch/--dist`, `--scale`, `--novsync`. `--bake-only` exits after the SDF bake (env `SDF_SLICES=y1,y2`,
 `SDF_DEBUG=1`, `SDF_COLUMN=x,z`, `SDF_LEAK=x,y,z`, `MESH_MATS=1` print bake/material diagnostics).
@@ -179,8 +179,12 @@ By design:
 - Reference: accumulates in a storage buffer at `--ref-scale` (one dispatch per row band, up to 16 bands a frame)
   and sizes the work from the timestamped "reference" pass (proto: synchronous calibration readbacks). It resets
   on camera/resolution/scene-uniform changes and, for scenes that read `frame.time` or have movers, on time changes
-  (freeze with Z / `--freeze-time`). Error stats are read back every 30 frames. Like proto it traces `map()`, so
-  geometry outside the baked volume shows the volume's lower-bound fallback (bulging frames in cornell).
+  (freeze with Z / `--freeze-time`). Error stats are read back every 30 frames. Unlike proto it never traces the
+  real-time `map()`: analytic scenes are sphere-traced through the exact `scene_static ∪ scene_dynamic`, and mesh
+  scenes intersect the glTF and mesh-mover triangles through exact BVHs (`ref_bvh.rs`), with alpha masks and textured
+  base colour at every hit. So baked/hybrid/clipmap field errors (sealed openings, leaks, bulges) show up as RC
+  error instead of being shared. `./reftest.sh` checks the reference is bit-identical across `--sdf` modes and
+  resolutions (seeds are per pass; `REF_DUMP=file` writes the converged accumulation).
 - Shaders are compiled without naga's runtime checks (bounds checks, forced loop bounding): ~20% of the view pass
   on Metal. `WGSL_CHECKED=1` restores them.
 - The view pipeline is specialized per (debug view, primary mode) like proto's programs, compiled on first use.

@@ -1,5 +1,12 @@
 // Path-traced ground-truth reference (port of FS_TRACE in proto/reference.js). Progressive unidirectional path tracer
-// over the scene WGSL + SDF provider (sphere tracing map()), independent of the solver. Conventions match the viewer:
+// over the TRUE scene geometry, independent of the solver and of every real-time acceleration structure:
+//  - Analytic geometry: sphere tracing the exact scene_static ∪ scene_dynamic of the scene WGSL (never the baked,
+//    hybrid or clipmap fields; the shader is assembled without an SDF provider, see reference.rs).
+//  - Mesh scenes: the glTF triangles and the mesh movers' triangles (at their current pose) through exact BVHs
+//    (ref_bvh.rs); scene_static's sdf_baked() and scene_dynamic's sdf_mesh_movers() are empty here. Shading normals
+//    and two-sidedness as the raster G-buffer (raster.wgsl); alpha-masked materials are tested against the
+//    base-colour texture on every ray; textured base colour replaces material()'s average albedo at every hit.
+// Conventions match the viewer:
 //  - Lambert (metal < .01 && rough > .95): f = alb/π.
 //  - Otherwise GGX (alpha = rough², min .003), Schlick-GGX visibility (k = alpha/2), Schlick F with
 //    F0 = mix(.04, alb, metal), plus a diffuse lobe kd/π with kd = alb·(1-metal)·(1 - (.04·A + B)) (split-sum fit).
@@ -11,14 +18,26 @@ struct RefU {
   seed: u32, max_depth: i32, rr_depth: i32, jitter: u32,
   t_max: f32, _p0: f32, _p1: f32, _p2: f32,
 }
+const RF_MAXMV: u32 = 8u;
+struct RefG {
+  mesh: vec4u,                      // has static mesh, mesh materials, base-colour texture size, mesh movers
+  offs: vec4u,                      // geo offsets: material table, static BVH nodes, static triangles
+  mv: array<vec4f, 32>,             // per mover: local-from-world rows (3), (node off bits, tri off bits, on, material id)
+}
 @group(1) @binding(0) var<storage, read_write> acc: array<vec4f>;
 @group(1) @binding(1) var<uniform> ru: RefU;
+@group(1) @binding(2) var<storage, read> geo: array<vec4f>;
+@group(1) @binding(3) var<uniform> rg: RefG;
+@group(1) @binding(4) var rf_tex: texture_2d_array<f32>;
+@group(1) @binding(5) var rf_samp: sampler;
 
 const RF_PI: f32 = 3.14159265;
-const RF_STEPS: i32 = 256;
-const RF_MAXD: i32 = 64;
+const RF_STEPS: i32 = 384;
+const RF_MAXD: i32 = 1024;   // = reference.rs MAX_DEPTH (paths end by Russian roulette)
+const RF_EPS: f32 = .002;          // sphere-tracing hit threshold (as the viewer's exact primary rays)
 
 var<private> rf_s: u32;
+var<private> rf_cone: f32;          // primary rays: pixel spread angle (texture LOD)
 fn rf_pcg(v: u32) -> u32 { let s = v * 747796405u + 2891336453u; let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; return (w >> 22u) ^ w; }
 fn rf_rnd() -> f32 { rf_s = rf_pcg(rf_s); return f32(rf_s >> 8u) * (1. / 16777216.); }
 
@@ -27,27 +46,182 @@ fn rf_onb(n: vec3f, t: ptr<function, vec3f>, b: ptr<function, vec3f>) {
   *t = vec3f(1. + s * n.x * n.x * a, s * c, -s * n.x); *b = vec3f(c, s + n.y * n.y * a, -n.y);
 }
 
-// Sphere tracing with the same hit threshold as trace(), but more steps (ground truth).
+// ---- mesh-scene hooks the scene WGSL calls (no fields behind them: the triangles are traced below) ----
+fn sdf_baked(p: vec3f) -> vec2f { return vec2f(1e9, -1.); }
+fn sdf_mesh_movers(p: vec3f) -> vec2f { return vec2f(1e9, -1.); }
+fn mesh_material(id: f32) -> Material {
+  let m = mesh_mat(u32(id + .5));
+  return Material(m.alb_rough.rgb, m.em_metal.rgb, m.alb_rough.a, m.em_metal.a);
+}
+
+// ---- exact analytic geometry ----
+fn rf_map(p: vec3f) -> vec2f { return op_u(scene_static(p), scene_dynamic(p)); }
+fn rf_normal(p: vec3f) -> vec3f {
+  let e = vec2f(.002, 0.);
+  return normalize(vec3f(rf_map(p + e.xyy).x - rf_map(p - e.xyy).x, rf_map(p + e.yxy).x - rf_map(p - e.yxy).x, rf_map(p + e.yyx).x - rf_map(p - e.yyx).x));
+}
 fn rf_march(ro: vec3f, rd: vec3f, tmax: f32, id: ptr<function, f32>) -> f32 {
   var t = 0.; *id = -1.;
   for (var i = 0; i < RF_STEPS; i++) {
-    let h = map(ro + rd * t);
-    if (h.x < .002) { *id = h.y; return t; }
+    let h = rf_map(ro + rd * t);
+    if (h.x < RF_EPS) { *id = h.y; return t; }
     t += h.x; if (t > tmax) { return -1.; }
   }
-  let h = map(ro + rd * t);                 // out of steps: accept a near-miss as a hit (grazing rays)
+  let h = rf_map(ro + rd * t);                 // out of steps: accept a near-miss as a hit (grazing rays)
   if (h.x < .02) { *id = h.y; return t; }
   return -1.;
 }
+
+// ---- triangles ----
+fn rf_oct(b: u32) -> vec3f {
+  let e = unpack2x16snorm(b); var n = vec3f(e, 1. - abs(e.x) - abs(e.y));
+  if (n.z < 0.) { n = vec3f((1. - abs(n.yx)) * select(vec2f(-1.), vec2f(1.), n.xy >= vec2f(0.)), n.z); }
+  return normalize(n);
+}
+// base-colour texture LOD of a primary hit (ray cone of spread `cone` rad at distance t), as the raster's mip
+// choice with anisotropic filtering: from the minor axis of the footprint, up to 8:1 anisotropy.
+fn rf_lod(o: u32, t: f32, cone: f32, rd: vec3f) -> f32 {
+  if (cone <= 0.) { return 0.; }
+  let A = geo[o]; let B = geo[o + 1u]; let C = geo[o + 2u]; let D = geo[o + 3u]; let E = geo[o + 4u];
+  let u0 = vec2f(B.w, C.w); let d1 = vec2f(D.w, E.x) - u0; let d2 = E.yz - u0;
+  let S = f32(rg.mesh.z);
+  let ta = abs(d1.x * d2.y - d2.x * d1.y) * S * S;
+  let cr = cross(B.xyz, C.xyz); let pa = length(cr);
+  if (ta <= 0. || pa <= 0.) { return 0.; }
+  let c = abs(dot(cr / pa, rd));
+  return max(0., .5 * log2(ta / pa) + log2(t * cone) + max(0., -log2(8. * c)));
+}
+fn rf_uv(o: u32, u: f32, v: f32) -> vec2f {
+  let B = geo[o + 1u]; let C = geo[o + 2u]; let D = geo[o + 3u]; let E = geo[o + 4u];
+  return vec2f(B.w, C.w) * (1. - u - v) + vec2f(D.w, E.x) * u + E.yz * v;
+}
+// alpha mask (raster.wgsl fs): factor alpha × texture alpha below the cutoff = no surface
+fn rf_cut(o: u32, m: u32, u: f32, v: f32, t: f32, cone: f32, rd: vec3f) -> bool {
+  if (m >= rg.mesh.y) { return false; }
+  let x = geo[rg.offs.x + 2u * m + 1u];
+  if (x.y < 0.) { return false; }
+  var a = geo[rg.offs.x + 2u * m].a;
+  if (x.x >= 0.) { a *= textureSampleLevel(rf_tex, rf_samp, rf_uv(o, u, v), i32(x.x), rf_lod(o, t, cone, rd)).a; }
+  return a < x.y;
+}
+
+struct RfTri { t: f32, o: u32, u: f32, v: f32 }
+// Closest (or, any_hit, any) triangle hit of one BVH (nodes at n0, triangles at t0) in (0, tmax).
+fn rf_bvh(n0: u32, t0: u32, ro: vec3f, rd: vec3f, tmax: f32, any_hit: bool, cone: f32, h: ptr<function, RfTri>) -> bool {
+  let inv = 1. / select(rd, select(vec3f(-1e-30), vec3f(1e-30), rd >= vec3f(0.)), abs(rd) < vec3f(1e-30));
+  var best = tmax; var found = false;
+  var stack: array<u32, 64>; var sp = 0u; var ni = 0u;
+  for (var it = 0; it < 1000000; it++) {
+    let a = geo[n0 + 2u * ni]; let b = geo[n0 + 2u * ni + 1u];
+    let first = bitcast<u32>(a.w); let cnt = bitcast<u32>(b.w);
+    var next = false;
+    if (cnt == 0u) {
+      let ca = geo[n0 + 2u * first]; let cb = geo[n0 + 2u * first + 1u];
+      let da = geo[n0 + 2u * first + 2u]; let db = geo[n0 + 2u * first + 3u];
+      let s0 = (ca.xyz - ro) * inv; let s1 = (cb.xyz - ro) * inv;
+      let e0 = max(max(min(s0, s1).x, min(s0, s1).y), max(min(s0, s1).z, 0.));
+      let x0 = min(min(max(s0, s1).x, max(s0, s1).y), min(max(s0, s1).z, best));
+      let r0 = (da.xyz - ro) * inv; let r1 = (db.xyz - ro) * inv;
+      let e1 = max(max(min(r0, r1).x, min(r0, r1).y), max(min(r0, r1).z, 0.));
+      let x1 = min(min(max(r0, r1).x, max(r0, r1).y), min(max(r0, r1).z, best));
+      let h0 = e0 <= x0; let h1 = e1 <= x1;
+      if (h0 && h1) {
+        let near = select(first + 1u, first, e0 <= e1);
+        if (sp < 64u) { stack[sp] = select(first, first + 1u, e0 <= e1); sp++; }
+        ni = near; next = true;
+      } else if (h0) { ni = first; next = true; }
+      else if (h1) { ni = first + 1u; next = true; }
+    } else {
+      for (var k = first; k < first + cnt; k++) {
+        let o = t0 + 5u * k;
+        let A = geo[o]; let e1 = geo[o + 1u].xyz; let e2 = geo[o + 2u].xyz;
+        let pv = cross(rd, e2); let det = dot(e1, pv);
+        if (det == 0.) { continue; }
+        let idet = 1. / det; let tv = ro - A.xyz;
+        let u = dot(tv, pv) * idet; if (u < 0. || u > 1.) { continue; }
+        let qv = cross(tv, e1); let v = dot(rd, qv) * idet; if (v < 0. || u + v > 1.) { continue; }
+        let t = dot(e2, qv) * idet; if (t <= 0. || t >= best) { continue; }
+        if (rf_cut(o, bitcast<u32>(A.w), u, v, t, cone, rd)) { continue; }
+        best = t; found = true; *h = RfTri(t, o, u, v);
+        if (any_hit) { return true; }
+      }
+    }
+    if (!next) { if (sp == 0u) { break; } sp--; ni = stack[sp]; }
+  }
+  return found;
+}
+// mover k's ray in its local frame
+fn rf_mv_ray(k: u32, ro: vec3f, rd: vec3f, lo: ptr<function, vec3f>, ld: ptr<function, vec3f>) {
+  let r0 = rg.mv[4u * k]; let r1 = rg.mv[4u * k + 1u]; let r2 = rg.mv[4u * k + 2u];
+  *lo = vec3f(dot(r0.xyz, ro) + r0.w, dot(r1.xyz, ro) + r1.w, dot(r2.xyz, ro) + r2.w);
+  *ld = vec3f(dot(r0.xyz, rd), dot(r1.xyz, rd), dot(r2.xyz, rd));
+}
+
+struct RfHit { t: f32, id: f32, n: vec3f, ng: vec3f, alb: vec4f, eps: f32 }   // alb.w > .5: textured base colour
+// Closest hit of the whole scene in (0, tmax); t < 0 = miss. cone > 0: primary ray (texture LOD).
+fn rf_trace(ro: vec3f, rd: vec3f, tmax: f32, cone: f32) -> RfHit {
+  var h: RfHit; h.t = -1.; h.alb = vec4f(0.); h.eps = .01;
+  var best = tmax; var tri: RfTri; var mv = -1;
+  if (rg.mesh.x != 0u) { if (rf_bvh(rg.offs.y, rg.offs.z, ro, rd, best, false, cone, &tri)) { best = tri.t; mv = 0; } }
+  for (var k = 0u; k < RF_MAXMV; k++) {
+    if (k >= rg.mesh.w) { break; }
+    let I = rg.mv[4u * k + 3u]; if (I.z < .5) { continue; }
+    var lo: vec3f; var ld: vec3f; rf_mv_ray(k, ro, rd, &lo, &ld);
+    var tk: RfTri;
+    if (rf_bvh(bitcast<u32>(I.x), bitcast<u32>(I.y), lo, ld, best, false, 0., &tk)) { best = tk.t; tri = tk; mv = i32(k) + 1; }
+  }
+  // analytic surfaces in front of the nearest triangle
+  var id: f32; let ts = rf_march(ro, rd, best, &id);
+  if (ts >= 0.) { h.t = ts; h.id = id; h.n = rf_normal(ro + rd * ts); h.ng = h.n; return h; }
+  if (mv < 0) { return h; }
+  let o = tri.o; let A = geo[o]; let B = geo[o + 1u]; let C = geo[o + 2u]; let D = geo[o + 3u];
+  let w = 1. - tri.u - tri.v;
+  var nf = normalize(cross(B.xyz, C.xyz));
+  var ns = rf_oct(bitcast<u32>(D.x)) * w + rf_oct(bitcast<u32>(D.y)) * tri.u + rf_oct(bitcast<u32>(D.z)) * tri.v;
+  if (mv > 0) {   // local -> world: R = transpose of the local-from-world rows
+    let k = u32(mv - 1); let r0 = rg.mv[4u * k].xyz; let r1 = rg.mv[4u * k + 1u].xyz; let r2 = rg.mv[4u * k + 2u].xyz;
+    nf = r0 * nf.x + r1 * nf.y + r2 * nf.z; ns = r0 * ns.x + r1 * ns.y + r2 * ns.z;
+  }
+  // raster.wgsl shade(): two-sided, vertex normals unless they disagree badly with the face
+  if (dot(nf, rd) > 0.) { nf = -nf; }
+  let l = length(ns); ns = select(nf, ns / max(l, 1e-20), l > 1e-6); if (dot(ns, nf) < 0.) { ns = -ns; }
+  h.t = tri.t; h.ng = nf; h.n = select(nf, ns, dot(ns, nf) > .5); h.eps = 1e-3;
+  let m = bitcast<u32>(A.w); h.id = f32(m);
+  if (m < rg.mesh.y) {
+    let x = geo[rg.offs.x + 2u * m + 1u];
+    if (x.x >= 0.) {
+      let tx = textureSampleLevel(rf_tex, rf_samp, rf_uv(o, tri.u, tri.v), i32(x.x), rf_lod(o, tri.t, cone, rd));
+      h.alb = vec4f(geo[rg.offs.x + 2u * m].rgb * tx.rgb, 1.);
+    }
+  }
+  return h;
+}
+// Is anything in (0, tmax) along the ray? (meshes any-hit first, then the analytic surfaces)
+fn rf_blocked_mesh(ro: vec3f, rd: vec3f, tmax: f32) -> bool {
+  var tri: RfTri;
+  if (rg.mesh.x != 0u && rf_bvh(rg.offs.y, rg.offs.z, ro, rd, tmax, true, 0., &tri)) { return true; }
+  for (var k = 0u; k < RF_MAXMV; k++) {
+    if (k >= rg.mesh.w) { break; }
+    let I = rg.mv[4u * k + 3u]; if (I.z < .5) { continue; }
+    var lo: vec3f; var ld: vec3f; rf_mv_ray(k, ro, rd, &lo, &ld);
+    if (rf_bvh(bitcast<u32>(I.x), bitcast<u32>(I.y), lo, ld, tmax, true, 0., &tri)) { return true; }
+  }
+  return false;
+}
 // Visibility toward sphere light (c, R) along l; reaching the light's own geometry counts as visible.
 fn rf_light_vis(ro: vec3f, l: vec3f, tl: f32, c: vec3f, R: f32) -> bool {
+  if (rf_blocked_mesh(ro, l, tl)) { return false; }
   var t = 0.;
   for (var i = 0; i < RF_STEPS; i++) {
-    let q = ro + l * t; let d = map(q).x;
-    if (d < .002) { return length(q - c) < R + .02; }
+    let q = ro + l * t; let d = rf_map(q).x;
+    if (d < RF_EPS) { return length(q - c) < R + .02; }
     t += d; if (t > tl + .01) { return true; }
   }
   return true;
+}
+fn rf_sun_vis(ro: vec3f, l: vec3f) -> bool {
+  if (rf_blocked_mesh(ro, l, ru.t_max)) { return false; }
+  var sid: f32; return rf_march(ro, l, ru.t_max, &sid) < 0.;
 }
 
 fn rf_env_brdf(rough: f32, nov: f32) -> vec2f {
@@ -129,10 +303,11 @@ fn rf_path(ro_in: vec3f, rd_in: vec3f) -> vec3f {
   var L = vec3f(0.); var thr = vec3f(1.); var p_prev = ro; var pdf_prev = 0.;
   for (var d = 0; d <= RF_MAXD; d++) {
     if (d > ru.max_depth) { break; }
-    var id: f32; let t = rf_march(ro, rd, ru.t_max, &id);
-    if (t < 0.) { L += thr * sky(rd); break; }
-    let p = ro + rd * t; let n = calc_n(p);
-    let mat = material(p, id);
+    let hit = rf_trace(ro, rd, ru.t_max, select(0., rf_cone, d == 0));
+    if (hit.t < 0.) { L += thr * sky(rd); break; }
+    let id = hit.id; let p = ro + rd * hit.t; let n = hit.n;
+    var mat = material(p, id);
+    if (hit.alb.w > .5) { mat.alb = hit.alb.rgb; }
     if (dot(mat.em, mat.em) > 0.) {
       var w = 1.;
       if (d > 0 && is_direct_light(id)) {
@@ -145,14 +320,13 @@ fn rf_path(ro_in: vec3f, rd_in: vec3f) -> vec3f {
     let V = -rd;
     let s = rf_setup(n, V, mat.alb, mat.rough, mat.metal);
     if (s.lam && dot(mat.alb, mat.alb) <= 0.) { break; }
-    let q = p + n * .01; var fc: vec3f; var pb: f32;
+    let q = p + hit.ng * hit.eps; var fc: vec3f; var pb: f32;
     // sun (delta light): sun_col is irradiance on a surface facing it
     let sun_col = frame.sun_col.xyz;
     if (dot(sun_col, sun_col) > 0.) {
       let l = normalize(frame.sun_dir.xyz);
       rf_eval(s, l, &fc, &pb);
-      var sid: f32;
-      if (dot(fc, fc) > 0. && rf_march(q, l, ru.t_max, &sid) < 0.) { L += thr * sun_col * fc; }
+      if (dot(fc, fc) > 0. && rf_sun_vis(q, l)) { L += thr * sun_col * fc; }
     }
     // sphere lights: uniform cone sampling, MIS with BSDF sampling
     for (var i = 0; i < 8; i++) {
@@ -197,6 +371,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var px = vec2f(ip) + .5; if (ru.jitter != 0u) { px += vec2f(rf_rnd(), rf_rnd()) - .5; }
   let res = vec2f(ru.res);
   let uv = px / res * 2. - 1.;
+  rf_cone = 2. * frame.tan_h / res.y;
   let rd = normalize(frame.rt.xyz * uv.x * frame.tan_h * res.x / res.y + frame.up.xyz * uv.y * frame.tan_h + frame.fw.xyz);
   var L = rf_path(frame.eye.xyz, rd);
   // non-finite test on the bits: Metal fast math folds L != L to false

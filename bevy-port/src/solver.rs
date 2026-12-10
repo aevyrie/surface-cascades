@@ -63,6 +63,7 @@ pub struct SolverInit {
     pub voxel: Option<f32>,
     /// path-traced reference (reference.rs): options, scene animates through time, bounds diagonal
     pub ref_opts: crate::reference::RefOpts,
+    pub ref_scene: crate::reference::RefScene,
     pub time_dep: bool,
     /// view-pass profiling switches (`--vskip`, proto vskip): VSKIP bits in lookup.wgsl
     pub vskip: u32,
@@ -125,6 +126,7 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, levels: &[Level], links: Vec<
         fields: std::sync::Mutex::new(sdf.fields),
         voxel: sdf.voxel,
         ref_opts: Default::default(),
+        ref_scene: crate::reference::RefScene::new(scene),
         time_dep: scene.wgsl.contains("frame.time") || !scene.movers.is_empty(),
         vskip: 0,
         diag: scene.bounds.size.length(),
