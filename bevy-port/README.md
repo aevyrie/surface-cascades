@@ -1,0 +1,112 @@
+# surface-rc — Bevy port of `proto/`
+
+Surface-attached radiance cascades in Bevy 0.20.1, using wgpu 30 compute shaders.
+
+```
+cargo run --release -- --scene test-room
+cargo run --release -- --help
+```
+
+## Proto sync
+**Synced to proto commit `d346840`**, except its large-scene prototypes (see "Not ported").
+Next sync: `git diff d346840..HEAD -- proto/` (from the workspace root) and INTERFACES.md.
+
+## Module map (mirrors proto/)
+
+| proto/              | bevy-port/src/                         | notes |
+|---------------------|----------------------------------------|-------|
+| scenes/*.js         | scenes/*.rs (CPU SDF + WGSL string)    | `Scene { sdf, wgsl, bind }`; WGSL defines `scene_static/scene_dynamic/material/is_direct_light/sky` |
+| scenes/common.js    | scenes/common.rs, shaders/scene_lib.wgsl | `sd_box`, `sd_sphere`, `op_u`; lights go in the `frame` uniform |
+| sdf.js              | sdf.rs, shaders/sdf_{baked,hybrid,analytic,bake_ids}.wgsl | `map`, `calc_n`, `trace`; baked field by default (analytic: 160 voxels or `sdf_voxel` over `sdf_bounds`; `--sdf analytic` = proto v1; `--sdf hybrid` = exact `scene_static` within 2 voxels) |
+| sdf.js (clipmap)    | sdf.rs, shaders/sdf_clip.wgsl          | `--sdf clipmap` (mesh scenes): per-part fields composited into camera-centred clipmaps |
+| mesh/gltf.js, mesh/bake.js | mesh.rs, bake.rs                 | glTF loader (+ normals, UVs, base-colour images, per-node parts); CPU bake (rayon): same grid, bricks, 3D jump flooding, sign vote; `bake_grid` with sign hints for chunked field bakes |
+| mesh/fields.js      | fields.rs, shaders/fields.wgsl         | sparse 7-interval brick fields (RG8 pool + indirection), chunked bakes with coarse sign hints, instances, BVH, CPU instance SDF, `MeshBuilder`; `sdf_mesh_movers` |
+| mesh/clipmap.js     | clipmap.rs, shaders/clip_composite.wgsl | 128³ toroidal RG16F levels, 8-voxel recentring, slab recomposite on scroll, mover regions (old ∪ new box) |
+| movers.js           | movers.rs, shaders/mover_{common,link,casc,irr,lookup}.wgsl | object-space cascade-0 probes for `scene.movers`; viewer swaps the `mover_irr`/`mover_at` stubs in lookup.wgsl |
+| viewer.js G-buffer  | raster.rs, shaders/raster.wgsl         | mesh primary visibility: vertex-pulling raster pass, base-colour texture array (512/256/128², mipmapped, aniso 8) |
+| snapper.js          | snapper.rs                             | same algorithm |
+| linker.js           | linker.rs                              | same; multithreaded; `ParentLink` = 8 idx + 8 w |
+| solver.js           | solver.rs, lod.rs, shaders/{lookup,hit,cascade,irradiance,near_field}.wgsl | all levels in shared storage buffers (no atlases); one compute dispatch per cascade; L1-SH fallback; glossy `radiance_at`; camera-relative LOD + lodRate (CPU active sets in 8³ chunks, GPU work lists), near-field pass |
+| viewer.js / main.js | viewer.rs, render.rs, main.rs, shaders/{view,overlay}.wgsl | full-window compute image shown through a UI `ImageNode` |
+| perf.js             | perf.rs                                | per-pass `timestamp_writes` (real per-pass GPU times on Metal) |
+| reference.js        | reference.rs, shaders/{reference,composite}.wgsl | progressive path tracer (same BSDF/NEE/MIS as proto) + reference/split/diff views and error stats |
+| main.js benchmark   | viewer.rs (`Bench`), main.rs (`--bench all`) | camera path (scene `camera.bench` keyframes or ±50° sweep), per-pass avg/p50/p95/max, `bench/history.jsonl` |
+
+Shaders are assembled as `common + fields + scene_lib + scene.wgsl + sdf + mover_common + lookup + <pass>`, the same idea as the GLSL prelude.
+
+## Controls
+Drag to orbit/look, scroll to zoom (orbit) or change speed (fly). C: orbit / fly camera (fly: WASD, Q/E or space
+down/up, shift 4×; in fly mode D moves instead of toggling direct light; scenes with an eye or a > 15 m diagonal start
+in fly mode, as proto). X: view (rc / path-traced reference / split, drag the divider / diff). Y: diff relative /
+absolute. , and .: diff scale. Z: freeze animation time (lets the reference converge with moving objects). V: interpolation mode (plain/vis/fix/fix8). T: temporal (0/0.5/0.9). B: bounce.
+L: moving lights. D: direct lights. F: freeze GI. R: reflection rays. N: near field (probes only / pixel trace
+"cascade −1" / SDF AO). M: near-trace rays (1–16). K: primary rays exact (raster for mesh scenes) / sdf.
+G: debug view (shaded, irradiance, lighting, direct, specular, probe normals, probe count, normals, near-field
+occlusion). P or 1–5: probe overlay (mover probes in magenta). [ ]: exposure. O: LOD. J: LOD rate (1/1.5/2/3^i).
+U: mover probes.
+H: HUD. F12: screenshot. Esc: quit.
+
+## Scripted runs
+`--shot out.png --frames N` renders N frames, saves a screenshot, prints `PERF` lines with per-pass GPU ms, and exits.
+Keyboard and mouse input are ignored and the window doesn't take focus. Overrides: `--interp`, `--temporal`, `--probes`,
+`--debug 0-8`, `--bounce 0|1`, `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--primary exact|sdf`, `--sdf baked|analytic|clipmap`
+(`--clip-voxel m`, `--clip-levels n`, `--mesh-voxel m`, `--sdf-movers clip|direct`), `--lod 0|1`, `--lod-r m`, `--lod-rr k`,
+`--lod-rate b`, `--lod-hit c0`, `--movers 0|1`, `--mover-contact x`, `--target x,y,z`, `--cam orbit|fly`, `--view rc|reference|split|diff`, `--diff rel|abs`,
+`--diff-scale f`, `--split 0..1`, `--freeze-time ms`, `--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-samples n` (256),
+`--ref-depth n` (6), `--vskip list` (proto vskip: sun,lights,neardl,nearirr,gloss,vis,refl,legacy,nearinloop,
+fixednoise,count), `--shadow legacy`, `--yaw/--pitch/--dist`, `--scale`, `--novsync`. `--bake-only` exits after the SDF bake (env `SDF_SLICES=y1,y2`,
+`SDF_DEBUG=1`, `SDF_COLUMN=x,z`, `SDF_LEAK=x,y,z`, `MESH_MATS=1` print bake/material diagnostics).
+
+When the window isn't composited (blank capture, e.g. display asleep) the output image is read back from the GPU
+and saved without the HUD instead.
+
+`--bench secs` (proto bench=1): warm-up (at least 1 s and 10 timed GPU frames, never logged; frames are tagged
+when encoded), then the camera path over `secs` with deterministic time, prints `BENCH`
+lines (per-pass GPU ms avg/p50/p95/max, CPU frame; the path repeats back and forth until 60 frames are measured,
+and the GPU is waited on every frame so each one is timed) and appends a JSON record to `bench/history.jsonl`, then exits.
+`--bench all [--bench-sec s]` runs every scene in turn (child processes, same other arguments) and prints a summary.
+
+`--vskip count --shot out.stats` prints the per-pixel shadow cost counters (steps, dynamic evals, id lookups,
+marches) instead of saving an image.
+
+`./shot.sh <name> <args...>` does the same, writing `shots/<name>.{png,log}`.
+A blank capture (window not composited yet) is retried for up to 300 frames.
+
+## Scenes
+test-room, sponza, cornell, furnace, window-room, courtyard, city, tunnel, house, gallery, foliage,
+bistro-exterior, bistro-interior. Mesh scenes load the glTF from `../proto/assets/` (nothing is downloaded).
+
+## Differences from proto
+By design:
+- The mesh SDF bake runs on the CPU (rayon) instead of WebGL fragment passes; same grid (`makeGrid`), brick size
+  seed band, 3D jump flooding of seed voxels and component sign vote; the seed pass bins triangles into 8³-voxel
+  bricks (proto: 4³). Sponza gives the same 302 components; flipped voxels differ by ~0.6% (1 203 149 vs 1 195 485).
+- Analytic scenes' baked distance comes from the Rust `sdf` functions (ports of the GLSL); material ids are baked by
+  a compute pass from `scene_static`. Field stored as R16Float + R32Uint (proto: one RG16F texture).
+- All cascade levels live in storage buffers (no atlases); radiance is filtered with manual bilinear lookups.
+- Raster G-buffer is a separate render pass into Rgba32Float targets read by the view compute pass.
+- Near-trace history reprojection uses the previous camera basis instead of a VP matrix (same test).
+- Near trace: pixels on `scene_dynamic` objects without mover probes also skip it (proto only skips `moverAt` pixels).
+- Clipmap composite is one compute dispatch per region (proto: fragment passes per z slice); clipmap levels live in
+  one 3D texture of 129-layer slabs, x/y wrap via a Repeat sampler. Brick lists/tables are storage buffers.
+- LOD active sets: computed on the CPU, uploaded as one work list per frame (proto: same idea with textures).
+- Reference: accumulates in a storage buffer at `--ref-scale` (one dispatch per row band, up to 16 bands a frame)
+  and sizes the work from the timestamped "reference" pass (proto: synchronous calibration readbacks). It resets
+  on camera/resolution/scene-uniform changes and, for scenes that read `frame.time` or have movers, on time changes
+  (freeze with Z / `--freeze-time`). Error stats are read back every 30 frames. Like proto it traces `map()`, so
+  geometry outside the baked volume shows the volume's lower-bound fallback (bulging frames in cornell).
+- Shaders are compiled without naga's runtime checks (bounds checks, forced loop bounding): ~20% of the view pass
+  on Metal. `WGSL_CHECKED=1` restores them.
+- The view pipeline is specialized per (debug view, primary mode) like proto's programs, compiled on first use.
+- Env `LOD_DEBUG` prints per-level active/updated counts; `MV_DEBUG` prints mesh-mover field samples.
+- Average texture colours come from the `image` crate's 32×32 thumbnail, so material albedo/roughness differ from
+  proto by ~1–2%. `metallicFactor` defaults to 0 when absent, as in proto/mesh/gltf.js (glTF spec says 1).
+
+Known differences (not fully explained):
+- Sponza, +z gallery wall (default camera): sun rays reach it through ~2 mm gaps between the vault and arches (both
+  fields agree: proto's own CPU march gives min d = 0.0019 against the 0.001 hit threshold). Proto's GPU returns 0
+  there, the port a few percent, so the wall shows faint sun patches with half-float banding.
+
+Not ported: d346840's large-scene prototypes (clipmap `clipLod`/`clipCull`/`clipR` per-part field resolution and
+culling, the glTF texture-average cache, `stopAfter`/load-stage timings, `bakeLog`); web-only pieces (settings
+panel/URL state, localStorage benchmark history (here: bench/history.jsonl), WebGL timer-mode fallbacks).

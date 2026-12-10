@@ -1,0 +1,294 @@
+// Final shading: primary visibility + cascade lookups (port of FS_SHOW in proto/viewer.js).
+// frame.debug: 0 shaded, 1 irradiance, 2 lighting (white albedo), 3 direct only, 4 specular only,
+// 5 cascade-0 probe normals, 6 valid probe count, 7 surface normals, 8 near-field occlusion.
+@group(1) @binding(0) var out_tex: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(1) var<storage, read_write> depth: array<f32>;
+struct ViewU {
+  prev_eye: vec4f, prev_rt: vec4f, prev_up: vec4f, prev_fw: vec4f,   // previous frame's camera (near-trace reprojection)
+  near: vec4u,       // mode (0 off, 1 trace, 2 SDF AO), rays, level, history max
+  misc: vec4u,       // frame counter, history valid, primary (0 exact, 1 sdf, 2 raster G-buffer), -
+  near_dist: vec4f,  // x = near distance factor
+}
+@group(1) @binding(2) var<uniform> vu: ViewU;
+@group(1) @binding(3) var<storage, read> hist_in: array<vec4f>;
+@group(1) @binding(4) var<storage, read_write> hist_out: array<vec4f>;
+// raster G-buffer (mesh scenes): (pos, id), (n, valid), (albedo, textured)
+@group(1) @binding(5) var gb_pos: texture_2d<f32>;
+@group(1) @binding(6) var gb_nrm: texture_2d<f32>;
+@group(1) @binding(7) var gb_alb: texture_2d<f32>;
+@group(1) @binding(8) var<storage, read_write> hdr: array<vec4f>;   // linear radiance (reference diff/error views)
+
+// Same curve as the web version; gamma is applied by the sRGB swapchain instead of pow(1/2.2).
+fn tonemap(c: vec3f) -> vec3f { return 1. - exp(-max(c, vec3f(0.)) * frame.expo); }
+
+// Karis' analytic fit of the split-sum environment BRDF: spec = F0*x + y.
+fn env_brdf(rough: f32, NoV: f32) -> vec2f {
+  let c0 = vec4f(-1., -.0275, -.572, .022); let c1 = vec4f(1., .0425, 1.04, -.04);
+  let r = rough * c0 + c1; let a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
+  return vec2f(-1.04, 1.04) * a004 + r.zw;
+}
+// GGX highlight from the sun and sphere lights (hard shadow rays). Sphere size widens the lobe (Karis).
+fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
+  if (frame.direct == 0u) { return vec3f(0.); }
+  let a = max(rough * rough, .003); let NoV = max(dot(n, V), 1e-3); let k = a * .5;
+  var acc = vec3f(0.);
+  for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) {
+    let L4 = frame.light_pos_r[i]; let dl = L4.xyz - p; let d = length(dl); let l = dl / d;
+    let NoL = dot(n, l); if (NoL <= 0.) { continue; }
+    let aa = min(1., a + L4.w / (2. * d)); let en = (a * a) / (aa * aa);
+    let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
+    let dd = NoH * NoH * (aa * aa - 1.) + 1.; let D = aa * aa / (PI * dd * dd) * en;
+    let vis = .25 / ((NoL * (1. - k) + k) * (NoV * (1. - k) + k));
+    let F = F0 + (1. - F0) * pow(1. - VoH, 5.);
+    let E = frame.light_col[i].xyz * PI * L4.w * L4.w / (d * d) * NoL;
+    if (trace(p + n * .01, l, 0., d - L4.w - .02) >= 0.) { continue; }
+    acc += D * vis * F * E;
+  }
+  if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) {
+    let l = normalize(frame.sun_dir.xyz); let NoL = dot(n, l);
+    if (NoL > 0. && trace(p + n * .01, l, 0., frame.t_max) < 0.) {
+      let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
+      let dd = NoH * NoH * (a * a - 1.) + 1.; let D = a * a / (PI * dd * dd);
+      let vis = .25 / ((NoL * (1. - k) + k) * (NoV * (1. - k) + k));
+      acc += D * vis * (F0 + (1. - F0) * pow(1. - VoH, 5.)) * frame.sun_col.xyz * NoL;
+    }
+  }
+  return acc;
+}
+// Diffuse-only shading of a secondary hit (reflection rays).
+fn refl_hit(ro: vec3f, rd: vec3f) -> vec3f {
+  let t = trace(ro, rd, 0., frame.t_max);
+  if (t < 0.) { return sky(rd); }
+  let q = ro + rd * t; let m = map(q); let n = calc_n(q); let mat = material(q, m.y);
+  let qn = q + n * .005;
+  return mat.em + mat.alb * (1. - mat.metal * .5) / PI * (irr_at(qn, n, frame.interp != 0u) + direct_light(qn, n));
+}
+const REFL_MAX: f32 = .4;
+
+// ---- near-field indirect diffuse ("cascade -1", vu.near.x) ------------------------------------------------------
+// 1: the pixel traces vu.near.y cosine rays over [0, d0], d0 = near_dist x start of level near_level(p); hits are
+// shaded like cascade hits, misses take that level's merged radiance from beyond d0 (rad_level_sum). Interleaved
+// gradient noise rotated per frame, accumulated over frames with reprojection. 2: irr_at x SDF ambient occlusion.
+var<private> g_hist: vec4f = vec4f(0., 0., 0., -1.);
+var<private> g_px: vec2f;
+fn ign(px: vec2f) -> f32 { return fract(52.9829189 * fract(dot(px, vec2f(.06711056, .00583715)))); }
+var<private> g_direct: vec3f;
+var<private> g_has_direct: bool = false;   // the pixel's direct_light, when the near trace already computed it
+fn near_hit_radiance(q: vec3f) -> vec3f {
+  let m = map(q); let mat = material(q, m.y);
+  var L = select(mat.em, vec3f(0.), is_direct_light(m.y));
+  if (dot(mat.alb, mat.alb) > 0.) {
+    let nq = calc_n(q); let qn = q + nq * .01; var E = vec3f(0.);
+    if ((VSKIP & 4u) == 0u) { E += direct_light(qn, nq); }
+    if ((VSKIP & 8u) == 0u) { E += irr_at(qn, nq, false); }
+    L += mat.alb / PI * E;
+  }
+  return L;
+}
+fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<function, f32>) -> vec3f {
+  let lv = near_level(pn, i32(vu.near.z)); let d0 = vu.near_dist.x * near_level_start(lv);
+  let t = normalize(select(cross(n, vec3f(1., 0., 0.)), cross(n, vec3f(0., 1., 0.)), abs(n.y) < .999)); let b = cross(n, t);
+  var dirs: array<vec3f, 16>; var w: array<f32, 16>; var Lh = vec3f(0.); var nh = 0.;
+  let inloop = (VSKIP & 64u) != 0u;
+  var hq: array<vec3f, 16>; var nq = 0;   // hits, shaded after the loop (see below)
+  for (var i = 0; i < 16; i++) {
+    w[i] = 0.; dirs[i] = n;
+    if (i >= nr) { continue; }
+    let u = (f32(i) + rot1) / f32(nr); let ph = 6.2831853 * fract(f32(i) * .618034 + rot2); let r = sqrt(u);
+    let d = normalize(t * (r * cos(ph)) + b * (r * sin(ph)) + n * sqrt(max(1. - u, 0.)));
+    dirs[i] = d;
+    let h = trace(pn, d, 0., d0);
+    if (h >= 0.) {
+      if (inloop) { Lh += near_hit_radiance(pn + d * h); } else { hq[nq] = pn + d * h; nq++; }
+      nh += 1.;
+    } else { w[i] = 1.; }
+  }
+  // proto d346840: shade the hits in a compacted loop (k-th hit of every pixel together) instead of inside the
+  // ray loop, so the shadow marches run max(hits) times per SIMD group rather than up to nr divergent passes. The
+  // pixel's own direct_light is item -1 of the same loop (one call site); shade() picks it up from g_direct.
+  if (!inloop) {
+    for (var k = -1; k < 16; k++) {
+      if (k >= nq) { break; }
+      var sp = pn; var sn = n; var alb = vec3f(1.); var L = vec3f(0.);
+      if (k >= 0) {
+        let q = hq[k]; let m = map(q); let mat = material(q, m.y); alb = mat.alb;
+        L = select(mat.em, vec3f(0.), is_direct_light(m.y));
+        sn = calc_n(q); sp = q + sn * .01;
+      }
+      if (dot(alb, alb) > 0.) {
+        var Ed = vec3f(0.);
+        if (k < 0 || (VSKIP & 4u) == 0u) { Ed = direct_light(sp, sn); }
+        if (k < 0) { g_direct = Ed; g_has_direct = true; }
+        else {
+          if ((VSKIP & 8u) == 0u) { Ed += irr_at(sp, sn, false); }
+          L += alb / PI * Ed;
+        }
+      }
+      Lh += L;
+    }
+  }
+  *occ = nh / f32(nr);
+  var Lf = vec3f(0.);
+  if (nh < f32(nr)) { Lf = rad_level_sum(lv, pn, n, dirs, w, nr); }
+  return PI * (Lh + Lf) / f32(nr);
+}
+fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {
+  let d0 = vu.near_dist.x * near_level_start(near_level(pn, i32(vu.near.z))); var occ = 0.;
+  for (var k = 1; k <= 5; k++) { let h = d0 * f32(k) / 5.; occ += clamp((h - map(pn + n * h).x) / h, 0., 1.); }
+  return 1. - .5 * occ / 5.;
+}
+fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
+  let vis = frame.interp != 0u;
+  // pixels on moving objects use the probes (proto: moverAt; the near trace's misses read level-1 probes, which
+  // floating objects don't have). The port also defers dynamic objects without mover probes (see README).
+  if (vu.near.x == 0u || lvl.num.x < 2 || mover_at(p, n) || scene_dynamic(p).x < .01) { return irr_at(pn, n, vis); }
+  if (vu.near.x == 2u) { return irr_at(pn, n, vis) * sdf_ao(pn, n); }
+  let fr = select(5.588238 * f32(vu.misc.x % 64u), 0., (VSKIP & 128u) != 0u); var occ: f32;
+  var E = near_trace(pn, n, clamp(i32(vu.near.y), 1, 16), ign(g_px + fr), ign(g_px.yx + vec2f(17., 59.) + fr), &occ);
+  var cnt = 0.; var H = vec3f(0.);
+  if (vu.misc.y != 0u) {                                   // reproject: same surface point seen last frame?
+    let d = p - vu.prev_eye.xyz; let z = dot(d, vu.prev_fw.xyz);
+    if (z > 0.) {
+      let res = frame.res;
+      let sx = dot(d, vu.prev_rt.xyz) / (z * frame.tan_h * res.x / res.y); let sy = dot(d, vu.prev_up.xyz) / (z * frame.tan_h);
+      let q = vec2i(floor(vec2f(sx * .5 + .5, .5 - sy * .5) * res));
+      if (all(q >= vec2i(0)) && all(q < vec2i(res))) {
+        let h = hist_in[q.y * i32(res.x) + q.x];
+        let dn = length(p - vu.prev_eye.xyz);
+        if (h.a >= 0. && abs(floor(h.a / 32.) / 1024. - dn) < .01 + .02 * dn) { cnt = h.a % 32.; H = h.rgb; }
+      }
+    }
+  }
+  cnt = min(cnt + 1., f32(vu.near.w));
+  E = mix(H, E, 1. / cnt);
+  g_hist = vec4f(E, floor(length(p - frame.eye.xyz) * 1024. + .5) * 32. + cnt);
+  return E;
+}
+
+// Pipeline specialization (proto compiles a program per DBG x PRIMARY): the viewer rewrites these two lines.
+const DBG: u32 = 0u;
+const PRIMARY: u32 = 0u;
+
+// ---- primary visibility (proto viewer.js primaryHit) -------------------------------------------------------------
+// 0: exact scene_static ∪ scene_dynamic (the solver may use a baked field; the viewer doesn't)
+// 1: the SDF provider's map/trace (what GI rays see)
+// 2: rasterised mesh G-buffer + raymarched scene_dynamic, depth-tested against the raster
+fn v_map(p: vec3f) -> vec2f { return op_u(scene_static(p), scene_dynamic(p)); }
+fn v_nrm(p: vec3f) -> vec3f {
+  let e = vec2f(.0005, 0.);
+  return normalize(vec3f(v_map(p + e.xyy).x - v_map(p - e.xyy).x, v_map(p + e.yxy).x - v_map(p - e.yxy).x, v_map(p + e.yyx).x - v_map(p - e.yyx).x));
+}
+fn v_trace(ro: vec3f, rd: vec3f, tmax: f32) -> f32 {
+  var t = 0.;
+  for (var i = 0; i < 256; i++) { let d = v_map(ro + rd * t).x; if (d < .0005 * max(1., t)) { return t; } t += d; if (t > tmax) { return -1.; } }
+  return t;
+}
+fn d_nrm(p: vec3f) -> vec3f {
+  let e = vec2f(.0005, 0.);
+  return normalize(vec3f(scene_dynamic(p + e.xyy).x - scene_dynamic(p - e.xyy).x, scene_dynamic(p + e.yxy).x - scene_dynamic(p - e.yxy).x,
+                         scene_dynamic(p + e.yyx).x - scene_dynamic(p - e.yyx).x));
+}
+fn d_trace(ro: vec3f, rd: vec3f, tmax: f32) -> f32 {
+  var t = 0.;
+  for (var i = 0; i < 128; i++) { let d = scene_dynamic(ro + rd * t).x; if (d < .0005 * max(1., t)) { return t; } t += d; if (t > tmax) { return -1.; } }
+  return -1.;
+}
+struct Hit { p: vec3f, n: vec3f, id: f32, ok: bool }
+var<private> g_alb: vec3f;
+var<private> g_has_alb: bool = false;   // textured base colour from the G-buffer (overrides material() albedo)
+fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
+  var h: Hit; h.ok = false;
+  if (PRIMARY == 1u) {
+    let t = trace(ro, rd, 0., frame.t_max); if (t < 0.) { return h; }
+    h.p = ro + rd * t; h.id = map(h.p).y; h.n = calc_n(h.p); h.ok = true; return h;
+  }
+  if (PRIMARY == 0u) {
+    let t = v_trace(ro, rd, frame.t_max); if (t < 0.) { return h; }
+    h.p = ro + rd * t; h.id = v_map(h.p).y; h.n = v_nrm(h.p); h.ok = true; return h;
+  }
+  let g = textureLoad(gb_pos, px, 0); let gn = textureLoad(gb_nrm, px, 0);
+  let tr = select(frame.t_max, length(g.xyz - ro), gn.w > 0.);
+  let td = d_trace(ro, rd, tr);
+  if (td >= 0.) { h.p = ro + rd * td; h.id = scene_dynamic(h.p).y; h.n = d_nrm(h.p); h.ok = true; return h; }
+  if (gn.w <= 0.) { return h; }
+  h.p = g.xyz; h.n = gn.xyz; h.id = g.w; h.ok = true;
+  let ga = textureLoad(gb_alb, px, 0); g_has_alb = ga.w > .5; g_alb = ga.rgb;
+  return h;
+}
+
+// Outgoing radiance; the specular part is also returned through spec_out for the debug view.
+fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>) -> vec3f {
+  var mat = material(p, id);
+  if (g_has_alb) { mat.alb = g_alb; }
+  let pn = p + n * frame.bias;   // primary hits are on the exact surface; the GI/shadow field may be offset by ~½ voxel
+  var E = near_indirect(p, pn, n);
+  if (g_has_direct) { E += g_direct; } else { E += direct_light(pn, n); }
+  *spec_out = vec3f(0.);
+  if ((mat.metal < .01 && mat.rough > .95) || (VSKIP & 16u) != 0u) { return mat.em + mat.alb / PI * E; }   // plain Lambert
+  let V = -rd; let NoV = max(dot(n, V), 1e-3);
+  let F0 = mix(vec3f(.04), mat.alb, mat.metal);
+  let ab = env_brdf(mat.rough, NoV); let spec_w = F0 * ab.x + ab.y;
+  let kd = mat.alb * (1. - mat.metal) * (1. - (.04 * ab.x + ab.y));               // energy left for the diffuse lobe
+  let R = reflect(rd, n);
+  var Li = radiance_at(pn, n, R, mat.rough);
+  var w = 0.;
+  if (frame.refl > .5 && mat.rough < REFL_MAX) {
+    w = 1. - smoothstep(REFL_MAX * .25, REFL_MAX, mat.rough);
+    Li = mix(Li, refl_hit(pn + n * .01, R), w);
+  }
+  *spec_out = spec_w * Li + direct_spec(pn, n, V, F0, mat.rough) * (1. - w);
+  return mat.em + kd / PI * E + *spec_out;
+}
+fn hue(h: f32) -> vec3f { return clamp(abs(fract(h + vec3f(0., 2. / 3., 1. / 3.)) * 6. - 3.) - 1., vec3f(0.), vec3f(1.)); }
+
+@compute @workgroup_size(8, 8)   // the viewer rewrites this line (VIEW_WG)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let res = frame.res;
+  if (f32(gid.x) >= res.x || f32(gid.y) >= res.y) { return; }
+  let pix = vec2i(gid.xy);
+  let uv = vec2f((f32(gid.x) + .5) / res.x, 1. - (f32(gid.y) + .5) / res.y) * 2. - 1.;
+  let rd = normalize(frame.rt.xyz * uv.x * frame.tan_h * res.x / res.y + frame.up.xyz * uv.y * frame.tan_h + frame.fw.xyz);
+  let eye = frame.eye.xyz;
+  let di = gid.y * u32(res.x) + gid.x;
+  g_px = vec2f(f32(gid.x) + .5, res.y - f32(gid.y) - .5);   // gl_FragCoord convention (y up) for the noise
+  let hit = primary_hit(eye, rd, pix);
+  if (!hit.ok) {
+    let cs = select(vec3f(.05, 0., .05), sky(rd), DBG == 0u);
+    textureStore(out_tex, pix, vec4f(tonemap(cs), 1.));
+    hdr[di] = vec4f(cs, 1.);
+    depth[di] = 1e9;
+    hist_out[di] = vec4f(0., 0., 0., -1.);
+    return;
+  }
+  let p = hit.p; let n = hit.n; let m = vec2f(0., hit.id); let t = length(p - eye);
+  let pb = p + n * frame.bias; let vis = frame.interp != 0u;
+  var c: vec3f; var sp: vec3f;
+  switch (DBG) {
+    case 1u: { c = near_indirect(p, pb, n) / PI; }
+    case 2u: { c = (near_indirect(p, pb, n) + direct_light(pb, n)) / PI; }
+    case 3u: { c = direct_light(pb, n) / PI; }
+    case 4u: { _ = shade(p, rd, n, m.y, &sp); c = sp; }
+    case 5u: {
+      let pn = probe_normal_at(pb);
+      if (dot(pn, pn) > 0.) {
+        c = (pn * .5 + .5) * (.35 + .65 * max(dot(pn, n), 0.));
+        if (dot(pn, n) < .5) { c = mix(c, vec3f(1., 0., 0.), .6 * (1. - smoothstep(0., .5, dot(pn, n)))); }
+      } else { c = vec3f(1., 0., 1.); }
+      c = -log(max(1. - c, vec3f(1e-4))) / frame.expo;   // bypass the tonemap for false-colour views
+    }
+    case 6u: {
+      let k = probe_count_at(pb, n, vis);
+      c = select(hue(.08 + .58 * f32(k - 1) / 7.), vec3f(1., 0., 0.), k == 0);
+      c *= .55 + .45 * max(dot(n, normalize(vec3f(.3, 1., .5))), 0.);
+      c = -log(max(1. - c, vec3f(1e-4))) / frame.expo;
+    }
+    case 7u: { c = n * .5 + .5; c = -log(max(1. - c * c, vec3f(1e-4))) / frame.expo; }
+    case 8u: { var occ: f32; _ = near_trace(pb, n, 16, .5, .5, &occ); c = -log(max(1. - vec3f(occ), vec3f(1e-4))) / frame.expo; }
+    default: { c = shade(p, rd, n, m.y, &sp); }
+  }
+  if (SH_COUNT) { c = g_sh_stat.xyz; c.z += 1e4 * g_sh_stat.w; textureStore(out_tex, pix, vec4f(g_sh_stat)); }
+  else { textureStore(out_tex, pix, vec4f(tonemap(c), 1.)); }
+  hdr[di] = vec4f(c, 1.);
+  depth[di] = t;
+  hist_out[di] = g_hist;
+}

@@ -3,3 +3,4 @@ bevy-port/target/
 .gpu-lock/
 *.png
 .DS_Store
+.gpu-lock-*/

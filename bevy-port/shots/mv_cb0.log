@@ -1,0 +1,21 @@
+SDF bake (analytic): 164x164x164 voxels (h = 0.013 m), 8 ms
+probe build 6 ms (snap 4 ms, link 2 ms); probes per level: [12819, 1871, 558, 63, 8]
+[2m2026-12-10T09:30:05.531265Z[0m [32m INFO[0m [2mbevy_diagnostic::system_information_diagnostics_plugin::internal[0m[2m:[0m SystemInfo { os: "macOS 26.6.2 Tahoe", kernel: "25.6.0", cpu: "Apple M5", core_count: "10", memory: "16.0 GiB" }
+[2m2026-12-10T09:30:05.531452Z[0m [32m INFO[0m [2mbevy_app::terminal_ctrl_c_handler[0m[2m:[0m Skipping installing `Ctrl+C` handler as one was already installed. Please call `TerminalCtrlCHandlerPlugin::gracefully_exit` in your own `Ctrl+C` handler if you want Bevy to gracefully exit on `Ctrl+C`.
+[2m2026-12-10T09:30:05.566923Z[0m [32m INFO[0m [2mbevy_render::renderer[0m[2m:[0m AdapterInfo { name: "Apple M5", vendor: 0, device: 0, device_type: IntegratedGpu, device_pci_bus_id: "", driver: "", driver_info: "", backend: Metal, subgroup_min_size: 4, subgroup_max_size: 64, transient_saves_memory: Some(true), limit_bucket: None }
+[2m2026-12-10T09:30:05.633719Z[0m [32m INFO[0m [2mbevy_pbr::cluster[0m[2m:[0m GPU clustering is supported on this device.
+[2m2026-12-10T09:30:05.633751Z[0m [32m INFO[0m [2mbevy_render::batching::gpu_preprocessing[0m[2m:[0m GPU preprocessing is fully supported on this device.
+[2m2026-12-10T09:30:05.648964Z[0m [32m INFO[0m [2mbevy_winit::system[0m[2m:[0m Creating new window Surface-attached radiance cascades — Cornell box (67v0)
+[2m2026-12-10T09:30:05.743242Z[0m [32m INFO[0m [2msurface_rc::render[0m[2m:[0m GPU setup (buffers + pipeline compile): 23 ms
+[2m2026-12-10T09:30:06.490121Z[0m [32m INFO[0m [2mbevy_render::view::window::screenshot[0m[2m:[0m Screenshot saved to shots/mv_cb0.png
+PERF Cornell box 1280x800 fps 61.4 gpu_total_ms 10.092
+PERF   cascade 4       0.228 ms
+PERF   cascade 3       0.714 ms
+PERF   cascade 2       1.040 ms
+PERF   cascade 1       0.801 ms
+PERF   cascade 0       1.003 ms
+PERF   irradiance      0.074 ms
+PERF   near field      0.483 ms
+PERF   near irradiance    0.045 ms
+PERF   view            7.606 ms
+[2m2026-12-10T09:30:06.908807Z[0m [33m WARN[0m [2mbevy_winit::state[0m[2m:[0m Skipped event Destroyed for unknown winit Window Id WindowId(45751098240)

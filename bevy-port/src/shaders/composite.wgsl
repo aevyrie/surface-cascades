@@ -1,0 +1,59 @@
+// Composite (FS_COMP in proto/viewer.js) for the reference views: reference / split RC | reference / diff, written
+// over the view pass output (the RC image is already tonemapped there; `hdr` holds its linear radiance).
+// Plus the error statistics (FS_ERR): per 8×8 block (Σ|Δlum|, Σref lum, Σ|Δ|/(ref+.01), ΣΔ²).
+struct CompU {
+  res: vec2u, ref_res: vec2u,
+  view: u32, diff_mode: u32, has_ref: u32, _p: u32,
+  split: f32, diff_scale: f32, expo: f32, _q: f32,
+}
+@group(0) @binding(0) var out_tex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(1) var<storage, read> hdr: array<vec4f>;
+@group(0) @binding(2) var<storage, read> acc: array<vec4f>;
+@group(0) @binding(3) var<uniform> cu: CompU;
+@group(0) @binding(4) var<storage, read_write> err: array<vec4f>;
+
+fn tonemap(c: vec3f) -> vec3f { return 1. - exp(-max(c, vec3f(0.)) * cu.expo); }
+fn lum(c: vec3f) -> f32 { return dot(c, vec3f(.2126, .7152, .0722)); }
+// the reference renders at a lower resolution: canvas pixel -> reference texel (nearest)
+fn ref_lin(p: vec2u) -> vec3f {
+  let q = min(vec2u(vec2f(p) * vec2f(cu.ref_res) / vec2f(cu.res)), cu.ref_res - 1u);
+  return acc[q.y * cu.ref_res.x + q.x].rgb;
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= cu.res.x || gid.y >= cu.res.y || cu.has_ref == 0u) { return; }
+  let p = gid.xy; let pix = vec2i(p);
+  let h = hdr[p.y * cu.res.x + p.x].rgb;
+  var c = tonemap(h); var write = false;
+  if (cu.view == 1u) { c = tonemap(ref_lin(p)); write = true; }
+  else if (cu.view == 2u) {
+    let x = f32(p.x) + .5;
+    if (x > cu.split) { c = tonemap(ref_lin(p)); write = true; }
+    if (abs(x - cu.split) < 1.) { c = vec3f(1.); write = true; }
+  } else if (cu.view == 3u) {
+    let r = ref_lin(p); let d = lum(h) - lum(r);
+    let e = select(abs(d), abs(d) / (lum(r) + .01), cu.diff_mode == 0u) / cu.diff_scale;
+    // grey context from the reference; red = RC too bright, blue = RC too dark
+    c = mix(vec3f(lum(tonemap(r)) * .35), select(vec3f(.15, .5, 1.), vec3f(1., .3, .1), d > 0.), clamp(e, 0., 1.));
+    if (e > 1.) { c = mix(c, vec3f(1.), clamp(e - 1., 0., 1.) * .6); }
+    write = true;
+  }
+  if (write) { textureStore(out_tex, pix, vec4f(c, 1.)); }
+}
+
+@compute @workgroup_size(8, 8)
+fn err_main(@builtin(global_invocation_id) gid: vec3u) {
+  let nb = (cu.res + 7u) / 8u;
+  if (gid.x >= nb.x || gid.y >= nb.y) { return; }
+  var s = vec4f(0.);
+  for (var y = 0u; y < 8u; y++) {
+    for (var x = 0u; x < 8u; x++) {
+      let p = gid.xy * 8u + vec2u(x, y);
+      if (p.x >= cu.res.x || p.y >= cu.res.y) { continue; }
+      let a = lum(hdr[p.y * cu.res.x + p.x].rgb); let r = lum(ref_lin(p)); let d = abs(a - r);
+      s += vec4f(d, r, d / (r + .01), d * d);
+    }
+  }
+  err[gid.y * nb.x + gid.x] = s;
+}

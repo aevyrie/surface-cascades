@@ -1,0 +1,18 @@
+probe build 21 ms (snap 16 ms, link 5 ms); probes per level: [37138, 5530, 1541, 193, 27]
+[2m2026-12-10T08:16:36.683538Z[0m [32m INFO[0m [2mbevy_diagnostic::system_information_diagnostics_plugin::internal[0m[2m:[0m SystemInfo { os: "macOS 26.6.2 Tahoe", kernel: "25.6.0", cpu: "Apple M5", core_count: "10", memory: "16.0 GiB" }
+[2m2026-12-10T08:16:36.683764Z[0m [32m INFO[0m [2mbevy_app::terminal_ctrl_c_handler[0m[2m:[0m Skipping installing `Ctrl+C` handler as one was already installed. Please call `TerminalCtrlCHandlerPlugin::gracefully_exit` in your own `Ctrl+C` handler if you want Bevy to gracefully exit on `Ctrl+C`.
+[2m2026-12-10T08:16:36.719254Z[0m [32m INFO[0m [2mbevy_render::renderer[0m[2m:[0m AdapterInfo { name: "Apple M5", vendor: 0, device: 0, device_type: IntegratedGpu, device_pci_bus_id: "", driver: "", driver_info: "", backend: Metal, subgroup_min_size: 4, subgroup_max_size: 64, transient_saves_memory: Some(true), limit_bucket: None }
+[2m2026-12-10T08:16:36.823069Z[0m [32m INFO[0m [2mbevy_pbr::cluster[0m[2m:[0m GPU clustering is supported on this device.
+[2m2026-12-10T08:16:36.823109Z[0m [32m INFO[0m [2mbevy_render::batching::gpu_preprocessing[0m[2m:[0m GPU preprocessing is fully supported on this device.
+[2m2026-12-10T08:16:36.837858Z[0m [32m INFO[0m [2mbevy_winit::system[0m[2m:[0m Creating new window Surface-attached radiance cascades — White furnace (67v0)
+[2m2026-12-10T08:16:37.249504Z[0m [32m INFO[0m [2msurface_rc::render[0m[2m:[0m GPU setup (buffers + pipeline compile): 350 ms
+[2m2026-12-10T08:16:39.831371Z[0m [32m INFO[0m [2mbevy_render::view::window::screenshot[0m[2m:[0m Screenshot saved to shots/furnace.png
+PERF White furnace 1280x800 fps 30.1 gpu_total_ms 12.942
+PERF   cascade 4       1.832 ms
+PERF   cascade 3       1.685 ms
+PERF   cascade 2       1.378 ms
+PERF   cascade 1       1.101 ms
+PERF   cascade 0       1.645 ms
+PERF   irradiance      0.324 ms
+PERF   view            4.991 ms
+[2m2026-12-10T08:16:40.418765Z[0m [33m WARN[0m [2mbevy_winit::state[0m[2m:[0m Skipped event Destroyed for unknown winit Window Id WindowId(44543352960)

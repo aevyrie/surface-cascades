@@ -1,0 +1,68 @@
+//! Frame state (the JS `state` object), written by the main world each frame and read by the render world.
+
+use crate::scenes::SceneUniforms;
+use bevy::prelude::*;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Default)]
+pub struct FrameState {
+    pub time_ms: f64,
+    pub light_on: bool,
+    pub bounce: bool,
+    /// solver merge/interpolation mode: index into `solver::INTERP_MODES` (plain, vis, fix, fix8)
+    pub interp: u32,
+    /// 0..0.98 blend toward the previous frame (0 = off)
+    pub temporal: f32,
+    /// direct sun + sphere lights (debug toggle; always on in proto)
+    pub direct: bool,
+    pub expo: f32,
+    /// -1 = no overlay, else cascade level to draw
+    pub probes: i32,
+    /// 0 normal, 1 irradiance only, 2 normals
+    pub debug: u32,
+    pub refl: bool,
+    /// near-field diffuse ("cascade -1"): 0 probes only, 1 per-pixel trace, 2 SDF AO × probes (proto state.nearTrace)
+    pub near: u32,
+    pub near_rays: u32,
+    pub near_dist: f32,
+    pub near_hist: u32,
+    pub near_lv: u32,
+    /// primary visibility: 0 exact scene_static ∪ scene_dynamic, 1 SDF provider trace, 2 mesh raster G-buffer
+    pub primary: u32,
+    /// camera-relative LOD (proto state.lod/lodR/lodRR/lodRate/lodHit)
+    pub lod: bool,
+    pub lod_r: f32,
+    pub lod_rr: u32,
+    pub lod_rate: f32,
+    pub lod_hit_c0: bool,
+    /// object-space mover probes (proto state.moverProbes / moverContact)
+    pub movers: bool,
+    pub mover_contact: f32,
+    /// pause the GI update (view still renders from the last solution)
+    pub freeze: bool,
+    /// proto state.view: 0 rc, 1 reference, 2 split, 3 diff (reference.rs)
+    pub view: u32,
+    /// diff: absolute instead of relative luminance error; error mapped to full colour; split divider (0..1)
+    pub diff_abs: bool,
+    pub diff_scale: f32,
+    pub split: f32,
+    /// benchmark phase of this frame: 0 none, 1 warm-up, 2 measured (GPU timings logged only for 2)
+    pub bench: u8,
+    /// scripted runs: save the output image (read back from the GPU, without the HUD) to this path
+    pub capture: Option<String>,
+    pub scene: SceneUniforms,
+    // camera
+    pub eye: Vec3,
+    pub rt: Vec3,
+    pub up: Vec3,
+    pub fw: Vec3,
+    pub tan_h: f32,
+    // output
+    pub image: Option<Handle<Image>>,
+    pub res: UVec2,
+    pub overlay_size: f32,
+    pub overlay_col: Vec3,
+}
+
+#[derive(Resource, Clone, Default)]
+pub struct SharedFrame(pub Arc<Mutex<FrameState>>);

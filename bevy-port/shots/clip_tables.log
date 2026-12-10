@@ -1,0 +1,49 @@
+glTF /Users/aevyrie/Library/Application Support/Claude/scratch-workspaces/67ea58b7-a912-4b39-bfbb-40a3e796a9aa/74ce9c47-3ca0-433f-8076-0f08fe1d370e/scratch-2026-12-10-dd307e/proto/assets/sponza/Sponza.gltf: 262267 tris, 192496 verts, 26 materials, 0 transparent tris skipped, 57 ms
+mesh bounds: min Vec3(-15.367568, -1.01154, -9.462458) max Vec3(14.399265, 11.435467, 8.843409)
+raster: 25 base-colour textures (512²), 51 ms
+SDF clipmap: voxel 0.05 m, mesh voxel 0.05 m, 5 levels (extent 6.4 m .. 102.4 m), 1 parts -> 1 fields (1 chunked),          3 instances, 2 mesh movers, 27 bakes (75 M dense voxels), 262267 tris, 72654 bricks; GPU 111.3 MB (clip 40.3, fields 71.0),          CPU 72.9 MB; movers 3 ms, fields 14258 ms
+probe build 48 ms (snap 24 ms, link 23 ms); probes per level: [5915, 810, 105, 16]
+[2m2026-12-10T09:51:40.260220Z[0m [32m INFO[0m [2mbevy_diagnostic::system_information_diagnostics_plugin::internal[0m[2m:[0m SystemInfo { os: "macOS 26.6.2 Tahoe", kernel: "25.6.0", cpu: "Apple M5", core_count: "10", memory: "16.0 GiB" }
+[2m2026-12-10T09:51:40.260625Z[0m [32m INFO[0m [2mbevy_app::terminal_ctrl_c_handler[0m[2m:[0m Skipping installing `Ctrl+C` handler as one was already installed. Please call `TerminalCtrlCHandlerPlugin::gracefully_exit` in your own `Ctrl+C` handler if you want Bevy to gracefully exit on `Ctrl+C`.
+[2m2026-12-10T09:51:40.355436Z[0m [32m INFO[0m [2mbevy_render::renderer[0m[2m:[0m AdapterInfo { name: "Apple M5", vendor: 0, device: 0, device_type: IntegratedGpu, device_pci_bus_id: "", driver: "", driver_info: "", backend: Metal, subgroup_min_size: 4, subgroup_max_size: 64, transient_saves_memory: Some(true), limit_bucket: None }
+[2m2026-12-10T09:51:40.524765Z[0m [32m INFO[0m [2mbevy_pbr::cluster[0m[2m:[0m GPU clustering is supported on this device.
+[2m2026-12-10T09:51:40.524816Z[0m [32m INFO[0m [2mbevy_render::batching::gpu_preprocessing[0m[2m:[0m GPU preprocessing is fully supported on this device.
+[2m2026-12-10T09:51:40.557869Z[0m [32m INFO[0m [2mbevy_winit::system[0m[2m:[0m Creating new window Surface-attached radiance cascades — Sponza (glTF, 262k tris) (67v0)
+[2m2026-12-10T09:51:40.788094Z[0m [32m INFO[0m [2msurface_rc::render[0m[2m:[0m GPU setup (buffers + pipeline compile): 119 ms
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+[2m2026-12-10T09:52:42.761841Z[0m [32m INFO[0m [2mbevy_render::view::window::screenshot[0m[2m:[0m Screenshot saved to shots/clip_tables.png
+PERF Sponza (glTF, 262k tris) 1280x800 fps 5.1 gpu_total_ms 92.925
+PERF   sdf update      1.888 ms
+PERF   cascade 3       0.682 ms
+PERF   cascade 2       1.423 ms
+PERF   cascade 1       6.582 ms
+PERF   cascade 0       2.825 ms
+PERF   irradiance      2.750 ms
+PERF   near field      5.715 ms
+PERF   near irradiance    0.983 ms
+PERF   movers          1.006 ms
+PERF   gbuffer         2.791 ms
+PERF   view          190.369 ms
+[2m2026-12-10T09:52:43.063914Z[0m [33m WARN[0m [2mbevy_winit::state[0m[2m:[0m Skipped event Destroyed for unknown winit Window Id WindowId(44858984320)

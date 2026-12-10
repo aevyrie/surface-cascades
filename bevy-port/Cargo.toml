@@ -1,0 +1,27 @@
+[package]
+name = "surface-rc"
+version = "0.1.0"
+edition = "2024"
+description = "Surface-attached radiance cascades (Bevy port of proto/)"
+publish = false
+
+[dependencies]
+bevy = "0.20.1"
+# Same major as bevy_render's wgpu, so the types unify. Used directly for compute pipelines and timestamp queries.
+wgpu = { version = "30", default-features = false, features = ["wgsl"] }
+bytemuck = { version = "1", features = ["derive"] }
+# Mesh scenes: glTF parsing, texture averaging, CPU SDF bake (all already in bevy's dependency tree).
+serde_json = "1"
+gltf = { version = "1.4", features = ["KHR_materials_emissive_strength", "KHR_materials_transmission"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rayon = "1"
+half = { version = "2", features = ["bytemuck"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+debug = false

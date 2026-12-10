@@ -1,0 +1,56 @@
+// Baked static field (port of the baked path in proto/sdf.js), for mesh scenes and (default) analytic scenes.
+// map() = baked static ∪ analytic scene_dynamic; the exact scene_static is only used by the viewer's primary rays.
+// Mesh scene WGSL: `fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }` and call mesh_material(id)
+// for static ids (0 .. n-1); dynamic objects use ids >= 1000.
+fn sdf_vol_d(p: vec3f) -> f32 {
+  let h = frame.sdf_min.w; let mn = frame.sdf_min.xyz; let ext = frame.sdf_ext.xyz;
+  let q = clamp(p, mn + .5 * h, mn + ext - .5 * h);
+  let d = textureSampleLevel(sdf_vol, sdf_samp, (q - mn) / ext, 0.).r;
+  let o = length(p - q);
+  if (o <= 0.) { return d; }
+  return select(max(o, d - o), d - o, d < 0.);   // solid at the volume edge stays solid outside it
+}
+// Material id: of the 8 voxels around p, the one closest to a surface (smallest |d|).
+fn sdf_baked(p: vec3f) -> vec2f {
+  let d = sdf_vol_d(p);
+  if (d > frame.sdf_min.w * 2.) { return vec2f(d, 0.); }   // far from surfaces the id is irrelevant
+  let dims = vec3i(textureDimensions(sdf_vol));
+  let g = (p - frame.sdf_min.xyz) / frame.sdf_min.w - .5;
+  let b = vec3i(floor(g));
+  var best = 1e9; var id = 0u;
+  for (var j = 0; j < 8; j++) {
+    let c = clamp(b + vec3i(j & 1, (j >> 1) & 1, j >> 2), vec3i(0), dims - 1);
+    let dv = abs(textureLoad(sdf_vol, c, 0).r);
+    if (dv < best) { best = dv; id = textureLoad(sdf_mat, c, 0).r; }
+  }
+  return vec2f(d, f32(id));
+}
+fn mesh_material(id: f32) -> Material {
+  let m = mesh_mats[u32(id + .5)];
+  return Material(m.alb_rough.rgb, m.em_metal.rgb, m.alb_rough.a, m.em_metal.a);
+}
+
+// map/calc_n/trace for baked scenes (replaces sdf_analytic.wgsl; port of the baked path of proto/sdf.js).
+fn map(p: vec3f) -> vec2f { return op_u(sdf_baked(p), scene_dynamic(p)); }
+fn map_d(p: vec3f) -> f32 { return min(sdf_vol_d(p), scene_dynamic(p).x); }
+// wider stencil smooths the piecewise-trilinear gradient
+fn calc_n(p: vec3f) -> vec3f {
+  let e = vec2f(max(.002, .35 * frame.sdf_min.w), 0.);
+  return normalize(vec3f(map_d(p + e.xyy) - map_d(p - e.xyy), map_d(p + e.yxy) - map_d(p - e.yxy), map_d(p + e.yyx) - map_d(p - e.yyx)));
+}
+// Grazing rays: near-surface steps are floored at 1/8 voxel and the budget is generous; running out is a hit.
+fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
+  var t = tmin; let hmin = .125 * frame.sdf_min.w;
+  for (var i = 0; i < 192; i++) {
+    let d = map_d(ro + rd * t);
+    if (d < .002) { return t; }
+    t += max(d, min(hmin, d * 4.)); if (t > tmax) { return -1.; }
+  }
+  return t;
+}
+
+// softShadow helpers (proto shadowMapGlsl): static distance without its material id, dynamic (d, id), and how
+// far the long open-space steps may trust the distance.
+fn shadow_static_d(p: vec3f) -> f32 { return sdf_vol_d(p); }
+const SH_LIP: f32 = 1.;
+fn shadow_dyn(p: vec3f) -> vec2f { return scene_dynamic(p); }

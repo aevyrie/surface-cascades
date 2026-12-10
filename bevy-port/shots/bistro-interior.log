@@ -1,0 +1,54 @@
+glTF /Users/aevyrie/Library/Application Support/Claude/scratch-workspaces/67ea58b7-a912-4b39-bfbb-40a3e796a9aa/74ce9c47-3ca0-433f-8076-0f08fe1d370e/scratch-2026-12-10-dd307e/proto/assets/bistro/interior/BistroInterior_Wine.gltf: 1226779 tris, 1005728 verts, 75 materials, 90012 transparent tris skipped, 272 ms
+mesh bounds: min Vec3(-2.9478076, 0.29831454, -20.348005) max Vec3(19.880096, 10.94072, 8.013511)
+SDF bake: 263x126x324 voxels (h = 0.089 m), 1226760 tris, 577298 seeds, 400 components, 2304544 flipped; bin 29 ms, seed 82 ms, propagate 586 ms, total 825 ms
+probe build 52 ms (snap 25 ms, link 27 ms); probes per level: [58170, 12402, 2487, 477, 88]
+[2m2026-12-10T08:41:18.372517Z[0m [32m INFO[0m [2mbevy_diagnostic::system_information_diagnostics_plugin::internal[0m[2m:[0m SystemInfo { os: "macOS 26.6.2 Tahoe", kernel: "25.6.0", cpu: "Apple M5", core_count: "10", memory: "16.0 GiB" }
+[2m2026-12-10T08:41:18.372776Z[0m [32m INFO[0m [2mbevy_app::terminal_ctrl_c_handler[0m[2m:[0m Skipping installing `Ctrl+C` handler as one was already installed. Please call `TerminalCtrlCHandlerPlugin::gracefully_exit` in your own `Ctrl+C` handler if you want Bevy to gracefully exit on `Ctrl+C`.
+[2m2026-12-10T08:41:18.415672Z[0m [32m INFO[0m [2mbevy_render::renderer[0m[2m:[0m AdapterInfo { name: "Apple M5", vendor: 0, device: 0, device_type: IntegratedGpu, device_pci_bus_id: "", driver: "", driver_info: "", backend: Metal, subgroup_min_size: 4, subgroup_max_size: 64, transient_saves_memory: Some(true), limit_bucket: None }
+[2m2026-12-10T08:41:18.496055Z[0m [32m INFO[0m [2mbevy_pbr::cluster[0m[2m:[0m GPU clustering is supported on this device.
+[2m2026-12-10T08:41:18.496089Z[0m [32m INFO[0m [2mbevy_render::batching::gpu_preprocessing[0m[2m:[0m GPU preprocessing is fully supported on this device.
+[2m2026-12-10T08:41:18.513119Z[0m [32m INFO[0m [2mbevy_winit::system[0m[2m:[0m Creating new window Surface-attached radiance cascades — Bistro interior (glTF, 1.2M tris) (67v0)
+[2m2026-12-10T08:41:18.609299Z[0m [32m INFO[0m [2msurface_rc::render[0m[2m:[0m GPU setup (buffers + pipeline compile): 20 ms
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+screenshot blank, retrying
+[2m2026-12-10T08:41:45.185218Z[0m [32m INFO[0m [2mbevy_render::view::window::screenshot[0m[2m:[0m Screenshot saved to shots/bistro-interior.png
+PERF Bistro interior (glTF, 1.2M tris) 1280x800 fps 284.4 gpu_total_ms 38.914
+PERF   cascade 4       5.775 ms
+PERF   cascade 3       6.255 ms
+PERF   cascade 2       5.875 ms
+PERF   cascade 1       6.116 ms
+PERF   cascade 0       5.175 ms
+PERF   irradiance      1.439 ms
+PERF   view            8.280 ms
+[2m2026-12-10T08:41:46.650714Z[0m [33m WARN[0m [2mbevy_winit::state[0m[2m:[0m Skipped event Destroyed for unknown winit Window Id WindowId(52527618944)

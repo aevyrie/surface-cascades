@@ -1,0 +1,22 @@
+// SDF provider: map/calc_n/trace over scene_static ∪ scene_dynamic (scene_static may be sdf_baked()).
+fn map(p: vec3f) -> vec2f { return op_u(scene_static(p), scene_dynamic(p)); }
+fn calc_n(p: vec3f) -> vec3f {
+  let e = vec2f(.002, 0.);
+  return normalize(vec3f(map(p + e.xyy).x - map(p - e.xyy).x, map(p + e.yxy).x - map(p - e.yxy).x, map(p + e.yyx).x - map(p - e.yyx).x));
+}
+fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
+  var t = tmin;
+  for (var i = 0; i < 128; i++) {
+    let d = map(ro + rd * t).x;
+    if (d < .002) { return t; }
+    t += d;
+    if (t > tmax) { return -1.; }
+  }
+  return t;   // step budget exhausted (grazing ray): report a hit rather than leak sky (as proto/sdf.js)
+}
+
+// softShadow helpers (proto shadowMapGlsl): static distance without its material id, dynamic (d, id), and how
+// far the long open-space steps may trust the distance.
+fn shadow_static_d(p: vec3f) -> f32 { return scene_static(p).x; }
+const SH_LIP: f32 = 1.;
+fn shadow_dyn(p: vec3f) -> vec2f { return scene_dynamic(p); }

@@ -1,0 +1,264 @@
+// Solver lookups (port of LOOKUP_GLSL in proto/solver.js), including camera-relative LOD (lod_level).
+fn oct_dec(e: vec2f) -> vec3f {
+  var v = vec3f(e, 1. - abs(e.x) - abs(e.y));
+  if (v.z < 0.) {
+    let s = select(vec2f(-1.), vec2f(1.), v.xy >= vec2f(0.));
+    v = vec3f((1. - abs(v.yx)) * s, v.z);
+  }
+  return normalize(v);
+}
+fn oct_enc(v0: vec3f) -> vec2f {
+  let v = v0 / (abs(v0.x) + abs(v0.y) + abs(v0.z));
+  if (v.z >= 0.) { return v.xy; }
+  return (1. - abs(v.yx)) * select(vec2f(-1.), vec2f(1.), v.xy >= vec2f(0.));
+}
+// Global probe index of grid cell c in level lv, or -1.
+fn cell_probe(lv: i32, c: vec3i) -> i32 {
+  let B = lvl.b[lv];
+  if (any(c < vec3i(0)) || any(c >= B.xyz)) { return -1; }
+  return g_index[B.w + c.x + B.x * (c.y + B.y * c.z)];
+}
+fn probe_data(g: i32, i: i32) -> vec4f { return g_irr[g * 5 + i]; }
+// L1-SH irradiance of probe g for any normal.
+fn sh_irr(g: i32, n: vec3f) -> vec3f {
+  return max(.25 * probe_data(g, 1).rgb + .5 * (probe_data(g, 2).rgb * n.x + probe_data(g, 3).rgb * n.y + probe_data(g, 4).rgb * n.z), vec3f(0.));
+}
+// Fallback where level lv0 has no usable probe nearby: L1-SH irradiance from the finest level >= lv0 covering p.
+fn irr_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
+  var best = vec3f(0.);
+  for (var lv = lv0; lv < lvl.num.x; lv++) {
+    let s = lvl.c[lv].x;
+    let g = (p - frame.grid_min.xyz) / s - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+    var acc = vec3f(0.); var ws = 0.;
+    for (var j = 0; j < 8; j++) {
+      let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
+      let k = cell_probe(lv, b + o); if (k < 0) { continue; }
+      let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
+      let fr = smoothstep(-s, 0., dot(g_pos[k].xyz - p, n));   // prefer probes in front of the surface
+      let w = tri * (.05 + fr);
+      acc += w * sh_irr(k, n); ws += w;
+    }
+    if (ws > 0.) { best = acc / ws; }
+    if (ws > .15) { return best; }
+  }
+  return best;
+}
+// Diffuse irradiance at p (normal n) from nearby probes of level lv: normal-similarity² × trilinear, minus probes
+// well behind the surface plane; optional visibility test; SH fallback where the weights vanish.
+fn irr_lv(lv: i32, p: vec3f, n: vec3f, vis: bool) -> vec3f {
+  let s0 = lvl.c[lv].x;
+  let g = (p - frame.grid_min.xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+  var acc = vec3f(0.); var ws = 0.; var wr = 0.;
+  for (var j = 0; j < 8; j++) {
+    let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
+    let k = cell_probe(lv, b + o); if (k < 0) { continue; }
+    let pp = g_pos[k].xyz; let pn = g_nrm[k].xyz;
+    let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
+    let nd = max(dot(n, pn), 0.);
+    var w = tri * nd * nd * smoothstep(-.75 * s0, -.25 * s0, dot(pp - p, n));
+    if (vis && w > 0.) {
+      let a = p + n * .02; let dv = pp - a; let L = length(dv);
+      if (L > .02 && trace(a, dv / L, 0., L - .01) >= 0.) { w = 0.; }
+    }
+    wr += w; w += 1e-4 * tri;
+    acc += w * probe_data(k, 0).rgb; ws += w;
+  }
+  var E = select(vec3f(0.), acc / ws, ws > 0.);
+  if (wr < .1) { E = mix(irr_fallback(p, n, lv), E, wr / .1); }
+  return E;
+}
+// Camera-relative LOD (proto lodLevel): level i is kept up to date within R·2^i of the camera; lookups read the
+// finest level whose range covers p, blending to the next over the last `band` of the range. 0 when LOD is off.
+fn lod_level(p: vec3f) -> f32 {
+  if (frame.lod2.x == 0.) { return 0.; }
+  let d = length(p - frame.lod.xyz); var Ri = frame.lod.w; let band = frame.lod2.y;
+  for (var i = 0; i < MAXLV; i++) {
+    if (i >= lvl.num.x - 1) { return f32(i); }
+    if (d < Ri) { return f32(i) + smoothstep(Ri * (1. - band), Ri, d); }
+    Ri *= 2.;
+  }
+  return f32(lvl.num.x - 1);
+}
+// Cascade-0 irradiance (or, with LOD, the finest active level at p, blended across range boundaries).
+fn irr_at(p: vec3f, n: vec3f, vis: bool) -> vec3f {
+  let lo = lod_level(p); let la = i32(lo); let fb = lo - f32(la);
+  var E = irr_lv(la, p, n, vis);
+  if (fb > .001) { E = mix(E, irr_lv(min(la + 1, lvl.num.x - 1), p, n, vis), fb); }
+  return mover_irr(p, n, E);
+}
+
+// Debug helpers: usable cascade-0 probes around p, and the nearest probe's normal.
+fn probe_count_at(p: vec3f, n: vec3f, vis: bool) -> i32 {
+  let g = (p - frame.grid_min.xyz) / lvl.c[0].x - .5; let b = vec3i(floor(g)); var cnt = 0;
+  for (var j = 0; j < 8; j++) {
+    let k = cell_probe(0, b + vec3i(j & 1, (j >> 1) & 1, j >> 2)); if (k < 0) { continue; }
+    let pp = g_pos[k].xyz; if (dot(n, g_nrm[k].xyz) <= 0.) { continue; }
+    if (vis) { let a = p + n * .02; let dv = pp - a; let L = length(dv); if (L > .02 && trace(a, dv / L, 0., L - .01) >= 0.) { continue; } }
+    cnt++;
+  }
+  return cnt;
+}
+fn probe_normal_at(p: vec3f) -> vec3f {
+  let g = (p - frame.grid_min.xyz) / lvl.c[0].x - .5; let b = vec3i(floor(g)); var best = 1e9; var r = vec3f(0.);
+  for (var j = 0; j < 8; j++) {
+    let k = cell_probe(0, b + vec3i(j & 1, (j >> 1) & 1, j >> 2)); if (k < 0) { continue; }
+    let d = length(g_pos[k].xyz - p); if (d < best) { best = d; r = g_nrm[k].xyz; }
+  }
+  return r;
+}
+
+// Soft shadow toward a light: cone march, penumbra from the light's angular radius tan_a (outer penumbra only).
+// Surface contact (d < 1 mm) or running out of steps counts as occluded. Direct-light emitters are transparent.
+// View-pass profiling switches (proto vskip, viewer only; the viewer rewrites this line, solver passes keep 0):
+// 1 sun shadow off, 2 light shadows off, 4 near hits without directLight, 8 near hits without irradiance,
+// 16 no gloss, 32 legacy shadow loop, 64 near hits shaded inside the ray loop, 128 fixed near-trace noise,
+// 256 cost counter (view output = shadow steps, dynamic evals, id lookups + 1e4 x marches per pixel).
+const VSKIP: u32 = 0u;
+var<private> g_sh_stat: vec4f = vec4f(0.);
+const SH_COUNT: bool = (VSKIP & 256u) != 0u;
+// Speed-ups over the old loop (map() with steps capped at 0.5 m; VSKIP 32 selects it), as proto d346840:
+// - the static distance is read without its material id (shadow_static_d); the id is looked up only where it could
+//   change the result (a static surface closer than both 1 cm and the current penumbra radius).
+// - scene_dynamic is evaluated lazily: its last value minus the distance marched since is a lower bound
+//   (1-Lipschitz); while that exceeds the static distance the minimum is the static distance.
+// - in open space the step may go up to u = (SH_LIP d - tanA t)/(1 + tanA), the longest step whose skipped points
+//   stay outside the penumbra cone, so it cannot lower res (clipmap: SH_LIP = .5 for its level seams).
+fn soft_shadow(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32) -> f32 {
+  var res = 1.; var t = .01; let tan_a = max(tan_a_in, .004);
+  let legacy = (VSKIP & 32u) != 0u;
+  var dyn = vec2f(-1e9); var t_e = 0.;
+  if (SH_COUNT) { g_sh_stat.w += 1.; }
+  for (var i = 0; i < 128; i++) {
+    let q = ro + rd * t;
+    if (SH_COUNT) { g_sh_stat.x += 1.; }
+    var h: vec2f;
+    if (legacy) { h = map(q); if (SH_COUNT) { g_sh_stat.y += 1.; g_sh_stat.z += 1.; } } else {
+      let ds = shadow_static_d(q);
+      if (dyn.x - (t - t_e) <= ds) { dyn = shadow_dyn(q); t_e = t; if (SH_COUNT) { g_sh_stat.y += 1.; } }
+      if (dyn.x - (t - t_e) <= ds) { h = dyn; }                                   // dynamic is (or may be) nearest
+      else if (ds < max(.01, res * tan_a * t)) { h = vec2f(ds, map(q).y); if (SH_COUNT) { g_sh_stat.z += 1.; } }
+      else { h = vec2f(ds, -1e9); }                                               // id irrelevant (never a light)
+    }
+    var d = h.x;
+    if (h.y == -1e9 || !is_direct_light(h.y)) {
+      if (d < .001) { return 0.; }
+      res = min(res, d / (tan_a * t));
+    } else { d = max(d, .01); }
+    if (legacy) { t += clamp(d, .002, .5); }
+    else { t += max(clamp(d, .002, .5), (SH_LIP * d - tan_a * t) / (1. + tan_a)); }
+    if (t >= tmax) { return res * res * (3. - 2. * res); }
+  }
+  return 0.;
+}
+// Illuminance factor of a sphere light (radiance 1) with horizon clipping (Frostbite, Lagarde & de Rousiers 2014).
+fn sphere_illum(cos_t: f32, sin_a: f32) -> f32 {
+  let s2 = sin_a * sin_a;
+  if (cos_t * cos_t > s2) { return PI * s2 * max(cos_t, 0.); }
+  let sin_t = sqrt(max(1. - cos_t * cos_t, 1e-6));
+  let x = sqrt(max(1. / s2 - 1., 1e-6)); let y = clamp(-x * cos_t / sin_t, -1., 1.);
+  let st = sin_t * sqrt(1. - y * y);
+  return max((cos_t * acos(y) - x * st) * s2 + atan(st / x), 0.);
+}
+// Irradiance from the sun + sphere lights, with SDF soft shadows (frame.direct = 0 turns it off for debugging).
+fn direct_light(p: vec3f, n: vec3f) -> vec3f {
+  if (frame.direct == 0u) { return vec3f(0.); }
+  var E = vec3f(0.); let ro = p + n * .01;
+  if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) {
+    let l = normalize(frame.sun_dir.xyz); let c = dot(n, l);
+    if (c > 0.) { var sh = 1.; if ((VSKIP & 1u) == 0u) { sh = soft_shadow(ro, l, 30., .02); } E += frame.sun_col.xyz * c * sh; }
+  }
+  for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) {
+    let lv = frame.light_pos_r[i].xyz - p; let D = length(lv); let R = frame.light_pos_r[i].w; let l = lv / D;
+    let sin_a = min(R / max(D, 1e-3), .999);
+    let f = sphere_illum(dot(n, l), sin_a);
+    if (f <= 0.) { continue; }
+    var sh = 1.;
+    if ((VSKIP & 2u) == 0u) { sh = soft_shadow(ro, l, max(D - R, .01), sin_a / sqrt(1. - sin_a * sin_a)); }
+    E += frame.light_col[i].xyz * f * sh;
+  }
+  return E;
+}
+
+// Radiance from level lv around dir at p: bilinear in direction (inside the probe's r×r map, like the web
+// version's clamped LINEAR fetch), normal-weighted trilinear over 8 probes.
+// rgb = merged radiance [start_lv, inf), a = fraction of rays that hit inside [start_lv, end_lv].
+fn rad_texel(base: i32, r: i32, c: vec2i) -> vec4f { return g_rad[base + c.y * r + c.x]; }
+fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec4f {
+  let A = lvl.a[lv]; let r = A.x; let rf = f32(r);
+  let uv = clamp((oct_enc(dir) * .5 + .5) * rf, vec2f(.5), vec2f(rf - .5)) - .5;
+  let i0 = vec2i(floor(uv)); let fu = uv - floor(uv); let i1 = min(i0 + 1, vec2i(r - 1));
+  let g = (p - frame.grid_min.xyz) / lvl.c[lv].x - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+  var acc = vec4f(0.); var ws = 0.;
+  for (var j = 0; j < 8; j++) {
+    let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
+    let gk = cell_probe(lv, b + o); if (gk < 0) { continue; }
+    let base = A.y + (gk - A.z) * r * r;
+    let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
+    let nd = max(dot(n, g_nrm[gk].xyz), 0.);
+    let w = tri * nd * nd + 1e-4 * tri;
+    let s = mix(mix(rad_texel(base, r, i0), rad_texel(base, r, vec2i(i1.x, i0.y)), fu.x),
+                mix(rad_texel(base, r, vec2i(i0.x, i1.y)), rad_texel(base, r, i1), fu.x), fu.y);
+    acc += w * s; ws += w;
+  }
+  return select(vec4f(0.), acc / ws, ws > 0.);
+}
+// Prefiltered incoming radiance around dir: picks/blends the cascade whose texel width matches the lobe; nearer
+// intervals come from finer (lower) cascades, composited front-to-back by their hit coverage.
+fn rad_from(ls: i32, p: vec3f, n: vec3f, dir: vec3f, lf: f32) -> vec3f {
+  let nl = lvl.num.x;
+  let lc = clamp(lf, f32(ls), f32(nl - 1));
+  let c0 = i32(floor(lc)); let c1 = min(c0 + 1, nl - 1); let fr = lc - f32(c0);
+  var acc = vec3f(0.); var r0 = vec3f(0.); var r1 = vec3f(0.); var T = 1.;
+  for (var lv = ls; lv <= c1; lv++) {
+    let s = rad_level(lv, p, n, dir);
+    if (lv == c0) { r0 = acc + T * s.rgb; }
+    if (lv == c1) { r1 = acc + T * s.rgb; break; }
+    acc += T * s.a * s.rgb; T *= 1. - s.a;
+  }
+  return mix(r0, r1, fr);
+}
+fn radiance_at(p: vec3f, n: vec3f, dir: vec3f, rough: f32) -> vec3f {
+  let a = rough * rough; let lobe = max(2.5 * a, .01);   // full lobe width (rad)
+  let lf = log2(.89 / lobe);                              // .89 rad ~ texel width at r=4 (cascade 0)
+  let lo = lod_level(p); let la = i32(lo); let fb = lo - f32(la);
+  var Lr = rad_from(la, p, n, dir, lf);
+  if (fb > .001) { Lr = mix(Lr, rad_from(min(la + 1, lvl.num.x - 1), p, n, dir, lf), fb); }
+  if (lf < 0.) { Lr = mix(Lr, irr_at(p, n, false) / PI, clamp(-lf, 0., 1.)); }
+  return Lr;   // sun/sphere lights are not included (the viewer adds their specular analytically)
+}
+
+// ---- near trace support (port of nearLevel / nearLevelStart / radLevelSum in proto/solver.js) ----------------
+// Level whose merged radiance [start_lv, inf) completes the viewer's per-pixel trace over [0, start_lv).
+// Level lmin (normally 1); with LOD at least the finest level kept at p.
+fn near_level(p: vec3f, lmin: i32) -> i32 { return clamp(max(i32(lod_level(p)), lmin), 1, max(lvl.num.x - 1, 1)); }
+fn near_level_start(lv: i32) -> f32 { return lvl.c[lv].y; }
+fn rad_bilin(base: i32, r: i32, uv0: vec2f) -> vec3f {
+  let uv = uv0 - .5; let i0 = vec2i(floor(uv)); let fu = uv - floor(uv); let i1 = min(i0 + 1, vec2i(r - 1));
+  return mix(mix(rad_texel(base, r, i0), rad_texel(base, r, vec2i(i1.x, i0.y)), fu.x),
+             mix(rad_texel(base, r, vec2i(i0.x, i1.y)), rad_texel(base, r, i1), fu.x), fu.y).rgb;
+}
+// Sum_i w[i] * (level-lv merged radiance in direction dirs[i]) at p (normal n), i < nd <= 16; probe weights as rad_level.
+fn rad_level_sum(lv: i32, p: vec3f, n: vec3f, dirs_in: array<vec3f, 16>, w_in: array<f32, 16>, nd: i32) -> vec3f {
+  var dirs = dirs_in; var w = w_in;
+  let A = lvl.a[lv]; let r = A.x; let rf = f32(r);
+  var uv: array<vec2f, 16>;
+  for (var i = 0; i < nd; i++) { uv[i] = clamp((oct_enc(dirs[i]) * .5 + .5) * rf, vec2f(.5), vec2f(rf - .5)); }
+  let g = (p - frame.grid_min.xyz) / lvl.c[lv].x - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+  var acc = vec3f(0.); var ws = 0.;
+  for (var j = 0; j < 8; j++) {
+    let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
+    let gk = cell_probe(lv, b + o); if (gk < 0) { continue; }
+    let base = A.y + (gk - A.z) * r * r;
+    let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
+    let nd2 = max(dot(n, g_nrm[gk].xyz), 0.);
+    let wp = tri * nd2 * nd2 + 1e-4 * tri;
+    var s = vec3f(0.);
+    for (var i = 0; i < nd; i++) { if (w[i] > 0.) { s += w[i] * rad_bilin(base, r, uv[i]); } }
+    acc += wp * s; ws += wp;
+  }
+  return select(vec3f(0.), acc / ws, ws > 0.);
+}
+
+// MOVER_STUB: identity in every solver pass; the viewer swaps in shaders/mover_lookup.wgsl (movers.rs).
+fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f { return E; }
+fn mover_at(p: vec3f, n: vec3f) -> bool { return false; }

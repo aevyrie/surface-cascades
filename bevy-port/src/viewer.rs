@@ -1,0 +1,1117 @@
+//! Viewer (port of proto/viewer.js): orbit camera, final shading, probe overlay, HUD with GPU timings.
+//!
+//! Render world: `ViewPasses` (compute passes writing an Rgba16Float storage image).
+//! Main world: `ViewerPlugin` (camera/input, output image shown as a full-window UI node, HUD text).
+
+use crate::gpu_util::*;
+use crate::raster::{GBuffer, RasterData, RasterPass, RasterU};
+use crate::perf::SharedPerf;
+use crate::scenes::{CameraConfig, Scene, SceneTime};
+use crate::solver::{CascadeInfo, Solver, INTERP_MODES};
+use crate::state::{FrameState, SharedFrame};
+use bevy::asset::RenderAssetUsages;
+use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::prelude::*;
+use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured};
+use bevy::render::render_resource::{TextureFormat, TextureUsages};
+use bytemuck::{Pod, Zeroable};
+
+const OUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const PROBE_COLORS: [[f32; 3]; 5] = [[0.1, 0.9, 0.6], [0.6, 0.55, 1.0], [1.0, 0.45, 0.25], [1.0, 0.8, 0.2], [1.0, 1.0, 1.0]];
+const PROBE_SIZES: [f32; 5] = [3.0, 4.0, 6.0, 8.0, 12.0];
+
+// ---------------------------------------------------------------- render world
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OvUniform {
+    n: u32,
+    mover: u32,
+    _p: [u32; 2],
+    col: [f32; 4],
+}
+
+/// proto MOVER_PROBE_COLOR
+const MOVER_PROBE_COLOR: [f32; 3] = [1.0, 0.2, 0.85];
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ViewU {
+    prev_eye: [f32; 4],
+    prev_rt: [f32; 4],
+    prev_up: [f32; 4],
+    prev_fw: [f32; 4],
+    /// near mode, rays, level, history max
+    near: [u32; 4],
+    /// frame counter, history valid, primary mode, -
+    misc: [u32; 4],
+    near_dist: [f32; 4],
+}
+
+struct Target {
+    id: AssetId<Image>,
+    res: UVec2,
+    /// ping-pong over the near-trace history buffers: [0] reads hist A / writes B, [1] the reverse
+    bg_view: [wgpu::BindGroup; 2],
+    bg_overlay: Vec<wgpu::BindGroup>,
+    bg_ov_mover: wgpu::BindGroup,
+    /// raster G-buffer (mesh scenes; 1×1 otherwise)
+    gbuf: GBuffer,
+    /// linear radiance of the view (reference diff)
+    _hdr: wgpu::Buffer,
+}
+
+const DBG0: &str = "const DBG: u32 = 0u;";
+const PRIM0: &str = "const PRIMARY: u32 = 0u;";
+
+pub struct ViewPasses {
+    view_layout: wgpu::BindGroupLayout,
+    ov_layout: wgpu::BindGroupLayout,
+    /// view pipelines specialized per (debug view, primary mode), compiled on first use (proto: one program per
+    /// DBG x PRIMARY); `view_src` is the full source with the specialization lines to rewrite
+    view_pipes: std::collections::HashMap<(u32, u32), wgpu::ComputePipeline>,
+    view_src: String,
+    view_key: (u32, u32),
+    /// view workgroup size (env VIEW_WG=XxY, default 8x8)
+    view_wg: (u32, u32),
+    ov_pipe: wgpu::ComputePipeline,
+    ov_uniforms: Vec<wgpu::Buffer>,
+    /// mover probe overlay (drawn with cascade 0)
+    ov_mover_u: wgpu::Buffer,
+    mover_n: u32,
+    target: Option<Target>,
+    view_u: wgpu::Buffer,
+    cur: usize,
+    frame_no: u32,
+    /// previous frame's camera (eye, rt, up, fw) and the settings that invalidate the near history
+    prev: Option<([Vec3; 4], (u32, u32, u32, u32, u32, UVec2))>,
+    raster: Option<RasterPass>,
+    /// path-traced reference + reference/split/diff composite
+    pub reference: crate::reference::Reference,
+    time_dep: bool,
+}
+
+impl ViewPasses {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        prelude: &str,
+        solver: &Solver,
+        raster: Option<&RasterData>,
+        ref_init: (crate::reference::RefOpts, bool, f32),
+        vskip: u32,
+    ) -> Self {
+        let reference = crate::reference::Reference::new(device, prelude, &solver.g0_layout, ref_init.2, ref_init.0);
+        let gtex = |b| wgpu::BindGroupLayoutEntry {
+            binding: b,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let view_layout = layout(
+            device,
+            "view group1",
+            &[
+                storage_tex_entry(0, OUT_FORMAT),
+                storage_entry(1, false),
+                uniform_entry(2),
+                storage_entry(3, true),
+                storage_entry(4, false),
+                gtex(5),
+                gtex(6),
+                gtex(7),
+                storage_entry(8, false),
+            ],
+        );
+        let ov_layout = layout(
+            device,
+            "overlay group1",
+            &[storage_tex_entry(0, OUT_FORMAT), storage_entry(1, false), storage_entry(2, true), uniform_entry(3)],
+        );
+        // the viewer reads the mover probes (solver passes keep the identity stub)
+        const STUB: &str = "fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f { return E; }\nfn mover_at(p: vec3f, n: vec3f) -> bool { return false; }\n";
+        assert!(prelude.contains(STUB), "mover stub missing from lookup.wgsl");
+        let prelude = &prelude.replace(STUB, include_str!("shaders/mover_lookup.wgsl"));
+        const VSKIP0: &str = "const VSKIP: u32 = 0u;";
+        assert!(prelude.contains(VSKIP0), "VSKIP line missing from lookup.wgsl");
+        let prelude = &prelude.replace(VSKIP0, &format!("const VSKIP: u32 = {vskip}u;"));
+        let view_src = format!("{prelude}\n{}", include_str!("shaders/view.wgsl"));
+        assert!(view_src.contains(DBG0) && view_src.contains(PRIM0), "view.wgsl specialization lines missing");
+        let ov_pipe = compute_pipeline(
+            device,
+            "overlay",
+            &format!("{prelude}\n{}", include_str!("shaders/overlay.wgsl")),
+            &[&solver.g0_layout, &ov_layout],
+        );
+        let ov_uniforms = solver
+            .cascades
+            .iter()
+            .map(|c| uniform_init(device, "overlay params", &OvUniform { n: c.info.n, mover: 0, _p: [0; 2], col: [0.0; 4] }))
+            .collect();
+        let view_u = uniform_init(device, "view params", &ViewU::zeroed());
+        let ov_mover_u = uniform_init(device, "overlay movers", &OvUniform::zeroed());
+        let raster = raster.map(|d| RasterPass::new(device, queue, d));
+        Self { view_layout, ov_layout, view_pipes: Default::default(), view_src, view_key: (0, 0), view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1 }
+    }
+
+    /// Per-frame view uniform (near trace + reprojection camera + primary mode); call after `set_target`.
+    /// Compile (once) and select the view pipeline for this frame's debug view and primary mode.
+    pub fn select_pipeline(&mut self, device: &wgpu::Device, solver: &Solver, f: &FrameState) {
+        let key = (f.debug, f.primary);
+        self.view_key = key;
+        if !self.view_pipes.contains_key(&key) {
+            let t0 = std::time::Instant::now();
+            let src = self.view_src.replace("@compute @workgroup_size(8, 8)   // the viewer rewrites this line (VIEW_WG)", &format!("@compute @workgroup_size({}, {})", self.view_wg.0, self.view_wg.1)).replace(DBG0, &format!("const DBG: u32 = {}u;", key.0)).replace(PRIM0, &format!("const PRIMARY: u32 = {}u;", key.1));
+            let pipe = compute_pipeline(device, "view", &src, &[&solver.g0_layout, &self.view_layout]);
+            info!("view pipeline (debug {}, primary {}) compiled in {:.0} ms", key.0, key.1, t0.elapsed().as_secs_f64() * 1e3);
+            self.view_pipes.insert(key, pipe);
+        }
+    }
+
+    pub fn prepare(&mut self, queue: &wgpu::Queue, f: &FrameState, perf: &crate::perf::SharedPerf) {
+        self.reference.prepare(queue, f, self.time_dep, perf);
+        let cam = [f.eye, f.rt, f.up, f.fw];
+        let key = (f.near, f.near_rays, f.near_lv, f.debug, f.primary, f.res);
+        let (pc, ok) = match &self.prev {
+            Some((pc, k)) if *k == key => (*pc, 1),
+            _ => (cam, 0),
+        };
+        let u = ViewU {
+            prev_eye: pc[0].extend(0.0).to_array(),
+            prev_rt: pc[1].extend(0.0).to_array(),
+            prev_up: pc[2].extend(0.0).to_array(),
+            prev_fw: pc[3].extend(0.0).to_array(),
+            near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), f.near_hist.clamp(1, 31)],
+            misc: [self.frame_no, ok, f.primary, 0],
+            near_dist: [f.near_dist, 0.0, 0.0, 0.0],
+        };
+        queue.write_buffer(&self.view_u, 0, bytemuck::bytes_of(&u));
+        let c = MOVER_PROBE_COLOR;
+        let ou = OvUniform { n: self.mover_n, mover: 1, _p: [0; 2], col: [c[0], c[1], c[2], f.overlay_size + 1.0] };
+        queue.write_buffer(&self.ov_mover_u, 0, bytemuck::bytes_of(&ou));
+        if let Some(r) = &self.raster {
+            let ru = RasterU {
+                eye: f.eye.extend(0.0).to_array(),
+                rt: f.rt.extend(0.0).to_array(),
+                up: f.up.extend(0.0).to_array(),
+                fw: f.fw.extend(0.0).to_array(),
+                proj: [f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32, 0.01, 1e4],
+            };
+            queue.write_buffer(&r.u, 0, bytemuck::bytes_of(&ru));
+        }
+        self.frame_no = self.frame_no.wrapping_add(1);
+        self.cur ^= 1;
+        self.prev = Some((cam, key));
+    }
+
+    pub fn set_target(&mut self, device: &wgpu::Device, solver: &Solver, id: AssetId<Image>, view: &wgpu::TextureView, res: UVec2) {
+        if self.target.as_ref().is_some_and(|t| t.id == id && t.res == res) {
+            if let Some(t) = &self.target {
+                self.reference.set_target(device, view, &t._hdr, res);
+            }
+            return;
+        }
+        let npx = res.x as u64 * res.y as u64;
+        let depth = storage_zeroed(device, "view depth", npx * 4);
+        let hist = [storage_zeroed(device, "near hist A", npx * 16), storage_zeroed(device, "near hist B", npx * 16)];
+        let gbuf = GBuffer::new(device, if self.raster.is_some() { res } else { UVec2::ONE });
+        let hdr = storage_zeroed(device, "view hdr", npx * 16);
+        let mk = |a: usize| {
+            bind_group(
+                device,
+                "view",
+                &self.view_layout,
+                &[
+                    wgpu::BindingResource::TextureView(view),
+                    depth.as_entire_binding(),
+                    self.view_u.as_entire_binding(),
+                    hist[a].as_entire_binding(),
+                    hist[1 - a].as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&gbuf.views[0]),
+                    wgpu::BindingResource::TextureView(&gbuf.views[1]),
+                    wgpu::BindingResource::TextureView(&gbuf.views[2]),
+                    hdr.as_entire_binding(),
+                ],
+            )
+        };
+        let bg_view = [mk(0), mk(1)];
+        self.prev = None;
+        let bg_overlay = solver
+            .cascades
+            .iter()
+            .zip(&self.ov_uniforms)
+            .map(|(c, u)| {
+                bind_group(
+                    device,
+                    "overlay",
+                    &self.ov_layout,
+                    &[wgpu::BindingResource::TextureView(view), depth.as_entire_binding(), c.pos.as_entire_binding(), u.as_entire_binding()],
+                )
+            })
+            .collect();
+        let bg_ov_mover = bind_group(
+            device,
+            "overlay movers",
+            &self.ov_layout,
+            &[
+                wgpu::BindingResource::TextureView(view),
+                depth.as_entire_binding(),
+                solver.movers.link.as_entire_binding(),
+                self.ov_mover_u.as_entire_binding(),
+            ],
+        );
+        self.reference.set_target(device, view, &hdr, res);
+        self.target = Some(Target { id, res, bg_view, bg_overlay, bg_ov_mover, gbuf, _hdr: hdr });
+    }
+
+    pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer, solver: &Solver, f: &FrameState) {
+        let Some(t) = &self.target else { return };
+        if let (Some(r), 2) = (&self.raster, f.primary) {
+            r.encode(enc, timer, &t.gbuf);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("view"), timestamp_writes: timer.writes("view") });
+            let Some(pipe) = self.view_pipes.get(&self.view_key) else { return };
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &solver.g0, &[]);
+            pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
+            pass.dispatch_workgroups(t.res.x.div_ceil(self.view_wg.0), t.res.y.div_ceil(self.view_wg.1), 1);
+        }
+        self.reference.encode(enc, timer, &solver.g0);
+        if f.probes >= 0 && (f.probes as usize) < t.bg_overlay.len() {
+            let lvl = f.probes as usize;
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("overlay"), timestamp_writes: timer.writes("overlay") });
+            pass.set_pipeline(&self.ov_pipe);
+            pass.set_bind_group(0, &solver.g0, &[]);
+            pass.set_bind_group(1, &t.bg_overlay[lvl], &[]);
+            dispatch_1d(&mut pass, solver.cascades[lvl].info.n);
+            if lvl == 0 && solver.movers.active {
+                pass.set_bind_group(1, &t.bg_ov_mover, &[]);
+                dispatch_1d(&mut pass, solver.movers.m);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- main world
+
+/// Debug views (frame.debug), same set and order of meaning as DEBUG_VIEWS in proto/viewer.js.
+pub const DEBUG_VIEWS: [&str; 9] = [
+    "shaded",
+    "irradiance (cascades only)",
+    "lighting (white albedo)",
+    "direct light only",
+    "specular only",
+    "cascade-0 probe normals",
+    "valid probe count",
+    "surface normals",
+    "near-field occlusion (hits within d0)",
+];
+
+/// UI toggles (the checkboxes/sliders of index.html) and orbit camera.
+#[derive(Resource)]
+pub struct Controls {
+    pub light_on: bool,
+    pub bounce: bool,
+    pub interp: u32,
+    pub temporal: f32,
+    pub direct: bool,
+    pub expo: f32,
+    pub probes: i32,
+    pub debug: u32,
+    pub refl: bool,
+    /// near-field mode (0 probes, 1 pixel trace, 2 SDF AO) and rays per pixel
+    pub near: u32,
+    pub near_rays: u32,
+    /// primary visibility: 0 exact (or raster for mesh scenes), 1 sdf
+    pub primary_sdf: bool,
+    /// camera-relative LOD (proto lod/lodR/lodRR/lodRate/lodHit)
+    pub lod: bool,
+    pub lod_r: f32,
+    pub lod_rr: u32,
+    pub lod_rate: f32,
+    pub lod_hit_c0: bool,
+    pub movers: bool,
+    pub mover_contact: f32,
+    pub freeze: bool,
+    pub hud: bool,
+    /// proto state.view (reference.rs VIEWS), diff mode/scale, split divider
+    pub view: u32,
+    pub diff_abs: bool,
+    pub diff_scale: f32,
+    pub split: f32,
+    split_drag: bool,
+    /// animation time frozen at this value (proto freeze=<ms>, for reference accumulation)
+    pub time_frozen: Option<f64>,
+    // camera (proto viewer.js pose): orbit around `target`, or fly from `eye`; yaw/pitch give the direction from the
+    // target toward the eye (the fly camera looks along its negation)
+    fly: bool,
+    target: Vec3,
+    eye: Vec3,
+    speed: f32,
+    yaw: f32,
+    pitch: f32,
+    dist: f32,
+    max_dist: f32,
+    drag: Option<Vec2>,
+    last_time: f64,
+}
+
+/// proto dirOf: direction from the target toward the eye for orbit angles.
+fn dir_of(yaw: f32, pitch: f32) -> Vec3 {
+    Vec3::new(pitch.cos() * yaw.sin(), pitch.sin(), pitch.cos() * yaw.cos())
+}
+
+impl Controls {
+    fn sync_eye(&mut self) {
+        if !self.fly {
+            self.eye = self.target + dir_of(self.yaw, self.pitch) * self.dist;
+        }
+    }
+    /// proto setMode: switching to orbit orbits the point being looked at, at the current distance
+    fn set_fly(&mut self, fly: bool) {
+        if fly == self.fly {
+            return;
+        }
+        self.sync_eye();
+        if !fly {
+            self.dist = self.dist.clamp(0.2, self.max_dist);
+            self.target = self.eye - dir_of(self.yaw, self.pitch) * self.dist;
+        }
+        self.fly = fly;
+    }
+    /// eye, right, up, forward
+    fn basis(&mut self) -> (Vec3, Vec3, Vec3, Vec3) {
+        self.sync_eye();
+        let f = -dir_of(self.yaw, self.pitch);
+        let r = f.cross(Vec3::Y).normalize();
+        (self.eye, r, r.cross(f), f)
+    }
+}
+
+#[derive(Resource)]
+pub struct ViewerConfig {
+    pub scene_name: String,
+    /// mesh scene: primary visibility from the raster G-buffer
+    pub raster: bool,
+    pub lod_r: f32,
+    pub scene_bind: fn(&SceneTime) -> crate::scenes::SceneUniforms,
+    pub camera: CameraConfig,
+    pub cascades: Vec<CascadeInfo>,
+    pub levels: usize,
+    /// render resolution relative to the window's logical size (1.0 = like the web canvas)
+    pub scale: f32,
+    pub build_ms: f64,
+    pub opts: CliOpts,
+    pub scene_key: String,
+    pub diag: f32,
+    pub bench_path: &'static [([f32; 3], [f32; 3])],
+}
+
+/// Command-line overrides for the initial UI state, plus the scripted screenshot mode.
+#[derive(Clone, Default)]
+pub struct CliOpts {
+    pub interp: Option<String>,
+    /// --vskip refl: reflections start off
+    pub no_refl: bool,
+    pub temporal: Option<f32>,
+    pub probes: Option<i32>,
+    pub debug: Option<u32>,
+    pub bounce: Option<bool>,
+    pub light: Option<bool>,
+    pub yaw: Option<f32>,
+    pub pitch: Option<f32>,
+    pub dist: Option<f32>,
+    /// save a screenshot after `frames` frames, print the GPU timings, and exit
+    pub shot: Option<String>,
+    pub frames: u32,
+    pub near: Option<u32>,
+    pub near_rays: Option<u32>,
+    pub primary_sdf: bool,
+    pub lod: Option<bool>,
+    pub lod_r: Option<f32>,
+    pub lod_rr: Option<u32>,
+    pub lod_rate: Option<f32>,
+    pub lod_hit_c0: bool,
+    pub movers: Option<bool>,
+    pub mover_contact: Option<f32>,
+    /// proto cam=orbit|fly
+    pub cam: Option<String>,
+    pub view: Option<u32>,
+    pub diff_abs: bool,
+    pub diff_scale: Option<f32>,
+    pub split: Option<f32>,
+    pub freeze_time: Option<f64>,
+    /// benchmark: run the camera path for this many seconds, print the summary and exit
+    pub bench: Option<f32>,
+}
+
+impl ViewerConfig {
+    pub fn new(scene: &Scene, cascades: Vec<CascadeInfo>, scale: f32, build_ms: f64, opts: CliOpts) -> Self {
+        Self {
+            scene_name: scene.name.to_string(),
+            raster: scene.mesh.is_some(),
+            lod_r: scene.probes.lod_r.unwrap_or(6.0),
+            scene_bind: scene.bind,
+            camera: scene.camera,
+            levels: cascades.len(),
+            cascades,
+            scale,
+            build_ms,
+            opts,
+            scene_key: scene.key.to_string(),
+            diag: scene.bounds.size.length(),
+            bench_path: scene.camera.bench,
+        }
+    }
+}
+
+#[derive(Component)]
+struct OutputNode;
+#[derive(Component)]
+struct HudText;
+
+pub struct ViewerPlugin {
+    pub frame: SharedFrame,
+    pub perf: SharedPerf,
+}
+
+#[derive(Resource, Clone)]
+struct PerfRes(SharedPerf);
+
+impl Plugin for ViewerPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins(FrameTimeDiagnosticsPlugin::default())
+            .insert_resource(self.frame.clone())
+            .insert_resource(PerfRes(self.perf.clone()))
+            .add_systems(Startup, setup)
+            .add_systems(Update, (keys, orbit, bench_frame, (resize_output, publish_state).chain(), hud, auto_shot).chain());
+    }
+}
+
+fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
+    let mut c = cfg.camera;
+    if let Some(eye) = c.eye {
+        let d = eye - c.target;
+        c.dist = d.length().max(1e-3);
+        c.yaw = d.x.atan2(d.z);
+        c.pitch = (d.y / c.dist).clamp(-1.0, 1.0).asin();
+    }
+    let o = &cfg.opts;
+    let (yaw, pitch, dist) = (o.yaw.unwrap_or(c.yaw), o.pitch.unwrap_or(c.pitch), o.dist.unwrap_or(c.dist));
+    // proto initialPose: fly when the scene gives an eye or is large
+    let fly = match o.cam.as_deref() {
+        Some("fly") => true,
+        Some("orbit") => false,
+        _ => c.eye.is_some() || cfg.diag > 15.0,
+    };
+    commands.insert_resource(Controls {
+        light_on: o.light.unwrap_or(true),
+        bounce: o.bounce.unwrap_or(true),
+        interp: o.interp.as_ref().map_or(1, |m| {
+            INTERP_MODES.iter().position(|x| x == m).unwrap_or_else(|| panic!("--interp must be one of {INTERP_MODES:?}")) as u32
+        }),
+        temporal: o.temporal.unwrap_or(0.0),
+        direct: true,
+        expo: 1.2,
+        probes: o.probes.unwrap_or(-1),
+        debug: o.debug.unwrap_or(0),
+        refl: !o.no_refl,
+        near: o.near.unwrap_or(1),
+        near_rays: o.near_rays.unwrap_or(4),
+        primary_sdf: o.primary_sdf,
+        lod: o.lod.unwrap_or(true),
+        lod_r: o.lod_r.unwrap_or(cfg.lod_r),
+        lod_rr: o.lod_rr.unwrap_or(0),
+        lod_rate: o.lod_rate.unwrap_or(2.0),
+        lod_hit_c0: o.lod_hit_c0,
+        movers: o.movers.unwrap_or(true),
+        mover_contact: o.mover_contact.unwrap_or(0.0),
+        freeze: false,
+        hud: true,
+        view: o.view.unwrap_or(0),
+        diff_abs: o.diff_abs,
+        diff_scale: o.diff_scale.unwrap_or(0.5),
+        split: o.split.unwrap_or(0.5),
+        split_drag: false,
+        time_frozen: o.freeze_time,
+        fly,
+        target: c.target,
+        eye: c.target + dir_of(yaw, pitch) * dist,
+        speed: (cfg.diag / 12.0).max(0.5),
+        yaw,
+        pitch,
+        dist,
+        max_dist: c.max_dist.unwrap_or((dist * 1.05).max(0.5)),
+        drag: None,
+        last_time: 0.0,
+    });
+    if let Some(secs) = o.bench {
+        commands.insert_resource(Bench::new(secs));
+    }
+    commands.spawn(Camera2d);
+    commands.spawn((
+        OutputNode,
+        ImageNode::default(),
+        Node { position_type: PositionType::Absolute, width: percent(100), height: percent(100), ..default() },
+    ));
+    commands.spawn((
+        HudText,
+        Text::new(""),
+        TextFont { font_size: 13.0.into(), ..default() },
+        TextColor(Color::srgb(0.87, 0.87, 0.87)),
+        BackgroundColor(Color::srgba(0.08, 0.08, 0.08, 0.85)),
+        Node { position_type: PositionType::Absolute, top: px(10), left: px(10), padding: UiRect::all(px(10)), ..default() },
+    ));
+}
+
+fn keys(
+    mut commands: Commands,
+    kb: Res<ButtonInput<KeyCode>>,
+    mut c: ResMut<Controls>,
+    cfg: Res<ViewerConfig>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if cfg.opts.shot.is_some() || cfg.opts.bench.is_some() {
+        return; // scripted run: don't let stray keystrokes change the settings
+    }
+    if kb.just_pressed(KeyCode::KeyV) {
+        c.interp = (c.interp + 1) % INTERP_MODES.len() as u32;
+    }
+    if kb.just_pressed(KeyCode::KeyT) {
+        c.temporal = match c.temporal { t if t < 0.25 => 0.5, t if t < 0.75 => 0.9, _ => 0.0 };
+    }
+    if kb.just_pressed(KeyCode::KeyB) {
+        c.bounce = !c.bounce;
+    }
+    if kb.just_pressed(KeyCode::KeyL) {
+        c.light_on = !c.light_on;
+    }
+    if kb.just_pressed(KeyCode::KeyD) && !c.fly {
+        c.direct = !c.direct; // in fly mode D moves right (WASD)
+    }
+    if kb.just_pressed(KeyCode::KeyC) {
+        let fly = !c.fly;
+        c.set_fly(fly);
+    }
+    if kb.just_pressed(KeyCode::KeyX) {
+        c.view = (c.view + 1) % crate::reference::VIEWS.len() as u32;
+    }
+    if kb.just_pressed(KeyCode::KeyY) {
+        c.diff_abs = !c.diff_abs;
+    }
+    if kb.just_pressed(KeyCode::Comma) {
+        c.diff_scale = (c.diff_scale - 0.05).max(0.05);
+    }
+    if kb.just_pressed(KeyCode::Period) {
+        c.diff_scale = (c.diff_scale + 0.05).min(2.0);
+    }
+    if kb.just_pressed(KeyCode::KeyZ) {
+        c.time_frozen = match c.time_frozen { Some(_) => None, None => Some(c.last_time.round()) };
+    }
+    if kb.just_pressed(KeyCode::KeyF) {
+        c.freeze = !c.freeze;
+    }
+    if kb.just_pressed(KeyCode::KeyH) {
+        c.hud = !c.hud;
+    }
+    if kb.just_pressed(KeyCode::KeyG) {
+        c.debug = (c.debug + 1) % DEBUG_VIEWS.len() as u32;
+    }
+    if kb.just_pressed(KeyCode::KeyR) {
+        c.refl = !c.refl;
+    }
+    if kb.just_pressed(KeyCode::KeyN) {
+        c.near = (c.near + 1) % 3;
+    }
+    if kb.just_pressed(KeyCode::KeyM) {
+        c.near_rays = if c.near_rays >= 16 { 1 } else { c.near_rays * 2 };
+    }
+    if kb.just_pressed(KeyCode::KeyK) {
+        c.primary_sdf = !c.primary_sdf;
+    }
+    if kb.just_pressed(KeyCode::KeyU) {
+        c.movers = !c.movers;
+    }
+    if kb.just_pressed(KeyCode::KeyO) {
+        c.lod = !c.lod;
+    }
+    if kb.just_pressed(KeyCode::KeyJ) {
+        c.lod_rate = match c.lod_rate { r if r < 1.25 => 1.5, r if r < 1.75 => 2.0, r if r < 2.5 => 3.0, _ => 1.0 };
+    }
+    if kb.just_pressed(KeyCode::KeyP) {
+        c.probes = if c.probes + 1 >= cfg.levels as i32 { -1 } else { c.probes + 1 };
+    }
+    let digits = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6];
+    for (i, k) in digits.iter().enumerate() {
+        if kb.just_pressed(*k) && i < cfg.levels {
+            c.probes = if c.probes == i as i32 { -1 } else { i as i32 };
+        }
+    }
+    if kb.just_pressed(KeyCode::Digit0) || kb.just_pressed(KeyCode::Backquote) {
+        c.probes = -1;
+    }
+    if kb.pressed(KeyCode::BracketRight) || kb.pressed(KeyCode::Equal) {
+        c.expo = (c.expo + 0.02).min(4.0);
+    }
+    if kb.pressed(KeyCode::BracketLeft) || kb.pressed(KeyCode::Minus) {
+        c.expo = (c.expo - 0.02).max(0.2);
+    }
+    if kb.just_pressed(KeyCode::F12) {
+        let path = format!("shot-{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
+        info!("saving {path}");
+        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
+    }
+    if kb.just_pressed(KeyCode::Escape) {
+        exit.write(AppExit::Success);
+    }
+}
+
+fn orbit(
+    mut c: ResMut<Controls>,
+    cfg: Res<ViewerConfig>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    kb: Res<ButtonInput<KeyCode>>,
+    scroll: Res<AccumulatedMouseScroll>,
+    time: Res<Time>,
+    window: Single<&Window>,
+) {
+    if cfg.opts.shot.is_some() || cfg.opts.bench.is_some() {
+        return;
+    }
+    let cursor = window.cursor_position();
+    // split view: drag the divider (within 8 px of it)
+    let near_split = |c: &Controls| c.view == 2 && cursor.is_some_and(|p| (p.x - c.split * window.width()).abs() < 8.0);
+    if buttons.just_pressed(MouseButton::Left) && near_split(&c) {
+        c.split_drag = true;
+    }
+    if !buttons.pressed(MouseButton::Left) {
+        c.split_drag = false;
+    }
+    if c.split_drag {
+        if let Some(p) = cursor {
+            c.split = (p.x / window.width()).clamp(0.0, 1.0);
+        }
+        c.drag = None;
+    } else if buttons.pressed(MouseButton::Left) {
+        if let (Some(p), Some(last)) = (cursor, c.drag) {
+            let d = p - last;
+            c.yaw -= d.x * 0.005;
+            c.pitch = (c.pitch + d.y * 0.005).clamp(-1.5, 1.5);
+        }
+        c.drag = cursor;
+    } else {
+        c.drag = None;
+    }
+    // fly: WASD, Q/E (or space) down/up, shift = 4x (proto moveFly)
+    if c.fly {
+        let dt = time.delta_secs().min(0.1);
+        let (_, r, _, f) = c.basis();
+        let mut m = Vec3::ZERO;
+        if kb.pressed(KeyCode::KeyW) { m += f; }
+        if kb.pressed(KeyCode::KeyS) { m -= f; }
+        if kb.pressed(KeyCode::KeyD) { m += r; }
+        if kb.pressed(KeyCode::KeyA) { m -= r; }
+        if kb.pressed(KeyCode::KeyE) || kb.pressed(KeyCode::Space) { m.y += 1.0; }
+        if kb.pressed(KeyCode::KeyQ) { m.y -= 1.0; }
+        if m != Vec3::ZERO {
+            let boost = if kb.pressed(KeyCode::ShiftLeft) || kb.pressed(KeyCode::ShiftRight) { 4.0 } else { 1.0 };
+            let v = c.speed * boost * dt;
+            c.eye += m.normalize() * v;
+        }
+    }
+    // JS: dist += deltaY * 0.001 with ~100 px per wheel notch; deltaY > 0 = scroll down = move out.
+    let dy = match scroll.unit {
+        MouseScrollUnit::Line => scroll.delta.y * 100.0,
+        MouseScrollUnit::Pixel => scroll.delta.y,
+    };
+    if dy != 0.0 {
+        if c.fly {
+            c.speed = (c.speed * (dy * 0.001).exp()).clamp(0.05, 500.0);
+        } else {
+            let max = c.max_dist;
+            c.dist = (c.dist - dy * 0.001).clamp(0.2, max);
+        }
+    }
+}
+
+fn resize_output(
+    window: Single<&Window>,
+    cfg: Res<ViewerConfig>,
+    shared: Res<SharedFrame>,
+    mut images: ResMut<Assets<Image>>,
+    mut node: Single<&mut ImageNode, With<OutputNode>>,
+) {
+    let res = (Vec2::new(window.width(), window.height()) * cfg.scale).round().as_uvec2().max(UVec2::ONE);
+    let mut f = shared.0.lock().unwrap();
+    if f.res == res && f.image.is_some() {
+        return;
+    }
+    let mut image = Image::new_target_texture(res.x, res.y, TextureFormat::Rgba16Float, None);
+    image.asset_usage = RenderAssetUsages::RENDER_WORLD;
+    image.texture_descriptor.usage = TextureUsages::COPY_DST | TextureUsages::COPY_SRC | TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING;
+    let h = images.add(image);
+    if let Some(old) = f.image.replace(h.clone()) {
+        images.remove(&old);
+    }
+    f.res = res;
+    node.image = h;
+}
+
+fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>) {
+    c.last_time = time.elapsed_secs_f64() * 1000.0;
+    let mut time_ms = c.time_frozen.unwrap_or(c.last_time);
+    if let Some(b) = &bench {
+        // deterministic animation time and camera path (proto benchFrame)
+        time_ms = b.run_ms.max(0.0);
+    }
+    let (eye, rt, up, fw) = match &bench {
+        Some(b) if b.run_ms > -WARM_MS => b.basis,
+        _ => c.basis(),
+    };
+    let mut f = shared.0.lock().unwrap();
+    f.bench = match &bench { None => 0, Some(b) if b.measuring => 2, Some(_) => 1 };
+    f.time_ms = time_ms;
+    f.light_on = c.light_on;
+    f.bounce = c.bounce;
+    f.interp = c.interp;
+    f.temporal = c.temporal;
+    f.direct = c.direct;
+    f.expo = c.expo;
+    f.probes = c.probes;
+    f.debug = c.debug;
+    f.refl = c.refl;
+    f.near = c.near;
+    f.near_rays = c.near_rays;
+    f.near_dist = 1.0;
+    f.near_hist = 16;
+    f.near_lv = 1;
+    f.primary = if c.primary_sdf { 1 } else if cfg.raster { 2 } else { 0 };
+    f.lod = c.lod;
+    f.lod_r = c.lod_r;
+    f.lod_rr = c.lod_rr;
+    f.lod_rate = c.lod_rate;
+    f.lod_hit_c0 = c.lod_hit_c0;
+    f.movers = c.movers;
+    f.mover_contact = c.mover_contact;
+    f.freeze = c.freeze;
+    f.view = if bench.is_some() { 0 } else { c.view };
+    f.diff_abs = c.diff_abs;
+    f.diff_scale = c.diff_scale;
+    f.split = c.split;
+    f.scene = (cfg.scene_bind)(&SceneTime { time_ms, light_on: c.light_on });
+    f.eye = eye;
+    f.rt = rt;
+    f.up = up;
+    f.fw = fw;
+    f.tan_h = 35f32.to_radians().tan();
+    let lvl = c.probes.clamp(0, 4) as usize;
+    f.overlay_size = PROBE_SIZES[lvl] * cfg.scale;
+    f.overlay_col = Vec3::from_array(PROBE_COLORS[lvl]);
+}
+
+fn hud(
+    c: Res<Controls>,
+    cfg: Res<ViewerConfig>,
+    perf: Res<PerfRes>,
+    shared: Res<SharedFrame>,
+    diags: Res<DiagnosticsStore>,
+    mut text: Single<(&mut Text, &mut Visibility), With<HudText>>,
+) {
+    *text.1 = if c.hud { Visibility::Inherited } else { Visibility::Hidden };
+    if !c.hud {
+        return;
+    }
+    let on = |b: bool| if b { "on " } else { "off" };
+    let res = shared.0.lock().unwrap().res;
+    let mut s = format!("{}  {}x{}\n", cfg.scene_name, res.x, res.y);
+    s += &format!(
+        "[V] interp {:<5} [T] temporal {:.2}  [B] bounce {}\n[L] light {}  [D] direct {}  [F] freeze {}  [R] refl {}\n[N] near {}  [M] {} rays  [K] primary {}\n[O] LOD {} R {:.1} m  [J] rate {}^i  [U] mover probes {}\n[G] view {}  [C] cam {}  [Z] time {}\n[X] {} [Y] diff {} [,/.] {:.2}\n[P/1-{}] probes {}  [ / ] expo {:.2}  [H] hud\n",
+        INTERP_MODES[c.interp as usize],
+        c.temporal,
+        on(c.bounce),
+        on(c.light_on),
+        on(c.direct),
+        on(c.freeze),
+        on(c.refl),
+        ["probes only", "pixel trace", "SDF AO"][c.near as usize],
+        c.near_rays,
+        if c.primary_sdf { "sdf" } else if cfg.raster { "raster" } else { "exact" },
+        on(c.lod),
+        c.lod_r,
+        c.lod_rate,
+        on(c.movers),
+        DEBUG_VIEWS.get(c.debug as usize).copied().unwrap_or("raw"),
+        if c.fly { "fly (WASD QE, wheel speed)" } else { "orbit" },
+        if c.time_frozen.is_some() { "frozen" } else { "running" },
+        crate::reference::VIEWS[c.view as usize],
+        if c.diff_abs { "abs" } else { "rel" },
+        c.diff_scale,
+        cfg.levels,
+        if c.probes < 0 { "none".to_string() } else { format!("c{}", c.probes) },
+        c.expo
+    );
+    s += "\ncasc  spacing  dirs    probes       rays\n";
+    let mut total_rays = 0u64;
+    for (i, ci) in cfg.cascades.iter().enumerate() {
+        let rays = ci.n as u64 * (ci.r * ci.r) as u64;
+        total_rays += rays;
+        s += &format!("{i:>4}  {:>7.4}  {:>4}  {:>8}  {:>9}\n", ci.s, ci.r * ci.r, ci.n, rays);
+    }
+    s += &format!("total rays/update {total_rays}   probe build {:.0} ms\n", cfg.build_ms);
+    let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
+    let ft = diags.get(&FrameTimeDiagnosticsPlugin::FRAME_TIME).and_then(|d| d.smoothed()).unwrap_or(0.0);
+    s += &format!("\nfps {fps:.0}  frame {ft:.2} ms (CPU-side)\n");
+    let p = perf.0.lock().unwrap();
+    if c.view != 0 {
+        s += &format!("reference: {} spp ({}x{}, {} paths/frame)", p.ref_samples, p.ref_res[0], p.ref_res[1], p.ref_paths);
+        if c.time_frozen.is_none() && c.light_on {
+            s += "  (Z freezes time to converge with moving objects)";
+        }
+        s += "\n";
+        if let Some(e) = p.ref_err {
+            s += &format!("error vs reference ({} spp): relL1 {:.4}  MRE {:.4}  MAE {:.4}  RMSE {:.4}\n", e[4], e[0], e[1], e[2], e[3]);
+        }
+    }
+    if c.fly {
+        s += &format!("fly speed {:.2} m/s\n", c.speed);
+    }
+    if !p.supported {
+        s += "GPU timestamps not supported on this adapter\n";
+    } else {
+        s += "GPU ms per pass:\n";
+        for ((_, label), ms) in &p.passes {
+            s += &format!("  {label:<12} {ms:>7.3}\n");
+        }
+        s += &format!("  {:<12} {:>7.3}\n", "total", p.total_ms);
+    }
+    text.0 .0 = s;
+}
+
+/// `--shot`: after `frames` frames save a screenshot, then print the perf table and exit.
+/// Scripted run: screenshot at `frames` (retried while the captured frame is blank, which happens when the
+/// unfocused window hasn't been composited yet), then print the perf summary and exit.
+fn auto_shot(
+    mut commands: Commands,
+    mut n: Local<u32>,
+    mut cap_frame: Local<u32>,
+    // 0 = not taken, 1 = pending, 2 = blank (retry), 3 = saved
+    state: Local<std::sync::Arc<std::sync::atomic::AtomicU8>>,
+    cfg: Res<ViewerConfig>,
+    perf: Res<PerfRes>,
+    shared: Res<SharedFrame>,
+    diags: Res<DiagnosticsStore>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let Some(path) = &cfg.opts.shot else { return };
+    *n += 1;
+    let st = state.load(SeqCst);
+    if *n == cfg.opts.frames && st == 0 && path.ends_with(".stats") {
+        state.store(4, SeqCst); // raw output means, no window screenshot
+    } else if (*n == cfg.opts.frames && st == 0) || (st == 2 && *n < cfg.opts.frames + 300) {
+        state.store(1, SeqCst);
+        let (path, state) = (path.clone(), state.clone());
+        commands.spawn(Screenshot::primary_window()).observe(move |ev: On<ScreenshotCaptured>| {
+            let lit = ev.image.data.as_ref().is_some_and(|d| d.chunks(4).any(|px| px[..3].iter().any(|&c| c > 8)));
+            if lit {
+                save_to_disk(path.clone())(ev);
+                state.store(3, SeqCst);
+            } else {
+                println!("screenshot blank (window not composited); saving the output image offscreen instead");
+                state.store(4, SeqCst);
+            }
+        });
+    }
+    if st == 4 {
+        shared.0.lock().unwrap().capture = Some(path.clone());
+        state.store(5, SeqCst);
+        *cap_frame = *n;
+    }
+    // offscreen capture: give the readback a few frames
+    let done = st == 3 || (st == 5 && *n >= *cap_frame + 3 && (*n >= *cap_frame + 300 || shared.0.lock().unwrap().capture.is_none()));
+    if *n >= cfg.opts.frames + 30 && (done || *n >= cfg.opts.frames + 300) {
+        let res = shared.0.lock().unwrap().res;
+        let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
+        let p = perf.0.lock().unwrap();
+        println!("PERF {} {}x{} fps {:.1} gpu_total_ms {:.3}", cfg.scene_name, res.x, res.y, fps, p.total_ms);
+        for ((_, label), ms) in &p.passes {
+            println!("PERF   {label:<12} {ms:>8.3} ms");
+        }
+        if let Some(e) = p.ref_err {
+            println!("PERF reference {} spp ({}x{}): relL1 {:.4} MRE {:.4} MAE {:.4} RMSE {:.4} (at {} spp)", p.ref_samples, p.ref_res[0], p.ref_res[1], e[0], e[1], e[2], e[3], e[4]);
+        } else if p.ref_samples > 0 {
+            println!("PERF reference {} spp ({}x{})", p.ref_samples, p.ref_res[0], p.ref_res[1]);
+        }
+        exit.write(AppExit::Success);
+    }
+}
+
+// ---------------------------------------------------------------- benchmark (proto main.js startBench/benchFrame)
+
+const WARM_MS: f64 = 1000.0;
+/// warm-up also waits for this many timed GPU frames; the measured run repeats the path until MIN_FRAMES
+const WARM_FRAMES: u32 = 10;
+const MIN_FRAMES: usize = 60;
+
+/// Benchmark run: 1 s warm-up, then the camera path over `secs` with deterministic animation time; per-frame
+/// per-pass GPU times are logged from the timestamp readback, summarised, appended to `bench/history.jsonl`, and
+/// the app exits. The RC path only (view forced to rc).
+#[derive(Resource)]
+pub struct Bench {
+    secs: f64,
+    t0: Option<f64>,
+    run_ms: f64,
+    basis: (Vec3, Vec3, Vec3, Vec3),
+    drain_t: Option<f64>,
+    cpu_ms: Vec<f64>,
+    /// past the warm-up: frames encoded now are measured
+    measuring: bool,
+    /// path traversals so far (the path repeats, back and forth, until MIN_FRAMES are measured)
+    laps: u32,
+}
+
+impl Bench {
+    pub fn new(secs: f32) -> Self {
+        Self { secs: secs.max(1.0) as f64, t0: None, run_ms: -WARM_MS, basis: (Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::NEG_Z), drain_t: None, cpu_ms: vec![], measuring: false, laps: 0 }
+    }
+}
+
+/// proto benchPose(u): keyframes (smoothstep between them) or a ±50° sweep around the initial view.
+fn bench_pose(cam: &CameraConfig, u: f32) -> (Vec3, Vec3, Vec3, Vec3) {
+    let kf = cam.bench;
+    let (eye, f) = if kf.len() > 1 {
+        let x = u * (kf.len() - 1) as f32;
+        let i = (x.floor() as usize).min(kf.len() - 2);
+        let t = x - i as f32;
+        let s = t * t * (3.0 - 2.0 * t);
+        let (a, b) = (kf[i], kf[i + 1]);
+        let eye = Vec3::from_array(a.0).lerp(Vec3::from_array(b.0), s);
+        let tg = Vec3::from_array(a.1).lerp(Vec3::from_array(b.1), s);
+        (eye, (tg - eye).normalize())
+    } else {
+        let (mut yaw, mut pitch, mut dist) = (cam.yaw, cam.pitch, cam.dist);
+        if let Some(e) = cam.eye {
+            let d = e - cam.target;
+            dist = d.length().max(1e-3);
+            yaw = d.x.atan2(d.z);
+            pitch = (d.y / dist).clamp(-1.0, 1.0).asin();
+        }
+        let w = std::f32::consts::TAU * u;
+        let (yaw, pitch, dist) = (yaw + 0.87 * w.sin(), pitch + 0.12 * (2.0 * w).sin(), dist * (0.85 + 0.15 * w.cos()));
+        let d = dir_of(yaw, pitch);
+        (cam.target + d * dist, -d)
+    };
+    let r = f.cross(Vec3::Y).normalize();
+    (eye, r, r.cross(f), f)
+}
+
+fn stat(v: &mut [f64]) -> (f64, f64, f64, f64) {
+    if v.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    let q = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
+    (v.iter().sum::<f64>() / v.len() as f64, q(0.5), q(0.95), v[v.len() - 1])
+}
+
+fn bench_frame(
+    time: Res<Time>,
+    bench: Option<ResMut<Bench>>,
+    cfg: Res<ViewerConfig>,
+    perf: Res<PerfRes>,
+    shared: Res<SharedFrame>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Some(mut b) = bench else { return };
+    let now = time.elapsed_secs_f64() * 1000.0;
+    let t0 = *b.t0.get_or_insert(now);
+    let total = b.secs * 1000.0;
+    if let Some(dt) = b.drain_t {
+        // path done: the last measured frames' readbacks land within a couple of frames (the GPU is waited on)
+        if now - dt < 100.0 {
+            return;
+        }
+        let log = perf.0.lock().unwrap().log.take().unwrap_or_default();
+        finish_bench(&b, &cfg, &log, shared.0.lock().unwrap().res);
+        exit.write(AppExit::Success);
+        return;
+    }
+    let mut p = perf.0.lock().unwrap();
+    if !b.measuring {
+        // warm-up: at least WARM_MS and WARM_FRAMES timed GPU frames (shader compiles, first-use stalls)
+        if now - t0 >= WARM_MS && p.warm_samples >= WARM_FRAMES {
+            b.measuring = true;
+            b.t0 = Some(now);
+            p.log = Some(vec![]);
+        }
+        b.run_ms = -1.0;
+        b.basis = bench_pose(&cfg.camera, 0.0);
+        return;
+    }
+    b.cpu_ms.push(time.delta_secs_f64() * 1000.0);
+    let run = now - t0;
+    let measured = p.log.as_ref().map_or(0, |l| l.len());
+    drop(p);
+    if run >= total * (b.laps + 1) as f64 {
+        b.laps += 1;
+        if measured >= MIN_FRAMES {
+            b.measuring = false;
+            b.drain_t = Some(now);
+            return;
+        }
+    }
+    b.run_ms = run;
+    // the path, then back along it (and so on) while too few frames were measured
+    let k = run / total;
+    let u = if (k.floor() as u32) % 2 == 0 { k.fract() } else { 1.0 - k.fract() };
+    b.basis = bench_pose(&cfg.camera, u as f32);
+}
+
+fn finish_bench(b: &Bench, cfg: &ViewerConfig, log: &[Vec<(String, f64)>], res: UVec2) {
+    let mut labels: Vec<String> = vec![];
+    for f in log {
+        for (l, _) in f {
+            if !labels.contains(l) {
+                labels.push(l.clone());
+            }
+        }
+    }
+    println!("BENCH {} ({}) {}x{} {:.0} s path x{} ({} measured GPU frames, warm-up excluded)", cfg.scene_key, cfg.scene_name, res.x, res.y, b.secs, b.laps, log.len());
+    println!("BENCH   {:<18} {:>8} {:>8} {:>8} {:>8}", "pass (ms)", "avg", "p50", "p95", "max");
+    let mut passes = serde_json::Map::new();
+    for l in &labels {
+        let mut v: Vec<f64> = log.iter().filter_map(|f| f.iter().find(|(k, _)| k == l).map(|x| x.1)).collect();
+        let (avg, p50, p95, max) = stat(&mut v);
+        println!("BENCH   {l:<18} {avg:>8.3} {p50:>8.3} {p95:>8.3} {max:>8.3}");
+        passes.insert(l.clone(), serde_json::json!({ "avg": avg, "p50": p50, "p95": p95, "max": max }));
+    }
+    let mut cpu = b.cpu_ms.clone();
+    let (cavg, c50, c95, cmax) = stat(&mut cpu);
+    println!("BENCH   {:<18} {cavg:>8.3} {c50:>8.3} {c95:>8.3} {cmax:>8.3}", "frame (CPU)");
+    let tot = passes.get("total").cloned().unwrap_or_default();
+    println!("BENCH-SUMMARY {} gpu_avg {:.3} gpu_p95 {:.3} frame_avg {:.3}", cfg.scene_key, tot["avg"].as_f64().unwrap_or(0.0), tot["p95"].as_f64().unwrap_or(0.0), cavg);
+    let o = &cfg.opts;
+    let result = serde_json::json!({
+        "scene": cfg.scene_key, "sceneName": cfg.scene_name,
+        "date": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        "resolution": [res.x, res.y], "seconds": b.secs, "frames": log.len(),
+        "settings": { "interp": o.interp, "temporal": o.temporal, "near": o.near, "nearRays": o.near_rays, "lod": o.lod,
+                      "lodR": o.lod_r, "lodRR": o.lod_rr, "lodRate": o.lod_rate, "movers": o.movers, "scale": cfg.scale },
+        "cascades": cfg.cascades.iter().map(|c| serde_json::json!({ "s": c.s, "N": c.n, "dirs": c.r * c.r, "rays": c.n as u64 * (c.r * c.r) as u64 })).collect::<Vec<_>>(),
+        "probeBuildMs": cfg.build_ms,
+        "passes": passes,
+        "frame": { "avg": cavg, "p50": c50, "p95": c95, "max": cmax },
+    });
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("bench");
+    let _ = std::fs::create_dir_all(&dir);
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("history.jsonl")) {
+        let _ = writeln!(f, "{result}");
+    }
+}

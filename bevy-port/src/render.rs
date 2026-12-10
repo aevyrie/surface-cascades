@@ -1,0 +1,265 @@
+//! Render-world glue: creates the solver + view passes from `SolverInit`, writes the frame uniform,
+//! encodes all GI passes in the `RenderGraph` schedule (before Bevy's camera driver, so the UI that
+//! displays the output image sees this frame's result), and reads back GPU timings.
+
+use crate::gpu_util::FrameUniform;
+use crate::perf::{GpuTimer, SharedPerf};
+use crate::solver::{Solver, SolverInit};
+use crate::state::{FrameState, SharedFrame};
+use crate::viewer::ViewPasses;
+use bevy::core_pipeline::schedule::camera_driver;
+use bevy::prelude::*;
+use bevy::render::render_asset::RenderAssets;
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderGraph, RenderQueue};
+use bevy::render::texture::GpuImage;
+use bevy::render::{Render, RenderApp, RenderSystems};
+
+#[derive(Resource, Clone)]
+pub struct SharedPerfRes(pub SharedPerf);
+
+#[derive(Resource)]
+struct Gi {
+    solver: Solver,
+    view: ViewPasses,
+    timer: GpuTimer,
+    frame: FrameState,
+    have_image: bool,
+    /// offscreen capture: (path, readback buffer, size, padded row bytes, mapped flag)
+    capture: Option<(String, wgpu::Buffer, UVec2, u32, std::sync::Arc<std::sync::atomic::AtomicU8>)>,
+    capture_tex: Option<wgpu::Texture>,
+    captured: Vec<String>,
+}
+
+pub struct GiRenderPlugin {
+    pub frame: SharedFrame,
+    pub perf: SharedPerf,
+}
+
+impl Plugin for GiRenderPlugin {
+    fn build(&self, app: &mut App) {
+        let render_app = app.sub_app_mut(RenderApp);
+        render_app
+            .insert_resource(self.frame.clone())
+            .insert_resource(SharedPerfRes(self.perf.clone()))
+            .add_systems(Render, prepare_gi.in_set(RenderSystems::Prepare))
+            .add_systems(Render, readback_timings.in_set(RenderSystems::Cleanup))
+            .add_systems(RenderGraph, run_gi.before(camera_driver));
+    }
+}
+
+fn prepare_gi(
+    mut commands: Commands,
+    gi: Option<ResMut<Gi>>,
+    init: Option<Res<SolverInit>>,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    shared: Res<SharedFrame>,
+    perf: Res<SharedPerfRes>,
+    images: Res<RenderAssets<GpuImage>>,
+) {
+    let wdev = device.wgpu_device();
+    let Some(mut gi) = gi else {
+        let Some(init) = init else { return };
+        let t0 = std::time::Instant::now();
+        let solver = Solver::new(wdev, &queue, &init);
+        let view = ViewPasses::new(wdev, &queue, &init.prelude, &solver, init.raster.as_ref(), (init.ref_opts, init.time_dep, init.diag), init.vskip);
+        info!("GPU setup (buffers + pipeline compile): {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+        let timer = GpuTimer::new(wdev, &queue, &perf.0);
+        commands.insert_resource(Gi { solver, view, timer, frame: FrameState::default(), have_image: false, capture: None, capture_tex: None, captured: vec![] });
+        commands.remove_resource::<SolverInit>();
+        return;
+    };
+    let f = shared.0.lock().unwrap().clone();
+
+    // Output image (recreated by the main world on resize).
+    gi.have_image = false;
+    if let Some(h) = &f.image {
+        if let Some(img) = images.get(h) {
+            let gi = &mut *gi;
+            gi.view.set_target(wdev, &gi.solver, h.id(), &img.texture_view, f.res);
+            gi.have_image = true;
+            gi.capture_tex = Some((*img.texture).clone());
+        }
+    }
+    if gi.have_image {
+        let gi = &mut *gi;
+        gi.view.select_pipeline(wdev, &gi.solver, &f);
+        gi.view.prepare(&queue, &f, &perf.0);
+    }
+
+    if !f.freeze {
+        let lp = crate::solver::LodParams {
+            on: f.lod,
+            cam: f.eye.to_array(),
+            r: f.lod_r,
+            rr: f.lod_rr,
+            rate: f.lod_rate,
+            hit_c0: f.lod_hit_c0,
+        };
+        gi.solver.prepare(&queue, f.interp, f.bounce, f.light_on, &lp);
+        let st = crate::scenes::SceneTime { time_ms: f.time_ms, light_on: f.light_on };
+        gi.solver.movers.prepare(&queue, &st, f.movers, f.interp, f.bounce, f.temporal, f.mover_contact);
+    }
+    {
+        // proto sdf.update(state): clipmap scroll to the camera, mesh-mover poses
+        let st = crate::scenes::SceneTime { time_ms: f.time_ms, light_on: f.light_on };
+        gi.solver.fields.prepare(wdev, &queue, &st, f.eye, false);
+    }
+    let (dims, gmin, s0) = gi.solver.grid;
+    let l = &f.scene.lights;
+    let mut u = FrameUniform {
+        sun_dir: l.sun_dir.extend(0.0).to_array(),
+        sun_col: l.sun_col.extend(0.0).to_array(),
+        light_pos_r: [[0.0; 4]; 8],
+        light_col: [[0.0; 4]; 8],
+        params: f.scene.params.map(|v| v.to_array()),
+        eye: f.eye.extend(0.0).to_array(),
+        rt: f.rt.extend(0.0).to_array(),
+        up: f.up.extend(0.0).to_array(),
+        fw: f.fw.extend(0.0).to_array(),
+        grid_min: [gmin[0], gmin[1], gmin[2], s0],
+        grid: [dims[0], dims[1], dims[2], 0],
+        res: f.res.as_vec2().to_array(),
+        tan_h: f.tan_h,
+        expo: f.expo,
+        num_lights: l.spheres.len().min(8) as u32,
+        light_on: f.light_on as u32,
+        bounce: f.bounce as u32,
+        interp: f.interp,
+        direct: f.direct as u32,
+        time: f.time_ms as f32,
+        overlay_size: f.overlay_size,
+        debug: f.debug,
+        overlay_col: f.overlay_col.extend(1.0).to_array(),
+        temporal: f.temporal.clamp(0.0, 0.98),
+        view: [gi.solver.bias, gi.solver.t_max, f.refl as u32 as f32],
+        sdf_min: gi.solver.sdf_params.0,
+        sdf_ext: gi.solver.sdf_params.1,
+        lod: gi.solver.lod_u[0],
+        lod2: gi.solver.lod_u[1],
+    };
+    for (i, s) in l.spheres.iter().take(8).enumerate() {
+        u.light_pos_r[i] = s.pos.extend(s.r).to_array();
+        u.light_col[i] = s.col.extend(0.0).to_array();
+    }
+    queue.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&u));
+    gi.frame = f;
+}
+
+fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>) {
+    let Some(mut gi) = gi else { return };
+    let gi = &mut *gi;
+    let enc = ctx.command_encoder();
+    gi.timer.frame_begin();
+    gi.solver.fields.encode(enc, &mut gi.timer);
+    if !gi.frame.freeze {
+        gi.solver.encode(enc, &mut gi.timer, gi.frame.interp);
+    }
+    if gi.have_image {
+        gi.view.encode(enc, &mut gi.timer, &gi.solver, &gi.frame);
+        // offscreen capture (scripted runs whose window isn't composited)
+        if let (Some(path), Some(tex), None) = (gi.frame.capture.clone(), gi.capture_tex.as_ref(), gi.capture.as_ref()) {
+            if !gi.captured.contains(&path) {
+                let res = gi.frame.res;
+                let row = (res.x * 8).div_ceil(256) * 256;
+                let buf = ctx.render_device().wgpu_device().create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("capture"),
+                    size: row as u64 * res.y as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let enc = ctx.command_encoder();
+                enc.copy_texture_to_buffer(
+                    tex.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } },
+                    wgpu::Extent3d { width: res.x, height: res.y, depth_or_array_layers: 1 },
+                );
+                gi.captured.push(path.clone());
+                gi.capture = Some((path, buf, res, row, Default::default()));
+            }
+        }
+    }
+    let enc = ctx.command_encoder();
+    gi.timer.frame_end(enc, gi.frame.bench);
+}
+
+fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Res<RenderDevice>, shared: Res<SharedFrame>) {
+    let Some(mut gi) = gi else { return };
+    gi.timer.after_submit(&perf.0);
+    gi.view.reference.after_submit(&perf.0);
+    if let Some(done) = save_capture(&mut gi) {
+        let mut f = shared.0.lock().unwrap();
+        if f.capture.as_deref() == Some(done.as_str()) {
+            f.capture = None; // tells the main world the file is written
+        }
+    }
+    // benchmarks wait for the GPU every frame, so every frame is timed (and none queue up behind slow ones)
+    let wait = gi.frame.bench != 0;
+    let _ = device.wgpu_device().poll(if wait { wgpu::PollType::wait_indefinitely() } else { wgpu::PollType::Poll });
+}
+
+/// Map the capture buffer after submit; once mapped, write the PNG (linear Rgba16Float -> sRGB 8-bit).
+fn save_capture(gi: &mut Gi) -> Option<String> {
+    use std::sync::atomic::Ordering;
+    let Some((path, buf, res, row, st)) = &gi.capture else { return None };
+    match st.load(Ordering::Acquire) {
+        0 => {
+            st.store(1, Ordering::Release);
+            let s2 = st.clone();
+            buf.slice(..).map_async(wgpu::MapMode::Read, move |r| s2.store(if r.is_ok() { 2 } else { 3 }, Ordering::Release));
+        }
+        2 => {
+            if path.ends_with(".stats") {
+                // raw output means (vskip count: shadow steps, dynamic evals, id lookups, marches per pixel)
+                let mut sum = [0f64; 4];
+                {
+                    let data = buf.slice(..).get_mapped_range().expect("capture mapped");
+                    for y in 0..res.y {
+                        let line: &[half::f16] = bytemuck::cast_slice(&data[(y * row) as usize..(y * row + res.x * 8) as usize]);
+                        for (i, v) in line.iter().enumerate() {
+                            sum[i % 4] += v.to_f32() as f64;
+                        }
+                    }
+                }
+                buf.unmap();
+                let n = (res.x * res.y) as f64;
+                println!("COUNT per pixel ({}x{}): shadow steps {:.1}  dynamic evals {:.1}  id lookups {:.1}  shadow marches {:.2}",
+                    res.x, res.y, sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n);
+                let p = path.clone();
+                gi.capture = None;
+                return Some(p);
+            }
+            let mut img = image::RgbaImage::new(res.x, res.y);
+            {
+                let data = buf.slice(..).get_mapped_range().expect("capture mapped");
+                let enc = |c: f32| {
+                    let c = c.clamp(0.0, 1.0);
+                    let s = if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+                    (s * 255.0 + 0.5) as u8
+                };
+                for y in 0..res.y {
+                    let line: &[half::f16] = bytemuck::cast_slice(&data[(y * row) as usize..(y * row + res.x * 8) as usize]);
+                    for x in 0..res.x {
+                        let p = &line[(x * 4) as usize..(x * 4 + 4) as usize];
+                        img.put_pixel(x, y, image::Rgba([enc(p[0].to_f32()), enc(p[1].to_f32()), enc(p[2].to_f32()), 255]));
+                    }
+                }
+            }
+            buf.unmap();
+            match img.save(path) {
+                Ok(()) => println!("saved {path} (offscreen capture, no HUD)"),
+                Err(e) => println!("capture {path}: {e}"),
+            }
+            let p = path.clone();
+            gi.capture = None;
+            return Some(p);
+        }
+        3 => {
+            let p = path.clone();
+            gi.capture = None;
+            return Some(p);
+        }
+        _ => {}
+    }
+    None
+}

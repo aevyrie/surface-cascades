@@ -1,0 +1,195 @@
+//! Scenes: analytic SDF + materials + lights. Mirrors `proto/scenes/*.js`.
+//!
+//! A scene provides:
+//! - a CPU distance function to its STATIC geometry (`sdf`), used by the snapper and linker,
+//! - WGSL defining `scene_static`, `scene_dynamic`, `material`, `is_direct_light`, `sky`
+//!   (see `shaders/common.wgsl` for the `Material` struct and `frame` uniform they may read),
+//! - `bind`, which fills the per-frame scene uniforms (`frame.params[..]`, lights) from the frame state.
+
+pub mod bistro_exterior;
+pub mod bistro_interior;
+pub mod city;
+pub mod common;
+pub mod cornell;
+pub mod courtyard;
+pub mod foliage;
+pub mod furnace;
+pub mod gallery;
+pub mod house;
+pub mod sponza;
+pub mod test_room;
+pub mod tunnel;
+pub mod window_room;
+
+use bevy::math::{Mat3, Vec3, Vec4};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Bounds {
+    pub min: Vec3,
+    pub size: Vec3,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeConfig {
+    /// cascade-0 spacing (m)
+    pub s0: f32,
+    /// number of cascades
+    pub levels: usize,
+    /// optional cascade-0 interval length (default 1.92 * s0)
+    pub l0: Option<f32>,
+    /// probe offset from the surface along the normal (m)
+    pub offset: f32,
+    /// ray end of the top cascade (m); default: bounds diagonal (proto: probes.maxRay)
+    pub max_ray: Option<f32>,
+    /// camera-relative LOD: level-0 range R (m; default 6, proto probes.lodR)
+    pub lod_r: Option<f32>,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        Self { s0: 0.0625, levels: 5, l0: None, offset: 0.02, max_ray: None, lod_r: None }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CameraConfig {
+    pub target: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub dist: f32,
+    pub max_dist: Option<f32>,
+    /// optional eye position; when set, yaw/pitch/dist are derived from eye - target
+    pub eye: Option<Vec3>,
+    /// benchmark camera path keyframes (eye, target); empty = sweep around the initial view (proto camera.bench)
+    pub bench: &'static [([f32; 3], [f32; 3])],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SphereLight {
+    pub pos: Vec3,
+    pub r: f32,
+    pub col: Vec3,
+}
+
+/// Same meaning as `bindLights()` in proto/scenes/common.js.
+#[derive(Clone, Debug, Default)]
+pub struct Lights {
+    /// points toward the sun
+    pub sun_dir: Vec3,
+    /// irradiance on a surface facing the sun (0 = no sun)
+    pub sun_col: Vec3,
+    pub spheres: Vec<SphereLight>,
+}
+
+/// Inputs the scene can animate from (subset of the JS frame state).
+#[derive(Clone, Copy, Debug)]
+pub struct SceneTime {
+    /// milliseconds, like requestAnimationFrame time
+    pub time_ms: f64,
+    pub light_on: bool,
+}
+
+/// What `bind` produces: scene-defined params + lights.
+#[derive(Clone, Debug, Default)]
+pub struct SceneUniforms {
+    /// Free-form, scene-defined (read in the scene's WGSL as `frame.params[i]`).
+    pub params: [Vec4; 8],
+    pub lights: Lights,
+}
+
+/// Triangle-mesh scene source (glTF), baked into an SDF volume at startup (see sdf.rs).
+#[derive(Clone, Debug)]
+pub struct MeshSpec {
+    /// path to a .gltf/.glb, relative to the folder that contains bevy-port/ and proto/
+    pub path: &'static str,
+    /// optional uniform scale + offset applied after the glTF scene graph
+    pub scale: f32,
+    pub offset: Vec3,
+    /// voxels along the longest bounds axis for the baked field
+    pub sdf_res: u32,
+    /// points known to be in empty space (sign hints for the bake; the camera target is added)
+    pub outside: &'static [[f32; 3]],
+    /// multiplies the glTF emission (proto loadGltf opts.emissiveScale)
+    pub emissive_scale: f32,
+    /// clipmap SDF mode: finest clip voxel (m; proto scene.sdfClip.voxel)
+    pub clip_voxel: Option<f32>,
+}
+
+/// A moving object's pose for one frame (proto mover.pose(state)).
+#[derive(Clone, Copy, Debug)]
+pub struct Pose {
+    pub pos: Vec3,
+    /// world-from-local rotation
+    pub rot: Mat3,
+    pub on: bool,
+}
+
+impl Pose {
+    pub fn at(pos: Vec3, on: bool) -> Self {
+        Self { pos, rot: Mat3::IDENTITY, on }
+    }
+}
+
+/// A moving object (proto scene.movers entry). Movers with `sdf` + `bounds` (local frame) get object-space
+/// cascade-0 probes (movers.rs). The scene's `bind` must drive its WGSL from the same `pose`.
+#[derive(Clone)]
+pub struct MoverDef {
+    pub name: &'static str,
+    /// material id of its surface in `scene_dynamic`
+    pub mat: f32,
+    /// local-frame bounds and distance function (None = no probes, e.g. a direct-light emitter)
+    pub bounds: Option<Bounds>,
+    pub sdf: Option<fn(Vec3) -> f32>,
+    pub pose: fn(&SceneTime) -> Pose,
+    /// probe spacing (default: the scene's s0) and surface offset (default .02)
+    pub s0: Option<f32>,
+    pub offset: Option<f32>,
+    /// mesh mover (mesh scenes): local-frame triangles; sdf.rs bakes a field for it (fills the probe sdf/bounds)
+    /// and the scene WGSL adds `sdf_mesh_movers(p)` to scene_dynamic
+    pub mesh: Option<fn() -> crate::fields::MeshSrc>,
+}
+
+pub struct Scene {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub bounds: Bounds,
+    pub probes: ProbeConfig,
+    pub camera: CameraConfig,
+    /// CPU distance to static geometry (analytic scenes; unused when `mesh` is set).
+    pub sdf: fn(Vec3) -> f32,
+    /// Mesh scene: static geometry comes from this glTF instead of `sdf`/`scene_static`.
+    pub mesh: Option<MeshSpec>,
+    /// Scene WGSL (see module docs).
+    pub wgsl: &'static str,
+    pub bind: fn(&SceneTime) -> SceneUniforms,
+    /// optional bake region for the baked field (proto scene.sdfBounds; default `bounds`): walls with openings that
+    /// extend past the bounds would otherwise be sealed (outside the volume solid stays solid)
+    pub sdf_bounds: Option<Bounds>,
+    /// baked-field voxel size (m; proto scene.sdfVoxel, takes precedence over the resolution)
+    pub sdf_voxel: Option<f32>,
+    pub movers: Vec<MoverDef>,
+}
+
+pub fn registry() -> Vec<Scene> {
+    vec![
+        test_room::scene(),
+        sponza::scene(),
+        cornell::scene(),
+        furnace::scene(),
+        window_room::scene(),
+        courtyard::scene(),
+        city::scene(),
+        tunnel::scene(),
+        house::scene(),
+        gallery::scene(),
+        foliage::scene(),
+        bistro_exterior::scene(),
+        bistro_interior::scene(),
+    ]
+}
+
+pub fn find(key: &str) -> Option<Scene> {
+    registry().into_iter().find(|s| s.key == key)
+}
+
+pub const DEFAULT_SCENE: &str = "test-room";

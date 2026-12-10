@@ -1,0 +1,53 @@
+// Shared by every pass: per-frame uniform + the cascade-0 lookup data (group 0).
+// Assembled as: common + scene_lib + scene.wgsl + sdf + lookup + <pass>. WGSL allows any declaration order.
+const PI: f32 = 3.14159265;
+const MAX_LIGHTS: u32 = 8u;
+
+struct Frame {
+  sun_dir: vec4f,                       // xyz toward the sun
+  sun_col: vec4f,                       // irradiance on a surface facing the sun (0 = no sun)
+  light_pos_r: array<vec4f, 8>,         // sphere lights: center, radius
+  light_col: array<vec4f, 8>,           // emitted radiance
+  params: array<vec4f, 8>,              // scene-defined
+  eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f,
+  grid_min: vec4f,                      // cascade-0 grid origin, w = s0
+  grid: vec4i,                          // cascade-0 grid dims
+  res: vec2f, tan_h: f32, expo: f32,
+  num_lights: u32, light_on: u32, bounce: u32, interp: u32,   // interp: 0 plain, 1 vis, 2 fix, 3 fix8
+  direct: u32, time: f32, overlay_size: f32, debug: u32,
+  overlay_col: vec4f,
+  temporal: f32,                        // blend toward previous frame (0 = off)
+  bias: f32, t_max: f32, refl: f32,     // viewer: primary-hit offset into the GI field, primary ray length, reflection rays on/off
+  sdf_min: vec4f,                       // baked SDF volume origin (xyz), voxel size (w)
+  sdf_ext: vec4f,                       // baked SDF volume extent (xyz)
+  lod: vec4f,                           // camera-relative LOD: camera xyz, level-0 range R
+  lod2: vec4f,                          // x = LOD on, y = blend band, z = bounce at hits reads cascade 0 (lodHit c0)
+}
+
+struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }
+
+@group(0) @binding(0) var<uniform> frame: Frame;
+// All levels concatenated (see solver.rs): cell -> global probe index, probe pos/nrm, probe data (5 per probe).
+@group(0) @binding(1) var<storage, read> g_index: array<i32>;
+@group(0) @binding(2) var<storage, read> g_pos: array<vec4f>;
+@group(0) @binding(3) var<storage, read> g_nrm: array<vec4f>;
+@group(0) @binding(4) var<storage, read> g_irr: array<vec4f>;   // probe data (previous frame inside the solver; dummy in the irradiance pass)
+// Baked static SDF (mesh scenes; 1x1x1 dummies otherwise), see sdf_baked.wgsl.
+struct MeshMat { alb_rough: vec4f, em_metal: vec4f }
+@group(0) @binding(5) var sdf_vol: texture_3d<f32>;               // signed distance (R16Float, linear filtered)
+@group(0) @binding(6) var sdf_mat: texture_3d<u32>;               // material index per voxel
+@group(0) @binding(7) var sdf_samp: sampler;
+@group(0) @binding(8) var<storage, read> mesh_mats: array<MeshMat>;
+const MAXLV: i32 = 8;
+struct Levels {
+  a: array<vec4i, 8>,   // (r, radiance base texel, global probe base, probe count)
+  b: array<vec4i, 8>,   // (nx, ny, nz, index offset)
+  c: array<vec4f, 8>,   // (spacing, start, end, -)
+  num: vec4i,           // x = levels, y = total probes
+  bmin: vec4f, bmax: vec4f,
+}
+@group(0) @binding(9) var<uniform> lvl: Levels;
+@group(0) @binding(10) var<storage, read> g_rad: array<vec4f>;  // merged radiance, all levels (dummy in the cascade passes)
+
+// Flattened invocation index for 1D dispatches that may be split over y.
+fn flat_id(gid: vec3u, nwg: vec3u) -> u32 { return gid.x + gid.y * nwg.x * 64u; }

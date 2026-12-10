@@ -1,0 +1,307 @@
+//! Minimal glTF 2.0 loader -> flat world-space triangle soup + per-material averages
+//! (port of proto/mesh/gltf.js; same material rules).
+//!
+//! Per glTF material:
+//!   albedo   = baseColorFactor.rgb × average colour of baseColorTexture (sRGB-decoded, alpha-weighted)
+//!   emission = emissiveFactor × average emissiveTexture × KHR_materials_emissive_strength (× emissive_scale)
+//!   rough    = roughnessFactor × average G of metallicRoughnessTexture; metal = metallicFactor × average B
+//! Triangles of BLEND materials with alpha < 0.5 or transmission > 0.5 (glass, water) are dropped.
+
+use bevy::math::{Mat4, Vec3};
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub struct MeshMaterial {
+    pub name: String,
+    pub albedo: Vec3,
+    pub emission: Vec3,
+    pub rough: f32,
+    pub metal: f32,
+    /// raster data (viewer G-buffer): linear baseColorFactor, base-colour image index, TEXCOORD set,
+    /// alpha cutoff (MASK: alphaCutoff, BLEND: 0.5, OPAQUE: -1)
+    pub base_color: [f32; 4],
+    pub base_tex: Option<usize>,
+    pub tex_coord: u32,
+    pub alpha_cut: f32,
+}
+
+/// One glTF node with a mesh (proto mesh.parts): triangles [tri0, tri0 + n_tri) of the flattened arrays, world matrix.
+/// Nodes that share a glTF mesh share `mesh` (per-mesh SDF fields are shared between them).
+#[derive(Clone, Debug)]
+pub struct MeshPart {
+    pub name: String,
+    pub mesh: usize,
+    pub tri0: usize,
+    pub n_tri: usize,
+    pub matrix: Mat4,
+}
+
+pub struct TriMesh {
+    pub positions: Vec<Vec3>,
+    pub indices: Vec<[u32; 3]>,
+    pub tri_mat: Vec<u16>,
+    pub materials: Vec<MeshMaterial>,
+    /// raster data: world normals per vertex (zero = absent), base-colour UVs per vertex
+    pub normals: Vec<Vec3>,
+    pub uvs: Vec<[f32; 2]>,
+    /// encoded bytes of every image used as a base-colour texture (index = glTF image index)
+    pub images: HashMap<usize, Vec<u8>>,
+    /// per glTF node with triangles (empty for procedural meshes)
+    pub parts: Vec<MeshPart>,
+}
+
+impl TriMesh {
+    pub fn aabb(&self) -> (Vec3, Vec3) {
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for p in &self.positions {
+            lo = lo.min(*p);
+            hi = hi.max(*p);
+        }
+        (lo, hi)
+    }
+}
+
+fn srgb(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Average colour of an image (alpha-weighted, alpha < 0.5 skipped), optionally sRGB-decoded.
+fn average_image(bytes: &[u8], srgb_decode: bool) -> Option<[f32; 3]> {
+    let img = image::load_from_memory(bytes).ok()?.thumbnail(32, 32).to_rgba8();
+    let (mut r, mut g, mut b, mut w) = (0.0, 0.0, 0.0, 0.0);
+    for px in img.pixels() {
+        if px[3] < 128 {
+            continue;
+        }
+        let f = |x: u8| if srgb_decode { srgb(x as f32 / 255.0) } else { x as f32 / 255.0 };
+        r += f(px[0]);
+        g += f(px[1]);
+        b += f(px[2]);
+        w += 1.0;
+    }
+    Some(if w > 0.0 { [r / w, g / w, b / w] } else { [0.0; 3] })
+}
+
+/// `emissive_scale` multiplies every material's emission (proto opts.emissiveScale).
+pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<TriMesh, String> {
+    let t0 = std::time::Instant::now();
+    let gltf = gltf::Gltf::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let base = path.parent().unwrap_or(Path::new("."));
+    let buffers = gltf::import_buffers(&gltf.document, Some(base), gltf.blob.clone()).map_err(|e| e.to_string())?;
+    let doc = &gltf.document;
+
+    // Average every texture that a material uses (decoded once, in parallel).
+    let mut wanted: HashMap<(usize, bool), ()> = HashMap::new();
+    for m in doc.materials() {
+        let pbr = m.pbr_metallic_roughness();
+        if let Some(t) = pbr.base_color_texture() {
+            wanted.insert((t.texture().source().index(), true), ());
+        }
+        if let Some(t) = pbr.metallic_roughness_texture() {
+            wanted.insert((t.texture().source().index(), false), ());
+        }
+        if let Some(t) = m.emissive_texture() {
+            wanted.insert((t.texture().source().index(), true), ());
+        }
+    }
+    let images: Vec<_> = doc.images().collect();
+    let read_image = |i: usize| -> Option<Vec<u8>> {
+        Some(match images[i].source() {
+            gltf::image::Source::View { view, .. } => {
+                let b = &buffers[view.buffer().index()];
+                b[view.offset()..view.offset() + view.length()].to_vec()
+            }
+            gltf::image::Source::Uri { uri, .. } => {
+                let p: PathBuf = base.join(percent_decode(uri));
+                std::fs::read(&p).map_err(|e| eprintln!("glTF: can't read {}: {e}", p.display())).ok()?
+            }
+        })
+    };
+    let avgs: HashMap<(usize, bool), [f32; 3]> = wanted
+        .into_keys()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .filter_map(|(i, s)| average_image(&read_image(i)?, s).map(|a| ((i, s), a)))
+        .collect();
+    let base_imgs: Vec<usize> = {
+        let mut v: Vec<usize> = doc
+            .materials()
+            .filter_map(|m| m.pbr_metallic_roughness().base_color_texture().map(|t| t.texture().source().index()))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let image_bytes: HashMap<usize, Vec<u8>> = base_imgs.into_par_iter().filter_map(|i| Some((i, read_image(i)?))).collect();
+
+    // proto/mesh/gltf.js uses metallicFactor ?? 0 (the glTF default is 1): find which materials set it explicitly
+    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    let json_bytes: Vec<u8> = if raw.starts_with(b"glTF") {
+        gltf::binary::Glb::from_slice(&raw).map_err(|e| e.to_string())?.json.into_owned()
+    } else {
+        raw
+    };
+    let json: serde_json::Value = serde_json::from_slice(&json_bytes).map_err(|e| e.to_string())?;
+    let has_metal: Vec<bool> = (0..doc.materials().len())
+        .map(|i| json["materials"][i]["pbrMetallicRoughness"].get("metallicFactor").is_some())
+        .collect();
+    let mut skip = Vec::new();
+    let mut materials: Vec<MeshMaterial> = doc
+        .materials()
+        .map(|m| {
+            let pbr = m.pbr_metallic_roughness();
+            let f = pbr.base_color_factor();
+            let transmission = m.transmission().map_or(0.0, |t| t.transmission_factor());
+            skip.push((m.alpha_mode() == gltf::material::AlphaMode::Blend && f[3] < 0.5) || transmission > 0.5);
+            let mut albedo = Vec3::new(f[0], f[1], f[2]);
+            let mut rough = pbr.roughness_factor();
+            let mut metal = if m.index().is_some_and(|i| has_metal[i]) { pbr.metallic_factor() } else { 0.0 };
+            let mut emission = Vec3::from_array(m.emissive_factor()) * m.emissive_strength().unwrap_or(1.0) * emissive_scale;
+            let tex = |t: Option<usize>, s: bool| t.and_then(|i| avgs.get(&(i, s))).map(|a| Vec3::from_array(*a));
+            if let Some(a) = tex(pbr.base_color_texture().map(|t| t.texture().source().index()), true) {
+                albedo *= a;
+            }
+            if let Some(a) = tex(pbr.metallic_roughness_texture().map(|t| t.texture().source().index()), false) {
+                rough *= a.y;
+                metal *= a.z;
+            }
+            if emission.max_element() > 0.0 {
+                if let Some(a) = tex(m.emissive_texture().map(|t| t.texture().source().index()), true) {
+                    emission *= a;
+                }
+            }
+            let bct = pbr.base_color_texture();
+            let alpha_cut = match m.alpha_mode() {
+                gltf::material::AlphaMode::Mask => m.alpha_cutoff().unwrap_or(0.5),
+                gltf::material::AlphaMode::Blend => 0.5,
+                gltf::material::AlphaMode::Opaque => -1.0,
+            };
+            MeshMaterial {
+                name: m.name().unwrap_or("mat").to_string(),
+                albedo,
+                emission,
+                rough: rough.clamp(0.02, 1.0),
+                metal,
+                base_color: f,
+                base_tex: bct.as_ref().map(|t| t.texture().source().index()),
+                tex_coord: bct.as_ref().map_or(0, |t| t.tex_coord()),
+                alpha_cut,
+            }
+        })
+        .collect();
+    let def_mat = materials.len() as u16;
+    materials.push(MeshMaterial {
+        name: "default".into(),
+        albedo: Vec3::splat(0.8),
+        emission: Vec3::ZERO,
+        rough: 1.0,
+        metal: 0.0,
+        base_color: [0.8, 0.8, 0.8, 1.0],
+        base_tex: None,
+        tex_coord: 0,
+        alpha_cut: -1.0,
+    });
+
+    let mut out = TriMesh {
+        positions: vec![],
+        indices: vec![],
+        tri_mat: vec![],
+        materials,
+        normals: vec![],
+        uvs: vec![],
+        images: image_bytes,
+        parts: vec![],
+    };
+    let mut skipped = 0usize;
+    fn visit(
+        node: gltf::Node,
+        parent: Mat4,
+        buffers: &[gltf::buffer::Data],
+        skip: &[bool],
+        def_mat: u16,
+        out: &mut TriMesh,
+        skipped: &mut usize,
+    ) {
+        let m = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+        if let Some(mesh) = node.mesh() {
+            let name = node.name().or(mesh.name()).map_or_else(|| format!("mesh{}", mesh.index()), str::to_string);
+            out.parts.push(MeshPart { name, mesh: mesh.index(), tri0: out.indices.len(), n_tri: 0, matrix: m });
+            let flip = m.determinant() < 0.0;
+            for prim in mesh.primitives() {
+                if prim.mode() != gltf::mesh::Mode::Triangles {
+                    continue;
+                }
+                let mi = prim.material().index();
+                let reader = prim.reader(|b| Some(&buffers[b.index()]));
+                let Some(pos) = reader.read_positions() else { continue };
+                let base = out.positions.len() as u32;
+                let nv = pos.len() as u32;
+                let idx: Vec<u32> = match reader.read_indices() {
+                    Some(i) => i.into_u32().collect(),
+                    None => (0..nv).collect(),
+                };
+                if mi.is_some_and(|i| skip[i]) {
+                    *skipped += idx.len() / 3;
+                    continue;
+                }
+                out.positions.extend(pos.map(|p| m.transform_point3(Vec3::from_array(p))));
+                let nm = m.inverse().transpose();
+                match reader.read_normals() {
+                    Some(ns) => out.normals.extend(ns.map(|n| nm.transform_vector3(Vec3::from_array(n)).normalize_or_zero())),
+                    None => out.normals.extend((0..nv).map(|_| Vec3::ZERO)),
+                }
+                let set = mi.map_or(0, |i| out.materials[i].tex_coord);
+                match reader.read_tex_coords(set) {
+                    Some(uv) => out.uvs.extend(uv.into_f32()),
+                    None => out.uvs.extend((0..nv).map(|_| [0.0, 0.0])),
+                }
+                let mat = mi.map_or(def_mat, |i| i as u16);
+                for t in idx.chunks_exact(3) {
+                    let (a, b, c) = (base + t[0], base + t[1], base + t[2]);
+                    out.indices.push(if flip { [a, c, b] } else { [a, b, c] });
+                    out.tri_mat.push(mat);
+                }
+                out.parts.last_mut().unwrap().n_tri += idx.len() / 3;
+            }
+        }
+        for c in node.children() {
+            visit(c, m, buffers, skip, def_mat, out, skipped);
+        }
+    }
+    let scene = doc.default_scene().or_else(|| doc.scenes().next()).ok_or("glTF: no scene")?;
+    for n in scene.nodes() {
+        visit(n, transform, &buffers, &skip, def_mat, &mut out, &mut skipped);
+    }
+    out.parts.retain(|p| p.n_tri > 0);
+    println!(
+        "glTF {}: {} tris, {} verts, {} materials, {} transparent tris skipped, {:.0} ms",
+        path.display(),
+        out.indices.len(),
+        out.positions.len(),
+        out.materials.len(),
+        skipped,
+        t0.elapsed().as_secs_f64() * 1e3
+    );
+    Ok(out)
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() + 0 && i + 2 <= b.len() - 1 {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}

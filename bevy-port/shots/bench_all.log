@@ -1,0 +1,216 @@
+== bench test-room (3 s)
+BENCH test-room (Test room) 1280x800 3 s path x1 (74 measured GPU frames, warm-up excluded)
+BENCH   pass (ms)               avg      p50      p95      max
+BENCH   cascade 4             1.480    0.695   11.224   12.143
+BENCH   cascade 3             1.657    1.249    2.418   12.629
+BENCH   cascade 2             2.127    1.686    2.942   13.594
+BENCH   cascade 1             3.132    1.984   12.941   14.758
+BENCH   cascade 0             3.842    2.472   15.295   16.260
+BENCH   irradiance            0.151    0.158    0.180    0.238
+BENCH   near field            2.039    1.458    2.763   14.498
+BENCH   near irradiance       0.214    0.072    0.085   10.590
+BENCH   view                 23.682   13.731   67.016   84.484
+BENCH   total                38.323   22.966  115.149  147.761
+BENCH   frame (CPU)          40.585   24.772  117.787  150.406
+BENCH-SUMMARY test-room gpu_avg 38.323 gpu_p95 115.149 frame_avg 40.585
+== bench sponza (3 s)
+BENCH sponza (Sponza (glTF, 262k tris)) 1280x800 3 s path x3 (67 measured GPU frames, warm-up excluded)
+BENCH   pass (ms)               avg      p50      p95      max
+BENCH   cascade 3             1.201    1.197    1.973    2.880
+BENCH   cascade 2             1.557    1.557    1.968    3.194
+BENCH   cascade 1             2.987    2.871    4.331    6.182
+BENCH   cascade 0             1.786    1.635    2.937    4.131
+BENCH   irradiance            0.019    0.018    0.030    0.035
+BENCH   near field            1.889    1.769    2.846    4.123
+BENCH   near irradiance       0.030    0.029    0.050    0.054
+BENCH   movers                1.440    1.378    1.958    2.500
+BENCH   gbuffer               1.745    1.748    2.309    3.137
+BENCH   view                127.696  117.247  236.982  345.142
+BENCH   total               140.348  128.343  250.015  368.839
+BENCH   frame (CPU)         136.893  129.345  250.000  250.000
+BENCH-SUMMARY sponza gpu_avg 140.348 gpu_p95 250.015 frame_avg 136.893
+== bench cornell (3 s)
+BENCH cornell (Cornell box) 1280x800 3 s path x1 (175 measured GPU frames, warm-up excluded)
+BENCH   pass (ms)               avg      p50      p95      max
+BENCH   cascade 3             0.326    0.336    0.458    0.504
+BENCH   cascade 2             0.493    0.455    0.767    0.798
+BENCH   cascade 1             0.547    0.486    0.894    0.913
+BENCH   cascade 0             0.713    0.651    1.146    1.167
+BENCH   irradiance            0.060    0.056    0.080    0.085
+BENCH   near field            0.397    0.411    0.622    0.708
+BENCH   near irradiance       0.033    0.034    0.052    0.060
+BENCH   movers                0.269    0.247    0.448    0.503
+BENCH   view                  7.282    6.448   12.266   15.269
+BENCH   total                10.227    9.322   15.757   19.078
+BENCH   cascade 4             0.212    0.217    0.267    0.275
+BENCH   frame (CPU)          17.197   17.622   20.900   25.303
+BENCH-SUMMARY cornell gpu_avg 10.227 gpu_p95 15.757 frame_avg 17.197
+== bench furnace (3 s)
+BENCH furnace (White furnace) 1280x800 3 s path x1 (126 measured GPU frames, warm-up excluded)
+BENCH   pass (ms)               avg      p50      p95      max
+BENCH   cascade 4             0.600    0.404    0.497    9.233
+BENCH   cascade 3             0.603    0.429    0.598    9.588
+BENCH   cascade 2             0.976    0.696    1.282    9.459
+BENCH   cascade 1             0.943    0.771    1.414    1.442
+BENCH   cascade 0             1.817    1.444    2.674    7.374
+BENCH   irradiance            0.234    0.202    0.358    0.375
+BENCH   near field            0.856    0.575    1.018   10.052
+BENCH   near irradiance       0.061    0.062    0.073    0.172
+BENCH   view                 13.554    9.003   35.571   46.264
+BENCH   total                19.642   13.815   44.601   63.113
+BENCH   frame (CPU)          23.873   18.015   49.517   67.738
+BENCH-SUMMARY furnace gpu_avg 19.642 gpu_p95 44.601 frame_avg 23.873
+== bench window-room (3 s)
+BENCH window-room (Window room (sun + sky only)) 1280x800 3 s path x1 (86 measured GPU frames, warm-up excluded)
+BENCH   pass (ms)               avg      p50      p95      max
+BENCH   cascade 4             0.937    0.911    1.292    1.515
+BENCH   cascade 3             1.475    1.080    6.117    8.963
+BENCH   cascade 2             2.026    1.859    2.722    9.173
+BENCH   cascade 1             2.194    1.908    5.493    8.190
+BENCH   cascade 0             5.814    4.741   13.679   14.634
+BENCH   irradiance            0.791    0.504    0.837    8.164
+BENCH   near field            1.781    1.503    2.393    7.640
+BENCH   near irradiance       0.115    0.118    0.138    0.175
+BENCH   movers                0.419    0.409    0.579    0.604
+BENCH   view                 15.995   13.388   32.718   33.841
+BENCH   total                31.547   26.794   60.543   65.346
+BENCH   frame (CPU)          35.163   30.530   66.277   71.441
+BENCH-SUMMARY window-room gpu_avg 31.547 gpu_p95 60.543 frame_avg 35.163
+== bench courtyard (3 s)
+BENCH courtyard (Courtyard (mixed indoor/outdoor)) 1280x800 3 s path x2 (94 measured GPU frames, warm-up excluded)
+BENCH   pass (ms)               avg      p50      p95      max
+BENCH   cascade 4             4.251    4.267    4.959    5.729
+BENCH   cascade 3             6.659    6.666    8.002    9.569
+BENCH   cascade 2            11.403   11.314   13.497   15.862
+BENCH   cascade 1             4.994    4.518    9.630   12.312
+BENCH   near field            5.392    5.250    8.785    9.883
+BENCH   near irradiance       0.196    0.210    0.311    0.353
+BENCH   movers                1.233    1.230    1.495    1.713
+BENCH   view                 25.643   25.011   36.397   42.543
+BENCH   total                60.561   58.070   82.166   97.228
+BENCH   cascade 0             1.253    0.738    3.109    4.783
+BENCH   irradiance            0.029    0.025    0.053    0.060
+BENCH   frame (CPU)          63.945   60.846   83.657  104.901
+BENCH-SUMMARY courtyard gpu_avg 60.561 gpu_p95 82.166 frame_avg 63.945
+== bench city (3 s)
+BENCH city (City (perf)) 1280x800 3 s path x6 (73 measured GPU frames, warm-up excluded)
+BENCH   pass (ms)               avg      p50      p95      max
+BENCH   cascade 4            16.490   16.270   18.128   19.106
+BENCH   cascade 3            41.451   40.870   49.420   51.338
+BENCH   cascade 2            42.523   42.524   52.227   55.075
+BENCH   cascade 1            15.590   15.537   22.282   24.582
+BENCH   cascade 0             3.418    2.706    8.319    9.178
+BENCH   irradiance            0.024    0.023    0.044    0.051
+BENCH   near field           15.203   15.088   19.446   21.616
+BENCH   near irradiance       0.065    0.061    0.080    0.151
+BENCH   view                197.102  213.846  285.039  321.900
+BENCH   total               331.394  352.981  413.788  451.879
+BENCH   frame (CPU)         248.090  250.000  250.000  250.000
+BENCH-SUMMARY city gpu_avg 331.394 gpu_p95 413.788 frame_avg 248.090
+== bench tunnel (3 s)
+BENCH tunnel (Tunnel (entrance light + neon chamber)) 1280x800 3 s path x1 (78 measured GPU frames, warm-up excluded)
+BENCH   pass (ms)               avg      p50      p95      max
+BENCH   cascade 4             1.433    1.404    2.013    2.277
+BENCH   cascade 3             2.505    2.544    3.435    3.636
+BENCH   cascade 2             3.309    3.382    4.383    4.531
+BENCH   cascade 1             3.667    3.745    5.213    5.863
+BENCH   cascade 0             2.373    2.351    3.684    4.067
+BENCH   irradiance            0.063    0.064    0.082    0.086
+BENCH   near field            3.064    3.158    4.524    4.677
+BENCH   near irradiance       0.084    0.088    0.111    0.115
+BENCH   view                 20.048   19.687   31.593   39.292
+BENCH   total                36.546   36.364   49.471   60.429
+BENCH   frame (CPU)          38.955   38.758   51.758   63.218
+BENCH-SUMMARY tunnel gpu_avg 36.546 gpu_p95 49.471 frame_avg 38.955
+== bench house (3 s)
+BENCH house (House (two-story)) 1280x800 3 s path x2 (111 measured GPU frames, warm-up excluded)
+BENCH   pass (ms)               avg      p50      p95      max
+BENCH   cascade 4             1.315    1.347    1.602    1.908
+BENCH   cascade 3             2.855    2.812    3.451    3.801
+BENCH   cascade 2             4.092    4.055    4.843    5.157
+BENCH   cascade 1             5.942    5.919    6.471    7.424
+BENCH   cascade 0             7.004    7.082    9.053    9.803
+BENCH   irradiance            0.320    0.310    0.502    0.524
+BENCH   near field            3.529    3.524    3.915    4.626
+BENCH   near irradiance       0.104    0.104    0.114    0.122
+BENCH   movers                0.563    0.533    0.783    0.826
+BENCH   view                 26.283   22.217   44.907   95.587
+BENCH   total                52.006   47.762   72.056  125.348
+BENCH   frame (CPU)          54.528   50.207   74.611  128.374
+BENCH-SUMMARY house gpu_avg 52.006 gpu_p95 72.056 frame_avg 54.528
+== bench gallery (3 s)
+BENCH gallery (Gallery (glossy/metal)) 1280x800 3 s path x1 (72 measured GPU frames, warm-up excluded)
+BENCH   pass (ms)               avg      p50      p95      max
+BENCH   cascade 4             1.057    1.049    1.351    1.424
+BENCH   cascade 3             1.636    1.588    2.040    2.286
+BENCH   cascade 2             1.943    1.940    2.366    2.499
+BENCH   cascade 1             2.851    2.791    3.674    3.751
+BENCH   cascade 0             3.903    3.696    5.056    5.689
+BENCH   irradiance            0.128    0.120    0.167    0.212
+BENCH   near field            2.173    2.130    2.775    2.873
+BENCH   near irradiance       0.074    0.077    0.085    0.091
+BENCH   view                 25.896   27.879   29.626   30.222
+BENCH   total                39.661   42.571   45.001   45.765
+BENCH   frame (CPU)          41.953   44.797   47.551   49.120
+BENCH-SUMMARY gallery gpu_avg 39.661 gpu_p95 45.001 frame_avg 41.953
+== bench foliage (3 s)
+BENCH foliage (Foliage garden) 1280x800 3 s path x1 (65 measured GPU frames, warm-up excluded)
+BENCH   pass (ms)               avg      p50      p95      max
+BENCH   cascade 4             0.933    0.934    1.147    1.222
+BENCH   cascade 3             1.282    1.311    1.455    1.499
+BENCH   cascade 2             1.868    1.895    2.152    2.251
+BENCH   cascade 1             2.505    2.648    3.145    3.562
+BENCH   cascade 0             0.560    0.538    1.185    1.226
+BENCH   irradiance            0.028    0.022    0.054    0.060
+BENCH   near field            1.897    1.951    2.224    2.304
+BENCH   near irradiance       0.055    0.058    0.063    0.065
+BENCH   view                 35.620   34.822   45.538   46.133
+BENCH   total                44.749   44.184   56.176   56.904
+BENCH   frame (CPU)          46.687   46.549   58.343   58.967
+BENCH-SUMMARY foliage gpu_avg 44.749 gpu_p95 56.176 frame_avg 46.687
+== bench bistro-exterior (3 s)
+BENCH bistro-exterior (Bistro exterior (glTF, 2.8M tris)) 1280x800 3 s path x3 (75 measured GPU frames, warm-up excluded)
+BENCH   pass (ms)               avg      p50      p95      max
+BENCH   cascade 4             3.225    3.217    3.691    4.089
+BENCH   cascade 3             4.073    4.046    4.660    4.877
+BENCH   cascade 2             3.131    3.093    3.548    3.932
+BENCH   cascade 1             2.021    1.993    2.426    2.595
+BENCH   cascade 0             1.038    0.990    1.436    1.609
+BENCH   irradiance            0.013    0.012    0.020    0.022
+BENCH   near field            2.104    2.106    2.427    2.784
+BENCH   near irradiance       0.034    0.032    0.047    0.064
+BENCH   gbuffer              13.005   13.086   14.227   15.310
+BENCH   view                101.630  104.365  128.946  132.542
+BENCH   total               130.274  133.634  159.191  162.637
+BENCH   frame (CPU)         119.060  122.685  146.516  150.508
+BENCH-SUMMARY bistro-exterior gpu_avg 130.274 gpu_p95 159.191 frame_avg 119.060
+== bench bistro-interior (3 s)
+BENCH bistro-interior (Bistro interior (glTF, 1.2M tris)) 1280x800 3 s path x1 (70 measured GPU frames, warm-up excluded)
+BENCH   pass (ms)               avg      p50      p95      max
+BENCH   cascade 4             1.155    1.160    1.369    1.485
+BENCH   cascade 3             1.740    1.619    2.387    2.483
+BENCH   cascade 2             3.041    2.929    4.282    4.567
+BENCH   cascade 1             4.921    4.783    7.197    7.217
+BENCH   cascade 0             1.855    1.764    2.793    3.156
+BENCH   irradiance            0.161    0.108    0.363    0.525
+BENCH   near field            3.715    3.479    5.408    5.931
+BENCH   near irradiance       0.126    0.121    0.227    0.279
+BENCH   gbuffer              14.334   13.260   20.030   20.569
+BENCH   view                 23.743   23.009   33.674   34.475
+BENCH   total                54.792   50.850   76.643   78.106
+BENCH   frame (CPU)          43.074   40.791   59.417   60.929
+BENCH-SUMMARY bistro-interior gpu_avg 54.792 gpu_p95 76.643 frame_avg 43.074
+== all-scenes benchmark
+BENCH-SUMMARY test-room gpu_avg 38.323 gpu_p95 115.149 frame_avg 40.585
+BENCH-SUMMARY sponza gpu_avg 140.348 gpu_p95 250.015 frame_avg 136.893
+BENCH-SUMMARY cornell gpu_avg 10.227 gpu_p95 15.757 frame_avg 17.197
+BENCH-SUMMARY furnace gpu_avg 19.642 gpu_p95 44.601 frame_avg 23.873
+BENCH-SUMMARY window-room gpu_avg 31.547 gpu_p95 60.543 frame_avg 35.163
+BENCH-SUMMARY courtyard gpu_avg 60.561 gpu_p95 82.166 frame_avg 63.945
+BENCH-SUMMARY city gpu_avg 331.394 gpu_p95 413.788 frame_avg 248.090
+BENCH-SUMMARY tunnel gpu_avg 36.546 gpu_p95 49.471 frame_avg 38.955
+BENCH-SUMMARY house gpu_avg 52.006 gpu_p95 72.056 frame_avg 54.528
+BENCH-SUMMARY gallery gpu_avg 39.661 gpu_p95 45.001 frame_avg 41.953
+BENCH-SUMMARY foliage gpu_avg 44.749 gpu_p95 56.176 frame_avg 46.687
+BENCH-SUMMARY bistro-exterior gpu_avg 130.274 gpu_p95 159.191 frame_avg 119.060
+BENCH-SUMMARY bistro-interior gpu_avg 54.792 gpu_p95 76.643 frame_avg 43.074

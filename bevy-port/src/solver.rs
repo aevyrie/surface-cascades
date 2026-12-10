@@ -1,0 +1,714 @@
+//! Solver (port of proto/solver.js): traces and merges the cascades top-down, then integrates irradiance
+//! per cascade-0 probe. Also owns the cascade-0 lookup data (group 0) every other pass binds.
+//!
+//! Data layout (storage buffers instead of the web version's atlases), all levels concatenated like proto:
+//! - `index`: cell -> global probe index per level (offset `lvl.b[lv].w`), -1 = none.
+//! - `pos`/`nrm`: `vec4f` per global probe (level base `lvl.a[lv].z` + local index).
+//! - `rad`: `vec4f` per (probe, direction) at `lvl.a[lv].y + k*r*r + y*r + x` over an r×r octahedral map.
+//! - parents per level: `ParentLink` (8 local upper-level indices + 8 weights), `plain` and `vis` variants.
+//! - probe data: 5 `vec4f` per global probe (cosine irradiance, ΣL dω, ΣL d dω = L1 SH); read (previous frame)
+//!   by the cascade passes for bounce light.
+
+use crate::gpu_util::*;
+use crate::linker::{Links, ParentLink};
+use crate::perf::GpuTimer;
+use crate::scenes::Scene;
+use crate::sdf::SdfProvider;
+use crate::snapper::Level;
+use bevy::prelude::Resource;
+use bytemuck::{Pod, Zeroable};
+
+pub const COMMON_WGSL: &str = include_str!("shaders/common.wgsl");
+pub const SCENE_LIB_WGSL: &str = include_str!("shaders/scene_lib.wgsl");
+pub const LOOKUP_WGSL: &str = include_str!("shaders/lookup.wgsl");
+/// Merge/interpolation modes (frame.interp), same names and order as INTERP_MODES in proto/solver.js.
+pub const INTERP_MODES: [&str; 4] = ["plain", "vis", "fix", "fix8"];
+
+/// Description of one cascade, also shown in the HUD table.
+#[derive(Clone, Debug)]
+pub struct CascadeInfo {
+    pub n: u32,
+    pub s: f32,
+    /// octahedral map resolution (r*r directions)
+    pub r: u32,
+    pub start: f32,
+    pub end: f32,
+}
+
+/// CPU-side data handed to the render world once.
+#[derive(Resource)]
+pub struct SolverInit {
+    pub prelude: String,
+    pub info: Vec<CascadeInfo>,
+    pub pos: Vec<Vec<[f32; 4]>>,
+    pub nrm: Vec<Vec<[f32; 4]>>,
+    pub links: Vec<Links>,
+    /// per level: cell -> local probe index (-1 = none), grid dims
+    pub index: Vec<Vec<i32>>,
+    pub dims: Vec<[i32; 3]>,
+    /// scene bounds (min, max): traces starting outside them count as hits (traceI in proto)
+    pub bounds: ([f32; 3], [f32; 3]),
+    pub grid_min: [f32; 3],
+    pub s0: f32,
+    /// baked SDF volume (mesh scenes) and mesh material table
+    pub baked: Option<crate::sdf::BakedGpu>,
+    pub mesh_mats: Vec<[f32; 8]>,
+    /// mesh scenes: raster G-buffer data for the viewer
+    pub raster: Option<crate::raster::RasterData>,
+    /// mover probes placed in their local frames (movers.rs)
+    pub movers: Option<crate::movers::MoverInit>,
+    /// per-mesh fields (clipmap mode / mesh movers)
+    pub fields: std::sync::Mutex<Option<crate::clipmap::FieldsInit>>,
+    /// finest SDF voxel (normal offset)
+    pub voxel: Option<f32>,
+    /// path-traced reference (reference.rs): options, scene animates through time, bounds diagonal
+    pub ref_opts: crate::reference::RefOpts,
+    pub time_dep: bool,
+    /// view-pass profiling switches (`--vskip`, proto vskip): VSKIP bits in lookup.wgsl
+    pub vskip: u32,
+    pub diag: f32,
+}
+
+pub fn cascade_info(scene: &Scene, levels: &[Level]) -> Vec<CascadeInfo> {
+    let l0 = scene.probes.l0.unwrap_or(levels[0].s * 1.92);
+    let max_ray = scene.probes.max_ray.unwrap_or(scene.bounds.size.length());
+    let nl = levels.len();
+    levels
+        .iter()
+        .enumerate()
+        .map(|(i, lv)| {
+            let p = 2f32.powi(i as i32);
+            CascadeInfo {
+                n: lv.n() as u32,
+                s: lv.s,
+                r: 4 * (1 << i),
+                start: l0 * (p - 1.0),
+                end: if i == nl - 1 { max_ray } else { l0 * (2.0 * p - 1.0) },
+            }
+        })
+        .collect()
+}
+
+pub fn build_init(scene: &Scene, sdf: SdfProvider, levels: &[Level], links: Vec<Links>) -> SolverInit {
+    let prelude =
+        [
+            COMMON_WGSL,
+            include_str!("shaders/fields.wgsl"),
+            SCENE_LIB_WGSL,
+            scene.wgsl,
+            &sdf.wgsl,
+            include_str!("shaders/mover_common.wgsl"),
+            LOOKUP_WGSL,
+        ]
+        .join("\n");
+    let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
+    SolverInit {
+        prelude,
+        info: cascade_info(scene, levels),
+        pos: levels.iter().map(|l| l.pos.iter().map(|p| v4(p, 1.0)).collect()).collect(),
+        nrm: levels.iter().map(|l| l.nrm.iter().map(|n| v4(n, 0.0)).collect()).collect(),
+        links,
+        index: levels.iter().map(|l| l.index.clone()).collect(),
+        dims: levels.iter().map(|l| l.dims.map(|d| d as i32)).collect(),
+        bounds: (scene.bounds.min.to_array(), (scene.bounds.min + scene.bounds.size).to_array()),
+        grid_min: scene.bounds.min.to_array(),
+        s0: levels[0].s,
+        baked: sdf.baked,
+        mesh_mats: sdf.mesh_mats,
+        raster: sdf.raster,
+        movers: Some(crate::movers::place(scene, &sdf.mover_sdfs)).filter(|m| m.probes() > 0),
+        fields: std::sync::Mutex::new(sdf.fields),
+        voxel: sdf.voxel,
+        ref_opts: Default::default(),
+        time_dep: scene.wgsl.contains("frame.time") || !scene.movers.is_empty(),
+        vskip: 0,
+        diag: scene.bounds.size.length(),
+    }
+}
+
+pub const MAXLV: usize = 8;
+
+/// Static per-level table (group 0, binding 9); mirrors uLvA/uLvB/uLvC in proto/solver.js.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LevelsUniform {
+    /// (r, radiance base texel, global probe base, probe count)
+    a: [[i32; 4]; MAXLV],
+    /// (nx, ny, nz, index offset)
+    b: [[i32; 4]; MAXLV],
+    /// (spacing, start, end, -)
+    c: [[f32; 4]; MAXLV],
+    /// x = number of levels, y = total probes
+    num: [i32; 4],
+    bmin: [f32; 4],
+    bmax: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CascUniform {
+    lv: i32,
+    ulv: i32,
+    has_upper: u32,
+    _p: u32,
+    /// LOD work list: offset, count, use list, -
+    list: [u32; 4],
+}
+
+/// irradiance pass: (offset, count, use list, near mode), (near base, -, -, -)
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct IrrUniform {
+    list: [u32; 4],
+    near: [u32; 4],
+}
+
+/// What this frame's update does (decided in `prepare`).
+enum Plan {
+    /// every probe of every level; `near_all` = then the LOD near field for every coarse probe
+    Full { near_all: u32 },
+    Lod { seg: Vec<(u32, u32)>, irr: (u32, u32), near: (u32, u32) },
+}
+
+/// LOD settings for one frame (proto state.lod/lodR/lodRR/lodRate/lodHit + camPos).
+pub struct LodParams {
+    pub on: bool,
+    pub cam: [f32; 3],
+    pub r: f32,
+    pub rr: u32,
+    pub rate: f32,
+    pub hit_c0: bool,
+}
+
+pub struct CascadeGpu {
+    pub info: CascadeInfo,
+    /// this level's probe positions (overlay)
+    pub pos: wgpu::Buffer,
+    ub: wgpu::Buffer,
+    u: CascUniform,
+    bg_plain: wgpu::BindGroup,
+    bg_vis: wgpu::BindGroup,
+}
+
+pub struct Solver {
+    pub cascades: Vec<CascadeGpu>,
+    pub frame: wgpu::Buffer,
+    pub g0_layout: wgpu::BindGroupLayout,
+    /// group 0 with everything real (viewer)
+    pub g0: wgpu::BindGroup,
+    /// cascade passes: radiance is bound read-write in group 1, so group 0 gets a dummy there
+    g0_casc: wgpu::BindGroup,
+    /// irradiance pass: probe data is the output, so group 0 gets a dummy there
+    g0_irr: wgpu::BindGroup,
+    casc_pipe: wgpu::ComputePipeline,
+    irr_pipe: wgpu::ComputePipeline,
+    irr_bg: wgpu::BindGroup,
+    /// group 0 with a dummy for the mover data (mover irradiance pass writes it)
+    g0_mv: wgpu::BindGroup,
+    pub movers: crate::movers::MoverGpu,
+    /// per-mesh fields, mesh movers and clipmaps (group 0, bindings 15-17; binding 5 = clipmap in clipmap mode)
+    pub fields: crate::clipmap::FieldGpu,
+    irr_bg_near: wgpu::BindGroup,
+    irr_u: wgpu::Buffer,
+    irr_u_near: wgpu::Buffer,
+    near_pipe: wgpu::ComputePipeline,
+    near_bg: wgpu::BindGroup,
+    near_u: wgpu::Buffer,
+    work: wgpu::Buffer,
+    lod: crate::lod::Lod,
+    /// global index of each level's first probe
+    bases: Vec<u32>,
+    plan: Plan,
+    /// (interp, bounce, light_on) of the last full update with LOD wanted; None = LOD was off
+    full_key: Option<(u32, bool, bool)>,
+    /// frame-uniform LOD fields for this frame: (camera, R), (on, band, hit c0, -)
+    pub lod_u: [[f32; 4]; 2],
+    /// per level (total, active, updated) of the last update (HUD)
+    pub lod_stats: Vec<[u32; 3]>,
+    n_total: u32,
+    pub grid: ([i32; 3], [f32; 3], f32),
+    /// (sdf_min.xyz + h, sdf_ext) for the frame uniform
+    pub sdf_params: ([f32; 4], [f32; 4]),
+    /// primary-hit normal offset into the GI field, and primary ray length (proto viewer uBias / tMax)
+    pub bias: f32,
+    pub t_max: f32,
+}
+
+impl Solver {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, init: &SolverInit) -> Self {
+        let frame = uniform_init(device, "frame", &FrameUniform::zeroed());
+        let g0_layout = layout(
+            device,
+            "gi group0",
+            &[
+                uniform_entry(0),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                tex3d_entry(5, wgpu::TextureSampleType::Float { filterable: true }),
+                tex3d_entry(6, wgpu::TextureSampleType::Uint),
+                sampler_entry(7),
+                storage_entry(8, true),
+                uniform_entry(9),
+                storage_entry(10, true),
+                uniform_entry(11),
+                storage_entry(12, true),
+                storage_entry(13, true),
+                storage_entry(14, true),
+                uniform_entry(15),
+                tex3d_entry(16, wgpu::TextureSampleType::Float { filterable: true }),
+                storage_entry(17, true),
+            ],
+        );
+        let (sdf_vol, sdf_mat, sdf_params) = baked_textures(device, queue, init.baked.as_ref());
+        let sdf_vol_view = sdf_vol.create_view(&Default::default());
+        let sdf_mat_view = sdf_mat.create_view(&Default::default());
+        let sdf_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sdf"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            // x/y repeat: the clipmap texture is toroidal in x/y (the baked volume clamps its coordinates itself)
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            ..Default::default()
+        });
+        let fields = crate::clipmap::FieldGpu::new(device, queue, init.fields.lock().unwrap().take(), &sdf_samp);
+        let sdf_vol_view = fields.clip_view.clone().unwrap_or(sdf_vol_view);
+        let mesh_mats = storage_init(device, "mesh mats", &init.mesh_mats);
+        let casc_layout = layout(
+            device,
+            "cascade group1",
+            &[uniform_entry(0), storage_entry(1, true), storage_entry(2, false), storage_entry(3, true)],
+        );
+        let irr_layout =
+            layout(device, "irr group1", &[storage_entry(0, false), uniform_entry(1), storage_entry(2, true), storage_entry(3, true)]);
+        let near_layout = layout(device, "near group1", &[uniform_entry(0), storage_entry(1, true), storage_entry(2, false)]);
+        let dummy = storage_zeroed(device, "dummy", 64);
+
+        // All levels concatenated: global probe index = base[lv] + local; radiance texel = rad_base[lv] + k*r*r + y*r + x.
+        let nl = init.info.len();
+        assert!(nl <= MAXLV, "at most {MAXLV} levels");
+        let mut lu = LevelsUniform::zeroed();
+        let (mut base, mut rad_base, mut idx_off) = (0i32, 0i64, 0i32);
+        let mut index_all: Vec<i32> = Vec::new();
+        let mut pos_all: Vec<[f32; 4]> = Vec::new();
+        let mut nrm_all: Vec<[f32; 4]> = Vec::new();
+        for (i, c) in init.info.iter().enumerate() {
+            lu.a[i] = [c.r as i32, rad_base as i32, base, c.n as i32];
+            let d = init.dims[i];
+            lu.b[i] = [d[0], d[1], d[2], idx_off];
+            lu.c[i] = [c.s, c.start, c.end, 0.0];
+            index_all.extend(init.index[i].iter().map(|&k| if k < 0 { -1 } else { k + base }));
+            pos_all.extend_from_slice(&init.pos[i]);
+            nrm_all.extend_from_slice(&init.nrm[i]);
+            idx_off += init.index[i].len() as i32;
+            base += c.n as i32;
+            rad_base += c.n as i64 * (c.r * c.r) as i64;
+        }
+        assert!(rad_base < i32::MAX as i64, "radiance buffer too large");
+        let n_total = base as u32;
+        lu.num = [nl as i32, base, 0, 0];
+        lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
+        lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];
+        let levels_u = uniform_init(device, "levels", &lu);
+        let index = storage_init(device, "index all", &index_all);
+        let pos = storage_init(device, "pos all", &pos_all);
+        let nrm = storage_init(device, "nrm all", &nrm_all);
+        let irr = storage_zeroed(device, "probe data", n_total as u64 * 5 * 16);
+        let rad = storage_zeroed(device, "rad all", rad_base as u64 * 16);
+        // LOD: per-frame work list, and RN×RN near-field tiles for every probe of level >= 1
+        let work = storage_zeroed(device, "lod work", (3 * n_total as u64 + 16) * 4);
+        let bases: Vec<u32> = (0..nl).map(|i| lu.a[i][2] as u32).collect();
+        let near_base = if nl > 1 { bases[1] } else { n_total };
+        let near_buf = storage_zeroed(device, "near field", ((n_total - near_base) as u64 * 64 * 16).max(64));
+
+        let cascades = (0..nl)
+            .map(|i| {
+                let c = &init.info[i];
+                let has_upper = i + 1 < nl;
+                let u = CascUniform {
+                    lv: i as i32,
+                    ulv: if has_upper { i as i32 + 1 } else { i as i32 },
+                    has_upper: has_upper as u32,
+                    _p: 0,
+                    list: [0; 4],
+                };
+                let ub = uniform_init(device, &format!("casc{i}"), &u);
+                let mk = |links: Option<&Vec<ParentLink>>, label: &str| {
+                    let par = match links {
+                        Some(l) => storage_init(device, label, l),
+                        None => storage_zeroed(device, label, 64),
+                    };
+                    bind_group(
+                        device,
+                        label,
+                        &casc_layout,
+                        &[ub.as_entire_binding(), par.as_entire_binding(), rad.as_entire_binding(), work.as_entire_binding()],
+                    )
+                };
+                let l = init.links.get(i);
+                CascadeGpu {
+                    info: c.clone(),
+                    pos: storage_init(device, &format!("pos{i}"), &init.pos[i]),
+                    bg_plain: mk(l.map(|l| &l.plain), &format!("casc{i} plain")),
+                    bg_vis: mk(l.map(|l| &l.vis), &format!("casc{i} vis")),
+                    ub,
+                    u,
+                }
+            })
+            .collect();
+
+        let r0 = init.info[0].r;
+        let mut movers = crate::movers::MoverGpu::new(device, init.movers.as_ref(), r0);
+        let mk_g0x = |label: &str, irr_b: &wgpu::Buffer, rad_b: &wgpu::Buffer, mv_data: &wgpu::Buffer| {
+            bind_group(
+                device,
+                label,
+                &g0_layout,
+                &[
+                    frame.as_entire_binding(),
+                    index.as_entire_binding(),
+                    pos.as_entire_binding(),
+                    nrm.as_entire_binding(),
+                    irr_b.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&sdf_vol_view),
+                    wgpu::BindingResource::TextureView(&sdf_mat_view),
+                    wgpu::BindingResource::Sampler(&sdf_samp),
+                    mesh_mats.as_entire_binding(),
+                    levels_u.as_entire_binding(),
+                    rad_b.as_entire_binding(),
+                    movers.u.as_entire_binding(),
+                    movers.cells.as_entire_binding(),
+                    movers.loc.as_entire_binding(),
+                    mv_data.as_entire_binding(),
+                    fields.u.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&fields.pool_view),
+                    fields.data.as_entire_binding(),
+                ],
+            )
+        };
+        let mk_g0 = |label: &str, irr_b: &wgpu::Buffer, rad_b: &wgpu::Buffer| mk_g0x(label, irr_b, rad_b, &movers.data);
+        if let Some(b) = init.baked.as_ref().filter(|b| b.mat.is_empty()) {
+            // the bake writes the material volume, so group 0 must not bind it: use 1×1×1 dummies there
+            let (dv, dm, _) = baked_textures(device, queue, None);
+            let (dvv, dmv) = (dv.create_view(&Default::default()), dm.create_view(&Default::default()));
+            let g0_dummy = bind_group(
+                device,
+                "g0 bake",
+                &g0_layout,
+                &[
+                    frame.as_entire_binding(),
+                    index.as_entire_binding(),
+                    pos.as_entire_binding(),
+                    nrm.as_entire_binding(),
+                    irr.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&dvv),
+                    wgpu::BindingResource::TextureView(&dmv),
+                    wgpu::BindingResource::Sampler(&sdf_samp),
+                    mesh_mats.as_entire_binding(),
+                    levels_u.as_entire_binding(),
+                    rad.as_entire_binding(),
+                    movers.u.as_entire_binding(),
+                    movers.cells.as_entire_binding(),
+                    movers.loc.as_entire_binding(),
+                    movers.data.as_entire_binding(),
+                    fields.u.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&fields.pool_view),
+                    fields.data.as_entire_binding(),
+                ],
+            );
+            bake_ids(device, queue, &init.prelude, &g0_layout, &g0_dummy, b, &sdf_mat);
+        }
+        let g0 = mk_g0("g0", &irr, &rad);
+        let g0_casc = mk_g0("g0 casc", &irr, &dummy);
+        let g0_irr = mk_g0("g0 irr", &dummy, &rad);
+        let g0_mv = mk_g0x("g0 movers", &irr, &rad, &dummy);
+        let irr_u = uniform_init(device, "irr u", &IrrUniform::zeroed());
+        let irr_u_near = uniform_init(device, "irr u near", &IrrUniform::zeroed());
+        let irr_bg = bind_group(
+            device,
+            "irr",
+            &irr_layout,
+            &[irr.as_entire_binding(), irr_u.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
+        );
+        let irr_bg_near = bind_group(
+            device,
+            "irr near",
+            &irr_layout,
+            &[irr.as_entire_binding(), irr_u_near.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
+        );
+        let near_u = uniform_init(device, "near u", &[0u32; 4]);
+        let near_bg = bind_group(
+            device,
+            "near",
+            &near_layout,
+            &[near_u.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
+        );
+        let lod = {
+            let lv: Vec<(f32, &[[f32; 4]], [usize; 3])> = (0..nl)
+                .map(|i| (init.info[i].s, init.pos[i].as_slice(), init.dims[i].map(|d| d.max(1) as usize)))
+                .collect();
+            let par: Vec<Option<Vec<i32>>> = (0..nl)
+                .map(|i| init.links.get(i).map(|l| l.plain.iter().flat_map(|p| p.idx).collect()))
+                .collect();
+            crate::lod::Lod::new(&lv, &par, init.bounds.0)
+        };
+
+        let casc_pipe = compute_pipeline(
+            device,
+            "cascade",
+            &format!("{}\n{}\n{}", init.prelude, include_str!("shaders/hit.wgsl"), include_str!("shaders/cascade.wgsl")),
+            &[&g0_layout, &casc_layout],
+        );
+        let irr_pipe = compute_pipeline(
+            device,
+            "irradiance",
+            &format!("{}\n{}", init.prelude, include_str!("shaders/irradiance.wgsl")),
+            &[&g0_layout, &irr_layout],
+        );
+        let near_pipe = compute_pipeline(
+            device,
+            "near field",
+            &format!("{}\n{}\n{}", init.prelude, include_str!("shaders/hit.wgsl"), include_str!("shaders/near_field.wgsl")),
+            &[&g0_layout, &near_layout],
+        );
+        movers.build_passes(device, &init.prelude, &g0_layout);
+        let diag = (0..3).map(|a| (init.bounds.1[a] - init.bounds.0[a]).powi(2)).sum::<f32>().sqrt();
+        let bias = match init.voxel {
+            Some(h) => (0.5 * h).max(0.005),
+            None => 0.005,
+        };
+
+        Self {
+            cascades,
+            frame,
+            g0_layout,
+            g0,
+            g0_casc,
+            g0_irr,
+            casc_pipe,
+            irr_pipe,
+            irr_bg,
+            g0_mv,
+            movers,
+            fields,
+            irr_bg_near,
+            irr_u,
+            irr_u_near,
+            near_pipe,
+            near_bg,
+            near_u,
+            work,
+            lod,
+            bases,
+            plan: Plan::Full { near_all: 0 },
+            full_key: None,
+            lod_u: [[0.0; 4]; 2],
+            lod_stats: Vec::new(),
+            n_total,
+            grid: (init.dims[0], init.grid_min, init.s0),
+            sdf_params,
+            bias,
+            t_max: (diag * 1.5).max(30.0),
+        }
+    }
+
+    /// Decide this frame's update (proto solver.update): a full update when LOD is off, on the first LOD frame and
+    /// whenever interp/bounce/lightOn change (then the near field for every coarse probe, so out-of-range probes hold
+    /// sensible values); otherwise only the active, scheduled probes. Uploads the work list and per-pass uniforms.
+    pub fn prepare(&mut self, queue: &wgpu::Queue, interp: u32, bounce: bool, light_on: bool, lp: &LodParams) {
+        let nl = self.cascades.len();
+        let want = lp.on && nl > 1;
+        let key = (interp, bounce, light_on);
+        let near_base = if nl > 1 { self.bases[1] } else { self.n_total };
+        let full = |s: &Self| s.cascades.iter().map(|c| [c.info.n, c.info.n, c.info.n]).collect::<Vec<_>>();
+        if !want || self.full_key != Some(key) {
+            let near_all = if want { self.n_total - near_base } else { 0 };
+            if near_all > 0 {
+                let list: Vec<u32> = (near_base..self.n_total).map(|g| g << 1).collect();
+                queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&list));
+                queue.write_buffer(&self.near_u, 0, bytemuck::cast_slice(&[0u32, near_all, near_base, 0]));
+                let iu = IrrUniform { list: [0, near_all, 1, 1], near: [near_base, 0, 0, 0] };
+                queue.write_buffer(&self.irr_u_near, 0, bytemuck::bytes_of(&iu));
+            }
+            for c in &mut self.cascades {
+                c.u.list = [0; 4];
+                queue.write_buffer(&c.ub, 0, bytemuck::bytes_of(&c.u));
+            }
+            queue.write_buffer(&self.irr_u, 0, bytemuck::bytes_of(&IrrUniform::zeroed()));
+            self.plan = Plan::Full { near_all };
+            self.full_key = if want { Some(key) } else { None };
+            if !want {
+                self.lod.reset();
+            }
+            self.lod_u = [[0.0; 4]; 2];
+            self.lod_stats = full(self);
+            return;
+        }
+        let r = lp.r.max(0.25);
+        self.lod.update_active(lp.cam, r);
+        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), &self.bases);
+        queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
+        for (i, c) in self.cascades.iter_mut().enumerate() {
+            c.u.list = [w.seg[i].0, w.seg[i].1, 1, 0];
+            queue.write_buffer(&c.ub, 0, bytemuck::bytes_of(&c.u));
+        }
+        let iu = IrrUniform { list: [w.irr.0, w.irr.1, 1, 0], near: [near_base, 0, 0, 0] };
+        queue.write_buffer(&self.irr_u, 0, bytemuck::bytes_of(&iu));
+        let iu = IrrUniform { list: [w.near.0, w.near.1, 1, 1], near: [near_base, 0, 0, 0] };
+        queue.write_buffer(&self.irr_u_near, 0, bytemuck::bytes_of(&iu));
+        queue.write_buffer(&self.near_u, 0, bytemuck::cast_slice(&[w.near.0, w.near.1, near_base, 0]));
+        let cam = self.lod.last_cam.unwrap_or(lp.cam);
+        self.lod_u = [[cam[0], cam[1], cam[2], r], [1.0, 0.25, lp.hit_c0 as u32 as f32, 0.0]];
+        self.lod_stats = (0..nl).map(|i| [self.cascades[i].info.n, self.lod.grids[i].n_act as u32, w.seg[i].1]).collect();
+        if std::env::var_os("LOD_DEBUG").is_some() {
+            eprintln!("LOD cam {:?} R {r} stats {:?} irr {:?} near {:?}", cam, self.lod_stats, w.irr, w.near);
+        }
+        self.plan = Plan::Lod { seg: w.seg, irr: w.irr, near: w.near };
+    }
+
+    /// Encode one solver update: cascades top-down, then probe integration (and, with LOD, the near field of the
+    /// coarse probes). Mode 1 ('vis') uses the visibility-masked parent weights, every other mode the plain ones.
+    pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, interp: u32) {
+        let vis = interp == 1;
+        let lod = match &self.plan {
+            Plan::Lod { seg, irr, near } => Some((seg, *irr, *near)),
+            Plan::Full { .. } => None,
+        };
+        for (i, c) in self.cascades.iter().enumerate().rev() {
+            let rr = c.info.r * c.info.r;
+            let count = match lod {
+                Some((seg, _, _)) => seg[i].1 * rr,
+                None => c.info.n * rr,
+            };
+            if count == 0 {
+                continue;
+            }
+            let label = format!("cascade {i}");
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(&label),
+                timestamp_writes: timer.writes(&label),
+            });
+            pass.set_pipeline(&self.casc_pipe);
+            pass.set_bind_group(0, &self.g0_casc, &[]);
+            pass.set_bind_group(1, if vis { &c.bg_vis } else { &c.bg_plain }, &[]);
+            dispatch_1d(&mut pass, count);
+        }
+        let irr_count = match lod {
+            Some((_, irr, _)) => irr.1,
+            None => self.n_total,
+        };
+        if irr_count > 0 {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("irradiance"),
+                timestamp_writes: timer.writes("irradiance"),
+            });
+            pass.set_pipeline(&self.irr_pipe);
+            pass.set_bind_group(0, &self.g0_irr, &[]);
+            pass.set_bind_group(1, &self.irr_bg, &[]);
+            dispatch_1d(&mut pass, irr_count);
+        }
+        let near = match (&self.plan, lod) {
+            (_, Some((_, _, near))) => near.1,
+            (Plan::Full { near_all }, None) => *near_all,
+            _ => 0,
+        };
+        if near > 0 {
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("near field"),
+                    timestamp_writes: timer.writes("near field"),
+                });
+                pass.set_pipeline(&self.near_pipe);
+                pass.set_bind_group(0, &self.g0, &[]);
+                pass.set_bind_group(1, &self.near_bg, &[]);
+                dispatch_1d(&mut pass, near * 64);
+            }
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("near irradiance"),
+                timestamp_writes: timer.writes("near irradiance"),
+            });
+            pass.set_pipeline(&self.irr_pipe);
+            pass.set_bind_group(0, &self.g0_irr, &[]);
+            pass.set_bind_group(1, &self.irr_bg_near, &[]);
+            dispatch_1d(&mut pass, near);
+        }
+        self.movers.encode(enc, timer, &self.g0, &self.g0_mv);
+    }
+}
+
+/// 3D textures for the baked field (1×1×1 dummies without one). The material volume is R32Uint; when the provider
+/// has no ids (analytic scenes) it is left zeroed and filled by `bake_ids` on the GPU.
+fn baked_textures(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    b: Option<&crate::sdf::BakedGpu>,
+) -> (wgpu::Texture, wgpu::Texture, ([f32; 4], [f32; 4])) {
+    use wgpu::util::DeviceExt;
+    let one_d = [half::f16::from_f32(1e3)];
+    let (dims, dist, params): ([u32; 3], &[half::f16], _) = match b {
+        Some(b) => (b.dims, &b.dist, ([b.min.x, b.min.y, b.min.z, b.h], [b.ext.x, b.ext.y, b.ext.z, 0.0])),
+        None => ([1, 1, 1], &one_d, ([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.0])),
+    };
+    let desc = |label, format, extra| wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: dims[0], height: dims[1], depth_or_array_layers: dims[2] },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | extra,
+        view_formats: &[],
+    };
+    let vol = device.create_texture_with_data(
+        queue,
+        &desc("sdf vol", wgpu::TextureFormat::R16Float, wgpu::TextureUsages::empty()),
+        wgpu::util::TextureDataOrder::LayerMajor,
+        bytemuck::cast_slice(dist),
+    );
+    let mdesc = desc("sdf mat", wgpu::TextureFormat::R32Uint, wgpu::TextureUsages::STORAGE_BINDING);
+    let mat = match b {
+        Some(b) if !b.mat.is_empty() => {
+            device.create_texture_with_data(queue, &mdesc, wgpu::util::TextureDataOrder::LayerMajor, bytemuck::cast_slice(&b.mat))
+        }
+        _ => device.create_texture(&mdesc),
+    };
+    (vol, mat, params)
+}
+
+/// GPU bake of scene_static's material id into `mat` (analytic scenes in baked mode).
+fn bake_ids(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    prelude: &str,
+    g0_layout: &wgpu::BindGroupLayout,
+    g0_dummy: &wgpu::BindGroup,
+    b: &crate::sdf::BakedGpu,
+    mat: &wgpu::Texture,
+) {
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct BakeParams {
+        min_h: [f32; 4],
+        dims: [u32; 4],
+    }
+    let u = uniform_init(device, "bake ids", &BakeParams { min_h: [b.min.x, b.min.y, b.min.z, b.h], dims: [b.dims[0], b.dims[1], b.dims[2], 0] });
+    let mut tex_entry = storage_tex_entry(1, wgpu::TextureFormat::R32Uint);
+    if let wgpu::BindingType::StorageTexture { view_dimension, .. } = &mut tex_entry.ty {
+        *view_dimension = wgpu::TextureViewDimension::D3;
+    }
+    let l1 = layout(device, "bake ids group1", &[uniform_entry(0), tex_entry]);
+    let view = mat.create_view(&Default::default());
+    let bg = bind_group(device, "bake ids", &l1, &[u.as_entire_binding(), wgpu::BindingResource::TextureView(&view)]);
+    let pipe = compute_pipeline(device, "bake ids", &format!("{prelude}\n{}", include_str!("shaders/sdf_bake_ids.wgsl")), &[g0_layout, &l1]);
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, g0_dummy, &[]);
+        pass.set_bind_group(1, &bg, &[]);
+        pass.dispatch_workgroups(b.dims[0].div_ceil(4), b.dims[1].div_ceil(4), b.dims[2].div_ceil(4));
+    }
+    queue.submit([enc.finish()]);
+}
