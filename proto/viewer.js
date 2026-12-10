@@ -809,6 +809,7 @@ export function createViewer(gl, canvas, { scene, sdf, solver, createReference }
       gl.uniform1i(U(gl, pPts, 'uNrmCol'), state.debug === 'pnormal' ? 1 : 0);
       perf.begin('overlay');
       gl.drawArrays(gl.POINTS, 0, c.N);
+      if (lvl === 0) solver.movers?.drawOverlay?.(cam.VP, (PROBE_SIZES[0] + 1) * sc, state.debug === 'pnormal');   // movers.js
       perf.end('overlay');
     }
   }

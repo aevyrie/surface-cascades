@@ -265,7 +265,9 @@ Object-space cascade-0 probes for `scene.movers`. The scene's `bind()` must set 
   in the local frame), and with `moverContact` > 0 blends SH irradiance from mover probes into static points within
   that range. `bool moverAt(p, n)` (false when off): the viewer's near trace (nearTrace 1) sends mover pixels to
   irrAt instead, since its short rays' misses read level-1 probes, which floating objects don't have.
-- Viewer: call `solver.bindMovers?.(prog, state)` after `bindLookup` (binds texture unit 3). `solver.movers.info` =
+- Viewer: call `solver.bindMovers?.(prog, state)` after `bindLookup` (binds texture unit 3). Probe overlay: with
+  `state.probes === 0` the viewer also calls `solver.movers.drawOverlay(VP, size, nrmCol)`, which draws the mover
+  probes at this frame's transformed positions in magenta (`MOVER_PROBE_COLOR`; world normals in the pnormal view). `solver.movers.info` =
   `{movers, probes, placeMs, list: [{name, s, probes, dims}]}`; `solver.movers.worldProbes(state)` (debug).
 - Not covered: glossy `radianceAt`, cascade-ray
   hits on movers (they still use static probes / fallback; movers never feed the cascades).

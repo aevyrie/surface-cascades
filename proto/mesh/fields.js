@@ -205,7 +205,13 @@ export function createFieldLib() {
         for (let i = 0; i < 8; i++) { const a = Math.abs(dist[o + i]); if (a < mnA) mnA = a; }
       }
       const e = 2 * (f.indOff + (b0[0] + bx) + nb[0] * ((b0[1] + by) + nb[1] * (b0[2] + bz)));
-      if (mnA >= keep) { ind.a[e] = -1; ind.a[e + 1] = (s0 < 0 ? -1 : 1) * (mnA - slack); continue; }
+      if (mnA >= keep) {
+        // far brick: conservative constant. In a chunk the nearest triangle may lie beyond the apron, so cap with
+        // the coarse whole-mesh bake (minus the brick's half diagonal).
+        let m = mnA - slack;
+        if (coarse) m = Math.max(0.25 * h, Math.min(m, coarse(b0[0] + bx + .5, b0[1] + by + .5, b0[2] + bz + .5) - 0.87 * B));
+        ind.a[e] = -1; ind.a[e + 1] = (s0 < 0 ? -1 : 1) * m; continue;
+      }
       const b = nBricks++; f.bricks++;
       poolG.reserve(1024); poolC.reserve(512);
       const gB = poolG.n, cB = poolC.n; poolG.n += 1024; poolC.n += 512;

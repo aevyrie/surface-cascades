@@ -222,6 +222,20 @@ vec3 moverIrr(vec3 p, vec3 n, vec3 E){
 }
 `;
 
+// Probe overlay: one point per mover probe at its current world position (link pass output), skipped when its mover
+// is off. Colour uCol, or the world normal with uNrmCol.
+const VS_OVL = `#version 300 es
+precision highp float; precision highp sampler2D;
+uniform sampler2D uLink; uniform mat4 uVP; uniform float uSize; uniform vec3 uCol; uniform bool uNrmCol; uniform int uAct[${MAXM}];
+out vec3 vCol;
+void main(){ int k=gl_VertexID; ivec2 t=ivec2((k%${PW})*8,k/${PW});
+  vec4 p=texelFetch(uLink,t,0); vCol=uNrmCol?texelFetch(uLink,t+ivec2(1,0),0).xyz*.5+.5:uCol;
+  gl_Position=uAct[int(p.w+.5)]!=0?uVP*vec4(p.xyz,1):vec4(2,2,2,1); gl_PointSize=uSize; }`;
+const FS_OVL = `#version 300 es
+precision highp float; in vec3 vCol; out vec4 o;
+void main(){ vec2 c=gl_PointCoord*2.-1.; if(dot(c,c)>1.) discard; o=vec4(vCol,1); }`;
+export const MOVER_PROBE_COLOR = [1, 0.2, 0.85];
+
 function rt32(gl, w, h) {
   const t = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, t);
@@ -373,6 +387,22 @@ export function createMovers(gl, { scene, cascades, bindLookup, sdf, bounds, pre
     gl.uniform4iv(U(gl, prog, 'uMvInfo'), infoArr);
   }
 
+  // Viewer probe overlay (cascade 0): draws the mover probes as they were transformed by this frame's update().
+  let pOvl = null;
+  function drawOverlay(VP, size, nrmCol = false, col = MOVER_PROBE_COLOR) {
+    if (!active) return;
+    pOvl = pOvl || program(gl, VS_OVL, FS_OVL);
+    gl.useProgram(pOvl);
+    gl.bindVertexArray(gl.emptyVao);
+    bindT(gl, pOvl, 'uLink', 0, linkTex);
+    gl.uniformMatrix4fv(U(gl, pOvl, 'uVP'), false, VP);
+    gl.uniform1f(U(gl, pOvl, 'uSize'), size);
+    gl.uniform3fv(U(gl, pOvl, 'uCol'), col);
+    gl.uniform1i(U(gl, pOvl, 'uNrmCol'), nrmCol ? 1 : 0);
+    gl.uniform1iv(U(gl, pOvl, 'uAct'), Int32Array.from({ length: MAXM }, (_, i) => infoArr[i * 4 + 1]));
+    gl.drawArrays(gl.POINTS, 0, M);
+  }
+
   // World positions of mover probes for the current pose (debug / tests).
   function worldProbes(state) {
     setPoses(state);
@@ -383,7 +413,7 @@ export function createMovers(gl, { scene, cascades, bindLookup, sdf, bounds, pre
   }
 
   return {
-    glsl: LOOKUP, update, bind, worldProbes, linkTex, lookTex, get rad() { return rad[cur]; },
+    glsl: LOOKUP, update, bind, worldProbes, drawOverlay, linkTex, lookTex, get rad() { return rad[cur]; },
     info: { movers: all.length, probes: M, placeMs: Math.round(placeMs),
       list: grids.map(g => ({ name: g.name, s: g.s, probes: g.N, dims: g.dims })) },
   };

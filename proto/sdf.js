@@ -418,6 +418,7 @@ async function createClipmapSdf(gl, scene, mesh) {
   };
   console.log('sdf:', JSON.stringify(info));
   const clipMovers = moverMode === 'clip';
+  globalThis.SDF = undefined;   // set below (console/debug access)
   const api = {
     glsl: clipmapGlsl(movers.length > 0),
     sdf, info, mesh, lib, clip,
@@ -445,6 +446,7 @@ async function createClipmapSdf(gl, scene, mesh) {
       }
     },
   };
+  globalThis.SDF = api;
   return api;
 }
 

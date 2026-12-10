@@ -143,6 +143,8 @@ export function createClipmap(gl, lib, opts) {
     a = a.map((v, k) => Math.max(v, o[k])); b = b.map((v, k) => Math.min(v, o[k] + N));
     if (a.some((v, k) => v >= b[k])) return;
     gl.useProgram(prog);
+    // the clip texture is the render target: make sure no unit still has it bound (sdf.bind uses unit 12)
+    for (let u = 0; u < 16; u++) { gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_3D, null); }
     lib.bind(gl, prog, U, 14, 15);
     gl.activeTexture(gl.TEXTURE12); gl.bindTexture(gl.TEXTURE_2D, lv.tab); gl.uniform1i(U(gl, prog, 'uCTab'), 12);
     gl.activeTexture(gl.TEXTURE13); gl.bindTexture(gl.TEXTURE_2D, lv.list); gl.uniform1i(U(gl, prog, 'uCList'), 13);
