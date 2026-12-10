@@ -289,17 +289,36 @@ async function main() {
   buildControls(null);
   const scene = SCENES[sceneKey];
   if (!scene) throw new Error('Unknown scene: ' + sceneKey);
+  // Load-stage timings (window.rc.build): mesh load, SDF bake, snapper, linker, solver/viewer creation, sdf() calls.
+  const build = { ms: {} }, T = performance.now();
+  let tS = T;
+  const lap = k => { const n = performance.now(); build.ms[k] = Math.round(n - tS); tS = n; };
+  if (typeof scene.mesh === 'function' || scene.mesh?.then) { const m = await (typeof scene.mesh === 'function' ? scene.mesh() : scene.mesh); scene.mesh = m; }
+  lap('meshLoad');
+  if (params.get('stopAfter') === 'mesh') { window.rc = { build, mesh: scene.mesh }; msg('stopped after mesh load (stopAfter=mesh)'); return; }
   const sdf = await createSdf(gl, scene);
+  lap('sdf');
+  if (params.get('stopAfter') === 'sdf') { window.rc = { build, sdf }; build.sdfInfo = sdf.info; msg('stopped after sdf (stopAfter=sdf)'); return; }
+  let calls = 0;
+  const sdfC = (x, y, z) => { calls++; return sdf.sdf(x, y, z); };
   const t0 = performance.now();
-  const levels = placeProbes(sdf.sdf, scene.bounds, scene.probes);
-  const links = linkParents(levels, sdf.sdf, scene.bounds);
+  const levels = placeProbes(sdfC, scene.bounds, scene.probes);
+  lap('snapper'); build.snapCalls = calls; calls = 0;
+  const links = linkParents(levels, sdfC, scene.bounds);
+  lap('linker'); build.linkCalls = calls;
   const buildMs = Math.round(performance.now() - t0);
   console.log('probe build ms', buildMs);
   const solver = createSolver(gl, { scene, sdf, levels, links, bounds: scene.bounds });
+  gl.finish?.(); lap('solver');
+  build.probes = levels.map(l => l.N);
+  build.sdfInfo = sdf.info;
   let createReference = null;
   try { ({ createReference } = await import('./reference.js')); }
   catch (e) { console.info('reference.js not loaded (reference views disabled):', e.message); }
   const viewer = createViewer(gl, canvas, { scene, sdf, solver, createReference });
+  gl.finish?.(); lap('viewer'); build.ms.total = Math.round(performance.now() - T);
+  build.jsHeapMB = performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : null;
+  console.log('build:', JSON.stringify(build));
   viewer.split = +get('split');
   const perf = createPerf(gl, { mode: get('timing') });
   if (params.has('pose')) viewer.deserialize(params.get('pose'));
@@ -311,7 +330,7 @@ async function main() {
   perf.onSample(s => { if (bench && s.tag?.bench && !s.tag.warm) bench.samples.push(s); });
 
   const state = { time: 0, perf };
-  window.rc = { state, ui, ctx, startBench, showResults };
+  window.rc = { state, ui, ctx, startBench, showResults, build };
   let hudT = 0, viewT = 0;
   function tick(now) {
     Object.assign(state, {

@@ -373,24 +373,54 @@ async function createClipmapSdf(gl, scene, mesh) {
   const outsideW = [...(mesh.outside || []), ...(scene.camera?.target ? [scene.camera.target] : [])];
   const shared = new Map();
   let partTris = 0, sharedHits = 0;
+  // Prototype (LARGE_SCENES.md): distance-matched field resolution. clipLod=1: each part's field voxel is at least
+  // the voxel of the finest clip level whose window (around the initial camera) reaches the part's box, so far
+  // meshes bake coarse. clipCull=k: drop parts whose extent is < k voxels of that level (small far props).
+  // Static (chosen once at load from the initial camera); see LARGE_SCENES.md for the streamed version.
+  const clipLod = +(param('clipLod') ?? cfg.lod ?? 0), clipCull = +(param('clipCull') ?? cfg.cull ?? 0);
+  const clipR = +(param('clipR') ?? 0);     // measurement aid: only parts within clipR m (Chebyshev) of the camera
+
+  const camL = scene.camera?.eye || scene.camera?.target || B.min.map((v, a) => v + B.size[a] / 2);
+  const lodStats = { culled: 0, culledTris: 0, perLevel: new Array(NL).fill(0) };
+  const partLevel = part => {      // finest clip level whose window (minus a scroll margin) reaches the part's box
+    const P = mesh.positions, I = mesh.indices, lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (let k = 3 * part.tri0; k < 3 * (part.tri0 + part.nTri); k++) {
+      const i = 3 * I[k]; for (let a = 0; a < 3; a++) { const v = P[i + a]; if (v < lo[a]) lo[a] = v; if (v > hi[a]) hi[a] = v; } }
+    const dInf = Math.max(...[0, 1, 2].map(a => Math.max(lo[a] - camL[a], 0, camL[a] - hi[a])));
+    let L = 0; while (L < NL - 1 && dInf > (CLIP_N / 2 - 8) * h0 * 2 ** L) L++;
+    return { L, E: Math.max(...hi.map((v, a) => v - lo[a])), dInf };
+  };
   for (const part of parts) {
     if (!part.nTri) continue;
+    let L = 0;
+    if (clipLod || clipCull || clipR) {
+      const r = partLevel(part); L = clipLod ? r.L : 0;
+      if (clipR && r.dInf > clipR) { lodStats.culled++; lodStats.culledTris += part.nTri; continue; }
+      if (clipCull && r.E < clipCull * h0 * 2 ** r.L) { lodStats.culled++; lodStats.culledTris += part.nTri; continue; }
+      lodStats.perLevel[L]++;
+    }
     const dec = decompose(part.matrix) || { R: ID3, t: [0, 0, 0], scale: [1, 1, 1] };
-    const key = part.mesh !== undefined ? part.mesh + '|' + dec.scale.map(v => v.toFixed(5)).join() : null;
+    const key = part.mesh !== undefined ? part.mesh + '|' + dec.scale.map(v => v.toFixed(5)).join() + '|' + L : null;
     let fs = key && shared.get(key);
     if (fs) sharedHits++;
     else {
       const src = partSource(mesh, part, dec.R, dec.t);
       const e = extentOf(src.positions);
-      const h = Math.min(hT, Math.max(hT / 4, Math.max(...e.size) / 24));
+      const h = Math.max(Math.min(hT, Math.max(hT / 4, Math.max(...e.size) / 24)), L ? h0 * 2 ** L : 0);
       fs = lib.addMesh(gl, src, { h, outside: outsideW.map(p => toLocal(dec.R, dec.t, p)) });
       if (key) shared.set(key, fs);
       partTris += part.nTri;
     }
     for (const f of fs) lib.addInstance(f, dec.R, dec.t, false, part.name);
+    if (param('bakeLog') && performance.now() - (lodStats.logT || 0) > 2000) {   // progress (bakeLog=1)
+      lodStats.logT = performance.now();
+      console.log('sdf bake progress', JSON.stringify({ ms: Math.round(performance.now() - t), part: parts.indexOf(part), fields: lib.fields.length,
+        bakes: lib.stats.bakes, denseMvox: Math.round(lib.stats.denseVoxels / 1e6), bakeMs: Math.round(lib.stats.bakeMs), compressMs: Math.round(lib.stats.compressMs), bricks: lib.mem().bricks }));
+    }
   }
   syncGl(gl);
   times.fields = Math.round(performance.now() - t); t = performance.now();
+  if (param('bakeLog')) console.log('sdf fields done', JSON.stringify(times), lib.mem().bricks);
   const gpuF = lib.upload(gl);
   syncGl(gl);
   times.upload = Math.round(performance.now() - t); t = performance.now();
@@ -404,6 +434,7 @@ async function createClipmapSdf(gl, scene, mesh) {
   if (moverMode === 'clip' && movers.length) clip.update(cam0, moved0, dynOf());
   syncGl(gl);
   times.clipInit = Math.round(performance.now() - t); t = performance.now();
+  if (param('bakeLog')) console.log('sdf clip init done', JSON.stringify(times));
   const statics = lib.instances.map((_, i) => i).filter(i => !lib.instances[i].dynamic);
   const sdf = cpuInstanceSdf(lib, statics, clip.bvh, B);
   times.total = Math.round(performance.now() - T0);
@@ -413,7 +444,7 @@ async function createClipmapSdf(gl, scene, mesh) {
     mode: 'clipmap', voxel: h0, meshVoxel: hT, levels: NL, clipRes: CLIP_N,
     levelVoxels: clip.levels.map(l => +l.h.toFixed(4)), levelExtent: clip.levels.map(l => +(l.h * CLIP_N).toFixed(2)),
     parts: parts.length, sharedParts: sharedHits, fields: lib.fields.length, chunkedFields: lib.fields.filter(f => f.chunks > 1).length, bakes: lib.stats.bakes, instances: lib.instances.length,
-    meshMovers: movers.length, moverMode, bricks: m.bricks, denseBakedVoxels: lib.stats.denseVoxels, partTris,
+    meshMovers: movers.length, moverMode, bricks: m.bricks, clipLod, clipCull, clipR, lod: lodStats, denseBakedVoxels: lib.stats.denseVoxels, partTris,
     gpuMB: +(clip.gpuMB + gpuF.gpuMB).toFixed(1), gpuClipMB: +clip.gpuMB.toFixed(1), gpuFieldsMB: +gpuF.gpuMB.toFixed(1),
     cpuMB: +(m.poolCpuMB + m.indMB).toFixed(1),
     bakeMs: { ...times, bakeGpu: Math.round(lib.stats.bakeMs), compress: Math.round(lib.stats.compressMs) },

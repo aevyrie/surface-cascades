@@ -91,6 +91,8 @@ Helpers in `scenes/common.js`: `SDF_LIB` (sdBox, sdSphere, opU), JS `sdBox`, `sd
   surfaces, analytic scenes only) | `'analytic'` (v1); `scene.sdfVoxel` (m) or `scene.sdfRes` / URL `sdfRes=` (voxels
   along the longest axis; default 160 analytic, 256 mesh). GPU 4 B/voxel, CPU copy 4 B/voxel. `sdf()` samples the
   read-back volume trilinearly (~35–45 ns/call). Outside the volume: Lipschitz bound, solid stays solid.
+  `scene.sdfBounds` ({min, size}, default `scene.bounds`): bake region, for walls with openings that extend past the
+  bounds (otherwise the volume edge's solid extends outwards and seals windows; house uses it).
   `trace()` treats step exhaustion as a hit. Extra fields: `sdf.info` (dims, voxel, bake timings, memory),
   `sdf.grid` ({min, h, dims, ext}), `sdf.mesh` (the loaded mesh for mesh scenes).
 - Mesh scenes: `scene.mesh = { positions: Float32Array (xyz/vertex), indices: Uint32Array, triMat: Uint16Array
@@ -102,6 +104,8 @@ Helpers in `scenes/common.js`: `SDF_LIB` (sdBox, sdSphere, opU), JS `sdBox`, `sd
   material `baseColorFactor` (linear RGBA), `baseColorTex` (image URL string or null), `alphaMode`, `alphaCutoff`,
   `doubleSided`. `albedo` stays the texture-averaged colour (used by the bake/GI). Procedural meshes (MeshBuilder) have
   no normals/uvs. Bake pipeline and sign handling: see mesh/bake.js header. Test page: `mesh/sdf-test.html?scene=..`.
+  `loadGltf` caches per-texture colour averages in localStorage (`gltf-avg:<path>`; `stats.avgCache` = hit|miss|off;
+  `opts.avgCache=false` or URL `avgCache=0` disables it): Bistro exterior mesh load 6.3 s → 0.5 s, Sponza 3.4 → 0.14 s.
   Loaders also return `parts: [{name, mesh, node, tri0, nTri, matrix}]` (one per glTF node with a mesh; `matrix` =
   world col-major, `mesh` = glTF mesh index; triangles tri0..tri0+nTri are that node's, already in world space).
 - Clipmap mode (`sdf=clipmap` / `scene.sdfMode='clipmap'`, mesh scenes only; analytic scenes fall back to baked):
@@ -122,6 +126,11 @@ Helpers in `scenes/common.js`: `SDF_LIB` (sdBox, sdSphere, opU), JS `sdBox`, `sd
     mesh-mover poses. Baked mode has it too when the scene has mesh movers.
   - Options: `scene.sdfClip = {voxel, meshVoxel, levels, movers}`; URL `clipVoxel=`, `meshVoxel=`, `clipLevels=`,
     `sdfMovers=clip|direct` (mesh movers also composited into the clipmap — default — or only evaluated directly).
+  - Large-scene prototypes (LARGE_SCENES.md), all off by default: `clipLod=1` / `scene.sdfClip.lod` (each part's
+    field voxel ≥ the voxel of the finest clip level whose window, around the INITIAL camera, reaches the part's box:
+    far meshes bake coarse; static, chosen once at load), `clipCull=<k>` / `scene.sdfClip.cull` (drop parts smaller
+    than k voxels of that level), `clipR=<m>` (measurement aid: only parts within m metres of the initial camera),
+    `bakeLog=1` (bake progress in the console every 2 s). `sdf.info.lod = {culled, culledTris, perLevel}`.
   - Mesh movers (any mode): `sdfMeshMovers(p)` evaluates their fields directly (uniform block, bounding-sphere early
     out); in clipmap mode map() skips them when they are in the clipmap (`sdfInMap`) so they are not counted twice.
   - Extra fields: `sdf.info` (levelVoxels, levelExtent, fields, bricks, gpuMB split clip/fields, cpuMB, bakeMs),
@@ -154,7 +163,13 @@ Helpers in `scenes/common.js`: `SDF_LIB` (sdBox, sdSphere, opU), JS `sdBox`, `sd
     than their interval start, so floating objects get slightly less near-field bounce).
   - `vec3 directLight(vec3 p, vec3 n)` → irradiance from the sun + sphere lights (sphere-light horizon clipping),
     with SDF soft shadows (penumbra from the light's angular size; sun uses tan 0.02). Direct-light emitters do not
-    shadow.
+    shadow. `softShadow` marches the static distance without its material id (`shadowStaticD`, generated per SDF
+    mode; the id is fetched only where it could matter), evaluates `sceneDynamic` lazily (re-evaluated only when
+    its Lipschitz lower bound drops below the static distance) and takes long steps in open space that provably
+    skip nothing inside the penumbra cone (instead of the old 0.5 m cap; ×0.5 safety in clipmap mode). The first
+    two are bit-exact; the third removes false shadow specks where the old loop ran out of its 128 steps. City
+    shadow work per pixel: 214 → 140 steps, 214 → 11 sceneDynamic evals, 214 → 46 id lookups. `SHADOW_LEGACY`
+    (viewer `shadow=legacy`) compiles the old loop; `SH_COUNT` adds cost counters `gShStat` (viewer `vskip=count`).
   - `vec3 radianceAt(vec3 p, vec3 n, vec3 dir, float rough)` → prefiltered incoming radiance around `dir`. Lobe
     width ≈ 2.5·rough²; picks/blends the cascade whose texel width matches (cascade 0 ≈ 51°, each level halves it),
     looks up the 8 probes of that cascade around p (bilinear in direction via the LINEAR radiance atlas), and
@@ -224,6 +239,9 @@ Helpers in `scenes/common.js`: `SDF_LIB` (sdBox, sdSphere, opU), JS `sdBox`, `sd
   console `T.bench(n, statePatch, perfMode)`, `T.step()`, `T.readIrr()`.
 
 ## Viewer (viewer.js) + UI (main.js, index.html, perf.js)
+- Load-stage timings (main.js): `window.rc.build = {ms: {meshLoad, sdf, snapper, linker, solver, viewer, total},
+  snapCalls, linkCalls, probes, sdfInfo, jsHeapMB}` (also logged as `build:`). URL `stopAfter=mesh|sdf` stops the
+  pipeline after that stage (for load/bake measurements of big scenes; `rc.mesh` / `rc.sdf` are kept).
 `createViewer(gl, canvas, {scene, sdf, solver}) -> { render(state) }` — camera, final shading (diffuse + glossy),
 probe overlay, debug views, GPU timing HUD, benchmark mode.
 - Near field (`state.nearTrace`): probes sit up to s0 from the pixel, pushed out along the normal, so `irrAt` sees
@@ -237,7 +255,18 @@ probe overlay, debug views, GPU timing HUD, benchmark mode.
   reprojection into a ping-pong RGBA32F history (rejected when the reprojected eye distance disagrees > 2 %).
   nearTrace 2 = irrAt × 5-tap SDF AO along the normal over d0 (occluders treated as black). Debug view `nearocc`
   shows the fraction of near rays that hit (16 fixed rays). Applies to the shaded view and the irr/light debug views;
-  glossy `radianceAt` is unchanged.
+  glossy `radianceAt` is unchanged. The near hits are shaded after the ray loop, in one loop together with the
+  pixel's own `directLight` (item -1), so the shadow marches of all of them share one call site and run in
+  max(hits) passes per SIMD group instead of up to `nearRays` divergent ones (bit-identical; city −8 ms).
+- Profiling switches (view shader only; they change the image): URL `vskip=` comma list, or at runtime
+  `globalThis.VIEW_SKIP = '...'` (overrides the URL; programs are cached per combination): `sun` / `lights` (no sun /
+  sphere-light soft shadows), `neardl` (near-trace hits without directLight), `nearirr` (hits without irrAt), `gloss`
+  (Lambert only: no radianceAt / directSpec / reflection rays), `vis` (irrAt without visibility), `refl` (no
+  reflection rays), `legacy` (= URL `shadow=legacy`, old softShadow loop), `nearinloop` (old near-hit shading
+  inside the ray loop), `fixednoise` (near rays identical every frame: with `nearHist=1` gives deterministic A/B
+  images), `count` (output = shadow-march cost counters instead of colour: rgb = steps, sceneDynamic evals, id
+  lookups + 1e4 × marches per pixel). `globalThis.VIEW_DEFS` = extra raw `#define`s (experiments, e.g.
+  `#define SH_STEPS 1024`).
 
 ## Reference (reference.js, reference-test.*)
 Path-traced ground truth, independent of the solver.
@@ -351,3 +380,6 @@ Object-space cascade-0 probes for `scene.movers`. The scene's `bind()` must set 
   Lighting/irradiance/direct views are smooth. Fix in courtyard.js (JS sdf + GLSL): extend the interior cut-outs
   below the ground (e.g. ground room, upper-room not needed, arcade, doors and the west-wing interior/doorways start
   at y=-0.1), or start the wing boxes at y=-0.1 so the wing is solid below the floor and its face is never at y=0.
+- (large scenes → solver) Bistro exterior: cascades 3+4 are ~half the solver time with LOD on (c4 always fully
+  active, rays to 120 m). Suggest a cap on the top cascade's range plus a cheap far-field/sky fallback beyond it.
+  Also: the "city 16 s probe build" above is stale (now 1.3 s: snapper 0.15 s, linker 1.1 s). See LARGE_SCENES.md.

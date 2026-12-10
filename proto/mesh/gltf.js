@@ -89,11 +89,20 @@ export async function loadGltf(url, opts = {}) {
 
   // Average texture colour (linear RGB if srgbDecode, else raw 0..1), alpha-weighted; cached per image.
   const imgCache = new Map();
+  // Persistent cache of texture averages (localStorage, keyed by glTF URL + image + byte size): decoding hundreds of
+  // 2K images just to average them dominates load time for big scenes (Bistro exterior ~4-10 s). opts.avgCache /
+  // URL avgCache=0 disables it. See LARGE_SCENES.md.
+  let avgStore = null, avgDirty = false;
+  const useAvgCache = (opts.avgCache ?? true) && (() => { try { return new URLSearchParams(location.search).get('avgCache') !== '0' && typeof localStorage !== 'undefined'; } catch { return false; } })();
+  const AVG_KEY = 'gltf-avg:' + url.pathname;
+  if (useAvgCache) { try { avgStore = JSON.parse(localStorage.getItem(AVG_KEY) || '{}'); } catch { avgStore = {}; } }
   async function avgImage(texIndex, srgbDecode) {
     const tex = g.textures?.[texIndex]; if (!tex) return null;
     const src = tex.source ?? tex.extensions?.EXT_texture_webp?.source ?? tex.extensions?.KHR_texture_basisu?.source;
     const key = src + (srgbDecode ? 's' : 'l');
     if (imgCache.has(key)) return imgCache.get(key);
+    const im0 = g.images[src], skey = key + '|' + (im0.uri || 'bv' + im0.bufferView) + '|' + (im0.bufferView !== undefined ? g.bufferViews[im0.bufferView].byteLength : '');
+    if (avgStore && skey in avgStore) { const v = Promise.resolve(avgStore[skey]); imgCache.set(key, v); return v; }
     const p = (async () => {
       const im = g.images[src];
       let blob;
@@ -110,7 +119,9 @@ export async function loadGltf(url, opts = {}) {
           const f = srgbDecode ? srgb : (x => x);
           r += f(d[i] / 255); gg += f(d[i + 1] / 255); b += f(d[i + 2] / 255); w++;
         }
-        return w ? [r / w, gg / w, b / w] : [0, 0, 0];
+        const out = w ? [r / w, gg / w, b / w] : [0, 0, 0];
+        if (avgStore) { avgStore[skey] = out; avgDirty = true; }
+        return out;
       } catch (e) { console.warn('glTF: could not decode image', im.uri || src, e); return null; }
     })();
     imgCache.set(key, p);
@@ -154,6 +165,8 @@ export async function loadGltf(url, opts = {}) {
   });
   // decode in modest batches so hundreds of textures don't all decode at once
   for (let i = 0; i < jobs.length; i += 16) await Promise.all(jobs.slice(i, i + 16));
+  if (avgDirty) { try { localStorage.setItem(AVG_KEY, JSON.stringify(avgStore)); } catch (e) { console.warn('glTF: average cache not saved', e); } }
+  const matMs = Math.round(performance.now() - T0);
   const defMat = materials.length;
   materials.push({ name: 'default', albedo: [.8, .8, .8], emission: [0, 0, 0], rough: 1, metal: 0 });
 
@@ -223,7 +236,7 @@ export async function loadGltf(url, opts = {}) {
   }
   const ms = Math.round(performance.now() - T0);
   const used = parts.filter(p => p.nTri > 0);
-  const stats = { tris: nI / 3, verts: nV, materials: materials.length, parts: used.length, skippedTransparentTris: skipped, loadMs: ms };
+  const stats = { tris: nI / 3, verts: nV, materials: materials.length, parts: used.length, skippedTransparentTris: skipped, loadMs: ms, materialsMs: matMs, avgCache: useAvgCache ? (avgDirty ? 'miss' : 'hit') : 'off' };
   console.log('glTF loaded', url.pathname, JSON.stringify(stats));
   return { positions, indices, triMat, materials, normals, uvs, parts: used, stats };
 }

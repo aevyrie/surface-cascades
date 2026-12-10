@@ -109,11 +109,21 @@ uniform int uNear, uNearRays, uFrame, uNearHistMax, uNearLv; uniform float uNear
 uniform sampler2D uNearHist; uniform bool uNearHistOk; uniform mat4 uPrevVP; uniform vec3 uPrevEye;
 layout(location=1) out vec4 oHist;
 vec4 gHist=vec4(0,0,0,-1);   // (accumulated E, encoded eye distance*1024*32 + history count), a<0 = none
+vec3 gDirect; bool gHasDirect=false;   // pixel's directLight, when the near trace already computed it
 float ign(vec2 px){ return fract(52.9829189*fract(dot(px,vec2(.06711056,.00583715)))); }
 vec3 nearHitRadiance(vec3 q){
   vec2 m=map(q); vec3 alb,em; float ro,me; material(q,m.y,alb,em,ro,me);
   vec3 L=isDirectLight(m.y)?vec3(0):em;
-  if(dot(alb,alb)>0.){ vec3 nq=calcN(q), qn=q+nq*.01; L+=alb/PI*(directLight(qn,nq)+irrAt(qn,nq,false)); }
+  if(dot(alb,alb)>0.){
+    vec3 nq=calcN(q), qn=q+nq*.01, E=vec3(0);
+#ifndef SKIP_NEARDL
+    E+=directLight(qn,nq);
+#endif
+#ifndef SKIP_NEARIRR
+    E+=irrAt(qn,nq,false);
+#endif
+    L+=alb/PI*E;
+  }
   return L;
 }
 // Returns irradiance; occ = fraction of the (cosine-distributed) rays that hit within d0.
@@ -121,6 +131,9 @@ vec3 nearTrace(vec3 pn, vec3 n, int nr, float rot1, float rot2, out float occ){
   int lv=nearLevel(pn,uNearLv); float d0=uNearDist*nearLevelStart(lv);
   vec3 t=normalize(abs(n.y)<.999?cross(n,vec3(0,1,0)):cross(n,vec3(1,0,0))), b=cross(n,t);
   vec3 dirs[16]; float w[16]; vec3 Lh=vec3(0); float nh=0.;
+#ifndef NEAR_INLOOP
+  vec3 hq[16]; int nq=0;   // hits, shaded after the loop (see below)
+#endif
   for(int i=0;i<16;i++){
     w[i]=0.; dirs[i]=n;
     if(i>=nr) continue;
@@ -128,8 +141,43 @@ vec3 nearTrace(vec3 pn, vec3 n, int nr, float rot1, float rot2, out float occ){
     vec3 d=normalize(t*(r*cos(ph))+b*(r*sin(ph))+n*sqrt(max(1.-u,0.)));
     dirs[i]=d;
     float h=trace(pn,d,0.,d0);
+#ifdef NEAR_INLOOP
     if(h>=0.){ Lh+=nearHitRadiance(pn+d*h); nh+=1.; } else w[i]=1.;
+#else
+    if(h>=0.){ hq[nq]=pn+d*h; nq++; nh+=1.; } else w[i]=1.;
+#endif
   }
+#ifndef NEAR_INLOOP
+  // Shading the hits in a compacted loop (k-th hit of each pixel together) instead of inside the ray loop: the
+  // shading (directLight's shadow marches) then runs in max(hits) rather than up to nr divergent passes per SIMD
+  // group. Same result (summation order only). NEAR_INLOOP = the old structure.
+  // The pixel's own directLight is item -1 of the same loop (one directLight call site for pixel + hits, run by
+  // every lane at k=-1); shade() picks it up from gDirect. Bit-identical to calling directLight at each site.
+  for(int k=-1;k<16;k++){
+    if(k>=nq) break;
+    vec3 sp=pn, sn=n, alb=vec3(1), L=vec3(0);
+    if(k>=0){
+      vec3 q=hq[k]; vec2 m=map(q); vec3 em; float ro,me; material(q,m.y,alb,em,ro,me);
+      L=isDirectLight(m.y)?vec3(0):em;
+      sn=calcN(q); sp=q+sn*.01;
+    }
+    if(dot(alb,alb)>0.){
+      vec3 Ed=vec3(0);
+#ifdef SKIP_NEARDL
+      if(k<0)
+#endif
+      Ed=directLight(sp,sn);
+      if(k<0){ gDirect=Ed; gHasDirect=true; }
+      else {
+#ifndef SKIP_NEARIRR
+        Ed+=irrAt(sp,sn,false);
+#endif
+        L+=alb/PI*Ed;
+      }
+    }
+    Lh+=L;
+  }
+#endif
   occ=nh/float(nr);
   vec3 Lf=nh<float(nr)?radLevelSum(lv,pn,n,dirs,w,nr):vec3(0);
   return PI*(Lh+Lf)/float(nr);
@@ -144,6 +192,9 @@ vec3 nearIndirect(vec3 p, vec3 pn, vec3 n){
   if(uNear==0 || uNumLv<2 || moverAt(pn,n)) return irrAt(pn,n,uVis);   // movers.js: mover pixels use mover probes
   if(uNear==2) return irrAt(pn,n,uVis)*sdfAO(pn,n);
   vec2 px=gl_FragCoord.xy; float fr=5.588238*float(uFrame%64), occ;
+#ifdef NEAR_FIXED_NOISE
+  fr=0.;   // vskip=fixednoise: same rays every frame (deterministic A/B image comparisons)
+#endif
   vec3 E=nearTrace(pn,n,clamp(uNearRays,1,16),ign(px+fr),ign(px.yx+vec2(17,59)+fr),occ);
   float cnt=0.; vec3 H=vec3(0);
   if(uNearHistOk){                                   // reproject: same surface point seen last frame?
@@ -169,9 +220,13 @@ vec3 shade(vec3 p, vec3 rd, vec3 n, float id, out vec3 specOut){
   vec3 alb,em; float rough,metal; material(p,id,alb,em,rough,metal);
   if(gHasAlb) alb=gAlb;
   vec3 pn=p+n*uBias;   // primary hits are on the exact surface; the GI/shadow field may be offset by ~½ voxel
-  vec3 E=nearIndirect(p,pn,n)+directLight(pn,n);
+  vec3 E=nearIndirect(p,pn,n);
+  E+=gHasDirect?gDirect:directLight(pn,n);
   specOut=vec3(0);
   if(metal<.01 && rough>.95) return em+alb/PI*E;      // plain Lambert: the documented convention
+#ifdef SKIP_GLOSS
+  return em+alb/PI*E;
+#endif
   vec3 V=-rd; float NoV=max(dot(n,V),1e-3);
   vec3 F0=mix(vec3(.04),alb,metal);
   vec2 ab=envBRDF(rough,NoV); vec3 specW=F0*ab.x+ab.y;
@@ -258,6 +313,9 @@ void main(){
   float occ; nearTrace(pb,n,16,.5,.5,occ); c=vec3(occ);   // near-field hit fraction within d0 (16 fixed rays)
 #endif
   oHist=gHist;
+#ifdef SH_COUNT
+  c=gShStat.xyz; c.z+=1e4*gShStat.w;   // cost counter: shadow steps, dynamic evals, id lookups + 1e4 x marches
+#endif
   vec4 cp=uVP*vec4(p,1);
   o=vec4(c,clamp(cp.z/cp.w*.5+.5,0.,1.));   // alpha = window depth, written to the depth buffer by the composite
 }`;
@@ -396,12 +454,20 @@ export function createViewer(gl, canvas, { scene, sdf, solver, createReference }
   const exactPrim = mesh ? 2 : 0;
   // Offset for GI/shadow lookups from an exact hit: the baked field's surface can sit ~½ voxel away.
   const voxel = sdf.grid?.h || 0;
-  const progs = new Map();          // `${DBG}:${PRIMARY}` -> program | Error
-  function prog(dbg, prim) {
-    const key = dbg + ':' + prim;
+  // Profiling switches (see INTERFACES.md, Viewer): URL vskip=sun,lights,neardl,nearirr,gloss,vis,refl,legacy,...
+  // or globalThis.VIEW_SKIP = 'sun,lights' at runtime. Defines SKIP_* in the view shader (directLight honours
+  // SKIP_SUNSH / SKIP_LIGHTSH, only in viewer programs).
+  const SKIP_DEF = { sun: 'SKIP_SUNSH', lights: 'SKIP_LIGHTSH', neardl: 'SKIP_NEARDL', nearirr: 'SKIP_NEARIRR', gloss: 'SKIP_GLOSS', legacy: 'SHADOW_LEGACY', count: 'SH_COUNT', nearinloop: 'NEAR_INLOOP', fixednoise: 'NEAR_FIXED_NOISE' };
+  // URL shadow=legacy: the old softShadow loop in the view pass (solver.js; compare cost/image).
+  const up = new URLSearchParams(location.search);
+  const urlSkip = [up.get('vskip'), up.get('shadow') === 'legacy' && 'legacy'].filter(Boolean).join(',');
+  const skipList = () => String(globalThis.VIEW_SKIP ?? urlSkip).split(',').map(s => s.trim()).filter(Boolean);
+  const progs = new Map();          // `${DBG}:${PRIMARY}:${defines}` -> program | Error
+  function prog(dbg, prim, defs = '') {
+    const key = dbg + ':' + prim + ':' + defs;
     if (!progs.has(key)) {
       const extra = (dbg === 4 || dbg === 5) && !hasProbeDbg ? PROBE_DEBUG_FALLBACK : '';
-      try { progs.set(key, program(gl, VS_FULL, head + `#define DBG ${dbg}\n#define PRIMARY ${prim}\n` + extra + FS_SHOW)); }
+      try { progs.set(key, program(gl, VS_FULL, HEADER + defs + head.slice(HEADER.length) + `#define DBG ${dbg}\n#define PRIMARY ${prim}\n` + extra + FS_SHOW)); }
       catch (e) { console.warn('view program', key, 'unavailable:', e.message); progs.set(key, e); }
     }
     return progs.get(key);
@@ -689,10 +755,12 @@ export function createViewer(gl, canvas, { scene, sdf, solver, createReference }
     lastCam = cam;
     const dv = DEBUG_VIEWS[state.debug] || DEBUG_VIEWS[''];
     const prim = state.primary === 'sdf' ? 1 : exactPrim;
-    let p = prog(dv[1], prim);
+    const skip = skipList();
+    const defs = skip.filter(k => SKIP_DEF[k]).map(k => `#define ${SKIP_DEF[k]}\n`).join('') + (globalThis.VIEW_DEFS || '');   // VIEW_DEFS: raw #defines (experiments)
+    let p = prog(dv[1], prim, defs);
     lastErr = '';
-    if (p instanceof Error) { lastErr = `debug view "${state.debug}" unavailable (see console)`; p = prog(0, prim); }
-    const vis = state.interp ? state.interp !== 'plain' : !!state.vis;
+    if (p instanceof Error) { lastErr = `debug view "${state.debug}" unavailable (see console)`; p = prog(0, prim, defs); }
+    const vis = (state.interp ? state.interp !== 'plain' : !!state.vis) && !skip.includes('vis');
 
     // 0. Mesh scenes: rasterise the G-buffer (exact triangles) for primary visibility.
     let g = null;
@@ -711,7 +779,7 @@ export function createViewer(gl, canvas, { scene, sdf, solver, createReference }
     gl.uniform1f(U(gl, p, 'uTanH'), cam.th); gl.uniform1f(U(gl, p, 'uExpo'), state.expo ?? 1);
     gl.uniform1f(U(gl, p, 'uTMax'), tMax); gl.uniform1f(U(gl, p, 'uReflMax'), 0.4);
     gl.uniformMatrix4fv(U(gl, p, 'uVP'), false, cam.VP);
-    gl.uniform1i(U(gl, p, 'uVis'), vis ? 1 : 0); gl.uniform1i(U(gl, p, 'uRefl'), state.refl === false ? 0 : 1);
+    gl.uniform1i(U(gl, p, 'uVis'), vis ? 1 : 0); gl.uniform1i(U(gl, p, 'uRefl'), state.refl === false || skip.includes('refl') ? 0 : 1);
     // Near-field trace ("cascade -1"): state.nearTrace 0 off | 1 trace | 2 SDF AO; nearRays, nearDist, nearHist.
     const nearMode = +(state.nearTrace ?? 0) || 0;
     gl.uniform1i(U(gl, p, 'uNear'), nearMode);

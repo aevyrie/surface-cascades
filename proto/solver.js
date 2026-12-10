@@ -141,16 +141,55 @@ vec3 probeNormalAt(vec3 p, vec3 n){
 // Soft shadow toward a light: cone march, penumbra from the light's angular radius tanA (outer penumbra only).
 // Any surface contact (d < 1 mm) is fully occluded; running out of steps before tmax counts as occluded.
 // Direct-light emitters are transparent to it (they are the lights themselves).
+// Speed-ups over the old loop (marching map() with steps capped at 0.5 m; SHADOW_LEGACY selects it):
+// - the static distance is read without its material id (shadowStaticD, defined per SDF mode by createSolver; the
+//   baked id costs 8 texel fetches); the id is looked up only where it could change the result (a static surface
+//   closer than both 1 cm and the current penumbra radius).
+// - sceneDynamic (moving objects, light spheres; ~12 primitives in the city) is evaluated lazily: its value at the
+//   last evaluation minus the distance marched since is a lower bound (1-Lipschitz), and while that bound exceeds
+//   the static distance the minimum is the static distance, so it is not re-evaluated.
+// - in open space the step is not capped at 0.5 m: it may go up to u = (d - tanA t)/(1 + tanA) (< d), the longest
+//   step over which every skipped point provably stays outside the penumbra cone (d - u >= tanA (t + u)), so it
+//   cannot lower res (clipmap SDF: SH_LIP = 0.5 x d, its level seams are not 1-Lipschitz). The old loop's 0.5 m cap
+//   also ran grazing rays out of their 128 steps (counted as occluded: false shadow specks on ledges); the new
+//   one matches the old loop run with 1024 steps far more closely than the old loop itself does.
+#ifdef SH_COUNT
+vec4 gShStat=vec4(0);   // viewer cost counter (vskip=count): steps, sceneDynamic evals, id lookups, marches
+#define SH_CNT(c) gShStat.c+=1.;
+#else
+#define SH_CNT(c)
+#endif
+#ifndef SH_STEPS
+#define SH_STEPS 128
+#endif
 float softShadow(vec3 ro, vec3 rd, float tmax, float tanA){
-  float res=1., t=.01; tanA=max(tanA,.004);
-  for(int i=0;i<128;i++){
-    vec2 h=map(ro+rd*t);
+  float res=1., t=.01; tanA=max(tanA,.004); SH_CNT(w)
+#ifndef SHADOW_LEGACY
+  vec2 dyn=vec2(-1e9); float tE=0.;
+#endif
+  for(int i=0;i<SH_STEPS;i++){
+    vec3 q=ro+rd*t; SH_CNT(x)
+#ifdef SHADOW_LEGACY
+    vec2 h=map(q); SH_CNT(y) SH_CNT(z)
+#else
+    float ds=shadowStaticD(q); vec2 h;
+    if(dyn.x-(t-tE)<=ds){ dyn=shadowDyn(q); tE=t; SH_CNT(y) }
+    if(dyn.x-(t-tE)<=ds) h=dyn;                                           // dynamic is (or may be) nearest: exact
+    else if(ds<max(.01,res*tanA*t)){ h=vec2(ds,map(q).y); SH_CNT(z) } else h=vec2(ds,-1e9);           // -1e9: id irrelevant here (never a light)
+#endif
     float d=h.x;
-    if(!isDirectLight(h.y)){
+    if(h.y==-1e9 || !isDirectLight(h.y)){
       if(d<.001) return 0.;
       res=min(res,d/(tanA*t));
     } else d=max(d,.01);
+#ifdef SHADOW_LEGACY
     t+=clamp(d,.002,.5);
+#else
+#ifndef SH_LONG
+#define SH_LONG(d,t) (SH_LIP*d-tanA*t)/(1.+tanA)
+#endif
+    t+=max(clamp(d,.002,.5),SH_LONG(d,t));   // open space: long steps that skip nothing inside the cone
+#endif
     if(t>=tmax) return res*res*(3.-2.*res);
   }
   return 0.;
@@ -169,7 +208,11 @@ vec3 directLight(vec3 p, vec3 n){
   vec3 E=vec3(0); vec3 ro=p+n*.01;
   if(dot(uSunCol,uSunCol)>0.){
     vec3 l=normalize(uSunDir); float c=dot(n,l);
+#ifdef SKIP_SUNSH
+    if(c>0.) E+=uSunCol*c;
+#else
     if(c>0.) E+=uSunCol*c*softShadow(ro,l,30.,.02);
+#endif
   }
   for(int i=0;i<MAX_LIGHTS;i++){
     if(i>=uNumLights) break;
@@ -177,7 +220,11 @@ vec3 directLight(vec3 p, vec3 n){
     float sinA=min(R/max(D,1e-3),.999);
     float f=sphereIllum(dot(n,l),sinA);
     if(f<=0.) continue;
+#ifdef SKIP_LIGHTSH
+    E+=uLightCol[i]*f;
+#else
     E+=uLightCol[i]*f*softShadow(ro,l,max(D-R,.01),sinA/sqrt(1.-sinA*sinA));
+#endif
   }
   return E;
 }
@@ -451,11 +498,24 @@ function linearFilter(gl, t) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 }
 
+// Static-only distance and dynamic (d, id) for softShadow, per SDF provider mode (see softShadow).
+function shadowMapGlsl(sdfGlsl) {
+  const clip = /float clipDH\(/.test(sdfGlsl);
+  const stat = /float sdfStaticD\(/.test(sdfGlsl) ? 'return sdfStaticD(p);'
+    : clip ? 'float h; int lv; return clipDH(p,h,lv);' : 'return sceneStatic(p).x;';
+  return `
+float shadowStaticD(vec3 p){ ${stat} }
+const float SH_LIP=${clip ? '.5' : '1.'};   // trust in the distance for softShadow's long steps (clipmap: level seams)
+vec2 shadowDyn(vec3 p){ ${clip ? 'sdfInMap=true; vec2 r=sceneDynamic(p); sdfInMap=false; return r;' : 'return sceneDynamic(p);'} }
+`;
+}
+
 export function createSolver(gl, { scene, sdf, levels, links, bounds }) {
+  const LOOKUP = shadowMapGlsl(sdf.glsl) + LOOKUP_GLSL;
   if (levels.length > MAXLV) throw new Error('solver supports at most ' + MAXLV + ' levels');
   const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
   const TW = Math.min(8192, maxTex);                  // radiance texture width (power of two)
-  const prelude = HEADER + scene.glsl + sdf.glsl + LOOKUP_GLSL + MOVER_STUB;
+  const prelude = HEADER + scene.glsl + sdf.glsl + LOOKUP + MOVER_STUB;
   const L0 = scene.probes.l0 ?? levels[0].s * 1.92;
   // Top cascade ray end: scene-provided, else the bounds diagonal.
   const maxRay = scene.probes.maxRay ?? scene.probes.maxRange ?? Math.hypot(...bounds.size);
@@ -821,7 +881,7 @@ export function createSolver(gl, { scene, sdf, levels, links, bounds }) {
   // Mover probes (movers.js): object-space cascade-0 probes, updated after the static cascades, read only by pixels.
   const movers = createMovers(gl, { scene, cascades, bindLookup, sdf, bounds, prelude, hitGlsl: HIT_GLSL });
   return { update: st => { update(st); movers.update(st); }, bindMovers: movers.bind, movers,
-    bindLookup, lookupGlsl: LOOKUP_GLSL + movers.glsl, cascades, irrTex, radAll, interpModes: INTERP_MODES,
+    bindLookup, lookupGlsl: LOOKUP + movers.glsl, cascades, irrTex, radAll, interpModes: INTERP_MODES,
     get lodStats() { return lodStats; },             // per level {total, active, updated, rays} for the last update
     get lod() { return { on: lod.on, R: lod.R, band: lod.band, cam: lod.cam }; } };
 }
