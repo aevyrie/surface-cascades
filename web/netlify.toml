@@ -1,7 +1,7 @@
-# The site is built by GitHub Actions (.github/workflows/web.yml) and deployed pre-built.
+# Copied into dist/ by web/dist.sh: Netlify publishes the web-dist branch as built, without a build of its own.
 [build]
-  publish = "dist"
-  command = "echo 'Pre-built — nothing to do'"
+  publish = "."
+  command = ""
 
 # index.html and app.js revalidate on every load; app.js loads pkg/ with its build id in the URL
 [[headers]]

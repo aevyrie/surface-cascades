@@ -115,9 +115,9 @@ cargo install wasm-bindgen-cli --version 0.2.130   # must match Cargo.lock's was
 Open <http://localhost:8080/web/?scene=cornell> in a browser with WebGPU. `./web/build.sh --no-serve` only builds.
 The page loads the wasm with a build id in its URLs, so a rebuilt pkg is never mixed with a cached one.
 
-**Deploy.** `.github/workflows/web.yml` builds the site with `./web/dist.sh` (staged in `dist/`) and deploys it to
-Netlify on pushes to main that touch `src/`, `web/` or the Cargo files; a newer push cancels a running build. It
-needs the repository secrets `NETLIFY_AUTH_TOKEN` and `NETLIFY_SITE_ID`, and stops in seconds without them.
+**Deploy.** `.github/workflows/web.yml` builds the site with `./web/dist.sh` and pushes it to the `web-dist`
+branch on pushes to main that touch `src/`, `web/` or the Cargo files (a newer push cancels a running build).
+Netlify publishes that branch as is.
 
 - **Panel and URL.** Every control is a URL parameter (`?scene=gi-showcase&room=leak&view=split&nearHist=8`);
   changes are written back to the URL. CLI flags work as parameters with the `--` dropped.

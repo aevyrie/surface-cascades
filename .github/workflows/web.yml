@@ -16,17 +16,14 @@ concurrency:
   group: web-deploy
   cancel-in-progress: true
 
+permissions:
+  contents: write
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      # fail in seconds, before the build, if the deploy secrets aren't set
-      - name: Check Netlify secrets
-        env:
-          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
-          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
-        run: test -n "$NETLIFY_AUTH_TOKEN" && test -n "$NETLIFY_SITE_ID"
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
@@ -48,11 +45,11 @@ jobs:
       - name: Build and stage the site
         run: ./web/dist.sh
 
-      - name: Deploy to Netlify
-        uses: nwtgck/actions-netlify@v3
+      # Netlify publishes the web-dist branch as is (no build on Netlify, no deploy token)
+      - name: Publish to the web-dist branch
+        uses: peaceiris/actions-gh-pages@v4
         with:
-          publish-dir: ./dist
-          production-deploy: true
-        env:
-          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
-          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: web-dist
+          publish_dir: ./dist
+          force_orphan: true
