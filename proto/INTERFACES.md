@@ -93,7 +93,8 @@ Helpers in `scenes/common.js`: `SDF_LIB` (sdBox, sdSphere, opU), JS `sdBox`, `sd
   read-back volume trilinearly (~35–45 ns/call). Outside the volume: Lipschitz bound, solid stays solid.
   `scene.sdfBounds` ({min, size}, default `scene.bounds`): bake region, for walls with openings that extend past the
   bounds (otherwise the volume edge's solid extends outwards and seals windows; house uses it).
-  `trace()` treats step exhaustion as a hit. Extra fields: `sdf.info` (dims, voxel, bake timings, memory),
+  `trace()` treats step exhaustion as a hit; it evaluates `sceneDynamic` lazily (only when the bound from its last
+  value minus the distance marched drops to the static distance; bit-identical, `TRACE_EAGER` = old). Extra fields: `sdf.info` (dims, voxel, bake timings, memory),
   `sdf.grid` ({min, h, dims, ext}), `sdf.mesh` (the loaded mesh for mesh scenes).
 - Mesh scenes: `scene.mesh = { positions: Float32Array (xyz/vertex), indices: Uint32Array, triMat: Uint16Array
   (material per triangle), materials: [{albedo, emission, rough, metal, ...}], outside?: [[x,y,z]] }`, or a Promise /
@@ -258,12 +259,19 @@ probe overlay, debug views, GPU timing HUD, benchmark mode.
   glossy `radianceAt` is unchanged. The near hits are shaded after the ray loop, in one loop together with the
   pixel's own `directLight` (item -1), so the shadow marches of all of them share one call site and run in
   max(hits) passes per SIMD group instead of up to `nearRays` divergent ones (bit-identical; city −8 ms).
+  By default only ONE hit per pixel per frame gets `directLight` (chosen uniformly with an independent IGN value,
+  weighted by the hit count: unbiased, averaged by the temporal accumulation); every hit keeps emission + irrAt, and
+  the pixel's and the chosen hit's directLight run in two coherent iterations. Sponza −11 ms, city −6 ms; converged
+  images match `nearDL=all` within the noise floor (per-frame noise slightly higher). URL `nearDL=all` = every hit
+  (the previous, exact behaviour).
 - Profiling switches (view shader only; they change the image): URL `vskip=` comma list, or at runtime
   `globalThis.VIEW_SKIP = '...'` (overrides the URL; programs are cached per combination): `sun` / `lights` (no sun /
   sphere-light soft shadows), `neardl` (near-trace hits without directLight), `nearirr` (hits without irrAt), `gloss`
   (Lambert only: no radianceAt / directSpec / reflection rays), `vis` (irrAt without visibility), `refl` (no
   reflection rays), `legacy` (= URL `shadow=legacy`, old softShadow loop), `nearinloop` (old near-hit shading
-  inside the ray loop), `fixednoise` (near rays identical every frame: with `nearHist=1` gives deterministic A/B
+  inside the ray loop), `neardlall` (= `nearDL=all`), `neartr` (no near rays: all misses), `nearhit` (rays traced,
+  hits not shaded), `nearmiss` (no radLevelSum for misses), `traceeager` (sdf.js baked `trace()` evaluates
+  sceneDynamic every step, the old loop), `fixednoise` (near rays identical every frame: with `nearHist=1` gives deterministic A/B
   images), `count` (output = shadow-march cost counters instead of colour: rgb = steps, sceneDynamic evals, id
   lookups + 1e4 × marches per pixel). `globalThis.VIEW_DEFS` = extra raw `#define`s (experiments, e.g.
   `#define SH_STEPS 1024`).

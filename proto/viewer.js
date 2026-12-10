@@ -127,7 +127,7 @@ vec3 nearHitRadiance(vec3 q){
   return L;
 }
 // Returns irradiance; occ = fraction of the (cosine-distributed) rays that hit within d0.
-vec3 nearTrace(vec3 pn, vec3 n, int nr, float rot1, float rot2, out float occ){
+vec3 nearTrace(vec3 pn, vec3 n, int nr, float rot1, float rot2, float rot3, out float occ){
   int lv=nearLevel(pn,uNearLv); float d0=uNearDist*nearLevelStart(lv);
   vec3 t=normalize(abs(n.y)<.999?cross(n,vec3(0,1,0)):cross(n,vec3(1,0,0))), b=cross(n,t);
   vec3 dirs[16]; float w[16]; vec3 Lh=vec3(0); float nh=0.;
@@ -140,7 +140,11 @@ vec3 nearTrace(vec3 pn, vec3 n, int nr, float rot1, float rot2, out float occ){
     float u=(float(i)+rot1)/float(nr), ph=6.2831853*fract(float(i)*.618034+rot2), r=sqrt(u);
     vec3 d=normalize(t*(r*cos(ph))+b*(r*sin(ph))+n*sqrt(max(1.-u,0.)));
     dirs[i]=d;
+#ifdef SKIP_NEARTR
+    float h=-1.;
+#else
     float h=trace(pn,d,0.,d0);
+#endif
 #ifdef NEAR_INLOOP
     if(h>=0.){ Lh+=nearHitRadiance(pn+d*h); nh+=1.; } else w[i]=1.;
 #else
@@ -153,9 +157,13 @@ vec3 nearTrace(vec3 pn, vec3 n, int nr, float rot1, float rot2, out float occ){
   // group. Same result (summation order only). NEAR_INLOOP = the old structure.
   // The pixel's own directLight is item -1 of the same loop (one directLight call site for pixel + hits, run by
   // every lane at k=-1); shade() picks it up from gDirect. Bit-identical to calling directLight at each site.
+#ifdef NEAR_DL_ALL
   for(int k=-1;k<16;k++){
     if(k>=nq) break;
     vec3 sp=pn, sn=n, alb=vec3(1), L=vec3(0);
+#ifdef SKIP_NEARHIT
+    if(k>=0) break;
+#endif
     if(k>=0){
       vec3 q=hq[k]; vec2 m=map(q); vec3 em; float ro,me; material(q,m.y,alb,em,ro,me);
       L=isDirectLight(m.y)?vec3(0):em;
@@ -177,9 +185,44 @@ vec3 nearTrace(vec3 pn, vec3 n, int nr, float rot1, float rot2, out float occ){
     }
     Lh+=L;
   }
+#else
+  // directLight (the shadow marches) for ONE hit per pixel per frame, chosen uniformly by rot3 and weighted by the
+  // hit count: an unbiased estimate of the sum over hits that the temporal accumulation averages out. Every hit
+  // still gets its emission + irrAt. The pixel's own directLight and the chosen hit's share one call site (two
+  // coherent iterations) instead of up to nr divergent ones. NEAR_DL_ALL (URL nearDL=all) = every hit, exact.
+  int js=min(int(rot3*float(nq)),nq-1); vec3 jp=pn, jn=n, ja=vec3(0);
+  for(int k=0;k<16;k++){
+    if(k>=nq) break;
+#ifdef SKIP_NEARHIT
+    break;
+#endif
+    vec3 q=hq[k], alb, em; vec2 m=map(q); float ro,me; material(q,m.y,alb,em,ro,me);
+    vec3 L=isDirectLight(m.y)?vec3(0):em;
+    if(dot(alb,alb)>0.){
+      vec3 sn=calcN(q), sp=q+sn*.01;
+#ifndef SKIP_NEARIRR
+      L+=alb/PI*irrAt(sp,sn,false);
+#endif
+      if(k==js){ jp=sp; jn=sn; ja=alb/PI*float(nq); }
+    }
+    Lh+=L;
+  }
+  for(int k=-1;k<1;k++){
+    if(k==0 && dot(ja,ja)==0.) break;
+    vec3 Ed=vec3(0);
+#ifdef SKIP_NEARDL
+    if(k<0)
+#endif
+    Ed=directLight(k<0?pn:jp,k<0?n:jn);
+    if(k<0){ gDirect=Ed; gHasDirect=true; } else Lh+=ja*Ed;
+  }
+#endif
 #endif
   occ=nh/float(nr);
   vec3 Lf=nh<float(nr)?radLevelSum(lv,pn,n,dirs,w,nr):vec3(0);
+#ifdef SKIP_NEARMISS
+  Lf=vec3(0);
+#endif
   return PI*(Lh+Lf)/float(nr);
 }
 // Classic 5-tap SDF ambient occlusion along the normal over [0, d0] (comparison mode; treats occluders as black).
@@ -195,7 +238,7 @@ vec3 nearIndirect(vec3 p, vec3 pn, vec3 n){
 #ifdef NEAR_FIXED_NOISE
   fr=0.;   // vskip=fixednoise: same rays every frame (deterministic A/B image comparisons)
 #endif
-  vec3 E=nearTrace(pn,n,clamp(uNearRays,1,16),ign(px+fr),ign(px.yx+vec2(17,59)+fr),occ);
+  vec3 E=nearTrace(pn,n,clamp(uNearRays,1,16),ign(px+fr),ign(px.yx+vec2(17,59)+fr),ign(px*vec2(1,-1)+vec2(97,1023)+1.7*fr),occ);
   float cnt=0.; vec3 H=vec3(0);
   if(uNearHistOk){                                   // reproject: same surface point seen last frame?
     vec4 c=uPrevVP*vec4(p,1);
@@ -310,7 +353,7 @@ void main(){
 #elif DBG==7
   shade(p,rd,n,m.y,sp); c=tonemap(sp);
 #elif DBG==8
-  float occ; nearTrace(pb,n,16,.5,.5,occ); c=vec3(occ);   // near-field hit fraction within d0 (16 fixed rays)
+  float occ; nearTrace(pb,n,16,.5,.5,.5,occ); c=vec3(occ);   // near-field hit fraction within d0 (16 fixed rays)
 #endif
   oHist=gHist;
 #ifdef SH_COUNT
@@ -457,10 +500,11 @@ export function createViewer(gl, canvas, { scene, sdf, solver, createReference }
   // Profiling switches (see INTERFACES.md, Viewer): URL vskip=sun,lights,neardl,nearirr,gloss,vis,refl,legacy,...
   // or globalThis.VIEW_SKIP = 'sun,lights' at runtime. Defines SKIP_* in the view shader (directLight honours
   // SKIP_SUNSH / SKIP_LIGHTSH, only in viewer programs).
-  const SKIP_DEF = { sun: 'SKIP_SUNSH', lights: 'SKIP_LIGHTSH', neardl: 'SKIP_NEARDL', nearirr: 'SKIP_NEARIRR', gloss: 'SKIP_GLOSS', legacy: 'SHADOW_LEGACY', count: 'SH_COUNT', nearinloop: 'NEAR_INLOOP', fixednoise: 'NEAR_FIXED_NOISE' };
+  const SKIP_DEF = { sun: 'SKIP_SUNSH', lights: 'SKIP_LIGHTSH', neardl: 'SKIP_NEARDL', nearirr: 'SKIP_NEARIRR', gloss: 'SKIP_GLOSS', legacy: 'SHADOW_LEGACY', count: 'SH_COUNT', nearinloop: 'NEAR_INLOOP', fixednoise: 'NEAR_FIXED_NOISE',
+    neartr: 'SKIP_NEARTR', nearhit: 'SKIP_NEARHIT', nearmiss: 'SKIP_NEARMISS', neardlall: 'NEAR_DL_ALL', traceeager: 'TRACE_EAGER' };
   // URL shadow=legacy: the old softShadow loop in the view pass (solver.js; compare cost/image).
   const up = new URLSearchParams(location.search);
-  const urlSkip = [up.get('vskip'), up.get('shadow') === 'legacy' && 'legacy'].filter(Boolean).join(',');
+  const urlSkip = [up.get('vskip'), up.get('shadow') === 'legacy' && 'legacy', up.get('nearDL') === 'all' && 'neardlall'].filter(Boolean).join(',');
   const skipList = () => String(globalThis.VIEW_SKIP ?? urlSkip).split(',').map(s => s.trim()).filter(Boolean);
   const progs = new Map();          // `${DBG}:${PRIMARY}:${defines}` -> program | Error
   function prog(dbg, prim, defs = '') {

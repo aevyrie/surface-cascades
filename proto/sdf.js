@@ -160,8 +160,16 @@ float trace(vec3 ro, vec3 rd, float tmin, float tmax){
   // grazing rays: near-surface steps are floored at 1/8 voxel (the trilinear field has no detail below that),
   // and the step budget is generous; running out counts as a hit (occluded), never as a miss.
   float hmin=.125*uSdfH;
+  // sceneDynamic is re-evaluated only when its 1-Lipschitz lower bound (value at tE minus distance marched since)
+  // drops to the static distance; above it min(static, dynamic) = static exactly. TRACE_EAGER = old loop.
+  float dyn=-1e9, tE=tmin;
   for(int i=0;i<192;i++){
+#ifdef TRACE_EAGER
     float d=mapD(ro+rd*t);
+#else
+    vec3 q=ro+rd*t; float d=sdfStaticD(q);
+    if(dyn-(t-tE)<=d){ dyn=sceneDynamic(q).x; tE=t; d=min(d,dyn); }
+#endif
     if(d<.002) return t;
     t+=max(d,min(hmin,d*4.)); if(t>tmax) return -1.;
   }
