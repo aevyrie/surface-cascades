@@ -106,6 +106,17 @@ pub fn bind_group(device: &wgpu::Device, label: &str, layout: &wgpu::BindGroupLa
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries: &entries })
 }
 
+/// bind_group, numbering by position but leaving out the binding numbers in `skip` (their entries are placeholders).
+pub fn bind_group_skip(device: &wgpu::Device, label: &str, layout: &wgpu::BindGroupLayout, res: &[wgpu::BindingResource], skip: &[u32]) -> wgpu::BindGroup {
+    let entries: Vec<_> = res
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !skip.contains(&(*i as u32)))
+        .map(|(i, r)| wgpu::BindGroupEntry { binding: i as u32, resource: r.clone() })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries: &entries })
+}
+
 /// Storage buffer initialised from `data` (padded to at least 16 bytes so empty levels still bind).
 pub fn storage_init<T: Pod>(device: &wgpu::Device, label: &str, data: &[T]) -> wgpu::Buffer {
     let mut bytes = bytemuck::cast_slice::<T, u8>(data).to_vec();

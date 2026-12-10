@@ -29,24 +29,25 @@ struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }
 @group(0) @binding(0) var<uniform> frame: Frame;
 // All levels concatenated (see solver.rs): cell -> global probe index, probe pos/nrm, probe data (5 per probe).
 @group(0) @binding(1) var<storage, read> g_index: array<i32>;
-@group(0) @binding(2) var<storage, read> g_pos: array<vec4f>;
-@group(0) @binding(3) var<storage, read> g_nrm: array<vec4f>;
+// g_pn: probe positions [0, N), probe normals [N, 2N) (N = lvl.num.y), then mesh materials (2 vec4 each) — one
+// binding instead of three (WebGPU allows 10 storage buffers per stage).
+@group(0) @binding(2) var<storage, read> g_pn: array<vec4f>;
 @group(0) @binding(4) var<storage, read> g_irr: array<vec4f>;   // probe data (previous frame inside the solver; dummy in the irradiance pass)
 // Baked static SDF (mesh scenes; 1x1x1 dummies otherwise), see sdf_baked.wgsl.
 struct MeshMat { alb_rough: vec4f, em_metal: vec4f }
 @group(0) @binding(5) var sdf_vol: texture_3d<f32>;               // signed distance (R16Float, linear filtered)
 @group(0) @binding(6) var sdf_mat: texture_3d<u32>;               // material index per voxel
 @group(0) @binding(7) var sdf_samp: sampler;
-@group(0) @binding(8) var<storage, read> mesh_mats: array<MeshMat>;
 const MAXLV: i32 = 8;
 struct Levels {
   a: array<vec4i, 8>,   // (r, radiance base texel, global probe base, probe count)
   b: array<vec4i, 8>,   // (nx, ny, nz, index offset)
   c: array<vec4f, 8>,   // (spacing, start, end, -)
-  num: vec4i,           // x = levels, y = total probes
+  num: vec4i,           // x = levels, y = total probes, z = mover cells start in g_index
   bmin: vec4f, bmax: vec4f,
 }
 @group(0) @binding(9) var<uniform> lvl: Levels;
+fn mesh_mat(i: u32) -> MeshMat { let o = 2 * lvl.num.y + 2 * i32(i); return MeshMat(g_pn[o], g_pn[o + 1]); }
 @group(0) @binding(10) var<storage, read> g_rad: array<vec4f>;  // merged radiance, all levels (dummy in the cascade passes)
 
 // Flattened invocation index for 1D dispatches that may be split over y.

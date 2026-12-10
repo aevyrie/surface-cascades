@@ -28,8 +28,10 @@ struct FOut { @location(0) o0: vec4f, @location(1) o1: vec4f, @location(2) o2: v
 @fragment
 fn fs(v: VOut) -> FOut {
   let f = mats[2u * v.mat]; let x = mats[2u * v.mat + 1u];
-  var alb = f; var flag = 0.;
-  if (x.x >= 0.) { alb = f * textureSample(base_tex, base_samp, v.uv, i32(x.x)); flag = 1.; }
+  // sample unconditionally (WebGPU requires textureSample in uniform control flow), then pick
+  let tx = textureSample(base_tex, base_samp, v.uv, max(i32(x.x), 0));
+  let textured = x.x >= 0.;
+  let alb = select(f, f * tx, textured); let flag = select(0., 1., textured);
   if (x.y >= 0. && alb.a < x.y) { discard; }                 // alphaMode MASK (and BLEND treated as MASK 0.5)
   var nf = normalize(cross(dpdx(v.p), dpdy(v.p)));
   if (dot(nf, ru.eye.xyz - v.p) < 0.) { nf = -nf; }          // two-sided: face the viewer

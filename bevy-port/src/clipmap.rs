@@ -356,7 +356,7 @@ impl FieldGpu {
                     continue;
                 }
                 lv.o = Some(o2);
-                let t0 = std::time::Instant::now();
+                let t0 = bevy::platform::time::Instant::now();
                 rebuild_lists(device, lv, &clip.bvh, &clip.statics, &clip.l1, &clip.store_view);
                 lists_ms += t0.elapsed().as_secs_f64() * 1e3;
                 let n = IVec3::splat(CLIP_N);

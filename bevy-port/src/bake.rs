@@ -120,7 +120,7 @@ pub fn make_grid(lo: Vec3, size: Vec3, res: u32, voxel: Option<f32>) -> (Vec3, f
 /// Analytic scenes: sample the CPU distance function at every voxel centre (proto bakes sceneStatic on the GPU and
 /// reads it back; the Rust scene functions are ports of the same JS/GLSL). Material ids are baked on the GPU.
 pub fn bake_analytic(sdf: fn(Vec3) -> f32, lo: Vec3, size: Vec3, res: u32, voxel: Option<f32>) -> Volume {
-    let t0 = std::time::Instant::now();
+    let t0 = bevy::platform::time::Instant::now();
     let (min, h, dims) = make_grid(lo, size, res, voxel);
     let [nx, ny, _] = dims;
     let dist: Vec<f32> = (0..dims[0] * dims[1] * dims[2])
@@ -162,7 +162,7 @@ pub fn bake_grid(
     dims: [usize; 3],
     opts: &BakeOpts,
 ) -> Volume {
-    let t0 = std::time::Instant::now();
+    let t0 = bevy::platform::time::Instant::now();
     let outside = opts.outside;
     let [nx, ny, nz] = dims;
     let n = nx * ny * nz;

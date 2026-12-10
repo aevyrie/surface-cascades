@@ -19,7 +19,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let A = lvl.a[lv]; let k = g - A.z; let r = A.x; let b = max(r / i32(RN), 1);
   let d = oct_dec((vec2f(uv) + .5) / f32(RN) * 2. - 1.);
   var q: vec3f;
-  let tt = trace_i(g_pos[g].xyz, d, 0., lvl.c[lv].y, &q);
+  let tt = trace_i(g_pn[g].xyz, d, 0., lvl.c[lv].y, &q);
   var L = vec3f(0.);
   if (tt >= 0.) { L = shade_hit(q); }
   else {

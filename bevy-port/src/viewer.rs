@@ -123,10 +123,8 @@ impl ViewPasses {
             "view group1",
             &[
                 storage_tex_entry(0, OUT_FORMAT),
-                storage_entry(1, false),
                 uniform_entry(2),
-                storage_entry(3, true),
-                storage_entry(4, false),
+                storage_entry(3, false),
                 gtex(5),
                 gtex(6),
                 gtex(7),
@@ -136,7 +134,7 @@ impl ViewPasses {
         let ov_layout = layout(
             device,
             "overlay group1",
-            &[storage_tex_entry(0, OUT_FORMAT), storage_entry(1, false), storage_entry(2, true), uniform_entry(3)],
+            &[storage_tex_entry(0, OUT_FORMAT), storage_entry(1, true), storage_entry(2, true), uniform_entry(3)],
         );
         // the viewer reads the mover probes (solver passes keep the identity stub)
         const STUB: &str = "fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f { return E; }\nfn mover_at(p: vec3f, n: vec3f) -> bool { return false; }\n";
@@ -182,7 +180,7 @@ impl ViewPasses {
             if self.view_pipes.contains_key(&key) {
                 continue;
             }
-            let t0 = std::time::Instant::now();
+            let t0 = bevy::platform::time::Instant::now();
             let wg = if b { self.view_ab.as_ref().unwrap().2 } else { self.view_wg };
             let mut src = self.view_src.replace(WG0, &format!("@compute @workgroup_size({}, {})", wg.0, wg.1));
             if let (true, Some((from, to, _))) = (b, &self.view_ab) {
@@ -212,7 +210,8 @@ impl ViewPasses {
             prev_up: pc[2].extend(0.0).to_array(),
             prev_fw: pc[3].extend(0.0).to_array(),
             near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), f.near_hist.clamp(1, 31)],
-            misc: [self.frame_no, ok, f.primary, 0],
+            // w: which half of the history buffer is read this frame (the bind group encode uses: cur after the flip)
+            misc: [self.frame_no, ok, f.primary, (self.cur ^ 1) as u32],
             near_dist: [f.near_dist, 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.view_u, 0, bytemuck::bytes_of(&u));
@@ -242,26 +241,27 @@ impl ViewPasses {
             return;
         }
         let npx = res.x as u64 * res.y as u64;
-        let depth = storage_zeroed(device, "view depth", npx * 4);
-        let hist = [storage_zeroed(device, "near hist A", npx * 16), storage_zeroed(device, "near hist B", npx * 16)];
+        // near-trace history, both halves (read one, write the other: vu.misc.w); depth lives in hdr.w
+        let hist = storage_zeroed(device, "near hist", 2 * npx * 16);
         let gbuf = GBuffer::new(device, if self.raster.is_some() { res } else { UVec2::ONE });
         let hdr = storage_zeroed(device, "view hdr", npx * 16);
-        let mk = |a: usize| {
-            bind_group(
+        let mk = |_a: usize| {
+            bind_group_skip(
                 device,
                 "view",
                 &self.view_layout,
                 &[
                     wgpu::BindingResource::TextureView(view),
-                    depth.as_entire_binding(),
+                    hist.as_entire_binding(), // 1: unused (skipped)
                     self.view_u.as_entire_binding(),
-                    hist[a].as_entire_binding(),
-                    hist[1 - a].as_entire_binding(),
+                    hist.as_entire_binding(),
+                    hist.as_entire_binding(), // 4: unused (skipped)
                     wgpu::BindingResource::TextureView(&gbuf.views[0]),
                     wgpu::BindingResource::TextureView(&gbuf.views[1]),
                     wgpu::BindingResource::TextureView(&gbuf.views[2]),
                     hdr.as_entire_binding(),
                 ],
+                &[1, 4],
             )
         };
         let bg_view = [mk(0), mk(1)];
@@ -275,7 +275,7 @@ impl ViewPasses {
                     device,
                     "overlay",
                     &self.ov_layout,
-                    &[wgpu::BindingResource::TextureView(view), depth.as_entire_binding(), c.pos.as_entire_binding(), u.as_entire_binding()],
+                    &[wgpu::BindingResource::TextureView(view), hdr.as_entire_binding(), c.pos.as_entire_binding(), u.as_entire_binding()],
                 )
             })
             .collect();
@@ -285,7 +285,7 @@ impl ViewPasses {
             &self.ov_layout,
             &[
                 wgpu::BindingResource::TextureView(view),
-                depth.as_entire_binding(),
+                hdr.as_entire_binding(),
                 solver.movers.link.as_entire_binding(),
                 self.ov_mover_u.as_entire_binding(),
             ],
@@ -389,6 +389,132 @@ pub struct Controls {
     last_time: f64,
 }
 
+/// Proto debug view keys (DEBUG_VIEWS in proto/viewer.js), in the order of this port's DEBUG_VIEWS.
+pub const DEBUG_KEYS: [&str; 9] = ["", "irr", "light", "direct", "spec", "pnormal", "count", "normal", "nearocc"];
+
+/// Latest UI snapshot (JSON, see ui_snapshot), read by the web page.
+pub static UI_STATE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Controls (proto URL names) and HUD stats as JSON for the web page.
+fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res: UVec2, fps: f64, ft: f64) -> serde_json::Value {
+    let mut passes: Vec<(usize, String, f64)> = p.passes.iter().map(|((i, l), ms)| (*i, l.clone(), *ms)).collect();
+    passes.sort_by_key(|x| x.0);
+    serde_json::json!({
+        "scene": cfg.scene_key, "name": cfg.scene_name, "res": [res.x, res.y], "fps": fps, "frameMs": ft,
+        "buildMs": cfg.build_ms, "raster": cfg.raster, "levels": cfg.levels,
+        "cascades": cfg.cascades.iter().map(|ci| serde_json::json!({"s": ci.s, "dirs": ci.r * ci.r, "probes": ci.n,
+            "rays": ci.n as u64 * (ci.r * ci.r) as u64})).collect::<Vec<_>>(),
+        "passes": passes.iter().map(|(_, l, ms)| serde_json::json!([l, ms])).collect::<Vec<_>>(),
+        "gpuTotal": p.total_ms, "timer": p.samples > 0,
+        "ref": {"spp": p.ref_samples, "res": p.ref_res, "paths": p.ref_paths, "err": p.ref_err},
+        "fly": c.fly, "speed": c.speed,
+        "controls": {
+            "interp": INTERP_MODES[c.interp as usize], "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
+            "direct": c.direct, "refl": c.refl, "expo": c.expo, "near": c.near, "nearRays": c.near_rays,
+            "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodR": c.lod_r, "lodRR": c.lod_rr,
+            "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
+            "moverContact": c.mover_contact, "freezeCascades": c.freeze, "freeze": c.time_frozen.is_some(),
+            "probes": c.probes, "debug": DEBUG_KEYS[(c.debug as usize).min(DEBUG_KEYS.len() - 1)],
+            "view": crate::reference::VIEWS[c.view as usize], "diff": if c.diff_abs { "abs" } else { "rel" },
+            "diffScale": c.diff_scale, "split": c.split, "cam": if c.fly { "fly" } else { "orbit" }, "hud": c.hud,
+        },
+    })
+}
+
+/// Settings queued by the web page (or anything else) for `apply_queued`.
+pub static SETTINGS_QUEUE: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Apply one runtime setting by its proto URL name (index.html controls). Returns false for an unknown key/value.
+pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -> bool {
+    let b = || v != "0" && v != "false";
+    let f = || v.parse::<f32>().ok();
+    let u = || v.parse::<u32>().ok();
+    match key {
+        "interp" => match INTERP_MODES.iter().position(|m| *m == v) { Some(i) => c.interp = i as u32, None => return false },
+        "temporal" => match f() { Some(x) => c.temporal = x.clamp(0.0, 0.99), None => return false },
+        "bounce" => c.bounce = b(),
+        "light" => c.light_on = b(),
+        "direct" => c.direct = b(),
+        "refl" => c.refl = b(),
+        "expo" => match f() { Some(x) => c.expo = x.max(0.01), None => return false },
+        "near" => match u() { Some(x) if x <= 2 => c.near = x, _ => return false },
+        "nearRays" | "near-rays" => match u() { Some(x) => c.near_rays = x.clamp(1, 16), None => return false },
+        "primary" => c.primary_sdf = v == "sdf",
+        "lod" => c.lod = b(),
+        "lodR" | "lod-r" => match f() { Some(x) => c.lod_r = x.max(0.5), None => return false },
+        "lodRR" | "lod-rr" => match u() { Some(x) => c.lod_rr = x, None => return false },
+        "lodRate" | "lod-rate" => match f() { Some(x) => c.lod_rate = x.max(1.0), None => return false },
+        "lodHit" | "lod-hit" => c.lod_hit_c0 = v == "c0",
+        "movers" => c.movers = b(),
+        "moverContact" | "mover-contact" => match f() { Some(x) => c.mover_contact = x.max(0.0), None => return false },
+        "freezeCascades" | "freeze-cascades" => c.freeze = b(), // key F: stop updating the cascades
+        // proto freeze=<ms>: animation time frozen at that value ("1" = now, "0"/"" = running)
+        "freeze" | "freezeTime" | "freeze-time" => {
+            c.time_frozen = match v {
+                "" | "0" | "off" => None,
+                "1" | "on" => Some(c.last_time),
+                ms => Some(ms.parse().unwrap_or(c.last_time)),
+            }
+        }
+        "probes" => match v.parse::<i32>() { Ok(x) => c.probes = x.clamp(-1, cfg.levels as i32 - 1), Err(_) => return false },
+        "debug" => match DEBUG_KEYS.iter().position(|k| *k == v).or_else(|| v.parse::<usize>().ok().filter(|&i| i < DEBUG_VIEWS.len())) {
+            Some(i) => c.debug = i as u32,
+            None => return false,
+        },
+        "view" => match crate::reference::VIEWS.iter().position(|k| *k == v) { Some(i) => c.view = i as u32, None => return false },
+        "diff" => c.diff_abs = v == "abs",
+        "diffScale" | "diff-scale" => match f() { Some(x) => c.diff_scale = x.max(0.01), None => return false },
+        "split" => match f() { Some(x) => c.split = x.clamp(0.0, 1.0), None => return false },
+        "cam" => c.set_fly(v == "fly"),
+        "hud" => c.hud = b(),
+        "camReset" => {
+            let fly = c.fly;
+            reset_camera(c, cfg);
+            c.set_fly(fly);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Camera back to the scene's initial pose (proto viewer.reset).
+fn reset_camera(c: &mut Controls, cfg: &ViewerConfig) {
+    let mut k = cfg.camera;
+    if let Some(eye) = k.eye {
+        let d = eye - k.target;
+        k.dist = d.length().max(1e-3);
+        k.yaw = d.x.atan2(d.z);
+        k.pitch = (d.y / k.dist).clamp(-1.0, 1.0).asin();
+    }
+    c.fly = false;
+    c.target = k.target;
+    c.yaw = k.yaw;
+    c.pitch = k.pitch;
+    c.dist = k.dist;
+    c.sync_eye();
+    if k.eye.is_some() || cfg.diag > 15.0 {
+        c.set_fly(true);
+    }
+}
+
+/// Settings from the command line / URL (once) and from SETTINGS_QUEUE (every frame).
+fn apply_queued(mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, mut first: Local<bool>) {
+    if !*first {
+        *first = true;
+        for (k, v) in &cfg.opts.settings {
+            if !apply_setting(&mut c, &cfg, k, v) {
+                warn!("unknown setting {k}={v}");
+            }
+        }
+    }
+    let q = std::mem::take(&mut *SETTINGS_QUEUE.lock().unwrap());
+    for (k, v) in q {
+        if !apply_setting(&mut c, &cfg, &k, &v) {
+            warn!("unknown setting {k}={v}");
+        }
+    }
+}
+
 /// proto dirOf: direction from the target toward the eye for orbit angles.
 fn dir_of(yaw: f32, pitch: f32) -> Vec3 {
     Vec3::new(pitch.cos() * yaw.sin(), pitch.sin(), pitch.cos() * yaw.cos())
@@ -443,6 +569,8 @@ pub struct ViewerConfig {
 /// Command-line overrides for the initial UI state, plus the scripted screenshot mode.
 #[derive(Clone, Default)]
 pub struct CliOpts {
+    /// runtime settings by proto URL name (`--key value` not known to the CLI, URL params): applied after setup
+    pub settings: Vec<(String, String)>,
     pub interp: Option<String>,
     /// --vskip refl: reflections start off
     pub no_refl: bool,
@@ -517,7 +645,7 @@ impl Plugin for ViewerPlugin {
             .insert_resource(self.frame.clone())
             .insert_resource(PerfRes(self.perf.clone()))
             .add_systems(Startup, setup)
-            .add_systems(Update, (keys, orbit, bench_frame, (resize_output, publish_state).chain(), hud, auto_shot).chain());
+            .add_systems(Update, (apply_queued, keys, orbit, bench_frame, (resize_output, publish_state).chain(), hud, auto_shot).chain());
     }
 }
 
@@ -560,7 +688,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         movers: o.movers.unwrap_or(true),
         mover_contact: o.mover_contact.unwrap_or(0.0),
         freeze: false,
-        hud: true,
+        hud: !cfg!(target_arch = "wasm32"), // web: the page shows its own HUD
         view: o.view.unwrap_or(0),
         diff_abs: o.diff_abs,
         diff_scale: o.diff_scale.unwrap_or(0.5),
@@ -851,6 +979,13 @@ fn hud(
     mut text: Single<(&mut Text, &mut Visibility), With<HudText>>,
 ) {
     *text.1 = if c.hud { Visibility::Inherited } else { Visibility::Hidden };
+    {
+        // UI snapshot for the web page (controls + stats), a few times a second
+        let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
+        let ft = diags.get(&FrameTimeDiagnosticsPlugin::FRAME_TIME).and_then(|d| d.smoothed()).unwrap_or(0.0);
+        let res = shared.0.lock().unwrap().res;
+        *UI_STATE.lock().unwrap() = ui_snapshot(&c, &cfg, &perf.0.lock().unwrap(), res, fps, ft).to_string();
+    }
     if !c.hud {
         return;
     }

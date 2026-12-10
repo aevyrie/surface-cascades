@@ -2,7 +2,7 @@
 fn mv_cell(m: i32, c: vec3i) -> i32 {
   let D = mu.dims[m];
   if (any(c < vec3i(0)) || any(c >= D.xyz)) { return -1; }
-  return mv_cells[D.w + c.x + D.x * (c.y + D.y * c.z)];
+  return g_index[lvl.num.z + D.w + c.x + D.x * (c.y + D.y * c.z)];
 }
 fn mv_dat(k: i32, i: i32) -> vec4f { return mv_data[k * 5 + i]; }
 // Irradiance at local point pl / normal nl from mover m's probes. sh=false: like irr_lv (cosine irradiance about

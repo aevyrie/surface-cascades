@@ -42,7 +42,7 @@ fn clip_id(p: vec3f, lv: i32) -> f32 {
 }
 fn sdf_baked(p: vec3f) -> vec2f { var h: f32; var lv: i32; let d = clip_dh(p, &h, &lv); return vec2f(d, clip_id(p, lv)); }
 fn mesh_material(id: f32) -> Material {
-  let m = mesh_mats[u32(id + .5)];
+  let m = mesh_mat(u32(id + .5));
   return Material(m.alb_rough.rgb, m.em_metal.rgb, m.alb_rough.a, m.em_metal.a);
 }
 fn map(p: vec3f) -> vec2f { sdf_in_map = true; let r = op_u(sdf_baked(p), scene_dynamic(p)); sdf_in_map = false; return r; }

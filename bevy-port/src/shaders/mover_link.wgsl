@@ -31,7 +31,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       let tw = mix(1. - f, f, vec3f(oo)); let tri = tw.x * tw.y * tw.z;
       idx[j] = f32(pk); w[j] = select(0., tri, pk >= 0); wv[j] = w[j];
       if (vis && pk >= 0) {
-        let dv = g_pos[pk].xyz - P; let L = length(dv);
+        let dv = g_pn[pk].xyz - P; let L = length(dv);
         if (L > 1e-3 && trace(P, dv / L, 0., L - .01) >= 0.) { wv[j] = 0.; }
       }
       sw += w[j]; sv += wv[j];

@@ -57,7 +57,7 @@ impl MoverInit {
 /// Place each probe-carrying mover's cascade-0 probes in its local frame.
 /// `extra` = mesh movers' (mover index, local sdf, local bounds) from the SDF provider.
 pub fn place(scene: &Scene, extra: &[crate::sdf::MoverSdf]) -> MoverInit {
-    let t0 = std::time::Instant::now();
+    let t0 = bevy::platform::time::Instant::now();
     let mut out = MoverInit { names: vec![], mats: vec![], poses: vec![], grids: vec![], cells: vec![], loc: vec![], place_ms: 0.0 };
     type Sdf = std::sync::Arc<dyn Fn(Vec3) -> f32 + Send + Sync>;
     let list: Vec<(&MoverDef, Sdf, Bounds)> = scene

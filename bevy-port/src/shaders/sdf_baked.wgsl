@@ -26,7 +26,7 @@ fn sdf_baked(p: vec3f) -> vec2f {
   return vec2f(d, f32(id));
 }
 fn mesh_material(id: f32) -> Material {
-  let m = mesh_mats[u32(id + .5)];
+  let m = mesh_mat(u32(id + .5));
   return Material(m.alb_rough.rgb, m.em_metal.rgb, m.alb_rough.a, m.em_metal.a);
 }
 

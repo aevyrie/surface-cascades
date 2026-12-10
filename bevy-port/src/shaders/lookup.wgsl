@@ -34,7 +34,7 @@ fn irr_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
       let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
       let k = cell_probe(lv, b + o); if (k < 0) { continue; }
       let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
-      let fr = smoothstep(-s, 0., dot(g_pos[k].xyz - p, n));   // prefer probes in front of the surface
+      let fr = smoothstep(-s, 0., dot(g_pn[k].xyz - p, n));   // prefer probes in front of the surface
       let w = tri * (.05 + fr);
       acc += w * sh_irr(k, n); ws += w;
     }
@@ -52,7 +52,7 @@ fn irr_lv(lv: i32, p: vec3f, n: vec3f, vis: bool) -> vec3f {
   for (var j = 0; j < 8; j++) {
     let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
     let k = cell_probe(lv, b + o); if (k < 0) { continue; }
-    let pp = g_pos[k].xyz; let pn = g_nrm[k].xyz;
+    let pp = g_pn[k].xyz; let pn = g_pn[lvl.num.y + k].xyz;
     let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
     let nd = max(dot(n, pn), 0.);
     var w = tri * nd * nd * smoothstep(-.75 * s0, -.25 * s0, dot(pp - p, n));
@@ -92,7 +92,7 @@ fn probe_count_at(p: vec3f, n: vec3f, vis: bool) -> i32 {
   let g = (p - frame.grid_min.xyz) / lvl.c[0].x - .5; let b = vec3i(floor(g)); var cnt = 0;
   for (var j = 0; j < 8; j++) {
     let k = cell_probe(0, b + vec3i(j & 1, (j >> 1) & 1, j >> 2)); if (k < 0) { continue; }
-    let pp = g_pos[k].xyz; if (dot(n, g_nrm[k].xyz) <= 0.) { continue; }
+    let pp = g_pn[k].xyz; if (dot(n, g_pn[lvl.num.y + k].xyz) <= 0.) { continue; }
     if (vis) { let a = p + n * .02; let dv = pp - a; let L = length(dv); if (L > .02 && trace(a, dv / L, 0., L - .01) >= 0.) { continue; } }
     cnt++;
   }
@@ -102,7 +102,7 @@ fn probe_normal_at(p: vec3f) -> vec3f {
   let g = (p - frame.grid_min.xyz) / lvl.c[0].x - .5; let b = vec3i(floor(g)); var best = 1e9; var r = vec3f(0.);
   for (var j = 0; j < 8; j++) {
     let k = cell_probe(0, b + vec3i(j & 1, (j >> 1) & 1, j >> 2)); if (k < 0) { continue; }
-    let d = length(g_pos[k].xyz - p); if (d < best) { best = d; r = g_nrm[k].xyz; }
+    let d = length(g_pn[k].xyz - p); if (d < best) { best = d; r = g_pn[lvl.num.y + k].xyz; }
   }
   return r;
 }
@@ -198,7 +198,7 @@ fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec4f {
     let gk = cell_probe(lv, b + o); if (gk < 0) { continue; }
     let base = A.y + (gk - A.z) * r * r;
     let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
-    let nd = max(dot(n, g_nrm[gk].xyz), 0.);
+    let nd = max(dot(n, g_pn[lvl.num.y + gk].xyz), 0.);
     let w = tri * nd * nd + 1e-4 * tri;
     let s = mix(mix(rad_texel(base, r, i0), rad_texel(base, r, vec2i(i1.x, i0.y)), fu.x),
                 mix(rad_texel(base, r, vec2i(i0.x, i1.y)), rad_texel(base, r, i1), fu.x), fu.y);
@@ -254,7 +254,7 @@ fn rad_level_sum(lv: i32, p: vec3f, n: vec3f, dirs_in: array<vec3f, 16>, w_in: a
     let gk = cell_probe(lv, b + o); if (gk < 0) { continue; }
     let base = A.y + (gk - A.z) * r * r;
     let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
-    let nd2 = max(dot(n, g_nrm[gk].xyz), 0.);
+    let nd2 = max(dot(n, g_pn[lvl.num.y + gk].xyz), 0.);
     let wp = tri * nd2 * nd2 + 1e-4 * tri;
     var s = vec3f(0.);
     for (var i = 0; i < nd; i++) { if (w[i] > 0.) { s += w[i] * rad_bilin(base, r, uv[i]); } }
@@ -274,7 +274,7 @@ fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 
     let gk = cell_probe(lv, b + o); if (gk < 0) { continue; }
     let base = A.y + (gk - A.z) * r * r;
     let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
-    let nd2 = max(dot(n, g_nrm[gk].xyz), 0.);
+    let nd2 = max(dot(n, g_pn[lvl.num.y + gk].xyz), 0.);
     let wp = tri * nd2 * nd2 + 1e-4 * tri;
     var s = vec3f(0.);
     for (var i = 0; i < nd; i++) { if ((miss & (1u << u32(i))) != 0u) { s += rad_bilin(base, r, (*uv)[i]); } }

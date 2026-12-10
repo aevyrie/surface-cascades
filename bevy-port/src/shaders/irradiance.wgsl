@@ -23,7 +23,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let A = lvl.a[lv]; var r = A.x; var base = A.y + (g - A.z) * r * r;
   let near = iu.list.w != 0u;
   if (near) { r = 8; base = (g - i32(iu.near.x)) * 64; }
-  let n = g_nrm[g].xyz;
+  let n = g_pn[lvl.num.y + g].xyz;
   // Octahedral texels are not equal-area: weight by texel solid angle ~ 1/|v|³ (v on the L1 octahedron) and
   // normalise so a uniform field integrates exactly (slot 0: E = π × cosine-weighted mean radiance).
   var E0 = vec3f(0.); var E1 = vec3f(0.); var Ex = vec3f(0.); var Ey = vec3f(0.); var Ez = vec3f(0.);

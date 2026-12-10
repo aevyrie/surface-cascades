@@ -207,7 +207,7 @@ fn mover_sdfs(lib: &Arc<FieldLib>, mv: &[(MeshMover, usize, Bounds)]) -> Vec<Mov
 
 /// Clipmap mode (port of createClipmapSdf in proto/sdf.js).
 fn clipmap_provider(scene: &Scene, mesh: &crate::mesh::TriMesh, outside: &[Vec3], o: &SdfOpts) -> SdfProvider {
-    let t0 = std::time::Instant::now();
+    let t0 = bevy::platform::time::Instant::now();
     let b = scene.bounds;
     let ext = b.size.max_element();
     let h0 = o.clip_voxel.or(scene.mesh.as_ref().and_then(|m| m.clip_voxel)).unwrap_or((ext / 512.0).max(0.01));

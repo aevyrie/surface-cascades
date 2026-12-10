@@ -6,7 +6,7 @@ description = "Surface-attached radiance cascades (Bevy port of proto/)"
 publish = false
 
 [dependencies]
-bevy = "0.20.1"
+bevy = { version = "0.20.1", default-features = false, features = ["default_app", "default_platform", "2d_bevy_render", "ui_api", "ui_bevy_render"] }   # no 3d/pbr, audio, picking, scene
 # Same major as bevy_render's wgpu, so the types unify. Used directly for compute pipelines and timestamp queries.
 wgpu = { version = "30", default-features = false, features = ["wgsl"] }
 bytemuck = { version = "1", features = ["derive"] }
@@ -25,3 +25,17 @@ opt-level = 3
 
 [profile.release]
 debug = false
+
+# Web build: stripped, thin LTO (web/build.sh). Speed over size: the bakes run in the page.
+[profile.web]
+inherits = "release"
+strip = true
+lto = "thin"
+
+# Web build (wasm32, WebGPU backend): see README "Web build".
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["webgpu"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Window", "Location", "Document", "Element", "HtmlElement", "Request", "RequestInit", "Response", "Headers", "console"] }

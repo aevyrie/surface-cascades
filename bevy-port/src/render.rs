@@ -60,7 +60,7 @@ fn prepare_gi(
     let wdev = device.wgpu_device();
     let Some(mut gi) = gi else {
         let Some(init) = init else { return };
-        let t0 = std::time::Instant::now();
+        let t0 = bevy::platform::time::Instant::now();
         let solver = Solver::new(wdev, &queue, &init);
         let view = ViewPasses::new(wdev, &queue, &solver.prelude.clone(), &solver, init.raster.as_ref(), (init.ref_opts, init.time_dep, init.diag), init.vskip);
         info!("GPU setup (buffers + pipeline compile): {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);

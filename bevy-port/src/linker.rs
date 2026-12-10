@@ -78,19 +78,13 @@ fn link_probe(sdf: &SdfFn, bounds: &Bounds, q: Vec3, p: &Level) -> (ParentLink, 
 
 /// Returns links[i] for i in 0..levels-1.
 pub fn link_parents(levels: &[Level], sdf: &SdfFn, bounds: &Bounds) -> Vec<Links> {
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    use rayon::prelude::*;
     (0..levels.len().saturating_sub(1))
         .map(|i| {
             let (c, p) = (&levels[i], &levels[i + 1]);
-            let chunk = c.n().div_ceil(threads).max(1);
-            let parts: Vec<Vec<(ParentLink, ParentLink)>> = std::thread::scope(|sc| {
-                let handles: Vec<_> = c
-                    .pos
-                    .chunks(chunk)
-                    .map(|qs| sc.spawn(move || qs.iter().map(|&q| link_probe(sdf, bounds, q, p)).collect::<Vec<_>>()))
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
+            // rayon: threads natively, the calling thread on wasm
+            let parts: Vec<Vec<(ParentLink, ParentLink)>> =
+                vec![c.pos.par_iter().map(|&q| link_probe(sdf, bounds, q, p)).collect::<Vec<_>>()];
             let (plain, vis) = parts.into_iter().flatten().unzip();
             Links { plain, vis }
         })

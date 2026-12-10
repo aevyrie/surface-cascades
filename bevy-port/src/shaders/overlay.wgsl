@@ -1,6 +1,6 @@
 // Probe overlay: splat each probe of the selected cascade as a disc, depth-tested against the view pass.
 @group(1) @binding(0) var out_tex: texture_storage_2d<rgba16float, write>;
-@group(1) @binding(1) var<storage, read_write> depth: array<f32>;
+@group(1) @binding(1) var<storage, read> depth: array<vec4f>;   // the view's hdr buffer: w = view depth
 @group(1) @binding(2) var<storage, read> o_pos: array<vec4f>;
 // mover = 1: o_pos is the mover link buffer (8 vec4 per probe, slot 0 = world pos, w = mover), drawn in col.rgb at
 // size col.w, skipping probes of inactive movers (proto movers.drawOverlay, MOVER_PROBE_COLOR)
@@ -31,7 +31,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       let o = vec2f(q) + .5 - c;
       if (dot(o, o) > rad * rad) { continue; }
       if (q.x < 0 || q.y < 0 || f32(q.x) >= res.x || f32(q.y) >= res.y) { continue; }
-      if (dist > depth[u32(q.y) * u32(res.x) + u32(q.x)] + .005) { continue; }
+      if (dist > depth[u32(q.y) * u32(res.x) + u32(q.x)].w + .005) { continue; }
       textureStore(out_tex, q, vec4f(col, 1.));
     }
   }

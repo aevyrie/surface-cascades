@@ -247,16 +247,13 @@ impl Solver {
                 uniform_entry(0),
                 storage_entry(1, true),
                 storage_entry(2, true),
-                storage_entry(3, true),
                 storage_entry(4, true),
                 tex3d_entry(5, wgpu::TextureSampleType::Float { filterable: true }),
                 tex3d_entry(6, wgpu::TextureSampleType::Uint),
                 sampler_entry(7),
-                storage_entry(8, true),
                 uniform_entry(9),
                 storage_entry(10, true),
                 uniform_entry(11),
-                storage_entry(12, true),
                 storage_entry(13, true),
                 storage_entry(14, true),
                 uniform_entry(15),
@@ -278,7 +275,6 @@ impl Solver {
         });
         let fields = crate::clipmap::FieldGpu::new(device, queue, init.fields.lock().unwrap().take(), &sdf_samp);
         let sdf_vol_view = fields.clip_view.clone().unwrap_or(sdf_vol_view);
-        let mesh_mats = storage_init(device, "mesh mats", &init.mesh_mats);
         let casc_layout = layout(
             device,
             "cascade group1",
@@ -311,13 +307,21 @@ impl Solver {
         }
         assert!(rad_base < i32::MAX as i64, "radiance buffer too large");
         let n_total = base as u32;
-        lu.num = [nl as i32, base, 0, 0];
+        // mover cells (mover_lookup.wgsl) follow the level index in g_index, from lvl.num.z: one storage binding fewer
+        let mover_cells_at = index_all.len() as i32;
+        if let Some(m) = init.movers.as_ref() {
+            index_all.extend_from_slice(&m.cells);
+        }
+        lu.num = [nl as i32, base, mover_cells_at, 0];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
         lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];
         let levels_u = uniform_init(device, "levels", &lu);
         let index = storage_init(device, "index all", &index_all);
-        let pos = storage_init(device, "pos all", &pos_all);
-        let nrm = storage_init(device, "nrm all", &nrm_all);
+        // positions, normals, mesh materials in one buffer (common.wgsl g_pn)
+        let mut pn_all = pos_all;
+        pn_all.extend_from_slice(&nrm_all);
+        pn_all.extend(init.mesh_mats.iter().flat_map(|m| [[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]]]));
+        let pos = storage_init(device, "pos+nrm+mats", &pn_all);
         let irr = storage_zeroed(device, "probe data", n_total as u64 * 5 * 16);
         let rad = storage_zeroed(device, "rad all", rad_base as u64 * 16);
         // LOD: per-frame work list, and RN×RN near-field tiles for every probe of level >= 1
@@ -365,7 +369,7 @@ impl Solver {
         let r0 = init.info[0].r;
         let mut movers = crate::movers::MoverGpu::new(device, init.movers.as_ref(), r0);
         let mk_g0x = |label: &str, irr_b: &wgpu::Buffer, rad_b: &wgpu::Buffer, mv_data: &wgpu::Buffer| {
-            bind_group(
+            bind_group_skip(
                 device,
                 label,
                 &g0_layout,
@@ -373,22 +377,23 @@ impl Solver {
                     frame.as_entire_binding(),
                     index.as_entire_binding(),
                     pos.as_entire_binding(),
-                    nrm.as_entire_binding(),
+                    pos.as_entire_binding(), // binding 3: unused (skipped)
                     irr_b.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&sdf_vol_view),
                     wgpu::BindingResource::TextureView(&sdf_mat_view),
                     wgpu::BindingResource::Sampler(&sdf_samp),
-                    mesh_mats.as_entire_binding(),
+                    pos.as_entire_binding(), // binding 8: unused (skipped)
                     levels_u.as_entire_binding(),
                     rad_b.as_entire_binding(),
                     movers.u.as_entire_binding(),
-                    movers.cells.as_entire_binding(),
+                    pos.as_entire_binding(), // binding 12: unused (skipped)
                     movers.loc.as_entire_binding(),
                     mv_data.as_entire_binding(),
                     fields.u.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&fields.pool_view),
                     fields.data.as_entire_binding(),
                 ],
+                &[3, 8, 12],
             )
         };
         let mk_g0 = |label: &str, irr_b: &wgpu::Buffer, rad_b: &wgpu::Buffer| mk_g0x(label, irr_b, rad_b, &movers.data);
@@ -396,7 +401,7 @@ impl Solver {
             // the bake writes the material volume, so group 0 must not bind it: use 1×1×1 dummies there
             let (dv, dm, _) = baked_textures(device, queue, None);
             let (dvv, dmv) = (dv.create_view(&Default::default()), dm.create_view(&Default::default()));
-            let g0_dummy = bind_group(
+            let g0_dummy = bind_group_skip(
                 device,
                 "g0 bake",
                 &g0_layout,
@@ -404,22 +409,23 @@ impl Solver {
                     frame.as_entire_binding(),
                     index.as_entire_binding(),
                     pos.as_entire_binding(),
-                    nrm.as_entire_binding(),
+                    pos.as_entire_binding(), // binding 3: unused (skipped)
                     irr.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&dvv),
                     wgpu::BindingResource::TextureView(&dmv),
                     wgpu::BindingResource::Sampler(&sdf_samp),
-                    mesh_mats.as_entire_binding(),
+                    pos.as_entire_binding(), // binding 8: unused (skipped)
                     levels_u.as_entire_binding(),
                     rad.as_entire_binding(),
                     movers.u.as_entire_binding(),
-                    movers.cells.as_entire_binding(),
+                    pos.as_entire_binding(), // binding 12: unused (skipped)
                     movers.loc.as_entire_binding(),
                     movers.data.as_entire_binding(),
                     fields.u.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&fields.pool_view),
                     fields.data.as_entire_binding(),
                 ],
+                &[3, 8, 12],
             );
             bake_ids(device, queue, &prelude, &g0_layout, &g0_dummy, b, &sdf_mat);
         }
@@ -723,6 +729,10 @@ fn bake_ids(
 fn specialize_static_lights(device: &wgpu::Device, queue: &wgpu::Queue, prelude: &str, n_mesh_mats: usize) -> String {
     const LINE: &str = "const STATIC_LIGHTS: bool = true;";
     assert!(prelude.contains(LINE), "STATIC_LIGHTS line missing from lookup.wgsl");
+    if cfg!(target_arch = "wasm32") {
+        // the web can't block on a readback: keep the conservative (always correct) default
+        return prelude.to_string();
+    }
     let n = if n_mesh_mats > 0 { n_mesh_mats } else { 1000 };
     let src = format!(
         "{prelude}\n@group(3) @binding(0) var<storage, read_write> sl_out: array<u32>;\n\

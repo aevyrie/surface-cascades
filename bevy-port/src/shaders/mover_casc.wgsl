@@ -33,7 +33,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     for (var t = 0; t < 8; t++) {
       if (idx[t] < 0. || ww[t] <= 0.) { continue; }
       let g = i32(idx[t] + .5);
-      var v = g_pos[g].xyz + d * Lend - P; let len = length(v); v /= max(len, 1e-5);
+      var v = g_pn[g].xyz + d * Lend - P; let len = length(v); v /= max(len, 1e-5);
       var tt = -1.; if (len > 1e-4) { tt = trace_i(P, v, 0., len, &q); }
       if (tt >= 0.) { L += ww[t] * shade_hit(q); a += ww[t]; } else { L += ww[t] * parent_rad(lv, g, ds); }
     }

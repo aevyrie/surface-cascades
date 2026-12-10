@@ -73,6 +73,48 @@ marches) instead of saving an image.
 `./shot.sh <name> <args...>` does the same, writing `shots/<name>.{png,log}`.
 A blank capture (window not composited yet) is retried for up to 300 frames.
 
+## Web build (wasm32 + WebGPU)
+
+```
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130   # must match Cargo.lock's wasm-bindgen
+./web/build.sh              # cargo build --profile web --target wasm32-unknown-unknown, wasm-bindgen → web/pkg, serve
+```
+
+Then open <http://localhost:8080/bevy-port/web/?scene=cornell> in Chrome (or any browser with WebGPU).
+`./web/build.sh --no-serve` only builds. The server is `python3 -m http.server` on the folder that contains
+`bevy-port/`, because the page fetches scene assets by workspace-relative paths.
+
+- **UI.** `web/index.html` and `web/app.js` give the proto control panel:
+  - scene;
+  - interpolation, temporal, bounce, light, direct, reflections, near field and rays, movers;
+  - LOD range and rates, freeze cascades, exposure;
+  - probe overlay, debug view, primary rays;
+  - view (rc / reference / split / diff), freeze time, diff mode and scale, split;
+  - camera (orbit or fly) and reset.
+
+  The right-hand HUD shows the cascade table, fps and per-pass GPU timestamps. All native keys and mouse controls work in the canvas; `H` toggles the in-canvas HUD. The panel follows changes made by keys.
+- **URL.** Every control is a URL parameter with the proto name, for example `?scene=sponza&debug=irr&probes=1&view=split&split=0.3&near=1&nearRays=8&expo=2&cam=fly`. Changes in the panel are written back to the URL, so a reload keeps them. A scene change reloads the page, as in proto. CLI flags also work as parameters, with the leading `--` dropped and camelCase allowed: `?scene=city&sdf=hybrid`.
+- **Scripting.** `window.rc.set(key, value)`, `rc.state()` (JSON) and `rc.catalog()`.
+- **Headless screenshots.** `node web/shot.mjs '<query>' out.png [seconds]` drives headless Chrome over DevTools, with no dependencies. It prints the page console. `EVAL='<js>'` runs JS halfway through. The `shots/web_*.png` files were made this way.
+- **Assets.** Assets are fetched over HTTP before startup: the glTF, its buffers and its images, in parallel. Analytic scenes need nothing.
+- **Size.** The wasm is about 56 MB, or 11 MB gzipped. The `web` profile strips it and uses thin LTO; Bevy runs without 3D/PBR, audio, picking or scene.
+
+**Works on the web:** every scene. Sponza and bistro-interior run in real time in Chrome on an M5; bistro-exterior and city run, but slowly. Also all debug views, the probe overlay, the reference / split / diff views, movers, raster primary rays and GPU timestamps (Chrome exposes `timestamp-query`).
+
+**Doesn't work, or differs:**
+- **Limits.** WebGPU allows 10 storage buffers per shader stage, and Chrome's adapter offers no more. Group 0 was merged to fit, natively too:
+  - probe position, normal and mesh materials are in one `g_pn`;
+  - mover cells are in `g_index`;
+  - the view history is a single buffer with two halves;
+  - view depth is in `hdr.w`.
+- **Threads.** Builds and bakes are single-threaded: rayon has no threads on wasm, so SDF bakes and probe placement are slower. City's probe build takes about 2.7 s, and large mesh bakes take seconds to minutes.
+- **No static-light probe.** The startup `STATIC_LIGHTS` probe needs a blocking GPU readback, so it is skipped and soft shadows always do the id lookups. They are slower than native on scenes with no static direct lights.
+- **Runtime shader checks.** The browser always applies them; native builds skip them. Expect the view pass to be about 1.5–2× native.
+- **Native-only tooling.** No `--bench`, `--bench all`, `bench/history.jsonl`, `--shot` or `--bake-only`, since there is no filesystem.
+- **Timestamps.** When the browser doesn't expose `timestamp-query`, the HUD says so and shows CPU frame time only.
+- **Memory.** wasm32 memory is limited to 4 GB. Bistro-exterior, at 2.8M triangles, fits.
+
 ## Scenes
 test-room, sponza, cornell, furnace, window-room, courtyard, city, tunnel, house, gallery, foliage,
 bistro-exterior, bistro-interior. Mesh scenes load the glTF from `../proto/assets/` (nothing is downloaded).

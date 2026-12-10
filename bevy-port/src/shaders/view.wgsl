@@ -2,7 +2,6 @@
 // frame.debug: 0 shaded, 1 irradiance, 2 lighting (white albedo), 3 direct only, 4 specular only,
 // 5 cascade-0 probe normals, 6 valid probe count, 7 surface normals, 8 near-field occlusion.
 @group(1) @binding(0) var out_tex: texture_storage_2d<rgba16float, write>;
-@group(1) @binding(1) var<storage, read_write> depth: array<f32>;
 struct ViewU {
   prev_eye: vec4f, prev_rt: vec4f, prev_up: vec4f, prev_fw: vec4f,   // previous frame's camera (near-trace reprojection)
   near: vec4u,       // mode (0 off, 1 trace, 2 SDF AO), rays, level, history max
@@ -10,13 +9,13 @@ struct ViewU {
   near_dist: vec4f,  // x = near distance factor
 }
 @group(1) @binding(2) var<uniform> vu: ViewU;
-@group(1) @binding(3) var<storage, read> hist_in: array<vec4f>;
-@group(1) @binding(4) var<storage, read_write> hist_out: array<vec4f>;
+// near-trace history, two halves of res.x*res.y: read half vu.misc.w, write the other
+@group(1) @binding(3) var<storage, read_write> hist: array<vec4f>;
 // raster G-buffer (mesh scenes): (pos, id), (n, valid), (albedo, textured)
 @group(1) @binding(5) var gb_pos: texture_2d<f32>;
 @group(1) @binding(6) var gb_nrm: texture_2d<f32>;
 @group(1) @binding(7) var gb_alb: texture_2d<f32>;
-@group(1) @binding(8) var<storage, read_write> hdr: array<vec4f>;   // linear radiance (reference diff/error views)
+@group(1) @binding(8) var<storage, read_write> hdr: array<vec4f>;   // linear radiance (reference diff/error views), w = depth
 
 // Same curve as the web version; gamma is applied by the sRGB swapchain instead of pow(1/2.2).
 fn tonemap(c: vec3f) -> vec3f { return 1. - exp(-max(c, vec3f(0.)) * frame.expo); }
@@ -180,7 +179,7 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
       let sx = dot(d, vu.prev_rt.xyz) / (z * frame.tan_h * res.x / res.y); let sy = dot(d, vu.prev_up.xyz) / (z * frame.tan_h);
       let q = vec2i(floor(vec2f(sx * .5 + .5, .5 - sy * .5) * res));
       if (all(q >= vec2i(0)) && all(q < vec2i(res))) {
-        let h = hist_in[q.y * i32(res.x) + q.x];
+        let h = hist[i32(vu.misc.w) * i32(res.x * res.y) + q.y * i32(res.x) + q.x];
         let dn = length(p - vu.prev_eye.xyz);
         if (h.a >= 0. && abs(floor(h.a / 32.) / 1024. - dn) < .01 + .02 * dn) { cnt = h.a % 32.; H = h.rgb; }
       }
@@ -282,9 +281,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (!hit.ok) {
     let cs = select(vec3f(.05, 0., .05), sky(rd), DBG == 0u);
     textureStore(out_tex, pix, vec4f(tonemap(cs), 1.));
-    hdr[di] = vec4f(cs, 1.);
-    depth[di] = 1e9;
-    hist_out[di] = vec4f(0., 0., 0., -1.);
+    hdr[di] = vec4f(cs, 1e9);   // w = view depth (overlay depth test)
+    hist[(1u - vu.misc.w) * u32(res.x * res.y) + di] = vec4f(0., 0., 0., -1.);
     return;
   }
   let p = hit.p; let n = hit.n; let m = vec2f(0., hit.id); let t = length(p - eye);
@@ -315,7 +313,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   }
   if (SH_COUNT) { c = g_sh_stat.xyz; c.z += 1e4 * g_sh_stat.w; textureStore(out_tex, pix, vec4f(g_sh_stat)); }
   else { textureStore(out_tex, pix, vec4f(tonemap(c), 1.)); }
-  hdr[di] = vec4f(c, 1.);
-  depth[di] = t;
-  hist_out[di] = g_hist;
+  hdr[di] = vec4f(c, t);   // w = view depth (overlay depth test)
+  hist[(1u - vu.misc.w) * u32(res.x * res.y) + di] = g_hist;
 }

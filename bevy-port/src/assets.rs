@@ -1,0 +1,117 @@
+//! File access for scene assets (glTF, buffers, images). Native: the filesystem. Web: files fetched over HTTP
+//! before the app starts (`prefetch`), served from memory by the same `read` call.
+
+use std::path::Path;
+
+/// Read a file (path relative to the asset root, or absolute natively).
+pub fn read(path: &Path) -> Result<Vec<u8>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        web::FILES
+            .lock()
+            .unwrap()
+            .get(&web::key(path))
+            .cloned()
+            .ok_or_else(|| format!("{}: not fetched", path.display()))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub mod web {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+
+    pub static FILES: LazyLock<Mutex<HashMap<String, Vec<u8>>>> = LazyLock::new(Default::default);
+
+    /// Normalized key for a path ("a/./b/../c" -> "a/c").
+    pub fn key(p: &Path) -> String {
+        let mut out: Vec<String> = vec![];
+        for c in p.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::Normal(s) => out.push(s.to_string_lossy().into_owned()),
+                _ => {}
+            }
+        }
+        out.join("/")
+    }
+
+    /// GET `url` as bytes.
+    pub async fn fetch(url: &str) -> Result<Vec<u8>, String> {
+        let win = web_sys::window().ok_or("no window")?;
+        let resp = JsFuture::from(win.fetch_with_str(url)).await.map_err(|e| format!("{url}: {e:?}"))?;
+        let resp: web_sys::Response = resp.dyn_into().map_err(|_| "not a Response")?;
+        if !resp.ok() {
+            return Err(format!("{url}: HTTP {}", resp.status()));
+        }
+        let buf = JsFuture::from(resp.array_buffer().map_err(|e| format!("{e:?}"))?).await.map_err(|e| format!("{e:?}"))?;
+        Ok(js_sys::Uint8Array::new(&buf).to_vec())
+    }
+
+    /// Fetch a glTF (or .glb) and every external buffer and image it references, into FILES.
+    /// `path` is relative to the asset root, which is served at `base_url`.
+    pub async fn prefetch_gltf(base_url: &str, path: &Path, status: &dyn Fn(&str)) -> Result<(), String> {
+        let url = |p: &Path| format!("{}/{}", base_url.trim_end_matches('/'), key(p));
+        status(&format!("fetching {}", path.display()));
+        let raw = fetch(&url(path)).await?;
+        let json: serde_json::Value = if raw.starts_with(b"glTF") {
+            let glb = gltf::binary::Glb::from_slice(&raw).map_err(|e| e.to_string())?;
+            serde_json::from_slice(&glb.json).map_err(|e| e.to_string())?
+        } else {
+            serde_json::from_slice(&raw).map_err(|e| e.to_string())?
+        };
+        FILES.lock().unwrap().insert(key(path), raw);
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut uris: Vec<PathBuf> = vec![];
+        for k in ["buffers", "images"] {
+            for v in json[k].as_array().into_iter().flatten() {
+                if let Some(u) = v["uri"].as_str() {
+                    if !u.starts_with("data:") {
+                        uris.push(dir.join(crate::mesh::percent_decode(u)));
+                    }
+                }
+            }
+        }
+        let n = uris.len();
+        let win = web_sys::window().ok_or("no window")?;
+        let mut done = 0;
+        for chunk in uris.chunks(16) {
+            // start every request of the chunk, then wait for all (Promise.all)
+            let arr = js_sys::Array::new();
+            for p in chunk {
+                arr.push(&win.fetch_with_str(&url(p)));
+            }
+            let resps = JsFuture::from(js_sys::Promise::all(&arr)).await.map_err(|e| format!("{e:?}"))?;
+            let resps: js_sys::Array = resps.dyn_into().map_err(|_| "Promise.all")?;
+            let bufs = js_sys::Array::new();
+            for (i, r) in resps.iter().enumerate() {
+                let r: web_sys::Response = r.dyn_into().map_err(|_| "not a Response")?;
+                if !r.ok() {
+                    web_sys::console::warn_1(&format!("glTF asset {}: HTTP {}", chunk[i].display(), r.status()).into());
+                    bufs.push(&js_sys::Promise::resolve(&wasm_bindgen::JsValue::NULL));
+                } else {
+                    let p: js_sys::Promise = r.array_buffer().map_err(|e| format!("{e:?}"))?;
+                    bufs.push(&p);
+                }
+            }
+            let bufs: js_sys::Array = JsFuture::from(js_sys::Promise::all(&bufs)).await.map_err(|e| format!("{e:?}"))?.dyn_into().map_err(|_| "Promise.all")?;
+            for (i, b) in bufs.iter().enumerate() {
+                if !b.is_null() {
+                    FILES.lock().unwrap().insert(key(&chunk[i]), js_sys::Uint8Array::new(&b).to_vec());
+                }
+            }
+            done += chunk.len();
+            status(&format!("fetched {done}/{n} files of {}", path.display()));
+        }
+        Ok(())
+    }
+}

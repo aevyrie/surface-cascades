@@ -26,7 +26,7 @@ pub struct RasterData {
 
 impl RasterData {
     pub fn from_mesh(m: &TriMesh) -> Self {
-        let t0 = std::time::Instant::now();
+        let t0 = bevy::platform::time::Instant::now();
         // smooth normals (area-weighted) where the file has none
         let mut sn = vec![Vec3::ZERO; m.positions.len()];
         for t in &m.indices {

@@ -1,8 +1,10 @@
+#![recursion_limit = "256"]
 //! Surface-attached radiance cascades — Bevy port of the WebGL2 prototype in `proto/`.
 //!
 //! Pipeline (same as proto/main.js): scene → sdf → snapper → linker → solver → viewer.
 //! Usage: `cargo run --release -- --scene test-room [--scale 1.0] [--novsync]`
 
+mod assets;
 mod bake;
 mod clipmap;
 mod fields;
@@ -21,6 +23,8 @@ mod snapper;
 mod solver;
 mod state;
 mod viewer;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 use bevy::prelude::*;
 use bevy::render::settings::{RenderCreation, WgpuSettings, WgpuSettingsPriority};
@@ -43,6 +47,48 @@ struct Args {
     bench_all: bool,
 }
 
+/// Command-line arguments; on the web, the page URL's query (`?scene=sponza&nearRays=2&view=split`): each
+/// parameter becomes `--kebab-name value` (camelCase -> kebab-case), boolean flags only when not "0".
+fn cli_args() -> Vec<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::args().skip(1).collect()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        url_args(&web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default())
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn url_args(search: &str) -> Vec<String> {
+    const BOOL: [&str; 2] = ["novsync", "bake-only"];
+    let mut out = vec![];
+    for kv in search.trim_start_matches('?').split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        let dec = |s: &str| crate::mesh::percent_decode(&s.replace('+', " "));
+        let mut name = String::new();
+        for c in dec(k).chars() {
+            if c.is_ascii_uppercase() {
+                name.push('-');
+                name.push(c.to_ascii_lowercase());
+            } else {
+                name.push(c);
+            }
+        }
+        let v = dec(v);
+        if BOOL.contains(&name.as_str()) {
+            if v != "0" {
+                out.push(format!("--{name}"));
+            }
+        } else {
+            out.push(format!("--{name}"));
+            out.push(v);
+        }
+    }
+    out
+}
+
 fn parse_args() -> Args {
     let mut a = Args {
         scene: scenes::DEFAULT_SCENE.into(),
@@ -57,7 +103,7 @@ fn parse_args() -> Args {
         vskip: 0,
         bench_all: false,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = cli_args().into_iter();
     fn num<T: std::str::FromStr>(it: &mut impl Iterator<Item = String>, name: &str) -> T {
         it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("{name} needs a number"))
     }
@@ -76,7 +122,10 @@ fn parse_args() -> Args {
             "--interp" => o.interp = it.next(),
             "--temporal" => o.temporal = Some(num(&mut it, "--temporal")),
             "--probes" => o.probes = Some(num(&mut it, "--probes")),
-            "--debug" => o.debug = Some(num(&mut it, "--debug")),
+            "--debug" => {
+                let v = it.next().unwrap_or_default();
+                o.debug = Some(viewer::DEBUG_KEYS.iter().position(|k| *k == v).map(|i| i as u32).unwrap_or_else(|| v.parse().unwrap_or_else(|_| panic!("--debug: index or one of {:?}", viewer::DEBUG_KEYS))));
+            }
             "--bounce" => o.bounce = Some(num::<u8>(&mut it, "--bounce") != 0),
             "--light" => o.light = Some(num::<u8>(&mut it, "--light") != 0),
             "--yaw" => o.yaw = Some(num(&mut it, "--yaw")),
@@ -158,12 +207,18 @@ fn parse_args() -> Args {
                 );
                 std::process::exit(0);
             }
+            // anything else: a runtime setting by its proto URL name (viewer::apply_setting), checked after setup
+            other if other.starts_with("--") => {
+                let v = it.next().unwrap_or_default();
+                a.opts.settings.push((other.trim_start_matches("--").to_string(), v));
+            }
             other => panic!("unknown argument {other}"),
         }
     }
     a
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// `--bench all`: every scene's benchmark in turn, as child processes with the same arguments (proto bench=all).
 fn bench_all() {
     let secs = std::env::args().skip_while(|a| a != "--bench-sec").nth(1).unwrap_or_else(|| "10".into());
@@ -205,11 +260,49 @@ fn bench_all() {
 }
 
 fn main() {
-    let args = parse_args();
-    if args.bench_all {
-        bench_all();
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_main();
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let args = parse_args();
+        if args.bench_all {
+            bench_all();
+            return;
+        }
+        run(args);
+    }
+}
+
+/// Web: fetch the scene's glTF files (if any) over HTTP, then run the same setup as natively.
+#[cfg(target_arch = "wasm32")]
+fn web_main() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = info.to_string();
+        web_sys::console::error_1(&msg.clone().into());
+        web::status(&format!("error: {msg}"));
+    }));
+    let args = parse_args();
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Some(scene) = scenes::find(&args.scene) {
+            if let Some(spec) = &scene.mesh {
+                let r = assets::web::prefetch_gltf(&web::asset_base(), std::path::Path::new(spec.path), &|s| web::status(s)).await;
+                if let Err(e) = r {
+                    web::status(&format!("error: {e}"));
+                    return;
+                }
+            }
+        }
+        web::status("building scene (SDF bake, probes)...");
+        // let the status line paint before the (synchronous) bake
+        web::next_frame().await;
+        run(args);
+    });
+}
+
+fn run(args: Args) {
     let mut scene = scenes::find(&args.scene).unwrap_or_else(|| {
         let keys: Vec<_> = scenes::registry().iter().map(|s| s.key).collect();
         panic!("unknown scene '{}', available: {}", args.scene, keys.join(", "))
@@ -226,16 +319,19 @@ fn main() {
         scene.probes.levels = l;
     }
     // folder containing bevy-port/ and proto/ (mesh scene paths are relative to it)
+    #[cfg(not(target_arch = "wasm32"))]
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+    #[cfg(target_arch = "wasm32")]
+    let root = std::path::PathBuf::new(); // web: asset paths are relative to the served asset root
     let sdf = sdf::create_sdf(&mut scene, &root, &args.sdf);
-    if std::env::args().any(|a| a == "--bake-only") {
+    if cli_args().iter().any(|a| a == "--bake-only") {
         return; // debug: SDF bake (+ SDF_SLICES dumps) without opening a window
     }
-    let t0 = std::time::Instant::now();
+    let t0 = bevy::platform::time::Instant::now();
     let levels = snapper::place_probes(&*sdf.sdf, &scene.bounds, &scene.probes);
-    let t1 = std::time::Instant::now();
+    let t1 = bevy::platform::time::Instant::now();
     let links = linker::link_parents(&levels, &*sdf.sdf, &scene.bounds);
-    let t2 = std::time::Instant::now();
+    let t2 = bevy::platform::time::Instant::now();
     let build_ms = (t2 - t0).as_secs_f64() * 1e3;
     println!(
         "probe build {build_ms:.0} ms (snap {:.0} ms, link {:.0} ms); probes per level: {:?}",
@@ -262,6 +358,10 @@ fn main() {
                     // scripted screenshot runs shouldn't steal keyboard focus
                     focused: !shot_mode,
                     present_mode: if args.novsync { PresentMode::AutoNoVsync } else { PresentMode::AutoVsync },
+                    // web: render into the page's canvas, sized by its container
+                    canvas: Some("#bevy".into()),
+                    fit_canvas_to_parent: true,
+                    prevent_default_event_handling: true,
                     ..default()
                 }),
                 ..default()

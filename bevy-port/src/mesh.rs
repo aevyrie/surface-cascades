@@ -87,10 +87,22 @@ fn average_image(bytes: &[u8], srgb_decode: bool) -> Option<[f32; 3]> {
 
 /// `emissive_scale` multiplies every material's emission (proto opts.emissiveScale).
 pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<TriMesh, String> {
-    let t0 = std::time::Instant::now();
-    let gltf = gltf::Gltf::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let t0 = bevy::platform::time::Instant::now();
+    let raw = crate::assets::read(path)?;
+    let gltf = gltf::Gltf::from_slice(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
-    let buffers = gltf::import_buffers(&gltf.document, Some(base), gltf.blob.clone()).map_err(|e| e.to_string())?;
+    // buffers through crate::assets (fetched over HTTP on the web); data: URIs via the gltf crate
+    let buffers: Vec<Vec<u8>> = gltf
+        .document
+        .buffers()
+        .map(|b| match b.source() {
+            gltf::buffer::Source::Bin => gltf.blob.clone().ok_or_else(|| "glb without BIN chunk".to_string()),
+            gltf::buffer::Source::Uri(u) if u.starts_with("data:") => {
+                gltf::import_buffers(&gltf.document, None, gltf.blob.clone()).map_err(|e| e.to_string()).map(|v| v[b.index()].0.clone())
+            }
+            gltf::buffer::Source::Uri(u) => crate::assets::read(&base.join(percent_decode(u))),
+        })
+        .collect::<Result<_, _>>()?;
     let doc = &gltf.document;
 
     // Average every texture that a material uses (decoded once, in parallel).
@@ -116,7 +128,7 @@ pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<Tr
             }
             gltf::image::Source::Uri { uri, .. } => {
                 let p: PathBuf = base.join(percent_decode(uri));
-                std::fs::read(&p).map_err(|e| eprintln!("glTF: can't read {}: {e}", p.display())).ok()?
+                crate::assets::read(&p).map_err(|e| eprintln!("glTF: can't read {e}")).ok()?
             }
         })
     };
@@ -138,7 +150,6 @@ pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<Tr
     let image_bytes: HashMap<usize, Vec<u8>> = base_imgs.into_par_iter().filter_map(|i| Some((i, read_image(i)?))).collect();
 
     // proto/mesh/gltf.js uses metallicFactor ?? 0 (the glTF default is 1): find which materials set it explicitly
-    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
     let json_bytes: Vec<u8> = if raw.starts_with(b"glTF") {
         gltf::binary::Glb::from_slice(&raw).map_err(|e| e.to_string())?.json.into_owned()
     } else {
@@ -219,7 +230,7 @@ pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<Tr
     fn visit(
         node: gltf::Node,
         parent: Mat4,
-        buffers: &[gltf::buffer::Data],
+        buffers: &[Vec<u8>],
         skip: &[bool],
         def_mat: u16,
         out: &mut TriMesh,
@@ -235,7 +246,7 @@ pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<Tr
                     continue;
                 }
                 let mi = prim.material().index();
-                let reader = prim.reader(|b| Some(&buffers[b.index()]));
+                let reader = prim.reader(|b| Some(&buffers[b.index()][..]));
                 let Some(pos) = reader.read_positions() else { continue };
                 let base = out.positions.len() as u32;
                 let nv = pos.len() as u32;
@@ -288,7 +299,7 @@ pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<Tr
     Ok(out)
 }
 
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

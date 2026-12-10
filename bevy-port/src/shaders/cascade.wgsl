@@ -34,7 +34,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   } else if (i >= u32(A.w) * rr) { return; }
   let k = i / rr; let j = i % rr; let uv = vec2u(j % r, j / r);
   let d = oct_dec((vec2f(uv) + .5) / f32(r) * 2. - 1.);
-  let P = g_pos[A.z + i32(k)].xyz;
+  let P = g_pn[A.z + i32(k)].xyz;
   let start = C.y; let end = C.z;
   let ur = f32(lvl.a[casc.ulv].x); let ubase = lvl.a[casc.ulv].z;
   var L = vec3f(0.); var a = 0.;
@@ -52,7 +52,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     for (var jj = 0; jj < 8; jj++) {
       let pk = pl.idx[jj / 4][jj % 4]; let w = pl.w[jj / 4][jj % 4];
       if (pk < 0 || w <= 0.) { continue; }
-      let Q = g_pos[ubase + pk].xyz;
+      let Q = g_pn[ubase + pk].xyz;
       if (mode == 2u) {
         var Lj = vec3f(0.); var aj = 0.;
         for (var s = 0u; s < 4u; s++) {

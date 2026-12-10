@@ -11,6 +11,6 @@ struct MoverU {
   c: vec4u,                   // interp mode, r0, -, -
 }
 @group(0) @binding(11) var<uniform> mu: MoverU;
-@group(0) @binding(12) var<storage, read> mv_cells: array<i32>;   // local cell -> global mover probe, -1
+// local cell -> global mover probe (-1): g_index from lvl.num.z (see solver.rs)
 @group(0) @binding(13) var<storage, read> mv_loc: array<vec4f>;   // 2 per probe: local pos (w = mover), local normal
 @group(0) @binding(14) var<storage, read> mv_data: array<vec4f>;  // 5 per probe: cosine irradiance + L1 SH (local)
