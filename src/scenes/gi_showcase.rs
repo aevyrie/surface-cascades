@@ -184,7 +184,7 @@ fn bind(t: &SceneTime) -> SceneUniforms {
 const BMIN: Vec3 = vec3(-8.0625, -0.0625, -6.0625);
 const BSIZE: Vec3 = vec3(15.125, 3.125, 13.125);
 /// SDF voxel: the standalone gi-leak's (8.125 m / 160). With 0.04 or 0.045 m the leak room's bounce diverges to
-/// white within ~150 frames (renderer issue, reported; reproduced in the standalone gi-leak by changing only VOX).
+/// white within ~150 frames (a renderer issue; changing only VOX reproduces it in the standalone gi-leak).
 const VOX: f32 = 8.125 / 160.0;
 
 pub fn scene() -> Scene {

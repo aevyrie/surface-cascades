@@ -1,5 +1,4 @@
-//! Minimal glTF 2.0 loader -> flat world-space triangle soup + per-material averages
-//! (port of proto/mesh/gltf.js; same material rules).
+//! Minimal glTF 2.0 loader -> flat world-space triangle soup + per-material averages.
 //!
 //! Per glTF material:
 //!   albedo   = baseColorFactor.rgb × average colour of baseColorTexture (sRGB-decoded, alpha-weighted)
@@ -27,7 +26,7 @@ pub struct MeshMaterial {
     pub alpha_cut: f32,
 }
 
-/// One glTF node with a mesh (proto mesh.parts): triangles [tri0, tri0 + n_tri) of the flattened arrays, world matrix.
+/// One glTF node with a mesh: triangles [tri0, tri0 + n_tri) of the flattened arrays, world matrix.
 /// Nodes that share a glTF mesh share `mesh` (per-mesh SDF fields are shared between them).
 #[derive(Clone, Debug)]
 pub struct MeshPart {
@@ -85,7 +84,7 @@ fn average_image(bytes: &[u8], srgb_decode: bool) -> Option<[f32; 3]> {
     Some(if w > 0.0 { [r / w, g / w, b / w] } else { [0.0; 3] })
 }
 
-/// `emissive_scale` multiplies every material's emission (proto opts.emissiveScale).
+/// `emissive_scale` multiplies every material's emission.
 pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<TriMesh, String> {
     let t0 = bevy::platform::time::Instant::now();
     let raw = crate::assets::read(path)?;
@@ -149,7 +148,7 @@ pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<Tr
     };
     let image_bytes: HashMap<usize, Vec<u8>> = base_imgs.into_par_iter().filter_map(|i| Some((i, read_image(i)?))).collect();
 
-    // proto/mesh/gltf.js uses metallicFactor ?? 0 (the glTF default is 1): find which materials set it explicitly
+    // a missing metallicFactor counts as 0 (the glTF default is 1): find which materials set it explicitly
     let json_bytes: Vec<u8> = if raw.starts_with(b"glTF") {
         gltf::binary::Glb::from_slice(&raw).map_err(|e| e.to_string())?.json.into_owned()
     } else {

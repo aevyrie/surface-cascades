@@ -3,7 +3,7 @@
 @group(1) @binding(1) var<storage, read> depth: array<vec4f>;   // the view's hdr buffer: w = view depth
 @group(1) @binding(2) var<storage, read> o_pos: array<vec4f>;
 // mover = 1: o_pos is the mover link buffer (8 vec4 per probe, slot 0 = world pos, w = mover), drawn in col.rgb at
-// size col.w, skipping probes of inactive movers (proto movers.drawOverlay, MOVER_PROBE_COLOR)
+// size col.w, skipping probes of inactive movers (colour: MOVER_PROBE_COLOR in viewer.rs)
 struct OvParams { n: u32, mover: u32, _p1: u32, _p2: u32, col: vec4f }
 @group(1) @binding(3) var<uniform> ov: OvParams;
 

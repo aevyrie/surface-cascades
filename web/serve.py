@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serve bevy-port/ (cwd) on 127.0.0.1:<port> with Cache-Control: no-cache, so a rebuilt page/pkg is always revalidated
+"""Serve the repository root (cwd) on 127.0.0.1:<port> with Cache-Control: no-cache, so a rebuilt page/pkg is always revalidated
 (plain http.server lets the browser reuse stale files heuristically)."""
 import functools, http.server, sys
 

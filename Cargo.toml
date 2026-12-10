@@ -2,7 +2,7 @@
 name = "surface-rc"
 version = "0.1.0"
 edition = "2024"
-description = "Surface-attached radiance cascades (Bevy port of proto/)"
+description = "Real-time global illumination with surface-attached radiance cascades"
 publish = false
 
 [dependencies]

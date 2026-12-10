@@ -1,4 +1,4 @@
-// Mover probes (port of proto/movers.js): object-space cascade-0 probes on scene.movers. Group-0 bindings 11-14.
+// Mover probes: object-space cascade-0 probes on scene.movers. Group-0 bindings 11-14.
 const MAXM: i32 = 8;
 struct MoverU {
   pos: array<vec4f, 8>,       // world position, w = material id

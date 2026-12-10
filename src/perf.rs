@@ -1,4 +1,4 @@
-//! Per-pass GPU timestamps (the `state.perf.begin/end` hooks of the web version).
+//! Per-pass GPU timestamps.
 //!
 //! Each GI pass is its own compute pass with `timestamp_writes`, which only needs
 //! `Features::TIMESTAMP_QUERY` (works on Metal, unlike timestamps inside passes/encoders).

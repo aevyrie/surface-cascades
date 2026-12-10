@@ -1,4 +1,4 @@
-//! Port of proto/scenes/test-room.js: closed room, ceiling light, moving orange light,
+//! Closed room, ceiling light, moving orange light,
 //! blue light behind a thin wall (leak test).
 
 use super::common::{sd_box, sd_sphere};

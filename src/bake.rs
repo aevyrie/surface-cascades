@@ -1,12 +1,12 @@
-//! CPU signed-distance bake for triangle meshes (same scheme as proto/mesh/bake.js, on the CPU with rayon):
+//! CPU signed-distance bake for triangle meshes (parallel with rayon):
 //!   1. Bin triangles into 8³-voxel bricks (AABB expanded by the seed band, culled by brick-vs-plane distance).
 //!   2. Seed pass (parallel over bricks): every voxel within BAND·h of a triangle gets its exact nearest triangle.
-//!   3. 3D jump flooding of seed voxel coordinates (steps N/2 … 1, plus one extra step of 1), as proto.
+//!   3. 3D jump flooding of seed voxel coordinates (steps N/2 … 1, plus one extra step of 1).
 //!   4. Exact distance to the propagated triangle, signed by the side of its plane ("local side").
 //!   5. Robust sign: voxels with |d| < 0.55h are surface voxels and keep the local side; all others are split into
 //!      6-connected components by flood fill, and each component gets one sign by majority vote of local sides
 //!      (components containing an `outside` point are forced positive).
-//! Grid: `make_grid` (same as proto); voxel centres at min + (i + .5)·h.
+//! Grid: `make_grid`; voxel centres at min + (i + .5)·h.
 
 use crate::mesh::TriMesh;
 use bevy::math::Vec3;
@@ -51,7 +51,7 @@ impl Volume {
             f.z,
         );
         let o = (p - q).length();
-        // outside the voxel-centre box: Lipschitz bound; solid at the volume edge stays solid (as proto/sdf.js)
+        // outside the voxel-centre box: Lipschitz bound; solid at the volume edge stays solid
         if o <= 0.0 { d } else if d < 0.0 { d - o } else { o.max(d - o) }
     }
 }
@@ -103,9 +103,9 @@ struct Tri {
 }
 
 /// Bake `mesh` over the box [lo, hi] (+2 voxel margin) with `res` voxels along the longest axis.
-/// Grid as makeGrid in proto/sdf.js: h = longest/res (grown until ≤ 1023 voxels per axis), ceil(size/h) + 4
+/// Grid: h = longest/res (grown until ≤ 1023 voxels per axis), ceil(size/h) + 4
 /// voxels per axis, centred on the bounds. Returns (min corner, h, dims); voxel centres at min + (i + .5)·h.
-/// proto makeGrid: `voxel` (m) takes precedence over `res` (voxels along the longest axis).
+/// `voxel` (m) takes precedence over `res` (voxels along the longest axis).
 pub fn make_grid(lo: Vec3, size: Vec3, res: u32, voxel: Option<f32>) -> (Vec3, f32, [usize; 3]) {
     let mut h = voxel.unwrap_or(size.max_element() / res as f32);
     let dims_for = |h: f32| [(size.x / h).ceil() as usize + 4, (size.y / h).ceil() as usize + 4, (size.z / h).ceil() as usize + 4];
@@ -117,8 +117,8 @@ pub fn make_grid(lo: Vec3, size: Vec3, res: u32, voxel: Option<f32>) -> (Vec3, f
     (min, h, dims)
 }
 
-/// Analytic scenes: sample the CPU distance function at every voxel centre (proto bakes sceneStatic on the GPU and
-/// reads it back; the Rust scene functions are ports of the same JS/GLSL). Material ids are baked on the GPU.
+/// Analytic scenes: sample the CPU distance function at every voxel centre (the Rust scene functions mirror the
+/// scene WGSL). Material ids are baked on the GPU.
 pub fn bake_analytic(sdf: fn(Vec3) -> f32, lo: Vec3, size: Vec3, res: u32, voxel: Option<f32>) -> Volume {
     let t0 = bevy::platform::time::Instant::now();
     let (min, h, dims) = make_grid(lo, size, res, voxel);
@@ -138,7 +138,7 @@ pub fn bake(mesh: &TriMesh, lo: Vec3, hi: Vec3, res: u32, outside: &[Vec3]) -> V
     bake_grid(&mesh.positions, &mesh.indices, &mesh.tri_mat, min, h, dims, &opts)
 }
 
-/// Options of `bake_grid` (proto bakeMesh opts).
+/// Options of `bake_grid`.
 #[derive(Default)]
 pub struct BakeOpts<'a> {
     /// points known to be in empty space (their components are forced positive)
@@ -258,7 +258,7 @@ pub fn bake_grid(
     }
     let t_seed = t0.elapsed();
 
-    // 3. 3D jump flooding over seed VOXELS (as proto/mesh/bake.js): each voxel ends up with the nearest seed voxel
+    // 3. 3D jump flooding over seed VOXELS: each voxel ends up with the nearest seed voxel
     //    (integer voxel distance), whose triangle then gives the distance and local side.
     let mut jf: Vec<i32> = (0..n).map(|i| if tri_of[i] != u32::MAX { i as i32 } else { -1 }).collect();
     let mut jf2 = vec![-1i32; n];

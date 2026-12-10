@@ -1,4 +1,4 @@
-//! Linker (port of proto/linker.js): for each probe in level i, pick up to 8 parent probes in level i+1
+//! Linker: for each probe in level i, pick up to 8 parent probes in level i+1
 //! with trilinear weights (`plain`) and visibility-masked weights (`vis`).
 //!
 //! GPU layout (`ParentLink`, 64 bytes per probe): 8 parent indices (-1 = none) + 8 weights (sum to 1, or all 0).

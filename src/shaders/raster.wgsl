@@ -1,4 +1,4 @@
-// Mesh G-buffer by vertex pulling (port of VS_G / FS_G in proto/viewer.js).
+// Mesh G-buffer by vertex pulling.
 struct RasterU { eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f, proj: vec4f }   // proj: tan_h, aspect, near, far
 @group(0) @binding(0) var<uniform> ru: RasterU;
 @group(0) @binding(1) var<storage, read> vpos: array<vec4f>;   // (pos, u)

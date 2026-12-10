@@ -1,5 +1,5 @@
 //! Shared scene helpers: CPU SDF primitives with the same behaviour as the WGSL ones in
-//! `shaders/scene_lib.wgsl` (port of proto/scenes/common.js).
+//! `shaders/scene_lib.wgsl`.
 
 use bevy::math::Vec3;
 

@@ -1,4 +1,4 @@
-// Solver lookups (port of LOOKUP_GLSL in proto/solver.js), including camera-relative LOD (lod_level).
+// Solver lookups, including camera-relative LOD (lod_level).
 fn oct_dec(e: vec2f) -> vec3f {
   var v = vec3f(e, 1. - abs(e.x) - abs(e.y));
   if (v.z < 0.) {
@@ -67,7 +67,7 @@ fn irr_lv(lv: i32, p: vec3f, n: vec3f, vis: bool) -> vec3f {
   if (wr < .1) { E = mix(irr_fallback(p, n, lv), E, wr / .1); }
   return E;
 }
-// Camera-relative LOD (proto lodLevel): level i is kept up to date within R·2^i of the camera; lookups read the
+// Camera-relative LOD: level i is kept up to date within R·2^i of the camera; lookups read the
 // finest level whose range covers p, blending to the next over the last `band` of the range. 0 when LOD is off.
 fn lod_level(p: vec3f) -> f32 {
   if (frame.lod2.x == 0.) { return 0.; }
@@ -109,18 +109,18 @@ fn probe_normal_at(p: vec3f) -> vec3f {
 
 // Soft shadow toward a light: cone march, penumbra from the light's angular radius tan_a (outer penumbra only).
 // Surface contact (d < 1 mm) or running out of steps counts as occluded. Direct-light emitters are transparent.
-// View-pass profiling switches (proto vskip, viewer only; the viewer rewrites this line, solver passes keep 0):
+// View-pass profiling switches (--vskip, viewer only; the viewer rewrites this line, solver passes keep 0):
 // 1 sun shadow off, 2 light shadows off, 4 near hits without directLight, 8 near hits without irradiance,
 // 16 no gloss, 32 legacy shadow loop, 64 near hits shaded inside the ray loop, 128 fixed near-trace noise,
 // 512 no near-trace rays (all miss), 1024 no near-hit shading, 2048 no near-miss radiance, 4096 direct light at
-// every near hit (proto nearDL=all; default: one stochastic hit), 8192 eager scene_dynamic in trace(),
+// every near hit (default: one stochastic hit), 8192 eager scene_dynamic in trace(),
 // 256 cost counter (view output = shadow steps, dynamic evals, id lookups + 1e4 x marches per pixel).
 const VSKIP: u32 = 0u;
 var<private> g_sh_stat: vec4f = vec4f(0.);
 const SH_COUNT: bool = (VSKIP & 256u) != 0u;
 // can a static surface be a direct light (Solver::new decides per scene; false: no static id lookups in soft_shadow)
 const STATIC_LIGHTS: bool = true;
-// Speed-ups over the old loop (map() with steps capped at 0.5 m; VSKIP 32 selects it), as proto d346840:
+// Speed-ups over the simple loop (map() with steps capped at 0.5 m; VSKIP 32 selects it):
 // - the static distance is read without its material id (shadow_static_d); the id is looked up only where it could
 //   change the result (a static surface closer than both 1 cm and the current penumbra radius).
 // - scene_dynamic is evaluated lazily: its last value minus the distance marched since is a lower bound
@@ -244,7 +244,7 @@ fn radiance_at(p: vec3f, n: vec3f, dir: vec3f, rough: f32) -> vec3f {
   return Lr;   // sun/sphere lights are not included (the viewer adds their specular analytically)
 }
 
-// ---- near trace support (port of nearLevel / nearLevelStart / radLevelSum in proto/solver.js) ----------------
+// ---- near trace support ---------------------------------------------------------------------------------------
 // Level whose merged radiance [start_lv, inf) completes the viewer's per-pixel trace over [0, start_lv).
 // Level lmin (normally 1); with LOD at least the finest level kept at p.
 fn near_level(p: vec3f, lmin: i32) -> i32 { return clamp(max(i32(lod_level(p)), lmin), 1, max(lvl.num.x - 1, 1)); }

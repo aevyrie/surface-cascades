@@ -1,5 +1,5 @@
 //! GPU side of the per-mesh fields: the field pool/data (group 0, bindings 15-17), mesh-mover poses, and the
-//! camera-centred SDF clipmaps (port of proto/mesh/clipmap.js + the clipmap path of proto/sdf.js).
+//! camera-centred SDF clipmaps.
 //!
 //! Levels L = 0..NL-1: N³ voxels (N = 128) of h_L = h0·2^L, window = world voxels [o_L, o_L + N) with o_L a multiple
 //! of 8, re-centred when the camera is > 8 voxels off centre. Storage is toroidal (world voxel v at slot v mod N),
@@ -61,7 +61,7 @@ struct Region {
 pub struct ClipCfg {
     pub h0: f32,
     pub levels: usize,
-    /// mesh movers composited into the clipmap (proto sdfMovers=clip) or only evaluated directly
+    /// mesh movers composited into the clipmap (default) or only evaluated directly
     pub movers_in_clip: bool,
     pub cam0: Vec3,
 }
@@ -284,7 +284,7 @@ impl FieldGpu {
         self.clip.is_some()
     }
 
-    /// Per frame, before the solver (proto sdf.update): mesh-mover poses, clipmap scroll / recomposite regions.
+    /// Per frame, before the solver: mesh-mover poses, clipmap scroll / recomposite regions.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &SceneTime, cam: Vec3, force: bool) {
         let Some(lib) = self.lib.clone() else { return };
         // mesh movers -> instances (+ the direct-evaluation uniform block)

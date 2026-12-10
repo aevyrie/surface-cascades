@@ -1,7 +1,7 @@
 #![recursion_limit = "256"]
-//! Surface-attached radiance cascades — Bevy port of the WebGL2 prototype in `proto/`.
+//! Surface-attached radiance cascades, a real-time GI renderer on Bevy.
 //!
-//! Pipeline (same as proto/main.js): scene → sdf → snapper → linker → solver → viewer.
+//! Pipeline: scene → sdf → snapper → linker → solver → viewer.
 //! Usage: `cargo run --release -- --scene test-room [--scale 1.0] [--novsync]`
 
 mod assets;
@@ -38,7 +38,7 @@ struct Args {
     levels: Option<usize>,
     scale: f32,
     novsync: bool,
-    /// proto `sdf=analytic` (no bake; analytic scenes only)
+    /// `--sdf analytic` (no bake; analytic scenes only)
     sdf: sdf::SdfOpts,
     opts: viewer::CliOpts,
     ref_opts: reference::RefOpts,
@@ -210,7 +210,7 @@ fn parse_args() -> Args {
                 );
                 std::process::exit(0);
             }
-            // anything else: a runtime setting by its proto URL name (viewer::apply_setting), checked after setup
+            // anything else: a runtime setting by its URL name (viewer::apply_setting), checked after setup
             other if other.starts_with("--") => {
                 let v = it.next().unwrap_or_default();
                 a.opts.settings.push((other.trim_start_matches("--").to_string(), v));
@@ -222,7 +222,7 @@ fn parse_args() -> Args {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// `--bench all`: every scene's benchmark in turn, as child processes with the same arguments (proto bench=all).
+/// `--bench all`: every scene's benchmark in turn, as child processes with the same arguments.
 fn bench_all() {
     let secs = std::env::args().skip_while(|a| a != "--bench-sec").nth(1).unwrap_or_else(|| "10".into());
     let mut rest: Vec<String> = vec![];
@@ -321,9 +321,9 @@ fn run(args: Args) {
     if let Some(l) = args.levels {
         scene.probes.levels = l;
     }
-    // bevy-port/ itself: mesh scene paths (assets/...) are relative to it
+    // the repository root: mesh scene paths (assets/...) are relative to it
     #[cfg(not(target_arch = "wasm32"))]
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(); // scene asset paths are relative to bevy-port/
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(); // scene asset paths are relative to the repository root
     #[cfg(target_arch = "wasm32")]
     let root = std::path::PathBuf::new(); // web: asset paths are relative to the served asset root
     let sdf = sdf::create_sdf(&mut scene, &root, &args.sdf);

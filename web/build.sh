@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Build the web (wasm32 + WebGPU) version into web/pkg, then serve the workspace root:
-#   ./web/build.sh            build and serve bevy-port/ on http://localhost:8080/web/?scene=cornell
+#   ./web/build.sh            build and serve the repo root on http://localhost:8080/web/?scene=cornell
 #   ./web/build.sh --no-serve build only
 # Needs: rustup target add wasm32-unknown-unknown; cargo install wasm-bindgen-cli --version <Cargo.lock's wasm-bindgen>
 set -e
@@ -11,6 +11,6 @@ wasm-bindgen --target web --no-typescript --out-dir web/pkg target/wasm32-unknow
 shasum web/pkg/surface-rc_bg.wasm web/pkg/surface-rc.js | shasum | cut -c1-16 > web/pkg/build-id.txt
 ls -lh web/pkg/*.wasm
 [[ "$1" == "--no-serve" ]] && exit 0
-# Serve bevy-port/ itself: the page is web/, scene assets are fetched from assets/ (paths as in the scenes).
+# Serve the repo root: the page is web/, scene assets are fetched from assets/ (paths as in the scenes).
 echo "open http://localhost:8080/web/?scene=cornell"
 exec python3 web/serve.py 8080

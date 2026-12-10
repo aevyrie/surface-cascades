@@ -1,4 +1,4 @@
-//! Port of proto/scenes/bistro-interior.js: Amazon Lumberyard Bistro interior (wine), ~1.2M opaque triangles after
+//! Amazon Lumberyard Bistro interior (wine), ~1.2M opaque triangles after
 //! glass/water (BLEND) is skipped. Dark bar: low sun + sky through the windows, the glTF's emissive lamps (×6),
 //! and a person-sized box walking through the room. frame.params: [0].xyz person.
 

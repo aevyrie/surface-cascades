@@ -1,4 +1,4 @@
-//! Snapper (port of proto/snapper.js): places probes on surfaces for each cascade level.
+//! Snapper: places probes on surfaces for each cascade level.
 
 use crate::scenes::{Bounds, ProbeConfig};
 use bevy::math::Vec3;

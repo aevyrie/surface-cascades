@@ -1,4 +1,4 @@
-//! Camera-relative cascade LOD, CPU side (port of buildLodGrids / computeActive / updateLod in proto/solver.js).
+//! Camera-relative cascade LOD, CPU side.
 //! Level i is updated only for probes within R·2^i + 3·s_i of the camera, plus every linker parent of an active
 //! level-(i-1) probe (merging always reads fresh parents). Probes are bucketed into 8³-cell chunks per level so an
 //! active set costs ~ the active probes, and it is recomputed only when the camera moved > s0/4.

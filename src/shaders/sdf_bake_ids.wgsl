@@ -1,5 +1,5 @@
 // One-time bake of scene_static's material id per voxel (analytic scenes in baked mode; the distance comes from
-// the CPU volume). Port of FS_BAKE in proto/sdf.js (which bakes both channels on the GPU).
+// the CPU volume).
 struct BakeParams { min_h: vec4f, dims: vec4u }
 @group(1) @binding(0) var<uniform> bp: BakeParams;
 @group(1) @binding(1) var bake_out: texture_storage_3d<r32uint, write>;

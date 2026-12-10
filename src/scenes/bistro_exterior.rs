@@ -1,4 +1,4 @@
-//! Port of proto/scenes/bistro-exterior.js: Amazon Lumberyard Bistro exterior (~2.8M triangles, ~175 × 50 × 185 m),
+//! Amazon Lumberyard Bistro exterior (~2.8M triangles, ~175 × 50 × 185 m),
 //! the large-scale perf test for the baked mesh SDF. Street at dusk with a low sun, the glTF's emissive street
 //! lights / shop signs (×6), and a car-sized box driving down the street with a headlight sphere light.
 //! frame.params: [0].xyz car, [0].w heading, [1].xyz headlight.

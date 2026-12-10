@@ -1,4 +1,4 @@
-// Viewer-side mover lookups (LOOKUP in proto/movers.js); replaces the stub in lookup.wgsl for the viewer only.
+// Viewer-side mover lookups; replaces the stub in lookup.wgsl for the viewer only.
 fn mv_cell(m: i32, c: vec3i) -> i32 {
   let D = mu.dims[m];
   if (any(c < vec3i(0)) || any(c >= D.xyz)) { return -1; }

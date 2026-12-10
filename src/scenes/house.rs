@@ -1,4 +1,4 @@
-//! Port of proto/scenes/house.js: two-storey house interior. Multi-bounce through doorways, thin-wall leaks
+//! Two-storey house interior. Multi-bounce through doorways, thin-wall leaks
 //! (sealed closet should stay black), overhang/stairwell, a swinging door and a moving lamp (light_on).
 //! Only room A sees the sun/sky.
 
@@ -188,7 +188,7 @@ pub fn scene() -> Scene {
         mesh: None,
         wgsl: WGSL,
         bind,
-        // proto a730f5a: bake over the whole shell so the windows aren't sealed (solid stays solid outside the volume)
+        // bake over the whole shell so the windows aren't sealed (solid stays solid outside the volume)
         sdf_bounds: Some(Bounds { min: vec3(-0.5, -0.5, -0.5), size: vec3(11.0, 7.0, 7.0) }),
         sdf_voxel: Some(0.0625),
         movers: vec![MoverDef {
@@ -206,7 +206,7 @@ pub fn scene() -> Scene {
 
 /// The door's local frame is the WGSL's `l` (hinge at (4,0,5)); world-from-local = [[s,0,-c],[0,1,0],[-c,0,-s]]
 /// (s,c = sin,cos of the door angle; a reflection, its own inverse). Finer spacing than the scene's s0 so both
-/// faces of the 5 cm door get a probe layer (proto house.js movers).
+/// faces of the 5 cm door get a probe layer.
 fn door_pose(t: &SceneTime) -> Pose {
     let a = door_angle(t.time_ms, t.light_on);
     let (si, c) = a.sin_cos();

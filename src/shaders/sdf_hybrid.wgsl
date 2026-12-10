@@ -1,5 +1,5 @@
-// Hybrid provider (proto sdf=hybrid, analytic scenes): the baked field far from surfaces, exact scene_static within
-// two voxels of them. Otherwise as sdf_baked.wgsl (baked static field, port of the baked path in proto/sdf.js).
+// Hybrid provider (--sdf hybrid, analytic scenes): the baked field far from surfaces, exact scene_static within
+// two voxels of them. Otherwise as sdf_baked.wgsl (baked static field).
 // map() = baked static ∪ analytic scene_dynamic; the exact scene_static is only used by the viewer's primary rays.
 // Mesh scene WGSL: `fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }` and call mesh_material(id)
 // for static ids (0 .. n-1); dynamic objects use ids >= 1000.
@@ -31,7 +31,7 @@ fn mesh_material(id: f32) -> Material {
   return Material(m.alb_rough.rgb, m.em_metal.rgb, m.alb_rough.a, m.em_metal.a);
 }
 
-// map/calc_n/trace for baked scenes (replaces sdf_analytic.wgsl; port of the baked path of proto/sdf.js).
+// map/calc_n/trace for baked scenes (replaces sdf_analytic.wgsl).
 fn sdf_static_d(p: vec3f) -> f32 {
   var d = sdf_vol_d(p);
   if (d < 2. * frame.sdf_min.w) { d = scene_static(p).x; }
@@ -47,9 +47,9 @@ fn calc_n(p: vec3f) -> vec3f {
 // Grazing rays: near-surface steps are floored at 1/8 voxel and the budget is generous; running out is a hit.
 fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
   var t = tmin; let hmin = .125 * frame.sdf_min.w;
-  // proto 53c9c03: scene_dynamic is re-evaluated only when its 1-Lipschitz lower bound (value at t_e minus the
+  // scene_dynamic is re-evaluated only when its 1-Lipschitz lower bound (value at t_e minus the
   // distance marched since) drops to the static distance; above it min(static, dynamic) = static exactly.
-  // VSKIP 8192 (traceeager) = the old loop.
+  // VSKIP 8192 (traceeager) evaluates scene_dynamic at every step instead.
   var dyn = -1e9; var t_e = tmin;
   for (var i = 0; i < 192; i++) {
     var d: f32;
@@ -63,7 +63,7 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
   return t;
 }
 
-// softShadow helpers (proto shadowMapGlsl): static distance without its material id, dynamic (d, id), and how
+// Soft-shadow helpers: static distance without its material id, dynamic (d, id), and how
 // far the long open-space steps may trust the distance.
 fn shadow_static_d(p: vec3f) -> f32 { return sdf_static_d(p); }
 const SH_LIP: f32 = 1.;

@@ -1,4 +1,4 @@
-// Composite (FS_COMP in proto/viewer.js) for the reference views: reference / split RC | reference / diff, written
+// Composite for the reference views: reference / split RC | reference / diff, written
 // over the view pass output (the RC image is already tonemapped there; `hdr` holds its linear radiance).
 // Plus the error statistics (FS_ERR): per 8×8 block (Σ|Δlum|, Σref lum, Σ|Δ|/(ref+.01), ΣΔ²).
 struct CompU {

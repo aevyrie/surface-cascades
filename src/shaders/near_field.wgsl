@@ -1,4 +1,4 @@
-// LOD near field (port of FS_NEAR in proto/solver.js). A level-i probe's merged radiance covers [start_i, inf) only;
+// LOD near field. A level-i probe's merged radiance covers [start_i, inf) only;
 // when pixels read level i directly (outside level i-1's range) the missing [0, start_i) matters. For every updated
 // probe of level >= 1: trace [0, start) in RN x RN octahedral directions; on a miss use the stored merged radiance
 // (box average of the level's r/RN x r/RN texels for that direction). The irradiance pass (near mode) then

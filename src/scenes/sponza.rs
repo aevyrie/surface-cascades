@@ -1,4 +1,4 @@
-//! Port of proto/scenes/sponza.js: Crytek Sponza (Khronos glTF sample, ~262k triangles, ~30 × 12.5 × 18 m).
+//! Crytek Sponza (Khronos glTF sample, ~262k triangles, ~30 × 12.5 × 18 m).
 //! Static geometry = the glTF baked into an SDF; sun through the open roof (arcades lit by bounce light).
 //! Moving (light_on): a red and a blue ball, a swinging yellow banner, and a small orange sphere light (direct)
 //! patrolling the ground-floor arcade. Two wooden tables (one triangle mesh) slide and turn across the courtyard:
@@ -42,7 +42,7 @@ fn table() -> crate::fields::MeshSrc {
     b.build("table")
 }
 
-/// proto rotY (row-major [c,0,s, 0,1,0, -s,0,c])
+/// rotation about +y (row-major [c,0,s, 0,1,0, -s,0,c])
 fn rot_y(a: f32) -> Mat3 {
     let (s, c) = a.sin_cos();
     Mat3::from_cols(vec3(c, 0.0, -s), Vec3::Y, vec3(s, 0.0, c))
@@ -106,7 +106,7 @@ pub fn scene() -> Scene {
         key: "sponza",
         name: "Sponza (glTF, 262k tris)",
         bounds: Bounds { min: vec3(-15.45, -1.1, -9.55), size: vec3(29.95, 12.65, 18.5) },
-        // proto allows ?s0= / ?levels= for perf tests; here: --s0 / --levels
+        // --s0 / --levels override these for perf tests
         probes: ProbeConfig { s0: 1.0, levels: 4, max_ray: Some(20.0), ..Default::default() },
         // +z upper gallery, looking -x
         camera: CameraConfig { target: vec3(-4.0, 3.9, 2.9), yaw: 1.571, pitch: 0.12, dist: 6.0, max_dist: Some(14.0), eye: None, bench: &[] },

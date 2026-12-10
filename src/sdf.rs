@@ -1,11 +1,11 @@
-//! SDF provider (port of proto/sdf.js): how the scene's distance field is represented and traced.
-//! - Analytic scenes (default, proto `sdf=baked`): `scene_static` is baked into a 160-voxel volume (distance from the
-//!   CPU function, material ids by a GPU compute pass); `--sdf analytic` = proto v1 (map() evaluates the scene WGSL).
-//!   The viewer's primary rays always use the exact `scene_static` (as proto/viewer.js).
+//! SDF provider: how the scene's distance field is represented and traced.
+//! - Analytic scenes (default, `--sdf baked`): `scene_static` is baked into a 160-voxel volume (distance from the
+//!   CPU function, material ids by a GPU compute pass); `--sdf analytic` = no bake (map() evaluates the scene WGSL).
+//!   The viewer's primary rays always use the exact `scene_static`.
 //! - Mesh scenes (`scene.mesh`): the glTF is loaded (mesh.rs) and baked into a signed distance volume on the
 //!   CPU (bake.rs). The GPU samples it as a linear-filtered R16Float 3D texture (`sdf_baked()` in
 //!   shaders/sdf_baked.wgsl); the snapper/linker sample the f32 CPU copy trilinearly.
-//! - Clipmap mode (`--sdf clipmap`, mesh scenes only; proto `sdf=clipmap`): per-mesh sparse-brick fields
+//! - Clipmap mode (`--sdf clipmap`, mesh scenes only): per-mesh sparse-brick fields
 //!   (fields.rs), one per glTF part (parts sharing a glTF mesh + scale share a field), composited at runtime into
 //!   camera-centred clipmaps (clipmap.rs). CPU sdf() evaluates the fields directly (BVH + cell lists).
 //! - Mesh movers (any mesh mode): `scene.movers` entries with a `mesh` get a field too (sdf.rs fills their probe
@@ -48,13 +48,13 @@ pub struct SdfProvider {
     pub fields: Option<FieldsInit>,
     /// mesh movers: (mover index, local sdf, local bounds) for their object-space probes
     pub mover_sdfs: Vec<MoverSdf>,
-    /// finest SDF voxel (m) for the viewer's normal offset (proto uBias)
+    /// finest SDF voxel (m) for the viewer's normal offset
     pub voxel: Option<f32>,
 }
 
 pub type MoverSdf = (usize, Arc<dyn Fn(Vec3) -> f32 + Send + Sync>, Bounds);
 
-/// Command-line overrides (proto URL params sdf=, clipVoxel=, clipLevels=, meshVoxel=, sdfMovers=).
+/// Command-line overrides (`--sdf`, `--clip-voxel`, `--clip-levels`, `--mesh-voxel`, `--sdf-movers`).
 #[derive(Default, Clone)]
 pub struct SdfOpts {
     /// "baked" (default) | "analytic" | "hybrid" (analytic scenes) | "clipmap" (mesh scenes)
@@ -62,13 +62,13 @@ pub struct SdfOpts {
     pub clip_voxel: Option<f32>,
     pub clip_levels: Option<usize>,
     pub mesh_voxel: Option<f32>,
-    /// mesh movers only evaluated directly (proto sdfMovers=direct)
+    /// mesh movers only evaluated directly (`--sdf-movers direct`)
     pub movers_direct: bool,
 }
 
-/// `root` = bevy-port/ (mesh paths, assets/..., are relative to it).
+/// `root` = the repository root (mesh paths, assets/..., are relative to it).
 /// For mesh scenes this also sets `scene.bounds` from the mesh when the scene leaves it empty (size 0).
-/// `analytic` = proto's `sdf=analytic` (v1: no bake, analytic scenes only); default is baked (proto default).
+/// `analytic` = `--sdf analytic` (no bake, analytic scenes only); default is baked.
 pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
     let analytic = o.mode == "analytic";
     let Some(spec) = scene.mesh.clone() else {
@@ -105,7 +105,7 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
     let (lo, hi) = mesh.aabb();
     println!("mesh bounds: min {lo:?} max {hi:?}");
     if scene.bounds.size.min_element() <= 0.0 {
-        // mesh AABB + 5 cm, as computeBounds in proto/sdf.js
+        // mesh AABB + 5 cm
         let pad = Vec3::splat(0.05);
         scene.bounds = Bounds { min: lo - pad, size: hi - lo + 2.0 * pad };
     }
@@ -153,7 +153,7 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
 /// Mesh movers: one field each (single bake, h grows instead of chunking), dynamic instances first.
 /// Returns (mover state, mover index, local bounds).
 fn add_mesh_movers(lib: &mut FieldLib, scene: &Scene, ht: f32) -> Vec<(MeshMover, usize, Bounds)> {
-    // one field per distinct mesh fn (movers sharing a mesh share the field, as proto)
+    // one field per distinct mesh fn (movers sharing a mesh share the field)
     let idx: Vec<usize> = scene.movers.iter().enumerate().filter(|(_, m)| m.mesh.is_some()).map(|(i, _)| i).take(crate::clipmap::MAXMV).collect();
     let mut uniq: Vec<(usize, usize)> = vec![]; // (mesh fn address, first mover)
     for &i in &idx {
@@ -169,7 +169,7 @@ fn add_mesh_movers(lib: &mut FieldLib, scene: &Scene, ht: f32) -> Vec<(MeshMover
             let mut s = (scene.movers[i].mesh.unwrap())();
             let (lo, hi) = s.positions.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), p| (a.min(*p), b.max(*p)));
             ext.push((lo, hi));
-            // field material = first mover's id (direct eval uses each mover's own id; clip ids use the field's, as proto)
+            // field material = first mover's id (direct eval uses each mover's own id; clip ids use the field's)
             s.tri_mat.iter_mut().for_each(|m| *m = scene.movers[i].mat as u16);
             let h = ht.min((ht / 4.0).max((hi - lo).max_element() / 24.0));
             (s, h, vec![], true)
@@ -205,7 +205,7 @@ fn mover_sdfs(lib: &Arc<FieldLib>, mv: &[(MeshMover, usize, Bounds)]) -> Vec<Mov
         .collect()
 }
 
-/// Clipmap mode (port of createClipmapSdf in proto/sdf.js).
+/// Clipmap mode.
 fn clipmap_provider(scene: &Scene, mesh: &crate::mesh::TriMesh, outside: &[Vec3], o: &SdfOpts) -> SdfProvider {
     let t0 = bevy::platform::time::Instant::now();
     let b = scene.bounds;

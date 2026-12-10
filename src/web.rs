@@ -8,7 +8,7 @@ pub fn status(msg: &str) {
     }
 }
 
-/// Base URL that scene asset paths (e.g. `assets/sponza/...`) are relative to: the served bevy-port/ folder.
+/// Base URL that scene asset paths (e.g. `assets/sponza/...`) are relative to: the served repository root.
 pub fn asset_base() -> String {
     "/".into()
 }
@@ -26,7 +26,7 @@ pub async fn next_frame() {
 // ---- bridge for the page's control panel (web/index.html) -------------------------------------------------------
 use wasm_bindgen::prelude::*;
 
-/// Queue a runtime setting by its proto URL name (viewer::apply_setting), e.g. ("view", "split").
+/// Queue a runtime setting by its URL name (viewer::apply_setting), e.g. ("view", "split").
 #[wasm_bindgen]
 pub fn rc_set(key: &str, value: &str) {
     crate::viewer::SETTINGS_QUEUE.lock().unwrap().push((key.to_string(), value.to_string()));

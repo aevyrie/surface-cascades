@@ -1,4 +1,4 @@
-// Per-probe integration for every level (port of FS_IRR in proto/solver.js), 5 vec4 per global probe:
+// Per-probe integration for every level, 5 vec4 per global probe:
 // 0 cosine irradiance about the probe normal, 1 ΣL dω, 2..4 ΣL d.xyz dω (L1 SH). (group 0 binds a dummy for g_irr.)
 // LOD: integrate only the listed probes (list.z = 1), and in near mode (list.w = 1) from the near-field tiles
 // (RN x RN per probe of level >= 1, index g - near base) instead of the merged radiance.

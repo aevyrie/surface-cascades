@@ -1,4 +1,4 @@
-// Clipmap SDF provider (port of the clipmap path of proto/sdf.js + CLIP_GLSL in proto/mesh/clipmap.js).
+// Clipmap SDF provider.
 // Levels L: 128³ voxels of h_L = h0·2^L around the camera, toroidal, all in one RG16F 3D texture (group 0,
 // binding 5): level L occupies layers [L·129, L·129+128], layer 128 duplicates slot 0 so z wraps with hardware
 // trilinear (x/y wrap with the sampler's repeat mode). r = distance (clamped to CAP·h_L), g = material id.
@@ -65,7 +65,7 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
   return t;
 }
 
-// softShadow helpers (proto shadowMapGlsl): static distance without its material id, dynamic (d, id), and how
+// Soft-shadow helpers: static distance without its material id, dynamic (d, id), and how
 // far the long open-space steps may trust the distance.
 fn shadow_static_d(p: vec3f) -> f32 { var h: f32; var lv: i32; return clip_dh(p, &h, &lv); }
 const SH_LIP: f32 = .5;   // level seams are not 1-Lipschitz

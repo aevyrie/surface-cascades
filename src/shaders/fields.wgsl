@@ -1,5 +1,5 @@
-// Per-mesh sparse-brick fields (FIELD_GLSL in proto/mesh/fields.js) + mesh movers evaluated directly
-// (sdfMeshMovers in proto/sdf.js). Group-0 bindings 15-17 (1×1 dummies when the scene has no fields).
+// Per-mesh sparse-brick fields + mesh movers evaluated directly
+// (sdf_mesh_movers). Group-0 bindings 15-17 (1×1 dummies when the scene has no fields).
 struct SdfU {
   clip_lv: array<vec4f, 8>,   // clipmap level: voxel h, window origin (world voxels)
   clip: vec4f,                // levels, cap (voxels), movers in the clipmap (1/0), -

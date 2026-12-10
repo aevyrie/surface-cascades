@@ -1,4 +1,4 @@
-// Clipmap composite (FS_COMPOSITE in proto/mesh/clipmap.js), one dispatch per region of world voxels [a, b) of one
+// Clipmap composite, one dispatch per region of world voxels [a, b) of one
 // level: per voxel the min over the static instances listed for its 8³-voxel brick (CPU BVH lists) and the active
 // dynamic instances (box-tested), clamped to cap. Writes slot v mod 128 (layer 128 duplicates slot 0).
 @group(0) @binding(7) var sdf_samp: sampler;

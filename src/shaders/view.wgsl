@@ -1,4 +1,4 @@
-// Final shading: primary visibility + cascade lookups (port of FS_SHOW in proto/viewer.js).
+// Final shading: primary visibility + cascade lookups.
 // frame.debug: 0 shaded, 1 irradiance, 2 lighting (white albedo), 3 direct only, 4 specular only,
 // 5 cascade-0 probe normals, 6 valid probe count, 7 surface normals, 8 near-field occlusion.
 @group(1) @binding(0) var out_tex: texture_storage_2d<rgba16float, write>;
@@ -20,7 +20,7 @@ struct ViewU {
 @group(1) @binding(7) var gb_alb: texture_2d<f32>;
 @group(1) @binding(8) var<storage, read_write> hdr: array<vec4f>;   // linear radiance (reference diff/error views), w = depth
 
-// Same curve as the web version; gamma is applied by the sRGB swapchain instead of pow(1/2.2).
+// Exponential tonemap; gamma is applied by the sRGB swapchain (no pow(1/2.2) here).
 fn tonemap(c: vec3f) -> vec3f { return 1. - exp(-max(c, vec3f(0.)) * frame.expo); }
 
 // Karis' analytic fit of the split-sum environment BRDF: spec = F0*x + y.
@@ -161,11 +161,11 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
       nh += 1.;
     } else { miss |= 1u << u32(i); muv[i] = clamp((oct_enc(d) * .5 + .5) * rf, vec2f(.5), vec2f(rf - .5)); }
   }
-  // proto d346840: shade the hits in a compacted loop (k-th hit of every pixel together) instead of inside the
+  // shade the hits in a compacted loop (k-th hit of every pixel together) instead of inside the
   // ray loop, so the shadow marches run max(hits) times per SIMD group rather than up to nr divergent passes. The
   // pixel's own direct_light shares the call site; shade() picks it up from g_direct.
   if (!inloop && (VSKIP & 4096u) != 0u) {
-    // all hits get direct_light (VSKIP 4096, proto nearDL=all): exact
+    // all hits get direct_light (VSKIP 4096): exact
     for (var k = -1; k < 16; k++) {
       if (k >= nq) { break; }
       if (k < 0 && !g_px_dl) { continue; }
@@ -188,7 +188,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
       Lh += L;
     }
   } else if (!inloop) {
-    // proto 53c9c03: direct_light (the shadow marches) for ONE hit per pixel per frame, chosen uniformly by rot3
+    // direct_light (the shadow marches) for ONE hit per pixel per frame, chosen uniformly by rot3
     // and weighted by the hit count: an unbiased estimate of the sum over hits, averaged by the temporal
     // accumulation. Every hit still gets emission + irradiance. The pixel's own direct_light and the chosen hit's
     // share one call site (two coherent iterations).
@@ -224,8 +224,8 @@ fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {
 }
 fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   let vis = frame.interp != 0u;
-  // pixels on moving objects use the probes (proto: moverAt; the near trace's misses read level-1 probes, which
-  // floating objects don't have). The port also defers dynamic objects without mover probes (see README).
+  // pixels on moving objects use the probes (mover_at; the near trace's misses read level-1 probes, which
+  // floating objects don't have), and so do dynamic objects without mover probes (see README).
   if (vu.near.x == 0u || lvl.num.x < 2 || mover_at(p, n) || scene_dynamic(p).x < .01) { return irr_at(pn, n, vis); }
   if (vu.near.x == 2u) { return irr_at(pn, n, vis) * sdf_ao(pn, n); }
   let fr = select(5.588238 * f32(vu.misc.x % 64u), 0., (VSKIP & 128u) != 0u); var occ: f32;
@@ -268,11 +268,11 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   return E;
 }
 
-// Pipeline specialization (proto compiles a program per DBG x PRIMARY): the viewer rewrites these two lines.
+// Pipeline specialization (one pipeline per DBG x PRIMARY): the viewer rewrites these two lines.
 const DBG: u32 = 0u;
 const PRIMARY: u32 = 0u;
 
-// ---- primary visibility (proto viewer.js primaryHit) -------------------------------------------------------------
+// ---- primary visibility ------------------------------------------------------------------------------------------
 // 0: exact scene_static ∪ scene_dynamic (the solver may use a baked field; the viewer doesn't)
 // 1: the SDF provider's map/trace (what GI rays see)
 // 2: rasterised mesh G-buffer + raymarched scene_dynamic, depth-tested against the raster

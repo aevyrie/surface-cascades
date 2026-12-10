@@ -1,4 +1,4 @@
-//! Scenes: analytic SDF + materials + lights. Mirrors `proto/scenes/*.js`.
+//! Scenes: analytic SDF + materials + lights.
 //!
 //! A scene provides:
 //! - a CPU distance function to its STATIC geometry (`sdf`), used by the snapper and linker,
@@ -41,9 +41,9 @@ pub struct ProbeConfig {
     pub l0: Option<f32>,
     /// probe offset from the surface along the normal (m)
     pub offset: f32,
-    /// ray end of the top cascade (m); default: bounds diagonal (proto: probes.maxRay)
+    /// ray end of the top cascade (m); default: bounds diagonal
     pub max_ray: Option<f32>,
-    /// camera-relative LOD: level-0 range R (m; default 6, proto probes.lodR)
+    /// camera-relative LOD: level-0 range R (m; default 6)
     pub lod_r: Option<f32>,
 }
 
@@ -62,7 +62,7 @@ pub struct CameraConfig {
     pub max_dist: Option<f32>,
     /// optional eye position; when set, yaw/pitch/dist are derived from eye - target
     pub eye: Option<Vec3>,
-    /// benchmark camera path keyframes (eye, target); empty = sweep around the initial view (proto camera.bench)
+    /// benchmark camera path keyframes (eye, target); empty = sweep around the initial view
     pub bench: &'static [([f32; 3], [f32; 3])],
 }
 
@@ -73,7 +73,7 @@ pub struct SphereLight {
     pub col: Vec3,
 }
 
-/// Same meaning as `bindLights()` in proto/scenes/common.js.
+/// A scene's lights for one frame.
 #[derive(Clone, Debug, Default)]
 pub struct Lights {
     /// points toward the sun
@@ -83,7 +83,7 @@ pub struct Lights {
     pub spheres: Vec<SphereLight>,
 }
 
-/// Inputs the scene can animate from (subset of the JS frame state).
+/// Inputs the scene can animate from (subset of the frame state).
 #[derive(Clone, Copy, Debug)]
 pub struct SceneTime {
     /// milliseconds, like requestAnimationFrame time
@@ -102,7 +102,7 @@ pub struct SceneUniforms {
 /// Triangle-mesh scene source (glTF), baked into an SDF volume at startup (see sdf.rs).
 #[derive(Clone, Debug)]
 pub struct MeshSpec {
-    /// path to a .gltf/.glb, relative to bevy-port/ (assets/...)
+    /// path to a .gltf/.glb, relative to the repository root (assets/...)
     pub path: &'static str,
     /// optional uniform scale + offset applied after the glTF scene graph
     pub scale: f32,
@@ -111,13 +111,13 @@ pub struct MeshSpec {
     pub sdf_res: u32,
     /// points known to be in empty space (sign hints for the bake; the camera target is added)
     pub outside: &'static [[f32; 3]],
-    /// multiplies the glTF emission (proto loadGltf opts.emissiveScale)
+    /// multiplies the glTF emission
     pub emissive_scale: f32,
-    /// clipmap SDF mode: finest clip voxel (m; proto scene.sdfClip.voxel)
+    /// clipmap SDF mode: finest clip voxel (m)
     pub clip_voxel: Option<f32>,
 }
 
-/// A moving object's pose for one frame (proto mover.pose(state)).
+/// A moving object's pose for one frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Pose {
     pub pos: Vec3,
@@ -132,7 +132,7 @@ impl Pose {
     }
 }
 
-/// A moving object (proto scene.movers entry). Movers with `sdf` + `bounds` (local frame) get object-space
+/// A moving object (an entry of `scene.movers`). Movers with `sdf` + `bounds` (local frame) get object-space
 /// cascade-0 probes (movers.rs). The scene's `bind` must drive its WGSL from the same `pose`.
 #[derive(Clone)]
 pub struct MoverDef {
@@ -164,10 +164,10 @@ pub struct Scene {
     /// Scene WGSL (see module docs).
     pub wgsl: &'static str,
     pub bind: fn(&SceneTime) -> SceneUniforms,
-    /// optional bake region for the baked field (proto scene.sdfBounds; default `bounds`): walls with openings that
+    /// optional bake region for the baked field (default `bounds`): walls with openings that
     /// extend past the bounds would otherwise be sealed (outside the volume solid stays solid)
     pub sdf_bounds: Option<Bounds>,
-    /// baked-field voxel size (m; proto scene.sdfVoxel, takes precedence over the resolution)
+    /// baked-field voxel size (m; takes precedence over the resolution)
     pub sdf_voxel: Option<f32>,
     pub movers: Vec<MoverDef>,
 }

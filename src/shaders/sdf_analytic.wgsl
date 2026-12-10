@@ -12,10 +12,10 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
     t += d;
     if (t > tmax) { return -1.; }
   }
-  return t;   // step budget exhausted (grazing ray): report a hit rather than leak sky (as proto/sdf.js)
+  return t;   // step budget exhausted (grazing ray): report a hit rather than leak sky
 }
 
-// softShadow helpers (proto shadowMapGlsl): static distance without its material id, dynamic (d, id), and how
+// Soft-shadow helpers: static distance without its material id, dynamic (d, id), and how
 // far the long open-space steps may trust the distance.
 fn shadow_static_d(p: vec3f) -> f32 { return scene_static(p).x; }
 const SH_LIP: f32 = 1.;

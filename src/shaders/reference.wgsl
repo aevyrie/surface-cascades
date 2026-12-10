@@ -1,4 +1,4 @@
-// Path-traced ground-truth reference (port of FS_TRACE in proto/reference.js). Progressive unidirectional path tracer
+// Path-traced ground-truth reference. Progressive unidirectional path tracer
 // over the TRUE scene geometry, independent of the solver and of every real-time acceleration structure:
 //  - Analytic geometry: sphere tracing the exact scene_static ∪ scene_dynamic of the scene WGSL (never the baked,
 //    hybrid or clipmap fields; the shader is assembled without an SDF provider, see reference.rs).
@@ -365,7 +365,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= ru.res.x || gid.y >= ru.rows) { return; }
   let y = ru.row0 + gid.y;
   if (y >= ru.res.y) { return; }
-  // gl_FragCoord convention (y up) for the seed, as proto
+  // gl_FragCoord convention (y up) for the seed
   let ip = vec2u(gid.x, ru.res.y - 1u - y);
   rf_s = rf_pcg(ip.x + rf_pcg(ip.y + rf_pcg(ru.seed)));
   var px = vec2f(ip) + .5; if (ru.jitter != 0u) { px += vec2f(rf_rnd(), rf_rnd()) - .5; }

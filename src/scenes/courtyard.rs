@@ -1,4 +1,4 @@
-//! Port of proto/scenes/courtyard.js: mixed outdoor/indoor. Sunlit square, two-storey north wing with an
+//! Mixed outdoor/indoor. Sunlit square, two-storey north wing with an
 //! arcade and dark rooms, west wing with doorways and a skylight. Moving (light_on): red ball, yellow cart,
 //! two sphere lights patrolling the dark rooms.
 

@@ -1,4 +1,4 @@
-//! Port of proto/scenes/gallery.js: showroom for glossy + metallic materials. Closed room with checker floor,
+//! Showroom for glossy + metallic materials. Closed room with checker floor,
 //! skylight strips and a front-wall panel (area emitters), a 7-sphere roughness strip, six metal sculptures.
 //! light_on: magenta + lime sphere lights sweep the aisles; an orange emissive cube (cascade emitter) orbits.
 
@@ -33,7 +33,7 @@ fn sdf(p: Vec3) -> f32 {
     let mut d = -sd_box(vec3(x, y - 2.0, z), vec3(5.0, 2.0, 3.0));
     // reference strip: plinth + spheres (all share y,z, so the nearest-in-x sphere is the nearest)
     d = d.min(sd_box(vec3(x, y - 0.15, z - REF_Z), vec3(2.9, 0.15, 0.4)));
-    // JS Math.round (= floor(v + .5), same as the WGSL)
+    // round half up (= floor(v + .5), same as the WGSL)
     let i = (((x - REF_X0) / REF_DX + 0.5).floor() as i32).clamp(0, REF_N - 1) as f32;
     d = d.min(sd_sphere(vec3(x - (REF_X0 + REF_DX * i), y - REF_Y, z - REF_Z), REF_R));
     // pedestals (6), mirrored left/right

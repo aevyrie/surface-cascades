@@ -1,4 +1,4 @@
-//! Port of proto/scenes/foliage.js: garden clearing full of thin geometry (leaf-plate canopies, porous hedges,
+//! Garden clearing full of thin geometry (leaf-plate canopies, porous hedges,
 //! pergola lattice/slats/vines, bench, stones, brass ball). light_on: a low leafy branch sways and a lantern
 //! (sphere light) swings under the pergola. Sun through the canopy + blue sky.
 

@@ -1,4 +1,4 @@
-//! Port of proto/scenes/furnace.js: white furnace test. Every surface has albedo 0.5 and emission 1, so the
+//! White furnace test. Every surface has albedo 0.5 and emission 1, so the
 //! radiance field must be uniform (L = 2.0 with bounces, 1.5 without); any variation is error.
 
 use super::common::{sd_box, sd_sphere};

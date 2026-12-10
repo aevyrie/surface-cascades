@@ -1,4 +1,4 @@
-//! Per-mesh signed distance fields (sparse bricks) + instances (port of proto/mesh/fields.js). Used by the
+//! Per-mesh signed distance fields (sparse bricks) + instances. Used by the
 //! clipmap SDF mode (clipmap.rs) and for mesh movers in every mesh mode.
 //!
 //! Field = SDF of one triangle set in its own LOCAL frame, sampled on a vertex-centred lattice min + i·h, cut into
@@ -754,7 +754,7 @@ impl CpuInstanceSdf {
     }
 }
 
-/// Procedural triangle-mesh builder (proto mesh/scene.js MeshBuilder). Faces wind counter-clockwise seen from
+/// Procedural triangle-mesh builder. Faces wind counter-clockwise seen from
 /// outside (the bake's sign votes use the winding).
 #[derive(Default)]
 pub struct MeshBuilder {

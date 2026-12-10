@@ -1,4 +1,4 @@
-//! Frame state (the JS `state` object), written by the main world each frame and read by the render world.
+//! Frame state, written by the main world each frame and read by the render world.
 
 use crate::scenes::SceneUniforms;
 use bevy::prelude::*;
@@ -13,7 +13,7 @@ pub struct FrameState {
     pub interp: u32,
     /// 0..0.98 blend toward the previous frame (0 = off)
     pub temporal: f32,
-    /// direct sun + sphere lights (debug toggle; always on in proto)
+    /// direct sun + sphere lights (debug toggle)
     pub direct: bool,
     pub expo: f32,
     /// -1 = no overlay, else cascade level to draw
@@ -21,7 +21,7 @@ pub struct FrameState {
     /// 0 normal, 1 irradiance only, 2 normals
     pub debug: u32,
     pub refl: bool,
-    /// near-field diffuse ("cascade -1"): 0 probes only, 1 per-pixel trace, 2 SDF AO × probes (proto state.nearTrace)
+    /// near-field diffuse ("cascade -1"): 0 probes only, 1 per-pixel trace, 2 SDF AO × probes
     pub near: u32,
     pub near_rays: u32,
     /// 1: near trace every pixel; 2: one pixel per 2x2 quad per frame (view.wgsl near_main)
@@ -33,18 +33,18 @@ pub struct FrameState {
     pub near_lv: u32,
     /// primary visibility: 0 exact scene_static ∪ scene_dynamic, 1 SDF provider trace, 2 mesh raster G-buffer
     pub primary: u32,
-    /// camera-relative LOD (proto state.lod/lodR/lodRR/lodRate/lodHit)
+    /// camera-relative LOD (settings lod/lodR/lodRR/lodRate/lodHit)
     pub lod: bool,
     pub lod_r: f32,
     pub lod_rr: u32,
     pub lod_rate: f32,
     pub lod_hit_c0: bool,
-    /// object-space mover probes (proto state.moverProbes / moverContact)
+    /// object-space mover probes (settings movers / moverContact)
     pub movers: bool,
     pub mover_contact: f32,
     /// pause the GI update (view still renders from the last solution)
     pub freeze: bool,
-    /// proto state.view: 0 rc, 1 reference, 2 split, 3 diff (reference.rs)
+    /// view: 0 rc, 1 reference, 2 split, 3 diff (reference.rs)
     pub view: u32,
     /// diff: absolute instead of relative luminance error; error mapped to full colour; split divider (0..1)
     pub diff_abs: bool,

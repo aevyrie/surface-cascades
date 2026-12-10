@@ -1,4 +1,4 @@
-//! Port of proto/scenes/city.js: 70 m × 70 m city grid (5×5 blocks, 14 m pitch), hollow buildings with floor
+//! 70 m × 70 m city grid (5×5 blocks, 14 m pitch), hollow buildings with floor
 //! slabs, window bands and open storefronts. Moving (light_on): 6 cars and 4 coloured sphere lights. Sun + sky.
 //! Domain repetition: each evaluation looks at the point's own block and its 3 nearest neighbours (2×2).
 

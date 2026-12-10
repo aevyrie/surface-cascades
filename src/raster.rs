@@ -1,8 +1,8 @@
-//! Mesh G-buffer raster (port of VS_G / FS_G and loadMaterials in proto/viewer.js): primary visibility for mesh
+//! Mesh G-buffer raster: primary visibility for mesh
 //! scenes. Vertex pulling from storage buffers; writes world position + material id, normal + valid flag, and
 //! textured base colour into three Rgba32Float targets that the view pass reads per pixel.
-//! Base-colour textures: one sRGB 2D array, every image resized to a common square size (512/256/128 by count,
-//! as proto), mipmapped on the CPU, anisotropic filtering.
+//! Base-colour textures: one sRGB 2D array, every image resized to a common square size (512/256/128 by count),
+//! mipmapped on the CPU, anisotropic filtering.
 
 use crate::gpu_util::*;
 use crate::mesh::TriMesh;

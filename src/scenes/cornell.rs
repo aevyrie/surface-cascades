@@ -1,4 +1,4 @@
-//! Port of proto/scenes/cornell.js: Cornell box, ceiling area light (emissive geometry), short/tall rotated
+//! Cornell box, ceiling area light (emissive geometry), short/tall rotated
 //! blocks, rough gold sphere, and a blue sphere orbiting under the light (light_on).
 
 use super::common::{sd_box, sd_sphere};

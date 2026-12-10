@@ -1,8 +1,8 @@
-//! Port of proto/scenes/tunnel.js: long winding cave lit through its entrance (sky + low sun), opening into a
+//! Long winding cave lit through its entrance (sky + low sun), opening into a
 //! dark chamber lit by small neon strips (emissive geometry) and a moving lantern (direct sphere light).
 //!
-//! Like the JS, the WGSL is generated from the tables below (once, then leaked as `&'static str`), with numbers
-//! printed to 3 decimals as `toFixed(3)` does. `camera.bench` keyframes: the benchmark walks in from outside.
+//! The WGSL is generated from the tables below (once, then leaked as `&'static str`), with numbers
+//! printed to 3 decimals. `camera.bench` keyframes: the benchmark walks in from outside.
 
 use super::common::{sd_box, sd_sphere};
 use super::*;
@@ -41,7 +41,7 @@ fn v(a: V3) -> Vec3 {
     Vec3::from_array(a)
 }
 
-/// Neon panels [center, half extents, palette index] (same construction as the JS).
+/// Neon panels [center, half extents, palette index].
 fn panels() -> &'static [(V3, V3, usize)] {
     static P: OnceLock<Vec<(V3, V3, usize)>> = OnceLock::new();
     P.get_or_init(|| {
