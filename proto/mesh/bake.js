@@ -295,18 +295,21 @@ export function bakeMesh(gl, mesh, grid, opts = {}) {
   t = lap('readback', t);
 
   // 5. sign: flood-fill components of non-surface voxels, majority of local sides per component
-  const surf = SURF * h;
+  const surf = Math.max(SURF * h, opts.surfMin || 0);   // opts.surfMin (m): close modelling gaps up to ~2·surfMin for the flood fill
   const label = new Int32Array(N).fill(-1);
   const queue = new Int32Array(N);
-  const votes = [];  // per component: [pos, neg, forcedOutside]
+  const votes = [];  // per component: [pos, neg, forcedOutside, hintPos, hintNeg]
+  const hint = opts.signHint;   // optional (x,y,z voxel) -> +1 / -1 / 0: a globally consistent sign (e.g. a coarse
+                                // bake of the whole mesh) that overrides the local majority when it is confident
   for (let s0 = 0; s0 < N; s0++) {
     if (label[s0] >= 0 || Math.abs(dist[s0]) < surf) continue;
-    const c = votes.length; let pos = 0, neg = 0, qh = 0, qt = 0;
+    const c = votes.length; let pos = 0, neg = 0, hp = 0, hn = 0, qh = 0, qt = 0;
     label[s0] = c; queue[qt++] = s0;
     while (qh < qt) {
       const i = queue[qh++];
       if (dist[i] >= 0) pos++; else neg++;
       const x = i % nx, y = ((i / nx) | 0) % ny, z = (i / sxy) | 0;
+      if (hint && (i & 3) === 0) { const s = hint(x, y, z); if (s > 0) hp += 4; else if (s < 0) hn += 4; }   // every 4th voxel
       if (x > 0) { const j = i - 1; if (label[j] < 0 && Math.abs(dist[j]) >= surf) { label[j] = c; queue[qt++] = j; } }
       if (x < nx - 1) { const j = i + 1; if (label[j] < 0 && Math.abs(dist[j]) >= surf) { label[j] = c; queue[qt++] = j; } }
       if (y > 0) { const j = i - nx; if (label[j] < 0 && Math.abs(dist[j]) >= surf) { label[j] = c; queue[qt++] = j; } }
@@ -314,7 +317,7 @@ export function bakeMesh(gl, mesh, grid, opts = {}) {
       if (z > 0) { const j = i - sxy; if (label[j] < 0 && Math.abs(dist[j]) >= surf) { label[j] = c; queue[qt++] = j; } }
       if (z < nz - 1) { const j = i + sxy; if (label[j] < 0 && Math.abs(dist[j]) >= surf) { label[j] = c; queue[qt++] = j; } }
     }
-    votes.push([pos, neg, 0]);
+    votes.push([pos, neg, 0, hp, hn]);
   }
   for (const q of opts.outside || []) {
     const v = q.map((x, a) => Math.floor((x - gmin[a]) / h));
@@ -324,7 +327,10 @@ export function bakeMesh(gl, mesh, grid, opts = {}) {
   }
   const compSign = new Int8Array(votes.length);
   let flipped = 0;
-  votes.forEach((v, c) => { compSign[c] = v[2] || v[0] >= v[1] ? 1 : -1; });
+  votes.forEach((v, c) => {
+    const n = v[0] + v[1], hv = v[3] + v[4];
+    compSign[c] = v[2] ? 1 : hv >= Math.max(8, 0.05 * n) ? (v[3] >= v[4] ? 1 : -1) : v[0] >= v[1] ? 1 : -1;
+  });
   for (let i = 0; i < N; i++) {
     const l = label[i];
     if (l < 0) continue;

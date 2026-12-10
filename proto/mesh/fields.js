@@ -10,7 +10,7 @@
 // Baking: mesh/bake.js (dense, local frame; sign by flood fill within the baked box), compressed into bricks on the
 //   CPU. Meshes larger than NBMAX bricks along an axis are baked in CHUNKS of ≤ NBMAX³ bricks, each with an apron of
 //   MARGIN bricks of triangles around it (so band bricks are exact across chunk seams), plus one coarse bake of the
-//   whole mesh (≤ 48 lattice cells per axis) for the far field.
+//   whole mesh (~224 cells along its longest axis) for a globally consistent sign and the CPU far field.
 // CPU far field: a lattice of exact distances at brick corners, (nb+1)³ per field (trilinear; chunked meshes cap
 //   it with the coarse bake), signed like the brick. The GPU keeps the per-brick constant (clip levels only need
 //   a few voxels of exact band; coarse levels just step less far).
@@ -28,8 +28,8 @@ import { bakeMesh } from './bake.js';
 export const BR = 7;          // sample intervals per brick
 const ENC = 8;                // GPU distance range ±ENC·h (unorm8: 0.063 h steps)
 const KEEP = 3;               // keep bricks whose min |d| < KEEP·h
-const NBMAX = 20;             // max core bricks per axis per bake chunk
-const MARGIN = 2;             // apron (bricks) of triangles around a chunk, so band bricks are exact across chunk seams
+const NBMAX = 24;             // max core bricks per axis per bake chunk (dense ≤ 183³ with the apron)
+const MARGIN = 1;             // apron (bricks) of triangles around a chunk: band samples (≤ ~8h, the GPU encoding range) stay exact across seams
 const TW = 4096;              // data texture width
 const PX = 64;                // pool bricks along x
 
@@ -106,13 +106,28 @@ export function createFieldLib() {
     ind.reserve(2 * nbb); ind.n += 2 * nbb;
     corners.reserve(nc[0] * nc[1] * nc[2]); corners.n += nc[0] * nc[1] * nc[2];
     const ta = nb.map(n => Math.ceil(n / NBMAX));
-    if (ta[0] * ta[1] * ta[2] === 1) bakeChunk(gl, f, src, null, [0, 0, 0], nb, 0, outside, null);
+    if (ta[0] * ta[1] * ta[2] === 1) bakeChunk(gl, f, src, null, [0, 0, 0], nb, 0, outside, null, null, 0);
     else {
       // Coarse whole-mesh bake (far field for the CPU corner lattice; chunks only see triangles near them).
-      const k = Math.max(1, Math.ceil(Math.max(...nb) / 48)), D = k * B, cd = nb.map(n => Math.ceil(n / k) + 1);
+      // Coarse lattice ~1/224 of the mesh extent (like a whole-scene bake): its global flood fill gives the chunks a
+      // consistent sign (signHint) where chunk-local flood fills see only part of a room; also the CPU far field.
+      const D = Math.max(2 * h, Math.max(...nb) * B / 224), k = D / B, cd = nb.map(n => Math.ceil(n / k) + 1);
       const t0 = performance.now();
       const rc = bakeMesh(gl, src, { min: fmin.map(v => v - D / 2), h: D, dims: cd }, { outside, sync: false });
       stats.bakes++; stats.bakeMs += performance.now() - t0; stats.denseVoxels += cd[0] * cd[1] * cd[2];
+      const coarseS = (x, y, z) => {  // signed trilinear at brick coordinates (x,y,z)
+        const gx = Math.min(Math.max(x / k, 0), cd[0] - 1.001), gy = Math.min(Math.max(y / k, 0), cd[1] - 1.001), gz = Math.min(Math.max(z / k, 0), cd[2] - 1.001);
+        const ix = gx | 0, iy = gy | 0, iz = gz | 0, tx = gx - ix, ty = gy - iy, tz = gz - iz, A = rc.dist, d0 = cd[0], d01 = cd[0] * cd[1];
+        const v = (i, j, l) => A[(ix + i) + d0 * (iy + j) + d01 * (iz + l)];
+        const c0 = (v(0, 0, 0) * (1 - tx) + v(1, 0, 0) * tx) * (1 - ty) + (v(0, 1, 0) * (1 - tx) + v(1, 1, 0) * tx) * ty;
+        const c1 = (v(0, 0, 1) * (1 - tx) + v(1, 0, 1) * tx) * (1 - ty) + (v(0, 1, 1) * (1 - tx) + v(1, 1, 1) * tx) * ty;
+        return c0 * (1 - tz) + c1 * tz;
+      };
+      // sign hint for the chunks: confident where the coarse field is more than half a coarse cell from a surface
+      const hintFor = (b0, lo) => (x, y, z) => {
+        const v = coarseS(b0[0] - lo[0] + x / BR, b0[1] - lo[1] + y / BR, b0[2] - lo[2] + z / BR);
+        return v > 0.6 * D ? 1 : v < -0.6 * D ? -1 : 0;
+      };
       const coarse = (x, y, z) => {   // trilinear at brick-corner (x,y,z) of the coarse lattice, |d|
         const gx = Math.min(x / k, cd[0] - 1.001), gy = Math.min(y / k, cd[1] - 1.001), gz = Math.min(z / k, cd[2] - 1.001);
         const ix = gx | 0, iy = gy | 0, iz = gz | 0, tx = gx - ix, ty = gy - iy, tz = gz - iz, A = rc.dist, d0 = cd[0], d01 = cd[0] * cd[1];
@@ -140,8 +155,8 @@ export function createFieldLib() {
         const b0 = [x * tb[0], y * tb[1], z * tb[2]], n = b0.map((v, a) => Math.min(nb[a], v + tb[a]) - v);
         const list = lists[x + ta[0] * (y + ta[1] * z)];
         f.chunks++;
-        if (!list.length) { emptyChunk(f, b0, n, coarse); continue; }
-        bakeChunk(gl, f, src, list, b0, n, MARGIN, outside, coarse);
+        if (!list.length) { emptyChunk(f, b0, n, coarse, coarseS); continue; }
+        bakeChunk(gl, f, src, list, b0, n, MARGIN, outside, coarse, hintFor, 0.55 * D);
       }
     }
     f.matBase = matMap.length; matMap.push(...(f.mats.length ? f.mats : [src.triMat ? src.triMat[0] : 0]));
@@ -150,21 +165,21 @@ export function createFieldLib() {
     return [fields.length - 1];
   }
 
-  // chunk without triangles (inside the apron of none): all bricks far, from the coarse bake (sign +)
-  function emptyChunk(f, b0, n, coarse) {
+  // chunk without triangles (inside the apron of none): all bricks far, from the coarse bake (sign too)
+  function emptyChunk(f, b0, n, coarse, coarseS) {
     const nb = f.nb, n0 = nb[0] + 1, n01 = n0 * (nb[1] + 1);
     for (let z = 0; z < n[2]; z++) for (let y = 0; y < n[1]; y++) for (let x = 0; x < n[0]; x++) {
       const gx = b0[0] + x, gy = b0[1] + y, gz = b0[2] + z, e = 2 * (f.indOff + gx + nb[0] * (gy + nb[1] * gz));
-      ind.a[e] = -1; ind.a[e + 1] = Math.max(0.5 * f.h, coarse(gx + .5, gy + .5, gz + .5) - BR * f.h);
+      ind.a[e] = -1; ind.a[e + 1] = (coarseS(gx + .5, gy + .5, gz + .5) < 0 ? -1 : 1) * Math.max(0.5 * f.h, coarse(gx + .5, gy + .5, gz + .5) - BR * f.h);
     }
     for (let z = 0; z <= n[2]; z++) for (let y = 0; y <= n[1]; y++) for (let x = 0; x <= n[0]; x++) {
       const gx = b0[0] + x, gy = b0[1] + y, gz = b0[2] + z;
-      corners.a[f.cOff + gx + n0 * gy + n01 * gz] = coarse(gx, gy, gz);
+      corners.a[f.cOff + gx + n0 * gy + n01 * gz] = (coarseS(gx, gy, gz) < 0 ? -1 : 1) * coarse(gx, gy, gz);
     }
   }
 
   // Dense bake of bricks [b0, b0+n) (+ apron of M bricks) and compression into the field's bricks / corners.
-  function bakeChunk(gl, f, src, list, b0, n, M, outside, coarse) {
+  function bakeChunk(gl, f, src, list, b0, n, M, outside, coarse, hintFor, surfMin) {
     let positions = src.positions, indices = src.indices, triMat = src.triMat;
     if (list) {
       const P = src.positions, I = src.indices, remap = new Map();
@@ -181,23 +196,26 @@ export function createFieldLib() {
       positions = new Float32Array(pos); indices = idx; triMat = tm;
     }
     const h = f.h, B = BR * h;
-    const dims = n.map(v => (v + 2 * M) * BR + 1);
-    const gmin = f.min.map((v, a) => v + (b0[a] - M) * B - h / 2);
+    // apron only towards neighbouring chunks (no triangles beyond the field box)
+    const lo = b0.map(v => v > 0 ? M : 0), hi = b0.map((v, a) => v + n[a] < f.nb[a] ? M : 0);
+    const dims = n.map((v, a) => (v + lo[a] + hi[a]) * BR + 1);
+    const gmin = f.min.map((v, a) => v + (b0[a] - lo[a]) * B - h / 2);
+    const signHint = hintFor ? hintFor(b0, lo) : null;
     const t0 = performance.now();
-    const { dist, mat } = bakeMesh(gl, { positions, indices, triMat }, { min: gmin, h, dims }, { outside, sync: false });
+    const { dist, mat } = bakeMesh(gl, { positions, indices, triMat }, { min: gmin, h, dims }, { outside, sync: false, signHint, surfMin });
     const t1 = performance.now();
     stats.bakes++; stats.bakeMs += t1 - t0; stats.denseVoxels += dims[0] * dims[1] * dims[2];
     const D0 = dims[0], D01 = dims[0] * dims[1], nb = f.nb, n0 = nb[0] + 1, n01 = n0 * (nb[1] + 1);
-    const keep = KEEP * h, slack = 0.87 * h, encS = 127.5 / (ENC * h), cpuS = 256 / h, off = BR * M;
+    const keep = KEEP * h, slack = 0.87 * h, encS = 127.5 / (ENC * h), cpuS = 256 / h, ox = BR * lo[0], oy = BR * lo[1], oz = BR * lo[2];
     // corner lattice (CPU far field): fine value, magnitude capped by the coarse whole-mesh bake (chunk sees only
     // triangles near it)
     for (let z = 0; z <= n[2]; z++) for (let y = 0; y <= n[1]; y++) for (let x = 0; x <= n[0]; x++) {
-      const d = dist[off + BR * x + D0 * (off + BR * y) + D01 * (off + BR * z)];
+      const d = dist[ox + BR * x + D0 * (oy + BR * y) + D01 * (oz + BR * z)];
       const gx = b0[0] + x, gy = b0[1] + y, gz = b0[2] + z;
       corners.a[f.cOff + gx + n0 * gy + n01 * gz] = coarse ? Math.sign(d) * Math.min(Math.abs(d), Math.max(Math.abs(d) < keep ? Infinity : 0, coarse(gx, gy, gz))) : d;
     }
     for (let bz = 0; bz < n[2]; bz++) for (let by = 0; by < n[1]; by++) for (let bx = 0; bx < n[0]; bx++) {
-      const o0 = off + BR * bx + D0 * (off + BR * by) + D01 * (off + BR * bz);
+      const o0 = ox + BR * bx + D0 * (oy + BR * by) + D01 * (oz + BR * bz);
       let mnA = Infinity;
       const s0 = dist[o0];
       for (let k = 0; k < 8; k++) for (let j = 0; j < 8; j++) {

@@ -59,8 +59,11 @@ Default export:
   bind(gl, prog, state),                // set the scene's uniforms (incl. lights via bindLights)
   movers?: [{                           // optional: moving objects that get object-space cascade-0 probes (movers.js)
     name, mat,                          //   material id sceneDynamic returns for it (identifies its pixels; unique)
-    sdf(x,y,z),                         //   JS distance in the object's LOCAL frame
-    bounds: {min, size},                //   local AABB of the object (padded/snapped by movers.js)
+    sdf(x,y,z),                         //   JS distance in the object's LOCAL frame (filled by sdf.js for mesh movers)
+    bounds: {min, size},                //   local AABB of the object (padded/snapped by movers.js; filled for mesh movers)
+    mesh?, sdfVoxel?,                   //   mesh mover (mesh scenes): a mesh object ({positions, indices, triMat}); sdf.js
+                                        //   bakes one field per distinct mesh object (shared), sets sdf/bounds, and the
+                                        //   scene's sceneDynamic must add `sdfMeshMovers(p)` (MESH_SCENE_GLSL). ≤ 8.
     s0?, offset?,                       //   probe spacing (default scene.probes.s0), surface offset (default 0.02)
     probes?: false,                     //   pose only (e.g. direct-light emitters)
     pose(state) -> {pos:[x,y,z], rot?:[9] row-major world-from-local (orthonormal, default identity), on?:bool},
@@ -99,6 +102,32 @@ Helpers in `scenes/common.js`: `SDF_LIB` (sdBox, sdSphere, opU), JS `sdBox`, `sd
   material `baseColorFactor` (linear RGBA), `baseColorTex` (image URL string or null), `alphaMode`, `alphaCutoff`,
   `doubleSided`. `albedo` stays the texture-averaged colour (used by the bake/GI). Procedural meshes (MeshBuilder) have
   no normals/uvs. Bake pipeline and sign handling: see mesh/bake.js header. Test page: `mesh/sdf-test.html?scene=..`.
+  Loaders also return `parts: [{name, mesh, node, tri0, nTri, matrix}]` (one per glTF node with a mesh; `matrix` =
+  world col-major, `mesh` = glTF mesh index; triangles tri0..tri0+nTri are that node's, already in world space).
+- Clipmap mode (`sdf=clipmap` / `scene.sdfMode='clipmap'`, mesh scenes only; analytic scenes fall back to baked):
+  per-mesh sparse distance fields composited at runtime into camera-centred clipmaps (Lumen/SDFGI style).
+  - Fields (mesh/fields.js): one per glTF part (parts with the same glTF mesh + scale share one field and become
+    instances), voxel `min(clipVoxel, max(clipVoxel/4, partExtent/24))`. Sparse 7³-interval bricks (band |d| < 3h
+    stored, far bricks keep a conservative constant); large parts bake in chunks (≤ 24 bricks/axis, 1-brick triangle
+    apron) plus one coarse whole-part bake that gives a globally consistent sign (bake.js `opts.signHint`,
+    `opts.surfMin`) and the CPU far field. GPU: RG8 brick pool (unit 14) + RGBA32F data texture (unit 15).
+  - Clipmap (mesh/clipmap.js): one RG16F 3D texture, 128³ per level × NL levels (auto: finest covers 6.4 m at 5 cm…,
+    ×2 voxel per level until the scene fits, ≤ 8), toroidal, recentred in 8-voxel steps with hysteresis; only new
+    slabs are recomposited (GPU: min over the instances listed for each 16³ brick, CPU BVH culling). Moving an
+    instance recomposites its old and new boxes. Distances clamp at 4 voxels of their level; lookups take the
+    finest level containing p and fall back to coarser levels when the value is saturated. Unit 12 (+13 lists).
+  - `sdf()` (CPU): evaluated from the fields directly (BVH over instance boxes, per-cell candidate lists, trilinear
+    brick sampling; ~0.3–1.3 µs/call vs ~40 ns baked).
+  - `sdf.update(state)` (called by main.js every frame before the solver): recentres levels on `state.camPos`, applies
+    mesh-mover poses. Baked mode has it too when the scene has mesh movers.
+  - Options: `scene.sdfClip = {voxel, meshVoxel, levels, movers}`; URL `clipVoxel=`, `meshVoxel=`, `clipLevels=`,
+    `sdfMovers=clip|direct` (mesh movers also composited into the clipmap — default — or only evaluated directly).
+  - Mesh movers (any mode): `sdfMeshMovers(p)` evaluates their fields directly (uniform block, bounding-sphere early
+    out); in clipmap mode map() skips them when they are in the clipmap (`sdfInMap`) so they are not counted twice.
+  - Extra fields: `sdf.info` (levelVoxels, levelExtent, fields, bricks, gpuMB split clip/fields, cpuMB, bakeMs),
+    `sdf.grid = {h: finest voxel, ...}`, `sdf.lib` (fields/instances), `sdf.clip`. Debug: `globalThis.SDF` = provider.
+  - Test page: `mesh/sdf-test.html?scene=..&sdf=clipmap&cam=x,y,z&gslice=y,1.5&win=x0,x1,y0,y1&bench=1` (GPU slice of
+    the composited field, per-frame update cost for camera moves and mover moves).
 
 ## Snapper (snapper.js)
 `placeProbes(sdf, bounds, {s0, levels, offset}) -> levels[]`, each
