@@ -195,6 +195,7 @@ fn parse_args() -> Args {
                 None => a.opts.bench = Some(10.0),
             },
             "--bench-sec" => a.opts.bench = Some(num(&mut it, "--bench-sec")),
+            "--bench-path" => a.opts.bench_path = it.next().unwrap_or_default(),
             "--help" | "-h" => {
                 let keys: Vec<_> = scenes::registry().iter().map(|s| s.key).collect();
                 println!(

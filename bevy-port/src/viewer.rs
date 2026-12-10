@@ -622,6 +622,8 @@ pub struct CliOpts {
     pub freeze_time: Option<f64>,
     /// benchmark: run the camera path for this many seconds, print the summary and exit
     pub bench: Option<f32>,
+    /// bench camera path: sweep (proto benchPose), orbit (2 fast turns, distance pulsing through LOD levels), fly
+    pub bench_path: String,
 }
 
 impl ViewerConfig {
@@ -726,7 +728,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         last_time: 0.0,
     });
     if let Some(secs) = o.bench {
-        commands.insert_resource(Bench::new(secs));
+        commands.insert_resource(Bench::new(secs, &o.bench_path));
     }
     commands.spawn(Camera2d);
     commands.spawn((
@@ -1156,12 +1158,40 @@ pub struct Bench {
     measuring: bool,
     /// path traversals so far (the path repeats, back and forth, until MIN_FRAMES are measured)
     laps: u32,
+    /// 0 sweep, 1 orbit, 2 fly (--bench-path)
+    path: u8,
 }
 
 impl Bench {
-    pub fn new(secs: f32) -> Self {
-        Self { secs: secs.max(1.0) as f64, t0: None, run_ms: -WARM_MS, basis: (Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::NEG_Z), drain_t: None, cpu_ms: vec![], measuring: false, laps: 0 }
+    pub fn new(secs: f32, path: &str) -> Self {
+        let path = match path {
+            "" | "sweep" => 0,
+            "orbit" => 1,
+            "fly" => 2,
+            p => panic!("--bench-path must be sweep, orbit or fly, not {p}"),
+        };
+        Self { secs: secs.max(1.0) as f64, t0: None, run_ms: -WARM_MS, basis: (Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::NEG_Z), drain_t: None, cpu_ms: vec![], measuring: false, laps: 0, path }
     }
+}
+
+/// Stress paths for frame-time spikes (camera speed, disocclusion, LOD level changes; animation time runs):
+/// orbit = two turns per pass with the distance pulsing 0.4–1.6× and pitch swinging; fly = a figure-eight through the
+/// scene around the target (radius 1.6× the default distance), looking along the direction of travel.
+fn stress_pose(cam: &CameraConfig, path: u8, u: f32) -> (Vec3, Vec3, Vec3, Vec3) {
+    let w = std::f32::consts::TAU * u;
+    let (eye, f) = if path == 1 {
+        let (yaw, pitch, dist) = (cam.yaw + 2.0 * w, (cam.pitch + 0.25 * (3.0 * w).sin()).clamp(-0.6, 1.2), cam.dist * (1.0 + 0.6 * (5.0 * w).sin()));
+        let d = dir_of(yaw, pitch);
+        (cam.target + d * dist, -d)
+    } else {
+        let r = cam.dist * 1.6;
+        let p = |w: f32| cam.target + Vec3::new(r * w.sin(), 0.3 * cam.dist * 0.25 * (2.0 * w).sin(), 0.6 * r * (2.0 * w).sin());
+        let eye = p(w);
+        let v = (p(w + 0.01) - eye).normalize();
+        (eye, (v + Vec3::new(0.0, -0.05, 0.0)).normalize())
+    };
+    let r = f.cross(Vec3::Y).normalize();
+    (eye, r, r.cross(f), f)
 }
 
 /// proto benchPose(u): keyframes (smoothstep between them) or a ±50° sweep around the initial view.
@@ -1252,7 +1282,7 @@ fn bench_frame(
     // the path, then back along it (and so on) while too few frames were measured
     let k = run / total;
     let u = if (k.floor() as u32) % 2 == 0 { k.fract() } else { 1.0 - k.fract() };
-    b.basis = bench_pose(&cfg.camera, u as f32);
+    b.basis = if b.path == 0 { bench_pose(&cfg.camera, u as f32) } else { stress_pose(&cfg.camera, b.path, k as f32) };
 }
 
 fn finish_bench(b: &Bench, cfg: &ViewerConfig, log: &[Vec<(String, f64)>], res: UVec2) {
@@ -1272,6 +1302,16 @@ fn finish_bench(b: &Bench, cfg: &ViewerConfig, log: &[Vec<(String, f64)>], res: 
         let (avg, p50, p95, max) = stat(&mut v);
         println!("BENCH   {l:<18} {avg:>8.3} {p50:>8.3} {p95:>8.3} {max:>8.3}");
         passes.insert(l.clone(), serde_json::json!({ "avg": avg, "p50": p50, "p95": p95, "max": max }));
+    }
+    // spikes: the slowest GPU frames with their passes, and frames over the 60 fps budget
+    let tot_of = |f: &Vec<(String, f64)>| f.iter().find(|(k, _)| k == "total").map_or(0.0, |x| x.1);
+    let mut idx: Vec<usize> = (0..log.len()).collect();
+    idx.sort_by(|&a, &c| tot_of(&log[c]).total_cmp(&tot_of(&log[a])));
+    let over = log.iter().filter(|f| tot_of(f) > 16.7).count();
+    println!("BENCH   GPU frames over 16.7 ms: {over} of {}", log.len());
+    for &i in idx.iter().take(3) {
+        let parts: Vec<String> = log[i].iter().filter(|(k, v)| k != "total" && *v > 0.3).map(|(k, v)| format!("{k} {v:.1}")).collect();
+        println!("BENCH   slow frame #{i}: {:.2} ms = {}", tot_of(&log[i]), parts.join(", "));
     }
     let mut cpu = b.cpu_ms.clone();
     let (cavg, c50, c95, cmax) = stat(&mut cpu);

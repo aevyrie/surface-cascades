@@ -71,11 +71,14 @@ impl RasterData {
         imgs.sort();
         imgs.dedup();
         let s = if imgs.len() <= 96 { 512 } else if imgs.len() <= 256 { 256 } else { 128 };
-        let decoded: Vec<Option<Vec<Vec<u8>>>> = imgs
+        // (mip chain, smallest alpha of the source image)
+        let decoded: Vec<Option<(Vec<Vec<u8>>, f32)>> = imgs
             .par_iter()
             .map(|i| {
                 let img = image::load_from_memory(&m.images[i]).map_err(|e| eprintln!("base colour texture {i}: {e}")).ok()?;
-                let mut lv = image::imageops::resize(&img.to_rgba8(), s, s, image::imageops::FilterType::Triangle);
+                let src = img.to_rgba8();
+                let amin = src.pixels().map(|p| p.0[3]).min().unwrap_or(255) as f32 / 255.0;
+                let mut lv = image::imageops::resize(&src, s, s, image::imageops::FilterType::Triangle);
                 let mut chain = vec![lv.as_raw().clone()];
                 let mut w = s;
                 while w > 1 {
@@ -83,13 +86,15 @@ impl RasterData {
                     lv = image::imageops::resize(&lv, w, w, image::imageops::FilterType::Triangle);
                     chain.push(lv.as_raw().clone());
                 }
-                Some(chain)
+                Some((chain, amin))
             })
             .collect();
         let mut layer_of = std::collections::HashMap::new();
         let mut layers = vec![];
+        let mut amin_of = std::collections::HashMap::new();
         for (i, d) in imgs.iter().zip(decoded) {
-            if let Some(chain) = d {
+            if let Some((chain, amin)) = d {
+                amin_of.insert(*i, amin);
                 layer_of.insert(*i, layers.len() as f32);
                 layers.push(chain);
             }
@@ -100,7 +105,11 @@ impl RasterData {
             .map(|x| {
                 let f = x.base_color;
                 let layer = x.base_tex.and_then(|i| layer_of.get(&i).copied()).unwrap_or(-1.0);
-                [f[0], f[1], f[2], f[3], layer, x.alpha_cut, 0.0, 0.0]
+                // MASK whose alpha can never fall below the cutoff (factor x the texture's smallest alpha): opaque, so
+                // it draws without discard (many exported scenes, bistro among them, mark every material MASK)
+                let amin = f[3] * if layer >= 0.0 { x.base_tex.and_then(|i| amin_of.get(&i).copied()).unwrap_or(0.0) } else { 1.0 };
+                let cut = if x.alpha_cut >= 0.0 && amin >= x.alpha_cut { -1.0 } else { x.alpha_cut };
+                [f[0], f[1], f[2], f[3], layer, cut, 0.0, 0.0]
             })
             .collect();
         println!("raster: {} base-colour textures ({s}²), {:.0} ms", layers.len(), t0.elapsed().as_secs_f64() * 1e3);
@@ -165,9 +174,7 @@ impl RasterData {
                 index.push(v as u32);
             }
         }
-        if dup > 0 {
-            println!("raster: {dup} vertices duplicated (shared across materials)");
-        }
+        println!("raster: {} triangles, {} alpha-masked, {} clusters; {dup} vertices duplicated (shared across materials)", tri.len(), tri.len() - n_opaque as usize, clusters.len());
         Self { vp, vn, vmat, index, mats, tex_size: s, layers, n_opaque, clusters, n_tri: tri.len() as u32 }
     }
 }
@@ -326,16 +333,17 @@ impl RasterPass {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/raster.wgsl").into()),
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("raster"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
-        let target = Some(wgpu::ColorTargetState { format: GBUF_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL });
-        let mk = |label: &str, fs: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let mk = |label: &str, fs: &str, write: bool, cmp: wgpu::CompareFunction, mask: wgpu::ColorWrites| {
+            let target = Some(wgpu::ColorTargetState { format: GBUF_FORMAT, blend: None, write_mask: mask });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&pl),
             vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
+                depth_write_enabled: Some(write),
+                depth_compare: Some(cmp),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -348,9 +356,11 @@ impl RasterPass {
             }),
             multiview_mask: None,
             cache: None,
-        });
-        let pipe = mk("raster opaque", "fs_opaque");
-        let pipe_masked = mk("raster masked", "fs");
+            })
+        };
+        use wgpu::{ColorWrites as CW, CompareFunction as C};
+        let pipe = mk("raster opaque", "fs_opaque", true, C::Less, CW::ALL);
+        let pipe_masked = mk("raster masked", "fs", true, C::Less, CW::ALL);
         let all = vec![(0, d.n_tri)];
         Self { pipe, pipe_masked, bg, u, ib, n_tri: d.n_tri, n_opaque: d.n_opaque, clusters: d.clusters.clone(), draw: all }
     }
@@ -378,15 +388,16 @@ impl RasterPass {
         });
         pass.set_bind_group(0, &self.bg, &[]);
         pass.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint32);
-        let mut masked = false;
         pass.set_pipeline(&self.pipe);
-        for &(a, b) in &self.draw {
-            // ranges never straddle n_opaque (clusters don't, and merging stops there)
-            if !masked && a >= self.n_opaque {
-                masked = true;
-                pass.set_pipeline(&self.pipe_masked);
-            }
-            pass.draw_indexed(3 * a..3 * b, 0, 0..1);
+        // ranges never straddle n_opaque (clusters don't, and merging stops there)
+        let (opaque, masked): (Vec<(u32, u32)>, Vec<(u32, u32)>) = self.draw.iter().partition(|r| r.0 < self.n_opaque);
+        let skip = std::env::var("RASTER_SKIP").unwrap_or_default();
+        for &(a, b) in &opaque {
+            if skip != "opaque" { pass.draw_indexed(3 * a..3 * b, 0, 0..1); }
+        }
+        pass.set_pipeline(&self.pipe_masked);
+        for &(a, b) in &masked {
+            if skip != "masked" { pass.draw_indexed(3 * a..3 * b, 0, 0..1); }
         }
     }
 
