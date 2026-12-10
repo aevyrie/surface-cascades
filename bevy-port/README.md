@@ -51,7 +51,7 @@ H: HUD. F12: screenshot. Esc: quit.
 ## Scripted runs
 `--shot out.png --frames N` renders N frames, saves a screenshot, prints `PERF` lines with per-pass GPU ms, and exits.
 Keyboard and mouse input are ignored and the window doesn't take focus. Overrides: `--interp`, `--temporal`, `--probes`,
-`--debug 0-8`, `--bounce 0|1`, `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--primary exact|sdf`, `--sdf baked|analytic|clipmap`
+`--debug 0-8`, `--bounce 0|1`, `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--near-res 1|2` (2, default: quarter-rate near trace), `--primary exact|sdf`, `--sdf baked|analytic|clipmap`
 (`--clip-voxel m`, `--clip-levels n`, `--mesh-voxel m`, `--sdf-movers clip|direct`), `--lod 0|1`, `--lod-r m`, `--lod-rr k`,
 `--lod-rate b`, `--lod-hit c0`, `--movers 0|1`, `--mover-contact x`, `--target x,y,z`, `--cam orbit|fly`, `--view rc|reference|split|diff`, `--diff rel|abs`,
 `--diff-scale f`, `--split 0..1`, `--freeze-time ms`, `--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-samples n` (256),
@@ -149,7 +149,24 @@ By design:
   and a miss bitmask per thread (no 16-entry direction/weight arrays copied by value); soft_shadow's id lookup reads
   only the static id; and `STATIC_LIGHTS`: at startup a one-invocation pass runs the scene's `is_direct_light`
   over all static ids, and when none is a light, soft_shadow never looks up ids (sponza view 57 -> 27 ms).
-- Profiling: `VIEW_AB='from=>to'` (and/or `VIEW_WG_B=XxY`, `VIEW_WG=XxY`) compiles a B view pipeline from a text
+- **Large-scene frame time (60 fps work, native).** Each step was A/B-timed in-process and checked with `qgate.sh`:
+  - **Quarter-rate near trace** (`--near-res 2`, the default). The view pass stores each pixel's surface. A half-res pass (`near_main`) traces one pixel per 2×2 quad, rotating through the quad over 4 frames. The next frame's view pass takes the quads around each reprojected pixel, weighted bilinearly and by position/normal match, and falls back to the probes. The per-pixel history accumulates as before.
+  - **`direct_spec`** multiplies by the pixel's soft-shadow factors recorded by `direct_light`, instead of tracing a second, hard shadow ray to each light and the sun.
+  - **Raster G-buffer.** Triangles are sorted (opaque, then alpha-masked; Morton order within each) into 512-triangle clusters. The clusters are frustum-culled on the CPU every frame (`RASTER_NOCULL=1` turns this off). The opaque range uses a fragment entry without `discard`, which keeps hidden-surface removal on. The draw is indexed, with the material stored per vertex.
+  - **Quality gate.** `./qgate.sh <scene> [spp] [args]` prints the RC error against the converged reference, with time frozen and a fixed spp; the reference is deterministic, so results compare across variants. Sponza relL1 is 0.736 before and 0.738 after (MRE 0.474 → 0.399).
+  - **Metal fast math** folds `x != x` to false, so NaN tests must check the exponent bits. The reference had NaN pixels for this reason.
+  - **WGSL `select()` evaluates both sides.** Never put an expensive fallback in it.
+  
+  `--bench all --bench-sec 3`, GPU avg / p95 in ms (Apple M5, 1280×800):
+
+  | scene | before | after |
+  |---|---|---|
+  | sponza | 23.5 | 12.8 / 15.8 |
+  | bistro-interior | 18.6 | 14.6 / 16.1 |
+  | bistro-exterior | 28.9 | 17.1 / 20.7 |
+
+  Sponza and bistro-interior hold 60 fps. Bistro-exterior's frame time is about 16.8 ms. `bench/history.jsonl` has every scene.
+- Profiling: bench mode waits on the GPU every frame, so absolute numbers drift with the GPU's clock state between runs; compare with `./ab.sh` (interleaved runs) or in-process `VIEW_AB`. `VIEW_AB='from=>to'` (and/or `VIEW_WG_B=XxY`, `VIEW_WG=XxY`) compiles a B view pipeline from a text
   substitution and alternates it frame by frame ("view B" in the timings: same clocks and GPU contention).
   `./ab.sh` interleaves whole runs; `python3 bench_table.py <bench log>` makes a per-pass table.
 - Env `LOD_DEBUG` prints per-level active/updated counts; `MV_DEBUG` prints mesh-mover field samples.
