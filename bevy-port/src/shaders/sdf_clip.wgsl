@@ -72,3 +72,9 @@ const SH_LIP: f32 = .5;   // level seams are not 1-Lipschitz
 fn shadow_dyn(p: vec3f) -> vec2f { sdf_in_map = true; let r = scene_dynamic(p); sdf_in_map = false; return r; }
 // material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
 fn shadow_static_id(p: vec3f) -> f32 { return sdf_baked(p).y; }
+
+// Near-trace hits: the static part of map() (d, id), and the normal given the static and dynamic distances at p.
+// When the dynamic SDF (1-Lipschitz) clears the stencil, min(static, dynamic) = static at every tap: static-only taps
+// give exactly calc_n's normal without evaluating scene_dynamic six times.
+fn map_static(p: vec3f) -> vec2f { sdf_in_map = true; let r = sdf_baked(p); sdf_in_map = false; return r; }
+fn hit_normal(p: vec3f, ds: f32, dd: f32) -> vec3f { return calc_n(p); }   // per-level stencil: no shortcut

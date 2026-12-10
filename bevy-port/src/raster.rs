@@ -11,12 +11,26 @@ use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 
 /// CPU-side raster payload (built in the main world, uploaded in the render world).
+const CLUSTER: u32 = 512;
+
+#[derive(Clone, Copy)]
+pub struct Cluster {
+    start: u32,
+    end: u32,
+    center: Vec3,
+    radius: f32,
+}
+
 pub struct RasterData {
     /// per vertex (pos, u), (normal, v)
     pub vp: Vec<[f32; 4]>,
     pub vn: Vec<[f32; 4]>,
     /// per triangle (i0, i1, i2, material)
     pub tri: Vec<[u32; 4]>,
+    /// triangles [0, n_opaque) have no alpha cutoff (sorted first)
+    pub n_opaque: u32,
+    /// spatially coherent triangle ranges with bounding spheres (frustum culling); none straddles n_opaque
+    pub clusters: Vec<Cluster>,
     /// per material (baseColorFactor), (texture layer or -1, alpha cutoff or -1, 0, 0)
     pub mats: Vec<[f32; 8]>,
     /// texture array: layer size, mip chain per layer (RGBA8 sRGB)
@@ -76,7 +90,7 @@ impl RasterData {
                 layers.push(chain);
             }
         }
-        let mats = m
+        let mats: Vec<[f32; 8]> = m
             .materials
             .iter()
             .map(|x| {
@@ -86,7 +100,48 @@ impl RasterData {
             })
             .collect();
         println!("raster: {} base-colour textures ({s}²), {:.0} ms", layers.len(), t0.elapsed().as_secs_f64() * 1e3);
-        Self { vp, vn, tri, mats, tex_size: s, layers }
+        // opaque triangles first, alpha-masked last: the opaque draw uses a fragment shader without discard, which keeps
+        // early depth / hidden-surface removal on (any discard in the shader turns it off for the whole draw)
+        // Within each part, triangles are in Morton order of their centroids and cut into CLUSTER-triangle clusters
+        // whose bounds are frustum-culled on the CPU every frame (RasterPass::cull): only visible ranges are drawn.
+        let mut tri: Vec<[u32; 4]> = tri;
+        let masked = |t: &[u32; 4]| mats.get(t[3] as usize).is_some_and(|m: &[f32; 8]| m[5] >= 0.0);
+        let (lo, hi) = vp.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), v: &[f32; 4]| {
+            let p = Vec3::new(v[0], v[1], v[2]);
+            (a.min(p), b.max(p))
+        });
+        let cell = (hi - lo).max(Vec3::splat(1e-6)) / 1023.0;
+        let centroid = |t: &[u32; 4]| (0..3).map(|i| Vec3::from_slice(&vp[t[i] as usize][..3])).sum::<Vec3>() / 3.0;
+        let spread = |x: u32| {
+            let mut x = x & 0x3ff;
+            x = (x | (x << 16)) & 0x030000ff;
+            x = (x | (x << 8)) & 0x0300f00f;
+            x = (x | (x << 4)) & 0x030c30c3;
+            (x | (x << 2)) & 0x09249249
+        };
+        let morton = |t: &[u32; 4]| {
+            let q = ((centroid(t) - lo) / cell).as_uvec3();
+            spread(q.x) | (spread(q.y) << 1) | (spread(q.z) << 2)
+        };
+        tri.sort_by_cached_key(|t| (masked(t), morton(t)));
+        let n_opaque = tri.iter().take_while(|t| !masked(t)).count() as u32;
+        let mut clusters = vec![];
+        for (start, end) in [(0, n_opaque), (n_opaque, tri.len() as u32)] {
+            let mut i = start;
+            while i < end {
+                let j = (i + CLUSTER).min(end);
+                let (mut a, mut b) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                for t in &tri[i as usize..j as usize] {
+                    for k in 0..3 {
+                        let p = Vec3::from_slice(&vp[t[k] as usize][..3]);
+                        (a, b) = (a.min(p), b.max(p));
+                    }
+                }
+                clusters.push(Cluster { start: i, end: j, center: (a + b) * 0.5, radius: (b - a).length() * 0.5 });
+                i = j;
+            }
+        }
+        Self { vp, vn, tri, mats, tex_size: s, layers, n_opaque, clusters }
     }
 }
 
@@ -108,6 +163,11 @@ pub struct RasterPass {
     bg: wgpu::BindGroup,
     pub u: wgpu::Buffer,
     n_tri: u32,
+    n_opaque: u32,
+    pipe_masked: wgpu::RenderPipeline,
+    clusters: Vec<Cluster>,
+    /// visible triangle ranges this frame (merged), from cull()
+    draw: Vec<(u32, u32)>,
 }
 
 pub struct GBuffer {
@@ -238,8 +298,8 @@ impl RasterPass {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("raster"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
         let target = Some(wgpu::ColorTargetState { format: GBUF_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL });
-        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("raster"),
+        let mk = |label: &str, fs: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
             layout: Some(&pl),
             vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
@@ -253,14 +313,17 @@ impl RasterPass {
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: Some("fs"),
+                entry_point: Some(fs),
                 compilation_options: Default::default(),
-                targets: &[target.clone(), target.clone(), target],
+                targets: &[target.clone(), target.clone(), target.clone()],
             }),
             multiview_mask: None,
             cache: None,
         });
-        Self { pipe, bg, u, n_tri: d.tri.len() as u32 }
+        let pipe = mk("raster opaque", "fs_opaque");
+        let pipe_masked = mk("raster masked", "fs");
+        let all = vec![(0, d.tri.len() as u32)];
+        Self { pipe, pipe_masked, bg, u, n_tri: d.tri.len() as u32, n_opaque: d.n_opaque, clusters: d.clusters.clone(), draw: all }
     }
 
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer, g: &GBuffer) {
@@ -284,8 +347,37 @@ impl RasterPass {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.pipe);
         pass.set_bind_group(0, &self.bg, &[]);
-        pass.draw(0..3 * self.n_tri, 0..1);
+        let mut masked = false;
+        pass.set_pipeline(&self.pipe);
+        for &(a, b) in &self.draw {
+            // ranges never straddle n_opaque (clusters don't, and merging stops there)
+            if !masked && a >= self.n_opaque {
+                masked = true;
+                pass.set_pipeline(&self.pipe_masked);
+            }
+            pass.draw(3 * a..3 * b, 0..1);
+        }
+    }
+
+    /// Frustum-cull the clusters for this camera (proj = tan_h, aspect) and merge the visible ones into draw ranges.
+    pub fn cull(&mut self, eye: Vec3, rt: Vec3, up: Vec3, fw: Vec3, tan_h: f32, aspect: f32) {
+        if std::env::var_os("RASTER_NOCULL").is_some() {
+            self.draw = vec![(0, self.n_opaque), (self.n_opaque, self.n_tri)];
+            return;
+        }
+        let (tx, ty) = (tan_h * aspect, tan_h);
+        let planes = [(fw * tx - rt).normalize(), (fw * tx + rt).normalize(), (fw * ty - up).normalize(), (fw * ty + up).normalize(), fw];
+        self.draw.clear();
+        for c in &self.clusters {
+            let d = c.center - eye;
+            if planes.iter().any(|n| n.dot(d) < -c.radius) {
+                continue;
+            }
+            match self.draw.last_mut() {
+                Some(last) if last.1 == c.start && c.start != self.n_opaque => last.1 = c.end,
+                _ => self.draw.push((c.start, c.end)),
+            }
+        }
     }
 }

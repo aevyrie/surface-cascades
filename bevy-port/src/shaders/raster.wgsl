@@ -25,14 +25,25 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
 
 struct FOut { @location(0) o0: vec4f, @location(1) o1: vec4f, @location(2) o2: vec4f }
 
+// sample unconditionally (WebGPU requires textureSample in uniform control flow), then pick
+fn base(v: VOut) -> vec4f { let x = mats[2u * v.mat + 1u]; return textureSample(base_tex, base_samp, v.uv, max(i32(x.x), 0)); }
+
 @fragment
 fn fs(v: VOut) -> FOut {
+  let tx = base(v);
   let f = mats[2u * v.mat]; let x = mats[2u * v.mat + 1u];
-  // sample unconditionally (WebGPU requires textureSample in uniform control flow), then pick
-  let tx = textureSample(base_tex, base_samp, v.uv, max(i32(x.x), 0));
+  let a = select(f.a, f.a * tx.a, x.x >= 0.);
+  if (x.y >= 0. && a < x.y) { discard; }                     // alphaMode MASK (and BLEND treated as MASK 0.5)
+  return shade(v, tx);
+}
+// opaque triangles (sorted first, see raster.rs): no discard, so early depth / HSR stay on
+@fragment
+fn fs_opaque(v: VOut) -> FOut { return shade(v, base(v)); }
+
+fn shade(v: VOut, tx: vec4f) -> FOut {
+  let f = mats[2u * v.mat]; let x = mats[2u * v.mat + 1u];
   let textured = x.x >= 0.;
   let alb = select(f, f * tx, textured); let flag = select(0., 1., textured);
-  if (x.y >= 0. && alb.a < x.y) { discard; }                 // alphaMode MASK (and BLEND treated as MASK 0.5)
   var nf = normalize(cross(dpdx(v.p), dpdy(v.p)));
   if (dot(nf, ru.eye.xyz - v.p) < 0.) { nf = -nf; }          // two-sided: face the viewer
   var ns = v.n; let l = length(ns); ns = select(nf, ns / l, l > 0.); if (dot(ns, nf) < 0.) { ns = -ns; }

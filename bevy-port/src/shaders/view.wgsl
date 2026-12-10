@@ -137,10 +137,10 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
     let js = min(i32(rot3 * f32(nq)), nq - 1); var jp = pn; var jn = n; var ja = vec3f(0.);
     for (var k = 0; k < 16; k++) {
       if (k >= nq || (VSKIP & 1024u) != 0u) { break; }
-      let q = hq[k]; let m = map(q); let mat = material(q, m.y);
+      let q = hq[k]; let ms = map_static(q); let md = scene_dynamic(q); let m = op_u(ms, md); let mat = material(q, m.y);
       var L = select(mat.em, vec3f(0.), is_direct_light(m.y));
       if (dot(mat.alb, mat.alb) > 0.) {
-        let sn = calc_n(q); let sp = q + sn * .01;
+        let sn = hit_normal(q, ms.x, md.x); let sp = q + sn * .01;
         if ((VSKIP & 8u) == 0u) { L += mat.alb / PI * irr_at(sp, sn, false); }
         if (k == js) { jp = sp; jn = sn; ja = mat.alb / PI * f32(nq); }
       }

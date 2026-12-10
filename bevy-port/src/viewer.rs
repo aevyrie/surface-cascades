@@ -218,7 +218,8 @@ impl ViewPasses {
         let c = MOVER_PROBE_COLOR;
         let ou = OvUniform { n: self.mover_n, mover: 1, _p: [0; 2], col: [c[0], c[1], c[2], f.overlay_size + 1.0] };
         queue.write_buffer(&self.ov_mover_u, 0, bytemuck::bytes_of(&ou));
-        if let Some(r) = &self.raster {
+        if let Some(r) = &mut self.raster {
+            r.cull(f.eye, f.rt, f.up, f.fw, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32);
             let ru = RasterU {
                 eye: f.eye.extend(0.0).to_array(),
                 rt: f.rt.extend(0.0).to_array(),

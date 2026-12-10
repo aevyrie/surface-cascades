@@ -13,6 +13,8 @@ struct CompU {
 @group(0) @binding(4) var<storage, read_write> err: array<vec4f>;
 
 fn tonemap(c: vec3f) -> vec3f { return 1. - exp(-max(c, vec3f(0.)) * cu.expo); }
+// non-finite test on the bits (Metal fast math folds x != x to false)
+fn fin(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u; }
 fn lum(c: vec3f) -> f32 { return dot(c, vec3f(.2126, .7152, .0722)); }
 // the reference renders at a lower resolution: canvas pixel -> reference texel (nearest)
 fn ref_lin(p: vec2u) -> vec3f {
@@ -52,6 +54,7 @@ fn err_main(@builtin(global_invocation_id) gid: vec3u) {
       let p = gid.xy * 8u + vec2u(x, y);
       if (p.x >= cu.res.x || p.y >= cu.res.y) { continue; }
       let a = lum(hdr[p.y * cu.res.x + p.x].rgb); let r = lum(ref_lin(p)); let d = abs(a - r);
+      if (!fin(d) || !fin(r)) { continue; }   // a non-finite pixel would poison the whole sum
       s += vec4f(d, r, d / (r + .01), d * d);
     }
   }

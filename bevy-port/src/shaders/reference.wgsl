@@ -199,7 +199,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let uv = px / res * 2. - 1.;
   let rd = normalize(frame.rt.xyz * uv.x * frame.tan_h * res.x / res.y + frame.up.xyz * uv.y * frame.tan_h + frame.fw.xyz);
   var L = rf_path(frame.eye.xyz, rd);
-  if (any(L != L) || any(abs(L) > vec3f(3e38))) { L = vec3f(0.); }
+  // non-finite test on the bits: Metal fast math folds L != L to false
+  let lb = bitcast<vec3u>(L) & vec3u(0x7f800000u);
+  if (any(lb == vec3u(0x7f800000u))) { L = vec3f(0.); }
   let k = y * ru.res.x + gid.x;
   let prev = acc[k]; let n = prev.a;
   acc[k] = vec4f(select(prev.rgb + (L - prev.rgb) / (n + 1.), L, n < .5), n + 1.);
