@@ -62,7 +62,7 @@ fn prepare_gi(
         let Some(init) = init else { return };
         let t0 = std::time::Instant::now();
         let solver = Solver::new(wdev, &queue, &init);
-        let view = ViewPasses::new(wdev, &queue, &init.prelude, &solver, init.raster.as_ref(), (init.ref_opts, init.time_dep, init.diag), init.vskip);
+        let view = ViewPasses::new(wdev, &queue, &solver.prelude.clone(), &solver, init.raster.as_ref(), (init.ref_opts, init.time_dep, init.diag), init.vskip);
         info!("GPU setup (buffers + pipeline compile): {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         let timer = GpuTimer::new(wdev, &queue, &perf.0);
         commands.insert_resource(Gi { solver, view, timer, frame: FrameState::default(), have_image: false, capture: None, capture_tex: None, captured: vec![] });

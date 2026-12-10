@@ -191,6 +191,8 @@ pub struct CascadeGpu {
 }
 
 pub struct Solver {
+    /// shader prelude, specialized (STATIC_LIGHTS) for this scene; every pass builds on it
+    pub prelude: String,
     pub cascades: Vec<CascadeGpu>,
     pub frame: wgpu::Buffer,
     pub g0_layout: wgpu::BindGroupLayout,
@@ -236,6 +238,7 @@ pub struct Solver {
 
 impl Solver {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, init: &SolverInit) -> Self {
+        let prelude = &specialize_static_lights(device, queue, &init.prelude, init.mesh_mats.len());
         let frame = uniform_init(device, "frame", &FrameUniform::zeroed());
         let g0_layout = layout(
             device,
@@ -418,7 +421,7 @@ impl Solver {
                     fields.data.as_entire_binding(),
                 ],
             );
-            bake_ids(device, queue, &init.prelude, &g0_layout, &g0_dummy, b, &sdf_mat);
+            bake_ids(device, queue, &prelude, &g0_layout, &g0_dummy, b, &sdf_mat);
         }
         let g0 = mk_g0("g0", &irr, &rad);
         let g0_casc = mk_g0("g0 casc", &irr, &dummy);
@@ -458,22 +461,22 @@ impl Solver {
         let casc_pipe = compute_pipeline(
             device,
             "cascade",
-            &format!("{}\n{}\n{}", init.prelude, include_str!("shaders/hit.wgsl"), include_str!("shaders/cascade.wgsl")),
+            &format!("{}\n{}\n{}", prelude, include_str!("shaders/hit.wgsl"), include_str!("shaders/cascade.wgsl")),
             &[&g0_layout, &casc_layout],
         );
         let irr_pipe = compute_pipeline(
             device,
             "irradiance",
-            &format!("{}\n{}", init.prelude, include_str!("shaders/irradiance.wgsl")),
+            &format!("{}\n{}", prelude, include_str!("shaders/irradiance.wgsl")),
             &[&g0_layout, &irr_layout],
         );
         let near_pipe = compute_pipeline(
             device,
             "near field",
-            &format!("{}\n{}\n{}", init.prelude, include_str!("shaders/hit.wgsl"), include_str!("shaders/near_field.wgsl")),
+            &format!("{}\n{}\n{}", prelude, include_str!("shaders/hit.wgsl"), include_str!("shaders/near_field.wgsl")),
             &[&g0_layout, &near_layout],
         );
-        movers.build_passes(device, &init.prelude, &g0_layout);
+        movers.build_passes(device, &prelude, &g0_layout);
         let diag = (0..3).map(|a| (init.bounds.1[a] - init.bounds.0[a]).powi(2)).sum::<f32>().sqrt();
         let bias = match init.voxel {
             Some(h) => (0.5 * h).max(0.005),
@@ -481,6 +484,7 @@ impl Solver {
         };
 
         Self {
+            prelude: prelude.clone(),
             cascades,
             frame,
             g0_layout,
@@ -711,4 +715,47 @@ fn bake_ids(
         pass.dispatch_workgroups(b.dims[0].div_ceil(4), b.dims[1].div_ceil(4), b.dims[2].div_ceil(4));
     }
     queue.submit([enc.finish()]);
+}
+
+/// STATIC_LIGHTS (lookup.wgsl): can a static surface be a direct light? soft_shadow looks up the static material id
+/// only if so. Decided once with a one-invocation pass that runs the scene's own is_direct_light over every static
+/// id (mesh scenes: the material indices; analytic scenes: 0..999, dynamic ids start at 1000).
+fn specialize_static_lights(device: &wgpu::Device, queue: &wgpu::Queue, prelude: &str, n_mesh_mats: usize) -> String {
+    const LINE: &str = "const STATIC_LIGHTS: bool = true;";
+    assert!(prelude.contains(LINE), "STATIC_LIGHTS line missing from lookup.wgsl");
+    let n = if n_mesh_mats > 0 { n_mesh_mats } else { 1000 };
+    let src = format!(
+        "{prelude}\n@group(3) @binding(0) var<storage, read_write> sl_out: array<u32>;\n\
+         @compute @workgroup_size(1) fn sl_main() {{ var any = 0u; for (var i = 0u; i < {n}u; i++) {{ if (is_direct_light(f32(i))) {{ any = 1u; }} }} sl_out[0] = any; }}"
+    );
+    let module = crate::gpu_util::shader_module(device, "static lights", &src);
+    let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("static lights"),
+        layout: None,
+        module: &module,
+        entry_point: Some("sl_main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let out = device.create_buffer(&wgpu::BufferDescriptor { label: Some("static lights"), size: 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+    let rb = device.create_buffer(&wgpu::BufferDescriptor { label: Some("static lights rb"), size: 4, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipe.get_bind_group_layout(3),
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: out.as_entire_binding() }],
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(3, &bg, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&out, 0, &rb, 0, 4);
+    queue.submit([enc.finish()]);
+    rb.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let any = bytemuck::cast_slice::<u8, u32>(&rb.slice(..).get_mapped_range().expect("static lights mapped"))[0] != 0;
+    println!("static direct lights: {} ({} static ids checked)", if any { "yes (soft shadows look up static ids)" } else { "none (soft shadows skip id lookups)" }, n);
+    prelude.replace(LINE, &format!("const STATIC_LIGHTS: bool = {any};"))
 }

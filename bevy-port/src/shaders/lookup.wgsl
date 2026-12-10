@@ -112,10 +112,14 @@ fn probe_normal_at(p: vec3f) -> vec3f {
 // View-pass profiling switches (proto vskip, viewer only; the viewer rewrites this line, solver passes keep 0):
 // 1 sun shadow off, 2 light shadows off, 4 near hits without directLight, 8 near hits without irradiance,
 // 16 no gloss, 32 legacy shadow loop, 64 near hits shaded inside the ray loop, 128 fixed near-trace noise,
+// 512 no near-trace rays (all miss), 1024 no near-hit shading, 2048 no near-miss radiance, 4096 direct light at
+// every near hit (proto nearDL=all; default: one stochastic hit), 8192 eager scene_dynamic in trace(),
 // 256 cost counter (view output = shadow steps, dynamic evals, id lookups + 1e4 x marches per pixel).
 const VSKIP: u32 = 0u;
 var<private> g_sh_stat: vec4f = vec4f(0.);
 const SH_COUNT: bool = (VSKIP & 256u) != 0u;
+// can a static surface be a direct light (Solver::new decides per scene; false: no static id lookups in soft_shadow)
+const STATIC_LIGHTS: bool = true;
 // Speed-ups over the old loop (map() with steps capped at 0.5 m; VSKIP 32 selects it), as proto d346840:
 // - the static distance is read without its material id (shadow_static_d); the id is looked up only where it could
 //   change the result (a static surface closer than both 1 cm and the current penumbra radius).
@@ -136,7 +140,7 @@ fn soft_shadow(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32) -> f32 {
       let ds = shadow_static_d(q);
       if (dyn.x - (t - t_e) <= ds) { dyn = shadow_dyn(q); t_e = t; if (SH_COUNT) { g_sh_stat.y += 1.; } }
       if (dyn.x - (t - t_e) <= ds) { h = dyn; }                                   // dynamic is (or may be) nearest
-      else if (ds < max(.01, res * tan_a * t)) { h = vec2f(ds, map(q).y); if (SH_COUNT) { g_sh_stat.z += 1.; } }
+      else if (STATIC_LIGHTS && ds < max(.01, res * tan_a * t)) { h = vec2f(ds, shadow_static_id(q)); if (SH_COUNT) { g_sh_stat.z += 1.; } }
       else { h = vec2f(ds, -1e9); }                                               // id irrelevant (never a light)
     }
     var d = h.x;
@@ -254,6 +258,26 @@ fn rad_level_sum(lv: i32, p: vec3f, n: vec3f, dirs_in: array<vec3f, 16>, w_in: a
     let wp = tri * nd2 * nd2 + 1e-4 * tri;
     var s = vec3f(0.);
     for (var i = 0; i < nd; i++) { if (w[i] > 0.) { s += w[i] * rad_bilin(base, r, uv[i]); } }
+    acc += wp * s; ws += wp;
+  }
+  return select(vec3f(0.), acc / ws, ws > 0.);
+}
+
+// rad_level_sum for the view's near trace: the misses' uv (same clamp as above) and a miss bitmask by pointer,
+// so no 16-entry arrays are copied.
+fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 16>>, miss: u32, nd: i32) -> vec3f {
+  let A = lvl.a[lv]; let r = A.x;
+  let g = (p - frame.grid_min.xyz) / lvl.c[lv].x - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+  var acc = vec3f(0.); var ws = 0.;
+  for (var j = 0; j < 8; j++) {
+    let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
+    let gk = cell_probe(lv, b + o); if (gk < 0) { continue; }
+    let base = A.y + (gk - A.z) * r * r;
+    let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
+    let nd2 = max(dot(n, g_nrm[gk].xyz), 0.);
+    let wp = tri * nd2 * nd2 + 1e-4 * tri;
+    var s = vec3f(0.);
+    for (var i = 0; i < nd; i++) { if ((miss & (1u << u32(i))) != 0u) { s += rad_bilin(base, r, (*uv)[i]); } }
     acc += wp * s; ws += wp;
   }
   return select(vec3f(0.), acc / ws, ws > 0.);

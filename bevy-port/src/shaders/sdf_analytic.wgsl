@@ -20,3 +20,5 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
 fn shadow_static_d(p: vec3f) -> f32 { return scene_static(p).x; }
 const SH_LIP: f32 = 1.;
 fn shadow_dyn(p: vec3f) -> vec2f { return scene_dynamic(p); }
+// material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
+fn shadow_static_id(p: vec3f) -> f32 { return scene_static(p).y; }

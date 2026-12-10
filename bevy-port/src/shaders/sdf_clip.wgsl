@@ -70,3 +70,5 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
 fn shadow_static_d(p: vec3f) -> f32 { var h: f32; var lv: i32; return clip_dh(p, &h, &lv); }
 const SH_LIP: f32 = .5;   // level seams are not 1-Lipschitz
 fn shadow_dyn(p: vec3f) -> vec2f { sdf_in_map = true; let r = scene_dynamic(p); sdf_in_map = false; return r; }
+// material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
+fn shadow_static_id(p: vec3f) -> f32 { return sdf_baked(p).y; }

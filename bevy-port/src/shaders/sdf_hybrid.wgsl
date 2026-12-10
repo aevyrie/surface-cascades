@@ -47,8 +47,16 @@ fn calc_n(p: vec3f) -> vec3f {
 // Grazing rays: near-surface steps are floored at 1/8 voxel and the budget is generous; running out is a hit.
 fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
   var t = tmin; let hmin = .125 * frame.sdf_min.w;
+  // proto 53c9c03: scene_dynamic is re-evaluated only when its 1-Lipschitz lower bound (value at t_e minus the
+  // distance marched since) drops to the static distance; above it min(static, dynamic) = static exactly.
+  // VSKIP 8192 (traceeager) = the old loop.
+  var dyn = -1e9; var t_e = tmin;
   for (var i = 0; i < 192; i++) {
-    let d = map_d(ro + rd * t);
+    var d: f32;
+    if ((VSKIP & 8192u) != 0u) { d = map_d(ro + rd * t); } else {
+      let q = ro + rd * t; d = sdf_static_d(q);
+      if (dyn - (t - t_e) <= d) { dyn = scene_dynamic(q).x; t_e = t; d = min(d, dyn); }
+    }
     if (d < .002) { return t; }
     t += max(d, min(hmin, d * 4.)); if (t > tmax) { return -1.; }
   }
@@ -60,3 +68,5 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
 fn shadow_static_d(p: vec3f) -> f32 { return sdf_static_d(p); }
 const SH_LIP: f32 = 1.;
 fn shadow_dyn(p: vec3f) -> vec2f { return scene_dynamic(p); }
+// material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
+fn shadow_static_id(p: vec3f) -> f32 { return scene_static(p).y; }

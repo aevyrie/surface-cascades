@@ -64,13 +64,18 @@ struct Target {
 
 const DBG0: &str = "const DBG: u32 = 0u;";
 const PRIM0: &str = "const PRIMARY: u32 = 0u;";
+const WG0: &str = "@compute @workgroup_size(8, 8)   // the viewer rewrites this line (VIEW_WG)";
 
 pub struct ViewPasses {
     view_layout: wgpu::BindGroupLayout,
     ov_layout: wgpu::BindGroupLayout,
     /// view pipelines specialized per (debug view, primary mode), compiled on first use (proto: one program per
     /// DBG x PRIMARY); `view_src` is the full source with the specialization lines to rewrite
-    view_pipes: std::collections::HashMap<(u32, u32), wgpu::ComputePipeline>,
+    view_pipes: std::collections::HashMap<(u32, u32, bool), wgpu::ComputePipeline>,
+    /// in-process A/B (env VIEW_AB='from=>to' source substitution and/or VIEW_WG_B=XxY): odd frames run the B
+    /// pipeline, timed as "view B", so both variants see the same clocks and GPU contention
+    view_ab: Option<(String, String, (u32, u32))>,
+    view_b: bool,
     view_src: String,
     view_key: (u32, u32),
     /// view workgroup size (env VIEW_WG=XxY, default 8x8)
@@ -156,19 +161,39 @@ impl ViewPasses {
         let view_u = uniform_init(device, "view params", &ViewU::zeroed());
         let ov_mover_u = uniform_init(device, "overlay movers", &OvUniform::zeroed());
         let raster = raster.map(|d| RasterPass::new(device, queue, d));
-        Self { view_layout, ov_layout, view_pipes: Default::default(), view_src, view_key: (0, 0), view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1 }
+        Self { view_layout, ov_layout, view_pipes: Default::default(), view_src, view_key: (0, 0), view_b: false, view_ab: {
+            let wg = |v: &str| std::env::var(v).ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)) });
+            let sub = std::env::var("VIEW_AB").ok().map(|s| { let (a, b) = s.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) });
+            let wb = wg("VIEW_WG_B");
+            (sub.is_some() || wb.is_some()).then(|| { let (a, b) = sub.unwrap_or_default(); (a, b, wb.or(wg("VIEW_WG")).unwrap_or((8, 8))) })
+        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1 }
     }
 
     /// Per-frame view uniform (near trace + reprojection camera + primary mode); call after `set_target`.
     /// Compile (once) and select the view pipeline for this frame's debug view and primary mode.
     pub fn select_pipeline(&mut self, device: &wgpu::Device, solver: &Solver, f: &FrameState) {
-        let key = (f.debug, f.primary);
-        self.view_key = key;
-        if !self.view_pipes.contains_key(&key) {
+        self.view_key = (f.debug, f.primary);
+        self.view_b = self.view_ab.is_some() && self.frame_no % 2 == 1;
+        for b in [false, true] {
+            if b && self.view_ab.is_none() {
+                continue;
+            }
+            let key = (f.debug, f.primary, b);
+            if self.view_pipes.contains_key(&key) {
+                continue;
+            }
             let t0 = std::time::Instant::now();
-            let src = self.view_src.replace("@compute @workgroup_size(8, 8)   // the viewer rewrites this line (VIEW_WG)", &format!("@compute @workgroup_size({}, {})", self.view_wg.0, self.view_wg.1)).replace(DBG0, &format!("const DBG: u32 = {}u;", key.0)).replace(PRIM0, &format!("const PRIMARY: u32 = {}u;", key.1));
+            let wg = if b { self.view_ab.as_ref().unwrap().2 } else { self.view_wg };
+            let mut src = self.view_src.replace(WG0, &format!("@compute @workgroup_size({}, {})", wg.0, wg.1));
+            if let (true, Some((from, to, _))) = (b, &self.view_ab) {
+                if !from.is_empty() {
+                    assert!(src.contains(from.as_str()), "VIEW_AB: '{from}' not found in the view source");
+                    src = src.replace(from.as_str(), to);
+                }
+            }
+            let src = src.replace(DBG0, &format!("const DBG: u32 = {}u;", key.0)).replace(PRIM0, &format!("const PRIMARY: u32 = {}u;", key.1));
             let pipe = compute_pipeline(device, "view", &src, &[&solver.g0_layout, &self.view_layout]);
-            info!("view pipeline (debug {}, primary {}) compiled in {:.0} ms", key.0, key.1, t0.elapsed().as_secs_f64() * 1e3);
+            info!("view pipeline (debug {}, primary {}{}) compiled in {:.0} ms", key.0, key.1, if b { ", B" } else { "" }, t0.elapsed().as_secs_f64() * 1e3);
             self.view_pipes.insert(key, pipe);
         }
     }
@@ -275,12 +300,14 @@ impl ViewPasses {
             r.encode(enc, timer, &t.gbuf);
         }
         {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("view"), timestamp_writes: timer.writes("view") });
-            let Some(pipe) = self.view_pipes.get(&self.view_key) else { return };
+            let b = self.view_b;
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("view"), timestamp_writes: timer.writes(if b { "view B" } else { "view" }) });
+            let Some(pipe) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b)) else { return };
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, &solver.g0, &[]);
             pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
-            pass.dispatch_workgroups(t.res.x.div_ceil(self.view_wg.0), t.res.y.div_ceil(self.view_wg.1), 1);
+            let wg = if b { self.view_ab.as_ref().unwrap().2 } else { self.view_wg };
+            pass.dispatch_workgroups(t.res.x.div_ceil(wg.0), t.res.y.div_ceil(wg.1), 1);
         }
         self.reference.encode(enc, timer, &solver.g0);
         if f.probes >= 0 && (f.probes as usize) < t.bg_overlay.len() {

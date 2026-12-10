@@ -8,8 +8,8 @@ cargo run --release -- --help
 ```
 
 ## Proto sync
-**Synced to proto commit `d346840`**, except its large-scene prototypes (see "Not ported").
-Next sync: `git diff d346840..HEAD -- proto/` (from the workspace root) and INTERFACES.md.
+**Synced to proto commit `53c9c03`**, except d346840's large-scene prototypes (see "Not ported").
+Next sync: `git diff 53c9c03..HEAD -- proto/` (from the workspace root) and INTERFACES.md.
 
 ## Module map (mirrors proto/)
 
@@ -54,7 +54,8 @@ Keyboard and mouse input are ignored and the window doesn't take focus. Override
 `--lod-rate b`, `--lod-hit c0`, `--movers 0|1`, `--mover-contact x`, `--target x,y,z`, `--cam orbit|fly`, `--view rc|reference|split|diff`, `--diff rel|abs`,
 `--diff-scale f`, `--split 0..1`, `--freeze-time ms`, `--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-samples n` (256),
 `--ref-depth n` (6), `--vskip list` (proto vskip: sun,lights,neardl,nearirr,gloss,vis,refl,legacy,nearinloop,
-fixednoise,count), `--shadow legacy`, `--yaw/--pitch/--dist`, `--scale`, `--novsync`. `--bake-only` exits after the SDF bake (env `SDF_SLICES=y1,y2`,
+fixednoise,count,neartr,nearhit,nearmiss,neardlall,traceeager), `--shadow legacy`, `--near-dl all` (proto nearDL=all:
+direct light at every near-trace hit; default: one stochastic hit per pixel per frame), `--yaw/--pitch/--dist`, `--scale`, `--novsync`. `--bake-only` exits after the SDF bake (env `SDF_SLICES=y1,y2`,
 `SDF_DEBUG=1`, `SDF_COLUMN=x,z`, `SDF_LEAK=x,y,z`, `MESH_MATS=1` print bake/material diagnostics).
 
 When the window isn't composited (blank capture, e.g. display asleep) the output image is read back from the GPU
@@ -98,6 +99,13 @@ By design:
 - Shaders are compiled without naga's runtime checks (bounds checks, forced loop bounding): ~20% of the view pass
   on Metal. `WGSL_CHECKED=1` restores them.
 - The view pipeline is specialized per (debug view, primary mode) like proto's programs, compiled on first use.
+- View-pass optimizations beyond proto (same results): the near trace keeps only compacted hits, the misses' uv
+  and a miss bitmask per thread (no 16-entry direction/weight arrays copied by value); soft_shadow's id lookup reads
+  only the static id; and `STATIC_LIGHTS`: at startup a one-invocation pass runs the scene's `is_direct_light`
+  over all static ids, and when none is a light, soft_shadow never looks up ids (sponza view 57 -> 27 ms).
+- Profiling: `VIEW_AB='from=>to'` (and/or `VIEW_WG_B=XxY`, `VIEW_WG=XxY`) compiles a B view pipeline from a text
+  substitution and alternates it frame by frame ("view B" in the timings: same clocks and GPU contention).
+  `./ab.sh` interleaves whole runs; `python3 bench_table.py <bench log>` makes a per-pass table.
 - Env `LOD_DEBUG` prints per-level active/updated counts; `MV_DEBUG` prints mesh-mover field samples.
 - Average texture colours come from the `image` crate's 32×32 thumbnail, so material albedo/roughness differ from
   proto by ~1–2%. `metallicFactor` defaults to 0 when absent, as in proto/mesh/gltf.js (glTF spec says 1).

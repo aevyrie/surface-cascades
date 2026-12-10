@@ -123,12 +123,17 @@ fn parse_args() -> Args {
                         "refl" => a.opts.no_refl = true,
                         _ => a.vskip |= match k {
                             "sun" => 1, "lights" => 2, "neardl" => 4, "nearirr" => 8, "gloss" => 16,
-                            "legacy" => 32, "nearinloop" => 64, "fixednoise" => 128, "count" => 256,
-                            _ => panic!("--vskip: unknown '{k}' (sun,lights,neardl,nearirr,gloss,vis,refl,legacy,nearinloop,fixednoise,count)"),
+                            "legacy" => 32, "nearinloop" => 64, "fixednoise" => 128, "count" => 256, "neartr" => 512, "nearhit" => 1024, "nearmiss" => 2048, "neardlall" => 4096, "traceeager" => 8192,
+                            _ => panic!("--vskip: unknown '{k}' (sun,lights,neardl,nearirr,gloss,vis,refl,legacy,nearinloop,fixednoise,count,neartr,nearhit,nearmiss,neardlall,traceeager)"),
                         },
                     }
                 }
             }
+            "--near-dl" => match it.next().as_deref() {
+                Some("all") => a.vskip |= 4096,
+                Some("one") => {}
+                v => panic!("--near-dl all|one, got {v:?}"),
+            },
             "--shadow" => match it.next().as_deref() {
                 Some("legacy") => a.vskip |= 32,
                 Some("new") => {}
