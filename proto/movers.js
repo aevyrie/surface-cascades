@@ -21,6 +21,7 @@ const MAXM = 8, MAXLV = 8, MW = PW * 5, MCOLS = 64;
 // Solver passes (and scenes without movers) get this: irrAt unchanged.
 export const MOVER_STUB = `
 vec3 moverIrr(vec3 p, vec3 n, vec3 E){ return E; }
+bool moverAt(vec3 p){ return false; }
 `;
 
 const COMMON = `
@@ -179,7 +180,19 @@ vec3 mvIrr(int m, vec3 pl, vec3 nl, bool sh, out float wr){
   }
   return ws>0.?acc/ws:vec3(0);
 }
-// Points on a mover (nearest dynamic surface within max(.1 m, s) has the mover's material id) use its probes.
+// Index of the active mover whose surface p is on (nearest sceneDynamic surface within max(.1 m, s) has the
+// mover's material id), else -1. moverAt(p): the viewer's near trace defers such pixels to irrAt (mover probes).
+int moverIndex(vec3 p, out float dist){
+  dist=1e9; if(!uMvOn) return -1;
+  vec2 dy=sceneDynamic(p); dist=dy.x;
+  for(int m=0;m<${MAXM};m++){
+    if(m>=uMvN) break;
+    if(uMvInfo[m].y!=0 && abs(dy.y-uMvP[m].w)<.5) return m;
+  }
+  return -1;
+}
+bool moverAt(vec3 p){ float d; int m=moverIndex(p,d); return m>=0 && d<max(.1,uMvGrid[m].w); }
+// Points on a mover use its probes.
 // uMvContact: static points within uMvRange of a mover also blend in its probes' SH irradiance.
 vec3 moverIrr(vec3 p, vec3 n, vec3 E){
   if(!uMvOn) return E;

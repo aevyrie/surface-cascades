@@ -141,7 +141,7 @@ float sdfAO(vec3 pn, vec3 n){
   return 1.-.5*occ/5.;
 }
 vec3 nearIndirect(vec3 p, vec3 pn, vec3 n){
-  if(uNear==0 || uNumLv<2) return irrAt(pn,n,uVis);
+  if(uNear==0 || uNumLv<2 || moverAt(pn)) return irrAt(pn,n,uVis);   // movers.js: mover pixels use mover probes
   if(uNear==2) return irrAt(pn,n,uVis)*sdfAO(pn,n);
   vec2 px=gl_FragCoord.xy; float fr=5.588238*float(uFrame%64), occ;
   vec3 E=nearTrace(pn,n,clamp(uNearRays,1,16),ign(px+fr),ign(px.yx+vec2(17,59)+fr),occ);

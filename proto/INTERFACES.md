@@ -28,6 +28,8 @@ state = {
   lod,           // bool: camera-relative LOD in the solver (URL lod=0|1, default 1). Needs camPos.
   lodR,          // m: level-0 LOD range R (URL lodR=; default scene.probes.lodR, else 6)
   lodRR,         // int K: update "far" active probes every K-th frame (round-robin; 0/1 = every frame; URL lodRR=)
+  lodHit,        // 'lod' (default) | 'c0': bounce at cascade ray hits reads the finest active level, or always
+                 // cascade 0 (stale outside its range; slightly closer to LOD-off for static lighting). URL lodHit=
   camPos,        // [x,y,z] camera eye for this frame (main.js: viewer.getPose().eye)
   nearTrace,     // 0 | 1 | 2: viewer near-field diffuse ("cascade -1"): 0 = irrAt only, 1 = per-pixel short-ray trace,
                  // 2 = irrAt x SDF AO (comparison). URL near=0|1|2, default 1 (main.js). See Viewer.
@@ -164,13 +166,18 @@ Helpers in `scenes/common.js`: `SDF_LIB` (sdBox, sdSphere, opU), JS `sdBox`, `sd
     their last value.
   - Lookups (`irrAt`, `radianceAt`, so also cascade-hit bounce) read the finest level whose range covers p:
     `lodLevel(p)` = i inside `R·2^i`, blending to level i+1 over the last 25 % of the range (`irrLv(lv,..)` is the
-    old cascade-0 irrAt for any level; `radFrom(ls,..)` composites from level ls). Coarser levels lack radiance
-    nearer than their interval start (same caveat as the floating-object fallback). Beyond the top level's range
-    the top level is read with whatever it last computed.
+    old cascade-0 irrAt for any level; `radFrom(ls,..)` composites from level ls). Beyond the top level's
+    range the top level is read with whatever it last computed.
+  - Near field: a level-i merged radiance only covers [start_i, inf) (c4 starts at 14 m in the city), so reading it
+    directly was far too bright (rel. L1 vs LOD-off 32 % in the city). In LOD mode every updated probe of level >= 1
+    also traces [0, start_i) in 8x8 octahedral directions (`FS_NEAR`, tiles in a private `nearAtlas`), uses the
+    box-averaged merged radiance on a miss, and its `irrTex` entry (all 5 slots) is integrated from that instead
+    (`FS_IRR(true)`). So in LOD mode coarse-level irradiance/SH include the near field; LOD off is unchanged.
+    `radianceAt` (glossy) from coarse levels still lacks the near field. Perf label `near field`.
   - Newly active probes are recomputed in full on their first frame (temporal history ignored: `vFresh`), from
     their parents, which are always active. With `lodRR = K`, active probes that are not parents and lie in the
     outer half of their level's range update every K-th frame (fresh ones always update).
-  - The first LOD frame, and any change of interp mode / bounce / lightOn, runs one full update so out-of-range
+  - The first LOD frame, and any change of interp mode / bounce / lightOn, runs one full update (+ near field for all coarse probes) so out-of-range
     probes hold sensible values. Moving lights are only tracked inside the active ranges.
   - `solver.lodStats` = per level `{total, active, updated, rays}` of the last update (HUD); `solver.lod` =
     `{on, R, band, cam}`.
