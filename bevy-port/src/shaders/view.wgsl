@@ -6,10 +6,13 @@ struct ViewU {
   prev_eye: vec4f, prev_rt: vec4f, prev_up: vec4f, prev_fw: vec4f,   // previous frame's camera (near-trace reprojection)
   near: vec4u,       // mode (0 off, 1 trace, 2 SDF AO), rays, level, history max
   misc: vec4u,       // frame counter, history valid, primary (0 exact, 1 sdf, 2 raster G-buffer), -
-  near_dist: vec4f,  // x = near distance factor
+  near_dist: vec4f,  // x = near distance factor, y = 1: quarter-rate near trace (near_main, see below)
 }
 @group(1) @binding(2) var<uniform> vu: ViewU;
-// near-trace history, two halves of res.x*res.y: read half vu.misc.w, write the other
+// View scratch, in res.x*res.y (npx) pixel units:
+//   [0, 2 npx)   near-trace history, two halves: read half vu.misc.w, write the other
+//   [2, 3 npx)   SURF: this frame's surface per pixel for the near pass (pn, packed normal); pn.x = 1e30: none
+//   [3 npx, +2 per quad)  NEAR: near_main's result per 2x2 quad: (E, occ), (the traced pixel's pn, packed normal)
 @group(1) @binding(3) var<storage, read_write> hist: array<vec4f>;
 // raster G-buffer (mesh scenes): (pos, id), (n, valid), (albedo, textured)
 @group(1) @binding(5) var gb_pos: texture_2d<f32>;
@@ -84,6 +87,37 @@ fn near_hit_radiance(q: vec3f) -> vec3f {
   }
   return L;
 }
+var<private> g_px_dl: bool = true;   // near_trace also computes the pixel's own direct light (g_direct); off in near_main
+var<private> g_di: u32;               // this pixel's index (main)
+fn npx() -> u32 { return u32(frame.res.x) * u32(frame.res.y); }
+fn quads() -> vec2u { return (vec2u(frame.res) + 1u) / 2u; }
+fn pack_n(n: vec3f) -> f32 { return bitcast<f32>(pack2x16snorm(oct_enc(n))); }
+fn unpack_n(w: f32) -> vec3f { return oct_dec(unpack2x16snorm(bitcast<u32>(w))); }
+// Quarter-rate near field: the previous frame's near_main results of the 2x2 quads around p's reprojected pixel,
+// weighted bilinearly and by surface match (the traced pixel's position/normal against this pixel's). x < 0: none.
+fn near_from_quads(p: vec3f, pn: vec3f, n: vec3f) -> vec4f {
+  let d = p - vu.prev_eye.xyz; let z = dot(d, vu.prev_fw.xyz);
+  if (z <= 0. || vu.misc.y == 0u) { return vec4f(-1.); }
+  let res = frame.res;
+  let sx = dot(d, vu.prev_rt.xyz) / (z * frame.tan_h * res.x / res.y); let sy = dot(d, vu.prev_up.xyz) / (z * frame.tan_h);
+  let pf = vec2f(sx * .5 + .5, .5 - sy * .5) * res - .5;       // previous-frame pixel (centres at integers)
+  let qf = (pf - .5) * .5; let q0 = vec2i(floor(qf)); let f = qf - vec2f(q0);
+  let nq = vec2i(quads()); let fp = 2. * length(p - frame.eye.xyz) * frame.tan_h / res.y;   // pixel footprint
+  var acc = vec3f(0.); var ws = 0.;
+  for (var j = 0; j < 4; j++) {
+    let o = vec2i(j & 1, j >> 1); let q = q0 + o;
+    if (any(q < vec2i(0)) || any(q >= nq)) { continue; }
+    let k = 3u * npx() + 2u * u32(q.y * nq.x + q.x);
+    let s = hist[k + 1u];
+    if (s.x > 1e29) { continue; }
+    let dp = s.xyz - pn;
+    if (abs(dot(dp, n)) > 1.5 * fp + .01 || length(dp) > 6. * fp + .03 || dot(unpack_n(s.w), n) < .8) { continue; }
+    let w = mix(1. - f.x, f.x, f32(o.x)) * mix(1. - f.y, f.y, f32(o.y)) + 1e-3;
+    acc += w * hist[k].rgb; ws += w;
+  }
+  if (ws <= 0.) { return vec4f(-1.); }
+  return vec4f(acc / ws, 1.);
+}
 fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ: ptr<function, f32>) -> vec3f {
   let lv = near_level(pn, i32(vu.near.z)); let d0 = vu.near_dist.x * near_level_start(lv);
   let t = normalize(select(cross(n, vec3f(1., 0., 0.)), cross(n, vec3f(0., 1., 0.)), abs(n.y) < .999)); let b = cross(n, t);
@@ -111,6 +145,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
     // all hits get direct_light (VSKIP 4096, proto nearDL=all): exact
     for (var k = -1; k < 16; k++) {
       if (k >= nq) { break; }
+      if (k < 0 && !g_px_dl) { continue; }
       if (k >= 0 && (VSKIP & 1024u) != 0u) { break; }
       var sp = pn; var sn = n; var alb = vec3f(1.); var L = vec3f(0.);
       if (k >= 0) {
@@ -148,6 +183,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
     }
     for (var k = -1; k < 1; k++) {
       if (k == 0 && dot(ja, ja) == 0.) { break; }
+      if (k < 0 && !g_px_dl) { continue; }
       var Ed = vec3f(0.);
       if (k < 0 || (VSKIP & 4u) == 0u) { Ed = direct_light(select(jp, pn, k < 0), select(jn, n, k < 0)); }
       if (k < 0) { g_direct = Ed; g_has_direct = true; } else { Lh += ja * Ed; }
@@ -170,7 +206,14 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   if (vu.near.x == 0u || lvl.num.x < 2 || mover_at(p, n) || scene_dynamic(p).x < .01) { return irr_at(pn, n, vis); }
   if (vu.near.x == 2u) { return irr_at(pn, n, vis) * sdf_ao(pn, n); }
   let fr = select(5.588238 * f32(vu.misc.x % 64u), 0., (VSKIP & 128u) != 0u); var occ: f32;
-  var E = near_trace(pn, n, clamp(i32(vu.near.y), 1, 16), ign(g_px + fr), ign(g_px.yx + vec2f(17., 59.) + fr), ign(g_px * vec2f(1., -1.) + vec2f(97., 1023.) + 1.7 * fr), &occ);
+  var E: vec3f;
+  if (vu.near_dist.y > .5) {
+    hist[2u * npx() + g_di] = vec4f(pn, pack_n(n));          // traced by near_main after this pass (read next frame)
+    let e = near_from_quads(p, pn, n);
+    E = select(irr_at(pn, n, vis), e.rgb, e.x >= 0.);          // no matching quad (disocclusion, first frame): probes
+  } else {
+    E = near_trace(pn, n, clamp(i32(vu.near.y), 1, 16), ign(g_px + fr), ign(g_px.yx + vec2f(17., 59.) + fr), ign(g_px * vec2f(1., -1.) + vec2f(97., 1023.) + 1.7 * fr), &occ);
+  }
   var cnt = 0.; var H = vec3f(0.);
   if (vu.misc.y != 0u) {                                   // reproject: same surface point seen last frame?
     let d = p - vu.prev_eye.xyz; let z = dot(d, vu.prev_fw.xyz);
@@ -277,6 +320,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let eye = frame.eye.xyz;
   let di = gid.y * u32(res.x) + gid.x;
   g_px = vec2f(f32(gid.x) + .5, res.y - f32(gid.y) - .5);   // gl_FragCoord convention (y up) for the noise
+  g_di = di;
+  if (vu.near_dist.y > .5) { hist[2u * npx() + di] = vec4f(1e30); }   // near_indirect overwrites when it uses the near field
   let hit = primary_hit(eye, rd, pix);
   if (!hit.ok) {
     let cs = select(vec3f(.05, 0., .05), sky(rd), DBG == 0u);
@@ -315,4 +360,24 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   else { textureStore(out_tex, pix, vec4f(tonemap(c), 1.)); }
   hdr[di] = vec4f(c, t);   // w = view depth (overlay depth test)
   hist[(1u - vu.misc.w) * u32(res.x * res.y) + di] = g_hist;
+}
+
+// Quarter-rate near trace (vu.near_dist.y): one pixel per 2x2 quad, rotating through the quad over 4 frames, traced
+// with full SIMD occupancy; the view pass of the next frame reads the quads around each pixel (near_from_quads) and
+// accumulates them in the per-pixel history as before.
+@compute @workgroup_size(8, 8)
+fn near_main(@builtin(global_invocation_id) gid: vec3u) {
+  let nq = quads();
+  if (gid.x >= nq.x || gid.y >= nq.y) { return; }
+  let offs = array<vec2u, 4>(vec2u(0u, 0u), vec2u(1u, 1u), vec2u(1u, 0u), vec2u(0u, 1u));
+  let rp = min(gid.xy * 2u + offs[vu.misc.x % 4u], vec2u(frame.res) - 1u);
+  let s = hist[2u * npx() + rp.y * u32(frame.res.x) + rp.x];
+  let k = 3u * npx() + 2u * (gid.y * nq.x + gid.x);
+  if (s.x > 1e29) { hist[k + 1u] = vec4f(1e30); return; }
+  g_px = vec2f(f32(rp.x) + .5, frame.res.y - f32(rp.y) - .5);
+  g_px_dl = false;
+  let fr = select(5.588238 * f32(vu.misc.x % 64u), 0., (VSKIP & 128u) != 0u); var occ: f32;
+  let E = near_trace(s.xyz, unpack_n(s.w), clamp(i32(vu.near.y), 1, 16), ign(g_px + fr), ign(g_px.yx + vec2f(17., 59.) + fr), ign(g_px * vec2f(1., -1.) + vec2f(97., 1023.) + 1.7 * fr), &occ);
+  hist[k] = vec4f(E, occ);
+  hist[k + 1u] = s;
 }

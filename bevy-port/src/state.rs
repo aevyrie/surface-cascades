@@ -24,6 +24,8 @@ pub struct FrameState {
     /// near-field diffuse ("cascade -1"): 0 probes only, 1 per-pixel trace, 2 SDF AO × probes (proto state.nearTrace)
     pub near: u32,
     pub near_rays: u32,
+    /// 1: near trace every pixel; 2: one pixel per 2x2 quad per frame (view.wgsl near_main)
+    pub near_res: u32,
     pub near_dist: f32,
     pub near_hist: u32,
     pub near_lv: u32,

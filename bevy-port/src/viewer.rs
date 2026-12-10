@@ -72,6 +72,8 @@ pub struct ViewPasses {
     /// view pipelines specialized per (debug view, primary mode), compiled on first use (proto: one program per
     /// DBG x PRIMARY); `view_src` is the full source with the specialization lines to rewrite
     view_pipes: std::collections::HashMap<(u32, u32, bool), wgpu::ComputePipeline>,
+    /// quarter-rate near trace (view.wgsl near_main), compiled with the first view pipeline
+    near_pipe: Option<wgpu::ComputePipeline>,
     /// in-process A/B (env VIEW_AB='from=>to' source substitution and/or VIEW_WG_B=XxY): odd frames run the B
     /// pipeline, timed as "view B", so both variants see the same clocks and GPU contention
     view_ab: Option<(String, String, (u32, u32))>,
@@ -159,7 +161,7 @@ impl ViewPasses {
         let view_u = uniform_init(device, "view params", &ViewU::zeroed());
         let ov_mover_u = uniform_init(device, "overlay movers", &OvUniform::zeroed());
         let raster = raster.map(|d| RasterPass::new(device, queue, d));
-        Self { view_layout, ov_layout, view_pipes: Default::default(), view_src, view_key: (0, 0), view_b: false, view_ab: {
+        Self { view_layout, ov_layout, view_pipes: Default::default(), near_pipe: None, view_src, view_key: (0, 0), view_b: false, view_ab: {
             let wg = |v: &str| std::env::var(v).ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)) });
             let sub = std::env::var("VIEW_AB").ok().map(|s| { let (a, b) = s.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) });
             let wb = wg("VIEW_WG_B");
@@ -191,6 +193,9 @@ impl ViewPasses {
             }
             let src = src.replace(DBG0, &format!("const DBG: u32 = {}u;", key.0)).replace(PRIM0, &format!("const PRIMARY: u32 = {}u;", key.1));
             let pipe = compute_pipeline(device, "view", &src, &[&solver.g0_layout, &self.view_layout]);
+            if self.near_pipe.is_none() {
+                self.near_pipe = Some(compute_pipeline_entry(device, "near trace", &src, "near_main", &[&solver.g0_layout, &self.view_layout]));
+            }
             info!("view pipeline (debug {}, primary {}{}) compiled in {:.0} ms", key.0, key.1, if b { ", B" } else { "" }, t0.elapsed().as_secs_f64() * 1e3);
             self.view_pipes.insert(key, pipe);
         }
@@ -212,7 +217,7 @@ impl ViewPasses {
             near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), f.near_hist.clamp(1, 31)],
             // w: which half of the history buffer is read this frame (the bind group encode uses: cur after the flip)
             misc: [self.frame_no, ok, f.primary, (self.cur ^ 1) as u32],
-            near_dist: [f.near_dist, 0.0, 0.0, 0.0],
+            near_dist: [f.near_dist, (f.near == 1 && f.near_res >= 2) as u32 as f32, 0.0, 0.0],
         };
         queue.write_buffer(&self.view_u, 0, bytemuck::bytes_of(&u));
         let c = MOVER_PROBE_COLOR;
@@ -243,7 +248,9 @@ impl ViewPasses {
         }
         let npx = res.x as u64 * res.y as u64;
         // near-trace history, both halves (read one, write the other: vu.misc.w); depth lives in hdr.w
-        let hist = storage_zeroed(device, "near hist", 2 * npx * 16);
+        let nquad = res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
+        // view scratch (view.wgsl): history (2 npx), SURF (npx), NEAR (2 per quad)
+        let hist = storage_zeroed(device, "view scratch", (3 * npx + 2 * nquad) * 16);
         let gbuf = GBuffer::new(device, if self.raster.is_some() { res } else { UVec2::ONE });
         let hdr = storage_zeroed(device, "view hdr", npx * 16);
         let mk = |_a: usize| {
@@ -310,6 +317,13 @@ impl ViewPasses {
             let wg = if b { self.view_ab.as_ref().unwrap().2 } else { self.view_wg };
             pass.dispatch_workgroups(t.res.x.div_ceil(wg.0), t.res.y.div_ceil(wg.1), 1);
         }
+        if let (1, 2.., Some(pipe)) = (f.near, f.near_res, &self.near_pipe) {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace"), timestamp_writes: timer.writes("near trace") });
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &solver.g0, &[]);
+            pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
+            pass.dispatch_workgroups(t.res.x.div_ceil(2).div_ceil(8), t.res.y.div_ceil(2).div_ceil(8), 1);
+        }
         self.reference.encode(enc, timer, &solver.g0);
         if f.probes >= 0 && (f.probes as usize) < t.bg_overlay.len() {
             let lvl = f.probes as usize;
@@ -356,6 +370,7 @@ pub struct Controls {
     /// near-field mode (0 probes, 1 pixel trace, 2 SDF AO) and rays per pixel
     pub near: u32,
     pub near_rays: u32,
+    pub near_res: u32,
     /// primary visibility: 0 exact (or raster for mesh scenes), 1 sdf
     pub primary_sdf: bool,
     /// camera-relative LOD (proto lod/lodR/lodRR/lodRate/lodHit)
@@ -411,7 +426,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "fly": c.fly, "speed": c.speed,
         "controls": {
             "interp": INTERP_MODES[c.interp as usize], "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "refl": c.refl, "expo": c.expo, "near": c.near, "nearRays": c.near_rays,
+            "direct": c.direct, "refl": c.refl, "expo": c.expo, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res,
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodR": c.lod_r, "lodRR": c.lod_rr,
             "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "moverContact": c.mover_contact, "freezeCascades": c.freeze, "freeze": c.time_frozen.is_some(),
@@ -440,6 +455,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "expo" => match f() { Some(x) => c.expo = x.max(0.01), None => return false },
         "near" => match u() { Some(x) if x <= 2 => c.near = x, _ => return false },
         "nearRays" | "near-rays" => match u() { Some(x) => c.near_rays = x.clamp(1, 16), None => return false },
+        "nearRes" | "near-res" => match u() { Some(x) => c.near_res = x.clamp(1, 2), None => return false },
         "primary" => c.primary_sdf = v == "sdf",
         "lod" => c.lod = b(),
         "lodR" | "lod-r" => match f() { Some(x) => c.lod_r = x.max(0.5), None => return false },
@@ -588,6 +604,7 @@ pub struct CliOpts {
     pub frames: u32,
     pub near: Option<u32>,
     pub near_rays: Option<u32>,
+    pub near_res: Option<u32>,
     pub primary_sdf: bool,
     pub lod: Option<bool>,
     pub lod_r: Option<f32>,
@@ -680,6 +697,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         refl: !o.no_refl,
         near: o.near.unwrap_or(1),
         near_rays: o.near_rays.unwrap_or(4),
+        near_res: o.near_res.unwrap_or(2),
         primary_sdf: o.primary_sdf,
         lod: o.lod.unwrap_or(true),
         lod_r: o.lod_r.unwrap_or(cfg.lod_r),
@@ -944,6 +962,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.refl = c.refl;
     f.near = c.near;
     f.near_rays = c.near_rays;
+    f.near_res = c.near_res;
     f.near_dist = 1.0;
     f.near_hist = 16;
     f.near_lv = 1;

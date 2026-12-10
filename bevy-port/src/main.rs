@@ -135,6 +135,7 @@ fn parse_args() -> Args {
             "--frames" => o.frames = num(&mut it, "--frames"),
             "--near" => o.near = Some(num(&mut it, "--near")),
             "--near-rays" => o.near_rays = Some(num(&mut it, "--near-rays")),
+            "--near-res" => o.near_res = Some(num(&mut it, "--near-res")),
             "--primary" => o.primary_sdf = it.next().as_deref() == Some("sdf"),
             "--lod" => o.lod = Some(num::<u8>(&mut it, "--lod") != 0),
             "--lod-r" => o.lod_r = Some(num(&mut it, "--lod-r")),
