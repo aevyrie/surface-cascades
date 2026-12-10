@@ -1,8 +1,8 @@
-proto/assets/
-bevy-port/target/
+/target
+/proto/assets/
 .gpu-lock/
+.gpu-lock-*/
 *.png
 .DS_Store
-.gpu-lock-*/
-bevy-port/web/pkg/
-bevy-port/assets/
+/web/pkg/
+/assets/
