@@ -1,4 +1,4 @@
-# surface-rc — Bevy port of `proto/`
+# surface-rc — surface-attached radiance cascades (Bevy)
 
 Surface-attached radiance cascades in Bevy 0.20.1, using wgpu 30 compute shaders.
 
@@ -7,11 +7,13 @@ cargo run --release -- --scene test-room
 cargo run --release -- --help
 ```
 
-## Proto sync
-**Synced to proto commit `53c9c03`**, except d346840's large-scene prototypes (see "Not ported").
-Next sync: `git diff 53c9c03..HEAD -- proto/` (from the workspace root) and INTERFACES.md.
+## History
+This started as a port of the WebGL2 prototype `proto/`, which is now retired; this is the only renderer. It was ported up to
+proto's final commit `53c9c03`, except d346840's large-scene prototypes (see "Not ported"). Proto is in git history
+before its removal. `docs/INTERFACES.md` (proto's module interfaces) and `docs/LARGE_SCENES.md` (measured
+large-scene options, ranked) are kept here. "proto" below means that prototype.
 
-## Module map (mirrors proto/)
+## Module map (mirrors the retired proto/)
 
 | proto/              | bevy-port/src/                         | notes |
 |---------------------|----------------------------------------|-------|
@@ -81,9 +83,9 @@ cargo install wasm-bindgen-cli --version 0.2.130   # must match Cargo.lock's was
 ./web/build.sh              # cargo build --profile web --target wasm32-unknown-unknown, wasm-bindgen → web/pkg, serve
 ```
 
-Then open <http://localhost:8080/bevy-port/web/?scene=cornell> in Chrome (or any browser with WebGPU).
-`./web/build.sh --no-serve` only builds. The server is `python3 -m http.server` on the folder that contains
-`bevy-port/`, because the page fetches scene assets by workspace-relative paths.
+Then open <http://localhost:8080/web/?scene=cornell> in Chrome (or any browser with WebGPU).
+`./web/build.sh --no-serve` only builds. The server is `python3 -m http.server` on `bevy-port/`. The page is `web/`, and scene
+assets are fetched from `assets/`.
 
 - **UI.** `web/index.html` and `web/app.js` give the proto control panel:
   - scene;
@@ -117,7 +119,9 @@ Then open <http://localhost:8080/bevy-port/web/?scene=cornell> in Chrome (or any
 
 ## Scenes
 test-room, sponza, cornell, furnace, window-room, courtyard, city, tunnel, house, gallery, foliage,
-bistro-exterior, bistro-interior. Mesh scenes load the glTF from `../proto/assets/` (nothing is downloaded).
+bistro-exterior, bistro-interior. Mesh scenes load the glTF from `assets/`, which is gitignored at 3.2 GB:
+`assets/sponza/Sponza.gltf`, `assets/bistro/{interior/BistroInterior_Wine,exterior/BistroExterior}.gltf`, and
+`assets/bistro-src/` (the original downloads). Nothing is downloaded at runtime.
 
 ## Differences from proto
 By design:

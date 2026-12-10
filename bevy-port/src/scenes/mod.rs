@@ -100,7 +100,7 @@ pub struct SceneUniforms {
 /// Triangle-mesh scene source (glTF), baked into an SDF volume at startup (see sdf.rs).
 #[derive(Clone, Debug)]
 pub struct MeshSpec {
-    /// path to a .gltf/.glb, relative to the folder that contains bevy-port/ and proto/
+    /// path to a .gltf/.glb, relative to bevy-port/ (assets/...)
     pub path: &'static str,
     /// optional uniform scale + offset applied after the glTF scene graph
     pub scale: f32,

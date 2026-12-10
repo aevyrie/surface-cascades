@@ -72,7 +72,7 @@ pub fn scene() -> Scene {
         camera: CameraConfig { target: vec3(52.0, 2.5, 29.0), yaw: -1.35, pitch: 0.12, dist: 14.0, max_dist: Some(40.0), eye: None, bench: &[] },
         sdf: |_| 1e9,
         mesh: Some(MeshSpec {
-            path: "proto/assets/bistro/exterior/BistroExterior.gltf",
+            path: "assets/bistro/exterior/BistroExterior.gltf",
             scale: 1.0,
             offset: Vec3::ZERO,
             sdf_res: 384,

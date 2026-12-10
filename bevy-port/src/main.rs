@@ -318,9 +318,9 @@ fn run(args: Args) {
     if let Some(l) = args.levels {
         scene.probes.levels = l;
     }
-    // folder containing bevy-port/ and proto/ (mesh scene paths are relative to it)
+    // bevy-port/ itself: mesh scene paths (assets/...) are relative to it
     #[cfg(not(target_arch = "wasm32"))]
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(); // scene asset paths are relative to bevy-port/
     #[cfg(target_arch = "wasm32")]
     let root = std::path::PathBuf::new(); // web: asset paths are relative to the served asset root
     let sdf = sdf::create_sdf(&mut scene, &root, &args.sdf);

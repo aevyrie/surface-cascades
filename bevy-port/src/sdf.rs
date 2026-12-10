@@ -66,7 +66,7 @@ pub struct SdfOpts {
     pub movers_direct: bool,
 }
 
-/// `root` = folder that contains bevy-port/ and proto/ (mesh paths are relative to it).
+/// `root` = bevy-port/ (mesh paths, assets/..., are relative to it).
 /// For mesh scenes this also sets `scene.bounds` from the mesh when the scene leaves it empty (size 0).
 /// `analytic` = proto's `sdf=analytic` (v1: no bake, analytic scenes only); default is baked (proto default).
 pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {

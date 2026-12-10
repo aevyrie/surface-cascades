@@ -5,3 +5,4 @@ bevy-port/target/
 .DS_Store
 .gpu-lock-*/
 bevy-port/web/pkg/
+bevy-port/assets/

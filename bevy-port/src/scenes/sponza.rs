@@ -112,7 +112,7 @@ pub fn scene() -> Scene {
         camera: CameraConfig { target: vec3(-4.0, 3.9, 2.9), yaw: 1.571, pitch: 0.12, dist: 6.0, max_dist: Some(14.0), eye: None, bench: &[] },
         sdf: |_| 1e9,
         mesh: Some(MeshSpec {
-            path: "proto/assets/sponza/Sponza.gltf",
+            path: "assets/sponza/Sponza.gltf",
             scale: 1.0,
             offset: Vec3::ZERO,
             sdf_res: 320,

@@ -8,7 +8,7 @@ pub fn status(msg: &str) {
     }
 }
 
-/// Base URL that scene asset paths (e.g. `proto/assets/...`) are relative to: the served workspace root.
+/// Base URL that scene asset paths (e.g. `assets/sponza/...`) are relative to: the served bevy-port/ folder.
 pub fn asset_base() -> String {
     "/".into()
 }

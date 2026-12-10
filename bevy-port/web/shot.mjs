@@ -38,7 +38,7 @@ ws.addEventListener('message', (e) => {
 const cmd = (method, params = {}) => new Promise((r) => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
 await cmd('Runtime.enable');
 await cmd('Page.enable');
-await cmd('Page.navigate', { url: `http://localhost:${port}/bevy-port/web/?${query}` });
+await cmd('Page.navigate', { url: `http://localhost:${port}/web/?${query}` });
 if (process.env.EVAL) {
   // EVAL: JS run in the page halfway through (the wasm exports are on window.rc, see app.js)
   await sleep(+secs * 500);
