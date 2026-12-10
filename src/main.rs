@@ -352,20 +352,28 @@ fn run(args: Args) {
     let shot_mode = args.opts.shot.is_some() || args.opts.bench.is_some();
     // scripted runs (shots, benches, ghost tests, fixed frame counts) open without taking focus from the user
     let scripted = shot_mode || args.opts.ghost.is_some() || cli_args().iter().any(|a| a == "--frames");
-    let view_cfg = viewer::ViewerConfig::new(&scene, init.info.clone(), args.scale, build_ms, args.opts);
+    let mut view_cfg = viewer::ViewerConfig::new(&scene, init.info.clone(), args.scale, build_ms, args.opts);
+    // scripted runs render headless: no window or surface (an unfocused or occluded window gets its presentation
+    // throttled by the OS, which stalls the run); the output image is read back offscreen
+    let headless = scripted && cfg!(not(target_arch = "wasm32"));
+    view_cfg.headless = headless;
+    render::HEADLESS.store(headless, std::sync::atomic::Ordering::Relaxed);
 
     let frame = state::SharedFrame::default();
     let perf = perf::SharedPerf::default();
 
     let mut app = App::new();
+    let mut plugins = DefaultPlugins.build();
+    if headless {
+        plugins = plugins.disable::<bevy::winit::WinitPlugin>();
+        app.add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(std::time::Duration::ZERO));
+    }
     app.add_plugins(
-        DefaultPlugins
+        plugins
             .set(WindowPlugin {
-                primary_window: Some(Window {
+                primary_window: (!headless).then(|| Window {
                     title: format!("Surface-attached radiance cascades — {}", scene.name),
-                    resolution: (1280, 800).into(),
-                    // scripted screenshot runs shouldn't steal keyboard focus
-                    focused: !scripted,
+                    resolution: (viewer::HEADLESS_RES.x, viewer::HEADLESS_RES.y).into(),
                     present_mode: if args.novsync { PresentMode::AutoNoVsync } else { PresentMode::AutoVsync },
                     // web: render into the page's canvas, sized by its container
                     canvas: Some("#bevy".into()),
@@ -373,6 +381,8 @@ fn run(args: Args) {
                     prevent_default_event_handling: true,
                     ..default()
                 }),
+                // headless: no windows, so the app runs until a scripted mode writes AppExit
+                exit_condition: if headless { bevy::window::ExitCondition::DontExit } else { bevy::window::ExitCondition::OnAllClosed },
                 ..default()
             })
             .set(RenderPlugin {

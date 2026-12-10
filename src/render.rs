@@ -32,6 +32,9 @@ struct Gi {
     raw_caps: Vec<(String, wgpu::Buffer, UVec2, u32, std::sync::Arc<std::sync::atomic::AtomicU8>)>,
 }
 
+/// scripted run without a window (set by main before the app starts)
+pub static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub struct GiRenderPlugin {
     pub frame: SharedFrame,
     pub perf: SharedPerf,
@@ -222,8 +225,9 @@ fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Re
         }
     }
     // benchmarks wait for the GPU every frame, so every frame is timed (and none queue up behind slow ones)
-    // BENCH_PIPELINED=1: no wait (CPU and GPU overlap as in interactive use; some frames may go untimed)
-    let wait = gi.frame.bench != 0 && !*BENCH_PIPELINED;
+    // BENCH_PIPELINED=1: no wait (CPU and GPU overlap as in interactive use; some frames may go untimed).
+    // Headless runs always wait: with no presentation to throttle them, frames would queue far ahead of the GPU.
+    let wait = HEADLESS.load(std::sync::atomic::Ordering::Relaxed) || (gi.frame.bench != 0 && !*BENCH_PIPELINED);
     let _ = device.wgpu_device().poll(if wait { wgpu::PollType::wait_indefinitely() } else { wgpu::PollType::Poll });
 }
 
@@ -253,7 +257,10 @@ fn save_raw_captures(gi: &mut Gi) {
             }
             false
         }
-        3 => false,
+        3 => {
+            println!("raw capture {path}: map failed");
+            false
+        }
         _ => true,
     });
 }

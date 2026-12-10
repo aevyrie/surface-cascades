@@ -627,6 +627,8 @@ impl Controls {
 #[derive(Resource)]
 pub struct ViewerConfig {
     pub scene_name: String,
+    /// scripted run without a window (main.rs): output at HEADLESS_RES, captures read back offscreen
+    pub headless: bool,
     /// mesh scene: primary visibility from the raster G-buffer
     pub raster: bool,
     pub lod_r: f32,
@@ -694,6 +696,7 @@ pub struct CliOpts {
 impl ViewerConfig {
     pub fn new(scene: &Scene, cascades: Vec<CascadeInfo>, scale: f32, build_ms: f64, opts: CliOpts) -> Self {
         Self {
+            headless: false,
             scene_name: scene.name.to_string(),
             raster: scene.mesh.is_some(),
             lod_r: scene.probes.lod_r.unwrap_or(6.0),
@@ -929,14 +932,14 @@ fn orbit(
     kb: Res<ButtonInput<KeyCode>>,
     scroll: Res<AccumulatedMouseScroll>,
     time: Res<Time>,
-    window: Single<&Window>,
+    window: Option<Single<&Window>>,
 ) {
     if cfg.opts.shot.is_some() || cfg.opts.bench.is_some() {
         return;
     }
-    let cursor = window.cursor_position();
+    let (cursor, win_w) = window.map_or((None, HEADLESS_RES.x as f32), |w| (w.cursor_position(), w.width()));
     // split view: drag the divider (within 8 px of it)
-    let near_split = |c: &Controls| c.view == 2 && cursor.is_some_and(|p| (p.x - c.split * window.width()).abs() < 8.0);
+    let near_split = |c: &Controls| c.view == 2 && cursor.is_some_and(|p| (p.x - c.split * win_w).abs() < 8.0);
     if buttons.just_pressed(MouseButton::Left) && near_split(&c) {
         c.split_drag = true;
     }
@@ -945,7 +948,7 @@ fn orbit(
     }
     if c.split_drag {
         if let Some(p) = cursor {
-            c.split = (p.x / window.width()).clamp(0.0, 1.0);
+            c.split = (p.x / win_w).clamp(0.0, 1.0);
         }
         c.drag = None;
     } else if buttons.pressed(MouseButton::Left) {
@@ -990,14 +993,18 @@ fn orbit(
     }
 }
 
+/// window size (logical px) of interactive runs; headless runs render at this size
+pub const HEADLESS_RES: UVec2 = UVec2::new(1280, 800);
+
 fn resize_output(
-    window: Single<&Window>,
+    window: Option<Single<&Window>>,
     cfg: Res<ViewerConfig>,
     shared: Res<SharedFrame>,
     mut images: ResMut<Assets<Image>>,
     mut node: Single<&mut ImageNode, With<OutputNode>>,
 ) {
-    let res = (Vec2::new(window.width(), window.height()) * cfg.scale).round().as_uvec2().max(UVec2::ONE);
+    let size = window.map_or(HEADLESS_RES.as_vec2(), |w| Vec2::new(w.width(), w.height()));
+    let res = (size * cfg.scale).round().as_uvec2().max(UVec2::ONE);
     let mut f = shared.0.lock().unwrap();
     if f.res == res && f.image.is_some() {
         return;
@@ -1180,7 +1187,7 @@ fn auto_shot(
     let Some(path) = &cfg.opts.shot else { return };
     *n += 1;
     let st = state.load(SeqCst);
-    if *n == cfg.opts.frames && st == 0 && path.ends_with(".stats") {
+    if *n == cfg.opts.frames && st == 0 && (cfg.headless || path.ends_with(".stats")) {
         state.store(4, SeqCst); // raw output means, no window screenshot
     } else if (*n == cfg.opts.frames && st == 0) || (st == 2 && *n < cfg.opts.frames + 300) {
         state.store(1, SeqCst);
@@ -1254,7 +1261,8 @@ fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>
             m => panic!("--ghost mode must be cam, cam=<deg>, light or time=<ms>, not {m}"),
         }
     }
-    if k >= 620 {
+    // exit once the conv captures have been read back (readback can take tens of frames when the GPU is busy)
+    if k >= 700 && shared.0.lock().unwrap().capture_now.is_empty() {
         exit.write(AppExit::Success);
     }
 }

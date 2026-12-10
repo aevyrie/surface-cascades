@@ -104,7 +104,7 @@ impl Bloom {
             _p: [0.0; 3],
         };
         let mut passes = Vec::new();
-        let mut bg = |bu: &BloomU, a: &wgpu::TextureView, b: &wgpu::TextureView, dst: &wgpu::TextureView| -> (wgpu::BindGroup, wgpu::Buffer) {
+        let bg = |bu: &BloomU, a: &wgpu::TextureView, b: &wgpu::TextureView, dst: &wgpu::TextureView| -> (wgpu::BindGroup, wgpu::Buffer) {
             let ub = uniform_init(device, "bloom u", bu);
             let g = bind_group(
                 device,
