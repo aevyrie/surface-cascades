@@ -25,8 +25,12 @@ pub struct RasterData {
     /// per vertex (pos, u), (normal, v)
     pub vp: Vec<[f32; 4]>,
     pub vn: Vec<[f32; 4]>,
+    /// material per vertex
+    pub vmat: Vec<u32>,
+    /// 3 per triangle, in cluster order
+    pub index: Vec<u32>,
+    pub n_tri: u32,
     /// per triangle (i0, i1, i2, material)
-    pub tri: Vec<[u32; 4]>,
     /// triangles [0, n_opaque) have no alpha cutoff (sorted first)
     pub n_opaque: u32,
     /// spatially coherent triangle ranges with bounding spheres (frustum culling); none straddles n_opaque
@@ -51,8 +55,8 @@ impl RasterData {
             }
         }
         let n = m.positions.len();
-        let mut vp = Vec::with_capacity(n);
-        let mut vn = Vec::with_capacity(n);
+        let mut vp: Vec<[f32; 4]> = Vec::with_capacity(n);
+        let mut vn: Vec<[f32; 4]> = Vec::with_capacity(n);
         for i in 0..n {
             let p = m.positions[i];
             let uv = m.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
@@ -141,7 +145,30 @@ impl RasterData {
                 i = j;
             }
         }
-        Self { vp, vn, tri, mats, tex_size: s, layers, n_opaque, clusters }
+        // indexed draw (the post-transform cache shares vertices): material per vertex, so a vertex used by triangles
+        // of different materials is duplicated
+        let mut vmat = vec![u32::MAX; vp.len()];
+        let mut index = Vec::with_capacity(tri.len() * 3);
+        let mut dup = 0usize;
+        for t in &tri {
+            for k in 0..3 {
+                let mut v = t[k] as usize;
+                if vmat[v] == u32::MAX {
+                    vmat[v] = t[3];
+                } else if vmat[v] != t[3] {
+                    vp.push(vp[v]);
+                    vn.push(vn[v]);
+                    vmat.push(t[3]);
+                    v = vp.len() - 1;
+                    dup += 1;
+                }
+                index.push(v as u32);
+            }
+        }
+        if dup > 0 {
+            println!("raster: {dup} vertices duplicated (shared across materials)");
+        }
+        Self { vp, vn, vmat, index, mats, tex_size: s, layers, n_opaque, clusters, n_tri: tri.len() as u32 }
     }
 }
 
@@ -165,6 +192,7 @@ pub struct RasterPass {
     n_tri: u32,
     n_opaque: u32,
     pipe_masked: wgpu::RenderPipeline,
+    ib: wgpu::Buffer,
     clusters: Vec<Cluster>,
     /// visible triangle ranges this frame (merged), from cull()
     draw: Vec<(u32, u32)>,
@@ -238,7 +266,8 @@ impl RasterPass {
         let u = uniform_init(device, "raster u", &RasterU::zeroed());
         let vp = storage_init(device, "raster vp", &d.vp);
         let vn = storage_init(device, "raster vn", &d.vn);
-        let tri = storage_init(device, "raster tri", &d.tri);
+        let tri = storage_init(device, "raster vmat", &d.vmat);
+        let ib = wgpu::util::DeviceExt::create_buffer_init(device, &wgpu::util::BufferInitDescriptor { label: Some("raster index"), contents: bytemuck::cast_slice(&d.index), usage: wgpu::BufferUsages::INDEX });
         let mats = storage_init(device, "raster mats", &d.mats);
         // texture array (1×1 white placeholder when the mesh has no base-colour textures)
         let (s, nl, mips) = if d.layers.is_empty() { (1, 1, 1) } else { (d.tex_size, d.layers.len() as u32, d.layers[0].len() as u32) };
@@ -322,8 +351,8 @@ impl RasterPass {
         });
         let pipe = mk("raster opaque", "fs_opaque");
         let pipe_masked = mk("raster masked", "fs");
-        let all = vec![(0, d.tri.len() as u32)];
-        Self { pipe, pipe_masked, bg, u, n_tri: d.tri.len() as u32, n_opaque: d.n_opaque, clusters: d.clusters.clone(), draw: all }
+        let all = vec![(0, d.n_tri)];
+        Self { pipe, pipe_masked, bg, u, ib, n_tri: d.n_tri, n_opaque: d.n_opaque, clusters: d.clusters.clone(), draw: all }
     }
 
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer, g: &GBuffer) {
@@ -348,6 +377,7 @@ impl RasterPass {
             multiview_mask: None,
         });
         pass.set_bind_group(0, &self.bg, &[]);
+        pass.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint32);
         let mut masked = false;
         pass.set_pipeline(&self.pipe);
         for &(a, b) in &self.draw {
@@ -356,7 +386,7 @@ impl RasterPass {
                 masked = true;
                 pass.set_pipeline(&self.pipe_masked);
             }
-            pass.draw(3 * a..3 * b, 0..1);
+            pass.draw_indexed(3 * a..3 * b, 0, 0..1);
         }
     }
 
