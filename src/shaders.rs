@@ -8,7 +8,9 @@
 //! [`src`] is recorded, so composed sources (prelude + pass) know all the files they depend on. In interactive
 //! native runs ([`watch`]), [`reload`] polls the files' modification times and rebuilds exactly the pipes that read
 //! a changed file. A build that fails (WGSL parse or validation error, caught with a wgpu error scope, or a panic
-//! while composing the source) keeps the last good pipeline and reports the error on stderr and in the HUD.
+//! while composing the source) keeps the last good pipeline and reports the error on stderr and in the HUD. At
+//! startup there is no last good pipeline: a pipe whose files on disk don't build (a binary older or newer than
+//! the checked-out shaders) is built from the embedded copies instead, with a warning.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -61,6 +63,8 @@ static LOADED: Mutex<Option<HashMap<&'static str, Loaded>>> = Mutex::new(None);
 thread_local! {
     /// files read by the source closure being run on this thread
     static TRACK: std::cell::RefCell<Option<HashSet<&'static str>>> = const { std::cell::RefCell::new(None) };
+    /// the source closure being run reads the embedded copies (fallback when the files on disk don't build)
+    static EMBEDDED_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The source tree's shader directory, if this build can read it.
@@ -78,8 +82,12 @@ fn dir() -> Option<&'static std::path::Path> {
     None
 }
 
+fn embedded(name: &str) -> &'static str {
+    EMBEDDED.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("unknown shader file {name}")).1
+}
+
 fn read(name: &'static str) -> Loaded {
-    let embedded = EMBEDDED.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("unknown shader file {name}")).1;
+    let embedded = embedded(name);
     if let Some(path) = dir().map(|d| d.join(name)) {
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         if let Ok(text) = std::fs::read_to_string(&path) {
@@ -96,16 +104,22 @@ pub fn src(name: &'static str) -> Arc<str> {
             t.insert(name);
         }
     });
+    if EMBEDDED_ONLY.with(|e| e.get()) {
+        return embedded(name).into();
+    }
     let mut l = LOADED.lock().unwrap();
     l.get_or_insert_with(HashMap::new).entry(name).or_insert_with(|| read(name)).text.clone()
 }
 
-/// Run a source closure, returning its text and the files it read (Err: it panicked).
-fn compose(source: &(dyn Fn() -> String + Send + Sync)) -> (Result<String, String>, HashSet<&'static str>) {
+/// Run a source closure, returning its text and the files it read (Err: it panicked). `embedded`: [`src`] returns
+/// the embedded copies.
+fn compose(source: &(dyn Fn() -> String + Send + Sync), embedded: bool) -> (Result<String, String>, HashSet<&'static str>) {
     TRACK.with(|t| *t.borrow_mut() = Some(HashSet::new()));
+    EMBEDDED_ONLY.with(|e| e.set(embedded));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(source)).map_err(|e| {
         e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "panic".into())
     });
+    EMBEDDED_ONLY.with(|e| e.set(false));
     let deps = TRACK.with(|t| t.borrow_mut().take()).unwrap_or_default();
     (r, deps)
 }
@@ -140,8 +154,8 @@ impl<T: Clone> Pipe<T> {
 }
 
 impl<T: Clone + Send + 'static> Pipe<T> {
-    /// Build from `source` with `build` (which receives the compiled module). An error with no previous pipeline
-    /// panics unless shaders are being watched (then the pass is skipped until the file is fixed).
+    /// Build from `source` with `build` (which receives the compiled module). If the files on disk don't build,
+    /// the embedded copies are used (and only an error in those panics).
     pub fn new(
         device: &wgpu::Device,
         label: &str,
@@ -149,11 +163,15 @@ impl<T: Clone + Send + 'static> Pipe<T> {
         build: impl Fn(&wgpu::Device, &wgpu::ShaderModule) -> T + Send + Sync + 'static,
     ) -> Self {
         let slot = Arc::new(Slot { label: label.into(), source: Box::new(source), build: Box::new(build), cur: Mutex::new(None), version: AtomicU32::new(0), deps: Mutex::new(HashSet::new()), err: Mutex::new(None) });
-        if let Err(e) = slot.rebuild(device) {
-            if !watching() {
-                panic!("{e}");
-            }
+        if let Err(e) = slot.rebuild(device, false) {
+            // the files on disk may not match this binary (another branch checked out, a pull): use the copies
+            // compiled into it; the disk error stays reported until the files build
+            eprintln!("warning: shader '{label}' does not build from src/shaders; using the copy embedded in the binary");
             report(&e);
+            if let Err(e2) = slot.rebuild(device, true) {
+                panic!("{e2}");
+            }
+            *slot.err.lock().unwrap() = Some(e.clone());
             *ERROR.lock().unwrap() = Some(e);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -166,8 +184,9 @@ impl<T: Clone + Send + 'static> Pipe<T> {
 }
 
 impl<T: Clone + Send + 'static> Slot<T> {
-    fn rebuild(&self, device: &wgpu::Device) -> Result<(), String> {
-        let (text, deps) = compose(&*self.source);
+    /// `embedded`: compose from the copies embedded in the binary instead of the files on disk.
+    fn rebuild(&self, device: &wgpu::Device, embedded: bool) -> Result<(), String> {
+        let (text, deps) = compose(&*self.source, embedded);
         *self.deps.lock().unwrap() = deps;
         let r = text.and_then(|text| checked(device, || (self.build)(device, &crate::gpu_util::shader_module(device, &self.label, &text))));
         let r = match r {
@@ -220,7 +239,7 @@ impl<T: Clone + Send + 'static> Reload for Slot<T> {
         if self.deps.lock().unwrap().is_disjoint(changed) {
             return None;
         }
-        Some(self.rebuild(device))
+        Some(self.rebuild(device, false))
     }
     fn error(&self) -> Option<String> {
         self.err.lock().unwrap().clone()
