@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Per cascade level: merged radiance against the path-traced reference along the same probe rays.
 
-  tools/probe_ref.py [--spp N] <view args, e.g. --scene gi-showcase --room cove --freeze-time 1000> [-- <RC args>]
+  tools/probe_ref.py [--spp N] [--frames N] <view args, e.g. --scene gi-showcase --room cove --freeze-time 1000> [-- <RC args>]
 
 Runs surface-rc with PROBE_REF=1 (shaders/probe_ref.wgsl): about 25k probe texels per level, each traced from its
 interval start (the radiance that level hands down to the finer one), against the level's merged radiance. Prints
 per level the luminance ratio (merged / reference: > 1 is energy the level adds), relL1, and the share of sampled
 texels whose finer interval is blocked (excluded: the finer level never reads them). Row 'irr 0': level-0 probes'
 integrated irradiance against π × the cosine-weighted mean of paths traced from the probe.
+--frames N (default 400, as qgate's full gate): the merged side is sampled only after N frames (PROBE_REF=N), as
+the bounce feedback converges over hundreds of frames. RC args --bounce 0 --ref-depth 1 compare direct-lit hits only.
 """
 import os, re, struct, sys, tempfile
 from array import array
@@ -22,16 +24,18 @@ def main():
     argv = sys.argv[1:]
     rc = argv[argv.index("--") + 1:] if "--" in argv else []
     argv = argv[:argv.index("--")] if "--" in argv else argv
-    spp = "64"
+    spp, frames = "64", "400"
     if "--spp" in argv:
         i = argv.index("--spp"); spp = argv[i + 1]; del argv[i:i + 2]
+    if "--frames" in argv:
+        i = argv.index("--frames"); frames = argv[i + 1]; del argv[i:i + 2]
     if "--freeze-time" not in argv:
         argv += ["--freeze-time", "1000"]
     d = tempfile.mkdtemp()
     dump = os.path.join(d, "probe_ref.f32")
     r = run([EXE] + argv + ["--hud", "0", "--view", "reference", "--ref-samples", spp, "--ref-budget", "400",
-                            "--frames", "30", "--shot", os.path.join(d, "x.png")] + rc,
-            env={**os.environ, "PROBE_REF": "1", "REF_DUMP": dump}, capture_output=True, text=True)
+                            "--frames", frames, "--shot", os.path.join(d, "x.png")] + rc,
+            env={**os.environ, "PROBE_REF": frames, "REF_DUMP": dump}, capture_output=True, text=True)
     out = r.stdout + r.stderr
     m = re.search(r"REF_DUMP \S+: (\d+)x(\d+)", out)
     lv = re.search(r"probes per level: \[([^\]]*)\]", out)

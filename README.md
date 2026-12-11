@@ -106,8 +106,8 @@ Overrides: `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 
 `--lod-vis v` (contribution scheduling, 0 = off), `--bloom 0|1` (on), `--bloom-k k` (0.1),
 `--movers 0|1`, `--mover-contact x`, `--target x,y,z`, `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
 `--view rc|reference|split|diff`, `--diff rel|abs`, `--diff-scale f`, `--split 0..1`, `--freeze-time ms`,
-`--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-samples n` (256), `--ref-depth n` (1024; paths end by Russian
-roulette), `--vskip list`, `--scale`, `--novsync`, `--hud 0`. Any runtime setting can be given as `--key value`.
+`--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-samples n` (256), `--ref-depth n` (1024: paths end by Russian
+roulette; n surface vertices, the sky seen from all but the last, as RC gathers it through probes), `--vskip list`, `--scale`, `--novsync`, `--hud 0`. Any runtime setting can be given as `--key value`.
 `--bake-only` exits after the SDF bake.
 
 - `./shot.sh <name> <args...>` writes `shots/<name>.{png,log}`.

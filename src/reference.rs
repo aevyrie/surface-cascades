@@ -18,8 +18,9 @@
 //!   geometry, materials and textures, the reset key's camera / uniforms / time, and the sample count), printed as
 //!   `REF_KEY`. With `REF_CACHE=dir` a converged accumulation at `dir/<key>.f32` is loaded instead of traced
 //!   (`REF_MISS` when there is none); `REF_DUMP=path` writes one once `max_samples` is reached (tools/qgate.py).
-//! - `PROBE_REF=1` (native diagnostic): the tracer runs along the cascades' probe rays instead of the camera's and
-//!   records their merged radiance alongside (`shaders/probe_ref.wgsl`, `tools/probe_ref.py`).
+//! - `PROBE_REF=N` (native diagnostic): the tracer runs along the cascades' probe rays instead of the camera's and
+//!   records their merged radiance alongside (`shaders/probe_ref.wgsl`, `tools/probe_ref.py`), starting after N
+//!   frames so the merged side is averaged over converged frames only.
 
 #[path = "ref_bvh.rs"]
 mod bvh;
@@ -252,6 +253,8 @@ pub struct Reference {
     row: u32,
     work_px: f64,
     frames: u32,
+    /// frames before tracing starts (PROBE_REF=N)
+    warmup: u32,
     traced: u64,
     bands: Vec<(u32, u32)>,
     // error readback
@@ -410,6 +413,7 @@ impl Reference {
         );
         // PROBE_REF=1 (native diagnostic, tools/probe_ref.py): trace the cascades' probe rays instead of the camera's
         let probe_ref = cfg!(not(target_arch = "wasm32")) && std::env::var("PROBE_REF").is_ok();
+        let warmup = if probe_ref { std::env::var("PROBE_REF").ok().and_then(|v| v.parse().ok()).unwrap_or(0) } else { 0 };
         let trace_pipe = if probe_ref {
             let probe_src = move || tracer_source(scene_wgsl) + "\n" + &src("probe_ref.wgsl");
             compute_pipeline_entry(device, "probe reference", probe_src, "probe_main", &[g0_layout, &trace_layout])
@@ -457,6 +461,7 @@ impl Reference {
             row: 0,
             work_px: 0.0,
             frames: 0,
+            warmup,
             traced: 0,
             bands: vec![],
             err_state: Arc::new(AtomicU8::new(FREE)),
@@ -661,7 +666,7 @@ impl Reference {
             self.traced = 0;
         }
         self.work_px = self.work_px.clamp(w * 4.0, w * h * 2.0);
-        if self.n >= self.opts.max_samples {
+        if self.n >= self.opts.max_samples || self.frames <= self.warmup {
             return;
         }
         let mut budget_rows = ((self.work_px / w).ceil() as u32).max(8);

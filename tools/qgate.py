@@ -3,7 +3,8 @@
 
   tools/qgate.py [--quick] [--spp N] [--ref-depth D] [--scenes a,b] [--json out.json] [-- <RC args, e.g. --near 0>]
 
---ref-depth D caps the reference's path depth (1: direct light only, 2: one indirect bounce, ...) to compare against
+--ref-depth D caps the reference's path depth (1: direct light only, 2: one indirect bounce, ...; the sky counts as a
+bounce, as RC gathers it through probes) to compare against
 an RC run limited the same way (e.g. -- --bounce 0 against depth 2).
 --quick measures the QUICK views at 200 frames instead of 400, for iterating (about 4x faster; relL1 within about 0.003
 of a full run, which is not fully converged on open scenes) against cached references only; the full gate runs

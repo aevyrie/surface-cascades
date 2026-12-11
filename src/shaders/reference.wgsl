@@ -304,7 +304,9 @@ fn rf_path(ro_in: vec3f, rd_in: vec3f) -> vec3f {
   for (var d = 0; d <= RF_MAXD; d++) {
     if (d > ru.max_depth) { break; }
     let hit = rf_trace(ro, rd, ru.t_max, select(0., rf_cone, d == 0));
-    if (hit.t < 0.) { L += thr * sky(rd); break; }
+    // the sky lights a surface the way RC gathers it, as a bounce: a path limited to max_depth surface vertices
+    // sees it from vertices before the last only (the sun and lights reach the last through next-event estimation)
+    if (hit.t < 0.) { if (d < ru.max_depth) { L += thr * sky(rd); } break; }
     let id = hit.id; let p = ro + rd * hit.t; let n = hit.n;
     var mat = material(p, id);
     if (hit.alb.w > .5) { mat.alb = hit.alb.rgb; }
