@@ -171,8 +171,11 @@ struct Target {
     err_n: u64,
 }
 
-/// REF_DUMP was written (scripted runs that produce a reference wait for it before exiting)
+/// REF_DUMP / RC_DUMP were written (scripted runs wait for them before exiting)
 pub static REF_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static RC_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// set by the viewer at the --frames frame: RC_DUMP captures the RC image then
+pub static RC_DUMP_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct Reference {
     trace_pipe: Pipe<wgpu::ComputePipeline>,
@@ -191,7 +194,7 @@ pub struct Reference {
     movers: Vec<RefMover>,
     /// REF_DUMP=path (native): write the accumulation (f32 rgba, ref_res) once max_samples is reached (REF_LOAD reads it)
     dump: Option<(String, wgpu::Buffer, Arc<AtomicU8>)>,
-    /// RC_DUMP=path (native): the RC's linear radiance (f32 rgba, view res) at the same frame as REF_DUMP
+    /// RC_DUMP=path (native): the RC's linear radiance (f32 rgba, view res) at the --frames frame
     rc_dump: Option<(String, wgpu::Buffer, Arc<AtomicU8>)>,
     target: Option<Target>,
     // progressive state
@@ -647,10 +650,13 @@ impl Reference {
             if self.n >= self.opts.max_samples && st.load(Ordering::Acquire) == FREE {
                 enc.copy_buffer_to_buffer(&t.acc, 0, buf, 0, t.ref_res.x as u64 * t.ref_res.y as u64 * 16);
                 st.store(COPIED, Ordering::Release);
-                if let Some((_, rb, rst)) = &self.rc_dump {
-                    enc.copy_buffer_to_buffer(&t.hdr, 0, rb, 0, t.res.x as u64 * t.res.y as u64 * 16);
-                    rst.store(COPIED, Ordering::Release);
-                }
+            }
+        }
+        // RC_DUMP: the RC image at the --frames frame, once
+        if let Some((_, buf, st)) = &self.rc_dump {
+            if RC_DUMP_NOW.load(Ordering::Acquire) && st.load(Ordering::Acquire) == FREE {
+                enc.copy_buffer_to_buffer(&t.hdr, 0, buf, 0, t.res.x as u64 * t.res.y as u64 * 16);
+                st.store(COPIED, Ordering::Release);
             }
         }
         // error statistics about every 30 frames, when the readback buffer is free
@@ -689,9 +695,7 @@ impl Reference {
                     match std::fs::write(path, &bytes) {
                         Ok(()) => {
                             println!("{name} {path}: {}x{} rgba32f, {} spp", dres.x, dres.y, self.n);
-                            if name == "REF_DUMP" {
-                                REF_DUMPED.store(true, Ordering::Release);
-                            }
+                            if name == "REF_DUMP" { &REF_DUMPED } else { &RC_DUMPED }.store(true, Ordering::Release);
                         }
                         Err(e) => eprintln!("{name} {path}: {e}"),
                     }

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Blockiness of diffuse lighting on a smooth curved surface, against the reference (see blockgate.sh).
+"""Blockiness of diffuse lighting on a smooth curved surface, against the reference (tools/qgate.py surface views).
   blocky.py <ref.f32> <rc.f32> <ref_w> <ref_h> [max_depth=0.5] [degree=4]
 REF_DUMP / RC_DUMP images (rgba32f; the RC image, alpha = depth, is box-filtered down to the reference's size). The
-mask is the surface nearer than max_depth (blockgate.sh frames a sphere filling the view), eroded by 3 px.
+mask is the surface nearer than max_depth (qgate's sphere view frames a sphere filling the view), eroded by 3 px.
 Luminance on the mask is fitted by a 2D polynomial of the given total degree (least squares), and the RC's error
 against the reference split into the fit's part and the rest:
   blocky        RMS of RC - fit(RC): structure finer than the fit (steps, seams, blobs at the probe cell size)

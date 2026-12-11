@@ -130,14 +130,13 @@ roulette), `--vskip list`, `--scale`, `--novsync`, `--hud 0`. Any runtime settin
   edges), ratio (mean RC / mean reference: above 1 is energy gain) and GPU ms. Each view's reference is traced once
   (1024 spp) and cached in `~/.cache/surface-rc/ref` (`REF_DUMP` / `REF_LOAD`), so variants compare against the same
   converged image.
-- `tools/invariants.py`: the invariants of `docs/ALGORITHM.md`: no energy gain, quality no worse than
+- `tools/invariants.py`: the invariants of `docs/ALGORITHM.md`: no energy gain, no probe grid or brightness bias on a
+  curved surface (the `sphere` view, `tools/blocky.py`), quality no worse than
   `tools/qgate_baseline.json`, scale invariance (`tools/scale_test.py`: the scene at ×0.01 / ×1 / ×100 via
   `--world-scale`), and no renderer parameters in scenes.
-- **Bias:** `REF_DUMP=ref.f32 RC_DUMP=rc.f32` (with `--view diff`) write the linear reference and RC images
-  (rgba32f) when the reference reaches `--ref-samples`; compare means per channel. Screenshots are tone-mapped and
+- **Bias:** `REF_DUMP=ref.f32 RC_DUMP=rc.f32` (with `--view diff`) write the linear reference (when it reaches
+  `--ref-samples`) and RC image (at `--frames`), rgba32f; compare means per channel. Screenshots are tone-mapped and
   hide large errors in bright regions.
-- `./blockgate.sh`: is the probe grid visible? Frames cornell's mover sphere, and `blocky.py` measures the RC
-  luminance on it about a smooth fit (the reference's is smooth there, up to its noise). Fails above 0.07.
 - `./reftest.sh` checks the reference is bit-identical across `--sdf` modes and resolutions.
 - `./ab.sh` interleaves whole runs for timing A/Bs; `VIEW_AB='from=>to'` compiles a B view pipeline from a text
   substitution and alternates it frame by frame (same clocks and contention).

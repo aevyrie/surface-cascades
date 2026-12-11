@@ -1222,6 +1222,9 @@ fn auto_shot(
     use std::sync::atomic::Ordering::SeqCst;
     let Some(path) = &cfg.opts.shot else { return };
     *n += 1;
+    if *n == cfg.opts.frames {
+        crate::reference::RC_DUMP_NOW.store(true, SeqCst);
+    }
     let st = state.load(SeqCst);
     if *n == cfg.opts.frames && st == 0 && (cfg.headless || path.ends_with(".stats")) {
         state.store(4, SeqCst); // raw output means, no window screenshot
@@ -1246,8 +1249,9 @@ fn auto_shot(
     }
     // offscreen capture: give the readback a few frames
     let done = st == 3 || (st == 5 && *n >= *cap_frame + 3 && (*n >= *cap_frame + 300 || shared.0.lock().unwrap().capture.is_none()));
-    // REF_DUMP runs also wait for the reference to reach --ref-samples and be written
-    let ref_wait = std::env::var_os("REF_DUMP").is_some() && !crate::reference::REF_DUMPED.load(std::sync::atomic::Ordering::Acquire);
+    // dump runs also wait for REF_DUMP (the reference at --ref-samples) and RC_DUMP to be written
+    let pending = |var: &str, done: &std::sync::atomic::AtomicBool| std::env::var_os(var).is_some() && !done.load(SeqCst);
+    let ref_wait = pending("REF_DUMP", &crate::reference::REF_DUMPED) || pending("RC_DUMP", &crate::reference::RC_DUMPED);
     if *n >= cfg.opts.frames + 30 && (done || *n >= cfg.opts.frames + 300) && !ref_wait {
         let res = shared.0.lock().unwrap().res;
         let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);

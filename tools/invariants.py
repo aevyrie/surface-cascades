@@ -2,12 +2,16 @@
 """Invariant tests (docs/ALGORITHM.md). Needs a GPU and target/release/surface-rc; prints PASS/FAIL per check and
 exits non-zero on a failure.
 
-  tools/invariants.py [--only energy,quality,scale,knobs]
+  tools/invariants.py [--only energy,quality,surface,perf,scale,knobs]
 
 - energy:  no energy gain, mean RC luminance <= the reference's (+2%) in every qgate view, furnace included
 - quality: relL1 and gradL1 per qgate view no worse than tools/qgate_baseline.json (+3%); gradL1 is where a
            visible probe grid or blocky/smeared lighting shows. Update the baseline when a change improves it:
            tools/qgate.py --json tools/qgate_baseline.json
+- surface: on smooth curved surfaces (qgate surface views) no visible probe grid (blocky <= 0.07; the reference's
+           own floor is about 0.05) and no brightness bias (|bias| <= 10%)
+- perf:    GPU ms per view no more than 10% over the baseline, and within the 60 fps budget (16.7 ms at
+           1280x800, Apple M5) in every view without per-scene settings
 - scale:   the same scene at x0.01 / x1 / x100 gives the same image (tools/scale_test.py) at about the same cost
 - knobs:   scenes set no renderer parameters (geometry, materials, lights and animation only)
 """
@@ -16,6 +20,8 @@ import json, os, re, subprocess, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, "tools")
 ENERGY_TOL, QUALITY_TOL = 1.02, 1.03
+BLOCKY_MAX, BIAS_MAX = 0.07, 0.10
+PERF_TOL, FRAME_MS = 1.10, 16.7
 SCALE_SCENES = ["cornell", "test-room"]
 # renderer parameters a scene must not set (scenes/mod.rs Scene fields and per-mover overrides)
 KNOBS = [r"\bprobes\s*:\s*ProbeConfig\s*\{", r"\bsdf_voxel\s*:\s*Some", r"\bclip_voxel\s*:\s*Some", r"\bmax_ray\s*:\s*Some",
@@ -31,7 +37,9 @@ def report(name, ok, detail):
 
 def qgate():
     out = os.path.join(ROOT, "target", "qgate_now.json")
-    subprocess.run([sys.executable, os.path.join(TOOLS, "qgate.py"), "--json", out], check=True, stdout=subprocess.DEVNULL)
+    r = subprocess.run([sys.executable, os.path.join(TOOLS, "qgate.py"), "--json", out], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"qgate failed:\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
     with open(out) as f:
         return json.load(f)["views"]
 
@@ -51,7 +59,22 @@ def quality(now):
         base = json.load(f)["views"]
     worse = [f"{v} {k} {now[v][k]:.4f} > {b[k]:.4f}" for v, b in base.items() if v in now
              for k in ("relL1", "gradL1") if now[v][k] > b[k] * QUALITY_TOL]
+    timed = [v for v in now if now[v]["gpu_ms"]]
+    slower = [f"{v} {now[v]['gpu_ms']:.1f} > {b['gpu_ms']:.1f} ms" for v, b in base.items() if v in now
+              and now[v]["gpu_ms"] and b["gpu_ms"] and now[v]["gpu_ms"] > b["gpu_ms"] * PERF_TOL]
+    if len(timed) < len(now):
+        print(f"SKIP  perf     GPU busy with other surface-rc processes during {len(now) - len(timed)} of {len(now)} views", flush=True)
+    if timed:
+        report("perf", not slower, f"GPU ms within {PERF_TOL - 1:.0%} of the baseline" + (f"; {slower}" if slower else ""))
+        over = [f"{v} {now[v]['gpu_ms']:.1f}" for v in timed if now[v]["gpu_ms"] > FRAME_MS]
+        report("budget", not over, f"GPU ms <= {FRAME_MS} in every timed view" + (f"; over: {', '.join(over)}" if over else ""))
     report("quality", not worse, f"relL1/gradL1 within {QUALITY_TOL - 1:.0%} of the baseline" + (f"; {worse}" if worse else ""))
+
+
+def surface(now):
+    bad = [f"{v} blocky {r['blocky']:.3f}" for v, r in now.items() if r.get("blocky", 0) > BLOCKY_MAX]
+    bad += [f"{v} bias {r['bias']:+.3f}" for v, r in now.items() if abs(r.get("bias", 0)) > BIAS_MAX]
+    report("surface", not bad, f"blocky <= {BLOCKY_MAX}, |bias| <= {BIAS_MAX:.0%} on curved surfaces" + (f"; {bad}" if bad else ""))
 
 
 def scale():
@@ -82,13 +105,15 @@ def knobs():
 
 
 def main():
-    only = sys.argv[sys.argv.index("--only") + 1].split(",") if "--only" in sys.argv else ["energy", "quality", "scale", "knobs"]
-    if "energy" in only or "quality" in only:
+    only = sys.argv[sys.argv.index("--only") + 1].split(",") if "--only" in sys.argv else ["energy", "quality", "surface", "perf", "scale", "knobs"]
+    if {"energy", "quality", "surface", "perf"} & set(only):
         now = qgate()
         if "energy" in only:
             energy(now)
-        if "quality" in only:
+        if "quality" in only or "perf" in only:
             quality(now)
+        if "surface" in only:
+            surface(now)
     if "scale" in only:
         scale()
     if "knobs" in only:

@@ -4,7 +4,9 @@
   tools/qgate.py [--spp N] [--scenes a,b] [--json out.json] [-- <RC args, e.g. --interp fix8>]
 
 Per view: relL1 (relative L1 of luminance), ratio (mean RC / mean reference luminance: > 1 is energy gain), gradL1 (relative L1 of the differences between neighbouring 8x8 block
-means: blockiness, probe grids, shadow edges) and gpu_total_ms. References are traced once at --spp samples and
+means: blockiness, probe grids, shadow edges) and gpu_total_ms (none when other surface-rc processes ran meanwhile: their GPU work inflates it). Surface views (a smooth curved object filling the
+view) add tools/blocky.py's blocky (RC luminance on the surface about a smooth fit: a visible probe grid) and bias
+(mean RC / reference on the surface - 1: curved and floating surfaces lit too bright or dark). References are traced once at --spp samples and
 cached in ~/.cache/surface-rc/ref, keyed by the view, the sample count and the reference/scene sources, so later runs
 compare against the same converged image (REF_DUMP / REF_LOAD in reference.rs).
 """
@@ -25,7 +27,11 @@ VIEWS = {
     "reflector": ["--scene", "gi-showcase", "--room", "reflector"],
     "leak-open": ["--scene", "gi-showcase", "--room", "leak"],
     "leak-closed": ["--scene", "gi-showcase", "--room", "leak", "--freeze-time", "6500"],
+    # cornell's orbiting sphere (a mover) next to the green wall, filling the view
+    "sphere": ["--scene", "cornell", "--freeze-time", "0", "--target", "0.6,1.45,0", "--dist", "0.55", "--pitch", "-0.3"],
 }
+# views framing one smooth curved surface: blocky.py runs on them
+SURFACE = {"sphere"}
 # sources that determine the reference image
 REF_SOURCES = ["src/reference.rs", "src/ref_bvh.rs", "src/shaders/reference.wgsl", "src/scenes"]
 
@@ -39,6 +45,12 @@ def sources_hash():
             with open(f, "rb") as fh:
                 h.update(fh.read())
     return h.hexdigest()[:12]
+
+
+def others():
+    """other surface-rc processes (their GPU work inflates the GPU timings)"""
+    r = subprocess.run(["pgrep", "-x", "surface-rc"], capture_output=True, text=True)
+    return len(r.stdout.split())
 
 
 def run(args, env=None):
@@ -69,12 +81,29 @@ def reference(v, spp, src):
 
 def measure(v, ref, rc_args):
     shot = os.path.join(tempfile.gettempdir(), f"qgate_{os.getpid()}.png")
-    out = run(view_args(v) + ["--hud", "0", "--view", "diff", "--frames", "400", "--shot", shot] + rc_args, {"REF_LOAD": ref})
+    rc = os.path.join(tempfile.gettempdir(), f"qgate_rc_{os.getpid()}.f32")
+    env = {"REF_LOAD": ref, **({"RC_DUMP": rc} if v in SURFACE else {})}
+    busy = others()
+    out = run(view_args(v) + ["--hud", "0", "--view", "diff", "--frames", "400", "--shot", shot] + rc_args, env)
+    busy = max(busy, others())
     m = re.search(r"relL1 ([\d.]+) MRE ([\d.]+) MAE ([\d.]+) RMSE ([\d.]+) gradL1 ([\d.]+) ratio ([\d.]+)", out)
     g = re.search(r"gpu_total_ms ([\d.]+)", out)
     if not m:
         sys.exit(f"no error line for {v}:\n{out[-2000:]}")
-    return {"relL1": float(m[1]), "gradL1": float(m[5]), "ratio": float(m[6]), "gpu_ms": float(g[1]) if g else None}
+    # gpu_ms only on an otherwise idle GPU
+    r = {"relL1": float(m[1]), "gradL1": float(m[5]), "ratio": float(m[6]), "gpu_ms": float(g[1]) if g and not busy else None}
+    if v in SURFACE:
+        # reference resolution: the output's aspect (headless 1280x800) at the reference's pixel count
+        n = os.path.getsize(ref) // 16
+        h = round((n * 800 / 1280) ** 0.5)
+        b = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "blocky.py"), ref, rc, str(n // h), str(h)],
+                           capture_output=True, text=True)
+        os.remove(rc)
+        mb = re.search(r"blocky ([\d.]+).*bias ([-+\d.]+)", b.stdout)
+        if not mb:
+            sys.exit(f"blocky.py failed for {v}:\n{b.stdout}{b.stderr}")
+        r.update(blocky=float(mb[1]), bias=float(mb[2]))
+    return r
 
 
 def main():
@@ -90,7 +119,8 @@ def main():
     for v in views:
         r = measure(v, reference(v, spp, src), rc_args)
         res[v] = r
-        print(f"{v:12s} {r['relL1']:7.4f} {r['gradL1']:7.4f} {r['ratio']:6.3f} {r['gpu_ms'] or float('nan'):7.2f}", flush=True)
+        extra = f"   blocky {r['blocky']:.4f} bias {r['bias']:+.3f}" if "blocky" in r else ""
+        print(f"{v:12s} {r['relL1']:7.4f} {r['gradL1']:7.4f} {r['ratio']:6.3f} {r['gpu_ms'] or float('nan'):7.2f}{extra}", flush=True)
     n = len(res)
     print(f"{'mean':12s} {sum(r['relL1'] for r in res.values()) / n:7.4f} {sum(r['gradL1'] for r in res.values()) / n:7.4f}")
     if "--json" in argv:

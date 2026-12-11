@@ -1,0 +1,68 @@
+{
+ "args": [],
+ "spp": 1024,
+ "views": {
+  "cornell": {
+   "relL1": 0.2848,
+   "gradL1": 0.314,
+   "ratio": 1.0615,
+   "gpu_ms": null
+  },
+  "test-room": {
+   "relL1": 0.1741,
+   "gradL1": 0.7388,
+   "ratio": 0.9671,
+   "gpu_ms": null
+  },
+  "window-room": {
+   "relL1": 0.1818,
+   "gradL1": 0.4008,
+   "ratio": 0.8411,
+   "gpu_ms": null
+  },
+  "house": {
+   "relL1": 0.2605,
+   "gradL1": 0.9704,
+   "ratio": 0.9835,
+   "gpu_ms": null
+  },
+  "furnace": {
+   "relL1": 0.0088,
+   "gradL1": 1.0818,
+   "ratio": 1.0003,
+   "gpu_ms": null
+  },
+  "cove": {
+   "relL1": 0.1731,
+   "gradL1": 0.42,
+   "ratio": 0.872,
+   "gpu_ms": null
+  },
+  "reflector": {
+   "relL1": 0.2066,
+   "gradL1": 0.7284,
+   "ratio": 0.8253,
+   "gpu_ms": null
+  },
+  "leak-open": {
+   "relL1": 0.3099,
+   "gradL1": 0.5902,
+   "ratio": 0.7979,
+   "gpu_ms": null
+  },
+  "leak-closed": {
+   "relL1": 0.3924,
+   "gradL1": 0.4896,
+   "ratio": 0.9163,
+   "gpu_ms": null
+  },
+  "sphere": {
+   "relL1": 0.0653,
+   "gradL1": 0.362,
+   "ratio": 0.9875,
+   "gpu_ms": null,
+   "blocky": 0.045,
+   "bias": 0.402
+  }
+ }
+}
