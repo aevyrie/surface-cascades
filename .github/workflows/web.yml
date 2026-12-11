@@ -67,18 +67,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: native
+          shared-key: native-ci
 
       - name: System packages (build deps, software Vulkan)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev libwayland-dev libxkbcommon-dev libasound2-dev mesa-vulkan-drivers
 
       - name: Build
-        run: cargo build --release
+        run: cargo build --profile ci
 
       - name: Render
         env:
           WGPU_BACKEND: vulkan
         run: |
           for s in cornell test-room gi-showcase house; do
-            ./target/release/surface-rc --scene "$s" --hud 0 --frames 5 --shot "/tmp/$s.png" || { echo "::error::$s failed"; exit 1; }
+            ./target/ci/surface-rc --scene "$s" --hud 0 --frames 5 --shot "/tmp/$s.png" || { echo "::error::$s failed"; exit 1; }
           done

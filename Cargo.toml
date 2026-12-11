@@ -26,11 +26,20 @@ opt-level = 3
 [profile.release]
 debug = false
 
-# Web build: stripped, thin LTO (web/build.sh). Speed over size: the bakes run in the page.
+# CI smoke test (.github/workflows/web.yml): dev's codegen settings compile faster than release; the CPU bakes still
+# need optimisation
+[profile.ci]
+inherits = "dev"
+opt-level = 2
+debug = false
+
+[profile.ci.package."*"]
+opt-level = 3
+
+# Web build (web/build.sh, CI): release, stripped. No LTO: it redoes codegen over all of Bevy on every build.
 [profile.web]
 inherits = "release"
 strip = true
-lto = "thin"
 
 # Web build (wasm32, WebGPU backend): see README "Web build".
 [target.'cfg(target_arch = "wasm32")'.dependencies]
