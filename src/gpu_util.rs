@@ -213,12 +213,4 @@ pub fn dispatch_1d(pass: &mut wgpu::ComputePass, count: u32) {
 
 /// WGSL module, without naga's runtime checks (bounds checks, forced loop bounding): they cost ~20% of the view
 /// pass on Metal (sponza). All shader loops here are bounded. Env `WGSL_CHECKED=1` restores them.
-pub fn shader_module(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModule {
-    let desc = wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) };
-    if std::env::var("WGSL_CHECKED").as_deref() != Ok("1") {
-        // SAFETY: our own shaders, all loops bounded; an out-of-bounds access would be a bug either way
-        unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
-    } else {
-        device.create_shader_module(desc)
-    }
-}
+pub use shader_registry::shader_module;

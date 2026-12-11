@@ -351,6 +351,7 @@ fn web_limits() -> bevy::render::settings::WgpuLimits {
 }
 
 fn run(args: Args) {
+    shaders::init();
     let mut scene = scenes::find(&args.scene).unwrap_or_else(|| {
         let keys: Vec<_> = scenes::registry().iter().map(|s| s.key).collect();
         panic!("unknown scene '{}', available: {}", args.scene, keys.join(", "))

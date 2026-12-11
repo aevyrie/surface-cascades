@@ -5,7 +5,12 @@ edition = "2024"
 description = "Real-time global illumination with surface-attached radiance cascades"
 publish = false
 
+[workspace]
+members = ["crates/shader-registry"]
+
 [dependencies]
+# WGSL sources and shader hot reload (its own crate so its state survives Rust hot patches)
+shader-registry = { path = "crates/shader-registry" }
 bevy = { version = "0.20.1", default-features = false, features = ["default_app", "default_platform", "2d_bevy_render", "ui_api", "ui_bevy_render"] }   # no 3d/pbr, audio, picking, scene
 # Same major as bevy_render's wgpu, so the types unify. Used directly for compute pipelines and timestamp queries.
 wgpu = { version = "30", default-features = false, features = ["wgsl"] }
@@ -16,6 +21,10 @@ gltf = { version = "1.4", features = ["KHR_materials_emissive_strength", "KHR_ma
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rayon = "1"
 half = { version = "2", features = ["bytemuck"] }
+
+[features]
+# Rust hot patching of systems (dev builds under the Dioxus CLI: `dx serve --hot-patch`, see README "Development")
+hotpatch = ["bevy/hotpatching"]
 
 [profile.dev]
 opt-level = 1

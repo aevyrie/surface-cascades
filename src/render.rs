@@ -49,6 +49,17 @@ impl Plugin for GiRenderPlugin {
             .add_systems(Render, prepare_gi.in_set(RenderSystems::Prepare))
             .add_systems(Render, readback_timings.in_set(RenderSystems::Cleanup))
             .add_systems(RenderGraph, run_gi.before(camera_driver));
+        // Bevy's hot patch plugin only marks the main world; the render world's executors refresh their systems'
+        // function pointers when its own HotPatchChanges changes
+        #[cfg(feature = "hotpatch")]
+        render_app.init_resource::<bevy::ecs::HotPatchChanges>().add_systems(ExtractSchedule, forward_hotpatch);
+    }
+}
+
+#[cfg(feature = "hotpatch")]
+fn forward_hotpatch(main: bevy::render::Extract<Res<bevy::ecs::HotPatchChanges>>, mut render: ResMut<bevy::ecs::HotPatchChanges>) {
+    if main.is_changed() {
+        render.set_changed();
     }
 }
 

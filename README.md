@@ -56,13 +56,28 @@ cargo run --release -- --help
 | `raster.rs` | raster G-buffer for mesh scenes |
 | `reference.rs`, `ref_bvh.rs` | path-traced reference, error stats |
 | `perf.rs` | per-pass GPU timestamps |
+| `shaders.rs`, `crates/shader-registry` | shader files, pipelines rebuilt when a file they read changes |
 | `web.rs`, `web/` | wasm entry, page, control panel |
 
 Shaders are assembled from `common + fields + scene_lib + scene WGSL + sdf provider + mover_common + lookup +
-<pass>`. Every pipeline reads its files through `shaders.rs`: natively from `src/shaders` when the source tree is
-present (else the copies embedded in the binary), on the web from the embedded copies. Interactive native runs
-watch the files: saving a `.wgsl` file rebuilds the pipelines that read it within about half a second. A file that
-fails to compile keeps the last good pipeline and prints the error in the terminal and the HUD.
+<pass>`. Every pipeline reads its files through `shaders.rs` and the `crates/shader-registry` crate: natively from
+`src/shaders`; release and web builds also embed them (used without the source tree, and when a file on disk
+doesn't build at startup). Interactive native runs watch the files: saving a `.wgsl` file rebuilds the pipelines
+that read it within about half a second. A file that fails to compile keeps the last good pipeline and prints the
+error in the terminal and the HUD.
+
+## Development
+
+```
+cargo install dioxus-cli --version 0.7.12 --locked   # once
+./dev.sh cornell                                     # any scene, then any flags
+```
+
+`dev.sh` runs a dev build under `dx serve --hot-patch` with the `hotpatch` feature (Bevy's `hotpatching`), so both
+shaders and Rust reload live. Saving a `.rs` file patches the running app in a few seconds: every system body and
+everything it calls each frame (pass encoding, uniforms, UI), in the main and render worlds. Code that ran once at
+startup (scene build, GPU buffers and layouts) keeps its old result, and patches can't change struct layouts:
+press `r` in the `dx` terminal to rebuild and restart. The feature is never enabled by release or web builds.
 
 ## Controls
 Drag to orbit/look, scroll to zoom (orbit) or change speed (fly). C: orbit / fly camera (fly: WASD, Q/E or space
