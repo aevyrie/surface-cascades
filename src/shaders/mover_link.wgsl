@@ -1,12 +1,15 @@
-// Mover pass 1 (FS_LINK): per probe 8 vec4: 0 world pos (w = mover), 1 world normal, 2-3 parent globals,
-// 4-5 weights, 6 (level, ray end). Parents: regular-grid cell lookup in the finest level >= 1 kept up to date at the
-// probe (LOD) with trilinear mass >= .1 there (else the next level); 'vis' zeroes parents hidden from the probe.
+// Mover pass 1 (FS_LINK): per probe (all mover levels) 8 vec4: 0 world pos (w = mover), 1 world normal, 2-3 parent
+// globals, 4-5 weights, 6 (world level, -). Parents only for the top mover level (J - 1, J = mu.c.z): the world
+// probes of level J by regular-grid cell lookup (trilinear, renormalised over the cells that have a probe); interp
+// modes other than plain zero the parents hidden from the probe (world parents are a coarse level's spacing away:
+// per-texel seams would be long traces). Lower mover levels merge into the mover level above
+// (mover_casc.wgsl), so a mover's rays always match the world cascade's angular resolution for their interval.
 @group(1) @binding(0) var<storage, read_write> link: array<vec4f>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let k = i32(flat_id(gid, nwg));
-  if (u32(k) >= mu.a.w) { return; }
+  if (u32(k) >= mu.c.w) { return; }
   let lp = mv_loc[2 * k]; let ln = mv_loc[2 * k + 1];
   let m = i32(lp.w + .5); let R = mu.rot[m];
   let P = mu.pos[m].xyz + R * lp.xyz;
@@ -14,20 +17,17 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   link[o] = vec4f(P, lp.w);
   link[o + 1] = vec4f(normalize(R * ln.xyz), 0.);
   link[o + 7] = vec4f(0.);
-  let nl = lvl.num.x;
-  let lv0 = max(1, i32(ceil(lod_level(P) - .001)));
+  let J = i32(mu.c.z);
+  if (i32(ln.w + .5) != J - 1) { return; }
   var idx = array<f32, 8>(-1., -1., -1., -1., -1., -1., -1., -1.);
   var w: array<f32, 8>; var wv: array<f32, 8>;
-  var lv = -1; var sw = 0.; var sv = 0.;
-  let vis = mu.c.x == 1u;
-  for (var l = 1; l < MAXLV; l++) {
-    if (l >= nl) { break; }
-    if (l < min(lv0, nl - 1)) { continue; }
-    let s = lvl.c[l].x; let g = (P - frame.grid_min.xyz) / s - .5; let b = vec3i(floor(g)); let f = g - floor(g);
-    sw = 0.; sv = 0.;
+  var sw = 0.; var sv = 0.;
+  let vis = mu.c.x != 0u;
+  if (J < lvl.num.x) {
+    let s = lvl.c[J].x; let g = (P - frame.grid_min.xyz) / s - .5; let b = vec3i(floor(g)); let f = g - floor(g);
     for (var j = 0; j < 8; j++) {
       let oo = vec3i(j & 1, (j >> 1) & 1, j >> 2);
-      let pk = cell_probe(l, b + oo);
+      let pk = cell_probe(J, b + oo);
       let tw = mix(1. - f, f, vec3f(oo)); let tri = tw.x * tw.y * tw.z;
       idx[j] = f32(pk); w[j] = select(0., tri, pk >= 0); wv[j] = w[j];
       if (vis && pk >= 0) {
@@ -36,14 +36,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       }
       sw += w[j]; sv += wv[j];
     }
-    lv = l;
-    if (sw >= .1) { break; }
   }
-  link[o + 6] = vec4f(f32(lv), select(lvl.c[0].z, lvl.c[max(lv, 0)].y, lv > 0), 0., 0.);
+  link[o + 6] = vec4f(f32(J), 0., 0., 0.);
   for (var j = 0; j < 8; j++) {
     w[j] = select(0., w[j] / sw, sw > 0.);
-    wv[j] = select(w[j], wv[j] / sv, sv > 0.);
-    if (vis) { w[j] = wv[j]; }
+    if (vis) { w[j] = select(w[j], wv[j] / sv, sv > 0.); }
   }
   link[o + 2] = vec4f(idx[0], idx[1], idx[2], idx[3]);
   link[o + 3] = vec4f(idx[4], idx[5], idx[6], idx[7]);

@@ -1,13 +1,18 @@
-//! Mover probes: object-space cascade-0 probes attached to moving objects (`scene.movers`).
+//! Mover probes: object-space radiance cascades attached to moving objects (`scene.movers`).
 //!
-//! Load: per mover with a local `sdf` + `bounds`, cascade-0 probes are snapped once in the object's LOCAL frame
-//! (snapper, one level, spacing `mover.s0` or the scene's s0) on a grid padded by one cell, with a local cell grid
-//! for lookups. Per frame (`moverProbes`), three compute passes after the solver update (perf label `movers`):
-//! 1. link: local -> world by the pose; 8 parents by cell lookup in the finest level >= 1 kept up to date at the
-//!    probe (LOD) with trilinear mass >= .1 ('vis' zeroes parents hidden from the probe);
-//! 2. cascade: r0 × r0 directions in the OBJECT frame over [0, start of the parent level], misses take the parents'
-//!    merged radiance; temporal blend (reset when interp/bounce/light or a mover's on-state changes);
-//! 3. irradiance: cosine irradiance about the local normal + L1 SH (local frame) per probe.
+//! Load: per mover with a local `sdf` + `bounds`, probes are snapped once in the object's LOCAL frame for mover
+//! levels j = 0 .. min(world levels - 1, MAXL) (snapper, spacing s * 2^j with s = `mover.s0` or the scene's s0, each
+//! on its own local grid padded by one level-0 cell), stored level-major. Level j has the world cascade's directions
+//! and interval, so every ray only covers distances its angular resolution resolves. (A single cascade-0 level
+//! traced out to whichever coarse world level had probes near the object aliased small bright sources: a ceiling
+//! light hit or missed by one of 16 rays, a different parent level per probe, and the probe grid showed as blocks.)
+//! Per frame (`moverProbes`), three compute passes after the solver update (perf label `movers`):
+//! 1. link: local -> world by the pose; for the top mover level, 8 parents in world level J (= mover levels) by cell
+//!    lookup (visibility-weighted unless interp is plain);
+//! 2. cascade: all levels in one dispatch, r0 * 2^j directions per side in the OBJECT frame; misses take the level
+//!    above's merged radiance (mover level j + 1 through seams, or the world parents), read from the previous frame
+//!    (ping-pong buffers); temporal blend (reset when interp/bounce/light or a mover's on-state changes);
+//! 3. irradiance: cosine irradiance about the local normal + L1 SH (local frame) per level-0 probe.
 //! They feed only pixels: the viewer's `irr_at` ends in `mover_irr` (shaders/mover_lookup.wgsl), and the near
 //! trace defers mover pixels to it (`mover_at`). Solver passes see the identity stub (lookup.wgsl).
 
@@ -23,6 +28,8 @@ use crate::scenes::{Bounds, MoverDef, Pose, ProbeConfig, Scene, SceneTime};
 use crate::snapper::place_probes;
 
 pub const MAXM: usize = 8;
+/// mover cascade levels (the top one merges into the world level above it)
+pub const MAXL: usize = 4;
 
 /// Mirrors `MoverU` in shaders/mover_common.wgsl (group 0, binding 11).
 #[repr(C)]
@@ -30,12 +37,13 @@ pub const MAXM: usize = 8;
 pub struct MoverUniform {
     pos: [[f32; 4]; MAXM],
     rot: [[[f32; 4]; 3]; MAXM],
-    grid: [[f32; 4]; MAXM],
-    dims: [[i32; 4]; MAXM],
+    grid: [[f32; 4]; MAXM * MAXL],
+    dims: [[i32; 4]; MAXM * MAXL],
     info: [[i32; 4]; MAXM],
     a: [u32; 4],
     b: [f32; 4],
     c: [u32; 4],
+    lv: [[u32; 4]; MAXL],
 }
 
 /// CPU result of placement (built with the probes, consumed by `MoverGpu::new`).
@@ -44,10 +52,13 @@ pub struct MoverInit {
     pub mats: Vec<f32>,
     /// pose functions of the movers with probes, in mover order
     pub poses: Vec<fn(&SceneTime) -> Pose>,
-    pub grids: Vec<([f32; 4], [i32; 4], i32, usize)>,
+    /// per mover, per level: (grid min, spacing), (dims, cell offset)
+    pub grids: Vec<Vec<([f32; 4], [i32; 4])>>,
     pub cells: Vec<i32>,
-    /// 2 per probe: local pos (w = mover), local normal
+    /// 2 per probe, level-major (all movers' level 0 first): local pos (w = mover), local normal (w = level)
     pub loc: Vec<[f32; 4]>,
+    /// per level: (first probe, probe count)
+    pub levels: Vec<(u32, u32)>,
     pub place_ms: f64,
 }
 
@@ -55,13 +66,18 @@ impl MoverInit {
     pub fn probes(&self) -> u32 {
         (self.loc.len() / 2) as u32
     }
+    /// level-0 probes (the ones pixels read)
+    pub fn probes0(&self) -> u32 {
+        self.levels.first().map_or(0, |l| l.1)
+    }
 }
 
 /// Place each probe-carrying mover's cascade-0 probes in its local frame.
 /// `extra` = mesh movers' (mover index, local sdf, local bounds) from the SDF provider.
-pub fn place(scene: &Scene, extra: &[crate::sdf::MoverSdf]) -> MoverInit {
+/// `nl` = world cascade levels: movers get levels 0..min(nl - 1, MAXL), the top one merging into the world level above.
+pub fn place(scene: &Scene, extra: &[crate::sdf::MoverSdf], nl: usize) -> MoverInit {
     let t0 = bevy::platform::time::Instant::now();
-    let mut out = MoverInit { names: vec![], mats: vec![], poses: vec![], grids: vec![], cells: vec![], loc: vec![], place_ms: 0.0 };
+    let mut out = MoverInit { names: vec![], mats: vec![], poses: vec![], grids: vec![], cells: vec![], loc: vec![], levels: vec![], place_ms: 0.0 };
     type Sdf = std::sync::Arc<dyn Fn(Vec3) -> f32 + Send + Sync>;
     let list: Vec<(&MoverDef, Sdf, Bounds)> = scene
         .movers
@@ -74,28 +90,40 @@ pub fn place(scene: &Scene, extra: &[crate::sdf::MoverSdf]) -> MoverInit {
         })
         .take(MAXM)
         .collect();
-    for (i, (m, f, b)) in list.iter().enumerate() {
-        let s = m.s0.unwrap_or(scene.probes.s0);
-        let b = *b;
-        let min = ((b.min - s) / s + 1e-6).floor() * s;
-        let max = ((b.min + b.size + s) / s - 1e-6).ceil() * s;
-        let gb = Bounds { min, size: max - min };
-        let cfg = ProbeConfig { s0: s, levels: 1, offset: m.offset.unwrap_or(0.02), ..Default::default() };
-        let lv = place_probes(&**f, &gb, &cfg).remove(0);
-        let base = (out.loc.len() / 2) as i32;
-        let cell_off = out.cells.len() as i32;
-        out.cells.extend(lv.index.iter().map(|&k| if k < 0 { -1 } else { k + base }));
-        for (p, n) in lv.pos.iter().zip(&lv.nrm) {
-            out.loc.push([p.x, p.y, p.z, i as f32]);
-            out.loc.push([n.x, n.y, n.z, 0.0]);
+    let nlv = nl.saturating_sub(1).clamp(1, MAXL);
+    out.grids = vec![vec![]; list.len()];
+    for j in 0..nlv {
+        let first = (out.loc.len() / 2) as u32;
+        for (i, (m, f, b)) in list.iter().enumerate() {
+            let s = m.s0.unwrap_or(scene.probes.s0);
+            let sj = s * (1 << j) as f32;
+            // grid padded by one level-0 cell, aligned to the level's spacing
+            let min = ((b.min - s) / sj + 1e-6).floor() * sj;
+            let max = ((b.min + b.size + s) / sj - 1e-6).ceil() * sj;
+            let gb = Bounds { min, size: max - min };
+            let cfg = ProbeConfig { s0: sj, levels: 1, offset: m.offset.unwrap_or(0.02), ..Default::default() };
+            let lv = place_probes(&**f, &gb, &cfg).remove(0);
+            let base = (out.loc.len() / 2) as i32;
+            let cell_off = out.cells.len() as i32;
+            out.cells.extend(lv.index.iter().map(|&k| if k < 0 { -1 } else { k + base }));
+            for (p, n) in lv.pos.iter().zip(&lv.nrm) {
+                out.loc.push([p.x, p.y, p.z, i as f32]);
+                out.loc.push([n.x, n.y, n.z, j as f32]);
+            }
+            let d = lv.dims.map(|v| v as i32);
+            out.grids[i].push(([min.x, min.y, min.z, sj], [d[0], d[1], d[2], cell_off]));
+            if j == 0 {
+                out.names.push(m.name);
+                out.mats.push(m.mat);
+                out.poses.push(m.pose);
+            }
         }
-        let d = lv.dims.map(|v| v as i32);
-        out.grids.push(([min.x, min.y, min.z, s], [d[0], d[1], d[2], cell_off], base, lv.pos.len()));
-        out.names.push(m.name);
-        out.mats.push(m.mat);
-        out.poses.push(m.pose);
+        out.levels.push((first, (out.loc.len() / 2) as u32 - first));
     }
     out.place_ms = t0.elapsed().as_secs_f64() * 1e3;
+    if !out.names.is_empty() {
+        println!("mover probes per level: {:?} ({:.1} ms)", out.levels.iter().map(|l| l.1).collect::<Vec<_>>(), out.place_ms);
+    }
     out
 }
 
@@ -107,9 +135,15 @@ pub struct MoverGpu {
     pub data: wgpu::Buffer,
     /// 8 vec4 per probe (slot 0 = world pos, w = mover): also the overlay's position source
     pub link: wgpu::Buffer,
-    rad: wgpu::Buffer,
+    /// radiance, ping-pong: the cascade writes rad[cur] and reads the level above (and history) from the other
+    rad: [wgpu::Buffer; 2],
+    cur: usize,
+    /// radiance texels, all levels
+    texels: u32,
+    /// level-0 probes (pixels, overlay, irradiance)
     pub m: u32,
-    r0: u32,
+    /// probes of all levels
+    m_all: u32,
     uni: MoverUniform,
     poses: Vec<fn(&SceneTime) -> Pose>,
     last_key: Option<Vec<i32>>,
@@ -122,36 +156,48 @@ struct Passes {
     casc_pipe: wgpu::ComputePipeline,
     irr_pipe: wgpu::ComputePipeline,
     link_bg: wgpu::BindGroup,
-    casc_bg: wgpu::BindGroup,
-    irr_bg: wgpu::BindGroup,
+    /// [cur]: writes rad[cur]
+    casc_bg: [wgpu::BindGroup; 2],
+    irr_bg: [wgpu::BindGroup; 2],
 }
 
 impl MoverGpu {
     pub fn new(device: &wgpu::Device, init: Option<&MoverInit>, r0: u32) -> Self {
-        let empty = MoverInit { names: vec![], mats: vec![], poses: vec![], grids: vec![], cells: vec![-1], loc: vec![], place_ms: 0.0 };
+        let empty = MoverInit { names: vec![], mats: vec![], poses: vec![], grids: vec![], cells: vec![-1], loc: vec![], levels: vec![], place_ms: 0.0 };
         let mi = init.unwrap_or(&empty);
-        let m = mi.probes();
+        let (m, m_all) = (mi.probes0(), mi.probes());
         let mut uni = MoverUniform::zeroed();
-        for (i, g) in mi.grids.iter().enumerate() {
-            uni.grid[i] = g.0;
-            uni.dims[i] = g.1;
-            uni.info[i] = [g.2, 1, 0, 0];
+        for (i, gl) in mi.grids.iter().enumerate() {
+            for (j, g) in gl.iter().enumerate() {
+                uni.grid[i * MAXL + j] = g.0;
+                uni.dims[i * MAXL + j] = g.1;
+            }
+            uni.info[i] = [0, 1, 0, 0];
             uni.pos[i][3] = mi.mats[i];
         }
+        // level j: r = r0 * 2^j directions per side (the world cascade's), radiance texels from rad_base
+        let mut rad_n = 0u64;
+        for (j, &(first, count)) in mi.levels.iter().enumerate() {
+            let r = r0 << j;
+            uni.lv[j] = [first, count, rad_n as u32, r];
+            rad_n += count as u64 * (r * r) as u64;
+        }
         uni.a = [mi.grids.len() as u32, 0, 0, m];
-        uni.c = [1, r0, 0, 0];
-        let n = m.max(1) as u64;
+        uni.c = [1, r0, mi.levels.len() as u32, m_all];
+        let n = m_all.max(1) as u64;
         let cells: &[i32] = if mi.cells.is_empty() { &[-1] } else { &mi.cells };
         let loc = if mi.loc.is_empty() { vec![[0.0f32; 4]; 2] } else { mi.loc.clone() };
         Self {
             u: uniform_init(device, "mover u", &uni),
             cells: storage_init(device, "mover cells", cells),
             loc: storage_init(device, "mover loc", &loc),
-            data: storage_zeroed(device, "mover data", n * 5 * 16),
+            data: storage_zeroed(device, "mover data", m.max(1) as u64 * 5 * 16),
             link: storage_zeroed(device, "mover link", n * 8 * 16),
-            rad: storage_zeroed(device, "mover rad", n * (r0 * r0) as u64 * 16),
+            rad: [0, 1].map(|_| storage_zeroed(device, "mover rad", rad_n.max(1) * 16)),
+            cur: 0,
+            texels: rad_n as u32,
             m,
-            r0,
+            m_all,
             uni,
             poses: mi.poses.clone(),
             last_key: None,
@@ -166,16 +212,19 @@ impl MoverGpu {
             return;
         }
         let l1 = layout(device, "mover link g1", &[storage_entry(0, false)]);
-        let l2 = layout(device, "mover casc g1", &[storage_entry(0, true), storage_entry(1, false)]);
+        let l2 = layout(device, "mover irr g1", &[storage_entry(0, true), storage_entry(1, false)]);
+        let l3 = layout(device, "mover casc g1", &[storage_entry(0, true), storage_entry(1, true), storage_entry(2, false)]);
         let hit = include_str!("shaders/hit.wgsl");
         let mk = |label: &str, src: &str, l: &wgpu::BindGroupLayout| compute_pipeline(device, label, &format!("{prelude}\n{hit}\n{src}"), &[g0_layout, l]);
         self.passes = Some(Passes {
             link_pipe: mk("mover link", include_str!("shaders/mover_link.wgsl"), &l1),
-            casc_pipe: mk("mover cascade", include_str!("shaders/mover_casc.wgsl"), &l2),
+            casc_pipe: mk("mover cascade", include_str!("shaders/mover_casc.wgsl"), &l3),
             irr_pipe: mk("mover irradiance", include_str!("shaders/mover_irr.wgsl"), &l2),
             link_bg: bind_group(device, "mover link", &l1, &[self.link.as_entire_binding()]),
-            casc_bg: bind_group(device, "mover casc", &l2, &[self.link.as_entire_binding(), self.rad.as_entire_binding()]),
-            irr_bg: bind_group(device, "mover irr", &l2, &[self.rad.as_entire_binding(), self.data.as_entire_binding()]),
+            casc_bg: [0, 1].map(|c| {
+                bind_group(device, "mover casc", &l3, &[self.link.as_entire_binding(), self.rad[1 - c].as_entire_binding(), self.rad[c].as_entire_binding()])
+            }),
+            irr_bg: [0, 1].map(|c| bind_group(device, "mover irr", &l2, &[self.rad[c].as_entire_binding(), self.data.as_entire_binding()])),
         });
     }
 
@@ -199,6 +248,7 @@ impl MoverGpu {
             key.push(p.on as i32);
         }
         let fresh = self.last_key.as_ref() != Some(&key);
+        self.cur ^= 1;
         self.last_key = Some(key);
         self.uni.a[1] = 1;
         self.uni.a[2] = (contact > 0.0) as u32;
@@ -214,15 +264,15 @@ impl MoverGpu {
         pass.set_pipeline(&p.link_pipe);
         pass.set_bind_group(0, g0, &[]);
         pass.set_bind_group(1, &p.link_bg, &[]);
-        dispatch_1d(&mut pass, self.m);
+        dispatch_1d(&mut pass, self.m_all);
         pass.set_pipeline(&p.casc_pipe);
-        pass.set_bind_group(1, &p.casc_bg, &[]);
-        dispatch_1d(&mut pass, self.m * self.r0 * self.r0);
+        pass.set_bind_group(1, &p.casc_bg[self.cur], &[]);
+        dispatch_1d(&mut pass, self.texels);
         drop(pass);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("movers irr"), timestamp_writes: None });
         pass.set_pipeline(&p.irr_pipe);
         pass.set_bind_group(0, g0_mv, &[]);
-        pass.set_bind_group(1, &p.irr_bg, &[]);
+        pass.set_bind_group(1, &p.irr_bg[self.cur], &[]);
         dispatch_1d(&mut pass, self.m);
     }
 }

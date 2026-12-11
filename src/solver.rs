@@ -122,7 +122,7 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, levels: &[Level], links: Vec<
         baked: sdf.baked,
         mesh_mats: sdf.mesh_mats,
         raster: sdf.raster,
-        movers: Some(crate::movers::place(scene, &sdf.mover_sdfs)).filter(|m| m.probes() > 0),
+        movers: Some(crate::movers::place(scene, &sdf.mover_sdfs, levels.len())).filter(|m| m.probes() > 0),
         fields: std::sync::Mutex::new(sdf.fields),
         voxel: sdf.voxel,
         ref_opts: Default::default(),
