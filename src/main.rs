@@ -34,6 +34,8 @@ use bevy::window::PresentMode;
 
 struct Args {
     scene: String,
+    /// uniform scale of the whole scene (scale-invariance test; analytic scenes)
+    world_scale: Option<f32>,
     s0: Option<f32>,
     target: Option<[f32; 3]>,
     levels: Option<usize>,
@@ -94,6 +96,7 @@ fn parse_args() -> Args {
     let mut a = Args {
         scene: scenes::DEFAULT_SCENE.into(),
         s0: None,
+        world_scale: None,
         target: None,
         levels: None,
         scale: 1.0,
@@ -114,6 +117,7 @@ fn parse_args() -> Args {
             "--scene" => a.scene = it.next().expect("--scene needs a value"),
             "--scale" => a.scale = num(&mut it, "--scale"),
             "--s0" => a.s0 = Some(num(&mut it, "--s0")),
+            "--world-scale" => a.world_scale = Some(num(&mut it, "--world-scale")),
             "--target" => {
                 let v: Vec<f32> = it.next().unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect();
                 assert!(v.len() == 3, "--target needs x,y,z");
@@ -354,6 +358,9 @@ fn run(args: Args) {
         let keys: Vec<_> = scenes::registry().iter().map(|s| s.key).collect();
         panic!("unknown scene '{}', available: {}", args.scene, keys.join(", "))
     });
+    if let Some(k) = args.world_scale {
+        scene = scenes::scaled::scaled(scene, k);
+    }
     if let Some(t) = args.target {
         scene.camera.target = bevy::math::Vec3::from_array(t);
         scene.camera.eye = None;

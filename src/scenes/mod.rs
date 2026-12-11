@@ -6,6 +6,7 @@
 //!   (see `shaders/common.wgsl` for the `Material` struct and `frame` uniform they may read),
 //! - `bind`, which fills the per-frame scene uniforms (`frame.params[..]`, lights) from the frame state.
 
+pub mod scaled;
 pub mod bistro_exterior;
 pub mod bistro_interior;
 pub mod city;

@@ -25,11 +25,12 @@ pub struct PerfData {
     /// GPU frames timed during a benchmark warm-up
     pub warm_samples: u32,
     /// reference views: complete passes, paths per frame, internal resolution, error stats
-    /// (relL1, MRE, MAE, RMSE, samples at measurement)
+    /// (relL1, MRE, MAE, RMSE, samples at measurement, gradL1: relative L1 of the luminance gradient,
+    /// ratio: mean rc / mean reference luminance)
     pub ref_samples: u32,
     pub ref_paths: u32,
     pub ref_res: [u32; 2],
-    pub ref_err: Option<[f64; 5]>,
+    pub ref_err: Option<[f64; 7]>,
     /// benchmark: when Some, every resolved frame's per-pass GPU ms is appended (label, ms)
     pub log: Option<Vec<Vec<(String, f64)>>>,
 }

@@ -48,7 +48,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 fn err_main(@builtin(global_invocation_id) gid: vec3u) {
   let nb = (cu.res + 7u) / 8u;
   if (gid.x >= nb.x || gid.y >= nb.y) { return; }
-  var s = vec4f(0.);
+  // second vec4: block sums of rc and reference luminance and the pixel count (gradient error between block means,
+  // reference.rs: at the block scale the reference's sample noise mostly averages out)
+  var s = vec4f(0.); var g = vec4f(0.);
   for (var y = 0u; y < 8u; y++) {
     for (var x = 0u; x < 8u; x++) {
       let p = gid.xy * 8u + vec2u(x, y);
@@ -56,7 +58,9 @@ fn err_main(@builtin(global_invocation_id) gid: vec3u) {
       let a = lum(hdr[p.y * cu.res.x + p.x].rgb); let r = lum(ref_lin(p)); let d = abs(a - r);
       if (!fin(d) || !fin(r)) { continue; }   // a non-finite pixel would poison the whole sum
       s += vec4f(d, r, d / (r + .01), d * d);
+      g += vec4f(a, r, 1., 0.);
     }
   }
-  err[gid.y * nb.x + gid.x] = s;
+  let o = 2u * (gid.y * nb.x + gid.x);
+  err[o] = s; err[o + 1u] = g;
 }

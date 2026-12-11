@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Quality gate over the scene set: error of the RC image against a converged path-traced reference, and GPU cost.
+
+  tools/qgate.py [--spp N] [--scenes a,b] [--json out.json] [-- <RC args, e.g. --interp fix8>]
+
+Per view: relL1 (relative L1 of luminance), ratio (mean RC / mean reference luminance: > 1 is energy gain), gradL1 (relative L1 of the differences between neighbouring 8x8 block
+means: blockiness, probe grids, shadow edges) and gpu_total_ms. References are traced once at --spp samples and
+cached in ~/.cache/surface-rc/ref, keyed by the view, the sample count and the reference/scene sources, so later runs
+compare against the same converged image (REF_DUMP / REF_LOAD in reference.rs).
+"""
+import hashlib, json, os, re, subprocess, sys, tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EXE = os.path.join(ROOT, "target", "release", "surface-rc")
+CACHE = os.path.expanduser("~/.cache/surface-rc/ref")
+
+# name -> view args (scene, camera preset, animation time); every view is rendered with time frozen
+VIEWS = {
+    "cornell": ["--scene", "cornell"],
+    "test-room": ["--scene", "test-room"],
+    "window-room": ["--scene", "window-room"],
+    "house": ["--scene", "house"],
+    "furnace": ["--scene", "furnace"],
+    "cove": ["--scene", "gi-showcase", "--room", "cove"],
+    "reflector": ["--scene", "gi-showcase", "--room", "reflector"],
+    "leak-open": ["--scene", "gi-showcase", "--room", "leak"],
+    "leak-closed": ["--scene", "gi-showcase", "--room", "leak", "--freeze-time", "6500"],
+}
+# sources that determine the reference image
+REF_SOURCES = ["src/reference.rs", "src/ref_bvh.rs", "src/shaders/reference.wgsl", "src/scenes"]
+
+
+def sources_hash():
+    h = hashlib.sha1()
+    for p in REF_SOURCES:
+        p = os.path.join(ROOT, p)
+        files = [os.path.join(d, f) for d, _, fs in os.walk(p) for f in sorted(fs)] if os.path.isdir(p) else [p]
+        for f in sorted(files):
+            with open(f, "rb") as fh:
+                h.update(fh.read())
+    return h.hexdigest()[:12]
+
+
+def run(args, env=None):
+    r = subprocess.run([EXE] + args, capture_output=True, text=True, env={**os.environ, **(env or {})})
+    out = r.stdout + r.stderr
+    if r.returncode != 0:
+        sys.exit(f"surface-rc failed ({r.returncode}): {' '.join(args)}\n{out[-2000:]}")
+    return out
+
+
+def view_args(v):
+    a = VIEWS[v]
+    return a + ([] if "--freeze-time" in a else ["--freeze-time", "1000"])
+
+
+def reference(v, spp, src):
+    os.makedirs(CACHE, exist_ok=True)
+    key = hashlib.sha1(json.dumps([view_args(v), spp, src]).encode()).hexdigest()[:16]
+    path = os.path.join(CACHE, f"{v}_{spp}_{key}.f32")
+    if not os.path.exists(path):
+        print(f"  tracing the {v} reference ({spp} spp, cached)", file=sys.stderr)
+        shot = os.path.join(tempfile.gettempdir(), f"qgate_ref_{os.getpid()}.png")
+        run(view_args(v) + ["--hud", "0", "--view", "reference", "--ref-samples", str(spp), "--ref-budget", "40",
+                            "--frames", "200", "--shot", shot], {"REF_DUMP": path + ".tmp"})
+        os.replace(path + ".tmp", path)
+    return path
+
+
+def measure(v, ref, rc_args):
+    shot = os.path.join(tempfile.gettempdir(), f"qgate_{os.getpid()}.png")
+    out = run(view_args(v) + ["--hud", "0", "--view", "diff", "--frames", "400", "--shot", shot] + rc_args, {"REF_LOAD": ref})
+    m = re.search(r"relL1 ([\d.]+) MRE ([\d.]+) MAE ([\d.]+) RMSE ([\d.]+) gradL1 ([\d.]+) ratio ([\d.]+)", out)
+    g = re.search(r"gpu_total_ms ([\d.]+)", out)
+    if not m:
+        sys.exit(f"no error line for {v}:\n{out[-2000:]}")
+    return {"relL1": float(m[1]), "gradL1": float(m[5]), "ratio": float(m[6]), "gpu_ms": float(g[1]) if g else None}
+
+
+def main():
+    argv = sys.argv[1:]
+    rc_args = argv[argv.index("--") + 1:] if "--" in argv else []
+    argv = argv[:argv.index("--")] if "--" in argv else argv
+    opt = lambda k, d: argv[argv.index(k) + 1] if k in argv else d
+    spp = int(opt("--spp", "1024"))
+    views = opt("--scenes", ",".join(VIEWS)).split(",")
+    src = sources_hash()
+    res = {}
+    print(f"{'view':12s} {'relL1':>7s} {'gradL1':>7s} {'ratio':>6s} {'gpu ms':>7s}   {' '.join(rc_args)}")
+    for v in views:
+        r = measure(v, reference(v, spp, src), rc_args)
+        res[v] = r
+        print(f"{v:12s} {r['relL1']:7.4f} {r['gradL1']:7.4f} {r['ratio']:6.3f} {r['gpu_ms'] or float('nan'):7.2f}", flush=True)
+    n = len(res)
+    print(f"{'mean':12s} {sum(r['relL1'] for r in res.values()) / n:7.4f} {sum(r['gradL1'] for r in res.values()) / n:7.4f}")
+    if "--json" in argv:
+        with open(opt("--json", ""), "w") as f:
+            json.dump({"args": rc_args, "spp": spp, "views": res}, f, indent=1)
+
+
+main()

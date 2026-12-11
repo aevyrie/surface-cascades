@@ -10,6 +10,9 @@ cargo run --release -- --help
 
 ## How it works
 
+`docs/ALGORITHM.md` is the specification: what each part computes and the error it introduces. Changes name
+the error they reduce and are measured with `tools/qgate.py` against the path-traced reference.
+
 - **Probes live on surfaces.** Instead of a volume grid, cascade-0 probes are snapped onto the scene's surfaces
   (`snapper.rs`): each sits just off a surface with that surface's normal, so empty space and solid interiors cost
   nothing. Each higher level has coarser spacing; every probe links to up to 8 parents on the level above
@@ -95,14 +98,20 @@ roulette), `--vskip list`, `--scale`, `--novsync`, `--hud 0`. Any runtime settin
 - `--bench secs [--bench-path sweep|orbit|fly]`: camera path with deterministic time; prints per-pass GPU ms
   avg/p50/p95/max, the slowest frames and dropped frames, appends to `bench/history.jsonl`. `--bench all` runs every
   scene. Bench mode waits on the GPU each frame so each is timed; `BENCH_PIPELINED=1` doesn't.
-- `--ghost cam|light:<prefix>`: step response for temporal ghosting. Converges, then turns the camera 20° (or jumps
-  the animation 1.5 s) and dumps raw frames; `python3 web/ghost.py <prefix>` reports error vs the converged image
-  per frame.
+- `--ghost <mode>:<prefix>`: step response. Converges, applies one change and dumps raw frames after it. Modes:
+  `cam` / `cam=<deg>` (turn), `light` (animation +1.5 s), `time=<ms>`, `toggle` (lights), `color=<name>`
+  (gi-showcase). `tools/converge.py <prefix>` reports the error above the noise floor and the fraction of the step
+  reached 1–32 frames after it.
 
 ## Measuring quality
-- `./qgate.sh <scene> [spp] [args]`: RC error against the converged reference (time frozen, fixed spp; the
-  reference is deterministic, so numbers compare across variants). relL1 is dominated by reference noise in scenes
-  lit by small lights; use it for A/B, not as an absolute.
+- `tools/qgate.py [--scenes a,b] [--spp n] [--json out] [-- <RC args>]`: per view of the scene set, relL1,
+  gradL1 (relative L1 of the differences between neighbouring 8×8 block means: blockiness, probe grids, shadow
+  edges), ratio (mean RC / mean reference: above 1 is energy gain) and GPU ms. Each view's reference is traced once
+  (1024 spp) and cached in `~/.cache/surface-rc/ref` (`REF_DUMP` / `REF_LOAD`), so variants compare against the same
+  converged image.
+- `tools/invariants.py`: the invariants of `docs/ALGORITHM.md`: no energy gain, quality no worse than
+  `tools/qgate_baseline.json`, scale invariance (`tools/scale_test.py`: the scene at ×0.01 / ×1 / ×100 via
+  `--world-scale`), and no renderer parameters in scenes.
 - **Bias:** `REF_DUMP=ref.f32 RC_DUMP=rc.f32` (with `--view diff`) write the linear reference and RC images
   (rgba32f) when the reference reaches `--ref-samples`; compare means per channel. Screenshots are tone-mapped and
   hide large errors in bright regions.

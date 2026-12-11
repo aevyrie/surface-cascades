@@ -171,6 +171,9 @@ struct Target {
     err_n: u64,
 }
 
+/// REF_DUMP was written (scripted runs that produce a reference wait for it before exiting)
+pub static REF_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub struct Reference {
     trace_pipe: wgpu::ComputePipeline,
     trace_layout: wgpu::BindGroupLayout,
@@ -186,7 +189,7 @@ pub struct Reference {
     samp: wgpu::Sampler,
     refg: RefG,
     movers: Vec<RefMover>,
-    /// REF_DUMP=path (native): write the accumulation (f32 rgba, ref_res) once max_samples is reached
+    /// REF_DUMP=path (native): write the accumulation (f32 rgba, ref_res) once max_samples is reached (REF_LOAD reads it)
     dump: Option<(String, wgpu::Buffer, Arc<AtomicU8>)>,
     /// RC_DUMP=path (native): the RC's linear radiance (f32 rgba, view res) at the same frame as REF_DUMP
     rc_dump: Option<(String, wgpu::Buffer, Arc<AtomicU8>)>,
@@ -434,13 +437,13 @@ impl Reference {
         let err_n = res.x.div_ceil(8) as u64 * res.y.div_ceil(8) as u64;
         let err = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ref error blocks"),
-            size: err_n * 16,
+            size: err_n * 32,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let err_read = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ref error readback"),
-            size: err_n * 16,
+            size: err_n * 32,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -543,6 +546,22 @@ impl Reference {
             self.n = 0;
             self.row = 0;
             self.clear = true;
+            // REF_LOAD=path (native): a converged accumulation saved by REF_DUMP for this view (tools/qgate.py
+            // caches them), used instead of tracing; the run must match the dump's scene, camera and time
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Ok(path) = std::env::var("REF_LOAD") {
+                match std::fs::read(&path) {
+                    Ok(b) if b.len() as u64 == t.ref_res.x as u64 * t.ref_res.y as u64 * 16 => {
+                        queue.write_buffer(&t.acc, 0, &b);
+                        let spp = bytemuck::cast_slice::<u8, [f32; 4]>(&b).iter().map(|v| v[3]).fold(f32::INFINITY, f32::min);
+                        self.n = self.opts.max_samples.max(spp as u32);
+                        self.clear = false;
+                        println!("REF_LOAD {path}: {} spp", spp as u32);
+                    }
+                    Ok(_) => eprintln!("REF_LOAD {path}: size doesn't match the {}x{} reference", t.ref_res.x, t.ref_res.y),
+                    Err(e) => eprintln!("REF_LOAD {path}: {e}"),
+                }
+            }
         }
         // adapt the work to the budget from the measured reference time
         let (w, h) = (t.ref_res.x as f64, t.ref_res.y as f64);
@@ -642,13 +661,13 @@ impl Reference {
                 pass.set_bind_group(0, &t.bg_comp, &[]);
                 pass.dispatch_workgroups(t.res.x.div_ceil(8).div_ceil(8), t.res.y.div_ceil(8).div_ceil(8), 1);
             }
-            enc.copy_buffer_to_buffer(&t.err, 0, &t.err_read, 0, t.err_n * 16);
+            enc.copy_buffer_to_buffer(&t.err, 0, &t.err_read, 0, t.err_n * 32);
             self.err_pending_n = self.n;
             self.err_state.store(COPIED, Ordering::Release);
         }
     }
 
-    /// After submit: map / read the error sums (relL1, mre, mae, rmse).
+    /// After submit: map / read the error sums (relL1, mre, mae, rmse, gradL1).
     pub fn after_submit(&mut self, perf: &SharedPerf) {
         let Some(t) = &self.target else { return };
         let dumps = [(&self.dump, "REF_DUMP", t.ref_res), (&self.rc_dump, "RC_DUMP", t.res)];
@@ -666,7 +685,12 @@ impl Reference {
                     st.store(DONE, Ordering::Release);
                     #[cfg(not(target_arch = "wasm32"))]
                     match std::fs::write(path, &bytes) {
-                        Ok(()) => println!("{name} {path}: {}x{} rgba32f, {} spp", dres.x, dres.y, self.n),
+                        Ok(()) => {
+                            println!("{name} {path}: {}x{} rgba32f, {} spp", dres.x, dres.y, self.n);
+                            if name == "REF_DUMP" {
+                                REF_DUMPED.store(true, Ordering::Release);
+                            }
+                        }
                         Err(e) => eprintln!("{name} {path}: {e}"),
                     }
                     let _ = (path, bytes, name, dres);
@@ -684,18 +708,39 @@ impl Reference {
                 t.err_read.slice(..).map_async(wgpu::MapMode::Read, move |r| st.store(if r.is_ok() { MAPPED } else { FREE }, Ordering::Release));
             }
             MAPPED => {
+                // per 8×8 block: (|d|, ref, relative |d|, d²), (Σ rc, Σ ref, pixels, -)
                 let mut s = [0f64; 4];
+                let mut means = vec![];
                 if let Ok(view) = t.err_read.slice(..).get_mapped_range() {
-                    for b in bytemuck::cast_slice::<u8, [f32; 4]>(&view) {
+                    for b in bytemuck::cast_slice::<u8, [f32; 8]>(&view) {
                         for j in 0..4 {
                             s[j] += b[j] as f64;
+                        }
+                        let k = (b[6] as f64).max(1.0);
+                        means.push((b[4] as f64 / k, b[5] as f64 / k));
+                    }
+                }
+                // gradient error: relative L1 of the differences between neighbouring block means (rc vs reference);
+                // blockiness, probe grids and smeared shadow edges show here when relL1 averages them away
+                let ratio = means.iter().map(|m| m.0).sum::<f64>() / means.iter().map(|m| m.1).sum::<f64>().max(1e-9);
+                let nbx = t.res.x.div_ceil(8) as usize;
+                let (mut ge, mut gr) = (0f64, 0f64);
+                for (i, &(a, r)) in means.iter().enumerate() {
+                    for j in [i + 1, i + nbx] {
+                        if (j == i + 1 && j % nbx == 0) || j >= means.len() {
+                            continue;
+                        }
+                        let (a2, r2) = means[j];
+                        if (a2 - a).is_finite() && (r2 - r).is_finite() {
+                            ge += ((a2 - a) - (r2 - r)).abs();
+                            gr += (r2 - r).abs();
                         }
                     }
                 }
                 t.err_read.unmap();
                 self.err_state.store(FREE, Ordering::Release);
                 let n = (t.res.x * t.res.y) as f64;
-                perf.lock().unwrap().ref_err = self.active.then_some([s[0] / s[1].max(1e-9), s[2] / n, s[0] / n, (s[3] / n).sqrt(), self.err_pending_n as f64]);
+                perf.lock().unwrap().ref_err = self.active.then_some([s[0] / s[1].max(1e-9), s[2] / n, s[0] / n, (s[3] / n).sqrt(), self.err_pending_n as f64, ge / gr.max(1e-9), ratio]);
             }
             _ => {}
         }

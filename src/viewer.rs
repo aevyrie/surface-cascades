@@ -1172,7 +1172,7 @@ fn hud(
         }
         s += "\n";
         if let Some(e) = p.ref_err {
-            s += &format!("error vs reference ({} spp): relL1 {:.4}  MRE {:.4}  MAE {:.4}  RMSE {:.4}\n", e[4], e[0], e[1], e[2], e[3]);
+            s += &format!("error vs reference ({} spp): relL1 {:.4}  MRE {:.4}  MAE {:.4}  RMSE {:.4}  gradL1 {:.4}  ratio {:.3}\n", e[4], e[0], e[1], e[2], e[3], e[5], e[6]);
         }
     }
     if c.fly {
@@ -1232,7 +1232,9 @@ fn auto_shot(
     }
     // offscreen capture: give the readback a few frames
     let done = st == 3 || (st == 5 && *n >= *cap_frame + 3 && (*n >= *cap_frame + 300 || shared.0.lock().unwrap().capture.is_none()));
-    if *n >= cfg.opts.frames + 30 && (done || *n >= cfg.opts.frames + 300) {
+    // REF_DUMP runs also wait for the reference to reach --ref-samples and be written
+    let ref_wait = std::env::var_os("REF_DUMP").is_some() && !crate::reference::REF_DUMPED.load(std::sync::atomic::Ordering::Acquire);
+    if *n >= cfg.opts.frames + 30 && (done || *n >= cfg.opts.frames + 300) && !ref_wait {
         let res = shared.0.lock().unwrap().res;
         let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
         let p = perf.0.lock().unwrap();
@@ -1241,7 +1243,7 @@ fn auto_shot(
             println!("PERF   {label:<12} {ms:>8.3} ms");
         }
         if let Some(e) = p.ref_err {
-            println!("PERF reference {} spp ({}x{}): relL1 {:.4} MRE {:.4} MAE {:.4} RMSE {:.4} (at {} spp)", p.ref_samples, p.ref_res[0], p.ref_res[1], e[0], e[1], e[2], e[3], e[4]);
+            println!("PERF reference {} spp ({}x{}): relL1 {:.4} MRE {:.4} MAE {:.4} RMSE {:.4} gradL1 {:.4} ratio {:.4} (at {} spp)", p.ref_samples, p.ref_res[0], p.ref_res[1], e[0], e[1], e[2], e[3], e[5], e[6], e[4]);
         } else if p.ref_samples > 0 {
             println!("PERF reference {} spp ({}x{})", p.ref_samples, p.ref_res[0], p.ref_res[1]);
         }
@@ -1251,11 +1253,12 @@ fn auto_shot(
 
 /// Ghost test (--ghost cam|light:<prefix>): animation time frozen, GHOST_N0 frames to converge, then one step:
 /// `cam` turns the orbit camera by 20° (`cam=<deg>` by that much), `light` jumps animation time by 1.5 s (the lamp
-/// and car move), `time=<ms>` sets it (e.g. a door opening). Raw frames
+/// and car move), `time=<ms>` sets it (e.g. a door opening), `toggle` switches the lights, `color=<name>` sets the
+/// GI showcase light colour. Raw frames
 /// (<prefix>_<k>.f16, see FrameState::capture_now) are dumped just before the step (k = pre), at k = 1, 2, 4, 8, 16,
 /// 32 frames after it, and 4 times once converged again (conv_0..3, 3 frames apart: their mean is the reference,
 /// their spread the noise floor).
-/// web/ghost.py compares them.
+/// tools/converge.py compares them.
 const GHOST_N0: u32 = 400;
 fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, mut exit: MessageWriter<AppExit>) {
     let Some(spec) = &cfg.opts.ghost else { return };
@@ -1280,7 +1283,9 @@ fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>
             "light" => c.time_frozen = Some(c.time_frozen.unwrap_or(1000.0) + 1500.0),
             m if m.starts_with("cam=") => c.yaw += m[4..].parse::<f32>().expect("cam=<degrees>").to_radians(),
             m if m.starts_with("time=") => c.time_frozen = Some(m[5..].parse().expect("time=<ms>")),
-            m => panic!("--ghost mode must be cam, cam=<deg>, light or time=<ms>, not {m}"),
+            "toggle" => c.light_on = !c.light_on,
+            m if m.starts_with("color=") => { crate::scenes::gi_common::set_color(&m[6..]); }
+            m => panic!("--ghost mode must be cam, cam=<deg>, light, time=<ms>, toggle or color=<name>, not {m}"),
         }
     }
     // exit once the conv captures have been read back (readback can take tens of frames when the GPU is busy)

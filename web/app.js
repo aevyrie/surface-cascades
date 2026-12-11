@@ -139,7 +139,7 @@ function hudHtml(st) {
   if (st.controls.view !== 'rc') {
     const r = st.ref;
     h += `<div>reference: ${r.spp} spp (${r.res[0]}×${r.res[1]}, ${r.paths} paths/frame)</div>`;
-    if (r.err) h += `<div>error (${r.err[4]} spp): relL1 ${r.err[0].toFixed(4)} · MRE ${r.err[1].toFixed(4)} · MAE ${r.err[2].toFixed(4)} · RMSE ${r.err[3].toFixed(4)}</div>`;
+    if (r.err) h += `<div>error (${r.err[4]} spp): relL1 ${r.err[0].toFixed(4)} · MRE ${r.err[1].toFixed(4)} · MAE ${r.err[2].toFixed(4)} · RMSE ${r.err[3].toFixed(4)} · gradL1 ${r.err[5].toFixed(4)} · ratio ${r.err[6].toFixed(3)}</div>`;
   }
   return h;
 }
