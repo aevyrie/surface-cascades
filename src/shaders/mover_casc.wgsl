@@ -2,7 +2,7 @@
 // directions (r = r0 * 2^j per side, in the OBJECT frame, so history stays attached to the object) and interval
 // ([0, end_0] or [start_j, end_j]); its probes sit on the object (spacing s * 2^j, local grid). Misses take the merged
 // radiance of the level above over the texel's footprint: mover level j + 1 (trilinear in the local frame, weighted
-// towards parents facing the same way; the 2x2 parent texels the child texel covers), or for the top mover level
+// by facing the same way; the 2x2 parent texels the child texel covers), or for the top mover level
 // the world probes of level J (link pass; 4 bilinear taps, world directions). Each ray thus covers only the distances
 // its angular resolution resolves: one set of r0 x r0 directions traced out to a coarse world level aliases small
 // bright sources (a ceiling light hit or missed by a single ray) and neighbouring probes jump.
@@ -57,12 +57,16 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     } else {
       let G = mu.grid[m * MAXML + j + 1]; let pl = mv_loc[2 * k].xyz; let nl = mv_loc[2 * k + 1].xyz;
       let g = (pl - G.xyz) / G.w - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+      // parents facing away (the far side of a thin object) only when no parent faces the same way: their rays
+      // start behind the object, and their seams would cross it
+      var tri: array<f32, 8>; var sf = 0.;
       for (var c = 0; c < 8; c++) {
         let o = vec3i(c & 1, (c >> 1) & 1, c >> 2);
         pk[c] = mv_cell(m, j + 1, b + o); if (pk[c] < 0) { continue; }
-        let tw = mix(1. - f, f, vec3f(o));
-        pw[c] = tw.x * tw.y * tw.z * (max(dot(nl, mv_loc[2 * pk[c] + 1].xyz), 0.) + 1e-3);
+        let tw = mix(1. - f, f, vec3f(o)); tri[c] = tw.x * tw.y * tw.z;
+        pw[c] = tri[c] * max(dot(nl, mv_loc[2 * pk[c] + 1].xyz), 0.); sf += pw[c];
       }
+      if (sf <= 0.) { pw = tri; }
     }
     var ds: array<vec3f, 4>;
     if (top) { for (var t = 0; t < 4; t++) { ds[t] = normalize(R * oct_dec((uv + vec2f(f32(t & 1), f32(t >> 1)) * .5 - .25) / rf * 2. - 1.)); } }
