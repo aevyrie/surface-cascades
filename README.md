@@ -107,7 +107,7 @@ Run them one at a time: they share the GPU.
 Overrides: `--interp`, `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 0-8`, `--bounce 0|1`,
 `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--near-res 1|2`, `--primary exact|sdf`,
 `--sdf baked|analytic|hybrid|clipmap` (`--clip-voxel m`, `--clip-levels n`, `--mesh-voxel m`,
-`--sdf-movers clip|direct`), `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
+`--sdf-movers clip|direct`), `--sdf-voxel m` (analytic scenes' baked voxel), `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
 `--lod-vis v` (contribution scheduling, 0 = off), `--bloom 0|1` (on), `--bloom-k k` (0.1),
 `--movers 0|1`, `--mover-contact x`, `--target x,y,z`, `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
 `--view rc|reference|split|diff`, `--diff rel|abs`, `--diff-scale f`, `--split 0..1`, `--freeze-time ms`,
@@ -183,6 +183,12 @@ Animation: `light` (L) off holds the rest pose; `freeze` / `--freeze-time ms` (Z
 `giSpeed` (speed multiplier) and `giColor` (`default|cycle|white|red|blue`) are live settings, also in the panel.
 
 ## Implementation notes
+- **No energy gain.** Bounce light is a feedback loop (hits read the previous frame's irradiance), so every step
+  from radiance to irradiance must be non-expansive: probe integration weights each octahedral texel by its true
+  solid angle (`oct_texel`), and the L1 SH lookup uses the kernel (1 + n·d)/4, which is never negative and
+  integrates to π. A lookup then never exceeds π × the brightest radiance the probe saw, so each bounce scales energy
+  by at most the albedo. `tools/invariants.py --only energy` checks it, including the gi-showcase leak room at several
+  `--sdf-voxel` sizes and the furnace at `--furnace-albedo 0.9` (emission 2 (1 − a), so the exact radiance stays 2).
 - **Metal fast math** folds `x != x` to false: NaN tests must check the exponent bits.
 - **WGSL `select()` evaluates both sides**: never put an expensive fallback in it.
 - Shaders are compiled without naga's runtime checks (about 20% of the view pass on Metal); `WGSL_CHECKED=1`

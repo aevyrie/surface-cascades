@@ -31,8 +31,10 @@ Level i has probes snapped to surfaces on a grid of spacing sᵢ = s₀·2ⁱ (`
 Each probe stores rᵢ² = (4·2ⁱ)² octahedral directions. For each direction it traces the interval
 [tᵢ, tᵢ₊₁), with tᵢ = l₀(2ⁱ − 1) and l₀ = 1.92·s₀. The top level ends at the scene diagonal; beyond it is the sky.
 The merge combines a probe's own interval with radiance from the 8 trilinear parent probes of level i+1
-(`linker.rs`) wherever its ray escapes. Irradiance (cosine-weighted, plus L1 SH) is integrated per probe. Lookups
-at a point weight nearby probes by trilinear weight × normal agreement.
+(`linker.rs`) wherever its ray escapes. Irradiance (cosine-weighted about the probe normal, plus L1 SH) is
+integrated per probe, each octahedral texel weighted by its solid angle. Lookups at a point weight nearby probes by
+trilinear weight × normal agreement; where no probe's normal agrees, the L1 SH is evaluated with the kernel
+(1 + n·d)/4.
 
 - **E2, angular discretisation.** Each texel averages a solid angle of about 4π/rᵢ². Small, bright sources
   alias between texels: blocky reflections, shadow banding.
@@ -86,7 +88,10 @@ energy than it emitted.
 
 - **E9, energy gain.** Leaks, interpolation overshoot and double counting between the near field and probes can
   push the iteration above 1 (runaway brightness). Invariant: no energy gain, with E ≤ the reference's in a
-  closed white furnace.
+  closed white furnace. Every radiance-to-irradiance step is non-expansive (E ≤ π × the largest radiance it reads), so
+  the loop gain is at most the albedo: texel weights are true solid angles (their weighted directions sum to zero, so
+  a uniform field has no band-1 term), and the SH kernel (1 + n·d)/4 is never negative and integrates to π (the
+  clamped-cosine L1 kernel 1/4 + n·d/2 reaches 1.125 π).
 
 ## Invariants (automated)
 

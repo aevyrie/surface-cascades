@@ -13,7 +13,7 @@ fn mv_irr(m: i32, pl: vec3f, nl: vec3f, sh: bool, wr: ptr<function, f32>) -> vec
     if (sh) {
       let w = tri * smoothstep(-s, 0., dot(pp - pl, nl));
       *wr += w; ws += w;
-      acc += w * max(.25 * mv_dat(k, 1).rgb + .5 * (mv_dat(k, 2).rgb * nl.x + mv_dat(k, 3).rgb * nl.y + mv_dat(k, 4).rgb * nl.z), vec3f(0.));
+      acc += w * sh_eval(mv_dat(k, 1).rgb, mv_dat(k, 2).rgb, mv_dat(k, 3).rgb, mv_dat(k, 4).rgb, nl);
     } else {
       let nd = max(dot(nl, pn), 0.);
       var w = tri * nd * nd * smoothstep(-.75 * s, -.25 * s, dot(pp - pl, nl));

@@ -514,6 +514,8 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         // GI showcase scenes (scenes/gi_common.rs): animation speed and light colour, live
         "giSpeed" | "gi-speed" => match f() { Some(x) => crate::scenes::gi_common::set_speed(x as f64), None => return false },
         "giColor" | "gi-color" => return crate::scenes::gi_common::set_color(v),
+        // furnace (scenes/furnace.rs): surface albedo (emission follows, so the exact radiance stays 2)
+        "furnaceAlbedo" | "furnace-albedo" => match f() { Some(x) => crate::scenes::furnace::set_albedo(x), None => return false },
         "nearHist" | "near-hist" => match u() { Some(x) => c.near_hist = x.clamp(1, 31), None => return false },
         "primary" => c.primary_sdf = v == "sdf",
         "lod" => c.lod = b(),

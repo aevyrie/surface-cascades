@@ -24,15 +24,15 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let near = iu.list.w != 0u;
   if (near) { r = 8; base = (g - i32(iu.near.x)) * 64; }
   let n = g_pn[lvl.num.y + g].xyz;
-  // Octahedral texels are not equal-area: weight by texel solid angle ~ 1/|v|³ (v on the L1 octahedron) and
-  // normalise so a uniform field integrates exactly (slot 0: E = π × cosine-weighted mean radiance).
+  // Octahedral texels are not equal-area: weight by texel solid angle (oct_texel) and normalise so a uniform field
+  // integrates exactly (slot 0: E = π × cosine-weighted mean radiance; the weighted directions sum to zero, so it
+  // has no spurious band-1 term either).
   var E0 = vec3f(0.); var E1 = vec3f(0.); var Ex = vec3f(0.); var Ey = vec3f(0.); var Ez = vec3f(0.);
   var W0 = 0.; var W1 = 0.;
   for (var y = 0; y < r; y++) {
     for (var x = 0; x < r; x++) {
       let e = (vec2f(f32(x), f32(y)) + .5) / f32(r) * 2. - 1.;
-      let l1 = length(vec3f(e, 1. - abs(e.x) - abs(e.y)));
-      let d = oct_dec(e); let om = 1. / (l1 * l1 * l1);
+      let tx = oct_texel(e); let d = tx.xyz; let om = tx.w;
       let L = irr_src(base, near, y * r + x) * om;
       let c = max(dot(n, d), 0.);
       E0 += L * c; W0 += c * om;
