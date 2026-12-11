@@ -106,6 +106,7 @@ function buildControls(cat, st) {
   row('Bloom strength', ...sld(0, 0.2, 0.005, 'bloomK', v => v.toFixed(3)));
   const lv = [['-1', 'none']]; for (let i = 0; i < st.levels; i++) lv.push([String(i), `cascade ${i}`]);
   row('Probe overlay', sel(lv, 'probes'));
+  row('', chk('probeAge'), ' Colour probes by update age (white = updated this frame; grey = inactive)');
   row('Debug view', sel(cat.debug, 'debug'));
   row('Primary rays', sel([['exact', st.raster ? 'raster (exact triangles)' : 'exact'], ['sdf', 'sdf (what GI rays see)']], 'primary'));
   const VIEWN = { rc: 'radiance cascades', reference: 'path-traced reference', split: 'split RC | reference', diff: 'error vs reference' };

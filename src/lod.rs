@@ -283,6 +283,12 @@ impl Lod {
     pub fn reset(&mut self) {
         self.last_cam = None;
     }
+
+    /// Level i's active probes (level-local index) and whether each is far (probe-age overlay).
+    pub fn active(&self, i: usize) -> impl Iterator<Item = (u32, bool)> + '_ {
+        let g = &self.grids[i];
+        g.act[..g.n_act].iter().zip(&g.flags[..g.n_act]).map(|(&k, &f)| (k, f & 2 != 0))
+    }
 }
 
 /// Ring of staging buffers that read the contribution stamps back without stalling (a copy is skipped while every

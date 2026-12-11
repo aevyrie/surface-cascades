@@ -20,6 +20,8 @@ pub struct FrameState {
     pub bloom_k: f32,
     /// -1 = no overlay, else cascade level to draw
     pub probes: i32,
+    /// overlay colours probes by frames since their last update (scheduler view) instead of by level
+    pub probe_age: bool,
     /// 0 normal, 1 irradiance only, 2 normals
     pub debug: u32,
     pub refl: bool,

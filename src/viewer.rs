@@ -83,6 +83,8 @@ pub struct ViewPasses {
     view_wg: (u32, u32),
     ov_pipe: wgpu::ComputePipeline,
     ov_uniforms: Vec<wgpu::Buffer>,
+    /// frames since the mover probes last updated (probe-age overlay)
+    mover_age: u32,
     /// mover probe overlay (drawn with cascade 0)
     ov_mover_u: wgpu::Buffer,
     mover_n: u32,
@@ -138,7 +140,7 @@ impl ViewPasses {
         let ov_layout = layout(
             device,
             "overlay group1",
-            &[storage_tex_entry(0, OUT_FORMAT), storage_entry(1, true), storage_entry(2, true), uniform_entry(3)],
+            &[storage_tex_entry(0, OUT_FORMAT), storage_entry(1, true), storage_entry(2, true), uniform_entry(3), storage_entry(4, true)],
         );
         // the viewer reads the mover probes (solver passes keep the identity stub)
         const STUB: &str = crate::movers::MOVER_STUB;
@@ -163,7 +165,8 @@ impl ViewPasses {
         let ov_uniforms = solver
             .cascades
             .iter()
-            .map(|c| uniform_init(device, "overlay params", &OvUniform { n: c.info.n, mover: 0, _p: [0; 2], col: [0.0; 4] }))
+            .zip(&solver.bases)
+            .map(|(c, &b)| uniform_init(device, "overlay params", &OvUniform { n: c.info.n, mover: 0, _p: [b, 0], col: [0.0; 4] }))
             .collect();
         let view_u = uniform_init(device, "view params", &ViewU::zeroed());
         let ov_mover_u = uniform_init(device, "overlay movers", &OvUniform::zeroed());
@@ -173,7 +176,7 @@ impl ViewPasses {
             let sub = std::env::var("VIEW_AB").ok().map(|s| { let (a, b) = s.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) });
             let wb = wg("VIEW_WG_B");
             (sub.is_some() || wb.is_some()).then(|| { let (a, b) = sub.unwrap_or_default(); (a, b, wb.or(wg("VIEW_WG")).unwrap_or((8, 8))) })
-        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1, bloom: crate::bloom::Bloom::new(device) }
+        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1, bloom: crate::bloom::Bloom::new(device) }
     }
 
     /// Per-frame view uniform (near trace + reprojection camera + primary mode); call after `set_target`.
@@ -230,8 +233,14 @@ impl ViewPasses {
         };
         queue.write_buffer(&self.view_u, 0, bytemuck::bytes_of(&u));
         let c = MOVER_PROBE_COLOR;
-        let ou = OvUniform { n: self.mover_n, mover: 1, _p: [0; 2], col: [c[0], c[1], c[2], f.overlay_size + 1.0] };
+        // probe-age overlay: mover probes update every frame while movers are on and the cascades aren't frozen
+        self.mover_age = if f.freeze || !f.movers { (self.mover_age + 1).min(1023) } else { 0 };
+        let heat = f.probe_age as u32;
+        let ou = OvUniform { n: self.mover_n, mover: 1, _p: [self.mover_age | 1 << 10, heat], col: [c[0], c[1], c[2], f.overlay_size + 1.0] };
         queue.write_buffer(&self.ov_mover_u, 0, bytemuck::bytes_of(&ou));
+        for u in &self.ov_uniforms {
+            queue.write_buffer(u, 12, bytemuck::bytes_of(&heat)); // OvUniform._p[1]
+        }
         if let Some(r) = &mut self.raster {
             r.cull(f.eye, f.rt, f.up, f.fw, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32);
             let ru = RasterU {
@@ -292,7 +301,7 @@ impl ViewPasses {
                     device,
                     "overlay",
                     &self.ov_layout,
-                    &[wgpu::BindingResource::TextureView(view), hdr.as_entire_binding(), c.pos.as_entire_binding(), u.as_entire_binding()],
+                    &[wgpu::BindingResource::TextureView(view), hdr.as_entire_binding(), c.pos.as_entire_binding(), u.as_entire_binding(), solver.age.as_entire_binding()],
                 )
             })
             .collect();
@@ -305,6 +314,7 @@ impl ViewPasses {
                 hdr.as_entire_binding(),
                 solver.movers.link.as_entire_binding(),
                 self.ov_mover_u.as_entire_binding(),
+                solver.age.as_entire_binding(),
             ],
         );
         self.reference.set_target(device, view, &hdr, res);
@@ -385,6 +395,8 @@ pub struct Controls {
     pub bloom: bool,
     pub bloom_k: f32,
     pub probes: i32,
+    /// probe overlay coloured by update age (Shift+P, `probeAge`)
+    pub probe_age: bool,
     pub debug: u32,
     pub refl: bool,
     /// near-field mode (0 probes, 1 pixel trace, 2 SDF AO) and rays per pixel
@@ -458,7 +470,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodR": c.lod_r, "lodRR": c.lod_rr, "lodVis": c.lod_vis,
             "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "moverContact": c.mover_contact, "freezeCascades": c.freeze, "freeze": c.time_frozen.is_some(),
-            "probes": c.probes, "debug": DEBUG_KEYS[(c.debug as usize).min(DEBUG_KEYS.len() - 1)],
+            "probes": c.probes, "probeAge": c.probe_age, "debug": DEBUG_KEYS[(c.debug as usize).min(DEBUG_KEYS.len() - 1)],
             "view": crate::reference::VIEWS[c.view as usize], "diff": if c.diff_abs { "abs" } else { "rel" },
             "diffScale": c.diff_scale, "split": c.split, "cam": if c.fly { "fly" } else { "orbit" }, "hud": c.hud,
             "room": crate::scenes::camera_presets(&cfg.scene_key).get(ROOM.load(std::sync::atomic::Ordering::Relaxed)).map_or("", |r| r.0),
@@ -511,6 +523,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
             }
         }
         "probes" => match v.parse::<i32>() { Ok(x) => c.probes = x.clamp(-1, cfg.levels as i32 - 1), Err(_) => return false },
+        "probeAge" | "probe-age" => c.probe_age = matches!(v, "1" | "on" | "true"),
         "debug" => match DEBUG_KEYS.iter().position(|k| *k == v).or_else(|| v.parse::<usize>().ok().filter(|&i| i < DEBUG_VIEWS.len())) {
             Some(i) => c.debug = i as u32,
             None => return false,
@@ -765,6 +778,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         bloom: o.bloom.unwrap_or(true),
         bloom_k: o.bloom_k.unwrap_or(0.1),
         probes: o.probes.unwrap_or(-1),
+        probe_age: false,
         debug: o.debug.unwrap_or(0),
         refl: !o.no_refl,
         near: o.near.unwrap_or(1),
@@ -898,7 +912,14 @@ fn keys(
         apply_room(&mut c, &cfg, (ROOM.load(std::sync::atomic::Ordering::Relaxed) + 1) % n);
     }
     if kb.just_pressed(KeyCode::KeyP) {
-        c.probes = if c.probes + 1 >= cfg.levels as i32 { -1 } else { c.probes + 1 };
+        if kb.pressed(KeyCode::ShiftLeft) || kb.pressed(KeyCode::ShiftRight) {
+            c.probe_age = !c.probe_age;
+            if c.probe_age && c.probes < 0 {
+                c.probes = 0;
+            }
+        } else {
+            c.probes = if c.probes + 1 >= cfg.levels as i32 { -1 } else { c.probes + 1 };
+        }
     }
     let digits = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6];
     for (i, k) in digits.iter().enumerate() {
@@ -1045,6 +1066,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.bloom = c.bloom;
     f.bloom_k = c.bloom_k;
     f.probes = c.probes;
+    f.probe_age = c.probe_age;
     f.debug = c.debug;
     f.refl = c.refl;
     f.near = c.near;

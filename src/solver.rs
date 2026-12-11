@@ -187,6 +187,8 @@ pub struct LodParams {
     pub hit_c0: bool,
     /// probes reaching no visible pixel update this many times slower (0 = every active probe at full rate)
     pub vis: u32,
+    /// record which probes update (probe-age overlay)
+    pub track_age: bool,
 }
 
 pub struct CascadeGpu {
@@ -229,9 +231,14 @@ pub struct Solver {
     /// per-probe contribution stamps (group 0 binding 18) and their readback
     need: wgpu::Buffer,
     need_rb: crate::lod::NeedReadback,
+    /// probe-age overlay (debug): per probe the frame of its last update, and the state uploaded for the overlay
+    /// (bits 0-9 frames since the update, 10 active, 11 far)
+    pub age: wgpu::Buffer,
+    age_last: Vec<u32>,
+    age_frame: u32,
     lod: crate::lod::Lod,
     /// global index of each level's first probe
-    bases: Vec<u32>,
+    pub bases: Vec<u32>,
     plan: Plan,
     /// (interp, bounce, light_on) of the last full update with LOD wanted; None = LOD was off
     full_key: Option<(u32, bool, bool)>,
@@ -537,6 +544,9 @@ impl Solver {
             work,
             need,
             need_rb,
+            age: storage_zeroed(device, "probe age", (n_total as u64 * 4).max(16)),
+            age_last: vec![0; n_total as usize],
+            age_frame: 1,
             lod,
             bases,
             plan: Plan::Full { near_all: 0 },
@@ -581,6 +591,9 @@ impl Solver {
             }
             self.lod_u = [[0.0; 4]; 2];
             self.lod_stats = full(self);
+            if lp.track_age {
+                self.age_last.fill(self.age_frame);
+            }
             return;
         }
         let r = lp.r.max(0.25);
@@ -613,7 +626,35 @@ impl Solver {
         if std::env::var_os("LOD_DEBUG").is_some() {
             eprintln!("LOD cam {:?} R {r} stats {:?} need {:?} irr {:?} near {:?}", cam, self.lod_stats, self.lod.grids.iter().map(|g| (g.n_direct, g.n_need)).collect::<Vec<_>>(), w.irr, w.near);
         }
+        if lp.track_age {
+            for (i, &(o, n)) in w.seg.iter().enumerate() {
+                for &e in &w.list[o as usize..(o + n) as usize] {
+                    self.age_last[(self.bases[i] + (e >> 2)) as usize] = self.age_frame;
+                }
+            }
+        }
         self.plan = Plan::Lod { seg: w.seg, irr: w.irr, near: w.near };
+    }
+
+    /// Probe-age overlay: upload each probe's frames since its last update and its LOD state (call once per frame
+    /// after `prepare`, also while the cascades are frozen).
+    pub fn upload_age(&mut self, queue: &wgpu::Queue) {
+        const ACTIVE: u32 = 1 << 10;
+        const FAR: u32 = 1 << 11;
+        let now = self.age_frame;
+        let mut st: Vec<u32> = self.age_last.iter().map(|&l| (now - l).min(1023)).collect();
+        match self.plan {
+            Plan::Full { .. } => st.iter_mut().for_each(|s| *s |= ACTIVE),
+            Plan::Lod { .. } => {
+                for (i, &b) in self.bases.iter().enumerate() {
+                    for (k, far) in self.lod.active(i) {
+                        st[(b + k) as usize] |= ACTIVE | if far { FAR } else { 0 };
+                    }
+                }
+            }
+        }
+        queue.write_buffer(&self.age, 0, bytemuck::cast_slice(&st));
+        self.age_frame += 1;
     }
 
     /// Call after the frame's command buffers were submitted (maps the contribution-mark readback).

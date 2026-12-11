@@ -4,8 +4,26 @@
 @group(1) @binding(2) var<storage, read> o_pos: array<vec4f>;
 // mover = 1: o_pos is the mover link buffer (8 vec4 per probe, slot 0 = world pos, w = mover), drawn in col.rgb at
 // size col.w, skipping probes of inactive movers (colour: MOVER_PROBE_COLOR in viewer.rs)
-struct OvParams { n: u32, mover: u32, _p1: u32, _p2: u32, col: vec4f }
+// age = 1: colour by update age instead (o_age, per global probe from `base`: bits 0-9 frames since the last update,
+// 10 active, 11 far; for movers `base` holds that state word itself)
+struct OvParams { n: u32, mover: u32, base: u32, age: u32, col: vec4f }
 @group(1) @binding(3) var<uniform> ov: OvParams;
+@group(1) @binding(4) var<storage, read> o_age: array<u32>;
+
+// Scheduler view: white on the frame a probe updates, then yellow -> red -> magenta -> blue over 64 frames (log
+// scale); dimmed when far (LOD far rate), dark grey when inactive (outside the LOD range: not updated at all).
+fn age_col(s: u32) -> vec3f {
+  if ((s & 1024u) == 0u) { return vec3f(.12); }
+  let a = f32(s & 1023u);
+  var c = vec3f(1.);
+  if (a > 0.) {
+    let t = clamp(log2(a) / 6., 0., 1.);
+    let k = array<vec3f, 4>(vec3f(1., .9, .1), vec3f(1., .25, 0.), vec3f(.8, 0., .6), vec3f(.15, .25, 1.));
+    let x = t * 3.; let i = min(u32(x), 2u);
+    c = mix(k[i], k[i + 1u], x - f32(i));
+  }
+  return select(c, c * .5, (s & 2048u) != 0u);
+}
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
@@ -15,7 +33,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let mover = ov.mover != 0u;
   let pk = o_pos[select(k, 8u * k, mover)];
   if (mover && mu.info[i32(pk.w + .5)].y == 0) { return; }
-  let col = select(frame.overlay_col.rgb, ov.col.rgb, mover);
+  var col = select(frame.overlay_col.rgb, ov.col.rgb, mover);
+  if (ov.age != 0u) { if (mover) { col = age_col(ov.base); } else { col = age_col(o_age[ov.base + k]); } }
   let v = pk.xyz - frame.eye.xyz;
   let z = dot(v, frame.fw.xyz);
   if (z < .02) { return; }

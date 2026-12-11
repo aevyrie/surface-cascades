@@ -107,8 +107,14 @@ fn prepare_gi(
             vis: f.lod_vis,
             rate: f.lod_rate,
             hit_c0: f.lod_hit_c0,
+            track_age: f.probe_age && f.probes >= 0,
         };
         gi.solver.prepare(&queue, f.interp, f.bounce, f.light_on, &lp);
+    }
+    if f.probe_age && f.probes >= 0 {
+        gi.solver.upload_age(&queue);
+    }
+    if !f.freeze {
         let st = crate::scenes::SceneTime { time_ms: f.time_ms, light_on: f.light_on };
         gi.solver.movers.prepare(&queue, &st, f.movers, f.interp, f.bounce, f.temporal, f.mover_contact);
     }
