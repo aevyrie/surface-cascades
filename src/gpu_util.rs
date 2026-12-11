@@ -119,6 +119,11 @@ pub fn bind_group_skip(device: &wgpu::Device, label: &str, layout: &wgpu::BindGr
 
 /// Storage buffer initialised from `data` (padded to at least 16 bytes so empty levels still bind).
 pub fn storage_init<T: Pod>(device: &wgpu::Device, label: &str, data: &[T]) -> wgpu::Buffer {
+    storage_init_usage(device, label, data, wgpu::BufferUsages::empty())
+}
+
+/// storage_init with extra usages (e.g. COPY_SRC for readback)
+pub fn storage_init_usage<T: Pod>(device: &wgpu::Device, label: &str, data: &[T], extra: wgpu::BufferUsages) -> wgpu::Buffer {
     let mut bytes = bytemuck::cast_slice::<T, u8>(data).to_vec();
     if bytes.len() < 16 {
         bytes.resize(16, 0);
@@ -126,7 +131,7 @@ pub fn storage_init<T: Pod>(device: &wgpu::Device, label: &str, data: &[T]) -> w
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(label),
         contents: &bytes,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
     })
 }
 

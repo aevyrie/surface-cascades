@@ -30,10 +30,10 @@ struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }
 // Probe contribution marks (solver.rs, lod.rs): a pass with g_mark set stamps every probe it reads with this frame's
 // LOD frame number (frame.lod2.w); the CPU reads the stamps back to tell which probes reach the image.
 // Two stamps per probe: [2k] read for a visible pixel (g_mark 1), [2k+1] read at a hit of such a probe (g_mark 2).
-@group(0) @binding(18) var<storage, read_write> g_need: array<u32>;
+@group(0) @binding(18) var<storage, read_write> g_need: array<u32>;   // [0, lvl.num.w): need stamps; then the cell index (g_index)
 var<private> g_mark: u32 = 0u;
 // All levels concatenated (see solver.rs): cell -> global probe index, probe pos/nrm, probe data (5 per probe).
-@group(0) @binding(1) var<storage, read> g_index: array<i32>;
+fn g_index(i: i32) -> i32 { return bitcast<i32>(g_need[lvl.num.w + i]); }
 // g_pn: probe positions [0, N), probe normals [N, 2N) (N = lvl.num.y), then mesh materials (2 vec4 each) — one
 // binding instead of three (WebGPU allows 10 storage buffers per stage).
 @group(0) @binding(2) var<storage, read> g_pn: array<vec4f>;
@@ -48,7 +48,7 @@ struct Levels {
   a: array<vec4i, 8>,   // (r, radiance base texel, global probe base, probe count)
   b: array<vec4i, 8>,   // (nx, ny, nz, index offset)
   c: array<vec4f, 8>,   // (spacing, start, end, -)
-  num: vec4i,           // x = levels, y = total probes, z = mover cells start in g_index
+  num: vec4i,           // x = levels, y = total probes, z = mover cells start in g_index, w = g_index start in g_need
   bmin: vec4f, bmax: vec4f,
 }
 @group(0) @binding(9) var<uniform> lvl: Levels;

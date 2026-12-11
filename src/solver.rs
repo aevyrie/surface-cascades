@@ -257,7 +257,6 @@ impl Solver {
             "gi group0",
             &[
                 uniform_entry(0),
-                storage_entry(1, true),
                 storage_entry(2, true),
                 storage_entry(4, true),
                 tex3d_entry(5, wgpu::TextureSampleType::Float { filterable: true }),
@@ -325,11 +324,13 @@ impl Solver {
         if let Some(m) = init.movers.as_ref() {
             index_all.extend_from_slice(&m.cells);
         }
-        lu.num = [nl as i32, base, mover_cells_at, 0];
+        // need stamps (2 per probe, read back by lod.rs) and the cell index in one buffer (common.wgsl g_need):
+        // one storage binding fewer, so the cascade pass stays within WebGPU's 10 storage buffers per stage
+        let need_len = 2 * base + 4;
+        lu.num = [nl as i32, base, mover_cells_at, need_len];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
         lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];
         let levels_u = uniform_init(device, "levels", &lu);
-        let index = storage_init(device, "index all", &index_all);
         // positions, normals, mesh materials in one buffer (common.wgsl g_pn)
         let mut pn_all = pos_all;
         pn_all.extend_from_slice(&nrm_all);
@@ -339,7 +340,11 @@ impl Solver {
         let rad = storage_zeroed(device, "rad all", rad_base as u64 * 16);
         // LOD: per-frame work list, and RN×RN near-field tiles for every probe of level >= 1
         let work = storage_zeroed(device, "lod work", (3 * n_total as u64 + 16) * 4);
-        let need = storage_zeroed(device, "probe need", (2 * n_total as u64 + 4) * 4);
+        let need = {
+            let mut v = vec![0u32; need_len as usize];
+            v.extend(index_all.iter().map(|&k| k as u32));
+            storage_init_usage(device, "probe need + cell index", &v, wgpu::BufferUsages::COPY_SRC)
+        };
         let need_rb = crate::lod::NeedReadback::new(device, 2 * n_total);
         let bases: Vec<u32> = (0..nl).map(|i| lu.a[i][2] as u32).collect();
         let near_base = if nl > 1 { bases[1] } else { n_total };
@@ -390,7 +395,7 @@ impl Solver {
                 &g0_layout,
                 &[
                     frame.as_entire_binding(),
-                    index.as_entire_binding(),
+                    pos.as_entire_binding(), // binding 1: unused (skipped)
                     pos.as_entire_binding(),
                     pos.as_entire_binding(), // binding 3: unused (skipped)
                     irr_b.as_entire_binding(),
@@ -409,7 +414,7 @@ impl Solver {
                     fields.data.as_entire_binding(),
                     need.as_entire_binding(),
                 ],
-                &[3, 8, 12],
+                &[1, 3, 8, 12],
             )
         };
         let mk_g0 = |label: &str, irr_b: &wgpu::Buffer, rad_b: &wgpu::Buffer| mk_g0x(label, irr_b, rad_b, &movers.data);
@@ -423,7 +428,7 @@ impl Solver {
                 &g0_layout,
                 &[
                     frame.as_entire_binding(),
-                    index.as_entire_binding(),
+                    pos.as_entire_binding(), // binding 1: unused (skipped)
                     pos.as_entire_binding(),
                     pos.as_entire_binding(), // binding 3: unused (skipped)
                     irr.as_entire_binding(),
@@ -442,7 +447,7 @@ impl Solver {
                     fields.data.as_entire_binding(),
                     need.as_entire_binding(),
                 ],
-                &[3, 8, 12],
+                &[1, 3, 8, 12],
             );
             bake_ids(device, queue, &prelude, &g0_layout, &g0_dummy, b, &sdf_mat);
         }

@@ -309,6 +309,46 @@ fn web_main() {
     });
 }
 
+/// The WebGPU adapter limits of Chrome on Apple silicon (the deployed web build's main target), measured with
+/// `navigator.gpu.requestAdapter()`. Native adapters offer more; constraining to these keeps native and web in step.
+fn web_limits() -> bevy::render::settings::WgpuLimits {
+    bevy::render::settings::WgpuLimits {
+        max_texture_dimension_1d: 16384,
+        max_texture_dimension_2d: 16384,
+        max_texture_dimension_3d: 2048,
+        max_texture_array_layers: 2048,
+        max_bind_groups: 4,
+        max_bind_groups_plus_vertex_buffers: 24,
+        max_bindings_per_bind_group: 1000,
+        max_dynamic_uniform_buffers_per_pipeline_layout: 10,
+        max_dynamic_storage_buffers_per_pipeline_layout: 8,
+        max_sampled_textures_per_shader_stage: 48,
+        max_samplers_per_shader_stage: 16,
+        max_storage_buffers_per_shader_stage: 10,
+        max_storage_textures_per_shader_stage: 8,
+        max_uniform_buffers_per_shader_stage: 12,
+        max_uniform_buffer_binding_size: 65536,
+        max_storage_buffer_binding_size: 4294967292,
+        min_uniform_buffer_offset_alignment: 256,
+        min_storage_buffer_offset_alignment: 256,
+        max_vertex_buffers: 8,
+        max_buffer_size: 4294967292,
+        max_vertex_attributes: 30,
+        max_vertex_buffer_array_stride: 2048,
+        max_inter_stage_shader_variables: 28,
+        max_color_attachments: 8,
+        max_color_attachment_bytes_per_sample: 128,
+        max_compute_workgroup_storage_size: 32768,
+        max_compute_invocations_per_workgroup: 1024,
+        max_compute_workgroup_size_x: 1024,
+        max_compute_workgroup_size_y: 1024,
+        max_compute_workgroup_size_z: 64,
+        max_compute_workgroups_per_dimension: 65535,
+        max_immediate_size: 64,
+        ..Default::default()
+    }
+}
+
 fn run(args: Args) {
     let mut scene = scenes::find(&args.scene).unwrap_or_else(|| {
         let keys: Vec<_> = scenes::registry().iter().map(|s| s.key).collect();
@@ -389,6 +429,9 @@ fn run(args: Args) {
                 // Max adapter features/limits: TIMESTAMP_QUERY for per-pass timings, big storage buffers.
                 render_creation: RenderCreation::Automatic(Box::new(WgpuSettings {
                     priority: WgpuSettingsPriority::Functionality,
+                    // native runs get no more than a browser does, so a pipeline that the web build can't create
+                    // fails natively too
+                    constrained_limits: Some(web_limits()),
                     ..default()
                 })),
                 ..default()
@@ -399,5 +442,8 @@ fn run(args: Args) {
     .add_plugins(viewer::ViewerPlugin { frame: frame.clone(), perf: perf.clone() })
     .add_plugins(render::GiRenderPlugin { frame, perf });
     app.sub_app_mut(RenderApp).insert_resource(init);
-    app.run();
+    // a render error (e.g. a pipeline over the device limits) quits with an error status, so scripts and CI notice
+    if let AppExit::Error(code) = app.run() {
+        std::process::exit(code.get() as i32);
+    }
 }

@@ -53,3 +53,32 @@ jobs:
           publish_branch: web-dist
           publish_dir: ./dist
           force_orphan: true
+
+  # Pipeline-creation smoke test: a few headless frames of the analytic scenes on a software Vulkan adapter
+  # (lavapipe). Native runs are constrained to the browser's WebGPU limits (main.rs web_limits) and exit non-zero on
+  # a render error, so a pipeline the web build can't create fails here.
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: native
+
+      - name: System packages (build deps, software Vulkan)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev libwayland-dev libxkbcommon-dev libasound2-dev mesa-vulkan-drivers
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Render
+        env:
+          WGPU_BACKEND: vulkan
+        run: |
+          for s in cornell test-room gi-showcase house; do
+            ./target/release/surface-rc --scene "$s" --hud 0 --frames 5 --shot "/tmp/$s.png" || { echo "::error::$s failed"; exit 1; }
+          done
