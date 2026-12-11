@@ -183,10 +183,9 @@ fn bind(t: &SceneTime) -> SceneUniforms {
 
 const BMIN: Vec3 = vec3(-8.0625, -0.0625, -6.0625);
 const BSIZE: Vec3 = vec3(15.125, 3.125, 13.125);
-/// SDF voxel: the standalone gi-leak's (8.125 m / 160). With 0.04 or 0.045 m the leak room's bounce diverges to
-/// white within ~150 frames (a renderer issue; changing only VOX reproduces it in the standalone gi-leak).
-const VOX: f32 = 8.125 / 160.0;
-
+/// Baked SDF voxel (m), for resolution: the 0.08 m lip and 0.1 m shelf need it finer than the default bake (160
+/// voxels over the 16 m block, 0.1 m). Bounce light is stable at any voxel size (`--sdf-voxel` overrides it).
+const VOX: f32 = 0.04;
 pub fn scene() -> Scene {
     Scene {
         key: "gi-showcase",
@@ -198,8 +197,8 @@ pub fn scene() -> Scene {
         mesh: None,
         wgsl: WGSL,
         bind,
-        // bake past the block (12 voxels a side) so the slot and skylight open to the sky
-        sdf_bounds: Some(Bounds { min: BMIN - Vec3::splat(12.0 * VOX), size: BSIZE + Vec3::splat(24.0 * VOX) }),
+        // bake 0.5 m past the block so the slot and skylight open to the sky
+        sdf_bounds: Some(Bounds { min: BMIN - Vec3::splat(0.5), size: BSIZE + Vec3::splat(1.0) }),
         sdf_voxel: Some(VOX),
         movers: vec![
             MoverDef {

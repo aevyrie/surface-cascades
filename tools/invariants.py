@@ -4,7 +4,9 @@ exits non-zero when a check has a failure that isn't listed in KNOWN.
 
   tools/invariants.py [--only energy,quality,surface,perf,budget,scale,knobs]
 
-- energy:  no energy gain, mean RC luminance <= the reference's (+2%) in every qgate view, furnace included
+- energy:  no energy gain, mean RC luminance <= the reference's (+2%) in every qgate view, furnace included (also at
+           albedo 0.9), and in the gi-showcase leak room at baked SDF voxel sizes ENERGY_VOXELS (a bounce gain above 1
+           runs its bounce-lit room up to white or non-finite within a few hundred frames)
 - quality: relL1 and gradL1 per qgate view no worse than tools/qgate_baseline.json (+3%); gradL1 is where a
            visible probe grid or blocky/smeared lighting shows. Update the baseline when a change improves it:
            tools/qgate.py --json tools/qgate_baseline.json
@@ -21,6 +23,7 @@ import json, os, re, subprocess, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, "tools")
 ENERGY_TOL, QUALITY_TOL = 1.02, 1.03
+ENERGY_VOXELS = ["0.035", "0.04", "0.045", "0.05078125", "0.055"]
 BLOCKY_MAX, BIAS_MAX = 0.07, 0.10
 PERF_TOL, FRAME_MS = 1.10, 16.7
 SCALE_SCENES = ["cornell", "test-room"]
@@ -52,10 +55,14 @@ def report(check, items, detail):
     print(f"{status:5s} {check:8s} {detail}{extra}", flush=True)
 
 
-def qgate():
+def qgate(views=None, rc_args=(), must=True):
+    """tools/qgate.py over `views` (default all); with must=False, None when it fails (e.g. a non-finite image)."""
     out = os.path.join(ROOT, "target", "qgate_now.json")
-    r = subprocess.run([sys.executable, os.path.join(TOOLS, "qgate.py"), "--json", out], capture_output=True, text=True)
+    args = [sys.executable, os.path.join(TOOLS, "qgate.py"), "--json", out] + (["--scenes", ",".join(views)] if views else [])
+    r = subprocess.run(args + (["--", *rc_args] if rc_args else []), capture_output=True, text=True)
     if r.returncode != 0:
+        if not must:
+            return None
         sys.exit(f"qgate failed:\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
     with open(out) as f:
         return json.load(f)["views"]
@@ -67,8 +74,12 @@ def baseline():
 
 
 def energy(now, base):
-    bad = [(v, f"{v} {r['ratio']:.3f}") for v, r in now.items() if r["ratio"] > ENERGY_TOL]
-    report("energy", bad, f"mean RC / reference <= {ENERGY_TOL} (max {max(r['ratio'] for r in now.values()):.3f})")
+    ratios = {v: r["ratio"] for v, r in now.items()}
+    for vox in ENERGY_VOXELS:
+        r = qgate(["leak-open"], ["--sdf-voxel", vox], must=False)
+        ratios[f"leak-open voxel {vox}"] = r["leak-open"]["ratio"] if r else float("inf")
+    bad = [(v, f"{v} {x:.3f}") for v, x in ratios.items() if not x <= ENERGY_TOL]
+    report("energy", bad, f"mean RC / reference <= {ENERGY_TOL} (max {max(ratios.values()):.3f})")
 
 
 def quality(now, base):

@@ -29,6 +29,7 @@ VIEWS = {
     "window-room": ["--scene", "window-room"],
     "house": ["--scene", "house"],
     "furnace": ["--scene", "furnace"],
+    "furnace-0.9": ["--scene", "furnace", "--furnace-albedo", "0.9"],
     "cove": ["--scene", "gi-showcase", "--room", "cove"],
     "reflector": ["--scene", "gi-showcase", "--room", "reflector"],
     "leak-open": ["--scene", "gi-showcase", "--room", "leak"],

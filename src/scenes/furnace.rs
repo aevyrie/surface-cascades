@@ -1,9 +1,17 @@
-//! White furnace test. Every surface has albedo 0.5 and emission 1, so the
-//! radiance field must be uniform (L = 2.0 with bounces, 1.5 without); any variation is error.
+//! White furnace test. Every surface has albedo a and emission 2 (1 - a), so the radiance field must be uniform
+//! (L = 2 with bounces, 2 - a without); any variation is error. a = 0.5 by default; `--furnace-albedo a` (live
+//! setting `furnaceAlbedo`) raises it toward 1, where every bounce must lose energy for L to stay at 2 (energy.sh).
 
 use super::common::{sd_box, sd_sphere};
 use super::*;
 use bevy::math::vec3;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// surface albedo (f32 bits), see the header
+static ALBEDO: AtomicU32 = AtomicU32::new(0x3f00_0000);
+pub fn set_albedo(a: f32) {
+    ALBEDO.store(a.clamp(0.0, 0.99).to_bits(), Ordering::Relaxed);
+}
 
 fn movers(time_ms: f64) -> (Vec3, Vec3) {
     let t = time_ms * 0.0007;
@@ -26,7 +34,8 @@ fn sdf(p: Vec3) -> f32 {
 
 const WGSL: &str = r#"
 // ids: 0 diffuse furnace material, 1 rough-metal furnace material
-// frame.params[0].xyz = moving sphere, frame.params[1].xyz = moving box; frame.light_on = movers enabled
+// frame.params[0].xyz = moving sphere, frame.params[1].xyz = moving box, frame.params[2].x = albedo;
+// frame.light_on = movers enabled
 fn scene_static(p: vec3f) -> vec2f {
   var r = vec2f(-sd_box(p - vec3f(0., 1.5, 0.), vec3f(1.5)), 0.);
   r = op_u(r, vec2f(sd_sphere(p - vec3f(.6, .6, .5), .6), 0.));
@@ -42,7 +51,8 @@ fn scene_dynamic(p: vec3f) -> vec2f {
   return op_u(vec2f(sd_sphere(p - frame.params[0].xyz, .25), 0.), vec2f(sd_box(p - frame.params[1].xyz, vec3f(.25)), 0.));
 }
 fn material(p: vec3f, id: f32) -> Material {
-  var m = Material(vec3f(.5), vec3f(1.), 1., 0.);
+  let a = frame.params[2].x;
+  var m = Material(vec3f(a), vec3f(2. * (1. - a)), 1., 0.);
   if (id > .5) { m.rough = .35; m.metal = 1.; }
   return m;
 }
@@ -55,6 +65,7 @@ fn bind(t: &SceneTime) -> SceneUniforms {
     let mut u = SceneUniforms::default();
     u.params[0] = sph.extend(0.0);
     u.params[1] = bx.extend(0.0);
+    u.params[2].x = f32::from_bits(ALBEDO.load(Ordering::Relaxed));
     u
 }
 

@@ -13,8 +13,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   for (var y = 0; y < r; y++) {
     for (var x = 0; x < r; x++) {
       let e = (vec2f(f32(x), f32(y)) + .5) / f32(r) * 2. - 1.;
-      let l1 = length(vec3f(e, 1. - abs(e.x) - abs(e.y)));
-      let d = oct_dec(e); let om = 1. / (l1 * l1 * l1);
+      let tx = oct_texel(e); let d = tx.xyz; let om = tx.w;
       let L = mv_rad_in[base + y * r + x].rgb * om;
       let c = max(dot(n, d), 0.);
       E0 += L * c; W0 += c * om;

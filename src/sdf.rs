@@ -62,6 +62,8 @@ pub struct SdfOpts {
     pub clip_voxel: Option<f32>,
     pub clip_levels: Option<usize>,
     pub mesh_voxel: Option<f32>,
+    /// analytic scenes: baked SDF voxel (m), overriding the scene's `sdf_voxel` (`--sdf-voxel`)
+    pub sdf_voxel: Option<f32>,
     /// mesh movers only evaluated directly (`--sdf-movers direct`)
     pub movers_direct: bool,
 }
@@ -90,7 +92,7 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
         }
         let vol = Arc::new({
             let b = scene.sdf_bounds.unwrap_or(scene.bounds);
-            crate::bake::bake_analytic(scene.sdf, b.min, b.size, 160, scene.sdf_voxel)
+            crate::bake::bake_analytic(scene.sdf, b.min, b.size, 160, o.sdf_voxel.or(scene.sdf_voxel))
         });
         let mut p = baked_provider(vol, vec![], false);
         if o.mode == "hybrid" {

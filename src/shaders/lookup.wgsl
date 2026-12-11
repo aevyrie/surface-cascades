@@ -1,12 +1,18 @@
 // Solver lookups, including camera-relative LOD (lod_level).
-fn oct_dec(e: vec2f) -> vec3f {
+// Octahedral map: e in [-1, 1]² -> the point on the octahedron |x| + |y| + |z| = 1 (the lower half folded out).
+fn oct_pt(e: vec2f) -> vec3f {
   var v = vec3f(e, 1. - abs(e.x) - abs(e.y));
   if (v.z < 0.) {
     let s = select(vec2f(-1.), vec2f(1.), v.xy >= vec2f(0.));
     v = vec3f((1. - abs(v.yx)) * s, v.z);
   }
-  return normalize(v);
+  return v;
 }
+fn oct_dec(e: vec2f) -> vec3f { return normalize(oct_pt(e)); }
+// Texel at e: direction (xyz) and relative solid angle (w). The map is area-uniform on the octahedron, whose faces
+// are all at distance 1/√3 from the origin, so a texel's solid angle is ∝ 1/|p|³ at its octahedron point p (taken
+// after the fold: the unfolded (e, 1 - |e.x| - |e.y|) has a different length on the lower half).
+fn oct_texel(e: vec2f) -> vec4f { let p = oct_pt(e); let l = length(p); return vec4f(p / l, 1. / (l * l * l)); }
 fn oct_enc(v0: vec3f) -> vec2f {
   let v = v0 / (abs(v0.x) + abs(v0.y) + abs(v0.z));
   if (v.z >= 0.) { return v.xy; }
@@ -21,10 +27,13 @@ fn cell_probe(lv: i32, c: vec3i) -> i32 {
   return k;
 }
 fn probe_data(g: i32, i: i32) -> vec4f { return g_irr[g * 5 + i]; }
-// L1-SH irradiance of probe g for any normal.
-fn sh_irr(g: i32, n: vec3f) -> vec3f {
-  return max(.25 * probe_data(g, 1).rgb + .5 * (probe_data(g, 2).rgb * n.x + probe_data(g, 3).rgb * n.y + probe_data(g, 4).rgb * n.z), vec3f(0.));
-}
+// Irradiance about normal n from a probe's band 0 (ΣL dω) and band 1 (ΣL d dω): ∫L (1 + n·d)/4 dω. The kernel
+// (1 + n·d)/4 is the sharpest of a + b n·d that is never negative (b <= a) and integrates to π like max(n·d, 0), so the
+// result never exceeds π × the brightest radiance the probe saw: a bounce through it cannot gain energy. (The
+// clamped-cosine L1 kernel 1/4 + n·d/2 reaches 1.125 π, and 1.2 π on the 4×4 cascade-0 maps, which with albedo .9
+// is a loop gain above 1.)
+fn sh_eval(b0: vec3f, bx: vec3f, by: vec3f, bz: vec3f, n: vec3f) -> vec3f { return .25 * (b0 + bx * n.x + by * n.y + bz * n.z); }
+fn sh_irr(g: i32, n: vec3f) -> vec3f { return sh_eval(probe_data(g, 1).rgb, probe_data(g, 2).rgb, probe_data(g, 3).rgb, probe_data(g, 4).rgb, n); }
 // Fallback where level lv0 has no usable probe nearby: L1-SH irradiance from the finest level >= lv0 covering p.
 fn irr_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
   var best = vec3f(0.);
