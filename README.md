@@ -78,6 +78,8 @@ shaders and Rust reload live. Saving a `.rs` file patches the running app in a f
 everything it calls each frame (pass encoding, uniforms, UI), in the main and render worlds. Code that ran once at
 startup (scene build, GPU buffers and layouts) keeps its old result, and patches can't change struct layouts:
 press `r` in the `dx` terminal to rebuild and restart. The feature is never enabled by release or web builds.
+Without `dx`, `cargo run -- --scene cornell` uses the same dev profile (tuned for short incremental rebuilds) with
+shader hot reload.
 
 ## Controls
 Drag to orbit/look, scroll to zoom (orbit) or change speed (fly). C: orbit / fly camera (fly: WASD, Q/E or space

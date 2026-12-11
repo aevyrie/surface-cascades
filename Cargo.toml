@@ -26,8 +26,11 @@ half = { version = "2", features = ["bytemuck"] }
 # Rust hot patching of systems (dev builds under the Dioxus CLI: `dx serve --hot-patch`, see README "Development")
 hotpatch = ["bevy/hotpatching"]
 
+# Dev: fast edit -> rebuild of this crate. Optimized enough for the CPU bakes and probe placement; no crate-local
+# ThinLTO, which is most of the incremental rebuild time at opt-level >= 1.
 [profile.dev]
 opt-level = 1
+lto = "off"
 
 [profile.dev.package."*"]
 opt-level = 3
