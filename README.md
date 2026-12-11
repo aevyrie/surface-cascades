@@ -131,7 +131,8 @@ roulette), `--vskip list`, `--scale`, `--novsync`, `--hud 0`. Any runtime settin
 - `tools/qgate.py [--quick] [--scenes a,b] [--spp n] [--json out] [-- <RC args>]`: per view of the scene set, relL1,
   gradL1 (relative L1 of the differences between neighbouring 8×8 block means: blockiness, probe grids, shadow
   edges), ratio (mean RC / mean reference: above 1 is energy gain) and GPU ms. Each view's reference is traced once
-  (1024 spp) and cached in `~/.cache/surface-rc/ref` (`REF_DUMP` / `REF_LOAD`), so variants compare against the same
+  (1024 spp) and cached in `~/.cache/surface-rc/ref` under the renderer's content key of the image (`REF_KEY`,
+  `REF_CACHE`, `REF_DUMP`: tracer source, geometry, camera, uniforms, samples), so variants compare against the same
   converged image. Each line shows the change of relL1 and gradL1 from `tools/qgate_baseline.json`. `--quick`
   measures 4 views (cornell, cove, leak-closed, sphere) at half the frames for iterating (relL1 within about 0.003
   of a full run); the full gate runs before a commit.

@@ -3,66 +3,72 @@
  "spp": 1024,
  "views": {
   "cornell": {
-   "relL1": 0.2848,
-   "gradL1": 0.314,
-   "ratio": 1.0615,
-   "gpu_ms": null
+   "relL1": 0.2964,
+   "gradL1": 0.319,
+   "ratio": 1.0442,
+   "gpu_ms": 4.37
   },
   "test-room": {
-   "relL1": 0.1741,
-   "gradL1": 0.7388,
-   "ratio": 0.9671,
-   "gpu_ms": null
+   "relL1": 0.1768,
+   "gradL1": 0.7377,
+   "ratio": 0.9361,
+   "gpu_ms": 10.351
   },
   "window-room": {
-   "relL1": 0.1818,
-   "gradL1": 0.4008,
-   "ratio": 0.8411,
-   "gpu_ms": null
+   "relL1": 0.1851,
+   "gradL1": 0.3987,
+   "ratio": 0.8377,
+   "gpu_ms": 13.379
   },
   "house": {
-   "relL1": 0.2605,
-   "gradL1": 0.9704,
-   "ratio": 0.9835,
-   "gpu_ms": null
+   "relL1": 0.2333,
+   "gradL1": 0.9796,
+   "ratio": 1.0946,
+   "gpu_ms": 32.336
   },
   "furnace": {
-   "relL1": 0.0088,
-   "gradL1": 1.0818,
-   "ratio": 1.0003,
-   "gpu_ms": null
+   "relL1": 0.0085,
+   "gradL1": 1.0592,
+   "ratio": 1.0006,
+   "gpu_ms": 8.206
+  },
+  "furnace-0.9": {
+   "relL1": 0.0279,
+   "gradL1": 0.9775,
+   "ratio": 1.0147,
+   "gpu_ms": 12.968
   },
   "cove": {
-   "relL1": 0.1731,
-   "gradL1": 0.42,
-   "ratio": 0.872,
-   "gpu_ms": null
+   "relL1": 0.1908,
+   "gradL1": 0.4037,
+   "ratio": 1.1384,
+   "gpu_ms": 76.578
   },
   "reflector": {
-   "relL1": 0.2066,
-   "gradL1": 0.7284,
-   "ratio": 0.8253,
-   "gpu_ms": null
+   "relL1": 0.2299,
+   "gradL1": 0.8009,
+   "ratio": 0.7927,
+   "gpu_ms": 63.721
   },
   "leak-open": {
-   "relL1": 0.3099,
-   "gradL1": 0.5902,
-   "ratio": 0.7979,
-   "gpu_ms": null
+   "relL1": 0.2746,
+   "gradL1": 0.5754,
+   "ratio": 0.8453,
+   "gpu_ms": 67.103
   },
   "leak-closed": {
-   "relL1": 0.3924,
-   "gradL1": 0.4896,
-   "ratio": 0.9163,
-   "gpu_ms": null
+   "relL1": 0.3875,
+   "gradL1": 0.4831,
+   "ratio": 0.9387,
+   "gpu_ms": 63.875
   },
   "sphere": {
-   "relL1": 0.0653,
-   "gradL1": 0.362,
-   "ratio": 0.9875,
-   "gpu_ms": null,
-   "blocky": 0.045,
-   "bias": 0.402
+   "relL1": 0.0668,
+   "gradL1": 0.3618,
+   "ratio": 0.9716,
+   "gpu_ms": 5.787,
+   "blocky": 0.0453,
+   "bias": 0.283
   }
  }
 }

@@ -4,17 +4,19 @@
   tools/qgate.py [--quick] [--spp N] [--scenes a,b] [--json out.json] [-- <RC args, e.g. --interp fix8>]
 
 --quick measures the QUICK views at 200 frames instead of 400, for iterating (about 4x faster; relL1 within about 0.003
-of a full run, which is not fully converged on open scenes); the full gate runs before a commit. Each line shows the change of relL1
+of a full run, which is not fully converged on open scenes) against cached references only; the full gate runs
+before a commit and traces any reference that is missing. Each line shows the change of relL1
 and gradL1 from tools/qgate_baseline.json. Renders hold the machine-wide GPU lock (tools/gpulock.py), one at a time.
 
 Per view: relL1 (relative L1 of luminance), ratio (mean RC / mean reference luminance: > 1 is energy gain), gradL1 (relative L1 of the differences between neighbouring 8x8 block
 means: blockiness, probe grids, shadow edges) and gpu_total_ms (none when other surface-rc processes ran meanwhile: their GPU work inflates it). Surface views (a smooth curved object filling the
 view) add tools/blocky.py's blocky (RC luminance on the surface about a smooth fit: a visible probe grid) and bias
 (mean RC / reference on the surface - 1: curved and floating surfaces lit too bright or dark). References are traced once at --spp samples and
-cached in ~/.cache/surface-rc/ref, keyed by the view, the sample count and the reference/scene sources, so later runs
-compare against the same converged image (REF_DUMP / REF_LOAD in reference.rs).
+cached in ~/.cache/surface-rc/ref under the renderer's content key of the image (tracer source, geometry, camera, scene
+uniforms, sample count: REF_KEY / REF_CACHE / REF_DUMP in reference.rs), so later runs compare against the same
+converged image and only a change to what the reference sees traces it again.
 """
-import hashlib, json, os, re, subprocess, sys, tempfile
+import json, os, re, subprocess, sys, tempfile, time
 
 import gpulock
 
@@ -41,21 +43,6 @@ VIEWS = {
 QUICK = ["cornell", "cove", "leak-closed", "sphere"]
 # views framing one smooth curved surface: blocky.py runs on them
 SURFACE = {"sphere"}
-# sources that determine the reference image
-REF_SOURCES = ["src/reference.rs", "src/ref_bvh.rs", "src/shaders/reference.wgsl", "src/scenes"]
-
-
-def sources_hash():
-    h = hashlib.sha1()
-    for p in REF_SOURCES:
-        p = os.path.join(ROOT, p)
-        files = [os.path.join(d, f) for d, _, fs in os.walk(p) for f in sorted(fs)] if os.path.isdir(p) else [p]
-        for f in sorted(files):
-            with open(f, "rb") as fh:
-                h.update(fh.read())
-    return h.hexdigest()[:12]
-
-
 def others():
     """other surface-rc processes (their GPU work inflates the GPU timings)"""
     r = subprocess.run(["pgrep", "-x", "surface-rc"], capture_output=True, text=True)
@@ -79,24 +66,33 @@ def view_args(v):
     return a + ([] if "--freeze-time" in a else ["--freeze-time", "1000"])
 
 
-def reference(v, spp, src):
-    os.makedirs(CACHE, exist_ok=True)
-    key = hashlib.sha1(json.dumps([view_args(v), spp, src]).encode()).hexdigest()[:16]
-    path = os.path.join(CACHE, f"{v}_{spp}_{key}.f32")
-    if not os.path.exists(path):
-        print(f"  tracing the {v} reference ({spp} spp, cached)", file=sys.stderr)
-        shot = os.path.join(tempfile.gettempdir(), f"qgate_ref_{os.getpid()}.png")
-        run(view_args(v) + ["--hud", "0", "--view", "reference", "--ref-samples", str(spp), "--ref-budget", "40",
-                            "--frames", "200", "--shot", shot], {"REF_DUMP": path + ".tmp"})
-        os.replace(path + ".tmp", path)
-    return path
+def trace(v, spp, path):
+    """trace and cache the view's reference (REF_DUMP). The image doesn't depend on the per-frame budget (seeds per pass);
+    400 ms keeps the frame's RC passes a small share of the run (gi-showcase views: about 2.5 min)."""
+    print(f"  tracing the {v} reference ({spp} spp, cached)", file=sys.stderr, flush=True)
+    shot = os.path.join(tempfile.gettempdir(), f"qgate_ref_{os.getpid()}.png")
+    t = time.time()
+    out, _ = run(view_args(v) + ["--hud", "0", "--view", "reference", "--ref-samples", str(spp), "--ref-budget", "400",
+                                 "--frames", "200", "--shot", shot], {"REF_DUMP": path + ".tmp"})
+    if f"REF_KEY {os.path.basename(path)[:-4]}" not in out:
+        sys.exit(f"the {v} trace run has a different reference key than its measurement:\n{out[-2000:]}")
+    os.replace(path + ".tmp", path)
+    print(f"  traced in {time.time() - t:.0f} s", file=sys.stderr, flush=True)
 
 
-def measure(v, ref, rc_args, frames):
+def measure(v, rc_args, frames, spp, can_trace):
     shot = os.path.join(tempfile.gettempdir(), f"qgate_{os.getpid()}.png")
     rc = os.path.join(tempfile.gettempdir(), f"qgate_rc_{os.getpid()}.f32")
-    env = {"REF_LOAD": ref, **({"RC_DUMP": rc} if v in SURFACE else {})}
-    out, busy = run(view_args(v) + ["--hud", "0", "--view", "diff", "--frames", str(frames), "--shot", shot] + rc_args, env)
+    env = {"REF_CACHE": CACHE, **({"RC_DUMP": rc} if v in SURFACE else {})}
+    args = view_args(v) + ["--hud", "0", "--view", "diff", "--ref-samples", str(spp), "--frames", str(frames), "--shot", shot] + rc_args
+    out, busy = run(args, env)
+    miss = re.search(r"REF_MISS (\S+)", out)
+    if miss:
+        if not can_trace:
+            sys.exit(f"no cached {v} reference ({miss[1]}): run the full gate once (it traces it)")
+        trace(v, spp, miss[1])
+        out, busy = run(args, env)
+    ref = os.path.join(CACHE, re.search(r"REF_KEY (\w+)", out)[1] + ".f32")
     m = re.search(r"relL1 ([\d.]+) MRE ([\d.]+) MAE ([\d.]+) RMSE ([\d.]+) gradL1 ([\d.]+) ratio ([\d.]+)", out)
     g = re.search(r"gpu_total_ms ([\d.]+)", out)
     if not m:
@@ -126,11 +122,10 @@ def main():
     views = opt("--scenes", ",".join(QUICK if "--quick" in argv else VIEWS)).split(",")
     with open(os.path.join(ROOT, "tools", "qgate_baseline.json")) as f:
         base = json.load(f)["views"]
-    src = sources_hash()
     res = {}
     print(f"{'view':12s} {'relL1':>7s} {'gradL1':>7s} {'ratio':>6s} {'gpu ms':>7s}   {'d relL1':>8s} {'d gradL1':>8s}   {' '.join(rc_args)}")
     for v in views:
-        r = measure(v, reference(v, spp, src), rc_args, 200 if "--quick" in argv else 400)
+        r = measure(v, rc_args, 200 if "--quick" in argv else 400, spp, "--quick" not in argv)
         res[v] = r
         b = base.get(v)
         delta = f"   {r['relL1'] - b['relL1']:+8.4f} {r['gradL1'] - b['gradL1']:+8.4f}" if b else ""

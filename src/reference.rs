@@ -14,6 +14,10 @@
 //!   toggle) and, for scenes that animate through time (`time_dep`), the animation time (`--freeze-time` / Z key).
 //! - `shaders/composite.wgsl`: reference / split / diff over the view output (view 1/2/3), and per-8×8-block error
 //!   sums read back about twice a second (relL1, MRE, MAE, RMSE).
+//! - Cache (native): the image is a function of a content key (`image_key`: the assembled tracer source, traced
+//!   geometry, materials and textures, the reset key's camera / uniforms / time, and the sample count), printed as
+//!   `REF_KEY`. With `REF_CACHE=dir` a converged accumulation at `dir/<key>.f32` is loaded instead of traced
+//!   (`REF_MISS` when there is none); `REF_DUMP=path` writes one once `max_samples` is reached (tools/qgate.py).
 
 #[path = "ref_bvh.rs"]
 mod bvh;
@@ -57,6 +61,25 @@ impl RefScene {
         let movers = scene.movers.iter().filter_map(|m| Some(RefMover { mesh: m.mesh?, pose: m.pose, mat: m.mat })).take(MAX_MV).collect();
         Self { wgsl: scene.wgsl, movers }
     }
+}
+
+/// The tracer: common + fields + scene_lib + the scene's WGSL + reference.wgsl. No SDF provider: the reference
+/// defines the mesh-scene hooks (sdf_baked, mesh_material, sdf_mesh_movers) itself, with no fields behind them.
+fn tracer_source(scene_wgsl: &str) -> String {
+    const MV: &str = "fn sdf_mesh_movers(p: vec3f) -> vec2f {";
+    let fields = src("fields.wgsl");
+    assert!(fields.contains(MV), "sdf_mesh_movers missing from fields.wgsl");
+    let fields = fields.replace(MV, "fn sdf_mesh_movers_fields(p: vec3f) -> vec2f {");
+    [&*src("common.wgsl"), &fields, &src("scene_lib.wgsl"), scene_wgsl, &src("reference.wgsl")].join("\n")
+}
+
+const FNV0: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a: stable across builds and platforms (cache keys on disk)
+fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 /// Geometry header + mover poses (group 1, binding 3).
@@ -192,7 +215,10 @@ pub struct Reference {
     samp: wgpu::Sampler,
     refg: RefG,
     movers: Vec<RefMover>,
-    /// REF_DUMP=path (native): write the accumulation (f32 rgba, ref_res) once max_samples is reached (REF_LOAD reads it)
+    scene_wgsl: &'static str,
+    /// FNV-1a of the traced geometry, materials and textures (cache key)
+    geo_hash: u64,
+    /// REF_DUMP=path (native): write the accumulation (f32 rgba, ref_res) once max_samples is reached
     dump: Option<(String, wgpu::Buffer, Arc<AtomicU8>)>,
     /// RC_DUMP=path (native): the RC's linear radiance (f32 rgba, view res) at the --frames frame
     rc_dump: Option<(String, wgpu::Buffer, Arc<AtomicU8>)>,
@@ -231,16 +257,8 @@ impl Reference {
         scene: &RefScene,
         raster: Option<(&RasterData, &wgpu::TextureView)>,
     ) -> Self {
-        // Shader: common + fields + scene_lib + the scene's WGSL + reference.wgsl. No SDF provider: the reference
-        // defines the mesh-scene hooks (sdf_baked, mesh_material, sdf_mesh_movers) itself, with no fields behind them.
         let scene_wgsl = scene.wgsl;
-        let trace_src = move || {
-            const MV: &str = "fn sdf_mesh_movers(p: vec3f) -> vec2f {";
-            let fields = src("fields.wgsl");
-            assert!(fields.contains(MV), "sdf_mesh_movers missing from fields.wgsl");
-            let fields = fields.replace(MV, "fn sdf_mesh_movers_fields(p: vec3f) -> vec2f {");
-            [&*src("common.wgsl"), &fields, &src("scene_lib.wgsl"), scene_wgsl, &src("reference.wgsl")].join("\n")
-        };
+        let trace_src = move || tracer_source(scene_wgsl);
 
         // Geometry: static mesh BVH + one BVH per mesh mover (local frame), materials, all in one storage buffer.
         let t0 = bevy::platform::time::Instant::now();
@@ -316,6 +334,13 @@ impl Reference {
             refg.mesh = [0; 4];
             movers.clear();
         }
+        let mut geo_hash = fnv(FNV0, bytemuck::cast_slice(&data));
+        geo_hash = fnv(geo_hash, bytemuck::bytes_of(&refg));
+        if let Some((r, _)) = raster {
+            for mip in r.layers.iter().flatten() {
+                geo_hash = fnv(geo_hash, mip);
+            }
+        }
         let geo = storage_init(device, "reference geometry", &data);
         drop(data);
         let geo_u = uniform_init(device, "reference geometry u", &refg);
@@ -389,6 +414,8 @@ impl Reference {
             samp,
             refg,
             movers,
+            scene_wgsl: scene.wgsl,
+            geo_hash,
             dump: None,
             rc_dump: None,
             target: None,
@@ -491,6 +518,18 @@ impl Reference {
         self.key.clear();
     }
 
+    /// Content key of the converged image (module docs): the reset key without the tracer's rebuild count, the
+    /// tracer source, geometry, t_max and the sample count.
+    fn image_key(&self) -> String {
+        let n = self.key.len() - 1;
+        let mut h = fnv(FNV0, bytemuck::cast_slice(&self.key[..n]));
+        h = fnv(h, tracer_source(self.scene_wgsl).as_bytes());
+        h = fnv(h, &self.geo_hash.to_le_bytes());
+        h = fnv(h, &self.t_max.to_bits().to_le_bytes());
+        h = fnv(h, &self.opts.max_samples.to_le_bytes());
+        format!("{h:016x}")
+    }
+
     /// Plan this frame. `time_dep`: the scene animates through time (reset on time changes).
     pub fn prepare(&mut self, queue: &wgpu::Queue, f: &FrameState, time_dep: bool, perf: &SharedPerf) {
         let Some(t) = &self.target else { return };
@@ -553,20 +592,23 @@ impl Reference {
             self.n = 0;
             self.row = 0;
             self.clear = true;
-            // REF_LOAD=path (native): a converged accumulation saved by REF_DUMP for this view (tools/qgate.py
-            // caches them), used instead of tracing; the run must match the dump's scene, camera and time
             #[cfg(not(target_arch = "wasm32"))]
-            if let Ok(path) = std::env::var("REF_LOAD") {
+            let image_key = self.image_key();
+            #[cfg(not(target_arch = "wasm32"))]
+            println!("REF_KEY {image_key}");
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Ok(dir) = std::env::var("REF_CACHE") {
+                let path = format!("{dir}/{image_key}.f32");
                 match std::fs::read(&path) {
+                    Err(_) => println!("REF_MISS {path}"),
                     Ok(b) if b.len() as u64 == t.ref_res.x as u64 * t.ref_res.y as u64 * 16 => {
                         queue.write_buffer(&t.acc, 0, &b);
                         let spp = bytemuck::cast_slice::<u8, [f32; 4]>(&b).iter().map(|v| v[3]).fold(f32::INFINITY, f32::min);
                         self.n = self.opts.max_samples.max(spp as u32);
                         self.clear = false;
-                        println!("REF_LOAD {path}: {} spp", spp as u32);
+                        println!("REF_CACHE {path}: {} spp", spp as u32);
                     }
-                    Ok(_) => eprintln!("REF_LOAD {path}: size doesn't match the {}x{} reference", t.ref_res.x, t.ref_res.y),
-                    Err(e) => eprintln!("REF_LOAD {path}: {e}"),
+                    Ok(_) => eprintln!("REF_CACHE {path}: size doesn't match the {}x{} reference", t.ref_res.x, t.ref_res.y),
                 }
             }
         }
