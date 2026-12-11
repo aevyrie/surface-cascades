@@ -125,11 +125,16 @@ roulette), `--vskip list`, `--scale`, `--novsync`, `--hud 0`. Any runtime settin
   reached 1–32 frames after it.
 
 ## Measuring quality
-- `tools/qgate.py [--scenes a,b] [--spp n] [--json out] [-- <RC args>]`: per view of the scene set, relL1,
+- Scripted renders run one at a time machine-wide: every tool that starts `surface-rc` (`tools/qgate.py`,
+  `tools/scale_test.py`, `shot.sh`, `ab.sh`, `reftest.sh`) holds `~/.cache/surface-rc/gpu.lock` while it runs
+  (`tools/gpulock.py`, `/usr/bin/lockf`), so each run gets the whole GPU and its timings are clean.
+- `tools/qgate.py [--quick] [--scenes a,b] [--spp n] [--json out] [-- <RC args>]`: per view of the scene set, relL1,
   gradL1 (relative L1 of the differences between neighbouring 8×8 block means: blockiness, probe grids, shadow
   edges), ratio (mean RC / mean reference: above 1 is energy gain) and GPU ms. Each view's reference is traced once
   (1024 spp) and cached in `~/.cache/surface-rc/ref` (`REF_DUMP` / `REF_LOAD`), so variants compare against the same
-  converged image.
+  converged image. Each line shows the change of relL1 and gradL1 from `tools/qgate_baseline.json`. `--quick`
+  measures 4 views (cornell, cove, leak-closed, sphere) at half the frames for iterating (relL1 within about 0.003
+  of a full run); the full gate runs before a commit.
 - `tools/invariants.py`: the invariants of `docs/ALGORITHM.md`: no energy gain, no probe grid or brightness bias on a
   curved surface (the `sphere` view, `tools/blocky.py`), quality no worse than
   `tools/qgate_baseline.json`, scale invariance (`tools/scale_test.py`: the scene at ×0.01 / ×1 / ×100 via

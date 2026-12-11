@@ -2,6 +2,8 @@
 # Interleaved A/B of one pass: ./ab.sh <scene> <pass> <rounds> "<label>=<env/args>" ...
 #   e.g. ./ab.sh sponza view 3 "base=" "wg16=VIEW_WG=16x4"  (tokens with '=' before any '--' are env vars)
 # Prints the per-run average and the median across rounds for each config.
+# one scripted renderer at a time, machine-wide (tools/gpulock.py)
+[ -n "$SURFACE_RC_GPU_LOCKED" ] || { mkdir -p ~/.cache/surface-rc; SURFACE_RC_GPU_LOCKED=1 exec /usr/bin/lockf -k ~/.cache/surface-rc/gpu.lock "$0" "$@"; }
 scene=$1 pass=$2 rounds=$3; shift 3
 typeset -A res
 for r in $(seq $rounds); do

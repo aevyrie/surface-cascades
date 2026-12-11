@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Quality gate over the scene set: error of the RC image against a converged path-traced reference, and GPU cost.
 
-  tools/qgate.py [--spp N] [--scenes a,b] [--json out.json] [-- <RC args, e.g. --interp fix8>]
+  tools/qgate.py [--quick] [--spp N] [--scenes a,b] [--json out.json] [-- <RC args, e.g. --interp fix8>]
+
+--quick measures the QUICK views at 200 frames instead of 400, for iterating (about 4x faster; relL1 within about 0.003
+of a full run, which is not fully converged on open scenes); the full gate runs before a commit. Each line shows the change of relL1
+and gradL1 from tools/qgate_baseline.json. Renders hold the machine-wide GPU lock (tools/gpulock.py), one at a time.
 
 Per view: relL1 (relative L1 of luminance), ratio (mean RC / mean reference luminance: > 1 is energy gain), gradL1 (relative L1 of the differences between neighbouring 8x8 block
 means: blockiness, probe grids, shadow edges) and gpu_total_ms (none when other surface-rc processes ran meanwhile: their GPU work inflates it). Surface views (a smooth curved object filling the
@@ -11,6 +15,8 @@ cached in ~/.cache/surface-rc/ref, keyed by the view, the sample count and the r
 compare against the same converged image (REF_DUMP / REF_LOAD in reference.rs).
 """
 import hashlib, json, os, re, subprocess, sys, tempfile
+
+import gpulock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(ROOT, "target", "release", "surface-rc")
@@ -30,6 +36,8 @@ VIEWS = {
     # cornell's orbiting sphere (a mover) next to the green wall, filling the view
     "sphere": ["--scene", "cornell", "--freeze-time", "0", "--target", "0.6,1.45,0", "--dist", "0.55", "--pitch", "-0.3"],
 }
+# the --quick subset: one view per kind of error (a box room with energy gain, open sky and leaks, a curved surface)
+QUICK = ["cornell", "cove", "leak-closed", "sphere"]
 # views framing one smooth curved surface: blocky.py runs on them
 SURFACE = {"sphere"}
 # sources that determine the reference image
@@ -54,11 +62,15 @@ def others():
 
 
 def run(args, env=None):
-    r = subprocess.run([EXE] + args, capture_output=True, text=True, env={**os.environ, **(env or {})})
+    """surface-rc under the GPU lock: (output, whether another surface-rc ran meanwhile)"""
+    with gpulock.gpu():
+        busy = others()
+        r = subprocess.run([EXE] + args, capture_output=True, text=True, env={**os.environ, **(env or {}), gpulock.HELD: "1"})
+        busy = max(busy, others())
     out = r.stdout + r.stderr
     if r.returncode != 0:
         sys.exit(f"surface-rc failed ({r.returncode}): {' '.join(args)}\n{out[-2000:]}")
-    return out
+    return out, busy
 
 
 def view_args(v):
@@ -79,13 +91,11 @@ def reference(v, spp, src):
     return path
 
 
-def measure(v, ref, rc_args):
+def measure(v, ref, rc_args, frames):
     shot = os.path.join(tempfile.gettempdir(), f"qgate_{os.getpid()}.png")
     rc = os.path.join(tempfile.gettempdir(), f"qgate_rc_{os.getpid()}.f32")
     env = {"REF_LOAD": ref, **({"RC_DUMP": rc} if v in SURFACE else {})}
-    busy = others()
-    out = run(view_args(v) + ["--hud", "0", "--view", "diff", "--frames", "400", "--shot", shot] + rc_args, env)
-    busy = max(busy, others())
+    out, busy = run(view_args(v) + ["--hud", "0", "--view", "diff", "--frames", str(frames), "--shot", shot] + rc_args, env)
     m = re.search(r"relL1 ([\d.]+) MRE ([\d.]+) MAE ([\d.]+) RMSE ([\d.]+) gradL1 ([\d.]+) ratio ([\d.]+)", out)
     g = re.search(r"gpu_total_ms ([\d.]+)", out)
     if not m:
@@ -112,15 +122,19 @@ def main():
     argv = argv[:argv.index("--")] if "--" in argv else argv
     opt = lambda k, d: argv[argv.index(k) + 1] if k in argv else d
     spp = int(opt("--spp", "1024"))
-    views = opt("--scenes", ",".join(VIEWS)).split(",")
+    views = opt("--scenes", ",".join(QUICK if "--quick" in argv else VIEWS)).split(",")
+    with open(os.path.join(ROOT, "tools", "qgate_baseline.json")) as f:
+        base = json.load(f)["views"]
     src = sources_hash()
     res = {}
-    print(f"{'view':12s} {'relL1':>7s} {'gradL1':>7s} {'ratio':>6s} {'gpu ms':>7s}   {' '.join(rc_args)}")
+    print(f"{'view':12s} {'relL1':>7s} {'gradL1':>7s} {'ratio':>6s} {'gpu ms':>7s}   {'d relL1':>8s} {'d gradL1':>8s}   {' '.join(rc_args)}")
     for v in views:
-        r = measure(v, reference(v, spp, src), rc_args)
+        r = measure(v, reference(v, spp, src), rc_args, 200 if "--quick" in argv else 400)
         res[v] = r
+        b = base.get(v)
+        delta = f"   {r['relL1'] - b['relL1']:+8.4f} {r['gradL1'] - b['gradL1']:+8.4f}" if b else ""
         extra = f"   blocky {r['blocky']:.4f} bias {r['bias']:+.3f}" if "blocky" in r else ""
-        print(f"{v:12s} {r['relL1']:7.4f} {r['gradL1']:7.4f} {r['ratio']:6.3f} {r['gpu_ms'] or float('nan'):7.2f}{extra}", flush=True)
+        print(f"{v:12s} {r['relL1']:7.4f} {r['gradL1']:7.4f} {r['ratio']:6.3f} {r['gpu_ms'] or float('nan'):7.2f}{delta}{extra}", flush=True)
     n = len(res)
     print(f"{'mean':12s} {sum(r['relL1'] for r in res.values()) / n:7.4f} {sum(r['gradL1'] for r in res.values()) / n:7.4f}")
     if "--json" in argv:

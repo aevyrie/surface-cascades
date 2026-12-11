@@ -1,6 +1,8 @@
 #!/bin/sh
 # Scripted render: ./shot.sh <name> <args...>  -> shots/<name>.png, shots/<name>.log
 # Runs `surface-rc <args> --shot shots/<name>.png`, kills it after $SHOT_TIMEOUT s (default 150).
+# one scripted renderer at a time, machine-wide (tools/gpulock.py)
+[ -n "$SURFACE_RC_GPU_LOCKED" ] || { mkdir -p ~/.cache/surface-rc; SURFACE_RC_GPU_LOCKED=1 exec /usr/bin/lockf -k ~/.cache/surface-rc/gpu.lock "$0" "$@"; }
 cd "$(dirname "$0")"
 name=$1; shift
 ./target/release/surface-rc "$@" --shot "shots/$name.png" > "shots/$name.log" 2>&1 &

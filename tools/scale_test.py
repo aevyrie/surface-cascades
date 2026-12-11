@@ -5,6 +5,8 @@ scaled together), takes the mean of the 4 converged frames of a ghost run withou
 luminance against scale 1 (with the noise floor: one converged frame against the others' mean), plus GPU ms from a
 timed run. A renderer without absolute length constants gives relL1 near the floor and equal cost."""
 import os, struct, subprocess, sys
+
+from gpulock import run
 from array import array
 
 SCALES = ["0.01", "1", "100"]
@@ -31,11 +33,11 @@ def main():
             p = os.path.join(out, f"{sc}_{k}")
             common = [exe, "--scene", sc, "--world-scale", k, "--hud", "0", "--bloom", "0"]
             for _ in range(2):   # a raw capture is occasionally dropped: run again
-                subprocess.run(common + ["--ghost", f"cam=0:{p}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                run(common + ["--ghost", f"cam=0:{p}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if all(os.path.exists(f"{p}_conv_{i}.f16") for i in range(4)):
                     break
             conv[k] = [load(f"{p}_conv_{i}.f16") for i in range(4)]
-            r = subprocess.run(common + ["--frames", "240", "--shot", p + ".png"], capture_output=True, text=True)
+            r = run(common + ["--frames", "240", "--shot", p + ".png"], capture_output=True, text=True)
             ms[k] = next((float(l.split()[-1]) for l in (r.stdout + r.stderr).splitlines() if "gpu_total_ms" in l), float("nan"))
         ref = mean(conv["1"])
         floor = rel(conv["1"][0], mean(conv["1"][1:]))

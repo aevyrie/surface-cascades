@@ -4,6 +4,8 @@
 # and checks the accumulated radiance (REF_DUMP, f32 rgba) is bit-identical across them.
 #   ./reftest.sh [spp=8]            house (baked / analytic / hybrid), sponza (baked / clipmap / coarser voxels)
 #   ./reftest.sh 8 <scene> -- <variant args> -- <variant args> ...
+# one scripted renderer at a time, machine-wide (tools/gpulock.py)
+[ -n "$SURFACE_RC_GPU_LOCKED" ] || { mkdir -p ~/.cache/surface-rc; SURFACE_RC_GPU_LOCKED=1 exec /usr/bin/lockf -k ~/.cache/surface-rc/gpu.lock "$0" "$@"; }
 spp=${1:-8}; shift 2>/dev/null
 out=${TMPDIR:-/tmp}/reftest_$$; mkdir -p $out
 fail=0
