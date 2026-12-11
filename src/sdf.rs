@@ -34,9 +34,9 @@ pub struct BakedGpu {
 }
 
 pub struct SdfProvider {
-    /// Defines `map(p) -> vec2f` (static ∪ dynamic), `calc_n(p)`, `trace(ro, rd, tmin, tmax) -> f32` (-1 = miss),
+    /// Shader file (src/shaders) defining `map(p) -> vec2f` (static ∪ dynamic), `calc_n(p)`, `trace(ro, rd, tmin, tmax) -> f32` (-1 = miss),
     /// plus `sdf_baked()`/`mesh_material()` for mesh scenes.
-    pub wgsl: String,
+    pub wgsl: &'static str,
     /// CPU distance to static geometry (snapper/linker).
     pub sdf: Box<SdfFn>,
     pub baked: Option<BakedGpu>,
@@ -78,7 +78,7 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
         if analytic {
             println!("sdf: analytic");
             return SdfProvider {
-                wgsl: include_str!("shaders/sdf_analytic.wgsl").into(),
+                wgsl: "sdf_analytic.wgsl",
                 sdf: Box::new(scene.sdf),
                 baked: None,
                 mesh_mats: vec![],
@@ -95,7 +95,7 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
         let mut p = baked_provider(vol, vec![], false);
         if o.mode == "hybrid" {
             println!("sdf: hybrid (baked far, exact scene_static within 2 voxels)");
-            p.wgsl = include_str!("shaders/sdf_hybrid.wgsl").into();
+            p.wgsl = "sdf_hybrid.wgsl";
         }
         return p;
     };
@@ -291,7 +291,7 @@ fn clipmap_provider(scene: &Scene, mesh: &crate::mesh::TriMesh, outside: &[Vec3]
     let cam0 = scene.camera.eye.unwrap_or(scene.camera.target);
     let mover_sdfs = mover_sdfs(&lib, &mv);
     SdfProvider {
-        wgsl: include_str!("shaders/sdf_clip.wgsl").into(),
+        wgsl: "sdf_clip.wgsl",
         sdf: Box::new(move |p| cpu.eval(p)),
         baked: None,
         mesh_mats: vec![],
@@ -317,7 +317,7 @@ fn baked_provider(vol: Arc<Volume>, mesh_mats: Vec<[f32; 8]>, has_mat: bool) -> 
     };
     let v = vol.clone();
     SdfProvider {
-        wgsl: include_str!("shaders/sdf_baked.wgsl").into(),
+        wgsl: "sdf_baked.wgsl",
         sdf: Box::new(move |p| v.sample(p)),
         baked: Some(baked),
         mesh_mats,

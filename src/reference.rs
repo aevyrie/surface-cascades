@@ -175,10 +175,10 @@ struct Target {
 pub static REF_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct Reference {
-    trace_pipe: wgpu::ComputePipeline,
+    trace_pipe: Pipe<wgpu::ComputePipeline>,
     trace_layout: wgpu::BindGroupLayout,
-    comp_pipe: wgpu::ComputePipeline,
-    err_pipe: wgpu::ComputePipeline,
+    comp_pipe: Pipe<wgpu::ComputePipeline>,
+    err_pipe: Pipe<wgpu::ComputePipeline>,
     comp_layout: wgpu::BindGroupLayout,
     band_u: wgpu::Buffer,
     comp_u: wgpu::Buffer,
@@ -230,11 +230,14 @@ impl Reference {
     ) -> Self {
         // Shader: common + fields + scene_lib + the scene's WGSL + reference.wgsl. No SDF provider: the reference
         // defines the mesh-scene hooks (sdf_baked, mesh_material, sdf_mesh_movers) itself, with no fields behind them.
-        const MV: &str = "fn sdf_mesh_movers(p: vec3f) -> vec2f {";
-        let fields = include_str!("shaders/fields.wgsl");
-        assert!(fields.contains(MV), "sdf_mesh_movers missing from fields.wgsl");
-        let fields = fields.replace(MV, "fn sdf_mesh_movers_fields(p: vec3f) -> vec2f {");
-        let src = [crate::solver::COMMON_WGSL, &fields, crate::solver::SCENE_LIB_WGSL, scene.wgsl, include_str!("shaders/reference.wgsl")].join("\n");
+        let scene_wgsl = scene.wgsl;
+        let trace_src = move || {
+            const MV: &str = "fn sdf_mesh_movers(p: vec3f) -> vec2f {";
+            let fields = src("fields.wgsl");
+            assert!(fields.contains(MV), "sdf_mesh_movers missing from fields.wgsl");
+            let fields = fields.replace(MV, "fn sdf_mesh_movers_fields(p: vec3f) -> vec2f {");
+            [&*src("common.wgsl"), &fields, &src("scene_lib.wgsl"), scene_wgsl, &src("reference.wgsl")].join("\n")
+        };
 
         // Geometry: static mesh BVH + one BVH per mesh mover (local frame), materials, all in one storage buffer.
         let t0 = bevy::platform::time::Instant::now();
@@ -352,15 +355,15 @@ impl Reference {
             "reference g1",
             &[storage_entry(0, false), dyn_uniform_entry(1, std::mem::size_of::<RefU>() as u64), storage_entry(2, true), uniform_entry(3), tex_entry, sampler_entry(5)],
         );
-        let trace_pipe = compute_pipeline(device, "reference", &src, &[g0_layout, &trace_layout]);
+        let trace_pipe = compute_pipeline(device, "reference", trace_src, &[g0_layout, &trace_layout]);
         let comp_layout = layout(
             device,
             "composite",
             &[storage_tex_entry(0, wgpu::TextureFormat::Rgba16Float), storage_entry(1, true), storage_entry(2, true), uniform_entry(3), storage_entry(4, false)],
         );
-        let src = include_str!("shaders/composite.wgsl");
-        let comp_pipe = compute_pipeline_entry(device, "composite", src, "main", &[&comp_layout]);
-        let err_pipe = compute_pipeline_entry(device, "ref error", src, "err_main", &[&comp_layout]);
+        let comp_src = || src("composite.wgsl").to_string();
+        let comp_pipe = compute_pipeline_entry(device, "composite", comp_src, "main", &[&comp_layout]);
+        let err_pipe = compute_pipeline_entry(device, "ref error", comp_src, "err_main", &[&comp_layout]);
         let band_u = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("reference bands"),
             size: BAND_STRIDE * MAX_BANDS as u64,
@@ -527,7 +530,8 @@ impl Reference {
         if time_dep {
             put(&[f.time_ms as f32]);
         }
-        key.extend([t.ref_res.x, t.ref_res.y]);
+        // a rebuilt tracer (shader reload) restarts the accumulation
+        key.extend([t.ref_res.x, t.ref_res.y, self.trace_pipe.version()]);
         // mesh movers at the current time (their poses are in the key through time_dep: scenes with movers)
         if !self.movers.is_empty() {
             let st = SceneTime { time_ms: f.time_ms, light_on: f.light_on };
@@ -619,15 +623,13 @@ impl Reference {
     /// Trace this frame's bands (after the view pass), then composite (before the overlay).
     pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup) {
         let Some(t) = &self.target else { return };
-        if !self.active {
-            return;
-        }
+        let (true, Some(trace_pipe), Some(comp_pipe), Some(err_pipe)) = (self.active, self.trace_pipe.get(), self.comp_pipe.get(), self.err_pipe.get()) else { return };
         if std::mem::take(&mut self.clear) {
             enc.clear_buffer(&t.acc, 0, None);
         }
         if !self.bands.is_empty() {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("reference"), timestamp_writes: timer.writes("reference") });
-            pass.set_pipeline(&self.trace_pipe);
+            pass.set_pipeline(&trace_pipe);
             pass.set_bind_group(0, g0, &[]);
             for (i, (_, rows)) in self.bands.iter().enumerate() {
                 pass.set_bind_group(1, &t.bg_trace, &[(i as u64 * BAND_STRIDE) as u32]);
@@ -636,7 +638,7 @@ impl Reference {
         }
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("composite"), timestamp_writes: timer.writes("composite") });
-            pass.set_pipeline(&self.comp_pipe);
+            pass.set_pipeline(&comp_pipe);
             pass.set_bind_group(0, &t.bg_comp, &[]);
             pass.dispatch_workgroups(t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1);
         }
@@ -657,7 +659,7 @@ impl Reference {
             self.err_frame = 0;
             {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ref error"), timestamp_writes: None });
-                pass.set_pipeline(&self.err_pipe);
+                pass.set_pipeline(&err_pipe);
                 pass.set_bind_group(0, &t.bg_comp, &[]);
                 pass.dispatch_workgroups(t.res.x.div_ceil(8).div_ceil(8), t.res.y.div_ceil(8).div_ceil(8), 1);
             }

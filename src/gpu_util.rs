@@ -3,6 +3,8 @@
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
+pub use crate::shaders::{src, Pipe};
+
 /// Per-frame uniform, mirrors `struct Frame` in shaders/common.wgsl (624 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -153,36 +155,39 @@ pub fn uniform_init<T: Pod>(device: &wgpu::Device, label: &str, data: &T) -> wgp
     })
 }
 
+/// Compute pipeline with entry point `main` from a composed source (see `shaders::Pipe`).
 pub fn compute_pipeline(
     device: &wgpu::Device,
     label: &str,
-    source: &str,
+    source: impl Fn() -> String + Send + Sync + 'static,
     layouts: &[&wgpu::BindGroupLayout],
-) -> wgpu::ComputePipeline {
+) -> Pipe<wgpu::ComputePipeline> {
     compute_pipeline_entry(device, label, source, "main", layouts)
 }
 
 pub fn compute_pipeline_entry(
     device: &wgpu::Device,
     label: &str,
-    source: &str,
+    source: impl Fn() -> String + Send + Sync + 'static,
     entry: &str,
     layouts: &[&wgpu::BindGroupLayout],
-) -> wgpu::ComputePipeline {
-    let module = shader_module(device, label, source);
+) -> Pipe<wgpu::ComputePipeline> {
     let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(|l| Some(*l)).collect();
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
         bind_group_layouts: &layouts,
         immediate_size: 0,
     });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&pl),
-        module: &module,
-        entry_point: Some(entry),
-        compilation_options: Default::default(),
-        cache: None,
+    let (label_s, entry) = (label.to_string(), entry.to_string());
+    Pipe::new(device, label, source, move |device, module| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(&label_s),
+            layout: Some(&pl),
+            module,
+            entry_point: Some(&entry),
+            compilation_options: Default::default(),
+            cache: None,
+        })
     })
 }
 
@@ -208,12 +213,4 @@ pub fn dispatch_1d(pass: &mut wgpu::ComputePass, count: u32) {
 
 /// WGSL module, without naga's runtime checks (bounds checks, forced loop bounding): they cost ~20% of the view
 /// pass on Metal (sponza). All shader loops here are bounded. Env `WGSL_CHECKED=1` restores them.
-pub fn shader_module(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModule {
-    let desc = wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) };
-    if std::env::var("WGSL_CHECKED").as_deref() != Ok("1") {
-        // SAFETY: our own shaders, all loops bounded; an out-of-bounds access would be a bug either way
-        unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
-    } else {
-        device.create_shader_module(desc)
-    }
-}
+pub use shader_registry::shader_module;

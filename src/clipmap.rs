@@ -106,7 +106,7 @@ struct Clip {
     levels: Vec<Level>,
     bvh: Bvh,
     statics: Vec<usize>,
-    pipe: wgpu::ComputePipeline,
+    pipe: Pipe<wgpu::ComputePipeline>,
     g0: wgpu::BindGroup,
     l1: wgpu::BindGroupLayout,
     region_u: wgpu::Buffer,
@@ -224,7 +224,7 @@ impl FieldGpu {
             let pipe = compute_pipeline(
                 device,
                 "clip composite",
-                &format!("{}\n{}", include_str!("shaders/fields.wgsl"), include_str!("shaders/clip_composite.wgsl")),
+                || format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl")),
                 &[&l0, &l1, &l2],
             );
             let g0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -429,11 +429,9 @@ impl FieldGpu {
     /// Composite this frame's clipmap regions (before the solver).
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         let Some(clip) = &self.clip else { return };
-        if clip.regions.is_empty() {
-            return;
-        }
+        let (false, Some(pipe)) = (clip.regions.is_empty(), clip.pipe.get()) else { return };
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sdf update"), timestamp_writes: timer.writes("sdf update") });
-        pass.set_pipeline(&clip.pipe);
+        pass.set_pipeline(&pipe);
         pass.set_bind_group(0, &clip.g0, &[]);
         for (r, (li, a, b)) in clip.regions.iter().enumerate() {
             let Some(bg) = &clip.levels[*li].bg else { continue };

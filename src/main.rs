@@ -20,6 +20,7 @@ mod reference;
 mod render;
 mod scenes;
 mod sdf;
+mod shaders;
 mod snapper;
 mod solver;
 mod state;
@@ -354,6 +355,7 @@ fn web_limits() -> bevy::render::settings::WgpuLimits {
 }
 
 fn run(args: Args) {
+    shaders::init();
     let mut scene = scenes::find(&args.scene).unwrap_or_else(|| {
         let keys: Vec<_> = scenes::registry().iter().map(|s| s.key).collect();
         panic!("unknown scene '{}', available: {}", args.scene, keys.join(", "))
@@ -399,6 +401,9 @@ fn run(args: Args) {
     let shot_mode = args.opts.shot.is_some() || args.opts.bench.is_some();
     // scripted runs (shots, benches, ghost tests, fixed frame counts) open without taking focus from the user
     let scripted = shot_mode || args.opts.ghost.is_some() || cli_args().iter().any(|a| a == "--frames");
+    if !scripted && cfg!(not(target_arch = "wasm32")) {
+        shaders::watch();
+    }
     let mut view_cfg = viewer::ViewerConfig::new(&scene, init.info.clone(), args.scale, build_ms, args.opts);
     // scripted runs render headless: no window or surface (an unfocused or occluded window gets its presentation
     // throttled by the OS, which stalls the run); the output image is read back offscreen

@@ -1,0 +1,10 @@
+[package]
+name = "shader-registry"
+version = "0.1.0"
+edition = "2024"
+description = "WGSL sources by file name, and pipelines rebuilt when a file they read changes"
+publish = false
+
+[dependencies]
+wgpu = { version = "30", default-features = false, features = ["wgsl"] }
+futures-lite = "2"

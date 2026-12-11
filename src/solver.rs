@@ -18,9 +18,31 @@ use crate::snapper::Level;
 use bevy::prelude::Resource;
 use bytemuck::{Pod, Zeroable};
 
-pub const COMMON_WGSL: &str = include_str!("shaders/common.wgsl");
-pub const SCENE_LIB_WGSL: &str = include_str!("shaders/scene_lib.wgsl");
-pub const LOOKUP_WGSL: &str = include_str!("shaders/lookup.wgsl");
+/// The shader prelude every GI pass builds on: common + fields + scene_lib + the scene's WGSL + the SDF provider +
+/// mover_common + lookup, specialized for this scene (STATIC_LIGHTS, and the LIGHT_CUT override).
+#[derive(Clone)]
+pub struct Prelude {
+    pub scene: &'static str,
+    /// SDF provider file (shaders/sdf_*.wgsl)
+    pub sdf: &'static str,
+    /// STATIC_LIGHTS (lookup.wgsl), decided by `static_lights`
+    pub static_lights: bool,
+}
+
+impl Prelude {
+    pub fn text(&self) -> String {
+        const SL: &str = "const STATIC_LIGHTS: bool = true;";
+        let s = [&*src("common.wgsl"), &src("fields.wgsl"), &src("scene_lib.wgsl"), self.scene, &src(self.sdf), &src("mover_common.wgsl"), &src("lookup.wgsl")].join("\n");
+        assert!(s.contains(SL), "STATIC_LIGHTS line missing from lookup.wgsl");
+        let s = s.replace(SL, &format!("const STATIC_LIGHTS: bool = {};", self.static_lights));
+        // LIGHT_CUT=x overrides the negligible-light cutoff (lookup.wgsl; 0 = every light, A/B)
+        match std::env::var("LIGHT_CUT").ok().and_then(|v| v.parse::<f32>().ok()) {
+            Some(c) => s.replace("const LIGHT_CUT: f32 = .004;", &format!("const LIGHT_CUT: f32 = {c:?};")),
+            None => s,
+        }
+    }
+}
+
 /// Merge/interpolation modes, indexed by frame.interp.
 pub const INTERP_MODES: [&str; 5] = ["plain", "vis", "fix", "fix8", "seam"];
 
@@ -38,7 +60,7 @@ pub struct CascadeInfo {
 /// CPU-side data handed to the render world once.
 #[derive(Resource)]
 pub struct SolverInit {
-    pub prelude: String,
+    pub prelude: Prelude,
     pub info: Vec<CascadeInfo>,
     pub pos: Vec<Vec<[f32; 4]>>,
     pub nrm: Vec<Vec<[f32; 4]>>,
@@ -91,22 +113,7 @@ pub fn cascade_info(scene: &Scene, levels: &[Level]) -> Vec<CascadeInfo> {
 }
 
 pub fn build_init(scene: &Scene, sdf: SdfProvider, levels: &[Level], links: Vec<Links>) -> SolverInit {
-    let prelude =
-        [
-            COMMON_WGSL,
-            include_str!("shaders/fields.wgsl"),
-            SCENE_LIB_WGSL,
-            scene.wgsl,
-            &sdf.wgsl,
-            include_str!("shaders/mover_common.wgsl"),
-            LOOKUP_WGSL,
-        ]
-        .join("\n");
-    // LIGHT_CUT=x overrides the negligible-light cutoff (lookup.wgsl; 0 = every light, A/B)
-    let prelude = match std::env::var("LIGHT_CUT").ok().and_then(|v| v.parse::<f32>().ok()) {
-        Some(c) => prelude.replace("const LIGHT_CUT: f32 = .004;", &format!("const LIGHT_CUT: f32 = {c:?};")),
-        None => prelude,
-    };
+    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, static_lights: true };
     let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
     SolverInit {
         prelude,
@@ -203,7 +210,7 @@ pub struct CascadeGpu {
 
 pub struct Solver {
     /// shader prelude, specialized (STATIC_LIGHTS) for this scene; every pass builds on it
-    pub prelude: String,
+    pub prelude: Prelude,
     pub cascades: Vec<CascadeGpu>,
     pub frame: wgpu::Buffer,
     pub g0_layout: wgpu::BindGroupLayout,
@@ -213,8 +220,8 @@ pub struct Solver {
     g0_casc: wgpu::BindGroup,
     /// irradiance pass: probe data is the output, so group 0 gets a dummy there
     g0_irr: wgpu::BindGroup,
-    casc_pipe: wgpu::ComputePipeline,
-    irr_pipe: wgpu::ComputePipeline,
+    casc_pipe: Pipe<wgpu::ComputePipeline>,
+    irr_pipe: Pipe<wgpu::ComputePipeline>,
     irr_bg: wgpu::BindGroup,
     /// group 0 with a dummy for the mover data (mover irradiance pass writes it)
     g0_mv: wgpu::BindGroup,
@@ -224,7 +231,7 @@ pub struct Solver {
     irr_bg_near: wgpu::BindGroup,
     irr_u: wgpu::Buffer,
     irr_u_near: wgpu::Buffer,
-    near_pipe: wgpu::ComputePipeline,
+    near_pipe: Pipe<wgpu::ComputePipeline>,
     near_bg: wgpu::BindGroup,
     near_u: wgpu::Buffer,
     work: wgpu::Buffer,
@@ -257,7 +264,7 @@ pub struct Solver {
 
 impl Solver {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, init: &SolverInit) -> Self {
-        let prelude = &specialize_static_lights(device, queue, &init.prelude, init.mesh_mats.len());
+        let prelude = Prelude { static_lights: static_lights(device, queue, &init.prelude, init.mesh_mats.len()), ..init.prelude.clone() };
         let frame = uniform_init(device, "frame", &FrameUniform::zeroed());
         let g0_layout = layout(
             device,
@@ -493,25 +500,25 @@ impl Solver {
             crate::lod::Lod::new(&lv, &par, init.bounds.0)
         };
 
+        let p = prelude.clone();
         let casc_pipe = compute_pipeline(
             device,
             "cascade",
             // ray hits on a mover take its irradiance from the mover's own probes (as the viewer does), not from world
             // probes, which see the mover itself: a bright mover would light itself (gi-showcase reflector card: red 2x)
-            &format!("{}\n{}\n{}", prelude.replace(crate::movers::MOVER_STUB, include_str!("shaders/mover_lookup.wgsl")), include_str!("shaders/hit.wgsl"), include_str!("shaders/cascade.wgsl"))
-                .replace("const CONE_K: f32 = 0.;", &format!("const CONE_K: f32 = {:?};", std::env::var("CASC_CONE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0))),
+            move || {
+                format!("{}\n{}\n{}", p.text().replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl")), src("hit.wgsl"), src("cascade.wgsl"))
+                    .replace("const CONE_K: f32 = 0.;", &format!("const CONE_K: f32 = {:?};", std::env::var("CASC_CONE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0)))
+            },
             &[&g0_layout, &casc_layout],
         );
-        let irr_pipe = compute_pipeline(
-            device,
-            "irradiance",
-            &format!("{}\n{}", prelude, include_str!("shaders/irradiance.wgsl")),
-            &[&g0_layout, &irr_layout],
-        );
+        let p = prelude.clone();
+        let irr_pipe = compute_pipeline(device, "irradiance", move || format!("{}\n{}", p.text(), src("irradiance.wgsl")), &[&g0_layout, &irr_layout]);
+        let p = prelude.clone();
         let near_pipe = compute_pipeline(
             device,
             "near field",
-            &format!("{}\n{}\n{}", prelude, include_str!("shaders/hit.wgsl"), include_str!("shaders/near_field.wgsl")),
+            move || format!("{}\n{}\n{}", p.text(), src("hit.wgsl"), src("near_field.wgsl")),
             &[&g0_layout, &near_layout],
         );
         movers.build_passes(device, &prelude, &g0_layout);
@@ -522,7 +529,7 @@ impl Solver {
         };
 
         Self {
-            prelude: prelude.clone(),
+            prelude,
             cascades,
             frame,
             g0_layout,
@@ -665,6 +672,7 @@ impl Solver {
     /// Encode one solver update: cascades top-down, then probe integration (and, with LOD, the near field of the
     /// coarse probes). Mode 1 ('vis') uses the visibility-masked parent weights, every other mode the plain ones.
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, interp: u32) {
+        let (Some(casc_pipe), Some(irr_pipe), Some(near_pipe)) = (self.casc_pipe.get(), self.irr_pipe.get(), self.near_pipe.get()) else { return };
         let vis = interp == 1;
         let lod = match &self.plan {
             Plan::Lod { seg, irr, near } => Some((seg, *irr, *near)),
@@ -687,7 +695,7 @@ impl Solver {
                 label: Some(&label),
                 timestamp_writes: timer.writes(&label),
             });
-            pass.set_pipeline(&self.casc_pipe);
+            pass.set_pipeline(&casc_pipe);
             pass.set_bind_group(0, &self.g0_casc, &[]);
             pass.set_bind_group(1, if vis { &c.bg_vis } else { &c.bg_plain }, &[]);
             dispatch_1d(&mut pass, count);
@@ -701,7 +709,7 @@ impl Solver {
                 label: Some("irradiance"),
                 timestamp_writes: timer.writes("irradiance"),
             });
-            pass.set_pipeline(&self.irr_pipe);
+            pass.set_pipeline(&irr_pipe);
             pass.set_bind_group(0, &self.g0_irr, &[]);
             pass.set_bind_group(1, &self.irr_bg, &[]);
             dispatch_1d(&mut pass, irr_count);
@@ -717,7 +725,7 @@ impl Solver {
                     label: Some("near field"),
                     timestamp_writes: timer.writes("near field"),
                 });
-                pass.set_pipeline(&self.near_pipe);
+                pass.set_pipeline(&near_pipe);
                 pass.set_bind_group(0, &self.g0, &[]);
                 pass.set_bind_group(1, &self.near_bg, &[]);
                 dispatch_1d(&mut pass, near * 64);
@@ -726,7 +734,7 @@ impl Solver {
                 label: Some("near irradiance"),
                 timestamp_writes: timer.writes("near irradiance"),
             });
-            pass.set_pipeline(&self.irr_pipe);
+            pass.set_pipeline(&irr_pipe);
             pass.set_bind_group(0, &self.g0_irr, &[]);
             pass.set_bind_group(1, &self.irr_bg_near, &[]);
             dispatch_1d(&mut pass, near);
@@ -778,7 +786,7 @@ fn baked_textures(
 fn bake_ids(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    prelude: &str,
+    prelude: &Prelude,
     g0_layout: &wgpu::BindGroupLayout,
     g0_dummy: &wgpu::BindGroup,
     b: &crate::sdf::BakedGpu,
@@ -798,7 +806,8 @@ fn bake_ids(
     let l1 = layout(device, "bake ids group1", &[uniform_entry(0), tex_entry]);
     let view = mat.create_view(&Default::default());
     let bg = bind_group(device, "bake ids", &l1, &[u.as_entire_binding(), wgpu::BindingResource::TextureView(&view)]);
-    let pipe = compute_pipeline(device, "bake ids", &format!("{prelude}\n{}", include_str!("shaders/sdf_bake_ids.wgsl")), &[g0_layout, &l1]);
+    let p = prelude.clone();
+    let pipe = compute_pipeline(device, "bake ids", move || format!("{}\n{}", p.text(), src("sdf_bake_ids.wgsl")), &[g0_layout, &l1]).get().expect("bake ids pipeline");
     let mut enc = device.create_command_encoder(&Default::default());
     {
         let mut pass = enc.begin_compute_pass(&Default::default());
@@ -813,14 +822,13 @@ fn bake_ids(
 /// STATIC_LIGHTS (lookup.wgsl): can a static surface be a direct light? soft_shadow looks up the static material id
 /// only if so. Decided once with a one-invocation pass that runs the scene's own is_direct_light over every static
 /// id (mesh scenes: the material indices; analytic scenes: 0..999, dynamic ids start at 1000).
-fn specialize_static_lights(device: &wgpu::Device, queue: &wgpu::Queue, prelude: &str, n_mesh_mats: usize) -> String {
-    const LINE: &str = "const STATIC_LIGHTS: bool = true;";
-    assert!(prelude.contains(LINE), "STATIC_LIGHTS line missing from lookup.wgsl");
+fn static_lights(device: &wgpu::Device, queue: &wgpu::Queue, prelude: &Prelude, n_mesh_mats: usize) -> bool {
     if cfg!(target_arch = "wasm32") {
         // the web can't block on a readback: keep the conservative (always correct) default
-        return prelude.to_string();
+        return true;
     }
     let n = if n_mesh_mats > 0 { n_mesh_mats } else { 1000 };
+    let prelude = Prelude { static_lights: true, ..prelude.clone() }.text();
     let src = format!(
         "{prelude}\n@group(3) @binding(0) var<storage, read_write> sl_out: array<u32>;\n\
          @compute @workgroup_size(1) fn sl_main() {{ var any = 0u; for (var i = 0u; i < {n}u; i++) {{ if (is_direct_light(f32(i))) {{ any = 1u; }} }} sl_out[0] = any; }}"
@@ -854,5 +862,5 @@ fn specialize_static_lights(device: &wgpu::Device, queue: &wgpu::Queue, prelude:
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
     let any = bytemuck::cast_slice::<u8, u32>(&rb.slice(..).get_mapped_range().expect("static lights mapped"))[0] != 0;
     println!("static direct lights: {} ({} static ids checked)", if any { "yes (soft shadows look up static ids)" } else { "none (soft shadows skip id lookups)" }, n);
-    prelude.replace(LINE, &format!("const STATIC_LIGHTS: bool = {any};"))
+    any
 }

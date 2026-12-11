@@ -118,9 +118,9 @@ pub struct MoverGpu {
 }
 
 struct Passes {
-    link_pipe: wgpu::ComputePipeline,
-    casc_pipe: wgpu::ComputePipeline,
-    irr_pipe: wgpu::ComputePipeline,
+    link_pipe: Pipe<wgpu::ComputePipeline>,
+    casc_pipe: Pipe<wgpu::ComputePipeline>,
+    irr_pipe: Pipe<wgpu::ComputePipeline>,
     link_bg: wgpu::BindGroup,
     casc_bg: wgpu::BindGroup,
     irr_bg: wgpu::BindGroup,
@@ -161,18 +161,20 @@ impl MoverGpu {
     }
 
     /// Pipelines (need the solver prelude and group-0 layout).
-    pub fn build_passes(&mut self, device: &wgpu::Device, prelude: &str, g0_layout: &wgpu::BindGroupLayout) {
+    pub fn build_passes(&mut self, device: &wgpu::Device, prelude: &crate::solver::Prelude, g0_layout: &wgpu::BindGroupLayout) {
         if self.m == 0 {
             return;
         }
         let l1 = layout(device, "mover link g1", &[storage_entry(0, false)]);
         let l2 = layout(device, "mover casc g1", &[storage_entry(0, true), storage_entry(1, false)]);
-        let hit = include_str!("shaders/hit.wgsl");
-        let mk = |label: &str, src: &str, l: &wgpu::BindGroupLayout| compute_pipeline(device, label, &format!("{prelude}\n{hit}\n{src}"), &[g0_layout, l]);
+        let mk = |label: &str, file: &'static str, l: &wgpu::BindGroupLayout| {
+            let p = prelude.clone();
+            compute_pipeline(device, label, move || format!("{}\n{}\n{}", p.text(), src("hit.wgsl"), src(file)), &[g0_layout, l])
+        };
         self.passes = Some(Passes {
-            link_pipe: mk("mover link", include_str!("shaders/mover_link.wgsl"), &l1),
-            casc_pipe: mk("mover cascade", include_str!("shaders/mover_casc.wgsl"), &l2),
-            irr_pipe: mk("mover irradiance", include_str!("shaders/mover_irr.wgsl"), &l2),
+            link_pipe: mk("mover link", "mover_link.wgsl", &l1),
+            casc_pipe: mk("mover cascade", "mover_casc.wgsl", &l2),
+            irr_pipe: mk("mover irradiance", "mover_irr.wgsl", &l2),
             link_bg: bind_group(device, "mover link", &l1, &[self.link.as_entire_binding()]),
             casc_bg: bind_group(device, "mover casc", &l2, &[self.link.as_entire_binding(), self.rad.as_entire_binding()]),
             irr_bg: bind_group(device, "mover irr", &l2, &[self.rad.as_entire_binding(), self.data.as_entire_binding()]),
@@ -210,17 +212,18 @@ impl MoverGpu {
     /// `g0` = group 0 with everything real; `g0_mv` = the same with a dummy in place of the mover data buffer.
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup, g0_mv: &wgpu::BindGroup) {
         let (Some(p), true) = (&self.passes, self.active) else { return };
+        let (Some(link_pipe), Some(casc_pipe), Some(irr_pipe)) = (p.link_pipe.get(), p.casc_pipe.get(), p.irr_pipe.get()) else { return };
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("movers"), timestamp_writes: timer.writes("movers") });
-        pass.set_pipeline(&p.link_pipe);
+        pass.set_pipeline(&link_pipe);
         pass.set_bind_group(0, g0, &[]);
         pass.set_bind_group(1, &p.link_bg, &[]);
         dispatch_1d(&mut pass, self.m);
-        pass.set_pipeline(&p.casc_pipe);
+        pass.set_pipeline(&casc_pipe);
         pass.set_bind_group(1, &p.casc_bg, &[]);
         dispatch_1d(&mut pass, self.m * self.r0 * self.r0);
         drop(pass);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("movers irr"), timestamp_writes: None });
-        pass.set_pipeline(&p.irr_pipe);
+        pass.set_pipeline(&irr_pipe);
         pass.set_bind_group(0, g0_mv, &[]);
         pass.set_bind_group(1, &p.irr_bg, &[]);
         dispatch_1d(&mut pass, self.m);
