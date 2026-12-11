@@ -40,8 +40,9 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
 - **Geometry** is a signed distance field: analytic scenes are baked to a volume (or traced exactly); glTF scenes
   are baked on the CPU, or composited into camera-centred clipmaps from per-part brick fields. Primary visibility
   for meshes is rasterized.
-- **Moving objects** carry their own object-space probes (`movers.rs`), used for every lookup on the mover,
-  including cascade ray hits, so a bright mover doesn't light itself through world probes.
+- **Moving objects** carry their own object-space cascades (`movers.rs`): probe levels with the world cascade's
+  spacing ratios, directions and intervals, the top one merging into the world level above it. Level 0 is used for
+  every lookup on the mover, including cascade ray hits, so a bright mover doesn't light itself through world probes.
 - **Reference.** A progressive path tracer (`reference.rs`) traces the true scene (exact analytic SDF, or triangle
   BVHs for meshes), independent of every real-time structure, for split/diff views and error stats.
 
@@ -135,6 +136,8 @@ roulette), `--vskip list`, `--scale`, `--novsync`, `--hud 0`. Any runtime settin
 - **Bias:** `REF_DUMP=ref.f32 RC_DUMP=rc.f32` (with `--view diff`) write the linear reference and RC images
   (rgba32f) when the reference reaches `--ref-samples`; compare means per channel. Screenshots are tone-mapped and
   hide large errors in bright regions.
+- `./blockgate.sh`: is the probe grid visible? Frames cornell's mover sphere, and `blocky.py` measures the RC
+  luminance on it about a smooth fit (the reference's is smooth there, up to its noise). Fails above 0.07.
 - `./reftest.sh` checks the reference is bit-identical across `--sdf` modes and resolutions.
 - `./ab.sh` interleaves whole runs for timing A/Bs; `VIEW_AB='from=>to'` compiles a B view pipeline from a text
   substitution and alternates it frame by frame (same clocks and contention).
