@@ -66,22 +66,25 @@ const DBG0: &str = "const DBG: u32 = 0u;";
 const PRIM0: &str = "const PRIMARY: u32 = 0u;";
 const WG0: &str = "@compute @workgroup_size(8, 8)   // the viewer rewrites this line (VIEW_WG)";
 
+/// Composes the view source (viewer prelude + view.wgsl), before the per-pipeline specialization.
+type ViewSrc = std::sync::Arc<dyn Fn() -> String + Send + Sync>;
+
 pub struct ViewPasses {
     view_layout: wgpu::BindGroupLayout,
     ov_layout: wgpu::BindGroupLayout,
-    /// view pipelines specialized per (debug view, primary mode), compiled on first use; `view_src` is the full source with the specialization lines to rewrite
-    view_pipes: std::collections::HashMap<(u32, u32, bool), wgpu::ComputePipeline>,
+    /// view pipelines specialized per (debug view, primary mode), compiled on first use; `view_src` composes the full source with the specialization lines to rewrite
+    view_pipes: std::collections::HashMap<(u32, u32, bool), Pipe<wgpu::ComputePipeline>>,
     /// quarter-rate near trace (view.wgsl near_main), compiled with the first view pipeline
-    near_pipe: Option<wgpu::ComputePipeline>,
+    near_pipe: Option<Pipe<wgpu::ComputePipeline>>,
     /// in-process A/B (env VIEW_AB='from=>to' source substitution and/or VIEW_WG_B=XxY): odd frames run the B
     /// pipeline, timed as "view B", so both variants see the same clocks and GPU contention
     view_ab: Option<(String, String, (u32, u32))>,
     view_b: bool,
-    view_src: String,
+    view_src: ViewSrc,
     view_key: (u32, u32),
     /// view workgroup size (env VIEW_WG=XxY, default 8x8)
     view_wg: (u32, u32),
-    ov_pipe: wgpu::ComputePipeline,
+    ov_pipe: Pipe<wgpu::ComputePipeline>,
     ov_uniforms: Vec<wgpu::Buffer>,
     /// frames since the mover probes last updated (probe-age overlay)
     mover_age: u32,
@@ -106,7 +109,7 @@ impl ViewPasses {
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        prelude: &str,
+        prelude: &crate::solver::Prelude,
         solver: &Solver,
         raster: Option<&RasterData>,
         ref_init: (crate::reference::RefOpts, bool, f32, &crate::reference::RefScene),
@@ -143,23 +146,29 @@ impl ViewPasses {
             &[storage_tex_entry(0, OUT_FORMAT), storage_entry(1, true), storage_entry(2, true), uniform_entry(3), storage_entry(4, true)],
         );
         // the viewer reads the mover probes (solver passes keep the identity stub)
-        const STUB: &str = crate::movers::MOVER_STUB;
-        assert!(prelude.contains(STUB), "mover stub missing from lookup.wgsl");
-        let prelude = &prelude.replace(STUB, include_str!("shaders/mover_lookup.wgsl"));
-        const VSKIP0: &str = "const VSKIP: u32 = 0u;";
-        assert!(prelude.contains(VSKIP0), "VSKIP line missing from lookup.wgsl");
-        let prelude = &prelude.replace(VSKIP0, &format!("const VSKIP: u32 = {vskip}u;"));
-        let view_src = format!("{prelude}\n{}", include_str!("shaders/view.wgsl"));
-        // NEAR_NB_GAMMA=x: near-history neighbourhood clip width (tuning; view.wgsl NB_GAMMA, 1e9 = no clipping)
-        let view_src = match std::env::var("NEAR_NB_GAMMA").ok().and_then(|v| v.parse::<f32>().ok()) {
-            Some(g) => view_src.replace("const NB_GAMMA: f32 = 1.5;", &format!("const NB_GAMMA: f32 = {g:?};")),
-            None => view_src,
-        };
-        assert!(view_src.contains(DBG0) && view_src.contains(PRIM0), "view.wgsl specialization lines missing");
+        let p = prelude.clone();
+        let view_prelude = std::sync::Arc::new(move || {
+            const STUB: &str = crate::movers::MOVER_STUB;
+            const VSKIP0: &str = "const VSKIP: u32 = 0u;";
+            let s = p.text();
+            assert!(s.contains(STUB), "mover stub missing from lookup.wgsl");
+            assert!(s.contains(VSKIP0), "VSKIP line missing from lookup.wgsl");
+            s.replace(STUB, &src("mover_lookup.wgsl")).replace(VSKIP0, &format!("const VSKIP: u32 = {vskip}u;"))
+        });
+        let vp = view_prelude.clone();
+        let view_src: ViewSrc = std::sync::Arc::new(move || {
+            let s = format!("{}\n{}", vp(), src("view.wgsl"));
+            assert!(s.contains(DBG0) && s.contains(PRIM0), "view.wgsl specialization lines missing");
+            // NEAR_NB_GAMMA=x: near-history neighbourhood clip width (tuning; view.wgsl NB_GAMMA, 1e9 = no clipping)
+            match std::env::var("NEAR_NB_GAMMA").ok().and_then(|v| v.parse::<f32>().ok()) {
+                Some(g) => s.replace("const NB_GAMMA: f32 = 1.5;", &format!("const NB_GAMMA: f32 = {g:?};")),
+                None => s,
+            }
+        });
         let ov_pipe = compute_pipeline(
             device,
             "overlay",
-            &format!("{prelude}\n{}", include_str!("shaders/overlay.wgsl")),
+            move || format!("{}\n{}", view_prelude(), src("overlay.wgsl")),
             &[&solver.g0_layout, &ov_layout],
         );
         let ov_uniforms = solver
@@ -194,17 +203,19 @@ impl ViewPasses {
             }
             let t0 = bevy::platform::time::Instant::now();
             let wg = if b { self.view_ab.as_ref().unwrap().2 } else { self.view_wg };
-            let mut src = self.view_src.replace(WG0, &format!("@compute @workgroup_size({}, {})", wg.0, wg.1));
-            if let (true, Some((from, to, _))) = (b, &self.view_ab) {
-                if !from.is_empty() {
-                    assert!(src.contains(from.as_str()), "VIEW_AB: '{from}' not found in the view source");
-                    src = src.replace(from.as_str(), to);
+            let (base, ab) = (self.view_src.clone(), self.view_ab.clone().filter(|_| b));
+            let source = std::sync::Arc::new(move || {
+                let mut s = base().replace(WG0, &format!("@compute @workgroup_size({}, {})", wg.0, wg.1));
+                if let Some((from, to, _)) = ab.as_ref().filter(|(from, _, _)| !from.is_empty()) {
+                    assert!(s.contains(from.as_str()), "VIEW_AB: '{from}' not found in the view source");
+                    s = s.replace(from.as_str(), to);
                 }
-            }
-            let src = src.replace(DBG0, &format!("const DBG: u32 = {}u;", key.0)).replace(PRIM0, &format!("const PRIMARY: u32 = {}u;", key.1));
-            let pipe = compute_pipeline(device, "view", &src, &[&solver.g0_layout, &self.view_layout]);
+                s.replace(DBG0, &format!("const DBG: u32 = {}u;", key.0)).replace(PRIM0, &format!("const PRIMARY: u32 = {}u;", key.1))
+            });
+            let s = source.clone();
+            let pipe = compute_pipeline(device, "view", move || s(), &[&solver.g0_layout, &self.view_layout]);
             if self.near_pipe.is_none() {
-                self.near_pipe = Some(compute_pipeline_entry(device, "near trace", &src, "near_main", &[&solver.g0_layout, &self.view_layout]));
+                self.near_pipe = Some(compute_pipeline_entry(device, "near trace", move || source(), "near_main", &[&solver.g0_layout, &self.view_layout]));
             }
             info!("view pipeline (debug {}, primary {}{}) compiled in {:.0} ms", key.0, key.1, if b { ", B" } else { "" }, t0.elapsed().as_secs_f64() * 1e3);
             self.view_pipes.insert(key, pipe);
@@ -330,16 +341,16 @@ impl ViewPasses {
         {
             let b = self.view_b;
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("view"), timestamp_writes: timer.writes(if b { "view B" } else { "view" }) });
-            let Some(pipe) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b)) else { return };
-            pass.set_pipeline(pipe);
+            let Some(pipe) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b)).and_then(Pipe::get) else { return };
+            pass.set_pipeline(&pipe);
             pass.set_bind_group(0, &solver.g0, &[]);
             pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
             let wg = if b { self.view_ab.as_ref().unwrap().2 } else { self.view_wg };
             pass.dispatch_workgroups(t.res.x.div_ceil(wg.0), t.res.y.div_ceil(wg.1), 1);
         }
-        if let (1, 2.., true, Some(pipe)) = (f.near, f.near_res, f.history, &self.near_pipe) {
+        if let (1, 2.., true, Some(pipe)) = (f.near, f.near_res, f.history, self.near_pipe.as_ref().and_then(Pipe::get)) {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace"), timestamp_writes: timer.writes("near trace") });
-            pass.set_pipeline(pipe);
+            pass.set_pipeline(&pipe);
             pass.set_bind_group(0, &solver.g0, &[]);
             pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
             pass.dispatch_workgroups(t.res.x.div_ceil(2).div_ceil(8), t.res.y.div_ceil(2).div_ceil(8), 1);
@@ -349,10 +360,10 @@ impl ViewPasses {
             self.bloom.encode(enc, timer);
         }
         self.reference.encode(enc, timer, &solver.g0);
-        if f.probes >= 0 && (f.probes as usize) < t.bg_overlay.len() {
+        if let (true, Some(ov_pipe)) = (f.probes >= 0 && (f.probes as usize) < t.bg_overlay.len(), self.ov_pipe.get()) {
             let lvl = f.probes as usize;
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("overlay"), timestamp_writes: timer.writes("overlay") });
-            pass.set_pipeline(&self.ov_pipe);
+            pass.set_pipeline(&ov_pipe);
             pass.set_bind_group(0, &solver.g0, &[]);
             pass.set_bind_group(1, &t.bg_overlay[lvl], &[]);
             dispatch_1d(&mut pass, solver.cascades[lvl].info.n);
@@ -1122,6 +1133,9 @@ fn hud(
     let on = |b: bool| if b { "on " } else { "off" };
     let res = shared.0.lock().unwrap().res;
     let mut s = format!("{}  {}x{}\n", cfg.scene_name, res.x, res.y);
+    if let Some(e) = crate::shaders::error() {
+        s += &format!("SHADER ERROR (last good pipeline kept; details in the terminal)\n{e}\n\n");
+    }
     s += &format!(
         "[V] interp {:<5} [T] temporal {} (blend {:.2}, near {} fr)  [B] bounce {}\n[L] light {}  [D] direct {}  [F] freeze {}  [R] refl {}\n[N] near {}  [M] {} rays  [K] primary {}\n[O] LOD {} R {:.1} m  [J] rate {}^i  [U] mover probes {}\n[G] view {}  [C] cam {}  [Z] time {}\n[X] {} [Y] diff {} [,/.] {:.2}\n[P/1-{}] probes {}  [ / ] expo {:.2}  [H] hud\n",
         INTERP_MODES[c.interp as usize],

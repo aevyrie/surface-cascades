@@ -22,10 +22,10 @@ struct BloomU {
 
 pub struct Bloom {
     layout: wgpu::BindGroupLayout,
-    down0: wgpu::ComputePipeline,
-    down: wgpu::ComputePipeline,
-    up: wgpu::ComputePipeline,
-    composite: wgpu::ComputePipeline,
+    down0: Pipe<wgpu::ComputePipeline>,
+    down: Pipe<wgpu::ComputePipeline>,
+    up: Pipe<wgpu::ComputePipeline>,
+    composite: Pipe<wgpu::ComputePipeline>,
     sampler: wgpu::Sampler,
     target: Option<Target>,
 }
@@ -63,8 +63,7 @@ impl Bloom {
                 storage_tex_entry(5, wgpu::TextureFormat::Rgba16Float),
             ],
         );
-        let src = include_str!("shaders/bloom.wgsl");
-        let mk = |e: &str| compute_pipeline_entry(device, &format!("bloom {e}"), src, e, &[&layout]);
+        let mk = |e: &str| compute_pipeline_entry(device, &format!("bloom {e}"), || src("bloom.wgsl").to_string(), e, &[&layout]);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("bloom"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -145,13 +144,14 @@ impl Bloom {
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer) {
         let Some(t) = &self.target else { return };
         let _ = t.res;
+        let (Some(down0), Some(down), Some(up), Some(composite)) = (self.down0.get(), self.down.get(), self.up.get(), self.composite.get()) else { return };
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("bloom"), timestamp_writes: timer.writes("bloom") });
         for (i, (g, s)) in t.passes.iter().enumerate() {
             let pipe = match i {
-                0 => &self.down0,
-                i if i < LEVELS => &self.down,
-                i if i < 2 * LEVELS - 1 => &self.up,
-                _ => &self.composite,
+                0 => &down0,
+                i if i < LEVELS => &down,
+                i if i < 2 * LEVELS - 1 => &up,
+                _ => &composite,
             };
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, g, &[]);

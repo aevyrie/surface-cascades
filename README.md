@@ -59,7 +59,10 @@ cargo run --release -- --help
 | `web.rs`, `web/` | wasm entry, page, control panel |
 
 Shaders are assembled from `common + fields + scene_lib + scene WGSL + sdf provider + mover_common + lookup +
-<pass>`.
+<pass>`. Every pipeline reads its files through `shaders.rs`: natively from `src/shaders` when the source tree is
+present (else the copies embedded in the binary), on the web from the embedded copies. Interactive native runs
+watch the files: saving a `.wgsl` file rebuilds the pipelines that read it within about half a second. A file that
+fails to compile keeps the last good pipeline and prints the error in the terminal and the HUD.
 
 ## Controls
 Drag to orbit/look, scroll to zoom (orbit) or change speed (fly). C: orbit / fly camera (fly: WASD, Q/E or space

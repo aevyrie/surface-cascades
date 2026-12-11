@@ -209,12 +209,12 @@ pub struct RasterU {
 pub const GBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
 pub struct RasterPass {
-    pipe: wgpu::RenderPipeline,
+    /// (opaque, alpha-masked)
+    pipes: Pipe<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     bg: wgpu::BindGroup,
     pub u: wgpu::Buffer,
     n_tri: u32,
     n_opaque: u32,
-    pipe_masked: wgpu::RenderPipeline,
     ib: wgpu::Buffer,
     clusters: Vec<Cluster>,
     /// visible triangle ranges this frame (merged), from cull()
@@ -346,44 +346,42 @@ impl RasterPass {
                 wgpu::BindingResource::Sampler(&samp),
             ],
         );
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("raster"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/raster.wgsl").into()),
-        });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("raster"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
-        let mk = |label: &str, fs: &str, write: bool, cmp: wgpu::CompareFunction, mask: wgpu::ColorWrites| {
-            let target = Some(wgpu::ColorTargetState { format: GBUF_FORMAT, blend: None, write_mask: mask });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(write),
-                depth_compare: Some(cmp),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some(fs),
-                compilation_options: Default::default(),
-                targets: &[target.clone(), target.clone(), target.clone()],
-            }),
-            multiview_mask: None,
-            cache: None,
-            })
-        };
-        use wgpu::{ColorWrites as CW, CompareFunction as C};
-        let pipe = mk("raster opaque", "fs_opaque", true, C::Less, CW::ALL);
-        let pipe_masked = mk("raster masked", "fs", true, C::Less, CW::ALL);
+        let pipes = Pipe::new(device, "raster", || src("raster.wgsl").to_string(), move |device, module| {
+            let mk = |label: &str, fs: &str, write: bool, cmp: wgpu::CompareFunction, mask: wgpu::ColorWrites| {
+                let target = Some(wgpu::ColorTargetState { format: GBUF_FORMAT, blend: None, write_mask: mask });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&pl),
+                    vertex: wgpu::VertexState { module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                    primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(write),
+                        depth_compare: Some(cmp),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some(fs),
+                        compilation_options: Default::default(),
+                        targets: &[target.clone(), target.clone(), target.clone()],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            use wgpu::{ColorWrites as CW, CompareFunction as C};
+            (mk("raster opaque", "fs_opaque", true, C::Less, CW::ALL), mk("raster masked", "fs", true, C::Less, CW::ALL))
+        });
         let all = vec![(0, d.n_tri)];
-        Self { pipe, pipe_masked, bg, u, ib, n_tri: d.n_tri, n_opaque: d.n_opaque, clusters: d.clusters.clone(), draw: all, base_tex: tv.clone() }
+        Self { pipes, bg, u, ib, n_tri: d.n_tri, n_opaque: d.n_opaque, clusters: d.clusters.clone(), draw: all, base_tex: tv.clone() }
     }
 
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer, g: &GBuffer) {
+        let Some((pipe, pipe_masked)) = self.pipes.get() else { return };
         let att = |v| {
             Some(wgpu::RenderPassColorAttachment {
                 view: v,
@@ -406,14 +404,14 @@ impl RasterPass {
         });
         pass.set_bind_group(0, &self.bg, &[]);
         pass.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint32);
-        pass.set_pipeline(&self.pipe);
+        pass.set_pipeline(&pipe);
         // ranges never straddle n_opaque (clusters don't, and merging stops there)
         let (opaque, masked): (Vec<(u32, u32)>, Vec<(u32, u32)>) = self.draw.iter().partition(|r| r.0 < self.n_opaque);
         let skip = std::env::var("RASTER_SKIP").unwrap_or_default();
         for &(a, b) in &opaque {
             if skip != "opaque" { pass.draw_indexed(3 * a..3 * b, 0, 0..1); }
         }
-        pass.set_pipeline(&self.pipe_masked);
+        pass.set_pipeline(&pipe_masked);
         for &(a, b) in &masked {
             if skip != "masked" { pass.draw_indexed(3 * a..3 * b, 0, 0..1); }
         }
