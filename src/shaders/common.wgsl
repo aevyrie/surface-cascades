@@ -13,7 +13,7 @@ struct Frame {
   grid_min: vec4f,                      // cascade-0 grid origin, w = s0
   grid: vec4i,                          // cascade-0 grid dims
   res: vec2f, tan_h: f32, expo: f32,
-  num_lights: u32, light_on: u32, bounce: u32, interp: u32,   // interp: 0 plain, 1 vis, 2 fix, 3 fix8
+  num_lights: u32, light_on: u32, bounce: u32, _p0: u32,
   direct: u32, time: f32, overlay_size: f32, debug: u32,
   overlay_col: vec4f,
   temporal: f32,                        // blend toward previous frame (0 = off)
@@ -56,6 +56,16 @@ fn mesh_mat(i: u32) -> MeshMat { let o = 2 * lvl.num.y + 2 * i32(i); return Mesh
 @group(0) @binding(10) var<storage, read> g_rad: array<vec2u>;  // merged radiance, all levels, rgba16f (dummy in the cascade passes)
 fn rad_pack(v: vec4f) -> vec2u { return vec2u(pack2x16float(v.xy), pack2x16float(v.zw)); }
 fn rad_unpack(p: vec2u) -> vec4f { return vec4f(unpack2x16float(p.x), unpack2x16float(p.y)); }
+// Octahedral map: e in [-1, 1]² -> the point on the octahedron |x| + |y| + |z| = 1 (the lower half folded out).
+fn oct_pt(e: vec2f) -> vec3f {
+  var v = vec3f(e, 1. - abs(e.x) - abs(e.y));
+  if (v.z < 0.) {
+    let s = select(vec2f(-1.), vec2f(1.), v.xy >= vec2f(0.));
+    v = vec3f((1. - abs(v.yx)) * s, v.z);
+  }
+  return v;
+}
+fn oct_dec(e: vec2f) -> vec3f { return normalize(oct_pt(e)); }
 
 // Flattened invocation index for 1D dispatches that may be split over y.
 fn flat_id(gid: vec3u, nwg: vec3u) -> u32 { return gid.x + gid.y * nwg.x * 64u; }

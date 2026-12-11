@@ -9,7 +9,7 @@ struct MoverU {
   info: array<vec4i, 8>,      // -, active, -, -
   a: vec4u,                   // number of movers, viewer lookups on, contact on, level-0 probes
   b: vec4f,                   // contact range, temporal, fresh, -
-  c: vec4u,                   // interp mode, r0, number of mover levels, probes of all levels
+  c: vec4u,                   // -, r0, number of mover levels, probes of all levels
   lv: array<vec4u, 4>,        // per level: first probe, probe count, first radiance texel, r (directions per side)
   off: vec4u,                 // first vec4 of the probes' local pos / normal in g_pn, first probe in g_irr
 }

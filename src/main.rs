@@ -125,7 +125,6 @@ fn parse_args() -> Args {
                 a.target = Some([v[0], v[1], v[2]]);
             }
             "--levels" => a.levels = Some(num(&mut it, "--levels")),
-            "--interp" => o.interp = it.next(),
             "--temporal" => o.temporal = Some(num(&mut it, "--temporal")),
             "--probes" => o.probes = Some(num(&mut it, "--probes")),
             "--debug" => {
@@ -180,12 +179,11 @@ fn parse_args() -> Args {
                 let v = it.next().expect("--vskip needs a list");
                 for k in v.split(',').map(str::trim).filter(|k| !k.is_empty()) {
                     match k {
-                        "vis" => a.opts.interp = Some("plain".into()),
                         "refl" => a.opts.no_refl = true,
                         _ => a.vskip |= match k {
                             "sun" => 1, "lights" => 2, "neardl" => 4, "nearirr" => 8, "gloss" => 16,
                             "legacy" => 32, "nearinloop" => 64, "fixednoise" => 128, "count" => 256, "neartr" => 512, "nearhit" => 1024, "nearmiss" => 2048, "neardlall" => 4096, "traceeager" => 8192,
-                            _ => panic!("--vskip: unknown '{k}' (sun,lights,neardl,nearirr,gloss,vis,refl,legacy,nearinloop,fixednoise,count,neartr,nearhit,nearmiss,neardlall,traceeager)"),
+                            _ => panic!("--vskip: unknown '{k}' (sun,lights,neardl,nearirr,gloss,refl,legacy,nearinloop,fixednoise,count,neartr,nearhit,nearmiss,neardlall,traceeager)"),
                         },
                     }
                 }
@@ -210,7 +208,7 @@ fn parse_args() -> Args {
             "--help" | "-h" => {
                 let keys: Vec<_> = scenes::registry().iter().map(|s| s.key).collect();
                 println!(
-                    "usage: surface-rc [--scene <{}>] [--s0 m] [--levels n] [--scale f] [--novsync] [--sdf baked|analytic|hybrid|clipmap [--clip-voxel m] [--clip-levels n] [--mesh-voxel m] [--sdf-movers clip|direct]] [--sdf-voxel m] [--interp plain|vis|fix|fix8] [--temporal f]\n  \
+                    "usage: surface-rc [--scene <{}>] [--s0 m] [--levels n] [--scale f] [--novsync] [--sdf baked|analytic|hybrid|clipmap [--clip-voxel m] [--clip-levels n] [--mesh-voxel m] [--sdf-movers clip|direct]] [--sdf-voxel m] [--temporal f]\n  \
                      [--probes level] [--debug 0-8] [--near 0|1|2] [--near-rays n] [--primary exact|sdf]\n  [--lod 0|1] [--lod-r m] [--lod-rr K] [--lod-rate b] [--lod-hit lod|c0] [--movers 0|1] [--mover-contact m] [--bounce 0|1] [--light 0|1] [--target x,y,z] [--yaw f] [--pitch f] [--dist f]\n  \
                      [--cam orbit|fly] [--view rc|reference|split|diff] [--diff rel|abs] [--diff-scale f] [--split 0..1] [--freeze-time ms]\n  \
                      [--ref-scale f] [--ref-budget ms] [--ref-samples n] [--ref-depth n]\n  \
@@ -353,7 +351,7 @@ fn run(args: Args) {
     let t0 = bevy::platform::time::Instant::now();
     let levels = snapper::place_probes(&*sdf.sdf, &scene.bounds, &scene.probes);
     let t1 = bevy::platform::time::Instant::now();
-    let links = linker::link_parents(&levels, &*sdf.sdf, &scene.bounds);
+    let links = linker::link_parents(&levels, &scene.bounds);
     let t2 = bevy::platform::time::Instant::now();
     let build_ms = (t2 - t0).as_secs_f64() * 1e3;
     println!(

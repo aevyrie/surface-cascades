@@ -43,5 +43,5 @@ pub fn rc_state() -> String {
 pub fn rc_catalog() -> String {
     let scenes: Vec<_> = crate::scenes::registry().iter().map(|s| serde_json::json!([s.key, s.name])).collect();
     let debug: Vec<_> = crate::viewer::DEBUG_KEYS.iter().zip(crate::viewer::DEBUG_VIEWS).map(|(k, n)| serde_json::json!([k, n])).collect();
-    serde_json::json!({ "scenes": scenes, "debug": debug, "interp": crate::solver::INTERP_MODES, "views": crate::reference::VIEWS }).to_string()
+    serde_json::json!({ "scenes": scenes, "debug": debug, "views": crate::reference::VIEWS }).to_string()
 }

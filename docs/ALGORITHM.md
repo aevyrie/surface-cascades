@@ -41,14 +41,13 @@ trilinear weight × normal agreement; where no probe's normal agrees, the L1 SH 
 - **E3, spatial interpolation.** Lookups between probes mix probes that see different things. Parallax errors
   and leaks occur across walls, and the probe grid can show.
 - **E4, merge.** Beyond tᵢ₊₁ a probe uses its parents' radiance, measured from positions up to sᵢ₊₁ away. That
-  gives parallax (wrong direction or occluder) and visibility error (a parent behind a wall). The merge mode
-  decides how the gap between the child's interval end and each parent is closed (`cascade.wgsl`):
-  - **plain:** the parents' radiance, weighted.
-  - **vis:** the same, with parent weights masked by visibility on the CPU.
-  - **fix / fix8:** a per-parent ray from the child's interval start to the parent's interval start (fix uses the
-    parent's 4 sub-directions, fix8 the child direction). Shadows interpolate continuously between probes.
-  - **seam:** the child's own interval traced once. Where it escapes, a short seam ray runs from its end to each
-    parent's interval start.
+  gives parallax (wrong direction or occluder) and visibility error (a parent behind a wall). The merge closes
+  the gap between the child's interval end e and each parent's interval start with a seam ray (`cascade.wgsl`);
+  a blocked seam replaces that parent's radiance with the occluder's. Seams shorter than the empty-ball radius
+  at e need no trace. Against trilinear weights alone, CPU visibility masks and continuous per-parent paths, seams
+  give the lowest relL1, gradient error and energy error on the scene set (mean relL1 0.189 against 0.199-0.294)
+  at 1.4× the cost of unmasked weights (continuous paths: 3.5-15×). Open: the merge still adds energy in the cove
+  (ratio 1.14).
 - **E5, probe placement bias.** The probe offset and the primary-hit bias move the estimate off the surface
   (contact darkening, light creeping under occluders).
 

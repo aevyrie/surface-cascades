@@ -26,7 +26,7 @@ pub struct FrameUniform {
     pub num_lights: u32,
     pub light_on: u32,
     pub bounce: u32,
-    pub interp: u32,
+    pub _p0: u32,
     pub direct: u32,
     pub time: f32,
     pub overlay_size: f32,

@@ -21,14 +21,9 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
   directions and a longer interval at each level up. Levels are solved top-down: where a ray's interval misses, it
   takes the merged radiance of its parents in that direction. Hits are shaded with direct light plus the previous
   frame's irradiance at the hit (multi-bounce by feedback).
-- **Merge modes** (`--interp`, V key): how a child reaches its parents' radiance.
-  - `plain`: trilinear parent weights.
-  - `vis`: parents not visible from the child are dropped.
-  - `fix`/`fix8`: trace from the child's interval start to each parent's interval end (4 or 1 directions per
-    parent). Leak-free but 8 long traces per texel.
-  - `seam`: the child's own interval as plain; where it escapes, each parent is reached through the short seam
-    from the child ray's end to the parent ray's start; the blocked seams of a texel share one shaded hit. Default:
-    about fix8's leak protection at about 1.5× plain's cascade cost (fix8: about 5×).
+- **Merge:** where a ray escapes its interval, each of its 8 trilinear parents is reached through the short seam
+  from the ray's end to the parent ray's start. A blocked seam (the parent's ray starts behind an occluder) takes
+  the occluder's shaded radiance instead; the blocked seams of a texel share one hit.
 - **Contribution scheduling** (`lodVis` V, off by default): shaders stamp the probes they read for visible
   pixels, and the probes read at those probes' hits (one bounce deep); the stamps are read back a few frames later
   and spread to linker parents. Probes with no recent stamp update V times slower (at most every 32 frames),
@@ -104,7 +99,7 @@ history length.
 exits. Scripted runs (`--frames`, `--shot`, `--bench`, `--ghost`) ignore input and open without taking focus.
 Run them one at a time: they share the GPU.
 
-Overrides: `--interp`, `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 0-8`, `--bounce 0|1`,
+Overrides: `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 0-8`, `--bounce 0|1`,
 `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--near-res 1|2`, `--primary exact|sdf`,
 `--sdf baked|analytic|hybrid|clipmap` (`--clip-voxel m`, `--clip-levels n`, `--mesh-voxel m`,
 `--sdf-movers clip|direct`), `--sdf-voxel m` (analytic scenes' baked voxel), `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,

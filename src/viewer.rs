@@ -7,7 +7,7 @@ use crate::gpu_util::*;
 use crate::raster::{GBuffer, RasterData, RasterPass, RasterU};
 use crate::perf::SharedPerf;
 use crate::scenes::{CameraConfig, Scene, SceneTime};
-use crate::solver::{CascadeInfo, Solver, INTERP_MODES};
+use crate::solver::{CascadeInfo, Solver};
 use crate::state::{FrameState, SharedFrame};
 use bevy::asset::RenderAssetUsages;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
@@ -398,7 +398,6 @@ pub const NEAR_HIST_DEFAULT: u32 = 31;
 pub struct Controls {
     pub light_on: bool,
     pub bounce: bool,
-    pub interp: u32,
     pub temporal: f32,
     pub direct: bool,
     pub expo: f32,
@@ -475,7 +474,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "fly": c.fly, "speed": c.speed,
         "rooms": crate::scenes::camera_presets(&cfg.scene_key).iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
-            "interp": INTERP_MODES[c.interp as usize], "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
+            "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
             "direct": c.direct, "refl": c.refl, "expo": c.expo, "bloom": c.bloom, "bloomK": c.bloom_k, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
             "giSpeed": crate::scenes::gi_common::anim().speed, "giColor": crate::scenes::gi_common::color_name(),
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodR": c.lod_r, "lodRR": c.lod_rr, "lodVis": c.lod_vis,
@@ -498,7 +497,6 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
     let f = || v.parse::<f32>().ok();
     let u = || v.parse::<u32>().ok();
     match key {
-        "interp" => match INTERP_MODES.iter().position(|m| *m == v) { Some(i) => c.interp = i as u32, None => return false },
         "temporal" => match f() { Some(x) => c.temporal = x.clamp(0.0, 0.99), None => return false },
         "bounce" => c.bounce = b(),
         "light" => c.light_on = b(),
@@ -606,9 +604,19 @@ fn apply_queued(mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, mut first: Loca
         apply_room(&mut c, &cfg, 0); // scenes with camera presets start orbiting the first
         for (k, v) in &cfg.opts.settings {
             if !apply_setting(&mut c, &cfg, k, v) {
+                // a command line that doesn't apply as written is fatal: scripted runs would measure the wrong thing
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    eprintln!("unknown argument --{k} {v}");
+                    std::process::exit(2);
+                }
+                #[cfg(target_arch = "wasm32")]
                 warn!("unknown setting {k}={v}");
             }
         }
+        // every command-line argument is now applied: scripted callers check theirs against this line
+        #[cfg(not(target_arch = "wasm32"))]
+        println!("ARGS {}", serde_json::to_string(&std::env::args().skip(1).collect::<Vec<_>>()).unwrap());
     }
     let q = std::mem::take(&mut *SETTINGS_QUEUE.lock().unwrap());
     for (k, v) in q {
@@ -676,7 +684,6 @@ pub struct ViewerConfig {
 pub struct CliOpts {
     /// runtime settings by URL name (`--key value` not known to the CLI, URL params): applied after setup
     pub settings: Vec<(String, String)>,
-    pub interp: Option<String>,
     /// --vskip refl: reflections start off
     pub no_refl: bool,
     pub temporal: Option<f32>,
@@ -782,9 +789,6 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
     commands.insert_resource(Controls {
         light_on: o.light.unwrap_or(true),
         bounce: o.bounce.unwrap_or(true),
-        interp: o.interp.as_ref().map_or(4, |m| {
-            INTERP_MODES.iter().position(|x| x == m).unwrap_or_else(|| panic!("--interp must be one of {INTERP_MODES:?}")) as u32
-        }),
         temporal: o.temporal.unwrap_or(0.0),
         direct: true,
         expo: 1.2,
@@ -855,9 +859,6 @@ fn keys(
 ) {
     if cfg.opts.shot.is_some() || cfg.opts.bench.is_some() {
         return; // scripted run: don't let stray keystrokes change the settings
-    }
-    if kb.just_pressed(KeyCode::KeyV) {
-        c.interp = (c.interp + 1) % INTERP_MODES.len() as u32;
     }
     if kb.just_pressed(KeyCode::KeyT) {
         c.history = !c.history;
@@ -1070,7 +1071,6 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.time_ms = time_ms;
     f.light_on = c.light_on;
     f.bounce = c.bounce;
-    f.interp = c.interp;
     // temporal off: no history anywhere (the cascade blend too)
     f.temporal = if c.history { c.temporal } else { 0.0 };
     f.history = c.history;
@@ -1139,8 +1139,7 @@ fn hud(
         s += &format!("SHADER ERROR (last good pipeline kept; details in the terminal)\n{e}\n\n");
     }
     s += &format!(
-        "[V] interp {:<5} [T] temporal {} (blend {:.2}, near {} fr)  [B] bounce {}\n[L] light {}  [D] direct {}  [F] freeze {}  [R] refl {}\n[N] near {}  [M] {} rays  [K] primary {}\n[O] LOD {} R {:.1} m  [J] rate {}^i  [U] mover probes {}\n[G] view {}  [C] cam {}  [Z] time {}\n[X] {} [Y] diff {} [,/.] {:.2}\n[P/1-{}] probes {}  [ / ] expo {:.2}  [H] hud\n",
-        INTERP_MODES[c.interp as usize],
+        "[T] temporal {} (blend {:.2}, near {} fr)  [B] bounce {}\n[L] light {}  [D] direct {}  [F] freeze {}  [R] refl {}\n[N] near {}  [M] {} rays  [K] primary {}\n[O] LOD {} R {:.1} m  [J] rate {}^i  [U] mover probes {}\n[G] view {}  [C] cam {}  [Z] time {}\n[X] {} [Y] diff {} [,/.] {:.2}\n[P/1-{}] probes {}  [ / ] expo {:.2}  [H] hud\n",
         on(c.history),
         c.temporal,
         c.near_hist,
@@ -1504,7 +1503,7 @@ fn finish_bench(b: &Bench, cfg: &ViewerConfig, log: &[Vec<(String, f64)>], res: 
         "scene": cfg.scene_key, "sceneName": cfg.scene_name,
         "date": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         "resolution": [res.x, res.y], "seconds": b.secs, "frames": log.len(),
-        "settings": { "interp": o.interp, "temporal": o.temporal, "near": o.near, "nearRays": o.near_rays, "lod": o.lod,
+        "settings": { "temporal": o.temporal, "near": o.near, "nearRays": o.near_rays, "lod": o.lod,
                       "lodR": o.lod_r, "lodRR": o.lod_rr, "lodRate": o.lod_rate, "movers": o.movers, "scale": cfg.scale },
         "cascades": cfg.cascades.iter().map(|c| serde_json::json!({ "s": c.s, "N": c.n, "dirs": c.r * c.r, "rays": c.n as u64 * (c.r * c.r) as u64 })).collect::<Vec<_>>(),
         "probeBuildMs": cfg.build_ms,

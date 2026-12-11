@@ -121,14 +121,14 @@ fn prepare_gi(
             hit_c0: f.lod_hit_c0,
             track_age: f.probe_age && f.probes >= 0,
         };
-        gi.solver.prepare(&queue, f.interp, f.bounce, f.light_on, &lp);
+        gi.solver.prepare(&queue, f.bounce, f.light_on, &lp);
     }
     if f.probe_age && f.probes >= 0 {
         gi.solver.upload_age(&queue);
     }
     if !f.freeze {
         let st = crate::scenes::SceneTime { time_ms: f.time_ms, light_on: f.light_on };
-        gi.solver.movers.prepare(&queue, &st, f.movers, f.interp, f.bounce, f.temporal, f.mover_contact);
+        gi.solver.movers.prepare(&queue, &st, f.movers, f.bounce, f.temporal, f.mover_contact);
     }
     {
         // clipmap scroll to the camera, mesh-mover poses
@@ -155,7 +155,7 @@ fn prepare_gi(
         num_lights: l.spheres.len().min(8) as u32,
         light_on: f.light_on as u32,
         bounce: f.bounce as u32,
-        interp: f.interp,
+        _p0: 0,
         direct: f.direct as u32,
         time: f.time_ms as f32,
         overlay_size: f.overlay_size,
@@ -183,7 +183,7 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>) {
     gi.timer.frame_begin();
     gi.solver.fields.encode(enc, &mut gi.timer);
     if !gi.frame.freeze {
-        gi.solver.encode(enc, &mut gi.timer, gi.frame.interp);
+        gi.solver.encode(enc, &mut gi.timer);
     }
     if gi.have_image {
         gi.view.encode(enc, &mut gi.timer, &gi.solver, &gi.frame);

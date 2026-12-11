@@ -5,12 +5,12 @@
 //! - `index`: cell -> global probe index per level (offset `lvl.b[lv].w`), -1 = none.
 //! - `pos`/`nrm`: `vec4f` per global probe (level base `lvl.a[lv].z` + local index).
 //! - `rad`: `vec4f` per (probe, direction) at `lvl.a[lv].y + k*r*r + y*r + x` over an r×r octahedral map.
-//! - parents per level: `ParentLink` (8 local upper-level indices + 8 weights), `plain` and `vis` variants.
+//! - parents per level: `ParentLink` (8 local upper-level indices + 8 trilinear weights).
 //! - probe data: 5 `vec4f` per global probe (cosine irradiance, ΣL dω, ΣL d dω = L1 SH); read (previous frame)
 //!   by the cascade passes for bounce light.
 
 use crate::gpu_util::*;
-use crate::linker::{Links, ParentLink};
+use crate::linker::ParentLink;
 use crate::perf::GpuTimer;
 use crate::scenes::Scene;
 use crate::sdf::SdfProvider;
@@ -43,9 +43,6 @@ impl Prelude {
     }
 }
 
-/// Merge/interpolation modes, indexed by frame.interp.
-pub const INTERP_MODES: [&str; 5] = ["plain", "vis", "fix", "fix8", "seam"];
-
 /// Description of one cascade, also shown in the HUD table.
 #[derive(Clone, Debug)]
 pub struct CascadeInfo {
@@ -64,7 +61,7 @@ pub struct SolverInit {
     pub info: Vec<CascadeInfo>,
     pub pos: Vec<Vec<[f32; 4]>>,
     pub nrm: Vec<Vec<[f32; 4]>>,
-    pub links: Vec<Links>,
+    pub links: Vec<Vec<ParentLink>>,
     /// per level: cell -> local probe index (-1 = none), grid dims
     pub index: Vec<Vec<i32>>,
     pub dims: Vec<[i32; 3]>,
@@ -112,7 +109,7 @@ pub fn cascade_info(scene: &Scene, levels: &[Level]) -> Vec<CascadeInfo> {
         .collect()
 }
 
-pub fn build_init(scene: &Scene, sdf: SdfProvider, levels: &[Level], links: Vec<Links>) -> SolverInit {
+pub fn build_init(scene: &Scene, sdf: SdfProvider, levels: &[Level], links: Vec<Vec<ParentLink>>) -> SolverInit {
     let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, static_lights: true };
     let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
     SolverInit {
@@ -204,8 +201,7 @@ pub struct CascadeGpu {
     pub pos: wgpu::Buffer,
     ub: wgpu::Buffer,
     u: CascUniform,
-    bg_plain: wgpu::BindGroup,
-    bg_vis: wgpu::BindGroup,
+    bg: wgpu::BindGroup,
 }
 
 pub struct Solver {
@@ -245,8 +241,8 @@ pub struct Solver {
     /// global index of each level's first probe
     pub bases: Vec<u32>,
     plan: Plan,
-    /// (interp, bounce, light_on) of the last full update with LOD wanted; None = LOD was off
-    full_key: Option<(u32, bool, bool)>,
+    /// (bounce, light_on) of the last full update with LOD wanted; None = LOD was off
+    full_key: Option<(bool, bool)>,
     /// frame-uniform LOD fields for this frame: (camera, R), (on, band, hit c0, -)
     pub lod_u: [[f32; 4]; 2],
     /// per level (total, active, updated) of the last update (HUD)
@@ -395,8 +391,7 @@ impl Solver {
                 CascadeGpu {
                     info: c.clone(),
                     pos: storage_init(device, &format!("pos{i}"), &init.pos[i]),
-                    bg_plain: mk(l.map(|l| &l.plain), &format!("casc{i} plain")),
-                    bg_vis: mk(l.map(|l| &l.vis), &format!("casc{i} vis")),
+                    bg: mk(l, &format!("casc{i}")),
                     ub,
                     u,
                 }
@@ -496,7 +491,7 @@ impl Solver {
                 .map(|i| (init.info[i].s, init.pos[i].as_slice(), init.dims[i].map(|d| d.max(1) as usize)))
                 .collect();
             let par: Vec<Option<Vec<i32>>> = (0..nl)
-                .map(|i| init.links.get(i).map(|l| l.plain.iter().flat_map(|p| p.idx).collect()))
+                .map(|i| init.links.get(i).map(|l| l.iter().flat_map(|p| p.idx).collect()))
                 .collect();
             crate::lod::Lod::new(&lv, &par, init.bounds.0)
         };
@@ -569,12 +564,12 @@ impl Solver {
     }
 
     /// Decide this frame's update: a full update when LOD is off, on the first LOD frame and
-    /// whenever interp/bounce/lightOn change (then the near field for every coarse probe, so out-of-range probes hold
+    /// whenever bounce/lightOn change (then the near field for every coarse probe, so out-of-range probes hold
     /// sensible values); otherwise only the active, scheduled probes. Uploads the work list and per-pass uniforms.
-    pub fn prepare(&mut self, queue: &wgpu::Queue, interp: u32, bounce: bool, light_on: bool, lp: &LodParams) {
+    pub fn prepare(&mut self, queue: &wgpu::Queue, bounce: bool, light_on: bool, lp: &LodParams) {
         let nl = self.cascades.len();
         let want = lp.on && nl > 1;
-        let key = (interp, bounce, light_on);
+        let key = (bounce, light_on);
         let near_base = if nl > 1 { self.bases[1] } else { self.n_total };
         let full = |s: &Self| s.cascades.iter().map(|c| [c.info.n, c.info.n, c.info.n]).collect::<Vec<_>>();
         if !want || self.full_key != Some(key) {
@@ -670,10 +665,9 @@ impl Solver {
     }
 
     /// Encode one solver update: cascades top-down, then probe integration (and, with LOD, the near field of the
-    /// coarse probes). Mode 1 ('vis') uses the visibility-masked parent weights, every other mode the plain ones.
-    pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, interp: u32) {
+    /// coarse probes).
+    pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         let (Some(casc_pipe), Some(irr_pipe), Some(near_pipe)) = (self.casc_pipe.get(), self.irr_pipe.get(), self.near_pipe.get()) else { return };
-        let vis = interp == 1;
         let lod = match &self.plan {
             Plan::Lod { seg, irr, near } => Some((seg, *irr, *near)),
             Plan::Full { .. } => None,
@@ -697,7 +691,7 @@ impl Solver {
             });
             pass.set_pipeline(&casc_pipe);
             pass.set_bind_group(0, &self.g0_casc, &[]);
-            pass.set_bind_group(1, if vis { &c.bg_vis } else { &c.bg_plain }, &[]);
+            pass.set_bind_group(1, &c.bg, &[]);
             dispatch_1d(&mut pass, count);
         }
         let irr_count = match lod {

@@ -1,14 +1,4 @@
 // Solver lookups, including camera-relative LOD (lod_level).
-// Octahedral map: e in [-1, 1]² -> the point on the octahedron |x| + |y| + |z| = 1 (the lower half folded out).
-fn oct_pt(e: vec2f) -> vec3f {
-  var v = vec3f(e, 1. - abs(e.x) - abs(e.y));
-  if (v.z < 0.) {
-    let s = select(vec2f(-1.), vec2f(1.), v.xy >= vec2f(0.));
-    v = vec3f((1. - abs(v.yx)) * s, v.z);
-  }
-  return v;
-}
-fn oct_dec(e: vec2f) -> vec3f { return normalize(oct_pt(e)); }
 // Texel at e: direction (xyz) and relative solid angle (w). The map is area-uniform on the octahedron, whose faces
 // are all at distance 1/√3 from the origin, so a texel's solid angle is ∝ 1/|p|³ at its octahedron point p (taken
 // after the fold: the unfolded (e, 1 - |e.x| - |e.y|) has a different length on the lower half).

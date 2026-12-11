@@ -14,10 +14,12 @@
 //!   toggle) and, for scenes that animate through time (`time_dep`), the animation time (`--freeze-time` / Z key).
 //! - `shaders/composite.wgsl`: reference / split / diff over the view output (view 1/2/3), and per-8×8-block error
 //!   sums read back about twice a second (relL1, MRE, MAE, RMSE).
-//! - Cache (native): the image is a function of a content key (`image_key`: the assembled tracer source, traced
+//! - Cache (native): the image is a function of a content key (`image_key`: the tracer's parsed module without dead code, traced
 //!   geometry, materials and textures, the reset key's camera / uniforms / time, and the sample count), printed as
 //!   `REF_KEY`. With `REF_CACHE=dir` a converged accumulation at `dir/<key>.f32` is loaded instead of traced
 //!   (`REF_MISS` when there is none); `REF_DUMP=path` writes one once `max_samples` is reached (tools/qgate.py).
+//! - `PROBE_REF=1` (native diagnostic): the tracer runs along the cascades' probe rays instead of the camera's and
+//!   records their merged radiance alongside (`shaders/probe_ref.wgsl`, `tools/probe_ref.py`).
 
 #[path = "ref_bvh.rs"]
 mod bvh;
@@ -71,6 +73,24 @@ fn tracer_source(scene_wgsl: &str) -> String {
     assert!(fields.contains(MV), "sdf_mesh_movers missing from fields.wgsl");
     let fields = fields.replace(MV, "fn sdf_mesh_movers_fields(p: vec3f) -> vec2f {");
     [&*src("common.wgsl"), &fields, &src("scene_lib.wgsl"), scene_wgsl, &src("reference.wgsl")].join("\n")
+}
+
+/// The tracer as naga parses it, with everything its entry points don't reach removed and source positions
+/// dropped: comments, formatting and code the tracer doesn't use (most of common.wgsl) leave the cache key unchanged.
+#[cfg(not(target_arch = "wasm32"))]
+fn tracer_module(source: &str) -> String {
+    let Ok(mut m) = naga::front::wgsl::parse_str(source) else { return source.to_string() };
+    naga::compact::compact(&mut m, naga::compact::KeepUnused::No);
+    let s = format!("{m:?}");
+    // Debug prints blocks' spans as `Span { start: a, end: b }`
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find("Span { start: ") {
+        out.push_str(&rest[..i]);
+        rest = rest[i..].find('}').map_or("", |j| &rest[i + j + 1..]);
+    }
+    out.push_str(rest);
+    out
 }
 
 const FNV0: u64 = 0xcbf2_9ce4_8422_2325;
@@ -215,8 +235,10 @@ pub struct Reference {
     samp: wgpu::Sampler,
     refg: RefG,
     movers: Vec<RefMover>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     scene_wgsl: &'static str,
-    /// FNV-1a of the traced geometry, materials and textures (cache key)
+    /// FNV-1a of the traced geometry, materials and textures (cache key; native only)
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     geo_hash: u64,
     /// REF_DUMP=path (native): write the accumulation (f32 rgba, ref_res) once max_samples is reached
     dump: Option<(String, wgpu::Buffer, Arc<AtomicU8>)>,
@@ -334,11 +356,14 @@ impl Reference {
             refg.mesh = [0; 4];
             movers.clear();
         }
-        let mut geo_hash = fnv(FNV0, bytemuck::cast_slice(&data));
-        geo_hash = fnv(geo_hash, bytemuck::bytes_of(&refg));
-        if let Some((r, _)) = raster {
-            for mip in r.layers.iter().flatten() {
-                geo_hash = fnv(geo_hash, mip);
+        let mut geo_hash = 0;
+        if cfg!(not(target_arch = "wasm32")) {
+            geo_hash = fnv(FNV0, bytemuck::cast_slice(&data));
+            geo_hash = fnv(geo_hash, bytemuck::bytes_of(&refg));
+            if let Some((r, _)) = raster {
+                for mip in r.layers.iter().flatten() {
+                    geo_hash = fnv(geo_hash, mip);
+                }
             }
         }
         let geo = storage_init(device, "reference geometry", &data);
@@ -383,7 +408,14 @@ impl Reference {
             "reference g1",
             &[storage_entry(0, false), dyn_uniform_entry(1, std::mem::size_of::<RefU>() as u64), storage_entry(2, true), uniform_entry(3), tex_entry, sampler_entry(5)],
         );
-        let trace_pipe = compute_pipeline(device, "reference", trace_src, &[g0_layout, &trace_layout]);
+        // PROBE_REF=1 (native diagnostic, tools/probe_ref.py): trace the cascades' probe rays instead of the camera's
+        let probe_ref = cfg!(not(target_arch = "wasm32")) && std::env::var("PROBE_REF").is_ok();
+        let trace_pipe = if probe_ref {
+            let probe_src = move || tracer_source(scene_wgsl) + "\n" + &src("probe_ref.wgsl");
+            compute_pipeline_entry(device, "probe reference", probe_src, "probe_main", &[g0_layout, &trace_layout])
+        } else {
+            compute_pipeline(device, "reference", trace_src, &[g0_layout, &trace_layout])
+        };
         let comp_layout = layout(
             device,
             "composite",
@@ -520,10 +552,11 @@ impl Reference {
 
     /// Content key of the converged image (module docs): the reset key without the tracer's rebuild count, the
     /// tracer source, geometry, t_max and the sample count.
+    #[cfg(not(target_arch = "wasm32"))]
     fn image_key(&self) -> String {
         let n = self.key.len() - 1;
         let mut h = fnv(FNV0, bytemuck::cast_slice(&self.key[..n]));
-        h = fnv(h, tracer_source(self.scene_wgsl).as_bytes());
+        h = fnv(h, tracer_module(&tracer_source(self.scene_wgsl)).as_bytes());
         h = fnv(h, &self.geo_hash.to_le_bytes());
         h = fnv(h, &self.t_max.to_bits().to_le_bytes());
         h = fnv(h, &self.opts.max_samples.to_le_bytes());

@@ -1,9 +1,7 @@
-// One cascade level: trace this level's interval, merge with the level
-// above where the ray escapes. frame.interp: 0 plain, 1 vis (visibility-masked parent weights), 2 fix (per-parent
-// continuous path P+d*start -> Q+d*end over the 4 parent sub-directions), 3 fix8 (same, child direction only),
-// 4 seam: the child's own interval as plain; where it escapes, each parent is reached through the short seam
-// P+d*end -> Q+d*end (a blocked seam shades its hit, as fix8). Same leak protection as fix8 at about plain's cost:
-// the 8 extra traces are one probe spacing long instead of a whole interval.
+// One cascade level: trace this level's interval, merge with the level above where the ray escapes. The merge
+// reaches each parent through the short seam from the child ray's end e = P+d*end to the parent's ray start Q+d*end;
+// a blocked seam means the parent's ray starts behind an occluder, so its radiance is replaced by the occluder's
+// (the texel's blocked seams share one shaded hit). Seams are one probe spacing long, not a whole interval.
 // Output rgb = merged radiance, a = hit coverage inside this level's own interval. Temporal blend is in place
 // (each invocation owns its texel; the upper level was written by the previous dispatch).
 struct Casc { lv: i32, ulv: i32, has_upper: u32, _p: u32, list: vec4u }   // list: offset, count, use list, -
@@ -45,64 +43,30 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let d = oct_dec((vec2f(uv) + .5) / f32(r) * 2. - 1.);
   let P = g_pn[A.z + i32(k)].xyz;
   let start = C.y; let end = C.z;
-  let ur = f32(lvl.a[casc.ulv].x); let ubase = lvl.a[casc.ulv].z;
-  var L = vec3f(0.); var a = 0.;
-  let has_upper = casc.has_upper != 0u;
-  var pl = ParentLink(array<vec4i, 2>(vec4i(-1), vec4i(-1)), array<vec4f, 2>(vec4f(0.), vec4f(0.)));
-  var wsum = 0.;
-  if (has_upper) {
-    pl = c_par[k];
-    for (var jj = 0; jj < 8; jj++) { if (pl.idx[jj / 4][jj % 4] >= 0) { wsum += pl.w[jj / 4][jj % 4]; } }
-  }
+  let ubase = lvl.a[casc.ulv].z;
+  var L = vec3f(0.); var a = 0.; var q: vec3f;
   let puv = uv * 2u;
-  let mode = frame.interp;
-  var q: vec3f;
-  if (has_upper && (mode == 2u || mode == 3u) && wsum > 0.) {
+  let t = trace_i(P, d, start, end, &q);
+  if (t >= 0.) { L = shade_hit(q); a = 1.; }
+  else if (casc.has_upper != 0u) {
+    let pl = c_par[k];
+    // e (the child ray's end) is in free space, since the child's interval escaped; the empty ball of radius
+    // map(e) around it clears every seam shorter than that without a trace
+    let e = P + d * end;
+    let de = map(e).x;
+    var bq = vec3f(0.); var bw = 0.;   // blocked seams: total weight, shaded once at the first one's hit
     for (var jj = 0; jj < 8; jj++) {
       let pk = pl.idx[jj / 4][jj % 4]; let w = pl.w[jj / 4][jj % 4];
       if (pk < 0 || w <= 0.) { continue; }
-      let Q = g_pn[ubase + pk].xyz;
-      if (mode == 2u) {
-        var Lj = vec3f(0.); var aj = 0.;
-        for (var s = 0u; s < 4u; s++) {
-          let so = vec2u(s & 1u, s >> 1u);
-          let di = oct_dec((vec2f(puv + so) + .5) / ur * 2. - 1.);
-          let a0 = P + di * start; var v = Q + di * end - a0; let len = length(v); v /= max(len, 1e-5);
-          var t = -1.; if (len > 1e-4) { t = trace_i(a0, v, 0., len, &q); }
-          if (t >= 0.) { Lj += shade_hit(q); aj += 1.; } else { Lj += upper_texel(pk, puv + so); }
-        }
-        L += w * .25 * Lj; a += w * .25 * aj;
-      } else {
-        let a0 = P + d * start; var v = Q + d * end - a0; let len = length(v); v /= max(len, 1e-5);
-        var t = -1.; if (len > 1e-4) { t = trace_i(a0, v, 0., len, &q); }
-        if (t >= 0.) { L += w * shade_hit(q); a += w; }
-        else { L += w * .25 * upper_quad(pk, puv); }
+      var v = g_pn[ubase + pk].xyz + d * end - e; let len = length(v);
+      if (len > de) {
+        v /= len; let ts = trace(e, v, 0., len);
+        if (ts >= 0.) { if (bw == 0.) { bq = e + v * ts; } bw += w; continue; }
       }
+      L += w * .25 * upper_quad(pk, puv);
     }
-  } else {
-    let t = trace_i(P, d, start, end, &q);
-    if (t >= 0.) { L = shade_hit(q); a = 1.; }
-    else if (has_upper) {
-      // seam: e (the child ray's end) is in free space, since the child's interval escaped; the empty ball of
-      // radius map(e) around it clears every seam shorter than that without a trace
-      let e = P + d * end;
-      var de = 0.; if (mode == 4u) { de = map(e).x; }
-      var bq = vec3f(0.); var bw = 0.;   // blocked seams: total weight, shaded once at the first one's hit
-      for (var jj = 0; jj < 8; jj++) {
-        let pk = pl.idx[jj / 4][jj % 4]; let w = pl.w[jj / 4][jj % 4];
-        if (pk < 0 || w <= 0.) { continue; }
-        if (mode == 4u) {
-          var v = g_pn[ubase + pk].xyz + d * end - e; let len = length(v);
-          if (len > de) {
-            v /= len; let ts = trace(e, v, 0., len);
-            if (ts >= 0.) { if (bw == 0.) { bq = e + v * ts; } bw += w; continue; }
-          }
-        }
-        L += w * .25 * upper_quad(pk, puv);
-      }
-      if (bw > 0.) { L += bw * shade_hit(bq); a += bw; }
-    } else { L = sky(d); }
-  }
+    if (bw > 0.) { L += bw * shade_hit(bq); a += bw; }
+  } else { L = sky(d); }
   let o = u32(A.y) + i;
   c_rad[o] = rad_pack(mix(vec4f(L, a), rad_unpack(c_rad[o]), frame.temporal * (1. - fresh)));
 }

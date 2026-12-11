@@ -1,5 +1,5 @@
 // Control panel + timing HUD for the Bevy/WebGPU build.
-// URL parameters are the setting names (scene, interp, temporal, near, nearRays, view, debug, probes, ...); the Rust
+// URL parameters are the setting names (scene, temporal, near, nearRays, view, debug, probes, ...); the Rust
 // side reads them at startup, and UI changes are written back so a reload keeps them.
 // The pkg is loaded with a build id in its URLs (web/build.sh writes pkg/build-id.txt), so a browser can never pair a
 // cached old surface-rc.js with a new wasm (or the reverse), whatever cache headers the server sends.
@@ -82,7 +82,6 @@ function buildControls(cat, st) {
     row('GI anim', ...sld(0, 4, 0.05, 'giSpeed', v => (+v).toFixed(2) + '×'),
       sel([['default', 'scene default'], ['cycle', 'colour cycle'], ['white', 'white'], ['red', 'red'], ['blue', 'blue']], 'giColor'));
   }
-  row('Interpolation', sel(cat.interp.map(m => [m, m]), 'interp'));
   // Temporal reuse off: every frame from scratch (no cascade blend, no near-field history, near field traced per pixel)
   row('', chk('history'), ' Temporal reuse (off: raw per-frame result)');
   row('Cascade blend', ...sld(0, 0.98, 0.01, 'temporal', v => v.toFixed(2)));

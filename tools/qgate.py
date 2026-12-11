@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Quality gate over the scene set: error of the RC image against a converged path-traced reference, and GPU cost.
 
-  tools/qgate.py [--quick] [--spp N] [--scenes a,b] [--json out.json] [-- <RC args, e.g. --interp fix8>]
+  tools/qgate.py [--quick] [--spp N] [--ref-depth D] [--scenes a,b] [--json out.json] [-- <RC args, e.g. --near 0>]
 
+--ref-depth D caps the reference's path depth (1: direct light only, 2: one indirect bounce, ...) to compare against
+an RC run limited the same way (e.g. -- --bounce 0 against depth 2).
 --quick measures the QUICK views at 200 frames instead of 400, for iterating (about 4x faster; relL1 within about 0.003
 of a full run, which is not fully converged on open scenes) against cached references only; the full gate runs
 before a commit and traces any reference that is missing. Each line shows the change of relL1
@@ -58,6 +60,10 @@ def run(args, env=None):
     out = r.stdout + r.stderr
     if r.returncode != 0:
         sys.exit(f"surface-rc failed ({r.returncode}): {' '.join(args)}\n{out[-2000:]}")
+    # the renderer prints the arguments it applied (ARGS, a JSON list): ours must be there token for token
+    applied = re.search(r"^ARGS (.*)$", out, re.M)
+    if not applied or json.loads(applied[1]) != args:
+        sys.exit(f"surface-rc did not apply the arguments as given: {args}\n{applied[0] if applied else 'no ARGS line'}")
     return out, busy
 
 
@@ -66,31 +72,31 @@ def view_args(v):
     return a + ([] if "--freeze-time" in a else ["--freeze-time", "1000"])
 
 
-def trace(v, spp, path):
+def trace(v, spp, path, ref_args):
     """trace and cache the view's reference (REF_DUMP). The image doesn't depend on the per-frame budget (seeds per pass);
     400 ms keeps the frame's RC passes a small share of the run (gi-showcase views: about 2.5 min)."""
     print(f"  tracing the {v} reference ({spp} spp, cached)", file=sys.stderr, flush=True)
     shot = os.path.join(tempfile.gettempdir(), f"qgate_ref_{os.getpid()}.png")
     t = time.time()
     out, _ = run(view_args(v) + ["--hud", "0", "--view", "reference", "--ref-samples", str(spp), "--ref-budget", "400",
-                                 "--frames", "200", "--shot", shot], {"REF_DUMP": path + ".tmp"})
+                                 "--frames", "200", "--shot", shot] + ref_args, {"REF_DUMP": path + ".tmp"})
     if f"REF_KEY {os.path.basename(path)[:-4]}" not in out:
         sys.exit(f"the {v} trace run has a different reference key than its measurement:\n{out[-2000:]}")
     os.replace(path + ".tmp", path)
     print(f"  traced in {time.time() - t:.0f} s", file=sys.stderr, flush=True)
 
 
-def measure(v, rc_args, frames, spp, can_trace):
+def measure(v, rc_args, frames, spp, can_trace, ref_args):
     shot = os.path.join(tempfile.gettempdir(), f"qgate_{os.getpid()}.png")
     rc = os.path.join(tempfile.gettempdir(), f"qgate_rc_{os.getpid()}.f32")
     env = {"REF_CACHE": CACHE, **({"RC_DUMP": rc} if v in SURFACE else {})}
-    args = view_args(v) + ["--hud", "0", "--view", "diff", "--ref-samples", str(spp), "--frames", str(frames), "--shot", shot] + rc_args
+    args = view_args(v) + ["--hud", "0", "--view", "diff", "--ref-samples", str(spp), "--frames", str(frames), "--shot", shot] + ref_args + rc_args
     out, busy = run(args, env)
     miss = re.search(r"REF_MISS (\S+)", out)
     if miss:
         if not can_trace:
             sys.exit(f"no cached {v} reference ({miss[1]}): run the full gate once (it traces it)")
-        trace(v, spp, miss[1])
+        trace(v, spp, miss[1], ref_args)
         out, busy = run(args, env)
     ref = os.path.join(CACHE, re.search(r"REF_KEY (\w+)", out)[1] + ".f32")
     m = re.search(r"relL1 ([\d.]+) MRE ([\d.]+) MAE ([\d.]+) RMSE ([\d.]+) gradL1 ([\d.]+) ratio ([\d.]+)", out)
@@ -119,13 +125,14 @@ def main():
     argv = argv[:argv.index("--")] if "--" in argv else argv
     opt = lambda k, d: argv[argv.index(k) + 1] if k in argv else d
     spp = int(opt("--spp", "1024"))
+    ref_args = ["--ref-depth", opt("--ref-depth", "")] if "--ref-depth" in argv else []
     views = opt("--scenes", ",".join(QUICK if "--quick" in argv else VIEWS)).split(",")
     with open(os.path.join(ROOT, "tools", "qgate_baseline.json")) as f:
         base = json.load(f)["views"]
     res = {}
     print(f"{'view':12s} {'relL1':>7s} {'gradL1':>7s} {'ratio':>6s} {'gpu ms':>7s}   {'d relL1':>8s} {'d gradL1':>8s}   {' '.join(rc_args)}")
     for v in views:
-        r = measure(v, rc_args, 200 if "--quick" in argv else 400, spp, "--quick" not in argv)
+        r = measure(v, rc_args, 200 if "--quick" in argv else 400, spp, "--quick" not in argv, ref_args)
         res[v] = r
         b = base.get(v)
         delta = f"   {r['relL1'] - b['relL1']:+8.4f} {r['gradL1'] - b['gradL1']:+8.4f}" if b else ""

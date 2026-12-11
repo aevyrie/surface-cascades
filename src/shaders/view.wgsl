@@ -66,7 +66,7 @@ fn refl_hit(ro: vec3f, rd: vec3f) -> vec3f {
   if (t < 0.) { return sky(rd); }
   let q = ro + rd * t; let m = map(q); let n = calc_n(q); let mat = material(q, m.y);
   let qn = q + n * .005;
-  return mat.em + mat.alb * (1. - mat.metal * .5) / PI * (irr_at(qn, n, frame.interp != 0u) + direct_light(qn, n));
+  return mat.em + mat.alb * (1. - mat.metal * .5) / PI * (irr_at(qn, n, true) + direct_light(qn, n));
 }
 const REFL_MAX: f32 = .4;
 
@@ -223,11 +223,10 @@ fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {
   return 1. - .5 * occ / 5.;
 }
 fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
-  let vis = frame.interp != 0u;
   // pixels on moving objects use the probes (mover_at; the near trace's misses read level-1 probes, which
   // floating objects don't have), and so do dynamic objects without mover probes (see README).
-  if (vu.near.x == 0u || lvl.num.x < 2 || mover_at(p, n) || scene_dynamic(p).x < .01) { return irr_at(pn, n, vis); }
-  if (vu.near.x == 2u) { return irr_at(pn, n, vis) * sdf_ao(pn, n); }
+  if (vu.near.x == 0u || lvl.num.x < 2 || mover_at(p, n) || scene_dynamic(p).x < .01) { return irr_at(pn, n, true); }
+  if (vu.near.x == 2u) { return irr_at(pn, n, true) * sdf_ao(pn, n); }
   let fr = select(5.588238 * f32(vu.misc.x % 64u), 0., (VSKIP & 128u) != 0u); var occ: f32;
   var E: vec3f;
   if (vu.near_dist.y > .5) {
@@ -367,7 +366,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
   let p = hit.p; let n = hit.n; let m = vec2f(0., hit.id); let t = length(p - eye);
-  let pb = p + n * frame.bias; let vis = frame.interp != 0u;
+  let pb = p + n * frame.bias;
   var c: vec3f; var sp: vec3f;
   switch (DBG) {
     case 1u: { c = near_indirect(p, pb, n) / PI; }
@@ -383,7 +382,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       c = -log(max(1. - c, vec3f(1e-4))) / frame.expo;   // bypass the tonemap for false-colour views
     }
     case 6u: {
-      let k = probe_count_at(pb, n, vis);
+      let k = probe_count_at(pb, n, true);
       c = select(hue(.08 + .58 * f32(k - 1) / 7.), vec3f(1., 0., 0.), k == 0);
       c *= .55 + .45 * max(dot(n, normalize(vec3f(.3, 1., .5))), 0.);
       c = -log(max(1. - c, vec3f(1e-4))) / frame.expo;

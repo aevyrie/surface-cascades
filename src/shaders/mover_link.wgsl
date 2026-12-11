@@ -1,7 +1,7 @@
 // Mover pass 1 (FS_LINK): per probe (all mover levels) 8 vec4: 0 world pos (w = mover), 1 world normal, 2-3 parent
 // globals, 4-5 weights, 6 (world level, -). Parents only for the top mover level (J - 1, J = mu.c.z): the world
-// probes of level J by regular-grid cell lookup (trilinear, renormalised over the cells that have a probe); interp
-// modes other than plain zero the parents hidden from the probe (world parents are a coarse level's spacing away:
+// probes of level J by regular-grid cell lookup (trilinear, renormalised over the cells that have a probe), with
+// the parents hidden from the probe zeroed (world parents are a coarse level's spacing away:
 // per-texel seams would be long traces). Lower mover levels merge into the mover level above
 // (mover_casc.wgsl), so a mover's rays always match the world cascade's angular resolution for their interval.
 @group(1) @binding(0) var<storage, read_write> link: array<vec4f>;
@@ -22,7 +22,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   var idx = array<f32, 8>(-1., -1., -1., -1., -1., -1., -1., -1.);
   var w: array<f32, 8>; var wv: array<f32, 8>;
   var sw = 0.; var sv = 0.;
-  let vis = mu.c.x != 0u;
   if (J < lvl.num.x) {
     let s = lvl.c[J].x; let g = (P - frame.grid_min.xyz) / s - .5; let b = vec3i(floor(g)); let f = g - floor(g);
     for (var j = 0; j < 8; j++) {
@@ -30,7 +29,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       let pk = cell_probe(J, b + oo);
       let tw = mix(1. - f, f, vec3f(oo)); let tri = tw.x * tw.y * tw.z;
       idx[j] = f32(pk); w[j] = select(0., tri, pk >= 0); wv[j] = w[j];
-      if (vis && pk >= 0) {
+      if (pk >= 0) {
         let dv = g_pn[pk].xyz - P; let L = length(dv);
         if (L > 1e-3 && trace(P, dv / L, 0., L - .01) >= 0.) { wv[j] = 0.; }
       }
@@ -40,7 +39,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   link[o + 6] = vec4f(f32(J), 0., 0., 0.);
   for (var j = 0; j < 8; j++) {
     w[j] = select(0., w[j] / sw, sw > 0.);
-    if (vis) { w[j] = select(w[j], wv[j] / sv, sv > 0.); }
+    w[j] = select(w[j], wv[j] / sv, sv > 0.);
   }
   link[o + 2] = vec4f(idx[0], idx[1], idx[2], idx[3]);
   link[o + 3] = vec4f(idx[4], idx[5], idx[6], idx[7]);

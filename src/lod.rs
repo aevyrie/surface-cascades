@@ -24,7 +24,7 @@ pub struct LodGrid {
     pos: Vec<[f32; 3]>,
     order: Vec<u32>,
     cstart: Vec<u32>,
-    /// 8 parent indices per probe (level i+1), from the linker's plain weights
+    /// 8 parent indices per probe (level i+1), from the linker
     par: Option<Vec<i32>>,
     act: Vec<u32>,
     /// per active entry: bit0 fresh, bit1 far

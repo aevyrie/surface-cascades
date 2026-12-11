@@ -1,10 +1,10 @@
-//! Linker: for each probe in level i, pick up to 8 parent probes in level i+1
-//! with trilinear weights (`plain`) and visibility-masked weights (`vis`).
+//! Linker: for each probe in level i, pick up to 8 parent probes in level i+1 with trilinear weights. Occlusion
+//! between a probe and its parents is resolved on the GPU by the merge (cascade.wgsl: seams).
 //!
 //! GPU layout (`ParentLink`, 64 bytes per probe): 8 parent indices (-1 = none) + 8 weights (sum to 1, or all 0).
 
 use crate::scenes::Bounds;
-use crate::snapper::{Level, SdfFn};
+use crate::snapper::Level;
 use bevy::math::Vec3;
 use bytemuck::{Pod, Zeroable};
 
@@ -15,39 +15,12 @@ pub struct ParentLink {
     pub w: [f32; 8],
 }
 
-pub struct Links {
-    pub plain: Vec<ParentLink>,
-    pub vis: Vec<ParentLink>,
-}
-
-fn visible(sdf: &SdfFn, a: Vec3, b: Vec3) -> bool {
-    let dv = b - a;
-    let l = dv.length();
-    if l < 1e-3 {
-        return true;
-    }
-    let u = dv / l;
-    let mut t = 0.0;
-    for _ in 0..256 {
-        let d = sdf(a + u * t);
-        if d < 0.003 {
-            return false;
-        }
-        t += d;
-        if t >= l - 0.01 {
-            return true;
-        }
-    }
-    true
-}
-
-fn link_probe(sdf: &SdfFn, bounds: &Bounds, q: Vec3, p: &Level) -> (ParentLink, ParentLink) {
+fn link_probe(bounds: &Bounds, q: Vec3, p: &Level) -> ParentLink {
     let g = (q - bounds.min) / p.s - 0.5;
     let b = g.floor();
     let f = g - b;
     let (bx, by, bz) = (b.x as i64, b.y as i64, b.z as i64);
-    let mut plain = ParentLink::default();
-    let mut vis = ParentLink::default();
+    let mut l = ParentLink::default();
     for j in 0..8 {
         let (ox, oy, oz) = ((j & 1) as i64, ((j >> 1) & 1) as i64, (j >> 2) as i64);
         let (cx, cy, cz) = (bx + ox, by + oy, bz + oz);
@@ -58,35 +31,24 @@ fn link_probe(sdf: &SdfFn, bounds: &Bounds, q: Vec3, p: &Level) -> (ParentLink, 
         let tw = (if ox == 1 { f.x } else { 1.0 - f.x })
             * (if oy == 1 { f.y } else { 1.0 - f.y })
             * (if oz == 1 { f.z } else { 1.0 - f.z });
-        plain.idx[j] = pi;
-        vis.idx[j] = pi;
-        plain.w[j] = if pi >= 0 { tw } else { 0.0 };
-        vis.w[j] = if pi >= 0 && visible(sdf, q, p.pos[pi as usize]) { tw } else { 0.0 };
+        l.idx[j] = pi;
+        l.w[j] = if pi >= 0 { tw } else { 0.0 };
     }
-    let sw: f32 = plain.w.iter().sum();
-    let sv: f32 = vis.w.iter().sum();
+    let sw: f32 = l.w.iter().sum();
     if sw > 0.0 {
-        plain.w.iter_mut().for_each(|w| *w /= sw);
+        l.w.iter_mut().for_each(|w| *w /= sw);
     }
-    if sv > 0.0 {
-        vis.w.iter_mut().for_each(|w| *w /= sv);
-    } else {
-        vis.w = plain.w;
-    }
-    (plain, vis)
+    l
 }
 
 /// Returns links[i] for i in 0..levels-1.
-pub fn link_parents(levels: &[Level], sdf: &SdfFn, bounds: &Bounds) -> Vec<Links> {
+pub fn link_parents(levels: &[Level], bounds: &Bounds) -> Vec<Vec<ParentLink>> {
     use rayon::prelude::*;
     (0..levels.len().saturating_sub(1))
         .map(|i| {
             let (c, p) = (&levels[i], &levels[i + 1]);
             // rayon: threads natively, the calling thread on wasm
-            let parts: Vec<Vec<(ParentLink, ParentLink)>> =
-                vec![c.pos.par_iter().map(|&q| link_probe(sdf, bounds, q, p)).collect::<Vec<_>>()];
-            let (plain, vis) = parts.into_iter().flatten().unzip();
-            Links { plain, vis }
+            c.pos.par_iter().map(|&q| link_probe(bounds, q, p)).collect()
         })
         .collect()
 }

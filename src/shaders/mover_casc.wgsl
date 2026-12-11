@@ -71,11 +71,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     var ds: array<vec3f, 4>;
     if (top) { for (var t = 0; t < 4; t++) { ds[t] = normalize(R * oct_dec((uv + vec2f(f32(t & 1), f32(t >> 1)) * .5 - .25) / rf * 2. - 1.)); } }
     let c2 = vec2i(i32(t0 % r), i32(t0 / r));
-    // mover parents, any interp mode but plain: seams as cascade.wgsl. Each parent is reached through the short seam
+    // mover parents: seams as cascade.wgsl. Each parent is reached through the short seam
     // from the child ray's end e to the parent's ray start; a blocked seam shades its hit (shared by the texel's
     // blocked seams). e is in free space (the child's interval escaped): the empty ball of radius map(e) clears
     // shorter seams. (World parents of the top level: visibility weights from the link pass.)
-    let seam = mu.c.x != 0u && !top;
+    let seam = !top;
     let e = P + d * tmax;
     var de = 0.; if (seam) { de = map(e).x; }
     var bq = vec3f(0.); var bw = 0.; var ws = 0.;

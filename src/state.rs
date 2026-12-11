@@ -9,8 +9,6 @@ pub struct FrameState {
     pub time_ms: f64,
     pub light_on: bool,
     pub bounce: bool,
-    /// solver merge/interpolation mode: index into `solver::INTERP_MODES` (plain, vis, fix, fix8)
-    pub interp: u32,
     /// 0..0.98 blend toward the previous frame (0 = off)
     pub temporal: f32,
     /// direct sun + sphere lights (debug toggle)

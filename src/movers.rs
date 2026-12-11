@@ -8,10 +8,10 @@
 //! light hit or missed by one of 16 rays, a different parent level per probe, and the probe grid showed as blocks.)
 //! Per frame (`moverProbes`), three compute passes after the solver update (perf label `movers`):
 //! 1. link: local -> world by the pose; for the top mover level, 8 parents in world level J (= mover levels) by cell
-//!    lookup (visibility-weighted unless interp is plain);
+//!    lookup (visibility-weighted);
 //! 2. cascade: all levels in one dispatch, r0 * 2^j directions per side in the OBJECT frame; misses take the level
 //!    above's merged radiance (mover level j + 1 through seams, or the world parents), read from the previous frame
-//!    (ping-pong buffers); temporal blend (reset when interp/bounce/light or a mover's on-state changes);
+//!    (ping-pong buffers); temporal blend (reset when bounce/light or a mover's on-state changes);
 //! 3. irradiance: cosine irradiance about the local normal + L1 SH (local frame) per level-0 probe.
 //! They feed only pixels: the viewer's `irr_at` ends in `mover_irr` (shaders/mover_lookup.wgsl), and the near
 //! trace defers mover pixels to it (`mover_at`). Solver passes see the identity stub (lookup.wgsl).
@@ -229,7 +229,7 @@ impl MoverGpu {
 
     /// Poses + pass parameters for this frame. `on` = state.moverProbes; contact = moverContact (m, 0 = off).
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare(&mut self, queue: &wgpu::Queue, t: &SceneTime, on: bool, interp: u32, bounce: bool, temporal: f32, contact: f32) {
+    pub fn prepare(&mut self, queue: &wgpu::Queue, t: &SceneTime, on: bool, bounce: bool, temporal: f32, contact: f32) {
         self.active = on && self.m > 0;
         if !self.active {
             self.last_key = None;
@@ -237,7 +237,7 @@ impl MoverGpu {
             queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
             return;
         }
-        let mut key = vec![interp as i32, bounce as i32, t.light_on as i32];
+        let mut key = vec![bounce as i32, t.light_on as i32];
         for (i, pose) in self.poses.iter().enumerate() {
             let p = pose(t);
             self.uni.pos[i] = [p.pos.x, p.pos.y, p.pos.z, self.uni.pos[i][3]];
@@ -252,7 +252,6 @@ impl MoverGpu {
         self.uni.a[1] = 1;
         self.uni.a[2] = (contact > 0.0) as u32;
         self.uni.b = [if contact > 0.0 { contact } else { 0.25 }, temporal.clamp(0.0, 0.98), fresh as u32 as f32, 0.0];
-        self.uni.c[0] = interp;
         queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
     }
 
