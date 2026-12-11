@@ -10,13 +10,13 @@ struct Casc { lv: i32, ulv: i32, has_upper: u32, _p: u32, list: vec4u }   // lis
 struct ParentLink { idx: array<vec4i, 2>, w: array<vec4f, 2> }
 @group(1) @binding(0) var<uniform> casc: Casc;
 @group(1) @binding(1) var<storage, read> c_par: array<ParentLink>;
-@group(1) @binding(2) var<storage, read_write> c_rad: array<vec4f>;   // all levels
+@group(1) @binding(2) var<storage, read_write> c_rad: array<vec2u>;   // all levels, rgba16f (rad_pack)
 // LOD work list (per level a segment of (probe << 2) | needed << 1 | fresh); unused when casc.list.z == 0
 @group(1) @binding(3) var<storage, read> work: array<u32>;
 
 fn upper_texel(pk: i32, puv: vec2u) -> vec3f {
   let U = lvl.a[casc.ulv]; let ur = u32(U.x);
-  return c_rad[u32(U.y) + u32(pk) * ur * ur + puv.y * ur + puv.x].rgb;
+  return rad_unpack(c_rad[u32(U.y) + u32(pk) * ur * ur + puv.y * ur + puv.x]).rgb;
 }
 fn upper_quad(pk: i32, puv: vec2u) -> vec3f {
   return upper_texel(pk, puv) + upper_texel(pk, puv + vec2u(1u, 0u)) + upper_texel(pk, puv + vec2u(0u, 1u)) + upper_texel(pk, puv + vec2u(1u, 1u));
@@ -104,5 +104,5 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     } else { L = sky(d); }
   }
   let o = u32(A.y) + i;
-  c_rad[o] = mix(vec4f(L, a), c_rad[o], frame.temporal * (1. - fresh));
+  c_rad[o] = rad_pack(mix(vec4f(L, a), rad_unpack(c_rad[o]), frame.temporal * (1. - fresh)));
 }

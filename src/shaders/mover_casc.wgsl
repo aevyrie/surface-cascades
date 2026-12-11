@@ -55,7 +55,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       pk = array<i32, 8>(i32(i0.x), i32(i0.y), i32(i0.z), i32(i0.w), i32(i1.x), i32(i1.y), i32(i1.z), i32(i1.w));
       pw = array<f32, 8>(w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w);
     } else {
-      let G = mu.grid[m * MAXML + j + 1]; let pl = mv_loc[2 * k].xyz; let nl = mv_loc[2 * k + 1].xyz;
+      let G = mu.grid[m * MAXML + j + 1]; let pl = mv_loc(2 * k).xyz; let nl = mv_loc(2 * k + 1).xyz;
       let g = (pl - G.xyz) / G.w - .5; let b = vec3i(floor(g)); let f = g - floor(g);
       // parents facing away (the far side of a thin object) only when no parent faces the same way: their rays
       // start behind the object, and their seams would cross it
@@ -64,7 +64,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
         let o = vec3i(c & 1, (c >> 1) & 1, c >> 2);
         pk[c] = mv_cell(m, j + 1, b + o); if (pk[c] < 0) { continue; }
         let tw = mix(1. - f, f, vec3f(o)); tri[c] = tw.x * tw.y * tw.z;
-        pw[c] = tri[c] * max(dot(nl, mv_loc[2 * pk[c] + 1].xyz), 0.); sf += pw[c];
+        pw[c] = tri[c] * max(dot(nl, mv_loc(2 * pk[c] + 1).xyz), 0.); sf += pw[c];
       }
       if (sf <= 0.) { pw = tri; }
     }

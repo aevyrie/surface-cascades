@@ -44,6 +44,8 @@ pub struct MoverUniform {
     b: [f32; 4],
     c: [u32; 4],
     lv: [[u32; 4]; MAXL],
+    /// first vec4 of the probes' local pos / normal in g_pn, first probe of their irradiance in g_irr
+    off: [u32; 4],
 }
 
 /// CPU result of placement (built with the probes, consumed by `MoverGpu::new`).
@@ -127,12 +129,10 @@ pub fn place(scene: &Scene, extra: &[crate::sdf::MoverSdf], nl: usize) -> MoverI
     out
 }
 
-/// GPU side. Buffers bound in group 0 (uniform, cells, loc, data) are created first so the solver can bind them.
+/// GPU side. Mover probes share the world probes' arrays: local pos / normal follow them in g_pn, level-0 irradiance
+/// follows theirs in g_irr (the solver allocates both from `pn_at` / `irr_at`).
 pub struct MoverGpu {
     pub u: wgpu::Buffer,
-    pub cells: wgpu::Buffer,
-    pub loc: wgpu::Buffer,
-    pub data: wgpu::Buffer,
     /// 8 vec4 per probe (slot 0 = world pos, w = mover): also the overlay's position source
     pub link: wgpu::Buffer,
     /// radiance, ping-pong: the cascade writes rad[cur] and reads the level above (and history) from the other
@@ -162,7 +162,7 @@ struct Passes {
 }
 
 impl MoverGpu {
-    pub fn new(device: &wgpu::Device, init: Option<&MoverInit>, r0: u32) -> Self {
+    pub fn new(device: &wgpu::Device, init: Option<&MoverInit>, r0: u32, pn_at: u32, irr_at: u32) -> Self {
         let empty = MoverInit { names: vec![], mats: vec![], poses: vec![], grids: vec![], cells: vec![-1], loc: vec![], levels: vec![], place_ms: 0.0 };
         let mi = init.unwrap_or(&empty);
         let (m, m_all) = (mi.probes0(), mi.probes());
@@ -184,14 +184,10 @@ impl MoverGpu {
         }
         uni.a = [mi.grids.len() as u32, 0, 0, m];
         uni.c = [1, r0, mi.levels.len() as u32, m_all];
+        uni.off = [pn_at, irr_at, 0, 0];
         let n = m_all.max(1) as u64;
-        let cells: &[i32] = if mi.cells.is_empty() { &[-1] } else { &mi.cells };
-        let loc = if mi.loc.is_empty() { vec![[0.0f32; 4]; 2] } else { mi.loc.clone() };
         Self {
             u: uniform_init(device, "mover u", &uni),
-            cells: storage_init(device, "mover cells", cells),
-            loc: storage_init(device, "mover loc", &loc),
-            data: storage_zeroed(device, "mover data", m.max(1) as u64 * 5 * 16),
             link: storage_zeroed(device, "mover link", n * 8 * 16),
             rad: [0, 1].map(|_| storage_zeroed(device, "mover rad", rad_n.max(1) * 16)),
             cur: 0,
@@ -207,7 +203,8 @@ impl MoverGpu {
     }
 
     /// Pipelines (need the solver prelude and group-0 layout).
-    pub fn build_passes(&mut self, device: &wgpu::Device, prelude: &crate::solver::Prelude, g0_layout: &wgpu::BindGroupLayout) {
+    /// `irr`: the probe irradiance buffer (g_irr), which the mover irradiance pass writes from `off[1]`
+    pub fn build_passes(&mut self, device: &wgpu::Device, prelude: &crate::solver::Prelude, g0_layout: &wgpu::BindGroupLayout, irr: &wgpu::Buffer) {
         if self.m == 0 {
             return;
         }
@@ -226,7 +223,7 @@ impl MoverGpu {
             casc_bg: [0, 1].map(|c| {
                 bind_group(device, "mover casc", &l3, &[self.link.as_entire_binding(), self.rad[1 - c].as_entire_binding(), self.rad[c].as_entire_binding()])
             }),
-            irr_bg: [0, 1].map(|c| bind_group(device, "mover irr", &l2, &[self.rad[c].as_entire_binding(), self.data.as_entire_binding()])),
+            irr_bg: [0, 1].map(|c| bind_group(device, "mover irr", &l2, &[self.rad[c].as_entire_binding(), irr.as_entire_binding()])),
         });
     }
 
@@ -259,8 +256,8 @@ impl MoverGpu {
         queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
     }
 
-    /// `g0` = group 0 with everything real; `g0_mv` = the same with a dummy in place of the mover data buffer.
-    pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup, g0_mv: &wgpu::BindGroup) {
+    /// `g0` = group 0 with everything real; `g0_irr` = the same with a dummy in place of the irradiance (written here).
+    pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup, g0_irr: &wgpu::BindGroup) {
         let (Some(p), true) = (&self.passes, self.active) else { return };
         let (Some(link_pipe), Some(casc_pipe), Some(irr_pipe)) = (p.link_pipe.get(), p.casc_pipe.get(), p.irr_pipe.get()) else { return };
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("movers"), timestamp_writes: timer.writes("movers") });
@@ -274,7 +271,7 @@ impl MoverGpu {
         drop(pass);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("movers irr"), timestamp_writes: None });
         pass.set_pipeline(&irr_pipe);
-        pass.set_bind_group(0, g0_mv, &[]);
+        pass.set_bind_group(0, g0_irr, &[]);
         pass.set_bind_group(1, &p.irr_bg[self.cur], &[]);
         dispatch_1d(&mut pass, self.m);
     }

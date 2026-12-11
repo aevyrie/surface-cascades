@@ -199,7 +199,7 @@ fn direct_light(p: vec3f, n: vec3f) -> vec3f {
 // Radiance from level lv around dir at p: bilinear in direction (inside the probe's r×r map, like the web
 // version's clamped LINEAR fetch), normal-weighted trilinear over 8 probes.
 // rgb = merged radiance [start_lv, inf), a = fraction of rays that hit inside [start_lv, end_lv].
-fn rad_texel(base: i32, r: i32, c: vec2i) -> vec4f { return g_rad[base + c.y * r + c.x]; }
+fn rad_texel(base: i32, r: i32, c: vec2i) -> vec4f { return rad_unpack(g_rad[base + c.y * r + c.x]); }
 fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec4f {
   let A = lvl.a[lv]; let r = A.x; let rf = f32(r);
   let uv = clamp((oct_enc(dir) * .5 + .5) * rf, vec2f(.5), vec2f(rf - .5)) - .5;

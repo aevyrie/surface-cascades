@@ -9,7 +9,7 @@ struct IrrU { list: vec4u, near: vec4u }   // list: offset, count, use list, nea
 @group(1) @binding(3) var<storage, read> near_in: array<vec4f>;
 fn irr_src(base: i32, near: bool, i: i32) -> vec3f {
   if (near) { return near_in[base + i].rgb; }
-  return g_rad[base + i].rgb;
+  return rad_unpack(g_rad[base + i]).rgb;
 }
 
 @compute @workgroup_size(64)

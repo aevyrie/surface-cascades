@@ -1,5 +1,4 @@
 // Viewer-side mover lookups; replaces the stub in lookup.wgsl for the viewer only.
-fn mv_dat(k: i32, i: i32) -> vec4f { return mv_data[k * 5 + i]; }
 // Irradiance at local point pl / normal nl from mover m's probes. sh=false: like irr_lv (cosine irradiance about
 // the probe normal, normal-similarity² × trilinear × plane test); sh=true: L1 SH at nl, trilinear × front-of-point.
 fn mv_irr(m: i32, pl: vec3f, nl: vec3f, sh: bool, wr: ptr<function, f32>) -> vec3f {
@@ -9,7 +8,7 @@ fn mv_irr(m: i32, pl: vec3f, nl: vec3f, sh: bool, wr: ptr<function, f32>) -> vec
   for (var j = 0; j < 8; j++) {
     let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
     let k = mv_cell(m, 0, b + o); if (k < 0) { continue; }
-    let pp = mv_loc[2 * k].xyz; let pn = mv_loc[2 * k + 1].xyz;
+    let pp = mv_loc(2 * k).xyz; let pn = mv_loc(2 * k + 1).xyz;
     let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
     if (sh) {
       let w = tri * smoothstep(-s, 0., dot(pp - pl, nl));

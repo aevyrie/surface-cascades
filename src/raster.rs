@@ -1,6 +1,7 @@
 //! Mesh G-buffer raster: primary visibility for mesh
 //! scenes. Vertex pulling from storage buffers; writes world position + material id, normal + valid flag, and
-//! textured base colour into three Rgba32Float targets that the view pass reads per pixel.
+//! textured base colour into three targets (position rgba32f, normal and albedo rgba16f: WebGPU's 32 bytes per sample)
+//! that the view pass reads per pixel.
 //! Base-colour textures: one sRGB 2D array, every image resized to a common square size (512/256/128 by count),
 //! mipmapped on the CPU, anisotropic filtering.
 
@@ -206,7 +207,8 @@ pub struct RasterU {
     pub proj: [f32; 4],
 }
 
-pub const GBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+/// position + material id, normal, albedo + textured flag
+pub const GBUF_FORMATS: [wgpu::TextureFormat; 3] = [wgpu::TextureFormat::Rgba32Float, wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float];
 
 pub struct RasterPass {
     /// (opaque, alpha-masked)
@@ -247,7 +249,7 @@ impl GBuffer {
         };
         Self {
             res,
-            views: [mk("gbuf pos", GBUF_FORMAT), mk("gbuf nrm", GBUF_FORMAT), mk("gbuf alb", GBUF_FORMAT)],
+            views: [mk("gbuf pos", GBUF_FORMATS[0]), mk("gbuf nrm", GBUF_FORMATS[1]), mk("gbuf alb", GBUF_FORMATS[2])],
             depth: mk("gbuf depth", wgpu::TextureFormat::Depth32Float),
         }
     }
@@ -349,7 +351,7 @@ impl RasterPass {
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("raster"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
         let pipes = Pipe::new(device, "raster", || src("raster.wgsl").to_string(), move |device, module| {
             let mk = |label: &str, fs: &str, write: bool, cmp: wgpu::CompareFunction, mask: wgpu::ColorWrites| {
-                let target = Some(wgpu::ColorTargetState { format: GBUF_FORMAT, blend: None, write_mask: mask });
+                let target = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: mask });
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
                     layout: Some(&pl),
@@ -367,7 +369,7 @@ impl RasterPass {
                         module,
                         entry_point: Some(fs),
                         compilation_options: Default::default(),
-                        targets: &[target.clone(), target.clone(), target.clone()],
+                        targets: &GBUF_FORMATS.map(target),
                     }),
                     multiview_mask: None,
                     cache: None,

@@ -10,7 +10,7 @@
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let k = i32(flat_id(gid, nwg));
   if (u32(k) >= mu.c.w) { return; }
-  let lp = mv_loc[2 * k]; let ln = mv_loc[2 * k + 1];
+  let lp = mv_loc(2 * k); let ln = mv_loc(2 * k + 1);
   let m = i32(lp.w + .5); let R = mu.rot[m];
   let P = mu.pos[m].xyz + R * lp.xyz;
   let o = 8 * k;

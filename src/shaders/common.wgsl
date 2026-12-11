@@ -53,7 +53,9 @@ struct Levels {
 }
 @group(0) @binding(9) var<uniform> lvl: Levels;
 fn mesh_mat(i: u32) -> MeshMat { let o = 2 * lvl.num.y + 2 * i32(i); return MeshMat(g_pn[o], g_pn[o + 1]); }
-@group(0) @binding(10) var<storage, read> g_rad: array<vec4f>;  // merged radiance, all levels (dummy in the cascade passes)
+@group(0) @binding(10) var<storage, read> g_rad: array<vec2u>;  // merged radiance, all levels, rgba16f (dummy in the cascade passes)
+fn rad_pack(v: vec4f) -> vec2u { return vec2u(pack2x16float(v.xy), pack2x16float(v.zw)); }
+fn rad_unpack(p: vec2u) -> vec4f { return vec4f(unpack2x16float(p.x), unpack2x16float(p.y)); }
 
 // Flattened invocation index for 1D dispatches that may be split over y.
 fn flat_id(gid: vec3u, nwg: vec3u) -> u32 { return gid.x + gid.y * nwg.x * 64u; }

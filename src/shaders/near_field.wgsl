@@ -24,7 +24,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   if (tt >= 0.) { L = shade_hit(q); }
   else {
     let base = A.y + k * r * r; let t0 = vec2i(uv) * b;
-    for (var y = 0; y < b; y++) { for (var x = 0; x < b; x++) { L += g_rad[base + (t0.y + y) * r + t0.x + x].rgb; } }
+    for (var y = 0; y < b; y++) { for (var x = 0; x < b; x++) { L += rad_unpack(g_rad[base + (t0.y + y) * r + t0.x + x]).rgb; } }
     L /= f32(b * b);
   }
   near_out[u32(g - i32(nu.list.z)) * RN * RN + j] = vec4f(L, 1.);

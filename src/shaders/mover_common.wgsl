@@ -11,14 +11,17 @@ struct MoverU {
   b: vec4f,                   // contact range, temporal, fresh, -
   c: vec4u,                   // interp mode, r0, number of mover levels, probes of all levels
   lv: array<vec4u, 4>,        // per level: first probe, probe count, first radiance texel, r (directions per side)
+  off: vec4u,                 // first vec4 of the probes' local pos / normal in g_pn, first probe in g_irr
 }
 @group(0) @binding(11) var<uniform> mu: MoverU;
 // local cell -> global mover probe (-1): g_index from lvl.num.z (see solver.rs)
-@group(0) @binding(13) var<storage, read> mv_loc: array<vec4f>;   // 2 per probe: local pos (w = mover), local normal (w = level)
+// 2 per probe (g_pn after the world probes): local pos (w = mover), local normal (w = level)
+fn mv_loc(i: i32) -> vec4f { return g_pn[i32(mu.off.x) + i]; }
 // local cell c of mover m's level-j grid -> global mover probe, or -1
 fn mv_cell(m: i32, j: i32, c: vec3i) -> i32 {
   let D = mu.dims[m * MAXML + j];
   if (any(c < vec3i(0)) || any(c >= D.xyz)) { return -1; }
   return g_index(lvl.num.z + D.w + c.x + D.x * (c.y + D.y * c.z));
 }
-@group(0) @binding(14) var<storage, read> mv_data: array<vec4f>;  // 5 per probe: cosine irradiance + L1 SH (local)
+// level-0 probe k's data i (g_irr after the world probes, 5 per probe): cosine irradiance + L1 SH (local)
+fn mv_dat(k: i32, i: i32) -> vec4f { return g_irr[(i32(mu.off.y) + k) * 5 + i]; }

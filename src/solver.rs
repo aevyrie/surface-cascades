@@ -218,13 +218,11 @@ pub struct Solver {
     pub g0: wgpu::BindGroup,
     /// cascade passes: radiance is bound read-write in group 1, so group 0 gets a dummy there
     g0_casc: wgpu::BindGroup,
-    /// irradiance pass: probe data is the output, so group 0 gets a dummy there
+    /// irradiance passes (world and mover): probe data is the output, so group 0 gets a dummy there
     g0_irr: wgpu::BindGroup,
     casc_pipe: Pipe<wgpu::ComputePipeline>,
     irr_pipe: Pipe<wgpu::ComputePipeline>,
     irr_bg: wgpu::BindGroup,
-    /// group 0 with a dummy for the mover data (mover irradiance pass writes it)
-    g0_mv: wgpu::BindGroup,
     pub movers: crate::movers::MoverGpu,
     /// per-mesh fields, mesh movers and clipmaps (group 0, bindings 15-17; binding 5 = clipmap in clipmap mode)
     pub fields: crate::clipmap::FieldGpu,
@@ -279,8 +277,6 @@ impl Solver {
                 uniform_entry(9),
                 storage_entry(10, true),
                 uniform_entry(11),
-                storage_entry(13, true),
-                storage_entry(14, true),
                 uniform_entry(15),
                 tex3d_entry(16, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_entry(17, true),
@@ -349,9 +345,16 @@ impl Solver {
         let mut pn_all = pos_all;
         pn_all.extend_from_slice(&nrm_all);
         pn_all.extend(init.mesh_mats.iter().flat_map(|m| [[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]]]));
+        // mover probes follow in g_pn (local pos / normal) and g_irr (level-0 irradiance): see movers.rs
+        let mover_pn_at = pn_all.len() as u32;
+        let mover_irr_n = init.movers.as_ref().map_or(0, |m| {
+            pn_all.extend_from_slice(&m.loc);
+            m.probes0()
+        });
         let pos = storage_init(device, "pos+nrm+mats", &pn_all);
-        let irr = storage_zeroed(device, "probe data", n_total as u64 * 5 * 16);
-        let rad = storage_zeroed(device, "rad all", rad_base as u64 * 16);
+        let irr = storage_zeroed(device, "probe data", (n_total + mover_irr_n) as u64 * 5 * 16);
+        // radiance: rgba16f (common.wgsl rad_pack)
+        let rad = storage_zeroed(device, "rad all", rad_base as u64 * 8);
         // LOD: per-frame work list, and RN×RN near-field tiles for every probe of level >= 1
         let work = storage_zeroed(device, "lod work", (3 * n_total as u64 + 16) * 4);
         let need = {
@@ -401,8 +404,8 @@ impl Solver {
             .collect();
 
         let r0 = init.info[0].r;
-        let mut movers = crate::movers::MoverGpu::new(device, init.movers.as_ref(), r0);
-        let mk_g0x = |label: &str, irr_b: &wgpu::Buffer, rad_b: &wgpu::Buffer, mv_data: &wgpu::Buffer| {
+        let mut movers = crate::movers::MoverGpu::new(device, init.movers.as_ref(), r0, mover_pn_at, n_total);
+        let mk_g0 = |label: &str, irr_b: &wgpu::Buffer, rad_b: &wgpu::Buffer| {
             bind_group_skip(
                 device,
                 label,
@@ -421,17 +424,16 @@ impl Solver {
                     rad_b.as_entire_binding(),
                     movers.u.as_entire_binding(),
                     pos.as_entire_binding(), // binding 12: unused (skipped)
-                    movers.loc.as_entire_binding(),
-                    mv_data.as_entire_binding(),
+                    pos.as_entire_binding(), // binding 13: unused (skipped)
+                    pos.as_entire_binding(), // binding 14: unused (skipped)
                     fields.u.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&fields.pool_view),
                     fields.data.as_entire_binding(),
                     need.as_entire_binding(),
                 ],
-                &[1, 3, 8, 12],
+                &[1, 3, 8, 12, 13, 14],
             )
         };
-        let mk_g0 = |label: &str, irr_b: &wgpu::Buffer, rad_b: &wgpu::Buffer| mk_g0x(label, irr_b, rad_b, &movers.data);
         if let Some(b) = init.baked.as_ref().filter(|b| b.mat.is_empty()) {
             // the bake writes the material volume, so group 0 must not bind it: use 1×1×1 dummies there
             let (dv, dm, _) = baked_textures(device, queue, None);
@@ -454,21 +456,20 @@ impl Solver {
                     rad.as_entire_binding(),
                     movers.u.as_entire_binding(),
                     pos.as_entire_binding(), // binding 12: unused (skipped)
-                    movers.loc.as_entire_binding(),
-                    movers.data.as_entire_binding(),
+                    pos.as_entire_binding(), // binding 13: unused (skipped)
+                    pos.as_entire_binding(), // binding 14: unused (skipped)
                     fields.u.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&fields.pool_view),
                     fields.data.as_entire_binding(),
                     need.as_entire_binding(),
                 ],
-                &[1, 3, 8, 12],
+                &[1, 3, 8, 12, 13, 14],
             );
             bake_ids(device, queue, &prelude, &g0_layout, &g0_dummy, b, &sdf_mat);
         }
         let g0 = mk_g0("g0", &irr, &rad);
         let g0_casc = mk_g0("g0 casc", &irr, &dummy);
         let g0_irr = mk_g0("g0 irr", &dummy, &rad);
-        let g0_mv = mk_g0x("g0 movers", &irr, &rad, &dummy);
         let irr_u = uniform_init(device, "irr u", &IrrUniform::zeroed());
         let irr_u_near = uniform_init(device, "irr u near", &IrrUniform::zeroed());
         let irr_bg = bind_group(
@@ -521,7 +522,7 @@ impl Solver {
             move || format!("{}\n{}\n{}", p.text(), src("hit.wgsl"), src("near_field.wgsl")),
             &[&g0_layout, &near_layout],
         );
-        movers.build_passes(device, &prelude, &g0_layout);
+        movers.build_passes(device, &prelude, &g0_layout, &irr);
         let diag = (0..3).map(|a| (init.bounds.1[a] - init.bounds.0[a]).powi(2)).sum::<f32>().sqrt();
         let bias = match init.voxel {
             Some(h) => (0.5 * h).max(0.005),
@@ -539,7 +540,6 @@ impl Solver {
             casc_pipe,
             irr_pipe,
             irr_bg,
-            g0_mv,
             movers,
             fields,
             irr_bg_near,
@@ -739,7 +739,7 @@ impl Solver {
             pass.set_bind_group(1, &self.irr_bg_near, &[]);
             dispatch_1d(&mut pass, near);
         }
-        self.movers.encode(enc, timer, &self.g0, &self.g0_mv);
+        self.movers.encode(enc, timer, &self.g0, &self.g0_irr);
     }
 }
 
