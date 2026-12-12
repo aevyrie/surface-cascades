@@ -1088,7 +1088,8 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     }
     let (eye, rt, up, fw) = match &bench {
         Some(b) if b.run_ms > -WARM_MS => b.basis,
-        _ => c.basis(),
+        // a glTF scene whose camera is animated: the camera node's pose (gltf_anim.rs)
+        _ => crate::scenes::gltf_scene::camera_basis().unwrap_or_else(|| c.basis()),
     };
     let mut f = shared.0.lock().unwrap();
     f.bench = match &bench { None => 0, Some(b) if b.measuring => 2, Some(_) => 1 };

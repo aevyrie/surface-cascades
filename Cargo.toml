@@ -11,7 +11,7 @@ members = ["crates/shader-registry"]
 [dependencies]
 # WGSL sources and shader hot reload (its own crate so its state survives Rust hot patches)
 shader-registry = { path = "crates/shader-registry" }
-bevy = { version = "0.20.1", default-features = false, features = ["default_app", "default_platform", "2d_bevy_render", "ui_api", "ui_bevy_render"] }   # no 3d/pbr, audio, picking, scene
+bevy = { version = "0.20.1", default-features = false, features = ["default_app", "default_platform", "2d_bevy_render", "ui_api", "ui_bevy_render", "bevy_gltf", "gltf_animation"] }   # no 3d/pbr, audio, picking; bevy_gltf + animation play glTF scenes' clips (gltf_anim.rs)
 # Same major as bevy_render's wgpu, so the types unify. Used directly for compute pipelines and timestamp queries.
 wgpu = { version = "30", default-features = false, features = ["wgsl"] }
 bytemuck = { version = "1", features = ["derive"] }
