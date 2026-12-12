@@ -19,6 +19,7 @@ pub mod furnace;
 pub mod gallery;
 pub mod gi_common;
 pub mod gi_showcase;
+pub mod gltf_scene;
 pub mod house;
 pub mod sponza;
 pub mod test_room;
@@ -201,6 +202,9 @@ pub fn registry() -> Vec<Scene> {
 }
 
 pub fn find(key: &str) -> Option<Scene> {
+    if key.ends_with(".glb") || key.ends_with(".gltf") {
+        return Some(gltf_scene::scene(key));
+    }
     registry().into_iter().find(|s| s.key == key)
 }
 

@@ -1,0 +1,158 @@
+"""Helpers for the test-scene build scripts (run inside Blender: tools/scenes/<scene>.py).
+
+Every scene is authored here and exported as one .glb (assets/scenes/<scene>.glb): geometry, Principled materials,
+lights, cameras and keyed animation. The glb is the scene's definition: Cycles renders it (tools/cycles_ref.py) and
+surface-rc loads it.
+
+Conventions:
+- Coordinates are given y-up (glTF / surface-rc: x right, y up, z toward the viewer) and placed in Blender's z-up
+  frame with (x, y, z) -> (x, -z, y); the glTF exporter maps them back.
+- Rectangle and sphere lights are emissive geometry (glTF has no area or sphere lights): an emissive material
+  (emission colour x strength = radiance, exported as emissiveFactor x KHR_materials_emissive_strength) on a planar
+  rectangle or a sphere, tagged in the node's extras as {"light": "rect"} / {"light": "sphere"} so the renderer
+  samples it directly. Cycles samples emissive geometry as lights too. The sun is a glTF directional light whose
+  intensity is irradiance (W/m^2, exported with lighting mode RAW).
+- Diffuse materials have no specular layer (Specular IOR Level 0, exported as KHR_materials_specular): Lambert.
+- Time: the scene runs at FPS frames per second; frame f is time f / FPS s (surface-rc's time_ms = 1000 f / FPS).
+"""
+import math
+import bpy
+import bmesh
+from mathutils import Matrix, Vector
+
+FPS = 100
+
+
+def B(p):
+    """y-up -> Blender z-up"""
+    return Vector((p[0], -p[2], p[1]))
+
+
+def reset():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    sc = bpy.context.scene
+    sc.render.fps = FPS
+    sc.render.resolution_x, sc.render.resolution_y = 1280, 800
+    w = bpy.data.worlds.new("world")
+    w.use_nodes = True
+    w.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
+    sc.world = w
+    return sc
+
+
+def material(name, base=(.8, .8, .8), rough=1.0, metal=0.0, emission=None, strength=1.0):
+    """Principled material. Dielectrics with rough >= 1 are pure Lambert (no specular layer)."""
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    p = m.node_tree.nodes["Principled BSDF"]
+    p.inputs["Base Color"].default_value = (*base, 1)
+    p.inputs["Roughness"].default_value = rough
+    p.inputs["Metallic"].default_value = metal
+    if metal == 0.0 and rough >= 1.0:
+        p.inputs["Specular IOR Level"].default_value = 0.0
+    if emission is not None:
+        p.inputs["Emission Color"].default_value = (*emission, 1)
+        p.inputs["Emission Strength"].default_value = strength
+    return m
+
+
+def _object(name, bm, mats, smooth=False, extras=None):
+    me = bpy.data.meshes.new(name)
+    for f in bm.faces:
+        f.smooth = smooth
+    bm.to_mesh(me)
+    bm.free()
+    for m in mats:
+        me.materials.append(m)
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.collection.objects.link(ob)
+    for k, v in (extras or {}).items():
+        ob[k] = v
+    return ob
+
+
+def box(name, center, half, mat, rot_y=0.0, face_mats=None, extras=None):
+    """Axis-aligned box (y-up center / half extents), rotated by rot_y about the y axis through its center.
+    face_mats: {direction: material} for faces whose outward normal is that y-up axis ('+y', '-y', '+x', ...)."""
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=2.0)
+    mats = [mat]
+    dirs = {"+x": (1, 0, 0), "-x": (-1, 0, 0), "+y": (0, 1, 0), "-y": (0, -1, 0), "+z": (0, 0, 1), "-z": (0, 0, -1)}
+    for k, m in (face_mats or {}).items():
+        mats.append(m)
+        d = B(dirs[k])
+        for f in bm.faces:
+            if f.normal.dot(d) > 0.99:
+                f.material_index = len(mats) - 1
+    c, s = math.cos(rot_y), math.sin(rot_y)
+    for v in bm.verts:
+        l = (v.co.x * half[0], v.co.z * half[1], -v.co.y * half[2])  # Blender cube -> y-up local
+        p = (c * l[0] + s * l[2] + center[0], l[1] + center[1], -s * l[0] + c * l[2] + center[2])
+        v.co = B(p)
+    bm.normal_update()
+    return _object(name, bm, mats, extras=extras)
+
+
+def sphere(name, center, r, mat, subdiv=5, extras=None):
+    """Icosphere around the origin of its object, placed at center (so it can be animated by its location)."""
+    bm = bmesh.new()
+    bmesh.ops.create_icosphere(bm, subdivisions=subdiv, radius=r)
+    ob = _object(name, bm, [mat], smooth=True, extras=extras)
+    ob.location = B(center)
+    return ob
+
+
+def camera(name, eye, target, vfov_deg=70.0):
+    """Perspective camera at eye looking at target (y-up), vertical field of view, 1280x800."""
+    cam = bpy.data.cameras.new(name)
+    cam.sensor_fit = "VERTICAL"
+    cam.angle_y = math.radians(vfov_deg)
+    cam.clip_start, cam.clip_end = 0.01, 200.0
+    ob = bpy.data.objects.new(name, cam)
+    bpy.context.collection.objects.link(ob)
+    fw = (B(target) - B(eye)).normalized()
+    rt = fw.cross(Vector((0, 0, 1))).normalized()
+    up = rt.cross(fw)
+    ob.matrix_world = Matrix.Translation(B(eye)) @ Matrix((rt, up, -fw)).transposed().to_4x4()
+    return ob
+
+
+def orbit_camera(name, target, yaw, pitch, dist, vfov_deg=70.0):
+    """surface-rc's orbit camera: eye = target + (cos p sin y, sin p, cos p cos y) dist"""
+    d = (math.cos(pitch) * math.sin(yaw), math.sin(pitch), math.cos(pitch) * math.cos(yaw))
+    return camera(name, tuple(target[i] + d[i] * dist for i in range(3)), target, vfov_deg)
+
+
+def sun(name, direction, irradiance):
+    """direction: toward the sun (y-up); irradiance: rgb W/m^2 on a surface facing it"""
+    s = max(irradiance)
+    l = bpy.data.lights.new(name, "SUN")
+    l.energy = s
+    l.color = tuple(x / s for x in irradiance)
+    l.angle = 0.0
+    ob = bpy.data.objects.new(name, l)
+    bpy.context.collection.objects.link(ob)
+    d = B(direction).normalized()
+    ob.rotation_euler = (-d).to_track_quat("-Z", "Y").to_euler()
+    return ob
+
+
+def key_path(ob, pos_of_time, t1_ms, step_frames=1):
+    """Keys ob's location at every step_frames frame of [0, t1_ms]: pos_of_time(time_ms) -> y-up position."""
+    sc = bpy.context.scene
+    n = int(t1_ms * FPS / 1000.0)
+    for f in range(0, n + 1, step_frames):
+        ob.location = B(pos_of_time(1000.0 * f / FPS))
+        ob.keyframe_insert("location", frame=f)
+    sc.frame_start, sc.frame_end = 0, n
+    for fc in ob.animation_data.action.fcurves if hasattr(ob.animation_data.action, "fcurves") else []:
+        for k in fc.keyframe_points:
+            k.interpolation = "LINEAR"
+
+
+def export(path):
+    bpy.ops.export_scene.gltf(
+        filepath=path, export_format="GLB", export_cameras=True, export_lights=True, export_extras=True,
+        export_animations=True, export_force_sampling=True, export_import_convert_lighting_mode="RAW",
+        export_apply=True, export_yup=True)
+    print("EXPORTED", path)
