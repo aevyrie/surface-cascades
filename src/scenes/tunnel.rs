@@ -230,7 +230,6 @@ pub fn scene() -> Scene {
         mesh: None,
         wgsl: wgsl(),
         bind,
-        sdf_bounds: None,
         sdf_voxel: None,
         movers: vec![],
     }

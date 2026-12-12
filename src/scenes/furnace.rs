@@ -80,7 +80,6 @@ pub fn scene() -> Scene {
         mesh: None,
         wgsl: WGSL,
         bind,
-        sdf_bounds: None,
         sdf_voxel: None,
         movers: vec![],
     }

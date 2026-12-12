@@ -197,8 +197,6 @@ pub fn scene() -> Scene {
         mesh: None,
         wgsl: WGSL,
         bind,
-        // bake 0.5 m past the block so the slot and skylight open to the sky
-        sdf_bounds: Some(Bounds { min: BMIN - Vec3::splat(0.5), size: BSIZE + Vec3::splat(1.0) }),
         sdf_voxel: Some(VOX),
         movers: vec![
             MoverDef {
