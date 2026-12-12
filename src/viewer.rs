@@ -1313,6 +1313,10 @@ fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>
     // exit once the conv captures have been read back (readback can take tens of frames when the GPU is busy)
     if k >= 700 && shared.0.lock().unwrap().capture_now.is_empty() {
         exit.write(AppExit::Success);
+    } else if k >= 1000 {
+        // frames still complete, so the watchdog (main.rs) can't see a readback that never finishes
+        eprintln!("ghost: captures not read back 400 frames after the last one");
+        std::process::exit(3);
     }
 }
 
