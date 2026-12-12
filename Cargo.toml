@@ -22,9 +22,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 rayon = "1"
 half = { version = "2", features = ["bytemuck"] }
 
-# Reference cache key (reference.rs): the tracer's parsed, dead-code-free module (naga is already in wgpu's tree)
+# Reference cache key (reference.rs): the tracer written back as canonical WGSL by naga, unused code and globals removed
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-naga = { version = "30", features = ["wgsl-in"] }
+naga = { version = "30", features = ["wgsl-in", "wgsl-out"] }
 
 [features]
 # Rust hot patching of systems (dev builds under the Dioxus CLI: `dx serve --hot-patch`, see README "Development")

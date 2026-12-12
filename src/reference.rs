@@ -76,22 +76,36 @@ fn tracer_source(scene_wgsl: &str) -> String {
     [&*src("common.wgsl"), &fields, &src("scene_lib.wgsl"), scene_wgsl, &src("reference.wgsl")].join("\n")
 }
 
-/// The tracer as naga parses it, with everything its entry points don't reach removed and source positions
-/// dropped: comments, formatting and code the tracer doesn't use (most of common.wgsl) leave the cache key unchanged.
+/// The tracer as naga writes it back after removing everything its entry points don't reach: comments, formatting,
+/// and functions or globals the tracer doesn't use (most of common.wgsl) leave the cache key unchanged.
 #[cfg(not(target_arch = "wasm32"))]
 fn tracer_module(source: &str) -> String {
     let Ok(mut m) = naga::front::wgsl::parse_str(source) else { return source.to_string() };
     naga::compact::compact(&mut m, naga::compact::KeepUnused::No);
-    let s = format!("{m:?}");
-    // Debug prints blocks' spans as `Span { start: a, end: b }`
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s.as_str();
-    while let Some(i) = rest.find("Span { start: ") {
-        out.push_str(&rest[..i]);
-        rest = rest[i..].find('}').map_or("", |j| &rest[i + j + 1..]);
-    }
-    out.push_str(rest);
-    out
+    // written back as WGSL (canonical: no comments, spans or formatting), minus the globals nothing reads
+    // (compaction drops unused functions but keeps every global)
+    let mut v = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
+    let Ok(info) = v.validate(&m) else { return source.to_string() };
+    let Ok(text) = naga::back::wgsl::write_string(&m, &info, naga::back::wgsl::WriterFlags::empty()) else { return source.to_string() };
+    let word = |s: &str, w: &str| s.match_indices(w).filter(|&(i, _)| {
+        let ok = |c: Option<char>| !c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        ok(s[..i].chars().next_back()) && ok(s[i + w.len()..].chars().next())
+    }).count();
+    // a top-level `[@attr ...] var<...> name` whose name occurs nowhere else
+    let unused_global = |l: &str| {
+        if l.starts_with(char::is_whitespace) {
+            return false;   // inside a function
+        }
+        let mut t = l;
+        while let Some(r) = t.strip_prefix('@') {
+            t = r.split_once(' ').map_or("", |x| x.1);
+        }
+        let Some(r) = t.strip_prefix("var") else { return false };
+        let r = if r.starts_with('<') { r.split_once('>').map_or("", |x| x.1) } else { r }.trim_start();
+        let name: String = r.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        !name.is_empty() && word(&text, &name) == 1
+    };
+    text.lines().filter(|l| !unused_global(l)).collect::<Vec<_>>().join("\n")
 }
 
 const FNV0: u64 = 0xcbf2_9ce4_8422_2325;
