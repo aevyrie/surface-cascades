@@ -107,7 +107,9 @@ history length.
 ## Scripted runs
 `--shot out.png --frames N` renders N frames, saves a screenshot, prints `PERF` lines with per-pass GPU ms, and
 exits. Scripted runs (`--frames`, `--shot`, `--bench`, `--ghost`) ignore input and open without taking focus.
-Run them one at a time: they share the GPU.
+Run them one at a time: they share the GPU. Except for `--bench`, they schedule probe updates from a fixed cost model
+(`solver.rs` `MODEL_MS_PER_RAY`, `MODEL_BUDGET_MS`) instead of measured GPU time, so other GPU load doesn't change
+which probes update; benchmarks keep the measured budget, as interactive runs do.
 
 Overrides: `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 0-8`, `--bounce 0|1`,
 `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--near-res 1|2`, `--primary exact|sdf`,

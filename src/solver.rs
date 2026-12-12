@@ -208,7 +208,14 @@ pub struct LodParams {
     pub casc_ms: Vec<f32>,
     /// GPU ms the probe updates may take this frame: frame target minus everything else (infinite: no limit)
     pub budget_ms: f32,
+    /// cost per update from the model (MODEL_MS_PER_RAY), not casc_ms
+    pub modeled: bool,
 }
+
+/// Cost model for scripted runs (render.rs MODELED_BUDGET): GPU ms per probe ray (cascade passes on an Apple M5) and
+/// the ms of a 60 Hz frame given to probe updates.
+pub const MODEL_MS_PER_RAY: f32 = 1.5e-5;
+pub const MODEL_BUDGET_MS: f32 = 1000.0 / 60.0 / 2.0;
 
 pub struct CascadeGpu {
     pub info: CascadeInfo,
@@ -657,9 +664,13 @@ impl Solver {
         // a level not measured yet: a measured level's cost scaled by the ray count (r² texels per probe)
         let rays = |i: usize| crate::lod::unit_texels(self.cascades[i].info.r) as f32;
         let known = (0..self.cost.len()).find(|&j| self.cost[j] > 0.0);
-        let cost: Vec<f32> = (0..self.cost.len())
-            .map(|i| if self.cost[i] > 0.0 { self.cost[i] } else { known.map_or(0.0, |j| self.cost[j] * rays(i) / rays(j)) })
-            .collect();
+        let cost: Vec<f32> = if lp.modeled {
+            (0..self.cascades.len()).map(|i| MODEL_MS_PER_RAY * rays(i)).collect()
+        } else {
+            (0..self.cost.len())
+                .map(|i| if self.cost[i] > 0.0 { self.cost[i] } else { known.map_or(0.0, |j| self.cost[j] * rays(i) / rays(j)) })
+                .collect()
+        };
         let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, &cost, lp.budget_ms);
         self.upd_ema.resize(w.seg.len(), 0.0);
         for (e, s) in self.upd_ema.iter_mut().zip(&w.seg) {

@@ -12,7 +12,7 @@ use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderGraph, RenderQueue};
 use bevy::render::texture::GpuImage;
-use bevy::render::{Render, RenderApp, RenderSystems};
+use bevy::render::{ExtractSchedule, Render, RenderApp, RenderSystems};
 
 #[derive(Resource, Clone)]
 pub struct SharedPerfRes(pub SharedPerf);
@@ -34,6 +34,8 @@ struct Gi {
 
 /// scripted run without a window (set by main before the app starts)
 pub static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// probe updates are scheduled from the cost model (solver.rs MODEL_MS_PER_RAY, MODEL_BUDGET_MS), not measured time
+pub static MODELED_BUDGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct GiRenderPlugin {
     pub frame: SharedFrame,
@@ -46,6 +48,8 @@ impl Plugin for GiRenderPlugin {
         render_app
             .insert_resource(self.frame.clone())
             .insert_resource(SharedPerfRes(self.perf.clone()))
+            .init_resource::<FrameSnap>()
+            .add_systems(ExtractSchedule, snapshot_frame)
             .add_systems(Render, prepare_gi.in_set(RenderSystems::Prepare))
             .add_systems(Render, readback_timings.in_set(RenderSystems::Cleanup))
             .add_systems(RenderGraph, run_gi.before(camera_driver));
@@ -63,6 +67,20 @@ fn forward_hotpatch(main: bevy::render::Extract<Res<bevy::ecs::HotPatchChanges>>
     }
 }
 
+/// The main world's frame state as of its last update. Taken during extraction, while the main world waits, so each
+/// rendered frame uses the state of exactly the update before it (the shared state itself is written by the next
+/// update while this frame renders). Raw captures accumulate until prepare_gi takes them.
+#[derive(Resource, Default)]
+struct FrameSnap(FrameState);
+
+fn snapshot_frame(shared: Res<SharedFrame>, mut snap: ResMut<FrameSnap>) {
+    let mut s = shared.0.lock().unwrap();
+    let mut pending = std::mem::take(&mut snap.0.capture_now);
+    snap.0 = s.clone();
+    pending.append(&mut s.capture_now);
+    snap.0.capture_now = pending;
+}
+
 /// GPU frame-time target (60 Hz): probe updates take what the other passes leave of it
 const FRAME_TARGET_MS: f32 = 1000.0 / 60.0;
 
@@ -72,7 +90,7 @@ fn prepare_gi(
     init: Option<Res<SolverInit>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
-    shared: Res<SharedFrame>,
+    mut snap: ResMut<FrameSnap>,
     perf: Res<SharedPerfRes>,
     images: Res<RenderAssets<GpuImage>>,
 ) {
@@ -90,12 +108,8 @@ fn prepare_gi(
         return;
     };
     // raw captures are queued by the main world and taken here exactly once
-    let f = {
-        let mut s = shared.0.lock().unwrap();
-        let f = s.clone();
-        s.capture_now.clear();
-        f
-    };
+    let f = snap.0.clone();
+    snap.0.capture_now.clear();
 
     // Output image (recreated by the main world on resize).
     gi.have_image = false;
@@ -114,8 +128,11 @@ fn prepare_gi(
     }
 
     if !f.freeze {
-        // probe-update budget: the frame target minus every other timed pass
-        let (casc_ms, budget_ms) = {
+        // probe-update budget: the frame target minus every other timed pass (or the cost model's fixed budget)
+        let modeled = MODELED_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
+        let (casc_ms, budget_ms) = if modeled {
+            (vec![], crate::solver::MODEL_BUDGET_MS)
+        } else {
             let p = perf.0.lock().unwrap();
             let casc: Vec<f32> = (0..gi.solver.cascades.len())
                 .map(|i| p.passes.iter().find(|((_, l), _)| *l == format!("cascade {i}")).map_or(0.0, |(_, &ms)| ms as f32))
@@ -134,6 +151,7 @@ fn prepare_gi(
             track_age: f.probe_age && f.probes >= 0,
             casc_ms,
             budget_ms,
+            modeled,
         };
         gi.solver.prepare(&queue, f.bounce, f.light_on, &lp);
     }

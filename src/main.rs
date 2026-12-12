@@ -363,7 +363,8 @@ fn run(args: Args) {
     let mut init = solver::build_init(&scene, sdf, &levels, links);
     init.ref_opts = args.ref_opts;
     init.vskip = args.vskip;
-    let shot_mode = args.opts.shot.is_some() || args.opts.bench.is_some();
+    let bench_mode = args.opts.bench.is_some();
+    let shot_mode = args.opts.shot.is_some() || bench_mode;
     // scripted runs (shots, benches, ghost tests, fixed frame counts) open without taking focus from the user
     let scripted = shot_mode || args.opts.ghost.is_some() || cli_args().iter().any(|a| a == "--frames");
     if !scripted && cfg!(not(target_arch = "wasm32")) {
@@ -396,6 +397,9 @@ fn run(args: Args) {
     let headless = scripted && cfg!(not(target_arch = "wasm32"));
     view_cfg.headless = headless;
     render::HEADLESS.store(headless, std::sync::atomic::Ordering::Relaxed);
+    // scripted runs other than benchmarks schedule probe updates from the cost model, so other GPU load doesn't
+    // change which probes update (benchmarks time the interactive path)
+    render::MODELED_BUDGET.store(scripted && !bench_mode, std::sync::atomic::Ordering::Relaxed);
 
     let frame = state::SharedFrame::default();
     let perf = perf::SharedPerf::default();
