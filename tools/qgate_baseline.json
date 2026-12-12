@@ -3,72 +3,72 @@
  "spp": 1024,
  "views": {
   "cornell": {
-   "relL1": 0.2916,
-   "gradL1": 0.3188,
-   "ratio": 1.0486,
-   "gpu_ms": 4.39
+   "relL1": 0.2144,
+   "gradL1": 0.2803,
+   "ratio": 0.9536,
+   "gpu_ms": 3.823
   },
   "test-room": {
-   "relL1": 0.1791,
-   "gradL1": 0.7503,
-   "ratio": 0.9365,
-   "gpu_ms": 10.201
+   "relL1": 0.1771,
+   "gradL1": 0.747,
+   "ratio": 0.9489,
+   "gpu_ms": 9.053
   },
   "window-room": {
-   "relL1": 0.1773,
-   "gradL1": 0.4034,
-   "ratio": 0.8477,
-   "gpu_ms": 12.671
+   "relL1": 0.1472,
+   "gradL1": 0.4042,
+   "ratio": 0.8997,
+   "gpu_ms": 10.617
   },
   "house": {
-   "relL1": 0.2433,
-   "gradL1": 0.9937,
-   "ratio": 1.087,
-   "gpu_ms": 33.042
+   "relL1": 0.2408,
+   "gradL1": 0.9928,
+   "ratio": 1.0583,
+   "gpu_ms": 23.299
   },
   "furnace": {
    "relL1": 0.0085,
    "gradL1": 1.0592,
    "ratio": 1.0006,
-   "gpu_ms": 7.983
+   "gpu_ms": 6.216
   },
   "furnace-0.9": {
    "relL1": 0.0279,
    "gradL1": 0.9775,
    "ratio": 1.0147,
-   "gpu_ms": 8.218
+   "gpu_ms": 6.336
   },
   "cove": {
-   "relL1": 0.1885,
-   "gradL1": 0.4269,
-   "ratio": 1.1351,
-   "gpu_ms": 59.563
+   "relL1": 0.1953,
+   "gradL1": 0.423,
+   "ratio": 1.1515,
+   "gpu_ms": 63.516
   },
   "reflector": {
-   "relL1": 0.2297,
-   "gradL1": 0.8007,
-   "ratio": 0.7937,
-   "gpu_ms": 48.041
+   "relL1": 0.2304,
+   "gradL1": 0.7859,
+   "ratio": 0.7944,
+   "gpu_ms": 35.378
   },
   "leak-open": {
-   "relL1": 0.2765,
-   "gradL1": 0.5761,
-   "ratio": 0.8388,
-   "gpu_ms": 38.488
+   "relL1": 0.2757,
+   "gradL1": 0.5725,
+   "ratio": 0.8406,
+   "gpu_ms": 37.628
   },
   "leak-closed": {
-   "relL1": 0.3898,
-   "gradL1": 0.4839,
-   "ratio": 0.9161,
-   "gpu_ms": 34.911
+   "relL1": 0.39,
+   "gradL1": 0.4801,
+   "ratio": 0.9283,
+   "gpu_ms": 34.347
   },
   "sphere": {
-   "relL1": 0.0653,
+   "relL1": 0.0661,
    "gradL1": 0.3633,
-   "ratio": 0.9756,
-   "gpu_ms": 4.573,
-   "blocky": 0.0453,
-   "bias": 0.283
+   "ratio": 0.9711,
+   "gpu_ms": 5.043,
+   "blocky": 0.0455,
+   "bias": 0.146
   }
  }
 }
