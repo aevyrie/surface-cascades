@@ -29,8 +29,9 @@ fn env_brdf(rough: f32, NoV: f32) -> vec2f {
   let r = rough * c0 + c1; let a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
   return vec2f(-1.04, 1.04) * a004 + r.zw;
 }
-// GGX highlight from the sun, sphere lights and rectangle lights (hard shadow rays). Light size widens the lobe
-// (Karis); a rectangle counts as a disc of its area at its centre.
+// GGX highlight from the sun, sphere lights and rectangle lights (hard shadow rays), evaluated toward the light's
+// centre. Light size widens the lobe (roughness a + r / 2d); the widened GGX stays normalized, so the highlight keeps
+// the light's full energy, spread over its reflection. A rectangle counts as a disc of its area at its centre.
 fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
   if (frame.direct == 0u) { return vec3f(0.); }
   let a = max(rough * rough, .003); let NoV = max(dot(n, V), 1e-3); let k = a * .5;
@@ -38,9 +39,9 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
   for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) {
     let L4 = frame.light_pos_r[i]; let dl = L4.xyz - p; let d = length(dl); let l = dl / d;
     let NoL = dot(n, l); if (NoL <= 0.) { continue; }
-    let aa = min(1., a + L4.w / (2. * d)); let en = (a * a) / (aa * aa);
+    let aa = min(1., a + L4.w / (2. * d));
     let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
-    let dd = NoH * NoH * (aa * aa - 1.) + 1.; let D = aa * aa / (PI * dd * dd) * en;
+    let dd = NoH * NoH * (aa * aa - 1.) + 1.; let D = aa * aa / (PI * dd * dd);
     let vis = .25 / ((NoL * (1. - k) + k) * (NoV * (1. - k) + k));
     let F = F0 + (1. - F0) * pow(1. - VoH, 5.);
     let E = frame.light_col[i].xyz * PI * L4.w * L4.w / (d * d) * NoL;
@@ -54,9 +55,9 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
     let NoL = dot(n, l); let cl = -dot(l, ar);   // projected area toward p (one-sided)
     if (NoL <= 0. || cl <= 0.) { continue; }
     let re = sqrt(length(ar) / PI);
-    let aa = min(1., a + re / (2. * d)); let en = (a * a) / (aa * aa);
+    let aa = min(1., a + re / (2. * d));
     let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
-    let dd = NoH * NoH * (aa * aa - 1.) + 1.; let D = aa * aa / (PI * dd * dd) * en;
+    let dd = NoH * NoH * (aa * aa - 1.) + 1.; let D = aa * aa / (PI * dd * dd);
     let vis = .25 / ((NoL * (1. - k) + k) * (NoV * (1. - k) + k));
     let F = F0 + (1. - F0) * pow(1. - VoH, 5.);
     let E = frame.rects[4u * i + 3u].xyz * cl / (d * d) * NoL;
@@ -339,11 +340,15 @@ fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
 }
 
 // Outgoing radiance; the specular part is also returned through spec_out for the debug view.
+// VSKIP 16384 (direct light only): emission plus the direct term, nothing from the probes, the near field or
+// reflection rays, as the reference at --ref-depth 1 sees it.
+const DIRECT_ONLY: bool = (VSKIP & 16384u) != 0u;
 fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>) -> vec3f {
   var mat = material(p, id);
   if (g_has_alb) { mat.alb = g_alb; }
   let pn = p + n * frame.bias;   // primary hits are on the exact surface; the GI/shadow field may be offset by ~½ voxel
-  var E = near_indirect(p, pn, n);
+  var E = vec3f(0.);
+  if (!DIRECT_ONLY) { E = near_indirect(p, pn, n); }
   if (g_has_direct) { E += g_direct; } else { g_vis_rec = true; E += direct_light(pn, n); g_vis_rec = false; }
   *spec_out = vec3f(0.);
   if ((mat.metal < .01 && mat.rough > .95) || (VSKIP & 16u) != 0u) { return mat.em + mat.alb / PI * E; }   // plain Lambert
@@ -352,9 +357,10 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   let ab = env_brdf(mat.rough, NoV); let spec_w = F0 * ab.x + ab.y;
   let kd = mat.alb * (1. - mat.metal) * (1. - (.04 * ab.x + ab.y));               // energy left for the diffuse lobe
   let R = reflect(rd, n);
-  var Li = radiance_at(pn, n, R, mat.rough);
+  var Li = vec3f(0.);
+  if (!DIRECT_ONLY) { Li = radiance_at(pn, n, R, mat.rough); }
   var w = 0.;
-  if (frame.refl > .5 && mat.rough < REFL_MAX) {
+  if (!DIRECT_ONLY && frame.refl > .5 && mat.rough < REFL_MAX) {
     w = 1. - smoothstep(REFL_MAX * .25, REFL_MAX, mat.rough);
     Li = mix(Li, refl_hit(pn + n * .01, R), w);
   }

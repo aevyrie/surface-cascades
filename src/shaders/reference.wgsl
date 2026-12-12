@@ -10,7 +10,7 @@
 //  - Lambert (metal < .01 && rough > .95): f = alb/π.
 //  - Otherwise GGX (alpha = rough², min .003), Schlick-GGX visibility (k = alpha/2), Schlick F with
 //    F0 = mix(.04, alb, metal), plus a diffuse lobe kd/π with kd = alb·(1-metal)·(1 - (.04·A + B)) (split-sum fit).
-//  - Emissive geometry is hit by rays. Sun (delta) and sphere lights use next-event estimation with hard shadow rays;
+//  - Emissive geometry is hit by rays (at max depth 1, past the first vertex only sampled lights': reference.rs). Sun (delta) and sphere lights use next-event estimation with hard shadow rays;
 //    sphere lights hit by BSDF rays (is_direct_light ids that rf_find_light places on a sphere) are MIS-weighted
 //    (power heuristic) against cone sampling. Rectangle lights are reached by BSDF rays only.
 //  - Running mean of linear radiance per pixel in `acc` (rgb = mean, a = sample count), one band of rows per dispatch.

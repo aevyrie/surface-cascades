@@ -68,12 +68,20 @@ impl RefScene {
 
 /// The tracer: common + fields + scene_lib + the scene's WGSL + reference.wgsl. No SDF provider: the reference
 /// defines the mesh-scene hooks (sdf_baked, mesh_material, sdf_mesh_movers) itself, with no fields behind them.
-fn tracer_source(scene_wgsl: &str) -> String {
+/// `direct`: first-vertex references (max depth 1) are RC's direct term, so past the first vertex they count the
+/// emission of sampled lights (is_direct_light) only; other emitters reach RC through the cascades.
+fn tracer_source(scene_wgsl: &str, direct: bool) -> String {
+    const EM: &str = "    if (dot(mat.em, mat.em) > 0.) {";
+    let mut tracer = src("reference.wgsl").to_string();
+    assert!(tracer.contains(EM), "emission test missing from reference.wgsl");
+    if direct {
+        tracer = tracer.replace(EM, "    if (dot(mat.em, mat.em) > 0. && (d == 0 || is_direct_light(id))) {");
+    }
     const MV: &str = "fn sdf_mesh_movers(p: vec3f) -> vec2f {";
     let fields = src("fields.wgsl");
     assert!(fields.contains(MV), "sdf_mesh_movers missing from fields.wgsl");
     let fields = fields.replace(MV, "fn sdf_mesh_movers_fields(p: vec3f) -> vec2f {");
-    [&*src("common.wgsl"), &fields, &src("scene_lib.wgsl"), scene_wgsl, &src("reference.wgsl")].join("\n")
+    [&*src("common.wgsl"), &fields, &src("scene_lib.wgsl"), scene_wgsl, &tracer].join("\n")
 }
 
 /// The tracer as naga writes it back after removing everything its entry points don't reach: comments, formatting,
@@ -297,7 +305,8 @@ impl Reference {
         raster: Option<(&RasterData, &wgpu::TextureView)>,
     ) -> Self {
         let scene_wgsl = scene.wgsl;
-        let trace_src = move || tracer_source(scene_wgsl);
+        let direct = opts.max_depth == 1;
+        let trace_src = move || tracer_source(scene_wgsl, direct);
 
         // Geometry: static mesh BVH + one BVH per mesh mover (local frame), materials, all in one storage buffer.
         let t0 = bevy::platform::time::Instant::now();
@@ -429,7 +438,7 @@ impl Reference {
         let probe_ref = cfg!(not(target_arch = "wasm32")) && std::env::var("PROBE_REF").is_ok();
         let warmup = if probe_ref { std::env::var("PROBE_REF").ok().and_then(|v| v.parse().ok()).unwrap_or(0) } else { 0 };
         let trace_pipe = if probe_ref {
-            let probe_src = move || tracer_source(scene_wgsl) + "\n" + &src("probe_ref.wgsl");
+            let probe_src = move || tracer_source(scene_wgsl, false) + "\n" + &src("probe_ref.wgsl");
             compute_pipeline_entry(device, "probe reference", probe_src, "probe_main", &[g0_layout, &trace_layout])
         } else {
             compute_pipeline(device, "reference", trace_src, &[g0_layout, &trace_layout])
@@ -575,7 +584,7 @@ impl Reference {
     fn image_key(&self) -> String {
         let n = self.key.len() - 1;
         let mut h = fnv(FNV0, bytemuck::cast_slice(&self.key[..n]));
-        h = fnv(h, tracer_module(&tracer_source(self.scene_wgsl)).as_bytes());
+        h = fnv(h, tracer_module(&tracer_source(self.scene_wgsl, self.opts.max_depth == 1)).as_bytes());
         h = fnv(h, &self.geo_hash.to_le_bytes());
         h = fnv(h, &self.t_max.to_bits().to_le_bytes());
         h = fnv(h, &self.opts.max_samples.to_le_bytes());
