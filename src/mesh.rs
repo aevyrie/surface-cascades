@@ -3,7 +3,7 @@
 //! Per glTF material:
 //!   albedo   = baseColorFactor.rgb × average colour of baseColorTexture (sRGB-decoded, alpha-weighted)
 //!   emission = emissiveFactor × average emissiveTexture × KHR_materials_emissive_strength (× emissive_scale)
-//!   rough    = roughnessFactor × average G of metallicRoughnessTexture; metal = metallicFactor × average B
+//!   rough    = roughnessFactor × average G of metallicRoughnessTexture; metal = metallicFactor (default 1) × average B
 //! Triangles of BLEND materials with alpha < 0.5 or transmission > 0.5 (glass, water) are dropped.
 
 use bevy::math::{Mat4, Vec3};
@@ -148,16 +148,6 @@ pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<Tr
     };
     let image_bytes: HashMap<usize, Vec<u8>> = base_imgs.into_par_iter().filter_map(|i| Some((i, read_image(i)?))).collect();
 
-    // a missing metallicFactor counts as 0 (the glTF default is 1): find which materials set it explicitly
-    let json_bytes: Vec<u8> = if raw.starts_with(b"glTF") {
-        gltf::binary::Glb::from_slice(&raw).map_err(|e| e.to_string())?.json.into_owned()
-    } else {
-        raw
-    };
-    let json: serde_json::Value = serde_json::from_slice(&json_bytes).map_err(|e| e.to_string())?;
-    let has_metal: Vec<bool> = (0..doc.materials().len())
-        .map(|i| json["materials"][i]["pbrMetallicRoughness"].get("metallicFactor").is_some())
-        .collect();
     let mut skip = Vec::new();
     let mut materials: Vec<MeshMaterial> = doc
         .materials()
@@ -168,7 +158,7 @@ pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<Tr
             skip.push((m.alpha_mode() == gltf::material::AlphaMode::Blend && f[3] < 0.5) || transmission > 0.5);
             let mut albedo = Vec3::new(f[0], f[1], f[2]);
             let mut rough = pbr.roughness_factor();
-            let mut metal = if m.index().is_some_and(|i| has_metal[i]) { pbr.metallic_factor() } else { 0.0 };
+            let mut metal = pbr.metallic_factor();
             let mut emission = Vec3::from_array(m.emissive_factor()) * m.emissive_strength().unwrap_or(1.0) * emissive_scale;
             let tex = |t: Option<usize>, s: bool| t.and_then(|i| avgs.get(&(i, s))).map(|a| Vec3::from_array(*a));
             if let Some(a) = tex(pbr.base_color_texture().map(|t| t.texture().source().index()), true) {

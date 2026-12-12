@@ -150,6 +150,21 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
 - **Bias:** `REF_DUMP=ref.f32 RC_DUMP=rc.f32` (with `--view diff`) write the linear reference (when it reaches
   `--ref-samples`) and RC image (at `--frames`), rgba32f; compare means per channel. Screenshots are tone-mapped and
   hide large errors in bright regions.
+- **glTF scenes against Cycles:** each test scene is a Blender build script (`tools/scenes/<scene>.py`, helpers in
+  `tools/scenes/scene_lib.py`) that writes one `.glb` with its geometry, Principled materials, lights, cameras and keyed
+  animation: `blender -b --factory-startup --python tools/scenes/cornell.py -- assets/scenes/cornell.glb`. Rectangle
+  and sphere lights are emissive geometry tagged `{"light": "rect"|"sphere"}` in the node's extras (glTF has no area or
+  sphere lights); the sun is a glTF directional light with irradiance as its intensity. `tools/cycles_ref.py <glb>
+  <out_dir> [--time-ms t] [--spp n] [--res WxH]` imports the glb into Blender and renders each camera with Cycles to a
+  linear EXR (no denoise, clamp or tone mapping); hold the GPU lock for it. `surface-rc --scene assets/scenes/<x>.glb`
+  renders the same file (`src/scenes/gltf_scene.rs`: geometry through the mesh-scene bake, the first glTF camera, the
+  tagged lights), and `tools/scene_diff.py <cycles.exr> <out_prefix> name=<RC_DUMP .f32 or .exr> ...` (run under
+  Blender's Python) prints ratio and relL1 per render and writes a side-by-side with error maps. `tools/qgate.py` measures
+  the glb views (`cornell-glb`, `test-room-glb` and their `-direct` views) against Cycles references cached in
+  `~/.cache/surface-rc/cycles` by the hash of the glb (rebuilt from its script on every run), `tools/cycles_ref.py` and
+  the settings, loaded with `REF_FILE` so the renderer computes the same statistics as for the other views; `-direct`
+  references are Cycles' direct light only (`cycles_ref.py --direct`). Animated nodes are
+  still static at their rest pose in surface-rc, so compare at `--time-ms 0`.
 - `./reftest.sh` checks the reference is bit-identical across `--sdf` modes and resolutions.
 - `./ab.sh` interleaves whole runs for timing A/Bs; `VIEW_AB='from=>to'` compiles a B view pipeline from a text
   substitution and alternates it frame by frame (same clocks and contention).
