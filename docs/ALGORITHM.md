@@ -53,11 +53,20 @@ trilinear weight × normal agreement; where no probe's normal agrees, the L1 SH 
 
 ## Near field (per pixel)
 
-Probes are too coarse for contact lighting. Each pixel traces its own rays over [0, t_k), where k is the lowest
-level active at the pixel (at least 1). Misses take level k's merged radiance. The same is done on the solver
-side for coarse probes (`near_field.wgsl`). By default it runs at quarter rate, with reprojected history.
+Probes are too coarse for contact lighting. The pixel is cascade level −1: it covers [0, t_k), where k is the
+lowest level active at the pixel (at least 1), and merges with level k beyond. Its irradiance is
 
-- **E6, estimator noise.** A few stochastic rays per pixel; history trades noise for lag (E7).
+    E = U + (π/N) Σ_hits (L_hit − L_k(d))
+
+U is the cosine irradiance of level k's merged radiance as if every ray missed: each level-k probe stores it about
+its own normal, scaled to the pixel normal by the ratio of its L1-SH irradiance there and at its own normal, with
+the probe weights of the per-ray lookup. Each of the N cosine rays that hits within t_k replaces the merged
+radiance in its direction with the hit's, so one interval partition is counted once. U is evaluated per pixel
+without noise; only the contact term is stochastic and reprojected. The same trace runs on the solver side for coarse probes (`near_field.wgsl`). By default the rays run
+at quarter rate.
+
+- **E6, estimator noise.** A few stochastic rays per pixel where geometry lies within t_k; history trades their
+  noise for lag (E7). Open surfaces carry none.
 
 ## Moving objects
 

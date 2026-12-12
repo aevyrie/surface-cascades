@@ -71,9 +71,12 @@ fn refl_hit(ro: vec3f, rd: vec3f) -> vec3f {
 const REFL_MAX: f32 = .4;
 
 // ---- near-field indirect diffuse ("cascade -1", vu.near.x) ------------------------------------------------------
-// 1: the pixel traces vu.near.y cosine rays over [0, d0], d0 = near_dist x start of level near_level(p); hits are
-// shaded like cascade hits, misses take that level's merged radiance from beyond d0 (rad_level_sum). Interleaved
-// gradient noise rotated per frame, accumulated over frames with reprojection. 2: irr_at x SDF ambient occlusion.
+// 1: the pixel is cascade level -1 over [0, d0), d0 = near_dist x start of level k = near_level(p), merged with
+// level k beyond d0. Its irradiance is near_open (level k's merged radiance as if every ray missed, per pixel without noise)
+// plus the contact term: vu.near.y cosine rays, each hit adding its shaded radiance minus the merged radiance in that
+// direction, which near_open counted. Misses add nothing, so only pixels with geometry within d0 carry noise, and
+// only the contact term is reprojected and accumulated (interleaved gradient noise rotated per frame).
+// 2: irr_at x SDF ambient occlusion.
 var<private> g_hist: vec4f = vec4f(0., 0., 0., -1.);
 var<private> g_px: vec2f;
 fn ign(px: vec2f) -> f32 { return fract(52.9829189 * fract(dot(px, vec2f(.06711056, .00583715)))); }
@@ -97,7 +100,7 @@ fn quads() -> vec2u { return (vec2u(frame.res) + 1u) / 2u; }
 fn pack_n(n: vec3f) -> f32 { return bitcast<f32>(pack2x16snorm(oct_enc(n))); }
 fn unpack_n(w: f32) -> vec3f { return oct_dec(unpack2x16snorm(bitcast<u32>(w))); }
 // Quarter-rate near field: the previous frame's near_main results of the 2x2 quads around p's reprojected pixel,
-// weighted bilinearly and by surface match (the traced pixel's position/normal against this pixel's). x < 0: none.
+// weighted bilinearly and by surface match (the traced pixel's position/normal against this pixel's). w < 0: none.
 var<private> g_nb_ok: bool = false;
 var<private> g_nb_lo: vec3f;
 var<private> g_nb_hi: vec3f;
@@ -135,7 +138,7 @@ fn near_from_quads(p: vec3f, pn: vec3f, n: vec3f) -> vec4f {
   g_nb_ok = mn >= 4.;
   if (g_nb_ok) {
     let mu = m1 / mn; let sd = sqrt(max(m2 / mn - mu * mu, vec3f(0.)));
-    let r = NB_GAMMA * sd + .05 * mu + .002;
+    let r = NB_GAMMA * sd + .05 * abs(mu) + .002;
     g_nb_lo = mu - r; g_nb_hi = mu + r;
   }
   if (ws <= 0.) { return vec4f(-1.); }
@@ -144,11 +147,11 @@ fn near_from_quads(p: vec3f, pn: vec3f, n: vec3f) -> vec4f {
 fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ: ptr<function, f32>) -> vec3f {
   let lv = near_level(pn, i32(vu.near.z)); let d0 = vu.near_dist.x * near_level_start(lv);
   let t = normalize(select(cross(n, vec3f(1., 0., 0.)), cross(n, vec3f(0., 1., 0.)), abs(n.y) < .999)); let b = cross(n, t);
-  // small per-thread state (register pressure): compacted hit points, the misses' octahedral uv and a miss mask
-  var Lh = vec3f(0.); var nh = 0.; var miss = 0u;
+  // small per-thread state (register pressure): compacted hit points, the hits' octahedral uv and a hit mask
+  var Lh = vec3f(0.); var nh = 0.; var hit = 0u;
   let inloop = (VSKIP & 64u) != 0u;
   var hq: array<vec3f, 16>; var nq = 0;   // hits, shaded after the loop (see below)
-  var muv: array<vec2f, 16>;
+  var huv: array<vec2f, 16>;
   let rf = f32(lvl.a[lv].x);
   for (var i = 0; i < 16; i++) {
     if (i >= nr) { break; }
@@ -158,8 +161,8 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
     if ((VSKIP & 512u) == 0u) { h = trace(pn, d, 0., d0); }
     if (h >= 0.) {
       if (inloop) { Lh += near_hit_radiance(pn + d * h); } else { hq[nq] = pn + d * h; nq++; }
-      nh += 1.;
-    } else { miss |= 1u << u32(i); muv[i] = clamp((oct_enc(d) * .5 + .5) * rf, vec2f(.5), vec2f(rf - .5)); }
+      nh += 1.; hit |= 1u << u32(i); huv[i] = clamp((oct_enc(d) * .5 + .5) * rf, vec2f(.5), vec2f(rf - .5));
+    }
   }
   // shade the hits in a compacted loop (k-th hit of every pixel together) instead of inside the
   // ray loop, so the shadow marches run max(hits) times per SIMD group rather than up to nr divergent passes. The
@@ -213,9 +216,10 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
     }
   }
   *occ = nh / f32(nr);
+  // the merged radiance the hits occlude (near_open counted it)
   var Lf = vec3f(0.);
-  if (miss != 0u && (VSKIP & 2048u) == 0u) { Lf = rad_level_sum_uv(lv, pn, n, &muv, miss, nr); }
-  return PI * (Lh + Lf) / f32(nr);
+  if (hit != 0u && (VSKIP & 2048u) == 0u) { Lf = rad_level_sum_uv(lv, pn, n, &huv, hit, nr); }
+  return PI * (Lh - Lf) / f32(nr);
 }
 fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {
   let d0 = vu.near_dist.x * near_level_start(near_level(pn, i32(vu.near.z))); var occ = 0.;
@@ -228,14 +232,14 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   if (vu.near.x == 0u || lvl.num.x < 2 || mover_at(p, n) || scene_dynamic(p).x < .01) { return irr_at(pn, n, true); }
   if (vu.near.x == 2u) { return irr_at(pn, n, true) * sdf_ao(pn, n); }
   let fr = select(5.588238 * f32(vu.misc.x % 64u), 0., (VSKIP & 128u) != 0u); var occ: f32;
-  var E: vec3f;
+  var U = vec3f(0.);
+  if ((VSKIP & 2048u) == 0u) { U = near_open(near_level(pn, i32(vu.near.z)), pn, n); }
+  var E: vec3f;   // contact term
   if (vu.near_dist.y > .5) {
     hist[2u * npx() + g_di] = vec4f(pn, pack_n(n));          // traced by near_main after this pass (read next frame)
     let e = near_from_quads(p, pn, n);
-    // no matching quad (disocclusion, first frame): probes. A branch, not select(): select evaluates both sides
-    // (unweighted by probe visibility: it only covers disoccluded pixels for a frame or two, and the 8 visibility
-    // traces per pixel made motion frames spike)
-    if (e.x >= 0.) { E = e.rgb; } else { E = irr_at(pn, n, false); }
+    // no matching quad (disocclusion, first frame): no contact term until the pixel is traced
+    if (e.w > 0.) { E = e.rgb; } else { E = vec3f(0.); }
   } else {
     E = near_trace(pn, n, clamp(i32(vu.near.y), 1, 16), ign(g_px + fr), ign(g_px.yx + vec2f(17., 59.) + fr), ign(g_px * vec2f(1., -1.) + vec2f(97., 1023.) + 1.7 * fr), &occ);
   }
@@ -264,7 +268,7 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   cnt = min(cnt + 1., f32(vu.near.w));
   E = mix(H, E, 1. / cnt);
   g_hist = vec4f(E, floor(length(p - frame.eye.xyz) * 1024. + .5) * 32. + cnt);
-  return E;
+  return max(U + E, vec3f(0.));
 }
 
 // Pipeline specialization (one pipeline per DBG x PRIMARY): the viewer rewrites these two lines.
