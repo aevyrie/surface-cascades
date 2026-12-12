@@ -163,9 +163,6 @@ pub struct Scene {
     /// Scene WGSL (see module docs).
     pub wgsl: &'static str,
     pub bind: fn(&SceneTime) -> SceneUniforms,
-    /// optional bake region for the baked field (default `bounds`): walls with openings that
-    /// extend past the bounds would otherwise be sealed (outside the volume solid stays solid)
-    pub sdf_bounds: Option<Bounds>,
     /// baked-field voxel size (m; takes precedence over the resolution)
     pub sdf_voxel: Option<f32>,
     pub movers: Vec<MoverDef>,

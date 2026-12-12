@@ -188,8 +188,6 @@ pub fn scene() -> Scene {
         mesh: None,
         wgsl: WGSL,
         bind,
-        // bake over the whole shell so the windows aren't sealed (solid stays solid outside the volume)
-        sdf_bounds: Some(Bounds { min: vec3(-0.5, -0.5, -0.5), size: vec3(11.0, 7.0, 7.0) }),
         sdf_voxel: Some(0.0625),
         movers: vec![MoverDef {
             name: "door",

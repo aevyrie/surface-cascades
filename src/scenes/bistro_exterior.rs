@@ -82,7 +82,6 @@ pub fn scene() -> Scene {
         }),
         wgsl: WGSL,
         bind,
-        sdf_bounds: None,
         sdf_voxel: None,
         movers: vec![],
     }

@@ -91,8 +91,15 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
             };
         }
         let vol = Arc::new({
-            let b = scene.sdf_bounds.unwrap_or(scene.bounds);
-            crate::bake::bake_analytic(scene.sdf, b.min, b.size, 160, o.sdf_voxel.or(scene.sdf_voxel))
+            // voxel: 160 along the scene bounds' longest axis unless set. The domain only sets the baked extent: it is
+            // snapped outward to the voxel lattice anchored at the bounds' corner, so the voxels sit where they would
+            // in a bake of the bounds alone.
+            let h = o.sdf_voxel.or(scene.sdf_voxel).unwrap_or(scene.bounds.size.max_element() / 160.0);
+            let b = geometry_domain(scene.sdf, &scene.bounds, scene.probes.s0);
+            let o0 = scene.bounds.min;
+            let lo = o0 + ((b.min - o0) / h).floor() * h;
+            let hi = o0 + ((b.min + b.size - o0) / h).ceil() * h;
+            crate::bake::bake_analytic(scene.sdf, lo, hi - lo, 160, Some(h))
         });
         let mut p = baked_provider(vol, vec![], false);
         if o.mode == "hybrid" {
@@ -205,6 +212,67 @@ fn mover_sdfs(lib: &Arc<FieldLib>, mv: &[(MeshMover, usize, Bounds)]) -> Vec<Mov
             (*i, Arc::new(move |p: Vec3| lib.sample(f, p)) as Arc<dyn Fn(Vec3) -> f32 + Send + Sync>, *b)
         })
         .collect()
+}
+
+/// Bake domain of an analytic scene: the bounding box of its finite geometry plus BAKE_MARGIN level-0 cells, so
+/// openings and outer walls past the scene bounds are baked as they are rather than sealed (outside the volume solid
+/// stays solid). Surface cells (level-0 cells within reach of a surface) are counted per layer along each axis over a
+/// search box around the bounds; an infinite part (a ground plane, a solid that goes on) adds the same count to
+/// every layer, so the geometry spans the layers whose count exceeds that of the search box's outermost layer. The
+/// search box doubles its padding until the geometry stays clear of its faces.
+pub fn geometry_domain(sdf: fn(Vec3) -> f32, bounds: &Bounds, s0: f32) -> Bounds {
+    use rayon::prelude::*;
+    const BAKE_MARGIN: f32 = 8.0;
+    let reach = s0 * 0.87;
+    let mut pad = (bounds.size.max_element() / 8.0 / s0).ceil().max(4.0) as usize;
+    loop {
+        let lo = bounds.min - Vec3::splat(pad as f32 * s0);
+        let n: [usize; 3] = std::array::from_fn(|a| (bounds.size[a] / s0).ceil() as usize + 2 * pad);
+        let zero = || [vec![0u64; n[0]], vec![0u64; n[1]], vec![0u64; n[2]]];
+        let counts = (0..n[2])
+            .into_par_iter()
+            .fold(zero, |mut c, z| {
+                for y in 0..n[1] {
+                    for x in 0..n[0] {
+                        if sdf(lo + (Vec3::new(x as f32, y as f32, z as f32) + 0.5) * s0).abs() < reach {
+                            c[0][x] += 1;
+                            c[1][y] += 1;
+                            c[2][z] += 1;
+                        }
+                    }
+                }
+                c
+            })
+            .reduce(zero, |mut a, b| {
+                for (u, v) in a.iter_mut().zip(b) {
+                    u.iter_mut().zip(v).for_each(|(p, q)| *p += q);
+                }
+                a
+            });
+        // per axis: first and last layer with more surface cells than the outermost layer on that side
+        let span: [Option<(usize, usize)>; 3] = std::array::from_fn(|a| {
+            let c = &counts[a];
+            let first = c.iter().position(|&k| k > c[0])?;
+            let last = c.iter().rposition(|&k| k > c[n[a] - 1])?;
+            Some((first, last))
+        });
+        let clear = span.iter().zip(n).all(|(sp, na)| sp.is_none_or(|(f, l)| f > 1 && l + 2 < na));
+        if !clear && (pad as f32 * s0) < 4.0 * bounds.size.max_element() {
+            pad *= 2;
+            continue;
+        }
+        let m = BAKE_MARGIN * s0;
+        let (mut min, mut max) = (bounds.min, bounds.min + bounds.size);
+        for a in 0..3 {
+            // an axis with no finite geometry keeps the bounds
+            if let Some((f, l)) = span[a] {
+                min[a] = lo[a] + f as f32 * s0 - m;
+                max[a] = lo[a] + (l + 1) as f32 * s0 + m;
+            }
+        }
+        println!("bake domain (geometry): min {min:?} max {max:?}");
+        return Bounds { min, size: max - min };
+    }
 }
 
 /// Clipmap mode.

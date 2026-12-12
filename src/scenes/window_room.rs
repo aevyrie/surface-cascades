@@ -88,8 +88,6 @@ pub fn scene() -> Scene {
         mesh: None,
         wgsl: WGSL,
         bind,
-        // walls reach |x| 3.3; bounds grown by 12 voxels a side (same voxel and grid alignment)
-        sdf_bounds: Some(Bounds { min: vec3(-3.521875, -0.521875, -3.021875), size: vec3(7.04375, 4.04375, 6.04375) }),
         sdf_voxel: Some(6.125 / 160.0),
         movers: vec![MoverDef {
             name: "white ball",

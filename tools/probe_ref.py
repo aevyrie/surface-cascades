@@ -6,8 +6,9 @@
 Runs surface-rc with PROBE_REF=1 (shaders/probe_ref.wgsl): about 25k probe texels per level, each traced from its
 interval start (the radiance that level hands down to the finer one), against the level's merged radiance. Prints
 per level the luminance ratio (merged / reference: > 1 is energy the level adds), relL1, and the share of sampled
-texels whose finer interval is blocked (excluded: the finer level never reads them). Row 'irr 0': level-0 probes'
-integrated irradiance against π × the cosine-weighted mean of paths traced from the probe.
+texels whose finer interval is blocked (excluded: the finer level never reads them). Row 'hit': the level-0
+irradiance lookup at primary surface points (as shade_hit) against π × the cosine-weighted mean of paths traced from
+them, excluding direct-light emitters (HL_CLASS in probe_ref.wgsl restricts it to one class of point).
 --frames N (default 400, as qgate's full gate): the merged side is sampled only after N frames (PROBE_REF=N), as
 the bounce feedback converges over hundreds of frames. RC args --bounce 0 --ref-depth 1 compare direct-lit hits only.
 """
@@ -61,7 +62,7 @@ def main():
                 continue
             sr += ref; sc += mer; se += abs(mer - ref)
         if l == nl:
-            print(f"{'irr 0':>5s} {counts[0]:8d} {sc / sr if sr else float('nan'):7.3f} {se / sr if sr else float('nan'):7.3f}")
+            print(f"{'hit':>5s} {counts[0]:8d} {sc / sr if sr else float('nan'):7.3f} {se / sr if sr else float('nan'):7.3f}")
             continue
         tot[0] += sr; tot[1] += sc
         print(f"{l:5d} {counts[l]:8d} {sc / sr if sr else float('nan'):7.3f} {se / sr if sr else float('nan'):7.3f} {z / max(n, 1):8.1%}")
