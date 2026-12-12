@@ -78,7 +78,9 @@ the world level they merge into, and they are re-linked to world parents every f
 Level i updates within camera range R·2ⁱ, round-robin every rateⁱ frames (`lod.rs`). R is where the level-0
 spacing s₀ projects to `lodPx` pixels (6): R = s₀·H / (lodPx · 2·tan(fov/2)), so each level covers the same
 screen footprint at any scene scale or resolution. Probes that no visible pixel
-reads update less often. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
+reads update less often. Each probe is scheduled in slices of 64 directions; a slice whose luminance changed, or
+whose inputs changed, is refreshed within a 4-frame deadline, the rest at their level's rate, and spare frame time
+goes to the stalest slices. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
 clip.
 
 - **E7, temporal lag.** After a change, stale probes and history delay convergence. The step response is

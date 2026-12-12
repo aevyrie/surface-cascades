@@ -193,6 +193,10 @@ pub struct LodParams {
     pub vis: u32,
     /// record which probes update (probe-age overlay)
     pub track_age: bool,
+    /// measured GPU ms of each cascade level's pass (EMA; empty until timed)
+    pub casc_ms: Vec<f32>,
+    /// GPU ms the probe updates may take this frame: frame target minus everything else (infinite: no limit)
+    pub budget_ms: f32,
 }
 
 pub struct CascadeGpu {
@@ -243,6 +247,10 @@ pub struct Solver {
     plan: Plan,
     /// (bounce, light_on) of the last full update with LOD wanted; None = LOD was off
     full_key: Option<(bool, bool)>,
+    /// smoothed probe updates per level (cost model)
+    upd_ema: Vec<f32>,
+    /// GPU ms per probe update, per level
+    cost: Vec<f32>,
     /// frame-uniform LOD fields for this frame: (camera, R), (on, band, hit c0, -)
     pub lod_u: [[f32; 4]; 2],
     /// per level (total, active, updated) of the last update (HUD)
@@ -307,7 +315,7 @@ impl Solver {
         let nl = init.info.len();
         assert!(nl <= MAXLV, "at most {MAXLV} levels");
         let mut lu = LevelsUniform::zeroed();
-        let (mut base, mut rad_base, mut idx_off) = (0i32, 0i64, 0i32);
+        let (mut base, mut rad_base, mut idx_off, mut ubase) = (0i32, 0i64, 0i32, 0u32);
         let mut index_all: Vec<i32> = Vec::new();
         let mut pos_all: Vec<[f32; 4]> = Vec::new();
         let mut nrm_all: Vec<[f32; 4]> = Vec::new();
@@ -315,7 +323,8 @@ impl Solver {
             lu.a[i] = [c.r as i32, rad_base as i32, base, c.n as i32];
             let d = init.dims[i];
             lu.b[i] = [d[0], d[1], d[2], idx_off];
-            lu.c[i] = [c.s, c.start, c.end, 0.0];
+            lu.c[i] = [c.s, c.start, c.end, ubase as f32];
+            ubase += c.n * crate::lod::units_per_probe(c.r);
             index_all.extend(init.index[i].iter().map(|&k| if k < 0 { -1 } else { k + base }));
             pos_all.extend_from_slice(&init.pos[i]);
             nrm_all.extend_from_slice(&init.nrm[i]);
@@ -330,9 +339,11 @@ impl Solver {
         if let Some(m) = init.movers.as_ref() {
             index_all.extend_from_slice(&m.cells);
         }
-        // need stamps (2 per probe, read back by lod.rs) and the cell index in one buffer (common.wgsl g_need):
-        // one storage binding fewer, so the cascade pass stays within WebGPU's 10 storage buffers per stage
-        let need_len = 2 * base + 4;
+        // need stamps (4 per probe, then 4 per probe slice; read back by lod.rs) and the cell index in one buffer
+        // (common.wgsl g_need): one storage binding fewer, so the cascade pass stays within WebGPU's 10 storage
+        // buffers per stage
+        let n_units = ubase;
+        let need_len = 4 * base + 4 * n_units as i32 + 4;
         lu.num = [nl as i32, base, mover_cells_at, need_len];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
         lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];
@@ -352,13 +363,13 @@ impl Solver {
         // radiance: rgba16f (common.wgsl rad_pack)
         let rad = storage_zeroed(device, "rad all", rad_base as u64 * 8);
         // LOD: per-frame work list, and RN×RN near-field tiles for every probe of level >= 1
-        let work = storage_zeroed(device, "lod work", (3 * n_total as u64 + 16) * 4);
+        let work = storage_zeroed(device, "lod work", (n_units as u64 + 2 * n_total as u64 + 16) * 4);
         let need = {
             let mut v = vec![0u32; need_len as usize];
             v.extend(index_all.iter().map(|&k| k as u32));
             storage_init_usage(device, "probe need + cell index", &v, wgpu::BufferUsages::COPY_SRC)
         };
-        let need_rb = crate::lod::NeedReadback::new(device, 2 * n_total);
+        let need_rb = crate::lod::NeedReadback::new(device, 4 * n_total + 4 * n_units);
         let bases: Vec<u32> = (0..nl).map(|i| lu.a[i][2] as u32).collect();
         let near_base = if nl > 1 { bases[1] } else { n_total };
         let near_buf = storage_zeroed(device, "near field", ((n_total - near_base) as u64 * 64 * 16).max(64));
@@ -487,8 +498,8 @@ impl Solver {
             &[near_u.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
         );
         let lod = {
-            let lv: Vec<(f32, &[[f32; 4]], [usize; 3])> = (0..nl)
-                .map(|i| (init.info[i].s, init.pos[i].as_slice(), init.dims[i].map(|d| d.max(1) as usize)))
+            let lv: Vec<(f32, &[[f32; 4]], [usize; 3], u32)> = (0..nl)
+                .map(|i| (init.info[i].s, init.pos[i].as_slice(), init.dims[i].map(|d| d.max(1) as usize), crate::lod::units_per_probe(init.info[i].r)))
                 .collect();
             let par: Vec<Option<Vec<i32>>> = (0..nl)
                 .map(|i| init.links.get(i).map(|l| l.iter().flat_map(|p| p.idx).collect()))
@@ -553,6 +564,8 @@ impl Solver {
             bases,
             plan: Plan::Full { near_all: 0 },
             full_key: None,
+            upd_ema: vec![],
+            cost: vec![],
             lod_u: [[0.0; 4]; 2],
             lod_stats: Vec::new(),
             n_total,
@@ -602,13 +615,33 @@ impl Solver {
         self.lod.update_active(lp.cam, r);
         if let Some(st) = self.need_rb.take() {
             if std::env::var_os("LOD_DEBUG").is_some() {
-                let mx = *st.iter().max().unwrap_or(&0);
-                let rec = |c: usize| st.iter().skip(c).step_by(2).filter(|&&x| x + 16 > mx).count();
-                eprintln!("NEED max {mx} nonzero {} recent direct {} bounce {}", st.iter().filter(|&&x| x > 0).count(), rec(0), rec(1));
+                let pr = &st[..4 * self.n_total as usize];
+                let mx = pr.iter().copied().max().unwrap_or(0);
+                let rec = |c: usize| pr.iter().skip(c).step_by(4).filter(|&&x| x + 16 > mx).count();
+                eprintln!("NEED max {mx} recent direct {} bounce {} changed {}", rec(0), rec(1), rec(2));
             }
-            self.lod.apply_marks(&st, &self.bases);
+            self.lod.apply_marks(&st, &self.bases, self.n_total);
         }
-        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases);
+        // cost per probe update: the level's measured pass time over its (smoothed) update count
+        // (kept from the last level that ran, never reset)
+        self.cost.resize(lp.casc_ms.len(), 0.0);
+        for ((c, &ms), &n) in self.cost.iter_mut().zip(&lp.casc_ms).zip(&self.upd_ema) {
+            if n >= 1.0 && ms > 0.0 {
+                *c = ms / n;
+            }
+        }
+        // a level not measured yet: a measured level's cost scaled by the ray count (r² texels per probe)
+        let rays = |i: usize| crate::lod::unit_texels(self.cascades[i].info.r) as f32;
+        let known = (0..self.cost.len()).find(|&j| self.cost[j] > 0.0);
+        let cost: Vec<f32> = (0..self.cost.len())
+            .map(|i| if self.cost[i] > 0.0 { self.cost[i] } else { known.map_or(0.0, |j| self.cost[j] * rays(i) / rays(j)) })
+            .collect();
+        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, &cost, lp.budget_ms);
+        self.upd_ema.resize(w.seg.len(), 0.0);
+        for (e, s) in self.upd_ema.iter_mut().zip(&w.seg) {
+            // at the pass-time EMA's rate (perf.rs)
+            *e = if *e == 0.0 { s.1 as f32 } else { *e * 0.95 + s.1 as f32 * 0.05 };
+        }
         queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
         for (i, c) in self.cascades.iter_mut().enumerate() {
             c.u.list = [w.seg[i].0, w.seg[i].1, 1, 0];
@@ -626,12 +659,12 @@ impl Solver {
         self.need_rb.want = lp.vis > 0;
         self.lod_stats = (0..nl).map(|i| [self.cascades[i].info.n, self.lod.grids[i].n_act as u32, w.seg[i].1]).collect();
         if std::env::var_os("LOD_DEBUG").is_some() {
-            eprintln!("LOD cam {:?} R {r} stats {:?} need {:?} irr {:?} near {:?}", cam, self.lod_stats, self.lod.grids.iter().map(|g| (g.n_direct, g.n_need)).collect::<Vec<_>>(), w.irr, w.near);
+            eprintln!("LOD cam {:?} R {r} budget {:.1} early {} changed {:?} cost {:?} stats {:?} need {:?} irr {:?} near {:?}", cam, lp.budget_ms, self.lod.n_early, self.lod.grids.iter().map(|g| (g.n_changed, g.n_woken)).collect::<Vec<_>>(), cost, self.lod_stats, self.lod.grids.iter().map(|g| (g.n_direct, g.n_need)).collect::<Vec<_>>(), w.irr, w.near);
         }
         if lp.track_age {
             for (i, &(o, n)) in w.seg.iter().enumerate() {
                 for &e in &w.list[o as usize..(o + n) as usize] {
-                    self.age_last[(self.bases[i] + (e >> 2)) as usize] = self.age_frame;
+                    self.age_last[(self.bases[i] + (e >> 2) / crate::lod::units_per_probe(self.cascades[i].info.r)) as usize] = self.age_frame;
                 }
             }
         }
@@ -675,13 +708,16 @@ impl Solver {
         if lod.is_some() {
             self.need_rb.copy(enc, &self.need);   // last frame's marks (view and cascades)
         }
+        let irr_count = match lod {
+            Some((_, irr, _)) => irr.1,
+            None => self.n_total,
+        };
+        let count = |i: usize, c: &CascadeGpu| match lod {
+            Some((seg, _, _)) => seg[i].1 * crate::lod::unit_texels(c.info.r),
+            None => c.info.n * c.info.r * c.info.r,
+        };
         for (i, c) in self.cascades.iter().enumerate().rev() {
-            let rr = c.info.r * c.info.r;
-            let count = match lod {
-                Some((seg, _, _)) => seg[i].1 * rr,
-                None => c.info.n * rr,
-            };
-            if count == 0 {
+            if count(i, c) == 0 {
                 continue;
             }
             let label = format!("cascade {i}");
@@ -692,12 +728,8 @@ impl Solver {
             pass.set_pipeline(&casc_pipe);
             pass.set_bind_group(0, &self.g0_casc, &[]);
             pass.set_bind_group(1, &c.bg, &[]);
-            dispatch_1d(&mut pass, count);
+            dispatch_1d(&mut pass, count(i, c));
         }
-        let irr_count = match lod {
-            Some((_, irr, _)) => irr.1,
-            None => self.n_total,
-        };
         if irr_count > 0 {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("irradiance"),

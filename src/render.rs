@@ -63,6 +63,9 @@ fn forward_hotpatch(main: bevy::render::Extract<Res<bevy::ecs::HotPatchChanges>>
     }
 }
 
+/// GPU frame-time target (60 Hz): probe updates take what the other passes leave of it
+const FRAME_TARGET_MS: f32 = 1000.0 / 60.0;
+
 fn prepare_gi(
     mut commands: Commands,
     gi: Option<ResMut<Gi>>,
@@ -111,6 +114,15 @@ fn prepare_gi(
     }
 
     if !f.freeze {
+        // probe-update budget: the frame target minus every other timed pass
+        let (casc_ms, budget_ms) = {
+            let p = perf.0.lock().unwrap();
+            let casc: Vec<f32> = (0..gi.solver.cascades.len())
+                .map(|i| p.passes.iter().find(|((_, l), _)| *l == format!("cascade {i}")).map_or(0.0, |(_, &ms)| ms as f32))
+                .collect();
+            let other = p.total_ms as f32 - casc.iter().sum::<f32>();
+            if p.samples == 0 { (vec![], f32::INFINITY) } else { (casc, FRAME_TARGET_MS - other) }
+        };
         let lp = crate::solver::LodParams {
             on: f.lod,
             cam: f.eye.to_array(),
@@ -120,6 +132,8 @@ fn prepare_gi(
             rate: f.lod_rate,
             hit_c0: f.lod_hit_c0,
             track_age: f.probe_age && f.probes >= 0,
+            casc_ms,
+            budget_ms,
         };
         gi.solver.prepare(&queue, f.bounce, f.light_on, &lp);
     }

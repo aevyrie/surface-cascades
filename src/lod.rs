@@ -9,6 +9,13 @@
 //! space). The stamps come back a few frames later and spread to each probe's linker parents, per class. Probes with
 //! neither stamp in the last HOLD frames update V times slower, bounce-only probes V/4 times slower; a probe that
 //! becomes needed again updates on the next frame. Only direct probes mark their hits.
+//! Change: probes are scheduled in slices of SLICE directions. A slice whose merged luminance moved by > 2% of its
+//! whole probe's (cascade.wgsl), in one update or since it was last marked, in the last HOLD frames gets period
+//! min(P, LATENCY); other slices keep P. A slice that read changed probes (merge parents, or at its hits) blends its
+//! rate toward 1/LATENCY by the fraction of its reads that changed. One rule covers lights, movers, time and bounce
+//! feedback: each shows up as a change in the probes it reaches, and wakes their readers.
+//! Budget: these periods are deadlines; probes at their deadline always update. The GPU time the frame target leaves
+//! after the other passes and the deadlines goes to early refreshes, highest age/period first.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -16,6 +23,17 @@ use std::sync::Arc;
 /// a probe counts as needed if stamped within HOLD frames of the newest stamp read back (covers the 2×2 pixel
 /// rotation; measured in the readback's own frames, so readback latency doesn't matter)
 const HOLD: u32 = 16;
+/// latency target: a probe whose inputs changed updates within this many frames, whatever the budget
+const LATENCY: u32 = 4;
+/// texels per slice: a probe of more texels is scheduled, change-tested and refreshed in slices of this many
+/// directions (one compute workgroup, cascade.wgsl)
+const SLICE: u32 = 64;
+pub fn units_per_probe(r: u32) -> u32 {
+    (r * r / SLICE).max(1)
+}
+pub fn unit_texels(r: u32) -> u32 {
+    (r * r).min(SLICE)
+}
 
 pub struct LodGrid {
     s: f32,
@@ -36,9 +54,17 @@ pub struct LodGrid {
     /// latest contribution stamps (LOD frame + 1): direct, bounce; and whether the probe counted as needed last frame
     seen: Vec<[u32; 2]>,
     was_need: Vec<bool>,
+    /// slices per probe; per slice: latest changed and woken stamps (woken: stamp << 8 | fraction of its reads that
+    /// changed, ×255), and the LOD frame of its last update
+    upl: u32,
+    useen: Vec<[u32; 2]>,
+    upd: Vec<u32>,
     /// probes scheduled as needed / not needed on the last frame (stats)
     pub n_need: usize,
     pub n_direct: usize,
+    /// probes known to be changing (stamped), scheduled or not
+    pub n_changed: usize,
+    pub n_woken: usize,
 }
 
 pub struct Lod {
@@ -50,10 +76,13 @@ pub struct Lod {
     last_r: f32,
     /// newest stamp in the latest readback (0 = none yet: everything counts as needed)
     ref_stamp: u32,
+    /// early refreshes in the last schedule (stats)
+    pub n_early: usize,
 }
 
-/// Per-frame work: per level a segment (offset, count) of (probe << 1 | fresh) entries in `list`, then the level-0
-/// irradiance entries (global index << 1), then near-field entries for levels >= 1 (global index << 1).
+/// Per-frame work: per level a segment (offset, count) of (slice << 2 | needed << 1 | fresh) entries in `list` (slice
+/// = probe · slices per probe + slice; level 0 has one per probe), then the level-0 irradiance entries (global index
+/// << 1), then near-field entries for levels >= 1 (global index << 1).
 pub struct LodWork {
     /// the value shaders stamp into the contribution marks this frame
     pub stamp: u32,
@@ -65,11 +94,11 @@ pub struct LodWork {
 
 impl Lod {
     /// `levels`: per level (spacing, probe positions, grid dims); `parents[i]` = 8 parent indices per level-i probe.
-    pub fn new(levels: &[(f32, &[[f32; 4]], [usize; 3])], parents: &[Option<Vec<i32>>], bmin: [f32; 3]) -> Self {
+    pub fn new(levels: &[(f32, &[[f32; 4]], [usize; 3], u32)], parents: &[Option<Vec<i32>>], bmin: [f32; 3]) -> Self {
         let grids = levels
             .iter()
             .enumerate()
-            .map(|(i, &(s, pos, dims))| {
+            .map(|(i, &(s, pos, dims, upl))| {
                 const C: usize = 8;
                 let cs = s * C as f32;
                 let cd = dims.map(|d| d.div_ceil(C).max(1));
@@ -107,12 +136,17 @@ impl Lod {
                     last_act: vec![-9; n],
                     seen: vec![[0; 2]; n],
                     was_need: vec![true; n],
+                    upl,
+                    useen: vec![[0; 2]; n * upl as usize],
+                    upd: vec![0; n * upl as usize],
                     n_need: 0,
                     n_direct: 0,
+                    n_changed: 0,
+                    n_woken: 0,
                 }
             })
             .collect();
-        Self { grids, bmin, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0 }
+        Self { grids, bmin, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, n_early: 0 }
     }
 
     /// Recompute the active sets if the camera moved more than s0/4 (or R changed).
@@ -191,23 +225,33 @@ impl Lod {
         }
     }
 
-    /// Fold read-back contribution stamps (global probe index -> stamp) in, then spread them to linker parents.
-    pub fn apply_marks(&mut self, stamps: &[u32], bases: &[u32]) {
-        self.ref_stamp = self.ref_stamp.max(stamps.iter().copied().max().unwrap_or(0));
+    /// Fold read-back stamps in (4 per probe by global probe index, then 4 per slice), then spread the contribution
+    /// stamps to linker parents.
+    pub fn apply_marks(&mut self, stamps: &[u32], bases: &[u32], n_probes: u32) {
+        let (pr, sl) = stamps.split_at((4 * n_probes as usize).min(stamps.len()));
+        let newest = pr.iter().copied().max().unwrap_or(0).max(sl.chunks(4).map(|s| s[0].max(s.get(1).map_or(0, |w| w >> 8))).max().unwrap_or(0));
+        self.ref_stamp = self.ref_stamp.max(newest);
+        let mut ub = 0usize;
         for (i, g) in self.grids.iter_mut().enumerate() {
             let b = bases[i] as usize;
             for (k, s) in g.seen.iter_mut().enumerate() {
                 for c in 0..2 {
-                    s[c] = s[c].max(stamps.get(2 * (b + k) + c).copied().unwrap_or(0));
+                    s[c] = s[c].max(pr.get(4 * (b + k) + c).copied().unwrap_or(0));
                 }
             }
+            for (u, s) in g.useen.iter_mut().enumerate() {
+                for c in 0..2 {
+                    s[c] = s[c].max(sl.get(4 * (ub + u) + c).copied().unwrap_or(0));
+                }
+            }
+            ub += g.useen.len();
         }
         for i in 0..self.grids.len().saturating_sub(1) {
             let (lo, hi) = self.grids.split_at_mut(i + 1);
             let (c, p) = (&lo[i], &mut hi[0]);
             let Some(par) = &c.par else { continue };
             for (k, &s) in c.seen.iter().enumerate() {
-                if s == [0, 0] {
+                if s[0] == 0 && s[1] == 0 {
                     continue;
                 }
                 for &pk in &par[k * 8..k * 8 + 8] {
@@ -222,19 +266,25 @@ impl Lod {
 
     /// This frame's work list. `bases[i]` = global index of level i's first probe; `near_base` = bases[1].
     /// `vis` = slow-down of probes that reach no visible pixel (0 = off).
-    pub fn schedule(&mut self, rr: u32, rate: f32, vis: u32, bases: &[u32]) -> LodWork {
+    /// `cost[i]` = measured GPU ms per level-i probe update, `budget` = ms available for probe updates this frame
+    /// (empty cost or infinite budget: every due probe updates).
+    pub fn schedule(&mut self, rr: u32, rate: f32, vis: u32, bases: &[u32], cost: &[f32], budget: f32) -> LodWork {
         let frame = self.frame;
         self.frame = self.frame.wrapping_add(1);
         let stamp = frame + 1;
         let horizon = self.ref_stamp.saturating_sub(HOLD);
-        let mut list = Vec::new();
-        let mut seg = Vec::with_capacity(self.grids.len());
+        // without stamps (contribution scheduling off, or none read back yet) nothing is known to be settled
+        let tracked = vis > 0 && self.ref_stamp > 0;
+        // per level: probes at their deadline (always), then early refreshes by priority = age / period
+        let mut floor: Vec<Vec<u32>> = vec![vec![]; self.grids.len()];
+        let mut early: Vec<(f32, u16, u32)> = Vec::new();
         for (i, g) in self.grids.iter_mut().enumerate() {
-            let o = list.len() as u32;
             let p = rate.powi(i as i32).round().clamp(1.0, 32.0) as u32;
             let pf = p * if rr > 1 { rr } else { 1 };
             g.n_need = 0;
             g.n_direct = 0;
+            g.n_changed = 0;
+            g.n_woken = 0;
             for t in 0..g.n_act {
                 let (f, k) = (g.flags[t], g.act[t]);
                 let sn = g.seen[k as usize];
@@ -244,23 +294,68 @@ impl Lod {
                 g.was_need[k as usize] = need;
                 g.n_need += need as usize;
                 g.n_direct += direct as usize;
-                if f & 1 == 0 && !woke {
-                    let mut per = if f == 2 { pf } else { p };
+                let flags = (direct as u32) << 1 | (f & 1) as u32;
+                if f & 1 != 0 || woke {
+                    for u in k * g.upl..(k + 1) * g.upl {
+                        floor[i].push(u << 2 | flags);
+                    }
+                    continue;
+                }
+                let base = if f == 2 { pf } else { p };
+                for u in k * g.upl..(k + 1) * g.upl {
+                    let us = g.useen[u as usize];
+                    let changed = tracked && us[0] > horizon;
+                    // woken: the fraction of its reads that saw a change
+                    let wf = if tracked && us[1] >> 8 > horizon { (us[1] & 255) as f32 / 255.0 } else { 0.0 };
+                    g.n_changed += changed as usize;
+                    g.n_woken += (wf > 0.0) as usize;
+                    let e = u << 2 | flags;
+                    // update rate: 1/LATENCY for a slice that changed; a woken one blends its level's rate toward it by
+                    // the fraction of its inputs that changed
+                    let mut per = if !tracked {
+                        base
+                    } else if changed {
+                        base.min(LATENCY)
+                    } else {
+                        let rate = wf / LATENCY as f32 + (1.0 - wf) / base as f32;
+                        ((1.0 / rate).round() as u32).clamp(base.min(LATENCY), base)
+                    };
                     if !need {
-                        per = (per * vis).min(32.max(per));
+                        per = (per * vis).min(32.max(per));   // also when changed: nothing visible reads it
                     } else if !direct {
                         per = (per * (vis / 4).max(1)).min(16.max(per));   // bounce sources: in between
                     }
-                    if per > 1 && (k + frame) % per != 0 {
-                        continue;
+                    let age = frame.wrapping_sub(g.upd[u as usize]);
+                    // deadline: its round-robin slot, or overdue; otherwise an early refresh if the budget allows
+                    if per <= 1 || (u + frame) % per == 0 || age >= per {
+                        floor[i].push(e);
+                    } else if age > 0 {
+                        early.push((age as f32 / per as f32, i as u16, e));
                     }
                 }
-                list.push((k << 2) | (direct as u32) << 1 | (f & 1) as u32);
             }
-            seg.push((o, list.len() as u32 - o));
             for t in 0..g.n_act {
                 g.flags[t] &= !1; // fresh only on its first frame
             }
+        }
+        let c = |i: usize| cost.get(i).copied().unwrap_or(0.0);
+        let mut left = budget - floor.iter().enumerate().map(|(i, f)| f.len() as f32 * c(i)).sum::<f32>();
+        early.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        let n = early.iter().take_while(|d| { left -= c(d.1 as usize); left >= 0.0 }).count();
+        early.truncate(n);
+        self.n_early = n;
+        let mut per_level = floor;
+        for &(_, i, e) in &early {
+            per_level[i as usize].push(e);
+        }
+        let mut list = Vec::new();
+        let mut seg = Vec::with_capacity(self.grids.len());
+        for (g, l) in self.grids.iter_mut().zip(per_level) {
+            seg.push((list.len() as u32, l.len() as u32));
+            for &e in &l {
+                g.upd[(e >> 2) as usize] = frame;
+            }
+            list.extend(l);
         }
         let irr0 = list.len() as u32;
         for t in 0..seg[0].1 {
@@ -271,9 +366,14 @@ impl Lod {
         let near0 = list.len() as u32;
         for i in 1..seg.len() {
             let (o, m) = seg[i];
+            let upl = self.grids[i].upl;
             for t in 0..m {
-                let k = list[(o + t) as usize] >> 2;
-                list.push((bases[i] + k) << 1);
+                // a probe's near field updates with its first slice (its own period: slices are staggered, so any
+                // slice would update it nearly every frame)
+                let u = list[(o + t) as usize] >> 2;
+                if u % upl == 0 {
+                    list.push((bases[i] + u / upl) << 1);
+                }
             }
         }
         let near = (near0, list.len() as u32 - near0);
@@ -359,5 +459,23 @@ impl NeedReadback {
             st.store(FREE, Ordering::Release);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Slices tile every probe exactly, and the cascade shader's slice size and workgroup match SLICE (a slice's
+    /// change test is one workgroup's reduction).
+    #[test]
+    fn slices_tile_probes_and_match_the_shader() {
+        for r in [4u32, 8, 16, 32, 64] {
+            assert_eq!(units_per_probe(r) * unit_texels(r), r * r, "r = {r}");
+            assert_eq!(SLICE % unit_texels(r), 0, "r = {r}: a workgroup holds whole slices");
+        }
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/cascade.wgsl")).unwrap();
+        assert!(src.contains(&format!("const SLICE: u32 = {SLICE}u;")));
+        assert!(src.contains(&format!("@compute @workgroup_size({SLICE})")));
     }
 }

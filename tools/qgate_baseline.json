@@ -6,67 +6,67 @@
    "relL1": 0.2144,
    "gradL1": 0.2803,
    "ratio": 0.9536,
-   "gpu_ms": 3.823
+   "gpu_ms": 7.901
   },
   "test-room": {
    "relL1": 0.1771,
    "gradL1": 0.747,
    "ratio": 0.9489,
-   "gpu_ms": 9.053
+   "gpu_ms": 16.623
   },
   "window-room": {
    "relL1": 0.1472,
    "gradL1": 0.4042,
    "ratio": 0.8997,
-   "gpu_ms": 10.617
+   "gpu_ms": 16.574
   },
   "house": {
    "relL1": 0.2408,
    "gradL1": 0.9928,
    "ratio": 1.0583,
-   "gpu_ms": 23.299
+   "gpu_ms": 43.269
   },
   "furnace": {
    "relL1": 0.0085,
    "gradL1": 1.0592,
    "ratio": 1.0006,
-   "gpu_ms": 6.216
+   "gpu_ms": 16.533
   },
   "furnace-0.9": {
    "relL1": 0.0279,
    "gradL1": 0.9775,
    "ratio": 1.0147,
-   "gpu_ms": 6.336
+   "gpu_ms": 16.109
   },
   "cove": {
    "relL1": 0.1953,
    "gradL1": 0.423,
-   "ratio": 1.1515,
-   "gpu_ms": 63.516
+   "ratio": 1.1516,
+   "gpu_ms": 84.708
   },
   "reflector": {
    "relL1": 0.2304,
    "gradL1": 0.7859,
-   "ratio": 0.7944,
-   "gpu_ms": 35.378
+   "ratio": 0.7945,
+   "gpu_ms": 65.677
   },
   "leak-open": {
-   "relL1": 0.2757,
-   "gradL1": 0.5725,
-   "ratio": 0.8406,
-   "gpu_ms": 37.628
+   "relL1": 0.2738,
+   "gradL1": 0.5723,
+   "ratio": 0.8464,
+   "gpu_ms": 71.122
   },
   "leak-closed": {
-   "relL1": 0.39,
-   "gradL1": 0.4801,
-   "ratio": 0.9283,
-   "gpu_ms": 34.347
+   "relL1": 0.3901,
+   "gradL1": 0.4796,
+   "ratio": 0.9352,
+   "gpu_ms": 64.704
   },
   "sphere": {
    "relL1": 0.0661,
    "gradL1": 0.3633,
    "ratio": 0.9711,
-   "gpu_ms": 5.043,
+   "gpu_ms": 16.601,
    "blocky": 0.0455,
    "bias": 0.146
   }

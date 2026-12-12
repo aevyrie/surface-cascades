@@ -13,7 +13,8 @@ fn cell_probe(lv: i32, c: vec3i) -> i32 {
   let B = lvl.b[lv];
   if (any(c < vec3i(0)) || any(c >= B.xyz)) { return -1; }
   let k = g_index(B.w + c.x + B.x * (c.y + B.y * c.z));
-  if (g_mark != 0u && k >= 0) { g_need[2 * k + i32(g_mark) - 1] = u32(frame.lod2.w); }
+  if (g_mark != 0u && k >= 0) { g_need[4 * k + i32(g_mark) - 1] = u32(frame.lod2.w); }
+  if (k >= 0) { watch_read(k); }
   return k;
 }
 fn probe_data(g: i32, i: i32) -> vec4f { return g_irr[g * 5 + i]; }

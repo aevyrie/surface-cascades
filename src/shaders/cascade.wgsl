@@ -21,22 +21,71 @@ fn upper_quad(pk: i32, puv: vec2u) -> vec3f {
 }
 
 const CONE_K: f32 = 0.;
+// a slice's luminance change, relative to its probe's total, that marks it as changed (well above rgba16f's 0.05%
+// rounding)
+const CHANGE_REL: f32 = .02;
 // highest level whose hits mark bounce sources (coarse levels' long rays would mark most of the scene)
 const BOUNCE_MARK_LV: i32 = 0;
+// per workgroup slot (a probe, or a 64-texel slice of one): Σ|Δ luminance|, Σ luminance (fixed point), reads,
+// changed reads
+var<workgroup> w_acc: array<atomic<u32>, 16>;
+const ACC_Q: f32 = 4096.;
+const SLICE: u32 = 64u;   // = lod.rs SLICE
+var<private> g_dlum: f32 = 0.;   // this texel's |Δ luminance| and luminance
+var<private> g_lum: f32 = 0.;
+
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
+  if (li < 16u) { atomicStore(&w_acc[li], 0u); }
+  workgroupBarrier();
+  // x: global probe index + 1 (0 = no texel), y: global slice index
+  let res = texel(gid, nwg);
+  let rr = u32(lvl.a[casc.lv].x) * u32(lvl.a[casc.lv].x);
+  let span = min(rr, SLICE); let slot = li / span;
+  if (res.x > 0.) {
+    atomicAdd(&w_acc[slot * 4u], u32(min(g_dlum * ACC_Q, 1e6)));
+    atomicAdd(&w_acc[slot * 4u + 1u], u32(min(g_lum * ACC_Q, 1e6)));
+    atomicAdd(&w_acc[slot * 4u + 2u], g_reads);
+    atomicAdd(&w_acc[slot * 4u + 3u], g_creads);
+  }
+  workgroupBarrier();
+  // the slot's first texel decides for the slice: changed if its luminance moved by more than CHANGE_REL of the
+  // whole probe's (what its readers receive; the other slices' totals are their last stored ones), in this update
+  // or since it was last marked, so a dim slice or a single direction doesn't count on its own but slow drift does;
+  // woken with the fraction of its reads that changed
+  if (res.x > 0. && li % span == 0u && frame.lod2.w > 0.) {
+    let gk = 4u * u32(res.x - 1.);
+    let su = u32(lvl.num.y) * 4u;
+    let gu = su + 4u * u32(res.y);
+    let st = u32(frame.lod2.w);
+    let dl = f32(atomicLoad(&w_acc[slot * 4u])); let lu = atomicLoad(&w_acc[slot * 4u + 1u]);
+    g_need[gu + 2u] = lu;
+    let upl = rr / span; let u0 = u32(res.y) - (u32(res.y) - u32(lvl.c[casc.lv].w)) % upl;
+    var tot = 0.;
+    for (var s = 0u; s < upl; s++) { tot += f32(g_need[su + 4u * (u0 + s) + 2u]); }
+    // drift: small steps (bounce convergence) add up against the luminance the slice had when last marked
+    let lim = CHANGE_REL * max(tot, f32(lu));
+    if (dl > lim || abs(f32(lu) - f32(g_need[gu + 3u])) > lim) { g_need[gk + 2u] = st; g_need[gu] = st; g_need[gu + 3u] = lu; }
+    let rd = atomicLoad(&w_acc[slot * 4u + 2u]); let cr = atomicLoad(&w_acc[slot * 4u + 3u]);
+    if (cr > 0u) { g_need[gu + 1u] = st << 8u | u32(ceil(255. * f32(cr) / f32(max(rd, 1u)))); }
+  }
+}
+
+fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
   let A = lvl.a[casc.lv]; let C = lvl.c[casc.lv];
   let r = u32(A.x); let rr = r * r;
   var i = flat_id(gid, nwg);
+  g_watch = frame.lod2.w > 0.;
   var fresh = 0.;   // 1 = probe just became active (LOD): ignore its stale history
   if (casc.list.z != 0u) {
-    let t = i / rr;
-    if (t >= casc.list.y) { return; }
+    let span = min(rr, SLICE);
+    let t = i / span;
+    if (t >= casc.list.y) { return vec2f(0.); }
     let e = work[casc.list.x + t];
     fresh = f32(e & 1u);
       g_mark = select(0u, 2u, (e & 2u) != 0u && casc.lv <= BOUNCE_MARK_LV);   // a probe read for visible pixels: mark what its hits read
-    i = (e >> 2u) * rr + i % rr;
-  } else if (i >= u32(A.w) * rr) { return; }
+    i = (e >> 2u) * span + i % span;   // slices are consecutive within a probe
+  } else if (i >= u32(A.w) * rr) { return vec2f(0.); }
   // cone tracing: a direction's texel covers ~4π/r² sr, half-angle ~sqrt(π)/r; CONE_K scales it (solver.rs, CASC_CONE)
   g_cone = CONE_K * 1.7725 / f32(r);
   let k = i / rr; let j = i % rr; let uv = vec2u(j % r, j / r);
@@ -63,10 +112,18 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
         v /= len; let ts = trace(e, v, 0., len);
         if (ts >= 0.) { if (bw == 0.) { bq = e + v * ts; } bw += w; continue; }
       }
+      watch_read(ubase + pk);
       L += w * .25 * upper_quad(pk, puv);
     }
     if (bw > 0.) { L += bw * shade_hit(bq); a += bw; }
   } else { L = sky(d); }
   let o = u32(A.y) + i;
-  c_rad[o] = rad_pack(mix(vec4f(L, a), rad_unpack(c_rad[o]), frame.temporal * (1. - fresh)));
+  let old = rad_unpack(c_rad[o]);
+  let nw = mix(vec4f(L, a), old, frame.temporal * (1. - fresh));
+  c_rad[o] = rad_pack(nw);
+  // the texel's change, summed per slice in main (lod.rs schedules changed slices on the latency deadline). The rays
+  // are deterministic, so any change beyond the rgba16f rounding is a change of the probe's inputs.
+  let lo = dot(old.rgb, vec3f(.2126, .7152, .0722)); let ln = dot(nw.rgb, vec3f(.2126, .7152, .0722));
+  g_dlum = abs(ln - lo); g_lum = max(lo, ln);
+  return vec2f(f32(A.z + i32(k) + 1), C.w + f32(i / min(rr, SLICE)));
 }

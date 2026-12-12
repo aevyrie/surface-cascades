@@ -27,7 +27,13 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
 - **Contribution scheduling** (`lodVis` V, 4 by default): shaders stamp the probes they read for visible
   pixels, and the probes read at those probes' hits (one bounce deep); the stamps are read back a few frames later
   and spread to linker parents. Probes with no recent stamp update V times slower (at most every 32 frames),
-  bounce-only probes V/4 times slower, and a probe that becomes needed again updates on the next frame. At V = 4
+  bounce-only probes V/4 times slower, and a probe that becomes needed again updates on the next frame. Probes are
+  scheduled in slices of 64 directions (one per level-0/1 probe). A slice whose luminance changed by more than 2%
+  of its whole probe's in the last 16 frames is refreshed within 4 frames (the latency target); a slice that reads
+  changed probes moves toward that rate by the fraction of its reads that changed; other slices keep their level's
+  rate. These periods are deadlines and always met; GPU time left under the 16.7 ms frame target goes to early
+  refreshes of the stalest slices. Lights, movers, animation and bounce feedback all reach the scheduler this way.
+  The cornell light step reaches 90% in 2 frames (16 with level periods alone). At V = 4
 the gate's 400-frame images match V = 0 (mean relL1 .1889 vs .1885) at about half the cascade cost on the
 gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 - **Irradiance** is integrated per probe from cascade 0 (cosine irradiance about the probe normal + L1 SH for

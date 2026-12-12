@@ -29,9 +29,21 @@ struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }
 @group(0) @binding(0) var<uniform> frame: Frame;
 // Probe contribution marks (solver.rs, lod.rs): a pass with g_mark set stamps every probe it reads with this frame's
 // LOD frame number (frame.lod2.w); the CPU reads the stamps back to tell which probes reach the image.
-// Two stamps per probe: [2k] read for a visible pixel (g_mark 1), [2k+1] read at a hit of such a probe (g_mark 2).
+// Per probe k: [4k] read for a visible pixel (g_mark 1), [4k+1] read at a hit of such a probe (g_mark 2), [4k+2]
+// its merged radiance changed. Then per slice u (64 directions of a probe, lvl.c[lv].w = the level's first slice):
+// [4N + 4u] the slice changed, [4N + 4u + 1] probes it reads (merge parents, or at its hits) changed: stamp << 8 |
+// the fraction of its reads that did (×255), [4N + 4u + 2] its total luminance (fixed point), [4N + 4u + 3] its
+// total when last marked changed (cascade.wgsl).
+// Only own changes wake readers, so a wake doesn't feed back on itself.
 @group(0) @binding(18) var<storage, read_write> g_need: array<u32>;   // [0, lvl.num.w): need stamps; then the cell index (g_index)
 var<private> g_mark: u32 = 0u;
+// cascade pass: count reads, and reads of probes that changed this frame or the last
+var<private> g_watch: bool = false;
+var<private> g_reads: u32 = 0u;
+var<private> g_creads: u32 = 0u;
+fn watch_read(k: i32) {
+  if (g_watch) { g_reads += 1u; if (g_need[4 * k + 2] + 1u >= u32(frame.lod2.w)) { g_creads += 1u; } }
+}
 // All levels concatenated (see solver.rs): cell -> global probe index, probe pos/nrm, probe data (5 per probe).
 fn g_index(i: i32) -> i32 { return bitcast<i32>(g_need[lvl.num.w + i]); }
 // g_pn: probe positions [0, N), probe normals [N, 2N) (N = lvl.num.y), then mesh materials (2 vec4 each) — one
