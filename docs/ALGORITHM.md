@@ -88,7 +88,11 @@ clip.
 
 ## Direct light
 
-Sphere lights and the sun are shaded analytically with SDF soft shadows (cone sphere-tracing).
+Sphere lights, rectangle lights and the sun are shaded analytically with SDF soft shadows (cone sphere-tracing).
+A rectangle's unoccluded irradiance is Lambert's closed form for a polygon clipped to the receiver's hemisphere; its
+shadow is a cone toward its centre with the penumbra of a disc of the same area. These lights' surfaces are the
+scene's `is_direct_light` ids: rays that hit them drop their emission, so light reaches surfaces only through this
+next-event term. Other emissive geometry is light the cascades gather like any other radiance.
 
 - **E8, shadow approximation.** Penumbrae are estimated from the SDF's minimum distance along the ray, so their
   width and contact hardness are approximate. E1 adds to this.

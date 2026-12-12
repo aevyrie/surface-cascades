@@ -165,7 +165,26 @@ fn sphere_illum(cos_t: f32, sin_a: f32) -> f32 {
   let st = sin_t * sqrt(1. - y * y);
   return max((cos_t * acos(y) - x * st) * s2 + atan(st / x), 0.);
 }
-// Irradiance from the sun + sphere lights, with SDF soft shadows (frame.direct = 0 turns it off for debugging).
+// Irradiance factor at p (normal n) of a one-sided rectangle (corner c, edges e1, e2, emitting toward e1 × e2) of
+// radiance 1: Lambert's closed form for a polygon, π × its form factor, after clipping it to p's upper hemisphere.
+fn rect_illum(p: vec3f, n: vec3f, c: vec3f, e1: vec3f, e2: vec3f) -> f32 {
+  if (dot(p - c, cross(e1, e2)) <= 0.) { return 0.; }
+  var q = array<vec3f, 4>(c - p, c + e1 - p, c + e1 + e2 - p, c + e2 - p);
+  var v: array<vec3f, 8>; var m = 0;
+  for (var i = 0; i < 4; i++) {
+    let a = q[i]; let b = q[(i + 1) % 4]; let da = dot(n, a); let db = dot(n, b);
+    if (da >= 0.) { v[m] = a; m++; }
+    if ((da >= 0.) != (db >= 0.)) { v[m] = a + (b - a) * (da / (da - db)); m++; }
+  }
+  var s = 0.;
+  for (var i = 0; i < m; i++) {
+    let a = normalize(v[i]); let b = normalize(v[(i + 1) % m]);
+    let g = cross(a, b); let lg = length(g);
+    if (lg > 1e-7) { s += atan2(lg, dot(a, b)) * dot(n, g) / lg; }
+  }
+  return .5 * abs(s);
+}
+// Irradiance from the sun, sphere lights and rectangle lights, with SDF soft shadows (frame.direct = 0 turns it off for debugging).
 // The view pass records the pixel's own shadow factors (lights 0..7, sun at 8) so direct_spec reuses them instead of
 // tracing a second, hard shadow ray per light (g_vis_rec around the pixel's call; g_vis_ok once recorded).
 var<private> g_vis: array<f32, 9>;
@@ -192,6 +211,20 @@ fn direct_light(p: vec3f, n: vec3f) -> vec3f {
     if ((VSKIP & 2u) == 0u) { sh = soft_shadow(ro, l, max(D - R, .01), sin_a / sqrt(1. - sin_a * sin_a)); }
     E += Ei * (w * sh);
     if (g_vis_rec) { g_vis[i] = sh; }
+  }
+  // rectangles: shadowed toward the centre, with the penumbra of a disc of the same area (radius re). The cone stops
+  // where its rim is still re above the rectangle's plane: the surface the rectangle lies in would otherwise touch
+  // the rim and read as an occluder.
+  for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
+    let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
+    let f = rect_illum(p, n, c, e1, e2);
+    if (f <= 0.) { continue; }
+    let lv = c + .5 * (e1 + e2) - p; let D = length(lv); let l = lv / D;
+    let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
+    let clear = min(re / max(abs(dot(l, a)) / la, .1), .5 * D);
+    var sh = 1.;
+    if ((VSKIP & 2u) == 0u) { sh = soft_shadow(ro, l, D - clear, re / D); }
+    E += frame.rects[4u * i + 3u].xyz * (f * sh);
   }
   return E;
 }

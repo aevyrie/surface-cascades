@@ -29,7 +29,8 @@ fn env_brdf(rough: f32, NoV: f32) -> vec2f {
   let r = rough * c0 + c1; let a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
   return vec2f(-1.04, 1.04) * a004 + r.zw;
 }
-// GGX highlight from the sun and sphere lights (hard shadow rays). Sphere size widens the lobe (Karis).
+// GGX highlight from the sun, sphere lights and rectangle lights (hard shadow rays). Light size widens the lobe
+// (Karis); a rectangle counts as a disc of its area at its centre.
 fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
   if (frame.direct == 0u) { return vec3f(0.); }
   let a = max(rough * rough, .003); let NoV = max(dot(n, V), 1e-3); let k = a * .5;
@@ -46,6 +47,21 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
     var sh = 1.;
     if (g_vis_ok) { sh = g_vis[i]; } else if (trace(p + n * .01, l, 0., d - L4.w - .02) >= 0.) { continue; }
     acc += D * vis * F * E * sh;
+  }
+  for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
+    let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz; let ar = cross(e1, e2);
+    let dl = frame.rects[4u * i].xyz + .5 * (e1 + e2) - p; let d = length(dl); let l = dl / d;
+    let NoL = dot(n, l); let cl = -dot(l, ar);   // projected area toward p (one-sided)
+    if (NoL <= 0. || cl <= 0.) { continue; }
+    let re = sqrt(length(ar) / PI);
+    let aa = min(1., a + re / (2. * d)); let en = (a * a) / (aa * aa);
+    let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
+    let dd = NoH * NoH * (aa * aa - 1.) + 1.; let D = aa * aa / (PI * dd * dd) * en;
+    let vis = .25 / ((NoL * (1. - k) + k) * (NoV * (1. - k) + k));
+    let F = F0 + (1. - F0) * pow(1. - VoH, 5.);
+    let E = frame.rects[4u * i + 3u].xyz * cl / (d * d) * NoL;
+    if (trace(p + n * .01, l, 0., d - .02) >= 0.) { continue; }
+    acc += D * vis * F * E;
   }
   if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) {
     let l = normalize(frame.sun_dir.xyz); let NoL = dot(n, l);

@@ -2,6 +2,7 @@
 // Assembled as: common + scene_lib + scene.wgsl + sdf + lookup + <pass>. WGSL allows any declaration order.
 const PI: f32 = 3.14159265;
 const MAX_LIGHTS: u32 = 8u;
+const MAX_RECTS: u32 = 4u;
 
 struct Frame {
   sun_dir: vec4f,                       // xyz toward the sun
@@ -22,6 +23,8 @@ struct Frame {
   sdf_ext: vec4f,                       // baked SDF volume extent (xyz)
   lod: vec4f,                           // camera-relative LOD: camera xyz, level-0 range R
   lod2: vec4f,                          // x = LOD on, y = blend band, z = bounce at hits reads cascade 0 (lodHit c0)
+  rects: array<vec4f, 16>,              // rectangle lights: per light corner, e1, e2 (emitting toward e1 × e2), radiance
+  num_rects: vec4u,                     // x = rectangle lights
 }
 
 struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }
