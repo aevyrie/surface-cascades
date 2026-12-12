@@ -30,8 +30,10 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
   bounce-only probes V/4 times slower, and a probe that becomes needed again updates on the next frame.
 - **Irradiance** is integrated per probe from cascade 0 (cosine irradiance about the probe normal + L1 SH for
   arbitrary normals). Pixels interpolate nearby probes with normal-similarity and plane weights.
-- **Near field.** A per-pixel trace covers [0, start_1) ("cascade −1") at quarter rate (one pixel per 2×2 quad per
-  frame), reused through reprojection, with history clipped to the neighbourhood's spread so it doesn't ghost.
+- **Near field.** The pixel is cascade −1 over [0, start_1): level 1's merged radiance as if nothing were nearer
+  (per pixel, without noise), plus a contact term from a per-pixel trace where rays hit within that range. The trace runs at
+  quarter rate (one pixel per 2×2 quad per frame), reused through reprojection, with history clipped to the
+  neighbourhood's spread so it doesn't ghost.
 - **Geometry** is a signed distance field: analytic scenes are baked to a volume (or traced exactly); glTF scenes
   are baked on the CPU, or composited into camera-centred clipmaps from per-part brick fields. Primary visibility
   for meshes is rasterized.

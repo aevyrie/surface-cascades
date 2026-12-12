@@ -277,9 +277,9 @@ fn rad_level_sum(lv: i32, p: vec3f, n: vec3f, dirs_in: array<vec3f, 16>, w_in: a
   return select(vec3f(0.), acc / ws, ws > 0.);
 }
 
-// rad_level_sum for the view's near trace: the misses' uv (same clamp as above) and a miss bitmask by pointer,
+// rad_level_sum for the view's near trace: the selected rays' uv (same clamp as above) and a ray bitmask by pointer,
 // so no 16-entry arrays are copied.
-fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 16>>, miss: u32, nd: i32) -> vec3f {
+fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 16>>, sel: u32, nd: i32) -> vec3f {
   let A = lvl.a[lv]; let r = A.x;
   let g = (p - frame.grid_min.xyz) / lvl.c[lv].x - .5; let b = vec3i(floor(g)); let f = g - floor(g);
   var acc = vec3f(0.); var ws = 0.;
@@ -291,8 +291,28 @@ fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 
     let nd2 = max(dot(n, g_pn[lvl.num.y + gk].xyz), 0.);
     let wp = tri * nd2 * nd2 + 1e-4 * tri;
     var s = vec3f(0.);
-    for (var i = 0; i < nd; i++) { if ((miss & (1u << u32(i))) != 0u) { s += rad_bilin(base, r, (*uv)[i]); } }
+    for (var i = 0; i < nd; i++) { if ((sel & (1u << u32(i))) != 0u) { s += rad_bilin(base, r, (*uv)[i]); } }
     acc += wp * s; ws += wp;
+  }
+  return select(vec3f(0.), acc / ws, ws > 0.);
+}
+// Irradiance at p (normal n) from level lv's merged radiance alone, as if nothing were nearer than its start: the
+// expectation of the near trace's merged term when every ray misses, with the same probe weights. Each probe gives
+// its merged-only cosine irradiance about its own normal (alpha of slots 1..3), carried to n by the ratio of its L1-SH
+// irradiance at n to that at its normal (exact where the normals agree, never negative).
+fn near_open(lv: i32, p: vec3f, n: vec3f) -> vec3f {
+  let g = (p - frame.grid_min.xyz) / lvl.c[lv].x - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+  var acc = vec3f(0.); var ws = 0.;
+  for (var j = 0; j < 8; j++) {
+    let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
+    let gk = cell_probe(lv, b + o); if (gk < 0) { continue; }
+    let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
+    let pn = g_pn[lvl.num.y + gk].xyz;
+    let nd2 = max(dot(n, pn), 0.);
+    let wp = tri * nd2 * nd2 + 1e-4 * tri;
+    let s0 = probe_data(gk, 1); let sx = probe_data(gk, 2); let sy = probe_data(gk, 3); let sz = probe_data(gk, 4);
+    let Sn = sh_eval(s0.rgb, sx.rgb, sy.rgb, sz.rgb, n); let Sp = sh_eval(s0.rgb, sx.rgb, sy.rgb, sz.rgb, pn);
+    acc += wp * vec3f(s0.a, sx.a, sy.a) * (Sn + 1e-6) / (Sp + 1e-6); ws += wp;
   }
   return select(vec3f(0.), acc / ws, ws > 0.);
 }

@@ -1,5 +1,7 @@
 // Per-probe integration for every level, 5 vec4 per global probe:
 // 0 cosine irradiance about the probe normal, 1 ΣL dω, 2..4 ΣL d.xyz dω (L1 SH). (group 0 binds a dummy for g_irr.)
+// The alpha of 1..3 holds the cosine irradiance of the merged radiance alone ([start, inf): what the pixel's near
+// trace merges with, near_open in lookup.wgsl); it equals slot 0 except in near mode.
 // LOD: integrate only the listed probes (list.z = 1), and in near mode (list.w = 1) from the near-field tiles
 // (RN x RN per probe of level >= 1, index g - near base) instead of the merged radiance.
 struct IrrU { list: vec4u, near: vec4u }   // list: offset, count, use list, near mode; near.x = near base
@@ -39,11 +41,24 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       E1 += L; Ex += L * d.x; Ey += L * d.y; Ez += L * d.z; W1 += om;
     }
   }
+  let Ec = select(vec3f(0.), E0 * PI / W0, W0 > 0.);
+  var Em = Ec;
+  if (near) {
+    let rm = A.x; let bm = A.y + (g - A.z) * rm * rm; var Es = vec3f(0.); var Ws = 0.;
+    for (var y = 0; y < rm; y++) {
+      for (var x = 0; x < rm; x++) {
+        let tx = oct_texel((vec2f(f32(x), f32(y)) + .5) / f32(rm) * 2. - 1.);
+        let c = max(dot(n, tx.xyz), 0.) * tx.w;
+        Es += c * rad_unpack(g_rad[bm + y * rm + x]).rgb; Ws += c;
+      }
+    }
+    Em = select(vec3f(0.), Es * PI / Ws, Ws > 0.);
+  }
   let o = g * 5;
-  irr_out[o] = vec4f(select(vec3f(0.), E0 * PI / W0, W0 > 0.), 1.);
+  irr_out[o] = vec4f(Ec, 1.);
   let s = 4. * PI / W1;
-  irr_out[o + 1] = vec4f(E1 * s, 1.);
-  irr_out[o + 2] = vec4f(Ex * s, 1.);
-  irr_out[o + 3] = vec4f(Ey * s, 1.);
+  irr_out[o + 1] = vec4f(E1 * s, Em.r);
+  irr_out[o + 2] = vec4f(Ex * s, Em.g);
+  irr_out[o + 3] = vec4f(Ey * s, Em.b);
   irr_out[o + 4] = vec4f(Ez * s, 1.);
 }
