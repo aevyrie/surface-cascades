@@ -60,7 +60,7 @@ if DIRECT:
             p = m and m.node_tree and m.node_tree.nodes.get("Principled BSDF")
             if p and p.inputs["Emission Strength"].default_value > 0 and max(p.inputs["Emission Color"].default_value[:3]) > 0:
                 o.visible_diffuse = o.visible_glossy = o.visible_transmission = False
-                m.emission_sampling = "NONE"
+                m.cycles.emission_sampling = "NONE"
 cy.transparent_max_bounces = 64
 cy.volume_bounces = 0
 cy.sample_clamp_direct = cy.sample_clamp_indirect = 0.0
