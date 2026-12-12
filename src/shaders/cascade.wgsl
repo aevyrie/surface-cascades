@@ -67,7 +67,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     let lim = CHANGE_REL * max(tot, f32(lu));
     if (dl > lim || abs(f32(lu) - f32(g_need[gu + 3u])) > lim) { g_need[gk + 2u] = st; g_need[gu] = st; g_need[gu + 3u] = lu; }
     let rd = atomicLoad(&w_acc[slot * 4u + 2u]); let cr = atomicLoad(&w_acc[slot * 4u + 3u]);
-    if (cr > 0u) { g_need[gu + 1u] = st << 8u | u32(ceil(255. * f32(cr) / f32(max(rd, 1u)))); }
+    if (cr > 0u) { g_need[gu + 1u] = (st << 8u) | u32(ceil(255. * f32(cr) / f32(max(rd, 1u)))); }
   }
 }
 

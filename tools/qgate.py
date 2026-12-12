@@ -18,6 +18,7 @@ view) add tools/blocky.py's blocky (RC luminance on the surface about a smooth f
 cached in ~/.cache/surface-rc/ref under the renderer's content key of the image (tracer source, geometry, camera, scene
 uniforms, sample count: REF_KEY / REF_CACHE / REF_DUMP in reference.rs), so later runs compare against the same
 converged image and only a change to what the reference sees traces it again.
+Before rendering it runs the shader lint (cargo test shaders::tests): WGSL that browsers reject fails the gate.
 """
 import json, os, re, subprocess, sys, tempfile, time
 
@@ -137,6 +138,10 @@ def main():
     spp = int(opt("--spp", "1024"))
     ref_args = ["--ref-depth", opt("--ref-depth", "")] if "--ref-depth" in argv else []
     views = opt("--scenes", ",".join(QUICK if "--quick" in argv else VIEWS)).split(",")
+    # browsers' WGSL compiler is stricter than naga about operator precedence (src/shaders.rs precedence_lint)
+    r = subprocess.run(["cargo", "test", "--release", "--quiet", "--bin", "surface-rc", "--", "shaders::tests"], cwd=ROOT, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"shader lint failed (browsers would reject these shaders):\n{(r.stdout + r.stderr)[-3000:]}")
     with open(os.path.join(ROOT, "tools", "qgate_baseline.json")) as f:
         base = json.load(f)["views"]
     res = {}

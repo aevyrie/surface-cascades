@@ -57,3 +57,146 @@ pub fn init() {
     let dir = None;
     shader_registry::init(dir, EMBEDDED);
 }
+
+/// WGSL's grammar (enforced by browsers' Tint, not by naga) lets an operand of `|`, `&`, `^`, `<<` or `>>` only be a
+/// unary expression: `a << 8u | b`, `a & b == c` and `a + b | c` need parentheses, and a shift can't chain. This
+/// lint finds such expressions; it returns "file:line: text" for each.
+#[cfg(test)]
+pub fn precedence_lint(name: &str, src: &str) -> Vec<String> {
+    // strip comments, keep line numbers
+    let mut s = String::with_capacity(src.len());
+    let mut it = src.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '/' && it.peek() == Some(&'/') {
+            while it.peek().is_some_and(|&c| c != '\n') {
+                it.next();
+            }
+        } else if c == '/' && it.peek() == Some(&'*') {
+            it.next();
+            let mut prev = ' ';
+            for c in it.by_ref() {
+                if c == '\n' {
+                    s.push('\n');
+                }
+                if prev == '*' && c == '/' {
+                    break;
+                }
+                prev = c;
+            }
+        } else {
+            s.push(c);
+        }
+    }
+    // tokens: (text, line)
+    const OPS: [&str; 19] = ["<<=", ">>=", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "->", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
+    let b = s.as_bytes();
+    let (mut toks, mut i, mut line) = (Vec::<(String, usize)>::new(), 0, 1);
+    while i < b.len() {
+        let c = b[i] as char;
+        if c == '\n' {
+            line += 1;
+            i += 1;
+        } else if c.is_whitespace() {
+            i += 1;
+        } else if c.is_alphanumeric() || c == '_' || c == '.' && b.get(i + 1).is_some_and(|d| d.is_ascii_digit()) {
+            let st = i;
+            while i < b.len() && ((b[i] as char).is_alphanumeric() || b[i] == b'_' || b[i] == b'.' && b.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
+                i += 1;
+            }
+            toks.push((s[st..i].to_string(), line));
+        } else {
+            let op = OPS.iter().find(|o| s[i..].starts_with(*o)).map_or(1, |o| o.len());
+            toks.push((s[i..i + op].to_string(), line));
+            i += op;
+        }
+    }
+    // template lists (`vec3<f32>`, `var<private>`, `array<u32, 8>`) are not comparisons: blank them out
+    let generic = |t: &str| {
+        matches!(t, "var" | "array" | "ptr" | "atomic" | "bitcast" | "vec2" | "vec3" | "vec4")
+            || t.starts_with("mat") || t.starts_with("texture_")
+    };
+    let mut k = 0;
+    while k + 1 < toks.len() {
+        if toks[k + 1].0 == "<" && generic(&toks[k].0) {
+            let mut depth = 0;
+            for t in toks.iter_mut().skip(k + 1) {
+                match t.0.as_str() {
+                    "<" => depth += 1,
+                    ">" => depth -= 1,
+                    ">>" => depth -= 2,
+                    _ => {}
+                }
+                t.0 = "T".into();
+                if depth <= 0 {
+                    break;
+                }
+            }
+        }
+        k += 1;
+    }
+    // per expression level: binary operators between separators
+    const BIN: [&str; 18] = ["|", "&", "^", "<<", ">>", "+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!=", "&&", "||"];
+    let operand_end = |t: &str| t == ")" || t == "]" || t == "T" || t.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
+    let mut out = Vec::new();
+    let mut stack: Vec<Vec<(String, usize)>> = vec![vec![]];
+    let check = |ops: &[(String, usize)], out: &mut Vec<String>| {
+        let strict = |o: &str| matches!(o, "|" | "&" | "^" | "<<" | ">>");
+        if let Some((o, l)) = ops.iter().find(|(o, _)| strict(o)) {
+            let shift = o == "<<" || o == ">>";
+            if ops.iter().any(|(p, _)| p != o) || shift && ops.len() > 1 {
+                let list: Vec<&str> = ops.iter().map(|(p, _)| p.as_str()).collect();
+                out.push(format!("{name}:{l}: '{o}' mixed with {list:?} without parentheses"));
+            }
+        }
+    };
+    for (j, (t, l)) in toks.iter().enumerate() {
+        match t.as_str() {
+            "(" | "[" | "{" => stack.push(vec![]),
+            ")" | "]" | "}" => {
+                let g = stack.pop().unwrap_or_default();
+                check(&g, &mut out);
+                if stack.is_empty() {
+                    stack.push(vec![]);
+                }
+            }
+            ";" | "," | "=" | ":" | "->" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "if" | "return" | "let" | "var" => {
+                let g = std::mem::take(stack.last_mut().unwrap());
+                check(&g, &mut out);
+            }
+            o if BIN.contains(&o) && j > 0 && operand_end(&toks[j - 1].0) => stack.last_mut().unwrap().push((o.to_string(), *l)),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn precedence_lint_catches_what_tint_rejects() {
+        for bad in ["let a = s << 8u | b;", "let a = x & y == z;", "let a = x + y | z;", "let a = 1u << 2u << 3u;", "f(a | b & c);"] {
+            assert!(!super::precedence_lint("t", bad).is_empty(), "missed: {bad}");
+        }
+        for ok in ["let a = (s << 8u) | b;", "let a = (x & y) == z;", "let a = x | y | z;", "var<private> v: vec3<f32> = vec3<f32>(1.);",
+            "let a = array<u32, 4>(1u, 2u, 3u, 4u);", "atomicAdd(&w[i * 4u], 1u);", "if (a < b && c > d) { x = -y * z; }", "let p = &w;"] {
+            assert!(super::precedence_lint("t", ok).is_empty(), "false positive: {ok}: {:?}", super::precedence_lint("t", ok));
+        }
+    }
+
+    /// Every shader file and every scene's WGSL passes the lint (browsers reject what it reports).
+    #[test]
+    fn shaders_parse_under_wgsl_precedence() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders");
+        let mut bad = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "wgsl") {
+                bad.extend(super::precedence_lint(&p.file_name().unwrap().to_string_lossy(), &std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+        for sc in crate::scenes::registry() {
+            bad.extend(super::precedence_lint(sc.key, sc.wgsl));
+        }
+        assert!(bad.is_empty(), "WGSL operator precedence:\n{}", bad.join("\n"));
+    }
+}
