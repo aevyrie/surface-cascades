@@ -186,6 +186,7 @@ fn prepare_gi(
         u.light_pos_r[i] = s.pos.extend(s.r).to_array();
         u.light_col[i] = s.col.extend(0.0).to_array();
     }
+    gi.solver.vis_stamps(&mut u);
     queue.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&u));
     gi.frame = f;
 }

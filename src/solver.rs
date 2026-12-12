@@ -30,11 +30,19 @@ pub struct Prelude {
 }
 
 impl Prelude {
+    /// The light visibility cache (lookup.wgsl, light_vis.wgsl) holds where the static distance never changes: not
+    /// with clipmaps (their levels move with the camera) nor where the scene's static SDF reads the frame (animation).
+    pub fn vis_cache(&self) -> bool {
+        let anim = self.scene.split("fn scene_static").nth(1).and_then(|s| s.split("\n}").next()).is_some_and(|b| b.contains("frame."));
+        // VIS_CACHE=0 turns it off (A/B)
+        self.sdf != "sdf_clip.wgsl" && !anim && std::env::var("VIS_CACHE").map_or(true, |v| v != "0")
+    }
     pub fn text(&self) -> String {
         const SL: &str = "const STATIC_LIGHTS: bool = true;";
         let s = [&*src("common.wgsl"), &src("fields.wgsl"), &src("scene_lib.wgsl"), self.scene, &src(self.sdf), &src("mover_common.wgsl"), &src("lookup.wgsl")].join("\n");
         assert!(s.contains(SL), "STATIC_LIGHTS line missing from lookup.wgsl");
         let s = s.replace(SL, &format!("const STATIC_LIGHTS: bool = {};", self.static_lights));
+        let s = s.replace("const VIS_CACHE: bool = true;", &format!("const VIS_CACHE: bool = {};", self.vis_cache()));
         // LIGHT_CUT=x overrides the negligible-light cutoff (lookup.wgsl; 0 = every light, A/B)
         match std::env::var("LIGHT_CUT").ok().and_then(|v| v.parse::<f32>().ok()) {
             Some(c) => s.replace("const LIGHT_CUT: f32 = .004;", &format!("const LIGHT_CUT: f32 = {c:?};")),
@@ -222,6 +230,12 @@ pub struct Solver {
     g0_irr: wgpu::BindGroup,
     casc_pipe: Pipe<wgpu::ComputePipeline>,
     irr_pipe: Pipe<wgpu::ComputePipeline>,
+    /// light visibility cache (light_vis.wgsl), when the prelude has one
+    vis_pipe: Option<Pipe<wgpu::ComputePipeline>>,
+    /// frame number, and per light (sun = 8) its last centre/radius (direction) and the frame that changed
+    vis_frame: u32,
+    vis_last: [[f32; 4]; 9],
+    vis_moved: [u32; 9],
     irr_bg: wgpu::BindGroup,
     pub movers: crate::movers::MoverGpu,
     /// per-mesh fields, mesh movers and clipmaps (group 0, bindings 15-17; binding 5 = clipmap in clipmap mode)
@@ -520,6 +534,8 @@ impl Solver {
             &[&g0_layout, &casc_layout],
         );
         let p = prelude.clone();
+        let vis_pipe = prelude.vis_cache().then(|| compute_pipeline(device, "light vis", move || format!("{}\n{}", p.text(), src("light_vis.wgsl")), &[&g0_layout]));
+        let p = prelude.clone();
         let irr_pipe = compute_pipeline(device, "irradiance", move || format!("{}\n{}", p.text(), src("irradiance.wgsl")), &[&g0_layout, &irr_layout]);
         let p = prelude.clone();
         let near_pipe = compute_pipeline(
@@ -545,6 +561,10 @@ impl Solver {
             g0_irr,
             casc_pipe,
             irr_pipe,
+            vis_pipe,
+            vis_frame: 0,
+            vis_last: [[0.0; 4]; 9],
+            vis_moved: [0; 9],
             irr_bg,
             movers,
             fields,
@@ -616,7 +636,7 @@ impl Solver {
         if let Some(st) = self.need_rb.take() {
             if std::env::var_os("LOD_DEBUG").is_some() {
                 let pr = &st[..4 * self.n_total as usize];
-                let mx = pr.iter().copied().max().unwrap_or(0);
+                let mx = pr.chunks(4).map(|p| p[0].max(p[1]).max(p[2])).max().unwrap_or(0);
                 let rec = |c: usize| pr.iter().skip(c).step_by(4).filter(|&&x| x + 16 > mx).count();
                 eprintln!("NEED max {mx} recent direct {} bounce {} changed {}", rec(0), rec(1), rec(2));
             }
@@ -692,6 +712,25 @@ impl Solver {
         self.age_frame += 1;
     }
 
+    /// Frame number and light-move stamps for the light visibility cache (common.wgsl Frame: sun_col.w, sun_dir.w,
+    /// light_col[i].w). Frame numbers fit the cache's 23 bits for 38 hours at 60 fps.
+    pub fn vis_stamps(&mut self, u: &mut crate::gpu_util::FrameUniform) {
+        self.vis_frame += 1;
+        let on = (u.sun_col[0] + u.sun_col[1] + u.sun_col[2] > 0.0) as u32 as f32;
+        for i in 0..9 {
+            let cur = if i == 8 { [u.sun_dir[0], u.sun_dir[1], u.sun_dir[2], on] } else if (i as u32) < u.num_lights { u.light_pos_r[i] } else { [0.0; 4] };
+            if cur != self.vis_last[i] {
+                self.vis_last[i] = cur;
+                self.vis_moved[i] = self.vis_frame;
+            }
+        }
+        for i in 0..8 {
+            u.light_col[i][3] = self.vis_moved[i] as f32;
+        }
+        u.sun_dir[3] = self.vis_moved[8] as f32;
+        u.sun_col[3] = self.vis_frame as f32;
+    }
+
     /// Call after the frame's command buffers were submitted (maps the contribution-mark readback).
     pub fn after_submit(&mut self) {
         self.need_rb.after_submit();
@@ -716,6 +755,15 @@ impl Solver {
             Some((seg, _, _)) => seg[i].1 * crate::lod::unit_texels(c.info.r),
             None => c.info.n * c.info.r * c.info.r,
         };
+        if let (Some(vis), Some(c0)) = (self.vis_pipe.as_ref().and_then(|p| p.get()), self.cascades.first()) {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("light vis"),
+                timestamp_writes: timer.writes("light vis"),
+            });
+            pass.set_pipeline(&vis);
+            pass.set_bind_group(0, &self.g0, &[]);
+            dispatch_1d(&mut pass, c0.info.n);
+        }
         for (i, c) in self.cascades.iter().enumerate().rev() {
             if count(i, c) == 0 {
                 continue;
@@ -889,4 +937,21 @@ fn static_lights(device: &wgpu::Device, queue: &wgpu::Queue, prelude: &Prelude, 
     let any = bytemuck::cast_slice::<u8, u32>(&rb.slice(..).get_mapped_range().expect("static lights mapped"))[0] != 0;
     println!("static direct lights: {} ({} static ids checked)", if any { "yes (soft shadows look up static ids)" } else { "none (soft shadows skip id lookups)" }, n);
     any
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Prelude;
+
+    /// The light visibility cache is on only where the static distance never changes: not for sponza (its static
+    /// SDF reads frame.params), nor with clipmaps.
+    #[test]
+    fn vis_cache_only_for_a_fixed_static_field() {
+        let scene = |k: &str| crate::scenes::registry().into_iter().find(|s| s.key == k).unwrap().wgsl;
+        let p = |k, sdf| Prelude { scene: scene(k), sdf, static_lights: true }.vis_cache();
+        assert!(p("gi-showcase", "sdf_analytic.wgsl"));
+        assert!(p("cornell", "sdf_baked.wgsl"));
+        assert!(!p("sponza", "sdf_analytic.wgsl"));
+        assert!(!p("gi-showcase", "sdf_clip.wgsl"));
+    }
 }

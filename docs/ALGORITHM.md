@@ -90,6 +90,14 @@ clip.
 
 Sphere lights and the sun are shaded analytically with SDF soft shadows (cone sphere-tracing).
 
+A light's shadow march returns 0 when its segment from the shading point toward the light's centre passes through
+solid. Each cascade-0 probe proves, from the static distance field, which lights are blocked in that sense for every
+point within one cascade-0 spacing of it: some plane crossing all those segments is solid, with margin, at a grid of
+samples dense enough that the samples' solid balls cover it (`light_vis.wgsl`). Shading points skip the march for a
+light their nearest such probe proved blocked, so the skip returns what the march would. A light that moved since a
+probe's test doesn't use its bit; movers never prove one. Probes that visible pixels read are retested when a light
+moves. The cache is off where the static field changes (clipmaps, scenes whose static SDF is animated).
+
 - **E8, shadow approximation.** Penumbrae are estimated from the SDF's minimum distance along the ray, so their
   width and contact hardness are approximate. E1 adds to this.
 

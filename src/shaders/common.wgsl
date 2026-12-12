@@ -4,10 +4,10 @@ const PI: f32 = 3.14159265;
 const MAX_LIGHTS: u32 = 8u;
 
 struct Frame {
-  sun_dir: vec4f,                       // xyz toward the sun
-  sun_col: vec4f,                       // irradiance on a surface facing the sun (0 = no sun)
+  sun_dir: vec4f,                       // xyz toward the sun, w = frame its direction last changed (light visibility)
+  sun_col: vec4f,                       // irradiance on a surface facing the sun (0 = no sun), w = this frame's number
   light_pos_r: array<vec4f, 8>,         // sphere lights: center, radius
-  light_col: array<vec4f, 8>,           // emitted radiance
+  light_col: array<vec4f, 8>,           // emitted radiance, w = frame its center or radius last changed
   params: array<vec4f, 8>,              // scene-defined
   eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f,
   grid_min: vec4f,                      // cascade-0 grid origin, w = s0
@@ -35,6 +35,7 @@ struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }
 // the fraction of its reads that did (×255), [4N + 4u + 2] its total luminance (fixed point), [4N + 4u + 3] its
 // total when last marked changed (cascade.wgsl).
 // Only own changes wake readers, so a wake doesn't feed back on itself.
+// [4k + 3] of a level-0 probe: which lights it proved blocked (light_vis.wgsl).
 @group(0) @binding(18) var<storage, read_write> g_need: array<u32>;   // [0, lvl.num.w): need stamps; then the cell index (g_index)
 var<private> g_mark: u32 = 0u;
 // cascade pass: count reads, and reads of probes that changed this frame or the last

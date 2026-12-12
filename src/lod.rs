@@ -229,7 +229,8 @@ impl Lod {
     /// stamps to linker parents.
     pub fn apply_marks(&mut self, stamps: &[u32], bases: &[u32], n_probes: u32) {
         let (pr, sl) = stamps.split_at((4 * n_probes as usize).min(stamps.len()));
-        let newest = pr.iter().copied().max().unwrap_or(0).max(sl.chunks(4).map(|s| s[0].max(s.get(1).map_or(0, |w| w >> 8))).max().unwrap_or(0));
+        // stamps: a probe's words 0-2 (word 3 is the light visibility cache), a slice's changed and woken words
+        let newest = pr.chunks(4).map(|p| p.iter().take(3).copied().max().unwrap_or(0)).max().unwrap_or(0).max(sl.chunks(4).map(|s| s[0].max(s.get(1).map_or(0, |w| w >> 8))).max().unwrap_or(0));
         self.ref_stamp = self.ref_stamp.max(newest);
         let mut ub = 0usize;
         for (i, g) in self.grids.iter_mut().enumerate() {

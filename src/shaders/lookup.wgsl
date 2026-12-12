@@ -172,11 +172,36 @@ var<private> g_vis: array<f32, 9>;
 var<private> g_vis_rec: bool = false;
 var<private> g_vis_ok: bool = false;
 const LIGHT_CUT: f32 = .004;
+// Light visibility cache: g_need[4k + 3] of level-0 probe k = bit i set if light i (sun = 8) is blocked from every
+// point within VIS_RHO cascade-0 spacings of the probe, | the frame it was tested << 9 (light_vis.wgsl). A shadow
+// march from such a point returns 0, so direct_light skips it. A bit counts only if tested no earlier than the
+// light last moved; only static geometry proves a bit, so movers never leave one stale. VIS_CACHE is false where
+// the static distance can change (Prelude::vis_cache).
+const VIS_CACHE: bool = true;
+const VIS_RHO: f32 = 1.;
+// the cache word of the nearest level-0 probe within VIS_RHO spacings of ro (0: none)
+fn vis_word(ro: vec3f) -> u32 {
+  if (!VIS_CACHE) { return 0u; }
+  let s = lvl.c[0].x; let B = lvl.b[0];
+  let b = vec3i(floor((ro - frame.grid_min.xyz) / s - .5));
+  var best = VIS_RHO * VIS_RHO * s * s; var w = 0u;
+  for (var j = 0; j < 8; j++) {
+    let c = b + vec3i(j & 1, (j >> 1) & 1, j >> 2);
+    if (any(c < vec3i(0)) || any(c >= B.xyz)) { continue; }
+    let k = g_index(B.w + c.x + B.x * (c.y + B.y * c.z)); if (k < 0) { continue; }
+    let d = g_pn[k].xyz - ro; let d2 = dot(d, d);
+    if (d2 <= best) { best = d2; w = g_need[4 * k + 3]; }
+  }
+  return w;
+}
+// light i is proved blocked at w's probe, tested no earlier than the light last moved (frame `moved`)
+fn vis_blocked(w: u32, i: u32, moved: f32) -> bool { return (w & (1u << i)) != 0u && (w >> 9u) >= u32(moved); }
 fn direct_light(p: vec3f, n: vec3f) -> vec3f {
   if (frame.direct == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * .01;
   if (g_vis_rec) { g_vis = array<f32, 9>(); g_vis_ok = true; }
-  if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) {
+  let vw = vis_word(ro);
+  if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0. && !vis_blocked(vw, 8u, frame.sun_dir.w)) {
     let l = normalize(frame.sun_dir.xyz); let c = dot(n, l);
     if (c > 0.) { var sh = 1.; if ((VSKIP & 1u) == 0u) { sh = soft_shadow(ro, l, 30., .02); } E += frame.sun_col.xyz * c * sh; if (g_vis_rec) { g_vis[8] = sh; } }
   }
@@ -187,7 +212,7 @@ fn direct_light(p: vec3f, n: vec3f) -> vec3f {
     if (f <= 0.) { continue; }
     // negligible lights (far away; below LIGHT_CUT irradiance, faded in up to 2x) are dropped before their shadow ray
     let Ei = frame.light_col[i].xyz * f; let w = smoothstep(LIGHT_CUT, 2. * LIGHT_CUT, dot(Ei, vec3f(.2126, .7152, .0722)));
-    if (w <= 0.) { continue; }
+    if (w <= 0. || vis_blocked(vw, i, frame.light_col[i].w)) { continue; }
     var sh = 1.;
     if ((VSKIP & 2u) == 0u) { sh = soft_shadow(ro, l, max(D - R, .01), sin_a / sqrt(1. - sin_a * sin_a)); }
     E += Ei * (w * sh);
