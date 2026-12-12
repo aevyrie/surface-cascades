@@ -109,8 +109,11 @@ fn probe_normal_at(p: vec3f) -> vec3f {
   return r;
 }
 
-// Soft shadow toward a light: cone march, penumbra from the light's angular radius tan_a (outer penumbra only).
-// Surface contact (d < 1 mm) or running out of steps counts as occluded. Direct-light emitters are transparent.
+// Soft shadow toward a light: cone march with the light's angular radius tan_a. x = d / (tan_a t) places the nearest
+// occluder's edge off the ray in units of the cone's radius, and the visible fraction is smoothstep(-1, 1, min x), the
+// share of a disc that a straight edge at x leaves (within 2%): an edge on the ray hides half the light, so the
+// penumbra is centred on the geometric shadow edge. Only the lit side (x >= 0) is marched, so the result is at least
+// one half until contact. Surface contact (d < 1 mm) or running out of steps counts as occluded. Direct-light emitters are transparent.
 // View-pass profiling switches (--vskip, viewer only; the viewer rewrites this line, solver passes keep 0):
 // 1 sun shadow off, 2 light shadows off, 4 near hits without directLight, 8 near hits without irradiance,
 // 16 no gloss, 32 legacy shadow loop, 64 near hits shaded inside the ray loop, 128 fixed near-trace noise,
@@ -152,7 +155,7 @@ fn soft_shadow(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32) -> f32 {
     } else { d = max(d, .01); }
     if (legacy) { t += clamp(d, .002, .5); }
     else { t += max(clamp(d, .002, .5), (SH_LIP * d - tan_a * t) / (1. + tan_a)); }
-    if (t >= tmax) { return res * res * (3. - 2. * res); }
+    if (t >= tmax) { return smoothstep(-1., 1., res); }
   }
   return 0.;
 }
