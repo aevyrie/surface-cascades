@@ -182,8 +182,8 @@ fn parse_args() -> Args {
                         "refl" => a.opts.no_refl = true,
                         _ => a.vskip |= match k {
                             "sun" => 1, "lights" => 2, "neardl" => 4, "nearirr" => 8, "gloss" => 16,
-                            "legacy" => 32, "nearinloop" => 64, "fixednoise" => 128, "count" => 256, "neartr" => 512, "nearhit" => 1024, "nearmiss" => 2048, "neardlall" => 4096, "traceeager" => 8192,
-                            _ => panic!("--vskip: unknown '{k}' (sun,lights,neardl,nearirr,gloss,refl,legacy,nearinloop,fixednoise,count,neartr,nearhit,nearmiss,neardlall,traceeager)"),
+                            "legacy" => 32, "nearinloop" => 64, "fixednoise" => 128, "count" => 256, "neartr" => 512, "nearhit" => 1024, "nearmiss" => 2048, "neardlall" => 4096, "traceeager" => 8192, "indirect" => 16384,
+                            _ => panic!("--vskip: unknown '{k}' (sun,lights,neardl,nearirr,gloss,refl,legacy,nearinloop,fixednoise,count,neartr,nearhit,nearmiss,neardlall,traceeager,indirect)"),
                         },
                     }
                 }

@@ -115,7 +115,7 @@ fn probe_normal_at(p: vec3f) -> vec3f {
 // 1 sun shadow off, 2 light shadows off, 4 near hits without directLight, 8 near hits without irradiance,
 // 16 no gloss, 32 legacy shadow loop, 64 near hits shaded inside the ray loop, 128 fixed near-trace noise,
 // 512 no near-trace rays (all miss), 1024 no near-hit shading, 2048 no near-miss radiance, 4096 direct light at
-// every near hit (default: one stochastic hit), 8192 eager scene_dynamic in trace(),
+// every near hit (default: one stochastic hit), 8192 eager scene_dynamic in trace(), 16384 direct light only (view.wgsl),
 // 256 cost counter (view output = shadow steps, dynamic evals, id lookups + 1e4 x marches per pixel).
 const VSKIP: u32 = 0u;
 var<private> g_sh_stat: vec4f = vec4f(0.);

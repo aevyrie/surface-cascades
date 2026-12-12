@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Quality gate over the scene set: error of the RC image against a converged path-traced reference, and GPU cost.
 
-  tools/qgate.py [--quick] [--spp N] [--ref-depth D] [--scenes a,b] [--json out.json] [-- <RC args, e.g. --near 0>]
+  tools/qgate.py [--quick | --direct] [--spp N] [--ref-depth D] [--scenes a,b] [--json out.json] [-- <RC args, e.g. --near 0>]
+--direct measures the direct-light views (DIRECT: the direct term alone against first-vertex references) instead.
 
 --ref-depth D caps the reference's path depth (1: direct light only, 2: one indirect bounce, ...; the sky counts as a
 bounce, as RC gathers it through probes) to compare against
@@ -44,6 +45,9 @@ VIEWS = {
     # cornell's orbiting sphere (a mover) next to the green wall, filling the view
     "sphere": ["--scene", "cornell", "--freeze-time", "0", "--target", "0.6,1.45,0", "--dist", "0.55", "--pitch", "-0.3"],
 }
+# --direct: the direct term alone (RC --vskip indirect: emission + direct light, no probes, near field or reflection
+# rays) against references of first-vertex light only (--ref-depth 1), for the shadow estimator
+DIRECT = {f"{v}-direct": VIEWS[v] + ["--vskip", "indirect"] for v in ["cornell", "test-room", "cove", "leak-closed"]}
 # the --quick subset: one view per kind of error (a box room with energy gain, open sky and leaks, a curved surface)
 QUICK = ["cornell", "cove", "leak-closed", "sphere"]
 # views framing one smooth curved surface: blocky.py runs on them
@@ -80,7 +84,7 @@ def run(args, env=None):
 
 
 def view_args(v):
-    a = VIEWS[v]
+    a = VIEWS[v] if v in VIEWS else DIRECT[v]
     return a + ([] if "--freeze-time" in a else ["--freeze-time", "1000"])
 
 
@@ -138,7 +142,7 @@ def main():
     opt = lambda k, d: argv[argv.index(k) + 1] if k in argv else d
     spp = int(opt("--spp", "1024"))
     ref_args = ["--ref-depth", opt("--ref-depth", "")] if "--ref-depth" in argv else []
-    views = opt("--scenes", ",".join(QUICK if "--quick" in argv else VIEWS)).split(",")
+    views = opt("--scenes", ",".join(DIRECT if "--direct" in argv else QUICK if "--quick" in argv else VIEWS)).split(",")
     # browsers' WGSL compiler is stricter than naga about operator precedence (src/shaders.rs precedence_lint)
     r = subprocess.run(["cargo", "test", "--release", "--quiet", "--bin", "surface-rc", "--", "shaders::tests"], cwd=ROOT, capture_output=True, text=True)
     if r.returncode != 0:
@@ -148,7 +152,8 @@ def main():
     res = {}
     print(f"{'view':12s} {'relL1':>7s} {'gradL1':>7s} {'ratio':>6s} {'gpu ms':>7s}   {'d relL1':>8s} {'d gradL1':>8s}   {' '.join(rc_args)}")
     for v in views:
-        r = measure(v, rc_args, 200 if "--quick" in argv else 400, spp, "--quick" not in argv, ref_args)
+        r = measure(v, rc_args, 200 if "--quick" in argv else 400, spp, "--quick" not in argv,
+                    ["--ref-depth", "1"] if v in DIRECT else ref_args)
         res[v] = r
         b = base.get(v)
         delta = f"   {r['relL1'] - b['relL1']:+8.4f} {r['gradL1'] - b['gradL1']:+8.4f}" if b else ""
