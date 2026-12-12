@@ -66,7 +66,7 @@ def main():
             continue
         tot[0] += sr; tot[1] += sc
         print(f"{l:5d} {counts[l]:8d} {sc / sr if sr else float('nan'):7.3f} {se / sr if sr else float('nan'):7.3f} {z / max(n, 1):8.1%}")
-    print(f"{'all':>5s} {'':8s} {tot[1] / tot[0]:7.3f}   (radiance, levels 0-{nl - 1})")
+    print(f"{'all':>5s} {'':8s} {tot[1] / tot[0] if tot[0] else float('nan'):7.3f}   (radiance, levels 0-{nl - 1})")
 
 
 main()

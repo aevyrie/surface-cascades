@@ -234,8 +234,8 @@ pub struct Solver {
     vis_pipe: Option<Pipe<wgpu::ComputePipeline>>,
     /// frame number, and per light (sun = 8) its last centre/radius (direction) and the frame that changed
     vis_frame: u32,
-    vis_last: [[f32; 4]; 9],
-    vis_moved: [u32; 9],
+    vis_last: [[f32; 12]; 13],
+    vis_moved: [u32; 13],
     irr_bg: wgpu::BindGroup,
     pub movers: crate::movers::MoverGpu,
     /// per-mesh fields, mesh movers and clipmaps (group 0, bindings 15-17; binding 5 = clipmap in clipmap mode)
@@ -353,11 +353,12 @@ impl Solver {
         if let Some(m) = init.movers.as_ref() {
             index_all.extend_from_slice(&m.cells);
         }
-        // need stamps (4 per probe, then 4 per probe slice; read back by lod.rs) and the cell index in one buffer
+        // need stamps (4 per probe, then 4 per probe slice; read back by lod.rs), the light visibility cache's test
+        // frame per level-0 probe (common.wgsl vis_at) and the cell index in one buffer
         // (common.wgsl g_need): one storage binding fewer, so the cascade pass stays within WebGPU's 10 storage
         // buffers per stage
         let n_units = ubase;
-        let need_len = 4 * base + 4 * n_units as i32 + 4;
+        let need_len = 4 * base + 4 * n_units as i32 + init.info.first().map_or(0, |c| c.n as i32) + 4;
         lu.num = [nl as i32, base, mover_cells_at, need_len];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
         lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];
@@ -563,8 +564,8 @@ impl Solver {
             irr_pipe,
             vis_pipe,
             vis_frame: 0,
-            vis_last: [[0.0; 4]; 9],
-            vis_moved: [0; 9],
+            vis_last: [[0.0; 12]; 13],
+            vis_moved: [0; 13],
             irr_bg,
             movers,
             fields,
@@ -712,15 +713,24 @@ impl Solver {
         self.age_frame += 1;
     }
 
-    /// Frame number and light-move stamps for the light visibility cache (common.wgsl Frame: sun_col.w, sun_dir.w,
-    /// light_col[i].w). Frame numbers fit the cache's 23 bits for 38 hours at 60 fps.
+    /// Frame number and light-move stamps for the light visibility cache (common.wgsl Frame: sun_col.w = this frame,
+    /// the frame each light last moved in light_col[i].w, sun_dir.w and rects[4i + 3].w).
     pub fn vis_stamps(&mut self, u: &mut crate::gpu_util::FrameUniform) {
         self.vis_frame += 1;
+        let mut cur = [[0.0f32; 12]; 13];
+        for i in 0..(u.num_lights as usize).min(8) {
+            cur[i][..4].copy_from_slice(&u.light_pos_r[i]);
+        }
         let on = (u.sun_col[0] + u.sun_col[1] + u.sun_col[2] > 0.0) as u32 as f32;
-        for i in 0..9 {
-            let cur = if i == 8 { [u.sun_dir[0], u.sun_dir[1], u.sun_dir[2], on] } else if (i as u32) < u.num_lights { u.light_pos_r[i] } else { [0.0; 4] };
-            if cur != self.vis_last[i] {
-                self.vis_last[i] = cur;
+        cur[8][..4].copy_from_slice(&[u.sun_dir[0], u.sun_dir[1], u.sun_dir[2], on]);
+        for i in 0..(u.num_rects[0] as usize).min(4) {
+            for j in 0..3 {
+                cur[9 + i][4 * j..4 * j + 3].copy_from_slice(&u.rects[4 * i + j][..3]);
+            }
+        }
+        for i in 0..13 {
+            if cur[i] != self.vis_last[i] {
+                self.vis_last[i] = cur[i];
                 self.vis_moved[i] = self.vis_frame;
             }
         }
@@ -728,6 +738,9 @@ impl Solver {
             u.light_col[i][3] = self.vis_moved[i] as f32;
         }
         u.sun_dir[3] = self.vis_moved[8] as f32;
+        for i in 0..4 {
+            u.rects[4 * i + 3][3] = self.vis_moved[9 + i] as f32;
+        }
         u.sun_col[3] = self.vis_frame as f32;
     }
 

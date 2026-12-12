@@ -1,5 +1,5 @@
 //! Showroom for glossy + metallic materials. Closed room with checker floor,
-//! skylight strips and a front-wall panel (area emitters), a 7-sphere roughness strip, six metal sculptures.
+//! skylight strips and a front-wall panel (rectangle lights), a 7-sphere roughness strip, six metal sculptures.
 //! light_on: magenta + lime sphere lights sweep the aisles; an orange emissive cube (cascade emitter) orbits.
 
 use super::common::{sd_box, sd_sphere, sd_torus};
@@ -56,10 +56,13 @@ const WGSL: &str = r#"
 // ids: 0 room shell, 1 pedestals, 2 plinth, 10..16 reference spheres,
 //      20 gold sphere r.1, 21 copper torus r.3, 22 steel box r.6,
 //      23 steel ring r.15, 24 gold bar r.45, 25 copper sphere r.9,
-//      30 orange emissive cube (cascade emitter), 31 magenta / 32 lime sphere lights (direct)
+//      30 orange emissive cube (cascade emitter), 31 magenta / 32 lime sphere lights (direct),
+//      33 ceiling skylight strips, 34 front-wall panel (rectangle lights, regions of the shell)
 // frame.params[0].xyz = magenta light, [1].xyz = lime light, [2].xyz = cube; frame.light_on = movers enabled
 fn scene_static(p: vec3f) -> vec2f {
   var r = vec2f(-sd_box(p - vec3f(0., 2., 0.), vec3f(5., 2., 3.)), 0.);
+  if (p.y > 3.9 && abs(p.z) < 1. && abs(p.x) > 1.5 && abs(p.x) < 4.) { r.y = 33.; }
+  else if (p.z > 2.9 && abs(p.x) < 2.5 && p.y > .8 && p.y < 3.2) { r.y = 34.; }
   r = op_u(r, vec2f(sd_box(p - vec3f(0., .15, -1.50), vec3f(2.9, .15, .4)), 2.));
   let i = clamp(floor((p.x - (-2.40)) / 0.80 + .5), 0., 6.0);
   r = op_u(r, vec2f(sd_sphere(p - vec3f(-2.40 + 0.80 * i, 0.58, -1.50), 0.28), 10. + i));
@@ -84,6 +87,8 @@ fn scene_dynamic(p: vec3f) -> vec2f {
 }
 const GL_REF_ROUGH = array<f32, 7>(0.05, 0.10, 0.20, 0.30, 0.45, 0.65, 0.90);
 const GL_GOLD = vec3f(1., .78, .34);
+const GL_SKY = vec3f(1., .93, .8) * 4.;
+const GL_PANEL = 2.5;
 const GL_COPPER = vec3f(.95, .64, .54);
 const GL_STEEL = vec3f(.56, .57, .58);
 const GL_SILVER = vec3f(.95, .93, .88);
@@ -95,13 +100,11 @@ fn material(p: vec3f, id: f32) -> Material {
       m.alb = mix(vec3f(.32, .31, .30), vec3f(.55, .54, .52), c); m.rough = .3;
     } else if (p.y > 3.97) {             // ceiling + two skylight strips
       m.alb = vec3f(.8);
-      if (abs(p.z) < 1. && abs(p.x) > 1.5 && abs(p.x) < 4.) { m.em = vec3f(1., .93, .8) * 4.; }
     } else if (p.x < -4.97) { m.alb = vec3f(.10, .42, .42); }   // teal
     else if (p.x > 4.97) { m.alb = vec3f(.70, .45, .12); }      // ochre
     else if (p.z < -2.97) { m.alb = vec3f(.50, .08, .08); }     // deep red
     else {                                                      // front wall, big white panel
       m.alb = vec3f(.75, .74, .72);
-      if (abs(p.x) < 2.5 && p.y > .8 && p.y < 3.2) { m.em = vec3f(2.5); }
     }
   }
   else if (id < 1.5) { m.alb = vec3f(.82); }
@@ -115,10 +118,12 @@ fn material(p: vec3f, id: f32) -> Material {
   else if (id < 25.5) { m.alb = GL_COPPER; m.metal = 1.; m.rough = .9; }
   else if (id < 30.5) { m.alb = vec3f(0.); m.em = vec3f(1., .45, .1) * 6.; }
   else if (id < 31.5) { m.alb = vec3f(0.); m.em = vec3f(10., 1.5, 7.); }
-  else                { m.alb = vec3f(0.); m.em = vec3f(3., 10., 1.5); }
+  else if (id < 32.5) { m.alb = vec3f(0.); m.em = vec3f(3., 10., 1.5); }
+  else if (id < 33.5) { m.alb = vec3f(.8); m.em = GL_SKY; }
+  else                { m.alb = vec3f(.75, .74, .72); m.em = vec3f(GL_PANEL); }
   return m;
 }
-fn is_direct_light(id: f32) -> bool { return id > 30.5 && id < 32.5; }
+fn is_direct_light(id: f32) -> bool { return id > 30.5 && id < 34.5; }
 fn sky(d: vec3f) -> vec3f { return vec3f(0.); }
 "#;
 
@@ -128,6 +133,11 @@ fn bind(t: &SceneTime) -> SceneUniforms {
     u.params[0] = d.magenta.extend(0.0);
     u.params[1] = d.lime.extend(0.0);
     u.params[2] = d.cube.extend(0.0);
+    // ceiling skylight strips (GL_SKY) and the front-wall panel (GL_PANEL)
+    let sky = vec3(1.0, 0.93, 0.8) * 4.0;
+    u.lights.rects.push(RectLight { corner: vec3(1.5, 4.0, -1.0), e1: vec3(2.5, 0.0, 0.0), e2: vec3(0.0, 0.0, 2.0), col: sky });
+    u.lights.rects.push(RectLight { corner: vec3(-4.0, 4.0, -1.0), e1: vec3(2.5, 0.0, 0.0), e2: vec3(0.0, 0.0, 2.0), col: sky });
+    u.lights.rects.push(RectLight { corner: vec3(-2.5, 0.8, 3.0), e1: vec3(0.0, 2.4, 0.0), e2: vec3(5.0, 0.0, 0.0), col: Vec3::splat(2.5) });
     if t.light_on {
         u.lights.spheres.push(SphereLight { pos: d.magenta, r: 0.12, col: vec3(10.0, 1.5, 7.0) });
         u.lights.spheres.push(SphereLight { pos: d.lime, r: 0.12, col: vec3(3.0, 10.0, 1.5) });

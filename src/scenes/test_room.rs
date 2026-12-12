@@ -22,10 +22,12 @@ fn sdf(p: Vec3) -> f32 {
 }
 
 const WGSL: &str = r#"
-// ids: 0 room, 1 white objects, 2 thin wall, 3 blue emitter, 4 moving light, 5 rough gold sphere
+const TR_CEIL: vec3f = vec3f(1., .95, .85) * 5.;
+// ids: 0 room, 1 white objects, 2 thin wall, 3 blue emitter, 4 moving light, 5 rough gold sphere,
+//      6 ceiling light (a rectangle light, region of the room shell)
 // frame.params[0].xyz = moving light position
 fn scene_static(p: vec3f) -> vec2f {
-  var r = vec2f(-sd_box(p - vec3f(0., 1.5, 0.), vec3f(2., 1.5, 2.)), 0.);
+  var r = vec2f(-sd_box(p - vec3f(0., 1.5, 0.), vec3f(2., 1.5, 2.)), select(0., 6., p.y > 2.9 && abs(p.x) < .5 && abs(p.z) < .5));
   r = op_u(r, vec2f(sd_box(p - vec3f(-.8, .9, -.6), vec3f(.4, .9, .4)), 1.));
   r = op_u(r, vec2f(sd_box(p - vec3f(.8, .4, .5), vec3f(.45, .4, .45)), 1.));
   r = op_u(r, vec2f(sd_sphere(p - vec3f(.8, 1.15, .5), .35), 5.));
@@ -42,13 +44,13 @@ fn material(p: vec3f, id: f32) -> Material {
   if (id < .5) {
     if (p.x < -1.97) { m.alb = vec3f(.75, .15, .12); }
     else if (p.x > 1.97) { m.alb = vec3f(.15, .6, .15); }
-    if (p.y > 2.97 && abs(p.x) < .5 && abs(p.z) < .5) { m.em = vec3f(1., .95, .85) * 5.; }
   } else if (id > 2.5 && id < 3.5) { m.alb = vec3f(0.); m.em = vec3f(.2, .5, 1.) * 8.; }
   else if (id > 3.5 && id < 4.5) { m.alb = vec3f(0.); m.em = vec3f(1., .55, .2) * 12.; }
+  else if (id > 5.5) { m.em = TR_CEIL; }
   else if (id > 4.5) { m.alb = vec3f(1., .78, .34); m.rough = .35; m.metal = 1.; }
   return m;
 }
-fn is_direct_light(id: f32) -> bool { return id > 3.5 && id < 4.5; }
+fn is_direct_light(id: f32) -> bool { return (id > 3.5 && id < 4.5) || id > 5.5; }
 fn sky(d: vec3f) -> vec3f { return vec3f(0.); }
 "#;
 
@@ -56,6 +58,8 @@ fn bind(t: &SceneTime) -> SceneUniforms {
     let lp = light_pos(t.time_ms);
     let mut u = SceneUniforms::default();
     u.params[0] = lp.extend(0.0);
+    // the ceiling light (TR_CEIL)
+    u.lights.rects.push(RectLight { corner: vec3(-0.5, 3.0, -0.5), e1: vec3(1.0, 0.0, 0.0), e2: vec3(0.0, 0.0, 1.0), col: vec3(1.0, 0.95, 0.85) * 5.0 });
     if t.light_on {
         u.lights.spheres.push(SphereLight { pos: lp, r: 0.15, col: vec3(12.0, 6.6, 2.4) });
     }

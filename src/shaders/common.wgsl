@@ -2,6 +2,7 @@
 // Assembled as: common + scene_lib + scene.wgsl + sdf + lookup + <pass>. WGSL allows any declaration order.
 const PI: f32 = 3.14159265;
 const MAX_LIGHTS: u32 = 8u;
+const MAX_RECTS: u32 = 4u;
 
 struct Frame {
   sun_dir: vec4f,                       // xyz toward the sun, w = frame its direction last changed (light visibility)
@@ -22,6 +23,9 @@ struct Frame {
   sdf_ext: vec4f,                       // baked SDF volume extent (xyz)
   lod: vec4f,                           // camera-relative LOD: camera xyz, level-0 range R
   lod2: vec4f,                          // x = LOD on, y = blend band, z = bounce at hits reads cascade 0 (lodHit c0)
+  rects: array<vec4f, 16>,              // rectangle lights: per light corner, e1, e2 (emitting toward e1 × e2), radiance
+                                        // (its w = frame the rectangle last moved)
+  num_rects: vec4u,                     // x = rectangle lights
 }
 
 struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }
@@ -35,7 +39,9 @@ struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }
 // the fraction of its reads that did (×255), [4N + 4u + 2] its total luminance (fixed point), [4N + 4u + 3] its
 // total when last marked changed (cascade.wgsl).
 // Only own changes wake readers, so a wake doesn't feed back on itself.
-// [4k + 3] of a level-0 probe: which lights it proved blocked (light_vis.wgsl).
+// [4k + 3] of a level-0 probe: which lights it proved blocked; then, after the slices, the frame each level-0 probe
+// was tested (vis_at; light_vis.wgsl).
+fn vis_at(k: i32) -> i32 { return lvl.num.w - 4 - lvl.a[0].w + k - lvl.a[0].z; }
 @group(0) @binding(18) var<storage, read_write> g_need: array<u32>;   // [0, lvl.num.w): need stamps; then the cell index (g_index)
 var<private> g_mark: u32 = 0u;
 // cascade pass: count reads, and reads of probes that changed this frame or the last

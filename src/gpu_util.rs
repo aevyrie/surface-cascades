@@ -5,7 +5,7 @@ use wgpu::util::DeviceExt;
 
 pub use crate::shaders::{src, Pipe};
 
-/// Per-frame uniform, mirrors `struct Frame` in shaders/common.wgsl (624 bytes).
+/// Per-frame uniform, mirrors `struct Frame` in shaders/common.wgsl (896 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct FrameUniform {
@@ -40,6 +40,9 @@ pub struct FrameUniform {
     /// camera-relative LOD: (camera xyz, R), (on, band, lodHit c0, -)
     pub lod: [f32; 4],
     pub lod2: [f32; 4],
+    /// rectangle lights: per light (corner, e1, e2, radiance)
+    pub rects: [[f32; 4]; 16],
+    pub num_rects: [u32; 4],
 }
 
 pub fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {

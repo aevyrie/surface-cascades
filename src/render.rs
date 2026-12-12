@@ -181,10 +181,18 @@ fn prepare_gi(
         sdf_ext: gi.solver.sdf_params.1,
         lod: gi.solver.lod_u[0],
         lod2: gi.solver.lod_u[1],
+        rects: [[0.0; 4]; 16],
+        num_rects: [l.rects.len().min(4) as u32, 0, 0, 0],
     };
     for (i, s) in l.spheres.iter().take(8).enumerate() {
         u.light_pos_r[i] = s.pos.extend(s.r).to_array();
         u.light_col[i] = s.col.extend(0.0).to_array();
+    }
+    for (i, r) in l.rects.iter().take(4).enumerate() {
+        u.rects[4 * i] = r.corner.extend(0.0).to_array();
+        u.rects[4 * i + 1] = r.e1.extend(0.0).to_array();
+        u.rects[4 * i + 2] = r.e2.extend(0.0).to_array();
+        u.rects[4 * i + 3] = r.col.extend(0.0).to_array();
     }
     gi.solver.vis_stamps(&mut u);
     queue.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&u));

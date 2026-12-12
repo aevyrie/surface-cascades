@@ -1,4 +1,4 @@
-//! Cornell box, ceiling area light (emissive geometry), short/tall rotated
+//! Cornell box, ceiling area light (a rectangle light), short/tall rotated
 //! blocks, rough gold sphere, and a blue sphere orbiting under the light (light_on).
 
 use super::common::{sd_box, sd_sphere};
@@ -28,6 +28,7 @@ fn sdf(p: Vec3) -> f32 {
 }
 
 const WGSL: &str = r#"
+const CB_LIGHT: vec3f = vec3f(1., .85, .6) * 16.;
 // ids: 0 walls, 1 blocks, 2 rough gold, 3 ceiling light, 4 blue orbiting sphere
 // frame.params[0].xyz = orbiting sphere position; frame.light_on = orbiting sphere enabled
 fn scene_static(p: vec3f) -> vec2f {
@@ -50,17 +51,19 @@ fn material(p: vec3f, id: f32) -> Material {
     if (p.x < -.99) { m.alb = vec3f(.63, .065, .05); }
     else if (p.x > .99) { m.alb = vec3f(.14, .45, .091); }
   } else if (id < 2.5 && id > 1.5) { m.alb = vec3f(1., .78, .34); m.rough = .3; m.metal = 1.; }
-  else if (id < 3.5 && id > 2.5) { m.alb = vec3f(.78); m.em = vec3f(1., .85, .6) * 16.; }
+  else if (id < 3.5 && id > 2.5) { m.alb = vec3f(.78); if (p.y < 1.995) { m.em = CB_LIGHT; } }   // emits from its underside
   else if (id > 3.5) { m.alb = vec3f(.05, .2, .85); }
   return m;
 }
-fn is_direct_light(id: f32) -> bool { return false; }
+fn is_direct_light(id: f32) -> bool { return id > 2.5 && id < 3.5; }
 fn sky(d: vec3f) -> vec3f { return vec3f(0.); }
 "#;
 
 fn bind(t: &SceneTime) -> SceneUniforms {
     let mut u = SceneUniforms::default();
     u.params[0] = orb_pos(t.time_ms).extend(0.0);
+    // the ceiling light's underside (CB_LIGHT)
+    u.lights.rects.push(RectLight { corner: vec3(-0.25, 1.99, -0.2), e1: vec3(0.5, 0.0, 0.0), e2: vec3(0.0, 0.0, 0.4), col: vec3(1.0, 0.85, 0.6) * 16.0 });
     u
 }
 

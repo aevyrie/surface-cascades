@@ -165,37 +165,57 @@ fn sphere_illum(cos_t: f32, sin_a: f32) -> f32 {
   let st = sin_t * sqrt(1. - y * y);
   return max((cos_t * acos(y) - x * st) * s2 + atan(st / x), 0.);
 }
-// Irradiance from the sun + sphere lights, with SDF soft shadows (frame.direct = 0 turns it off for debugging).
+// Irradiance factor at p (normal n) of a one-sided rectangle (corner c, edges e1, e2, emitting toward e1 × e2) of
+// radiance 1: Lambert's closed form for a polygon, π × its form factor, after clipping it to p's upper hemisphere.
+fn rect_illum(p: vec3f, n: vec3f, c: vec3f, e1: vec3f, e2: vec3f) -> f32 {
+  if (dot(p - c, cross(e1, e2)) <= 0.) { return 0.; }
+  var q = array<vec3f, 4>(c - p, c + e1 - p, c + e1 + e2 - p, c + e2 - p);
+  var v: array<vec3f, 8>; var m = 0;
+  for (var i = 0; i < 4; i++) {
+    let a = q[i]; let b = q[(i + 1) % 4]; let da = dot(n, a); let db = dot(n, b);
+    if (da >= 0.) { v[m] = a; m++; }
+    if ((da >= 0.) != (db >= 0.)) { v[m] = a + (b - a) * (da / (da - db)); m++; }
+  }
+  var s = 0.;
+  for (var i = 0; i < m; i++) {
+    let a = normalize(v[i]); let b = normalize(v[(i + 1) % m]);
+    let g = cross(a, b); let lg = length(g);
+    if (lg > 1e-7) { s += atan2(lg, dot(a, b)) * dot(n, g) / lg; }
+  }
+  return .5 * abs(s);
+}
+// Irradiance from the sun, sphere lights and rectangle lights, with SDF soft shadows (frame.direct = 0 turns it off for debugging).
 // The view pass records the pixel's own shadow factors (lights 0..7, sun at 8) so direct_spec reuses them instead of
 // tracing a second, hard shadow ray per light (g_vis_rec around the pixel's call; g_vis_ok once recorded).
 var<private> g_vis: array<f32, 9>;
 var<private> g_vis_rec: bool = false;
 var<private> g_vis_ok: bool = false;
 const LIGHT_CUT: f32 = .004;
-// Light visibility cache: g_need[4k + 3] of level-0 probe k = bit i set if light i (sun = 8) is blocked from every
-// point within VIS_RHO cascade-0 spacings of the probe, | the frame it was tested << 9 (light_vis.wgsl). A shadow
-// march from such a point returns 0, so direct_light skips it. A bit counts only if tested no earlier than the
-// light last moved; only static geometry proves a bit, so movers never leave one stale. VIS_CACHE is false where
-// the static distance can change (Prelude::vis_cache).
+// Light visibility cache (light_vis.wgsl): for level-0 probe k, g_need[4k + 3] has bit i set if light i (sphere
+// lights 0-7, sun 8, rectangles 9-12) is blocked from every point within VIS_RHO cascade-0 spacings of the probe, and
+// g_need[vis_at(k)] holds the frame it was tested. A shadow march from such a point returns 0, so direct_light skips
+// it. A bit counts only if tested no earlier than the light last moved; only static geometry proves a bit, so movers
+// never leave one stale. VIS_CACHE is false where the static distance can change (Prelude::vis_cache).
 const VIS_CACHE: bool = true;
 const VIS_RHO: f32 = 1.;
-// the cache word of the nearest level-0 probe within VIS_RHO spacings of ro (0: none)
-fn vis_word(ro: vec3f) -> u32 {
-  if (!VIS_CACHE) { return 0u; }
+// (blocked bits, frame tested) of the nearest level-0 probe within VIS_RHO spacings of ro ((0, 0): none)
+fn vis_word(ro: vec3f) -> vec2u {
+  if (!VIS_CACHE) { return vec2u(0u); }
   let s = lvl.c[0].x; let B = lvl.b[0];
   let b = vec3i(floor((ro - frame.grid_min.xyz) / s - .5));
-  var best = VIS_RHO * VIS_RHO * s * s; var w = 0u;
+  var best = VIS_RHO * VIS_RHO * s * s; var kb = -1;
   for (var j = 0; j < 8; j++) {
     let c = b + vec3i(j & 1, (j >> 1) & 1, j >> 2);
     if (any(c < vec3i(0)) || any(c >= B.xyz)) { continue; }
     let k = g_index(B.w + c.x + B.x * (c.y + B.y * c.z)); if (k < 0) { continue; }
     let d = g_pn[k].xyz - ro; let d2 = dot(d, d);
-    if (d2 <= best) { best = d2; w = g_need[4 * k + 3]; }
+    if (d2 <= best) { best = d2; kb = k; }
   }
-  return w;
+  if (kb < 0) { return vec2u(0u); }
+  return vec2u(g_need[4 * kb + 3], g_need[vis_at(kb)]);
 }
 // light i is proved blocked at w's probe, tested no earlier than the light last moved (frame `moved`)
-fn vis_blocked(w: u32, i: u32, moved: f32) -> bool { return (w & (1u << i)) != 0u && (w >> 9u) >= u32(moved); }
+fn vis_blocked(w: vec2u, i: u32, moved: f32) -> bool { return (w.x & (1u << i)) != 0u && w.y >= u32(moved); }
 fn direct_light(p: vec3f, n: vec3f) -> vec3f {
   if (frame.direct == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * .01;
@@ -217,6 +237,21 @@ fn direct_light(p: vec3f, n: vec3f) -> vec3f {
     if ((VSKIP & 2u) == 0u) { sh = soft_shadow(ro, l, max(D - R, .01), sin_a / sqrt(1. - sin_a * sin_a)); }
     E += Ei * (w * sh);
     if (g_vis_rec) { g_vis[i] = sh; }
+  }
+  // rectangles: shadowed toward the centre, with the penumbra of a disc of the same area (radius re). The cone stops
+  // where its rim is still re above the rectangle's plane: the surface the rectangle lies in would otherwise touch
+  // the rim and read as an occluder.
+  for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
+    let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
+    let f = rect_illum(p, n, c, e1, e2);
+    if (f <= 0.) { continue; }
+    let lv = c + .5 * (e1 + e2) - p; let D = length(lv); let l = lv / D;
+    let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
+    let clear = min(re / max(abs(dot(l, a)) / la, .1), .5 * D);
+    if (vis_blocked(vw, 9u + i, frame.rects[4u * i + 3u].w)) { continue; }
+    var sh = 1.;
+    if ((VSKIP & 2u) == 0u) { sh = soft_shadow(ro, l, D - clear, re / D); }
+    E += frame.rects[4u * i + 3u].xyz * (f * sh);
   }
   return E;
 }

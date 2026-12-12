@@ -3,7 +3,8 @@
 //! A scene provides:
 //! - a CPU distance function to its STATIC geometry (`sdf`), used by the snapper and linker,
 //! - WGSL defining `scene_static`, `scene_dynamic`, `material`, `is_direct_light`, `sky`
-//!   (see `shaders/common.wgsl` for the `Material` struct and `frame` uniform they may read),
+//!   (see `shaders/common.wgsl` for the `Material` struct and `frame` uniform they may read); `is_direct_light` holds
+//!   the ids of the sphere and rectangle lights' surfaces, whose emission reaches surfaces only by next-event estimation,
 //! - `bind`, which fills the per-frame scene uniforms (`frame.params[..]`, lights) from the frame state.
 
 pub mod scaled;
@@ -80,6 +81,18 @@ pub struct Lights {
     /// irradiance on a surface facing the sun (0 = no sun)
     pub sun_col: Vec3,
     pub spheres: Vec<SphereLight>,
+    /// at most MAX_RECTS (4) one-sided rectangular emitters, lit by next-event estimation like the spheres
+    pub rects: Vec<RectLight>,
+}
+
+/// A one-sided rectangular emitter: corner, two edges, emitting toward e1 × e2. Its surface's material id must be
+/// one of the scene's `is_direct_light` ids, with the same emitted radiance.
+#[derive(Clone, Copy, Debug)]
+pub struct RectLight {
+    pub corner: Vec3,
+    pub e1: Vec3,
+    pub e2: Vec3,
+    pub col: Vec3,
 }
 
 /// Inputs the scene can animate from (subset of the frame state).
