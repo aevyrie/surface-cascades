@@ -16,14 +16,17 @@ fn upper_texel(pk: i32, puv: vec2u) -> vec3f {
   let U = lvl.a[casc.ulv]; let ur = u32(U.x);
   return rad_unpack(c_rad[u32(U.y) + u32(pk) * ur * ur + puv.y * ur + puv.x]).rgb;
 }
-// The child texel's radiance: the 2x2 parent texels it covers (puv .. puv + 1), weighted by their solid angles.
-fn upper_quad(pk: i32, puv: vec2u) -> vec3f {
-  let ur = f32(lvl.a[casc.ulv].x); var s = vec3f(0.); var w = 0.;
+// The child texel's radiance: the 2x2 parent texels it covers (puv .. puv + 1), weighted by their solid angles, and
+// at level 0 also by the cosine about the probe normal qn (see the cascade's main: qn = 0 elsewhere).
+fn upper_quad(pk: i32, puv: vec2u, qn: vec3f) -> vec3f {
+  let ur = f32(lvl.a[casc.ulv].x); var s = vec3f(0.); var w = 0.; var sc = vec3f(0.); var wc = 0.;
   for (var i = 0u; i < 4u; i++) {
     let t = puv + vec2u(i & 1u, i >> 1u);
-    let om = oct_texel((vec2f(t) + .5) / ur * 2. - 1.).w;
-    s += om * upper_texel(pk, t); w += om;
+    let tx = oct_texel((vec2f(t) + .5) / ur * 2. - 1.); let Lt = upper_texel(pk, t);
+    s += tx.w * Lt; w += tx.w;
+    let cw = tx.w * max(dot(qn, tx.xyz), 0.); sc += cw * Lt; wc += cw;
   }
+  if (wc > 0.) { return sc / wc; }
   return s / w;
 }
 
@@ -102,6 +105,9 @@ fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
   let ubase = lvl.a[casc.ulv].z;
   var L = vec3f(0.); var a = 0.; var q: vec3f;
   let puv = uv * 2u;
+  // level 0 texels are what the probe's irradiance integrates: their merged part is the parent texels' mean weighted
+  // by the cosine about the probe normal, so the 4 x 4 map's cosine integral resolves the parents' 8 x 8 directions
+  var qn = vec3f(0.); if (casc.lv == 0) { qn = g_pn[lvl.num.y + A.z + i32(k)].xyz; }
   let t = trace_i(P, d, start, end, &q);
   if (t >= 0.) { L = shade_hit(q); a = 1.; }
   else if (casc.has_upper != 0u) {
@@ -120,7 +126,7 @@ fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
         if (ts >= 0.) { if (bw == 0.) { bq = e + v * ts; } bw += w; continue; }
       }
       watch_read(ubase + pk);
-      L += w * upper_quad(pk, puv);
+      L += w * upper_quad(pk, puv, qn);
     }
     if (bw > 0.) { L += bw * shade_hit(bq); a += bw; }
   } else { L = sky(d); }

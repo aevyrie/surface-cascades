@@ -19,16 +19,19 @@ fn parent_rad(lv: i32, g: i32, ds: array<vec3f, 4>) -> vec3f {
   return s * .25;
 }
 // Mover level-j parent texels covering the child's texel c (level j - 1, half the directions per side): in the
-// object frame those are exactly parent texels 2c .. 2c + 1, weighted by their solid angles. Last frame's values.
-fn mover_quad(j: i32, k: i32, c: vec2i) -> vec3f {
+// object frame those are exactly parent texels 2c .. 2c + 1, weighted by their solid angles, and into level 0 also by
+// the cosine about the probe normal nc (as the world cascade's upper_quad). Last frame's values.
+fn mover_quad(j: i32, k: i32, c: vec2i, nc: vec3f) -> vec3f {
   let L = mu.lv[j]; let r = i32(L.w);
   let base = i32(L.z) + (k - i32(L.x)) * r * r;
-  var s = vec3f(0.); var w = 0.;
+  var s = vec3f(0.); var w = 0.; var sc = vec3f(0.); var wc = 0.;
   for (var i = 0; i < 4; i++) {
     let t = 2 * c + vec2i(i & 1, i >> 1);
-    let om = oct_texel((vec2f(t) + .5) / f32(r) * 2. - 1.).w;
-    s += om * mv_prev[base + t.y * r + t.x].rgb; w += om;
+    let tx = oct_texel((vec2f(t) + .5) / f32(r) * 2. - 1.); let Lt = mv_prev[base + t.y * r + t.x].rgb;
+    s += tx.w * Lt; w += tx.w;
+    let cw = tx.w * max(dot(nc, tx.xyz), 0.); sc += cw * Lt; wc += cw;
   }
+  if (wc > 0.) { return sc / wc; }
   return s / w;
 }
 
@@ -99,7 +102,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
           if (ts >= 0.) { if (bw == 0.) { bq = e + v * ts; } bw += w; continue; }
         }
       }
-      if (top) { L3 += w * parent_rad(J, pk[c], ds); } else { L3 += w * mover_quad(j + 1, pk[c], c2); }
+      if (top) { L3 += w * parent_rad(J, pk[c], ds); } else { L3 += w * mover_quad(j + 1, pk[c], c2, select(vec3f(0.), mv_loc(2 * k + 1).xyz, j == 0)); }
     }
     if (bw > 0.) { L3 += bw * shade_hit(bq); a = bw / ws; }
     if (ws > 0.) { L3 /= ws; } else { L3 = sky(d); }

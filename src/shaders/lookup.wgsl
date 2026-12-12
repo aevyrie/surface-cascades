@@ -3,6 +3,17 @@
 // are all at distance 1/√3 from the origin, so a texel's solid angle is ∝ 1/|p|³ at its octahedron point p (taken
 // after the fold: the unfolded (e, 1 - |e.x| - |e.y|) has a different length on the lower half).
 fn oct_texel(e: vec2f) -> vec4f { let p = oct_pt(e); let l = length(p); return vec4f(p / l, 1. / (l * l * l)); }
+// Mean of max(n·ω, 0) over the texel centred at e of an r × r map (solid-angle weighted, sub-sampled to 16 per side
+// of the map): a level-0 texel's cosine weight in its probe's irradiance.
+fn texel_cos(e: vec2f, r: i32, n: vec3f) -> f32 {
+  let m = max(1, 16 / r); var s = 0.; var w = 0.;
+  for (var j = 0; j < m * m; j++) {
+    let o = (vec2f(f32(j % m), f32(j / m)) + .5) / f32(m) - .5;
+    let t = oct_texel(e + o * 2. / f32(r));
+    s += t.w * max(dot(n, t.xyz), 0.); w += t.w;
+  }
+  return s / w;
+}
 fn oct_enc(v0: vec3f) -> vec2f {
   let v = v0 / (abs(v0.x) + abs(v0.y) + abs(v0.z));
   if (v.z >= 0.) { return v.xy; }
