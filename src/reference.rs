@@ -18,6 +18,7 @@
 //!   geometry, materials and textures, the reset key's camera / uniforms / time, and the sample count), printed as
 //!   `REF_KEY`. With `REF_CACHE=dir` a converged accumulation at `dir/<key>.f32` is loaded instead of traced
 //!   (`REF_MISS` when there is none); `REF_DUMP=path` writes one once `max_samples` is reached (tools/qgate.py).
+//!   `REF_FILE=path` loads that image instead (same layout: the glb views' Cycles references, tools/cycles_ref.py).
 //! - `PROBE_REF=N` (native diagnostic): the tracer runs along the cascades' probe rays instead of the camera's and
 //!   records their merged radiance alongside (`shaders/probe_ref.wgsl`, `tools/probe_ref.py`), starting after N
 //!   frames so the merged side is averaged over converged frames only.
@@ -658,8 +659,9 @@ impl Reference {
             #[cfg(not(target_arch = "wasm32"))]
             println!("REF_KEY {image_key}");
             #[cfg(not(target_arch = "wasm32"))]
-            if let Ok(dir) = std::env::var("REF_CACHE") {
-                let path = format!("{dir}/{image_key}.f32");
+            // REF_FILE: an external reference of this view (tools/cycles_ref.py), else REF_CACHE's entry for the key
+            let file = std::env::var("REF_FILE").ok().or_else(|| std::env::var("REF_CACHE").ok().map(|dir| format!("{dir}/{image_key}.f32")));
+            if let Some(path) = file {
                 match std::fs::read(&path) {
                     Err(_) => println!("REF_MISS {path}"),
                     Ok(b) if b.len() as u64 == t.ref_res.x as u64 * t.ref_res.y as u64 * 16 => {

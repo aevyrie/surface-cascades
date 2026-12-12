@@ -22,7 +22,7 @@ uniforms, sample count: REF_KEY / REF_CACHE / REF_DUMP in reference.rs), so late
 converged image and only a change to what the reference sees traces it again.
 Before rendering it runs the shader lint (cargo test shaders::tests): WGSL that browsers reject fails the gate.
 """
-import json, os, re, subprocess, sys, tempfile, time
+import hashlib, json, os, re, subprocess, sys, tempfile, time
 
 import gpulock
 
@@ -45,15 +45,26 @@ VIEWS = {
     # cornell's orbiting sphere (a mover) next to the green wall, filling the view
     "sphere": ["--scene", "cornell", "--freeze-time", "0", "--target", "0.6,1.45,0", "--dist", "0.55", "--pitch", "-0.3"],
 }
+# glTF scenes (tools/scenes/<scene>.py -> assets/scenes/<scene>.glb) against Cycles: view -> (scene, camera).
+# Their reference is the Cycles render of the glb (tools/cycles_ref.py), cached by the hash of the glb, the render
+# script and its settings, and loaded with REF_FILE. Movers stay at their rest pose in surface-rc for now: time 0.
+GLB = {"cornell-glb": ("cornell", "front"), "test-room-glb": ("test-room", "main")}
+GLB_TIME_MS = 0
+for _v, (_s, _c) in GLB.items():
+    VIEWS[_v] = ["--scene", f"assets/scenes/{_s}.glb", "--freeze-time", str(GLB_TIME_MS)]
+BLENDER = os.environ.get("BLENDER", "blender")
+CYCLES_CACHE = os.path.expanduser("~/.cache/surface-rc/cycles")
 # --direct: the direct term alone (RC --vskip indirect: emission + direct light, no probes, near field or reflection
 # rays) against references of first-vertex light only (--ref-depth 1), for the shadow estimator
-DIRECT = {f"{v}-direct": VIEWS[v] + ["--vskip", "indirect"] for v in ["cornell", "test-room", "cove", "leak-closed"]}
+DIRECT = {f"{v}-direct": VIEWS[v] + ["--vskip", "indirect"] for v in ["cornell", "test-room", "cove", "leak-closed", "cornell-glb", "test-room-glb"]}
 # the --quick subset: one view per kind of error (a box room with energy gain, open sky and leaks, a curved surface)
 QUICK = ["cornell", "cove", "leak-closed", "sphere"]
 # views framing one smooth curved surface: blocky.py runs on them
 SURFACE = {"sphere"}
 # one render, reference trace included (gi-showcase views trace in about 2.5 min)
 RUN_TIMEOUT_S = 1800
+# Cycles samples per pixel of the glb views' references (seed-to-seed relL1 about .02 per pixel on cornell)
+CYCLES_SPP = 4096
 
 
 def others():
@@ -102,10 +113,45 @@ def trace(v, spp, path, ref_args):
     print(f"  traced in {time.time() - t:.0f} s", file=sys.stderr, flush=True)
 
 
+def blender(args):
+    r = subprocess.run([BLENDER, "-b", "--factory-startup", "--python"] + args, cwd=ROOT, capture_output=True, text=True)
+    if r.returncode != 0 or "Traceback" in r.stdout + r.stderr:
+        sys.exit(f"blender failed: {' '.join(args)}\n{(r.stdout + r.stderr)[-2000:]}")
+    return r.stdout
+
+
+def cycles_ref(v, spp):
+    """the glb view's Cycles reference (.f32 at the reference resolution, 640x400; a -direct view: direct light only,
+    cycles_ref.py --direct): the glb is rebuilt from its script, and Cycles renders it again only when the glb,
+    tools/cycles_ref.py or the settings changed"""
+    direct = v.endswith("-direct")
+    scene, cam = GLB[v.removesuffix("-direct")]
+    glb = os.path.join(ROOT, "assets", "scenes", scene + ".glb")
+    os.makedirs(os.path.dirname(glb), exist_ok=True)
+    blender([os.path.join(ROOT, "tools", "scenes", scene.replace("-", "_") + ".py"), "--", glb])
+    h = hashlib.sha256()
+    for f in [glb, os.path.join(ROOT, "tools", "cycles_ref.py")]:
+        h.update(open(f, "rb").read())
+    h.update(f"{spp} 640x400 {GLB_TIME_MS} {cam} {direct}".encode())
+    out = os.path.join(CYCLES_CACHE, f"{scene}{'-direct' if direct else ''}-{h.hexdigest()[:16]}")
+    ref = os.path.join(out, cam + ".f32")
+    if not os.path.exists(ref):
+        print(f"  rendering the {v} Cycles reference ({spp} spp, cached)", file=sys.stderr, flush=True)
+        t = time.time()
+        with gpulock.gpu():
+            blender([os.path.join(ROOT, "tools", "cycles_ref.py"), "--", glb, out + ".tmp", "--spp", str(spp), "--res",
+                     "640x400", "--time-ms", str(GLB_TIME_MS), "--cameras", cam] + (["--direct"] if direct else []))
+        os.replace(out + ".tmp", out)
+        print(f"  rendered in {time.time() - t:.0f} s", file=sys.stderr, flush=True)
+    return ref
+
+
 def measure(v, rc_args, frames, spp, can_trace, ref_args):
     shot = os.path.join(tempfile.gettempdir(), f"qgate_{os.getpid()}.png")
     rc = os.path.join(tempfile.gettempdir(), f"qgate_rc_{os.getpid()}.f32")
     env = {"REF_CACHE": CACHE, **({"RC_DUMP": rc} if v in SURFACE else {})}
+    if v.removesuffix("-direct") in GLB:
+        env["REF_FILE"] = cycles_ref(v, CYCLES_SPP)
     args = view_args(v) + ["--hud", "0", "--view", "diff", "--ref-samples", str(spp), "--frames", str(frames), "--shot", shot] + ref_args + rc_args
     out, busy = run(args, env)
     miss = re.search(r"REF_MISS (\S+)", out)
