@@ -10,6 +10,8 @@ against the reference split into the fit's part and the rest:
   ref noise     the reference's pixel noise (white: from neighbour differences)
   floor         the reference's own residual about its fit, less that noise: true fine detail, which blocky
                 can't be expected to go below
+  excess        sqrt(blocky² - floor²): the structure RC adds beyond the true detail (independent residuals add in
+                quadrature)
 all relative to the reference's mean. Lighting on a sphere away from contact shadows is smooth, so a visible probe
 grid is blocky the reference doesn't have. Pure Python (no numpy)."""
 import struct, sys
@@ -81,6 +83,7 @@ def main():
     noise = (sum(x * x for x in dif) / len(dif) / 2) ** .5 / mean
     rres = rms([a - b for a, b in zip(Lr, Pr)])
     floor = max(rres * rres - noise * noise, 0) ** .5
-    print(f"blocky {blocky:.4f}  (reference floor {floor:.4f}; smooth error {smooth:.4f}, bias {sum(Lc) / n / mean - 1:+.3f}, ref noise {noise:.4f}, {n} px)")
+    excess = max(blocky * blocky - floor * floor, 0) ** .5
+    print(f"blocky {blocky:.4f}  excess {excess:.4f}  (reference floor {floor:.4f}; smooth error {smooth:.4f}, bias {sum(Lc) / n / mean - 1:+.3f}, ref noise {noise:.4f}, {n} px)")
 
 main()

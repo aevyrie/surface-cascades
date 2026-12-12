@@ -13,7 +13,8 @@ and gradL1 from tools/qgate_baseline.json. Renders hold the machine-wide GPU loc
 
 Per view: relL1 (relative L1 of luminance), ratio (mean RC / mean reference luminance: > 1 is energy gain), gradL1 (relative L1 of the differences between neighbouring 8x8 block
 means: blockiness, probe grids, shadow edges) and gpu_total_ms (none when other surface-rc processes ran meanwhile: their GPU work inflates it). Surface views (a smooth curved object filling the
-view) add tools/blocky.py's blocky (RC luminance on the surface about a smooth fit: a visible probe grid) and bias
+view) add tools/blocky.py's blocky (RC luminance on the surface about a smooth fit: a visible probe grid), its excess over
+the reference's own fine detail, and bias
 (mean RC / reference on the surface - 1: curved and floating surfaces lit too bright or dark). References are traced once at --spp samples and
 cached in ~/.cache/surface-rc/ref under the renderer's content key of the image (tracer source, geometry, camera, scene
 uniforms, sample count: REF_KEY / REF_CACHE / REF_DUMP in reference.rs), so later runs compare against the same
@@ -123,10 +124,10 @@ def measure(v, rc_args, frames, spp, can_trace, ref_args):
         b = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "blocky.py"), ref, rc, str(n // h), str(h)],
                            capture_output=True, text=True)
         os.remove(rc)
-        mb = re.search(r"blocky ([\d.]+).*bias ([-+\d.]+)", b.stdout)
+        mb = re.search(r"blocky ([\d.]+)\s+excess ([\d.]+).*bias ([-+\d.]+)", b.stdout)
         if not mb:
             sys.exit(f"blocky.py failed for {v}:\n{b.stdout}{b.stderr}")
-        r.update(blocky=float(mb[1]), bias=float(mb[2]))
+        r.update(blocky=float(mb[1]), excess=float(mb[2]), bias=float(mb[3]))
     return r
 
 
@@ -151,7 +152,7 @@ def main():
         res[v] = r
         b = base.get(v)
         delta = f"   {r['relL1'] - b['relL1']:+8.4f} {r['gradL1'] - b['gradL1']:+8.4f}" if b else ""
-        extra = f"   blocky {r['blocky']:.4f} bias {r['bias']:+.3f}" if "blocky" in r else ""
+        extra = f"   blocky {r['blocky']:.4f} excess {r['excess']:.4f} bias {r['bias']:+.3f}" if "blocky" in r else ""
         print(f"{v:12s} {r['relL1']:7.4f} {r['gradL1']:7.4f} {r['ratio']:6.3f} {r['gpu_ms'] or float('nan'):7.2f}{delta}{extra}", flush=True)
     n = len(res)
     print(f"{'mean':12s} {sum(r['relL1'] for r in res.values()) / n:7.4f} {sum(r['gradL1'] for r in res.values()) / n:7.4f}")

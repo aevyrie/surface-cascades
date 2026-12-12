@@ -10,8 +10,8 @@ exits non-zero when a check has a failure that isn't listed in KNOWN.
 - quality: relL1 and gradL1 per qgate view no worse than tools/qgate_baseline.json (+3%); gradL1 is where a
            visible probe grid or blocky/smeared lighting shows. Update the baseline when a change improves it:
            tools/qgate.py --json tools/qgate_baseline.json
-- surface: on smooth curved surfaces (qgate surface views) no visible probe grid (blocky <= 0.07; the reference's
-           own floor is about 0.05) and no brightness bias (|bias| <= 10%)
+- surface: on smooth curved surfaces (qgate surface views) no visible probe grid (blocky.py excess <= 0.05: the
+           structure RC adds beyond the reference's own fine detail) and no brightness bias (|bias| <= 10%)
 - perf:    GPU ms per view no more than 10% over the baseline
 - budget:  GPU ms within the 60 fps budget (16.7 ms at 1280x800, Apple M5) in every view, without per-scene settings
 - scale:   the same scene at x0.01 / x1 / x100 gives the same image (tools/scale_test.py) at about the same cost
@@ -24,7 +24,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, "tools")
 ENERGY_TOL, QUALITY_TOL = 1.02, 1.03
 ENERGY_VOXELS = ["0.035", "0.04", "0.045", "0.05078125", "0.055"]
-BLOCKY_MAX, BIAS_MAX = 0.07, 0.10
+EXCESS_MAX, BIAS_MAX = 0.05, 0.10
 PERF_TOL, FRAME_MS = 1.10, 16.7
 SCALE_SCENES = ["cornell", "test-room"]
 # renderer parameters a scene must not set (scenes/mod.rs Scene fields and per-mover overrides)
@@ -89,9 +89,9 @@ def quality(now, base):
 
 
 def surface(now, base):
-    bad = [(f"{v} blocky", f"{v} blocky {r['blocky']:.3f}") for v, r in now.items() if r.get("blocky", 0) > BLOCKY_MAX]
+    bad = [(f"{v} blocky", f"{v} blocky excess {r['excess']:.3f}") for v, r in now.items() if r.get("excess", 0) > EXCESS_MAX]
     bad += [(f"{v} bias", f"{v} bias {r['bias']:+.3f}") for v, r in now.items() if abs(r.get("bias", 0)) > BIAS_MAX]
-    report("surface", bad, f"blocky <= {BLOCKY_MAX}, |bias| <= {BIAS_MAX:.0%} on curved surfaces")
+    report("surface", bad, f"blocky excess <= {EXCESS_MAX}, |bias| <= {BIAS_MAX:.0%} on curved surfaces")
 
 
 def timed(now):
