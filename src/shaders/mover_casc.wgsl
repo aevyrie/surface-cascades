@@ -19,11 +19,17 @@ fn parent_rad(lv: i32, g: i32, ds: array<vec3f, 4>) -> vec3f {
   return s * .25;
 }
 // Mover level-j parent texels covering the child's texel c (level j - 1, half the directions per side): in the
-// object frame those are exactly parent texels 2c .. 2c + 1. Last frame's values.
+// object frame those are exactly parent texels 2c .. 2c + 1, weighted by their solid angles. Last frame's values.
 fn mover_quad(j: i32, k: i32, c: vec2i) -> vec3f {
   let L = mu.lv[j]; let r = i32(L.w);
-  let base = i32(L.z) + (k - i32(L.x)) * r * r + 2 * c.y * r + 2 * c.x;
-  return .25 * (mv_prev[base].rgb + mv_prev[base + 1].rgb + mv_prev[base + r].rgb + mv_prev[base + r + 1].rgb);
+  let base = i32(L.z) + (k - i32(L.x)) * r * r;
+  var s = vec3f(0.); var w = 0.;
+  for (var i = 0; i < 4; i++) {
+    let t = 2 * c + vec2i(i & 1, i >> 1);
+    let om = oct_texel((vec2f(t) + .5) / f32(r) * 2. - 1.).w;
+    s += om * mv_prev[base + t.y * r + t.x].rgb; w += om;
+  }
+  return s / w;
 }
 
 @compute @workgroup_size(64)

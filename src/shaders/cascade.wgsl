@@ -16,8 +16,15 @@ fn upper_texel(pk: i32, puv: vec2u) -> vec3f {
   let U = lvl.a[casc.ulv]; let ur = u32(U.x);
   return rad_unpack(c_rad[u32(U.y) + u32(pk) * ur * ur + puv.y * ur + puv.x]).rgb;
 }
+// The child texel's radiance: the 2x2 parent texels it covers (puv .. puv + 1), weighted by their solid angles.
 fn upper_quad(pk: i32, puv: vec2u) -> vec3f {
-  return upper_texel(pk, puv) + upper_texel(pk, puv + vec2u(1u, 0u)) + upper_texel(pk, puv + vec2u(0u, 1u)) + upper_texel(pk, puv + vec2u(1u, 1u));
+  let ur = f32(lvl.a[casc.ulv].x); var s = vec3f(0.); var w = 0.;
+  for (var i = 0u; i < 4u; i++) {
+    let t = puv + vec2u(i & 1u, i >> 1u);
+    let om = oct_texel((vec2f(t) + .5) / ur * 2. - 1.).w;
+    s += om * upper_texel(pk, t); w += om;
+  }
+  return s / w;
 }
 
 const CONE_K: f32 = 0.;
@@ -113,7 +120,7 @@ fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
         if (ts >= 0.) { if (bw == 0.) { bq = e + v * ts; } bw += w; continue; }
       }
       watch_read(ubase + pk);
-      L += w * .25 * upper_quad(pk, puv);
+      L += w * upper_quad(pk, puv);
     }
     if (bw > 0.) { L += bw * shade_hit(bq); a += bw; }
   } else { L = sky(d); }
