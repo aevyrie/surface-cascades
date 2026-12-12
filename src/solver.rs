@@ -51,6 +51,9 @@ impl Prelude {
     }
 }
 
+/// words per level-0 probe for the light visibility cache (common.wgsl VIS_WORDS)
+const VIS_WORDS: i32 = 6;
+
 /// Description of one cascade, also shown in the HUD table.
 #[derive(Clone, Debug)]
 pub struct CascadeInfo {
@@ -354,11 +357,11 @@ impl Solver {
             index_all.extend_from_slice(&m.cells);
         }
         // need stamps (4 per probe, then 4 per probe slice; read back by lod.rs), the light visibility cache's test
-        // frame per level-0 probe (common.wgsl vis_at) and the cell index in one buffer
+        // frames and light fractions per level-0 probe (common.wgsl vis_at) and the cell index in one buffer
         // (common.wgsl g_need): one storage binding fewer, so the cascade pass stays within WebGPU's 10 storage
         // buffers per stage
         let n_units = ubase;
-        let need_len = 4 * base + 4 * n_units as i32 + init.info.first().map_or(0, |c| c.n as i32) + 4;
+        let need_len = 4 * base + 4 * n_units as i32 + VIS_WORDS * init.info.first().map_or(0, |c| c.n as i32) + 4;
         lu.num = [nl as i32, base, mover_cells_at, need_len];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
         lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];

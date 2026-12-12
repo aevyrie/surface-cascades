@@ -104,8 +104,16 @@ light their nearest such probe proved blocked, so the skip returns what the marc
 probe's test doesn't use its bit; movers never prove one. Probes that visible pixels read are retested when a light
 moves. The cache is off where the static field changes (clipmaps, scenes whose static SDF is animated).
 
+Light reaching a probe ray's hit only feeds indirect light, a probe-resolution quantity, so hits take each light's
+visibility from the probes instead of marching: each cascade-0 probe stores its own soft shadow toward every light
+(movers included), refreshed every 4 frames while hits read it and at once when a light moves. A hit interpolates
+those fractions with the same weights as its irradiance (trilinear × normal similarity, minus probes behind its
+surface). Where the weighted probes disagree by more than 0.1 (a shadow edge or a wall inside the cell, which
+interpolation would blur or leak through), or carry too little weight, the hit marches as before.
+
 - **E8, shadow approximation.** Penumbrae are estimated from the SDF's minimum distance along the ray, so their
-  width and contact hardness are approximate. E1 adds to this.
+  width and contact hardness are approximate. At probe-ray hits, visibility is interpolated from cascade-0 probes
+  where they agree within 0.1. E1 adds to this.
 
 ## Feedback
 

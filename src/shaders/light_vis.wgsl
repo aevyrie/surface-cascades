@@ -11,13 +11,16 @@
 //   of the disk of radius rho' (the ball's shadow along the segments) on that plane;
 // - sample the disk on a grid of spacing h: every point of the plane image lies within e = h/√2 · stretch of a
 //   sample's image, so samples at least e deep in solid (distance <= -e) cover it.
-// A probe is tested when it has never been, or a light moved since its test, and a visible pixel read it within
-// VIS_HOLD frames (lod.rs HOLD); without LOD stamps every probe is. A light only moves in a test's favour by being
-// retested, never by a stale bit: lookup.wgsl drops bits tested before the light last moved.
+// A probe is tested once, then again after a light moves if a visible pixel read it within VIS_HOLD frames (lod.rs
+// HOLD); without LOD stamps every probe is. A light only moves in a test's favour by being retested, never by a
+// stale bit: lookup.wgsl drops bits tested before the light last moved.
+// Light fractions (probe-ray hits): the probe's own soft shadow toward each light, movers included, for probes read
+// at hits within VIS_HOLD frames: every VIS_PERIOD frames, and at once after a light moves.
 const VIS_HOLD: u32 = 16u;
 const VIS_N: i32 = 7;             // grid samples per side of the disk
 const VIS_FILL: u32 = 8u;         // probes never tested are first tested over this many frames
 const VIS_OFF: f32 = .015;
+const VIS_PERIOD: u32 = 4u;       // light fractions are refreshed at least this often (the change-response target)
 const VIS_N_LIGHTS: u32 = 13u;    // sphere lights 0-7, sun 8, rectangles 9-12
 
 fn vis_dist(q: vec3f) -> f32 { return shadow_static_d(q); }
@@ -93,33 +96,73 @@ fn vis_test(P: vec3f, rho: f32, i: u32) -> bool {
   return inside && vis_plane(P, rho, rp, l, sun, c, R, m, nrm);
 }
 
+// light i's soft-shadow visibility from the probe itself (direct_light's march from P, movers included)
+fn vis_fraction(P: vec3f, i: u32) -> f32 {
+  if (i == 8u) {
+    if (dot(frame.sun_col.xyz, frame.sun_col.xyz) <= 0.) { return 0.; }
+    return soft_shadow(P, normalize(frame.sun_dir.xyz), 30., .02);
+  }
+  if (i < 8u) {
+    let lv = frame.light_pos_r[i].xyz - P; let D = length(lv); let R = frame.light_pos_r[i].w;
+    let sin_a = min(R / max(D, 1e-3), .999);
+    return soft_shadow(P, lv / D, max(D - R, .01), sin_a / sqrt(1. - sin_a * sin_a));
+  }
+  let j = 4u * (i - 9u); let c = frame.rects[j].xyz; let e1 = frame.rects[j + 1u].xyz; let e2 = frame.rects[j + 2u].xyz;
+  let lv = c + .5 * (e1 + e2) - P; let D = length(lv); let l = lv / D;
+  let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
+  let clear = min(re / max(abs(dot(l, a)) / la, .1), .5 * D);
+  return soft_shadow(P, l, D - clear, re / D);
+}
+// frame light i last moved
+fn vis_moved(i: u32) -> u32 {
+  if (i < 8u) { return u32(frame.light_col[i].w); }
+  if (i == 8u) { return u32(frame.sun_dir.w); }
+  return u32(frame.rects[4u * (i - 9u) + 3u].w);
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let A = lvl.a[0];
   if (i32(gid.x) >= A.w) { return; }
   let k = A.z + i32(gid.x);
   let F = u32(frame.sun_col.w);
-  let w = g_need[4 * k + 3]; let st = g_need[vis_at(k)];
   let n = min(frame.num_lights, MAX_LIGHTS); let nr = min(frame.num_rects.x, MAX_RECTS);
+  let recent = !(frame.lod2.x > 0.) || u32(frame.lod2.w) <= VIS_HOLD;
+  let P = g_pn[k].xyz;
+  // blocked bits: tested once, then again after a light moves if a visible pixel read the probe recently
+  let w = g_need[4 * k + 3]; let st = g_need[vis_at(k, 0)];
   var stale = 0u;
   if (st == 0u) {
-    if ((gid.x + F) % VIS_FILL != 0u) { return; }
-    stale = (1u << VIS_N_LIGHTS) - 1u;
-  } else {
-    for (var i = 0u; i < n; i++) { if (u32(frame.light_col[i].w) > st) { stale |= 1u << i; } }
-    if (u32(frame.sun_dir.w) > st) { stale |= 1u << 8u; }
-    for (var i = 0u; i < nr; i++) { if (u32(frame.rects[4u * i + 3u].w) > st) { stale |= 1u << (9u + i); } }
-    if (stale == 0u) { return; }
+    if ((gid.x + F) % VIS_FILL == 0u) { stale = (1u << VIS_N_LIGHTS) - 1u; }
+  } else if (recent || g_need[4 * k] + VIS_HOLD >= u32(frame.lod2.w)) {
+    for (var i = 0u; i < VIS_N_LIGHTS; i++) { if (vis_moved(i) > st) { stale |= 1u << i; } }
   }
-  if (frame.lod2.x > 0. && g_need[4 * k] + VIS_HOLD < u32(frame.lod2.w)) { return; }
-  let P = g_pn[k].xyz; let rho = VIS_RHO * lvl.c[0].x;
-  var bits = 0u;
+  if (stale != 0u) {
+    let rho = VIS_RHO * lvl.c[0].x;
+    var bits = 0u;
+    for (var i = 0u; i < VIS_N_LIGHTS; i++) {
+      if ((i >= n && i < 8u) || i >= 9u + nr) { continue; }
+      // keep a bit that is still current (its light didn't move since the last test)
+      if ((stale & (1u << i)) == 0u) { bits |= w & (1u << i); continue; }
+      if (vis_test(P, rho, i)) { bits |= 1u << i; }
+    }
+    g_need[4 * k + 3] = bits;
+    g_need[vis_at(k, 0)] = F;
+  }
+  // light fractions: for probes read at probe-ray hits recently, every VIS_PERIOD frames (movers reach hits within
+  // that), and at once after a light moves
+  if (!(recent || g_need[4 * k + 1] + VIS_HOLD >= u32(frame.lod2.w))) { return; }
+  let sf = g_need[vis_at(k, 1)];
+  var due = sf == 0u || (gid.x + F) % VIS_PERIOD == 0u;
+  for (var i = 0u; i < VIS_N_LIGHTS; i++) { if (vis_moved(i) > sf) { due = true; } }
+  if (!due) { return; }
+  var fr = array<f32, 16>();
   for (var i = 0u; i < VIS_N_LIGHTS; i++) {
     if ((i >= n && i < 8u) || i >= 9u + nr) { continue; }
-    // keep a bit that is still current (its light didn't move since the last test)
-    if ((stale & (1u << i)) == 0u) { bits |= w & (1u << i); continue; }
-    if (vis_test(P, rho, i)) { bits |= 1u << i; }
+    fr[i] = vis_fraction(P, i);
   }
-  g_need[4 * k + 3] = bits;
-  g_need[vis_at(k)] = F;
+  for (var j = 0u; j < 4u; j++) {
+    g_need[vis_at(k, 2 + i32(j))] = pack4x8unorm(vec4f(fr[4u * j], fr[4u * j + 1u], fr[4u * j + 2u], fr[4u * j + 3u]));
+  }
+  g_need[vis_at(k, 1)] = F;
 }

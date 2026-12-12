@@ -209,8 +209,9 @@ Animation: `light` (L) off holds the rest pose; `freeze` / `--freeze-time ms` (Z
   is, soft shadows skip material lookups.
 - Light visibility cache (`light_vis.wgsl`): each cascade-0 probe proves which lights static geometry blocks for every
   point within one spacing of it, and shading points skip those lights' shadow marches (the march would return 0).
-  Bits tested before a light last moved are ignored. Off with clipmaps and scenes whose static SDF is animated;
-  `VIS_CACHE=0` turns it off (A/B).
+  Bits tested before a light last moved are ignored. Probe-ray hits read each light's visibility from the probes'
+  own soft shadows (light fractions, interpolated like irradiance) and march only where those probes disagree.
+  Off with clipmaps and scenes whose static SDF is animated; `VIS_CACHE=0` turns it off (A/B).
 - An interval that starts inside solid counts as a hit, shaded at the face the ray entered through.
 - Under vsync the GPU clock drops until the work fills the frame, so GPU ms is not a direct measure of headroom;
   dropped frames are.

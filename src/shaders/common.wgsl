@@ -39,9 +39,11 @@ struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }
 // the fraction of its reads that did (×255), [4N + 4u + 2] its total luminance (fixed point), [4N + 4u + 3] its
 // total when last marked changed (cascade.wgsl).
 // Only own changes wake readers, so a wake doesn't feed back on itself.
-// [4k + 3] of a level-0 probe: which lights it proved blocked; then, after the slices, the frame each level-0 probe
-// was tested (vis_at; light_vis.wgsl).
-fn vis_at(k: i32) -> i32 { return lvl.num.w - 4 - lvl.a[0].w + k - lvl.a[0].z; }
+// [4k + 3] of a level-0 probe: which lights it proved blocked; then, after the slices, VIS_WORDS per level-0 probe
+// (vis_at(k, j); light_vis.wgsl): 0 the frame its blocked bits were tested, 1 the frame its light fractions were,
+// 2-5 the fractions (4 lights per word, unorm8).
+const VIS_WORDS: i32 = 6;
+fn vis_at(k: i32, j: i32) -> i32 { return lvl.num.w - 4 - VIS_WORDS * lvl.a[0].w + VIS_WORDS * (k - lvl.a[0].z) + j; }
 @group(0) @binding(18) var<storage, read_write> g_need: array<u32>;   // [0, lvl.num.w): need stamps; then the cell index (g_index)
 var<private> g_mark: u32 = 0u;
 // cascade pass: count reads, and reads of probes that changed this frame or the last
