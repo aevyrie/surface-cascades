@@ -107,7 +107,7 @@ Overrides: `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 
 `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--near-res 1|2`, `--primary exact|sdf`,
 `--sdf baked|analytic|hybrid|clipmap` (`--clip-voxel m`, `--clip-levels n`, `--mesh-voxel m`,
 `--sdf-movers clip|direct`), `--sdf-voxel m` (analytic scenes' baked voxel), `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
-`--lod-vis v` (contribution scheduling, 4; 0 = off), `--bloom 0|1` (on), `--bloom-k k` (0.1),
+`--lod-px px` (6: level i is active out to where its spacing projects to px pixels), `--lod-vis v` (contribution scheduling, 4; 0 = off), `--bloom 0|1` (on), `--bloom-k k` (0.1),
 `--movers 0|1`, `--mover-contact x`, `--target x,y,z`, `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
 `--view rc|reference|split|diff`, `--diff rel|abs`, `--diff-scale f`, `--split 0..1`, `--freeze-time ms`,
 `--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-samples n` (256), `--ref-depth n` (1024: paths end by Russian

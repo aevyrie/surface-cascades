@@ -95,7 +95,7 @@ function buildControls(cat, st) {
   row('Near-field rate', sel([['2', 'quarter (one pixel per 2×2 per frame)'], ['1', 'every pixel']], 'nearRes'));
   row('', chk('movers'), ' Mover probes');
   row('', chk('lod'), ' Camera-relative LOD');
-  row('LOD range', ...sld(1, 48, 0.5, 'lodR', v => v.toFixed(1) + ' m'));
+  row('LOD footprint', ...sld(2, 24, 0.5, 'lodPx', v => v.toFixed(1) + ' px'));
   row('LOD far rate', sel([['0', 'every frame'], ['2', '1/2'], ['4', '1/4'], ['8', '1/8']], 'lodRR'));
   row('LOD level rate', sel([['1', 'every frame'], ['1.5', '1.5^i'], ['2', '2^i'], ['3', '3^i']], 'lodRate'));
   row('LOD hit bounce', sel([['lod', 'finest active level'], ['c0', 'cascade 0 (stale far)']], 'lodHit'));

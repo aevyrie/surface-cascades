@@ -35,8 +35,9 @@ pub struct FrameState {
     pub near_lv: u32,
     /// primary visibility: 0 exact scene_static ∪ scene_dynamic, 1 SDF provider trace, 2 mesh raster G-buffer
     pub primary: u32,
-    /// camera-relative LOD (settings lod/lodR/lodRR/lodRate/lodHit)
+    /// camera-relative LOD (settings lod/lodPx/lodRR/lodRate/lodHit)
     pub lod: bool,
+    /// level-0 range (m): where s0 projects to lodPx pixels (level i: R·2^i)
     pub lod_r: f32,
     pub lod_rr: u32,
     pub lod_vis: u32,

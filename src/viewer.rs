@@ -419,9 +419,10 @@ pub struct Controls {
     pub near_hist: u32,
     /// primary visibility: 0 exact (or raster for mesh scenes), 1 sdf
     pub primary_sdf: bool,
-    /// camera-relative LOD (settings lod/lodR/lodRR/lodRate/lodHit)
+    /// camera-relative LOD (settings lod/lodPx/lodRR/lodRate/lodHit)
     pub lod: bool,
-    pub lod_r: f32,
+    /// level i is active out to the distance where its spacing s0·2^i projects to lod_px pixels
+    pub lod_px: f32,
     pub lod_rr: u32,
     pub lod_rate: f32,
     pub lod_hit_c0: bool,
@@ -477,7 +478,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
             "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
             "direct": c.direct, "refl": c.refl, "expo": c.expo, "bloom": c.bloom, "bloomK": c.bloom_k, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
             "giSpeed": crate::scenes::gi_common::anim().speed, "giColor": crate::scenes::gi_common::color_name(),
-            "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodR": c.lod_r, "lodRR": c.lod_rr, "lodVis": c.lod_vis,
+            "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodRR": c.lod_rr, "lodVis": c.lod_vis,
             "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "moverContact": c.mover_contact, "freezeCascades": c.freeze, "freeze": c.time_frozen.is_some(),
             "probes": c.probes, "probeAge": c.probe_age, "debug": DEBUG_KEYS[(c.debug as usize).min(DEBUG_KEYS.len() - 1)],
@@ -517,7 +518,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "nearHist" | "near-hist" => match u() { Some(x) => c.near_hist = x.clamp(1, 31), None => return false },
         "primary" => c.primary_sdf = v == "sdf",
         "lod" => c.lod = b(),
-        "lodR" | "lod-r" => match f() { Some(x) => c.lod_r = x.max(0.5), None => return false },
+        "lodPx" | "lod-px" => match f() { Some(x) => c.lod_px = x.max(0.5), None => return false },
         "lodRR" | "lod-rr" => match u() { Some(x) => c.lod_rr = x, None => return false },
         "lodVis" | "lod-vis" => match u() { Some(x) => c.lod_vis = x, None => return false },
         "lodRate" | "lod-rate" => match f() { Some(x) => c.lod_rate = x.max(1.0), None => return false },
@@ -665,7 +666,8 @@ pub struct ViewerConfig {
     pub headless: bool,
     /// mesh scene: primary visibility from the raster G-buffer
     pub raster: bool,
-    pub lod_r: f32,
+    /// level-0 probe spacing (m)
+    pub s0: f32,
     pub scene_bind: fn(&SceneTime) -> crate::scenes::SceneUniforms,
     pub camera: CameraConfig,
     pub cascades: Vec<CascadeInfo>,
@@ -702,7 +704,7 @@ pub struct CliOpts {
     pub near_res: Option<u32>,
     pub primary_sdf: bool,
     pub lod: Option<bool>,
-    pub lod_r: Option<f32>,
+    pub lod_px: Option<f32>,
     pub lod_rr: Option<u32>,
     pub lod_vis: Option<u32>,
     pub bloom: Option<bool>,
@@ -732,7 +734,7 @@ impl ViewerConfig {
             headless: false,
             scene_name: scene.name.to_string(),
             raster: scene.mesh.is_some(),
-            lod_r: scene.probes.lod_r.unwrap_or(6.0),
+            s0: cascades.first().map_or(scene.probes.s0, |c| c.s),
             scene_bind: scene.bind,
             camera: scene.camera,
             levels: cascades.len(),
@@ -805,7 +807,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         near_hist: NEAR_HIST_DEFAULT,
         primary_sdf: o.primary_sdf,
         lod: o.lod.unwrap_or(true),
-        lod_r: o.lod_r.unwrap_or(cfg.lod_r),
+        lod_px: o.lod_px.unwrap_or(6.0),
         lod_rr: o.lod_rr.unwrap_or(0),
         lod_vis: o.lod_vis.unwrap_or(4),
         lod_rate: o.lod_rate.unwrap_or(2.0),
@@ -1090,7 +1092,6 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.near_lv = 1;
     f.primary = if c.primary_sdf { 1 } else if cfg.raster { 2 } else { 0 };
     f.lod = c.lod;
-    f.lod_r = c.lod_r;
     f.lod_rr = c.lod_rr;
     f.lod_vis = c.lod_vis;
     f.lod_rate = c.lod_rate;
@@ -1108,6 +1109,8 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.up = up;
     f.fw = fw;
     f.tan_h = 35f32.to_radians().tan();
+    // a pixel subtends 2·tan_h / height at unit distance
+    f.lod_r = cfg.s0 * f.res.y.max(1) as f32 / (c.lod_px * 2.0 * f.tan_h);
     let lvl = c.probes.clamp(0, 4) as usize;
     f.overlay_size = PROBE_SIZES[lvl] * cfg.scale;
     f.overlay_col = Vec3::from_array(PROBE_COLORS[lvl]);
@@ -1139,7 +1142,7 @@ fn hud(
         s += &format!("SHADER ERROR (last good pipeline kept; details in the terminal)\n{e}\n\n");
     }
     s += &format!(
-        "[T] temporal {} (blend {:.2}, near {} fr)  [B] bounce {}\n[L] light {}  [D] direct {}  [F] freeze {}  [R] refl {}\n[N] near {}  [M] {} rays  [K] primary {}\n[O] LOD {} R {:.1} m  [J] rate {}^i  [U] mover probes {}\n[G] view {}  [C] cam {}  [Z] time {}\n[X] {} [Y] diff {} [,/.] {:.2}\n[P/1-{}] probes {}  [ / ] expo {:.2}  [H] hud\n",
+        "[T] temporal {} (blend {:.2}, near {} fr)  [B] bounce {}\n[L] light {}  [D] direct {}  [F] freeze {}  [R] refl {}\n[N] near {}  [M] {} rays  [K] primary {}\n[O] LOD {} {:.1} px  [J] rate {}^i  [U] mover probes {}\n[G] view {}  [C] cam {}  [Z] time {}\n[X] {} [Y] diff {} [,/.] {:.2}\n[P/1-{}] probes {}  [ / ] expo {:.2}  [H] hud\n",
         on(c.history),
         c.temporal,
         c.near_hist,
@@ -1152,7 +1155,7 @@ fn hud(
         c.near_rays,
         if c.primary_sdf { "sdf" } else if cfg.raster { "raster" } else { "exact" },
         on(c.lod),
-        c.lod_r,
+        c.lod_px,
         c.lod_rate,
         on(c.movers),
         DEBUG_VIEWS.get(c.debug as usize).copied().unwrap_or("raw"),
@@ -1504,7 +1507,7 @@ fn finish_bench(b: &Bench, cfg: &ViewerConfig, log: &[Vec<(String, f64)>], res: 
         "date": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         "resolution": [res.x, res.y], "seconds": b.secs, "frames": log.len(),
         "settings": { "temporal": o.temporal, "near": o.near, "nearRays": o.near_rays, "lod": o.lod,
-                      "lodR": o.lod_r, "lodRR": o.lod_rr, "lodRate": o.lod_rate, "movers": o.movers, "scale": cfg.scale },
+                      "lodPx": o.lod_px, "lodRR": o.lod_rr, "lodRate": o.lod_rate, "movers": o.movers, "scale": cfg.scale },
         "cascades": cfg.cascades.iter().map(|c| serde_json::json!({ "s": c.s, "N": c.n, "dirs": c.r * c.r, "rays": c.n as u64 * (c.r * c.r) as u64 })).collect::<Vec<_>>(),
         "probeBuildMs": cfg.build_ms,
         "passes": passes,

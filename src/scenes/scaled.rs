@@ -87,7 +87,6 @@ pub fn scaled(mut s: Scene, k: f32) -> Scene {
     p.offset *= k;
     p.l0 = p.l0.map(|v| v * k);
     p.max_ray = p.max_ray.map(|v| v * k);
-    p.lod_r = p.lod_r.map(|v| v * k);
     let c = &mut s.camera;
     c.target *= k;
     c.dist *= k;

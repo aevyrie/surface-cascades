@@ -44,13 +44,11 @@ pub struct ProbeConfig {
     pub offset: f32,
     /// ray end of the top cascade (m); default: bounds diagonal
     pub max_ray: Option<f32>,
-    /// camera-relative LOD: level-0 range R (m; default 6)
-    pub lod_r: Option<f32>,
 }
 
 impl Default for ProbeConfig {
     fn default() -> Self {
-        Self { s0: 0.0625, levels: 5, l0: None, offset: 0.02, max_ray: None, lod_r: None }
+        Self { s0: 0.0625, levels: 5, l0: None, offset: 0.02, max_ray: None }
     }
 }
 

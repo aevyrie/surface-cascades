@@ -75,7 +75,9 @@ the world level they merge into, and they are re-linked to world parents every f
 
 ## Scheduling and time
 
-Level i updates within camera range R·2ⁱ, round-robin every rateⁱ frames (`lod.rs`). Probes that no visible pixel
+Level i updates within camera range R·2ⁱ, round-robin every rateⁱ frames (`lod.rs`). R is where the level-0
+spacing s₀ projects to `lodPx` pixels (6): R = s₀·H / (lodPx · 2·tan(fov/2)), so each level covers the same
+screen footprint at any scene scale or resolution. Probes that no visible pixel
 reads update less often. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
 clip.
 
