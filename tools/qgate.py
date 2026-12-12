@@ -46,6 +46,10 @@ VIEWS = {
 QUICK = ["cornell", "cove", "leak-closed", "sphere"]
 # views framing one smooth curved surface: blocky.py runs on them
 SURFACE = {"sphere"}
+# one render, reference trace included (gi-showcase views trace in about 2.5 min)
+RUN_TIMEOUT_S = 1800
+
+
 def others():
     """other surface-rc processes (their GPU work inflates the GPU timings)"""
     r = subprocess.run(["pgrep", "-x", "surface-rc"], capture_output=True, text=True)
@@ -56,7 +60,12 @@ def run(args, env=None):
     """surface-rc under the GPU lock: (output, whether another surface-rc ran meanwhile)"""
     with gpulock.gpu():
         busy = others()
-        r = subprocess.run([EXE] + args, capture_output=True, text=True, env={**os.environ, **(env or {}), gpulock.HELD: "1"})
+        # the renderer's own watchdog fails a stalled run; this bounds anything it can't see
+        try:
+            r = subprocess.run([EXE] + args, capture_output=True, text=True, timeout=RUN_TIMEOUT_S,
+                               env={**os.environ, **(env or {}), gpulock.HELD: "1"})
+        except subprocess.TimeoutExpired:
+            sys.exit(f"surface-rc timed out after {RUN_TIMEOUT_S} s: {' '.join(args)}")
         busy = max(busy, others())
     out = r.stdout + r.stderr
     if r.returncode != 0:

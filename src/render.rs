@@ -230,7 +230,11 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>) {
     gi.timer.frame_end(enc, gi.frame.bench);
 }
 
+/// render-world frames completed (scripted runs' watchdog, main.rs)
+pub static RENDER_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Res<RenderDevice>, shared: Res<SharedFrame>) {
+    RENDER_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some(mut gi) = gi else { return };
     gi.timer.after_submit(&perf.0);
     gi.view.reference.after_submit(&perf.0);

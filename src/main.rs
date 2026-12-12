@@ -369,6 +369,27 @@ fn run(args: Args) {
     if !scripted && cfg!(not(target_arch = "wasm32")) {
         shaders::watch();
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if scripted {
+        // a scripted run that stops producing frames (a deadlock, a hung GPU) fails instead of holding the GPU lock
+        std::thread::spawn(|| {
+            // seconds without a completed frame: before the first one (SDF bake, pipeline compiles), then between frames
+            const FIRST_S: u64 = 600;
+            const STALL_S: u64 = 120;
+            let (mut last, mut since) = (0, std::time::Instant::now());
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let n = render::RENDER_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+                let limit = if n == 0 { FIRST_S } else { STALL_S };
+                if n != last {
+                    (last, since) = (n, std::time::Instant::now());
+                } else if since.elapsed().as_secs() >= limit {
+                    eprintln!("watchdog: no frame completed for {limit} s (after {n} frames)");
+                    std::process::exit(3);
+                }
+            }
+        });
+    }
     let mut view_cfg = viewer::ViewerConfig::new(&scene, init.info.clone(), args.scale, build_ms, args.opts);
     // scripted runs render headless: no window or surface (an unfocused or occluded window gets its presentation
     // throttled by the OS, which stalls the run); the output image is read back offscreen
