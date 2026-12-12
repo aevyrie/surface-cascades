@@ -1,8 +1,10 @@
 // Mover pass 1 (FS_LINK): per probe (all mover levels) 8 vec4: 0 world pos (w = mover), 1 world normal, 2-3 parent
-// globals, 4-5 weights, 6 (world level, -). Parents only for the top mover level (J - 1, J = mu.c.z): the world
-// probes of level J by regular-grid cell lookup (trilinear, renormalised over the cells that have a probe), with
-// the parents hidden from the probe zeroed (world parents are a coarse level's spacing away:
-// per-texel seams would be long traces). Lower mover levels merge into the mover level above
+// globals, 4-5 weights, 6 (world level, 1 = no parent). Parents only for the top mover level (J - 1, J = mu.c.z):
+// the world probes of level J by regular-grid cell lookup (trilinear, renormalised over the cells that have a
+// probe), with the parents hidden from the probe zeroed (world parents are a coarse level's spacing away:
+// per-texel seams would be long traces). A probe with no level-J probe in its 8 cells (a floating object away from
+// the static surfaces the world probes sit on) has no parent: its rays are traced to the end of the world's last
+// interval instead (mover_casc.wgsl). Lower mover levels merge into the mover level above
 // (mover_casc.wgsl), so a mover's rays always match the world cascade's angular resolution for their interval.
 @group(1) @binding(0) var<storage, read_write> link: array<vec4f>;
 
@@ -36,7 +38,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       sw += w[j]; sv += wv[j];
     }
   }
-  link[o + 6] = vec4f(f32(J), 0., 0., 0.);
+  link[o + 6] = vec4f(f32(J), select(0., 1., sw <= 0.), 0., 0.);
   for (var j = 0; j < 8; j++) {
     w[j] = select(0., w[j] / sw, sw > 0.);
     w[j] = select(w[j], wv[j] / sv, sv > 0.);

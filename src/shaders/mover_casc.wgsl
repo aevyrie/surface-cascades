@@ -47,10 +47,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let p0 = link[8 * k];
   let m = i32(p0.w + .5); let R = mu.rot[m]; let P = p0.xyz;
   let d = normalize(R * oct_dec(uv / rf * 2. - 1.));
-  let tmin = select(lvl.c[j].y, 0., j == 0); let tmax = lvl.c[j].z;
+  // a top-level probe without world parents (link pass) traces to the end of the world's last interval
+  let orphan = j >= J - 1 && link[8 * k + 6].y > .5;
+  let tmin = select(lvl.c[j].y, 0., j == 0); let tmax = select(lvl.c[j].z, lvl.c[lvl.num.x - 1].z, orphan);
   var L3 = vec3f(0.); var a = 0.; var q: vec3f;
   let tt = trace_i(P, d, tmin, tmax, &q);
   if (tt >= 0.) { L3 = shade_hit(q); a = 1.; }
+  else if (orphan) { L3 = sky(d); }
   else {
     // parents: mover level j + 1 around the probe (trilinear in the local frame x facing the same way), or for the
     // top mover level the world probes of level J (link pass)
