@@ -102,6 +102,8 @@ pub struct ViewPasses {
     pub reference: crate::reference::Reference,
     /// bloom on the displayed RC image
     bloom: crate::bloom::Bloom,
+    /// `--vskip count`: the output holds raw shadow-march counters, which bloom would overwrite
+    sh_count: bool,
     time_dep: bool,
 }
 
@@ -185,7 +187,7 @@ impl ViewPasses {
             let sub = std::env::var("VIEW_AB").ok().map(|s| { let (a, b) = s.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) });
             let wb = wg("VIEW_WG_B");
             (sub.is_some() || wb.is_some()).then(|| { let (a, b) = sub.unwrap_or_default(); (a, b, wb.or(wg("VIEW_WG")).unwrap_or((8, 8))) })
-        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1, bloom: crate::bloom::Bloom::new(device) }
+        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1, bloom: crate::bloom::Bloom::new(device), sh_count: vskip & 256 != 0 }
     }
 
     /// Per-frame view uniform (near trace + reprojection camera + primary mode); call after `set_target`.
@@ -356,7 +358,7 @@ impl ViewPasses {
             pass.dispatch_workgroups(t.res.x.div_ceil(2).div_ceil(8), t.res.y.div_ceil(2).div_ceil(8), 1);
         }
         // bloom: the RC view only (the reference views and debug views stay as they are)
-        if f.bloom && f.bloom_k > 0.0 && f.view == 0 && f.debug == 0 {
+        if f.bloom && f.bloom_k > 0.0 && f.view == 0 && f.debug == 0 && !self.sh_count {
             self.bloom.encode(enc, timer);
         }
         self.reference.encode(enc, timer, &solver.g0);
