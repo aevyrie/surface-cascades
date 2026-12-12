@@ -3,70 +3,70 @@
  "spp": 1024,
  "views": {
   "cornell": {
-   "relL1": 0.2964,
-   "gradL1": 0.319,
-   "ratio": 1.0442,
-   "gpu_ms": 4.37
+   "relL1": 0.2916,
+   "gradL1": 0.3188,
+   "ratio": 1.0486,
+   "gpu_ms": 4.39
   },
   "test-room": {
-   "relL1": 0.1768,
-   "gradL1": 0.7377,
-   "ratio": 0.9361,
-   "gpu_ms": 10.351
+   "relL1": 0.1791,
+   "gradL1": 0.7503,
+   "ratio": 0.9365,
+   "gpu_ms": 10.201
   },
   "window-room": {
-   "relL1": 0.1851,
-   "gradL1": 0.3987,
-   "ratio": 0.8377,
-   "gpu_ms": 13.379
+   "relL1": 0.1773,
+   "gradL1": 0.4034,
+   "ratio": 0.8477,
+   "gpu_ms": 12.671
   },
   "house": {
-   "relL1": 0.2333,
-   "gradL1": 0.9796,
-   "ratio": 1.0946,
-   "gpu_ms": 32.336
+   "relL1": 0.2433,
+   "gradL1": 0.9937,
+   "ratio": 1.087,
+   "gpu_ms": 33.042
   },
   "furnace": {
    "relL1": 0.0085,
    "gradL1": 1.0592,
    "ratio": 1.0006,
-   "gpu_ms": 8.206
+   "gpu_ms": 7.983
   },
   "furnace-0.9": {
    "relL1": 0.0279,
    "gradL1": 0.9775,
    "ratio": 1.0147,
-   "gpu_ms": 12.968
+   "gpu_ms": 8.218
   },
   "cove": {
-   "relL1": 0.1908,
-   "gradL1": 0.4037,
-   "ratio": 1.1384,
-   "gpu_ms": 76.578
+   "relL1": 0.1885,
+   "gradL1": 0.4269,
+   "ratio": 1.1351,
+   "gpu_ms": 59.563
   },
   "reflector": {
-   "relL1": 0.2299,
-   "gradL1": 0.8009,
-   "ratio": 0.7927,
-   "gpu_ms": 63.721
+   "relL1": 0.2297,
+   "gradL1": 0.8007,
+   "ratio": 0.7937,
+   "gpu_ms": 48.041
   },
   "leak-open": {
-   "relL1": 0.2746,
-   "gradL1": 0.5754,
-   "ratio": 0.8453,
-   "gpu_ms": 67.103
+   "relL1": 0.2765,
+   "gradL1": 0.5761,
+   "ratio": 0.8388,
+   "gpu_ms": 38.488
   },
   "leak-closed": {
-   "relL1": 0.3875,
-   "gradL1": 0.4831,
-   "ratio": 0.9387,
-   "gpu_ms": 63.875
+   "relL1": 0.3898,
+   "gradL1": 0.4839,
+   "ratio": 0.9161,
+   "gpu_ms": 34.911
   },
   "sphere": {
-   "relL1": 0.0668,
-   "gradL1": 0.3618,
-   "ratio": 0.9716,
-   "gpu_ms": 5.787,
+   "relL1": 0.0653,
+   "gradL1": 0.3633,
+   "ratio": 0.9756,
+   "gpu_ms": 4.573,
    "blocky": 0.0453,
    "bias": 0.283
   }

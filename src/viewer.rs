@@ -807,7 +807,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         lod: o.lod.unwrap_or(true),
         lod_r: o.lod_r.unwrap_or(cfg.lod_r),
         lod_rr: o.lod_rr.unwrap_or(0),
-        lod_vis: o.lod_vis.unwrap_or(0),
+        lod_vis: o.lod_vis.unwrap_or(4),
         lod_rate: o.lod_rate.unwrap_or(2.0),
         lod_hit_c0: o.lod_hit_c0,
         movers: o.movers.unwrap_or(true),

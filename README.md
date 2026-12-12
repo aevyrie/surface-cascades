@@ -24,10 +24,12 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
 - **Merge:** where a ray escapes its interval, each of its 8 trilinear parents is reached through the short seam
   from the ray's end to the parent ray's start. A blocked seam (the parent's ray starts behind an occluder) takes
   the occluder's shaded radiance instead; the blocked seams of a texel share one hit.
-- **Contribution scheduling** (`lodVis` V, off by default): shaders stamp the probes they read for visible
+- **Contribution scheduling** (`lodVis` V, 4 by default): shaders stamp the probes they read for visible
   pixels, and the probes read at those probes' hits (one bounce deep); the stamps are read back a few frames later
   and spread to linker parents. Probes with no recent stamp update V times slower (at most every 32 frames),
-  bounce-only probes V/4 times slower, and a probe that becomes needed again updates on the next frame.
+  bounce-only probes V/4 times slower, and a probe that becomes needed again updates on the next frame. At V = 4
+the gate's 400-frame images match V = 0 (mean relL1 .1889 vs .1885) at about half the cascade cost on the
+gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 - **Irradiance** is integrated per probe from cascade 0 (cosine irradiance about the probe normal + L1 SH for
   arbitrary normals). Pixels interpolate nearby probes with normal-similarity and plane weights.
 - **Near field.** The pixel is cascade −1 over [0, start_1): level 1's merged radiance as if nothing were nearer
@@ -105,7 +107,7 @@ Overrides: `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 
 `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--near-res 1|2`, `--primary exact|sdf`,
 `--sdf baked|analytic|hybrid|clipmap` (`--clip-voxel m`, `--clip-levels n`, `--mesh-voxel m`,
 `--sdf-movers clip|direct`), `--sdf-voxel m` (analytic scenes' baked voxel), `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
-`--lod-vis v` (contribution scheduling, 0 = off), `--bloom 0|1` (on), `--bloom-k k` (0.1),
+`--lod-vis v` (contribution scheduling, 4; 0 = off), `--bloom 0|1` (on), `--bloom-k k` (0.1),
 `--movers 0|1`, `--mover-contact x`, `--target x,y,z`, `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
 `--view rc|reference|split|diff`, `--diff rel|abs`, `--diff-scale f`, `--split 0..1`, `--freeze-time ms`,
 `--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-samples n` (256), `--ref-depth n` (1024: paths end by Russian
