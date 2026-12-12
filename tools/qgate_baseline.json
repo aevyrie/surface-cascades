@@ -3,73 +3,73 @@
  "spp": 1024,
  "views": {
   "cornell": {
-   "relL1": 0.1425,
-   "gradL1": 0.233,
-   "ratio": 0.9805,
-   "gpu_ms": 13.248
+   "relL1": 0.1435,
+   "gradL1": 0.2333,
+   "ratio": 0.9883,
+   "gpu_ms": 14.698
   },
   "test-room": {
-   "relL1": 0.1204,
-   "gradL1": 0.6694,
-   "ratio": 0.9888,
-   "gpu_ms": 15.145
+   "relL1": 0.1214,
+   "gradL1": 0.6693,
+   "ratio": 0.9853,
+   "gpu_ms": 18.3
   },
   "window-room": {
-   "relL1": 0.1277,
-   "gradL1": 0.3629,
-   "ratio": 0.9702,
-   "gpu_ms": 12.957
+   "relL1": 0.1237,
+   "gradL1": 0.3633,
+   "ratio": 0.9847,
+   "gpu_ms": 16.493
   },
   "house": {
-   "relL1": 0.2503,
-   "gradL1": 1.0075,
-   "ratio": 1.1175,
-   "gpu_ms": 22.38
+   "relL1": 0.2581,
+   "gradL1": 1.0128,
+   "ratio": 1.1079,
+   "gpu_ms": 18.365
   },
   "furnace": {
    "relL1": 0.0085,
    "gradL1": 1.0592,
    "ratio": 1.0006,
-   "gpu_ms": 8.566
+   "gpu_ms": 16.97
   },
   "furnace-0.9": {
    "relL1": 0.0279,
    "gradL1": 0.9775,
    "ratio": 1.0147,
-   "gpu_ms": 15.379
+   "gpu_ms": 14.504
   },
   "cove": {
-   "relL1": 0.2029,
-   "gradL1": 0.4133,
-   "ratio": 1.1652,
-   "gpu_ms": 32.346
+   "relL1": 0.1792,
+   "gradL1": 0.4102,
+   "ratio": 1.1442,
+   "gpu_ms": 40.531
   },
   "reflector": {
-   "relL1": 0.1855,
-   "gradL1": 0.6053,
-   "ratio": 0.9067,
-   "gpu_ms": 20.38
+   "relL1": 0.1868,
+   "gradL1": 0.6052,
+   "ratio": 0.9045,
+   "gpu_ms": 35.51
   },
   "leak-open": {
-   "relL1": 0.254,
-   "gradL1": 0.5459,
-   "ratio": 0.9321,
-   "gpu_ms": 21.198
+   "relL1": 0.2517,
+   "gradL1": 0.5467,
+   "ratio": 0.9513,
+   "gpu_ms": 21.904
   },
   "leak-closed": {
-   "relL1": 0.374,
-   "gradL1": 0.4377,
-   "ratio": 1.0541,
-   "gpu_ms": 40.954
+   "relL1": 0.379,
+   "gradL1": 0.4382,
+   "ratio": 1.0728,
+   "gpu_ms": 36.349
   },
   "sphere": {
-   "relL1": 0.046,
+   "relL1": 0.0459,
    "gradL1": 0.3595,
-   "ratio": 0.98,
-   "gpu_ms": 25.173,
-   "blocky": 0.1074,
-   "excess": 0.0335,
-   "bias": 0.147
+   "ratio": 0.9826,
+   "gpu_ms": 14.374,
+   "blocky": 0.1078,
+   "excess": 0.0347,
+   "bias": 0.24
   }
  }
 }
