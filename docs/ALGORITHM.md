@@ -226,10 +226,10 @@ energy than it emitted.
   a uniform field has no band-1 term), and the SH kernel (1 + n·d)/4 is never negative and integrates to π (the
   clamped-cosine L1 kernel 1/4 + n·d/2 reaches 1.125 π). The level-0 cosine weighting (E2) keeps this: the merged
   radiance is a weighted mean of parent texels, and each texel's cosine weight is its true mean cosine.
-  Probes stand in only for surfaces they face. The near trace's probe terms (the open merged irradiance and the
-  merged radiance its hits occlude) weight probes by trilinear × normal-similarity² alone; where the facing weight
-  is low (a wall thinner than a cell, a face no probe snapped to) the near estimate blends toward the probes'
-  irradiance with its own fallback, instead of renormalising probes that face other ways. Probes cover the scene
+  Probes stand in only for surfaces they face. Where the near trace's probe terms (the open merged irradiance and
+  the merged radiance its hits occlude) have little weight from probes on the surface's side (a wall thinner than a
+  cell, a face no probe snapped to; their coverage, `near_cov`, is under a tenth of the cell's trilinear weight), the
+  near estimate blends toward the probes' irradiance with its own fallback. Probes cover the scene
   bounds only, so the bounds enclose every surface that faces the scene's open air (an open shell's rim, a floor
   running past an opening); loading an analytic scene warns when surfaces lie past them (`surfaces_past_bounds`).
 
