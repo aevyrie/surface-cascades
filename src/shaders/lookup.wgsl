@@ -14,6 +14,9 @@ fn texel_cos(e: vec2f, r: i32, n: vec3f) -> f32 {
   }
   return s / w;
 }
+// Rays from a surface point or probe start where the traced field is at least this far from a surface: twice
+// trace()'s hit tolerance (.002).
+const RAY_CLEAR: f32 = .004;
 fn oct_enc(v0: vec3f) -> vec2f {
   let v = v0 / (abs(v0.x) + abs(v0.y) + abs(v0.z));
   if (v.z >= 0.) { return v.xy; }
