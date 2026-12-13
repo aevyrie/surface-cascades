@@ -44,16 +44,16 @@ pub fn place_probes(sdf: &SdfFn, bounds: &Bounds, cfg: &ProbeConfig) -> Vec<Leve
             ];
             let mut index = vec![-1i32; dims[0] * dims[1] * dims[2]];
             let (mut pos, mut nrm) = (Vec::new(), Vec::new());
-            let half_diag = s * 0.87;
             for z in 0..dims[2] {
                 for y in 0..dims[1] {
                     for x in 0..dims[0] {
                         let mut p = bounds.min + (Vec3::new(x as f32, y as f32, z as f32) + 0.5) * s;
-                        // a probe per surface cell on the empty side: cells inside solid would place a second probe
-                        // on the same surface (and on faces inside solid, where closed meshes overlap, a probe that sees
-                        // nothing)
+                        // a probe per cell whose centre is on the empty side within one spacing of a surface: along the
+                        // axis nearest the surface normal, consecutive centres' distances differ by at most s, so every
+                        // column of cells has one. Cells inside solid would place a second probe on the same surface
+                        // (and on faces inside solid, where closed meshes overlap, a probe that sees nothing).
                         let d0 = sdf(p);
-                        if d0 <= 0.0 || d0 >= half_diag {
+                        if d0 <= 0.0 || d0 >= s {
                             continue;
                         }
                         for _ in 0..4 {

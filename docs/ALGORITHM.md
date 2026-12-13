@@ -30,7 +30,8 @@ changes every frame (Antialiasing).
 ## Probes and cascades
 
 Level i has probes snapped to surfaces on a grid of spacing sᵢ = s₀·2ⁱ (`snapper.rs`), offset along the normal: one
-per grid cell whose centre lies in empty space within 0.87·sᵢ of a surface, and only inside the scene's probe volumes
+per grid cell whose centre lies in empty space within sᵢ of a surface (every column of cells along the axis nearest
+the surface normal has one), and only inside the scene's probe volumes
 when it has any (boxes that bound the surfaces a camera can see; the field and tracing cover the whole scene). The
 baked field has 1.56 voxels per s₀ (h = 0.64·s₀), so the snapped surfaces are resolved.
 Each probe stores rᵢ² = (4·2ⁱ)² octahedral directions. For each direction it traces the interval
