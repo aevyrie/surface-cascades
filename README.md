@@ -170,8 +170,22 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   the glb views (`cornell-glb`, `test-room-glb` and their `-direct` views) against Cycles references cached in
   `~/.cache/surface-rc/cycles` by the hash of the glb (rebuilt from its script on every run), `tools/cycles_ref.py` and
   the settings, loaded with `REF_FILE` so the renderer computes the same statistics as for the other views; `-direct`
-  references are Cycles' direct light only (`cycles_ref.py --direct`). Animated nodes are
-  still static at their rest pose in surface-rc, so compare at `--time-ms 0`.
+  references are Cycles' direct light only (`cycles_ref.py --direct`). The glb's animation is played by Bevy
+  (`src/gltf_anim.rs`: bevy_gltf clips, paused at the frame time) and poses the animated nodes, which are movers.
+  Every glTF camera is a camera preset by node name (`--room <name>`); the glTF scene's extras `{"sky": [r, g, b]}`
+  are a uniform sky. Occluders must be at least two SDF voxels and one level-0 probe spacing thick
+  (`scene_lib.min_thickness`). `assets/scenes/gi-showcase.glb` (`tools/scenes/gi_showcase.py`) is the GI showcase
+  block with cameras `cove`, `reflector` and `leak` (qgate views `cove-glb`, `reflector-glb`, `leak-glb`).
+  `assets/scenes/city.glb` (`tools/scenes/city.py`) is the large-scale test: a 400 m district at 1:1 scale under a low
+  sun, built from an instanced kit, with human-scale pieces (bench, steps, door and window recesses, bollards,
+  railing, sign, car) as separate meshes; cameras `street`, `alley`, `courtyard`, `rooftop` (qgate views `city-*`)
+  and `fly`, an animated fly-through from the street to the rooftop for benchmarking.
+  `tools/bevy-baseline` (a separate crate: `cargo run --release --manifest-path tools/bevy-baseline/Cargo.toml --
+  <glb> <camera> <time_ms> <out.f32>`) renders the same glb as stock Bevy 3D would (StandardMaterial, shadowed
+  punctual lights, no ambient or GI): an approximation for comparison. Each sphere light gets a point light of the
+  same radius and flux; each rect light gets an approximation: a spot light along its normal, a uniform
+  65 deg cone carrying the rect's flux (pi L A), with no cosine falloff and point shadow maps instead of area
+  shadows.
 - `./reftest.sh` checks the reference is bit-identical across `--sdf` modes and resolutions.
 - `./ab.sh` interleaves whole runs for timing A/Bs; `VIEW_AB='from=>to'` compiles a B view pipeline from a text
   substitution and alternates it frame by frame (same clocks and contention).

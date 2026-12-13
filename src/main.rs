@@ -9,6 +9,8 @@ mod bake;
 mod bloom;
 mod clipmap;
 mod fields;
+#[cfg(not(target_arch = "wasm32"))]
+mod gltf_anim;
 mod gpu_util;
 mod mesh;
 mod movers;
@@ -429,6 +431,12 @@ fn run(args: Args) {
                 exit_condition: if headless { bevy::window::ExitCondition::DontExit } else { bevy::window::ExitCondition::OnAllClosed },
                 ..default()
             })
+            // glTF scenes' animation (gltf_anim.rs) loads the glb through Bevy's asset server: assets/ of the repository
+            .set(AssetPlugin {
+                #[cfg(not(target_arch = "wasm32"))]
+                file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets").into(),
+                ..default()
+            })
             .set(RenderPlugin {
                 // Max adapter features/limits: TIMESTAMP_QUERY for per-pass timings, big storage buffers.
                 render_creation: RenderCreation::Automatic(Box::new(WgpuSettings {
@@ -444,7 +452,12 @@ fn run(args: Args) {
     .insert_resource(ClearColor(Color::BLACK))
     .insert_resource(view_cfg)
     .add_plugins(viewer::ViewerPlugin { frame: frame.clone(), perf: perf.clone() })
-    .add_plugins(render::GiRenderPlugin { frame, perf });
+    .add_plugins(render::GiRenderPlugin { frame: frame.clone(), perf });
+    // glTF scenes: Bevy plays the glb's animation, which poses the movers and the camera
+    #[cfg(not(target_arch = "wasm32"))]
+    if scene.mesh.as_ref().is_some_and(|m| m.path.ends_with(".glb")) {
+        app.add_plugins(gltf_anim::GltfAnimPlugin { path: scene.mesh.as_ref().unwrap().path.to_string(), frame });
+    }
     app.sub_app_mut(RenderApp).insert_resource(init);
     // a render error (e.g. a pipeline over the device limits) quits with an error status, so scripts and CI notice
     if let AppExit::Error(code) = app.run() {

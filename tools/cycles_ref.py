@@ -31,13 +31,28 @@ bpy.ops.wm.read_factory_settings(use_empty=True)
 sc = bpy.context.scene
 sc.render.fps = 100
 bpy.ops.import_scene.gltf(filepath=GLB, import_shading="NORMALS", export_import_convert_lighting_mode="RAW")
+# every glTF animation plays at once (as surface-rc / Bevy play them); the importer makes one action per animation but
+# assigns only the first, so each action goes to the objects its slots name
+for act in bpy.data.actions:
+    for slot in act.slots:
+        ob = bpy.data.objects.get(slot.identifier[2:]) if slot.identifier.startswith("OB") else None
+        if ob is not None and (ob.animation_data is None or ob.animation_data.action is None):
+            ad = ob.animation_data_create()
+            ad.action = act
+            ad.action_slot = slot
 f = TIME_MS / 1000.0 * sc.render.fps / sc.render.fps_base
 sc.frame_set(int(f), subframe=f - int(f))
 
-world = bpy.data.worlds.new("black")
+# environment: the glTF scene's extras {"sky": [r, g, b]} (uniform radiance; the importer keeps them as the Blender
+# scene's custom properties), black without it
+sky = [float(x) for x in sc.get("sky", (0, 0, 0))]
+world = bpy.data.worlds.new("sky")
 world.use_nodes = True
-world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
+bg = world.node_tree.nodes["Background"]
+bg.inputs["Color"].default_value = (*sky, 1)
+bg.inputs["Strength"].default_value = 1.0 if max(sky) > 0 else 0.0
 sc.world = world
+print("SKY", sky)
 
 sc.render.engine = "CYCLES"
 cy = sc.cycles

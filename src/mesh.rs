@@ -4,6 +4,7 @@
 //!   albedo   = baseColorFactor.rgb × average colour of baseColorTexture (sRGB-decoded, alpha-weighted)
 //!   emission = emissiveFactor × average emissiveTexture × KHR_materials_emissive_strength (× emissive_scale)
 //!   rough    = roughnessFactor × average G of metallicRoughnessTexture; metal = metallicFactor (default 1) × average B
+//! Nodes targeted by an animation (with their subtrees) are left out: they are the scene's movers.
 //! Triangles of BLEND materials with alpha < 0.5 or transmission > 0.5 (glass, water) are dropped.
 
 use bevy::math::{Mat4, Vec3};
@@ -221,10 +222,14 @@ pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<Tr
         parent: Mat4,
         buffers: &[Vec<u8>],
         skip: &[bool],
+        animated: &[bool],
         def_mat: u16,
         out: &mut TriMesh,
         skipped: &mut usize,
     ) {
+        if animated[node.index()] {
+            return;
+        }
         let m = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
         if let Some(mesh) = node.mesh() {
             let name = node.name().or(mesh.name()).map_or_else(|| format!("mesh{}", mesh.index()), str::to_string);
@@ -268,12 +273,19 @@ pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<Tr
             }
         }
         for c in node.children() {
-            visit(c, m, buffers, skip, def_mat, out, skipped);
+            visit(c, m, buffers, skip, animated, def_mat, out, skipped);
         }
     }
     let scene = doc.default_scene().or_else(|| doc.scenes().next()).ok_or("glTF: no scene")?;
+    // animated nodes (and what hangs below them) are movers, not static geometry
+    let mut animated = vec![false; doc.nodes().len()];
+    for a in doc.animations() {
+        for c in a.channels() {
+            animated[c.target().node().index()] = true;
+        }
+    }
     for n in scene.nodes() {
-        visit(n, transform, &buffers, &skip, def_mat, &mut out, &mut skipped);
+        visit(n, transform, &buffers, &skip, &animated, def_mat, &mut out, &mut skipped);
     }
     out.parts.retain(|p| p.n_tri > 0);
     println!(

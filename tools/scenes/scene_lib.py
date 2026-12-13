@@ -13,6 +13,11 @@ Conventions:
   samples it directly. Cycles samples emissive geometry as lights too. The sun is a glTF directional light whose
   intensity is irradiance (W/m^2, exported with lighting mode RAW).
 - Diffuse materials have no specular layer (Specular IOR Level 0, exported as KHR_materials_specular): Lambert.
+- Environment: the scene's custom property "sky" = [r, g, b] (exported as the glTF scene's extras) is a uniform sky
+  radiance; without it the sky is black. cycles_ref.py makes it the world colour.
+- Thickness: every occluder between a light and a receiver must be at least two SDF voxels and one level-0 probe
+  spacing thick. surface-rc bakes a glb scene at 256 voxels along the longest side of its bounds, and its level-0
+  probe spacing is 0.0625 m: min_thickness(extent) gives the limit. Thinner walls, shelves or panels leak light.
 - Time: the scene runs at FPS frames per second; frame f is time f / FPS s (surface-rc's time_ms = 1000 f / FPS).
 """
 import math
@@ -21,6 +26,11 @@ import bmesh
 from mathutils import Matrix, Vector
 
 FPS = 100
+
+
+def min_thickness(extent_m):
+    """thinnest legal occluder (m) in a scene whose bounds' longest side is extent_m (see the module docs)"""
+    return max(2.0 * extent_m / 256.0, 0.0625)
 
 
 def B(p):
@@ -102,18 +112,23 @@ def sphere(name, center, r, mat, subdiv=5, extras=None):
     return ob
 
 
-def camera(name, eye, target, vfov_deg=70.0):
-    """Perspective camera at eye looking at target (y-up), vertical field of view, 1280x800."""
-    cam = bpy.data.cameras.new(name)
-    cam.sensor_fit = "VERTICAL"
-    cam.angle_y = math.radians(vfov_deg)
-    cam.clip_start, cam.clip_end = 0.01, 200.0
-    ob = bpy.data.objects.new(name, cam)
-    bpy.context.collection.objects.link(ob)
+def look_at(eye, target):
+    """Blender world matrix of a camera at eye looking at target (y-up points), level (no roll)."""
     fw = (B(target) - B(eye)).normalized()
     rt = fw.cross(Vector((0, 0, 1))).normalized()
     up = rt.cross(fw)
-    ob.matrix_world = Matrix.Translation(B(eye)) @ Matrix((rt, up, -fw)).transposed().to_4x4()
+    return Matrix.Translation(B(eye)) @ Matrix((rt, up, -fw)).transposed().to_4x4()
+
+
+def camera(name, eye, target, vfov_deg=70.0, far=200.0):
+    """Perspective camera at eye looking at target (y-up), vertical field of view, 1280x800, far clip (m)."""
+    cam = bpy.data.cameras.new(name)
+    cam.sensor_fit = "VERTICAL"
+    cam.angle_y = math.radians(vfov_deg)
+    cam.clip_start, cam.clip_end = 0.01, far
+    ob = bpy.data.objects.new(name, cam)
+    bpy.context.collection.objects.link(ob)
+    ob.matrix_world = look_at(eye, target)
     return ob
 
 
@@ -148,6 +163,85 @@ def key_path(ob, pos_of_time, t1_ms, step_frames=1):
     for fc in ob.animation_data.action.fcurves if hasattr(ob.animation_data.action, "fcurves") else []:
         for k in fc.keyframe_points:
             k.interpolation = "LINEAR"
+
+
+def solid_grid(name, xs, ys, zs, solid, face_mat):
+    """The boundary of a union of cells of the rectilinear grid xs x ys x zs (y-up cut coordinates, ascending), as one
+    closed mesh: solid(centre) says whether a cell is solid, face_mat(centre of the empty cell or outside point, axis
+    direction from solid to empty) gives each boundary face's material. For blocks with cavities (rooms carved
+    out of a solid), with no overlapping or coincident interior faces."""
+    nx, ny, nz = len(xs) - 1, len(ys) - 1, len(zs) - 1
+    cut = (xs, ys, zs)
+    def centre(i, j, k):
+        c = []
+        for a, n in zip((i, j, k), cut):
+            c.append((n[a] + n[a + 1]) / 2 if 0 <= a < len(n) - 1 else (n[0] - 1 if a < 0 else n[-1] + 1))
+        return tuple(c)
+    def is_solid(i, j, k):
+        return 0 <= i < nx and 0 <= j < ny and 0 <= k < nz and solid(centre(i, j, k))
+    bm = bmesh.new()
+    verts = {}
+    def v(i, j, k):
+        if (i, j, k) not in verts:
+            verts[(i, j, k)] = bm.verts.new(B((xs[i], ys[j], zs[k])))
+        return verts[(i, j, k)]
+    mats, slot = [], {}
+    for i in range(nx):
+        for j in range(ny):
+            for k in range(nz):
+                if not is_solid(i, j, k):
+                    continue
+                for ax in range(3):
+                    for s in (-1, 1):
+                        n = [i, j, k]
+                        n[ax] += s
+                        if is_solid(*n):
+                            continue
+                        lo = [i, j, k]
+                        if s > 0:
+                            lo[ax] += 1
+                        u, w = [a for a in range(3) if a != ax]
+                        cs = []
+                        for du, dw in ((0, 0), (1, 0), (1, 1), (0, 1)):
+                            c = list(lo)
+                            c[u] += du
+                            c[w] += dw
+                            cs.append(v(*c))
+                        f = bm.faces.new(cs)
+                        d = [0, 0, 0]
+                        d[ax] = s
+                        f.normal_update()
+                        if f.normal.dot(B(d)) < 0:
+                            f.normal_flip()
+                        m = face_mat(centre(*n), tuple(d))
+                        if m.name not in slot:
+                            slot[m.name] = len(mats)
+                            mats.append(m)
+                        f.material_index = slot[m.name]
+    bm.normal_update()
+    return _object(name, bm, mats)
+
+
+def cylinder(name, a, b, r, mat, segments=32):
+    """Closed vertical cylinder of radius r between heights a and b (y-up points on its axis)"""
+    bm = bmesh.new()
+    bmesh.ops.create_cone(bm, cap_ends=True, segments=segments, radius1=r, radius2=r, depth=b[1] - a[1])
+    for vt in bm.verts:
+        vt.co += B(((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2))
+    bm.normal_update()
+    return _object(name, bm, [mat])
+
+
+def instance(src, pos, yaw=0.0, scale=1.0, name=None):
+    """Another object using src's mesh (glTF: another node referencing the same mesh), at y-up pos, turned by yaw about
+    the y axis (local +z then faces (sin yaw, 0, cos yaw)), uniformly scaled."""
+    ob = src.copy()
+    ob.name = name or src.name
+    bpy.context.collection.objects.link(ob)
+    ob.location = B(pos)
+    ob.rotation_euler = (0, 0, yaw)
+    ob.scale = (scale, scale, scale)
+    return ob
 
 
 def export(path):

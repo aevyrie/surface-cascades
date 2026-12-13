@@ -1,25 +1,105 @@
 //! A scene defined entirely by one .glb (`--scene assets/scenes/<name>.glb`, authored by tools/scenes/<name>.py):
-//! geometry and materials through the mesh-scene path (mesh.rs, baked SDF), the camera from the glTF's first camera
-//! node, and the lights:
+//! geometry and materials through the mesh-scene path (mesh.rs, baked SDF), the cameras (the first in node order is
+//! the scene's camera; all of them are camera presets by node name, `--room <name>`), the environment (the glTF
+//! scene's extras `{"sky": [r, g, b]}`: uniform sky radiance, black without it) and the lights:
 //! - nodes tagged `{"light": "rect"}` in their extras: their emissive triangles form a planar rectangle, emitting
 //!   along the triangles' normal with the emissive material's radiance (a RectLight),
 //! - nodes tagged `{"light": "sphere"}`: a sphere (centre and radius from its vertices) with its material's radiance,
 //! - a KHR_lights_punctual directional light: the sun, intensity = irradiance (W/m², exported with lighting mode RAW).
 //! The tagged lights' materials are the scene's `is_direct_light` ids (mesh material index = SDF material id).
-//! Static geometry is the glTF at its rest pose; animated nodes are not movers yet.
+//! Nodes that an animation targets are movers (mesh movers: their triangles in the node's frame, posed each frame
+//! from the glTF animation that Bevy plays, gltf_anim.rs); a tagged sphere light among them moves with its node.
+//! Everything else is static geometry (mesh.rs leaves the animated nodes out).
 
 use super::*;
-use bevy::math::{Mat4, Quat, Vec3};
-use std::sync::OnceLock;
+use crate::fields::MeshSrc;
+use bevy::math::{Mat3, Mat4, Quat, Vec3};
+use std::sync::{Mutex, OnceLock};
+
+/// at most this many movers (the mesh-mover field limit)
+const MAX_MOVERS: usize = 8;
+
+struct MoverSrc {
+    node: String,
+    mesh: MeshSrc,
+    /// sphere light carried by the mover: centre in the node's frame, radius, radiance
+    light: Option<(Vec3, f32, Vec3)>,
+}
 
 struct Loaded {
     uniforms: SceneUniforms,
+    movers: Vec<MoverSrc>,
 }
 
 static LOADED: OnceLock<Loaded> = OnceLock::new();
+/// the movers' current world-from-node poses (rest pose until the animation runs)
+static POSES: Mutex<Vec<(Vec3, Mat3)>> = Mutex::new(Vec::new());
+
+/// the camera's current pose when its node is animated (eye, world-from-camera rotation)
+static CAMERA: Mutex<Option<(Vec3, Mat3)>> = Mutex::new(None);
+static CAMERA_NODE: OnceLock<Option<String>> = OnceLock::new();
+
+/// Name of the camera node when an animation moves it.
+pub fn animated_camera() -> Option<String> {
+    CAMERA_NODE.get().cloned().flatten()
+}
+
+pub fn set_camera(pos: Vec3, rot: Mat3) {
+    *CAMERA.lock().unwrap() = Some((pos, rot));
+}
+
+/// The animated camera's (eye, right, up, forward), once the animation has posed it.
+pub fn camera_basis() -> Option<(Vec3, Vec3, Vec3, Vec3)> {
+    CAMERA.lock().unwrap().map(|(p, r)| (p, r * Vec3::X, r * Vec3::Y, r * -Vec3::Z))
+}
+
+static PRESETS: OnceLock<&'static [(&'static str, CameraConfig)]> = OnceLock::new();
+
+/// The glb's cameras by node name, in node order (scenes::camera_presets: `--room <name>`, I key).
+pub fn presets() -> &'static [(&'static str, CameraConfig)] {
+    PRESETS.get().copied().unwrap_or(&[])
+}
+
+/// A camera at eye looking along fw, orbiting a pivot 1 m ahead (also a known-empty point for the bake's sign).
+fn orbit_at(eye: Vec3, fw: Vec3) -> CameraConfig {
+    CameraConfig { target: eye + fw, yaw: 0.0, pitch: 0.0, dist: 1.0, max_dist: None, eye: Some(eye), bench: &[] }
+}
+
+/// Names of the animated nodes that are movers, in mover order.
+pub fn mover_nodes() -> Vec<String> {
+    LOADED.get().map_or(vec![], |l| l.movers.iter().map(|m| m.node.clone()).collect())
+}
+
+/// Sets mover i's pose (world-from-node translation and rotation; called with the animation's transforms).
+pub fn set_pose(i: usize, pos: Vec3, rot: Mat3) {
+    if let Some(p) = POSES.lock().unwrap().get_mut(i) {
+        *p = (pos, rot);
+    }
+}
+
+fn pose(i: usize) -> Pose {
+    let (pos, rot) = POSES.lock().unwrap()[i];
+    Pose { pos, rot, on: true }
+}
+
+fn mesh(i: usize) -> MeshSrc {
+    let m = &LOADED.get().expect("glTF scene not loaded").movers[i].mesh;
+    MeshSrc { name: m.name.clone(), positions: m.positions.clone(), indices: m.indices.clone(), tri_mat: m.tri_mat.clone() }
+}
+
+const POSE: [fn(&SceneTime) -> Pose; MAX_MOVERS] = [|_| pose(0), |_| pose(1), |_| pose(2), |_| pose(3), |_| pose(4), |_| pose(5), |_| pose(6), |_| pose(7)];
+const MESH: [fn() -> MeshSrc; MAX_MOVERS] = [|| mesh(0), || mesh(1), || mesh(2), || mesh(3), || mesh(4), || mesh(5), || mesh(6), || mesh(7)];
 
 fn bind(_: &SceneTime) -> SceneUniforms {
-    LOADED.get().expect("glTF scene not loaded").uniforms.clone()
+    let l = LOADED.get().expect("glTF scene not loaded");
+    let mut u = l.uniforms.clone();
+    for (i, m) in l.movers.iter().enumerate() {
+        if let Some((c, r, col)) = m.light {
+            let p = pose(i);
+            u.lights.spheres.push(SphereLight { pos: p.pos + p.rot * c, r, col });
+        }
+    }
+    u
 }
 
 fn leak(s: String) -> &'static str {
@@ -81,19 +161,53 @@ pub fn scene(path: &str) -> Scene {
     let (doc, bufs, _) = gltf::import(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut u = SceneUniforms::default();
     let mut direct: Vec<usize> = vec![];
-    let mut cam: Option<(Vec3, Vec3)> = None;
+    // every camera: (node index, name, eye, forward, animated); the first in node order is the scene's camera
+    let mut cams: Vec<(usize, String, Vec3, Vec3, bool)> = vec![];
+    let mut animated = vec![false; doc.nodes().len()];
+    for a in doc.animations() {
+        for c in a.channels() {
+            animated[c.target().node().index()] = true;
+        }
+    }
+    let mut movers: Vec<MoverSrc> = vec![];
+    let mut poses: Vec<(Vec3, Mat3)> = vec![];
     let mut stack: Vec<(gltf::Node, Mat4)> = doc.default_scene().or(doc.scenes().next()).expect("glTF without a scene").nodes().map(|n| (n, Mat4::IDENTITY)).collect();
     while let Some((node, parent)) = stack.pop() {
         let (t, r, s) = node.transform().decomposed();
         let xf = parent * Mat4::from_scale_rotation_translation(Vec3::from_array(s), Quat::from_array(r), Vec3::from_array(t));
-        if node.camera().is_some() && cam.is_none() {
-            cam = Some((xf.transform_point3(Vec3::ZERO), xf.transform_vector3(-Vec3::Z).normalize()));
+        if node.camera().is_some() {
+            let name = node.name().unwrap_or("camera").to_string();
+            cams.push((node.index(), name, xf.transform_point3(Vec3::ZERO), xf.transform_vector3(-Vec3::Z).normalize(), animated[node.index()]));
         }
         if let Some(l) = node.light() {
             if let gltf::khr_lights_punctual::Kind::Directional = l.kind() {
                 u.lights.sun_dir = xf.transform_vector3(Vec3::Z).normalize(); // the light shines along -z
                 u.lights.sun_col = Vec3::from_array(l.color()) * l.intensity();
             }
+        }
+        if animated[node.index()] && node.mesh().is_some() {
+            // a mover: its triangles in its own frame, posed by the animation (rest pose for now)
+            assert!(movers.len() < MAX_MOVERS, "more than {MAX_MOVERS} animated nodes");
+            let local = node_tris(&node, Mat4::IDENTITY, &bufs);
+            let mut src = MeshSrc { name: node.name().unwrap_or("mover").to_string(), positions: vec![], indices: vec![], tri_mat: vec![] };
+            for (k, t) in local.iter().enumerate() {
+                src.positions.extend(t.0);
+                src.indices.push([3 * k as u32, 3 * k as u32 + 1, 3 * k as u32 + 2]);
+                src.tri_mat.push(t.1 as u16);
+            }
+            let tagged = node.extras().as_ref().is_some_and(|x| x.get().contains("\"sphere\""));
+            let light = tagged.then(|| {
+                let em: Vec<Vec3> = local.iter().filter(|t| t.2.max_element() > 0.0).flat_map(|t| t.0).collect();
+                let c = em.iter().sum::<Vec3>() / em.len() as f32;
+                (c, em.iter().map(|p| (*p - c).length()).fold(0.0, f32::max), local.iter().find(|t| t.2.max_element() > 0.0).unwrap().2)
+            });
+            if tagged {
+                direct.extend(local.iter().filter(|t| t.2.max_element() > 0.0).map(|t| t.1));
+            }
+            let (_, rot, pos) = xf.to_scale_rotation_translation();
+            poses.push((pos, Mat3::from_quat(rot)));
+            movers.push(MoverSrc { node: src.name.clone(), mesh: src, light });
+            continue;
         }
         let tag = node.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok()).and_then(|v| v.get("light")?.as_str().map(String::from));
         if let Some(tag) = tag {
@@ -120,30 +234,57 @@ pub fn scene(path: &str) -> Scene {
     }
     direct.sort();
     direct.dedup();
-    let (eye, fw) = cam.expect("glTF scene without a camera");
+    cams.sort_by_key(|c| c.0);
+    // environment: the scene's extras {"sky": [r, g, b]}, uniform radiance in every direction (black without it)
+    let sky = doc
+        .default_scene()
+        .or(doc.scenes().next())
+        .and_then(|sc| sc.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok()))
+        .and_then(|v| Some(Vec3::new(v["sky"][0].as_f64()? as f32, v["sky"][1].as_f64()? as f32, v["sky"][2].as_f64()? as f32)))
+        .unwrap_or(Vec3::ZERO);
+    let (_, ref name0, eye, fw, anim0) = *cams.first().expect("glTF scene without a camera");
+    let _ = CAMERA_NODE.set(anim0.then(|| name0.clone()));
+    let presets: Vec<(&'static str, CameraConfig)> = cams.iter().map(|(_, n, e, f, _)| (&*leak(n.clone()), orbit_at(*e, *f))).collect();
+    let _ = PRESETS.set(presets.leak());
     let ids = if direct.is_empty() { "false".to_string() } else { direct.iter().map(|i| format!("abs(id - {i}.) < .5")).collect::<Vec<_>>().join(" || ") };
+    let dynamic = if movers.is_empty() { "vec2f(1e9, -1.)" } else { "sdf_mesh_movers(p)" };
     let wgsl = leak(format!(
         "fn scene_static(p: vec3f) -> vec2f {{ return sdf_baked(p); }}\n\
-         fn scene_dynamic(p: vec3f) -> vec2f {{ return vec2f(1e9, -1.); }}\n\
+         fn scene_dynamic(p: vec3f) -> vec2f {{ return {dynamic}; }}\n\
          fn material(p: vec3f, id: f32) -> Material {{ return mesh_material(id); }}\n\
          fn is_direct_light(id: f32) -> bool {{ return {ids}; }}\n\
-         fn sky(d: vec3f) -> vec3f {{ return vec3f(0.); }}\n"
+         fn sky(d: vec3f) -> vec3f {{ return vec3f({}, {}, {}); }}\n",
+        sky.x, sky.y, sky.z
     ));
     println!("glTF scene {path}: camera {eye:?} -> {fw:?}, {} rect / {} sphere lights, direct ids {direct:?}, rects {:?}, spheres {:?}", u.lights.rects.len(), u.lights.spheres.len(), u.lights.rects, u.lights.spheres);
-    let _ = LOADED.set(Loaded { uniforms: u });
+    let mover_defs: Vec<MoverDef> = movers
+        .iter()
+        .enumerate()
+        .map(|(i, m)| MoverDef {
+            name: leak(m.node.clone()),
+            mat: m.mesh.tri_mat[0] as f32,
+            bounds: None,
+            sdf: None,
+            pose: POSE[i],
+            s0: None,
+            offset: None,
+            mesh: Some(MESH[i]),
+        })
+        .collect();
+    *POSES.lock().unwrap() = poses;
+    let _ = LOADED.set(Loaded { uniforms: u, movers });
     let path = leak(path.to_string());
     Scene {
         key: path,
         name: path,
         bounds: Bounds { min: Vec3::ZERO, size: Vec3::ZERO }, // from the mesh
         probes: ProbeConfig::default(),
-        // orbit pivot 1 m ahead of the camera (also a known-empty point for the bake's sign)
-        camera: CameraConfig { target: eye + fw, yaw: 0.0, pitch: 0.0, dist: 1.0, max_dist: None, eye: Some(eye), bench: &[] },
+        camera: orbit_at(eye, fw),
         sdf: |_| 1e9,
         mesh: Some(MeshSpec { path, scale: 1.0, offset: Vec3::ZERO, sdf_res: 256, outside: &[], emissive_scale: 1.0, clip_voxel: None }),
         wgsl,
         bind,
         sdf_voxel: None,
-        movers: vec![],
+        movers: mover_defs,
     }
 }
