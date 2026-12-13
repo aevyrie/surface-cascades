@@ -465,8 +465,8 @@ impl Solver {
                 &[1, 3, 8, 12, 13, 14],
             )
         };
-        if let Some(b) = init.baked.as_ref().filter(|b| b.mat.is_empty()) {
-            // the bake writes the material volume, so group 0 must not bind it: use 1×1×1 dummies there
+        if let Some(b) = init.baked.as_ref().filter(|b| b.dist.is_empty()) {
+            // the bake writes the baked volumes, so group 0 must not bind them: use 1×1×1 dummies there
             let (dv, dm, _) = baked_textures(device, queue, None);
             let (dvv, dmv) = (dv.create_view(&Default::default()), dm.create_view(&Default::default()));
             let g0_dummy = bind_group_skip(
@@ -496,7 +496,7 @@ impl Solver {
                 ],
                 &[1, 3, 8, 12, 13, 14],
             );
-            bake_ids(device, queue, &prelude, &g0_layout, &g0_dummy, b, &sdf_mat);
+            bake_static(device, queue, &prelude, &g0_layout, &g0_dummy, b, &sdf_vol, &sdf_mat);
         }
         let g0 = mk_g0("g0", &irr, &rad);
         let g0_casc = mk_g0("g0 casc", &irr, &dummy);
@@ -844,8 +844,8 @@ impl Solver {
     }
 }
 
-/// 3D textures for the baked field (1×1×1 dummies without one). The material volume is R32Uint; when the provider
-/// has no ids (analytic scenes) it is left zeroed and filled by `bake_ids` on the GPU.
+/// 3D textures for the baked field (1×1×1 dummies without one): distance R16Float, material R32Uint. When the
+/// provider has no voxel data (analytic scenes) they are left zeroed and filled by `bake_static` on the GPU.
 fn baked_textures(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -867,12 +867,12 @@ fn baked_textures(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | extra,
         view_formats: &[],
     };
-    let vol = device.create_texture_with_data(
-        queue,
-        &desc("sdf vol", wgpu::TextureFormat::R16Float, wgpu::TextureUsages::empty()),
-        wgpu::util::TextureDataOrder::LayerMajor,
-        bytemuck::cast_slice(dist),
-    );
+    let vdesc = desc("sdf vol", wgpu::TextureFormat::R16Float, wgpu::TextureUsages::empty());
+    let vol = if dist.is_empty() {
+        device.create_texture(&vdesc)
+    } else {
+        device.create_texture_with_data(queue, &vdesc, wgpu::util::TextureDataOrder::LayerMajor, bytemuck::cast_slice(dist))
+    };
     let mdesc = desc("sdf mat", wgpu::TextureFormat::R32Uint, wgpu::TextureUsages::STORAGE_BINDING);
     let mat = match b {
         Some(b) if !b.mat.is_empty() => {
@@ -883,14 +883,16 @@ fn baked_textures(
     (vol, mat, params)
 }
 
-/// GPU bake of scene_static's material id into `mat` (analytic scenes in baked mode).
-fn bake_ids(
+/// GPU bake of scene_static into the baked volumes (analytic scenes in baked mode): distance into `vol`, material id
+/// into `mat`. In z slabs: each dispatch writes its distances to a slab buffer that is then copied into `vol`.
+fn bake_static(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     prelude: &Prelude,
     g0_layout: &wgpu::BindGroupLayout,
     g0_dummy: &wgpu::BindGroup,
     b: &crate::sdf::BakedGpu,
+    vol: &wgpu::Texture,
     mat: &wgpu::Texture,
 ) {
     #[repr(C)]
@@ -898,24 +900,41 @@ fn bake_ids(
     struct BakeParams {
         min_h: [f32; 4],
         dims: [u32; 4],
+        slab: [u32; 4],
     }
-    let u = uniform_init(device, "bake ids", &BakeParams { min_h: [b.min.x, b.min.y, b.min.z, b.h], dims: [b.dims[0], b.dims[1], b.dims[2], 0] });
+    /// slab buffer size (within WebGPU's default storage binding limit)
+    const SLAB_BYTES: u64 = 64 << 20;
+    let [nx, ny, nz] = b.dims;
+    // slab rows: nx f16 distances, padded to the copy's row alignment
+    let row = (nx * 2).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let slab_nz = ((SLAB_BYTES / (row as u64 * ny as u64)) as u32).clamp(1, nz);
+    let buf = storage_zeroed(device, "sdf bake slab", row as u64 * ny as u64 * slab_nz as u64);
     let mut tex_entry = storage_tex_entry(1, wgpu::TextureFormat::R32Uint);
     if let wgpu::BindingType::StorageTexture { view_dimension, .. } = &mut tex_entry.ty {
         *view_dimension = wgpu::TextureViewDimension::D3;
     }
-    let l1 = layout(device, "bake ids group1", &[uniform_entry(0), tex_entry]);
+    let l1 = layout(device, "sdf bake group1", &[uniform_entry(0), tex_entry, storage_entry(2, false)]);
     let view = mat.create_view(&Default::default());
-    let bg = bind_group(device, "bake ids", &l1, &[u.as_entire_binding(), wgpu::BindingResource::TextureView(&view)]);
     let p = prelude.clone();
-    let pipe = compute_pipeline(device, "bake ids", move || format!("{}\n{}", p.text(), src("sdf_bake_ids.wgsl")), &[g0_layout, &l1]).get().expect("bake ids pipeline");
+    let pipe = compute_pipeline(device, "sdf bake", move || format!("{}\n{}", p.text(), src("sdf_bake.wgsl")), &[g0_layout, &l1]).get().expect("sdf bake pipeline");
     let mut enc = device.create_command_encoder(&Default::default());
-    {
-        let mut pass = enc.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipe);
-        pass.set_bind_group(0, g0_dummy, &[]);
-        pass.set_bind_group(1, &bg, &[]);
-        pass.dispatch_workgroups(b.dims[0].div_ceil(4), b.dims[1].div_ceil(4), b.dims[2].div_ceil(4));
+    for z0 in (0..nz).step_by(slab_nz as usize) {
+        let n = slab_nz.min(nz - z0);
+        let params = BakeParams { min_h: [b.min.x, b.min.y, b.min.z, b.h], dims: [nx, ny, nz, row / 4], slab: [z0, 0, 0, 0] };
+        let u = uniform_init(device, "sdf bake", &params);
+        let bg = bind_group(device, "sdf bake", &l1, &[u.as_entire_binding(), wgpu::BindingResource::TextureView(&view), buf.as_entire_binding()]);
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, g0_dummy, &[]);
+            pass.set_bind_group(1, &bg, &[]);
+            pass.dispatch_workgroups(nx.div_ceil(2).div_ceil(4), ny.div_ceil(4), n.div_ceil(4));
+        }
+        enc.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(ny) } },
+            wgpu::TexelCopyTextureInfo { texture: vol, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: z0 }, aspect: wgpu::TextureAspect::All },
+            wgpu::Extent3d { width: nx, height: ny, depth_or_array_layers: n },
+        );
     }
     queue.submit([enc.finish()]);
 }
