@@ -42,6 +42,8 @@ VIEWS = {
     "reflector": ["--scene", "gi-showcase", "--room", "reflector"],
     "leak-open": ["--scene", "gi-showcase", "--room", "leak"],
     "leak-closed": ["--scene", "gi-showcase", "--room", "leak", "--freeze-time", "6500"],
+    # glossy and metal materials: the roughness strip (0.05 to 0.9) on a semi-polished floor
+    "gallery": ["--scene", "gallery"],
     # cornell's orbiting sphere (a mover) next to the green wall, filling the view
     "sphere": ["--scene", "cornell", "--freeze-time", "0", "--target", "0.6,1.45,0", "--dist", "0.55", "--pitch", "-0.3"],
 }

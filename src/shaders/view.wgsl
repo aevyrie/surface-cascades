@@ -78,15 +78,60 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
   }
   return acc;
 }
-// Diffuse-only shading of a secondary hit (reflection rays).
-fn refl_hit(ro: vec3f, rd: vec3f) -> vec3f {
-  let t = trace(ro, rd, 0., frame.t_max);
-  if (t < 0.) { return sky(rd); }
-  let q = ro + rd * t; let m = map(q); let n = calc_n(q); let mat = material(q, m.y);
-  let qn = q + n * .005;
-  return mat.em + mat.alb * (1. - mat.metal * .5) / PI * (irr_at(qn, n, true) + direct_light(qn, n));
+// ---- specular lobe ---------------------------------------------------------------------------------------------
+// Incoming radiance prefiltered over the GGX reflection lobe around R, split like the near field splits irradiance:
+// cascade level c (fractional lc) is the level whose direction texel (.89 / 2^c rad, bilinear) is as wide as the lobe
+// (FWHM 2.5 a), so beyond its start t_c the lobe reads level c's merged radiance. Over [0, t_c) a cone of half-angle
+// 1.25 a is sphere-traced along R: a hit is shaded, and a miss that passed within the cone's radius of a surface
+// covers that fraction of the lobe with the surface's radiance at the closest approach. Lobes narrower than the top
+// level's texel trace to t_max (the sky beyond); lobes wider than level 0's are irradiance. Hits and the cone's
+// occluders drop is_direct_light emission (direct_spec gives those lights' highlights), as cascade hits do.
+fn lobe_hit(q: vec3f) -> vec3f {
+  let m = map(q); let mat = material(q, m.y);
+  var L = select(mat.em, vec3f(0.), is_direct_light(m.y));
+  if (dot(mat.alb, mat.alb) > 0.) {
+    let nq = calc_n(q); let qn = q + nq * .01;
+    g_hit_frac = true; let Ed = direct_light(qn, nq); g_hit_frac = false;
+    L += mat.alb * (1. - mat.metal * .5) / PI * (irr_at(qn, nq, false) + Ed);
+  }
+  return L;
 }
-const REFL_MAX: f32 = .4;
+fn lobe_start(k: i32) -> f32 { return select(frame.t_max, lvl.c[k].y, k < lvl.num.x); }
+fn lobe_beyond(k: i32, p: vec3f, n: vec3f, R: vec3f) -> vec3f {
+  if (k >= lvl.num.x) { return sky(R); }
+  return rad_level(k, p, n, R).rgb;
+}
+fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
+  let a = rough * rough; let lobe = max(2.5 * a, .01);
+  let lf = log2(.89 / lobe);
+  if (lf <= -1.) { return irr_at(p, n, false) / PI; }
+  let nl = lvl.num.x;
+  let lc = clamp(lf, lod_level(p), f32(nl));
+  let c0 = i32(floor(lc)); let fr = lc - f32(c0); let c1 = min(c0 + 1, nl);
+  var Lb = lobe_beyond(c0, p, n, R);
+  if (fr > .001) { Lb = mix(Lb, lobe_beyond(c1, p, n, R), fr); }
+  var L = Lb;
+  let t_end = select(0., mix(lobe_start(c0), lobe_start(c1), fr), frame.refl > .5);
+  if (t_end > 0.) {
+    let ro = p + n * .01; let tc = 1.25 * a;
+    var t = 0.; var hmin = 1.; var tq = -1.; var dq = 0.; var hit = false;
+    for (var i = 0; i < 160; i++) {
+      let d = map(ro + R * t).x;
+      if (d < max(.002, 5e-4 * t)) { hit = true; break; }
+      let h = d / (tc * t + 1e-6);
+      if (h < hmin) { hmin = h; tq = t; dq = d; }
+      t += max(d, .001);
+      if (t >= t_end) { break; }
+    }
+    if (hit) { L = lobe_hit(ro + R * t); }
+    else if (hmin < 1.) {
+      let q = ro + R * tq; let cov = 1. - smoothstep(0., 1., hmin);
+      L = mix(Lb, lobe_hit(q - calc_n(q) * dq), cov);
+    }
+  }
+  if (lf < 0.) { L = mix(L, irr_at(p, n, false) / PI, -lf); }
+  return L;   // analytic lights are not included (direct_spec adds their highlights)
+}
 
 // ---- near-field indirect diffuse ("cascade -1", vu.near.x) ------------------------------------------------------
 // 1: the pixel is cascade level -1 over [0, d0), d0 = near_dist x start of level k = near_level(p), merged with
@@ -357,15 +402,9 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   let F0 = mix(vec3f(.04), mat.alb, mat.metal);
   let ab = env_brdf(mat.rough, NoV); let spec_w = F0 * ab.x + ab.y;
   let kd = mat.alb * (1. - mat.metal) * (1. - (.04 * ab.x + ab.y));               // energy left for the diffuse lobe
-  let R = reflect(rd, n);
   var Li = vec3f(0.);
-  if (!DIRECT_ONLY) { Li = radiance_at(pn, n, R, mat.rough); }
-  var w = 0.;
-  if (!DIRECT_ONLY && frame.refl > .5 && mat.rough < REFL_MAX) {
-    w = 1. - smoothstep(REFL_MAX * .25, REFL_MAX, mat.rough);
-    Li = mix(Li, refl_hit(pn + n * .01, R), w);
-  }
-  *spec_out = spec_w * Li + direct_spec(pn, n, V, F0, mat.rough) * (1. - w);
+  if (!DIRECT_ONLY) { Li = spec_radiance(pn, n, reflect(rd, n), mat.rough); }
+  *spec_out = spec_w * Li + direct_spec(pn, n, V, F0, mat.rough);
   return mat.em + kd / PI * E + *spec_out;
 }
 fn hue(h: f32) -> vec3f { return clamp(abs(fract(h + vec3f(0., 2. / 3., 1. / 3.)) * 6. - 3.) - 1., vec3f(0.), vec3f(1.)); }

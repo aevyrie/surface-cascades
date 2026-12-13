@@ -1,7 +1,7 @@
 # Algorithm
 
 What each part computes, the approximation it makes, and the error that approximation introduces. A change to the
-renderer names the error term it reduces (E1–E10 below) and shows it against the path-traced reference:
+renderer names the error term it reduces (E1–E11 below) and shows it against the path-traced reference:
 `tools/qgate.py` (relL1, gradL1 and the brightness ratio per view of the scene set) and `tools/invariants.py`.
 
 ## Quantity estimated
@@ -11,8 +11,8 @@ Outgoing radiance at the primary hit x toward the eye:
     L(x, ωo) = Le(x) + ∫ f(x, ωi, ωo) Li(x, ωi) cos θi dωi
 
 The integral splits into direct light (analytic lights, sun) and indirect light. Indirect diffuse is the
-irradiance E(x, n), estimated from radiance cascades. Indirect specular is the cascade radiance in the reflected
-lobe, with an optional reflection ray. Li at a ray hit q is the hit's emission plus its direct light plus its
+irradiance E(x, n), estimated from radiance cascades. Indirect specular is the radiance prefiltered over the
+reflected GGX lobe: a cone trace near the surface, cascade radiance beyond (Specular lobe). Li at a ray hit q is the hit's emission plus its direct light plus its
 diffuse bounce, ρ/π · E(q, n_q). E(q) is read from the previous frame's probes, so each frame adds one bounce.
 
 ## Geometry
@@ -151,6 +151,26 @@ interpolation would blur or leak through), or carry too little weight, the hit m
 - **E8, shadow approximation.** Penumbrae are estimated from the SDF's minimum distance along the ray, so their
   width and contact hardness are approximate. At probe-ray hits, visibility is interpolated from cascade-0 probes
   where they agree within 0.1. E1 adds to this.
+
+## Specular lobe
+
+The split-sum specular term needs the incoming radiance averaged over the reflected GGX lobe about R = reflect(−V, n).
+Its width is taken as the lobe's full width at half maximum, 2.5 α (α = roughness²). Like the near field, the lobe is
+split by distance at the start t_c of a cascade level c: the level whose direction texel (0.89 / 2ᶜ rad, read
+bilinearly) is as wide as the lobe, c = log2(0.89 / 2.5 α), fractional, clamped to the level kept at the pixel. Beyond
+t_c the lobe reads level c's merged radiance in direction R; a fractional c interpolates both t_c and the radiance
+between the two levels around it. Over [0, t_c) a cone of half-angle 1.25 α is sphere-traced along R. A hit is shaded
+(emission, direct light with probe-interpolated visibility, cascade irradiance). A miss that passed within the cone's
+radius of a surface covers the lobe by the fraction 1 − smoothstep(0, 1, d / r) at its closest approach and takes the
+radiance of the surface there for that fraction. Since t_c · 0.89 / 2ᶜ ≈ 1.7 s₀ at every level, the traced cone ends
+where its footprint reaches the probes' resolution: a mirror traces to t_max (the sky beyond), and rougher lobes trace
+shorter rays. Lobes wider than level 0's texel fade to the irradiance E / π. The traced hits drop the emission of
+`is_direct_light` surfaces, as cascade hits do; the analytic GGX highlight (`direct_spec`) carries those lights.
+
+- **E11, specular prefiltering.** The traced part blurs only occluder silhouettes (cone coverage, outward from the
+  silhouette); detail on a hit surface, such as a shadow edge, stays sharp over a footprint up to about 1.7 s₀.
+  Beyond t_c the blur is level c's bilinear texel, a tent rather than the GGX shape, with the parallax of E4.
+  Analytic lights reflect as the GGX highlight of a disc of the same area.
 
 ## Feedback
 
