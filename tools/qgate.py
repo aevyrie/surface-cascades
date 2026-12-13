@@ -22,7 +22,9 @@ uniforms, sample count: REF_KEY / REF_CACHE / REF_DUMP in reference.rs), so late
 converged image and only a change to what the reference sees traces it again.
 Before rendering it runs the shader lint (cargo test shaders::tests): WGSL that browsers reject fails the gate.
 """
-import hashlib, json, os, re, subprocess, sys, tempfile, time
+import array
+import hashlib
+import json, operator, os, re, subprocess, sys, tempfile, time
 
 import gpulock
 
@@ -48,10 +50,11 @@ VIEWS = {
 # glTF scenes (tools/scenes/<scene>.py -> assets/scenes/<scene>.glb) against Cycles: view -> (scene, camera).
 # Their reference is the Cycles render of the glb (tools/cycles_ref.py), cached by the hash of the glb, the render
 # script and its settings, and loaded with REF_FILE. Movers stay at their rest pose in surface-rc for now: time 0.
-GLB = {"cornell-glb": ("cornell", "front"), "test-room-glb": ("test-room", "main")}
+GLB = {"cornell-glb": ("cornell", "front"), "test-room-glb": ("test-room", "main"),
+       "cove-glb": ("gi-showcase", "cove"), "reflector-glb": ("gi-showcase", "reflector"), "leak-glb": ("gi-showcase", "leak")}
 GLB_TIME_MS = 0
 for _v, (_s, _c) in GLB.items():
-    VIEWS[_v] = ["--scene", f"assets/scenes/{_s}.glb", "--freeze-time", str(GLB_TIME_MS)]
+    VIEWS[_v] = ["--scene", f"assets/scenes/{_s}.glb", "--room", _c, "--freeze-time", str(GLB_TIME_MS)]
 BLENDER = os.environ.get("BLENDER", "blender")
 CYCLES_CACHE = os.path.expanduser("~/.cache/surface-rc/cycles")
 # --direct: the direct term alone (RC --vskip indirect: emission + direct light, no probes, near field or reflection
@@ -64,7 +67,11 @@ SURFACE = {"sphere"}
 # one render, reference trace included (gi-showcase views trace in about 2.5 min)
 RUN_TIMEOUT_S = 1800
 # Cycles samples per pixel of the glb views' references (seed-to-seed relL1 about .02 per pixel on cornell)
-CYCLES_SPP = 4096
+# Cycles reference samples: at 1024 spp its own per-pixel noise (relL1 ~0.02) is well under the renderer's error, and
+# a fixed reference cancels out of A/B deltas. Rendered in chunks of CYCLES_CHUNK samples with different seeds, each
+# under its own GPU lock, so other runs interleave; the chunks are averaged.
+CYCLES_SPP = 1024
+CYCLES_CHUNK = 256
 
 
 def others():
@@ -138,9 +145,18 @@ def cycles_ref(v, spp):
     if not os.path.exists(ref):
         print(f"  rendering the {v} Cycles reference ({spp} spp, cached)", file=sys.stderr, flush=True)
         t = time.time()
-        with gpulock.gpu():
-            blender([os.path.join(ROOT, "tools", "cycles_ref.py"), "--", glb, out + ".tmp", "--spp", str(spp), "--res",
-                     "640x400", "--time-ms", str(GLB_TIME_MS), "--cameras", cam] + (["--direct"] if direct else []))
+        acc = None
+        for i in range(spp // CYCLES_CHUNK):
+            part = os.path.join(out + ".tmp", str(i))
+            with gpulock.gpu():
+                blender([os.path.join(ROOT, "tools", "cycles_ref.py"), "--", glb, part, "--spp", str(CYCLES_CHUNK), "--seed",
+                         str(i), "--res", "640x400", "--time-ms", str(GLB_TIME_MS), "--cameras", cam] + (["--direct"] if direct else []))
+            a = array.array("f", open(os.path.join(part, cam + ".f32"), "rb").read())
+            acc = a if acc is None else array.array("f", map(operator.add, acc, a))
+        n = spp // CYCLES_CHUNK
+        avg = array.array("f", (x / n if k % 4 != 3 else x for k, x in enumerate(acc)))  # alpha: summed spp
+        with open(os.path.join(out + ".tmp", cam + ".f32"), "wb") as f:
+            avg.tofile(f)
         os.replace(out + ".tmp", out)
         print(f"  rendered in {time.time() - t:.0f} s", file=sys.stderr, flush=True)
     return ref

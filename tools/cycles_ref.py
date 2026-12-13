@@ -34,10 +34,16 @@ bpy.ops.import_scene.gltf(filepath=GLB, import_shading="NORMALS", export_import_
 f = TIME_MS / 1000.0 * sc.render.fps / sc.render.fps_base
 sc.frame_set(int(f), subframe=f - int(f))
 
-world = bpy.data.worlds.new("black")
+# environment: the glTF scene's extras {"sky": [r, g, b]} (uniform radiance; the importer keeps them as the Blender
+# scene's custom properties), black without it
+sky = [float(x) for x in sc.get("sky", (0, 0, 0))]
+world = bpy.data.worlds.new("sky")
 world.use_nodes = True
-world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.0
+bg = world.node_tree.nodes["Background"]
+bg.inputs["Color"].default_value = (*sky, 1)
+bg.inputs["Strength"].default_value = 1.0 if max(sky) > 0 else 0.0
 sc.world = world
+print("SKY", sky)
 
 sc.render.engine = "CYCLES"
 cy = sc.cycles

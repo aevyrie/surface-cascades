@@ -1,0 +1,16 @@
+# Plain-Bevy baseline for the glTF test scenes: what stock Bevy 3D (StandardMaterial, shadowed punctual lights, no
+# GI) renders from the same .glb. A separate crate so surface-rc's own Bevy features stay as they are.
+[package]
+name = "bevy-baseline"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["3d", "bevy_gltf", "gltf_animation", "hdr"] }
+serde_json = "1"
+
+[profile.release]
+debug = false

@@ -1,6 +1,7 @@
 //! A scene defined entirely by one .glb (`--scene assets/scenes/<name>.glb`, authored by tools/scenes/<name>.py):
-//! geometry and materials through the mesh-scene path (mesh.rs, baked SDF), the camera from the glTF's first camera
-//! node, and the lights:
+//! geometry and materials through the mesh-scene path (mesh.rs, baked SDF), the cameras (the first in node order is
+//! the scene's camera; all of them are camera presets by node name, `--room <name>`), the environment (the glTF
+//! scene's extras `{"sky": [r, g, b]}`: uniform sky radiance, black without it) and the lights:
 //! - nodes tagged `{"light": "rect"}` in their extras: their emissive triangles form a planar rectangle, emitting
 //!   along the triangles' normal with the emissive material's radiance (a RectLight),
 //! - nodes tagged `{"light": "sphere"}`: a sphere (centre and radius from its vertices) with its material's radiance,
@@ -50,6 +51,18 @@ pub fn set_camera(pos: Vec3, rot: Mat3) {
 /// The animated camera's (eye, right, up, forward), once the animation has posed it.
 pub fn camera_basis() -> Option<(Vec3, Vec3, Vec3, Vec3)> {
     CAMERA.lock().unwrap().map(|(p, r)| (p, r * Vec3::X, r * Vec3::Y, r * -Vec3::Z))
+}
+
+static PRESETS: OnceLock<&'static [(&'static str, CameraConfig)]> = OnceLock::new();
+
+/// The glb's cameras by node name, in node order (scenes::camera_presets: `--room <name>`, I key).
+pub fn presets() -> &'static [(&'static str, CameraConfig)] {
+    PRESETS.get().copied().unwrap_or(&[])
+}
+
+/// A camera at eye looking along fw, orbiting a pivot 1 m ahead (also a known-empty point for the bake's sign).
+fn orbit_at(eye: Vec3, fw: Vec3) -> CameraConfig {
+    CameraConfig { target: eye + fw, yaw: 0.0, pitch: 0.0, dist: 1.0, max_dist: None, eye: Some(eye), bench: &[] }
 }
 
 /// Names of the animated nodes that are movers, in mover order.
@@ -148,7 +161,8 @@ pub fn scene(path: &str) -> Scene {
     let (doc, bufs, _) = gltf::import(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut u = SceneUniforms::default();
     let mut direct: Vec<usize> = vec![];
-    let mut cam: Option<(Vec3, Vec3)> = None;
+    // every camera: (node index, name, eye, forward, animated); the first in node order is the scene's camera
+    let mut cams: Vec<(usize, String, Vec3, Vec3, bool)> = vec![];
     let mut animated = vec![false; doc.nodes().len()];
     for a in doc.animations() {
         for c in a.channels() {
@@ -161,9 +175,9 @@ pub fn scene(path: &str) -> Scene {
     while let Some((node, parent)) = stack.pop() {
         let (t, r, s) = node.transform().decomposed();
         let xf = parent * Mat4::from_scale_rotation_translation(Vec3::from_array(s), Quat::from_array(r), Vec3::from_array(t));
-        if node.camera().is_some() && cam.is_none() {
-            cam = Some((xf.transform_point3(Vec3::ZERO), xf.transform_vector3(-Vec3::Z).normalize()));
-            let _ = CAMERA_NODE.set(animated[node.index()].then(|| node.name().unwrap_or("camera").to_string()));
+        if node.camera().is_some() {
+            let name = node.name().unwrap_or("camera").to_string();
+            cams.push((node.index(), name, xf.transform_point3(Vec3::ZERO), xf.transform_vector3(-Vec3::Z).normalize(), animated[node.index()]));
         }
         if let Some(l) = node.light() {
             if let gltf::khr_lights_punctual::Kind::Directional = l.kind() {
@@ -220,7 +234,18 @@ pub fn scene(path: &str) -> Scene {
     }
     direct.sort();
     direct.dedup();
-    let (eye, fw) = cam.expect("glTF scene without a camera");
+    cams.sort_by_key(|c| c.0);
+    // environment: the scene's extras {"sky": [r, g, b]}, uniform radiance in every direction (black without it)
+    let sky = doc
+        .default_scene()
+        .or(doc.scenes().next())
+        .and_then(|sc| sc.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok()))
+        .and_then(|v| Some(Vec3::new(v["sky"][0].as_f64()? as f32, v["sky"][1].as_f64()? as f32, v["sky"][2].as_f64()? as f32)))
+        .unwrap_or(Vec3::ZERO);
+    let (_, ref name0, eye, fw, anim0) = *cams.first().expect("glTF scene without a camera");
+    let _ = CAMERA_NODE.set(anim0.then(|| name0.clone()));
+    let presets: Vec<(&'static str, CameraConfig)> = cams.iter().map(|(_, n, e, f, _)| (&*leak(n.clone()), orbit_at(*e, *f))).collect();
+    let _ = PRESETS.set(presets.leak());
     let ids = if direct.is_empty() { "false".to_string() } else { direct.iter().map(|i| format!("abs(id - {i}.) < .5")).collect::<Vec<_>>().join(" || ") };
     let dynamic = if movers.is_empty() { "vec2f(1e9, -1.)" } else { "sdf_mesh_movers(p)" };
     let wgsl = leak(format!(
@@ -228,7 +253,8 @@ pub fn scene(path: &str) -> Scene {
          fn scene_dynamic(p: vec3f) -> vec2f {{ return {dynamic}; }}\n\
          fn material(p: vec3f, id: f32) -> Material {{ return mesh_material(id); }}\n\
          fn is_direct_light(id: f32) -> bool {{ return {ids}; }}\n\
-         fn sky(d: vec3f) -> vec3f {{ return vec3f(0.); }}\n"
+         fn sky(d: vec3f) -> vec3f {{ return vec3f({}, {}, {}); }}\n",
+        sky.x, sky.y, sky.z
     ));
     println!("glTF scene {path}: camera {eye:?} -> {fw:?}, {} rect / {} sphere lights, direct ids {direct:?}, rects {:?}, spheres {:?}", u.lights.rects.len(), u.lights.spheres.len(), u.lights.rects, u.lights.spheres);
     let mover_defs: Vec<MoverDef> = movers
@@ -253,8 +279,7 @@ pub fn scene(path: &str) -> Scene {
         name: path,
         bounds: Bounds { min: Vec3::ZERO, size: Vec3::ZERO }, // from the mesh
         probes: ProbeConfig::default(),
-        // orbit pivot 1 m ahead of the camera (also a known-empty point for the bake's sign)
-        camera: CameraConfig { target: eye + fw, yaw: 0.0, pitch: 0.0, dist: 1.0, max_dist: None, eye: Some(eye), bench: &[] },
+        camera: orbit_at(eye, fw),
         sdf: |_| 1e9,
         mesh: Some(MeshSpec { path, scale: 1.0, offset: Vec3::ZERO, sdf_res: 256, outside: &[], emissive_scale: 1.0, clip_voxel: None }),
         wgsl,

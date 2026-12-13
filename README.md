@@ -170,8 +170,16 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   the glb views (`cornell-glb`, `test-room-glb` and their `-direct` views) against Cycles references cached in
   `~/.cache/surface-rc/cycles` by the hash of the glb (rebuilt from its script on every run), `tools/cycles_ref.py` and
   the settings, loaded with `REF_FILE` so the renderer computes the same statistics as for the other views; `-direct`
-  references are Cycles' direct light only (`cycles_ref.py --direct`). Animated nodes are
-  still static at their rest pose in surface-rc, so compare at `--time-ms 0`.
+  references are Cycles' direct light only (`cycles_ref.py --direct`). The glb's animation is played by Bevy
+  (`src/gltf_anim.rs`: bevy_gltf clips, paused at the frame time) and poses the animated nodes, which are movers.
+  Every glTF camera is a camera preset by node name (`--room <name>`); the glTF scene's extras `{"sky": [r, g, b]}`
+  are a uniform sky. Occluders must be at least two SDF voxels and one level-0 probe spacing thick
+  (`scene_lib.min_thickness`). `assets/scenes/gi-showcase.glb` (`tools/scenes/gi_showcase.py`) is the GI showcase
+  block with cameras `cove`, `reflector` and `leak` (qgate views `cove-glb`, `reflector-glb`, `leak-glb`).
+  `tools/bevy-baseline` (a separate crate: `cargo run --release --manifest-path tools/bevy-baseline/Cargo.toml --
+  <glb> <camera> <time_ms> <out.f32>`) renders the same glb as stock Bevy 3D would (StandardMaterial, shadowed
+  punctual lights, no ambient or GI): an approximation for comparison, with a point light added for every tagged
+  light.
 - `./reftest.sh` checks the reference is bit-identical across `--sdf` modes and resolutions.
 - `./ab.sh` interleaves whole runs for timing A/Bs; `VIEW_AB='from=>to'` compiles a B view pipeline from a text
   substitution and alternates it frame by frame (same clocks and contention).

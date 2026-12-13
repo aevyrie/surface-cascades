@@ -212,6 +212,7 @@ pub fn find(key: &str) -> Option<Scene> {
 pub fn camera_presets(key: &str) -> &'static [(&'static str, CameraConfig)] {
     match key {
         "gi-showcase" => gi_showcase::PRESETS,
+        k if k.ends_with(".glb") || k.ends_with(".gltf") => gltf_scene::presets(),
         _ => &[],
     }
 }
