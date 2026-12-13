@@ -161,7 +161,12 @@ probes behind its surface); where those probes carry too little current weight, 
 
 - **E8, shadow approximation.** Penumbrae are estimated from straight edges: the SDF's minimum distance along
   the ray outside occluders, and two cross-sections of each occluder the ray passes through, so at corners (two
-  edges meeting in the disc), or where several occluders share the disc, their width is approximate. Measured against
+  edges meeting in the disc), or where several occluders share the disc, their width is approximate. Several
+  occluders count only as the one covering most of the disc, not their union: on cornell, where the short box's edge
+  and the sphere on it share the ceiling light's disc, the shadow beside the box is lighter than Cycles and box
+  corners throw spikes diagonally (the same with the analytic field, so not the bake). Averaging the march over four
+  sub-discs on penumbra pixels matches Cycles there, but costs about 45% of the view pass on gi-showcase (29 to
+  42 ms), so it is not used. Measured against
   Cycles direct-only references (qgate's `-glb-direct` views). The reference tracer's sun is a delta light, so
   against it the sun's penumbra (angular radius 0.02) reads as error in the sun-lit `*-direct` views. At probe-ray
   hits, direct light is interpolated from cascade-0 probes, so shadow edges and light falloff within a cell are
