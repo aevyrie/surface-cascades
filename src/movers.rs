@@ -146,6 +146,10 @@ pub struct MoverGpu {
     m_all: u32,
     uni: MoverUniform,
     poses: Vec<fn(&SceneTime) -> Pose>,
+    /// per mover: local bounding sphere (centre, radius) of its probes
+    spheres: Vec<(Vec3, f32)>,
+    /// per mover: inside the view frustum last frame
+    seen: Vec<bool>,
     last_key: Option<Vec<i32>>,
     pub active: bool,
     passes: Option<Passes>,
@@ -175,6 +179,15 @@ impl MoverGpu {
             uni.info[i] = [0, 1, 0, 0];
             uni.pos[i][3] = mi.mats[i];
         }
+        let spheres = mi
+            .grids
+            .iter()
+            .map(|gl| {
+                let (g, d) = gl[0];
+                let size = Vec3::new(d[0] as f32, d[1] as f32, d[2] as f32) * g[3];
+                (Vec3::new(g[0], g[1], g[2]) + size * 0.5, size.length() * 0.5)
+            })
+            .collect::<Vec<_>>();
         // level j: r = r0 * 2^j directions per side (the world cascade's), radiance texels from rad_base
         let mut rad_n = 0u64;
         for (j, &(first, count)) in mi.levels.iter().enumerate() {
@@ -196,6 +209,8 @@ impl MoverGpu {
             m_all,
             uni,
             poses: mi.poses.clone(),
+            seen: vec![false; spheres.len()],
+            spheres,
             last_key: None,
             active: false,
             passes: None,
@@ -252,6 +267,31 @@ impl MoverGpu {
         self.uni.a[1] = 1;
         self.uni.a[2] = (contact > 0.0) as u32;
         self.uni.b = [if contact > 0.0 { contact } else { 0.25 }, temporal.clamp(0.0, 0.98), fresh as u32 as f32, 0.0];
+        queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
+    }
+
+    /// Which movers' probes update this frame (call every frame, after `prepare`): those whose bounding sphere, widened
+    /// by the contact range, meets the view frustum (eye, basis rt / up / fw, tan of the half vertical field, aspect).
+    /// Their pixels are the only readers of mover probes, so one out of view keeps its radiance; on coming back into
+    /// view it updates every level at once, without its stale history (mover_casc.wgsl).
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule(&mut self, queue: &wgpu::Queue, eye: Vec3, rt: Vec3, up: Vec3, fw: Vec3, tan_h: f32, aspect: f32) {
+        if !self.active {
+            return;
+        }
+        let (tx, ty) = (tan_h * aspect, tan_h);
+        let planes = [tx * fw - rt, tx * fw + rt, ty * fw - up, ty * fw + up].map(|n| n.normalize());
+        let margin = self.uni.b[0];
+        for (i, &(c, r)) in self.spheres.iter().enumerate() {
+            let p = Vec3::from_slice(&self.uni.pos[i][..3]);
+            let rot = Mat3::from_cols(Vec3::from_slice(&self.uni.rot[i][0][..3]), Vec3::from_slice(&self.uni.rot[i][1][..3]), Vec3::from_slice(&self.uni.rot[i][2][..3]));
+            let d = p + rot * c - eye;
+            let vis = planes.iter().all(|n| n.dot(d) >= -(r + margin));
+            self.uni.info[i][2] = vis as i32;
+            self.uni.info[i][3] = (vis && !self.seen[i]) as i32;
+            self.seen[i] = vis;
+        }
+        self.uni.c[0] = self.uni.c[0].wrapping_add(1);
         queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
     }
 

@@ -6,10 +6,10 @@ struct MoverU {
   rot: array<mat3x3f, 8>,     // world-from-local rotation
   grid: array<vec4f, 32>,     // [mover * MAXML + level]: local grid min, spacing
   dims: array<vec4i, 32>,     // [mover * MAXML + level]: nx, ny, nz, cell offset
-  info: array<vec4i, 8>,      // -, active, -, -
+  info: array<vec4i, 8>,      // -, active, in view (movers.rs schedule), just came into view
   a: vec4u,                   // number of movers, viewer lookups on, contact on, level-0 probes
   b: vec4f,                   // contact range, temporal, fresh, -
-  c: vec4u,                   // -, r0, number of mover levels, probes of all levels
+  c: vec4u,                   // frame, r0, number of mover levels, probes of all levels
   lv: array<vec4u, 4>,        // per level: first probe, probe count, first radiance texel, r (directions per side)
   off: vec4u,                 // first vec4 of the probes' local pos / normal in g_pn, first probe in g_irr
 }

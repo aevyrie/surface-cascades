@@ -7,7 +7,8 @@
 // its angular resolution resolves: one set of r0 x r0 directions traced out to a coarse world level aliases small
 // bright sources (a ceiling light hit or missed by a single ray) and neighbouring probes jump.
 // Mover levels read the level above from the previous frame (ping-pong buffers): one dispatch instead of one per
-// level (each is small and latency-bound); far-field changes reach level 0 within J frames. Temporal blend.
+// level (each is small and latency-bound); far-field changes reach level 0 within J frames. Temporal blend. Only movers
+// in view update (movers.rs schedule), and level j every 2^j frames.
 @group(1) @binding(0) var<storage, read> link: array<vec4f>;
 @group(1) @binding(1) var<storage, read> mv_prev: array<vec4f>;          // last frame's radiance
 @group(1) @binding(2) var<storage, read_write> mv_rad: array<vec4f>;
@@ -49,6 +50,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let uv = vec2f(f32(t0 % r), f32(t0 / r)) + .5; let rf = f32(r);
   let p0 = link[8 * k];
   let m = i32(p0.w + .5); let R = mu.rot[m]; let P = p0.xyz;
+  // a mover out of view keeps its radiance; level j > 0 updates every 2^j frames (the world cascade's default rate),
+  // round robin over its probes; a mover just back in view updates every level, without history
+  let back = mu.info[m].w != 0;
+  if (mu.info[m].z == 0 || (!back && (u32(k) + mu.c.x) % (1u << u32(j)) != 0u)) { mv_rad[ia] = mv_prev[ia]; return; }
   let d = normalize(R * oct_dec(uv / rf * 2. - 1.));
   // a top-level probe without world parents (link pass) traces to the end of the world's last interval
   let orphan = j >= J - 1 && link[8 * k + 6].y > .5;
@@ -107,5 +112,5 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     if (bw > 0.) { L3 += bw * shade_hit(bq); a = bw / ws; }
     if (ws > 0.) { L3 /= ws; } else { L3 = sky(d); }
   }
-  mv_rad[ia] = mix(vec4f(L3, a), mv_prev[ia], mu.b.y * (1. - mu.b.z));
+  mv_rad[ia] = mix(vec4f(L3, a), mv_prev[ia], mu.b.y * (1. - max(mu.b.z, f32(back))));
 }
