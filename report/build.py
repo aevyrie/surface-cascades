@@ -5,8 +5,8 @@
 Every image and number on report/index.html comes from here:
 - data.json: per view, error and brightness against the Cycles render of the scene's glTF file, and the GPU time per
   frame with its per-pass split; the commit and date of the build.
-- media/: per view, the render and its error map; the step-by-step diagnostic views and the reference for two rooms;
-  the cove's warm-up from a cold start; the test room in Cycles, plain Bevy and surface-rc.
+- media/: per view, the render and the Cycles render denoised for display (tools/cycles_denoise.py); the step-by-step
+  diagnostic views for two rooms; the cove's warm-up from a cold start; the test room in plain Bevy.
 References are Cycles renders (tools/qgate.py cycles_ref, cached by the glTF file and render settings). Renders run one
 at a time under the GPU lock.
 """
@@ -49,30 +49,33 @@ def jpg(png, name):
                     os.path.join(MEDIA, name + ".jpg")], check=True, capture_output=True)
 
 
-def shot(view, name, extra=(), env=None, frames=FRAMES):
-    """surface-rc's image of a qgate view (frozen at the view's time), as media/<name>.jpg; returns its output"""
+def shot(view, name, extra=(), env=None, frames=FRAMES, keep=True):
+    """surface-rc's image of a qgate view (frozen at the view's time), as media/<name>.jpg (keep); returns its output"""
     png = os.path.join(TMP, name + ".png")
     out, _ = qgate.run(qgate.view_args(view) + ["--hud", "0", "--frames", str(frames), "--shot", png] + list(extra), env)
-    jpg(png, name)
+    if keep:
+        jpg(png, name)
     print("ok", name, flush=True)
     return out
 
 
 def show_ref(view, f32, name):
     """an rgba f32 image of the view (a Cycles or plain-Bevy render) through surface-rc's display transform"""
-    shot(view, name, ["--view", "reference", "--ref-samples", "1"], {"REF_FILE": f32}, frames=1)
+    shot(view, name, ["--view", "reference", "--ref-samples", "1"], {"REF_FILE": f32}, frames=4)
 
 
 def measure(key):
     view, label = VIEWS[key]
+    # numbers against the raw Cycles render; the page shows it denoised (display only)
     ref = qgate.cycles_ref(view)
-    out = shot(view, f"diff-{key}", ["--view", "diff", "--ref-samples", "1"], {"REF_FILE": ref})
+    out = shot(view, f"diff-{key}", ["--view", "diff", "--ref-samples", "1"], {"REF_FILE": ref}, keep=False)
+    show_ref(view, qgate.cycles_ref_denoised(view), f"cycles-{key}")
     m = re.search(r"relL1 ([\d.]+) MRE [\d.]+ MAE [\d.]+ RMSE [\d.]+ gradL1 [\d.]+ ratio ([\d.]+)", out)
     # timings from the plain render: the diff view adds the reference pass
     out = shot(view, f"rc-{key}")
     g = re.search(r"gpu_total_ms ([\d.]+)", out)
     passes = {l: float(ms) for l, ms in re.findall(r"^PERF   (.+?)\s+([\d.]+) ms$", out, re.M)}
-    return {"label": label, "relL1": float(m[1]), "ratio": float(m[2]), "gpu_ms": float(g[1]), "passes": passes}, ref
+    return {"label": label, "relL1": float(m[1]), "ratio": float(m[2]), "gpu_ms": float(g[1]), "passes": passes}
 
 
 def main():
@@ -80,14 +83,11 @@ def main():
     os.makedirs(TMP, exist_ok=True)
     commit = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     dirty = subprocess.run(["git", "-C", ROOT, "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True).stdout.strip()
-    views, refs = {}, {}
-    for k in VIEWS:
-        views[k], refs[k] = measure(k)
+    views = {k: measure(k) for k in VIEWS}
     for k in ["test-room", "cove"]:
         view = VIEWS[k][0]
         for name, extra in STEPS:
             shot(view, f"{k}-{name}", extra)
-        show_ref(view, refs[k], f"{k}-ref")
     for n in CLIP:
         shot(VIEWS["cove"][0], f"cold-cove-{n:03d}", frames=n)
     # the test room three ways: Cycles, plain Bevy (tools/bevy-baseline), surface-rc (rc-test-room)
@@ -96,7 +96,6 @@ def main():
     subprocess.run([BEVY, os.path.join(ROOT, "assets", "scenes", scene + ".glb"), cam, str(qgate.glb_time(VIEWS["test-room"][0])),
                     bevy, "640x400"], check=True, cwd=ROOT)
     show_ref(VIEWS["test-room"][0], bevy, "three-test-room-bevy")
-    show_ref(VIEWS["test-room"][0], refs["test-room"], "three-test-room-cycles")
     with open(os.path.join(HERE, "data.json"), "w") as f:
         json.dump({"commit": commit + ("+" if dirty else ""), "date": time.strftime("%Y-%m-%d"), "frames": FRAMES,
                    "views": views}, f, indent=1)

@@ -198,6 +198,18 @@ def cycles_ref(v):
     return ref
 
 
+def cycles_ref_denoised(v):
+    """the view's Cycles reference denoised for display (tools/cycles_denoise.py; cached beside the raw one)"""
+    ref = cycles_ref(v)
+    out = ref.removesuffix(".f32") + ".denoised.f32"
+    if not os.path.exists(out):
+        scene, cam = GLB[v.removesuffix("-direct")][:2]
+        with gpulock.gpu():
+            blender([os.path.join(ROOT, "tools", "cycles_denoise.py"), "--", os.path.join(ROOT, "assets", "scenes", scene + ".glb"),
+                     ref, out, "--camera", cam, "--res", "640x400", "--time-ms", str(glb_time(v.removesuffix("-direct")))])
+    return out
+
+
 def measure(v, rc_args, frames, spp, can_trace, ref_args):
     shot = os.path.join(tempfile.gettempdir(), f"qgate_{os.getpid()}.png")
     rc = os.path.join(tempfile.gettempdir(), f"qgate_rc_{os.getpid()}.f32")

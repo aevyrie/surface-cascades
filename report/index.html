@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Surface radiance cascades report</title>
-<meta name="claude:search" content="A technical report on a real-time global illumination renderer built on surface-attached radiance cascades: how it works, what it looks like, how close it gets to path-traced references, and what it costs per frame. Includes a diagram of the cascade levels, render screenshots with error maps that expand on click, a warm-up clip, and frame-time breakdowns. Reads like an engineering design review or research summary.">
+<meta name="claude:search" content="A technical report on a real-time global illumination renderer built on surface-attached radiance cascades: how it works, what it looks like, how close it gets to path-traced references, and what it costs per frame. Includes an interactive 3D view of probes and rays at each cascade level, drag sliders comparing renders with denoised Cycles references, a warm-up clip, and frame-time breakdowns. Reads like an engineering design review or research summary.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Libre+Caslon+Text:wght@400;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
@@ -40,6 +40,12 @@ ul{padding-left:20px;margin:0 0 14px;max-width:70ch}li{margin:4px 0}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:24px}
 .pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px}
 .svgwrap{overflow-x:auto}
+#viz2d{display:block;width:100%;background:var(--pane);border:1px solid var(--rule);color:var(--ink);cursor:crosshair}
+#vizlod{background:var(--pane);border:1px solid var(--rule);cursor:grab}#vizlod canvas{display:block}
+#viz3d{background:var(--pane);border:1px solid var(--rule);cursor:grab}#viz3d canvas{display:block}
+.vizCtl{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.vizCtl button{display:flex;align-items:center;gap:8px;font:500 14px Inter,sans-serif;min-height:40px;padding:0 12px;border:1px solid var(--rule);background:var(--bg);color:var(--ink);cursor:pointer;text-align:left}
+.vizCtl button[aria-selected=true],.vizCtl button[aria-pressed=true]{border-color:var(--ink);box-shadow:inset 0 0 0 1px var(--ink)}.vizCtl i{width:12px;height:12px;border-radius:50%;flex:none}
 svg text{font:13px Inter,sans-serif;fill:var(--ink)}
 svg .m{fill:var(--mute)}
 .row{display:grid;grid-template-columns:11em minmax(0,1fr) 4.2em;gap:10px;align-items:center;font-size:14px;margin:7px 0}
@@ -63,8 +69,9 @@ th{font-weight:600;font-size:13px;color:var(--mute)}
 .step h3{margin-top:2px}
 .duo{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px}
 #roomPick{display:inline-flex;gap:6px;margin-left:6px;vertical-align:middle}
-#roomPick button{font:500 14px Inter,sans-serif;min-height:40px;padding:0 14px;border:1px solid var(--rule);background:var(--bg);color:var(--ink);cursor:pointer}
-#roomPick button[aria-selected=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+#viewPick{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+#roomPick button,#viewPick button{font:500 14px Inter,sans-serif;min-height:40px;padding:0 14px;border:1px solid var(--rule);background:var(--bg);color:var(--ink);cursor:pointer}
+#roomPick button[aria-selected=true],#viewPick button[aria-selected=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 .cmp{position:relative;touch-action:pan-y;user-select:none;-webkit-user-select:none;cursor:ew-resize;overflow:hidden}
 .cmp img{width:100%}
 .cmp .top{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--x,50%)) 0 0)}
@@ -115,7 +122,19 @@ dialog::backdrop{background:rgba(0,0,0,.8)}
 <section class="band alt" id="approach"><div class="wrap">
   <h2>The idea: cascades on surfaces</h2>
   <p>A probe that sees everything from up close needs few directions but must be dense; one that sees far away needs many directions but can be sparse. Radiance cascades split each ray into distance intervals and give each interval its own probe level: fine levels for short distances, coarse levels for long ones. Here the probes sit on the scene's surfaces rather than in a screen-space or volume grid.</p>
-  <div class="svgwrap"><svg id="casc" viewBox="0 0 900 250" role="img" aria-label="Cascade levels: probes on a surface, each level with twice the spacing and a ray interval starting where the finer level's ends"></svg></div>
+  <h3>In 2D first</h3>
+  <canvas id="viz2d" role="img" aria-label="A 2D slice of a room with probes on the floor, wall and a box at four cascade levels, and their rays over each level's distance band"></canvas>
+  <div id="viz2dCtl" class="vizCtl" role="tablist" aria-label="Cascade level"></div>
+  <p class="note">A slice through a room: floor, left wall with a lamp, and a box. Pick a level. Its probes sit along every surface, twice as far apart as the level below, and trace twice as many directions over a band of distances that starts where the level below stops (dotted arcs) and reaches twice as far again. Rays stop at the first surface they hit; a dot marks the hit, yellow on the lamp. The black dot is a level-0 probe (click to move it); dashed lines join it to the two probes of each level above that it takes light from. "Rays from every probe" shows a whole level at once: together its probes cover their band of distances everywhere.</p>
+  <h3>The same in 3D</h3>
+  <div id="viz3d" role="img" aria-label="3D room with probes on its surfaces at four cascade levels, one probe's rays per level, and the parent probes each level merges from"></div>
+  <div id="vizCtl" class="vizCtl" role="tablist" aria-label="Cascade level"></div>
+  <p class="note">Pick a level. Its probes cover every surface, one per grid cell, twice as far apart as the level below. The black dot is a level-0 probe (click any surface to move it). Each level's nearest probe to it traces that level's rays, which start where the level below stops and reach twice as far again; lower levels' rays are drawn fainter, and dots on surfaces mark where rays hit. Dashed lines join the probe to the eight probes of the next level it takes light from. The thick line follows one direction: each level carries it over its own distance band, and a thin black link marks the hand-off to the next level's probe. Drag to turn the room.</p>
+  <h3>Which probes update: levels follow the camera</h3>
+  <div id="vizlod" role="img" aria-label="Third-person view of a scene with a moving camera; probes of each level near the camera light up, within rings that double in radius per level"></div>
+  <div id="vizlodCtl" class="vizCtl" role="tablist" aria-label="Camera range view"></div>
+  <p class="note"><span id="vizlodStats"></span></p>
+  <p class="note">Every probe exists from load, but each level is kept up to date only near the camera, like a clipmap: level i within R·2ⁱ of it (the rings), plus every coarser probe that a live finer probe takes light from. The rest keep their last values. R is where the level-0 spacing covers 6 pixels on screen, R = s₀·H / (6 · 2·tan(fov/2)), so each level spans the same screen footprint at any scene scale or resolution. Here the levels are drawn as stacked layers above the surfaces, at an illustrative scale (s₀ = 0.5 m, R = 2.5 m). Drag to turn the view.</p>
   <p class="note">Level i places probes on surfaces every s₀·2ⁱ and traces 16·4ⁱ directions over [l₀(2ⁱ−1), l₀(2ⁱ⁺¹−1)), with l₀ = 1.92·s₀. A ray that leaves its interval without a hit takes the radiance of the eight nearest probes one level up; a short seam ray to each of those probes stops their light from passing through walls. Secondary rays sphere-trace a signed distance field of the scene.</p>
 </div></section>
 
@@ -141,11 +160,8 @@ dialog::backdrop{background:rgba(0,0,0,.8)}
 <section class="band" id="looks"><div class="wrap">
   <h2>Results</h2>
   <h3 style="margin-top:0">Against Cycles</h3>
-  <p>Drag across the image: the renderer on the left, Blender Cycles rendering the same glTF file at the same frame on the right.</p>
+  <p>Drag across the image: the renderer on the left, Blender Cycles rendering the same glTF file at the same frame on the right. The Cycles images are denoised (OIDN) for display; the numbers below are measured against the raw renders. <span id="viewPick" role="tablist" aria-label="View"></span></p>
   <div class="cmp" id="cmp" role="slider" aria-label="Comparison divider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0"><img id="cmpB" alt="Cycles reference"><img class="top" id="cmpA" alt="Radiance cascades render"><span class="tag" style="left:8px">Cascades</span><span class="tag" style="right:8px">Cycles</span><div class="bar"></div></div>
-  <h3>Every test view</h3>
-  <p>Each render beside its error map against Cycles. The map colours each 8×8 block of reference pixels by its brightness error on one fixed scale for every image: red where the render is too bright, blue where it is too dark, faint at a few percent and full colour at 25% or more. Grey is the reference itself. Tap any image to expand it.</p>
-  <div class="grid" id="stills"></div>
   <h3>Warm-up from a cold start</h3>
   <p>The cove room from nothing, sampled at frames 1, 2, 4 … 256. Direct light is right on the first frame. This room is lit only by bounce light, and each frame adds one bounce, so a cold start is the worst case for convergence.</p>
   <div class="player" id="clip">
@@ -191,7 +207,6 @@ dialog::backdrop{background:rgba(0,0,0,.8)}
     <li><b>The showcase's reflector and leak rooms read bright</b> against Cycles. Direct light there matches; the excess is bounce light from the two coarsest cascade levels, whose long intervals reach past the rooms' thin roof and dividing wall.</li>
     <li><b>Contact under resting objects.</b> Each grid cell holds one probe, so where an object rests on the floor the floor beneath it can be left with too few facing probes: hard-edged dark squares and a faint glow appear under the egg and the plinth in the cove, where Cycles shows a soft contact shadow.</li>
     <li><b>Per-pixel shading dominates the frame.</b> The shading pass, which includes the soft-shadow march toward every light and the reflection rays, is the largest cost in every view; see the per-pass split above.</li>
-    <li><b>Reference grain in dark rooms.</b> Cycles references are rendered to a fixed noise level per pixel, so the error maps of dimly lit rooms carry visible grain that is not the renderer's.</li>
   </ul>
 </div></section>
 
@@ -202,6 +217,10 @@ dialog::backdrop{background:rgba(0,0,0,.8)}
   <footer><p id="lbCap"></p></footer>
 </div></dialog>
 
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="viz2d.js"></script>
+<script src="viz.js"></script>
+<script src="vizlod.js"></script>
 <script>
 {
 const $ = id => document.getElementById(id);
@@ -214,6 +233,7 @@ const STILLS = [
   ["reflector", "Showcase: reflector room"], ["leak-open", "Showcase: leak room, door open"],
   ["leak-closed", "Showcase: leak room, door closed"], ["sphere", "Cornell's moving sphere, close up"]
 ];
+const SHORT = ["Cornell", "Test room", "Window room", "House", "Gallery", "Cove", "Reflector", "Leak, open", "Leak, closed", "Sphere"];
 const CLIP = [1, 2, 4, 8, 16, 32, 64, 128, 256];
 const clipSrc = n => `media/cold-cove-${String(n).padStart(3, "0")}.jpg`;
 
@@ -250,8 +270,7 @@ $("lbStage").addEventListener("touchend", e => {
 
 function registerStatic(){
   $("heroFig").innerHTML = zoomable("media/rc-cove.jpg", "Showcase cove room: three lights hidden on the shelf light the room by bounce alone.") + `<figcaption>The showcase's cove room, lit entirely by three lights hidden on the shelf.</figcaption>`;
-  $("stills").innerHTML = STILLS.map(([v, cap]) => `<figure><div class="pair">${zoomable(`media/rc-${v}.jpg`, cap + ": render")}${zoomable(`media/diff-${v}.jpg`, cap + ": relative error against Cycles")}</div><figcaption>${esc(cap)}. Left: render. Right: error against Cycles.</figcaption></figure>`).join("");
-  $("trio").outerHTML = [["three-test-room-cycles", "Cycles"], ["three-test-room-bevy", "Plain Bevy"], ["rc-test-room", "Radiance cascades"]].map(([f, c]) => zoomable(`media/${f}.jpg`, `Test room: ${c}`)).join("");
+  $("trio").outerHTML = [["cycles-test-room", "Cycles"], ["three-test-room-bevy", "Plain Bevy"], ["rc-test-room", "Radiance cascades"]].map(([f, c]) => zoomable(`media/${f}.jpg`, `Test room: ${c}`)).join("");
   CLIP_BASE = gallery.length; CLIP.forEach(n => gallery.push({src: clipSrc(n), cap: `Cove warm-up, frame ${n}`}));
 }
 let CLIP_BASE = 0;
@@ -276,9 +295,18 @@ function renderSteps(){
     return `<div class="step"><div class="${imgs.length > 1 ? "duo" : ""}">${pics}</div><div><span class="n">${i + 1}</span><h3>${esc(title)}</h3><p>${esc(text)}</p></div></div>`;
   }).join("");
   $("roomPick").innerHTML = ROOMS.map(([, n], i) => `<button role="tab" aria-selected="${i === room}" data-r="${i}">${n}</button>`).join("");
-  $("cmpA").src = `media/rc-${v}.jpg`;
-  $("cmpB").src = `media/${v}-ref.jpg`;
 }
+let view = 0;
+function renderCmp(){
+  const v = STILLS[view][0];
+  $("cmpA").src = `media/rc-${v}.jpg`;
+  $("cmpB").src = `media/cycles-${v}.jpg`;
+  $("cmpA").alt = `${STILLS[view][1]}: radiance cascades`;
+  $("cmpB").alt = `${STILLS[view][1]}: Cycles`;
+  $("viewPick").innerHTML = STILLS.map(([, n], i) => `<button role="tab" aria-selected="${i === view}" data-v="${i}">${esc(SHORT[i])}</button>`).join("");
+}
+$("viewPick").addEventListener("click", e => { const b = e.target.closest("button"); if (b) { view = +b.dataset.v; renderCmp(); } });
+renderCmp();
 $("roomPick").addEventListener("click", e => { const b = e.target.closest("button"); if (b) { room = +b.dataset.r; gallery.length = 0; registerStatic(); renderSteps(); } });
 
 // comparison slider: pointer drag (mouse and touch), keyboard arrows
@@ -309,23 +337,6 @@ fetch("data.json").then(r => r.json()).then(d => {
   $("perfbars").innerHTML = bars(Object.entries(slow.passes).filter(([, v]) => v >= 0.05).sort((a, b) => b[1] - a[1]), v => v.toFixed(1));
 });
 
-// cascade diagram
-const svg = $("casc");
-function draw(){
-  const y0 = 200, L = [["Level 0", 30, "var(--l0)"], ["Level 1", 60, "var(--l1)"], ["Level 2", 120, "var(--l2)"], ["Level 3", 240, "var(--l3)"]];
-  let s = `<rect x="20" y="${y0}" width="860" height="12" fill="var(--mute)" opacity=".35"/><text x="24" y="${y0 + 34}" class="m">surface</text>`;
-  let t0 = 0;
-  L.forEach(([name, sp, col], i) => {
-    const t1 = 26 * (2 ** (i + 1) - 1), yb = y0 - 8, row = 168 - i * 38;
-    for (let x = 60; x <= 860; x += sp) s += `<circle cx="${x}" cy="${yb}" r="${5 - i}" fill="${col}"/>`;
-    s += `<line x1="${120 + t0 * 1.6}" y1="${row}" x2="${120 + t1 * 1.6}" y2="${row}" stroke="${col}" stroke-width="7" stroke-linecap="round"/>`;
-    s += `<text x="20" y="${row + 5}">${name}</text>`;
-    t0 = t1;
-  });
-  s += `<text x="${120}" y="20" class="m">distance from the probe →</text>`;
-  svg.innerHTML = s;
-}
-draw();
 
 // clip player
 let k = 0, timer = null;
