@@ -52,7 +52,7 @@ impl Prelude {
 }
 
 /// words per level-0 probe for the light visibility cache (common.wgsl VIS_WORDS)
-const VIS_WORDS: i32 = 6;
+const VIS_WORDS: i32 = 4;
 
 /// Description of one cascade, also shown in the HUD table.
 #[derive(Clone, Debug)]
@@ -980,5 +980,12 @@ mod tests {
         assert!(p("cornell", "sdf_baked.wgsl"));
         assert!(!p("sponza", "sdf_analytic.wgsl"));
         assert!(!p("gi-showcase", "sdf_clip.wgsl"));
+    }
+
+    /// The need buffer's per-probe visibility words match the shaders' layout (common.wgsl vis_at).
+    #[test]
+    fn vis_words_match_the_shader() {
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/common.wgsl")).unwrap();
+        assert!(src.contains(&format!("const VIS_WORDS: i32 = {};", super::VIS_WORDS)));
     }
 }
