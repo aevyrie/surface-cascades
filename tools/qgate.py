@@ -77,14 +77,15 @@ QUICK = ["cornell", "cove", "leak-closed", "sphere"]
 SURFACE = {"sphere"}
 # one render, reference trace included (gi-showcase views trace in about 2.5 min)
 RUN_TIMEOUT_S = 1800
-# Cycles references are rendered in chunks of CYCLES_CHUNK samples with different seeds, each under its own GPU lock
-# (so other runs interleave), and averaged. The chunk count doubles until the reference's own per-pixel noise (relL1
-# against the converged image, estimated from the two halves' difference) is under CYCLES_NOISE, a quarter or less of
-# the renderer's typical per-pixel error, or CYCLES_MAX_CHUNKS is reached. Directly lit views stop at a few hundred
-# samples; bounce-only rooms need thousands.
-CYCLES_CHUNK = 256
+# Cycles references: a pilot of two CYCLES_PILOT-sample renders with different seeds measures the reference's own
+# per-pixel noise (relL1 against the converged image, estimated from the two renders' difference). Noise falls as
+# 1/sqrt(samples), so the total that brings it under CYCLES_NOISE (a quarter or less of the renderer's typical per-pixel
+# error) follows; the rest is rendered in one Blender session as two more halves, and the noise checked again
+# (a further step if the estimate fell short), up to CYCLES_MAX_SPP. Directly lit views stop at the pilot; bounce-only
+# rooms need tens of thousands of samples.
+CYCLES_PILOT = 1024
 CYCLES_NOISE = 0.05
-CYCLES_MAX_CHUNKS = 64
+CYCLES_MAX_SPP = 65536
 
 
 def others():
@@ -144,11 +145,13 @@ def _lum(a):
     return [.2126 * a[i] + .7152 * a[i + 1] + .0722 * a[i + 2] for i in range(0, len(a), 4)]
 
 
-def _mean(parts):
-    acc = parts[0]
-    for a in parts[1:]:
-        acc = array.array("f", map(operator.add, acc, a))
-    return array.array("f", (x / len(parts) if k % 4 != 3 else x for k, x in enumerate(acc)))  # alpha: summed spp
+def _wmean(parts):
+    """sample-weighted mean of (samples, rgba image) renders; alpha: summed samples"""
+    tot = sum(n for n, _ in parts)
+    acc = array.array("f", (0.0,)) * len(parts[0][1])
+    for n, im in parts:
+        acc = array.array("f", map(lambda x, y: x + n * y, acc, im))
+    return array.array("f", (x / tot if k % 4 != 3 else tot for k, x in enumerate(acc)))
 
 
 def cycles_ref(v):
@@ -164,31 +167,34 @@ def cycles_ref(v):
     h = hashlib.sha256()
     for f in [glb, os.path.join(ROOT, "tools", "cycles_ref.py")]:
         h.update(open(f, "rb").read())
-    h.update(f"{CYCLES_CHUNK} {CYCLES_NOISE} {CYCLES_MAX_CHUNKS} 640x400 {t_ms} {cam} {direct}".encode())
+    h.update(f"{CYCLES_PILOT} {CYCLES_NOISE} {CYCLES_MAX_SPP} 640x400 {t_ms} {cam} {direct}".encode())
     out = os.path.join(CYCLES_CACHE, f"{scene}{'-direct' if direct else ''}-{h.hexdigest()[:16]}")
     ref = os.path.join(out, cam + ".f32")
     if not os.path.exists(ref):
         print(f"  rendering the {v} Cycles reference (to per-pixel noise {CYCLES_NOISE}, cached)", file=sys.stderr, flush=True)
         t = time.time()
-        parts, n = [], 2
+        parts, spp, seed = [], CYCLES_PILOT, 0  # parts: (samples, image), two halves of equal samples
         while True:
-            for i in range(len(parts), n):
-                part = os.path.join(out + ".tmp", str(i))
-                with gpulock.gpu():
-                    blender([os.path.join(ROOT, "tools", "cycles_ref.py"), "--", glb, part, "--spp", str(CYCLES_CHUNK), "--seed",
-                             str(i), "--res", "640x400", "--time-ms", str(t_ms), "--cameras", cam] + (["--direct"] if direct else []))
-                parts.append(array.array("f", open(os.path.join(part, cam + ".f32"), "rb").read()))
-            # E|A - B| = sqrt(2) E|A - truth| for the two half means; the full mean has 1/sqrt(2) of a half's noise
-            a, b = _lum(_mean(parts[: n // 2])), _lum(_mean(parts[n // 2:]))
+            with gpulock.gpu():
+                blender([os.path.join(ROOT, "tools", "cycles_ref.py"), "--", glb, out + ".tmp", "--spp", str(spp), "--seeds",
+                         f"{seed},{seed + 1}", "--res", "640x400", "--time-ms", str(t_ms), "--cameras", cam] + (["--direct"] if direct else []))
+            for i in (seed, seed + 1):
+                parts.append((spp, array.array("f", open(os.path.join(out + ".tmp", str(i), cam + ".f32"), "rb").read())))
+            seed += 2
+            total = sum(n for n, _ in parts)
+            # the halves: even-indexed and odd-indexed renders, equal samples each
+            a, b = _lum(_wmean(parts[0::2])), _lum(_wmean(parts[1::2]))
             noise = sum(abs(x - y) for x, y in zip(a, b)) / max(sum(a) + sum(b), 1e-9)
-            print(f"    {n * CYCLES_CHUNK} spp: per-pixel noise {noise:.4f}", file=sys.stderr, flush=True)
-            if noise <= CYCLES_NOISE or n >= CYCLES_MAX_CHUNKS:
+            print(f"    {total} spp: per-pixel noise {noise:.4f}", file=sys.stderr, flush=True)
+            if noise <= CYCLES_NOISE or total >= CYCLES_MAX_SPP:
                 break
-            n *= 2
+            # samples still needed, split over two more renders (10 % over the estimate, so one step usually lands)
+            need = min(total * (noise / CYCLES_NOISE) ** 2 * 1.1, CYCLES_MAX_SPP) - total
+            spp = max(CYCLES_PILOT, -(-int(need / 2) // CYCLES_PILOT) * CYCLES_PILOT)
         with open(os.path.join(out + ".tmp", cam + ".f32"), "wb") as f:
-            _mean(parts).tofile(f)
+            _wmean(parts).tofile(f)
         os.replace(out + ".tmp", out)
-        print(f"  rendered {n * CYCLES_CHUNK} spp in {time.time() - t:.0f} s", file=sys.stderr, flush=True)
+        print(f"  rendered {total} spp in {time.time() - t:.0f} s", file=sys.stderr, flush=True)
     return ref
 
 

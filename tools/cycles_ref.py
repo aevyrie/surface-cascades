@@ -1,7 +1,7 @@
 """Cycles reference of a scene .glb: one linear EXR per camera.
 
   blender -b --factory-startup --python tools/cycles_ref.py -- <scene.glb> <out_dir> [--time-ms T] [--spp N]
-      [--res WxH] [--cameras a,b] [--seed S] [--cpu]
+      [--res WxH] [--cameras a,b] [--seeds S,T,...] [--cpu]
 
 Writes <out_dir>/<camera>.exr and <camera>.f32 (the same pixels as rgba f32, rows top-first, a = spp: the layout
 surface-rc's REF_FILE / REF_CACHE read): scene-linear radiance (Rec.709 primaries, Standard view transform, no look, no
@@ -9,6 +9,8 @@ exposure), box-filtered pixels (sample positions uniform over each pixel, like s
 width 1, the image TAA converges to), no denoising, no clamping, no adaptive sampling, bounce limits far above where paths end (Cycles ends them by
 Russian roulette). The scene is imported from the .glb only, so what Cycles renders is exactly the file surface-rc
 loads. Animation is evaluated at --time-ms (default 1000, the gate's frozen time).
+--seeds: one render of --spp samples per seed, in this one session (the scene is loaded and its BVH built once), each
+written to <out_dir>/<seed>/; independent images, so the caller can average them and estimate their noise.
 --direct: direct light only, the counterpart of surface-rc's --vskip indirect: no bounce after the first vertex
 (max bounces 0: emission seen by the camera, plus light sampled from emitters with MIS), and only the tagged direct
 lights ({"light": ...} in the node's extras) light anything; other emitters are seen but cast no light.
@@ -24,7 +26,7 @@ TIME_MS = float(opt("--time-ms", "1000"))
 SPP = int(opt("--spp", "4096"))
 W, H = (int(x) for x in opt("--res", "640x400").split("x"))
 CAMS = opt("--cameras", "")
-SEED = int(opt("--seed", "0"))
+SEEDS = [int(x) for x in opt("--seeds", "").split(",") if x]
 DIRECT = "--direct" in a
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -63,7 +65,8 @@ if "--cpu" not in a:
     for d in prefs.devices:
         d.use = True
     cy.device = "GPU"
-cy.samples, cy.seed = SPP, SEED
+cy.samples = SPP
+sc.render.use_persistent_data = True  # keep the BVH and kernels between the seeds' renders
 cy.use_adaptive_sampling = False
 cy.use_denoising = False
 cy.max_bounces = cy.diffuse_bounces = cy.glossy_bounces = cy.transmission_bounces = 0 if DIRECT else 1024
@@ -92,16 +95,18 @@ sc.render.image_settings.file_format = "OPEN_EXR"
 sc.render.image_settings.color_depth = "32"
 sc.render.image_settings.exr_codec = "ZIP"
 
-os.makedirs(OUT, exist_ok=True)
 cams = [o for o in sc.objects if o.type == "CAMERA" and (not CAMS or o.name in CAMS.split(","))]
-for c in cams:
+for seed, out in [(s, os.path.join(OUT, str(s))) for s in SEEDS] or [(0, OUT)]:
+  cy.seed = seed
+  os.makedirs(out, exist_ok=True)
+  for c in cams:
     sc.camera = c
-    sc.render.filepath = os.path.join(OUT, c.name + ".exr")
+    sc.render.filepath = os.path.join(out, c.name + ".exr")
     t = time.time()
     bpy.ops.render.render(write_still=True)
     im = bpy.data.images.load(sc.render.filepath, check_existing=False)
     im.colorspace_settings.name = "Non-Color"
     px = np.array(im.pixels[:], dtype=np.float32).reshape(H, W, 4)[::-1].copy()
     px[..., 3] = SPP
-    px.tofile(os.path.join(OUT, c.name + ".f32"))
+    px.tofile(os.path.join(out, c.name + ".f32"))
     print(f"CYCLES {c.name} {SPP} spp {time.time() - t:.1f} s -> {sc.render.filepath}")
