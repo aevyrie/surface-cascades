@@ -51,6 +51,8 @@ pub struct CameraConfig {
     pub eye: Option<Vec3>,
     /// benchmark camera path keyframes (eye, target); empty = sweep around the initial view
     pub bench: &'static [([f32; 3], [f32; 3])],
+    /// vertical field of view (radians)
+    pub yfov: f32,
 }
 
 #[derive(Clone, Copy, Debug)]

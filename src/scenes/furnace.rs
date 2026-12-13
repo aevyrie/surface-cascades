@@ -75,7 +75,7 @@ pub fn scene() -> Scene {
         name: "White furnace",
         bounds: Bounds { min: vec3(-1.5625, -0.0625, -1.5625), size: vec3(3.125, 3.125, 3.125) },
         probes: ProbeConfig::default(),
-        camera: CameraConfig { target: vec3(0.0, 1.2, 0.0), yaw: 0.6, pitch: 0.15, dist: 1.3, max_dist: Some(1.6), eye: None, bench: &[] },
+        camera: CameraConfig { target: vec3(0.0, 1.2, 0.0), yaw: 0.6, pitch: 0.15, dist: 1.3, max_dist: Some(1.6), eye: None, bench: &[], yfov: 70f32.to_radians() },
         sdf,
         mesh: None,
         wgsl: WGSL,

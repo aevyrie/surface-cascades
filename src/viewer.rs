@@ -442,6 +442,8 @@ pub struct Controls {
     /// indirect light in the final shading (key V, `gi`): off leaves direct light only, the probes keep updating
     pub gi: bool,
     pub expo: f32,
+    /// vertical field of view (radians): the scene camera's, or the camera preset's
+    pub yfov: f32,
     /// bloom on, and its strength (mix toward the blurred image)
     pub bloom: bool,
     pub bloom_k: f32,
@@ -611,24 +613,32 @@ static ROOM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::ne
 /// Orbit camera at the scene's camera preset `i`; false if the scene has no such preset.
 fn apply_room(c: &mut Controls, i: usize) -> bool {
     let Some((_, k)) = crate::scenes::camera_presets().get(i) else { return false };
+    let k = orbit_of(*k);
     ROOM.store(i, std::sync::atomic::Ordering::Relaxed);
     c.fly = false;
+    c.yfov = k.yfov;
     (c.target, c.yaw, c.pitch, c.dist) = (k.target, k.yaw, k.pitch, k.dist);
     c.max_dist = k.max_dist.unwrap_or((k.dist * 1.05).max(0.5));
     c.sync_eye();
     true
 }
 
-/// Camera back to the scene's initial pose.
-fn reset_camera(c: &mut Controls, cfg: &ViewerConfig) {
-    let mut k = cfg.camera;
+/// The camera with yaw, pitch and dist derived from its eye, when it has one.
+fn orbit_of(mut k: CameraConfig) -> CameraConfig {
     if let Some(eye) = k.eye {
         let d = eye - k.target;
         k.dist = d.length().max(1e-3);
         k.yaw = d.x.atan2(d.z);
         k.pitch = (d.y / k.dist).clamp(-1.0, 1.0).asin();
     }
+    k
+}
+
+/// Camera back to the scene's initial pose.
+fn reset_camera(c: &mut Controls, cfg: &ViewerConfig) {
+    let k = orbit_of(cfg.camera);
     c.fly = false;
+    c.yfov = k.yfov;
     c.target = k.target;
     c.yaw = k.yaw;
     c.pitch = k.pitch;
@@ -833,6 +843,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         direct: true,
         gi: true,
         expo: cfg.exposure,
+        yfov: cfg.camera.yfov,
         bloom: o.bloom.unwrap_or(true),
         bloom_k: o.bloom_k.unwrap_or(0.1),
         taa: true,
@@ -1160,7 +1171,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.rt = rt;
     f.up = up;
     f.fw = fw;
-    f.tan_h = 35f32.to_radians().tan();
+    f.tan_h = (c.yfov * 0.5).tan();
     // a pixel subtends 2·tan_h / height at unit distance
     f.lod_r = cfg.s0 * f.res.y.max(1) as f32 / (c.lod_px * 2.0 * f.tan_h);
     let lvl = c.probes.clamp(0, 4) as usize;

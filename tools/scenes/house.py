@@ -157,5 +157,5 @@ S.key_path(lamp, lamp_pos, 2 * math.pi / .0005, step_frames=5)
 sc.frame_end = int(max(T_DOOR, 2 * math.pi / .0005) * S.FPS / 1000)
 
 S.sun("sun", (-.35, .6, -.72), (9.0, 8.2, 6.8))
-S.orbit_camera("main", (2.2, 1.6, 3.15), .6, .15, 3.2)
+S.orbit_camera("main", (2.2, 1.6, 3.15), .35, .15, 2.6)  # eye inside room A, clear of the doorway
 S.export(os.path.abspath(out))

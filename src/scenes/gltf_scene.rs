@@ -64,8 +64,8 @@ pub fn presets() -> &'static [(&'static str, CameraConfig)] {
 }
 
 /// A camera at eye looking along fw, orbiting a pivot 1 m ahead (also a known-empty point for the bake's sign).
-fn orbit_at(eye: Vec3, fw: Vec3) -> CameraConfig {
-    CameraConfig { target: eye + fw, yaw: 0.0, pitch: 0.0, dist: 1.0, max_dist: None, eye: Some(eye), bench: &[] }
+fn orbit_at(eye: Vec3, fw: Vec3, yfov: f32) -> CameraConfig {
+    CameraConfig { target: eye + fw, yaw: 0.0, pitch: 0.0, dist: 1.0, max_dist: None, eye: Some(eye), bench: &[], yfov }
 }
 
 /// Names of the animated nodes that are movers, in mover order.
@@ -169,8 +169,8 @@ pub fn scene(path: &str) -> Scene {
     let (doc, bufs, _) = gltf::import_slice(&raw).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut u = SceneUniforms::default();
     let mut direct: Vec<usize> = vec![];
-    // every camera: (node index, name, eye, forward, animated); the first in node order is the scene's camera
-    let mut cams: Vec<(usize, String, Vec3, Vec3, bool)> = vec![];
+    // every camera: (node index, name, eye, forward, animated, yfov); the first in node order is the scene's camera
+    let mut cams: Vec<(usize, String, Vec3, Vec3, bool, f32)> = vec![];
     let mut animated = vec![false; doc.nodes().len()];
     for a in doc.animations() {
         for c in a.channels() {
@@ -183,9 +183,13 @@ pub fn scene(path: &str) -> Scene {
     while let Some((node, parent)) = stack.pop() {
         let (t, r, s) = node.transform().decomposed();
         let xf = parent * Mat4::from_scale_rotation_translation(Vec3::from_array(s), Quat::from_array(r), Vec3::from_array(t));
-        if node.camera().is_some() {
+        if let Some(cam) = node.camera() {
             let name = node.name().unwrap_or("camera").to_string();
-            cams.push((node.index(), name, xf.transform_point3(Vec3::ZERO), xf.transform_vector3(-Vec3::Z).normalize(), animated[node.index()]));
+            let yfov = match cam.projection() {
+                gltf::camera::Projection::Perspective(p) => p.yfov(),
+                gltf::camera::Projection::Orthographic(_) => 70f32.to_radians(),
+            };
+            cams.push((node.index(), name, xf.transform_point3(Vec3::ZERO), xf.transform_vector3(-Vec3::Z).normalize(), animated[node.index()], yfov));
         }
         if let Some(l) = node.light() {
             if let gltf::khr_lights_punctual::Kind::Directional = l.kind() {
@@ -266,9 +270,9 @@ pub fn scene(path: &str) -> Scene {
             (c.len() == 6).then(|| ([c[0], c[1], c[2]], [c[3], c[4], c[5]]))
         })
         .collect();
-    let (_, ref name0, eye, fw, anim0) = *cams.first().expect("glTF scene without a camera");
+    let (_, ref name0, eye, fw, anim0, yfov0) = *cams.first().expect("glTF scene without a camera");
     let _ = CAMERA_NODE.set(anim0.then(|| name0.clone()));
-    let presets: Vec<(&'static str, CameraConfig)> = cams.iter().map(|(_, n, e, f, _)| (&*leak(n.clone()), orbit_at(*e, *f))).collect();
+    let presets: Vec<(&'static str, CameraConfig)> = cams.iter().map(|(_, n, e, f, _, y)| (&*leak(n.clone()), orbit_at(*e, *f, *y))).collect();
     let _ = PRESETS.set(presets.leak());
     let ids = if direct.is_empty() { "false".to_string() } else { direct.iter().map(|i| format!("abs(id - {i}.) < .5")).collect::<Vec<_>>().join(" || ") };
     let dynamic = if movers.is_empty() { "vec2f(1e9, -1.)" } else { "sdf_mesh_movers(p)" };
@@ -303,7 +307,7 @@ pub fn scene(path: &str) -> Scene {
         name: path,
         bounds: Bounds { min: Vec3::ZERO, size: Vec3::ZERO }, // from the mesh
         probes,
-        camera: CameraConfig { bench: bench.leak(), ..orbit_at(eye, fw) },
+        camera: CameraConfig { bench: bench.leak(), ..orbit_at(eye, fw, yfov0) },
         sdf: |_| 1e9,
         mesh: Some(MeshSpec { path, scale: 1.0, offset: Vec3::ZERO, sdf_res: 256, outside: &[], emissive_scale: 1.0, clip_voxel: None }),
         wgsl,
