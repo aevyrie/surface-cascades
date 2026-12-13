@@ -223,21 +223,34 @@ fn mover_sdfs(lib: &Arc<FieldLib>, mv: &[(MeshMover, usize, Bounds)]) -> Vec<Mov
 pub fn geometry_domain(sdf: fn(Vec3) -> f32, bounds: &Bounds, s0: f32) -> Bounds {
     use rayon::prelude::*;
     const BAKE_MARGIN: f32 = 8.0;
+    const BLOCK: usize = 8;
     let reach = s0 * 0.87;
     let mut pad = (bounds.size.max_element() / 8.0 / s0).ceil().max(4.0) as usize;
     loop {
         let lo = bounds.min - Vec3::splat(pad as f32 * s0);
         let n: [usize; 3] = std::array::from_fn(|a| (bounds.size[a] / s0).ceil() as usize + 2 * pad);
         let zero = || [vec![0u64; n[0]], vec![0u64; n[1]], vec![0u64; n[2]]];
-        let counts = (0..n[2])
+        let cell = |x: usize, y: usize, z: usize| lo + (Vec3::new(x as f32, y as f32, z as f32) + 0.5) * s0;
+        // cells in blocks of BLOCK³: a block whose centre is farther from any surface than reach plus the distance to
+        // its farthest cell centre has no surface cell (1-Lipschitz), so only blocks near a surface are scanned
+        let nb: [usize; 3] = std::array::from_fn(|a| n[a].div_ceil(BLOCK));
+        let counts = (0..nb[0] * nb[1] * nb[2])
             .into_par_iter()
-            .fold(zero, |mut c, z| {
-                for y in 0..n[1] {
-                    for x in 0..n[0] {
-                        if sdf(lo + (Vec3::new(x as f32, y as f32, z as f32) + 0.5) * s0).abs() < reach {
-                            c[0][x] += 1;
-                            c[1][y] += 1;
-                            c[2][z] += 1;
+            .fold(zero, |mut c, b| {
+                let b = [b % nb[0], (b / nb[0]) % nb[1], b / (nb[0] * nb[1])];
+                let r: [std::ops::Range<usize>; 3] = std::array::from_fn(|a| b[a] * BLOCK..((b[a] + 1) * BLOCK).min(n[a]));
+                let (c0, c1) = (cell(r[0].start, r[1].start, r[2].start), cell(r[0].end - 1, r[1].end - 1, r[2].end - 1));
+                if sdf((c0 + c1) * 0.5).abs() >= reach + (c1 - c0).length() * 0.5 + 1e-3 * s0 {
+                    return c;
+                }
+                for z in r[2].clone() {
+                    for y in r[1].clone() {
+                        for x in r[0].clone() {
+                            if sdf(cell(x, y, z)).abs() < reach {
+                                c[0][x] += 1;
+                                c[1][y] += 1;
+                                c[2][z] += 1;
+                            }
                         }
                     }
                 }
