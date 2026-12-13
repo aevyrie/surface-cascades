@@ -11,8 +11,8 @@
 //! becomes needed again updates on the next frame. Only direct probes mark their hits.
 //! Change: probes are scheduled in slices (units_per_probe). A slice whose merged luminance moved by > 2% of its
 //! whole probe's (cascade.wgsl), in one update or since it was last marked, in the last HOLD frames gets period
-//! min(P, LATENCY); other slices keep P. A slice that read changed probes (merge parents, or at its hits) blends its
-//! rate toward 1/LATENCY by the fraction of its reads that changed. One rule covers lights, movers, time and bounce
+//! min(P, LATENCY) (LATENCY if no pixel reads it); other slices keep P. A slice that read changed probes (merge
+//! parents, or at its hits) blends its rate toward 1/LATENCY by the fraction of its reads that changed. One rule covers lights, movers, time and bounce
 //! feedback: each shows up as a change in the probes it reaches, and wakes their readers.
 //! Budget: these periods are deadlines; probes at their deadline always update. The GPU time the frame target leaves
 //! after the other passes and the deadlines goes to early refreshes, highest age/period first.
@@ -319,7 +319,8 @@ impl Lod {
                     let mut per = if !tracked {
                         base
                     } else if changed {
-                        base.min(LATENCY)
+                        // the latency target; faster (level 0's every frame) only where a pixel reads it
+                        if need { base.min(LATENCY) } else { LATENCY }
                     } else {
                         let rate = wf / LATENCY as f32 + (1.0 - wf) / base as f32;
                         ((1.0 / rate).round() as u32).clamp(base.min(LATENCY), base)
