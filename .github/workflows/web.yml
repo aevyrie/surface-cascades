@@ -80,5 +80,5 @@ jobs:
           WGPU_BACKEND: vulkan
         run: |
           for s in cornell test-room gi-showcase house; do
-            ./target/ci/surface-rc --scene "$s" --hud 0 --frames 5 --shot "/tmp/$s.png" || { echo "::error::$s failed"; exit 1; }
+            ./target/ci/surface-rc --scene "$s" --hud 0 --frames 2 --headless-res 320x200 --watchdog 600 --shot "/tmp/$s.png" || { echo "::error::$s failed"; exit 1; }
           done

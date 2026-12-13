@@ -683,7 +683,7 @@ impl Controls {
 #[derive(Resource)]
 pub struct ViewerConfig {
     pub scene_name: String,
-    /// scripted run without a window (main.rs): output at HEADLESS_RES, captures read back offscreen
+    /// scripted run without a window (main.rs): output at headless_res(), captures read back offscreen
     pub headless: bool,
     /// mesh scene: primary visibility from the raster G-buffer
     pub raster: bool,
@@ -1003,7 +1003,7 @@ fn orbit(
     if cfg.opts.shot.is_some() || cfg.opts.bench.is_some() {
         return;
     }
-    let (cursor, win_w) = window.map_or((None, HEADLESS_RES.x as f32), |w| (w.cursor_position(), w.width()));
+    let (cursor, win_w) = window.map_or((None, headless_res().x as f32), |w| (w.cursor_position(), w.width()));
     // split view: drag the divider (within 8 px of it)
     let near_split = |c: &Controls| c.view == 2 && cursor.is_some_and(|p| (p.x - c.split * win_w).abs() < 8.0);
     if buttons.just_pressed(MouseButton::Left) && near_split(&c) {
@@ -1059,8 +1059,11 @@ fn orbit(
     }
 }
 
-/// window size (logical px) of interactive runs; headless runs render at this size
-pub const HEADLESS_RES: UVec2 = UVec2::new(1280, 800);
+/// window size (logical px) of interactive runs; headless runs render at this size unless `--headless-res` set one
+pub static HEADLESS_RES_SET: std::sync::OnceLock<UVec2> = std::sync::OnceLock::new();
+pub fn headless_res() -> UVec2 {
+    *HEADLESS_RES_SET.get().unwrap_or(&UVec2::new(1280, 800))
+}
 
 fn resize_output(
     window: Option<Single<&Window>>,
@@ -1069,7 +1072,7 @@ fn resize_output(
     mut images: ResMut<Assets<Image>>,
     mut node: Single<&mut ImageNode, With<OutputNode>>,
 ) {
-    let size = window.map_or(HEADLESS_RES.as_vec2(), |w| Vec2::new(w.width(), w.height()));
+    let size = window.map_or(headless_res().as_vec2(), |w| Vec2::new(w.width(), w.height()));
     let res = (size * cfg.scale).round().as_uvec2().max(UVec2::ONE);
     let mut f = shared.0.lock().unwrap();
     if f.res == res && f.image.is_some() {

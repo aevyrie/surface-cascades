@@ -96,6 +96,9 @@ fn url_args(search: &str) -> Vec<String> {
     out
 }
 
+/// scripted runs fail after this many seconds without a completed frame (`--watchdog`; slow adapters need more)
+static WATCHDOG_S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(120);
+
 fn parse_args() -> Args {
     let mut a = Args {
         scene: scenes::DEFAULT_SCENE.into(),
@@ -141,6 +144,12 @@ fn parse_args() -> Args {
             "--dist" => o.dist = Some(num(&mut it, "--dist")),
             "--shot" => o.shot = it.next(),
             "--frames" => o.frames = num(&mut it, "--frames"),
+            "--headless-res" => {
+                let v: String = num(&mut it, "--headless-res");
+                let (w, h) = v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).expect("--headless-res WxH");
+                let _ = viewer::HEADLESS_RES_SET.set(bevy::math::UVec2::new(w, h));
+            }
+            "--watchdog" => WATCHDOG_S.store(num(&mut it, "--watchdog"), std::sync::atomic::Ordering::Relaxed),
             "--near" => o.near = Some(num(&mut it, "--near")),
             "--near-rays" => o.near_rays = Some(num(&mut it, "--near-rays")),
             "--near-res" => o.near_res = Some(num(&mut it, "--near-res")),
@@ -217,7 +226,8 @@ fn parse_args() -> Args {
                      [--cam orbit|fly] [--view rc|reference|split|diff] [--diff rel|abs] [--diff-scale f] [--split 0..1] [--freeze-time ms]\n  \
                      [--ref-scale f] [--ref-budget ms] [--ref-samples n] [--ref-depth n] [--ref-jitter 0|1]\n  \
                      [--bench secs|all [--bench-sec secs]]   (camera path benchmark: summary + bench/history.jsonl, exit)\n  \
-                     [--shot out.png [--frames n]]   (screenshot after n frames, print GPU timings, exit)",
+                     [--shot out.png [--frames n]]   (screenshot after n frames, print GPU timings, exit)
+                     [--headless-res WxH] [--watchdog s]   (scripted runs: output size; seconds without a frame before failing)",
                     keys.join("|")
                 );
                 std::process::exit(0);
@@ -379,13 +389,13 @@ fn run(args: Args) {
         // a scripted run that stops producing frames (a deadlock, a hung GPU) fails instead of holding the GPU lock
         std::thread::spawn(|| {
             // seconds without a completed frame: before the first one (SDF bake, pipeline compiles), then between frames
-            const FIRST_S: u64 = 600;
-            const STALL_S: u64 = 120;
+            let stall = WATCHDOG_S.load(std::sync::atomic::Ordering::Relaxed);
+            let (first_s, stall_s) = (600.max(stall), stall);
             let (mut last, mut since) = (0, std::time::Instant::now());
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 let n = render::RENDER_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-                let limit = if n == 0 { FIRST_S } else { STALL_S };
+                let limit = if n == 0 { first_s } else { stall_s };
                 if n != last {
                     (last, since) = (n, std::time::Instant::now());
                 } else if since.elapsed().as_secs() >= limit {
@@ -419,7 +429,7 @@ fn run(args: Args) {
             .set(WindowPlugin {
                 primary_window: (!headless).then(|| Window {
                     title: format!("Surface-attached radiance cascades — {}", scene.name),
-                    resolution: (viewer::HEADLESS_RES.x, viewer::HEADLESS_RES.y).into(),
+                    resolution: (viewer::headless_res().x, viewer::headless_res().y).into(),
                     present_mode: if args.novsync { PresentMode::AutoNoVsync } else { PresentMode::AutoVsync },
                     // web: render into the page's canvas, sized by its container
                     canvas: Some("#bevy".into()),
