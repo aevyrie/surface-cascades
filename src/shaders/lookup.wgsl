@@ -19,10 +19,11 @@ fn oct_enc(v0: vec3f) -> vec2f {
   if (v.z >= 0.) { return v.xy; }
   return (1. - abs(v.yx)) * select(vec2f(-1.), vec2f(1.), v.xy >= vec2f(0.));
 }
-// Global probe index of grid cell c in level lv, or -1.
-fn cell_probe(lv: i32, c: vec3i) -> i32 {
+// Global probe index of grid cell c in level lv, or -1. Cells past the grid clamp to its edge, so surfaces just
+// outside the probe bounds use the outermost probes.
+fn cell_probe(lv: i32, c0: vec3i) -> i32 {
   let B = lvl.b[lv];
-  if (any(c < vec3i(0)) || any(c >= B.xyz)) { return -1; }
+  let c = clamp(c0, vec3i(0), B.xyz - 1);
   let k = g_index(B.w + c.x + B.x * (c.y + B.y * c.z));
   if (g_mark != 0u && k >= 0) { g_need[4 * k + i32(g_mark) - 1] = u32(frame.lod2.w); }
   if (k >= 0) { watch_read(k); }
@@ -422,48 +423,50 @@ fn rad_bilin(base: i32, r: i32, uv0: vec2f) -> vec3f {
              mix(rad_texel(base, r, vec2i(i0.x, i1.y)), rad_texel(base, r, i1), fu.x), fu.y).rgb;
 }
 // Probe weights of the near field's merged radiance (near_open, rad_level_sum_uv): the irradiance weights (probe_w)
-// where they sum to at least .1, as in irr_lv; below that they fade to the trilinear weight of the probes in front of
-// the surface (irr_fallback's preference, without its floor). Those see what lies beyond the near field from p's side;
-// where there are none (an outward face over open space) the merged radiance is 0. near_mix combines the two
-// normalised sums.
-struct NearW { k: i32, wa: f32, wb: f32 }
+// where they reach a tenth of the trilinear weight of the cell's probes (some corners have none at the scene bounds),
+// fading below that to the trilinear weight of the probes in front of the surface (irr_fallback's preference, without
+// its floor). Those see what lies beyond the near field from p's side; where there are none (an outward face over
+// open space) the merged radiance is 0. near_mix combines the two normalised sums (wt: the trilinear sum).
+struct NearW { k: i32, wa: f32, wb: f32, tri: f32 }
 fn near_w(lv: i32, p: vec3f, n: vec3f, j: i32) -> NearW {
-  let q = probe_w(lv, p, n, j); if (q.k < 0) { return NearW(-1, 0., 0.); }
-  return NearW(q.k, q.w, q.tri * smoothstep(-lvl.c[lv].x, 0., dot(g_pn[q.k].xyz - p, n)));
+  let q = probe_w(lv, p, n, j); if (q.k < 0) { return NearW(-1, 0., 0., 0.); }
+  return NearW(q.k, q.w, q.tri * smoothstep(-lvl.c[lv].x, 0., dot(g_pn[q.k].xyz - p, n)), q.tri);
 }
-fn near_mix(aa: vec3f, wa: f32, ab: vec3f, wb: f32) -> vec3f {
-  let a = min(wa / .1, 1.);
+fn near_mix(aa: vec3f, wa: f32, ab: vec3f, wb: f32, wt: f32) -> vec3f {
+  let a = select(0., min(wa / (.1 * wt), 1.), wt > 0.);
   return select(vec3f(0.), a * aa / wa, wa > 0.) + select(vec3f(0.), (1. - a) * ab / wb, wb > 0.);
 }
 // Sum of level lv's merged radiance at p (normal n) over the view near trace's selected rays (bitmask sel, i < nd <=
 // 16; their octahedral uv by pointer, clamped to the map's texel centres), with the near field's probe weights.
 fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 16>>, sel: u32, nd: i32) -> vec3f {
   let A = lvl.a[lv]; let r = A.x;
-  var aa = vec3f(0.); var wa = 0.; var ab = vec3f(0.); var wb = 0.;
+  var aa = vec3f(0.); var wa = 0.; var ab = vec3f(0.); var wb = 0.; var wt = 0.;
   for (var j = 0; j < 8; j++) {
-    let q = near_w(lv, p, n, j); let gk = q.k; if (gk < 0 || q.wa + q.wb <= 0.) { continue; }
+    let q = near_w(lv, p, n, j); let gk = q.k; if (gk < 0) { continue; }
+    wt += q.tri; if (q.wa + q.wb <= 0.) { continue; }
     let base = A.y + (gk - A.z) * r * r;
     var s = vec3f(0.);
     for (var i = 0; i < nd; i++) { if ((sel & (1u << u32(i))) != 0u) { s += rad_bilin(base, r, (*uv)[i]); } }
     aa += q.wa * s; wa += q.wa; ab += q.wb * s; wb += q.wb;
   }
-  return near_mix(aa, wa, ab, wb);
+  return near_mix(aa, wa, ab, wb, wt);
 }
 // Irradiance at p (normal n) from level lv's merged radiance alone, as if nothing were nearer than its start: the
 // expectation of the near trace's merged term when every ray misses, with the same probe weights. Each probe gives its
 // merged-only cosine irradiance about its own normal (alpha of slots 1..3), carried to n by the ratio of its L1-SH
 // irradiance at n to that at its normal (exact where the normals agree, never negative).
 fn near_open(lv: i32, p: vec3f, n: vec3f) -> vec3f {
-  var aa = vec3f(0.); var wa = 0.; var ab = vec3f(0.); var wb = 0.;
+  var aa = vec3f(0.); var wa = 0.; var ab = vec3f(0.); var wb = 0.; var wt = 0.;
   for (var j = 0; j < 8; j++) {
-    let q = near_w(lv, p, n, j); let gk = q.k; if (gk < 0 || q.wa + q.wb <= 0.) { continue; }
+    let q = near_w(lv, p, n, j); let gk = q.k; if (gk < 0) { continue; }
+    wt += q.tri; if (q.wa + q.wb <= 0.) { continue; }
     let pn = g_pn[lvl.num.y + gk].xyz;
     let s0 = probe_data(gk, 1); let sx = probe_data(gk, 2); let sy = probe_data(gk, 3); let sz = probe_data(gk, 4);
     let Sn = sh_eval(s0.rgb, sx.rgb, sy.rgb, sz.rgb, n); let Sp = sh_eval(s0.rgb, sx.rgb, sy.rgb, sz.rgb, pn);
     let e = vec3f(s0.a, sx.a, sy.a) * (Sn + 1e-6) / (Sp + 1e-6);
     aa += q.wa * e; wa += q.wa; ab += q.wb * e; wb += q.wb;
   }
-  return near_mix(aa, wa, ab, wb);
+  return near_mix(aa, wa, ab, wb, wt);
 }
 
 // MOVER_STUB: identity in every solver pass; the viewer swaps in shaders/mover_lookup.wgsl (movers.rs).

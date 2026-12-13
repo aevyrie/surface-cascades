@@ -35,7 +35,8 @@ The merge combines a probe's own interval with radiance from the 8 trilinear par
 integrated per probe, each octahedral texel weighted by its solid angle. Lookups at a point weight nearby probes by
 trilinear weight × normal agreement, minus probes behind the surface; where those weights sum below 0.1, the
 result fades to the L1 SH evaluated with the kernel (1 + n·d)/4, from the finest levels whose probes cover the
-point, each level taking the share its trilinear weight covers.
+point, each level taking the share its trilinear weight covers. Grid cells past the scene bounds clamp to the grid's
+edge, so surfaces just outside the bounds use the outermost probes.
 
 - **E2, angular discretisation.** Each texel averages a solid angle of about 4π/rᵢ². Small, bright sources
   alias between texels: blocky reflections, shadow banding. A probe's irradiance integrates cosine × radiance
@@ -70,8 +71,9 @@ its own normal, scaled to the pixel normal by the ratio of its L1-SH irradiance 
 the probe weights of the irradiance lookup. Each of the N cosine rays that hits within t_k replaces the merged
 radiance in its direction with the hit's, so one interval partition is counted once. U is evaluated per pixel
 without noise; only the contact term is stochastic and reprojected. Where the level-k probes facing the pixel carry
-too little weight (an outward face whose cell's probes all face elsewhere, a contact cell whose probes sit under an
-object), U and the hits' merged radiance fade to the probes in front of the surface, by trilinear weight; with none
+under a tenth of the trilinear weight of the cell's probes (an outward face whose cell's probes all face elsewhere,
+a contact cell whose probes sit under an object), U and the hits' merged radiance fade to the probes in front of
+the surface, by trilinear weight; with none
 there (a face over open space) the radiance beyond t_k is 0. Rays start where the distance field is at least twice
 the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. The same trace runs on the solver side for coarse probes (`near_field.wgsl`). By default the rays run
 at quarter rate.
