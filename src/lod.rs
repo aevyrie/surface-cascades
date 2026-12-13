@@ -321,8 +321,10 @@ impl Lod {
                         let rate = wf / LATENCY as f32 + (1.0 - wf) / base as f32;
                         ((1.0 / rate).round() as u32).clamp(base.min(LATENCY), base)
                     };
-                    if !need {
-                        per = (per * vis).min(32.max(per));   // also when changed: nothing visible reads it
+                    if changed {
+                        // still changing: bounce light building through it reaches what is visible
+                    } else if !need {
+                        per = (per * vis).min(32.max(per));
                     } else if !direct {
                         per = (per * (vis / 4).max(1)).min(16.max(per));   // bounce sources: in between
                     }
