@@ -100,7 +100,8 @@ x' is x reprojected into the previous frame through the camera, with the camera 
 (`camera.wgsl`), applied to the nearest surface of x's 3×3 neighbourhood so an edge's history follows the
 foreground; the history is read there with a Catmull-Rom filter (exact at texel centres: a still camera doesn't blur).
 It is clipped to the frame's own 3×3 neighbourhood: the box of mean ± 1 standard deviation,
-within the samples' min and max, in YCoCg of the exposure-compressed colour c/(1 + lum(c)), toward its centre. So
+within the samples' min and max, in YCoCg of the linear radiance, toward its centre (in an exposure-compressed
+space the clip would darken: compression is concave, so with noisy samples clipped history lands below the mean). So
 history only ever moves toward what the current frame shows nearby; a disocclusion, a change in lighting or a moving
 object replaces it at once instead of ghosting. History is not rejected by depth: at an edge the jittered sample
 alternates between the two surfaces, so a depth test would restart exactly the pixels that need the average. The blend is linear in radiance, so a still view converges to the box-filtered

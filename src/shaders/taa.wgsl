@@ -26,17 +26,11 @@ const N_MAX: f32 = 16.;
 
 fn lum(c: vec3f) -> f32 { return dot(c, vec3f(.2126, .7152, .0722)); }
 fn tonemap(c: vec3f) -> vec3f { return 1. - exp(-max(c, vec3f(0.)) * tu.expo); }
-// Neighbourhood statistics and the clip are taken on y = e c / (1 + e lum(c)) (e = exposure), in YCoCg: about the
-// displayed brightness, so a bright sub-pixel highlight doesn't stretch the clip box over everything around it.
-// The blend itself is linear (the converged image is the box-filtered radiance, as the reference's).
-fn compress(c: vec3f) -> vec3f {
-  let y = c * tu.expo / (1. + tu.expo * lum(c));
-  return vec3f(.25 * y.r + .5 * y.g + .25 * y.b, .5 * y.r - .5 * y.b, -.25 * y.r + .5 * y.g - .25 * y.b);
-}
-fn expand(q: vec3f) -> vec3f {
-  let y = max(vec3f(q.x + q.y - q.z, q.x + q.z, q.x - q.y - q.z), vec3f(0.));
-  return y / (tu.expo * max(1. - lum(y), 1e-3));
-}
+// Neighbourhood statistics and the clip are taken in YCoCg of the linear radiance. (On an exposure-compressed colour
+// they would bias the result: compression is concave, so with noisy samples the clipped history lands below the
+// neighbourhood's mean radiance.)
+fn ycocg(c: vec3f) -> vec3f { return vec3f(.25 * c.r + .5 * c.g + .25 * c.b, .5 * c.r - .5 * c.b, -.25 * c.r + .5 * c.g - .25 * c.b); }
+fn rgb(q: vec3f) -> vec3f { return max(vec3f(q.x + q.y - q.z, q.x + q.z, q.x - q.y - q.z), vec3f(0.)); }
 fn at(p: vec2i) -> vec4f {
   let q = clamp(p, vec2i(0), vec2i(tu.res) - 1);
   return raw[u32(q.y) * u32(tu.res.x) + u32(q.x)];
@@ -62,7 +56,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   for (var j = 0; j < 9; j++) {
     let o = vec2i(j % 3, j / 3) - 1;
     let s = at(ip + o);
-    let y = compress(s.rgb);
+    let y = ycocg(s.rgb);
     m1 += y; m2 += y * y; lo = min(lo, y); hi = max(hi, y);
     if (s.w < dmin) { dmin = s.w; omin = o; }
   }
@@ -85,12 +79,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
           H += wx[o.x] * wy[o.y] * hist_at(b + o - 1).rgb;
         }
         // clip toward the neighbourhood mean into its variance box (1 standard deviation, within the min/max)
-        let yh = compress(max(H, vec3f(0.)));
+        let yh = ycocg(max(H, vec3f(0.)));
         let bl = max(mu - sd, lo); let bh = min(mu + sd, hi);
         let ctr = .5 * (bl + bh); let ext = max(.5 * (bh - bl), vec3f(1e-6));
         let v = yh - ctr; let k = max(abs(v.x) / ext.x, max(abs(v.y) / ext.y, abs(v.z) / ext.z));
         var Hc = max(H, vec3f(0.));
-        if (k > 1.) { Hc = expand(ctr + v / k); }
+        if (k > 1.) { Hc = rgb(ctr + v / k); }
         cnt = min(n0 + 1., N_MAX);
         c = mix(Hc, x.rgb, 1. / cnt);
       }
