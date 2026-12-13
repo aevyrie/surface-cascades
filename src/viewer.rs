@@ -589,7 +589,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "hud" => c.hud = b(),
         "camReset" => {
             let fly = c.fly;
-            if !apply_room(c, cfg, ROOM.load(std::sync::atomic::Ordering::Relaxed)) {
+            if !apply_room(c, ROOM.load(std::sync::atomic::Ordering::Relaxed)) {
                 reset_camera(c, cfg);
             }
             c.set_fly(fly);
@@ -598,7 +598,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "room" => {
             let ps = crate::scenes::camera_presets();
             let i = ps.iter().position(|r| r.0 == v).or_else(|| v.parse().ok()).unwrap_or(usize::MAX);
-            return apply_room(c, cfg, i);
+            return apply_room(c, i);
         }
         _ => return false,
     }
@@ -609,7 +609,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
 static ROOM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Orbit camera at the scene's camera preset `i`; false if the scene has no such preset.
-fn apply_room(c: &mut Controls, cfg: &ViewerConfig, i: usize) -> bool {
+fn apply_room(c: &mut Controls, i: usize) -> bool {
     let Some((_, k)) = crate::scenes::camera_presets().get(i) else { return false };
     ROOM.store(i, std::sync::atomic::Ordering::Relaxed);
     c.fly = false;
@@ -643,7 +643,7 @@ fn reset_camera(c: &mut Controls, cfg: &ViewerConfig) {
 fn apply_queued(mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, mut first: Local<bool>) {
     if !*first {
         *first = true;
-        apply_room(&mut c, &cfg, 0); // scenes with camera presets start orbiting the first
+        apply_room(&mut c, 0); // scenes with camera presets start orbiting the first
         for (k, v) in &cfg.opts.settings {
             if !apply_setting(&mut c, &cfg, k, v) {
                 // a command line that doesn't apply as written is fatal: scripted runs would measure the wrong thing
@@ -719,7 +719,6 @@ pub struct ViewerConfig {
     pub opts: CliOpts,
     pub scene_key: String,
     pub diag: f32,
-    pub bench_path: &'static [([f32; 3], [f32; 3])],
     /// the scene's default exposure
     pub exposure: f32,
 }
@@ -787,7 +786,6 @@ impl ViewerConfig {
             opts,
             scene_key: scene.key.to_string(),
             diag: scene.bounds.size.length(),
-            bench_path: scene.camera.bench,
             exposure: scene.exposure,
         }
     }
@@ -973,7 +971,7 @@ fn keys(
     }
     if kb.just_pressed(KeyCode::KeyI) {
         let n = crate::scenes::camera_presets().len().max(1);
-        apply_room(&mut c, &cfg, (ROOM.load(std::sync::atomic::Ordering::Relaxed) + 1) % n);
+        apply_room(&mut c, (ROOM.load(std::sync::atomic::Ordering::Relaxed) + 1) % n);
     }
     if kb.just_pressed(KeyCode::KeyP) {
         if kb.pressed(KeyCode::ShiftLeft) || kb.pressed(KeyCode::ShiftRight) {
@@ -1311,6 +1309,12 @@ fn auto_shot(
     // dump runs also wait for REF_DUMP (the reference at --ref-samples) and RC_DUMP to be written
     let pending = |var: &str, done: &std::sync::atomic::AtomicBool| std::env::var_os(var).is_some() && !done.load(SeqCst);
     let ref_wait = pending("REF_DUMP", &crate::reference::REF_DUMPED) || pending("RC_DUMP", &crate::reference::RC_DUMPED);
+    // the dumps come from the reference pass (--view diff or --ref-samples); without it they are never written, and
+    // frames keep completing, so the watchdog (main.rs) can't end the run
+    if ref_wait && *n >= cfg.opts.frames + 3000 {
+        eprintln!("REF_DUMP / RC_DUMP not written 3000 frames after --frames (they need the reference pass: --view diff)");
+        std::process::exit(3);
+    }
     if *n >= cfg.opts.frames + 30 && (done || *n >= cfg.opts.frames + 300) && !ref_wait {
         let res = shared.0.lock().unwrap().res;
         let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
