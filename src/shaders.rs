@@ -37,7 +37,7 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "reference.wgsl",
     "scene_lib.wgsl",
     "sdf_analytic.wgsl",
-    "sdf_bake_ids.wgsl",
+    "sdf_bake.wgsl",
     "sdf_baked.wgsl",
     "sdf_clip.wgsl",
     "sdf_hybrid.wgsl",

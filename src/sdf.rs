@@ -1,7 +1,7 @@
 //! SDF provider: how the scene's distance field is represented and traced.
-//! - Analytic scenes (default, `--sdf baked`): `scene_static` is baked into a 160-voxel volume (distance from the
-//!   CPU function, material ids by a GPU compute pass); `--sdf analytic` = no bake (map() evaluates the scene WGSL).
-//!   The viewer's primary rays always use the exact `scene_static`.
+//! - Analytic scenes (default, `--sdf baked`): `scene_static` is baked into a 160-voxel volume (distance and
+//!   material id) by a GPU compute pass; the snapper/linker evaluate the CPU scene function directly. `--sdf analytic`
+//!   = no bake (map() evaluates the scene WGSL). The viewer's primary rays always use the exact `scene_static`.
 //! - Mesh scenes (`scene.mesh`): the glTF is loaded (mesh.rs) and baked into a signed distance volume on the
 //!   CPU (bake.rs). The GPU samples it as a linear-filtered R16Float 3D texture (`sdf_baked()` in
 //!   shaders/sdf_baked.wgsl); the snapper/linker sample the f32 CPU copy trilinearly.
@@ -19,14 +19,16 @@ use crate::mesh::{load_gltf, MeshMaterial};
 use crate::scenes::{Bounds, Scene};
 use crate::snapper::SdfFn;
 use bevy::math::{Mat4, Vec3};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 /// GPU payload of a baked field.
 pub struct BakedGpu {
     pub dims: [u32; 3],
+    /// distance per voxel; empty (with `mat`) = baked on the GPU from `scene_static` (analytic scenes)
     pub dist: Vec<half::f16>,
-    /// material id per voxel; empty = baked on the GPU from `scene_static` (analytic scenes)
+    /// material id per voxel
     pub mat: Vec<u32>,
     pub min: Vec3,
     pub h: f32,
@@ -90,18 +92,29 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
                 voxel: None,
             };
         }
-        let vol = Arc::new({
-            // voxel: 160 along the scene bounds' longest axis unless set. The domain only sets the baked extent: it is
-            // snapped outward to the voxel lattice anchored at the bounds' corner, so the voxels sit where they would
-            // in a bake of the bounds alone.
-            let h = o.sdf_voxel.or(scene.sdf_voxel).unwrap_or(scene.bounds.size.max_element() / 160.0);
-            let b = geometry_domain(scene.sdf, &scene.bounds, scene.probes.s0);
-            let o0 = scene.bounds.min;
-            let lo = o0 + ((b.min - o0) / h).floor() * h;
-            let hi = o0 + ((b.min + b.size - o0) / h).ceil() * h;
-            crate::bake::bake_analytic(scene.sdf, lo, hi - lo, 160, Some(h))
-        });
-        let mut p = baked_provider(vol, vec![], false);
+        // voxel: 160 along the scene bounds' longest axis unless set. The domain only sets the baked extent: it is
+        // snapped outward to the voxel lattice anchored at the bounds' corner, so the voxels sit where they would in a
+        // bake of the bounds alone.
+        let h = o.sdf_voxel.or(scene.sdf_voxel).unwrap_or(scene.bounds.size.max_element() / 160.0);
+        let b = geometry_domain(scene.sdf, &scene.bounds, scene.probes.s0);
+        let o0 = scene.bounds.min;
+        let lo = o0 + ((b.min - o0) / h).floor() * h;
+        let hi = o0 + ((b.min + b.size - o0) / h).ceil() * h;
+        let (min, h, dims) = crate::bake::make_grid(lo, hi - lo, 160, Some(h));
+        println!("SDF bake (analytic, on the GPU): {}x{}x{} voxels (h = {h:.3} m)", dims[0], dims[1], dims[2]);
+        let dims = dims.map(|d| d as u32);
+        // no voxel data: the GPU bakes scene_static into the volumes (solver.rs bake_static)
+        let baked = BakedGpu { dims, dist: vec![], mat: vec![], min, h, ext: Vec3::from_array(dims.map(|d| d as f32)) * h };
+        let mut p = SdfProvider {
+            wgsl: "sdf_baked.wgsl",
+            sdf: Box::new(scene.sdf),
+            baked: Some(baked),
+            mesh_mats: vec![],
+            raster: None,
+            fields: None,
+            mover_sdfs: vec![],
+            voxel: Some(h),
+        };
         if o.mode == "hybrid" {
             println!("sdf: hybrid (baked far, exact scene_static within 2 voxels)");
             p.wgsl = "sdf_hybrid.wgsl";
@@ -146,7 +159,7 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
         shadow_map(&vol);
     }
     let h = vol.h;
-    let mut p = baked_provider(vol, mesh_mats, true);
+    let mut p = baked_provider(vol, mesh_mats);
     p.raster = raster;
     // mesh movers: their own fields, evaluated directly by sdf_mesh_movers()
     if scene.movers.iter().any(|m| m.mesh.is_some()) {
@@ -223,7 +236,7 @@ fn mover_sdfs(lib: &Arc<FieldLib>, mv: &[(MeshMover, usize, Bounds)]) -> Vec<Mov
 pub fn geometry_domain(sdf: fn(Vec3) -> f32, bounds: &Bounds, s0: f32) -> Bounds {
     use rayon::prelude::*;
     const BAKE_MARGIN: f32 = 8.0;
-    const BLOCK: usize = 8;
+    const BLOCK: usize = 16;
     let reach = s0 * 0.87;
     let mut pad = (bounds.size.max_element() / 8.0 / s0).ceil().max(4.0) as usize;
     loop {
@@ -231,29 +244,40 @@ pub fn geometry_domain(sdf: fn(Vec3) -> f32, bounds: &Bounds, s0: f32) -> Bounds
         let n: [usize; 3] = std::array::from_fn(|a| (bounds.size[a] / s0).ceil() as usize + 2 * pad);
         let zero = || [vec![0u64; n[0]], vec![0u64; n[1]], vec![0u64; n[2]]];
         let cell = |x: usize, y: usize, z: usize| lo + (Vec3::new(x as f32, y as f32, z as f32) + 0.5) * s0;
-        // cells in blocks of BLOCK³: a block whose centre is farther from any surface than reach plus the distance to
-        // its farthest cell centre has no surface cell (1-Lipschitz), so only blocks near a surface are scanned
+        // Octree descent from blocks of BLOCK³ cells: a box of cells whose centre is farther from any surface than
+        // reach plus the distance to its farthest cell centre has no surface cell (1-Lipschitz) and is skipped;
+        // otherwise it is split in eight, down to single cells. Only cells near a surface are evaluated.
+        fn visit(r: [Range<usize>; 3], c: &mut [Vec<u64>; 3], at: &dyn Fn(usize, usize, usize) -> Vec3, sdf: fn(Vec3) -> f32, reach: f32, s0: f32) {
+            let (c0, c1) = (at(r[0].start, r[1].start, r[2].start), at(r[0].end - 1, r[1].end - 1, r[2].end - 1));
+            let d = sdf((c0 + c1) * 0.5).abs();
+            if r.iter().all(|r| r.len() == 1) {
+                if d < reach {
+                    c[0][r[0].start] += 1;
+                    c[1][r[1].start] += 1;
+                    c[2][r[2].start] += 1;
+                }
+                return;
+            }
+            if d >= reach + (c1 - c0).length() * 0.5 + 1e-3 * s0 {
+                return;
+            }
+            let halves = r.clone().map(|r| {
+                let m = r.start + r.len().div_ceil(2);
+                [r.start..m, m..r.end]
+            });
+            for k in 0..8 {
+                let sub: [Range<usize>; 3] = std::array::from_fn(|a| halves[a][(k >> a) & 1].clone());
+                if sub.iter().all(|r| !r.is_empty()) {
+                    visit(sub, c, at, sdf, reach, s0);
+                }
+            }
+        }
         let nb: [usize; 3] = std::array::from_fn(|a| n[a].div_ceil(BLOCK));
         let counts = (0..nb[0] * nb[1] * nb[2])
             .into_par_iter()
             .fold(zero, |mut c, b| {
                 let b = [b % nb[0], (b / nb[0]) % nb[1], b / (nb[0] * nb[1])];
-                let r: [std::ops::Range<usize>; 3] = std::array::from_fn(|a| b[a] * BLOCK..((b[a] + 1) * BLOCK).min(n[a]));
-                let (c0, c1) = (cell(r[0].start, r[1].start, r[2].start), cell(r[0].end - 1, r[1].end - 1, r[2].end - 1));
-                if sdf((c0 + c1) * 0.5).abs() >= reach + (c1 - c0).length() * 0.5 + 1e-3 * s0 {
-                    return c;
-                }
-                for z in r[2].clone() {
-                    for y in r[1].clone() {
-                        for x in r[0].clone() {
-                            if sdf(cell(x, y, z)).abs() < reach {
-                                c[0][x] += 1;
-                                c[1][y] += 1;
-                                c[2][z] += 1;
-                            }
-                        }
-                    }
-                }
+                visit(std::array::from_fn(|a| b[a] * BLOCK..((b[a] + 1) * BLOCK).min(n[a])), &mut c, &cell, sdf, reach, s0);
                 c
             })
             .reduce(zero, |mut a, b| {
@@ -389,11 +413,11 @@ fn clipmap_provider(scene: &Scene, mesh: &crate::mesh::TriMesh, outside: &[Vec3]
     }
 }
 
-fn baked_provider(vol: Arc<Volume>, mesh_mats: Vec<[f32; 8]>, has_mat: bool) -> SdfProvider {
+fn baked_provider(vol: Arc<Volume>, mesh_mats: Vec<[f32; 8]>) -> SdfProvider {
     let baked = BakedGpu {
         dims: vol.dims.map(|d| d as u32),
         dist: vol.dist.iter().map(|&d| half::f16::from_f32(d)).collect(),
-        mat: if has_mat { vol.mat.iter().map(|&m| m as u32).collect() } else { vec![] },
+        mat: vol.mat.iter().map(|&m| m as u32).collect(),
         min: vol.min,
         h: vol.h,
         ext: vol.ext(),
