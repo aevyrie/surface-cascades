@@ -163,6 +163,7 @@ fn near_from_quads(p: vec3f, pn: vec3f, n: vec3f) -> vec4f {
   if (ws <= 0.) { return vec4f(-1.); }
   return vec4f(acc / ws, 1.);
 }
+const NEAR_CLEAR: f32 = .004;
 fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ: ptr<function, f32>) -> vec3f {
   let lv = near_level(pn, i32(vu.near.z)); let d0 = vu.near_dist.x * near_level_start(lv);
   let t = normalize(select(cross(n, vec3f(1., 0., 0.)), cross(n, vec3f(0., 1., 0.)), abs(n.y) < .999)); let b = cross(n, t);
@@ -172,14 +173,19 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
   var hq: array<vec3f, 16>; var nq = 0;   // hits, shaded after the loop (see below)
   var huv: array<vec2f, 16>;
   let rf = f32(lvl.a[lv].x);
+  // The rays start where the field clears trace()'s hit tolerance (.002) twice over. Near a concave edge the offset
+  // pixel pn can lie within it of the other face (the bias exceeds its height above it, or the trilinear field reads
+  // short of the true distance there), and every ray would hit at t = 0 and return the radiance of the pixel's own spot.
+  var ro = pn; let dro = map_d(pn);
+  if (dro < NEAR_CLEAR) { ro += calc_n(pn) * (NEAR_CLEAR - dro); }
   for (var i = 0; i < 16; i++) {
     if (i >= nr) { break; }
     let u = (f32(i) + rot1) / f32(nr); let ph = 6.2831853 * fract(f32(i) * .618034 + rot2); let r = sqrt(u);
     let d = normalize(t * (r * cos(ph)) + b * (r * sin(ph)) + n * sqrt(max(1. - u, 0.)));
     var h = -1.;
-    if ((VSKIP & 512u) == 0u) { h = trace(pn, d, 0., d0); }
+    if ((VSKIP & 512u) == 0u) { h = trace(ro, d, 0., d0); }
     if (h >= 0.) {
-      if (inloop) { Lh += near_hit_radiance(pn + d * h); } else { hq[nq] = pn + d * h; nq++; }
+      if (inloop) { Lh += near_hit_radiance(ro + d * h); } else { hq[nq] = ro + d * h; nq++; }
       nh += 1.; hit |= 1u << u32(i); huv[i] = clamp((oct_enc(d) * .5 + .5) * rf, vec2f(.5), vec2f(rf - .5));
     }
   }

@@ -181,7 +181,7 @@ fn hl_cell(lv: i32, c: vec3i) -> i32 {
 fn hl_pd(g: i32, i: i32) -> vec4f { return g_irr[g * 5 + i]; }
 fn hl_sh(g: i32, n: vec3f) -> vec3f { return .25 * (hl_pd(g, 1).rgb + hl_pd(g, 2).rgb * n.x + hl_pd(g, 3).rgb * n.y + hl_pd(g, 4).rgb * n.z); }
 fn hl_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
-  var best = vec3f(0.);
+  var E = vec3f(0.); var rest = 1.;
   for (var lv = lv0; lv < lvl.num.x; lv++) {
     let s = lvl.c[lv].x;
     let g = (p - frame.grid_min.xyz) / s - .5; let b = vec3i(floor(g)); let f = g - floor(g);
@@ -194,10 +194,12 @@ fn hl_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
       let w = tri * (.05 + fr);
       acc += w * hl_sh(k, n); ws += w;
     }
-    if (ws > 0.) { best = acc / ws; }
-    if (ws > .15) { return best; }
+    if (ws <= 0.) { continue; }
+    let a = rest * min(ws / .15, 1.);
+    E += a * acc / ws; rest -= a;
+    if (rest <= 0.) { break; }
   }
-  return best;
+  return select(vec3f(0.), E / (1. - rest), rest < 1.);
 }
 // Direct irradiance at x (normal n, Lambertian) from the sun and sphere lights: one next-event sample each.
 fn hl_direct(x: vec3f, n: vec3f) -> vec3f {
