@@ -9,7 +9,7 @@
 //! space). The stamps come back a few frames later and spread to each probe's linker parents, per class. Probes with
 //! neither stamp in the last HOLD frames update V times slower, bounce-only probes V/4 times slower; a probe that
 //! becomes needed again updates on the next frame. Only direct probes mark their hits.
-//! Change: probes are scheduled in slices of SLICE directions. A slice whose merged luminance moved by > 2% of its
+//! Change: probes are scheduled in slices (units_per_probe). A slice whose merged luminance moved by > 2% of its
 //! whole probe's (cascade.wgsl), in one update or since it was last marked, in the last HOLD frames gets period
 //! min(P, LATENCY); other slices keep P. A slice that read changed probes (merge parents, or at its hits) blends its
 //! rate toward 1/LATENCY by the fraction of its reads that changed. One rule covers lights, movers, time and bounce
@@ -25,14 +25,17 @@ use std::sync::Arc;
 const HOLD: u32 = 16;
 /// latency target: a probe whose inputs changed updates within this many frames, whatever the budget
 const LATENCY: u32 = 4;
-/// texels per slice: a probe of more texels is scheduled, change-tested and refreshed in slices of this many
-/// directions (one compute workgroup, cascade.wgsl)
+/// most texels per slice: one compute workgroup (cascade.wgsl) holds whole slices
 const SLICE: u32 = 64;
+/// Slices per probe of an r × r map (level i: r = 4·2^i): at most SLICE texels each, and at least r/4 = 2^i, the level's
+/// period at rate 2. Slot u + frame then puts slice s of every probe of a level on the same frame, so each frame
+/// refreshes the same share of every probe: neighbouring probes never differ in age, which under changing light would
+/// show as a probe-scale pattern that moves from frame to frame.
 pub fn units_per_probe(r: u32) -> u32 {
-    (r * r / SLICE).max(1)
+    (r * r / SLICE).max(r / 4).max(1)
 }
 pub fn unit_texels(r: u32) -> u32 {
-    (r * r).min(SLICE)
+    r * r / units_per_probe(r)
 }
 
 pub struct LodGrid {
@@ -480,5 +483,8 @@ mod tests {
         let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/cascade.wgsl")).unwrap();
         assert!(src.contains(&format!("const SLICE: u32 = {SLICE}u;")));
         assert!(src.contains(&format!("@compute @workgroup_size({SLICE})")));
+        for r in [4u32, 8, 16, 32, 64] {
+            assert!(units_per_probe(r) >= r / 4, "r = {r}: at least the level's period (2^i) at rate 2");
+        }
     }
 }
