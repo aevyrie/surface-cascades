@@ -71,7 +71,7 @@ def measure(key):
     # timings from the plain render: the diff view adds the reference pass
     out = shot(view, f"rc-{key}")
     g = re.search(r"gpu_total_ms ([\d.]+)", out)
-    passes = {l: float(ms) for l, ms in re.findall(r"^PERF   (\S+)\s+([\d.]+) ms$", out, re.M)}
+    passes = {l: float(ms) for l, ms in re.findall(r"^PERF   (.+?)\s+([\d.]+) ms$", out, re.M)}
     return {"label": label, "relL1": float(m[1]), "ratio": float(m[2]), "gpu_ms": float(g[1]), "passes": passes}, ref
 
 
