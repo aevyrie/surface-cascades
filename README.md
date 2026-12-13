@@ -176,6 +176,10 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   are a uniform sky. Occluders must be at least two SDF voxels and one level-0 probe spacing thick
   (`scene_lib.min_thickness`). `assets/scenes/gi-showcase.glb` (`tools/scenes/gi_showcase.py`) is the GI showcase
   block with cameras `cove`, `reflector` and `leak` (qgate views `cove-glb`, `reflector-glb`, `leak-glb`).
+  `assets/scenes/city.glb` (`tools/scenes/city.py`) is the large-scale test: a 400 m district at 1:1 scale under a low
+  sun, built from an instanced kit, with human-scale pieces (bench, steps, door and window recesses, bollards,
+  railing, sign, car) as separate meshes; cameras `street`, `alley`, `courtyard`, `rooftop` (qgate views `city-*`)
+  and `fly`, an animated fly-through from the street to the rooftop for benchmarking.
   `tools/bevy-baseline` (a separate crate: `cargo run --release --manifest-path tools/bevy-baseline/Cargo.toml --
   <glb> <camera> <time_ms> <out.f32>`) renders the same glb as stock Bevy 3D would (StandardMaterial, shadowed
   punctual lights, no ambient or GI): an approximation for comparison, with a point light added for every tagged
