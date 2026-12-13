@@ -16,6 +16,8 @@ pub struct FrameState {
     pub expo: f32,
     pub bloom: bool,
     pub bloom_k: f32,
+    /// temporal antialiasing (taa.rs)
+    pub taa: bool,
     /// -1 = no overlay, else cascade level to draw
     pub probes: i32,
     /// overlay colours probes by frames since their last update (scheduler view) instead of by level

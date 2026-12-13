@@ -1,7 +1,7 @@
 # Algorithm
 
 What each part computes, the approximation it makes, and the error that approximation introduces. A change to the
-renderer names the error term it reduces (E1–E9 below) and shows it against the path-traced reference:
+renderer names the error term it reduces (E1–E10 below) and shows it against the path-traced reference:
 `tools/qgate.py` (relL1, gradL1 and the brightness ratio per view of the scene set) and `tools/invariants.py`.
 
 ## Quantity estimated
@@ -20,7 +20,7 @@ diffuse bounce, ρ/π · E(q, n_q). E(q) is read from the previous frame's probe
 The scene is a signed distance field (SDF): `scene_static` ∪ `scene_dynamic` from the scene's WGSL. All secondary
 rays sphere-trace an approximation of it: a baked volume of voxel size h for analytic scenes, or a clipmap of
 mesh fields for mesh scenes. Primary visibility is exact: analytic SDF tracing, or the raster G-buffer for
-meshes.
+meshes, through a sub-pixel offset that changes every frame (Antialiasing).
 
 - **E1, SDF approximation.** Hits and normals are off by O(h). Walls thinner than about 2h open or close, which
   causes leaks or false occlusion.
@@ -91,6 +91,37 @@ clip.
 
 - **E7, temporal lag.** After a change, stale probes and history delay convergence. The step response is
   measured with `--ghost` and `tools/converge.py`.
+
+## Antialiasing
+
+A pixel's value is the radiance averaged over its area (a box pixel filter). One primary ray per pixel point-samples
+that average, so geometric edges and small highlights alias. Temporal antialiasing (`taa.rs`, `taa.wgsl`) spreads the
+samples over frames: frame n's primary rays pass through the offset Halton(2, 3)ₙ − ½ from their pixel centres (a
+16-frame cycle), in the exact SDF trace and in the raster G-buffer alike, and the shaded samples are resolved into
+the displayed image, before bloom and tonemapping:
+
+    C_n(x) = C_{n-1}(x') + (s_n(x) − C_{n-1}(x')) / k,   k = min(frames accumulated + 1, 16)
+
+x' is x reprojected into the previous frame through the camera, with the camera reprojection of the near field
+(`camera.wgsl`), applied to the nearest surface of x's 3×3 neighbourhood so an edge's history follows the
+foreground; the history is read there with a Catmull-Rom filter (exact at texel centres: a still camera doesn't blur).
+It is clipped to the frame's own 3×3 neighbourhood: the box of mean ± 1 standard deviation,
+within the samples' min and max, in YCoCg of the linear radiance, toward its centre (in an exposure-compressed
+space the clip would darken: compression is concave, so with noisy samples clipped history lands below the mean). So
+history only ever moves toward what the current frame shows nearby; a disocclusion, a change in lighting or a moving
+object replaces it at once instead of ghosting. History is not rejected by depth: at an edge the jittered sample
+alternates between the two surfaces, so a depth test would restart exactly the pixels that need the average. The blend is linear in radiance, so a still view converges to the box-filtered
+image.
+
+TAA is antialiasing only. The GI estimate feeds it already denoised: probes are per-pixel noise-free, and the near
+field's contact term has its own reprojected history and clip (E6). Debug views show the samples without TAA.
+The reference traces each pixel with positions uniform over its area (the same box filter; Cycles references use a
+box filter of width 1), and `tools/qgate.py` compares RC and reference over the same footprint: the RC image
+box-filtered over each reference texel.
+
+- **E10, pixel reconstruction.** Without TAA, aliasing at edges and highlights. With it, under motion the
+  history is resampled each frame (slight blur) and clipped (edges that move flicker by up to the clip width);
+  a disoccluded pixel's history is the clipped old surface, so its edges stay less smooth for a few frames.
 
 ## Direct light
 

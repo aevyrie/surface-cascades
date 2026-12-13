@@ -1,5 +1,5 @@
 // Mesh G-buffer by vertex pulling.
-struct RasterU { eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f, proj: vec4f }   // proj: tan_h, aspect, near, far
+struct RasterU { eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f, proj: vec4f, jit: vec4f }   // proj: tan_h, aspect, near, far; jit.xy: TAA offset (NDC)
 @group(0) @binding(0) var<uniform> ru: RasterU;
 @group(0) @binding(1) var<storage, read> vpos: array<vec4f>;   // (pos, u)
 @group(0) @binding(2) var<storage, read> vnrm: array<vec4f>;   // (normal, v)
@@ -17,7 +17,7 @@ fn vs(@builtin(vertex_index) k: u32) -> VOut {
   o.p = a.xyz; o.n = b.xyz; o.uv = vec2f(a.w, b.w); o.mat = vmat[k];
   let d = a.xyz - ru.eye.xyz; let w = dot(d, ru.fw.xyz);
   let n = ru.proj.z; let f = ru.proj.w;
-  o.pos = vec4f(dot(d, ru.rt.xyz) / (ru.proj.x * ru.proj.y), dot(d, ru.up.xyz) / ru.proj.x, (w - n) * f / (f - n), w);
+  o.pos = vec4f(dot(d, ru.rt.xyz) / (ru.proj.x * ru.proj.y) + ru.jit.x * w, dot(d, ru.up.xyz) / ru.proj.x + ru.jit.y * w, (w - n) * f / (f - n), w);
   return o;
 }
 

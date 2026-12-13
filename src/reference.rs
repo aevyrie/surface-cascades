@@ -216,12 +216,14 @@ pub struct RefOpts {
     pub max_samples: u32,
     pub max_depth: i32,
     pub rr_depth: i32,
+    /// sample positions uniform over each reference pixel (a box pixel filter, the image TAA converges to);
+    /// off: one position at each pixel centre
     pub jitter: bool,
 }
 
 impl Default for RefOpts {
     fn default() -> Self {
-        Self { scale: 0.5, budget_ms: 8.0, max_samples: 256, max_depth: MAX_DEPTH, rr_depth: 3, jitter: false }
+        Self { scale: 0.5, budget_ms: 8.0, max_samples: 256, max_depth: MAX_DEPTH, rr_depth: 3, jitter: true }
     }
 }
 
@@ -661,6 +663,7 @@ impl Reference {
             #[cfg(not(target_arch = "wasm32"))]
             // REF_FILE: an external reference of this view (tools/cycles_ref.py), else REF_CACHE's entry for the key
             let file = std::env::var("REF_FILE").ok().or_else(|| std::env::var("REF_CACHE").ok().map(|dir| format!("{dir}/{image_key}.f32")));
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(path) = file {
                 match std::fs::read(&path) {
                     Err(_) => println!("REF_MISS {path}"),

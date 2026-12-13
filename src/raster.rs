@@ -205,6 +205,8 @@ pub struct RasterU {
     pub fw: [f32; 4],
     /// tan_h, aspect, near, far
     pub proj: [f32; 4],
+    /// xy: TAA sample offset in normalized device coordinates
+    pub jit: [f32; 4],
 }
 
 /// position + material id, normal, albedo + textured flag
