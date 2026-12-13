@@ -18,8 +18,11 @@ const MAPPED: u8 = 3;
 #[derive(Default)]
 pub struct PerfData {
     pub supported: bool,
-    /// (pass order, label) -> EMA ms
+    /// the last timed frame's passes: (pass order, label) -> EMA ms
     pub passes: BTreeMap<(usize, String), f64>,
+    /// EMA ms per (label, its occurrence in the frame): a pass keeps its average while passes before it come and go
+    /// (a conditional pass, an overlay, a debug view)
+    ema: std::collections::HashMap<(String, usize), f64>,
     pub total_ms: f64,
     pub samples: u64,
     /// GPU frames timed during a benchmark warm-up
@@ -159,15 +162,16 @@ impl GpuTimer {
                     let mut p = perf.lock().unwrap();
                     let a = if p.samples == 0 { 1.0 } else { 0.05 };
                     let mut total = 0.0;
+                    p.passes.clear();
                     for (i, label) in slot.labels.iter().enumerate() {
                         let ms = ticks[2 * i + 1].saturating_sub(ticks[2 * i]) as f64 * self.period_ns as f64 / 1e6;
                         total += ms;
-                        let e = p.passes.entry((i, label.clone())).or_insert(ms);
+                        let nth = slot.labels[..i].iter().filter(|l| *l == label).count();
+                        let e = p.ema.entry((label.clone(), nth)).or_insert(ms);
                         *e += (ms - *e) * a;
+                        let v = *e;
+                        p.passes.insert((i, label.clone()), v);
                     }
-                    // Drop entries whose order/label changed (e.g. overlay toggled).
-                    let live: Vec<(usize, String)> = slot.labels.iter().cloned().enumerate().collect();
-                    p.passes.retain(|k, _| live.contains(k));
                     p.total_ms += (total - p.total_ms) * a;
                     if let (Some(log), 2) = (p.log.as_mut(), slot.bench) {
                         let mut v: Vec<(String, f64)> = slot.labels.iter().enumerate().map(|(i, l)| {
