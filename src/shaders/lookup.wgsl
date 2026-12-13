@@ -129,9 +129,9 @@ fn probe_normal_at(p: vec3f) -> vec3f {
 }
 
 // Soft shadow toward a light: cone march with the light's angular radius tan_a, the cone's radius r = tan_a t.
-// Lit side (the ray clear): x = d / r at the ray's closest approach (d, the distance there, is the lateral distance
-// to the nearest occluder's edge) and the visible fraction is smoothstep(-1, 1, min x), the share of a disc that a
-// straight edge at x leaves (within 2%), so the penumbra is centred on the geometric shadow edge. Blocked side: for
+// Lit side (the ray clear): at the ray's closest approach to a surface (least d / r, d the distance there) the
+// visible fraction is the share of the disc outside the occluders' cross-section there (shadow_disc), so the
+// penumbra is centred on the geometric shadow edge and an occluder's corner covers only its own part of the disc. Blocked side: for
 // each solid run the ray crosses, the visible fraction is the share of the disc outside the run's silhouette seen
 // along the ray (shadow_escape), from the run's cross-sections where the ray enters and leaves it (the crossings
 // interpolated between the march's samples). A point deeper than r inside solid blocks the whole cone, so the march
@@ -157,6 +157,7 @@ const STATIC_LIGHTS: bool = true;
 //   stay outside the penumbra cone, so it cannot lower res (clipmap: SH_LIP = .5 for its level seams).
 fn soft_shadow(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32) -> f32 {
   var res = 1.; var vis = 1.; var t = .01; let tan_a = max(tan_a_in, .004);
+  var t_m = 0.; var dyn_m = -1e9;                                                // closest approach: t, dynamic lower bound
   let legacy = (VSKIP & 32u) != 0u;
   var dyn = vec2f(-1e9); var t_e = 0.;
   var t_p = t; var d_p = 1.;                                                      // previous sample (t, distance)
@@ -188,14 +189,15 @@ fn soft_shadow(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32) -> f32 {
         if (vis <= 0.) { return 0.; }
         t_in = -1.;
       }
-      if (solid) { res = min(res, d / (tan_a * t)); } else { d = max(d, .01); }
+      if (solid) { let x = d / (tan_a * t); if (x < res) { res = x; t_m = t; dyn_m = dyn.x - (t - t_e); } } else { d = max(d, .01); }
       t_p = t; d_p = d;
       if (legacy) { t += clamp(d, .002, .5); }
       else { t += max(clamp(d, .002, .5), (SH_LIP * d - tan_a * t) / (1. + tan_a)); }
     }
     if (t >= tmax) {
       if (t_in >= 0.) { vis = min(vis, shadow_escape(ro, rd, t_in, t_p, tan_a)); }
-      return min(smoothstep(-1., 1., res), vis);
+      if (res < 1.) { vis = min(vis, shadow_disc(ro + rd * t_m, rd, tan_a * t_m, dyn_m)); }
+      return vis;
     }
   }
   return 0.;
@@ -256,6 +258,21 @@ fn shadow_escape(ro: vec3f, rd: vec3f, t0: f32, t1: f32, tan_a: f32) -> f32 {
   var v = smoothstep(-1., 1., -inverseSqrt(best));
   if (far > 0.) { v += smoothstep(-1., 1., -inverseSqrt(far)); }
   return min(v, 1.);
+}
+// Visible share of the cone's disc (radius r) in the cross-section at m: the mean over four points 90 degrees apart
+// at .49 r of the share a straight edge at each point's distance d leaves open of a sub-disc of radius .675 r,
+// smoothstep(-1, 1, d / (.675 r)). Radius and spacing are fitted to the exact disc share: within 5% for a straight
+// edge at any distance and angle and for an occluder's corner (two edges meeting at 90 degrees) anywhere in the disc,
+// where the nearest edge alone would cover half the disc at the corner's apex.
+fn shadow_disc(m: vec3f, rd: vec3f, r: f32, dyn_m: f32) -> f32 {
+  let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(rd.y) > .9);
+  let e1 = normalize(cross(rd, up)); let e2 = cross(rd, e1);
+  var v = 0.;
+  for (var j = 0; j < 4; j++) {
+    let u = select(e1, e2, (j & 1) == 1) * select(1., -1., j >= 2);
+    v += smoothstep(-1., 1., shadow_lat_d(m + u * (.49 * r), .49 * r, dyn_m) / (.675 * r));
+  }
+  return .25 * v;
 }
 // Illuminance factor of a sphere light (radiance 1) with horizon clipping (Frostbite, Lagarde & de Rousiers 2014).
 fn sphere_illum(cos_t: f32, sin_a: f32) -> f32 {
