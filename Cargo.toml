@@ -52,9 +52,13 @@ debug = false
 [profile.ci.package."*"]
 opt-level = 3
 
-# Web build (web/build.sh, CI): release, stripped. No LTO: it redoes codegen over all of Bevy on every build.
+# Web build (web/build.sh, CI): optimised for size (the page downloads it), whole-program LTO, stripped
 [profile.web]
 inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 strip = true
 
 # Web build (wasm32, WebGPU backend): see README "Web build".
