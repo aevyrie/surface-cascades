@@ -126,13 +126,10 @@ box-filtered over each reference texel.
 ## Direct light
 
 Sphere lights, rectangle lights and the sun are shaded analytically with SDF soft shadows (cone sphere-tracing). The
-march estimates the share of the light's disc (the cone's cross-section) left open by occluders, so the penumbra
-is centred on the geometric shadow edge. Where the ray toward the centre is clear (the outer half of the penumbra),
-the share is taken in the cross-section at the ray's closest approach to a surface: the disc is split into four
-sub-discs around points 90° apart, each open by the share a straight edge at that point's distance leaves (radius
-and spacing fitted to the exact share: within 5% for a straight edge and for a corner, where two edges meet in the
-disc; the nearest edge alone would cover half the disc at a corner's apex and cast spikes diagonally from box
-corners). Where it passes through solid, the march walks through each solid run, and the visible fraction is the
+march places the nearest occluder's edge across the light's disc, signed in units of the cone's radius, and the
+visible fraction is the share of the disc that edge leaves, so the penumbra is centred on the geometric shadow edge.
+Where the ray toward the centre is clear, the edge is at the ray's closest approach to a surface (the outer half of
+the penumbra). Where it passes through solid, the march walks through each solid run, and the visible fraction is the
 share of the disc outside the run's silhouette seen along the ray (the inner half). Lateral exits from the ray are
 found in four directions 90° apart, each sampled at the cone's rim and halfway, in two cross-sections of the run (a
 quarter of the way in from where the ray enters and leaves it, the crossings interpolated between samples, so the
@@ -162,10 +159,9 @@ normal (every light, soft shadows and movers included), refreshed every 4 frames
 a light moves. A hit interpolates it with the same weights as its irradiance (trilinear × normal similarity, minus
 probes behind its surface); where those probes carry too little current weight, the hit evaluates the lights itself.
 
-- **E8, shadow approximation.** Penumbrae are estimated from distances in a few cross-sections of the cone: at the
-  ray's closest approach outside occluders, and two of each occluder the ray passes through (where straight edges are
-  fitted, so corners of an occluder's silhouette inside it are approximate), within about 5% of a disc's exact share
-  per cross-section; occluders that only together cover the disc at different distances along the ray are approximate. Measured against
+- **E8, shadow approximation.** Penumbrae are estimated from straight edges: the SDF's minimum distance along
+  the ray outside occluders, and two cross-sections of each occluder the ray passes through, so at corners (two
+  edges meeting in the disc), or where several occluders share the disc, their width is approximate. Measured against
   Cycles direct-only references (qgate's `-glb-direct` views). The reference tracer's sun is a delta light, so
   against it the sun's penumbra (angular radius 0.02) reads as error in the sun-lit `*-direct` views. At probe-ray
   hits, direct light is interpolated from cascade-0 probes, so shadow edges and light falloff within a cell are
