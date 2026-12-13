@@ -89,17 +89,22 @@ clip.
 ## Direct light
 
 Sphere lights, rectangle lights and the sun are shaded analytically with SDF soft shadows (cone sphere-tracing). The
-cone's closest approach to a surface, in units of its radius, places an occluder's edge across the light's disc; the
+march places the nearest occluder's edge across the light's disc, signed in units of the cone's radius, and the
 visible fraction is the share of the disc that edge leaves, so the penumbra is centred on the geometric shadow edge.
+Where the ray toward the centre is clear, the edge is at the ray's closest approach to a surface (the outer half of
+the penumbra). Where it passes through solid, the march walks through each solid run, and the edge is at the lateral
+distance from the run's deepest point to the occluder's boundary, in the plane across the ray, the least over 8
+directions (the inner half). A point deeper inside solid than the cone's radius blocks the whole disc.
 A rectangle's unoccluded irradiance is Lambert's closed form for a polygon clipped to the receiver's hemisphere; its
 shadow is a cone toward its centre with the penumbra of a disc of the same area. These lights' surfaces are the
 scene's `is_direct_light` ids: rays that hit them drop their emission, so light reaches surfaces only through this
 next-event term. Other emissive geometry is light the cascades gather like any other radiance.
 
-A light's shadow march returns 0 when its segment from the shading point toward the light's centre passes through
-solid. Each cascade-0 probe proves, from the static distance field, which lights are blocked in that sense for every
-point within one cascade-0 spacing of it: some plane crossing all those segments is solid, with margin, at a grid of
-samples dense enough that the samples' solid balls cover it (`light_vis.wgsl`). Shading points skip the march for a
+A light's shadow march returns 0 when its segment from the shading point toward the light's centre passes a point
+deeper inside solid than the cone's radius there. Each cascade-0 probe proves, from the static distance field, which
+lights are blocked in that sense for every point within one cascade-0 spacing of it: some plane crossing all those
+segments is solid, deeper than twice the cone's radius plus margin, at a grid of samples dense enough that the
+samples' solid balls cover it (`light_vis.wgsl`). Shading points skip the march for a
 light their nearest such probe proved blocked, so the skip returns what the march would. A light that moved since a
 probe's test doesn't use its bit; movers never prove one. Probes that visible pixels read are retested when a light
 moves. The cache is off where the static field changes (clipmaps, scenes whose static SDF is animated).
@@ -111,8 +116,10 @@ those fractions with the same weights as its irradiance (trilinear × normal sim
 surface). Where the weighted probes disagree by more than 0.1 (a shadow edge or a wall inside the cell, which
 interpolation would blur or leak through), or carry too little weight, the hit marches as before.
 
-- **E8, shadow approximation.** Penumbrae are estimated from the SDF's minimum distance along the ray, so their
-  width and contact hardness are approximate. At probe-ray hits, visibility is interpolated from cascade-0 probes
+- **E8, shadow approximation.** Penumbrae are estimated from one straight edge: the SDF's minimum distance along
+  the ray outside occluders, and one cross-section of each occluder the ray passes through, so where the silhouette
+  isn't in that cross-section, or several occluders share the disc, their width is approximate. Measured against
+  Cycles direct-only references (qgate's `-glb-direct` views). At probe-ray hits, visibility is interpolated from cascade-0 probes
   where they agree within 0.1. E1 adds to this.
 
 ## Feedback
