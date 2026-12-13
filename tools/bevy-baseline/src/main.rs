@@ -157,6 +157,7 @@ fn setup(
     // a camera of our own at the glTF camera's pose and projection, rendering linear radiance into the rgba f32
     // image (exposure 1, no tone mapping); the glTF scene's own cameras are switched off (rendering to an image
     // from the glTF camera entity itself draws nothing)
+    println!("BASELINE camera at {:?} rot {:?}, {proj:?}", gt.translation(), gt.rotation());
     commands.spawn((
         Camera3d::default(),
         Camera { clear_color: ClearColorConfig::Custom(Color::linear_rgb(st.sky.x, st.sky.y, st.sky.z)), ..default() },
@@ -223,12 +224,13 @@ struct Shots {
     count: u32,
 }
 
-fn read(st: Res<St>, mut t0: Local<Option<std::time::Instant>>, shots: Local<std::sync::Arc<std::sync::Mutex<Shots>>>, mut commands: Commands, cams: Query<(Option<&Name>, &Camera, Option<&RenderTarget>)>) {
+fn read(st: Res<St>, mut t0: Local<Option<std::time::Instant>>, shots: Local<std::sync::Arc<std::sync::Mutex<Shots>>>, mut commands: Commands, cams: Query<(Option<&Name>, &Camera, Option<&RenderTarget>, &Projection, &GlobalTransform)>) {
     let Some(n) = st.ready else { return };
     let t = t0.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f32();
     if n == SETTLE_FRAMES {
-        for (name, c, tg) in &cams {
+        for (name, c, tg, pr, gt) in &cams {
             println!("BASELINE camera {name:?}: active {} target {:?} size {:?}", c.is_active, tg.map(|t| format!("{t:?}")).unwrap_or_default(), c.computed.target_info.as_ref().map(|i| i.physical_size));
+            println!("BASELINE   {pr:?} at {:?} fw {:?}", gt.translation(), gt.forward());
         }
     }
     if n < SETTLE_FRAMES || t < SETTLE_S || n % 10 != 0 {
