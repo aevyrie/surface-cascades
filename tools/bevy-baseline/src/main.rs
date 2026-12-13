@@ -7,7 +7,8 @@
 //!   (4 pi^2 r^2 L lm), a rectangle light ({"light": "rect"}) a point light 5 cm in front of it with the
 //!   rectangle's on-axis intensity (L A cd, i.e. 4 pi L A lm);
 //! - the sun is the glTF directional light (illuminance = irradiance), with shadows;
-//! - the glb's animation plays, paused at the given time; exposure 1 (ev100 = -log2 1.2), no tonemapping.
+//! - the glb's animation plays, paused at the given time; exposure 1 (ev100 = -log2 1.2), no tonemapping; the frame is
+//!   the camera renders headless into an rgba f32 image, captured with Bevy's screenshot API (Screenshot::image).
 //!
 //!   bevy-baseline <scene.glb> <camera node> <time_ms> <out.f32> [WxH]
 //!
@@ -15,22 +16,23 @@
 
 use bevy::animation::graph::{AnimationGraph, AnimationGraphHandle, AnimationNodeIndex};
 use bevy::animation::AnimationClip;
-use bevy::app::ScheduleRunnerPlugin;
 use bevy::camera::{Exposure, Hdr, ImageRenderTarget, RenderTarget};
 use bevy::gltf::{Gltf, GltfExtras};
 use bevy::light::GlobalAmbientLight;
 use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
-use bevy::render::gpu_readback::{Readback, ReadbackComplete};
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
 use bevy::render::view::{DebandDither, Tonemapping};
-use bevy::window::ExitCondition;
 use bevy::world_serialization::WorldAssetRoot;
 use std::f32::consts::PI;
 use std::time::Duration;
 
-/// frames rendered after the scene is set up before the image is read (shadow maps, animation, pipelines)
+/// frames rendered after the scene is set up before the image is read (shadow maps, animation)
 const SETTLE_FRAMES: u32 = 30;
+/// and at least this long: Bevy compiles render pipelines in the background, and until the camera's are ready it
+/// draws nothing (the image keeps alpha 0); the image is read once every pixel has been written after this
+const SETTLE_S: f32 = 3.0;
 
 #[derive(Resource)]
 struct St {
@@ -40,6 +42,7 @@ struct St {
     out: String,
     size: UVec2,
     sky: Vec3,
+    /// the camera's target: linear rgba f32
     img: Handle<Image>,
     gltf: Option<Handle<Gltf>>,
     graph: Option<(Handle<AnimationGraph>, Vec<(AnimationNodeIndex, Handle<AnimationClip>)>)>,
@@ -67,14 +70,21 @@ fn main() {
         graph: None,
         ready: None,
     };
+    // watchdog: never hold the GPU for long (asset load, setup and the settle time fit well inside)
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(60));
+        eprintln!("BASELINE watchdog: no image after 60 s");
+        std::process::exit(3);
+    });
     App::new()
         .add_plugins(
             DefaultPlugins
                 .set(AssetPlugin { file_path: glb.parent().unwrap().to_string_lossy().into(), ..default() })
-                .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() })
+                // headless, as examples/app/headless_renderer.rs: the camera renders to an image
+                .set(WindowPlugin { primary_window: None, exit_condition: bevy::window::ExitCondition::DontExit, ..default() })
                 .disable::<bevy::winit::WinitPlugin>(),
         )
-        .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::from_millis(1)))
+        .add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(Duration::from_secs_f64(1.0 / 60.0)))
         .insert_resource(GlobalAmbientLight { brightness: 0.0, ..default() })
         .insert_resource(st)
         .add_systems(Startup, start)
@@ -94,7 +104,7 @@ fn sky_of(glb: &std::path::Path) -> Vec3 {
 fn start(mut st: ResMut<St>, server: Res<AssetServer>, mut images: ResMut<Assets<Image>>) {
     st.gltf = Some(server.load(st.file.clone()));
     let mut img = Image::new_target_texture(st.size.x, st.size.y, TextureFormat::Rgba32Float, None);
-    img.texture_descriptor.usage |= TextureUsages::COPY_SRC; // read back
+    img.texture_descriptor.usage |= TextureUsages::COPY_SRC;
     st.img = images.add(img);
 }
 
@@ -125,7 +135,7 @@ fn drive(st: Res<St>, clips: Res<Assets<AnimationClip>>, mut players: Query<(Ent
 #[allow(clippy::too_many_arguments)]
 fn setup(
     mut st: ResMut<St>,
-    mut cams: Query<(Entity, &Name, &mut Camera)>,
+    mut cams: Query<(&Name, &mut Camera, &GlobalTransform, &Projection)>,
     tagged: Query<(Entity, &GltfExtras)>,
     children: Query<&Children>,
     prims: Query<(&Mesh3d, &MeshMaterial3d<StandardMaterial>)>,
@@ -139,22 +149,27 @@ fn setup(
         *n += 1;
         return;
     }
-    if !cams.iter().any(|(_, n, _)| n.as_str() == st.camera) || tagged.is_empty() && st.graph.is_none() {
+    // the glTF camera, once its transform has propagated
+    let Some((_, _, gt, proj)) = cams.iter().find(|(n, _, gt, _)| n.as_str() == st.camera && gt.translation() != Vec3::ZERO) else { return };
+    if tagged.is_empty() && st.graph.is_none() {
         return;
     }
-    for (e, name, mut cam) in &mut cams {
-        if name.as_str() != st.camera {
-            cam.is_active = false;
-            continue;
-        }
-        cam.clear_color = ClearColorConfig::Custom(Color::linear_rgb(st.sky.x, st.sky.y, st.sky.z));
-        commands.entity(e).insert((
-            RenderTarget::Image(ImageRenderTarget { handle: st.img.clone(), scale_factor: 1.0 }),
-            Hdr,
-            Tonemapping::None,
-            DebandDither::Disabled,
-            Exposure { ev100: -(1.2f32).log2() },
-        ));
+    // a camera of our own at the glTF camera's pose and projection, rendering linear radiance into the rgba f32
+    // image (exposure 1, no tone mapping); the glTF scene's own cameras are switched off (rendering to an image
+    // from the glTF camera entity itself draws nothing)
+    commands.spawn((
+        Camera3d::default(),
+        Camera { clear_color: ClearColorConfig::Custom(Color::linear_rgb(st.sky.x, st.sky.y, st.sky.z)), ..default() },
+        gt.compute_transform(),
+        proj.clone(),
+        RenderTarget::Image(ImageRenderTarget { handle: st.img.clone(), scale_factor: 1.0 }),
+        Hdr,
+        Tonemapping::None,
+        DebandDither::Disabled,
+        Exposure { ev100: -(1.2f32).log2() },
+    ));
+    for (_, mut cam, _, _) in &mut cams {
+        cam.is_active = false;
     }
     // a point light for every tagged light: on each emissive primitive of the tagged node
     for (node, x) in &tagged {
@@ -199,22 +214,54 @@ fn setup(
     st.ready = Some(0);
 }
 
-fn read(st: Res<St>, mut done: Local<bool>, mut commands: Commands) {
-    if *done || st.ready.is_none_or(|n| n < SETTLE_FRAMES) {
+/// screenshots of the image until the scene has drawn and settled: Bevy compiles pipelines in the background, so the
+/// first frames can be black; a capture is kept once its count of lit pixels is non-zero and matches the previous one
+#[derive(Default)]
+struct Shots {
+    pending: bool,
+    last_lit: usize,
+    count: u32,
+}
+
+fn read(st: Res<St>, mut t0: Local<Option<std::time::Instant>>, shots: Local<std::sync::Arc<std::sync::Mutex<Shots>>>, mut commands: Commands, cams: Query<(Option<&Name>, &Camera, Option<&RenderTarget>)>) {
+    let Some(n) = st.ready else { return };
+    let t = t0.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f32();
+    if n == SETTLE_FRAMES {
+        for (name, c, tg) in &cams {
+            println!("BASELINE camera {name:?}: active {} target {:?} size {:?}", c.is_active, tg.map(|t| format!("{t:?}")).unwrap_or_default(), c.computed.target_info.as_ref().map(|i| i.physical_size));
+        }
+    }
+    if n < SETTLE_FRAMES || t < SETTLE_S || n % 10 != 0 {
         return;
     }
-    *done = true;
-    let (out, size) = (st.out.clone(), st.size);
-    commands.spawn(Readback::texture(st.img.clone())).observe(move |ev: On<ReadbackComplete>, mut exit: MessageWriter<AppExit>| {
-        let px = (size.x * size.y * 4) as usize;
-        let data: &[u8] = &ev.data;
-        let row = data.len() / size.y as usize; // bytes per (possibly padded) row
-        let mut f = Vec::with_capacity(px * 4);
-        for y in 0..size.y as usize {
-            f.extend_from_slice(&data[y * row..y * row + size.x as usize * 16]);
+    {
+        let mut s = shots.lock().unwrap();
+        if s.pending {
+            return;
         }
-        std::fs::write(&out, &f).unwrap();
-        println!("BASELINE wrote {out}");
+        s.pending = true;
+        s.count += 1;
+    }
+    let (out, size, shots, t) = (st.out.clone(), st.size, shots.clone(), t);
+    commands.spawn(Screenshot::image(st.img.clone())).observe(move |ev: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
+        let img = &ev.image;
+        let fmt = img.texture_descriptor.format;
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let data = img.data.as_ref().expect("screenshot data");
+        assert_eq!(fmt, TextureFormat::Rgba32Float);
+        let px = |i: usize| f32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
+        let lit = (0..w * h).filter(|&i| px(i * 4) > 0.0 || px(i * 4 + 1) > 0.0 || px(i * 4 + 2) > 0.0).count();
+        let mut s = shots.lock().unwrap();
+        println!("BASELINE capture {} at {t:.1} s: {lit} lit pixels", s.count);
+        let stable = lit > 0 && lit.abs_diff(s.last_lit) * 1000 <= lit;
+        s.last_lit = lit;
+        s.pending = false;
+        if !stable {
+            return;
+        }
+        let f = data; // rgba f32, rows top-first
+        std::fs::write(&out, f).unwrap();
+        println!("BASELINE wrote {out}: {w}x{h} from {fmt:?} (requested {}x{})", size.x, size.y);
         exit.write(AppExit::Success);
     });
 }
