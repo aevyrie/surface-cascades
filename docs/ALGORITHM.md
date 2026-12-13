@@ -37,7 +37,14 @@ trilinear weight × normal agreement; where no probe's normal agrees, the L1 SH 
 (1 + n·d)/4.
 
 - **E2, angular discretisation.** Each texel averages a solid angle of about 4π/rᵢ². Small, bright sources
-  alias between texels: blocky reflections, shadow banding.
+  alias between texels: blocky reflections, shadow banding. A probe's irradiance integrates cosine × radiance
+  over its level-0 map, and level 0's 4 × 4 texels are about 50° across: a texel's mean radiance times its centre
+  cosine over-counts bright content that sits off-centre (a lit ceiling at grazing angles, the room around a small
+  object). So the merge into level 0 weights each parent texel by its solid angle times the cosine about the
+  probe's normal, and the irradiance pass weights each level-0 texel by its mean cosine (`texel_cos`). Their product
+  is the cosine integral at level 1's 8 × 8 resolution, with no extra rays; world and mover probes share it. It
+  brought the cove's energy ratio from 1.14 to 1.07 (relL1 0.179 to 0.138). The texels' own hits keep the 4 × 4
+  weighting.
 - **E3, spatial interpolation.** Lookups between probes mix probes that see different things. Parallax errors
   and leaks occur across walls, and the probe grid can show.
 - **E4, merge.** Beyond tᵢ₊₁ a probe uses its parents' radiance, measured from positions up to sᵢ₊₁ away. That
@@ -46,8 +53,7 @@ trilinear weight × normal agreement; where no probe's normal agrees, the L1 SH 
   a blocked seam replaces that parent's radiance with the occluder's. Seams shorter than the empty-ball radius
   at e need no trace. Against trilinear weights alone, CPU visibility masks and continuous per-parent paths, seams
   give the lowest relL1, gradient error and energy error on the scene set (mean relL1 0.189 against 0.199-0.294)
-  at 1.4× the cost of unmasked weights (continuous paths: 3.5-15×). Open: the merge still adds energy in the cove
-  (ratio 1.14).
+  at 1.4× the cost of unmasked weights (continuous paths: 3.5-15×). Open: the cove still gains energy (ratio 1.07).
 - **E5, probe placement bias.** The probe offset and the primary-hit bias move the estimate off the surface
   (contact darkening, light creeping under occluders).
 
@@ -125,7 +131,8 @@ energy than it emitted.
   closed white furnace. Every radiance-to-irradiance step is non-expansive (E ≤ π × the largest radiance it reads), so
   the loop gain is at most the albedo: texel weights are true solid angles (their weighted directions sum to zero, so
   a uniform field has no band-1 term), and the SH kernel (1 + n·d)/4 is never negative and integrates to π (the
-  clamped-cosine L1 kernel 1/4 + n·d/2 reaches 1.125 π).
+  clamped-cosine L1 kernel 1/4 + n·d/2 reaches 1.125 π). The level-0 cosine weighting (E2) keeps this: the merged
+  radiance is a weighted mean of parent texels, and each texel's cosine weight is its true mean cosine.
 
 ## Invariants (automated)
 

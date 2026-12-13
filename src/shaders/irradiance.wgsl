@@ -26,6 +26,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let near = iu.list.w != 0u;
   if (near) { r = 8; base = (g - i32(iu.near.x)) * 64; }
   let n = g_pn[lvl.num.y + g].xyz;
+  // level-0 texels hold their merged radiance cosine-weighted about n (cascade.wgsl): their weight is the texel's
+  // mean cosine, so slot 0 is the cosine integral at the parents' resolution
+  let lv0 = lv == 0 && !near;
   // Octahedral texels are not equal-area: weight by texel solid angle (oct_texel) and normalise so a uniform field
   // integrates exactly (slot 0: E = π × cosine-weighted mean radiance; the weighted directions sum to zero, so it
   // has no spurious band-1 term either).
@@ -36,7 +39,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       let e = (vec2f(f32(x), f32(y)) + .5) / f32(r) * 2. - 1.;
       let tx = oct_texel(e); let d = tx.xyz; let om = tx.w;
       let L = irr_src(base, near, y * r + x) * om;
-      let c = max(dot(n, d), 0.);
+      let c = select(max(dot(n, d), 0.), texel_cos(e, r, n), lv0);
       E0 += L * c; W0 += c * om;
       E1 += L; Ex += L * d.x; Ey += L * d.y; Ez += L * d.z; W1 += om;
     }

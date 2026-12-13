@@ -15,7 +15,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       let e = (vec2f(f32(x), f32(y)) + .5) / f32(r) * 2. - 1.;
       let tx = oct_texel(e); let d = tx.xyz; let om = tx.w;
       let L = mv_rad_in[base + y * r + x].rgb * om;
-      let c = max(dot(n, d), 0.);
+      let c = texel_cos(e, r, n);
       E0 += L * c; W0 += c * om;
       E1 += L; Ex += L * d.x; Ey += L * d.y; Ez += L * d.z; W1 += om;
     }
