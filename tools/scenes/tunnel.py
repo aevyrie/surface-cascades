@@ -44,7 +44,7 @@ grass = S.material("ground", (.3, .38, .2))
 # the rock: a 0.3 m shell round the air (the air volumes grown by T) and the cliff face at x = 0..0.4, minus the air.
 # Only the shell is solid, so no probes sit on rock surfaces that no light reaches.
 T = .3
-assert T >= S.min_thickness(30.0, sc["probe_spacing"])
+assert T >= S.min_thickness(sc["probe_spacing"])
 block = S.box("rock", (.2, 2.3, 0.0), (.2, 2.7, 9.6), rock)
 S.subtract(block, [S.rounded_box(f"shell_{i}", c, tuple(x + T for x in h), r + T, rock) for i, (c, h, r) in enumerate(CARVES)], "UNION")
 S.subtract(block, [S.box("outside", (-10.0, 2.0, 0.0), (10.0, 10.0, 20.0), rock)])
@@ -83,14 +83,14 @@ for k, (c, h, p) in enumerate(panels):
     side = 1 if c[ax] < CH_C[ax] else -1  # toward the chamber
     c = tuple(c[i] + (side * (.06 - h[i]) if i == ax else 0) for i in range(3))
     h = tuple(max(x, .06) for x in h)
-    strength = 120.0 if k >= len(panels) - 4 else 60.0
+    strength = 40.0 if k >= len(panels) - 4 else 15.0
     if (p, strength) not in neon:
         neon[(p, strength)] = S.material(f"neon_{p}_{int(strength)}", (.05, .05, .05), emission=PAL[p], strength=strength)
     S.box(f"neon_{k}", c, h, neon[(p, strength)])
 
 # lantern: a sphere light circling the plinth
 lantern = lambda t: (10.5 + 3.5 * math.cos(t * .0004), 1.7 + .4 * math.sin(t * .0004 * 2.3), 5.75 + 1.8 * math.sin(t * .0004))
-lamp = S.sphere("lantern", lantern(0), .15, S.material("lantern", (0, 0, 0), emission=(1, .6, .25), strength=40.0),
+lamp = S.sphere("lantern", lantern(0), .12, S.material("lantern", (0, 0, 0), emission=(1, .6, .25), strength=14.0),
                 subdiv=4, extras={"light": "sphere"})
 S.key_path(lamp, lantern, 2 * math.pi / .0004, step_frames=5)
 

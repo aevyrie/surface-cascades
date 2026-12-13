@@ -29,7 +29,7 @@ PERF_TOL, FRAME_MS = 1.10, 16.7
 SCALE_SCENES = ["furnace"]  # --world-scale scales analytic scenes only
 # renderer parameters a scene must not set (scenes/mod.rs Scene fields and per-mover overrides)
 KNOBS = [r"\bprobes\s*:\s*ProbeConfig\s*\{", r"\bsdf_voxel\s*:\s*Some", r"\bclip_voxel\s*:\s*Some", r"\bmax_ray\s*:\s*Some",
-         r"\bs0\s*:\s*Some", r"\boffset\s*:\s*Some", r"\bsdf_res\s*:"]
+         r"\bs0\s*:\s*Some", r"\boffset\s*:\s*Some"]
 GLB_KNOBS = r'sc\["probe_spacing"\]'
 # failures that are open work: (check, item) -> the consolidation step that removes them. Reported as KNOWN, they
 # don't fail the run. Remove an entry when its step lands.

@@ -4,7 +4,7 @@ through A. B (x 4..7) holds the stairs, with a door that swings shut and open (a
 sealed white closet that must stay black; E is the purple upper room, where a lamp (a sphere light) drifts about.
 
 Every wall, slab and the door are at least min_thickness() thick (scene_lib): the thinnest walls and the door are
-0.13 m, over the level-0 probe spacing (0.125 m, scene extras "probe_spacing"). The
+0.16 m, 1.28 level-0 probe spacings (0.125 m, scene extras "probe_spacing"). The
 railings' posts and rails are thinner, but separate no light from a receiver. The sky is uniform: the mean of a
 blue gradient above the horizon and a dim brown below it.
 
@@ -18,8 +18,8 @@ out = sys.argv[sys.argv.index("--") + 1]
 sc = S.reset()
 sc["sky"] = [.36, .45, .63]
 sc["probe_spacing"] = .125
-TH = .065  # half thickness of the thinnest walls and the door
-assert 2 * TH >= S.min_thickness(10.5, sc["probe_spacing"])
+TH = .08  # half thickness of the thinnest walls and the door
+assert 2 * TH >= S.min_thickness(sc["probe_spacing"])
 
 _mats = {}
 

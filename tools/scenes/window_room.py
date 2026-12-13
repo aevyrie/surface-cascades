@@ -21,7 +21,7 @@ SUN = (16.0, 14.4, 12.0)  # luminance 14.6, ten times the sky's horizontal irrad
 sc["sky"] = list(SKY)
 sc["exposure"] = 3.3  # bounce-lit walls (radiance about 0.06) at 18 % grey: 1 - exp(-0.06 k) = 0.18
 FRAME = .08  # mullion and transom thickness (the analytic scene's transom was 0.06 m)
-assert FRAME >= S.min_thickness(6.75)  # 0.0625 m: two 2.6 cm voxels, one probe spacing
+assert FRAME >= S.min_thickness() - 1e-9  # 0.08 m: two 4 cm voxels
 
 black = S.material("black", (0, 0, 0))
 wall = S.material("white_paint", (.8, .8, .8))

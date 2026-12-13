@@ -29,6 +29,8 @@ struct MoverSrc {
     mesh: MeshSrc,
     /// sphere light carried by the mover: centre in the node's frame, radius, radiance
     light: Option<(Vec3, f32, Vec3)>,
+    /// some material of the mover has a non-black base colour (it reflects light, so it gets probes)
+    reflects: bool,
 }
 
 struct Loaded {
@@ -221,7 +223,13 @@ pub fn scene(path: &str) -> Scene {
             }
             let (_, rot, pos) = xf.to_scale_rotation_translation();
             poses.push((pos, Mat3::from_quat(rot)));
-            movers.push(MoverSrc { node: src.name.clone(), mesh: src, light });
+            let reflects = node.mesh().is_some_and(|m| {
+                m.primitives().any(|p| {
+                    let pbr = p.material().pbr_metallic_roughness();
+                    pbr.base_color_texture().is_some() || pbr.base_color_factor()[..3].iter().any(|&c| c > 0.0)
+                })
+            });
+            movers.push(MoverSrc { node: src.name.clone(), mesh: src, light, reflects });
             continue;
         }
         let ex = node.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok());
@@ -308,6 +316,7 @@ pub fn scene(path: &str) -> Scene {
             s0: None,
             offset: None,
             mesh: Some(MESH[i]),
+            probes: m.reflects,
         })
         .collect();
     *POSES.lock().unwrap() = poses;
@@ -320,7 +329,7 @@ pub fn scene(path: &str) -> Scene {
         probes,
         camera: CameraConfig { bench: bench.leak(), ..orbit_at(eye, fw, yfov0) },
         sdf: |_| 1e9,
-        mesh: Some(MeshSpec { path, scale: 1.0, offset: Vec3::ZERO, sdf_res: 256, outside: &[], emissive_scale: 1.0, clip_voxel: None }),
+        mesh: Some(MeshSpec { path, scale: 1.0, offset: Vec3::ZERO, outside: &[], emissive_scale: 1.0, clip_voxel: None }),
         wgsl,
         bind,
         sdf_voxel: None,

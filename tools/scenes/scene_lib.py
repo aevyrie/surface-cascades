@@ -16,11 +16,10 @@ Conventions:
 - Environment: the scene's custom property "sky" = [r, g, b] (exported as the glTF scene's extras) is a uniform sky
   radiance; without it the sky is black. cycles_ref.py makes it the world colour.
 - Thickness: every occluder between a light and a receiver must be at least two SDF voxels and one level-0 probe
-  spacing thick. surface-rc bakes a glb scene at 256 voxels along the longest side of its bounds (finer when the
-  level-0 probe spacing needs it: at most 0.64 spacings per voxel), and its level-0
+  spacing thick. surface-rc bakes a glb scene at a voxel of 0.64 level-0 probe spacings, and its level-0
   probe spacing is 0.0625 m, or the scene's custom property "probe_spacing" (exported as the glTF scene's extras;
   a per-scene renderer parameter, set only by the scenes that need a coarser spacing):
-  min_thickness(extent, spacing) gives the limit. Thinner walls, shelves or panels leak light.
+  min_thickness(spacing) gives the limit, 1.28 spacings. Thinner walls, shelves or panels leak light.
 - Probe volumes: probe_volume() boxes (empties tagged {"probe_volume": true}, drawn by nothing) bound where probes
   go: surface-rc places probes only on surfaces inside their union, so the outside of a closed shell, which no
   camera sees, gets none. The geometry outside still occludes and reflects. Without a volume every surface gets
@@ -37,9 +36,9 @@ from mathutils import Matrix, Vector
 FPS = 100
 
 
-def min_thickness(extent_m, probe_spacing=0.0625):
-    """thinnest legal occluder (m) in a scene whose bounds' longest side is extent_m (see the module docs)"""
-    return max(2.0 * extent_m / 256.0, probe_spacing)
+def min_thickness(probe_spacing=0.0625):
+    """thinnest legal occluder (m) at this level-0 probe spacing: two voxels of 0.64 spacings (see the module docs)"""
+    return 2.0 * .64 * probe_spacing
 
 
 def B(p):

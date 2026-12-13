@@ -18,8 +18,8 @@ diffuse bounce, ρ/π · E(q, n_q). E(q) is read from the previous frame's probe
 ## Geometry
 
 The scene is a signed distance field (SDF): `scene_static` ∪ `scene_dynamic` from the scene's WGSL. All secondary
-rays sphere-trace an approximation of it: a baked volume of voxel size h (the scene's glTF mesh at 256 voxels along
-its longest side; the analytic furnace test baked from its SDF), or a clipmap of mesh fields. Primary visibility is
+rays sphere-trace an approximation of it: a baked volume of voxel size h (the scene's glTF mesh at h = s₀/1.5625,
+what the level-0 probes resolve; the analytic furnace test baked from its SDF), or a clipmap of mesh fields. Primary visibility is
 exact: the raster G-buffer for meshes (analytic SDF tracing for the furnace), through a sub-pixel offset that
 changes every frame (Antialiasing).
 
@@ -31,7 +31,7 @@ changes every frame (Antialiasing).
 Level i has probes snapped to surfaces on a grid of spacing sᵢ = s₀·2ⁱ (`snapper.rs`), offset along the normal: one
 per grid cell whose centre lies in empty space within 0.87·sᵢ of a surface, and only inside the scene's probe volumes
 when it has any (boxes that bound the surfaces a camera can see; the field and tracing cover the whole scene). The
-baked field has at least 1.56 voxels per s₀ so the snapped surfaces are resolved.
+baked field has 1.56 voxels per s₀ (h = 0.64·s₀), so the snapped surfaces are resolved.
 Each probe stores rᵢ² = (4·2ⁱ)² octahedral directions. For each direction it traces the interval
 [tᵢ, tᵢ₊₁), with tᵢ = l₀(2ⁱ − 1) and l₀ = 1.92·s₀. The top level ends at the scene diagonal; beyond it is the sky.
 The merge combines a probe's own interval with radiance from the 8 trilinear parent probes of level i+1
@@ -90,7 +90,8 @@ at quarter rate.
 ## Moving objects
 
 Movers carry their own level-0 probes in the object's frame (`movers.rs`). Their intervals run up to the start of
-the world level they merge into, and they are re-linked to world parents every frame.
+the world level they merge into, and they are re-linked to world parents every frame. A mover that reflects nothing
+(every material black, such as a moving sphere light) gets no probes: its radiance is its emission.
 
 ## Scheduling and time
 

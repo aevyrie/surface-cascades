@@ -27,7 +27,8 @@ OC, OR, OL = (-5.0, 0.0, 4.5), (4.5, 0.0, 4.5), (-0.5, 0.0, -4.0)
 add = lambda o, p: tuple(o[i] + p[i] for i in range(3))
 WHITE_TINT = (1.0, .92, .82)
 # the block: x [-8.4, 7.4], y [-0.4, 3.2], z [-6.4, 7.4]; 256 voxels along x
-T = S.min_thickness(15.8)  # 0.123 m
+T = .123  # wall thickness
+assert T >= S.min_thickness()
 TH = .07                   # half thickness of the thin occluders (0.14 m)
 assert 2 * TH >= T
 

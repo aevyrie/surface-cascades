@@ -20,6 +20,12 @@ import math, os, random, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scene_lib as S
 
+
+def min_thickness(extent):
+    """thinnest legal part (m) of a piece of this extent: two voxels of its per-piece field (256 along its extent)"""
+    return max(2.0 * extent / 256.0, .0625)
+
+
 out = sys.argv[sys.argv.index("--") + 1]
 sc = S.reset()
 sc["sky"] = [.30, .40, .60]
@@ -27,7 +33,7 @@ rng = random.Random(7)
 bpy = S.bpy
 
 EXTENT = 400.0
-T_CITY = S.min_thickness(EXTENT)  # 3.125 m: buildings, ground
+T_CITY = min_thickness(EXTENT)  # 3.125 m: buildings, ground
 
 # materials
 pal = {
@@ -72,7 +78,7 @@ def join(name, obs):
 
 
 def check(name, thinnest, extent):
-    assert thinnest >= S.min_thickness(extent) - 1e-6, f"{name}: {thinnest} m < {S.min_thickness(extent)} m"
+    assert thinnest >= min_thickness(extent) - 1e-6, f"{name}: {thinnest} m < {min_thickness(extent)} m"
 
 
 # ---- building kit: boxes standing on y = 0 (one mesh per shape and material, reused by every node that needs it)

@@ -64,7 +64,7 @@ pub struct SdfOpts {
     pub clip_voxel: Option<f32>,
     pub clip_levels: Option<usize>,
     pub mesh_voxel: Option<f32>,
-    /// analytic scenes: baked SDF voxel (m), overriding the scene's `sdf_voxel` (`--sdf-voxel`)
+    /// baked SDF voxel (m), overriding the scene's `sdf_voxel` and the mesh bake's resolution rule (`--sdf-voxel`)
     pub sdf_voxel: Option<f32>,
     /// mesh movers only evaluated directly (`--sdf-movers direct`)
     pub movers_direct: bool,
@@ -158,9 +158,9 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
         p.raster = raster;
         return p;
     }
-    // voxels: sdf_res along the longest axis, finer where the level-0 probe spacing needs it (VOXELS_PER_PROBE per
-    // spacing, so snapped probes sit on resolved surfaces); make_grid caps the voxel count
-    let res = spec.sdf_res.max(((bhi - blo).max_element() * VOXELS_PER_PROBE / scene.probes.s0).ceil() as u32);
+    // voxel: what the probes resolve, VOXELS_PER_PROBE per level-0 spacing (make_grid caps the voxel count)
+    let h = o.sdf_voxel.unwrap_or(scene.probes.s0 / VOXELS_PER_PROBE);
+    let res = ((bhi - blo).max_element() / h).ceil() as u32;
     let vol: Arc<Volume> = Arc::new(bake(&mesh, blo, bhi, res, &outside));
     let h = vol.h;
     let mut p = baked_provider(vol, mesh_mats);
@@ -273,7 +273,7 @@ pub fn surfaces_past_bounds(sdf: &dyn Fn(Vec3) -> f32, bounds: &Bounds, s0: f32)
     hit as f32 / tot.max(1) as f32
 }
 
-/// Baked voxels per level-0 probe spacing (at least): a voxel of 0.64 spacings.
+/// Baked voxels per level-0 probe spacing: a voxel of 0.64 spacings.
 const VOXELS_PER_PROBE: f32 = 1.5625;
 
 /// Bake domain of an analytic scene: the bounding box of its finite geometry plus BAKE_MARGIN level-0 cells, so

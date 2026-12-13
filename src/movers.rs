@@ -1,6 +1,6 @@
 //! Mover probes: object-space radiance cascades attached to moving objects (`scene.movers`).
 //!
-//! Load: per mover with a local `sdf` + `bounds`, probes are snapped once in the object's LOCAL frame for mover
+//! Load: per mover with a local `sdf` + `bounds` and `probes` set, probes are snapped once in the object's LOCAL frame for mover
 //! levels j = 0 .. min(world levels - 1, MAXL) (snapper, spacing s * 2^j with s = `mover.s0` or the scene's s0, each
 //! on its own local grid padded by one level-0 cell), stored level-major. Level j has the world cascade's directions
 //! and interval, so every ray only covers distances its angular resolution resolves. (A single cascade-0 level
@@ -85,6 +85,7 @@ pub fn place(scene: &Scene, extra: &[crate::sdf::MoverSdf], nl: usize) -> MoverI
         .movers
         .iter()
         .enumerate()
+        .filter(|(_, m)| m.probes)
         .filter_map(|(i, m)| match (extra.iter().find(|e| e.0 == i), m.sdf, m.bounds) {
             (Some(e), _, _) => Some((m, e.1.clone(), m.bounds.unwrap_or(e.2))),
             (None, Some(f), Some(b)) => Some((m, std::sync::Arc::new(f) as Sdf, b)),

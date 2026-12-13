@@ -111,9 +111,6 @@ pub struct MeshSpec {
     /// optional uniform scale + offset applied after the glTF scene graph
     pub scale: f32,
     pub offset: Vec3,
-    /// at least this many voxels along the longest bounds axis for the baked field (sdf.rs: finer when the level-0
-    /// probe spacing needs it)
-    pub sdf_res: u32,
     /// points known to be in empty space (sign hints for the bake; the camera target is added)
     pub outside: &'static [[f32; 3]],
     /// multiplies the glTF emission
@@ -137,8 +134,8 @@ impl Pose {
     }
 }
 
-/// A moving object (an entry of `scene.movers`). Movers with `sdf` + `bounds` (local frame) get object-space
-/// cascade-0 probes (movers.rs). The scene's `bind` must drive its WGSL from the same `pose`.
+/// A moving object (an entry of `scene.movers`). Movers with `sdf` + `bounds` (local frame) and `probes` get
+/// object-space cascade-0 probes (movers.rs). The scene's `bind` must drive its WGSL from the same `pose`.
 #[derive(Clone)]
 pub struct MoverDef {
     pub name: &'static str,
@@ -154,6 +151,8 @@ pub struct MoverDef {
     /// mesh mover (mesh scenes): local-frame triangles; sdf.rs bakes a field for it (fills the probe sdf/bounds)
     /// and the scene WGSL adds `sdf_mesh_movers(p)` to scene_dynamic
     pub mesh: Option<fn() -> crate::fields::MeshSrc>,
+    /// false: no probes (a surface that reflects nothing, e.g. a black emitter: its radiance is its emission)
+    pub probes: bool,
 }
 
 pub struct Scene {

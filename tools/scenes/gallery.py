@@ -14,7 +14,7 @@ import bpy
 out = sys.argv[sys.argv.index("--") + 1]
 sc = S.reset()
 sc["probe_spacing"] = .1
-assert .2 >= S.min_thickness(10.4, sc["probe_spacing"])  # the shell
+assert .2 >= S.min_thickness(sc["probe_spacing"])  # the shell
 
 black = S.material("black", (0, 0, 0))
 tiles = [S.material("floor_dark", (.32, .31, .30), rough=.3), S.material("floor_light", (.55, .54, .52), rough=.3)]
