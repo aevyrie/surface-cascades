@@ -66,12 +66,14 @@ QUICK = ["cornell", "cove", "leak-closed", "sphere"]
 SURFACE = {"sphere"}
 # one render, reference trace included (gi-showcase views trace in about 2.5 min)
 RUN_TIMEOUT_S = 1800
-# Cycles samples per pixel of the glb views' references (seed-to-seed relL1 about .02 per pixel on cornell)
-# Cycles reference samples: at 1024 spp its own per-pixel noise (relL1 ~0.02) is well under the renderer's error, and
-# a fixed reference cancels out of A/B deltas. Rendered in chunks of CYCLES_CHUNK samples with different seeds, each
-# under its own GPU lock, so other runs interleave; the chunks are averaged.
-CYCLES_SPP = 1024
+# Cycles references are rendered in chunks of CYCLES_CHUNK samples with different seeds, each under its own GPU lock
+# (so other runs interleave), and averaged. The chunk count doubles until the reference's own per-pixel noise (relL1
+# against the converged image, estimated from the two halves' difference) is under CYCLES_NOISE, a quarter or less of
+# the renderer's typical per-pixel error, or CYCLES_MAX_CHUNKS is reached. Directly lit views stop at a few hundred
+# samples; bounce-only rooms need thousands.
 CYCLES_CHUNK = 256
+CYCLES_NOISE = 0.05
+CYCLES_MAX_CHUNKS = 64
 
 
 def others():
@@ -127,7 +129,18 @@ def blender(args):
     return r.stdout
 
 
-def cycles_ref(v, spp):
+def _lum(a):
+    return [.2126 * a[i] + .7152 * a[i + 1] + .0722 * a[i + 2] for i in range(0, len(a), 4)]
+
+
+def _mean(parts):
+    acc = parts[0]
+    for a in parts[1:]:
+        acc = array.array("f", map(operator.add, acc, a))
+    return array.array("f", (x / len(parts) if k % 4 != 3 else x for k, x in enumerate(acc)))  # alpha: summed spp
+
+
+def cycles_ref(v):
     """the glb view's Cycles reference (.f32 at the reference resolution, 640x400; a -direct view: direct light only,
     cycles_ref.py --direct): the glb is rebuilt from its script, and Cycles renders it again only when the glb,
     tools/cycles_ref.py or the settings changed"""
@@ -139,26 +152,31 @@ def cycles_ref(v, spp):
     h = hashlib.sha256()
     for f in [glb, os.path.join(ROOT, "tools", "cycles_ref.py")]:
         h.update(open(f, "rb").read())
-    h.update(f"{spp} 640x400 {GLB_TIME_MS} {cam} {direct}".encode())
+    h.update(f"{CYCLES_CHUNK} {CYCLES_NOISE} {CYCLES_MAX_CHUNKS} 640x400 {GLB_TIME_MS} {cam} {direct}".encode())
     out = os.path.join(CYCLES_CACHE, f"{scene}{'-direct' if direct else ''}-{h.hexdigest()[:16]}")
     ref = os.path.join(out, cam + ".f32")
     if not os.path.exists(ref):
-        print(f"  rendering the {v} Cycles reference ({spp} spp, cached)", file=sys.stderr, flush=True)
+        print(f"  rendering the {v} Cycles reference (to per-pixel noise {CYCLES_NOISE}, cached)", file=sys.stderr, flush=True)
         t = time.time()
-        acc = None
-        for i in range(spp // CYCLES_CHUNK):
-            part = os.path.join(out + ".tmp", str(i))
-            with gpulock.gpu():
-                blender([os.path.join(ROOT, "tools", "cycles_ref.py"), "--", glb, part, "--spp", str(CYCLES_CHUNK), "--seed",
-                         str(i), "--res", "640x400", "--time-ms", str(GLB_TIME_MS), "--cameras", cam] + (["--direct"] if direct else []))
-            a = array.array("f", open(os.path.join(part, cam + ".f32"), "rb").read())
-            acc = a if acc is None else array.array("f", map(operator.add, acc, a))
-        n = spp // CYCLES_CHUNK
-        avg = array.array("f", (x / n if k % 4 != 3 else x for k, x in enumerate(acc)))  # alpha: summed spp
+        parts, n = [], 2
+        while True:
+            for i in range(len(parts), n):
+                part = os.path.join(out + ".tmp", str(i))
+                with gpulock.gpu():
+                    blender([os.path.join(ROOT, "tools", "cycles_ref.py"), "--", glb, part, "--spp", str(CYCLES_CHUNK), "--seed",
+                             str(i), "--res", "640x400", "--time-ms", str(GLB_TIME_MS), "--cameras", cam] + (["--direct"] if direct else []))
+                parts.append(array.array("f", open(os.path.join(part, cam + ".f32"), "rb").read()))
+            # E|A - B| = sqrt(2) E|A - truth| for the two half means; the full mean has 1/sqrt(2) of a half's noise
+            a, b = _lum(_mean(parts[: n // 2])), _lum(_mean(parts[n // 2:]))
+            noise = sum(abs(x - y) for x, y in zip(a, b)) / max(sum(a) + sum(b), 1e-9)
+            print(f"    {n * CYCLES_CHUNK} spp: per-pixel noise {noise:.4f}", file=sys.stderr, flush=True)
+            if noise <= CYCLES_NOISE or n >= CYCLES_MAX_CHUNKS:
+                break
+            n *= 2
         with open(os.path.join(out + ".tmp", cam + ".f32"), "wb") as f:
-            avg.tofile(f)
+            _mean(parts).tofile(f)
         os.replace(out + ".tmp", out)
-        print(f"  rendered in {time.time() - t:.0f} s", file=sys.stderr, flush=True)
+        print(f"  rendered {n * CYCLES_CHUNK} spp in {time.time() - t:.0f} s", file=sys.stderr, flush=True)
     return ref
 
 
@@ -167,7 +185,7 @@ def measure(v, rc_args, frames, spp, can_trace, ref_args):
     rc = os.path.join(tempfile.gettempdir(), f"qgate_rc_{os.getpid()}.f32")
     env = {"REF_CACHE": CACHE, **({"RC_DUMP": rc} if v in SURFACE else {})}
     if v.removesuffix("-direct") in GLB:
-        env["REF_FILE"] = cycles_ref(v, CYCLES_SPP)
+        env["REF_FILE"] = cycles_ref(v)
     args = view_args(v) + ["--hud", "0", "--view", "diff", "--ref-samples", str(spp), "--frames", str(frames), "--shot", shot] + ref_args + rc_args
     out, busy = run(args, env)
     miss = re.search(r"REF_MISS (\S+)", out)
