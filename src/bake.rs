@@ -1,6 +1,7 @@
 //! CPU signed-distance bake for triangle meshes (parallel with rayon):
 //!   1. Bin triangles into 8³-voxel bricks (AABB expanded by the seed band, culled by brick-vs-plane distance).
-//!   2. Seed pass (parallel over bricks): every voxel within BAND·h of a triangle gets its exact nearest triangle.
+//!   2. Seed pass (parallel over bricks): every voxel within BAND·h of a triangle gets its exact nearest triangle
+//!      (of equally near ones, a triangle whose solid contains the voxel: coincident faces of touching solids).
 //!   3. 3D jump flooding of seed voxel coordinates (steps N/2 … 1, plus one extra step of 1).
 //!   4. Exact distance to the propagated triangle, signed by the side of its plane ("local side").
 //!   5. Robust sign: voxels with |d| < 0.55h are surface voxels and keep the local side; all others are split into
@@ -171,6 +172,7 @@ pub fn bake_grid(
     let bd = [nx.div_ceil(B), ny.div_ceil(B), nz.div_ceil(B)];
     let mut bricks: Vec<Vec<u32>> = vec![Vec::new(); bd[0] * bd[1] * bd[2]];
     let band = BAND * h;
+    let tie_eps = 1e-4 * h;
     let brick_r = (B as f32 * h) * 0.5 * 3f32.sqrt();
     for (ti, t) in tris.iter().enumerate() {
         let tlo = t.a.min(t.b).min(t.c) - band;
@@ -220,7 +222,10 @@ pub fn bake_grid(
                             let cp = closest_on_tri(p, t.a, t.b, t.c);
                             let d = (p - cp).length();
                             let l = (x - x0) + B * ((y - y0) + B * (z - z0));
-                            if d < band && d < best[l].0 {
+                            // equally near faces (coincident faces of touching solids, e.g. a block standing on a
+                            // floor): the one whose solid contains p, since p is solid if inside any of them
+                            let tie = (d - best[l].0).abs() <= tie_eps;
+                            if d < band && (d < best[l].0 - tie_eps || (tie && (p - cp).dot(t.n) < 0.0)) {
                                 best[l] = (d, ti, cp);
                             }
                         }

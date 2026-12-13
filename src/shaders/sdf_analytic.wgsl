@@ -2,7 +2,7 @@
 fn map(p: vec3f) -> vec2f { return op_u(scene_static(p), scene_dynamic(p)); }
 fn calc_n(p: vec3f) -> vec3f {
   let e = vec2f(.002, 0.);
-  return normalize(vec3f(map(p + e.xyy).x - map(p - e.xyy).x, map(p + e.yxy).x - map(p - e.yxy).x, map(p + e.yyx).x - map(p - e.yyx).x));
+  return grad_dir(vec3f(map(p + e.xyy).x - map(p - e.xyy).x, map(p + e.yxy).x - map(p - e.yxy).x, map(p + e.yyx).x - map(p - e.yyx).x));
 }
 fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
   var t = tmin;
@@ -30,5 +30,5 @@ fn map_static(p: vec3f) -> vec2f { return scene_static(p); }
 fn hit_normal(p: vec3f, ds: f32, dd: f32) -> vec3f {
   let e = vec2f(.002, 0.);
   if (dd <= ds + 2.5 * e.x) { return calc_n(p); }
-  return normalize(vec3f(scene_static(p + e.xyy).x - scene_static(p - e.xyy).x, scene_static(p + e.yxy).x - scene_static(p - e.yxy).x, scene_static(p + e.yyx).x - scene_static(p - e.yyx).x));
+  return grad_dir(vec3f(scene_static(p + e.xyy).x - scene_static(p - e.xyy).x, scene_static(p + e.yxy).x - scene_static(p - e.yxy).x, scene_static(p + e.yyx).x - scene_static(p - e.yyx).x));
 }

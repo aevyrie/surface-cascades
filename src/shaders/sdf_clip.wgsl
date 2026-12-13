@@ -52,7 +52,7 @@ fn map_dh(p: vec3f, h: ptr<function, f32>) -> f32 {
 fn map_d(p: vec3f) -> f32 { var h: f32; return map_dh(p, &h); }
 fn calc_n(p: vec3f) -> vec3f {
   var h: f32; _ = map_dh(p, &h); let e = vec2f(max(.002, .35 * h), 0.);
-  return normalize(vec3f(map_d(p + e.xyy) - map_d(p - e.xyy), map_d(p + e.yxy) - map_d(p - e.yxy), map_d(p + e.yyx) - map_d(p - e.yyx)));
+  return grad_dir(vec3f(map_d(p + e.xyy) - map_d(p - e.xyy), map_d(p + e.yxy) - map_d(p - e.yxy), map_d(p + e.yyx) - map_d(p - e.yyx)));
 }
 // as the baked trace, with the near-surface step floor at 1/8 of the local clip level's voxel
 fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {

@@ -42,7 +42,7 @@ fn map_d(p: vec3f) -> f32 { return min(sdf_static_d(p), scene_dynamic(p).x); }
 // exact near surfaces
 fn calc_n(p: vec3f) -> vec3f {
   let e = vec2f(.002, 0.);
-  return normalize(vec3f(map_d(p + e.xyy) - map_d(p - e.xyy), map_d(p + e.yxy) - map_d(p - e.yxy), map_d(p + e.yyx) - map_d(p - e.yyx)));
+  return grad_dir(vec3f(map_d(p + e.xyy) - map_d(p - e.xyy), map_d(p + e.yxy) - map_d(p - e.yxy), map_d(p + e.yyx) - map_d(p - e.yyx)));
 }
 // Grazing rays: near-surface steps are floored at 1/8 voxel and the budget is generous; running out is a hit.
 fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
@@ -78,5 +78,5 @@ fn map_static(p: vec3f) -> vec2f { return scene_static(p); }
 fn hit_normal(p: vec3f, ds: f32, dd: f32) -> vec3f {
   let e = vec2f(.002, 0.);
   if (dd <= ds + 2.5 * e.x) { return calc_n(p); }
-  return normalize(vec3f(sdf_static_d(p + e.xyy) - sdf_static_d(p - e.xyy), sdf_static_d(p + e.yxy) - sdf_static_d(p - e.yxy), sdf_static_d(p + e.yyx) - sdf_static_d(p - e.yyx)));
+  return grad_dir(vec3f(sdf_static_d(p + e.xyy) - sdf_static_d(p - e.xyy), sdf_static_d(p + e.yxy) - sdf_static_d(p - e.yxy), sdf_static_d(p + e.yyx) - sdf_static_d(p - e.yyx)));
 }

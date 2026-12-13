@@ -77,6 +77,9 @@ struct Levels {
 @group(0) @binding(9) var<uniform> lvl: Levels;
 fn mesh_mat(i: u32) -> MeshMat { let o = 2 * lvl.num.y + 2 * i32(i); return MeshMat(g_pn[o], g_pn[o + 1]); }
 @group(0) @binding(10) var<storage, read> g_rad: array<vec2u>;  // merged radiance, all levels, rgba16f (dummy in the cascade passes)
+// Unit vector along a distance field's gradient g, or zero where the gradient vanishes (the medial surface inside a
+// solid, where opposite faces are equally near): such a point has no normal, and normalize(0) is NaN.
+fn grad_dir(g: vec3f) -> vec3f { return g * inverseSqrt(max(dot(g, g), 1e-30)); }
 fn rad_pack(v: vec4f) -> vec2u { return vec2u(pack2x16float(v.xy), pack2x16float(v.zw)); }
 fn rad_unpack(p: vec2u) -> vec4f { return vec4f(unpack2x16float(p.x), unpack2x16float(p.y)); }
 // Octahedral map: e in [-1, 1]² -> the point on the octahedron |x| + |y| + |z| = 1 (the lower half folded out).
