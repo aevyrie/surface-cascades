@@ -155,8 +155,10 @@ const STATIC_LIGHTS: bool = true;
 //   (1-Lipschitz); while that exceeds the static distance the minimum is the static distance.
 // - in open space the step may go up to u = (SH_LIP d - tanA t)/(1 + tanA), the longest step whose skipped points
 //   stay outside the penumbra cone, so it cannot lower res (clipmap: SH_LIP = .5 for its level seams).
-fn soft_shadow(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32) -> f32 {
-  var res = 1.; var vis = 1.; var t = .01; let tan_a = max(tan_a_in, .004);
+fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32) -> vec4f {
+  var res = 1.; var vis = 1.; var t = t0;
+  var n_oc = 0.; var t_f = -1.; var xc = 1.; var x_p = 1.;                       // occluders seen, t of the first close approach, lit-side minimum tracking
+  let tan_a = max(tan_a_in, .004);
   let legacy = (VSKIP & 32u) != 0u;
   var dyn = vec2f(-1e9); var t_e = 0.;
   var t_p = t; var d_p = 1.;                                                      // previous sample (t, distance)
@@ -177,33 +179,63 @@ fn soft_shadow(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32) -> f32 {
     let solid = h.y == -1e9 || !is_direct_light(h.y);
     if (solid && d < .001) {
       // inside a solid run: the whole cone is blocked once a point is deeper than its radius
-      if (-d >= tan_a * t) { return 0.; }
-      if (t_in < 0.) { t_in = mix(t_p, t, clamp(d_p / max(d_p - d, 1e-6), 0., 1.)); }
+      if (-d >= tan_a * t) { return vec4f(0.); }
+      if (t_in < 0.) { t_in = mix(t_p, t, clamp(d_p / max(d_p - d, 1e-6), 0., 1.)); xc = 1.; if (t_f < 0.) { t_f = t_p; } }
       t_p = t; d_p = d;
       t += max(-d, clamp(.25 * tan_a * t, .01, SH_WALL));
     } else {
       if (t_in >= 0.) {
         let t_out = mix(t_p, t, clamp(-d_p / max(max(d, 0.) - d_p, 1e-6), 0., 1.));
         vis = min(vis, shadow_escape(ro, rd, t_in, t_out, tan_a));
-        if (vis <= 0.) { return 0.; }
-        t_in = -1.;
+        if (vis <= 0.) { return vec4f(0.); }
+        t_in = -1.; n_oc += 1.; xc = -1.; x_p = 0.;
       }
-      if (solid) { res = min(res, d / (tan_a * t)); } else { d = max(d, .01); }
+      if (solid) {
+        let x = d / (tan_a * t); res = min(res, x);
+        if (x < 1. && t_f < 0.) { t_f = t_p; }
+        // a separate occluder: a minimum of x below 1 that x then rises SH_SPLIT above
+        if (xc < 0.) { if (x < x_p) { xc = x; } }
+        else if (x < xc) { xc = x; }
+        else if (xc < 1. && x > xc + SH_SPLIT) { n_oc += 1.; xc = x; }
+        x_p = x;
+      } else { d = max(d, .01); }
       t_p = t; d_p = d;
       if (legacy) { t += clamp(d, .002, .5); }
       else { t += max(clamp(d, .002, .5), (SH_LIP * d - tan_a * t) / (1. + tan_a)); }
     }
     if (t >= tmax) {
-      if (t_in >= 0.) { vis = min(vis, shadow_escape(ro, rd, t_in, t_p, tan_a)); }
-      return min(smoothstep(-1., 1., res), vis);
+      if (t_in >= 0.) { vis = min(vis, shadow_escape(ro, rd, t_in, t_p, tan_a)); n_oc += 1.; }
+      else if (xc >= 0. && xc < 1.) { n_oc += 1.; }
+      return vec4f(min(smoothstep(-1., 1., res), vis), n_oc, t_f, 0.);
     }
   }
-  return 0.;
+  return vec4f(0.);
+}
+// Where the cone saw two or more separate occluders in its penumbra, the disc is split into sub-discs (radius .675
+// of its own, centres at .49 of its radius) and the cone march toward each is averaged, so occluders covering
+// different parts of the disc add up; elsewhere one cone already gives the disc's share. The sub-cones start at .8
+// of the main cone's first close approach (t_f): nothing nearer comes within their wider parent cone.
+fn soft_shadow(ro: vec3f, rd: vec3f, tmax: f32, tan_a: f32) -> f32 {
+  let c = soft_shadow_cone(ro, rd, tmax, tan_a, .01);
+  if (c.x <= 0. || c.x >= 1. || c.y < 2.) { return c.x; }
+  let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(rd.y) > .9);
+  let e1 = normalize(cross(rd, up)); let e2 = cross(rd, e1);
+  let t0 = max(.01, .8 * c.z);
+  var s = 0.;
+  for (var j = 0; j < 4; j++) {
+    let a = 6.2831853 * f32(j) / 4.;
+    let dj = normalize(rd + (e1 * cos(a) + e2 * sin(a)) * (.49 * tan_a));
+    s += soft_shadow_cone(ro, dj, tmax, .675 * tan_a, t0).x;
+  }
+  return s / 4.;
 }
 // Inside solid the march steps by the depth, at least a quarter of the cone's radius clamped to [.01, SH_WALL]. SH_WALL
 // is half the thinnest wall scenes are built with (tools/scenes scene_lib.min_thickness, at least 6.25 cm), so a run
 // through such a wall keeps a sample inside it.
 const SH_WALL: f32 = .03;
+// x (distance over cone radius) must rise this far above a lit-side minimum for the next minimum to count as a
+// separate occluder.
+const SH_SPLIT: f32 = .5;
 // Visible fraction of the cone's disc around a solid run [t0, t1] of the ray: the share outside the run's silhouette
 // seen along the ray. Lateral exits from the ray, in units of the cone's radius, are found in 4 directions 90 degrees
 // apart in the cross-sections at both ends of the run, and each direction keeps the farther of the two (the

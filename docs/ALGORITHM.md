@@ -136,6 +136,11 @@ quarter of the way in from where the ray enters and leaves it, the crossings int
 estimate does not depend on where the steps fall); each direction keeps the farther exit, since a run through a
 tilted slab casts a silhouette wider than any one cross-section. The two nearest exits fit a straight edge, and the
 opposite direction fits the far edge of a bar narrower than the disc; the open shares on either side add.
+One cone sees only the occluder covering most of the disc. Where it saw two or more separate occluders in a
+penumbra (solid runs, or lit-side minima of the edge distance that it rises clearly above in between), the disc is
+split into four sub-discs (radius 0.675 of its own, centres at 0.49 of its radius) and their cone marches, started
+just before the first close approach, are averaged, so occluders covering different parts of the disc add up. Lone
+edges, the common case, pay nothing extra.
 Inside solid the march steps at most 3 cm, half the thinnest wall scenes are built with (`scene_lib.min_thickness`,
 at least 6.25 cm), so a run through such a wall keeps a sample inside it; thinner geometry can read as no occluder in
 the inner half. A point deeper inside solid than the cone's radius blocks the whole disc.
@@ -162,11 +167,7 @@ probes behind its surface); where those probes carry too little current weight, 
 - **E8, shadow approximation.** Penumbrae are estimated from straight edges: the SDF's minimum distance along
   the ray outside occluders, and two cross-sections of each occluder the ray passes through, so at corners (two
   edges meeting in the disc), or where several occluders share the disc, their width is approximate. Several
-  occluders count only as the one covering most of the disc, not their union: on cornell, where the short box's edge
-  and the sphere on it share the ceiling light's disc, the shadow beside the box is lighter than Cycles and box
-  corners throw spikes diagonally (the same with the analytic field, so not the bake). Averaging the march over four
-  sub-discs on penumbra pixels matches Cycles there, but costs about 45% of the view pass on gi-showcase (29 to
-  42 ms), so it is not used. Measured against
+  occluders in one penumbra are summed over four sub-discs, each again from straight edges. Measured against
   Cycles direct-only references (qgate's `-glb-direct` views). The reference tracer's sun is a delta light, so
   against it the sun's penumbra (angular radius 0.02) reads as error in the sun-lit `*-direct` views. At probe-ray
   hits, direct light is interpolated from cascade-0 probes, so shadow edges and light falloff within a cell are
