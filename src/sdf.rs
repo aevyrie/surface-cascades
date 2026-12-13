@@ -97,6 +97,10 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
         // bake of the bounds alone.
         let h = o.sdf_voxel.or(scene.sdf_voxel).unwrap_or(scene.bounds.size.max_element() / 160.0);
         let b = geometry_domain(scene.sdf, &scene.bounds, scene.probes.s0);
+        let past = surfaces_past_bounds(&scene.sdf, &scene.bounds, scene.probes.s0);
+        if past > 0.0 {
+            println!("WARNING: {}: surfaces past the probe bounds on {:.1}% of the bounds faces' cells (no probes there)", scene.key, 100.0 * past);
+        }
         let o0 = scene.bounds.min;
         let lo = o0 + ((b.min - o0) / h).floor() * h;
         let hi = o0 + ((b.min + b.size - o0) / h).ceil() * h;
@@ -225,6 +229,48 @@ fn mover_sdfs(lib: &Arc<FieldLib>, mv: &[(MeshMover, usize, Bounds)]) -> Vec<Mov
             (*i, Arc::new(move |p: Vec3| lib.sample(f, p)) as Arc<dyn Fn(Vec3) -> f32 + Send + Sync>, *b)
         })
         .collect()
+}
+
+/// Surfaces just past the probe bounds that face the scene's open air: on each bounds face, the fraction of level-0
+/// cells where the face cuts through air (the cell centre inside is free) and one of the REACH cells outside is a
+/// free surface cell (its centre in air, closer than 0.87 cells to a surface).
+/// Probes cover only the bounds, so such a surface (the rim of an open shell, a floor that runs past an opening) has
+/// no probe of its own; the bounds must enclose it. Walls whose thickness the bounds end inside are not counted:
+/// the cell inside the face is solid there.
+pub fn surfaces_past_bounds(sdf: &dyn Fn(Vec3) -> f32, bounds: &Bounds, s0: f32) -> f32 {
+    const REACH: i32 = 4;
+    let (lo, sz) = (bounds.min, bounds.size);
+    let (mut hit, mut tot) = (0usize, 0usize);
+    for a in 0..3 {
+        for side in [0.0f32, 1.0] {
+            let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+            let (nb, nc) = ((sz[b] / s0).ceil() as usize, (sz[c] / s0).ceil() as usize);
+            let out = if side > 0.0 { 1.0 } else { -1.0 };
+            for i in 0..nb {
+                for j in 0..nc {
+                    let mut p = lo;
+                    p[a] += side * sz[a];
+                    p[b] += (i as f32 + 0.5) * s0;
+                    p[c] += (j as f32 + 0.5) * s0;
+                    tot += 1;
+                    let mut q = p;
+                    q[a] -= out * 0.5 * s0;
+                    if sdf(q) <= 0.0 {
+                        continue;
+                    }
+                    if (1..=REACH).any(|k| {
+                        let mut q = p;
+                        q[a] += out * (k as f32 - 0.5) * s0;
+                        let d = sdf(q);
+                        d > 0.0 && d < 0.87 * s0
+                    }) {
+                        hit += 1;
+                    }
+                }
+            }
+        }
+    }
+    hit as f32 / tot.max(1) as f32
 }
 
 /// Bake domain of an analytic scene: the bounding box of its finite geometry plus BAKE_MARGIN level-0 cells, so
@@ -483,3 +529,4 @@ fn shadow_map(vol: &Volume) {
         }
     }
 }
+

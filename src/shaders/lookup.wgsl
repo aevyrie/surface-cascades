@@ -467,6 +467,10 @@ fn near_w(lv: i32, p: vec3f, n: vec3f, j: i32) -> NearW {
   let q = probe_w(lv, p, n, j); if (q.k < 0) { return NearW(-1, 0., 0., 0.); }
   return NearW(q.k, q.w, q.tri * smoothstep(-lvl.c[lv].x, 0., dot(g_pn[q.k].xyz - p, n)), q.tri);
 }
+// Coverage of the near field's probe terms: their weight over a tenth of the cell's trilinear weight (at most 1). Below
+// full coverage (an outward face over open space, few probes on the surface's side) the viewer blends the near
+// estimate toward irr_at, whose irradiance has its own fallback (near_indirect).
+fn near_cov(wa: f32, wb: f32, wt: f32) -> f32 { return select(0., min((wa + wb) / (.1 * wt), 1.), wt > 0.); }
 fn near_mix(aa: vec3f, wa: f32, ab: vec3f, wb: f32, wt: f32) -> vec3f {
   let a = select(0., min(wa / (.1 * wt), 1.), wt > 0.);
   return select(vec3f(0.), a * aa / wa, wa > 0.) + select(vec3f(0.), (1. - a) * ab / wb, wb > 0.);
@@ -489,8 +493,8 @@ fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 
 // Irradiance at p (normal n) from level lv's merged radiance alone, as if nothing were nearer than its start: the
 // expectation of the near trace's merged term when every ray misses, with the same probe weights. Each probe gives its
 // merged-only cosine irradiance about its own normal (alpha of slots 1..3), carried to n by the ratio of its L1-SH
-// irradiance at n to that at its normal (exact where the normals agree, never negative).
-fn near_open(lv: i32, p: vec3f, n: vec3f) -> vec3f {
+// irradiance at n to that at its normal (exact where the normals agree, never negative). w: the probes' coverage.
+fn near_open(lv: i32, p: vec3f, n: vec3f) -> vec4f {
   var aa = vec3f(0.); var wa = 0.; var ab = vec3f(0.); var wb = 0.; var wt = 0.;
   for (var j = 0; j < 8; j++) {
     let q = near_w(lv, p, n, j); let gk = q.k; if (gk < 0) { continue; }
@@ -501,7 +505,7 @@ fn near_open(lv: i32, p: vec3f, n: vec3f) -> vec3f {
     let e = vec3f(s0.a, sx.a, sy.a) * (Sn + 1e-6) / (Sp + 1e-6);
     aa += q.wa * e; wa += q.wa; ab += q.wb * e; wb += q.wb;
   }
-  return near_mix(aa, wa, ab, wb, wt);
+  return vec4f(near_mix(aa, wa, ab, wb, wt), near_cov(wa, wb, wt));
 }
 
 // MOVER_STUB: identity in every solver pass; the viewer swaps in shaders/mover_lookup.wgsl (movers.rs).

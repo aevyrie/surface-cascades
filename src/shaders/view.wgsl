@@ -384,7 +384,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
   // integrates, so their estimate cannot exceed it; where the two disagree (probes whose normals differ from the
   // pixel's, as in a corner, carry near_open's L1-SH ratio but give the hits their own texels) it is capped there.
   var Lf = vec3f(0.);
-  if (hit != 0u && (VSKIP & 2048u) == 0u) { Lf = min(PI * rad_level_sum_uv(lv, pn, n, &huv, hit, nr) / f32(nr), near_open(lv, pn, n)); }
+  if (hit != 0u && (VSKIP & 2048u) == 0u) { Lf = min(PI * rad_level_sum_uv(lv, pn, n, &huv, hit, nr) / f32(nr), near_open(lv, pn, n).rgb); }
   return PI * Lh / f32(nr) - Lf;
 }
 fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {
@@ -398,8 +398,8 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   if (vu.near.x == 0u || lvl.num.x < 2 || mover_at(p, n) || scene_dynamic(p).x < .01) { return irr_at(pn, n, true); }
   if (vu.near.x == 2u) { return irr_at(pn, n, true) * sdf_ao(pn, n); }
   let fr = select(5.588238 * f32(vu.misc.x % 64u), 0., (VSKIP & 128u) != 0u); var occ: f32;
-  var U = vec3f(0.);
-  if ((VSKIP & 2048u) == 0u) { U = near_open(near_level(pn, i32(vu.near.z)), pn, n); }
+  var U = vec3f(0.); var cov = 1.;   // open merged irradiance, and its probes' coverage (near_open)
+  if ((VSKIP & 2048u) == 0u) { let u = near_open(near_level(pn, i32(vu.near.z)), pn, n); U = u.rgb; cov = u.w; }
   var E: vec3f;   // contact term
   if (vu.near_dist.y > .5) {
     hist[2u * npx() + g_di] = vec4f(pn, pack_n(n));          // traced by near_main after this pass (read next frame)
@@ -433,7 +433,10 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   cnt = min(cnt + 1., f32(vu.near.w));
   E = mix(H, E, 1. / cnt);
   g_hist = vec4f(E, floor(length(p - frame.eye.xyz) * 1024. + .5) * 32. + cnt);
-  return max(U + E, vec3f(0.));
+  // where few probes face the surface the near estimate's merged terms are partly missing: blend toward irr_at
+  var R = U + E;
+  if (cov < 1.) { R = mix(irr_at(pn, n, true), R, cov); }
+  return max(R, vec3f(0.));
 }
 
 // Pipeline specialization (one pipeline per DBG x PRIMARY): the viewer rewrites these two lines.

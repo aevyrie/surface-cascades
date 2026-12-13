@@ -71,7 +71,8 @@ pub fn scene() -> Scene {
     Scene {
         key: "cornell",
         name: "Cornell box",
-        bounds: Bounds { min: vec3(-1.0625, -0.0625, -1.0625), size: vec3(2.125, 2.125, 2.125) },
+        // the shell's extent (±1.2, y -0.2..2.2) and at least half a cell beyond it
+        bounds: Bounds { min: vec3(-1.25, -0.25, -1.25), size: vec3(2.5, 2.5, 2.5) },
         probes: ProbeConfig { s0: 0.0625, levels: 5, ..Default::default() },
         camera: CameraConfig { target: vec3(0.0, 1.0, 0.0), yaw: 0.0, pitch: 0.0, dist: 3.4, max_dist: Some(5.0), eye: None, bench: &[] },
         sdf,
