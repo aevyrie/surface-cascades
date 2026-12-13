@@ -2,7 +2,7 @@
 // field, which lights no point x within rho = VIS_RHO spacings of the probe can see. soft_shadow returns 0 when its
 // segment from x toward the light's centre has a sample deeper inside solid (not a direct light) than the cone's
 // radius tan_a t there. The march never steps past a zero of the distance, and inside solid steps by the depth (at
-// least .01), so a point of the segment at depth >= 2 tan_a t (+ .01) puts a sample at depth >= tan_a t: its run's
+// most .03), so a point of the segment at depth >= 2 tan_a t (+ .06) puts a sample at depth >= tan_a t: its run's
 // samples straddle the point within half that depth, or one of them, before it, is that deep. The march stops short
 // of the centre: by the sphere's radius, or for a rectangle by direct_light's `clear`, at most REACH below. (It
 // starts .01 off the surface along the normal, aiming from the surface point: VIS_OFF absorbs that.) So a light is
@@ -12,7 +12,7 @@
 // - every segment from the ball crosses the plane through that point (normal: the entry normal) inside the image
 //   of the disk of radius rho' (the ball's shadow along the segments) on that plane;
 // - sample the disk on a grid of spacing h: every point of the plane image lies within e = h/√2 · stretch of a
-//   sample's image, so samples at least e + 2.2 tan_c (s + 2 rho + .05) + .01 deep in solid cover it, where tan_c
+//   sample's image, so samples at least e + 2.5 tan_c (s + 2 rho + .05) + .06 deep in solid cover it, where tan_c
 //   bounds the cone's tan_a over the ball and s + 2 rho + .05 the march's t at the crossing.
 // A probe is tested once, then again after a light moves if a visible pixel read it within VIS_HOLD frames (lod.rs
 // HOLD); without LOD stamps every probe is. A light only moves in a test's favour by being retested, never by a
@@ -55,7 +55,7 @@ fn vis_plane(P: vec3f, rho: f32, rp: f32, l: vec3f, sun: bool, c: vec3f, R: f32,
       if (s * dot(dir, l) < rho + e + .02) { return false; }
       let q = x + dir * s;
       if (select(length(c - q) < R + e + .02, s > 30. - 2. * rho - e, sun)) { return false; }
-      if (vis_dist(q) > -(e + 2.2 * tan_c * (s + 2. * rho + .05) + .01)) { return false; }
+      if (vis_dist(q) > -(e + 2.5 * tan_c * (s + 2. * rho + .05) + .06)) { return false; }
       if (STATIC_LIGHTS && is_direct_light(shadow_static_id(q))) { return false; }
     }
   }
