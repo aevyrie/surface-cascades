@@ -17,6 +17,26 @@ use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCapture
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
 use bytemuck::{Pod, Zeroable};
 
+/// bevy_pbr's area-light LUTs (`src/ltc/ltc.ktx2`, the selfshadow/ltc_code GGX fit; Heitz et al. 2016), as bevy_pbr
+/// embeds them: an rgba16f 64 × 64 array of 2 layers indexed by (perceptual roughness, sqrt(1 - n·v)). Layer 0: the
+/// inverse LTC matrix's 4 non-trivial elements; layer 1: magnitude and Fresnel weights. Decoded by bevy_image's KTX2
+/// loader and read by view.wgsl (ltc_lut) from a storage buffer.
+const LTC_KTX2: &[u8] = include_bytes!("ltc.ktx2");
+fn ltc_luts() -> Vec<u8> {
+    let img = Image::from_buffer(
+        LTC_KTX2,
+        bevy::image::ImageType::Extension("ktx2"),
+        bevy::image::CompressedImageFormats::NONE,
+        false,
+        bevy::image::ImageSampler::linear(),
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .expect("LTC LUTs");
+    let data = img.data.expect("LTC LUT data");
+    assert_eq!(data.len(), 64 * 64 * 2 * 8, "LTC LUTs: 64 x 64 x 2 rgba16f");
+    data
+}
+
 const OUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const PROBE_COLORS: [[f32; 3]; 5] = [[0.1, 0.9, 0.6], [0.6, 0.55, 1.0], [1.0, 0.45, 0.25], [1.0, 0.8, 0.2], [1.0, 1.0, 1.0]];
 const PROBE_SIZES: [f32; 5] = [3.0, 4.0, 6.0, 8.0, 12.0];
@@ -144,6 +164,7 @@ impl ViewPasses {
                 gtex(6),
                 gtex(7),
                 storage_entry(8, false),
+                storage_entry(9, true),
             ],
         );
         let ov_layout = layout(
@@ -295,6 +316,8 @@ impl ViewPasses {
         let hdr = storage_zeroed(device, "view hdr", npx * 16);
         // the view pass's samples (TAA input)
         let raw = storage_zeroed(device, "view samples", npx * 16);
+        // LTC LUTs for rectangle-light highlights (view.wgsl ltc_lut)
+        let ltc = storage_init(device, "ltc luts", &ltc_luts());
         let mk = |_a: usize| {
             bind_group_skip(
                 device,
@@ -310,6 +333,7 @@ impl ViewPasses {
                     wgpu::BindingResource::TextureView(&gbuf.views[1]),
                     wgpu::BindingResource::TextureView(&gbuf.views[2]),
                     raw.as_entire_binding(),
+                    ltc.as_entire_binding(),
                 ],
                 &[1, 4],
             )

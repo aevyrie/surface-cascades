@@ -30,13 +30,105 @@ fn env_brdf(rough: f32, NoV: f32) -> vec2f {
   let r = rough * c0 + c1; let a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
   return vec2f(-1.04, 1.04) * a004 + r.zw;
 }
-// GGX highlight from the sun, sphere lights and rectangle lights (hard shadow rays), evaluated toward the light's
-// centre, for lights beyond the specular lobe's traced interval g_lobe_t (spec_radiance's cone sees nearer ones).
-// Light size widens the lobe (roughness a + r / 2d); the widened GGX stays normalized, so the highlight keeps the
-// light's full energy, spread over its reflection. A rectangle counts as a disc of its area at its centre.
+// GGX highlight from the sun, sphere lights and rectangle lights (hard shadow rays toward the light's centre), for
+// lights beyond the specular lobe's traced interval g_lobe_t (spec_radiance's cone sees nearer ones). Sphere lights
+// widen the lobe by their size (roughness a + r / 2d; the widened GGX stays normalized, so the highlight keeps the
+// light's full energy). Rectangles integrate GGX over their polygon with linearly transformed cosines (ltc_rect, bevy_pbr's).
 var<private> g_lobe_t: f32 = 0.;
 // share of a light at distance d outside the traced interval (a band of ±20% about its end)
 fn lobe_far(d: f32) -> f32 { return clamp((d / max(g_lobe_t, 1e-4) - .8) / .4, 0., 1.); }
+// LTC area-light LUTs (viewer.rs ltc_luts: bevy_pbr's ltc.ktx2), texel (layer, y, x) of 64 x 64, rgba16f
+@group(1) @binding(9) var<storage, read> ltc: array<vec2u>;
+fn ltc_texel(l: u32, c: vec2u) -> vec4f { let w = ltc[(l * 64u + c.y) * 64u + c.x]; return vec4f(unpack2x16float(w.x), unpack2x16float(w.y)); }
+// bevy_pbr's textureSampleLevel(area_light_luts, linear sampler, uv * 63/64 + .5/64, layer): bilinear between texel centres
+fn ltc_lut(l: u32, uv: vec2f) -> vec4f {
+  let f = clamp(uv, vec2f(0.), vec2f(1.)) * 63.; let i0 = vec2u(min(floor(f), vec2f(62.))); let t = f - vec2f(i0);
+  return mix(mix(ltc_texel(l, i0), ltc_texel(l, i0 + vec2u(1u, 0u)), t.x),
+             mix(ltc_texel(l, i0 + vec2u(0u, 1u)), ltc_texel(l, i0 + vec2u(1u, 1u)), t.x), t.y);
+}
+
+// ---- from bevy_pbr 0.20.1 render/pbr_lighting.wesl (unchanged) ----
+/// Linearly Transformed Cosines (LTC) area light evaluation.
+/// Based on: Heitz et al. 2016, "Real-Time Polygonal-Light Shading with Linearly Transformed Cosines"
+///
+/// Integrate one edge of the spherical polygon formed by the LTC-transformed quad.
+/// Implements Eq. 11 using a polynomial approximation based on https://advances.realtimerendering.com/s2016/s2016_ltc_rnd.pdf
+/// Using the equation as-is produces visible artifacts.
+fn ltc_integrate_edge(v1: vec3<f32>, v2: vec3<f32>) -> f32 {
+    let x = dot(v1, v2);
+    let y = abs(x);
+    let a = 0.8543985 + (0.4965155 + 0.0145206 * y) * y;
+    let b = 3.4175940 + (4.1616724 + y) * y;
+    let v = a / b;
+    let theta_sintheta = select(0.5 * inverseSqrt(max(1.0 - x * x, 1e-7)) - v, v, x > 0.0);
+    return cross(v1, v2).z * theta_sintheta;
+}
+
+fn ltc_integrate_quad(
+    N: vec3<f32>,
+    V: vec3<f32>,
+    P: vec3<f32>,
+    Minv: mat3x3<f32>,
+    points: array<vec3<f32>, 4>
+) -> f32 {
+    let T1 = normalize(V - N * dot(V, N));
+    let T2 = -cross(N, T1);
+
+    let Minv_local = Minv * transpose(mat3x3<f32>(T1, T2, N));
+
+    // Transform quad vertices into LTC-distorted space
+    var L: array<vec3<f32>, 4>;
+    L[0] = Minv_local * (points[0] - P);
+    L[1] = Minv_local * (points[1] - P);
+    L[2] = Minv_local * (points[2] - P);
+    L[3] = Minv_local * (points[3] - P);
+
+    // Clip against z >= 0 hemisphere (at most 5 verts output for a quad)
+    var clipped: array<vec3<f32>, 5>;
+    var n_clipped: i32 = 0;
+
+    for (var i = 0i; i < 4i; i++) {
+        let a = L[i];
+        let b = L[(i + 1) % 4];
+        if (a.z >= 0.0) {
+            clipped[n_clipped] = a;
+            n_clipped++;
+        }
+        if ((a.z >= 0.0) != (b.z >= 0.0)) {
+            let t = a.z / (a.z - b.z);
+            clipped[n_clipped] = mix(a, b, t);
+            n_clipped++;
+        }
+    }
+
+    if (n_clipped == 0) {
+        return 0.0;
+    }
+
+    for (var i = 0i; i < n_clipped; i++) {
+        clipped[i] = normalize(clipped[i]);
+    }
+
+    // Sum edge integrals over clipped polygon
+    var sum = 0.0;
+    for (var i = 0i; i < n_clipped; i++) {
+        sum += ltc_integrate_edge(clipped[i], clipped[(i + 1) % n_clipped]);
+    }
+
+    return sum;
+}
+// ---- end of bevy_pbr ----
+
+// GGX reflectance of the rectangle (corner c, edges e1, e2) at p seen from V: bevy_pbr's rect_light specular term
+// (LUT lookup, inverse matrix, quad integral, F0 · magnitude + (1 - F0) · Fresnel weight). |sum|: either winding.
+fn ltc_rect(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32, c: vec3f, e1: vec3f, e2: vec3f) -> vec3f {
+  let NdotV = clamp(dot(n, V), 1e-4, 1.);
+  let uv = vec2f(rough, sqrt(1. - NdotV));
+  let t1 = ltc_lut(0u, uv); let t2 = ltc_lut(1u, uv);
+  let Minv = mat3x3f(vec3f(t1.x, 0., t1.y), vec3f(0., 1., 0.), vec3f(t1.z, 0., t1.w));
+  let spec = ltc_integrate_quad(n, V, p, Minv, array<vec3f, 4>(c, c + e1, c + e1 + e2, c + e2));
+  return abs(spec) * (F0 * t2.x + (1. - F0) * t2.y);
+}
 fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
   if (frame.direct == 0u) { return vec3f(0.); }
   let a = max(rough * rough, .003); let NoV = max(dot(n, V), 1e-3); let k = a * .5;
@@ -58,18 +150,12 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
   for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
     let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz; let ar = cross(e1, e2);
     let dl = frame.rects[4u * i].xyz + .5 * (e1 + e2) - p; let d = length(dl); let l = dl / d;
-    let NoL = dot(n, l); let cl = -dot(l, ar);   // projected area toward p (one-sided)
-    if (NoL <= 0. || cl <= 0.) { continue; }
+    if (dot(l, ar) >= 0.) { continue; }   // one-sided: emits toward -e1 x e2
     let wt = lobe_far(d); if (wt <= 0.) { continue; }
-    let re = sqrt(length(ar) / PI);
-    let aa = min(1., a + re / (2. * d));
-    let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
-    let dd = NoH * NoH * (aa * aa - 1.) + 1.; let D = aa * aa / (PI * dd * dd);
-    let vis = .25 / ((NoL * (1. - k) + k) * (NoV * (1. - k) + k));
-    let F = F0 + (1. - F0) * pow(1. - VoH, 5.);
-    let E = frame.rects[4u * i + 3u].xyz * cl / (d * d) * NoL;
-    if (trace(p + n * .01, l, 0., d - .02) >= 0.) { continue; }
-    acc += D * vis * F * E * wt;
+    let S = ltc_rect(p, n, V, F0, rough, frame.rects[4u * i].xyz, e1, e2);
+    if (dot(S, S) <= 0.) { continue; }
+    if (dot(n, l) > 0. && trace(p + n * .01, l, 0., d - .02) >= 0.) { continue; }
+    acc += frame.rects[4u * i + 3u].xyz * S * wt;
   }
   if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) {
     let l = normalize(frame.sun_dir.xyz); let NoL = dot(n, l);

@@ -172,7 +172,9 @@ the two.
 - **E11, specular prefiltering.** The traced part blurs only occluder silhouettes (cone coverage, outward from the
   silhouette); detail on a hit surface, such as a shadow edge, stays sharp over a footprint up to about 1.7 s₀.
   Beyond t_c the blur is level c's bilinear texel, a tent rather than the GGX shape, with the parallax of E4.
-  Analytic lights beyond t_c reflect as the GGX highlight of a disc of the same area at the light's centre.
+  Beyond t_c, a rectangle light's highlight is GGX integrated over its polygon with linearly transformed cosines
+  (Heitz et al. 2016; the fitted tables bevy_pbr ships), shadowed by one ray toward its centre; a sphere light's is
+  GGX widened by its angular radius (roughness α + r / 2d).
 
 ## Feedback
 
