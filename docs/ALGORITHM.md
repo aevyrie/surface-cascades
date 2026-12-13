@@ -126,17 +126,25 @@ box-filtered over each reference texel.
 ## Direct light
 
 Sphere lights, rectangle lights and the sun are shaded analytically with SDF soft shadows (cone sphere-tracing). The
-cone's closest approach to a surface, in units of its radius, places an occluder's edge across the light's disc; the
+march places the nearest occluder's edge across the light's disc, signed in units of the cone's radius, and the
 visible fraction is the share of the disc that edge leaves, so the penumbra is centred on the geometric shadow edge.
+Where the ray toward the centre is clear, the edge is at the ray's closest approach to a surface (the outer half of
+the penumbra). Where it passes through solid, the march walks through each solid run, and the edge is at the lateral
+distance from the run's deepest point to the occluder's boundary, in the plane across the ray (the inner half): four
+directions 90° apart are each sampled at the cone's rim and halfway, and the two nearest exits fit a straight edge.
+Inside solid the march steps at most 3 cm, half the thinnest wall scenes are built with (`scene_lib.min_thickness`,
+at least 6.25 cm), so a run through such a wall keeps a sample inside it; thinner geometry can read as no occluder in
+the inner half. A point deeper inside solid than the cone's radius blocks the whole disc.
 A rectangle's unoccluded irradiance is Lambert's closed form for a polygon clipped to the receiver's hemisphere; its
 shadow is a cone toward its centre with the penumbra of a disc of the same area. These lights' surfaces are the
 scene's `is_direct_light` ids: rays that hit them drop their emission, so light reaches surfaces only through this
 next-event term. Other emissive geometry is light the cascades gather like any other radiance.
 
-A light's shadow march returns 0 when its segment from the shading point toward the light's centre passes through
-solid. Each cascade-0 probe proves, from the static distance field, which lights are blocked in that sense for every
-point within one cascade-0 spacing of it: some plane crossing all those segments is solid, with margin, at a grid of
-samples dense enough that the samples' solid balls cover it (`light_vis.wgsl`). Shading points skip the march for a
+A light's shadow march returns 0 when its segment from the shading point toward the light's centre passes a point
+deeper inside solid than the cone's radius there. Each cascade-0 probe proves, from the static distance field, which
+lights are blocked in that sense for every point within one cascade-0 spacing of it: some plane crossing all those
+segments is solid, deeper than 2.5 times the cone's radius plus margin, at a grid of samples dense enough that the
+samples' solid balls cover it (`light_vis.wgsl`). Shading points skip the march for a
 light their nearest such probe proved blocked, so the skip returns what the march would. A light that moved since a
 probe's test doesn't use its bit; movers never prove one. Probes that visible pixels read are retested when a light
 moves. The cache is off where the static field changes (clipmaps, scenes whose static SDF is animated).
@@ -147,9 +155,13 @@ normal (every light, soft shadows and movers included), refreshed every 4 frames
 a light moves. A hit interpolates it with the same weights as its irradiance (trilinear × normal similarity, minus
 probes behind its surface); where those probes carry too little current weight, the hit evaluates the lights itself.
 
-- **E8, shadow approximation.** Penumbrae are estimated from the SDF's minimum distance along the ray, so their
-  width and contact hardness are approximate. At probe-ray hits, direct light is interpolated from cascade-0 probes,
-  so shadow edges and light falloff within a cell are smoothed over its probes. E1 adds to this.
+- **E8, shadow approximation.** Penumbrae are estimated from one straight edge: the SDF's minimum distance along
+  the ray outside occluders, and one cross-section of each occluder the ray passes through, so where the silhouette
+  isn't in that cross-section, or several occluders share the disc, their width is approximate. Measured against
+  Cycles direct-only references (qgate's `-glb-direct` views). The reference tracer's sun is a delta light, so
+  against it the sun's penumbra (angular radius 0.02) reads as error in the sun-lit `*-direct` views. At probe-ray
+  hits, direct light is interpolated from cascade-0 probes, so shadow edges and light falloff within a cell are
+  smoothed over its probes. E1 adds to this.
 
 ## Feedback
 

@@ -128,11 +128,15 @@ fn probe_normal_at(p: vec3f) -> vec3f {
   return r;
 }
 
-// Soft shadow toward a light: cone march with the light's angular radius tan_a. x = d / (tan_a t) places the nearest
-// occluder's edge off the ray in units of the cone's radius, and the visible fraction is smoothstep(-1, 1, min x), the
-// share of a disc that a straight edge at x leaves (within 2%): an edge on the ray hides half the light, so the
-// penumbra is centred on the geometric shadow edge. Only the lit side (x >= 0) is marched, so the result is at least
-// one half until contact. Surface contact (d < 1 mm) or running out of steps counts as occluded. Direct-light emitters are transparent.
+// Soft shadow toward a light: cone march with the light's angular radius tan_a. x places the nearest occluder's edge
+// off the ray in units of the cone's radius r = tan_a t, signed (x < 0: the ray itself is blocked), and the visible
+// fraction is smoothstep(-1, 1, min x), the share of a disc that a straight edge at x leaves (within 2%), so the
+// penumbra is centred on the geometric shadow edge. Lit side: x = d / r at the ray's closest approach (d, the distance
+// there, is the lateral distance to the edge). Blocked side: across each solid run the ray crosses, x = -e / r, with e
+// the lateral distance from the run's deepest point to the occluder's boundary in the plane across the ray
+// (shadow_escape): the distance a sub-ray of the cone must move to get out of the occluder there. A point deeper than
+// r inside solid blocks the whole cone (x <= -1), so the march returns 0 there. Running out of steps counts as
+// occluded. Direct-light emitters are transparent.
 // View-pass profiling switches (--vskip, viewer only; the viewer rewrites this line, solver passes keep 0):
 // 1 sun shadow off, 2 light shadows off, 4 near hits without directLight, 8 near hits without irradiance,
 // 16 no gloss, 32 legacy shadow loop, 64 near hits shaded inside the ray loop, 128 fixed near-trace noise,
@@ -155,6 +159,7 @@ fn soft_shadow(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32) -> f32 {
   var res = 1.; var t = .01; let tan_a = max(tan_a_in, .004);
   let legacy = (VSKIP & 32u) != 0u;
   var dyn = vec2f(-1e9); var t_e = 0.;
+  var m_t = -1.; var m_d = 0.; var m_e = false;                                   // deepest point of the current solid run, escape taken
   if (SH_COUNT) { g_sh_stat.w += 1.; }
   for (var i = 0; i < 128; i++) {
     let q = ro + rd * t;
@@ -168,15 +173,72 @@ fn soft_shadow(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32) -> f32 {
       else { h = vec2f(ds, -1e9); }                                               // id irrelevant (never a light)
     }
     var d = h.x;
-    if (h.y == -1e9 || !is_direct_light(h.y)) {
-      if (d < .001) { return 0.; }
-      res = min(res, d / (tan_a * t));
-    } else { d = max(d, .01); }
-    if (legacy) { t += clamp(d, .002, .5); }
-    else { t += max(clamp(d, .002, .5), (SH_LIP * d - tan_a * t) / (1. + tan_a)); }
-    if (t >= tmax) { return smoothstep(-1., 1., res); }
+    let solid = h.y == -1e9 || !is_direct_light(h.y);
+    if (solid && d < .001) {
+      // inside a solid run: the whole cone is blocked once a point is deeper than its radius
+      if (-d >= tan_a * t) { return 0.; }
+      if (m_t < 0. || d < m_d) { m_t = t; m_d = d; m_e = false; }
+      else if (!m_e) {
+        // past the run's deepest point: its edge is known now, so a fully blocked cone ends here instead of at the exit
+        let r = tan_a * m_t;
+        res = min(res, -shadow_escape(ro + rd * m_t, rd, r, m_d) / r); m_e = true;
+        if (res <= -1.) { return 0.; }
+      }
+      t += max(-d, clamp(.25 * tan_a * t, .01, SH_WALL));
+    } else {
+      if (m_t >= 0. && !m_e) {
+        let r = tan_a * m_t;
+        res = min(res, -shadow_escape(ro + rd * m_t, rd, r, m_d) / r);
+        if (res <= -1.) { return 0.; }
+      }
+      m_t = -1.;
+      if (solid) { res = min(res, d / (tan_a * t)); } else { d = max(d, .01); }
+      if (legacy) { t += clamp(d, .002, .5); }
+      else { t += max(clamp(d, .002, .5), (SH_LIP * d - tan_a * t) / (1. + tan_a)); }
+    }
+    if (t >= tmax) {
+      if (m_t >= 0. && !m_e) { let r = tan_a * m_t; res = min(res, -shadow_escape(ro + rd * m_t, rd, r, m_d) / r); }
+      return smoothstep(-1., 1., res);
+    }
   }
   return 0.;
+}
+// Inside solid the march steps by the depth, at least a quarter of the cone's radius clamped to [.01, SH_WALL]. SH_WALL
+// is half the thinnest wall scenes are built with (tools/scenes scene_lib.min_thickness, at least 6.25 cm), so a run
+// through such a wall keeps a sample inside it. The edge is taken once the run is past its deepest point.
+const SH_WALL: f32 = .03;
+// Lateral distance (at most r) from m, inside solid at distance dm, to the occluder's boundary in the plane across
+// the ray rd, from 4 directions 90 degrees apart. Each first samples the cone's rim (distance r): solid there counts
+// as no exit within r. Otherwise one more sample at r/2 brackets the exit, which lies no farther than an open sample's
+// position minus its distance. A straight edge at distance e, at angle a from the nearest direction, is met at
+// e / cos a and e / sin a by that direction and its better neighbour, so e = 1 / sqrt(1/l1^2 + 1/l2^2) from the two
+// (a neighbour without an exit adds 0). Distances only: the dynamic part is evaluated once at m and bounded below by
+// 1-Lipschitz, ids are not read (an emitter in the cross-section counts as occluder).
+fn shadow_lat_d(q: vec3f, l: f32, dyn_m: f32) -> f32 {
+  var d = shadow_static_d(q);
+  if (dyn_m - l <= d) { d = min(d, shadow_dyn(q).x); }
+  if (SH_COUNT) { g_sh_stat.y += 1.; }
+  return d;
+}
+fn shadow_escape(m: vec3f, rd: vec3f, r: f32, dm: f32) -> f32 {
+  let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(rd.y) > .9);
+  let e1 = normalize(cross(rd, up)); let e2 = cross(rd, e1);
+  let dyn_m = shadow_dyn(m).x;
+  var w = vec4f(0.);                                                              // 1 / exit distance per direction
+  for (var j = 0; j < 4; j++) {
+    let u = select(e1, e2, (j & 1) == 1) * select(1., -1., j >= 2);
+    let dr = shadow_lat_d(m + u * r, r, dyn_m);
+    if (dr < .001) { continue; }
+    let dh = shadow_lat_d(m + u * (.5 * r), .5 * r, dyn_m);
+    let l = select(r - dr, .5 * r - dh, dh >= .001);
+    w[j] = 1. / max(l, 1e-4);
+  }
+  // the best direction and its better neighbour (j and j + 1, j + 3 mod 4 are 90 degrees apart)
+  var best = 0.;
+  for (var j = 0; j < 4; j++) {
+    best = max(best, w[j] * w[j] + max(w[(j + 1) % 4] * w[(j + 1) % 4], w[(j + 3) % 4] * w[(j + 3) % 4]));
+  }
+  return min(r, inverseSqrt(max(best, 1e-12)));
 }
 // Illuminance factor of a sphere light (radiance 1) with horizon clipping (Frostbite, Lagarde & de Rousiers 2014).
 fn sphere_illum(cos_t: f32, sin_a: f32) -> f32 {

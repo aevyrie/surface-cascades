@@ -1,16 +1,19 @@
 // Light visibility cache (lookup.wgsl vis_word): one thread per level-0 probe proves, from the static distance
 // field, which lights no point x within rho = VIS_RHO spacings of the probe can see. soft_shadow returns 0 when its
-// segment from x toward the light's centre meets a surface that isn't a direct light; that segment meets one when
-// it passes through a solid point, since the march never steps past a zero of the distance. The march stops short
+// segment from x toward the light's centre has a sample deeper inside solid (not a direct light) than the cone's
+// radius tan_a t there. The march never steps past a zero of the distance, and inside solid steps by the depth (at
+// most .03), so a point of the segment at depth >= 2 tan_a t (+ .06) puts a sample at depth >= tan_a t: its run's
+// samples straddle the point within half that depth, or one of them, before it, is that deep. The march stops short
 // of the centre: by the sphere's radius, or for a rectangle by direct_light's `clear`, at most REACH below. (It
 // starts .01 off the surface along the normal, aiming from the surface point: VIS_OFF absorbs that.) So a light is
-// blocked for the whole ball when every such segment crosses a solid region:
+// blocked for the whole ball when every such segment crosses a region that deep:
 // - find a solid run along the axis from the probe toward the light (between the ball and the light's sphere),
 //   with the surface normal where the axis enters it, and its deepest point;
 // - every segment from the ball crosses the plane through that point (normal: the entry normal) inside the image
 //   of the disk of radius rho' (the ball's shadow along the segments) on that plane;
 // - sample the disk on a grid of spacing h: every point of the plane image lies within e = h/√2 · stretch of a
-//   sample's image, so samples at least e deep in solid (distance <= -e) cover it.
+//   sample's image, so samples at least e + 2.5 tan_c (s + 2 rho + .05) + .06 deep in solid cover it, where tan_c
+//   bounds the cone's tan_a over the ball and s + 2 rho + .05 the march's t at the crossing.
 // A probe is tested once, then again after a light moves if a visible pixel read it within VIS_HOLD frames (lod.rs
 // HOLD); without LOD stamps every probe is. A light only moves in a test's favour by being retested, never by a
 // stale bit: lookup.wgsl drops bits tested before the light last moved.
@@ -32,7 +35,7 @@ fn vis_normal(q: vec3f) -> vec3f {
 }
 // every segment from the ball (P, rho) toward the light (centre c and radius R, or direction l for the sun) crosses
 // solid at the plane through m with normal nrm
-fn vis_plane(P: vec3f, rho: f32, rp: f32, l: vec3f, sun: bool, c: vec3f, R: f32, m: vec3f, nrm: vec3f) -> bool {
+fn vis_plane(P: vec3f, rho: f32, rp: f32, l: vec3f, sun: bool, c: vec3f, R: f32, m: vec3f, nrm: vec3f, tan_c: f32) -> bool {
   let ca = abs(dot(nrm, l)) - select(rho / length(c - P), 0., sun);   // lowest cosine over the segments
   if (ca < .25) { return false; }
   let h = 2. * rp / f32(VIS_N - 1);
@@ -52,7 +55,7 @@ fn vis_plane(P: vec3f, rho: f32, rp: f32, l: vec3f, sun: bool, c: vec3f, R: f32,
       if (s * dot(dir, l) < rho + e + .02) { return false; }
       let q = x + dir * s;
       if (select(length(c - q) < R + e + .02, s > 30. - 2. * rho - e, sun)) { return false; }
-      if (vis_dist(q) > -e) { return false; }
+      if (vis_dist(q) > -(e + 2.5 * tan_c * (s + 2. * rho + .05) + .06)) { return false; }
       if (STATIC_LIGHTS && is_direct_light(shadow_static_id(q))) { return false; }
     }
   }
@@ -61,20 +64,23 @@ fn vis_plane(P: vec3f, rho: f32, rp: f32, l: vec3f, sun: bool, c: vec3f, R: f32,
 // light i (sphere lights 0-7, sun 8, rectangles 9-12) blocked for every point within rho of P
 fn vis_test(P: vec3f, rho: f32, i: u32) -> bool {
   let sun = i == 8u;
-  var l: vec3f; var D = 30.; var R = 0.; var c = vec3f(0.);
+  var l: vec3f; var D = 30.; var R = 0.; var c = vec3f(0.); var tan_c = .02;
   if (sun) {
     if (dot(frame.sun_col.xyz, frame.sun_col.xyz) <= 0.) { return false; }
     l = normalize(frame.sun_dir.xyz);
   } else if (i < 8u) {
     c = frame.light_pos_r[i].xyz; R = frame.light_pos_r[i].w; D = length(c - P); l = (c - P) / max(D, 1e-6);
+    tan_c = R / sqrt(max((D - rho) * (D - rho) - R * R, 1e-6));
   } else {
     let j = 4u * (i - 9u); let e1 = frame.rects[j + 1u].xyz; let e2 = frame.rects[j + 2u].xyz;
     c = frame.rects[j].xyz + .5 * (e1 + e2); D = length(c - P); l = (c - P) / max(D, 1e-6);
     // the largest `clear` of a point in the ball (direct_light: re / max(|cos|, .1), at most half its distance)
     let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
+    tan_c = re / max(D - rho, 1e-6);
     R = min(re / max(abs(dot(l, a)) / la - rho / max(D, 1e-6), .1), .5 * (D + rho));
   }
   if (D <= rho + R + .05) { return false; }
+  tan_c = max(tan_c, .004);
   let rp = select(rho * D / sqrt(D * D - rho * rho), rho, sun);
   var t = rho + .02; var inside = false; var nrm = vec3f(0.); var m = vec3f(0.); var deep = 0.; var runs = 0;
   for (var k = 0; k < 128; k++) {
@@ -87,13 +93,13 @@ fn vis_test(P: vec3f, rho: f32, i: u32) -> bool {
     } else {
       if (inside) {
         inside = false; runs++;
-        if (vis_plane(P, rho, rp, l, sun, c, R, m, nrm)) { return true; }
+        if (vis_plane(P, rho, rp, l, sun, c, R, m, nrm, tan_c)) { return true; }
         if (runs >= 3) { return false; }
       }
       t += max(d, .01);
     }
   }
-  return inside && vis_plane(P, rho, rp, l, sun, c, R, m, nrm);
+  return inside && vis_plane(P, rho, rp, l, sun, c, R, m, nrm, tan_c);
 }
 
 // frame light i last moved
