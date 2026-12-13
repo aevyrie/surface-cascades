@@ -95,7 +95,8 @@ Without `dx`, `cargo run -- --scene cornell` uses the same dev profile (tuned fo
 shader hot reload.
 
 ## Controls
-Drag to orbit/look, scroll to zoom (orbit) or change speed (fly). C: orbit / fly camera (fly: WASD, Q/E or space
+The camera starts in fly mode (`--cam orbit` starts in orbit). Drag to look/orbit, scroll to change speed (fly) or zoom
+(orbit). C: fly / orbit camera (fly: WASD, Q/E or space
 down/up, shift 4×; in fly mode D moves instead of toggling direct light). X: view (rc / path-traced reference /
 split, drag the divider / diff). Y: diff relative / absolute. , and .: diff scale. Z: freeze animation time (lets
 the reference converge with moving objects). V: GI on/off (off: direct light only). T: temporal reuse on/off. B: bounce. L: moving lights.

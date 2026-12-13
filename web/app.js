@@ -171,7 +171,7 @@ function buildControls(cat, st) {
   row('Diff', sel([['rel', 'relative'], ['abs', 'absolute']], 'diff'),
     ...sld(0.05, 2, 0.05, 'diffScale', v => 'scale ' + v.toFixed(2)));
   row('Split', ...sld(0, 1, 0.01, 'split', v => v.toFixed(2)));
-  const camSel = sel([['orbit', 'orbit'], ['fly', 'fly (WASD, Q/E, shift)']], 'cam');
+  const camSel = sel([['fly', 'fly (WASD, Q/E, shift)'], ['orbit', 'orbit']], 'cam');
   const reset = document.createElement('button'); reset.textContent = 'reset';
   reset.onclick = () => { rc_set('camReset', '1'); setParam('cam', null); };
   row('Camera', camSel, reset);

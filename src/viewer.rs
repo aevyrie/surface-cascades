@@ -803,12 +803,8 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
     }
     let o = &cfg.opts;
     let (yaw, pitch, dist) = (o.yaw.unwrap_or(c.yaw), o.pitch.unwrap_or(c.pitch), o.dist.unwrap_or(c.dist));
-    // initial pose: fly when the scene gives an eye or is large
-    let fly = match o.cam.as_deref() {
-        Some("fly") => true,
-        Some("orbit") => false,
-        _ => c.eye.is_some() || cfg.diag > 15.0,
-    };
+    // fly camera unless `--cam orbit`; both start from the scene's eye and direction
+    let fly = o.cam.as_deref() != Some("orbit");
     commands.insert_resource(Controls {
         light_on: o.light.unwrap_or(true),
         bounce: o.bounce.unwrap_or(true),
