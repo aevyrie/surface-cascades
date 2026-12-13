@@ -182,8 +182,10 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   and `fly`, an animated fly-through from the street to the rooftop for benchmarking.
   `tools/bevy-baseline` (a separate crate: `cargo run --release --manifest-path tools/bevy-baseline/Cargo.toml --
   <glb> <camera> <time_ms> <out.f32>`) renders the same glb as stock Bevy 3D would (StandardMaterial, shadowed
-  punctual lights, no ambient or GI): an approximation for comparison, with a point light added for every tagged
-  light.
+  punctual lights, no ambient or GI): an approximation for comparison. Each sphere light gets a point light of the
+  same radius and flux; each rect light gets an approximation: a spot light along its normal, a uniform
+  65 deg cone carrying the rect's flux (pi L A), with no cosine falloff and point shadow maps instead of area
+  shadows.
 - `./reftest.sh` checks the reference is bit-identical across `--sdf` modes and resolutions.
 - `./ab.sh` interleaves whole runs for timing A/Bs; `VIEW_AB='from=>to'` compiles a B view pipeline from a text
   substitution and alternates it frame by frame (same clocks and contention).

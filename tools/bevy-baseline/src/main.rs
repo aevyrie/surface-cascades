@@ -4,8 +4,13 @@
 //!   lighting (the scene's sky colour, extras {"sky": [r, g, b]}, is only the background);
 //! - emissive geometry glows but lights nothing by itself, so each tagged light gets a point light, as a Bevy user
 //!   would add one: a sphere light ({"light": "sphere"}) a point light with its radius and the same power
-//!   (4 pi^2 r^2 L lm), a rectangle light ({"light": "rect"}) a point light 5 cm in front of it with the
-//!   rectangle's on-axis intensity (L A cd, i.e. 4 pi L A lm);
+//!   (4 pi^2 r^2 L lm), a rectangle light ({"light": "rect"}) a spot light 5 cm in front of it, facing along its
+//!   normal, an approximation of the rectangle: a uniform cone of half-angle RECT_CONE carrying the rectangle's
+//!   flux pi L A (Bevy spreads a spot light's lumens as lm / 4 pi cd over its cone, solid angle
+//!   2 pi (1 - cos RECT_CONE), so 2 pi L A / (1 - cos RECT_CONE) lm). The flux matches; the angular shape does not
+//!   (uniform inside the cone and nothing outside, where the rectangle falls off with the cosine to the horizon),
+//!   and its shadows are shadow-mapped from a point instead of area shadows. (A hemisphere cone has no usable
+//!   shadow map: Bevy's spot shadow frustum spans tan of the cone angle.);
 //! - the sun is the glTF directional light (illuminance = irradiance), with shadows;
 //! - the glb's animation plays, paused at the given time; exposure 1 (ev100 = -log2 1.2), no tonemapping; the frame is
 //!   the camera renders headless into an rgba f32 image, captured with Bevy's screenshot API (Screenshot::image).
@@ -27,6 +32,9 @@ use bevy::render::view::{DebandDither, Tonemapping};
 use bevy::world_serialization::WorldAssetRoot;
 use std::f32::consts::PI;
 use std::time::Duration;
+
+/// half-angle of the spot light standing in for a rectangle light (65 deg)
+const RECT_CONE: f32 = 65.0 * PI / 180.0;
 
 /// frames rendered after the scene is set up before the image is read (shadow maps, animation)
 const SETTLE_FRAMES: u32 = 30;
@@ -142,6 +150,7 @@ fn setup(
     meshes: Res<Assets<Mesh>>,
     mats: Res<Assets<StandardMaterial>>,
     mut points: Query<&mut PointLight>,
+    mut spots: Query<&mut SpotLight>,
     mut suns: Query<&mut DirectionalLight>,
     mut commands: Commands,
 ) {
@@ -172,7 +181,7 @@ fn setup(
     for (_, mut cam, _, _) in &mut cams {
         cam.is_active = false;
     }
-    // a point light for every tagged light: on each emissive primitive of the tagged node
+    // a punctual light for every tagged light: on each emissive primitive of the tagged node
     for (node, x) in &tagged {
         let kind = serde_json::from_str::<serde_json::Value>(&x.value).ok().and_then(|v| v["light"].as_str().map(String::from));
         let Some(kind) = kind else { continue };
@@ -187,9 +196,11 @@ fn setup(
             let p: Vec<Vec3> = p.iter().map(|v| Vec3::from_array(*v)).collect();
             let centre = p.iter().copied().sum::<Vec3>() / p.len() as f32;
             let color = Color::linear_rgb(l.x / l.max_element(), l.y / l.max_element(), l.z / l.max_element());
-            let light = if kind == "sphere" {
+            if kind == "sphere" {
                 let r = p.iter().map(|v| v.distance(centre)).fold(0.0, f32::max);
-                (centre, PointLight { color, intensity: 4.0 * PI * PI * r * r * l.max_element(), radius: r, range: 100.0, shadow_maps_enabled: true, ..default() })
+                let light = PointLight { color, intensity: 4.0 * PI * PI * r * r * l.max_element(), radius: r, range: 100.0, shadow_maps_enabled: true, ..default() };
+                println!("BASELINE sphere light: centre {centre:?} radius {r} intensity {} lm", light.intensity);
+                commands.entity(c).with_child((light, Transform::from_translation(centre)));
             } else {
                 // planar emitter: area and normal from its triangles
                 let idx: Vec<usize> = mesh.indices().map(|i| i.iter().collect()).unwrap_or_else(|| (0..p.len()).collect());
@@ -200,13 +211,25 @@ fn setup(
                     nrm += c;
                 }
                 let nrm = nrm.normalize_or_zero();
-                (centre + nrm * 0.05, PointLight { color, intensity: 4.0 * PI * l.max_element() * area, range: 100.0, shadow_maps_enabled: true, ..default() })
-            };
-            println!("BASELINE {kind} light: centre {:?} radius {} intensity {} lm", light.0, light.1.radius, light.1.intensity);
-            commands.entity(c).with_child((light.1, Transform::from_translation(light.0)));
+                let light = SpotLight {
+                    color,
+                    intensity: 2.0 * PI * l.max_element() * area / (1.0 - RECT_CONE.cos()),
+                    range: 100.0,
+                    outer_angle: RECT_CONE,
+                    inner_angle: RECT_CONE,
+                    shadow_maps_enabled: true,
+                    ..default()
+                };
+                let pos = centre + nrm * 0.05;
+                println!("BASELINE rect light: spot at {pos:?} facing {nrm:?}, area {area}, intensity {} lm", light.intensity);
+                commands.entity(c).with_child((light, Transform::from_translation(pos).looking_to(nrm, nrm.any_orthonormal_vector())));
+            }
         }
     }
     for mut p in &mut points {
+        p.shadow_maps_enabled = true;
+    }
+    for mut p in &mut spots {
         p.shadow_maps_enabled = true;
     }
     for mut s in &mut suns {
