@@ -2,6 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Surface-attached radiance cascades (Bevy, WebGPU)</title>
 <style>
 html,body{margin:0;height:100%;background:#000;overflow:hidden;font:13px system-ui,sans-serif;color:#ddd}
@@ -24,17 +25,31 @@ td.bar i{display:inline-block;height:8px;background:#6a9;vertical-align:middle}
 #status,.err{color:#f88}
 #status.ok{color:#9c9}
 button{font:12px system-ui;padding:1px 8px}
+/* simple mode shows #simple only; advanced mode the full #controls and the HUD; hidden mode only the canvas
+   (and the hide button, which fades out until the pointer moves) */
+body:not(.advanced) #controls, body:not(.advanced) #hud, body:not(.advanced) .adv-only{display:none}
+body.advanced #simple{display:none}
+body.hidden .panel{display:none}
+#simple label{display:flex;gap:6px;align-items:center}
+#advbtn{margin-top:4px}
+#hidebtn{position:absolute;right:calc(10px + env(safe-area-inset-right));bottom:calc(10px + env(safe-area-inset-bottom));
+  font:13px system-ui;padding:6px 12px;border:0;border-radius:8px;background:rgba(20,20,20,.85);color:#ddd;transition:opacity .4s}
+body.hidden.idle #hidebtn{opacity:0}
 </style>
 </head>
 <body>
 <div id="wrap"><canvas id="bevy" tabindex="0"></canvas></div>
 <div id="ui" class="panel">
+<div id="scene"></div>
+<div id="simple"></div>
 <div id="controls"></div>
 <div id="status">loading…</div>
-<div class="dim">Orbit: drag to rotate, wheel to zoom. Fly: WASD move, Q/E down/up, shift ×4, drag to look, wheel = speed.
-Keys as natively (H: in-canvas HUD).</div>
+<div class="dim">Drag to rotate, wheel or pinch to zoom. H: hide the UI.</div>
+<div class="dim adv-only">Fly: WASD move, Q/E down/up, shift ×4, drag to look, wheel = speed. Other keys as natively.</div>
+<button id="advbtn"></button>
 </div>
 <div id="hud" class="panel"></div>
+<button id="hidebtn" title="Hide or show the UI (H)"></button>
 <script type="module" src="app.js"></script>
 </body>
 </html>

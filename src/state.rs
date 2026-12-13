@@ -13,6 +13,8 @@ pub struct FrameState {
     pub temporal: f32,
     /// direct sun + sphere lights (debug toggle)
     pub direct: bool,
+    /// indirect light in the final shading (false: direct light only; the probes keep updating)
+    pub gi: bool,
     pub expo: f32,
     pub bloom: bool,
     pub bloom_k: f32,

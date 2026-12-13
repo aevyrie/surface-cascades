@@ -342,14 +342,17 @@ fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
 
 // Outgoing radiance; the specular part is also returned through spec_out for the debug view.
 // VSKIP 16384 (direct light only): emission plus the direct term, nothing from the probes, the near field or
-// reflection rays, as the reference at --ref-depth 1 sees it.
+// reflection rays, as the reference at --ref-depth 1 sees it. frame.gi = 0 (setting `gi`) shades the same way at
+// runtime; near_indirect still runs then, so the near-field history stays current for turning GI back on.
 const DIRECT_ONLY: bool = (VSKIP & 16384u) != 0u;
 fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>) -> vec3f {
   var mat = material(p, id);
   if (g_has_alb) { mat.alb = g_alb; }
   let pn = p + n * frame.bias;   // primary hits are on the exact surface; the GI/shadow field may be offset by ~½ voxel
+  let gi = !DIRECT_ONLY && frame.gi != 0u;
   var E = vec3f(0.);
   if (!DIRECT_ONLY) { E = near_indirect(p, pn, n); }
+  if (!gi) { E = vec3f(0.); }
   if (g_has_direct) { E += g_direct; } else { g_vis_rec = true; E += direct_light(pn, n); g_vis_rec = false; }
   *spec_out = vec3f(0.);
   if ((mat.metal < .01 && mat.rough > .95) || (VSKIP & 16u) != 0u) { return mat.em + mat.alb / PI * E; }   // plain Lambert
@@ -359,9 +362,9 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   let kd = mat.alb * (1. - mat.metal) * (1. - (.04 * ab.x + ab.y));               // energy left for the diffuse lobe
   let R = reflect(rd, n);
   var Li = vec3f(0.);
-  if (!DIRECT_ONLY) { Li = radiance_at(pn, n, R, mat.rough); }
+  if (gi) { Li = radiance_at(pn, n, R, mat.rough); }
   var w = 0.;
-  if (!DIRECT_ONLY && frame.refl > .5 && mat.rough < REFL_MAX) {
+  if (gi && frame.refl > .5 && mat.rough < REFL_MAX) {
     w = 1. - smoothstep(REFL_MAX * .25, REFL_MAX, mat.rough);
     Li = mix(Li, refl_hit(pn + n * .01, R), w);
   }

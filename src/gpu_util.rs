@@ -26,7 +26,8 @@ pub struct FrameUniform {
     pub num_lights: u32,
     pub light_on: u32,
     pub bounce: u32,
-    pub _p0: u32,
+    /// indirect light in the final shading (0: direct light and emission only)
+    pub gi: u32,
     pub direct: u32,
     pub time: f32,
     pub overlay_size: f32,
