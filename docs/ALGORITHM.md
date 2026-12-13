@@ -28,7 +28,10 @@ changes every frame (Antialiasing).
 
 ## Probes and cascades
 
-Level i has probes snapped to surfaces on a grid of spacing sᵢ = s₀·2ⁱ (`snapper.rs`), offset along the normal.
+Level i has probes snapped to surfaces on a grid of spacing sᵢ = s₀·2ⁱ (`snapper.rs`), offset along the normal: one
+per grid cell whose centre lies in empty space within 0.87·sᵢ of a surface, and only inside the scene's probe volumes
+when it has any (boxes that bound the surfaces a camera can see; the field and tracing cover the whole scene). The
+baked field has at least 1.56 voxels per s₀ so the snapped surfaces are resolved.
 Each probe stores rᵢ² = (4·2ⁱ)² octahedral directions. For each direction it traces the interval
 [tᵢ, tᵢ₊₁), with tᵢ = l₀(2ⁱ − 1) and l₀ = 1.92·s₀. The top level ends at the scene diagonal; beyond it is the sky.
 The merge combines a probe's own interval with radiance from the 8 trilinear parent probes of level i+1

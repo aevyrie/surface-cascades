@@ -105,4 +105,8 @@ sc["bench"] = [
     [3.5, 1.8, 4.5, 10.5, 1.6, 5.75],
     [15.2, 2.4, 5.0, 10.5, 1.5, 5.75],
 ]
+grow = lambda h: tuple(x + .05 for x in h)
+for i, (c, h, r) in enumerate(CARVES):  # the air, and outside in front of the cliff
+    S.probe_volume(f"probes_{i}", c, grow(h))
+S.probe_volume("probes_outside", (-1.775, 2.45, 0.0), (2.225, 2.5, 9.65))
 S.export(os.path.abspath(out))

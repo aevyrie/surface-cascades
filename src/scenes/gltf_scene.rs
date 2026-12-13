@@ -9,6 +9,8 @@
 //!   along the triangles' normal with the emissive material's radiance (a RectLight),
 //! - nodes tagged `{"light": "sphere"}`: a sphere (centre and radius from its vertices) with its material's radiance,
 //! - a KHR_lights_punctual directional light: the sun, intensity = irradiance (W/m², exported with lighting mode RAW).
+//! Nodes tagged `{"probe_volume": true}` (empties drawn as a cube, half extent 1 in the node's frame) are probe
+//! volumes: probes sit only on surfaces inside their union (scene_lib.probe_volume); without any, on every surface.
 //! The tagged lights' materials are the scene's `is_direct_light` ids (mesh material index = SDF material id).
 //! Nodes that an animation targets are movers (mesh movers: their triangles in the node's frame, posed each frame
 //! from the glTF animation that Bevy plays, gltf_anim.rs); a tagged sphere light among them moves with its node.
@@ -178,6 +180,7 @@ pub fn scene(path: &str) -> Scene {
         }
     }
     let mut movers: Vec<MoverSrc> = vec![];
+    let mut volumes: Vec<Bounds> = vec![];
     let mut poses: Vec<(Vec3, Mat3)> = vec![];
     let mut stack: Vec<(gltf::Node, Mat4)> = doc.default_scene().or(doc.scenes().next()).expect("glTF without a scene").nodes().map(|n| (n, Mat4::IDENTITY)).collect();
     while let Some((node, parent)) = stack.pop() {
@@ -221,7 +224,15 @@ pub fn scene(path: &str) -> Scene {
             movers.push(MoverSrc { node: src.name.clone(), mesh: src, light });
             continue;
         }
-        let tag = node.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok()).and_then(|v| v.get("light")?.as_str().map(String::from));
+        let ex = node.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok());
+        if ex.as_ref().is_some_and(|v| v.get("probe_volume").is_some_and(|b| b.as_bool().unwrap_or(false) || b.as_f64().is_some_and(|x| x != 0.0))) {
+            // a probe volume: the node's unit cube (an empty drawn as a cube, half extent 1) in world space
+            let corners = (0..8).map(|i| xf.transform_point3(Vec3::new([-1.0, 1.0][i & 1], [-1.0, 1.0][(i >> 1) & 1], [-1.0, 1.0][i >> 2])));
+            let (lo, hi) = corners.fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), p| (lo.min(p), hi.max(p)));
+            volumes.push(Bounds { min: lo, size: hi - lo });
+            continue;
+        }
+        let tag = ex.and_then(|v| v.get("light")?.as_str().map(String::from));
         if let Some(tag) = tag {
             let tris = node_tris(&node, xf, &bufs);
             let em: Vec<_> = tris.iter().filter(|t| t.2.max_element() > 0.0).collect();
@@ -257,7 +268,7 @@ pub fn scene(path: &str) -> Scene {
     let sky = (|| Some(Vec3::new(num(&extras["sky"][0])?, num(&extras["sky"][1])?, num(&extras["sky"][2])?)))().unwrap_or(Vec3::ZERO);
     // level-0 probe spacing: the scene's extras {"probe_spacing": m} (a per-scene renderer parameter, kept from the
     // analytic scenes until the spacing follows from the scene; tools/invariants.py knobs lists the scenes setting it)
-    let probes = ProbeConfig { s0: num(&extras["probe_spacing"]).unwrap_or(ProbeConfig::default().s0), ..Default::default() };
+    let probes = ProbeConfig { s0: num(&extras["probe_spacing"]).unwrap_or(ProbeConfig::default().s0), volumes: volumes.leak(), ..Default::default() };
     // default exposure: the scene's extras {"exposure": k}
     let exposure = num(&extras["exposure"]).unwrap_or(1.2);
     // benchmark camera path: the scene's extras {"bench": [[eye x, y, z, target x, y, z], ...]}

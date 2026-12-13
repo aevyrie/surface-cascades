@@ -109,7 +109,8 @@ struct Tri {
 pub fn make_grid(lo: Vec3, size: Vec3, res: u32, voxel: Option<f32>) -> (Vec3, f32, [usize; 3]) {
     let mut h = voxel.unwrap_or(size.max_element() / res as f32);
     let dims_for = |h: f32| [(size.x / h).ceil() as usize + 4, (size.y / h).ceil() as usize + 4, (size.z / h).ceil() as usize + 4];
-    while dims_for(h).into_iter().max().unwrap() > 1023 {
+    // at most 1023 voxels per axis and 2^25 in all (128 MB of f32 distances)
+    while dims_for(h).into_iter().max().unwrap() > 1023 || dims_for(h).into_iter().product::<usize>() > 1 << 25 {
         h *= 1.05;
     }
     let dims = dims_for(h);

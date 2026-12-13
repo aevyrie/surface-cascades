@@ -29,4 +29,6 @@ orb = lambda t: (0.6 * math.cos(t * .0006), 1.45 + 0.08 * math.sin(t * .0006 * 2
 blue = S.sphere("blue_sphere", orb(0), .18, S.material("blue", (.05, .2, .85)))
 S.key_path(blue, orb, 2 * math.pi / .0006)
 S.orbit_camera("front", (0, 1, 0), 0.0, 0.0, 3.4)
+S.probe_volume("probes", (0, 1, .1), (1.05, 1.05, 1.15))  # the box's inside and the open front
+S.probe_volume("probes_front", (0, 1, 1.2), (1.25, 1.25, .05))  # the walls' front edges
 S.export(os.path.abspath(out))

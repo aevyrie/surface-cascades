@@ -67,4 +67,7 @@ S.key_path(b, ball, 2 * math.pi / .0005, step_frames=5)
 
 S.sun("sun", (1.0, .75, .25), SUN)
 S.orbit_camera("main", (.8, .9, -.6), -1.13, .28, 3.9)
+grow = lambda h: tuple(x + .05 for x in h)
+S.probe_volume("probes_room", INNER[0], grow(INNER[1]))  # the room's inside and the window's reveal
+S.probe_volume("probes_window", WINDOW[0], grow(WINDOW[1]))
 S.export(os.path.abspath(out))

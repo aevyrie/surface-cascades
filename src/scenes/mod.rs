@@ -32,11 +32,14 @@ pub struct ProbeConfig {
     pub offset: f32,
     /// ray end of the top cascade (m); default: bounds diagonal
     pub max_ray: Option<f32>,
+    /// probe volumes: probes are placed only inside their union (all surfaces when empty); the SDF and tracing
+    /// still cover the whole scene
+    pub volumes: &'static [Bounds],
 }
 
 impl Default for ProbeConfig {
     fn default() -> Self {
-        Self { s0: 0.0625, levels: 5, l0: None, offset: 0.02, max_ray: None }
+        Self { s0: 0.0625, levels: 5, l0: None, offset: 0.02, max_ray: None, volumes: &[] }
     }
 }
 
@@ -108,7 +111,8 @@ pub struct MeshSpec {
     /// optional uniform scale + offset applied after the glTF scene graph
     pub scale: f32,
     pub offset: Vec3,
-    /// voxels along the longest bounds axis for the baked field
+    /// at least this many voxels along the longest bounds axis for the baked field (sdf.rs: finer when the level-0
+    /// probe spacing needs it)
     pub sdf_res: u32,
     /// points known to be in empty space (sign hints for the bake; the camera target is added)
     pub outside: &'static [[f32; 3]],

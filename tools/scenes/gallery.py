@@ -92,4 +92,5 @@ cb = S.box("orange_cube", (0, 0, 0), (.16, .16, .16), S.material("orange_cube", 
 S.key_path(cb, cube, T1, step_frames=5)
 
 S.orbit_camera("main", (0, .65, -1.4), 0.0, .25, 3.8)
+S.probe_volume("probes", (0, 2, 0), (5.05, 2.05, 3.05))  # the room's inside
 S.export(os.path.abspath(out))

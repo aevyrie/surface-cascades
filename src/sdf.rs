@@ -158,7 +158,10 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
         p.raster = raster;
         return p;
     }
-    let vol: Arc<Volume> = Arc::new(bake(&mesh, blo, bhi, spec.sdf_res, &outside));
+    // voxels: sdf_res along the longest axis, finer where the level-0 probe spacing needs it (VOXELS_PER_PROBE per
+    // spacing, so snapped probes sit on resolved surfaces); make_grid caps the voxel count
+    let res = spec.sdf_res.max(((bhi - blo).max_element() * VOXELS_PER_PROBE / scene.probes.s0).ceil() as u32);
+    let vol: Arc<Volume> = Arc::new(bake(&mesh, blo, bhi, res, &outside));
     let h = vol.h;
     let mut p = baked_provider(vol, mesh_mats);
     p.raster = raster;
@@ -269,6 +272,9 @@ pub fn surfaces_past_bounds(sdf: &dyn Fn(Vec3) -> f32, bounds: &Bounds, s0: f32)
     }
     hit as f32 / tot.max(1) as f32
 }
+
+/// Baked voxels per level-0 probe spacing (at least): a voxel of 0.64 spacings.
+const VOXELS_PER_PROBE: f32 = 1.5625;
 
 /// Bake domain of an analytic scene: the bounding box of its finite geometry plus BAKE_MARGIN level-0 cells, so
 /// openings and outer walls past the scene bounds are baked as they are rather than sealed (outside the volume solid

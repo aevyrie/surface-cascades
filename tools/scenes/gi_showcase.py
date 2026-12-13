@@ -136,4 +136,7 @@ S.sun("sun", (.35, .9, .15), tuple(36.0 * c for c in WHITE_TINT))
 S.orbit_camera("cove", (-5.0, 1.3, 3.9), -.35, .12, 2.9)
 S.orbit_camera("leak", (-.7, 1.0, -3.8), 1.947, .146, 4.13)
 S.orbit_camera("reflector", (4.5, 1.1, 4.5), .6, .22, 2.85)
+grow = lambda h: tuple(x + .05 for x in h)
+for i, (c, h) in enumerate(CAV + [SLOT, SKY]):  # the three rooms and the roof openings
+    S.probe_volume(f"probes_{i}", c, grow(h))
 S.export(os.path.abspath(out))

@@ -16,10 +16,15 @@ Conventions:
 - Environment: the scene's custom property "sky" = [r, g, b] (exported as the glTF scene's extras) is a uniform sky
   radiance; without it the sky is black. cycles_ref.py makes it the world colour.
 - Thickness: every occluder between a light and a receiver must be at least two SDF voxels and one level-0 probe
-  spacing thick. surface-rc bakes a glb scene at 256 voxels along the longest side of its bounds, and its level-0
+  spacing thick. surface-rc bakes a glb scene at 256 voxels along the longest side of its bounds (finer when the
+  level-0 probe spacing needs it: at most 0.64 spacings per voxel), and its level-0
   probe spacing is 0.0625 m, or the scene's custom property "probe_spacing" (exported as the glTF scene's extras;
   a per-scene renderer parameter, set only by the scenes that need a coarser spacing):
   min_thickness(extent, spacing) gives the limit. Thinner walls, shelves or panels leak light.
+- Probe volumes: probe_volume() boxes (empties tagged {"probe_volume": true}, drawn by nothing) bound where probes
+  go: surface-rc places probes only on surfaces inside their union, so the outside of a closed shell, which no
+  camera sees, gets none. The geometry outside still occludes and reflects. Without a volume every surface gets
+  probes.
 - Other scene extras: "exposure" (the default tonemap exposure, 1.2 without it) and "bench" ([eye, target]
   keyframes, six numbers each, for the benchmark's camera path).
 - Time: the scene runs at FPS frames per second; frame f is time f / FPS s (surface-rc's time_ms = 1000 f / FPS).
@@ -82,6 +87,18 @@ def _object(name, bm, mats, smooth=False, extras=None):
     bpy.context.collection.objects.link(ob)
     for k, v in (extras or {}).items():
         ob[k] = v
+    return ob
+
+
+def probe_volume(name, center, half):
+    """A probe volume: the axis-aligned box (y-up center / half extents), an empty drawn as a cube."""
+    ob = bpy.data.objects.new(name, None)
+    ob.empty_display_type = "CUBE"
+    ob.empty_display_size = 1.0
+    ob.location = B(center)
+    ob.scale = (half[0], half[2], half[1])
+    ob["probe_volume"] = True
+    bpy.context.collection.objects.link(ob)
     return ob
 
 

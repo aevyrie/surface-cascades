@@ -158,4 +158,8 @@ sc.frame_end = int(max(T_DOOR, 2 * math.pi / .0005) * S.FPS / 1000)
 
 S.sun("sun", (-.35, .6, -.72), (9.0, 8.2, 6.8))
 S.orbit_camera("main", (2.2, 1.6, 3.15), .35, .15, 2.6)  # eye inside room A, clear of the doorway
+grow = lambda h: tuple(x + .05 for x in h)
+S.probe_volume("probes", INNER[0], grow(INNER[1]))  # the house's inside and the windows' reveals
+for i, (c, h) in enumerate(WINDOWS):
+    S.probe_volume(f"probes_window_{i}", c, grow(h))
 S.export(os.path.abspath(out))

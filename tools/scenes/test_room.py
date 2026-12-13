@@ -35,4 +35,5 @@ path = lambda t: (1.3 * math.cos(t * .0005), 2.0 + 0.3 * math.sin(t * .0005 * 1.
 lamp = S.sphere("orange_light", path(0), .15, S.material("orange", (0, 0, 0), emission=(1, .55, .2), strength=12.0), extras={"light": "sphere"})
 S.key_path(lamp, path, 2 * math.pi / .0005, step_frames=2)
 S.orbit_camera("main", (0, 1.2, 0), 0.35, 0.12, 1.8)
+S.probe_volume("probes", (0, 1.5, 0), (2.05, 1.55, 2.05))  # the room's inside
 S.export(os.path.abspath(out))

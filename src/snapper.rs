@@ -1,4 +1,4 @@
-//! Snapper: places probes on surfaces for each cascade level.
+//! Snapper: places probes on surfaces for each cascade level, inside the scene's probe volumes when it has any.
 
 use crate::scenes::{Bounds, ProbeConfig};
 use bevy::math::Vec3;
@@ -49,7 +49,11 @@ pub fn place_probes(sdf: &SdfFn, bounds: &Bounds, cfg: &ProbeConfig) -> Vec<Leve
                 for y in 0..dims[1] {
                     for x in 0..dims[0] {
                         let mut p = bounds.min + (Vec3::new(x as f32, y as f32, z as f32) + 0.5) * s;
-                        if sdf(p).abs() >= half_diag {
+                        // a probe per surface cell on the empty side: cells inside solid would place a second probe
+                        // on the same surface (and on faces inside solid, where closed meshes overlap, a probe that sees
+                        // nothing)
+                        let d0 = sdf(p);
+                        if d0 <= 0.0 || d0 >= half_diag {
                             continue;
                         }
                         for _ in 0..4 {
@@ -58,6 +62,9 @@ pub fn place_probes(sdf: &SdfFn, bounds: &Bounds, cfg: &ProbeConfig) -> Vec<Leve
                         }
                         let n = grad(sdf, p);
                         p += n * cfg.offset;
+                        if !cfg.volumes.is_empty() && !cfg.volumes.iter().any(|v| (p - v.min).cmpge(Vec3::ZERO).all() && (v.min + v.size - p).cmpge(Vec3::ZERO).all()) {
+                            continue;
+                        }
                         index[x + dims[0] * (y + dims[1] * z)] = pos.len() as i32;
                         pos.push(p);
                         nrm.push(n);
