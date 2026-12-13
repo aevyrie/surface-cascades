@@ -134,10 +134,6 @@ function buildControls(cat, st) {
   cur = st.controls; const c = cur;
   buildSimple();
   if (st.rooms && st.rooms.length) row('Room', sel(st.rooms.map(r => [r, r]), 'room'));   // scene camera presets (I key)
-  if (st.scene.startsWith('gi-')) {   // GI showcase scenes: animation speed and light colour (live)
-    row('GI anim', ...sld(0, 4, 0.05, 'giSpeed', v => (+v).toFixed(2) + '×'),
-      sel([['default', 'scene default'], ['cycle', 'colour cycle'], ['white', 'white'], ['red', 'red'], ['blue', 'blue']], 'giColor'));
-  }
   // Temporal reuse off: every frame from scratch (no cascade blend, no near-field history, near field traced per pixel)
   row('', chk('history'), ' Temporal reuse (off: raw per-frame result)');
   row('Cascade blend', ...sld(0, 0.98, 0.01, 'temporal', v => v.toFixed(2)));

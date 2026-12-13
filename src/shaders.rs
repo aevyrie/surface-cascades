@@ -197,9 +197,8 @@ mod tests {
                 bad.extend(super::precedence_lint(&p.file_name().unwrap().to_string_lossy(), &std::fs::read_to_string(&p).unwrap()));
             }
         }
-        for sc in crate::scenes::registry() {
-            bad.extend(super::precedence_lint(sc.key, sc.wgsl));
-        }
+        let sc = crate::scenes::find("furnace").unwrap();
+        bad.extend(super::precedence_lint(sc.key, sc.wgsl));
         assert!(bad.is_empty(), "WGSL operator precedence:\n{}", bad.join("\n"));
     }
 }

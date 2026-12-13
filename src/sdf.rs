@@ -159,9 +159,6 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
         return p;
     }
     let vol: Arc<Volume> = Arc::new(bake(&mesh, blo, bhi, spec.sdf_res, &outside));
-    if std::env::var("SDF_SHADOW").is_ok() {
-        shadow_map(&vol);
-    }
     let h = vol.h;
     let mut p = baked_provider(vol, mesh_mats);
     p.raster = raster;
@@ -480,53 +477,3 @@ fn baked_provider(vol: Arc<Volume>, mesh_mats: Vec<[f32; 8]>) -> SdfProvider {
         voxel: Some(vol.h),
     }
 }
-
-/// Debug (env SDF_SHADOW): ASCII map of sun visibility on the +z gallery wall of Sponza, marched on the CPU field
-/// like soft_shadow (hard version), plus the sample trail of the first lit ray.
-fn shadow_map(vol: &Volume) {
-    let sun = Vec3::new(0.12, 0.84, -0.53).normalize();
-    let mut first = None;
-    println!("grid min {:?} h {}", vol.min, vol.h);
-    for yi in (0..12).rev() {
-        let y = 3.2 + yi as f32 * 0.3;
-        let mut line = String::new();
-        for xi in 0..60 {
-            let x = -14.0 + xi as f32 * 0.25;
-            // find wall: march +z from z = 2.9
-            let mut p = Vec3::new(x, y, 2.9);
-            let mut ok = false;
-            for _ in 0..200 {
-                let d = vol.sample(p);
-                if d < 0.002 { ok = true; break; }
-                p.z += d.max(0.002);
-                if p.z > 9.0 { break; }
-            }
-            if !ok { line.push(' '); continue; }
-            let ro = p + Vec3::new(0.0, 0.0, -1.0) * 0.057;
-            let mut t = 0.01;
-            let mut lit = false;
-            let mut trail = vec![];
-            let mut res: f32 = 1.0;
-            for _ in 0..128 {
-                let q = ro + sun * t;
-                let d = vol.sample(q);
-                trail.push((t, d));
-                if d < 0.001 { break; }
-                res = res.min(d / (0.02 * t));
-                t += d.clamp(0.002, 0.5);
-                if t >= 30.0 { lit = true; break; }
-            }
-            let v = if lit { res * res * (3.0 - 2.0 * res) } else { 0.0 };
-            if lit && first.is_none() && (y - 3.8).abs() < 0.05 && x > -7.0 { first = Some((ro, trail.clone())); }
-            line.push(if v > 0.3 { '#' } else if v > 0.1 { '+' } else if v > 0.02 { '-' } else { '.' });
-        }
-        println!("y {y:.1} |{line}|");
-    }
-    if let Some((ro, trail)) = first {
-        println!("first lit ray from {ro:?}");
-        for (t, d) in trail.iter().filter(|(_, d)| *d < 0.15) {
-            println!("   t {t:.3} p {:?} d {d:+.4}", ro + sun * *t);
-        }
-    }
-}
-

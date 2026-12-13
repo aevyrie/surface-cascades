@@ -9,7 +9,6 @@ mod bake;
 mod bloom;
 mod clipmap;
 mod fields;
-#[cfg(not(target_arch = "wasm32"))]
 mod gltf_anim;
 mod gpu_util;
 mod mesh;
@@ -54,7 +53,7 @@ struct Args {
     bench_all: bool,
 }
 
-/// Command-line arguments; on the web, the page URL's query (`?scene=sponza&nearRays=2&view=split`): each
+/// Command-line arguments; on the web, the page URL's query (`?scene=tunnel&nearRays=2&view=split`): each
 /// parameter becomes `--kebab-name value` (camelCase -> kebab-case), boolean flags only when not "0".
 fn cli_args() -> Vec<String> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -219,7 +218,7 @@ fn parse_args() -> Args {
             "--bench-sec" => a.opts.bench = Some(num(&mut it, "--bench-sec")),
             "--bench-path" => a.opts.bench_path = it.next().unwrap_or_default(),
             "--help" | "-h" => {
-                let keys: Vec<_> = scenes::registry().iter().map(|s| s.key).collect();
+                let keys: Vec<_> = scenes::SCENES.iter().map(|s| s.0).collect();
                 println!(
                     "usage: surface-rc [--scene <{}>] [--s0 m] [--levels n] [--scale f] [--novsync] [--sdf baked|analytic|hybrid|clipmap [--clip-voxel m] [--clip-levels n] [--mesh-voxel m] [--sdf-movers clip|direct]] [--sdf-voxel m] [--temporal f]\n  \
                      [--probes level] [--debug 0-8] [--near 0|1|2] [--near-rays n] [--primary exact|sdf]\n  [--lod 0|1] [--lod-px px] [--lod-rr K] [--lod-rate b] [--lod-hit lod|c0] [--movers 0|1] [--mover-contact m] [--bounce 0|1] [--light 0|1] [--target x,y,z] [--yaw f] [--pitch f] [--dist f]\n  \
@@ -259,9 +258,9 @@ fn bench_all() {
     }
     let exe = std::env::current_exe().expect("current exe");
     let mut summary = vec![];
-    for s in scenes::registry() {
-        println!("== bench {} ({secs} s)", s.key);
-        let out = std::process::Command::new(&exe).args(["--scene", s.key, "--bench", &secs]).args(&rest).output();
+    for &(key, _, _) in scenes::SCENES {
+        println!("== bench {key} ({secs} s)");
+        let out = std::process::Command::new(&exe).args(["--scene", key, "--bench", &secs]).args(&rest).output();
         match out {
             Ok(o) => {
                 let text = String::from_utf8_lossy(&o.stdout);
@@ -272,10 +271,10 @@ fn bench_all() {
                     }
                 }
                 if !o.status.success() {
-                    println!("   {} failed ({})", s.key, o.status);
+                    println!("   {key} failed ({})", o.status);
                 }
             }
-            Err(e) => println!("   {} failed to start: {e}", s.key),
+            Err(e) => println!("   {key} failed to start: {e}"),
         }
     }
     println!("== all-scenes benchmark");
@@ -311,13 +310,12 @@ fn web_main() {
     }));
     let args = parse_args();
     wasm_bindgen_futures::spawn_local(async move {
-        if let Some(scene) = scenes::find(&args.scene) {
-            if let Some(spec) = &scene.mesh {
-                let r = assets::web::prefetch_gltf(&web::asset_base(), std::path::Path::new(spec.path), &|s| web::status(s)).await;
-                if let Err(e) = r {
-                    web::status(&format!("error: {e}"));
-                    return;
-                }
+        // the scene's glb, before scenes::find reads it
+        if let Some(path) = scenes::glb_path(&args.scene) {
+            let r = assets::web::prefetch_gltf(&web::asset_base(), std::path::Path::new(path), &|s| web::status(s)).await;
+            if let Err(e) = r {
+                web::status(&format!("error: {e}"));
+                return;
             }
         }
         web::status("building scene (SDF bake, probes)...");
@@ -336,8 +334,8 @@ fn web_limits() -> bevy::render::settings::WgpuLimits {
 fn run(args: Args) {
     shaders::init();
     let mut scene = scenes::find(&args.scene).unwrap_or_else(|| {
-        let keys: Vec<_> = scenes::registry().iter().map(|s| s.key).collect();
-        panic!("unknown scene '{}', available: {}", args.scene, keys.join(", "))
+        let keys: Vec<_> = scenes::SCENES.iter().map(|s| s.0).collect();
+        panic!("unknown scene '{}', available: {} or a .glb path", args.scene, keys.join(", "))
     });
     if let Some(k) = args.world_scale {
         scene = scenes::scaled::scaled(scene, k);
@@ -445,6 +443,11 @@ fn run(args: Args) {
             .set(AssetPlugin {
                 #[cfg(not(target_arch = "wasm32"))]
                 file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets").into(),
+                // web: fetched from /assets of the served site (web::asset_base), without .meta files
+                #[cfg(target_arch = "wasm32")]
+                file_path: "/assets".into(),
+                #[cfg(target_arch = "wasm32")]
+                meta_check: bevy::asset::AssetMetaCheck::Never,
                 ..default()
             })
             .set(RenderPlugin {
@@ -464,7 +467,6 @@ fn run(args: Args) {
     .add_plugins(viewer::ViewerPlugin { frame: frame.clone(), perf: perf.clone() })
     .add_plugins(render::GiRenderPlugin { frame: frame.clone(), perf });
     // glTF scenes: Bevy plays the glb's animation, which poses the movers and the camera
-    #[cfg(not(target_arch = "wasm32"))]
     if scene.mesh.as_ref().is_some_and(|m| m.path.ends_with(".glb")) {
         app.add_plugins(gltf_anim::GltfAnimPlugin { path: scene.mesh.as_ref().unwrap().path.to_string(), frame });
     }

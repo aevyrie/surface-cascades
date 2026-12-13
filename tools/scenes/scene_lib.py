@@ -17,7 +17,11 @@ Conventions:
   radiance; without it the sky is black. cycles_ref.py makes it the world colour.
 - Thickness: every occluder between a light and a receiver must be at least two SDF voxels and one level-0 probe
   spacing thick. surface-rc bakes a glb scene at 256 voxels along the longest side of its bounds, and its level-0
-  probe spacing is 0.0625 m: min_thickness(extent) gives the limit. Thinner walls, shelves or panels leak light.
+  probe spacing is 0.0625 m, or the scene's custom property "probe_spacing" (exported as the glTF scene's extras;
+  a per-scene renderer parameter, set only by the scenes that need a coarser spacing):
+  min_thickness(extent, spacing) gives the limit. Thinner walls, shelves or panels leak light.
+- Other scene extras: "exposure" (the default tonemap exposure, 1.2 without it) and "bench" ([eye, target]
+  keyframes, six numbers each, for the benchmark's camera path).
 - Time: the scene runs at FPS frames per second; frame f is time f / FPS s (surface-rc's time_ms = 1000 f / FPS).
 """
 import math
@@ -28,9 +32,9 @@ from mathutils import Matrix, Vector
 FPS = 100
 
 
-def min_thickness(extent_m):
+def min_thickness(extent_m, probe_spacing=0.0625):
     """thinnest legal occluder (m) in a scene whose bounds' longest side is extent_m (see the module docs)"""
-    return max(2.0 * extent_m / 256.0, 0.0625)
+    return max(2.0 * extent_m / 256.0, probe_spacing)
 
 
 def B(p):
@@ -230,6 +234,54 @@ def cylinder(name, a, b, r, mat, segments=32):
         vt.co += B(((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2))
     bm.normal_update()
     return _object(name, bm, [mat])
+
+
+def rounded_box(name, center, half, r, mat, segments=4):
+    """Box (y-up center / half extents) with every edge and corner rounded by radius r (the SDF sd_box(h - r) - r)."""
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=2.0)
+    for v in bm.verts:
+        v.co = B(tuple(center[i] + (half[i] if (v.co.x, v.co.z, -v.co.y)[i] > 0 else -half[i]) for i in range(3)))
+    bmesh.ops.bevel(bm, geom=bm.verts[:] + bm.edges[:], offset=r, segments=segments, profile=0.5, affect="EDGES",
+                    clamp_overlap=False)
+    bm.normal_update()
+    return _object(name, bm, [mat])
+
+
+def subtract(ob, cutters, op="DIFFERENCE"):
+    """ob minus the union of the cutter objects (exact boolean; op "UNION": ob plus them), applied to ob's mesh; the
+    cutters are removed"""
+    coll = bpy.data.collections.new(ob.name + "_cutters")
+    bpy.context.scene.collection.children.link(coll)
+    for c in cutters:
+        for u in c.users_collection:
+            u.objects.unlink(c)
+        coll.objects.link(c)
+    m = ob.modifiers.new("carve", "BOOLEAN")
+    m.operation, m.operand_type, m.solver = op, "COLLECTION", "EXACT"
+    m.collection = coll
+    dg = bpy.context.evaluated_depsgraph_get()
+    me = bpy.data.meshes.new_from_object(ob.evaluated_get(dg))
+    ob.modifiers.remove(m)
+    ob.data = me
+    for c in cutters:
+        bpy.data.objects.remove(c)
+    bpy.data.collections.remove(coll)
+    return ob
+
+
+def assign_faces(ob, face_mat):
+    """Sets each face's material: face_mat(y-up face centre, y-up unit normal) -> material"""
+    me = ob.data
+    me.materials.clear()
+    slot = {}
+    for f in me.polygons:
+        c, n = f.center, f.normal
+        m = face_mat((c.x, c.z, -c.y), (n.x, n.z, -n.y))
+        if m.name not in slot:
+            slot[m.name] = len(me.materials)
+            me.materials.append(m)
+        f.material_index = slot[m.name]
 
 
 def instance(src, pos, yaw=0.0, scale=1.0, name=None):

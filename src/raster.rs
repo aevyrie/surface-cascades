@@ -109,7 +109,7 @@ impl RasterData {
                 let f = x.base_color;
                 let layer = x.base_tex.and_then(|i| layer_of.get(&i).copied()).unwrap_or(-1.0);
                 // MASK whose alpha can never fall below the cutoff (factor x the texture's smallest alpha): opaque, so
-                // it draws without discard (many exported scenes, bistro among them, mark every material MASK)
+                // it draws without discard (many exported scenes mark every material MASK)
                 let amin = f[3] * if layer >= 0.0 { x.base_tex.and_then(|i| amin_of.get(&i).copied()).unwrap_or(0.0) } else { 1.0 };
                 let cut = if x.alpha_cut >= 0.0 && amin >= x.alpha_cut { -1.0 } else { x.alpha_cut };
                 [f[0], f[1], f[2], f[3], layer, cut, 0.0, 0.0]

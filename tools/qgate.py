@@ -32,12 +32,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(ROOT, "target", "release", "surface-rc")
 CACHE = os.path.expanduser("~/.cache/surface-rc/ref")
 
-# name -> view args (scene, camera preset, animation time); every view is rendered with time frozen
+# name -> view args (scene, camera preset, animation time); every view is rendered with time frozen, against the
+# renderer's own path-traced reference
 VIEWS = {
     "cornell": ["--scene", "cornell"],
     "test-room": ["--scene", "test-room"],
     "window-room": ["--scene", "window-room"],
     "house": ["--scene", "house"],
+    "tunnel": ["--scene", "tunnel"],
+    "gallery": ["--scene", "gallery"],
     "furnace": ["--scene", "furnace"],
     "furnace-0.9": ["--scene", "furnace", "--furnace-albedo", "0.9"],
     "cove": ["--scene", "gi-showcase", "--room", "cove"],

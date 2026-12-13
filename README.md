@@ -42,8 +42,8 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
   (per pixel, without noise), plus a contact term from a per-pixel trace where rays hit within that range. The trace runs at
   quarter rate (one pixel per 2×2 quad per frame), reused through reprojection, with history clipped to the
   neighbourhood's spread so it doesn't ghost.
-- **Geometry** is a signed distance field: analytic scenes are baked to a volume (or traced exactly); glTF scenes
-  are baked on the CPU, or composited into camera-centred clipmaps from per-part brick fields. Primary visibility
+- **Geometry** is a signed distance field: glTF scenes are baked on the CPU, or composited into camera-centred
+  clipmaps from per-part brick fields; the analytic furnace test is baked to a volume (or traced exactly). Primary visibility
   for meshes is rasterized.
 - **Moving objects** carry their own object-space cascades (`movers.rs`): probe levels with the world cascade's
   spacing ratios, directions and intervals, the top one merging into the world level above it. Level 0 is used for
@@ -175,7 +175,7 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   references are Cycles' direct light only (`cycles_ref.py --direct`). The glb's animation is played by Bevy
   (`src/gltf_anim.rs`: bevy_gltf clips, paused at the frame time) and poses the animated nodes, which are movers.
   Every glTF camera is a camera preset by node name (`--room <name>`); the glTF scene's extras `{"sky": [r, g, b]}`
-  are a uniform sky. Occluders must be at least two SDF voxels and one level-0 probe spacing thick
+  are a uniform sky and `{"bench": [[eye, target], ...]}` (six numbers each) the benchmark's camera keyframes. Occluders must be at least two SDF voxels and one level-0 probe spacing thick
   (`scene_lib.min_thickness`). `assets/scenes/gi-showcase.glb` (`tools/scenes/gi_showcase.py`) is the GI showcase
   block with cameras `cove`, `reflector` and `leak` (qgate views `cove-glb`, `reflector-glb`, `leak-glb`).
   `assets/scenes/city.glb` (`tools/scenes/city.py`) is the large-scale test: a 400 m district at 1:1 scale under a low
@@ -204,7 +204,7 @@ Open <http://localhost:8080/web/?scene=cornell> in a browser with WebGPU. `./web
 The page loads the wasm with a build id in its URLs, so a rebuilt pkg is never mixed with a cached one.
 
 **Deploy.** `.github/workflows/web.yml` builds the site with `./web/dist.sh` and pushes it to the `web-dist`
-branch on pushes to main that touch `src/`, `web/` or the Cargo files (a newer push cancels a running build).
+branch on pushes to main that touch `src/`, `web/`, `assets/scenes/` or the Cargo files (a newer push cancels a running build).
 Netlify publishes that branch as is.
 
 - **Panel and URL.** Every control is a URL parameter (`?scene=gi-showcase&room=leak&view=split&nearHist=8`);
@@ -222,22 +222,31 @@ Netlify publishes that branch as is.
   1.5–2× on the view pass.
 
 ## Scenes
-Analytic: test-room, cornell, furnace, window-room, courtyard, city, tunnel, house, gallery, foliage, gi-showcase.
-Mesh (glTF from the gitignored `assets/`): sponza, bistro-exterior, bistro-interior. Mesh SDFs have gaps and
-artefacts; the synthetic scenes are the ones to trust for GI behaviour.
+Every scene is one `.glb` in `assets/scenes/`, built in Blender by `tools/scenes/<scene>.py` (see "glTF scenes against
+Cycles" above) and committed; `--scene <key>` or `?scene=<key>` loads it, and `--scene <path>.glb` loads any other.
 
-### gi-showcase
-Three analytic rooms where indirect light is the point (`src/scenes/gi_showcase.rs`). Camera presets:
-`--room cove|reflector|leak`, `?room=`, I key, or "Room" in the panel.
-- **cove**: closed room; sphere lights behind a lip light only the ceiling, everything else is ceiling bounce.
-  The light colour cycles white → red → white → blue.
-- **reflector**: closed white room; a sunbeam through a roof slot lands on a tilted orange card turning about the
-  vertical (a mover), so its bounce lobe sweeps round the walls.
-- **leak**: two rooms sharing a wall; the east room has no direct light and is fed only through a doorway and a
-  slit. A sliding door closes and reopens the doorway.
+- **gi-showcase**: three rooms where indirect light is the point. Camera presets `--room cove|reflector|leak`,
+  `?room=`, I key, or "Room" in the panel.
+  - **cove**: closed room; sphere lights behind a lip light only the ceiling, everything else is ceiling bounce.
+  - **reflector**: closed white room; a sunbeam through a roof slot lands on a tilted orange card turning about the
+    vertical (a mover), so its bounce lobe sweeps round the walls.
+  - **leak**: two rooms sharing a wall; the east room has no direct light and is fed only through a doorway and a
+    slit. A sliding door closes and reopens the doorway.
+- **cornell**: Cornell box with a ceiling rectangle light and a blue sphere orbiting under it.
+- **test-room**: box room with a ceiling light, a moving orange sphere light and a blue emitter behind a wall stub.
+- **window-room**: a room lit only by a clear-day sun and sky through one window: everything but the sunlit patch is
+  bounce light.
+- **tunnel**: a winding cave lit through its entrance (sky, low sun) opening into a chamber lit by neon strips and a
+  circling lantern; its benchmark walks in from outside (the glb's `bench` keyframes).
+- **gallery**: showroom of glossy and metal materials under skylight strips and a wall panel (rectangle lights), with
+  two moving sphere lights and an emissive cube.
+- **house**: two-storey interior lit through two windows; a swinging door, a drifting lamp, a sealed closet that must
+  stay black.
+- **city**: a 400 m district at 1:1 scale, the large-scale test.
 
-Animation: `light` (L) off holds the rest pose; `freeze` / `--freeze-time ms` (Z) pauses or picks a phase;
-`giSpeed` (speed multiplier) and `giColor` (`default|cycle|white|red|blue`) are live settings, also in the panel.
+`furnace` (`src/scenes/furnace.rs`, analytic) is the white furnace test for `tools/qgate.py` and `tools/invariants.py`;
+it is not in the menu. Animation: `light` (L) off holds the rest pose; `freeze` / `--freeze-time ms` (Z) pauses or
+picks a phase.
 
 ## Implementation notes
 - **No energy gain.** Bounce light is a feedback loop (hits read the previous frame's irradiance), so every step

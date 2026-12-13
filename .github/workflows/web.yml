@@ -7,6 +7,7 @@ on:
     paths:
       - "src/**"
       - "web/**"
+      - "assets/scenes/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/web.yml"
@@ -54,7 +55,7 @@ jobs:
           publish_dir: ./dist
           force_orphan: true
 
-  # Pipeline-creation smoke test: a few headless frames of the analytic scenes on a software Vulkan adapter
+  # Pipeline-creation smoke test: a few headless frames of the scenes on a software Vulkan adapter
   # (lavapipe). Native runs are constrained to the browser's WebGPU limits (main.rs web_limits) and exit non-zero on
   # a render error, so a pipeline the web build can't create fails here.
   smoke:

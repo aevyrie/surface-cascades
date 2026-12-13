@@ -1,7 +1,10 @@
 //! A scene defined entirely by one .glb (`--scene assets/scenes/<name>.glb`, authored by tools/scenes/<name>.py):
 //! geometry and materials through the mesh-scene path (mesh.rs, baked SDF), the cameras (the first in node order is
 //! the scene's camera; all of them are camera presets by node name, `--room <name>`), the environment (the glTF
-//! scene's extras `{"sky": [r, g, b]}`: uniform sky radiance, black without it) and the lights:
+//! scene's extras `{"sky": [r, g, b]}`: uniform sky radiance, black without it; `{"bench": [[eye, target], ...]}`:
+//! the benchmark's camera keyframes, as six numbers each; `{"exposure": k}`: the default exposure, 1.2 without it;
+//! `{"probe_spacing": m}`: the level-0 probe spacing, 0.0625 m without it)
+//! and the lights:
 //! - nodes tagged `{"light": "rect"}` in their extras: their emissive triangles form a planar rectangle, emitting
 //!   along the triangles' normal with the emissive material's radiance (a RectLight),
 //! - nodes tagged `{"light": "sphere"}`: a sphere (centre and radius from its vertices) with its material's radiance,
@@ -157,8 +160,13 @@ fn rect_of(tris: &[[Vec3; 3]]) -> (Vec3, Vec3, Vec3) {
 }
 
 pub fn scene(path: &str) -> Scene {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let (doc, bufs, _) = gltf::import(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+    // natively from the repository, on the web from the files prefetched before the app starts (main.rs)
+    #[cfg(not(target_arch = "wasm32"))]
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+    #[cfg(target_arch = "wasm32")]
+    let file = std::path::PathBuf::from(path);
+    let raw = crate::assets::read(&file).unwrap_or_else(|e| panic!("{e}"));
+    let (doc, bufs, _) = gltf::import_slice(&raw).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut u = SceneUniforms::default();
     let mut direct: Vec<usize> = vec![];
     // every camera: (node index, name, eye, forward, animated); the first in node order is the scene's camera
@@ -235,13 +243,29 @@ pub fn scene(path: &str) -> Scene {
     direct.sort();
     direct.dedup();
     cams.sort_by_key(|c| c.0);
-    // environment: the scene's extras {"sky": [r, g, b]}, uniform radiance in every direction (black without it)
-    let sky = doc
+    let extras = doc
         .default_scene()
         .or(doc.scenes().next())
         .and_then(|sc| sc.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok()))
-        .and_then(|v| Some(Vec3::new(v["sky"][0].as_f64()? as f32, v["sky"][1].as_f64()? as f32, v["sky"][2].as_f64()? as f32)))
-        .unwrap_or(Vec3::ZERO);
+        .unwrap_or_default();
+    let num = |v: &serde_json::Value| v.as_f64().map(|x| x as f32);
+    // environment: the scene's extras {"sky": [r, g, b]}, uniform radiance in every direction (black without it)
+    let sky = (|| Some(Vec3::new(num(&extras["sky"][0])?, num(&extras["sky"][1])?, num(&extras["sky"][2])?)))().unwrap_or(Vec3::ZERO);
+    // level-0 probe spacing: the scene's extras {"probe_spacing": m} (a per-scene renderer parameter, kept from the
+    // analytic scenes until the spacing follows from the scene; tools/invariants.py knobs lists the scenes setting it)
+    let probes = ProbeConfig { s0: num(&extras["probe_spacing"]).unwrap_or(ProbeConfig::default().s0), ..Default::default() };
+    // default exposure: the scene's extras {"exposure": k}
+    let exposure = num(&extras["exposure"]).unwrap_or(1.2);
+    // benchmark camera path: the scene's extras {"bench": [[eye x, y, z, target x, y, z], ...]}
+    let bench: Vec<([f32; 3], [f32; 3])> = extras["bench"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|k| {
+            let c: Vec<f32> = k.as_array()?.iter().filter_map(num).collect();
+            (c.len() == 6).then(|| ([c[0], c[1], c[2]], [c[3], c[4], c[5]]))
+        })
+        .collect();
     let (_, ref name0, eye, fw, anim0) = *cams.first().expect("glTF scene without a camera");
     let _ = CAMERA_NODE.set(anim0.then(|| name0.clone()));
     let presets: Vec<(&'static str, CameraConfig)> = cams.iter().map(|(_, n, e, f, _)| (&*leak(n.clone()), orbit_at(*e, *f))).collect();
@@ -278,13 +302,14 @@ pub fn scene(path: &str) -> Scene {
         key: path,
         name: path,
         bounds: Bounds { min: Vec3::ZERO, size: Vec3::ZERO }, // from the mesh
-        probes: ProbeConfig::default(),
-        camera: orbit_at(eye, fw),
+        probes,
+        camera: CameraConfig { bench: bench.leak(), ..orbit_at(eye, fw) },
         sdf: |_| 1e9,
         mesh: Some(MeshSpec { path, scale: 1.0, offset: Vec3::ZERO, sdf_res: 256, outside: &[], emissive_scale: 1.0, clip_voxel: None }),
         wgsl,
         bind,
         sdf_voxel: None,
         movers: mover_defs,
+        exposure,
     }
 }

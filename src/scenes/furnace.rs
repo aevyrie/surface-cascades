@@ -1,4 +1,4 @@
-//! White furnace test. Every surface has albedo a and emission 2 (1 - a), so the radiance field must be uniform
+//! White furnace test (a hidden scene: `--scene furnace`, for tools/qgate.py and tools/invariants.py). Every surface has albedo a and emission 2 (1 - a), so the radiance field must be uniform
 //! (L = 2 with bounces, 2 - a without); any variation is error. a = 0.5 by default; `--furnace-albedo a` (live
 //! setting `furnaceAlbedo`) raises it toward 1, where every bounce must lose energy for L to stay at 2 (energy.sh).
 
@@ -74,7 +74,7 @@ pub fn scene() -> Scene {
         key: "furnace",
         name: "White furnace",
         bounds: Bounds { min: vec3(-1.5625, -0.0625, -1.5625), size: vec3(3.125, 3.125, 3.125) },
-        probes: ProbeConfig { s0: 0.0625, levels: 5, ..Default::default() },
+        probes: ProbeConfig::default(),
         camera: CameraConfig { target: vec3(0.0, 1.2, 0.0), yaw: 0.6, pitch: 0.15, dist: 1.3, max_dist: Some(1.6), eye: None, bench: &[] },
         sdf,
         mesh: None,
@@ -82,5 +82,6 @@ pub fn scene() -> Scene {
         bind,
         sdf_voxel: None,
         movers: vec![],
+        exposure: 1.2,
     }
 }

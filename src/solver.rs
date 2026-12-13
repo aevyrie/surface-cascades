@@ -1018,16 +1018,16 @@ fn static_lights(device: &wgpu::Device, queue: &wgpu::Queue, prelude: &Prelude, 
 mod tests {
     use super::Prelude;
 
-    /// The light visibility cache is on only where the static distance never changes: not for sponza (its static
-    /// SDF reads frame.params), nor with clipmaps.
+    /// The light visibility cache is on only where the static distance never changes: not for a static SDF that
+    /// reads frame.params, nor with clipmaps.
     #[test]
     fn vis_cache_only_for_a_fixed_static_field() {
-        let scene = |k: &str| crate::scenes::registry().into_iter().find(|s| s.key == k).unwrap().wgsl;
-        let p = |k, sdf| Prelude { scene: scene(k), sdf, static_lights: true }.vis_cache();
-        assert!(p("gi-showcase", "sdf_analytic.wgsl"));
-        assert!(p("cornell", "sdf_baked.wgsl"));
-        assert!(!p("sponza", "sdf_analytic.wgsl"));
-        assert!(!p("gi-showcase", "sdf_clip.wgsl"));
+        let fixed = "fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }";
+        let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
+        let p = |scene, sdf| Prelude { scene, sdf, static_lights: true }.vis_cache();
+        assert!(p(fixed, "sdf_baked.wgsl"));
+        assert!(!p(moving, "sdf_analytic.wgsl"));
+        assert!(!p(fixed, "sdf_clip.wgsl"));
     }
 
     /// The need buffer's per-probe visibility words match the shaders' layout (common.wgsl vis_at).

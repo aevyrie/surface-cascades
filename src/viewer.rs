@@ -516,18 +516,17 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "gpuTotal": p.total_ms, "timer": p.samples > 0,
         "ref": {"spp": p.ref_samples, "res": p.ref_res, "paths": p.ref_paths, "err": p.ref_err},
         "fly": c.fly, "speed": c.speed,
-        "rooms": crate::scenes::camera_presets(&cfg.scene_key).iter().map(|r| r.0).collect::<Vec<_>>(),
+        "rooms": crate::scenes::camera_presets().iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
             "direct": c.direct, "gi": c.gi, "refl": c.refl, "expo": c.expo, "bloom": c.bloom, "bloomK": c.bloom_k, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
-            "giSpeed": crate::scenes::gi_common::anim().speed, "giColor": crate::scenes::gi_common::color_name(),
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodRR": c.lod_rr, "lodVis": c.lod_vis,
             "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "moverContact": c.mover_contact, "freezeCascades": c.freeze, "freeze": c.time_frozen.is_some(),
             "probes": c.probes, "probeAge": c.probe_age, "debug": DEBUG_KEYS[(c.debug as usize).min(DEBUG_KEYS.len() - 1)],
             "view": crate::reference::VIEWS[c.view as usize], "diff": if c.diff_abs { "abs" } else { "rel" },
             "diffScale": c.diff_scale, "split": c.split, "cam": if c.fly { "fly" } else { "orbit" }, "hud": c.hud,
-            "room": crate::scenes::camera_presets(&cfg.scene_key).get(ROOM.load(std::sync::atomic::Ordering::Relaxed)).map_or("", |r| r.0),
+            "room": crate::scenes::camera_presets().get(ROOM.load(std::sync::atomic::Ordering::Relaxed)).map_or("", |r| r.0),
         },
     })
 }
@@ -555,9 +554,6 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "nearRays" | "near-rays" => match u() { Some(x) => c.near_rays = x.clamp(1, 16), None => return false },
         "nearRes" | "near-res" => match u() { Some(x) => c.near_res = x.clamp(1, 2), None => return false },
         "history" => c.history = b(),
-        // GI showcase scenes (scenes/gi_common.rs): animation speed and light colour, live
-        "giSpeed" | "gi-speed" => match f() { Some(x) => crate::scenes::gi_common::set_speed(x as f64), None => return false },
-        "giColor" | "gi-color" => return crate::scenes::gi_common::set_color(v),
         // furnace (scenes/furnace.rs): surface albedo (emission follows, so the exact radiance stays 2)
         "furnaceAlbedo" | "furnace-albedo" => match f() { Some(x) => crate::scenes::furnace::set_albedo(x), None => return false },
         "nearHist" | "near-hist" => match u() { Some(x) => c.near_hist = x.clamp(1, 31), None => return false },
@@ -600,7 +596,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         }
         // scene camera preset by name or index (scenes::camera_presets)
         "room" => {
-            let ps = crate::scenes::camera_presets(&cfg.scene_key);
+            let ps = crate::scenes::camera_presets();
             let i = ps.iter().position(|r| r.0 == v).or_else(|| v.parse().ok()).unwrap_or(usize::MAX);
             return apply_room(c, cfg, i);
         }
@@ -614,7 +610,7 @@ static ROOM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::ne
 
 /// Orbit camera at the scene's camera preset `i`; false if the scene has no such preset.
 fn apply_room(c: &mut Controls, cfg: &ViewerConfig, i: usize) -> bool {
-    let Some((_, k)) = crate::scenes::camera_presets(&cfg.scene_key).get(i) else { return false };
+    let Some((_, k)) = crate::scenes::camera_presets().get(i) else { return false };
     ROOM.store(i, std::sync::atomic::Ordering::Relaxed);
     c.fly = false;
     (c.target, c.yaw, c.pitch, c.dist) = (k.target, k.yaw, k.pitch, k.dist);
@@ -724,6 +720,8 @@ pub struct ViewerConfig {
     pub scene_key: String,
     pub diag: f32,
     pub bench_path: &'static [([f32; 3], [f32; 3])],
+    /// the scene's default exposure
+    pub exposure: f32,
 }
 
 /// Command-line overrides for the initial UI state, plus the scripted screenshot mode.
@@ -790,6 +788,7 @@ impl ViewerConfig {
             scene_key: scene.key.to_string(),
             diag: scene.bounds.size.length(),
             bench_path: scene.camera.bench,
+            exposure: scene.exposure,
         }
     }
 }
@@ -835,7 +834,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         temporal: o.temporal.unwrap_or(0.0),
         direct: true,
         gi: true,
-        expo: 1.2,
+        expo: cfg.exposure,
         bloom: o.bloom.unwrap_or(true),
         bloom_k: o.bloom_k.unwrap_or(0.1),
         taa: true,
@@ -973,7 +972,7 @@ fn keys(
         c.lod_rate = match c.lod_rate { r if r < 1.25 => 1.5, r if r < 1.75 => 2.0, r if r < 2.5 => 3.0, _ => 1.0 };
     }
     if kb.just_pressed(KeyCode::KeyI) {
-        let n = crate::scenes::camera_presets(&cfg.scene_key).len().max(1);
+        let n = crate::scenes::camera_presets().len().max(1);
         apply_room(&mut c, &cfg, (ROOM.load(std::sync::atomic::Ordering::Relaxed) + 1) % n);
     }
     if kb.just_pressed(KeyCode::KeyP) {
@@ -1224,7 +1223,7 @@ fn hud(
         if c.probes < 0 { "none".to_string() } else { format!("c{}", c.probes) },
         c.expo
     );
-    if let Some(r) = crate::scenes::camera_presets(&cfg.scene_key).get(ROOM.load(std::sync::atomic::Ordering::Relaxed)) {
+    if let Some(r) = crate::scenes::camera_presets().get(ROOM.load(std::sync::atomic::Ordering::Relaxed)) {
         s += &format!("[I] room {}\n", r.0);
     }
     s += "\ncasc  spacing  dirs    probes       rays\n";
@@ -1331,8 +1330,7 @@ fn auto_shot(
 
 /// Ghost test (--ghost cam|light:<prefix>): animation time frozen, GHOST_N0 frames to converge, then one step:
 /// `cam` turns the orbit camera by 20° (`cam=<deg>` by that much), `light` jumps animation time by 1.5 s (the lamp
-/// and car move), `time=<ms>` sets it (e.g. a door opening), `toggle` switches the lights, `color=<name>` sets the
-/// GI showcase light colour. Raw frames
+/// and car move), `time=<ms>` sets it (e.g. a door opening), `toggle` switches the lights. Raw frames
 /// (<prefix>_<k>.f16, see FrameState::capture_now) are dumped just before the step (k = pre), at k = 1, 2, 4, 8, 16,
 /// 32 frames after it, and 4 times once converged again (conv_0..3, 3 frames apart: their mean is the reference,
 /// their spread the noise floor).
@@ -1362,8 +1360,7 @@ fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>
             m if m.starts_with("cam=") => c.yaw += m[4..].parse::<f32>().expect("cam=<degrees>").to_radians(),
             m if m.starts_with("time=") => c.time_frozen = Some(m[5..].parse().expect("time=<ms>")),
             "toggle" => c.light_on = !c.light_on,
-            m if m.starts_with("color=") => { crate::scenes::gi_common::set_color(&m[6..]); }
-            m => panic!("--ghost mode must be cam, cam=<deg>, light, time=<ms>, toggle or color=<name>, not {m}"),
+            m => panic!("--ghost mode must be cam, cam=<deg>, light, time=<ms> or toggle, not {m}"),
         }
     }
     // exit once the conv captures have been read back (readback can take tens of frames when the GPU is busy)

@@ -1,4 +1,4 @@
-//! Scenes: analytic SDF + materials + lights.
+//! Scenes: geometry (a baked SDF of a glTF mesh, or an analytic SDF) + materials + lights.
 //!
 //! A scene provides:
 //! - a CPU distance function to its STATIC geometry (`sdf`), used by the snapper and linker,
@@ -8,23 +8,9 @@
 //! - `bind`, which fills the per-frame scene uniforms (`frame.params[..]`, lights) from the frame state.
 
 pub mod scaled;
-pub mod bistro_exterior;
-pub mod bistro_interior;
-pub mod city;
 pub mod common;
-pub mod cornell;
-pub mod courtyard;
-pub mod foliage;
 pub mod furnace;
-pub mod gallery;
-pub mod gi_common;
-pub mod gi_showcase;
 pub mod gltf_scene;
-pub mod house;
-pub mod sponza;
-pub mod test_room;
-pub mod tunnel;
-pub mod window_room;
 
 use bevy::math::{Mat3, Vec3, Vec4};
 
@@ -180,41 +166,48 @@ pub struct Scene {
     /// baked-field voxel size (m; takes precedence over the resolution)
     pub sdf_voxel: Option<f32>,
     pub movers: Vec<MoverDef>,
+    /// default exposure of the tonemap (1 - exp(-L k)); the `expo` setting overrides it
+    pub exposure: f32,
 }
 
-pub fn registry() -> Vec<Scene> {
-    vec![
-        test_room::scene(),
-        sponza::scene(),
-        cornell::scene(),
-        furnace::scene(),
-        window_room::scene(),
-        courtyard::scene(),
-        city::scene(),
-        tunnel::scene(),
-        house::scene(),
-        gallery::scene(),
-        foliage::scene(),
-        bistro_exterior::scene(),
-        bistro_interior::scene(),
-        gi_showcase::scene(),
-    ]
-}
+/// The scene menu (web panel, `--scene <key>`, `--bench all`): key, name, and the .glb that defines the scene
+/// (built by tools/scenes/<key>.py, see gltf_scene.rs).
+pub const SCENES: &[(&str, &str, &str)] = &[
+    ("gi-showcase", "GI showcase (cove, reflector, leak)", "assets/scenes/gi-showcase.glb"),
+    ("cornell", "Cornell box", "assets/scenes/cornell.glb"),
+    ("test-room", "Test room", "assets/scenes/test-room.glb"),
+    ("window-room", "Window room (sun + sky only)", "assets/scenes/window-room.glb"),
+    ("tunnel", "Tunnel (entrance light + neon chamber)", "assets/scenes/tunnel.glb"),
+    ("gallery", "Gallery (glossy / metal)", "assets/scenes/gallery.glb"),
+    ("house", "House (two storeys)", "assets/scenes/house.glb"),
+    ("city", "City (400 m district)", "assets/scenes/city.glb"),
+];
 
-pub fn find(key: &str) -> Option<Scene> {
+/// The .glb of a scene key (a menu key, or a path to a .glb / .gltf).
+pub fn glb_path(key: &str) -> Option<&'static str> {
     if key.ends_with(".glb") || key.ends_with(".gltf") {
-        return Some(gltf_scene::scene(key));
+        return Some(Box::leak(key.to_string().into_boxed_str()));
     }
-    registry().into_iter().find(|s| s.key == key)
+    SCENES.iter().find(|s| s.0 == key).map(|s| s.2)
 }
 
-/// Named camera presets for a scene (viewer: `room=<name|index>` setting, I key, web panel "Room").
-pub fn camera_presets(key: &str) -> &'static [(&'static str, CameraConfig)] {
-    match key {
-        "gi-showcase" => gi_showcase::PRESETS,
-        k if k.ends_with(".glb") || k.ends_with(".gltf") => gltf_scene::presets(),
-        _ => &[],
+/// The scene of a key: a menu scene, a .glb / .gltf path, or the hidden `furnace` test scene (tools/qgate.py,
+/// tools/invariants.py).
+pub fn find(key: &str) -> Option<Scene> {
+    if key == "furnace" {
+        return Some(furnace::scene());
     }
+    let mut s = gltf_scene::scene(glb_path(key)?);
+    if let Some(e) = SCENES.iter().find(|s| s.0 == key) {
+        (s.key, s.name) = (e.0, e.1);
+    }
+    Some(s)
+}
+
+/// Named camera presets of the running scene: the glb's cameras (viewer: `room=<name|index>` setting, I key, web
+/// panel "Room").
+pub fn camera_presets() -> &'static [(&'static str, CameraConfig)] {
+    gltf_scene::presets()
 }
 
 pub const DEFAULT_SCENE: &str = "test-room";

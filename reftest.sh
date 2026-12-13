@@ -2,7 +2,7 @@
 # Reference independence test: the path-traced reference must not depend on the real-time SDF representation.
 # Renders the reference (time frozen, <spp> samples, deterministic seeds) under several --sdf modes / resolutions
 # and checks the accumulated radiance (REF_DUMP, f32 rgba) is bit-identical across them.
-#   ./reftest.sh [spp=8]            house (baked / analytic / hybrid), sponza (baked / clipmap / coarser voxels)
+#   ./reftest.sh [spp=8]            furnace (baked / analytic / hybrid), house (baked / clipmap / coarser voxels)
 #   ./reftest.sh 8 <scene> -- <variant args> -- <variant args> ...
 # one scripted renderer at a time, machine-wide (tools/gpulock.py)
 [ -n "$SURFACE_RC_GPU_LOCKED" ] || { mkdir -p ~/.cache/surface-rc; SURFACE_RC_GPU_LOCKED=1 exec /usr/bin/lockf -k ~/.cache/surface-rc/gpu.lock "$0" "$@"; }
@@ -29,8 +29,8 @@ check() { # scene -- variants separated by --
 if [[ $# -gt 0 ]]; then
   scene=$1; shift; shift; check $scene "$@"
 else
-  check house --sdf baked -- --sdf analytic -- --sdf hybrid
-  check sponza --sdf baked -- --sdf clipmap -- --sdf clipmap --clip-voxel 0.1 --mesh-voxel 0.2
+  check furnace --sdf baked -- --sdf analytic -- --sdf hybrid
+  check house --sdf baked -- --sdf clipmap -- --sdf clipmap --clip-voxel 0.1 --mesh-voxel 0.2
 fi
 rm -rf $out
 [[ $fail == 0 ]] && echo "PASS: reference identical across SDF modes" || { echo "FAIL"; exit 1; }

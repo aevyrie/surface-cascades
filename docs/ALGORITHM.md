@@ -18,9 +18,10 @@ diffuse bounce, ρ/π · E(q, n_q). E(q) is read from the previous frame's probe
 ## Geometry
 
 The scene is a signed distance field (SDF): `scene_static` ∪ `scene_dynamic` from the scene's WGSL. All secondary
-rays sphere-trace an approximation of it: a baked volume of voxel size h for analytic scenes, or a clipmap of
-mesh fields for mesh scenes. Primary visibility is exact: analytic SDF tracing, or the raster G-buffer for
-meshes, through a sub-pixel offset that changes every frame (Antialiasing).
+rays sphere-trace an approximation of it: a baked volume of voxel size h (the scene's glTF mesh at 256 voxels along
+its longest side; the analytic furnace test baked from its SDF), or a clipmap of mesh fields. Primary visibility is
+exact: the raster G-buffer for meshes (analytic SDF tracing for the furnace), through a sub-pixel offset that
+changes every frame (Antialiasing).
 
 - **E1, SDF approximation.** Hits and normals are off by O(h). Walls thinner than about 2h open or close, which
   causes leaks or false occlusion.

@@ -1,6 +1,6 @@
 // Headless Chrome (WebGPU) screenshot of the web build, via the DevTools protocol. No dependencies.
 //   node web/shot.mjs '<query>' out.png [seconds=20] [port=8080]
-// e.g. node web/shot.mjs 'scene=sponza&debug=irr' shots/web_sponza.png
+// e.g. node web/shot.mjs 'scene=tunnel&debug=irr' shots/web_tunnel.png
 // Needs the page served (web/build.sh). Prints the page's console and the status line.
 import { spawn } from 'node:child_process';
 import { writeFileSync, mkdtempSync } from 'node:fs';

@@ -8,7 +8,7 @@ pub fn status(msg: &str) {
     }
 }
 
-/// Base URL that scene asset paths (e.g. `assets/sponza/...`) are relative to: the served repository root.
+/// Base URL that scene asset paths (e.g. `assets/scenes/...`) are relative to: the served repository root.
 pub fn asset_base() -> String {
     "/".into()
 }
@@ -41,7 +41,7 @@ pub fn rc_state() -> String {
 /// Scenes as JSON [[key, name], ...] and the debug view list [[key, name], ...].
 #[wasm_bindgen]
 pub fn rc_catalog() -> String {
-    let scenes: Vec<_> = crate::scenes::registry().iter().map(|s| serde_json::json!([s.key, s.name])).collect();
+    let scenes: Vec<_> = crate::scenes::SCENES.iter().map(|s| serde_json::json!([s.0, s.1])).collect();
     let debug: Vec<_> = crate::viewer::DEBUG_KEYS.iter().zip(crate::viewer::DEBUG_VIEWS).map(|(k, n)| serde_json::json!([k, n])).collect();
     serde_json::json!({ "scenes": scenes, "debug": debug, "views": crate::reference::VIEWS }).to_string()
 }

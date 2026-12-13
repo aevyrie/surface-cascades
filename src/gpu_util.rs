@@ -216,5 +216,5 @@ pub fn dispatch_1d(pass: &mut wgpu::ComputePass, count: u32) {
 }
 
 /// WGSL module, without naga's runtime checks (bounds checks, forced loop bounding): they cost ~20% of the view
-/// pass on Metal (sponza). All shader loops here are bounded. Env `WGSL_CHECKED=1` restores them.
+/// pass on Metal. All shader loops here are bounded. Env `WGSL_CHECKED=1` restores them.
 pub use shader_registry::shader_module;

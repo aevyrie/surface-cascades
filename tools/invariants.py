@@ -26,10 +26,11 @@ ENERGY_TOL, QUALITY_TOL = 1.02, 1.03
 ENERGY_VOXELS = ["0.035", "0.04", "0.045", "0.05078125", "0.055"]
 EXCESS_MAX, BIAS_MAX = 0.05, 0.10
 PERF_TOL, FRAME_MS = 1.10, 16.7
-SCALE_SCENES = ["cornell", "test-room"]
+SCALE_SCENES = ["furnace"]  # --world-scale scales analytic scenes only
 # renderer parameters a scene must not set (scenes/mod.rs Scene fields and per-mover overrides)
 KNOBS = [r"\bprobes\s*:\s*ProbeConfig\s*\{", r"\bsdf_voxel\s*:\s*Some", r"\bclip_voxel\s*:\s*Some", r"\bmax_ray\s*:\s*Some",
          r"\bs0\s*:\s*Some", r"\boffset\s*:\s*Some", r"\bsdf_res\s*:"]
+GLB_KNOBS = r'sc\["probe_spacing"\]'
 # failures that are open work: (check, item) -> the consolidation step that removes them. Reported as KNOWN, they
 # don't fail the run. Remove an entry when its step lands.
 KNOWN = {
@@ -141,13 +142,20 @@ def scale():
 def knobs():
     bad = []
     for f in sorted(os.listdir(os.path.join(ROOT, "src", "scenes"))):
-        if not f.endswith(".rs") or f in ("mod.rs", "scaled.rs"):
+        if not f.endswith(".rs") or f in ("mod.rs", "scaled.rs", "gltf_scene.rs"):
             continue
         with open(os.path.join(ROOT, "src", "scenes", f)) as fh:
             src = fh.read()
         n = sum(len(re.findall(k, src)) for k in KNOBS)
         if n:
             bad.append((f[:-3], f"{f[:-3]} {n}"))
+    # glb scenes (tools/scenes/<scene>.py): renderer parameters in the scene's extras
+    for f in sorted(os.listdir(os.path.join(TOOLS, "scenes"))):
+        if f.endswith(".py") and f != "scene_lib.py":
+            with open(os.path.join(TOOLS, "scenes", f)) as fh:
+                n = len(re.findall(GLB_KNOBS, fh.read()))
+            if n:
+                bad.append((f[:-3], f"{f[:-3]} {n}"))
     report("knobs", bad, "scenes set no renderer parameters")
 
 
