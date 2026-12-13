@@ -869,7 +869,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         hud: !cfg!(target_arch = "wasm32"), // web: the page shows its own HUD
         view: o.view.unwrap_or(0),
         diff_abs: o.diff_abs,
-        diff_scale: o.diff_scale.unwrap_or(0.5),
+        diff_scale: o.diff_scale.unwrap_or(0.25),
         split: o.split.unwrap_or(0.5),
         split_drag: false,
         time_frozen: o.freeze_time,

@@ -144,7 +144,7 @@ dialog::backdrop{background:rgba(0,0,0,.8)}
   <p>Drag across the image: the renderer on the left, Blender Cycles rendering the same glTF file at the same frame on the right.</p>
   <div class="cmp" id="cmp" role="slider" aria-label="Comparison divider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0"><img id="cmpB" alt="Cycles reference"><img class="top" id="cmpA" alt="Radiance cascades render"><span class="tag" style="left:8px">Cascades</span><span class="tag" style="right:8px">Cycles</span><div class="bar"></div></div>
   <h3>Every test view</h3>
-  <p>Each render beside its error map against Cycles: red where the render is too bright, blue where it is too dark. Tap any image to expand it.</p>
+  <p>Each render beside its error map against Cycles. The map colours each 8×8 block of reference pixels by its brightness error on one fixed scale for every image: red where the render is too bright, blue where it is too dark, faint at a few percent and full colour at 25% or more. Grey is the reference itself. Tap any image to expand it.</p>
   <div class="grid" id="stills"></div>
   <h3>Warm-up from a cold start</h3>
   <p>The cove room from nothing, sampled at frames 1, 2, 4 … 256. Direct light is right on the first frame. This room is lit only by bounce light, and each frame adds one bounce, so a cold start is the worst case for convergence.</p>

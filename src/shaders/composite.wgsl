@@ -44,11 +44,27 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     if (x > cu.split) { c = tonemap(ref_lin(p)); write = true; }
     if (abs(x - cu.split) < 1.) { c = vec3f(1.); write = true; }
   } else if (cu.view == 3u) {
-    let r = ref_lin(p); let d = lum(rc_lin(p)) - lum(r);
-    let e = select(abs(d), abs(d) / (lum(r) + .01), cu.diff_mode == 0u) / cu.diff_scale;
-    // grey context from the reference; red = RC too bright, blue = RC too dark
-    c = mix(vec3f(lum(tonemap(r)) * .35), select(vec3f(.15, .5, 1.), vec3f(1., .3, .1), d > 0.), clamp(e, 0., 1.));
-    if (e > 1.) { c = mix(c, vec3f(1.), clamp(e - 1., 0., 1.) * .6); }
+    // error of the pixel's 8×8 block of reference texels (block means: the reference's per-texel sample noise
+    // averages out, as in the error statistics), on a fixed scale: uncoloured below 8 % of diff_scale, full colour at diff_scale (relative
+    // in rel mode, else absolute luminance), the same in every image. Grey context from the reference; red = RC
+    // too bright, blue = RC too dark.
+    let b0 = (ref_texel(p) / 8u) * 8u; let b1 = min(b0 + 8u, cu.ref_res);
+    var sr = 0.; var sc = 0.;
+    for (var y = b0.y; y < b1.y; y++) {
+      for (var x = b0.x; x < b1.x; x++) {
+        sr += lum(acc[y * cu.ref_res.x + x].rgb);
+        let lo = (vec2u(x, y) * cu.res + cu.ref_res - 1u) / cu.ref_res;
+        let hi = min((vec2u(x + 1u, y + 1u) * cu.res + cu.ref_res - 1u) / cu.ref_res, cu.res);
+        var s = 0.; var n = 0.;
+        for (var v = lo.y; v < hi.y; v++) { for (var u = lo.x; u < hi.x; u++) { s += lum(hdr[v * cu.res.x + u].rgb); n += 1.; } }
+        sc += s / max(n, 1.);
+      }
+    }
+    let nb = f32((b1.x - b0.x) * (b1.y - b0.y));
+    let r = sr / nb; let d = sc / nb - r;
+    // colour ramps from 8 % of diff_scale (2 % error at the default 0.25) to full at diff_scale
+    let e = select(abs(d), abs(d) / (r + .01), cu.diff_mode == 0u) / cu.diff_scale;
+    c = mix(vec3f(lum(tonemap(ref_lin(p)))), select(vec3f(.15, .5, 1.), vec3f(1., .3, .1), d > 0.), clamp((e - .08) / .92, 0., 1.));
     write = true;
   }
   if (write) { textureStore(out_tex, pix, vec4f(c, 1.)); }
