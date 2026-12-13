@@ -1,7 +1,10 @@
 // One cascade level: trace this level's interval, merge with the level above where the ray escapes. The merge
 // reaches each parent through the short seam from the child ray's end e = P+d*end to the parent's ray start Q+d*end;
 // a blocked seam means the parent's ray starts behind an occluder, so its radiance is replaced by the occluder's
-// (the texel's blocked seams share one shaded hit). Seams are one probe spacing long, not a whole interval.
+// (the texel's blocked seams share one shaded hit). Seams are one probe spacing long, not a whole interval. The child
+// texel reads the parent's 2x2 texels, whose rays start at Q+d'*end for their own directions d': each is reached from
+// Q+d*end by a second, shorter seam (the angular offset times end), so a parent beside a wall can't read the far
+// side through a texel whose start the central seam doesn't see.
 // Output rgb = merged radiance, a = hit coverage inside this level's own interval. Temporal blend is in place
 // (each invocation owns its texel; the upper level was written by the previous dispatch).
 struct Casc { lv: i32, ulv: i32, has_upper: u32, _p: u32, list: vec4u }   // list: offset, count, use list, -
@@ -17,12 +20,21 @@ fn upper_texel(pk: i32, puv: vec2u) -> vec3f {
   return rad_unpack(c_rad[u32(U.y) + u32(pk) * ur * ur + puv.y * ur + puv.x]).rgb;
 }
 // The child texel's radiance: the 2x2 parent texels it covers (puv .. puv + 1), weighted by their solid angles, and
-// at level 0 also by the cosine about the probe normal qn (see the cascade's main: qn = 0 elsewhere).
-fn upper_quad(pk: i32, puv: vec2u, qn: vec3f) -> vec3f {
-  let ur = f32(lvl.a[casc.ulv].x); var s = vec3f(0.); var w = 0.; var sc = vec3f(0.); var wc = 0.;
+// at level 0 also by the cosine about the probe normal qn (see the cascade's main: qn = 0 elsewhere). qs = Q+d*end,
+// the start the central seam reached; a texel whose start Q+d'*end lies outside the empty ball around qs (radius
+// rq) is reached by a seam from qs, and a blocked one is replaced by the occluder's radiance: rgb, the unblocked
+// texels' share of the radiance; a, the blocked texels' share of the weight, with their seam hit in *bq.
+fn upper_quad(pk: i32, puv: vec2u, qn: vec3f, qs: vec3f, rq: f32, q0: vec3f, end: f32, bq: ptr<function, vec3f>) -> vec4f {
+  let ur = f32(lvl.a[casc.ulv].x); var s = vec4f(0.); var w = 0.; var sc = vec4f(0.); var wc = 0.; var nb = 0;
   for (var i = 0u; i < 4u; i++) {
     let t = puv + vec2u(i & 1u, i >> 1u);
-    let tx = oct_texel((vec2f(t) + .5) / ur * 2. - 1.); let Lt = upper_texel(pk, t);
+    let tx = oct_texel((vec2f(t) + .5) / ur * 2. - 1.);
+    var Lt = vec4f(upper_texel(pk, t), 0.);
+    var v = q0 + tx.xyz * end - qs; let len = length(v);
+    if (len > rq) {
+      v /= len; let ts = trace(qs, v, 0., len);
+      if (ts >= 0.) { Lt = vec4f(0., 0., 0., 1.); if (nb == 0) { *bq = qs + v * ts; } nb++; }
+    }
     s += tx.w * Lt; w += tx.w;
     let cw = tx.w * max(dot(qn, tx.xyz), 0.); sc += cw * Lt; wc += cw;
   }
@@ -122,13 +134,17 @@ fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
     for (var jj = 0; jj < 8; jj++) {
       let pk = pl.idx[jj / 4][jj % 4]; let w = pl.w[jj / 4][jj % 4];
       if (pk < 0 || w <= 0.) { continue; }
-      var v = g_pn[ubase + pk].xyz + d * end - e; let len = length(v);
+      let q0 = g_pn[ubase + pk].xyz; let qs = q0 + d * end;
+      var v = qs - e; let len = length(v);
       if (len > de) {
         v /= len; let ts = trace(e, v, 0., len);
         if (ts >= 0.) { if (bw == 0.) { bq = e + v * ts; } bw += w; continue; }
       }
       watch_read(ubase + pk);
-      L += w * upper_quad(pk, puv, qn);
+      var bt = vec3f(0.);
+      let u = upper_quad(pk, puv, qn, qs, map(qs).x, q0, end, &bt);
+      L += w * u.rgb;
+      if (u.a > 0.) { if (bw == 0.) { bq = bt; } bw += w * u.a; }
     }
     if (bw > 0.) { L += bw * shade_hit(bq); a += bw; }
   } else { L = sky(d); }
