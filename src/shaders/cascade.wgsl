@@ -41,6 +41,8 @@ const BOUNCE_MARK_LV: i32 = 0;
 var<workgroup> w_acc: array<atomic<u32>, 16>;
 const ACC_Q: f32 = 4096.;
 const SLICE: u32 = 64u;   // = lod.rs SLICE
+// slices per probe of an r x r map (= lod.rs units_per_probe): at most SLICE texels each, at least r / 4
+fn slices(r: u32) -> u32 { return max(max(r * r / SLICE, r / 4u), 1u); }
 var<private> g_dlum: f32 = 0.;   // this texel's |Δ luminance| and luminance
 var<private> g_lum: f32 = 0.;
 
@@ -51,7 +53,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   // x: global probe index + 1 (0 = no texel), y: global slice index
   let res = texel(gid, nwg);
   let rr = u32(lvl.a[casc.lv].x) * u32(lvl.a[casc.lv].x);
-  let span = min(rr, SLICE); let slot = li / span;
+  let span = rr / slices(u32(lvl.a[casc.lv].x)); let slot = li / span;
   if (res.x > 0.) {
     atomicAdd(&w_acc[slot * 4u], u32(min(g_dlum * ACC_Q, 1e6)));
     atomicAdd(&w_acc[slot * 4u + 1u], u32(min(g_lum * ACC_Q, 1e6)));
@@ -88,7 +90,7 @@ fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
   g_watch = frame.lod2.w > 0.;
   var fresh = 0.;   // 1 = probe just became active (LOD): ignore its stale history
   if (casc.list.z != 0u) {
-    let span = min(rr, SLICE);
+    let span = rr / slices(r);
     let t = i / span;
     if (t >= casc.list.y) { return vec2f(0.); }
     let e = work[casc.list.x + t];
@@ -138,5 +140,5 @@ fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
   // are deterministic, so any change beyond the rgba16f rounding is a change of the probe's inputs.
   let lo = dot(old.rgb, vec3f(.2126, .7152, .0722)); let ln = dot(nw.rgb, vec3f(.2126, .7152, .0722));
   g_dlum = abs(ln - lo); g_lum = max(lo, ln);
-  return vec2f(f32(A.z + i32(k) + 1), C.w + f32(i / min(rr, SLICE)));
+  return vec2f(f32(A.z + i32(k) + 1), C.w + f32(i / (rr / slices(r))));
 }
