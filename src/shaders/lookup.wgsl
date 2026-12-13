@@ -355,16 +355,19 @@ fn vis_word(ro: vec3f) -> vec2u {
 }
 // light i is proved blocked at w's probe, tested no earlier than the light last moved (frame `moved`)
 fn vis_blocked(w: vec2u, i: u32, moved: f32) -> bool { return (w.x & (1u << i)) != 0u && w.y >= u32(moved); }
-fn direct_light(p: vec3f, n: vec3f) -> vec3f {
-  if (frame.direct == 0u) { return vec3f(0.); }
+fn direct_light(p: vec3f, n: vec3f) -> vec3f { return direct_light_m(p, n, 0x1fffu); }
+// direct_light from the lights in `mask` (bits: sphere lights 0-7, sun 8, rectangles 9-12)
+fn direct_light_m(p: vec3f, n: vec3f, mask: u32) -> vec3f {
+  if (frame.direct == 0u || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * .01;
   if (g_vis_rec) { g_vis = array<f32, 9>(); g_vis_ok = true; }
   let vw = vis_word(ro);
-  if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0. && !vis_blocked(vw, 8u, frame.sun_dir.w)) {
+  if ((mask & 256u) != 0u && dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0. && !vis_blocked(vw, 8u, frame.sun_dir.w)) {
     let l = normalize(frame.sun_dir.xyz); let c = dot(n, l);
     if (c > 0.) { var sh = 1.; if ((VSKIP & 1u) == 0u) { sh = soft_shadow(ro, l, 30., .02); } E += frame.sun_col.xyz * c * sh; if (g_vis_rec) { g_vis[8] = sh; } }
   }
   for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) {
+    if ((mask & (1u << i)) == 0u) { continue; }
     let lv = frame.light_pos_r[i].xyz - p; let D = length(lv); let R = frame.light_pos_r[i].w; let l = lv / D;
     let sin_a = min(R / max(D, 1e-3), .999);
     let f = sphere_illum(dot(n, l), sin_a);
@@ -380,6 +383,7 @@ fn direct_light(p: vec3f, n: vec3f) -> vec3f {
   // where its rim is still re above the rectangle's plane: the surface the rectangle lies in would otherwise touch
   // the rim and read as an occluder.
   for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
+    if ((mask & (1u << (9u + i))) == 0u) { continue; }
     let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
     let f = rect_illum(p, n, c, e1, e2);
     if (f <= 0.) { continue; }
@@ -394,19 +398,22 @@ fn direct_light(p: vec3f, n: vec3f) -> vec3f {
 }
 
 // Direct light at a probe-ray hit: the cascade-0 probes' own direct irradiance (light_vis.wgsl), interpolated with
-// the irradiance weights (probe_w) from probes whose value postdates the last light move; computed at the hit where
-// those carry too little weight.
+// the irradiance weights (probe_w), from the static lights and the dynamic ones apart, each from the probes whose
+// value is current (frame.num_rects.zw); computed at the hit where those carry too little weight.
 fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
   if (VIS_CACHE && frame.direct != 0u) {
-    var mv = max(frame.sun_dir.w, 1.);
-    for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) { mv = max(mv, frame.light_col[i].w); }
-    for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) { mv = max(mv, frame.rects[4u * i + 3u].w); }
-    let ro = p + n * .01; var E = vec3f(0.); var ws = 0.;
+    let dm = frame.num_rects.y;
+    let ro = p + n * .01; var E = vec3f(0.); var ws = 0.; var Ed = vec3f(0.); var wd = 0.;
     for (var j = 0; j < 8; j++) {
-      let q = probe_w(0, ro, n, j); if (q.k < 0 || q.w <= 0. || f32(g_need[vis_at(q.k, 1)]) < mv) { continue; }
-      E += q.w * vis_direct(q.k); ws += q.w;
+      let q = probe_w(0, ro, n, j); if (q.k < 0 || q.w <= 0.) { continue; }
+      if (g_need[vis_at(q.k, 1)] >= max(frame.num_rects.z, 1u)) { E += q.w * vis_direct(q.k); ws += q.w; }
+      if (dm != 0u && g_need[vis_at(q.k, 4)] >= max(frame.num_rects.w, 1u)) { Ed += q.w * vis_dyn(q.k); wd += q.w; }
     }
-    if (ws >= .1) { return E / ws; }
+    if (ws >= .1) {
+      if (dm == 0u) { return E / ws; }
+      if (wd >= .1) { return E / ws + Ed / wd; }
+      return E / ws + direct_light_m(p, n, dm);
+    }
   }
   return direct_light(p, n);
 }

@@ -52,7 +52,10 @@ impl Prelude {
 }
 
 /// words per level-0 probe for the light visibility cache (common.wgsl VIS_WORDS)
-const VIS_WORDS: i32 = 4;
+const VIS_WORDS: i32 = 6;
+/// a light is dynamic while it moved within this many frames: probes cache its direct light apart from the static
+/// lights', refreshed every frame (light_vis.wgsl)
+const DYN_HOLD: u32 = 8;
 
 /// Description of one cascade, also shown in the HUD table.
 #[derive(Clone, Debug)]
@@ -246,6 +249,7 @@ pub struct Solver {
     vis_frame: u32,
     vis_last: [[f32; 12]; 13],
     vis_moved: [u32; 13],
+    vis_dyn_since: [u32; 13],
     irr_bg: wgpu::BindGroup,
     pub movers: crate::movers::MoverGpu,
     /// per-mesh fields, mesh movers and clipmaps (group 0, bindings 15-17; binding 5 = clipmap in clipmap mode)
@@ -576,6 +580,7 @@ impl Solver {
             vis_frame: 0,
             vis_last: [[0.0; 12]; 13],
             vis_moved: [0; 13],
+            vis_dyn_since: [0; 13],
             irr_bg,
             movers,
             fields,
@@ -728,7 +733,9 @@ impl Solver {
     }
 
     /// Frame number and light-move stamps for the light visibility cache (common.wgsl Frame: sun_col.w = this frame,
-    /// the frame each light last moved in light_col[i].w, sun_dir.w and rects[4i + 3].w).
+    /// the frame each light last moved in light_col[i].w, sun_dir.w and rects[4i + 3].w), and the split of the lights
+    /// into static and dynamic (num_rects.y: the dynamic lights' bits; z, w: the frame since which a cached static or
+    /// dynamic direct irradiance is current).
     pub fn vis_stamps(&mut self, u: &mut crate::gpu_util::FrameUniform) {
         self.vis_frame += 1;
         let mut cur = [[0.0f32; 12]; 13];
@@ -742,12 +749,33 @@ impl Solver {
                 cur[9 + i][4 * j..4 * j + 3].copy_from_slice(&u.rects[4 * i + j][..3]);
             }
         }
+        let f = self.vis_frame;
         for i in 0..13 {
             if cur[i] != self.vis_last[i] {
+                if f - self.vis_moved[i] >= DYN_HOLD {
+                    self.vis_dyn_since[i] = f;
+                }
                 self.vis_last[i] = cur[i];
-                self.vis_moved[i] = self.vis_frame;
+                self.vis_moved[i] = f;
             }
         }
+        // A cached sum is current once it postdates every change of its set of lights (a light turns dynamic when it
+        // moves, static DYN_HOLD frames after its last move) and every move of a light in it.
+        let (mut mask, mut since_s, mut since_d) = (0u32, 1u32, 1u32);
+        for i in 0..13 {
+            let m = self.vis_moved[i];
+            if f - m < DYN_HOLD {
+                mask |= 1 << i;
+                since_s = since_s.max(self.vis_dyn_since[i]);
+                since_d = since_d.max(m);
+            } else {
+                since_s = since_s.max(m + DYN_HOLD);
+                since_d = since_d.max(m + DYN_HOLD);
+            }
+        }
+        u.num_rects[1] = mask;
+        u.num_rects[2] = since_s;
+        u.num_rects[3] = since_d;
         for i in 0..8 {
             u.light_col[i][3] = self.vis_moved[i] as f32;
         }

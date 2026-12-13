@@ -18,7 +18,8 @@
 // HOLD); without LOD stamps every probe is. A light only moves in a test's favour by being retested, never by a
 // stale bit: lookup.wgsl drops bits tested before the light last moved.
 // Direct irradiance (probe-ray hits, lookup.wgsl hit_direct): direct_light at the probe for its normal, movers included,
-// for probes read at hits within VIS_HOLD frames: every VIS_PERIOD frames, and at once after a light moves.
+// for probes read at hits within VIS_HOLD frames, from the static and the dynamic lights apart (solver.rs vis_stamps):
+// a moving light costs a refresh of its own term, every frame, and only where it reaches (LIGHT_CUT).
 const VIS_HOLD: u32 = 16u;
 const VIS_N: i32 = 7;             // grid samples per side of the disk
 const VIS_FILL: u32 = 8u;         // probes never tested are first tested over this many frames
@@ -138,15 +139,22 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     g_need[4 * k + 3] = bits;
     g_need[vis_at(k, 0)] = F;
   }
-  // direct irradiance at the probe (its normal, movers included): for probes read at probe-ray hits recently, every
-  // VIS_PERIOD frames (movers reach hits within that), and at once after a light moves
+  // direct irradiance at the probe (its normal, movers included), for probes read at probe-ray hits recently: from
+  // the static lights every VIS_PERIOD frames (movers reach hits within that) and at once when that sum is out of
+  // date; from the dynamic lights (frame.num_rects.y) every frame
   if (!(recent || g_need[4 * k + 1] + VIS_HOLD >= u32(frame.lod2.w))) { return; }
+  let dm = frame.num_rects.y; let nk = g_pn[lvl.num.y + k].xyz;
   let sf = g_need[vis_at(k, 1)];
-  var due = sf == 0u || (gid.x + F) % VIS_PERIOD == 0u;
-  for (var i = 0u; i < VIS_N_LIGHTS; i++) { if (vis_moved(i) > sf) { due = true; } }
-  if (!due) { return; }
-  let E = direct_light(P, g_pn[lvl.num.y + k].xyz);
-  g_need[vis_at(k, 2)] = pack2x16float(E.rg);
-  g_need[vis_at(k, 3)] = pack2x16float(vec2f(E.b, 0.));
-  g_need[vis_at(k, 1)] = F;
+  var w3 = unpack2x16float(g_need[vis_at(k, 3)]);
+  if (sf == 0u || (gid.x + F) % VIS_PERIOD == 0u || sf < frame.num_rects.z) {
+    let E = direct_light_m(P, nk, ~dm & ((1u << VIS_N_LIGHTS) - 1u));
+    g_need[vis_at(k, 2)] = pack2x16float(E.rg); w3.x = E.b;
+    g_need[vis_at(k, 1)] = F;
+  }
+  if (dm != 0u) {
+    let E = direct_light_m(P, nk, dm);
+    g_need[vis_at(k, 5)] = pack2x16float(E.rg); w3.y = E.b;
+    g_need[vis_at(k, 4)] = F;
+  }
+  g_need[vis_at(k, 3)] = pack2x16float(w3);
 }
