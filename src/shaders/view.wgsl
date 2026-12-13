@@ -30,9 +30,105 @@ fn env_brdf(rough: f32, NoV: f32) -> vec2f {
   let r = rough * c0 + c1; let a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
   return vec2f(-1.04, 1.04) * a004 + r.zw;
 }
-// GGX highlight from the sun, sphere lights and rectangle lights (hard shadow rays), evaluated toward the light's
-// centre. Light size widens the lobe (roughness a + r / 2d); the widened GGX stays normalized, so the highlight keeps
-// the light's full energy, spread over its reflection. A rectangle counts as a disc of its area at its centre.
+// GGX highlight from the sun, sphere lights and rectangle lights (hard shadow rays toward the light's centre), for
+// lights beyond the specular lobe's traced interval g_lobe_t (spec_radiance's cone sees nearer ones). Sphere lights
+// widen the lobe by their size (roughness a + r / 2d; the widened GGX stays normalized, so the highlight keeps the
+// light's full energy). Rectangles integrate GGX over their polygon with linearly transformed cosines (ltc_rect, bevy_pbr's).
+var<private> g_lobe_t: f32 = 0.;
+// share of a light at distance d outside the traced interval (a band of ±20% about its end)
+fn lobe_far(d: f32) -> f32 { return clamp((d / max(g_lobe_t, 1e-4) - .8) / .4, 0., 1.); }
+// LTC area-light LUTs (viewer.rs ltc_luts: bevy_pbr's ltc.ktx2), texel (layer, y, x) of 64 x 64, rgba16f
+@group(1) @binding(9) var<storage, read> ltc: array<vec2u>;
+fn ltc_texel(l: u32, c: vec2u) -> vec4f { let w = ltc[(l * 64u + c.y) * 64u + c.x]; return vec4f(unpack2x16float(w.x), unpack2x16float(w.y)); }
+// bevy_pbr's textureSampleLevel(area_light_luts, linear sampler, uv * 63/64 + .5/64, layer): bilinear between texel centres
+fn ltc_lut(l: u32, uv: vec2f) -> vec4f {
+  let f = clamp(uv, vec2f(0.), vec2f(1.)) * 63.; let i0 = vec2u(min(floor(f), vec2f(62.))); let t = f - vec2f(i0);
+  return mix(mix(ltc_texel(l, i0), ltc_texel(l, i0 + vec2u(1u, 0u)), t.x),
+             mix(ltc_texel(l, i0 + vec2u(0u, 1u)), ltc_texel(l, i0 + vec2u(1u, 1u)), t.x), t.y);
+}
+
+// ---- from bevy_pbr 0.20.1 render/pbr_lighting.wesl (unchanged) ----
+/// Linearly Transformed Cosines (LTC) area light evaluation.
+/// Based on: Heitz et al. 2016, "Real-Time Polygonal-Light Shading with Linearly Transformed Cosines"
+///
+/// Integrate one edge of the spherical polygon formed by the LTC-transformed quad.
+/// Implements Eq. 11 using a polynomial approximation based on https://advances.realtimerendering.com/s2016/s2016_ltc_rnd.pdf
+/// Using the equation as-is produces visible artifacts.
+fn ltc_integrate_edge(v1: vec3<f32>, v2: vec3<f32>) -> f32 {
+    let x = dot(v1, v2);
+    let y = abs(x);
+    let a = 0.8543985 + (0.4965155 + 0.0145206 * y) * y;
+    let b = 3.4175940 + (4.1616724 + y) * y;
+    let v = a / b;
+    let theta_sintheta = select(0.5 * inverseSqrt(max(1.0 - x * x, 1e-7)) - v, v, x > 0.0);
+    return cross(v1, v2).z * theta_sintheta;
+}
+
+fn ltc_integrate_quad(
+    N: vec3<f32>,
+    V: vec3<f32>,
+    P: vec3<f32>,
+    Minv: mat3x3<f32>,
+    points: array<vec3<f32>, 4>
+) -> f32 {
+    let T1 = normalize(V - N * dot(V, N));
+    let T2 = -cross(N, T1);
+
+    let Minv_local = Minv * transpose(mat3x3<f32>(T1, T2, N));
+
+    // Transform quad vertices into LTC-distorted space
+    var L: array<vec3<f32>, 4>;
+    L[0] = Minv_local * (points[0] - P);
+    L[1] = Minv_local * (points[1] - P);
+    L[2] = Minv_local * (points[2] - P);
+    L[3] = Minv_local * (points[3] - P);
+
+    // Clip against z >= 0 hemisphere (at most 5 verts output for a quad)
+    var clipped: array<vec3<f32>, 5>;
+    var n_clipped: i32 = 0;
+
+    for (var i = 0i; i < 4i; i++) {
+        let a = L[i];
+        let b = L[(i + 1) % 4];
+        if (a.z >= 0.0) {
+            clipped[n_clipped] = a;
+            n_clipped++;
+        }
+        if ((a.z >= 0.0) != (b.z >= 0.0)) {
+            let t = a.z / (a.z - b.z);
+            clipped[n_clipped] = mix(a, b, t);
+            n_clipped++;
+        }
+    }
+
+    if (n_clipped == 0) {
+        return 0.0;
+    }
+
+    for (var i = 0i; i < n_clipped; i++) {
+        clipped[i] = normalize(clipped[i]);
+    }
+
+    // Sum edge integrals over clipped polygon
+    var sum = 0.0;
+    for (var i = 0i; i < n_clipped; i++) {
+        sum += ltc_integrate_edge(clipped[i], clipped[(i + 1) % n_clipped]);
+    }
+
+    return sum;
+}
+// ---- end of bevy_pbr ----
+
+// GGX reflectance of the rectangle (corner c, edges e1, e2) at p seen from V: bevy_pbr's rect_light specular term
+// (LUT lookup, inverse matrix, quad integral, F0 · magnitude + (1 - F0) · Fresnel weight). |sum|: either winding.
+fn ltc_rect(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32, c: vec3f, e1: vec3f, e2: vec3f) -> vec3f {
+  let NdotV = clamp(dot(n, V), 1e-4, 1.);
+  let uv = vec2f(rough, sqrt(1. - NdotV));
+  let t1 = ltc_lut(0u, uv); let t2 = ltc_lut(1u, uv);
+  let Minv = mat3x3f(vec3f(t1.x, 0., t1.y), vec3f(0., 1., 0.), vec3f(t1.z, 0., t1.w));
+  let spec = ltc_integrate_quad(n, V, p, Minv, array<vec3f, 4>(c, c + e1, c + e1 + e2, c + e2));
+  return abs(spec) * (F0 * t2.x + (1. - F0) * t2.y);
+}
 fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
   if (frame.direct == 0u) { return vec3f(0.); }
   let a = max(rough * rough, .003); let NoV = max(dot(n, V), 1e-3); let k = a * .5;
@@ -40,6 +136,7 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
   for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) {
     let L4 = frame.light_pos_r[i]; let dl = L4.xyz - p; let d = length(dl); let l = dl / d;
     let NoL = dot(n, l); if (NoL <= 0.) { continue; }
+    let wt = lobe_far(d); if (wt <= 0.) { continue; }
     let aa = min(1., a + L4.w / (2. * d));
     let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
     let dd = NoH * NoH * (aa * aa - 1.) + 1.; let D = aa * aa / (PI * dd * dd);
@@ -48,22 +145,17 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
     let E = frame.light_col[i].xyz * PI * L4.w * L4.w / (d * d) * NoL;
     var sh = 1.;
     if (g_vis_ok) { sh = g_vis[i]; } else if (trace(p + n * .01, l, 0., d - L4.w - .02) >= 0.) { continue; }
-    acc += D * vis * F * E * sh;
+    acc += D * vis * F * E * (sh * wt);
   }
   for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
     let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz; let ar = cross(e1, e2);
     let dl = frame.rects[4u * i].xyz + .5 * (e1 + e2) - p; let d = length(dl); let l = dl / d;
-    let NoL = dot(n, l); let cl = -dot(l, ar);   // projected area toward p (one-sided)
-    if (NoL <= 0. || cl <= 0.) { continue; }
-    let re = sqrt(length(ar) / PI);
-    let aa = min(1., a + re / (2. * d));
-    let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
-    let dd = NoH * NoH * (aa * aa - 1.) + 1.; let D = aa * aa / (PI * dd * dd);
-    let vis = .25 / ((NoL * (1. - k) + k) * (NoV * (1. - k) + k));
-    let F = F0 + (1. - F0) * pow(1. - VoH, 5.);
-    let E = frame.rects[4u * i + 3u].xyz * cl / (d * d) * NoL;
-    if (trace(p + n * .01, l, 0., d - .02) >= 0.) { continue; }
-    acc += D * vis * F * E;
+    if (dot(l, ar) >= 0.) { continue; }   // one-sided: emits toward -e1 x e2
+    let wt = lobe_far(d); if (wt <= 0.) { continue; }
+    let S = ltc_rect(p, n, V, F0, rough, frame.rects[4u * i].xyz, e1, e2);
+    if (dot(S, S) <= 0.) { continue; }
+    if (dot(n, l) > 0. && trace(p + n * .01, l, 0., d - .02) >= 0.) { continue; }
+    acc += frame.rects[4u * i + 3u].xyz * S * wt;
   }
   if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) {
     let l = normalize(frame.sun_dir.xyz); let NoL = dot(n, l);
@@ -78,15 +170,62 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
   }
   return acc;
 }
-// Diffuse-only shading of a secondary hit (reflection rays).
-fn refl_hit(ro: vec3f, rd: vec3f) -> vec3f {
-  let t = trace(ro, rd, 0., frame.t_max);
-  if (t < 0.) { return sky(rd); }
-  let q = ro + rd * t; let m = map(q); let n = calc_n(q); let mat = material(q, m.y);
-  let qn = q + n * .005;
-  return mat.em + mat.alb * (1. - mat.metal * .5) / PI * (irr_at(qn, n, true) + direct_light(qn, n));
+// ---- specular lobe ---------------------------------------------------------------------------------------------
+// Incoming radiance prefiltered over the GGX reflection lobe around R, split like the near field splits irradiance:
+// cascade level c (fractional lc) is the level whose direction texel (.89 / 2^c rad, bilinear) is as wide as the lobe
+// (FWHM 2.5 a), so beyond its start t_c the lobe reads level c's merged radiance. Over [0, t_c) a cone of half-angle
+// 1.25 a is sphere-traced along R: a hit is shaded, and a miss that passed within the cone's radius of a surface
+// covers that fraction of the lobe with the surface's radiance at the closest approach. Lobes narrower than the top
+// level's texel trace to t_max (the sky beyond); lobes wider than level 0's are irradiance. Hits and the cone's
+// occluders keep is_direct_light emission: lights within the traced interval reflect through the cone, and
+// direct_spec gives the highlights of those beyond it (lobe_far).
+fn lobe_hit(q: vec3f) -> vec3f {
+  let m = map(q); let mat = material(q, m.y);
+  var L = mat.em;
+  if (dot(mat.alb, mat.alb) > 0.) {
+    let nq = calc_n(q); let qn = q + nq * .01;
+    let Ed = hit_direct(q, nq);   // direct light at the hit from the level-0 probes (lookup.wgsl), as probe-ray hits take it
+    L += mat.alb * (1. - mat.metal * .5) / PI * (irr_at(qn, nq, false) + Ed);
+  }
+  return L;
 }
-const REFL_MAX: f32 = .4;
+fn lobe_start(k: i32) -> f32 { return select(frame.t_max, lvl.c[k].y, k < lvl.num.x); }
+fn lobe_beyond(k: i32, p: vec3f, n: vec3f, R: vec3f) -> vec3f {
+  if (k >= lvl.num.x) { return sky(R); }
+  return rad_level(k, p, n, R).rgb;
+}
+fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
+  let a = rough * rough; let lobe = max(2.5 * a, .01);
+  let lf = log2(.89 / lobe);
+  if (lf <= -1.) { return irr_at(p, n, false) / PI; }
+  let nl = lvl.num.x;
+  let lc = clamp(lf, lod_level(p), f32(nl));
+  let c0 = i32(floor(lc)); let fr = lc - f32(c0); let c1 = min(c0 + 1, nl);
+  var Lb = lobe_beyond(c0, p, n, R);
+  if (fr > .001) { Lb = mix(Lb, lobe_beyond(c1, p, n, R), fr); }
+  var L = Lb;
+  let t_end = select(0., mix(lobe_start(c0), lobe_start(c1), fr), frame.refl > .5);
+  g_lobe_t = t_end;
+  if (t_end > 0.) {
+    let ro = p + n * .01; let tc = 1.25 * a;
+    var t = 0.; var hmin = 1.; var tq = -1.; var dq = 0.; var hit = false;
+    for (var i = 0; i < 160; i++) {
+      let d = map(ro + R * t).x;
+      if (d < max(.002, 5e-4 * t)) { hit = true; break; }
+      let h = d / (tc * t + 1e-6);
+      if (h < hmin) { hmin = h; tq = t; dq = d; }
+      t += max(d, .001);
+      if (t >= t_end) { break; }
+    }
+    if (hit) { L = lobe_hit(ro + R * t); }
+    else if (hmin < 1.) {
+      let q = ro + R * tq; let cov = 1. - smoothstep(0., 1., hmin);
+      L = mix(Lb, lobe_hit(q - calc_n(q) * dq), cov);
+    }
+  }
+  if (lf < 0.) { L = mix(L, irr_at(p, n, false) / PI, -lf); }
+  return L;   // analytic lights beyond t_end are not included (direct_spec adds their highlights)
+}
 
 // ---- near-field indirect diffuse ("cascade -1", vu.near.x) ------------------------------------------------------
 // 1: the pixel is cascade level -1 over [0, d0), d0 = near_dist x start of level k = near_level(p), merged with
@@ -368,15 +507,9 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   let F0 = mix(vec3f(.04), mat.alb, mat.metal);
   let ab = env_brdf(mat.rough, NoV); let spec_w = F0 * ab.x + ab.y;
   let kd = mat.alb * (1. - mat.metal) * (1. - (.04 * ab.x + ab.y));               // energy left for the diffuse lobe
-  let R = reflect(rd, n);
   var Li = vec3f(0.);
-  if (gi) { Li = radiance_at(pn, n, R, mat.rough); }
-  var w = 0.;
-  if (gi && frame.refl > .5 && mat.rough < REFL_MAX) {
-    w = 1. - smoothstep(REFL_MAX * .25, REFL_MAX, mat.rough);
-    Li = mix(Li, refl_hit(pn + n * .01, R), w);
-  }
-  *spec_out = spec_w * Li + direct_spec(pn, n, V, F0, mat.rough) * (1. - w);
+  if (gi) { Li = spec_radiance(pn, n, reflect(rd, n), mat.rough); }
+  *spec_out = spec_w * Li + direct_spec(pn, n, V, F0, mat.rough);
   return mat.em + kd / PI * E + *spec_out;
 }
 fn hue(h: f32) -> vec3f { return clamp(abs(fract(h + vec3f(0., 2. / 3., 1. / 3.)) * 6. - 3.) - 1., vec3f(0.), vec3f(1.)); }

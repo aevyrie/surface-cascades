@@ -434,33 +434,6 @@ fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec4f {
   }
   return select(vec4f(0.), acc / ws, ws > 0.);
 }
-// Prefiltered incoming radiance around dir: picks/blends the cascade whose texel width matches the lobe; nearer
-// intervals come from finer (lower) cascades, composited front-to-back by their hit coverage.
-fn rad_from(ls: i32, p: vec3f, n: vec3f, dir: vec3f, lf: f32) -> vec3f {
-  let nl = lvl.num.x;
-  let lc = clamp(lf, f32(ls), f32(nl - 1));
-  let c0 = i32(floor(lc)); let c1 = min(c0 + 1, nl - 1); let fr = lc - f32(c0);
-  var acc = vec3f(0.); var r0 = vec3f(0.); var r1 = vec3f(0.); var T = 1.;
-  for (var lv = ls; lv <= c1; lv++) {
-    let s = rad_level(lv, p, n, dir);
-    if (lv == c0) { r0 = acc + T * s.rgb; }
-    if (lv == c1) { r1 = acc + T * s.rgb; break; }
-    acc += T * s.a * s.rgb; T *= 1. - s.a;
-  }
-  return mix(r0, r1, fr);
-}
-fn radiance_at(p: vec3f, n: vec3f, dir: vec3f, rough: f32) -> vec3f {
-  let a = rough * rough; let lobe = max(2.5 * a, .01);   // full lobe width (rad)
-  let lf = log2(.89 / lobe);                              // .89 rad ~ texel width at r=4 (cascade 0)
-  // lobes wider than cascade 0's texel (lf <= -1) are irradiance only: skip the radiance walk (its weight is 0)
-  if (lf <= -1.) { return irr_at(p, n, false) / PI; }
-  let lo = lod_level(p); let la = i32(lo); let fb = lo - f32(la);
-  var Lr = rad_from(la, p, n, dir, lf);
-  if (fb > .001) { Lr = mix(Lr, rad_from(min(la + 1, lvl.num.x - 1), p, n, dir, lf), fb); }
-  if (lf < 0.) { Lr = mix(Lr, irr_at(p, n, false) / PI, clamp(-lf, 0., 1.)); }
-  return Lr;   // sun/sphere lights are not included (the viewer adds their specular analytically)
-}
-
 // ---- near trace support ---------------------------------------------------------------------------------------
 // Level whose merged radiance [start_lv, inf) completes the viewer's per-pixel trace over [0, start_lv).
 // Level lmin (normally 1); with LOD at least the finest level kept at p.
