@@ -415,6 +415,8 @@ pub struct Controls {
     pub bounce: bool,
     pub temporal: f32,
     pub direct: bool,
+    /// indirect light in the final shading (key V, `gi`): off leaves direct light only, the probes keep updating
+    pub gi: bool,
     pub expo: f32,
     /// bloom on, and its strength (mix toward the blurred image)
     pub bloom: bool,
@@ -493,7 +495,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "rooms": crate::scenes::camera_presets(&cfg.scene_key).iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "refl": c.refl, "expo": c.expo, "bloom": c.bloom, "bloomK": c.bloom_k, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
+            "direct": c.direct, "gi": c.gi, "refl": c.refl, "expo": c.expo, "bloom": c.bloom, "bloomK": c.bloom_k, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
             "giSpeed": crate::scenes::gi_common::anim().speed, "giColor": crate::scenes::gi_common::color_name(),
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodRR": c.lod_rr, "lodVis": c.lod_vis,
             "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
@@ -519,6 +521,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "bounce" => c.bounce = b(),
         "light" => c.light_on = b(),
         "direct" => c.direct = b(),
+        "gi" => c.gi = b(),
         "refl" => c.refl = b(),
         "expo" => match f() { Some(x) => c.expo = x.max(0.01), None => return false },
         "bloom" => c.bloom = b(),
@@ -811,6 +814,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         bounce: o.bounce.unwrap_or(true),
         temporal: o.temporal.unwrap_or(0.0),
         direct: true,
+        gi: true,
         expo: 1.2,
         bloom: o.bloom.unwrap_or(true),
         bloom_k: o.bloom_k.unwrap_or(0.1),
@@ -895,6 +899,9 @@ fn keys(
     }
     if kb.just_pressed(KeyCode::KeyA) && !c.fly {
         c.taa = !c.taa; // in fly mode A moves left (WASD)
+    }
+    if kb.just_pressed(KeyCode::KeyV) {
+        c.gi = !c.gi;
     }
     if kb.just_pressed(KeyCode::KeyC) {
         let fly = !c.fly;
@@ -1100,6 +1107,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.temporal = if c.history { c.temporal } else { 0.0 };
     f.history = c.history;
     f.direct = c.direct;
+    f.gi = c.gi;
     f.expo = c.expo;
     f.bloom = c.bloom;
     f.bloom_k = c.bloom_k;
@@ -1166,13 +1174,14 @@ fn hud(
         s += &format!("SHADER ERROR (last good pipeline kept; details in the terminal)\n{e}\n\n");
     }
     s += &format!(
-        "[T] temporal {} (blend {:.2}, near {} fr)  [B] bounce {}\n[L] light {}  [D] direct {}  [F] freeze {}  [R] refl {}\n[N] near {}  [M] {} rays  [K] primary {}\n[O] LOD {} {:.1} px  [J] rate {}^i  [U] mover probes {}\n[G] view {}  [C] cam {}  [Z] time {}\n[X] {} [Y] diff {} [,/.] {:.2}\n[P/1-{}] probes {}  [ / ] expo {:.2}  [H] hud\n",
+        "[T] temporal {} (blend {:.2}, near {} fr)  [B] bounce {}\n[L] light {}  [D] direct {}  [V] GI {}  [F] freeze {}  [R] refl {}\n[N] near {}  [M] {} rays  [K] primary {}\n[O] LOD {} {:.1} px  [J] rate {}^i  [U] mover probes {}\n[G] view {}  [C] cam {}  [Z] time {}\n[X] {} [Y] diff {} [,/.] {:.2}\n[P/1-{}] probes {}  [ / ] expo {:.2}  [H] hud\n",
         on(c.history),
         c.temporal,
         c.near_hist,
         on(c.bounce),
         on(c.light_on),
         on(c.direct),
+        on(c.gi),
         on(c.freeze),
         on(c.refl),
         ["probes only", "pixel trace", "SDF AO"][c.near as usize],

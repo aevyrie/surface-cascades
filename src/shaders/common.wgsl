@@ -14,7 +14,7 @@ struct Frame {
   grid_min: vec4f,                      // cascade-0 grid origin, w = s0
   grid: vec4i,                          // cascade-0 grid dims
   res: vec2f, tan_h: f32, expo: f32,
-  num_lights: u32, light_on: u32, bounce: u32, _p0: u32,
+  num_lights: u32, light_on: u32, bounce: u32, gi: u32,   // gi = 0: final shading without indirect light
   direct: u32, time: f32, overlay_size: f32, debug: u32,
   overlay_col: vec4f,
   temporal: f32,                        // blend toward previous frame (0 = off)

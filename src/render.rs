@@ -187,7 +187,7 @@ fn prepare_gi(
         num_lights: l.spheres.len().min(8) as u32,
         light_on: f.light_on as u32,
         bounce: f.bounce as u32,
-        _p0: 0,
+        gi: f.gi as u32,
         direct: f.direct as u32,
         time: f.time_ms as f32,
         overlay_size: f.overlay_size,

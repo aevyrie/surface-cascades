@@ -98,7 +98,7 @@ shader hot reload.
 Drag to orbit/look, scroll to zoom (orbit) or change speed (fly). C: orbit / fly camera (fly: WASD, Q/E or space
 down/up, shift 4×; in fly mode D moves instead of toggling direct light). X: view (rc / path-traced reference /
 split, drag the divider / diff). Y: diff relative / absolute. , and .: diff scale. Z: freeze animation time (lets
-the reference converge with moving objects). V: merge mode. T: temporal reuse on/off. B: bounce. L: moving lights.
+the reference converge with moving objects). V: GI on/off (off: direct light only). T: temporal reuse on/off. B: bounce. L: moving lights.
 D: direct lights. A: temporal antialiasing (orbit mode; in fly mode A moves). F: freeze GI. R: reflection rays. N: near field. M: near-trace rays (1–16). K: primary rays
 exact / sdf. G: debug view (shaded, irradiance, lighting, direct, specular, probe normals, probe count, normals,
 near-field occlusion). P or 1–5: probe overlay (mover probes in magenta). [ ]: exposure. O: LOD. J: LOD rate.
@@ -206,7 +206,13 @@ branch on pushes to main that touch `src/`, `web/` or the Cargo files (a newer p
 Netlify publishes that branch as is.
 
 - **Panel and URL.** Every control is a URL parameter (`?scene=gi-showcase&room=leak&view=split&nearHist=8`);
-  changes are written back to the URL. CLI flags work as parameters with the `--` dropped.
+  changes are written back to the URL. CLI flags work as parameters with the `--` dropped. The panel starts simple
+  (scene, GI on/off, quality Low/High: presets of `lodPx` and `nearRays`, table `QUALITY` in `web/app.js`);
+  "Advanced" (`ui=advanced`) shows every control and the timing HUD. H or the corner button hides the UI
+  (`ui=hidden`; combine as `ui=advanced,hidden`). On the page, H doesn't reach the viewer: the in-canvas HUD is a
+  checkbox in the advanced panel.
+- **GI off** (`gi=0`, key V): final shading without indirect light (probes, near field, reflections), only direct
+  light and emission; the probes keep updating, so turning it back on is immediate.
 - **Scripting.** `window.rc.set(key, value)`, `rc.state()` (JSON), `rc.catalog()`.
 - **Headless screenshots.** `node web/shot.mjs '<query>' out.png [seconds]` drives headless Chrome over DevTools.
 - **Limits.** 10 storage buffers per shader stage (group 0 is packed to fit, natively too); no threads (bakes and
