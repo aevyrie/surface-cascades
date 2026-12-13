@@ -129,9 +129,13 @@ Sphere lights, rectangle lights and the sun are shaded analytically with SDF sof
 march places the nearest occluder's edge across the light's disc, signed in units of the cone's radius, and the
 visible fraction is the share of the disc that edge leaves, so the penumbra is centred on the geometric shadow edge.
 Where the ray toward the centre is clear, the edge is at the ray's closest approach to a surface (the outer half of
-the penumbra). Where it passes through solid, the march walks through each solid run, and the edge is at the lateral
-distance from the run's deepest point to the occluder's boundary, in the plane across the ray (the inner half): four
-directions 90° apart are each sampled at the cone's rim and halfway, and the two nearest exits fit a straight edge.
+the penumbra). Where it passes through solid, the march walks through each solid run, and the visible fraction is the
+share of the disc outside the run's silhouette seen along the ray (the inner half). Lateral exits from the ray are
+found in four directions 90° apart, each sampled at the cone's rim and halfway, in two cross-sections of the run (a
+quarter of the way in from where the ray enters and leaves it, the crossings interpolated between samples, so the
+estimate does not depend on where the steps fall); each direction keeps the farther exit, since a run through a
+tilted slab casts a silhouette wider than any one cross-section. The two nearest exits fit a straight edge, and the
+opposite direction fits the far edge of a bar narrower than the disc; the open shares on either side add.
 Inside solid the march steps at most 3 cm, half the thinnest wall scenes are built with (`scene_lib.min_thickness`,
 at least 6.25 cm), so a run through such a wall keeps a sample inside it; thinner geometry can read as no occluder in
 the inner half. A point deeper inside solid than the cone's radius blocks the whole disc.
@@ -155,9 +159,9 @@ normal (every light, soft shadows and movers included), refreshed every 4 frames
 a light moves. A hit interpolates it with the same weights as its irradiance (trilinear × normal similarity, minus
 probes behind its surface); where those probes carry too little current weight, the hit evaluates the lights itself.
 
-- **E8, shadow approximation.** Penumbrae are estimated from one straight edge: the SDF's minimum distance along
-  the ray outside occluders, and one cross-section of each occluder the ray passes through, so where the silhouette
-  isn't in that cross-section, or several occluders share the disc, their width is approximate. Measured against
+- **E8, shadow approximation.** Penumbrae are estimated from straight edges: the SDF's minimum distance along
+  the ray outside occluders, and two cross-sections of each occluder the ray passes through, so at corners (two
+  edges meeting in the disc), or where several occluders share the disc, their width is approximate. Measured against
   Cycles direct-only references (qgate's `-glb-direct` views). The reference tracer's sun is a delta light, so
   against it the sun's penumbra (angular radius 0.02) reads as error in the sun-lit `*-direct` views. At probe-ray
   hits, direct light is interpolated from cascade-0 probes, so shadow edges and light falloff within a cell are
