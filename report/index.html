@@ -188,13 +188,10 @@ dialog::backdrop{background:rgba(0,0,0,.8)}
 <section class="band" id="limits"><div class="wrap">
   <h2>Known limitations</h2>
   <ul>
-    <li><b>Rooms lit by small, intense lights read bright.</b> Probe rays that hit a surface interpolate the direct light the nearby probes received. Near a small bright light the probes stand closer to the light than the surface does, so the interpolated value is too high, more so at coarser probe spacing. The cove shows it most.</li>
-    <li><b>Closed rooms converge slowly,</b> because coarse levels refresh least often.</li>
-    <li><b>Soft shadows are expensive.</b> The per-pixel march through occluders is a large share of the frame in scenes with many lights.</li>
-    <li><b>Faint shadow contours.</b> Under large rectangle lights, soft shadows show arcs and fine stripes well below one 8-bit step.</li>
-    <li><b>Mid-roughness reflections look blotchy</b> on the gallery spheres.</li>
-    <li><b>Probe placement around resting objects.</b> Each grid cell holds one probe, so where an object rests on the floor the cell's probe can sit on the object, leaving the floor with too few facing probes; contact regions can show hard-edged squares or a glow under the object.</li>
-    <li><b>Probe-grid stripes near small, bright secondary sources</b>, such as a brightly lit ceiling patch: 16 directions at level 0 alias against it, and neighbouring probes disagree.</li>
+    <li><b>The showcase's reflector and leak rooms read bright</b> against Cycles. Direct light there matches; the excess is bounce light from the two coarsest cascade levels, whose long intervals reach past the rooms' thin roof and dividing wall.</li>
+    <li><b>Contact under resting objects.</b> Each grid cell holds one probe, so where an object rests on the floor the floor beneath it can be left with too few facing probes: hard-edged dark squares and a faint glow appear under the egg and the plinth in the cove, where Cycles shows a soft contact shadow.</li>
+    <li><b>Per-pixel shading dominates the frame.</b> The shading pass, which includes the soft-shadow march toward every light and the reflection rays, is the largest cost in every view; see the per-pass split above.</li>
+    <li><b>Reference grain in dark rooms.</b> Cycles references are rendered to a fixed noise level per pixel, so the error maps of dimly lit rooms carry visible grain that is not the renderer's.</li>
   </ul>
 </div></section>
 
