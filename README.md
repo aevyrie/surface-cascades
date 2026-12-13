@@ -178,7 +178,7 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   are a uniform sky, `{"bench": [[eye, target], ...]}` (six numbers each) the benchmark's camera keyframes,
   `{"exposure": k}` the default exposure and `{"probe_spacing": m}` the level-0 probe spacing. Empties tagged
   `{"probe_volume": true}` (`scene_lib.probe_volume`) bound where probes go: only surfaces inside their union get
-  probes, so the outside of a closed shell gets none. Occluders must be at least two SDF voxels and one level-0 probe spacing thick
+  probes, so the outside of a closed shell gets none, and empty space that reaches no volume is baked solid. Occluders must be at least two SDF voxels and one level-0 probe spacing thick
   (`scene_lib.min_thickness`). `assets/scenes/gi-showcase.glb` (`tools/scenes/gi_showcase.py`) is the GI showcase
   block with cameras `cove`, `reflector` and `leak` (qgate views `cove-glb`, `reflector-glb`, `leak-glb`).
   `assets/scenes/city.glb` (`tools/scenes/city.py`) is the large-scale test: a 400 m district at 1:1 scale under a low

@@ -522,6 +522,7 @@ fn bake_chunk(
         sign_hint: hint.as_ref().map(|f| f as &(dyn Fn(usize, usize, usize) -> i8 + Sync)),
         surf_min,
         quiet: true,
+        ..Default::default()
     };
     let vol = bake_grid(pos, idx, tm, gmin, h, dims, &opts);
     b.bakes += 1;

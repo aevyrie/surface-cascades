@@ -5,7 +5,8 @@
 //!   4. Exact distance to the propagated triangle, signed by the side of its plane ("local side").
 //!   5. Robust sign: voxels with |d| < 0.55h are surface voxels and keep the local side; all others are split into
 //!      6-connected components by flood fill, and each component gets one sign by majority vote of local sides
-//!      (components containing an `outside` point are forced positive).
+//!      (components containing an `outside` point are forced positive; with `seen` boxes, empty components that
+//!      reach none of them are solid: no probe or camera looks into them, and rays that start there stop at once).
 //! Grid: `make_grid`; voxel centres at min + (i + .5)·h.
 
 use crate::mesh::TriMesh;
@@ -118,9 +119,9 @@ pub fn make_grid(lo: Vec3, size: Vec3, res: u32, voxel: Option<f32>) -> (Vec3, f
     (min, h, dims)
 }
 
-pub fn bake(mesh: &TriMesh, lo: Vec3, hi: Vec3, res: u32, outside: &[Vec3]) -> Volume {
+pub fn bake(mesh: &TriMesh, lo: Vec3, hi: Vec3, res: u32, outside: &[Vec3], seen: &[(Vec3, Vec3)]) -> Volume {
     let (min, h, dims) = make_grid(lo, hi - lo, res, None);
-    let opts = BakeOpts { outside, ..Default::default() };
+    let opts = BakeOpts { outside, seen, ..Default::default() };
     bake_grid(&mesh.positions, &mesh.indices, &mesh.tri_mat, min, h, dims, &opts)
 }
 
@@ -129,6 +130,8 @@ pub fn bake(mesh: &TriMesh, lo: Vec3, hi: Vec3, res: u32, outside: &[Vec3]) -> V
 pub struct BakeOpts<'a> {
     /// points known to be in empty space (their components are forced positive)
     pub outside: &'a [Vec3],
+    /// boxes (min, max) where the space is seen (the scene's probe volumes); empty = all of it
+    pub seen: &'a [(Vec3, Vec3)],
     /// optional (x, y, z voxel) -> +1 / -1 / 0: a globally consistent sign (e.g. a coarse bake of the whole mesh)
     /// that overrides a component's local majority when it is confident (per-mesh field chunks)
     pub sign_hint: Option<&'a (dyn Fn(usize, usize, usize) -> i8 + Sync)>,
@@ -316,6 +319,7 @@ pub fn bake_grid(
     let mut label = vec![-1i32; n];
     let mut votes: Vec<(u64, u64, bool)> = vec![];
     let mut hints: Vec<(u64, u64)> = vec![];
+    let mut seen_c: Vec<bool> = vec![];
     let mut queue: Vec<usize> = Vec::new();
     for s0 in 0..n {
         if label[s0] >= 0 || dist[s0].abs() < surf {
@@ -323,6 +327,7 @@ pub fn bake_grid(
         }
         let c = votes.len() as i32;
         let (mut pos, mut neg, mut hp, mut hn) = (0u64, 0u64, 0u64, 0u64);
+        let mut seen = opts.seen.is_empty();
         label[s0] = c;
         queue.clear();
         queue.push(s0);
@@ -332,6 +337,10 @@ pub fn bake_grid(
             qh += 1;
             if dist[i] >= 0.0 { pos += 1 } else { neg += 1 }
             let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
+            if !seen && dist[i] >= 0.0 {
+                let p = vox(x, y, z);
+                seen = opts.seen.iter().any(|(a, b)| p.cmpge(*a).all() && p.cmple(*b).all());
+            }
             if let (Some(hint), 0) = (opts.sign_hint, i & 3) {
                 // every 4th voxel
                 match hint(x, y, z) {
@@ -355,6 +364,7 @@ pub fn bake_grid(
         }
         votes.push((pos, neg, false));
         hints.push((hp, hn));
+        seen_c.push(seen);
     }
     for q in outside {
         let v = ((*q - min) / h).floor();
@@ -454,6 +464,8 @@ pub fn bake_grid(
         let hv = hp + hn;
         let s = if v.2 {
             1.0
+        } else if !seen_c[l as usize] {
+            -1.0
         } else if hv as f64 >= 8f64.max(0.05 * (v.0 + v.1) as f64) {
             if hp >= hn { 1.0 } else { -1.0 }
         } else if v.0 >= v.1 {
@@ -486,7 +498,8 @@ pub fn bake_grid(
     );
     }
     let vol = Volume { min, h, dims, dist, mat };
-    if let Ok(ys) = std::env::var("SDF_SLICES") {
+    // debug slices of the logged (scene) bake, not of the quiet per-mesh field bakes
+    if let (false, Ok(ys)) = (opts.quiet, std::env::var("SDF_SLICES")) {
         for y in ys.split(',').filter_map(|v| v.trim().parse::<f32>().ok()) {
             vol.dump_slice_y(y);
         }

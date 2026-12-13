@@ -22,8 +22,9 @@ Conventions:
   min_thickness(spacing) gives the limit, 1.28 spacings. Thinner walls, shelves or panels leak light.
 - Probe volumes: probe_volume() boxes (empties tagged {"probe_volume": true}, drawn by nothing) bound where probes
   go: surface-rc places probes only on surfaces inside their union, so the outside of a closed shell, which no
-  camera sees, gets none. The geometry outside still occludes and reflects. Without a volume every surface gets
-  probes.
+  camera sees, gets none. Empty space that reaches no volume (outside a closed shell) is baked solid, so rays
+  that start there stop at once; space connected to a volume (through a window or an open side) stays empty. The
+  geometry outside still occludes and reflects. Without a volume every surface gets probes.
 - Other scene extras: "exposure" (the default tonemap exposure, 1.2 without it) and "bench" ([eye, target]
   keyframes, six numbers each, for the benchmark's camera path).
 - Time: the scene runs at FPS frames per second; frame f is time f / FPS s (surface-rc's time_ms = 1000 f / FPS).

@@ -161,7 +161,9 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
     // voxel: what the probes resolve, VOXELS_PER_PROBE per level-0 spacing (make_grid caps the voxel count)
     let h = o.sdf_voxel.unwrap_or(scene.probes.s0 / VOXELS_PER_PROBE);
     let res = ((bhi - blo).max_element() / h).ceil() as u32;
-    let vol: Arc<Volume> = Arc::new(bake(&mesh, blo, bhi, res, &outside));
+    // space that reaches no probe volume is solid (the outside of a closed shell)
+    let seen: Vec<(Vec3, Vec3)> = scene.probes.volumes.iter().map(|v| (v.min, v.min + v.size)).collect();
+    let vol: Arc<Volume> = Arc::new(bake(&mesh, blo, bhi, res, &outside, &seen));
     let h = vol.h;
     let mut p = baked_provider(vol, mesh_mats);
     p.raster = raster;
