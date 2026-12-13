@@ -241,10 +241,12 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
     }
   }
   *occ = nh / f32(nr);
-  // the merged radiance the hits occlude (near_open counted it)
+  // the merged radiance the hits occlude (near_open counted it). The hits sample a part of the hemisphere near_open
+  // integrates, so their estimate cannot exceed it; where the two disagree (probes whose normals differ from the
+  // pixel's, as in a corner, carry near_open's L1-SH ratio but give the hits their own texels) it is capped there.
   var Lf = vec3f(0.);
-  if (hit != 0u && (VSKIP & 2048u) == 0u) { Lf = rad_level_sum_uv(lv, pn, n, &huv, hit, nr); }
-  return PI * (Lh - Lf) / f32(nr);
+  if (hit != 0u && (VSKIP & 2048u) == 0u) { Lf = min(PI * rad_level_sum_uv(lv, pn, n, &huv, hit, nr) / f32(nr), near_open(lv, pn, n)); }
+  return PI * Lh / f32(nr) - Lf;
 }
 fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {
   let d0 = vu.near_dist.x * near_level_start(near_level(pn, i32(vu.near.z))); var occ = 0.;
