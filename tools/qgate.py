@@ -51,7 +51,9 @@ VIEWS = {
 # Their reference is the Cycles render of the glb (tools/cycles_ref.py), cached by the hash of the glb, the render
 # script and its settings, and loaded with REF_FILE. Movers stay at their rest pose in surface-rc for now: time 0.
 GLB = {"cornell-glb": ("cornell", "front"), "test-room-glb": ("test-room", "main"),
-       "cove-glb": ("gi-showcase", "cove"), "reflector-glb": ("gi-showcase", "reflector"), "leak-glb": ("gi-showcase", "leak")}
+       "cove-glb": ("gi-showcase", "cove"), "reflector-glb": ("gi-showcase", "reflector"), "leak-glb": ("gi-showcase", "leak"),
+       "city-street": ("city", "street"), "city-alley": ("city", "alley"), "city-courtyard": ("city", "courtyard"),
+       "city-rooftop": ("city", "rooftop")}
 GLB_TIME_MS = 1000
 for _v, (_s, _c) in GLB.items():
     VIEWS[_v] = ["--scene", f"assets/scenes/{_s}.glb", "--room", _c, "--freeze-time", str(GLB_TIME_MS)]

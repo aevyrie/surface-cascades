@@ -112,18 +112,23 @@ def sphere(name, center, r, mat, subdiv=5, extras=None):
     return ob
 
 
-def camera(name, eye, target, vfov_deg=70.0):
-    """Perspective camera at eye looking at target (y-up), vertical field of view, 1280x800."""
-    cam = bpy.data.cameras.new(name)
-    cam.sensor_fit = "VERTICAL"
-    cam.angle_y = math.radians(vfov_deg)
-    cam.clip_start, cam.clip_end = 0.01, 200.0
-    ob = bpy.data.objects.new(name, cam)
-    bpy.context.collection.objects.link(ob)
+def look_at(eye, target):
+    """Blender world matrix of a camera at eye looking at target (y-up points), level (no roll)."""
     fw = (B(target) - B(eye)).normalized()
     rt = fw.cross(Vector((0, 0, 1))).normalized()
     up = rt.cross(fw)
-    ob.matrix_world = Matrix.Translation(B(eye)) @ Matrix((rt, up, -fw)).transposed().to_4x4()
+    return Matrix.Translation(B(eye)) @ Matrix((rt, up, -fw)).transposed().to_4x4()
+
+
+def camera(name, eye, target, vfov_deg=70.0, far=200.0):
+    """Perspective camera at eye looking at target (y-up), vertical field of view, 1280x800, far clip (m)."""
+    cam = bpy.data.cameras.new(name)
+    cam.sensor_fit = "VERTICAL"
+    cam.angle_y = math.radians(vfov_deg)
+    cam.clip_start, cam.clip_end = 0.01, far
+    ob = bpy.data.objects.new(name, cam)
+    bpy.context.collection.objects.link(ob)
+    ob.matrix_world = look_at(eye, target)
     return ob
 
 
@@ -225,6 +230,18 @@ def cylinder(name, a, b, r, mat, segments=32):
         vt.co += B(((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2))
     bm.normal_update()
     return _object(name, bm, [mat])
+
+
+def instance(src, pos, yaw=0.0, scale=1.0, name=None):
+    """Another object using src's mesh (glTF: another node referencing the same mesh), at y-up pos, turned by yaw about
+    the y axis (local +z then faces (sin yaw, 0, cos yaw)), uniformly scaled."""
+    ob = src.copy()
+    ob.name = name or src.name
+    bpy.context.collection.objects.link(ob)
+    ob.location = B(pos)
+    ob.rotation_euler = (0, 0, yaw)
+    ob.scale = (scale, scale, scale)
+    return ob
 
 
 def export(path):
