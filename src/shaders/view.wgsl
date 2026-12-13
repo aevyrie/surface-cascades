@@ -302,6 +302,7 @@ fn near_from_quads(p: vec3f, pn: vec3f, n: vec3f) -> vec4f {
   if (ws <= 0.) { return vec4f(-1.); }
   return vec4f(acc / ws, 1.);
 }
+const NEAR_CLEAR: f32 = .004;
 fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ: ptr<function, f32>) -> vec3f {
   let lv = near_level(pn, i32(vu.near.z)); let d0 = vu.near_dist.x * near_level_start(lv);
   let t = normalize(select(cross(n, vec3f(1., 0., 0.)), cross(n, vec3f(0., 1., 0.)), abs(n.y) < .999)); let b = cross(n, t);
@@ -315,7 +316,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
   // pixel pn can lie within it of the other face (the bias exceeds its height above it, or the trilinear field reads
   // short of the true distance there), and every ray would hit at t = 0 and return the radiance of the pixel's own spot.
   var ro = pn; let dro = map_d(pn);
-  if (dro < RAY_CLEAR) { ro += calc_n(pn) * (RAY_CLEAR - dro); }
+  if (dro < NEAR_CLEAR) { ro += calc_n(pn) * (NEAR_CLEAR - dro); }
   for (var i = 0; i < 16; i++) {
     if (i >= nr) { break; }
     let u = (f32(i) + rot1) / f32(nr); let ph = 6.2831853 * fract(f32(i) * .618034 + rot2); let r = sqrt(u);

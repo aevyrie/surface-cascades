@@ -1,12 +1,7 @@
 // Ray-hit helpers shared by the cascade and LOD near-field passes.
 // Interval trace. A start point behind a wall (inside solid, or outside the scene bounds where the boundary is
-// solid) counts as a hit at the start, so closed scenes don't leak sky through skipped walls. A ray from its origin
-// (tmin 0, a probe's first interval) starts where the traced field clears the hit tolerance (RAY_CLEAR): probes are
-// placed against the scene function, and at a concave edge the traced field can read inside the tolerance at the
-// probe, where every ray would hit at t = 0 and return the radiance of the probe's own spot.
-fn trace_i(ro0: vec3f, rd: vec3f, tmin: f32, tmax: f32, q: ptr<function, vec3f>) -> f32 {
-  var ro = ro0;
-  if (tmin <= 0.) { let d0 = map(ro).x; if (d0 < RAY_CLEAR) { ro += calc_n(ro) * (RAY_CLEAR - d0); } }
+// solid) counts as a hit at the start, so closed scenes don't leak sky through skipped walls.
+fn trace_i(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32, q: ptr<function, vec3f>) -> f32 {
   let A = ro + rd * tmin;
   let c = clamp(A, lvl.bmin.xyz + 1e-3, lvl.bmax.xyz - 1e-3);
   if (map(c).x < 0. && (any(c != A) || tmin > 0.)) {

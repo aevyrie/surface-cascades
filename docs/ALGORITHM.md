@@ -30,10 +30,6 @@ meshes, through a sub-pixel offset that changes every frame (Antialiasing).
 Level i has probes snapped to surfaces on a grid of spacing sᵢ = s₀·2ⁱ (`snapper.rs`), offset along the normal.
 Each probe stores rᵢ² = (4·2ⁱ)² octahedral directions. For each direction it traces the interval
 [tᵢ, tᵢ₊₁), with tᵢ = l₀(2ⁱ − 1) and l₀ = 1.92·s₀. The top level ends at the scene diagonal; beyond it is the sky.
-Probes are placed against the scene function but trace the GPU field, which at a concave edge (where a probe's
-normal is the bisector) can read inside the hit tolerance at the probe. Rays that start at the probe (level 0, and
-the coarse probes' near-field rays) start where the traced field is at least twice the hit tolerance, or every ray would hit at t = 0 and return the probe's own spot, darkening it
-through the bounce feedback.
 The merge combines a probe's own interval with radiance from the 8 trilinear parent probes of level i+1
 (`linker.rs`) wherever its ray escapes. Irradiance (cosine-weighted about the probe normal, plus L1 SH) is
 integrated per probe, each octahedral texel weighted by its solid angle. Lookups at a point weight nearby probes by
