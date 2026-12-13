@@ -31,6 +31,15 @@ bpy.ops.wm.read_factory_settings(use_empty=True)
 sc = bpy.context.scene
 sc.render.fps = 100
 bpy.ops.import_scene.gltf(filepath=GLB, import_shading="NORMALS", export_import_convert_lighting_mode="RAW")
+# every glTF animation plays at once (as surface-rc / Bevy play them); the importer makes one action per animation but
+# assigns only the first, so each action goes to the objects its slots name
+for act in bpy.data.actions:
+    for slot in act.slots:
+        ob = bpy.data.objects.get(slot.identifier[2:]) if slot.identifier.startswith("OB") else None
+        if ob is not None and (ob.animation_data is None or ob.animation_data.action is None):
+            ad = ob.animation_data_create()
+            ad.action = act
+            ad.action_slot = slot
 f = TIME_MS / 1000.0 * sc.render.fps / sc.render.fps_base
 sc.frame_set(int(f), subframe=f - int(f))
 
