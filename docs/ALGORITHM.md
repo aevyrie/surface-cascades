@@ -164,13 +164,15 @@ between the two levels around it. Over [0, t_c) a cone of half-angle 1.25 α is 
 radius of a surface covers the lobe by the fraction 1 − smoothstep(0, 1, d / r) at its closest approach and takes the
 radiance of the surface there for that fraction. Since t_c · 0.89 / 2ᶜ ≈ 1.7 s₀ at every level, the traced cone ends
 where its footprint reaches the probes' resolution: a mirror traces to t_max (the sky beyond), and rougher lobes trace
-shorter rays. Lobes wider than level 0's texel fade to the irradiance E / π. The traced hits drop the emission of
-`is_direct_light` surfaces, as cascade hits do; the analytic GGX highlight (`direct_spec`) carries those lights.
+shorter rays. Lobes wider than level 0's texel fade to the irradiance E / π. The analytic lights split the same way:
+a light nearer than t_c reflects through the cone (its surface's emission), one beyond it through the analytic GGX
+highlight (`direct_spec`), as the cascades beyond t_c drop `is_direct_light` emission; a band of ±20% of t_c blends
+the two.
 
 - **E11, specular prefiltering.** The traced part blurs only occluder silhouettes (cone coverage, outward from the
   silhouette); detail on a hit surface, such as a shadow edge, stays sharp over a footprint up to about 1.7 s₀.
   Beyond t_c the blur is level c's bilinear texel, a tent rather than the GGX shape, with the parallax of E4.
-  Analytic lights reflect as the GGX highlight of a disc of the same area.
+  Analytic lights beyond t_c reflect as the GGX highlight of a disc of the same area at the light's centre.
 
 ## Feedback
 

@@ -31,8 +31,12 @@ fn env_brdf(rough: f32, NoV: f32) -> vec2f {
   return vec2f(-1.04, 1.04) * a004 + r.zw;
 }
 // GGX highlight from the sun, sphere lights and rectangle lights (hard shadow rays), evaluated toward the light's
-// centre. Light size widens the lobe (roughness a + r / 2d); the widened GGX stays normalized, so the highlight keeps
-// the light's full energy, spread over its reflection. A rectangle counts as a disc of its area at its centre.
+// centre, for lights beyond the specular lobe's traced interval g_lobe_t (spec_radiance's cone sees nearer ones).
+// Light size widens the lobe (roughness a + r / 2d); the widened GGX stays normalized, so the highlight keeps the
+// light's full energy, spread over its reflection. A rectangle counts as a disc of its area at its centre.
+var<private> g_lobe_t: f32 = 0.;
+// share of a light at distance d outside the traced interval (a band of ±20% about its end)
+fn lobe_far(d: f32) -> f32 { return clamp((d / max(g_lobe_t, 1e-4) - .8) / .4, 0., 1.); }
 fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
   if (frame.direct == 0u) { return vec3f(0.); }
   let a = max(rough * rough, .003); let NoV = max(dot(n, V), 1e-3); let k = a * .5;
@@ -40,6 +44,7 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
   for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) {
     let L4 = frame.light_pos_r[i]; let dl = L4.xyz - p; let d = length(dl); let l = dl / d;
     let NoL = dot(n, l); if (NoL <= 0.) { continue; }
+    let wt = lobe_far(d); if (wt <= 0.) { continue; }
     let aa = min(1., a + L4.w / (2. * d));
     let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
     let dd = NoH * NoH * (aa * aa - 1.) + 1.; let D = aa * aa / (PI * dd * dd);
@@ -48,13 +53,14 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
     let E = frame.light_col[i].xyz * PI * L4.w * L4.w / (d * d) * NoL;
     var sh = 1.;
     if (g_vis_ok) { sh = g_vis[i]; } else if (trace(p + n * .01, l, 0., d - L4.w - .02) >= 0.) { continue; }
-    acc += D * vis * F * E * sh;
+    acc += D * vis * F * E * (sh * wt);
   }
   for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
     let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz; let ar = cross(e1, e2);
     let dl = frame.rects[4u * i].xyz + .5 * (e1 + e2) - p; let d = length(dl); let l = dl / d;
     let NoL = dot(n, l); let cl = -dot(l, ar);   // projected area toward p (one-sided)
     if (NoL <= 0. || cl <= 0.) { continue; }
+    let wt = lobe_far(d); if (wt <= 0.) { continue; }
     let re = sqrt(length(ar) / PI);
     let aa = min(1., a + re / (2. * d));
     let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
@@ -63,7 +69,7 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
     let F = F0 + (1. - F0) * pow(1. - VoH, 5.);
     let E = frame.rects[4u * i + 3u].xyz * cl / (d * d) * NoL;
     if (trace(p + n * .01, l, 0., d - .02) >= 0.) { continue; }
-    acc += D * vis * F * E;
+    acc += D * vis * F * E * wt;
   }
   if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) {
     let l = normalize(frame.sun_dir.xyz); let NoL = dot(n, l);
@@ -85,10 +91,11 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
 // 1.25 a is sphere-traced along R: a hit is shaded, and a miss that passed within the cone's radius of a surface
 // covers that fraction of the lobe with the surface's radiance at the closest approach. Lobes narrower than the top
 // level's texel trace to t_max (the sky beyond); lobes wider than level 0's are irradiance. Hits and the cone's
-// occluders drop is_direct_light emission (direct_spec gives those lights' highlights), as cascade hits do.
+// occluders keep is_direct_light emission: lights within the traced interval reflect through the cone, and
+// direct_spec gives the highlights of those beyond it (lobe_far).
 fn lobe_hit(q: vec3f) -> vec3f {
   let m = map(q); let mat = material(q, m.y);
-  var L = select(mat.em, vec3f(0.), is_direct_light(m.y));
+  var L = mat.em;
   if (dot(mat.alb, mat.alb) > 0.) {
     let nq = calc_n(q); let qn = q + nq * .01;
     g_hit_frac = true; let Ed = direct_light(qn, nq); g_hit_frac = false;
@@ -112,6 +119,7 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
   if (fr > .001) { Lb = mix(Lb, lobe_beyond(c1, p, n, R), fr); }
   var L = Lb;
   let t_end = select(0., mix(lobe_start(c0), lobe_start(c1), fr), frame.refl > .5);
+  g_lobe_t = t_end;
   if (t_end > 0.) {
     let ro = p + n * .01; let tc = 1.25 * a;
     var t = 0.; var hmin = 1.; var tq = -1.; var dq = 0.; var hit = false;
@@ -130,7 +138,7 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
     }
   }
   if (lf < 0.) { L = mix(L, irr_at(p, n, false) / PI, -lf); }
-  return L;   // analytic lights are not included (direct_spec adds their highlights)
+  return L;   // analytic lights beyond t_end are not included (direct_spec adds their highlights)
 }
 
 // ---- near-field indirect diffuse ("cascade -1", vu.near.x) ------------------------------------------------------
