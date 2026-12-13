@@ -16,7 +16,8 @@
 //   bounds the cone's tan_a over the ball and s + 2 rho + .05 the march's t at the crossing.
 // A probe is tested once, then again after a light moves if a visible pixel read it within VIS_HOLD frames (lod.rs
 // HOLD); without LOD stamps every probe is. A light only moves in a test's favour by being retested, never by a
-// stale bit: lookup.wgsl drops bits tested before the light last moved.
+// stale bit: lookup.wgsl drops bits tested before the light last moved. A light out of the ball's reach (below
+// LIGHT_CUT everywhere in it, vis_unreached) gets its bit without the test, so a moving light's retests stay near it.
 // Direct irradiance (probe-ray hits, lookup.wgsl hit_direct): direct_light at the probe for its normal, movers included,
 // for probes read at hits within VIS_HOLD frames, from the static and the dynamic lights apart (solver.rs vis_stamps):
 // a moving light costs a refresh of its own term, every frame, and only where it reaches (LIGHT_CUT).
@@ -103,6 +104,19 @@ fn vis_test(P: vec3f, rho: f32, i: u32) -> bool {
   return inside && vis_plane(P, rho, rp, l, sun, c, R, m, nrm, tan_c);
 }
 
+// light i (sphere lights 0-7, rectangles 9-12) gives every point within rho of P less than LIGHT_CUT irradiance, so
+// direct_light drops it there anyway: an upper bound, the light's whole area facing a point at its nearest distance
+fn vis_unreached(P: vec3f, rho: f32, i: u32) -> bool {
+  let Y = vec3f(.2126, .7152, .0722);
+  if (i < 8u) {
+    let R = frame.light_pos_r[i].w; let d = length(frame.light_pos_r[i].xyz - P) - rho;
+    return d > R && dot(frame.light_col[i].xyz, Y) * PI * R * R / (d * d) < LIGHT_CUT;
+  }
+  if (i < 9u) { return false; }
+  let j = 4u * (i - 9u); let e1 = frame.rects[j + 1u].xyz; let e2 = frame.rects[j + 2u].xyz;
+  let d = length(frame.rects[j].xyz + .5 * (e1 + e2) - P) - rho - .5 * length(e1 + e2);
+  return d > 0. && dot(frame.rects[j + 3u].xyz, Y) * length(cross(e1, e2)) / (d * d) < LIGHT_CUT;
+}
 // frame light i last moved
 fn vis_moved(i: u32) -> u32 {
   if (i < 8u) { return u32(frame.light_col[i].w); }
@@ -134,7 +148,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       if ((i >= n && i < 8u) || i >= 9u + nr) { continue; }
       // keep a bit that is still current (its light didn't move since the last test)
       if ((stale & (1u << i)) == 0u) { bits |= w & (1u << i); continue; }
-      if (vis_test(P, rho, i)) { bits |= 1u << i; }
+      if (vis_unreached(P, rho, i) || vis_test(P, rho, i)) { bits |= 1u << i; }
     }
     g_need[4 * k + 3] = bits;
     g_need[vis_at(k, 0)] = F;
@@ -153,8 +167,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   }
   if (dm != 0u) {
     let E = direct_light_m(P, nk, dm);
-    g_need[vis_at(k, 5)] = pack2x16float(E.rg); w3.y = E.b;
-    g_need[vis_at(k, 4)] = F;
+    g_need[dyn_at(k, 1)] = pack2x16float(E.rg); w3.y = E.b;
+    g_need[dyn_at(k, 0)] = F;
   }
   g_need[vis_at(k, 3)] = pack2x16float(w3);
 }

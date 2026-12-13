@@ -336,6 +336,12 @@ const LIGHT_CUT: f32 = .004;
 // Probe-ray hits (hit_direct) take their direct light from the level-0 probes' own direct irradiance, interpolated
 // like irradiance: the light reaching a hit feeds indirect light, a probe-resolution quantity.
 const VIS_CACHE: bool = true;
+// Per level-0 probe, before common.wgsl's VIS_WORDS (dyn_at(k, j); light_vis.wgsl): 0 the frame its direct
+// irradiance from the dynamic lights (frame.num_rects.y) was computed, 1 that irradiance's rg (f16; its b is the high
+// half of vis_at(k, 3)).
+const VIS_DYN_WORDS: i32 = 2;
+fn dyn_at(k: i32, j: i32) -> i32 { return lvl.num.w - 4 - (VIS_WORDS + VIS_DYN_WORDS) * lvl.a[0].w + VIS_DYN_WORDS * (k - lvl.a[0].z) + j; }
+fn vis_dyn(k: i32) -> vec3f { return vec3f(unpack2x16float(g_need[dyn_at(k, 1)]), unpack2x16float(g_need[vis_at(k, 3)]).y); }
 const VIS_RHO: f32 = 1.;
 // (blocked bits, frame tested) of the nearest level-0 probe within VIS_RHO spacings of ro ((0, 0): none)
 fn vis_word(ro: vec3f) -> vec2u {
@@ -407,7 +413,7 @@ fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
     for (var j = 0; j < 8; j++) {
       let q = probe_w(0, ro, n, j); if (q.k < 0 || q.w <= 0.) { continue; }
       if (g_need[vis_at(q.k, 1)] >= max(frame.num_rects.z, 1u)) { E += q.w * vis_direct(q.k); ws += q.w; }
-      if (dm != 0u && g_need[vis_at(q.k, 4)] >= max(frame.num_rects.w, 1u)) { Ed += q.w * vis_dyn(q.k); wd += q.w; }
+      if (dm != 0u && g_need[dyn_at(q.k, 0)] >= max(frame.num_rects.w, 1u)) { Ed += q.w * vis_dyn(q.k); wd += q.w; }
     }
     if (ws >= .1) {
       if (dm == 0u) { return E / ws; }

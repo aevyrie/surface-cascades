@@ -51,8 +51,9 @@ impl Prelude {
     }
 }
 
-/// words per level-0 probe for the light visibility cache (common.wgsl VIS_WORDS)
-const VIS_WORDS: i32 = 6;
+/// words per level-0 probe for the light visibility cache (common.wgsl VIS_WORDS, lookup.wgsl VIS_DYN_WORDS)
+const VIS_WORDS: i32 = 4;
+const VIS_DYN_WORDS: i32 = 2;
 /// a light is dynamic while it moved within this many frames: probes cache its direct light apart from the static
 /// lights', refreshed every frame (light_vis.wgsl)
 const DYN_HOLD: u32 = 8;
@@ -372,7 +373,7 @@ impl Solver {
         // (common.wgsl g_need): one storage binding fewer, so the cascade pass stays within WebGPU's 10 storage
         // buffers per stage
         let n_units = ubase;
-        let need_len = 4 * base + 4 * n_units as i32 + VIS_WORDS * init.info.first().map_or(0, |c| c.n as i32) + 4;
+        let need_len = 4 * base + 4 * n_units as i32 + (VIS_WORDS + VIS_DYN_WORDS) * init.info.first().map_or(0, |c| c.n as i32) + 4;
         lu.num = [nl as i32, base, mover_cells_at, need_len];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
         lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];
@@ -1034,5 +1035,7 @@ mod tests {
     fn vis_words_match_the_shader() {
         let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/common.wgsl")).unwrap();
         assert!(src.contains(&format!("const VIS_WORDS: i32 = {};", super::VIS_WORDS)));
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/lookup.wgsl")).unwrap();
+        assert!(src.contains(&format!("const VIS_DYN_WORDS: i32 = {};", super::VIS_DYN_WORDS)));
     }
 }
