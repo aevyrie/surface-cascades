@@ -47,6 +47,8 @@ struct ViewU {
     /// frame counter, history valid, primary mode, -
     misc: [u32; 4],
     near_dist: [f32; 4],
+    /// xy: primary-ray sample offset in pixels (TAA)
+    jit: [f32; 4],
 }
 
 struct Target {
@@ -58,7 +60,7 @@ struct Target {
     bg_ov_mover: wgpu::BindGroup,
     /// raster G-buffer (mesh scenes; 1×1 otherwise)
     gbuf: GBuffer,
-    /// linear radiance of the view (reference diff)
+    /// linear radiance of the view after TAA (bloom, reference diff, dumps)
     _hdr: wgpu::Buffer,
 }
 
@@ -102,6 +104,8 @@ pub struct ViewPasses {
     pub reference: crate::reference::Reference,
     /// bloom on the displayed RC image
     bloom: crate::bloom::Bloom,
+    /// temporal antialiasing of the view pass's samples
+    taa: crate::taa::Taa,
     /// `--vskip count`: the output holds raw shadow-march counters, which bloom would overwrite
     sh_count: bool,
     time_dep: bool,
@@ -159,7 +163,7 @@ impl ViewPasses {
         });
         let vp = view_prelude.clone();
         let view_src: ViewSrc = std::sync::Arc::new(move || {
-            let s = format!("{}\n{}", vp(), src("view.wgsl"));
+            let s = format!("{}\n{}\n{}", vp(), src("camera.wgsl"), src("view.wgsl"));
             assert!(s.contains(DBG0) && s.contains(PRIM0), "view.wgsl specialization lines missing");
             // NEAR_NB_GAMMA=x: near-history neighbourhood clip width (tuning; view.wgsl NB_GAMMA, 1e9 = no clipping)
             match std::env::var("NEAR_NB_GAMMA").ok().and_then(|v| v.parse::<f32>().ok()) {
@@ -187,7 +191,7 @@ impl ViewPasses {
             let sub = std::env::var("VIEW_AB").ok().map(|s| { let (a, b) = s.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) });
             let wb = wg("VIEW_WG_B");
             (sub.is_some() || wb.is_some()).then(|| { let (a, b) = sub.unwrap_or_default(); (a, b, wb.or(wg("VIEW_WG")).unwrap_or((8, 8))) })
-        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1, bloom: crate::bloom::Bloom::new(device), sh_count: vskip & 256 != 0 }
+        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1, bloom: crate::bloom::Bloom::new(device), taa: crate::taa::Taa::new(device), sh_count: vskip & 256 != 0 }
     }
 
     /// Per-frame view uniform (near trace + reprojection camera + primary mode); call after `set_target`.
@@ -227,6 +231,8 @@ impl ViewPasses {
     pub fn prepare(&mut self, queue: &wgpu::Queue, f: &FrameState, perf: &crate::perf::SharedPerf) {
         self.reference.prepare(queue, f, self.time_dep, perf);
         self.bloom.prepare(queue, f.bloom_k, f.expo);
+        // TAA resolves the shaded view (debug views and the --vskip count statistics show the raw samples)
+        let jit = self.taa.prepare(queue, f, self.frame_no, f.taa && f.debug == 0 && !self.sh_count);
         let cam = [f.eye, f.rt, f.up, f.fw];
         let key = (f.near, f.near_rays, f.near_lv, f.debug, f.primary, f.res);
         let (pc, ok) = match &self.prev {
@@ -243,6 +249,7 @@ impl ViewPasses {
             // w: which half of the history buffer is read this frame (the bind group encode uses: cur after the flip)
             misc: [self.frame_no, ok * f.history as u32, f.primary, (self.cur ^ 1) as u32],
             near_dist: [f.near_dist, (f.near == 1 && f.near_res >= 2 && f.history) as u32 as f32, 0.0, 0.0],
+            jit: [jit.x, jit.y, 0.0, 0.0],
         };
         queue.write_buffer(&self.view_u, 0, bytemuck::bytes_of(&u));
         let c = MOVER_PROBE_COLOR;
@@ -262,6 +269,8 @@ impl ViewPasses {
                 up: f.up.extend(0.0).to_array(),
                 fw: f.fw.extend(0.0).to_array(),
                 proj: [f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32, 0.01, 1e4],
+                // the TAA offset in normalized device coordinates (y up)
+                jit: [2.0 * jit.x / f.res.x.max(1) as f32, -2.0 * jit.y / f.res.y.max(1) as f32, 0.0, 0.0],
             };
             queue.write_buffer(&r.u, 0, bytemuck::bytes_of(&ru));
         }
@@ -284,6 +293,8 @@ impl ViewPasses {
         let hist = storage_zeroed(device, "view scratch", (3 * npx + 2 * nquad) * 16);
         let gbuf = GBuffer::new(device, if self.raster.is_some() { res } else { UVec2::ONE });
         let hdr = storage_zeroed(device, "view hdr", npx * 16);
+        // the view pass's samples (TAA input)
+        let raw = storage_zeroed(device, "view samples", npx * 16);
         let mk = |_a: usize| {
             bind_group_skip(
                 device,
@@ -298,7 +309,7 @@ impl ViewPasses {
                     wgpu::BindingResource::TextureView(&gbuf.views[0]),
                     wgpu::BindingResource::TextureView(&gbuf.views[1]),
                     wgpu::BindingResource::TextureView(&gbuf.views[2]),
-                    hdr.as_entire_binding(),
+                    raw.as_entire_binding(),
                 ],
                 &[1, 4],
             )
@@ -332,6 +343,7 @@ impl ViewPasses {
         );
         self.reference.set_target(device, view, &hdr, res);
         self.bloom.set_target(device, &hdr, view, res);
+        self.taa.set_target(device, &raw, &hdr, view, res);
         self.target = Some(Target { id, res, bg_view, bg_overlay, bg_ov_mover, gbuf, _hdr: hdr });
     }
 
@@ -357,6 +369,7 @@ impl ViewPasses {
             pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
             pass.dispatch_workgroups(t.res.x.div_ceil(2).div_ceil(8), t.res.y.div_ceil(2).div_ceil(8), 1);
         }
+        self.taa.encode(enc, timer);
         // bloom: the RC view only (the reference views and debug views stay as they are)
         if f.bloom && f.bloom_k > 0.0 && f.view == 0 && f.debug == 0 && !self.sh_count {
             self.bloom.encode(enc, timer);
@@ -406,6 +419,8 @@ pub struct Controls {
     /// bloom on, and its strength (mix toward the blurred image)
     pub bloom: bool,
     pub bloom_k: f32,
+    /// temporal antialiasing (key A in orbit mode, `taa`)
+    pub taa: bool,
     pub probes: i32,
     /// probe overlay coloured by update age (Shift+P, `probeAge`)
     pub probe_age: bool,
@@ -478,7 +493,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "rooms": crate::scenes::camera_presets(&cfg.scene_key).iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "refl": c.refl, "expo": c.expo, "bloom": c.bloom, "bloomK": c.bloom_k, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
+            "direct": c.direct, "refl": c.refl, "expo": c.expo, "bloom": c.bloom, "bloomK": c.bloom_k, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
             "giSpeed": crate::scenes::gi_common::anim().speed, "giColor": crate::scenes::gi_common::color_name(),
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodRR": c.lod_rr, "lodVis": c.lod_vis,
             "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
@@ -508,6 +523,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "expo" => match f() { Some(x) => c.expo = x.max(0.01), None => return false },
         "bloom" => c.bloom = b(),
         "bloomK" | "bloom-k" => match f() { Some(x) => c.bloom_k = x.clamp(0.0, 0.5), None => return false },
+        "taa" => c.taa = b(),
         "near" => match u() { Some(x) if x <= 2 => c.near = x, _ => return false },
         "nearRays" | "near-rays" => match u() { Some(x) => c.near_rays = x.clamp(1, 16), None => return false },
         "nearRes" | "near-res" => match u() { Some(x) => c.near_res = x.clamp(1, 2), None => return false },
@@ -798,6 +814,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         expo: 1.2,
         bloom: o.bloom.unwrap_or(true),
         bloom_k: o.bloom_k.unwrap_or(0.1),
+        taa: true,
         probes: o.probes.unwrap_or(-1),
         probe_age: false,
         debug: o.debug.unwrap_or(0),
@@ -875,6 +892,9 @@ fn keys(
     }
     if kb.just_pressed(KeyCode::KeyD) && !c.fly {
         c.direct = !c.direct; // in fly mode D moves right (WASD)
+    }
+    if kb.just_pressed(KeyCode::KeyA) && !c.fly {
+        c.taa = !c.taa; // in fly mode A moves left (WASD)
     }
     if kb.just_pressed(KeyCode::KeyC) {
         let fly = !c.fly;
@@ -1082,6 +1102,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.expo = c.expo;
     f.bloom = c.bloom;
     f.bloom_k = c.bloom_k;
+    f.taa = c.taa;
     f.probes = c.probes;
     f.probe_age = c.probe_age;
     f.debug = c.debug;

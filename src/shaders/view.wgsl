@@ -7,6 +7,7 @@ struct ViewU {
   near: vec4u,       // mode (0 off, 1 trace, 2 SDF AO), rays, level, history max
   misc: vec4u,       // frame counter, history valid, primary (0 exact, 1 sdf, 2 raster G-buffer), -
   near_dist: vec4f,  // x = near distance factor, y = 1: quarter-rate near trace (near_main, see below)
+  jit: vec4f,        // xy: this frame's sub-pixel offset of the primary rays (TAA, taa.rs), in pixels
 }
 @group(1) @binding(2) var<uniform> vu: ViewU;
 // View scratch, in res.x*res.y (npx) pixel units:
@@ -18,7 +19,7 @@ struct ViewU {
 @group(1) @binding(5) var gb_pos: texture_2d<f32>;
 @group(1) @binding(6) var gb_nrm: texture_2d<f32>;
 @group(1) @binding(7) var gb_alb: texture_2d<f32>;
-@group(1) @binding(8) var<storage, read_write> hdr: array<vec4f>;   // linear radiance (reference diff/error views), w = depth
+@group(1) @binding(8) var<storage, read_write> hdr: array<vec4f>;   // linear radiance at the jittered sample (TAA input), w = depth
 
 // Exponential tonemap; gamma is applied by the sRGB swapchain (no pow(1/2.2) here).
 fn tonemap(c: vec3f) -> vec3f { return 1. - exp(-max(c, vec3f(0.)) * frame.expo); }
@@ -123,12 +124,13 @@ var<private> g_nb_lo: vec3f;
 var<private> g_nb_hi: vec3f;
 // neighbourhood clip width in standard deviations of the current quad samples (NEAR_NB_GAMMA, viewer.rs)
 const NB_GAMMA: f32 = 1.5;
+// p's position in the previous frame's image (camera.wgsl; z <= 0: behind that camera)
+fn prev_px(p: vec3f) -> vec3f { return cam_px(p, vu.prev_eye.xyz, vu.prev_rt.xyz, vu.prev_up.xyz, vu.prev_fw.xyz, frame.res, frame.tan_h); }
 fn near_from_quads(p: vec3f, pn: vec3f, n: vec3f) -> vec4f {
-  let d = p - vu.prev_eye.xyz; let z = dot(d, vu.prev_fw.xyz);
-  if (z <= 0. || vu.misc.y == 0u) { return vec4f(-1.); }
+  let pp = prev_px(p);
+  if (pp.z <= 0. || vu.misc.y == 0u) { return vec4f(-1.); }
   let res = frame.res;
-  let sx = dot(d, vu.prev_rt.xyz) / (z * frame.tan_h * res.x / res.y); let sy = dot(d, vu.prev_up.xyz) / (z * frame.tan_h);
-  let pf = vec2f(sx * .5 + .5, .5 - sy * .5) * res - .5;       // previous-frame pixel (centres at integers)
+  let pf = pp.xy - .5;                                          // previous-frame pixel (centres at integers)
   let qf = (pf - .5) * .5; let q0 = vec2i(floor(qf)); let f = qf - vec2f(q0);
   let nq = vec2i(quads()); let fp = 2. * length(p - frame.eye.xyz) * frame.tan_h / res.y;   // pixel footprint
   var acc = vec3f(0.); var ws = 0.;
@@ -262,11 +264,10 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   }
   var cnt = 0.; var H = vec3f(0.);
   if (vu.misc.y != 0u) {                                   // reproject: same surface point seen last frame?
-    let d = p - vu.prev_eye.xyz; let z = dot(d, vu.prev_fw.xyz);
-    if (z > 0.) {
+    let pp = prev_px(p);
+    if (pp.z > 0.) {
       let res = frame.res;
-      let sx = dot(d, vu.prev_rt.xyz) / (z * frame.tan_h * res.x / res.y); let sy = dot(d, vu.prev_up.xyz) / (z * frame.tan_h);
-      let q = vec2i(floor(vec2f(sx * .5 + .5, .5 - sy * .5) * res));
+      let q = vec2i(floor(pp.xy));
       if (all(q >= vec2i(0)) && all(q < vec2i(res))) {
         let h = hist[i32(vu.misc.w) * i32(res.x * res.y) + q.y * i32(res.x) + q.x];
         let dn = length(p - vu.prev_eye.xyz);
@@ -376,8 +377,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let pix = vec2i(gid.xy);
   // contribution marks from one pixel per 2×2 block per frame, rotating (lod.rs holds marks over several frames)
   g_mark = select(0u, 1u, frame.lod2.w > 0. && ((gid.x & 1u) | ((gid.y & 1u) << 1u)) == (u32(frame.lod2.w) & 3u));
-  let uv = vec2f((f32(gid.x) + .5) / res.x, 1. - (f32(gid.y) + .5) / res.y) * 2. - 1.;
-  let rd = normalize(frame.rt.xyz * uv.x * frame.tan_h * res.x / res.y + frame.up.xyz * uv.y * frame.tan_h + frame.fw.xyz);
+  // the pixel's sample position: its centre plus this frame's TAA offset (the raster G-buffer is jittered alike)
+  let rd = cam_dir(vec2f(gid.xy) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
   let eye = frame.eye.xyz;
   let di = gid.y * u32(res.x) + gid.x;
   g_px = vec2f(f32(gid.x) + .5, res.y - f32(gid.y) - .5);   // gl_FragCoord convention (y up) for the noise

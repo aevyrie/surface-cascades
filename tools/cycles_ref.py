@@ -5,8 +5,8 @@
 
 Writes <out_dir>/<camera>.exr and <camera>.f32 (the same pixels as rgba f32, rows top-first, a = spp: the layout
 surface-rc's REF_FILE / REF_CACHE read): scene-linear radiance (Rec.709 primaries, Standard view transform, no look, no
-exposure), point-sampled pixels (one sample position per pixel centre, like surface-rc's reference: a ~0-width pixel
-filter), no denoising, no clamping, no adaptive sampling, bounce limits far above where paths end (Cycles ends them by
+exposure), box-filtered pixels (sample positions uniform over each pixel, like surface-rc's reference: a box pixel filter of
+width 1, the image TAA converges to), no denoising, no clamping, no adaptive sampling, bounce limits far above where paths end (Cycles ends them by
 Russian roulette). The scene is imported from the .glb only, so what Cycles renders is exactly the file surface-rc
 loads. Animation is evaluated at --time-ms (default 1000, the gate's frozen time).
 --direct: direct light only, the counterpart of surface-rc's --vskip indirect: no bounce after the first vertex
@@ -66,7 +66,8 @@ cy.volume_bounces = 0
 cy.sample_clamp_direct = cy.sample_clamp_indirect = 0.0
 cy.blur_glossy = 0.0
 cy.caustics_reflective = cy.caustics_refractive = True
-sc.render.filter_size = 0.01
+sc.cycles.pixel_filter_type = "BOX"
+sc.render.filter_size = 1.0
 sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = W, H, 100
 sc.render.film_transparent = False
 sc.view_settings.view_transform = "Standard"

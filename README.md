@@ -48,6 +48,9 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 - **Moving objects** carry their own object-space cascades (`movers.rs`): probe levels with the world cascade's
   spacing ratios, directions and intervals, the top one merging into the world level above it. Level 0 is used for
   every lookup on the mover, including cascade ray hits, so a bright mover doesn't light itself through world probes.
+- **Antialiasing.** Primary rays (and the raster G-buffer) are offset within their pixel by a 16-frame Halton
+  sequence; `taa.rs` blends each frame's samples into the reprojected history, clipped to the frame's own 3×3
+  neighbourhood, before bloom and tonemapping. It antialiases only: the GI it receives is already denoised.
 - **Reference.** A progressive path tracer (`reference.rs`) traces the true scene (exact analytic SDF, or triangle
   BVHs for meshes), independent of every real-time structure, for split/diff views and error stats.
 
@@ -59,6 +62,7 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 | `sdf.rs`, `bake.rs`, `fields.rs`, `clipmap.rs`, `mesh.rs` | SDF providers: baked volume, analytic, hybrid, brick fields, clipmaps; glTF loading and CPU bake |
 | `snapper.rs`, `linker.rs` | probe placement on surfaces; parent links |
 | `solver.rs`, `lod.rs` | cascades (one compute dispatch per level, all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
+| `taa.rs` | temporal antialiasing: jittered primary visibility resolved with reprojection and a neighbourhood clip |
 | `bloom.rs` | bloom on the displayed image |
 | `movers.rs` | object-space probes for moving objects |
 | `viewer.rs`, `render.rs`, `main.rs` | view pass (shading, near trace, reflections), controls, render-graph glue, CLI |
@@ -95,13 +99,13 @@ Drag to orbit/look, scroll to zoom (orbit) or change speed (fly). C: orbit / fly
 down/up, shift 4×; in fly mode D moves instead of toggling direct light). X: view (rc / path-traced reference /
 split, drag the divider / diff). Y: diff relative / absolute. , and .: diff scale. Z: freeze animation time (lets
 the reference converge with moving objects). V: merge mode. T: temporal reuse on/off. B: bounce. L: moving lights.
-D: direct lights. F: freeze GI. R: reflection rays. N: near field. M: near-trace rays (1–16). K: primary rays
+D: direct lights. A: temporal antialiasing (orbit mode; in fly mode A moves). F: freeze GI. R: reflection rays. N: near field. M: near-trace rays (1–16). K: primary rays
 exact / sdf. G: debug view (shaded, irradiance, lighting, direct, specular, probe normals, probe count, normals,
 near-field occlusion). P or 1–5: probe overlay (mover probes in magenta). [ ]: exposure. O: LOD. J: LOD rate.
 U: mover probes. I: camera preset (rooms). H: HUD. F12: screenshot. Esc: quit.
 
 **Temporal reuse** (T, `history`): off renders every frame from scratch: no cascade blend, no near-field history,
-near field traced per pixel. On: `temporal` is the cascade blend factor and `nearHist` (1–31 frames) the near-field
+near field traced per pixel. Temporal antialiasing (A, `taa`) is separate: it only antialiases the final image. On: `temporal` is the cascade blend factor and `nearHist` (1–31 frames) the near-field
 history length.
 
 ## Scripted runs
@@ -115,10 +119,11 @@ Overrides: `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 
 `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--near-res 1|2`, `--primary exact|sdf`,
 `--sdf baked|analytic|hybrid|clipmap` (`--clip-voxel m`, `--clip-levels n`, `--mesh-voxel m`,
 `--sdf-movers clip|direct`), `--sdf-voxel m` (analytic scenes' baked voxel), `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
-`--lod-px px` (6: level i is active out to where its spacing projects to px pixels), `--lod-vis v` (contribution scheduling, 4; 0 = off), `--bloom 0|1` (on), `--bloom-k k` (0.1),
+`--lod-px px` (6: level i is active out to where its spacing projects to px pixels), `--lod-vis v` (contribution scheduling, 4; 0 = off), `--bloom 0|1` (on), `--bloom-k k` (0.1), `--taa 0|1` (on),
 `--movers 0|1`, `--mover-contact x`, `--target x,y,z`, `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
 `--view rc|reference|split|diff`, `--diff rel|abs`, `--diff-scale f`, `--split 0..1`, `--freeze-time ms`,
-`--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-samples n` (256), `--ref-depth n` (1024: paths end by Russian
+`--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-jitter 0|1` (1: sample positions uniform over each pixel, a box
+pixel filter like TAA's converged image; 0: pixel centres), `--ref-samples n` (256), `--ref-depth n` (1024: paths end by Russian
 roulette; n surface vertices, the sky seen from all but the last, as RC gathers it through probes), `--vskip list`, `--scale`, `--novsync`, `--hud 0`. Any runtime setting can be given as `--key value`.
 `--bake-only` exits after the SDF bake.
 
@@ -137,7 +142,9 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   (`tools/gpulock.py`, `/usr/bin/lockf`), so each run gets the whole GPU and its timings are clean.
 - `tools/qgate.py [--quick] [--scenes a,b] [--spp n] [--json out] [-- <RC args>]`: per view of the scene set, relL1,
   gradL1 (relative L1 of the differences between neighbouring 8×8 block means: blockiness, probe grids, shadow
-  edges), ratio (mean RC / mean reference: above 1 is energy gain) and GPU ms. Each view's reference is traced once
+  edges), ratio (mean RC / mean reference: above 1 is energy gain) and GPU ms. RC and reference are compared over the same
+  footprint: the reference is box-filtered per pixel (`--ref-jitter`, Cycles' box filter of width 1) at half
+  resolution, and the RC image (antialiased by TAA) is box-filtered over each reference texel. Each view's reference is traced once
   (1024 spp) and cached in `~/.cache/surface-rc/ref` under the renderer's content key of the image (`REF_KEY`,
   `REF_CACHE`, `REF_DUMP`: tracer source, geometry, camera, uniforms, samples), so variants compare against the same
   converged image. Each line shows the change of relL1 and gradL1 from `tools/qgate_baseline.json`. `--quick`
