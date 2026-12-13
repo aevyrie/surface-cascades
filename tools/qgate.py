@@ -52,7 +52,7 @@ VIEWS = {
 # script and its settings, and loaded with REF_FILE. Movers stay at their rest pose in surface-rc for now: time 0.
 GLB = {"cornell-glb": ("cornell", "front"), "test-room-glb": ("test-room", "main"),
        "cove-glb": ("gi-showcase", "cove"), "reflector-glb": ("gi-showcase", "reflector"), "leak-glb": ("gi-showcase", "leak")}
-GLB_TIME_MS = 0
+GLB_TIME_MS = 1000
 for _v, (_s, _c) in GLB.items():
     VIEWS[_v] = ["--scene", f"assets/scenes/{_s}.glb", "--room", _c, "--freeze-time", str(GLB_TIME_MS)]
 BLENDER = os.environ.get("BLENDER", "blender")
