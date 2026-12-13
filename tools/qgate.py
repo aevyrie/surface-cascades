@@ -58,10 +58,14 @@ VIEWS = {
 GLB = {"cornell-glb": ("cornell", "front"), "test-room-glb": ("test-room", "main"),
        "cove-glb": ("gi-showcase", "cove"), "reflector-glb": ("gi-showcase", "reflector"), "leak-glb": ("gi-showcase", "leak"),
        "city-street": ("city", "street"), "city-alley": ("city", "alley"), "city-courtyard": ("city", "courtyard"),
-       "city-rooftop": ("city", "rooftop")}
+       "city-rooftop": ("city", "rooftop"),
+       "window-room-glb": ("window-room", "main"), "house-glb": ("house", "main"), "gallery-glb": ("gallery", "main"),
+       "leak-closed-glb": ("gi-showcase", "leak", 6500), "sphere-glb": ("cornell", "sphere", 0)}
+# animation time of a glb view: its third entry, else the gate's frozen time
 GLB_TIME_MS = 1000
-for _v, (_s, _c) in GLB.items():
-    VIEWS[_v] = ["--scene", f"assets/scenes/{_s}.glb", "--room", _c, "--freeze-time", str(GLB_TIME_MS)]
+glb_time = lambda v: GLB[v][2] if len(GLB[v]) > 2 else GLB_TIME_MS
+for _v, (_s, _c, *_) in GLB.items():
+    VIEWS[_v] = ["--scene", f"assets/scenes/{_s}.glb", "--room", _c, "--freeze-time", str(glb_time(_v))]
 BLENDER = os.environ.get("BLENDER", "blender")
 CYCLES_CACHE = os.path.expanduser("~/.cache/surface-rc/cycles")
 # --direct: the direct term alone (RC --vskip indirect: emission + direct light, no probes, near field or reflection
@@ -152,14 +156,15 @@ def cycles_ref(v):
     cycles_ref.py --direct): the glb is rebuilt from its script, and Cycles renders it again only when the glb,
     tools/cycles_ref.py or the settings changed"""
     direct = v.endswith("-direct")
-    scene, cam = GLB[v.removesuffix("-direct")]
+    scene, cam = GLB[v.removesuffix("-direct")][:2]
+    t_ms = glb_time(v.removesuffix("-direct"))
     glb = os.path.join(ROOT, "assets", "scenes", scene + ".glb")
     os.makedirs(os.path.dirname(glb), exist_ok=True)
     blender([os.path.join(ROOT, "tools", "scenes", scene.replace("-", "_") + ".py"), "--", glb])
     h = hashlib.sha256()
     for f in [glb, os.path.join(ROOT, "tools", "cycles_ref.py")]:
         h.update(open(f, "rb").read())
-    h.update(f"{CYCLES_CHUNK} {CYCLES_NOISE} {CYCLES_MAX_CHUNKS} 640x400 {GLB_TIME_MS} {cam} {direct}".encode())
+    h.update(f"{CYCLES_CHUNK} {CYCLES_NOISE} {CYCLES_MAX_CHUNKS} 640x400 {t_ms} {cam} {direct}".encode())
     out = os.path.join(CYCLES_CACHE, f"{scene}{'-direct' if direct else ''}-{h.hexdigest()[:16]}")
     ref = os.path.join(out, cam + ".f32")
     if not os.path.exists(ref):
@@ -171,7 +176,7 @@ def cycles_ref(v):
                 part = os.path.join(out + ".tmp", str(i))
                 with gpulock.gpu():
                     blender([os.path.join(ROOT, "tools", "cycles_ref.py"), "--", glb, part, "--spp", str(CYCLES_CHUNK), "--seed",
-                             str(i), "--res", "640x400", "--time-ms", str(GLB_TIME_MS), "--cameras", cam] + (["--direct"] if direct else []))
+                             str(i), "--res", "640x400", "--time-ms", str(t_ms), "--cameras", cam] + (["--direct"] if direct else []))
                 parts.append(array.array("f", open(os.path.join(part, cam + ".f32"), "rb").read()))
             # E|A - B| = sqrt(2) E|A - truth| for the two half means; the full mean has 1/sqrt(2) of a half's noise
             a, b = _lum(_mean(parts[: n // 2])), _lum(_mean(parts[n // 2:]))
@@ -253,4 +258,5 @@ def main():
             json.dump({"args": rc_args, "spp": spp, "views": res}, f, indent=1)
 
 
-main()
+if __name__ == "__main__":
+    main()
