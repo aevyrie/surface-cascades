@@ -258,9 +258,9 @@ light their nearest such probe proved blocked, so the skip returns what the marc
 probe's test doesn't use its bit; movers never prove one. Probes that visible pixels read are retested when a light
 moves. The cache is off where the static field changes (clipmaps, scenes whose static SDF is animated).
 
-Light reaching a probe ray's hit only feeds indirect light, a probe-resolution quantity, so hits don't march shadow
-rays: every probe stores each light's soft-shadow factor at its position (every light, below its surface's horizon
-too; movers included), refreshed every 4 frames while hits read it and at once when a light moves. A hit evaluates
+Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
+quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every
+light, below its surface's horizon too; movers included), refreshed every 4 frames while hits read it and at once when a light moves. A hit evaluates
 every light itself, unshadowed in closed form, and takes each one's shadow factor interpolated from the probes: from
 the levels of its ring stack finest first, each taking the share its irradiance weight covers (trilinear × normal
 similarity: a probe's factor of a light below its own surface's horizon is that surface's shadow), as the irradiance

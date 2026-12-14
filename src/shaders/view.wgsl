@@ -252,20 +252,20 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
 var<private> g_hist: vec4f = vec4f(0., 0., 0., -1.);
 var<private> g_px: vec2f;
 fn ign(px: vec2f) -> f32 { return fract(52.9829189 * fract(dot(px, vec2f(.06711056, .00583715)))); }
-var<private> g_direct: vec3f;
-var<private> g_has_direct: bool = false;   // the pixel's direct_light, when the near trace already computed it
+// A near-trace hit's radiance: emission, or its albedo over the light reaching it. That light only feeds the pixel's
+// indirect light, as at a probe ray's hit, so its direct part reads the probes' cached shadow factors instead of
+// marching (lookup.wgsl hit_direct).
 fn near_hit_radiance(q: vec3f) -> vec3f {
-  let m = map(q); let mat = material(q, m.y);
+  let ms = map_static(q); let md = scene_dynamic(q); let m = op_u(ms, md); let mat = material(q, m.y);
   var L = select(mat.em, vec3f(0.), is_direct_light(m.y));
   if (dot(mat.alb, mat.alb) > 0.) {
-    let nq = calc_n(q); let qn = q + nq * .01; var E = vec3f(0.);
-    if ((VSKIP & 4u) == 0u) { E += direct_light(qn, nq); }
-    if ((VSKIP & 8u) == 0u) { E += irr_at(qn, nq, false); }
+    let nq = hit_normal(q, ms.x, md.x); var E = vec3f(0.);
+    if ((VSKIP & 4u) == 0u) { E += hit_direct(q, nq); }
+    if ((VSKIP & 8u) == 0u) { E += irr_at(q + nq * .01, nq, false); }
     L += mat.alb / PI * E;
   }
   return L;
 }
-var<private> g_px_dl: bool = true;   // near_trace also computes the pixel's own direct light (g_direct); off in near_main
 var<private> g_di: u32;               // this pixel's index (main)
 fn npx() -> u32 { return u32(frame.res.x) * u32(frame.res.y); }
 fn quads() -> vec2u { return (vec2u(frame.res) + 1u) / 2u; }
@@ -318,7 +318,7 @@ fn near_from_quads(p: vec3f, pn: vec3f, n: vec3f) -> vec4f {
   return vec4f(acc / ws, 1.);
 }
 const NEAR_CLEAR: f32 = .004;
-fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ: ptr<function, f32>) -> vec3f {
+fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<function, f32>) -> vec3f {
   // across a ring band the trace serves both stacks' near levels: a hit counts for level a within its d0 and for b
   // within its own, crossfaded by the band weight (near_levels)
   let nl = near_levels(pn, i32(vu.near.z));
@@ -351,55 +351,12 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
       if (inb) { hitb |= 1u << u32(i); }
     }
   }
-  // shade the hits in a compacted loop (k-th hit of every pixel together) instead of inside the
-  // ray loop, so the shadow marches run max(hits) times per SIMD group rather than up to nr divergent passes. The
-  // pixel's own direct_light shares the call site; shade() picks it up from g_direct.
-  if (!inloop && (VSKIP & 4096u) != 0u) {
-    // all hits get direct_light (VSKIP 4096): exact
-    for (var k = -1; k < 16; k++) {
-      if (k >= nq) { break; }
-      if (k < 0 && !g_px_dl) { continue; }
-      if (k >= 0 && (VSKIP & 1024u) != 0u) { break; }
-      var sp = pn; var sn = n; var alb = vec3f(1.); var L = vec3f(0.);
-      if (k >= 0) {
-        let q = hq[k]; let m = map(q); let mat = material(q, m.y); alb = mat.alb;
-        L = select(mat.em, vec3f(0.), is_direct_light(m.y));
-        sn = calc_n(q); sp = q + sn * .01;
-      }
-      if (dot(alb, alb) > 0.) {
-        var Ed = vec3f(0.);
-        if (k < 0 || (VSKIP & 4u) == 0u) { g_vis_rec = k < 0; Ed = direct_light(sp, sn); g_vis_rec = false; }
-        if (k < 0) { g_direct = Ed; g_has_direct = true; }
-        else {
-          if ((VSKIP & 8u) == 0u) { Ed += irr_at(sp, sn, false); }
-          L += alb / PI * Ed;
-        }
-      }
-      if (k >= 0) { Lh += hw[k] * L; } else { Lh += L; }
-    }
-  } else if (!inloop) {
-    // direct_light (the shadow marches) for ONE hit per pixel per frame, chosen uniformly by rot3
-    // and weighted by the hit count: an unbiased estimate of the sum over hits, averaged by the temporal
-    // accumulation. Every hit still gets emission + irradiance. The pixel's own direct_light and the chosen hit's
-    // share one call site (two coherent iterations).
-    let js = min(i32(rot3 * f32(nq)), nq - 1); var jp = pn; var jn = n; var ja = vec3f(0.);
+  // shade the hits in a compacted loop (k-th hit of every pixel together) instead of inside the ray loop, so
+  // divergent hits run max(hits) times per SIMD group rather than up to nr passes
+  if (!inloop) {
     for (var k = 0; k < 16; k++) {
       if (k >= nq || (VSKIP & 1024u) != 0u) { break; }
-      let q = hq[k]; let ms = map_static(q); let md = scene_dynamic(q); let m = op_u(ms, md); let mat = material(q, m.y);
-      var L = select(mat.em, vec3f(0.), is_direct_light(m.y));
-      if (dot(mat.alb, mat.alb) > 0.) {
-        let sn = hit_normal(q, ms.x, md.x); let sp = q + sn * .01;
-        if ((VSKIP & 8u) == 0u) { L += mat.alb / PI * irr_at(sp, sn, false); }
-        if (k == js) { jp = sp; jn = sn; ja = mat.alb / PI * f32(nq) * hw[k]; }
-      }
-      Lh += hw[k] * L;
-    }
-    for (var k = -1; k < 1; k++) {
-      if (k == 0 && dot(ja, ja) == 0.) { break; }
-      if (k < 0 && !g_px_dl) { continue; }
-      var Ed = vec3f(0.);
-      if (k < 0 || (VSKIP & 4u) == 0u) { g_vis_rec = k < 0; Ed = direct_light(select(jp, pn, k < 0), select(jn, n, k < 0)); g_vis_rec = false; }
-      if (k < 0) { g_direct = Ed; g_has_direct = true; } else { Lh += ja * Ed; }
+      Lh += hw[k] * near_hit_radiance(hq[k]);
     }
   }
   *occ = nh / f32(nr);
@@ -450,7 +407,7 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
     // no matching quad (disocclusion, first frame): no contact term until the pixel is traced
     if (e.w > 0.) { E = e.rgb; } else { E = vec3f(0.); }
   } else {
-    E = near_trace(pn, n, clamp(i32(vu.near.y), 1, 16), ign(g_px + fr), ign(g_px.yx + vec2f(17., 59.) + fr), ign(g_px * vec2f(1., -1.) + vec2f(97., 1023.) + 1.7 * fr), &occ);
+    E = near_trace(pn, n, clamp(i32(vu.near.y), 1, 16), ign(g_px + fr), ign(g_px.yx + vec2f(17., 59.) + fr), &occ);
   }
   var cnt = 0.; var H = vec3f(0.);
   if (vu.misc.y != 0u) {                                   // reproject: same surface point seen last frame?
@@ -546,7 +503,7 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   var E = vec3f(0.);
   if (!DIRECT_ONLY) { E = near_indirect(p, pn, n); }
   if (!gi) { E = vec3f(0.); }
-  if (g_has_direct) { E += g_direct; } else { g_vis_rec = true; E += direct_light(pn, n); g_vis_rec = false; }
+  g_vis_rec = true; E += direct_light(pn, n); g_vis_rec = false;
   *spec_out = vec3f(0.);
   if ((mat.metal < .01 && mat.rough > .95) || (VSKIP & 16u) != 0u) { return mat.em + mat.alb / PI * E; }   // plain Lambert
   let V = -rd; let NoV = max(dot(n, V), 1e-3);
@@ -605,7 +562,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       c = -log(max(1. - c, vec3f(1e-4))) / frame.expo;
     }
     case 7u: { c = n * .5 + .5; c = -log(max(1. - c * c, vec3f(1e-4))) / frame.expo; }
-    case 8u: { var occ: f32; _ = near_trace(pb, n, 16, .5, .5, .5, &occ); c = -log(max(1. - vec3f(occ), vec3f(1e-4))) / frame.expo; }
+    case 8u: { var occ: f32; _ = near_trace(pb, n, 16, .5, .5, &occ); c = -log(max(1. - vec3f(occ), vec3f(1e-4))) / frame.expo; }
     default: { c = shade(p, rd, n, m.y, &sp); }
   }
   if (SH_COUNT) { c = g_sh_stat.xyz; c.z += 1e4 * g_sh_stat.w; textureStore(out_tex, pix, vec4f(g_sh_stat)); }
@@ -628,9 +585,8 @@ fn near_main(@builtin(global_invocation_id) gid: vec3u) {
   let k = 3u * npx() + 2u * (gid.y * nq.x + gid.x);
   if (s.x > 1e29) { hist[k + 1u] = vec4f(1e30); return; }
   g_px = vec2f(f32(rp.x) + .5, frame.res.y - f32(rp.y) - .5);
-  g_px_dl = false;
   let fr = select(5.588238 * f32(vu.misc.x % 64u), 0., (VSKIP & 128u) != 0u); var occ: f32;
-  let E = near_trace(s.xyz, unpack_n(s.w), clamp(i32(vu.near.y), 1, 16), ign(g_px + fr), ign(g_px.yx + vec2f(17., 59.) + fr), ign(g_px * vec2f(1., -1.) + vec2f(97., 1023.) + 1.7 * fr), &occ);
+  let E = near_trace(s.xyz, unpack_n(s.w), clamp(i32(vu.near.y), 1, 16), ign(g_px + fr), ign(g_px.yx + vec2f(17., 59.) + fr), &occ);
   hist[k] = vec4f(E, occ);
   hist[k + 1u] = s;
 }
