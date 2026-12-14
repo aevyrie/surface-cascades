@@ -21,14 +21,14 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     if (u32(g) >= iu.list.y) { return; }
     g = i32(work[iu.list.x + u32(g)] >> 1u);
   } else if (g >= lvl.num.y) { return; }
-  var lv = 0; for (var i = 1; i < lvl.num.x; i++) { if (g >= lvl.a[i].z) { lv = i; } }
-  let A = lvl.a[lv]; var r = A.x; var base = A.y + (g - A.z) * r * r;
+  let lv = entry_of(g);
+  let A = lvx.a[lv]; var r = A.x; var base = A.y + (g - A.z) * r * r;
   let near = iu.list.w != 0u;
   if (near) { r = 8; base = (g - i32(iu.near.x)) * 64; }
   let n = g_pn[lvl.num.y + g].xyz;
   // level-0 texels hold their merged radiance cosine-weighted about n (cascade.wgsl): their weight is the texel's
   // mean cosine, so slot 0 is the cosine integral at the parents' resolution
-  let lv0 = lv == 0 && !near;
+  let lv0 = lv % lvx.st.x == 0 && !near;
   // Octahedral texels are not equal-area: weight by texel solid angle (oct_texel) and normalise so a uniform field
   // integrates exactly (slot 0: E = π × cosine-weighted mean radiance; the weighted directions sum to zero, so it
   // has no spurious band-1 term either).

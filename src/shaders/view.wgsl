@@ -189,22 +189,35 @@ fn lobe_hit(q: vec3f, rd: vec3f) -> vec3f {
   }
   return L;
 }
-fn lobe_start(k: i32) -> f32 { return select(frame.t_max, lvl.c[k].y, k < lvl.num.x); }
-fn lobe_beyond(k: i32, p: vec3f, n: vec3f, R: vec3f) -> vec3f {
-  if (k >= lvl.num.x) { return sky(R); }
-  return rad_level(k, p, n, R).rgb;
+// Level k of the ring stack whose base entry is b (k past the stack's top: the sky beyond the traced cone, which then
+// runs to t_max).
+fn lobe_start(b: i32, k: i32) -> f32 { return select(frame.t_max, lvx.c[b + k].y, b + k <= stack_top(b)); }
+fn lobe_beyond(b: i32, k: i32, p: vec3f, n: vec3f, R: vec3f) -> vec3f {
+  if (b + k > stack_top(b)) { return sky(R); }
+  return rad_level(b + k, p, n, R).rgb;
 }
 fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
   let a = rough * rough; let lobe = max(2.5 * a, .01);
   let lf = log2(.89 / lobe);
   if (lf <= -1.) { return irr_at(p, n, false) / PI; }
-  let nl = lvl.num.x;
-  let lc = clamp(lf, lod_level(p), f32(nl));
-  let c0 = i32(floor(lc)); let fr = lc - f32(c0); let c1 = min(c0 + 1, nl);
-  var Lb = lobe_beyond(c0, p, n, R);
-  if (fr > .001) { Lb = mix(Lb, lobe_beyond(c1, p, n, R), fr); }
+  // the ring stack at p and, across its band, the next (weight rp.y); in each the lobe's fractional level, its
+  // merged radiance beyond blended between the two levels and the cone's end with it. Up to four (stack, level)
+  // terms through one lobe_beyond call site (GPU compilers inline every call); one cone, to the blended end.
+  let rp = ring_pick(p); let lod = lod_level(p);
+  var Lb = vec3f(0.); var te = 0.;
+  for (var q = 0; q < 4; q++) {
+    let t = q >> 1u; let hi = (q & 1) == 1;
+    if (t == 1 && rp.y <= .001) { continue; }
+    let ws = select(select(1. - rp.y, 1., rp.y <= .001), rp.y, t == 1);
+    let j = i32(rp.x) + t; let b = j * nls(); let nl = stack_top(b) - b + 1;
+    let lc = clamp(lf, lod - f32(j), f32(nl));
+    let c0 = i32(floor(lc)); let fr = lc - f32(c0); let c1 = min(c0 + 1, nl);
+    if (!hi) { te += ws * mix(lobe_start(b, c0), lobe_start(b, c1), fr); }
+    if (hi && fr <= .001) { continue; }
+    Lb += ws * select(select(1. - fr, 1., fr <= .001), fr, hi) * lobe_beyond(b, select(c0, c1, hi), p, n, R);
+  }
   var L = Lb;
-  let t_end = select(0., mix(lobe_start(c0), lobe_start(c1), fr), frame.refl > .5);
+  let t_end = select(0., te, frame.refl > .5);
   g_lobe_t = t_end;
   if (t_end > 0.) {
     let ro = p + n * .01; let tc = 1.25 * a;
@@ -228,7 +241,7 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
 }
 
 // ---- near-field indirect diffuse ("cascade -1", vu.near.x) ------------------------------------------------------
-// 1: the pixel is cascade level -1 over [0, d0), d0 = near_dist x start of level k = near_level(p), merged with
+// 1: the pixel is cascade level -1 over [0, d0), d0 = near_dist x start of level k = near_levels(p), merged with
 // level k beyond d0. Its irradiance is near_open (level k's merged radiance as if every ray missed, per pixel without noise)
 // plus the contact term: vu.near.y cosine rays, each hit adding its shaded radiance minus the merged radiance in that
 // direction, which near_open counted. Misses add nothing, so only pixels with geometry within d0 carry noise, and
@@ -304,14 +317,18 @@ fn near_from_quads(p: vec3f, pn: vec3f, n: vec3f) -> vec4f {
 }
 const NEAR_CLEAR: f32 = .004;
 fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ: ptr<function, f32>) -> vec3f {
-  let lv = near_level(pn, i32(vu.near.z)); let d0 = vu.near_dist.x * near_level_start(lv);
+  // across a ring band the trace serves both stacks' near levels: a hit counts for level a within its d0 and for b
+  // within its own, crossfaded by the band weight (near_levels)
+  let nl = near_levels(pn, i32(vu.near.z));
+  let da = vu.near_dist.x * near_level_start(nl.a); let db = vu.near_dist.x * near_level_start(nl.b);
+  let d0 = select(da, max(da, db), nl.w > 0.);
   let t = normalize(select(cross(n, vec3f(1., 0., 0.)), cross(n, vec3f(0., 1., 0.)), abs(n.y) < .999)); let b = cross(n, t);
-  // small per-thread state (register pressure): compacted hit points, the hits' octahedral uv and a hit mask
-  var Lh = vec3f(0.); var nh = 0.; var hit = 0u;
+  // small per-thread state (register pressure): compacted hit points, the hits' octahedral uv and hit masks
+  var Lh = vec3f(0.); var nh = 0.; var hit = 0u; var hitb = 0u;
   let inloop = (VSKIP & 64u) != 0u;
   var hq: array<vec3f, 16>; var nq = 0;   // hits, shaded after the loop (see below)
-  var huv: array<vec2f, 16>;
-  let rf = f32(lvl.a[lv].x);
+  var huv: array<vec2f, 16>;   // the hits' octahedral uv in [0, 1]
+  var hw: array<f32, 16>;      // compacted hits' weights (1 outside a band)
   // The rays start where the field clears trace()'s hit tolerance (.002) twice over. Near a concave edge the offset
   // pixel pn can lie within it of the other face (the bias exceeds its height above it, or the trilinear field reads
   // short of the true distance there), and every ray would hit at t = 0 and return the radiance of the pixel's own spot.
@@ -323,9 +340,13 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
     let d = normalize(t * (r * cos(ph)) + b * (r * sin(ph)) + n * sqrt(max(1. - u, 0.)));
     var h = -1.;
     if ((VSKIP & 512u) == 0u) { h = trace(ro, d, 0., d0); }
-    if (h >= 0.) {
-      if (inloop) { Lh += near_hit_radiance(ro + d * h); } else { hq[nq] = ro + d * h; nq++; }
-      nh += 1.; hit |= 1u << u32(i); huv[i] = clamp((oct_enc(d) * .5 + .5) * rf, vec2f(.5), vec2f(rf - .5));
+    let ina = h >= 0. && h < da; let inb = h >= 0. && nl.w > 0. && h < db;
+    let wh = select(0., 1. - nl.w, ina) + select(0., nl.w, inb);
+    if (wh > 0.) {
+      if (inloop) { Lh += wh * near_hit_radiance(ro + d * h); } else { hq[nq] = ro + d * h; hw[nq] = wh; nq++; }
+      nh += wh; huv[i] = oct_enc(d) * .5 + .5;
+      if (ina) { hit |= 1u << u32(i); }
+      if (inb) { hitb |= 1u << u32(i); }
     }
   }
   // shade the hits in a compacted loop (k-th hit of every pixel together) instead of inside the
@@ -352,7 +373,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
           L += alb / PI * Ed;
         }
       }
-      Lh += L;
+      if (k >= 0) { Lh += hw[k] * L; } else { Lh += L; }
     }
   } else if (!inloop) {
     // direct_light (the shadow marches) for ONE hit per pixel per frame, chosen uniformly by rot3
@@ -367,9 +388,9 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
       if (dot(mat.alb, mat.alb) > 0.) {
         let sn = hit_normal(q, ms.x, md.x); let sp = q + sn * .01;
         if ((VSKIP & 8u) == 0u) { L += mat.alb / PI * irr_at(sp, sn, false); }
-        if (k == js) { jp = sp; jn = sn; ja = mat.alb / PI * f32(nq); }
+        if (k == js) { jp = sp; jn = sn; ja = mat.alb / PI * f32(nq) * hw[k]; }
       }
-      Lh += L;
+      Lh += hw[k] * L;
     }
     for (var k = -1; k < 1; k++) {
       if (k == 0 && dot(ja, ja) == 0.) { break; }
@@ -383,23 +404,43 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
   // the merged radiance the hits occlude (near_open counted it). The hits sample a part of the hemisphere near_open
   // integrates, so their estimate cannot exceed it; where the two disagree (probes whose normals differ from the
   // pixel's, as in a corner, carry near_open's L1-SH ratio but give the hits their own texels) it is capped there.
+  // Across a ring band, each stack's part is capped by its own near_open and the two are crossfaded.
   var Lf = vec3f(0.);
-  if (hit != 0u && (VSKIP & 2048u) == 0u) { Lf = min(PI * rad_level_sum_uv(lv, pn, n, &huv, hit, nr) / f32(nr), near_open(lv, pn, n).rgb); }
+  if ((VSKIP & 2048u) == 0u) {
+    var uv: array<vec2f, 16>;
+    for (var s = 0; s < 2; s++) {
+      let lv = select(nl.a, nl.b, s == 1); let sel = select(hit, hitb, s == 1); let wt = select(1. - nl.w, nl.w, s == 1);
+      if (sel == 0u || wt <= 0.) { continue; }
+      let rf = f32(lvx.a[lv].x);
+      for (var i = 0; i < 16; i++) { if (i >= nr) { break; } uv[i] = clamp(huv[i] * rf, vec2f(.5), vec2f(rf - .5)); }
+      Lf += wt * min(PI * rad_level_sum_uv(lv, pn, n, &uv, sel, nr) / f32(nr), near_open(lv, pn, n).rgb);
+    }
+  }
   return PI * Lh / f32(nr) - Lf;
 }
 fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {
-  let d0 = vu.near_dist.x * near_level_start(near_level(pn, i32(vu.near.z))); var occ = 0.;
+  let nl = near_levels(pn, i32(vu.near.z));
+  let d0 = vu.near_dist.x * mix(near_level_start(nl.a), near_level_start(nl.b), nl.w); var occ = 0.;
   for (var k = 1; k <= 5; k++) { let h = d0 * f32(k) / 5.; occ += clamp((h - map_d(pn + n * h)) / h, 0., 1.); }
   return 1. - .5 * occ / 5.;
 }
 fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   // pixels on moving objects use the probes (mover_at; the near trace's misses read level-1 probes, which
   // floating objects don't have), and so do dynamic objects without mover probes (see README).
-  if (vu.near.x == 0u || lvl.num.x < 2 || mover_at(p, n) || scene_dynamic(p).x < .01) { return irr_at(pn, n, true); }
+  if (vu.near.x == 0u || nls() < 2 || mover_at(p, n) || scene_dynamic(p).x < .01) { return irr_at(pn, n, true); }
   if (vu.near.x == 2u) { return irr_at(pn, n, true) * sdf_ao(pn, n); }
   let fr = select(5.588238 * f32(vu.misc.x % 64u), 0., (VSKIP & 128u) != 0u); var occ: f32;
   var U = vec3f(0.); var cov = 1.;   // open merged irradiance, and its probes' coverage (near_open)
-  if ((VSKIP & 2048u) == 0u) { let u = near_open(near_level(pn, i32(vu.near.z)), pn, n); U = u.rgb; cov = u.w; }
+  if ((VSKIP & 2048u) == 0u) {
+    // across a ring band both stacks' near levels, crossfaded (one near_open call site)
+    let nl = near_levels(pn, i32(vu.near.z));
+    var u = vec4f(0.);
+    for (var s = 0; s < 2; s++) {
+      if (s == 1 && nl.w <= 0.) { continue; }
+      u += select(1. - nl.w, nl.w, s == 1) * near_open(select(nl.a, nl.b, s == 1), pn, n);
+    }
+    U = u.rgb; cov = u.w;
+  }
   var E: vec3f;   // contact term
   if (vu.near_dist.y > .5) {
     hist[2u * npx() + g_di] = vec4f(pn, pack_n(n));          // traced by near_main after this pass (read next frame)

@@ -24,11 +24,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   var idx = array<f32, 8>(-1., -1., -1., -1., -1., -1., -1., -1.);
   var w: array<f32, 8>; var wv: array<f32, 8>;
   var sw = 0.; var sv = 0.;
-  if (J < lvl.num.x) {
-    let s = lvl.c[J].x; let g = (P - frame.grid_min.xyz) / s - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+  // world level J of ring stack 0
+  let JE = J;
+  if (J < nls()) {
+    let s = lvx.c[JE].x; let g = (P - lvx.d[JE].xyz) / s - .5; let b = vec3i(floor(g)); let f = g - floor(g);
     for (var j = 0; j < 8; j++) {
       let oo = vec3i(j & 1, (j >> 1) & 1, j >> 2);
-      let pk = cell_probe(J, b + oo);
+      let pk = cell_probe(JE, b + oo);
       let tw = mix(1. - f, f, vec3f(oo)); let tri = tw.x * tw.y * tw.z;
       idx[j] = f32(pk); w[j] = select(0., tri, pk >= 0); wv[j] = w[j];
       if (pk >= 0) {
@@ -38,7 +40,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       sw += w[j]; sv += wv[j];
     }
   }
-  link[o + 6] = vec4f(f32(J), select(0., 1., sw <= 0.), 0., 0.);
+  link[o + 6] = vec4f(f32(JE), select(0., 1., sw <= 0.), 0., 0.);
   for (var j = 0; j < 8; j++) {
     w[j] = select(0., w[j] / sw, sw > 0.);
     w[j] = select(w[j], wv[j] / sv, sv > 0.);

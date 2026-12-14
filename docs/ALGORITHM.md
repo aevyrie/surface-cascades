@@ -77,6 +77,64 @@ edge, so surfaces just outside the bounds use the outermost probes.
 - **E5, probe placement bias.** The probe offset and the primary-hit bias move the estimate off the surface
   (contact darkening, light creeping under occluders).
 
+### Probe rings
+
+A level's probes cost rᵢ² = 16·4ⁱ texels each, and a level covering an area A at spacing sᵢ holds A/sᵢ² of them,
+so every level costs the same, ∝ A/s₀², when all levels cover the same area. That area cannot be the world: a
+4 km plane at s₀ = 6.25 cm is ~4·10⁹ level-0 probes. Nor can coarser levels simply reach farther (level i over
+k·sᵢ around the camera): the count per level is then constant and the texels grow 4× per level.
+
+So far surfaces restart the cascade at a coarser spacing (`rings.rs`). Stack j is the whole cascade scaled by 2ʲ:
+base spacing s_b = s₀·2ʲ, intervals from l₀·2ʲ, r = 4·2ᵏ at its level k, each level on the plain cascade's lattice.
+Lookups read stack j inside its selection box, the camera ± K·s_b. K is the distance, in base cells, at which a
+base cell projects to the probe footprint lodPx (`viewer::PROBE_PX`, 6 pixels; the LOD below uses the same
+constant): K = H / (lodPx · 2·tan(fov/2)) at view height H, so a stack covers the distances where its base spacing
+is the finest the screen can resolve, and the next stack takes over where the screen shrinks it below lodPx. Across a band of 2 s_b inside each
+face of box j (faces beyond the scene bounds are open), every lookup crossfades to stack j+1: irradiance, radiance,
+the cached direct light at probe-ray hits, and the viewer's near trace (it traces to the farther of the two stacks'
+near distances, counts each hit for each stack whose distance it falls within, and mixes the two stacks' merged
+radiance with the band weight). No lookup switches stacks at a box face; the box moves with the camera, so a fixed
+point fades between stacks as the camera moves. Within a stack the camera-distance LOD (below) picks the level.
+A stack's top level merges into the next stack's top level (the same r, twice the spacing), so the far field keeps
+the top level's angular resolution, as in the plain cascade; the last stack's top traces to the scene's diagonal.
+Stacks are added until a box reaches across the scene; a scene within K·s₀ is one stack, the plain cascade.
+
+Each level of a stack stores probes in a window of its cells around the camera: the box, its band and a cell of
+trilinear support at level 0, a parent cell wider per level up (every probe's parents are stored), plus two cells of
+slack. The window moves by whole cells when the camera is more than two base cells (at least ¾ of its own cell) off
+its centre; an axis it spans whole stays put. Each (stack, level) pair thus holds about (2K)² × surface density
+probes with the same texel count, so probe memory, the probe count the scheduler walks and the cascade passes grow
+with the number of stacks, log₂(scene size / K·s₀), not with the scene's area.
+
+A level whose intervals end inside the box, l₀/s₀·(2ᵏ⁺¹ − 1) ≤ K, is view-limited: its window stores only the
+cells inside the camera's frustum dilated by 3 of its cells (freed a cell beyond that): only lookups near visible
+surfaces read it, and light from beyond the box reaches it through the first level whose intervals do, which is
+stored all round. The window refits when the view has turned or moved by a cell at its edge, so 2 cells of margin
+(trilinear support and the parents' support) always remain; a refit relinks only the slots it changed. A lookup or a
+merge that finds no probe of a level at a point takes the next level of the stack up, the same fallback as at a
+window's edge. Cells that enter are new slots like any
+other (below): every slice is due, so they trace and merge their parents in the frame they enter.
+
+Each window keeps a fixed pool of probe slots (1.25× its first fill, 16 spare at least) and a toroidal cell index
+(world cell a at a mod dims, offset per level in the shaders), so a move frees the slots of the cells that left,
+snaps the cells that entered against the CPU distance field by the same per-cell rule as above (a cell's probe
+depends only on the field at it and at its neighbour along the normal), relinks that level and the levels that
+merge into it, and uploads only their slots, index, links and origin; nothing is reordered and no radiance moves.
+Cells enter outside every box a lookup reads, and new slots count as newly active probes, which the scheduler
+always updates: they trace their own interval and merge their parents' radiance before the camera comes close
+enough to read them.
+
+Level entries are numbered stack · levels + level. Every stack's level 0 comes first in the global probe order (they
+carry the light visibility cache, each proving over its own spacing, and the irradiance pass), the others after
+(near-field tiles). Probes of stack j > 0 deep inside box j − 1 (past its band and two cells) update only as linker
+parents. Stack j's top level would have the spacing and direction count of stack j+1's level below its top, and its
+rays would reach the scene diagonal. So below the last stack the top level is empty: stack j's next-to-top level
+merges into stack j+1's next-to-top level instead (same directions, so one parent texel per child texel), whose
+window covers it and whose radiance already carries the far field. Only the last stack's top level traces to the
+scene diagonal. The specular lobe's levels run up to its stack's top; a lobe narrower than that traces its cone to
+the end of the ray. Mover probes merge into stack 0 (its top level, where empty, is stack 1's level of that spacing).
+With RINGS=0 a scene whose level-0 grid fits 2²⁴ cells is one fixed stack over its bounds, for identity checks.
+
 ## Near field (per pixel)
 
 Probes are too coarse for contact lighting. The pixel is cascade level −1: it covers [0, t_k), where k is the
@@ -109,7 +167,8 @@ the world level they merge into, and they are re-linked to world parents every f
 
 ## Scheduling and time
 
-Level i updates within camera range R·2ⁱ, round-robin every rateⁱ frames (`lod.rs`). R is where the level-0
+A level of spacing s₀·2ᴸ (in any ring stack) updates within camera range R·2ᴸ, round-robin every rateⁱ frames at
+its stack's level i (`lod.rs`). R is where the level-0
 spacing s₀ projects to `lodPx` pixels (6): R = s₀·H / (lodPx · 2·tan(fov/2)), so each level covers the same
 screen footprint at any scene scale or resolution. Probes that no visible pixel
 reads update less often. Each probe is scheduled in slices of its directions: at most 64 directions each, at least

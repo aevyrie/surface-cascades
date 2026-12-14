@@ -860,7 +860,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         near_hist: NEAR_HIST_DEFAULT,
         primary_sdf: o.primary_sdf,
         lod: o.lod.unwrap_or(true),
-        lod_px: o.lod_px.unwrap_or(6.0),
+        lod_px: o.lod_px.unwrap_or(PROBE_PX),
         lod_rr: o.lod_rr.unwrap_or(0),
         lod_vis: o.lod_vis.unwrap_or(4),
         lod_rate: o.lod_rate.unwrap_or(2.0),
@@ -1091,6 +1091,16 @@ fn orbit(
 
 /// window size (logical px) of interactive runs; headless runs render at this size unless `--headless-res` set one
 pub static HEADLESS_RES_SET: std::sync::OnceLock<UVec2> = std::sync::OnceLock::new();
+/// Target probe footprint (px): a level is read out to the distance where its spacing projects to this many pixels
+/// (the camera-distance LOD), and a ring stack's selection box reaches that distance for its base spacing.
+pub const PROBE_PX: f32 = 6.0;
+
+/// Ring selection half-extent in base cells (rings.rs): the distance, in base spacings, at which a spacing projects to
+/// `px` pixels on an output of `h` pixels' height with vertical field of view `yfov`.
+pub fn ring_k(px: f32, h: f32, yfov: f32) -> f32 {
+    h / (px * 2.0 * (yfov * 0.5).tan())
+}
+
 pub fn headless_res() -> UVec2 {
     *HEADLESS_RES_SET.get().unwrap_or(&UVec2::new(1280, 800))
 }

@@ -15,11 +15,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let t = i / (RN * RN); if (t >= nu.list.y) { return; }
   let j = i % (RN * RN); let uv = vec2u(j % RN, j / RN);
   let g = i32(work[nu.list.x + t] >> 1u);
-  var lv = 0; for (var l = 1; l < lvl.num.x; l++) { if (g >= lvl.a[l].z) { lv = l; } }
-  let A = lvl.a[lv]; let k = g - A.z; let r = A.x; let b = max(r / i32(RN), 1);
+  let lv = entry_of(g);
+  let A = lvx.a[lv]; let k = g - A.z; let r = A.x; let b = max(r / i32(RN), 1);
   let d = oct_dec((vec2f(uv) + .5) / f32(RN) * 2. - 1.);
   var q: vec3f;
-  let tt = trace_i(g_pn[g].xyz, d, 0., lvl.c[lv].y, &q);
+  let tt = trace_i(g_pn[g].xyz, d, 0., lvx.c[lv].y, &q);
   var L = vec3f(0.);
   if (tt >= 0.) { L = shade_hit(q); }
   else {

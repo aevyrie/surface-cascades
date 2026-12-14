@@ -1,7 +1,7 @@
 #![recursion_limit = "256"]
 //! Surface-attached radiance cascades, a real-time GI renderer on Bevy.
 //!
-//! Pipeline: scene → sdf → snapper → linker → solver → viewer.
+//! Pipeline: scene → sdf → rings (snapper, linker) → solver → viewer.
 //! Usage: `cargo run --release -- --scene test-room [--scale 1.0] [--novsync]`
 
 mod assets;
@@ -23,6 +23,7 @@ mod scenes;
 mod sdf;
 mod shaders;
 mod snapper;
+mod rings;
 mod solver;
 mod state;
 mod taa;
@@ -365,18 +366,28 @@ fn run(args: Args) {
         return; // debug: SDF bake (+ SDF_SLICES dumps) without opening a window
     }
     let t0 = bevy::platform::time::Instant::now();
-    let levels = snapper::place_probes(&*sdf.sdf, &scene.bounds, &scene.probes);
-    let t1 = bevy::platform::time::Instant::now();
-    let links = linker::link_parents(&levels, &scene.bounds);
-    let t2 = bevy::platform::time::Instant::now();
-    let build_ms = (t2 - t0).as_secs_f64() * 1e3;
+    // probe rings around the initial camera (rings.rs): snapped and linked
+    // its stacks' boxes reach where their base spacing projects to the target footprint (at the output height)
+    let k = viewer::ring_k(args.opts.lod_px.unwrap_or(viewer::PROBE_PX), viewer::headless_res().y as f32, scene.camera.yfov);
+    let view = {
+        let c = &scene.camera;
+        let eye = c.eye.unwrap_or_else(|| c.target + c.dist * bevy::math::Vec3::new(c.yaw.sin() * c.pitch.cos(), c.pitch.sin(), c.yaw.cos() * c.pitch.cos()));
+        let fw = (c.target - eye).normalize_or(bevy::math::Vec3::NEG_Z);
+        let rt = fw.cross(bevy::math::Vec3::Y).normalize_or(bevy::math::Vec3::X);
+        let res = viewer::headless_res().as_vec2();
+        rings::View { eye, fw, rt, up: rt.cross(fw), tan_h: (c.yfov * 0.5).tan(), aspect: res.x / res.y }
+    };
+    let rings = rings::RingSet::new(&*sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view));
+    let build_ms = t0.elapsed().as_secs_f64() * 1e3;
     println!(
-        "probe build {build_ms:.0} ms (snap {:.0} ms, link {:.0} ms); probes per level: {:?}",
-        (t1 - t0).as_secs_f64() * 1e3,
-        (t2 - t1).as_secs_f64() * 1e3,
-        levels.iter().map(|l| l.n()).collect::<Vec<_>>()
+        "probe build {build_ms:.0} ms; {} ring stacks of {} levels (K {:.1} cells); probes per level: {:?}; slots {}",
+        rings.stacks(),
+        rings.nls,
+        rings.k,
+        rings.entries.iter().map(|e| e.count()).collect::<Vec<_>>(),
+        rings.entries.iter().map(|e| e.cap()).sum::<usize>()
     );
-    let mut init = solver::build_init(&scene, sdf, &levels, links);
+    let mut init = solver::build_init(&scene, sdf, rings);
     init.ref_opts = args.ref_opts;
     init.vskip = args.vskip;
     let bench_mode = args.opts.bench.is_some();

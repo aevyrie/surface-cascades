@@ -127,9 +127,9 @@ fn vis_moved(i: u32) -> u32 {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let A = lvl.a[0];
-  if (i32(gid.x) >= A.w) { return; }
-  let k = A.z + i32(gid.x);
+  // the base probes (every ring stack's level 0: global 0 .. lvx.st.z), each at its own stack's spacing
+  if (i32(gid.x) >= lvx.st.z) { return; }
+  let k = i32(gid.x); let sk = lvx.c[entry_of(k)].x;
   let F = u32(frame.sun_col.w);
   let n = min(frame.num_lights, MAX_LIGHTS); let nr = min(frame.num_rects.x, MAX_RECTS);
   let recent = !(frame.lod2.x > 0.) || u32(frame.lod2.w) <= VIS_HOLD;
@@ -143,7 +143,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     for (var i = 0u; i < VIS_N_LIGHTS; i++) { if (vis_moved(i) > st) { stale |= 1u << i; } }
   }
   if (stale != 0u) {
-    let rho = VIS_RHO * lvl.c[0].x;
+    let rho = VIS_RHO * sk;
     var bits = 0u;
     for (var i = 0u; i < VIS_N_LIGHTS; i++) {
       if ((i >= n && i < 8u) || i >= 9u + nr) { continue; }
@@ -162,12 +162,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let sf = g_need[vis_at(k, 1)];
   var w3 = unpack2x16float(g_need[vis_at(k, 3)]);
   if (sf == 0u || (gid.x + F) % VIS_PERIOD == 0u || sf < frame.num_rects.z) {
-    let E = direct_light_m(P, nk, ~dm & ~near_lights(P) & ((1u << VIS_N_LIGHTS) - 1u));
+    let E = direct_light_m(P, nk, ~dm & ~near_lights(P, sk) & ((1u << VIS_N_LIGHTS) - 1u));
     g_need[vis_at(k, 2)] = pack2x16float(E.rg); w3.x = E.b;
     g_need[vis_at(k, 1)] = F;
   }
   if (dm != 0u) {
-    let E = direct_light_m(P, nk, dm & ~near_lights(P));
+    let E = direct_light_m(P, nk, dm & ~near_lights(P, sk));
     g_need[dyn_at(k, 1)] = pack2x16float(E.rg); w3.y = E.b;
     g_need[dyn_at(k, 0)] = F;
   }

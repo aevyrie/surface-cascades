@@ -132,6 +132,7 @@ fn prepare_gi(
 
     if !f.freeze {
         let lp = crate::solver::LodParams {
+            view: Some(crate::rings::View { eye: f.eye, fw: f.fw, rt: f.rt, up: f.up, tan_h: f.tan_h, aspect: f.res.x as f32 / f.res.y.max(1) as f32 }),
             on: f.lod,
             cam: f.eye.to_array(),
             r: f.lod_r,

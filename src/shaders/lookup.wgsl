@@ -19,12 +19,30 @@ fn oct_enc(v0: vec3f) -> vec2f {
   if (v.z >= 0.) { return v.xy; }
   return (1. - abs(v.yx)) * select(vec2f(-1.), vec2f(1.), v.xy >= vec2f(0.));
 }
-// Global probe index of grid cell c in level lv, or -1. Cells past the grid clamp to its edge, so surfaces just
-// outside the probe bounds use the outermost probes.
+// ---- ring stacks (rings.rs): level entry e = stack · nls + level; stack j is the cascade scaled by 2^j inside box j.
+// Points read the finest stack whose box holds them, crossfading to the next across the band inside each box face.
+fn nls() -> i32 { return lvx.st.x; }
+// a stack's top level entry
+fn stack_top(e: i32) -> i32 { let b = e - e % nls(); return min(b + nls() - 1, lvl.num.x - 1); }
+// (stack, weight of the next stack) at p
+fn ring_pick(p: vec3f) -> vec2f {
+  let ns = lvx.st.y;
+  for (var j = 0; j < ns; j++) {
+    let lo = lvx.ring_lo[j]; let hi = lvx.ring_hi[j];
+    let m3 = min(p - lo.xyz, hi.xyz - p); let m = min(m3.x, min(m3.y, m3.z));
+    if (m >= lo.w || j == ns - 1) { return vec2f(f32(j), 0.); }
+    if (m > 0.) { return vec2f(f32(j), 1. - m / lo.w); }
+  }
+  return vec2f(f32(ns - 1), 0.);
+}
+// Global probe index of window cell c of level entry lv, or -1. Cells past the level's lattice over the scene bounds
+// clamp to its edge, so surfaces just outside the probe bounds use the outermost probes; cells outside the window have
+// none.
 fn cell_probe(lv: i32, c0: vec3i) -> i32 {
-  let B = lvl.b[lv];
-  let c = clamp(c0, vec3i(0), B.xyz - 1);
-  let k = g_index(B.w + c.x + B.x * (c.y + B.y * c.z));
+  let B = lvx.b[lv];
+  let c = clamp(c0, lvx.lo[lv].xyz, lvx.hi[lv].xyz);
+  if (any(c < vec3i(0)) || any(c >= B.xyz)) { return -1; }
+  let k = g_index(cell_off(lv, c));
   if (g_mark != 0u && k >= 0) { g_need[4 * k + i32(g_mark) - 1] = u32(frame.lod2.w); }
   if (k >= 0) { watch_read(k); }
   return k;
@@ -41,9 +59,9 @@ fn sh_irr(g: i32, n: vec3f) -> vec3f { return sh_eval(probe_data(g, 1).rgb, prob
 // first, each taking the share its trilinear weight (preferring probes in front of the surface) covers, up to .15.
 fn irr_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
   var E = vec3f(0.); var rest = 1.;
-  for (var lv = lv0; lv < lvl.num.x; lv++) {
-    let s = lvl.c[lv].x;
-    let g = (p - frame.grid_min.xyz) / s - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+  for (var lv = lv0; lv <= stack_top(lv0); lv++) {
+    let s = lvx.c[lv].x;
+    let g = (p - lvx.d[lv].xyz) / s - .5; let b = vec3i(floor(g)); let f = g - floor(g);
     var acc = vec3f(0.); var ws = 0.;
     for (var j = 0; j < 8; j++) {
       let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
@@ -64,8 +82,8 @@ fn irr_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
 // probes well behind the surface plane. k < 0: no probe there. Irradiance and hits' direct light both read through it.
 struct ProbeW { k: i32, w: f32, tri: f32 }
 fn probe_w(lv: i32, p: vec3f, n: vec3f, j: i32) -> ProbeW {
-  let s0 = lvl.c[lv].x;
-  let g = (p - frame.grid_min.xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+  let s0 = lvx.c[lv].x;
+  let g = (p - lvx.d[lv].xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);
   let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
   let k = cell_probe(lv, b + o); if (k < 0) { return ProbeW(-1, 0., 0.); }
   let pp = g_pn[k].xyz; let pn = g_pn[lvl.num.y + k].xyz;
@@ -92,31 +110,46 @@ fn irr_lv(lv: i32, p: vec3f, n: vec3f, vis: bool) -> vec3f {
   if (wr < .1) { E = mix(irr_fallback(p, n, lv), E, wr / .1); }
   return E;
 }
-// Camera-relative LOD: level i is kept up to date within R·2^i of the camera; lookups read the
+// Camera-relative LOD: spacing level L (s = s0·2^L) is kept up to date within R·2^L of the camera; lookups read the
 // finest level whose range covers p, blending to the next over the last `band` of the range. 0 when LOD is off.
 fn lod_level(p: vec3f) -> f32 {
   if (frame.lod2.x == 0.) { return 0.; }
   let d = length(p - frame.lod.xyz); var Ri = frame.lod.w; let band = frame.lod2.y;
-  for (var i = 0; i < MAXLV; i++) {
-    if (i >= lvl.num.x - 1) { return f32(i); }
+  for (var i = 0; i < 24; i++) {
     if (d < Ri) { return f32(i) + smoothstep(Ri * (1. - band), Ri, d); }
     Ri *= 2.;
   }
-  return f32(lvl.num.x - 1);
+  return 24.;
 }
-// Cascade-0 irradiance (or, with LOD, the finest active level at p, blended across range boundaries).
-fn irr_at(p: vec3f, n: vec3f, vis: bool) -> vec3f {
-  let lo = lod_level(p); let la = i32(lo); let fb = lo - f32(la);
-  var E = irr_lv(la, p, n, vis);
-  if (fb > .001) { E = mix(E, irr_lv(min(la + 1, lvl.num.x - 1), p, n, vis), fb); }
-  return mover_irr(p, n, E);
+// Irradiance at p (normal n) from the ring stack ring_pick selects and, across its band, the next one (weight rp.y);
+// in stack j its level L - j (clamped to the stack), blended to the next level by the fraction, for the LOD spacing
+// level L (base: L = 0, every stack's level 0). Up to four (stack, level) terms through one irr_lv call site (GPU
+// compilers inline every call).
+fn irr_terms(p: vec3f, n: vec3f, vis: bool, base: bool) -> vec3f {
+  let rp = ring_pick(p); var L = 0.;
+  if (!base) { L = lod_level(p); }
+  var E = vec3f(0.);
+  for (var q = 0; q < 4; q++) {
+    let t = q >> 1u; let hi = (q & 1) == 1;
+    if (t == 1 && rp.y <= .001) { continue; }
+    let ws = select(select(1. - rp.y, 1., rp.y <= .001), rp.y, t == 1);
+    let j = i32(rp.x) + t; let b = j * nls(); let top = stack_top(b);
+    let lo = clamp(L - f32(j), 0., f32(top - b)); let la = i32(lo); let fb = lo - f32(la);
+    if (hi && fb <= .001) { continue; }
+    let wl = select(select(1. - fb, 1., fb <= .001), fb, hi);
+    E += ws * wl * irr_lv(min(b + la + select(0, 1, hi), top), p, n, vis);
+  }
+  return E;
 }
+// Cascade-0 irradiance (or, with LOD, the finest active level at p, blended across range and ring boundaries).
+fn irr_at(p: vec3f, n: vec3f, vis: bool) -> vec3f { return mover_irr(p, n, irr_terms(p, n, vis, false)); }
 
 // Debug helpers: usable cascade-0 probes around p, and the nearest probe's normal.
 fn probe_count_at(p: vec3f, n: vec3f, vis: bool) -> i32 {
-  let g = (p - frame.grid_min.xyz) / lvl.c[0].x - .5; let b = vec3i(floor(g)); var cnt = 0;
+  let e = i32(ring_pick(p).x) * nls();
+  let g = (p - lvx.d[e].xyz) / lvx.c[e].x - .5; let b = vec3i(floor(g)); var cnt = 0;
   for (var j = 0; j < 8; j++) {
-    let k = cell_probe(0, b + vec3i(j & 1, (j >> 1) & 1, j >> 2)); if (k < 0) { continue; }
+    let k = cell_probe(e, b + vec3i(j & 1, (j >> 1) & 1, j >> 2)); if (k < 0) { continue; }
     let pp = g_pn[k].xyz; if (dot(n, g_pn[lvl.num.y + k].xyz) <= 0.) { continue; }
     if (vis) { let a = p + n * .02; let dv = pp - a; let L = length(dv); if (L > .02 && trace(a, dv / L, 0., L - .01) >= 0.) { continue; } }
     cnt++;
@@ -124,9 +157,10 @@ fn probe_count_at(p: vec3f, n: vec3f, vis: bool) -> i32 {
   return cnt;
 }
 fn probe_normal_at(p: vec3f) -> vec3f {
-  let g = (p - frame.grid_min.xyz) / lvl.c[0].x - .5; let b = vec3i(floor(g)); var best = 1e9; var r = vec3f(0.);
+  let e = i32(ring_pick(p).x) * nls();
+  let g = (p - lvx.d[e].xyz) / lvx.c[e].x - .5; let b = vec3i(floor(g)); var best = 1e9; var r = vec3f(0.);
   for (var j = 0; j < 8; j++) {
-    let k = cell_probe(0, b + vec3i(j & 1, (j >> 1) & 1, j >> 2)); if (k < 0) { continue; }
+    let k = cell_probe(e, b + vec3i(j & 1, (j >> 1) & 1, j >> 2)); if (k < 0) { continue; }
     let d = length(g_pn[k].xyz - p); if (d < best) { best = d; r = g_pn[lvl.num.y + k].xyz; }
   }
   return r;
@@ -351,13 +385,14 @@ const VIS_RHO: f32 = 1.;
 // (blocked bits, frame tested) of the nearest level-0 probe within VIS_RHO spacings of ro ((0, 0): none)
 fn vis_word(ro: vec3f) -> vec2u {
   if (!VIS_CACHE) { return vec2u(0u); }
-  let s = lvl.c[0].x; let B = lvl.b[0];
-  let b = vec3i(floor((ro - frame.grid_min.xyz) / s - .5));
+  // stack ring_pick's: the proof holds for any probe within VIS_RHO of its spacing, so no blend is needed
+  let e = i32(ring_pick(ro).x) * nls(); let s = lvx.c[e].x; let B = lvx.b[e];
+  let b = vec3i(floor((ro - lvx.d[e].xyz) / s - .5));
   var best = VIS_RHO * VIS_RHO * s * s; var kb = -1;
   for (var j = 0; j < 8; j++) {
     let c = b + vec3i(j & 1, (j >> 1) & 1, j >> 2);
     if (any(c < vec3i(0)) || any(c >= B.xyz)) { continue; }
-    let k = g_index(B.w + c.x + B.x * (c.y + B.y * c.z)); if (k < 0) { continue; }
+    let k = g_index(cell_off(e, c)); if (k < 0) { continue; }
     let d = g_pn[k].xyz - ro; let d2 = dot(d, d);
     if (d2 <= best) { best = d2; kb = k; }
   }
@@ -420,19 +455,19 @@ fn direct_light_m(p: vec3f, n: vec3f, mask: u32) -> vec3f {
 // 2D/(a² + D²) per metre: over the interpolation footprint of a level-0 probe (about 2 s₀ from it) it changes by
 // 4 s₀·D/(a² + D²), so interpolated from probes it is good to a quarter where (a² + D²)/D ≥ NEAR_LIGHT = 16 s₀. A
 // small light is near within 16 s₀; one wider than 8 s₀ never is. A probe's cached direct irradiance leaves out the
-// lights near it (near_lights of its position).
+// lights near it (near_lights of its position and spacing s₀: a base probe of ring stack j has s₀·2ʲ).
 const NEAR_LIGHT: f32 = 16.;
-fn light_near(a: f32, D: f32) -> bool { return a * a + D * D < NEAR_LIGHT * lvl.c[0].x * D; }
-// lights (direct_light_m mask bits) near p
-fn near_lights(p: vec3f) -> u32 {
+fn light_near(a: f32, D: f32, s: f32) -> bool { return a * a + D * D < NEAR_LIGHT * s * D; }
+// lights (direct_light_m mask bits) near p, for probes of spacing s
+fn near_lights(p: vec3f, s: f32) -> u32 {
   var m = 0u;
   for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) {
-    if (light_near(frame.light_pos_r[i].w, length(frame.light_pos_r[i].xyz - p))) { m |= 1u << i; }
+    if (light_near(frame.light_pos_r[i].w, length(frame.light_pos_r[i].xyz - p), s)) { m |= 1u << i; }
   }
   for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
     let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
     let a = sqrt(length(cross(e1, e2)) / PI);
-    if (light_near(a, length(frame.rects[4u * i].xyz + .5 * (e1 + e2) - p))) { m |= 1u << (9u + i); }
+    if (light_near(a, length(frame.rects[4u * i].xyz + .5 * (e1 + e2) - p), s)) { m |= 1u << (9u + i); }
   }
   return m;
 }
@@ -448,19 +483,26 @@ fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
   let dm = frame.num_rects.y;
   var ws = 0.; var wd = 0.; var wn: array<f32, 13>;
   if (VIS_CACHE && frame.direct != 0u) {
+    // the base probes of the stack(s) ring_pick selects, crossfaded over the band like irr_at
     let ro = p + n * .01; var E = vec3f(0.); var Ed = vec3f(0.);
     var mn = 0u;
-    for (var j = 0; j < 8; j++) {
-      let q = probe_w(0, ro, n, j); if (q.k < 0 || q.w <= 0.) { continue; }
-      let near = near_lights(g_pn[q.k].xyz);
-      let cs = g_need[vis_at(q.k, 1)] >= max(frame.num_rects.z, 1u);
-      let cd = dm != 0u && g_need[dyn_at(q.k, 0)] >= max(frame.num_rects.w, 1u);
-      if (cs) { E += q.w * vis_direct(q.k); ws += q.w; }
-      if (cd) { Ed += q.w * vis_dyn(q.k); wd += q.w; }
-      let nm = near & (select(0u, ~dm, cs) | select(0u, dm, cd));
-      if (nm != 0u) {
-        mn |= nm;
-        for (var i = 0u; i < 13u; i++) { if ((nm & (1u << i)) != 0u) { wn[i] += q.w; } }
+    let rp = ring_pick(ro);
+    for (var t = 0; t < 2; t++) {
+      let wt = select(1. - rp.y, rp.y, t == 1); if (wt <= 0.) { continue; }
+      let e = (i32(rp.x) + t) * nls();
+      for (var j = 0; j < 8; j++) {
+        let q0 = probe_w(e, ro, n, j); if (q0.k < 0 || q0.w <= 0.) { continue; }
+        let k = q0.k; let w = wt * q0.w;
+        let near = near_lights(g_pn[k].xyz, lvx.c[e].x);
+        let cs = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u);
+        let cd = dm != 0u && g_need[dyn_at(k, 0)] >= max(frame.num_rects.w, 1u);
+        if (cs) { E += w * vis_direct(k); ws += w; }
+        if (cd) { Ed += w * vis_dyn(k); wd += w; }
+        let nm = near & (select(0u, ~dm, cs) | select(0u, dm, cd));
+        if (nm != 0u) {
+          mn |= nm;
+          for (var i = 0u; i < 13u; i++) { if ((nm & (1u << i)) != 0u) { wn[i] += w; } }
+        }
       }
     }
     if (ws >= .1) {
@@ -488,10 +530,10 @@ fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
 // rgb = merged radiance [start_lv, inf), a = fraction of rays that hit inside [start_lv, end_lv].
 fn rad_texel(base: i32, r: i32, c: vec2i) -> vec4f { return rad_unpack(g_rad[base + c.y * r + c.x]); }
 fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec4f {
-  let A = lvl.a[lv]; let r = A.x; let rf = f32(r);
+  let A = lvx.a[lv]; let r = A.x; let rf = f32(r);
   let uv = clamp((oct_enc(dir) * .5 + .5) * rf, vec2f(.5), vec2f(rf - .5)) - .5;
   let i0 = vec2i(floor(uv)); let fu = uv - floor(uv); let i1 = min(i0 + 1, vec2i(r - 1));
-  let g = (p - frame.grid_min.xyz) / lvl.c[lv].x - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+  let g = (p - lvx.d[lv].xyz) / lvx.c[lv].x - .5; let b = vec3i(floor(g)); let f = g - floor(g);
   var acc = vec4f(0.); var ws = 0.;
   for (var j = 0; j < 8; j++) {
     let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
@@ -508,9 +550,21 @@ fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec4f {
 }
 // ---- near trace support ---------------------------------------------------------------------------------------
 // Level whose merged radiance [start_lv, inf) completes the viewer's per-pixel trace over [0, start_lv).
-// Level lmin (normally 1); with LOD at least the finest level kept at p.
-fn near_level(p: vec3f, lmin: i32) -> i32 { return clamp(max(i32(lod_level(p)), lmin), 1, max(lvl.num.x - 1, 1)); }
-fn near_level_start(lv: i32) -> f32 { return lvl.c[lv].y; }
+// Level lmin (normally 1) of stack j; with LOD at least the finest level kept at p.
+fn near_level_j(j: i32, p: vec3f, lmin: i32) -> i32 {
+  let b = j * nls();
+  return b + clamp(max(i32(lod_level(p)) - j, lmin), 1, max(stack_top(b) - b, 1));
+}
+// Near levels at p: (stack ring_pick's level, the next stack's level, the next stack's weight); across the band both
+// are traced and crossfaded like irr_at.
+struct NearLv { a: i32, b: i32, w: f32 }
+fn near_levels(p: vec3f, lmin: i32) -> NearLv {
+  let rp = ring_pick(p); let j = i32(rp.x);
+  let a = near_level_j(j, p, lmin);
+  if (rp.y <= .001) { return NearLv(a, a, 0.); }
+  return NearLv(a, near_level_j(j + 1, p, lmin), rp.y);
+}
+fn near_level_start(lv: i32) -> f32 { return lvx.c[lv].y; }
 fn rad_bilin(base: i32, r: i32, uv0: vec2f) -> vec3f {
   let uv = uv0 - .5; let i0 = vec2i(floor(uv)); let fu = uv - floor(uv); let i1 = min(i0 + 1, vec2i(r - 1));
   return mix(mix(rad_texel(base, r, i0), rad_texel(base, r, vec2i(i1.x, i0.y)), fu.x),
@@ -524,7 +578,7 @@ fn rad_bilin(base: i32, r: i32, uv0: vec2f) -> vec3f {
 struct NearW { k: i32, wa: f32, wb: f32, tri: f32 }
 fn near_w(lv: i32, p: vec3f, n: vec3f, j: i32) -> NearW {
   let q = probe_w(lv, p, n, j); if (q.k < 0) { return NearW(-1, 0., 0., 0.); }
-  return NearW(q.k, q.w, q.tri * smoothstep(-lvl.c[lv].x, 0., dot(g_pn[q.k].xyz - p, n)), q.tri);
+  return NearW(q.k, q.w, q.tri * smoothstep(-lvx.c[lv].x, 0., dot(g_pn[q.k].xyz - p, n)), q.tri);
 }
 // Coverage of the near field's probe terms: their weight over a tenth of the cell's trilinear weight (at most 1). Below
 // full coverage (an outward face over open space, few probes on the surface's side) the viewer blends the near
@@ -537,7 +591,7 @@ fn near_mix(aa: vec3f, wa: f32, ab: vec3f, wb: f32, wt: f32) -> vec3f {
 // Sum of level lv's merged radiance at p (normal n) over the view near trace's selected rays (bitmask sel, i < nd <=
 // 16; their octahedral uv by pointer, clamped to the map's texel centres), with the near field's probe weights.
 fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 16>>, sel: u32, nd: i32) -> vec3f {
-  let A = lvl.a[lv]; let r = A.x;
+  let A = lvx.a[lv]; let r = A.x;
   var aa = vec3f(0.); var wa = 0.; var ab = vec3f(0.); var wb = 0.; var wt = 0.;
   for (var j = 0; j < 8; j++) {
     let q = near_w(lv, p, n, j); let gk = q.k; if (gk < 0) { continue; }

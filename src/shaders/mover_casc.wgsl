@@ -14,7 +14,7 @@
 @group(1) @binding(2) var<storage, read_write> mv_rad: array<vec4f>;
 
 fn parent_rad(lv: i32, g: i32, ds: array<vec3f, 4>) -> vec3f {
-  let A = lvl.a[lv]; let r = A.x; let base = A.y + (g - A.z) * r * r; let rf = f32(r);
+  let A = lvx.a[lv]; let r = A.x; let base = A.y + (g - A.z) * r * r; let rf = f32(r);
   var s = vec3f(0.);
   for (var i = 0; i < 4; i++) { s += rad_bilin(base, r, clamp((oct_enc(ds[i]) * .5 + .5) * rf, vec2f(.5), vec2f(rf - .5))); }
   return s * .25;
@@ -57,7 +57,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let d = normalize(R * oct_dec(uv / rf * 2. - 1.));
   // a top-level probe without world parents (link pass) traces to the end of the world's last interval
   let orphan = j >= J - 1 && link[8 * k + 6].y > .5;
-  let tmin = select(lvl.c[j].y, 0., j == 0); let tmax = select(lvl.c[j].z, lvl.c[lvl.num.x - 1].z, orphan);
+  let tmin = select(lvx.c[j].y, 0., j == 0); let tmax = select(lvx.c[j].z, lvx.c[lvl.num.x - 1].z, orphan);
   var L3 = vec3f(0.); var a = 0.; var q: vec3f;
   let tt = trace_i(P, d, tmin, tmax, &q);
   if (tt >= 0.) { L3 = shade_hit(q); a = 1.; }
@@ -107,7 +107,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
           if (ts >= 0.) { if (bw == 0.) { bq = e + v * ts; } bw += w; continue; }
         }
       }
-      if (top) { L3 += w * parent_rad(J, pk[c], ds); } else { L3 += w * mover_quad(j + 1, pk[c], c2, select(vec3f(0.), mv_loc(2 * k + 1).xyz, j == 0)); }
+      if (top) { L3 += w * parent_rad(i32(link[8 * k + 6].x), pk[c], ds); } else { L3 += w * mover_quad(j + 1, pk[c], c2, select(vec3f(0.), mv_loc(2 * k + 1).xyz, j == 0)); }
     }
     if (bw > 0.) { L3 += bw * shade_hit(bq); a = bw / ws; }
     if (ws > 0.) { L3 /= ws; } else { L3 = sky(d); }

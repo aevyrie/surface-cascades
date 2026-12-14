@@ -40,6 +40,9 @@ pub fn unit_texels(r: u32) -> u32 {
 
 pub struct LodGrid {
     s: f32,
+    /// grid origin, and the box whose probes only serve as linker parents (stacks above the first)
+    min: [f32; 3],
+    inner: Option<([f32; 3], [f32; 3])>,
     cs: f32,
     cd: [usize; 3],
     pos: Vec<[f32; 3]>,
@@ -70,9 +73,39 @@ pub struct LodGrid {
     pub n_woken: usize,
 }
 
+/// chunk edge in cells
+const CHUNK: usize = 8;
+
+/// Probes bucketed by chunk (counting sort): (probe order, per chunk its start in the order).
+fn chunk_order(pos: impl Iterator<Item = [f32; 3]>, n: usize, bmin: [f32; 3], cs: f32, cd: [usize; 3]) -> (Vec<u32>, Vec<u32>) {
+    let n_c = cd[0] * cd[1] * cd[2];
+    let mut cid = vec![0usize; n];
+    let mut cstart = vec![0u32; n_c + 1];
+    for (k, p) in pos.enumerate() {
+        let c: Vec<usize> = (0..3).map(|a| (((p[a] - bmin[a]) / cs).floor().max(0.0) as usize).min(cd[a] - 1)).collect();
+        cid[k] = c[0] + cd[0] * (c[1] + cd[1] * c[2]);
+        cstart[cid[k] + 1] += 1;
+    }
+    for c in 0..n_c {
+        cstart[c + 1] += cstart[c];
+    }
+    let mut fill = cstart[..n_c].to_vec();
+    let mut order = vec![0u32; n];
+    for k in 0..n {
+        order[fill[cid[k]] as usize] = k as u32;
+        fill[cid[k]] += 1;
+    }
+    (order, cstart)
+}
+
 pub struct Lod {
     pub grids: Vec<LodGrid>,
-    bmin: [f32; 3],
+    /// levels per stack (level entry e = stack · nls + level); per entry its parent entry (rings::parent_entry) and
+    /// its child entries
+    nls: usize,
+    parent: Vec<Option<usize>>,
+    children: Vec<Vec<usize>>,
+    s0: f32,
     epoch: i32,
     frame: u32,
     pub last_cam: Option<[f32; 3]>,
@@ -95,34 +128,20 @@ pub struct LodWork {
 
 impl Lod {
     /// `levels`: per level (spacing, probe positions, grid dims); `parents[i]` = 8 parent indices per level-i probe.
-    pub fn new(levels: &[(f32, &[[f32; 4]], [usize; 3], u32)], parents: &[Option<Vec<i32>>], bmin: [f32; 3]) -> Self {
-        let grids = levels
+    pub fn new(levels: &[(f32, &[[f32; 4]], [usize; 3], u32)], parents: &[Option<Vec<i32>>], mins: &[[f32; 3]], inner: &[Option<([f32; 3], [f32; 3])>], nls: usize) -> Self {
+        let grids: Vec<LodGrid> = levels
             .iter()
             .enumerate()
             .map(|(i, &(s, pos, dims, upl))| {
-                const C: usize = 8;
-                let cs = s * C as f32;
-                let cd = dims.map(|d| d.div_ceil(C).max(1));
-                let n_c = cd[0] * cd[1] * cd[2];
+                let bmin = mins[i];
+                let cs = s * CHUNK as f32;
+                let cd = dims.map(|d| d.div_ceil(CHUNK).max(1));
                 let n = pos.len();
-                let mut cid = vec![0usize; n];
-                let mut cstart = vec![0u32; n_c + 1];
-                for (k, p) in pos.iter().enumerate() {
-                    let c: Vec<usize> = (0..3).map(|a| (((p[a] - bmin[a]) / cs).floor().max(0.0) as usize).min(cd[a] - 1)).collect();
-                    cid[k] = c[0] + cd[0] * (c[1] + cd[1] * c[2]);
-                    cstart[cid[k] + 1] += 1;
-                }
-                for c in 0..n_c {
-                    cstart[c + 1] += cstart[c];
-                }
-                let mut fill = cstart[..n_c].to_vec();
-                let mut order = vec![0u32; n];
-                for k in 0..n {
-                    order[fill[cid[k]] as usize] = k as u32;
-                    fill[cid[k]] += 1;
-                }
+                let (order, cstart) = chunk_order(pos.iter().map(|p| [p[0], p[1], p[2]]), n, bmin, cs, cd);
                 LodGrid {
                     s,
+                    min: bmin,
+                    inner: inner[i],
                     cs,
                     cd,
                     pos: pos.iter().map(|p| [p[0], p[1], p[2]]).collect(),
@@ -147,7 +166,59 @@ impl Lod {
                 }
             })
             .collect();
-        Self { grids, bmin, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0 }
+        let s0 = levels.first().map_or(1.0, |l| l.0);
+        let n = grids.len();
+        let parent: Vec<Option<usize>> = (0..n).map(|e| crate::rings::parent_entry(e, nls, n)).collect();
+        let mut children = vec![vec![]; n];
+        for (e, p) in parent.iter().enumerate() {
+            if let Some(p) = p {
+                children[*p].push(e);
+            }
+        }
+        Self { grids, nls, parent, children, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0 }
+    }
+
+    /// Probe rings: the parent links of entry e's slots in `ks` changed (`links`: all of its links).
+    pub fn update_parents(&mut self, e: usize, ks: &[u32], links: &[crate::linker::ParentLink]) {
+        match &mut self.grids[e].par {
+            Some(par) if par.len() == 8 * links.len() => {
+                for &k in ks {
+                    let k = k as usize;
+                    par[8 * k..8 * k + 8].copy_from_slice(&links[k].idx);
+                }
+            }
+            par => *par = Some(links.iter().flat_map(|l| l.idx).collect()),
+        }
+        self.last_cam = None;
+    }
+
+    /// Probe rings: entry e's window moved (rings.rs). New positions and grid origin; the slots in
+    /// `fresh` hold new probes, which start over (no stamps, never updated: they update as newly active).
+    pub fn reset_entry(&mut self, e: usize, pos: &[bevy::math::Vec3], min: [f32; 3], fresh: &[u32]) {
+        let g = &mut self.grids[e];
+        g.min = min;
+        g.pos = pos.iter().map(|p| p.to_array()).collect();
+        let (order, cstart) = chunk_order(g.pos.iter().copied(), g.pos.len(), min, g.cs, g.cd);
+        g.order = order;
+        g.cstart = cstart;
+        let upl = g.upl as usize;
+        for &k in fresh {
+            let k = k as usize;
+            g.act_stamp[k] = -9;
+            g.par_stamp[k] = -9;
+            g.last_act[k] = -9;
+            g.seen[k] = [0; 2];
+            g.was_need[k] = true;
+            g.useen[k * upl..(k + 1) * upl].fill([0; 2]);
+            g.upd[k * upl..(k + 1) * upl].fill(0);
+        }
+        self.last_cam = None;
+    }
+
+    /// Probe rings: the box of entry e whose probes serve only as linker parents.
+    pub fn set_inner(&mut self, e: usize, inner: Option<([f32; 3], [f32; 3])>) {
+        // it moves with the camera, so the next active-set update (camera moved) applies it
+        self.grids[e].inner = inner;
     }
 
     /// Recompute the active sets if the camera moved more than s0/4 (or R changed).
@@ -165,11 +236,14 @@ impl Lod {
         for i in 0..self.grids.len() {
             let (lo_g, hi_g) = self.grids.split_at_mut(i);
             let g = &mut hi_g[0];
-            let ri = r * 2f32.powi(i as i32);
+            // level i's range: R·2^L for its spacing level L (s = s0·2^L)
+            let ri = r * g.s / self.s0;
             let ra = ri + 3.0 * g.s;
             let (ra2, far2) = (ra * ra, (0.5 * ri) * (0.5 * ri));
             let mut n = 0usize;
-            if let Some(f) = lo_g.last() {
+            // every parent of an active child probe (children have lower entry numbers)
+            for &ci in &self.children[i] {
+                let f = &lo_g[ci];
                 if let Some(par) = &f.par {
                     for t in 0..f.n_act {
                         let kb = f.act[t] as usize * 8;
@@ -190,9 +264,9 @@ impl Lod {
                 }
             }
             let lo: Vec<usize> =
-                (0..3).map(|a| ((cam[a] - ra - g.s - self.bmin[a]) / g.cs).floor().max(0.0) as usize).collect();
+                (0..3).map(|a| ((cam[a] - ra - g.s - g.min[a]) / g.cs).floor().max(0.0) as usize).collect();
             let hi: Vec<i64> = (0..3)
-                .map(|a| (((cam[a] + ra + g.s - self.bmin[a]) / g.cs).floor() as i64).min(g.cd[a] as i64 - 1))
+                .map(|a| (((cam[a] + ra + g.s - g.min[a]) / g.cs).floor() as i64).min(g.cd[a] as i64 - 1))
                 .collect();
             for cz in lo[2] as i64..=hi[2] {
                 for cy in lo[1] as i64..=hi[1] {
@@ -205,7 +279,8 @@ impl Lod {
                             }
                             let p = g.pos[k];
                             let d2 = (p[0] - cam[0]).powi(2) + (p[1] - cam[1]).powi(2) + (p[2] - cam[2]).powi(2);
-                            if d2 <= ra2 {
+                            let parent_only = g.inner.is_some_and(|(lo, hi)| (0..3).all(|a| p[a] > lo[a] && p[a] < hi[a]));
+                            if d2 <= ra2 && !parent_only {
                                 g.act_stamp[k] = e;
                                 g.act[n] = k as u32;
                                 n += 1;
@@ -249,7 +324,8 @@ impl Lod {
             ub += g.useen.len();
         }
         for i in 0..self.grids.len().saturating_sub(1) {
-            let (lo, hi) = self.grids.split_at_mut(i + 1);
+            let Some(pi) = self.parent[i] else { continue };
+            let (lo, hi) = self.grids.split_at_mut(pi);
             let (c, p) = (&lo[i], &mut hi[0]);
             let Some(par) = &c.par else { continue };
             for (k, &s) in c.seen.iter().enumerate() {
@@ -278,7 +354,7 @@ impl Lod {
         // per level: the slices at their deadline
         let mut per_level: Vec<Vec<u32>> = vec![vec![]; self.grids.len()];
         for (i, g) in self.grids.iter_mut().enumerate() {
-            let p = rate.powi(i as i32).round().clamp(1.0, 32.0) as u32;
+            let p = rate.powi((i % self.nls) as i32).round().clamp(1.0, 32.0) as u32;
             let pf = p * if rr > 1 { rr } else { 1 };
             g.n_need = 0;
             g.n_direct = 0;
@@ -348,13 +424,15 @@ impl Lod {
             list.extend(l);
         }
         let irr0 = list.len() as u32;
-        for t in 0..seg[0].1 {
-            let e = list[(seg[0].0 + t) as usize];
-            list.push((e >> 2) << 1);
+        for i in (0..seg.len()).step_by(self.nls) {
+            for t in 0..seg[i].1 {
+                let e = list[(seg[i].0 + t) as usize];
+                list.push((bases[i] + (e >> 2)) << 1);
+            }
         }
         let irr = (irr0, list.len() as u32 - irr0);
         let near0 = list.len() as u32;
-        for i in 1..seg.len() {
+        for i in (0..seg.len()).filter(|i| i % self.nls != 0) {
             let (o, m) = seg[i];
             let upl = self.grids[i].upl;
             for t in 0..m {

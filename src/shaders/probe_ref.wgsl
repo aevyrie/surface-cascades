@@ -29,7 +29,7 @@ fn probe_main(@builtin(global_invocation_id) gid: vec3u) {
   if (y >= 2u * half) { return; }
   let is_ref = y < half;
   let t = (y % half) * ru.res.x + gid.x;
-  let nl = u32(lvl.num.x);
+  let nl = u32(lvx.st.x);   // ring stack 0's levels
   let k = y * ru.res.x + gid.x;
   if (t % (nl + 1u) == nl) {
     var E = vec3f(0.);
@@ -40,7 +40,7 @@ fn probe_main(@builtin(global_invocation_id) gid: vec3u) {
   }
   if (HL_ONLY) { acc[k] = vec4f(0., 0., 0., acc[k].a + 1.); return; }
   let lv = i32(t % (nl + 1u));
-  let A = lvl.a[lv]; let C = lvl.c[lv];
+  let A = lvx.a[lv]; let C = lvx.c[lv];
   let r = u32(A.x); let rr = r * r; let ntex = u32(A.w) * rr;
   if (ntex == 0u) { acc[k] = vec4f(0.); return; }
   var i = rf_pcg(t / (nl + 1u) + 0x9e3779b9u) % ntex;
@@ -133,7 +133,7 @@ fn hl_point_slot(t: u32, is_ref: bool) -> vec3f {
     let kk = hl_top(HL_LEVEL, frame.eye.xyz + d0 * hc.t + nc * .01, nc);
     if (kk < 0) { return vec3f(0.); }
     // a uniform random direction from the probe, traced over its level's interval
-    let C = lvl.c[HL_LEVEL];
+    let C = lvx.c[HL_LEVEL];
     let z = rf_rnd() * 2. - 1.; let ph = 2. * RF_PI * rf_rnd(); let sr = sqrt(max(0., 1. - z * z));
     let dp = vec3f(sr * cos(ph), sr * sin(ph), z);
     let P = g_pn[kk].xyz;
@@ -174,17 +174,17 @@ fn hl_finite(v: vec3f) -> vec3f {
 
 // Copies of lookup.wgsl's cell_probe / probe_data / sh_irr / irr_fallback / irr_lv over this pass's bindings.
 fn hl_cell(lv: i32, c: vec3i) -> i32 {
-  let B = lvl.b[lv];
+  let B = lvx.b[lv];
   if (any(c < vec3i(0)) || any(c >= B.xyz)) { return -1; }
-  return bitcast<i32>(g_need[lvl.num.w + B.w + c.x + B.x * (c.y + B.y * c.z)]);
+  return bitcast<i32>(g_need[lvl.num.w + cell_off(lv, c)]);
 }
 fn hl_pd(g: i32, i: i32) -> vec4f { return g_irr[g * 5 + i]; }
 fn hl_sh(g: i32, n: vec3f) -> vec3f { return .25 * (hl_pd(g, 1).rgb + hl_pd(g, 2).rgb * n.x + hl_pd(g, 3).rgb * n.y + hl_pd(g, 4).rgb * n.z); }
 fn hl_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
   var E = vec3f(0.); var rest = 1.;
-  for (var lv = lv0; lv < lvl.num.x; lv++) {
-    let s = lvl.c[lv].x;
-    let g = (p - frame.grid_min.xyz) / s - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+  for (var lv = lv0; lv < lvx.st.x; lv++) {
+    let s = lvx.c[lv].x;
+    let g = (p - lvx.d[lv].xyz) / s - .5; let b = vec3i(floor(g)); let f = g - floor(g);
     var acc = vec3f(0.); var ws = 0.;
     for (var j = 0; j < 8; j++) {
       let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
@@ -227,8 +227,8 @@ fn hl_direct(x: vec3f, n: vec3f) -> vec3f {
 }
 // level lv's lookup probe of largest weight at p (normal n), or -1
 fn hl_top(lv: i32, p: vec3f, n: vec3f) -> i32 {
-  let s0 = lvl.c[lv].x;
-  let g = (p - frame.grid_min.xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+  let s0 = lvx.c[lv].x;
+  let g = (p - lvx.d[lv].xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);
   var best = -1; var wb = 0.;
   for (var j = 0; j < 8; j++) {
     let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
@@ -241,8 +241,8 @@ fn hl_top(lv: i32, p: vec3f, n: vec3f) -> i32 {
   return best;
 }
 fn hl_irr_lv(lv: i32, p: vec3f, n: vec3f) -> vec3f {
-  let s0 = lvl.c[lv].x;
-  let g = (p - frame.grid_min.xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+  let s0 = lvx.c[lv].x;
+  let g = (p - lvx.d[lv].xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);
   var acc = vec3f(0.); var ws = 0.; var wr = 0.;
   for (var j = 0; j < 8; j++) {
     let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
@@ -262,11 +262,11 @@ fn hl_irr_lv(lv: i32, p: vec3f, n: vec3f) -> vec3f {
 fn hl_lod(p: vec3f) -> f32 {
   if (frame.lod2.x == 0.) { return 0.; }
   let d = length(p - frame.lod.xyz); var Ri = frame.lod.w; let band = frame.lod2.y;
-  for (var i = 0; i < lvl.num.x - 1; i++) {
+  for (var i = 0; i < lvx.st.x - 1; i++) {
     if (d < Ri) { return f32(i) + smoothstep(Ri * (1. - band), Ri, d); }
     Ri *= 2.;
   }
-  return f32(lvl.num.x - 1);
+  return f32(lvx.st.x - 1);
 }
 // The lookup at a hit: level lv, or (lv < 0) the one shade_hit reads (level 0 under lodHit c0, else irr_at's
 // camera-distance LOD blend).
@@ -275,7 +275,7 @@ fn hl_irr_hit(lv: i32, p: vec3f, n: vec3f) -> vec3f {
   if (frame.lod2.z != 0.) { return hl_irr_lv(0, p, n); }
   let lo = hl_lod(p); let la = i32(lo); let fb = lo - f32(la);
   var E = hl_irr_lv(la, p, n);
-  if (fb > .001) { E = mix(E, hl_irr_lv(min(la + 1, lvl.num.x - 1), p, n), fb); }
+  if (fb > .001) { E = mix(E, hl_irr_lv(min(la + 1, lvx.st.x - 1), p, n), fb); }
   return E;
 }
 
@@ -308,8 +308,8 @@ fn hl_band(th: f32, len: f32) -> bool {
 }
 fn hl_class(p: vec3f, n: vec3f) -> bool {
   if (HL_CLASS == 0) { return true; }
-  let s0 = lvl.c[0].x;
-  let g = (p - frame.grid_min.xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+  let s0 = lvx.c[0].x;
+  let g = (p - lvx.d[0].xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);
   var wr = 0.; var wb = 0.; var dmin = 1e9;
   for (var j = 0; j < 8; j++) {
     let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);

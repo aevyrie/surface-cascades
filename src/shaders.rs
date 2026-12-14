@@ -21,6 +21,7 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "cascade.wgsl",
     "clip_composite.wgsl",
     "common.wgsl",
+    "entries.wgsl",
     "composite.wgsl",
     "fields.wgsl",
     "hit.wgsl",

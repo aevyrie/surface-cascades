@@ -1,11 +1,12 @@
 //! Solver: traces and merges the cascades top-down, then integrates irradiance
 //! per cascade-0 probe. Also owns the cascade-0 lookup data (group 0) every other pass binds.
 //!
-//! Data layout (storage buffers), all levels concatenated:
-//! - `index`: cell -> global probe index per level (offset `lvl.b[lv].w`), -1 = none.
-//! - `pos`/`nrm`: `vec4f` per global probe (level base `lvl.a[lv].z` + local index).
-//! - `rad`: `vec4f` per (probe, direction) at `lvl.a[lv].y + k*r*r + y*r + x` over an r×r octahedral map.
-//! - parents per level: `ParentLink` (8 local upper-level indices + 8 trilinear weights).
+//! Data layout (storage buffers), all level entries (rings.rs: stack · levels + level) concatenated:
+//! - `index`: window cell -> global probe index per entry (offset `lvx.b[lv].w`, toroidal: entries.wgsl cell_off),
+//!   -1 = none.
+//! - `pos`/`nrm`: `vec4f` per global probe (entry base `lvx.a[lv].z` + slot). Every stack's level 0 comes first.
+//! - `rad`: rgba16f per (probe, direction) at `lvx.a[lv].y + k*r*r + y*r + x` over an r×r octahedral map.
+//! - parents per entry: `ParentLink` (8 slots of its parent entry + 8 trilinear weights).
 //! - probe data: 5 `vec4f` per global probe (cosine irradiance, ΣL dω, ΣL d dω = L1 SH); read (previous frame)
 //!   by the cascade passes for bounce light.
 
@@ -39,7 +40,7 @@ impl Prelude {
     }
     pub fn text(&self) -> String {
         const SL: &str = "const STATIC_LIGHTS: bool = true;";
-        let s = [&*src("common.wgsl"), &src("fields.wgsl"), &src("scene_lib.wgsl"), self.scene, &src(self.sdf), &src("mover_common.wgsl"), &src("lookup.wgsl")].join("\n");
+        let s = [&*src("common.wgsl"), &src("entries.wgsl"), &src("fields.wgsl"), &src("scene_lib.wgsl"), self.scene, &src(self.sdf), &src("mover_common.wgsl"), &src("lookup.wgsl")].join("\n");
         assert!(s.contains(SL), "STATIC_LIGHTS line missing from lookup.wgsl");
         let s = s.replace(SL, &format!("const STATIC_LIGHTS: bool = {};", self.static_lights));
         let s = s.replace("const VIS_CACHE: bool = true;", &format!("const VIS_CACHE: bool = {};", self.vis_cache()));
@@ -77,7 +78,17 @@ pub struct SolverInit {
     pub pos: Vec<Vec<[f32; 4]>>,
     pub nrm: Vec<Vec<[f32; 4]>>,
     pub links: Vec<Vec<ParentLink>>,
-    /// per level: cell -> local probe index (-1 = none), grid dims
+    /// levels per stack (level entry e = stack · nls + level), each entry's window origin and toroidal offset
+    pub nls: usize,
+    /// the camera the windows were placed around
+    pub cam: [f32; 3],
+    pub mins: Vec<[f32; 3]>,
+    pub torus: Vec<[i32; 3]>,
+    /// the stacks' probe windows (moved with the camera in Solver::prepare), taken by the solver
+    pub ring_set: std::sync::Mutex<Option<crate::rings::RingSet>>,
+    /// CPU distance for snapping the cells a moving window takes in, taken by the solver
+    pub cpu_sdf: std::sync::Mutex<Option<Box<crate::snapper::SdfFn>>>,
+    /// per level entry: cell -> slot (-1 = none), window dims
     pub index: Vec<Vec<i32>>,
     pub dims: Vec<[i32; 3]>,
     /// scene bounds (min, max): traces starting outside them count as hits
@@ -104,35 +115,46 @@ pub struct SolverInit {
     pub diag: f32,
 }
 
-pub fn cascade_info(scene: &Scene, levels: &[Level]) -> Vec<CascadeInfo> {
-    let l0 = scene.probes.l0.unwrap_or(levels[0].s * 1.92);
+/// Per level entry (stack j = e / nls, level i = e % nls): stack j is the cascade scaled by 2^j (its base spacing
+/// and interval lengths), so every stack has the angular resolutions of the plain cascade (r = 4·2^i). A stack's top
+/// level merges into the next stack's top (rings::parent_entry); the last stack's top traces to the scene diagonal.
+pub fn cascade_info(scene: &Scene, levels: &[Level], nls: usize) -> Vec<CascadeInfo> {
     let max_ray = scene.probes.max_ray.unwrap_or(scene.bounds.size.length());
     let nl = levels.len();
     levels
         .iter()
         .enumerate()
-        .map(|(i, lv)| {
+        .map(|(e, lv)| {
+            let (j, i) = (e / nls, e % nls);
+            let l0 = scene.probes.l0.unwrap_or(levels[0].s * 1.92) * 2f32.powi(j as i32);
             let p = 2f32.powi(i as i32);
             CascadeInfo {
                 n: lv.n() as u32,
                 s: lv.s,
                 r: 4 * (1 << i),
                 start: l0 * (p - 1.0),
-                end: if i == nl - 1 { max_ray } else { l0 * (2.0 * p - 1.0) },
+                end: if e == nl - 1 { max_ray } else { l0 * (2.0 * p - 1.0) },
             }
         })
         .collect()
 }
 
-pub fn build_init(scene: &Scene, sdf: SdfProvider, levels: &[Level], links: Vec<Vec<ParentLink>>) -> SolverInit {
+pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet) -> SolverInit {
     let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, static_lights: true };
     let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
+    let levels: Vec<Level> = (0..rings.entries.len()).map(|e| rings.level(e)).collect();
+    let levels = &levels;
+    let nls = rings.nls;
     SolverInit {
         prelude,
-        info: cascade_info(scene, levels),
+        info: cascade_info(scene, levels, nls),
+        nls,
+        cam: scene.camera.eye.unwrap_or(scene.camera.target).to_array(),
+        mins: levels.iter().map(|l| l.min.to_array()).collect(),
+        torus: rings.entries.iter().map(|e| e.torus().to_array()).collect(),
+        links: rings.entries.iter().map(|e| e.links.clone()).collect(),
         pos: levels.iter().map(|l| l.pos.iter().map(|p| v4(p, 1.0)).collect()).collect(),
         nrm: levels.iter().map(|l| l.nrm.iter().map(|n| v4(n, 0.0)).collect()).collect(),
-        links,
         index: levels.iter().map(|l| l.index.clone()).collect(),
         dims: levels.iter().map(|l| l.dims.map(|d| d as i32)).collect(),
         bounds: (scene.bounds.min.to_array(), (scene.bounds.min + scene.bounds.size).to_array()),
@@ -141,9 +163,11 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, levels: &[Level], links: Vec<
         baked: sdf.baked,
         mesh_mats: sdf.mesh_mats,
         raster: sdf.raster,
-        movers: Some(crate::movers::place(scene, &sdf.mover_sdfs, levels.len())).filter(|m| m.probes() > 0),
+        movers: Some(crate::movers::place(scene, &sdf.mover_sdfs, nls)).filter(|m| m.probes() > 0),
         fields: std::sync::Mutex::new(sdf.fields),
         voxel: sdf.voxel,
+        ring_set: std::sync::Mutex::new(Some(rings)),
+        cpu_sdf: std::sync::Mutex::new(Some(sdf.sdf)),
         ref_opts: Default::default(),
         ref_scene: crate::reference::RefScene::new(scene),
         time_dep: scene.wgsl.contains("frame.time") || !scene.movers.is_empty(),
@@ -152,22 +176,47 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, levels: &[Level], links: Vec<
     }
 }
 
-pub const MAXLV: usize = 8;
+/// most level entries (entries.wgsl `Entries`)
+pub const MAXLV: usize = 64;
+const MAXST: usize = crate::rings::MAX_STACKS;
 
-/// Static per-level table (group 0, binding 9).
+/// common.wgsl `Levels` (binding 9): counts and bounds. Its layout is part of the reference tracer's cache key, so it
+/// keeps 8 level rows; only a[0] is read, as the base probes (every stack's level 0: global 0 .. z) of the light
+/// visibility words (vis_at): (r, 0, 0, base probes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LevelsUniform {
-    /// (r, radiance base texel, global probe base, probe count)
-    a: [[i32; 4]; MAXLV],
-    /// (nx, ny, nz, index offset)
-    b: [[i32; 4]; MAXLV],
-    /// (spacing, start, end, -)
-    c: [[f32; 4]; MAXLV],
-    /// x = number of levels, y = total probes
+    a: [[i32; 4]; 8],
+    b: [[i32; 4]; 8],
+    c: [[f32; 4]; 8],
+    /// x = number of level entries, y = total probes, z = mover cells start in g_index, w = g_index start in g_need
     num: [i32; 4],
     bmin: [f32; 4],
     bmax: [f32; 4],
+}
+
+/// entries.wgsl `Entries` (binding 8): per level entry and per ring stack.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EntriesUniform {
+    /// (r, radiance base texel, global probe base, slots)
+    a: [[i32; 4]; MAXLV],
+    /// (window nx, ny, nz, index offset)
+    b: [[i32; 4]; MAXLV],
+    /// (spacing, start, end, first slice)
+    c: [[f32; 4]; MAXLV],
+    /// window origin
+    d: [[f32; 4]; MAXLV],
+    /// window offset into the toroidal cell index
+    o: [[i32; 4]; MAXLV],
+    /// the entry's lattice over the scene bounds in window cells: first and last
+    lo: [[i32; 4]; MAXLV],
+    hi: [[i32; 4]; MAXLV],
+    /// x = levels per stack, y = stacks, z = base probes
+    st: [i32; 4],
+    /// per stack: selection box faces (open faces ±1e9), w = crossfade band
+    ring_lo: [[f32; 4]; MAXST],
+    ring_hi: [[f32; 4]; MAXST],
 }
 
 #[repr(C)]
@@ -208,6 +257,8 @@ pub struct LodParams {
     pub vis: u32,
     /// record which probes update (probe-age overlay)
     pub track_age: bool,
+    /// the camera's view frustum (view-limited ring entries)
+    pub view: Option<crate::rings::View>,
 }
 
 pub struct CascadeGpu {
@@ -217,6 +268,8 @@ pub struct CascadeGpu {
     ub: wgpu::Buffer,
     u: CascUniform,
     bg: wgpu::BindGroup,
+    /// parent links (a moving window rewrites them)
+    par: wgpu::Buffer,
 }
 
 pub struct Solver {
@@ -276,6 +329,19 @@ pub struct Solver {
     /// primary-hit normal offset into the GI field, and primary ray length
     pub bias: f32,
     pub t_max: f32,
+    /// probe rings (rings.rs): windows follow the camera; the CPU distance snaps the cells they take in
+    rings: crate::rings::RingSet,
+    cpu_sdf: Option<Box<crate::snapper::SdfFn>>,
+    lx: EntriesUniform,
+    entries_u: wgpu::Buffer,
+    pn_buf: wgpu::Buffer,
+    /// g_need offsets: the cell index, and the light visibility words
+    index_at: u32,
+    /// first global probe above the base levels (every stack's level 0 comes first)
+    near_base: u32,
+    /// camera of the last ring update
+    rings_cam: Option<[f32; 3]>,
+    rings_view: Option<crate::rings::View>,
 }
 
 impl Solver {
@@ -292,6 +358,7 @@ impl Solver {
                 tex3d_entry(5, wgpu::TextureSampleType::Float { filterable: true }),
                 tex3d_entry(6, wgpu::TextureSampleType::Uint),
                 sampler_entry(7),
+                uniform_entry(8),
                 uniform_entry(9),
                 storage_entry(10, true),
                 uniform_entry(11),
@@ -325,28 +392,60 @@ impl Solver {
         let near_layout = layout(device, "near group1", &[uniform_entry(0), storage_entry(1, true), storage_entry(2, false)]);
         let dummy = storage_zeroed(device, "dummy", 64);
 
-        // All levels concatenated: global probe index = base[lv] + local; radiance texel = rad_base[lv] + k*r*r + y*r + x.
+        // All level entries concatenated: global probe index = base[e] + slot, every stack's level 0 first (the base
+        // probes: light visibility, irradiance), then the other entries; radiance texel = rad_base[e] + k*r*r + y*r + x.
         let nl = init.info.len();
-        assert!(nl <= MAXLV, "at most {MAXLV} levels");
+        let nls = init.nls;
+        assert!(nl <= MAXLV, "at most {MAXLV} level entries");
+        let rings: crate::rings::RingSet = init.ring_set.lock().unwrap().take().expect("solver built once per init");
         let mut lu = LevelsUniform::zeroed();
+        let mut lx = EntriesUniform::zeroed();
+        let order: Vec<usize> = (0..nl).filter(|e| e % nls == 0).chain((0..nl).filter(|e| e % nls != 0)).collect();
         let (mut base, mut rad_base, mut idx_off, mut ubase) = (0i32, 0i64, 0i32, 0u32);
+        let mut n_base = 0i32;
         let mut index_all: Vec<i32> = Vec::new();
         let mut pos_all: Vec<[f32; 4]> = Vec::new();
         let mut nrm_all: Vec<[f32; 4]> = Vec::new();
-        for (i, c) in init.info.iter().enumerate() {
-            lu.a[i] = [c.r as i32, rad_base as i32, base, c.n as i32];
-            let d = init.dims[i];
-            lu.b[i] = [d[0], d[1], d[2], idx_off];
-            lu.c[i] = [c.s, c.start, c.end, ubase as f32];
-            ubase += c.n * crate::lod::units_per_probe(c.r);
-            index_all.extend(init.index[i].iter().map(|&k| if k < 0 { -1 } else { k + base }));
+        for &i in &order {
+            let c = &init.info[i];
+            lx.a[i] = [c.r as i32, rad_base as i32, base, c.n as i32];
             pos_all.extend_from_slice(&init.pos[i]);
             nrm_all.extend_from_slice(&init.nrm[i]);
-            idx_off += init.index[i].len() as i32;
             base += c.n as i32;
             rad_base += c.n as i64 * (c.r * c.r) as i64;
+            if i % nls == 0 {
+                n_base = base;
+            }
         }
-        assert!(rad_base < i32::MAX as i64, "radiance buffer too large");
+        for (i, c) in init.info.iter().enumerate() {
+            let d = init.dims[i];
+            lx.b[i] = [d[0], d[1], d[2], idx_off];
+            lx.c[i] = [c.s, c.start, c.end, ubase as f32];
+            lx.d[i] = [init.mins[i][0], init.mins[i][1], init.mins[i][2], 0.0];
+            lx.o[i] = [init.torus[i][0], init.torus[i][1], init.torus[i][2], 0];
+            ubase += c.n * crate::lod::units_per_probe(c.r);
+            index_all.extend(init.index[i].iter().map(|&k| if k < 0 { -1 } else { k + lx.a[i][2] }));
+            idx_off += init.index[i].len() as i32;
+        }
+        for e in 0..nl {
+            let (lo, hi) = rings.lattice(e);
+            lx.lo[e] = [lo.x, lo.y, lo.z, 0];
+            lx.hi[e] = [hi.x, hi.y, hi.z, 0];
+        }
+        lx.st = [nls as i32, rings.stacks() as i32, n_base, 0];
+        let ring_box = ring_edges(&rings, bevy::math::Vec3::from_array(init.cam));
+        lx.ring_lo = ring_box.0;
+        lx.ring_hi = ring_box.1;
+        let max_rad = device.limits().max_storage_buffer_binding_size as i64 / 8;
+        let mb = |t: i64| (t as f64 * 8.0 / 1048576.0 * 10.0).round() / 10.0;
+        println!(
+            "probe memory: radiance {} MB, near field {} MB; radiance per level entry (MB): {:?}",
+            mb(rad_base),
+            mb((base - n_base) as i64 * 64 * 2),
+            init.info.iter().map(|c| mb(c.n as i64 * (c.r * c.r) as i64)).collect::<Vec<_>>()
+        );
+        assert!(rad_base <= max_rad, "probe radiance {} MB over one storage binding ({} MB)", mb(rad_base), mb(max_rad));
+        lu.a[0] = [init.info[0].r as i32, 0, 0, n_base];
         let n_total = base as u32;
         // mover cells (mover_lookup.wgsl) follow the level index in g_index, from lvl.num.z: one storage binding fewer
         let mover_cells_at = index_all.len() as i32;
@@ -358,11 +457,12 @@ impl Solver {
         // (common.wgsl g_need): one storage binding fewer, so the cascade pass stays within WebGPU's 10 storage
         // buffers per stage
         let n_units = ubase;
-        let need_len = 4 * base + 4 * n_units as i32 + (VIS_WORDS + VIS_DYN_WORDS) * init.info.first().map_or(0, |c| c.n as i32) + 4;
+        let need_len = 4 * base + 4 * n_units as i32 + (VIS_WORDS + VIS_DYN_WORDS) * n_base + 4;
         lu.num = [nl as i32, base, mover_cells_at, need_len];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
         lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];
         let levels_u = uniform_init(device, "levels", &lu);
+        let entries_u = uniform_init(device, "level entries", &lx);
         // positions, normals, mesh materials in one buffer (common.wgsl g_pn)
         let mut pn_all = pos_all;
         pn_all.extend_from_slice(&nrm_all);
@@ -385,17 +485,18 @@ impl Solver {
             storage_init_usage(device, "probe need + cell index", &v, wgpu::BufferUsages::COPY_SRC)
         };
         let need_rb = crate::lod::NeedReadback::new(device, 4 * n_total + 4 * n_units);
-        let bases: Vec<u32> = (0..nl).map(|i| lu.a[i][2] as u32).collect();
-        let near_base = if nl > 1 { bases[1] } else { n_total };
+        let bases: Vec<u32> = (0..nl).map(|i| lx.a[i][2] as u32).collect();
+        let near_base = n_base as u32;
         let near_buf = storage_zeroed(device, "near field", ((n_total - near_base) as u64 * 64 * 16).max(64));
 
         let cascades = (0..nl)
             .map(|i| {
                 let c = &init.info[i];
-                let has_upper = i + 1 < nl;
+                let upper = crate::rings::parent_entry(i, nls, nl);
+                let has_upper = upper.is_some();
                 let u = CascUniform {
                     lv: i as i32,
-                    ulv: if has_upper { i as i32 + 1 } else { i as i32 },
+                    ulv: upper.unwrap_or(i) as i32,
                     has_upper: has_upper as u32,
                     _p: 0,
                     list: [0; 4],
@@ -406,18 +507,21 @@ impl Solver {
                         Some(l) => storage_init(device, label, l),
                         None => storage_zeroed(device, label, 64),
                     };
-                    bind_group(
+                    let bg = bind_group(
                         device,
                         label,
                         &casc_layout,
                         &[ub.as_entire_binding(), par.as_entire_binding(), rad.as_entire_binding(), work.as_entire_binding()],
-                    )
+                    );
+                    (bg, par)
                 };
-                let l = init.links.get(i);
+                let l = init.links.get(i).filter(|l| !l.is_empty());
+                let (bg, par) = mk(l, &format!("casc{i}"));
                 CascadeGpu {
                     info: c.clone(),
                     pos: storage_init(device, &format!("pos{i}"), &init.pos[i]),
-                    bg: mk(l, &format!("casc{i}")),
+                    bg,
+                    par,
                     ub,
                     u,
                 }
@@ -440,7 +544,7 @@ impl Solver {
                     wgpu::BindingResource::TextureView(&sdf_vol_view),
                     wgpu::BindingResource::TextureView(&sdf_mat_view),
                     wgpu::BindingResource::Sampler(&sdf_samp),
-                    pos.as_entire_binding(), // binding 8: unused (skipped)
+                    entries_u.as_entire_binding(),
                     levels_u.as_entire_binding(),
                     rad_b.as_entire_binding(),
                     movers.u.as_entire_binding(),
@@ -452,7 +556,7 @@ impl Solver {
                     fields.data.as_entire_binding(),
                     need.as_entire_binding(),
                 ],
-                &[1, 3, 8, 12, 13, 14],
+                &[1, 3, 12, 13, 14],
             )
         };
         if let Some(b) = init.baked.as_ref().filter(|b| b.dist.is_empty()) {
@@ -472,7 +576,7 @@ impl Solver {
                     wgpu::BindingResource::TextureView(&dvv),
                     wgpu::BindingResource::TextureView(&dmv),
                     wgpu::BindingResource::Sampler(&sdf_samp),
-                    pos.as_entire_binding(), // binding 8: unused (skipped)
+                    entries_u.as_entire_binding(),
                     levels_u.as_entire_binding(),
                     rad.as_entire_binding(),
                     movers.u.as_entire_binding(),
@@ -484,7 +588,7 @@ impl Solver {
                     fields.data.as_entire_binding(),
                     need.as_entire_binding(),
                 ],
-                &[1, 3, 8, 12, 13, 14],
+                &[1, 3, 12, 13, 14],
             );
             bake_static(device, queue, &prelude, &g0_layout, &g0_dummy, b, &sdf_vol, &sdf_mat);
         }
@@ -517,9 +621,13 @@ impl Solver {
                 .map(|i| (init.info[i].s, init.pos[i].as_slice(), init.dims[i].map(|d| d.max(1) as usize), crate::lod::units_per_probe(init.info[i].r)))
                 .collect();
             let par: Vec<Option<Vec<i32>>> = (0..nl)
-                .map(|i| init.links.get(i).map(|l| l.iter().flat_map(|p| p.idx).collect()))
+                .map(|i| init.links.get(i).filter(|l| !l.is_empty()).map(|l| l.iter().flat_map(|p| p.idx).collect()))
                 .collect();
-            crate::lod::Lod::new(&lv, &par, init.bounds.0)
+            let mut lod = crate::lod::Lod::new(&lv, &par, &init.mins, &vec![None; nl], nls);
+            for e in nls..nl {
+                lod.set_inner(e, Some(inner_box(&lx, e, nls)));
+            }
+            lod
         };
 
         let p = prelude.clone();
@@ -593,17 +701,106 @@ impl Solver {
             sdf_params,
             bias,
             t_max: (diag * 1.5).max(30.0),
+            rings,
+            cpu_sdf: init.cpu_sdf.lock().unwrap().take(),
+            lx,
+            entries_u,
+            pn_buf: pos,
+            index_at: need_len as u32,
+            near_base,
+            rings_cam: None,
+            rings_view: None,
         }
+    }
+
+    /// Probe rings: move the stacks' windows with the camera (rings.rs) and upload what changed: the moved entries'
+    /// slots (positions, normals), cell index, parent links and window origin, and the selection boxes.
+    fn follow_rings(&mut self, queue: &wgpu::Queue, cam: [f32; 3], view: Option<crate::rings::View>) {
+        if self.rings.single || (self.rings_cam == Some(cam) && self.rings_view == view) {
+            return;
+        }
+        self.rings_cam = Some(cam);
+        self.rings_view = view;
+        let c = bevy::math::Vec3::from_array(cam);
+        let (moved, relinked) = match &self.cpu_sdf {
+            Some(sdf) => self.rings.follow(&**sdf, c, view),
+            None => (vec![], vec![]),
+        };
+        let n = self.n_total as u64;
+        let nls = self.rings.nls;
+        for (e, fresh) in &moved {
+            let e = *e;
+            let gb = self.bases[e];
+            let (slots, cells) = self.rings.entries[e].take_dirty();
+            let en = &self.rings.entries[e];
+            let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
+            // only what changed: runs of slots (positions, normals) and of index cells
+            for (k0, len) in runs_gap(&slots, 16) {
+                let r = k0 as usize..k0 as usize + len;
+                let pos: Vec<[f32; 4]> = en.pos[r.clone()].iter().map(|p| v4(p, 1.0)).collect();
+                let nrm: Vec<[f32; 4]> = en.nrm[r].iter().map(|p| v4(p, 0.0)).collect();
+                queue.write_buffer(&self.pn_buf, (gb + k0) as u64 * 16, bytemuck::cast_slice(&pos));
+                queue.write_buffer(&self.pn_buf, (n + (gb + k0) as u64) * 16, bytemuck::cast_slice(&nrm));
+                queue.write_buffer(&self.cascades[e].pos, k0 as u64 * 16, bytemuck::cast_slice(&pos));
+            }
+            let ib = (self.index_at + self.lx.b[e][3] as u32) as u64;
+            for (t0, len) in runs_gap(&cells, 64) {
+                let idx: Vec<i32> =
+                    en.slot_of[t0 as usize..t0 as usize + len].iter().map(|&k| if k < 0 { -1 } else { k + gb as i32 }).collect();
+                queue.write_buffer(&self.need, (ib + t0 as u64) * 4, bytemuck::cast_slice(&idx));
+            }
+            let m = self.rings.min(e);
+            let t = en.torus();
+            self.lx.d[e] = [m.x, m.y, m.z, 0.0];
+            self.lx.o[e] = [t.x, t.y, t.z, 0];
+            let (lo, hi) = self.rings.lattice(e);
+            self.lx.lo[e] = [lo.x, lo.y, lo.z, 0];
+            self.lx.hi[e] = [hi.x, hi.y, hi.z, 0];
+            self.lod.reset_entry(e, &en.pos, m.to_array(), fresh);
+            // a slot that took in a new cell starts over on the GPU too: its contribution stamps and, for base probes,
+            // its light visibility words (blocked bits proved at the old cell's position would skip lights here)
+            let nb = self.near_base as i32;
+            let vis0 = self.index_at as i32 - 4 - VIS_WORDS * nb;
+            let dyn0 = self.index_at as i32 - 4 - (VIS_WORDS + VIS_DYN_WORDS) * nb;
+            for (k0, len) in runs(fresh) {
+                let g = gb as i32 + k0 as i32;
+                queue.write_buffer(&self.need, 4 * 4 * g as u64, bytemuck::cast_slice(&vec![0u32; 4 * len]));
+                if e % nls == 0 {
+                    queue.write_buffer(&self.need, 4 * (vis0 + VIS_WORDS * g) as u64, bytemuck::cast_slice(&vec![0u32; VIS_WORDS as usize * len]));
+                    queue.write_buffer(&self.need, 4 * (dyn0 + VIS_DYN_WORDS * g) as u64, bytemuck::cast_slice(&vec![0u32; VIS_DYN_WORDS as usize * len]));
+                }
+            }
+        }
+        for &e in &relinked {
+            let changed = self.rings.entries[e].take_dirty_links();
+            let en = &self.rings.entries[e];
+            if !en.links.is_empty() && !changed.is_empty() {
+                // parent indices are the parent entry's slots (cascade.wgsl adds its base); only the changed links
+                for (k0, len) in runs_gap(&changed, 16) {
+                    let r = k0 as usize..k0 as usize + len;
+                    queue.write_buffer(&self.cascades[e].par, k0 as u64 * 64, bytemuck::cast_slice(&en.links[r]));
+                }
+                self.lod.update_parents(e, &changed, &en.links);
+            }
+        }
+        let (lo, hi) = ring_edges(&self.rings, c);
+        self.lx.ring_lo = lo;
+        self.lx.ring_hi = hi;
+        for e in nls..self.cascades.len() {
+            self.lod.set_inner(e, Some(inner_box(&self.lx, e, nls)));
+        }
+        queue.write_buffer(&self.entries_u, 0, bytemuck::bytes_of(&self.lx));
     }
 
     /// Decide this frame's update: a full update when LOD is off, on the first LOD frame and
     /// whenever bounce/lightOn change (then the near field for every coarse probe, so out-of-range probes hold
     /// sensible values); otherwise only the active, scheduled probes. Uploads the work list and per-pass uniforms.
     pub fn prepare(&mut self, queue: &wgpu::Queue, bounce: bool, light_on: bool, lp: &LodParams) {
+        self.follow_rings(queue, lp.cam, lp.view);
         let nl = self.cascades.len();
         let want = lp.on && nl > 1;
         let key = (bounce, light_on);
-        let near_base = if nl > 1 { self.bases[1] } else { self.n_total };
+        let near_base = self.near_base;
         let full = |s: &Self| s.cascades.iter().map(|c| [c.info.n, c.info.n, c.info.n]).collect::<Vec<_>>();
         if !want || self.full_key != Some(key) {
             let near_all = if want { self.n_total - near_base } else { 0 };
@@ -771,14 +968,15 @@ impl Solver {
             Some((seg, _, _)) => seg[i].1 * crate::lod::unit_texels(c.info.r),
             None => c.info.n * c.info.r * c.info.r,
         };
-        if let (Some(vis), Some(c0)) = (self.vis_pipe.as_ref().and_then(|p| p.get()), self.cascades.first()) {
+        if let Some(vis) = self.vis_pipe.as_ref().and_then(|p| p.get()) {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("light vis"),
                 timestamp_writes: timer.writes("light vis"),
             });
             pass.set_pipeline(&vis);
             pass.set_bind_group(0, &self.g0, &[]);
-            dispatch_1d(&mut pass, c0.info.n);
+            // every stack's level 0 (the base probes, global 0 .. near_base); light_vis.wgsl reads gid.x only
+            pass.dispatch_workgroups(self.near_base.div_ceil(64), 1, 1);
         }
         for (i, c) in self.cascades.iter().enumerate().rev() {
             if count(i, c) == 0 {
@@ -831,6 +1029,52 @@ impl Solver {
         }
         self.movers.encode(enc, timer, &self.g0, &self.g0_irr);
     }
+}
+
+/// Per ring stack: the selection box faces (open faces ±1e9), w = the crossfade band.
+fn ring_edges(rings: &crate::rings::RingSet, cam: bevy::math::Vec3) -> ([[f32; 4]; MAXST], [[f32; 4]; MAXST]) {
+    let (mut lo, mut hi) = ([[0.0; 4]; MAXST], [[0.0; 4]; MAXST]);
+    for j in 0..rings.stacks() {
+        let (l, h, band) = rings.sel_box(j, cam);
+        lo[j] = [l.x, l.y, l.z, band];
+        hi[j] = [h.x, h.y, h.z, band];
+    }
+    (lo, hi)
+}
+
+/// Entry e (stack j > 0): the box deep inside stack j-1's selection box (past its band and two of e's cells), whose
+/// probes no lookup reads; they update only as linker parents.
+fn inner_box(lx: &EntriesUniform, e: usize, nls: usize) -> ([f32; 3], [f32; 3]) {
+    let j = e / nls;
+    let (lo, hi) = (lx.ring_lo[j - 1], lx.ring_hi[j - 1]);
+    let m = lo[3] + 2.0 * lx.c[e][0];
+    ([lo[0] + m, lo[1] + m, lo[2] + m], [hi[0] - m, hi[1] - m, hi[2] - m])
+}
+
+/// Runs (start, length) covering the sorted values in `v`, merging runs less than `gap` apart (fewer, larger writes).
+fn runs_gap(v: &[u32], gap: u32) -> Vec<(u32, usize)> {
+    let mut out: Vec<(u32, usize)> = vec![];
+    for &k in v {
+        match out.last_mut() {
+            Some((s, n)) if k < *s + *n as u32 + gap => *n = (k - *s) as usize + 1,
+            _ => out.push((k, 1)),
+        }
+    }
+    out
+}
+
+/// Runs of consecutive values (start, length) in `v` (sorted first).
+fn runs(v: &[u32]) -> Vec<(u32, usize)> {
+    let mut v = v.to_vec();
+    v.sort_unstable();
+    let mut out: Vec<(u32, usize)> = vec![];
+    for k in v {
+        match out.last_mut() {
+            Some((s, n)) if *s + *n as u32 == k => *n += 1,
+            _ => out.push((k, 1)),
+        }
+    }
+    out
 }
 
 /// 3D textures for the baked field (1×1×1 dummies without one): distance R16Float, material R32Uint. When the

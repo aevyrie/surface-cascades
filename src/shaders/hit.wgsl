@@ -26,7 +26,10 @@ fn shade_hit(q0: vec3f) -> vec3f {
     var E = hit_direct(q, n);
     if (frame.bounce != 0u) {
       // LOD: lodHit 'c0' reads cascade-0 irradiance everywhere (stale outside its range)
-      if (frame.lod2.z != 0.) { E += irr_lv(0, q + n * .01, n, false); } else { E += irr_at(q + n * .01, n, false); }
+      let qn = q + n * .01; let c0 = frame.lod2.z != 0.;
+      var Eb = irr_terms(qn, n, false, c0);
+      if (!c0) { Eb = mover_irr(qn, n, Eb); }
+      E += Eb;
     }
     L += mat.alb * E / PI;
   }

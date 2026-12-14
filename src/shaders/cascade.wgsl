@@ -17,18 +17,19 @@ struct ParentLink { idx: array<vec4i, 2>, w: array<vec4f, 2> }
 @group(1) @binding(3) var<storage, read> work: array<u32>;
 
 fn upper_texel(pk: i32, puv: vec2u) -> vec3f {
-  let U = lvl.a[casc.ulv]; let ur = u32(U.x);
+  let U = lvx.a[casc.ulv]; let ur = u32(U.x);
   return rad_unpack(c_rad[u32(U.y) + u32(pk) * ur * ur + puv.y * ur + puv.x]).rgb;
 }
-// The child texel's radiance: the 2x2 parent texels it covers (puv .. puv + 1), weighted by their solid angles, and
-// at level 0 also by the cosine about the probe normal qn (see the cascade's main: qn = 0 elsewhere). qs = Q+d*end,
+// The child texel's radiance: the m x m parent texels it covers (puv .. puv + m - 1; m = 2, or 1 where a ring stack's
+// top level merges into the next stack's, of the same resolution), weighted by their solid angles, and at a
+// stack's level 0 also by the cosine about the probe normal qn (see the cascade's main: qn = 0 elsewhere). qs = Q+d*end,
 // the start the central seam reached; a texel whose start Q+d'*end lies outside the empty ball around qs (radius
 // rq) is reached by a seam from qs, and a blocked one is replaced by the occluder's radiance: rgb, the unblocked
 // texels' share of the radiance; a, the blocked texels' share of the weight, with their seam hit in *bq.
-fn upper_quad(pk: i32, puv: vec2u, qn: vec3f, qs: vec3f, rq: f32, q0: vec3f, end: f32, bq: ptr<function, vec3f>) -> vec4f {
-  let ur = f32(lvl.a[casc.ulv].x); var s = vec4f(0.); var w = 0.; var sc = vec4f(0.); var wc = 0.; var nb = 0;
-  for (var i = 0u; i < 4u; i++) {
-    let t = puv + vec2u(i & 1u, i >> 1u);
+fn upper_quad(pk: i32, puv: vec2u, m: u32, qn: vec3f, qs: vec3f, rq: f32, q0: vec3f, end: f32, bq: ptr<function, vec3f>) -> vec4f {
+  let ur = f32(lvx.a[casc.ulv].x); var s = vec4f(0.); var w = 0.; var sc = vec4f(0.); var wc = 0.; var nb = 0;
+  for (var i = 0u; i < m * m; i++) {
+    let t = puv + vec2u(i % m, i / m);
     let tx = oct_texel((vec2f(t) + .5) / ur * 2. - 1.);
     var Lt = vec4f(upper_texel(pk, t), 0.);
     var v = q0 + tx.xyz * end - qs; let len = length(v);
@@ -65,8 +66,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   workgroupBarrier();
   // x: global probe index + 1 (0 = no texel), y: global slice index
   let res = texel(gid, nwg);
-  let rr = u32(lvl.a[casc.lv].x) * u32(lvl.a[casc.lv].x);
-  let span = rr / slices(u32(lvl.a[casc.lv].x)); let slot = li / span;
+  let rr = u32(lvx.a[casc.lv].x) * u32(lvx.a[casc.lv].x);
+  let span = rr / slices(u32(lvx.a[casc.lv].x)); let slot = li / span;
   if (res.x > 0.) {
     atomicAdd(&w_acc[slot * 4u], u32(min(g_dlum * ACC_Q, 1e6)));
     atomicAdd(&w_acc[slot * 4u + 1u], u32(min(g_lum * ACC_Q, 1e6)));
@@ -85,7 +86,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     let st = u32(frame.lod2.w);
     let dl = f32(atomicLoad(&w_acc[slot * 4u])); let lu = atomicLoad(&w_acc[slot * 4u + 1u]);
     g_need[gu + 2u] = lu;
-    let upl = rr / span; let u0 = u32(res.y) - (u32(res.y) - u32(lvl.c[casc.lv].w)) % upl;
+    let upl = rr / span; let u0 = u32(res.y) - (u32(res.y) - u32(lvx.c[casc.lv].w)) % upl;
     var tot = 0.;
     for (var s = 0u; s < upl; s++) { tot += f32(g_need[su + 4u * (u0 + s) + 2u]); }
     // drift: small steps (bounce convergence) add up against the luminance the slice had when last marked
@@ -97,7 +98,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
 }
 
 fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
-  let A = lvl.a[casc.lv]; let C = lvl.c[casc.lv];
+  let A = lvx.a[casc.lv]; let C = lvx.c[casc.lv];
   let r = u32(A.x); let rr = r * r;
   var i = flat_id(gid, nwg);
   g_watch = frame.lod2.w > 0.;
@@ -108,7 +109,7 @@ fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
     if (t >= casc.list.y) { return vec2f(0.); }
     let e = work[casc.list.x + t];
     fresh = f32(e & 1u);
-      g_mark = select(0u, 2u, (e & 2u) != 0u && casc.lv <= BOUNCE_MARK_LV);   // a probe read for visible pixels: mark what its hits read
+      g_mark = select(0u, 2u, (e & 2u) != 0u && casc.lv % lvx.st.x <= BOUNCE_MARK_LV);   // a probe read for visible pixels: mark what its hits read
     i = (e >> 2u) * span + i % span;   // slices are consecutive within a probe
   } else if (i >= u32(A.w) * rr) { return vec2f(0.); }
   // cone tracing: a direction's texel covers ~4π/r² sr, half-angle ~sqrt(π)/r; CONE_K scales it (solver.rs, CASC_CONE)
@@ -117,12 +118,12 @@ fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
   let d = oct_dec((vec2f(uv) + .5) / f32(r) * 2. - 1.);
   let P = g_pn[A.z + i32(k)].xyz;
   let start = C.y; let end = C.z;
-  let ubase = lvl.a[casc.ulv].z;
+  let ubase = lvx.a[casc.ulv].z;
   var L = vec3f(0.); var a = 0.; var q: vec3f;
-  let puv = uv * 2u;
+  let m = max(u32(lvx.a[casc.ulv].x) / r, 1u); let puv = uv * m;
   // level 0 texels are what the probe's irradiance integrates: their merged part is the parent texels' mean weighted
   // by the cosine about the probe normal, so the 4 x 4 map's cosine integral resolves the parents' 8 x 8 directions
-  var qn = vec3f(0.); if (casc.lv == 0) { qn = g_pn[lvl.num.y + A.z + i32(k)].xyz; }
+  var qn = vec3f(0.); if (casc.lv % lvx.st.x == 0) { qn = g_pn[lvl.num.y + A.z + i32(k)].xyz; }
   let t = trace_i(P, d, start, end, &q);
   if (t >= 0.) { L = shade_hit(q); a = 1.; }
   else if (casc.has_upper != 0u) {
@@ -148,7 +149,7 @@ fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
       }
       watch_read(ubase + pk);
       var bt = vec3f(0.);
-      let u = upper_quad(pk, puv, qn, qs, dq, q0, end, &bt);
+      let u = upper_quad(pk, puv, m, qn, qs, dq, q0, end, &bt);
       L += w * u.rgb;
       if (u.a > 0.) { if (bw == 0.) { bq = bt; } bw += w * u.a; }
     }

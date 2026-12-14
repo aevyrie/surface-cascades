@@ -443,7 +443,7 @@ impl Reference {
         let probe_ref = cfg!(not(target_arch = "wasm32")) && std::env::var("PROBE_REF").is_ok();
         let warmup = if probe_ref { std::env::var("PROBE_REF").ok().and_then(|v| v.parse().ok()).unwrap_or(0) } else { 0 };
         let trace_pipe = if probe_ref {
-            let probe_src = move || tracer_source(scene_wgsl, false) + "\n" + &src("probe_ref.wgsl");
+            let probe_src = move || tracer_source(scene_wgsl, false) + "\n" + &src("entries.wgsl") + "\n" + &src("probe_ref.wgsl");
             lazy_compute_pipeline(device, "probe reference", probe_src, "probe_main", &[g0_layout, &trace_layout])
         } else {
             lazy_compute_pipeline(device, "reference", trace_src, "main", &[g0_layout, &trace_layout])
