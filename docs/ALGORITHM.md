@@ -195,8 +195,9 @@ light from the probes instead of evaluating each light: each cascade-0 probe sto
 normal (every light, soft shadows and movers included), refreshed every 4 frames while hits read it and at once when
 a light moves. A hit interpolates it with the same weights as its irradiance (trilinear × normal similarity, minus
 probes behind its surface); where those probes carry too little current weight, the hit evaluates the lights itself.
-A light's irradiance falls as 1/D², so over a probe's interpolation footprint (about 2 s₀) it varies by about
-4 s₀/D: a probe's stored irradiance leaves out the lights nearer it than 16 s₀ (within a quarter past that), and the
+A light of disc-equivalent radius a at distance D gives irradiance ∝ a²/(a² + D²), which over a probe's
+interpolation footprint (about 2 s₀) changes by 4 s₀·D/(a² + D²): a probe's stored irradiance leaves out the lights
+for which that exceeds a quarter ((a² + D²)/D < 16 s₀: small lights within 16 s₀, never one wider than 8 s₀), and the
 hit evaluates such a light itself for the share of the weight of the probes that left it out.
 
 - **E8, shadow approximation.** Penumbrae are estimated from straight edges: the SDF's minimum distance along

@@ -403,19 +403,23 @@ fn direct_light_m(p: vec3f, n: vec3f, mask: u32) -> vec3f {
   return E;
 }
 
-// A light's irradiance falls as 1/D², so across the interpolation footprint of a level-0 probe (about 2 s₀ from
-// it) it varies by about 4 s₀ / D: interpolated from probes it is good to a quarter only past NEAR_LIGHT = 16 s₀.
-// A probe's cached direct irradiance leaves out the lights nearer it than that (near_lights of its position).
+// A light of (disc-equivalent) radius a at distance D gives irradiance ∝ a²/(a² + D²), whose relative change is
+// 2D/(a² + D²) per metre: over the interpolation footprint of a level-0 probe (about 2 s₀ from it) it changes by
+// 4 s₀·D/(a² + D²), so interpolated from probes it is good to a quarter where (a² + D²)/D ≥ NEAR_LIGHT = 16 s₀. A
+// small light is near within 16 s₀; one wider than 8 s₀ never is. A probe's cached direct irradiance leaves out the
+// lights near it (near_lights of its position).
 const NEAR_LIGHT: f32 = 16.;
-// lights (direct_light_m mask bits) whose nearest point is within NEAR_LIGHT level-0 spacings of p
+fn light_near(a: f32, D: f32) -> bool { return a * a + D * D < NEAR_LIGHT * lvl.c[0].x * D; }
+// lights (direct_light_m mask bits) near p
 fn near_lights(p: vec3f) -> u32 {
-  let X = NEAR_LIGHT * lvl.c[0].x; var m = 0u;
+  var m = 0u;
   for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) {
-    if (length(frame.light_pos_r[i].xyz - p) - frame.light_pos_r[i].w < X) { m |= 1u << i; }
+    if (light_near(frame.light_pos_r[i].w, length(frame.light_pos_r[i].xyz - p))) { m |= 1u << i; }
   }
   for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
     let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
-    if (length(frame.rects[4u * i].xyz + .5 * (e1 + e2) - p) - .5 * (length(e1) + length(e2)) < X) { m |= 1u << (9u + i); }
+    let a = sqrt(length(cross(e1, e2)) / PI);
+    if (light_near(a, length(frame.rects[4u * i].xyz + .5 * (e1 + e2) - p))) { m |= 1u << (9u + i); }
   }
   return m;
 }
