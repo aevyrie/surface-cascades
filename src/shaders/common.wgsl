@@ -48,12 +48,14 @@ const VIS_WORDS: i32 = 8;
 fn vis_at(k: i32, j: i32) -> i32 { return lvl.num.w - 4 - VIS_WORDS * lvl.a[0].w + VIS_WORDS * (k - lvl.a[0].z) + j; }
 @group(0) @binding(18) var<storage, read_write> g_need: array<u32>;   // [0, lvl.num.w): need stamps; then the cell index (g_index)
 var<private> g_mark: u32 = 0u;
-// cascade pass: count reads, and reads of probes that changed this frame or the last
+// cascade pass: count reads, and reads of probes that changed in the last two completed frames (not this one: whether
+// the reader runs before or after the probe's own update this frame would decide it)
 var<private> g_watch: bool = false;
 var<private> g_reads: u32 = 0u;
 var<private> g_creads: u32 = 0u;
 fn watch_read(k: i32) {
-  if (g_watch) { g_reads += 1u; if (g_need[4 * k + 2] + 1u >= u32(frame.lod2.w)) { g_creads += 1u; } }
+  let s = g_need[4 * k + 2]; let F = u32(frame.lod2.w);
+  if (g_watch) { g_reads += 1u; if (s < F && s + 2u >= F) { g_creads += 1u; } }
 }
 // All levels concatenated (see solver.rs): cell -> global probe index, probe pos/nrm, probe data (5 per probe).
 fn g_index(i: i32) -> i32 { return bitcast<i32>(g_need[lvl.num.w + i]); }
