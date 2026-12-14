@@ -29,12 +29,14 @@ changes every frame (Antialiasing).
 
 ## Probes and cascades
 
-Level i has probes snapped to surfaces on a grid of spacing sᵢ = s₀·2ⁱ (`snapper.rs`), offset along the normal: one
+Level i has probes snapped to surfaces on a grid of spacing sᵢ = s₀·2ⁱ (`snapper.rs`), offset along the normal (2 cm,
+or half the free space along the normal where less: in the crevice where an object touches a surface the probe sits
+between the two): one
 per grid cell whose centre lies in empty space at most sᵢ from a surface (every column of cells along the axis
 nearest the surface normal has one). Where a surface meets another in a concave corner (an object resting on a
 floor), that column's empty cell is nearer the other surface; the column's cell on the solid side, within sᵢ of the
 surface, then takes the probe, when the empty cell one step along its normal holds none facing the same way (within
-60°) and the probe has half its offset of clearance (not wedged where a curved object touches the surface). So every
+60°). So every
 surface has a facing probe in each column up to the corner. Probes go only inside the scene's probe volumes
 when it has any (boxes that bound the surfaces a camera can see; the field and tracing cover the whole scene). The
 baked field has 1.56 voxels per s₀ (h = 0.64·s₀), so the snapped surfaces are resolved.

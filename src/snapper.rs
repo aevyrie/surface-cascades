@@ -45,14 +45,24 @@ pub fn place_probes(sdf: &SdfFn, bounds: &Bounds, cfg: &ProbeConfig) -> Vec<Leve
             let mut index = vec![-1i32; dims[0] * dims[1] * dims[2]];
             let (mut pos, mut nrm) = (Vec::new(), Vec::new());
             let cell = |x: usize, y: usize, z: usize| bounds.min + (Vec3::new(x as f32, y as f32, z as f32) + 0.5) * s;
-            // the cell centre projected to its nearest surface and offset along the normal; None outside the volumes
+            // the cell centre projected to its nearest surface and offset along the normal, by at most half the free
+            // space there (a crevice where an object touches the surface: the probe sits between the two); None outside
+            // the volumes
             let snap = |mut p: Vec3| {
                 for _ in 0..4 {
                     let d = sdf(p);
                     p -= d * grad(sdf, p);
                 }
                 let n = grad(sdf, p);
-                p += n * cfg.offset;
+                let mut t = 1e-3;
+                while t < 2.0 * cfg.offset {
+                    let d = sdf(p + n * t);
+                    if d < 1e-4 {
+                        break;
+                    }
+                    t += d;
+                }
+                p += n * cfg.offset.min(0.5 * t);
                 let inside = cfg.volumes.is_empty()
                     || cfg.volumes.iter().any(|v| (p - v.min).cmpge(Vec3::ZERO).all() && (v.min + v.size - p).cmpge(Vec3::ZERO).all());
                 inside.then_some((p, n))
@@ -79,9 +89,7 @@ pub fn place_probes(sdf: &SdfFn, bounds: &Bounds, cfg: &ProbeConfig) -> Vec<Leve
             // cell is nearer the other surface and its probe goes there, leaving the surface without a facing probe
             // next to the corner. The column's cell on the solid side, within one spacing of the surface, then takes
             // it: a solid cell snaps when the empty cell one step along its surface normal has no probe facing the
-            // same way (within 60°). Elsewhere that empty cell holds the column's probe, so no surface gets two. The
-            // probe needs half its offset of clearance: in the crevice where a curved object touches the surface it
-            // would sit against both and see neither.
+            // same way (within 60°). Elsewhere that empty cell holds the column's probe, so no surface gets two.
             let ix = |v: Vec3| {
                 let g = ((v - bounds.min) / s).floor();
                 (g.cmpge(Vec3::ZERO).all() && (g.x as usize) < dims[0] && (g.y as usize) < dims[1] && (g.z as usize) < dims[2])
@@ -101,7 +109,7 @@ pub fn place_probes(sdf: &SdfFn, bounds: &Bounds, cfg: &ProbeConfig) -> Vec<Leve
                         let a = n.abs();
                         let step = if a.x >= a.y && a.x >= a.z { Vec3::X * n.x.signum() } else if a.y >= a.z { Vec3::Y * n.y.signum() } else { Vec3::Z * n.z.signum() };
                         let faced = ix(c + step * s).is_some_and(|k| index[k] >= 0 && (index[k] as usize) < n_empty && nrm[index[k] as usize].dot(n) > 0.5);
-                        if faced || sdf(p) < 0.5 * cfg.offset {
+                        if faced || sdf(p) <= 0.0 {
                             continue;
                         }
                         index[x + dims[0] * (y + dims[1] * z)] = pos.len() as i32;
