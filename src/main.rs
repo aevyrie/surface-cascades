@@ -321,6 +321,8 @@ fn web_main() {
             }
         }
         web::status("building scene (SDF bake, probes)...");
+        // from the first pipeline on, the status line shows the shader compiles, and clears when they are done
+        shaders::on_progress(web::compile_progress);
         // let the status line paint before the (synchronous) bake
         web::next_frame().await;
         run(args);

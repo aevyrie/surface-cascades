@@ -6,6 +6,8 @@
 //! file on disk that doesn't build at startup; dev builds don't, so editing a shader never rebuilds Rust.
 
 pub use shader_registry::{error, reload, src, watch, Pipe};
+#[cfg(target_arch = "wasm32")]
+pub use shader_registry::on_progress;
 
 #[cfg(any(not(debug_assertions), target_arch = "wasm32"))]
 macro_rules! embedded {

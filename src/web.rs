@@ -3,8 +3,23 @@
 /// Show a status line in the page (#status), and log it.
 pub fn status(msg: &str) {
     web_sys::console::log_1(&msg.into());
+    set_status(msg);
+}
+
+fn set_status(msg: &str) {
     if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("status")) {
         el.set_text_content(Some(msg));
+    }
+}
+
+/// Shader compile progress (shaders::on_progress): the status line counts the compiles the browser has finished
+/// of those started so far, and clears when all have finished.
+pub fn compile_progress(finished: u32, started: u32) {
+    if finished < started {
+        set_status(&format!("compiling shaders ({finished} of {started})..."));
+    } else {
+        web_sys::console::log_1(&format!("{finished} shaders compiled").into());
+        set_status("");
     }
 }
 

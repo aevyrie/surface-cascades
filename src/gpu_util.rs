@@ -178,6 +178,28 @@ pub fn compute_pipeline_entry(
     entry: &str,
     layouts: &[&wgpu::BindGroupLayout],
 ) -> Pipe<wgpu::ComputePipeline> {
+    compute_pipe(device, label, source, entry, layouts, false)
+}
+
+/// As [`compute_pipeline_entry`], compiled on its first `get` (passes that only some settings run).
+pub fn lazy_compute_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    source: impl Fn() -> String + Send + Sync + 'static,
+    entry: &str,
+    layouts: &[&wgpu::BindGroupLayout],
+) -> Pipe<wgpu::ComputePipeline> {
+    compute_pipe(device, label, source, entry, layouts, true)
+}
+
+fn compute_pipe(
+    device: &wgpu::Device,
+    label: &str,
+    source: impl Fn() -> String + Send + Sync + 'static,
+    entry: &str,
+    layouts: &[&wgpu::BindGroupLayout],
+    lazy: bool,
+) -> Pipe<wgpu::ComputePipeline> {
     let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(|l| Some(*l)).collect();
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
@@ -185,7 +207,7 @@ pub fn compute_pipeline_entry(
         immediate_size: 0,
     });
     let (label_s, entry) = (label.to_string(), entry.to_string());
-    Pipe::new(device, label, source, move |device, module| {
+    let build = move |device: &wgpu::Device, module: &wgpu::ShaderModule| {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(&label_s),
             layout: Some(&pl),
@@ -194,7 +216,8 @@ pub fn compute_pipeline_entry(
             compilation_options: Default::default(),
             cache: None,
         })
-    })
+    };
+    if lazy { Pipe::lazy(device, label, source, build) } else { Pipe::new(device, label, source, build) }
 }
 
 /// Uniform buffer binding with a dynamic offset.

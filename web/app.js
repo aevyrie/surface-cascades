@@ -207,7 +207,8 @@ async function main() {
   setInterval(() => {
     const s = rc_state(); if (!s) return;
     const st = JSON.parse(s);
-    if (!built) { built = true; buildControls(cat, st); $('status').textContent = ''; $('bevy').focus(); }
+    // the status line clears itself once the shaders have compiled (web.rs compile_progress)
+    if (!built) { built = true; buildControls(cat, st); $('bevy').focus(); }
     for (const f of syncs) f(st.controls);   // keys / scripted changes show in the panel
     $('hud').innerHTML = hudHtml(st);
   }, 250);

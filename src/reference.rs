@@ -444,9 +444,9 @@ impl Reference {
         let warmup = if probe_ref { std::env::var("PROBE_REF").ok().and_then(|v| v.parse().ok()).unwrap_or(0) } else { 0 };
         let trace_pipe = if probe_ref {
             let probe_src = move || tracer_source(scene_wgsl, false) + "\n" + &src("probe_ref.wgsl");
-            compute_pipeline_entry(device, "probe reference", probe_src, "probe_main", &[g0_layout, &trace_layout])
+            lazy_compute_pipeline(device, "probe reference", probe_src, "probe_main", &[g0_layout, &trace_layout])
         } else {
-            compute_pipeline(device, "reference", trace_src, &[g0_layout, &trace_layout])
+            lazy_compute_pipeline(device, "reference", trace_src, "main", &[g0_layout, &trace_layout])
         };
         let comp_layout = layout(
             device,
@@ -454,8 +454,9 @@ impl Reference {
             &[storage_tex_entry(0, wgpu::TextureFormat::Rgba16Float), storage_entry(1, true), storage_entry(2, true), uniform_entry(3), storage_entry(4, false)],
         );
         let comp_src = || src("composite.wgsl").to_string();
-        let comp_pipe = compute_pipeline_entry(device, "composite", comp_src, "main", &[&comp_layout]);
-        let err_pipe = compute_pipeline_entry(device, "ref error", comp_src, "err_main", &[&comp_layout]);
+        // the reference views' passes compile when a reference view is first shown
+        let comp_pipe = lazy_compute_pipeline(device, "composite", comp_src, "main", &[&comp_layout]);
+        let err_pipe = lazy_compute_pipeline(device, "ref error", comp_src, "err_main", &[&comp_layout]);
         let band_u = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("reference bands"),
             size: BAND_STRIDE * MAX_BANDS as u64,
@@ -617,6 +618,8 @@ impl Reference {
         if !self.active {
             return;
         }
+        // compile the tracer now (first reference frame), so the key below has its build count
+        let _ = self.trace_pipe.get();
         // reset key: everything the traced image depends on
         let mut key: Vec<u32> = vec![];
         let mut put = |v: &[f32]| key.extend(v.iter().map(|x| x.to_bits()));
@@ -736,7 +739,10 @@ impl Reference {
     /// Trace this frame's bands (after the view pass), then composite (before the overlay).
     pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup) {
         let Some(t) = &self.target else { return };
-        let (true, Some(trace_pipe), Some(comp_pipe), Some(err_pipe)) = (self.active, self.trace_pipe.get(), self.comp_pipe.get(), self.err_pipe.get()) else { return };
+        if !self.active {
+            return;
+        }
+        let (Some(trace_pipe), Some(comp_pipe), Some(err_pipe)) = (self.trace_pipe.get(), self.comp_pipe.get(), self.err_pipe.get()) else { return };
         if std::mem::take(&mut self.clear) {
             enc.clear_buffer(&t.acc, 0, None);
         }

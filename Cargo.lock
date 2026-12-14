@@ -5184,6 +5184,8 @@ name = "shader-registry"
 version = "0.1.0"
 dependencies = [
  "futures-lite",
+ "naga",
+ "wasm-bindgen-futures",
  "wgpu",
 ]
 

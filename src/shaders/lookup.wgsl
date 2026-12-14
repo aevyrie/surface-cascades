@@ -219,17 +219,22 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32) -> 
 // of its own, centres at .49 of its radius) and the cone march toward each is averaged, so occluders covering
 // different parts of the disc add up; elsewhere one cone already gives the disc's share. The sub-cones start at .8
 // of the main cone's first close approach (t_f): nothing nearer comes within their wider parent cone.
+// GPU compilers inline every call, so the main cone (j = -1) and the sub-cones share one call site of the march.
 fn soft_shadow(ro: vec3f, rd: vec3f, tmax: f32, tan_a: f32) -> f32 {
-  let c = soft_shadow_cone(ro, rd, tmax, tan_a, .01);
-  if (c.x <= 0. || c.x >= 1. || c.y < 2.) { return c.x; }
-  let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(rd.y) > .9);
-  let e1 = normalize(cross(rd, up)); let e2 = cross(rd, e1);
-  let t0 = max(.01, .8 * c.z);
+  var e1 = vec3f(0.); var e2 = vec3f(0.); var t0 = .01;
   var s = 0.;
-  for (var j = 0; j < 4; j++) {
-    let a = 6.2831853 * f32(j) / 4.;
-    let dj = normalize(rd + (e1 * cos(a) + e2 * sin(a)) * (.49 * tan_a));
-    s += soft_shadow_cone(ro, dj, tmax, .675 * tan_a, t0).x;
+  for (var j = -1; j < 4; j++) {
+    var dj = rd; var tj = tan_a;
+    if (j >= 0) {
+      let a = 6.2831853 * f32(j) / 4.;
+      dj = normalize(rd + (e1 * cos(a) + e2 * sin(a)) * (.49 * tan_a)); tj = .675 * tan_a;
+    }
+    let c = soft_shadow_cone(ro, dj, tmax, tj, t0);
+    if (j >= 0) { s += c.x; continue; }
+    if (c.x <= 0. || c.x >= 1. || c.y < 2.) { return c.x; }
+    let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(rd.y) > .9);
+    e1 = normalize(cross(rd, up)); e2 = cross(rd, e1);
+    t0 = max(.01, .8 * c.z);
   }
   return s / 4.;
 }
@@ -363,42 +368,50 @@ fn vis_word(ro: vec3f) -> vec2u {
 fn vis_blocked(w: vec2u, i: u32, moved: f32) -> bool { return (w.x & (1u << i)) != 0u && w.y >= u32(moved); }
 fn direct_light(p: vec3f, n: vec3f) -> vec3f { return direct_light_m(p, n, 0x1fffu); }
 // direct_light from the lights in `mask` (bits: sphere lights 0-7, sun 8, rectangles 9-12)
+// One loop over the sun (k = 0), the sphere lights and the rectangles, so all share one soft_shadow call site (GPU
+// compilers inline every call). Each light adds K * (s * shadow).
 fn direct_light_m(p: vec3f, n: vec3f, mask: u32) -> vec3f {
   if (frame.direct == 0u || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * .01;
   if (g_vis_rec) { g_vis = array<f32, 9>(); g_vis_ok = true; }
   let vw = vis_word(ro);
-  if ((mask & 256u) != 0u && dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0. && !vis_blocked(vw, 8u, frame.sun_dir.w)) {
-    let l = normalize(frame.sun_dir.xyz); let c = dot(n, l);
-    if (c > 0.) { var sh = 1.; if ((VSKIP & 1u) == 0u) { sh = soft_shadow(ro, l, 30., frame.sun_ext.x); } E += frame.sun_col.xyz * c * sh; if (g_vis_rec) { g_vis[8] = sh; } }
-  }
-  for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) {
-    if ((mask & (1u << i)) == 0u) { continue; }
-    let lv = frame.light_pos_r[i].xyz - p; let D = length(lv); let R = frame.light_pos_r[i].w; let l = lv / D;
-    let sin_a = min(R / max(D, 1e-3), .999);
-    let f = sphere_illum(dot(n, l), sin_a);
-    if (f <= 0.) { continue; }
-    // negligible lights (far away; below LIGHT_CUT irradiance, faded in up to 2x) are dropped before their shadow ray
-    let Ei = frame.light_col[i].xyz * f; let w = smoothstep(LIGHT_CUT, 2. * LIGHT_CUT, dot(Ei, vec3f(.2126, .7152, .0722)));
-    if (w <= 0. || vis_blocked(vw, i, frame.light_col[i].w)) { continue; }
-    var sh = 1.; if ((VSKIP & 2u) == 0u) { sh = soft_shadow(ro, l, max(D - R, .01), sin_a / sqrt(1. - sin_a * sin_a)); }
-    E += Ei * (w * sh);
-    if (g_vis_rec) { g_vis[i] = sh; }
-  }
-  // rectangles: shadowed toward the centre, with the penumbra of a disc of the same area (radius re). The cone stops
-  // where its rim is still re above the rectangle's plane: the surface the rectangle lies in would otherwise touch
-  // the rim and read as an occluder.
-  for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
-    if ((mask & (1u << (9u + i))) == 0u) { continue; }
-    let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
-    let f = rect_illum(p, n, c, e1, e2);
-    if (f <= 0.) { continue; }
-    let lv = c + .5 * (e1 + e2) - p; let D = length(lv); let l = lv / D;
-    let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
-    let clear = min(re / max(abs(dot(l, a)) / la, .1), .5 * D);
-    if (vis_blocked(vw, 9u + i, frame.rects[4u * i + 3u].w)) { continue; }
-    var sh = 1.; if ((VSKIP & 2u) == 0u) { sh = soft_shadow(ro, l, D - clear, re / D); }
-    E += frame.rects[4u * i + 3u].xyz * (f * sh);
+  let nl = min(frame.num_lights, MAX_LIGHTS);
+  for (var k = 0u; k < 1u + nl + min(frame.num_rects.x, MAX_RECTS); k++) {
+    var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var skip: bool; var slot = -1;
+    if (k == 0u) {
+      if (!((mask & 256u) != 0u && dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0. && !vis_blocked(vw, 8u, frame.sun_dir.w))) { continue; }
+      l = normalize(frame.sun_dir.xyz); let c = dot(n, l);
+      if (!(c > 0.)) { continue; }
+      K = frame.sun_col.xyz * c; tmax = 30.; tan_a = frame.sun_ext.x; skip = (VSKIP & 1u) != 0u; slot = 8;
+    } else if (k <= nl) {
+      let i = k - 1u;
+      if ((mask & (1u << i)) == 0u) { continue; }
+      let lv = frame.light_pos_r[i].xyz - p; let D = length(lv); let R = frame.light_pos_r[i].w; l = lv / D;
+      let sin_a = min(R / max(D, 1e-3), .999);
+      let f = sphere_illum(dot(n, l), sin_a);
+      if (f <= 0.) { continue; }
+      // negligible lights (far away; below LIGHT_CUT irradiance, faded in up to 2x) are dropped before their shadow ray
+      let Ei = frame.light_col[i].xyz * f; let w = smoothstep(LIGHT_CUT, 2. * LIGHT_CUT, dot(Ei, vec3f(.2126, .7152, .0722)));
+      if (w <= 0. || vis_blocked(vw, i, frame.light_col[i].w)) { continue; }
+      K = Ei; s = w; tmax = max(D - R, .01); tan_a = sin_a / sqrt(1. - sin_a * sin_a); skip = (VSKIP & 2u) != 0u; slot = i32(i);
+    } else {
+      // rectangles: shadowed toward the centre, with the penumbra of a disc of the same area (radius re). The cone
+      // stops where its rim is still re above the rectangle's plane: the surface the rectangle lies in would
+      // otherwise touch the rim and read as an occluder.
+      let i = k - 1u - nl;
+      if ((mask & (1u << (9u + i))) == 0u) { continue; }
+      let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
+      let f = rect_illum(p, n, c, e1, e2);
+      if (f <= 0.) { continue; }
+      let lv = c + .5 * (e1 + e2) - p; let D = length(lv); l = lv / D;
+      let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
+      let clear = min(re / max(abs(dot(l, a)) / la, .1), .5 * D);
+      if (vis_blocked(vw, 9u + i, frame.rects[4u * i + 3u].w)) { continue; }
+      K = frame.rects[4u * i + 3u].xyz; s = f; tmax = D - clear; tan_a = re / D; skip = (VSKIP & 2u) != 0u;
+    }
+    var sh = 1.; if (!skip) { sh = soft_shadow(ro, l, tmax, tan_a); }
+    E += K * (s * sh);
+    if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; }
   }
   return E;
 }
@@ -427,12 +440,16 @@ fn near_lights(p: vec3f) -> u32 {
 // the irradiance weights (probe_w), from the static lights and the dynamic ones apart, each from the probes whose
 // value is current (frame.num_rects.zw); computed at the hit where those carry too little weight. A light a probe
 // leaves out (near_lights) is evaluated at the hit for that probe's share of the weight, so every probe stands for
-// every light either way.
+// every light either way. The lights evaluated at the hit go through one direct_light_m call site (GPU compilers
+// inline every call): job bit 0 is the lights in `dl` at weight 1 (all of them when the probes don't cover the hit),
+// bit 1 + i light i alone at its weight.
 fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
+  var R = vec3f(0.); var dl = 0x1fffu; var mj = 0u;
+  let dm = frame.num_rects.y;
+  var ws = 0.; var wd = 0.; var wn: array<f32, 13>;
   if (VIS_CACHE && frame.direct != 0u) {
-    let dm = frame.num_rects.y;
-    let ro = p + n * .01; var E = vec3f(0.); var ws = 0.; var Ed = vec3f(0.); var wd = 0.;
-    var wn: array<f32, 13>; var mn = 0u;
+    let ro = p + n * .01; var E = vec3f(0.); var Ed = vec3f(0.);
+    var mn = 0u;
     for (var j = 0; j < 8; j++) {
       let q = probe_w(0, ro, n, j); if (q.k < 0 || q.w <= 0.) { continue; }
       let near = near_lights(g_pn[q.k].xyz);
@@ -447,17 +464,23 @@ fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
       }
     }
     if (ws >= .1) {
-      var R = E / ws;
-      if (dm != 0u) { if (wd >= .1) { R += Ed / wd; } else { R += direct_light_m(p, n, dm); } }
-      for (var i = 0u; i < 13u; i++) {
-        if ((mn & (1u << i)) == 0u) { continue; }
-        let wt = select(ws, wd, (dm & (1u << i)) != 0u);
-        if (wt >= .1) { R += min(wn[i] / wt, 1.) * direct_light_m(p, n, 1u << i); }
-      }
-      return R;
+      R = E / ws; dl = 0u; mj = mn;
+      if (dm != 0u) { if (wd >= .1) { R += Ed / wd; } else { dl = dm; } }
     }
   }
-  return direct_light(p, n);
+  var jobs = (mj << 1u) | select(0u, 1u, dl != 0u);
+  while (jobs != 0u) {
+    let b = firstTrailingBit(jobs); jobs &= jobs - 1u;
+    var m = dl; var w = 1.;
+    if (b > 0u) {
+      let i = b - 1u;
+      let wt = select(ws, wd, (dm & (1u << i)) != 0u);
+      if (!(wt >= .1)) { continue; }
+      m = 1u << i; w = min(wn[i] / wt, 1.);
+    }
+    R += w * direct_light_m(p, n, m);
+  }
+  return R;
 }
 
 // Radiance from level lv around dir at p: bilinear in direction (inside the probe's r×r map, like the web

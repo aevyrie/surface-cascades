@@ -192,10 +192,12 @@ impl ViewPasses {
                 None => s,
             }
         });
-        let ov_pipe = compute_pipeline(
+        // the probe overlay compiles when it is first shown
+        let ov_pipe = lazy_compute_pipeline(
             device,
             "overlay",
             move || format!("{}\n{}", view_prelude(), src("overlay.wgsl")),
+            "main",
             &[&solver.g0_layout, &ov_layout],
         );
         let ov_uniforms = solver
@@ -399,7 +401,7 @@ impl ViewPasses {
             self.bloom.encode(enc, timer);
         }
         self.reference.encode(enc, timer, &solver.g0);
-        if let (true, Some(ov_pipe)) = (f.probes >= 0 && (f.probes as usize) < t.bg_overlay.len(), self.ov_pipe.get()) {
+        if let Some(ov_pipe) = (f.probes >= 0 && (f.probes as usize) < t.bg_overlay.len()).then(|| self.ov_pipe.get()).flatten() {
             let lvl = f.probes as usize;
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("overlay"), timestamp_writes: timer.writes("overlay") });
             pass.set_pipeline(&ov_pipe);

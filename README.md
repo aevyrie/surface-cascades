@@ -262,7 +262,13 @@ picks a phase.
 - **WGSL `select()` evaluates both sides**: never put an expensive fallback in it.
 - Shaders are compiled without naga's runtime checks (about 20% of the view pass on Metal); `WGSL_CHECKED=1`
   restores them.
-- The view pipeline is specialized per (debug view, primary mode) and compiled on first use.
+- **Shader compile time.** GPU compilers inline every call, so a function is compiled once per call site that
+  reaches it: the shadow march (`soft_shadow_cone`) has one call site in `soft_shadow`, `soft_shadow` one in
+  `direct_light_m`, and `direct_light_m` one in `hit_direct` (lookup.wgsl). The view pipeline is specialized per
+  (debug view, primary mode) and compiled on first use, as are the reference views' and the probe overlay's passes
+  (`Pipe::lazy`). Natively each module is compacted to what its entry points reach before the driver compiles it.
+  Each compile logs its time; `COLD_SHADERS=1` bypasses the driver's shader cache, so the times are those of a first
+  run. The web page's status line counts the compiles the browser has finished.
 - `STATIC_LIGHTS`: at startup a one-invocation pass checks whether any static material is a direct light; when none
   is, soft shadows skip material lookups.
 - Light visibility cache (`light_vis.wgsl`): each cascade-0 probe proves which lights static geometry blocks for every

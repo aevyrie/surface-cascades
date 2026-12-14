@@ -13,6 +13,16 @@
 //! is built from the embedded copies instead, with a warning; without embedded copies it stays empty (its pass is
 //! skipped) until the files build.
 //!
+//! A pipe made with [`Pipe::lazy`] composes and compiles on its first [`Pipe::get`]: passes that only some settings
+//! use (debug views, the path-traced reference) cost nothing until they are shown.
+//!
+//! Natively a module is handed to wgpu as naga IR with everything its entry points don't reach removed, so the
+//! backend compiler sees only the code the pipeline runs (the browser's WGSL compiler does the same itself).
+//!
+//! Compiles are counted ([`progress`], [`on_progress`]): natively each finishes before its pipeline call returns,
+//! on the web the browser compiles in its GPU process and a compile counts as finished when the error scope around
+//! it resolves.
+//!
 //! This is a crate of its own so that its state outlives Rust hot patches of the application: a patch gets fresh
 //! copies of the statics of the crate being patched, while statics of its dependencies stay shared.
 
@@ -99,10 +109,37 @@ fn compose(source: &(dyn Fn() -> String + Send + Sync), embedded: bool) -> (Resu
     (r, deps)
 }
 
-/// WGSL module without naga's runtime checks (bounds checks, forced loop bounding); env `WGSL_CHECKED=1` keeps
-/// them.
+/// Shader module without naga's runtime checks (bounds checks, forced loop bounding); env `WGSL_CHECKED=1` keeps
+/// them. Natively the WGSL is parsed and validated here and compacted to what its entry points reach (a source
+/// with an error goes to wgpu as WGSL, which reports it against the source text). Env `COLD_SHADERS=1` (native)
+/// renames the module's globals per process, so the driver's compiled-shader cache misses and the logged compile
+/// times are those of a first run.
 pub fn shader_module(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModule {
-    let desc = wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) };
+    #[cfg(not(target_arch = "wasm32"))]
+    let source = match naga::front::wgsl::parse_str(source).ok().filter(|m| {
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(m).is_ok()
+    }) {
+        Some(mut m) => {
+            naga::compact::compact(&mut m, naga::compact::KeepUnused::No);
+            if std::env::var("COLD_SHADERS").as_deref() == Ok("1") {
+                static SALT: OnceLock<String> = OnceLock::new();
+                let salt = SALT.get_or_init(|| {
+                    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                    format!("_c{}", t.as_nanos() % 1_000_000_007)
+                });
+                for (_, g) in m.global_variables.iter_mut() {
+                    if let Some(n) = g.name.as_mut() {
+                        n.push_str(salt);
+                    }
+                }
+            }
+            wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(m))
+        }
+        None => wgpu::ShaderSource::Wgsl(source.into()),
+    };
+    #[cfg(target_arch = "wasm32")]
+    let source = wgpu::ShaderSource::Wgsl(source.into());
+    let desc = wgpu::ShaderModuleDescriptor { label: Some(label), source };
     if std::env::var("WGSL_CHECKED").as_deref() != Ok("1") {
         // SAFETY: our own shaders, all loops bounded; an out-of-bounds access would be a bug either way
         unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
@@ -123,14 +160,21 @@ struct Slot<T> {
     deps: Mutex<HashSet<&'static str>>,
     /// error of the last build (the pipeline in `cur` is then from an earlier one)
     err: Mutex<Option<String>>,
+    /// a lazy pipe not built yet: the device its first `get` builds with
+    pending: Mutex<Option<wgpu::Device>>,
 }
 
 /// A pipeline (or several built from one module) that is rebuilt when a shader file it reads changes.
 pub struct Pipe<T>(Arc<Slot<T>>);
 
-impl<T: Clone> Pipe<T> {
-    /// The last pipeline that built successfully (None if no build has succeeded yet).
+impl<T: Clone + Send + 'static> Pipe<T> {
+    /// The last pipeline that built successfully (None if no build has succeeded yet). A lazy pipe builds here
+    /// the first time.
     pub fn get(&self) -> Option<T> {
+        let pending = self.0.pending.lock().unwrap().take();
+        if let Some(device) = pending {
+            self.0.first_build(&device);
+        }
         self.0.cur.lock().unwrap().clone()
     }
 
@@ -138,9 +182,7 @@ impl<T: Clone> Pipe<T> {
     pub fn version(&self) -> u32 {
         self.0.version.load(Ordering::Relaxed)
     }
-}
 
-impl<T: Clone + Send + 'static> Pipe<T> {
     /// Build from `source` with `build` (which receives the compiled module). If the files on disk don't build,
     /// the embedded copies are used (and an error in those panics).
     pub fn new(
@@ -149,20 +191,39 @@ impl<T: Clone + Send + 'static> Pipe<T> {
         source: impl Fn() -> String + Send + Sync + 'static,
         build: impl Fn(&wgpu::Device, &wgpu::ShaderModule) -> T + Send + Sync + 'static,
     ) -> Self {
-        let slot = Arc::new(Slot { label: label.into(), source: Box::new(source), build: Box::new(build), cur: Mutex::new(None), version: AtomicU32::new(0), deps: Mutex::new(HashSet::new()), err: Mutex::new(None) });
-        if let Err(e) = slot.rebuild(device, false) {
-            report(&e);
-            // the files on disk may not match this binary (another branch checked out, a pull): use the copies
-            // compiled into it; the disk error stays reported until the files build
-            if !config().embedded.is_empty() {
-                eprintln!("warning: shader '{label}' does not build from the files on disk; using the copy embedded in the binary");
-                if let Err(e2) = slot.rebuild(device, true) {
-                    panic!("{e2}");
-                }
-                *slot.err.lock().unwrap() = Some(e.clone());
-            }
-            *ERROR.lock().unwrap() = Some(e);
-        }
+        let pipe = Self::slot(label, source, build);
+        pipe.0.first_build(device);
+        pipe
+    }
+
+    /// As [`Pipe::new`], built on the first [`Pipe::get`] instead of now.
+    pub fn lazy(
+        device: &wgpu::Device,
+        label: &str,
+        source: impl Fn() -> String + Send + Sync + 'static,
+        build: impl Fn(&wgpu::Device, &wgpu::ShaderModule) -> T + Send + Sync + 'static,
+    ) -> Self {
+        let pipe = Self::slot(label, source, build);
+        *pipe.0.pending.lock().unwrap() = Some(device.clone());
+        pipe
+    }
+
+    fn slot(
+        label: &str,
+        source: impl Fn() -> String + Send + Sync + 'static,
+        build: impl Fn(&wgpu::Device, &wgpu::ShaderModule) -> T + Send + Sync + 'static,
+    ) -> Self {
+        let slot = Arc::new(Slot {
+            label: label.into(),
+            source: Box::new(source),
+            build: Box::new(build),
+            cur: Mutex::new(None),
+            version: AtomicU32::new(0),
+            deps: Mutex::new(HashSet::new()),
+            err: Mutex::new(None),
+            pending: Mutex::new(None),
+        });
+        // a pipe not built yet has no files recorded, so a reload passes it by
         #[cfg(not(target_arch = "wasm32"))]
         if watching() {
             let weak: std::sync::Weak<dyn Reload> = Arc::downgrade(&slot) as _;
@@ -173,11 +234,28 @@ impl<T: Clone + Send + 'static> Pipe<T> {
 }
 
 impl<T: Clone + Send + 'static> Slot<T> {
+    /// The first build: from the files, else from the embedded copies.
+    fn first_build(&self, device: &wgpu::Device) {
+        if let Err(e) = self.rebuild(device, false) {
+            report(&e);
+            // the files on disk may not match this binary (another branch checked out, a pull): use the copies
+            // compiled into it; the disk error stays reported until the files build
+            if !config().embedded.is_empty() {
+                eprintln!("warning: shader '{}' does not build from the files on disk; using the copy embedded in the binary", self.label);
+                if let Err(e2) = self.rebuild(device, true) {
+                    panic!("{e2}");
+                }
+                *self.err.lock().unwrap() = Some(e.clone());
+            }
+            *ERROR.lock().unwrap() = Some(e);
+        }
+    }
+
     /// `embedded`: compose from the embedded copies instead of the files on disk.
     fn rebuild(&self, device: &wgpu::Device, embedded: bool) -> Result<(), String> {
         let (text, deps) = compose(&*self.source, embedded);
         *self.deps.lock().unwrap() = deps;
-        let r = text.and_then(|text| checked(device, || (self.build)(device, &shader_module(device, &self.label, &text))));
+        let r = text.and_then(|text| checked(device, &self.label, || (self.build)(device, &shader_module(device, &self.label, &text))));
         let r = match r {
             Ok(pipe) => {
                 *self.cur.lock().unwrap() = Some(pipe);
@@ -191,21 +269,68 @@ impl<T: Clone + Send + 'static> Slot<T> {
     }
 }
 
-/// Run `f` inside a validation error scope (natively; the web reports errors through the device).
-fn checked<R>(device: &wgpu::Device, f: impl FnOnce() -> R) -> Result<R, String> {
+/// Run the compile `f` inside a validation error scope, counted in [`progress`]. Natively the error (if any) is
+/// returned and the compile time logged. The web can't wait for the scope: it resolves once the browser has
+/// compiled, which counts the compile as finished; an error there panics (the page shows it).
+fn checked<R>(device: &wgpu::Device, label: &str, f: impl FnOnce() -> R) -> Result<R, String> {
+    compile_started();
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let t0 = std::time::Instant::now();
         let r = f();
-        match futures_lite::future::block_on(scope.pop()) {
-            None => Ok(r),
-            Some(e) => Err(e.to_string()),
+        let e = futures_lite::future::block_on(scope.pop());
+        compile_finished();
+        if e.is_none() {
+            println!("shader '{label}' compiled in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         }
+        e.map_or(Ok(r), |e| Err(e.to_string()))
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = device;
-        Ok(f())
+        let r = f();
+        let pop = scope.pop();
+        let label = label.to_string();
+        wasm_bindgen_futures::spawn_local(async move {
+            let e = pop.await;
+            compile_finished();
+            if let Some(e) = e {
+                panic!("shader '{label}': {e}");
+            }
+        });
+        Ok(r)
+    }
+}
+
+// ---------------------------------------------------------------- compile progress
+
+static STARTED: AtomicU32 = AtomicU32::new(0);
+static FINISHED: AtomicU32 = AtomicU32::new(0);
+static PROGRESS: OnceLock<fn(u32, u32)> = OnceLock::new();
+
+/// Compiles (finished, started) so far.
+pub fn progress() -> (u32, u32) {
+    (FINISHED.load(Ordering::Relaxed), STARTED.load(Ordering::Relaxed))
+}
+
+/// Call `f(finished, started)` whenever a compile starts or finishes.
+pub fn on_progress(f: fn(u32, u32)) {
+    let _ = PROGRESS.set(f);
+}
+
+fn compile_started() {
+    STARTED.fetch_add(1, Ordering::Relaxed);
+    if let Some(f) = PROGRESS.get() {
+        let (d, s) = progress();
+        f(d, s);
+    }
+}
+
+fn compile_finished() {
+    FINISHED.fetch_add(1, Ordering::Relaxed);
+    if let Some(f) = PROGRESS.get() {
+        let (d, s) = progress();
+        f(d, s);
     }
 }
 
