@@ -303,8 +303,7 @@ impl FieldGpu {
                 let d = [mv.inv[0], mv.inv[1], mv.inv[2], [mv.field as f32, 0.0, 0.0, 0.0]];
                 self.inst_data[4 * mv.inst..4 * mv.inst + 4].copy_from_slice(&d);
             }
-            let c = (f.lo + f.hi) * 0.5;
-            let r = f.ext.length() * 0.5;
+            let (c, r) = (f.ctr, f.rad);
             let wc = p.rot * c + p.pos;
             self.uni.mv[5 * k] = mv.inv[0];
             self.uni.mv[5 * k + 1] = mv.inv[1];

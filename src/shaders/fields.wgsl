@@ -6,13 +6,22 @@ struct SdfU {
   f_off: vec4i,               // data offsets (vec4 units): instances, fields, material map, indirection
   f_pool: vec4f,              // 1 / pool dims (texels), PY (pool bricks along y)
   mv_n: vec4u,                // mesh movers
-  mv: array<vec4f, 40>,       // per mover: local-from-world rows (3), (world centre, radius; < 0 = off), (field, material)
+  mv: array<vec4f, 40>,       // per mover: local-from-world rows (3), (world centre, bounding-sphere radius of the triangles; < 0 = off), (field, material)
 }
 @group(0) @binding(15) var<uniform> su: SdfU;
 @group(0) @binding(16) var f_pool: texture_3d<f32>;               // RG8: distance (unorm over ±ENC·h), local material
 @group(0) @binding(17) var<storage, read> f_data: array<vec4f>;
 
 const F_BR: f32 = 7.;
+// corner lattice of a single-bake field (c.z = first corner, in floats): |d| trilinear at lattice point g / F_BR
+fn field_corner(e: i32) -> f32 { return f_data[e >> 2][e & 3]; }
+fn field_corners(c0: i32, nb: vec3i, gb: vec3f) -> f32 {
+  let i = min(vec3i(gb), nb - 1); let t = gb - vec3f(i);
+  let n0 = nb.x + 1; let n01 = n0 * (nb.y + 1); let e = c0 + i.x + n0 * i.y + n01 * i.z;
+  let z0 = mix(mix(field_corner(e), field_corner(e + 1), t.x), mix(field_corner(e + n0), field_corner(e + n0 + 1), t.x), t.y);
+  let z1 = mix(mix(field_corner(e + n01), field_corner(e + n01 + 1), t.x), mix(field_corner(e + n01 + n0), field_corner(e + n01 + n0 + 1), t.x), t.y);
+  return mix(z0, z1, t.z);
+}
 // field f at local q -> distance; mc = (pool texel of the nearest sample (x < 0: far brick), material base)
 fn field_d(f: i32, q: vec3f, mc: ptr<function, vec4i>) -> f32 {
   let fo = su.f_off.y + 3 * f; let a = f_data[fo]; let b = f_data[fo + 1]; let c = f_data[fo + 2];
@@ -23,13 +32,17 @@ fn field_d(f: i32, q: vec3f, mc: ptr<function, vec4i>) -> f32 {
   let ie = f_data[su.f_off.w + (e >> 1)];
   let en = select(ie.zw, ie.xy, (e & 1) == 0);
   var d: f32;
-  if (en.x < 0.) { d = en.y; *mc = vec4i(-1, 0, 0, i32(c.x)); }
-  else {
+  if (en.x < 0.) {
+    d = en.y; *mc = vec4i(-1, 0, 0, i32(c.x));
+    if (c.z >= 0.) { d = sign(d) * max(abs(d), field_corners(i32(c.z), nb, g / F_BR)); }
+  } else {
     let pb = i32(en.x); let py = i32(su.f_pool.w);
     let base = vec3i(pb & 63, (pb >> 6) % py, pb / (64 * py)) * 8;
     let lf = g - vec3f(bi * 7);
     d = (textureSampleLevel(f_pool, sdf_samp, (vec3f(base) + lf + .5) * su.f_pool.xyz, 0.).r * 2. - 1.) * c.y;
     *mc = vec4i(base + vec3i(lf + .5), i32(c.x));
+    // past the encoded range (±ENC·h) the sample is clamped: the corner lattice holds the distance
+    if (c.z >= 0. && abs(d) > .98 * c.y) { d = sign(d) * max(abs(d), field_corners(i32(c.z), nb, g / F_BR)); }
   }
   return select(d, max(o, abs(d) - o), o > 0.);
 }
@@ -56,7 +69,7 @@ fn sdf_mesh_movers(p: vec3f) -> vec2f {
     let S = su.mv[5u * i + 3u]; let M = su.mv[5u * i + 4u];
     if (S.w < 0.) { continue; }
     let ds = length(p - S.xyz) - S.w;
-    if (ds > .25) { if (ds < r.x) { r = vec2f(ds, M.y); } continue; }
+    if (ds > .25) { if (ds < r.x) { r = vec2f(ds, M.y); } continue; }  // fields.rs REACH: the field box covers the rest
     let r0 = su.mv[5u * i]; let r1 = su.mv[5u * i + 1u]; let r2 = su.mv[5u * i + 2u];
     let q = vec3f(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
     var mc: vec4i; let d = field_d(i32(M.x), q, &mc);

@@ -5,6 +5,9 @@
 //! bricks of BR = 7 intervals (8³ samples, faces shared with the neighbour brick, so trilinear filtering inside one
 //! brick is seamless). Only "band" bricks (some sample with |d| < KEEP·h) are stored; every other brick keeps one
 //! conservative constant sign·(min|d| − 0.87h). Outside the field box the value is max(o, |d(q)| − o).
+//! A mover's field (single bake) reaches REACH past its mesh, and its far bricks, and samples past the encoded range,
+//! take the larger of that bound and the corner lattice (trilinear |d|), as the CPU sample does: soft shadows and
+//! cones read distances well off the surface, where a per-brick constant would be a 7-voxel step.
 //! Baking: bake.rs (dense, local frame; sign by flood fill), compressed into bricks. Meshes larger than NBMAX bricks
 //! along an axis bake in chunks of ≤ NBMAX³ bricks with a MARGIN-brick triangle apron, plus one coarse bake of the
 //! whole mesh (~224 cells along its longest axis) for a globally consistent sign hint and the CPU far field.
@@ -24,6 +27,9 @@ const ENC: f32 = 8.0;
 const KEEP: f32 = 3.0;
 const NBMAX: usize = 24;
 const MARGIN: usize = 1;
+/// A mover's field is read within REACH of its bounding sphere (fields.wgsl sdf_mesh_movers; farther, the distance
+/// to that sphere): its box extends REACH past the mesh, so every read is inside the lattice.
+pub const REACH: f32 = 0.25;
 pub const PX: usize = 64;
 
 /// Triangles of one part in its local frame.
@@ -47,6 +53,11 @@ pub struct Field {
     pub mat_base: usize,
     pub bricks: usize,
     pub chunks: usize,
+    /// single bake (a mover): its far bricks interpolate the corner lattice on the GPU too
+    pub single: bool,
+    /// bounding sphere of the triangles (local frame): centre, radius
+    pub ctr: Vec3,
+    pub rad: f32,
 }
 
 /// A field built on its own (in parallel with others), appended to the library afterwards.
@@ -262,8 +273,23 @@ impl FieldLib {
         let field_off = inst_off + 4 * self.instances.len().max(1);
         let mat_off = field_off + 3 * self.fields.len().max(1);
         let ind_off = mat_off + self.mat_map.len().div_ceil(4).max(1);
-        let total = ind_off + self.ind.len().div_ceil(2).max(1);
+        let c_gpu_off = ind_off + self.ind.len().div_ceil(2).max(1);
+        // corner lattices of single-bake fields (movers), 4 per vec4: (field, first corner)
+        let mut c_gpu = vec![-1i32; self.fields.len()];
+        let mut nc = 0;
+        for (i, f) in self.fields.iter().enumerate().filter(|(_, f)| f.single) {
+            c_gpu[i] = nc as i32;
+            nc += (f.nb[0] + 1) * (f.nb[1] + 1) * (f.nb[2] + 1);
+        }
+        let total = c_gpu_off + nc.div_ceil(4).max(1);
         let mut data = vec![[0f32; 4]; total];
+        for (i, f) in self.fields.iter().enumerate().filter(|(_, f)| f.single) {
+            let n = (f.nb[0] + 1) * (f.nb[1] + 1) * (f.nb[2] + 1);
+            for (k, &c) in self.corners[f.c_off..f.c_off + n].iter().enumerate() {
+                let e = c_gpu[i] as usize + k;
+                data[c_gpu_off + e / 4][e % 4] = c.abs();
+            }
+        }
         for i in 0..self.instances.len() {
             self.write_inst(&mut data, i);
         }
@@ -271,7 +297,7 @@ impl FieldLib {
             let o = field_off + 3 * i;
             data[o] = [f.min.x, f.min.y, f.min.z, f.h];
             data[o + 1] = [f.nb[0] as f32, f.nb[1] as f32, f.nb[2] as f32, f.ind_off as f32];
-            data[o + 2] = [f.mat_base as f32, ENC * f.h, 0.0, 0.0];
+            data[o + 2] = [f.mat_base as f32, ENC * f.h, if c_gpu[i] < 0 { -1.0 } else { (4 * c_gpu_off) as f32 + c_gpu[i] as f32 }, 0.0];
         }
         for (k, &m) in self.mat_map.iter().enumerate() {
             data[mat_off + k / 4][k % 4] = m as f32;
@@ -338,8 +364,9 @@ fn build_field(src: &MeshSrc, h0: f32, outside: &[Vec3], single: bool) -> Option
         return None;
     }
     let mut h = h0;
+    let pad = if single { REACH } else { 0.0 };
     let nb_for = |h: f32| {
-        let e = (mx - mn + 4.0 * h) / (BR as f32 * h);
+        let e = (mx - mn + 4.0 * h + Vec3::splat(2.0 * pad)) / (BR as f32 * h);
         [e.x.ceil().max(1.0) as usize, e.y.ceil().max(1.0) as usize, e.z.ceil().max(1.0) as usize]
     };
     let mut nb = nb_for(h);
@@ -367,6 +394,9 @@ fn build_field(src: &MeshSrc, h0: f32, outside: &[Vec3], single: bool) -> Option
             mat_base: 0,
             bricks: 0,
             chunks: 1,
+            single,
+            ctr: (mn + mx) * 0.5,
+            rad: src.indices.iter().flatten().map(|&i| (src.positions[i as usize] - (mn + mx) * 0.5).length()).fold(0.0, f32::max),
         },
         ind: vec![(-1, 0.0); nb[0] * nb[1] * nb[2]],
         corners: vec![0.0; nc],
