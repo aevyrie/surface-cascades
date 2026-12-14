@@ -82,7 +82,7 @@ fn chunk_order(pos: impl Iterator<Item = [f32; 3]>, n: usize, bmin: [f32; 3], cs
     let mut cid = vec![0usize; n];
     let mut cstart = vec![0u32; n_c + 1];
     for (k, p) in pos.enumerate() {
-        let c: Vec<usize> = (0..3).map(|a| (((p[a] - bmin[a]) / cs).floor().max(0.0) as usize).min(cd[a] - 1)).collect();
+        let c: [usize; 3] = std::array::from_fn(|a| (((p[a] - bmin[a]) / cs).floor().max(0.0) as usize).min(cd[a] - 1));
         cid[k] = c[0] + cd[0] * (c[1] + cd[1] * c[2]);
         cstart[cid[k] + 1] += 1;
     }

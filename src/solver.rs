@@ -307,6 +307,15 @@ pub struct Solver {
     /// per-probe contribution stamps (group 0 binding 18) and their readback
     need: wgpu::Buffer,
     need_rb: crate::lod::NeedReadback,
+    /// probe rings: slots that took in a new cell, reset on the GPU before the frame's passes (ring_reset.wgsl):
+    /// the list (global index << 1 | base probe) not yet run, its upload, and whether encode ran it
+    reset_pipe: Pipe<wgpu::ComputePipeline>,
+    reset_bg: wgpu::BindGroup,
+    reset_list: wgpu::Buffer,
+    reset_u: wgpu::Buffer,
+    reset_pending: Vec<u32>,
+    n_reset: u32,
+    reset_ran: std::sync::atomic::AtomicBool,
     /// probe-age overlay (debug): per probe the frame of its last update, and the state uploaded for the overlay
     /// (bits 0-9 frames since the update, 10 active, 11 far)
     pub age: wgpu::Buffer,
@@ -485,6 +494,16 @@ impl Solver {
             storage_init_usage(device, "probe need + cell index", &v, wgpu::BufferUsages::COPY_SRC)
         };
         let need_rb = crate::lod::NeedReadback::new(device, 4 * n_total + 4 * n_units);
+        let reset_layout = layout(device, "ring reset", &[storage_entry(0, false), storage_entry(1, true), uniform_entry(2)]);
+        let reset_list = storage_zeroed(device, "ring reset list", n_total as u64 * 4 + 64);
+        let reset_u = uniform_init(device, "ring reset", &[0u32, (need_len - 4 - VIS_WORDS * n_base) as u32, (need_len - 4 - (VIS_WORDS + VIS_DYN_WORDS) * n_base) as u32, 0]);
+        let reset_bg = bind_group(device, "ring reset", &reset_layout, &[need.as_entire_binding(), reset_list.as_entire_binding(), reset_u.as_entire_binding()]);
+        let reset_pipe = compute_pipeline(
+            device,
+            "ring reset",
+            || format!("const VIS_WORDS: i32 = {VIS_WORDS};\nconst VIS_DYN_WORDS: i32 = {VIS_DYN_WORDS};\n{}", src("ring_reset.wgsl")),
+            &[&reset_layout],
+        );
         let bases: Vec<u32> = (0..nl).map(|i| lx.a[i][2] as u32).collect();
         let near_base = n_base as u32;
         let near_buf = storage_zeroed(device, "near field", ((n_total - near_base) as u64 * 64 * 16).max(64));
@@ -687,6 +706,13 @@ impl Solver {
             work,
             need,
             need_rb,
+            reset_pipe,
+            reset_bg,
+            reset_list,
+            reset_u,
+            reset_pending: vec![],
+            n_reset: 0,
+            reset_ran: std::sync::atomic::AtomicBool::new(false),
             age: storage_zeroed(device, "probe age", (n_total as u64 * 4).max(16)),
             age_last: vec![0; n_total as usize],
             age_frame: 1,
@@ -716,6 +742,11 @@ impl Solver {
     /// Probe rings: move the stacks' windows with the camera (rings.rs) and upload what changed: the moved entries'
     /// slots (positions, normals), cell index, parent links and window origin, and the selection boxes.
     fn follow_rings(&mut self, queue: &wgpu::Queue, cam: [f32; 3], view: Option<crate::rings::View>) {
+        // the resets encode ran are done; ones it did not run (pipelines not ready) stay listed
+        if self.reset_ran.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.reset_pending.clear();
+        }
+        self.n_reset = self.reset_pending.len() as u32;
         if self.rings.single || (self.rings_cam == Some(cam) && self.rings_view == view) {
             return;
         }
@@ -734,8 +765,9 @@ impl Solver {
             let (slots, cells) = self.rings.entries[e].take_dirty();
             let en = &self.rings.entries[e];
             let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
-            // only what changed: runs of slots (positions, normals) and of index cells
-            for (k0, len) in runs_gap(&slots, 16) {
+            // only what changed: runs of slots (positions, normals) and of index cells, merged across gaps of up to
+            // 4 KB (the CPU copy is current, so a gap rewrites what the GPU holds; fewer, larger writes)
+            for (k0, len) in runs_gap(&slots, 256) {
                 let r = k0 as usize..k0 as usize + len;
                 let pos: Vec<[f32; 4]> = en.pos[r.clone()].iter().map(|p| v4(p, 1.0)).collect();
                 let nrm: Vec<[f32; 4]> = en.nrm[r].iter().map(|p| v4(p, 0.0)).collect();
@@ -744,7 +776,7 @@ impl Solver {
                 queue.write_buffer(&self.cascades[e].pos, k0 as u64 * 16, bytemuck::cast_slice(&pos));
             }
             let ib = (self.index_at + self.lx.b[e][3] as u32) as u64;
-            for (t0, len) in runs_gap(&cells, 64) {
+            for (t0, len) in runs_gap(&cells, 1024) {
                 let idx: Vec<i32> =
                     en.slot_of[t0 as usize..t0 as usize + len].iter().map(|&k| if k < 0 { -1 } else { k + gb as i32 }).collect();
                 queue.write_buffer(&self.need, (ib + t0 as u64) * 4, bytemuck::cast_slice(&idx));
@@ -757,26 +789,26 @@ impl Solver {
             self.lx.lo[e] = [lo.x, lo.y, lo.z, 0];
             self.lx.hi[e] = [hi.x, hi.y, hi.z, 0];
             self.lod.reset_entry(e, &en.pos, m.to_array(), fresh);
-            // a slot that took in a new cell starts over on the GPU too: its contribution stamps and, for base probes,
-            // its light visibility words (blocked bits proved at the old cell's position would skip lights here)
-            let nb = self.near_base as i32;
-            let vis0 = self.index_at as i32 - 4 - VIS_WORDS * nb;
-            let dyn0 = self.index_at as i32 - 4 - (VIS_WORDS + VIS_DYN_WORDS) * nb;
-            for (k0, len) in runs(fresh) {
-                let g = gb as i32 + k0 as i32;
-                queue.write_buffer(&self.need, 4 * 4 * g as u64, bytemuck::cast_slice(&vec![0u32; 4 * len]));
-                if e % nls == 0 {
-                    queue.write_buffer(&self.need, 4 * (vis0 + VIS_WORDS * g) as u64, bytemuck::cast_slice(&vec![0u32; VIS_WORDS as usize * len]));
-                    queue.write_buffer(&self.need, 4 * (dyn0 + VIS_DYN_WORDS * g) as u64, bytemuck::cast_slice(&vec![0u32; VIS_DYN_WORDS as usize * len]));
-                }
+            // a slot that took in a new cell starts over on the GPU too (ring_reset.wgsl, before the frame's passes)
+            let base = (e % nls == 0) as u32;
+            self.reset_pending.extend(fresh.iter().map(|&k| (gb + k) << 1 | base));
+        }
+        if self.reset_pending.len() as u32 != self.n_reset {
+            // a slot listed twice (resets not yet run) is reset once: the list never outgrows the probes
+            if self.reset_pending.len() > self.n_total as usize {
+                self.reset_pending.sort_unstable();
+                self.reset_pending.dedup();
             }
+            self.n_reset = self.reset_pending.len() as u32;
+            queue.write_buffer(&self.reset_list, 0, bytemuck::cast_slice(&self.reset_pending));
+            queue.write_buffer(&self.reset_u, 0, bytemuck::bytes_of(&self.n_reset));
         }
         for &e in &relinked {
             let changed = self.rings.entries[e].take_dirty_links();
             let en = &self.rings.entries[e];
             if !en.links.is_empty() && !changed.is_empty() {
                 // parent indices are the parent entry's slots (cascade.wgsl adds its base); only the changed links
-                for (k0, len) in runs_gap(&changed, 16) {
+                for (k0, len) in runs_gap(&changed, 64) {
                     let r = k0 as usize..k0 as usize + len;
                     queue.write_buffer(&self.cascades[e].par, k0 as u64 * 64, bytemuck::cast_slice(&en.links[r]));
                 }
@@ -952,11 +984,22 @@ impl Solver {
     /// Encode one solver update: cascades top-down, then probe integration (and, with LOD, the near field of the
     /// coarse probes).
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
-        let (Some(casc_pipe), Some(irr_pipe), Some(near_pipe)) = (self.casc_pipe.get(), self.irr_pipe.get(), self.near_pipe.get()) else { return };
+        let (Some(casc_pipe), Some(irr_pipe), Some(near_pipe), Some(reset_pipe)) =
+            (self.casc_pipe.get(), self.irr_pipe.get(), self.near_pipe.get(), self.reset_pipe.get())
+        else {
+            return;
+        };
         let lod = match &self.plan {
             Plan::Lod { seg, irr, near } => Some((seg, *irr, *near)),
             Plan::Full { .. } => None,
         };
+        if self.n_reset > 0 {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ring reset"), timestamp_writes: None });
+            pass.set_pipeline(&reset_pipe);
+            pass.set_bind_group(0, &self.reset_bg, &[]);
+            dispatch_1d(&mut pass, self.n_reset);
+            self.reset_ran.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if lod.is_some() {
             self.need_rb.copy(enc, &self.need);   // last frame's marks (view and cascades)
         }
@@ -1057,20 +1100,6 @@ fn runs_gap(v: &[u32], gap: u32) -> Vec<(u32, usize)> {
     for &k in v {
         match out.last_mut() {
             Some((s, n)) if k < *s + *n as u32 + gap => *n = (k - *s) as usize + 1,
-            _ => out.push((k, 1)),
-        }
-    }
-    out
-}
-
-/// Runs of consecutive values (start, length) in `v` (sorted first).
-fn runs(v: &[u32]) -> Vec<(u32, usize)> {
-    let mut v = v.to_vec();
-    v.sort_unstable();
-    let mut out: Vec<(u32, usize)> = vec![];
-    for k in v {
-        match out.last_mut() {
-            Some((s, n)) if *s + *n as u32 == k => *n += 1,
             _ => out.push((k, 1)),
         }
     }

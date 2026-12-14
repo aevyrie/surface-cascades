@@ -34,7 +34,6 @@ use crate::scenes::{Bounds, ProbeConfig};
 use crate::snapper::{place_level, snap_cell, Grid, SdfFn};
 use bevy::math::{IVec3, Vec3};
 use rayon::prelude::*;
-use std::collections::HashMap;
 
 /// how far the camera may move off a window's centre before it moves: this many base cells of the stack, and at
 /// least 3/4 of the level's own cell (a window moves by whole cells)
@@ -105,7 +104,7 @@ pub struct Entry {
     lag: f32,
     /// view-limited: every snapped cell of the window (slots hold those in the dilated frustum), and the view of the
     /// last refit
-    view: Option<(HashMap<IVec3, (Vec3, Vec3)>, Option<View>)>,
+    view: Option<(Vec<(IVec3, Vec3, Vec3)>, Option<View>)>,
     /// changed since the last upload (take_dirty): slots (position, normal), toroidal index cells, links
     dirty_slots: Vec<u32>,
     dirty_cells: Vec<u32>,
@@ -303,7 +302,7 @@ impl RingSet {
                 ent.cell_of = vec![None; cap];
                 ent.free = (0..cap as u32).rev().collect();
                 if limited {
-                    ent.view = Some((found.into_iter().map(|(a, p, n)| (a, (p, n))).collect(), None));
+                    ent.view = Some((found, None));
                     rs.refit(e, view);
                 } else {
                     for (a, p, n) in found {
@@ -331,9 +330,8 @@ impl RingSet {
         let near = |p: Vec3, m: f32| view.is_none_or(|v| v.outside(p) <= m);
         let Some((known, last)) = en.view.as_mut() else { return (vec![], false) };
         *last = view;
-        let mut want: Vec<(IVec3, Vec3, Vec3)> =
-            known.iter().filter(|(_, (p, _))| near(*p, add)).map(|(a, (p, n))| (*a, *p, *n)).collect();
-        want.sort_unstable_by_key(|w| (w.0.z, w.0.y, w.0.x));
+        // in the order the cells were snapped (deterministic: window order, then each move's entering cells)
+        let want: Vec<(IVec3, Vec3, Vec3)> = known.iter().filter(|w| near(w.1, add)).copied().collect();
         let mut released = false;
         for slot in 0..en.cell_of.len() {
             if en.cell_of[slot].is_some() && !near(en.pos[slot], keep) {
@@ -488,7 +486,7 @@ impl RingSet {
             }
             if let Some((known, _)) = ent.view.as_mut() {
                 let (o, d) = (want, ent.dims);
-                known.retain(|a, _| (*a - o).cmpge(IVec3::ZERO).all() && (*a - o).cmplt(d).all());
+                known.retain(|w| (w.0 - o).cmpge(IVec3::ZERO).all() && (w.0 - o).cmplt(d).all());
             }
             // snap the cells that entered
             let dims = ent.dims;
@@ -498,7 +496,7 @@ impl RingSet {
             let found = self.snap(sdf, e, &fresh);
             let ent = &mut self.entries[e];
             let new_slots = if let Some((known, _)) = ent.view.as_mut() {
-                known.extend(found.into_iter().map(|(a, p, n)| (a, (p, n))));
+                known.extend(found);
                 self.refit(e, view.or(self.entries[e].view.as_ref().and_then(|v| v.1))).0
             } else {
                 let want_n = found.len();

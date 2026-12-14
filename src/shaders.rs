@@ -36,6 +36,7 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "near_field.wgsl",
     "overlay.wgsl",
     "probe_ref.wgsl",
+    "ring_reset.wgsl",
     "raster.wgsl",
     "reference.wgsl",
     "scene_lib.wgsl",
