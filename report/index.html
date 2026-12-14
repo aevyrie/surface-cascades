@@ -205,6 +205,7 @@ dialog::backdrop{background:rgba(0,0,0,.8)}
   <h2>Known limitations</h2>
   <ul>
     <li><b>The showcase's reflector and leak rooms read bright</b> against Cycles. Direct light there matches; the excess is bounce light from the coarsest cascade levels, whose long intervals reach past the rooms' thin roof and dividing wall. With the door closed, probes buried in the door still glow faintly into the sealed room.</li>
+    <li><b>Contact under the cove's egg.</b> Where the egg touches the floor, a few small light and dark patches show in a spot where Cycles has a smooth contact shadow: probes from the floor and the egg meet there at a sharp angle.</li>
     <li><b>Lit rooms read a few percent bright overall</b>: about 5% in the house and the cove. Energy is conserved in a closed test box, so the excess comes from how probe light is reused across surfaces, which is being traced.</li>
     <li><b>Lamps close to probes cost shadow marches at every hit.</b> Light from a lamp near a probe falls off too fast to interpolate, so probe hits evaluate it exactly; in the gallery, with many lamps near the walls, this is a large share of the cascade cost.</li>
     <li><b>Per-pixel shading dominates the frame.</b> The shading pass, which includes the soft-shadow march toward every light and the reflection rays, is the largest cost in every view; see the per-pass split above.</li>
