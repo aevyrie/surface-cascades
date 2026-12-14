@@ -60,7 +60,9 @@ GLB = {"cornell-glb": ("cornell", "front"), "test-room-glb": ("test-room", "main
        "city-street": ("city", "street"), "city-alley": ("city", "alley"), "city-courtyard": ("city", "courtyard"),
        "city-rooftop": ("city", "rooftop"),
        "window-room-glb": ("window-room", "main"), "house-glb": ("house", "main"), "gallery-glb": ("gallery", "main"),
-       "leak-closed-glb": ("gi-showcase", "leak", 6500), "sphere-glb": ("cornell", "sphere", 0)}
+       "leak-closed-glb": ("gi-showcase", "leak", 6500), "sphere-glb": ("cornell", "sphere", 0),
+       # the scaling benchmark: one ground slab of each size (tools/scenes/plane.py)
+       **{f"plane-{16 << i}": (f"plane-{16 << i}", "main") for i in range(9)}}
 # animation time of a glb view: its third entry, else the gate's frozen time
 GLB_TIME_MS = 1000
 glb_time = lambda v: GLB[v][2] if len(GLB[v]) > 2 else GLB_TIME_MS
@@ -115,6 +117,14 @@ def run(args, env=None):
     return out, busy
 
 
+def scene_script(scene):
+    """tools/scenes/<scene>.py; a parametrised scene (plane-64) is its script's name without the parameter, and the
+    script reads the parameter from the glb's name"""
+    d = os.path.join(ROOT, "tools", "scenes")
+    f = os.path.join(d, scene.replace("-", "_") + ".py")
+    return f if os.path.exists(f) else os.path.join(d, scene.rsplit("-", 1)[0].replace("-", "_") + ".py")
+
+
 def view_args(v):
     a = VIEWS[v] if v in VIEWS else DIRECT[v]
     return a + ([] if "--freeze-time" in a else ["--freeze-time", "1000"])
@@ -163,7 +173,7 @@ def cycles_ref(v):
     t_ms = glb_time(v.removesuffix("-direct"))
     glb = os.path.join(ROOT, "assets", "scenes", scene + ".glb")
     os.makedirs(os.path.dirname(glb), exist_ok=True)
-    blender([os.path.join(ROOT, "tools", "scenes", scene.replace("-", "_") + ".py"), "--", glb])
+    blender([scene_script(scene), "--", glb])
     h = hashlib.sha256()
     for f in [glb, os.path.join(ROOT, "tools", "cycles_ref.py")]:
         h.update(open(f, "rb").read())
@@ -252,7 +262,8 @@ def main():
     opt = lambda k, d: argv[argv.index(k) + 1] if k in argv else d
     spp = int(opt("--spp", "1024"))
     ref_args = ["--ref-depth", opt("--ref-depth", "")] if "--ref-depth" in argv else []
-    views = opt("--scenes", ",".join(DIRECT if "--direct" in argv else QUICK if "--quick" in argv else VIEWS)).split(",")
+    gate = [v for v in VIEWS if not v.startswith("plane-")]  # the plane sizes are the scaling benchmark (tools/scaling.py), not the gate
+    views = opt("--scenes", ",".join(DIRECT if "--direct" in argv else QUICK if "--quick" in argv else gate)).split(",")
     # browsers' WGSL compiler is stricter than naga about operator precedence (src/shaders.rs precedence_lint)
     r = subprocess.run(["cargo", "test", "--release", "--quiet", "--bin", "surface-rc", "--", "shaders::tests"], cwd=ROOT, capture_output=True, text=True)
     if r.returncode != 0:

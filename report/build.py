@@ -7,8 +7,9 @@ Every image and number on report/index.html comes from here:
   frame with its per-pass split; the commit and date of the build.
 - media/: per view, the render and the Cycles render denoised for display (tools/cycles_denoise.py); the step-by-step
   diagnostic views for two rooms; the cove's warm-up from a cold start; the test room in plain Bevy.
-References are Cycles renders (tools/qgate.py cycles_ref, cached by the glTF file and render settings). Renders run one
-at a time under the GPU lock.
+References are Cycles renders (tools/qgate.py cycles_ref, cached by the glTF file and render settings). Each view is
+one surface-rc run (a .shots script): it converges once, then takes every image and number of that view in turn.
+Runs go one at a time under the GPU lock.
 """
 import json, os, re, subprocess, sys, time
 
@@ -37,11 +38,15 @@ VIEWS = {
     "leak-closed": ("leak-closed-glb", "Showcase: leak, door closed"),
     "sphere": ("sphere-glb", "Moving sphere, close"),
 }
-STEPS = [("irr", ["--debug", "irr"]), ("light", ["--debug", "light"]), ("direct", ["--debug", "direct"]),
-         ("pnormal", ["--debug", "pnormal"]), ("count", ["--debug", "count"]), ("nearocc", ["--debug", "nearocc"]),
-         ("probes0", ["--probes", "0"]), ("probes1", ["--probes", "1"]), ("probes2", ["--probes", "2"]),
-         ("nobounce", ["--bounce", "0"])]
+# the step-by-step views: (name, settings, whether they change the solution, so it must reconverge)
+STEPS = [("irr", {"debug": "irr"}, False), ("light", {"debug": "light"}, False), ("direct", {"debug": "direct"}, False),
+         ("pnormal", {"debug": "pnormal"}, False), ("count", {"debug": "count"}, False),
+         ("nearocc", {"debug": "nearocc"}, False), ("probes0", {"debug": "0", "probes": "0"}, True),
+         ("probes1", {"probes": "1"}, True), ("probes2", {"probes": "2"}, True),
+         ("nobounce", {"probes": "-1", "bounce": "0"}, True)]
 CLIP = [1, 2, 4, 8, 16, 32, 64, 128, 256]
+SHOW = 4  # frames for a change of what is displayed only (a debug view, the reference image)
+DIFF = 30  # frames for the error against the reference: it loads, then its readback takes a few frames
 
 
 def jpg(png, name):
@@ -49,33 +54,43 @@ def jpg(png, name):
                     os.path.join(MEDIA, name + ".jpg")], check=True, capture_output=True)
 
 
-def shot(view, name, extra=(), env=None, frames=FRAMES, keep=True):
-    """surface-rc's image of a qgate view (frozen at the view's time), as media/<name>.jpg (keep); returns its output"""
-    png = os.path.join(TMP, name + ".png")
+def run(view, steps, ref, cold=False):
+    """One surface-rc run of a qgate view (frozen at its time) with REF_FILE = ref: steps are (frames, image name or
+    None, settings), taken in order (see --shot <file>.shots). Named images go to media/<name>.jpg. Returns each
+    step's output, by name or index."""
+    sh = os.path.join(TMP, view + (".cold" if cold else "") + ".shots")
+    with open(sh, "w") as f:
+        for frames, name, sets in steps:
+            f.write(" ".join([str(frames), os.path.join(TMP, name + ".png") if name else "-"] + [f"{k}={v}" for k, v in sets.items()]) + "\n")
     # no bloom: the images sit beside Cycles renders, which have none (the error numbers are taken before bloom anyway)
-    out, _ = qgate.run(qgate.view_args(view) + ["--hud", "0", "--bloom", "0", "--frames", str(frames), "--shot", png] + list(extra), env)
-    if keep:
-        jpg(png, name)
-    print("ok", name, flush=True)
-    return out
+    out, _ = qgate.run(qgate.view_args(view) + ["--hud", "0", "--bloom", "0", "--ref-samples", "1", "--shot", sh], {"REF_FILE": ref})
+    blocks = out.split("\nSHOT ")[1:]
+    assert len(blocks) == len(steps), f"{view}: {len(blocks)} of {len(steps)} shots"
+    res = {}
+    for i, ((_, name, _), b) in enumerate(zip(steps, blocks)):
+        if name:
+            jpg(os.path.join(TMP, name + ".png"), name)
+        res[name or i] = b
+    print("ok", view, " ".join(n for _, n, _ in steps if n), flush=True)
+    return res
 
 
-def show_ref(view, f32, name):
-    """an rgba f32 image of the view (a Cycles or plain-Bevy render) through surface-rc's display transform"""
-    shot(view, name, ["--view", "reference", "--ref-samples", "1"], {"REF_FILE": f32}, frames=4)
-
-
-def measure(key):
+def measure(key, bevy=None):
+    """a view's render, timing, error against the raw Cycles render, the denoised Cycles render for display (and for
+    the step-by-step rooms their diagnostic views; for the test room plain Bevy's render), in one run"""
     view, label = VIEWS[key]
-    # numbers against the raw Cycles render; the page shows it denoised (display only)
-    ref = qgate.cycles_ref(view)
-    out = shot(view, f"diff-{key}", ["--view", "diff", "--ref-samples", "1"], {"REF_FILE": ref}, keep=False)
-    show_ref(view, qgate.cycles_ref_denoised(view), f"cycles-{key}")
-    m = re.search(r"relL1 ([\d.]+) MRE [\d.]+ MAE [\d.]+ RMSE [\d.]+ gradL1 [\d.]+ ratio ([\d.]+)", out)
-    # timings from the plain render: the diff view adds the reference pass
-    out = shot(view, f"rc-{key}")
-    g = re.search(r"gpu_total_ms ([\d.]+)", out)
-    passes = {l: float(ms) for l, ms in re.findall(r"^PERF   (.+?)\s+([\d.]+) ms$", out, re.M)}
+    steps = [(FRAMES, f"rc-{key}", {}),                                   # converged: the image and its GPU time
+             (DIFF, None, {"view": "diff"}),                              # error against the raw Cycles render
+             (SHOW, f"cycles-{key}", {"view": "reference", "REF_FILE": qgate.cycles_ref_denoised(view)})]
+    if bevy:
+        steps.append((SHOW, "three-test-room-bevy", {"REF_FILE": bevy}))
+    if key in ("test-room", "cove"):
+        steps.append((0, None, {"view": "rc"}))
+        steps += [(FRAMES if solve else SHOW, f"{key}-{name}", sets) for name, sets, solve in STEPS]
+    out = run(view, steps, qgate.cycles_ref(view))
+    m = re.search(r"relL1 ([\d.]+) MRE [\d.]+ MAE [\d.]+ RMSE [\d.]+ gradL1 [\d.]+ ratio ([\d.]+)", out[1])
+    g = re.search(r"gpu_total_ms ([\d.]+)", out[f"rc-{key}"])
+    passes = {l: float(ms) for l, ms in re.findall(r"^PERF   (.+?)\s+([\d.]+) ms$", out[f"rc-{key}"], re.M)}
     return {"label": label, "relL1": float(m[1]), "ratio": float(m[2]), "gpu_ms": float(g[1]), "passes": passes}
 
 
@@ -84,19 +99,15 @@ def main():
     os.makedirs(TMP, exist_ok=True)
     commit = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     dirty = subprocess.run(["git", "-C", ROOT, "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True).stdout.strip()
-    views = {k: measure(k) for k in VIEWS}
-    for k in ["test-room", "cove"]:
-        view = VIEWS[k][0]
-        for name, extra in STEPS:
-            shot(view, f"{k}-{name}", extra)
-    for n in CLIP:
-        shot(VIEWS["cove"][0], f"cold-cove-{n:03d}", frames=n)
     # the test room three ways: Cycles, plain Bevy (tools/bevy-baseline), surface-rc (rc-test-room)
     scene, cam, *_ = qgate.GLB[VIEWS["test-room"][0]]
     bevy = os.path.join(TMP, "bevy-test-room.f32")
     subprocess.run([BEVY, os.path.join(ROOT, "assets", "scenes", scene + ".glb"), cam, str(qgate.glb_time(VIEWS["test-room"][0])),
                     bevy, "640x400"], check=True, cwd=ROOT)
-    show_ref(VIEWS["test-room"][0], bevy, "three-test-room-bevy")
+    views = {k: measure(k, bevy if k == "test-room" else None) for k in VIEWS}
+    # the cove's warm-up from a cold start
+    cove = VIEWS["cove"][0]
+    run(cove, [(n - p, f"cold-cove-{n:03d}", {}) for p, n in zip([0] + CLIP, CLIP)], qgate.cycles_ref(cove), cold=True)
     with open(os.path.join(HERE, "data.json"), "w") as f:
         json.dump({"commit": commit + ("+" if dirty else ""), "date": time.strftime("%Y-%m-%d"), "frames": FRAMES,
                    "views": views}, f, indent=1)

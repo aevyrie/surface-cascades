@@ -1272,6 +1272,85 @@ fn hud(
     text.0 .0 = s;
 }
 
+/// The perf table a scripted run prints: GPU total and per-pass ms, and the error against the reference when it runs.
+fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &DiagnosticsStore) {
+    let res = shared.0.lock().unwrap().res;
+    let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
+    let p = perf.0.lock().unwrap();
+    println!("PERF {} {}x{} fps {:.1} gpu_total_ms {:.3}", cfg.scene_name, res.x, res.y, fps, p.total_ms);
+    for ((_, label), ms) in &p.passes {
+        println!("PERF   {label:<12} {ms:>8.3} ms");
+    }
+    if let Some(e) = p.ref_err {
+        println!("PERF reference {} spp ({}x{}): relL1 {:.4} MRE {:.4} MAE {:.4} RMSE {:.4} gradL1 {:.4} ratio {:.4} (at {} spp)", p.ref_samples, p.ref_res[0], p.ref_res[1], e[0], e[1], e[2], e[3], e[5], e[6], e[4]);
+    } else if p.ref_samples > 0 {
+        println!("PERF reference {} spp ({}x{})", p.ref_samples, p.ref_res[0], p.ref_res[1]);
+    }
+}
+
+/// A shot script (`--shot <file>.shots`): one scene load, then a list of shots taken in order. Each line is
+/// `<frames> <out.png | -> [key=value ...]`: apply the settings (runtime settings, as URL parameters; `REF_FILE=path`
+/// loads another reference image), run that many frames, save the output (`-`: none), and print `SHOT <out>` and the
+/// perf table. Frames count from the previous shot, so a shot that changes only what is displayed (a debug view,
+/// the reference) needs a few frames, and one that changes the solution (probes, bounce) needs it to reconverge.
+#[derive(Default)]
+pub struct ShotScript {
+    steps: Vec<(u32, String, Vec<(String, String)>)>,
+    i: usize,
+    n: u32,
+    /// 0 = apply the step's settings, 1 = running its frames, 2 = waiting for its capture
+    phase: u8,
+}
+
+fn shot_script(s: &mut ShotScript, file: &str, cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &DiagnosticsStore, exit: &mut MessageWriter<AppExit>) {
+    if s.steps.is_empty() {
+        let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("--shot {file}: {e}"));
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let mut w = line.split_whitespace();
+            let frames = w.next().and_then(|f| f.parse().ok()).unwrap_or_else(|| panic!("{file}: '{line}' needs <frames> <out>"));
+            let out = w.next().unwrap_or_else(|| panic!("{file}: '{line}' needs <frames> <out>")).to_string();
+            let sets = w.map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).unwrap_or_else(|| panic!("{file}: '{kv}' is not key=value"))).collect();
+            s.steps.push((frames, out, sets));
+        }
+    }
+    let Some((frames, out, sets)) = s.steps.get(s.i) else {
+        exit.write(AppExit::Success);
+        return;
+    };
+    match s.phase {
+        0 => {
+            for (k, v) in sets {
+                if k == "REF_FILE" {
+                    // SAFETY: scripted run; the reference pass reads it on the render thread only after REF_RELOAD
+                    unsafe { std::env::set_var("REF_FILE", v) };
+                    crate::reference::REF_RELOAD.store(true, std::sync::atomic::Ordering::SeqCst);
+                } else {
+                    SETTINGS_QUEUE.lock().unwrap().push((k.clone(), v.clone()));
+                }
+            }
+            (s.n, s.phase) = (0, 1);
+        }
+        1 => {
+            s.n += 1;
+            if s.n >= (*frames).max(1) {
+                if out != "-" {
+                    shared.0.lock().unwrap().capture = Some(out.clone());
+                }
+                (s.n, s.phase) = (0, 2);
+            }
+        }
+        _ => {
+            s.n += 1;
+            let saved = out == "-" || shared.0.lock().unwrap().capture.is_none();
+            if (saved && s.n >= 3) || s.n >= 300 {
+                println!("SHOT {out}");
+                print_perf(cfg, perf, shared, diags);
+                (s.i, s.phase) = (s.i + 1, 0);
+            }
+        }
+    }
+}
+
 /// `--shot`: after `frames` frames save a screenshot, then print the perf table and exit.
 /// Scripted run: screenshot at `frames` (retried while the captured frame is blank, which happens when the
 /// unfocused window hasn't been composited yet), then print the perf summary and exit.
@@ -1286,9 +1365,13 @@ fn auto_shot(
     shared: Res<SharedFrame>,
     diags: Res<DiagnosticsStore>,
     mut exit: MessageWriter<AppExit>,
+    mut script: Local<ShotScript>,
 ) {
     use std::sync::atomic::Ordering::SeqCst;
     let Some(path) = &cfg.opts.shot else { return };
+    if path.ends_with(".shots") {
+        return shot_script(&mut script, path, &cfg, &perf, &shared, &diags, &mut exit);
+    }
     *n += 1;
     if *n == cfg.opts.frames {
         crate::reference::RC_DUMP_NOW.store(true, SeqCst);
@@ -1327,18 +1410,7 @@ fn auto_shot(
         std::process::exit(3);
     }
     if *n >= cfg.opts.frames + 30 && (done || *n >= cfg.opts.frames + 300) && !ref_wait {
-        let res = shared.0.lock().unwrap().res;
-        let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
-        let p = perf.0.lock().unwrap();
-        println!("PERF {} {}x{} fps {:.1} gpu_total_ms {:.3}", cfg.scene_name, res.x, res.y, fps, p.total_ms);
-        for ((_, label), ms) in &p.passes {
-            println!("PERF   {label:<12} {ms:>8.3} ms");
-        }
-        if let Some(e) = p.ref_err {
-            println!("PERF reference {} spp ({}x{}): relL1 {:.4} MRE {:.4} MAE {:.4} RMSE {:.4} gradL1 {:.4} ratio {:.4} (at {} spp)", p.ref_samples, p.ref_res[0], p.ref_res[1], e[0], e[1], e[2], e[3], e[5], e[6], e[4]);
-        } else if p.ref_samples > 0 {
-            println!("PERF reference {} spp ({}x{})", p.ref_samples, p.ref_res[0], p.ref_res[1]);
-        }
+        print_perf(&cfg, &perf, &shared, &diags);
         exit.write(AppExit::Success);
     }
 }

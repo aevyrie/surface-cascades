@@ -245,6 +245,8 @@ pub static REF_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 pub static RC_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// set by the viewer at the --frames frame: RC_DUMP captures the RC image then
 pub static RC_DUMP_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// set by a shot script that changed REF_FILE: the reference pass reloads it
+pub static REF_RELOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct Reference {
     trace_pipe: Pipe<wgpu::ComputePipeline>,
@@ -651,7 +653,7 @@ impl Reference {
             }
             queue.write_buffer(&self.geo_u, 0, bytemuck::bytes_of(&self.refg));
         }
-        if key != self.key {
+        if key != self.key || REF_RELOAD.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.key = key;
             self.n = 0;
             self.row = 0;

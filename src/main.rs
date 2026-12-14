@@ -225,7 +225,7 @@ fn parse_args() -> Args {
                      [--cam orbit|fly] [--view rc|reference|split|diff] [--diff rel|abs] [--diff-scale f] [--split 0..1] [--freeze-time ms]\n  \
                      [--ref-scale f] [--ref-budget ms] [--ref-samples n] [--ref-depth n] [--ref-jitter 0|1]\n  \
                      [--bench secs|all [--bench-sec secs]]   (camera path benchmark: summary + bench/history.jsonl, exit)\n  \
-                     [--shot out.png [--frames n]]   (screenshot after n frames, print GPU timings, exit)
+                     [--shot out.png [--frames n]]   (screenshot after n frames, print GPU timings, exit; a .shots file: a list of shots in one run)
                      [--headless-res WxH] [--watchdog s]   (scripted runs: output size; seconds without a frame before failing)",
                     keys.join("|")
                 );
