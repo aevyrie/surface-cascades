@@ -52,7 +52,8 @@ def jpg(png, name):
 def shot(view, name, extra=(), env=None, frames=FRAMES, keep=True):
     """surface-rc's image of a qgate view (frozen at the view's time), as media/<name>.jpg (keep); returns its output"""
     png = os.path.join(TMP, name + ".png")
-    out, _ = qgate.run(qgate.view_args(view) + ["--hud", "0", "--frames", str(frames), "--shot", png] + list(extra), env)
+    # no bloom: the images sit beside Cycles renders, which have none (the error numbers are taken before bloom anyway)
+    out, _ = qgate.run(qgate.view_args(view) + ["--hud", "0", "--bloom", "0", "--frames", str(frames), "--shot", png] + list(extra), env)
     if keep:
         jpg(png, name)
     print("ok", name, flush=True)

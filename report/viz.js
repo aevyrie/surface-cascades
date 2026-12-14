@@ -109,7 +109,7 @@ const nearest = (i, p, n, k) => probes[i].filter(q => q.n.dot(n) > -0.5).map(q =
 // one level at a time: level N's probes over every surface; the chain from the picked level-0 probe up to N,
 // each level's nearest probe tracing its rays, the other seven parents as dots on dashed seam lines; one direction
 // drawn thick through every interval up to N (the merge: where a level's interval ends, the next level's begins)
-let N = 0, sel = null;
+let N = 0, sel = null, fan = false;
 const ink = 0x14161a;
 function tube(a, b, color, r){
   const d = V().subVectors(b, a), m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, d.length(), 8), new THREE.MeshBasicMaterial({color}));
@@ -124,16 +124,24 @@ function rebuild(){
   let prev = sel;
   for (let i = 0; i <= N; i++){
     const here = i === 0 ? [sel] : nearest(i, sel.p, sel.n, 8);
-    traceProbe(here[0], i, i === N ? 0.75 : 0.3);
+    if (fan) traceProbe(here[0], i, i === N ? 0.75 : 0.3);
     if (i > 0){
-      segs(here.flatMap(q => [prev.p, q.p]), COL[i], 0.95, true);
-      hitsMesh(here.slice(1).map(q => q.p), COL[i]);
+      if (fan) segs(here.flatMap(q => [prev.p, q.p]), COL[i], 0.95, true);
+      if (fan) hitsMesh(here.slice(1).map(q => q.p), COL[i]);
     }
     // the followed direction over this level's interval, from this level's nearest probe, cut at the first hit
     const [t0, t1] = interval(i), q = here[0], a = q.p.clone().addScaledVector(D, t0);
     ray.set(a, D); ray.far = t1 - t0;
     const h = ray.intersectObjects(solid)[0];
     tube(a, h ? h.point : q.p.clone().addScaledVector(D, t1), COL[i], 0.022);
+    // where this level's rays come from: its probe on the surface (ringed), dotted out to where its band begins
+    if (i > 0){
+      // dotted: short beads from the probe to where its band begins
+      const len = q.p.distanceTo(a), nb = Math.max(2, Math.round(len / 0.09));
+      for (let k = 0; k < nb; k += 2) tube(q.p.clone().lerp(a, k / nb), q.p.clone().lerp(a, Math.min(1, (k + 1) / nb)), COL[i], 0.012);
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.075, 0.012, 8, 24), new THREE.MeshBasicMaterial({color: COL[i]}));
+      ring.position.copy(q.p); ring.lookAt(q.p.clone().add(q.n)); overlay.add(ring);
+    }
     if (i > 0) tube(prev.p.clone().addScaledVector(D, interval(i - 1)[1]), a, ink, 0.008);
     prev = here[0];
   }
@@ -180,9 +188,10 @@ function frame(){ if (queued) return; queued = true; requestAnimationFrame(() =>
 const ctl = document.getElementById("vizCtl");
 const LABEL = i => { const [a, b] = interval(i); return `<b>Level ${i}</b> every ${(S0 * 2 ** i * 100).toFixed(0)} cm · ${16 * 4 ** i} rays · ${a.toFixed(2)}–${b.toFixed(2)} m`; };
 function controls(){
-  ctl.innerHTML = [0, 1, 2, 3].map(i => `<button role="tab" aria-selected="${i === N}" data-l="${i}"><i style="background:#${COL[i].toString(16).padStart(6, "0")}"></i>${LABEL(i)}</button>`).join("");
+  ctl.innerHTML = [0, 1, 2, 3].map(i => `<button role="tab" aria-selected="${i === N}" data-l="${i}"><i style="background:#${COL[i].toString(16).padStart(6, "0")}"></i>${LABEL(i)}</button>`).join("")
+    + `<button aria-pressed="${fan}" data-f="1">All rays</button>`;
 }
-ctl.addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; N = +b.dataset.l; controls(); rebuild(); frame(); });
+ctl.addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; if (b.dataset.f) fan = !fan; else N = +b.dataset.l; controls(); rebuild(); frame(); });
 controls();
 new ResizeObserver(size).observe(box);
 place(); rebuild(); size();
