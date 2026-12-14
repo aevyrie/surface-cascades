@@ -91,6 +91,7 @@ dialog::backdrop{background:rgba(0,0,0,.8)}
 @media(max-width:760px){.step{grid-template-columns:minmax(0,1fr)}.hero,.two{grid-template-columns:minmax(0,1fr)}.row{grid-template-columns:8.5em minmax(0,1fr) 3.8em}}
 @media(max-width:600px){table{font-size:13px}th,td{padding:7px 6px}}
 .trio{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}@media(max-width:600px){.trio{grid-template-columns:1fr}}
+iframe.live{display:block;width:100%;aspect-ratio:16/10;max-height:80vh;border:0;border-radius:8px;background:#000;margin-top:12px}
 </style>
 </head>
 <body>
@@ -107,7 +108,7 @@ dialog::backdrop{background:rgba(0,0,0,.8)}
   </div>
 </div></header>
 
-<nav class="toc" aria-label="Sections"><a href="#summary">In brief</a><a href="#approach">The idea</a><a href="#frame">One frame</a><a href="#how">Step by step</a><a href="#looks">Results</a><a href="#quality">Accuracy</a><a href="#bevy">Against plain Bevy</a><a href="#perf">Performance</a><a href="#limits">Limitations</a></nav>
+<nav class="toc" aria-label="Sections"><a href="#summary">In brief</a><a href="#live">Try it</a><a href="#approach">The idea</a><a href="#frame">One frame</a><a href="#how">Step by step</a><a href="#looks">Results</a><a href="#quality">Accuracy</a><a href="#bevy">Against plain Bevy</a><a href="#perf">Performance</a><a href="#limits">Limitations</a></nav>
 
 <section class="band" id="summary"><div class="wrap two">
   <div>
@@ -117,6 +118,12 @@ dialog::backdrop{background:rgba(0,0,0,.8)}
   <div>
     <p>Nothing is baked. Probe spacing and ray lengths are derived from the geometry and the screen, with no per-scene tuning. Every scene is a glTF file built in Blender: the renderer loads it, and Cycles renders the reference from the same file.</p>
   </div>
+</div></section>
+
+<section class="band" id="live"><div class="wrap">
+  <h2>Try it: the Cornell box, live in your browser</h2>
+  <p>The renderer itself, compiled to WebAssembly and running on your GPU through WebGPU: drag to orbit, scroll or pinch to zoom, and open the advanced panel for per-pass GPU timings and debug views. It needs a browser with WebGPU, such as a recent Chrome, Edge or Safari, and downloads about 27 MB. <a href="live/index.html">Open it on its own page</a>.</p>
+  <iframe class="live" src="live/index.html" title="Cornell box rendered live with surface radiance cascades" loading="lazy" allow="fullscreen"></iframe>
 </div></section>
 
 <section class="band alt" id="approach"><div class="wrap">
