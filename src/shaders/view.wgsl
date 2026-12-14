@@ -210,7 +210,7 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
     let ro = p + n * .01; let tc = 1.25 * a;
     var t = 0.; var hmin = 1.; var tq = -1.; var dq = 0.; var hit = false;
     for (var i = 0; i < 160; i++) {
-      let d = map(ro + R * t).x;
+      let d = map_d(ro + R * t);
       if (d < max(.002, 5e-4 * t)) { hit = true; break; }
       let h = d / (tc * t + 1e-6);
       if (h < hmin) { hmin = h; tq = t; dq = d; }
@@ -389,7 +389,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, rot3: f32, occ
 }
 fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {
   let d0 = vu.near_dist.x * near_level_start(near_level(pn, i32(vu.near.z))); var occ = 0.;
-  for (var k = 1; k <= 5; k++) { let h = d0 * f32(k) / 5.; occ += clamp((h - map(pn + n * h).x) / h, 0., 1.); }
+  for (var k = 1; k <= 5; k++) { let h = d0 * f32(k) / 5.; occ += clamp((h - map_d(pn + n * h)) / h, 0., 1.); }
   return 1. - .5 * occ / 5.;
 }
 fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {

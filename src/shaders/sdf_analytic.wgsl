@@ -1,5 +1,6 @@
 // SDF provider: map/calc_n/trace over scene_static ∪ scene_dynamic (scene_static may be sdf_baked()).
 fn map(p: vec3f) -> vec2f { return op_u(scene_static(p), scene_dynamic(p)); }
+fn map_d(p: vec3f) -> f32 { return map(p).x; }
 fn calc_n(p: vec3f) -> vec3f {
   let e = vec2f(.002, 0.);
   return grad_dir(vec3f(map(p + e.xyy).x - map(p - e.xyy).x, map(p + e.yxy).x - map(p - e.yxy).x, map(p + e.yyx).x - map(p - e.yyx).x));
