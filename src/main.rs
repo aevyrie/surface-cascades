@@ -413,9 +413,6 @@ fn run(args: Args) {
     let headless = scripted && cfg!(not(target_arch = "wasm32"));
     view_cfg.headless = headless;
     render::HEADLESS.store(headless, std::sync::atomic::Ordering::Relaxed);
-    // scripted runs other than benchmarks schedule probe updates from the cost model, so other GPU load doesn't
-    // change which probes update (benchmarks time the interactive path)
-    render::MODELED_BUDGET.store(scripted && !bench_mode, std::sync::atomic::Ordering::Relaxed);
 
     let frame = state::SharedFrame::default();
     let perf = perf::SharedPerf::default();

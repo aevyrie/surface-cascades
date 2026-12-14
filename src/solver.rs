@@ -208,18 +208,7 @@ pub struct LodParams {
     pub vis: u32,
     /// record which probes update (probe-age overlay)
     pub track_age: bool,
-    /// measured GPU ms of each cascade level's pass (EMA; empty until timed)
-    pub casc_ms: Vec<f32>,
-    /// GPU ms the probe updates may take this frame: frame target minus everything else (infinite: no limit)
-    pub budget_ms: f32,
-    /// cost per update from the model (MODEL_MS_PER_RAY), not casc_ms
-    pub modeled: bool,
 }
-
-/// Cost model for scripted runs (render.rs MODELED_BUDGET): GPU ms per probe ray (cascade passes on an Apple M5) and
-/// the ms of a 60 Hz frame given to probe updates.
-pub const MODEL_MS_PER_RAY: f32 = 1.5e-5;
-pub const MODEL_BUDGET_MS: f32 = 1000.0 / 60.0 / 2.0;
 
 pub struct CascadeGpu {
     pub info: CascadeInfo,
@@ -276,10 +265,6 @@ pub struct Solver {
     plan: Plan,
     /// (bounce, light_on) of the last full update with LOD wanted; None = LOD was off
     full_key: Option<(bool, bool)>,
-    /// smoothed probe updates per level (cost model)
-    upd_ema: Vec<f32>,
-    /// GPU ms per probe update, per level
-    cost: Vec<f32>,
     /// frame-uniform LOD fields for this frame: (camera, R), (on, band, hit c0, -)
     pub lod_u: [[f32; 4]; 2],
     /// per level (total, active, updated) of the last update (HUD)
@@ -601,8 +586,6 @@ impl Solver {
             bases,
             plan: Plan::Full { near_all: 0 },
             full_key: None,
-            upd_ema: vec![],
-            cost: vec![],
             lod_u: [[0.0; 4]; 2],
             lod_stats: Vec::new(),
             n_total,
@@ -659,30 +642,7 @@ impl Solver {
             }
             self.lod.apply_marks(&st, &self.bases, self.n_total);
         }
-        // cost per probe update: the level's measured pass time over its (smoothed) update count
-        // (kept from the last level that ran, never reset)
-        self.cost.resize(lp.casc_ms.len(), 0.0);
-        for ((c, &ms), &n) in self.cost.iter_mut().zip(&lp.casc_ms).zip(&self.upd_ema) {
-            if n >= 1.0 && ms > 0.0 {
-                *c = ms / n;
-            }
-        }
-        // a level not measured yet: a measured level's cost scaled by the ray count (r² texels per probe)
-        let rays = |i: usize| crate::lod::unit_texels(self.cascades[i].info.r) as f32;
-        let known = (0..self.cost.len()).find(|&j| self.cost[j] > 0.0);
-        let cost: Vec<f32> = if lp.modeled {
-            (0..self.cascades.len()).map(|i| MODEL_MS_PER_RAY * rays(i)).collect()
-        } else {
-            (0..self.cost.len())
-                .map(|i| if self.cost[i] > 0.0 { self.cost[i] } else { known.map_or(0.0, |j| self.cost[j] * rays(i) / rays(j)) })
-                .collect()
-        };
-        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, &cost, lp.budget_ms);
-        self.upd_ema.resize(w.seg.len(), 0.0);
-        for (e, s) in self.upd_ema.iter_mut().zip(&w.seg) {
-            // at the pass-time EMA's rate (perf.rs)
-            *e = if *e == 0.0 { s.1 as f32 } else { *e * 0.95 + s.1 as f32 * 0.05 };
-        }
+        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases);
         queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
         for (i, c) in self.cascades.iter_mut().enumerate() {
             c.u.list = [w.seg[i].0, w.seg[i].1, 1, 0];
@@ -700,7 +660,7 @@ impl Solver {
         self.need_rb.want = lp.vis > 0;
         self.lod_stats = (0..nl).map(|i| [self.cascades[i].info.n, self.lod.grids[i].n_act as u32, w.seg[i].1]).collect();
         if std::env::var_os("LOD_DEBUG").is_some() {
-            eprintln!("LOD cam {:?} R {r} budget {:.1} early {} changed {:?} cost {:?} stats {:?} need {:?} irr {:?} near {:?}", cam, lp.budget_ms, self.lod.n_early, self.lod.grids.iter().map(|g| (g.n_changed, g.n_woken)).collect::<Vec<_>>(), cost, self.lod_stats, self.lod.grids.iter().map(|g| (g.n_direct, g.n_need)).collect::<Vec<_>>(), w.irr, w.near);
+            eprintln!("LOD cam {:?} R {r} changed {:?} stats {:?} need {:?} irr {:?} near {:?}", cam, self.lod.grids.iter().map(|g| (g.n_changed, g.n_woken)).collect::<Vec<_>>(), self.lod_stats, self.lod.grids.iter().map(|g| (g.n_direct, g.n_need)).collect::<Vec<_>>(), w.irr, w.near);
         }
         if lp.track_age {
             for (i, &(o, n)) in w.seg.iter().enumerate() {

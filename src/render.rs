@@ -34,8 +34,6 @@ struct Gi {
 
 /// scripted run without a window (set by main before the app starts)
 pub static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// probe updates are scheduled from the cost model (solver.rs MODEL_MS_PER_RAY, MODEL_BUDGET_MS), not measured time
-pub static MODELED_BUDGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct GiRenderPlugin {
     pub frame: SharedFrame,
@@ -80,9 +78,6 @@ fn snapshot_frame(shared: Res<SharedFrame>, mut snap: ResMut<FrameSnap>) {
     pending.append(&mut s.capture_now);
     snap.0.capture_now = pending;
 }
-
-/// GPU frame-time target (60 Hz): probe updates take what the other passes leave of it
-const FRAME_TARGET_MS: f32 = 1000.0 / 60.0;
 
 fn prepare_gi(
     mut commands: Commands,
@@ -136,18 +131,6 @@ fn prepare_gi(
     }
 
     if !f.freeze {
-        // probe-update budget: the frame target minus every other timed pass (or the cost model's fixed budget)
-        let modeled = MODELED_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
-        let (casc_ms, budget_ms) = if modeled {
-            (vec![], crate::solver::MODEL_BUDGET_MS)
-        } else {
-            let p = perf.0.lock().unwrap();
-            let casc: Vec<f32> = (0..gi.solver.cascades.len())
-                .map(|i| p.passes.iter().find(|((_, l), _)| *l == format!("cascade {i}")).map_or(0.0, |(_, &ms)| ms as f32))
-                .collect();
-            let other = p.total_ms as f32 - casc.iter().sum::<f32>();
-            if p.samples == 0 { (vec![], f32::INFINITY) } else { (casc, FRAME_TARGET_MS - other) }
-        };
         let lp = crate::solver::LodParams {
             on: f.lod,
             cam: f.eye.to_array(),
@@ -157,9 +140,6 @@ fn prepare_gi(
             rate: f.lod_rate,
             hit_c0: f.lod_hit_c0,
             track_age: f.probe_age && f.probes >= 0,
-            casc_ms,
-            budget_ms,
-            modeled,
         };
         gi.solver.prepare(&queue, f.bounce, f.light_on, &lp);
     }

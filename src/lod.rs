@@ -14,8 +14,8 @@
 //! min(P, LATENCY) (LATENCY if no pixel reads it); other slices keep P. A slice that read changed probes (merge
 //! parents, or at its hits) blends its rate toward 1/LATENCY by the fraction of its reads that changed. One rule covers lights, movers, time and bounce
 //! feedback: each shows up as a change in the probes it reaches, and wakes their readers.
-//! Budget: these periods are deadlines; probes at their deadline always update. The GPU time the frame target leaves
-//! after the other passes and the deadlines goes to early refreshes, highest age/period first.
+//! A slice updates at its deadline only: its trace is deterministic (no rotating samples), so refreshing a slice
+//! whose inputs did not change repeats its last result, and the GPU time is what the schedule requires.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -23,7 +23,7 @@ use std::sync::Arc;
 /// a probe counts as needed if stamped within HOLD frames of the newest stamp read back (covers the 2×2 pixel
 /// rotation; measured in the readback's own frames, so readback latency doesn't matter)
 const HOLD: u32 = 16;
-/// latency target: a probe whose inputs changed updates within this many frames, whatever the budget
+/// latency target: a probe whose inputs changed updates within this many frames
 const LATENCY: u32 = 4;
 /// most texels per slice: one compute workgroup (cascade.wgsl) holds whole slices
 const SLICE: u32 = 64;
@@ -79,8 +79,6 @@ pub struct Lod {
     last_r: f32,
     /// newest stamp in the latest readback (0 = none yet: everything counts as needed)
     ref_stamp: u32,
-    /// early refreshes in the last schedule (stats)
-    pub n_early: usize,
 }
 
 /// Per-frame work: per level a segment (offset, count) of (slice << 2 | needed << 1 | fresh) entries in `list` (slice
@@ -149,7 +147,7 @@ impl Lod {
                 }
             })
             .collect();
-        Self { grids, bmin, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, n_early: 0 }
+        Self { grids, bmin, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0 }
     }
 
     /// Recompute the active sets if the camera moved more than s0/4 (or R changed).
@@ -270,18 +268,15 @@ impl Lod {
 
     /// This frame's work list. `bases[i]` = global index of level i's first probe; `near_base` = bases[1].
     /// `vis` = slow-down of probes that reach no visible pixel (0 = off).
-    /// `cost[i]` = measured GPU ms per level-i probe update, `budget` = ms available for probe updates this frame
-    /// (empty cost or infinite budget: every due probe updates).
-    pub fn schedule(&mut self, rr: u32, rate: f32, vis: u32, bases: &[u32], cost: &[f32], budget: f32) -> LodWork {
+    pub fn schedule(&mut self, rr: u32, rate: f32, vis: u32, bases: &[u32]) -> LodWork {
         let frame = self.frame;
         self.frame = self.frame.wrapping_add(1);
         let stamp = frame + 1;
         let horizon = self.ref_stamp.saturating_sub(HOLD);
         // without stamps (contribution scheduling off, or none read back yet) nothing is known to be settled
         let tracked = vis > 0 && self.ref_stamp > 0;
-        // per level: probes at their deadline (always), then early refreshes by priority = age / period
-        let mut floor: Vec<Vec<u32>> = vec![vec![]; self.grids.len()];
-        let mut early: Vec<(f32, u16, u32)> = Vec::new();
+        // per level: the slices at their deadline
+        let mut per_level: Vec<Vec<u32>> = vec![vec![]; self.grids.len()];
         for (i, g) in self.grids.iter_mut().enumerate() {
             let p = rate.powi(i as i32).round().clamp(1.0, 32.0) as u32;
             let pf = p * if rr > 1 { rr } else { 1 };
@@ -301,7 +296,7 @@ impl Lod {
                 let flags = (direct as u32) << 1 | (f & 1) as u32;
                 if f & 1 != 0 || woke {
                     for u in k * g.upl..(k + 1) * g.upl {
-                        floor[i].push(u << 2 | flags);
+                        per_level[i].push(u << 2 | flags);
                     }
                     continue;
                 }
@@ -333,27 +328,15 @@ impl Lod {
                         per = (per * (vis / 4).max(1)).min(16.max(per));   // bounce sources: in between
                     }
                     let age = frame.wrapping_sub(g.upd[u as usize]);
-                    // deadline: its round-robin slot, or overdue; otherwise an early refresh if the budget allows
+                    // deadline: its round-robin slot, or overdue
                     if per <= 1 || (u + frame) % per == 0 || age >= per {
-                        floor[i].push(e);
-                    } else if age > 0 {
-                        early.push((age as f32 / per as f32, i as u16, e));
+                        per_level[i].push(e);
                     }
                 }
             }
             for t in 0..g.n_act {
                 g.flags[t] &= !1; // fresh only on its first frame
             }
-        }
-        let c = |i: usize| cost.get(i).copied().unwrap_or(0.0);
-        let mut left = budget - floor.iter().enumerate().map(|(i, f)| f.len() as f32 * c(i)).sum::<f32>();
-        early.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        let n = early.iter().take_while(|d| { left -= c(d.1 as usize); left >= 0.0 }).count();
-        early.truncate(n);
-        self.n_early = n;
-        let mut per_level = floor;
-        for &(_, i, e) in &early {
-            per_level[i as usize].push(e);
         }
         let mut list = Vec::new();
         let mut seg = Vec::with_capacity(self.grids.len());

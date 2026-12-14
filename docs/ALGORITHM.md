@@ -117,8 +117,9 @@ reads update less often. Each probe is scheduled in slices of its directions: at
 The round-robin slot puts the same slice of every probe of a level on the same frame, so each frame refreshes an
 even share of every probe: neighbouring probes never differ in age, which under changing light would show as a
 probe-scale pattern moving from frame to frame. A slice whose luminance changed, or whose inputs changed, is
-refreshed within a 4-frame deadline, the rest at their level's rate, and spare frame time goes to the stalest
-slices. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
+refreshed within a 4-frame deadline, the rest at their level's rate. A slice updates at its deadline only: its
+trace is deterministic, so refreshing unchanged inputs would repeat its last result, and the GPU time is what the
+schedule requires. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
 clip.
 
 - **E7, temporal lag.** After a change, stale probes and history delay convergence. The step response is
