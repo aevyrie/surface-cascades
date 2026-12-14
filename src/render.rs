@@ -93,11 +93,19 @@ fn prepare_gi(
     mut snap: ResMut<FrameSnap>,
     perf: Res<SharedPerfRes>,
     images: Res<RenderAssets<GpuImage>>,
+    #[cfg(target_arch = "wasm32")] mut announced: Local<bool>,
 ) {
     let wdev = device.wgpu_device();
     crate::shaders::reload(wdev);
     let Some(mut gi) = gi else {
         let Some(init) = init else { return };
+        // web: the browser compiles in its GPU process, and the page doesn't repaint until that is done, so the
+        // status line says so a frame before the pipelines are created (then counts them, web.rs compile_progress)
+        #[cfg(target_arch = "wasm32")]
+        if !std::mem::replace(&mut *announced, true) {
+            crate::web::status("compiling shaders...");
+            return;
+        }
         let t0 = bevy::platform::time::Instant::now();
         let solver = Solver::new(wdev, &queue, &init);
         let view = ViewPasses::new(wdev, &queue, &solver.prelude, &solver, init.raster.as_ref(), (init.ref_opts, init.time_dep, init.diag, &init.ref_scene), init.vskip);
