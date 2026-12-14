@@ -38,11 +38,15 @@ fn ring_pick(p: vec3f) -> vec2f {
 // Global probe index of window cell c of level entry lv, or -1. Cells past the level's lattice over the scene bounds
 // clamp to its edge, so surfaces just outside the probe bounds use the outermost probes; cells outside the window have
 // none.
-fn cell_probe(lv: i32, c0: vec3i) -> i32 {
+fn cell_k(lv: i32, c0: vec3i) -> i32 {
   let B = lvx.b[lv];
   let c = clamp(c0, lvx.lo[lv].xyz, lvx.hi[lv].xyz);
   if (any(c < vec3i(0)) || any(c >= B.xyz)) { return -1; }
-  let k = g_index(cell_off(lv, c));
+  return g_index(cell_off(lv, c));
+}
+// cell_k of a probe whose radiance the caller reads: marked for the LOD (g_mark, watch_read)
+fn cell_probe(lv: i32, c0: vec3i) -> i32 {
+  let k = cell_k(lv, c0);
   if (g_mark != 0u && k >= 0) { g_need[4 * k + i32(g_mark) - 1] = u32(frame.lod2.w); }
   if (k >= 0) { watch_read(k); }
   return k;
@@ -79,13 +83,15 @@ fn irr_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
   return select(vec3f(0.), E / (1. - rest), rest < 1.);
 }
 // Weight of corner j of p's cell at level lv for a surface with normal n: trilinear × normal-similarity², minus
-// probes well behind the surface plane. k < 0: no probe there. Irradiance and hits' direct light both read through it.
+// probes well behind the surface plane. k < 0: no probe there. Irradiance and hits' shadow factors both read through
+// it; `rad`: the caller reads the probe's radiance (cell_probe marks it for the LOD).
 struct ProbeW { k: i32, w: f32, tri: f32 }
-fn probe_w(lv: i32, p: vec3f, n: vec3f, j: i32) -> ProbeW {
+fn probe_w(lv: i32, p: vec3f, n: vec3f, j: i32, rad: bool) -> ProbeW {
   let s0 = lvx.c[lv].x;
   let g = (p - lvx.d[lv].xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);
   let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
-  let k = cell_probe(lv, b + o); if (k < 0) { return ProbeW(-1, 0., 0.); }
+  var k = -1; if (rad) { k = cell_probe(lv, b + o); } else { k = cell_k(lv, b + o); }
+  if (k < 0) { return ProbeW(-1, 0., 0.); }
   let pp = g_pn[k].xyz; let pn = g_pn[lvl.num.y + k].xyz;
   let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
   let nd = max(dot(n, pn), 0.);
@@ -96,7 +102,7 @@ fn probe_w(lv: i32, p: vec3f, n: vec3f, j: i32) -> ProbeW {
 fn irr_lv(lv: i32, p: vec3f, n: vec3f, vis: bool) -> vec3f {
   var acc = vec3f(0.); var ws = 0.; var wr = 0.;
   for (var j = 0; j < 8; j++) {
-    let q = probe_w(lv, p, n, j); let k = q.k; if (k < 0) { continue; }
+    let q = probe_w(lv, p, n, j, true); let k = q.k; if (k < 0) { continue; }
     let pp = g_pn[k].xyz; let tri = q.tri;
     var w = q.w;
     if (vis && w > 0.) {
@@ -371,24 +377,27 @@ fn rect_illum(p: vec3f, n: vec3f, c: vec3f, e1: vec3f, e2: vec3f) -> f32 {
 // Irradiance from the sun, sphere lights and rectangle lights, with SDF soft shadows (frame.direct = 0 turns it off for debugging).
 // The view pass records the pixel's own shadow factors (sphere lights 0-7, sun 8, rectangles 9-12) so direct_spec reuses them instead of
 // tracing a second, hard shadow ray per light (g_vis_rec around the pixel's call; g_vis_ok once recorded).
+// g_vis_all (light_vis.wgsl): record every light in the mask, below the surface's horizon and the negligible-light cut
+// too (the returned irradiance is then meaningless). g_vis_use: the lights whose shadow factor is g_vis_in's (8 bits
+// each, the slots above; hit_direct) instead of a march.
 var<private> g_vis: array<f32, 13>;
 var<private> g_vis_rec: bool = false;
 var<private> g_vis_ok: bool = false;
+var<private> g_vis_all: bool = false;
+var<private> g_vis_use: u32 = 0u;
+var<private> g_vis_in: vec4u;
 const LIGHT_CUT: f32 = .004;
 // Light visibility cache (light_vis.wgsl): for level-0 probe k, g_need[4k + 3] has bit i set if light i (sphere
 // lights 0-7, sun 8, rectangles 9-12) is blocked from every point within VIS_RHO cascade-0 spacings of the probe, and
 // g_need[vis_at(k, 0)] holds the frame it was tested. A shadow march from such a point returns 0, so direct_light
 // skips it. A bit counts only if tested no earlier than the light last moved; only static geometry proves a bit, so
 // movers never leave one stale. VIS_CACHE is false where the static distance can change (Prelude::vis_cache).
-// Probe-ray hits (hit_direct) take their direct light from the level-0 probes' own direct irradiance, interpolated
-// like irradiance: the light reaching a hit feeds indirect light, a probe-resolution quantity.
+// Every probe also caches each light's shadow factor at its position (vis_at(k, 4..7); light_vis.wgsl), which
+// probe-ray hits read instead of marching (hit_direct): the light reaching a hit feeds indirect light, a
+// probe-resolution quantity.
 const VIS_CACHE: bool = true;
-// Per level-0 probe, before common.wgsl's VIS_WORDS (dyn_at(k, j); light_vis.wgsl): 0 the frame its direct
-// irradiance from the dynamic lights (frame.num_rects.y) was computed, 1 that irradiance's rg (f16; its b is the high
-// half of vis_at(k, 3)).
-const VIS_DYN_WORDS: i32 = 2;
-fn dyn_at(k: i32, j: i32) -> i32 { return lvl.num.w - 4 - (VIS_WORDS + VIS_DYN_WORDS) * lvl.a[0].w + VIS_DYN_WORDS * (k - lvl.a[0].z) + j; }
-fn vis_dyn(k: i32) -> vec3f { return vec3f(unpack2x16float(g_need[dyn_at(k, 1)]), unpack2x16float(g_need[vis_at(k, 3)]).y); }
+// a probe read within this many frames stays current (light_vis.wgsl); hit_direct restamps it after half of that
+const VIS_HOLD: u32 = 16u;
 const VIS_RHO: f32 = 1.;
 // (blocked bits, frame tested) of the nearest level-0 probe within VIS_RHO spacings of ro ((0, 0): none)
 fn vis_word(ro: vec3f) -> vec2u {
@@ -417,24 +426,25 @@ fn direct_light_m(p: vec3f, n: vec3f, mask: u32) -> vec3f {
   if (frame.direct == 0u || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * .01;
   if (g_vis_rec) { g_vis = array<f32, 13>(); g_vis_ok = true; }
-  let vw = vis_word(ro);
+  var vw = vec2u(0u); if (g_vis_use == 0u) { vw = vis_word(ro); }
   let nl = min(frame.num_lights, MAX_LIGHTS);
   for (var k = 0u; k < 1u + nl + min(frame.num_rects.x, MAX_RECTS); k++) {
     var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var skip: bool; var slot = -1;
     if (k == 0u) {
       if (!((mask & 256u) != 0u && dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0. && !vis_blocked(vw, 8u, frame.sun_dir.w))) { continue; }
       l = normalize(frame.sun_dir.xyz); let c = dot(n, l);
-      if (!(c > 0.)) { continue; }
+      if (!(c > 0.) && !g_vis_all) { continue; }
       K = frame.sun_col.xyz * c; tmax = 30.; tan_a = frame.sun_ext.x; skip = (VSKIP & 1u) != 0u; slot = 8;
     } else if (k <= nl) {
       let i = k - 1u;
       if ((mask & (1u << i)) == 0u) { continue; }
       let lv = frame.light_pos_r[i].xyz - p; let D = length(lv); let R = frame.light_pos_r[i].w; l = lv / D;
       let sin_a = min(R / max(D, 1e-3), .999);
-      let f = sphere_illum(dot(n, l), sin_a);
+      let f = select(sphere_illum(dot(n, l), sin_a), 1., g_vis_all);
       if (f <= 0.) { continue; }
       // negligible lights (far away; below LIGHT_CUT irradiance, faded in up to 2x) are dropped before their shadow ray
-      let Ei = frame.light_col[i].xyz * f; let w = smoothstep(LIGHT_CUT, 2. * LIGHT_CUT, dot(Ei, vec3f(.2126, .7152, .0722)));
+      let Ei = frame.light_col[i].xyz * f;
+      let w = select(smoothstep(LIGHT_CUT, 2. * LIGHT_CUT, dot(Ei, vec3f(.2126, .7152, .0722))), 1., g_vis_all);
       if (w <= 0. || vis_blocked(vw, i, frame.light_col[i].w)) { continue; }
       K = Ei; s = w; tmax = max(D - R, .01); tan_a = sin_a / sqrt(1. - sin_a * sin_a); skip = (VSKIP & 2u) != 0u; slot = i32(i);
     } else {
@@ -444,7 +454,7 @@ fn direct_light_m(p: vec3f, n: vec3f, mask: u32) -> vec3f {
       let i = k - 1u - nl;
       if ((mask & (1u << (9u + i))) == 0u) { continue; }
       let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
-      let f = rect_illum(p, n, c, e1, e2);
+      let f = select(rect_illum(p, n, c, e1, e2), 1., g_vis_all);
       if (f <= 0.) { continue; }
       let lv = c + .5 * (e1 + e2) - p; let D = length(lv); l = lv / D;
       let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
@@ -452,84 +462,59 @@ fn direct_light_m(p: vec3f, n: vec3f, mask: u32) -> vec3f {
       if (vis_blocked(vw, 9u + i, frame.rects[4u * i + 3u].w)) { continue; }
       K = frame.rects[4u * i + 3u].xyz; s = f; tmax = D - clear; tan_a = re / D; skip = (VSKIP & 2u) != 0u; slot = i32(9u + i);
     }
-    var sh = 1.; if (!skip) { sh = soft_shadow(ro, l, tmax, tan_a); }
+    var sh = 1.;
+    if ((g_vis_use & (1u << u32(slot))) != 0u) { sh = unpack4x8unorm(g_vis_in[u32(slot) / 4u])[u32(slot) % 4u]; }
+    else if (!skip) { sh = soft_shadow(ro, l, tmax, tan_a); }
     E += K * (s * sh);
     if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; }
   }
   return E;
 }
 
-// A light of (disc-equivalent) radius a at distance D gives irradiance ∝ a²/(a² + D²), whose relative change is
-// 2D/(a² + D²) per metre: over the interpolation footprint of a level-0 probe (about 2 s₀ from it) it changes by
-// 4 s₀·D/(a² + D²), so interpolated from probes it is good to a quarter where (a² + D²)/D ≥ NEAR_LIGHT = 16 s₀. A
-// small light is near within 16 s₀; one wider than 8 s₀ never is. A probe's cached direct irradiance leaves out the
-// lights near it (near_lights of its position and spacing s₀: a base probe of ring stack j has s₀·2ʲ).
-const NEAR_LIGHT: f32 = 16.;
-fn light_near(a: f32, D: f32, s: f32) -> bool { return a * a + D * D < NEAR_LIGHT * s * D; }
-// lights (direct_light_m mask bits) near p, for probes of spacing s
-fn near_lights(p: vec3f, s: f32) -> u32 {
-  var m = 0u;
-  for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) {
-    if (light_near(frame.light_pos_r[i].w, length(frame.light_pos_r[i].xyz - p), s)) { m |= 1u << i; }
-  }
-  for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
-    let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
-    let a = sqrt(length(cross(e1, e2)) / PI);
-    if (light_near(a, length(frame.rects[4u * i].xyz + .5 * (e1 + e2) - p), s)) { m |= 1u << (9u + i); }
-  }
-  return m;
-}
-// Direct light at a probe-ray hit: the cascade-0 probes' own direct irradiance (light_vis.wgsl), interpolated with
-// the irradiance weights (probe_w), from the static lights and the dynamic ones apart, each from the probes whose
-// value is current (frame.num_rects.zw); computed at the hit where those carry too little weight. A light a probe
-// leaves out (near_lights) is evaluated at the hit for that probe's share of the weight, so every probe stands for
-// every light either way. The lights evaluated at the hit go through one direct_light_m call site (GPU compilers
-// inline every call): job bit 0 is the lights in `dl` at weight 1 (all of them when the probes don't cover the hit),
-// bit 1 + i light i alone at its weight.
+// Direct light at a probe-ray hit: every light evaluated at the hit, its shadow factor interpolated from the probes'
+// cached visibility (light_vis.wgsl) instead of marched. The levels of the stack(s) ring_pick selects are read finest
+// first, each taking the share its weight covers (as irr_fallback), with the irradiance weights (probe_w: a probe's
+// factor of a light below its own surface's horizon is that surface's shadow, which a hit facing elsewhere lacks).
+// Only probes whose cache is current count (static lights since frame.num_rects.z, dynamic ones since .w), and every
+// probe read is stamped (vis_at(k, 3), every VIS_HOLD / 2 frames: fewer writes) so light_vis keeps it current. Where no probe covers the hit it marches every
+// light. One direct_light_m call site (GPU compilers inline every call; solver.rs HIT_JOB defers it in the cascade and
+// near-field passes).
 fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
-  var R = vec3f(0.); var dl = 0x1fffu; var mj = 0u;
-  let dm = frame.num_rects.y;
-  var ws = 0.; var wd = 0.; var wn: array<f32, 13>;
+  g_vis_use = 0u;
   if (VIS_CACHE && frame.direct != 0u) {
-    // the base probes of the stack(s) ring_pick selects, crossfaded over the band like irr_at
-    let ro = p + n * .01; var E = vec3f(0.); var Ed = vec3f(0.);
-    var mn = 0u;
-    let rp = ring_pick(ro);
+    let ro = p + n * .01; let rp = ring_pick(ro);
+    let F = u32(frame.sun_col.w); let dm = frame.num_rects.y;
+    var V = array<vec4f, 4>(); var cov = 0.;
     for (var t = 0; t < 2; t++) {
       let wt = select(1. - rp.y, rp.y, t == 1); if (wt <= 0.) { continue; }
-      let e = (i32(rp.x) + t) * nls();
-      for (var j = 0; j < 8; j++) {
-        let q0 = probe_w(e, ro, n, j); if (q0.k < 0 || q0.w <= 0.) { continue; }
-        let k = q0.k; let w = wt * q0.w;
-        let near = near_lights(g_pn[k].xyz, lvx.c[e].x);
-        let cs = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u);
-        let cd = dm != 0u && g_need[dyn_at(k, 0)] >= max(frame.num_rects.w, 1u);
-        if (cs) { E += w * vis_direct(k); ws += w; }
-        if (cd) { Ed += w * vis_dyn(k); wd += w; }
-        let nm = near & (select(0u, ~dm, cs) | select(0u, dm, cd));
-        if (nm != 0u) {
-          mn |= nm;
-          for (var i = 0u; i < 13u; i++) { if ((nm & (1u << i)) != 0u) { wn[i] += w; } }
+      let e0 = (i32(rp.x) + t) * nls();
+      var rest = 1.;
+      for (var lv = e0; lv <= stack_top(e0); lv++) {
+        var acc = array<vec4f, 4>(); var ws = 0.;
+        for (var j = 0; j < 8; j++) {
+          let q = probe_w(lv, ro, n, j, false); let k = q.k; if (k < 0) { continue; }
+          if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
+          let cur = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && (dm == 0u || g_need[vis_at(k, 2)] >= max(frame.num_rects.w, 1u));
+          let w = select(0., q.w, cur);
+          if (w <= 0.) { continue; }
+          for (var i = 0; i < 4; i++) { acc[i] += w * unpack4x8unorm(g_need[vis_at(k, 4 + i)]); }
+          ws += w;
         }
+        if (ws <= 0.) { continue; }
+        let a = rest * min(ws / .15, 1.);
+        for (var i = 0; i < 4; i++) { V[i] += (wt * a / ws) * acc[i]; }
+        rest -= a;
+        if (rest <= 0.) { break; }
       }
+      cov += wt * (1. - rest);
     }
-    if (ws >= .1) {
-      R = E / ws; dl = 0u; mj = mn;
-      if (dm != 0u) { if (wd >= .1) { R += Ed / wd; } else { dl = dm; } }
+    if (cov > 0.) {
+      for (var i = 0; i < 4; i++) { g_vis_in[i] = pack4x8unorm(V[i] / cov); }
+      g_vis_use = 0x1fffu;
     }
   }
-  var jobs = (mj << 1u) | select(0u, 1u, dl != 0u);
-  while (jobs != 0u) {
-    let b = firstTrailingBit(jobs); jobs &= jobs - 1u;
-    var m = dl; var w = 1.;
-    if (b > 0u) {
-      let i = b - 1u;
-      let wt = select(ws, wd, (dm & (1u << i)) != 0u);
-      if (!(wt >= .1)) { continue; }
-      m = 1u << i; w = min(wn[i] / wt, 1.);
-    }
-    R += w * direct_light_m(p, n, m);
-  }
+  var R = direct_light_m(p, n, 0x1fffu);
+  g_vis_use = 0u;
   return R;
 }
 
@@ -585,7 +570,7 @@ fn rad_bilin(base: i32, r: i32, uv0: vec2f) -> vec3f {
 // open space) the merged radiance is 0. near_mix combines the two normalised sums (wt: the trilinear sum).
 struct NearW { k: i32, wa: f32, wb: f32, tri: f32 }
 fn near_w(lv: i32, p: vec3f, n: vec3f, j: i32) -> NearW {
-  let q = probe_w(lv, p, n, j); if (q.k < 0) { return NearW(-1, 0., 0., 0.); }
+  let q = probe_w(lv, p, n, j, true); if (q.k < 0) { return NearW(-1, 0., 0., 0.); }
   return NearW(q.k, q.w, q.tri * smoothstep(-lvx.c[lv].x, 0., dot(g_pn[q.k].xyz - p, n)), q.tri);
 }
 // Coverage of the near field's probe terms: their weight over a tenth of the cell's trilinear weight (at most 1). Below

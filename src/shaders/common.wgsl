@@ -40,12 +40,11 @@ struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }
 // the fraction of its reads that did (×255), [4N + 4u + 2] its total luminance (fixed point), [4N + 4u + 3] its
 // total when last marked changed (cascade.wgsl).
 // Only own changes wake readers, so a wake doesn't feed back on itself.
-// [4k + 3] of a level-0 probe: which lights it proved blocked; then, after the slices, VIS_WORDS per level-0 probe
-// (vis_at(k, j); light_vis.wgsl): 0 the frame its blocked bits were tested, 1 the frame its direct irradiance was
-// computed, 2-3 that irradiance (rgb, f16; vis_direct) from the static lights (the high half of 3: lookup.wgsl vis_dyn).
-// Before them, lookup.wgsl's VIS_DYN_WORDS per level-0 probe.
-const VIS_WORDS: i32 = 4;
-fn vis_direct(k: i32) -> vec3f { return vec3f(unpack2x16float(g_need[vis_at(k, 2)]), unpack2x16float(g_need[vis_at(k, 3)]).x); }
+// [4k + 3] of a level-0 probe: which lights it proved blocked; then, after the slices, VIS_WORDS per probe (vis_at(k, j);
+// light_vis.wgsl): 0 the frame its blocked bits were tested (level 0), 1 and 2 the frames its shadow factors of the
+// static and of the dynamic lights (frame.num_rects.y) were computed, 3 the frame a probe-ray hit last read them,
+// 4-7 the shadow factor of each light (8 bits; light i in byte i of words 4..7; lookup.wgsl hit_direct).
+const VIS_WORDS: i32 = 8;
 fn vis_at(k: i32, j: i32) -> i32 { return lvl.num.w - 4 - VIS_WORDS * lvl.a[0].w + VIS_WORDS * (k - lvl.a[0].z) + j; }
 @group(0) @binding(18) var<storage, read_write> g_need: array<u32>;   // [0, lvl.num.w): need stamps; then the cell index (g_index)
 var<private> g_mark: u32 = 0u;

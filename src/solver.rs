@@ -52,17 +52,17 @@ impl Prelude {
     }
 }
 
-/// hit_direct's evaluation of the lights a hit takes itself (lookup.wgsl)
-const HIT_JOB: &str = "R += w * direct_light_m(p, n, m);";
+/// hit_direct's direct light at the hit (lookup.wgsl)
+const HIT_JOB: &str = "var R = direct_light_m(p, n, 0x1fffu);";
 
-/// A prelude whose hits defer the lights they evaluate themselves to hit_jobs.wgsl: hit_direct records them instead.
+/// A prelude whose hits defer their direct light to hit_jobs.wgsl: hit_direct records it instead.
 fn hit_jobs(prelude: String) -> String {
     assert!(prelude.contains(HIT_JOB), "hit_direct's direct_light_m call missing from lookup.wgsl");
-    format!("{}\n{}", prelude.replace(HIT_JOB, "g_jobs |= 1u << b; g_jw[b] = w; g_jdl = dl; g_jp = p; g_jn = n;"), src("hit_jobs.wgsl"))
+    let rec = "var R = vec3f(0.); g_job = true; g_jp = p; g_jn = n; g_jv = g_vis_in; g_ju = g_vis_use;";
+    format!("{}\n{}", prelude.replace(HIT_JOB, rec), src("hit_jobs.wgsl"))
 }
-/// words per level-0 probe for the light visibility cache (common.wgsl VIS_WORDS, lookup.wgsl VIS_DYN_WORDS)
-const VIS_WORDS: i32 = 4;
-const VIS_DYN_WORDS: i32 = 2;
+/// words per probe for the light visibility cache (common.wgsl VIS_WORDS)
+const VIS_WORDS: i32 = 8;
 /// a light is dynamic while it moved within this many frames: probes cache its direct light apart from the static
 /// lights', refreshed every frame (light_vis.wgsl)
 const DYN_HOLD: u32 = 8;
@@ -189,8 +189,7 @@ pub const MAXLV: usize = 64;
 const MAXST: usize = crate::rings::MAX_STACKS;
 
 /// common.wgsl `Levels` (binding 9): counts and bounds. Its layout is part of the reference tracer's cache key, so it
-/// keeps 8 level rows; only a[0] is read, as the base probes (every stack's level 0: global 0 .. z) of the light
-/// visibility words (vis_at): (r, 0, 0, base probes).
+/// keeps 8 level rows; only a[0] is read, as the probes with light visibility words (vis_at): (r, 0, 0, every probe).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LevelsUniform {
@@ -482,19 +481,19 @@ impl Solver {
             init.info.iter().map(|c| mb(c.n as i64 * (c.r * c.r) as i64)).collect::<Vec<_>>()
         );
         assert!(rad_base <= max_rad, "probe radiance {} MB over one storage binding ({} MB)", mb(rad_base), mb(max_rad));
-        lu.a[0] = [init.info[0].r as i32, 0, 0, n_base];
+        lu.a[0] = [init.info[0].r as i32, 0, 0, base];
         let n_total = base as u32;
         // mover cells (mover_lookup.wgsl) follow the level index in g_index, from lvl.num.z: one storage binding fewer
         let mover_cells_at = index_all.len() as i32;
         if let Some(m) = init.movers.as_ref() {
             index_all.extend_from_slice(&m.cells);
         }
-        // need stamps (4 per probe, then 4 per probe slice; read back by lod.rs), the light visibility cache's test
-        // frames and light fractions per level-0 probe (common.wgsl vis_at) and the cell index in one buffer
+        // need stamps (4 per probe, then 4 per probe slice; read back by lod.rs), the light visibility cache's words
+        // per probe (common.wgsl vis_at) and the cell index in one buffer
         // (common.wgsl g_need): one storage binding fewer, so the cascade pass stays within WebGPU's 10 storage
         // buffers per stage
         let n_units = ubase;
-        let need_len = 4 * base + 4 * n_units as i32 + (VIS_WORDS + VIS_DYN_WORDS) * n_base + 4;
+        let need_len = 4 * base + 4 * n_units as i32 + VIS_WORDS * base + 4;
         lu.num = [nl as i32, base, mover_cells_at, need_len];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
         lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];
@@ -524,12 +523,12 @@ impl Solver {
         let need_rb = crate::lod::NeedReadback::new(device, 4 * n_total + 4 * n_units);
         let reset_layout = layout(device, "ring reset", &[storage_entry(0, false), storage_entry(1, true), uniform_entry(2)]);
         let reset_list = storage_zeroed(device, "ring reset list", n_total as u64 * 4 + 64);
-        let reset_u = uniform_init(device, "ring reset", &[0u32, (need_len - 4 - VIS_WORDS * n_base) as u32, (need_len - 4 - (VIS_WORDS + VIS_DYN_WORDS) * n_base) as u32, 0]);
+        let reset_u = uniform_init(device, "ring reset", &[0u32, (need_len - 4 - VIS_WORDS * base) as u32, 0, 0]);
         let reset_bg = bind_group(device, "ring reset", &reset_layout, &[need.as_entire_binding(), reset_list.as_entire_binding(), reset_u.as_entire_binding()]);
         let reset_pipe = compute_pipeline(
             device,
             "ring reset",
-            || format!("const VIS_WORDS: i32 = {VIS_WORDS};\nconst VIS_DYN_WORDS: i32 = {VIS_DYN_WORDS};\n{}", src("ring_reset.wgsl")),
+            || format!("const VIS_WORDS: i32 = {VIS_WORDS};\n{}", src("ring_reset.wgsl")),
             &[&reset_layout],
         );
         let bases: Vec<u32> = (0..nl).map(|i| lx.a[i][2] as u32).collect();
@@ -825,8 +824,7 @@ impl Solver {
             self.lx.hi[e] = [hi.x, hi.y, hi.z, 0];
             self.lod.reset_entry(e, &en.pos, m.to_array(), fresh);
             // a slot that took in a new cell starts over on the GPU too (ring_reset.wgsl, before the frame's passes)
-            let base = (e % nls == 0) as u32;
-            self.reset_pending.extend(fresh.iter().map(|&k| (gb + k) << 1 | base));
+            self.reset_pending.extend(fresh.iter().map(|&k| gb + k));
         }
         if self.reset_pending.len() as u32 != self.n_reset {
             // a slot listed twice (resets not yet run) is reset once: the list never outgrows the probes
@@ -986,7 +984,7 @@ impl Solver {
     /// Frame number and light-move stamps for the light visibility cache (common.wgsl Frame: sun_col.w = this frame,
     /// the frame each light last moved in light_col[i].w, sun_dir.w and rects[4i + 3].w), and the split of the lights
     /// into static and dynamic (num_rects.y: the dynamic lights' bits; z, w: the frame since which a cached static or
-    /// dynamic direct irradiance is current).
+    /// dynamic shadow factor is current).
     pub fn vis_stamps(&mut self, u: &mut crate::gpu_util::FrameUniform) {
         self.vis_frame += 1;
         let mut cur = [[0.0f32; 12]; 13];
@@ -1075,8 +1073,8 @@ impl Solver {
             });
             pass.set_pipeline(&vis);
             pass.set_bind_group(0, &self.g0, &[]);
-            // every stack's level 0 (the base probes, global 0 .. near_base); light_vis.wgsl reads gid.x only
-            pass.dispatch_workgroups(self.near_base.div_ceil(64), 1, 1);
+            // every probe (light_vis.wgsl: blocked bits for the base probes, shadow factors for all)
+            dispatch_1d(&mut pass, self.n_total);
         }
         // top-down: each wave's entries read their parent entries, written by earlier waves
         for (w, wv) in self.waves.iter().enumerate() {
@@ -1326,7 +1324,5 @@ mod tests {
     fn vis_words_match_the_shader() {
         let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/common.wgsl")).unwrap();
         assert!(src.contains(&format!("const VIS_WORDS: i32 = {};", super::VIS_WORDS)));
-        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/lookup.wgsl")).unwrap();
-        assert!(src.contains(&format!("const VIS_DYN_WORDS: i32 = {};", super::VIS_DYN_WORDS)));
     }
 }

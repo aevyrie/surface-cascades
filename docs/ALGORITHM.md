@@ -258,17 +258,16 @@ light their nearest such probe proved blocked, so the skip returns what the marc
 probe's test doesn't use its bit; movers never prove one. Probes that visible pixels read are retested when a light
 moves. The cache is off where the static field changes (clipmaps, scenes whose static SDF is animated).
 
-Light reaching a probe ray's hit only feeds indirect light, a probe-resolution quantity, so hits take their direct
-light from the probes instead of evaluating each light: each cascade-0 probe stores its own direct irradiance for its
-normal (every light, soft shadows and movers included), refreshed every 4 frames while hits read it and at once when
-a light moves. A hit interpolates it with the same weights as its irradiance (trilinear × normal similarity, minus
-probes behind its surface); where those probes carry too little current weight, the hit evaluates the lights itself.
-A light of disc-equivalent radius a at distance D gives irradiance ∝ a²/(a² + D²), which over a probe's
-interpolation footprint (about 2 s₀) changes by 4 s₀·D/(a² + D²): a probe's stored irradiance leaves out the lights
-for which that exceeds a quarter ((a² + D²)/D < 16 s₀: small lights within 16 s₀, never one wider than 8 s₀), and the
-hit evaluates such a light itself for the share of the weight of the probes that left it out. In the cascade and
-near-field passes the lights hits evaluate themselves run after the workgroup's rays, compacted onto its first
-lanes: a hit that needs them doesn't hold its whole SIMD group.
+Light reaching a probe ray's hit only feeds indirect light, a probe-resolution quantity, so hits don't march shadow
+rays: every probe stores each light's soft-shadow factor at its position (every light, below its surface's horizon
+too; movers included), refreshed every 4 frames while hits read it and at once when a light moves. A hit evaluates
+every light itself, unshadowed in closed form, and takes each one's shadow factor interpolated from the probes: from
+the levels of its ring stack finest first, each taking the share its irradiance weight covers (trilinear × normal
+similarity: a probe's factor of a light below its own surface's horizon is that surface's shadow), as the irradiance
+fallback reads them, so a hit out of view of the view-limited levels reads the coarser ones. Only where no probe
+with a current cache covers it does a hit march its lights. In the cascade and near-field passes the hits' direct
+light runs after the workgroup's rays, those that march compacted onto its last lanes, so a march holds as few SIMD
+groups as it can.
 
 - **E8, shadow approximation.** Penumbrae are estimated from straight edges: the SDF's minimum distance along
   the ray outside occluders, and two cross-sections of each occluder the ray passes through, so at corners (two

@@ -1,7 +1,7 @@
 // Probe level entries (stack · levels + level, see rings.rs) and ring stacks: group 0 binding 8. A file of its own,
 // after common.wgsl in the solver prelude: the reference tracer includes common.wgsl but not this, so its cache key
-// (the compacted tracer module) doesn't depend on the probe layout. common.wgsl's lvl.a[0] describes the base probes
-// (every stack's level 0: global 0 .. lvx.st.z) for the light visibility words (vis_at).
+// (the compacted tracer module) doesn't depend on the probe layout. common.wgsl's lvl.a[0] describes the probes with
+// light visibility words (vis_at): every probe.
 struct Entries {
   a: array<vec4i, 64>,  // (r, radiance address of the first texel, global probe base, probe count)
   b: array<vec4i, 64>,  // (window nx, ny, nz, index offset)

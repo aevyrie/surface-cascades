@@ -30,7 +30,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     }
     o = u32(g - i32(nu.list.z)) * RN * RN + j;
   }
-  // the lights the hit evaluates itself, with the workgroup's (hit_jobs.wgsl)
+  // the hit's direct light, with the workgroup's (hit_jobs.wgsl)
   let J = hit_jobs(li);
   if (on) { near_out[o] = vec4f(L + g_alb / PI * J, 1.); }
 }

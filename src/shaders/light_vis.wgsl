@@ -18,15 +18,14 @@
 // HOLD); without LOD stamps every probe is. A light only moves in a test's favour by being retested, never by a
 // stale bit: lookup.wgsl drops bits tested before the light last moved. A light out of the ball's reach (below
 // LIGHT_CUT everywhere in it, vis_unreached) gets its bit without the test, so a moving light's retests stay near it.
-// Direct irradiance (probe-ray hits, lookup.wgsl hit_direct): direct_light at the probe for its normal, movers included,
-// lights nearer than NEAR_LIGHT left out (lookup.wgsl near_lights; hits evaluate those),
-// for probes read at hits within VIS_HOLD frames, from the static and the dynamic lights apart (solver.rs vis_stamps):
-// a moving light costs a refresh of its own term, every frame, and only where it reaches (LIGHT_CUT).
-const VIS_HOLD: u32 = 16u;
+// Shadow factors (probe-ray hits, lookup.wgsl hit_direct): every probe's soft shadow toward each light, from its
+// position, below its surface's horizon too (direct_light_m with g_vis_all), movers included, for probes read at
+// hits within VIS_HOLD frames, the static and the dynamic lights apart (solver.rs vis_stamps): a moving light costs a
+// refresh of its own factor, every frame.
 const VIS_N: i32 = 7;             // grid samples per side of the disk
 const VIS_FILL: u32 = 8u;         // probes never tested are first tested over this many frames
 const VIS_OFF: f32 = .015;
-const VIS_PERIOD: u32 = 4u;       // direct irradiance is refreshed at least this often (the change-response target)
+const VIS_PERIOD: u32 = 4u;       // shadow factors are refreshed at least this often (the change-response target)
 const VIS_N_LIGHTS: u32 = 13u;    // sphere lights 0-7, sun 8, rectangles 9-12
 
 fn vis_dist(q: vec3f) -> f32 { return shadow_static_d(q); }
@@ -126,50 +125,56 @@ fn vis_moved(i: u32) -> u32 {
 }
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  // the base probes (every ring stack's level 0: global 0 .. lvx.st.z), each at its own stack's spacing
-  if (i32(gid.x) >= lvx.st.z) { return; }
-  let k = i32(gid.x); let sk = lvx.c[entry_of(k)].x;
+fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+  // every probe (global 0 .. lvl.num.y); blocked bits for the base probes (every stack's level 0: 0 .. lvx.st.z), each
+  // at its own stack's spacing
+  let k = i32(flat_id(gid, nwg));
+  if (k >= lvl.num.y) { return; }
   let F = u32(frame.sun_col.w);
-  let n = min(frame.num_lights, MAX_LIGHTS); let nr = min(frame.num_rects.x, MAX_RECTS);
   let recent = !(frame.lod2.x > 0.) || u32(frame.lod2.w) <= VIS_HOLD;
   let P = g_pn[k].xyz;
-  // blocked bits: tested once, then again after a light moves if a visible pixel read the probe recently
-  let w = g_need[4 * k + 3]; let st = g_need[vis_at(k, 0)];
-  var stale = 0u;
-  if (st == 0u) {
-    if ((gid.x + F) % VIS_FILL == 0u) { stale = (1u << VIS_N_LIGHTS) - 1u; }
-  } else if (recent || g_need[4 * k] + VIS_HOLD >= u32(frame.lod2.w)) {
-    for (var i = 0u; i < VIS_N_LIGHTS; i++) { if (vis_moved(i) > st) { stale |= 1u << i; } }
-  }
-  if (stale != 0u) {
-    let rho = VIS_RHO * sk;
-    var bits = 0u;
-    for (var i = 0u; i < VIS_N_LIGHTS; i++) {
-      if ((i >= n && i < 8u) || i >= 9u + nr) { continue; }
-      // keep a bit that is still current (its light didn't move since the last test)
-      if ((stale & (1u << i)) == 0u) { bits |= w & (1u << i); continue; }
-      if (vis_unreached(P, rho, i) || vis_test(P, rho, i)) { bits |= 1u << i; }
+  if (k < lvx.st.z) {
+    let sk = lvx.c[entry_of(k)].x;
+    let n = min(frame.num_lights, MAX_LIGHTS); let nr = min(frame.num_rects.x, MAX_RECTS);
+    // blocked bits: tested once, then again after a light moves if a visible pixel read the probe recently
+    let w = g_need[4 * k + 3]; let st = g_need[vis_at(k, 0)];
+    var stale = 0u;
+    if (st == 0u) {
+      if ((u32(k) + F) % VIS_FILL == 0u) { stale = (1u << VIS_N_LIGHTS) - 1u; }
+    } else if (recent || g_need[4 * k] + VIS_HOLD >= u32(frame.lod2.w)) {
+      for (var i = 0u; i < VIS_N_LIGHTS; i++) { if (vis_moved(i) > st) { stale |= 1u << i; } }
     }
-    g_need[4 * k + 3] = bits;
-    g_need[vis_at(k, 0)] = F;
+    if (stale != 0u) {
+      let rho = VIS_RHO * sk;
+      var bits = 0u;
+      for (var i = 0u; i < VIS_N_LIGHTS; i++) {
+        if ((i >= n && i < 8u) || i >= 9u + nr) { continue; }
+        // keep a bit that is still current (its light didn't move since the last test)
+        if ((stale & (1u << i)) == 0u) { bits |= w & (1u << i); continue; }
+        if (vis_unreached(P, rho, i) || vis_test(P, rho, i)) { bits |= 1u << i; }
+      }
+      g_need[4 * k + 3] = bits;
+      g_need[vis_at(k, 0)] = F;
+    }
   }
-  // direct irradiance at the probe (its normal, movers included), for probes read at probe-ray hits recently: from
-  // the static lights every VIS_PERIOD frames (movers reach hits within that) and at once when that sum is out of
-  // date; from the dynamic lights (frame.num_rects.y) every frame
-  if (!(recent || g_need[4 * k + 1] + VIS_HOLD >= u32(frame.lod2.w))) { return; }
-  let dm = frame.num_rects.y; let nk = g_pn[lvl.num.y + k].xyz;
+  // shadow factors, for probes read at probe-ray hits recently: of the static lights every VIS_PERIOD frames (movers
+  // reach hits within that; a new probe's first ones too, so probes entering a ring window spread over the period,
+  // and hits read coarser levels meanwhile) and at once when they are out of date; of the dynamic lights
+  // (frame.num_rects.y) every frame
+  if (!(recent || g_need[vis_at(k, 3)] + VIS_HOLD >= F)) { return; }
+  let dm = frame.num_rects.y;
   let sf = g_need[vis_at(k, 1)];
-  var w3 = unpack2x16float(g_need[vis_at(k, 3)]);
-  if (sf == 0u || (gid.x + F) % VIS_PERIOD == 0u || sf < frame.num_rects.z) {
-    let E = direct_light_m(P, nk, ~dm & ~near_lights(P, sk) & ((1u << VIS_N_LIGHTS) - 1u));
-    g_need[vis_at(k, 2)] = pack2x16float(E.rg); w3.x = E.b;
-    g_need[vis_at(k, 1)] = F;
+  let due = (u32(k) + F) % VIS_PERIOD == 0u || (sf != 0u && sf < frame.num_rects.z);
+  let m = select(dm, (1u << VIS_N_LIGHTS) - 1u, due);
+  if (m == 0u) { return; }
+  g_vis_rec = true; g_vis_all = true;
+  _ = direct_light_m(P, g_pn[lvl.num.y + k].xyz, m);
+  g_vis_rec = false; g_vis_all = false;
+  for (var j = 0u; j < 4u; j++) {
+    var v = unpack4x8unorm(g_need[vis_at(k, 4 + i32(j))]);
+    for (var c = 0u; c < 4u; c++) { let i = 4u * j + c; if (i < VIS_N_LIGHTS && (m & (1u << i)) != 0u) { v[c] = g_vis[i]; } }
+    g_need[vis_at(k, 4 + i32(j))] = pack4x8unorm(v);
   }
-  if (dm != 0u) {
-    let E = direct_light_m(P, nk, dm & ~near_lights(P, sk));
-    g_need[dyn_at(k, 1)] = pack2x16float(E.rg); w3.y = E.b;
-    g_need[dyn_at(k, 0)] = F;
-  }
-  g_need[vis_at(k, 3)] = pack2x16float(w3);
+  if (due) { g_need[vis_at(k, 1)] = F; }
+  if (dm != 0u) { g_need[vis_at(k, 2)] = F; }
 }

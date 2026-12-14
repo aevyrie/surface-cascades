@@ -63,8 +63,8 @@ const SLICE: u32 = 64u;   // = lod.rs SLICE
 fn slices(r: u32) -> u32 { return max(max(r * r / SLICE, r / 4u), 1u); }
 var<private> g_dlum: f32 = 0.;   // this texel's |Δ luminance| and luminance
 var<private> g_lum: f32 = 0.;
-var<private> g_jk: vec3f;   // the texel's factor on its hit's jobs (hit_jobs.wgsl): albedo / π × the hit's share
-// the texel's merged (L, a) before its jobs, its radiance index, and the weight of its history
+var<private> g_jk: vec3f;   // the texel's factor on its hit's direct light (hit_jobs.wgsl): albedo / π × the hit's share
+// the texel's merged (L, a) before its hit's direct light, its radiance index, and the weight of its history
 var<private> g_out: vec4f;
 var<private> g_o: u32;
 var<private> g_hist: f32;
@@ -80,7 +80,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   casc = wave.seg[sg];
   // x: global probe index + 1 (0 = no texel), y: global slice index
   let res = texel((wg - casc.wg0) * 64u + li);
-  // the lights its hit evaluates itself, with the workgroup's
+  // its hit's direct light, with the workgroup's
   let J = hit_jobs(li);
   if (res.x > 0.) {
     let L = g_out + vec4f(g_jk * J, 0.);

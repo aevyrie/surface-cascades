@@ -271,8 +271,8 @@ picks a phase.
   is, soft shadows skip material lookups.
 - Light visibility cache (`light_vis.wgsl`): each cascade-0 probe proves which lights static geometry blocks for every
   point within one spacing of it, and shading points skip those lights' shadow marches (the march would return 0).
-  Bits tested before a light last moved are ignored. Probe-ray hits read their direct light from the probes' own
-  direct irradiance (interpolated like irradiance).
+  Bits tested before a light last moved are ignored. Every probe also caches each light's shadow factor at its
+  position: probe-ray hits evaluate the lights in closed form with those factors interpolated instead of marching.
   Off with clipmaps and scenes whose static SDF is animated; `VIS_CACHE=0` turns it off (A/B).
 - An interval that starts inside solid counts as a hit, shaded at the face the ray entered through.
 - Under vsync the GPU clock drops until the work fills the frame, so GPU ms is not a direct measure of headroom;

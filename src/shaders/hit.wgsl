@@ -16,7 +16,7 @@ fn trace_i(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32, q: ptr<function, vec3f>) 
 }
 // Outgoing radiance at a ray hit: emission (minus direct lights) + diffuse direct light + bounce.
 // Points inside solid (from trace_i) are first pushed back onto the nearest surface. g_alb: the hit's albedo (passes
-// with hit_jobs.wgsl add the lights the hit evaluates itself with it).
+// with hit_jobs.wgsl add the hit's direct light with it).
 var<private> g_alb: vec3f = vec3f(0.);
 fn shade_hit(q0: vec3f) -> vec3f {
   var q = q0;
