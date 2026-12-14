@@ -7,7 +7,8 @@ to the sky, so what is timed is the per-probe and per-pixel cost with no geometr
 time should stay flat once the slab outgrows the coarsest level's range around the camera, while the probe count
 and the bake grow with the area.
 
-Grey ground (albedo 0.5), a mid-morning sun (35 degrees up) and a clear sky. The slab is 1 m thick.
+Grey ground (albedo 0.5), a mid-morning sun (35 degrees up) and a clear sky. The slab is 1 m thick; probes go only
+above it (a probe volume), since it stands for ground, which has no underside.
 
   blender -b --factory-startup --python tools/scenes/plane.py -- assets/scenes/plane-64.glb
 """
@@ -21,6 +22,8 @@ sc = S.reset()
 sc["sky"] = [.39, .47, .64]
 sc["exposure"] = 1.0
 S.box("ground", (0, -.5, 0), (SIZE / 2, .5, SIZE / 2), S.material("ground", (.5, .5, .5)))
+# probes above the ground only: the slab stands for ground, which has no underside
+S.probe_volume("probes", (0, SIZE / 4, 0), (SIZE / 2 + .05, SIZE / 4, SIZE / 2 + .05))
 el = math.radians(35)
 S.sun("sun", (math.cos(el) * .6, math.sin(el), math.cos(el) * .8), (12.0, 11.0, 9.5))
 # eye height, looking along the slab toward the horizon (slightly down)
