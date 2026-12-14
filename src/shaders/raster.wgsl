@@ -1,9 +1,12 @@
-// Mesh G-buffer by vertex pulling.
-struct RasterU { eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f, proj: vec4f, jit: vec4f }   // proj: tan_h, aspect, near, far; jit.xy: TAA offset (NDC)
+// Mesh G-buffer by vertex pulling: the static mesh in world space, and the mesh movers' triangles in their own frame,
+// posed by mv (raster.rs).
+// proj: tan_h, aspect, near, far; jit.xy: TAA offset (NDC); mv: per mover (raster.rs MAX_MV = 8), world-from-local
+// rows (zero while it is off)
+struct RasterU { eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f, proj: vec4f, jit: vec4f, mv: array<vec4f, 24> }
 @group(0) @binding(0) var<uniform> ru: RasterU;
 @group(0) @binding(1) var<storage, read> vpos: array<vec4f>;   // (pos, u)
 @group(0) @binding(2) var<storage, read> vnrm: array<vec4f>;   // (normal, v)
-@group(0) @binding(3) var<storage, read> vmat: array<u32>;    // material per vertex (indexed draw)
+@group(0) @binding(3) var<storage, read> vmat: array<u32>;    // material per vertex (indexed draw) | (mover + 1) << 16
 @group(0) @binding(4) var<storage, read> mats: array<vec4f>;   // 2 per material: baseColorFactor, (layer or -1, alpha cutoff or -1, -, -)
 @group(0) @binding(5) var base_tex: texture_2d_array<f32>;
 @group(0) @binding(6) var base_samp: sampler;
@@ -12,10 +15,16 @@ struct VOut { @builtin(position) pos: vec4f, @location(0) p: vec3f, @location(1)
 
 @vertex
 fn vs(@builtin(vertex_index) k: u32) -> VOut {
-  let a = vpos[k]; let b = vnrm[k];
+  let a = vpos[k]; let b = vnrm[k]; let mw = vmat[k];
   var o: VOut;
-  o.p = a.xyz; o.n = b.xyz; o.uv = vec2f(a.w, b.w); o.mat = vmat[k];
-  let d = a.xyz - ru.eye.xyz; let w = dot(d, ru.fw.xyz);
+  o.p = a.xyz; o.n = b.xyz; o.uv = vec2f(a.w, b.w); o.mat = mw & 0xffffu;
+  let mv = mw >> 16u;
+  if (mv > 0u) {
+    let r0 = ru.mv[3u * mv - 3u]; let r1 = ru.mv[3u * mv - 2u]; let r2 = ru.mv[3u * mv - 1u];
+    o.p = vec3f(dot(r0.xyz, a.xyz) + r0.w, dot(r1.xyz, a.xyz) + r1.w, dot(r2.xyz, a.xyz) + r2.w);
+    o.n = vec3f(dot(r0.xyz, b.xyz), dot(r1.xyz, b.xyz), dot(r2.xyz, b.xyz));
+  }
+  let d = o.p - ru.eye.xyz; let w = dot(d, ru.fw.xyz);
   let n = ru.proj.z; let f = ru.proj.w;
   o.pos = vec4f(dot(d, ru.rt.xyz) / (ru.proj.x * ru.proj.y) + ru.jit.x * w, dot(d, ru.up.xyz) / ru.proj.x + ru.jit.y * w, (w - n) * f / (f - n), w);
   return o;

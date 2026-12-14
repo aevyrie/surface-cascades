@@ -53,7 +53,7 @@ impl Prelude {
 }
 
 /// hit_direct's direct light at the hit (lookup.wgsl)
-const HIT_JOB: &str = "var R = direct_light_m(p, n, 0x1fffu);";
+const HIT_JOB: &str = "var R = direct_light_m(p, n, SH_LIFT, 0x1fffu);";
 
 /// A prelude whose hits defer their direct light to hit_jobs.wgsl: hit_direct records it instead.
 fn hit_jobs(prelude: String) -> String {

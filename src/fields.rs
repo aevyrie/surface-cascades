@@ -38,6 +38,9 @@ pub struct MeshSrc {
     pub positions: Vec<Vec3>,
     pub indices: Vec<[u32; 3]>,
     pub tri_mat: Vec<u16>,
+    /// shading normals and base-colour UVs per vertex (the raster G-buffer and the reference; empty: none)
+    pub normals: Vec<Vec3>,
+    pub uvs: Vec<[f32; 2]>,
 }
 
 pub struct Field {
@@ -837,6 +840,6 @@ impl MeshBuilder {
         self
     }
     pub fn build(&self, name: &str) -> MeshSrc {
-        MeshSrc { name: name.into(), positions: self.pos.clone(), indices: self.idx.clone(), tri_mat: self.mat.clone() }
+        MeshSrc { name: name.into(), positions: self.pos.clone(), indices: self.idx.clone(), tri_mat: self.mat.clone(), normals: vec![], uvs: vec![] }
     }
 }

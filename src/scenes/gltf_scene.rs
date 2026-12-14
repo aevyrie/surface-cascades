@@ -92,7 +92,7 @@ fn pose(i: usize) -> Pose {
 
 fn mesh(i: usize) -> MeshSrc {
     let m = &LOADED.get().expect("glTF scene not loaded").movers[i].mesh;
-    MeshSrc { name: m.name.clone(), positions: m.positions.clone(), indices: m.indices.clone(), tri_mat: m.tri_mat.clone() }
+    MeshSrc { name: m.name.clone(), positions: m.positions.clone(), indices: m.indices.clone(), tri_mat: m.tri_mat.clone(), normals: m.normals.clone(), uvs: m.uvs.clone() }
 }
 
 const POSE: [fn(&SceneTime) -> Pose; MAX_MOVERS] = [|_| pose(0), |_| pose(1), |_| pose(2), |_| pose(3), |_| pose(4), |_| pose(5), |_| pose(6), |_| pose(7)];
@@ -133,6 +133,40 @@ fn node_tris(node: &gltf::Node, xf: Mat4, bufs: &[gltf::buffer::Data]) -> Vec<([
         }
     }
     out
+}
+
+/// A mover's triangles in its node's frame, three vertices each, with the file's shading normals (zero where it has
+/// none) and base-colour UVs.
+fn node_local_mesh(node: &gltf::Node, bufs: &[gltf::buffer::Data]) -> MeshSrc {
+    let mut s = MeshSrc { name: node.name().unwrap_or("mover").to_string(), positions: vec![], indices: vec![], tri_mat: vec![], normals: vec![], uvs: vec![] };
+    let Some(mesh) = node.mesh() else { return s };
+    for prim in mesh.primitives() {
+        if prim.mode() != gltf::mesh::Mode::Triangles {
+            continue;
+        }
+        let m = prim.material();
+        let r = prim.reader(|b| Some(&bufs[b.index()]));
+        let Some(pos) = r.read_positions() else { continue };
+        let pos: Vec<Vec3> = pos.map(Vec3::from_array).collect();
+        let nrm: Vec<Vec3> = r.read_normals().map_or(vec![Vec3::ZERO; pos.len()], |n| n.map(|n| Vec3::from_array(n).normalize_or_zero()).collect());
+        let set = m.pbr_metallic_roughness().base_color_texture().map_or(0, |t| t.tex_coord());
+        let uv: Vec<[f32; 2]> = r.read_tex_coords(set).map_or(vec![[0.0; 2]; pos.len()], |t| t.into_f32().collect());
+        let idx: Vec<u32> = match r.read_indices() {
+            Some(i) => i.into_u32().collect(),
+            None => (0..pos.len() as u32).collect(),
+        };
+        for t in idx.chunks_exact(3) {
+            let k = s.positions.len() as u32;
+            for &i in t {
+                s.positions.push(pos[i as usize]);
+                s.normals.push(nrm[i as usize]);
+                s.uvs.push(uv[i as usize]);
+            }
+            s.indices.push([k, k + 1, k + 2]);
+            s.tri_mat.push(m.index().unwrap_or(0) as u16);
+        }
+    }
+    s
 }
 
 /// Rectangle spanned by planar triangles (the emitting ones), emitting along their normal.
@@ -210,12 +244,7 @@ pub fn scene(path: &str) -> Scene {
             // a mover: its triangles in its own frame, posed by the animation (rest pose for now)
             assert!(movers.len() < MAX_MOVERS, "more than {MAX_MOVERS} animated nodes");
             let local = node_tris(&node, Mat4::IDENTITY, &bufs);
-            let mut src = MeshSrc { name: node.name().unwrap_or("mover").to_string(), positions: vec![], indices: vec![], tri_mat: vec![] };
-            for (k, t) in local.iter().enumerate() {
-                src.positions.extend(t.0);
-                src.indices.push([3 * k as u32, 3 * k as u32 + 1, 3 * k as u32 + 2]);
-                src.tri_mat.push(t.1 as u16);
-            }
+            let src = node_local_mesh(&node, &bufs);
             let tagged = node.extras().as_ref().is_some_and(|x| x.get().contains("\"sphere\""));
             let light = tagged.then(|| {
                 let em: Vec<Vec3> = local.iter().filter(|t| t.2.max_element() > 0.0).flat_map(|t| t.0).collect();

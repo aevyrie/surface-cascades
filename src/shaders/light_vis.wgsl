@@ -168,7 +168,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let m = select(dm, (1u << VIS_N_LIGHTS) - 1u, due);
   if (m == 0u) { return; }
   g_vis_rec = true; g_vis_all = true;
-  _ = direct_light_m(P, g_pn[lvl.num.y + k].xyz, m);
+  _ = direct_light_m(P, g_pn[lvl.num.y + k].xyz, SH_LIFT, m);
   g_vis_rec = false; g_vis_all = false;
   for (var j = 0u; j < 4u; j++) {
     var v = unpack4x8unorm(g_need[vis_at(k, 4 + i32(j))]);

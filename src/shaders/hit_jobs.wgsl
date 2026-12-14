@@ -30,7 +30,7 @@ fn hit_jobs(li: u32) -> vec3f {
   if (o < 64u) {
     let pn = w_jpn[li];
     g_vis_in = w_jv[li]; g_vis_use = w_ju[li];
-    w_je[o] = vec4f(direct_light_m(pn[0].xyz, pn[1].xyz, 0x1fffu), 0.);
+    w_je[o] = vec4f(direct_light_m(pn[0].xyz, pn[1].xyz, SH_LIFT, 0x1fffu), 0.);
     g_vis_use = 0u;
   }
   workgroupBarrier();

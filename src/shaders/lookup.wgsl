@@ -418,13 +418,18 @@ fn vis_word(ro: vec3f) -> vec2u {
 }
 // light i is proved blocked at w's probe, tested no earlier than the light last moved (frame `moved`)
 fn vis_blocked(w: vec2u, i: u32, moved: f32) -> bool { return (w.x & (1u << i)) != 0u && w.y >= u32(moved); }
-fn direct_light(p: vec3f, n: vec3f) -> vec3f { return direct_light_m(p, n, 0x1fffu); }
-// direct_light from the lights in `mask` (bits: sphere lights 0-7, sun 8, rectangles 9-12)
+// Shadow rays start `lift` above the shading point along its normal: SH_LIFT for points on the distance field's own
+// surface (ray hits, probes), the field's hit tolerance and then some; a primary hit lies on the exact surface, which
+// the field may place up to half a voxel off (frame.bias), so its rays start that much higher (view.wgsl px_lift).
+const SH_LIFT: f32 = .01;
+fn direct_light(p: vec3f, n: vec3f, lift: f32) -> vec3f { return direct_light_m(p, n, lift, 0x1fffu); }
+// direct_light from the lights in `mask` (bits: sphere lights 0-7, sun 8, rectangles 9-12): irradiance at p for
+// normal n, each light's shadow marched from p + n * lift toward its centre.
 // One loop over the sun (k = 0), the sphere lights and the rectangles, so all share one soft_shadow call site (GPU
 // compilers inline every call). Each light adds K * (s * shadow).
-fn direct_light_m(p: vec3f, n: vec3f, mask: u32) -> vec3f {
+fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   if (frame.direct == 0u || mask == 0u) { return vec3f(0.); }
-  var E = vec3f(0.); let ro = p + n * .01;
+  var E = vec3f(0.); let ro = p + n * lift;
   if (g_vis_rec) { g_vis = array<f32, 13>(); g_vis_ok = true; }
   var vw = vec2u(0u); if (g_vis_use == 0u) { vw = vis_word(ro); }
   let nl = min(frame.num_lights, MAX_LIGHTS);
@@ -446,7 +451,8 @@ fn direct_light_m(p: vec3f, n: vec3f, mask: u32) -> vec3f {
       let Ei = frame.light_col[i].xyz * f;
       let w = select(smoothstep(LIGHT_CUT, 2. * LIGHT_CUT, dot(Ei, vec3f(.2126, .7152, .0722))), 1., g_vis_all);
       if (w <= 0. || vis_blocked(vw, i, frame.light_col[i].w)) { continue; }
-      K = Ei; s = w; tmax = max(D - R, .01); tan_a = sin_a / sqrt(1. - sin_a * sin_a); skip = (VSKIP & 2u) != 0u; slot = i32(i);
+      let lr = frame.light_pos_r[i].xyz - ro; let Dr = length(lr); l = lr / Dr;
+      K = Ei; s = w; tmax = max(Dr - R, .01); tan_a = sin_a / sqrt(1. - sin_a * sin_a); skip = (VSKIP & 2u) != 0u; slot = i32(i);
     } else {
       // rectangles: shadowed toward the centre, with the penumbra of a disc of the same area (radius re). The cone
       // stops where its rim is still re above the rectangle's plane: the surface the rectangle lies in would
@@ -456,7 +462,7 @@ fn direct_light_m(p: vec3f, n: vec3f, mask: u32) -> vec3f {
       let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
       let f = select(rect_illum(p, n, c, e1, e2), 1., g_vis_all);
       if (f <= 0.) { continue; }
-      let lv = c + .5 * (e1 + e2) - p; let D = length(lv); l = lv / D;
+      let lv = c + .5 * (e1 + e2) - ro; let D = length(lv); l = lv / D;
       let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
       let clear = min(re / max(abs(dot(l, a)) / la, .1), .5 * D);
       if (vis_blocked(vw, 9u + i, frame.rects[4u * i + 3u].w)) { continue; }
@@ -513,7 +519,7 @@ fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
       g_vis_use = 0x1fffu;
     }
   }
-  var R = direct_light_m(p, n, 0x1fffu);
+  var R = direct_light_m(p, n, SH_LIFT, 0x1fffu);
   g_vis_use = 0u;
   return R;
 }

@@ -151,7 +151,8 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
             println!("mat {i:>3} {:<28} alb {:.3?} rough {:.3} metal {:.3}", m.name, m.albedo.to_array(), m.rough, m.metal);
         }
     }
-    let raster = Some(crate::raster::RasterData::from_mesh(&mesh));
+    let raster_movers: Vec<_> = scene.movers.iter().filter_map(|m| Some(((m.mesh?)(), m.pose))).take(crate::raster::MAX_MV).collect();
+    let raster = Some(crate::raster::RasterData::from_mesh(&mesh, &raster_movers));
     if o.mode == "clipmap" {
         let mut p = clipmap_provider(scene, &mesh, &outside, o);
         p.mesh_mats = mesh_mats;
@@ -408,7 +409,7 @@ fn clipmap_provider(scene: &Scene, mesh: &crate::mesh::TriMesh, outside: &[Vec3]
                 }
                 let (lo, hi) = pos.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), p| (a.min(*p), b.max(*p)));
                 let h = ht.min((ht / 4.0).max((hi - lo).max_element() / 24.0));
-                let src = MeshSrc { name: part.name.clone(), positions: pos, indices: idx, tri_mat: mesh.tri_mat[part.tri0..part.tri0 + part.n_tri].to_vec() };
+                let src = MeshSrc { name: part.name.clone(), positions: pos, indices: idx, tri_mat: mesh.tri_mat[part.tri0..part.tri0 + part.n_tri].to_vec(), normals: vec![], uvs: vec![] };
                 srcs.push((src, h, outside.iter().map(|p| rt * (*p - t)).collect(), false));
                 part_tris += part.n_tri;
                 if let Some(k) = key {

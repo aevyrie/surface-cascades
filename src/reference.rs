@@ -331,8 +331,7 @@ impl Reference {
                 let (a, b) = (r.vp[i as usize], r.vn[i as usize]);
                 (Vec3::new(a[0], a[1], a[2]), Vec3::new(b[0], b[1], b[2]), [a[3], b[3]])
             };
-            let tris: Vec<Tri> = r
-                .index
+            let tris: Vec<Tri> = r.index[..3 * r.n_tri as usize]
                 .chunks_exact(3)
                 .map(|ix| {
                     let [(p0, n0, t0), (p1, n1, t1), (p2, n2, t2)] = [v(ix[0]), v(ix[1]), v(ix[2])];
@@ -359,7 +358,8 @@ impl Reference {
                 .map(|ix| {
                     let p = ix.map(|i| src.positions[i as usize]);
                     let f = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
-                    Tri { p, n: [f; 3], uv: [[0.0; 2]; 3], mat: m.mat as u32 }
+                    let n = ix.map(|i| src.normals.get(i as usize).copied().filter(|n| n.length_squared() > 0.0).unwrap_or(f));
+                    Tri { p, n, uv: [[0.0; 2]; 3], mat: m.mat as u32 }
                 })
                 .collect();
             if tris.is_empty() {

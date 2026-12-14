@@ -144,7 +144,7 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
     let F = F0 + (1. - F0) * pow(1. - VoH, 5.);
     let E = frame.light_col[i].xyz * PI * L4.w * L4.w / (d * d) * NoL;
     var sh = 1.;
-    if (g_vis_ok) { sh = g_vis[i]; } else if (trace(p + n * .01, l, 0., d - L4.w - .02) >= 0.) { continue; }
+    if (g_vis_ok) { sh = g_vis[i]; } else if (trace(p + n * px_lift(), l, 0., d - L4.w - .02) >= 0.) { continue; }
     acc += D * vis * F * E * (sh * wt);
   }
   for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
@@ -156,13 +156,13 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
     if (dot(S, S) <= 0.) { continue; }
     // shadowed like its diffuse term (the pixel's soft shadow toward the centre) while the centre is above the horizon
     var sh = 1.;
-    if (dot(n, l) > 0.) { if (g_vis_ok) { sh = g_vis[9u + i]; } else if (trace(p + n * .01, l, 0., d - .02) >= 0.) { continue; } }
+    if (dot(n, l) > 0.) { if (g_vis_ok) { sh = g_vis[9u + i]; } else if (trace(p + n * px_lift(), l, 0., d - .02) >= 0.) { continue; } }
     acc += frame.rects[4u * i + 3u].xyz * S * (sh * wt);
   }
   if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) {
     let l = normalize(frame.sun_dir.xyz); let NoL = dot(n, l);
     var sh = 1.;
-    if (g_vis_ok) { sh = g_vis[8]; } else if (NoL > 0. && trace(p + n * .01, l, 0., frame.t_max) >= 0.) { sh = 0.; }
+    if (g_vis_ok) { sh = g_vis[8]; } else if (NoL > 0. && trace(p + n * px_lift(), l, 0., frame.t_max) >= 0.) { sh = 0.; }
     if (NoL > 0. && sh > 0.) {
       let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
       let dd = NoH * NoH * (a * a - 1.) + 1.; let D = a * a / (PI * dd * dd);
@@ -460,7 +460,7 @@ const PRIMARY: u32 = 0u;
 // ---- primary visibility ------------------------------------------------------------------------------------------
 // 0: exact scene_static ∪ scene_dynamic (the solver may use a baked field; the viewer doesn't)
 // 1: the SDF provider's map/trace (what GI rays see)
-// 2: rasterised mesh G-buffer + raymarched scene_dynamic, depth-tested against the raster
+// 2: rasterised mesh G-buffer (static mesh and mesh movers)
 fn v_map(p: vec3f) -> vec2f { return op_u(scene_static(p), scene_dynamic(p)); }
 fn v_nrm(p: vec3f) -> vec3f {
   let e = vec2f(.0005, 0.);
@@ -470,16 +470,6 @@ fn v_trace(ro: vec3f, rd: vec3f, tmax: f32) -> f32 {
   var t = 0.;
   for (var i = 0; i < 256; i++) { let d = v_map(ro + rd * t).x; if (d < .0005 * max(1., t)) { return t; } t += d; if (t > tmax) { return -1.; } }
   return t;
-}
-fn d_nrm(p: vec3f) -> vec3f {
-  let e = vec2f(.0005, 0.);
-  return normalize(vec3f(scene_dynamic(p + e.xyy).x - scene_dynamic(p - e.xyy).x, scene_dynamic(p + e.yxy).x - scene_dynamic(p - e.yxy).x,
-                         scene_dynamic(p + e.yyx).x - scene_dynamic(p - e.yyx).x));
-}
-fn d_trace(ro: vec3f, rd: vec3f, tmax: f32) -> f32 {
-  var t = 0.;
-  for (var i = 0; i < 128; i++) { let d = scene_dynamic(ro + rd * t).x; if (d < .0005 * max(1., t)) { return t; } t += d; if (t > tmax) { return -1.; } }
-  return -1.;
 }
 struct Hit { p: vec3f, n: vec3f, id: f32, ok: bool }
 var<private> g_alb: vec3f;
@@ -495,9 +485,6 @@ fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
     h.p = ro + rd * t; h.id = v_map(h.p).y; h.n = v_nrm(h.p); h.ok = true; return h;
   }
   let g = textureLoad(gb_pos, px, 0); let gn = textureLoad(gb_nrm, px, 0);
-  let tr = select(frame.t_max, length(g.xyz - ro), gn.w > 0.);
-  let td = d_trace(ro, rd, tr);
-  if (td >= 0.) { h.p = ro + rd * td; h.id = scene_dynamic(h.p).y; h.n = d_nrm(h.p); h.ok = true; return h; }
   if (gn.w <= 0.) { return h; }
   h.p = g.xyz; h.n = gn.xyz; h.id = g.w; h.ok = true;
   let ga = textureLoad(gb_alb, px, 0); g_has_alb = ga.w > .5; g_alb = ga.rgb;
@@ -509,6 +496,10 @@ fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
 // reflection rays, as the reference at --ref-depth 1 sees it. frame.gi = 0 (setting `gi`) shades the same way at
 // runtime; near_indirect still runs then, so the near-field history stays current for turning GI back on.
 const DIRECT_ONLY: bool = (VSKIP & 16384u) != 0u;
+// A primary hit is on the exact surface (the mesh's position and interpolated normal): direct light and its highlights
+// are evaluated there. Its shadow rays start px_lift() above it, since the distance field they march may place the
+// surface up to half a voxel (frame.bias) off; the probe and near-field lookups use the offset point pn.
+fn px_lift() -> f32 { return frame.bias + SH_LIFT; }
 fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>) -> vec3f {
   var mat = material(p, id);
   if (g_has_alb) { mat.alb = g_alb; }
@@ -517,7 +508,7 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   var E = vec3f(0.);
   if (!DIRECT_ONLY) { E = near_indirect(p, pn, n); }
   if (!gi) { E = vec3f(0.); }
-  g_vis_rec = true; E += direct_light(pn, n); g_vis_rec = false;
+  g_vis_rec = true; E += direct_light(p, n, px_lift()); g_vis_rec = false;
   *spec_out = vec3f(0.);
   if ((mat.metal < .01 && mat.rough > .95) || (VSKIP & 16u) != 0u) { return mat.em + mat.alb / PI * E; }   // plain Lambert
   let V = -rd; let NoV = max(dot(n, V), 1e-3);
@@ -526,7 +517,7 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   let kd = mat.alb * (1. - mat.metal) * (1. - (.04 * ab.x + ab.y));               // energy left for the diffuse lobe
   var Li = vec3f(0.);
   if (gi) { Li = spec_radiance(pn, n, reflect(rd, n), mat.rough); }
-  *spec_out = spec_w * Li + direct_spec(pn, n, V, F0, mat.rough);
+  *spec_out = spec_w * Li + direct_spec(p, n, V, F0, mat.rough);
   return mat.em + kd / PI * E + *spec_out;
 }
 fn hue(h: f32) -> vec3f { return clamp(abs(fract(h + vec3f(0., 2. / 3., 1. / 3.)) * 6. - 3.) - 1., vec3f(0.), vec3f(1.)); }
@@ -558,8 +549,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var c: vec3f; var sp: vec3f;
   switch (DBG) {
     case 1u: { c = near_indirect(p, pb, n) / PI; }
-    case 2u: { c = (near_indirect(p, pb, n) + direct_light(pb, n)) / PI; }
-    case 3u: { c = direct_light(pb, n) / PI; }
+    case 2u: { c = (near_indirect(p, pb, n) + direct_light(p, n, px_lift())) / PI; }
+    case 3u: { c = direct_light(p, n, px_lift()) / PI; }
     case 4u: { _ = shade(p, rd, n, m.y, &sp); c = sp; }
     case 5u: {
       let pn = probe_normal_at(pb);

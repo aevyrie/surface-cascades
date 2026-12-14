@@ -21,8 +21,9 @@ The scene is a signed distance field (SDF): `scene_static` ∪ `scene_dynamic` f
 rays sphere-trace an approximation of it: a baked volume of voxel size h (the scene's glTF mesh at h = s₀/1.5625,
 what the level-0 probes resolve; empty space that reaches none of the scene's probe volumes, such as the outside of
 a closed shell, is baked solid, as is space between coincident faces of touching solids; the analytic furnace test baked from its SDF), or a clipmap of mesh fields. Primary visibility is
-exact: the raster G-buffer for meshes (analytic SDF tracing for the furnace), through a sub-pixel offset that
-changes every frame (Antialiasing).
+exact: the raster G-buffer for meshes, moving ones drawn from their own triangles at the current pose (analytic SDF
+tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A pixel's surface point
+and shading normal are the mesh's: its position and interpolated vertex normal.
 
 - **E1, SDF approximation.** Hits and normals are off by O(h). Walls thinner than about 2h open or close, which
   causes leaks or false occlusion.
@@ -220,7 +221,10 @@ box-filtered over each reference texel.
 
 ## Direct light
 
-Sphere lights, rectangle lights and the sun are shaded analytically with SDF soft shadows (cone sphere-tracing). The
+Sphere lights, rectangle lights and the sun are shaded analytically with SDF soft shadows (cone sphere-tracing). A
+pixel's irradiance and highlights are evaluated at its exact surface point and normal; only the shadow march, which
+runs in the distance field, starts above it: by half a voxel (the field may place the surface that far off) plus the
+1 cm lift that points on the field's own surface (ray hits, probes) use. The
 sun's cone has its angular diameter, from the light node's extras {"sun_angle": radians} (glTF has no sun size; Cycles
 reads the same value), the real sun's 0.53° by default. The
 march places the nearest occluder's edge across the light's disc, signed in units of the cone's radius, and the

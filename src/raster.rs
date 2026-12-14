@@ -2,17 +2,23 @@
 //! scenes. Vertex pulling from storage buffers; writes world position + material id, normal + valid flag, and
 //! textured base colour into three targets (position rgba32f, normal and albedo rgba16f: WebGPU's 32 bytes per sample)
 //! that the view pass reads per pixel.
+//! Mesh movers are drawn too, from their triangles in their own frame, posed every frame (RasterU.mv): every
+//! surface the view shades has the mesh's own position and interpolated normal.
 //! Base-colour textures: one sRGB 2D array, every image resized to a common square size (512/256/128 by count),
 //! mipmapped on the CPU, anisotropic filtering.
 
+use crate::fields::MeshSrc;
 use crate::gpu_util::*;
 use crate::mesh::TriMesh;
+use crate::scenes::{Pose, SceneTime};
 use bevy::math::{UVec2, Vec3};
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 
 /// CPU-side raster payload (built in the main world, uploaded in the render world).
 const CLUSTER: u32 = 512;
+/// mesh movers drawn (RasterU.mv; raster.wgsl MAXMV)
+pub const MAX_MV: usize = 8;
 
 static SMALL_CULL: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| std::env::var("RASTER_SMALL").ok().and_then(|v| v.parse().ok()));
 
@@ -32,10 +38,14 @@ pub struct RasterData {
     pub vmat: Vec<u32>,
     /// 3 per triangle, in cluster order
     pub index: Vec<u32>,
+    /// static triangles: [0, n_tri) of the index buffer; the movers' follow
     pub n_tri: u32,
-    /// per triangle (i0, i1, i2, material)
     /// triangles [0, n_opaque) have no alpha cutoff (sorted first)
     pub n_opaque: u32,
+    /// the movers' triangles: [n_tri, mv_tri[0]) opaque, [mv_tri[0], mv_tri[1]) alpha-masked
+    pub mv_tri: [u32; 2],
+    /// pose of each mover (vertex material word bits 16+: mover index + 1)
+    pub mv_poses: Vec<fn(&SceneTime) -> Pose>,
     /// spatially coherent triangle ranges with bounding spheres (frustum culling); none straddles n_opaque
     pub clusters: Vec<Cluster>,
     /// per material (baseColorFactor), (texture layer or -1, alpha cutoff or -1, 0, 0)
@@ -46,7 +56,8 @@ pub struct RasterData {
 }
 
 impl RasterData {
-    pub fn from_mesh(m: &TriMesh) -> Self {
+    /// `movers`: the mesh movers' triangles in their own frame and their poses (at most MAX_MV).
+    pub fn from_mesh(m: &TriMesh, movers: &[(MeshSrc, fn(&SceneTime) -> Pose)]) -> Self {
         let t0 = bevy::platform::time::Instant::now();
         // smooth normals (area-weighted) where the file has none
         let mut sn = vec![Vec3::ZERO; m.positions.len()];
@@ -190,9 +201,38 @@ impl RasterData {
             }
             *ix = remap[v];
         }
-        let (vp, vn, vmat) = (vp2, vn2, vmat2);
-        println!("raster: {} triangles, {} alpha-masked, {} clusters; {dup} vertices duplicated (shared across materials)", tri.len(), tri.len() - n_opaque as usize, clusters.len());
-        Self { vp, vn, vmat, index, mats, tex_size: s, layers, n_opaque, clusters, n_tri: tri.len() as u32 }
+        let (mut vp, mut vn, mut vmat) = (vp2, vn2, vmat2);
+        // movers: three vertices per triangle, in the mover's frame; material word = material | (mover + 1) << 16.
+        // Opaque triangles first, as for the static ones.
+        assert!(movers.len() <= MAX_MV, "more than {MAX_MV} mesh movers");
+        let mut mv_tris: Vec<(bool, u32)> = vec![];
+        for (k, (s, _)) in movers.iter().enumerate() {
+            for (t, &mt) in s.indices.iter().zip(&s.tri_mat) {
+                let v0 = vp.len() as u32;
+                for &i in t {
+                    let (p, n) = (s.positions[i as usize], s.normals.get(i as usize).copied().unwrap_or(Vec3::ZERO));
+                    let uv = s.uvs.get(i as usize).copied().unwrap_or([0.0, 0.0]);
+                    vp.push([p.x, p.y, p.z, uv[0]]);
+                    vn.push([n.x, n.y, n.z, uv[1]]);
+                    vmat.push(mt as u32 | (k as u32 + 1) << 16);
+                }
+                mv_tris.push((mats.get(mt as usize).is_some_and(|m| m[5] >= 0.0), v0));
+            }
+        }
+        mv_tris.sort_by_key(|t| t.0);
+        let n_tri = tri.len() as u32;
+        let mv_opaque = n_tri + mv_tris.iter().take_while(|t| !t.0).count() as u32;
+        index.extend(mv_tris.iter().flat_map(|&(_, v0)| [v0, v0 + 1, v0 + 2]));
+        let mv_tri = [mv_opaque, n_tri + mv_tris.len() as u32];
+        println!(
+            "raster: {} triangles, {} alpha-masked, {} clusters; {dup} vertices duplicated (shared across materials); {} mover triangles",
+            tri.len(),
+            tri.len() - n_opaque as usize,
+            clusters.len(),
+            mv_tris.len()
+        );
+        let mv_poses = movers.iter().map(|m| m.1).collect();
+        Self { vp, vn, vmat, index, mats, tex_size: s, layers, n_opaque, clusters, n_tri, mv_tri, mv_poses }
     }
 }
 
@@ -207,6 +247,8 @@ pub struct RasterU {
     pub proj: [f32; 4],
     /// xy: TAA sample offset in normalized device coordinates
     pub jit: [f32; 4],
+    /// per mover: world-from-local rows (rotation | translation); all zero while it is off
+    pub mv: [[f32; 4]; 3 * MAX_MV],
 }
 
 /// position + material id, normal, albedo + textured flag
@@ -219,6 +261,8 @@ pub struct RasterPass {
     pub u: wgpu::Buffer,
     n_tri: u32,
     n_opaque: u32,
+    mv_tri: [u32; 2],
+    mv_poses: Vec<fn(&SceneTime) -> Pose>,
     ib: wgpu::Buffer,
     clusters: Vec<Cluster>,
     /// visible triangle ranges this frame (merged), from cull()
@@ -381,7 +425,21 @@ impl RasterPass {
             (mk("raster opaque", "fs_opaque", true, C::Less, CW::ALL), mk("raster masked", "fs", true, C::Less, CW::ALL))
         });
         let all = vec![(0, d.n_tri)];
-        Self { pipes, bg, u, ib, n_tri: d.n_tri, n_opaque: d.n_opaque, clusters: d.clusters.clone(), draw: all, base_tex: tv.clone() }
+        Self { pipes, bg, u, ib, n_tri: d.n_tri, n_opaque: d.n_opaque, mv_tri: d.mv_tri, mv_poses: d.mv_poses.clone(), clusters: d.clusters.clone(), draw: all, base_tex: tv.clone() }
+    }
+
+    /// The movers' world-from-local rows at time t (RasterU.mv).
+    pub fn mover_rows(&self, t: &SceneTime) -> [[f32; 4]; 3 * MAX_MV] {
+        let mut mv = [[0.0; 4]; 3 * MAX_MV];
+        for (k, pose) in self.mv_poses.iter().enumerate() {
+            let p = pose(t);
+            if p.on {
+                for r in 0..3 {
+                    mv[3 * k + r] = p.rot.row(r).extend(p.pos[r]).to_array();
+                }
+            }
+        }
+        mv
     }
 
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer, g: &GBuffer) {
@@ -412,12 +470,15 @@ impl RasterPass {
         // ranges never straddle n_opaque (clusters don't, and merging stops there)
         let (opaque, masked): (Vec<(u32, u32)>, Vec<(u32, u32)>) = self.draw.iter().partition(|r| r.0 < self.n_opaque);
         let skip = std::env::var("RASTER_SKIP").unwrap_or_default();
-        for &(a, b) in &opaque {
-            if skip != "opaque" { pass.draw_indexed(3 * a..3 * b, 0, 0..1); }
+        // movers: drawn whole (a few clusters at most), after the static triangles
+        let mv_opaque = (self.n_tri, self.mv_tri[0]);
+        let mv_masked = (self.mv_tri[0], self.mv_tri[1]);
+        for &(a, b) in opaque.iter().chain([&mv_opaque]) {
+            if skip != "opaque" && b > a { pass.draw_indexed(3 * a..3 * b, 0, 0..1); }
         }
         pass.set_pipeline(&pipe_masked);
-        for &(a, b) in &masked {
-            if skip != "masked" { pass.draw_indexed(3 * a..3 * b, 0, 0..1); }
+        for &(a, b) in masked.iter().chain([&mv_masked]) {
+            if skip != "masked" && b > a { pass.draw_indexed(3 * a..3 * b, 0, 0..1); }
         }
     }
 
