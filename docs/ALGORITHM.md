@@ -299,8 +299,9 @@ the two.
   silhouette); detail on a hit surface, such as a shadow edge, stays sharp over a footprint up to about 1.7 s₀.
   Beyond t_c the blur is level c's bilinear texel, a tent rather than the GGX shape, with the parallax of E4.
   Beyond t_c, a rectangle light's highlight is GGX integrated over its polygon with linearly transformed cosines
-  (Heitz et al. 2016; the fitted tables bevy_pbr ships), shadowed by one ray toward its centre; a sphere light's is
-  GGX widened by its angular radius (roughness α + r / 2d).
+  (Heitz et al. 2016; the fitted tables bevy_pbr ships); a sphere light's is GGX widened by its angular radius
+  (roughness α + r / 2d). Both take the pixel's own soft shadow toward the light's centre, the one its diffuse term
+  uses.
 
 ## Feedback
 

@@ -154,8 +154,10 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
     let wt = lobe_far(d); if (wt <= 0.) { continue; }
     let S = ltc_rect(p, n, V, F0, rough, frame.rects[4u * i].xyz, e1, e2);
     if (dot(S, S) <= 0.) { continue; }
-    if (dot(n, l) > 0. && trace(p + n * .01, l, 0., d - .02) >= 0.) { continue; }
-    acc += frame.rects[4u * i + 3u].xyz * S * wt;
+    // shadowed like its diffuse term (the pixel's soft shadow toward the centre) while the centre is above the horizon
+    var sh = 1.;
+    if (dot(n, l) > 0.) { if (g_vis_ok) { sh = g_vis[9u + i]; } else if (trace(p + n * .01, l, 0., d - .02) >= 0.) { continue; } }
+    acc += frame.rects[4u * i + 3u].xyz * S * (sh * wt);
   }
   if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) {
     let l = normalize(frame.sun_dir.xyz); let NoL = dot(n, l);

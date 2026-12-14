@@ -361,9 +361,9 @@ fn rect_illum(p: vec3f, n: vec3f, c: vec3f, e1: vec3f, e2: vec3f) -> f32 {
   return .5 * abs(s);
 }
 // Irradiance from the sun, sphere lights and rectangle lights, with SDF soft shadows (frame.direct = 0 turns it off for debugging).
-// The view pass records the pixel's own shadow factors (lights 0..7, sun at 8) so direct_spec reuses them instead of
+// The view pass records the pixel's own shadow factors (sphere lights 0-7, sun 8, rectangles 9-12) so direct_spec reuses them instead of
 // tracing a second, hard shadow ray per light (g_vis_rec around the pixel's call; g_vis_ok once recorded).
-var<private> g_vis: array<f32, 9>;
+var<private> g_vis: array<f32, 13>;
 var<private> g_vis_rec: bool = false;
 var<private> g_vis_ok: bool = false;
 const LIGHT_CUT: f32 = .004;
@@ -408,7 +408,7 @@ fn direct_light(p: vec3f, n: vec3f) -> vec3f { return direct_light_m(p, n, 0x1ff
 fn direct_light_m(p: vec3f, n: vec3f, mask: u32) -> vec3f {
   if (frame.direct == 0u || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * .01;
-  if (g_vis_rec) { g_vis = array<f32, 9>(); g_vis_ok = true; }
+  if (g_vis_rec) { g_vis = array<f32, 13>(); g_vis_ok = true; }
   let vw = vis_word(ro);
   let nl = min(frame.num_lights, MAX_LIGHTS);
   for (var k = 0u; k < 1u + nl + min(frame.num_rects.x, MAX_RECTS); k++) {
@@ -442,7 +442,7 @@ fn direct_light_m(p: vec3f, n: vec3f, mask: u32) -> vec3f {
       let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
       let clear = min(re / max(abs(dot(l, a)) / la, .1), .5 * D);
       if (vis_blocked(vw, 9u + i, frame.rects[4u * i + 3u].w)) { continue; }
-      K = frame.rects[4u * i + 3u].xyz; s = f; tmax = D - clear; tan_a = re / D; skip = (VSKIP & 2u) != 0u;
+      K = frame.rects[4u * i + 3u].xyz; s = f; tmax = D - clear; tan_a = re / D; skip = (VSKIP & 2u) != 0u; slot = i32(9u + i);
     }
     var sh = 1.; if (!skip) { sh = soft_shadow(ro, l, tmax, tan_a); }
     E += K * (s * sh);
