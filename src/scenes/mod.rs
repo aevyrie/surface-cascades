@@ -72,6 +72,8 @@ pub struct Lights {
     pub sun_dir: Vec3,
     /// irradiance on a surface facing the sun (0 = no sun)
     pub sun_col: Vec3,
+    /// the sun's angular diameter (radians)
+    pub sun_angle: f32,
     pub spheres: Vec<SphereLight>,
     /// at most MAX_RECTS (4) one-sided rectangular emitters, lit by next-event estimation like the spheres
     pub rects: Vec<RectLight>,

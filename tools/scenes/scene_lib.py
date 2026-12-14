@@ -159,14 +159,17 @@ def orbit_camera(name, target, yaw, pitch, dist, vfov_deg=70.0):
     return camera(name, tuple(target[i] + d[i] * dist for i in range(3)), target, vfov_deg)
 
 
-def sun(name, direction, irradiance):
-    """direction: toward the sun (y-up); irradiance: rgb W/m^2 on a surface facing it"""
+def sun(name, direction, irradiance, angle=math.radians(0.53)):
+    """direction: toward the sun (y-up); irradiance: rgb W/m^2 on a surface facing it; angle: angular diameter (radians),
+    the sun's 0.53 degrees by default. glTF has no sun size: it goes to the light node's extras {"sun_angle": radians},
+    which surface-rc and tools/cycles_ref.py read."""
     s = max(irradiance)
     l = bpy.data.lights.new(name, "SUN")
     l.energy = s
     l.color = tuple(x / s for x in irradiance)
-    l.angle = 0.0
+    l.angle = angle
     ob = bpy.data.objects.new(name, l)
+    ob["sun_angle"] = angle
     bpy.context.collection.objects.link(ob)
     d = B(direction).normalized()
     ob.rotation_euler = (-d).to_track_quat("-Z", "Y").to_euler()

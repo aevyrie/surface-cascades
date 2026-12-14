@@ -150,6 +150,8 @@ box-filtered over each reference texel.
 ## Direct light
 
 Sphere lights, rectangle lights and the sun are shaded analytically with SDF soft shadows (cone sphere-tracing). The
+sun's cone has its angular diameter, from the light node's extras {"sun_angle": radians} (glTF has no sun size; Cycles
+reads the same value), the real sun's 0.53° by default. The
 march places the nearest occluder's edge across the light's disc, signed in units of the cone's radius, and the
 visible fraction is the share of the disc that edge leaves, so the penumbra is centred on the geometric shadow edge.
 Where the ray toward the centre is clear, the edge is at the ray's closest approach to a surface (the outer half of

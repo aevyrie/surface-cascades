@@ -26,6 +26,7 @@ struct Frame {
   rects: array<vec4f, 16>,              // rectangle lights: per light corner, e1, e2 (emitting toward e1 × e2), radiance
                                         // (its w = frame the rectangle last moved)
   num_rects: vec4u,                     // x = rectangle lights; y-w: dynamic lights (solver.rs vis_stamps)
+  sun_ext: vec4f,                       // x = tan of the sun's angular radius (its soft-shadow cone)
 }
 
 struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }

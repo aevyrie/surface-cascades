@@ -370,7 +370,7 @@ fn direct_light_m(p: vec3f, n: vec3f, mask: u32) -> vec3f {
   let vw = vis_word(ro);
   if ((mask & 256u) != 0u && dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0. && !vis_blocked(vw, 8u, frame.sun_dir.w)) {
     let l = normalize(frame.sun_dir.xyz); let c = dot(n, l);
-    if (c > 0.) { var sh = 1.; if ((VSKIP & 1u) == 0u) { sh = soft_shadow(ro, l, 30., .02); } E += frame.sun_col.xyz * c * sh; if (g_vis_rec) { g_vis[8] = sh; } }
+    if (c > 0.) { var sh = 1.; if ((VSKIP & 1u) == 0u) { sh = soft_shadow(ro, l, 30., frame.sun_ext.x); } E += frame.sun_col.xyz * c * sh; if (g_vis_rec) { g_vis[8] = sh; } }
   }
   for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) {
     if ((mask & (1u << i)) == 0u) { continue; }

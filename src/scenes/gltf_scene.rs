@@ -200,6 +200,9 @@ pub fn scene(path: &str) -> Scene {
             if let gltf::khr_lights_punctual::Kind::Directional = l.kind() {
                 u.lights.sun_dir = xf.transform_vector3(Vec3::Z).normalize(); // the light shines along -z
                 u.lights.sun_col = Vec3::from_array(l.color()) * l.intensity();
+                // angular diameter: the light node's extras {"sun_angle": radians} (Blender's sun angle), else the sun's 0.53°
+                let ex = node.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok());
+                u.lights.sun_angle = ex.and_then(|x| x["sun_angle"].as_f64()).map_or(0.53f32.to_radians(), |a| a as f32);
             }
         }
         if animated[node.index()] && node.mesh().is_some() {

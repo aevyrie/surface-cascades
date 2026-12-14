@@ -42,6 +42,10 @@ for act in bpy.data.actions:
             ad = ob.animation_data_create()
             ad.action = act
             ad.action_slot = slot
+# sun size: glTF has none; the light node's extras {"sun_angle": radians} (tools/scenes/scene_lib.py sun)
+for o in sc.objects:
+    if o.type == "LIGHT" and o.data.type == "SUN":
+        o.data.angle = float(o.get("sun_angle", 0.00925))
 f = TIME_MS / 1000.0 * sc.render.fps / sc.render.fps_base
 sc.frame_set(int(f), subframe=f - int(f))
 
