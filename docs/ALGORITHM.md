@@ -219,7 +219,12 @@ split by distance at the start t_c of a cascade level c: the level whose directi
 bilinearly) is as wide as the lobe, c = log2(0.89 / 2.5 α), fractional, clamped to the level kept at the pixel. Beyond
 t_c the lobe reads level c's merged radiance in direction R; a fractional c interpolates both t_c and the radiance
 between the two levels around it. Over [0, t_c) a cone of half-angle 1.25 α is sphere-traced along R. A hit is shaded
-(emission, direct light with probe-interpolated visibility, cascade irradiance). A miss that passed within the cone's
+(emission, direct light with probe-interpolated visibility, cascade irradiance) with the material of the surface the
+ray meets: of the voxels around the hit, the one nearest a surface among those whose own surface faces the ray (the
+distance's slope along R at the voxel, from its neighbours of the same material, is negative). The field's own
+material lookup, the voxel nearest any surface, can name a surface that faces away: where an object rests on a floor,
+the gap between them is narrower than a voxel and its voxels hold both, so a mirror sphere would reflect the floor
+under it in its own material. A miss that passed within the cone's
 radius of a surface covers the lobe by the fraction 1 − smoothstep(0, 1, d / r) at its closest approach and takes the
 radiance of the surface there for that fraction. Since t_c · 0.89 / 2ᶜ ≈ 1.7 s₀ at every level, the traced cone ends
 where its footprint reaches the probes' resolution: a mirror traces to t_max (the sky beyond), and rougher lobes trace

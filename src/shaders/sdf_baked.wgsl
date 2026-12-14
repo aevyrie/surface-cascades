@@ -25,6 +25,39 @@ fn sdf_baked(p: vec3f) -> vec2f {
   }
   return vec2f(d, f32(id));
 }
+// Material id at a ray hit p, for a ray along rd: that of the surface the ray meets. sdf_baked's id (the voxel
+// nearest a surface) can be the material of a surface facing away from the ray: where two solids are closer than the
+// field resolves (an object resting on a surface), the voxels between them hold both, and the ray that met the floor
+// under the object would take the object's own material. So the id is the nearest voxel's among those whose own
+// surface faces the ray: the field's slope along rd at the voxel, from its neighbours of the same id (the distance to
+// one surface, smooth across the gap), is negative.
+fn vox_dm(c: vec3i) -> vec2f {
+  let k = clamp(c, vec3i(0), vec3i(textureDimensions(sdf_vol)) - 1);
+  return vec2f(textureLoad(sdf_vol, k, 0).r, f32(textureLoad(sdf_mat, k, 0).r));
+}
+// slope of the distance at voxel v (d, id) along an axis, from its neighbours a (+) and z (-) of the same id
+fn same_slope(v: vec2f, a: vec2f, z: vec2f) -> f32 {
+  if (a.y == v.y && z.y == v.y) { return .5 * (a.x - z.x); }
+  if (a.y == v.y) { return a.x - v.x; }
+  if (z.y == v.y) { return v.x - z.x; }
+  return 0.;
+}
+fn hit_id(p: vec3f, rd: vec3f) -> f32 {
+  let dy = scene_dynamic(p);
+  if (dy.x < sdf_vol_d(p)) { return dy.y; }
+  let b = vec3i(floor((p - frame.sdf_min.xyz) / frame.sdf_min.w - .5));
+  var best = 1e9; var id = -1.; var bd = 1e9; var idn = 0.;
+  for (var j = 0; j < 8; j++) {
+    let c = b + vec3i(j & 1, (j >> 1) & 1, j >> 2); let v = vox_dm(c);
+    if (abs(v.x) < bd) { bd = abs(v.x); idn = v.y; }
+    if (abs(v.x) >= best) { continue; }
+    let ex = vec3i(1, 0, 0); let ey = vec3i(0, 1, 0); let ez = vec3i(0, 0, 1);
+    let s = rd.x * same_slope(v, vox_dm(c + ex), vox_dm(c - ex)) + rd.y * same_slope(v, vox_dm(c + ey), vox_dm(c - ey))
+          + rd.z * same_slope(v, vox_dm(c + ez), vox_dm(c - ez));
+    if (s < 0.) { best = abs(v.x); id = v.y; }
+  }
+  return select(idn, id, id >= 0.);
+}
 fn mesh_material(id: f32) -> Material {
   let m = mesh_mat(u32(id + .5));
   return Material(m.alb_rough.rgb, m.em_metal.rgb, m.alb_rough.a, m.em_metal.a);

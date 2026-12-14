@@ -41,6 +41,34 @@ fn clip_id(p: vec3f, lv: i32) -> f32 {
   return id;
 }
 fn sdf_baked(p: vec3f) -> vec2f { var h: f32; var lv: i32; let d = clip_dh(p, &h, &lv); return vec2f(d, clip_id(p, lv)); }
+// Material id at a ray hit p, for a ray along rd: as sdf_baked.wgsl's hit_id, on the level lv voxels.
+fn clip_vox(lv: i32, c: vec3i) -> vec2f {
+  let s = c & vec3i(127);
+  return textureLoad(sdf_vol, vec3i(s.xy, lv * 129 + s.z), 0).rg;
+}
+fn same_slope(v: vec2f, a: vec2f, z: vec2f) -> f32 {
+  if (a.y == v.y && z.y == v.y) { return .5 * (a.x - z.x); }
+  if (a.y == v.y) { return a.x - v.x; }
+  if (z.y == v.y) { return v.x - z.x; }
+  return 0.;
+}
+fn hit_id(p: vec3f, rd: vec3f) -> f32 {
+  var h: f32; var lv: i32; sdf_in_map = true; let ds = clip_dh(p, &h, &lv); let dy = scene_dynamic(p); sdf_in_map = false;
+  if (dy.x < ds) { return dy.y; }
+  if (lv < 0) { return 0.; }
+  let b = vec3i(floor(p / su.clip_lv[lv].x - .5));
+  var best = 1e9; var id = -1.; var bd = 1e9; var idn = 0.;
+  for (var j = 0; j < 8; j++) {
+    let c = b + vec3i(j & 1, (j >> 1) & 1, j >> 2); let v = clip_vox(lv, c);
+    if (abs(v.x) < bd) { bd = abs(v.x); idn = v.y; }
+    if (abs(v.x) >= best) { continue; }
+    let ex = vec3i(1, 0, 0); let ey = vec3i(0, 1, 0); let ez = vec3i(0, 0, 1);
+    let s = rd.x * same_slope(v, clip_vox(lv, c + ex), clip_vox(lv, c - ex)) + rd.y * same_slope(v, clip_vox(lv, c + ey), clip_vox(lv, c - ey))
+          + rd.z * same_slope(v, clip_vox(lv, c + ez), clip_vox(lv, c - ez));
+    if (s < 0.) { best = abs(v.x); id = v.y; }
+  }
+  return select(idn, id, id >= 0.);
+}
 fn mesh_material(id: f32) -> Material {
   let m = mesh_mat(u32(id + .5));
   return Material(m.alb_rough.rgb, m.em_metal.rgb, m.alb_rough.a, m.em_metal.a);

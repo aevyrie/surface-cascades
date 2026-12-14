@@ -179,8 +179,8 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
 // level's texel trace to t_max (the sky beyond); lobes wider than level 0's are irradiance. Hits and the cone's
 // occluders keep is_direct_light emission: lights within the traced interval reflect through the cone, and
 // direct_spec gives the highlights of those beyond it (lobe_far).
-fn lobe_hit(q: vec3f) -> vec3f {
-  let m = map(q); let mat = material(q, m.y);
+fn lobe_hit(q: vec3f, rd: vec3f) -> vec3f {
+  let mat = material(q, hit_id(q, rd));
   var L = mat.em;
   if (dot(mat.alb, mat.alb) > 0.) {
     let nq = calc_n(q); let qn = q + nq * .01;
@@ -217,10 +217,10 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
       t += max(d, .001);
       if (t >= t_end) { break; }
     }
-    if (hit) { L = lobe_hit(ro + R * t); }
+    if (hit) { L = lobe_hit(ro + R * t, R); }
     else if (hmin < 1.) {
-      let q = ro + R * tq; let cov = 1. - smoothstep(0., 1., hmin);
-      L = mix(Lb, lobe_hit(q - calc_n(q) * dq), cov);
+      let q = ro + R * tq; let cov = 1. - smoothstep(0., 1., hmin); let nq = calc_n(q);
+      L = mix(Lb, lobe_hit(q - nq * dq, -nq), cov);
     }
   }
   if (lf < 0.) { L = mix(L, irr_at(p, n, false) / PI, -lf); }
