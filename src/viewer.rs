@@ -1277,7 +1277,12 @@ fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &
     let res = shared.0.lock().unwrap().res;
     let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
     let p = perf.0.lock().unwrap();
-    println!("PERF {} {}x{} fps {:.1} gpu_total_ms {:.3}", cfg.scene_name, res.x, res.y, fps, p.total_ms);
+    println!("PERF {} {}x{} fps {:.1} gpu_total_ms {:.3} gpu_span_ms {:.3}", cfg.scene_name, res.x, res.y, fps, p.total_ms, p.span_ms);
+    if std::env::var_os("PERF_TRACE").is_some() {
+        for (l, a, b) in &p.trace {
+            println!("TRACE  {l:<16} {a:>8.3} {b:>8.3}");
+        }
+    }
     for ((_, label), ms) in &p.passes {
         println!("PERF   {label:<12} {ms:>8.3} ms");
     }

@@ -3,6 +3,11 @@
 //! Each GI pass is its own compute pass with `timestamp_writes`, which only needs
 //! `Features::TIMESTAMP_QUERY` (works on Metal, unlike timestamps inside passes/encoders).
 //! Results go through a small ring of readback buffers, so they lag a frame or two.
+//!
+//! A frame's timestamps are resolved by the next frame, from the other of two query sets. On Metal the resolve is a
+//! blit in the same command buffer that does not wait for the counter samples of the passes before it: resolved in
+//! their own frame, the last pass's samples could still be the previous frame's, and its time read as anything up to
+//! a frame. One frame later every sample has long been written.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -24,6 +29,10 @@ pub struct PerfData {
     /// (a conditional pass, an overlay, a debug view)
     ema: std::collections::HashMap<(String, usize), f64>,
     pub total_ms: f64,
+    /// EMA of the frame's span: first pass's start to last pass's end (diagnostic: passes that overlap or wait)
+    pub span_ms: f64,
+    /// the last timed frame's passes as (label, start, end) in ms from the frame's first start (PERF_TRACE)
+    pub trace: Vec<(String, f64, f64)>,
     pub samples: u64,
     /// GPU frames timed during a benchmark warm-up
     pub warm_samples: u32,
@@ -49,10 +58,14 @@ struct Slot {
 }
 
 pub struct GpuTimer {
-    qs: Option<wgpu::QuerySet>,
+    /// two query sets: this frame writes qs[cur], and resolves the previous frame's (qs[1 - cur], `prev`)
+    qs: Vec<wgpu::QuerySet>,
+    cur: usize,
     resolve: Option<wgpu::Buffer>,
     slots: Vec<Slot>,
     labels: Vec<String>,
+    /// the previous frame's labels and benchmark phase, resolved this frame
+    prev: (Vec<String>, u8),
     period_ns: f32,
 }
 
@@ -62,11 +75,13 @@ impl GpuTimer {
         perf.lock().unwrap().supported = supported;
         let size = (MAX_PASSES * 2) as u64 * 8;
         let (qs, resolve, slots) = if supported {
-            let qs = device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("gi timestamps"),
-                ty: wgpu::QueryType::Timestamp,
-                count: MAX_PASSES * 2,
-            });
+            let qs = (0..2)
+                .map(|_| device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("gi timestamps"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: MAX_PASSES * 2,
+                }))
+                .collect();
             let resolve = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("gi timestamps resolve"),
                 size,
@@ -85,11 +100,11 @@ impl GpuTimer {
                     labels: vec![], bench: 0,
                 })
                 .collect();
-            (Some(qs), Some(resolve), slots)
+            (qs, Some(resolve), slots)
         } else {
-            (None, None, vec![])
+            (vec![], None, vec![])
         };
-        Self { qs, resolve, slots, labels: vec![], period_ns: queue.get_timestamp_period() }
+        Self { qs, cur: 0, resolve, slots, labels: vec![], prev: (vec![], 0), period_ns: queue.get_timestamp_period() }
     }
 
     pub fn frame_begin(&mut self) {
@@ -98,7 +113,7 @@ impl GpuTimer {
 
     /// Timestamp writes for the next compute pass, labelled `label` (None if unsupported/full).
     pub fn writes(&mut self, label: &str) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
-        let qs = self.qs.as_ref()?;
+        let qs = self.qs.get(self.cur)?;
         let i = self.labels.len() as u32;
         if i >= MAX_PASSES {
             return None;
@@ -112,7 +127,7 @@ impl GpuTimer {
     }
 
     pub fn render_writes(&mut self, label: &str) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
-        let qs = self.qs.as_ref()?;
+        let qs = self.qs.get(self.cur)?;
         let i = self.labels.len() as u32;
         if i >= MAX_PASSES {
             return None;
@@ -125,17 +140,24 @@ impl GpuTimer {
         })
     }
 
-    /// Resolve this frame's queries into a free readback slot (dropped if none is free).
+    /// Resolve the previous frame's queries into a free readback slot (dropped if none is free), and switch query sets.
     pub fn frame_end(&mut self, enc: &mut wgpu::CommandEncoder, bench: u8) {
-        let (Some(qs), Some(resolve)) = (&self.qs, &self.resolve) else { return };
-        let n = self.labels.len() as u32;
-        if n == 0 {
+        if self.qs.is_empty() {
             return;
         }
+        // PERF_SAME_FRAME: resolve in the frame itself (shows the race this avoids)
+        let same = std::env::var_os("PERF_SAME_FRAME").is_some();
+        let (labels, bench) = if same { (std::mem::take(&mut self.labels), bench) } else { std::mem::replace(&mut self.prev, (std::mem::take(&mut self.labels), bench)) };
+        let qs = &self.qs[if same { self.cur } else { 1 - self.cur }];
+        if !same {
+            self.cur = 1 - self.cur;
+        }
+        let n = labels.len() as u32;
+        let (Some(resolve), true) = (&self.resolve, n > 0) else { return };
         let Some(slot) = self.slots.iter_mut().find(|s| s.state.load(Ordering::Acquire) == FREE) else { return };
         enc.resolve_query_set(qs, 0..2 * n, resolve, 0);
         enc.copy_buffer_to_buffer(resolve, 0, &slot.buf, 0, 2 * n as u64 * 8);
-        slot.labels = std::mem::take(&mut self.labels);
+        slot.labels = labels;
         slot.bench = bench;
         slot.state.store(COPIED, Ordering::Release);
     }
@@ -173,6 +195,11 @@ impl GpuTimer {
                         p.passes.insert((i, label.clone()), v);
                     }
                     p.total_ms += (total - p.total_ms) * a;
+                    let t0 = (0..n).map(|i| ticks[2 * i]).min().unwrap_or(0);
+                    let t1 = (0..n).map(|i| ticks[2 * i + 1]).max().unwrap_or(0);
+                    let ms_of = |t: u64| t.saturating_sub(t0) as f64 * self.period_ns as f64 / 1e6;
+                    p.span_ms += (ms_of(t1) - p.span_ms) * a;
+                    p.trace = slot.labels.iter().enumerate().map(|(i, l)| (l.clone(), ms_of(ticks[2 * i]), ms_of(ticks[2 * i + 1]))).collect();
                     if let (Some(log), 2) = (p.log.as_mut(), slot.bench) {
                         let mut v: Vec<(String, f64)> = slot.labels.iter().enumerate().map(|(i, l)| {
                             (l.clone(), ticks[2 * i + 1].saturating_sub(ticks[2 * i]) as f64 * self.period_ns as f64 / 1e6)
