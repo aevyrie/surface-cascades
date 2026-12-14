@@ -180,7 +180,8 @@ even share of every probe: neighbouring probes never differ in age, which under 
 probe-scale pattern moving from frame to frame. A slice whose luminance changed, or whose inputs changed, is
 refreshed within a 4-frame deadline, the rest at their level's rate. A slice updates at its deadline only: its
 trace is deterministic, so refreshing unchanged inputs would repeat its last result, and the GPU time is what the
-schedule requires. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
+schedule requires. Level entries update top-down in dependency waves: an entry runs after the entry it merges
+into, and the entries of a wave (one per ring stack at most) share one dispatch. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
 clip.
 
 - **E7, temporal lag.** After a change, stale probes and history delay convergence. The step response is
@@ -265,7 +266,9 @@ probes behind its surface); where those probes carry too little current weight, 
 A light of disc-equivalent radius a at distance D gives irradiance ∝ a²/(a² + D²), which over a probe's
 interpolation footprint (about 2 s₀) changes by 4 s₀·D/(a² + D²): a probe's stored irradiance leaves out the lights
 for which that exceeds a quarter ((a² + D²)/D < 16 s₀: small lights within 16 s₀, never one wider than 8 s₀), and the
-hit evaluates such a light itself for the share of the weight of the probes that left it out.
+hit evaluates such a light itself for the share of the weight of the probes that left it out. In the cascade and
+near-field passes the lights hits evaluate themselves run after the workgroup's rays, compacted onto its first
+lanes: a hit that needs them doesn't hold its whole SIMD group.
 
 - **E8, shadow approximation.** Penumbrae are estimated from straight edges: the SDF's minimum distance along
   the ray outside occluders, and two cross-sections of each occluder the ray passes through, so at corners (two

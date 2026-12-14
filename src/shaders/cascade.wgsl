@@ -7,11 +7,15 @@
 // Q+d*end by a second, shorter seam (the angular offset times end), so a parent beside a wall can't read the far
 // side through a texel whose start the central seam doesn't see.
 // Output rgb = merged radiance, a = hit coverage inside this level's own interval. Temporal blend is in place
-// (each invocation owns its texel; the upper level was written by the previous dispatch).
-struct Casc { lv: i32, ulv: i32, has_upper: u32, _p: u32, list: vec4u }   // list: offset, count, use list, -
+// (each invocation owns its texel; the upper level was written by an earlier dispatch).
+// One dispatch runs a dependency wave (solver.rs): the level entries whose parent entries ran in earlier waves, each
+// over its own whole workgroups from its first workgroup wg0.
+struct Casc { lv: i32, ulv: i32, has_upper: u32, wg0: u32, list: vec4u }   // list: offset, count, use list, -
+struct Wave { n: vec4u, seg: array<Casc, 16> }   // n.x = entries (MAX_STACKS)
 struct ParentLink { idx: array<vec4i, 2>, w: array<vec4f, 2> }
-@group(1) @binding(0) var<uniform> casc: Casc;
-@group(1) @binding(1) var<storage, read> c_par: array<ParentLink>;
+@group(1) @binding(0) var<uniform> wave: Wave;
+var<private> casc: Casc;   // this workgroup's level entry
+@group(1) @binding(1) var<storage, read> c_par: array<ParentLink>;   // per global probe index
 @group(1) @binding(2) var<storage, read_write> c_rad: array<vec2u>;   // all levels, rgba16f (rad_pack)
 // LOD work list (per level a segment of (probe << 2) | needed << 1 | fresh); unused when casc.list.z == 0
 @group(1) @binding(3) var<storage, read> work: array<u32>;
@@ -59,13 +63,35 @@ const SLICE: u32 = 64u;   // = lod.rs SLICE
 fn slices(r: u32) -> u32 { return max(max(r * r / SLICE, r / 4u), 1u); }
 var<private> g_dlum: f32 = 0.;   // this texel's |Δ luminance| and luminance
 var<private> g_lum: f32 = 0.;
+var<private> g_jk: vec3f;   // the texel's factor on its hit's jobs (hit_jobs.wgsl): albedo / π × the hit's share
+// the texel's merged (L, a) before its jobs, its radiance index, and the weight of its history
+var<private> g_out: vec4f;
+var<private> g_o: u32;
+var<private> g_hist: f32;
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
+fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
   if (li < 16u) { atomicStore(&w_acc[li], 0u); }
   workgroupBarrier();
+  // this workgroup's level entry: the last one starting at or before it
+  let wg = wid.x + wid.y * nwg.x;
+  var sg = 0u;
+  for (var s = 1u; s < wave.n.x; s++) { if (wg >= wave.seg[s].wg0) { sg = s; } }
+  casc = wave.seg[sg];
   // x: global probe index + 1 (0 = no texel), y: global slice index
-  let res = texel(gid, nwg);
+  let res = texel((wg - casc.wg0) * 64u + li);
+  // the lights its hit evaluates itself, with the workgroup's
+  let J = hit_jobs(li);
+  if (res.x > 0.) {
+    let L = g_out + vec4f(g_jk * J, 0.);
+    let old = rad_unpack(c_rad[g_o]);
+    let nw = mix(L, old, g_hist);
+    c_rad[g_o] = rad_pack(nw);
+    // the texel's change, summed per slice below (lod.rs schedules changed slices on the latency deadline). The rays
+    // are deterministic, so any change beyond the rgba16f rounding is a change of the probe's inputs.
+    let lo = dot(old.rgb, vec3f(.2126, .7152, .0722)); let ln = dot(nw.rgb, vec3f(.2126, .7152, .0722));
+    g_dlum = abs(ln - lo); g_lum = max(lo, ln);
+  }
   let rr = u32(lvx.a[casc.lv].x) * u32(lvx.a[casc.lv].x);
   let span = rr / slices(u32(lvx.a[casc.lv].x)); let slot = li / span;
   if (res.x > 0.) {
@@ -97,10 +123,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   }
 }
 
-fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
+fn texel(i0: u32) -> vec2f {
   let A = lvx.a[casc.lv]; let C = lvx.c[casc.lv];
   let r = u32(A.x); let rr = r * r;
-  var i = flat_id(gid, nwg);
+  var i = i0;
   g_watch = frame.lod2.w > 0.;
   var fresh = 0.;   // 1 = probe just became active (LOD): ignore its stale history
   if (casc.list.z != 0u) {
@@ -120,14 +146,15 @@ fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
   let start = C.y; let end = C.z;
   let ubase = lvx.a[casc.ulv].z;
   var L = vec3f(0.); var a = 0.; var q: vec3f;
+  var hq = vec3f(0.); var hw = 0.;   // the texel's one shaded hit and its weight
   let m = max(u32(lvx.a[casc.ulv].x) / r, 1u); let puv = uv * m;
   // level 0 texels are what the probe's irradiance integrates: their merged part is the parent texels' mean weighted
   // by the cosine about the probe normal, so the 4 x 4 map's cosine integral resolves the parents' 8 x 8 directions
   var qn = vec3f(0.); if (casc.lv % lvx.st.x == 0) { qn = g_pn[lvl.num.y + A.z + i32(k)].xyz; }
   let t = trace_i(P, d, start, end, &q);
-  if (t >= 0.) { L = shade_hit(q); a = 1.; }
+  if (t >= 0.) { hq = q; hw = 1.; a = 1.; }
   else if (casc.has_upper != 0u) {
-    let pl = c_par[k];
+    let pl = c_par[A.z + i32(k)];
     // e (the child ray's end) is in free space, since the child's interval escaped; the empty ball of radius
     // map(e) around it clears every seam shorter than that without a trace
     let e = P + d * end;
@@ -154,20 +181,14 @@ fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
       if (u.a > 0.) { if (bw == 0.) { bq = bt; } bw += w * u.a; }
     }
     if (wt > 0.) {
-      if (bw > 0.) { L += bw * shade_hit(bq); a += bw; }
+      if (bw > 0.) { hq = bq; hw = bw / wt; a += bw; }
       L /= wt; a /= wt;
     } else if (nx) {
       var v = qx - e; let len = length(v); v /= len;
-      L = shade_hit(e + v * max(trace(e, v, 0., len), 0.)); a = 1.;
+      hq = e + v * max(trace(e, v, 0., len), 0.); hw = 1.; a = 1.;
     }
   } else { L = sky(d); }
-  let o = u32(A.y) + i;
-  let old = rad_unpack(c_rad[o]);
-  let nw = mix(vec4f(L, a), old, frame.temporal * (1. - fresh));
-  c_rad[o] = rad_pack(nw);
-  // the texel's change, summed per slice in main (lod.rs schedules changed slices on the latency deadline). The rays
-  // are deterministic, so any change beyond the rgba16f rounding is a change of the probe's inputs.
-  let lo = dot(old.rgb, vec3f(.2126, .7152, .0722)); let ln = dot(nw.rgb, vec3f(.2126, .7152, .0722));
-  g_dlum = abs(ln - lo); g_lum = max(lo, ln);
+  if (hw > 0.) { L += hw * shade_hit(hq); g_jk = hw * g_alb / PI; }
+  g_out = vec4f(L, a); g_o = u32(A.y) + i; g_hist = frame.temporal * (1. - fresh);
   return vec2f(f32(A.z + i32(k) + 1), C.w + f32(i / (rr / slices(r))));
 }

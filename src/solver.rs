@@ -6,7 +6,7 @@
 //!   -1 = none.
 //! - `pos`/`nrm`: `vec4f` per global probe (entry base `lvx.a[lv].z` + slot). Every stack's level 0 comes first.
 //! - `rad`: rgba16f per (probe, direction) at `lvx.a[lv].y + k*r*r + y*r + x` over an r×r octahedral map.
-//! - parents per entry: `ParentLink` (8 slots of its parent entry + 8 trilinear weights).
+//! - parents: `ParentLink` per global probe (8 slots of its entry's parent entry + 8 trilinear weights).
 //! - probe data: 5 `vec4f` per global probe (cosine irradiance, ΣL dω, ΣL d dω = L1 SH); read (previous frame)
 //!   by the cascade passes for bounce light.
 
@@ -52,6 +52,14 @@ impl Prelude {
     }
 }
 
+/// hit_direct's evaluation of the lights a hit takes itself (lookup.wgsl)
+const HIT_JOB: &str = "R += w * direct_light_m(p, n, m);";
+
+/// A prelude whose hits defer the lights they evaluate themselves to hit_jobs.wgsl: hit_direct records them instead.
+fn hit_jobs(prelude: String) -> String {
+    assert!(prelude.contains(HIT_JOB), "hit_direct's direct_light_m call missing from lookup.wgsl");
+    format!("{}\n{}", prelude.replace(HIT_JOB, "g_jobs |= 1u << b; g_jw[b] = w; g_jdl = dl; g_jp = p; g_jn = n;"), src("hit_jobs.wgsl"))
+}
 /// words per level-0 probe for the light visibility cache (common.wgsl VIS_WORDS, lookup.wgsl VIS_DYN_WORDS)
 const VIS_WORDS: i32 = 4;
 const VIS_DYN_WORDS: i32 = 2;
@@ -225,9 +233,29 @@ struct CascUniform {
     lv: i32,
     ulv: i32,
     has_upper: u32,
-    _p: u32,
+    /// first workgroup of the entry in its wave's dispatch
+    wg0: u32,
     /// LOD work list: offset, count, use list, -
     list: [u32; 4],
+}
+
+/// One cascade dispatch (cascade.wgsl `Wave`): the level entries of one dependency wave, each over its own whole
+/// workgroups.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct WaveUniform {
+    /// x = entries
+    n: [u32; 4],
+    seg: [CascUniform; MAXST],
+}
+
+/// A dependency wave's dispatch: its entries (each after the entry it merges into, which ran in an earlier wave),
+/// uniform, bind group and this frame's workgroups.
+struct WaveGpu {
+    entries: Vec<usize>,
+    ub: wgpu::Buffer,
+    bg: wgpu::BindGroup,
+    groups: u32,
 }
 
 /// irradiance pass: (offset, count, use list, near mode), (near base, -, -, -)
@@ -265,17 +293,17 @@ pub struct CascadeGpu {
     pub info: CascadeInfo,
     /// this level's probe positions (overlay)
     pub pos: wgpu::Buffer,
-    ub: wgpu::Buffer,
     u: CascUniform,
-    bg: wgpu::BindGroup,
-    /// parent links (a moving window rewrites them)
-    par: wgpu::Buffer,
 }
 
 pub struct Solver {
     /// shader prelude, specialized (STATIC_LIGHTS) for this scene; every pass builds on it
     pub prelude: Prelude,
     pub cascades: Vec<CascadeGpu>,
+    /// cascade dispatches, top-down
+    waves: Vec<WaveGpu>,
+    /// parent links per global probe (a moving window rewrites its entry's)
+    par: wgpu::Buffer,
     pub frame: wgpu::Buffer,
     pub g0_layout: wgpu::BindGroupLayout,
     /// group 0 with everything real (viewer)
@@ -508,42 +536,46 @@ impl Solver {
         let near_base = n_base as u32;
         let near_buf = storage_zeroed(device, "near field", ((n_total - near_base) as u64 * 64 * 16).max(64));
 
-        let cascades = (0..nl)
+        // parent links per global probe (an entry without a parent entry leaves its own zeroed)
+        let mut links_all = vec![ParentLink { idx: [-1; 8], w: [0.0; 8] }; n_total as usize];
+        for i in 0..nl {
+            if let Some(l) = init.links.get(i).filter(|l| !l.is_empty()) {
+                assert!(l.len() <= init.info[i].n as usize, "entry {i}: more parent links than probe slots");
+                let b = lx.a[i][2] as usize;
+                links_all[b..b + l.len()].copy_from_slice(l);
+            }
+        }
+        let par = storage_init(device, "parent links", &links_all);
+        let cascades: Vec<CascadeGpu> = (0..nl)
             .map(|i| {
-                let c = &init.info[i];
                 let upper = crate::rings::parent_entry(i, nls, nl);
-                let has_upper = upper.is_some();
-                let u = CascUniform {
-                    lv: i as i32,
-                    ulv: upper.unwrap_or(i) as i32,
-                    has_upper: has_upper as u32,
-                    _p: 0,
-                    list: [0; 4],
-                };
-                let ub = uniform_init(device, &format!("casc{i}"), &u);
-                let mk = |links: Option<&Vec<ParentLink>>, label: &str| {
-                    let par = match links {
-                        Some(l) => storage_init(device, label, l),
-                        None => storage_zeroed(device, label, 64),
-                    };
-                    let bg = bind_group(
-                        device,
-                        label,
-                        &casc_layout,
-                        &[ub.as_entire_binding(), par.as_entire_binding(), rad.as_entire_binding(), work.as_entire_binding()],
-                    );
-                    (bg, par)
-                };
-                let l = init.links.get(i).filter(|l| !l.is_empty());
-                let (bg, par) = mk(l, &format!("casc{i}"));
-                CascadeGpu {
-                    info: c.clone(),
-                    pos: storage_init(device, &format!("pos{i}"), &init.pos[i]),
-                    bg,
-                    par,
-                    ub,
-                    u,
-                }
+                let u = CascUniform { lv: i as i32, ulv: upper.unwrap_or(i) as i32, has_upper: upper.is_some() as u32, wg0: 0, list: [0; 4] };
+                CascadeGpu { info: init.info[i].clone(), pos: storage_init(device, &format!("pos{i}"), &init.pos[i]), u }
+            })
+            .collect();
+        // dependency waves: an entry's wave is the length of its chain of parent entries, so its parent ran in an
+        // earlier wave; entries of a wave (at most one per stack) share one dispatch
+        let depth = |mut e: usize| {
+            let mut d = 0;
+            while let Some(u) = crate::rings::parent_entry(e, nls, nl) {
+                d += 1;
+                e = u;
+            }
+            d
+        };
+        let n_waves = (0..nl).map(depth).max().unwrap_or(0) + 1;
+        let waves: Vec<WaveGpu> = (0..n_waves)
+            .map(|w| {
+                let entries: Vec<usize> = (0..nl).filter(|&i| depth(i) == w).collect();
+                assert!(entries.len() <= MAXST, "wave {w}: more than {MAXST} level entries");
+                let ub = uniform_init(device, &format!("cascade wave {w}"), &WaveUniform::zeroed());
+                let bg = bind_group(
+                    device,
+                    &format!("cascade wave {w}"),
+                    &casc_layout,
+                    &[ub.as_entire_binding(), par.as_entire_binding(), rad.as_entire_binding(), work.as_entire_binding()],
+                );
+                WaveGpu { entries, ub, bg, groups: 0 }
             })
             .collect();
 
@@ -656,7 +688,8 @@ impl Solver {
             // ray hits on a mover take its irradiance from the mover's own probes (as the viewer does), not from world
             // probes, which see the mover itself: a bright mover would light itself (gi-showcase reflector card: red 2x)
             move || {
-                format!("{}\n{}\n{}", p.text().replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl")), src("hit.wgsl"), src("cascade.wgsl"))
+                let text = hit_jobs(p.text()).replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
+                format!("{}\n{}\n{}", text, src("hit.wgsl"), src("cascade.wgsl"))
                     .replace("const CONE_K: f32 = 0.;", &format!("const CONE_K: f32 = {:?};", std::env::var("CASC_CONE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0)))
             },
             &[&g0_layout, &casc_layout],
@@ -669,7 +702,7 @@ impl Solver {
         let near_pipe = compute_pipeline(
             device,
             "near field",
-            move || format!("{}\n{}\n{}", p.text(), src("hit.wgsl"), src("near_field.wgsl")),
+            move || format!("{}\n{}\n{}", hit_jobs(p.text()), src("hit.wgsl"), src("near_field.wgsl")),
             &[&g0_layout, &near_layout],
         );
         movers.build_passes(device, &prelude, &g0_layout, &irr);
@@ -682,6 +715,8 @@ impl Solver {
         Self {
             prelude,
             cascades,
+            waves,
+            par,
             frame,
             g0_layout,
             g0,
@@ -810,7 +845,8 @@ impl Solver {
                 // parent indices are the parent entry's slots (cascade.wgsl adds its base); only the changed links
                 for (k0, len) in runs_gap(&changed, 64) {
                     let r = k0 as usize..k0 as usize + len;
-                    queue.write_buffer(&self.cascades[e].par, k0 as u64 * 64, bytemuck::cast_slice(&en.links[r]));
+                    let at = (self.bases[e] + k0) as u64 * std::mem::size_of::<ParentLink>() as u64;
+                    queue.write_buffer(&self.par, at, bytemuck::cast_slice(&en.links[r]));
                 }
                 self.lod.update_parents(e, &changed, &en.links);
             }
@@ -845,8 +881,8 @@ impl Solver {
             }
             for c in &mut self.cascades {
                 c.u.list = [0; 4];
-                queue.write_buffer(&c.ub, 0, bytemuck::bytes_of(&c.u));
             }
+            self.write_waves(queue, None);
             queue.write_buffer(&self.irr_u, 0, bytemuck::bytes_of(&IrrUniform::zeroed()));
             self.plan = Plan::Full { near_all };
             self.full_key = if want { Some(key) } else { None };
@@ -875,8 +911,8 @@ impl Solver {
         queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
         for (i, c) in self.cascades.iter_mut().enumerate() {
             c.u.list = [w.seg[i].0, w.seg[i].1, 1, 0];
-            queue.write_buffer(&c.ub, 0, bytemuck::bytes_of(&c.u));
         }
+        self.write_waves(queue, Some(&w.seg));
         let iu = IrrUniform { list: [w.irr.0, w.irr.1, 1, 0], near: [near_base, 0, 0, 0] };
         queue.write_buffer(&self.irr_u, 0, bytemuck::bytes_of(&iu));
         let iu = IrrUniform { list: [w.near.0, w.near.1, 1, 1], near: [near_base, 0, 0, 0] };
@@ -899,6 +935,31 @@ impl Solver {
             }
         }
         self.plan = Plan::Lod { seg: w.seg, irr: w.irr, near: w.near };
+    }
+
+    /// The waves' entry tables for this frame: each entry over whole workgroups, as many invocations as its texels
+    /// (`seg`: the LOD work list's per-entry (offset, slices); None: every probe).
+    fn write_waves(&mut self, queue: &wgpu::Queue, seg: Option<&[(u32, u32)]>) {
+        for wv in &mut self.waves {
+            let mut u = WaveUniform::zeroed();
+            let (mut groups, mut n) = (0u32, 0usize);
+            for &i in &wv.entries {
+                let c = &self.cascades[i];
+                let count = match seg {
+                    Some(seg) => seg[i].1 * crate::lod::unit_texels(c.info.r),
+                    None => c.info.n * c.info.r * c.info.r,
+                };
+                if count == 0 {
+                    continue;
+                }
+                u.seg[n] = CascUniform { wg0: groups, ..c.u };
+                n += 1;
+                groups += count.div_ceil(64);
+            }
+            u.n = [n as u32, 0, 0, 0];
+            wv.groups = groups;
+            queue.write_buffer(&wv.ub, 0, bytemuck::bytes_of(&u));
+        }
     }
 
     /// Probe-age overlay: upload each probe's frames since its last update and its LOD state (call once per frame
@@ -1007,10 +1068,6 @@ impl Solver {
             Some((_, irr, _)) => irr.1,
             None => self.n_total,
         };
-        let count = |i: usize, c: &CascadeGpu| match lod {
-            Some((seg, _, _)) => seg[i].1 * crate::lod::unit_texels(c.info.r),
-            None => c.info.n * c.info.r * c.info.r,
-        };
         if let Some(vis) = self.vis_pipe.as_ref().and_then(|p| p.get()) {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("light vis"),
@@ -1021,19 +1078,20 @@ impl Solver {
             // every stack's level 0 (the base probes, global 0 .. near_base); light_vis.wgsl reads gid.x only
             pass.dispatch_workgroups(self.near_base.div_ceil(64), 1, 1);
         }
-        for (i, c) in self.cascades.iter().enumerate().rev() {
-            if count(i, c) == 0 {
+        // top-down: each wave's entries read their parent entries, written by earlier waves
+        for (w, wv) in self.waves.iter().enumerate() {
+            if wv.groups == 0 {
                 continue;
             }
-            let label = format!("cascade {i}");
+            let label = format!("cascade wave {w}");
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(&label),
                 timestamp_writes: timer.writes(&label),
             });
             pass.set_pipeline(&casc_pipe);
             pass.set_bind_group(0, &self.g0_casc, &[]);
-            pass.set_bind_group(1, &c.bg, &[]);
-            dispatch_1d(&mut pass, count(i, c));
+            pass.set_bind_group(1, &wv.bg, &[]);
+            dispatch_1d(&mut pass, wv.groups * 64);
         }
         if irr_count > 0 {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {

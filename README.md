@@ -61,7 +61,7 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 | `scenes/*.rs` | scenes: CPU SDF + WGSL (`scene_static`, `scene_dynamic`, `material`, `is_direct_light`, `sky`) + per-frame uniforms; `scene_lib.wgsl` shapes and ops |
 | `sdf.rs`, `bake.rs`, `fields.rs`, `clipmap.rs`, `mesh.rs` | SDF providers: baked volume, analytic, hybrid, brick fields, clipmaps; glTF loading and CPU bake |
 | `snapper.rs`, `linker.rs` | probe placement on surfaces; parent links |
-| `solver.rs`, `lod.rs` | cascades (one compute dispatch per level, all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
+| `solver.rs`, `lod.rs` | cascades (one compute dispatch per dependency wave of level entries, all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
 | `taa.rs` | temporal antialiasing: jittered primary visibility resolved with reprojection and a neighbourhood clip |
 | `bloom.rs` | bloom on the displayed image |
 | `movers.rs` | object-space probes for moving objects |
