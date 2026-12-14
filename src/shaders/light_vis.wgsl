@@ -19,6 +19,7 @@
 // stale bit: lookup.wgsl drops bits tested before the light last moved. A light out of the ball's reach (below
 // LIGHT_CUT everywhere in it, vis_unreached) gets its bit without the test, so a moving light's retests stay near it.
 // Direct irradiance (probe-ray hits, lookup.wgsl hit_direct): direct_light at the probe for its normal, movers included,
+// lights nearer than NEAR_LIGHT left out (lookup.wgsl near_lights; hits evaluate those),
 // for probes read at hits within VIS_HOLD frames, from the static and the dynamic lights apart (solver.rs vis_stamps):
 // a moving light costs a refresh of its own term, every frame, and only where it reaches (LIGHT_CUT).
 const VIS_HOLD: u32 = 16u;
@@ -161,12 +162,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let sf = g_need[vis_at(k, 1)];
   var w3 = unpack2x16float(g_need[vis_at(k, 3)]);
   if (sf == 0u || (gid.x + F) % VIS_PERIOD == 0u || sf < frame.num_rects.z) {
-    let E = direct_light_m(P, nk, ~dm & ((1u << VIS_N_LIGHTS) - 1u));
+    let E = direct_light_m(P, nk, ~dm & ~near_lights(P) & ((1u << VIS_N_LIGHTS) - 1u));
     g_need[vis_at(k, 2)] = pack2x16float(E.rg); w3.x = E.b;
     g_need[vis_at(k, 1)] = F;
   }
   if (dm != 0u) {
-    let E = direct_light_m(P, nk, dm);
+    let E = direct_light_m(P, nk, dm & ~near_lights(P));
     g_need[dyn_at(k, 1)] = pack2x16float(E.rg); w3.y = E.b;
     g_need[dyn_at(k, 0)] = F;
   }

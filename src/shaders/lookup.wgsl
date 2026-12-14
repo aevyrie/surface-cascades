@@ -403,22 +403,54 @@ fn direct_light_m(p: vec3f, n: vec3f, mask: u32) -> vec3f {
   return E;
 }
 
+// A light's irradiance falls as 1/D², so across the interpolation footprint of a level-0 probe (about 2 s₀ from
+// it) it varies by about 4 s₀ / D: interpolated from probes it is good to a quarter only past NEAR_LIGHT = 16 s₀.
+// A probe's cached direct irradiance leaves out the lights nearer it than that (near_lights of its position).
+const NEAR_LIGHT: f32 = 16.;
+// lights (direct_light_m mask bits) whose nearest point is within NEAR_LIGHT level-0 spacings of p
+fn near_lights(p: vec3f) -> u32 {
+  let X = NEAR_LIGHT * lvl.c[0].x; var m = 0u;
+  for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) {
+    if (length(frame.light_pos_r[i].xyz - p) - frame.light_pos_r[i].w < X) { m |= 1u << i; }
+  }
+  for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
+    let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
+    if (length(frame.rects[4u * i].xyz + .5 * (e1 + e2) - p) - .5 * (length(e1) + length(e2)) < X) { m |= 1u << (9u + i); }
+  }
+  return m;
+}
 // Direct light at a probe-ray hit: the cascade-0 probes' own direct irradiance (light_vis.wgsl), interpolated with
 // the irradiance weights (probe_w), from the static lights and the dynamic ones apart, each from the probes whose
-// value is current (frame.num_rects.zw); computed at the hit where those carry too little weight.
+// value is current (frame.num_rects.zw); computed at the hit where those carry too little weight. A light a probe
+// leaves out (near_lights) is evaluated at the hit for that probe's share of the weight, so every probe stands for
+// every light either way.
 fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
   if (VIS_CACHE && frame.direct != 0u) {
     let dm = frame.num_rects.y;
     let ro = p + n * .01; var E = vec3f(0.); var ws = 0.; var Ed = vec3f(0.); var wd = 0.;
+    var wn: array<f32, 13>; var mn = 0u;
     for (var j = 0; j < 8; j++) {
       let q = probe_w(0, ro, n, j); if (q.k < 0 || q.w <= 0.) { continue; }
-      if (g_need[vis_at(q.k, 1)] >= max(frame.num_rects.z, 1u)) { E += q.w * vis_direct(q.k); ws += q.w; }
-      if (dm != 0u && g_need[dyn_at(q.k, 0)] >= max(frame.num_rects.w, 1u)) { Ed += q.w * vis_dyn(q.k); wd += q.w; }
+      let near = near_lights(g_pn[q.k].xyz);
+      let cs = g_need[vis_at(q.k, 1)] >= max(frame.num_rects.z, 1u);
+      let cd = dm != 0u && g_need[dyn_at(q.k, 0)] >= max(frame.num_rects.w, 1u);
+      if (cs) { E += q.w * vis_direct(q.k); ws += q.w; }
+      if (cd) { Ed += q.w * vis_dyn(q.k); wd += q.w; }
+      let nm = near & (select(0u, ~dm, cs) | select(0u, dm, cd));
+      if (nm != 0u) {
+        mn |= nm;
+        for (var i = 0u; i < 13u; i++) { if ((nm & (1u << i)) != 0u) { wn[i] += q.w; } }
+      }
     }
     if (ws >= .1) {
-      if (dm == 0u) { return E / ws; }
-      if (wd >= .1) { return E / ws + Ed / wd; }
-      return E / ws + direct_light_m(p, n, dm);
+      var R = E / ws;
+      if (dm != 0u) { if (wd >= .1) { R += Ed / wd; } else { R += direct_light_m(p, n, dm); } }
+      for (var i = 0u; i < 13u; i++) {
+        if ((mn & (1u << i)) == 0u) { continue; }
+        let wt = select(ws, wd, (dm & (1u << i)) != 0u);
+        if (wt >= .1) { R += min(wn[i] / wt, 1.) * direct_light_m(p, n, 1u << i); }
+      }
+      return R;
     }
   }
   return direct_light(p, n);
