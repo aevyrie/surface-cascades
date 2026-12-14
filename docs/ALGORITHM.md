@@ -64,14 +64,16 @@ edge, so surfaces just outside the bounds use the outermost probes.
 - **E4, merge.** Beyond tᵢ₊₁ a probe uses its parents' radiance, measured from positions up to sᵢ₊₁ away. That
   gives parallax (wrong direction or occluder) and visibility error (a parent behind a wall). The merge closes
   the gap between the child's interval end e and each parent's interval start with a seam ray (`cascade.wgsl`);
-  a blocked seam replaces that parent's radiance with the occluder's. Seams shorter than the empty-ball radius
+  a blocked seam replaces that parent's radiance with the occluder's. A parent whose interval start for d lies
+  inside solid holds no radiance along d: it is left out and the remaining parents' weights are renormalised (only
+  when every parent's start is inside solid does the texel take the occluder its seam meets). Seams shorter than the empty-ball radius
   at e need no trace. The child texel reads the parent's 2 × 2 texels, whose rays start at Q + d′·tᵢ₊₁ for their
   own directions d′, up to a quarter texel off d: each is reached from Q + d·tᵢ₊₁ by a second seam (shorter, the
   angular offset times tᵢ₊₁; none inside the empty ball there), blocked ones again taking the occluder's radiance.
   Without it a parent beside a wall reads the far side through the texels whose start the central seam doesn't
   see. Against trilinear weights alone, CPU visibility masks and continuous per-parent paths, seams
   give the lowest relL1, gradient error and energy error on the scene set (mean relL1 0.189 against 0.199-0.294)
-  at 1.4× the cost of unmasked weights (continuous paths: 3.5-15×). Open: the cove still gains energy (ratio 1.07).
+  at 1.4× the cost of unmasked weights (continuous paths: 3.5-15×).
 - **E5, probe placement bias.** The probe offset and the primary-hit bias move the estimate off the surface
   (contact darkening, light creeping under occluders).
 

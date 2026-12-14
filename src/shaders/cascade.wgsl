@@ -1,7 +1,8 @@
 // One cascade level: trace this level's interval, merge with the level above where the ray escapes. The merge
 // reaches each parent through the short seam from the child ray's end e = P+d*end to the parent's ray start Q+d*end;
 // a blocked seam means the parent's ray starts behind an occluder, so its radiance is replaced by the occluder's
-// (the texel's blocked seams share one shaded hit). Seams are one probe spacing long, not a whole interval. The child
+// (the texel's blocked seams share one shaded hit). A parent whose start Q+d*end is inside solid has no radiance
+// along d and is left out, the others' weights renormalised. Seams are one probe spacing long, not a whole interval. The child
 // texel reads the parent's 2x2 texels, whose rays start at Q+d'*end for their own directions d': each is reached from
 // Q+d*end by a second, shorter seam (the angular offset times end), so a parent beside a wall can't read the far
 // side through a texel whose start the central seam doesn't see.
@@ -131,10 +132,15 @@ fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
     let e = P + d * end;
     let de = map(e).x;
     var bq = vec3f(0.); var bw = 0.;   // blocked seams: total weight, shaded once at the first one's hit
+    // A parent whose ray for d starts inside solid holds no radiance along d: the others share its weight. Only when
+    // every parent's start is inside solid does the texel take the radiance of the occluder its seam meets.
+    var wt = 0.; var qx = vec3f(0.); var nx = false;
     for (var jj = 0; jj < 8; jj++) {
       let pk = pl.idx[jj / 4][jj % 4]; let w = pl.w[jj / 4][jj % 4];
       if (pk < 0 || w <= 0.) { continue; }
-      let q0 = g_pn[ubase + pk].xyz; let qs = q0 + d * end;
+      let q0 = g_pn[ubase + pk].xyz; let qs = q0 + d * end; let dq = map(qs).x;
+      if (dq < 0.) { qx = qs; nx = true; continue; }
+      wt += w;
       var v = qs - e; let len = length(v);
       if (len > de) {
         v /= len; let ts = trace(e, v, 0., len);
@@ -142,11 +148,17 @@ fn texel(gid: vec3u, nwg: vec3u) -> vec2f {
       }
       watch_read(ubase + pk);
       var bt = vec3f(0.);
-      let u = upper_quad(pk, puv, qn, qs, map(qs).x, q0, end, &bt);
+      let u = upper_quad(pk, puv, qn, qs, dq, q0, end, &bt);
       L += w * u.rgb;
       if (u.a > 0.) { if (bw == 0.) { bq = bt; } bw += w * u.a; }
     }
-    if (bw > 0.) { L += bw * shade_hit(bq); a += bw; }
+    if (wt > 0.) {
+      if (bw > 0.) { L += bw * shade_hit(bq); a += bw; }
+      L /= wt; a /= wt;
+    } else if (nx) {
+      var v = qx - e; let len = length(v); v /= len;
+      L = shade_hit(e + v * max(trace(e, v, 0., len), 0.)); a = 1.;
+    }
   } else { L = sky(d); }
   let o = u32(A.y) + i;
   let old = rad_unpack(c_rad[o]);
