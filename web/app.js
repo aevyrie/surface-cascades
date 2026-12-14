@@ -15,7 +15,8 @@ let urlTimer = 0;
 function setParam(k, v) {
   if (v == null) params.delete(k); else params.set(k, v);
   clearTimeout(urlTimer);
-  urlTimer = setTimeout(() => history.replaceState(null, '', '?' + params.toString()), 100);
+  // a sandboxed host frame may refuse history changes: the settings still apply, they just don't survive a reload
+  urlTimer = setTimeout(() => { try { history.replaceState(null, '', '?' + params.toString()); } catch {} }, 100);
 }
 const set = (k, v) => { rc_set(k, String(v)); setParam(k, v); };
 // set() stringifies: the wasm export takes strings only, and a boolean or number there corrupts wasm memory
@@ -199,7 +200,9 @@ function hudHtml(st) {
 
 async function main() {
   const cat = JSON.parse(rc_catalog());
-  sceneRow(cat, params.get('scene') || 'test-room');
+  // a page that fixes its scene (<html data-args="scene=...">, e.g. a hosted single-scene copy) shows no scene picker
+  const pinned = new URLSearchParams(document.documentElement.dataset.args || '').get('scene');
+  if (!pinned) sceneRow(cat, params.get('scene') || 'test-room');
   let built = false;
   setInterval(() => {
     const s = rc_state(); if (!s) return;

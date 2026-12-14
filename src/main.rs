@@ -53,7 +53,7 @@ struct Args {
     bench_all: bool,
 }
 
-/// Command-line arguments; on the web, the page URL's query (`?scene=tunnel&nearRays=2&view=split`): each
+/// Command-line arguments; on the web, the page's `data-args` then its URL's query (`?scene=tunnel&nearRays=2&view=split`): each
 /// parameter becomes `--kebab-name value` (camelCase -> kebab-case), boolean flags only when not "0".
 fn cli_args() -> Vec<String> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -62,7 +62,9 @@ fn cli_args() -> Vec<String> {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        url_args(&web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default())
+        // the page's own defaults (`<html data-args="scene=cornell">`) first, so the URL's query overrides them
+        let search = web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default();
+        url_args(&format!("{}&{}", web::page_attr("args").unwrap_or_default(), search.trim_start_matches('?')))
     }
 }
 
@@ -443,9 +445,9 @@ fn run(args: Args) {
             .set(AssetPlugin {
                 #[cfg(not(target_arch = "wasm32"))]
                 file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets").into(),
-                // web: fetched from /assets of the served site (web::asset_base), without .meta files
+                // web: fetched from assets/ under web::asset_base, without .meta files
                 #[cfg(target_arch = "wasm32")]
-                file_path: "/assets".into(),
+                file_path: format!("{}/assets", web::asset_base().trim_end_matches('/')),
                 #[cfg(target_arch = "wasm32")]
                 meta_check: bevy::asset::AssetMetaCheck::Never,
                 ..default()

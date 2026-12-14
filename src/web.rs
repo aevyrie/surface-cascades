@@ -8,9 +8,15 @@ pub fn status(msg: &str) {
     }
 }
 
-/// Base URL that scene asset paths (e.g. `assets/scenes/...`) are relative to: the served repository root.
+/// A setting the page gives on its root element (`<html data-NAME="...">`), if any.
+pub fn page_attr(name: &str) -> Option<String> {
+    web_sys::window()?.document()?.document_element()?.get_attribute(&format!("data-{name}"))
+}
+
+/// Base URL that scene asset paths (e.g. `assets/scenes/...`) are relative to: the page's `data-asset-base`
+/// (a page served below its site's root, such as a hosted copy, gives "."), else the site root.
 pub fn asset_base() -> String {
-    "/".into()
+    page_attr("asset-base").unwrap_or_else(|| "/".into())
 }
 
 /// Yield to the browser for one task (lets the status line paint before a long synchronous step).
