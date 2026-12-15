@@ -525,13 +525,15 @@ const DIRECT_ONLY: bool = (VSKIP & 16384u) != 0u;
 // surface up to half a voxel (frame.bias) off; the probe and near-field lookups use the offset point pn.
 fn px_lift() -> f32 { return frame.bias + SH_LIFT + skin_lift(); }
 // Direct light at the pixel's surface point, recording its shadow factors (g_vis) for direct_spec. The lights proved
-// clear for the pixel's whole tile (tile_light_main) take shadow factor 1 instead of a march; the others' marches skip
+// clear for the pixel's whole tile (tile_light_main) take shadow factor 1 instead of a march, those proved blocked 0;
+// the others' marches skip
 // the stretch the tile's proof covered, and read the static field only where the tile's cones toward the light are
 // proved clear of moving objects.
 fn direct_px(p: vec3f, n: vec3f) -> vec3f {
   if (PRIMARY == 2u) {
     let px = vec2u(g_di % u32(frame.res.x), g_di / u32(frame.res.x)); let k = tile_at(px);
-    let m = hist[k + 13u]; g_vis_use = u32(m.x); g_vis_stat = u32(m.y); g_vis_in = vec4u(0xffffffffu);
+    let m = hist[k + 13u]; let mb = u32(m.z); g_vis_use = u32(m.x) | mb; g_vis_stat = u32(m.y); g_vis_in = vec4u(0xffffffffu);
+    for (var i = 0u; i < 13u; i++) { if ((mb & (1u << i)) != 0u) { g_vis_in[i / 4u] &= ~(0xffu << (8u * (i % 4u))); } }
     g_sh_skip = array<vec4f, 8>(hist[k + 5u], hist[k + 6u], hist[k + 7u], hist[k + 8u], hist[k + 9u], hist[k + 10u], hist[k + 11u], hist[k + 12u]);
   }
   g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u; g_vis_stat = 0u; g_sh_skip = array<vec4f, 8>();
@@ -706,13 +708,16 @@ fn tile_light_main(@builtin(global_invocation_id) gid: vec3u) {
   let k = tile_at(8u * vec2u(tile % nt.x, tile / nt.x));
   let C = hist[k]; if (C.w < 0.) { return; }
   let J = tile_light(b, C.xyz, C.w, px_lift(), array<vec4f, 4>(hist[k + 1u], hist[k + 2u], hist[k + 3u], hist[k + 4u]));
-  if (tile_movers_clear(b, C.xyz, C.w, px_lift())) {
+  // flags: 1 the cones are clear of moving objects, 2 the march returns 0 (tile_blocked)
+  var fl = select(0., 1., tile_movers_clear(b, C.xyz, C.w, px_lift()));
+  if (!(J.x <= 0. && J.y >= TILE_ALL) && tile_blocked(b, C.xyz, C.w, px_lift(), select(0., J.y, J.y > J.x && J.y < TILE_ALL))) { fl += 2.; }
+  if (fl > 0.) {
     let e = k + 14u + b / 4u;
     switch (b % 4u) {
-      case 0u: { hist[e].x = 1.; }
-      case 1u: { hist[e].y = 1.; }
-      case 2u: { hist[e].z = 1.; }
-      default: { hist[e].w = 1.; }
+      case 0u: { hist[e].x = fl; }
+      case 1u: { hist[e].y = fl; }
+      case 2u: { hist[e].z = fl; }
+      default: { hist[e].w = fl; }
     }
   }
   if (J.y > J.x) {
@@ -727,19 +732,21 @@ fn tile_light_main(@builtin(global_invocation_id) gid: vec3u) {
   }
 }
 // one thread per tile: the lights proved for the rays' whole length into one mask (entry 13's x, as a float), the lights
-// proved clear of moving objects into another (its y)
+// proved clear of moving objects into another (its y), the lights proved blocked into a third (its z)
 @compute @workgroup_size(64)
 fn tile_mask_main(@builtin(global_invocation_id) gid: vec3u) {
   let nt = (vec2u(frame.res) + 7u) / 8u; if (gid.x >= nt.x * nt.y) { return; }
-  let k = tile_at(8u * vec2u(gid.x % nt.x, gid.x / nt.x)); var m = 0u; var ms = 0u;
+  let k = tile_at(8u * vec2u(gid.x % nt.x, gid.x / nt.x)); var m = 0u; var ms = 0u; var mb = 0u;
   for (var i = 0u; i < 4u; i++) {
     let a = hist[k + 5u + i]; let b = hist[k + 9u + i]; let s = hist[k + 14u + i];
     for (var c = 0u; c < 4u; c++) {
       if (a[c] <= 0. && b[c] >= TILE_ALL) { m |= 1u << (4u * i + c); }
-      if (s[c] > .5) { ms |= 1u << (4u * i + c); }
+      let f = u32(s[c]);
+      if ((f & 1u) != 0u) { ms |= 1u << (4u * i + c); }
+      if ((f & 2u) != 0u) { mb |= 1u << (4u * i + c); }
     }
   }
-  hist[k + 13u] = vec4f(f32(m), f32(ms), 0., 0.);
+  hist[k + 13u] = vec4f(f32(m), f32(ms), f32(mb), 0.);
 }
 
 // Quarter-rate near trace (vu.near_dist.y): one pixel per 2x2 quad, rotating through the quad over 4 frames, traced

@@ -348,6 +348,14 @@ cone the tile's pixels march, sub-cones included: the axis is cone-marched on th
 radius that holds all of those cones (r(s) with 1.2 times the cone slope bound, plus 0.004). Its
 pixels' marches toward that light then read the static field only, as a probe's do where its cones are proved clear
 (below): no moving object can enter their cones.
+It also proves the other side, that every pixel's march returns 0: the march returns 0 at its first solid sample
+deeper than its cone's radius r, and next to any point it passes it has a sample within half of max(r, 3 cm) (inside
+solid it steps less than that unless it is already that deep; outside it never steps past solid). So an axis point
+of static solid whose depth exceeds ρ(1 − s/D) + r + (½ + T) max(r, 3 cm) (T: the slope bound, r = K s/D, toward the
+sun ρ and T s) blocks every pixel, if the march's next sample still lies short of every ray's end, the point is no
+light's surface, and no moving object comes within the samples' reach. The axis is walked through the first two solid
+runs it meets. Blocked lights take shadow factor 0 without a march; this covers the walls between rooms that are too
+thin for the probes' larger balls (below) to prove.
 
 A pixel's direct light and its highlights (`direct_spec`) are shaded in a pass of their own before the view pass, which
 adds them to the pixel's indirect and reflected light (`view.wgsl` `dl_main`). Of the specular lobe the highlights

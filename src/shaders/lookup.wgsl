@@ -530,22 +530,22 @@ const TILE_ALL: f32 = 1e30;
 // D + rho] from pixel j's origin: pixel j's ray point at t = s D_j / D lies on the segment from its origin to X at
 // the fraction s / D, within rho (1 - s / D) of the axis point c + l s at the same fraction, and its cone's radius
 // there is tan_a_j t = (tan_a_j D_j) s / D, with tan_a_j D_j at most Kt. tend: the axis length (s) past which no
-// pixel's ray goes.
-struct TileAxis { l: vec3f, ok: bool, conv: bool, D: f32, Dn: f32, Dp: f32, T: f32, Kt: f32, tend: f32 }
+// pixel's ray goes; fend: the fraction of D_j (the sun: the t) every pixel's ray reaches.
+struct TileAxis { l: vec3f, ok: bool, conv: bool, D: f32, Dn: f32, Dp: f32, T: f32, Kt: f32, tend: f32, fend: f32 }
 fn tile_axis(b: u32, c: vec3f, rho: f32, lift: f32) -> TileAxis {
-  let off = TileAxis(vec3f(0.), false, false, 0., 0., 0., 0., 0., 0.);
+  let off = TileAxis(vec3f(0.), false, false, 0., 0., 0., 0., 0., 0., 0.);
   if (b == 8u) {
     if (dot(frame.sun_col.xyz, frame.sun_col.xyz) <= 0.) { return off; }
-    return TileAxis(normalize(frame.sun_dir.xyz), true, false, 0., 0., 0., frame.sun_ext.x, 0., 30.);
+    return TileAxis(normalize(frame.sun_dir.xyz), true, false, 0., 0., 0., frame.sun_ext.x, 0., 30., 30.);
   }
   if (b < 8u) {
     if (b >= min(frame.num_lights, MAX_LIGHTS)) { return off; }
     // a pixel's cone slope is R / sqrt(D_p^2 - R^2) for its point's distance D_p >= D - rho - lift from the centre; its
-    // ray ends R short of the centre (or .01 from its origin)
+    // ray ends R short of the centre (or .01 from its origin), past the fraction 1 - R / Dn of D_j
     let L = frame.light_pos_r[b]; let lv = L.xyz - c; let D = length(lv);
     let Dm = D - rho - lift; if (Dm <= L.w) { return off; }
     let sa = min(L.w / Dm, .999); let T = sa / sqrt(1. - sa * sa); let Dn = D - rho; let Dp = D + rho;
-    return TileAxis(lv / D, true, true, D, Dn, Dp, T, T * Dp, D * max(1. - L.w / Dp, .01 / max(Dn, 1e-3)));
+    return TileAxis(lv / D, true, true, D, Dn, Dp, T, T * Dp, D * max(1. - L.w / Dp, .01 / max(Dn, 1e-3)), 1. - L.w / Dn);
   }
   let i = b - 9u; if (i >= min(frame.num_rects.x, MAX_RECTS)) { return off; }
   // a pixel's cone slope is re / D_j, so tan_a_j D_j = re; its ray ends clear_j = min(re / max(cos_j, .1), .5 D_j)
@@ -554,8 +554,9 @@ fn tile_axis(b: u32, c: vec3f, rho: f32, lift: f32) -> TileAxis {
   let lv = frame.rects[4u * i].xyz + .5 * (e1 + e2) - c; let D = length(lv); let l = lv / D;
   let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
   let Dn = D - rho; let Dp = D + rho; if (Dn <= re) { return off; }
-  let dl = 2. * rho / Dn;
-  return TileAxis(l, true, true, D, Dn, Dp, re / Dn, re, D * (1. - min(re / (Dp * max(abs(dot(l, a)) / la + dl, .1)), .5)));
+  let dl = 2. * rho / Dn; let ca = abs(dot(l, a)) / la;
+  return TileAxis(l, true, true, D, Dn, Dp, re / Dn, re, D * (1. - min(re / (Dp * max(ca + dl, .1)), .5)),
+                  1. - min(re / (Dn * max(ca - dl, .1)), .5));
 }
 // The rate at which the radius r(s) = r0 + kap s about the axis point at s that holds every pixel's ray point and a
 // cone of slope m (times its t) about it grows with s: m for parallel rays; for converging ones the offset
@@ -630,6 +631,42 @@ fn tile_light(b: u32, c: vec3f, rho: f32, lift: f32, B: array<vec4f, 4>) -> vec2
   // to the pixels' t (TILE_ALL and 0 stay)
   return vec2f(J.x * fa, select(J.y * fb, TILE_ALL, J.y >= TILE_ALL));
 }
+// Whether light slot b's march returns 0 for every ray of the tile: some axis point q(s) inside static solid at depth
+// dq has every pixel's ray point at that s (t_j = s D_j / D) at depth d0 >= dq - rho (1 - s / D) (the sun: dq - rho),
+// and its cone radius there is at most r = Kt s / D (the sun: T s), with slopes floored at .004. The march returns 0 at
+// the first solid sample deeper than its cone's radius; inside solid it steps less than max(r, .03) (more only from a
+// sample that deep), and outside it never steps past a point that deep. So the samples just before and after the point
+// are less than max(r, .03) apart, one of them within half that of it, at depth > d0 - max(r, .03) / 2, and its
+// radius is below r + T max(r, .03): d0 >= r + (.5 + T) max(r, .03) makes it return there, if the later sample lies
+// short of the ray's end (fend) and within the march. The point is static solid, not a light's (its id), with no
+// moving object within the samples' reach (they read the static field there, as light_vis's blocked proof does).
+// The walk starts at pixel t t0 (where tile_light's clear proof ended: no solid before it).
+fn tile_blocked(b: u32, c: vec3f, rho: f32, lift: f32, t0: f32) -> bool {
+  let A = tile_axis(b, c, rho, lift); if (!A.ok) { return false; }
+  let T = max(A.T, .004); let K = max(A.Kt, .004 * A.Dp);
+  var t = select(t0, t0 * A.D / max(A.Dn, 1e-6), A.conv); var runs = 0; var inside = false;
+  for (var i = 0; i < TILE_BSTEPS; i++) {
+    let q = c + A.l * t; let d = shadow_static_d(q);
+    if (d >= 0.) {
+      if (inside) { inside = false; runs++; if (runs >= 2) { break; } }
+      t += max(d, .01);
+    } else {
+      inside = true;
+      let f = select(1., t / A.D, A.conv);
+      let r = select(T * t, K * f, A.conv); let w = max(r, .03);
+      let need = select(rho, rho * (1. - f), A.conv) + r + (.5 + T) * w;
+      // the later sample short of the ray's end, and the point past the march's start (.01)
+      let fits = select(t + w < A.fend, f + w / A.Dn < A.fend && t * A.Dn / A.D > .01, A.conv);
+      if (!fits) { break; }
+      if (-d >= need && !(STATIC_LIGHTS && is_direct_light(shadow_static_id(q))) &&
+          shadow_dyn(q).x > need - r - (.5 + T) * w + w + .01) { return true; }
+      t += max(.5 * (need + d), .01);
+    }
+  }
+  return false;
+}
+// steps of tile_blocked's axis march
+const TILE_BSTEPS: i32 = 32;
 // Direct light at a probe-ray hit: every light evaluated at the hit, its shadow factor interpolated from the probes'
 // cached visibility (light_vis.wgsl) instead of marched. The levels of the stack(s) ring_pick selects are read finest
 // first, each taking the share its weight covers (as irr_fallback), with the irradiance weights (probe_w: a probe's
