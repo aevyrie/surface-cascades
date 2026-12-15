@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 pub struct FrameState {
     pub time_ms: f64,
     pub light_on: bool,
+    /// glTF scenes: the animated movers' poses at time_ms (scenes::SceneTime::poses), written with the frame
+    pub poses: Vec<(Vec3, Mat3)>,
     pub bounce: bool,
     /// 0..0.98 blend toward the previous frame (0 = off)
     pub temporal: f32,
@@ -76,6 +78,13 @@ pub struct FrameState {
     pub res: UVec2,
     pub overlay_size: f32,
     pub overlay_col: Vec3,
+}
+
+impl FrameState {
+    /// The scene's animation inputs of this frame: every pass of a frame poses the movers from this one snapshot.
+    pub fn scene_time(&self) -> crate::scenes::SceneTime {
+        crate::scenes::SceneTime { time_ms: self.time_ms, light_on: self.light_on, poses: self.poses.clone() }
+    }
 }
 
 #[derive(Resource, Clone, Default)]

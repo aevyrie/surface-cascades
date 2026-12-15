@@ -147,14 +147,13 @@ fn prepare_gi(
     if f.probe_age && f.probes >= 0 {
         gi.solver.upload_age(&queue);
     }
+    let st = f.scene_time();
     if !f.freeze {
-        let st = crate::scenes::SceneTime { time_ms: f.time_ms, light_on: f.light_on };
         gi.solver.movers.prepare(&queue, &st, f.movers, f.bounce, f.temporal, f.mover_contact);
     }
     gi.solver.movers.schedule(&queue, f.eye, f.rt, f.up, f.fw, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32);
     {
         // clipmap scroll to the camera, mesh-mover poses
-        let st = crate::scenes::SceneTime { time_ms: f.time_ms, light_on: f.light_on };
         gi.solver.fields.prepare(wdev, &queue, &st, f.eye, false);
     }
     let (dims, gmin, s0) = gi.solver.grid;

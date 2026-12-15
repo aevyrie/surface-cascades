@@ -294,7 +294,7 @@ impl ViewPasses {
                 proj: [f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32, 0.01, 1e4],
                 // the TAA offset in normalized device coordinates (y up)
                 jit: [2.0 * jit.x / f.res.x.max(1) as f32, -2.0 * jit.y / f.res.y.max(1) as f32, 0.0, 0.0],
-                mv: r.mover_rows(&crate::scenes::SceneTime { time_ms: f.time_ms, light_on: f.light_on }),
+                mv: r.mover_rows(&f.scene_time()),
             };
             queue.write_buffer(&r.u, 0, bytemuck::bytes_of(&ru));
         }
@@ -849,7 +849,8 @@ impl Plugin for ViewerPlugin {
             .insert_resource(self.frame.clone())
             .insert_resource(PerfRes(self.perf.clone()))
             .add_systems(Startup, setup)
-            .add_systems(Update, (apply_queued, keys, orbit, bench_frame, (resize_output, publish_state, ghost_test).chain(), hud, auto_shot).chain());
+            .add_systems(Update, (apply_queued, keys, orbit, bench_frame, (resize_output, publish_state, ghost_test).chain(), hud, auto_shot).chain())
+            .add_systems(PostUpdate, bind_scene.after(crate::gltf_anim::AnimPoses));
     }
 }
 
@@ -1162,6 +1163,13 @@ fn resize_output(
     node.image = h;
 }
 
+/// The scene's uniforms (lights on movers included) from the frame's time and mover poses, once the animation has
+/// posed them (gltf_anim.rs, the same update)
+fn bind_scene(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>) {
+    let mut f = shared.0.lock().unwrap();
+    f.scene = (cfg.scene_bind)(&f.scene_time());
+}
+
 fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>) {
     c.last_time = time.elapsed_secs_f64() * 1000.0;
     let mut time_ms = c.time_frozen.unwrap_or(c.last_time);
@@ -1211,7 +1219,6 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.diff_abs = c.diff_abs;
     f.diff_scale = c.diff_scale;
     f.split = c.split;
-    f.scene = (cfg.scene_bind)(&SceneTime { time_ms, light_on: c.light_on });
     f.eye = eye;
     f.rt = rt;
     f.up = up;

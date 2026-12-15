@@ -1,6 +1,8 @@
 //! Animation of glTF scenes (scenes/gltf_scene.rs): Bevy loads the same .glb (bevy_gltf), plays all of its
 //! animation clips (AnimationGraph + AnimationPlayer) paused at the frame time, and the movers and the camera take
-//! their poses from the animated nodes' global transforms. Nothing of the spawned glTF scene is drawn by Bevy: its
+//! their poses from the animated nodes' global transforms. The movers' poses go into the frame state with the time
+//! they were posed at (FrameState::poses), so a rendered frame takes them from its own snapshot: every pass of the
+//! frame sees the same poses, those of the frame's time. Nothing of the spawned glTF scene is drawn by Bevy: its
 //! cameras are deactivated, and surface-rc renders the scene itself.
 
 use crate::scenes::gltf_scene;
@@ -17,6 +19,10 @@ pub struct GltfAnimPlugin {
     pub path: String,
     pub frame: SharedFrame,
 }
+
+/// The system that writes the frame's mover poses (systems that read them run after it).
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AnimPoses;
 
 #[derive(Resource)]
 struct Anim {
@@ -38,8 +44,10 @@ impl Plugin for GltfAnimPlugin {
             movers: gltf_scene::mover_nodes(),
             camera: gltf_scene::animated_camera(),
         })
-        .add_systems(Update, (load, drive).chain())
-        .add_systems(PostUpdate, (no_cameras, read_poses).after(TransformSystems::Propagate));
+        .add_systems(Update, load)
+        // after Update, where the viewer sets the frame's time
+        .add_systems(PostUpdate, drive.before(bevy::app::AnimationSystems))
+        .add_systems(PostUpdate, (no_cameras, read_poses.in_set(AnimPoses)).after(TransformSystems::Propagate));
     }
 }
 
@@ -81,14 +89,17 @@ fn no_cameras(mut cams: Query<&mut Camera, (Added<Camera>, With<Name>)>) {
     }
 }
 
+/// the movers' poses at the frame's time into the frame state (the rest pose of a mover whose node isn't spawned yet)
 fn read_poses(a: Res<Anim>, nodes: Query<(&Name, &GlobalTransform)>) {
+    let mut poses = gltf_scene::rest_poses();
     for (name, g) in &nodes {
         let (_, rot, pos) = g.to_scale_rotation_translation();
         if let Some(i) = a.movers.iter().position(|m| m.as_str() == name.as_str()) {
-            gltf_scene::set_pose(i, pos, Mat3::from_quat(rot));
+            poses[i] = (pos, Mat3::from_quat(rot));
         }
         if a.camera.as_deref() == Some(name.as_str()) {
             gltf_scene::set_camera(pos, Mat3::from_quat(rot));
         }
     }
+    a.frame.0.lock().unwrap().poses = poses;
 }

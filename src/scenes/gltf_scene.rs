@@ -36,12 +36,11 @@ struct MoverSrc {
 struct Loaded {
     uniforms: SceneUniforms,
     movers: Vec<MoverSrc>,
+    /// the movers' world-from-node rest poses
+    rest: Vec<(Vec3, Mat3)>,
 }
 
 static LOADED: OnceLock<Loaded> = OnceLock::new();
-/// the movers' current world-from-node poses (rest pose until the animation runs)
-static POSES: Mutex<Vec<(Vec3, Mat3)>> = Mutex::new(Vec::new());
-
 /// the camera's current pose when its node is animated (eye, world-from-camera rotation)
 static CAMERA: Mutex<Option<(Vec3, Mat3)>> = Mutex::new(None);
 static CAMERA_NODE: OnceLock<Option<String>> = OnceLock::new();
@@ -78,15 +77,14 @@ pub fn mover_nodes() -> Vec<String> {
     LOADED.get().map_or(vec![], |l| l.movers.iter().map(|m| m.node.clone()).collect())
 }
 
-/// Sets mover i's pose (world-from-node translation and rotation; called with the animation's transforms).
-pub fn set_pose(i: usize, pos: Vec3, rot: Mat3) {
-    if let Some(p) = POSES.lock().unwrap().get_mut(i) {
-        *p = (pos, rot);
-    }
+/// The movers' rest poses (world-from-node translation and rotation), in mover order.
+pub fn rest_poses() -> Vec<(Vec3, Mat3)> {
+    LOADED.get().map_or(vec![], |l| l.rest.clone())
 }
 
-fn pose(i: usize) -> Pose {
-    let (pos, rot) = POSES.lock().unwrap()[i];
+/// Mover i's pose at the frame's time (SceneTime::poses, written by gltf_anim.rs; the rest pose before that).
+fn pose(i: usize, t: &SceneTime) -> Pose {
+    let (pos, rot) = t.poses.get(i).copied().unwrap_or_else(|| LOADED.get().expect("glTF scene not loaded").rest[i]);
     Pose { pos, rot, on: true }
 }
 
@@ -95,15 +93,15 @@ fn mesh(i: usize) -> MeshSrc {
     MeshSrc { name: m.name.clone(), positions: m.positions.clone(), indices: m.indices.clone(), tri_mat: m.tri_mat.clone(), normals: m.normals.clone(), uvs: m.uvs.clone() }
 }
 
-const POSE: [fn(&SceneTime) -> Pose; MAX_MOVERS] = [|_| pose(0), |_| pose(1), |_| pose(2), |_| pose(3), |_| pose(4), |_| pose(5), |_| pose(6), |_| pose(7)];
+const POSE: [fn(&SceneTime) -> Pose; MAX_MOVERS] = [|t| pose(0, t), |t| pose(1, t), |t| pose(2, t), |t| pose(3, t), |t| pose(4, t), |t| pose(5, t), |t| pose(6, t), |t| pose(7, t)];
 const MESH: [fn() -> MeshSrc; MAX_MOVERS] = [|| mesh(0), || mesh(1), || mesh(2), || mesh(3), || mesh(4), || mesh(5), || mesh(6), || mesh(7)];
 
-fn bind(_: &SceneTime) -> SceneUniforms {
+fn bind(t: &SceneTime) -> SceneUniforms {
     let l = LOADED.get().expect("glTF scene not loaded");
     let mut u = l.uniforms.clone();
     for (i, m) in l.movers.iter().enumerate() {
         if let Some((c, r, col)) = m.light {
-            let p = pose(i);
+            let p = pose(i, t);
             u.lights.spheres.push(SphereLight { pos: p.pos + p.rot * c, r, col });
         }
     }
@@ -352,8 +350,7 @@ pub fn scene(path: &str) -> Scene {
             probes: m.reflects,
         })
         .collect();
-    *POSES.lock().unwrap() = poses;
-    let _ = LOADED.set(Loaded { uniforms: u, movers });
+    let _ = LOADED.set(Loaded { uniforms: u, movers, rest: poses });
     let path = leak(path.to_string());
     Scene {
         key: path,

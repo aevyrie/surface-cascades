@@ -90,11 +90,14 @@ pub struct RectLight {
 }
 
 /// Inputs the scene can animate from (subset of the frame state).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct SceneTime {
     /// milliseconds, like requestAnimationFrame time
     pub time_ms: f64,
     pub light_on: bool,
+    /// glTF scenes: the animated movers' world-from-node poses (translation, rotation) at time_ms, in mover order
+    /// (gltf_anim.rs; empty: the rest poses)
+    pub poses: Vec<(Vec3, Mat3)>,
 }
 
 /// What `bind` produces: scene-defined params + lights.

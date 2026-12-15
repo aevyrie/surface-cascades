@@ -273,7 +273,7 @@ impl FieldGpu {
             s.clip = Some(Clip { tex, store_view, levels, bvh, statics, pipe, g0, l1, region_u, region_bg, movers_in_clip: cfg.movers_in_clip, regions: vec![] });
             s.lib = Some(lib);
             // initial poses + full composite around the start camera
-            s.prepare(device, queue, &SceneTime { time_ms: 0.0, light_on: true }, cfg.cam0, true);
+            s.prepare(device, queue, &SceneTime { time_ms: 0.0, light_on: true, poses: vec![] }, cfg.cam0, true);
         } else {
             s.lib = Some(lib);
         }

@@ -645,7 +645,7 @@ impl Reference {
         key.extend([t.ref_res.x, t.ref_res.y, self.trace_pipe.version()]);
         // mesh movers at the current time (their poses are in the key through time_dep: scenes with movers)
         if !self.movers.is_empty() {
-            let st = SceneTime { time_ms: f.time_ms, light_on: f.light_on };
+            let st = f.scene_time();
             for (k, m) in self.movers.iter().enumerate() {
                 let p = (m.pose)(&st);
                 for r in 0..3 {
