@@ -10,6 +10,9 @@ pub struct FrameState {
     pub light_on: bool,
     /// glTF scenes: the animated movers' poses at time_ms (scenes::SceneTime::poses), written with the frame
     pub poses: Vec<(Vec3, Mat3)>,
+    /// glTF scenes whose camera node is animated: its pose at time_ms (eye, world-from-camera rotation), written with
+    /// the frame (gltf_anim.rs; none until the animation has posed it)
+    pub anim_camera: Option<(Vec3, Mat3)>,
     pub bounce: bool,
     /// 0..0.98 blend toward the previous frame (0 = off)
     pub temporal: f32,

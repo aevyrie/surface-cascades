@@ -1,8 +1,8 @@
 //! Animation of glTF scenes (scenes/gltf_scene.rs): Bevy loads the same .glb (bevy_gltf), plays all of its
 //! animation clips (AnimationGraph + AnimationPlayer) paused at the frame time, and the movers and the camera take
-//! their poses from the animated nodes' global transforms. The movers' poses go into the frame state with the time
-//! they were posed at (FrameState::poses), so a rendered frame takes them from its own snapshot: every pass of the
-//! frame sees the same poses, those of the frame's time. Nothing of the spawned glTF scene is drawn by Bevy: its
+//! their poses from the animated nodes' global transforms. The poses go into the frame state with the time they
+//! were posed at (FrameState::poses, anim_camera), so a rendered frame takes them from its own snapshot: every pass
+//! of the frame sees the same poses, those of the frame's time. Nothing of the spawned glTF scene is drawn by Bevy: its
 //! cameras are deactivated, and surface-rc renders the scene itself.
 
 use crate::scenes::gltf_scene;
@@ -89,17 +89,21 @@ fn no_cameras(mut cams: Query<&mut Camera, (Added<Camera>, With<Name>)>) {
     }
 }
 
-/// the movers' poses at the frame's time into the frame state (the rest pose of a mover whose node isn't spawned yet)
+/// the movers' and the animated camera's poses at the frame's time into the frame state (the rest pose of a mover
+/// whose node isn't spawned yet)
 fn read_poses(a: Res<Anim>, nodes: Query<(&Name, &GlobalTransform)>) {
     let mut poses = gltf_scene::rest_poses();
+    let mut camera = None;
     for (name, g) in &nodes {
         let (_, rot, pos) = g.to_scale_rotation_translation();
         if let Some(i) = a.movers.iter().position(|m| m.as_str() == name.as_str()) {
             poses[i] = (pos, Mat3::from_quat(rot));
         }
         if a.camera.as_deref() == Some(name.as_str()) {
-            gltf_scene::set_camera(pos, Mat3::from_quat(rot));
+            camera = Some((pos, Mat3::from_quat(rot)));
         }
     }
-    a.frame.0.lock().unwrap().poses = poses;
+    let mut f = a.frame.0.lock().unwrap();
+    f.poses = poses;
+    f.anim_camera = camera;
 }

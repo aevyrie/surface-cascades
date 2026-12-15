@@ -19,7 +19,7 @@
 use super::*;
 use crate::fields::MeshSrc;
 use bevy::math::{Mat3, Mat4, Quat, Vec3};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 /// at most this many movers (the mesh-mover field limit)
 const MAX_MOVERS: usize = 8;
@@ -41,22 +41,11 @@ struct Loaded {
 }
 
 static LOADED: OnceLock<Loaded> = OnceLock::new();
-/// the camera's current pose when its node is animated (eye, world-from-camera rotation)
-static CAMERA: Mutex<Option<(Vec3, Mat3)>> = Mutex::new(None);
 static CAMERA_NODE: OnceLock<Option<String>> = OnceLock::new();
 
 /// Name of the camera node when an animation moves it.
 pub fn animated_camera() -> Option<String> {
     CAMERA_NODE.get().cloned().flatten()
-}
-
-pub fn set_camera(pos: Vec3, rot: Mat3) {
-    *CAMERA.lock().unwrap() = Some((pos, rot));
-}
-
-/// The animated camera's (eye, right, up, forward), once the animation has posed it.
-pub fn camera_basis() -> Option<(Vec3, Vec3, Vec3, Vec3)> {
-    CAMERA.lock().unwrap().map(|(p, r)| (p, r * Vec3::X, r * Vec3::Y, r * -Vec3::Z))
 }
 
 static PRESETS: OnceLock<&'static [(&'static str, CameraConfig)]> = OnceLock::new();

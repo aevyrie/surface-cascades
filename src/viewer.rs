@@ -878,7 +878,7 @@ impl Plugin for ViewerPlugin {
             .insert_resource(PerfRes(self.perf.clone()))
             .add_systems(Startup, setup)
             .add_systems(Update, (apply_queued, keys, orbit, bench_frame, (resize_output, publish_state, ghost_test).chain(), hud, auto_shot).chain())
-            .add_systems(PostUpdate, bind_scene.after(crate::gltf_anim::AnimPoses));
+            .add_systems(PostUpdate, finish_frame.after(crate::gltf_anim::AnimPoses));
     }
 }
 
@@ -1191,11 +1191,16 @@ fn resize_output(
     node.image = h;
 }
 
-/// The scene's uniforms (lights on movers included) from the frame's time and mover poses, once the animation has
-/// posed them (gltf_anim.rs, the same update)
-fn bind_scene(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>) {
+/// Once the animation has posed this update's frame (gltf_anim.rs): the scene's uniforms (lights on movers included)
+/// from the frame's time and mover poses, and an animated glTF camera's view (unless the benchmark path drives it).
+fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>) {
     let mut f = shared.0.lock().unwrap();
     f.scene = (cfg.scene_bind)(&f.scene_time());
+    if let Some((p, r)) = f.anim_camera {
+        if !bench.is_some_and(|b| b.run_ms > -WARM_MS) {
+            (f.eye, f.rt, f.up, f.fw) = (p, r * Vec3::X, r * Vec3::Y, r * -Vec3::Z);
+        }
+    }
 }
 
 fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>) {
@@ -1205,10 +1210,10 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
         // deterministic animation time and camera path
         time_ms = b.run_ms.max(0.0);
     }
+    // a glTF scene whose camera is animated takes the camera node's pose instead (finish_frame)
     let (eye, rt, up, fw) = match &bench {
         Some(b) if b.run_ms > -WARM_MS => b.basis,
-        // a glTF scene whose camera is animated: the camera node's pose (gltf_anim.rs)
-        _ => crate::scenes::gltf_scene::camera_basis().unwrap_or_else(|| c.basis()),
+        _ => c.basis(),
     };
     let mut f = shared.0.lock().unwrap();
     f.bench = match &bench { None => 0, Some(b) if b.measuring => 2, Some(_) => 1 };
