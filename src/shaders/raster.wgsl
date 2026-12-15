@@ -8,14 +8,22 @@ struct RasterU { eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f, proj: vec4f, jit: 
 @group(0) @binding(1) var<storage, read> vpos: array<vec4f>;   // (pos, u)
 @group(0) @binding(2) var<storage, read> vnrm: array<vec4f>;   // (normal, v)
 @group(0) @binding(3) var<storage, read> vmat: array<u32>;    // material per vertex (indexed draw) | (mover + 1) << 16
-@group(0) @binding(4) var<storage, read> mats: array<vec4f>;   // 2 per material: baseColorFactor, (layer or -1, alpha cutoff or -1, -, -)
-@group(0) @binding(5) var base_tex: texture_2d_array<f32>;
-@group(0) @binding(6) var base_samp: sampler;
+@group(0) @binding(4) var<storage, read> mats: array<vec4f>;   // 2 per material: baseColorFactor, (layer or -1, alpha cutoff or -1, bucket, -)
+@group(0) @binding(5) var base_samp: sampler;
 // skinned meshes (skin.rs): 5 per vertex: (pos, u), (normal, v), joints, weights, (material, -, -, -) in the bind pose;
 // 3 vertex indices per triangle; this frame's skinning matrices (joint world × inverse bind)
-@group(0) @binding(7) var<storage, read> skin_vtx: array<vec4f>;
-@group(0) @binding(8) var<storage, read> skin_idx: array<u32>;
-@group(0) @binding(9) var<storage, read> joints: array<mat4x4f>;
+@group(0) @binding(6) var<storage, read> skin_vtx: array<vec4f>;
+@group(0) @binding(7) var<storage, read> skin_idx: array<u32>;
+@group(0) @binding(8) var<storage, read> joints: array<mat4x4f>;
+// base-colour textures by size (raster.rs TEX_BUCKETS): bucket k holds 64 << k square images
+@group(0) @binding(9) var base_t0: texture_2d_array<f32>;
+@group(0) @binding(10) var base_t1: texture_2d_array<f32>;
+@group(0) @binding(11) var base_t2: texture_2d_array<f32>;
+@group(0) @binding(12) var base_t3: texture_2d_array<f32>;
+@group(0) @binding(13) var base_t4: texture_2d_array<f32>;
+@group(0) @binding(14) var base_t5: texture_2d_array<f32>;
+@group(0) @binding(15) var base_t6: texture_2d_array<f32>;
+@group(0) @binding(16) var base_t7: texture_2d_array<f32>;
 
 struct VOut { @builtin(position) pos: vec4f, @location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) @interpolate(flat) mat: u32 }
 
@@ -52,10 +60,22 @@ fn vs_skin(@builtin(vertex_index) k: u32) -> VOut {
 
 struct FOut { @location(0) o0: vec4f, @location(1) o1: vec4f, @location(2) o2: vec4f }
 
-// the texel of the material's base-colour layer (layer 0, unused, for untextured materials). WebGPU requires
-// textureSample in uniform control flow: the masked draw samples always (its alpha cuts), the opaque ones on a branch
-// on a uniform
-fn base(v: VOut) -> vec4f { let x = mats[2u * v.mat + 1u]; return textureSample(base_tex, base_samp, v.uv, max(i32(x.x), 0)); }
+// the texel of the material's base-colour layer (layer 0 of bucket 0, unused, for untextured materials), with the
+// derivatives of the uv taken first: the bucket varies per pixel, and textureSampleGrad needs no uniform control flow
+fn base(v: VOut) -> vec4f {
+  let x = mats[2u * v.mat + 1u]; let l = max(i32(x.x), 0);
+  let gx = dpdx(v.uv); let gy = dpdy(v.uv);
+  switch (i32(x.z)) {
+    case 1: { return textureSampleGrad(base_t1, base_samp, v.uv, l, gx, gy); }
+    case 2: { return textureSampleGrad(base_t2, base_samp, v.uv, l, gx, gy); }
+    case 3: { return textureSampleGrad(base_t3, base_samp, v.uv, l, gx, gy); }
+    case 4: { return textureSampleGrad(base_t4, base_samp, v.uv, l, gx, gy); }
+    case 5: { return textureSampleGrad(base_t5, base_samp, v.uv, l, gx, gy); }
+    case 6: { return textureSampleGrad(base_t6, base_samp, v.uv, l, gx, gy); }
+    case 7: { return textureSampleGrad(base_t7, base_samp, v.uv, l, gx, gy); }
+    default: { return textureSampleGrad(base_t0, base_samp, v.uv, l, gx, gy); }
+  }
+}
 // an opaque surface's texel, sampled only while textures are on
 fn base_opaque(v: VOut) -> vec4f { var tx = vec4f(1.); if (ru.opts.x > .5) { tx = base(v); } return tx; }
 

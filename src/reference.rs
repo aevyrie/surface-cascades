@@ -130,7 +130,7 @@ fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RefG {
-    /// has static mesh, mesh materials, base-colour texture size, mesh movers
+    /// has static mesh, mesh materials, -, mesh movers
     mesh: [u32; 4],
     /// material table, static BVH nodes, static triangles (vec4 offsets into `geo`)
     offs: [u32; 4],
@@ -261,7 +261,7 @@ pub struct Reference {
     t_max: f32,
     geo: wgpu::Buffer,
     geo_u: wgpu::Buffer,
-    tex: wgpu::TextureView,
+    tex: Vec<wgpu::TextureView>,
     samp: wgpu::Sampler,
     refg: RefG,
     movers: Vec<RefMover>,
@@ -309,7 +309,7 @@ impl Reference {
         diag: f32,
         opts: RefOpts,
         scene: &RefScene,
-        raster: Option<(&RasterData, &wgpu::TextureView)>,
+        raster: Option<(&RasterData, &Vec<wgpu::TextureView>)>,
     ) -> Self {
         let scene_wgsl = scene.wgsl;
         let direct = opts.max_depth == 1;
@@ -323,7 +323,6 @@ impl Reference {
         let mut depth = 0;
         if let Some((r, _)) = raster {
             refg.mesh[1] = r.mats.len() as u32;
-            refg.mesh[2] = r.tex_size;
             refg.offs[0] = data.len() as u32;
             for m in &r.mats {
                 data.push([m[0], m[1], m[2], m[3]]);
@@ -394,7 +393,7 @@ impl Reference {
             geo_hash = fnv(FNV0, bytemuck::cast_slice(&data));
             geo_hash = fnv(geo_hash, bytemuck::bytes_of(&refg));
             if let Some((r, _)) = raster {
-                for mip in r.layers.iter().flatten() {
+                for mip in r.buckets.iter().flatten().flatten() {
                     geo_hash = fnv(geo_hash, mip);
                 }
             }
@@ -402,20 +401,25 @@ impl Reference {
         let geo = storage_init(device, "reference geometry", &data);
         drop(data);
         let geo_u = uniform_init(device, "reference geometry u", &refg);
-        let tex = match raster {
+        // the raster's base-colour buckets, or 1×1 placeholders
+        let tex: Vec<wgpu::TextureView> = match raster {
             Some((_, tv)) => tv.clone(),
-            None => device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("reference no texture"),
-                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
+            None => (0..crate::raster::TEX_BUCKETS)
+                .map(|_| {
+                    device
+                        .create_texture(&wgpu::TextureDescriptor {
+                            label: Some("reference no texture"),
+                            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        })
+                        .create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
                 })
-                .create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() }),
+                .collect(),
         };
         let samp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("reference base colour"),
@@ -426,20 +430,13 @@ impl Reference {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let tex_entry = wgpu::BindGroupLayoutEntry {
-            binding: 4,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2Array,
-                multisampled: false,
-            },
-            count: None,
-        };
         let trace_layout = layout(
             device,
             "reference g1",
-            &[storage_entry(0, false), dyn_uniform_entry(1, std::mem::size_of::<RefU>() as u64), storage_entry(2, true), uniform_entry(3), tex_entry, sampler_entry(5)],
+            &[storage_entry(0, false), dyn_uniform_entry(1, std::mem::size_of::<RefU>() as u64), storage_entry(2, true), uniform_entry(3), sampler_entry(5)]
+                .into_iter()
+                .chain((0..crate::raster::TEX_BUCKETS as u32).map(|k| crate::raster::bucket_entry(6 + k, wgpu::ShaderStages::COMPUTE)))
+                .collect::<Vec<_>>(),
         );
         // PROBE_REF=1 (native diagnostic, tools/probe_ref.py): trace the cascades' probe rays instead of the camera's
         let probe_ref = cfg!(not(target_arch = "wasm32")) && std::env::var("PROBE_REF").is_ok();
@@ -531,9 +528,11 @@ impl Reference {
                 },
                 wgpu::BindGroupEntry { binding: 2, resource: self.geo.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: self.geo_u.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.tex) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.samp) },
-            ],
+            ]
+            .into_iter()
+            .chain(self.tex.iter().enumerate().map(|(k, t)| wgpu::BindGroupEntry { binding: 6 + k as u32, resource: wgpu::BindingResource::TextureView(t) }))
+            .collect::<Vec<_>>(),
         });
         let err_n = res.x.div_ceil(8) as u64 * res.y.div_ceil(8) as u64;
         let err = device.create_buffer(&wgpu::BufferDescriptor {

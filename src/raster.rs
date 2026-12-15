@@ -5,8 +5,10 @@
 //! Mesh movers are drawn too, from their triangles in their own frame, posed every frame (RasterU.mv): every
 //! surface the view shades has the mesh's own position and interpolated normal. Skinned meshes (skin.rs) are drawn
 //! last, opaque, by `vs_skin`: linear-blend skinning by the joint matrices of the frame (`set_joints`).
-//! Base-colour textures: one sRGB 2D array, every image resized to a common square size (512/256/128 by count),
-//! mipmapped on the CPU in linear values, anisotropic filtering. The G-buffer's textured flag (RasterU.opts.x, setting
+//! Base-colour textures: kept at their own resolution, in sRGB 2D arrays by size (TEX_BUCKETS buckets: square powers
+//! of two from TEX_MIN to TEX_MIN << 7; an image is scaled up to the next one that holds it, larger than the last or
+//! than the device allows: scaled down), mipmapped on the CPU in linear values, anisotropic filtering. A material
+//! records its image's bucket and layer. The G-buffer's textured flag (RasterU.opts.x, setting
 //! `textures`) says whether primary pixels take the textured base colour or the material's mean albedo.
 
 use crate::fields::MeshSrc;
@@ -21,6 +23,12 @@ use rayon::prelude::*;
 const CLUSTER: u32 = 512;
 /// mesh movers drawn (RasterU.mv; raster.wgsl MAXMV)
 pub const MAX_MV: usize = 8;
+/// base-colour texture buckets (raster.wgsl / reference.wgsl bind one array per bucket): bucket k holds TEX_MIN << k
+/// square images
+pub const TEX_BUCKETS: usize = 8;
+pub const TEX_MIN: u32 = 64;
+/// layers per bucket (WebGPU's default maxTextureArrayLayers); an image that doesn't fit moves to the next bucket down
+const TEX_LAYERS: usize = 256;
 
 static SMALL_CULL: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| std::env::var("RASTER_SMALL").ok().and_then(|v| v.parse().ok()));
 
@@ -50,11 +58,10 @@ pub struct RasterData {
     pub mv_poses: Vec<fn(&SceneTime) -> Pose>,
     /// spatially coherent triangle ranges with bounding spheres (frustum culling); none straddles n_opaque
     pub clusters: Vec<Cluster>,
-    /// per material (baseColorFactor), (texture layer or -1, alpha cutoff or -1, 0, 0)
+    /// per material (baseColorFactor), (texture layer or -1, alpha cutoff or -1, texture bucket, 0)
     pub mats: Vec<[f32; 8]>,
-    /// texture array: layer size, mip chain per layer (RGBA8 sRGB)
-    pub tex_size: u32,
-    pub layers: Vec<Vec<Vec<u8>>>,
+    /// base-colour texture arrays per bucket (TEX_BUCKETS): the mip chain of each layer (RGBA8 sRGB)
+    pub buckets: Vec<Vec<Vec<Vec<u8>>>>,
     /// the scene's skinned meshes
     pub skin: Option<crate::skin::SkinRaster>,
 }
@@ -89,8 +96,8 @@ impl RasterData {
         let mut imgs: Vec<usize> = m.materials.iter().filter_map(|x| x.base_tex).filter(|i| m.images.contains_key(i)).collect();
         imgs.sort();
         imgs.dedup();
-        let s = if imgs.len() <= 96 { 512 } else if imgs.len() <= 256 { 256 } else { 128 };
-        // (mip chain, smallest alpha of the source image)
+        let top = TEX_MIN << (TEX_BUCKETS - 1);
+        // (mip chain from the image's bucket size down to 1, smallest alpha of the source image)
         let decoded: Vec<Option<(Vec<Vec<u8>>, f32)>> = imgs
             .par_iter()
             .map(|i| {
@@ -111,7 +118,9 @@ impl RasterData {
                         })
                         .collect()
                 };
-                let mut lv = image::imageops::resize(&lin, s, s, image::imageops::FilterType::Triangle);
+                // square power of two holding the image (scaled up, never down unless beyond the largest bucket)
+                let s = src.width().max(src.height()).next_power_of_two().clamp(TEX_MIN, top);
+                let mut lv = if src.width() == s && src.height() == s { lin } else { image::imageops::resize(&lin, s, s, image::imageops::FilterType::Triangle) };
                 let mut chain = vec![enc(&lv)];
                 let mut w = s;
                 while w > 1 {
@@ -122,30 +131,41 @@ impl RasterData {
                 Some((chain, amin))
             })
             .collect();
-        let mut layer_of = std::collections::HashMap::new();
-        let mut layers = vec![];
+        // image -> (bucket, layer); a full bucket passes the image to the next one down (its chain without the top mip)
+        let mut slot_of = std::collections::HashMap::new();
+        let mut buckets: Vec<Vec<Vec<Vec<u8>>>> = vec![vec![]; TEX_BUCKETS];
         let mut amin_of = std::collections::HashMap::new();
         for (i, d) in imgs.iter().zip(decoded) {
-            if let Some((chain, amin)) = d {
-                amin_of.insert(*i, amin);
-                layer_of.insert(*i, layers.len() as f32);
-                layers.push(chain);
+            let Some((mut chain, amin)) = d else { continue };
+            // chain length = log2(size) + 1, and size = TEX_MIN << k
+            let mut k = chain.len() - 1 - TEX_MIN.trailing_zeros() as usize;
+            while buckets[k].len() >= TEX_LAYERS && k > 0 {
+                chain.remove(0);
+                k -= 1;
             }
+            if buckets[k].len() >= TEX_LAYERS {
+                eprintln!("raster: more than {TEX_LAYERS} base-colour textures of {TEX_MIN}² or less; image {i} left out");
+                continue;
+            }
+            amin_of.insert(*i, amin);
+            slot_of.insert(*i, (k as f32, buckets[k].len() as f32));
+            buckets[k].push(chain);
         }
         let mats: Vec<[f32; 8]> = m
             .materials
             .iter()
             .map(|x| {
                 let f = x.base_color;
-                let layer = x.base_tex.and_then(|i| layer_of.get(&i).copied()).unwrap_or(-1.0);
+                let (bucket, layer) = x.base_tex.and_then(|i| slot_of.get(&i).copied()).unwrap_or((0.0, -1.0));
                 // MASK whose alpha can never fall below the cutoff (factor x the texture's smallest alpha): opaque, so
                 // it draws without discard (many exported scenes mark every material MASK)
                 let amin = f[3] * if layer >= 0.0 { x.base_tex.and_then(|i| amin_of.get(&i).copied()).unwrap_or(0.0) } else { 1.0 };
                 let cut = if x.alpha_cut >= 0.0 && amin >= x.alpha_cut { -1.0 } else { x.alpha_cut };
-                [f[0], f[1], f[2], f[3], layer, cut, 0.0, 0.0]
+                [f[0], f[1], f[2], f[3], layer, cut, bucket, 0.0]
             })
             .collect();
-        println!("raster: {} base-colour textures ({s}²), {:.0} ms", layers.len(), t0.elapsed().as_secs_f64() * 1e3);
+        let sizes: Vec<String> = buckets.iter().enumerate().filter(|b| !b.1.is_empty()).map(|(k, b)| format!("{}² x {}", TEX_MIN << k, b.len())).collect();
+        println!("raster: {} base-colour textures ({}), {:.0} ms", slot_of.len(), sizes.join(", "), t0.elapsed().as_secs_f64() * 1e3);
         // opaque triangles first, alpha-masked last: the opaque draw uses a fragment shader without discard, which keeps
         // early depth / hidden-surface removal on (any discard in the shader turns it off for the whole draw)
         // Within each part, triangles are in Morton order of their centroids and cut into CLUSTER-triangle clusters
@@ -251,7 +271,7 @@ impl RasterData {
             mv_tris.len()
         );
         let mv_poses = movers.iter().map(|m| m.1).collect();
-        Self { vp, vn, vmat, index, mats, tex_size: s, layers, n_opaque, clusters, n_tri, mv_tri, mv_poses, skin }
+        Self { vp, vn, vmat, index, mats, buckets, n_opaque, clusters, n_tri, mv_tri, mv_poses, skin }
     }
 }
 
@@ -289,12 +309,75 @@ pub struct RasterPass {
     clusters: Vec<Cluster>,
     /// visible triangle ranges this frame (merged), from cull()
     draw: Vec<(u32, u32)>,
-    /// base-colour texture array (shared with the path-traced reference)
-    pub base_tex: wgpu::TextureView,
+    /// base-colour texture arrays per bucket (shared with the path-traced reference)
+    pub base_tex: Vec<wgpu::TextureView>,
     /// skinned meshes: vertices drawn (3 per triangle), skinning matrices, pipeline
     skin_n: u32,
     joints: wgpu::Buffer,
     skin_pipe: Option<Pipe<wgpu::RenderPipeline>>,
+}
+
+/// Layout entry of a base-colour bucket (a filterable 2D array).
+pub fn bucket_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+/// The base-colour buckets on the GPU, one sRGB 2D array each (a 1×1 white placeholder for an empty one). A bucket
+/// larger than the device's max_texture_dimension_2d starts at the mip that fits. Prints their sizes and memory.
+fn upload_buckets(device: &wgpu::Device, queue: &wgpu::Queue, buckets: &[Vec<Vec<Vec<u8>>>]) -> Vec<wgpu::TextureView> {
+    use wgpu::util::DeviceExt;
+    let max = device.limits().max_texture_dimension_2d;
+    let mut bytes = 0usize;
+    let mut sizes = vec![];
+    let views = buckets
+        .iter()
+        .enumerate()
+        .map(|(k, layers)| {
+            let skip = (TEX_MIN << k).trailing_zeros().saturating_sub(max.max(1).ilog2()) as usize;
+            let (s, nl, mips) = if layers.is_empty() { (1, 1, 1) } else { ((TEX_MIN << k) >> skip, layers.len() as u32, (layers[0].len() - skip) as u32) };
+            let mut data = vec![];
+            if layers.is_empty() {
+                data.extend_from_slice(&[255u8; 4]);
+            } else {
+                for l in layers {
+                    for m in &l[skip..] {
+                        data.extend_from_slice(m);
+                    }
+                }
+                bytes += data.len();
+                sizes.push(format!("{s}² x {nl}"));
+            }
+            let tex = device.create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("base colour array"),
+                    size: wgpu::Extent3d { width: s, height: s, depth_or_array_layers: nl },
+                    mip_level_count: mips,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &data,
+            );
+            tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
+        })
+        .collect();
+    if bytes > 0 {
+        println!("raster: base-colour arrays {} ({:.1} MB with mips)", sizes.join(", "), bytes as f64 / (1 << 20) as f64);
+    }
+    views
 }
 
 pub struct GBuffer {
@@ -329,7 +412,6 @@ impl GBuffer {
 
 impl RasterPass {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, d: &RasterData) -> Self {
-        use wgpu::util::DeviceExt;
         let vs = wgpu::ShaderStages::VERTEX;
         let fs = wgpu::ShaderStages::FRAGMENT;
         let buf = |b: u32, vis| wgpu::BindGroupLayoutEntry {
@@ -349,21 +431,12 @@ impl RasterPass {
             buf(2, vs),
             buf(3, vs),
             buf(4, fs),
-            wgpu::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: fs,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry { binding: 6, visibility: fs, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            wgpu::BindGroupLayoutEntry { binding: 5, visibility: fs, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            buf(6, vs),
             buf(7, vs),
             buf(8, vs),
-            buf(9, vs),
         ];
+        let entries: Vec<_> = entries.into_iter().chain((0..TEX_BUCKETS as u32).map(|k| bucket_entry(9 + k, fs))).collect();
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("raster"), entries: &entries });
         let u = uniform_init(device, "raster u", &RasterU::zeroed());
         let vp = storage_init(device, "raster vp", &d.vp);
@@ -376,34 +449,7 @@ impl RasterPass {
         let skin_vtx = storage_init(device, "raster skin vtx", if sk.vtx.is_empty() { &[[0f32; 4]][..] } else { &sk.vtx[..] });
         let skin_idx = storage_init(device, "raster skin idx", if sk.idx.is_empty() { &[0u32][..] } else { &sk.idx[..] });
         let joints = storage_init(device, "raster joints", &vec![bevy::math::Mat4::IDENTITY.to_cols_array(); sk.joints.max(1)][..]);
-        // texture array (1×1 white placeholder when the mesh has no base-colour textures)
-        let (s, nl, mips) = if d.layers.is_empty() { (1, 1, 1) } else { (d.tex_size, d.layers.len() as u32, d.layers[0].len() as u32) };
-        let mut data = vec![];
-        if d.layers.is_empty() {
-            data.extend_from_slice(&[255u8; 4]);
-        } else {
-            for l in &d.layers {
-                for m in l {
-                    data.extend_from_slice(m);
-                }
-            }
-        }
-        let tex = device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("base colour array"),
-                size: wgpu::Extent3d { width: s, height: s, depth_or_array_layers: nl },
-                mip_level_count: mips,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            &data,
-        );
-        let tv = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+        let tvs = upload_buckets(device, queue, &d.buckets);
         let samp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("base colour"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -424,12 +470,14 @@ impl RasterPass {
                 vn.as_entire_binding(),
                 tri.as_entire_binding(),
                 mats.as_entire_binding(),
-                wgpu::BindingResource::TextureView(&tv),
                 wgpu::BindingResource::Sampler(&samp),
                 skin_vtx.as_entire_binding(),
                 skin_idx.as_entire_binding(),
                 joints.as_entire_binding(),
-            ],
+            ]
+            .into_iter()
+            .chain(tvs.iter().map(wgpu::BindingResource::TextureView))
+            .collect::<Vec<_>>(),
         );
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("raster"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
         let mk_pipe = move |device: &wgpu::Device, module: &wgpu::ShaderModule, label: &str, vs: &str, fs: &str| {
@@ -471,7 +519,7 @@ impl RasterPass {
             mv_poses: d.mv_poses.clone(),
             clusters: d.clusters.clone(),
             draw: all,
-            base_tex: tv.clone(),
+            base_tex: tvs,
             skin_n: sk.idx.len() as u32,
             joints,
             skin_pipe,

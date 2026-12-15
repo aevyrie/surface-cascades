@@ -22,7 +22,7 @@ struct RefU {
 }
 const RF_MAXMV: u32 = 32u;
 struct RefG {
-  mesh: vec4u,                      // has static mesh, mesh materials, base-colour texture size, mesh movers
+  mesh: vec4u,                      // has static mesh, mesh materials, -, mesh movers
   offs: vec4u,                      // geo offsets: material table, static BVH nodes, static triangles
   mv: array<vec4f, 128>,            // per mover: local-from-world rows (3), (node off bits, tri off bits, on, material id)
 }
@@ -30,8 +30,16 @@ struct RefG {
 @group(1) @binding(1) var<uniform> ru: RefU;
 @group(1) @binding(2) var<storage, read> geo: array<vec4f>;
 @group(1) @binding(3) var<uniform> rg: RefG;
-@group(1) @binding(4) var rf_tex: texture_2d_array<f32>;
 @group(1) @binding(5) var rf_samp: sampler;
+// base-colour textures by size (raster.rs TEX_BUCKETS; material table: layer, cutoff, bucket)
+@group(1) @binding(6) var rf_t0: texture_2d_array<f32>;
+@group(1) @binding(7) var rf_t1: texture_2d_array<f32>;
+@group(1) @binding(8) var rf_t2: texture_2d_array<f32>;
+@group(1) @binding(9) var rf_t3: texture_2d_array<f32>;
+@group(1) @binding(10) var rf_t4: texture_2d_array<f32>;
+@group(1) @binding(11) var rf_t5: texture_2d_array<f32>;
+@group(1) @binding(12) var rf_t6: texture_2d_array<f32>;
+@group(1) @binding(13) var rf_t7: texture_2d_array<f32>;
 
 const RF_PI: f32 = 3.14159265;
 const RF_STEPS: i32 = 384;
@@ -81,17 +89,31 @@ fn rf_oct(b: u32) -> vec3f {
   return normalize(n);
 }
 // base-colour texture LOD of a primary hit (ray cone of spread `cone` rad at distance t), as the raster's mip
-// choice with anisotropic filtering: from the minor axis of the footprint, up to 8:1 anisotropy.
+// choice with anisotropic filtering: from the minor axis of the footprint, up to 8:1 anisotropy; for a texture of
+// size 1 (rf_base adds log2 of the size). -1e9: no footprint (mip 0).
 fn rf_lod(o: u32, t: f32, cone: f32, rd: vec3f) -> f32 {
-  if (cone <= 0.) { return 0.; }
+  if (cone <= 0.) { return -1e9; }
   let A = geo[o]; let B = geo[o + 1u]; let C = geo[o + 2u]; let D = geo[o + 3u]; let E = geo[o + 4u];
   let u0 = vec2f(B.w, C.w); let d1 = vec2f(D.w, E.x) - u0; let d2 = E.yz - u0;
-  let S = f32(rg.mesh.z);
-  let ta = abs(d1.x * d2.y - d2.x * d1.y) * S * S;
+  let ta = abs(d1.x * d2.y - d2.x * d1.y);
   let cr = cross(B.xyz, C.xyz); let pa = length(cr);
-  if (ta <= 0. || pa <= 0.) { return 0.; }
+  if (ta <= 0. || pa <= 0.) { return -1e9; }
   let c = abs(dot(cr / pa, rd));
-  return max(0., .5 * log2(ta / pa) + log2(t * cone) + max(0., -log2(8. * c)));
+  return .5 * log2(ta / pa) + log2(t * cone) + max(0., -log2(8. * c));
+}
+// base-colour texel of material table entry x (layer, cutoff, bucket) at uv, LOD lod1 for a texture of size 1
+fn rf_base(x: vec4f, uv: vec2f, lod1: f32) -> vec4f {
+  let l = max(i32(x.x), 0);
+  switch (i32(x.z)) {
+    case 1: { return textureSampleLevel(rf_t1, rf_samp, uv, l, max(0., lod1 + log2(f32(textureDimensions(rf_t1).x)))); }
+    case 2: { return textureSampleLevel(rf_t2, rf_samp, uv, l, max(0., lod1 + log2(f32(textureDimensions(rf_t2).x)))); }
+    case 3: { return textureSampleLevel(rf_t3, rf_samp, uv, l, max(0., lod1 + log2(f32(textureDimensions(rf_t3).x)))); }
+    case 4: { return textureSampleLevel(rf_t4, rf_samp, uv, l, max(0., lod1 + log2(f32(textureDimensions(rf_t4).x)))); }
+    case 5: { return textureSampleLevel(rf_t5, rf_samp, uv, l, max(0., lod1 + log2(f32(textureDimensions(rf_t5).x)))); }
+    case 6: { return textureSampleLevel(rf_t6, rf_samp, uv, l, max(0., lod1 + log2(f32(textureDimensions(rf_t6).x)))); }
+    case 7: { return textureSampleLevel(rf_t7, rf_samp, uv, l, max(0., lod1 + log2(f32(textureDimensions(rf_t7).x)))); }
+    default: { return textureSampleLevel(rf_t0, rf_samp, uv, l, max(0., lod1 + log2(f32(textureDimensions(rf_t0).x)))); }
+  }
 }
 fn rf_uv(o: u32, u: f32, v: f32) -> vec2f {
   let B = geo[o + 1u]; let C = geo[o + 2u]; let D = geo[o + 3u]; let E = geo[o + 4u];
@@ -103,7 +125,7 @@ fn rf_cut(o: u32, m: u32, u: f32, v: f32, t: f32, cone: f32, rd: vec3f) -> bool 
   let x = geo[rg.offs.x + 2u * m + 1u];
   if (x.y < 0.) { return false; }
   var a = geo[rg.offs.x + 2u * m].a;
-  if (x.x >= 0.) { a *= textureSampleLevel(rf_tex, rf_samp, rf_uv(o, u, v), i32(x.x), rf_lod(o, t, cone, rd)).a; }
+  if (x.x >= 0.) { a *= rf_base(x, rf_uv(o, u, v), rf_lod(o, t, cone, rd)).a; }
   return a < x.y;
 }
 
@@ -192,7 +214,7 @@ fn rf_trace(ro: vec3f, rd: vec3f, tmax: f32, cone: f32) -> RfHit {
   if (m < rg.mesh.y) {
     let x = geo[rg.offs.x + 2u * m + 1u];
     if (x.x >= 0. && ru.tex != 0u) {
-      let tx = textureSampleLevel(rf_tex, rf_samp, rf_uv(o, tri.u, tri.v), i32(x.x), rf_lod(o, tri.t, cone, rd));
+      let tx = rf_base(x, rf_uv(o, tri.u, tri.v), rf_lod(o, tri.t, cone, rd));
       h.alb = vec4f(geo[rg.offs.x + 2u * m].rgb * tx.rgb, 1.);
     }
   }
