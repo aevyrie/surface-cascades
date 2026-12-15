@@ -504,62 +504,75 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
 // 1 when, at every sample of its ray o + l t (t from .01 to its end), the distance is at least .001 and at least
 // tan_a t. The proof covers every point of all of the tile's rays at once with the field's Lipschitz bound (a distance
 // d at a point leaves a ball of radius SH_LIP d around it at distance >= 0). The tile's shadow-ray origins lie in a
-// ball (centre c, radius rho); with l the direction from c toward the light and kappa a bound on every pixel's tan_a
-// plus |l_j - l| (a sphere or rectangle light's direction differs per pixel), each pixel's ray point at t lies within
-// rho + (kappa - tan_a) t of the axis point c + l t, so it is clear if the axis point's distance covers
-// r(t) = rho + .001 + kappa t. Near the tile the receivers themselves are within r(t) of the axis, so the first stretch
-// is covered by an empty ball above the tile instead (the best of four along the tile's mean normal at 2, 8, 32 and
-// 128 rho, each with its distance as radius): up to the S where every pixel's ball (centre within rho + kappa t of
-// c + l t, radius r(t) - rho) still lies inside it. From S the axis is marched: where SH_LIP d >= r(t) the next step of
-// (SH_LIP d - r(t)) / (1 + kappa) keeps every point between covered; elsewhere the proof fails, unless the nearest
+// ball (centre c, radius rho); along the axis from c toward the light (tile_axis), each pixel's ray point and the cone
+// it needs lie within r(s) = rho + .001 + kappa s of the axis point at s (the sun's parallel rays: kappa bounds the
+// pixels' tan_a; a sphere's or rectangle's rays converge on its centre, so the origins' spread shrinks along them while
+// the cones grow, tile_kap), so they are clear if the axis point's distance covers r(s). Near the tile the receivers
+// themselves are within r(s) of the axis, so the first stretch is covered by an empty ball above the tile instead (the
+// best of four along the tile's mean normal at 2, 8, 32 and 128 rho, each with its distance as radius): up to the S
+// where every pixel's ball (centre within r(s) - .001 - (its cone) of the axis point, radius its cone) still lies
+// inside it. From S the axis is marched: where SH_LIP d >= r(s) the next step of (SH_LIP d - r(s)) / (1 + kappa) keeps
+// every point between covered; elsewhere the proof fails, unless the nearest
 // surface is a light, which the march passes through too (there the proof follows the march's own stepping). Tiles at
 // contacts, in or near penumbrae, or whose rays graze their own surface fail. Their pixels still skip the stretch
 // [ta, tb) the proof did cover: where no empty ball covers the start, the axis is sphere-traced (proving nothing) to the
-// first ta where SH_LIP d >= r(t), and the proof runs from there; tb is where it fails, short of any light's surface it
+// first ta where SH_LIP d >= r(s), and the proof runs from there; tb is where it fails, short of any light's surface it
 // stepped through. Every sample of a pixel's march in that stretch keeps the distance it needs, so changes nothing.
 // Nothing is carried across frames.
 // steps of the axis march before a proof gives up (its pixels skip the stretch it covered)
 const TILE_STEPS: i32 = 24;
 // tile_light's tb for a proof that reached the rays' end
 const TILE_ALL: f32 = 1e30;
-// The stretch [ta, tb) of t over which light slot b's march is proved clear for every ray of the tile (origins within
-// rho of c; empty balls B: centre, radius): (0, TILE_ALL) for all of it (the march returns 1); tb <= ta: none.
-// The tile's shadow-ray geometry toward light slot b: the axis direction l from c, a bound T on every pixel's cone slope
-// (tan of its half-angle), a bound dl on |l_j - l| over its pixels' directions, and a bound tend on their rays' lengths
-// (ok false: a light that is off, or that the tile's ball reaches).
-struct TileAxis { l: vec3f, T: f32, dl: f32, tend: f32, ok: bool }
+// The tile's shadow-ray geometry toward light slot b, along an axis from c (ok false: a light that is off, or that the
+// tile's ball reaches). The sun's rays are parallel: a pixel's ray point at t lies within rho of the axis point at t,
+// and its cone's radius there is at most T t (T: bound on the pixels' cone slopes, tan of the half-angle). A sphere's
+// or rectangle's rays all aim at the light's centre X (conv), at distance D from c and D_j in [Dn, Dp] = [D - rho,
+// D + rho] from pixel j's origin: pixel j's ray point at t = s D_j / D lies on the segment from its origin to X at
+// the fraction s / D, within rho (1 - s / D) of the axis point c + l s at the same fraction, and its cone's radius
+// there is tan_a_j t = (tan_a_j D_j) s / D, with tan_a_j D_j at most Kt. tend: the axis length (s) past which no
+// pixel's ray goes.
+struct TileAxis { l: vec3f, ok: bool, conv: bool, D: f32, Dn: f32, Dp: f32, T: f32, Kt: f32, tend: f32 }
 fn tile_axis(b: u32, c: vec3f, rho: f32, lift: f32) -> TileAxis {
-  var l: vec3f; var T: f32; var dl = 0.; var tend: f32; let off = TileAxis(vec3f(0.), 0., 0., 0., false);
+  let off = TileAxis(vec3f(0.), false, false, 0., 0., 0., 0., 0., 0.);
   if (b == 8u) {
     if (dot(frame.sun_col.xyz, frame.sun_col.xyz) <= 0.) { return off; }
-    l = normalize(frame.sun_dir.xyz); T = frame.sun_ext.x; tend = 30.;
-  } else if (b < 8u) {
-    if (b >= min(frame.num_lights, MAX_LIGHTS)) { return off; }
-    let L = frame.light_pos_r[b]; let lv = L.xyz - c; let D = length(lv); l = lv / D;
-    let Dm = D - rho - lift; if (Dm <= L.w) { return off; }
-    let sa = min(L.w / Dm, .999); T = sa / sqrt(1. - sa * sa); dl = 2. * rho / Dm; tend = D + rho - L.w;
-  } else {
-    let i = b - 9u; if (i >= min(frame.num_rects.x, MAX_RECTS)) { return off; }
-    let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
-    let lv = frame.rects[4u * i].xyz + .5 * (e1 + e2) - c; let D = length(lv); l = lv / D;
-    let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
-    let Dm = D - rho; if (Dm <= re) { return off; }
-    T = re / Dm; dl = 2. * rho / Dm;
-    tend = D + rho - min(re / max(abs(dot(l, a)) / la + dl, .1), .5 * Dm);
+    return TileAxis(normalize(frame.sun_dir.xyz), true, false, 0., 0., 0., frame.sun_ext.x, 0., 30.);
   }
-  return TileAxis(l, T, dl, tend, true);
+  if (b < 8u) {
+    if (b >= min(frame.num_lights, MAX_LIGHTS)) { return off; }
+    // a pixel's cone slope is R / sqrt(D_p^2 - R^2) for its point's distance D_p >= D - rho - lift from the centre; its
+    // ray ends R short of the centre (or .01 from its origin)
+    let L = frame.light_pos_r[b]; let lv = L.xyz - c; let D = length(lv);
+    let Dm = D - rho - lift; if (Dm <= L.w) { return off; }
+    let sa = min(L.w / Dm, .999); let T = sa / sqrt(1. - sa * sa); let Dn = D - rho; let Dp = D + rho;
+    return TileAxis(lv / D, true, true, D, Dn, Dp, T, T * Dp, D * max(1. - L.w / Dp, .01 / max(Dn, 1e-3)));
+  }
+  let i = b - 9u; if (i >= min(frame.num_rects.x, MAX_RECTS)) { return off; }
+  // a pixel's cone slope is re / D_j, so tan_a_j D_j = re; its ray ends clear_j = min(re / max(cos_j, .1), .5 D_j)
+  // short of the centre, cos_j = |l_j . a| / |a| within dl = 2 rho / (D - rho) of the axis's
+  let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
+  let lv = frame.rects[4u * i].xyz + .5 * (e1 + e2) - c; let D = length(lv); let l = lv / D;
+  let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
+  let Dn = D - rho; let Dp = D + rho; if (Dn <= re) { return off; }
+  let dl = 2. * rho / Dn;
+  return TileAxis(l, true, true, D, Dn, Dp, re / Dn, re, D * (1. - min(re / (Dp * max(abs(dot(l, a)) / la + dl, .1)), .5)));
 }
+// The rate at which the radius r(s) = r0 + kap s about the axis point at s that holds every pixel's ray point and a
+// cone of slope m (times its t) about it grows with s: m for parallel rays; for converging ones the offset
+// rho (1 - s / D) shrinks while the cone (m D_j) s / D, m D_j <= mK, grows. mK: m times the bound on D_j (the slope
+// already scaled for the light's own cones: Kt, or a floor .004 times Dp).
+fn tile_kap(A: TileAxis, rho: f32, m: f32, mK: f32) -> f32 { return select(m, (mK - rho) / A.D, A.conv); }
 // Whether the moving objects that occlude (sdf_movers_solid) stay clear of every cone the tile's pixels march toward
 // light slot b, sub-cones included (each within TILE_MCONE times its pixel's cone slope, plus the slope floor .004, of
-// its ray): the axis is cone-marched on their distance alone, with the radius r(t) = rho + .01 + k t that holds every
-// such cone, k = TILE_MCONE T + .004 + dl (1-Lipschitz: a distance D at an axis point clears it up to
-// (D - r(t)) / (1 + k) further). Then a pixel's march toward b reads the static field only (g_vis_stat), as a probe's
-// does where light_vis proves its cones clear: no moving object can enter its cones or occlude.
+// its ray): the axis is cone-marched on their distance alone, with the radius r(s) = rho + .01 + k s that holds every
+// such cone (tile_kap; 1-Lipschitz: a distance D at an axis point clears it up to (D - r(s)) / (1 + k) further). Then a
+// pixel's march toward b reads the static field only (g_vis_stat), as a probe's does where light_vis proves its cones
+// clear: no moving object can enter its cones or occlude.
 const TILE_MCONE: f32 = 1.2;
 const TILE_MSTEPS: i32 = 12;
 fn tile_movers_clear(b: u32, c: vec3f, rho: f32, lift: f32) -> bool {
   let A = tile_axis(b, c, rho, lift); if (!A.ok) { return false; }
-  let k = TILE_MCONE * A.T + .004 + A.dl;
+  let k = tile_kap(A, rho, TILE_MCONE * A.T + .004, TILE_MCONE * A.Kt + .004 * A.Dp);
   var t = 0.; var clear = false;
   sdf_movers_solid = true;
   for (var s = 0; s < TILE_MSTEPS; s++) {
@@ -571,43 +584,51 @@ fn tile_movers_clear(b: u32, c: vec3f, rho: f32, lift: f32) -> bool {
   sdf_movers_solid = false;
   return clear;
 }
+// The stretch [ta, tb) of t over which light slot b's march is proved clear for every ray of the tile (origins within
+// rho of c; empty balls B: centre, radius): (0, TILE_ALL) for all of it (the march returns 1); tb <= ta: none. The
+// proof runs along the axis in s (tile_axis); a stretch [sa, sb) of it holds every pixel's t in [sa Dp / D, sb Dn / D)
+// for converging rays.
 fn tile_light(b: u32, c: vec3f, rho: f32, lift: f32, B: array<vec4f, 4>) -> vec2f {
   let A = tile_axis(b, c, rho, lift); if (!A.ok) { return vec2f(0.); }
-  let l = A.l; let T = A.T; let dl = A.dl; let tend = A.tend;
-  let kap = max(T, .004) + dl; let r0 = rho + .001;
+  let l = A.l; let tend = A.tend;
+  let kap = tile_kap(A, rho, max(A.T, .004), max(A.Kt, .004 * A.Dp)); let r0 = rho + .001;
   if (kap >= 1.) { return vec2f(0.); }
+  // pixel ray t to axis s: the pixels' marches start at t = .01
+  let fa = select(1., A.Dp / max(A.D, 1e-6), A.conv); let fb = select(1., A.Dn / max(A.D, 1e-6), A.conv);
   // first stretch: inside the best empty ball
-  let t0 = .01; var S = 0.;
+  let t0 = .01 / fa; var S = 0.;
   for (var j = 0; j < 4; j++) {
     let L = B[j].w - r0; if (L <= 0.) { continue; }
     let v = c - B[j].xyz;
     if (length(v + l * t0) + kap * t0 > L) { continue; }
-    let A = 1. - kap * kap; let Bq = dot(v, l) + L * kap; let C = dot(v, v) - L * L;
-    let disc = Bq * Bq - A * C; if (disc < 0.) { continue; }
-    S = max(S, min((-Bq + sqrt(disc)) / A, L / kap));
+    let A2 = 1. - kap * kap; let Bq = dot(v, l) + L * kap; let C = dot(v, v) - L * L;
+    let disc = Bq * Bq - A2 * C; if (disc < 0.) { continue; }
+    S = max(S, min((-Bq + sqrt(disc)) / A2, select(1e30, L / kap, kap > 0.)));
   }
-  // then the axis, from the ball's end, else from where it first covers r(t) (ta); tp: how far the proof holds without
+  // then the axis, from the ball's end, else from where it first covers r(s) (ta); tp: how far the proof holds without
   // having passed a light's surface
   var t = max(S, t0); var ta = select(-1., 0., S > t0); var tp = t;
   var dy = vec2f(-1e9); var t_e = 0.;   // last dynamic distance, at t_e: dy.x - (t - t_e) / SH_LIP bounds it below
+  var J = vec2f(0.); var done = false;
   for (var i = 0; i < TILE_STEPS; i++) {
-    if (t >= tend) { if (ta < 0.) { return vec2f(0.); } return vec2f(ta, select(tp, TILE_ALL, ta == 0. || tp == t)); }
+    if (t >= tend) { if (ta >= 0.) { J = vec2f(ta, select(tp, TILE_ALL, ta == 0. || tp == t)); } done = true; break; }
     let q = c + l * t; let ds = shadow_static_d(q);
     let r = r0 + kap * t;
     if (dy.x - (t - t_e) / SH_LIP < ds) { dy = shadow_dyn(q); t_e = t; }
     let d = min(ds, dy.x - (t - t_e) / SH_LIP);
     if (ta < 0.) {
-      // not started: sphere-trace the axis to where its distance covers r(t)
-      if (SH_LIP * d < r) { if (d < .001) { return vec2f(0.); } t += max(d, .01); tp = t; continue; }
+      // not started: sphere-trace the axis to where its distance covers r(s)
+      if (SH_LIP * d < r) { if (d < .001) { done = true; break; } t += max(d, .01); tp = t; continue; }
       ta = t;
     }
     if (SH_LIP * d >= r) { let tn = t + (SH_LIP * d - r) / (1. + kap); if (tp == t) { tp = tn; } t = tn; continue; }
     let id = select(shadow_static_id(q), dy.y, dy.x < ds && t_e == t);
-    if (!is_direct_light(id)) { return vec2f(ta, tp); }
+    if (!is_direct_light(id)) { J = vec2f(ta, tp); done = true; break; }
     t += max(d, .01);
   }
-  if (ta < 0.) { return vec2f(0.); }
-  return vec2f(ta, select(tp, TILE_ALL, t >= tend && (ta == 0. || tp == t)));
+  if (!done && ta >= 0.) { J = vec2f(ta, select(tp, TILE_ALL, t >= tend && (ta == 0. || tp == t))); }
+  // to the pixels' t (TILE_ALL and 0 stay)
+  return vec2f(J.x * fa, select(J.y * fb, TILE_ALL, J.y >= TILE_ALL));
 }
 // Direct light at a probe-ray hit: every light evaluated at the hit, its shadow factor interpolated from the probes'
 // cached visibility (light_vis.wgsl) instead of marched. The levels of the stack(s) ring_pick selects are read finest

@@ -326,9 +326,12 @@ moves. The cache is off where the static field changes (clipmaps, scenes whose s
 The opposite case, a march that returns exactly 1, is proved per 8×8-pixel screen tile and light before the view
 pass (from the G-buffer), so those pixels skip the march; the skip, too, returns what the march would. The march
 returns 1 when every sample of its ray keeps at least the cone's radius (and 1 mm) of distance. The tile's ray origins
-lie in a ball of radius ρ, so every pixel's ray, and the distance it needs, lie within ρ + 1 mm + κt of one axis ray
-from the ball's centre toward the light (κ bounds every pixel's cone slope plus how far its direction toward a sphere
-or rectangle light turns from the axis's). Along the axis the field's Lipschitz bound covers that radius: each
+lie in a ball of radius ρ, so every pixel's ray, and the distance it needs, lie within a radius r(s) of one axis ray
+from the ball's centre toward the light. Toward the sun r(s) = ρ + 1 mm + κs (κ bounds every pixel's cone slope).
+The rays toward a sphere or rectangle light converge on its centre X, at distance D from the axis's origin: each
+pixel's ray at the fraction s/D of its way to X lies within ρ(1 − s/D) of the axis at s, where its cone's radius is
+at most K s/D (K bounds the cone slope times the distance to X, the same for every pixel of a rectangle: its disc's
+radius), so r(s) = ρ(1 − s/D) + 1 mm + K s/D. Along the axis the field's Lipschitz bound covers that radius: each
 distance sample proves the axis clear up to the next step, like a sphere trace whose surface is pushed out by the
 growing radius. Next to the tile its own surface lies within that radius, so the first stretch is proved instead by
 one empty ball above the tile (the largest of four, along its mean normal), as far as every pixel's cone still lies
@@ -342,7 +345,7 @@ nothing (the march does not skip while it tracks a minimum below the cone's radi
 march spends its steps near the receiver and the occluder instead of on the open stretch between. The proofs run one thread per tile
 and light. The same thread proves, for the tile and light, that the moving objects that occlude stay clear of every
 cone the tile's pixels march, sub-cones included: the axis is cone-marched on their distance field alone with a
-radius that holds all of those cones (ρ, plus 1.2 times the cone slope bound plus the direction spread, times t). Its
+radius that holds all of those cones (r(s) with 1.2 times the cone slope bound, plus 0.004). Its
 pixels' marches toward that light then read the static field only, as a probe's do where its cones are proved clear
 (below): no moving object can enter their cones.
 

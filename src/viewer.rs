@@ -100,8 +100,9 @@ pub struct ViewPasses {
     view_pipes: std::collections::HashMap<(u32, u32, bool), (Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>)>,
     /// quarter-rate near trace (view.wgsl near_main), compiled with the first view pipeline
     near_pipe: Option<Pipe<wgpu::ComputePipeline>>,
-    /// screen-tile shadow clearance (view.wgsl tile_main, tile_light_main, tile_mask_main), compiled with the first view pipeline
-    tile_pipe: Option<[Pipe<wgpu::ComputePipeline>; 3]>,
+    /// screen-tile shadow clearance (view.wgsl tile_main, tile_light_main, tile_mask_main), compiled with the first view
+    /// pipeline of each A/B variant
+    tile_pipe: [Option<[Pipe<wgpu::ComputePipeline>; 3]>; 2],
     /// in-process A/B (env VIEW_AB='from=>to' source substitution and/or VIEW_WG_B=XxY): odd frames run the B
     /// pipeline, timed as "view B", so both variants see the same clocks and GPU contention
     view_ab: Option<(String, String, (u32, u32))>,
@@ -213,7 +214,7 @@ impl ViewPasses {
         let view_u = uniform_init(device, "view params", &ViewU::zeroed());
         let ov_mover_u = uniform_init(device, "overlay movers", &OvUniform::zeroed());
         let raster = raster_pass;
-        Self { view_layout, ov_layout, view_pipes: Default::default(), near_pipe: None, tile_pipe: None, view_src, view_key: (0, 0), view_b: false, view_ab: {
+        Self { view_layout, ov_layout, view_pipes: Default::default(), near_pipe: None, tile_pipe: [None, None], view_src, view_key: (0, 0), view_b: false, view_ab: {
             let wg = |v: &str| std::env::var(v).ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)) });
             let sub = std::env::var("VIEW_AB").ok().map(|s| { let (a, b) = s.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) });
             let wb = wg("VIEW_WG_B");
@@ -249,9 +250,9 @@ impl ViewPasses {
             let pipe = compute_pipeline(device, "view", move || s(), &[&solver.g0_layout, &self.view_layout]);
             let s = source.clone();
             let dl = compute_pipeline_entry(device, "direct light", move || s(), "dl_main", &[&solver.g0_layout, &self.view_layout]);
-            if self.tile_pipe.is_none() {
+            if self.tile_pipe[b as usize].is_none() {
                 let (s, s2, s3) = (source.clone(), source.clone(), source.clone());
-                self.tile_pipe = Some([
+                self.tile_pipe[b as usize] = Some([
                     compute_pipeline_entry(device, "tile bounds", move || s(), "tile_main", &[&solver.g0_layout, &self.view_layout]),
                     compute_pipeline_entry(device, "tile lights", move || s2(), "tile_light_main", &[&solver.g0_layout, &self.view_layout]),
                     compute_pipeline_entry(device, "tile masks", move || s3(), "tile_mask_main", &[&solver.g0_layout, &self.view_layout]),
@@ -397,7 +398,9 @@ impl ViewPasses {
         if let (Some(r), 2) = (&self.raster, f.primary) {
             r.encode(enc, timer, &t.gbuf);
             // the view pass (PRIMARY 2) reads every tile's proof
-            if let Some([pb, pl, pm]) = self.tile_pipe.as_ref().map(|[a, b, c]| [a.get(), b.get(), c.get()]) {
+            // (the B variant's in its frames, timed as "<pass> B")
+            let vb = self.view_b;
+            if let Some([pb, pl, pm]) = self.tile_pipe[vb as usize].as_ref().map(|[a, b, c]| [a.get(), b.get(), c.get()]) {
                 if let (Some(pb), Some(pl), Some(pm)) = (pb, pl, pm) {
                     let ntile = t.res.x.div_ceil(8) * t.res.y.div_ceil(8);
                     for (label, pipe, n) in [
@@ -405,7 +408,8 @@ impl ViewPasses {
                         ("tile lights", pl, [(ntile * 13).div_ceil(64), 1]),
                         ("tile masks", pm, [ntile.div_ceil(64), 1]),
                     ] {
-                        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(label) });
+                        let tl = if vb { format!("{label} B") } else { label.to_string() };
+                        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(&tl) });
                         pass.set_pipeline(&pipe);
                         pass.set_bind_group(0, &solver.g0, &[]);
                         pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
