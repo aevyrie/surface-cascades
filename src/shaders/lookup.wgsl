@@ -699,10 +699,17 @@ const TILE_BSTEPS: i32 = 32;
 // factor of a light below its own surface's horizon is that surface's shadow, which a hit facing elsewhere lacks).
 // Only probes whose cache is current count (static lights since frame.num_rects.z, dynamic ones since .w), and every
 // probe read is stamped (vis_at(k, 3), every VIS_HOLD / 2 frames: fewer writes) so light_vis keeps it current. Where no probe covers the hit it marches every
-// light. One direct_light_m call site (GPU compilers inline every call).
+// light, and so does a hit on a rigid moving object: the world's probes sit on the static surfaces, whose shadow says
+// nothing of a mover's (a sunlit card turning in a dark room is in the shadow of every probe around it). Skin
+// segments carry no probes and take all their light from the world's, these factors too. One direct_light_m call
+// site (GPU compilers inline every call).
+fn on_rigid_mover(p: vec3f) -> bool {
+  sdf_rigid_only = true; let r = shadow_dyn(p).x < map_static(p).x; sdf_rigid_only = false;
+  return r;
+}
 fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
   g_vis_use = 0u;
-  if (VIS_CACHE && frame.direct != 0u) {
+  if (VIS_CACHE && frame.direct != 0u && !on_rigid_mover(p)) {
     let ro = p + n * .01; let rp = ring_pick(ro);
     let F = u32(frame.sun_col.w); let dm = frame.num_rects.y;
     var V = array<vec4f, 4>(); var cov = 0.;

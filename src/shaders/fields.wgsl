@@ -70,6 +70,8 @@ var<private> sdf_in_map: bool = false;
 const SKIN: bool = false;
 // sdf_movers_solid: only the movers that occlude (not the direct lights, which shadow marches step through)
 var<private> sdf_movers_solid: bool = false;
+// sdf_rigid_only: only the rigid movers (not the skin segments)
+var<private> sdf_rigid_only: bool = false;
 fn sdf_mesh_movers(p: vec3f) -> vec2f {
   var r = vec2f(1e9, -1.);
   if (sdf_in_map && su.clip.z != 0.) { return r; }
@@ -84,7 +86,7 @@ fn sdf_mesh_movers(p: vec3f) -> vec2f {
     var mc: vec4i; let d = field_d(i32(M.x), q, &mc);
     if (d < r.x) { r = vec2f(d, M.y); }
   }
-  if (SKIN) { sdf_skin(p, &r); }
+  if (SKIN && !sdf_rigid_only) { sdf_skin(p, &r); }
   return r;
 }
 

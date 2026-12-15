@@ -397,7 +397,10 @@ every light itself, unshadowed in closed form, and takes each one's shadow facto
 the levels of its ring stack finest first, each taking the share its irradiance weight covers (trilinear × normal
 similarity: a probe's factor of a light below its own surface's horizon is that surface's shadow), as the irradiance
 fallback reads them, so a hit out of view of the view-limited levels reads the coarser ones. Only where no probe
-with a current cache covers it does a hit march its lights.
+with a current cache covers it, or on a rigid moving object, does a hit march its lights: the world's probes sit on
+the static surfaces, and their shadow says nothing of a mover's surface (a sunlit card turning in a dark room lies in
+the shadow of every probe around it). Skin segments carry no probes and read the world's for all their light, these
+factors included.
 
 - **E8, shadow approximation.** Penumbrae are estimated from straight edges: the SDF's minimum distance along
   the ray outside occluders, and two cross-sections of each occluder the ray passes through, so at corners (two
