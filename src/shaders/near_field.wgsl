@@ -22,7 +22,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     let d = oct_dec((vec2f(uv) + .5) / f32(RN) * 2. - 1.);
     var q: vec3f;
     let tt = trace_i(g_pn[g].xyz, d, 0., lvx.c[lv].y, &q);
-    if (tt >= 0.) { L = shade_hit(q); }
+    if (tt >= 0.) { L = shade_hit(q, d); }
     else {
       let base = A.y + k * r * r; let t0 = vec2i(uv) * b;
       for (var y = 0; y < b; y++) { for (var x = 0; x < b; x++) { L += rad_unpack(g_rad[base + (t0.y + y) * r + t0.x + x]).rgb; } }

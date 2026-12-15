@@ -26,12 +26,6 @@ struct ViewU {
 // Exponential tonemap; gamma is applied by the sRGB swapchain (no pow(1/2.2) here).
 fn tonemap(c: vec3f) -> vec3f { return 1. - exp(-max(c, vec3f(0.)) * frame.expo); }
 
-// Karis' analytic fit of the split-sum environment BRDF: spec = F0*x + y.
-fn env_brdf(rough: f32, NoV: f32) -> vec2f {
-  let c0 = vec4f(-1., -.0275, -.572, .022); let c1 = vec4f(1., .0425, 1.04, -.04);
-  let r = rough * c0 + c1; let a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
-  return vec2f(-1.04, 1.04) * a004 + r.zw;
-}
 // GGX highlight from the sun, sphere lights and rectangle lights (shadowed by the pixel's own shadow factors, which
 // shade's direct_light call records in g_vis), for
 // lights beyond the specular lobe's traced interval g_lobe_t (spec_radiance's cone sees nearer ones). Sphere lights
@@ -289,7 +283,7 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
 var<private> g_hist: vec4f = vec4f(0., 0., 0., -1.);
 var<private> g_px: vec2f;
 fn ign(px: vec2f) -> f32 { return fract(52.9829189 * fract(dot(px, vec2f(.06711056, .00583715)))); }
-// A near-trace hit's radiance: emission, or its albedo over the light reaching it. That light only feeds the pixel's
+// A near-trace hit's radiance: emission, or its albedo (hit_albedo) over the light reaching it. That light only feeds the pixel's
 // indirect light, as at a probe ray's hit, so its direct part reads the probes' cached shadow factors instead of
 // marching (lookup.wgsl hit_direct).
 fn near_hit_radiance(q: vec3f, rd: vec3f) -> vec3f {
@@ -299,7 +293,7 @@ fn near_hit_radiance(q: vec3f, rd: vec3f) -> vec3f {
     let nq = hit_normal(q, ms.x, md.x); var E = vec3f(0.);
     if ((VSKIP & 4u) == 0u) { E += hit_direct(q, nq); }
     if ((VSKIP & 8u) == 0u) { E += irr_at(q + nq * .01, nq, false); }
-    L += mat.alb / PI * E;
+    L += hit_albedo(mat, nq, rd) / PI * E;
   }
   return L;
 }

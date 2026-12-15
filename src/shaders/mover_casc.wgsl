@@ -60,7 +60,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let tmin = select(lvx.c[j].y, 0., j == 0); let tmax = select(lvx.c[j].z, lvx.c[lvl.num.x - 1].z, orphan);
   var L3 = vec3f(0.); var a = 0.; var q: vec3f;
   let tt = trace_i(P, d, tmin, tmax, &q);
-  if (tt >= 0.) { L3 = shade_hit(q); a = 1.; }
+  if (tt >= 0.) { L3 = shade_hit(q, d); a = 1.; }
   else if (orphan) { L3 = sky(d); }
   else {
     // parents: mover level j + 1 around the probe (trilinear in the local frame x facing the same way), or for the
@@ -109,7 +109,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       }
       if (top) { L3 += w * parent_rad(i32(link[8 * k + 6].x), pk[c], ds); } else { L3 += w * mover_quad(j + 1, pk[c], c2, select(vec3f(0.), mv_loc(2 * k + 1).xyz, j == 0)); }
     }
-    if (bw > 0.) { L3 += bw * shade_hit(bq); a = bw / ws; }
+    if (bw > 0.) { L3 += bw * shade_hit(bq, d); a = bw / ws; }
     if (ws > 0.) { L3 /= ws; } else { L3 = sky(d); }
   }
   mv_rad[ia] = mix(vec4f(L3, a), mv_prev[ia], mu.b.y * (1. - max(mu.b.z, f32(back))));

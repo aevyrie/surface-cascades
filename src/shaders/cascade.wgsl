@@ -228,7 +228,7 @@ fn texel(i0: u32) -> vec2f {
     if (sf) { hq = so + sv * max(ts, 0.); hw = 1.; }
     else if (ts >= 0.) { g_sc = 1u + u32(round(clamp(ts / sl, 0., 1.) * f32(SEAM_CLEAR - 2u))); }
   }
-  if (hw > 0.) { L += hw * shade_hit(hq); }
+  if (hw > 0.) { L += hw * shade_hit(hq, d); }
   g_out = L; g_o = u32(A.y) + i; g_hist = frame.temporal * (1. - fresh);
   return vec2f(f32(A.z + i32(k) + 1), C.w + f32(i / (rr / slices(r))));
 }

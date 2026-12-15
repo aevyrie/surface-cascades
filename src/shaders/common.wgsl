@@ -30,6 +30,29 @@ struct Frame {
 }
 
 struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }
+// The split-sum environment BRDF of the GGX lobe: spec = F0*x + y, the directional albedo for a white specular
+// colour split into its F0 and Fresnel parts (single scattering, separable Smith G as in the reference). A least-squares
+// fit, polynomial in roughness (degree 5) and sqrt(NoV) (degree 4), to the integral over roughness 0.02-1, NoV 0.02-1;
+// error under 0.03.
+fn env_brdf(rough: f32, NoV: f32) -> vec2f {
+  let x = sqrt(clamp(NoV, 0., 1.));
+  var ab = vec2f(-33.61620, 18.13234) + x * (vec2f(190.36686, -55.70428) + x * (vec2f(-313.44847, 85.91537) + x * (vec2f(152.70143, -105.62236) + x * (vec2f(5.21474, 58.63205)))));
+  ab = vec2f(85.75335, -41.33275) + x * (vec2f(-414.11484, 63.76020) + x * (vec2f(515.19271, 8.46928) + x * (vec2f(-25.01808, 30.85943) + x * (vec2f(-161.88849, -65.35001))))) + rough * ab;
+  ab = vec2f(-74.31261, 28.95214) + x * (vec2f(255.25425, 49.94238) + x * (vec2f(-42.50801, -297.12221) + x * (vec2f(-486.12205, 257.63197) + x * (vec2f(344.58433, -35.91828))))) + rough * ab;
+  ab = vec2f(22.38031, -3.57415) + x * (vec2f(-12.40893, -81.42750) + x * (vec2f(-241.88508, 251.45457) + x * (vec2f(466.40280, -212.29269) + x * (vec2f(-232.98395, 44.32962))))) + rough * ab;
+  ab = vec2f(0.33816, -3.03932) + x * (vec2f(-18.44374, 21.70157) + x * (vec2f(72.47801, -35.03659) + x * (vec2f(-93.94817, 9.99363) + x * (vec2f(39.32739, 6.66445))))) + rough * ab;
+  ab = vec2f(0.01829, 0.92095) + x * (vec2f(-0.33557, 1.42490) + x * (vec2f(8.64137, -12.93950) + x * (vec2f(-12.62115, 18.56319) + x * (vec2f(5.31087, -7.98623))))) + rough * ab;
+  return clamp(ab, vec2f(0.), vec2f(1.));
+}
+// The share of light a ray hit (normal n, met along rd) reflects back along the ray: the pixel's BRDF (view.wgsl
+// shade) with the light around the hit taken as uniform, so its radiance is albedo / π × irradiance. The diffuse lobe
+// kd plus the split-sum specular weight F0·A + B: a metal has no diffuse lobe and reflects by its Fresnel colour.
+// Rough dielectrics are plain Lambert, as in the reference.
+fn hit_albedo(mat: Material, n: vec3f, rd: vec3f) -> vec3f {
+  if (mat.metal < .01 && mat.rough > .95) { return mat.alb; }
+  let ab = env_brdf(mat.rough, max(-dot(n, rd), 1e-3)); let F0 = mix(vec3f(.04), mat.alb, mat.metal);
+  return mat.alb * (1. - mat.metal) * (1. - (.04 * ab.x + ab.y)) + F0 * ab.x + ab.y;
+}
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 // Probe contribution marks (solver.rs, lod.rs): a pass with g_mark set stamps every probe it reads with this frame's

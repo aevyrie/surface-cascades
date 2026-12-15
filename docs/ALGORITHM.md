@@ -12,8 +12,11 @@ Outgoing radiance at the primary hit x toward the eye:
 
 The integral splits into direct light (analytic lights, sun) and indirect light. Indirect diffuse is the
 irradiance E(x, n), estimated from radiance cascades. Indirect specular is the radiance prefiltered over the
-reflected GGX lobe: a cone trace near the surface, cascade radiance beyond (Specular lobe). Li at a ray hit q is the hit's emission plus its direct light plus its
-diffuse bounce, ρ/π · E(q, n_q). E(q) is read from the previous frame's probes, so each frame adds one bounce.
+reflected GGX lobe: a cone trace near the surface, cascade radiance beyond (Specular lobe). Li at a ray hit q is the hit's emission plus ρ/π times
+the light reaching it, direct and bounce irradiance E(q, n_q). ρ is the pixel's BRDF reflecting light taken as uniform
+about n_q back along the ray: the diffuse lobe's kd plus the split-sum specular weight F0·A + B (`hit_albedo`), so a
+metal reflects by its Fresnel colour and has no diffuse lobe; rough dielectrics are Lambert, as in the reference.
+E(q) is read from the previous frame's probes, so each frame adds one bounce.
 
 ## Geometry
 
@@ -405,6 +408,11 @@ shorter rays. Lobes wider than level 0's texel fade to the irradiance E / π. Th
 a light nearer than t_c reflects through the cone (its surface's emission), one beyond it through the analytic GGX
 highlight (`direct_spec`), as the cascades beyond t_c drop `is_direct_light` emission; a band of ±20% of t_c blends
 the two.
+The pixel weights the lobe's radiance by the split-sum environment BRDF, F0·A + B, and its irradiance by kd = albedo ·
+(1 − metal) · (1 − (0.04 A + B)). A and B (`env_brdf`) are a least-squares polynomial fit, in roughness and √NoV,
+to the single-scattering GGX integral with the reference's separable Smith G, within 0.03 everywhere; Karis' closed
+form reads 15-20% low at roughness 0.3-0.5, which darkens metals both in view and in the light they bounce (ray hits
+reflect by the same weights, `hit_albedo`).
 
 - **E11, specular prefiltering.** The traced part blurs only occluder silhouettes (cone coverage across the
   silhouette, a disc of the lobe's half maximum rather than GGX's long tails); detail on a hit surface, such as a
@@ -416,6 +424,8 @@ the two.
   (Heitz et al. 2016; the fitted tables bevy_pbr ships); a sphere light's is GGX widened by its angular radius
   (roughness α + r / 2d). Both take the pixel's own soft shadow toward the light's centre, the one its diffuse term
   uses.
+  A ray hit reflects the mean radiance of its hemisphere (E / π) through its specular weight, not the radiance about
+  its mirror direction: a glossy hit's view-dependent reflection is lost, its energy kept.
 
 ## Feedback
 

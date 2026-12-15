@@ -14,9 +14,9 @@ fn trace_i(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32, q: ptr<function, vec3f>) 
   }
   let t = trace(ro, rd, tmin, tmax); *q = ro + rd * max(t, 0.); return t;
 }
-// Outgoing radiance at a ray hit: emission (minus direct lights) + diffuse direct light + bounce.
-// Points inside solid (from trace_i) are first pushed back onto the nearest surface.
-fn shade_hit(q0: vec3f) -> vec3f {
+// Outgoing radiance back along the ray rd at its hit: emission (minus direct lights) + hit_albedo / π × (direct light
+// + bounce). Points inside solid (from trace_i) are first pushed back onto the nearest surface.
+fn shade_hit(q0: vec3f, rd: vec3f) -> vec3f {
   var q = q0;
   for (var i = 0; i < 4; i++) { let d = map(q).x; if (d > -.003) { break; } q -= calc_n(q) * d; }
   let m = map(q); let mat = material(q, m.y);
@@ -31,7 +31,7 @@ fn shade_hit(q0: vec3f) -> vec3f {
       if (!c0) { Eb = mover_irr(qn, n, Eb); }
       E += Eb;
     }
-    L += mat.alb * E / PI;
+    L += hit_albedo(mat, n, rd) * E / PI;
   }
   return L;
 }

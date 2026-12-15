@@ -11,7 +11,7 @@
 // - default: the level-HL_LEVEL lookup (hl_irr_lv, a copy of irr_lv) against π × cosine-sampled paths from the point;
 //   HL_PROBE: the lookup's largest-weight probe's slot 0 against paths from that probe
 // - HL_FIX: fixed-point test of the converged field: the reference side is one cosine ray whose first hit radiates
-//   RC's own outgoing radiance (hl_rc_ray: emission + albedo / π × (next-event direct light + the HL_HITLV lookup)),
+//   RC's own outgoing radiance (hl_rc_ray: emission + hit_albedo / π × (next-event direct light + the HL_HITLV lookup)),
 //   × π, so A / B measures the gain of one bounce through the field
 // - HL_HIT: bounce gain at hits of level-HL_LEVEL probe rays: the HL_HITLV lookup at the hit against π × cosine paths
 // Per-level radiance rows: a level-i texel holds the radiance arriving at its probe along d from beyond start_i, used
@@ -112,7 +112,7 @@ fn hl_ref_irr(o: vec3f, n: vec3f) -> vec3f {
   if (h1.t >= 0. && is_direct_light(h1.id)) { return vec3f(0.); }
   return rf_path(o, dir) * RF_PI;
 }
-// RC's transport along a ray: the outgoing radiance shade_hit gives its first hit (emission, plus albedo / π × the
+// RC's transport along a ray: the outgoing radiance shade_hit gives its first hit (emission, plus hit_albedo / π × the
 // next-event direct light and the HL_HITLV lookup), or the sky on escape; a = 1 where it first sees a direct light
 // (rgb 0, as the cascades never see their emission).
 fn hl_rc_ray(o: vec3f, d: vec3f) -> vec4f {
@@ -121,7 +121,7 @@ fn hl_rc_ray(o: vec3f, d: vec3f) -> vec4f {
   if (is_direct_light(h.id)) { return vec4f(0., 0., 0., 1.); }
   let p = o + d * h.t; var nh = h.n; if (dot(nh, d) > 0.) { nh = -nh; }
   var mat = material(p, h.id); if (h.alb.w > .5) { mat.alb = h.alb.rgb; }
-  return vec4f(mat.em + mat.alb / RF_PI * (hl_direct(p + nh * h.eps, nh) + hl_irr_hit(HL_HITLV, p + nh * .01, nh)), 0.);
+  return vec4f(mat.em + hit_albedo(mat, nh, d) / RF_PI * (hl_direct(p + nh * h.eps, nh) + hl_irr_hit(HL_HITLV, p + nh * .01, nh)), 0.);
 }
 // The primary-point slot's value (see the header).
 fn hl_point_slot(t: u32, is_ref: bool) -> vec3f {
