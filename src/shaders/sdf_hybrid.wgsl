@@ -22,7 +22,7 @@ fn sdf_baked(p: vec3f) -> vec2f {
   for (var j = 0; j < 8; j++) {
     let c = clamp(b + vec3i(j & 1, (j >> 1) & 1, j >> 2), vec3i(0), dims - 1);
     let dv = abs(textureLoad(sdf_vol, c, 0).r);
-    if (dv < best) { best = dv; id = textureLoad(sdf_mat, c, 0).r; }
+    if (dv < best) { best = dv; id = textureLoad(sdf_mat, c, 0).r & 0x7fffffffu; }   // bit 31: sdf_baked.wgsl LIGHT_CELLS
   }
   return vec2f(d, f32(id));
 }

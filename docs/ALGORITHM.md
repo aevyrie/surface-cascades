@@ -295,7 +295,9 @@ scene's `is_direct_light` ids: rays that hit them drop their emission, so light 
 next-event term. The shadow march passes through them, so near a surface it needs the surface's material id, which
 the baked field takes from one of the 8 voxels around the sample. Where the material ids are baked on the CPU, the
 box of voxels holding a light's id is known, and a sample none of whose 8 voxels lie in it is known to be no light
-without reading them. Other emissive geometry is light the cascades gather like any other radiance.
+without reading them. Inside the box, bit 31 of each voxel's material id flags whether any voxel of the 2x2x2 cell it
+is the lowest corner of holds a light's id, so one read of that voxel settles a sample with no light near it. Other
+emissive geometry is light the cascades gather like any other radiance.
 
 A light's shadow march returns 0 when its segment from the shading point toward the light's centre passes a point
 deeper inside solid than the cone's radius there. Each cascade-0 probe proves, from the static distance field, which
