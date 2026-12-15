@@ -9,13 +9,14 @@ dominates it.
 
   1 Geometry   1.1 Concave corners, 1.2 Contact, 1.3 Convex edges, 1.4 Thin walls, 1.5 Fine detail
   2 Light      2.1 Colour bleeding, 2.2 Penumbrae, 2.3 Sun and sky, 2.4 Glossy and metal, 2.5 Emissive surfaces, 2.6 Cove
-  3 Motion     3.1 Movers, 3.2 Skinned character (reserved: an empty plinth and the node character_spawn)
+  3 Motion     3.1 Movers, 3.2 Skinned character (character.py's, walking on a plinth)
 
 Lights: the renderer takes at most 4 rect and 8 sphere lights, which the stations share (one each; 2.2 has one of
 each, 2.5's emitter and the hall panels are untagged). The sun reaches only 2.3, through its window; the outer
 faces of the block are black. The level-0 probe spacing is 0.125 m (scene extras "probe_spacing"), so every
 occluder is at least min_thickness() of it, 0.16 m, thick; 1.4's partition is exactly that thick, and 1.5's slats,
-steps and railing are deliberately finer (the case it tests). Probe volumes cover the hall, the bays, the portals and
+steps and railing are deliberately finer (the case it tests), as are 3.2's character's limbs (character.py: thick
+enough for the default 0.0625 m spacing; free-standing, they enclose no light). Probe volumes cover the hall, the bays, the portals and
 2.3's window.
 
 Cameras: 0-hall (down the hall from the west end), one per station named by its number (1.1-corners, ...: inside the
@@ -27,6 +28,7 @@ carries its room (a bay, or the hall for 0-hall and fly), which the orbit camera
 import math, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scene_lib as S
+import character
 
 out = sys.argv[sys.argv.index("--") + 1]
 sc = S.reset()
@@ -309,13 +311,11 @@ lp = lambda t: (b.xc + .8 * math.cos(t * 2 * math.pi / 7500), 2.0, b.z(1.3) + .8
 lamp = sphere_light("light_3.1", lp(0), .1, 40.0)
 S.key_path(lamp, lp, FLY_T, step_frames=2)
 
-# ---- 3.2 skinned character (reserved): a plinth and the spawn marker
+# ---- 3.2 skinned character: walking in place on a plinth, side on to the portal
 b = B["character"]
 sphere_light("light_3.2", (b.xc + 1.0, 3.0, b.z(1.2)), .1, 30.0)
 S.cylinder("character_plinth", (b.xc, 0, b.zc), (b.xc, .1, b.zc), .6, grey_floor)
-mk = bpy.data.objects.new("character_spawn", None)
-bpy.context.collection.objects.link(mk)
-mk.location = S.B((b.xc, .1, b.zc))
+character.add((b.xc, .1, b.zc), math.radians(90))
 
 # ---- cameras: 0-hall first (the scene's default view), one per station, the fly-through
 FAR = 100.0

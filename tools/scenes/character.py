@@ -1,7 +1,9 @@
-"""Character: the test room (tools/scenes/test_room.py, built as is) with a skinned character walking in place on the
-floor behind the boxes: an armature "Rig" of 15 bones with a 1 s looping walk cycle, and one mesh "Character" of
-capsules (one per body part, closed and consistently oriented, overlapping at the joints) skinned to it with up to 4
-bone weights per vertex, blended near the joints. Every part is thicker than scene_lib.min_thickness.
+"""Character: a skinned character walking in place: an armature "Rig" of 15 bones with a 1 s looping walk cycle
+("walk"), and one mesh "Character" of capsules (one per body part, closed and consistently oriented, overlapping at
+the joints) skinned to it with up to 4 bone weights per vertex, blended near the joints. Every part is thicker than
+scene_lib.min_thickness. add(origin, yaw) builds it into the current Blender scene (zoo.py places it in bay 3.2); run
+as a script, this builds the test room (tools/scenes/test_room.py, as is) with the character on the floor behind the
+boxes.
 
   blender -b --factory-startup --python tools/scenes/character.py -- assets/scenes/character.glb
 """
@@ -12,15 +14,6 @@ import bpy
 from mathutils import Vector
 import scene_lib as S
 
-out = sys.argv[sys.argv.index("--") + 1]
-# the room: test_room.py run as it is, with its export held back
-export = S.export
-S.export = lambda path: None
-runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_room.py"), run_name="__main__")
-S.export = export
-
-ORIGIN = (-0.1, 0.0, -0.45)   # feet on the floor between the boxes, in view of the camera (y-up)
-YAW = math.radians(60)         # facing (sin, 0, cos): mostly +x, the stride seen from the side
 WALK_MS = 1000.0            # walk cycle period
 THICK = S.min_thickness()
 
@@ -60,122 +53,135 @@ for p in PARTS:
 
 
 
-def W(p):
-    """character frame (y-up, facing +z) -> Blender world"""
-    c, s = math.cos(YAW), math.sin(YAW)
-    return S.B((c * p[0] + s * p[2] + ORIGIN[0], p[1] + ORIGIN[1], -s * p[0] + c * p[2] + ORIGIN[2]))
-
-
 def seg_dist(p, a, b):
     ab = b - a
     t = max(0.0, min(1.0, (p - a).dot(ab) / ab.length_squared))
     return (p - (a + ab * t)).length
 
 
-# armature
-arm = bpy.data.armatures.new("Rig")
-rig = bpy.data.objects.new("Rig", arm)
-bpy.context.collection.objects.link(rig)
-bpy.context.view_layer.objects.active = rig
-bpy.ops.object.mode_set(mode="EDIT")
-for name, h, t, parent, conn in BONES:
-    eb = arm.edit_bones.new(name)
-    eb.head, eb.tail = W(h), W(t)
-    eb.roll = 0.0
-    if parent:
-        eb.parent = arm.edit_bones[parent]
-        eb.use_connect = conn
-bpy.ops.object.mode_set(mode="OBJECT")
+def add(origin, yaw):
+    """Build the character with its feet at origin (y-up), facing (sin yaw, 0, cos yaw)."""
 
-RING = .04
-# mesh: one capsule per part (a UV sphere whose halves are pushed apart along the part's axis)
-mat = S.material("skin", (.7, .35, .2))
-bm = bmesh.new()
-part_of_vert = []
-for name, a, b, r, zs, bones in PARTS:
-    A, Bv = Vector(a), Vector(b)   # character frame (y-up)
-    L = (Bv - A).length
-    q = Vector((0, 0, 1)).rotation_difference((Bv - A).normalized())
-    tmp = bmesh.new()
-    bmesh.ops.create_uvsphere(tmp, u_segments=16, v_segments=10, radius=r)
-    # in the sphere's frame z is the capsule axis: push the halves apart, cut the cylinder into rings at most RING
-    # apart (so skinning bends it smoothly and every triangle stays near one joint), rotate onto the axis, scale the
-    # depth (the character's z), place
-    for v in tmp.verts:
-        v.co.z += L / 2 if v.co.z > 0 else -L / 2
-    n_cut = int(L / RING)
-    for k in range(1, n_cut + 1):
-        z = -L / 2 + k * L / (n_cut + 1)
-        bmesh.ops.bisect_plane(tmp, geom=tmp.verts[:] + tmp.edges[:] + tmp.faces[:], plane_co=(0, 0, z), plane_no=(0, 0, 1))
-    for v in tmp.verts:
-        c = (A + Bv) / 2 + q @ v.co
-        v.co = W((c.x, c.y, c.z * zs))
-    vmap = {v: bm.verts.new(v.co) for v in tmp.verts}
-    for f in tmp.faces:
-        bm.faces.new([vmap[v] for v in f.verts])
-    part_of_vert += [bones] * len(tmp.verts)
-    tmp.free()
-bm.normal_update()
-bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-me = bpy.data.meshes.new("Character")
-for f in bm.faces:
-    f.smooth = True
-bm.to_mesh(me)
-bm.free()
-me.materials.append(mat)
-body = bpy.data.objects.new("Character", me)
-bpy.context.collection.objects.link(body)
-body.parent = rig
-mod = body.modifiers.new("Armature", "ARMATURE")
-mod.object = rig
+    def W(p):
+        """character frame (y-up, facing +z) -> Blender world"""
+        c, s = math.cos(yaw), math.sin(yaw)
+        return S.B((c * p[0] + s * p[2] + origin[0], p[1] + origin[1], -s * p[0] + c * p[2] + origin[2]))
 
-# skin weights: per vertex, the part's bones by distance to their segments; bones within FALL of the nearest share
-FALL = .07
-groups = {b[0]: body.vertex_groups.new(name=b[0]) for b in BONES}
-for v, bones in zip(me.vertices, part_of_vert):
-    d = {n: seg_dist(v.co, W(BONE[n][1]), W(BONE[n][2])) for n in bones}
-    dmin = min(d.values())
-    w = sorted(((max(0.0, 1 - (dd - dmin) / FALL) ** 2, n) for n, dd in d.items()), reverse=True)[:4]
-    s = sum(x for x, _ in w)
-    for x, n in w:
-        if x > 0:
-            groups[n].add([v.index], x / s, "REPLACE")
+    # armature
+    arm = bpy.data.armatures.new("Rig")
+    rig = bpy.data.objects.new("Rig", arm)
+    bpy.context.collection.objects.link(rig)
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.object.mode_set(mode="EDIT")
+    for name, h, t, parent, conn in BONES:
+        eb = arm.edit_bones.new(name)
+        eb.head, eb.tail = W(h), W(t)
+        eb.roll = 0.0
+        if parent:
+            eb.parent = arm.edit_bones[parent]
+            eb.use_connect = conn
+    bpy.ops.object.mode_set(mode="OBJECT")
 
-# walk cycle in place: hip and arm swings, knee and elbow bends, a little hip bob and spine counter-twist.
-# Pose rotations are about each bone's local x (roll 0: the character's x axis), so + swings a vertical bone backward
-# for a bone pointing up and forward for one pointing down.
-sc = bpy.context.scene
-rig.rotation_mode = "XYZ"
-for pb in rig.pose.bones:
-    pb.rotation_mode = "XYZ"
-n = int(WALK_MS * S.FPS / 1000)
-for f in range(0, n + 1, 5):
-    ph = 2 * math.pi * f / n
-    pose = {
-        "upper_leg.L": (.45 * math.sin(ph), 0, 0),
-        "upper_leg.R": (-.45 * math.sin(ph), 0, 0),
-        "lower_leg.L": (.6 * max(0.0, math.sin(ph - 1.6)) ** 1.5 + .05, 0, 0),
-        "lower_leg.R": (.6 * max(0.0, math.sin(ph + 1.6)) ** 1.5 + .05, 0, 0),
-        "foot.L": (.2 * math.sin(ph + .8), 0, 0),
-        "foot.R": (-.2 * math.sin(ph + .8), 0, 0),
-        "upper_arm.L": (-.4 * math.sin(ph), 0, -.08),
-        "upper_arm.R": (.4 * math.sin(ph), 0, .08),
-        "lower_arm.L": (-.35 - .2 * math.sin(ph), 0, 0),
-        "lower_arm.R": (-.35 + .2 * math.sin(ph), 0, 0),
-        "spine": (.05, .12 * math.sin(ph), 0),
-        "chest": (0, .08 * math.sin(ph), 0),
-        "head": (-.05, -.15 * math.sin(ph), 0),
-    }
-    for name, e in pose.items():
-        pb = rig.pose.bones[name]
-        pb.rotation_euler = e
-        pb.keyframe_insert("rotation_euler", frame=f)
-    hips = rig.pose.bones["hips"]
-    hips.location = (0, .025 * abs(math.cos(ph)) - .02, 0)   # bone-local y is up for the hips
-    hips.rotation_euler = (0, -.1 * math.sin(ph), 0)
-    hips.keyframe_insert("location", frame=f)
-    hips.keyframe_insert("rotation_euler", frame=f)
-rig.animation_data.action.name = "walk"
+    RING = .04
+    # mesh: one capsule per part (a UV sphere whose halves are pushed apart along the part's axis)
+    mat = S.material("skin", (.7, .35, .2))
+    bm = bmesh.new()
+    part_of_vert = []
+    for name, a, b, r, zs, bones in PARTS:
+        A, Bv = Vector(a), Vector(b)   # character frame (y-up)
+        L = (Bv - A).length
+        q = Vector((0, 0, 1)).rotation_difference((Bv - A).normalized())
+        tmp = bmesh.new()
+        bmesh.ops.create_uvsphere(tmp, u_segments=16, v_segments=10, radius=r)
+        # in the sphere's frame z is the capsule axis: push the halves apart, cut the cylinder into rings at most RING
+        # apart (so skinning bends it smoothly and every triangle stays near one joint), rotate onto the axis, scale the
+        # depth (the character's z), place
+        for v in tmp.verts:
+            v.co.z += L / 2 if v.co.z > 0 else -L / 2
+        n_cut = int(L / RING)
+        for k in range(1, n_cut + 1):
+            z = -L / 2 + k * L / (n_cut + 1)
+            bmesh.ops.bisect_plane(tmp, geom=tmp.verts[:] + tmp.edges[:] + tmp.faces[:], plane_co=(0, 0, z), plane_no=(0, 0, 1))
+        for v in tmp.verts:
+            c = (A + Bv) / 2 + q @ v.co
+            v.co = W((c.x, c.y, c.z * zs))
+        vmap = {v: bm.verts.new(v.co) for v in tmp.verts}
+        for f in tmp.faces:
+            bm.faces.new([vmap[v] for v in f.verts])
+        part_of_vert += [bones] * len(tmp.verts)
+        tmp.free()
+    bm.normal_update()
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    me = bpy.data.meshes.new("Character")
+    for f in bm.faces:
+        f.smooth = True
+    bm.to_mesh(me)
+    bm.free()
+    me.materials.append(mat)
+    body = bpy.data.objects.new("Character", me)
+    bpy.context.collection.objects.link(body)
+    body.parent = rig
+    mod = body.modifiers.new("Armature", "ARMATURE")
+    mod.object = rig
 
-print("CHARACTER", len(me.polygons), "faces", sum(len(p.vertices) - 2 for p in me.polygons), "triangles; min thickness", THICK)
-S.export(os.path.abspath(out))
+    # skin weights: per vertex, the part's bones by distance to their segments; bones within FALL of the nearest share
+    FALL = .07
+    groups = {b[0]: body.vertex_groups.new(name=b[0]) for b in BONES}
+    for v, bones in zip(me.vertices, part_of_vert):
+        d = {n: seg_dist(v.co, W(BONE[n][1]), W(BONE[n][2])) for n in bones}
+        dmin = min(d.values())
+        w = sorted(((max(0.0, 1 - (dd - dmin) / FALL) ** 2, n) for n, dd in d.items()), reverse=True)[:4]
+        s = sum(x for x, _ in w)
+        for x, n in w:
+            if x > 0:
+                groups[n].add([v.index], x / s, "REPLACE")
+
+    # walk cycle in place: hip and arm swings, knee and elbow bends, a little hip bob and spine counter-twist.
+    # Pose rotations are about each bone's local x (roll 0: the character's x axis), so + swings a vertical bone backward
+    # for a bone pointing up and forward for one pointing down.
+    sc = bpy.context.scene
+    rig.rotation_mode = "XYZ"
+    for pb in rig.pose.bones:
+        pb.rotation_mode = "XYZ"
+    n = int(WALK_MS * S.FPS / 1000)
+    for f in range(0, n + 1, 5):
+        ph = 2 * math.pi * f / n
+        pose = {
+            "upper_leg.L": (.45 * math.sin(ph), 0, 0),
+            "upper_leg.R": (-.45 * math.sin(ph), 0, 0),
+            "lower_leg.L": (.6 * max(0.0, math.sin(ph - 1.6)) ** 1.5 + .05, 0, 0),
+            "lower_leg.R": (.6 * max(0.0, math.sin(ph + 1.6)) ** 1.5 + .05, 0, 0),
+            "foot.L": (.2 * math.sin(ph + .8), 0, 0),
+            "foot.R": (-.2 * math.sin(ph + .8), 0, 0),
+            "upper_arm.L": (-.4 * math.sin(ph), 0, -.08),
+            "upper_arm.R": (.4 * math.sin(ph), 0, .08),
+            "lower_arm.L": (-.35 - .2 * math.sin(ph), 0, 0),
+            "lower_arm.R": (-.35 + .2 * math.sin(ph), 0, 0),
+            "spine": (.05, .12 * math.sin(ph), 0),
+            "chest": (0, .08 * math.sin(ph), 0),
+            "head": (-.05, -.15 * math.sin(ph), 0),
+        }
+        for name, e in pose.items():
+            pb = rig.pose.bones[name]
+            pb.rotation_euler = e
+            pb.keyframe_insert("rotation_euler", frame=f)
+        hips = rig.pose.bones["hips"]
+        hips.location = (0, .025 * abs(math.cos(ph)) - .02, 0)   # bone-local y is up for the hips
+        hips.rotation_euler = (0, -.1 * math.sin(ph), 0)
+        hips.keyframe_insert("location", frame=f)
+        hips.keyframe_insert("rotation_euler", frame=f)
+    rig.animation_data.action.name = "walk"
+
+    print("CHARACTER", len(me.polygons), "faces", sum(len(p.vertices) - 2 for p in me.polygons), "triangles; min thickness", THICK)
+
+
+if __name__ == "__main__":
+    out = sys.argv[sys.argv.index("--") + 1]
+    # the room: test_room.py run as it is, with its export held back
+    export = S.export
+    S.export = lambda path: None
+    runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_room.py"), run_name="__main__")
+    S.export = export
+    # feet on the floor between the boxes, in view of the camera; facing mostly +x, the stride seen from the side
+    add((-0.1, 0.0, -0.45), math.radians(60))
+    S.export(os.path.abspath(out))
