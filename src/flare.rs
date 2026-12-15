@@ -5,19 +5,23 @@
 //! and the same defaults. Its ghosts, off by default there, are not part of it.
 //!
 //! The glare conserves energy: each pixel keeps `1 - k` of its light and the glare carries the other `k`
-//! ([`glare_fraction`]: about 2% at the defaults, what a real lens's diffraction puts into its spikes at f/8), so it
+//! ([`glare_fraction`]: about 1% at the defaults, what a real lens's diffraction puts into its spikes at f/8), so it
 //! shows only around sources far brighter than their surroundings. The convolution runs on an N×N grid with the
 //! image averaged down into its top-left half and the rest zero, so light doesn't wrap around the screen; its cost
-//! doesn't depend on the glare's size. The hdr buffer is left as is, so the reference dumps and diff views see the
-//! image without glare; the viewer skips it in the reference, split and diff views and in debug views.
+//! doesn't depend on the glare's size. Most of it is the two full-resolution reads of the hdr buffer (the downsample
+//! and the composite); the transforms take about a fifth. The hdr buffer is left as is, so the reference dumps and
+//! diff views see the image without glare; the viewer skips it in the reference, split and diff views and in debug
+//! views.
 
 mod psf;
 
 use crate::gpu_util::*;
 use bevy::math::UVec2;
 
-/// The side of the square FFT grid. The image fills half of it along its longer side.
-const N: u32 = 512;
+/// The side of the square FFT grid. The image fills half of it along its longer side: at 1280×800 a grid texel is
+/// 10×10 pixels, which leaves the starburst's core at its smallest (2.44 texels) about 25 pixels across, and the
+/// transforms at about 0.07 ms (a 512 grid halves both, at three times the cost).
+const N: u32 = 256;
 /// The starburst's central disk radius, as a fraction of the image's height (at least about two grid texels).
 const STARBURST_SIZE: f32 = 0.004;
 /// The share of the glare that is a smooth halo rather than the diffraction starburst.
@@ -39,8 +43,7 @@ struct FlareU {
 pub struct Flare {
     layout: wgpu::BindGroupLayout,
     rows_forward: Pipe<wgpu::ComputePipeline>,
-    columns_forward: Pipe<wgpu::ComputePipeline>,
-    columns_inverse: Pipe<wgpu::ComputePipeline>,
+    columns_glare: Pipe<wgpu::ComputePipeline>,
     rows_inverse: Pipe<wgpu::ComputePipeline>,
     composite: Pipe<wgpu::ComputePipeline>,
     sampler: wgpu::Sampler,
@@ -51,7 +54,8 @@ struct Target {
     res: UVec2,
     /// the image's size in the grid
     region: UVec2,
-    /// forward FFT (grid A in place), inverse FFT (spectrum A into grid B, then the glare texture), composite
+    /// rows (into grid A) and inverse rows (from grid B into the glare texture); columns (grid A into grid B);
+    /// composite
     groups: [wgpu::BindGroup; 3],
     u: wgpu::Buffer,
     kernel: wgpu::Buffer,
@@ -110,8 +114,8 @@ impl Flare {
         );
         let source = || {
             src("flare.wgsl")
-                .replace("const N: u32 = 512u;", &format!("const N: u32 = {N}u;"))
-                .replace("const LOG2_N: u32 = 9u;", &format!("const LOG2_N: u32 = {}u;", N.trailing_zeros()))
+                .replace("const N: u32 = 256u;", &format!("const N: u32 = {N}u;"))
+                .replace("const LOG2_N: u32 = 8u;", &format!("const LOG2_N: u32 = {}u;", N.trailing_zeros()))
         };
         let mk = |e: &str| compute_pipeline_entry(device, &format!("flare {e}"), source, e, &[&layout]);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -122,8 +126,7 @@ impl Flare {
         });
         Self {
             rows_forward: mk("rows_forward"),
-            columns_forward: mk("columns_forward"),
-            columns_inverse: mk("columns_inverse"),
+            columns_glare: mk("columns_glare"),
             rows_inverse: mk("rows_inverse"),
             composite: mk("composite"),
             layout,
@@ -136,10 +139,11 @@ impl Flare {
     /// the first `prepare` with the glare on.
     pub fn set_target(&mut self, device: &wgpu::Device, hdr: &wgpu::Buffer, out: &wgpu::TextureView, res: UVec2) {
         let region = image_region(N, res);
+        // the image region is at most N / 2 tall, and rows below it stay zero: both grids hold N / 2 rows
         let grid_bytes = (N as u64) * (N as u64) * 16;
-        let a = storage_zeroed(device, "flare grid a", grid_bytes);
-        let b = storage_zeroed(device, "flare grid b", grid_bytes);
-        let kernel = storage_zeroed(device, "flare kernel", grid_bytes);
+        let a = storage_zeroed(device, "flare grid a", grid_bytes / 2);
+        let b = storage_zeroed(device, "flare grid b", grid_bytes / 2);
+        let kernel = storage_zeroed(device, "flare kernel", (N as u64 / 2 + 1) * N as u64 * 8);
         let mk_tex = |label: &str, s: UVec2| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -174,7 +178,7 @@ impl Flare {
                 ],
             )
         };
-        let groups = [bg(&a, &b, &dummy, &glare), bg(&b, &a, &dummy, &glare), bg(&b, &a, &glare, out)];
+        let groups = [bg(&a, &b, &dummy, &glare), bg(&b, &a, &dummy, &glare), bg(&a, &b, &glare, out)];
         self.target = Some(Target { res, region, groups, u, kernel, built: None });
     }
 
@@ -194,7 +198,16 @@ impl Flare {
             let kernel = psf::glare_kernel(&settings, N as usize);
             #[cfg(not(target_arch = "wasm32"))]
             bevy::log::info!("flare: glare kernel for a {N}x{N} grid built in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
-            queue.write_buffer(&t.kernel, 0, bytemuck::cast_slice(&kernel));
+            // columns 0 ..= N / 2, column-major, as half floats: the column pass reads it so
+            let n = N as usize;
+            let h = |x: f32| half::f16::from_f32(x).to_bits() as u32;
+            let packed: Vec<[u32; 2]> = (0..(n / 2 + 1) * n)
+                .map(|i| {
+                    let k = kernel[(i % n) * n + i / n];
+                    [h(k[0]) | h(k[1]) << 16, h(k[2])]
+                })
+                .collect();
+            queue.write_buffer(&t.kernel, 0, bytemuck::cast_slice(&packed));
             t.built = Some(blades);
         }
         let u = FlareU {
@@ -212,22 +225,21 @@ impl Flare {
         if t.built.is_none() {
             return;
         }
-        let (Some(rows_forward), Some(columns_forward), Some(columns_inverse), Some(rows_inverse), Some(composite)) =
-            (self.rows_forward.get(), self.columns_forward.get(), self.columns_inverse.get(), self.rows_inverse.get(), self.composite.get())
+        let (Some(rows_forward), Some(columns_glare), Some(rows_inverse), Some(composite)) =
+            (self.rows_forward.get(), self.columns_glare.get(), self.rows_inverse.get(), self.composite.get())
         else {
             return;
         };
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("flare"), timestamp_writes: timer.writes("flare") });
-        // forward: rows below the image region are zero, so they are skipped
+        // rows below the image region are zero, so only its rows are transformed, forward and back
         pass.set_bind_group(0, &t.groups[0], &[]);
         pass.set_pipeline(&rows_forward);
         pass.dispatch_workgroups(t.region.y, 1, 1);
-        pass.set_pipeline(&columns_forward);
-        pass.dispatch_workgroups(N, 1, 1);
-        // inverse: the glare is only needed in the image region, so only its rows are transformed back
+        // a column and its mirror per workgroup
         pass.set_bind_group(0, &t.groups[1], &[]);
-        pass.set_pipeline(&columns_inverse);
-        pass.dispatch_workgroups(N, 1, 1);
+        pass.set_pipeline(&columns_glare);
+        pass.dispatch_workgroups(N / 2 + 1, 1, 1);
+        pass.set_bind_group(0, &t.groups[0], &[]);
         pass.set_pipeline(&rows_inverse);
         pass.dispatch_workgroups(t.region.y, 1, 1);
         pass.set_bind_group(0, &t.groups[2], &[]);
@@ -240,15 +252,15 @@ impl Flare {
 mod tests {
     use super::*;
 
-    /// At f/8 the default glare matches real diffraction with about 2% of the light at 1280×800.
+    /// At f/8 the default glare matches real diffraction with about 1% of the light at 1280×800.
     #[test]
     fn glare_fraction_follows_the_lens() {
         let region = image_region(N, UVec2::new(1280, 800));
-        assert_eq!(region, UVec2::new(256, 160));
+        assert_eq!(region, UVec2::new(N / 2, N * 5 / 16));
         let k = glare_fraction(1.0, region);
         let airy = psf::effective_airy_radius(STARBURST_SIZE * region.y as f32, N as usize);
         let matched = k * (1.0 - HALO) * airy / region.y as f32;
         assert!((matched / real_airy_fraction(F_NUMBER) - 1.0).abs() < 1e-4);
-        assert!((0.01..0.03).contains(&k), "{k}");
+        assert!((0.005..0.03).contains(&k), "{k}");
     }
 }

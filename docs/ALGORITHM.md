@@ -286,10 +286,12 @@ The displayed image is the resolved radiance convolved with a camera lens's poin
 squared magnitude of the Fourier transform of an n-blade aperture with dust and scratches, summed over 16
 wavelengths (each a copy scaled by λ/550 nm, weighted by the CIE matching functions in linear sRGB), plus a
 power-law halo (falloff r^−2.5, 15% of the glare) for scatter in the glass. It is built on the CPU when the iris
-changes. Each frame the image is averaged into the top-left half of a 512×512 grid (zero elsewhere, so light
-doesn't wrap around), transformed, multiplied by the kernel's spectrum and transformed back, one workgroup per
-line in workgroup memory. Each pixel keeps 1 − k of its light and the glare carries k, with k set so the spikes
-hold what a real f/8 lens's diffraction puts there (about 2% of the light): glare moves light and adds none, so it
+changes. Each frame the image is averaged into the top-left half of a 256×256 grid (zero elsewhere, so light
+doesn't wrap around; a texel is 10×10 pixels at 1280×800) and convolved in three passes, each line's FFT held in
+workgroup memory: the image's rows forward; each column of frequencies with its mirror column (the packed red and
+green channels separate only with the spectrum at −k) forward, times the kernel's spectrum, and back; the rows
+back. Each pixel keeps 1 − k of its light and the glare carries k, with k set so the spikes
+hold what a real f/8 lens's diffraction puts there (about 1% of the light): glare moves light and adds none, so it
 shows around sources far brighter than their surroundings and nowhere else. The hdr buffer the reference and diff
 views compare is taken before it.
 
