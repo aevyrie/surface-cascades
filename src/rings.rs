@@ -33,7 +33,7 @@
 
 use crate::linker::ParentLink;
 use crate::scenes::{Bounds, ProbeConfig};
-use crate::snapper::{place_level, snap_cell, Grid, SdfFn};
+use crate::snapper::{place_level, snap_cell, Grid, Surface};
 use bevy::math::{IVec3, Vec3};
 use rayon::prelude::*;
 
@@ -254,7 +254,7 @@ pub struct RingSet {
 impl RingSet {
     /// `k`: selection half-extent in base cells (main.rs ring_k: where a stack's base spacing projects to the target
     /// probe footprint).
-    pub fn new(sdf: &SdfFn, bounds: &Bounds, cfg: &ProbeConfig, cam: Vec3, k: f32, view: Option<View>) -> Self {
+    pub fn new<S: Surface + ?Sized>(sdf: &S, bounds: &Bounds, cfg: &ProbeConfig, cam: Vec3, k: f32, view: Option<View>) -> Self {
         let nls = cfg.levels;
         let cells = (bounds.size / cfg.s0).round();
         let (anchor, bmax) = (bounds.min, bounds.min + bounds.size);
@@ -459,7 +459,7 @@ impl RingSet {
     }
 
     /// Probes of these cells of entry e (parallel snap): (cell, position, normal).
-    fn snap(&self, sdf: &SdfFn, e: usize, cells: &[IVec3]) -> Vec<(IVec3, Vec3, Vec3)> {
+    fn snap<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3]) -> Vec<(IVec3, Vec3, Vec3)> {
         let (g, cfg) = (self.entries[e].grid, &self.cfg);
         cells.par_iter().filter_map(|&a| snap_cell(sdf, &g, cfg, a).map(|(p, n)| (a, p, n))).collect()
     }
@@ -505,7 +505,7 @@ impl RingSet {
 
     /// Moves every window the camera is more than its lag off centre. Returns the moved entries with the slots that
     /// took in a new cell, and the entries relinked (moved, or their parent entry moved).
-    pub fn follow(&mut self, sdf: &SdfFn, cam: Vec3, view: Option<View>) -> (Vec<(usize, Vec<u32>)>, Vec<usize>) {
+    pub fn follow<S: Surface + ?Sized>(&mut self, sdf: &S, cam: Vec3, view: Option<View>) -> (Vec<(usize, Vec<u32>)>, Vec<usize>) {
         let (mut moved, mut relink) = (vec![], vec![]);
         if self.single {
             return (moved, relink);
@@ -686,7 +686,7 @@ mod tests {
     /// placement of the same window.
     #[test]
     fn moved_windows_match_a_fresh_snap() {
-        let sdf: Box<SdfFn> = Box::new(|p: Vec3| (p.y - 0.3).min(Vec3::new(p.x - 5.0, p.y - 0.5, p.z - 5.0).length() - 0.4));
+        let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| (p.y - 0.3).min(Vec3::new(p.x - 5.0, p.y - 0.5, p.z - 5.0).length() - 0.4));
         let bounds = Bounds { min: Vec3::new(0.0, 0.0, 0.0), size: Vec3::new(40.0, 4.0, 40.0) };
         let cfg = ProbeConfig { s0: 0.25, levels: 3, ..Default::default() };
         let mut rs = RingSet::new(&*sdf, &bounds, &cfg, Vec3::new(5.0, 1.0, 5.0), 32.0, None);
@@ -710,7 +710,7 @@ mod tests {
     /// cell of a fresh omnidirectional placement.
     #[test]
     fn view_limited_entries_follow_the_frustum() {
-        let sdf: Box<SdfFn> = Box::new(|p: Vec3| (p.y - 0.3).min(Vec3::new(p.x - 5.0, p.y - 0.5, p.z - 5.0).length() - 0.4));
+        let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| (p.y - 0.3).min(Vec3::new(p.x - 5.0, p.y - 0.5, p.z - 5.0).length() - 0.4));
         let bounds = Bounds { min: Vec3::ZERO, size: Vec3::new(40.0, 4.0, 40.0) };
         let cfg = ProbeConfig { s0: 0.25, levels: 3, ..Default::default() };
         let view = |eye: Vec3, fw: Vec3| {
@@ -761,7 +761,7 @@ mod tests {
     /// light visibility words on the GPU are that probe's: ring_reset.wgsl keeps them).
     #[test]
     fn cells_taken_back_keep_their_slots() {
-        let sdf: Box<SdfFn> = Box::new(|p: Vec3| (p.y - 0.3).min(Vec3::new(p.x - 5.0, p.y - 0.5, p.z - 5.0).length() - 0.4));
+        let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| (p.y - 0.3).min(Vec3::new(p.x - 5.0, p.y - 0.5, p.z - 5.0).length() - 0.4));
         let bounds = Bounds { min: Vec3::ZERO, size: Vec3::new(40.0, 4.0, 40.0) };
         let cfg = ProbeConfig { s0: 0.25, levels: 3, ..Default::default() };
         let view = |eye: Vec3, fw: Vec3| {

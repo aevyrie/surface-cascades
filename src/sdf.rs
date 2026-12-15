@@ -17,7 +17,7 @@ use crate::clipmap::{ClipCfg, FieldsInit, MeshMover, CLIP_N};
 use crate::fields::{decompose, CpuInstanceSdf, FieldLib, MeshSrc};
 use crate::mesh::{load_gltf, MeshMaterial};
 use crate::scenes::{Bounds, Scene};
-use crate::snapper::SdfFn;
+use crate::snapper::{Geometry, MeshSurface};
 use bevy::math::{Mat4, Vec3};
 use std::ops::Range;
 use std::path::Path;
@@ -39,8 +39,8 @@ pub struct SdfProvider {
     /// Shader file (src/shaders) defining `map(p) -> vec2f` (static ∪ dynamic), `calc_n(p)`, `trace(ro, rd, tmin, tmax) -> f32` (-1 = miss),
     /// plus `sdf_baked()`/`mesh_material()` for mesh scenes.
     pub wgsl: &'static str,
-    /// CPU distance to static geometry (snapper/linker).
-    pub sdf: Box<SdfFn>,
+    /// CPU static geometry (snapper): the distance, and for mesh scenes the triangles.
+    pub sdf: Geometry,
     pub baked: Option<BakedGpu>,
     /// mesh material table (alb.rgb, rough, em.rgb, metal)
     pub mesh_mats: Vec<[f32; 8]>,
@@ -83,7 +83,7 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
             println!("sdf: analytic");
             return SdfProvider {
                 wgsl: "sdf_analytic.wgsl",
-                sdf: Box::new(scene.sdf),
+                sdf: Geometry::field(Box::new(scene.sdf)),
                 baked: None,
                 mesh_mats: vec![],
                 raster: None,
@@ -111,7 +111,7 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
         let baked = BakedGpu { dims, dist: vec![], mat: vec![], min, h, ext: Vec3::from_array(dims.map(|d| d as f32)) * h };
         let mut p = SdfProvider {
             wgsl: "sdf_baked.wgsl",
-            sdf: Box::new(scene.sdf),
+            sdf: Geometry::field(Box::new(scene.sdf)),
             baked: Some(baked),
             mesh_mats: vec![],
             raster: None,
@@ -154,10 +154,13 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
     // skin segments aren't drawn: the raster draws the skinned mesh itself
     let raster_movers: Vec<_> = scene.movers.iter().filter(|m| !m.skin).filter_map(|m| Some(((m.mesh?)(), m.pose))).take(crate::raster::MAX_MV).collect();
     let raster = Some(crate::raster::RasterData::from_mesh(&mesh, &raster_movers, crate::scenes::gltf_scene::skin_raster()));
+    // the triangles the probes snap to (snapper.rs)
+    let surface = Some(MeshSurface::new(&mesh.positions, &mesh.indices, &mesh.normals));
     if o.mode == "clipmap" {
         let mut p = clipmap_provider(scene, &mesh, &outside, o);
         p.mesh_mats = mesh_mats;
         p.raster = raster;
+        p.sdf.mesh = surface;
         return p;
     }
     // voxel: what the probes resolve, VOXELS_PER_PROBE per level-0 spacing (make_grid caps the voxel count)
@@ -169,6 +172,7 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
     let h = vol.h;
     let mut p = baked_provider(vol, mesh_mats);
     p.raster = raster;
+    p.sdf.mesh = surface;
     // mesh movers: their own fields, evaluated directly by sdf_mesh_movers()
     if scene.movers.iter().any(|m| m.mesh.is_some()) {
         let mut lib = FieldLib::default();
@@ -452,7 +456,7 @@ fn clipmap_provider(scene: &Scene, mesh: &crate::mesh::TriMesh, outside: &[Vec3]
     let mover_sdfs = mover_sdfs(&lib, &mv);
     SdfProvider {
         wgsl: "sdf_clip.wgsl",
-        sdf: Box::new(move |p| cpu.eval(p)),
+        sdf: Geometry::field(Box::new(move |p| cpu.eval(p))),
         baked: None,
         mesh_mats: vec![],
         raster: None,
@@ -478,7 +482,7 @@ fn baked_provider(vol: Arc<Volume>, mesh_mats: Vec<[f32; 8]>) -> SdfProvider {
     let v = vol.clone();
     SdfProvider {
         wgsl: "sdf_baked.wgsl",
-        sdf: Box::new(move |p| v.sample(p)),
+        sdf: Geometry::field(Box::new(move |p| v.sample(p))),
         baked: Some(baked),
         mesh_mats,
         raster: None,

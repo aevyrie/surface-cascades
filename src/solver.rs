@@ -113,8 +113,8 @@ pub struct SolverInit {
     pub torus: Vec<[i32; 3]>,
     /// the stacks' probe windows (moved with the camera in Solver::prepare), taken by the solver
     pub ring_set: std::sync::Mutex<Option<crate::rings::RingSet>>,
-    /// CPU distance for snapping the cells a moving window takes in, taken by the solver
-    pub cpu_sdf: std::sync::Mutex<Option<Box<crate::snapper::SdfFn>>>,
+    /// CPU geometry for snapping the cells a moving window takes in, taken by the solver
+    pub cpu_sdf: std::sync::Mutex<Option<crate::snapper::Geometry>>,
     /// per level entry: cell -> slot (-1 = none), window dims
     pub index: Vec<Vec<i32>>,
     pub dims: Vec<[i32; 3]>,
@@ -402,7 +402,7 @@ pub struct Solver {
     pub t_max: f32,
     /// probe rings (rings.rs): windows follow the camera; the CPU distance snaps the cells they take in
     rings: crate::rings::RingSet,
-    cpu_sdf: Option<Box<crate::snapper::SdfFn>>,
+    cpu_sdf: Option<crate::snapper::Geometry>,
     lx: EntriesUniform,
     entries_u: wgpu::Buffer,
     pn_buf: wgpu::Buffer,
@@ -833,7 +833,7 @@ impl Solver {
         self.rings_view = view;
         let c = bevy::math::Vec3::from_array(cam);
         let (moved, relinked) = match &self.cpu_sdf {
-            Some(sdf) => self.rings.follow(&**sdf, c, view),
+            Some(geo) => self.rings.follow(geo, c, view),
             None => (vec![], vec![]),
         };
         let n = self.n_total as u64;
