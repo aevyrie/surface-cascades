@@ -337,7 +337,11 @@ point whose distance covers the radius, and the proof runs from there to where i
 it stepped through). Every sample a march would take in that stretch keeps the distance it needs, so it could change
 nothing (the march does not skip while it tracks a minimum below the cone's radius, whose rise it must see), and the
 march spends its steps near the receiver and the occluder instead of on the open stretch between. The proofs run one thread per tile
-and light.
+and light. The same thread proves, for the tile and light, that the moving objects that occlude stay clear of every
+cone the tile's pixels march, sub-cones included: the axis is cone-marched on their distance field alone with a
+radius that holds all of those cones (ρ, plus 1.2 times the cone slope bound plus the direction spread, times t). Its
+pixels' marches toward that light then read the static field only, as a probe's do where its cones are proved clear
+(below): no moving object can enter their cones.
 
 A pixel's direct light and its highlights (`direct_spec`) are shaded in a pass of their own before the view pass, which
 adds them to the pixel's indirect and reflected light (`view.wgsl` `dl_main`). Of the specular lobe the highlights

@@ -524,25 +524,56 @@ const TILE_STEPS: i32 = 24;
 const TILE_ALL: f32 = 1e30;
 // The stretch [ta, tb) of t over which light slot b's march is proved clear for every ray of the tile (origins within
 // rho of c; empty balls B: centre, radius): (0, TILE_ALL) for all of it (the march returns 1); tb <= ta: none.
-fn tile_light(b: u32, c: vec3f, rho: f32, lift: f32, B: array<vec4f, 4>) -> vec2f {
-  var l: vec3f; var T: f32; var dl = 0.; var tend: f32;
+// The tile's shadow-ray geometry toward light slot b: the axis direction l from c, a bound T on every pixel's cone slope
+// (tan of its half-angle), a bound dl on |l_j - l| over its pixels' directions, and a bound tend on their rays' lengths
+// (ok false: a light that is off, or that the tile's ball reaches).
+struct TileAxis { l: vec3f, T: f32, dl: f32, tend: f32, ok: bool }
+fn tile_axis(b: u32, c: vec3f, rho: f32, lift: f32) -> TileAxis {
+  var l: vec3f; var T: f32; var dl = 0.; var tend: f32; let off = TileAxis(vec3f(0.), 0., 0., 0., false);
   if (b == 8u) {
-    if (dot(frame.sun_col.xyz, frame.sun_col.xyz) <= 0.) { return vec2f(0.); }
+    if (dot(frame.sun_col.xyz, frame.sun_col.xyz) <= 0.) { return off; }
     l = normalize(frame.sun_dir.xyz); T = frame.sun_ext.x; tend = 30.;
   } else if (b < 8u) {
-    if (b >= min(frame.num_lights, MAX_LIGHTS)) { return vec2f(0.); }
+    if (b >= min(frame.num_lights, MAX_LIGHTS)) { return off; }
     let L = frame.light_pos_r[b]; let lv = L.xyz - c; let D = length(lv); l = lv / D;
-    let Dm = D - rho - lift; if (Dm <= L.w) { return vec2f(0.); }
+    let Dm = D - rho - lift; if (Dm <= L.w) { return off; }
     let sa = min(L.w / Dm, .999); T = sa / sqrt(1. - sa * sa); dl = 2. * rho / Dm; tend = D + rho - L.w;
   } else {
-    let i = b - 9u; if (i >= min(frame.num_rects.x, MAX_RECTS)) { return vec2f(0.); }
+    let i = b - 9u; if (i >= min(frame.num_rects.x, MAX_RECTS)) { return off; }
     let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
     let lv = frame.rects[4u * i].xyz + .5 * (e1 + e2) - c; let D = length(lv); l = lv / D;
     let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
-    let Dm = D - rho; if (Dm <= re) { return vec2f(0.); }
+    let Dm = D - rho; if (Dm <= re) { return off; }
     T = re / Dm; dl = 2. * rho / Dm;
     tend = D + rho - min(re / max(abs(dot(l, a)) / la + dl, .1), .5 * Dm);
   }
+  return TileAxis(l, T, dl, tend, true);
+}
+// Whether the moving objects that occlude (sdf_movers_solid) stay clear of every cone the tile's pixels march toward
+// light slot b, sub-cones included (each within TILE_MCONE times its pixel's cone slope, plus the slope floor .004, of
+// its ray): the axis is cone-marched on their distance alone, with the radius r(t) = rho + .01 + k t that holds every
+// such cone, k = TILE_MCONE T + .004 + dl (1-Lipschitz: a distance D at an axis point clears it up to
+// (D - r(t)) / (1 + k) further). Then a pixel's march toward b reads the static field only (g_vis_stat), as a probe's
+// does where light_vis proves its cones clear: no moving object can enter its cones or occlude.
+const TILE_MCONE: f32 = 1.2;
+const TILE_MSTEPS: i32 = 12;
+fn tile_movers_clear(b: u32, c: vec3f, rho: f32, lift: f32) -> bool {
+  let A = tile_axis(b, c, rho, lift); if (!A.ok) { return false; }
+  let k = TILE_MCONE * A.T + .004 + A.dl;
+  var t = 0.; var clear = false;
+  sdf_movers_solid = true;
+  for (var s = 0; s < TILE_MSTEPS; s++) {
+    let D = shadow_dyn(c + A.l * t).x - (rho + .01 + k * t);
+    if (D <= 0.) { break; }
+    t += D / (1. + k);
+    if (t >= A.tend) { clear = true; break; }
+  }
+  sdf_movers_solid = false;
+  return clear;
+}
+fn tile_light(b: u32, c: vec3f, rho: f32, lift: f32, B: array<vec4f, 4>) -> vec2f {
+  let A = tile_axis(b, c, rho, lift); if (!A.ok) { return vec2f(0.); }
+  let l = A.l; let T = A.T; let dl = A.dl; let tend = A.tend;
   let kap = max(T, .004) + dl; let r0 = rho + .001;
   if (kap >= 1.) { return vec2f(0.); }
   // first stretch: inside the best empty ball

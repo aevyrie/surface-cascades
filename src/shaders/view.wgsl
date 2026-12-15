@@ -532,14 +532,15 @@ const DIRECT_ONLY: bool = (VSKIP & 16384u) != 0u;
 fn px_lift() -> f32 { return frame.bias + SH_LIFT + skin_lift(); }
 // Direct light at the pixel's surface point, recording its shadow factors (g_vis) for direct_spec. The lights proved
 // clear for the pixel's whole tile (tile_light_main) take shadow factor 1 instead of a march; the others' marches skip
-// the stretch the tile's proof covered.
+// the stretch the tile's proof covered, and read the static field only where the tile's cones toward the light are
+// proved clear of moving objects.
 fn direct_px(p: vec3f, n: vec3f) -> vec3f {
   if (PRIMARY == 2u) {
     let px = vec2u(g_di % u32(frame.res.x), g_di / u32(frame.res.x)); let k = tile_at(px);
-    g_vis_use = tile_mask(px); g_vis_in = vec4u(0xffffffffu);
+    let m = hist[k + 13u]; g_vis_use = u32(m.x); g_vis_stat = u32(m.y); g_vis_in = vec4u(0xffffffffu);
     g_sh_skip = array<vec4f, 8>(hist[k + 5u], hist[k + 6u], hist[k + 7u], hist[k + 8u], hist[k + 9u], hist[k + 10u], hist[k + 11u], hist[k + 12u]);
   }
-  g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u; g_sh_skip = array<vec4f, 8>();
+  g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u; g_vis_stat = 0u; g_sh_skip = array<vec4f, 8>();
   return E;
 }
 fn lambert(mat: Material) -> bool { return (mat.metal < .01 && mat.rough > .95) || (VSKIP & 16u) != 0u; }
@@ -652,19 +653,18 @@ fn dl_main(@builtin(global_invocation_id) gid: vec3u) {
   hist[2u * npx() + di] = vec4f(Sd, 0.);
 }
 
-// Screen tiles of 8x8 pixels (lookup.wgsl tile_light): per tile, after the near-trace quads in the view scratch, 14
+// Screen tiles of 8x8 pixels (lookup.wgsl tile_light): per tile, after the near-trace quads in the view scratch, 18
 // entries: the shadow-ray origins' bounding ball (c, rho; rho < 0: no pixel), the empty balls above the tile, per
 // light slot (component b % 4 of entries 5 + b / 4 and 9 + b / 4: its start and end) the stretch of the rays over which
 // every pixel's march toward that light is proved to see no occluder ((0, TILE_ALL): its march returns 1), then (entry
-// 13's x) the slots proved whole as one mask. tile_main (one workgroup per tile), tile_light_main (one thread per tile and light)
+// 13's x) the slots proved whole as one mask and (its y) the slots whose cones moving objects are proved to stay clear
+// of (tile_movers_clear; per slot, component b % 4 of entry 14 + b / 4, 1: clear). tile_main (one workgroup per tile), tile_light_main (one thread per tile and light)
 // and tile_mask_main (one per tile) run before the view pass whenever the G-buffer does (PRIMARY 2), from its points
 // and normals.
 fn tile_at(px: vec2u) -> u32 {
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u;
-  return 3u * npx() + 2u * nq.x * nq.y + 14u * ((px.y / 8u) * nt.x + px.x / 8u);
+  return 3u * npx() + 2u * nq.x * nq.y + 18u * ((px.y / 8u) * nt.x + px.x / 8u);
 }
-// the lights proved clear for pixel px's tile (tile_mask_main)
-fn tile_mask(px: vec2u) -> u32 { return u32(hist[tile_at(px) + 13u].x); }
 var<workgroup> w_tlo: array<atomic<u32>, 3>;   // origins' bounding box: min (as ~key), max (key) of each axis
 var<workgroup> w_thi: array<atomic<u32>, 3>;
 var<workgroup> w_tn: array<atomic<i32>, 4>;    // normals' sum (fixed point), valid pixels
@@ -686,7 +686,7 @@ fn tile_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocatio
   workgroupBarrier();
   if (li >= 5u) { return; }
   let k = tile_at((gid.xy / 8u) * 8u);
-  if (li == 0u) { for (var i = 5u; i < 14u; i++) { hist[k + i] = vec4f(0.); } }
+  if (li == 0u) { for (var i = 5u; i < 18u; i++) { hist[k + i] = vec4f(0.); } }
   if (atomicLoad(&w_tn[3]) == 0) { if (li == 0u) { hist[k] = vec4f(0., 0., 0., -1.); } return; }
   let lo = vec3f(fkey_inv(~atomicLoad(&w_tlo[0])), fkey_inv(~atomicLoad(&w_tlo[1])), fkey_inv(~atomicLoad(&w_tlo[2])));
   let hi = vec3f(fkey_inv(atomicLoad(&w_thi[0])), fkey_inv(atomicLoad(&w_thi[1])), fkey_inv(atomicLoad(&w_thi[2])));
@@ -712,6 +712,15 @@ fn tile_light_main(@builtin(global_invocation_id) gid: vec3u) {
   let k = tile_at(8u * vec2u(tile % nt.x, tile / nt.x));
   let C = hist[k]; if (C.w < 0.) { return; }
   let J = tile_light(b, C.xyz, C.w, px_lift(), array<vec4f, 4>(hist[k + 1u], hist[k + 2u], hist[k + 3u], hist[k + 4u]));
+  if (tile_movers_clear(b, C.xyz, C.w, px_lift())) {
+    let e = k + 14u + b / 4u;
+    switch (b % 4u) {
+      case 0u: { hist[e].x = 1.; }
+      case 1u: { hist[e].y = 1.; }
+      case 2u: { hist[e].z = 1.; }
+      default: { hist[e].w = 1.; }
+    }
+  }
   if (J.y > J.x) {
     // a constant component per store (a dynamic index may store the whole vector, racing the other lights' threads)
     let e = k + 5u + b / 4u;
@@ -723,16 +732,20 @@ fn tile_light_main(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
 }
-// one thread per tile: the lights proved for the rays' whole length into one mask (entry 13's x, as a float)
+// one thread per tile: the lights proved for the rays' whole length into one mask (entry 13's x, as a float), the lights
+// proved clear of moving objects into another (its y)
 @compute @workgroup_size(64)
 fn tile_mask_main(@builtin(global_invocation_id) gid: vec3u) {
   let nt = (vec2u(frame.res) + 7u) / 8u; if (gid.x >= nt.x * nt.y) { return; }
-  let k = tile_at(8u * vec2u(gid.x % nt.x, gid.x / nt.x)); var m = 0u;
+  let k = tile_at(8u * vec2u(gid.x % nt.x, gid.x / nt.x)); var m = 0u; var ms = 0u;
   for (var i = 0u; i < 4u; i++) {
-    let a = hist[k + 5u + i]; let b = hist[k + 9u + i];
-    for (var c = 0u; c < 4u; c++) { if (a[c] <= 0. && b[c] >= TILE_ALL) { m |= 1u << (4u * i + c); } }
+    let a = hist[k + 5u + i]; let b = hist[k + 9u + i]; let s = hist[k + 14u + i];
+    for (var c = 0u; c < 4u; c++) {
+      if (a[c] <= 0. && b[c] >= TILE_ALL) { m |= 1u << (4u * i + c); }
+      if (s[c] > .5) { ms |= 1u << (4u * i + c); }
+    }
   }
-  hist[k + 13u] = vec4f(f32(m), 0., 0., 0.);
+  hist[k + 13u] = vec4f(f32(m), f32(ms), 0., 0.);
 }
 
 // Quarter-rate near trace (vu.near_dist.y): one pixel per 2x2 quad, rotating through the quad over 4 frames, traced
