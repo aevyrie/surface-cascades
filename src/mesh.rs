@@ -4,7 +4,8 @@
 //!   albedo   = baseColorFactor.rgb × mean colour of baseColorTexture (sRGB-decoded, over its opaque pixels)
 //!   emission = emissiveFactor × average emissiveTexture × KHR_materials_emissive_strength (× emissive_scale)
 //!   rough    = roughnessFactor × average G of metallicRoughnessTexture; metal = metallicFactor (default 1) × average B
-//! Nodes targeted by an animation (with their subtrees) are left out: they are the scene's movers.
+//! Only the nodes of one glTF scene are read (`pick_scene`). Nodes targeted by an animation (with their subtrees)
+//! are left out: they are the scene's movers.
 //! Triangles of BLEND materials with alpha < 0.5 or transmission > 0.5 (glass, water) are dropped.
 
 use bevy::math::{Mat4, Vec3};
@@ -93,8 +94,17 @@ fn average_image(bytes: &[u8], srgb_decode: bool) -> Option<[f32; 3]> {
     Some(if w > 0.0 { [(r / w) as f32, (g / w) as f32, (b / w) as f32] } else { [0.0; 3] })
 }
 
-/// `emissive_scale` multiplies every material's emission.
-pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<TriMesh, String> {
+/// The glTF scene named `name` (a scene spec's `#<name>`, scenes::split_spec), else the file's default scene, else its
+/// first.
+pub fn pick_scene<'a>(doc: &'a gltf::Document, name: Option<&str>) -> Result<gltf::Scene<'a>, String> {
+    match name {
+        Some(n) => doc.scenes().find(|s| s.name() == Some(n)).ok_or_else(|| format!("glTF: no scene named {n:?}")),
+        None => doc.default_scene().or_else(|| doc.scenes().next()).ok_or_else(|| "glTF: no scene".to_string()),
+    }
+}
+
+/// The nodes of the glTF scene `scene` (pick_scene); `emissive_scale` multiplies every material's emission.
+pub fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_scale: f32) -> Result<TriMesh, String> {
     let t0 = bevy::platform::time::Instant::now();
     let raw = crate::assets::read(path)?;
     let gltf = gltf::Gltf::from_slice(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -285,7 +295,7 @@ pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<Tr
             visit(c, m, buffers, skip, animated, def_mat, out, skipped);
         }
     }
-    let scene = doc.default_scene().or_else(|| doc.scenes().next()).ok_or("glTF: no scene")?;
+    let scene = pick_scene(doc, scene)?;
     // animated nodes (and what hangs below them) and skinned meshes are movers, not static geometry
     let mut animated = vec![false; doc.nodes().len()];
     for a in doc.animations() {

@@ -1,6 +1,6 @@
 """Denoise a finished Cycles reference for display (OIDN through Blender's compositor).
 
-  blender -b --factory-startup --python tools/cycles_denoise.py -- <scene.glb> <in.f32> <out.f32> --camera C
+  blender -b --factory-startup --python tools/cycles_denoise.py -- <scene.glb[#name]> <in.f32> <out.f32> --camera C
       [--time-ms T] [--res WxH]
 
 IN is a reference from tools/cycles_ref.py (rgba f32, rows top-first, a = spp) of camera C. A short Cycles render of the
@@ -11,6 +11,8 @@ use the raw reference.
 import os, sys
 import bpy
 import numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import glb_import
 
 a = sys.argv[sys.argv.index("--") + 1:]
 GLB, IN, OUT = (os.path.abspath(x) for x in a[:3])
@@ -20,20 +22,8 @@ TIME_MS = float(opt("--time-ms", "1000"))
 W, H = (int(x) for x in opt("--res", "640x400").split("x"))
 
 # the scene as tools/cycles_ref.py loads it: the .glb, every animation at TIME_MS, the sky
-bpy.ops.wm.read_factory_settings(use_empty=True)
-sc = bpy.context.scene
-sc.render.fps = 100
-bpy.ops.import_scene.gltf(filepath=GLB, import_shading="NORMALS", export_import_convert_lighting_mode="RAW")
-for act in bpy.data.actions:
-    for slot in act.slots:
-        ob = bpy.data.objects.get(slot.identifier[2:]) if slot.identifier.startswith("OB") else None
-        if ob is not None and (ob.animation_data is None or ob.animation_data.action is None):
-            ad = ob.animation_data_create()
-            ad.action = act
-            ad.action_slot = slot
-f = TIME_MS / 1000.0 * sc.render.fps / sc.render.fps_base
-sc.frame_set(int(f), subframe=f - int(f))
-sky = [float(x) for x in sc.get("sky", (0, 0, 0))]
+sc, extras = glb_import.load(GLB, TIME_MS)
+sky = [float(x) for x in extras.get("sky", (0, 0, 0))]
 world = bpy.data.worlds.new("sky")
 world.use_nodes = True
 world.node_tree.nodes["Background"].inputs["Color"].default_value = (*sky, 1)

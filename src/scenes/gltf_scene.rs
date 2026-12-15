@@ -342,7 +342,10 @@ fn load_skins(
     (joints, Some(raster), Some(check))
 }
 
-pub fn scene(path: &str) -> Scene {
+/// The scene of a glTF scene spec (`<file>.glb` or `<file>.glb#<scene>`, scenes::split_spec): the nodes, extras and
+/// cameras of that glTF scene.
+pub fn scene(spec: &str) -> Scene {
+    let (path, gltf_scene) = super::split_spec(spec);
     // natively from the repository, on the web from the files prefetched before the app starts (main.rs)
     #[cfg(not(target_arch = "wasm32"))]
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
@@ -366,7 +369,8 @@ pub fn scene(path: &str) -> Scene {
     // world transform per node, and the skinned mesh nodes (posed by their joints, after the traversal)
     let mut world = vec![Mat4::IDENTITY; doc.nodes().len()];
     let mut skinned: Vec<gltf::Node> = vec![];
-    let mut stack: Vec<(gltf::Node, Mat4)> = doc.default_scene().or(doc.scenes().next()).expect("glTF without a scene").nodes().map(|n| (n, Mat4::IDENTITY)).collect();
+    let the_scene = crate::mesh::pick_scene(&doc, gltf_scene).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let mut stack: Vec<(gltf::Node, Mat4)> = the_scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
     while let Some((node, parent)) = stack.pop() {
         let (t, r, s) = node.transform().decomposed();
         let xf = parent * Mat4::from_scale_rotation_translation(Vec3::from_array(s), Quat::from_array(r), Vec3::from_array(t));
@@ -460,11 +464,7 @@ pub fn scene(path: &str) -> Scene {
     direct.sort();
     direct.dedup();
     cams.sort_by_key(|c| c.0);
-    let extras = doc
-        .default_scene()
-        .or(doc.scenes().next())
-        .and_then(|sc| sc.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok()))
-        .unwrap_or_default();
+    let extras = the_scene.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok()).unwrap_or_default();
     let num = |v: &serde_json::Value| v.as_f64().map(|x| x as f32);
     // environment: the scene's extras {"sky": [r, g, b]}, uniform radiance in every direction (black without it)
     let sky = (|| Some(Vec3::new(num(&extras["sky"][0])?, num(&extras["sky"][1])?, num(&extras["sky"][2])?)))().unwrap_or(Vec3::ZERO);
@@ -516,15 +516,15 @@ pub fn scene(path: &str) -> Scene {
         })
         .collect();
     let _ = LOADED.set(Loaded { uniforms: u, movers, rest: poses, joints, skin, check });
-    let path = leak(path.to_string());
+    let (path, gltf_scene, spec) = (leak(path.to_string()), gltf_scene.map(|s| leak(s.to_string())), leak(spec.to_string()));
     Scene {
-        key: path,
-        name: path,
+        key: spec,
+        name: spec,
         bounds: Bounds { min: Vec3::ZERO, size: Vec3::ZERO }, // from the mesh
         probes,
         camera: CameraConfig { bench: bench.leak(), ..orbit_at(eye, fw, yfov0, room0) },
         sdf: |_| 1e9,
-        mesh: Some(MeshSpec { path, scale: 1.0, offset: Vec3::ZERO, outside: &[], emissive_scale: 1.0, clip_voxel: None }),
+        mesh: Some(MeshSpec { path, gltf_scene, scale: 1.0, offset: Vec3::ZERO, outside: &[], emissive_scale: 1.0, clip_voxel: None }),
         wgsl,
         bind,
         sdf_voxel: None,

@@ -127,7 +127,7 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
     };
     let path = root.join(spec.path);
     let xf = Mat4::from_translation(spec.offset) * Mat4::from_scale(Vec3::splat(spec.scale));
-    let mesh = load_gltf(&path, xf, spec.emissive_scale).unwrap_or_else(|e| panic!("loading mesh scene: {e}"));
+    let mesh = load_gltf(&path, spec.gltf_scene, xf, spec.emissive_scale).unwrap_or_else(|e| panic!("loading mesh scene: {e}"));
     let (lo, hi) = mesh.aabb();
     println!("mesh bounds: min {lo:?} max {hi:?}");
     if scene.bounds.size.min_element() <= 0.0 {

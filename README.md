@@ -240,6 +240,8 @@ Netlify publishes that branch as is.
 ## Scenes
 Every scene is one `.glb` in `assets/scenes/`, built in Blender by `tools/scenes/<scene>.py` (see "glTF scenes against
 Cycles" above) and committed; `--scene <key>` or `?scene=<key>` loads it, and `--scene <path>.glb` loads any other.
+A glb can hold variants of a scene as glTF scenes that share meshes and images: `--scene <path>.glb#<name>` loads
+the glTF scene `<name>` (the dioramas' `night`), and the plain path its default scene.
 
 - **gi-showcase**: three rooms where indirect light is the point. Camera presets `--room cove|reflector|leak`,
   `?room=`, I key (native), or "Room" in the panel; each orbits about its own room.
@@ -259,6 +261,19 @@ Cycles" above) and committed; `--scene <key>` or `?scene=<key>` loads it, and `-
 - **house**: two-storey interior lit through two windows; a swinging door, a drifting lamp, a sealed closet that must
   stay black.
 - **city**: a 400 m district at 1:1 scale, the large-scale test.
+- **street**, **street-night**: "Stylized Little Japanese Town Street" by Michał Solarek
+  (<https://sketchfab.com/3d-models/stylized-little-japanese-town-street-200fc33b8a2b4da98e71590feeb255a8>, CC BY 4.0;
+  source files in `assets/third_party/japanese-street/`), a lane of houses and shops crossing a canal, about 10 ×
+  7.6 × 14 m. By day a mid-morning sun and a clear sky; at night (`street.glb#night`) a faint moon, the paper
+  lanterns (the middle one of each stack a sphere light) and glowing windows. Camera presets `lane`, `bridge`,
+  `overview` and `fly` (10 s, for benchmarking); qgate views `street-<camera>` and `street-night-<camera>` against
+  Cycles (`--scenes street-lane,...`; not in the default gate).
+- **inn**, **inn-night**: "Fantasy Game Inn" by sirsaugsage
+  (<https://sketchfab.com/3d-models/fantasy-game-inn-192bf30a7e28425ab385aef19769d4b0>, CC BY 4.0; source files in
+  `assets/third_party/fantasy-inn/`), a roofless cut-away taproom, about 8 × 4 × 12 m. By day the sun falls into
+  the open room; at night (`inn.glb#night`) five candles and a lantern (sphere lights) and the stove's grate light
+  it. Camera presets `hall`, `stove`, `overview` and `fly`; qgate views `inn-<camera>` and `inn-night-<camera>`
+  (named only, like the street's).
 - **zoo**: a hall of numbered test stations, one lighting case each, after Unreal's Content Examples maps. Thirteen
   4 × 4 × 3.5 m bays open onto a 30 m hall through door-sized portals, alternating sides and staggered, so their
   lights stay apart; each has a placard and a floor number. Camera presets: `0-hall`, one per station named by its

@@ -1,0 +1,14 @@
+Stylized Little Japanese Town Street
+by Michał Solarek (https://sketchfab.com/misiek13)
+source: https://sketchfab.com/3d-models/stylized-little-japanese-town-street-200fc33b8a2b4da98e71590feeb255a8
+licence: Creative Commons Attribution 4.0 International (CC BY 4.0), https://creativecommons.org/licenses/by/4.0/
+
+This work is based on "Stylized Little Japanese Town Street"
+(https://sketchfab.com/3d-models/stylized-little-japanese-town-street-200fc33b8a2b4da98e71590feeb255a8) by Michał Solarek
+(https://sketchfab.com/misiek13) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
+
+scene.gltf, scene.bin and the base-colour textures are files as downloaded from Sketchfab (the normal and
+metallic-roughness textures that scene.gltf also names are left out: the build doesn't read them).
+tools/scenes/street.py adapts them into assets/scenes/street.glb, whose glTF scenes "day" and "night" share the meshes
+and textures: rescaled to metres, materials reduced to base colour and the textures' mean roughness, thin sheets
+thickened, lights and cameras added, and at night the lanterns and windows made to glow.

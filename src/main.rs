@@ -314,7 +314,7 @@ fn web_main() {
     wasm_bindgen_futures::spawn_local(async move {
         // the scene's glb, before scenes::find reads it
         if let Some(path) = scenes::glb_path(&args.scene) {
-            let r = assets::web::prefetch_gltf(&web::asset_base(), std::path::Path::new(path), &|s| web::status(s)).await;
+            let r = assets::web::prefetch_gltf(&web::asset_base(), std::path::Path::new(scenes::split_spec(path).0), &|s| web::status(s)).await;
             if let Err(e) = r {
                 web::status(&format!("error: {e}"));
                 return;
@@ -502,8 +502,8 @@ fn run(args: Args) {
     .add_plugins(viewer::ViewerPlugin { frame: frame.clone(), perf: perf.clone() })
     .add_plugins(render::GiRenderPlugin { frame: frame.clone(), perf });
     // glTF scenes: Bevy plays the glb's animation, which poses the movers and the camera
-    if scene.mesh.as_ref().is_some_and(|m| m.path.ends_with(".glb")) {
-        app.add_plugins(gltf_anim::GltfAnimPlugin { path: scene.mesh.as_ref().unwrap().path.to_string(), frame });
+    if let Some(m) = scene.mesh.as_ref().filter(|m| m.path.ends_with(".glb")) {
+        app.add_plugins(gltf_anim::GltfAnimPlugin { path: m.path.to_string(), scene: m.gltf_scene.map(String::from), frame });
     }
     app.sub_app_mut(RenderApp).insert_resource(init);
     // a render error (e.g. a pipeline over the device limits) quits with an error status, so scripts and CI notice

@@ -1,0 +1,12 @@
+Fantasy Game Inn
+by sirsaugsage (https://sketchfab.com/sirsausage)
+source: https://sketchfab.com/3d-models/fantasy-game-inn-192bf30a7e28425ab385aef19769d4b0
+licence: Creative Commons Attribution 4.0 International (CC BY 4.0), https://creativecommons.org/licenses/by/4.0/
+
+This work is based on "Fantasy Game Inn" (https://sketchfab.com/3d-models/fantasy-game-inn-192bf30a7e28425ab385aef19769d4b0)
+by sirsaugsage (https://sketchfab.com/sirsausage) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
+
+scene.gltf, scene.bin and textures/ are the files as downloaded from Sketchfab. tools/scenes/inn.py adapts them into
+assets/scenes/inn.glb, whose glTF scenes "day" and "night" share the mesh and texture: rescaled to metres, the unlit
+material made a lit one, the candles, lantern and stove grate made emissive (at night, sphere lights), thin sheets
+thickened, lights and cameras added.

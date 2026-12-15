@@ -119,6 +119,8 @@ pub struct SceneUniforms {
 pub struct MeshSpec {
     /// path to a .gltf/.glb, relative to the repository root (assets/...)
     pub path: &'static str,
+    /// the glTF scene in it, by name (None: its default scene; see split_spec)
+    pub gltf_scene: Option<&'static str>,
     /// optional uniform scale + offset applied after the glTF scene graph
     pub scale: f32,
     pub offset: Vec3,
@@ -191,8 +193,9 @@ pub struct Scene {
     pub exposure: f32,
 }
 
-/// The scene menu (web panel, `--scene <key>`, `--bench all`): key, name, and the .glb that defines the scene
-/// (built by tools/scenes/<key>.py, see gltf_scene.rs).
+/// The scene menu (web panel, `--scene <key>`, `--bench all`): key, name, and the glTF scene spec that defines the scene
+/// (a .glb built by tools/scenes/<script>.py, with `#<scene>` for a glTF scene other than its default; see
+/// gltf_scene.rs).
 pub const SCENES: &[(&str, &str, &str)] = &[
     ("gi-showcase", "GI showcase (cove, reflector, leak)", "assets/scenes/gi-showcase.glb"),
     ("cornell", "Cornell box", "assets/scenes/cornell.glb"),
@@ -204,11 +207,26 @@ pub const SCENES: &[(&str, &str, &str)] = &[
     ("city", "City (400 m district)", "assets/scenes/city.glb"),
     ("zoo", "Zoo (test cases)", "assets/scenes/zoo.glb"),
     ("character", "Character (skinned, walking)", "assets/scenes/character.glb"),
+    ("street", "Japanese street (diorama by Michał Solarek)", "assets/scenes/street.glb"),
+    ("street-night", "Japanese street at night (lanterns, windows)", "assets/scenes/street.glb#night"),
+    ("inn", "Fantasy inn (diorama by sirsaugsage)", "assets/scenes/inn.glb"),
+    ("inn-night", "Fantasy inn at night (candles, lantern, stove)", "assets/scenes/inn.glb#night"),
 ];
 
-/// The .glb of a scene key (a menu key, or a path to a .glb / .gltf).
+/// A glTF scene spec, `<file>.glb` or `<file>.glb#<name>`: the file, and the name of the glTF scene in it (None: the
+/// file's default scene). One file can hold variants of a scene, such as day and night, as glTF scenes that share
+/// their meshes and images.
+pub fn split_spec(spec: &str) -> (&str, Option<&str>) {
+    match spec.split_once('#') {
+        Some((file, scene)) => (file, Some(scene)),
+        None => (spec, None),
+    }
+}
+
+/// The glTF scene spec of a scene key (a menu key, or a path to a .glb / .gltf with an optional `#<scene>`).
 pub fn glb_path(key: &str) -> Option<&'static str> {
-    if key.ends_with(".glb") || key.ends_with(".gltf") {
+    let file = split_spec(key).0;
+    if file.ends_with(".glb") || file.ends_with(".gltf") {
         return Some(Box::leak(key.to_string().into_boxed_str()));
     }
     SCENES.iter().find(|s| s.0 == key).map(|s| s.2)

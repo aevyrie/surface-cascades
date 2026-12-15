@@ -52,7 +52,8 @@ VIEWS = {
     # cornell's orbiting sphere (a mover) next to the green wall, filling the view
     "sphere": ["--scene", "cornell", "--freeze-time", "0", "--target", "0.6,1.45,0", "--dist", "0.55", "--pitch", "-0.3"],
 }
-# glTF scenes (tools/scenes/<scene>.py -> assets/scenes/<scene>.glb) against Cycles: view -> (scene, camera).
+# glTF scenes (tools/scenes/<scene>.py -> assets/scenes/<scene>.glb) against Cycles: view -> (scene, camera); a scene
+# "<file>#<name>" is the glTF scene of that name in assets/scenes/<file>.glb (src/scenes/mod.rs split_spec).
 # Their reference is the Cycles render of the glb (tools/cycles_ref.py), cached by the hash of the glb, the render
 # script and its settings, and loaded with REF_FILE. Movers stay at their rest pose in surface-rc for now: time 0.
 GLB = {"cornell-glb": ("cornell", "front"), "test-room-glb": ("test-room", "main"),
@@ -69,11 +70,17 @@ GLB = {"cornell-glb": ("cornell", "front"), "test-room-glb": ("test-room", "main
 ZOO = ["1.1-corners", "1.2-contact", "1.3-convex", "1.4-leaks", "1.5-detail", "2.1-bleed", "2.2-penumbra", "2.3-sun",
        "2.4-glossy", "2.5-emissive", "2.6-cove", "3.1-movers", "3.2-character"]
 GLB.update({f"zoo-{c.split('-', 1)[1]}": ("zoo", c) for c in ZOO})
+# the Sketchfab dioramas (tools/scenes/street.py, inn.py), by day and by their own lights at night (the glb's "night"
+# scene): <scene>[-night]-<camera>, outside the default gate
+DIORAMAS = {f"{s}{n}-{c}": (s + ("#night" if n else ""), c) for s, cams in (("street", ("lane", "bridge", "overview")),
+            ("inn", ("hall", "stove", "overview"))) for n in ("", "-night") for c in cams}
+GLB.update(DIORAMAS)
 # animation time of a glb view: its third entry, else the gate's frozen time
 GLB_TIME_MS = 1000
 glb_time = lambda v: GLB[v][2] if len(GLB[v]) > 2 else GLB_TIME_MS
 for _v, (_s, _c, *_) in GLB.items():
-    VIEWS[_v] = ["--scene", f"assets/scenes/{_s}.glb", "--room", _c, "--freeze-time", str(glb_time(_v))]
+    _f, _, _n = _s.partition("#")
+    VIEWS[_v] = ["--scene", f"assets/scenes/{_f}.glb" + (f"#{_n}" if _n else ""), "--room", _c, "--freeze-time", str(glb_time(_v))]
 BLENDER = os.environ.get("BLENDER", "blender")
 CYCLES_CACHE = os.path.expanduser("~/.cache/surface-rc/cycles")
 # --direct: the direct term alone (RC --vskip indirect: emission + direct light, no probes, near field or reflection
@@ -177,13 +184,16 @@ def cycles_ref(v):
     direct = v.endswith("-direct")
     scene, cam = GLB[v.removesuffix("-direct")][:2]
     t_ms = glb_time(v.removesuffix("-direct"))
-    glb = os.path.join(ROOT, "assets", "scenes", scene + ".glb")
+    file, _, name = scene.partition("#")
+    glb = os.path.join(ROOT, "assets", "scenes", file + ".glb")
     os.makedirs(os.path.dirname(glb), exist_ok=True)
-    blender([scene_script(scene), "--", glb])
+    blender([scene_script(file), "--", glb])
+    spec = glb + (f"#{name}" if name else "")
+    scene = scene.replace("#", "-")
     h = hashlib.sha256()
-    for f in [glb, os.path.join(ROOT, "tools", "cycles_ref.py")]:
+    for f in [glb, os.path.join(ROOT, "tools", "cycles_ref.py"), os.path.join(ROOT, "tools", "glb_import.py")]:
         h.update(open(f, "rb").read())
-    h.update(f"{CYCLES_PILOT} {CYCLES_NOISE} {CYCLES_MAX_SPP} 640x400 {t_ms} {cam} {direct}".encode())
+    h.update(f"{CYCLES_PILOT} {CYCLES_NOISE} {CYCLES_MAX_SPP} 640x400 {t_ms} {cam} {direct} {name}".encode())
     out = os.path.join(CYCLES_CACHE, f"{scene}{'-direct' if direct else ''}-{h.hexdigest()[:16]}")
     ref = os.path.join(out, cam + ".f32")
     if not os.path.exists(ref):
@@ -192,7 +202,7 @@ def cycles_ref(v):
         parts, spp, seed = [], CYCLES_PILOT, 0  # parts: (samples, image), two halves of equal samples
         while True:
             with gpulock.gpu():
-                blender([os.path.join(ROOT, "tools", "cycles_ref.py"), "--", glb, out + ".tmp", "--spp", str(spp), "--seeds",
+                blender([os.path.join(ROOT, "tools", "cycles_ref.py"), "--", spec, out + ".tmp", "--spp", str(spp), "--seeds",
                          f"{seed},{seed + 1}", "--res", "640x400", "--time-ms", str(t_ms), "--cameras", cam] + (["--direct"] if direct else []))
             for i in (seed, seed + 1):
                 parts.append((spp, array.array("f", open(os.path.join(out + ".tmp", str(i), cam + ".f32"), "rb").read())))
@@ -220,8 +230,9 @@ def cycles_ref_denoised(v):
     out = ref.removesuffix(".f32") + ".denoised.f32"
     if not os.path.exists(out):
         scene, cam = GLB[v.removesuffix("-direct")][:2]
+        file, _, name = scene.partition("#")
         with gpulock.gpu():
-            blender([os.path.join(ROOT, "tools", "cycles_denoise.py"), "--", os.path.join(ROOT, "assets", "scenes", scene + ".glb"),
+            blender([os.path.join(ROOT, "tools", "cycles_denoise.py"), "--", os.path.join(ROOT, "assets", "scenes", file + ".glb") + (f"#{name}" if name else ""),
                      ref, out, "--camera", cam, "--res", "640x400", "--time-ms", str(glb_time(v.removesuffix("-direct")))])
     return out
 
@@ -268,9 +279,9 @@ def main():
     opt = lambda k, d: argv[argv.index(k) + 1] if k in argv else d
     spp = int(opt("--spp", "1024"))
     ref_args = ["--ref-depth", opt("--ref-depth", "")] if "--ref-depth" in argv else []
-    # the plane sizes are the scaling benchmark (tools/scaling.py) and the zoo's stations are run by name (--scenes
-    # zoo-cove,...): neither is in the gate
-    gate = [v for v in VIEWS if not v.startswith(("plane-", "zoo-"))]
+    # the plane sizes are the scaling benchmark (tools/scaling.py), and the zoo's stations and the dioramas' views are
+    # run by name (--scenes zoo-cove,inn-hall,...): none is in the gate
+    gate = [v for v in VIEWS if not v.startswith(("plane-", "zoo-")) and v not in DIORAMAS]
     views = opt("--scenes", ",".join(DIRECT if "--direct" in argv else QUICK if "--quick" in argv else gate)).split(",")
     # browsers' WGSL compiler is stricter than naga about operator precedence (src/shaders.rs precedence_lint)
     r = subprocess.run(["cargo", "test", "--release", "--quiet", "--bin", "surface-rc", "--", "shaders::tests"], cwd=ROOT, capture_output=True, text=True)

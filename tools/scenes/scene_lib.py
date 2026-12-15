@@ -38,6 +38,10 @@ Conventions:
   textures are box-projected in world metres (wall patterns line up with the floor at y = 0); fitted ones (Tex(...,
   fit=True): pictures, rugs) span each face of their object. surface-rc's GI uses each texture's mean colour, as do
   its primary pixels with textures off. The images ship inside the glb as JPEG.
+- Variants: a script may add Blender scenes (variant_scene) beside its first one, such as a scene by night. Each is a
+  glTF scene of the same glb with its own nodes and extras, sharing the meshes, materials and images they have in
+  common; surface-rc and tools/cycles_ref.py load the glTF scene <name> as `<file>.glb#<name>`, and the active scene
+  is the glb's default.
 """
 import math
 import numpy as np
@@ -639,10 +643,217 @@ def box_uvs():
                     uv.data[li].uv = (p[a] / su, p[b] / sv)
 
 
+def plain_materials(gltf_path, rough_metal=None):
+    """The materials of a .gltf file, by name, as plain Principled materials that Cycles and surface-rc read alike:
+    base colour = baseColorFactor, or the baseColorTexture image as it is; roughness and metallic = their factors x
+    the mean of the metallicRoughness texture's G and B (surface-rc uses a material's mean, mesh.rs), or rough_metal
+    = (roughness, metallic) for every material (when the metallicRoughness images aren't kept); no normal, occlusion
+    or emissive maps (surface-rc reads none; emission is added by the scene script); opaque. KHR_materials_unlit
+    materials (baked lighting) become lit surfaces of their base colour."""
+    import json, os
+    import numpy as np
+    g = json.load(open(gltf_path))
+    base = os.path.dirname(gltf_path)
+    image = lambda t: bpy.data.images.load(os.path.join(base, g["images"][g["textures"][t["index"]]["source"]]["uri"]), check_existing=True)
+    out = {}
+    for gm in g["materials"]:
+        assert gm.get("alphaMode", "OPAQUE") == "OPAQUE", gm["name"]
+        pbr = gm.get("pbrMetallicRoughness", {})
+        f = pbr.get("baseColorFactor", [1, 1, 1, 1])
+        rough, metal = pbr.get("roughnessFactor", 1.0), pbr.get("metallicFactor", 1.0)
+        if rough_metal is not None:
+            rough, metal = rough_metal
+        elif "metallicRoughnessTexture" in pbr:
+            im = image(pbr["metallicRoughnessTexture"])
+            px = np.empty(im.size[0] * im.size[1] * im.channels, np.float32)
+            im.pixels.foreach_get(px)
+            mean = px.reshape(-1, im.channels).mean(0)
+            rough, metal = rough * float(mean[1]), metal * float(mean[2])
+            bpy.data.images.remove(im)
+        if gm["name"] in bpy.data.materials:
+            bpy.data.materials[gm["name"]].name = gm["name"] + " (imported)"
+        m = material(gm["name"], tuple(f[:3]), rough=rough, metal=metal)
+        if "baseColorTexture" in pbr:
+            t = pbr["baseColorTexture"]
+            assert t.get("texCoord", 0) == 0 and f == [1, 1, 1, 1], gm["name"]
+            nodes = m.node_tree.nodes
+            tex = nodes.new("ShaderNodeTexImage")
+            tex.image = image(t)
+            m.node_tree.links.new(tex.outputs["Color"], nodes["Principled BSDF"].inputs["Base Color"])
+        out[gm["name"]] = m
+    return out
+
+
+def mesh_parts(me, weld):
+    """Connected parts of a mesh, vertices within weld (m) of each other joined (imports split vertices at UV seams):
+    a part index per face"""
+    import numpy as np
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    _, vid = np.unique(np.round(co.reshape(-1, 3) / weld).astype(np.int64), axis=0, return_inverse=True)
+    vid = vid.ravel()
+    parent = np.arange(vid.max() + 1)
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for e in me.edges:
+        a, b = find(vid[e.vertices[0]]), find(vid[e.vertices[1]])
+        if a != b:
+            parent[a] = b
+    roots = np.array([find(vid[f.vertices[0]]) for f in me.polygons])
+    return np.unique(roots, return_inverse=True)[1].ravel()
+
+
+def face_texels(me, image):
+    """The texel of image (a Blender image) at each face's UV centroid (first UV map): rgb per face"""
+    import numpy as np
+    w, h = image.size
+    px = np.empty(w * h * image.channels, np.float32)
+    image.pixels.foreach_get(px)
+    px = px.reshape(h, w, image.channels)[..., :3]
+    uv = np.empty(len(me.loops) * 2, np.float32)
+    me.uv_layers[0].data.foreach_get("uv", uv)
+    uv = uv.reshape(-1, 2)
+    start = np.empty(len(me.polygons), np.int64)
+    me.polygons.foreach_get("loop_start", start)
+    total = np.empty(len(me.polygons), np.int64)
+    me.polygons.foreach_get("loop_total", total)
+    c = np.add.reduceat(uv, start) / total[:, None]
+    return px[np.clip((c[:, 1] % 1) * h, 0, h - 1).astype(int), np.clip((c[:, 0] % 1) * w, 0, w - 1).astype(int)]
+
+
+def thicken_sheets(ob, thickness, min_area, weld=1e-4):
+    """Gives every open sheet of ob that much thickness, extruded behind its faces (Solidify, offset -1): a connected
+    part whose faces mostly face one way (|sum of area x normal| > half its area) and whose extent along that mean
+    normal is under thickness, with at least min_area (m^2) of surface. Single-surface walls, awnings and signs of
+    imported models then meet the thickness rule (module docs); smaller cards (leaves, flames, panes) stay as they are.
+    ob's transform must be the identity. Returns the number of sheets."""
+    import numpy as np
+    me = ob.data
+    part = mesh_parts(me, weld)
+    nf = len(me.polygons)
+    area = np.empty(nf, np.float32)
+    me.polygons.foreach_get("area", area)
+    nrm = np.empty(nf * 3, np.float32)
+    me.polygons.foreach_get("normal", nrm)
+    nrm = nrm.reshape(-1, 3)
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    fv = [f.vertices[:] for f in me.polygons]
+    sel = np.zeros(nf, bool)
+    n_sheets = 0
+    for p in range(part.max() + 1):
+        fs = np.nonzero(part == p)[0]
+        a = area[fs].sum()
+        s = (nrm[fs] * area[fs, None]).sum(0)
+        if a < min_area or np.linalg.norm(s) < .5 * a:
+            continue
+        d = co[sorted({v for f in fs for v in fv[f]})] @ (s / np.linalg.norm(s))
+        if d.max() - d.min() < thickness:
+            sel[fs] = True
+            n_sheets += 1
+    if not n_sheets:
+        return 0
+    bpy.ops.object.select_all(action="DESELECT")
+    bpy.context.view_layer.objects.active = ob
+    ob.select_set(True)
+    me.vertices.foreach_set("select", np.zeros(len(me.vertices), bool))
+    me.edges.foreach_set("select", np.zeros(len(me.edges), bool))
+    me.polygons.foreach_set("select", sel)
+    for f in me.polygons:
+        if f.select:
+            for v in f.vertices:
+                me.vertices[v].select = True
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_mode(type="FACE")
+    bpy.ops.mesh.separate(type="SELECTED")
+    bpy.ops.object.mode_set(mode="OBJECT")
+    sheet = next(o for o in bpy.context.selected_objects if o is not ob)
+    m = sheet.modifiers.new("thicken", "SOLIDIFY")
+    m.thickness, m.offset, m.use_even_offset = thickness, -1.0, True
+    bpy.ops.object.select_all(action="DESELECT")
+    bpy.context.view_layer.objects.active = sheet
+    sheet.select_set(True)
+    bpy.ops.object.modifier_apply(modifier=m.name)
+    ob.select_set(True)
+    bpy.context.view_layer.objects.active = ob
+    bpy.ops.object.join()
+    return n_sheets
+
+
+def split_faces(ob, face_sets, name):
+    """Moves each set of ob's faces (indices) into an object of its own, named <name><k>, in ob's collections, with
+    their materials, UVs and shading normals. Returns the objects. ob's transform must be the identity."""
+    import numpy as np
+    me = ob.data
+    nrm = np.empty(len(me.loops) * 3, np.float32)
+    me.corner_normals.foreach_get("vector", nrm)
+    nrm = nrm.reshape(-1, 3)
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bm.faces.ensure_lookup_table()
+    uv0 = bm.loops.layers.uv.active
+    out = []
+    for k, fs in enumerate(face_sets):
+        piece = bmesh.new()
+        uv1 = piece.loops.layers.uv.new()
+        vmap, normals = {}, []
+        for f in (bm.faces[int(i)] for i in fs):
+            nf = piece.faces.new([vmap.setdefault(v.index, piece.verts.new(v.co)) for v in f.verts])
+            nf.smooth, nf.material_index = f.smooth, f.material_index
+            for l, nl in zip(f.loops, nf.loops):
+                nl[uv1].uv = l[uv0].uv
+                normals.append(nrm[l.index])
+        new = bpy.data.meshes.new(f"{name}{k}")
+        piece.to_mesh(new)
+        piece.free()
+        for m in me.materials:
+            new.materials.append(m)
+        new.normals_split_custom_set(normals)
+        o = bpy.data.objects.new(f"{name}{k}", new)
+        for c in ob.users_collection:
+            c.objects.link(o)
+        out.append(o)
+    bmesh.ops.delete(bm, geom=[bm.faces[int(i)] for fs in face_sets for i in fs], context="FACES")
+    bm.to_mesh(me)
+    bm.free()
+    return out
+
+
+def with_material(ob, name, m):
+    """a copy of ob (its own mesh) named name, every face of material m, in no collection"""
+    o = ob.copy()
+    o.name = name
+    o.data = ob.data.copy()
+    o.data.name = name
+    o.data.materials.clear()
+    o.data.materials.append(m)
+    for f in o.data.polygons:
+        f.material_index = 0
+    return o
+
+
+def variant_scene(name):
+    """A Blender scene beside the active one (the glb's default scene), with its frame rate, frame range, resolution
+    and world: a variant of the scene, exported as the glTF scene <name> of the same glb (module docs). Objects go in
+    with <scene>.collection.objects.link; one object may be in several scenes. The active scene stays active."""
+    first = bpy.context.scene
+    sc = bpy.data.scenes.new(name)
+    sc.render.fps = first.render.fps
+    sc.frame_start, sc.frame_end = first.frame_start, first.frame_end
+    sc.render.resolution_x, sc.render.resolution_y = first.render.resolution_x, first.render.resolution_y
+    sc.world = first.world
+    return sc
+
+
 def export(path):
     box_uvs()
     bpy.ops.export_scene.gltf(
         filepath=path, export_format="GLB", export_cameras=True, export_lights=True, export_extras=True,
         export_animations=True, export_force_sampling=True, export_import_convert_lighting_mode="RAW",
         export_apply=True, export_yup=True, export_image_format="JPEG", export_jpeg_quality=90)
-    print("EXPORTED", path)
+    print("EXPORTED", path, "scenes", [s.name for s in bpy.data.scenes])

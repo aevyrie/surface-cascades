@@ -17,6 +17,8 @@ use bevy::world_serialization::WorldAssetRoot;
 pub struct GltfAnimPlugin {
     /// the .glb, relative to the repository root (assets/scenes/<x>.glb)
     pub path: String,
+    /// the glTF scene of it that is spawned, by name (None: its default scene)
+    pub scene: Option<String>,
     pub frame: SharedFrame,
 }
 
@@ -27,6 +29,7 @@ pub struct AnimPoses;
 #[derive(Resource)]
 struct Anim {
     path: String,
+    scene: Option<String>,
     frame: SharedFrame,
     gltf: Option<Handle<Gltf>>,
     graph: Option<(Handle<AnimationGraph>, Vec<(AnimationNodeIndex, Handle<AnimationClip>)>)>,
@@ -39,6 +42,7 @@ impl Plugin for GltfAnimPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(Anim {
             path: self.path.clone(),
+            scene: self.scene.clone(),
             frame: self.frame.clone(),
             gltf: None,
             graph: None,
@@ -66,7 +70,12 @@ fn load(mut a: ResMut<Anim>, server: Res<AssetServer>, gltfs: Res<Assets<Gltf>>,
     let Some(g) = gltfs.get(&h) else { return };
     let (graph, nodes) = AnimationGraph::from_clips(g.animations.iter().cloned());
     a.graph = Some((graphs.add(graph), nodes.into_iter().zip(g.animations.iter().cloned()).collect()));
-    commands.spawn(WorldAssetRoot(g.default_scene.clone().unwrap_or_else(|| g.scenes[0].clone())));
+    // the same glTF scene as gltf_scene::scene and mesh::load_gltf read (mesh::pick_scene)
+    let root = match &a.scene {
+        Some(n) => g.named_scenes.get(n.as_str()).unwrap_or_else(|| panic!("{}: no glTF scene named {n:?}", a.path)).clone(),
+        None => g.default_scene.clone().unwrap_or_else(|| g.scenes[0].clone()),
+    };
+    commands.spawn(WorldAssetRoot(root));
 }
 
 /// every clip playing, paused at the frame time (wrapped into each clip's duration)

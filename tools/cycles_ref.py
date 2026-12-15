@@ -1,6 +1,6 @@
 """Cycles reference of a scene .glb: one linear EXR per camera.
 
-  blender -b --factory-startup --python tools/cycles_ref.py -- <scene.glb> <out_dir> [--time-ms T] [--spp N]
+  blender -b --factory-startup --python tools/cycles_ref.py -- <scene.glb[#name]> <out_dir> [--time-ms T] [--spp N]
       [--res WxH] [--cameras a,b] [--seeds S,T,...] [--cpu]
 
 Writes <out_dir>/<camera>.exr and <camera>.f32 (the same pixels as rgba f32, rows top-first, a = spp: the layout
@@ -8,7 +8,7 @@ surface-rc's REF_FILE / REF_CACHE read): scene-linear radiance (Rec.709 primarie
 exposure), box-filtered pixels (sample positions uniform over each pixel, like surface-rc's reference: a box pixel filter of
 width 1, the image TAA converges to), no denoising, no clamping, no adaptive sampling, bounce limits far above where paths end (Cycles ends them by
 Russian roulette). The scene is imported from the .glb only, so what Cycles renders is exactly the file surface-rc
-loads. Animation is evaluated at --time-ms (default 1000, the gate's frozen time).
+loads; `#name` picks a glTF scene of the file other than its default (tools/glb_import.py). Animation is evaluated at --time-ms (default 1000, the gate's frozen time).
 --seeds: one render of --spp samples per seed, in this one session (the scene is loaded and its BVH built once), each
 written to <out_dir>/<seed>/; independent images, so the caller can average them and estimate their noise.
 --direct: direct light only, the counterpart of surface-rc's --vskip indirect: no bounce after the first vertex
@@ -18,6 +18,8 @@ lights ({"light": ...} in the node's extras) light anything; other emitters are 
 import os, sys, time
 import bpy
 import numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import glb_import
 
 a = sys.argv[sys.argv.index("--") + 1:]
 GLB, OUT = os.path.abspath(a[0]), os.path.abspath(a[1])
@@ -29,29 +31,14 @@ CAMS = opt("--cameras", "")
 SEEDS = [int(x) for x in opt("--seeds", "").split(",") if x]
 DIRECT = "--direct" in a
 
-bpy.ops.wm.read_factory_settings(use_empty=True)
-sc = bpy.context.scene
-sc.render.fps = 100
-bpy.ops.import_scene.gltf(filepath=GLB, import_shading="NORMALS", export_import_convert_lighting_mode="RAW")
-# every glTF animation plays at once (as surface-rc / Bevy play them); the importer makes one action per animation but
-# assigns only the first, so each action goes to the objects its slots name
-for act in bpy.data.actions:
-    for slot in act.slots:
-        ob = bpy.data.objects.get(slot.identifier[2:]) if slot.identifier.startswith("OB") else None
-        if ob is not None and (ob.animation_data is None or ob.animation_data.action is None):
-            ad = ob.animation_data_create()
-            ad.action = act
-            ad.action_slot = slot
+sc, extras = glb_import.load(GLB, TIME_MS)
 # sun size: glTF has none; the light node's extras {"sun_angle": radians} (tools/scenes/scene_lib.py sun)
 for o in sc.objects:
     if o.type == "LIGHT" and o.data.type == "SUN":
         o.data.angle = float(o.get("sun_angle", 0.00925))
-f = TIME_MS / 1000.0 * sc.render.fps / sc.render.fps_base
-sc.frame_set(int(f), subframe=f - int(f))
 
-# environment: the glTF scene's extras {"sky": [r, g, b]} (uniform radiance; the importer keeps them as the Blender
-# scene's custom properties), black without it
-sky = [float(x) for x in sc.get("sky", (0, 0, 0))]
+# environment: the glTF scene's extras {"sky": [r, g, b]} (uniform radiance), black without it
+sky = [float(x) for x in extras.get("sky", (0, 0, 0))]
 world = bpy.data.worlds.new("sky")
 world.use_nodes = True
 bg = world.node_tree.nodes["Background"]
