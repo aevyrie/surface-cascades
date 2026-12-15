@@ -83,34 +83,40 @@ fn irr_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
   return select(vec3f(0.), E / (1. - rest), rest < 1.);
 }
 // Weight of corner j of p's cell at level lv for a surface with normal n: trilinear × normal-similarity², minus
-// probes well behind the surface plane. k < 0: no probe there. Irradiance and hits' shadow factors both read through
-// it; `rad`: the caller reads the probe's radiance (cell_probe marks it for the LOD).
-struct ProbeW { k: i32, w: f32, tri: f32 }
+// probes well behind the surface plane (w); f, the same without the normal factor. k < 0: no probe there. Irradiance
+// and hits' shadow factors both read through it; `rad`: the caller reads the probe's radiance (cell_probe marks it for
+// the LOD).
+struct ProbeW { k: i32, w: f32, tri: f32, f: f32 }
 fn probe_w(lv: i32, p: vec3f, n: vec3f, j: i32, rad: bool) -> ProbeW {
   let s0 = lvx.c[lv].x;
   let g = (p - lvx.d[lv].xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);
   let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
   var k = -1; if (rad) { k = cell_probe(lv, b + o); } else { k = cell_k(lv, b + o); }
-  if (k < 0) { return ProbeW(-1, 0., 0.); }
+  if (k < 0) { return ProbeW(-1, 0., 0., 0.); }
   let pp = g_pn[k].xyz; let pn = g_pn[lvl.num.y + k].xyz;
   let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
   let nd = max(dot(n, pn), 0.);
-  return ProbeW(k, tri * nd * nd * smoothstep(-.75 * s0, -.25 * s0, dot(pp - p, n)), tri);
+  let fr = tri * smoothstep(-.75 * s0, -.25 * s0, dot(pp - p, n));
+  return ProbeW(k, fr * nd * nd, tri, fr);
 }
 // Diffuse irradiance at p (normal n) from nearby probes of level lv (probe_w); optional visibility test; SH fallback
-// where the weights vanish.
+// where the weights vanish. Every probe in front of the surface keeps its trilinear weight: the share its normal
+// agrees with n (nd²) reads its cosine irradiance, the rest its L1-SH irradiance at n. So the estimate stays a full
+// trilinear interpolation where few probes face the surface (the underside of an object resting on another, whose
+// cells' probes face the floor or the room), instead of the facing few, renormalised, each taking over a cell.
 fn irr_lv(lv: i32, p: vec3f, n: vec3f, vis: bool) -> vec3f {
   var acc = vec3f(0.); var ws = 0.; var wr = 0.;
   for (var j = 0; j < 8; j++) {
     let q = probe_w(lv, p, n, j, true); let k = q.k; if (k < 0) { continue; }
     let pp = g_pn[k].xyz; let tri = q.tri;
-    var w = q.w;
-    if (vis && w > 0.) {
+    var w = q.w; var u = q.f - q.w;
+    if (vis && q.f > 0.) {
       let a = p + n * .02; let dv = pp - a; let L = length(dv);
-      if (L > .02 && trace(a, dv / L, 0., L - .01) >= 0.) { w = 0.; }
+      if (L > .02 && trace(a, dv / L, 0., L - .01) >= 0.) { w = 0.; u = 0.; }
     }
-    wr += w; w += 1e-4 * tri;
-    acc += w * probe_data(k, 0).rgb; ws += w;
+    wr += w + u; w += 1e-4 * tri;
+    acc += w * probe_data(k, 0).rgb; ws += w + u;
+    if (u > 0.) { acc += u * sh_irr(k, n); }
   }
   var E = select(vec3f(0.), acc / ws, ws > 0.);
   if (wr < .1) { E = mix(irr_fallback(p, n, lv), E, wr / .1); }

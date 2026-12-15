@@ -250,9 +250,11 @@ fn hl_irr_lv(lv: i32, p: vec3f, n: vec3f) -> vec3f {
     let pp = g_pn[k].xyz; let pn = g_pn[lvl.num.y + k].xyz;
     let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
     let nd = max(dot(n, pn), 0.);
-    var w = tri * nd * nd * smoothstep(-.75 * s0, -.25 * s0, dot(pp - p, n));
-    wr += w; w += 1e-4 * tri;
-    acc += w * hl_pd(k, 0).rgb; ws += w;
+    let fr = tri * smoothstep(-.75 * s0, -.25 * s0, dot(pp - p, n));
+    var w = fr * nd * nd; let u = fr - w;
+    wr += w + u; w += 1e-4 * tri;
+    acc += w * hl_pd(k, 0).rgb; ws += w + u;
+    if (u > 0.) { acc += u * hl_sh(k, n); }
   }
   var E = select(vec3f(0.), acc / ws, ws > 0.);
   if (wr < .1) { E = mix(hl_fallback(p, n, lv), E, wr / .1); }

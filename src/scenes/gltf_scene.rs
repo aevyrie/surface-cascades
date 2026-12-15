@@ -67,6 +67,13 @@ pub fn animated_camera() -> Option<String> {
     CAMERA_NODE.get().cloned().flatten()
 }
 
+/// Keep the camera where the command line puts it (`--target`): called before the scene loads, the glTF's cameras
+/// (its animation and its presets) then don't move it.
+pub fn still_camera() {
+    let _ = CAMERA_NODE.set(None);
+    let _ = PRESETS.set(&[]);
+}
+
 static PRESETS: OnceLock<&'static [(&'static str, CameraConfig)]> = OnceLock::new();
 
 /// The glb's cameras by node name, in node order (scenes::camera_presets: `--room <name>`, I key).

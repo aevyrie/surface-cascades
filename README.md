@@ -126,7 +126,7 @@ Overrides: `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 
 `--sdf baked|analytic|hybrid|clipmap` (`--clip-voxel m`, `--clip-levels n`, `--mesh-voxel m`,
 `--sdf-movers clip|direct`), `--sdf-voxel m` (baked voxel), `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
 `--lod-px px` (6: level i is active out to where its spacing projects to px pixels), `--lod-vis v` (contribution scheduling, 4; 0 = off), `--bloom 0|1` (on), `--bloom-k k` (0.1), `--taa 0|1` (on),
-`--movers 0|1`, `--mover-contact x`, `--target x,y,z`, `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
+`--movers 0|1`, `--mover-contact x`, `--target x,y,z` (holds the camera there: a glTF scene's animated camera and presets don't move it), `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
 `--view rc|reference|split|diff`, `--diff rel|abs`, `--diff-scale f`, `--split 0..1`, `--freeze-time ms`,
 `--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-jitter 0|1` (1: sample positions uniform over each pixel, a box
 pixel filter like TAA's converged image; 0: pixel centres), `--ref-samples n` (256), `--ref-depth n` (1024: paths end by Russian

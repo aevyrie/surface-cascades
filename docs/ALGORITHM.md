@@ -46,9 +46,13 @@ Each probe stores rᵢ² = (4·2ⁱ)² octahedral directions. For each direction
 The merge combines a probe's own interval with radiance from the 8 trilinear parent probes of level i+1
 (`linker.rs`) wherever its ray escapes. Irradiance (cosine-weighted about the probe normal, plus L1 SH) is
 integrated per probe, each octahedral texel weighted by its solid angle. Lookups at a point weight nearby probes by
-trilinear weight × normal agreement, minus probes behind the surface; where those weights sum below 0.1, the
-result fades to the L1 SH evaluated with the kernel (1 + n·d)/4, from the finest levels whose probes cover the
-point, each level taking the share its trilinear weight covers. Grid cells past the scene bounds clamp to the grid's
+trilinear weight, minus probes behind the surface. Of each probe's weight, the share its normal agrees with the
+surface's (n·nₚ, squared) takes its cosine irradiance, the rest its L1 SH evaluated at the surface normal with the
+kernel (1 + n·d)/4. So the lookup stays a full trilinear interpolation where few probes face the surface, as under
+an object resting on another, whose cells' probes face the floor or the room: normalising over the few facing
+probes would let whichever has the most weight take over a cell-sized patch. Where the weights sum below 0.1, the
+result fades to that L1 SH from the finest levels whose probes cover the point, each level taking the share its
+trilinear weight covers. Grid cells past the scene bounds clamp to the grid's
 edge, so surfaces just outside the bounds use the outermost probes.
 
 - **E2, angular discretisation.** Each texel averages a solid angle of about 4π/rᵢ². Small, bright sources
@@ -61,7 +65,9 @@ edge, so surfaces just outside the bounds use the outermost probes.
   brought the cove's energy ratio from 1.14 to 1.07 (relL1 0.179 to 0.138). The texels' own hits keep the 4 × 4
   weighting.
 - **E3, spatial interpolation.** Lookups between probes mix probes that see different things. Parallax errors
-  and leaks occur across walls, and the probe grid can show.
+  and leaks occur across walls, and the probe grid can show. Under a resting object few of a cell's probes face
+  the surface below it (or the object's underside); the SH share (above) keeps the lookup a continuous
+  interpolation there, smooth but biased toward what probes facing elsewhere see.
 - **E4, merge.** Beyond tᵢ₊₁ a probe uses its parents' radiance, measured from positions up to sᵢ₊₁ away. That
   gives parallax (wrong direction or occluder) and visibility error (a parent behind a wall). The merge closes
   the gap between the child's interval end e and each parent's interval start with a seam ray (`cascade.wgsl`);
@@ -170,7 +176,10 @@ without noise; only the contact term is stochastic and reprojected. Where the le
 under a tenth of the trilinear weight of the cell's probes (an outward face whose cell's probes all face elsewhere,
 a contact cell whose probes sit under an object), U and the hits' merged radiance fade to the probes in front of
 the surface, by trilinear weight; with none
-there (a face over open space) the radiance beyond t_k is 0. Rays start where the distance field is at least twice
+there (a face over open space) the radiance beyond t_k is 0. A hit is shaded with the material of the surface the ray
+meets, as a specular hit is (`hit_id`, below): in the gap under a resting object, narrower than a voxel, the field's
+nearest-voxel material switches between the object's and the floor's in voxel-sized blocks, which the hits would
+carry into the contact shadow as tinted patches. Rays start where the distance field is at least twice
 the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. The same trace runs on the solver side for coarse probes (`near_field.wgsl`). By default the rays run
 at quarter rate.
 

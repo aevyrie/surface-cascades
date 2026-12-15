@@ -301,8 +301,8 @@ fn ign(px: vec2f) -> f32 { return fract(52.9829189 * fract(dot(px, vec2f(.067110
 // A near-trace hit's radiance: emission, or its albedo over the light reaching it. That light only feeds the pixel's
 // indirect light, as at a probe ray's hit, so its direct part reads the probes' cached shadow factors instead of
 // marching (lookup.wgsl hit_direct).
-fn near_hit_radiance(q: vec3f) -> vec3f {
-  let ms = map_static(q); let md = scene_dynamic(q); let m = op_u(ms, md); let mat = material(q, m.y);
+fn near_hit_radiance(q: vec3f, rd: vec3f) -> vec3f {
+  let ms = map_static(q); let md = scene_dynamic(q); let m = op_u(ms, md); let mat = material(q, hit_id(q, rd));
   var L = select(mat.em, vec3f(0.), is_direct_light(m.y));
   if (dot(mat.alb, mat.alb) > 0.) {
     let nq = hit_normal(q, ms.x, md.x); var E = vec3f(0.);
@@ -377,6 +377,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<funct
   var hq: array<vec3f, 16>; var nq = 0;   // hits, shaded after the loop (see below)
   var huv: array<vec2f, 16>;   // the hits' octahedral uv in [0, 1]
   var hw: array<f32, 16>;      // compacted hits' weights (1 outside a band)
+  var hd: array<vec3f, 16>;    // compacted hits' ray directions (the hit's material: hit_id)
   // The rays start where the field clears trace()'s hit tolerance (.002) twice over. Near a concave edge the offset
   // pixel pn can lie within it of the other face (the bias exceeds its height above it, or the trilinear field reads
   // short of the true distance there), and every ray would hit at t = 0 and return the radiance of the pixel's own spot.
@@ -391,7 +392,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<funct
     let ina = h >= 0. && h < da; let inb = h >= 0. && nl.w > 0. && h < db;
     let wh = select(0., 1. - nl.w, ina) + select(0., nl.w, inb);
     if (wh > 0.) {
-      if (inloop) { Lh += wh * near_hit_radiance(ro + d * h); } else { hq[nq] = ro + d * h; hw[nq] = wh; nq++; }
+      if (inloop) { Lh += wh * near_hit_radiance(ro + d * h, d); } else { hq[nq] = ro + d * h; hd[nq] = d; hw[nq] = wh; nq++; }
       nh += wh; huv[i] = oct_enc(d) * .5 + .5;
       if (ina) { hit |= 1u << u32(i); }
       if (inb) { hitb |= 1u << u32(i); }
@@ -402,7 +403,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<funct
   if (!inloop) {
     for (var k = 0; k < 16; k++) {
       if (k >= nq || (VSKIP & 1024u) != 0u) { break; }
-      Lh += hw[k] * near_hit_radiance(hq[k]);
+      Lh += hw[k] * near_hit_radiance(hq[k], hd[k]);
     }
   }
   *occ = nh / f32(nr);
