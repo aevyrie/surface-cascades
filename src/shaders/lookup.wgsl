@@ -376,13 +376,12 @@ fn rect_illum(p: vec3f, n: vec3f, c: vec3f, e1: vec3f, e2: vec3f) -> f32 {
 }
 // Irradiance from the sun, sphere lights and rectangle lights, with SDF soft shadows (frame.direct = 0 turns it off for debugging).
 // The view pass records the pixel's own shadow factors (sphere lights 0-7, sun 8, rectangles 9-12) so direct_spec reuses them instead of
-// tracing a second, hard shadow ray per light (g_vis_rec around the pixel's call; g_vis_ok once recorded).
+// tracing a second, hard shadow ray per light (g_vis_rec around the pixel's call).
 // g_vis_all (light_vis.wgsl): record every light in the mask, below the surface's horizon and the negligible-light cut
 // too (the returned irradiance is then meaningless). g_vis_use: the lights whose shadow factor is g_vis_in's (8 bits
 // each, the slots above; hit_direct) instead of a march.
 var<private> g_vis: array<f32, 13>;
 var<private> g_vis_rec: bool = false;
-var<private> g_vis_ok: bool = false;
 var<private> g_vis_all: bool = false;
 var<private> g_vis_use: u32 = 0u;
 var<private> g_vis_in: vec4u;
@@ -430,7 +429,7 @@ fn direct_light(p: vec3f, n: vec3f, lift: f32) -> vec3f { return direct_light_m(
 fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   if (frame.direct == 0u || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * lift;
-  if (g_vis_rec) { g_vis = array<f32, 13>(); g_vis_ok = true; }
+  if (g_vis_rec) { g_vis = array<f32, 13>(); }
   var vw = vec2u(0u); if (g_vis_use != 0x1fffu) { vw = vis_word(ro); }
   let nl = min(frame.num_lights, MAX_LIGHTS);
   for (var k = 0u; k < 1u + nl + min(frame.num_rects.x, MAX_RECTS); k++) {

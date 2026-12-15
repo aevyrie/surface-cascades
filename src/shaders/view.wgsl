@@ -30,7 +30,8 @@ fn env_brdf(rough: f32, NoV: f32) -> vec2f {
   let r = rough * c0 + c1; let a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
   return vec2f(-1.04, 1.04) * a004 + r.zw;
 }
-// GGX highlight from the sun, sphere lights and rectangle lights (hard shadow rays toward the light's centre), for
+// GGX highlight from the sun, sphere lights and rectangle lights (shadowed by the pixel's own shadow factors, which
+// shade's direct_light call records in g_vis), for
 // lights beyond the specular lobe's traced interval g_lobe_t (spec_radiance's cone sees nearer ones). Sphere lights
 // widen the lobe by their size (roughness a + r / 2d; the widened GGX stays normalized, so the highlight keeps the
 // light's full energy). Rectangles integrate GGX over their polygon with linearly transformed cosines (ltc_rect, bevy_pbr's).
@@ -136,33 +137,26 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
   for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) {
     let L4 = frame.light_pos_r[i]; let dl = L4.xyz - p; let d = length(dl); let l = dl / d;
     let NoL = dot(n, l); if (NoL <= 0.) { continue; }
-    let wt = lobe_far(d); if (wt <= 0.) { continue; }
+    let wt = lobe_far(d) * g_vis[i]; if (wt <= 0.) { continue; }
     let aa = min(1., a + L4.w / (2. * d));
     let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
     let dd = NoH * NoH * (aa * aa - 1.) + 1.; let D = aa * aa / (PI * dd * dd);
     let vis = .25 / ((NoL * (1. - k) + k) * (NoV * (1. - k) + k));
     let F = F0 + (1. - F0) * pow(1. - VoH, 5.);
     let E = frame.light_col[i].xyz * PI * L4.w * L4.w / (d * d) * NoL;
-    var sh = 1.;
-    if (g_vis_ok) { sh = g_vis[i]; } else if (trace(p + n * px_lift(), l, 0., d - L4.w - .02) >= 0.) { continue; }
-    acc += D * vis * F * E * (sh * wt);
+    acc += D * vis * F * E * wt;
   }
   for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
     let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz; let ar = cross(e1, e2);
     let dl = frame.rects[4u * i].xyz + .5 * (e1 + e2) - p; let d = length(dl); let l = dl / d;
     if (dot(l, ar) >= 0.) { continue; }   // one-sided: emits toward -e1 x e2
-    let wt = lobe_far(d); if (wt <= 0.) { continue; }
-    let S = ltc_rect(p, n, V, F0, rough, frame.rects[4u * i].xyz, e1, e2);
-    if (dot(S, S) <= 0.) { continue; }
     // shadowed like its diffuse term (the pixel's soft shadow toward the centre) while the centre is above the horizon
-    var sh = 1.;
-    if (dot(n, l) > 0.) { if (g_vis_ok) { sh = g_vis[9u + i]; } else if (trace(p + n * px_lift(), l, 0., d - .02) >= 0.) { continue; } }
-    acc += frame.rects[4u * i + 3u].xyz * S * (sh * wt);
+    let w = select(1., g_vis[9u + i], dot(n, l) > 0.) * lobe_far(d); if (w <= 0.) { continue; }
+    acc += frame.rects[4u * i + 3u].xyz * ltc_rect(p, n, V, F0, rough, frame.rects[4u * i].xyz, e1, e2) * w;
   }
   if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) {
     let l = normalize(frame.sun_dir.xyz); let NoL = dot(n, l);
-    var sh = 1.;
-    if (g_vis_ok) { sh = g_vis[8]; } else if (NoL > 0. && trace(p + n * px_lift(), l, 0., frame.t_max) >= 0.) { sh = 0.; }
+    let sh = g_vis[8];
     if (NoL > 0. && sh > 0.) {
       let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
       let dd = NoH * NoH * (a * a - 1.) + 1.; let D = a * a / (PI * dd * dd);
@@ -246,11 +240,10 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
       t += max(d, .001);
       if (t >= t_end) { break; }
     }
-    if (hit) { L = lobe_hit(ro + R * t, R); }
-    else if (hmin < 1.) {
-      let q = ro + R * tq; let cov = 1. - smoothstep(0., 1., hmin); let nq = calc_n(q);
-      L = mix(Lb, lobe_hit(q - nq * dq, -nq), cov);
-    }
+    // a hit, or the closest approach's surface covering part of the lobe: one lobe_hit call site
+    var hq = ro + R * t; var hd = R; var cov = 1.;
+    if (!hit && hmin < 1.) { let q = ro + R * tq; let nq = calc_n(q); hq = q - nq * dq; hd = -nq; cov = 1. - smoothstep(0., 1., hmin); }
+    if (hit || hmin < 1.) { let Lh = lobe_hit(hq, hd); L = select(mix(Lb, Lh, cov), Lh, hit); }
   }
   if (lf < 0.) { L = mix(L, irr_at(p, n, false) / PI, -lf); }
   return L;   // analytic lights beyond t_end are not included (direct_spec adds their highlights)
