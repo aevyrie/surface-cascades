@@ -54,8 +54,12 @@ surface's (n·nₚ, squared) takes its cosine irradiance, the rest its L1 SH eva
 kernel (1 + n·d)/4. So the lookup stays a full trilinear interpolation where few probes face the surface, as under
 an object resting on another, whose cells' probes face the floor or the room: normalising over the few facing
 probes would let whichever has the most weight take over a cell-sized patch. Where the weights sum below 0.1, the
-result fades to that L1 SH from the finest levels whose probes cover the point, each level taking the share its
-trilinear weight covers. Grid cells past the scene bounds clamp to the grid's
+result fades to that L1 SH from the finest levels whose probes on the surface's side cover the point, each level
+taking the share their trilinear weight covers. Being on the surface's side here means at most a quarter of the
+stack's base spacing s_b behind the surface plane (fading out by three quarters), at every level: walls are at least
+s₀ thick (`scene_lib.min_thickness`), so in stack 0 the fallback never reads a probe on a wall's other side, however
+coarse the level, and a surface with no probe on its side (the outside of a closed shell, outside every probe volume)
+gets no probe light. The specular lobe's radiance beyond its traced interval reads probes by the same test. Grid cells past the scene bounds clamp to the grid's
 edge, so surfaces just outside the bounds use the outermost probes.
 
 - **E2, angular discretisation.** Each texel averages a solid angle of about 4π/rᵢ². Small, bright sources

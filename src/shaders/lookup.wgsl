@@ -60,20 +60,16 @@ fn probe_data(g: i32, i: i32) -> vec4f { return g_irr[g * 5 + i]; }
 fn sh_eval(b0: vec3f, bx: vec3f, by: vec3f, bz: vec3f, n: vec3f) -> vec3f { return .25 * (b0 + bx * n.x + by * n.y + bz * n.z); }
 fn sh_irr(g: i32, n: vec3f) -> vec3f { return sh_eval(probe_data(g, 1).rgb, probe_data(g, 2).rgb, probe_data(g, 3).rgb, probe_data(g, 4).rgb, n); }
 // Fallback where level lv0 has no usable probe nearby: L1-SH irradiance from the levels >= lv0 covering p, finest
-// first, each taking the share its trilinear weight (preferring probes in front of the surface) covers, up to .15.
+// first, each taking the share its trilinear weight over the probes on the surface's side (probe_side) covers, up to
+// .15. A point no probe of any level is on the same side of (the outside of a closed shell) gets none.
 fn irr_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
   var E = vec3f(0.); var rest = 1.;
   for (var lv = lv0; lv <= stack_top(lv0); lv++) {
-    let s = lvx.c[lv].x;
-    let g = (p - lvx.d[lv].xyz) / s - .5; let b = vec3i(floor(g)); let f = g - floor(g);
     var acc = vec3f(0.); var ws = 0.;
     for (var j = 0; j < 8; j++) {
-      let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
-      let k = cell_probe(lv, b + o); if (k < 0) { continue; }
-      let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
-      let fr = smoothstep(-s, 0., dot(g_pn[k].xyz - p, n));   // prefer probes in front of the surface
-      let w = tri * (.05 + fr);
-      acc += w * sh_irr(k, n); ws += w;
+      let q = probe_w(lv, p, n, j, true); if (q.k < 0) { continue; }
+      let fq = q.tri * probe_side(lv, g_pn[q.k].xyz, p, n); if (fq <= 0.) { continue; }
+      acc += fq * sh_irr(q.k, n); ws += fq;
     }
     if (ws <= 0.) { continue; }
     let a = rest * min(ws / .15, 1.);
@@ -81,6 +77,16 @@ fn irr_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
     if (rest <= 0.) { break; }
   }
   return select(vec3f(0.), E / (1. - rest), rest < 1.);
+}
+// Share of a probe at pp on the side of the surface at p (normal n), for the reads that must not cross a wall (the
+// irradiance fallback, the specular lobe's radiance): 1 up to a quarter of the stack's base spacing s_b behind the
+// surface plane, 0 from three quarters (probes sit 2 cm off their own surface, and on a curved surface or across a
+// convex edge the probes of the same free space sit a little behind the local plane). The tolerance is s_b's at every
+// level: walls are at least s0 thick (scene_lib.min_thickness), so in stack 0 no level reads a probe on a wall's
+// other side.
+fn probe_side(lv: i32, pp: vec3f, p: vec3f, n: vec3f) -> f32 {
+  let sb = lvx.c[lv - lv % nls()].x;
+  return smoothstep(-.75 * sb, -.25 * sb, dot(pp - p, n));
 }
 // Weight of corner j of p's cell at level lv for a surface with normal n: trilinear × normal-similarity², minus
 // probes well behind the surface plane (w); f, the same without the normal factor. k < 0: no probe there. Irradiance
@@ -114,7 +120,7 @@ fn irr_lv(lv: i32, p: vec3f, n: vec3f, vis: bool) -> vec3f {
       let a = p + n * .02; let dv = pp - a; let L = length(dv);
       if (L > .02 && trace(a, dv / L, 0., L - .01) >= 0.) { w = 0.; u = 0.; }
     }
-    wr += w + u; w += 1e-4 * tri;
+    wr += w + u; w += 1e-4 * q.f;
     acc += w * probe_data(k, 0).rgb; ws += w + u;
     if (u > 0.) { acc += u * sh_irr(k, n); }
   }
@@ -739,7 +745,7 @@ fn rad_texel(base: i32, r: i32, c: vec2i) -> vec4f { return rad_unpack(g_rad[bas
 // [t0, inf). In direction, the probe's r x r map is reconstructed with the quadratic B-spline over the 3 x 3 texels
 // around dir (clamped to the map): smooth (C1) in dir, where bilinear interpolation of texels as wide as the lobe
 // shows the texel grid as star-shaped isolines at every high-contrast edge. In space, trilinear over the 8 probes of
-// p's cell weighted by normal similarity (n: the surface's normal).
+// p's cell on the surface's side (probe_side) weighted by normal similarity (n: the surface's normal).
 fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec3f {
   let A = lvx.a[lv]; let r = A.x; let rf = f32(r);
   let u = (oct_enc(dir) * .5 + .5) * rf; let c = vec2i(floor(u)); let x = u - floor(u) - .5;
@@ -753,7 +759,7 @@ fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec3f {
     let base = A.y + (gk - A.z) * r * r;
     let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
     let nd = max(dot(n, g_pn[lvl.num.y + gk].xyz), 0.);
-    let w = tri * (nd * nd + 1e-4);
+    let w = tri * probe_side(lv, g_pn[gk].xyz, p, n) * (nd * nd + 1e-4);
     var s = vec3f(0.);
     for (var k = 0; k < 9; k++) {
       let e = vec2i(k % 3, k / 3);
@@ -787,13 +793,13 @@ fn rad_bilin(base: i32, r: i32, uv0: vec2f) -> vec3f {
 }
 // Probe weights of the near field's merged radiance (near_open, rad_level_sum_uv): the irradiance weights (probe_w)
 // where they reach a tenth of the trilinear weight of the cell's probes (some corners have none at the scene bounds),
-// fading below that to the trilinear weight of the probes in front of the surface (irr_fallback's preference, without
-// its floor). Those see what lies beyond the near field from p's side; where there are none (an outward face over
-// open space) the merged radiance is 0. near_mix combines the two normalised sums (wt: the trilinear sum).
+// fading below that to the trilinear weight of the probes in front of the surface (probe_w's f). Those
+// see what lies beyond the near field from p's side; where there are none (an outward face over open space, the
+// outside of a closed shell) the merged radiance is 0. near_mix combines the two normalised sums (wt: the trilinear sum).
 struct NearW { k: i32, wa: f32, wb: f32, tri: f32 }
 fn near_w(lv: i32, p: vec3f, n: vec3f, j: i32) -> NearW {
   let q = probe_w(lv, p, n, j, true); if (q.k < 0) { return NearW(-1, 0., 0., 0.); }
-  return NearW(q.k, q.w, q.tri * smoothstep(-lvx.c[lv].x, 0., dot(g_pn[q.k].xyz - p, n)), q.tri);
+  return NearW(q.k, q.w, q.f, q.tri);
 }
 // Coverage of the near field's probe terms: their weight over a tenth of the cell's trilinear weight (at most 1). Below
 // full coverage (an outward face over open space, few probes on the surface's side) the viewer blends the near

@@ -180,6 +180,8 @@ fn hl_cell(lv: i32, c: vec3i) -> i32 {
 }
 fn hl_pd(g: i32, i: i32) -> vec4f { return g_irr[g * 5 + i]; }
 fn hl_sh(g: i32, n: vec3f) -> vec3f { return .25 * (hl_pd(g, 1).rgb + hl_pd(g, 2).rgb * n.x + hl_pd(g, 3).rgb * n.y + hl_pd(g, 4).rgb * n.z); }
+// lookup.wgsl's probe_side (this pass reads stack 0, base spacing lvx.c[0].x)
+fn hl_side(pp: vec3f, p: vec3f, n: vec3f) -> f32 { let sb = lvx.c[0].x; return smoothstep(-.75 * sb, -.25 * sb, dot(pp - p, n)); }
 fn hl_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
   var E = vec3f(0.); var rest = 1.;
   for (var lv = lv0; lv < lvx.st.x; lv++) {
@@ -190,8 +192,8 @@ fn hl_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
       let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
       let k = hl_cell(lv, b + o); if (k < 0) { continue; }
       let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
-      let fr = smoothstep(-s, 0., dot(g_pn[k].xyz - p, n));
-      let w = tri * (.05 + fr);
+      let w = tri * hl_side(g_pn[k].xyz, p, n);
+      if (w <= 0.) { continue; }
       acc += w * hl_sh(k, n); ws += w;
     }
     if (ws <= 0.) { continue; }
@@ -252,7 +254,7 @@ fn hl_irr_lv(lv: i32, p: vec3f, n: vec3f) -> vec3f {
     let nd = max(dot(n, pn), 0.);
     let fr = tri * smoothstep(-.75 * s0, -.25 * s0, dot(pp - p, n));
     var w = fr * nd * nd; let u = fr - w;
-    wr += w + u; w += 1e-4 * tri;
+    wr += w + u; w += 1e-4 * fr;
     acc += w * hl_pd(k, 0).rgb; ws += w + u;
     if (u > 0.) { acc += u * hl_sh(k, n); }
   }
