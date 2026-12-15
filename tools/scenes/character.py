@@ -110,6 +110,10 @@ def add(origin, yaw):
             bm.faces.new([vmap[v] for v in f.verts])
         part_of_vert += [bones] * len(tmp.verts)
         tmp.free()
+    # bisect_plane emits faces in an order that varies from run to run: order them by their vertex indices
+    bm.verts.index_update()
+    bm.faces.sort(key=lambda f: sum(i * 65536.0 ** (2 - k) for k, i in enumerate(sorted(v.index for v in f.verts)[:3])))
+    bm.faces.index_update()
     bm.normal_update()
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     me = bpy.data.meshes.new("Character")
