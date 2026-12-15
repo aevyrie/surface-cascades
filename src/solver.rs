@@ -189,6 +189,22 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet)
     }
 }
 
+/// Bytes of the storage bindings whose size follows the probe rings' slots and windows (Solver::new): radiance (rgba16f,
+/// r² texels per slot), the near-field tiles (every slot above level 0) and the need stamps with the cell index
+/// (common.wgsl g_need). Each must fit one storage binding of the device (main.rs sizes the rings to it).
+pub fn ring_binding_bytes(rings: &crate::rings::RingSet) -> [(&'static str, u64); 3] {
+    let (mut rad, mut near, mut need) = (0u64, 0u64, 4u64);
+    for (e, en) in rings.entries.iter().enumerate() {
+        let (n, r) = (en.cap() as u64, 4u32 << (e % rings.nls));
+        rad += n * (r * r) as u64 * 8;
+        if e % rings.nls != 0 {
+            near += n * 64 * 16;
+        }
+        need += (4 + VIS_WORDS as u64) * n + 4 * n * crate::lod::units_per_probe(r) as u64 + en.slot_of.len() as u64;
+    }
+    [("probe radiance", rad), ("near field", near), ("probe need + cell index", 4 * need)]
+}
+
 /// most level entries (entries.wgsl `Entries`)
 pub const MAXLV: usize = 64;
 const MAXST: usize = crate::rings::MAX_STACKS;
@@ -478,15 +494,19 @@ impl Solver {
         let ring_box = ring_edges(&rings, bevy::math::Vec3::from_array(init.cam));
         lx.ring_lo = ring_box.0;
         lx.ring_hi = ring_box.1;
-        let max_rad = device.limits().max_storage_buffer_binding_size as i64 / 8;
+        let max_bind = device.limits().max_storage_buffer_binding_size as u64;
         let mb = |t: i64| (t as f64 * 8.0 / 1048576.0 * 10.0).round() / 10.0;
+        let ring_bytes = ring_binding_bytes(&rings);
         println!(
-            "probe memory: radiance {} MB, near field {} MB; radiance per level entry (MB): {:?}",
+            "probe memory: radiance {} MB, near field {} MB, need + cell index {} MB; radiance per level entry (MB): {:?}",
             mb(rad_base),
             mb((base - n_base) as i64 * 64 * 2),
+            mb(ring_bytes[2].1 as i64 / 8),
             init.info.iter().map(|c| mb(c.n as i64 * (c.r * c.r) as i64)).collect::<Vec<_>>()
         );
-        assert!(rad_base <= max_rad, "probe radiance {} MB over one storage binding ({} MB)", mb(rad_base), mb(max_rad));
+        for (name, b) in ring_bytes {
+            assert!(b <= max_bind, "{name} {} MB over one storage binding ({} MB)", mb(b as i64 / 8), mb(max_bind as i64 / 8));
+        }
         lu.a[0] = [init.info[0].r as i32, 0, 0, base];
         let n_total = base as u32;
         // mover cells (mover_lookup.wgsl) follow the level index in g_index, from lvl.num.z: one storage binding fewer

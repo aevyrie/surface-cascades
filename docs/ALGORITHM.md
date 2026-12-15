@@ -113,6 +113,12 @@ its centre; an axis it spans whole stays put. Each (stack, level) pair thus hold
 probes with the same texel count, so probe memory, the probe count the scheduler walks and the cascade passes grow
 with the number of stacks, log₂(scene size / K·s₀), not with the scene's area.
 
+Memory bounds the LOD range. The radiance, the near-field tiles and the need stamps with the cell index are each one
+storage binding, at most the device's `max_storage_buffer_binding_size` (WebGPU's default, 128 MB, natively too).
+Where the windows of that K would exceed it (dense geometry over a box much wider than the camera's height: the
+city), K shrinks by the square root of the excess (slots grow with the box's area) until every binding fits: each
+stack hands over to the next nearer the camera, so only those scenes read coarser probes at the far end of each box.
+
 A level whose intervals end inside the box, l₀/s₀·(2ᵏ⁺¹ − 1) ≤ K, is view-limited: its window stores only the
 cells inside the camera's frustum dilated by 3 of its cells (freed a cell beyond that): only lookups near visible
 surfaces read it, and light from beyond the box reaches it through the first level whose intervals do, which is

@@ -378,7 +378,28 @@ fn run(args: Args) {
         let res = viewer::headless_res().as_vec2();
         rings::View { eye, fw, rt, up: rt.cross(fw), tan_h: (c.yfov * 0.5).tan(), aspect: res.x / res.y }
     };
-    let rings = rings::RingSet::new(&*sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view));
+    // memory bounds the LOD range: where the rings' buffers would exceed one storage binding, the boxes shrink (each
+    // stack hands over to the next nearer the camera) until they fit
+    let max_bind = web_limits().max_storage_buffer_binding_size as f32;
+    let mut rings = rings::RingSet::new(&*sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view));
+    // the bytes grow with K to a power p: 2 at first (a level's slots grow with its box's area), then measured from
+    // the last two builds (whole-cell windows and the coarse levels' margins make it smaller)
+    let (mut last, mut p): (Option<(f32, f32)>, f32) = (None, 2.0);
+    loop {
+        let over = solver::ring_binding_bytes(&rings).iter().map(|b| b.1 as f32 / max_bind).fold(0.0, f32::max);
+        if over <= 1.0 || rings.single {
+            break;
+        }
+        if let Some((k0, over0)) = last {
+            let q = (over0 / over).ln() / (k0 / rings.k).ln();
+            p = if q.is_finite() { q.clamp(1.0, 3.0) } else { p };
+        }
+        last = Some((rings.k, over));
+        let k = rings.k * (0.97 / over).powf(1.0 / p);
+        assert!(k >= 4.0, "probe rings: no selection box fits one storage binding ({max_bind} bytes)");
+        println!("probe rings: K {:.1} needs {over:.2} storage bindings; K {k:.1}", rings.k);
+        rings = rings::RingSet::new(&*sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view));
+    }
     let build_ms = t0.elapsed().as_secs_f64() * 1e3;
     println!(
         "probe build {build_ms:.0} ms; {} ring stacks of {} levels (K {:.1} cells); probes per level: {:?}; slots {}",
