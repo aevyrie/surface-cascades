@@ -219,11 +219,13 @@ branch on pushes to main that touch `src/`, `web/`, `assets/scenes/` or the Carg
 Netlify publishes that branch as is.
 
 - **Panel and URL.** Every control is a URL parameter (`?scene=gi-showcase&room=leak&view=split&nearHist=8`);
-  changes are written back to the URL. CLI flags work as parameters with the `--` dropped. The panel starts simple
-  (scene, GI on/off, quality Low/High: presets of `lodPx` and `nearRays`, table `QUALITY` in `web/app.js`);
-  "Advanced" (`ui=advanced`) shows every control and the timing HUD. H or the corner button hides the UI
-  (`ui=hidden`; combine as `ui=advanced,hidden`). On the page, H doesn't reach the viewer: the in-canvas HUD is a
-  checkbox in the advanced panel.
+  changes are written back to the URL. CLI flags work as parameters with the `--` dropped. The panel's mode switch
+  picks one of three modes, kept in the URL as `ui`: Minimal (no `ui`: scene, room, camera, GI on/off, quality
+  Low/High: presets of `lodPx` and `nearRays`, table `QUALITY` in `web/app.js`), Full (`ui=advanced`: every control
+  in collapsible groups, and the timing HUD; click the HUD for its details) and Hidden (`ui=hidden`: canvas only, with
+  a faint button in the top-left corner to come back; `ui=advanced,hidden` comes back to Full). The panel title
+  collapses the panel to a pill, as it starts on small screens. The UI takes no keys: keys fly the camera, and the
+  in-canvas HUD is a switch in the Debug group.
 - **GI off** (`gi=0`, key V): final shading without indirect light (probes, near field, reflections), only direct
   light and emission; the probes keep updating, so turning it back on is immediate.
 - **Scripting.** `window.rc.set(key, value)`, `rc.state()` (JSON), `rc.catalog()`.

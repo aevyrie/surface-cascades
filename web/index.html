@@ -2,54 +2,156 @@
 <html>
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Surface-attached radiance cascades (Bevy, WebGPU)</title>
 <style>
-html,body{margin:0;height:100%;background:#000;overflow:hidden;font:13px system-ui,sans-serif;color:#ddd}
+:root{
+  color-scheme:dark;
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",system-ui,sans-serif;
+  --glass:rgba(17,18,22,.64); --line:rgba(255,255,255,.08); --fill:rgba(255,255,255,.07); --fill2:rgba(255,255,255,.13);
+  --fg:#ecedf0; --mut:#a3a6af; --dim:#6f727c; --acc:#78b8ff; --err:#ff8a80;
+  --gap:12px; --top:calc(var(--gap) + env(safe-area-inset-top)); --left:calc(var(--gap) + env(safe-area-inset-left));
+  --right:calc(var(--gap) + env(safe-area-inset-right)); --bottom:calc(var(--gap) + env(safe-area-inset-bottom));
+}
+html,body{margin:0;height:100%;background:#000;overflow:hidden;font:12px/1.4 var(--font);color:var(--fg);-webkit-font-smoothing:antialiased}
 #wrap{position:absolute;inset:0}
 canvas{display:block;width:100%;height:100%;cursor:grab;outline:none}
-.panel{position:absolute;top:10px;background:rgba(20,20,20,.85);padding:8px 12px;border-radius:8px}
-#ui{left:10px;line-height:1.8;max-width:340px;max-height:calc(100% - 40px);overflow:auto}
-#ui label{display:flex;gap:6px;align-items:center;white-space:nowrap}
-#ui input[type=range]{flex:1;min-width:90px}
-#hud{right:10px;font:12px ui-monospace,monospace;max-height:calc(100% - 40px);overflow:auto}
-.val{font:12px ui-monospace,monospace;min-width:2.5em;text-align:right}
-table{border-collapse:collapse;margin-top:4px;font:12px ui-monospace,monospace}
-td,th{padding:1px 6px;text-align:right}
-td:first-child,th:first-child{text-align:left}
-th{font-weight:500;color:#aaa}
-tr.tot td{border-top:1px solid #555;color:#fff}
-td.bar{text-align:left;width:64px}
-td.bar i{display:inline-block;height:8px;background:#6a9;vertical-align:middle}
-.hudtitle,.dim{color:#999;font-size:11px}
-#status,.err{color:#f88}
-#status.ok{color:#9c9}
-button{font:12px system-ui;padding:1px 8px}
-/* simple mode shows #simple only; advanced mode the full #controls and the HUD; hidden mode only the canvas
-   (and the hide button, which fades out until the pointer moves) */
-body:not(.advanced) #controls, body:not(.advanced) #hud, body:not(.advanced) .adv-only{display:none}
-body.advanced #simple{display:none}
-body.hidden .panel{display:none}
-#simple label{display:flex;gap:6px;align-items:center}
-#advbtn{margin-top:4px}
-#hidebtn{position:absolute;right:calc(10px + env(safe-area-inset-right));bottom:calc(10px + env(safe-area-inset-bottom));
-  font:13px system-ui;padding:6px 12px;border:0;border-radius:8px;background:rgba(20,20,20,.85);color:#ddd;transition:opacity .4s}
-body.hidden.idle #hidebtn{opacity:0}
+button{font:inherit;color:inherit}
+
+/* glass panels; hidden mode fades them out, leaving only the canvas and the faint #showbtn */
+.glass{position:absolute;box-sizing:border-box;background:var(--glass);border:1px solid var(--line);border-radius:14px;
+  -webkit-backdrop-filter:blur(20px) saturate(1.5);backdrop-filter:blur(20px) saturate(1.5);
+  box-shadow:0 10px 40px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.05);
+  transition:opacity .22s ease,transform .22s ease,visibility 0s}
+body.hidden .glass,body:not(.full) #hud{opacity:0;visibility:hidden;pointer-events:none;transform:translateY(-6px);
+  transition:opacity .18s ease,transform .18s ease,visibility 0s .18s}
+@keyframes enter{from{opacity:0;transform:translateY(-4px)}}
+
+/* control panel */
+#ui{left:var(--left);top:var(--top);width:292px;max-height:calc(100% - 2 * var(--gap));display:flex;flex-direction:column;overflow:hidden}
+#ui.collapsed{width:auto}
+#bar{display:flex;align-items:center;gap:8px;padding:7px 7px 7px 12px;flex:none}
+#title{all:unset;flex:1;display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600;font-size:12.5px;white-space:nowrap;min-width:0}
+#title .chev{opacity:.45;transition:transform .2s}
+#ui.collapsed #title .chev{transform:rotate(-90deg)}
+#ui.collapsed #bar{padding-right:12px}
+#ui.collapsed #modes,#ui.collapsed #body{display:none}
+.logo{width:9px;height:9px;border-radius:50%;flex:none;background:linear-gradient(135deg,#ffc27a,#78b8ff);box-shadow:0 0 10px rgba(120,184,255,.55)}
+#status{padding:0 12px 9px;color:var(--mut);display:flex;align-items:center;gap:8px;flex:none}
+#status:empty{display:none}
+#status:not(.err)::before{content:"";width:9px;height:9px;flex:none;border:1.5px solid var(--acc);border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite}
+#status.err{color:var(--err)}
+@keyframes spin{to{transform:rotate(360deg)}}
+#body{overflow-y:auto;overflow-x:hidden;min-height:0;border-top:1px solid var(--line);padding:4px 0 2px;animation:enter .2s ease;scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.15) transparent}
+body:not(.full) #controls,body.full #simple{display:none}
+#simple,#controls{animation:enter .22s ease}
+.hint{margin:6px 12px 8px;color:var(--dim);font-size:11px;line-height:1.45}
+.hint:empty{display:none}
+
+/* segmented control (mode switch and short choices) */
+.seg{display:inline-flex;gap:2px;padding:2px;border-radius:8px;background:var(--fill);flex:none}
+.seg button{all:unset;display:flex;align-items:center;gap:4px;padding:3px 8px;border-radius:6px;color:var(--mut);font-weight:500;font-size:11.5px;cursor:pointer;transition:background .15s,color .15s}
+.seg button:hover{color:var(--fg)}
+.seg button.on{background:var(--fill2);color:#fff;box-shadow:0 1px 2px rgba(0,0,0,.3)}
+.seg button.ghost{font-style:italic}
+.seg button[hidden]{display:none}
+#modes button{padding:3px 7px}
+
+/* rows */
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:30px;padding:0 12px}
+.row>.lab{color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row>.ctl{display:flex;align-items:center;gap:6px;min-width:0}
+label.row{cursor:pointer}
+label.row:hover>.lab{color:var(--fg)}
+.row.slide{display:grid;grid-template-columns:1fr auto;align-items:center;row-gap:1px;padding:4px 12px 3px}
+.row.slide input{grid-column:1/-1}
+.val{font-variant-numeric:tabular-nums;color:var(--fg);font-size:11.5px}
+select{appearance:none;-webkit-appearance:none;min-width:0;max-width:176px;padding:4px 24px 4px 9px;border:1px solid var(--line);border-radius:7px;outline:none;cursor:pointer;
+  color:var(--fg);font:500 12px var(--font);text-overflow:ellipsis;transition:background-color .15s;
+  background:var(--fill) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23a3a6af' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 9px center}
+select:hover{background-color:var(--fill2)}
+select option{background:#1c1d22;color:var(--fg)}
+input.sw{appearance:none;-webkit-appearance:none;position:relative;flex:none;width:30px;height:18px;margin:0;border-radius:9px;background:rgba(255,255,255,.16);cursor:pointer;outline:none;transition:background .2s}
+input.sw::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.4);transition:transform .2s cubic-bezier(.3,.7,.4,1)}
+input.sw:checked{background:var(--acc)}
+input.sw:checked::after{transform:translateX(12px)}
+input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:16px;margin:0;background:none;cursor:pointer;outline:none}
+input[type=range]::-webkit-slider-runnable-track{height:3px;border-radius:2px;background:linear-gradient(var(--acc),var(--acc)) 0 0/var(--p,0%) 100% no-repeat,rgba(255,255,255,.15)}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:13px;height:13px;margin-top:-5px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.5);transition:box-shadow .15s}
+input[type=range]:active::-webkit-slider-thumb{box-shadow:0 0 0 5px rgba(120,184,255,.25),0 1px 3px rgba(0,0,0,.5)}
+input[type=range]::-moz-range-track{height:3px;border-radius:2px;background:rgba(255,255,255,.15)}
+input[type=range]::-moz-range-progress{height:3px;border-radius:2px;background:var(--acc)}
+input[type=range]::-moz-range-thumb{width:13px;height:13px;border:0;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.5)}
+.icon-btn{all:unset;display:grid;place-items:center;width:24px;height:22px;border-radius:6px;color:var(--mut);background:var(--fill);cursor:pointer;transition:background .15s,color .15s}
+.icon-btn:hover{background:var(--fill2);color:#fff}
+
+/* full mode sections, collapsible */
+.sec+.sec{border-top:1px solid var(--line)}
+.sec-h{all:unset;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;width:100%;padding:9px 12px 4px;cursor:pointer;
+  color:var(--dim);font-size:10.5px;font-weight:600;letter-spacing:.08em;text-transform:uppercase}
+.sec-h:hover{color:var(--mut)}
+.sec-h svg{transition:transform .2s}
+.sec.shut .sec-h svg{transform:rotate(-90deg)}
+.sec.shut .sec-h{padding-bottom:9px}
+.sec-b{display:grid;grid-template-rows:1fr;transition:grid-template-rows .22s ease}
+.sec.shut .sec-b{grid-template-rows:0fr}
+.sec-b>div{overflow:hidden;min-height:0}
+.sec-pad{padding-bottom:6px}
+
+/* timing HUD (full mode) */
+#hud{right:var(--right);top:var(--top);width:236px;max-height:calc(100% - 2 * var(--gap));overflow:auto;padding:9px 11px;cursor:pointer;
+  font-size:11px;line-height:1.5;font-variant-numeric:tabular-nums;scrollbar-width:none}
+.stats{display:flex;gap:14px;align-items:baseline}
+.stats b{font-size:17px;font-weight:600;letter-spacing:-.01em}
+.stats small{display:block;color:var(--dim);font-size:9.5px;letter-spacing:.07em;text-transform:uppercase;margin-top:-2px}
+.stats .res{margin-left:auto;color:var(--dim);align-self:flex-start}
+#hud .more{margin-top:8px;padding-top:6px;border-top:1px solid var(--line)}
+#hud h4{margin:8px 0 3px;color:var(--dim);font-size:9.5px;font-weight:600;letter-spacing:.08em;text-transform:uppercase}
+#hud h4:first-child{margin-top:0}
+#hud table{width:100%;border-collapse:collapse}
+#hud td,#hud th{padding:0 0 0 6px;text-align:right;white-space:nowrap}
+#hud td:first-child,#hud th:first-child{text-align:left;padding:0;color:var(--mut);overflow:hidden;text-overflow:ellipsis;max-width:110px}
+#hud th{color:var(--dim);font-weight:500}
+#hud tr.tot td{border-top:1px solid var(--line);color:var(--fg)}
+#hud td.bar{width:56px}
+#hud td.bar i{display:block;height:4px;border-radius:2px;background:linear-gradient(90deg,var(--acc),#b48cff)}
+#hud .note{color:var(--dim)}
+
+/* hidden mode: the one way back, faint, and gone while the pointer rests */
+#showbtn{all:unset;position:absolute;left:var(--left);top:var(--top);display:grid;place-items:center;width:30px;height:30px;border-radius:50%;
+  background:rgba(17,18,22,.5);border:1px solid var(--line);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);color:#fff;
+  cursor:pointer;opacity:0;visibility:hidden;transition:opacity .5s ease,visibility 0s .5s}
+body.hidden #showbtn{opacity:.3;visibility:visible;transition:opacity .5s ease}
+body.hidden.idle #showbtn{opacity:0}
+body.hidden #showbtn:hover{opacity:1;transition-duration:.15s}
+
+/* small screens: the panel starts as a pill, the HUD sits at the bottom showing only its headline */
+@media (max-width:640px){
+  #ui:not(.collapsed){width:calc(100% - 2 * var(--gap));max-height:62%}
+  #hud{top:auto;bottom:var(--bottom);width:auto;max-width:calc(100% - 2 * var(--gap));max-height:45%}
+}
 </style>
 </head>
 <body>
 <div id="wrap"><canvas id="bevy" tabindex="0"></canvas></div>
-<div id="ui" class="panel">
-<div id="scene"></div>
-<div id="simple"></div>
-<div id="controls"></div>
-<div id="status">loading…</div>
-<div class="dim">Drag to rotate, wheel or pinch to zoom.</div>
-<div class="dim adv-only">Fly: WASD move, Q/E down/up, shift ×4, drag to look, wheel = speed.</div>
-<button id="advbtn"></button>
+<div id="ui" class="glass ui">
+  <div id="bar">
+    <button id="title" type="button" title="Collapse or expand the panel"><span class="logo"></span>Radiance cascades<svg class="chev" width="10" height="6"><path d="M1 1l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <div id="modes" class="seg">
+      <button type="button" data-mode="hidden" title="Hide the UI"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18M10.6 5.1A9.8 9.8 0 0 1 12 5c6 0 9.5 7 9.5 7a17 17 0 0 1-2.6 3.4M6.6 6.6C3.9 8.4 2.5 12 2.5 12S6 19 12 19a9.6 9.6 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg></button>
+      <button type="button" data-mode="minimal" title="Scene and the main settings">Minimal</button>
+      <button type="button" data-mode="full" title="Every setting and the timing HUD">Full</button>
+    </div>
+  </div>
+  <div id="status">loading…</div>
+  <div id="body">
+    <div id="simple"></div>
+    <div id="controls"></div>
+    <div id="hint" class="hint"></div>
+  </div>
 </div>
-<div id="hud" class="panel"></div>
-<button id="hidebtn" title="Hide or show the UI (H)"></button>
+<div id="hud" class="glass ui" title="Show or hide the details"></div>
+<button id="showbtn" class="ui" type="button" title="Show the UI"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7z"/><circle cx="12" cy="12" r="3"/></svg></button>
 <script type="module" src="app.js"></script>
 </body>
 </html>
