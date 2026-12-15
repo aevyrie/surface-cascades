@@ -1,5 +1,5 @@
 """GI showcase: three rooms carved out of one solid block, where indirect light is the point (the 60 fps performance
-scene). One camera per room: cove, reflector, leak (surface-rc: --room <name>).
+scene). One camera per room, carrying its room's box: cove, reflector, leak (surface-rc: --room <name>).
 
 - cove (-x, +z): closed. Three sphere lights on a shelf behind a lip at the top of the back wall light only the
   ceiling; everything else is lit by the ceiling's bounce.
@@ -134,9 +134,10 @@ S.key_path(dr, lambda t: add(OL, (.1 + TH, 1.1, 1.45 - hold_ramp(t / 1000, 3.0, 
 sc.frame_end = n
 
 S.sun("sun", (.35, .9, .15), tuple(36.0 * c for c in WHITE_TINT))
-S.orbit_camera("cove", (-5.0, 1.3, 3.9), -.35, .12, 2.9)
-S.orbit_camera("leak", (-.7, 1.0, -3.8), 1.947, .146, 4.13)
-S.orbit_camera("reflector", (4.5, 1.1, 4.5), .6, .22, 2.85)
+# each camera's room: the orbit turns about its centre
+S.orbit_camera("cove", (-5.0, 1.3, 3.9), -.35, .12, 2.9, room=CAV[0])
+S.orbit_camera("leak", (-.7, 1.0, -3.8), 1.947, .146, 4.13, room=CAV[2])
+S.orbit_camera("reflector", (4.5, 1.1, 4.5), .6, .22, 2.85, room=CAV[1])
 grow = lambda h: tuple(x + .05 for x in h)
 for i, (c, h) in enumerate(CAV + [SLOT, SKY]):  # the three rooms and the roof openings
     S.probe_volume(f"probes_{i}", c, grow(h))

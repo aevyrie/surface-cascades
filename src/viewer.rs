@@ -519,10 +519,11 @@ pub struct Controls {
     pub time_frozen: Option<f64>,
     // camera: orbit around `target`, or fly from `eye`; yaw/pitch give the direction from the
     // target toward the eye (the fly camera looks along its negation). Dragging in orbit mode turns the camera about
-    // `pivot` (the scene's centre), see `turn`.
+    // `pivot` (the centre of the camera preset's room, else `centre`, the scene's), see `turn`.
     fly: bool,
     target: Vec3,
     pivot: Vec3,
+    centre: Vec3,
     eye: Vec3,
     speed: f32,
     yaw: f32,
@@ -652,9 +653,22 @@ fn apply_room(c: &mut Controls, i: usize) -> bool {
     c.fly = false;
     c.yfov = k.yfov;
     (c.target, c.yaw, c.pitch, c.dist) = (k.target, k.yaw, k.pitch, k.dist);
+    c.pivot = k.room.map_or(c.centre, |r| r.min + 0.5 * r.size);
     c.sync_eye();
-    c.max_dist = k.max_dist.unwrap_or((k.dist.max(c.pivot_depth()) * 1.05).max(0.5));
+    // zoom out to the preset's view, the pivot's depth, and the room's half diagonal
+    let reach = k.dist.max(c.pivot_depth()).max(k.room.map_or(0.0, |r| 0.5 * r.size.length()));
+    c.max_dist = k.max_dist.unwrap_or((reach * 1.05).max(0.5));
     true
+}
+
+/// Centre of the smallest preset room (scenes::camera_presets) that contains p.
+fn room_centre_at(p: Vec3) -> Option<Vec3> {
+    crate::scenes::camera_presets()
+        .iter()
+        .filter_map(|(_, k)| k.room)
+        .filter(|r| p.cmpge(r.min).all() && p.cmple(r.min + r.size).all())
+        .min_by(|a, b| a.size.element_product().total_cmp(&b.size.element_product()))
+        .map(|r| r.min + 0.5 * r.size)
 }
 
 /// The camera with yaw, pitch and dist derived from its eye, when it has one.
@@ -673,6 +687,7 @@ fn reset_camera(c: &mut Controls, cfg: &ViewerConfig) {
     let k = orbit_of(cfg.camera);
     c.fly = false;
     c.yfov = k.yfov;
+    c.pivot = k.room.map_or(c.centre, |r| r.min + 0.5 * r.size);
     c.target = k.target;
     c.yaw = k.yaw;
     c.pitch = k.pitch;
@@ -723,13 +738,15 @@ impl Controls {
             self.eye = self.target + dir_of(self.yaw, self.pitch) * self.dist;
         }
     }
-    /// switching to orbit orbits the point being looked at, at the current distance
+    /// switching to orbit orbits the point being looked at, at the current distance, and turns about the centre of
+    /// the room the eye is in (when a preset's room holds it)
     fn set_fly(&mut self, fly: bool) {
         if fly == self.fly {
             return;
         }
         self.sync_eye();
         if !fly {
+            self.pivot = room_centre_at(self.eye).unwrap_or(self.pivot);
             self.dist = self.dist.clamp(0.2, self.max_dist);
             self.target = self.eye - dir_of(self.yaw, self.pitch) * self.dist;
         }
@@ -935,6 +952,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         fly,
         target: c.target,
         pivot: cfg.pivot,
+        centre: cfg.pivot,
         eye: c.target + dir_of(yaw, pitch) * dist,
         speed: (cfg.diag / 12.0).max(0.5),
         yaw,

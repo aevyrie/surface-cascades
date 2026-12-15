@@ -56,6 +56,9 @@ pub struct CameraConfig {
     pub bench: &'static [([f32; 3], [f32; 3])],
     /// vertical field of view (radians)
     pub yfov: f32,
+    /// the box of what the camera views (a room): the orbit camera turns about its centre and zooms out to its
+    /// extent; None: the scene's bounds centre
+    pub room: Option<Bounds>,
 }
 
 #[derive(Clone, Copy, Debug)]

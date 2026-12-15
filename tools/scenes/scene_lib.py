@@ -25,6 +25,10 @@ Conventions:
   camera sees, gets none. Empty space that reaches no volume (outside a closed shell) is baked solid, so rays
   that start there stop at once; space connected to a volume (through a window or an open side) stays empty. The
   geometry outside still occludes and reflects. Without a volume every surface gets probes.
+- Rooms: a camera's custom property "room" (camera(..., room=(center, half)), exported as the camera node's extras
+  {"room": [min x, y, z, max x, y, z]}, y-up world coordinates) is the box of what the camera views, a room or a bay:
+  surface-rc's orbit camera at that preset turns about the box's centre and zooms out to its extent. Without it the
+  orbit turns about the scene's centre (scenes of one room need none).
 - Other scene extras: "exposure" (the default tonemap exposure, 1.2 without it) and "bench" ([eye, target]
   keyframes, six numbers each, for the benchmark's camera path).
 - Time: the scene runs at FPS frames per second; frame f is time f / FPS s (surface-rc's time_ms = 1000 f / FPS).
@@ -141,8 +145,9 @@ def look_at(eye, target):
     return Matrix.Translation(B(eye)) @ Matrix((rt, up, -fw)).transposed().to_4x4()
 
 
-def camera(name, eye, target, vfov_deg=70.0, far=200.0):
-    """Perspective camera at eye looking at target (y-up), vertical field of view, 1280x800, far clip (m)."""
+def camera(name, eye, target, vfov_deg=70.0, far=200.0, room=None):
+    """Perspective camera at eye looking at target (y-up), vertical field of view, 1280x800, far clip (m). room: the
+    (center, half extents) box (y-up) of what it views (see the module docs)."""
     cam = bpy.data.cameras.new(name)
     cam.sensor_fit = "VERTICAL"
     cam.angle_y = math.radians(vfov_deg)
@@ -150,13 +155,16 @@ def camera(name, eye, target, vfov_deg=70.0, far=200.0):
     ob = bpy.data.objects.new(name, cam)
     bpy.context.collection.objects.link(ob)
     ob.matrix_world = look_at(eye, target)
+    if room is not None:
+        c, h = room
+        ob["room"] = [c[i] - h[i] for i in range(3)] + [c[i] + h[i] for i in range(3)]
     return ob
 
 
-def orbit_camera(name, target, yaw, pitch, dist, vfov_deg=70.0):
+def orbit_camera(name, target, yaw, pitch, dist, vfov_deg=70.0, room=None):
     """surface-rc's orbit camera: eye = target + (cos p sin y, sin p, cos p cos y) dist"""
     d = (math.cos(pitch) * math.sin(yaw), math.sin(pitch), math.cos(pitch) * math.cos(yaw))
-    return camera(name, tuple(target[i] + d[i] * dist for i in range(3)), target, vfov_deg)
+    return camera(name, tuple(target[i] + d[i] * dist for i in range(3)), target, vfov_deg, room=room)
 
 
 def sun(name, direction, irradiance, angle=math.radians(0.53)):

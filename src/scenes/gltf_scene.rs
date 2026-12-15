@@ -1,6 +1,8 @@
 //! A scene defined entirely by one .glb (`--scene assets/scenes/<name>.glb`, authored by tools/scenes/<name>.py):
 //! geometry and materials through the mesh-scene path (mesh.rs, baked SDF), the cameras (the first in node order is
-//! the scene's camera; all of them are camera presets by node name, `--room <name>`), the environment (the glTF
+//! the scene's camera; all of them are camera presets by node name, `--room <name>`; a camera node's extras
+//! `{"room": [min x, y, z, max x, y, z]}` give the box of what it views, which the orbit camera turns about), the
+//! environment (the glTF
 //! scene's extras `{"sky": [r, g, b]}`: uniform sky radiance, black without it; `{"bench": [[eye, target], ...]}`:
 //! the benchmark's camera keyframes, as six numbers each; `{"exposure": k}`: the default exposure, 1.2 without it;
 //! `{"probe_spacing": m}`: the level-0 probe spacing, 0.0625 m without it)
@@ -56,9 +58,10 @@ pub fn presets() -> &'static [(&'static str, CameraConfig)] {
 }
 
 /// A camera at eye looking along fw; its target 1 m ahead is a known-empty point for the bake's sign and the centre
-/// of the bench sweep (the interactive orbit turns about the scene's centre, viewer.rs `Controls::turn`).
-fn orbit_at(eye: Vec3, fw: Vec3, yfov: f32) -> CameraConfig {
-    CameraConfig { target: eye + fw, yaw: 0.0, pitch: 0.0, dist: 1.0, max_dist: None, eye: Some(eye), bench: &[], yfov }
+/// of the bench sweep (the interactive orbit turns about the centre of `room`, else of the scene, viewer.rs
+/// `Controls::turn`).
+fn orbit_at(eye: Vec3, fw: Vec3, yfov: f32, room: Option<Bounds>) -> CameraConfig {
+    CameraConfig { target: eye + fw, yaw: 0.0, pitch: 0.0, dist: 1.0, max_dist: None, eye: Some(eye), bench: &[], yfov, room }
 }
 
 /// Names of the animated nodes that are movers, in mover order.
@@ -195,8 +198,8 @@ pub fn scene(path: &str) -> Scene {
     let (doc, bufs, _) = gltf::import_slice(&raw).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut u = SceneUniforms::default();
     let mut direct: Vec<usize> = vec![];
-    // every camera: (node index, name, eye, forward, animated, yfov); the first in node order is the scene's camera
-    let mut cams: Vec<(usize, String, Vec3, Vec3, bool, f32)> = vec![];
+    // every camera: (node index, name, eye, forward, animated, yfov, room); the first in node order is the scene's camera
+    let mut cams: Vec<(usize, String, Vec3, Vec3, bool, f32, Option<Bounds>)> = vec![];
     let mut animated = vec![false; doc.nodes().len()];
     for a in doc.animations() {
         for c in a.channels() {
@@ -216,7 +219,13 @@ pub fn scene(path: &str) -> Scene {
                 gltf::camera::Projection::Perspective(p) => p.yfov(),
                 gltf::camera::Projection::Orthographic(_) => 70f32.to_radians(),
             };
-            cams.push((node.index(), name, xf.transform_point3(Vec3::ZERO), xf.transform_vector3(-Vec3::Z).normalize(), animated[node.index()], yfov));
+            // the box it views: extras {"room": [min x, y, z, max x, y, z]} (world coordinates)
+            let ex = node.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok());
+            let room = ex.and_then(|v| {
+                let c: Vec<f32> = v["room"].as_array()?.iter().filter_map(|x| x.as_f64().map(|x| x as f32)).collect();
+                (c.len() == 6).then(|| Bounds { min: Vec3::new(c[0], c[1], c[2]), size: Vec3::new(c[3] - c[0], c[4] - c[1], c[5] - c[2]) })
+            });
+            cams.push((node.index(), name, xf.transform_point3(Vec3::ZERO), xf.transform_vector3(-Vec3::Z).normalize(), animated[node.index()], yfov, room));
         }
         if let Some(l) = node.light() {
             if let gltf::khr_lights_punctual::Kind::Directional = l.kind() {
@@ -309,9 +318,9 @@ pub fn scene(path: &str) -> Scene {
             (c.len() == 6).then(|| ([c[0], c[1], c[2]], [c[3], c[4], c[5]]))
         })
         .collect();
-    let (_, ref name0, eye, fw, anim0, yfov0) = *cams.first().expect("glTF scene without a camera");
+    let (_, ref name0, eye, fw, anim0, yfov0, room0) = *cams.first().expect("glTF scene without a camera");
     let _ = CAMERA_NODE.set(anim0.then(|| name0.clone()));
-    let presets: Vec<(&'static str, CameraConfig)> = cams.iter().map(|(_, n, e, f, _, y)| (&*leak(n.clone()), orbit_at(*e, *f, *y))).collect();
+    let presets: Vec<(&'static str, CameraConfig)> = cams.iter().map(|(_, n, e, f, _, y, r)| (&*leak(n.clone()), orbit_at(*e, *f, *y, *r))).collect();
     let _ = PRESETS.set(presets.leak());
     let ids = if direct.is_empty() { "false".to_string() } else { direct.iter().map(|i| format!("abs(id - {i}.) < .5")).collect::<Vec<_>>().join(" || ") };
     let dynamic = if movers.is_empty() { "vec2f(1e9, -1.)" } else { "sdf_mesh_movers(p)" };
@@ -346,7 +355,7 @@ pub fn scene(path: &str) -> Scene {
         name: path,
         bounds: Bounds { min: Vec3::ZERO, size: Vec3::ZERO }, // from the mesh
         probes,
-        camera: CameraConfig { bench: bench.leak(), ..orbit_at(eye, fw, yfov0) },
+        camera: CameraConfig { bench: bench.leak(), ..orbit_at(eye, fw, yfov0, room0) },
         sdf: |_| 1e9,
         mesh: Some(MeshSpec { path, scale: 1.0, offset: Vec3::ZERO, outside: &[], emissive_scale: 1.0, clip_voxel: None }),
         wgsl,

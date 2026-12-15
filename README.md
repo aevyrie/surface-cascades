@@ -97,7 +97,8 @@ shader hot reload.
 ## Controls
 The web page has no setting keys (its panel holds every setting); there keys only move the fly camera. Natively:
 the camera starts in fly mode (`--cam orbit` starts in orbit). Drag to look/orbit, scroll to change speed (fly) or zoom
-(orbit). C: fly / orbit camera (fly: WASD, Q/E or space
+(orbit). The orbit turns about the centre of the camera preset's room (a glb camera's `room` box), else of the scene;
+switching to orbit picks the room the eye is in. C: fly / orbit camera (fly: WASD, Q/E or space
 down/up, shift 4×; in fly mode D moves instead of toggling direct light). X: view (rc / path-traced reference /
 split, drag the divider / diff). Y: diff relative / absolute. , and .: diff scale. Z: freeze animation time (lets
 the reference converge with moving objects). V: GI on/off (off: direct light only). T: temporal reuse on/off. B: bounce. L: moving lights.
@@ -173,7 +174,9 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   the settings, loaded with `REF_FILE` so the renderer computes the same statistics as for the other views; `-direct`
   references are Cycles' direct light only (`cycles_ref.py --direct`). The glb's animation is played by Bevy
   (`src/gltf_anim.rs`: bevy_gltf clips, paused at the frame time) and poses the animated nodes, which are movers.
-  Every glTF camera is a camera preset by node name (`--room <name>`); the glTF scene's extras `{"sky": [r, g, b]}`
+  Every glTF camera is a camera preset by node name (`--room <name>`); a camera node's extras `{"room": [min, max]}`
+  (six numbers, `scene_lib.camera(..., room=)`) are the box it views, which the orbit camera turns about and zooms
+  out to. The glTF scene's extras `{"sky": [r, g, b]}`
   are a uniform sky, `{"bench": [[eye, target], ...]}` (six numbers each) the benchmark's camera keyframes,
   `{"exposure": k}` the default exposure and `{"probe_spacing": m}` the level-0 probe spacing. Empties tagged
   `{"probe_volume": true}` (`scene_lib.probe_volume`) bound where probes go: only surfaces inside their union get
@@ -228,7 +231,7 @@ Every scene is one `.glb` in `assets/scenes/`, built in Blender by `tools/scenes
 Cycles" above) and committed; `--scene <key>` or `?scene=<key>` loads it, and `--scene <path>.glb` loads any other.
 
 - **gi-showcase**: three rooms where indirect light is the point. Camera presets `--room cove|reflector|leak`,
-  `?room=`, I key (native), or "Room" in the panel.
+  `?room=`, I key (native), or "Room" in the panel; each orbits about its own room.
   - **cove**: closed room; sphere lights behind a lip light only the ceiling, everything else is ceiling bounce.
   - **reflector**: closed white room; a sunbeam through a roof slot lands on a tilted orange card turning about the
     vertical (a mover), so its bounce lobe sweeps round the walls.
