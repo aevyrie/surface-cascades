@@ -1472,7 +1472,11 @@ fn auto_shot(
 /// 32 frames after it, and 4 times once converged again (conv_0..3, 3 frames apart: their mean is the reference,
 /// their spread the noise floor).
 /// tools/converge.py compares them.
+/// Stability modes dump HOLD_N consecutive frames (<prefix>_01..) after the GHOST_N0 frames, with no step: `hold`
+/// keeps animation time frozen, `step=<ms>` advances it by that much per frame (a fixed frame rate, independent of
+/// how long frames take). tools/flicker.py measures their frame-to-frame change.
 const GHOST_N0: u32 = 400;
+const HOLD_N: i64 = 32;
 fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, mut exit: MessageWriter<AppExit>) {
     let Some(spec) = &cfg.opts.ghost else { return };
     let (mode, prefix) = spec.split_once(':').unwrap_or_else(|| panic!("--ghost needs cam:<prefix> or light:<prefix>"));
@@ -1481,6 +1485,22 @@ fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>
         c.time_frozen = Some(cfg.opts.freeze_time.unwrap_or(1000.0));
     }
     let k = *n as i64 - GHOST_N0 as i64; // frame published now relative to the step (1 = first frame after it)
+    let step = mode.strip_prefix("step=").map(|v| v.parse::<f64>().expect("step=<ms>"));
+    if mode == "hold" || step.is_some() {
+        if let Some(ms) = step {
+            c.time_frozen = Some(cfg.opts.freeze_time.unwrap_or(1000.0) + *n as f64 * ms);
+        }
+        if (1..=HOLD_N).contains(&k) {
+            shared.0.lock().unwrap().capture_now.push(format!("{prefix}_{k:02}.f16"));
+        }
+        if k > HOLD_N + 30 && shared.0.lock().unwrap().capture_now.is_empty() {
+            exit.write(AppExit::Success);
+        } else if k >= HOLD_N + 400 {
+            eprintln!("ghost: captures not read back 400 frames after the last one");
+            std::process::exit(3);
+        }
+        return;
+    }
     let name = match k {
         0 => Some("pre".to_string()),
         1 | 2 | 4 | 8 | 16 | 32 => Some(k.to_string()),
