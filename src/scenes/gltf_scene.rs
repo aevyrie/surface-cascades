@@ -67,7 +67,8 @@ pub fn presets() -> &'static [(&'static str, CameraConfig)] {
     PRESETS.get().copied().unwrap_or(&[])
 }
 
-/// A camera at eye looking along fw, orbiting a pivot 1 m ahead (also a known-empty point for the bake's sign).
+/// A camera at eye looking along fw; its target 1 m ahead is a known-empty point for the bake's sign and the centre
+/// of the bench sweep (the interactive orbit turns about the scene's centre, viewer.rs `Controls::turn`).
 fn orbit_at(eye: Vec3, fw: Vec3, yfov: f32) -> CameraConfig {
     CameraConfig { target: eye + fw, yaw: 0.0, pitch: 0.0, dist: 1.0, max_dist: None, eye: Some(eye), bench: &[], yfov }
 }

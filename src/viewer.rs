@@ -488,9 +488,11 @@ pub struct Controls {
     /// animation time frozen at this value (setting freeze=<ms>, for reference accumulation)
     pub time_frozen: Option<f64>,
     // camera: orbit around `target`, or fly from `eye`; yaw/pitch give the direction from the
-    // target toward the eye (the fly camera looks along its negation)
+    // target toward the eye (the fly camera looks along its negation). Dragging in orbit mode turns the camera about
+    // `pivot` (the scene's centre), see `turn`.
     fly: bool,
     target: Vec3,
+    pivot: Vec3,
     eye: Vec3,
     speed: f32,
     yaw: f32,
@@ -620,8 +622,8 @@ fn apply_room(c: &mut Controls, i: usize) -> bool {
     c.fly = false;
     c.yfov = k.yfov;
     (c.target, c.yaw, c.pitch, c.dist) = (k.target, k.yaw, k.pitch, k.dist);
-    c.max_dist = k.max_dist.unwrap_or((k.dist * 1.05).max(0.5));
     c.sync_eye();
+    c.max_dist = k.max_dist.unwrap_or((k.dist.max(c.pivot_depth()) * 1.05).max(0.5));
     true
 }
 
@@ -703,6 +705,27 @@ impl Controls {
         }
         self.fly = fly;
     }
+    /// depth of the pivot along the view direction
+    fn pivot_depth(&self) -> f32 {
+        (self.pivot - self.eye).dot(-dir_of(self.yaw, self.pitch))
+    }
+    /// orbit target on the view axis at the pivot's depth (at least the closest zoom); the view stays as it is
+    fn refocus(&mut self) {
+        self.sync_eye();
+        self.dist = self.pivot_depth().max(0.2);
+        self.target = self.eye - dir_of(self.yaw, self.pitch) * self.dist;
+    }
+    /// orbit: eye and view turn together about the pivot (yaw about the vertical, pitch about the camera's right
+    /// axis), so the pivot keeps its place on screen
+    fn turn(&mut self, dyaw: f32, dpitch: f32) {
+        self.refocus();
+        let yaw = self.yaw + dyaw;
+        let pitch = (self.pitch + dpitch).clamp(-1.5, 1.5);
+        let q = Quat::from_rotation_arc(dir_of(yaw, self.pitch), dir_of(yaw, pitch)) * Quat::from_rotation_y(dyaw);
+        self.target = self.pivot + q * (self.target - self.pivot);
+        (self.yaw, self.pitch) = (yaw, pitch);
+        self.sync_eye();
+    }
     /// eye, right, up, forward
     fn basis(&mut self) -> (Vec3, Vec3, Vec3, Vec3) {
         self.sync_eye();
@@ -723,6 +746,8 @@ pub struct ViewerConfig {
     pub s0: f32,
     pub scene_bind: fn(&SceneTime) -> crate::scenes::SceneUniforms,
     pub camera: CameraConfig,
+    /// the orbit camera's pivot: the centre of the scene bounds
+    pub pivot: Vec3,
     pub cascades: Vec<CascadeInfo>,
     pub levels: usize,
     /// render resolution relative to the window's logical size (1.0 = like the web canvas)
@@ -791,6 +816,7 @@ impl ViewerConfig {
             s0: cascades.first().map_or(scene.probes.s0, |c| c.s),
             scene_bind: scene.bind,
             camera: scene.camera,
+            pivot: scene.bounds.min + 0.5 * scene.bounds.size,
             levels: cascades.len(),
             cascades,
             scale,
@@ -877,6 +903,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         time_frozen: o.freeze_time,
         fly,
         target: c.target,
+        pivot: cfg.pivot,
         eye: c.target + dir_of(yaw, pitch) * dist,
         speed: (cfg.diag / 12.0).max(0.5),
         yaw,
@@ -1050,8 +1077,12 @@ fn orbit(
     } else if buttons.pressed(MouseButton::Left) {
         if let (Some(p), Some(last)) = (cursor, c.drag) {
             let d = p - last;
-            c.yaw -= d.x * 0.005;
-            c.pitch = (c.pitch + d.y * 0.005).clamp(-1.5, 1.5);
+            if c.fly {
+                c.yaw -= d.x * 0.005;
+                c.pitch = (c.pitch + d.y * 0.005).clamp(-1.5, 1.5);
+            } else {
+                c.turn(-d.x * 0.005, d.y * 0.005);
+            }
         }
         c.drag = cursor;
     } else {
@@ -1083,6 +1114,7 @@ fn orbit(
         if c.fly {
             c.speed = (c.speed * (dy * 0.001).exp()).clamp(0.05, 500.0);
         } else {
+            c.refocus();
             let max = c.max_dist;
             c.dist = (c.dist - dy * 0.001).clamp(0.2, max);
         }
