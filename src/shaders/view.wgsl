@@ -508,7 +508,9 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   var E = vec3f(0.);
   if (!DIRECT_ONLY) { E = near_indirect(p, pn, n); }
   if (!gi) { E = vec3f(0.); }
-  g_vis_rec = true; E += direct_light(p, n, px_lift()); g_vis_rec = false;
+  // the lights proved clear for the pixel's whole tile (tile_light_main) take shadow factor 1 instead of a march
+  if (PRIMARY == 2u) { g_vis_use = tile_mask(vec2u(g_di % u32(frame.res.x), g_di / u32(frame.res.x))); g_vis_in = vec4u(0xffffffffu); }
+  g_vis_rec = true; E += direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u;
   *spec_out = vec3f(0.);
   if ((mat.metal < .01 && mat.rough > .95) || (VSKIP & 16u) != 0u) { return mat.em + mat.alb / PI * E; }   // plain Lambert
   let V = -rd; let NoV = max(dot(n, V), 1e-3);
@@ -574,6 +576,81 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   else { textureStore(out_tex, pix, vec4f(tonemap(c), 1.)); }
   hdr[di] = vec4f(c, t);   // w = view depth (overlay depth test)
   hist[(1u - vu.misc.w) * u32(res.x * res.y) + di] = g_hist;
+}
+
+// Screen tiles of 8x8 pixels (lookup.wgsl tile_light): per tile, after the near-trace quads in the view scratch, 9
+// entries: the shadow-ray origins' bounding ball (c, rho; rho < 0: no pixel), the empty balls above the tile, and per
+// light slot (component b % 4 of entry 5 + b / 4) 1 where every pixel's march toward that light returns 1, then (entry
+// 5's x) those slots as one mask. tile_main (one workgroup per tile), tile_light_main (one thread per tile and light)
+// and tile_mask_main (one per tile) run before the view pass whenever the G-buffer does (PRIMARY 2), from its points
+// and normals.
+fn tile_at(px: vec2u) -> u32 {
+  let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u;
+  return 3u * npx() + 2u * nq.x * nq.y + 9u * ((px.y / 8u) * nt.x + px.x / 8u);
+}
+// the lights proved clear for pixel px's tile (tile_mask_main)
+fn tile_mask(px: vec2u) -> u32 { return u32(hist[tile_at(px) + 5u].x); }
+var<workgroup> w_tlo: array<atomic<u32>, 3>;   // origins' bounding box: min (as ~key), max (key) of each axis
+var<workgroup> w_thi: array<atomic<u32>, 3>;
+var<workgroup> w_tn: array<atomic<i32>, 4>;    // normals' sum (fixed point), valid pixels
+// order-preserving u32 key of a float
+fn fkey(f: f32) -> u32 { let b = bitcast<u32>(f); return select(b | 0x80000000u, ~b, (b & 0x80000000u) != 0u); }
+fn fkey_inv(k: u32) -> f32 { return bitcast<f32>(select(~k, k & 0x7fffffffu, (k & 0x80000000u) != 0u)); }
+@compute @workgroup_size(8, 8)
+fn tile_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let inb = f32(gid.x) < frame.res.x && f32(gid.y) < frame.res.y;
+  if (inb) {
+    let gn = textureLoad(gb_nrm, vec2i(gid.xy), 0);
+    if (gn.w > 0.) {
+      let o = textureLoad(gb_pos, vec2i(gid.xy), 0).xyz + gn.xyz * px_lift();
+      for (var i = 0; i < 3; i++) { atomicMax(&w_tlo[i], ~fkey(o[i])); atomicMax(&w_thi[i], fkey(o[i])); atomicAdd(&w_tn[i], i32(round(gn[i] * 1024.))); }
+      atomicAdd(&w_tn[3], 1);
+    }
+  }
+  workgroupBarrier();
+  if (li >= 5u) { return; }
+  let k = tile_at((gid.xy / 8u) * 8u);
+  if (li == 0u) { for (var i = 5u; i < 9u; i++) { hist[k + i] = vec4f(0.); } }
+  if (atomicLoad(&w_tn[3]) == 0) { if (li == 0u) { hist[k] = vec4f(0., 0., 0., -1.); } return; }
+  let lo = vec3f(fkey_inv(~atomicLoad(&w_tlo[0])), fkey_inv(~atomicLoad(&w_tlo[1])), fkey_inv(~atomicLoad(&w_tlo[2])));
+  let hi = vec3f(fkey_inv(atomicLoad(&w_thi[0])), fkey_inv(atomicLoad(&w_thi[1])), fkey_inv(atomicLoad(&w_thi[2])));
+  let c = .5 * (lo + hi); let rho = .5 * length(hi - lo) + 1e-4;
+  if (li == 0u) { hist[k] = vec4f(c, rho); return; }
+  // empty balls along the mean normal at 2, 8, 32, 128 rho, each its distance's radius
+  let ns = vec3f(f32(atomicLoad(&w_tn[0])), f32(atomicLoad(&w_tn[1])), f32(atomicLoad(&w_tn[2])));
+  var bb = vec4f(0.);
+  if (dot(ns, ns) > 0.) {
+    let bc = c + normalize(ns) * (rho * 2. * pow(4., f32(li - 1u)));
+    bb = vec4f(bc, SH_LIP * min(shadow_static_d(bc), shadow_dyn(bc).x));
+  }
+  hist[k + li] = bb;
+}
+@compute @workgroup_size(64)
+fn tile_light_main(@builtin(global_invocation_id) gid: vec3u) {
+  // thread = tile * (lights in use) + light: sphere lights 0..nl-1, the sun (8), rectangles (9..)
+  let nl = min(frame.num_lights, MAX_LIGHTS); let ns = select(0u, 1u, dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.);
+  let na = nl + ns + min(frame.num_rects.x, MAX_RECTS); if (na == 0u) { return; }
+  let nt = (vec2u(frame.res) + 7u) / 8u; let tile = gid.x / na; if (tile >= nt.x * nt.y) { return; }
+  let a = gid.x % na;
+  let b = select(select(9u + a - nl - ns, 8u, a == nl && ns == 1u), a, a < nl);
+  let k = tile_at(8u * vec2u(tile % nt.x, tile / nt.x));
+  let C = hist[k]; if (C.w < 0.) { return; }
+  if (tile_light(b, C.xyz, C.w, px_lift(), array<vec4f, 4>(hist[k + 1u], hist[k + 2u], hist[k + 3u], hist[k + 4u]))) {
+    // a constant component per store (a dynamic index may store the whole vector, racing the other lights' threads)
+    let e = k + 5u + b / 4u;
+    switch (b % 4u) { case 0u: { hist[e].x = 1.; } case 1u: { hist[e].y = 1.; } case 2u: { hist[e].z = 1.; } default: { hist[e].w = 1.; } }
+  }
+}
+// one thread per tile: the per-light results into one mask (entry 5's x, as a float), the view pass's single read
+@compute @workgroup_size(64)
+fn tile_mask_main(@builtin(global_invocation_id) gid: vec3u) {
+  let nt = (vec2u(frame.res) + 7u) / 8u; if (gid.x >= nt.x * nt.y) { return; }
+  let k = tile_at(8u * vec2u(gid.x % nt.x, gid.x / nt.x)); var m = 0u;
+  for (var i = 0u; i < 4u; i++) {
+    let v = hist[k + 5u + i];
+    for (var c = 0u; c < 4u; c++) { if (v[c] > .5) { m |= 1u << (4u * i + c); } }
+  }
+  hist[k + 5u] = vec4f(f32(m), 0., 0., 0.);
 }
 
 // Quarter-rate near trace (vu.near_dist.y): one pixel per 2x2 quad, rotating through the quad over 4 frames, traced

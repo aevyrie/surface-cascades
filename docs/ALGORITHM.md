@@ -268,6 +268,20 @@ light their nearest such probe proved blocked, so the skip returns what the marc
 probe's test doesn't use its bit; movers never prove one. Probes that visible pixels read are retested when a light
 moves. The cache is off where the static field changes (clipmaps, scenes whose static SDF is animated).
 
+The opposite case, a march that returns exactly 1, is proved per 8×8-pixel screen tile and light before the view
+pass (from the G-buffer), so those pixels skip the march; the skip, too, returns what the march would. The march
+returns 1 when every sample of its ray keeps at least the cone's radius (and 1 mm) of distance. The tile's ray origins
+lie in a ball of radius ρ, so every pixel's ray, and the distance it needs, lie within ρ + 1 mm + κt of one axis ray
+from the ball's centre toward the light (κ bounds every pixel's cone slope plus how far its direction toward a sphere
+or rectangle light turns from the axis's). Along the axis the field's Lipschitz bound covers that radius: each
+distance sample proves the axis clear up to the next step, like a sphere trace whose surface is pushed out by the
+growing radius. Next to the tile its own surface lies within that radius, so the first stretch is proved instead by
+one empty ball above the tile (the largest of four, along its mean normal), as far as every pixel's cone still lies
+inside it. Where the axis meets a light's own surface it steps through as the march does. A proof that fails (a
+contact, a nearby occluder, a penumbra, a ray grazing its own surface) or is still running after 24 steps leaves the
+tile's pixels to march, so contact shadows and penumbrae are always the march's. The proofs run one thread per tile
+and light.
+
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
 quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every
 light, below its surface's horizon too; movers included), refreshed every 4 frames while hits read it and at once when a light moves. A hit evaluates

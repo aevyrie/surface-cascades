@@ -274,6 +274,9 @@ picks a phase.
   Bits tested before a light last moved are ignored. Every probe also caches each light's shadow factor at its
   position: probe-ray hits evaluate the lights in closed form with those factors interpolated instead of marching.
   Off with clipmaps and scenes whose static SDF is animated; `VIS_CACHE=0` turns it off (A/B).
+- Tile shadow clearance (view.wgsl `tile_main`, `tile_light_main`; lookup.wgsl `tile_light`): per 8×8-pixel tile and
+  light, a Lipschitz proof that every pixel's shadow march would return exactly 1; those pixels skip the march. Runs
+  from the G-buffer (raster primary), before the view pass.
 - An interval that starts inside solid counts as a hit, shaded at the face the ray entered through.
 - Under vsync the GPU clock drops until the work fills the frame, so GPU ms is not a direct measure of headroom;
   dropped frames are.

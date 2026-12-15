@@ -431,7 +431,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   if (frame.direct == 0u || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * lift;
   if (g_vis_rec) { g_vis = array<f32, 13>(); g_vis_ok = true; }
-  var vw = vec2u(0u); if (g_vis_use == 0u) { vw = vis_word(ro); }
+  var vw = vec2u(0u); if (g_vis_use != 0x1fffu) { vw = vis_word(ro); }
   let nl = min(frame.num_lights, MAX_LIGHTS);
   for (var k = 0u; k < 1u + nl + min(frame.num_rects.x, MAX_RECTS); k++) {
     var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var skip: bool; var slot = -1;
@@ -477,6 +477,74 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   return E;
 }
 
+// Screen-tile shadow clearance (view.wgsl tile_main, tile_light_main): for a screen tile's pixels and a light, a proof
+// that every pixel's shadow march toward it returns exactly 1, so the pixels skip those marches. A pixel's march returns
+// 1 when, at every sample of its ray o + l t (t from .01 to its end), the distance is at least .001 and at least
+// tan_a t. The proof covers every point of all of the tile's rays at once with the field's Lipschitz bound (a distance
+// d at a point leaves a ball of radius SH_LIP d around it at distance >= 0). The tile's shadow-ray origins lie in a
+// ball (centre c, radius rho); with l the direction from c toward the light and kappa a bound on every pixel's tan_a
+// plus |l_j - l| (a sphere or rectangle light's direction differs per pixel), each pixel's ray point at t lies within
+// rho + (kappa - tan_a) t of the axis point c + l t, so it is clear if the axis point's distance covers
+// r(t) = rho + .001 + kappa t. Near the tile the receivers themselves are within r(t) of the axis, so the first stretch
+// is covered by an empty ball above the tile instead (the best of four along the tile's mean normal at 2, 8, 32 and
+// 128 rho, each with its distance as radius): up to the S where every pixel's ball (centre within rho + kappa t of
+// c + l t, radius r(t) - rho) still lies inside it. From S the axis is marched: where SH_LIP d >= r(t) the next step of
+// (SH_LIP d - r(t)) / (1 + kappa) keeps every point between covered; elsewhere the proof fails, unless the nearest
+// surface is a light, which the march passes through too (there the proof follows the march's own stepping). Tiles at
+// contacts, in or near penumbrae, or whose rays graze their own surface fail and their pixels march. Nothing is carried
+// across frames.
+// steps of the axis march before a proof gives up (its pixels march): the proofs still running past this many cost more
+// than the marches they would save
+const TILE_STEPS: i32 = 24;
+// Light slot b's march returns 1 for every ray of the tile (origins within rho of c; empty balls B: centre, radius)?
+fn tile_light(b: u32, c: vec3f, rho: f32, lift: f32, B: array<vec4f, 4>) -> bool {
+  var l: vec3f; var T: f32; var dl = 0.; var tend: f32;
+  if (b == 8u) {
+    if (dot(frame.sun_col.xyz, frame.sun_col.xyz) <= 0.) { return false; }
+    l = normalize(frame.sun_dir.xyz); T = frame.sun_ext.x; tend = 30.;
+  } else if (b < 8u) {
+    if (b >= min(frame.num_lights, MAX_LIGHTS)) { return false; }
+    let L = frame.light_pos_r[b]; let lv = L.xyz - c; let D = length(lv); l = lv / D;
+    let Dm = D - rho - lift; if (Dm <= L.w) { return false; }
+    let sa = min(L.w / Dm, .999); T = sa / sqrt(1. - sa * sa); dl = 2. * rho / Dm; tend = D + rho - L.w;
+  } else {
+    let i = b - 9u; if (i >= min(frame.num_rects.x, MAX_RECTS)) { return false; }
+    let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
+    let lv = frame.rects[4u * i].xyz + .5 * (e1 + e2) - c; let D = length(lv); l = lv / D;
+    let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
+    let Dm = D - rho; if (Dm <= re) { return false; }
+    T = re / Dm; dl = 2. * rho / Dm;
+    tend = D + rho - min(re / max(abs(dot(l, a)) / la + dl, .1), .5 * Dm);
+  }
+  let kap = max(T, .004) + dl; let r0 = rho + .001;
+  if (kap >= 1.) { return false; }
+  // first stretch: inside the best empty ball
+  let t0 = .01; var S = 0.;
+  for (var j = 0; j < 4; j++) {
+    let L = B[j].w - r0; if (L <= 0.) { continue; }
+    let v = c - B[j].xyz;
+    if (length(v + l * t0) + kap * t0 > L) { continue; }
+    let A = 1. - kap * kap; let Bq = dot(v, l) + L * kap; let C = dot(v, v) - L * L;
+    let disc = Bq * Bq - A * C; if (disc < 0.) { continue; }
+    S = max(S, min((-Bq + sqrt(disc)) / A, L / kap));
+  }
+  if (S <= t0) { return false; }
+  // then the axis
+  var t = S;
+  var dy = vec2f(-1e9); var t_e = 0.;   // last dynamic distance, at t_e: dy.x - (t - t_e) / SH_LIP bounds it below
+  for (var i = 0; i < TILE_STEPS; i++) {
+    if (t >= tend) { return true; }
+    let q = c + l * t; let ds = shadow_static_d(q);
+    let r = r0 + kap * t;
+    if (dy.x - (t - t_e) / SH_LIP < ds) { dy = shadow_dyn(q); t_e = t; }
+    let d = min(ds, dy.x - (t - t_e) / SH_LIP);
+    if (SH_LIP * d >= r) { t += (SH_LIP * d - r) / (1. + kap); continue; }
+    let id = select(shadow_static_id(q), dy.y, dy.x < ds && t_e == t);
+    if (!is_direct_light(id)) { return false; }
+    t += max(d, .01);
+  }
+  return t >= tend;
+}
 // Direct light at a probe-ray hit: every light evaluated at the hit, its shadow factor interpolated from the probes'
 // cached visibility (light_vis.wgsl) instead of marched. The levels of the stack(s) ring_pick selects are read finest
 // first, each taking the share its weight covers (as irr_fallback), with the irradiance weights (probe_w: a probe's
