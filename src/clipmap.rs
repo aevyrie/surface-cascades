@@ -79,6 +79,8 @@ pub struct MeshMover {
     pub field: usize,
     pub inst: usize,
     pub mat: f32,
+    /// its surface is a direct light (MoverDef::direct_light)
+    pub light: bool,
     pub pose: fn(&SceneTime) -> Pose,
     /// a segment of a skinned mesh (the segments come last)
     pub skin: bool,
@@ -90,8 +92,8 @@ pub struct MeshMover {
 }
 
 impl MeshMover {
-    pub fn new(field: usize, inst: usize, mat: f32, pose: fn(&SceneTime) -> Pose, skin: bool) -> Self {
-        Self { field, inst, mat, pose, skin, on: false, key: None, inv: [[0.0; 4]; 3], bmin: Vec3::ZERO, bmax: Vec3::ZERO }
+    pub fn new(field: usize, inst: usize, mat: f32, light: bool, pose: fn(&SceneTime) -> Pose, skin: bool) -> Self {
+        Self { field, inst, mat, light, pose, skin, on: false, key: None, inv: [[0.0; 4]; 3], bmin: Vec3::ZERO, bmax: Vec3::ZERO }
     }
 }
 
@@ -438,7 +440,7 @@ impl FieldGpu {
             self.uni.mv[5 * k + 1] = mv.inv[1];
             self.uni.mv[5 * k + 2] = mv.inv[2];
             self.uni.mv[5 * k + 3] = [wc.x, wc.y, wc.z, if mv.on { r } else { -1.0 }];
-            self.uni.mv[5 * k + 4] = [mv.field as f32, mv.mat, 0.0, 0.0];
+            self.uni.mv[5 * k + 4] = [mv.field as f32, mv.mat, mv.light as u32 as f32, 0.0];
         }
         if moved_skin || force {
             self.place_skin(t);

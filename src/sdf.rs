@@ -212,7 +212,7 @@ fn add_mesh_movers(lib: &mut FieldLib, scene: &Scene, ht: f32) -> Vec<(MeshMover
             let u = uniq.iter().position(|u| u.0 == m.mesh.unwrap() as usize).unwrap();
             let (f, (lo, hi)) = (fields[u], ext[u]);
             let inst = lib.add_instance(f, bevy::math::Mat3::IDENTITY, Vec3::ZERO, true);
-            (MeshMover::new(f, inst, m.mat, m.pose, m.skin), i, Bounds { min: lo, size: hi - lo })
+            (MeshMover::new(f, inst, m.mat, m.direct_light, m.pose, m.skin), i, Bounds { min: lo, size: hi - lo })
         })
         .collect()
 }

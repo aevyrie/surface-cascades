@@ -204,7 +204,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
   var oc = 0.; var t_f = -1.; var xc = 1.; var x_p = 1.;                         // summed shares of the occluders seen, t of the first close approach, lit-side minimum tracking
   let tan_a = max(tan_a_in, .004);
   let legacy = (VSKIP & 32u) != 0u;
-  var dyn = vec2f(-1e9); var t_e = 0.;
+  var dyn = vec2f(select(-1e9, 1e9, g_sh_static)); var t_e = 0.;                  // 1e9: never read (g_sh_static)
   var t_p = t; var d_p = 1.;                                                      // previous sample (t, distance)
   var t_in = -1.;                                                                 // entry crossing of the current solid run
   if (SH_COUNT) { g_sh_stat.w += 1.; }
@@ -318,7 +318,7 @@ fn shadow_lat_d(q: vec3f, l: f32, dyn_m: f32) -> f32 {
 }
 // largest exit (units of r; 0: none found within the disc's rim) per direction in the cross-section at m
 fn shadow_exits(m: vec3f, e1: vec3f, e2: vec3f, r: f32) -> vec4f {
-  let dyn_m = shadow_dyn(m).x;
+  var dyn_m = 1e9; if (!g_sh_static) { dyn_m = shadow_dyn(m).x; }
   var x = vec4f(0.);
   for (var j = 0; j < 4; j++) {
     let u = select(e1, e2, (j & 1) == 1) * select(1., -1., j >= 2);
@@ -394,6 +394,10 @@ var<private> g_vis_in: vec4u;
 // the stretch of t each light's march skips (same slots: start and end in component slot % 4 of entries slot / 4 and
 // 4 + slot / 4): the view pass sets the one its tile's proof covered (tile_light)
 var<private> g_sh_skip: array<vec4f, 8>;
+// g_vis_stat (light_vis.wgsl): the lights in the mask whose march reads the static field only (g_sh_static), moving
+// objects being proved clear of their cones
+var<private> g_vis_stat: u32 = 0u;
+var<private> g_sh_static: bool = false;
 const LIGHT_CUT: f32 = .004;
 // Light visibility cache (light_vis.wgsl): for level-0 probe k, g_need[4k + 3] has bit i set if light i (sphere
 // lights 0-7, sun 8, rectangles 9-12) is blocked from every point within VIS_RHO cascade-0 spacings of the probe, and
@@ -478,7 +482,10 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
     }
     var sh = 1.;
     if ((g_vis_use & (1u << u32(slot))) != 0u) { sh = unpack4x8unorm(g_vis_in[u32(slot) / 4u])[u32(slot) % 4u]; }
-    else if (!skip) { let e = u32(slot) / 4u; let c = u32(slot) % 4u; sh = soft_shadow(ro, l, tmax, tan_a, vec2f(g_sh_skip[e][c], g_sh_skip[4u + e][c])); }
+    else if (!skip) {
+      let e = u32(slot) / 4u; let c = u32(slot) % 4u; g_sh_static = (g_vis_stat & (1u << u32(slot))) != 0u;
+      sh = soft_shadow(ro, l, tmax, tan_a, vec2f(g_sh_skip[e][c], g_sh_skip[4u + e][c]));
+    }
     E += K * (s * sh);
     if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; }
   }

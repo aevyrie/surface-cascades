@@ -9,7 +9,7 @@ struct SdfU {
                               // segments' largest offset from the skinned mesh (f32 bits)
   skin_o: vec4f,              // skin volume: world corner, voxel size (0: no skin)
   skin_n: vec4f,              // skin volume: voxels per axis, the skin's material
-  mv: array<vec4f, 160>,      // per mover: local-from-world rows (3), (world centre, bounding-sphere radius of the triangles; < 0 = off), (field, material)
+  mv: array<vec4f, 160>,      // per mover: local-from-world rows (3), (world centre, bounding-sphere radius of the triangles; < 0 = off), (field, material, 1 if a direct light)
 }
 @group(0) @binding(15) var<uniform> su: SdfU;
 @group(0) @binding(16) var f_pool: texture_3d<f32>;               // RG8: distance (unorm over ±ENC·h), local material
@@ -68,13 +68,15 @@ fn inst_local(i: i32, p: vec3f, q: ptr<function, vec3f>) -> i32 {
 // read through the skin volume (sdf_skin).
 var<private> sdf_in_map: bool = false;
 const SKIN: bool = false;
+// sdf_movers_solid: only the movers that occlude (not the direct lights, which shadow marches step through)
+var<private> sdf_movers_solid: bool = false;
 fn sdf_mesh_movers(p: vec3f) -> vec2f {
   var r = vec2f(1e9, -1.);
   if (sdf_in_map && su.clip.z != 0.) { return r; }
   for (var i = 0u; i < 8u; i++) {
     if (i >= su.mv_n.y) { break; }
     let S = su.mv[5u * i + 3u]; let M = su.mv[5u * i + 4u];
-    if (S.w < 0.) { continue; }
+    if (S.w < 0. || (sdf_movers_solid && M.z != 0.)) { continue; }
     let ds = length(p - S.xyz) - S.w;
     if (ds > .25) { if (ds < r.x) { r = vec2f(ds, M.y); } continue; }  // fields.rs REACH: the field box covers the rest
     let r0 = su.mv[5u * i]; let r1 = su.mv[5u * i + 1u]; let r2 = su.mv[5u * i + 2u];

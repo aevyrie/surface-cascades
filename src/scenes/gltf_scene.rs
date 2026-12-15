@@ -43,6 +43,8 @@ struct MoverSrc {
     reflects: bool,
     /// a skin segment (node: its joint)
     skin: bool,
+    /// tagged and emissive all over: every surface of it is a direct light
+    all_light: bool,
 }
 
 struct Loaded {
@@ -319,7 +321,7 @@ fn load_skins(
         }
         let (_, rot, pos) = joints[*j].2.to_scale_rotation_translation();
         poses.push((pos, Mat3::from_quat(rot)));
-        movers.push(MoverSrc { node: src.name.clone(), mesh: src, light: None, reflects: false, skin: true });
+        movers.push(MoverSrc { node: src.name.clone(), mesh: src, light: None, reflects: false, skin: true, all_light: false });
     }
     println!(
         "skin: {} joints, {} triangles, {} segments ({})",
@@ -412,7 +414,8 @@ pub fn scene(path: &str) -> Scene {
                     pbr.base_color_texture().is_some() || pbr.base_color_factor()[..3].iter().any(|&c| c > 0.0)
                 })
             });
-            movers.push(MoverSrc { node: src.name.clone(), mesh: src, light, reflects, skin: false });
+            let all_light = tagged && local.iter().all(|t| t.2.max_element() > 0.0);
+            movers.push(MoverSrc { node: src.name.clone(), mesh: src, light, reflects, skin: false, all_light });
             continue;
         }
         let ex = node.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok());
@@ -502,6 +505,7 @@ pub fn scene(path: &str) -> Scene {
             mesh: Some(MESH[i]),
             probes: m.reflects,
             skin: m.skin,
+            direct_light: m.all_light,
         })
         .collect();
     let _ = LOADED.set(Loaded { uniforms: u, movers, rest: poses, joints, skin, check });

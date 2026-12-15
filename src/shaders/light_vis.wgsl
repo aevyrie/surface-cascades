@@ -21,7 +21,11 @@
 // Shadow factors (probe-ray hits, lookup.wgsl hit_direct): every probe's soft shadow toward each light, from its
 // position, below its surface's horizon too (direct_light_m with g_vis_all), movers included, for probes read at
 // hits within VIS_HOLD frames, the static and the dynamic lights apart (solver.rs vis_stamps): a moving light costs a
-// refresh of its own factor, every frame.
+// refresh of its own factor, every frame. A static light's factor is due every VIS_PERIOD frames. Where the moving
+// objects that occlude are proved clear of its cones (vis_clear), its march reads the static field only: the factor then depends
+// only on the probe's slot, the light and the static field, none of which changed while the cache stays current, so a
+// factor marched that way (bit i of vis_at(k, 8)) is kept as long as they stay clear, and marched again only once
+// one comes within reach.
 const VIS_N: i32 = 7;             // grid samples per side of the disk
 const VIS_FILL: u32 = 8u;         // probes never tested are first tested over this many frames
 const VIS_OFF: f32 = .015;
@@ -117,6 +121,42 @@ fn vis_unreached(P: vec3f, rho: f32, i: u32) -> bool {
   let d = length(frame.rects[j].xyz + .5 * (e1 + e2) - P) - rho - .5 * length(e1 + e2);
   return d > 0. && dot(frame.rects[j + 3u].xyz, Y) * length(cross(e1, e2)) / (d * d) < LIGHT_CUT;
 }
+// No moving object that occludes (scene_dynamic without the moving direct lights, which the march steps through:
+// sdf_movers_solid) comes within kt + .01 of the axis of light i's shadow march from probe P (normal nrm), t in
+// [0, tmax], with the axis, tmax and tan_a of direct_light_m: k = VIS_CONE tan_a + .004 covers the cone
+// (radius max(tan_a, .004) t), the sub-cones (axis .49 tan_a t off, radius max(.675 tan_a, .004) t) and their lateral
+// samples. The dynamic distance D at an axis point clears the axis up to (D - kt - .01) / (1 + k) further
+// (1-Lipschitz); a march not through within VIS_CLEAR_STEPS such steps reads the moving objects too.
+const VIS_CONE: f32 = 1.2;
+const VIS_CLEAR_STEPS: i32 = 12;
+fn vis_clear(P: vec3f, nrm: vec3f, i: u32) -> bool {
+  let ro = P + nrm * SH_LIFT;
+  var l: vec3f; var tmax: f32; var tan_a: f32;
+  if (i == 8u) {
+    l = normalize(frame.sun_dir.xyz); tmax = 30.; tan_a = frame.sun_ext.x;
+  } else if (i < 8u) {
+    let c = frame.light_pos_r[i].xyz; let R = frame.light_pos_r[i].w;
+    let sin_a = min(R / max(length(c - P), 1e-3), .999);
+    let lr = c - ro; let Dr = length(lr); l = lr / Dr;
+    tmax = max(Dr - R, .01); tan_a = sin_a / sqrt(1. - sin_a * sin_a);
+  } else {
+    let j = 4u * (i - 9u); let e1 = frame.rects[j + 1u].xyz; let e2 = frame.rects[j + 2u].xyz;
+    let lv = frame.rects[j].xyz + .5 * (e1 + e2) - ro; let D = length(lv); l = lv / D;
+    let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
+    tmax = D - min(re / max(abs(dot(l, a)) / la, .1), .5 * D); tan_a = re / D;
+  }
+  let k = VIS_CONE * tan_a + .004;
+  var t = 0.; var clear = false;
+  sdf_movers_solid = true;
+  for (var s = 0; s < VIS_CLEAR_STEPS; s++) {
+    let D = shadow_dyn(ro + l * t).x - (k * t + .01);
+    if (D <= 0.) { break; }
+    t += D / (1. + k);
+    if (t >= tmax) { clear = true; break; }
+  }
+  sdf_movers_solid = false;
+  return clear;
+}
 // frame light i last moved
 fn vis_moved(i: u32) -> u32 {
   if (i < 8u) { return u32(frame.light_col[i].w); }
@@ -157,24 +197,41 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       g_need[vis_at(k, 0)] = F;
     }
   }
-  // shadow factors, for probes read at probe-ray hits recently: of the static lights every VIS_PERIOD frames (movers
-  // reach hits within that; a new probe's first ones too, so probes entering a ring window spread over the period,
-  // and hits read coarser levels meanwhile) and at once when they are out of date; of the dynamic lights
-  // (frame.num_rects.y) every frame
-  if (!(recent || g_need[vis_at(k, 3)] + VIS_HOLD >= F)) { return; }
+  // shadow factors, for probes read at probe-ray hits recently (hits don't read them without direct light): of the
+  // static lights every VIS_PERIOD frames (movers reach hits within that; a new probe's first ones too, so probes
+  // entering a ring window spread over the period, and hits read coarser levels meanwhile) and at once when they are
+  // out of date, each only where the moving objects reach its cones or its factor is not a current static-only one;
+  // of the dynamic lights (frame.num_rects.y) every frame
+  if (!(recent || g_need[vis_at(k, 3)] + VIS_HOLD >= F) || frame.direct == 0u) { return; }
+  let nrm = g_pn[lvl.num.y + k].xyz;
   let dm = frame.num_rects.y;
   let sf = g_need[vis_at(k, 1)];
-  let due = (u32(k) + F) % VIS_PERIOD == 0u || (sf != 0u && sf < frame.num_rects.z);
-  let m = select(dm, (1u << VIS_N_LIGHTS) - 1u, due);
-  if (m == 0u) { return; }
-  g_vis_rec = true; g_vis_all = true;
-  _ = direct_light_m(P, g_pn[lvl.num.y + k].xyz, SH_LIFT, m);
-  g_vis_rec = false; g_vis_all = false;
+  let cur = sf >= max(frame.num_rects.z, 1u);
+  var due = (u32(k) + F) % VIS_PERIOD == 0u || (sf != 0u && !cur);
+  var m = dm; var ex = 0u;
+  if (due) {
+    // the static lights present whose factor was marched on the static field only since the cache is current
+    let E = select(0u, g_need[vis_at(k, 8)], cur);
+    let n = min(frame.num_lights, MAX_LIGHTS); let nr = min(frame.num_rects.x, MAX_RECTS);
+    let sun = dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.;
+    for (var i = 0u; i < VIS_N_LIGHTS; i++) {
+      let b = 1u << i;
+      if ((dm & b) != 0u || (i >= n && i < 8u) || (i == 8u && !sun) || i >= 9u + nr) { continue; }
+      if (vis_clear(P, nrm, i)) { ex |= b; if ((E & b) != 0u) { continue; } }
+      m |= b;
+    }
+    // every factor current and kept: nothing to write
+    if (cur && m == dm && ex == E) { due = false; }
+  }
+  if (m == 0u && !due) { return; }
+  g_vis_rec = true; g_vis_all = true; g_vis_stat = ex;
+  _ = direct_light_m(P, nrm, SH_LIFT, m);
+  g_vis_rec = false; g_vis_all = false; g_vis_stat = 0u;
   for (var j = 0u; j < 4u; j++) {
     var v = unpack4x8unorm(g_need[vis_at(k, 4 + i32(j))]);
     for (var c = 0u; c < 4u; c++) { let i = 4u * j + c; if (i < VIS_N_LIGHTS && (m & (1u << i)) != 0u) { v[c] = g_vis[i]; } }
     g_need[vis_at(k, 4 + i32(j))] = pack4x8unorm(v);
   }
-  if (due) { g_need[vis_at(k, 1)] = F; }
+  if (due) { g_need[vis_at(k, 1)] = F; g_need[vis_at(k, 8)] = ex; }
   if (dm != 0u) { g_need[vis_at(k, 2)] = F; }
 }

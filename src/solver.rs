@@ -79,7 +79,7 @@ const LIGHT_VOX_ALL: &str = "const LIGHT_VOX: array<vec3i, 2> = array<vec3i, 2>(
 const VOX_ALL: [[i32; 3]; 2] = [[0; 3], [1 << 30; 3]];
 
 /// words per probe for the light visibility cache (common.wgsl VIS_WORDS)
-const VIS_WORDS: i32 = 8;
+const VIS_WORDS: i32 = 9;
 /// a light is dynamic while it moved within this many frames: probes cache its direct light apart from the static
 /// lights', refreshed every frame (light_vis.wgsl)
 const DYN_HOLD: u32 = 8;
@@ -1035,7 +1035,7 @@ impl Solver {
             cur[i][..4].copy_from_slice(&u.light_pos_r[i]);
         }
         let on = (u.sun_col[0] + u.sun_col[1] + u.sun_col[2] > 0.0) as u32 as f32;
-        cur[8][..4].copy_from_slice(&[u.sun_dir[0], u.sun_dir[1], u.sun_dir[2], on]);
+        cur[8][..5].copy_from_slice(&[u.sun_dir[0], u.sun_dir[1], u.sun_dir[2], on, u.sun_ext[0]]);
         for i in 0..(u.num_rects[0] as usize).min(4) {
             for j in 0..3 {
                 cur[9 + i][4 * j..4 * j + 3].copy_from_slice(&u.rects[4 * i + j][..3]);
