@@ -327,7 +327,7 @@ impl RingSet {
                 rs.entries.push(ent);
                 // initial fill: every cell of the window. Slots: CAP_FACTOR × that, over the part of the window
                 // inside the scene bounds (a window starting at the bounds' edge covers more later), and for a
-                // view-limited entry over the part of the window in the dilated frustum; CAP_MIN spare
+                // view-limited entry the share of those probes that any view can hold (view_bound); CAP_MIN spare
                 let e = rs.entries.len() - 1;
                 let ent = &rs.entries[e];
                 let cells: Vec<IVec3> = window_cells(ent.org, ent.dims).collect();
@@ -335,9 +335,15 @@ impl RingSet {
                 let found = rs.snap(sdf, e, &cells);
                 let mut fill = found.len() as f32 * cells.len() as f32 / inside as f32;
                 if let (true, Some(v)) = (limited, view) {
-                    let m = (VIEW_MARGIN + 1.0) * s;
-                    let near = cells.iter().filter(|&&a| v.outside(rs.anchor + (a.as_vec3() + 0.5) * s) <= m).count();
-                    fill *= near as f32 / cells.len() as f32;
+                    // the eye stays within the lag of the window's centre along its moving axes (then the window
+                    // moves), and goes anywhere along an axis the window spans whole
+                    let c = rs.anchor + (ent.org.as_vec3() + 0.5 * ent.dims.as_vec3()) * s;
+                    let shift = Vec3::from_array(std::array::from_fn(|a| {
+                        if ent.moving[a] { (lag + 0.5) * s } else { 0.5 * ent.dims[a] as f32 * s }
+                    }));
+                    let pts: Vec<Vec3> = found.iter().map(|f| f.1).collect();
+                    let most = view_bound(&v, c, shift.length(), &pts, (VIEW_MARGIN + 1.0) * s);
+                    fill *= most as f32 / found.len().max(1) as f32;
                 }
                 let cap = ((fill * CAP_FACTOR) as usize).max(CAP_MIN);
                 let ent = &mut rs.entries[e];
@@ -589,6 +595,41 @@ impl RingSet {
 pub fn parent_entry(e: usize, nls: usize, n: usize) -> Option<usize> {
     let p = if e % nls + 1 < nls { e + 1 } else { e + nls };
     (p < n).then_some(p)
+}
+
+/// The most of the probes at `pts` that a view-limited entry holds at once, for any view direction and any eye within
+/// `shift` of `eye`: refit keeps the probes within `keep` of the view frustum (View::outside, the distance past its
+/// planes). Pushing the planes out by `keep` gives the frustum with its apex moved back along the axis by
+/// keep · max(√(1+τ²)/τ) over the half-angle tangents τ, which lies inside the circular cone with the half-angle of
+/// the frustum's diagonal from that apex; moving the eye adds `shift`. So a view holds at most the probes within that
+/// distance of such a cone from `eye`. The cones of N directions spread over the sphere (a Fibonacci lattice),
+/// widened by more than the angle from any direction to the nearest of them, contain the cone of every direction.
+fn view_bound(v: &View, eye: Vec3, shift: f32, pts: &[Vec3], keep: f32) -> usize {
+    const N: usize = 256;
+    let (tx, ty) = (v.tan_h * v.aspect, v.tan_h);
+    let m = keep * ((1.0 + tx * tx).sqrt() / tx).max((1.0 + ty * ty).sqrt() / ty) + shift;
+    // the farthest any direction lies from its nearest lattice direction is about 0.76 √(4π/N)
+    let alpha = tx.hypot(ty).atan() + (4.0 * std::f32::consts::PI / N as f32).sqrt();
+    // a probe at distance l and angle β off the axis lies within m of the cone when l ≤ m or β ≤ alpha + asin(m / l)
+    let probes: Vec<(Vec3, f32)> = pts
+        .iter()
+        .map(|&p| {
+            let l = p.distance(eye);
+            let a = if l <= m { std::f32::consts::PI } else { alpha + (m / l).asin() };
+            ((p - eye).normalize_or_zero(), if a >= std::f32::consts::PI { -2.0 } else { a.cos() })
+        })
+        .collect();
+    let golden = std::f32::consts::PI * (3.0 - 5f32.sqrt());
+    (0..N)
+        .into_par_iter()
+        .map(|i| {
+            let y = 1.0 - 2.0 * (i as f32 + 0.5) / N as f32;
+            let r = (1.0 - y * y).sqrt();
+            let d = Vec3::new(r * (golden * i as f32).cos(), y, r * (golden * i as f32).sin());
+            probes.iter().filter(|(u, c)| u.dot(d) >= *c).count()
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn sorted(v: &mut Vec<u32>) -> Vec<u32> {

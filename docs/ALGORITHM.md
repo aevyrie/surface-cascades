@@ -128,7 +128,9 @@ merge that finds no probe of a level at a point takes the next level of the stac
 window's edge. Cells that enter are new slots like any
 other (below): every slice is due, so they trace and merge their parents in the frame they enter.
 
-Each window keeps a fixed pool of probe slots (1.25× its first fill, 16 spare at least) and a toroidal cell index
+Each window keeps a fixed pool of probe slots (1.25× its first fill, 16 spare at least; for a view-limited level,
+of the most of that fill any view holds: every view direction, from anywhere the camera can be before the window
+moves, with the refit's margin) and a toroidal cell index
 (world cell a at a mod dims, offset per level in the shaders), so a move frees the slots of the cells that left,
 snaps the cells that entered against the CPU distance field by the same per-cell rule as above (a cell's probe
 depends only on the field at it and at its neighbour along the normal), relinks that level and the levels that
@@ -144,12 +146,11 @@ enough to read them.
 Level entries are numbered stack · levels + level. Every stack's level 0 comes first in the global probe order (they
 carry the light visibility cache, each proving over its own spacing, and the irradiance pass), the others after
 (near-field tiles). Probes of stack j > 0 deep inside box j − 1 (past its band and two cells) update only as linker
-parents. Stack j's top level would have the spacing and direction count of stack j+1's level below its top, and its
-rays would reach the scene diagonal. So below the last stack the top level is empty: stack j's next-to-top level
-merges into stack j+1's next-to-top level instead (same directions, so one parent texel per child texel), whose
-window covers it and whose radiance already carries the far field. Only the last stack's top level traces to the
-scene diagonal. The specular lobe's levels run up to its stack's top; a lobe narrower than that traces its cone to
-the end of the ray. Mover probes merge into stack 0 (its top level, where empty, is stack 1's level of that spacing).
+parents. Every level merges into the next level of its stack; a stack's top level merges into the next stack's top
+level (`rings::parent_entry`: the same directions at twice the spacing, so one parent texel per child texel), whose
+window covers it. Only the last stack's top level traces to the scene diagonal. The specular lobe's levels run up to
+its stack's top; a lobe narrower than that traces its cone to the end of the ray. Mover probes merge into stack 0,
+their top level into the world level of twice its spacing.
 With RINGS=0 a scene whose level-0 grid fits 2²⁴ cells is one fixed stack over its bounds, for identity checks.
 
 ## Near field (per pixel)
