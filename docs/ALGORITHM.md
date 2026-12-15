@@ -292,7 +292,10 @@ the inner half. A point deeper inside solid than the cone's radius blocks the wh
 A rectangle's unoccluded irradiance is Lambert's closed form for a polygon clipped to the receiver's hemisphere; its
 shadow is a cone toward its centre with the penumbra of a disc of the same area. These lights' surfaces are the
 scene's `is_direct_light` ids: rays that hit them drop their emission, so light reaches surfaces only through this
-next-event term. Other emissive geometry is light the cascades gather like any other radiance.
+next-event term. The shadow march passes through them, so near a surface it needs the surface's material id, which
+the baked field takes from one of the 8 voxels around the sample. Where the material ids are baked on the CPU, the
+box of voxels holding a light's id is known, and a sample none of whose 8 voxels lie in it is known to be no light
+without reading them. Other emissive geometry is light the cascades gather like any other radiance.
 
 A light's shadow march returns 0 when its segment from the shading point toward the light's centre passes a point
 deeper inside solid than the cone's radius there. Each cascade-0 probe proves, from the static distance field, which

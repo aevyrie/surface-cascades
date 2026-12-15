@@ -95,8 +95,18 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
 fn shadow_static_d(p: vec3f) -> f32 { return sdf_vol_d(p); }
 const SH_LIP: f32 = 1.;
 fn shadow_dyn(p: vec3f) -> vec2f { return scene_dynamic(p); }
-// material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
-fn shadow_static_id(p: vec3f) -> f32 { return sdf_baked(p).y; }
+// The box of voxel indices that hold a direct light's id (solver.rs light_voxels; every voxel unless the CPU knows
+// them, and id 0 is no light where it is narrower).
+const LIGHT_VOX: array<vec3i, 2> = array<vec3i, 2>(vec3i(0), vec3i(1073741824));
+// material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther). sdf_baked
+// takes it from one of the 8 voxels around p: where none of them lies in LIGHT_VOX it is no light, and id 0 stands for
+// it without reading them.
+fn shadow_static_id(p: vec3f) -> f32 {
+  let b = vec3i(floor((p - frame.sdf_min.xyz) / frame.sdf_min.w - .5));
+  let n = vec3i(textureDimensions(sdf_vol)) - 1;
+  if (any(clamp(b + 1, vec3i(0), n) < LIGHT_VOX[0]) || any(clamp(b, vec3i(0), n) > LIGHT_VOX[1])) { return 0.; }
+  return sdf_baked(p).y;
+}
 
 // Near-trace hits: the static part of map() (d, id), and the normal given the static and dynamic distances at p.
 // When the dynamic SDF (1-Lipschitz) clears the stencil, min(static, dynamic) = static at every tap: static-only taps
