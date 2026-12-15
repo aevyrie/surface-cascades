@@ -50,7 +50,7 @@ fn ltc_lut(l: u32, uv: vec2f) -> vec4f {
              mix(ltc_texel(l, i0 + vec2u(0u, 1u)), ltc_texel(l, i0 + vec2u(1u, 1u)), t.x), t.y);
 }
 
-// ---- from bevy_pbr 0.20.1 render/pbr_lighting.wesl (unchanged) ----
+// ---- from bevy_pbr 0.20.1 render/pbr_lighting.wesl (the clip streams its vertices instead of listing them) ----
 /// Linearly Transformed Cosines (LTC) area light evaluation.
 /// Based on: Heitz et al. 2016, "Real-Time Polygonal-Light Shading with Linearly Transformed Cosines"
 ///
@@ -67,6 +67,19 @@ fn ltc_integrate_edge(v1: vec3<f32>, v2: vec3<f32>) -> f32 {
     return cross(v1, v2).z * theta_sintheta;
 }
 
+// The clipped polygon so far: its first and last emitted vertex (normalized), their count, the edge integrals summed
+struct LtcClip { first: vec3f, last: vec3f, n: i32, sum: f32 }
+fn ltc_emit(v: vec3f, st: ptr<function, LtcClip>) {
+    let u = normalize(v);
+    if ((*st).n == 0) { (*st).first = u; } else { (*st).sum += ltc_integrate_edge((*st).last, u); }
+    (*st).last = u; (*st).n++;
+}
+// one edge (a, b) of the quad: a if above the horizon, then the crossing if the edge crosses it
+fn ltc_clip_edge(a: vec3f, b: vec3f, st: ptr<function, LtcClip>) {
+    if (a.z >= 0.0) { ltc_emit(a, st); }
+    if ((a.z >= 0.0) != (b.z >= 0.0)) { ltc_emit(mix(a, b, a.z / (a.z - b.z)), st); }
+}
+
 fn ltc_integrate_quad(
     N: vec3<f32>,
     V: vec3<f32>,
@@ -80,45 +93,23 @@ fn ltc_integrate_quad(
     let Minv_local = Minv * transpose(mat3x3<f32>(T1, T2, N));
 
     // Transform quad vertices into LTC-distorted space
-    var L: array<vec3<f32>, 4>;
-    L[0] = Minv_local * (points[0] - P);
-    L[1] = Minv_local * (points[1] - P);
-    L[2] = Minv_local * (points[2] - P);
-    L[3] = Minv_local * (points[3] - P);
+    let L0 = Minv_local * (points[0] - P);
+    let L1 = Minv_local * (points[1] - P);
+    let L2 = Minv_local * (points[2] - P);
+    let L3 = Minv_local * (points[3] - P);
 
-    // Clip against z >= 0 hemisphere (at most 5 verts output for a quad)
-    var clipped: array<vec3<f32>, 5>;
-    var n_clipped: i32 = 0;
+    // Clip against z >= 0 hemisphere and sum the edge integrals of the clipped polygon as its vertices are emitted
+    // (ltc_clip_edge), in the same order as bevy's list of up to 5 clipped vertices, without the list
+    var st = LtcClip(vec3f(0.), vec3f(0.), 0, 0.);
+    ltc_clip_edge(L0, L1, &st);
+    ltc_clip_edge(L1, L2, &st);
+    ltc_clip_edge(L2, L3, &st);
+    ltc_clip_edge(L3, L0, &st);
 
-    for (var i = 0i; i < 4i; i++) {
-        let a = L[i];
-        let b = L[(i + 1) % 4];
-        if (a.z >= 0.0) {
-            clipped[n_clipped] = a;
-            n_clipped++;
-        }
-        if ((a.z >= 0.0) != (b.z >= 0.0)) {
-            let t = a.z / (a.z - b.z);
-            clipped[n_clipped] = mix(a, b, t);
-            n_clipped++;
-        }
-    }
-
-    if (n_clipped == 0) {
+    if (st.n == 0) {
         return 0.0;
     }
-
-    for (var i = 0i; i < n_clipped; i++) {
-        clipped[i] = normalize(clipped[i]);
-    }
-
-    // Sum edge integrals over clipped polygon
-    var sum = 0.0;
-    for (var i = 0i; i < n_clipped; i++) {
-        sum += ltc_integrate_edge(clipped[i], clipped[(i + 1) % n_clipped]);
-    }
-
-    return sum;
+    return st.sum + ltc_integrate_edge(st.last, st.first);
 }
 // ---- end of bevy_pbr ----
 
