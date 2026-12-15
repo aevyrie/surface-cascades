@@ -330,6 +330,12 @@ nothing (the march does not skip while it tracks a minimum below the cone's radi
 march spends its steps near the receiver and the occluder instead of on the open stretch between. The proofs run one thread per tile
 and light.
 
+A pixel's direct light and its highlights (`direct_spec`) are shaded in a pass of their own before the view pass, which
+adds them to the pixel's indirect and reflected light (`view.wgsl` `dl_main`). Of the specular lobe the highlights
+need only the end of its traced interval, which the direct pass takes from the cascade's level starts without tracing
+the lobe. Both passes evaluate the same functions on the same G-buffer sample, so the image is the one a single pass
+would give; the shadow marches run in a kernel with a fraction of the view shader's registers, at higher occupancy.
+
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
 quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every
 light, below its surface's horizon too; movers included), refreshed every 4 frames while hits read it and at once when a light moves.

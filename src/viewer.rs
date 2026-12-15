@@ -94,8 +94,10 @@ type ViewSrc = std::sync::Arc<dyn Fn() -> String + Send + Sync>;
 pub struct ViewPasses {
     view_layout: wgpu::BindGroupLayout,
     ov_layout: wgpu::BindGroupLayout,
-    /// view pipelines specialized per (debug view, primary mode), compiled on first use; `view_src` composes the full source with the specialization lines to rewrite
-    view_pipes: std::collections::HashMap<(u32, u32, bool), Pipe<wgpu::ComputePipeline>>,
+    /// view pipelines specialized per (debug view, primary mode), compiled on first use, each with its direct pass
+    /// (view.wgsl dl_main, run before it where DL_PASS holds); `view_src` composes the full source with the
+    /// specialization lines to rewrite
+    view_pipes: std::collections::HashMap<(u32, u32, bool), (Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>)>,
     /// quarter-rate near trace (view.wgsl near_main), compiled with the first view pipeline
     near_pipe: Option<Pipe<wgpu::ComputePipeline>>,
     /// screen-tile shadow clearance (view.wgsl tile_main, tile_light_main, tile_mask_main), compiled with the first view pipeline
@@ -245,6 +247,8 @@ impl ViewPasses {
             });
             let s = source.clone();
             let pipe = compute_pipeline(device, "view", move || s(), &[&solver.g0_layout, &self.view_layout]);
+            let s = source.clone();
+            let dl = compute_pipeline_entry(device, "direct light", move || s(), "dl_main", &[&solver.g0_layout, &self.view_layout]);
             if self.tile_pipe.is_none() {
                 let (s, s2, s3) = (source.clone(), source.clone(), source.clone());
                 self.tile_pipe = Some([
@@ -257,7 +261,7 @@ impl ViewPasses {
                 self.near_pipe = Some(compute_pipeline_entry(device, "near trace", move || source(), "near_main", &[&solver.g0_layout, &self.view_layout]));
             }
             info!("view pipeline (debug {}, primary {}{}) compiled in {:.0} ms", key.0, key.1, if b { ", B" } else { "" }, t0.elapsed().as_secs_f64() * 1e3);
-            self.view_pipes.insert(key, pipe);
+            self.view_pipes.insert(key, (pipe, dl));
         }
     }
 
@@ -412,8 +416,17 @@ impl ViewPasses {
         }
         {
             let b = self.view_b;
+            let Some((pipe, dl)) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b)) else { return };
+            let (Some(pipe), Some(dl)) = (pipe.get(), dl.get()) else { return };
+            // the direct pass (view.wgsl DL_PASS: shaded views on the G-buffer)
+            if f.primary == 2 && !self.sh_count && (f.debug == 0 || f.debug == 4) {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("direct light"), timestamp_writes: timer.writes(if b { "direct light B" } else { "direct light" }) });
+                pass.set_pipeline(&dl);
+                pass.set_bind_group(0, &solver.g0, &[]);
+                pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
+                pass.dispatch_workgroups(t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1);
+            }
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("view"), timestamp_writes: timer.writes(if b { "view B" } else { "view" }) });
-            let Some(pipe) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b)).and_then(Pipe::get) else { return };
             pass.set_pipeline(&pipe);
             pass.set_bind_group(0, &solver.g0, &[]);
             pass.set_bind_group(1, &t.bg_view[self.cur], &[]);

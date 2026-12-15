@@ -11,8 +11,10 @@ struct ViewU {
 }
 @group(1) @binding(2) var<uniform> vu: ViewU;
 // View scratch, in res.x*res.y (npx) pixel units:
-//   [0, 2 npx)   near-trace history, two halves: read half vu.misc.w, write the other
+//   [0, 2 npx)   near-trace history, two halves: read half vu.misc.w, write the other (until the view pass writes
+//                it, the direct pass's irradiance: dl_main)
 //   [2, 3 npx)   SURF: this frame's surface per pixel for the near pass (pn, packed normal); pn.x = 1e30: none
+//                (until the view pass writes it, the direct pass's highlights)
 //   [3 npx, +2 per quad)  NEAR: near_main's result per 2x2 quad: (E, occ), (the traced pixel's pn, packed normal)
 @group(1) @binding(3) var<storage, read_write> hist: array<vec4f>;
 // raster G-buffer (mesh scenes): (pos, id), (n, valid), (albedo, textured)
@@ -192,15 +194,35 @@ fn lobe_beyond(b: i32, k: i32, p: vec3f, n: vec3f, R: vec3f) -> vec3f {
   if (b + k > stack_top(b)) { return sky(R); }
   return rad_level(b + k, p, n, R);
 }
+// The lobe's fractional level lf (lobes wider than level 0's texel: lf <= -1, irradiance only)
+fn lobe_lf(rough: f32) -> f32 { let a = rough * rough; return log2(.89 / max(2.5 * a, .01)); }
+// The end of the lobe's traced interval at p: the ring stack at p and, across its band, the next (weight rp.y); in each
+// the start of the lobe's fractional level, blended between the two levels around it (0: nothing traced). Reads
+// uniforms only: the direct pass (dl_main) evaluates it for direct_spec, spec_radiance for its cone.
+fn lobe_t_end(p: vec3f, rough: f32) -> f32 {
+  let lf = lobe_lf(rough);
+  if (lf <= -1. || frame.refl <= .5) { return 0.; }
+  let rp = ring_pick(p); let lod = lod_level(p);
+  var te = 0.;
+  for (var t = 0; t < 2; t++) {
+    if (t == 1 && rp.y <= .001) { continue; }
+    let ws = select(select(1. - rp.y, 1., rp.y <= .001), rp.y, t == 1);
+    let j = i32(rp.x) + t; let b = j * nls(); let nl = stack_top(b) - b + 1;
+    let lc = clamp(lf, lod - f32(j), f32(nl));
+    let c0 = i32(floor(lc)); let fr = lc - f32(c0); let c1 = min(c0 + 1, nl);
+    te += ws * mix(lobe_start(b, c0), lobe_start(b, c1), fr);
+  }
+  return te;
+}
 fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
-  let a = rough * rough; let lobe = max(2.5 * a, .01);
-  let lf = log2(.89 / lobe);
+  let a = rough * rough;
+  let lf = lobe_lf(rough);
   if (lf <= -1.) { return irr_at(p, n, false) / PI; }
   // the ring stack at p and, across its band, the next (weight rp.y); in each the lobe's fractional level, its
-  // merged radiance beyond blended between the two levels and the cone's end with it. Up to four (stack, level)
-  // terms through one lobe_beyond call site (GPU compilers inline every call); one cone, to the blended end.
+  // merged radiance beyond blended between the two levels. Up to four (stack, level) terms through one lobe_beyond
+  // call site (GPU compilers inline every call); one cone, to the blended end (lobe_t_end).
   let rp = ring_pick(p); let lod = lod_level(p);
-  var Lb = vec3f(0.); var te = 0.;
+  var Lb = vec3f(0.);
   for (var q = 0; q < 4; q++) {
     let t = q >> 1u; let hi = (q & 1) == 1;
     if (t == 1 && rp.y <= .001) { continue; }
@@ -208,12 +230,11 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
     let j = i32(rp.x) + t; let b = j * nls(); let nl = stack_top(b) - b + 1;
     let lc = clamp(lf, lod - f32(j), f32(nl));
     let c0 = i32(floor(lc)); let fr = lc - f32(c0); let c1 = min(c0 + 1, nl);
-    if (!hi) { te += ws * mix(lobe_start(b, c0), lobe_start(b, c1), fr); }
     if (hi && fr <= .001) { continue; }
     Lb += ws * select(select(1. - fr, 1., fr <= .001), fr, hi) * lobe_beyond(b, select(c0, c1, hi), p, n, R);
   }
   var L = Lb;
-  let t_end = select(0., te, frame.refl > .5);
+  let t_end = lobe_t_end(p, rough);
   g_lobe_t = t_end;
   if (t_end > 0.) {
     let ro = p + n * .01; let tc = 1.25 * a;
@@ -517,31 +538,45 @@ const DIRECT_ONLY: bool = (VSKIP & 16384u) != 0u;
 // are evaluated there. Its shadow rays start px_lift() above it, since the distance field they march may place the
 // surface up to half a voxel (frame.bias) off; the probe and near-field lookups use the offset point pn.
 fn px_lift() -> f32 { return frame.bias + SH_LIFT + skin_lift(); }
-fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>) -> vec3f {
-  var mat = material(p, id);
-  if (g_has_alb) { mat.alb = g_alb; }
-  let pn = p + n * (frame.bias + skin_lift());   // primary hits are on the exact surface; the GI/shadow field may be offset by ~½ voxel
-  let gi = !DIRECT_ONLY && frame.gi != 0u;
-  var E = vec3f(0.);
-  if (!DIRECT_ONLY) { E = near_indirect(p, pn, n); }
-  if (!gi) { E = vec3f(0.); }
-  // the lights proved clear for the pixel's whole tile (tile_light_main) take shadow factor 1 instead of a march; the
-  // others' marches skip the stretch the tile's proof covered
+// Direct light at the pixel's surface point, recording its shadow factors (g_vis) for direct_spec. The lights proved
+// clear for the pixel's whole tile (tile_light_main) take shadow factor 1 instead of a march; the others' marches skip
+// the stretch the tile's proof covered.
+fn direct_px(p: vec3f, n: vec3f) -> vec3f {
   if (PRIMARY == 2u) {
     let px = vec2u(g_di % u32(frame.res.x), g_di / u32(frame.res.x)); let k = tile_at(px);
     g_vis_use = tile_mask(px); g_vis_in = vec4u(0xffffffffu);
     g_sh_skip = array<vec4f, 8>(hist[k + 5u], hist[k + 6u], hist[k + 7u], hist[k + 8u], hist[k + 9u], hist[k + 10u], hist[k + 11u], hist[k + 12u]);
   }
-  g_vis_rec = true; E += direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u; g_sh_skip = array<vec4f, 8>();
+  g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u; g_sh_skip = array<vec4f, 8>();
+  return E;
+}
+fn lambert(mat: Material) -> bool { return (mat.metal < .01 && mat.rough > .95) || (VSKIP & 16u) != 0u; }
+fn surf_mat(p: vec3f, id: f32) -> Material { var mat = material(p, id); if (g_has_alb) { mat.alb = g_alb; } return mat; }
+// The direct pass (dl_main) shades the pixel's direct light and its highlights on its own, before the view pass, which
+// reads them (g_dl_e, g_dl_s): the shadow marches then run in a kernel of their own, with the occupancy of its smaller
+// register footprint. Shaded views on the raster G-buffer only (the --vskip count statistics stay in the view pass).
+const DL_PASS: bool = PRIMARY == 2u && !SH_COUNT && (DBG == 0u || DBG == 4u);
+var<private> g_dl_e: vec3f;   // the direct pass's direct irradiance
+var<private> g_dl_s: vec3f;   // and highlights (direct_spec)
+fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>) -> vec3f {
+  let mat = surf_mat(p, id);
+  let pn = p + n * (frame.bias + skin_lift());   // primary hits are on the exact surface; the GI/shadow field may be offset by ~½ voxel
+  let gi = !DIRECT_ONLY && frame.gi != 0u;
+  var E = vec3f(0.);
+  if (!DIRECT_ONLY) { E = near_indirect(p, pn, n); }
+  if (!gi) { E = vec3f(0.); }
+  if (DL_PASS) { E += g_dl_e; } else { E += direct_px(p, n); }
   *spec_out = vec3f(0.);
-  if ((mat.metal < .01 && mat.rough > .95) || (VSKIP & 16u) != 0u) { return mat.em + mat.alb / PI * E; }   // plain Lambert
+  if (lambert(mat)) { return mat.em + mat.alb / PI * E; }   // plain Lambert
   let V = -rd; let NoV = max(dot(n, V), 1e-3);
   let F0 = mix(vec3f(.04), mat.alb, mat.metal);
   let ab = env_brdf(mat.rough, NoV); let spec_w = F0 * ab.x + ab.y;
   let kd = mat.alb * (1. - mat.metal) * (1. - (.04 * ab.x + ab.y));               // energy left for the diffuse lobe
   var Li = vec3f(0.);
   if (gi) { Li = spec_radiance(pn, n, reflect(rd, n), mat.rough); }
-  *spec_out = spec_w * Li + direct_spec(p, n, V, F0, mat.rough);
+  var Sd: vec3f;
+  if (DL_PASS) { Sd = g_dl_s; } else { Sd = direct_spec(p, n, V, F0, mat.rough); }
+  *spec_out = spec_w * Li + Sd;
   return mat.em + kd / PI * E + *spec_out;
 }
 fn hue(h: f32) -> vec3f { return clamp(abs(fract(h + vec3f(0., 2. / 3., 1. / 3.)) * 6. - 3.) - 1., vec3f(0.), vec3f(1.)); }
@@ -559,8 +594,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let di = gid.y * u32(res.x) + gid.x;
   g_px = vec2f(f32(gid.x) + .5, res.y - f32(gid.y) - .5);   // gl_FragCoord convention (y up) for the noise
   g_di = di;
-  if (vu.near_dist.y > .5) { hist[2u * npx() + di] = vec4f(1e30); }   // near_indirect overwrites when it uses the near field
   let hit = primary_hit(eye, rd, pix);
+  // the direct pass's results, in slots this pass overwrites below (the history half it writes, SURF)
+  if (DL_PASS && hit.ok) { g_dl_e = hist[(1u - vu.misc.w) * npx() + di].rgb; g_dl_s = hist[2u * npx() + di].rgb; }
+  if (vu.near_dist.y > .5) { hist[2u * npx() + di] = vec4f(1e30); }   // near_indirect overwrites when it uses the near field
   if (!hit.ok) {
     let cs = select(vec3f(.05, 0., .05), sky(rd), DBG == 0u);
     textureStore(out_tex, pix, vec4f(tonemap(cs), 1.));
@@ -598,6 +635,29 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   else { textureStore(out_tex, pix, vec4f(tonemap(c), 1.)); }
   hdr[di] = vec4f(c, t);   // w = view depth (overlay depth test)
   hist[(1u - vu.misc.w) * u32(res.x * res.y) + di] = g_hist;
+}
+
+// The direct pass (DL_PASS): per pixel, direct_px and direct_spec as shade evaluates them (direct_spec's lights beyond
+// the lobe's traced interval, which lobe_t_end gives without the cone), into the view scratch slots the view pass
+// reads first and then overwrites: the irradiance in the history half it writes, the highlights in SURF.
+@compute @workgroup_size(8, 8)
+fn dl_main(@builtin(global_invocation_id) gid: vec3u) {
+  let res = frame.res;
+  if (f32(gid.x) >= res.x || f32(gid.y) >= res.y) { return; }
+  let rd = cam_dir(vec2f(gid.xy) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
+  let di = gid.y * u32(res.x) + gid.x; g_di = di;
+  let hit = primary_hit(frame.eye.xyz, rd, vec2i(gid.xy));
+  if (!hit.ok) { return; }
+  let p = hit.p; let n = hit.n; let mat = surf_mat(p, hit.id);
+  let E = direct_px(p, n);
+  var Sd = vec3f(0.);
+  if (!lambert(mat)) {
+    let gi = !DIRECT_ONLY && frame.gi != 0u;
+    g_lobe_t = select(0., lobe_t_end(p + n * (frame.bias + skin_lift()), mat.rough), gi);
+    Sd = direct_spec(p, n, -rd, mix(vec3f(.04), mat.alb, mat.metal), mat.rough);
+  }
+  hist[(1u - vu.misc.w) * npx() + di] = vec4f(E, 0.);
+  hist[2u * npx() + di] = vec4f(Sd, 0.);
 }
 
 // Screen tiles of 8x8 pixels (lookup.wgsl tile_light): per tile, after the near-trace quads in the view scratch, 14
