@@ -19,11 +19,11 @@ struct RefU {
   seed: u32, max_depth: i32, rr_depth: i32, jitter: u32,
   t_max: f32, _p0: f32, _p1: f32, _p2: f32,
 }
-const RF_MAXMV: u32 = 8u;
+const RF_MAXMV: u32 = 32u;
 struct RefG {
   mesh: vec4u,                      // has static mesh, mesh materials, base-colour texture size, mesh movers
   offs: vec4u,                      // geo offsets: material table, static BVH nodes, static triangles
-  mv: array<vec4f, 32>,             // per mover: local-from-world rows (3), (node off bits, tri off bits, on, material id)
+  mv: array<vec4f, 128>,            // per mover: local-from-world rows (3), (node off bits, tri off bits, on, material id)
 }
 @group(1) @binding(0) var<storage, read_write> acc: array<vec4f>;
 @group(1) @binding(1) var<uniform> ru: RefU;

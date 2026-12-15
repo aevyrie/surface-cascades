@@ -1,7 +1,7 @@
 # Algorithm
 
 What each part computes, the approximation it makes, and the error that approximation introduces. A change to the
-renderer names the error term it reduces (E1–E11 below) and shows it against the path-traced reference:
+renderer names the error term it reduces (E1–E12 below) and shows it against the path-traced reference:
 `tools/qgate.py` (relL1, gradL1 and the brightness ratio per view of the scene set) and `tools/invariants.py`.
 
 ## Quantity estimated
@@ -21,8 +21,8 @@ The scene is a signed distance field (SDF): `scene_static` ∪ `scene_dynamic` f
 rays sphere-trace an approximation of it: a baked volume of voxel size h (the scene's glTF mesh at h = s₀/1.5625,
 what the level-0 probes resolve; empty space that reaches none of the scene's probe volumes, such as the outside of
 a closed shell, is baked solid, as is space between coincident faces of touching solids; the analytic furnace test baked from its SDF), or a clipmap of mesh fields. Primary visibility is
-exact: the raster G-buffer for meshes, moving ones drawn from their own triangles at the current pose (analytic SDF
-tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A pixel's surface point
+exact: the raster G-buffer for meshes, moving ones drawn from their own triangles at the current pose, skinned ones
+skinned in the vertex stage (analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A pixel's surface point
 and shading normal are the mesh's: its position and interpolated vertex normal.
 
 - **E1, SDF approximation.** Hits and normals are off by O(h). Walls thinner than about 2h open or close, which
@@ -173,6 +173,35 @@ at quarter rate.
 Movers carry their own level-0 probes in the object's frame (`movers.rs`). Their intervals run up to the start of
 the world level they merge into, and they are re-linked to world parents every frame. A mover that reflects nothing
 (every material black, such as a moving sphere light) gets no probes: its radiance is its emission.
+
+**Skinned meshes** (glTF skins, `skin.rs`) are seen two ways. Primary visibility rasterizes the mesh itself with
+linear-blend skinning in the vertex stage (`raster.wgsl` `vs_skin`): each vertex is Σ wⱼ Mⱼ v with Mⱼ the joint's
+world transform from the animation times its inverse bind matrix, so the image has the exact skinned surface.
+Everything else (secondary rays, shadows, the near field, the in-app reference) sees rigid segments: at load each
+triangle goes to its dominant joint (the largest weight summed over its vertices); a segment with under 1% of the
+surface area, and while there are more than 24 the smallest, joins its nearest ancestor joint's segment; each
+segment's cuts are closed by a fan per boundary loop, and the segment is baked once, in its joint's bind frame, as a
+mesh mover posed each frame by its joint's world transform. The segments carry no probes: pixels on the skinned mesh
+read the world probes around it (object-space probes on 15 segments cost about 40 ms per frame).
+
+The segments are read through a skin volume (`skin_vol.wgsl`): a world-aligned 3D texture at twice the segments' finest
+field voxel (the world's voxel), sized at load for the rest pose's segment spheres with 25% slack and 0.25 m margin, placed each frame
+around the posed spheres (its voxels grow when a pose needs more room) and rewritten whenever a segment moves. A
+voxel holds the distance to the nearest segment, so any read of the skin is one trilinear sample however many
+segments there are; outside the volume the read is max(o, d(l) − o), with l the nearest point of the volume and
+o = |p − l|, a lower bound continuous with the inside. The skin has one material, its first segment's. A segment's
+distance at a voxel is continuous in space (a jump shows in soft shadows and the near field as contour lines): it is
+its field within 0.125 m of the field box, the box distance beyond 0.25 m, its bounding sphere's distance beyond
+0.5 m from the sphere, and blended linearly across 0.125–0.25 m and 0.25–0.5 m (each a lower bound, so every blend
+is too). A pixel on the skinned mesh (the G-buffer marks it) starts its shadow rays and lookups farther out along the
+normal by the segments' largest vertex offset from the skinned mesh at the current pose (computed each frame from the
+joint matrices), so they start outside the segments. Scenes without skins compile none of this (`SKIN` in
+`fields.wgsl`, set per scene).
+
+- **E12, joint approximation.** A segment moves rigidly with one joint, while the skinned surface near a joint
+  blends several. Bending a joint by θ opens a wedge on the outside of the bend and overlaps the segments on the
+  inside; the gap at a limb of radius r is up to about r·θ wide. Shadows, occlusion and bounce from the skinned mesh
+  carry that error; its own image does not. The skin volume adds its trilinear error at its voxel (the world's).
 
 ## Scheduling and time
 

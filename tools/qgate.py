@@ -61,6 +61,8 @@ GLB = {"cornell-glb": ("cornell", "front"), "test-room-glb": ("test-room", "main
        "city-rooftop": ("city", "rooftop"),
        "window-room-glb": ("window-room", "main"), "house-glb": ("house", "main"), "gallery-glb": ("gallery", "main"),
        "leak-closed-glb": ("gi-showcase", "leak", 6500), "sphere-glb": ("cornell", "sphere", 0),
+       # a skinned character walking in place (tools/scenes/character.py)
+       "character-glb": ("character", "main"),
        # the scaling benchmark: one ground slab of each size (tools/scenes/plane.py)
        **{f"plane-{16 << i}": (f"plane-{16 << i}", "main") for i in range(9)}}
 # the zoo's stations (tools/scenes/zoo.py): zoo-<slug> -> camera <number>-<slug>, outside the default gate

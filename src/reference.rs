@@ -45,7 +45,7 @@ const CALIB: u32 = 15;
 /// the loop: with throughput-driven roulette (survival <= .95) a path reaches it with probability < .95^1000.
 pub const MAX_DEPTH: i32 = 1024;
 /// mesh movers traced by the reference (RefG.mv)
-const MAX_MV: usize = 8;
+const MAX_MV: usize = 32;
 
 /// What the reference needs from the scene beyond the shared group 0: its WGSL and its mesh movers.
 pub struct RefScene {

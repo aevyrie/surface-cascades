@@ -151,8 +151,9 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
             println!("mat {i:>3} {:<28} alb {:.3?} rough {:.3} metal {:.3}", m.name, m.albedo.to_array(), m.rough, m.metal);
         }
     }
-    let raster_movers: Vec<_> = scene.movers.iter().filter_map(|m| Some(((m.mesh?)(), m.pose))).take(crate::raster::MAX_MV).collect();
-    let raster = Some(crate::raster::RasterData::from_mesh(&mesh, &raster_movers));
+    // skin segments aren't drawn: the raster draws the skinned mesh itself
+    let raster_movers: Vec<_> = scene.movers.iter().filter(|m| !m.skin).filter_map(|m| Some(((m.mesh?)(), m.pose))).take(crate::raster::MAX_MV).collect();
+    let raster = Some(crate::raster::RasterData::from_mesh(&mesh, &raster_movers, crate::scenes::gltf_scene::skin_raster()));
     if o.mode == "clipmap" {
         let mut p = clipmap_provider(scene, &mesh, &outside, o);
         p.mesh_mats = mesh_mats;
@@ -211,7 +212,7 @@ fn add_mesh_movers(lib: &mut FieldLib, scene: &Scene, ht: f32) -> Vec<(MeshMover
             let u = uniq.iter().position(|u| u.0 == m.mesh.unwrap() as usize).unwrap();
             let (f, (lo, hi)) = (fields[u], ext[u]);
             let inst = lib.add_instance(f, bevy::math::Mat3::IDENTITY, Vec3::ZERO, true);
-            (MeshMover::new(f, inst, m.mat, m.pose), i, Bounds { min: lo, size: hi - lo })
+            (MeshMover::new(f, inst, m.mat, m.pose, m.skin), i, Bounds { min: lo, size: hi - lo })
         })
         .collect()
 }

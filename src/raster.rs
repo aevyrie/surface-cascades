@@ -3,7 +3,8 @@
 //! textured base colour into three targets (position rgba32f, normal and albedo rgba16f: WebGPU's 32 bytes per sample)
 //! that the view pass reads per pixel.
 //! Mesh movers are drawn too, from their triangles in their own frame, posed every frame (RasterU.mv): every
-//! surface the view shades has the mesh's own position and interpolated normal.
+//! surface the view shades has the mesh's own position and interpolated normal. Skinned meshes (skin.rs) are drawn
+//! last, opaque, by `vs_skin`: linear-blend skinning by the joint matrices of the frame (`set_joints`).
 //! Base-colour textures: one sRGB 2D array, every image resized to a common square size (512/256/128 by count),
 //! mipmapped on the CPU, anisotropic filtering.
 
@@ -53,11 +54,14 @@ pub struct RasterData {
     /// texture array: layer size, mip chain per layer (RGBA8 sRGB)
     pub tex_size: u32,
     pub layers: Vec<Vec<Vec<u8>>>,
+    /// the scene's skinned meshes
+    pub skin: Option<crate::skin::SkinRaster>,
 }
 
 impl RasterData {
-    /// `movers`: the mesh movers' triangles in their own frame and their poses (at most MAX_MV).
-    pub fn from_mesh(m: &TriMesh, movers: &[(MeshSrc, fn(&SceneTime) -> Pose)]) -> Self {
+    /// `movers`: the mesh movers' triangles in their own frame and their poses (at most MAX_MV); `skin`: the skinned
+    /// meshes.
+    pub fn from_mesh(m: &TriMesh, movers: &[(MeshSrc, fn(&SceneTime) -> Pose)], skin: Option<crate::skin::SkinRaster>) -> Self {
         let t0 = bevy::platform::time::Instant::now();
         // smooth normals (area-weighted) where the file has none
         let mut sn = vec![Vec3::ZERO; m.positions.len()];
@@ -232,7 +236,7 @@ impl RasterData {
             mv_tris.len()
         );
         let mv_poses = movers.iter().map(|m| m.1).collect();
-        Self { vp, vn, vmat, index, mats, tex_size: s, layers, n_opaque, clusters, n_tri, mv_tri, mv_poses }
+        Self { vp, vn, vmat, index, mats, tex_size: s, layers, n_opaque, clusters, n_tri, mv_tri, mv_poses, skin }
     }
 }
 
@@ -269,6 +273,10 @@ pub struct RasterPass {
     draw: Vec<(u32, u32)>,
     /// base-colour texture array (shared with the path-traced reference)
     pub base_tex: wgpu::TextureView,
+    /// skinned meshes: vertices drawn (3 per triangle), skinning matrices, pipeline
+    skin_n: u32,
+    joints: wgpu::Buffer,
+    skin_pipe: Option<Pipe<wgpu::RenderPipeline>>,
 }
 
 pub struct GBuffer {
@@ -334,6 +342,9 @@ impl RasterPass {
                 count: None,
             },
             wgpu::BindGroupLayoutEntry { binding: 6, visibility: fs, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            buf(7, vs),
+            buf(8, vs),
+            buf(9, vs),
         ];
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("raster"), entries: &entries });
         let u = uniform_init(device, "raster u", &RasterU::zeroed());
@@ -342,6 +353,11 @@ impl RasterPass {
         let tri = storage_init(device, "raster vmat", &d.vmat);
         let ib = wgpu::util::DeviceExt::create_buffer_init(device, &wgpu::util::BufferInitDescriptor { label: Some("raster index"), contents: bytemuck::cast_slice(&d.index), usage: wgpu::BufferUsages::INDEX });
         let mats = storage_init(device, "raster mats", &d.mats);
+        // skinned meshes (one-element placeholders without)
+        let sk = d.skin.clone().unwrap_or_default();
+        let skin_vtx = storage_init(device, "raster skin vtx", if sk.vtx.is_empty() { &[[0f32; 4]][..] } else { &sk.vtx[..] });
+        let skin_idx = storage_init(device, "raster skin idx", if sk.idx.is_empty() { &[0u32][..] } else { &sk.idx[..] });
+        let joints = storage_init(device, "raster joints", &vec![bevy::math::Mat4::IDENTITY.to_cols_array(); sk.joints.max(1)][..]);
         // texture array (1×1 white placeholder when the mesh has no base-colour textures)
         let (s, nl, mips) = if d.layers.is_empty() { (1, 1, 1) } else { (d.tex_size, d.layers.len() as u32, d.layers[0].len() as u32) };
         let mut data = vec![];
@@ -392,40 +408,64 @@ impl RasterPass {
                 mats.as_entire_binding(),
                 wgpu::BindingResource::TextureView(&tv),
                 wgpu::BindingResource::Sampler(&samp),
+                skin_vtx.as_entire_binding(),
+                skin_idx.as_entire_binding(),
+                joints.as_entire_binding(),
             ],
         );
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("raster"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+        let mk_pipe = move |device: &wgpu::Device, module: &wgpu::ShaderModule, label: &str, vs: &str, fs: &str| {
+            let target = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState { module, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState { module, entry_point: Some(fs), compilation_options: Default::default(), targets: &GBUF_FORMATS.map(target) }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let skin_pipe = d.skin.is_some().then(|| {
+            let mk = mk_pipe.clone();
+            Pipe::new(device, "raster skin", || src("raster.wgsl").to_string(), move |device, module| mk(device, module, "raster skin", "vs_skin", "fs_skin"))
+        });
         let pipes = Pipe::new(device, "raster", || src("raster.wgsl").to_string(), move |device, module| {
-            let mk = |label: &str, fs: &str, write: bool, cmp: wgpu::CompareFunction, mask: wgpu::ColorWrites| {
-                let target = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: mask });
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&pl),
-                    vertex: wgpu::VertexState { module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-                    primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: wgpu::TextureFormat::Depth32Float,
-                        depth_write_enabled: Some(write),
-                        depth_compare: Some(cmp),
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }),
-                    multisample: Default::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module,
-                        entry_point: Some(fs),
-                        compilation_options: Default::default(),
-                        targets: &GBUF_FORMATS.map(target),
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
-            use wgpu::{ColorWrites as CW, CompareFunction as C};
-            (mk("raster opaque", "fs_opaque", true, C::Less, CW::ALL), mk("raster masked", "fs", true, C::Less, CW::ALL))
+            (mk_pipe(device, module, "raster opaque", "vs", "fs_opaque"), mk_pipe(device, module, "raster masked", "vs", "fs"))
         });
         let all = vec![(0, d.n_tri)];
-        Self { pipes, bg, u, ib, n_tri: d.n_tri, n_opaque: d.n_opaque, mv_tri: d.mv_tri, mv_poses: d.mv_poses.clone(), clusters: d.clusters.clone(), draw: all, base_tex: tv.clone() }
+        Self {
+            pipes,
+            bg,
+            u,
+            ib,
+            n_tri: d.n_tri,
+            n_opaque: d.n_opaque,
+            mv_tri: d.mv_tri,
+            mv_poses: d.mv_poses.clone(),
+            clusters: d.clusters.clone(),
+            draw: all,
+            base_tex: tv.clone(),
+            skin_n: sk.idx.len() as u32,
+            joints,
+            skin_pipe,
+        }
+    }
+
+    /// The skinning matrices at time t (joint world × inverse bind, gltf_scene::skin_matrices).
+    pub fn set_joints(&self, queue: &wgpu::Queue, t: &SceneTime) {
+        if self.skin_n > 0 {
+            let a: Vec<[f32; 16]> = crate::scenes::gltf_scene::skin_matrices(t).iter().map(|m| m.to_cols_array()).collect();
+            queue.write_buffer(&self.joints, 0, bytemuck::cast_slice(&a));
+        }
     }
 
     /// The movers' world-from-local rows at time t (RasterU.mv).
@@ -479,6 +519,10 @@ impl RasterPass {
         pass.set_pipeline(&pipe_masked);
         for &(a, b) in masked.iter().chain([&mv_masked]) {
             if skip != "masked" && b > a { pass.draw_indexed(3 * a..3 * b, 0, 0..1); }
+        }
+        if let Some(p) = self.skin_pipe.as_ref().and_then(|p| p.get()) {
+            pass.set_pipeline(&p);
+            pass.draw(0..self.skin_n, 0..1);
         }
     }
 

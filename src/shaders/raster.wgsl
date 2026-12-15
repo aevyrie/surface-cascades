@@ -1,5 +1,5 @@
-// Mesh G-buffer by vertex pulling: the static mesh in world space, and the mesh movers' triangles in their own frame,
-// posed by mv (raster.rs).
+// Mesh G-buffer by vertex pulling: the static mesh in world space, the mesh movers' triangles in their own frame,
+// posed by mv, and skinned meshes by linear-blend skinning (vs_skin) (raster.rs).
 // proj: tan_h, aspect, near, far; jit.xy: TAA offset (NDC); mv: per mover (raster.rs MAX_MV = 8), world-from-local
 // rows (zero while it is off)
 struct RasterU { eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f, proj: vec4f, jit: vec4f, mv: array<vec4f, 24> }
@@ -10,6 +10,11 @@ struct RasterU { eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f, proj: vec4f, jit: 
 @group(0) @binding(4) var<storage, read> mats: array<vec4f>;   // 2 per material: baseColorFactor, (layer or -1, alpha cutoff or -1, -, -)
 @group(0) @binding(5) var base_tex: texture_2d_array<f32>;
 @group(0) @binding(6) var base_samp: sampler;
+// skinned meshes (skin.rs): 5 per vertex: (pos, u), (normal, v), joints, weights, (material, -, -, -) in the bind pose;
+// 3 vertex indices per triangle; this frame's skinning matrices (joint world × inverse bind)
+@group(0) @binding(7) var<storage, read> skin_vtx: array<vec4f>;
+@group(0) @binding(8) var<storage, read> skin_idx: array<u32>;
+@group(0) @binding(9) var<storage, read> joints: array<mat4x4f>;
 
 struct VOut { @builtin(position) pos: vec4f, @location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) @interpolate(flat) mat: u32 }
 
@@ -24,9 +29,23 @@ fn vs(@builtin(vertex_index) k: u32) -> VOut {
     o.p = vec3f(dot(r0.xyz, a.xyz) + r0.w, dot(r1.xyz, a.xyz) + r1.w, dot(r2.xyz, a.xyz) + r2.w);
     o.n = vec3f(dot(r0.xyz, b.xyz), dot(r1.xyz, b.xyz), dot(r2.xyz, b.xyz));
   }
-  let d = o.p - ru.eye.xyz; let w = dot(d, ru.fw.xyz);
+  o.pos = project(o.p);
+  return o;
+}
+fn project(p: vec3f) -> vec4f {
+  let d = p - ru.eye.xyz; let w = dot(d, ru.fw.xyz);
   let n = ru.proj.z; let f = ru.proj.w;
-  o.pos = vec4f(dot(d, ru.rt.xyz) / (ru.proj.x * ru.proj.y) + ru.jit.x * w, dot(d, ru.up.xyz) / ru.proj.x + ru.jit.y * w, (w - n) * f / (f - n), w);
+  return vec4f(dot(d, ru.rt.xyz) / (ru.proj.x * ru.proj.y) + ru.jit.x * w, dot(d, ru.up.xyz) / ru.proj.x + ru.jit.y * w, (w - n) * f / (f - n), w);
+}
+// linear-blend skinning: Σ wⱼ Mⱼ applied to the bind-pose position and normal
+@vertex
+fn vs_skin(@builtin(vertex_index) k: u32) -> VOut {
+  let v = 5u * skin_idx[k];
+  let a = skin_vtx[v]; let b = skin_vtx[v + 1u]; let j = vec4u(skin_vtx[v + 2u]); let w = skin_vtx[v + 3u];
+  let M = joints[j.x] * w.x + joints[j.y] * w.y + joints[j.z] * w.z + joints[j.w] * w.w;
+  var o: VOut;
+  o.p = (M * vec4f(a.xyz, 1.)).xyz; o.n = (M * vec4f(b.xyz, 0.)).xyz; o.uv = vec2f(a.w, b.w); o.mat = u32(skin_vtx[v + 4u].x);
+  o.pos = project(o.p);
   return o;
 }
 
@@ -46,6 +65,9 @@ fn fs(v: VOut) -> FOut {
 // opaque triangles (sorted first, see raster.rs): no discard, so early depth / HSR stay on
 @fragment
 fn fs_opaque(v: VOut) -> FOut { return shade(v, base(v)); }
+// skinned meshes: the normal's w = 2 marks the pixel as on a skinned mesh (view.wgsl g_skin)
+@fragment
+fn fs_skin(v: VOut) -> FOut { var o = shade(v, base(v)); o.o1.w = 2.; return o; }
 
 fn shade(v: VOut, tx: vec4f) -> FOut {
   let f = mats[2u * v.mat]; let x = mats[2u * v.mat + 1u];

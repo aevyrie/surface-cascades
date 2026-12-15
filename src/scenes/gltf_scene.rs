@@ -16,15 +16,23 @@
 //! The tagged lights' materials are the scene's `is_direct_light` ids (mesh material index = SDF material id).
 //! Nodes that an animation targets are movers (mesh movers: their triangles in the node's frame, posed each frame
 //! from the glTF animation that Bevy plays, gltf_anim.rs); a tagged sphere light among them moves with its node.
-//! Everything else is static geometry (mesh.rs leaves the animated nodes out).
+//! Skinned meshes (glTF skins, skin.rs) are drawn skinned by the raster pass from the joint matrices of the same
+//! animation, and are otherwise rigid segments, one per dominant joint, each a mesh mover posed by its joint; the
+//! segments are the last movers.
+//! Everything else is static geometry (mesh.rs leaves the animated nodes and the skinned meshes out).
 
 use super::*;
 use crate::fields::MeshSrc;
 use bevy::math::{Mat3, Mat4, Quat, Vec3};
 use std::sync::OnceLock;
 
-/// at most this many movers (the mesh-mover field limit)
-const MAX_MOVERS: usize = 8;
+/// at most this many rigid movers (the movers drawn by the raster, raster::MAX_MV), and movers in all with the skin
+/// segments (the mesh-mover field limit, clipmap::MAXMV)
+const MAX_RIGID: usize = 8;
+const MAX_MOVERS: usize = 32;
+/// at most this many segments per scene's skinned meshes; smaller segments (by area) join their parent joint's
+const MAX_SEGMENTS: usize = 24;
+const MIN_SEGMENT_AREA: f32 = 0.01;
 
 struct MoverSrc {
     node: String,
@@ -33,6 +41,8 @@ struct MoverSrc {
     light: Option<(Vec3, f32, Vec3)>,
     /// some material of the mover has a non-black base colour (it reflects light, so it gets probes)
     reflects: bool,
+    /// a skin segment (node: its joint)
+    skin: bool,
 }
 
 struct Loaded {
@@ -40,6 +50,11 @@ struct Loaded {
     movers: Vec<MoverSrc>,
     /// the movers' world-from-node rest poses
     rest: Vec<(Vec3, Mat3)>,
+    /// skin joints: node name, inverse bind matrix, rest world transform
+    joints: Vec<(String, Mat4, Mat4)>,
+    skin: Option<crate::skin::SkinRaster>,
+    /// rigid-segment error check of the skinned meshes
+    check: Option<crate::skin::RigidCheck>,
 }
 
 static LOADED: OnceLock<Loaded> = OnceLock::new();
@@ -80,13 +95,40 @@ fn pose(i: usize, t: &SceneTime) -> Pose {
     Pose { pos, rot, on: true }
 }
 
+/// Names of the skins' joint nodes, in joint order.
+pub fn skin_joints() -> Vec<String> {
+    LOADED.get().map_or(vec![], |l| l.joints.iter().map(|j| j.0.clone()).collect())
+}
+
+/// The skinning matrices at the frame's time: joint world transform (SceneTime::joints; the rest pose before the
+/// animation has posed it) × inverse bind matrix, per joint.
+pub fn skin_matrices(t: &SceneTime) -> Vec<Mat4> {
+    LOADED.get().map_or(vec![], |l| l.joints.iter().enumerate().map(|(j, (_, ibm, rest))| *t.joints.get(j).unwrap_or(rest) * *ibm).collect())
+}
+
+/// How far the skin segments (rigid, posed by their joints) are from the skinned mesh at the frame's time: the largest
+/// vertex offset (0 without skins).
+pub fn skin_rigid_error(t: &SceneTime) -> f32 {
+    LOADED.get().and_then(|l| l.check.as_ref()).map_or(0.0, |c| c.max_error(&skin_matrices(t)))
+}
+
+/// The skinned meshes' raster payload, when the scene has any.
+pub fn skin_raster() -> Option<crate::skin::SkinRaster> {
+    LOADED.get().and_then(|l| l.skin.clone())
+}
+
 fn mesh(i: usize) -> MeshSrc {
     let m = &LOADED.get().expect("glTF scene not loaded").movers[i].mesh;
     MeshSrc { name: m.name.clone(), positions: m.positions.clone(), indices: m.indices.clone(), tri_mat: m.tri_mat.clone(), normals: m.normals.clone(), uvs: m.uvs.clone() }
 }
 
-const POSE: [fn(&SceneTime) -> Pose; MAX_MOVERS] = [|t| pose(0, t), |t| pose(1, t), |t| pose(2, t), |t| pose(3, t), |t| pose(4, t), |t| pose(5, t), |t| pose(6, t), |t| pose(7, t)];
-const MESH: [fn() -> MeshSrc; MAX_MOVERS] = [|| mesh(0), || mesh(1), || mesh(2), || mesh(3), || mesh(4), || mesh(5), || mesh(6), || mesh(7)];
+macro_rules! per_mover {
+    ($($i:literal)*) => {
+        const POSE: [fn(&SceneTime) -> Pose; MAX_MOVERS] = [$(|t| pose($i, t)),*];
+        const MESH: [fn() -> MeshSrc; MAX_MOVERS] = [$(|| mesh($i)),*];
+    };
+}
+per_mover!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
 
 fn bind(t: &SceneTime) -> SceneUniforms {
     let l = LOADED.get().expect("glTF scene not loaded");
@@ -188,6 +230,109 @@ fn rect_of(tris: &[[Vec3; 3]]) -> (Vec3, Vec3, Vec3) {
     (corner, a * (hi.x - lo.x), b * (hi.y - lo.y))
 }
 
+/// The skinned meshes: their joints (name, inverse bind matrix, rest world transform), their raster payload, the
+/// rigid-segment check, and one mover per segment (appended to `movers`, in its joint's bind frame, at the joint's
+/// rest pose).
+fn load_skins(
+    doc: &gltf::Document,
+    bufs: &[gltf::buffer::Data],
+    skinned: &[gltf::Node],
+    world: &[Mat4],
+    movers: &mut Vec<MoverSrc>,
+    poses: &mut Vec<(Vec3, Mat3)>,
+) -> (Vec<(String, Mat4, Mat4)>, Option<crate::skin::SkinRaster>, Option<crate::skin::RigidCheck>) {
+    if skinned.is_empty() {
+        return (vec![], None, None);
+    }
+    let mut parent_node = vec![None; doc.nodes().len()];
+    for n in doc.nodes() {
+        for c in n.children() {
+            parent_node[c.index()] = Some(n.index());
+        }
+    }
+    let mut joints: Vec<(String, Mat4, Mat4)> = vec![];
+    let mut joint_node: Vec<usize> = vec![];
+    let mut sm = crate::skin::SkinMesh::default();
+    for node in skinned {
+        let skin = node.skin().unwrap();
+        let base = joints.len() as u16;
+        let ibm: Vec<Mat4> = match skin.reader(|b| Some(&bufs[b.index()])).read_inverse_bind_matrices() {
+            Some(it) => it.map(|m| Mat4::from_cols_array_2d(&m)).collect(),
+            None => vec![Mat4::IDENTITY; skin.joints().count()],
+        };
+        for (j, m) in skin.joints().zip(ibm) {
+            joints.push((j.name().unwrap_or("joint").to_string(), m, world[j.index()]));
+            joint_node.push(j.index());
+        }
+        for prim in node.mesh().unwrap().primitives() {
+            if prim.mode() != gltf::mesh::Mode::Triangles {
+                continue;
+            }
+            let r = prim.reader(|b| Some(&bufs[b.index()]));
+            let (Some(pos), Some(js), Some(ws)) = (r.read_positions(), r.read_joints(0), r.read_weights(0)) else { continue };
+            let v0 = sm.pos.len() as u32;
+            sm.pos.extend(pos.map(Vec3::from_array));
+            let nv = sm.pos.len() - v0 as usize;
+            match r.read_normals() {
+                Some(n) => sm.nrm.extend(n.map(Vec3::from_array)),
+                None => sm.nrm.extend((0..nv).map(|_| Vec3::ZERO)),
+            }
+            let set = prim.material().pbr_metallic_roughness().base_color_texture().map_or(0, |t| t.tex_coord());
+            match r.read_tex_coords(set) {
+                Some(uv) => sm.uv.extend(uv.into_f32()),
+                None => sm.uv.extend((0..nv).map(|_| [0.0, 0.0])),
+            }
+            sm.joints.extend(js.into_u16().map(|j| j.map(|k| k + base)));
+            sm.weights.extend(ws.into_f32());
+            sm.vmat.extend((0..nv).map(|_| prim.material().index().unwrap_or(0) as u32));
+            let idx: Vec<u32> = match r.read_indices() {
+                Some(i) => i.into_u32().collect(),
+                None => (0..nv as u32).collect(),
+            };
+            sm.tris.extend(idx.chunks_exact(3).map(|t| [t[0] + v0, t[1] + v0, t[2] + v0]));
+        }
+    }
+    // a joint's parent: the nearest ancestor node that is a joint
+    let parent: Vec<Option<usize>> = joint_node
+        .iter()
+        .map(|&n| {
+            let mut a = parent_node[n];
+            while let Some(k) = a {
+                if let Some(j) = joint_node.iter().position(|&x| x == k) {
+                    return Some(j);
+                }
+                a = parent_node[k];
+            }
+            None
+        })
+        .collect();
+    let max = MAX_SEGMENTS.min(MAX_MOVERS - movers.len()).max(1);
+    let segs = sm.segments(&parent, max, MIN_SEGMENT_AREA);
+    for (j, tris) in &segs {
+        let local = sm.closed(tris, joints[*j].1);
+        let mat = sm.vmat[sm.tris[tris[0]][0] as usize] as u16;
+        let mut src = MeshSrc { name: joints[*j].0.clone(), positions: vec![], indices: vec![], tri_mat: vec![], normals: vec![], uvs: vec![] };
+        for (k, t) in local.iter().enumerate() {
+            src.positions.extend(t);
+            src.indices.push([3 * k as u32, 3 * k as u32 + 1, 3 * k as u32 + 2]);
+            src.tri_mat.push(mat);
+        }
+        let (_, rot, pos) = joints[*j].2.to_scale_rotation_translation();
+        poses.push((pos, Mat3::from_quat(rot)));
+        movers.push(MoverSrc { node: src.name.clone(), mesh: src, light: None, reflects: false, skin: true });
+    }
+    println!(
+        "skin: {} joints, {} triangles, {} segments ({})",
+        joints.len(),
+        sm.tris.len(),
+        segs.len(),
+        segs.iter().map(|(j, t)| format!("{} {}", joints[*j].0, t.len())).collect::<Vec<_>>().join(", ")
+    );
+    let raster = sm.raster(joints.len());
+    let check = sm.rigid_check(&segs);
+    (joints, Some(raster), Some(check))
+}
+
 pub fn scene(path: &str) -> Scene {
     // natively from the repository, on the web from the files prefetched before the app starts (main.rs)
     #[cfg(not(target_arch = "wasm32"))]
@@ -209,10 +354,19 @@ pub fn scene(path: &str) -> Scene {
     let mut movers: Vec<MoverSrc> = vec![];
     let mut volumes: Vec<Bounds> = vec![];
     let mut poses: Vec<(Vec3, Mat3)> = vec![];
+    // world transform per node, and the skinned mesh nodes (posed by their joints, after the traversal)
+    let mut world = vec![Mat4::IDENTITY; doc.nodes().len()];
+    let mut skinned: Vec<gltf::Node> = vec![];
     let mut stack: Vec<(gltf::Node, Mat4)> = doc.default_scene().or(doc.scenes().next()).expect("glTF without a scene").nodes().map(|n| (n, Mat4::IDENTITY)).collect();
     while let Some((node, parent)) = stack.pop() {
         let (t, r, s) = node.transform().decomposed();
         let xf = parent * Mat4::from_scale_rotation_translation(Vec3::from_array(s), Quat::from_array(r), Vec3::from_array(t));
+        world[node.index()] = xf;
+        if node.skin().is_some() && node.mesh().is_some() {
+            skinned.push(node.clone());
+            stack.extend(node.children().map(|c| (c, xf)));
+            continue;
+        }
         if let Some(cam) = node.camera() {
             let name = node.name().unwrap_or("camera").to_string();
             let yfov = match cam.projection() {
@@ -238,7 +392,7 @@ pub fn scene(path: &str) -> Scene {
         }
         if animated[node.index()] && node.mesh().is_some() {
             // a mover: its triangles in its own frame, posed by the animation (rest pose for now)
-            assert!(movers.len() < MAX_MOVERS, "more than {MAX_MOVERS} animated nodes");
+            assert!(movers.len() < MAX_RIGID, "more than {MAX_RIGID} animated nodes");
             let local = node_tris(&node, Mat4::IDENTITY, &bufs);
             let src = node_local_mesh(&node, &bufs);
             let tagged = node.extras().as_ref().is_some_and(|x| x.get().contains("\"sphere\""));
@@ -258,7 +412,7 @@ pub fn scene(path: &str) -> Scene {
                     pbr.base_color_texture().is_some() || pbr.base_color_factor()[..3].iter().any(|&c| c > 0.0)
                 })
             });
-            movers.push(MoverSrc { node: src.name.clone(), mesh: src, light, reflects });
+            movers.push(MoverSrc { node: src.name.clone(), mesh: src, light, reflects, skin: false });
             continue;
         }
         let ex = node.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok());
@@ -292,6 +446,7 @@ pub fn scene(path: &str) -> Scene {
         }
         stack.extend(node.children().map(|c| (c, xf)));
     }
+    let (joints, skin, check) = load_skins(&doc, &bufs, &skinned, &world, &mut movers, &mut poses);
     direct.sort();
     direct.dedup();
     cams.sort_by_key(|c| c.0);
@@ -346,9 +501,10 @@ pub fn scene(path: &str) -> Scene {
             offset: None,
             mesh: Some(MESH[i]),
             probes: m.reflects,
+            skin: m.skin,
         })
         .collect();
-    let _ = LOADED.set(Loaded { uniforms: u, movers, rest: poses });
+    let _ = LOADED.set(Loaded { uniforms: u, movers, rest: poses, joints, skin, check });
     let path = leak(path.to_string());
     Scene {
         key: path,

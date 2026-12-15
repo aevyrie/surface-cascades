@@ -45,6 +45,7 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "sdf_baked.wgsl",
     "sdf_clip.wgsl",
     "sdf_hybrid.wgsl",
+    "skin_vol.wgsl",
     "taa.wgsl",
     "view.wgsl",
 );

@@ -21,7 +21,7 @@ use bevy::prelude::Resource;
 use bytemuck::{Pod, Zeroable};
 
 /// The shader prelude every GI pass builds on: common + fields + scene_lib + the scene's WGSL + the SDF provider +
-/// mover_common + lookup, specialized for this scene (STATIC_LIGHTS, and the LIGHT_CUT override).
+/// mover_common + lookup, specialized for this scene (STATIC_LIGHTS, SKIN, and the LIGHT_CUT override).
 #[derive(Clone)]
 pub struct Prelude {
     pub scene: &'static str,
@@ -29,6 +29,8 @@ pub struct Prelude {
     pub sdf: &'static str,
     /// STATIC_LIGHTS (lookup.wgsl), decided by `static_lights`
     pub static_lights: bool,
+    /// SKIN (fields.wgsl): the scene has skinned meshes (skin segments among its mesh movers)
+    pub skin: bool,
 }
 
 impl Prelude {
@@ -55,6 +57,7 @@ impl Prelude {
         assert!(s.contains(SL), "STATIC_LIGHTS line missing from lookup.wgsl");
         let s = s.replace(SL, &format!("const STATIC_LIGHTS: bool = {};", self.static_lights));
         let s = s.replace("const VIS_CACHE: bool = true;", &format!("const VIS_CACHE: bool = {};", self.vis_cache()));
+        let s = s.replace("const SKIN: bool = false;", &format!("const SKIN: bool = {};", self.skin));
         // LIGHT_CUT=x overrides the negligible-light cutoff (lookup.wgsl; 0 = every light, A/B)
         match std::env::var("LIGHT_CUT").ok().and_then(|v| v.parse::<f32>().ok()) {
             Some(c) => s.replace("const LIGHT_CUT: f32 = .004;", &format!("const LIGHT_CUT: f32 = {c:?};")),
@@ -150,7 +153,7 @@ pub fn cascade_info(scene: &Scene, levels: &[Level], nls: usize) -> Vec<CascadeI
 }
 
 pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet) -> SolverInit {
-    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, static_lights: true };
+    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, static_lights: true, skin: scene.movers.iter().any(|m| m.skin) };
     let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
     let levels: Vec<Level> = (0..rings.entries.len()).map(|e| rings.level(e)).collect();
     let levels = &levels;
@@ -404,6 +407,7 @@ impl Solver {
                 tex3d_entry(16, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_entry(17, true),
                 storage_entry(18, false),
+                tex3d_entry(19, wgpu::TextureSampleType::Float { filterable: true }),
             ],
         );
         let (sdf_vol, sdf_mat, sdf_params) = baked_textures(device, queue, init.baked.as_ref());
@@ -607,6 +611,7 @@ impl Solver {
                     wgpu::BindingResource::TextureView(&fields.pool_view),
                     fields.data.as_entire_binding(),
                     need.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&fields.skin_view),
                 ],
                 &[1, 3, 12, 13, 14],
             )
@@ -639,6 +644,7 @@ impl Solver {
                     wgpu::BindingResource::TextureView(&fields.pool_view),
                     fields.data.as_entire_binding(),
                     need.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&fields.skin_view),
                 ],
                 &[1, 3, 12, 13, 14],
             );
@@ -1316,7 +1322,7 @@ mod tests {
     fn vis_cache_only_for_a_fixed_static_field() {
         let fixed = "fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
-        let p = |scene, sdf| Prelude { scene, sdf, static_lights: true }.vis_cache();
+        let p = |scene, sdf| Prelude { scene, sdf, static_lights: true, skin: false }.vis_cache();
         assert!(p(fixed, "sdf_baked.wgsl"));
         assert!(!p(moving, "sdf_analytic.wgsl"));
         assert!(!p(fixed, "sdf_clip.wgsl"));

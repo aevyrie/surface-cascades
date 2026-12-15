@@ -392,8 +392,8 @@ fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {
 }
 fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   // pixels on moving objects use the probes (mover_at; the near trace's misses read level-1 probes, which
-  // floating objects don't have), and so do dynamic objects without mover probes (see README).
-  if (vu.near.x == 0u || nls() < 2 || mover_at(p, n) || scene_dynamic(p).x < .01) { return irr_at(pn, n, true); }
+  // floating objects don't have), and so do dynamic objects without mover probes and skinned meshes (see README).
+  if (vu.near.x == 0u || nls() < 2 || g_skin || mover_at(p, n) || scene_dynamic(p).x < .01) { return irr_at(pn, n, true); }
   if (vu.near.x == 2u) { return irr_at(pn, n, true) * sdf_ao(pn, n); }
   let fr = select(5.588238 * f32(vu.misc.x % 64u), 0., (VSKIP & 128u) != 0u); var occ: f32;
   var U = vec3f(0.); var cov = 1.;   // open merged irradiance, and its probes' coverage (near_open)
@@ -467,6 +467,12 @@ fn v_trace(ro: vec3f, rd: vec3f, tmax: f32) -> f32 {
 struct Hit { p: vec3f, n: vec3f, id: f32, ok: bool }
 var<private> g_alb: vec3f;
 var<private> g_has_alb: bool = false;   // textured base colour from the G-buffer (overrides material() albedo)
+// The pixel is on a skinned mesh (raster G-buffer normal w = 2). Everything but its own image sees the mesh as rigid
+// segments (fields.wgsl sdf_skin), which lie within su.mv_n.z (the segments' largest vertex offset from the skinned
+// mesh at this pose) of it: its secondary rays and lookups start that much farther out along the normal, outside the
+// segments, and it reads the world probes (near_indirect).
+var<private> g_skin: bool = false;
+fn skin_lift() -> f32 { if (!SKIN || !g_skin) { return 0.; } return bitcast<f32>(su.mv_n.z); }
 fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
   var h: Hit; h.ok = false;
   if (PRIMARY == 1u) {
@@ -479,7 +485,7 @@ fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
   }
   let g = textureLoad(gb_pos, px, 0); let gn = textureLoad(gb_nrm, px, 0);
   if (gn.w <= 0.) { return h; }
-  h.p = g.xyz; h.n = gn.xyz; h.id = g.w; h.ok = true;
+  h.p = g.xyz; h.n = gn.xyz; h.id = g.w; h.ok = true; g_skin = SKIN && gn.w > 1.5;
   let ga = textureLoad(gb_alb, px, 0); g_has_alb = ga.w > .5; g_alb = ga.rgb;
   return h;
 }
@@ -492,11 +498,11 @@ const DIRECT_ONLY: bool = (VSKIP & 16384u) != 0u;
 // A primary hit is on the exact surface (the mesh's position and interpolated normal): direct light and its highlights
 // are evaluated there. Its shadow rays start px_lift() above it, since the distance field they march may place the
 // surface up to half a voxel (frame.bias) off; the probe and near-field lookups use the offset point pn.
-fn px_lift() -> f32 { return frame.bias + SH_LIFT; }
+fn px_lift() -> f32 { return frame.bias + SH_LIFT + skin_lift(); }
 fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>) -> vec3f {
   var mat = material(p, id);
   if (g_has_alb) { mat.alb = g_alb; }
-  let pn = p + n * frame.bias;   // primary hits are on the exact surface; the GI/shadow field may be offset by ~½ voxel
+  let pn = p + n * (frame.bias + skin_lift());   // primary hits are on the exact surface; the GI/shadow field may be offset by ~½ voxel
   let gi = !DIRECT_ONLY && frame.gi != 0u;
   var E = vec3f(0.);
   if (!DIRECT_ONLY) { E = near_indirect(p, pn, n); }
@@ -540,7 +546,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
   let p = hit.p; let n = hit.n; let m = vec2f(0., hit.id); let t = length(p - eye);
-  let pb = p + n * frame.bias;
+  let pb = p + n * (frame.bias + skin_lift());
   var c: vec3f; var sp: vec3f;
   switch (DBG) {
     case 1u: { c = near_indirect(p, pb, n) / PI; }
@@ -595,6 +601,7 @@ fn tile_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocatio
   if (inb) {
     let gn = textureLoad(gb_nrm, vec2i(gid.xy), 0);
     if (gn.w > 0.) {
+      g_skin = SKIN && gn.w > 1.5;
       let o = textureLoad(gb_pos, vec2i(gid.xy), 0).xyz + gn.xyz * px_lift();
       for (var i = 0; i < 3; i++) { atomicMax(&w_tlo[i], ~fkey(o[i])); atomicMax(&w_thi[i], fkey(o[i])); atomicAdd(&w_tn[i], i32(round(gn[i] * 1024.))); }
       atomicAdd(&w_tn[3], 1);

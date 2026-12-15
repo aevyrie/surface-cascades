@@ -48,6 +48,9 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 - **Moving objects** carry their own object-space cascades (`movers.rs`): probe levels with the world cascade's
   spacing ratios, directions and intervals, the top one merging into the world level above it. Level 0 is used for
   every lookup on the mover, including cascade ray hits, so a bright mover doesn't light itself through world probes.
+- **Skinned meshes** (glTF skins, `skin.rs`) are rasterized with linear-blend skinning from the joint matrices of
+  Bevy's animation; for shadows, secondary rays and the reference they are rigid per-joint segments, each a mesh mover
+  posed by its joint, without probes of their own: the skin reads the world probes (`docs/ALGORITHM.md`, E12).
 - **Antialiasing.** Primary rays (and the raster G-buffer) are offset within their pixel by a 16-frame Halton
   sequence; `taa.rs` blends each frame's samples into the reprojected history, clipped to the frame's own 3×3
   neighbourhood, before bloom and tonemapping. It antialiases only: the GI it receives is already denoised.
@@ -65,6 +68,7 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 | `taa.rs` | temporal antialiasing: jittered primary visibility resolved with reprojection and a neighbourhood clip |
 | `bloom.rs` | bloom on the displayed image |
 | `movers.rs` | object-space probes for moving objects |
+| `skin.rs` | skinned meshes: segments by dominant joint (mesh movers, read through the skin volume, `shaders/skin_vol.wgsl`), raster payload |
 | `viewer.rs`, `render.rs`, `main.rs` | view pass (shading, near trace, reflections), controls, render-graph glue, CLI |
 | `raster.rs` | raster G-buffer for mesh scenes |
 | `reference.rs`, `ref_bvh.rs` | path-traced reference, error stats |
@@ -187,6 +191,8 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   sun, built from an instanced kit, with human-scale pieces (bench, steps, door and window recesses, bollards,
   railing, sign, car) as separate meshes; cameras `street`, `alley`, `courtyard`, `rooftop` (qgate views `city-*`)
   and `fly`, an animated fly-through from the street to the rooftop for benchmarking.
+  `assets/scenes/character.glb` (`tools/scenes/character.py`) is the test room with a skinned character walking in
+  place (15-bone rig, 1 s walk cycle).
   `tools/bevy-baseline` (a separate crate: `cargo run --release --manifest-path tools/bevy-baseline/Cargo.toml --
   <glb> <camera> <time_ms> <out.f32>`) renders the same glb as stock Bevy 3D would (StandardMaterial, shadowed
   punctual lights, no ambient or GI): an approximation for comparison. Each sphere light gets a point light of the

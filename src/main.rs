@@ -22,6 +22,7 @@ mod render;
 mod scenes;
 mod sdf;
 mod shaders;
+mod skin;
 mod snapper;
 mod rings;
 mod solver;

@@ -12,7 +12,7 @@ pub mod common;
 pub mod furnace;
 pub mod gltf_scene;
 
-use bevy::math::{Mat3, Vec3, Vec4};
+use bevy::math::{Mat3, Mat4, Vec3, Vec4};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Bounds {
@@ -101,6 +101,9 @@ pub struct SceneTime {
     /// glTF scenes: the animated movers' world-from-node poses (translation, rotation) at time_ms, in mover order
     /// (gltf_anim.rs; empty: the rest poses)
     pub poses: Vec<(Vec3, Mat3)>,
+    /// glTF scenes with skins: the joints' world transforms at time_ms, in joint order (gltf_anim.rs; empty: the rest
+    /// pose)
+    pub joints: Vec<Mat4>,
 }
 
 /// What `bind` produces: scene-defined params + lights.
@@ -161,6 +164,9 @@ pub struct MoverDef {
     pub mesh: Option<fn() -> crate::fields::MeshSrc>,
     /// false: no probes (a surface that reflects nothing, e.g. a black emitter: its radiance is its emission)
     pub probes: bool,
+    /// a rigid segment of a skinned mesh (gltf_scene.rs): the raster draws the skinned mesh instead of the segment,
+    /// and the segments are the last movers
+    pub skin: bool,
 }
 
 pub struct Scene {
@@ -195,6 +201,7 @@ pub const SCENES: &[(&str, &str, &str)] = &[
     ("house", "House (two storeys)", "assets/scenes/house.glb"),
     ("city", "City (400 m district)", "assets/scenes/city.glb"),
     ("zoo", "Zoo (test cases)", "assets/scenes/zoo.glb"),
+    ("character", "Character (skinned, walking)", "assets/scenes/character.glb"),
 ];
 
 /// The .glb of a scene key (a menu key, or a path to a .glb / .gltf).

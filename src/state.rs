@@ -10,6 +10,8 @@ pub struct FrameState {
     pub light_on: bool,
     /// glTF scenes: the animated movers' poses at time_ms (scenes::SceneTime::poses), written with the frame
     pub poses: Vec<(Vec3, Mat3)>,
+    /// glTF scenes with skins: the joints' world transforms at time_ms (scenes::SceneTime::joints), written with the frame
+    pub joints: Vec<Mat4>,
     /// glTF scenes whose camera node is animated: its pose at time_ms (eye, world-from-camera rotation), written with
     /// the frame (gltf_anim.rs; none until the animation has posed it)
     pub anim_camera: Option<(Vec3, Mat3)>,
@@ -86,7 +88,7 @@ pub struct FrameState {
 impl FrameState {
     /// The scene's animation inputs of this frame: every pass of a frame poses the movers from this one snapshot.
     pub fn scene_time(&self) -> crate::scenes::SceneTime {
-        crate::scenes::SceneTime { time_ms: self.time_ms, light_on: self.light_on, poses: self.poses.clone() }
+        crate::scenes::SceneTime { time_ms: self.time_ms, light_on: self.light_on, poses: self.poses.clone(), joints: self.joints.clone() }
     }
 }
 

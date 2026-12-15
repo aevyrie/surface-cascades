@@ -231,7 +231,8 @@ pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<Tr
             return;
         }
         let m = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
-        if let Some(mesh) = node.mesh() {
+        // skinned meshes are posed by their joints (scenes/gltf_scene.rs), not static geometry
+        if let Some(mesh) = node.mesh().filter(|_| node.skin().is_none()) {
             let name = node.name().or(mesh.name()).map_or_else(|| format!("mesh{}", mesh.index()), str::to_string);
             out.parts.push(MeshPart { name, mesh: mesh.index(), tri0: out.indices.len(), n_tri: 0, matrix: m });
             let flip = m.determinant() < 0.0;
@@ -277,7 +278,7 @@ pub fn load_gltf(path: &Path, transform: Mat4, emissive_scale: f32) -> Result<Tr
         }
     }
     let scene = doc.default_scene().or_else(|| doc.scenes().next()).ok_or("glTF: no scene")?;
-    // animated nodes (and what hangs below them) are movers, not static geometry
+    // animated nodes (and what hangs below them) and skinned meshes are movers, not static geometry
     let mut animated = vec![false; doc.nodes().len()];
     for a in doc.animations() {
         for c in a.channels() {

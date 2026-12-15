@@ -296,6 +296,8 @@ impl ViewPasses {
         }
         if let Some(r) = &mut self.raster {
             r.cull(f.eye, f.rt, f.up, f.fw, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32);
+            let t = f.scene_time();
+            r.set_joints(queue, &t);
             let ru = RasterU {
                 eye: f.eye.extend(0.0).to_array(),
                 rt: f.rt.extend(0.0).to_array(),
@@ -305,7 +307,7 @@ impl ViewPasses {
                 // the TAA offset in normalized device coordinates (y up): the image moves by minus the offset, so
                 // each pixel centre samples the point its view ray (through centre + offset) meets
                 jit: [-2.0 * jit.x / f.res.x.max(1) as f32, 2.0 * jit.y / f.res.y.max(1) as f32, 0.0, 0.0],
-                mv: r.mover_rows(&f.scene_time()),
+                mv: r.mover_rows(&t),
             };
             queue.write_buffer(&r.u, 0, bytemuck::bytes_of(&ru));
         }

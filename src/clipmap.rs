@@ -23,8 +23,12 @@ const NZ: u32 = CLIP_N as u32 + 1;
 const CAP: f32 = 4.0;
 const MAXL: usize = 8;
 const MAXD: usize = 16;
-pub const MAXMV: usize = 8;
+pub const MAXMV: usize = 32;
 const MAX_REGIONS: usize = 128;
+/// the skin volume reaches this far past the skin segments' bounding spheres (as far as a mover's field, fields::REACH)
+const SKIN_MARGIN: f32 = crate::fields::REACH;
+/// the skin volume's extent over the rest pose's, room for the other poses (beyond it the voxels grow)
+const SKIN_SLACK: f32 = 1.25;
 
 /// Mirrors `SdfU` in shaders/fields.wgsl.
 #[repr(C)]
@@ -34,7 +38,12 @@ pub struct SdfUniform {
     clip: [f32; 4],
     f_off: [i32; 4],
     f_pool: [f32; 4],
+    /// mesh movers, first skin segment, the segments' largest offset from the skinned mesh (f32 bits)
     mv_n: [u32; 4],
+    /// skin volume: world corner, voxel size (0: no skin)
+    skin_o: [f32; 4],
+    /// skin volume: voxels per axis, the skin's material
+    skin_n: [f32; 4],
     mv: [[f32; 4]; 5 * MAXMV],
 }
 
@@ -71,6 +80,8 @@ pub struct MeshMover {
     pub inst: usize,
     pub mat: f32,
     pub pose: fn(&SceneTime) -> Pose,
+    /// a segment of a skinned mesh (the segments come last)
+    pub skin: bool,
     on: bool,
     key: Option<(Vec3, [f32; 9], bool)>,
     inv: [[f32; 4]; 3],
@@ -79,8 +90,8 @@ pub struct MeshMover {
 }
 
 impl MeshMover {
-    pub fn new(field: usize, inst: usize, mat: f32, pose: fn(&SceneTime) -> Pose) -> Self {
-        Self { field, inst, mat, pose, on: false, key: None, inv: [[0.0; 4]; 3], bmin: Vec3::ZERO, bmax: Vec3::ZERO }
+    pub fn new(field: usize, inst: usize, mat: f32, pose: fn(&SceneTime) -> Pose, skin: bool) -> Self {
+        Self { field, inst, mat, pose, skin, on: false, key: None, inv: [[0.0; 4]; 3], bmin: Vec3::ZERO, bmax: Vec3::ZERO }
     }
 }
 
@@ -89,6 +100,25 @@ pub struct FieldsInit {
     pub lib: Arc<FieldLib>,
     pub clip: Option<ClipCfg>,
     pub movers: Vec<MeshMover>,
+}
+
+/// The skin volume (skin_vol.wgsl): the skin segments' distance on a world-aligned voxel grid around them, rewritten
+/// when they move, so a read of the skin (fields.wgsl sdf_skin) is one texture sample however many segments it has.
+struct SkinVol {
+    dims: [u32; 3],
+    /// voxel size (grows when a pose needs more than the volume holds)
+    v0: f32,
+    mat: f32,
+    store: wgpu::TextureView,
+    pipe: Pipe<wgpu::ComputePipeline>,
+    g0: wgpu::BindGroup,
+    g1: wgpu::BindGroup,
+    /// a segment moved since the volume was written
+    dirty: bool,
+}
+
+fn skin_texture(device: &wgpu::Device, dims: [u32; 3]) -> wgpu::Texture {
+    device.create_texture(&tex3d_desc("skin volume", dims, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::STORAGE_BINDING))
 }
 
 struct Level {
@@ -122,6 +152,9 @@ pub struct FieldGpu {
     pub data: wgpu::Buffer,
     /// clipmap texture view for group 0 binding 5 (clipmap mode)
     pub clip_view: Option<wgpu::TextureView>,
+    /// skin volume for group 0 binding 19 (1×1×1 without skin)
+    pub skin_view: wgpu::TextureView,
+    skin: Option<SkinVol>,
     uni: SdfUniform,
     lib: Option<Arc<FieldLib>>,
     inst_data: Vec<[f32; 4]>,
@@ -151,6 +184,8 @@ impl FieldGpu {
                 pool_view: pool.create_view(&Default::default()),
                 data: storage_init(device, "field data", &[[0f32; 4]]),
                 clip_view: None,
+                skin_view: skin_texture(device, [1, 1, 1]).create_view(&Default::default()),
+                skin: None,
                 uni,
                 lib: None,
                 inst_data: vec![],
@@ -170,12 +205,78 @@ impl FieldGpu {
         let data = storage_init(device, "field data", &g.data);
         uni.f_off = g.off;
         uni.f_pool = [1.0 / g.dims[0] as f32, 1.0 / g.dims[1] as f32, 1.0 / g.dims[2] as f32, g.py as f32];
-        uni.mv_n = [init.movers.len() as u32, 0, 0, 0];
+        let first_skin = init.movers.iter().position(|m| m.skin).unwrap_or(init.movers.len());
+        assert!(init.movers[first_skin..].iter().all(|m| m.skin), "skin segments must be the last mesh movers");
+        assert!(first_skin <= 8, "more than 8 rigid mesh movers (fields.wgsl sdf_mesh_movers)");
+        uni.mv_n = [init.movers.len() as u32, first_skin as u32, 0, 0];
         let u = uniform_init(device, "sdf u", &uni);
         let pool_view = pool.create_view(&Default::default());
         let n_inst = lib.instances.len();
         let inst_data = g.data[..4 * n_inst].to_vec();
-        let mut s = Self { u, pool_view, data, clip_view: None, uni, lib: None, inst_data, movers: init.movers, clip: None, last: String::new() };
+        let mut s = Self {
+            u,
+            pool_view,
+            data,
+            clip_view: None,
+            skin_view: skin_texture(device, [1, 1, 1]).create_view(&Default::default()),
+            skin: None,
+            uni,
+            lib: None,
+            inst_data,
+            movers: init.movers,
+            clip: None,
+            last: String::new(),
+        };
+        if first_skin < s.movers.len() {
+            // the volume's voxels per axis: the rest pose's segment spheres with slack, plus the margin
+            let rest = SceneTime { time_ms: 0.0, light_on: true, poses: vec![], joints: vec![] };
+            let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+            for mv in &s.movers[first_skin..] {
+                let (p, f) = ((mv.pose)(&rest), &lib.fields[mv.field]);
+                let c = p.rot * f.ctr + p.pos;
+                (lo, hi) = (lo.min(c - f.rad), hi.max(c + f.rad));
+            }
+            // twice the segments' finest field voxel (mover fields are baked at half the world's voxel, sdf.rs)
+            let v0 = 2.0 * s.movers[first_skin..].iter().map(|m| lib.fields[m.field].h).fold(f32::INFINITY, f32::min);
+            let dims = (((hi - lo) * SKIN_SLACK + 2.0 * SKIN_MARGIN) / v0).ceil().max(Vec3::splat(4.0)).as_uvec3().to_array();
+            let tex = skin_texture(device, dims);
+            s.skin_view = tex.create_view(&Default::default());
+            let l0 = layout(
+                device,
+                "skin volume g0",
+                &[sampler_entry(7), uniform_entry(15), tex3d_entry(16, wgpu::TextureSampleType::Float { filterable: true }), storage_entry(17, true)],
+            );
+            let l1 = layout(
+                device,
+                "skin volume g1",
+                &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                    },
+                    count: None,
+                }],
+            );
+            let pipe = compute_pipeline(device, "skin volume", || format!("{}\n{}", src("fields.wgsl"), src("skin_vol.wgsl")), &[&l0, &l1]);
+            let g0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("skin volume g0"),
+                layout: &l0,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(samp) },
+                    wgpu::BindGroupEntry { binding: 15, resource: s.u.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&s.pool_view) },
+                    wgpu::BindGroupEntry { binding: 17, resource: s.data.as_entire_binding() },
+                ],
+            });
+            let store = tex.create_view(&Default::default());
+            let g1 = bind_group(device, "skin volume g1", &l1, &[wgpu::BindingResource::TextureView(&store)]);
+            let mat = s.movers[first_skin].mat;
+            println!("skin volume: {dims:?} voxels of {v0} m");
+            s.skin = Some(SkinVol { dims, v0, mat, store, pipe, g0, g1, dirty: true });
+        }
         if let Some(cfg) = init.clip {
             let nl = cfg.levels.min(MAXL);
             let tex = device.create_texture(&tex3d_desc(
@@ -273,11 +374,37 @@ impl FieldGpu {
             s.clip = Some(Clip { tex, store_view, levels, bvh, statics, pipe, g0, l1, region_u, region_bg, movers_in_clip: cfg.movers_in_clip, regions: vec![] });
             s.lib = Some(lib);
             // initial poses + full composite around the start camera
-            s.prepare(device, queue, &SceneTime { time_ms: 0.0, light_on: true, poses: vec![] }, cfg.cam0, true);
+            s.prepare(device, queue, &SceneTime { time_ms: 0.0, light_on: true, poses: vec![], joints: vec![] }, cfg.cam0, true);
         } else {
             s.lib = Some(lib);
         }
         s
+    }
+
+    /// The skin volume's placement for this frame: around the segments' spheres grown by SKIN_MARGIN, its corner on
+    /// its voxel lattice; and the segments' largest offset from the skinned mesh at this pose (view.wgsl skin_lift).
+    fn place_skin(&mut self, t: &SceneTime) {
+        let Some(sk) = self.skin.as_mut() else { return };
+        sk.dirty = true;
+        let first = self.uni.mv_n[1] as usize;
+        let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for k in (first..self.movers.len()).filter(|&k| self.movers[k].on) {
+            let s = self.uni.mv[5 * k + 3];
+            let c = Vec3::new(s[0], s[1], s[2]);
+            (lo, hi) = (lo.min(c - s[3]), hi.max(c + s[3]));
+        }
+        self.uni.mv_n[2] = crate::scenes::gltf_scene::skin_rigid_error(t).to_bits();
+        if lo.x > hi.x {
+            self.uni.skin_o = [0.0; 4];
+            return;
+        }
+        // a voxel of slack on each side for the corner's snap and the voxel centres
+        let ext = hi - lo + 2.0 * SKIN_MARGIN;
+        let n = Vec3::new(sk.dims[0] as f32, sk.dims[1] as f32, sk.dims[2] as f32);
+        let v = sk.v0.max((ext / (n - 2.0)).max_element());
+        let o = ((0.5 * (lo + hi) - 0.5 * n * v) / v).floor() * v;
+        self.uni.skin_o = [o.x, o.y, o.z, v];
+        self.uni.skin_n = [n.x, n.y, n.z, sk.mat];
     }
 
     pub fn has_clip(&self) -> bool {
@@ -289,6 +416,7 @@ impl FieldGpu {
         let Some(lib) = self.lib.clone() else { return };
         // mesh movers -> instances (+ the direct-evaluation uniform block)
         let mut moved: Vec<(Option<(Vec3, Vec3)>, Option<(Vec3, Vec3)>)> = vec![];
+        let mut moved_skin = false;
         for (k, mv) in self.movers.iter_mut().enumerate() {
             let p = (mv.pose)(t);
             let key = (p.pos, rot_key(p.rot), p.on);
@@ -300,6 +428,7 @@ impl FieldGpu {
                 mv.on = p.on;
                 mv.key = Some(key);
                 moved.push((old, p.on.then_some((mv.bmin, mv.bmax))));
+                moved_skin |= mv.skin;
                 let d = [mv.inv[0], mv.inv[1], mv.inv[2], [mv.field as f32, 0.0, 0.0, 0.0]];
                 self.inst_data[4 * mv.inst..4 * mv.inst + 4].copy_from_slice(&d);
             }
@@ -310,6 +439,9 @@ impl FieldGpu {
             self.uni.mv[5 * k + 2] = mv.inv[2];
             self.uni.mv[5 * k + 3] = [wc.x, wc.y, wc.z, if mv.on { r } else { -1.0 }];
             self.uni.mv[5 * k + 4] = [mv.field as f32, mv.mat, 0.0, 0.0];
+        }
+        if moved_skin || force {
+            self.place_skin(t);
         }
         if !moved.is_empty() {
             queue.write_buffer(&self.data, 0, bytemuck::cast_slice(&self.inst_data));
@@ -426,7 +558,18 @@ impl FieldGpu {
     }
 
     /// Composite this frame's clipmap regions (before the solver).
-    pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
+    pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
+        if let Some(sk) = self.skin.as_mut().filter(|sk| sk.dirty) {
+            if let Some(pipe) = sk.pipe.get() {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("skin volume"), timestamp_writes: timer.writes("skin volume") });
+                pass.set_pipeline(&pipe);
+                pass.set_bind_group(0, &sk.g0, &[]);
+                pass.set_bind_group(1, &sk.g1, &[]);
+                let [x, y, z] = sk.dims;
+                pass.dispatch_workgroups(x.div_ceil(4), y.div_ceil(4), z.div_ceil(4));
+                sk.dirty = false;
+            }
+        }
         let Some(clip) = &self.clip else { return };
         let (false, Some(pipe)) = (clip.regions.is_empty(), clip.pipe.get()) else { return };
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sdf update"), timestamp_writes: timer.writes("sdf update") });

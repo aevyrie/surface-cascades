@@ -1,6 +1,6 @@
 //! Animation of glTF scenes (scenes/gltf_scene.rs): Bevy loads the same .glb (bevy_gltf), plays all of its
 //! animation clips (AnimationGraph + AnimationPlayer) paused at the frame time, and the movers and the camera take
-//! their poses from the animated nodes' global transforms. The poses go into the frame state with the time they
+//! their poses from the animated nodes' global transforms, and skinned meshes their joint matrices. The poses go into the frame state with the time they
 //! were posed at (FrameState::poses, anim_camera), so a rendered frame takes them from its own snapshot: every pass
 //! of the frame sees the same poses, those of the frame's time. Nothing of the spawned glTF scene is drawn by Bevy: its
 //! cameras are deactivated, and surface-rc renders the scene itself.
@@ -10,7 +10,7 @@ use crate::state::SharedFrame;
 use bevy::animation::graph::{AnimationGraph, AnimationGraphHandle, AnimationNodeIndex};
 use bevy::animation::{AnimationClip, AnimationPlayer};
 use bevy::gltf::Gltf;
-use bevy::math::Mat3;
+use bevy::math::{Mat3, Mat4};
 use bevy::prelude::*;
 use bevy::world_serialization::WorldAssetRoot;
 
@@ -31,6 +31,7 @@ struct Anim {
     gltf: Option<Handle<Gltf>>,
     graph: Option<(Handle<AnimationGraph>, Vec<(AnimationNodeIndex, Handle<AnimationClip>)>)>,
     movers: Vec<String>,
+    joints: Vec<String>,
     camera: Option<String>,
 }
 
@@ -42,6 +43,7 @@ impl Plugin for GltfAnimPlugin {
             gltf: None,
             graph: None,
             movers: gltf_scene::mover_nodes(),
+            joints: gltf_scene::skin_joints(),
             camera: gltf_scene::animated_camera(),
         })
         .add_systems(Update, load)
@@ -89,15 +91,19 @@ fn no_cameras(mut cams: Query<&mut Camera, (Added<Camera>, With<Name>)>) {
     }
 }
 
-/// the movers' and the animated camera's poses at the frame's time into the frame state (the rest pose of a mover
-/// whose node isn't spawned yet)
+/// the movers', the skin joints' and the animated camera's poses at the frame's time into the frame state (the rest
+/// pose of a mover or joint whose node isn't spawned yet)
 fn read_poses(a: Res<Anim>, nodes: Query<(&Name, &GlobalTransform)>) {
     let mut poses = gltf_scene::rest_poses();
+    let mut joints: Vec<Option<Mat4>> = vec![None; a.joints.len()];
     let mut camera = None;
     for (name, g) in &nodes {
         let (_, rot, pos) = g.to_scale_rotation_translation();
         if let Some(i) = a.movers.iter().position(|m| m.as_str() == name.as_str()) {
             poses[i] = (pos, Mat3::from_quat(rot));
+        }
+        if let Some(j) = a.joints.iter().position(|j| j.as_str() == name.as_str()) {
+            joints[j] = Some(g.to_matrix());
         }
         if a.camera.as_deref() == Some(name.as_str()) {
             camera = Some((pos, Mat3::from_quat(rot)));
@@ -105,5 +111,7 @@ fn read_poses(a: Res<Anim>, nodes: Query<(&Name, &GlobalTransform)>) {
     }
     let mut f = a.frame.0.lock().unwrap();
     f.poses = poses;
+    // every joint or none: skin_matrices falls back to the rest pose for all of them
+    f.joints = joints.into_iter().collect::<Option<Vec<Mat4>>>().unwrap_or_default();
     f.anim_camera = camera;
 }
