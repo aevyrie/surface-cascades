@@ -25,7 +25,7 @@ S.box("light", (0, 1.995, 0), (.25, .005, .2), S.material("fixture", (.78, .78, 
 S.box("short_block", (.35, .3, .35), (.3, .3, .3), white, rot_y=-0.3)
 S.box("tall_block", (-.35, .6, -.35), (.3, .6, .3), white, rot_y=0.3)
 S.sphere("gold_sphere", (.35, .82, .35), .22, S.material("gold", (1, .78, .34), rough=.3, metal=1.0))
-orb = lambda t: (0.6 * math.cos(t * .0006), 1.45 + 0.08 * math.sin(t * .0006 * 2.3), 0.6 * math.sin(t * .0006))
+orb = lambda t: (0.6 * math.cos(t * .0006), 1.45 + 0.08 * math.sin(t * .0006 * 2), 0.6 * math.sin(t * .0006))
 blue = S.sphere("blue_sphere", orb(0), .18, S.material("blue", (.05, .2, .85)))
 S.key_path(blue, orb, 2 * math.pi / .0006)
 S.orbit_camera("front", (0, 1, 0), 0.0, 0.0, 3.4)
