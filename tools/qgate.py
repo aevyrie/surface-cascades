@@ -63,6 +63,10 @@ GLB = {"cornell-glb": ("cornell", "front"), "test-room-glb": ("test-room", "main
        "leak-closed-glb": ("gi-showcase", "leak", 6500), "sphere-glb": ("cornell", "sphere", 0),
        # the scaling benchmark: one ground slab of each size (tools/scenes/plane.py)
        **{f"plane-{16 << i}": (f"plane-{16 << i}", "main") for i in range(9)}}
+# the zoo's stations (tools/scenes/zoo.py): zoo-<slug> -> camera <number>-<slug>, outside the default gate
+ZOO = ["1.1-corners", "1.2-contact", "1.3-convex", "1.4-leaks", "1.5-detail", "2.1-bleed", "2.2-penumbra", "2.3-sun",
+       "2.4-glossy", "2.5-emissive", "2.6-cove", "3.1-movers", "3.2-character"]
+GLB.update({f"zoo-{c.split('-', 1)[1]}": ("zoo", c) for c in ZOO})
 # animation time of a glb view: its third entry, else the gate's frozen time
 GLB_TIME_MS = 1000
 glb_time = lambda v: GLB[v][2] if len(GLB[v]) > 2 else GLB_TIME_MS
@@ -262,7 +266,9 @@ def main():
     opt = lambda k, d: argv[argv.index(k) + 1] if k in argv else d
     spp = int(opt("--spp", "1024"))
     ref_args = ["--ref-depth", opt("--ref-depth", "")] if "--ref-depth" in argv else []
-    gate = [v for v in VIEWS if not v.startswith("plane-")]  # the plane sizes are the scaling benchmark (tools/scaling.py), not the gate
+    # the plane sizes are the scaling benchmark (tools/scaling.py) and the zoo's stations are run by name (--scenes
+    # zoo-cove,...): neither is in the gate
+    gate = [v for v in VIEWS if not v.startswith(("plane-", "zoo-"))]
     views = opt("--scenes", ",".join(DIRECT if "--direct" in argv else QUICK if "--quick" in argv else gate)).split(",")
     # browsers' WGSL compiler is stricter than naga about operator precedence (src/shaders.rs precedence_lint)
     r = subprocess.run(["cargo", "test", "--release", "--quiet", "--bin", "surface-rc", "--", "shaders::tests"], cwd=ROOT, capture_output=True, text=True)

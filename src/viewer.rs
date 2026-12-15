@@ -1213,11 +1213,14 @@ fn resize_output(
 }
 
 /// Once the animation has posed this update's frame (gltf_anim.rs): the scene's uniforms (lights on movers included)
-/// from the frame's time and mover poses, and an animated glTF camera's view (unless the benchmark path drives it).
+/// from the frame's time and mover poses, and an animated glTF camera's view when its preset is the current one
+/// (unless the benchmark path drives the camera).
 fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>) {
     let mut f = shared.0.lock().unwrap();
     f.scene = (cfg.scene_bind)(&f.scene_time());
-    if let Some((p, r)) = f.anim_camera {
+    // the animated camera's preset is the current one
+    let current = crate::scenes::camera_presets().get(ROOM.load(std::sync::atomic::Ordering::Relaxed)).map(|r| r.0);
+    if let Some((p, r)) = f.anim_camera.filter(|_| current.is_some() && current == crate::scenes::gltf_scene::animated_camera().as_deref()) {
         if !bench.is_some_and(|b| b.run_ms > -WARM_MS) {
             (f.eye, f.rt, f.up, f.fw) = (p, r * Vec3::X, r * Vec3::Y, r * -Vec3::Z);
         }
@@ -1231,7 +1234,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
         // deterministic animation time and camera path
         time_ms = b.run_ms.max(0.0);
     }
-    // a glTF scene whose camera is animated takes the camera node's pose instead (finish_frame)
+    // a glTF scene's animated camera, when it is the current preset, takes the camera node's pose instead (finish_frame)
     let (eye, rt, up, fw) = match &bench {
         Some(b) if b.run_ms > -WARM_MS => b.basis,
         _ => c.basis(),

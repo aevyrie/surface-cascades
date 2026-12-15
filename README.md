@@ -176,7 +176,7 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   (`src/gltf_anim.rs`: bevy_gltf clips, paused at the frame time) and poses the animated nodes, which are movers.
   Every glTF camera is a camera preset by node name (`--room <name>`); a camera node's extras `{"room": [min, max]}`
   (six numbers, `scene_lib.camera(..., room=)`) are the box it views, which the orbit camera turns about and zooms
-  out to. The glTF scene's extras `{"sky": [r, g, b]}`
+  out to; the first animated camera's preset follows its animation. The glTF scene's extras `{"sky": [r, g, b]}`
   are a uniform sky, `{"bench": [[eye, target], ...]}` (six numbers each) the benchmark's camera keyframes,
   `{"exposure": k}` the default exposure and `{"probe_spacing": m}` the level-0 probe spacing. Empties tagged
   `{"probe_volume": true}` (`scene_lib.probe_volume`) bound where probes go: only surfaces inside their union get
@@ -248,6 +248,24 @@ Cycles" above) and committed; `--scene <key>` or `?scene=<key>` loads it, and `-
 - **house**: two-storey interior lit through two windows; a swinging door, a drifting lamp, a sealed closet that must
   stay black.
 - **city**: a 400 m district at 1:1 scale, the large-scale test.
+- **zoo**: a hall of numbered test stations, one lighting case each, after Unreal's Content Examples maps. Thirteen
+  4 × 4 × 3.5 m bays open onto a 30 m hall through door-sized portals, alternating sides and staggered, so their
+  lights stay apart; each has a placard and a floor number. Camera presets: `0-hall`, one per station named by its
+  number (`--room 2.4-glossy`), and `fly`, a 30 s walk down the hall (glTF animation). qgate views `zoo-<slug>`
+  (`--scenes zoo-corners,...`; not in the default gate) against Cycles.
+  - **1.1 Concave corners**: a white room with a corner block: corner darkening, near-field lines along edges.
+  - **1.2 Contact**: a sphere and a box on the floor, a square pillar: contact shadows, leaks at the pillar's base.
+  - **1.3 Convex edges**: a thick-walled box with a window, seen from outside: rounded convex edges.
+  - **1.4 Thin walls**: a partition at exactly the minimum thickness, a bright light in the closed room behind it.
+  - **1.5 Fine detail**: a slatted bench, 17 cm steps and a 2.5 cm railing beside large walls: sub-voxel geometry.
+  - **2.1 Colour bleeding**: saturated red and green walls facing a white box and sphere.
+  - **2.2 Penumbrae**: plates at three heights under an area light and under a small sphere light.
+  - **2.3 Sun and sky**: sun and sky through a window: a sunlit patch on the floor and its bounce.
+  - **2.4 Glossy and metal**: spheres at roughness 0.05–0.6, metal and dielectric, before dark stripes.
+  - **2.5 Emissive surfaces**: a small bright emissive panel (not a tagged light) in a dark bay.
+  - **2.6 Cove**: a 0.9-albedo bay lit only by the ceiling's bounce from a light behind a lip.
+  - **3.1 Movers**: a sliding door and a sphere light circling a pillar.
+  - **3.2 Skinned character**: reserved; an empty plinth with the node `character_spawn`.
 
 `furnace` (`src/scenes/furnace.rs`, analytic) is the white furnace test for `tools/qgate.py` and `tools/invariants.py`;
 it is not in the menu. Animation: `light` (L) off holds the rest pose; `freeze` / `--freeze-time ms` (Z) pauses or

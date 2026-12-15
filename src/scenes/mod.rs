@@ -194,6 +194,7 @@ pub const SCENES: &[(&str, &str, &str)] = &[
     ("gallery", "Gallery (glossy / metal)", "assets/scenes/gallery.glb"),
     ("house", "House (two storeys)", "assets/scenes/house.glb"),
     ("city", "City (400 m district)", "assets/scenes/city.glb"),
+    ("zoo", "Zoo (test cases)", "assets/scenes/zoo.glb"),
 ];
 
 /// The .glb of a scene key (a menu key, or a path to a .glb / .gltf).

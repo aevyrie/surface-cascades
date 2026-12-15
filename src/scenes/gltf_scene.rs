@@ -1,8 +1,8 @@
 //! A scene defined entirely by one .glb (`--scene assets/scenes/<name>.glb`, authored by tools/scenes/<name>.py):
 //! geometry and materials through the mesh-scene path (mesh.rs, baked SDF), the cameras (the first in node order is
 //! the scene's camera; all of them are camera presets by node name, `--room <name>`; a camera node's extras
-//! `{"room": [min x, y, z, max x, y, z]}` give the box of what it views, which the orbit camera turns about), the
-//! environment (the glTF
+//! `{"room": [min x, y, z, max x, y, z]}` give the box of what it views, which the orbit camera turns about; the
+//! preset of the first animated camera follows its animation), the environment (the glTF
 //! scene's extras `{"sky": [r, g, b]}`: uniform sky radiance, black without it; `{"bench": [[eye, target], ...]}`:
 //! the benchmark's camera keyframes, as six numbers each; `{"exposure": k}`: the default exposure, 1.2 without it;
 //! `{"probe_spacing": m}`: the level-0 probe spacing, 0.0625 m without it)
@@ -45,7 +45,7 @@ struct Loaded {
 static LOADED: OnceLock<Loaded> = OnceLock::new();
 static CAMERA_NODE: OnceLock<Option<String>> = OnceLock::new();
 
-/// Name of the camera node when an animation moves it.
+/// Name of the first camera node an animation moves (its preset follows the animation).
 pub fn animated_camera() -> Option<String> {
     CAMERA_NODE.get().cloned().flatten()
 }
@@ -318,8 +318,8 @@ pub fn scene(path: &str) -> Scene {
             (c.len() == 6).then(|| ([c[0], c[1], c[2]], [c[3], c[4], c[5]]))
         })
         .collect();
-    let (_, ref name0, eye, fw, anim0, yfov0, room0) = *cams.first().expect("glTF scene without a camera");
-    let _ = CAMERA_NODE.set(anim0.then(|| name0.clone()));
+    let (_, _, eye, fw, _, yfov0, room0) = *cams.first().expect("glTF scene without a camera");
+    let _ = CAMERA_NODE.set(cams.iter().find(|c| c.4).map(|c| c.1.clone()));
     let presets: Vec<(&'static str, CameraConfig)> = cams.iter().map(|(_, n, e, f, _, y, r)| (&*leak(n.clone()), orbit_at(*e, *f, *y, *r))).collect();
     let _ = PRESETS.set(presets.leak());
     let ids = if direct.is_empty() { "false".to_string() } else { direct.iter().map(|i| format!("abs(id - {i}.) < .5")).collect::<Vec<_>>().join(" || ") };
