@@ -14,13 +14,27 @@ S.reset()
 white = S.material("white", (.75, .75, .75))
 red = S.material("red", (.75, .15, .12))
 green = S.material("green", (.15, .6, .15))
+# wallpapered walls over painted panelling (cream stripes; red and green diamond prints on the side walls), a
+# chequered tile floor and a rug
+def papered(name, upper, panel, line):
+    f = S.wainscot(upper, panel, line, panel, (.25, .16, .1))
+    return S.material(name, tex=S.Tex(name, f, (.5, 3.0)))
+
+
+cream = papered("cream_paper", S.stripes([(.82, .78, .66), (.72, .68, .56)], [.08, .045]), (.8, .79, .76), (.55, .54, .5))
+red_paper = papered("red_paper", S.diamonds((.72, .12, .1), (.85, .45, .35), .25, .25), (.75, .15, .12), (.45, .08, .06))
+green_paper = papered("green_paper", S.diamonds((.13, .55, .14), (.5, .78, .45), .25, .25), (.15, .6, .15), (.07, .33, .08))
+floor = S.material("floor_tiles", tex=S.Tex("floor_tiles", *S.tiles([(.8, .78, .72), (.35, .38, .45)], (.6, .6, .58), .25, 4)))
 # room: 4 x 3 x 4 m inside, 0.2 m walls
-S.box("floor", (0, -.1, 0), (2.2, .1, 2.2), white)
+S.box("floor", (0, -.1, 0), (2.2, .1, 2.2), floor)
 S.box("ceiling", (0, 3.1, 0), (2.2, .1, 2.2), white)
-S.box("back", (0, 1.5, -2.1), (2.0, 1.5, .1), white)
-S.box("front", (0, 1.5, 2.1), (2.0, 1.5, .1), white)
-S.box("left", (-2.1, 1.5, 0), (.1, 1.5, 2.2), red)
-S.box("right", (2.1, 1.5, 0), (.1, 1.5, 2.2), green)
+S.box("back", (0, 1.5, -2.1), (2.0, 1.5, .1), cream)
+S.box("front", (0, 1.5, 2.1), (2.0, 1.5, .1), cream)
+S.box("left", (-2.1, 1.5, 0), (.1, 1.5, 2.2), red_paper)
+S.box("right", (2.1, 1.5, 0), (.1, 1.5, 2.2), green_paper)
+RUG = (2.4, 1.4)
+S.box("rug", (0, .005, .45), (RUG[0] / 2, .005, RUG[1] / 2),
+      S.material("rug", tex=S.Tex("rug", S.rug(RUG, (.08, .12, .38), (.6, .08, .06), (.85, .6, .15), (.85, .8, .68)), fit=True)))
 # ceiling light: a 1 x 1 m panel 2 cm deep whose underside emits radiance 5 (1, .95, .85)
 S.box("ceiling_light", (0, 2.99, 0), (.5, .01, .5), white,
       face_mats={"-y": S.material("light", (.75, .75, .75), emission=(1, .95, .85), strength=5.0)}, extras={"light": "rect"})

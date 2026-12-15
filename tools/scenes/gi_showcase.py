@@ -33,13 +33,19 @@ TH = .07                   # half thickness of the thin occluders (0.14 m)
 assert 2 * TH >= T
 
 black = S.material("black", (0, 0, 0))
+# painted white brick walls under plain ceilings; terracotta brick in the leak's west room; stone, slate and
+# terracotta tile floors and a plank floor
 shell = S.material("shell", (.82, .82, .8))
-cove_floor = S.material("cove_floor", (.5, .49, .47), rough=.7)
-refl_floor = S.material("reflector_floor", (.3, .29, .28))
-red_floor = S.material("leak_red_floor", (.75, .07, .04))
-orange_wall = S.material("leak_orange_wall", (.9, .55, .15))
+shell_wall = S.material("shell_brick", tex=S.Tex("shell_brick", *S.bricks(
+    [(.84, .83, .8), (.8, .79, .76), (.86, .85, .83)], (.62, .61, .58), 4, 8)))
+cove_floor = S.material("cove_floor", rough=.7, tex=S.Tex("stone_tiles", *S.tiles([(.53, .51, .48), (.46, .45, .43)], (.3, .29, .28), .5, 2)))
+refl_floor = S.material("reflector_floor", tex=S.Tex("slate_tiles", *S.tiles([(.32, .31, .3), (.26, .25, .25)], (.14, .14, .14), .3, 4)))
+red_floor = S.material("leak_red_floor", tex=S.Tex("terracotta_tiles", *S.tiles([(.75, .08, .04), (.6, .06, .035)], (.55, .5, .45), .3, 4)))
+orange_wall = S.material("leak_orange_wall", tex=S.Tex("orange_brick", *S.bricks(
+    [(.9, .55, .18), (.8, .42, .13), (.95, .62, .25), (.75, .36, .11)], (.78, .72, .62), 4, 8)))
 west_ceiling = S.material("leak_west_ceiling", (.85, .85, .85))
-grey_floor = S.material("leak_grey_floor", (.55, .54, .52))
+grey_floor = S.material("leak_grey_floor", tex=S.Tex("planks", *S.planks(
+    [(.56, .43, .3), (.5, .38, .26), (.6, .47, .33)], (.2, .14, .09), .15, 1.2, 8)))
 shelf = S.material("shelf", (.8, .8, .8))
 objw = S.material("objects", (.85, .85, .85))
 silver = S.material("silver", (.92, .92, .94), rough=.2, metal=1.0)
@@ -75,10 +81,10 @@ def face_mat(p, d):
     if p[2] < 0:  # leak
         if p[0] - OL[0] < -.05:
             return red_floor if floor else west_ceiling if ceiling else orange_wall
-        return grey_floor if floor else shell
+        return grey_floor if floor else shell if ceiling else shell_wall
     if p[0] < 0:
-        return cove_floor if floor else shell
-    return refl_floor if floor else shell
+        return cove_floor if floor else shell if ceiling else shell_wall
+    return refl_floor if floor else shell if ceiling else shell_wall
 
 
 def cuts(*bounds):

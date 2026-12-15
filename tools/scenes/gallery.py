@@ -17,13 +17,14 @@ sc["probe_spacing"] = .1
 assert .2 >= S.min_thickness(sc["probe_spacing"])  # the shell
 
 black = S.material("black", (0, 0, 0))
-# polished concrete checker, plaster walls and ceiling
-tiles = [S.material("floor_dark", (.32, .31, .30), rough=.3, tex="concrete"),
-         S.material("floor_light", (.55, .54, .52), rough=.3, tex="concrete")]
-ceiling = S.material("ceiling", (.8, .8, .8), tex="plaster")
-walls = {(1, 0, 0): S.material("teal", (.10, .42, .42), tex="plaster"), (-1, 0, 0): S.material("ochre", (.70, .45, .12), tex="plaster"),
-         (0, 0, 1): S.material("deep_red", (.50, .08, .08), tex="plaster"),
-         (0, 0, -1): S.material("front", (.75, .74, .72), tex="plaster")}
+# a polished herringbone parquet, painted walls over a dark baseboard, framed pictures (below)
+parquet = S.material("parquet", rough=.3, tex=S.Tex("parquet", *S.herringbone(
+    [(.42, .27, .15), (.36, .22, .12), (.48, .32, .18), (.4, .25, .13)], (.15, .09, .05), .075)))
+tiles = [parquet, parquet]
+ceiling = S.material("ceiling", (.8, .8, .8))
+wall = lambda name, col: S.material(name, tex=S.Tex(name, S.baseboard(S.solid(col), (.08, .07, .07), (.03, .03, .03)), (1.0, 4.0)))
+walls = {(1, 0, 0): wall("teal", (.10, .42, .42)), (-1, 0, 0): wall("ochre", (.70, .45, .12)),
+         (0, 0, 1): wall("deep_red", (.50, .08, .08)), (0, 0, -1): wall("front", (.75, .74, .72))}
 
 
 def inside_room(p):
@@ -50,6 +51,16 @@ for i, x in enumerate([2.75, -2.75]):
     S.box(f"skylight_{i}", (x, 3.995, 0), (1.25, .005, 1.0), ceiling, face_mats={"-y": sky}, extras={"light": "rect"})
 S.box("panel", (0, 2.0, 2.995), (2.5, 1.2, .005), walls[(0, 0, -1)],
       face_mats={"-z": S.material("panel", (.75, .74, .72), emission=(1, 1, 1), strength=2.5)}, extras={"light": "rect"})
+
+# framed pictures, 3 cm proud of the walls: three on the back wall, one on each side wall
+GILT, EBONY = (.62, .45, .15), (.05, .04, .035)
+for i, (x, y, w, h, style, frame) in enumerate([(-2.6, 2.3, 1.3, .95, "rings", GILT), (0, 2.45, 1.1, 1.35, "grid", EBONY),
+                                                 (2.6, 2.3, 1.3, .95, "bands", GILT)]):
+    S.box(f"picture_{i}", (x, y, -3 + .015), (w / 2, h / 2, .015),
+          S.material(f"picture_{i}", tex=S.Tex(f"picture_{i}", S.painting((w, h), style, frame), fit=True)))
+for s, style in ((-1, "bands"), (1, "rings")):
+    S.box(f"picture_side_{s:+d}", (s * (5 - .015), 2.2, 0), (.015, .6, .85),
+          S.material(f"picture_side_{s:+d}", tex=S.Tex(f"picture_side_{s:+d}", S.painting((1.7, 1.2), style, EBONY), fit=True)))
 
 # reference strip: dark plinth, seven silver spheres from mirror to rough
 S.box("plinth", (0, .15, -1.5), (2.9, .15, .4), S.material("plinth", (.06, .06, .06), rough=.8))

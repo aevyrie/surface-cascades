@@ -24,10 +24,16 @@ FRAME = .08  # mullion and transom thickness (the analytic scene's transom was 0
 assert FRAME >= S.min_thickness() - 1e-9  # 0.08 m: two 4 cm voxels
 
 black = S.material("black", (0, 0, 0))
-wall = S.material("white_paint", (.8, .8, .8))
+# painted panelling under white walls, a striped yellow wallpaper, a plank floor, a patterned rug, a striped sofa
+# and a picture over it
+wall = S.material("white_paint", tex=S.Tex("white_panelled", S.wainscot(
+    S.solid((.8, .8, .8)), (.8, .79, .76), (.55, .54, .5), (.82, .81, .79), (.3, .22, .15), h=1.0), (.5, 3.0)))
 ceiling = S.material("ceiling", (.85, .85, .85))
-yellow = S.material("yellow_wall", (.85, .68, .08))
-floor = S.material("wood_floor", (.45, .32, .2))
+reveal = S.material("reveal", (.8, .8, .8))
+yellow = S.material("yellow_wall", tex=S.Tex("yellow_paper", S.baseboard(
+    S.stripes([(.85, .68, .08), (.9, .8, .45)], [.09, .035]), (.3, .22, .15), (.1, .07, .05)), (.5, 3.0)))
+floor = S.material("wood_floor", tex=S.Tex("planks", *S.planks(
+    [(.47, .33, .2), (.42, .29, .18), (.5, .36, .23), (.44, .31, .19)], (.15, .1, .06), .14, 1.4, 10)))
 frame = S.material("window_frame", (.3, .25, .2))
 white = S.material("white", (.8, .8, .8))
 
@@ -41,7 +47,7 @@ def inside(p, c, h):
 
 def face_mat(p, d):
     if not inside(p, *INNER):
-        return wall if inside(p, *WINDOW) else black  # window reveals; outside
+        return reveal if inside(p, *WINDOW) else black  # window reveals; outside
     if d == (0, 1, 0):
         return floor
     if d == (0, -1, 0):
@@ -55,11 +61,13 @@ S.solid_grid("room", [-3.3, -3, 2.85, 3, 3.45], [-.3, 0, 1.0, 2.2, 3, 3.3], [-2.
 S.box("mullion", (3.15, 1.6, 0), (.15, .6, FRAME / 2), frame)
 S.box("transom", (3.15, 1.6, 0), (.15, FRAME / 2, 1.0), frame)
 
-S.box("rug", (1.0, .01, -.4), (1.1, .01, 1.2), S.material("red_rug", (.8, .04, .03)))
+S.box("rug", (1.0, .01, -.4), (1.1, .01, 1.2), S.material("red_rug", tex=S.Tex("rug", S.rug((2.2, 2.4), (.7, .04, .03), (.05, .08, .3), (.8, .55, .1), (.85, .8, .65)), fit=True)))
 S.box("table", (-1.6, .375, 1.4), (.5, .375, .5), white)
 S.sphere("copper_sphere", (-1.6, 1.05, 1.4), .3, S.material("copper", (.95, .64, .54), rough=.25, metal=1.0), subdiv=4)
 S.box("cabinet", (-2.5, .9, -1.6), (.3, .9, .5), S.material("steel", (.62, .62, .64), rough=.45, metal=1.0))
-S.box("sofa", (-2.55, .45, .2), (.4, .45, 1.1), white)
+S.box("sofa", (-2.55, .45, .2), (.4, .45, 1.1), S.material("sofa", tex=S.Tex("sofa_stripes", S.stripes(
+    [(.82, .8, .74), (.2, .3, .55), (.82, .8, .74), (.7, .2, .15)], [.06, .03, .06, .03]), (.36, .36))))
+S.box("picture", (-3 + .015, 1.75, .2), (.015, .4, .6), S.material("picture", tex=S.Tex("picture", S.painting((1.2, .8), "bands", (.62, .45, .15)), fit=True)))
 
 ball = lambda t: (1.2, .62, -.4 + 1.7 * math.sin(t * .0005))
 b = S.sphere("ball", ball(0), .35, S.material("ball", (.9, .9, .9)), subdiv=4)

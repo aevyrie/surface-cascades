@@ -185,10 +185,10 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   `{"exposure": k}` the default exposure and `{"probe_spacing": m}` the level-0 probe spacing. Empties tagged
   `{"probe_volume": true}` (`scene_lib.probe_volume`) bound where probes go: only surfaces inside their union get
   probes, so the outside of a closed shell gets none, and empty space that reaches no volume is baked solid. Occluders must be at least two SDF voxels and one level-0 probe spacing thick
-  (`scene_lib.min_thickness`). Walls, floors and fabrics carry base-colour textures (`scene_lib.material(..., tex=kind)`:
-  paint, plaster, concrete, wood, tile or fabric, generated with numpy from seeded periodic noise, the base colour's
-  mean with about ±20 % variation, box-projected in world metres, JPEG inside the glb); Cycles renders them from the
-  same file. `assets/scenes/gi-showcase.glb` (`tools/scenes/gi_showcase.py`) is the GI showcase
+  (`scene_lib.min_thickness`). Walls, floors, rugs and pictures carry base-colour textures (`scene_lib.material(..., tex=Tex(...))`:
+  designed patterns drawn with numpy, such as herringbone, planks, tiles, brick, wallpaper, wainscoting, baseboards,
+  rugs and framed pictures; box-projected in world metres or fitted to the object, JPEG inside the glb); Cycles
+  renders them from the same file. `assets/scenes/gi-showcase.glb` (`tools/scenes/gi_showcase.py`) is the GI showcase
   block with cameras `cove`, `reflector` and `leak` (qgate views `cove-glb`, `reflector-glb`, `leak-glb`).
   `assets/scenes/city.glb` (`tools/scenes/city.py`) is the large-scale test: a 400 m district at 1:1 scale under a low
   sun, built from an instanced kit, with human-scale pieces (bench, steps, door and window recesses, bollards,

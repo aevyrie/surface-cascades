@@ -32,15 +32,14 @@ Conventions:
 - Other scene extras: "exposure" (the default tonemap exposure, 1.2 without it) and "bench" ([eye, target]
   keyframes, six numbers each, for the benchmark's camera path).
 - Time: the scene runs at FPS frames per second; frame f is time f / FPS s (surface-rc's time_ms = 1000 f / FPS).
-- Textures: material(..., tex=kind) gives a material a base-colour texture of a surface kind (TEX_KINDS: paint,
-  plaster, concrete, wood, tile, fabric), generated here with numpy from a seeded periodic noise (it tiles, and the
-  glb is the same every build): the base colour times a variation of mean 1, so the texture's mean is the base colour
-  (what surface-rc's GI uses for the material, and its flat look with textures off). Variation stays within about
-  +-20 %. Textured faces get box-projected UVs in world metres at export (one repeat per TEX_KINDS metres along the
-  face's two other axes), so texel size is the same on every surface. The images ship inside the glb as JPEG.
+- Textures: material(..., tex=Tex(...)) gives a material a base-colour texture: designed surface detail drawn with
+  numpy from simple shapes (brick, tiles, plank and herringbone floors, wallpaper prints, panelling and baseboards,
+  rugs, framed pictures), supersampled for crisp edges, deterministic (the glb is the same every build). Repeating
+  textures are box-projected in world metres (wall patterns line up with the floor at y = 0); fitted ones (Tex(...,
+  fit=True): pictures, rugs) span each face of their object. surface-rc's GI uses each texture's mean colour, as do
+  its primary pixels with textures off. The images ship inside the glb as JPEG.
 """
 import math
-import zlib
 import numpy as np
 import bpy
 import bmesh
@@ -71,95 +70,281 @@ def reset():
     return sc
 
 
-# texture kinds: metres per repeat of the image (box-projected UVs, see the module docs)
-TEX_KINDS = {"paint": 1.0, "plaster": 2.0, "concrete": 2.0, "wood": 2.0, "tile": 1.0, "fabric": .5}
-TEX_PX = 512
+# ---- base-colour textures (see the module docs)
+TEX_PX = 512  # image size; surface-rc draws every base-colour image at a common size, 512 for a few dozen images
+TEX_SS = 3    # supersampling per axis: crisp edges without aliasing
 
 
-def _noise(rng, n, su, sv=None):
-    """white noise on the n x n torus (it tiles) low-passed by a gaussian of su x sv pixels (u: columns, v: rows),
-    scaled to unit standard deviation"""
-    sv = su if sv is None else sv
-    f = np.fft.fftfreq(n)
-    fv, fu = np.meshgrid(f, f, indexing="ij")
-    h = np.exp(-2 * np.pi ** 2 * ((fu * su) ** 2 + (fv * sv) ** 2))
-    x = np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((n, n))) * h))
-    return x / x.std()
+_MEAN = {}  # texture name -> mean linear colour
 
 
-def _fbm(rng, n, s0, octaves=4):
-    """sum of octaves of _noise from s0 pixels down, each half the amplitude; unit standard deviation"""
-    w = [.5 ** i for i in range(octaves)]
-    return sum(wi * _noise(rng, n, s0 * wi) for wi in w) / math.sqrt(sum(wi * wi for wi in w))
+class Tex:
+    """A base-colour texture: fn(x, y) -> linear rgb, evaluated on numpy arrays.
+    Box-projected (fit False): x, y in metres within one repeat (su, sv), y up from the floor, so wall patterns
+    such as a baseboard line up with y = 0. Fitted (fit True): x, y in [0, 1] across each face of the object, y up
+    (a decal: a painting, a rug)."""
+
+    def __init__(self, name, fn, repeat=(1.0, 1.0), fit=False):
+        self.name, self.fn, self.repeat, self.fit = name, fn, repeat, fit
+
+    def image(self):
+        """the image (sRGB 8-bit, packed), made once per texture name"""
+        if self.name in bpy.data.images:
+            return bpy.data.images[self.name]
+        n, ss = TEX_PX, TEX_SS
+        su, sv = (1.0, 1.0) if self.fit else self.repeat
+        k = (np.arange(n * ss) + .5) / (n * ss)
+        x = (k * su)[None, :]
+        y = ((1 - k) * sv)[:, None]  # row 0 is the image's top
+        x, y = np.broadcast_arrays(x, y)
+        lin = np.clip(self.fn(x, y), 0, 1).reshape(n, ss, n, ss, 3).mean((1, 3))
+        srgb = np.where(lin <= .0031308, lin * 12.92, 1.055 * lin ** (1 / 2.4) - .055)
+        px = np.ones((n, n, 4), np.float32)
+        px[..., :3] = np.round(srgb * 255) / 255
+        im = bpy.data.images.new(self.name, n, n, alpha=False)
+        im.pixels.foreach_set(px[::-1].ravel())
+        im.pack()
+        _MEAN[self.name] = tuple(lin.reshape(-1, 3).mean(0))
+        return im
 
 
-def _variation(kind, n, rng):
-    """relative albedo variation (about mean 0) of a surface kind: n x n, rows along v"""
-    u, v = np.arange(n)[None, :], np.arange(n)[:, None]
-    if kind == "paint":  # faint roller blotches and stipple
-        return .05 * _fbm(rng, n, 48) + .04 * _noise(rng, n, 1.5)
-    if kind == "plaster":  # trowel clouds and grain
-        return .09 * _fbm(rng, n, 64) + .04 * _noise(rng, n, 3) + .025 * _noise(rng, n, .8)
-    if kind == "concrete":  # mottling, grain and a few dark pores
-        pores = np.clip(_noise(rng, n, 1.2) - 2.3, 0, None)
-        return .08 * _fbm(rng, n, 48) + .05 * _noise(rng, n, 4) + .03 * _noise(rng, n, .8) - .3 * pores
-    if kind == "wood":  # planks along u (8 per repeat), one end joint per plank, grain along the plank
-        pw = n // 8
-        row = v // pw
-        joint = rng.integers(0, n, 8)[row]
-        seam = ((v % pw) < 1) | (((u - joint) % n) < 1)
-        grain = .07 * _noise(rng, n, 48, 1.2) + .04 * _noise(rng, n, 12, .6) + .02 * _noise(rng, n, 1)
-        return rng.normal(0, .08, 8)[row] + grain - .35 * seam
-    if kind == "tile":  # square tiles (2 x 2 per repeat), each its own shade, with grout lines
-        tw = n // 2
-        tile = rng.normal(0, .05, 4)[(v // tw) * 2 + u // tw]
-        grout = ((u % tw) < 3) | ((v % tw) < 3)
-        return tile + .04 * _fbm(rng, n, 32) + .02 * _noise(rng, n, 1) - .3 * grout
-    if kind == "fabric":  # plain weave of 4-pixel threads, slubs along the threads
-        weave = np.where((u // 4 + v // 4) % 2 == 0, .04, -.04)
-        return weave + .06 * _fbm(rng, n, 24) + .03 * _noise(rng, n, 1, 6)
-    raise ValueError(f"unknown texture kind {kind}")
+def _c(col):
+    return np.asarray(col, dtype=float)
 
 
-def texture_image(kind, base):
-    """The base-colour image of a surface kind (TEX_KINDS) and linear base colour: base x (1 + variation), clipped to
-    [0, 1] and rescaled so each channel's mean is the base colour; sRGB 8-bit. Seeded by the kind (deterministic);
-    materials of the same kind and colour share one image."""
-    key = f"{kind}_{base[0]:.3f}_{base[1]:.3f}_{base[2]:.3f}"
-    if key in bpy.data.images:
-        return bpy.data.images[key]
-    n = TEX_PX
-    rng = np.random.default_rng(zlib.crc32(kind.encode()))
-    x = _variation(kind, n, rng)
-    # wood: darker grain more saturated (red varies least, blue most)
-    sat = (1.0, 1.1, 1.25) if kind == "wood" else (1.0, 1.0, 1.0)
-    lin = np.stack([base[c] * (1 + sat[c] * x) for c in range(3)], -1)
-    for _ in range(4):  # mean back to the base colour where clipping moved it
-        lin = np.clip(lin, 0, 1)
-        m = lin.reshape(-1, 3).mean(0)
-        lin = lin * np.where(m > 0, np.array(base) / np.maximum(m, 1e-9), 1)
-    lin = np.clip(lin, 0, 1)
-    srgb = np.where(lin <= .0031308, lin * 12.92, 1.055 * lin ** (1 / 2.4) - .055)
-    px = np.ones((n, n, 4), np.float32)
-    px[..., :3] = np.round(srgb * 255) / 255
-    im = bpy.data.images.new(key, n, n, alpha=False)
-    im.pixels.foreach_set(px[::-1].ravel())
-    im.pack()
-    return im
+def _hash(*k):
+    """deterministic value in [0, 1) per integer cell"""
+    s = sum(np.asarray(v, dtype=float) * c for v, c in zip(k, (12.9898, 78.233, 37.719)))
+    return np.mod(np.sin(s) * 43758.5453, 1.0)
+
+
+def _pick(cols, h):
+    """per-cell colour: cols[int(h * len)] (h in [0, 1)), as an (..., 3) array"""
+    cols = np.asarray(cols, dtype=float)
+    return cols[np.minimum((h * len(cols)).astype(int), len(cols) - 1)]
+
+
+def _rect_line(x, y, x0, y0, x1, y1, w):
+    """the outline (width w) of the rectangle [x0, x1] x [y0, y1]"""
+    inside = (x > x0 - w / 2) & (x < x1 + w / 2) & (y > y0 - w / 2) & (y < y1 + w / 2)
+    core = (x > x0 + w / 2) & (x < x1 - w / 2) & (y > y0 + w / 2) & (y < y1 - w / 2)
+    return inside & ~core
+
+
+def solid(col):
+    return lambda x, y: np.broadcast_to(_c(col), x.shape + (3,)).copy()
+
+
+def stripes(cols, widths):
+    """vertical stripes of the given colours and widths (m), repeating"""
+    edges = np.cumsum(widths)
+    def f(x, y):
+        i = np.searchsorted(edges, np.mod(x, edges[-1]), side="right")
+        return np.asarray(cols, dtype=float)[np.minimum(i, len(cols) - 1)]
+    return f
+
+
+def diamonds(bg, fg, sx, sy, lw=.004):
+    """a geometric print: a lattice of diamond outlines (cells sx x sy m) with a dot in each"""
+    def f(x, y):
+        u, v = np.mod(x / sx, 1) - .5, np.mod(y / sy, 1) - .5
+        d = np.abs(u) * sx + np.abs(v) * sy  # metres-ish along the cell
+        r = .5 * min(sx, sy)
+        on = (np.abs(d - .8 * r) < lw / 2 * 1.5) | (np.hypot(u * sx, v * sy) < .12 * r)
+        return np.where(on[..., None], _c(fg), _c(bg))
+    return f
+
+
+def wainscot(upper, panel, line, rail, base, h=.9, base_h=.12, pw=.5):
+    """a wall: `upper` above the chair rail at h, painted panelling below (panels pw wide, their mouldings drawn in
+    `line`), a baseboard of base_h"""
+    def f(x, y):
+        c = upper(x, y)
+        lx = np.mod(x, pw)
+        low = y < h
+        c[low] = _c(panel)
+        mould = _rect_line(lx, y, .06, base_h + .08, pw - .06, h - .08, .008) | _rect_line(lx, y, .075, base_h + .095, pw - .075, h - .095, .003)
+        c[mould] = _c(line)
+        c[(y >= h) & (y < h + .04)] = _c(rail)
+        c[np.abs(y - (h + .04)) < .002] = _c(line)
+        c[y < base_h] = _c(base)
+        c[np.abs(y - base_h) < .0025] = _c(line)
+        return c
+    return f
+
+
+def baseboard(upper, base, line, base_h=.15):
+    """`upper` above a baseboard of base_h m, with a thin shadow line on its top edge"""
+    def f(x, y):
+        c = upper(x, y)
+        c[y < base_h] = _c(base)
+        c[np.abs(y - base_h) < .0025] = _c(line)
+        return c
+    return f
+
+
+def panel_lines(col, line, pw, w=.002):
+    """a plain painted wall with thin vertical panel seams every pw m"""
+    def f(x, y):
+        c = solid(col)(x, y)
+        c[np.abs(np.mod(x + w, pw) - w) < w / 2 + 1e-9] = _c(line)
+        return c
+    return f
+
+
+def bricks(cols, mortar, nx, ny, bl=.225, bh=.075, m=.01, jitter=.06):
+    """running-bond brick: bricks bl x bh m (with their mortar joint m), colours picked per brick, nx bricks by ny
+    courses per repeat (ny even)"""
+    def f(x, y):
+        row = np.floor(y / bh)
+        xo = x + np.mod(row, 2) * bl / 2
+        col = np.floor(xo / bl)
+        lx, ly = xo - col * bl, y - row * bh
+        col, row = np.mod(col, nx), np.mod(row, ny)
+        c = _pick(cols, _hash(col, row)) * (1 + jitter * (2 * _hash(row, col, 7) - 1))[..., None]
+        joint = (lx < m / 2) | (lx > bl - m / 2) | (ly < m / 2) | (ly > bh - m / 2)
+        c[joint] = _c(mortar)
+        return c
+    return f, (nx * bl, ny * bh)
+
+
+def tiles(cols, grout, size, n, g=.004, jitter=.04):
+    """square tiles of `size` m in a checker of cols (two or more), each with a slight tone of its own, n per repeat"""
+    def f(x, y):
+        i, j = np.floor(x / size), np.floor(y / size)
+        lx, ly = x - i * size, y - j * size
+        i, j = np.mod(i, n), np.mod(j, n)
+        k = np.mod(i + j, len(cols)).astype(int)
+        c = np.asarray(cols, dtype=float)[k] * (1 + jitter * (2 * _hash(i, j) - 1))[..., None]
+        c[(lx < g / 2) | (lx > size - g / 2) | (ly < g / 2) | (ly > size - g / 2)] = _c(grout)
+        return c
+    return f, (n * size, n * size)
+
+
+def _grain(across, h):
+    """fine grain lines along a board: across = position across the board in [0, 1]"""
+    return 1 + .05 * np.sin(2 * np.pi * (across * (4 + 3 * h) + 5 * h)) * np.sin(2 * np.pi * (across * 11 + h * 9))
+
+
+def planks(cols, seam, w, length, nrows, seam_w=.0015):
+    """a plank floor: boards w m wide and `length` long in rows along x, end joints staggered per row, nrows rows
+    per repeat"""
+    def f(x, y):
+        row = np.floor(y / w)
+        rr = np.mod(row, nrows)
+        xo = x + _hash(rr, 3) * length
+        col = np.floor(xo / length)
+        lx, ly = xo - col * length, y - row * w
+        h = _hash(np.mod(col, 1), rr)
+        c = _pick(cols, h) * _grain(ly / w, h)[..., None]
+        c[(ly < seam_w / 2) | (ly > w - seam_w / 2) | (lx < seam_w / 2) | (lx > length - seam_w / 2)] = _c(seam)
+        return c
+    return f, (length, nrows * w)
+
+
+def herringbone(cols, seam, w, ratio=4, seam_w=.0015):
+    """herringbone parquet: boards w x ratio w m, laid along x and y alternately in steps along the diagonal; one
+    repeat is 2 ratio w square"""
+    n, T = ratio, 2 * ratio
+    def f(x, y):
+        X, Y = x / w, y / w
+        c = np.zeros(X.shape + (3,))
+        for j in range(-3, 4):
+            for vertical in (False, True):
+                i = np.floor(X - j * n) if vertical else np.floor(Y + j * n)
+                qx, qy = X - i - j * n, Y - i + j * n
+                if vertical:
+                    hit = (qx >= 0) & (qx < 1) & (qy >= 1) & (qy < 1 + n)
+                    edge = np.minimum(np.minimum(qx, 1 - qx), np.minimum(qy - 1, 1 + n - qy))
+                    across = qx
+                else:
+                    hit = (qx >= 0) & (qx < n) & (qy >= 0) & (qy < 1)
+                    edge = np.minimum(np.minimum(qx, n - qx), np.minimum(qy, 1 - qy))
+                    across = qy
+                ox, oy = np.mod(i + j * n, T), np.mod(i - j * n, T)
+                h = _hash(ox, oy, 1 + vertical)
+                col = _pick(cols, h) * _grain(across, h)[..., None]
+                col[edge * w < seam_w / 2] = _c(seam)
+                c[hit] = col[hit]
+        return c
+    return f, (T * w, T * w)
+
+
+def rug(size, field, border, accent, light):
+    """a rug of size (w, d) m (fitted): bands of border colours, a field with a diamond lattice and a central
+    medallion"""
+    W, D = size
+    def f(x, y):
+        X, Y = x * W, y * D  # metres
+        d = np.minimum(np.minimum(X, W - X), np.minimum(Y, D - Y))
+        c = solid(field)(x, y)
+        u, v = np.abs(X - W / 2), np.abs(Y - D / 2)
+        lat = (np.abs(np.mod(X + Y, .2) - .1) < .006) | (np.abs(np.mod(X - Y, .2) - .1) < .006)
+        c[lat] = _c(accent) * .5 + _c(field) * .5
+        med = u / (W * .22) + v / (D * .22)
+        c[med < 1] = _c(border)
+        c[np.abs(med - 1) < .04] = _c(light)
+        c[med < .45] = _c(accent)
+        c[d < .2] = _c(border)
+        band = (d > .06) & (d < .15)
+        dots = band & (np.abs(np.mod(X + Y, .12) - .06) < .02) & (np.abs(np.mod(X - Y, .12) - .06) < .02)
+        c[dots] = _c(accent)
+        c[(np.abs(d - .045) < .008) | (np.abs(d - .19) < .008)] = _c(light)
+        c[d < .02] = _c(accent)
+        return c
+    return f
+
+
+def painting(size, style, frame, mat=(.75, .72, .65), frame_w=.07, mat_w=.06):
+    """a framed picture of size (w, h) m (fitted): a frame, a mat and an artwork (style: 'grid', 'bands', 'rings')"""
+    W, H = size
+    def f(x, y):
+        X, Y = x * W, y * H
+        d = np.minimum(np.minimum(X, W - X), np.minimum(Y, H - Y))
+        aw, ah = W - 2 * (frame_w + mat_w), H - 2 * (frame_w + mat_w)
+        u, v = (X - frame_w - mat_w) / aw, (Y - frame_w - mat_w) / ah  # [0, 1] over the artwork
+        if style == "grid":  # red, blue and yellow blocks between black bars
+            c = solid((.8, .78, .72))(x, y)
+            c[(u < .62) & (v > .38)] = _c((.62, .05, .04))
+            c[(u > .62) & (v < .25)] = _c((.03, .12, .5))
+            c[(u < .22) & (v < .38)] = _c((.85, .62, .03))
+            c[(u > .62) & (v > .82)] = _c((.03, .03, .03))
+            bars = (np.abs(u - .62) < .012) | (np.abs(v - .38) < .012) | ((u < .62) & (np.abs(u - .22) < .012)) | \
+                   ((u > .62) & (np.abs(v - .25) < .012)) | ((u > .62) & (np.abs(v - .82) < .012))
+            c[bars] = _c((.02, .02, .02))
+        elif style == "bands":  # stacked colour fields
+            c = solid((.45, .12, .05))(x, y)
+            c[(v > .55) & (v < .92) & (u > .06) & (u < .94)] = _c((.85, .4, .05))
+            c[(v > .08) & (v < .45) & (u > .06) & (u < .94)] = _c((.2, .05, .12))
+        else:  # rings
+            c = solid((.04, .2, .3))(x, y)
+            r = np.hypot((u - .45) * aw, (v - .55) * ah) / min(aw, ah)
+            for k, col in enumerate([(.85, .6, .1), (.6, .08, .05), (.9, .85, .7), (.1, .45, .35)]):
+                c[(r > .1 * k) & (r < .1 * k + .07)] = _c(col)
+            c[np.hypot((u - .78) * aw, (v - .2) * ah) / min(aw, ah) < .08] = _c((.8, .1, .1))
+        c[d < frame_w + mat_w] = _c(mat)
+        c[d < frame_w] = _c(frame)
+        c[np.abs(d - frame_w * .5) < .004] = _c(frame) * .55
+        return c
+    return f
 
 
 def material(name, base=(.8, .8, .8), rough=1.0, metal=0.0, emission=None, strength=1.0, tex=None):
-    """Principled material. Dielectrics with rough >= 1 are pure Lambert (no specular layer). tex: a surface kind
-    (TEX_KINDS) for a base-colour texture whose mean is base (see the module docs)."""
+    """Principled material. Dielectrics with rough >= 1 are pure Lambert (no specular layer). tex: a Tex, the base
+    colour's texture (its mean is the albedo surface-rc's GI uses; base is then ignored)."""
     m = bpy.data.materials.new(name)
     m.use_nodes = True
     p = m.node_tree.nodes["Principled BSDF"]
     p.inputs["Base Color"].default_value = (*base, 1)
     if tex is not None:
         t = m.node_tree.nodes.new("ShaderNodeTexImage")
-        t.image = texture_image(tex, base)
+        t.image = tex.image()
+        p.inputs["Base Color"].default_value = (*_MEAN[tex.name], 1)  # unused (linked): the viewport's flat colour
         m.node_tree.links.new(t.outputs["Color"], p.inputs["Base Color"])
-        m["tex_scale"] = TEX_KINDS[tex]
+        if tex.fit:
+            m["tex_fit"] = True
+        else:
+            m["tex_repeat"] = list(tex.repeat)
     p.inputs["Roughness"].default_value = rough
     p.inputs["Metallic"].default_value = metal
     if metal == 0.0 and rough >= 1.0:
@@ -416,31 +601,42 @@ def instance(src, pos, yaw=0.0, scale=1.0, name=None):
 
 
 def box_uvs():
-    """UVs of every mesh with a textured material: each face's world position (y-up, metres) on the plane of its
-    normal's dominant axis over its material's metres per repeat (normal along x: (z, y), along y: (x, z), along z:
-    (x, y)); faces of untextured materials get 0. A mesh shared by several objects is mapped from the first."""
+    """UVs of every mesh with a textured material, from each face's world position (y-up, metres) on the plane of
+    its normal's dominant axis, (a, b) = (z, y) for a normal along x, (x, z) along y, (x, y) along z: over the
+    texture's repeat (Tex.repeat), or for a fitted texture (Tex.fit) over the object's extent on that plane, so the
+    image spans the face. Faces of untextured materials get 0. A mesh shared by several objects is mapped from the
+    first."""
     done = set()
     for ob in bpy.data.objects:
         if ob.type != "MESH" or ob.data.name in done:
             continue
         me = ob.data
-        scale = [m.get("tex_scale") if m is not None else None for m in me.materials]
-        if not any(scale):
+        mats = [m if m is not None and ("tex_repeat" in m or "tex_fit" in m) else None for m in me.materials]
+        if not any(mats):
             continue
         done.add(me.name)
         uv = me.uv_layers.get("UVMap") or me.uv_layers.new(name="UVMap")
         mw = ob.matrix_world
         nm = mw.to_3x3().inverted().transposed()
+        world = [mw @ v.co for v in me.vertices]
+        world = [(q.x, q.z, -q.y) for q in world]  # y-up
+        lo = [min(p[i] for p in world) for i in range(3)]
+        hi = [max(p[i] for p in world) for i in range(3)]
+        plane = ((2, 1), (0, 2), (0, 1))
         for f in me.polygons:
-            s = scale[f.material_index] if f.material_index < len(scale) else None
+            m = mats[f.material_index] if f.material_index < len(mats) else None
             nb = nm @ f.normal
-            n = (abs(nb.x), abs(nb.z), abs(nb.y))  # y-up axes
-            ax = n.index(max(n))
+            n = (abs(nb.x), abs(nb.z), abs(nb.y))
+            a, b = plane[n.index(max(n))]
             for li in f.loop_indices:
-                q = mw @ me.vertices[me.loops[li].vertex_index].co
-                p = (q.x, q.z, -q.y)
-                c = ((p[2], p[1]), (p[0], p[2]), (p[0], p[1]))[ax]
-                uv.data[li].uv = (c[0] / s, c[1] / s) if s else (0.0, 0.0)
+                p = world[me.loops[li].vertex_index]
+                if m is None:
+                    uv.data[li].uv = (0.0, 0.0)
+                elif "tex_fit" in m:
+                    uv.data[li].uv = ((p[a] - lo[a]) / max(hi[a] - lo[a], 1e-9), (p[b] - lo[b]) / max(hi[b] - lo[b], 1e-9))
+                else:
+                    su, sv = m["tex_repeat"]
+                    uv.data[li].uv = (p[a] / su, p[b] / sv)
 
 
 def export(path):

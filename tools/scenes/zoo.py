@@ -76,14 +76,17 @@ B = {b.slug: b for b in BAYS}
 
 # ---- materials: neutral architecture, each case's own colours
 black = S.material("exterior", (0, 0, 0))
-hall_wall = S.material("hall_wall", (.6, .6, .6))
-hall_floor = S.material("hall_floor", (.3, .3, .3))
+# the hall: painted panelling and a chequered stone floor; the bays: a pale tile floor; 2.1's walls with seams
+hall_wall = S.material("hall_wall", tex=S.Tex("hall_panelled", S.wainscot(
+    S.solid((.6, .6, .6)), (.55, .55, .54), (.35, .35, .34), (.62, .62, .6), (.15, .14, .13)), (.5, 3.5)))
+hall_ceiling = S.material("hall_ceiling", (.6, .6, .6))
+hall_floor = S.material("hall_floor", tex=S.Tex("hall_tiles", *S.tiles([(.33, .32, .3), (.26, .26, .25)], (.18, .18, .17), .5, 2)))
 white = S.material("white", (.75, .75, .75))
-grey_floor = S.material("grey_floor", (.45, .45, .45))
+grey_floor = S.material("grey_floor", tex=S.Tex("bay_tiles", *S.tiles([(.47, .47, .46), (.43, .43, .42)], (.3, .3, .3), .4, 5)))
 dark = S.material("dark_grey", (.45, .45, .45))
 cove_white = S.material("cove_white", (.9, .9, .9))
-red = S.material("red", (.75, .06, .05))
-green = S.material("green", (.08, .6, .1))
+red = S.material("red", tex=S.Tex("red_seams", S.panel_lines((.75, .06, .05), (.6, .05, .04), .5), (.5, 3.5)))
+green = S.material("green", tex=S.Tex("green_seams", S.panel_lines((.08, .6, .1), (.06, .48, .08), .5), (.5, 3.5)))
 placard = S.material("placard", (.06, .06, .06))
 letters = S.material("letters", (.85, .85, .85))
 stripe = S.material("stripe", (.04, .04, .04))
@@ -138,7 +141,7 @@ def bay_of(p):
 def face_mat(p, d):
     floor, ceiling = d == (0, 1, 0), d == (0, -1, 0)
     if inside(p, HALL) or any(inside(p, q) for q in PORTALS):
-        return hall_floor if floor else hall_wall
+        return hall_floor if floor else hall_ceiling if ceiling else hall_wall
     b = bay_of(p) or (SUN_B if inside(p, WINDOW) else None)
     if b is None:
         return black  # outside the block

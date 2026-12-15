@@ -10,14 +10,16 @@ import scene_lib as S
 
 out = sys.argv[sys.argv.index("--") + 1]
 S.reset()
-# matte paint: a faint roller texture on every wall and block
-white = S.material("white", (.725, .71, .68), tex="paint")
-red = S.material("red", (.63, .065, .05), tex="paint")
-green = S.material("green", (.14, .45, .091), tex="paint")
+white = S.material("white", (.725, .71, .68))
+# painted walls with faint vertical panel seams every 0.5 m (the floor, ceiling and blocks plain)
+seams = lambda name, col: S.material(name, col, tex=S.Tex(name, S.panel_lines(col, tuple(.8 * c for c in col), .5), (.5, 2.0)))
+red = seams("red", (.63, .065, .05))
+green = seams("green", (.14, .45, .091))
+back = seams("back", (.725, .71, .68))
 # room: 2 x 2 x 2 m inside, walls 0.2 m thick, open toward +z
 S.box("floor", (0, -.1, 0), (1.2, .1, 1.2), white)
 S.box("ceiling", (0, 2.1, 0), (1.2, .1, 1.2), white)
-S.box("back", (0, 1, -1.1), (1.0, 1.0, .1), white)
+S.box("back", (0, 1, -1.1), (1.0, 1.0, .1), back)
 S.box("left", (-1.1, 1, 0), (.1, 1.0, 1.2), red)
 S.box("right", (1.1, 1, 0), (.1, 1.0, 1.2), green)
 # ceiling light: a 0.5 x 0.4 m fixture whose underside emits radiance 16 (1, .85, .6)
