@@ -3,8 +3,32 @@
   publish = "."
   command = ""
 
-# index.html and app.js revalidate on every load; app.js loads pkg/ with its build id in the URL
+# Netlify merges every rule that matches a path, so the rules below match disjoint paths.
+
+# The page, its script, the scenes and the build id revalidate on every load.
 [[headers]]
-  for = "/*"
+  for = "/"
   [headers.values]
     Cache-Control = "no-cache"
+[[headers]]
+  for = "/index.html"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
+  for = "/app.js"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
+  for = "/pkg/build-id.txt"
+  [headers.values]
+    Cache-Control = "no-cache"
+
+# The wasm and its bindings are requested with the build id in their URL (?v=<id>), so a cached copy is never stale.
+[[headers]]
+  for = "/pkg/surface-rc*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
