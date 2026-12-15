@@ -275,9 +275,7 @@ every light itself, unshadowed in closed form, and takes each one's shadow facto
 the levels of its ring stack finest first, each taking the share its irradiance weight covers (trilinear × normal
 similarity: a probe's factor of a light below its own surface's horizon is that surface's shadow), as the irradiance
 fallback reads them, so a hit out of view of the view-limited levels reads the coarser ones. Only where no probe
-with a current cache covers it does a hit march its lights. In the cascade and near-field passes the hits' direct
-light runs after the workgroup's rays, those that march compacted onto its last lanes, so a march holds as few SIMD
-groups as it can.
+with a current cache covers it does a hit march its lights.
 
 - **E8, shadow approximation.** Penumbrae are estimated from straight edges: the SDF's minimum distance along
   the ray outside occluders, and two cross-sections of each occluder the ray passes through, so at corners (two

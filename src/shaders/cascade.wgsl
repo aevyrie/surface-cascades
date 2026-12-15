@@ -77,9 +77,7 @@ const SLICE: u32 = 64u;   // = lod.rs SLICE
 fn slices(r: u32) -> u32 { return max(max(r * r / SLICE, r / 4u), 1u); }
 var<private> g_dlum: f32 = 0.;   // this texel's |Δ luminance| and luminance
 var<private> g_lum: f32 = 0.;
-var<private> g_jk: vec3f;   // the texel's factor on its hit's direct light (hit_jobs.wgsl): albedo / π × the hit's share
-// the texel's merged radiance before its hit's direct light, its seam code, its radiance index, and the weight of its
-// history
+// the texel's merged radiance, its seam code, its radiance index, and the weight of its history
 var<private> g_out: vec3f;
 var<private> g_sc: u32;
 var<private> g_o: u32;
@@ -96,10 +94,8 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   casc = wave.seg[sg];
   // x: global probe index + 1 (0 = no texel), y: global slice index
   let res = texel((wg - casc.wg0) * 64u + li);
-  // its hit's direct light, with the workgroup's
-  let J = hit_jobs(li);
   if (res.x > 0.) {
-    let L = g_out + g_jk * J;
+    let L = g_out;
     let ow = c_rad[g_o];
     let old = vec3f(unpack2x16float(ow.x), unpack2x16float(ow.y).x);
     let nw = mix(L, old, g_hist);
@@ -232,7 +228,7 @@ fn texel(i0: u32) -> vec2f {
     if (sf) { hq = so + sv * max(ts, 0.); hw = 1.; }
     else if (ts >= 0.) { g_sc = 1u + u32(round(clamp(ts / sl, 0., 1.) * f32(SEAM_CLEAR - 2u))); }
   }
-  if (hw > 0.) { L += hw * shade_hit(hq); g_jk = hw * g_alb / PI; }
+  if (hw > 0.) { L += hw * shade_hit(hq); }
   g_out = L; g_o = u32(A.y) + i; g_hist = frame.temporal * (1. - fresh);
   return vec2f(f32(A.z + i32(k) + 1), C.w + f32(i / (rr / slices(r))));
 }

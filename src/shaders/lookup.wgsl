@@ -483,8 +483,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
 // factor of a light below its own surface's horizon is that surface's shadow, which a hit facing elsewhere lacks).
 // Only probes whose cache is current count (static lights since frame.num_rects.z, dynamic ones since .w), and every
 // probe read is stamped (vis_at(k, 3), every VIS_HOLD / 2 frames: fewer writes) so light_vis keeps it current. Where no probe covers the hit it marches every
-// light. One direct_light_m call site (GPU compilers inline every call; solver.rs HIT_JOB defers it in the cascade and
-// near-field passes).
+// light. One direct_light_m call site (GPU compilers inline every call).
 fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
   g_vis_use = 0u;
   if (VIS_CACHE && frame.direct != 0u) {

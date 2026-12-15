@@ -63,15 +63,6 @@ impl Prelude {
     }
 }
 
-/// hit_direct's direct light at the hit (lookup.wgsl)
-const HIT_JOB: &str = "var R = direct_light_m(p, n, SH_LIFT, 0x1fffu);";
-
-/// A prelude whose hits defer their direct light to hit_jobs.wgsl: hit_direct records it instead.
-fn hit_jobs(prelude: String) -> String {
-    assert!(prelude.contains(HIT_JOB), "hit_direct's direct_light_m call missing from lookup.wgsl");
-    let rec = "var R = vec3f(0.); g_job = true; g_jp = p; g_jn = n; g_jv = g_vis_in; g_ju = g_vis_use;";
-    format!("{}\n{}", prelude.replace(HIT_JOB, rec), src("hit_jobs.wgsl"))
-}
 /// words per probe for the light visibility cache (common.wgsl VIS_WORDS)
 const VIS_WORDS: i32 = 8;
 /// a light is dynamic while it moved within this many frames: probes cache its direct light apart from the static
@@ -698,7 +689,7 @@ impl Solver {
             // ray hits on a mover take its irradiance from the mover's own probes (as the viewer does), not from world
             // probes, which see the mover itself: a bright mover would light itself (gi-showcase reflector card: red 2x)
             move || {
-                let text = hit_jobs(p.text()).replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
+                let text = p.text().replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
                 format!("{}\n{}\n{}", text, src("hit.wgsl"), src("cascade.wgsl"))
                     .replace("const CONE_K: f32 = 0.;", &format!("const CONE_K: f32 = {:?};", std::env::var("CASC_CONE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0)))
                     .replace("const SEAM_CACHE: bool = true;", &format!("const SEAM_CACHE: bool = {};", p.seam_cache()))
@@ -713,7 +704,7 @@ impl Solver {
         let near_pipe = compute_pipeline(
             device,
             "near field",
-            move || format!("{}\n{}\n{}", hit_jobs(p.text()), src("hit.wgsl"), src("near_field.wgsl")),
+            move || format!("{}\n{}\n{}", p.text(), src("hit.wgsl"), src("near_field.wgsl")),
             &[&g0_layout, &near_layout],
         );
         movers.build_passes(device, &prelude, &g0_layout, &irr);

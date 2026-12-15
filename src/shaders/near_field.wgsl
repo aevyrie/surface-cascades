@@ -10,7 +10,7 @@ struct NearU { list: vec4u }   // offset, count, near base (first global probe o
 @group(1) @binding(2) var<storage, read_write> near_out: array<vec4f>;
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
+fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let i = flat_id(gid, nwg);
   let t = i / (RN * RN); let on = t < nu.list.y;
   var L = vec3f(0.); var o = 0u;
@@ -30,7 +30,5 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     }
     o = u32(g - i32(nu.list.z)) * RN * RN + j;
   }
-  // the hit's direct light, with the workgroup's (hit_jobs.wgsl)
-  let J = hit_jobs(li);
-  if (on) { near_out[o] = vec4f(L + g_alb / PI * J, 1.); }
+  if (on) { near_out[o] = vec4f(L, 1.); }
 }
