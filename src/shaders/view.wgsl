@@ -223,9 +223,23 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
   g_lobe_t = t_end;
   if (t_end > 0.) {
     let ro = p + n * .01; let tc = 1.25 * a;
+    // Moving objects first, alone: they matter only where they come within rho(t) = (tc + 5e-4) t + .002 of the axis,
+    // which bounds both the cone's radius and the hit tolerance below. A ball free of them (radius D, the 1-Lipschitz
+    // dynamic distance at t) clears the axis up to t + (D - rho(t)) / (1 + tc + 5e-4); a few such steps cover the
+    // whole cone when they are far, and the march below then reads the static field only. Its steps may then pass
+    // through an object outside the cone, which it could neither hit nor cover. Otherwise it reads both at every step.
+    let k = tc + 5e-4; var tdc = 0.;
+    for (var i = 0; i < 8; i++) {
+      let D = shadow_dyn(ro + R * tdc).x - (k * tdc + .002);
+      if (D <= 0.) { break; }
+      tdc += D / (1. + k);
+      if (tdc >= t_end) { break; }
+    }
+    let moving = tdc < t_end;
     var t = 0.; var hmin = 1.; var tq = -1.; var dq = 0.; var hit = false;
     for (var i = 0; i < 160; i++) {
-      let d = map_d(ro + R * t);
+      let q = ro + R * t; var d = shadow_static_d(q);
+      if (moving) { d = min(d, shadow_dyn(q).x); }
       if (d < max(.002, 5e-4 * t)) { hit = true; break; }
       let h = d / (tc * t + 1e-6);
       if (h < hmin) { hmin = h; tq = t; dq = d; }

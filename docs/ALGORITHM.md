@@ -286,7 +286,9 @@ Its width is taken as the lobe's full width at half maximum, 2.5 α (α = roughn
 split by distance at the start t_c of a cascade level c: the level whose direction texel (0.89 / 2ᶜ rad, read
 bilinearly) is as wide as the lobe, c = log2(0.89 / 2.5 α), fractional, clamped to the level kept at the pixel. Beyond
 t_c the lobe reads level c's merged radiance in direction R; a fractional c interpolates both t_c and the radiance
-between the two levels around it. Over [0, t_c) a cone of half-angle 1.25 α is sphere-traced along R. A hit is shaded
+between the two levels around it. Over [0, t_c) a cone of half-angle 1.25 α is sphere-traced along R. Moving objects are
+first cone-marched alone along R (balls of their distance field that contain the cone's cross-section): when a few
+steps clear [0, t_c), no moving object can be hit or enter the cone, and the trace reads the static field only. A hit is shaded
 (emission, direct light with probe-interpolated visibility, cascade irradiance) with the material of the surface the
 ray meets: of the voxels around the hit, the one nearest a surface among those whose own surface faces the ray (the
 distance's slope along R at the voxel, from its neighbours of the same material, is negative). The field's own
