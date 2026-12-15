@@ -526,7 +526,7 @@ fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
 
 // Radiance from level lv around dir at p: bilinear in direction (inside the probe's r×r map, like the web
 // version's clamped LINEAR fetch), normal-weighted trilinear over 8 probes.
-// rgb = merged radiance [start_lv, inf), a = fraction of rays that hit inside [start_lv, end_lv].
+// rgb = merged radiance [start_lv, inf) (a is not radiance: rad_unpack).
 fn rad_texel(base: i32, r: i32, c: vec2i) -> vec4f { return rad_unpack(g_rad[base + c.y * r + c.x]); }
 fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec4f {
   let A = lvx.a[lv]; let r = A.x; let rf = f32(r);

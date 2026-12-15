@@ -5,7 +5,8 @@
 //! - `index`: window cell -> global probe index per entry (offset `lvx.b[lv].w`, toroidal: entries.wgsl cell_off),
 //!   -1 = none.
 //! - `pos`/`nrm`: `vec4f` per global probe (entry base `lvx.a[lv].z` + slot). Every stack's level 0 comes first.
-//! - `rad`: rgba16f per (probe, direction) at `lvx.a[lv].y + k*r*r + y*r + x` over an r×r octahedral map.
+//! - `rad`: rgba16f per (probe, direction) at `lvx.a[lv].y + k*r*r + y*r + x` over an r×r octahedral map; its alpha
+//!   bits hold the seam code (cascade.wgsl).
 //! - parents: `ParentLink` per global probe (8 slots of its entry's parent entry + 8 trilinear weights).
 //! - probe data: 5 `vec4f` per global probe (cosine irradiance, ΣL dω, ΣL d dω = L1 SH); read (previous frame)
 //!   by the cascade passes for bounce light.
@@ -31,12 +32,22 @@ pub struct Prelude {
 }
 
 impl Prelude {
-    /// The light visibility cache (lookup.wgsl, light_vis.wgsl) holds where the static distance never changes: not
-    /// with clipmaps (their levels move with the camera) nor where the scene's static SDF reads the frame (animation).
-    pub fn vis_cache(&self) -> bool {
+    /// The static distance never changes: not with clipmaps (their levels move with the camera) nor where the scene's
+    /// static SDF reads the frame (animation).
+    fn static_fixed(&self) -> bool {
         let anim = self.scene.split("fn scene_static").nth(1).and_then(|s| s.split("\n}").next()).is_some_and(|b| b.contains("frame."));
+        self.sdf != "sdf_clip.wgsl" && !anim
+    }
+    /// The light visibility cache (lookup.wgsl, light_vis.wgsl) holds where the static distance never changes.
+    pub fn vis_cache(&self) -> bool {
         // VIS_CACHE=0 turns it off (A/B)
-        self.sdf != "sdf_clip.wgsl" && !anim && std::env::var("VIS_CACHE").map_or(true, |v| v != "0")
+        self.static_fixed() && std::env::var("VIS_CACHE").map_or(true, |v| v != "0")
+    }
+    /// The cascade's seam codes (cascade.wgsl) are cached where the static distance never changes and trace()
+    /// marches the static part of map() (sdf_hybrid's trace marches another static distance).
+    pub fn seam_cache(&self) -> bool {
+        // SEAM_CACHE=0 turns it off (A/B)
+        self.static_fixed() && self.sdf != "sdf_hybrid.wgsl" && std::env::var("SEAM_CACHE").map_or(true, |v| v != "0")
     }
     pub fn text(&self) -> String {
         const SL: &str = "const STATIC_LIGHTS: bool = true;";
@@ -690,6 +701,7 @@ impl Solver {
                 let text = hit_jobs(p.text()).replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
                 format!("{}\n{}\n{}", text, src("hit.wgsl"), src("cascade.wgsl"))
                     .replace("const CONE_K: f32 = 0.;", &format!("const CONE_K: f32 = {:?};", std::env::var("CASC_CONE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0)))
+                    .replace("const SEAM_CACHE: bool = true;", &format!("const SEAM_CACHE: bool = {};", p.seam_cache()))
             },
             &[&g0_layout, &casc_layout],
         );
