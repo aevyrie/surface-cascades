@@ -328,7 +328,7 @@ impl ViewPasses {
         let nquad = res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
         // view scratch (view.wgsl): history (2 npx), SURF (npx), NEAR (2 per quad), tiles (9 per 8x8 pixels)
         let ntile = res.x.div_ceil(8) as u64 * res.y.div_ceil(8) as u64;
-        let hist = storage_zeroed(device, "view scratch", (3 * npx + 2 * nquad + 9 * ntile) * 16);
+        let hist = storage_zeroed(device, "view scratch", (3 * npx + 2 * nquad + 14 * ntile) * 16);
         let gbuf = GBuffer::new(device, if self.raster.is_some() { res } else { UVec2::ONE });
         let hdr = storage_zeroed(device, "view hdr", npx * 16);
         // the view pass's samples (TAA input)

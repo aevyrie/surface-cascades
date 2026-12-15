@@ -314,7 +314,12 @@ growing radius. Next to the tile its own surface lies within that radius, so the
 one empty ball above the tile (the largest of four, along its mean normal), as far as every pixel's cone still lies
 inside it. Where the axis meets a light's own surface it steps through as the march does. A proof that fails (a
 contact, a nearby occluder, a penumbra, a ray grazing its own surface) or is still running after 24 steps leaves the
-tile's pixels to march, so contact shadows and penumbrae are always the march's. The proofs run one thread per tile
+tile's pixels to march, so contact shadows and penumbrae are always the march's. Their marches still skip the stretch
+the proof did cover: where no empty ball covers the start, the axis is sphere-traced (proving nothing) to the first
+point whose distance covers the radius, and the proof runs from there to where it fails (short of any light's surface
+it stepped through). Every sample a march would take in that stretch keeps the distance it needs, so it could change
+nothing (the march does not skip while it tracks a minimum below the cone's radius, whose rise it must see), and the
+march spends its steps near the receiver and the occluder instead of on the open stretch between. The proofs run one thread per tile
 and light.
 
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
