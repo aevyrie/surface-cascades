@@ -1,0 +1,254 @@
+//! Lens glare (shaders/flare.wgsl): the view's linear radiance (the hdr buffer) convolved with a lens's point spread
+//! function by FFT, then tonemapped into the displayed image. It follows bevy_lens_flare
+//! (github.com/aevyrie/bevy_lens_flare): the same PSF (`flare/psf.rs`: Fraunhofer diffraction at an n-blade iris with
+//! dust and scratches, summed over wavelength, plus a power-law halo for scatter in the glass), the same convolution
+//! and the same defaults. Its ghosts, off by default there, are not part of it.
+//!
+//! The glare conserves energy: each pixel keeps `1 - k` of its light and the glare carries the other `k`
+//! ([`glare_fraction`]: about 2% at the defaults, what a real lens's diffraction puts into its spikes at f/8), so it
+//! shows only around sources far brighter than their surroundings. The convolution runs on an N×N grid with the
+//! image averaged down into its top-left half and the rest zero, so light doesn't wrap around the screen; its cost
+//! doesn't depend on the glare's size. The hdr buffer is left as is, so the reference dumps and diff views see the
+//! image without glare; the viewer skips it in the reference, split and diff views and in debug views.
+
+mod psf;
+
+use crate::gpu_util::*;
+use bevy::math::UVec2;
+
+/// The side of the square FFT grid. The image fills half of it along its longer side.
+const N: u32 = 512;
+/// The starburst's central disk radius, as a fraction of the image's height (at least about two grid texels).
+const STARBURST_SIZE: f32 = 0.004;
+/// The share of the glare that is a smooth halo rather than the diffraction starburst.
+const HALO: f32 = 0.15;
+const HALO_FALLOFF: f32 = 2.5;
+/// The lens's f-number, which sets how much light diffraction moves into the spikes.
+const F_NUMBER: f32 = 8.0;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FlareU {
+    region: [u32; 2],
+    res: [u32; 2],
+    intensity: f32,
+    expo: f32,
+    _p: [f32; 2],
+}
+
+pub struct Flare {
+    layout: wgpu::BindGroupLayout,
+    rows_forward: Pipe<wgpu::ComputePipeline>,
+    columns_forward: Pipe<wgpu::ComputePipeline>,
+    columns_inverse: Pipe<wgpu::ComputePipeline>,
+    rows_inverse: Pipe<wgpu::ComputePipeline>,
+    composite: Pipe<wgpu::ComputePipeline>,
+    sampler: wgpu::Sampler,
+    target: Option<Target>,
+}
+
+struct Target {
+    res: UVec2,
+    /// the image's size in the grid
+    region: UVec2,
+    /// forward FFT (grid A in place), inverse FFT (spectrum A into grid B, then the glare texture), composite
+    groups: [wgpu::BindGroup; 3],
+    u: wgpu::Buffer,
+    kernel: wgpu::Buffer,
+    /// the iris blade count the kernel was built for
+    built: Option<u32>,
+}
+
+/// The image region's size in an `n` grid: half the grid along the image's longer side.
+fn image_region(n: u32, size: UVec2) -> UVec2 {
+    let long = n / 2;
+    let short = |a: u32, b: u32| ((long * a) as f32 / b as f32).round().max(1.0) as u32;
+    if size.x >= size.y { UVec2::new(long, short(size.y, size.x)) } else { UVec2::new(short(size.x, size.y), long) }
+}
+
+/// The airy radius of a real lens at `f_number`, as a fraction of the height of a full-frame sensor: 1.22 λ N / 24 mm,
+/// at 550 nm.
+fn real_airy_fraction(f_number: f32) -> f32 {
+    1.22 * 550e-9 * f_number / 0.024
+}
+
+/// The share of each pixel's light that goes into the glare. Far from its core, a diffraction pattern holds energy in
+/// proportion to its size, so a pattern drawn `k` times larger than a real lens's is weighted by `1 / k` to put the
+/// same light into its spikes. The halo is extra, on top of the diffraction. `intensity` 1 matches a real lens.
+fn glare_fraction(intensity: f32, region: UVec2) -> f32 {
+    let airy = psf::effective_airy_radius(STARBURST_SIZE * region.y as f32, N as usize);
+    let drawn = airy / region.y as f32;
+    let diffraction = real_airy_fraction(F_NUMBER) / drawn;
+    (intensity.max(0.0) * diffraction / (1.0 - HALO)).min(1.0)
+}
+
+impl Flare {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let tex = wgpu::BindGroupLayoutEntry {
+            binding: 5,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = layout(
+            device,
+            "flare",
+            &[
+                uniform_entry(0),
+                storage_entry(1, true),
+                storage_entry(2, false),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                tex,
+                sampler_entry(6),
+                storage_tex_entry(7, wgpu::TextureFormat::Rgba16Float),
+            ],
+        );
+        let source = || {
+            src("flare.wgsl")
+                .replace("const N: u32 = 512u;", &format!("const N: u32 = {N}u;"))
+                .replace("const LOG2_N: u32 = 9u;", &format!("const LOG2_N: u32 = {}u;", N.trailing_zeros()))
+        };
+        let mk = |e: &str| compute_pipeline_entry(device, &format!("flare {e}"), source, e, &[&layout]);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("flare"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            rows_forward: mk("rows_forward"),
+            columns_forward: mk("columns_forward"),
+            columns_inverse: mk("columns_inverse"),
+            rows_inverse: mk("rows_inverse"),
+            composite: mk("composite"),
+            layout,
+            sampler,
+            target: None,
+        }
+    }
+
+    /// (Re)build the grids and the glare texture for the view's hdr buffer and output texture. The kernel is built on
+    /// the first `prepare` with the glare on.
+    pub fn set_target(&mut self, device: &wgpu::Device, hdr: &wgpu::Buffer, out: &wgpu::TextureView, res: UVec2) {
+        let region = image_region(N, res);
+        let grid_bytes = (N as u64) * (N as u64) * 16;
+        let a = storage_zeroed(device, "flare grid a", grid_bytes);
+        let b = storage_zeroed(device, "flare grid b", grid_bytes);
+        let kernel = storage_zeroed(device, "flare kernel", grid_bytes);
+        let mk_tex = |label: &str, s: UVec2| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: s.x, height: s.y, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let glare = mk_tex("flare glare", region);
+        let dummy = mk_tex("flare dummy", UVec2::ONE);
+        let u = uniform_init(device, "flare u", &FlareU { region: region.to_array(), res: res.to_array(), intensity: 0.0, expo: 1.0, _p: [0.0; 2] });
+        let bg = |data: &wgpu::Buffer, spectrum: &wgpu::Buffer, read: &wgpu::TextureView, write: &wgpu::TextureView| {
+            bind_group(
+                device,
+                "flare",
+                &self.layout,
+                &[
+                    u.as_entire_binding(),
+                    hdr.as_entire_binding(),
+                    data.as_entire_binding(),
+                    spectrum.as_entire_binding(),
+                    kernel.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(read),
+                    wgpu::BindingResource::Sampler(&self.sampler),
+                    wgpu::BindingResource::TextureView(write),
+                ],
+            )
+        };
+        let groups = [bg(&a, &b, &dummy, &glare), bg(&b, &a, &dummy, &glare), bg(&b, &a, &glare, out)];
+        self.target = Some(Target { res, region, groups, u, kernel, built: None });
+    }
+
+    /// Per-frame strength and exposure; builds the kernel when the glare is on and the iris changed (on the CPU, tens
+    /// of ms).
+    pub fn prepare(&mut self, queue: &wgpu::Queue, on: bool, intensity: f32, blades: u32, expo: f32) {
+        let Some(t) = &mut self.target else { return };
+        if on && t.built != Some(blades) {
+            let settings = psf::GlareSettings {
+                aperture: psf::Aperture { blades, ..Default::default() },
+                airy_radius: STARBURST_SIZE * t.region.y as f32,
+                halo: HALO,
+                halo_falloff: HALO_FALLOFF,
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let t0 = std::time::Instant::now();
+            let kernel = psf::glare_kernel(&settings, N as usize);
+            #[cfg(not(target_arch = "wasm32"))]
+            bevy::log::info!("flare: glare kernel for a {N}x{N} grid built in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+            queue.write_buffer(&t.kernel, 0, bytemuck::cast_slice(&kernel));
+            t.built = Some(blades);
+        }
+        let u = FlareU {
+            region: t.region.to_array(),
+            res: t.res.to_array(),
+            intensity: glare_fraction(intensity, t.region),
+            expo,
+            _p: [0.0; 2],
+        };
+        queue.write_buffer(&t.u, 0, bytemuck::bytes_of(&u));
+    }
+
+    pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer) {
+        let Some(t) = &self.target else { return };
+        if t.built.is_none() {
+            return;
+        }
+        let (Some(rows_forward), Some(columns_forward), Some(columns_inverse), Some(rows_inverse), Some(composite)) =
+            (self.rows_forward.get(), self.columns_forward.get(), self.columns_inverse.get(), self.rows_inverse.get(), self.composite.get())
+        else {
+            return;
+        };
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("flare"), timestamp_writes: timer.writes("flare") });
+        // forward: rows below the image region are zero, so they are skipped
+        pass.set_bind_group(0, &t.groups[0], &[]);
+        pass.set_pipeline(&rows_forward);
+        pass.dispatch_workgroups(t.region.y, 1, 1);
+        pass.set_pipeline(&columns_forward);
+        pass.dispatch_workgroups(N, 1, 1);
+        // inverse: the glare is only needed in the image region, so only its rows are transformed back
+        pass.set_bind_group(0, &t.groups[1], &[]);
+        pass.set_pipeline(&columns_inverse);
+        pass.dispatch_workgroups(N, 1, 1);
+        pass.set_pipeline(&rows_inverse);
+        pass.dispatch_workgroups(t.region.y, 1, 1);
+        pass.set_bind_group(0, &t.groups[2], &[]);
+        pass.set_pipeline(&composite);
+        pass.dispatch_workgroups(t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// At f/8 the default glare matches real diffraction with about 2% of the light at 1280×800.
+    #[test]
+    fn glare_fraction_follows_the_lens() {
+        let region = image_region(N, UVec2::new(1280, 800));
+        assert_eq!(region, UVec2::new(256, 160));
+        let k = glare_fraction(1.0, region);
+        let airy = psf::effective_airy_radius(STARBURST_SIZE * region.y as f32, N as usize);
+        let matched = k * (1.0 - HALO) * airy / region.y as f32;
+        assert!((matched / real_airy_fraction(F_NUMBER) - 1.0).abs() < 1e-4);
+        assert!((0.01..0.03).contains(&k), "{k}");
+    }
+}

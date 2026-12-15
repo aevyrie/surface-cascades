@@ -24,7 +24,7 @@ for n in sizes:
     if not os.path.exists(glb):  # built from its script (plane.py reads the size from the name)
         qgate.blender([qgate.scene_script(v), "--", glb])
     try:
-        out, _ = qgate.run(qgate.view_args(v) + ["--hud", "0", "--bloom", "0", "--frames", "200", "--shot", os.path.join(qgate.ROOT, "target", v + ".stats")])  # .stats: numbers, no image
+        out, _ = qgate.run(qgate.view_args(v) + ["--hud", "0", "--flare", "0", "--frames", "200", "--shot", os.path.join(qgate.ROOT, "target", v + ".stats")])  # .stats: numbers, no image
     except SystemExit as e:  # qgate.run exits with the renderer's output when it fails
         print(f"plane-{n}: failed: {str(e)[-600:]}", flush=True)
         continue
@@ -34,7 +34,7 @@ for n in sizes:
     gpu = float(re.search(r"gpu_total_ms ([\d.]+)", out)[1])
     passes = sorted(((float(ms), l) for l, ms in re.findall(r"^PERF   (.+?)\s+([\d.]+) ms$", out, re.M)), reverse=True)[:3]
     try:
-        out, _ = qgate.run(["--scene", f"assets/scenes/{v}.glb", "--room", "main", "--hud", "0", "--bloom", "0",
+        out, _ = qgate.run(["--scene", f"assets/scenes/{v}.glb", "--room", "main", "--hud", "0", "--flare", "0",
                             "--bench", secs, "--bench-path", path])
     except SystemExit as e:
         out = ""

@@ -31,7 +31,7 @@ def main():
         conv, ms = {}, {}
         for k in SCALES:
             p = os.path.join(out, f"{sc}_{k}")
-            common = [exe, "--scene", sc, "--world-scale", k, "--hud", "0", "--bloom", "0"]
+            common = [exe, "--scene", sc, "--world-scale", k, "--hud", "0", "--flare", "0"]
             for _ in range(2):   # a raw capture is occasionally dropped: run again
                 run(common + ["--ghost", f"cam=0:{p}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if all(os.path.exists(f"{p}_conv_{i}.f16") for i in range(4)):

@@ -250,7 +250,7 @@ A pixel's value is the radiance averaged over its area (a box pixel filter). One
 that average, so geometric edges and small highlights alias. Temporal antialiasing (`taa.rs`, `taa.wgsl`) spreads the
 samples over frames: frame n's primary rays pass through the offset Halton(2, 3)ₙ − ½ from their pixel centres (a
 16-frame cycle), in the exact SDF trace and in the raster G-buffer alike, and the shaded samples are resolved into
-the displayed image, before bloom and tonemapping:
+the displayed image, before lens glare and tonemapping:
 
     C_n(x) = C_{n-1}(x') + (s_n(x) − C_{n-1}(x')) / k,   k = min(frames accumulated + 1, 16)
 
@@ -274,6 +274,20 @@ box-filtered over each reference texel.
 - **E10, pixel reconstruction.** Without TAA, aliasing at edges and highlights. With it, under motion the
   history is resampled each frame (slight blur) and clipped (edges that move flicker by up to the clip width);
   a disoccluded pixel's history is the clipped old surface, so its edges stay less smooth for a few frames.
+
+## Lens glare
+
+The displayed image is the resolved radiance convolved with a camera lens's point spread function (`flare.rs`,
+`flare.wgsl`; the method of bevy_lens_flare), then tonemapped. The PSF is Fraunhofer diffraction at the iris: the
+squared magnitude of the Fourier transform of an n-blade aperture with dust and scratches, summed over 16
+wavelengths (each a copy scaled by λ/550 nm, weighted by the CIE matching functions in linear sRGB), plus a
+power-law halo (falloff r^−2.5, 15% of the glare) for scatter in the glass. It is built on the CPU when the iris
+changes. Each frame the image is averaged into the top-left half of a 512×512 grid (zero elsewhere, so light
+doesn't wrap around), transformed, multiplied by the kernel's spectrum and transformed back, one workgroup per
+line in workgroup memory. Each pixel keeps 1 − k of its light and the glare carries k, with k set so the spikes
+hold what a real f/8 lens's diffraction puts there (about 2% of the light): glare moves light and adds none, so it
+shows around sources far brighter than their surroundings and nowhere else. The hdr buffer the reference and diff
+views compare is taken before it.
 
 ## Direct light
 

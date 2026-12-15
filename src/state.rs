@@ -23,8 +23,10 @@ pub struct FrameState {
     /// indirect light in the final shading (false: direct light only; the probes keep updating)
     pub gi: bool,
     pub expo: f32,
-    pub bloom: bool,
-    pub bloom_k: f32,
+    /// lens glare (flare.rs): on, strength (1: a real lens at f/8), iris blades
+    pub flare: bool,
+    pub flare_i: f32,
+    pub flare_blades: u32,
     /// temporal antialiasing (taa.rs)
     pub taa: bool,
     /// -1 = no overlay, else cascade level to draw

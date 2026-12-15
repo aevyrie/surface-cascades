@@ -1,6 +1,6 @@
 //! Temporal antialiasing (shaders/taa.wgsl). The view pass traces (or rasterizes) its primary visibility through a
 //! sub-pixel offset that cycles through the Halton (2, 3) sequence; this pass resolves those samples into the `hdr`
-//! buffer that bloom, the tonemapped output, the reference comparison and the dumps read. The view pass writes its
+//! buffer that the lens glare, the tonemapped output, the reference comparison and the dumps read. The view pass writes its
 //! samples to `raw`; with TAA off (or in debug views) `raw` is copied to `hdr` unchanged and there is no offset.
 
 use crate::gpu_util::*;

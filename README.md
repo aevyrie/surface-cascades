@@ -53,7 +53,7 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
   posed by its joint, without probes of their own: the skin reads the world probes (`docs/ALGORITHM.md`, E12).
 - **Antialiasing.** Primary rays (and the raster G-buffer) are offset within their pixel by a 16-frame Halton
   sequence; `taa.rs` blends each frame's samples into the reprojected history, clipped to the frame's own 3×3
-  neighbourhood, before bloom and tonemapping. It antialiases only: the GI it receives is already denoised.
+  neighbourhood, before lens glare and tonemapping. It antialiases only: the GI it receives is already denoised.
 - **Reference.** A progressive path tracer (`reference.rs`) traces the true scene (exact analytic SDF, or triangle
   BVHs for meshes), independent of every real-time structure, for split/diff views and error stats.
 
@@ -66,7 +66,7 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 | `snapper.rs`, `linker.rs` | probe placement on surfaces; parent links |
 | `solver.rs`, `lod.rs` | cascades (one compute dispatch per dependency wave of level entries, all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
 | `taa.rs` | temporal antialiasing: jittered primary visibility resolved with reprojection and a neighbourhood clip |
-| `bloom.rs` | bloom on the displayed image |
+| `flare.rs`, `flare/psf.rs` | lens glare on the displayed image: the image convolved by FFT with a lens's point spread function |
 | `movers.rs` | object-space probes for moving objects |
 | `skin.rs` | skinned meshes: segments by dominant joint (mesh movers, read through the skin volume, `shaders/skin_vol.wgsl`), raster payload |
 | `viewer.rs`, `render.rs`, `main.rs` | view pass (shading, near trace, reflections), controls, render-graph glue, CLI |
@@ -125,7 +125,7 @@ Overrides: `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 
 `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--near-res 1|2`, `--primary exact|sdf`,
 `--sdf baked|analytic|hybrid|clipmap` (`--clip-voxel m`, `--clip-levels n`, `--mesh-voxel m`,
 `--sdf-movers clip|direct`), `--sdf-voxel m` (baked voxel), `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
-`--lod-px px` (6: level i is active out to where its spacing projects to px pixels), `--lod-vis v` (contribution scheduling, 4; 0 = off), `--bloom 0|1` (on), `--bloom-k k` (0.1), `--taa 0|1` (on),
+`--lod-px px` (6: level i is active out to where its spacing projects to px pixels), `--lod-vis v` (contribution scheduling, 4; 0 = off), `--flare 0|1` (lens glare, on), `--flare-i k` (glare strength, 1), `--flare-blades n` (iris blades, 3), `--taa 0|1` (on),
 `--movers 0|1`, `--mover-contact x`, `--target x,y,z` (holds the camera there: a glTF scene's animated camera and presets don't move it), `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
 `--view rc|reference|split|diff`, `--diff rel|abs`, `--diff-scale f`, `--split 0..1`, `--freeze-time ms`,
 `--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-jitter 0|1` (1: sample positions uniform over each pixel, a box

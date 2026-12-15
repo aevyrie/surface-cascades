@@ -62,8 +62,8 @@ def run(view, steps, ref, cold=False):
     with open(sh, "w") as f:
         for frames, name, sets in steps:
             f.write(" ".join([str(frames), os.path.join(TMP, name + ".png") if name else "-"] + [f"{k}={v}" for k, v in sets.items()]) + "\n")
-    # no bloom: the images sit beside Cycles renders, which have none (the error numbers are taken before bloom anyway)
-    out, _ = qgate.run(qgate.view_args(view) + ["--hud", "0", "--bloom", "0", "--ref-samples", "1", "--shot", sh], {"REF_FILE": ref})
+    # no lens glare: the images sit beside Cycles renders, which have none (the error numbers are taken before it anyway)
+    out, _ = qgate.run(qgate.view_args(view) + ["--hud", "0", "--flare", "0", "--ref-samples", "1", "--shot", sh], {"REF_FILE": ref})
     blocks = out.split("\nSHOT ")[1:]
     assert len(blocks) == len(steps), f"{view}: {len(blocks)} of {len(steps)} shots"
     res = {}
