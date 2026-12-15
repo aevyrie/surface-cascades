@@ -302,8 +302,9 @@ impl ViewPasses {
                 up: f.up.extend(0.0).to_array(),
                 fw: f.fw.extend(0.0).to_array(),
                 proj: [f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32, 0.01, 1e4],
-                // the TAA offset in normalized device coordinates (y up)
-                jit: [2.0 * jit.x / f.res.x.max(1) as f32, -2.0 * jit.y / f.res.y.max(1) as f32, 0.0, 0.0],
+                // the TAA offset in normalized device coordinates (y up): the image moves by minus the offset, so
+                // each pixel centre samples the point its view ray (through centre + offset) meets
+                jit: [-2.0 * jit.x / f.res.x.max(1) as f32, 2.0 * jit.y / f.res.y.max(1) as f32, 0.0, 0.0],
                 mv: r.mover_rows(&f.scene_time()),
             };
             queue.write_buffer(&r.u, 0, bytemuck::bytes_of(&ru));
