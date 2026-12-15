@@ -315,6 +315,8 @@ the shadow is their middle; otherwise the disc is split into four sub-discs (rad
 0.49 of its radius) and their cone marches, started just before the first close approach, are averaged, so occluders
 covering different parts of the disc add up. Lone edges, the common case, and occluders that cover little of the
 disc pay nothing extra.
+A pixel's lights and their cones run in one loop, one cone march per pass: a pixel that splits marches its sub-cones
+while the others in its SIMD group march their next lights' cones, instead of waiting for it.
 Inside solid the march steps at most 3 cm, half the thinnest wall scenes are built with (`scene_lib.min_thickness`,
 at least 6.25 cm), so a run through such a wall keeps a sample inside it; thinner geometry can read as no occluder in
 the inner half. A point deeper inside solid than the cone's radius blocks the whole disc.
