@@ -350,36 +350,48 @@ with a current cache covers it does a hit march its lights.
   their combined share are within 0.2 (then their middle). Measured against
   Cycles direct-only references (qgate's `-glb-direct` views). The reference tracer's sun is a delta light, so
   against it the sun's penumbra (angular radius 0.02) reads as error in the sun-lit `*-direct` views. At probe-ray
-  hits, direct light is interpolated from cascade-0 probes, so shadow edges and light falloff within a cell are
-  smoothed over its probes. E1 adds to this.
+  hits and the specular cone's hits, direct light is interpolated from cascade-0 probes, so shadow edges and light
+  falloff within a cell are smoothed over its probes: a glossy object's reflection of its own contact shadow is
+  blotchy at the probe spacing (on Cornell's gold sphere, marching the hits' shadows instead lowers the close-up's
+  relL1 by 0.001 and gradL1 by 0.0035). E1 adds to this.
 
 ## Specular lobe
 
 The split-sum specular term needs the incoming radiance averaged over the reflected GGX lobe about R = reflect(−V, n).
 Its width is taken as the lobe's full width at half maximum, 2.5 α (α = roughness²). Like the near field, the lobe is
-split by distance at the start t_c of a cascade level c: the level whose direction texel (0.89 / 2ᶜ rad, read
-bilinearly) is as wide as the lobe, c = log2(0.89 / 2.5 α), fractional, clamped to the level kept at the pixel. Beyond
-t_c the lobe reads level c's merged radiance in direction R; a fractional c interpolates both t_c and the radiance
-between the two levels around it. Over [0, t_c) a cone of half-angle 1.25 α is sphere-traced along R. Moving objects are
+split by distance at the start t_c of a cascade level c: the level whose direction texel (0.89 / 2ᶜ rad) is as wide
+as the lobe, c = log2(0.89 / 2.5 α), fractional, clamped to the level kept at the pixel. Beyond t_c the lobe reads
+level c's merged radiance in direction R; a fractional c interpolates both t_c and the radiance between the two levels
+around it. In direction each probe's map is reconstructed with the quadratic B-spline over the 3 × 3 texels around R,
+smooth in R (bilinear interpolation of texels as wide as the lobe would draw the texel grid into every high-contrast
+edge as star-shaped isolines). In space the read is trilinear over the 8 probes of the pixel's cell, weighted by
+normal similarity. Over [0, t_c) a cone of half-angle 1.25 α is sphere-traced along R. Moving objects are
 first cone-marched alone along R (balls of their distance field that contain the cone's cross-section): when a few
-steps clear [0, t_c), no moving object can be hit or enter the cone, and the trace reads the static field only. A hit is shaded
-(emission, direct light with probe-interpolated visibility, cascade irradiance) with the material of the surface the
-ray meets: of the voxels around the hit, the one nearest a surface among those whose own surface faces the ray (the
+steps clear [0, t_c), no moving object can be hit or enter the cone, and the trace reads the static field only. Along
+the march x = d / r is the distance over the cone's radius r = 1.25 α t, signed: inside solid the march walks on (steps
+of the depth, at least r / 2) until the axis is r deep or leaves the solid. A surface covers the share 1 − smoothstep(−1,
+1, x) of the lobe at x's least value, the share of the cone's disc that a straight edge at x leaves: half where the
+axis grazes it, all of it once the axis is r inside, so a reflected silhouette is blurred across r on both sides
+(which also hides the field's voxel-scale waviness along a rotated edge). Up to two surfaces, front to back: the first dip of x below 1, then the least x beyond it. A surface is shaded
+where the axis entered it, or at the surface point nearest the axis's closest approach (emission, direct light with
+probe-interpolated visibility, cascade irradiance), with the material of the surface the ray meets: of the voxels
+around the hit, the one nearest a surface among those whose own surface faces the ray (the
 distance's slope along R at the voxel, from its neighbours of the same material, is negative). The field's own
 material lookup, the voxel nearest any surface, can name a surface that faces away: where an object rests on a floor,
 the gap between them is narrower than a voxel and its voxels hold both, so a mirror sphere would reflect the floor
-under it in its own material. A miss that passed within the cone's
-radius of a surface covers the lobe by the fraction 1 − smoothstep(0, 1, d / r) at its closest approach and takes the
-radiance of the surface there for that fraction. Since t_c · 0.89 / 2ᶜ ≈ 1.7 s₀ at every level, the traced cone ends
+under it in its own material. Since t_c · 0.89 / 2ᶜ ≈ 1.7 s₀ at every level, the traced cone ends
 where its footprint reaches the probes' resolution: a mirror traces to t_max (the sky beyond), and rougher lobes trace
 shorter rays. Lobes wider than level 0's texel fade to the irradiance E / π. The analytic lights split the same way:
 a light nearer than t_c reflects through the cone (its surface's emission), one beyond it through the analytic GGX
 highlight (`direct_spec`), as the cascades beyond t_c drop `is_direct_light` emission; a band of ±20% of t_c blends
 the two.
 
-- **E11, specular prefiltering.** The traced part blurs only occluder silhouettes (cone coverage, outward from the
-  silhouette); detail on a hit surface, such as a shadow edge, stays sharp over a footprint up to about 1.7 s₀.
-  Beyond t_c the blur is level c's bilinear texel, a tent rather than the GGX shape, with the parallax of E4.
+- **E11, specular prefiltering.** The traced part blurs only occluder silhouettes (cone coverage across the
+  silhouette, a disc of the lobe's half maximum rather than GGX's long tails); detail on a hit surface, such as a
+  shadow edge, stays sharp over a footprint up to about 1.7 s₀. Beyond t_c the blur is level c's texel convolved with
+  the B-spline (σ ≈ 1.4 α, wider than the cone's), with the parallax of E4: the probes read sit up to a spacing
+  s_c ≈ 0.7 t_c from the pixel (no seam rays), so a coarse level's probes around an object smaller than their spacing
+  see it from their own positions.
   Beyond t_c, a rectangle light's highlight is GGX integrated over its polygon with linearly transformed cosines
   (Heitz et al. 2016; the fitted tables bevy_pbr ships); a sphere light's is GGX widened by its angular radius
   (roughness α + r / 2d). Both take the pixel's own soft shadow toward the light's centre, the one its diffuse term

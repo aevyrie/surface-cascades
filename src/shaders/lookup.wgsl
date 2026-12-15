@@ -618,28 +618,35 @@ fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
   return R;
 }
 
-// Radiance from level lv around dir at p: bilinear in direction (inside the probe's r×r map, like the web
-// version's clamped LINEAR fetch), normal-weighted trilinear over 8 probes.
-// rgb = merged radiance [start_lv, inf) (a is not radiance: rad_unpack).
+// Texel c of the r x r radiance map at base (a is not radiance: rad_unpack).
 fn rad_texel(base: i32, r: i32, c: vec2i) -> vec4f { return rad_unpack(g_rad[base + c.y * r + c.x]); }
-fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec4f {
+// Radiance from level lv around dir at p (the specular lobe beyond the level's start t0): rgb = merged radiance
+// [t0, inf). In direction, the probe's r x r map is reconstructed with the quadratic B-spline over the 3 x 3 texels
+// around dir (clamped to the map): smooth (C1) in dir, where bilinear interpolation of texels as wide as the lobe
+// shows the texel grid as star-shaped isolines at every high-contrast edge. In space, trilinear over the 8 probes of
+// p's cell weighted by normal similarity (n: the surface's normal).
+fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec3f {
   let A = lvx.a[lv]; let r = A.x; let rf = f32(r);
-  let uv = clamp((oct_enc(dir) * .5 + .5) * rf, vec2f(.5), vec2f(rf - .5)) - .5;
-  let i0 = vec2i(floor(uv)); let fu = uv - floor(uv); let i1 = min(i0 + 1, vec2i(r - 1));
+  let u = (oct_enc(dir) * .5 + .5) * rf; let c = vec2i(floor(u)); let x = u - floor(u) - .5;
+  let wx = vec3f(.5 * (.5 - x.x) * (.5 - x.x), .75 - x.x * x.x, .5 * (.5 + x.x) * (.5 + x.x));
+  let wy = vec3f(.5 * (.5 - x.y) * (.5 - x.y), .75 - x.y * x.y, .5 * (.5 + x.y) * (.5 + x.y));
   let g = (p - lvx.d[lv].xyz) / lvx.c[lv].x - .5; let b = vec3i(floor(g)); let f = g - floor(g);
-  var acc = vec4f(0.); var ws = 0.;
+  var acc = vec3f(0.); var ws = 0.;
   for (var j = 0; j < 8; j++) {
     let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
     let gk = cell_probe(lv, b + o); if (gk < 0) { continue; }
     let base = A.y + (gk - A.z) * r * r;
     let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
     let nd = max(dot(n, g_pn[lvl.num.y + gk].xyz), 0.);
-    let w = tri * nd * nd + 1e-4 * tri;
-    let s = mix(mix(rad_texel(base, r, i0), rad_texel(base, r, vec2i(i1.x, i0.y)), fu.x),
-                mix(rad_texel(base, r, vec2i(i0.x, i1.y)), rad_texel(base, r, i1), fu.x), fu.y);
+    let w = tri * (nd * nd + 1e-4);
+    var s = vec3f(0.);
+    for (var k = 0; k < 9; k++) {
+      let e = vec2i(k % 3, k / 3);
+      s += wx[e.x] * wy[e.y] * rad_texel(base, r, clamp(c + e - 1, vec2i(0), vec2i(r - 1))).rgb;
+    }
     acc += w * s; ws += w;
   }
-  return select(vec4f(0.), acc / ws, ws > 0.);
+  return select(vec3f(0.), acc / ws, ws > 0.);
 }
 // ---- near trace support ---------------------------------------------------------------------------------------
 // Level whose merged radiance [start_lv, inf) completes the viewer's per-pixel trace over [0, start_lv).

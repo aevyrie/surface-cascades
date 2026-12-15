@@ -168,13 +168,13 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
 }
 // ---- specular lobe ---------------------------------------------------------------------------------------------
 // Incoming radiance prefiltered over the GGX reflection lobe around R, split like the near field splits irradiance:
-// cascade level c (fractional lc) is the level whose direction texel (.89 / 2^c rad, bilinear) is as wide as the lobe
-// (FWHM 2.5 a), so beyond its start t_c the lobe reads level c's merged radiance. Over [0, t_c) a cone of half-angle
-// 1.25 a is sphere-traced along R: a hit is shaded, and a miss that passed within the cone's radius of a surface
-// covers that fraction of the lobe with the surface's radiance at the closest approach. Lobes narrower than the top
-// level's texel trace to t_max (the sky beyond); lobes wider than level 0's are irradiance. Hits and the cone's
-// occluders keep is_direct_light emission: lights within the traced interval reflect through the cone, and
-// direct_spec gives the highlights of those beyond it (lobe_far).
+// cascade level c (fractional lc) is the level whose direction texel (.89 / 2^c rad) is as wide as the lobe (FWHM
+// 2.5 a), so beyond its start t_c the lobe reads level c's merged radiance (rad_level: B-spline in direction). Over
+// [0, t_c) a cone of half-angle 1.25 a is sphere-traced along R: a surface it meets covers the share of the lobe that
+// a straight edge at its signed distance from the axis leaves, with the surface's radiance where the axis entered it
+// or passed closest. Lobes narrower than the top level's texel trace to t_max (the sky beyond); lobes wider than level
+// 0's are irradiance. Hits and the cone's occluders keep is_direct_light emission: lights within the traced interval
+// reflect through the cone, and direct_spec gives the highlights of those beyond it (lobe_far).
 fn lobe_hit(q: vec3f, rd: vec3f) -> vec3f {
   let mat = material(q, hit_id(q, rd));
   var L = mat.em;
@@ -190,7 +190,7 @@ fn lobe_hit(q: vec3f, rd: vec3f) -> vec3f {
 fn lobe_start(b: i32, k: i32) -> f32 { return select(frame.t_max, lvx.c[b + k].y, b + k <= stack_top(b)); }
 fn lobe_beyond(b: i32, k: i32, p: vec3f, n: vec3f, R: vec3f) -> vec3f {
   if (b + k > stack_top(b)) { return sky(R); }
-  return rad_level(b + k, p, n, R).rgb;
+  return rad_level(b + k, p, n, R);
 }
 fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
   let a = rough * rough; let lobe = max(2.5 * a, .01);
@@ -230,20 +230,38 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
       if (tdc >= t_end) { break; }
     }
     let moving = tdc < t_end;
-    var t = 0.; var hmin = 1.; var tq = -1.; var dq = 0.; var hit = false;
+    // x = d / r: the field's distance d over the cone's radius r = tc t, signed (negative inside solid). The lobe's
+    // share a surface covers is 1 - smoothstep(-1, 1, x) at x's least value, the share of the cone's disc a straight
+    // edge at x leaves, centred on the silhouette: half at a graze, all of it once the axis is r deep. Inside solid
+    // the march steps on (by the depth, at least half the radius) until the cone is covered or the axis leaves the run.
+    // Two occluders, front to back: the first dip of x below 1 (until x rises back above 1), then the least x beyond.
+    // (xf, tf, df): the front surface's least x, where it was met and its distance there; (xb, tb, db) the back's
+    var t = 0.; var back = false; var inside = false;
+    var xf = 1.; var tf = 0.; var df = 0.; var xb = 1.; var tb = 0.; var db = 0.;
     for (var i = 0; i < 160; i++) {
       let q = ro + R * t; var d = shadow_static_d(q);
       if (moving) { d = min(d, shadow_dyn(q).x); }
-      if (d < max(.002, 5e-4 * t)) { hit = true; break; }
-      let h = d / (tc * t + 1e-6);
-      if (h < hmin) { hmin = h; tq = t; dq = d; }
-      t += max(d, .001);
+      let r = tc * t + 1e-6;
+      let hit = d < max(.002, 5e-4 * t);
+      let x = select(d, min(d, 0.), hit) / r;
+      back = back || (xf < 1. && x >= 1.);
+      // a run is shaded where the axis entered it; a near miss at its closest approach
+      let upd = x < select(xf, xb, back) && !(hit && inside);
+      let lx = min(x, select(xf, xb, back));
+      let dd = select(d, 0., hit);
+      if (back) { xb = lx; if (upd) { tb = t; db = dd; } } else { xf = lx; if (upd) { tf = t; df = dd; } }
+      inside = hit;
+      if (x <= -1.) { break; }
+      t += select(max(d, .001), max(-d, .5 * r), hit);
       if (t >= t_end) { break; }
     }
-    // a hit, or the closest approach's surface covering part of the lobe: one lobe_hit call site
-    var hq = ro + R * t; var hd = R; var cov = 1.;
-    if (!hit && hmin < 1.) { let q = ro + R * tq; let nq = calc_n(q); hq = q - nq * dq; hd = -nq; cov = 1. - smoothstep(0., 1., hmin); }
-    if (hit || hmin < 1.) { let Lh = lobe_hit(hq, hd); L = select(mix(Lb, Lh, cov), Lh, hit); }
+    // front to back over the back surface and Lb (one lobe_hit call site)
+    for (var j = 0; j < 2; j++) {
+      let x = select(xf, xb, j == 0); if (x >= 1.) { continue; }
+      var q = ro + R * select(tf, tb, j == 0); let dq = select(df, db, j == 0); var v = R;
+      if (dq > 0.) { let nq = calc_n(q); q -= nq * dq; v = -nq; }
+      L = mix(L, lobe_hit(q, v), 1. - smoothstep(-1., 1., x));
+    }
   }
   if (lf < 0.) { L = mix(L, irr_at(p, n, false) / PI, -lf); }
   return L;   // analytic lights beyond t_end are not included (direct_spec adds their highlights)
