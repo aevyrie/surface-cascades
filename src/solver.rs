@@ -347,6 +347,9 @@ pub struct Solver {
     /// irradiance passes (world and mover): probe data is the output, so group 0 gets a dummy there
     g0_irr: wgpu::BindGroup,
     casc_pipe: Pipe<wgpu::ComputePipeline>,
+    /// in-process A/B (env CASC_AB='from=>to', several joined by '&&&', substituted in the composed cascade source):
+    /// odd frames run this one, timed as "cascade wave <w> B"
+    casc_pipe_b: Option<Pipe<wgpu::ComputePipeline>>,
     irr_pipe: Pipe<wgpu::ComputePipeline>,
     /// light visibility cache (light_vis.wgsl), when the prelude has one
     vis_pipe: Option<Pipe<wgpu::ComputePipeline>>,
@@ -724,20 +727,35 @@ impl Solver {
             lod
         };
 
-        let p = prelude.clone();
-        let casc_pipe = compute_pipeline(
-            device,
-            "cascade",
-            // ray hits on a mover take its irradiance from the mover's own probes (as the viewer does), not from world
-            // probes, which see the mover itself: a bright mover would light itself (gi-showcase reflector card: red 2x)
+        // ray hits on a mover take its irradiance from the mover's own probes (as the viewer does), not from world
+        // probes, which see the mover itself: a bright mover would light itself (gi-showcase reflector card: red 2x)
+        let casc_src = {
+            let p = prelude.clone();
             move || {
                 let text = p.text().replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
                 format!("{}\n{}\n{}", text, src("hit.wgsl"), src("cascade.wgsl"))
                     .replace("const CONE_K: f32 = 0.;", &format!("const CONE_K: f32 = {:?};", std::env::var("CASC_CONE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0)))
                     .replace("const SEAM_CACHE: bool = true;", &format!("const SEAM_CACHE: bool = {};", p.seam_cache()))
-            },
-            &[&g0_layout, &casc_layout],
-        );
+            }
+        };
+        let casc_pipe_b = std::env::var("CASC_AB").ok().map(|ab| {
+            let base = casc_src.clone();
+            compute_pipeline(
+                device,
+                "cascade B",
+                move || {
+                    let mut t = base();
+                    for sub in ab.split("&&&") {
+                        let (a, b) = sub.split_once("=>").expect("CASC_AB='from=>to'");
+                        assert!(t.contains(a), "CASC_AB: '{a}' not found in the cascade source");
+                        t = t.replace(a, b);
+                    }
+                    t
+                },
+                &[&g0_layout, &casc_layout],
+            )
+        });
+        let casc_pipe = compute_pipeline(device, "cascade", casc_src, &[&g0_layout, &casc_layout]);
         let p = prelude.clone();
         let vis_pipe = prelude.vis_cache().then(|| compute_pipeline(device, "light vis", move || format!("{}\n{}", p.text(), src("light_vis.wgsl")), &[&g0_layout]));
         let p = prelude.clone();
@@ -767,6 +785,7 @@ impl Solver {
             g0_casc,
             g0_irr,
             casc_pipe,
+            casc_pipe_b,
             irr_pipe,
             vis_pipe,
             vis_frame: 0,
@@ -1125,11 +1144,13 @@ impl Solver {
             dispatch_1d(&mut pass, self.n_total);
         }
         // top-down: each wave's entries read their parent entries, written by earlier waves
+        let casc_b = self.casc_pipe_b.as_ref().filter(|_| self.vis_frame % 2 == 1).and_then(|p| p.get());
+        let casc_pipe = casc_b.clone().unwrap_or(casc_pipe);
         for (w, wv) in self.waves.iter().enumerate() {
             if wv.groups == 0 {
                 continue;
             }
-            let label = format!("cascade wave {w}");
+            let label = format!("cascade wave {w}{}", if casc_b.is_some() { " B" } else { "" });
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(&label),
                 timestamp_writes: timer.writes(&label),

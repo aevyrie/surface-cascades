@@ -697,6 +697,9 @@ const TILE_BSTEPS: i32 = 32;
 // cached visibility (light_vis.wgsl) instead of marched. The levels of the stack(s) ring_pick selects are read finest
 // first, each taking the share its weight covers (as irr_fallback), with the irradiance weights (probe_w: a probe's
 // factor of a light below its own surface's horizon is that surface's shadow, which a hit facing elsewhere lacks).
+// Where none of them faces the hit's way (nd = 0 for all: edges, undersides, small parts), a second tier weighs each
+// probe by its trilinear weight alone, among those that see the hit: in front of the hit's surface plane and the hit
+// in front of the probe's (probe_side, both ways, at the stack's base spacing, so never across a wall).
 // Only probes whose cache is current count (static lights since frame.num_rects.z, dynamic ones since .w), and every
 // probe read is stamped (vis_at(k, 3), every VIS_HOLD / 2 frames: fewer writes) so light_vis keeps it current. Where no probe covers the hit it marches every
 // light, and so does a hit on a rigid moving object: the world's probes sit on the static surfaces, whose shadow says
@@ -713,7 +716,10 @@ fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
     let ro = p + n * .01; let rp = ring_pick(ro);
     let F = u32(frame.sun_col.w); let dm = frame.num_rects.y;
     var V = array<vec4f, 4>(); var cov = 0.;
-    for (var t = 0; t < 2; t++) {
+    // tq: (tier, stack) pairs; the second tier only where the first covered nothing
+    for (var tq = 0; tq < 4; tq++) {
+      let t = tq & 1; let tier = tq >> 1;
+      if (tq == 2 && cov > 0.) { break; }
       let wt = select(1. - rp.y, rp.y, t == 1); if (wt <= 0.) { continue; }
       let e0 = (i32(rp.x) + t) * nls();
       var rest = 1.;
@@ -723,7 +729,9 @@ fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
           let q = probe_w(lv, ro, n, j, false); let k = q.k; if (k < 0) { continue; }
           if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
           let cur = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && (dm == 0u || g_need[vis_at(k, 2)] >= max(frame.num_rects.w, 1u));
-          let w = select(0., q.w, cur);
+          var w = q.w;
+          if (tier == 1) { let pp = g_pn[k].xyz; w = q.tri * probe_side(lv, pp, ro, n) * probe_side(lv, ro, pp, g_pn[lvl.num.y + k].xyz); }
+          w = select(0., w, cur);
           if (w <= 0.) { continue; }
           for (var i = 0; i < 4; i++) { acc[i] += w * unpack4x8unorm(g_need[vis_at(k, 4 + i)]); }
           ws += w;

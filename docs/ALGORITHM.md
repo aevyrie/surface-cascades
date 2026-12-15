@@ -424,8 +424,12 @@ comes within reach of the cones (then the march reads both fields, at each refre
 every light itself, unshadowed in closed form, and takes each one's shadow factor interpolated from the probes: from
 the levels of its ring stack finest first, each taking the share its irradiance weight covers (trilinear × normal
 similarity: a probe's factor of a light below its own surface's horizon is that surface's shadow), as the irradiance
-fallback reads them, so a hit out of view of the view-limited levels reads the coarser ones. Only where no probe
-with a current cache covers it, or on a rigid moving object, does a hit march its lights: the world's probes sit on
+fallback reads them, so a hit out of view of the view-limited levels reads the coarser ones. Where no probe there
+faces the hit's way (edges, undersides, small parts), a second pass
+weighs each probe by its trilinear weight alone, among those that see the hit: in front of the hit's surface plane,
+and the hit in front of the probe's, both within a quarter of the stack's base spacing (as the irradiance fallback),
+so never a probe across a wall. Only where neither covers it with a current cache, or on a rigid moving object, does
+a hit march its lights: the world's probes sit on
 the static surfaces, and their shadow says nothing of a mover's surface (a sunlit card turning in a dark room lies in
 the shadow of every probe around it). Skin segments carry no probes and read the world's for all their light, these
 factors included.
