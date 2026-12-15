@@ -133,8 +133,10 @@ Each window keeps a fixed pool of probe slots (1.25× its first fill, 16 spare a
 snaps the cells that entered against the CPU distance field by the same per-cell rule as above (a cell's probe
 depends only on the field at it and at its neighbour along the normal), relinks that level and the levels that
 merge into it, and uploads only their slots, index, links and origin (runs of changed entries, merged across small
-gaps); a short pass zeroes the new slots' contribution stamps and light visibility words on the GPU. Nothing is
-reordered and no radiance moves.
+gaps); a short pass zeroes the new slots' contribution stamps and light visibility words on the GPU. A cell that
+comes back while the slot it left is still free (free slots are reused longest-free first) takes that slot back, with
+the same probe, and keeps its light visibility words: they are that probe's, and the light visibility pass leaves free
+slots alone. Nothing is reordered and no radiance moves.
 Cells enter outside every box a lookup reads, and new slots count as newly active probes, which the scheduler
 always updates: they trace their own interval and merge their parents' radiance before the camera comes close
 enough to read them.

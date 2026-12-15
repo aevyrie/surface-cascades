@@ -78,6 +78,8 @@ const LIGHT_VOX_ALL: &str = "const LIGHT_VOX: array<vec3i, 2> = array<vec3i, 2>(
 /// LIGHT_VOX: every voxel
 const VOX_ALL: [[i32; 3]; 2] = [[0; 3], [1 << 30; 3]];
 
+/// ring reset list (ring_reset.wgsl): the slot took back the cell it last held, with the same probe (rings.rs alloc)
+const RESET_KEEP: u32 = 1 << 31;
 /// words per probe for the light visibility cache (common.wgsl VIS_WORDS)
 const VIS_WORDS: i32 = 9;
 /// a light is dynamic while it moved within this many frames: probes cache its direct light apart from the static
@@ -840,6 +842,7 @@ impl Solver {
             let e = *e;
             let gb = self.bases[e];
             let (slots, cells) = self.rings.entries[e].take_dirty();
+            let kept = self.rings.entries[e].take_kept();
             let en = &self.rings.entries[e];
             let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
             // only what changed: runs of slots (positions, normals) and of index cells, merged across gaps of up to
@@ -866,14 +869,16 @@ impl Solver {
             self.lx.lo[e] = [lo.x, lo.y, lo.z, 0];
             self.lx.hi[e] = [hi.x, hi.y, hi.z, 0];
             self.lod.reset_entry(e, &en.pos, m.to_array(), fresh);
-            // a slot that took in a new cell starts over on the GPU too (ring_reset.wgsl, before the frame's passes)
-            self.reset_pending.extend(fresh.iter().map(|&k| gb + k));
+            // a slot that took in a new cell starts over on the GPU too (ring_reset.wgsl, before the frame's passes);
+            // one that took back the cell it last held keeps its light visibility words (RESET_KEEP)
+            self.reset_pending.extend(fresh.iter().map(|&k| gb + k | if kept.binary_search(&k).is_ok() { RESET_KEEP } else { 0 }));
         }
         if self.reset_pending.len() as u32 != self.n_reset {
-            // a slot listed twice (resets not yet run) is reset once: the list never outgrows the probes
+            // a slot listed twice (resets not yet run) is reset once, in full if either listing is: the list never
+            // outgrows the probes
             if self.reset_pending.len() > self.n_total as usize {
-                self.reset_pending.sort_unstable();
-                self.reset_pending.dedup();
+                self.reset_pending.sort_unstable_by_key(|&v| (v & !RESET_KEEP, v & RESET_KEEP));
+                self.reset_pending.dedup_by_key(|v| *v & !RESET_KEEP);
             }
             self.n_reset = self.reset_pending.len() as u32;
             queue.write_buffer(&self.reset_list, 0, bytemuck::cast_slice(&self.reset_pending));

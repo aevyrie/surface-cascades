@@ -170,6 +170,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   // at its own stack's spacing
   let k = i32(flat_id(gid, nwg));
   if (k >= lvl.num.y) { return; }
+  // a free ring slot (no normal) keeps the words of the probe it last held (ring_reset.wgsl)
+  let nrm = g_pn[lvl.num.y + k].xyz;
+  if (dot(nrm, nrm) == 0.) { return; }
   let F = u32(frame.sun_col.w);
   let recent = !(frame.lod2.x > 0.) || u32(frame.lod2.w) <= VIS_HOLD;
   let P = g_pn[k].xyz;
@@ -203,7 +206,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   // out of date, each only where the moving objects reach its cones or its factor is not a current static-only one;
   // of the dynamic lights (frame.num_rects.y) every frame
   if (!(recent || g_need[vis_at(k, 3)] + VIS_HOLD >= F) || frame.direct == 0u) { return; }
-  let nrm = g_pn[lvl.num.y + k].xyz;
   let dm = frame.num_rects.y;
   let sf = g_need[vis_at(k, 1)];
   let cur = sf >= max(frame.num_rects.z, 1u);

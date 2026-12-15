@@ -10,8 +10,10 @@
 //!
 //! Each entry keeps a fixed pool of probe slots and a toroidal cell index (world cell a at (a mod dims)): a move frees
 //! the slots of the cells that left and snaps the cells that entered (`snapper::snap_cell`, the rule that places the
-//! whole grid), then relinks the entry and the entries that merge into it. The GPU sees slots as probes; a free slot
-//! sits far away, unindexed and unlinked. Cells enter the window outside every box a lookup reads, and new slots count
+//! whole grid), then relinks the entry and the entries that merge into it. A cell that comes back while the slot it
+//! left is still free takes that slot back (free slots are reused longest-free first), with the same probe, so the
+//! slot's light visibility words on the GPU stay valid (`take_kept`, ring_reset.wgsl). The GPU sees slots as probes;
+//! a free slot sits far away, unindexed and unlinked. Cells enter the window outside every box a lookup reads, and new slots count
 //! as newly active in the LOD, so they update before the camera comes close enough to read them.
 //!
 //! View-limited entries: a level whose intervals end inside its stack's selection box (l0·(2^(k+1) − 1) ≤ K·sb)
@@ -91,7 +93,14 @@ pub struct Entry {
     pub slot_of: Vec<i32>,
     /// slot -> its cell (from the anchor); None: free
     cell_of: Vec<Option<IVec3>>,
-    free: Vec<u32>,
+    /// free slots, the longest free first (lazily: a slot taken back by its cell stays listed until popped)
+    free: std::collections::VecDeque<u32>,
+    n_free: usize,
+    /// per free slot: the cell it last held, with that cell's probe (position, normal); `held` maps such cells back
+    left: Vec<Option<(IVec3, Vec3, Vec3)>>,
+    held: std::collections::HashMap<IVec3, u32>,
+    /// slots that took back the cell they last held, with the same probe, since the last take_kept
+    kept: Vec<u32>,
     pub pos: Vec<Vec3>,
     pub nrm: Vec<Vec3>,
     /// per slot: parents in the parent entry (empty for an entry without one)
@@ -120,7 +129,11 @@ impl Entry {
             org: IVec3::ZERO,
             slot_of: vec![-1],
             cell_of: vec![],
-            free: vec![],
+            free: Default::default(),
+            n_free: 0,
+            left: vec![],
+            held: Default::default(),
+            kept: vec![],
             pos: vec![],
             nrm: vec![],
             links: vec![],
@@ -141,6 +154,10 @@ impl Entry {
     pub fn take_dirty_links(&mut self) -> Vec<u32> {
         sorted(&mut self.dirty_links)
     }
+    /// slots that took back the cell they last held since the last call (their probe is the one they held), sorted
+    pub fn take_kept(&mut self) -> Vec<u32> {
+        sorted(&mut self.kept)
+    }
     #[cfg(test)]
     fn is_view_limited(&self) -> bool {
         self.view.is_some()
@@ -160,17 +177,36 @@ impl Entry {
         self.pos.len()
     }
     pub fn count(&self) -> usize {
-        self.cap() - self.free.len()
+        self.cap() - self.n_free
     }
     /// window origin offset into the toroidal index (org mod dims), as the shaders apply it
     pub fn torus(&self) -> IVec3 {
         self.org.rem_euclid(self.dims)
     }
+    /// A slot for cell a (probe p, n): the slot that last held it with the same probe if it is still free (its data on
+    /// the GPU is that probe's), else the slot free the longest.
     fn alloc(&mut self, a: IVec3, p: Vec3, n: Vec3) -> Option<u32> {
-        let Some(k) = self.free.pop() else {
-            self.overflow += 1;
-            return None;
+        let back = self.held.remove(&a).filter(|&k| self.left[k as usize] == Some((a, p, n)));
+        let k = match back {
+            Some(k) => {
+                self.kept.push(k);
+                k
+            }
+            None => {
+                let Some(k) = std::iter::from_fn(|| self.free.pop_front()).find(|&k| self.cell_of[k as usize].is_none()) else {
+                    self.overflow += 1;
+                    return None;
+                };
+                if let Some((b, _, _)) = self.left[k as usize] {
+                    if self.held.get(&b) == Some(&k) {
+                        self.held.remove(&b);
+                    }
+                }
+                k
+            }
         };
+        self.left[k as usize] = None;
+        self.n_free -= 1;
         let t = self.tc(a);
         self.slot_of[t] = k as i32;
         self.cell_of[k as usize] = Some(a);
@@ -184,9 +220,18 @@ impl Entry {
         if let Some(a) = self.cell_of[k].take() {
             let t = self.tc(a);
             self.slot_of[t] = -1;
+            self.left[k] = Some((a, self.pos[k], self.nrm[k]));
+            self.held.insert(a, k as u32);
             self.pos[k] = FAR;
             self.nrm[k] = Vec3::ZERO;
-            self.free.push(k as u32);
+            self.free.push_back(k as u32);
+            self.n_free += 1;
+            if self.free.len() > 2 * self.cap() {
+                // drop the listings of slots taken back (and repeats), keeping the order
+                let mut listed = vec![false; self.cap()];
+                let cell_of = &self.cell_of;
+                self.free.retain(|&j| cell_of[j as usize].is_none() && !std::mem::replace(&mut listed[j as usize], true));
+            }
             self.dirty_slots.push(k as u32);
             self.dirty_cells.push(t as u32);
         }
@@ -237,7 +282,6 @@ impl RingSet {
                         org: IVec3::ZERO,
                         slot_of: if l.index.is_empty() { vec![-1] } else { l.index },
                         cell_of,
-                        free: vec![],
                         pos: l.pos,
                         nrm: l.nrm,
                         links: vec![],
@@ -300,7 +344,9 @@ impl RingSet {
                 ent.pos = vec![FAR; cap];
                 ent.nrm = vec![Vec3::ZERO; cap];
                 ent.cell_of = vec![None; cap];
-                ent.free = (0..cap as u32).rev().collect();
+                ent.free = (0..cap as u32).collect();
+                ent.n_free = cap;
+                ent.left = vec![None; cap];
                 if limited {
                     ent.view = Some((found, None));
                     rs.refit(e, view);
@@ -668,5 +714,42 @@ mod tests {
                 assert_eq!(sa, so);
             }
         }
+    }
+
+    /// A view that turns away and back gives the cells it takes back the slots they held, with the same probes (their
+    /// light visibility words on the GPU are that probe's: ring_reset.wgsl keeps them).
+    #[test]
+    fn cells_taken_back_keep_their_slots() {
+        let sdf: Box<SdfFn> = Box::new(|p: Vec3| (p.y - 0.3).min(Vec3::new(p.x - 5.0, p.y - 0.5, p.z - 5.0).length() - 0.4));
+        let bounds = Bounds { min: Vec3::ZERO, size: Vec3::new(40.0, 4.0, 40.0) };
+        let cfg = ProbeConfig { s0: 0.25, levels: 3, ..Default::default() };
+        let view = |eye: Vec3, fw: Vec3| {
+            let rt = fw.cross(Vec3::Y).normalize();
+            View { eye, fw, rt, up: rt.cross(fw), tan_h: 0.5, aspect: 1.6 }
+        };
+        let v0 = view(Vec3::new(5.0, 1.0, 5.0), Vec3::X);
+        let mut rs = RingSet::new(&*sdf, &bounds, &cfg, v0.eye, 32.0, Some(v0));
+        rs.follow(&*sdf, v0.eye, Some(v0));
+        let held = |rs: &RingSet| -> Vec<Vec<(u32, IVec3, Vec3, Vec3)>> {
+            rs.entries.iter().map(|e| (0..e.cap()).filter_map(|k| e.cell_of[k].map(|a| (k as u32, a, e.pos[k], e.nrm[k]))).collect()).collect()
+        };
+        let before = held(&rs);
+        for e in &mut rs.entries {
+            e.take_kept();
+        }
+        rs.follow(&*sdf, v0.eye, Some(view(v0.eye, Vec3::NEG_X)));
+        rs.follow(&*sdf, v0.eye, Some(v0));
+        let after = held(&rs);
+        let mut back = 0;
+        for (e, (b, a)) in before.iter().zip(&after).enumerate() {
+            let kept = rs.entries[e].take_kept();
+            for k in &kept {
+                // a slot taken back holds the cell and probe it held before
+                let was = b.iter().find(|h| h.0 == *k).expect("kept slot held no cell before");
+                assert_eq!(a.iter().find(|h| h.0 == *k), Some(was), "entry {e} slot {k}");
+            }
+            back += kept.len();
+        }
+        assert!(back > 0, "no cell took back its slot");
     }
 }
