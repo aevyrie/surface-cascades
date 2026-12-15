@@ -95,7 +95,8 @@ Without `dx`, `cargo run -- --scene cornell` uses the same dev profile (tuned fo
 shader hot reload.
 
 ## Controls
-The camera starts in fly mode (`--cam orbit` starts in orbit). Drag to look/orbit, scroll to change speed (fly) or zoom
+The web page has no setting keys (its panel holds every setting); there keys only move the fly camera. Natively:
+the camera starts in fly mode (`--cam orbit` starts in orbit). Drag to look/orbit, scroll to change speed (fly) or zoom
 (orbit). C: fly / orbit camera (fly: WASD, Q/E or space
 down/up, shift 4×; in fly mode D moves instead of toggling direct light). X: view (rc / path-traced reference /
 split, drag the divider / diff). Y: diff relative / absolute. , and .: diff scale. Z: freeze animation time (lets
@@ -227,7 +228,7 @@ Every scene is one `.glb` in `assets/scenes/`, built in Blender by `tools/scenes
 Cycles" above) and committed; `--scene <key>` or `?scene=<key>` loads it, and `--scene <path>.glb` loads any other.
 
 - **gi-showcase**: three rooms where indirect light is the point. Camera presets `--room cove|reflector|leak`,
-  `?room=`, I key, or "Room" in the panel.
+  `?room=`, I key (native), or "Room" in the panel.
   - **cove**: closed room; sphere lights behind a lip light only the ceiling, everything else is ceiling bounce.
   - **reflector**: closed white room; a sunbeam through a roof slot lands on a tilted orange card turning about the
     vertical (a mover), so its bounce lobe sweeps round the walls.

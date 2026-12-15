@@ -119,14 +119,6 @@ function wake() {
 $('advbtn').onclick = () => toggleUi('advanced');
 $('hidebtn').onclick = () => { toggleUi('hidden'); $('bevy').focus(); };
 for (const ev of ['pointermove', 'pointerdown']) addEventListener(ev, wake, { passive: true });
-// H hides the UI. Capture phase on the window, ahead of the canvas, so the viewer doesn't also see it (natively H
-// toggles the in-canvas HUD; the advanced panel has a checkbox for that).
-for (const ev of ['keydown', 'keyup']) addEventListener(ev, e => {
-  if (e.code !== 'KeyH' || e.ctrlKey || e.metaKey || e.altKey) return;
-  if (e.target instanceof HTMLInputElement && e.target.type === 'text') return;
-  e.stopPropagation();
-  if (ev === 'keydown' && !e.repeat) toggleUi('hidden');
-}, true);
 applyUi();
 
 // Controls from the first state snapshot (so URL-given and scene-default values show correctly).
@@ -134,7 +126,7 @@ function buildControls(cat, st) {
   $('controls').innerHTML = '';
   cur = st.controls; const c = cur;
   buildSimple();
-  if (st.rooms && st.rooms.length) row('Room', sel(st.rooms.map(r => [r, r]), 'room'));   // scene camera presets (I key)
+  if (st.rooms && st.rooms.length) row('Room', sel(st.rooms.map(r => [r, r]), 'room'));   // scene camera presets
   // Temporal reuse off: every frame from scratch (no cascade blend, no near-field history, near field traced per pixel)
   row('', chk('history'), ' Temporal reuse (off: raw per-frame result)');
   row('Cascade blend', ...sld(0, 0.98, 0.01, 'temporal', v => v.toFixed(2)));

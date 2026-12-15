@@ -969,8 +969,10 @@ fn keys(
     cfg: Res<ViewerConfig>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    if cfg.opts.shot.is_some() || cfg.opts.bench.is_some() {
-        return; // scripted run: don't let stray keystrokes change the settings
+    // Scripted runs ignore stray keystrokes. The web page has no setting keys: its panel holds every setting, and
+    // keys there only move the fly camera (orbit()).
+    if cfg.opts.shot.is_some() || cfg.opts.bench.is_some() || cfg!(target_arch = "wasm32") {
+        return;
     }
     if kb.just_pressed(KeyCode::KeyT) {
         c.history = !c.history;
