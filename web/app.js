@@ -155,12 +155,14 @@ function qualityRow() {
   row('Quality', 'Presets of the LOD footprint and near-field rays', g);
 }
 
-// Minimal panel: scene, camera, GI on/off and the quality preset.
+const TEX_HINT = 'Off: flat materials, each its texture\'s mean colour (the albedo the GI uses either way)';
+// Minimal panel: scene, camera, GI and textures on/off and the quality preset.
 function buildSimple(cat, st) {
   into = $('simple');
   sceneRows(cat, st);
   cameraRow();
   toggle('Global illumination', 'gi', 'Off: direct light and emission only');
+  toggle('Textures', 'textures', TEX_HINT);
   qualityRow();
 }
 
@@ -169,6 +171,7 @@ function buildControls(cat, st) {
   section('Scene', true, () => {
     sceneRows(cat, st);
     cameraRow();
+    toggle('Textures', 'textures', TEX_HINT);
   });
   section('Lighting', true, () => {
     toggle('Global illumination', 'gi', 'Off: direct light and emission only');

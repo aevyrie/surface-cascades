@@ -312,6 +312,7 @@ impl ViewPasses {
                 // the TAA offset in normalized device coordinates (y up): the image moves by minus the offset, so
                 // each pixel centre samples the point its view ray (through centre + offset) meets
                 jit: [-2.0 * jit.x / f.res.x.max(1) as f32, 2.0 * jit.y / f.res.y.max(1) as f32, 0.0, 0.0],
+                opts: [f.textures as u32 as f32, 0.0, 0.0, 0.0],
                 mv: r.mover_rows(&t),
             };
             queue.write_buffer(&r.u, 0, bytemuck::bytes_of(&ru));
@@ -492,6 +493,8 @@ pub struct Controls {
     pub direct: bool,
     /// indirect light in the final shading (key V, `gi`): off leaves direct light only, the probes keep updating
     pub gi: bool,
+    /// base-colour textures on primary pixels (`textures`): off shades them with the material's mean albedo, as the GI
+    pub textures: bool,
     pub expo: f32,
     /// vertical field of view (radians): the scene camera's, or the camera preset's
     pub yfov: f32,
@@ -577,7 +580,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "rooms": crate::scenes::camera_presets().iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "gi": c.gi, "refl": c.refl, "expo": c.expo, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
+            "direct": c.direct, "gi": c.gi, "textures": c.textures, "refl": c.refl, "expo": c.expo, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodRR": c.lod_rr, "lodVis": c.lod_vis,
             "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "moverContact": c.mover_contact, "freezeCascades": c.freeze, "freeze": c.time_frozen.is_some(),
@@ -603,6 +606,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "light" => c.light_on = b(),
         "direct" => c.direct = b(),
         "gi" => c.gi = b(),
+        "textures" => c.textures = b(),
         "refl" => c.refl = b(),
         "expo" => match f() { Some(x) => c.expo = x.max(0.01), None => return false },
         "flare" => c.flare = b(),
@@ -938,6 +942,7 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         temporal: o.temporal.unwrap_or(0.0),
         direct: true,
         gi: true,
+        textures: true,
         expo: cfg.exposure,
         yfov: cfg.camera.yfov,
         flare: true,
@@ -1270,6 +1275,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.history = c.history;
     f.direct = c.direct;
     f.gi = c.gi;
+    f.textures = c.textures;
     f.expo = c.expo;
     f.flare = c.flare;
     f.flare_i = c.flare_i;

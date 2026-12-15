@@ -1,7 +1,7 @@
 # Algorithm
 
 What each part computes, the approximation it makes, and the error that approximation introduces. A change to the
-renderer names the error term it reduces (E1–E12 below) and shows it against the path-traced reference:
+renderer names the error term it reduces (E1–E13 below) and shows it against the path-traced reference:
 `tools/qgate.py` (relL1, gradL1 and the brightness ratio per view of the scene set) and `tools/invariants.py`.
 
 ## Quantity estimated
@@ -30,6 +30,22 @@ and shading normal are the mesh's: its position and interpolated vertex normal.
 
 - **E1, SDF approximation.** Hits and normals are off by O(h). Walls thinner than about 2h open or close, which
   causes leaks or false occlusion.
+
+## Materials
+
+A glTF material's base colour is its baseColorFactor times its baseColorTexture. Primary pixels take it per pixel:
+the raster G-buffer samples the texture at the surface (one sRGB texture array, every image mipmapped in linear
+values, trilinear with anisotropic filtering) and the pixel shades with that albedo. Everything else that needs an
+albedo (the voxel materials, probe-ray, near-trace and reflection hits, light visibility) takes the material's mean
+albedo: the factor times the texture's mean over its pixels in linear values (`mesh.rs`). With the setting
+`textures` off, primary pixels take that mean too; the GI is the same either way, so the image keeps its light
+budget and its average brightness. The path-traced reference samples the texture at every hit (all of them, or
+none with `textures` off).
+
+- **E13, mean albedo at secondary hits.** Light a surface sends into the GI is its mean albedo times the light
+  reaching it, where it is the texture times that light: their correlation across the surface (a bright patch on a
+  dark part of the texture) is lost. Zero for textures that vary independently of the lighting at the probes'
+  scale, such as the test scenes' fine surface textures.
 
 ## Probes and cascades
 

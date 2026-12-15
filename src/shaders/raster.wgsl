@@ -1,8 +1,9 @@
 // Mesh G-buffer by vertex pulling: the static mesh in world space, the mesh movers' triangles in their own frame,
 // posed by mv, and skinned meshes by linear-blend skinning (vs_skin) (raster.rs).
 // proj: tan_h, aspect, near, far; jit.xy: TAA offset (NDC); mv: per mover (raster.rs MAX_MV = 8), world-from-local
-// rows (zero while it is off)
-struct RasterU { eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f, proj: vec4f, jit: vec4f, mv: array<vec4f, 24> }
+// rows (zero while it is off); opts.x: base-colour textures on (1) or off (0: no textured albedo in the G-buffer, so
+// primary pixels take the material's mean albedo, as the GI does)
+struct RasterU { eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f, proj: vec4f, jit: vec4f, opts: vec4f, mv: array<vec4f, 24> }
 @group(0) @binding(0) var<uniform> ru: RasterU;
 @group(0) @binding(1) var<storage, read> vpos: array<vec4f>;   // (pos, u)
 @group(0) @binding(2) var<storage, read> vnrm: array<vec4f>;   // (normal, v)
@@ -51,8 +52,12 @@ fn vs_skin(@builtin(vertex_index) k: u32) -> VOut {
 
 struct FOut { @location(0) o0: vec4f, @location(1) o1: vec4f, @location(2) o2: vec4f }
 
-// sample unconditionally (WebGPU requires textureSample in uniform control flow), then pick
+// the texel of the material's base-colour layer (layer 0, unused, for untextured materials). WebGPU requires
+// textureSample in uniform control flow: the masked draw samples always (its alpha cuts), the opaque ones on a branch
+// on a uniform
 fn base(v: VOut) -> vec4f { let x = mats[2u * v.mat + 1u]; return textureSample(base_tex, base_samp, v.uv, max(i32(x.x), 0)); }
+// an opaque surface's texel, sampled only while textures are on
+fn base_opaque(v: VOut) -> vec4f { var tx = vec4f(1.); if (ru.opts.x > .5) { tx = base(v); } return tx; }
 
 @fragment
 fn fs(v: VOut) -> FOut {
@@ -64,14 +69,14 @@ fn fs(v: VOut) -> FOut {
 }
 // opaque triangles (sorted first, see raster.rs): no discard, so early depth / HSR stay on
 @fragment
-fn fs_opaque(v: VOut) -> FOut { return shade(v, base(v)); }
+fn fs_opaque(v: VOut) -> FOut { return shade(v, base_opaque(v)); }
 // skinned meshes: the normal's w = 2 marks the pixel as on a skinned mesh (view.wgsl g_skin)
 @fragment
-fn fs_skin(v: VOut) -> FOut { var o = shade(v, base(v)); o.o1.w = 2.; return o; }
+fn fs_skin(v: VOut) -> FOut { var o = shade(v, base_opaque(v)); o.o1.w = 2.; return o; }
 
 fn shade(v: VOut, tx: vec4f) -> FOut {
   let f = mats[2u * v.mat]; let x = mats[2u * v.mat + 1u];
-  let textured = x.x >= 0.;
+  let textured = x.x >= 0. && ru.opts.x > .5;
   let alb = select(f, f * tx, textured); let flag = select(0., 1., textured);
   var nf = normalize(cross(dpdx(v.p), dpdy(v.p)));
   if (dot(nf, ru.eye.xyz - v.p) < 0.) { nf = -nf; }          // two-sided: face the viewer

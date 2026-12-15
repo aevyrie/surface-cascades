@@ -190,7 +190,9 @@ struct RefU {
     rr_depth: i32,
     jitter: u32,
     t_max: f32,
-    _p: [f32; 3],
+    /// base-colour textures on (1) or off (0: every hit takes the material's average albedo)
+    tex: u32,
+    _p: [f32; 2],
 }
 
 #[repr(C)]
@@ -641,6 +643,10 @@ impl Reference {
         if time_dep {
             put(&[f.time_ms as f32]);
         }
+        // textures off: a different image (on keeps the key it has without the setting)
+        if !f.textures {
+            key.push(u32::MAX);
+        }
         // a rebuilt tracer (shader reload) restarts the accumulation
         key.extend([t.ref_res.x, t.ref_res.y, self.trace_pipe.version()]);
         // mesh movers at the current time (their poses are in the key through time_dep: scenes with movers)
@@ -716,7 +722,8 @@ impl Reference {
                 rr_depth: self.opts.rr_depth,
                 jitter: self.opts.jitter as u32,
                 t_max: self.t_max,
-                _p: [0.0; 3],
+                tex: f.textures as u32,
+                _p: [0.0; 2],
             };
             let o = self.bands.len() * BAND_STRIDE as usize;
             data[o..o + std::mem::size_of::<RefU>()].copy_from_slice(bytemuck::bytes_of(&u));

@@ -10,9 +10,10 @@ import scene_lib as S
 
 out = sys.argv[sys.argv.index("--") + 1]
 S.reset()
-white = S.material("white", (.725, .71, .68))
-red = S.material("red", (.63, .065, .05))
-green = S.material("green", (.14, .45, .091))
+# matte paint: a faint roller texture on every wall and block
+white = S.material("white", (.725, .71, .68), tex="paint")
+red = S.material("red", (.63, .065, .05), tex="paint")
+green = S.material("green", (.14, .45, .091), tex="paint")
 # room: 2 x 2 x 2 m inside, walls 0.2 m thick, open toward +z
 S.box("floor", (0, -.1, 0), (1.2, .1, 1.2), white)
 S.box("ceiling", (0, 2.1, 0), (1.2, .1, 1.2), white)

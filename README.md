@@ -126,7 +126,7 @@ Overrides: `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 
 `--sdf baked|analytic|hybrid|clipmap` (`--clip-voxel m`, `--clip-levels n`, `--mesh-voxel m`,
 `--sdf-movers clip|direct`), `--sdf-voxel m` (baked voxel), `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
 `--lod-px px` (6: level i is active out to where its spacing projects to px pixels), `--lod-vis v` (contribution scheduling, 4; 0 = off), `--flare 0|1` (lens glare, on), `--flare-i k` (glare strength, 1), `--flare-blades n` (iris blades, 3), `--taa 0|1` (on),
-`--movers 0|1`, `--mover-contact x`, `--target x,y,z` (holds the camera there: a glTF scene's animated camera and presets don't move it), `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
+`--movers 0|1`, `--mover-contact x`, `--textures 0|1` (on: base-colour textures on primary pixels; off: each material's mean albedo, which the GI uses either way), `--target x,y,z` (holds the camera there: a glTF scene's animated camera and presets don't move it), `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
 `--view rc|reference|split|diff`, `--diff rel|abs`, `--diff-scale f`, `--split 0..1`, `--freeze-time ms`,
 `--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-jitter 0|1` (1: sample positions uniform over each pixel, a box
 pixel filter like TAA's converged image; 0: pixel centres), `--ref-samples n` (256), `--ref-depth n` (1024: paths end by Russian
@@ -185,7 +185,10 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   `{"exposure": k}` the default exposure and `{"probe_spacing": m}` the level-0 probe spacing. Empties tagged
   `{"probe_volume": true}` (`scene_lib.probe_volume`) bound where probes go: only surfaces inside their union get
   probes, so the outside of a closed shell gets none, and empty space that reaches no volume is baked solid. Occluders must be at least two SDF voxels and one level-0 probe spacing thick
-  (`scene_lib.min_thickness`). `assets/scenes/gi-showcase.glb` (`tools/scenes/gi_showcase.py`) is the GI showcase
+  (`scene_lib.min_thickness`). Walls, floors and fabrics carry base-colour textures (`scene_lib.material(..., tex=kind)`:
+  paint, plaster, concrete, wood, tile or fabric, generated with numpy from seeded periodic noise, the base colour's
+  mean with about ±20 % variation, box-projected in world metres, JPEG inside the glb); Cycles renders them from the
+  same file. `assets/scenes/gi-showcase.glb` (`tools/scenes/gi_showcase.py`) is the GI showcase
   block with cameras `cove`, `reflector` and `leak` (qgate views `cove-glb`, `reflector-glb`, `leak-glb`).
   `assets/scenes/city.glb` (`tools/scenes/city.py`) is the large-scale test: a 400 m district at 1:1 scale under a low
   sun, built from an instanced kit, with human-scale pieces (bench, steps, door and window recesses, bollards,

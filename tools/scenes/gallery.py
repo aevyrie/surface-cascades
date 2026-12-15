@@ -17,10 +17,13 @@ sc["probe_spacing"] = .1
 assert .2 >= S.min_thickness(sc["probe_spacing"])  # the shell
 
 black = S.material("black", (0, 0, 0))
-tiles = [S.material("floor_dark", (.32, .31, .30), rough=.3), S.material("floor_light", (.55, .54, .52), rough=.3)]
-ceiling = S.material("ceiling", (.8, .8, .8))
-walls = {(1, 0, 0): S.material("teal", (.10, .42, .42)), (-1, 0, 0): S.material("ochre", (.70, .45, .12)),
-         (0, 0, 1): S.material("deep_red", (.50, .08, .08)), (0, 0, -1): S.material("front", (.75, .74, .72))}
+# polished concrete checker, plaster walls and ceiling
+tiles = [S.material("floor_dark", (.32, .31, .30), rough=.3, tex="concrete"),
+         S.material("floor_light", (.55, .54, .52), rough=.3, tex="concrete")]
+ceiling = S.material("ceiling", (.8, .8, .8), tex="plaster")
+walls = {(1, 0, 0): S.material("teal", (.10, .42, .42), tex="plaster"), (-1, 0, 0): S.material("ochre", (.70, .45, .12), tex="plaster"),
+         (0, 0, 1): S.material("deep_red", (.50, .08, .08), tex="plaster"),
+         (0, 0, -1): S.material("front", (.75, .74, .72), tex="plaster")}
 
 
 def inside_room(p):

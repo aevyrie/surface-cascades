@@ -1,7 +1,7 @@
 //! Minimal glTF 2.0 loader -> flat world-space triangle soup + per-material averages.
 //!
 //! Per glTF material:
-//!   albedo   = baseColorFactor.rgb × average colour of baseColorTexture (sRGB-decoded, alpha-weighted)
+//!   albedo   = baseColorFactor.rgb × mean colour of baseColorTexture (sRGB-decoded, over its opaque pixels)
 //!   emission = emissiveFactor × average emissiveTexture × KHR_materials_emissive_strength (× emissive_scale)
 //!   rough    = roughnessFactor × average G of metallicRoughnessTexture; metal = metallicFactor (default 1) × average B
 //! Nodes targeted by an animation (with their subtrees) are left out: they are the scene's movers.
@@ -64,25 +64,33 @@ impl TriMesh {
     }
 }
 
-fn srgb(c: f32) -> f32 {
+pub fn srgb(c: f32) -> f32 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
-/// Average colour of an image (alpha-weighted, alpha < 0.5 skipped), optionally sRGB-decoded.
+/// Linear value to an 8-bit sRGB code.
+pub fn srgb_encode(c: f32) -> u8 {
+    let c = c.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0 + 0.5) as u8
+}
+
+/// Average colour of an image over all its pixels (alpha < 0.5 skipped), optionally sRGB-decoded: the mean albedo of
+/// a base-colour texture, in linear values (what the GI uses for the textured material).
 fn average_image(bytes: &[u8], srgb_decode: bool) -> Option<[f32; 3]> {
-    let img = image::load_from_memory(bytes).ok()?.thumbnail(32, 32).to_rgba8();
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let lut: Vec<f64> = (0..256).map(|x| if srgb_decode { srgb(x as f32 / 255.0) as f64 } else { x as f64 / 255.0 }).collect();
     let (mut r, mut g, mut b, mut w) = (0.0, 0.0, 0.0, 0.0);
     for px in img.pixels() {
         if px[3] < 128 {
             continue;
         }
-        let f = |x: u8| if srgb_decode { srgb(x as f32 / 255.0) } else { x as f32 / 255.0 };
-        r += f(px[0]);
-        g += f(px[1]);
-        b += f(px[2]);
+        r += lut[px[0] as usize];
+        g += lut[px[1] as usize];
+        b += lut[px[2] as usize];
         w += 1.0;
     }
-    Some(if w > 0.0 { [r / w, g / w, b / w] } else { [0.0; 3] })
+    Some(if w > 0.0 { [(r / w) as f32, (g / w) as f32, (b / w) as f32] } else { [0.0; 3] })
 }
 
 /// `emissive_scale` multiplies every material's emission.

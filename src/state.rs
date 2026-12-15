@@ -22,6 +22,8 @@ pub struct FrameState {
     pub direct: bool,
     /// indirect light in the final shading (false: direct light only; the probes keep updating)
     pub gi: bool,
+    /// base-colour textures on primary pixels (false: the material's mean albedo, as everything the GI sees)
+    pub textures: bool,
     pub expo: f32,
     /// lens glare (flare.rs): on, strength (1: a real lens at f/8), iris blades
     pub flare: bool,

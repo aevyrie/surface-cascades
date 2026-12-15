@@ -6,7 +6,8 @@
 //! surface the view shades has the mesh's own position and interpolated normal. Skinned meshes (skin.rs) are drawn
 //! last, opaque, by `vs_skin`: linear-blend skinning by the joint matrices of the frame (`set_joints`).
 //! Base-colour textures: one sRGB 2D array, every image resized to a common square size (512/256/128 by count),
-//! mipmapped on the CPU, anisotropic filtering.
+//! mipmapped on the CPU in linear values, anisotropic filtering. The G-buffer's textured flag (RasterU.opts.x, setting
+//! `textures`) says whether primary pixels take the textured base colour or the material's mean albedo.
 
 use crate::fields::MeshSrc;
 use crate::gpu_util::*;
@@ -96,13 +97,27 @@ impl RasterData {
                 let img = image::load_from_memory(&m.images[i]).map_err(|e| eprintln!("base colour texture {i}: {e}")).ok()?;
                 let src = img.to_rgba8();
                 let amin = src.pixels().map(|p| p.0[3]).min().unwrap_or(255) as f32 / 255.0;
-                let mut lv = image::imageops::resize(&src, s, s, image::imageops::FilterType::Triangle);
-                let mut chain = vec![lv.as_raw().clone()];
+                // resized and mipmapped in linear values (16 bits), so every level keeps the image's mean albedo
+                let lut: Vec<u16> = (0..256).map(|x| (crate::mesh::srgb(x as f32 / 255.0) * 65535.0 + 0.5) as u16).collect();
+                let lin = image::ImageBuffer::<image::Rgba<u16>, _>::from_fn(src.width(), src.height(), |x, y| {
+                    let p = src.get_pixel(x, y).0;
+                    image::Rgba([lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize], p[3] as u16 * 257])
+                });
+                let enc = |im: &image::ImageBuffer<image::Rgba<u16>, Vec<u16>>| -> Vec<u8> {
+                    im.pixels()
+                        .flat_map(|p| {
+                            let c = |v: u16| crate::mesh::srgb_encode(v as f32 / 65535.0);
+                            [c(p[0]), c(p[1]), c(p[2]), ((p[3] as u32 + 128) / 257) as u8]
+                        })
+                        .collect()
+                };
+                let mut lv = image::imageops::resize(&lin, s, s, image::imageops::FilterType::Triangle);
+                let mut chain = vec![enc(&lv)];
                 let mut w = s;
                 while w > 1 {
                     w /= 2;
                     lv = image::imageops::resize(&lv, w, w, image::imageops::FilterType::Triangle);
-                    chain.push(lv.as_raw().clone());
+                    chain.push(enc(&lv));
                 }
                 Some((chain, amin))
             })
@@ -251,6 +266,9 @@ pub struct RasterU {
     pub proj: [f32; 4],
     /// xy: TAA sample offset in normalized device coordinates
     pub jit: [f32; 4],
+    /// x: base-colour textures on (1) or off (0: the G-buffer holds no textured albedo, primary pixels take the
+    /// material's mean)
+    pub opts: [f32; 4],
     /// per mover: world-from-local rows (rotation | translation); all zero while it is off
     pub mv: [[f32; 4]; 3 * MAX_MV],
 }

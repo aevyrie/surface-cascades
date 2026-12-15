@@ -5,7 +5,8 @@
 //  - Mesh scenes: the glTF triangles and the mesh movers' triangles (at their current pose) through exact BVHs
 //    (ref_bvh.rs); scene_static's sdf_baked() and scene_dynamic's sdf_mesh_movers() are empty here. Shading normals
 //    and two-sidedness as the raster G-buffer (raster.wgsl); alpha-masked materials are tested against the
-//    base-colour texture on every ray; textured base colour replaces material()'s average albedo at every hit.
+//    base-colour texture on every ray; textured base colour replaces material()'s average albedo at every hit
+//    (with textures on, ru.tex; off: material()'s average everywhere, as the viewer's primary pixels).
 // Conventions match the viewer:
 //  - Lambert (metal < .01 && rough > .95): f = alb/π.
 //  - Otherwise GGX (alpha = rough², min .003), Schlick-GGX visibility (k = alpha/2), Schlick F with
@@ -17,7 +18,7 @@
 struct RefU {
   res: vec2u, row0: u32, rows: u32,
   seed: u32, max_depth: i32, rr_depth: i32, jitter: u32,
-  t_max: f32, _p0: f32, _p1: f32, _p2: f32,
+  t_max: f32, tex: u32, _p1: f32, _p2: f32,
 }
 const RF_MAXMV: u32 = 32u;
 struct RefG {
@@ -190,7 +191,7 @@ fn rf_trace(ro: vec3f, rd: vec3f, tmax: f32, cone: f32) -> RfHit {
   let m = bitcast<u32>(A.w); h.id = f32(m);
   if (m < rg.mesh.y) {
     let x = geo[rg.offs.x + 2u * m + 1u];
-    if (x.x >= 0.) {
+    if (x.x >= 0. && ru.tex != 0u) {
       let tx = textureSampleLevel(rf_tex, rf_samp, rf_uv(o, tri.u, tri.v), i32(x.x), rf_lod(o, tri.t, cone, rd));
       h.alb = vec4f(geo[rg.offs.x + 2u * m].rgb * tx.rgb, 1.);
     }
