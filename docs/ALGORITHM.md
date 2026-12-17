@@ -368,6 +368,14 @@ while the others in its SIMD group march their next lights' cones, instead of wa
 Inside solid the march steps at most 3 cm, half the thinnest wall scenes are built with (`scene_lib.min_thickness`,
 at least 6.25 cm), so a run through such a wall keeps a sample inside it; thinner geometry can read as no occluder in
 the inner half. A point deeper inside solid than the cone's radius blocks the whole disc.
+A light's unoccluded irradiance counts only its part above the receiver's horizon, so its shadow is the visible share
+of that part. A cone toward a light near the horizon reaches below the receiver's own plane, which the march reads as
+an occluder covering exactly the part below the horizon; the share that plane alone would leave (it lies the lift plus
+t (n · l) below the ray at t, least at the ray's end) is divided out. That quotient is right for an occluder on the
+plane's side (it covers the horizon's part and more) and for one elsewhere (it covers a part disjoint from it). Where
+the receiver is smaller than its plane (a box's face below its top edge) the march sees less of it, and the quotient
+is capped at 1. The proved cases keep their meaning: a march that returns 1 or 0 still does after the division. The
+shadow factors probes record for other points (`light_vis.wgsl`) keep the bare march, since those points' normals differ.
 A rectangle's unoccluded irradiance is Lambert's closed form for a polygon clipped to the receiver's hemisphere; its
 shadow is a cone toward its centre with the penumbra of a disc of the same solid angle: its area seen at the angle
 between the ray and its normal. Seen edge-on, from a wall just below a ceiling light, it is a thin sliver in the

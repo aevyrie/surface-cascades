@@ -434,6 +434,13 @@ fn direct_light(p: vec3f, n: vec3f, lift: f32) -> vec3f { return direct_light_m(
 // the main cone, then the sub-cones of a split), one cone march per pass, so all share one call site of the march
 // (GPU compilers inline every call) and a lane that splits marches its sub-cones while the others march their next
 // lights' cones. Each light adds K * (s * shadow).
+// K already holds only the part of the light above the receiver's horizon (sphere_illum, rect_illum clip it; the sun's
+// cosine), so the shadow is the visible share of that part. A cone toward a light near the horizon reaches below the
+// receiver's own plane, and the march reads that plane as an occluder covering the part below the horizon: the share
+// it leaves, hz (the plane lies lift + t (n . l) below the axis at t, least at the ray's end), is divided out. An
+// occluder on the plane's side covers the horizon's part and more (nested: shadow / hz); one on another side covers
+// a part disjoint from it (the march sees hz minus its share; the same quotient). Where the receiver is smaller than
+// its plane (a box's face below its top edge) the march sees less of it than hz and the quotient is capped at 1.
 fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   if (frame.direct == 0u || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * lift;
@@ -523,6 +530,9 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       if (j == 4) { sh = acc / 4.; }
     }
     if (sh >= 0.) {
+      // the share the receiver's plane leaves (hz above); g_vis_all records the bare march (light_vis.wgsl: its
+      // factors serve points with other normals)
+      if (!g_vis_all) { sh = min(sh / max(smoothstep(-1., 1., (lift / tmax + dot(n, l)) / max(tan_a, .004)), 1e-3), 1.); }
       E += K * (s * sh);
       if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; }
       j = -2;
