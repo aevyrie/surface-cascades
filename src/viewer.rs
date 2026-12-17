@@ -1276,8 +1276,8 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     c.last_time = time.elapsed_secs_f64() * 1000.0;
     let mut time_ms = c.time_frozen.unwrap_or(c.last_time);
     if let Some(b) = &bench {
-        // deterministic animation time and camera path
-        time_ms = b.run_ms.max(0.0);
+        // deterministic animation time (or the frozen time: a still scene) and camera path
+        time_ms = c.time_frozen.unwrap_or(b.run_ms.max(0.0));
     }
     // a glTF scene's animated camera, when it is the current preset, takes the camera node's pose instead (finish_frame)
     let (eye, rt, up, fw) = match &bench {
