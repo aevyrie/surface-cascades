@@ -9,7 +9,7 @@ struct SdfU {
                               // segments' largest offset from the skinned mesh (f32 bits)
   skin_o: vec4f,              // skin volume: world corner, voxel size (0: no skin)
   skin_n: vec4f,              // skin volume: voxels per axis, the skin's material
-  mv: array<vec4f, 160>,      // per mover: local-from-world rows (3), (world centre, bounding-sphere radius of the triangles; < 0 = off), (field, material, 1 if a direct light)
+  mv: array<vec4f, 160>,      // per mover: local-from-world rows (3), (world centre, bounding-sphere radius of the triangles; < 0 = off), (field, material, 1 if a direct light, how far any of its points moved since the last frame: 0 if it didn't)
 }
 @group(0) @binding(15) var<uniform> su: SdfU;
 @group(0) @binding(16) var f_pool: texture_3d<f32>;               // RG8: distance (unorm over ±ENC·h), local material

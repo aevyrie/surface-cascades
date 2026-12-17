@@ -163,6 +163,9 @@ pub struct FieldGpu {
     movers: Vec<MeshMover>,
     clip: Option<Clip>,
     pub last: String,
+    /// the movers that moved this frame (prepare): per mover a sphere holding it at this frame's pose and the last
+    /// frame's (its bounding sphere grown by how far it moved; where it turned on or off, the sphere at the pose it has)
+    pub moved: Vec<([f32; 3], f32)>,
 }
 
 fn rot_key(r: Mat3) -> [f32; 9] {
@@ -194,6 +197,7 @@ impl FieldGpu {
                 movers: vec![],
                 clip: None,
                 last: String::new(),
+                moved: vec![],
             };
         };
         let lib = init.lib;
@@ -228,6 +232,7 @@ impl FieldGpu {
             movers: init.movers,
             clip: None,
             last: String::new(),
+            moved: vec![],
         };
         if first_skin < s.movers.len() {
             // the volume's voxels per axis: the rest pose's segment spheres with slack, plus the margin
@@ -419,11 +424,35 @@ impl FieldGpu {
         // mesh movers -> instances (+ the direct-evaluation uniform block)
         let mut moved: Vec<(Option<(Vec3, Vec3)>, Option<(Vec3, Vec3)>)> = vec![];
         let mut moved_skin = false;
+        self.moved.clear();
+        // MOVED_NOW=0: report no motion (A/B): the probes, shadow factors and near field it updates at once then
+        // catch up through their change detection and history as they would for a still object
+        let track = std::env::var("MOVED_NOW").map_or(true, |v| v != "0");
         for (k, mv) in self.movers.iter_mut().enumerate() {
             let p = (mv.pose)(t);
             let key = (p.pos, rot_key(p.rot), p.on);
             let f = &lib.fields[mv.field];
+            let (c, r) = (f.ctr, f.rad);
+            // how far any point of the mover moved since the last frame (0: it didn't): its sphere centre's step plus
+            // the rotation's change at the sphere's radius (Frobenius norm of the difference, at least the spectral)
+            let mut disp = 0.0;
             if mv.key != Some(key) {
+                let wc = p.rot * c + p.pos;
+                match mv.key {
+                    _ if !track => {}
+                    Some((pos0, rot0, on0)) if on0 || p.on => {
+                        let rot0 = Mat3::from_cols_array(&rot0);
+                        let wc0 = rot0 * c + pos0;
+                        let dr = (p.rot - rot0).to_cols_array().iter().map(|x| x * x).sum::<f32>().sqrt();
+                        disp = if on0 && p.on { (wc - wc0).length() + r * dr } else { f32::MIN_POSITIVE };
+                        self.moved.push((if p.on { wc } else { wc0 }.to_array(), r + disp));
+                    }
+                    _ if p.on => {
+                        disp = f32::MIN_POSITIVE;
+                        self.moved.push((wc.to_array(), r));
+                    }
+                    _ => {}
+                }
                 let old = mv.on.then_some((mv.bmin, mv.bmax));
                 mv.inv = inv_rigid(p.rot, p.pos);
                 (mv.bmin, mv.bmax) = world_box(p.rot, p.pos, f.lo, f.hi);
@@ -434,13 +463,12 @@ impl FieldGpu {
                 let d = [mv.inv[0], mv.inv[1], mv.inv[2], [mv.field as f32, 0.0, 0.0, 0.0]];
                 self.inst_data[4 * mv.inst..4 * mv.inst + 4].copy_from_slice(&d);
             }
-            let (c, r) = (f.ctr, f.rad);
             let wc = p.rot * c + p.pos;
             self.uni.mv[5 * k] = mv.inv[0];
             self.uni.mv[5 * k + 1] = mv.inv[1];
             self.uni.mv[5 * k + 2] = mv.inv[2];
             self.uni.mv[5 * k + 3] = [wc.x, wc.y, wc.z, if mv.on { r } else { -1.0 }];
-            self.uni.mv[5 * k + 4] = [mv.field as f32, mv.mat, mv.light as u32 as f32, 0.0];
+            self.uni.mv[5 * k + 4] = [mv.field as f32, mv.mat, mv.light as u32 as f32, disp];
         }
         if moved_skin || force {
             self.place_skin(t);

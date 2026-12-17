@@ -177,6 +177,11 @@ fn prepare_gi(
         gi.view.prepare(&queue, &f, &perf.0);
     }
 
+    let st = f.scene_time();
+    {
+        // clipmap scroll to the camera, mesh-mover poses (before the solver: its schedule reads which movers moved)
+        gi.solver.fields.prepare(wdev, &queue, &st, f.eye, false);
+    }
     if !f.freeze {
         let lp = crate::solver::LodParams {
             view: Some(crate::rings::View { eye: f.eye, fw: f.fw, rt: f.rt, up: f.up, tan_h: f.tan_h, aspect: f.res.x as f32 / f.res.y.max(1) as f32 }),
@@ -194,15 +199,10 @@ fn prepare_gi(
     if f.probe_age && f.probes >= 0 {
         gi.solver.upload_age(&queue);
     }
-    let st = f.scene_time();
     if !f.freeze {
         gi.solver.movers.prepare(&queue, &st, f.movers, f.bounce, f.temporal, f.mover_contact);
     }
     gi.solver.movers.schedule(&queue, f.eye, f.rt, f.up, f.fw, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32);
-    {
-        // clipmap scroll to the camera, mesh-mover poses
-        gi.solver.fields.prepare(wdev, &queue, &st, f.eye, false);
-    }
     let (dims, gmin, s0) = gi.solver.grid;
     let l = &f.scene.lights;
     let mut u = FrameUniform {

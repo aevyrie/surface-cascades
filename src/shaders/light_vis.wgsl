@@ -129,7 +129,10 @@ fn vis_unreached(P: vec3f, rho: f32, i: u32) -> bool {
 // (1-Lipschitz); a march not through within VIS_CLEAR_STEPS such steps reads the moving objects too.
 const VIS_CONE: f32 = 1.2;
 const VIS_CLEAR_STEPS: i32 = 12;
-fn vis_clear(P: vec3f, nrm: vec3f, i: u32) -> bool {
+// the axis of light i's shadow march from probe P (normal nrm): start, direction, length, and the slope k of the
+// radius k t + .01 that holds the march's cones
+struct VisCone { ro: vec3f, l: vec3f, tmax: f32, k: f32 }
+fn vis_cone(P: vec3f, nrm: vec3f, i: u32) -> VisCone {
   let ro = P + nrm * SH_LIFT;
   var l: vec3f; var tmax: f32; var tan_a: f32;
   if (i == 8u) {
@@ -145,17 +148,41 @@ fn vis_clear(P: vec3f, nrm: vec3f, i: u32) -> bool {
     let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
     tmax = D - min(re / max(abs(dot(l, a)) / la, .1), .5 * D); tan_a = re / D;
   }
-  let k = VIS_CONE * tan_a + .004;
+  return VisCone(ro, l, tmax, VIS_CONE * tan_a + .004);
+}
+fn vis_clear(P: vec3f, nrm: vec3f, i: u32) -> bool {
+  let cn = vis_cone(P, nrm, i);
   var t = 0.; var clear = false;
   sdf_movers_solid = true;
   for (var s = 0; s < VIS_CLEAR_STEPS; s++) {
-    let D = shadow_dyn(ro + l * t).x - (k * t + .01);
+    let D = shadow_dyn(cn.ro + cn.l * t).x - (cn.k * t + .01);
     if (D <= 0.) { break; }
-    t += D / (1. + k);
-    if (t >= tmax) { clear = true; break; }
+    t += D / (1. + cn.k);
+    if (t >= cn.tmax) { clear = true; break; }
   }
   sdf_movers_solid = false;
   return clear;
+}
+// Whether a moving object that occludes moved within reach of light i's cones from P since the last frame: then the
+// factor changes now, whatever the last refresh found. Each mover that moved carries a bound on how far any of its
+// points moved (su.mv[5j + 4].w, clipmap.rs): its bounding sphere grown by it holds it at both poses, and the march's
+// cones lie within k tmax + .01 of the axis.
+fn vis_moved_reach(P: vec3f, nrm: vec3f, i: u32) -> bool {
+  let cn = vis_cone(P, nrm, i);
+  for (var j = 0u; j < su.mv_n.x; j++) {
+    let M = su.mv[5u * j + 4u];
+    if (M.w <= 0. || M.z != 0.) { continue; }
+    let S = su.mv[5u * j + 3u];
+    if (S.w < 0.) { return true; }   // turned off: where it was is not kept
+    let t = clamp(dot(S.xyz - cn.ro, cn.l), 0., cn.tmax);
+    if (length(cn.ro + cn.l * t - S.xyz) - S.w - M.w < cn.k * cn.tmax + .01) { return true; }
+  }
+  return false;
+}
+// any moving object that occludes moved since the last frame
+fn movers_moved() -> bool {
+  for (var j = 0u; j < su.mv_n.x; j++) { let M = su.mv[5u * j + 4u]; if (M.w > 0. && M.z == 0.) { return true; } }
+  return false;
 }
 // frame light i last moved
 fn vis_moved(i: u32) -> u32 {
@@ -225,6 +252,18 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     // every factor current and kept: nothing to write
     if (cur && m == dm && ex == E) { due = false; }
   }
+  var sw = 0u;
+  if (!due && cur && movers_moved()) {
+    // between refreshes: the static lights whose cones a moving object moved within reach of, at once
+    let n = min(frame.num_lights, MAX_LIGHTS); let nr = min(frame.num_rects.x, MAX_RECTS);
+    let sun = dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.;
+    for (var i = 0u; i < VIS_N_LIGHTS; i++) {
+      let b = 1u << i;
+      if ((dm & b) != 0u || (i >= n && i < 8u) || (i == 8u && !sun) || i >= 9u + nr) { continue; }
+      if (vis_moved_reach(P, nrm, i)) { sw |= b; }
+    }
+    m |= sw;
+  }
   if (m == 0u && !due) { return; }
   g_vis_rec = true; g_vis_all = true; g_vis_stat = ex;
   _ = direct_light_m(P, nrm, SH_LIFT, m);
@@ -235,5 +274,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     g_need[vis_at(k, 4 + i32(j))] = pack4x8unorm(v);
   }
   if (due) { g_need[vis_at(k, 1)] = F; g_need[vis_at(k, 8)] = ex; }
+  // a factor marched again with the moving objects is no longer a kept static-only one
+  if (sw != 0u) { g_need[vis_at(k, 8)] &= ~sw; }
   if (dm != 0u) { g_need[vis_at(k, 2)] = F; }
 }

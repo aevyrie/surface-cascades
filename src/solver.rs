@@ -724,6 +724,9 @@ impl Solver {
             for e in nls..nl {
                 lod.set_inner(e, Some(inner_box(&lx, e, nls)));
             }
+            for (e, c) in init.info.iter().enumerate() {
+                lod.set_shell(e, c.start, c.end, c.r);
+            }
             lod
         };
 
@@ -972,6 +975,8 @@ impl Solver {
             }
             self.lod.apply_marks(&st, &self.bases, self.n_total);
         }
+        // the probes a moving object came within reach of update now (the fields were posed for this frame first)
+        self.lod.mark_moved(&self.fields.moved);
         let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases);
         queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
         for (i, c) in self.cascades.iter_mut().enumerate() {

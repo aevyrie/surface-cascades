@@ -415,6 +415,26 @@ fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {
   for (var k = 1; k <= 5; k++) { let h = d0 * f32(k) / 5.; occ += clamp((h - map_d(pn + n * h)) / h, 0., 1.); }
   return 1. - .5 * occ / 5.;
 }
+// Rays of a pixel traced with a moving object in reach (near_moving): its estimate is this frame's alone.
+const NEAR_LIVE_RAYS: i32 = 16;
+// Whether a moving object lies within `reach` of p at this frame's pose or the last frame's: then the contact term
+// depends on the pose, so neither the reprojected history nor last frame's quad traces hold for it. (This frame's
+// estimate holds for the next frame if nothing moves within reach meanwhile, which that frame tests.) Each mover that
+// moved since the last frame carries a bound on how far any of its points moved (su.mv[5k + 4].w, clipmap.rs), so
+// its distance now less that bound is a lower bound on its distance at either pose: the bounding sphere's distance
+// for a rigid mover, the skin volume's (sdf_skin) less the segments' largest bound for a skinned mesh.
+fn near_moving(p: vec3f, reach: f32) -> bool {
+  var ds = 0.;
+  for (var i = 0u; i < su.mv_n.x; i++) {
+    let S = su.mv[5u * i + 3u]; let w = su.mv[5u * i + 4u].w;
+    if (w <= 0. || S.w < 0.) { continue; }
+    if (i >= su.mv_n.y) { ds = max(ds, w); continue; }
+    if (length(p - S.xyz) - S.w - w < reach) { return true; }
+  }
+  if (ds <= 0.) { return false; }
+  var r = vec2f(1e4, 0.); sdf_skin(p, &r);
+  return r.x - ds < reach;
+}
 fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   // pixels on moving objects use the probes (mover_at; the near trace's misses read level-1 probes, which
   // floating objects don't have), and so do dynamic objects without mover probes and skinned meshes (see README).
@@ -422,9 +442,11 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   if (vu.near.x == 2u) { return irr_at(pn, n, true) * sdf_ao(pn, n); }
   let fr = select(5.588238 * f32(vu.misc.x % 64u), 0., (VSKIP & 128u) != 0u); var occ: f32;
   var U = vec3f(0.); var cov = 1.;   // open merged irradiance, and its probes' coverage (near_open)
+  // across a ring band both stacks' near levels, crossfaded; the trace reaches the farther one's start
+  let nl = near_levels(pn, i32(vu.near.z));
+  let d0 = vu.near_dist.x * select(near_level_start(nl.a), max(near_level_start(nl.a), near_level_start(nl.b)), nl.w > 0.);
+  let live = near_moving(pn, d0 + NEAR_CLEAR);
   if ((VSKIP & 2048u) == 0u) {
-    // across a ring band both stacks' near levels, crossfaded (one near_open call site)
-    let nl = near_levels(pn, i32(vu.near.z));
     var u = vec4f(0.);
     for (var s = 0; s < 2; s++) {
       if (s == 1 && nl.w <= 0.) { continue; }
@@ -433,8 +455,12 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
     U = u.rgb; cov = u.w;
   }
   var E: vec3f;   // contact term
-  if (vu.near_dist.y > .5) {
-    hist[2u * npx() + g_di] = vec4f(pn, pack_n(n));          // traced by near_main after this pass (read next frame)
+  // traced by near_main after this pass at this frame's pose, read next frame
+  if (vu.near_dist.y > .5) { hist[2u * npx() + g_di] = vec4f(pn, pack_n(n)); }
+  if (live) {
+    // a moving object within reach: this frame's pose, every ray (fixed per pixel), no history (near_moving)
+    E = near_trace(pn, n, NEAR_LIVE_RAYS, ign(g_px), ign(g_px.yx + vec2f(17., 59.)), &occ);
+  } else if (vu.near_dist.y > .5) {
     let e = near_from_quads(p, pn, n);
     // no matching quad (disocclusion, first frame): no contact term until the pixel is traced
     if (e.w > 0.) { E = e.rgb; } else { E = vec3f(0.); }
@@ -442,7 +468,7 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
     E = near_trace(pn, n, clamp(i32(vu.near.y), 1, 16), ign(g_px + fr), ign(g_px.yx + vec2f(17., 59.) + fr), &occ);
   }
   var cnt = 0.; var H = vec3f(0.);
-  if (vu.misc.y != 0u) {                                   // reproject: same surface point seen last frame?
+  if (vu.misc.y != 0u && !live) {                          // reproject: same surface point seen last frame?
     let pp = prev_px(p);
     if (pp.z > 0.) {
       let res = frame.res;
@@ -464,6 +490,7 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   }
   cnt = min(cnt + 1., f32(vu.near.w));
   E = mix(H, E, 1. / cnt);
+  // a live pixel's estimate is this frame's: the next frame takes it as history only if nothing moved in reach since
   g_hist = vec4f(E, floor(length(p - frame.eye.xyz) * 1024. + .5) * 32. + cnt);
   // where few probes face the surface the near estimate's merged terms are partly missing: blend toward irr_at
   var R = U + E;

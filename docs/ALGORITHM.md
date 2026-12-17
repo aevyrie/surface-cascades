@@ -218,8 +218,17 @@ carry into the contact shadow as tinted patches. Rays start where the distance f
 the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. The same trace runs on the solver side for coarse probes (`near_field.wgsl`). By default the rays run
 at quarter rate.
 
+A pixel with a moving object within its trace's reach, at this frame's pose or the last frame's, is traced in the
+frame with 16 rays in a fixed per-pixel pattern and keeps no history: its contact term is that frame's alone. The
+test is a lower bound on the object's distance at either pose: each mover that moved carries a bound on how far any
+of its points moved since the last frame (its sphere centre's step plus the rotation's change at its bounding
+radius), subtracted from its bounding sphere's distance (a rigid mover) or from the skin volume's (a skinned mesh).
+Quad traces from the last frame and reprojected history describe the pose they were traced at, and next to a moving
+object they would trail it (a contact shadow left where a foot was, a lit patch where it now is).
+
 - **E6, estimator noise.** A few stochastic rays per pixel where geometry lies within t_k; history trades their
-  noise for lag (E7). Open surfaces carry none.
+  noise for lag (E7). Open surfaces carry none. Next to a moving object, 16 rays per pixel without history: a fixed
+  per-pixel noise there.
 
 ## Moving objects
 
@@ -267,7 +276,12 @@ reads update less often. Each probe is scheduled in slices of its directions: at
 The round-robin slot puts the same slice of every probe of a level on the same frame, so each frame refreshes an
 even share of every probe: neighbouring probes never differ in age, which under changing light would show as a
 probe-scale pattern moving from frame to frame. A slice whose luminance changed, or whose inputs changed, is
-refreshed within a 4-frame deadline, the rest at their level's rate. A slice updates at its deadline only: its
+refreshed within a 4-frame deadline, the rest at their level's rate. A moving object updates what it reaches in
+the frame it moves: per mover that moved, a sphere holding it at both poses (its bounding sphere grown by how far
+any of its points moved) marks every slice of every probe with a texel direction within the sphere's angular radius
+(plus a texel's) whose own interval crosses it, and the first slice (with its near field) of a probe whose interval
+start encloses part of it; the probes that merge those, and read them at their hits, follow by the change rule. A
+slice updates at its deadline only: its
 trace is deterministic, so refreshing unchanged inputs would repeat its last result, and the GPU time is what the
 schedule requires. Level entries update top-down in dependency waves: an entry runs after the entry it merges
 into, and the entries of a wave (one per ring stack at most) share one dispatch. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
@@ -415,7 +429,9 @@ would give; the shadow marches run in a kernel with a fraction of the view shade
 
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
 quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every
-light, below its surface's horizon too; movers included), refreshed every 4 frames while hits read it and at once when a light moves.
+light, below its surface's horizon too; movers included), refreshed every 4 frames while hits read it, at once when a
+light moves, and at once for a light whose cones a moving object that occludes moved within reach of (its bounding
+sphere grown by how far it moved, against the cones' widest radius about the axis).
 At a refresh, the distance field of the moving objects that occlude (moving direct lights don't: the march steps
 through them) is first cone-marched alone along each static light's shadow ray with its Lipschitz bound (as for the
 specular lobe), over a cone wide enough for the march's sub-cones. Where it clears them, the march reads the static field only, so the factor depends only on the probe's slot, the light and the

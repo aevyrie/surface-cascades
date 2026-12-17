@@ -16,6 +16,9 @@
 //! feedback: each shows up as a change in the probes it reaches, and wakes their readers.
 //! A slice updates at its deadline only: its trace is deterministic (no rotating samples), so refreshing a slice
 //! whose inputs did not change repeats its last result, and the GPU time is what the schedule requires.
+//! Moving objects (`mark_moved`): a slice with a direction whose own interval can meet an object that moved since the
+//! last frame updates in the frame it moved, whatever its deadline; the change then reaches the probes that merge it
+//! through the rule above.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -65,6 +68,12 @@ pub struct LodGrid {
     upl: u32,
     useen: Vec<[u32; 2]>,
     upd: Vec<u32>,
+    /// per slice: the LOD frame + 1 a moving object last came within its reach (mark_moved)
+    forced: Vec<u32>,
+    /// the level's interval [start, end) (set_shell), and per direction cell (DIR_CELLS² octahedral cells) and slice
+    /// the angle from the cell's centre to the slice's nearest texel centre, less the cell's and the texels' angular radii
+    shell: (f32, f32),
+    ang: Vec<f32>,
     /// probes scheduled as needed / not needed on the last frame (stats)
     pub n_need: usize,
     pub n_direct: usize,
@@ -75,6 +84,31 @@ pub struct LodGrid {
 
 /// chunk edge in cells
 const CHUNK: usize = 8;
+
+/// Direction cells per side of mark_moved's angle tables (at most twice the level's octahedral resolution).
+const DIR_CELLS: u32 = 64;
+
+/// Octahedral map (lookup.wgsl oct_enc): unit direction -> e in [-1, 1]².
+fn oct_enc(v: [f32; 3]) -> [f32; 2] {
+    let l = v[0].abs() + v[1].abs() + v[2].abs();
+    let (x, y, z) = (v[0] / l, v[1] / l, v[2] / l);
+    if z >= 0.0 {
+        return [x, y];
+    }
+    let s = |a: f32| if a >= 0.0 { 1.0 } else { -1.0 };
+    [(1.0 - y.abs()) * s(x), (1.0 - x.abs()) * s(y)]
+}
+
+/// Octahedral map (common.wgsl oct_dec): e in [-1, 1]² -> unit direction.
+fn oct_dec(e: [f32; 2]) -> [f32; 3] {
+    let mut v = [e[0], e[1], 1.0 - e[0].abs() - e[1].abs()];
+    if v[2] < 0.0 {
+        let s = |x: f32| if x >= 0.0 { 1.0 } else { -1.0 };
+        v = [(1.0 - v[1].abs()) * s(v[0]), (1.0 - v[0].abs()) * s(v[1]), v[2]];
+    }
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    [v[0] / l, v[1] / l, v[2] / l]
+}
 
 /// Probes bucketed by chunk (counting sort): (probe order, per chunk its start in the order).
 fn chunk_order(pos: impl Iterator<Item = [f32; 3]>, n: usize, bmin: [f32; 3], cs: f32, cd: [usize; 3]) -> (Vec<u32>, Vec<u32>) {
@@ -159,6 +193,9 @@ impl Lod {
                     upl,
                     useen: vec![[0; 2]; n * upl as usize],
                     upd: vec![0; n * upl as usize],
+                    forced: vec![0; n * upl as usize],
+                    shell: (0.0, 0.0),
+                    ang: vec![],
                     n_need: 0,
                     n_direct: 0,
                     n_changed: 0,
@@ -211,8 +248,106 @@ impl Lod {
             g.was_need[k] = true;
             g.useen[k * upl..(k + 1) * upl].fill([0; 2]);
             g.upd[k * upl..(k + 1) * upl].fill(0);
+            g.forced[k * upl..(k + 1) * upl].fill(0);
         }
         self.last_cam = None;
+    }
+
+    /// Entry e's interval [start, end) and octahedral resolution r (solver.rs CascadeInfo), for `mark_moved`.
+    pub fn set_shell(&mut self, e: usize, start: f32, end: f32, r: u32) {
+        let g = &mut self.grids[e];
+        g.shell = (start, end);
+        // texel directions, row-major as cascade.wgsl numbers them (slice u: texels [u span, (u + 1) span))
+        let centre = |i: f32, n: u32| i / n as f32 * 2.0 - 1.0;
+        let dot = |a: [f32; 3], b: [f32; 3]| (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).clamp(-1.0, 1.0);
+        // a cell's direction and angular radius: the largest angle to its corners and edge midpoints
+        let cell = |c: u32, n: u32| {
+            let (x, y) = ((c % n) as f32, (c / n) as f32);
+            let a = oct_dec([centre(x + 0.5, n), centre(y + 0.5, n)]);
+            let mut rad = 0.0f32;
+            for (dx, dy) in [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (0.0, 0.5), (1.0, 0.5), (0.0, 1.0), (0.5, 1.0), (1.0, 1.0)] {
+                rad = rad.max(dot(a, oct_dec([centre(x + dx, n), centre(y + dy, n)])).acos());
+            }
+            (a, rad)
+        };
+        let texels: Vec<([f32; 3], f32)> = (0..r * r).map(|j| cell(j, r)).collect();
+        let span = (r * r / g.upl) as usize;
+        let q = (2 * r).min(DIR_CELLS);
+        g.ang = (0..q * q)
+            .flat_map(|c| {
+                let (a, ra) = cell(c, q);
+                texels
+                    .chunks(span)
+                    .map(|sl| {
+                        let cmax = sl.iter().map(|t| dot(t.0, a)).fold(-1.0f32, f32::max);
+                        let rt = sl.iter().map(|t| t.1).fold(0.0f32, f32::max);
+                        // less a small slack: the edge samples bound the cells' radii only approximately
+                        cmax.acos() - rt - ra - 0.01
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+    }
+
+    /// Moving objects this frame: per object a sphere holding it at this frame's pose and the last frame's (its bounding
+    /// sphere grown by how far any of its points moved). Every slice of every probe with a texel whose own interval
+    /// can meet one (the sphere crosses the interval's shell around the probe, and the texel's direction lies within
+    /// the sphere's angular radius of its centre) updates this frame (`schedule`), and so does the first slice of a
+    /// probe whose near field (inside its interval's start) it reaches. Call before `schedule`.
+    pub fn mark_moved(&mut self, spheres: &[([f32; 3], f32)]) {
+        let stamp = self.frame + 1;
+        for g in &mut self.grids {
+            let (start, end) = g.shell;
+            if g.ang.is_empty() {
+                continue;
+            }
+            let upl = g.upl as usize;
+            let q = ((g.ang.len() / upl) as f32).sqrt().round() as usize;
+            for &(c, rad) in spheres {
+                // chunks within reach of the shell's outside
+                let reach = end + rad + g.s;
+                let lo: Vec<i64> = (0..3).map(|a| ((c[a] - reach - g.min[a]) / g.cs).floor().max(0.0) as i64).collect();
+                let hi: Vec<i64> = (0..3).map(|a| (((c[a] + reach - g.min[a]) / g.cs).floor() as i64).min(g.cd[a] as i64 - 1)).collect();
+                for cz in lo[2]..=hi[2] {
+                    for cy in lo[1]..=hi[1] {
+                        for cx in lo[0]..=hi[0] {
+                            let ch = cx as usize + g.cd[0] * (cy as usize + g.cd[1] * cz as usize);
+                            for t in g.cstart[ch]..g.cstart[ch + 1] {
+                                let k = g.order[t as usize] as usize;
+                                let p = g.pos[k];
+                                let v = [c[0] - p[0], c[1] - p[1], c[2] - p[2]];
+                                let d = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                                if d - rad >= end {
+                                    continue;
+                                }
+                                let u0 = k * upl;
+                                if d - rad < start {
+                                    // within the probe's near field (cascade -1 of a coarse probe, near_field.wgsl),
+                                    // which updates with the first slice
+                                    g.forced[u0] = stamp;
+                                    if d + rad < start {
+                                        continue;
+                                    }
+                                }
+                                if d <= rad {
+                                    g.forced[u0..u0 + upl].fill(stamp);
+                                    continue;
+                                }
+                                let th = (rad / d).asin();
+                                let e = oct_enc([v[0] / d, v[1] / d, v[2] / d]);
+                                let cell = |x: f32| ((x * 0.5 + 0.5) * q as f32).floor().clamp(0.0, q as f32 - 1.0) as usize;
+                                let row = &g.ang[(cell(e[1]) * q + cell(e[0])) * upl..][..upl];
+                                for (su, &a) in row.iter().enumerate() {
+                                    if a <= th {
+                                        g.forced[u0 + su] = stamp;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Probe rings: the box of entry e whose probes serve only as linker parents.
@@ -378,6 +513,11 @@ impl Lod {
                 }
                 let base = if f == 2 { pf } else { p };
                 for u in k * g.upl..(k + 1) * g.upl {
+                    if g.forced[u as usize] == stamp {
+                        // a moving object within its reach (mark_moved)
+                        per_level[i].push(u << 2 | flags);
+                        continue;
+                    }
                     let us = g.useen[u as usize];
                     let changed = tracked && us[0] > horizon;
                     // woken: the fraction of its reads that saw a change
