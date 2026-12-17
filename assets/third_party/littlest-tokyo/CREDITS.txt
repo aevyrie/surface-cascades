@@ -1,0 +1,12 @@
+Littlest Tokyo
+by Glen Fox (glenatron, https://sketchfab.com/glenatron)
+source: https://sketchfab.com/models/94b24a60dc1b48248de50bf087c0f042
+licence: Creative Commons Attribution 4.0 International (CC BY 4.0), https://creativecommons.org/licenses/by/4.0/
+
+This work is based on "Littlest Tokyo" (https://sketchfab.com/models/94b24a60dc1b48248de50bf087c0f042) by Glen Fox
+(https://sketchfab.com/glenatron) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
+
+LittlestTokyo.glb is the copy distributed with the three.js examples (examples/models/gltf/LittlestTokyo.glb,
+Draco-compressed). tools/scenes/tokyo.py adapts it into assets/scenes/tokyo.glb, whose glTF scenes "day" and "night"
+share the meshes and textures: rescaled to metres, the outline meshes and glow cards removed, animated parts
+regrouped into movers, lights and cameras added, and at night the lamps, shop interiors and lanterns made brighter.

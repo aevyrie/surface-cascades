@@ -72,10 +72,11 @@ ZOO = ["1.1-corners", "1.2-contact", "1.3-convex", "1.4-leaks", "1.5-detail", "2
 GLB.update({f"zoo-{c.split('-', 1)[1]}": ("zoo", c) for c in ZOO})
 # 3.1 with the door closed: its back room lit only through the slit and the walls' leaks
 GLB["zoo-movers-closed"] = ("zoo", "3.1-movers", 6500)
-# the Sketchfab dioramas (tools/scenes/street.py, inn.py), by day and by their own lights at night (the glb's "night"
+# the Sketchfab dioramas (tools/scenes/street.py, inn.py, tokyo.py), by day and by their own lights at night (the glb's "night"
 # scene): <scene>[-night]-<camera>, outside the default gate
 DIORAMAS = {f"{s}{n}-{c}": (s + ("#night" if n else ""), c) for s, cams in (("street", ("lane", "bridge", "overview")),
-            ("inn", ("hall", "stove", "overview"))) for n in ("", "-night") for c in cams}
+            ("inn", ("hall", "stove", "overview")), ("tokyo", ("street", "corner", "overview")))
+            for n in ("", "-night") for c in cams}
 GLB.update(DIORAMAS)
 # animation time of a glb view: its third entry, else the gate's frozen time
 GLB_TIME_MS = 1000

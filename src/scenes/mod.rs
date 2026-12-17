@@ -211,6 +211,8 @@ pub const SCENES: &[(&str, &str, &str)] = &[
     ("street-night", "Japanese street at night (lanterns, windows)", "assets/scenes/street.glb#night"),
     ("inn", "Fantasy inn (diorama by sirsaugsage)", "assets/scenes/inn.glb"),
     ("inn-night", "Fantasy inn at night (candles, lantern, stove)", "assets/scenes/inn.glb#night"),
+    ("tokyo", "Littlest Tokyo (diorama by Glen Fox)", "assets/scenes/tokyo.glb"),
+    ("tokyo-night", "Littlest Tokyo at night (lamps, shop lights, lanterns)", "assets/scenes/tokyo.glb#night"),
 ];
 
 /// A glTF scene spec, `<file>.glb` or `<file>.glb#<name>`: the file, and the name of the glTF scene in it (None: the

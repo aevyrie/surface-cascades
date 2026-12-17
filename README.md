@@ -303,6 +303,14 @@ the glTF scene `<name>` (the dioramas' `night`), and the plain path its default 
   the open room; at night (`inn.glb#night`) five candles and a lantern (sphere lights) and the stove's grate light
   it. Camera presets `hall`, `stove`, `overview` and `fly`; qgate views `inn-<camera>` and `inn-night-<camera>`
   (named only, like the street's).
+- **tokyo**, **tokyo-night**: "Littlest Tokyo" by Glen Fox (glenatron)
+  (<https://sketchfab.com/models/94b24a60dc1b48248de50bf087c0f042>, CC BY 4.0; the three.js examples' copy in
+  `assets/third_party/littlest-tokyo/`), a textured street corner with a tram and a lucky cat, about 16 × 13 × 16.5 m.
+  By day a low warm sun and a dusk sky; at night (`tokyo.glb#night`) a dim moon, the street lamps (sphere lights), a
+  rect light over each lit shop window, and the glowing interiors and paper lanterns. The tram, the cat's paw, a
+  hopping sprite, a fan, a sign and two cables are movers; the cat and birds are skinned. Camera presets `street`,
+  `corner`, `overview` and `fly`; qgate views `tokyo-<camera>` and `tokyo-night-<camera>` (named only, like the
+  street's).
 - **zoo**: a hall of numbered test stations, one lighting case each, after Unreal's Content Examples maps. Thirteen
   4 × 4 × 3.5 m bays open onto a 30 m hall through door-sized portals, alternating sides and staggered, so their
   lights stay apart; each has a placard and a floor number. Camera presets: `0-hall`, one per station named by its
