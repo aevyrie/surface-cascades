@@ -13,9 +13,9 @@ only the bricks of 8³ cells within a narrow band (four voxels) of the surface a
 into the field's palette); a brick table per field names each brick's slot or that it is empty outside or inside. A
 read is one table lookup and one filtered sample. Coarser levels (voxel 2h, 4h, …, the same band in their own
 voxels) store the magnitude, and the coarsest (at most two bricks per axis) every brick: an empty brick reads the
-first coarser level that stores the point, less that level's error (about one of its voxels), at least the band of
-each level passed, with the brick's sign. The bound is within about a voxel of the level whose band reaches the
-distance, at every distance. Outside its box a field reads max(o, |d(l)| − o) at the nearest box
+first coarser level that stores the point (and reads below its band's edge), at least the band of each level passed,
+with the brick's sign. Reads are trilinear between exact samples at every level, so within about a voxel of the
+level whose band reaches the distance, at every distance. Outside its box a field reads max(o, |d(l)| − o) at the nearest box
 point l (o = |q − l|), a lower bound continuous with the inside. Memory follows the surface area. Voxel: the probes'
 (VOXELS_PER_PROBE per level-0 spacing), finer for small meshes, whatever the mesh's size. Scale is baked into the field. Each glTF part
 is sealed in its own placement (space that reaches no probe volume is solid); parts lying wholly inside one probe

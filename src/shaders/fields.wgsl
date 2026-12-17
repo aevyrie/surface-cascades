@@ -21,9 +21,9 @@ struct SdfU {
 // Per-mesh fields (fields.rs): levels of sparse bricks of 8³ cells (voxel h·2^k), each brick in a narrow band of the
 // surface a slot of 9³ texels in the brick pool, found through the level's brick table. Level 0 stores the signed
 // distance; an empty level-0 brick, or a read at its band's edge, takes the first coarser level that stores the point
-// and reads below its band's edge (the magnitude, less its error), and the coarsest stores every brick. Per field FH vec4s of f_data (fields.rs gpu_data): a = (box corner, voxel h),
-// b = (first level record, levels, palette element, -), c = (level-0 samples per axis); a level record = (brick table
-// element, range, empty-brick floor, read error).
+// and reads below its band's edge (the magnitude), and the coarsest stores every brick. Per field FH vec4s of f_data
+// (fields.rs gpu_data): a = (box corner, voxel h), b = (first level record, levels, palette element, -), c = (level-0
+// samples per axis); a level record = (brick table element, range, empty-brick floor, -).
 const FH: i32 = 3;
 fn f_elem(i: i32) -> f32 { return f_data[i >> 2u][i & 3]; }
 // slot s's corner texel in the pool
@@ -62,8 +62,8 @@ fn field_d(f: i32, q: vec3f, mc: ptr<function, vec4i>) -> f32 {
     s = sign(v); lo = abs(v);
   }
   {
-    // the first coarser level that stores the point and reads below its band's edge bounds the magnitude, less its
-    // error; each level passed raises the floor. The coarsest stores every brick. The sign is level 0's.
+    // the first coarser level that stores the point and reads below its band's edge gives the magnitude; each level
+    // passed raises the floor. The coarsest stores every brick. The sign is level 0's.
     let p = (l + .5) * a.w;
     for (var k = 1; k < i32(b.y); k++) {
       let L = f_data[lv + k];
@@ -75,7 +75,7 @@ fn field_d(f: i32, q: vec3f, mc: ptr<function, vec4i>) -> f32 {
       if (ek >= 0.) {
         var mk: vec4i;
         let m = f_read(i32(ek), lk - vec3f(bi * 8), b.z, &mk) * L.y;
-        lo = max(lo, m - L.w - length(gk - lk) * hk);
+        lo = max(lo, m - length(gk - lk) * hk);
         if (e < 0.) { *mc = mk; }
         if (m < L.y - 1.7320508 * hk) { break; }
       } else {

@@ -14,10 +14,10 @@
 //! marks its empty bricks outside or inside; the coarser levels store the magnitude over 0 .. band. The coarsest
 //! level, the first whose bricks number at most TOP per axis, stores every brick, over 0 .. the largest distance.
 //! A read in an empty level-0 brick, or one at the band's edge (where a sample may be clamped to the band), takes the
-//! first coarser level that stores the point and reads below its own band's edge: its magnitude less its read error
-//! (about a voxel of that level), at least the band of every level passed, with the brick's sign. So the bound is
-//! within about one voxel of the level whose band reaches the distance, at every distance, and memory follows the
-//! surface at every level. Outside its box a field reads max(o, |d(l)| − o) at the box point l nearest the query
+//! first coarser level that stores the point and reads below its own band's edge: its magnitude, at least the band
+//! of every level passed, with the brick's sign. Every level's read is trilinear between exact samples (within half a
+//! voxel diagonal of the distance, as level 0's), so a read is within about one voxel of the level whose band reaches
+//! the distance, at every distance, and memory follows the surface at every level. Outside its box a field reads max(o, |d(l)| − o) at the box point l nearest the query
 //! (o = |q − l|), a lower bound continuous with the inside.
 //!
 //! An instance is a field placed by a rigid transform (its scale is baked into the field); its world box bounds
@@ -96,8 +96,6 @@ pub struct Level {
     pub range: f32,
     /// every point of an empty brick is at least this far from a surface
     pub floor: f32,
-    /// a stored read exceeds the distance's magnitude by at most this (the coarser levels')
-    pub err: f32,
 }
 
 impl Field {
@@ -277,7 +275,7 @@ impl FieldLib {
             let (e, t) = entry(lv, nbk, gl);
             if e < EMPTY_OUT {
                 let m = self.slot_read(e as usize, t) * lv.range;
-                lo = lo.max(m - lv.err - (g - gl).length() * hk);
+                lo = lo.max(m - (g - gl).length() * hk);
                 if m < lv.range - DIAG * hk {
                     break;
                 }
@@ -317,7 +315,7 @@ impl FieldLib {
 
     /// GPU data: the brick pool (RG8Unorm texels; slot s at (s mod PX, s / PX mod PY, s / (PX·PY))·9) and the data
     /// buffer. Per field FH vec4s: (min, h), (first level record, levels, palette element, -), (level-0 samples per
-    /// axis, -); per level one record: (brick table element, range, floor, error). Indices are exact in f32 (below
+    /// axis, -); per level one record: (brick table element, range, floor, -). Indices are exact in f32 (below
     /// 2^24); a table entry is a slot, or -1 (EMPTY_OUT), -2 (EMPTY_IN).
     pub fn gpu_data(&self) -> FieldGpuData {
         let n = (self.slots.len() / S3).max(1);
@@ -354,7 +352,7 @@ impl FieldLib {
             data[o + 1] = [lo as f32, f.levels.len() as f32, (4 * pal_off + f.pal) as f32, 0.0];
             data[o + 2] = [f.dims[0] as f32, f.dims[1] as f32, f.dims[2] as f32, 0.0];
             for l in &f.levels {
-                data[lo] = [(4 * table_off + l.table) as f32, l.range, l.floor, l.err];
+                data[lo] = [(4 * table_off + l.table) as f32, l.range, l.floor, 0.0];
                 lo += 1;
             }
         }
@@ -441,7 +439,7 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
     let fine = bake_sparse(&src.positions, &src.indices, &src.tri_mat, min, h, nb, BAND, &opts, true);
     let mut slots: Vec<[u8; 2]> = fine.dist.iter().zip(&fine.mat).map(|(&d, &m)| [q8(d / band * 0.5 + 0.5), pal(m)]).collect();
     let mut table = fine.table;
-    let mut levels = vec![Level { table: 0, range: band, floor: band - HALF_DIAG * h, err: 0.0 }];
+    let mut levels = vec![Level { table: 0, range: band, floor: band - HALF_DIAG * h }];
     // the coarser levels: magnitudes (an empty brick's sign is level 0's)
     let copts = BakeOpts { quiet: true, ..Default::default() };
     for k in 1.. {
@@ -456,8 +454,7 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
         let range = if top { v.dist.iter().fold(hk, |a, &d| a.max(d)) } else { BAND * hk };
         table.extend(v.table.iter().map(|&e| if e < EMPTY_OUT { e + s0 } else { e }));
         slots.extend(v.dist.iter().zip(&v.mat).map(|(&d, &m)| [q8(d / range), pal(m)]));
-        // a read's error: trilinear (half a voxel diagonal) and half the 8-bit step
-        levels.push(Level { table: t, range, floor: range - HALF_DIAG * hk, err: HALF_DIAG * hk + range / 510.0 });
+        levels.push(Level { table: t, range, floor: range - HALF_DIAG * hk });
         if top {
             assert!(table[t..].iter().all(|&e| e < EMPTY_OUT), "field {}: the coarsest level stores every brick", src.name);
             break;

@@ -115,7 +115,7 @@ pub fn encode(b: &FieldBuild) -> Vec<u8> {
     let meta = serde_json::json!({
         "name": f.name, "min": f.min.to_array(), "h": f.h, "dims": f.dims, "lo": f.lo.to_array(), "hi": f.hi.to_array(),
         "ctr": f.ctr.to_array(), "rad": f.rad, "palette": b.palette,
-        "levels": f.levels.iter().map(|l| [l.range, l.floor, l.err]).collect::<Vec<_>>(),
+        "levels": f.levels.iter().map(|l| [l.range, l.floor]).collect::<Vec<_>>(),
     });
     let mut table = vec![0u8; b.table.len().div_ceil(4)];
     for (k, &e) in b.table.iter().enumerate() {
@@ -186,7 +186,7 @@ pub fn decode(bytes: &[u8]) -> Result<FieldBuild, String> {
         d.iter().all(|&v| v >= 9 && (v - 1) % 8 == 0).then_some(d).ok_or(format!("{k} {d:?}: not 8·n + 1"))
     };
     let dims = u3("dims")?;
-    let lv: Vec<[f32; 3]> = serde_json::from_value(get("levels")?).map_err(|e| format!("levels: {e}"))?;
+    let lv: Vec<[f32; 2]> = serde_json::from_value(get("levels")?).map_err(|e| format!("levels: {e}"))?;
     if lv.len() < 2 {
         return Err(format!("{} levels", lv.len()));
     }
@@ -195,7 +195,7 @@ pub fn decode(bytes: &[u8]) -> Result<FieldBuild, String> {
     let mut levels = vec![];
     let mut nbt = 0;
     for (k, l) in lv.iter().enumerate() {
-        levels.push(Level { table: nbt, range: l[0], floor: l[1], err: l[2] });
+        levels.push(Level { table: nbt, range: l[0], floor: l[1] });
         nbt += level_nb(nb, k).iter().product::<usize>();
     }
     let top = levels.last().unwrap().table;
@@ -312,7 +312,7 @@ mod tests {
         assert_eq!(a.levels, b.levels);
         assert_eq!((&d.table, &d.slots, &d.palette), (&s.table, &s.slots, &s.palette));
         // the sparse field reads the shapes' distance: inside the cube, on its face, outside near and far; beyond the
-        // band a lower bound within about a voxel of the level whose band reaches the distance
+        // band within about a voxel of the level whose band reaches the distance
         let mut lib = FieldLib::default();
         lib.add_built(vec![Some(d)]);
         let h = src.h;
@@ -323,14 +323,13 @@ mod tests {
             if want.abs() < 3.0 * h {
                 assert!((got - want).abs() < 0.2 * h, "{p:?}: {got} vs {want}");
             } else {
-                // the level whose band (4 voxels) reaches the distance has a voxel of about a quarter of it
+                // the level whose band (4 voxels) reaches the distance has a voxel of a quarter to a half of it
                 let voxel = want.abs() / 2.0;
-                // (the sphere's triangles lie inside it: their distance a little more)
-                assert!(got.abs() <= want.abs() + 0.5 * h && (got > 0.0) == (want > 0.0), "{p:?}: {got} is no lower bound of {want}");
-                assert!(got.abs() >= want.abs() - voxel, "{p:?}: {got} is more than a voxel ({voxel}) under {want}");
+                assert!((got.abs() - want.abs()).abs() <= voxel && (got > 0.0) == (want > 0.0), "{p:?}: {got} is more than a voxel ({voxel}) off {want}");
             }
         }
         println!("{} levels, {} slots for {} level-0 bricks", s.f.levels.len(), s.slots.len() / S3, s.f.dims.map(|d| (d - 1) / 8).iter().product::<usize>());
     }
 }
+
 
