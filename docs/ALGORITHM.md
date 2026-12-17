@@ -288,7 +288,8 @@ reads update less often. Each probe is scheduled in slices of its directions: at
 The round-robin slot puts the same slice of every probe of a level on the same frame, so each frame refreshes an
 even share of every probe: neighbouring probes never differ in age, which under changing light would show as a
 probe-scale pattern moving from frame to frame. A slice whose luminance changed, or whose inputs changed, is
-refreshed within a 4-frame deadline, the rest at their level's rate. A moving object updates what it reaches in
+refreshed within a 4-frame deadline, whether or not a visible pixel reads it (bounce light building through
+probes no pixel reads reaches the ones that are read), the rest at their level's rate. A moving object updates what it reaches in
 the frame it moves: per mover that moved, a sphere holding it at both poses (its bounding sphere grown by how far
 any of its points moved) marks the texels of every active probe whose thin ray passes through it within the ray's
 interval (tested exactly, after cone tests per slice and per run of 8 texels), and the near field of a probe whose

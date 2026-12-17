@@ -12,8 +12,10 @@
 //! Change: probes are scheduled in slices (units_per_probe). A slice whose merged luminance moved by > 2% of its
 //! whole probe's (cascade.wgsl), in one update or since it was last marked, in the last HOLD frames gets period
 //! min(P, LATENCY) (LATENCY if no pixel reads it); other slices keep P. A slice that read changed probes (merge
-//! parents, or at its hits) blends its rate toward 1/LATENCY by the fraction of its reads that changed. One rule covers lights, movers, time and bounce
-//! feedback: each shows up as a change in the probes it reaches, and wakes their readers.
+//! parents, or at its hits) is woken and gets the same period. Neither is slowed for visibility: light still building
+//! through a bounce chain reaches what is visible through probes no pixel reads. One rule covers lights, movers, time
+//! and bounce feedback: each shows up as a change in the probes it reaches, and wakes their readers, until a refresh
+//! moves a slice by less than the threshold and the chain stops.
 //! A slice updates at its deadline only: its trace is deterministic (no rotating samples), so refreshing a slice
 //! whose inputs did not change repeats its last result.
 //! Moving objects (`mark_moved`): the texels whose ray over its interval can meet an object that moved since the last
@@ -595,24 +597,19 @@ impl Lod {
                 for u in k * g.upl..(k + 1) * g.upl {
                     let us = g.useen[u as usize];
                     let changed = tracked && us[0] > horizon;
-                    // woken: the fraction of its reads that saw a change
-                    let wf = if tracked && us[1] >> 8 > horizon { (us[1] & 255) as f32 / 255.0 } else { 0.0 };
+                    // woken: some of its reads (merge parents, hits) saw a change
+                    let woken = tracked && us[1] >> 8 > horizon && us[1] & 255 > 0;
                     g.n_changed += changed as usize;
-                    g.n_woken += (wf > 0.0) as usize;
+                    g.n_woken += woken as usize;
                     let e = u << 2 | flags;
-                    // update rate: 1/LATENCY for a slice that changed; a woken one blends its level's rate toward it by
-                    // the fraction of its inputs that changed
-                    let mut per = if !tracked {
-                        base
-                    } else if changed {
+                    let mut per = if changed || woken {
                         // the latency target; faster (level 0's every tick) only where a pixel reads it
                         if need { base.min(LATENCY) } else { LATENCY }
                     } else {
-                        let rate = wf / LATENCY as f32 + (1.0 - wf) / base as f32;
-                        ((1.0 / rate).round() as u32).clamp(base.min(LATENCY), base)
+                        base
                     };
-                    if changed {
-                        // still changing: bounce light building through it reaches what is visible
+                    if changed || woken {
+                        // light still building through it reaches what is visible: no slowdown
                     } else if !need {
                         per = (per * vis).min(32.max(per));
                     } else if !direct {
