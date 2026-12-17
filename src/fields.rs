@@ -17,8 +17,9 @@
 //! first coarser level that stores the point and reads below its own band's edge: its magnitude, at least the band
 //! of every level passed, with the brick's sign. Every level's read is trilinear between exact samples (within half a
 //! voxel diagonal of the distance, as level 0's), so a read is within about one voxel of the level whose band reaches
-//! the distance, at every distance, and memory follows the surface at every level. Outside its box a field reads max(o, |d(l)| − o) at the box point l nearest the query
-//! (o = |q − l|), a lower bound continuous with the inside.
+//! //! the distance, at every distance, and memory follows the surface at every level. Outside its samples' box a field
+//! reads max(o, |d(l)| − o) at the box point l nearest the query (o = |q − l|), and a positive read is at least the
+//! distance to the mesh's bounds: lower bounds, continuous.
 //!
 //! An instance is a field placed by a rigid transform (its scale is baked into the field); its world box bounds
 //! where the field is read. Rays never march the fields: the clipmap (clipmap.rs) composites their union.
@@ -48,7 +49,7 @@ pub const S3: usize = S * S * S;
 /// Slots along x and y of the pool (WebGPU's maxTextureDimension3D, 2048, over S).
 const POOL_AXIS: usize = 2048 / S;
 /// vec4s per field in the GPU data (fields.wgsl FH).
-const FH: usize = 3;
+const FH: usize = 4;
 /// Half a voxel's diagonal, in voxels: a point of a brick is at most this far from one of its samples, and a trilinear
 /// read of a distance's samples exceeds the distance by at most this.
 const HALF_DIAG: f32 = 0.8660254;
@@ -75,7 +76,7 @@ pub struct Field {
     pub h: f32,
     /// samples per axis, 8·nb + 1
     pub dims: [usize; 3],
-    /// the box, min .. min + dims·h
+    /// the mesh's bounds
     pub lo: Vec3,
     pub hi: Vec3,
     /// bounding sphere of the triangles (local frame): centre, radius
@@ -242,7 +243,9 @@ impl FieldLib {
         let l = g.clamp(Vec3::ZERO, n - 1.0);
         let o = (g - l).length() * f.h;
         let d = self.sample_in(f, l);
-        if o > 0.0 { o.max(d.abs() - o) } else { d }
+        let d = if o > 0.0 { o.max(d.abs() - o) } else { d };
+        // no triangle lies outside the mesh's bounds
+        if d > 0.0 { d.max((q - q.clamp(f.lo, f.hi)).length()) } else { d }
     }
 
     /// At l (level-0 sample units, within the samples' box): a stored level-0 brick's trilinear read, or an empty
@@ -314,9 +317,9 @@ impl FieldLib {
     }
 
     /// GPU data: the brick pool (RG8Unorm texels; slot s at (s mod PX, s / PX mod PY, s / (PX·PY))·9) and the data
-    /// buffer. Per field FH vec4s: (min, h), (first level record, levels, palette element, -), (level-0 samples per
-    /// axis, -); per level one record: (brick table element, range, floor, -). Indices are exact in f32 (below
-    /// 2^24); a table entry is a slot, or -1 (EMPTY_OUT), -2 (EMPTY_IN).
+    /// buffer. Per field FH vec4s: (min, h), (mesh bounds lo, first level record), (mesh bounds hi, levels),
+    /// (level-0 samples per axis, palette element); per level one record: (brick table element, range, floor, -).
+    /// Indices are exact in f32 (below 2^24); a table entry is a slot, or -1 (EMPTY_OUT), -2 (EMPTY_IN).
     pub fn gpu_data(&self) -> FieldGpuData {
         let n = (self.slots.len() / S3).max(1);
         let px = n.min(POOL_AXIS);
@@ -349,8 +352,9 @@ impl FieldLib {
         for (i, f) in self.fields.iter().enumerate() {
             let o = field_off + FH * i;
             data[o] = [f.min.x, f.min.y, f.min.z, f.h];
-            data[o + 1] = [lo as f32, f.levels.len() as f32, (4 * pal_off + f.pal) as f32, 0.0];
-            data[o + 2] = [f.dims[0] as f32, f.dims[1] as f32, f.dims[2] as f32, 0.0];
+            data[o + 1] = [f.lo.x, f.lo.y, f.lo.z, lo as f32];
+            data[o + 2] = [f.hi.x, f.hi.y, f.hi.z, f.levels.len() as f32];
+            data[o + 3] = [f.dims[0] as f32, f.dims[1] as f32, f.dims[2] as f32, (4 * pal_off + f.pal) as f32];
             for l in &f.levels {
                 data[lo] = [(4 * table_off + l.table) as f32, l.range, l.floor, 0.0];
                 lo += 1;
@@ -419,7 +423,6 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
     let (min, h, nb) = field_grid(fs)?;
     let (mn, mx) = extent(&src.positions, &src.indices);
     let dims = nb.map(|b| B * b + 1);
-    let ext = Vec3::new(dims[0] as f32, dims[1] as f32, dims[2] as f32) * h;
     let t0 = bevy::platform::time::Instant::now();
     // palette: the material ids, in order of first use
     let mut palette: Vec<u16> = vec![];
@@ -465,7 +468,7 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
     }
     let ctr = (mn + mx) * 0.5;
     let rad = src.indices.iter().flatten().map(|&i| (src.positions[i as usize] - ctr).length()).fold(0.0, f32::max);
-    Some(FieldBuild { f: Field { name: src.name.clone(), min, h, dims, lo: min, hi: min + ext, ctr, rad, levels, pal: 0 }, table, slots, palette })
+    Some(FieldBuild { f: Field { name: src.name.clone(), min, h, dims, lo: mn, hi: mx, ctr, rad, levels, pal: 0 }, table, slots, palette })
 }
 
 // ---- BVH over boxes (instances) ---------------------------------------------------------------------------------

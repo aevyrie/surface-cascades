@@ -22,9 +22,10 @@ struct SdfU {
 // surface a slot of 9³ texels in the brick pool, found through the level's brick table. Level 0 stores the signed
 // distance; an empty level-0 brick, or a read at its band's edge, takes the first coarser level that stores the point
 // and reads below its band's edge (the magnitude), and the coarsest stores every brick. Per field FH vec4s of f_data
-// (fields.rs gpu_data): a = (box corner, voxel h), b = (first level record, levels, palette element, -), c = (level-0
-// samples per axis); a level record = (brick table element, range, empty-brick floor, -).
-const FH: i32 = 3;
+// (fields.rs gpu_data): a = (samples' corner, voxel h), b = (mesh bounds lo, first level record), c = (mesh bounds
+// hi, levels), d = (level-0 samples per axis, palette element); a level record = (brick table element, range,
+// empty-brick floor, -).
+const FH: i32 = 4;
 fn f_elem(i: i32) -> f32 { return f_data[i >> 2u][i & 3]; }
 // slot s's corner texel in the pool
 fn f_slot(s: i32) -> vec3f {
@@ -42,30 +43,36 @@ fn f_entry(L: vec4f, nb: vec3i, g: vec3f, bi: ptr<function, vec3i>) -> f32 {
   *bi = min(vec3i(g / 8.), nb - 1);
   return f_elem(i32(L.x) + (*bi).x + nb.x * ((*bi).y + nb.y * (*bi).z));
 }
+// read d at l, the samples' box point nearest the query (o away): beyond the box max(o, |d| - o), and a positive
+// distance at least om, the distance to the mesh's bounds (no triangle lies outside them). Lower bounds, continuous.
+fn f_bound(d: f32, o: f32, om: f32) -> f32 {
+  let e = select(d, max(o, abs(d) - o), o > 0.);
+  return select(e, max(e, om), e > 0.);
+}
 // field f at local q -> distance; mc = its nearest texel and palette (field_mat). Trilinear between samples, and
-// outside them max(o, |d| - o) at the nearest point l of their box (o = |q - l|): a lower bound, continuous with the
-// inside.
+// beyond them f_bound.
 fn field_d(f: i32, q: vec3f, mc: ptr<function, vec4i>) -> f32 {
   let fo = su.f_off.y + FH * f;
-  let a = f_data[fo]; let b = f_data[fo + 1]; let c = f_data[fo + 2];
+  let a = f_data[fo]; let b = f_data[fo + 1]; let c = f_data[fo + 2]; let dd = f_data[fo + 3];
   let g = (q - a.xyz) / a.w - .5;
-  let l = clamp(g, vec3f(0.), c.xyz - 1.); let o = length(g - l) * a.w;
-  let nb = vec3i(c.xyz - 1.) / 8;
-  let lv = i32(b.x); let L0 = f_data[lv];
+  let l = clamp(g, vec3f(0.), dd.xyz - 1.); let o = length(g - l) * a.w;
+  let om = length(q - clamp(q, b.xyz, c.xyz));
+  let nb = vec3i(dd.xyz - 1.) / 8;
+  let lv = i32(b.w); let L0 = f_data[lv];
   var bi: vec3i;
   let e = f_entry(L0, nb, l, &bi);
   var s = select(-1., 1., e > -1.5); var lo = L0.z;
   if (e >= 0.) {
-    let v = (f_read(i32(e), l - vec3f(bi * 8), b.z, mc) * 2. - 1.) * L0.y;
+    let v = (f_read(i32(e), l - vec3f(bi * 8), dd.w, mc) * 2. - 1.) * L0.y;
     // below the band's edge no sample of the read is clamped: the distance
-    if (abs(v) < L0.y - 1.7320508 * a.w) { return select(v, max(o, abs(v) - o), o > 0.); }
+    if (abs(v) < L0.y - 1.7320508 * a.w) { return f_bound(v, o, om); }
     s = sign(v); lo = abs(v);
   }
   {
     // the first coarser level that stores the point and reads below its band's edge gives the magnitude; each level
     // passed raises the floor. The coarsest stores every brick. The sign is level 0's.
     let p = (l + .5) * a.w;
-    for (var k = 1; k < i32(b.y); k++) {
+    for (var k = 1; k < i32(c.w); k++) {
       let L = f_data[lv + k];
       let hk = a.w * exp2(f32(k));
       let nk = (nb + ((1 << u32(k)) - 1)) >> vec3u(u32(k));
@@ -74,7 +81,7 @@ fn field_d(f: i32, q: vec3f, mc: ptr<function, vec4i>) -> f32 {
       let ek = f_entry(L, nk, lk, &bi);
       if (ek >= 0.) {
         var mk: vec4i;
-        let m = f_read(i32(ek), lk - vec3f(bi * 8), b.z, &mk) * L.y;
+        let m = f_read(i32(ek), lk - vec3f(bi * 8), dd.w, &mk) * L.y;
         lo = max(lo, m - length(gk - lk) * hk);
         if (e < 0.) { *mc = mk; }
         if (m < L.y - 1.7320508 * hk) { break; }
@@ -83,8 +90,7 @@ fn field_d(f: i32, q: vec3f, mc: ptr<function, vec4i>) -> f32 {
       }
     }
   }
-  let d = s * lo;
-  return select(d, max(o, abs(d) - o), o > 0.);
+  return f_bound(s * lo, o, om);
 }
 fn field_mat(mc: vec4i) -> f32 { return f_elem(mc.w + i32(round(textureLoad(f_pool, mc.xyz, 0).g * 255.))); }
 // instance i: local point q, returns its field
@@ -129,10 +135,10 @@ fn sdf_mesh_movers(p: vec3f) -> vec2f {
 // field as contour lines.
 const SKIN_SPHERE: f32 = .25;
 const SKIN_BAND: f32 = .125;
-// distance from a local point to field f's box (0 inside)
+// distance from a local point to field f's mesh bounds (0 inside)
 fn field_box(f: i32, q: vec3f) -> f32 {
-  let fo = su.f_off.y + FH * f; let a = f_data[fo]; let c = f_data[fo + 2];
-  return length(q - a.xyz - clamp(q - a.xyz, vec3f(0.), c.xyz * a.w));
+  let fo = su.f_off.y + FH * f; let b = f_data[fo + 1]; let c = f_data[fo + 2];
+  return length(q - clamp(q, b.xyz, c.xyz));
 }
 fn skin_segment(i: u32, p: vec3f, r: ptr<function, vec2f>) {
   let S = su.mv[5u * i + 3u];
