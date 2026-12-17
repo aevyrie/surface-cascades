@@ -369,7 +369,10 @@ Inside solid the march steps at most 3 cm, half the thinnest wall scenes are bui
 at least 6.25 cm), so a run through such a wall keeps a sample inside it; thinner geometry can read as no occluder in
 the inner half. A point deeper inside solid than the cone's radius blocks the whole disc.
 A rectangle's unoccluded irradiance is Lambert's closed form for a polygon clipped to the receiver's hemisphere; its
-shadow is a cone toward its centre with the penumbra of a disc of the same area. These lights' surfaces are the
+shadow is a cone toward its centre with the penumbra of a disc of the same solid angle: its area seen at the angle
+between the ray and its normal. Seen edge-on, from a wall just below a ceiling light, it is a thin sliver in the
+ceiling's plane, and a disc of its whole area would reach past that plane, where the ceiling around the light would
+read as an occluder and darken the wall along the ceiling. These lights' surfaces are the
 scene's `is_direct_light` ids: rays that hit them drop their emission, so light reaches surfaces only through this
 next-event term. The shadow march passes through them, so near a surface it needs the surface's material id, which
 the baked field takes from one of the 8 voxels around the sample. Where the material ids are baked on the CPU, the

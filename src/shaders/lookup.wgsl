@@ -472,9 +472,12 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
           let lr = frame.light_pos_r[i].xyz - ro; let Dr = length(lr); l = lr / Dr;
           K = Ei; s = w; tmax = max(Dr - R, .01); tan_a = sin_a / sqrt(1. - sin_a * sin_a); skip = (VSKIP & 2u) != 0u; slot = i32(i);
         } else {
-          // rectangles: shadowed toward the centre, with the penumbra of a disc of the same area (radius re). The cone
-          // stops where its rim is still re above the rectangle's plane: the surface the rectangle lies in would
-          // otherwise touch the rim and read as an occluder.
+          // rectangles: shadowed toward the centre, with the penumbra of a disc of the same solid angle: the
+          // rectangle's area seen at angle cos = |l . a| / |a| (radius re sqrt(cos), re the radius of a disc of its
+          // area). A rectangle seen edge-on is a thin sliver in its own plane; a disc of its full area would reach
+          // past that plane, where the surface around the rectangle (a ceiling) would read as an occluder. The cone
+          // stops where its rim is still re above the rectangle's plane, so the surface the rectangle lies in never
+          // touches the rim near it.
           let i = k - 1u - nl;
           if ((mask & (1u << (9u + i))) == 0u) { continue; }
           let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
@@ -484,7 +487,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
           let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
           let clear = min(re / max(abs(dot(l, a)) / la, .1), .5 * D);
           if (vis_blocked(vw, 9u + i, frame.rects[4u * i + 3u].w)) { continue; }
-          K = frame.rects[4u * i + 3u].xyz; s = f; tmax = D - clear; tan_a = re / D; skip = (VSKIP & 2u) != 0u; slot = i32(9u + i);
+          K = frame.rects[4u * i + 3u].xyz; s = f; tmax = D - clear; tan_a = re * sqrt(abs(dot(l, a)) / la) / D; skip = (VSKIP & 2u) != 0u; slot = i32(9u + i);
         }
         var sh = 1.;
         if ((g_vis_use & (1u << u32(slot))) != 0u) { sh = unpack4x8unorm(g_vis_in[u32(slot) / 4u])[u32(slot) % 4u]; }
@@ -578,7 +581,7 @@ fn tile_axis(b: u32, c: vec3f, rho: f32, lift: f32) -> TileAxis {
     return TileAxis(lv / D, true, true, D, Dn, Dp, T, T * Dp, D * max(1. - L.w / Dp, .01 / max(Dn, 1e-3)), 1. - L.w / Dn);
   }
   let i = b - 9u; if (i >= min(frame.num_rects.x, MAX_RECTS)) { return off; }
-  // a pixel's cone slope is re / D_j, so tan_a_j D_j = re; its ray ends clear_j = min(re / max(cos_j, .1), .5 D_j)
+  // a pixel's cone slope is at most re / D_j, so tan_a_j D_j <= re; its ray ends clear_j = min(re / max(cos_j, .1), .5 D_j)
   // short of the centre, cos_j = |l_j . a| / |a| within dl = 2 rho / (D - rho) of the axis's
   let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
   let lv = frame.rects[4u * i].xyz + .5 * (e1 + e2) - c; let D = length(lv); let l = lv / D;
