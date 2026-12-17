@@ -120,7 +120,8 @@ impl SkinMesh {
         }
         let total: f32 = segs.values().map(|s| s.0).sum();
         loop {
-            let Some((&j, s)) = segs.iter().min_by(|a, b| a.1 .0.total_cmp(&b.1 .0)) else { break };
+            // smallest first (ties: lowest joint), so the result does not depend on the map's order
+            let Some((&j, s)) = segs.iter().min_by(|a, b| a.1 .0.total_cmp(&b.1 .0).then(a.0.cmp(b.0))) else { break };
             if segs.len() <= 1 || (s.0 >= min_frac * total && segs.len() <= max) {
                 break;
             }
@@ -132,7 +133,7 @@ impl SkinMesh {
                 }
                 a = parent.get(k).copied().flatten();
             }
-            let to = a.unwrap_or_else(|| *segs.iter().filter(|e| *e.0 != j).max_by(|x, y| x.1 .0.total_cmp(&y.1 .0)).unwrap().0);
+            let to = a.unwrap_or_else(|| *segs.iter().filter(|e| *e.0 != j).max_by(|x, y| x.1 .0.total_cmp(&y.1 .0).then(y.0.cmp(x.0))).unwrap().0);
             let (area, tris) = segs.remove(&j).unwrap();
             let e = segs.get_mut(&to).unwrap();
             e.0 += area;
@@ -164,9 +165,11 @@ impl SkinMesh {
                 *edges.entry((t[k], t[(k + 1) % 3])).or_default() += 1;
             }
         }
-        // boundary edge a -> b: no triangle runs b -> a
-        let mut next: HashMap<u32, u32> = HashMap::new();
-        for (&(a, b), _) in edges.iter().filter(|(e, _)| !edges.contains_key(&(e.1, e.0))) {
+        // boundary edge a -> b: no triangle runs b -> a (in order, so the loops do not depend on the map's order)
+        let mut bnd: Vec<(u32, u32)> = edges.keys().filter(|e| !edges.contains_key(&(e.1, e.0))).copied().collect();
+        bnd.sort();
+        let mut next: std::collections::BTreeMap<u32, u32> = Default::default();
+        for (a, b) in bnd {
             next.insert(a, b);
         }
         let mut out: Vec<[Vec3; 3]> = wt.iter().map(|t| t.map(|v| m.transform_point3(pts[v as usize]))).collect();
