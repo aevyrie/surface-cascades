@@ -67,4 +67,4 @@ bevy = { version = "0.20.1", default-features = false, features = ["webgpu"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Window", "Location", "Document", "Element", "HtmlElement", "Request", "RequestInit", "Response", "Headers", "console"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "DomTokenList", "HtmlElement", "Request", "RequestInit", "Response", "Headers", "console"] }

@@ -1,10 +1,12 @@
-//! Render-world glue: creates the solver + view passes from `SolverInit`, writes the frame uniform,
+//! Render-world glue: creates the solver + view passes from the scene's `SolverInit` (loader.rs SceneSlot; a new
+//! scene there drops the current one's), writes the frame uniform,
 //! encodes all GI passes in the `RenderGraph` schedule (before Bevy's camera driver, so the UI that
 //! displays the output image sees this frame's result), and reads back GPU timings.
 
 use crate::gpu_util::FrameUniform;
 use crate::perf::{GpuTimer, SharedPerf};
-use crate::solver::{Solver, SolverInit};
+use crate::loader::SceneSlot;
+use crate::solver::Solver;
 use crate::state::{FrameState, SharedFrame};
 use crate::viewer::ViewPasses;
 use bevy::core_pipeline::schedule::camera_driver;
@@ -17,8 +19,29 @@ use bevy::render::{ExtractSchedule, Render, RenderApp, RenderSystems};
 #[derive(Resource, Clone)]
 pub struct SharedPerfRes(pub SharedPerf);
 
+/// Natively a dropped GPU resource is freed at once; the web's scope (web.rs) destroys a scene's resources with it.
+#[cfg(target_arch = "wasm32")]
+use crate::web::GpuScope;
+#[cfg(not(target_arch = "wasm32"))]
+struct GpuScope;
+#[cfg(not(target_arch = "wasm32"))]
+struct GpuScopeEntered;
+#[cfg(not(target_arch = "wasm32"))]
+impl GpuScope {
+    fn new() -> Self {
+        GpuScope
+    }
+    fn enter(&self) -> GpuScopeEntered {
+        GpuScopeEntered
+    }
+}
+
 #[derive(Resource)]
 struct Gi {
+    /// the scene (SceneSlot generation) this was built for
+    scene: u32,
+    /// the GPU resources made for the scene (by prepare_gi and run_gi)
+    gpu: GpuScope,
     solver: Solver,
     view: ViewPasses,
     timer: GpuTimer,
@@ -40,6 +63,7 @@ pub static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 pub struct GiRenderPlugin {
     pub frame: SharedFrame,
     pub perf: SharedPerf,
+    pub slot: SceneSlot,
 }
 
 impl Plugin for GiRenderPlugin {
@@ -47,6 +71,7 @@ impl Plugin for GiRenderPlugin {
         let render_app = app.sub_app_mut(RenderApp);
         render_app
             .insert_resource(self.frame.clone())
+            .insert_resource(self.slot.clone())
             .insert_resource(SharedPerfRes(self.perf.clone()))
             .init_resource::<FrameSnap>()
             .add_systems(ExtractSchedule, snapshot_frame)
@@ -84,34 +109,54 @@ fn snapshot_frame(shared: Res<SharedFrame>, mut snap: ResMut<FrameSnap>) {
 fn prepare_gi(
     mut commands: Commands,
     gi: Option<ResMut<Gi>>,
-    init: Option<Res<SolverInit>>,
+    slot: Res<SceneSlot>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     mut snap: ResMut<FrameSnap>,
     perf: Res<SharedPerfRes>,
     images: Res<RenderAssets<GpuImage>>,
-    #[cfg(target_arch = "wasm32")] mut announced: Local<bool>,
+    #[cfg(target_arch = "wasm32")] mut announced: Local<u32>,
 ) {
     let wdev = device.wgpu_device();
     crate::shaders::reload(wdev);
+    let mut slot = slot.0.lock().unwrap();
+    // another scene: this one goes (its GPU resources with it), the next is built on a later frame
+    if gi.as_ref().is_some_and(|gi| gi.scene != slot.scene) {
+        commands.remove_resource::<Gi>();
+        return;
+    }
     let Some(mut gi) = gi else {
-        let Some(init) = init else { return };
+        if slot.init.is_none() {
+            return;
+        }
         // web: the browser compiles in its GPU process, and the page doesn't repaint until that is done, so the
         // status line says so a frame before the pipelines are created (then counts them, web.rs compile_progress)
         #[cfg(target_arch = "wasm32")]
-        if !std::mem::replace(&mut *announced, true) {
+        if std::mem::replace(&mut *announced, slot.scene) != slot.scene {
             crate::web::status("compiling shaders...");
             return;
         }
+        let Some(init) = slot.init.take() else { return };
+        let gpu = GpuScope::new();
+        let entered = gpu.enter();
         let t0 = bevy::platform::time::Instant::now();
         let solver = Solver::new(wdev, &queue, &init);
         let view = ViewPasses::new(wdev, &queue, &solver.prelude, &solver, init.raster.as_ref(), (init.ref_opts, init.time_dep, init.diag, &init.ref_scene), init.vskip);
         info!("GPU setup (buffers + pipeline compile): {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         let timer = GpuTimer::new(wdev, &queue, &perf.0);
-        commands.insert_resource(Gi { solver, view, timer, frame: FrameState::default(), have_image: false, capture: None, capture_tex: None, captured: vec![], raw_caps: vec![], in_flight: None });
-        commands.remove_resource::<SolverInit>();
+        drop(entered);
+        commands.insert_resource(Gi { scene: slot.scene, gpu, solver, view, timer, frame: FrameState::default(), have_image: false, capture: None, capture_tex: None, captured: vec![], raw_caps: vec![], in_flight: None });
+        // no pipeline left to compile (all of them were compiled before): nothing clears the status line
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (finished, started) = crate::shaders::progress();
+            if finished >= started {
+                crate::web::status("");
+            }
+        }
         return;
     };
+    let _entered = gi.gpu.enter();
     // raw captures are queued by the main world and taken here exactly once
     let f = snap.0.clone();
     snap.0.capture_now.clear();
@@ -212,6 +257,7 @@ fn prepare_gi(
 fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>) {
     let Some(mut gi) = gi else { return };
     let gi = &mut *gi;
+    let _entered = gi.gpu.enter();
     let enc = ctx.command_encoder();
     gi.timer.frame_begin();
     gi.solver.fields.encode(enc, &mut gi.timer);

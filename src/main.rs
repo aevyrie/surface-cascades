@@ -14,6 +14,7 @@ mod gpu_util;
 mod mesh;
 mod movers;
 mod linker;
+mod loader;
 mod lod;
 mod perf;
 mod raster;
@@ -34,7 +35,7 @@ mod web;
 
 use bevy::prelude::*;
 use bevy::render::settings::{RenderCreation, WgpuSettings, WgpuSettingsPriority};
-use bevy::render::{RenderApp, RenderPlugin};
+use bevy::render::RenderPlugin;
 use bevy::window::PresentMode;
 
 struct Args {
@@ -53,23 +54,17 @@ struct Args {
     vskip: u32,
     /// --bench all: run every scene's benchmark in turn (child processes)
     bench_all: bool,
+    /// the arguments as given
+    raw: Vec<String>,
 }
 
-/// Command-line arguments; on the web, the page's `data-args` then its URL's query (`?scene=tunnel&nearRays=2&view=split`): each
-/// parameter becomes `--kebab-name value` (camelCase -> kebab-case), boolean flags only when not "0".
+#[cfg(not(target_arch = "wasm32"))]
 fn cli_args() -> Vec<String> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::env::args().skip(1).collect()
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        // the page's own defaults (`<html data-args="scene=cornell">`) first, so the URL's query overrides them
-        let search = web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default();
-        url_args(&format!("{}&{}", web::page_attr("args").unwrap_or_default(), search.trim_start_matches('?')))
-    }
+    std::env::args().skip(1).collect()
 }
 
+/// Arguments from a URL query (web: the page's settings, `scene=tunnel&nearRays=2&view=split`): each parameter becomes
+/// `--kebab-name value` (camelCase -> kebab-case), boolean flags only when not "0".
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn url_args(search: &str) -> Vec<String> {
     const BOOL: [&str; 2] = ["novsync", "bake-only"];
@@ -102,7 +97,7 @@ fn url_args(search: &str) -> Vec<String> {
 /// scripted runs fail after this many seconds without a completed frame (`--watchdog`; slow adapters need more)
 static WATCHDOG_S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(120);
 
-fn parse_args() -> Args {
+fn parse_args(raw: Vec<String>) -> Args {
     let mut a = Args {
         scene: scenes::DEFAULT_SCENE.into(),
         s0: None,
@@ -116,8 +111,9 @@ fn parse_args() -> Args {
         ref_opts: Default::default(),
         vskip: 0,
         bench_all: false,
+        raw: raw.clone(),
     };
-    let mut it = cli_args().into_iter();
+    let mut it = raw.into_iter();
     fn num<T: std::str::FromStr>(it: &mut impl Iterator<Item = String>, name: &str) -> T {
         it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("{name} needs a number"))
     }
@@ -286,47 +282,89 @@ fn bench_all() {
 }
 
 fn main() {
+    // web: the page loads scenes (web::rc_load, which starts the app with the first); an instance that only lists the
+    // scenes (web::rc_catalog) never does
     #[cfg(target_arch = "wasm32")]
-    {
-        web_main();
-        return;
-    }
+    return;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let args = parse_args();
+        let args = parse_args(cli_args());
         if args.bench_all {
             bench_all();
             return;
         }
-        run(args);
+        shaders::init();
+        if args.target.is_some() {
+            scenes::gltf_scene::still_camera();
+        }
+        if let Some(scene) = build_scene(&args) {
+            run(args, scene);
+        }
     }
 }
 
-/// Web: fetch the scene's glTF files (if any) over HTTP, then run the same setup as natively.
+/// Web (web::rc_load): load the scene of `query` (the page's settings as a URL query). Its glTF files are fetched over
+/// HTTP while the current scene keeps running; then the current scene goes (loader.rs), and the new one is built as
+/// natively and installed in the app, or starts the app if this is the first. A later load supersedes this one at any
+/// await. Returns the load's number (the scene's state carries it as `load`).
 #[cfg(target_arch = "wasm32")]
-fn web_main() {
-    std::panic::set_hook(Box::new(|info| {
-        let msg = info.to_string();
-        web_sys::console::error_1(&msg.clone().into());
-        web::status(&format!("error: {msg}"));
-    }));
-    let args = parse_args();
+fn web_load(query: String) -> u32 {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    static LOADS: AtomicU32 = AtomicU32::new(0);
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let msg = info.to_string();
+            web_sys::console::error_1(&msg.clone().into());
+            if msg.contains("Unable to find a GPU") {
+                web::status("error: WebGPU found no GPU it can use, so the scene can't be shown.");
+            } else {
+                web::status(&format!("error: {msg}"));
+            }
+        }));
+        shaders::init();
+        // from the first pipeline on, the status line shows the shader compiles, and clears when they are done
+        shaders::on_progress(web::compile_progress);
+    });
+    let n = LOADS.fetch_add(1, Ordering::Relaxed) + 1;
+    let current = move || LOADS.load(Ordering::Relaxed) == n;
     wasm_bindgen_futures::spawn_local(async move {
+        let args = parse_args(url_args(&query));
         // the scene's glb, before scenes::find reads it
         if let Some(path) = scenes::glb_path(&args.scene) {
             let r = assets::web::prefetch_gltf(&web::asset_base(), std::path::Path::new(scenes::split_spec(path).0), &|s| web::status(s)).await;
             if let Err(e) = r {
-                web::status(&format!("error: {e}"));
+                if current() {
+                    web::status(&format!("error: {e}"));
+                }
                 return;
             }
         }
+        if !current() {
+            return;
+        }
+        // the current scene goes before the next is built: the scene globals are then free, and its GPU memory too
+        loader::unload();
+        while loader::claimed() {
+            web::next_frame().await;
+        }
         web::status("building scene (SDF bake, probes)...");
-        // from the first pipeline on, the status line shows the shader compiles, and clears when they are done
-        shaders::on_progress(web::compile_progress);
         // let the status line paint before the (synchronous) bake
         web::next_frame().await;
-        run(args);
+        if !current() || loader::claimed() {
+            return;
+        }
+        let Some(mut b) = build_scene(&args) else { return };
+        assets::web::clear();
+        b.cfg.load = n;
+        if RUNNING.swap(true, Ordering::Relaxed) {
+            loader::submit(b);
+        } else {
+            run(args, b);
+        }
     });
+    n
 }
 
 /// WebGPU's default limits (what every WebGPU implementation offers without asking for more). Native runs are
@@ -335,11 +373,14 @@ fn web_limits() -> bevy::render::settings::WgpuLimits {
     bevy::render::settings::WgpuLimits::default()
 }
 
-fn run(args: Args) {
-    shaders::init();
-    if args.target.is_some() {
-        scenes::gltf_scene::still_camera();
-    }
+/// Scripted runs: shots, benches, ghost tests, fixed frame counts.
+fn scripted(args: &Args) -> bool {
+    args.opts.shot.is_some() || args.opts.bench.is_some() || args.opts.ghost.is_some() || args.raw.iter().any(|a| a == "--frames")
+}
+
+/// Build the scene of `args` on the CPU (glTF, SDF bake, probe rings), ready for the app (loader.rs). None for
+/// `--bake-only`.
+fn build_scene(args: &Args) -> Option<loader::SceneBuild> {
     let mut scene = scenes::find(&args.scene).unwrap_or_else(|| {
         let keys: Vec<_> = scenes::SCENES.iter().map(|s| s.0).collect();
         panic!("unknown scene '{}', available: {} or a .glb path", args.scene, keys.join(", "))
@@ -364,8 +405,8 @@ fn run(args: Args) {
     #[cfg(target_arch = "wasm32")]
     let root = std::path::PathBuf::new(); // web: asset paths are relative to the served asset root
     let sdf = sdf::create_sdf(&mut scene, &root, &args.sdf);
-    if cli_args().iter().any(|a| a == "--bake-only") {
-        return; // debug: SDF bake (+ SDF_SLICES dumps) without opening a window
+    if args.raw.iter().any(|a| a == "--bake-only") {
+        return None; // debug: SDF bake (+ SDF_SLICES dumps) without opening a window
     }
     let t0 = bevy::platform::time::Instant::now();
     // probe rings around the initial camera (rings.rs): snapped and linked
@@ -413,10 +454,16 @@ fn run(args: Args) {
     let mut init = solver::build_init(&scene, sdf, rings);
     init.ref_opts = args.ref_opts;
     init.vskip = args.vskip;
-    let bench_mode = args.opts.bench.is_some();
-    let shot_mode = args.opts.shot.is_some() || bench_mode;
-    // scripted runs (shots, benches, ghost tests, fixed frame counts) open without taking focus from the user
-    let scripted = shot_mode || args.opts.ghost.is_some() || cli_args().iter().any(|a| a == "--frames");
+    let mut cfg = viewer::ViewerConfig::new(&scene, init.info.clone(), args.scale, build_ms, args.opts.clone());
+    cfg.headless = scripted(args) && cfg!(not(target_arch = "wasm32"));
+    // glTF scenes: Bevy plays the glb's animation, which poses the movers and the camera
+    let anim = scene.mesh.as_ref().filter(|m| m.path.ends_with(".glb")).map(|m| (m.path.to_string(), m.gltf_scene.map(String::from)));
+    Some(loader::SceneBuild { init, cfg, anim })
+}
+
+fn run(args: Args, scene: loader::SceneBuild) {
+    // scripted runs open without taking focus from the user
+    let scripted = scripted(&args);
     if !scripted && cfg!(not(target_arch = "wasm32")) {
         shaders::watch();
     }
@@ -441,15 +488,14 @@ fn run(args: Args) {
             }
         });
     }
-    let mut view_cfg = viewer::ViewerConfig::new(&scene, init.info.clone(), args.scale, build_ms, args.opts);
     // scripted runs render headless: no window or surface (an unfocused or occluded window gets its presentation
     // throttled by the OS, which stalls the run); the output image is read back offscreen
-    let headless = scripted && cfg!(not(target_arch = "wasm32"));
-    view_cfg.headless = headless;
+    let headless = scene.cfg.headless;
     render::HEADLESS.store(headless, std::sync::atomic::Ordering::Relaxed);
 
     let frame = state::SharedFrame::default();
     let perf = perf::SharedPerf::default();
+    let slot = loader::SceneSlot::default();
 
     let mut app = App::new();
     let mut plugins = DefaultPlugins.build();
@@ -461,7 +507,7 @@ fn run(args: Args) {
         plugins
             .set(WindowPlugin {
                 primary_window: (!headless).then(|| Window {
-                    title: format!("Surface-attached radiance cascades — {}", scene.name),
+                    title: format!("Surface-attached radiance cascades — {}", scene.cfg.scene_name),
                     resolution: (viewer::headless_res().x, viewer::headless_res().y).into(),
                     present_mode: if args.novsync { PresentMode::AutoNoVsync } else { PresentMode::AutoVsync },
                     // web: render into the page's canvas, sized by its container
@@ -498,14 +544,12 @@ fn run(args: Args) {
             }),
     )
     .insert_resource(ClearColor(Color::BLACK))
-    .insert_resource(view_cfg)
+    .insert_resource(slot.clone())
     .add_plugins(viewer::ViewerPlugin { frame: frame.clone(), perf: perf.clone() })
-    .add_plugins(render::GiRenderPlugin { frame: frame.clone(), perf });
-    // glTF scenes: Bevy plays the glb's animation, which poses the movers and the camera
-    if let Some(m) = scene.mesh.as_ref().filter(|m| m.path.ends_with(".glb")) {
-        app.add_plugins(gltf_anim::GltfAnimPlugin { path: m.path.to_string(), scene: m.gltf_scene.map(String::from), frame });
-    }
-    app.sub_app_mut(RenderApp).insert_resource(init);
+    .add_plugins(render::GiRenderPlugin { frame, perf, slot })
+    .add_plugins(gltf_anim::GltfAnimPlugin)
+    .add_plugins(loader::LoaderPlugin);
+    loader::install(app.world_mut(), scene);
     // a render error (e.g. a pipeline over the device limits) quits with an error status, so scripts and CI notice
     if let AppExit::Error(code) = app.run() {
         std::process::exit(code.get() as i32);

@@ -24,7 +24,8 @@
 use super::*;
 use crate::fields::MeshSrc;
 use bevy::math::{Mat3, Mat4, Quat, Vec3};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// at most this many rigid movers (the movers drawn by the raster, raster::MAX_MV), and movers in all with the skin
 /// segments (the mesh-mover field limit, clipmap::MAXMV)
@@ -59,26 +60,38 @@ struct Loaded {
     check: Option<crate::skin::RigidCheck>,
 }
 
-static LOADED: OnceLock<Loaded> = OnceLock::new();
-static CAMERA_NODE: OnceLock<Option<String>> = OnceLock::new();
+// The loaded scene (the last `scene` call), until `unload`: what its movers, lights and cameras read each frame.
+static LOADED: Mutex<Option<Arc<Loaded>>> = Mutex::new(None);
+static CAMERA_NODE: Mutex<Option<String>> = Mutex::new(None);
+static PRESETS: Mutex<&'static [(&'static str, CameraConfig)]> = Mutex::new(&[]);
+static STILL: AtomicBool = AtomicBool::new(false);
+
+fn loaded() -> Option<Arc<Loaded>> {
+    LOADED.lock().unwrap().clone()
+}
+
+/// Forget the loaded scene (a scene switch, loader.rs), before the next one loads.
+pub fn unload() {
+    *LOADED.lock().unwrap() = None;
+    *CAMERA_NODE.lock().unwrap() = None;
+    *PRESETS.lock().unwrap() = &[];
+}
 
 /// Name of the first camera node an animation moves (its preset follows the animation).
 pub fn animated_camera() -> Option<String> {
-    CAMERA_NODE.get().cloned().flatten()
+    CAMERA_NODE.lock().unwrap().clone()
 }
 
 /// Keep the camera where the command line puts it (`--target`): called before the scene loads, the glTF's cameras
 /// (its animation and its presets) then don't move it.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn still_camera() {
-    let _ = CAMERA_NODE.set(None);
-    let _ = PRESETS.set(&[]);
+    STILL.store(true, Ordering::Relaxed);
 }
-
-static PRESETS: OnceLock<&'static [(&'static str, CameraConfig)]> = OnceLock::new();
 
 /// The glb's cameras by node name, in node order (scenes::camera_presets: `--room <name>`, I key).
 pub fn presets() -> &'static [(&'static str, CameraConfig)] {
-    PRESETS.get().copied().unwrap_or(&[])
+    *PRESETS.lock().unwrap()
 }
 
 /// A camera at eye looking along fw; its target 1 m ahead is a known-empty point for the bake's sign and the centre
@@ -90,44 +103,45 @@ fn orbit_at(eye: Vec3, fw: Vec3, yfov: f32, room: Option<Bounds>) -> CameraConfi
 
 /// Names of the animated nodes that are movers, in mover order.
 pub fn mover_nodes() -> Vec<String> {
-    LOADED.get().map_or(vec![], |l| l.movers.iter().map(|m| m.node.clone()).collect())
+    loaded().map_or(vec![], |l| l.movers.iter().map(|m| m.node.clone()).collect())
 }
 
 /// The movers' rest poses (world-from-node translation and rotation), in mover order.
 pub fn rest_poses() -> Vec<(Vec3, Mat3)> {
-    LOADED.get().map_or(vec![], |l| l.rest.clone())
+    loaded().map_or(vec![], |l| l.rest.clone())
 }
 
 /// Mover i's pose at the frame's time (SceneTime::poses, written by gltf_anim.rs; the rest pose before that).
 fn pose(i: usize, t: &SceneTime) -> Pose {
-    let (pos, rot) = t.poses.get(i).copied().unwrap_or_else(|| LOADED.get().expect("glTF scene not loaded").rest[i]);
+    let (pos, rot) = t.poses.get(i).copied().unwrap_or_else(|| loaded().expect("glTF scene not loaded").rest[i]);
     Pose { pos, rot, on: true }
 }
 
 /// Names of the skins' joint nodes, in joint order.
 pub fn skin_joints() -> Vec<String> {
-    LOADED.get().map_or(vec![], |l| l.joints.iter().map(|j| j.0.clone()).collect())
+    loaded().map_or(vec![], |l| l.joints.iter().map(|j| j.0.clone()).collect())
 }
 
 /// The skinning matrices at the frame's time: joint world transform (SceneTime::joints; the rest pose before the
 /// animation has posed it) × inverse bind matrix, per joint.
 pub fn skin_matrices(t: &SceneTime) -> Vec<Mat4> {
-    LOADED.get().map_or(vec![], |l| l.joints.iter().enumerate().map(|(j, (_, ibm, rest))| *t.joints.get(j).unwrap_or(rest) * *ibm).collect())
+    loaded().map_or(vec![], |l| l.joints.iter().enumerate().map(|(j, (_, ibm, rest))| *t.joints.get(j).unwrap_or(rest) * *ibm).collect())
 }
 
 /// How far the skin segments (rigid, posed by their joints) are from the skinned mesh at the frame's time: the largest
 /// vertex offset (0 without skins).
 pub fn skin_rigid_error(t: &SceneTime) -> f32 {
-    LOADED.get().and_then(|l| l.check.as_ref()).map_or(0.0, |c| c.max_error(&skin_matrices(t)))
+    loaded().and_then(|l| l.check.as_ref().map(|c| c.max_error(&skin_matrices(t)))).unwrap_or(0.0)
 }
 
 /// The skinned meshes' raster payload, when the scene has any.
 pub fn skin_raster() -> Option<crate::skin::SkinRaster> {
-    LOADED.get().and_then(|l| l.skin.clone())
+    loaded().and_then(|l| l.skin.clone())
 }
 
 fn mesh(i: usize) -> MeshSrc {
-    let m = &LOADED.get().expect("glTF scene not loaded").movers[i].mesh;
+    let l = loaded().expect("glTF scene not loaded");
+    let m = &l.movers[i].mesh;
     MeshSrc { name: m.name.clone(), positions: m.positions.clone(), indices: m.indices.clone(), tri_mat: m.tri_mat.clone(), normals: m.normals.clone(), uvs: m.uvs.clone() }
 }
 
@@ -140,7 +154,7 @@ macro_rules! per_mover {
 per_mover!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
 
 fn bind(t: &SceneTime) -> SceneUniforms {
-    let l = LOADED.get().expect("glTF scene not loaded");
+    let l = loaded().expect("glTF scene not loaded");
     let mut u = l.uniforms.clone();
     for (i, m) in l.movers.iter().enumerate() {
         if let Some((c, r, col)) = m.light {
@@ -484,9 +498,11 @@ pub fn scene(spec: &str) -> Scene {
         })
         .collect();
     let (_, _, eye, fw, _, yfov0, room0) = *cams.first().expect("glTF scene without a camera");
-    let _ = CAMERA_NODE.set(cams.iter().find(|c| c.4).map(|c| c.1.clone()));
-    let presets: Vec<(&'static str, CameraConfig)> = cams.iter().map(|(_, n, e, f, _, y, r)| (&*leak(n.clone()), orbit_at(*e, *f, *y, *r))).collect();
-    let _ = PRESETS.set(presets.leak());
+    if !STILL.load(Ordering::Relaxed) {
+        *CAMERA_NODE.lock().unwrap() = cams.iter().find(|c| c.4).map(|c| c.1.clone());
+        let presets: Vec<(&'static str, CameraConfig)> = cams.iter().map(|(_, n, e, f, _, y, r)| (&*leak(n.clone()), orbit_at(*e, *f, *y, *r))).collect();
+        *PRESETS.lock().unwrap() = presets.leak();
+    }
     let ids = if direct.is_empty() { "false".to_string() } else { direct.iter().map(|i| format!("abs(id - {i}.) < .5")).collect::<Vec<_>>().join(" || ") };
     let dynamic = if movers.is_empty() { "vec2f(1e9, -1.)" } else { "sdf_mesh_movers(p)" };
     let wgsl = leak(format!(
@@ -515,7 +531,7 @@ pub fn scene(spec: &str) -> Scene {
             direct_light: m.all_light,
         })
         .collect();
-    let _ = LOADED.set(Loaded { uniforms: u, movers, rest: poses, joints, skin, check });
+    *LOADED.lock().unwrap() = Some(Arc::new(Loaded { uniforms: u, movers, rest: poses, joints, skin, check }));
     let (path, gltf_scene, spec) = (leak(path.to_string()), gltf_scene.map(|s| leak(s.to_string())), leak(spec.to_string()));
     Scene {
         key: spec,

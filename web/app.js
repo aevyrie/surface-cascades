@@ -1,6 +1,12 @@
 // Control panel + timing HUD for the Bevy/WebGPU build.
+// The page initialises the wasm once and passes it each scene to load (rc_load): the first starts the app, later ones
+// replace the scene in the running app, without a page reload. The scene list comes from pkg/catalog.json
+// (web/build.sh writes it from the wasm's rc_catalog), so it shows before any scene has loaded, and also when the
+// renderer can't run.
 // URL parameters are the setting names (scene, temporal, near, nearRays, view, debug, probes, ...); the Rust
-// side reads them at startup, and UI changes are written back so a reload keeps them.
+// side reads them when the scene loads, and UI changes are written back so a reload keeps them. The page's own
+// defaults come first (`<html data-args="scene=cornell">`, e.g. a hosted copy's starting scene), so the URL's
+// parameters override them.
 // The page's own parameter `ui` picks the mode: absent = minimal (scene and the main settings), `advanced` = full
 // (every control and the timing HUD), `hidden` = canvas only. `ui=advanced,hidden` is hidden, returning to full.
 // The UI has no keys (keys fly the camera), and every UI click hands the keyboard focus back to the canvas.
@@ -8,11 +14,12 @@
 // cached old surface-rc.js with a new wasm (or the reverse), whatever cache headers the server sends.
 const BUILD = await fetch('./pkg/build-id.txt', { cache: 'no-store' }).then(r => r.ok ? r.text() : '').catch(() => '');
 const V = encodeURIComponent(BUILD.trim() || String(Date.now()));
-const { default: init, rc_set, rc_state, rc_catalog } = await import(`./pkg/surface-rc.js?v=${V}`);
 
 const $ = id => document.getElementById(id);
 const canvas = $('bevy');
+const root = document.documentElement;
 const params = new URLSearchParams(location.search);
+const defaults = new URLSearchParams(root.dataset.args || '');
 let urlTimer = 0;
 function setParam(k, v) {
   if (v == null) params.delete(k); else params.set(k, v);
@@ -20,9 +27,82 @@ function setParam(k, v) {
   // a sandboxed host frame may refuse history changes: the settings still apply, they just don't survive a reload
   urlTimer = setTimeout(() => { try { history.replaceState(null, '', '?' + params.toString()); } catch {} }, 100);
 }
-const set = (k, v) => { rc_set(k, String(v)); setParam(k, v); };
-// set() stringifies: the wasm export takes strings only, and a boolean or number there corrupts wasm memory
-window.rc = { set: (k, v) => rc_set(String(k), String(v)), state: rc_state, catalog: rc_catalog };   // for scripting / web/shot.mjs
+// the status line; web.rs writes it too (progress, cleared once the shaders have compiled, or an error)
+function showStatus(text, err = false) {
+  $('status').textContent = text;
+  $('status').classList.toggle('err', err);
+}
+
+const cat = await fetch(`./pkg/catalog.json?v=${V}`).then(r => r.json()).catch(() => null);
+if (!cat) showStatus('error: no scene list (pkg/catalog.json); is the build complete?', true);
+
+// Why the renderer can't run here ('' when it can), asked once.
+const gpuMissing = (async () => {
+  if (!isSecureContext) return 'error: WebGPU needs a secure page (https or localhost), so the scene can\'t be shown.';
+  if (!navigator.gpu) return 'error: this browser has no WebGPU, so the scene can\'t be shown. A recent Chrome, Edge or Safari has it.';
+  try {
+    if (!await navigator.gpu.requestAdapter()) return 'error: WebGPU found no GPU it can use, so the scene can\'t be shown.';
+  } catch (e) { return 'error: WebGPU failed (' + e + '), so the scene can\'t be shown.'; }
+  return '';
+})();
+
+// A host that doesn't serve .glb files gets each scene as base64 in JSON (`<html data-glb-json>`; files made by
+// web/glb_json.py): `<name>.glb.json` holds the base64 string, or {"parts": n} for a file split into
+// `<name>.glb.<i>.json` parts. Requests for a .glb (the scene's fetch, Bevy's asset loader) get its bytes.
+function glbFromJson() {
+  const fetch0 = window.fetch.bind(window);
+  const json = async u => {
+    const r = await fetch0(u);
+    if (!r.ok) throw new Error(`${u}: HTTP ${r.status}`);
+    return r.json();
+  };
+  const bytes = b64 => {
+    const s = atob(b64), out = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+    return out;
+  };
+  const glb = async url => {
+    const head = await json(url + '.json');
+    const parts = typeof head === 'string' ? [head]
+      : await Promise.all(Array.from({ length: head.parts }, (_, i) => json(url.replace(/\.glb$/, `.glb.${i}.json`))));
+    const bufs = parts.map(bytes);
+    const all = new Uint8Array(bufs.reduce((n, b) => n + b.length, 0));
+    let o = 0;
+    for (const b of bufs) { all.set(b, o); o += b.length; }
+    return new Response(all, { headers: { 'Content-Type': 'model/gltf-binary' } });
+  };
+  window.fetch = (u, o) => {
+    const s = String(u?.url ?? u).split('?')[0];
+    return s.endsWith('.glb') ? glb(s) : fetch0(u, o);
+  };
+}
+if ('glbJson' in root.dataset) glbFromJson();
+
+// ---- the wasm -------------------------------------------------------------------------------------------------------
+let wasm = null;      // its exports, once initialised
+let ready = null;     // the initialisation, started by the first load
+const init = () => ready ??= (async () => {
+  const g = await import(`./pkg/surface-rc.js?v=${V}`);
+  await g.default({ module_or_path: `./pkg/surface-rc_bg.wasm?v=${V}` });
+  wasm = g;
+})();
+let loadN = -1;       // the latest load's number: its scene's state (`load`) is the one the panel shows
+// the setting goes to the renderer and the URL; the wasm export takes strings only
+const set = (k, v) => { wasm?.rc_set(String(k), String(v)); setParam(k, v); };
+// scripting / web/shot.mjs: the wasm exports
+window.rc = { set: (k, v) => wasm?.rc_set(String(k), String(v)), state: () => wasm?.rc_state() ?? '', catalog: () => JSON.stringify(cat) };
+
+// Load the scene of the current parameters: the page's defaults, then the URL's (but `ui`, which is the page's).
+async function load() {
+  resetPanel();
+  const why = await gpuMissing;
+  if (why) { showStatus(why, true); return; }
+  // after an error the renderer may have stopped (a panic ends the instance): a fresh page loads the scene
+  if (wasm && $('status').classList.contains('err')) { location.search = params.toString(); return; }
+  try { await init(); } catch (e) { showStatus('error: ' + e, true); return; }
+  const q = new URLSearchParams(params); q.delete('ui');
+  loadN = wasm.rc_load([root.dataset.args || '', q.toString()].filter(Boolean).join('&'));
+}
 
 // ---- focus: the camera owns the keyboard --------------------------------------------------------------------------
 const toCanvas = () => { if (document.activeElement !== canvas) canvas.focus({ preventScroll: true }); };
@@ -119,22 +199,25 @@ function section(title, open, fill) {
 }
 
 // ---- settings -----------------------------------------------------------------------------------------------------
-// a page that fixes its scene (<html data-args="scene=...">, e.g. a hosted single-scene copy) shows no scene picker
-const pinned = new URLSearchParams(document.documentElement.dataset.args || '').get('scene');
-function sceneRows(cat, st) {
-  if (!pinned) {
-    const s = selectEl(cat.scenes.map(([k, n]) => [k, n]), params.get('scene') || 'test-room', v => {
-      params.set('scene', v); params.delete('cam'); params.delete('room');
-      location.search = params.toString();   // a scene change reloads the page
-    });
-    row('Scene', null, s);
-  }
-  if (st.rooms && st.rooms.length) choice('Room', 'room', st.rooms.map(r => [r, r]), 'Camera preset of the scene');
+// The scene list, from the catalog: always there, whatever the renderer is doing. Picking a scene loads it in the
+// running app and keeps it in the URL.
+function sceneRow() {
+  if (!cat) return;
+  const key = params.get('scene') || defaults.get('scene') || cat.default;
+  const opts = cat.scenes.map(([k, n]) => [k, n]);
+  if (!opts.some(o => o[0] === key)) opts.push([key, key]);   // a .glb path or a hidden scene
+  into = $('scene');
+  row('Scene', null, selectEl(opts, key, v => {
+    params.delete('cam'); params.delete('room');
+    setParam('scene', v);
+    load();
+  }));
 }
+const roomRow = st => { if (st.rooms && st.rooms.length) choice('Room', 'room', st.rooms.map(r => [r, r]), 'Camera preset of the scene'); };
 function cameraRow() {
   const reset = el('button', 'icon-btn'); reset.type = 'button'; reset.title = 'Reset the camera';
   reset.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>';
-  reset.onclick = () => { rc_set('camReset', '1'); setParam('cam', null); };
+  reset.onclick = () => { wasm?.rc_set('camReset', '1'); setParam('cam', null); };
   row('Camera', null, segmented([['fly', 'Fly'], ['orbit', 'Orbit']], c => c.cam, v => set('cam', v)), reset);
 }
 
@@ -159,7 +242,7 @@ const TEX_HINT = 'Off: flat materials, each its texture\'s mean colour (the albe
 // Minimal panel: scene, camera, GI and textures on/off and the quality preset.
 function buildSimple(cat, st) {
   into = $('simple');
-  sceneRows(cat, st);
+  roomRow(st);
   cameraRow();
   toggle('Global illumination', 'gi', 'Off: direct light and emission only');
   toggle('Textures', 'textures', TEX_HINT);
@@ -168,8 +251,8 @@ function buildSimple(cat, st) {
 
 // Full panel: every control, grouped.
 function buildControls(cat, st) {
-  section('Scene', true, () => {
-    sceneRows(cat, st);
+  section('View', true, () => {
+    roomRow(st);
     cameraRow();
     toggle('Textures', 'textures', TEX_HINT);
   });
@@ -225,7 +308,19 @@ const HINT = {
   fly: 'Drag to look · WASD to fly · Q/E down/up · Shift ×4 · wheel sets speed',
   orbit: 'Drag to orbit · wheel or pinch to zoom',
 };
-syncs.push(c => { $('hint').textContent = HINT[c.cam] || ''; });
+const hint = c => { $('hint').textContent = HINT[c.cam] || ''; };
+// The per-scene controls are built from the scene's first state snapshot (so URL-given and scene-default values show
+// correctly), and go with it.
+let built = false;
+function resetPanel() {
+  built = false;
+  $('simple').replaceChildren();
+  $('controls').replaceChildren();
+  $('hud').replaceChildren();
+  $('hint').textContent = '';
+  syncs.length = 0;
+  syncs.push(hint);
+}
 
 // ---- modes --------------------------------------------------------------------------------------------------------
 // minimal / full, and hidden on top of either (showing returns to the mode it hid). The show button fades out while
@@ -294,27 +389,17 @@ function hudHtml(st) {
 }
 
 // ---- run ----------------------------------------------------------------------------------------------------------
-async function main() {
-  const cat = JSON.parse(rc_catalog());
-  let built = false;
-  setInterval(() => {
-    const s = rc_state(); if (!s) return;
-    const st = JSON.parse(s);
-    // the panel is built from the first state snapshot (so URL-given and scene-default values show correctly);
-    // the status line clears itself once the shaders have compiled (web.rs compile_progress)
-    if (!built) { built = true; cur = st.controls; buildSimple(cat, st); buildControls(cat, st); toCanvas(); }
-    for (const f of syncs) f(st.controls);   // scripted changes show in the panel
-    if (full && !hidden) $('hud').innerHTML = hudHtml(st);
-  }, 250);
-}
+const poll = setInterval(() => {
+  if (!wasm) return;
+  let s;
+  try { s = wasm.rc_state(); } catch { clearInterval(poll); return; }   // the instance has stopped (a panic)
+  if (!s) return;
+  const st = JSON.parse(s);
+  if (st.load !== loadN) return;   // the previous scene, still running while the next one's files are fetched
+  if (!built) { built = true; cur = st.controls; buildSimple(cat, st); buildControls(cat, st); toCanvas(); }
+  for (const f of syncs) f(st.controls);   // scripted changes show in the panel
+  if (full && !hidden) $('hud').innerHTML = hudHtml(st);
+}, 250);
 
-try {
-  await init({ module_or_path: `./pkg/surface-rc_bg.wasm?v=${V}` });
-} catch (e) {
-  // winit's web event loop exits init() with an exception used for control flow; anything else is real
-  if (!String(e).includes('Using exceptions for control flow')) {
-    $('status').textContent = 'error: ' + e; $('status').classList.add('err');
-    throw e;
-  }
-}
-main();
+sceneRow();
+if (cat) load();

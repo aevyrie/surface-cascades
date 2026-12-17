@@ -1,5 +1,5 @@
 //! File access for scene assets (glTF, buffers, images). Native: the filesystem. Web: files fetched over HTTP
-//! before the app starts (`prefetch`), served from memory by the same `read` call.
+//! before the scene is built (`prefetch_gltf`), served from memory by the same `read` call.
 
 use std::path::Path;
 
@@ -55,6 +55,11 @@ pub mod web {
         }
         let buf = JsFuture::from(resp.array_buffer().map_err(|e| format!("{e:?}"))?).await.map_err(|e| format!("{e:?}"))?;
         Ok(js_sys::Uint8Array::new(&buf).to_vec())
+    }
+
+    /// Forget every fetched file (once the scene that read them is built).
+    pub fn clear() {
+        FILES.lock().unwrap().clear();
     }
 
     /// Fetch a glTF (or .glb) and every external buffer and image it references, into FILES.

@@ -5,7 +5,7 @@
 
 # Netlify merges every rule that matches a path, so the rules below match disjoint paths.
 
-# The page, its script, the scenes and the build id revalidate on every load.
+# The page, its script, the scenes, the build id and the scene list revalidate on every load.
 [[headers]]
   for = "/"
   [headers.values]
@@ -24,6 +24,10 @@
     Cache-Control = "no-cache"
 [[headers]]
   for = "/pkg/build-id.txt"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
+  for = "/pkg/catalog.json"
   [headers.values]
     Cache-Control = "no-cache"
 

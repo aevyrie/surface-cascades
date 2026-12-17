@@ -9,6 +9,7 @@ pub fn status(msg: &str) {
 fn set_status(msg: &str) {
     if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("status")) {
         el.set_text_content(Some(msg));
+        let _ = el.class_list().toggle_with_force("err", msg.starts_with("error"));
     }
 }
 
@@ -59,10 +60,83 @@ pub fn rc_state() -> String {
     crate::viewer::UI_STATE.lock().unwrap().clone()
 }
 
-/// Scenes as JSON [[key, name], ...] and the debug view list [[key, name], ...].
+/// Load a scene: `args` are its settings as a URL query (`scene=tunnel&nearRays=2`). The first load starts the app;
+/// later ones replace the scene in the running app (main.rs web_load, loader.rs). Returns the load's number, which the
+/// state (rc_state) carries as `load` once that scene runs.
+#[wasm_bindgen]
+pub fn rc_load(args: &str) -> u32 {
+    crate::web_load(args.to_string())
+}
+
+/// Scenes as JSON [[key, name, glTF scene spec], ...] with the default scene's key, and the debug view list
+/// [[key, name], ...]. Needs no GPU and no started app (web/build.sh writes it to pkg/catalog.json).
 #[wasm_bindgen]
 pub fn rc_catalog() -> String {
-    let scenes: Vec<_> = crate::scenes::SCENES.iter().map(|s| serde_json::json!([s.0, s.1])).collect();
+    let scenes: Vec<_> = crate::scenes::SCENES.iter().map(|s| serde_json::json!([s.0, s.1, s.2])).collect();
     let debug: Vec<_> = crate::viewer::DEBUG_KEYS.iter().zip(crate::viewer::DEBUG_VIEWS).map(|(k, n)| serde_json::json!([k, n])).collect();
-    serde_json::json!({ "scenes": scenes, "debug": debug, "views": crate::reference::VIEWS }).to_string()
+    serde_json::json!({ "scenes": scenes, "default": crate::scenes::DEFAULT_SCENE, "debug": debug, "views": crate::reference::VIEWS }).to_string()
+}
+
+// ---- the scene's GPU memory -------------------------------------------------------------------------------------
+// wgpu's WebGPU backend frees nothing when a handle drops: a buffer or texture goes when the browser collects its JS
+// object, which can be long after a scene switch. A scope records (weakly) every buffer, texture and query set the
+// device makes while it is entered, and destroys those still alive when it drops, so a scene's GPU memory goes with it.
+#[wasm_bindgen(inline_js = r#"
+const scopes = new Map();
+let open = null, next = 1, patched = false;
+function patch() {
+  if (patched || !globalThis.GPUDevice) return;
+  patched = true;
+  for (const m of ['createBuffer', 'createTexture', 'createQuerySet']) {
+    const make = GPUDevice.prototype[m];
+    GPUDevice.prototype[m] = function (...a) {
+      const r = make.apply(this, a);
+      if (open) {
+        open.push(new WeakRef(r));
+        // forget the collected ones now and then (resources remade on resize)
+        if (open.length % 1024 === 0) { const live = open.filter(w => w.deref()); open.length = 0; open.push(...live); }
+      }
+      return r;
+    };
+  }
+}
+export function gpu_scope_new() { patch(); const id = next++; scopes.set(id, []); return id; }
+export function gpu_scope_enter(id) { open = scopes.get(id) ?? null; }
+export function gpu_scope_exit() { open = null; }
+export function gpu_scope_free(id) { for (const w of scopes.get(id) ?? []) w.deref()?.destroy(); scopes.delete(id); }
+"#)]
+extern "C" {
+    fn gpu_scope_new() -> u32;
+    fn gpu_scope_enter(id: u32);
+    fn gpu_scope_exit();
+    fn gpu_scope_free(id: u32);
+}
+
+/// The GPU resources of one scene (render.rs Gi): those made inside `enter` are destroyed when it drops.
+pub struct GpuScope(u32);
+
+/// While alive, new GPU resources belong to the scope it entered.
+pub struct GpuScopeEntered(());
+
+impl GpuScope {
+    pub fn new() -> Self {
+        Self(gpu_scope_new())
+    }
+
+    pub fn enter(&self) -> GpuScopeEntered {
+        gpu_scope_enter(self.0);
+        GpuScopeEntered(())
+    }
+}
+
+impl Drop for GpuScopeEntered {
+    fn drop(&mut self) {
+        gpu_scope_exit();
+    }
+}
+
+impl Drop for GpuScope {
+    fn drop(&mut self) {
+        gpu_scope_free(self.0);
+    }
 }

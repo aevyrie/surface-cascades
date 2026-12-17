@@ -556,6 +556,8 @@ pub struct Controls {
     max_dist: f32,
     drag: Option<Vec2>,
     last_time: f64,
+    /// the command line's settings and the first camera preset are still to be applied (apply_queued)
+    start: bool,
 }
 
 /// URL keys of the debug views, in the order of DEBUG_VIEWS.
@@ -569,7 +571,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
     let mut passes: Vec<(usize, String, f64)> = p.passes.iter().map(|((i, l), ms)| (*i, l.clone(), *ms)).collect();
     passes.sort_by_key(|x| x.0);
     serde_json::json!({
-        "scene": cfg.scene_key, "name": cfg.scene_name, "res": [res.x, res.y], "fps": fps, "frameMs": ft,
+        "scene": cfg.scene_key, "name": cfg.scene_name, "load": cfg.load, "res": [res.x, res.y], "fps": fps, "frameMs": ft,
         "buildMs": cfg.build_ms, "raster": cfg.raster, "levels": cfg.levels,
         "cascades": cfg.cascades.iter().map(|ci| serde_json::json!({"s": ci.s, "dirs": ci.r * ci.r, "probes": ci.n,
             "rays": ci.n as u64 * (ci.r * ci.r) as u64})).collect::<Vec<_>>(),
@@ -724,10 +726,10 @@ fn reset_camera(c: &mut Controls, cfg: &ViewerConfig) {
     }
 }
 
-/// Settings from the command line / URL (once) and from SETTINGS_QUEUE (every frame).
-fn apply_queued(mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, mut first: Local<bool>) {
-    if !*first {
-        *first = true;
+/// Settings from the command line / URL (once per scene) and from SETTINGS_QUEUE (every frame).
+fn apply_queued(mut c: ResMut<Controls>, cfg: Res<ViewerConfig>) {
+    if c.start {
+        c.start = false;
         apply_room(&mut c, 0); // scenes with camera presets start orbiting the first
         for (k, v) in &cfg.opts.settings {
             if !apply_setting(&mut c, &cfg, k, v) {
@@ -831,6 +833,8 @@ pub struct ViewerConfig {
     pub diag: f32,
     /// the scene's default exposure
     pub exposure: f32,
+    /// which scene load this is (web: rc_load's number, shown in the page's state as `load`)
+    pub load: u32,
 }
 
 /// Command-line overrides for the initial UI state, plus the scripted screenshot mode.
@@ -896,6 +900,7 @@ impl ViewerConfig {
             scene_key: scene.key.to_string(),
             diag: scene.bounds.size.length(),
             exposure: scene.exposure,
+            load: 0,
         }
     }
 }
@@ -919,77 +924,20 @@ impl Plugin for ViewerPlugin {
             .insert_resource(self.frame.clone())
             .insert_resource(PerfRes(self.perf.clone()))
             .add_systems(Startup, setup)
-            .add_systems(Update, (apply_queued, keys, orbit, bench_frame, (resize_output, publish_state, ghost_test).chain(), hud, auto_shot).chain())
-            .add_systems(PostUpdate, finish_frame.after(crate::gltf_anim::AnimPoses));
+            // while a scene is loaded (loader.rs installs and removes its ViewerConfig and Controls)
+            .add_systems(
+                Update,
+                (apply_queued, keys, orbit, bench_frame, (resize_output, publish_state, ghost_test).chain(), hud, auto_shot)
+                    .chain()
+                    .run_if(resource_exists::<ViewerConfig>),
+            )
+            .add_systems(PostUpdate, finish_frame.after(crate::gltf_anim::AnimPoses).run_if(resource_exists::<ViewerConfig>));
     }
 }
 
 fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
-    let mut c = cfg.camera;
-    if let Some(eye) = c.eye {
-        let d = eye - c.target;
-        c.dist = d.length().max(1e-3);
-        c.yaw = d.x.atan2(d.z);
-        c.pitch = (d.y / c.dist).clamp(-1.0, 1.0).asin();
-    }
-    let o = &cfg.opts;
-    let (yaw, pitch, dist) = (o.yaw.unwrap_or(c.yaw), o.pitch.unwrap_or(c.pitch), o.dist.unwrap_or(c.dist));
-    // fly camera unless `--cam orbit`; both start from the scene's eye and direction
-    let fly = o.cam.as_deref() != Some("orbit");
-    commands.insert_resource(Controls {
-        light_on: o.light.unwrap_or(true),
-        bounce: o.bounce.unwrap_or(true),
-        temporal: o.temporal.unwrap_or(0.0),
-        direct: true,
-        gi: true,
-        textures: true,
-        expo: cfg.exposure,
-        yfov: cfg.camera.yfov,
-        flare: true,
-        flare_i: 1.0,
-        flare_blades: 3,
-        taa: true,
-        probes: o.probes.unwrap_or(-1),
-        probe_age: false,
-        debug: o.debug.unwrap_or(0),
-        refl: !o.no_refl,
-        near: o.near.unwrap_or(1),
-        near_rays: o.near_rays.unwrap_or(4),
-        near_res: o.near_res.unwrap_or(2),
-        history: true,
-        near_hist: NEAR_HIST_DEFAULT,
-        primary_sdf: o.primary_sdf,
-        lod: o.lod.unwrap_or(true),
-        lod_px: o.lod_px.unwrap_or(PROBE_PX),
-        lod_rr: o.lod_rr.unwrap_or(0),
-        lod_vis: o.lod_vis.unwrap_or(4),
-        lod_rate: o.lod_rate.unwrap_or(2.0),
-        lod_hit_c0: o.lod_hit_c0,
-        movers: o.movers.unwrap_or(true),
-        mover_contact: o.mover_contact.unwrap_or(0.0),
-        freeze: false,
-        hud: !cfg!(target_arch = "wasm32"), // web: the page shows its own HUD
-        view: o.view.unwrap_or(0),
-        diff_abs: o.diff_abs,
-        diff_scale: o.diff_scale.unwrap_or(0.25),
-        split: o.split.unwrap_or(0.5),
-        split_drag: false,
-        time_frozen: o.freeze_time,
-        fly,
-        target: c.target,
-        pivot: cfg.pivot,
-        centre: cfg.pivot,
-        eye: c.target + dir_of(yaw, pitch) * dist,
-        speed: (cfg.diag / 12.0).max(0.5),
-        yaw,
-        pitch,
-        dist,
-        max_dist: c.max_dist.unwrap_or((dist * 1.05).max(0.5)),
-        drag: None,
-        last_time: 0.0,
-    });
-    if let Some(secs) = o.bench {
-        commands.insert_resource(Bench::new(secs, &o.bench_path));
+    if let Some(secs) = cfg.opts.bench {
+        commands.insert_resource(Bench::new(secs, &cfg.opts.bench_path));
     }
     commands.spawn(Camera2d);
     commands.spawn((
@@ -1005,6 +953,77 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
         BackgroundColor(Color::srgba(0.08, 0.08, 0.08, 0.85)),
         Node { position_type: PositionType::Absolute, top: px(10), left: px(10), padding: UiRect::all(px(10)), ..default() },
     ));
+}
+
+impl Controls {
+    /// A scene's initial controls: its camera and exposure, with the command line's overrides.
+    pub fn new(cfg: &ViewerConfig) -> Self {
+        ROOM.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut c = cfg.camera;
+        if let Some(eye) = c.eye {
+            let d = eye - c.target;
+            c.dist = d.length().max(1e-3);
+            c.yaw = d.x.atan2(d.z);
+            c.pitch = (d.y / c.dist).clamp(-1.0, 1.0).asin();
+        }
+        let o = &cfg.opts;
+        let (yaw, pitch, dist) = (o.yaw.unwrap_or(c.yaw), o.pitch.unwrap_or(c.pitch), o.dist.unwrap_or(c.dist));
+        // fly camera unless `--cam orbit`; both start from the scene's eye and direction
+        let fly = o.cam.as_deref() != Some("orbit");
+        Controls {
+            light_on: o.light.unwrap_or(true),
+            bounce: o.bounce.unwrap_or(true),
+            temporal: o.temporal.unwrap_or(0.0),
+            direct: true,
+            gi: true,
+            textures: true,
+            expo: cfg.exposure,
+            yfov: cfg.camera.yfov,
+            flare: true,
+            flare_i: 1.0,
+            flare_blades: 3,
+            taa: true,
+            probes: o.probes.unwrap_or(-1),
+            probe_age: false,
+            debug: o.debug.unwrap_or(0),
+            refl: !o.no_refl,
+            near: o.near.unwrap_or(1),
+            near_rays: o.near_rays.unwrap_or(4),
+            near_res: o.near_res.unwrap_or(2),
+            history: true,
+            near_hist: NEAR_HIST_DEFAULT,
+            primary_sdf: o.primary_sdf,
+            lod: o.lod.unwrap_or(true),
+            lod_px: o.lod_px.unwrap_or(PROBE_PX),
+            lod_rr: o.lod_rr.unwrap_or(0),
+            lod_vis: o.lod_vis.unwrap_or(4),
+            lod_rate: o.lod_rate.unwrap_or(2.0),
+            lod_hit_c0: o.lod_hit_c0,
+            movers: o.movers.unwrap_or(true),
+            mover_contact: o.mover_contact.unwrap_or(0.0),
+            freeze: false,
+            hud: !cfg!(target_arch = "wasm32"), // web: the page shows its own HUD
+            view: o.view.unwrap_or(0),
+            diff_abs: o.diff_abs,
+            diff_scale: o.diff_scale.unwrap_or(0.25),
+            split: o.split.unwrap_or(0.5),
+            split_drag: false,
+            time_frozen: o.freeze_time,
+            fly,
+            target: c.target,
+            pivot: cfg.pivot,
+            centre: cfg.pivot,
+            eye: c.target + dir_of(yaw, pitch) * dist,
+            speed: (cfg.diag / 12.0).max(0.5),
+            yaw,
+            pitch,
+            dist,
+            max_dist: c.max_dist.unwrap_or((dist * 1.05).max(0.5)),
+            drag: None,
+            last_time: 0.0,
+            start: true,
+        }
+    }
 }
 
 fn keys(

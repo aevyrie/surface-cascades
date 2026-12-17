@@ -218,6 +218,18 @@ cargo install wasm-bindgen-cli --version 0.2.130   # must match Cargo.lock's was
 Open <http://localhost:8080/web/?scene=cornell> in a browser with WebGPU. `./web/build.sh --no-serve` only builds.
 The page loads the wasm with a build id in its URLs, so a rebuilt pkg is never mixed with a cached one.
 
+The page initialises the wasm once and passes it each scene to load (`rc_load`, the scene's settings as a URL
+query): the first load starts the app, later ones replace the scene in the running app without a page reload
+(`src/loader.rs`: the scene's resources, glTF animation and GPU state go, the window and GPU device stay). The scene
+list is `pkg/catalog.json`, which `web/build.sh` writes from the wasm's `rc_catalog` (`web/catalog.mjs`, node), so it
+shows at once, and stays when WebGPU is missing or the renderer fails; the panel then says why.
+
+A page can set defaults on its root element: `data-args="scene=cornell"` (settings the URL's parameters override,
+e.g. a hosted copy's starting scene), `data-asset-base="."` (scene files relative to the page rather than the site
+root) and `data-glb-json` (a host that doesn't serve .glb files: each scene as base64 in
+`assets/scenes/<name>.glb.json`, split into `<name>.glb.<i>.json` parts above the host's file size limit; written
+by `python3 web/glb_json.py <out> [MiB]`).
+
 **Deploy.** `.github/workflows/web.yml` builds the site with `./web/dist.sh` and pushes it to the `web-dist`
 branch on pushes to main that touch `src/`, `web/`, `assets/scenes/` or the Cargo files (a newer push cancels a running build).
 Netlify publishes that branch as is.
