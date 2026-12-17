@@ -1,4 +1,4 @@
-//! GPU side of the per-mesh fields: the field atlas and data (group 0, bindings 15-17), mesh-mover poses, the skin
+//! GPU side of the per-mesh fields: the field brick pool and data (group 0, bindings 15-17), mesh-mover poses, the skin
 //! volume, and the sparse camera-centred SDF clipmap that rays march (shaders/sdf_clip.wgsl).
 //!
 //! Clipmap levels L = 0..NL-1: windows of NB³ bricks of 8³ voxels of h_L = h0·2^L, stored toroidally (world brick b
@@ -223,9 +223,9 @@ impl FieldGpu {
         let Some(init) = init else {
             let pool = device.create_texture_with_data(
                 queue,
-                &tex3d_desc("field atlas", [1, 1, 1], wgpu::TextureFormat::Rg16Float, wgpu::TextureUsages::empty()),
+                &tex3d_desc("field bricks", [1, 1, 1], wgpu::TextureFormat::Rg8Unorm, wgpu::TextureUsages::empty()),
                 Default::default(),
-                &[0, 0, 0, 0],
+                &[0, 0],
             );
             return Self {
                 u: uniform_init(device, "sdf u", &uni),
@@ -246,12 +246,12 @@ impl FieldGpu {
         let g = lib.gpu_data();
         let pool = device.create_texture_with_data(
             queue,
-            &tex3d_desc("field atlas", g.dims.map(|d| d as u32), wgpu::TextureFormat::Rg16Float, wgpu::TextureUsages::empty()),
+            &tex3d_desc("field bricks", g.dims.map(|d| d as u32), wgpu::TextureFormat::Rg8Unorm, wgpu::TextureUsages::empty()),
             Default::default(),
-            bytemuck::cast_slice(&g.atlas),
+            bytemuck::cast_slice(&g.pool),
         );
         let data = storage_init(device, "field data", &g.data);
-        uni.f_off = [g.off[0], g.off[1], 0, 0];
+        uni.f_off = g.off;
         uni.f_pool = [1.0 / g.dims[0] as f32, 1.0 / g.dims[1] as f32, 1.0 / g.dims[2] as f32, 0.0];
         let first_skin = init.movers.iter().position(|m| m.skin).unwrap_or(init.movers.len());
         assert!(init.movers[first_skin..].iter().all(|m| m.skin), "skin segments must be the last mesh movers");

@@ -4,8 +4,8 @@ struct SdfU {
   clip_lv: array<vec4f, 8>,   // clipmap level: voxel h, window origin (world voxels, a multiple of the brick)
   clip: vec4f,                // levels, bricks per window axis, movers in the clipmap (1/0), cap (voxels)
   clip_pool: vec4f,           // brick pool (sdf_clip.wgsl): 1 / texels per axis
-  f_off: vec4i,               // data offsets (vec4 units): instances, fields
-  f_pool: vec4f,              // 1 / atlas dims (texels)
+  f_off: vec4i,               // data offsets (vec4 units): instances, fields; the brick pool's slots along x, y
+  f_pool: vec4f,              // 1 / brick pool dims (texels)
   mv_n: vec4u,                // mesh movers, first skin segment (movers [y, x) are a skinned mesh's segments), the
                               // segments' largest offset from the skinned mesh (f32 bits), 1 if a rigid mover is a
                               // direct light
@@ -14,26 +14,55 @@ struct SdfU {
   mv: array<vec4f, 160>,      // per mover: local-from-world rows (3), (world centre, bounding-sphere radius of the triangles; < 0 = off), (field, material, 1 if a direct light, how far any of its points moved since the last frame: 0 if it didn't)
 }
 @group(0) @binding(15) var<uniform> su: SdfU;
-@group(0) @binding(16) var f_pool: texture_3d<f32>;               // field atlas, RG16Float: distance, material id
+@group(0) @binding(16) var f_pool: texture_3d<f32>;               // field brick pool, RG8Unorm: distance, palette index
 @group(0) @binding(17) var<storage, read> f_data: array<vec4f>;
 @group(0) @binding(19) var skin_vol: texture_3d<f32>;            // R: the skin segments' distance (skin_vol.wgsl)
 
-// field f at local q -> distance; mc.xyz = the atlas texel of the nearest voxel (field_mat)
-fn field_d(f: i32, q: vec3f, mc: ptr<function, vec4i>) -> f32 {
-  let fo = su.f_off.y + 3 * f;
-  return field_dh(f_data[fo], f_data[fo + 1], f_data[fo + 2], q, mc);
+// Per-mesh fields (fields.rs): sparse bricks of 8³ cells in a narrow band of the surface, each a slot of 9³ texels in
+// the brick pool, found through the field's brick table; empty bricks read a coarse grid's bound. Per field FH vec4s
+// of f_data (fields.rs gpu_data): a = (box corner, voxel h), b = (brick table element, band, palette element, empty
+// floor), c = (samples per axis), d = (coarse voxel, coarse range, first coarse slot, coarse error), e = (coarse
+// samples per axis).
+const FH: i32 = 5;
+fn f_elem(i: i32) -> f32 { return f_data[i >> 2u][i & 3]; }
+// slot s's corner texel in the pool
+fn f_slot(s: i32) -> vec3f {
+  let px = su.f_off.z; let py = su.f_off.w;
+  return vec3f(f32(s % px), f32((s / px) % py), f32(s / (px * py))) * 9.;
 }
-// field_d from the field's header (fields.rs gpu_data): a = (box corner, voxel h), b = atlas offset, c = voxels per
-// axis. Trilinear between voxel centres (one filtered read), and outside them max(o, |d| - o) at the nearest point
-// l of their box (o = |q - l|): a lower bound, continuous with the inside.
-fn field_dh(a: vec4f, b: vec4f, c: vec4f, q: vec3f, mc: ptr<function, vec4i>) -> f32 {
+// slot s's distance channel at t (0 ..= 8 per axis; one filtered read); mc = the nearest texel, palette element
+fn f_read(s: i32, t: vec3f, pal: f32, mc: ptr<function, vec4i>) -> f32 {
+  let so = f_slot(s);
+  *mc = vec4i(vec3i(so + t + .5), i32(pal));
+  return textureSampleLevel(f_pool, sdf_samp, (so + t + .5) * su.f_pool.xyz, 0.).r;
+}
+// field f at local q -> distance; mc = its nearest texel and palette (field_mat). Trilinear between samples, and
+// outside them max(o, |d| - o) at the nearest point l of their box (o = |q - l|): a lower bound, continuous with the
+// inside.
+fn field_d(f: i32, q: vec3f, mc: ptr<function, vec4i>) -> f32 {
+  let fo = su.f_off.y + FH * f;
+  let a = f_data[fo]; let b = f_data[fo + 1]; let c = f_data[fo + 2];
   let g = (q - a.xyz) / a.w - .5;
   let l = clamp(g, vec3f(0.), c.xyz - 1.); let o = length(g - l) * a.w;
-  let d = textureSampleLevel(f_pool, sdf_samp, (b.xyz + l + .5) * su.f_pool.xyz, 0.).r;
-  *mc = vec4i(vec3i(b.xyz + l + .5), 0);
+  let nb = vec3i(c.xyz - 1.) / 8;
+  let bi = min(vec3i(l / 8.), nb - 1);
+  let e = f_elem(i32(b.x) + bi.x + nb.x * (bi.y + nb.y * bi.z));
+  var d: f32;
+  if (e >= 0.) {
+    d = (f_read(i32(e), l - vec3f(bi * 8), b.z, mc) * 2. - 1.) * b.y;
+  } else {
+    // an empty brick: the coarse grid's magnitude less its error, at least the floor, with the brick's sign
+    let cd = f_data[fo + 3]; let ce = f_data[fo + 4];
+    let gc = (l + .5) * a.w / cd.x - .5;
+    let lc = clamp(gc, vec3f(0.), ce.xyz - 1.);
+    let cnb = vec3i(ce.xyz - 1.) / 8;
+    let cb = min(vec3i(lc / 8.), cnb - 1);
+    let dc = f_read(i32(cd.z) + cb.x + cnb.x * (cb.y + cnb.y * cb.z), lc - vec3f(cb * 8), b.z, mc) * cd.y;
+    d = select(-1., 1., e > -1.5) * max(b.w, dc - cd.w - length(gc - lc) * cd.x);
+  }
   return select(d, max(o, abs(d) - o), o > 0.);
 }
-fn field_mat(mc: vec4i) -> f32 { return textureLoad(f_pool, mc.xyz, 0).g; }
+fn field_mat(mc: vec4i) -> f32 { return f_elem(mc.w + i32(round(textureLoad(f_pool, mc.xyz, 0).g * 255.))); }
 // instance i: local point q, returns its field
 fn inst_local(i: i32, p: vec3f, q: ptr<function, vec3f>) -> i32 {
   let o = su.f_off.x + 4 * i; let r0 = f_data[o]; let r1 = f_data[o + 1]; let r2 = f_data[o + 2];
@@ -78,7 +107,7 @@ const SKIN_SPHERE: f32 = .25;
 const SKIN_BAND: f32 = .125;
 // distance from a local point to field f's box (0 inside)
 fn field_box(f: i32, q: vec3f) -> f32 {
-  let fo = su.f_off.y + 3 * f; let a = f_data[fo]; let c = f_data[fo + 2];
+  let fo = su.f_off.y + FH * f; let a = f_data[fo]; let c = f_data[fo + 2];
   return length(q - a.xyz - clamp(q - a.xyz, vec3f(0.), c.xyz * a.w));
 }
 fn skin_segment(i: u32, p: vec3f, r: ptr<function, vec2f>) {
