@@ -1,11 +1,21 @@
 #!/usr/bin/env bash
-# Build the web version and stage the deployable site in dist/ (index.html, app.js, pkg/). CI deploys dist/ to
-# the web-dist branch, which Netlify publishes (.github/workflows/web.yml). The scenes' glbs (assets/scenes/*.glb, committed) go to dist/assets/scenes, where the app fetches them.
+# Build the web version and stage the deployable site in dist/ (index.html, app.js, pkg/, assets/scenes/). CI deploys
+# dist/ to the web-dist branch, which Netlify publishes (.github/workflows/web.yml). The scenes' glbs
+# (assets/scenes/*.glb, committed) and their baked per-mesh fields (assets/scenes/fields, baked here by the native
+# build: `surface-rc --bake-fields`) go to dist/assets/scenes, where the app fetches them.
+#   ./web/dist.sh             build the wasm, bake the fields, stage
+#   ./web/dist.sh --prebuilt  stage web/pkg and assets/scenes/fields as they are (CI builds them in parallel jobs)
 set -euo pipefail
 cd "$(dirname "$0")/.."
-./web/build.sh --no-serve
+if [[ "${1:-}" != "--prebuilt" ]]; then
+  ./web/build.sh --no-serve
+  cargo build --profile ci
+  ./target/ci/surface-rc --bake-fields
+fi
+ls assets/scenes/fields/*.sdf.ktx2 > /dev/null || { echo "no baked fields in assets/scenes/fields"; exit 1; }
 rm -rf dist && mkdir -p dist
 cp web/index.html web/app.js web/netlify.toml dist/
 cp -r web/pkg dist/pkg
-mkdir -p dist/assets/scenes
+mkdir -p dist/assets/scenes/fields
 cp assets/scenes/*.glb dist/assets/scenes/
+cp assets/scenes/fields/*.sdf.ktx2 dist/assets/scenes/fields/

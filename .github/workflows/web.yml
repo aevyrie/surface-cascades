@@ -21,6 +21,7 @@ permissions:
   contents: write
 
 jobs:
+  # The web build (wasm); the site is staged and published by `publish` once the fields are baked.
   deploy:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -45,8 +46,75 @@ jobs:
       - name: wasm-opt (binaryen)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends binaryen
 
-      - name: Build and stage the site
-        run: ./web/dist.sh
+      - name: Build
+        run: ./web/build.sh --no-serve
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-pkg
+          path: web/pkg
+          retention-days: 1
+
+  # The scenes' per-mesh fields, baked ahead of time (src/field_asset.rs; the app loads them and bakes nothing), in
+  # parallel with the web build. The native build is the smoke test's, which runs it.
+  bake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-ci
+
+      - name: System packages (build deps)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev libwayland-dev libxkbcommon-dev libasound2-dev
+
+      - name: Build
+        run: cargo build --profile ci
+
+      # The files are named by what they are baked from: the last run's are restored, the bake adds the ones that
+      # changed and removes the ones no scene uses any more
+      - uses: actions/cache@v4
+        with:
+          path: assets/scenes/fields
+          key: fields-${{ github.sha }}
+          restore-keys: fields-
+
+      # prints each scene's bake time and file sizes
+      - name: Bake the fields
+        run: ./target/ci/surface-rc --bake-fields
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fields
+          path: assets/scenes/fields
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native
+          path: target/ci/surface-rc
+          retention-days: 1
+
+  publish:
+    needs: [deploy, bake]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-pkg
+          path: web/pkg
+      - uses: actions/download-artifact@v4
+        with:
+          name: fields
+          path: assets/scenes/fields
+
+      - name: Stage the site
+        run: ./web/dist.sh --prebuilt
 
       # Netlify publishes the web-dist branch as is (no build on Netlify, no deploy token)
       - name: Publish to the web-dist branch
@@ -58,33 +126,37 @@ jobs:
           force_orphan: true
 
   # Pipeline-creation smoke test: a few headless frames of the scenes on a software Vulkan adapter
-  # (lavapipe). Native runs are constrained to the browser's WebGPU limits (main.rs web_limits) and exit non-zero on
-  # a render error, so a pipeline the web build can't create fails here. The shaders keep naga's runtime checks
-  # (WGSL_CHECKED, shader-registry): every WebGPU implementation applies them, so these are the shaders the web build
-  # runs; lavapipe crashes on the unchecked near-trace shader, whose loops lack the bounding naga adds.
+  # (lavapipe), from the baked fields. Native runs are constrained to the browser's WebGPU limits (main.rs web_limits)
+  # and exit non-zero on a render error, so a pipeline the web build can't create fails here. The shaders keep naga's
+  # runtime checks (WGSL_CHECKED, shader-registry): every WebGPU implementation applies them, so these are the shaders
+  # the web build runs; lavapipe crashes on the unchecked near-trace shader, whose loops lack the bounding naga adds.
   smoke:
+    needs: bake
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
         with:
-          shared-key: native-ci
+          name: native
+          path: target/ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: fields
+          path: assets/scenes/fields
 
-      - name: System packages (build deps, software Vulkan)
+      - name: System packages (the build's libraries, software Vulkan)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev libwayland-dev libxkbcommon-dev libasound2-dev mesa-vulkan-drivers
-
-      - name: Build
-        run: cargo build --profile ci
 
       - name: Render
         env:
           WGPU_BACKEND: vulkan
           WGSL_CHECKED: "1"
         run: |
+          chmod +x target/ci/surface-rc
           for s in cornell test-room gi-showcase house; do
-            ./target/ci/surface-rc --scene "$s" --hud 0 --frames 2 --headless-res 320x200 --watchdog 600 --shot "/tmp/$s.png" || { echo "::error::$s failed"; exit 1; }
+            ./target/ci/surface-rc --scene "$s" --hud 0 --frames 2 --headless-res 320x200 --watchdog 600 --shot "/tmp/$s.png" 2>&1 | tee "/tmp/$s.log"
+            test "${PIPESTATUS[0]}" -eq 0 || { echo "::error::$s failed"; exit 1; }
+            # the fields came from the bake job: none is baked here
+            ! grep -q "were missing" "/tmp/$s.log" || { echo "::error::$s baked fields at load"; exit 1; }
           done

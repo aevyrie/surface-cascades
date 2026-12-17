@@ -63,6 +63,7 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 |---|---|
 | `scenes/*.rs` | scenes: CPU SDF + WGSL (`scene_static`, `scene_dynamic`, `material`, `is_direct_light`, `sky`) + per-frame uniforms; `scene_lib.wgsl` shapes and ops |
 | `sdf.rs`, `bake.rs`, `fields.rs`, `clipmap.rs`, `mesh.rs` | SDF providers: baked volume, analytic, hybrid, brick fields, clipmaps; glTF loading and CPU bake |
+| `field_asset.rs` | per-mesh fields baked ahead of time (KTX2 files), read as the scene's glb is |
 | `snapper.rs`, `linker.rs` | probe placement on surfaces; parent links |
 | `solver.rs`, `lod.rs` | cascades (one compute dispatch per dependency wave of level entries, all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
 | `taa.rs` | temporal antialiasing: jittered primary visibility resolved with reprojection and a neighbourhood clip |
@@ -234,7 +235,17 @@ root) and `data-glb-json` (a host that doesn't serve .glb files: each scene as b
 `assets/scenes/<name>.glb.json`, split into `<name>.glb.<i>.json` parts above the host's file size limit; written
 by `python3 web/glb_json.py <out> [MiB]`).
 
-**Deploy.** `.github/workflows/web.yml` builds the site with `./web/dist.sh` and pushes it to the `web-dist`
+**Baked fields.** Mesh scenes' per-mesh distance fields are baked ahead of time, not in the app:
+`cargo run --release -- --bake-fields [scene ...]` writes each one that is missing to `assets/scenes/fields/` (one
+KTX2 file per field: its narrow-band bricks and coarse grid, RG8Unorm, Zstandard supercompressed, named by a hash of
+everything its bake reads: a changed glb, scene setting or bake code names a new file, so a file is never stale) and
+prints each scene's bake time and sizes; baking every scene removes the files none uses. The app reads them as it
+reads the scene's glb (one file per distinct field, however many instances place it). A missing file stops the web
+load with its name; natively the app bakes it before it starts, with a warning. `./web/dist.sh` bakes them and ships
+them with the glbs.
+
+**Deploy.** `.github/workflows/web.yml` builds the site with `./web/dist.sh` (the wasm build and the native field
+bake in parallel jobs) and pushes it to the `web-dist`
 branch on pushes to main that touch `src/`, `web/`, `assets/scenes/` or the Cargo files (a newer push cancels a running build).
 Netlify publishes that branch as is.
 
@@ -250,8 +261,8 @@ Netlify publishes that branch as is.
   light and emission; the probes keep updating, so turning it back on is immediate.
 - **Scripting.** `window.rc.set(key, value)`, `rc.state()` (JSON), `rc.catalog()`.
 - **Headless screenshots.** `node web/shot.mjs '<query>' out.png [seconds]` drives headless Chrome over DevTools.
-- **Limits.** 10 storage buffers per shader stage (group 0 is packed to fit, natively too); no threads (bakes and
-  probe placement are single-threaded); no filesystem (no bench, shots or dumps); browser shader checks cost about
+- **Limits.** 10 storage buffers per shader stage (group 0 is packed to fit, natively too); no threads (probe
+  placement is single-threaded); no filesystem (no bench, shots or dumps); browser shader checks cost about
   1.5–2× on the view pass.
 
 ## Scenes
