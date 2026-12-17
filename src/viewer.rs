@@ -103,9 +103,9 @@ pub struct ViewPasses {
     /// screen-tile shadow clearance (view.wgsl tile_main, tile_light_main, tile_mask_main), compiled with the first view
     /// pipeline of each A/B variant
     tile_pipe: [Option<[Pipe<wgpu::ComputePipeline>; 3]>; 2],
-    /// in-process A/B (env VIEW_AB='from=>to' source substitution and/or VIEW_WG_B=XxY): odd frames run the B
-    /// pipeline, timed as "view B", so both variants see the same clocks and GPU contention
-    view_ab: Option<(String, String, (u32, u32))>,
+    /// in-process A/B (env VIEW_AB='from=>to' source substitutions, several joined by '&&&', and/or VIEW_WG_B=XxY):
+    /// odd frames run the B pipeline, timed as "view B", so both variants see the same clocks and GPU contention
+    view_ab: Option<(Vec<(String, String)>, (u32, u32))>,
     view_b: bool,
     view_src: ViewSrc,
     view_key: (u32, u32),
@@ -216,9 +216,9 @@ impl ViewPasses {
         let raster = raster_pass;
         Self { view_layout, ov_layout, view_pipes: Default::default(), near_pipe: None, tile_pipe: [None, None], view_src, view_key: (0, 0), view_b: false, view_ab: {
             let wg = |v: &str| std::env::var(v).ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)) });
-            let sub = std::env::var("VIEW_AB").ok().map(|s| { let (a, b) = s.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) });
+            let sub = std::env::var("VIEW_AB").ok().map(|s| s.split("&&&").map(|p| { let (a, b) = p.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) }).collect::<Vec<_>>());
             let wb = wg("VIEW_WG_B");
-            (sub.is_some() || wb.is_some()).then(|| { let (a, b) = sub.unwrap_or_default(); (a, b, wb.or(wg("VIEW_WG")).unwrap_or((8, 8))) })
+            (sub.is_some() || wb.is_some()).then(|| (sub.unwrap_or_default(), wb.or(wg("VIEW_WG")).unwrap_or((8, 8))))
         }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1, flare: crate::flare::Flare::new(device), taa: crate::taa::Taa::new(device), sh_count: vskip & 256 != 0 }
     }
 
@@ -236,11 +236,11 @@ impl ViewPasses {
                 continue;
             }
             let t0 = bevy::platform::time::Instant::now();
-            let wg = if b { self.view_ab.as_ref().unwrap().2 } else { self.view_wg };
+            let wg = if b { self.view_ab.as_ref().unwrap().1 } else { self.view_wg };
             let (base, ab) = (self.view_src.clone(), self.view_ab.clone().filter(|_| b));
             let source = std::sync::Arc::new(move || {
                 let mut s = base().replace(WG0, &format!("@compute @workgroup_size({}, {})", wg.0, wg.1));
-                if let Some((from, to, _)) = ab.as_ref().filter(|(from, _, _)| !from.is_empty()) {
+                for (from, to) in ab.iter().flat_map(|ab| &ab.0).filter(|(from, _)| !from.is_empty()) {
                     assert!(s.contains(from.as_str()), "VIEW_AB: '{from}' not found in the view source");
                     s = s.replace(from.as_str(), to);
                 }
@@ -435,7 +435,7 @@ impl ViewPasses {
             pass.set_pipeline(&pipe);
             pass.set_bind_group(0, &solver.g0, &[]);
             pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
-            let wg = if b { self.view_ab.as_ref().unwrap().2 } else { self.view_wg };
+            let wg = if b { self.view_ab.as_ref().unwrap().1 } else { self.view_wg };
             pass.dispatch_workgroups(t.res.x.div_ceil(wg.0), t.res.y.div_ceil(wg.1), 1);
         }
         if let (1, 2.., true, Some(pipe)) = (f.near, f.near_res, f.history, self.near_pipe.as_ref().and_then(Pipe::get)) {

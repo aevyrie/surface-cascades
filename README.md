@@ -81,7 +81,11 @@ Shaders are assembled from `common + fields + scene_lib + scene WGSL + sdf provi
 `src/shaders`; release and web builds also embed them (used without the source tree, and when a file on disk
 doesn't build at startup). Interactive native runs watch the files: saving a `.wgsl` file rebuilds the pipelines
 that read it within about half a second. A file that fails to compile keeps the last good pipeline and prints the
-error in the terminal and the HUD.
+error in the terminal and the HUD. The sources don't depend on the scene beyond its WGSL, which glTF scenes share
+(lights, sky, skins and the direct-light voxel box are uniforms): one per combination of two features (movers,
+surfaces that are direct lights), so all glTF scenes compile at most four sets of pipelines; pipes are kept per
+process by label and source, and a scene loaded after another reuses them, as the browser's shader cache does across
+page loads.
 
 ## Development
 
@@ -205,7 +209,7 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   shadows.
 - `./reftest.sh` checks the reference is bit-identical across `--sdf` modes and resolutions.
 - `./ab.sh` interleaves whole runs for timing A/Bs; `VIEW_AB='from=>to'` compiles a B view pipeline from a text
-  substitution and alternates it frame by frame (same clocks and contention).
+  substitution (several joined by `&&&`) and alternates it frame by frame (same clocks and contention).
 
 ## Web build (wasm32 + WebGPU)
 
@@ -327,9 +331,10 @@ picks a phase.
   (debug view, primary mode) and compiled on first use, as are the reference views' and the probe overlay's passes
   (`Pipe::lazy`). Natively each module is compacted to what its entry points reach before the driver compiles it.
   Each compile logs its time; `COLD_SHADERS=1` bypasses the driver's shader cache, so the times are those of a first
-  run. The web page's status line counts the compiles the browser has finished.
-- `STATIC_LIGHTS`: at startup a one-invocation pass checks whether any static material is a direct light; when none
-  is, soft shadows skip material lookups.
+  run (`COLD_SHADERS=<tag>`: bypasses it the first time the tag is used, for a second scene compiled after a first).
+  The web page's status line counts the compiles the browser has finished.
+- Static lights (`frame.light_vox`): when no static material is a direct light (the scene's `direct_ids`), soft
+  shadows skip material lookups.
 - Light visibility cache (`light_vis.wgsl`): each cascade-0 probe proves which lights static geometry blocks for every
   point within one spacing of it, and shading points skip those lights' shadow marches (the march would return 0).
   Bits tested before a light last moved are ignored. Every probe also caches each light's shadow factor at its

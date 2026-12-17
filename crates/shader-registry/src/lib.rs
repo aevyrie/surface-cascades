@@ -13,8 +13,12 @@
 //! is built from the embedded copies instead, with a warning; without embedded copies it stays empty (its pass is
 //! skipped) until the files build.
 //!
-//! A pipe made with [`Pipe::lazy`] composes and compiles on its first [`Pipe::get`]: passes that only some settings
-//! use (debug views, the path-traced reference) cost nothing until they are shown.
+//! A pipe made with [`Pipe::lazy`] compiles on its first [`Pipe::get`]: passes that only some settings use (debug
+//! views, the path-traced reference) cost nothing until they are shown.
+//!
+//! Pipes are kept by label and composed source for the life of the process ([`CACHE`]): creating a pipe whose label
+//! and source match an earlier one's returns that pipe, compiled once, so loading another scene in the same process
+//! compiles only the sources it doesn't share with the scenes before it.
 //!
 //! Natively a module is handed to wgpu as naga IR with everything its entry points don't reach removed, so the
 //! backend compiler sees only the code the pipeline runs (the browser's WGSL compiler does the same itself).
@@ -113,7 +117,9 @@ fn compose(source: &(dyn Fn() -> String + Send + Sync), embedded: bool) -> (Resu
 /// them. Natively the WGSL is parsed and validated here and compacted to what its entry points reach (a source
 /// with an error goes to wgpu as WGSL, which reports it against the source text). Env `COLD_SHADERS=1` (native)
 /// renames the module's globals per process, so the driver's compiled-shader cache misses and the logged compile
-/// times are those of a first run.
+/// times are those of a first run; `COLD_SHADERS=<tag>` renames them by the tag, so the first process with a new tag
+/// compiles cold and later ones with the same tag find its compiles in the driver's cache (as a browser's shader cache
+/// serves a page's later loads).
 pub fn shader_module(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModule {
     #[cfg(not(target_arch = "wasm32"))]
     let source = match naga::front::wgsl::parse_str(source).ok().filter(|m| {
@@ -121,9 +127,12 @@ pub fn shader_module(device: &wgpu::Device, label: &str, source: &str) -> wgpu::
     }) {
         Some(mut m) => {
             naga::compact::compact(&mut m, naga::compact::KeepUnused::No);
-            if std::env::var("COLD_SHADERS").as_deref() == Ok("1") {
+            if let Some(tag) = std::env::var("COLD_SHADERS").ok().map(|t| t.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>()).filter(|t| !t.is_empty()) {
                 static SALT: OnceLock<String> = OnceLock::new();
                 let salt = SALT.get_or_init(|| {
+                    if tag != "1" {
+                        return format!("_c{tag}");
+                    }
                     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
                     format!("_c{}", t.as_nanos() % 1_000_000_007)
                 });
@@ -167,6 +176,14 @@ struct Slot<T> {
 /// A pipeline (or several built from one module) that is rebuilt when a shader file it reads changes.
 pub struct Pipe<T>(Arc<Slot<T>>);
 
+/// Every pipe by its label and composed source, for the life of the process: a pipe created with the label and
+/// source of one before it is that pipe, so a scene loaded later reuses the pipelines of the scenes before it
+/// instead of compiling them again. A label therefore names one way of building a pipeline from its module (entry
+/// points, layouts, targets): pipes built differently from the same source need labels of their own. Layouts are
+/// matched by content (equal bind group layouts are compatible), so a pipe's later users create their own.
+/// One device per process: the pipelines belong to the device of the pipe's first creation.
+static CACHE: Mutex<Option<HashMap<(String, String), Arc<dyn std::any::Any + Send + Sync>>>> = Mutex::new(None);
+
 impl<T: Clone + Send + 'static> Pipe<T> {
     /// The last pipeline that built successfully (None if no build has succeeded yet). A lazy pipe builds here
     /// the first time.
@@ -191,9 +208,7 @@ impl<T: Clone + Send + 'static> Pipe<T> {
         source: impl Fn() -> String + Send + Sync + 'static,
         build: impl Fn(&wgpu::Device, &wgpu::ShaderModule) -> T + Send + Sync + 'static,
     ) -> Self {
-        let pipe = Self::slot(label, source, build);
-        pipe.0.first_build(device);
-        pipe
+        Self::cached(device, label, source, build, false)
     }
 
     /// As [`Pipe::new`], built on the first [`Pipe::get`] instead of now.
@@ -203,8 +218,37 @@ impl<T: Clone + Send + 'static> Pipe<T> {
         source: impl Fn() -> String + Send + Sync + 'static,
         build: impl Fn(&wgpu::Device, &wgpu::ShaderModule) -> T + Send + Sync + 'static,
     ) -> Self {
+        Self::cached(device, label, source, build, true)
+    }
+
+    /// The pipe of this label and composed source from [`CACHE`], else a new one (built now, or on its first
+    /// [`Pipe::get`] when `lazy`), which joins the cache.
+    fn cached(
+        device: &wgpu::Device,
+        label: &str,
+        source: impl Fn() -> String + Send + Sync + 'static,
+        build: impl Fn(&wgpu::Device, &wgpu::ShaderModule) -> T + Send + Sync + 'static,
+        lazy: bool,
+    ) -> Self {
+        // a source that doesn't compose (a panic) isn't cached: its build reports the error
+        let key = compose(&source, false).0.ok().map(|text| (label.to_string(), text));
+        if let Some(k) = &key {
+            let hit = CACHE.lock().unwrap().as_ref().and_then(|c| c.get(k).cloned()).and_then(|s| s.downcast::<Slot<T>>().ok());
+            if let Some(slot) = hit {
+                #[cfg(not(target_arch = "wasm32"))]
+                println!("shader '{label}' from the pipeline cache");
+                return Self(slot);
+            }
+        }
         let pipe = Self::slot(label, source, build);
-        *pipe.0.pending.lock().unwrap() = Some(device.clone());
+        if lazy {
+            *pipe.0.pending.lock().unwrap() = Some(device.clone());
+        } else {
+            pipe.0.first_build(device);
+        }
+        if let Some(k) = key {
+            CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(k, pipe.0.clone());
+        }
         pipe
     }
 

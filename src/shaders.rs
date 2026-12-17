@@ -204,6 +204,9 @@ mod tests {
         }
         let sc = crate::scenes::find("furnace").unwrap();
         bad.extend(super::precedence_lint(sc.key, sc.wgsl));
+        for w in crate::scenes::gltf_scene::WGSL.iter().flatten() {
+            bad.extend(super::precedence_lint("glTF scenes", w));
+        }
         assert!(bad.is_empty(), "WGSL operator precedence:\n{}", bad.join("\n"));
     }
 }

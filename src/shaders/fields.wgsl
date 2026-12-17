@@ -64,10 +64,9 @@ fn inst_local(i: i32, p: vec3f, q: ptr<function, vec3f>) -> i32 {
 
 // Mesh movers, evaluated directly from their fields (scene WGSL calls this in scene_dynamic). In clipmap mode
 // with movers in the clipmap, map() sets sdf_in_map so they are not counted twice. The rigid movers (at most 8) come
-// first; the scene's skinned meshes, when it has any (SKIN, set per scene by solver.rs), are rigid segments after them,
-// read through the skin volume (sdf_skin).
+// first; the scene's skinned meshes, when it has any, are rigid segments after them, read through the skin volume
+// (sdf_skin, which returns at once without one).
 var<private> sdf_in_map: bool = false;
-const SKIN: bool = false;
 // sdf_movers_solid: only the movers that occlude (not the direct lights, which shadow marches step through)
 var<private> sdf_movers_solid: bool = false;
 // sdf_rigid_only: only the rigid movers (not the skin segments)
@@ -86,7 +85,7 @@ fn sdf_mesh_movers(p: vec3f) -> vec2f {
     var mc: vec4i; let d = field_d(i32(M.x), q, &mc);
     if (d < r.x) { r = vec2f(d, M.y); }
   }
-  if (SKIN && !sdf_rigid_only) { sdf_skin(p, &r); }
+  if (!sdf_rigid_only) { sdf_skin(p, &r); }
   return r;
 }
 

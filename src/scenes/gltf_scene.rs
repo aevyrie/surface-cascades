@@ -77,6 +77,48 @@ pub fn unload() {
     *PRESETS.lock().unwrap() = &[];
 }
 
+/// The WGSL of the glTF scenes: their geometry and materials are the mesh's (the SDF provider's sdf_baked and
+/// mesh_material, fields.wgsl's mesh movers), their sky and lights the scene uniforms' (`bind`): frame.params[0].xyz
+/// = the sky's radiance, frame.params[1..8] = a bit per material id (bit i % 32 of word i / 32) that is a direct
+/// light. One source per combination of two features, `WGSL[movers][lights]`: whether the scene has movers and
+/// whether any of its surfaces is a direct light. A source without a feature leaves its code out of every pass
+/// (evaluating no movers at run time costs about a tenth of the cascades', direct light's and view's time; shadow
+/// marches that can meet a light's surface about a sixth of direct light's), and each pipeline is compiled at most
+/// once per source for all scenes (shader_registry's pipe cache, the browser's shader cache).
+macro_rules! gltf_wgsl {
+    ($dynamic:literal, $light:literal) => {
+        concat!(
+            "fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }
+fn scene_dynamic(p: vec3f) -> vec2f { return ",
+            $dynamic,
+            "; }
+fn material(p: vec3f, id: f32) -> Material { return mesh_material(id); }
+fn is_direct_light(id: f32) -> bool {
+",
+            $light,
+            "
+}
+fn sky(d: vec3f) -> vec3f { return frame.params[0].xyz; }
+const MAX_LIGHT_ID: u32 = 896u;
+"
+        )
+    };
+    ($dynamic:literal) => {
+        [
+            gltf_wgsl!($dynamic, "  return false;"),
+            gltf_wgsl!(
+                $dynamic,
+                "  if (id < -.5 || id >= f32(MAX_LIGHT_ID) - .5) { return false; }
+  let i = u32(id + .5);
+  return ((bitcast<u32>(frame.params[1u + i / 128u][(i / 32u) % 4u]) >> (i % 32u)) & 1u) != 0u;"
+            ),
+        ]
+    };
+}
+pub const WGSL: [[&str; 2]; 2] = [gltf_wgsl!("vec2f(1e9, -1.)"), gltf_wgsl!("sdf_mesh_movers(p)")];
+/// material ids that can be direct lights: the bits of frame.params[1..8] (WGSL)
+const MAX_LIGHT_ID: usize = 896;
+
 /// Name of the first camera node an animation moves (its preset follows the animation).
 pub fn animated_camera() -> Option<String> {
     CAMERA_NODE.lock().unwrap().clone()
@@ -503,16 +545,12 @@ pub fn scene(spec: &str) -> Scene {
         let presets: Vec<(&'static str, CameraConfig)> = cams.iter().map(|(_, n, e, f, _, y, r)| (&*leak(n.clone()), orbit_at(*e, *f, *y, *r))).collect();
         *PRESETS.lock().unwrap() = presets.leak();
     }
-    let ids = if direct.is_empty() { "false".to_string() } else { direct.iter().map(|i| format!("abs(id - {i}.) < .5")).collect::<Vec<_>>().join(" || ") };
-    let dynamic = if movers.is_empty() { "vec2f(1e9, -1.)" } else { "sdf_mesh_movers(p)" };
-    let wgsl = leak(format!(
-        "fn scene_static(p: vec3f) -> vec2f {{ return sdf_baked(p); }}\n\
-         fn scene_dynamic(p: vec3f) -> vec2f {{ return {dynamic}; }}\n\
-         fn material(p: vec3f, id: f32) -> Material {{ return mesh_material(id); }}\n\
-         fn is_direct_light(id: f32) -> bool {{ return {ids}; }}\n\
-         fn sky(d: vec3f) -> vec3f {{ return vec3f({}, {}, {}); }}\n",
-        sky.x, sky.y, sky.z
-    ));
+    u.params[0] = sky.extend(0.0);
+    for &i in &direct {
+        assert!(i < MAX_LIGHT_ID, "{path}: direct light material {i}: the light ids are limited to {MAX_LIGHT_ID}");
+        let w = &mut u.params[1 + i / 128][(i / 32) % 4];
+        *w = f32::from_bits(w.to_bits() | 1 << (i % 32));
+    }
     println!("glTF scene {path}: camera {eye:?} -> {fw:?}, {} rect / {} sphere lights, direct ids {direct:?}, rects {:?}, spheres {:?}", u.lights.rects.len(), u.lights.spheres.len(), u.lights.rects, u.lights.spheres);
     let mover_defs: Vec<MoverDef> = movers
         .iter()
@@ -541,10 +579,11 @@ pub fn scene(spec: &str) -> Scene {
         camera: CameraConfig { bench: bench.leak(), ..orbit_at(eye, fw, yfov0, room0) },
         sdf: |_| 1e9,
         mesh: Some(MeshSpec { path, gltf_scene, scale: 1.0, offset: Vec3::ZERO, outside: &[], emissive_scale: 1.0, clip_voxel: None }),
-        wgsl,
+        wgsl: WGSL[!mover_defs.is_empty() as usize][!direct.is_empty() as usize],
         bind,
         sdf_voxel: None,
         movers: mover_defs,
         exposure,
+        direct_ids: direct,
     }
 }

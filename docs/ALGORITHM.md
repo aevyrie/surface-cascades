@@ -257,8 +257,8 @@ its field within 0.125 m of the field box, the box distance beyond 0.25 m, its b
 0.5 m from the sphere, and blended linearly across 0.125–0.25 m and 0.25–0.5 m (each a lower bound, so every blend
 is too). A pixel on the skinned mesh (the G-buffer marks it) starts its shadow rays and lookups farther out along the
 normal by the segments' largest vertex offset from the skinned mesh at the current pose (computed each frame from the
-joint matrices), so they start outside the segments. Scenes without skins compile none of this (`SKIN` in
-`fields.wgsl`, set per scene).
+joint matrices), so they start outside the segments. Scenes without skins skip all of this at the skin volume's
+check (`sdf_skin`: no volume).
 
 - **E12, joint approximation.** A segment moves rigidly with one joint, while the skinned surface near a joint
   blends several. Bending a joint by θ opens a wedge on the outside of the bend and overlaps the segments on the

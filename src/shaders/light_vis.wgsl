@@ -62,7 +62,7 @@ fn vis_plane(P: vec3f, rho: f32, rp: f32, l: vec3f, sun: bool, c: vec3f, R: f32,
       let q = x + dir * s;
       if (select(length(c - q) < R + e + .02, s > 30. - 2. * rho - e, sun)) { return false; }
       if (vis_dist(q) > -(e + 2.5 * tan_c * (s + 2. * rho + .05) + .06)) { return false; }
-      if (STATIC_LIGHTS && is_direct_light(shadow_static_id(q))) { return false; }
+      if (static_lights() && is_direct_light(shadow_static_id(q))) { return false; }
     }
   }
   return true;

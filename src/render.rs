@@ -238,6 +238,7 @@ fn prepare_gi(
         rects: [[0.0; 4]; 16],
         num_rects: [l.rects.len().min(4) as u32, 0, 0, 0],
         sun_ext: [(0.5 * l.sun_angle).tan(), 0.0, 0.0, 0.0],
+        light_vox: gi.solver.light_vox,
     };
     for (i, s) in l.spheres.iter().take(8).enumerate() {
         u.light_pos_r[i] = s.pos.extend(s.r).to_array();

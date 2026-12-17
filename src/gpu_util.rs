@@ -5,7 +5,7 @@ use wgpu::util::DeviceExt;
 
 pub use crate::shaders::{src, Pipe};
 
-/// Per-frame uniform, mirrors `struct Frame` in shaders/common.wgsl (912 bytes).
+/// Per-frame uniform, mirrors `struct Frame` in shaders/common.wgsl (944 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct FrameUniform {
@@ -46,6 +46,8 @@ pub struct FrameUniform {
     pub num_rects: [u32; 4],
     /// x = tan of the sun's angular radius
     pub sun_ext: [f32; 4],
+    /// Solver::light_vox
+    pub light_vox: [[i32; 4]; 2],
 }
 
 pub fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -239,7 +241,3 @@ pub fn dispatch_1d(pass: &mut wgpu::ComputePass, count: u32) {
     let y = groups.div_ceil(x);
     pass.dispatch_workgroups(x, y, 1);
 }
-
-/// WGSL module, without naga's runtime checks (bounds checks, forced loop bounding): they cost ~20% of the view
-/// pass on Metal. All shader loops here are bounded. Env `WGSL_CHECKED=1` restores them.
-pub use shader_registry::shader_module;

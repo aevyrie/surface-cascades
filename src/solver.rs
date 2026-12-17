@@ -21,28 +21,31 @@ use bevy::prelude::Resource;
 use bytemuck::{Pod, Zeroable};
 
 /// The shader prelude every GI pass builds on: common + fields + scene_lib + the scene's WGSL + the SDF provider +
-/// mover_common + lookup, specialized for this scene (STATIC_LIGHTS, SKIN, and the LIGHT_CUT override).
+/// mover_common + lookup (with the VIS_CACHE decision and the LIGHT_CUT override). It depends on the scene only
+/// through the scene's WGSL, which every glTF scene shares, so their pipelines are the same; what differs between
+/// them is data (scene uniforms, Solver::light_vox in the frame uniform, fields.wgsl's SdfU).
 #[derive(Clone)]
 pub struct Prelude {
     pub scene: &'static str,
     /// SDF provider file (shaders/sdf_*.wgsl)
     pub sdf: &'static str,
-    /// STATIC_LIGHTS (lookup.wgsl), decided by `static_lights`
-    pub static_lights: bool,
-    /// SKIN (fields.wgsl): the scene has skinned meshes (skin segments among its mesh movers)
-    pub skin: bool,
-    /// LIGHT_VOX (sdf_baked.wgsl): the box of baked voxels that can hold a direct light's id (`light_voxels`)
-    pub light_vox: [[i32; 3]; 2],
-    /// LIGHT_CELLS (sdf_baked.wgsl): the material texture flags the cells next to a direct light's id (`light_cells`)
-    pub light_cells: bool,
 }
 
 impl Prelude {
     /// The static distance never changes: not with clipmaps (their levels move with the camera) nor where the scene's
     /// static SDF reads the frame (animation).
     fn static_fixed(&self) -> bool {
-        let anim = self.scene.split("fn scene_static").nth(1).and_then(|s| s.split("\n}").next()).is_some_and(|b| b.contains("frame."));
-        self.sdf != "sdf_clip.wgsl" && !anim
+        // the body of scene_static: from its opening brace to the matching closing one
+        let body = self.scene.split_once("fn scene_static").and_then(|(_, r)| {
+            let r = &r[r.find('{')?..];
+            let mut depth = 0;
+            let end = r.char_indices().find(|&(_, c)| {
+                depth += (c == '{') as i32 - (c == '}') as i32;
+                depth == 0
+            })?;
+            Some(&r[..end.0])
+        });
+        self.sdf != "sdf_clip.wgsl" && !body.is_some_and(|b| b.contains("frame."))
     }
     /// The light visibility cache (lookup.wgsl, light_vis.wgsl) holds where the static distance never changes.
     pub fn vis_cache(&self) -> bool {
@@ -56,15 +59,8 @@ impl Prelude {
         self.static_fixed() && self.sdf != "sdf_hybrid.wgsl" && std::env::var("SEAM_CACHE").map_or(true, |v| v != "0")
     }
     pub fn text(&self) -> String {
-        const SL: &str = "const STATIC_LIGHTS: bool = true;";
         let s = [&*src("common.wgsl"), &src("entries.wgsl"), &src("fields.wgsl"), &src("scene_lib.wgsl"), self.scene, &src(self.sdf), &src("mover_common.wgsl"), &src("lookup.wgsl")].join("\n");
-        assert!(s.contains(SL), "STATIC_LIGHTS line missing from lookup.wgsl");
-        let s = s.replace(SL, &format!("const STATIC_LIGHTS: bool = {};", self.static_lights));
-        let [lo, hi] = self.light_vox;
-        let s = s.replace("const LIGHT_CELLS: bool = false;", &format!("const LIGHT_CELLS: bool = {};", self.light_cells));
-        let s = s.replace(LIGHT_VOX_ALL, &format!("const LIGHT_VOX: array<vec3i, 2> = array<vec3i, 2>(vec3i({}, {}, {}), vec3i({}, {}, {}));", lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]));
         let s = s.replace("const VIS_CACHE: bool = true;", &format!("const VIS_CACHE: bool = {};", self.vis_cache()));
-        let s = s.replace("const SKIN: bool = false;", &format!("const SKIN: bool = {};", self.skin));
         // LIGHT_CUT=x overrides the negligible-light cutoff (lookup.wgsl; 0 = every light, A/B)
         match std::env::var("LIGHT_CUT").ok().and_then(|v| v.parse::<f32>().ok()) {
             Some(c) => s.replace("const LIGHT_CUT: f32 = .004;", &format!("const LIGHT_CUT: f32 = {c:?};")),
@@ -73,9 +69,7 @@ impl Prelude {
     }
 }
 
-/// sdf_baked.wgsl's LIGHT_VOX line as written: every voxel may hold a direct light's id
-const LIGHT_VOX_ALL: &str = "const LIGHT_VOX: array<vec3i, 2> = array<vec3i, 2>(vec3i(0), vec3i(1073741824));";
-/// LIGHT_VOX: every voxel
+/// light_voxels: every voxel
 const VOX_ALL: [[i32; 3]; 2] = [[0; 3], [1 << 30; 3]];
 
 /// ring reset list (ring_reset.wgsl): the slot took back the cell it last held, with the same probe (rings.rs alloc)
@@ -125,6 +119,8 @@ pub struct SolverInit {
     /// baked SDF volume (mesh scenes) and mesh material table
     pub baked: Option<crate::sdf::BakedGpu>,
     pub mesh_mats: Vec<[f32; 8]>,
+    /// the material ids that are direct lights (Scene::direct_ids)
+    pub direct_ids: Vec<usize>,
     /// mesh scenes: raster G-buffer data for the viewer
     pub raster: Option<crate::raster::RasterData>,
     /// mover probes placed in their local frames (movers.rs)
@@ -167,7 +163,7 @@ pub fn cascade_info(scene: &Scene, levels: &[Level], nls: usize) -> Vec<CascadeI
 }
 
 pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet) -> SolverInit {
-    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, static_lights: true, skin: scene.movers.iter().any(|m| m.skin), light_vox: VOX_ALL, light_cells: false };
+    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl };
     let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
     let levels: Vec<Level> = (0..rings.entries.len()).map(|e| rings.level(e)).collect();
     let levels = &levels;
@@ -189,6 +185,7 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet)
         s0: levels[0].s,
         baked: sdf.baked,
         mesh_mats: sdf.mesh_mats,
+        direct_ids: scene.direct_ids.clone(),
         raster: sdf.raster,
         movers: Some(crate::movers::place(scene, &sdf.mover_sdfs, nls)).filter(|m| m.probes() > 0),
         fields: std::sync::Mutex::new(sdf.fields),
@@ -331,8 +328,12 @@ pub struct CascadeGpu {
 }
 
 pub struct Solver {
-    /// shader prelude, specialized (STATIC_LIGHTS) for this scene; every pass builds on it
+    /// shader prelude; every pass builds on it
     pub prelude: Prelude,
+    /// frame.light_vox (common.wgsl): the box of baked voxels that can hold a direct light's id (`light_voxels`), w =
+    /// whether a static surface can be a direct light, then whether the material texture flags the cells next to a
+    /// direct light's id (`light_cells`)
+    pub light_vox: [[i32; 4]; 2],
     pub cascades: Vec<CascadeGpu>,
     /// cascade dispatches, top-down
     waves: Vec<WaveGpu>,
@@ -420,9 +421,11 @@ pub struct Solver {
 
 impl Solver {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, init: &SolverInit) -> Self {
-        let ids = static_lights(device, queue, &init.prelude, init.mesh_mats.len());
+        let ids = static_lights(&init.direct_ids, init.mesh_mats.len());
         let cells = light_cells(init.baked.as_ref(), &ids);
-        let prelude = Prelude { static_lights: ids.iter().any(|&l| l), light_vox: light_voxels(init.baked.as_ref(), &ids), light_cells: cells.is_some(), ..init.prelude.clone() };
+        let [lo, hi] = light_voxels(init.baked.as_ref(), &ids);
+        let light_vox = [[lo[0], lo[1], lo[2], ids.iter().any(|&l| l) as i32], [hi[0], hi[1], hi[2], cells.is_some() as i32]];
+        let prelude = init.prelude.clone();
         let frame = uniform_init(device, "frame", &FrameUniform::zeroed());
         let g0_layout = layout(
             device,
@@ -826,6 +829,7 @@ impl Solver {
             n_total,
             grid: (init.dims[0], init.grid_min, init.s0),
             sdf_params,
+            light_vox,
             bias,
             t_max: (diag * 1.5).max(30.0),
             rings,
@@ -1332,56 +1336,19 @@ fn bake_static(
     queue.submit([enc.finish()]);
 }
 
-/// Which static ids are direct lights (STATIC_LIGHTS, lookup.wgsl: can a static surface be one? soft_shadow looks up
-/// the static material id only if so; LIGHT_VOX, `light_voxels`). Decided once with a one-invocation pass that runs the
-/// scene's own is_direct_light over every static id (mesh scenes: the material indices; analytic scenes: 0..999,
-/// dynamic ids start at 1000).
-fn static_lights(device: &wgpu::Device, queue: &wgpu::Queue, prelude: &Prelude, n_mesh_mats: usize) -> Vec<bool> {
-    if cfg!(target_arch = "wasm32") {
-        // the web can't block on a readback: keep the conservative (always correct) default, an id 0 that is a light
-        return vec![true];
-    }
+/// Which static ids are direct lights (frame.light_vox[0].w, lookup.wgsl static_lights(): can a static surface be
+/// one? soft_shadow looks up the static material id only if so; `light_voxels`, `light_cells`): of the scene's
+/// direct-light ids, the static ones (mesh scenes: the material indices; analytic scenes: 0..999, dynamic ids start at
+/// 1000).
+fn static_lights(direct_ids: &[usize], n_mesh_mats: usize) -> Vec<bool> {
     let n = if n_mesh_mats > 0 { n_mesh_mats } else { 1000 };
-    let prelude = Prelude { static_lights: true, ..prelude.clone() }.text();
-    let src = format!(
-        "{prelude}\n@group(3) @binding(0) var<storage, read_write> sl_out: array<u32>;\n\
-         @compute @workgroup_size(1) fn sl_main() {{ for (var i = 0u; i < {n}u; i++) {{ sl_out[i] = select(0u, 1u, is_direct_light(f32(i))); }} }}"
-    );
-    let module = crate::gpu_util::shader_module(device, "static lights", &src);
-    let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("static lights"),
-        layout: None,
-        module: &module,
-        entry_point: Some("sl_main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    let size = 4 * n as u64;
-    let out = device.create_buffer(&wgpu::BufferDescriptor { label: Some("static lights"), size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-    let rb = device.create_buffer(&wgpu::BufferDescriptor { label: Some("static lights rb"), size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &pipe.get_bind_group_layout(3),
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: out.as_entire_binding() }],
-    });
-    let mut enc = device.create_command_encoder(&Default::default());
-    {
-        let mut pass = enc.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipe);
-        pass.set_bind_group(3, &bg, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
-    }
-    enc.copy_buffer_to_buffer(&out, 0, &rb, 0, size);
-    queue.submit([enc.finish()]);
-    rb.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    let ids: Vec<bool> = bytemuck::cast_slice::<u8, u32>(&rb.slice(..).get_mapped_range().expect("static lights mapped")).iter().map(|&v| v != 0).collect();
+    let ids: Vec<bool> = (0..n).map(|i| direct_ids.contains(&i)).collect();
     let any = ids.iter().any(|&l| l);
     println!("static direct lights: {} ({} static ids checked)", if any { "yes (soft shadows look up static ids)" } else { "none (soft shadows skip id lookups)" }, n);
     ids
 }
 
-/// LIGHT_VOX (sdf_baked.wgsl): the box of voxel indices holding a direct light's id (`ids`, from static_lights), so
+/// frame.light_vox (sdf_baked.wgsl): the box of voxel indices holding a direct light's id (`ids`, from static_lights), so
 /// that shadow_static_id knows any point whose 8 voxels lie outside it is no light without reading them (and answers
 /// id 0, which then is none). Every voxel where the material ids are not on the CPU (baked on the GPU) or where id 0
 /// is a light (sdf_baked's id far from surfaces); ids past `ids` count as lights.
@@ -1406,7 +1373,7 @@ fn light_voxels(b: Option<&crate::sdf::BakedGpu>, ids: &[bool]) -> [[i32; 3]; 2]
     [lo, hi]
 }
 
-/// LIGHT_CELLS (sdf_baked.wgsl): the material ids to upload, with bit 31 set on voxel c where any of the 8 voxels
+/// frame.light_vox[1].w (sdf_baked.wgsl): the material ids to upload, with bit 31 set on voxel c where any of the 8 voxels
 /// c + {0, 1}^3 (clamped to the volume) holds a direct light's id (`ids`; ids past it count as lights). sdf_baked takes
 /// a point's id from those 8 voxels of the cell whose lowest voxel is c (clamped), so shadow_static_id knows a point
 /// whose cell has no flag is no light from one read. None (no flags) under the conditions `light_voxels` gives every
@@ -1439,7 +1406,7 @@ mod tests {
     fn vis_cache_only_for_a_fixed_static_field() {
         let fixed = "fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
-        let p = |scene, sdf| Prelude { scene, sdf, static_lights: true, skin: false, light_vox: super::VOX_ALL, light_cells: false }.vis_cache();
+        let p = |scene, sdf| Prelude { scene, sdf }.vis_cache();
         assert!(p(fixed, "sdf_baked.wgsl"));
         assert!(!p(moving, "sdf_analytic.wgsl"));
         assert!(!p(fixed, "sdf_clip.wgsl"));

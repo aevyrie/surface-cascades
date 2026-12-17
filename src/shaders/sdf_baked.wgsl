@@ -95,20 +95,18 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
 fn shadow_static_d(p: vec3f) -> f32 { return sdf_vol_d(p); }
 const SH_LIP: f32 = 1.;
 fn shadow_dyn(p: vec3f) -> vec2f { return scene_dynamic(p); }
-// The box of voxel indices that hold a direct light's id (solver.rs light_voxels; every voxel unless the CPU knows
-// them, and id 0 is no light where it is narrower).
-const LIGHT_VOX: array<vec3i, 2> = array<vec3i, 2>(vec3i(0), vec3i(1073741824));
-// Bit 31 of the material texture flags voxel c where one of c + {0, 1}^3 holds a direct light's id (solver.rs
-// light_cells; then id 0 is no light). Readers of the id mask it off.
-const LIGHT_CELLS: bool = false;
+// frame.light_vox[0].xyz, [1].xyz: the box of voxel indices that hold a direct light's id (solver.rs light_voxels;
+// every voxel unless the CPU knows them, and id 0 is no light where it is narrower).
+// frame.light_vox[1].w: bit 31 of the material texture flags voxel c where one of c + {0, 1}^3 holds a direct light's
+// id (solver.rs light_cells; then id 0 is no light). Readers of the id mask it off.
 // material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther). sdf_baked
-// takes it from one of the 8 voxels around p: where none of them lies in LIGHT_VOX, or their cell has no LIGHT_CELLS
-// flag, it is no light, and id 0 stands for it without reading them.
+// takes it from one of the 8 voxels around p: where none of them lies in the box, or their cell has no flag, it is no
+// light, and id 0 stands for it without reading them.
 fn shadow_static_id(p: vec3f) -> f32 {
   let b = vec3i(floor((p - frame.sdf_min.xyz) / frame.sdf_min.w - .5));
   let n = vec3i(textureDimensions(sdf_vol)) - 1;
-  if (any(clamp(b + 1, vec3i(0), n) < LIGHT_VOX[0]) || any(clamp(b, vec3i(0), n) > LIGHT_VOX[1])) { return 0.; }
-  if (LIGHT_CELLS && (textureLoad(sdf_mat, clamp(b, vec3i(0), n), 0).r & 0x80000000u) == 0u) { return 0.; }
+  if (any(clamp(b + 1, vec3i(0), n) < frame.light_vox[0].xyz) || any(clamp(b, vec3i(0), n) > frame.light_vox[1].xyz)) { return 0.; }
+  if (frame.light_vox[1].w != 0 && (textureLoad(sdf_mat, clamp(b, vec3i(0), n), 0).r & 0x80000000u) == 0u) { return 0.; }
   return sdf_baked(p).y;
 }
 

@@ -532,7 +532,7 @@ var<private> g_has_alb: bool = false;   // textured base colour from the G-buffe
 // mesh at this pose) of it: its secondary rays and lookups start that much farther out along the normal, outside the
 // segments, and it reads the world probes (near_indirect).
 var<private> g_skin: bool = false;
-fn skin_lift() -> f32 { if (!SKIN || !g_skin) { return 0.; } return bitcast<f32>(su.mv_n.z); }
+fn skin_lift() -> f32 { if (!g_skin) { return 0.; } return bitcast<f32>(su.mv_n.z); }
 fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
   var h: Hit; h.ok = false;
   if (PRIMARY == 1u) {
@@ -545,7 +545,7 @@ fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
   }
   let g = textureLoad(gb_pos, px, 0); let gn = textureLoad(gb_nrm, px, 0);
   if (gn.w <= 0.) { return h; }
-  h.p = g.xyz; h.n = gn.xyz; h.id = g.w; h.ok = true; g_skin = SKIN && gn.w > 1.5;
+  h.p = g.xyz; h.n = gn.xyz; h.id = g.w; h.ok = true; g_skin = gn.w > 1.5;
   let ga = textureLoad(gb_alb, px, 0); g_has_alb = ga.w > .5; g_alb = ga.rgb;
   return h;
 }
@@ -708,7 +708,7 @@ fn tile_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocatio
   if (inb) {
     let gn = textureLoad(gb_nrm, vec2i(gid.xy), 0);
     if (gn.w > 0.) {
-      g_skin = SKIN && gn.w > 1.5;
+      g_skin = gn.w > 1.5;
       let o = textureLoad(gb_pos, vec2i(gid.xy), 0).xyz + gn.xyz * px_lift();
       for (var i = 0; i < 3; i++) { atomicMax(&w_tlo[i], ~fkey(o[i])); atomicMax(&w_thi[i], fkey(o[i])); atomicAdd(&w_tn[i], i32(round(gn[i] * 1024.))); }
       atomicAdd(&w_tn[3], 1);

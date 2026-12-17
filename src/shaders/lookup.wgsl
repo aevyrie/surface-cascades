@@ -207,7 +207,7 @@ const VSKIP: u32 = 0u;
 var<private> g_sh_stat: vec4f = vec4f(0.);
 const SH_COUNT: bool = (VSKIP & 256u) != 0u;
 // can a static surface be a direct light (Solver::new decides per scene; false: no static id lookups in soft_shadow)
-const STATIC_LIGHTS: bool = true;
+fn static_lights() -> bool { return frame.light_vox[0].w != 0; }
 // Speed-ups over the simple loop (map() with steps capped at 0.5 m; VSKIP 32 selects it):
 // - the static distance is read without its material id (shadow_static_d); the id is looked up only where it could
 //   change the result (a static surface closer than both 1 cm and the current penumbra radius).
@@ -232,7 +232,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
       let ds = shadow_static_d(q);
       if (dyn.x - (t - t_e) <= ds) { dyn = shadow_dyn(q); t_e = t; if (SH_COUNT) { g_sh_stat.y += 1.; } }
       if (dyn.x - (t - t_e) <= ds) { h = dyn; }                                   // dynamic is (or may be) nearest
-      else if (STATIC_LIGHTS && ds < max(.01, res * tan_a * t)) { h = vec2f(ds, shadow_static_id(q)); if (SH_COUNT) { g_sh_stat.z += 1.; } }
+      else if (static_lights() && ds < max(.01, res * tan_a * t)) { h = vec2f(ds, shadow_static_id(q)); if (SH_COUNT) { g_sh_stat.z += 1.; } }
       else { h = vec2f(ds, -1e9); }                                               // id irrelevant (never a light)
     }
     var d = h.x;
@@ -701,7 +701,7 @@ fn tile_blocked(b: u32, c: vec3f, rho: f32, lift: f32, t0: f32) -> bool {
       // the later sample short of the ray's end, and the point past the march's start (.01)
       let fits = select(t + w < A.fend, f + w / A.Dn < A.fend && t * A.Dn / A.D > .01, A.conv);
       if (!fits) { break; }
-      if (-d >= need && !(STATIC_LIGHTS && is_direct_light(shadow_static_id(q))) &&
+      if (-d >= need && !(static_lights() && is_direct_light(shadow_static_id(q))) &&
           shadow_dyn(q).x > need - r - (.5 + T) * w + w + .01) { return true; }
       t += max(.5 * (need + d), .01);
     }

@@ -27,6 +27,9 @@ struct Frame {
                                         // (its w = frame the rectangle last moved)
   num_rects: vec4u,                     // x = rectangle lights; y-w: dynamic lights (solver.rs vis_stamps)
   sun_ext: vec4f,                       // x = tan of the sun's angular radius (its soft-shadow cone)
+  light_vox: array<vec4i, 2>,           // baked voxels that can hold a direct light's id: lowest (xyz), w = a static
+                                        // surface can be a direct light; highest (xyz), w = the material texture flags
+                                        // the cells next to one (solver.rs light_voxels, light_cells)
 }
 
 struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }

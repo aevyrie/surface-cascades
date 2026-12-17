@@ -191,6 +191,8 @@ pub struct Scene {
     pub movers: Vec<MoverDef>,
     /// default exposure of the tonemap (1 - exp(-L k)); the `expo` setting overrides it
     pub exposure: f32,
+    /// the material ids for which the WGSL's `is_direct_light` holds
+    pub direct_ids: Vec<usize>,
 }
 
 /// The scene menu (web panel, `--scene <key>`, `--bench all`): key, name, and the glTF scene spec that defines the scene
