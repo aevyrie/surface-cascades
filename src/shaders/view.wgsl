@@ -603,7 +603,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     case 3u: { c = direct_light(p, n, px_lift()) / PI; }
     case 4u: { _ = shade(p, rd, n, m.y, &sp); c = sp; }
     case 5u: {
-      let pn = probe_normal_at(pb);
+      let pn = probe_normal_at(pb, n);
       if (dot(pn, pn) > 0.) {
         c = (pn * .5 + .5) * (.35 + .65 * max(dot(pn, n), 0.));
         if (dot(pn, n) < .5) { c = mix(c, vec3f(1., 0., 0.), .6 * (1. - smoothstep(0., .5, dot(pn, n)))); }

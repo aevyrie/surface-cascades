@@ -162,7 +162,7 @@ fn irr_terms(p: vec3f, n: vec3f, vis: bool, base: bool) -> vec3f {
 // Cascade-0 irradiance (or, with LOD, the finest active level at p, blended across range and ring boundaries).
 fn irr_at(p: vec3f, n: vec3f, vis: bool) -> vec3f { return mover_irr(p, n, irr_terms(p, n, vis, false)); }
 
-// Debug helpers: usable cascade-0 probes around p, and the nearest probe's normal.
+// Debug helpers: usable cascade-0 probes around p, and the normal the lookup's cosine irradiance is about.
 fn probe_count_at(p: vec3f, n: vec3f, vis: bool) -> i32 {
   let e = i32(ring_pick(p).x) * nls();
   let g = (p - lvx.d[e].xyz) / lvx.c[e].x - .5; let b = vec3i(floor(g)); var cnt = 0;
@@ -174,14 +174,18 @@ fn probe_count_at(p: vec3f, n: vec3f, vis: bool) -> i32 {
   }
   return cnt;
 }
-fn probe_normal_at(p: vec3f) -> vec3f {
-  let e = i32(ring_pick(p).x) * nls();
-  let g = (p - lvx.d[e].xyz) / lvx.c[e].x - .5; let b = vec3i(floor(g)); var best = 1e9; var r = vec3f(0.);
+// The normal the cascade-0 lookup at p (surface normal n) takes its cosine irradiance about: the probes' normals
+// weighted as irr_lv weights their cosine irradiance (probe_w: trilinear × normal agreement², minus probes behind
+// the surface); where no probe faces the surface, weighted by trilinear weight in front of it; zero without probes.
+fn probe_normal_at(p: vec3f, n: vec3f) -> vec3f {
+  let e = i32(ring_pick(p).x) * nls(); var sw = vec3f(0.); var sf = vec3f(0.); var found = false;
   for (var j = 0; j < 8; j++) {
-    let k = cell_probe(e, b + vec3i(j & 1, (j >> 1) & 1, j >> 2)); if (k < 0) { continue; }
-    let d = length(g_pn[k].xyz - p); if (d < best) { best = d; r = g_pn[lvl.num.y + k].xyz; }
+    let q = probe_w(e, p, n, j, false); if (q.k < 0) { continue; }
+    let pn = g_pn[lvl.num.y + q.k].xyz; found = true;
+    sw += q.w * pn; sf += q.f * pn;
   }
-  return r;
+  if (!found) { return vec3f(0.); }
+  return normalize(select(select(n, sf, dot(sf, sf) > 0.), sw, dot(sw, sw) > 0.));
 }
 
 // Soft shadow toward a light: cone march with the light's angular radius tan_a, the cone's radius r = tan_a t.
