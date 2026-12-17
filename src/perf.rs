@@ -217,3 +217,25 @@ impl GpuTimer {
         }
     }
 }
+
+/// Time to the first frame with GI output: from the process's start natively (`mark_start`, main.rs), from the
+/// page's navigation start on the web. Logged once.
+static START: std::sync::OnceLock<bevy::platform::time::Instant> = std::sync::OnceLock::new();
+
+pub fn mark_start() {
+    START.get_or_init(bevy::platform::time::Instant::now);
+}
+
+pub fn first_frame() {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    println!("first frame: {:.0} ms after start", START.get().map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3));
+    #[cfg(target_arch = "wasm32")]
+    {
+        let ms = web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now());
+        web_sys::console::log_1(&format!("first frame: {ms:.0} ms after navigation start").into());
+    }
+}

@@ -282,6 +282,7 @@ fn bench_all() {
 }
 
 fn main() {
+    perf::mark_start();
     // web: the page loads scenes (web::rc_load, which starts the app with the first); an instance that only lists the
     // scenes (web::rc_catalog) never does
     #[cfg(target_arch = "wasm32")]

@@ -316,6 +316,9 @@ pub static RENDER_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Res<RenderDevice>, queue: Res<RenderQueue>, shared: Res<SharedFrame>) {
     RENDER_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some(mut gi) = gi else { return };
+    if gi.have_image {
+        crate::perf::first_frame();
+    }
     gi.timer.after_submit(&perf.0);
     gi.view.reference.after_submit(&perf.0);
     gi.solver.after_submit();
