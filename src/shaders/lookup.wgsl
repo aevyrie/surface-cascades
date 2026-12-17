@@ -763,11 +763,21 @@ fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
 
 // Texel c of the r x r radiance map at base (a is not radiance: rad_unpack).
 fn rad_texel(base: i32, r: i32, c: vec2i) -> vec4f { return rad_unpack(g_rad[base + c.y * r + c.x]); }
+// Texel c of an r x r octahedral map, c up to one texel past its edges: the texel across the edge in direction. The
+// map's edges fold onto themselves (the lower hemisphere's planes x = 0 and y = 0), mirrored about each edge's middle,
+// and its corners meet at the -z pole.
+fn oct_wrap(c: vec2i, r: i32) -> vec2i {
+  var q = c;
+  if (q.x < 0 || q.x >= r) { q = vec2i(select(2 * r - 1 - q.x, -1 - q.x, q.x < 0), r - 1 - q.y); }
+  if (q.y < 0 || q.y >= r) { q = vec2i(r - 1 - q.x, select(2 * r - 1 - q.y, -1 - q.y, q.y < 0)); }
+  return q;
+}
 // Radiance from level lv around dir at p (the specular lobe beyond the level's start t0): rgb = merged radiance
 // [t0, inf). In direction, the probe's r x r map is reconstructed with the quadratic B-spline over the 3 x 3 texels
-// around dir (clamped to the map): smooth (C1) in dir, where bilinear interpolation of texels as wide as the lobe
-// shows the texel grid as star-shaped isolines at every high-contrast edge. In space, trilinear over the 8 probes of
-// p's cell on the surface's side (probe_side) weighted by normal similarity (n: the surface's normal).
+// around dir (continued across the map's edges, oct_wrap): smooth (C1) in dir, where bilinear interpolation of texels
+// as wide as the lobe shows the texel grid as star-shaped isolines at every high-contrast edge. In space, trilinear
+// over the 8 probes of p's cell on the surface's side (probe_side) weighted by normal similarity (n: the surface's
+// normal).
 fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec3f {
   let A = lvx.a[lv]; let r = A.x; let rf = f32(r);
   let u = (oct_enc(dir) * .5 + .5) * rf; let c = vec2i(floor(u)); let x = u - floor(u) - .5;
@@ -785,7 +795,7 @@ fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec3f {
     var s = vec3f(0.);
     for (var k = 0; k < 9; k++) {
       let e = vec2i(k % 3, k / 3);
-      s += wx[e.x] * wy[e.y] * rad_texel(base, r, clamp(c + e - 1, vec2i(0), vec2i(r - 1))).rgb;
+      s += wx[e.x] * wy[e.y] * rad_texel(base, r, oct_wrap(c + e - 1, r)).rgb;
     }
     acc += w * s; ws += w;
   }

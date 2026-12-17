@@ -240,26 +240,34 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
     // share a surface covers is 1 - smoothstep(-1, 1, x) at x's least value, the share of the cone's disc a straight
     // edge at x leaves, centred on the silhouette: half at a graze, all of it once the axis is r deep. Inside solid
     // the march steps on (by the depth, at least half the radius) until the cone is covered or the axis leaves the run.
+    // Between two samples outside solid no surface comes nearer the axis than h, the radius of the circle where their
+    // empty balls meet (y before the later sample): x takes h there, so it stays continuous in R where the samples step
+    // past an edge's closest approach. The last sample is at t_end.
     // Two occluders, front to back: the first dip of x below 1 (until x rises back above 1), then the least x beyond.
     // (xf, tf, df): the front surface's least x, where it was met and its distance there; (xb, tb, db) the back's
-    var t = 0.; var back = false; var inside = false;
+    var t = 0.; var back = false; var inside = false; var tp = 0.; var dp = -1.;
     var xf = 1.; var tf = 0.; var df = 0.; var xb = 1.; var tb = 0.; var db = 0.;
     for (var i = 0; i < 160; i++) {
       let q = ro + R * t; var d = shadow_static_d(q);
       if (moving) { d = min(d, shadow_dyn(q).x); }
       let r = tc * t + 1e-6;
       let hit = d < max(.002, 5e-4 * t);
-      let x = select(d, min(d, 0.), hit) / r;
+      var x = select(d, min(d, 0.), hit) / r; var tx = t; var dx = select(d, 0., hit);
+      let s = t - tp;
+      if (!hit && dp > 0. && s > 0.) {
+        let y = (d * d - dp * dp + s * s) / (2. * s); let h = sqrt(max(d * d - y * y, 0.));
+        let xe = h / (tc * (t - y) + 1e-6);
+        if (y > 0. && y < min(s, d) && xe < x) { x = xe; tx = t - y; dx = h; }
+      }
       back = back || (xf < 1. && x >= 1.);
       // a run is shaded where the axis entered it; a near miss at its closest approach
       let upd = x < select(xf, xb, back) && !(hit && inside);
       let lx = min(x, select(xf, xb, back));
-      let dd = select(d, 0., hit);
-      if (back) { xb = lx; if (upd) { tb = t; db = dd; } } else { xf = lx; if (upd) { tf = t; df = dd; } }
-      inside = hit;
+      if (back) { xb = lx; if (upd) { tb = tx; db = dx; } } else { xf = lx; if (upd) { tf = tx; df = dx; } }
+      inside = hit; tp = t; dp = select(d, -1., hit);
       if (x <= -1.) { break; }
-      t += select(max(d, .001), max(-d, .5 * r), hit);
       if (t >= t_end) { break; }
+      t = min(t + select(max(d, .001), max(-d, .5 * r), hit), t_end);
     }
     // front to back over the back surface and Lb (one lobe_hit call site)
     for (var j = 0; j < 2; j++) {

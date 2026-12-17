@@ -473,13 +473,17 @@ split by distance at the start t_c of a cascade level c: the level whose directi
 as the lobe, c = log2(0.89 / 2.5 α), fractional, clamped to the level kept at the pixel. Beyond t_c the lobe reads
 level c's merged radiance in direction R; a fractional c interpolates both t_c and the radiance between the two levels
 around it. In direction each probe's map is reconstructed with the quadratic B-spline over the 3 × 3 texels around R,
-smooth in R (bilinear interpolation of texels as wide as the lobe would draw the texel grid into every high-contrast
+continued across the octahedral map's folded edges (the lower hemisphere's planes x = 0 and y = 0, where neighbouring
+directions lie on mirrored points of one edge), smooth in R (bilinear interpolation of texels as wide as the lobe would draw the texel grid into every high-contrast
 edge as star-shaped isolines). In space the read is trilinear over the 8 probes of the pixel's cell, weighted by
 normal similarity. Over [0, t_c) a cone of half-angle 1.25 α is sphere-traced along R. Moving objects are
 first cone-marched alone along R (balls of their distance field that contain the cone's cross-section): when a few
 steps clear [0, t_c), no moving object can be hit or enter the cone, and the trace reads the static field only. Along
 the march x = d / r is the distance over the cone's radius r = 1.25 α t, signed: inside solid the march walks on (steps
-of the depth, at least r / 2) until the axis is r deep or leaves the solid. A surface covers the share 1 − smoothstep(−1,
+of the depth, at least r / 2) until the axis is r deep or leaves the solid; its last sample is at t_c. Between two
+samples outside solid no surface comes nearer the axis than the radius of the circle where their empty balls meet,
+and x takes that radius there, so x stays continuous in R where the samples step past an edge's closest approach.
+A surface covers the share 1 − smoothstep(−1,
 1, x) of the lobe at x's least value, the share of the cone's disc that a straight edge at x leaves: half where the
 axis grazes it, all of it once the axis is r inside, so a reflected silhouette is blurred across r on both sides
 (which also hides the field's voxel-scale waviness along a rotated edge). Up to two surfaces, front to back: the first dip of x below 1, then the least x beyond it. A surface is shaded
