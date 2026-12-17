@@ -1,6 +1,6 @@
 """Zoo: a hall of numbered test stations, one lighting case per station (after Unreal's Content Examples maps).
 
-A 30 m hall (x from 0.3 to 30.1, 3.2 m wide, 3.5 m high) with 13 bays of 4 x 4 x 3.5 m, alternating north (z < 0) and
+A 34 m hall (x from 0.3 to 34.4, 3.2 m wide, 3.5 m high) with 15 bays of 4 x 4 x 3.5 m, alternating north (z < 0) and
 south (z > 0) and staggered so no two portals face each other. Each bay is closed apart from a 1.6 x 2.6 m portal
 onto the hall, so cases don't light each other. Above each portal a placard carries the station's number and title
 (text converted to mesh), and the number is set into the hall floor. The architecture is plain grey and white; the
@@ -9,15 +9,21 @@ dominates it.
 
   1 Geometry   1.1 Concave corners, 1.2 Contact, 1.3 Convex edges, 1.4 Thin walls, 1.5 Fine detail
   2 Light      2.1 Colour bleeding, 2.2 Penumbrae, 2.3 Sun and sky, 2.4 Glossy and metal, 2.5 Emissive surfaces, 2.6 Cove
-  3 Motion     3.1 Movers, 3.2 Skinned character (character.py's, walking on a plinth)
+  3 Motion     3.1 Movers (gi-showcase's leak room: a sliding door between a sunlit red-floored room and a dim room lit
+               only by its bounce), 3.2 Skinned character (character.py's, walking on a plinth), 3.3 Gallery (the
+               gallery condensed: metal sculptures, coloured sphere lights and an emissive cube moving, skylight
+               strips, a semi-polished floor), 3.4 Moving bounce (gi-showcase's reflector room: a sunbeam through a
+               roof slot on a turning orange card)
 
-Lights: the renderer takes at most 4 rect and 8 sphere lights, which the stations share (one each; 2.2 has one of
-each, 2.5's emitter and the hall panels are untagged). The sun reaches only 2.3, through its window; the outer
-faces of the block are black. The level-0 probe spacing is 0.125 m (scene extras "probe_spacing"), so every
-occluder is at least min_thickness() of it, 0.16 m, thick; 1.4's partition is exactly that thick, and 1.5's slats,
-steps and railing are deliberately finer (the case it tests), as are 3.2's character's limbs (character.py: thick
-enough for the default 0.0625 m spacing; free-standing, they enclose no light). Probe volumes cover the hall, the bays, the portals and
-2.3's window.
+Lights: the renderer takes at most 4 rect and 8 sphere lights, which the stations share. Rects: 1.1, 1.2, 2.1 and
+2.2 (4). Spheres: 1.3, 1.4, 1.5, 2.2, 2.4, 2.6, 3.2 and 3.3's magenta sphere (8). Untagged emitters, lit through the
+cascades only: 2.5's panel, the hall panels, and 3.3's lime sphere, orange cube and skylight strips. The sun reaches
+2.3, 3.1 and 3.4 only, through 2.3's and 3.1's windows and 3.4's roof slot; the outer faces of the block are black.
+The level-0 probe spacing is 0.125 m (scene extras "probe_spacing"), so every occluder is at least min_thickness() of
+it, 0.16 m, thick; 1.4's partition and 3.4's card are exactly that thick, and 1.5's slats, steps and railing are
+deliberately finer (the case it tests), as are 3.2's character's limbs (character.py: thick enough for the default
+0.0625 m spacing; free-standing, they enclose no light). Probe volumes cover the hall, the bays, the portals, 2.3's
+and 3.1's windows and 3.4's slot.
 
 Cameras: 0-hall (down the hall from the west end), one per station named by its number (1.1-corners, ...: inside the
 portal, looking at the case) and fly (animated: a 30 s walk down the hall, turning to each portal it passes). Each
@@ -39,7 +45,8 @@ bpy = S.bpy
 # ---- layout (y-up, metres)
 HW, W, OW, D, BW, H = 1.6, .3, .4, 4.0, 4.0, 3.5  # hall half width, wall, outer wall, bay depth, bay width, height
 PITCH = BW + W                                     # along one side
-X0, X1 = .3, .3 + 6 * PITCH + BW                   # hall x range (7 north bays)
+N_NORTH = 8                                        # bays on the north side (one more than on the south)
+X0, X1 = .3, .3 + (N_NORTH - 1) * PITCH + BW         # hall x range
 BOUNDS = ((X0 - OW, X1 + OW), (-OW, H + OW), (-(HW + W + D + OW), HW + W + D + OW))
 T = S.min_thickness(sc["probe_spacing"])
 assert W >= T
@@ -49,8 +56,9 @@ STATIONS = [  # number, camera slug, placard title
     ("1.4", "leaks", "Thin walls"), ("1.5", "detail", "Fine detail"), ("2.1", "bleed", "Colour bleeding"),
     ("2.2", "penumbra", "Penumbrae"), ("2.3", "sun", "Sun and sky"), ("2.4", "glossy", "Glossy and metal"),
     ("2.5", "emissive", "Emissive surfaces"), ("2.6", "cove", "Cove"), ("3.1", "movers", "Movers"),
-    ("3.2", "character", "Skinned character"),
+    ("3.2", "character", "Skinned character"), ("3.3", "gallery", "Gallery"), ("3.4", "reflector", "Moving bounce"),
 ]
+assert len(STATIONS) == 2 * N_NORTH - 1
 
 
 class Bay:
@@ -90,6 +98,15 @@ green = S.material("green", tex=S.Tex("green_seams", S.panel_lines((.08, .6, .1)
 placard = S.material("placard", (.06, .06, .06))
 letters = S.material("letters", (.85, .85, .85))
 stripe = S.material("stripe", (.04, .04, .04))
+# 3.1's sunlit room: a red terracotta tile floor
+red_floor = S.material("red_floor", tex=S.Tex("terracotta_tiles", *S.tiles([(.75, .08, .04), (.6, .06, .035)], (.55, .5, .45), .3, 4)))
+# 3.3: a semi-polished herringbone parquet, painted walls over a dark baseboard (keyed by the wall's facing: 1 the
+# west wall, -1 the east one, -2 the back wall, 2 the hall wall)
+parquet = S.material("parquet", rough=.3, tex=S.Tex("parquet", *S.herringbone(
+    [(.42, .27, .15), (.36, .22, .12), (.48, .32, .18), (.4, .25, .13)], (.15, .09, .05), .075)))
+gallery_wall = lambda name, col: S.material(name, tex=S.Tex(name, S.baseboard(S.solid(col), (.08, .07, .07), (.03, .03, .03)), (1.0, 4.0)))
+gallery_walls = {1: gallery_wall("teal", (.10, .42, .42)), -1: gallery_wall("ochre", (.70, .45, .12)),
+                 -2: gallery_wall("deep_red", (.50, .08, .08)), 2: gallery_wall("gallery_front", (.75, .74, .72))}
 
 
 def rect_light(name, c, hx, hz, radiance, col=(1, .95, .85)):
@@ -116,20 +133,39 @@ HALL = ((X0, X1), (0, H), (-HW, HW))
 PORTALS = [((b.xc - .8, b.xc + .8), (0, 2.6), tuple(sorted((b.s * HW, b.zw)))) for b in BAYS]
 SUN_B = B["sun"]
 WINDOW = ((SUN_B.xc - .6, SUN_B.xc + .6), (1.0, 2.4), tuple(sorted((SUN_B.zb, SUN_B.zb + SUN_B.s * OW))))
-LEAK_B, PEN_B, MOV_B = B["leaks"], B["penumbra"], B["movers"]
+LEAK_B, PEN_B, MOV_B, REF_B = B["leaks"], B["penumbra"], B["movers"], B["reflector"]
 # 1.4: a partition of exactly the minimum thickness 2.6 m into the bay; the closed room behind it holds a bright light
 LEAK_WALL = ((LEAK_B.x0, LEAK_B.x0 + BW), (0, H), tuple(sorted((LEAK_B.z(2.6), LEAK_B.z(2.6 + T)))))
 # 2.2: a partition splitting the bay into an area-light half and a sphere-light half, open for 1 m at the front
 PEN_WALL = ((PEN_B.xc - .15, PEN_B.xc + .15), (0, H), tuple(sorted((PEN_B.z(1.0), PEN_B.zb))))
-# 3.1: a partition with a doorway (the sliding door's) between the front and a back room
-MOV_WALL = ((MOV_B.x0, MOV_B.x0 + BW), (0, H), tuple(sorted((MOV_B.z(2.6), MOV_B.z(2.9)))))
-MOV_DOOR = ((MOV_B.xc - .55, MOV_B.xc + .55), (0, 2.25), MOV_WALL[2])
-CAVITIES = [HALL] + [b.box() for b in BAYS] + PORTALS + [WINDOW]
+# 3.1 (after gi-showcase's leak room): a partition across the bay between the dim front room, where the portal opens,
+# and a sunlit back room, with a doorway (the sliding door's) and a slit. The sun comes in through a low window in
+# the back wall and falls toward the partition; the window is low enough for the whole beam to land on the back
+# room's floor short of the partition: nothing reaches the front room directly.
+MOV_D = 2.2                                                # the partition's front face, m into the bay
+MOV_WALL = ((MOV_B.x0, MOV_B.x0 + BW), (0, H), tuple(sorted((MOV_B.z(MOV_D), MOV_B.z(MOV_D + .3)))))
+MOV_DOOR = ((MOV_B.xc - .5, MOV_B.xc + .5), (0, 2.1), MOV_WALL[2])
+MOV_SLIT = ((MOV_B.xc - 1.4, MOV_B.xc - 1.2), (.5, 2.3), MOV_WALL[2])
+MOV_WIN = ((MOV_B.x0 + .6, MOV_B.x0 + BW - .1), (.2, 1.1), tuple(sorted((MOV_B.zb, MOV_B.zb + MOV_B.s * OW))))
+# 3.4: a roof slot that lets the sunbeam in onto the turning card. The beam runs along -SUN_DIR: the slot is where the
+# ray through the card's centre (REF_CARD) crosses the ceiling, widened along the beam's run through the roof.
+SUN_DIR = (.3, .64, .71)                                   # toward the sun
+# 3.1's beam (toward -z, falling) lands short of the partition's back face, and inside the room (it drifts toward -x)
+assert MOV_B.s > 0 and D - MOV_WIN[1][1] * SUN_DIR[2] / SUN_DIR[1] > MOV_D + .3 + .1
+assert MOV_WIN[0][0] - MOV_WIN[1][1] * SUN_DIR[0] / SUN_DIR[1] > MOV_B.x0
+REF_CARD = (REF_B.xc - .5, 1.5, REF_B.z(3.1))
+_t = (H - REF_CARD[1]) / SUN_DIR[1]
+_sx, _sz = REF_CARD[0] + _t * SUN_DIR[0], REF_CARD[2] + _t * SUN_DIR[2]
+_rx, _rz = OW / SUN_DIR[1] * SUN_DIR[0], OW / SUN_DIR[1] * SUN_DIR[2]  # the beam's run through the roof
+REF_SLOT = ((_sx - .3, _sx + .3 + _rx), (H, H + OW), (_sz - .3, _sz + .3 + _rz))
+assert REF_B.s < 0 and REF_SLOT[2][1] < REF_B.zw - .05      # a north bay: the slot stays clear of the hall wall
+CAVITIES = [HALL] + [b.box() for b in BAYS] + PORTALS + [WINDOW, MOV_WIN, REF_SLOT]
 WALLS = [LEAK_WALL, PEN_WALL, MOV_WALL]
+OPENINGS = [MOV_DOOR, MOV_SLIT]
 
 
 def solid(p):
-    if any(inside(p, w) for w in WALLS) and not inside(p, MOV_DOOR):
+    if any(inside(p, w) for w in WALLS) and not any(inside(p, o) for o in OPENINGS):
         return True
     return not any(inside(p, c) for c in CAVITIES)
 
@@ -142,7 +178,7 @@ def face_mat(p, d):
     floor, ceiling = d == (0, 1, 0), d == (0, -1, 0)
     if inside(p, HALL) or any(inside(p, q) for q in PORTALS):
         return hall_floor if floor else hall_ceiling if ceiling else hall_wall
-    b = bay_of(p) or (SUN_B if inside(p, WINDOW) else None)
+    b = bay_of(p) or next((b for b, o in ((SUN_B, WINDOW), (MOV_B, MOV_WIN), (REF_B, REF_SLOT)) if inside(p, o)), None)
     if b is None:
         return black  # outside the block
     if b.slug == "corners":
@@ -153,11 +189,15 @@ def face_mat(p, d):
         return dark
     if b.slug == "bleed" and d[0] != 0:
         return red if d == (1, 0, 0) else green
+    if b.slug == "movers" and floor and b.s * (p[2] - b.zw) > MOV_D + .3:  # the sunlit room's red floor
+        return red_floor
+    if b.slug == "gallery":
+        return parquet if floor else white if ceiling else gallery_walls[d[0] or 2 * d[2] * b.s]
     return grey_floor if floor else white
 
 
 cuts = set()
-for bx in CAVITIES + WALLS + [MOV_DOOR] + [BOUNDS]:
+for bx in CAVITIES + WALLS + OPENINGS + [BOUNDS]:
     for i, ax in enumerate(bx):
         for v in ax:
             cuts.add((i, round(v, 5)))
@@ -199,7 +239,7 @@ for b in BAYS:
 
 # ---- hall: emissive ceiling panels between stations (indirect light only)
 hall_em = S.material("hall_panel", (.75, .75, .75), emission=(1, .95, .85), strength=3.0)
-for i in range(7):
+for i in range(N_NORTH):
     S.box(f"hall_panel_{i}", (X0 + 2.15 + PITCH * i + 1.075, H - .02, 0), (.2, .02, .6), hall_wall, face_mats={"-y": hall_em})
 
 # ---- 1.1 concave corners: a white room with a block in its back corner (three-way corners)
@@ -266,7 +306,8 @@ for x, half in ((xw, "area"), (xe, "sphere")):
 
 # ---- 2.3 sun and sky through a window (in the block): a sunlit patch on the floor, a box in the shade
 b = SUN_B
-S.sun("sun", (.3, .64, .71 * b.s), (30.0, 26.0, 21.0))
+assert b.s > 0  # the window faces the sun
+S.sun("sun", SUN_DIR, (30.0, 26.0, 21.0))
 S.box("sun_box", (b.x0 + .5, .35, b.z(1.0)), (.35, .35, .35), white)
 
 # ---- 2.4 glossy and metal: spheres at roughness 0.05-0.6, metal (front) and dielectric (back), dark stripes behind
@@ -294,7 +335,8 @@ sphere_light("light_2.6", (b.xc, 3.12, b.zb - b.s * .14), .07, 260.0)
 S.sphere("cove_sphere", (b.xc - .9, .45, b.zc), .45, cove_white, subdiv=4)
 S.box("cove_box", (b.xc + .9, .5, b.zc + b.s * .5), (.4, .5, .4), cove_white)
 
-# ---- 3.1 movers: a sliding door in the partition and a sphere light circling a pillar
+# ---- 3.1 movers: sunlight on the back room's red floor (the window in the block); the front room, where the portal
+# opens, is lit only by the red bounce through the doorway and the slit, which the sliding door cuts off and lets in
 b = MOV_B
 FLY_T = 30000.0
 
@@ -305,14 +347,11 @@ def hold_ramp(s, hold, ramp):
     return f * f * (3 - 2 * f)
 
 
-door = S.box("door", (0, 0, 0), (.6, 1.125, .13), S.material("door", (.7, .68, .65)))
-dz = b.z(2.6) - b.s * (.13 + .01)
-# open (west of the doorway) at rest; closes after 3 s, 2 s slides, 3 s holds
-S.key_path(door, lambda t: (b.xc - 1.2 * (1 - hold_ramp(t / 1000, 3.0, 2.0)), 1.125, dz), FLY_T, step_frames=5)
-S.box("mover_pillar", (b.xc, H / 2, b.z(1.3)), (.2, H / 2, .2), white)
-lp = lambda t: (b.xc + .8 * math.cos(t * 2 * math.pi / 7500), 2.0, b.z(1.3) + .8 * math.sin(t * 2 * math.pi / 7500))
-lamp = sphere_light("light_3.1", lp(0), .1, 40.0)
-S.key_path(lamp, lp, FLY_T, step_frames=2)
+door = S.box("door", (0, 0, 0), (.6, 1.05, .13), S.material("door", (.7, .68, .65)))
+dz = b.z(MOV_D) - b.s * (.13 + .01)
+# open (east of the doorway) at rest; closes after 3 s, 2 s slides, 3 s holds, opens again over 2 s (open at 10 s)
+S.key_path(door, lambda t: (b.xc + 1.2 * (1 - hold_ramp(t / 1000, 3.0, 2.0)), 1.05, dz), FLY_T, step_frames=5)
+S.sphere("mover_sphere", (b.x0 + .7, .4, b.z(1.2)), .4, white, subdiv=4)
 
 # ---- 3.2 skinned character: walking in place on a plinth, side on to the portal
 b = B["character"]
@@ -320,11 +359,75 @@ sphere_light("light_3.2", (b.xc + 1.0, 3.0, b.z(1.2)), .1, 30.0)
 S.cylinder("character_plinth", (b.xc, 0, b.zc), (b.xc, .1, b.zc), .6, grey_floor)
 character.add((b.xc, .1, b.zc), math.radians(90))
 
+# ---- 3.3 gallery: metal sculptures on pedestals in a parquet-floored room under two skylight strips; a magenta and a
+# lime sphere sweep the aisles and an orange cube circles overhead. The magenta sphere is a sphere light; the lime
+# sphere, the same size and radiance, the cube and the strips are emitters seen through the cascades only (the light
+# budget is spent), so the two spheres compare the two paths
+b = B["gallery"]
+sky_em = S.material("skylight", (.75, .75, .75), emission=(1, .93, .8), strength=4.0)
+for i, dx in enumerate((-1.0, 1.0)):
+    S.box(f"skylight_{i}", (b.xc + dx, H - .01, b.zc), (.25, .01, 1.3), white, face_mats={"-y": sky_em})
+ped = S.material("pedestal", (.82, .82, .82))
+GOLD, COPPER, STEEL = (1, .78, .34), (.95, .64, .54), (.56, .57, .58)
+metal = lambda n, c, r: S.material(n, c, rough=r, metal=1.0)
+
+
+def torus(name, c, R, r, mat, vertical=False):
+    bpy.ops.mesh.primitive_torus_add(major_radius=R, minor_radius=r, major_segments=48, minor_segments=16,
+                                     location=S.B(c), rotation=(math.pi / 2, 0, 0) if vertical else (0, 0, 0))
+    ob = bpy.context.active_object
+    ob.name = name
+    ob.data.materials.append(mat)
+    bpy.ops.object.shade_smooth()
+    return ob
+
+
+for dx in (-1.5, 1.5):
+    for depth in (1.6, 3.2):
+        S.box(f"pedestal_{dx:+.0f}_{depth:.1f}", (b.xc + dx, .3, b.z(depth)), (.3, .3, .3), ped)
+assert 2 * .1 >= T  # the sculptures' thinnest part: the ring's tube
+S.sphere("gold_sphere", (b.xc - 1.5, .88, b.z(1.6)), .28, metal("gold_1", GOLD, .1), subdiv=4)
+torus("copper_torus", (b.xc - 1.5, .72, b.z(3.2)), .24, .12, metal("copper_3", COPPER, .3))
+torus("steel_ring", (b.xc + 1.5, .95, b.z(1.6)), .25, .1, metal("steel_15", STEEL, .15), vertical=True)
+S.box("gold_bar", (b.xc + 1.5, .8, b.z(3.2)), (.25, .2, .15), metal("gold_45", GOLD, .45))
+T1 = 2 * math.pi / .0004  # ms
+w = lambda t: t * .0004
+gz = lambda depth: b.z(depth)
+magenta = lambda t: (b.xc - .7, 1.15 + .15 * math.sin(w(t) * 2.3), gz(2.4 + 1.2 * math.sin(w(t))))
+lime = lambda t: (b.xc + .7, 1.15 + .15 * math.cos(w(t) * 1.9), gz(2.4 - 1.2 * math.sin(w(t) * .8 + 1.0)))
+cube = lambda t: (b.xc + 1.0 * math.cos(w(t) * .7), 2.6 + .15 * math.sin(w(t) * 1.3), gz(2.4 + 1.0 * math.sin(w(t) * .7)))
+for name, f, col, tag in [("magenta", magenta, (1, .15, .7), {"light": "sphere"}), ("lime", lime, (.3, 1, .15), None)]:
+    ob = S.sphere(name, f(0), .12, S.material(name, (0, 0, 0), emission=col, strength=10.0), subdiv=4, extras=tag)
+    S.key_path(ob, f, T1, step_frames=5)
+cb = S.box("orange_cube", (0, 0, 0), (.16, .16, .16), S.material("orange_cube", (0, 0, 0), emission=(1, .45, .1), strength=6.0))
+S.key_path(cb, cube, T1, step_frames=5)
+
+# ---- 3.4 moving bounce (after gi-showcase's reflector room): a closed bay lit only by the sunbeam through its roof
+# slot (in the block), which lands on a tilted orange card turning about the vertical, so its bounce sweeps round the
+# white walls
+b = REF_B
+stand = S.material("stand", (.3, .3, .3), rough=.4, metal=1.0)
+card_y0 = REF_CARD[1] - T / 2 - .06                       # top of the stand, under the card
+S.box("reflector_base", (REF_CARD[0], T / 2, REF_CARD[2]), (.25, T / 2, .25), stand)
+S.cylinder("reflector_stand", (REF_CARD[0], T, REF_CARD[2]), (REF_CARD[0], card_y0, REF_CARD[2]), T / 2, stand)
+cd = S.box("reflector_card", (0, 0, 0), (.6, T / 2, .6), S.material("card", (.95, .38, .04)))
+cd.data.transform(S.Matrix.Rotation(.785, 4, "X"))
+cd.location = S.B(REF_CARD)
+n_card = round(2 * math.pi / .5 * S.FPS)                  # one turn at 0.5 rad/s
+interp = bpy.context.preferences.edit.keyframe_new_interpolation_type
+bpy.context.preferences.edit.keyframe_new_interpolation_type = "LINEAR"  # constant angular speed
+for f in (0, n_card):
+    cd.rotation_euler = (0, 0, .5 * f / S.FPS)
+    cd.keyframe_insert("rotation_euler", frame=f)
+bpy.context.preferences.edit.keyframe_new_interpolation_type = interp
+S.sphere("reflector_sphere", (b.xc + 1.2, .4, b.z(3.2)), .4, white, subdiv=4)
+S.box("reflector_box", (b.xc + 1.3, .5, b.z(1.4)), (.4, .5, .4), white)
+
 # ---- cameras: 0-hall first (the scene's default view), one per station, the fly-through
 FAR = 100.0
 S.camera("0-hall", (X0 + .4, 1.7, 0), (X1, 1.1, 0), far=FAR, room=centre_half(HALL))
-LOOK = {"penumbra": (0, .2, 2.4), "leaks": (0, 1.2, 2.6), "cove": (0, 1.3, 3.6), "movers": (0, 1.0, 2.6),
-        "sun": (0, .6, 2.0), "glossy": (0, .3, 2.6)}
+LOOK = {"penumbra": (0, .2, 2.4), "leaks": (0, 1.2, 2.6), "cove": (0, 1.3, 3.6), "movers": (0, .7, MOV_D),
+        "sun": (0, .6, 2.0), "glossy": (0, .3, 2.6), "gallery": (0, .7, 2.6), "reflector": (-.3, 1.0, 3.1)}
 for b in BAYS:
     dx, y, depth = LOOK.get(b.slug, (0, .8, 3.0))
     S.camera(f"{b.num}-{b.slug}", (b.xc, 1.6, b.z(.3)), (b.xc + dx, y, b.z(depth)), far=FAR, room=centre_half(b.box()))
@@ -344,7 +447,7 @@ for f in range(0, n + 1, 10):
     fly.keyframe_insert("rotation_quaternion", frame=f)
 sc.frame_start, sc.frame_end = 0, n
 
-# probes only inside: the hall, the bays, the portals and 2.3's window
+# probes only inside: the hall, the bays, the portals, 2.3's window and 3.4's roof slot
 for i, bx in enumerate(CAVITIES):
     S.probe_volume(f"probes_{i}", *centre_half(bx, .05))
 print(f"ZOO min thickness {T:.4f} m")

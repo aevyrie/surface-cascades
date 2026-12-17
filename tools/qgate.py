@@ -68,7 +68,7 @@ GLB = {"cornell-glb": ("cornell", "front"), "test-room-glb": ("test-room", "main
        **{f"plane-{16 << i}": (f"plane-{16 << i}", "main") for i in range(9)}}
 # the zoo's stations (tools/scenes/zoo.py): zoo-<slug> -> camera <number>-<slug>, outside the default gate
 ZOO = ["1.1-corners", "1.2-contact", "1.3-convex", "1.4-leaks", "1.5-detail", "2.1-bleed", "2.2-penumbra", "2.3-sun",
-       "2.4-glossy", "2.5-emissive", "2.6-cove", "3.1-movers", "3.2-character"]
+       "2.4-glossy", "2.5-emissive", "2.6-cove", "3.1-movers", "3.2-character", "3.3-gallery", "3.4-reflector"]
 GLB.update({f"zoo-{c.split('-', 1)[1]}": ("zoo", c) for c in ZOO})
 # the Sketchfab dioramas (tools/scenes/street.py, inn.py), by day and by their own lights at night (the glb's "night"
 # scene): <scene>[-night]-<camera>, outside the default gate
