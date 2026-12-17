@@ -546,7 +546,8 @@ pub const EMPTY_IN: u32 = u32::MAX;
 pub struct SparseVolume {
     /// per brick (x fastest): its index among the stored bricks, or EMPTY_OUT / EMPTY_IN
     pub table: Vec<u32>,
-    /// per stored brick, its 9³ samples (x fastest): signed distance (clamped to the band), material
+    /// per stored brick, its 9³ samples (x fastest): signed distance (unsigned: its magnitude), clamped to the band;
+    /// material
     pub dist: Vec<f32>,
     pub mat: Vec<u16>,
 }
@@ -554,8 +555,10 @@ pub struct SparseVolume {
 /// Bake the triangles' distance within `band_vox` voxels of them, on the samples of `SparseVolume` (bricks `nb`).
 /// Distances are exact (the nearest triangle within the band); signs as `bake_grid`'s step 5, with components
 /// over the stored samples and, for the empty bricks, whole bricks (their samples all lie beyond the surface band,
-/// so each is connected); a component's vote counts the stored samples' local sides.
-pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], min: Vec3, h: f32, nb: [usize; 3], band_vox: f32, opts: &BakeOpts) -> SparseVolume {
+/// so each is connected); a component's vote counts the stored samples' local sides. `signed` false: magnitudes
+/// only, every empty brick EMPTY_OUT.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], min: Vec3, h: f32, nb: [usize; 3], band_vox: f32, opts: &BakeOpts, signed: bool) -> SparseVolume {
     const S: usize = B + 1;
     const S3: usize = S * S * S;
     let n = nb.map(|b| B * b + 1);
@@ -659,6 +662,11 @@ pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], mi
         }
     }
     let ns = stored.len();
+    if !signed {
+        let dist = stored.iter().flat_map(|b| b.0.iter().map(|d| d.abs().min(band))).collect();
+        let mat = stored.into_iter().flat_map(|b| b.1).collect();
+        return SparseVolume { table, dist, mat };
+    }
 
     // 3. components (union-find): nodes are the stored samples beyond the surface band (each by its owner brick, the
     //    one whose 8³ cells start at it; the last brick along an axis also owns the samples at 8·nb), then the empty

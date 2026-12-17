@@ -18,12 +18,13 @@ struct SdfU {
 @group(0) @binding(17) var<storage, read> f_data: array<vec4f>;
 @group(0) @binding(19) var skin_vol: texture_3d<f32>;            // R: the skin segments' distance (skin_vol.wgsl)
 
-// Per-mesh fields (fields.rs): sparse bricks of 8³ cells in a narrow band of the surface, each a slot of 9³ texels in
-// the brick pool, found through the field's brick table; empty bricks read a coarse grid's bound. Per field FH vec4s
-// of f_data (fields.rs gpu_data): a = (box corner, voxel h), b = (brick table element, band, palette element, empty
-// floor), c = (samples per axis), d = (coarse voxel, coarse range, first coarse slot, coarse error), e = (coarse
-// samples per axis).
-const FH: i32 = 5;
+// Per-mesh fields (fields.rs): levels of sparse bricks of 8³ cells (voxel h·2^k), each brick in a narrow band of the
+// surface a slot of 9³ texels in the brick pool, found through the level's brick table. Level 0 stores the signed
+// distance; an empty level-0 brick, or a read at its band's edge, takes the first coarser level that stores the point
+// and reads below its band's edge (the magnitude, less its error), and the coarsest stores every brick. Per field FH vec4s of f_data (fields.rs gpu_data): a = (box corner, voxel h),
+// b = (first level record, levels, palette element, -), c = (level-0 samples per axis); a level record = (brick table
+// element, range, empty-brick floor, read error).
+const FH: i32 = 3;
 fn f_elem(i: i32) -> f32 { return f_data[i >> 2u][i & 3]; }
 // slot s's corner texel in the pool
 fn f_slot(s: i32) -> vec3f {
@@ -36,6 +37,11 @@ fn f_read(s: i32, t: vec3f, pal: f32, mc: ptr<function, vec4i>) -> f32 {
   *mc = vec4i(vec3i(so + t + .5), i32(pal));
   return textureSampleLevel(f_pool, sdf_samp, (so + t + .5) * su.f_pool.xyz, 0.).r;
 }
+// the table entry of level record L (bricks nb) at g (its sample units, within its samples)
+fn f_entry(L: vec4f, nb: vec3i, g: vec3f, bi: ptr<function, vec3i>) -> f32 {
+  *bi = min(vec3i(g / 8.), nb - 1);
+  return f_elem(i32(L.x) + (*bi).x + nb.x * ((*bi).y + nb.y * (*bi).z));
+}
 // field f at local q -> distance; mc = its nearest texel and palette (field_mat). Trilinear between samples, and
 // outside them max(o, |d| - o) at the nearest point l of their box (o = |q - l|): a lower bound, continuous with the
 // inside.
@@ -45,21 +51,39 @@ fn field_d(f: i32, q: vec3f, mc: ptr<function, vec4i>) -> f32 {
   let g = (q - a.xyz) / a.w - .5;
   let l = clamp(g, vec3f(0.), c.xyz - 1.); let o = length(g - l) * a.w;
   let nb = vec3i(c.xyz - 1.) / 8;
-  let bi = min(vec3i(l / 8.), nb - 1);
-  let e = f_elem(i32(b.x) + bi.x + nb.x * (bi.y + nb.y * bi.z));
-  var d: f32;
+  let lv = i32(b.x); let L0 = f_data[lv];
+  var bi: vec3i;
+  let e = f_entry(L0, nb, l, &bi);
+  var s = select(-1., 1., e > -1.5); var lo = L0.z;
   if (e >= 0.) {
-    d = (f_read(i32(e), l - vec3f(bi * 8), b.z, mc) * 2. - 1.) * b.y;
-  } else {
-    // an empty brick: the coarse grid's magnitude less its error, at least the floor, with the brick's sign
-    let cd = f_data[fo + 3]; let ce = f_data[fo + 4];
-    let gc = (l + .5) * a.w / cd.x - .5;
-    let lc = clamp(gc, vec3f(0.), ce.xyz - 1.);
-    let cnb = vec3i(ce.xyz - 1.) / 8;
-    let cb = min(vec3i(lc / 8.), cnb - 1);
-    let dc = f_read(i32(cd.z) + cb.x + cnb.x * (cb.y + cnb.y * cb.z), lc - vec3f(cb * 8), b.z, mc) * cd.y;
-    d = select(-1., 1., e > -1.5) * max(b.w, dc - cd.w - length(gc - lc) * cd.x);
+    let v = (f_read(i32(e), l - vec3f(bi * 8), b.z, mc) * 2. - 1.) * L0.y;
+    // below the band's edge no sample of the read is clamped: the distance
+    if (abs(v) < L0.y - 1.7320508 * a.w) { return select(v, max(o, abs(v) - o), o > 0.); }
+    s = sign(v); lo = abs(v);
   }
+  {
+    // the first coarser level that stores the point and reads below its band's edge bounds the magnitude, less its
+    // error; each level passed raises the floor. The coarsest stores every brick. The sign is level 0's.
+    let p = (l + .5) * a.w;
+    for (var k = 1; k < i32(b.y); k++) {
+      let L = f_data[lv + k];
+      let hk = a.w * exp2(f32(k));
+      let nk = (nb + ((1 << u32(k)) - 1)) >> vec3u(u32(k));
+      let gk = p / hk - .5;
+      let lk = clamp(gk, vec3f(0.), vec3f(nk * 8));
+      let ek = f_entry(L, nk, lk, &bi);
+      if (ek >= 0.) {
+        var mk: vec4i;
+        let m = f_read(i32(ek), lk - vec3f(bi * 8), b.z, &mk) * L.y;
+        lo = max(lo, m - L.w - length(gk - lk) * hk);
+        if (e < 0.) { *mc = mk; }
+        if (m < L.y - 1.7320508 * hk) { break; }
+      } else {
+        lo = max(lo, L.z);
+      }
+    }
+  }
+  let d = s * lo;
   return select(d, max(o, abs(d) - o), o > 0.);
 }
 fn field_mat(mc: vec4i) -> f32 { return f_elem(mc.w + i32(round(textureLoad(f_pool, mc.xyz, 0).g * 255.))); }

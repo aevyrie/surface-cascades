@@ -4,9 +4,9 @@
 //! empty, the boxes that seal what no probe sees) by fields.rs `build_field`, which `surface-rc --bake-fields` runs
 //! over every scene (natively the app runs it too for a file that is missing, loudly). Each field is one file, a KTX2
 //! 3D texture with Zstandard supercompression: its brick slots (RG8Unorm, 9 × 9 × 9·slots texels: the brick pool's
-//! texel format), and in its key/value data the field's frame and palette (JSON) and its brick table (2 bits per
-//! brick: empty outside, empty inside, or stored; the stored bricks take the slots in order). The bake quantises, so
-//! the file holds exactly what the library and the GPU read.
+//! texel format), and in its key/value data the field's frame, levels and palette (JSON) and its levels' brick tables
+//! in level order (2 bits per brick: empty outside, empty inside, or stored; the stored bricks take the slots in
+//! order). The bake quantises, so the file holds exactly what the library and the GPU read.
 //!
 //! A file is named by a hash of everything its bake reads (`field_key`): the source and the bake's code. A changed
 //! glTF, scene setting or bake changes the name, so a file is never stale, only missing; parts and scenes whose fields
@@ -22,24 +22,24 @@ use std::sync::OnceLock;
 use crate::bake::{EMPTY_IN, EMPTY_OUT};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::fields::build_field;
-use crate::fields::{field_grid, Field, FieldBuild, FieldSrc, S3};
+use crate::fields::{field_grid, level_nb, Field, FieldBuild, FieldSrc, Level, S3};
 
 /// Directory of the baked fields, relative to the asset root (assets/).
 pub const FIELD_DIR: &str = "scenes/fields";
 /// File extension (a KTX2 container)
 pub const EXT: &str = "sdf.ktx2";
-/// KTX2 key/value entries: the field's frame and palette (JSON), its brick table (2 bits per brick)
+/// KTX2 key/value entries: the field's frame, levels and palette (JSON), its brick tables (2 bits per brick)
 const META_KEY: &str = "surface-rc.field";
 const TABLE_KEY: &str = "surface-rc.bricks";
 /// Layout of the file (its key/value data and texels); part of the key
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 /// Whether the source has a triangle (fields.rs build_field bakes nothing otherwise).
 pub fn has_triangles(src: &FieldSrc) -> bool {
     field_grid(src).is_some()
 }
 
-/// The code a field's bake runs: bake.rs, and fields.rs's constants, `field_grid` and `build_field`.
+/// The code a field's bake runs: bake.rs, and fields.rs's constants and `field_grid` through `build_field`.
 fn bake_code() -> &'static [u8] {
     static CODE: OnceLock<Vec<u8>> = OnceLock::new();
     CODE.get_or_init(|| {
@@ -114,8 +114,8 @@ pub fn encode(b: &FieldBuild) -> Vec<u8> {
     let f = &b.f;
     let meta = serde_json::json!({
         "name": f.name, "min": f.min.to_array(), "h": f.h, "dims": f.dims, "lo": f.lo.to_array(), "hi": f.hi.to_array(),
-        "ctr": f.ctr.to_array(), "rad": f.rad, "band": f.band, "hc": f.hc, "cdims": f.cdims, "crange": f.crange,
-        "fine_slots": f.cslot, "palette": b.palette,
+        "ctr": f.ctr.to_array(), "rad": f.rad, "palette": b.palette,
+        "levels": f.levels.iter().map(|l| [l.range, l.floor, l.err]).collect::<Vec<_>>(),
     });
     let mut table = vec![0u8; b.table.len().div_ceil(4)];
     for (k, &e) in b.table.iter().enumerate() {
@@ -185,10 +185,20 @@ pub fn decode(bytes: &[u8]) -> Result<FieldBuild, String> {
         let d: [usize; 3] = serde_json::from_value(get(k)?).map_err(|e| format!("{k}: {e}"))?;
         d.iter().all(|&v| v >= 9 && (v - 1) % 8 == 0).then_some(d).ok_or(format!("{k} {d:?}: not 8·n + 1"))
     };
-    let (dims, cdims) = (u3("dims")?, u3("cdims")?);
-    let fine: usize = serde_json::from_value(get("fine_slots")?).map_err(|e| format!("fine_slots: {e}"))?;
-    let nbt = dims.map(|d| (d - 1) / 8).iter().product::<usize>();
-    let ncb = cdims.map(|d| (d - 1) / 8).iter().product::<usize>();
+    let dims = u3("dims")?;
+    let lv: Vec<[f32; 3]> = serde_json::from_value(get("levels")?).map_err(|e| format!("levels: {e}"))?;
+    if lv.len() < 2 {
+        return Err(format!("{} levels", lv.len()));
+    }
+    // each level's first table entry; the coarsest level stores every brick
+    let nb = dims.map(|d| (d - 1) / 8);
+    let mut levels = vec![];
+    let mut nbt = 0;
+    for (k, l) in lv.iter().enumerate() {
+        levels.push(Level { table: nbt, range: l[0], floor: l[1], err: l[2] });
+        nbt += level_nb(nb, k).iter().product::<usize>();
+    }
+    let top = levels.last().unwrap().table;
     let codes = kv(TABLE_KEY)?;
     if codes.len() < nbt.div_ceil(4) {
         return Err(format!("brick table: {} bytes for {nbt} bricks", codes.len()));
@@ -204,9 +214,9 @@ pub fn decode(bytes: &[u8]) -> Result<FieldBuild, String> {
             }
         })
         .collect();
-    let n = fine + ncb;
-    if next as usize != fine || hd.pixel_depth as usize != 9 * n || (hd.pixel_width, hd.pixel_height) != (9, 9) {
-        return Err(format!("{next} stored bricks, {fine} + {ncb} slots, texture {}x{}x{}", hd.pixel_width, hd.pixel_height, hd.pixel_depth));
+    let n = next as usize;
+    if table[top..].iter().any(|&e| e >= EMPTY_OUT) || hd.pixel_depth as usize != 9 * n || (hd.pixel_width, hd.pixel_height) != (9, 9) {
+        return Err(format!("{n} stored bricks (the coarsest level all of its), texture {}x{}x{}", hd.pixel_width, hd.pixel_height, hd.pixel_depth));
     }
     let level = r.levels().next().ok_or("no level")?;
     let mut slots = vec![[0u8; 2]; n * S3];
@@ -225,13 +235,8 @@ pub fn decode(bytes: &[u8]) -> Result<FieldBuild, String> {
         hi: v3("hi")?,
         ctr: v3("ctr")?,
         rad: f("rad")?,
-        band: f("band")?,
-        table: 0,
+        levels,
         pal: 0,
-        hc: f("hc")?,
-        cdims,
-        crange: f("crange")?,
-        cslot: fine,
     };
     Ok(FieldBuild { f: field, table, slots, palette })
 }
@@ -241,8 +246,11 @@ pub fn decode(bytes: &[u8]) -> Result<FieldBuild, String> {
 pub fn gpu_bytes(bytes: &[u8]) -> Option<u64> {
     let r = ktx2::Reader::new(bytes).ok()?;
     let meta = r.key_value_data().find(|(k, _)| *k == META_KEY)?.1;
-    let dims: [u64; 3] = serde_json::from_value(serde_json::from_slice::<serde_json::Value>(meta).ok()?.get("dims")?.clone()).ok()?;
-    Some(r.header().pixel_depth as u64 * 81 * 2 + dims.iter().map(|d| (d - 1) / 8).product::<u64>() * 4)
+    let m = serde_json::from_slice::<serde_json::Value>(meta).ok()?;
+    let dims: [usize; 3] = serde_json::from_value(m.get("dims")?.clone()).ok()?;
+    let levels = m.get("levels")?.as_array()?.len();
+    let bricks: usize = (0..levels).map(|k| level_nb(dims.map(|d| (d - 1) / 8), k).iter().product::<usize>()).sum();
+    Some(r.header().pixel_depth as u64 * 81 * 2 + bricks as u64 * 4)
 }
 
 /// The files of `srcs`' fields, relative to the asset root (sources without triangles have none).
@@ -301,21 +309,28 @@ mod tests {
         let d = decode(&encode(&s)).unwrap();
         let (a, b) = (&d.f, &s.f);
         assert_eq!((a.name.as_str(), a.min, a.h, a.dims, a.lo, a.hi, a.ctr, a.rad), (b.name.as_str(), b.min, b.h, b.dims, b.lo, b.hi, b.ctr, b.rad));
-        assert_eq!((a.band, a.hc, a.cdims, a.crange, a.cslot), (b.band, b.hc, b.cdims, b.crange, b.cslot));
+        assert_eq!(a.levels, b.levels);
         assert_eq!((&d.table, &d.slots, &d.palette), (&s.table, &s.slots, &s.palette));
-        // the sparse field reads the shapes' distance: inside the cube, on its face, outside, far outside
+        // the sparse field reads the shapes' distance: inside the cube, on its face, outside near and far; beyond the
+        // band a lower bound within about a voxel of the level whose band reaches the distance
         let mut lib = FieldLib::default();
         lib.add_built(vec![Some(d)]);
         let h = src.h;
-        for (p, want) in [(Vec3::new(0.0, -0.1, 0.0), -0.15f32), (Vec3::new(0.5, 0.0, 0.0), 0.0), (Vec3::new(0.56, 0.0, 0.0), 0.06), (Vec3::new(0.0, 0.0, 0.9), 0.5)] {
+        let pts = [(Vec3::new(0.0, -0.1, 0.0), -0.15f32), (Vec3::new(0.5, 0.0, 0.0), 0.0), (Vec3::new(0.56, 0.0, 0.0), 0.06), (Vec3::new(0.45, 0.8, 0.35), 0.304), (Vec3::new(0.7, 0.0, 0.0), 0.2), (Vec3::new(0.0, 0.0, 0.9), 0.5)];
+        for (p, want) in pts {
             let got = lib.sample(0, p);
             println!("{p:?}: {got} (want {want})");
             if want.abs() < 3.0 * h {
                 assert!((got - want).abs() < 0.2 * h, "{p:?}: {got} vs {want}");
             } else {
-                assert!(got.abs() <= want.abs() + 0.2 * h && (got > 0.0) == (want > 0.0), "{p:?}: {got} is no lower bound of {want}");
+                // the level whose band (4 voxels) reaches the distance has a voxel of about a quarter of it
+                let voxel = want.abs() / 2.0;
+                // (the sphere's triangles lie inside it: their distance a little more)
+                assert!(got.abs() <= want.abs() + 0.5 * h && (got > 0.0) == (want > 0.0), "{p:?}: {got} is no lower bound of {want}");
+                assert!(got.abs() >= want.abs() - voxel, "{p:?}: {got} is more than a voxel ({voxel}) under {want}");
             }
         }
-        println!("{} of {} bricks stored, {} coarse", s.f.cslot, s.table.len(), s.slots.len() / S3 - s.f.cslot);
+        println!("{} levels, {} slots for {} level-0 bricks", s.f.levels.len(), s.slots.len() / S3, s.f.dims.map(|d| (d - 1) / 8).iter().product::<usize>());
     }
 }
+
