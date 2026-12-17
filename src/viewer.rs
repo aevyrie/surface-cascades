@@ -1628,6 +1628,8 @@ const WARM_MS: f64 = 1000.0;
 /// warm-up also waits for this many timed GPU frames; the measured run repeats the path until MIN_FRAMES
 const WARM_FRAMES: u32 = 10;
 const MIN_FRAMES: usize = 60;
+/// updates after the path before the summary
+const DRAIN_UPDATES: u32 = 8;
 
 /// Benchmark run: 1 s warm-up, then the camera path over `secs` with deterministic animation time; per-frame
 /// per-pass GPU times are logged from the timestamp readback, summarised, appended to `bench/history.jsonl`, and
@@ -1638,7 +1640,8 @@ pub struct Bench {
     t0: Option<f64>,
     run_ms: f64,
     basis: (Vec3, Vec3, Vec3, Vec3),
-    drain_t: Option<f64>,
+    /// updates since the path ended, while the last measured frames' timestamps are read back
+    drain: Option<u32>,
     cpu_ms: Vec<f64>,
     /// past the warm-up: frames encoded now are measured
     measuring: bool,
@@ -1656,7 +1659,7 @@ impl Bench {
             "fly" => 2,
             p => panic!("--bench-path must be sweep, orbit or fly, not {p}"),
         };
-        Self { secs: secs.max(1.0) as f64, t0: None, run_ms: -WARM_MS, basis: (Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::NEG_Z), drain_t: None, cpu_ms: vec![], measuring: false, laps: 0, path }
+        Self { secs: secs.max(1.0) as f64, t0: None, run_ms: -WARM_MS, basis: (Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::NEG_Z), drain: None, cpu_ms: vec![], measuring: false, laps: 0, path }
     }
 }
 
@@ -1730,9 +1733,11 @@ fn bench_frame(
     let now = time.elapsed_secs_f64() * 1000.0;
     let t0 = *b.t0.get_or_insert(now);
     let total = b.secs * 1000.0;
-    if let Some(dt) = b.drain_t {
-        // path done: the last measured frames' readbacks land within a couple of frames (the GPU is waited on)
-        if now - dt < 100.0 {
+    if let Some(n) = b.drain.as_mut() {
+        // path done: the last measured frame's timestamps are resolved by the frame after it and read back once that
+        // one is done, a few updates later (rendering runs an update behind, one frame stays in flight)
+        *n += 1;
+        if *n < DRAIN_UPDATES {
             return;
         }
         let log = perf.0.lock().unwrap().log.take().unwrap_or_default();
@@ -1760,7 +1765,7 @@ fn bench_frame(
         b.laps += 1;
         if measured >= MIN_FRAMES {
             b.measuring = false;
-            b.drain_t = Some(now);
+            b.drain = Some(0);
             return;
         }
     }

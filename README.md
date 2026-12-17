@@ -136,7 +136,8 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
 - `./shot.sh <name> <args...>` writes `shots/<name>.{png,log}`.
 - `--bench secs [--bench-path sweep|orbit|fly]`: camera path with deterministic time; prints per-pass GPU ms
   avg/p50/p95/max, the slowest frames and dropped frames, appends to `bench/history.jsonl`. `--bench all` runs every
-  scene. Bench mode waits on the GPU each frame so each is timed; `BENCH_PIPELINED=1` doesn't.
+  scene. Bench mode keeps one frame in flight (the CPU prepares the next frame while the GPU runs this one) so each is timed;
+  `BENCH_PIPELINED=1` doesn't wait.
 - `--ghost <mode>:<prefix>`: step response. Converges, applies one change and dumps raw frames after it. Modes:
   `cam` / `cam=<deg>` (turn), `light` (animation +1.5 s), `time=<ms>`, `toggle` (lights), `color=<name>`
   (gi-showcase). `tools/converge.py <prefix>` reports the error above the noise floor and the fraction of the step

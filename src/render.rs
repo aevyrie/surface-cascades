@@ -30,6 +30,8 @@ struct Gi {
     captured: Vec<String>,
     /// raw per-frame dumps in flight (FrameState::capture_now)
     raw_caps: Vec<(String, wgpu::Buffer, UVec2, u32, std::sync::Arc<std::sync::atomic::AtomicU8>)>,
+    /// benchmarks: the end of the last frame's GPU work, waited for after the next frame is submitted
+    in_flight: Option<wgpu::SubmissionIndex>,
 }
 
 /// scripted run without a window (set by main before the app starts)
@@ -106,7 +108,7 @@ fn prepare_gi(
         let view = ViewPasses::new(wdev, &queue, &solver.prelude, &solver, init.raster.as_ref(), (init.ref_opts, init.time_dep, init.diag, &init.ref_scene), init.vskip);
         info!("GPU setup (buffers + pipeline compile): {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         let timer = GpuTimer::new(wdev, &queue, &perf.0);
-        commands.insert_resource(Gi { solver, view, timer, frame: FrameState::default(), have_image: false, capture: None, capture_tex: None, captured: vec![], raw_caps: vec![] });
+        commands.insert_resource(Gi { solver, view, timer, frame: FrameState::default(), have_image: false, capture: None, capture_tex: None, captured: vec![], raw_caps: vec![], in_flight: None });
         commands.remove_resource::<SolverInit>();
         return;
     };
@@ -264,7 +266,7 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>) {
 /// render-world frames completed (scripted runs' watchdog, main.rs)
 pub static RENDER_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Res<RenderDevice>, shared: Res<SharedFrame>) {
+fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Res<RenderDevice>, queue: Res<RenderQueue>, shared: Res<SharedFrame>) {
     RENDER_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some(mut gi) = gi else { return };
     gi.timer.after_submit(&perf.0);
@@ -277,11 +279,24 @@ fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Re
             f.capture = None; // tells the main world the file is written
         }
     }
-    // benchmarks wait for the GPU every frame, so every frame is timed (and none queue up behind slow ones)
-    // BENCH_PIPELINED=1: no wait (CPU and GPU overlap as in interactive use; some frames may go untimed).
-    // Headless runs always wait: with no presentation to throttle them, frames would queue far ahead of the GPU.
-    let wait = HEADLESS.load(std::sync::atomic::Ordering::Relaxed) || (gi.frame.bench != 0 && !*BENCH_PIPELINED);
-    let _ = device.wgpu_device().poll(if wait { wgpu::PollType::wait_indefinitely() } else { wgpu::PollType::Poll });
+    // Benchmarks keep one frame in flight: once this frame is submitted, wait for the previous one. The GPU runs this
+    // frame while the CPU updates, extracts, prepares and encodes the next, so the frame interval is the slower of
+    // the two rather than their sum; every frame is still timed, and none queue up behind slow ones.
+    // BENCH_PIPELINED=1: no wait (as in interactive use; some frames may go untimed).
+    // Other headless runs wait for each frame: with no presentation to throttle them, frames would queue far ahead of
+    // the GPU, and scripted shots see the same readback timing on every run.
+    let poll = if gi.frame.bench != 0 && !*BENCH_PIPELINED {
+        let end = queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
+        match gi.in_flight.replace(end) {
+            Some(prev) => wgpu::PollType::Wait { submission_index: Some(prev), timeout: None },
+            None => wgpu::PollType::Poll,
+        }
+    } else if HEADLESS.load(std::sync::atomic::Ordering::Relaxed) {
+        wgpu::PollType::wait_indefinitely()
+    } else {
+        wgpu::PollType::Poll
+    };
+    let _ = device.wgpu_device().poll(poll);
 }
 
 /// Raw dumps: map after submit, then write header (width, height: u32 LE) + unpadded Rgba16Float rows.
