@@ -429,24 +429,19 @@ const NEAR_LIVE_RAYS: i32 = 16;
 // depends on the pose, so neither the reprojected history nor last frame's quad traces hold for it. (This frame's
 // estimate holds for the next frame if nothing moves within reach meanwhile, which that frame tests.) Each mover that
 // moved since the last frame carries a bound on how far any of its points moved (su.mv[5k + 4].w, clipmap.rs), so
-// its distance now less that bound is a lower bound on its distance at either pose: the bounding sphere's distance
-// for a rigid mover, the skin volume's (sdf_skin) less the segments' largest bound for a skinned mesh.
+// its bounding sphere's distance now less that bound is a lower bound on its distance at either pose.
 fn near_moving(p: vec3f, reach: f32) -> bool {
-  var ds = 0.;
   for (var i = 0u; i < su.mv_n.x; i++) {
     let S = su.mv[5u * i + 3u]; let w = su.mv[5u * i + 4u].w;
     if (w <= 0. || S.w < 0.) { continue; }
-    if (i >= su.mv_n.y) { ds = max(ds, w); continue; }
     if (length(p - S.xyz) - S.w - w < reach) { return true; }
   }
-  if (ds <= 0.) { return false; }
-  var r = vec2f(1e4, 0.); sdf_skin(p, &r);
-  return r.x - ds < reach;
+  return false;
 }
 fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   // pixels on moving objects use the probes (mover_at; the near trace's misses read level-1 probes, which
-  // floating objects don't have), and so do dynamic objects without mover probes and skinned meshes (see README).
-  if (vu.near.x == 0u || nls() < 2 || g_skin || mover_at(p, n) || scene_dynamic(p).x < .01) { return irr_at(pn, n, true); }
+  // floating objects don't have), and so do dynamic objects without mover probes (see README).
+  if (vu.near.x == 0u || nls() < 2 || mover_at(p, n) || scene_dynamic(p).x < .01) { return irr_at(pn, n, true); }
   if (vu.near.x == 2u) { return irr_at(pn, n, true) * sdf_ao(pn, n); }
   let fr = select(5.588238 * f32(vu.misc.x % 64u), 0., (VSKIP & 128u) != 0u); var occ: f32;
   var U = vec3f(0.); var cov = 1.;   // open merged irradiance, and its probes' coverage (near_open)
@@ -527,12 +522,6 @@ fn v_trace(ro: vec3f, rd: vec3f, tmax: f32) -> f32 {
 struct Hit { p: vec3f, n: vec3f, id: f32, ok: bool }
 var<private> g_alb: vec3f;
 var<private> g_has_alb: bool = false;   // textured base colour from the G-buffer (overrides material() albedo)
-// The pixel is on a skinned mesh (raster G-buffer normal w = 2). Everything but its own image sees the mesh as rigid
-// segments (fields.wgsl sdf_skin), which lie within su.mv_n.z (the segments' largest vertex offset from the skinned
-// mesh at this pose) of it: its secondary rays and lookups start that much farther out along the normal, outside the
-// segments, and it reads the world probes (near_indirect).
-var<private> g_skin: bool = false;
-fn skin_lift() -> f32 { if (!g_skin) { return 0.; } return bitcast<f32>(su.mv_n.z); }
 fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
   var h: Hit; h.ok = false;
   if (PRIMARY == 1u) {
@@ -545,7 +534,7 @@ fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
   }
   let g = textureLoad(gb_pos, px, 0); let gn = textureLoad(gb_nrm, px, 0);
   if (gn.w <= 0.) { return h; }
-  h.p = g.xyz; h.n = gn.xyz; h.id = g.w; h.ok = true; g_skin = gn.w > 1.5;
+  h.p = g.xyz; h.n = gn.xyz; h.id = g.w; h.ok = true;
   let ga = textureLoad(gb_alb, px, 0); g_has_alb = ga.w > .5; g_alb = ga.rgb;
   return h;
 }
@@ -558,7 +547,7 @@ const DIRECT_ONLY: bool = (VSKIP & 16384u) != 0u;
 // A primary hit is on the exact surface (the mesh's position and interpolated normal): direct light and its highlights
 // are evaluated there. Its shadow rays start px_lift() above it, since the distance field they march may place the
 // surface up to half a voxel (frame.bias) off; the probe and near-field lookups use the offset point pn.
-fn px_lift() -> f32 { return frame.bias + SH_LIFT + skin_lift(); }
+fn px_lift() -> f32 { return frame.bias + SH_LIFT; }
 // Direct light at the pixel's surface point, recording its shadow factors (g_vis) for direct_spec. The lights proved
 // clear for the pixel's whole tile (tile_light_main) take shadow factor 1 instead of a march, those proved blocked 0;
 // the others' marches skip
@@ -608,7 +597,7 @@ fn direct_px(p: vec3f, n: vec3f) -> vec3f {
     g_vis_use |= sh; g_vis_pa = g_dl_ca & sh; g_vis_pt = g_vis_use & ~sh;
     // the weak lights left take the probes' factors (light_weak)
     let wk = light_weak(p, n) & ~g_vis_use;
-    if (VIS_CACHE && wk != 0u && !g_skin && !on_rigid_mover(p)) {
+    if (VIS_CACHE && wk != 0u && !on_rigid_mover(p)) {
       let f = probe_factors(p + n * px_lift(), n);
       if (g_pf_ok) {
         for (var i = 0u; i < 13u; i++) {
@@ -633,7 +622,7 @@ var<private> g_dl_e: vec3f;   // the direct pass's direct irradiance
 var<private> g_dl_s: vec3f;   // and highlights (direct_spec)
 fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>) -> vec3f {
   let mat = surf_mat(p, id);
-  let pn = p + n * (frame.bias + skin_lift());   // primary hits are on the exact surface; the GI/shadow field may be offset by ~½ voxel
+  let pn = p + n * frame.bias;   // primary hits are on the exact surface; the GI/shadow field may be offset by ~½ voxel
   let gi = !DIRECT_ONLY && frame.gi != 0u;
   var E = vec3f(0.);
   if (!DIRECT_ONLY) { E = near_indirect(p, pn, n); }
@@ -679,7 +668,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
   let p = hit.p; let n = hit.n; let m = vec2f(0., hit.id); let t = length(p - eye);
-  let pb = p + n * (frame.bias + skin_lift());
+  let pb = p + n * frame.bias;
   var c: vec3f; var sp: vec3f;
   switch (DBG) {
     case 1u: { c = near_indirect(p, pb, n) / PI; }
@@ -842,7 +831,7 @@ fn dl_main(@builtin(global_invocation_id) gid: vec3u) {
   var Sd = vec3f(0.);
   if (!lambert(mat)) {
     let gi = !DIRECT_ONLY && frame.gi != 0u;
-    g_lobe_t = select(0., lobe_t_end(p + n * (frame.bias + skin_lift()), mat.rough), gi);
+    g_lobe_t = select(0., lobe_t_end(p + n * frame.bias, mat.rough), gi);
     Sd = direct_spec(p, n, -rd, mix(vec3f(.04), mat.alb, mat.metal), mat.rough);
   }
   hist[(1u - vu.misc.w) * npx() + di] = vec4f(E, 0.);
@@ -873,7 +862,6 @@ fn tile_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocatio
   if (inb) {
     let gn = textureLoad(gb_nrm, vec2i(gid.xy), 0);
     if (gn.w > 0.) {
-      g_skin = gn.w > 1.5;
       let o = textureLoad(gb_pos, vec2i(gid.xy), 0).xyz + gn.xyz * px_lift();
       for (var i = 0; i < 3; i++) { atomicMax(&w_tlo[i], ~fkey(o[i])); atomicMax(&w_thi[i], fkey(o[i])); atomicAdd(&w_tn[i], i32(round(gn[i] * 1024.))); }
       atomicAdd(&w_tn[3], 1);

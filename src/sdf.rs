@@ -102,8 +102,7 @@ pub fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfPlan {
             println!("mat {i:>3} {:<28} alb {:.3?} rough {:.3} metal {:.3}", m.name, m.albedo.to_array(), m.rough, m.metal);
         }
     }
-    // skin segments aren't drawn: the raster draws the skinned mesh itself
-    let raster_movers: Vec<_> = scene.movers.iter().filter(|m| !m.skin).filter_map(|m| Some(((m.mesh?)(), m.pose))).take(crate::raster::MAX_MV).collect();
+    let raster_movers: Vec<_> = scene.movers.iter().filter_map(|m| Some(((m.mesh?)(), m.pose))).take(crate::raster::MAX_MV).collect();
     let raster = Some(crate::raster::RasterData::from_mesh(&mesh, &raster_movers, crate::scenes::gltf_scene::skin_raster()));
     // the triangles the probes snap to (snapper.rs)
     let surface = Some(MeshSurface::new(&mesh.positions, &mesh.indices, &mesh.normals));
@@ -113,15 +112,15 @@ pub fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfPlan {
 }
 
 /// A mesh mover's instance, to be placed once its field is there: (its field's source, mover index, local bounds,
-/// material, direct light, pose, skin segment).
-pub struct MoverPlan(usize, usize, Bounds, f32, bool, fn(&crate::scenes::SceneTime) -> crate::scenes::Pose, bool);
+/// material, direct light, pose).
+pub struct MoverPlan(usize, usize, Bounds, f32, bool, fn(&crate::scenes::SceneTime) -> crate::scenes::Pose);
 
 fn add_mover_instances(lib: &mut FieldLib, fields: &[usize], mv: &[MoverPlan]) -> Vec<(MeshMover, usize, Bounds)> {
     mv.iter()
-        .map(|&MoverPlan(u, i, b, mat, light, pose, skin)| {
+        .map(|&MoverPlan(u, i, b, mat, light, pose)| {
             let f = fields[u];
             let inst = lib.add_instance(f, bevy::math::Mat3::IDENTITY, Vec3::ZERO, true);
-            (MeshMover::new(f, inst, mat, light, pose, skin), i, b)
+            (MeshMover::new(f, inst, mat, light, pose), i, b)
         })
         .collect()
 }
@@ -156,7 +155,7 @@ fn mesh_mover_srcs(scene: &Scene, ht: f32) -> (Vec<FieldSrc>, Vec<MoverPlan>) {
             let m = &scene.movers[i];
             let u = uniq.iter().position(|u| u.0 == m.mesh.unwrap() as usize).unwrap();
             let (lo, hi) = ext[u];
-            MoverPlan(u, i, Bounds { min: lo, size: hi - lo }, m.mat, m.direct_light, m.pose, m.skin)
+            MoverPlan(u, i, Bounds { min: lo, size: hi - lo }, m.mat, m.direct_light, m.pose)
         })
         .collect();
     (srcs, mv)

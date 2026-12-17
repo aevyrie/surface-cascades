@@ -128,7 +128,7 @@ fn clip_mv(p: vec3f) -> vec2f {
     }
   }
   for (var i = 0u; i < 8u; i++) {
-    if (i >= su.mv_n.y) { break; }
+    if (i >= su.mv_n.x) { break; }
     let S = su.mv[5u * i + 3u]; let M = su.mv[5u * i + 4u]; let ds = length(p - S.xyz) - S.w;
     if (S.w >= 0. && !(sdf_movers_solid && M.z != 0.) && ds < r.x) { r = vec2f(ds, M.y); }
   }

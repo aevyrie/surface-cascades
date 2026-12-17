@@ -7,17 +7,12 @@ struct SdfU {
   clip_dense: vec4f,          // dense samples (sdf_clip.wgsl): 1 / texels per axis, samples per window axis
   f_off: vec4i,               // data offsets (vec4 units): instances, fields; the brick pool's slots along x, y
   f_pool: vec4f,              // 1 / brick pool dims (texels)
-  mv_n: vec4u,                // mesh movers, first skin segment (movers [y, x) are a skinned mesh's segments), the
-                              // segments' largest offset from the skinned mesh (f32 bits), 1 if a rigid mover is a
-                              // direct light
-  skin_o: vec4f,              // skin volume: world corner, voxel size (0: no skin)
-  skin_n: vec4f,              // skin volume: voxels per axis, the skin's material
+  mv_n: vec4u,                // mesh movers (at most 8), -, -, 1 if one is a direct light
   mv: array<vec4f, 160>,      // per mover: local-from-world rows (3), (world centre, bounding-sphere radius of the triangles; < 0 = off), (field, material, 1 if a direct light, how far any of its points moved since the last frame: 0 if it didn't)
 }
 @group(0) @binding(15) var<uniform> su: SdfU;
 @group(0) @binding(16) var f_pool: texture_3d<f32>;               // field brick pool, RG8Unorm: distance, palette index
 @group(0) @binding(17) var<storage, read> f_data: array<vec4f>;
-@group(0) @binding(19) var skin_vol: texture_3d<f32>;            // R: the skin segments' distance (skin_vol.wgsl)
 
 // Per-mesh fields (fields.rs): levels of sparse bricks of 8³ cells (voxel h·2^k), each brick in a narrow band of the
 // surface a slot of 9³ texels in the brick pool (signed distance over ±the level's range), in pages of 8³ bricks. A
@@ -100,21 +95,17 @@ fn inst_local(i: i32, p: vec3f, q: ptr<function, vec3f>, mover: ptr<function, bo
   return i32(e.x);
 }
 
-// Mesh movers, evaluated directly from their fields (scene WGSL calls this in scene_dynamic). With the rigid
-// movers in the clipmap, the clipmap provider (sdf_clip.wgsl clip_dyn) sets sdf_in_map: it reads them there. The rigid
-// movers (at most 8) come first; the scene's skinned meshes, when it has any, are rigid segments after them, read
-// through the skin volume (sdf_skin, which returns at once without one).
+// Mesh movers, evaluated directly from their fields (scene WGSL calls this in scene_dynamic). With the
+// movers in the clipmap, the clipmap provider (sdf_clip.wgsl clip_dyn) sets sdf_in_map: it reads them there.
 var<private> sdf_in_map: bool = false;
 // sdf_movers_solid: only the movers that occlude (not the direct lights, which shadow marches step through)
 var<private> sdf_movers_solid: bool = false;
-// sdf_rigid_only: only the rigid movers (not the skin segments)
-var<private> sdf_rigid_only: bool = false;
 fn sdf_mesh_movers(p: vec3f) -> vec2f {
   var r = vec2f(1e9, -1.);
-  // rigid movers in the clipmap are already in map()'s static part; the skin never is
-  let n_rigid = select(su.mv_n.y, 0u, sdf_in_map && su.clip.z != 0.);
+  // movers in the clipmap are already in map()'s static part
+  let n = select(su.mv_n.x, 0u, sdf_in_map && su.clip.z != 0.);
   for (var i = 0u; i < 8u; i++) {
-    if (i >= n_rigid) { break; }
+    if (i >= n) { break; }
     let S = su.mv[5u * i + 3u]; let M = su.mv[5u * i + 4u];
     if (S.w < 0. || (sdf_movers_solid && M.z != 0.)) { continue; }
     let ds = length(p - S.xyz) - S.w;
@@ -124,46 +115,5 @@ fn sdf_mesh_movers(p: vec3f) -> vec2f {
     var mc: vec4i; let d = field_d(i32(M.x), q, 0, &mc);
     if (d < r.x) { r = vec2f(d, M.y); }
   }
-  if (!sdf_rigid_only) { sdf_skin(p, &r); }
   return r;
-}
-
-// Skin segment i at p into r = (distance, material) (skin_vol.wgsl evaluates every segment at the skin volume's
-// voxels): three nested lower bounds, cheapest first, each standing in for the next beyond a band and blended into it
-// across the band, so the result is continuous: the segment's bounding sphere (beyond 2·SKIN_SPHERE), the distance to
-// its field box (beyond 2·SKIN_BAND), and the field (field_d). A jump in a distance shows in soft shadows and the near
-// field as contour lines.
-const SKIN_SPHERE: f32 = .25;
-const SKIN_BAND: f32 = .125;
-// distance from a local point to field f's mesh bounds (0 inside)
-fn field_box(f: i32, q: vec3f) -> f32 {
-  let fo = su.f_off.y + FH * f; let b = f_data[fo + 1]; let c = f_data[fo + 2];
-  return length(q - clamp(q, b.xyz, c.xyz));
-}
-fn skin_segment(i: u32, p: vec3f, r: ptr<function, vec2f>) {
-  let S = su.mv[5u * i + 3u];
-  if (S.w < 0.) { return; }
-  let ds = length(p - S.xyz) - S.w;
-  if (ds >= (*r).x) { return; }
-  let M = su.mv[5u * i + 4u];
-  var d = ds;
-  if (ds < 2. * SKIN_SPHERE) {
-    let r0 = su.mv[5u * i]; let r1 = su.mv[5u * i + 1u]; let r2 = su.mv[5u * i + 2u];
-    let q = vec3f(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
-    let o = field_box(i32(M.x), q);
-    var b = o;
-    if (o < 2. * SKIN_BAND) { var mc: vec4i; b = mix(field_d(i32(M.x), q, 0, &mc), o, clamp(o / SKIN_BAND - 1., 0., 1.)); }
-    d = mix(b, ds, clamp(ds / SKIN_SPHERE - 1., 0., 1.));
-  }
-  if (d < (*r).x) { *r = vec2f(d, M.y); }
-}
-// The skin segments' distance, from the skin volume: trilinear inside the box of its voxel centres, and outside it
-// max(o, d(l) - o) at the box point l nearest p (o = |p - l|): the segments lie inside the box, and the distance is
-// 1-Lipschitz. Continuous, one texture read.
-fn sdf_skin(p: vec3f, r: ptr<function, vec2f>) {
-  let v = su.skin_o.w; if (v <= 0.) { return; }
-  let n = su.skin_n.xyz; let g = (p - su.skin_o.xyz) / v;
-  let l = clamp(g, vec3f(.5), n - .5); let o = length(g - l) * v;
-  let d = max(o, textureSampleLevel(skin_vol, sdf_samp, l / n, 0.).r - o);
-  if (d < (*r).x) { *r = vec2f(d, su.skin_n.w); }
 }

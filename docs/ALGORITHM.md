@@ -234,7 +234,7 @@ A pixel with a moving object within its trace's reach, at this frame's pose or t
 frame with 16 rays in a fixed per-pixel pattern and keeps no history: its contact term is that frame's alone. The
 test is a lower bound on the object's distance at either pose: each mover that moved carries a bound on how far any
 of its points moved since the last frame (its sphere centre's step plus the rotation's change at its bounding
-radius), subtracted from its bounding sphere's distance (a rigid mover) or from the skin volume's (a skinned mesh).
+radius), subtracted from its bounding sphere's distance.
 Quad traces from the last frame and reprojected history describe the pose they were traced at, and next to a moving
 object they would trail it (a contact shadow left where a foot was, a lit patch where it now is).
 
@@ -253,34 +253,16 @@ neither lookups nor the mover's finer levels read it. So with world probes insid
 over the floor's probes): lookups skip them, decided each time the probe integrates. A mover that reflects nothing
 (every material black, such as a moving sphere light) gets no probes: its radiance is its emission.
 
-**Skinned meshes** (glTF skins, `skin.rs`) are seen two ways. Primary visibility rasterizes the mesh itself with
-linear-blend skinning in the vertex stage (`raster.wgsl` `vs_skin`): each vertex is Σ wⱼ Mⱼ v with Mⱼ the joint's
-world transform from the animation times its inverse bind matrix, so the image has the exact skinned surface.
-Everything else (secondary rays, shadows, the near field, the in-app reference) sees rigid segments: at load each
-triangle goes to its dominant joint (the largest weight summed over its vertices); a segment with under 1% of the
-surface area, and while there are more than 24 the smallest, joins its nearest ancestor joint's segment; each
-segment's cuts are closed by a fan per boundary loop, and the segment is baked once, in its joint's bind frame, as a
-mesh mover posed each frame by its joint's world transform. The segments carry no probes: pixels on the skinned mesh
-read the world probes around it (object-space probes on 15 segments cost about 40 ms per frame).
+**Skinned meshes** (glTF skins, `skin.rs`) are drawn and lit, but take no part in the light transport. The raster
+pass skins them in the vertex stage (`raster.wgsl` `vs_skin`): each vertex is Σ wⱼ Mⱼ v with Mⱼ the joint's world
+transform from the animation times its inverse bind matrix, so the G-buffer has the exact skinned surface, and its
+pixels are shaded like any surface's: direct light with shadows from the scene, the probes and the near field around
+them. They are in no distance field and have no probes, so the rest of the scene does not see them:
 
-The segments are read through a skin volume (`skin_vol.wgsl`): a world-aligned 3D texture at twice the segments' finest
-field voxel (the world's voxel), sized at load for the rest pose's segment spheres with 25% slack and 0.25 m margin, placed each frame
-around the posed spheres (its voxels grow when a pose needs more room) and rewritten whenever a segment moves. A
-voxel holds the distance to the nearest segment, so any read of the skin is one trilinear sample however many
-segments there are; outside the volume the read is max(o, d(l) − o), with l the nearest point of the volume and
-o = |p − l|, a lower bound continuous with the inside. The skin has one material, its first segment's. A segment's
-distance at a voxel is continuous in space (a jump shows in soft shadows and the near field as contour lines): it is
-its field within 0.125 m of the field box, the box distance beyond 0.25 m, its bounding sphere's distance beyond
-0.5 m from the sphere, and blended linearly across 0.125–0.25 m and 0.25–0.5 m (each a lower bound, so every blend
-is too). A pixel on the skinned mesh (the G-buffer marks it) starts its shadow rays and lookups farther out along the
-normal by the segments' largest vertex offset from the skinned mesh at the current pose (computed each frame from the
-joint matrices), so they start outside the segments. Scenes without skins skip all of this at the skin volume's
-check (`sdf_skin`: no volume).
-
-- **E12, joint approximation.** A segment moves rigidly with one joint, while the skinned surface near a joint
-  blends several. Bending a joint by θ opens a wedge on the outside of the bend and overlaps the segments on the
-  inside; the gap at a limb of radius r is up to about r·θ wide. Shadows, occlusion and bounce from the skinned mesh
-  carry that error; its own image does not. The skin volume adds its trilinear error at its voxel (the world's).
+- **E12, skins out of the transport.** A skinned mesh casts no shadow and occludes no probe ray, and its own surface
+  reflects no light onto anything (no contact shadow under a walking character, no bounce from it). Its pixels read
+  the light of the scene as if it were absent: the probes and near-field rays near it pass through it, so its
+  self-occlusion (an arm against the body) is missing. The in-app reference does not contain it either.
 
 ## Scheduling and time
 
@@ -525,8 +507,7 @@ and the hit in front of the probe's, both within a quarter of the stack's base s
 so never a probe across a wall. Only where neither covers it with a current cache, or on a rigid moving object, does
 a hit march its lights: the world's probes sit on
 the static surfaces, and their shadow says nothing of a mover's surface (a sunlit card turning in a dark room lies in
-the shadow of every probe around it). Skin segments carry no probes and read the world's for all their light, these
-factors included.
+the shadow of every probe around it).
 
 - **E8, shadow approximation.** Penumbrae are estimated from straight edges: the SDF's minimum distance along
   the ray outside occluders, and two cross-sections of each occluder the ray passes through, so at corners (two

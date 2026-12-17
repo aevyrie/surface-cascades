@@ -42,7 +42,6 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "scene_lib.wgsl",
     "sdf_analytic.wgsl",
     "sdf_clip.wgsl",
-    "skin_vol.wgsl",
     "taa.wgsl",
     "view.wgsl",
     "wake_args.wgsl",
@@ -238,7 +237,6 @@ mod tests {
             }
         }
         bad.extend(check("clip composite", &format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"))));
-        bad.extend(check("skin volume", &format!("{}\n{}", src("fields.wgsl"), src("skin_vol.wgsl"))));
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
@@ -284,7 +282,6 @@ mod tests {
         srcs.extend(
             [
                 ("clip composite", format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"))),
-                ("skin volume", format!("{}\n{}", src("fields.wgsl"), src("skin_vol.wgsl"))),
                 ("wake args", src("wake_args.wgsl").to_string()),
                 ("ring reset", format!("const VIS_WORDS: i32 = {};\n{}", crate::solver::VIS_WORDS, src("ring_reset.wgsl"))),
                 ("taa", format!("{}\n{}", src("camera.wgsl"), src("taa.wgsl"))),

@@ -791,8 +791,7 @@ fn tile_blocked(b: u32, c: vec3f, rho: f32, lift: f32, t0: f32) -> bool {
 const TILE_BSTEPS: i32 = 32;
 // whether p lies on a rigid moving object (the world's probes say nothing of its shadows, hit_light)
 fn on_rigid_mover(p: vec3f) -> bool {
-  sdf_rigid_only = true; let r = shadow_dyn(p).x < map_static(p).x; sdf_rigid_only = false;
-  return r;
+  return shadow_dyn(p).x < map_static(p).x;
 }
 // probe_read's read of one probe's shadow factors for level lv (tier 0: the irradiance weight; tier 1: trilinear
 // among the probes that see the hit), into the level's sums
@@ -829,9 +828,8 @@ fn vis_levels(e0: i32, lv0: i32, ro: vec3f, n: vec3f, tier: i32, wt: f32, rest: 
 // Direct light at a probe-ray hit: every light evaluated at the hit, its shadow factor interpolated from the probes'
 // cached visibility (light_vis.wgsl, probe_factors) instead of marched. Where no probe covers the hit it marches every
 // light, and so does a hit on a rigid moving object: the world's probes sit on the static surfaces, whose shadow says
-// nothing of a mover's (a sunlit card turning in a dark room is in the shadow of every probe around it). Skin segments
-// carry no probes and take all their light from the world's, these factors too. With `bounce` also the irradiance
-// irr_terms(p + n * .01, n, false, base) gives there (HitLight.b), from the same read of the probes (probe_read).
+// nothing of a mover's (a sunlit card turning in a dark room is in the shadow of every probe around it). With
+// `bounce` also the irradiance irr_terms(p + n * .01, n, false, base) gives there (HitLight.b), from the same read of the probes (probe_read).
 // One direct_light_m call site (GPU compilers inline every call).
 struct HitLight { d: vec3f, b: vec3f }
 fn hit_light(p: vec3f, n: vec3f, bounce: bool, base: bool) -> HitLight {

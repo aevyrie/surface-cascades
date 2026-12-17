@@ -53,7 +53,7 @@ on them; finer ones follow the camera, re-centred by whole bricks. A scene that 
   moved since is bounded by its sphere there (sdf_clip.wgsl `clip_movers_bound`).
 - Memory: the page table is 64³·NL·8 bytes; the pool's capacity is twice the bricks the start needs.
 
-Skinned meshes stay out of the clipmap: their segments are read through the skin volume (scene_dynamic).
+Skinned meshes are in no field (ALGORITHM.md E12).
 
 ## Correctness
 

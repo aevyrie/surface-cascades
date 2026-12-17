@@ -521,7 +521,6 @@ impl Solver {
                 tex3d_entry(16, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_entry(17, true),
                 storage_entry(18, false),
-                tex3d_entry(19, wgpu::TextureSampleType::Float { filterable: true }),
             ],
         );
         let sdf_samp = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -796,7 +795,6 @@ impl Solver {
                     wgpu::BindingResource::TextureView(&fields.pool_view),
                     fields.data.as_entire_binding(),
                     need.as_entire_binding(),
-                    wgpu::BindingResource::TextureView(&fields.skin_view),
                 ],
                 &[1, 3, 13, 14],
             )

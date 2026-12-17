@@ -90,9 +90,9 @@ fn fs(v: VOut) -> FOut {
 // opaque triangles (sorted first, see raster.rs): no discard, so early depth / HSR stay on
 @fragment
 fn fs_opaque(v: VOut) -> FOut { return shade(v, base_opaque(v)); }
-// skinned meshes: the normal's w = 2 marks the pixel as on a skinned mesh (view.wgsl g_skin)
+// skinned meshes: shaded like any surface
 @fragment
-fn fs_skin(v: VOut) -> FOut { var o = shade(v, base_opaque(v)); o.o1.w = 2.; return o; }
+fn fs_skin(v: VOut) -> FOut { return shade(v, base_opaque(v)); }
 
 fn shade(v: VOut, tx: vec4f) -> FOut {
   let f = mats[2u * v.mat]; let x = mats[2u * v.mat + 1u];

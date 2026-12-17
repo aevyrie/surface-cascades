@@ -50,8 +50,8 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
   spacing ratios, directions and intervals, the top one merging into the world level above it. Level 0 is used for
   every lookup on the mover, including cascade ray hits, so a bright mover doesn't light itself through world probes.
 - **Skinned meshes** (glTF skins, `skin.rs`) are rasterized with linear-blend skinning from the joint matrices of
-  Bevy's animation; for shadows, secondary rays and the reference they are rigid per-joint segments, each a mesh mover
-  posed by its joint, without probes of their own: the skin reads the world probes (`docs/ALGORITHM.md`, E12).
+  Bevy's animation and lit like any surface; they are in no distance field and have no probes, so they cast no
+  shadow and add no bounce (`docs/ALGORITHM.md`, E12).
 - **Antialiasing.** Primary rays (and the raster G-buffer) are offset within their pixel by a 16-frame Halton
   sequence; `taa.rs` blends each frame's samples into the reprojected history, clipped to the frame's own 3×3
   neighbourhood, before lens glare and tonemapping. It antialiases only: the GI it receives is already denoised.
@@ -71,7 +71,7 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 | `taa.rs` | temporal antialiasing: jittered primary visibility resolved with reprojection and a neighbourhood clip |
 | `flare.rs`, `flare/psf.rs` | lens glare on the displayed image: the image convolved by FFT with a lens's point spread function |
 | `movers.rs` | object-space probes for moving objects |
-| `skin.rs` | skinned meshes: segments by dominant joint (mesh movers, read through the skin volume, `shaders/skin_vol.wgsl`), raster payload |
+| `skin.rs` | skinned meshes: raster payload (bind pose, joints, weights) |
 | `viewer.rs`, `render.rs`, `main.rs` | view pass (shading, near trace, reflections), controls, render-graph glue, CLI |
 | `raster.rs` | raster G-buffer for mesh scenes |
 | `reference.rs`, `ref_bvh.rs` | path-traced reference, error stats |

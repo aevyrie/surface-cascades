@@ -166,9 +166,6 @@ pub struct MoverDef {
     pub mesh: Option<fn() -> crate::fields::MeshSrc>,
     /// false: no probes (a surface that reflects nothing, e.g. a black emitter: its radiance is its emission)
     pub probes: bool,
-    /// a rigid segment of a skinned mesh (gltf_scene.rs): the raster draws the skinned mesh instead of the segment,
-    /// and the segments are the last movers
-    pub skin: bool,
     /// every surface of it is a direct light (`is_direct_light`): shadow marches step through it, it occludes nothing
     pub direct_light: bool,
 }
