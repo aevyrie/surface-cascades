@@ -248,10 +248,10 @@ impl ViewPasses {
             });
             let s = source.clone();
             let pipe = compute_pipeline(device, "view", move || s(), &[&solver.g0_layout, &self.view_layout]);
-            // the direct pass's kernels: coarse samples, fine samples, pixels (view.wgsl dl_coarse, dl_fine, dl_main)
-            let dl = ["dl_coarse", "dl_fine", "dl_main"].map(|e| {
+            // the direct pass's kernels: coarse samples, fine samples, pixels
+            let dl = DL_KERNELS.map(|(l, e)| {
                 let s = source.clone();
-                compute_pipeline_entry(device, "direct light", move || s(), e, &[&solver.g0_layout, &self.view_layout])
+                compute_pipeline_entry(device, l, move || s(), e, &[&solver.g0_layout, &self.view_layout])
             });
             if self.tile_pipe[b as usize].is_none() {
                 let (s, s2, s3) = (source.clone(), source.clone(), source.clone());
@@ -481,6 +481,10 @@ impl ViewPasses {
         }
     }
 }
+
+/// The direct pass's kernels, in dispatch order (view.wgsl dl_coarse, dl_fine, dl_main): label and entry point. They
+/// share one source, so each needs a label of its own (gpu_util claim_label).
+pub const DL_KERNELS: [(&str, &str); 3] = [("direct light coarse", "dl_coarse"), ("direct light fine", "dl_fine"), ("direct light", "dl_main")];
 
 // ---------------------------------------------------------------- main world
 

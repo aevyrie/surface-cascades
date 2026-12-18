@@ -200,6 +200,12 @@ fn compute_pipe(
     layouts: &[&wgpu::BindGroupLayout],
     lazy: bool,
 ) -> Pipe<wgpu::ComputePipeline> {
+    {
+        let mut entries = PIPE_ENTRIES.lock().unwrap();
+        if let Err(e) = claim_label(entries.get_or_insert_with(Default::default), label, entry) {
+            panic!("{e}");
+        }
+    }
     let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(|l| Some(*l)).collect();
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
@@ -218,6 +224,41 @@ fn compute_pipe(
         })
     };
     if lazy { Pipe::lazy(device, label, source, build) } else { Pipe::new(device, label, source, build) }
+}
+
+/// The entry point each compute pipe's label names, for the life of the process. `Pipe` caches pipes by label and
+/// source, not entry point: a second entry point of one source under the same label would be handed the first's
+/// pipeline, and its dispatches would run the other kernel.
+static PIPE_ENTRIES: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+/// Record that `label` names the pipe of entry point `entry`; an error if it already names another.
+fn claim_label(entries: &mut std::collections::HashMap<String, String>, label: &str, entry: &str) -> Result<(), String> {
+    match entries.get(label) {
+        Some(e) if e != entry => Err(format!("compute pipe '{label}' is entry point '{e}' and '{entry}': each entry point needs a label of its own")),
+        Some(_) => Ok(()),
+        None => {
+            entries.insert(label.to_string(), entry.to_string());
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A label names one entry point: the pipe cache keys on it, so reusing it for another would alias the two.
+    #[test]
+    fn a_label_names_one_entry_point() {
+        let mut m = std::collections::HashMap::new();
+        assert!(claim_label(&mut m, "flare rows_forward", "rows_forward").is_ok());
+        assert!(claim_label(&mut m, "flare rows_forward", "rows_forward").is_ok());
+        assert!(claim_label(&mut m, "flare rows_forward", "rows_inverse").is_err());
+        // the direct pass's three kernels, built from one source
+        for (label, entry) in crate::viewer::DL_KERNELS {
+            assert!(claim_label(&mut m, label, entry).is_ok(), "{label}");
+        }
+    }
 }
 
 /// Uniform buffer binding with a dynamic offset.
