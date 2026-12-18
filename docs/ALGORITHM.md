@@ -122,6 +122,15 @@ edge, so surfaces just outside the bounds use the outermost probes.
   now, and traces the seam itself elsewhere. Against trilinear weights alone, CPU visibility masks and continuous per-parent paths, seams
   give the lowest relL1, gradient error and energy error on the scene set (mean relL1 0.189 against 0.199-0.294)
   at 1.4× the cost of unmasked weights (continuous paths: 3.5-15×).
+  The parallax shows along concave edges. Near a ceiling, a wall probe's parents in the cell above lie in solid and
+  carry no weight, so the merge reads parents up to a cell lower on the wall. These see more of the lit room and
+  less of the ceiling. On test-room-glb the first bounce on the wall 10-60 cm below the ceiling is 15-19% above
+  Cycles. The error enters through the top level's merge (1 m spacing): with that level's probes tracing to the
+  scene diagonal instead, the band drops to 3-5%. Cornell's wall-ceiling edges show the same error. Continuing the
+  child's own ray over the parent's interval for every texel removes part of it, but it costs 20% of the cascade
+  passes and moves error elsewhere. A cheaper candidate would do the same only for the share of parents that are
+  missing in front of the child's surface plane, flagged per child by the linker: then the extra trace runs only
+  near concave edges and probe-volume edges.
 - **E5, probe placement bias.** The probe offset and the primary-hit bias move the estimate off the surface
   (contact darkening, light creeping under occluders).
 
