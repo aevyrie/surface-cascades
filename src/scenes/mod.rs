@@ -68,6 +68,14 @@ pub struct SphereLight {
     pub col: Vec3,
 }
 
+/// At most this many sphere lights and rectangle lights (common.wgsl MAX_LIGHTS, MAX_RECTS).
+pub const MAX_LIGHTS: usize = 8;
+pub const MAX_RECTS: usize = 12;
+/// Light slots (common.wgsl N_SLOTS): sphere lights 0-7, the sun 8, rectangles 9 on; their shadow factors take 8 bits
+/// each, four to a word (SLOT_WORDS).
+pub const N_SLOTS: usize = 9 + MAX_RECTS;
+pub const SLOT_WORDS: usize = N_SLOTS.div_ceil(4);
+
 /// A scene's lights for one frame.
 #[derive(Clone, Debug, Default)]
 pub struct Lights {
@@ -78,12 +86,13 @@ pub struct Lights {
     /// the sun's angular diameter (radians)
     pub sun_angle: f32,
     pub spheres: Vec<SphereLight>,
-    /// at most MAX_RECTS (4) one-sided rectangular emitters, lit by next-event estimation like the spheres
+    /// at most MAX_RECTS one-sided rectangular emitters, lit by next-event estimation like the spheres
     pub rects: Vec<RectLight>,
 }
 
 /// A one-sided rectangular emitter: corner, two edges, emitting toward e1 × e2. Its surface's material id must be
-/// one of the scene's `is_direct_light` ids, with the same emitted radiance.
+/// one of the scene's `is_direct_light` ids; its radiance is that surface's times the surface's area over the
+/// rectangle's (1 for a rectangular surface), so the light's power is the surface's.
 #[derive(Clone, Copy, Debug)]
 pub struct RectLight {
     pub corner: Vec3,
@@ -188,6 +197,9 @@ pub struct Scene {
     pub exposure: f32,
     /// the material ids for which the WGSL's `is_direct_light` holds
     pub direct_ids: Vec<usize>,
+    /// the rect lights its uniforms carry (at most MAX_RECTS): the passes keep per-light arrays for that many
+    /// (solver.rs Prelude)
+    pub rects: usize,
 }
 
 /// The scene menu (web panel, `--scene <key>`, `--bench all`): key, name, and the glTF scene spec that defines the scene

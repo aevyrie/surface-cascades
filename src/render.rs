@@ -4,6 +4,7 @@
 //! displays the output image sees this frame's result), and reads back GPU timings.
 
 use crate::gpu_util::FrameUniform;
+use crate::scenes::{MAX_LIGHTS, MAX_RECTS};
 use crate::perf::{GpuTimer, SharedPerf};
 use crate::loader::SceneSlot;
 use crate::solver::Solver;
@@ -230,7 +231,7 @@ fn prepare_gi(
         res: f.res.as_vec2().to_array(),
         tan_h: f.tan_h,
         expo: f.expo,
-        num_lights: l.spheres.len().min(8) as u32,
+        num_lights: l.spheres.len().min(MAX_LIGHTS) as u32,
         light_on: f.light_on as u32,
         bounce: f.bounce as u32,
         gi: f.gi as u32,
@@ -243,16 +244,16 @@ fn prepare_gi(
         view: [gi.solver.bias, gi.solver.t_max, f.refl as u32 as f32],
         lod: gi.solver.lod_u[0],
         lod2: gi.solver.lod_u[1],
-        rects: [[0.0; 4]; 16],
-        num_rects: [l.rects.len().min(4) as u32, 0, 0, 0],
+        rects: [[0.0; 4]; 4 * MAX_RECTS],
+        num_rects: [l.rects.len().min(MAX_RECTS) as u32, 0, 0, 0],
         sun_ext: [(0.5 * l.sun_angle).tan(), 0.0, 0.0, 0.0],
         static_lights: [gi.solver.static_lights, 0, 0, 0],
     };
-    for (i, s) in l.spheres.iter().take(8).enumerate() {
+    for (i, s) in l.spheres.iter().take(MAX_LIGHTS).enumerate() {
         u.light_pos_r[i] = s.pos.extend(s.r).to_array();
         u.light_col[i] = s.col.extend(0.0).to_array();
     }
-    for (i, r) in l.rects.iter().take(4).enumerate() {
+    for (i, r) in l.rects.iter().take(MAX_RECTS).enumerate() {
         u.rects[4 * i] = r.corner.extend(0.0).to_array();
         u.rects[4 * i + 1] = r.e1.extend(0.0).to_array();
         u.rects[4 * i + 2] = r.e2.extend(0.0).to_array();

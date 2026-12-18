@@ -7,8 +7,10 @@
 //! the benchmark's camera keyframes, as six numbers each; `{"exposure": k}`: the default exposure, 1.2 without it;
 //! `{"probe_spacing": m}`: the level-0 probe spacing, 0.0625 m without it)
 //! and the lights:
-//! - nodes tagged `{"light": "rect"}` in their extras: their emissive triangles form a planar rectangle, emitting
-//!   along the triangles' normal with the emissive material's radiance (a RectLight),
+//! - nodes tagged `{"light": "rect"}` in their extras (at most MAX_RECTS): their emissive triangles, a flat emitter
+//!   (a rectangle, a disc), give a RectLight: the smallest rectangle around them, emitting along their normal with
+//!   the emissive material's radiance times their area (seen along that normal) over the rectangle's, so its power
+//!   is theirs,
 //! - nodes tagged `{"light": "sphere"}`: a sphere (centre and radius from its vertices) with its material's radiance,
 //! - a KHR_lights_punctual directional light: the sun, intensity = irradiance (W/m², exported with lighting mode RAW).
 //! Nodes tagged `{"probe_volume": true}` (empties drawn as a cube, half extent 1 in the node's frame) are probe
@@ -437,8 +439,13 @@ pub fn scene(spec: &str) -> Scene {
             direct.extend(em.iter().map(|t| t.1));
             match tag.as_str() {
                 "rect" => {
-                    let (corner, e1, e2) = rect_of(&em.iter().map(|t| t.0).collect::<Vec<_>>());
+                    let tris: Vec<[Vec3; 3]> = em.iter().map(|t| t.0).collect();
+                    let (corner, e1, e2) = rect_of(&tris);
+                    // the emitter's area seen along the normal (a disc fills pi / 4 of its square)
+                    let area = 0.5 * tris.iter().map(|t| (t[1] - t[0]).cross(t[2] - t[0])).sum::<Vec3>().length();
+                    let col = col * (area / e1.cross(e2).length()).min(1.0);
                     u.lights.rects.push(RectLight { corner, e1, e2, col });
+                    assert!(u.lights.rects.len() <= MAX_RECTS, "more than {MAX_RECTS} rect lights (node {:?})", node.name());
                 }
                 "sphere" => {
                     let pts: Vec<Vec3> = em.iter().flat_map(|t| t.0).collect();
@@ -503,6 +510,7 @@ pub fn scene(spec: &str) -> Scene {
             direct_light: m.all_light,
         })
         .collect();
+    let rects = u.lights.rects.len();
     *LOADED.lock().unwrap() = Some(Arc::new(Loaded { uniforms: u, movers, rest: poses, joints, skin }));
     let (path, gltf_scene, spec) = (leak(path.to_string()), gltf_scene.map(|s| leak(s.to_string())), leak(spec.to_string()));
     Scene {
@@ -518,5 +526,6 @@ pub fn scene(spec: &str) -> Scene {
         movers: mover_defs,
         exposure,
         direct_ids: direct,
+        rects,
     }
 }

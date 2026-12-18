@@ -410,6 +410,12 @@ plane's side (it covers the horizon's part and more) and for one elsewhere (it c
 the receiver is smaller than its plane (a box's face below its top edge) the march sees less of it, and the quotient
 is capped at 1. The proved cases keep their meaning: a march that returns 1 or 0 still does after the division. The
 shadow factors probes record for other points (`light_vis.wgsl`) keep the bare march, since those points' normals differ.
+A flat emitter of another shape (a lamp's round lens) is lit as the smallest rectangle around it, with its radiance
+scaled by the emitter's area over the rectangle's, so the light's power is the emitter's; the shapes differ only
+within about the emitter's own size of it. A scene has up to 12 rectangles; each light has a slot (spheres 0-7, the
+sun 8, rectangles 9 on) in the shadow masks and factors. The buffers hold every slot, but a pass's own per-light
+arrays hold only the scene's (its rect lights rounded up to 4, compiled in) and its loops stop at them, so a scene
+pays only for the rectangles it has.
 A rectangle's unoccluded irradiance is Lambert's closed form for a polygon clipped to the receiver's hemisphere; its
 shadow is a cone toward its centre with the penumbra of a disc of the same solid angle: its area seen at the angle
 between the ray and its normal. Seen edge-on, from a wall just below a ceiling light, it is a thin sliver in the

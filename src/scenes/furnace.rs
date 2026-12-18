@@ -83,5 +83,6 @@ pub fn scene() -> Scene {
         movers: vec![],
         exposure: 1.2,
         direct_ids: vec![],
+        rects: 0,
     }
 }

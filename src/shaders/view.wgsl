@@ -133,7 +133,7 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
     let E = frame.light_col[i].xyz * PI * L4.w * L4.w / (d * d) * NoL;
     acc += D * vis * F * E * wt;
   }
-  for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
+  for (var i = 0u; i < n_rects(); i++) {
     let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz; let ar = cross(e1, e2);
     let dl = frame.rects[4u * i].xyz + .5 * (e1 + e2) - p; let d = length(dl); let l = dl / d;
     if (dot(l, ar) >= 0.) { continue; }   // one-sided: emits toward -e1 x e2
@@ -564,43 +564,48 @@ fn px_lift() -> f32 { return frame.bias + SH_LIFT; }
 const DL_WEAK: f32 = .05;
 fn light_weak(p: vec3f, n: vec3f) -> u32 {
   let Y = vec3f(.2126, .7152, .0722);
-  var e: array<f32, 13>; var tot = 0.; var nr = 0.;
+  var e: array<f32, S_SLOTS>; var tot = 0.; var nr = 0.;
   if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) { e[8] = dot(frame.sun_col.xyz, Y) * max(dot(n, normalize(frame.sun_dir.xyz)), 0.); }
   let nl = min(frame.num_lights, MAX_LIGHTS);
   for (var i = 0u; i < nl; i++) {
     let lv = frame.light_pos_r[i].xyz - p; let D = length(lv);
     e[i] = dot(frame.light_col[i].xyz, Y) * sphere_illum(dot(n, lv / D), min(frame.light_pos_r[i].w / max(D, 1e-3), .999));
   }
-  for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
+  for (var i = 0u; i < n_rects(); i++) {
     let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
     let a = cross(e1, e2); let la = length(a); let lv = c + .5 * (e1 + e2) - p; let D = max(length(lv), 1e-3);
     let cl = -dot(lv, a) / (la * D); let cn = min(dot(n, lv) / D + sqrt(la / PI) / D, 1.);
     e[9u + i] = dot(frame.rects[4u * i + 3u].xyz, Y) * min(la * max(cl, 0.) * max(cn, 0.) / (D * D), PI);
   }
-  for (var i = 0u; i < 13u; i++) { tot += e[i]; nr += select(0., 1., e[i] > 0.); }
+  for (var i = 0u; i < S_SLOTS; i++) { tot += e[i]; nr += select(0., 1., e[i] > 0.); }
   var m = 0u;
-  for (var i = 0u; i < 13u; i++) { if (e[i] > 0. && e[i] <= DL_WEAK * tot / nr) { m |= 1u << i; } }
+  for (var i = 0u; i < S_SLOTS; i++) { if (e[i] > 0. && e[i] <= DL_WEAK * tot / nr) { m |= 1u << i; } }
   return m;
 }
 fn direct_px(p: vec3f, n: vec3f) -> vec3f {
   if (PRIMARY == 2u) {
     let px = vec2u(g_di % u32(frame.res.x), g_di / u32(frame.res.x)); let k = tile_at(px);
-    let m = hist[k + 13u]; let mb = u32(m.z); g_vis_use = u32(m.x) | mb; g_vis_stat = u32(m.y); g_vis_in = vec4u(0xffffffffu);
-    for (var i = 0u; i < 13u; i++) { if ((mb & (1u << i)) != 0u) { g_vis_in[i / 4u] &= ~(0xffu << (8u * (i % 4u))); } }
+    let m = hist[k + TILE_MASK]; let mb = u32(m.z); g_vis_use = u32(m.x) | mb; g_vis_stat = u32(m.y);
+    var vin = Words();
+    for (var w = 0u; w < S_WORDS; w++) { set_word(&vin, w, 0xffffffffu); }
+    for (var i = 0u; i < S_SLOTS; i++) {
+      if ((mb & (1u << i)) != 0u) { set_word(&vin, i / 4u, word(vin, i / 4u) & ~(0xffu << (8u * (i % 4u)))); }
+    }
     // the weak lights left take the probes' factors (light_weak)
     let wk = light_weak(p, n) & ~g_vis_use;
     if (VIS_CACHE && wk != 0u && !on_rigid_mover(p)) {
       let f = probe_factors(p + n * px_lift(), n);
       if (g_pf_ok) {
-        for (var i = 0u; i < 13u; i++) {
-          if ((wk & (1u << i)) != 0u) { let b = 0xffu << (8u * (i % 4u)); g_vis_in[i / 4u] = (g_vis_in[i / 4u] & ~b) | (f[i / 4u] & b); }
+        for (var i = 0u; i < S_SLOTS; i++) {
+          if ((wk & (1u << i)) != 0u) { let b = 0xffu << (8u * (i % 4u)); set_word(&vin, i / 4u, (word(vin, i / 4u) & ~b) | (word(f, i / 4u) & b)); }
         }
         g_vis_use |= wk;
       }
     }
-    g_sh_skip = array<vec4f, 8>(hist[k + 5u], hist[k + 6u], hist[k + 7u], hist[k + 8u], hist[k + 9u], hist[k + 10u], hist[k + 11u], hist[k + 12u]);
+    for (var w = 0u; w < S_WORDS; w++) { g_sh_skip[w] = hist[k + TILE_SKIP + w]; g_sh_skip[S_WORDS + w] = hist[k + TILE_SKIP + SLOT_WORDS + w]; }
+    g_vis_in = vin;
   }
-  g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u; g_vis_stat = 0u; g_sh_skip = array<vec4f, 8>();
+  g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u; g_vis_stat = 0u; g_sh_skip = array<vec4f, 2u * S_WORDS>();
   return E;
 }
 fn lambert(mat: Material) -> bool { return (mat.metal < .01 && mat.rough > .95) || (VSKIP & 16u) != 0u; }
@@ -713,17 +718,22 @@ fn dl_main(@builtin(global_invocation_id) gid: vec3u) {
   hist[2u * npx() + di] = vec4f(Sd, 0.);
 }
 
-// Screen tiles of 8x8 pixels (lookup.wgsl tile_light): per tile, after the near-trace quads in the view scratch, 18
-// entries: the shadow-ray origins' bounding ball (c, rho; rho < 0: no pixel), the empty balls above the tile, per
-// light slot (component b % 4 of entries 5 + b / 4 and 9 + b / 4: its start and end) the stretch of the rays over which
-// every pixel's march toward that light is proved to see no occluder ((0, TILE_ALL): its march returns 1), then (entry
-// 13's x) the slots proved whole as one mask and (its y) the slots whose cones moving objects are proved to stay clear
-// of (tile_movers_clear; per slot, component b % 4 of entry 14 + b / 4, 1: clear). tile_main (one workgroup per tile), tile_light_main (one thread per tile and light)
+// Screen tiles of 8x8 pixels (lookup.wgsl tile_light): per tile, after the near-trace quads in the view scratch,
+// TILE_N entries: the shadow-ray origins' bounding ball (c, rho; rho < 0: no pixel), the empty balls above the tile
+// (1-4), per light slot (component b % 4 of entries TILE_SKIP + b / 4 and TILE_SKIP + SLOT_WORDS + b / 4: its start
+// and end) the stretch of the rays over which every pixel's march toward that light is proved to see no occluder
+// ((0, TILE_ALL): its march returns 1), then (entry TILE_MASK's x) the slots proved whole as one mask and (its y) the
+// slots whose cones moving objects are proved to stay clear of (tile_movers_clear; per slot, component b % 4 of entry
+// TILE_FLAGS + b / 4, 1: clear). tile_main (one workgroup per tile), tile_light_main (one thread per tile and light)
 // and tile_mask_main (one per tile) run before the view pass whenever the G-buffer does (PRIMARY 2), from its points
 // and normals.
+const TILE_SKIP: u32 = 5u;
+const TILE_MASK: u32 = TILE_SKIP + 2u * SLOT_WORDS;
+const TILE_FLAGS: u32 = TILE_MASK + 1u;
+const TILE_N: u32 = TILE_FLAGS + SLOT_WORDS;
 fn tile_at(px: vec2u) -> u32 {
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u;
-  return 3u * npx() + 2u * nq.x * nq.y + 18u * ((px.y / 8u) * nt.x + px.x / 8u);
+  return 3u * npx() + 2u * nq.x * nq.y + TILE_N * ((px.y / 8u) * nt.x + px.x / 8u);
 }
 var<workgroup> w_tlo: array<atomic<u32>, 3>;   // origins' bounding box: min (as ~key), max (key) of each axis
 var<workgroup> w_thi: array<atomic<u32>, 3>;
@@ -745,7 +755,7 @@ fn tile_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocatio
   workgroupBarrier();
   if (li >= 5u) { return; }
   let k = tile_at((gid.xy / 8u) * 8u);
-  if (li == 0u) { for (var i = 5u; i < 18u; i++) { hist[k + i] = vec4f(0.); } }
+  if (li == 0u) { for (var i = TILE_SKIP; i < TILE_N; i++) { hist[k + i] = vec4f(0.); } }
   if (atomicLoad(&w_tn[3]) == 0) { if (li == 0u) { hist[k] = vec4f(0., 0., 0., -1.); } return; }
   let lo = vec3f(fkey_inv(~atomicLoad(&w_tlo[0])), fkey_inv(~atomicLoad(&w_tlo[1])), fkey_inv(~atomicLoad(&w_tlo[2])));
   let hi = vec3f(fkey_inv(atomicLoad(&w_thi[0])), fkey_inv(atomicLoad(&w_thi[1])), fkey_inv(atomicLoad(&w_thi[2])));
@@ -764,7 +774,7 @@ fn tile_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocatio
 fn tile_light_main(@builtin(global_invocation_id) gid: vec3u) {
   // thread = tile * (lights in use) + light: sphere lights 0..nl-1, the sun (8), rectangles (9..)
   let nl = min(frame.num_lights, MAX_LIGHTS); let ns = select(0u, 1u, dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.);
-  let na = nl + ns + min(frame.num_rects.x, MAX_RECTS); if (na == 0u) { return; }
+  let na = nl + ns + n_rects(); if (na == 0u) { return; }
   let nt = (vec2u(frame.res) + 7u) / 8u; let tile = gid.x / na; if (tile >= nt.x * nt.y) { return; }
   let a = gid.x % na;
   let b = select(select(9u + a - nl - ns, 8u, a == nl && ns == 1u), a, a < nl);
@@ -775,7 +785,7 @@ fn tile_light_main(@builtin(global_invocation_id) gid: vec3u) {
   var fl = select(0., 1., tile_movers_clear(b, C.xyz, C.w, px_lift()));
   if (!(J.x <= 0. && J.y >= TILE_ALL) && tile_blocked(b, C.xyz, C.w, px_lift(), select(0., J.y, J.y > J.x && J.y < TILE_ALL))) { fl += 2.; }
   if (fl > 0.) {
-    let e = k + 14u + b / 4u;
+    let e = k + TILE_FLAGS + b / 4u;
     switch (b % 4u) {
       case 0u: { hist[e].x = fl; }
       case 1u: { hist[e].y = fl; }
@@ -785,23 +795,23 @@ fn tile_light_main(@builtin(global_invocation_id) gid: vec3u) {
   }
   if (J.y > J.x) {
     // a constant component per store (a dynamic index may store the whole vector, racing the other lights' threads)
-    let e = k + 5u + b / 4u;
+    let e = k + TILE_SKIP + b / 4u;
     switch (b % 4u) {
-      case 0u: { hist[e].x = J.x; hist[e + 4u].x = J.y; }
-      case 1u: { hist[e].y = J.x; hist[e + 4u].y = J.y; }
-      case 2u: { hist[e].z = J.x; hist[e + 4u].z = J.y; }
-      default: { hist[e].w = J.x; hist[e + 4u].w = J.y; }
+      case 0u: { hist[e].x = J.x; hist[e + SLOT_WORDS].x = J.y; }
+      case 1u: { hist[e].y = J.x; hist[e + SLOT_WORDS].y = J.y; }
+      case 2u: { hist[e].z = J.x; hist[e + SLOT_WORDS].z = J.y; }
+      default: { hist[e].w = J.x; hist[e + SLOT_WORDS].w = J.y; }
     }
   }
 }
-// one thread per tile: the lights proved for the rays' whole length into one mask (entry 13's x, as a float), the lights
+// one thread per tile: the lights proved for the rays' whole length into one mask (entry TILE_MASK's x, as a float), the lights
 // proved clear of moving objects into another (its y), the lights proved blocked into a third (its z)
 @compute @workgroup_size(64)
 fn tile_mask_main(@builtin(global_invocation_id) gid: vec3u) {
   let nt = (vec2u(frame.res) + 7u) / 8u; if (gid.x >= nt.x * nt.y) { return; }
   let k = tile_at(8u * vec2u(gid.x % nt.x, gid.x / nt.x)); var m = 0u; var ms = 0u; var mb = 0u;
-  for (var i = 0u; i < 4u; i++) {
-    let a = hist[k + 5u + i]; let b = hist[k + 9u + i]; let s = hist[k + 14u + i];
+  for (var i = 0u; i < S_WORDS; i++) {
+    let a = hist[k + TILE_SKIP + i]; let b = hist[k + TILE_SKIP + SLOT_WORDS + i]; let s = hist[k + TILE_FLAGS + i];
     for (var c = 0u; c < 4u; c++) {
       if (a[c] <= 0. && b[c] >= TILE_ALL) { m |= 1u << (4u * i + c); }
       let f = u32(s[c]);
@@ -809,7 +819,7 @@ fn tile_mask_main(@builtin(global_invocation_id) gid: vec3u) {
       if ((f & 2u) != 0u) { mb |= 1u << (4u * i + c); }
     }
   }
-  hist[k + 13u] = vec4f(f32(m), f32(ms), f32(mb), 0.);
+  hist[k + TILE_MASK] = vec4f(f32(m), f32(ms), f32(mb), 0.);
 }
 
 // Quarter-rate near trace (vu.near_dist.y): one pixel per 2x2 quad, rotating through the quad over 4 frames, traced

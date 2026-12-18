@@ -85,9 +85,11 @@ Shaders are assembled from `common + fields + scene_lib + scene WGSL + sdf provi
 `src/shaders`; release and web builds also embed them (used without the source tree, and when a file on disk
 doesn't build at startup). Interactive native runs watch the files: saving a `.wgsl` file rebuilds the pipelines
 that read it within about half a second. A file that fails to compile keeps the last good pipeline and prints the
-error in the terminal and the HUD. The sources don't depend on the scene beyond its WGSL, which glTF scenes share
-(lights, sky, skins and the direct-light voxel box are uniforms): one per combination of two features (movers,
-surfaces that are direct lights), so all glTF scenes compile at most four sets of pipelines; pipes are kept per
+error in the terminal and the HUD. The sources don't depend on the scene beyond its WGSL, which glTF scenes share,
+and its rect-light count (lights, sky, skins and the direct-light voxel box are uniforms): one WGSL per combination of two features (movers,
+surfaces that are direct lights) and rect-light tier (the scene's rect lights rounded up to 4, which sizes the
+passes' per-light arrays), so glTF scenes compile at most twelve sets of pipelines, four for scenes of up to 4 rect
+lights; pipes are kept per
 process by label and source, and a scene loaded after another reuses them, as the browser's shader cache does across
 page loads.
 

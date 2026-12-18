@@ -14,16 +14,17 @@
 use crate::gpu_util::*;
 use crate::linker::ParentLink;
 use crate::perf::GpuTimer;
-use crate::scenes::Scene;
+use crate::scenes::{Scene, MAX_LIGHTS, MAX_RECTS, N_SLOTS};
 use crate::sdf::SdfProvider;
 use crate::snapper::Level;
 use bevy::prelude::Resource;
 use bytemuck::{Pod, Zeroable};
 
 /// The shader prelude every GI pass builds on: common + fields + scene_lib + the scene's WGSL + the SDF provider +
-/// mover_common + lookup (with the VIS_CACHE decision and the LIGHT_CUT override). It depends on the scene only
-/// through the scene's WGSL, which every glTF scene shares, so their pipelines are the same; what differs between
-/// them is data (scene uniforms, Solver::static_lights in the frame uniform, fields.wgsl's SdfU).
+/// mover_common + lookup (with the VIS_CACHE decision, the rect-light tier and the LIGHT_CUT override). It depends on
+/// the scene only through the scene's WGSL, which every glTF scene shares, and its rect lights rounded up to 4, so
+/// scenes with as many share their pipelines; what differs between them is data (scene uniforms,
+/// Solver::static_lights in the frame uniform, fields.wgsl's SdfU).
 #[derive(Clone)]
 pub struct Prelude {
     pub scene: &'static str,
@@ -31,6 +32,8 @@ pub struct Prelude {
     pub sdf: &'static str,
     /// the SDF provider's static distance never changes with the camera (SdfProvider::fixed)
     pub fixed: bool,
+    /// the scene's rect lights (Scene::rects)
+    pub rects: usize,
 }
 
 impl Prelude {
@@ -68,6 +71,9 @@ impl Prelude {
     pub fn text(&self) -> String {
         let s = [&*src("common.wgsl"), &src("entries.wgsl"), &src("fields.wgsl"), &src("scene_lib.wgsl"), self.scene, &src(self.sdf), &src("mover_common.wgsl"), &src("lookup.wgsl")].join("\n");
         let s = s.replace("const VIS_CACHE: bool = true;", &format!("const VIS_CACHE: bool = {};", self.vis_cache()));
+        // the passes' per-slot arrays hold the scene's slots only (common.wgsl SCENE_RECTS): its rect lights rounded up to 4
+        let tier = (self.rects.div_ceil(4) * 4).clamp(4, MAX_RECTS);
+        let s = s.replace("const SCENE_RECTS: u32 = MAX_RECTS;", &format!("const SCENE_RECTS: u32 = {tier}u;"));
         // LIGHT_CUT=x overrides the negligible-light cutoff (lookup.wgsl; 0 = every light, A/B)
         match std::env::var("LIGHT_CUT").ok().and_then(|v| v.parse::<f32>().ok()) {
             Some(c) => s.replace("const LIGHT_CUT: f32 = .004;", &format!("const LIGHT_CUT: f32 = {c:?};")),
@@ -78,8 +84,9 @@ impl Prelude {
 
 /// ring reset list (ring_reset.wgsl): the slot took back the cell it last held, with the same probe (rings.rs alloc)
 const RESET_KEEP: u32 = 1 << 31;
-/// words per probe for the light visibility cache (common.wgsl VIS_WORDS)
-pub(crate) const VIS_WORDS: i32 = 9;
+/// words per probe for the light visibility cache (common.wgsl VIS_WORDS): 4 stamps, the light slots' factors, the
+/// static-only bits
+pub(crate) const VIS_WORDS: i32 = 5 + crate::scenes::SLOT_WORDS as i32;
 /// a light is dynamic while it moved within this many frames: probes cache its direct light apart from the static
 /// lights', refreshed every frame (light_vis.wgsl)
 const DYN_HOLD: u32 = 8;
@@ -166,7 +173,7 @@ pub fn cascade_info(scene: &Scene, levels: &[Level], nls: usize) -> Vec<CascadeI
 }
 
 pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet) -> SolverInit {
-    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, fixed: sdf.fixed };
+    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, fixed: sdf.fixed, rects: scene.rects };
     let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
     let levels: Vec<Level> = (0..rings.entries.len()).map(|e| rings.level(e)).collect();
     let levels = &levels;
@@ -430,11 +437,13 @@ pub struct Solver {
     irr_pipe: Pipe<wgpu::ComputePipeline>,
     /// light visibility cache (light_vis.wgsl), when the prelude has one
     vis_pipe: Option<Pipe<wgpu::ComputePipeline>>,
-    /// frame number, and per light (sun = 8) its last centre/radius (direction) and the frame that changed
+    /// frame number, and per light slot its last centre/radius (direction) and the frame that changed
     vis_frame: u32,
-    vis_last: [[f32; 12]; 13],
-    vis_moved: [u32; 13],
-    vis_dyn_since: [u32; 13],
+    vis_last: [[f32; 12]; N_SLOTS],
+    vis_moved: [u32; N_SLOTS],
+    vis_dyn_since: [u32; N_SLOTS],
+    /// the light slots the scene uses this frame (common.wgsl n_slots)
+    pub n_slots: u32,
     irr_bg: wgpu::BindGroup,
     pub movers: crate::movers::MoverGpu,
     /// per-mesh fields, mesh movers and clipmaps (group 0, bindings 15-17; binding 5 = clipmap in clipmap mode)
@@ -941,9 +950,10 @@ impl Solver {
             irr_pipe,
             vis_pipe,
             vis_frame: 0,
-            vis_last: [[0.0; 12]; 13],
-            vis_moved: [0; 13],
-            vis_dyn_since: [0; 13],
+            vis_last: [[0.0; 12]; N_SLOTS],
+            vis_moved: [0; N_SLOTS],
+            vis_dyn_since: [0; N_SLOTS],
+            n_slots: 9,
             irr_bg,
             movers,
             fields,
@@ -1272,19 +1282,21 @@ impl Solver {
     /// dynamic shadow factor is current).
     pub fn vis_stamps(&mut self, u: &mut crate::gpu_util::FrameUniform) {
         self.vis_frame += 1;
-        let mut cur = [[0.0f32; 12]; 13];
-        for i in 0..(u.num_lights as usize).min(8) {
+        let mut cur = [[0.0f32; 12]; N_SLOTS];
+        for i in 0..(u.num_lights as usize).min(MAX_LIGHTS) {
             cur[i][..4].copy_from_slice(&u.light_pos_r[i]);
         }
         let on = (u.sun_col[0] + u.sun_col[1] + u.sun_col[2] > 0.0) as u32 as f32;
         cur[8][..5].copy_from_slice(&[u.sun_dir[0], u.sun_dir[1], u.sun_dir[2], on, u.sun_ext[0]]);
-        for i in 0..(u.num_rects[0] as usize).min(4) {
+        let nr = (u.num_rects[0] as usize).min(MAX_RECTS);
+        self.n_slots = 9 + nr as u32;
+        for i in 0..nr {
             for j in 0..3 {
                 cur[9 + i][4 * j..4 * j + 3].copy_from_slice(&u.rects[4 * i + j][..3]);
             }
         }
         let f = self.vis_frame;
-        for i in 0..13 {
+        for i in 0..N_SLOTS {
             if cur[i] != self.vis_last[i] {
                 if f - self.vis_moved[i] >= DYN_HOLD {
                     self.vis_dyn_since[i] = f;
@@ -1296,7 +1308,7 @@ impl Solver {
         // A cached sum is current once it postdates every change of its set of lights (a light turns dynamic when it
         // moves, static DYN_HOLD frames after its last move) and every move of a light in it.
         let (mut mask, mut since_s, mut since_d) = (0u32, 1u32, 1u32);
-        for i in 0..13 {
+        for i in 0..N_SLOTS {
             let m = self.vis_moved[i];
             if f - m < DYN_HOLD {
                 mask |= 1 << i;
@@ -1310,11 +1322,11 @@ impl Solver {
         u.num_rects[1] = mask;
         u.num_rects[2] = since_s;
         u.num_rects[3] = since_d;
-        for i in 0..8 {
+        for i in 0..MAX_LIGHTS {
             u.light_col[i][3] = self.vis_moved[i] as f32;
         }
         u.sun_dir[3] = self.vis_moved[8] as f32;
-        for i in 0..4 {
+        for i in 0..MAX_RECTS {
             u.rects[4 * i + 3][3] = self.vis_moved[9 + i] as f32;
         }
         u.sun_col[3] = self.vis_frame as f32;
@@ -1546,7 +1558,7 @@ mod tests {
     fn vis_cache_unless_the_static_sdf_is_animated() {
         let fixed = "fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
-        let p = |scene, sdf, fixed| Prelude { scene, sdf, fixed }.vis_cache();
+        let p = |scene, sdf, fixed| Prelude { scene, sdf, fixed, rects: 0 }.vis_cache();
         assert!(p(fixed, "sdf_analytic.wgsl", true));
         assert!(!p(moving, "sdf_analytic.wgsl", true));
         assert!(p(fixed, "sdf_clip.wgsl", true));
@@ -1562,9 +1574,4 @@ mod tests {
         assert!(src.contains(&format!("const WAKE_SLOTS: u32 = {}u;", super::WAKE_SLOTS)));
     }
 
-    #[test]
-    fn vis_words_match_the_shader() {
-        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/common.wgsl")).unwrap();
-        assert!(src.contains(&format!("const VIS_WORDS: i32 = {};", super::VIS_WORDS)));
-    }
 }

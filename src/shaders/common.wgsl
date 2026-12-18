@@ -2,7 +2,27 @@
 // Assembled as: common + scene_lib + scene.wgsl + sdf + lookup + <pass>. WGSL allows any declaration order.
 const PI: f32 = 3.14159265;
 const MAX_LIGHTS: u32 = 8u;
-const MAX_RECTS: u32 = 4u;
+const MAX_RECTS: u32 = 12u;
+// Light slots, the bit or byte of each light in the shadow masks and factors: sphere lights 0-7, the sun 8, rectangles
+// 9 on. Masks are u32, factors 8 bits, four to a word. The buffers hold every slot (N_SLOTS, SLOT_WORDS); a pass's own
+// per-slot arrays hold the scene's (S_SLOTS, S_WORDS: SCENE_RECTS, its rect lights rounded up to 4, specialized by
+// solver.rs Prelude::text), with loops of constant length over them (unrolled, so the arrays stay in registers), so a
+// scene pays only for the rectangles it has. Packed factors are vectors (Words: word w in component w % 4 of vector
+// w / 4), indexed as one vector where the scene's fit in one.
+const N_SLOTS: u32 = 9u + MAX_RECTS;
+const SLOT_WORDS: u32 = (N_SLOTS + 3u) / 4u;
+const ALL_SLOTS: u32 = (1u << N_SLOTS) - 1u;
+const SCENE_RECTS: u32 = MAX_RECTS;
+const S_SLOTS: u32 = 9u + SCENE_RECTS;
+const S_WORDS: u32 = (S_SLOTS + 3u) / 4u;
+fn n_rects() -> u32 { return min(frame.num_rects.x, SCENE_RECTS); }
+fn n_slots() -> u32 { return 9u + n_rects(); }
+const S_VEC: u32 = (S_WORDS + 3u) / 4u;
+alias Words = array<vec4u, S_VEC>;
+fn word(a: Words, w: u32) -> u32 { if (S_VEC == 1u) { return a[0][w]; } return a[w / 4u][w % 4u]; }
+fn set_word(a: ptr<function, Words>, w: u32, v: u32) { if (S_VEC == 1u) { (*a)[0][w] = v; } else { (*a)[w / 4u][w % 4u] = v; } }
+// slot i's 8-bit factor in packed factors
+fn factor(a: Words, i: u32) -> f32 { return unpack4x8unorm(word(a, i / 4u))[i % 4u]; }
 
 struct Frame {
   sun_dir: vec4f,                       // xyz toward the sun, w = frame its direction last changed (light visibility)
@@ -21,11 +41,13 @@ struct Frame {
   bias: f32, t_max: f32, refl: f32,     // viewer: primary-hit offset into the GI field, primary ray length, reflection rays on/off
   lod: vec4f,                           // camera-relative LOD: camera xyz, level-0 range R
   lod2: vec4f,                          // x = LOD on, y = blend band, z = bounce at hits reads cascade 0 (lodHit c0)
-  rects: array<vec4f, 16>,              // rectangle lights: per light corner, e1, e2 (emitting toward e1 × e2), radiance
-                                        // (its w = frame the rectangle last moved)
   num_rects: vec4u,                     // x = rectangle lights; y-w: dynamic lights (solver.rs vis_stamps)
   sun_ext: vec4f,                       // x = tan of the sun's angular radius (its soft-shadow cone)
   static_lights: vec4u,                 // x = 1 if a static surface can be a direct light (solver.rs static_lights)
+  // rectangle lights: per light corner, e1, e2 (emitting toward e1 × e2), radiance (its w = frame the rectangle last
+  // moved). Last, and only the scene's tier of them (SCENE_RECTS): the uniform holds MAX_RECTS, and a scene with
+  // fewer rect lights reads a smaller uniform.
+  rects: array<vec4f, 4u * SCENE_RECTS>,
 }
 
 struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }
@@ -65,9 +87,10 @@ fn hit_albedo(mat: Material, n: vec3f, rd: vec3f) -> vec3f {
 // [4k + 3] of a level-0 probe: which lights it proved blocked; then, after the slices, VIS_WORDS per probe (vis_at(k, j);
 // light_vis.wgsl): 0 the frame its blocked bits were tested (level 0), 1 and 2 the frames its shadow factors of the
 // static and of the dynamic lights (frame.num_rects.y) were computed, 3 the frame a probe-ray hit last read them,
-// 4-7 the shadow factor of each light (8 bits; light i in byte i of words 4..7; lookup.wgsl hit_direct), 8 which static
-// lights' factors were marched on the static field only.
-const VIS_WORDS: i32 = 9;
+// 4 to 4 + SLOT_WORDS - 1 the shadow factor of each light (8 bits; slot i in byte i % 4 of word 4 + i / 4; lookup.wgsl
+// hit_direct), VIS_STATIC which static lights' factors were marched on the static field only.
+const VIS_STATIC: i32 = 4 + i32(SLOT_WORDS);
+const VIS_WORDS: i32 = VIS_STATIC + 1;
 fn vis_at(k: i32, j: i32) -> i32 { return lvl.num.w - 4 - VIS_WORDS * lvl.a[0].w + VIS_WORDS * (k - lvl.a[0].z) + j; }
 @group(0) @binding(18) var<storage, read_write> g_need: array<u32>;   // [0, lvl.num.w): need stamps; then the cell index (g_index)
 var<private> g_mark: u32 = 0u;

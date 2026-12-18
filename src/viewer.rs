@@ -84,6 +84,9 @@ struct Target {
     _hdr: wgpu::Buffer,
 }
 
+/// entries (vec4) per 8x8-pixel screen tile in the view scratch (view.wgsl TILE_N): the origins' ball, 4 empty balls,
+/// the light slots' proved stretches (start and end), the masks, the slots' flags
+pub(crate) const TILE_N: u64 = 6 + 3 * crate::scenes::SLOT_WORDS as u64;
 const DBG0: &str = "const DBG: u32 = 0u;";
 const PRIM0: &str = "const PRIMARY: u32 = 0u;";
 const WG0: &str = "@compute @workgroup_size(8, 8)   // the viewer rewrites this line (VIEW_WG)";
@@ -332,9 +335,9 @@ impl ViewPasses {
         let npx = res.x as u64 * res.y as u64;
         // near-trace history, both halves (read one, write the other: vu.misc.w); depth lives in hdr.w
         let nquad = res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
-        // view scratch (view.wgsl): history (2 npx), SURF (npx), NEAR (2 per quad), tiles (18 per 8x8 pixels)
+        // view scratch (view.wgsl): history (2 npx), SURF (npx), NEAR (2 per quad), tiles (TILE_N per 8x8 pixels)
         let ntile = res.x.div_ceil(8) as u64 * res.y.div_ceil(8) as u64;
-        let hist = storage_zeroed(device, "view scratch", (3 * npx + 2 * nquad + 18 * ntile) * 16);
+        let hist = storage_zeroed(device, "view scratch", (3 * npx + 2 * nquad + TILE_N * ntile) * 16);
         let gbuf = GBuffer::new(device, if self.raster.is_some() { res } else { UVec2::ONE });
         let hdr = storage_zeroed(device, "view hdr", npx * 16);
         // the view pass's samples (TAA input)
@@ -406,7 +409,7 @@ impl ViewPasses {
                     let ntile = t.res.x.div_ceil(8) * t.res.y.div_ceil(8);
                     for (label, pipe, n) in [
                         ("tile bounds", pb, [t.res.x.div_ceil(8), t.res.y.div_ceil(8)]),
-                        ("tile lights", pl, [(ntile * 13).div_ceil(64), 1]),
+                        ("tile lights", pl, [(ntile * solver.n_slots).div_ceil(64), 1]),
                         ("tile masks", pm, [ntile.div_ceil(64), 1]),
                     ] {
                         let tl = if vb { format!("{label} B") } else { label.to_string() };

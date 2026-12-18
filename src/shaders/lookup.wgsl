@@ -409,31 +409,31 @@ fn rect_illum(p: vec3f, n: vec3f, c: vec3f, e1: vec3f, e2: vec3f) -> f32 {
   return .5 * abs(s);
 }
 // Irradiance from the sun, sphere lights and rectangle lights, with SDF soft shadows (frame.direct = 0 turns it off for debugging).
-// The view pass records the pixel's own shadow factors (sphere lights 0-7, sun 8, rectangles 9-12) so direct_spec reuses them instead of
+// The view pass records the pixel's own shadow factors (per light slot: common.wgsl N_SLOTS) so direct_spec reuses them instead of
 // tracing a second, hard shadow ray per light (g_vis_rec around the pixel's call).
 // g_vis_all (light_vis.wgsl): record every light in the mask, below the surface's horizon and the negligible-light cut
 // too (the returned irradiance is then meaningless). g_vis_use: the lights whose shadow factor is g_vis_in's (8 bits
 // each, the slots above; hit_direct) instead of a march.
-var<private> g_vis: array<f32, 13>;
+var<private> g_vis: array<f32, S_SLOTS>;
 var<private> g_vis_rec: bool = false;
 var<private> g_vis_all: bool = false;
 var<private> g_vis_use: u32 = 0u;
-var<private> g_vis_in: vec4u;
+var<private> g_vis_in: Words;
 // the stretch of t each light's march skips (same slots: start and end in component slot % 4 of entries slot / 4 and
-// 4 + slot / 4): the view pass sets the one its tile's proof covered (tile_light)
-var<private> g_sh_skip: array<vec4f, 8>;
+// S_WORDS + slot / 4): the view pass sets the one its tile's proof covered (tile_light)
+var<private> g_sh_skip: array<vec4f, 2u * S_WORDS>;
 // g_vis_stat (light_vis.wgsl): the lights in the mask whose march reads the static field only (g_sh_static), moving
 // objects being proved clear of their cones
 var<private> g_vis_stat: u32 = 0u;
 var<private> g_sh_static: bool = false;
 const LIGHT_CUT: f32 = .004;
-// Light visibility cache (light_vis.wgsl): for level-0 probe k, g_need[4k + 3] has bit i set if light i (sphere
-// lights 0-7, sun 8, rectangles 9-12) is blocked from every point within VIS_RHO cascade-0 spacings of the probe, and
+// Light visibility cache (light_vis.wgsl): for level-0 probe k, g_need[4k + 3] has bit i set if light slot i
+// (common.wgsl N_SLOTS) is blocked from every point within VIS_RHO cascade-0 spacings of the probe, and
 // g_need[vis_at(k, 0)] holds the frame it was tested. A shadow march from such a point returns 0, so direct_light
 // skips it. A bit counts only if tested no earlier than the light last moved; only static geometry proves a bit, so
 // movers never leave one stale. VIS_CACHE is false where the static geometry changes (Prelude::vis_cache); a clipmap's
 // windows following the camera change only which level answers a point, so a bit proved on any level stays true.
-// Every probe also caches each light's shadow factor at its position (vis_at(k, 4..7); light_vis.wgsl), which
+// Every probe also caches each light's shadow factor at its position (vis_at(k, 4 ..); light_vis.wgsl), which
 // probe-ray hits read instead of marching (hit_direct): the light reaching a hit feeds indirect light, a
 // probe-resolution quantity.
 const VIS_CACHE: bool = true;
@@ -463,8 +463,8 @@ fn vis_blocked(w: vec2u, i: u32, moved: f32) -> bool { return (w.x & (1u << i)) 
 // surface (ray hits, probes), the field's hit tolerance and then some; a primary hit lies on the exact surface, which
 // the field may place up to half a voxel off (frame.bias), so its rays start that much higher (view.wgsl px_lift).
 const SH_LIFT: f32 = .01;
-fn direct_light(p: vec3f, n: vec3f, lift: f32) -> vec3f { return direct_light_m(p, n, lift, 0x1fffu); }
-// direct_light from the lights in `mask` (bits: sphere lights 0-7, sun 8, rectangles 9-12): irradiance at p for
+fn direct_light(p: vec3f, n: vec3f, lift: f32) -> vec3f { return direct_light_m(p, n, lift, ALL_SLOTS); }
+// direct_light from the lights in `mask` (bits: their slots): irradiance at p for
 // normal n, each light's shadow marched from p + n * lift toward its centre.
 // One loop over the sun (k = 0), the sphere lights and the rectangles, and over the cones each shadow marches (soft_shadow:
 // the main cone, then the sub-cones of a split), one cone march per pass, so all share one call site of the march
@@ -480,9 +480,9 @@ fn direct_light(p: vec3f, n: vec3f, lift: f32) -> vec3f { return direct_light_m(
 fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   if (frame.direct == 0u || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * lift;
-  if (g_vis_rec) { g_vis = array<f32, 13>(); }
-  var vw = vec2u(0u); if (g_vis_use != 0x1fffu) { vw = vis_word(ro); }
-  let nl = min(frame.num_lights, MAX_LIGHTS); let nk = 1u + nl + min(frame.num_rects.x, MAX_RECTS);
+  if (g_vis_rec) { g_vis = array<f32, S_SLOTS>(); }
+  var vw = vec2u(0u); if (g_vis_use != ALL_SLOTS) { vw = vis_word(ro); }
+  let nl = min(frame.num_lights, MAX_LIGHTS); let nk = 1u + nl + n_rects();
   // the light being marched, and its march: cone j (-1 main, 0-3 sub-cones; -2 none: find the next light)
   var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var slot = -1; var sk = vec2f(0.);
   var j = -2; var e1 = vec3f(0.); var e2 = vec3f(0.); var t0 = .01; var acc = 0.;
@@ -535,9 +535,9 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
         }
         var sh = 1.;
         let bt = 1u << u32(slot);
-        if ((g_vis_use & bt) != 0u) { sh = unpack4x8unorm(g_vis_in[u32(slot) / 4u])[u32(slot) % 4u]; }
+        if ((g_vis_use & bt) != 0u) { sh = factor(g_vis_in, u32(slot)); }
         else if (!skip) {
-          let e = u32(slot) / 4u; let c = u32(slot) % 4u; sk = vec2f(g_sh_skip[e][c], g_sh_skip[4u + e][c]);
+          let e = u32(slot) / 4u; let c = u32(slot) % 4u; sk = vec2f(g_sh_skip[e][c], g_sh_skip[S_WORDS + e][c]);
           if (!(sk.x <= .01 && sk.y >= tmax)) { g_sh_static = (g_vis_stat & bt) != 0u; found = true; break; }
         }
         E += K * (s * sh);
@@ -631,7 +631,7 @@ fn tile_axis(b: u32, c: vec3f, rho: f32, lift: f32) -> TileAxis {
     let sa = min(L.w / Dm, .999); let T = sa / sqrt(1. - sa * sa); let Dn = D - rho; let Dp = D + rho;
     return TileAxis(lv / D, true, true, D, Dn, Dp, T, T * Dp, D * max(1. - L.w / Dp, .01 / max(Dn, 1e-3)), 1. - L.w / Dn);
   }
-  let i = b - 9u; if (i >= min(frame.num_rects.x, MAX_RECTS)) { return off; }
+  let i = b - 9u; if (i >= n_rects()) { return off; }
   // a pixel's cone slope is at most re / D_j, so tan_a_j D_j <= re; its ray ends clear_j = min(re / max(cos_j, .1), .5 D_j)
   // short of the centre, cos_j = |l_j . a| / |a| within dl = 2 rho / (D - rho) of the axis's
   let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
@@ -757,7 +757,7 @@ fn on_rigid_mover(p: vec3f) -> bool {
 }
 // probe_read's read of one probe's shadow factors for level lv (tier 0: the irradiance weight; tier 1: trilinear
 // among the probes that see the hit), into the level's sums
-fn vis_probe(q: ProbeW, lv: i32, ro: vec3f, n: vec3f, tier: i32, acc: ptr<function, array<vec4f, 4>>, ws: ptr<function, f32>) {
+fn vis_probe(q: ProbeW, lv: i32, ro: vec3f, n: vec3f, tier: i32, acc: ptr<function, array<vec4f, S_WORDS>>, ws: ptr<function, f32>) {
   let k = q.k; let F = u32(frame.sun_col.w); let dm = frame.num_rects.y;
   if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
   let cur = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && (dm == 0u || g_need[vis_at(k, 2)] >= max(frame.num_rects.w, 1u));
@@ -765,21 +765,21 @@ fn vis_probe(q: ProbeW, lv: i32, ro: vec3f, n: vec3f, tier: i32, acc: ptr<functi
   if (tier == 1) { let pp = g_pn[k].xyz; w = q.tri * probe_side(lv, pp, ro, n) * probe_side(lv, ro, pp, g_pn[lvl.num.y + k].xyz); }
   w = select(0., w, cur);
   if (w <= 0.) { return; }
-  for (var i = 0; i < 4; i++) { (*acc)[i] += w * unpack4x8unorm(g_need[vis_at(k, 4 + i)]); }
+  for (var i = 0u; i < S_WORDS; i++) { (*acc)[i] += w * unpack4x8unorm(g_need[vis_at(k, 4 + i32(i))]); }
   *ws += w;
 }
 // A level's sums into the factors V: the share of what `rest` leaves of the stack's weight wt that the level covers
-fn vis_level_end(acc: array<vec4f, 4>, ws: f32, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, 4>>) {
+fn vis_level_end(acc: array<vec4f, S_WORDS>, ws: f32, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, S_WORDS>>) {
   if (ws <= 0.) { return; }
   let a = *rest * min(ws / .15, 1.);
-  for (var i = 0; i < 4; i++) { (*V)[i] += (wt * a / ws) * acc[i]; }
+  for (var i = 0u; i < S_WORDS; i++) { (*V)[i] += (wt * a / ws) * acc[i]; }
   *rest -= a;
 }
 // The stack's levels from lv0 (its finest is e0) until covered
-fn vis_levels(e0: i32, lv0: i32, ro: vec3f, n: vec3f, tier: i32, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, 4>>) {
+fn vis_levels(e0: i32, lv0: i32, ro: vec3f, n: vec3f, tier: i32, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, S_WORDS>>) {
   for (var lv = lv0; lv <= stack_top(e0); lv++) {
     if (*rest <= 0.) { break; }
-    var acc = array<vec4f, 4>(); var ws = 0.;
+    var acc = array<vec4f, S_WORDS>(); var ws = 0.;
     for (var j = 0; j < 8; j++) {
       let q = probe_w(lv, ro, n, j, false); if (q.k < 0) { continue; }
       vis_probe(q, lv, ro, n, tier, &acc, &ws);
@@ -798,8 +798,8 @@ fn hit_light(p: vec3f, n: vec3f, bounce: bool, base: bool) -> HitLight {
   g_vis_use = 0u;
   let dir = VIS_CACHE && frame.direct != 0u && !on_rigid_mover(p);
   let f = probe_read(p + n * .01, n, dir, bounce, base);
-  if (g_pf_ok) { g_vis_in = f; g_vis_use = 0x1fffu; }
-  let R = direct_light_m(p, n, SH_LIFT, 0x1fffu);
+  if (g_pf_ok) { g_vis_in = f; g_vis_use = ALL_SLOTS; }
+  let R = direct_light_m(p, n, SH_LIFT, ALL_SLOTS);
   g_vis_use = 0u;
   return HitLight(R, g_pf_irr);
 }
@@ -807,7 +807,7 @@ fn hit_direct(p: vec3f, n: vec3f) -> vec3f { return hit_light(p, n, false, false
 // every light's shadow factor at ro (normal n) interpolated from the probes, packed as g_vis_in (hit_direct);
 // g_pf_ok: some probe covered it
 var<private> g_pf_ok: bool = false;
-fn probe_factors(ro: vec3f, n: vec3f) -> vec4u { return probe_read(ro, n, true, false, false); }
+fn probe_factors(ro: vec3f, n: vec3f) -> Words { return probe_read(ro, n, true, false, false); }
 // probe_read's irradiance (with `irr`)
 var<private> g_pf_irr: vec3f;
 // With `vis` the lights' shadow factors at ro (normal n) from the probes (probe_factors), with `irr` the irradiance
@@ -821,11 +821,11 @@ var<private> g_pf_irr: vec3f;
 // probe read is stamped (vis_at(k, 3), every VIS_HOLD / 2 frames: fewer writes) so light_vis keeps it current.
 // A stack's finest level is the first both read where the point lies within its LOD range (or with base): there one
 // walk over its 8 probes serves both.
-fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool) -> vec4u {
+fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool) -> Words {
   g_pf_ok = false; g_pf_irr = vec3f(0.);
   let rp = ring_pick(ro);
   var Lq = 0.; if (irr && !base) { Lq = lod_level(ro); }
-  var V = array<vec4f, 4>(); var cov = 0.; var Eb = vec3f(0.);
+  var V = array<vec4f, S_WORDS>(); var cov = 0.; var Eb = vec3f(0.);
   // per stack (the one ring_pick selects, and the next across its band): its tier-0 factors, and its irradiance
   // terms (irr_terms: level Lq - stack, blended to the next by the fraction)
   for (var t = 0; t < 2; t++) {
@@ -839,7 +839,7 @@ fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool) -> vec4u {
     if (i_on) {
       let wl = select(1. - fb, 1., fb <= .001);
       if (d_on && la == 0) {
-        var acc = array<vec4f, 4>(); var vws = 0.;
+        var acc = array<vec4f, S_WORDS>(); var vws = 0.;
         var ia = vec3f(0.); var iws = 0.; var iwr = 0.;
         for (var j = 0; j < 8; j++) {
           let q = probe_w(e0, ro, n, j, true); if (q.k < 0) { continue; }
@@ -867,9 +867,11 @@ fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool) -> vec4u {
       cov += wt * (1. - rest);
     }
   }
-  if (!vis || cov <= 0.) { return vec4u(0u); }
+  var f = Words();
+  if (!vis || cov <= 0.) { return f; }
   g_pf_ok = true;
-  return vec4u(pack4x8unorm(V[0] / cov), pack4x8unorm(V[1] / cov), pack4x8unorm(V[2] / cov), pack4x8unorm(V[3] / cov));
+  for (var i = 0u; i < S_WORDS; i++) { set_word(&f, i, pack4x8unorm(V[i] / cov)); }
+  return f;
 }
 
 // Texel c of the r x r radiance map at base (a is not radiance: rad_unpack).
