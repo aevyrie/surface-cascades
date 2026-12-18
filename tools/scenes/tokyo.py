@@ -30,12 +30,8 @@ The model is imported with Blender's glTF importer (which decodes its Draco mesh
 - The night scene's lamp lenses, interiors and lantern cable are copies of the day's objects with brighter materials
   (the cable's copy keeps the day's animation).
 
-Thickness (scene_lib module docs): the model's walls, boxes and buildings are mostly open shells and sheets, single
-surfaces that shadows pass through. Every open shell and sheet of the static meshes of at least THICK_AREA gets
-scene_lib.min_thickness behind its faces (scene_lib.thicken_sheets with shells); the shop interiors (an emitter) and
-the lamp lenses (flat rect lights) stay single surfaces. The smaller parts (railings, wires, small signs) stay thinner
-than min_thickness and leak light; the foliage and wires are alpha-masked cards, solid in the SDF, and stay as they
-are.
+The model is thinner than scene_lib.min_thickness in many places (railings, wires, signs, leaves), so thin parts
+leak light; its foliage and wires are alpha-masked cards, solid in the SDF.
 
 Cameras: street (the front street at eye height), corner (the corner shop and the tram from above the crossing),
 overview (the whole diorama), and fly (animated: a 10 s flight from the street round the corner up to the overview,
@@ -271,20 +267,6 @@ for o in lenses:
     for f in o.data.polygons:
         f.material_index = 0
     o["light"] = "rect"
-
-# ---- thickness: the open shells and sheets of the static meshes, but the interiors and the alpha-masked cards
-THICK_AREA = .25                    # m²
-def alpha_masked(m):
-    a = m and m.node_tree and m.node_tree.nodes.get("Principled BSDF")
-    return bool(a) and (a.inputs["Alpha"].is_linked or a.inputs["Alpha"].default_value < 1)
-n_thick = 0
-for ob in statics:
-    if "interiors" in {m.name for m in ob.data.materials}:
-        continue
-    assert ob.matrix_world == Matrix(), ob.name
-    skip = [i for i, m in enumerate(ob.data.materials) if alpha_masked(m)]
-    n_thick += S.thicken_sheets(ob, S.min_thickness(), THICK_AREA, 1e-4 * UNIT, shells=True, skip_mats=skip)
-print("THICKENED", n_thick, "parts")
 
 # ---- night: everything but the sun, the lamps, the interiors and the lantern cable as they are; those three as
 # brighter copies; a rect light over each lit shop window; a dim cool moon and a dark blue sky
