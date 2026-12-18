@@ -404,7 +404,9 @@ above in between). The disc's visible share then lies between one minus that sum
 of it) and the least visible share of any one of them (they cover nested parts). Where those bounds are within 0.2,
 the shadow is their middle; otherwise the disc is split into four sub-discs (radius 0.675 of its own, centres at
 0.49 of its radius) and their cone marches, started just before the first close approach, are averaged, so occluders
-covering different parts of the disc add up. Lone edges, the common case, and occluders that cover little of the
+covering different parts of the disc add up. The main march also proves, from its own samples and the field's
+Lipschitz bound, the longest stretch of the ray over which every point of every sub-cone keeps its own radius (and
+1 mm) of distance; the sub-cones skip it, as every march skips its tile's proved stretch. Lone edges, the common case, and occluders that cover little of the
 disc pay nothing extra.
 A pixel's lights and their cones run in one loop, one cone march per pass: a pixel that splits marches its sub-cones
 while the others in its SIMD group march their next lights' cones, instead of waiting for it.

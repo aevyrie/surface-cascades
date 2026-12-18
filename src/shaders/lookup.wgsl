@@ -233,6 +233,15 @@ fn static_lights() -> bool { return frame.static_lights.x != 0u; }
 // in solid (max(r, 3 cm)): every such ray passes it with a sample deep enough.
 var<private> g_mg: f32 = 0.;
 var<private> g_mg_n: vec4f;
+// With g_sub_k > 0 (a main cone, direct_light_m) the march also finds the longest stretch of t (g_sub_sk) over which
+// every point keeps g_sub_k t + 1 mm of distance: a point of a sub-cone (its axis within .49 tan_a t of this one's,
+// its radius .675 tan_a t, at least .004 t) is then at least its own radius and 1 mm from any surface, so the sub-cone
+// marches skip that stretch as the main cone skips its tile's (sk). A sample of distance d covers the points up to
+// (SH_LIP d - E) / (1 + k) after it and (SH_LIP d - E) / (1 - k) before it (E = k t + .001, k = g_sub_k; Lipschitz);
+// consecutive solid samples whose reaches meet extend the stretch. Inside solid, at a light's surface and across a
+// skipped stretch it ends.
+var<private> g_sub_k: f32 = 0.;
+var<private> g_sub_sk: vec2f;
 fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk: vec2f) -> vec4f {
   var res = 1.; var vis = 1.; var t = select(t0, sk.y, t0 >= sk.x && t0 < sk.y);
   var oc = 0.; var t_f = -1.; var xc = 1.; var x_p = 1.;                         // summed shares of the occluders seen, t of the first close approach, lit-side minimum tracking
@@ -242,6 +251,8 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
   var t_p = t; var d_p = 1.;                                                      // previous sample (t, distance)
   var t_in = -1.;                                                                 // entry crossing of the current solid run
   var mok = g_mg > 0.; var mt = select(1., 2., t != t0);                          // the margin holds (on the whole ray: 1)
+  // the sub-cones' stretch: the current run's start (-1: none), its last sample's t and forward reach, the longest run
+  var r_s = -1.; var r_t = 0.; var r_f = 0.; g_sub_sk = vec2f(0.);
   if (SH_COUNT) { g_sh_stat.w += 1.; }
   for (var i = 0; i < 128; i++) {
     let q = ro + rd * t;
@@ -260,6 +271,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
       // inside a solid run: the whole cone is blocked once a point is deeper than its radius
       if (-d >= tan_a * t) { return vec4f(0., 0., 0., select(0., 1., g_mg > 0. && -d - tan_a * t >= g_mg + max(tan_a * t, .03))); }
       mok = false;
+      if (r_s >= 0.) { if (r_t + r_f - r_s > g_sub_sk.y - g_sub_sk.x) { g_sub_sk = vec2f(r_s, r_t + r_f); } r_s = -1.; }
       if (t_in < 0.) { t_in = mix(t_p, t, clamp(d_p / max(d_p - d, 1e-6), 0., 1.)); xc = 1.; if (t_f < 0.) { t_f = t_p; } }
       t_p = t; d_p = d;
       t += max(-d, clamp(.25 * tan_a * t, .01, SH_WALL));
@@ -290,14 +302,29 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
         let u = (SH_LIP * d - tan_a * t - g_mg) / (1. + tan_a);
         if (u < .25 * g_mg) { mok = false; } else { st = min(st, u); }
       }
+      if (g_sub_k > 0.) {
+        let E = g_sub_k * t + .001; let m = SH_LIP * d - E;
+        let ok = solid && m >= 0.;
+        let b = select(0., m / (1. - g_sub_k), g_sub_k < 1.);
+        // the run goes on if this sample's backward reach meets the last one's forward reach
+        if (r_s >= 0. && !(ok && r_f + b >= t - r_t)) {
+          if (r_t + r_f - r_s > g_sub_sk.y - g_sub_sk.x) { g_sub_sk = vec2f(r_s, r_t + r_f); }
+          r_s = -1.;
+        }
+        if (ok) { if (r_s < 0.) { r_s = t - b; } r_t = t; r_f = m / (1. + g_sub_k); }
+      }
       t += st;
       // across sk every sample keeps the cone's radius: none of them could change res, vis, oc or t_f, unless a
       // minimum below 1 is being tracked (one of them may rise SH_SPLIT above it)
-      if (t >= sk.x && t < sk.y && xc >= 1.) { t = sk.y; mt = 2.; }
+      if (t >= sk.x && t < sk.y && xc >= 1.) {
+        t = sk.y; mt = 2.;
+        if (r_s >= 0.) { if (r_t + r_f - r_s > g_sub_sk.y - g_sub_sk.x) { g_sub_sk = vec2f(r_s, r_t + r_f); } r_s = -1.; }
+      }
     }
     if (t >= tmax) {
       if (t_in >= 0.) { let v = shadow_escape(ro, rd, t_in, t_p, tan_a); vis = min(vis, v); oc += 1. - v; }
       else if (xc >= 0. && xc < 1.) { oc += 1. - smoothstep(-1., 1., xc); }
+      if (r_s >= 0. && r_t + r_f - r_s > g_sub_sk.y - g_sub_sk.x) { g_sub_sk = vec2f(r_s, r_t + r_f); }
       let v = min(smoothstep(-1., 1., res), vis);
       return vec4f(v, oc, t_f, select(0., mt, mok && v >= 1.));
     }
@@ -309,7 +336,8 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
 // SH_GAP, their middle is the shadow; otherwise the disc is split into sub-discs (radius .675 of its own, centres at
 // .49 of its radius) and the cone march toward each is averaged, so occluders covering different parts of the disc
 // add up. The sub-cones start at .8
-// of the main cone's first close approach (t_f): nothing nearer comes within their wider parent cone.
+// of the main cone's first close approach (t_f): nothing nearer comes within their wider parent cone. They skip the
+// longest stretch over which the main cone's march proved every point of theirs clear (g_sub_sk).
 // The main cone skips the stretch sk of t (tile_light), over which every sample is known to keep the cone's radius
 // (and 1 mm) of distance. This is soft_shadow, the shadow factor direct_light_m computes per light.
 // Inside solid the march steps by the depth, at least a quarter of the cone's radius clamped to [.01, SH_WALL]. SH_WALL
@@ -489,6 +517,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   // the light being marched, and its march: cone j (-1 main, 0-3 sub-cones; -2 none: find the next light)
   var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var slot = -1; var sk = vec2f(0.);
   var j = -2; var e1 = vec3f(0.); var e2 = vec3f(0.); var t0 = .01; var acc = 0.;
+  var ssk = vec2f(0.);   // the stretch the sub-cones skip (soft_shadow_cone g_sub_sk)
   var kn = 0u;
   loop {
     if (j == -2) {
@@ -556,7 +585,10 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       let a = 6.2831853 * f32(j) / 4.;
       dj = normalize(l + (e1 * cos(a) + e2 * sin(a)) * (.49 * tan_a)); tj = .675 * tan_a;
     }
-    let c = soft_shadow_cone(ro, dj, tmax, tj, t0, select(vec2f(0.), sk, j < 0));
+    g_sub_k = select(0., .49 * tan_a + max(.675 * tan_a, .004), j < 0);
+    let c = soft_shadow_cone(ro, dj, tmax, tj, t0, select(ssk, sk, j < 0));
+    if (j < 0) { ssk = g_sub_sk; }
+    g_sub_k = 0.;
     var sh = -1.;
     if (j < 0) {
       // the disc's visible share given its occluders' own shares V_k lies in [1 - sum(1 - V_k), min V_k] (they cover
