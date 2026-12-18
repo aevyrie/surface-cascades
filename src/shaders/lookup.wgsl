@@ -396,7 +396,10 @@ const LIGHT_CUT: f32 = .004;
 // lights 0-7, sun 8, rectangles 9-12) is blocked from every point within VIS_RHO cascade-0 spacings of the probe, and
 // g_need[vis_at(k, 0)] holds the frame it was tested. A shadow march from such a point returns 0, so direct_light
 // skips it. A bit counts only if tested no earlier than the light last moved; only static geometry proves a bit, so
-// movers never leave one stale. VIS_CACHE is false where the static distance can change (Prelude::vis_cache).
+// movers never leave one stale. VIS_CACHE is false where the static SDF is animated (Prelude::vis_cache). With a
+// clipmap the static distance at a point is that of the finest level whose window holds it, each level's a function of
+// the point alone, so the field is a function of the windows: bits and factors hold for the windows they were computed
+// with (clip_epoch, in vis_at(k, 9) and vis_at(k, 10)), and a probe read after the windows moved is retested.
 // Every probe also caches each light's shadow factor at its position (vis_at(k, 4..7); light_vis.wgsl), which
 // probe-ray hits read instead of marching (hit_direct): the light reaching a hit feeds indirect light, a
 // probe-resolution quantity.
@@ -404,6 +407,15 @@ const VIS_CACHE: bool = true;
 // a probe read within this many frames stays current (light_vis.wgsl); hit_direct restamps it after half of that
 const VIS_HOLD: u32 = 16u;
 const VIS_RHO: f32 = 1.;
+// The static field's identity: a hash of the clipmap's level windows (constant for a field without levels).
+fn clip_epoch() -> u32 {
+  var h = 2166136261u;
+  for (var i = 0; i < 8; i++) {
+    let o = bitcast<vec4u>(su.clip_lv[i]);
+    h = (h ^ o.y) * 16777619u; h = (h ^ o.z) * 16777619u; h = (h ^ o.w) * 16777619u;
+  }
+  return h;
+}
 // (blocked bits, frame tested) of the nearest level-0 probe within VIS_RHO spacings of ro ((0, 0): none)
 fn vis_word(ro: vec3f) -> vec2u {
   if (!VIS_CACHE) { return vec2u(0u); }
@@ -418,7 +430,7 @@ fn vis_word(ro: vec3f) -> vec2u {
     let d = g_pn[k].xyz - ro; let d2 = dot(d, d);
     if (d2 <= best) { best = d2; kb = k; }
   }
-  if (kb < 0) { return vec2u(0u); }
+  if (kb < 0 || g_need[vis_at(kb, 9)] != clip_epoch()) { return vec2u(0u); }
   return vec2u(g_need[4 * kb + 3], g_need[vis_at(kb, 0)]);
 }
 // light i is proved blocked at w's probe, tested no earlier than the light last moved (frame `moved`)
@@ -717,7 +729,8 @@ const TILE_BSTEPS: i32 = 32;
 // Where none of them faces the hit's way (nd = 0 for all: edges, undersides, small parts), a second tier weighs each
 // probe by its trilinear weight alone, among those that see the hit: in front of the hit's surface plane and the hit
 // in front of the probe's (probe_side, both ways, at the stack's base spacing, so never across a wall).
-// Only probes whose cache is current count (static lights since frame.num_rects.z, dynamic ones since .w), and every
+// Only probes whose cache is current count (static lights since frame.num_rects.z and on this static field, dynamic
+// ones since .w), and every
 // probe read is stamped (vis_at(k, 3), every VIS_HOLD / 2 frames: fewer writes) so light_vis keeps it current. Where no probe covers the hit it marches every
 // light, and so does a hit on a rigid moving object: the world's probes sit on the static surfaces, whose shadow says
 // nothing of a mover's (a sunlit card turning in a dark room is in the shadow of every probe around it). Skin
@@ -731,7 +744,7 @@ fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
   g_vis_use = 0u;
   if (VIS_CACHE && frame.direct != 0u && !on_rigid_mover(p)) {
     let ro = p + n * .01; let rp = ring_pick(ro);
-    let F = u32(frame.sun_col.w); let dm = frame.num_rects.y;
+    let F = u32(frame.sun_col.w); let dm = frame.num_rects.y; let ep = clip_epoch();
     var V = array<vec4f, 4>(); var cov = 0.;
     // tq: (tier, stack) pairs; the second tier only where the first covered nothing
     for (var tq = 0; tq < 4; tq++) {
@@ -745,7 +758,7 @@ fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
         for (var j = 0; j < 8; j++) {
           let q = probe_w(lv, ro, n, j, false); let k = q.k; if (k < 0) { continue; }
           if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
-          let cur = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && (dm == 0u || g_need[vis_at(k, 2)] >= max(frame.num_rects.w, 1u));
+          let cur = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && g_need[vis_at(k, 10)] == ep && (dm == 0u || g_need[vis_at(k, 2)] >= max(frame.num_rects.w, 1u));
           var w = q.w;
           if (tier == 1) { let pp = g_pn[k].xyz; w = q.tri * probe_side(lv, pp, ro, n) * probe_side(lv, ro, pp, g_pn[lvl.num.y + k].xyz); }
           w = select(0., w, cur);

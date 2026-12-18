@@ -16,14 +16,15 @@
 //   bounds the cone's tan_a over the ball and s + 2 rho + .05 the march's t at the crossing.
 // A probe is tested once, then again after a light moves if a visible pixel read it within VIS_HOLD frames (lod.rs
 // HOLD); without LOD stamps every probe is. A light only moves in a test's favour by being retested, never by a
-// stale bit: lookup.wgsl drops bits tested before the light last moved. A light out of the ball's reach (below
+// stale bit: lookup.wgsl drops bits tested before the light last moved, or on another static field (a clipmap's
+// windows moved since: clip_epoch), and the probe is retested when read. A light out of the ball's reach (below
 // LIGHT_CUT everywhere in it, vis_unreached) gets its bit without the test, so a moving light's retests stay near it.
 // Shadow factors (probe-ray hits, lookup.wgsl hit_direct): every probe's soft shadow toward each light, from its
 // position, below its surface's horizon too (direct_light_m with g_vis_all), movers included, for probes read at
 // hits within VIS_HOLD frames, the static and the dynamic lights apart (solver.rs vis_stamps): a moving light costs a
 // refresh of its own factor, every frame. A static light's factor is due every VIS_PERIOD frames. Where the moving
 // objects that occlude are proved clear of its cones (vis_clear), its march reads the static field only: the factor then depends
-// only on the probe's slot, the light and the static field, none of which changed while the cache stays current, so a
+// only on the probe's slot, the light and the static field (clip_epoch), none of which changed while the cache stays current, so a
 // factor marched that way (bit i of vis_at(k, 8)) is kept as long as they stay clear, and marched again only once
 // one comes within reach.
 const VIS_N: i32 = 7;             // grid samples per side of the disk
@@ -207,11 +208,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     let sk = lvx.c[entry_of(k)].x;
     let n = min(frame.num_lights, MAX_LIGHTS); let nr = min(frame.num_rects.x, MAX_RECTS);
     // blocked bits: tested once, then again after a light moves if a visible pixel read the probe recently
-    let w = g_need[4 * k + 3]; let st = g_need[vis_at(k, 0)];
+    let w = g_need[4 * k + 3]; let st = g_need[vis_at(k, 0)]; let ep = clip_epoch();
     var stale = 0u;
     if (st == 0u) {
       if ((u32(k) + F) % VIS_FILL == 0u) { stale = (1u << VIS_N_LIGHTS) - 1u; }
     } else if (recent || g_need[4 * k] + VIS_HOLD >= u32(frame.lod2.w)) {
+      // tested on another static field: every light again
+      if (g_need[vis_at(k, 9)] != ep) { stale = (1u << VIS_N_LIGHTS) - 1u; }
       for (var i = 0u; i < VIS_N_LIGHTS; i++) { if (vis_moved(i) > st) { stale |= 1u << i; } }
     }
     if (stale != 0u) {
@@ -225,6 +228,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       }
       g_need[4 * k + 3] = bits;
       g_need[vis_at(k, 0)] = F;
+      g_need[vis_at(k, 9)] = ep;
     }
   }
   // shadow factors, for probes read at probe-ray hits recently (hits don't read them without direct light): of the
@@ -235,7 +239,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   if (!(recent || g_need[vis_at(k, 3)] + VIS_HOLD >= F) || frame.direct == 0u) { return; }
   let dm = frame.num_rects.y;
   let sf = g_need[vis_at(k, 1)];
-  let cur = sf >= max(frame.num_rects.z, 1u);
+  let cur = sf >= max(frame.num_rects.z, 1u) && g_need[vis_at(k, 10)] == clip_epoch();
   var due = (u32(k) + F) % VIS_PERIOD == 0u || (sf != 0u && !cur);
   var m = dm; var ex = 0u;
   if (due) {
@@ -273,7 +277,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     for (var c = 0u; c < 4u; c++) { let i = 4u * j + c; if (i < VIS_N_LIGHTS && (m & (1u << i)) != 0u) { v[c] = g_vis[i]; } }
     g_need[vis_at(k, 4 + i32(j))] = pack4x8unorm(v);
   }
-  if (due) { g_need[vis_at(k, 1)] = F; g_need[vis_at(k, 8)] = ex; }
+  if (due) { g_need[vis_at(k, 1)] = F; g_need[vis_at(k, 8)] = ex; g_need[vis_at(k, 10)] = clip_epoch(); }
   // a factor marched again with the moving objects is no longer a kept static-only one
   if (sw != 0u) { g_need[vis_at(k, 8)] &= ~sw; }
   if (dm != 0u) { g_need[vis_at(k, 2)] = F; }

@@ -34,9 +34,8 @@ pub struct Prelude {
 }
 
 impl Prelude {
-    /// The static distance never changes: not with a clipmap whose levels follow the camera, nor where the scene's
-    /// static SDF reads the frame (animation).
-    fn static_fixed(&self) -> bool {
+    /// The scene's static SDF reads the frame (animation): its static distance changes with time.
+    fn static_animated(&self) -> bool {
         // the body of scene_static: from its opening brace to the matching closing one
         let body = self.scene.split_once("fn scene_static").and_then(|(_, r)| {
             let r = &r[r.find('{')?..];
@@ -47,12 +46,19 @@ impl Prelude {
             })?;
             Some(&r[..end.0])
         });
-        self.fixed && !body.is_some_and(|b| b.contains("frame."))
+        body.is_some_and(|b| b.contains("frame."))
     }
-    /// The light visibility cache (lookup.wgsl, light_vis.wgsl) holds where the static distance never changes.
+    /// The static distance never changes: not with a clipmap whose levels follow the camera, nor where the scene's
+    /// static SDF is animated.
+    fn static_fixed(&self) -> bool {
+        self.fixed && !self.static_animated()
+    }
+    /// The light visibility cache (lookup.wgsl, light_vis.wgsl) holds where the static distance is a function of
+    /// the clipmap's level windows alone (lookup.wgsl clip_epoch: a fixed field has one): every field but an
+    /// animated static SDF.
     pub fn vis_cache(&self) -> bool {
         // VIS_CACHE=0 turns it off (A/B)
-        self.static_fixed() && std::env::var("VIS_CACHE").map_or(true, |v| v != "0")
+        !self.static_animated() && std::env::var("VIS_CACHE").map_or(true, |v| v != "0")
     }
     /// The cascade's seam codes (cascade.wgsl) are cached where the static distance never changes.
     pub fn seam_cache(&self) -> bool {
@@ -73,7 +79,7 @@ impl Prelude {
 /// ring reset list (ring_reset.wgsl): the slot took back the cell it last held, with the same probe (rings.rs alloc)
 const RESET_KEEP: u32 = 1 << 31;
 /// words per probe for the light visibility cache (common.wgsl VIS_WORDS)
-const VIS_WORDS: i32 = 9;
+const VIS_WORDS: i32 = 11;
 /// a light is dynamic while it moved within this many frames: probes cache its direct light apart from the static
 /// lights', refreshed every frame (light_vis.wgsl)
 const DYN_HOLD: u32 = 8;
@@ -1256,17 +1262,18 @@ fn tex3d_one(label: &str, format: wgpu::TextureFormat) -> wgpu::TextureDescripto
 mod tests {
     use super::Prelude;
 
-    /// The light visibility cache is on only where the static distance never changes: not for a static SDF that
-    /// reads frame.params, nor with a clipmap whose levels follow the camera.
+    /// The light visibility cache is on wherever the static distance follows from the clipmap's windows: not for a
+    /// static SDF that reads frame.params; a clipmap whose levels follow the camera keys its entries by its windows.
     #[test]
-    fn vis_cache_only_for_a_fixed_static_field() {
+    fn vis_cache_unless_the_static_sdf_is_animated() {
         let fixed = "fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
         let p = |scene, sdf, fixed| Prelude { scene, sdf, fixed }.vis_cache();
         assert!(p(fixed, "sdf_analytic.wgsl", true));
         assert!(!p(moving, "sdf_analytic.wgsl", true));
         assert!(p(fixed, "sdf_clip.wgsl", true));
-        assert!(!p(fixed, "sdf_clip.wgsl", false));
+        assert!(p(fixed, "sdf_clip.wgsl", false));
+        assert!(!p(moving, "sdf_clip.wgsl", false));
     }
 
     /// The need buffer's per-probe visibility words match the shaders' layout (common.wgsl vis_at).
