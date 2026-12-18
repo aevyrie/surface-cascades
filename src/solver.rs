@@ -425,7 +425,7 @@ pub struct Solver {
     /// the cascade's trace-and-merge (cascade.wgsl main) and shade (shade) kernels
     casc_pipe: (Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>),
     /// in-process A/B (env CASC_AB='from=>to', several joined by '&&&', substituted in the composed cascade source):
-    /// odd frames run this one, timed as "cascade wave <w> B"
+    /// odd frames run this one, timed as "cascade wave <w> B"; the texel budget stays fixed (prepare)
     casc_pipe_b: Option<(Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>)>,
     irr_pipe: Pipe<wgpu::ComputePipeline>,
     /// light visibility cache (light_vis.wgsl), when the prelude has one
@@ -1137,8 +1137,9 @@ impl Solver {
         self.lod.mark_moved(&self.fields.moved);
         // the texel budget: UPDATE_MS of GPU time at the measured cost per texel (the passes' smoothed ms over the texels
         // listed, smoothed alike); without timings, a fixed count. Taken only while enough texels run that the passes'
-        // fixed costs don't count as the texels'.
-        if let Some(ms) = lp.update_ms.filter(|&m| m > 0.0 && self.texel_ema >= MIN_TEXELS as f64) {
+        // fixed costs don't count as the texels'. An in-process A/B (CASC_AB) keeps the fixed count: its two sides
+        // alternate frames, and a budget measured over both would list each side's texels at the other's cost.
+        if let Some(ms) = lp.update_ms.filter(|&m| m > 0.0 && self.texel_ema >= MIN_TEXELS as f64 && self.casc_pipe_b.is_none()) {
             let b = UPDATE_MS * self.texel_ema / ms;
             self.texel_budget = b.clamp(MIN_TEXELS as f64, MAX_TEXELS as f64) as u64;
         }
