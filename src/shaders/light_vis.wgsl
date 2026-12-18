@@ -25,8 +25,9 @@
 // objects that occlude are proved clear of its cones (vis_clear), its march reads the static field only: the factor then depends
 // only on the probe's slot, the light and the static field, none of which changed while the cache stays current, so a
 // factor marched that way (bit i of vis_at(k, VIS_STATIC)) is kept as long as they stay clear, and marched again only once
-// one comes within reach. Its cone stays proved clear while no moving geometry changed since its last refresh
-// (frame.static_lights.y, the frame of the last change, at most its stamp): only then does the refresh skip the proof.
+// one comes within reach. While no moving geometry changed since a probe's last refresh (frame.static_lights.y, the
+// frame of the last change, at most its stamp) and its static lights are current, every static light's factor still
+// holds, static-only or marched with the moving objects: the refresh keeps them all and only advances its stamp.
 const VIS_N: i32 = 7;             // grid samples per side of the disk
 const VIS_FILL: u32 = 8u;         // probes never tested are first tested over this many frames
 const VIS_OFF: f32 = .015;
@@ -239,21 +240,25 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   var due = (u32(k) + F) % VIS_PERIOD == 0u || (sf != 0u && !cur);
   var m = dm; var ex = 0u;
   if (due) {
-    // the static lights present whose factor was marched on the static field only since the cache is current, and
-    // of those the ones whose proof still holds: nothing moving changed since it was made, at this probe's last refresh
+    // the static lights present whose factor was marched on the static field only since the cache is current; and
+    // whether every factor holds as it is (nothing moving changed since this probe's last refresh)
     let E = select(0u, g_need[vis_at(k, VIS_STATIC)], cur);
-    let held = select(0u, E, frame.static_lights.y <= sf);
+    let held = cur && frame.static_lights.y <= sf;
     let n = min(frame.num_lights, MAX_LIGHTS);
     let sun = dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.;
     for (var i = 0u; i < S_SLOTS; i++) {
       let b = 1u << i;
       if ((dm & b) != 0u || (i >= n && i < 8u) || (i == 8u && !sun) || i >= n_slots()) { continue; }
-      if ((held & b) != 0u) { ex |= b; continue; }
+      if (held) { ex |= b & E; continue; }
       if (vis_clear(P, nrm, i)) { ex |= b; if ((E & b) != 0u) { continue; } }
       m |= b;
     }
-    // every factor current and kept: nothing to write
-    if (cur && m == dm && ex == E) { due = false; }
+    // every factor current and kept: only the refresh's frame to write (the factors hold through it)
+    if (cur && m == dm && ex == E) {
+      g_need[vis_at(k, 1)] = F;
+      if (dm == 0u) { return; }
+      due = false;
+    }
   }
   var sw = 0u;
   if (!due && cur && movers_moved()) {
