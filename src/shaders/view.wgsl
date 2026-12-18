@@ -634,13 +634,13 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   if (lambert(mat)) { return mat.em + mat.alb / PI * E; }   // plain Lambert
   let V = -rd; let NoV = max(dot(n, V), 1e-3);
   let F0 = mix(vec3f(.04), mat.alb, mat.metal);
-  let ab = env_brdf(mat.rough, NoV); let spec_w = F0 * ab.x + ab.y;
+  let ab = env_brdf(mat.rough, NoV); let spec_w = spec_albedo(F0, ab);
   let kd = mat.alb * (1. - mat.metal) * (1. - (.04 * ab.x + ab.y));               // energy left for the diffuse lobe
   var Li = vec3f(0.);
   if (gi) { Li = spec_radiance(pn, n, reflect(rd, n), mat.rough); }
   var Sd: vec3f;
   if (DL_PASS) { Sd = g_dl_s; } else { Sd = direct_spec(p, n, V, F0, mat.rough); }
-  *spec_out = spec_w * Li + Sd;
+  *spec_out = spec_w * Li + spec_ms_gain(F0, ab) * Sd;
   return mat.em + kd / PI * E + *spec_out;
 }
 fn hue(h: f32) -> vec3f { return clamp(abs(fract(h + vec3f(0., 2. / 3., 1. / 3.)) * 6. - 3.) - 1., vec3f(0.), vec3f(1.)); }

@@ -65,14 +65,24 @@ fn env_brdf(rough: f32, NoV: f32) -> vec2f {
   ab = vec2f(0.01829, 0.92095) + x * (vec2f(-0.33557, 1.42490) + x * (vec2f(8.64137, -12.93950) + x * (vec2f(-12.62115, 18.56319) + x * (vec2f(5.31087, -7.98623))))) + rough * ab;
   return clamp(ab, vec2f(0.), vec2f(1.));
 }
+// The GGX lobe's directional albedo with multiple scattering (bevy_pbr's environment term, after Fdez-Agüera 2019):
+// the single-scattering F0·A + B plus the energy the lobe's single scattering loses, 1 - (A + B), reflected again by
+// the mean Fresnel. A rough metal keeps the light a microfacet sends into its neighbour instead of losing it.
+fn spec_albedo(F0: vec3f, ab: vec2f) -> vec3f {
+  let Ess = ab.x + ab.y; let FssEss = F0 * ab.x + ab.y; let Ems = 1. - Ess;
+  let Favg = F0 + (1. - F0) / 21.;
+  return FssEss + FssEss * Favg / (1. - Ems * Favg) * Ems;
+}
+// The same for light from a direction (bevy_pbr's energy compensation of the direct lights' GGX term)
+fn spec_ms_gain(F0: vec3f, ab: vec2f) -> vec3f { return 1. + F0 * (1. / max(ab.x + ab.y, 1e-3) - 1.); }
 // The share of light a ray hit (normal n, met along rd) reflects back along the ray: the pixel's BRDF (view.wgsl
 // shade) with the light around the hit taken as uniform, so its radiance is albedo / π × irradiance. The diffuse lobe
-// kd plus the split-sum specular weight F0·A + B: a metal has no diffuse lobe and reflects by its Fresnel colour.
+// kd plus the specular lobe's albedo (spec_albedo): a metal has no diffuse lobe and reflects by its Fresnel colour.
 // Rough dielectrics are plain Lambert, as in the reference.
 fn hit_albedo(mat: Material, n: vec3f, rd: vec3f) -> vec3f {
   if (mat.metal < .01 && mat.rough > .95) { return mat.alb; }
   let ab = env_brdf(mat.rough, max(-dot(n, rd), 1e-3)); let F0 = mix(vec3f(.04), mat.alb, mat.metal);
-  return mat.alb * (1. - mat.metal) * (1. - (.04 * ab.x + ab.y)) + F0 * ab.x + ab.y;
+  return mat.alb * (1. - mat.metal) * (1. - (.04 * ab.x + ab.y)) + spec_albedo(F0, ab);
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;

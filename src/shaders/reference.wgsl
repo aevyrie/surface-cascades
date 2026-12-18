@@ -11,6 +11,10 @@
 //  - Lambert (metal < .01 && rough > .95): f = alb/π.
 //  - Otherwise GGX (alpha = rough², min .003), Schlick-GGX visibility (k = alpha/2), Schlick F with
 //    F0 = mix(.04, alb, metal), plus a diffuse lobe kd/π with kd = alb·(1-metal)·(1 - (.04·A + B)) (split-sum fit).
+//    The GGX term carries the energy of multiple scattering between microfacets, as Cycles' multiscatter GGX keeps
+//    it: × 1 + F0 (1 / (A + B) - 1), A + B the single-scattering lobe's directional albedo (rf_ggx_albedo).
+//  - Everything that defines the image is in this file (or the scene's own WGSL): the cache key is the tracer's
+//    reachable code (reference.rs), so the viewer's shading code (common.wgsl) never re-traces a reference.
 //  - Emissive geometry is hit by rays (at max depth 1, past the first vertex only sampled lights': reference.rs). Sun (delta) and sphere lights use next-event estimation with hard shadow rays;
 //    sphere lights hit by BSDF rays (is_direct_light ids that rf_find_light places on a sphere) are MIS-weighted
 //    (power heuristic) against cone sampling. Rectangle lights are reached by BSDF rays only.
@@ -253,11 +257,24 @@ fn rf_env_brdf(rough: f32, nov: f32) -> vec2f {
   let r = rough * c0 + c1; let a004 = min(r.x * r.x, exp2(-9.28 * nov)) * r.x + r.y;
   return vec2f(-1.04, 1.04) * a004 + r.zw;
 }
+// The GGX lobe's single-scattering directional albedo for a white specular colour, split into its F0 and Fresnel
+// parts (spec = F0 x + y): a least-squares fit, polynomial in roughness (degree 5) and sqrt(NoV) (degree 4), to the
+// integral over roughness 0.02-1, NoV 0.02-1; error under 0.03.
+fn rf_ggx_albedo(rough: f32, NoV: f32) -> vec2f {
+  let x = sqrt(clamp(NoV, 0., 1.));
+  var ab = vec2f(-33.61620, 18.13234) + x * (vec2f(190.36686, -55.70428) + x * (vec2f(-313.44847, 85.91537) + x * (vec2f(152.70143, -105.62236) + x * (vec2f(5.21474, 58.63205)))));
+  ab = vec2f(85.75335, -41.33275) + x * (vec2f(-414.11484, 63.76020) + x * (vec2f(515.19271, 8.46928) + x * (vec2f(-25.01808, 30.85943) + x * (vec2f(-161.88849, -65.35001))))) + rough * ab;
+  ab = vec2f(-74.31261, 28.95214) + x * (vec2f(255.25425, 49.94238) + x * (vec2f(-42.50801, -297.12221) + x * (vec2f(-486.12205, 257.63197) + x * (vec2f(344.58433, -35.91828))))) + rough * ab;
+  ab = vec2f(22.38031, -3.57415) + x * (vec2f(-12.40893, -81.42750) + x * (vec2f(-241.88508, 251.45457) + x * (vec2f(466.40280, -212.29269) + x * (vec2f(-232.98395, 44.32962))))) + rough * ab;
+  ab = vec2f(0.33816, -3.03932) + x * (vec2f(-18.44374, 21.70157) + x * (vec2f(72.47801, -35.03659) + x * (vec2f(-93.94817, 9.99363) + x * (vec2f(39.32739, 6.66445))))) + rough * ab;
+  ab = vec2f(0.01829, 0.92095) + x * (vec2f(-0.33557, 1.42490) + x * (vec2f(8.64137, -12.93950) + x * (vec2f(-12.62115, 18.56319) + x * (vec2f(5.31087, -7.98623))))) + rough * ab;
+  return clamp(ab, vec2f(0.), vec2f(1.));
+}
 fn rf_d(noh: f32, a: f32) -> f32 { let a2 = a * a; let d = noh * noh * (a2 - 1.) + 1.; return a2 / (RF_PI * d * d); }
 fn rf_g1(nox: f32, a: f32) -> f32 { let a2 = a * a; return 2. * nox / (nox + sqrt(a2 + (1. - a2) * nox * nox)); }
 fn rf_lum(c: vec3f) -> f32 { return dot(c, vec3f(.2126, .7152, .0722)); }
 
-struct RfSurf { n: vec3f, V: vec3f, kd: vec3f, F0: vec3f, a: f32, p_spec: f32, nov: f32, lam: bool }
+struct RfSurf { n: vec3f, V: vec3f, kd: vec3f, F0: vec3f, ms: vec3f, a: f32, p_spec: f32, nov: f32, lam: bool }
 
 fn rf_setup(n: vec3f, V: vec3f, alb: vec3f, rough: f32, metal: f32) -> RfSurf {
   var s: RfSurf; s.n = n; s.V = V; s.nov = max(dot(n, V), 1e-3);
@@ -266,6 +283,7 @@ fn rf_setup(n: vec3f, V: vec3f, alb: vec3f, rough: f32, metal: f32) -> RfSurf {
   if (s.lam) { s.kd = alb; s.p_spec = 0.; return s; }
   let ab = rf_env_brdf(rough, s.nov); let spec_w = s.F0 * ab.x + ab.y;
   s.kd = alb * (1. - metal) * (1. - (.04 * ab.x + ab.y));
+  let ms = rf_ggx_albedo(rough, s.nov); s.ms = 1. + s.F0 * (1. / max(ms.x + ms.y, 1e-3) - 1.);
   let ls = rf_lum(spec_w); let ld = rf_lum(s.kd);
   s.p_spec = select(clamp(ls / (ls + ld), .05, .95), 1., ld <= 1e-6);
   return s;
@@ -280,7 +298,7 @@ fn rf_eval(s: RfSurf, L: vec3f, fc: ptr<function, vec3f>, pdf: ptr<function, f32
   let D = rf_d(noh, s.a); let k = s.a * .5;
   let vis = .25 / ((nol * (1. - k) + k) * (s.nov * (1. - k) + k));
   let F = s.F0 + (1. - s.F0) * pow(1. - voh, 5.);
-  *fc += D * vis * F * nol;
+  *fc += D * vis * F * nol * s.ms;
   let ps = D * rf_g1(s.nov, s.a) / (4. * s.nov);          // VNDF pdf of the reflected direction
   *pdf = (1. - s.p_spec) * pd + s.p_spec * ps;
 }
