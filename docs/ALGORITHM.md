@@ -245,7 +245,12 @@ object they would trail it (a contact shadow left where a foot was, a lit patch 
 ## Moving objects
 
 Movers carry their own level-0 probes in the object's frame (`movers.rs`). Their intervals run up to the start of
-the world level they merge into, and they are re-linked to world parents every frame. A mover that reflects nothing
+the world level they merge into, and they are re-linked to world parents every frame: only the parents the probe
+sees, and a probe that sees none traces its rays to the end of the world's last interval rather than read light from
+the other side of a wall or of the mover itself. A probe that lies inside another solid (a sliding door's back face
+where it overlaps the wall, a box's underside on the floor) is buried: its rays would start inside that solid, so
+neither lookups nor the mover's finer levels read it. So with world probes inside a moving object (a closed door
+over the floor's probes): lookups skip them, decided each time the probe integrates. A mover that reflects nothing
 (every material black, such as a moving sphere light) gets no probes: its radiance is its emission.
 
 **Skinned meshes** (glTF skins, `skin.rs`) are seen two ways. Primary visibility rasterizes the mesh itself with

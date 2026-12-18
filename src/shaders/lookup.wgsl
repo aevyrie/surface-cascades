@@ -91,14 +91,14 @@ fn probe_side(lv: i32, pp: vec3f, p: vec3f, n: vec3f) -> f32 {
 // Weight of corner j of p's cell at level lv for a surface with normal n: trilinear × normal-similarity², minus
 // probes well behind the surface plane (w); f, the same without the normal factor. k < 0: no probe there. Irradiance
 // and hits' shadow factors both read through it; `rad`: the caller reads the probe's radiance (cell_probe marks it for
-// the LOD).
+// the LOD). A buried probe (inside a moving object, irradiance.wgsl) is no probe.
 struct ProbeW { k: i32, w: f32, tri: f32, f: f32 }
 fn probe_w(lv: i32, p: vec3f, n: vec3f, j: i32, rad: bool) -> ProbeW {
   let s0 = lvx.c[lv].x;
   let g = (p - lvx.d[lv].xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);
   let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
   var k = -1; if (rad) { k = cell_probe(lv, b + o); } else { k = cell_k(lv, b + o); }
-  if (k < 0) { return ProbeW(-1, 0., 0., 0.); }
+  if (k < 0 || probe_data(k, 0).w > .5) { return ProbeW(-1, 0., 0., 0.); }
   let pp = g_pn[k].xyz; let pn = g_pn[lvl.num.y + k].xyz;
   let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
   let nd = max(dot(n, pn), 0.);

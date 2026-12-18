@@ -1,5 +1,7 @@
 // Mover pass 3: per-probe integration in the local frame (same weights as irradiance.wgsl): cosine irradiance about
 // the local normal + L1 SH (local directions), 5 vec4 per probe into g_irr after the world probes (group 0 binds a dummy for g_irr).
+// Slot 0's w: 1 for a buried probe (inside another solid: the link pass's test), which lookups skip
+// (mover_lookup.wgsl), else 0.
 @group(1) @binding(0) var<storage, read> mv_rad_in: array<vec4f>;
 @group(1) @binding(1) var<storage, read_write> mv_out: array<vec4f>;
 
@@ -21,7 +23,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     }
   }
   let o = (i32(mu.off.y) + k) * 5;
-  mv_out[o] = vec4f(select(vec3f(0.), E0 * PI / W0, W0 > 0.), 1.);
+  let lp = mv_loc(2 * k); let m = i32(lp.w + .5);
+  let buried = map(mu.pos[m].xyz + mu.rot[m] * lp.xyz).x < 0.;
+  mv_out[o] = vec4f(select(vec3f(0.), E0 * PI / W0, W0 > 0.), select(0., 1., buried));
   let s = 4. * PI / W1;
   mv_out[o + 1] = vec4f(E1 * s, 1.);
   mv_out[o + 2] = vec4f(Ex * s, 1.);

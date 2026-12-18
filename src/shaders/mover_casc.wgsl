@@ -50,6 +50,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let uv = vec2f(f32(t0 % r), f32(t0 / r)) + .5; let rf = f32(r);
   let p0 = link[8 * k];
   let m = i32(p0.w + .5); let R = mu.rot[m]; let P = p0.xyz;
+  // a buried probe (link pass) has no radiance: its rays would start inside another solid
+  if (link[8 * k + 7].x > .5) { mv_rad[ia] = vec4f(0.); return; }
   // a mover out of view keeps its radiance; level j > 0 updates every 2^j frames (the world cascade's default rate),
   // round robin over its probes; a mover just back in view updates every level, without history
   let back = mu.info[m].w != 0;
@@ -75,11 +77,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       let G = mu.grid[m * MAXML + j + 1]; let pl = mv_loc(2 * k).xyz; let nl = mv_loc(2 * k + 1).xyz;
       let g = (pl - G.xyz) / G.w - .5; let b = vec3i(floor(g)); let f = g - floor(g);
       // parents facing away (the far side of a thin object) only when no parent faces the same way: their rays
-      // start behind the object, and their seams would cross it
+      // start behind the object, and their seams would cross it. Buried parents (link pass) not at all.
       var tri: array<f32, 8>; var sf = 0.;
       for (var c = 0; c < 8; c++) {
         let o = vec3i(c & 1, (c >> 1) & 1, c >> 2);
         pk[c] = mv_cell(m, j + 1, b + o); if (pk[c] < 0) { continue; }
+        if (link[8 * pk[c] + 7].x > .5) { pk[c] = -1; continue; }
         let tw = mix(1. - f, f, vec3f(o)); tri[c] = tw.x * tw.y * tw.z;
         pw[c] = tri[c] * max(dot(nl, mv_loc(2 * pk[c] + 1).xyz), 0.); sf += pw[c];
       }
