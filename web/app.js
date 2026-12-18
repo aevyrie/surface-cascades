@@ -275,7 +275,7 @@ function buildControls(cat, st) {
     choice('LOD far rate', 'lodRR', [['0', 'Every frame'], ['2', '1/2'], ['4', '1/4'], ['8', '1/8']]);
     choice('LOD level rate', 'lodRate', [['1', 'Every frame'], ['1.5', '1.5^i'], ['2', '2^i'], ['3', '3^i']]);
     choice('LOD hit bounce', 'lodHit', [['lod', 'Finest active level'], ['c0', 'Cascade 0 (stale far)']]);
-    choice('GI quality', 'giQuality', [['high', 'High (6 ms)'], ['medium', 'Medium (4 ms)'], ['low', 'Low (3 ms)']], 'GPU time per frame for the probe updates: less converges and follows changes more slowly, to the same light');
+    choice('GI quality', 'giQuality', [['high', 'High (6 ms)'], ['medium', 'Medium (4 ms)'], ['low', 'Low (3 ms)']], 'Lower GI quality: cheaper per frame, same final lighting, but lighting takes longer to catch up after lights or objects change.');
   });
   section('Cascades &amp; near field', false, () => {
     toggle('Temporal reuse', 'history', 'Off: every frame from scratch (no cascade blend, no near-field history, near field traced per pixel)');
