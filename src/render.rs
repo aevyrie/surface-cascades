@@ -76,6 +76,7 @@ impl Plugin for GiRenderPlugin {
             .init_resource::<FrameSnap>()
             .add_systems(ExtractSchedule, snapshot_frame)
             .add_systems(Render, prepare_gi.in_set(RenderSystems::Prepare))
+            .add_systems(Render, gpu_slot.in_set(RenderSystems::Prepare).after(prepare_gi))
             .add_systems(Render, readback_timings.in_set(RenderSystems::Cleanup))
             .add_systems(RenderGraph, run_gi.before(camera_driver));
         // Bevy's hot patch plugin only marks the main world; the render world's executors refresh their systems'
@@ -319,7 +320,12 @@ pub static RENDER_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Res<RenderDevice>, queue: Res<RenderQueue>, shared: Res<SharedFrame>) {
     RENDER_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let Some(mut gi) = gi else { return };
+    let Some(mut gi) = gi else {
+        // the scene went: its next one is built on the CPU, without the GPU
+        #[cfg(not(target_arch = "wasm32"))]
+        slot_frame_end(device.wgpu_device(), true);
+        return;
+    };
     if gi.have_image {
         crate::perf::first_frame();
     }
@@ -351,6 +357,113 @@ fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Re
         wgpu::PollType::Poll
     };
     let _ = device.wgpu_device().poll(poll);
+    #[cfg(not(target_arch = "wasm32"))]
+    slot_frame_end(device.wgpu_device(), false);
+}
+
+/// GPU slots (main.rs gpu_queue, gpuq.rs): a scripted run takes a slot once its scene is on the GPU (Gi exists:
+/// buffers made, pipelines compiled) before the frame's GPU work is encoded, and releases it after a frame, with the
+/// GPU idle, when the next one might not fit (`SLOT_TARGET`, `SLOT_MARGIN`), or when the scene goes. Its frames' GPU work is then
+/// always inside a slot, and a long run is a series of slots; the frames don't depend on where the slots end (the
+/// app's clock leaves out the waits: main.rs queue_clock).
+#[cfg(not(target_arch = "wasm32"))]
+pub static GPU_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// waiting in line for a slot (the watchdog doesn't count it as a stall)
+#[cfg(not(target_arch = "wasm32"))]
+pub static GPU_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// total time spent waiting for slots
+#[cfg(not(target_arch = "wasm32"))]
+pub static GPU_WAITED_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// a slot is released by this long into it, or this long before its end if that comes first, less two of the
+/// slot's longest frames
+#[cfg(not(target_arch = "wasm32"))]
+const SLOT_TARGET: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(not(target_arch = "wasm32"))]
+const SLOT_MARGIN: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct HeldSlot {
+    slot: crate::gpuq::Slot,
+    /// end of the previous frame (or the grant)
+    mark: std::time::Instant,
+    longest: std::time::Duration,
+    frames: u32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static SLOT: std::sync::Mutex<Option<HeldSlot>> = std::sync::Mutex::new(None);
+#[cfg(not(target_arch = "wasm32"))]
+static SLOT_LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Queue this run's GPU work (main.rs gpu_queue).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn queue_gpu(label: String) {
+    let _ = SLOT_LABEL.set(label);
+    GPU_QUEUED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Wait for a slot unless one is held (or the run isn't queued). Without the queue the run can't go on.
+#[cfg(not(target_arch = "wasm32"))]
+fn take_slot() {
+    use std::sync::atomic::Ordering;
+    let mut held = SLOT.lock().unwrap();
+    if !GPU_QUEUED.load(Ordering::Relaxed) || held.is_some() {
+        return;
+    }
+    GPU_WAITING.store(true, Ordering::Relaxed);
+    let t = std::time::Instant::now();
+    let slot = crate::gpuq::acquire(SLOT_LABEL.get().map_or("surface-rc", |l| l.as_str()));
+    GPU_WAITED_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    GPU_WAITING.store(false, Ordering::Relaxed);
+    match slot {
+        Ok(slot) => *held = Some(HeldSlot { slot, mark: std::time::Instant::now(), longest: Default::default(), frames: 0 }),
+        Err(e) => {
+            eprintln!("gpu queue: {e}");
+            std::process::exit(4);
+        }
+    }
+}
+
+/// After a frame's GPU work was submitted: release the slot (once the GPU is idle) if the next frame might not fit
+/// in it, or `now`.
+#[cfg(not(target_arch = "wasm32"))]
+fn slot_frame_end(device: &wgpu::Device, now: bool) {
+    let mut held = SLOT.lock().unwrap();
+    let Some(h) = held.as_mut() else { return };
+    let t = std::time::Instant::now();
+    h.longest = h.longest.max(t - h.mark);
+    h.mark = t;
+    h.frames += 1;
+    if now || h.slot.elapsed() + 2 * h.longest >= SLOT_TARGET.min(h.slot.length().saturating_sub(SLOT_MARGIN)) {
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let h = held.take().unwrap();
+        let (frames, longest) = (h.frames, h.longest);
+        match h.slot.release() {
+            Ok(d) => println!("gpu slot: {:.2} s, {frames} frames (longest {:.0} ms)", d.as_secs_f64(), longest.as_secs_f64() * 1e3),
+            Err(e) => eprintln!("gpu queue: {e}"),
+        }
+    }
+}
+
+/// End of the run: release a slot still held (main.rs run). Not if the render thread is waiting for one: the process
+/// ends, and with it its place in line.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn release_gpu_slot() {
+    if let Ok(mut held) = SLOT.try_lock() {
+        if let Some(h) = held.take() {
+            let _ = h.slot.release();
+        }
+    }
+}
+
+/// Take a slot before the frame's GPU work once the scene is on the GPU (GPU slots above).
+fn gpu_slot(gi: Option<Res<Gi>>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if gi.is_some() {
+        take_slot();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = gi;
 }
 
 /// Raw dumps: map after submit, then write header (width, height: u32 LE) + unpadded Rgba16Float rows.

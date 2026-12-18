@@ -9,7 +9,8 @@ Every image and number on report/index.html comes from here:
   diagnostic views for two rooms; the cove's warm-up from a cold start; the test room in plain Bevy.
 References are Cycles renders (tools/qgate.py cycles_ref, cached by the glTF file and render settings). Each view is
 one surface-rc run (a .shots script): it converges once, then takes every image and number of that view in turn.
-Runs go one at a time under the GPU lock.
+The GPU work goes through gpuq (the machine-wide GPU queue): the renderer and Cycles queue themselves, plain Bevy runs
+under `gpuq run`.
 """
 import json, os, re, subprocess, sys, time
 
@@ -63,7 +64,7 @@ def run(view, steps, ref, cold=False):
         for frames, name, sets in steps:
             f.write(" ".join([str(frames), os.path.join(TMP, name + ".png") if name else "-"] + [f"{k}={v}" for k, v in sets.items()]) + "\n")
     # no lens glare: the images sit beside Cycles renders, which have none (the error numbers are taken before it anyway)
-    out, _ = qgate.run(qgate.view_args(view) + ["--hud", "0", "--flare", "0", "--ref-samples", "1", "--shot", sh], {"REF_FILE": ref})
+    out = qgate.run(qgate.view_args(view) + ["--hud", "0", "--flare", "0", "--ref-samples", "1", "--shot", sh], {"REF_FILE": ref})
     blocks = out.split("\nSHOT ")[1:]
     assert len(blocks) == len(steps), f"{view}: {len(blocks)} of {len(steps)} shots"
     res = {}
@@ -102,7 +103,7 @@ def main():
     # the test room three ways: Cycles, plain Bevy (tools/bevy-baseline), surface-rc (rc-test-room)
     scene, cam, *_ = qgate.GLB[VIEWS["test-room"][0]]
     bevy = os.path.join(TMP, "bevy-test-room.f32")
-    subprocess.run([BEVY, os.path.join(ROOT, "assets", "scenes", scene + ".glb"), cam, str(qgate.glb_time(VIEWS["test-room"][0])),
+    subprocess.run(["gpuq", "run", "--", BEVY, os.path.join(ROOT, "assets", "scenes", scene + ".glb"), cam, str(qgate.glb_time(VIEWS["test-room"][0])),
                     bevy, "640x400"], check=True, cwd=ROOT)
     views = {k: measure(k, bevy if k == "test-room" else None) for k in VIEWS}
     # the cove's warm-up from a cold start

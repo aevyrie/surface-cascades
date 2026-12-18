@@ -155,6 +155,8 @@ jobs:
         env:
           WGPU_BACKEND: vulkan
           WGSL_CHECKED: "1"
+          # a CI runner has its GPU to itself: no gpuq there
+          SURFACE_RC_GPUQ: "off"
         run: |
           chmod +x target/ci/surface-rc
           for s in cornell test-room gi-showcase house; do

@@ -126,8 +126,22 @@ history length.
 ## Scripted runs
 `--shot out.png --frames N` renders N frames, saves a screenshot, prints `PERF` lines with per-pass GPU ms, and
 exits. Scripted runs (`--frames`, `--shot`, `--bench`, `--ghost`) ignore input and open without taking focus.
-Run them one at a time: they share the GPU. They render headless at 1280×800
-(`--headless-res WxH` sets another size) and fail after 120 s without a completed frame (`--watchdog s`).
+They render headless at 1280×800 (`--headless-res WxH` sets another size) and fail after 120 s without a completed
+frame (`--watchdog s`; time spent waiting for the GPU doesn't count).
+
+The GPU is shared machine-wide through gpuq (`~/code/gpuq`, installed with `cargo install --path ~/code/gpuq`; its
+README has the protocol), a queue that hands out slots of at most 15 s; a holder still running at 15 s is killed.
+Scripted runs are its clients: they register at startup (and fail without gpuq), build the scene and compile
+pipelines first, then take a slot before their first frame's GPU work and release it between frames, with the GPU
+idle, whenever the next frame might not fit (10 s into the slot, less two of its longest frames). A long run is a
+series of slots, and its frames don't depend on where they end: the app's clock leaves out the waits, so benchmark
+paths and frame intervals are as without the queue. The run prints `gpu slot: <s>, <n> frames` per slot. Timed runs
+(`--bench`, `PERF_TRACE`) take exclusive slots, which run alone; `--shot` renders take shared ones, which a few runs
+use at once (`GPUQ_CLASS=exclusive` or `shared` overrides it). The queue shows each run by `--label <name>`, default
+`<scene> timing` or `<scene> render`. Interactive runs are reported to gpuq as GPU use outside the queue.
+`SURFACE_RC_GPUQ=off` runs without it, for machines without gpuq (CI); runs under the old lock (`lockf` on
+`~/.cache/surface-rc/gpu.lock`, or `SURFACE_RC_GPU_LOCKED`) skip it, as that lock is their turn, and are reported as
+outside the queue. `gpuq status` shows the holders, the queue and recent kills.
 
 Overrides: `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 0-8`, `--bounce 0|1`,
 `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--near-res 1|2`, `--primary exact|sdf`,
@@ -151,9 +165,10 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   reached 1–32 frames after it.
 
 ## Measuring quality
-- Scripted renders run one at a time machine-wide: every tool that starts `surface-rc` (`tools/qgate.py`,
-  `tools/scale_test.py`, `shot.sh`, `ab.sh`, `reftest.sh`) holds `~/.cache/surface-rc/gpu.lock` while it runs
-  (`tools/gpulock.py`, `/usr/bin/lockf`), so each run gets the whole GPU and its timings are clean.
+- GPU work runs in slots machine-wide through gpuq (Scripted runs): timed runs hold exclusive slots, so GPU timings
+  are clean. The tools start `surface-rc` directly (it queues itself); Blender renders hold a slot per
+  render (`blender -b --python tools/gpuq_blender.py --python <script>`); other GPU programs run under
+  `gpuq run -- <cmd>`, which holds one slot for the whole command.
 - `tools/qgate.py [--quick] [--scenes a,b] [--spp n] [--json out] [-- <RC args>]`: per view of the scene set, relL1,
   gradL1 (relative L1 of the differences between neighbouring 8×8 block means: blockiness, probe grids, shadow
   edges), ratio (mean RC / mean reference: above 1 is energy gain) and GPU ms. RC and reference are compared over the same
@@ -177,7 +192,8 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   and sphere lights are emissive geometry tagged `{"light": "rect"|"sphere"}` in the node's extras (glTF has no area or
   sphere lights); the sun is a glTF directional light with irradiance as its intensity. `tools/cycles_ref.py <glb>
   <out_dir> [--time-ms t] [--spp n] [--res WxH]` imports the glb into Blender and renders each camera with Cycles to a
-  linear EXR (no denoise, clamp or tone mapping); hold the GPU lock for it. `surface-rc --scene assets/scenes/<x>.glb`
+  linear EXR (no denoise, clamp or tone mapping); run it with `--python tools/gpuq_blender.py` first, and keep each
+  render within one slot (qgate sizes its sample passes so). `surface-rc --scene assets/scenes/<x>.glb`
   renders the same file (`src/scenes/gltf_scene.rs`: geometry through the mesh-scene bake, the first glTF camera, the
   tagged lights), and `tools/scene_diff.py <cycles.exr> <out_prefix> name=<RC_DUMP .f32 or .exr> ...` (run under
   Blender's Python) prints ratio and relL1 per render and writes a side-by-side with error maps. `tools/qgate.py` measures

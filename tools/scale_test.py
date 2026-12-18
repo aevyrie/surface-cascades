@@ -6,7 +6,7 @@ luminance against scale 1 (with the noise floor: one converged frame against the
 timed run. A renderer without absolute length constants gives relL1 near the floor and equal cost."""
 import os, struct, subprocess, sys
 
-from gpulock import run
+from subprocess import run
 from array import array
 
 SCALES = ["0.01", "1", "100"]

@@ -10,10 +10,11 @@ an RC run limited the same way (e.g. -- --bounce 0 against depth 2).
 --quick measures the QUICK views at 200 frames instead of 400, for iterating (about 4x faster; relL1 within about 0.003
 of a full run, which is not fully converged on open scenes) against cached references only; the full gate runs
 before a commit and traces any reference that is missing. Each line shows the change of relL1
-and gradL1 from tools/qgate_baseline.json. Renders hold the machine-wide GPU lock (tools/gpulock.py), one at a time.
+and gradL1 from tools/qgate_baseline.json. The GPU work goes through gpuq, the machine-wide GPU queue: the renderer takes
+its own slots (README "Scripted runs"), Cycles one slot per render (tools/gpuq_blender.py).
 
 Per view: relL1 (relative L1 of luminance), ratio (mean RC / mean reference luminance: > 1 is energy gain), gradL1 (relative L1 of the differences between neighbouring 8x8 block
-means: blockiness, probe grids, shadow edges) and gpu_total_ms (none when other surface-rc processes ran meanwhile: their GPU work inflates it). Surface views (a smooth curved object filling the
+means: blockiness, probe grids, shadow edges) and gpu_total_ms. Surface views (a smooth curved object filling the
 view) add tools/blocky.py's blocky (RC luminance on the surface about a smooth fit: a visible probe grid), its excess over
 the reference's own fine detail, and bias
 (mean RC / reference on the surface - 1: curved and floating surfaces lit too bright or dark). References are traced once at --spp samples and
@@ -25,8 +26,6 @@ Before rendering it runs the shader lint (cargo test shaders::tests): WGSL that 
 import array
 import hashlib
 import json, operator, os, re, subprocess, sys, tempfile, time
-
-import gpulock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(ROOT, "target", "release", "surface-rc")
@@ -93,8 +92,8 @@ DIRECT = {f"{v}-direct": VIEWS[v] + ["--vskip", "indirect"] for v in ["cornell",
 QUICK = ["cornell", "cove", "leak-closed", "sphere"]
 # views framing one smooth curved surface: blocky.py runs on them
 SURFACE = {"sphere"}
-# one render, reference trace included (gi-showcase views trace in about 2.5 min)
-RUN_TIMEOUT_S = 1800
+# one render, reference trace included (gi-showcase views trace in about 2.5 min of GPU time), and its waits for GPU slots
+RUN_TIMEOUT_S = 3600
 # Cycles references: a pilot of two CYCLES_PILOT-sample renders with different seeds measures the reference's own
 # per-pixel noise (relL1 against the converged image, estimated from the two renders' difference). Noise falls as
 # 1/sqrt(samples), so the total that brings it under CYCLES_NOISE (a quarter or less of the renderer's typical per-pixel
@@ -104,25 +103,20 @@ RUN_TIMEOUT_S = 1800
 CYCLES_PILOT = 1024
 CYCLES_NOISE = 0.05
 CYCLES_MAX_SPP = 65536
-
-
-def others():
-    """other surface-rc processes (their GPU work inflates the GPU timings)"""
-    r = subprocess.run(["pgrep", "-x", "surface-rc"], capture_output=True, text=True)
-    return len(r.stdout.split())
+# Each Cycles render is one GPU slot (at most 15 s, tools/gpuq_blender.py), so the samples are rendered in passes: the
+# first of CYCLES_FIRST_PASS samples, the later ones sized from the slowest pass so far to take CYCLES_PASS_S
+CYCLES_FIRST_PASS = 128
+CYCLES_PASS_S = 8.0
+GPUQ_BLENDER = os.path.join(ROOT, "tools", "gpuq_blender.py")
 
 
 def run(args, env=None):
-    """surface-rc under the GPU lock: (output, whether another surface-rc ran meanwhile)"""
-    with gpulock.gpu():
-        busy = others()
-        # the renderer's own watchdog fails a stalled run; this bounds anything it can't see
-        try:
-            r = subprocess.run([EXE] + args, capture_output=True, text=True, timeout=RUN_TIMEOUT_S,
-                               env={**os.environ, **(env or {}), gpulock.HELD: "1"})
-        except subprocess.TimeoutExpired:
-            sys.exit(f"surface-rc timed out after {RUN_TIMEOUT_S} s: {' '.join(args)}")
-        busy = max(busy, others())
+    """surface-rc (it queues its own GPU work, in exclusive slots: the gate records its GPU times): its output"""
+    # the renderer's own watchdog fails a stalled run; this bounds anything it can't see
+    try:
+        r = subprocess.run([EXE] + args, capture_output=True, text=True, timeout=RUN_TIMEOUT_S, env={**os.environ, "GPUQ_CLASS": "exclusive", **(env or {})})
+    except subprocess.TimeoutExpired:
+        sys.exit(f"surface-rc timed out after {RUN_TIMEOUT_S} s: {' '.join(args)}")
     out = r.stdout + r.stderr
     if r.returncode != 0:
         sys.exit(f"surface-rc failed ({r.returncode}): {' '.join(args)}\n{out[-2000:]}")
@@ -130,7 +124,7 @@ def run(args, env=None):
     applied = re.search(r"^ARGS (.*)$", out, re.M)
     if not applied or json.loads(applied[1]) != args:
         sys.exit(f"surface-rc did not apply the arguments as given: {args}\n{applied[0] if applied else 'no ARGS line'}")
-    return out, busy
+    return out
 
 
 def scene_script(scene):
@@ -152,7 +146,7 @@ def trace(v, spp, path, ref_args):
     print(f"  tracing the {v} reference ({spp} spp, cached)", file=sys.stderr, flush=True)
     shot = os.path.join(tempfile.gettempdir(), f"qgate_ref_{os.getpid()}.png")
     t = time.time()
-    out, _ = run(view_args(v) + ["--hud", "0", "--view", "reference", "--ref-samples", str(spp), "--ref-budget", "400",
+    out = run(view_args(v) + ["--hud", "0", "--view", "reference", "--ref-samples", str(spp), "--ref-budget", "400",
                                  "--frames", "200", "--shot", shot] + ref_args, {"REF_DUMP": path + ".tmp"})
     if f"REF_KEY {os.path.basename(path)[:-4]}" not in out:
         sys.exit(f"the {v} trace run has a different reference key than its measurement:\n{out[-2000:]}")
@@ -171,12 +165,8 @@ def _lum(a):
     return [.2126 * a[i] + .7152 * a[i + 1] + .0722 * a[i + 2] for i in range(0, len(a), 4)]
 
 
-def _wmean(parts):
-    """sample-weighted mean of (samples, rgba image) renders; alpha: summed samples"""
-    tot = sum(n for n, _ in parts)
-    acc = array.array("f", (0.0,)) * len(parts[0][1])
-    for n, im in parts:
-        acc = array.array("f", map(lambda x, y: x + n * y, acc, im))
+def _mean(acc, tot):
+    """sample-weighted mean of renders from their summed (samples x image); alpha: summed samples"""
     return array.array("f", (x / tot if k % 4 != 3 else tot for k, x in enumerate(acc)))
 
 
@@ -202,26 +192,37 @@ def cycles_ref(v):
     if not os.path.exists(ref):
         print(f"  rendering the {v} Cycles reference (to per-pixel noise {CYCLES_NOISE}, cached)", file=sys.stderr, flush=True)
         t = time.time()
-        parts, spp, seed = [], CYCLES_PILOT, 0  # parts: (samples, image), two halves of equal samples
+        # two halves of equal samples (even seeds, odd seeds): summed samples x image, and samples
+        acc, n_half = [None, None], [0, 0]
+        half, seed, per_pass, s_per_spp = CYCLES_PILOT, 0, CYCLES_FIRST_PASS, 0.0  # half: samples each half still needs
         while True:
-            with gpulock.gpu():
-                blender([os.path.join(ROOT, "tools", "cycles_ref.py"), "--", spec, out + ".tmp", "--spp", str(spp), "--seeds",
-                         f"{seed},{seed + 1}", "--res", "640x400", "--time-ms", str(t_ms), "--cameras", cam] + (["--direct"] if direct else []))
-            for i in (seed, seed + 1):
-                parts.append((spp, array.array("f", open(os.path.join(out + ".tmp", str(i), cam + ".f32"), "rb").read())))
-            seed += 2
-            total = sum(n for n, _ in parts)
-            # the halves: even-indexed and odd-indexed renders, equal samples each
-            a, b = _lum(_wmean(parts[0::2])), _lum(_wmean(parts[1::2]))
+            while half > 0:
+                p = min(per_pass, half)
+                pairs = min(half // p, 8)  # one Blender session: the scene loaded and its BVH built once
+                seeds = list(range(seed, seed + 2 * pairs))
+                log = blender([GPUQ_BLENDER, "--python", os.path.join(ROOT, "tools", "cycles_ref.py"), "--", spec, out + ".tmp", "--spp", str(p),
+                               "--seeds", ",".join(map(str, seeds)), "--res", "640x400", "--time-ms", str(t_ms), "--cameras", cam] + (["--direct"] if direct else []))
+                for i in seeds:
+                    im = array.array("f", open(os.path.join(out + ".tmp", str(i), cam + ".f32"), "rb").read())
+                    h = i % 2
+                    acc[h] = array.array("f", (p * y for y in im)) if acc[h] is None else array.array("f", map(lambda x, y: x + p * y, acc[h], im))
+                    n_half[h] += p
+                seed += 2 * pairs
+                half -= pairs * p
+                # pass size: CYCLES_PASS_S at the slowest rate seen (each render's slot time, GPUQ-SLOT lines)
+                s_per_spp = max([s_per_spp] + [float(x) / p for x in re.findall(r"^GPUQ-SLOT ([\d.]+)", log, re.M)])
+                per_pass = max(16, int(CYCLES_PASS_S / s_per_spp)) if s_per_spp > 0 else per_pass
+            total = sum(n_half)
+            a, b = _lum(_mean(acc[0], n_half[0])), _lum(_mean(acc[1], n_half[1]))
             noise = sum(abs(x - y) for x, y in zip(a, b)) / max(sum(a) + sum(b), 1e-9)
             print(f"    {total} spp: per-pixel noise {noise:.4f}", file=sys.stderr, flush=True)
             if noise <= CYCLES_NOISE or total >= CYCLES_MAX_SPP:
                 break
-            # samples still needed, split over two more renders (10 % over the estimate, so one step usually lands)
+            # samples still needed, per half (10 % over the estimate, so one step usually lands)
             need = min(total * (noise / CYCLES_NOISE) ** 2 * 1.1, CYCLES_MAX_SPP) - total
-            spp = max(CYCLES_PILOT, -(-int(need / 2) // CYCLES_PILOT) * CYCLES_PILOT)
+            half = max(CYCLES_PILOT, -(-int(need / 2) // CYCLES_PILOT) * CYCLES_PILOT)
         with open(os.path.join(out + ".tmp", cam + ".f32"), "wb") as f:
-            _wmean(parts).tofile(f)
+            _mean(array.array("f", map(operator.add, acc[0], acc[1])), total).tofile(f)
         os.replace(out + ".tmp", out)
         print(f"  rendered {total} spp in {time.time() - t:.0f} s", file=sys.stderr, flush=True)
     return ref
@@ -234,9 +235,8 @@ def cycles_ref_denoised(v):
     if not os.path.exists(out):
         scene, cam = GLB[v.removesuffix("-direct")][:2]
         file, _, name = scene.partition("#")
-        with gpulock.gpu():
-            blender([os.path.join(ROOT, "tools", "cycles_denoise.py"), "--", os.path.join(ROOT, "assets", "scenes", file + ".glb") + (f"#{name}" if name else ""),
-                     ref, out, "--camera", cam, "--res", "640x400", "--time-ms", str(glb_time(v.removesuffix("-direct")))])
+        blender([GPUQ_BLENDER, "--python", os.path.join(ROOT, "tools", "cycles_denoise.py"), "--", os.path.join(ROOT, "assets", "scenes", file + ".glb") + (f"#{name}" if name else ""),
+                 ref, out, "--camera", cam, "--res", "640x400", "--time-ms", str(glb_time(v.removesuffix("-direct")))])
     return out
 
 
@@ -247,20 +247,19 @@ def measure(v, rc_args, frames, spp, can_trace, ref_args):
     if v.removesuffix("-direct") in GLB:
         env["REF_FILE"] = cycles_ref(v)
     args = view_args(v) + ["--hud", "0", "--view", "diff", "--ref-samples", str(spp), "--frames", str(frames), "--shot", shot] + ref_args + rc_args
-    out, busy = run(args, env)
+    out = run(args, env)
     miss = re.search(r"REF_MISS (\S+)", out)
     if miss:
         if not can_trace:
             sys.exit(f"no cached {v} reference ({miss[1]}): run the full gate once (it traces it)")
         trace(v, spp, miss[1], ref_args)
-        out, busy = run(args, env)
+        out = run(args, env)
     ref = os.path.join(CACHE, re.search(r"REF_KEY (\w+)", out)[1] + ".f32")
     m = re.search(r"relL1 ([\d.]+) MRE ([\d.]+) MAE ([\d.]+) RMSE ([\d.]+) gradL1 ([\d.]+) ratio ([\d.]+)", out)
     g = re.search(r"gpu_total_ms ([\d.]+)", out)
     if not m:
         sys.exit(f"no error line for {v}:\n{out[-2000:]}")
-    # gpu_ms only on an otherwise idle GPU
-    r = {"relL1": float(m[1]), "gradL1": float(m[5]), "ratio": float(m[6]), "gpu_ms": float(g[1]) if g and not busy else None}
+    r = {"relL1": float(m[1]), "gradL1": float(m[5]), "ratio": float(m[6]), "gpu_ms": float(g[1]) if g else None}
     if v in SURFACE:
         # reference resolution: the output's aspect (headless 1280x800) at the reference's pixel count
         n = os.path.getsize(ref) // 16

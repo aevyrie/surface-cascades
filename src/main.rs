@@ -13,6 +13,8 @@ mod fields;
 mod flare;
 mod gltf_anim;
 mod gpu_util;
+#[cfg(not(target_arch = "wasm32"))]
+mod gpuq;
 mod mesh;
 mod movers;
 mod linker;
@@ -224,10 +226,15 @@ fn parse_args(raw: Vec<String>) -> Args {
                      [--bench secs|all [--bench-sec secs]]   (camera path benchmark: summary + bench/history.jsonl, exit)\n  \
                      [--bake-fields [scene ...]]   (bake the clipmap's per-mesh fields into assets/scenes/fields, exit)\n  \
                      [--shot out.png [--frames n]]   (screenshot after n frames, print GPU timings, exit; a .shots file: a list of shots in one run)
-                     [--headless-res WxH] [--watchdog s]   (scripted runs: output size; seconds without a frame before failing)",
+                     [--headless-res WxH] [--watchdog s]   (scripted runs: output size; seconds without a frame before failing)\n  \
+                     [--label name]   (scripted runs: a short name in the GPU queue, default \"<scene> timing\" or \"<scene> render\")",
                     keys.join("|")
                 );
                 std::process::exit(0);
+            }
+            // the run's name in the GPU queue (gpu_queue)
+            "--label" => {
+                it.next();
             }
             // anything else: a runtime setting by its URL name (viewer::apply_setting), checked after setup
             other if other.starts_with("--") => {
@@ -343,6 +350,7 @@ fn main() {
             bench_all();
             return;
         }
+        gpu_queue(&args);
         shaders::init();
         if args.target.is_some() {
             scenes::gltf_scene::still_camera();
@@ -351,6 +359,51 @@ fn main() {
             run(args, scene);
         }
     }
+}
+
+/// The machine-wide GPU queue (gpuq.rs, render.rs gpu_slot): scripted runs take the GPU in slots of at most 15 s,
+/// after their CPU work (scene build, pipeline compiles) and released between frames whenever another frame might not
+/// fit. They tell the queue they are its clients at startup and fail without it. Interactive runs (a person at the
+/// window) are reported to it as GPU use outside the queue; so are runs under the old lock file
+/// (`SURFACE_RC_GPU_LOCKED`) and runs with `SURFACE_RC_GPUQ=off` (machines without gpuq: CI).
+#[cfg(not(target_arch = "wasm32"))]
+fn gpu_queue(args: &Args) {
+    if args.raw.iter().any(|a| a == "--bake-only") {
+        return; // CPU only
+    }
+    let cmd: String = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    let label: String = format!("surface-rc {cmd}").chars().take(200).collect();
+    let outside = |why: &str| {
+        // best effort: logged by the daemon if one runs
+        let _ = gpuq::report("unqueued", &format!("{why}: {label}"), false);
+    };
+    if !scripted(args) {
+        let _ = gpuq::report("interactive", &label, false);
+        return;
+    }
+    if std::env::var_os("SURFACE_RC_GPU_LOCKED").is_some() || gpuq::under_lockf() {
+        println!("gpu queue: under the old GPU lock (lockf): outside gpuq");
+        outside("under the old gpu.lock");
+        return;
+    }
+    if std::env::var("SURFACE_RC_GPUQ").is_ok_and(|v| v == "off") {
+        println!("gpu queue: off (SURFACE_RC_GPUQ=off, for machines without gpuq): outside gpuq");
+        outside("SURFACE_RC_GPUQ=off");
+        return;
+    }
+    if let Err(e) = gpuq::report("client", &label, true) {
+        eprintln!("gpu queue: {e}\nscripted runs take the GPU through gpuq (README \"Scripted runs\")");
+        std::process::exit(4);
+    }
+    // timed runs (benches, PERF_TRACE) run alone; renders judged by their image share the GPU. The name for the
+    // queue's page: --label, or the scene and which of the two it is
+    let after = |flag: &str| args.raw.iter().position(|a| a == flag).and_then(|i| args.raw.get(i + 1)).cloned();
+    let timed = args.opts.bench.is_some() || std::env::var_os("PERF_TRACE").is_some();
+    let exclusive = timed || args.opts.shot.is_none();
+    let what = if timed { "timing" } else if args.opts.shot.is_some() { "render" } else { "run" };
+    let name = after("--label").unwrap_or_else(|| format!("{} {what}", after("--scene").unwrap_or_else(|| "default scene".into())));
+    gpuq::set_request(name, exclusive);
+    render::queue_gpu(label);
 }
 
 /// Web (web::rc_load): load the scene of `query` (the page's settings as a URL query). Its glTF files are fetched over
@@ -599,7 +652,7 @@ fn run(args: Args, scene: loader::SceneBuild) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     if scripted {
-        // a scripted run that stops producing frames (a deadlock, a hung GPU) fails instead of holding the GPU lock
+        // a scripted run that stops producing frames (a deadlock, a hung GPU) fails instead of hanging
         std::thread::spawn(|| {
             // seconds without a completed frame: before the first one (SDF bake, pipeline compiles), then between frames
             let stall = WATCHDOG_S.load(std::sync::atomic::Ordering::Relaxed);
@@ -609,7 +662,8 @@ fn run(args: Args, scene: loader::SceneBuild) {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 let n = render::RENDER_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
                 let limit = if n == 0 { first_s } else { stall_s };
-                if n != last {
+                // time in line for the GPU is not a stall
+                if n != last || render::GPU_WAITING.load(std::sync::atomic::Ordering::Relaxed) {
                     (last, since) = (n, std::time::Instant::now());
                 } else if since.elapsed().as_secs() >= limit {
                     eprintln!("watchdog: no frame completed for {limit} s (after {n} frames)");
@@ -679,9 +733,26 @@ fn run(args: Args, scene: loader::SceneBuild) {
     .add_plugins(render::GiRenderPlugin { frame, perf, slot })
     .add_plugins(gltf_anim::GltfAnimPlugin)
     .add_plugins(loader::LoaderPlugin);
+    #[cfg(not(target_arch = "wasm32"))]
+    if render::GPU_QUEUED.load(std::sync::atomic::Ordering::Relaxed) {
+        // the app's clock leaves out the time spent in line for the GPU between slots: a benchmark's camera path and
+        // frame intervals, and unfrozen animation, run as if the GPU had been there all along
+        app.add_systems(First, queue_clock.before(bevy::time::TimeSystems));
+    }
     loader::install(app.world_mut(), scene);
     // a render error (e.g. a pipeline over the device limits) quits with an error status, so scripts and CI notice
-    if let AppExit::Error(code) = app.run() {
+    let exit = app.run();
+    #[cfg(not(target_arch = "wasm32"))]
+    render::release_gpu_slot();
+    if let AppExit::Error(code) = exit {
         std::process::exit(code.get() as i32);
     }
+}
+
+/// The app's clock without the time spent waiting for GPU slots (main.rs run).
+#[cfg(not(target_arch = "wasm32"))]
+fn queue_clock(mut s: ResMut<bevy::time::TimeUpdateStrategy>) {
+    let now = bevy::platform::time::Instant::now();
+    let waited = std::time::Duration::from_nanos(render::GPU_WAITED_NS.load(std::sync::atomic::Ordering::Relaxed));
+    *s = bevy::time::TimeUpdateStrategy::ManualInstant(now.checked_sub(waited).unwrap_or(now));
 }

@@ -1,0 +1,38 @@
+"""Blender startup script: each render holds a gpuq slot (the machine-wide GPU queue), from render_pre to render_post
+or render_cancel, so Cycles' GPU work queues like the renderer's. Scene loading, BVH builds outside the render and
+image writes stay outside the slot. A render must fit in one slot (15 s): callers size their sample counts
+(tools/qgate.py cycles_ref). Prints `GPUQ-SLOT <seconds>` per render.
+
+  blender -b --factory-startup --python tools/gpuq_blender.py --python <script> -- <args>
+"""
+import os, shutil, subprocess, sys, time
+import bpy
+
+_gpuq = os.environ.get("GPUQ_BIN") or shutil.which("gpuq") or os.path.expanduser("~/.cargo/bin/gpuq")
+sys.path.insert(0, subprocess.check_output([_gpuq, "python-path"], text=True).strip())
+import gpuq  # noqa: E402
+
+_args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+_label = ("blender " + " ".join(os.path.basename(a) for a in _args))[:150]
+_held = None  # (slot, start)
+
+
+@bpy.app.handlers.persistent
+def _take(*_):
+    global _held
+    if _held is None:
+        _held = (gpuq.slot(_label).acquire(), time.monotonic())
+
+
+@bpy.app.handlers.persistent
+def _release(*_):
+    global _held
+    if _held is not None:
+        (s, t), _held = _held, None
+        s.release()
+        print(f"GPUQ-SLOT {time.monotonic() - t:.3f}", flush=True)
+
+
+bpy.app.handlers.render_pre.append(_take)
+bpy.app.handlers.render_post.append(_release)
+bpy.app.handlers.render_cancel.append(_release)

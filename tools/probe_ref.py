@@ -15,7 +15,7 @@ the bounce feedback converges over hundreds of frames. RC args --bounce 0 --ref-
 import os, re, struct, sys, tempfile
 from array import array
 
-from gpulock import run
+from subprocess import run
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(ROOT, "target", "release", "surface-rc")
