@@ -218,7 +218,7 @@ fn parse_args(raw: Vec<String>) -> Args {
             "--help" | "-h" => {
                 let keys: Vec<_> = scenes::SCENES.iter().map(|s| s.0).collect();
                 println!(
-                    "usage: surface-rc [--scene <{}>] [--s0 m] [--levels n] [--scale f] [--novsync] [--sdf baked|analytic|hybrid|clipmap [--clip-voxel m] [--clip-levels n] [--mesh-voxel m] [--sdf-movers clip|direct]] [--sdf-voxel m] [--temporal f]\n  \
+                    "usage: surface-rc [--scene <{}>] [--s0 m] [--levels n] [--scale f] [--novsync] [--sdf baked|analytic|hybrid] [--clip-voxel m] [--clip-levels n] [--mesh-voxel m] [--sdf-movers clip|direct] [--sdf-voxel m] [--temporal f]\n  \
                      [--probes level] [--debug 0-8] [--near 0|1|2] [--near-rays n] [--primary exact|sdf]\n  [--lod 0|1] [--lod-px px] [--lod-rr K] [--lod-rate b] [--lod-hit lod|c0] [--movers 0|1] [--mover-contact m] [--bounce 0|1] [--light 0|1] [--target x,y,z] [--yaw f] [--pitch f] [--dist f]\n  \
                      [--cam orbit|fly] [--view rc|reference|split|diff] [--diff rel|abs] [--diff-scale f] [--split 0..1] [--freeze-time ms]\n  \
                      [--ref-scale f] [--ref-budget ms] [--ref-samples n] [--ref-depth n] [--ref-jitter 0|1]\n  \

@@ -1,16 +1,22 @@
-//! GPU side of the per-mesh fields: the field pool/data (group 0, bindings 15-17), mesh-mover poses, and the
-//! camera-centred SDF clipmaps.
+//! GPU side of the per-mesh fields: the field atlas and data (group 0, bindings 15-17), mesh-mover poses, the skin
+//! volume, and the sparse camera-centred SDF clipmap that rays march (shaders/sdf_clip.wgsl).
 //!
-//! Levels L = 0..NL-1: N³ voxels (N = 128) of h_L = h0·2^L, window = world voxels [o_L, o_L + N) with o_L a multiple
-//! of 8, re-centred when the camera is > 8 voxels off centre. Storage is toroidal (world voxel v at slot v mod N),
-//! so scrolling only recomposites the slabs that entered the window. All levels share one RG16F 3D texture
-//! (N × N × (N+1)·NL; layer N of a level duplicates slot 0). Composite (compute, one dispatch per region): per
-//! voxel min over the static instances whose world box (+ cap) overlaps its 8³-voxel brick (CPU BVH lists, rebuilt
-//! when the level scrolls) plus the active dynamic instances, clamped to CAP·h_L. A moving instance recomposites
-//! (old box ∪ new box) + cap in each level.
+//! Clipmap levels L = 0..NL-1: windows of NB³ bricks of 8³ voxels of h_L = h0·2^L, stored toroidally (world brick b
+//! at page b mod NB). A level whose window can hold every static instance stays on them; the finer ones follow the
+//! camera, re-centred (by whole bricks) when it is more than two bricks off centre. The coarsest level holds them
+//! (sdf.rs, `levels_for`), so beyond its window there is nothing. A brick is
+//! stored only when some point of it may lie within the band (BAND voxels) of a surface: its page names a slot of
+//! the brick pool (9³ voxels: the brick and its neighbours' first layer, so a trilinear read stays in the slot).
+//! Every other page holds the union's distance at the brick's centre, a bound for the whole brick (1-Lipschitz).
+//! Each frame the CPU finds the dirty bricks (those a scrolled window enters, and those within reach of an
+//! instance's old or new box when it moved), decides from the instances' CPU fields which need a slot, lists for
+//! each the instances that come within the cap of it (BVH over the static instance boxes, plus the movers), and the
+//! GPU composites those bricks: per voxel the least distance over the listed instances (clip_composite.wgsl). The
+//! cost follows what changed; memory follows the level count and NB.
 
 use bevy::math::{IVec3, Mat3, Vec3};
 use bytemuck::{Pod, Zeroable};
+use rayon::prelude::*;
 use std::sync::Arc;
 
 use crate::fields::{inv_rigid, world_box, Bvh, FieldLib};
@@ -18,13 +24,16 @@ use crate::gpu_util::*;
 use crate::perf::GpuTimer;
 use crate::scenes::{Pose, SceneTime};
 
-pub const CLIP_N: i32 = 128;
-const NZ: u32 = CLIP_N as u32 + 1;
-const CAP: f32 = 4.0;
-const MAXL: usize = 8;
-const MAXD: usize = 16;
+/// voxels per level window axis, and bricks
+pub const CLIP_N: i32 = 512;
+const NB: i32 = CLIP_N / 8;
+/// most levels
+pub const MAXL: usize = 8;
+/// a brick is stored where a point of it may come within BAND voxels of a surface
+const BAND: f32 = 2.0;
+/// an empty page's slot
+const EMPTY: u32 = u32::MAX;
 pub const MAXMV: usize = 32;
-const MAX_REGIONS: usize = 128;
 /// the skin volume reaches this far past the skin segments' bounding spheres (as far as a mover's field, fields::REACH)
 const SKIN_MARGIN: f32 = crate::fields::REACH;
 /// the skin volume's extent over the rest pose's, room for the other poses (beyond it the voxels grow)
@@ -36,9 +45,12 @@ const SKIN_SLACK: f32 = 1.25;
 pub struct SdfUniform {
     clip_lv: [[f32; 4]; MAXL],
     clip: [f32; 4],
+    /// brick pool: 1 / texels per axis
+    clip_pool: [f32; 4],
     f_off: [i32; 4],
     f_pool: [f32; 4],
-    /// mesh movers, first skin segment, the segments' largest offset from the skinned mesh (f32 bits)
+    /// mesh movers, first skin segment, the segments' largest offset from the skinned mesh (f32 bits), 1 if a rigid
+    /// mover is a direct light
     mv_n: [u32; 4],
     /// skin volume: world corner, voxel size (0: no skin)
     skin_o: [f32; 4],
@@ -47,24 +59,12 @@ pub struct SdfUniform {
     mv: [[f32; 4]; 5 * MAXMV],
 }
 
+/// Mirrors `CompU` in shaders/clip_composite.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct CompLevel {
-    h: f32,
-    cap: f32,
-    layer0: i32,
-    dyn_n: u32,
-    dyn_i: [[i32; 4]; 4],
-    dyn_min: [[f32; 4]; MAXD],
-    dyn_max: [[f32; 4]; MAXD],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Region {
-    a: [i32; 4],
-    b: [i32; 4],
-    _pad: [u32; 56],
+struct CompU {
+    lv: [[f32; 4]; MAXL],
+    pool: [u32; 4],
 }
 
 pub struct ClipCfg {
@@ -73,6 +73,28 @@ pub struct ClipCfg {
     /// mesh movers composited into the clipmap (default) or only evaluated directly
     pub movers_in_clip: bool,
     pub cam0: Vec3,
+    /// the static instances' world box
+    pub world: (Vec3, Vec3),
+}
+
+/// The window of a level of voxel h holding the box `world` (with two bricks to spare on each side), if it can:
+/// its origin (world bricks).
+fn holding_window(h: f32, world: (Vec3, Vec3)) -> Option<IVec3> {
+    let b = 8.0 * h;
+    let (lo, hi) = ((world.0 / b).floor().as_ivec3() - 2, (world.1 / b).floor().as_ivec3() + 2);
+    // bricks lo ..= hi, centred in [o, o + NB)
+    ((hi - lo).max_element() < NB).then(|| (lo + hi + 1 - NB).div_euclid(IVec3::splat(2)))
+}
+
+/// Whether a level of voxel h stays on the box `world` (holding it): with level 0 so, the static distance never
+/// changes.
+pub fn holds_world(h: f32, world: (Vec3, Vec3)) -> bool {
+    holding_window(h, world).is_some()
+}
+
+/// Levels for voxel h0: up to the first whose window holds the box `world` (at most MAXL).
+pub fn levels_for(h0: f32, world: (Vec3, Vec3)) -> usize {
+    (1..=MAXL).find(|&nl| holding_window(h0 * 2f32.powi(nl as i32 - 1), world).is_some()).unwrap_or(MAXL)
 }
 
 pub struct MeshMover {
@@ -125,35 +147,56 @@ fn skin_texture(device: &wgpu::Device, dims: [u32; 3]) -> wgpu::Texture {
 
 struct Level {
     h: f32,
+    /// window origin (world bricks)
     o: Option<IVec3>,
-    u: wgpu::Buffer,
-    tab: wgpu::Buffer,
-    list: wgpu::Buffer,
-    bg: Option<wgpu::BindGroup>,
+    /// the origin of a window that holds every static instance: the level stays there
+    pinned: Option<IVec3>,
+    /// per page (toroidal: world brick b at b mod NB, x fastest): the static instances' pool slot or EMPTY, their
+    /// distance at the brick's centre (f32 bits, EMPTY pages), the movers' pool slot or EMPTY, -
+    page: Vec<[u32; 4]>,
+    page_dirty: bool,
+}
+
+/// What a dirty brick needs: a slot with these instances listed, or none (the centre's distance).
+enum Brick {
+    Empty(f32),
+    Band(f32, Vec<i32>),
 }
 
 struct Clip {
-    tex: wgpu::Texture,
-    store_view: wgpu::TextureView,
     levels: Vec<Level>,
     bvh: Bvh,
     statics: Vec<usize>,
+    page_tex: wgpu::Texture,
+    page_view: wgpu::TextureView,
+    /// brick pool, created at the first composite (its capacity from the bricks the start needs)
+    pool: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// bricks along x, y; capacity
+    pool_dims: [u32; 3],
+    free: Vec<u32>,
     pipe: Pipe<wgpu::ComputePipeline>,
     g0: wgpu::BindGroup,
     l1: wgpu::BindGroupLayout,
-    region_u: wgpu::Buffer,
-    region_bg: wgpu::BindGroup,
+    comp_u: wgpu::Buffer,
+    jobs_buf: wgpu::Buffer,
+    list_buf: wgpu::Buffer,
+    g1: Option<wgpu::BindGroup>,
     movers_in_clip: bool,
-    /// this frame's regions: (level, a, b)
-    regions: Vec<(usize, IVec3, IVec3)>,
+    /// this frame's composite jobs: (world brick, level), (slot, list offset, count, 0)
+    jobs: Vec<[i32; 8]>,
+    lists: Vec<i32>,
+    /// pool overflows so far (bricks left without a slot)
+    overflow: usize,
+    /// per level and page: its index in this frame's dirty list (u32::MAX: none)
+    marks: Vec<u32>,
+    /// update cost since the last report: frames, CPU ms (sum, max), bricks dirty, bricks composited
+    stats: (u32, f64, f64, usize, usize),
 }
 
 pub struct FieldGpu {
     pub u: wgpu::Buffer,
     pub pool_view: wgpu::TextureView,
     pub data: wgpu::Buffer,
-    /// clipmap texture view for group 0 binding 5 (clipmap mode)
-    pub clip_view: Option<wgpu::TextureView>,
     /// skin volume for group 0 binding 19 (1×1×1 without skin)
     pub skin_view: wgpu::TextureView,
     skin: Option<SkinVol>,
@@ -180,15 +223,14 @@ impl FieldGpu {
         let Some(init) = init else {
             let pool = device.create_texture_with_data(
                 queue,
-                &tex3d_desc("field pool", [1, 1, 1], wgpu::TextureFormat::Rg8Unorm, wgpu::TextureUsages::empty()),
+                &tex3d_desc("field atlas", [1, 1, 1], wgpu::TextureFormat::Rg16Float, wgpu::TextureUsages::empty()),
                 Default::default(),
-                &[0, 0],
+                &[0, 0, 0, 0],
             );
             return Self {
                 u: uniform_init(device, "sdf u", &uni),
                 pool_view: pool.create_view(&Default::default()),
                 data: storage_init(device, "field data", &[[0f32; 4]]),
-                clip_view: None,
                 skin_view: skin_texture(device, [1, 1, 1]).create_view(&Default::default()),
                 skin: None,
                 uni,
@@ -204,17 +246,17 @@ impl FieldGpu {
         let g = lib.gpu_data();
         let pool = device.create_texture_with_data(
             queue,
-            &tex3d_desc("field pool", g.dims.map(|d| d as u32), wgpu::TextureFormat::Rg8Unorm, wgpu::TextureUsages::empty()),
+            &tex3d_desc("field atlas", g.dims.map(|d| d as u32), wgpu::TextureFormat::Rg16Float, wgpu::TextureUsages::empty()),
             Default::default(),
-            &g.pool,
+            bytemuck::cast_slice(&g.atlas),
         );
         let data = storage_init(device, "field data", &g.data);
-        uni.f_off = g.off;
-        uni.f_pool = [1.0 / g.dims[0] as f32, 1.0 / g.dims[1] as f32, 1.0 / g.dims[2] as f32, g.py as f32];
+        uni.f_off = [g.off[0], g.off[1], 0, 0];
+        uni.f_pool = [1.0 / g.dims[0] as f32, 1.0 / g.dims[1] as f32, 1.0 / g.dims[2] as f32, 0.0];
         let first_skin = init.movers.iter().position(|m| m.skin).unwrap_or(init.movers.len());
         assert!(init.movers[first_skin..].iter().all(|m| m.skin), "skin segments must be the last mesh movers");
         assert!(first_skin <= 8, "more than 8 rigid mesh movers (fields.wgsl sdf_mesh_movers)");
-        uni.mv_n = [init.movers.len() as u32, first_skin as u32, 0, 0];
+        uni.mv_n = [init.movers.len() as u32, first_skin as u32, 0, init.movers[..first_skin].iter().any(|m| m.light) as u32];
         let u = uniform_init(device, "sdf u", &uni);
         let pool_view = pool.create_view(&Default::default());
         let n_inst = lib.instances.len();
@@ -223,7 +265,6 @@ impl FieldGpu {
             u,
             pool_view,
             data,
-            clip_view: None,
             skin_view: skin_texture(device, [1, 1, 1]).create_view(&Default::default()),
             skin: None,
             uni,
@@ -286,12 +327,7 @@ impl FieldGpu {
         }
         if let Some(cfg) = init.clip {
             let nl = cfg.levels.min(MAXL);
-            let tex = device.create_texture(&tex3d_desc(
-                "clipmap",
-                [CLIP_N as u32, CLIP_N as u32, NZ * nl as u32],
-                wgpu::TextureFormat::Rg16Float,
-                wgpu::TextureUsages::STORAGE_BINDING,
-            ));
+            let page_tex = device.create_texture(&tex3d_desc("clip pages", [NB as u32, NB as u32, (NB as usize * nl) as u32], wgpu::TextureFormat::Rgba32Uint, wgpu::TextureUsages::empty()));
             let l0 = layout(
                 device,
                 "clip composite g0",
@@ -316,25 +352,7 @@ impl FieldGpu {
                     },
                 ],
             );
-            let l2 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("clip region"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Region>() as u64),
-                    },
-                    count: None,
-                }],
-            });
-            let pipe = compute_pipeline(
-                device,
-                "clip composite",
-                || format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl")),
-                &[&l0, &l1, &l2],
-            );
+            let pipe = compute_pipeline(device, "clip composite", || format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl")), &[&l0, &l1]);
             let g0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("clip composite g0"),
                 layout: &l0,
@@ -345,43 +363,46 @@ impl FieldGpu {
                     wgpu::BindGroupEntry { binding: 17, resource: s.data.as_entire_binding() },
                 ],
             });
-            let region_u = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("clip regions"),
-                size: (MAX_REGIONS * std::mem::size_of::<Region>()) as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let region_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("clip region"),
-                layout: &l2,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &region_u,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(std::mem::size_of::<Region>() as u64),
-                    }),
-                }],
-            });
             let statics: Vec<usize> = (0..lib.instances.len()).filter(|&i| !lib.instances[i].dynamic).collect();
             let bvh = Bvh::new(statics.iter().map(|&i| (lib.instances[i].box_min, lib.instances[i].box_max)).collect());
             let levels = (0..nl)
                 .map(|l| Level {
                     h: cfg.h0 * 2f32.powi(l as i32),
                     o: None,
-                    u: uniform_init(device, "clip level", &CompLevel::zeroed()),
-                    tab: storage_zeroed(device, "clip tab", 4096 * 8),
-                    list: storage_zeroed(device, "clip list", 16),
-                    bg: None,
+                    pinned: holding_window(cfg.h0 * 2f32.powi(l as i32), cfg.world),
+                    page: vec![[EMPTY, 0, EMPTY, 0]; (NB * NB * NB) as usize],
+                    page_dirty: true,
                 })
                 .collect();
-            s.clip_view = Some(tex.create_view(&Default::default()));
-            let store_view = tex.create_view(&Default::default());
-            s.uni.clip = [nl as f32, CAP, cfg.movers_in_clip as u32 as f32, 0.0];
-            s.clip = Some(Clip { tex, store_view, levels, bvh, statics, pipe, g0, l1, region_u, region_bg, movers_in_clip: cfg.movers_in_clip, regions: vec![] });
+            s.uni.clip = [nl as f32, NB as f32, cfg.movers_in_clip as u32 as f32, CAP];
+            s.clip = Some(Clip {
+                levels,
+                bvh,
+                statics,
+                page_view: page_tex.create_view(&Default::default()),
+                page_tex,
+                pool: None,
+                pool_dims: [0; 3],
+                free: vec![],
+                pipe,
+                g0,
+                l1,
+                comp_u: uniform_init(device, "clip composite u", &CompU::zeroed()),
+                jobs_buf: storage_zeroed(device, "clip jobs", 32),
+                list_buf: storage_zeroed(device, "clip lists", 16),
+                g1: None,
+                movers_in_clip: cfg.movers_in_clip,
+                jobs: vec![],
+                lists: vec![],
+                overflow: 0,
+                marks: vec![u32::MAX; (NB * NB * NB) as usize * nl],
+                stats: (0, 0.0, 0.0, 0, 0),
+            });
             s.lib = Some(lib);
-            // initial poses + full composite around the start camera
+            // initial poses and every brick around the start camera
             s.prepare(device, queue, &SceneTime { time_ms: 0.0, light_on: true, poses: vec![], joints: vec![] }, cfg.cam0, true);
+            let (pages, used, cap) = s.clip_mem_mb().unwrap();
+            println!("SDF clipmap memory: page table {pages:.1} MB, brick pool {used:.1} of {cap:.1} MB in use ({})", s.last);
         } else {
             s.lib = Some(lib);
         }
@@ -418,11 +439,13 @@ impl FieldGpu {
         self.clip.is_some()
     }
 
-    /// Per frame, before the solver: mesh-mover poses, clipmap scroll / recomposite regions.
+    /// Per frame, before the solver: mesh-mover poses; the clipmap's window scrolls and the bricks to recomposite.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &SceneTime, cam: Vec3, force: bool) {
         let Some(lib) = self.lib.clone() else { return };
-        // mesh movers -> instances (+ the direct-evaluation uniform block)
-        let mut moved: Vec<(Option<(Vec3, Vec3)>, Option<(Vec3, Vec3)>)> = vec![];
+        // mesh movers -> instances (+ the direct-evaluation uniform block); moved rigid movers' old and new spheres
+        let first_skin = self.uni.mv_n[1] as usize;
+        let mut moved: Vec<(Vec3, f32)> = vec![];
+        let mut moved_any = false;
         let mut moved_skin = false;
         self.moved.clear();
         // MOVED_NOW=0: report no motion (A/B): the probes, shadow factors and near field it updates at once then
@@ -453,12 +476,21 @@ impl FieldGpu {
                     }
                     _ => {}
                 }
-                let old = mv.on.then_some((mv.bmin, mv.bmax));
+                // the clipmap recomposites around a rigid mover's old and new spheres
+                if k < first_skin {
+                    let old = self.uni.mv[5 * k + 3];
+                    if mv.on {
+                        moved.push((Vec3::new(old[0], old[1], old[2]), old[3]));
+                    }
+                    if p.on {
+                        moved.push((wc, r));
+                    }
+                }
                 mv.inv = inv_rigid(p.rot, p.pos);
                 (mv.bmin, mv.bmax) = world_box(p.rot, p.pos, f.lo, f.hi);
                 mv.on = p.on;
                 mv.key = Some(key);
-                moved.push((old, p.on.then_some((mv.bmin, mv.bmax))));
+                moved_any = true;
                 moved_skin |= mv.skin;
                 let d = [mv.inv[0], mv.inv[1], mv.inv[2], [mv.field as f32, 0.0, 0.0, 0.0]];
                 self.inst_data[4 * mv.inst..4 * mv.inst + 4].copy_from_slice(&d);
@@ -473,121 +505,134 @@ impl FieldGpu {
         if moved_skin || force {
             self.place_skin(t);
         }
-        if !moved.is_empty() {
+        if moved_any {
             queue.write_buffer(&self.data, 0, bytemuck::cast_slice(&self.inst_data));
         }
         if let Some(clip) = self.clip.as_mut() {
-            clip.regions.clear();
-            let dyn_list: Vec<(usize, Vec3, Vec3)> = if clip.movers_in_clip {
-                self.movers.iter().filter(|m| m.on).map(|m| (m.inst, m.bmin, m.bmax)).collect()
+            let t0 = bevy::platform::time::Instant::now();
+            // the rigid movers in the clipmap
+            let rigid: Vec<Rigid> = if clip.movers_in_clip {
+                (0..first_skin)
+                    .filter(|&k| self.movers[k].on)
+                    .map(|k| {
+                        let (m, s) = (&self.movers[k], self.uni.mv[5 * k + 3]);
+                        Rigid { inst: m.inst, ctr: Vec3::new(s[0], s[1], s[2]), rad: s[3] }
+                    })
+                    .collect()
             } else {
                 vec![]
             };
-            let mut lists_ms = 0.0;
-            for li in 0..clip.levels.len() {
-                let lv = &mut clip.levels[li];
-                let c = cam / lv.h;
-                let snap = |v: f32| 8 * ((v - CLIP_N as f32 / 2.0) / 8.0).round() as i32;
-                let o2 = match lv.o {
-                    Some(o) if !force => {
-                        let mut o = o;
-                        for k in 0..3 {
-                            if (c[k] - (o[k] as f32 + CLIP_N as f32 / 2.0)).abs() > 8.0 {
-                                o[k] = snap(c[k]);
-                            }
+            if !clip.movers_in_clip {
+                moved.clear();
+            }
+            let dirty = clip.dirty_bricks(cam, &moved, force);
+            let classes: Vec<(Option<Brick>, Vec<i32>)> = dirty.par_iter().map(|d| clip.classify(&lib, &rigid, d)).collect();
+            if clip.pool.is_none() {
+                // capacity: twice what the start needs, at least 8192 bricks, whole 64 × 64 layers
+                let need = classes.iter().map(|c| matches!(c.0, Some(Brick::Band(..))) as u32 + !c.1.is_empty() as u32).sum::<u32>();
+                let layers = (2 * need).max(8192).div_ceil(POOL_XY * POOL_XY);
+                clip.pool_dims = [POOL_XY, POOL_XY, layers];
+                let tex = device.create_texture(&tex3d_desc(
+                    "clip brick pool",
+                    [9 * POOL_XY, 9 * POOL_XY, 9 * layers],
+                    wgpu::TextureFormat::Rg16Float,
+                    wgpu::TextureUsages::STORAGE_BINDING,
+                ));
+                let view = tex.create_view(&Default::default());
+                clip.pool = Some((tex, view));
+                clip.free = (0..POOL_XY * POOL_XY * layers).rev().collect();
+                let t = [9 * POOL_XY, 9 * POOL_XY, 9 * layers].map(|v| 1.0 / v as f32);
+                self.uni.clip_pool = [t[0], t[1], t[2], 0.0];
+            }
+            let (mut n_band, n_dirty) = (0, dirty.len());
+            for (d, (stat, movers)) in dirty.into_iter().zip(classes) {
+                let lv = &mut clip.levels[d.li];
+                let e = page_index(d.b);
+                lv.page_dirty = true;
+                // a slot for `list` in page entry k (k = 0: the static instances, 2: the movers), or none
+                let mut put = |k: usize, list: Vec<i32>, page: &mut [u32; 4]| -> bool {
+                    let old = page[k];
+                    if list.is_empty() {
+                        if old != EMPTY {
+                            clip.free.push(old);
                         }
-                        o
+                        page[k] = EMPTY;
+                        return true;
                     }
-                    _ => IVec3::new(snap(c.x), snap(c.y), snap(c.z)),
+                    let Some(slot) = (if old != EMPTY { Some(old) } else { clip.free.pop() }) else {
+                        clip.overflow += 1;
+                        page[k] = EMPTY;
+                        return false;
+                    };
+                    page[k] = slot;
+                    clip.jobs.push([d.b.x, d.b.y, d.b.z, d.li as i32, slot as i32, clip.lists.len() as i32, list.len() as i32, 0]);
+                    clip.lists.extend(list);
+                    n_band += 1;
+                    true
                 };
-                let old = lv.o;
-                // per-level composite parameters (dynamic list changes with movers)
-                let mut cu = CompLevel::zeroed();
-                cu.h = lv.h;
-                cu.cap = CAP * lv.h;
-                cu.layer0 = li as i32 * NZ as i32;
-                cu.dyn_n = dyn_list.len().min(MAXD) as u32;
-                for (k, &(i, mn, mx)) in dyn_list.iter().take(MAXD).enumerate() {
-                    cu.dyn_i[k / 4][k % 4] = i as i32;
-                    cu.dyn_min[k] = mn.extend(0.0).to_array();
-                    cu.dyn_max[k] = mx.extend(0.0).to_array();
+                let page = &mut lv.page[e];
+                match stat {
+                    None => {}
+                    Some(Brick::Empty(dc)) => {
+                        put(0, vec![], page);
+                        page[1] = dc.to_bits();
+                    }
+                    Some(Brick::Band(dc, list)) => {
+                        // without a slot (the pool is full) the brick keeps its centre's distance, a looser bound
+                        let stored = put(0, list, page);
+                        page[1] = if stored { 0 } else { dc.to_bits() };
+                    }
                 }
-                queue.write_buffer(&lv.u, 0, bytemuck::bytes_of(&cu));
-                if old == Some(o2) && !force {
+                put(2, movers, page);
+            }
+            for (li, lv) in clip.levels.iter_mut().enumerate() {
+                let o = lv.o.unwrap();
+                self.uni.clip_lv[li] = [lv.h, 8.0 * o.x as f32, 8.0 * o.y as f32, 8.0 * o.z as f32];
+                if !lv.page_dirty {
                     continue;
                 }
-                lv.o = Some(o2);
-                let t0 = bevy::platform::time::Instant::now();
-                rebuild_lists(device, lv, &clip.bvh, &clip.statics, &clip.l1, &clip.store_view);
-                lists_ms += t0.elapsed().as_secs_f64() * 1e3;
-                let n = IVec3::splat(CLIP_N);
-                match old {
-                    Some(old) if !force && (o2 - old).abs().max_element() < CLIP_N => {
-                        for k in 0..3 {
-                            if o2[k] == old[k] {
-                                continue;
-                            }
-                            let (mut a, mut b) = (o2, o2 + n);
-                            if o2[k] > old[k] {
-                                a[k] = old[k] + CLIP_N;
-                            } else {
-                                b[k] = old[k];
-                            }
-                            clip.regions.push((li, a, b));
-                        }
-                    }
-                    _ => clip.regions.push((li, o2, o2 + n)),
+                lv.page_dirty = false;
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &clip.page_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: (li as i32 * NB) as u32 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    bytemuck::cast_slice(&lv.page),
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16 * NB as u32), rows_per_image: Some(NB as u32) },
+                    wgpu::Extent3d { width: NB as u32, height: NB as u32, depth_or_array_layers: NB as u32 },
+                );
+            }
+            if !clip.jobs.is_empty() {
+                clip.upload_jobs(device, queue);
+            }
+            let used = clip.pool_dims.iter().product::<u32>() as usize - clip.free.len();
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let over = if clip.overflow > 0 { format!(" ({} overflowed)", clip.overflow) } else { String::new() };
+            self.last = format!("{n_dirty} bricks dirty, {n_band} composited, {used} in the pool{over}, cpu {ms:.1} ms");
+            // every STATS_FRAMES frames: the update's average cost
+            if !force {
+                let st = &mut clip.stats;
+                *st = (st.0 + 1, st.1 + ms, st.2.max(ms), st.3 + n_dirty, st.4 + n_band);
+                if st.0 == STATS_FRAMES {
+                    let n = st.0 as f64;
+                    println!(
+                        "SDF clipmap updates: {} frames, cpu {:.2} ms avg ({:.2} max), {:.0} bricks dirty and {:.0} composited a frame, {used} in the pool{over}",
+                        st.0,
+                        st.1 / n,
+                        st.2,
+                        st.3 as f64 / n,
+                        st.4 as f64 / n
+                    );
+                    *st = (0, 0.0, 0.0, 0, 0);
                 }
             }
-            if clip.movers_in_clip {
-                for (old, now) in &moved {
-                    for li in 0..clip.levels.len() {
-                        let h = clip.levels[li].h;
-                        let cap = CAP * h;
-                        let vox = |(mn, mx): (Vec3, Vec3)| (((mn - cap) / h).floor().as_ivec3(), ((mx + cap) / h).ceil().as_ivec3());
-                        let r: Vec<(IVec3, IVec3)> = [*old, *now].into_iter().flatten().map(vox).collect();
-                        let vol = |(a, b): (IVec3, IVec3)| (b - a).max(IVec3::ZERO).as_vec3().element_product();
-                        if r.len() == 2 {
-                            let u = (r[0].0.min(r[1].0), r[0].1.max(r[1].1));
-                            if vol(u) <= vol(r[0]) + vol(r[1]) {
-                                clip.regions.push((li, u.0, u.1));
-                                continue;
-                            }
-                        }
-                        for x in r {
-                            clip.regions.push((li, x.0, x.1));
-                        }
-                    }
-                }
-            }
-            // clamp to the windows and upload
-            let levels = &clip.levels;
-            clip.regions.retain_mut(|(li, a, b)| {
-                let o = levels[*li].o.unwrap();
-                *a = a.max(o);
-                *b = b.min(o + IVec3::splat(CLIP_N));
-                a.cmplt(*b).all()
-            });
-            clip.regions.truncate(MAX_REGIONS);
-            let data: Vec<Region> = clip
-                .regions
-                .iter()
-                .map(|(_, a, b)| Region { a: a.extend(0).to_array(), b: b.extend(0).to_array(), _pad: [0; 56] })
-                .collect();
-            if !data.is_empty() {
-                queue.write_buffer(&clip.region_u, 0, bytemuck::cast_slice(&data));
-            }
-            for (l, lv) in clip.levels.iter().enumerate() {
-                let o = lv.o.unwrap();
-                self.uni.clip_lv[l] = [lv.h, o.x as f32, o.y as f32, o.z as f32];
-            }
-            let vox: i64 = clip.regions.iter().map(|(_, a, b)| (*b - *a).as_i64vec3().element_product()).sum();
-            self.last = if clip.regions.is_empty() { String::new() } else { format!("{} regions, {vox} voxels, lists {lists_ms:.1} ms", clip.regions.len()) };
         }
         queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
     }
 
-    /// Composite this frame's clipmap regions (before the solver).
+    /// Composite this frame's dirty bricks (before the solver).
     pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         if let Some(sk) = self.skin.as_mut().filter(|sk| sk.dirty) {
             if let Some(pipe) = sk.pipe.get() {
@@ -600,55 +645,193 @@ impl FieldGpu {
                 sk.dirty = false;
             }
         }
-        let Some(clip) = &self.clip else { return };
-        let (false, Some(pipe)) = (clip.regions.is_empty(), clip.pipe.get()) else { return };
+        let Some(clip) = self.clip.as_mut() else { return };
+        let (false, Some(pipe), Some(g1)) = (clip.jobs.is_empty(), clip.pipe.get(), clip.g1.as_ref()) else { return };
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sdf update"), timestamp_writes: timer.writes("sdf update") });
         pass.set_pipeline(&pipe);
         pass.set_bind_group(0, &clip.g0, &[]);
-        for (r, (li, a, b)) in clip.regions.iter().enumerate() {
-            let Some(bg) = &clip.levels[*li].bg else { continue };
-            pass.set_bind_group(1, bg, &[]);
-            pass.set_bind_group(2, &clip.region_bg, &[(r * std::mem::size_of::<Region>()) as u32]);
-            let n = (*b - *a).as_uvec3();
-            pass.dispatch_workgroups(n.x.div_ceil(4), n.y.div_ceil(4), n.z.div_ceil(4));
-        }
+        pass.set_bind_group(1, g1, &[]);
+        let n = clip.jobs.len() as u32;
+        pass.dispatch_workgroups(n.min(MAX_WG), n.div_ceil(MAX_WG), 1);
+        drop(pass);
+        clip.jobs.clear();
+        clip.lists.clear();
+    }
+
+    /// group 0 bindings 5 and 6 in clipmap mode: the brick pool and the page table
+    pub fn clip_views(&self) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
+        let c = self.clip.as_ref()?;
+        Some((c.pool.as_ref()?.1.clone(), c.page_view.clone()))
+    }
+
+    /// (page table, brick pool in use, brick pool allocated) MB
+    pub fn clip_mem_mb(&self) -> Option<(f32, f32, f32)> {
+        let c = self.clip.as_ref()?;
+        let mb = 1.0 / 1048576.0;
+        let cap = c.pool_dims.iter().product::<u32>() as usize;
+        Some(((c.levels.len() * c.levels[0].page.len() * 16) as f32 * mb, ((cap - c.free.len()) * BRICK_BYTES) as f32 * mb, (cap * BRICK_BYTES) as f32 * mb))
     }
 }
 
-/// CPU brick lists for a level's current window: per 8³-voxel brick (16³ toroidal table) the static instances
-/// whose world box (+ cap) overlaps it.
-fn rebuild_lists(device: &wgpu::Device, lv: &mut Level, bvh: &Bvh, statics: &[usize], l1: &wgpu::BindGroupLayout, store: &wgpu::TextureView) {
-    let o = lv.o.unwrap();
-    let (h, cap) = (lv.h, CAP * lv.h);
-    let bsz = 8.0 * h;
-    let bo = IVec3::new(o.x >> 3, o.y >> 3, o.z >> 3);
-    let mut tab = vec![[0i32; 2]; 4096];
-    let mut list: Vec<i32> = vec![];
-    for z in 0..16 {
-        for y in 0..16 {
-            for x in 0..16 {
-                let wb = bo + IVec3::new(x, y, z);
-                let s = wb.rem_euclid(IVec3::splat(16));
-                let e = (s.x + 16 * (s.y + 16 * s.z)) as usize;
-                let mn = wb.as_vec3() * bsz - cap;
-                let mx = (wb + 1).as_vec3() * bsz + cap;
-                let off = list.len();
-                bvh.overlap(mn, mx, |k| list.push(statics[k] as i32));
-                tab[e] = [off as i32, (list.len() - off) as i32];
+/// frames between update-cost reports
+const STATS_FRAMES: u32 = 240;
+/// workgroups along a dispatch axis (WebGPU's maxComputeWorkgroupsPerDimension)
+const MAX_WG: u32 = 65535;
+/// pool slots along x and y (sdf_clip.wgsl clip_slot)
+const POOL_XY: u32 = 64;
+/// a slot's bytes (9³ RG16Float texels)
+const BRICK_BYTES: usize = 9 * 9 * 9 * 4;
+/// composited distances are clamped to CAP voxels (at least the band plus a brick's half diagonal), so the instances
+/// listed for a brick are those within CAP voxels of it; a moved mover dirties the bricks within CAP voxels of its
+/// old and new spheres
+const CAP: f32 = 10.0;
+/// from a brick's centre to its farthest voxel (9³ voxels: offsets of ±4 voxels per axis)
+const HALF_DIAG: f32 = 6.9282;
+
+/// A brick to recomposite: its level, world brick, and whether its static instances are (else only its movers).
+struct Dirty {
+    li: usize,
+    b: IVec3,
+    stat: bool,
+}
+
+/// A rigid mover in the clipmap at this frame's pose: its instance and world sphere.
+struct Rigid {
+    inst: usize,
+    ctr: Vec3,
+    rad: f32,
+}
+
+/// world brick b's page (toroidal), x fastest
+fn page_index(b: IVec3) -> usize {
+    let s = b.rem_euclid(IVec3::splat(NB));
+    (s.x + NB * (s.y + NB * s.z)) as usize
+}
+
+impl Clip {
+    /// The bricks to recomposite: those a level's window scrolls into (all of them when `force`; the static
+    /// instances and the movers), and those within CAP voxels of a moved mover's sphere (centre, radius) in a window
+    /// (the movers only).
+    fn dirty_bricks(&mut self, cam: Vec3, moved: &[(Vec3, f32)], force: bool) -> Vec<Dirty> {
+        let mut out: Vec<Dirty> = vec![];
+        for li in 0..self.levels.len() {
+            let lv = &mut self.levels[li];
+            let marks = &mut self.marks[li * (NB * NB * NB) as usize..(li + 1) * (NB * NB * NB) as usize];
+            let mut add = |b: IVec3, stat: bool, out: &mut Vec<Dirty>| {
+                let e = page_index(b);
+                if marks[e] == u32::MAX {
+                    marks[e] = out.len() as u32;
+                    out.push(Dirty { li, b, stat });
+                } else {
+                    out[marks[e] as usize].stat |= stat;
+                }
+            };
+            let start = out.len();
+            // re-centre (by whole bricks) when the camera is more than two bricks off the window's centre
+            let c = cam / (8.0 * lv.h);
+            let centre = |v: f32| (v - NB as f32 / 2.0).round() as i32;
+            let o2 = match lv.o {
+                _ if lv.pinned.is_some() => lv.pinned.unwrap(),
+                Some(mut o) if !force => {
+                    for k in 0..3 {
+                        if (c[k] - (o[k] as f32 + NB as f32 / 2.0)).abs() > 2.0 {
+                            o[k] = centre(c[k]);
+                        }
+                    }
+                    o
+                }
+                _ => IVec3::new(centre(c.x), centre(c.y), centre(c.z)),
+            };
+            let old = if force { None } else { lv.o };
+            lv.o = Some(o2);
+            if old != Some(o2) {
+                let n = IVec3::splat(NB);
+                for z in 0..NB {
+                    for y in 0..NB {
+                        for x in 0..NB {
+                            let b = o2 + IVec3::new(x, y, z);
+                            if old.is_none_or(|o| (b - o).cmplt(IVec3::ZERO).any() || (b - o).cmpge(n).any()) {
+                                add(b, true, &mut out);
+                            }
+                        }
+                    }
+                }
+            }
+            // CAP voxels, and one for the voxels a brick shares with its lower neighbours
+            let reach = (CAP + 1.0) * lv.h;
+            for &(ctr, rad) in moved {
+                // brick b holds the points (8b + ½ .. 8b + 8½)·h
+                let lo = (((ctr - rad - reach) / lv.h - 0.5) / 8.0).floor().as_ivec3().max(o2);
+                let hi = (((ctr + rad + reach) / lv.h - 0.5) / 8.0).floor().as_ivec3().min(o2 + NB - 1);
+                for z in lo.z..=hi.z {
+                    for y in lo.y..=hi.y {
+                        for x in lo.x..=hi.x {
+                            add(IVec3::new(x, y, z), false, &mut out);
+                        }
+                    }
+                }
+            }
+            for d in &out[start..] {
+                marks[page_index(d.b)] = u32::MAX;
             }
         }
+        out
     }
-    if list.is_empty() {
-        list.push(0);
+
+    /// A dirty brick of level li. Its static instances (when `stat`): stored (those within CAP voxels of it
+    /// listed) when its centre is within HALF_DIAG + BAND voxels of their union's surface, else their distance at its
+    /// centre. Its movers: those whose spheres come within CAP voxels of it.
+    fn classify(&self, lib: &FieldLib, rigid: &[Rigid], d: &Dirty) -> (Option<Brick>, Vec<i32>) {
+        let h = self.levels[d.li].h;
+        let cap = CAP * h;
+        let (lo, hi) = ((d.b.as_vec3() * 8.0 + 0.5) * h - cap, (d.b.as_vec3() * 8.0 + 8.5) * h + cap);
+        let movers = rigid.iter().filter(|m| (m.ctr + m.rad).cmpge(lo).all() && (m.ctr - m.rad).cmple(hi).all()).map(|m| m.inst as i32).collect();
+        if !d.stat {
+            return (None, movers);
+        }
+        let c = (d.b.as_vec3() * 8.0 + 4.5) * h;
+        let dc = self.bvh.nearest(c, |k| lib.inst_value(self.statics[k], c), f32::INFINITY);
+        if dc.abs() >= (HALF_DIAG + BAND) * h {
+            return (Some(Brick::Empty(dc)), movers);
+        }
+        let mut list = vec![];
+        self.bvh.overlap(lo, hi, |k| list.push(self.statics[k] as i32));
+        (Some(Brick::Band(dc, list)), movers)
     }
-    lv.tab = storage_init(device, "clip tab", &tab);
-    lv.list = storage_init(device, "clip list", &list);
-    lv.bg = Some(bind_group(
-        device,
-        "clip level",
-        l1,
-        &[lv.u.as_entire_binding(), lv.tab.as_entire_binding(), lv.list.as_entire_binding(), wgpu::BindingResource::TextureView(store)],
-    ));
+
+    /// This frame's jobs and lists to the GPU (buffers grow to fit).
+    fn upload_jobs(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let jb = (self.jobs.len() * 32) as u64;
+        let lb = (self.lists.len().max(1) * 4) as u64;
+        let mut rebind = self.g1.is_none();
+        if self.jobs_buf.size() < jb {
+            self.jobs_buf = storage_zeroed(device, "clip jobs", jb.next_power_of_two());
+            rebind = true;
+        }
+        if self.list_buf.size() < lb {
+            self.list_buf = storage_zeroed(device, "clip lists", lb.next_power_of_two());
+            rebind = true;
+        }
+        if rebind {
+            let view = &self.pool.as_ref().unwrap().1;
+            self.g1 = Some(bind_group(
+                device,
+                "clip composite g1",
+                &self.l1,
+                &[self.comp_u.as_entire_binding(), self.jobs_buf.as_entire_binding(), self.list_buf.as_entire_binding(), wgpu::BindingResource::TextureView(view)],
+            ));
+        }
+        queue.write_buffer(&self.jobs_buf, 0, bytemuck::cast_slice(&self.jobs));
+        if !self.lists.is_empty() {
+            queue.write_buffer(&self.list_buf, 0, bytemuck::cast_slice(&self.lists));
+        }
+        let mut cu = CompU::zeroed();
+        for (l, lv) in self.levels.iter().enumerate() {
+            cu.lv[l] = [lv.h, CAP * lv.h, 0.0, 0.0];
+        }
+        cu.pool = [self.pool_dims[0], self.pool_dims[1], self.jobs.len() as u32, 0];
+        queue.write_buffer(&self.comp_u, 0, bytemuck::bytes_of(&cu));
+    }
 }
 
 fn tex3d_desc(label: &str, dims: [u32; 3], format: wgpu::TextureFormat, extra: wgpu::TextureUsages) -> wgpu::TextureDescriptor<'_> {

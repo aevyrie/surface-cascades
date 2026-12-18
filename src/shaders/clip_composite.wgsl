@@ -1,37 +1,33 @@
-// Clipmap composite, one dispatch per region of world voxels [a, b) of one
-// level: per voxel the min over the static instances listed for its 8³-voxel brick (CPU BVH lists) and the active
-// dynamic instances (box-tested), clamped to cap. Writes slot v mod 128 (layer 128 duplicates slot 0).
+// Clipmap composite (clipmap.rs): one workgroup per brick job. A job writes its brick's 9³ voxels (the brick and
+// its neighbours' first layer) into its pool slot: per voxel the least distance over the instances listed for the
+// brick (those that come within the cap of it), clamped to the cap, and the material id at the nearest instance's
+// voxel.
 @group(0) @binding(7) var sdf_samp: sampler;
-struct CompLevel { h: f32, cap: f32, layer0: i32, dyn_n: u32, dyn_i: array<vec4i, 4>, dyn_min: array<vec4f, 16>, dyn_max: array<vec4f, 16> }
-struct Region { a: vec4i, b: vec4i }
-@group(1) @binding(0) var<uniform> cl: CompLevel;
-@group(1) @binding(1) var<storage, read> c_tab: array<vec2i>;   // 4096 bricks (16³ toroidal): (list offset, count)
+struct CompU { lv: array<vec4f, 8>, pool: vec4u }   // per level (voxel h, cap); pool slots along x, y; jobs
+struct Job { a: vec4i, b: vec4i }                    // a: world brick, level; b: pool slot, list offset, count
+@group(1) @binding(0) var<uniform> cu: CompU;
+@group(1) @binding(1) var<storage, read> jobs: array<Job>;
 @group(1) @binding(2) var<storage, read> c_list: array<i32>;
-@group(1) @binding(3) var clip_out: texture_storage_3d<rg16float, write>;
-@group(2) @binding(0) var<uniform> rg: Region;
+@group(1) @binding(3) var pool_out: texture_storage_3d<rg16float, write>;
 
-fn eval_inst(i: i32, p: vec3f, best: ptr<function, f32>, bmc: ptr<function, vec4i>) {
-  var q: vec3f; let f = inst_local(i, p, &q); var mc: vec4i; let d = field_d(f, q, &mc);
-  if (d < *best) { *best = d; *bmc = mc; }
-}
-
-@compute @workgroup_size(4, 4, 4)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let v = rg.a.xyz + vec3i(gid);
-  if (any(v >= rg.b.xyz)) { return; }
-  let p = (vec3f(v) + .5) * cl.h;
-  let s = (v >> vec3u(3u)) & vec3i(15); let e = s.x + 16 * (s.y + 16 * s.z);
-  let en = c_tab[e];
-  var best = cl.cap; var bmc = vec4i(-2);
-  for (var k = 0; k < en.y; k++) { eval_inst(c_list[en.x + k], p, &best, &bmc); }
-  for (var k = 0u; k < 16u; k++) {
-    if (k >= cl.dyn_n) { break; }
-    if (any(p < cl.dyn_min[k].xyz - cl.cap) || any(p > cl.dyn_max[k].xyz + cl.cap)) { continue; }
-    eval_inst(cl.dyn_i[k / 4u][k % 4u], p, &best, &bmc);
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let j = wid.x + 65535u * wid.y;
+  if (j >= cu.pool.z) { return; }
+  let job = jobs[j];
+  let L = cu.lv[job.a.w]; let h = L.x; let cap = L.y;
+  let s = u32(job.b.x); let px = cu.pool.x; let py = cu.pool.y;
+  let so = vec3i(i32(s % px), i32((s / px) % py), i32(s / (px * py))) * 9;
+  for (var i = li; i < 729u; i += 64u) {
+    let l = vec3i(i32(i % 9u), i32((i / 9u) % 9u), i32(i / 81u));
+    let p = (vec3f(job.a.xyz * 8 + l) + .5) * h;
+    var best = cap; var bmc = vec4i(-2);
+    for (var k = 0; k < job.b.z; k++) {
+      var q: vec3f; let f = inst_local(c_list[job.b.y + k], p, &q); var mc: vec4i; let d = field_d(f, q, &mc);
+      if (d < best) { best = d; bmc = mc; }
+    }
+    var id = -1.;
+    if (bmc.x != -2) { id = field_mat(bmc); }
+    textureStore(pool_out, so + l, vec4f(best, id, 0., 1.));
   }
-  var id = -1.;
-  if (bmc.x != -2) { id = field_mat(bmc); }
-  let sl = v & vec3i(127);
-  textureStore(clip_out, vec3i(sl.xy, cl.layer0 + sl.z), vec4f(best, id, 0., 1.));
-  if (sl.z == 0) { textureStore(clip_out, vec3i(sl.xy, cl.layer0 + 128), vec4f(best, id, 0., 1.)); }
 }

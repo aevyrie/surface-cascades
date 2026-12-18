@@ -1,60 +1,39 @@
-// Per-mesh sparse-brick fields + mesh movers evaluated directly
+// Per-mesh fields (fields.rs), read by the clipmap's composite (clip_composite.wgsl) and for mesh movers
 // (sdf_mesh_movers). Group-0 bindings 15-17 (1×1 dummies when the scene has no fields).
 struct SdfU {
-  clip_lv: array<vec4f, 8>,   // clipmap level: voxel h, window origin (world voxels)
-  clip: vec4f,                // levels, cap (voxels), movers in the clipmap (1/0), -
-  f_off: vec4i,               // data offsets (vec4 units): instances, fields, material map, indirection
-  f_pool: vec4f,              // 1 / pool dims (texels), PY (pool bricks along y)
+  clip_lv: array<vec4f, 8>,   // clipmap level: voxel h, window origin (world voxels, a multiple of the brick)
+  clip: vec4f,                // levels, bricks per window axis, movers in the clipmap (1/0), cap (voxels)
+  clip_pool: vec4f,           // brick pool (sdf_clip.wgsl): 1 / texels per axis
+  f_off: vec4i,               // data offsets (vec4 units): instances, fields
+  f_pool: vec4f,              // 1 / atlas dims (texels)
   mv_n: vec4u,                // mesh movers, first skin segment (movers [y, x) are a skinned mesh's segments), the
-                              // segments' largest offset from the skinned mesh (f32 bits)
+                              // segments' largest offset from the skinned mesh (f32 bits), 1 if a rigid mover is a
+                              // direct light
   skin_o: vec4f,              // skin volume: world corner, voxel size (0: no skin)
   skin_n: vec4f,              // skin volume: voxels per axis, the skin's material
   mv: array<vec4f, 160>,      // per mover: local-from-world rows (3), (world centre, bounding-sphere radius of the triangles; < 0 = off), (field, material, 1 if a direct light, how far any of its points moved since the last frame: 0 if it didn't)
 }
 @group(0) @binding(15) var<uniform> su: SdfU;
-@group(0) @binding(16) var f_pool: texture_3d<f32>;               // RG8: distance (unorm over ±ENC·h), local material
+@group(0) @binding(16) var f_pool: texture_3d<f32>;               // field atlas, RG16Float: distance, material id
 @group(0) @binding(17) var<storage, read> f_data: array<vec4f>;
 @group(0) @binding(19) var skin_vol: texture_3d<f32>;            // R: the skin segments' distance (skin_vol.wgsl)
 
-const F_BR: f32 = 7.;
-// corner lattice of a single-bake field (c.z = first corner, in floats): |d| trilinear at lattice point g / F_BR
-fn field_corner(e: i32) -> f32 { return f_data[e >> 2][e & 3]; }
-fn field_corners(c0: i32, nb: vec3i, gb: vec3f) -> f32 {
-  let i = min(vec3i(gb), nb - 1); let t = gb - vec3f(i);
-  let n0 = nb.x + 1; let n01 = n0 * (nb.y + 1); let e = c0 + i.x + n0 * i.y + n01 * i.z;
-  let z0 = mix(mix(field_corner(e), field_corner(e + 1), t.x), mix(field_corner(e + n0), field_corner(e + n0 + 1), t.x), t.y);
-  let z1 = mix(mix(field_corner(e + n01), field_corner(e + n01 + 1), t.x), mix(field_corner(e + n01 + n0), field_corner(e + n01 + n0 + 1), t.x), t.y);
-  return mix(z0, z1, t.z);
-}
-// field f at local q -> distance; mc = (pool texel of the nearest sample (x < 0: far brick), material base)
+// field f at local q -> distance; mc.xyz = the atlas texel of the nearest voxel (field_mat)
 fn field_d(f: i32, q: vec3f, mc: ptr<function, vec4i>) -> f32 {
-  let fo = su.f_off.y + 3 * f; let a = f_data[fo]; let b = f_data[fo + 1]; let c = f_data[fo + 2];
-  let h = a.w; let nb = vec3i(b.xyz); let ext = vec3f(nb) * (F_BR * h);
-  let l = clamp(q - a.xyz, vec3f(0.), ext); let o = length(q - a.xyz - l);
-  let g = l / h; let bi = min(vec3i(g * (1. / F_BR)), nb - 1);
-  let e = i32(b.w) + bi.x + nb.x * (bi.y + nb.y * bi.z);
-  let ie = f_data[su.f_off.w + (e >> 1)];
-  let en = select(ie.zw, ie.xy, (e & 1) == 0);
-  var d: f32;
-  if (en.x < 0.) {
-    d = en.y; *mc = vec4i(-1, 0, 0, i32(c.x));
-    if (c.z >= 0.) { d = sign(d) * max(abs(d), field_corners(i32(c.z), nb, g / F_BR)); }
-  } else {
-    let pb = i32(en.x); let py = i32(su.f_pool.w);
-    let base = vec3i(pb & 63, (pb >> 6) % py, pb / (64 * py)) * 8;
-    let lf = g - vec3f(bi * 7);
-    d = (textureSampleLevel(f_pool, sdf_samp, (vec3f(base) + lf + .5) * su.f_pool.xyz, 0.).r * 2. - 1.) * c.y;
-    *mc = vec4i(base + vec3i(lf + .5), i32(c.x));
-    // past the encoded range (±ENC·h) the sample is clamped: the corner lattice holds the distance
-    if (c.z >= 0. && abs(d) > .98 * c.y) { d = sign(d) * max(abs(d), field_corners(i32(c.z), nb, g / F_BR)); }
-  }
+  let fo = su.f_off.y + 3 * f;
+  return field_dh(f_data[fo], f_data[fo + 1], f_data[fo + 2], q, mc);
+}
+// field_d from the field's header (fields.rs gpu_data): a = (box corner, voxel h), b = atlas offset, c = voxels per
+// axis. Trilinear between voxel centres (one filtered read), and outside them max(o, |d| - o) at the nearest point
+// l of their box (o = |q - l|): a lower bound, continuous with the inside.
+fn field_dh(a: vec4f, b: vec4f, c: vec4f, q: vec3f, mc: ptr<function, vec4i>) -> f32 {
+  let g = (q - a.xyz) / a.w - .5;
+  let l = clamp(g, vec3f(0.), c.xyz - 1.); let o = length(g - l) * a.w;
+  let d = textureSampleLevel(f_pool, sdf_samp, (b.xyz + l + .5) * su.f_pool.xyz, 0.).r;
+  *mc = vec4i(vec3i(b.xyz + l + .5), 0);
   return select(d, max(o, abs(d) - o), o > 0.);
 }
-fn field_mat(mc: vec4i) -> f32 {
-  var li = 0;
-  if (mc.x >= 0) { li = i32(textureLoad(f_pool, mc.xyz, 0).g * 255. + .5); }
-  let k = mc.w + li; return f_data[su.f_off.z + (k >> 2)][k & 3];
-}
+fn field_mat(mc: vec4i) -> f32 { return textureLoad(f_pool, mc.xyz, 0).g; }
 // instance i: local point q, returns its field
 fn inst_local(i: i32, p: vec3f, q: ptr<function, vec3f>) -> i32 {
   let o = su.f_off.x + 4 * i; let r0 = f_data[o]; let r1 = f_data[o + 1]; let r2 = f_data[o + 2];
@@ -62,10 +41,10 @@ fn inst_local(i: i32, p: vec3f, q: ptr<function, vec3f>) -> i32 {
   return i32(f_data[o + 3].x);
 }
 
-// Mesh movers, evaluated directly from their fields (scene WGSL calls this in scene_dynamic). In clipmap mode
-// with movers in the clipmap, map() sets sdf_in_map so they are not counted twice. The rigid movers (at most 8) come
-// first; the scene's skinned meshes, when it has any, are rigid segments after them, read through the skin volume
-// (sdf_skin, which returns at once without one).
+// Mesh movers, evaluated directly from their fields (scene WGSL calls this in scene_dynamic). With the rigid
+// movers in the clipmap, the clipmap provider (sdf_clip.wgsl clip_dyn) sets sdf_in_map: it reads them there. The rigid
+// movers (at most 8) come first; the scene's skinned meshes, when it has any, are rigid segments after them, read
+// through the skin volume (sdf_skin, which returns at once without one).
 var<private> sdf_in_map: bool = false;
 // sdf_movers_solid: only the movers that occlude (not the direct lights, which shadow marches step through)
 var<private> sdf_movers_solid: bool = false;
@@ -73,9 +52,10 @@ var<private> sdf_movers_solid: bool = false;
 var<private> sdf_rigid_only: bool = false;
 fn sdf_mesh_movers(p: vec3f) -> vec2f {
   var r = vec2f(1e9, -1.);
-  if (sdf_in_map && su.clip.z != 0.) { return r; }
+  // rigid movers in the clipmap are already in map()'s static part; the skin never is
+  let n_rigid = select(su.mv_n.y, 0u, sdf_in_map && su.clip.z != 0.);
   for (var i = 0u; i < 8u; i++) {
-    if (i >= su.mv_n.y) { break; }
+    if (i >= n_rigid) { break; }
     let S = su.mv[5u * i + 3u]; let M = su.mv[5u * i + 4u];
     if (S.w < 0. || (sdf_movers_solid && M.z != 0.)) { continue; }
     let ds = length(p - S.xyz) - S.w;
@@ -98,9 +78,8 @@ const SKIN_SPHERE: f32 = .25;
 const SKIN_BAND: f32 = .125;
 // distance from a local point to field f's box (0 inside)
 fn field_box(f: i32, q: vec3f) -> f32 {
-  let fo = su.f_off.y + 3 * f; let a = f_data[fo]; let b = f_data[fo + 1];
-  let ext = vec3f(b.xyz) * (F_BR * a.w);
-  return length(q - a.xyz - clamp(q - a.xyz, vec3f(0.), ext));
+  let fo = su.f_off.y + 3 * f; let a = f_data[fo]; let c = f_data[fo + 2];
+  return length(q - a.xyz - clamp(q - a.xyz, vec3f(0.), c.xyz * a.w));
 }
 fn skin_segment(i: u32, p: vec3f, r: ptr<function, vec2f>) {
   let S = su.mv[5u * i + 3u];

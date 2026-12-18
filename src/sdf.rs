@@ -2,19 +2,19 @@
 //! - Analytic scenes (default, `--sdf baked`): `scene_static` is baked into a 160-voxel volume (distance and
 //!   material id) by a GPU compute pass; the snapper/linker evaluate the CPU scene function directly. `--sdf analytic`
 //!   = no bake (map() evaluates the scene WGSL). The viewer's primary rays always use the exact `scene_static`.
-//! - Mesh scenes (`scene.mesh`): the glTF is loaded (mesh.rs) and baked into a signed distance volume on the
-//!   CPU (bake.rs). The GPU samples it as a linear-filtered R16Float 3D texture (`sdf_baked()` in
-//!   shaders/sdf_baked.wgsl); the snapper/linker sample the f32 CPU copy trilinearly.
-//! - Clipmap mode (`--sdf clipmap`, mesh scenes only): per-mesh sparse-brick fields
-//!   (fields.rs), one per glTF part (parts sharing a glTF mesh + scale share a field), composited at runtime into
-//!   camera-centred clipmaps (clipmap.rs). CPU sdf() evaluates the fields directly (BVH + cell lists).
+//! - Mesh scenes (`scene.mesh`, default): the glTF is loaded (mesh.rs); each glTF part gets its own field
+//!   (fields.rs; parts sharing a glTF mesh and scale share one where nothing of theirs is sealed), baked on the CPU,
+//!   and placed as an instance. Every frame the GPU composites the instances' union into a sparse camera-centred
+//!   clipmap (clipmap.rs, shaders/sdf_clip.wgsl), which rays march. CPU sdf() evaluates the fields directly.
+//! - `--sdf baked` (mesh scenes): one world volume baked on the CPU (bake.rs), sampled as a linear-filtered
+//!   R16Float 3D texture (shaders/sdf_baked.wgsl).
 //! - Mesh movers (any mesh mode): `scene.movers` entries with a `mesh` get a field too (sdf.rs fills their probe
 //!   sdf/bounds); the scene WGSL adds `sdf_mesh_movers(p)` to scene_dynamic.
 //! Other dynamic objects are analytic (`scene_dynamic`), never baked.
 
 use crate::bake::{bake, Volume};
 use crate::clipmap::{ClipCfg, FieldsInit, MeshMover, CLIP_N};
-use crate::fields::{decompose, CpuInstanceSdf, FieldLib, MeshSrc};
+use crate::fields::{decompose, CpuInstanceSdf, FieldLib, FieldSrc, MeshSrc};
 use crate::mesh::{load_gltf, MeshMaterial};
 use crate::scenes::{Bounds, Scene};
 use crate::snapper::{Geometry, MeshSurface};
@@ -52,6 +52,8 @@ pub struct SdfProvider {
     pub mover_sdfs: Vec<MoverSdf>,
     /// finest SDF voxel (m) for the viewer's normal offset
     pub voxel: Option<f32>,
+    /// the static distance never changes with the camera (a clipmap's every level holds the whole scene)
+    pub fixed: bool,
 }
 
 pub type MoverSdf = (usize, Arc<dyn Fn(Vec3) -> f32 + Send + Sync>, Bounds);
@@ -59,7 +61,7 @@ pub type MoverSdf = (usize, Arc<dyn Fn(Vec3) -> f32 + Send + Sync>, Bounds);
 /// Command-line overrides (`--sdf`, `--clip-voxel`, `--clip-levels`, `--mesh-voxel`, `--sdf-movers`).
 #[derive(Default, Clone)]
 pub struct SdfOpts {
-    /// "baked" (default) | "analytic" | "hybrid" (analytic scenes) | "clipmap" (mesh scenes)
+    /// analytic scenes: "baked" (default) | "analytic" | "hybrid"; mesh scenes: clipmap (default) | "baked"
     pub mode: String,
     pub clip_voxel: Option<f32>,
     pub clip_levels: Option<usize>,
@@ -90,6 +92,7 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
                 fields: None,
                 mover_sdfs: vec![],
                 voxel: None,
+                fixed: true,
             };
         }
         // voxel: 160 along the scene bounds' longest axis unless set. The domain only sets the baked extent: it is
@@ -118,6 +121,7 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
             fields: None,
             mover_sdfs: vec![],
             voxel: Some(h),
+            fixed: true,
         };
         if o.mode == "hybrid" {
             println!("sdf: hybrid (baked far, exact scene_static within 2 voxels)");
@@ -156,15 +160,15 @@ pub fn create_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfProvider {
     let raster = Some(crate::raster::RasterData::from_mesh(&mesh, &raster_movers, crate::scenes::gltf_scene::skin_raster()));
     // the triangles the probes snap to (snapper.rs)
     let surface = Some(MeshSurface::new(&mesh.positions, &mesh.indices, &mesh.normals));
-    if o.mode == "clipmap" {
-        let mut p = clipmap_provider(scene, &mesh, &outside, o);
+    // voxel: what the probes resolve, VOXELS_PER_PROBE per level-0 spacing (make_grid caps the voxel count)
+    let h = o.sdf_voxel.unwrap_or(scene.probes.s0 / VOXELS_PER_PROBE);
+    if o.mode != "baked" {
+        let mut p = clipmap_provider(scene, &mesh, &outside, h, o);
         p.mesh_mats = mesh_mats;
         p.raster = raster;
         p.sdf.mesh = surface;
         return p;
     }
-    // voxel: what the probes resolve, VOXELS_PER_PROBE per level-0 spacing (make_grid caps the voxel count)
-    let h = o.sdf_voxel.unwrap_or(scene.probes.s0 / VOXELS_PER_PROBE);
     let res = ((bhi - blo).max_element() / h).ceil() as u32;
     // space that reaches no probe volume is solid (the outside of a closed shell)
     let seen: Vec<(Vec3, Vec3)> = scene.probes.volumes.iter().map(|v| (v.min, v.min + v.size)).collect();
@@ -206,7 +210,7 @@ fn add_mesh_movers(lib: &mut FieldLib, scene: &Scene, ht: f32) -> Vec<(MeshMover
             // field material = first mover's id (direct eval uses each mover's own id; clip ids use the field's)
             s.tri_mat.iter_mut().for_each(|m| *m = scene.movers[i].mat as u16);
             let h = ht.min((ht / 4.0).max((hi - lo).max_element() / 24.0));
-            (s, h, vec![], true)
+            FieldSrc { mesh: s, h, outside: vec![], single: true, seen: vec![], xf: (bevy::math::Mat3::IDENTITY, Vec3::ZERO) }
         })
         .collect();
     let fields = lib.add_meshes(srcs);
@@ -369,54 +373,55 @@ pub fn geometry_domain(sdf: fn(Vec3) -> f32, bounds: &Bounds, s0: f32) -> Bounds
     }
 }
 
-/// Clipmap mode.
-fn clipmap_provider(scene: &Scene, mesh: &crate::mesh::TriMesh, outside: &[Vec3], o: &SdfOpts) -> SdfProvider {
-    let t0 = bevy::platform::time::Instant::now();
-    let b = scene.bounds;
-    let ext = b.size.max_element();
-    let h0 = o.clip_voxel.or(scene.mesh.as_ref().and_then(|m| m.clip_voxel)).unwrap_or((ext / 512.0).max(0.01));
-    let ht = o.mesh_voxel.unwrap_or(h0);
-    let nl = o.clip_levels.unwrap_or_else(|| {
-        let mut nl = 1;
-        while nl < 8 && (CLIP_N / 2) as f32 * h0 * 2f32.powi(nl as i32 - 1) < ext {
-            nl += 1;
-        }
-        nl
-    });
+/// The mesh scene's fields and instances: one field per glTF part, baked in the part's own frame at voxel `ht` (finer
+/// for small parts), its empty space that reaches no probe volume (in the part's placement) sealed as solid; parts
+/// sharing a glTF mesh and scale share a field where nothing of theirs is sealed (they lie wholly inside one probe
+/// volume). Mesh movers come first (dynamic instances). Returns the library, the movers, parts and fields.
+fn mesh_fields(scene: &Scene, mesh: &crate::mesh::TriMesh, outside: &[Vec3], ht: f32, o: &SdfOpts) -> (FieldLib, Vec<(MeshMover, usize, Bounds)>, usize, usize) {
     let mut lib = FieldLib::default();
-    let mv = add_mesh_movers(&mut lib, scene, ht);
-    let t_mv = t0.elapsed().as_secs_f64() * 1e3;
-    // static parts (parts sharing a glTF mesh + scale share one field)
+    let mv = add_mesh_movers(&mut lib, scene, o.mesh_voxel.unwrap_or(ht / 2.0));
+    let seen: Vec<(Vec3, Vec3)> = scene.probes.volumes.iter().map(|v| (v.min, v.min + v.size)).collect();
     let whole = [crate::mesh::MeshPart { name: "mesh".into(), mesh: usize::MAX, tri0: 0, n_tri: mesh.indices.len(), matrix: Mat4::IDENTITY }];
     let parts = if mesh.parts.is_empty() { &whole[..] } else { &mesh.parts[..] };
     let mut keys: std::collections::HashMap<(usize, [i64; 3]), usize> = Default::default();
     let mut srcs = vec![];
-    let mut inst_of: Vec<(usize, bevy::math::Mat3, Vec3)> = vec![]; // (src index, R, t)
-    let mut part_tris = 0;
+    let mut inst_of: Vec<(usize, bevy::math::Mat3, Vec3)> = vec![];
     for part in parts {
         let (r, t, sc) = decompose(part.matrix).unwrap_or((bevy::math::Mat3::IDENTITY, Vec3::ZERO, Vec3::ONE));
-        let key = (part.mesh != usize::MAX).then(|| (part.mesh, sc.to_array().map(|v| (v * 1e5).round() as i64)));
+        let rt = r.transpose();
+        // the part's triangles in its own frame: R^T (p - t)
+        let mut remap = std::collections::HashMap::new();
+        let mut pos = vec![];
+        let mut idx = vec![];
+        for k in part.tri0..part.tri0 + part.n_tri {
+            idx.push(mesh.indices[k].map(|i| {
+                *remap.entry(i).or_insert_with(|| {
+                    pos.push(rt * (mesh.positions[i as usize] - t));
+                    (pos.len() - 1) as u32
+                })
+            }));
+        }
+        let (lo, hi) = pos.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), p| (a.min(*p), b.max(*p)));
+        if !(lo.x <= hi.x) {
+            continue;
+        }
+        // nothing is sealed where the part's box (with the field's margin) lies inside one probe volume
+        let (wlo, whi) = crate::fields::world_box(r, t, lo - 0.5, hi + 0.5);
+        let open = seen.is_empty() || seen.iter().any(|(a, b)| wlo.cmpge(*a).all() && whi.cmple(*b).all());
+        let key = (part.mesh != usize::MAX && open).then(|| (part.mesh, sc.to_array().map(|v| (v * 1e5).round() as i64)));
         let si = match key.and_then(|k| keys.get(&k).copied()) {
             Some(si) => si,
             None => {
-                // local copy of the part's triangles: R^T (p - t)
-                let rt = r.transpose();
-                let mut remap = std::collections::HashMap::new();
-                let mut pos = vec![];
-                let mut idx = vec![];
-                for k in part.tri0..part.tri0 + part.n_tri {
-                    idx.push(mesh.indices[k].map(|i| {
-                        *remap.entry(i).or_insert_with(|| {
-                            pos.push(rt * (mesh.positions[i as usize] - t));
-                            (pos.len() - 1) as u32
-                        })
-                    }));
-                }
-                let (lo, hi) = pos.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), p| (a.min(*p), b.max(*p)));
                 let h = ht.min((ht / 4.0).max((hi - lo).max_element() / 24.0));
                 let src = MeshSrc { name: part.name.clone(), positions: pos, indices: idx, tri_mat: mesh.tri_mat[part.tri0..part.tri0 + part.n_tri].to_vec(), normals: vec![], uvs: vec![] };
-                srcs.push((src, h, outside.iter().map(|p| rt * (*p - t)).collect(), false));
-                part_tris += part.n_tri;
+                srcs.push(FieldSrc {
+                    mesh: src,
+                    h,
+                    outside: outside.iter().map(|p| rt * (*p - t)).collect(),
+                    single: false,
+                    seen: if open { vec![] } else { seen.clone() },
+                    xf: (r, t),
+                });
                 if let Some(k) = key {
                     keys.insert(k, srcs.len() - 1);
                 }
@@ -432,25 +437,29 @@ fn clipmap_provider(scene: &Scene, mesh: &crate::mesh::TriMesh, outside: &[Vec3]
             lib.add_instance(fields[*si], *r, *t, false);
         }
     }
-    let t_fields = t0.elapsed().as_secs_f64() * 1e3 - t_mv;
+    (lib, mv, parts.len(), n_src)
+}
+
+/// Mesh scenes: the instances' union, composited into a sparse clipmap (clipmap.rs). Level 0's voxel is `h` (the
+/// world bake's); levels are added until one holds every static instance (clipmap::levels_for).
+fn clipmap_provider(scene: &Scene, mesh: &crate::mesh::TriMesh, outside: &[Vec3], h: f32, o: &SdfOpts) -> SdfProvider {
+    let t0 = bevy::platform::time::Instant::now();
+    let b = scene.bounds;
+    let h0 = o.clip_voxel.or(scene.mesh.as_ref().and_then(|m| m.clip_voxel)).unwrap_or(h);
+    let (lib, mv, n_parts, n_src) = mesh_fields(scene, mesh, outside, o.mesh_voxel.unwrap_or(h0), o);
+    let statics = lib.instances.iter().filter(|i| !i.dynamic);
+    let world = statics.fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, c), i| (a.min(i.box_min), c.max(i.box_max)));
+    let nl = o.clip_levels.unwrap_or_else(|| crate::clipmap::levels_for(h0, world));
     let lib = Arc::new(lib);
     let cpu = CpuInstanceSdf::new(lib.clone(), b.min, b.size);
     let (gpu_mb, cpu_mb) = lib.mem_mb();
-    let clip_mb = (CLIP_N * CLIP_N * (CLIP_N + 1)) as f32 * nl as f32 * 4.0 / 1048576.0;
     println!(
-        "SDF clipmap: voxel {h0} m, mesh voxel {ht} m, {nl} levels (extent {:.1} m .. {:.1} m), {} parts -> {} fields ({} chunked),          {} instances, {} mesh movers, {} bakes ({:.0} M dense voxels), {} tris, {} bricks; GPU {:.1} MB (clip {clip_mb:.1}, fields {gpu_mb:.1}),          CPU {cpu_mb:.1} MB; movers {t_mv:.0} ms, fields {t_fields:.0} ms",
+        "SDF clipmap: voxel {h0:.3} m, {nl} levels of {CLIP_N}^3 (window {:.1} m .. {:.1} m), {n_parts} parts -> {n_src} fields, {} instances, {} mesh movers; fields GPU {gpu_mb:.1} MB, CPU {cpu_mb:.1} MB, {:.0} ms",
         h0 * CLIP_N as f32,
         h0 * CLIP_N as f32 * 2f32.powi(nl as i32 - 1),
-        parts.len(),
-        n_src,
-        lib.fields.iter().filter(|f| f.chunks > 1).count(),
-        lib.instances.len(),
+        lib.instances.len() - mv.len(),
         mv.len(),
-        lib.bakes,
-        lib.dense_voxels as f64 / 1e6,
-        part_tris,
-        lib.n_bricks,
-        clip_mb + gpu_mb,
+        t0.elapsed().as_secs_f64() * 1e3
     );
     let cam0 = scene.camera.eye.unwrap_or(scene.camera.target);
     let mover_sdfs = mover_sdfs(&lib, &mv);
@@ -462,11 +471,12 @@ fn clipmap_provider(scene: &Scene, mesh: &crate::mesh::TriMesh, outside: &[Vec3]
         raster: None,
         fields: Some(FieldsInit {
             lib,
-            clip: Some(ClipCfg { h0, levels: nl, movers_in_clip: !o.movers_direct, cam0 }),
+            clip: Some(ClipCfg { h0, levels: nl, movers_in_clip: !o.movers_direct, cam0, world }),
             movers: mv.into_iter().map(|m| m.0).collect(),
         }),
         mover_sdfs,
         voxel: Some(h0),
+        fixed: crate::clipmap::holds_world(h0, world),
     }
 }
 
@@ -489,5 +499,6 @@ fn baked_provider(vol: Arc<Volume>, mesh_mats: Vec<[f32; 8]>) -> SdfProvider {
         fields: None,
         mover_sdfs: vec![],
         voxel: Some(vol.h),
+        fixed: true,
     }
 }

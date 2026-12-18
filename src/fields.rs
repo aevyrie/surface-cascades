@@ -1,20 +1,17 @@
-//! Per-mesh signed distance fields (sparse bricks) + instances. Used by the
-//! clipmap SDF mode (clipmap.rs) and for mesh movers in every mesh mode.
+//! Per-mesh signed distance fields and their instances.
 //!
-//! Field = SDF of one triangle set in its own LOCAL frame, sampled on a vertex-centred lattice min + i·h, cut into
-//! bricks of BR = 7 intervals (8³ samples, faces shared with the neighbour brick, so trilinear filtering inside one
-//! brick is seamless). Only "band" bricks (some sample with |d| < KEEP·h) are stored; every other brick keeps one
-//! conservative constant sign·(min|d| − 0.87h). Outside the field box the value is max(o, |d(q)| − o).
-//! A mover's field (single bake) reaches REACH past its mesh, and its far bricks, and samples past the encoded range,
-//! take the larger of that bound and the corner lattice (trilinear |d|), as the CPU sample does: soft shadows and
-//! cones read distances well off the surface, where a per-brick constant would be a 7-voxel step.
-//! Baking: bake.rs (dense, local frame; sign by flood fill), compressed into bricks. Meshes larger than NBMAX bricks
-//! along an axis bake in chunks of ≤ NBMAX³ bricks with a MARGIN-brick triangle apron, plus one coarse bake of the
-//! whole mesh (~224 cells along its longest axis) for a globally consistent sign hint and the CPU far field.
-//! CPU far field: exact distances at brick corners, (nb+1)³ per field. GPU: RG8 brick pool (3D texture, r =
-//! distance unorm over ±ENC·h, g = local material index) + one storage buffer of vec4 (instances: 4 per instance =
-//! local-from-world rows + (field); fields: 3 = (min, h), (nb, ind offset), (mat base, ENC·h); material map 4 ids
-//! per vec4; indirection 2 entries per vec4 = (brick or -1, constant)).
+//! A field is one triangle set's distance in its own frame, sampled densely at voxel centres min + (i + ½)·h over its
+//! box (the mesh's bounds plus a margin of two voxels, and for a mover REACH more), signed by the bake's flood fill
+//! (bake.rs) with its sealing: empty space that reaches no probe volume, in the instance's placement, is solid. Every
+//! field sits in one 3D atlas texture (RG16Float: the distance, filtered; the material id at the voxel) at its own
+//! offset, packed in shelves. Outside its box a field reads max(o, |d(l)| − o) at the box point l nearest the query
+//! (o = |q − l|), a lower bound continuous with the inside.
+//! An instance is a field placed by a rigid transform (its scale is baked into the field); its world box bounds
+//! where the field is read. Rays never march the fields: the clipmap (clipmap.rs) composites their union.
+//! GPU data (one storage buffer of vec4): per instance 4 (local-from-world rows, (field)), per field 3 ((min, h),
+//! (atlas offset), (dims)).
+//! Baking (`FieldLib::add_meshes`) runs on the CPU and is separate from the upload (`FieldLib::gpu_data`, then
+//! clipmap.rs `FieldGpu::new`).
 
 use bevy::math::{Mat3, Mat4, Vec3};
 use rayon::prelude::*;
@@ -22,15 +19,14 @@ use std::sync::OnceLock;
 
 use crate::bake::{bake_grid, BakeOpts};
 
-pub const BR: usize = 7;
-const ENC: f32 = 8.0;
-const KEEP: f32 = 3.0;
-const NBMAX: usize = 24;
-const MARGIN: usize = 1;
 /// A mover's field is read within REACH of its bounding sphere (fields.wgsl sdf_mesh_movers; farther, the distance
-/// to that sphere): its box extends REACH past the mesh, so every read is inside the lattice.
+/// to that sphere): its box extends REACH past the mesh, so every read is inside the field.
 pub const REACH: f32 = 0.25;
-pub const PX: usize = 64;
+/// The atlas's largest extent along an axis (WebGPU's maxTextureDimension3D).
+const ATLAS_MAX: usize = 2048;
+/// A static field's most voxels (its voxel grows until it fits), and a mover's most along an axis.
+const FIELD_MAX: usize = 1 << 24;
+const MOVER_MAX: usize = 168;
 
 /// Triangles of one part in its local frame.
 pub struct MeshSrc {
@@ -45,35 +41,41 @@ pub struct MeshSrc {
 
 pub struct Field {
     pub name: String,
+    /// box corner (local frame): voxel i's centre is min + (i + ½)·h
     pub min: Vec3,
     pub h: f32,
-    pub nb: [usize; 3],
-    pub ext: Vec3,
+    pub dims: [usize; 3],
+    /// the box, min .. min + dims·h
     pub lo: Vec3,
     pub hi: Vec3,
-    pub ind_off: usize,
-    pub c_off: usize,
-    pub mat_base: usize,
-    pub bricks: usize,
-    pub chunks: usize,
-    /// single bake (a mover): its far bricks interpolate the corner lattice on the GPU too
-    pub single: bool,
+    /// first voxel in the CPU copy, and the field's corner in the atlas
+    pub off: usize,
+    pub atlas: [usize; 3],
     /// bounding sphere of the triangles (local frame): centre, radius
     pub ctr: Vec3,
     pub rad: f32,
 }
 
-/// A field built on its own (in parallel with others), appended to the library afterwards.
+/// What a field is baked from.
+pub struct FieldSrc {
+    pub mesh: MeshSrc,
+    /// voxel size
+    pub h: f32,
+    /// points in empty space, in the mesh's frame
+    pub outside: Vec<Vec3>,
+    /// a mover: its box reaches REACH past the mesh, and its voxel grows to keep it at most MOVER_MAX per axis
+    pub single: bool,
+    /// the scene's probe volumes (world boxes) and the instance's world-from-local rotation and translation: the
+    /// field's empty space that reaches none of them is solid, as nothing looks into it (empty: none sealed)
+    pub seen: Vec<(Vec3, Vec3)>,
+    pub xf: (Mat3, Vec3),
+}
+
+/// A field baked on its own (in parallel with others), appended to the library afterwards.
 struct FieldBuild {
     f: Field,
-    /// (brick index local to this build or -1, constant)
-    ind: Vec<(i32, f32)>,
-    corners: Vec<f32>,
-    pool_g: Vec<u8>,
-    pool_c: Vec<i16>,
-    mats: Vec<u16>,
-    dense: usize,
-    bakes: usize,
+    dist: Vec<f32>,
+    mat: Vec<u16>,
 }
 
 #[derive(Clone)]
@@ -93,14 +95,11 @@ pub struct Instance {
 pub struct FieldLib {
     pub fields: Vec<Field>,
     pub instances: Vec<Instance>,
-    ind: Vec<(i32, f32)>,
-    pool_g: Vec<u8>,
-    pool_c: Vec<i16>,
-    corners: Vec<f32>,
-    mat_map: Vec<u16>,
-    pub n_bricks: usize,
-    pub dense_voxels: usize,
-    pub bakes: usize,
+    /// every field's voxels, f.off onwards (x fastest): distance, material
+    dist: Vec<f32>,
+    mat: Vec<u16>,
+    /// atlas extent (voxels)
+    pub atlas: [usize; 3],
 }
 
 pub fn inv_rigid(r: Mat3, t: Vec3) -> [[f32; 4]; 3] {
@@ -146,35 +145,65 @@ fn extent(p: &[Vec3], idx: &[[u32; 3]]) -> (Vec3, Vec3) {
 }
 
 impl FieldLib {
-    /// Bake fields for `srcs` (in parallel) and append them; returns their indices.
-    /// Per source: (mesh, voxel h, outside points in its local frame, single = grow h instead of chunking).
-    pub fn add_meshes(&mut self, srcs: Vec<(MeshSrc, f32, Vec<Vec3>, bool)>) -> Vec<usize> {
-        let builds: Vec<Option<FieldBuild>> = srcs.into_par_iter().map(|(s, h, out, single)| build_field(&s, h, &out, single)).collect();
-        builds
+    /// Bake fields for `srcs` (in parallel) and append them; returns their indices (usize::MAX: no triangles).
+    pub fn add_meshes(&mut self, srcs: Vec<FieldSrc>) -> Vec<usize> {
+        let builds: Vec<Option<FieldBuild>> = srcs.into_par_iter().map(|s| build_field(&s)).collect();
+        let ids = builds
             .into_iter()
             .map(|b| match b {
-                Some(b) => self.push(b),
+                Some(b) => {
+                    // the atlas holds material ids as f16, exact to 2048
+                    assert!(b.mat.iter().all(|&m| m < 2048), "material id past 2047 in field {}", b.f.name);
+                    let mut f = b.f;
+                    f.off = self.dist.len();
+                    self.dist.extend_from_slice(&b.dist);
+                    self.mat.extend_from_slice(&b.mat);
+                    self.fields.push(f);
+                    self.fields.len() - 1
+                }
                 None => usize::MAX,
             })
-            .collect()
+            .collect();
+        self.pack();
+        ids
     }
 
-    fn push(&mut self, b: FieldBuild) -> usize {
-        let mut f = b.f;
-        let boff = self.n_bricks as i32;
-        f.ind_off = self.ind.len();
-        f.c_off = self.corners.len();
-        f.mat_base = self.mat_map.len();
-        self.ind.extend(b.ind.iter().map(|&(bi, c)| if bi >= 0 { (bi + boff, c) } else { (-1, c) }));
-        self.corners.extend_from_slice(&b.corners);
-        self.pool_g.extend_from_slice(&b.pool_g);
-        self.pool_c.extend_from_slice(&b.pool_c);
-        self.mat_map.extend_from_slice(if b.mats.is_empty() { &[0] } else { &b.mats });
-        self.n_bricks += f.bricks;
-        self.dense_voxels += b.dense;
-        self.bakes += b.bakes;
-        self.fields.push(f);
-        self.fields.len() - 1
+    /// Shelf packing of every field into the atlas: tallest (z) first, rows along x within slabs along z.
+    fn pack(&mut self) {
+        let blocks: Vec<[usize; 3]> = self.fields.iter().map(|f| f.dims).collect();
+        let mut order: Vec<usize> = (0..blocks.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse((blocks[i][2], blocks[i][1])));
+        let ax = blocks.iter().map(|d| d[0]).max().unwrap_or(1).max(256).min(ATLAS_MAX);
+        let (mut x, mut y, mut z) = (0, 0, 0);
+        let (mut row_h, mut slab_d, mut ay) = (0, 0, 1);
+        let mut at = vec![[0; 3]; blocks.len()];
+        for &i in &order {
+            let d = blocks[i];
+            if x + d[0] > ax {
+                x = 0;
+                y += row_h;
+                row_h = 0;
+            }
+            if y + d[1] > ATLAS_MAX {
+                x = 0;
+                y = 0;
+                row_h = 0;
+                z += slab_d;
+                slab_d = 0;
+            }
+            if slab_d == 0 {
+                slab_d = d[2];
+            }
+            at[i] = [x, y, z];
+            x += d[0];
+            row_h = row_h.max(d[1]);
+            ay = ay.max(y + d[1]);
+        }
+        for (f, a) in self.fields.iter_mut().zip(&at) {
+            f.atlas = *a;
+        }
+        self.atlas = [ax, ay, (z + slab_d).max(1)];
+        assert!(self.atlas[2] <= ATLAS_MAX, "field atlas {:?} exceeds {ATLAS_MAX} voxels along z", self.atlas);
     }
 
     pub fn add_instance(&mut self, field: usize, r: Mat3, t: Vec3, dynamic: bool) -> usize {
@@ -184,133 +213,72 @@ impl FieldLib {
         self.instances.len() - 1
     }
 
-    pub fn set_pose(&mut self, i: usize, r: Mat3, t: Vec3) {
-        let f = &self.fields[self.instances[i].field];
-        let (box_min, box_max) = world_box(r, t, f.lo, f.hi);
-        let inst = &mut self.instances[i];
-        inst.r = r;
-        inst.t = t;
-        inst.inv = inv_rigid(r, t);
-        inst.box_min = box_min;
-        inst.box_max = box_max;
-    }
-
-    /// CPU sample of field f at local q: as the WGSL field_d, but from the Int16 copy and with the corner lattice
-    /// (trilinear, sign of the brick) instead of the per-brick constant in far bricks.
+    /// CPU sample of field f at local q, as fields.wgsl field_dh: trilinear between voxel centres, and outside them
+    /// max(o, |d| − o) at the nearest point of their box.
     pub fn sample(&self, fi: usize, q: Vec3) -> f32 {
         let f = &self.fields[fi];
-        let h = f.h;
-        let l0 = q - f.min;
-        let l = l0.clamp(Vec3::ZERO, f.ext);
-        let o2 = (l0 - l).length_squared();
-        let g = l / h;
-        let nb = f.nb;
-        let bx = ((g.x / BR as f32) as usize).min(nb[0] - 1);
-        let by = ((g.y / BR as f32) as usize).min(nb[1] - 1);
-        let bz = ((g.z / BR as f32) as usize).min(nb[2] - 1);
-        let (bi, k) = self.ind[f.ind_off + bx + nb[0] * (by + nb[1] * bz)];
-        let d = if bi < 0 {
-            let n0 = nb[0] + 1;
-            let n01 = n0 * (nb[1] + 1);
-            let c = f.c_off + bx + n0 * by + n01 * bz;
-            let (tx, ty, tz) = (g.x / BR as f32 - bx as f32, g.y / BR as f32 - by as f32, g.z / BR as f32 - bz as f32);
-            let v = |o: usize| self.corners[c + o].abs();
-            let c00 = v(0) + (v(1) - v(0)) * tx;
-            let c10 = v(n0) + (v(n0 + 1) - v(n0)) * tx;
-            let c01 = v(n01) + (v(n01 + 1) - v(n01)) * tx;
-            let c11 = v(n01 + n0) + (v(n01 + n0 + 1) - v(n01 + n0)) * tx;
-            let c0 = c00 + (c10 - c00) * ty;
-            let c1 = c01 + (c11 - c01) * ty;
-            k.signum() * k.abs().max(c0 + (c1 - c0) * tz)
-        } else {
-            let (fx, fy, fz) = (g.x - (BR * bx) as f32, g.y - (BR * by) as f32, g.z - (BR * bz) as f32);
-            let (ix, iy, iz) = ((fx as usize).min(6), (fy as usize).min(6), (fz as usize).min(6));
-            let (tx, ty, tz) = (fx - ix as f32, fy - iy as f32, fz - iz as f32);
-            let a = &self.pool_c;
-            let i0 = bi as usize * 512 + ix + 8 * iy + 64 * iz;
-            let v = |o: usize| a[i0 + o] as f32;
-            let c00 = v(0) + (v(1) - v(0)) * tx;
-            let c10 = v(8) + (v(9) - v(8)) * tx;
-            let c01 = v(64) + (v(65) - v(64)) * tx;
-            let c11 = v(72) + (v(73) - v(72)) * tx;
-            let c0 = c00 + (c10 - c00) * ty;
-            let c1 = c01 + (c11 - c01) * ty;
-            (c0 + (c1 - c0) * tz) * h / 256.0
-        };
-        if o2 > 0.0 {
-            let o = o2.sqrt();
-            return o.max(d.abs() - o);
-        }
-        d
+        let n = Vec3::new(f.dims[0] as f32, f.dims[1] as f32, f.dims[2] as f32);
+        let g = (q - f.min) / f.h - 0.5;
+        let l = g.clamp(Vec3::ZERO, n - 1.0);
+        let o = (g - l).length() * f.h;
+        let i = l.floor().min(n - 2.0).max(Vec3::ZERO);
+        let t = l - i;
+        let (x0, y0, z0) = (i.x as usize, i.y as usize, i.z as usize);
+        let [nx, ny, nz] = f.dims;
+        let at = |x: usize, y: usize, z: usize| self.dist[f.off + x.min(nx - 1) + nx * (y.min(ny - 1) + ny * z.min(nz - 1))];
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let c0 = lerp(lerp(at(x0, y0, z0), at(x0 + 1, y0, z0), t.x), lerp(at(x0, y0 + 1, z0), at(x0 + 1, y0 + 1, z0), t.x), t.y);
+        let c1 = lerp(lerp(at(x0, y0, z0 + 1), at(x0 + 1, y0, z0 + 1), t.x), lerp(at(x0, y0 + 1, z0 + 1), at(x0 + 1, y0 + 1, z0 + 1), t.x), t.y);
+        let d = lerp(c0, c1, t.z);
+        if o > 0.0 { o.max(d.abs() - o) } else { d }
     }
 
     pub fn inst_value(&self, i: usize, p: Vec3) -> f32 {
-        let m = &self.instances[i].inv;
+        self.placed_value(self.instances[i].field, &self.instances[i].inv, p)
+    }
+
+    /// field `field` placed by the local-from-world rows `m`, at world p
+    pub fn placed_value(&self, field: usize, m: &[[f32; 4]; 3], p: Vec3) -> f32 {
         let q = Vec3::new(
             m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + m[0][3],
             m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3],
             m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + m[2][3],
         );
-        self.sample(self.instances[i].field, q)
+        self.sample(field, q)
     }
 
-    /// GPU data: (pool texture bytes RG8, pool dims in texels, PY, data vec4s, offsets [inst, field, mat, ind]).
+    /// GPU data: the atlas (RG16Float texels) and the data buffer.
     pub fn gpu_data(&self) -> FieldGpuData {
-        let n = self.n_bricks.max(1);
-        let py = n.div_ceil(PX).min(64);
-        let pz = n.div_ceil(PX * py);
-        let dims = [PX * 8, py * 8, pz * 8];
-        let mut pool = vec![0u8; dims[0] * dims[1] * dims[2] * 2];
-        let (sx, sxy) = (dims[0] * 2, dims[0] * dims[1] * 2);
-        for b in 0..self.n_bricks {
-            let (bx, byy, bz) = (b % PX, (b / PX) % py, b / (PX * py));
-            let src = b * 1024;
-            for k in 0..8 {
-                for j in 0..8 {
-                    let d = (bz * 8 + k) * sxy + (byy * 8 + j) * sx + bx * 16;
-                    pool[d..d + 16].copy_from_slice(&self.pool_g[src + 16 * (j + 8 * k)..src + 16 * (j + 8 * k) + 16]);
+        let [ax, ay, az] = self.atlas;
+        let mut atlas = vec![half::f16::ZERO; 2 * ax * ay * az];
+        for f in &self.fields {
+            let [nx, ny, nz] = f.dims;
+            let [ox, oy, oz] = f.atlas;
+            for z in 0..nz {
+                for y in 0..ny {
+                    for x in 0..nx {
+                        let s = f.off + x + nx * (y + ny * z);
+                        let d = 2 * ((ox + x) + ax * ((oy + y) + ay * (oz + z)));
+                        atlas[d] = half::f16::from_f32(self.dist[s]);
+                        atlas[d + 1] = half::f16::from_f32(self.mat[s] as f32);
+                    }
                 }
             }
         }
         let inst_off = 0;
         let field_off = inst_off + 4 * self.instances.len().max(1);
-        let mat_off = field_off + 3 * self.fields.len().max(1);
-        let ind_off = mat_off + self.mat_map.len().div_ceil(4).max(1);
-        let c_gpu_off = ind_off + self.ind.len().div_ceil(2).max(1);
-        // corner lattices of single-bake fields (movers), 4 per vec4: (field, first corner)
-        let mut c_gpu = vec![-1i32; self.fields.len()];
-        let mut nc = 0;
-        for (i, f) in self.fields.iter().enumerate().filter(|(_, f)| f.single) {
-            c_gpu[i] = nc as i32;
-            nc += (f.nb[0] + 1) * (f.nb[1] + 1) * (f.nb[2] + 1);
-        }
-        let total = c_gpu_off + nc.div_ceil(4).max(1);
+        let total = field_off + 3 * self.fields.len().max(1);
         let mut data = vec![[0f32; 4]; total];
-        for (i, f) in self.fields.iter().enumerate().filter(|(_, f)| f.single) {
-            let n = (f.nb[0] + 1) * (f.nb[1] + 1) * (f.nb[2] + 1);
-            for (k, &c) in self.corners[f.c_off..f.c_off + n].iter().enumerate() {
-                let e = c_gpu[i] as usize + k;
-                data[c_gpu_off + e / 4][e % 4] = c.abs();
-            }
-        }
         for i in 0..self.instances.len() {
             self.write_inst(&mut data, i);
         }
         for (i, f) in self.fields.iter().enumerate() {
             let o = field_off + 3 * i;
             data[o] = [f.min.x, f.min.y, f.min.z, f.h];
-            data[o + 1] = [f.nb[0] as f32, f.nb[1] as f32, f.nb[2] as f32, f.ind_off as f32];
-            data[o + 2] = [f.mat_base as f32, ENC * f.h, if c_gpu[i] < 0 { -1.0 } else { (4 * c_gpu_off) as f32 + c_gpu[i] as f32 }, 0.0];
+            data[o + 1] = [f.atlas[0] as f32, f.atlas[1] as f32, f.atlas[2] as f32, 0.0];
+            data[o + 2] = [f.dims[0] as f32, f.dims[1] as f32, f.dims[2] as f32, 0.0];
         }
-        for (k, &m) in self.mat_map.iter().enumerate() {
-            data[mat_off + k / 4][k % 4] = m as f32;
-        }
-        for (e, &(b, c)) in self.ind.iter().enumerate() {
-            let v = &mut data[ind_off + e / 2];
-            v[2 * (e & 1)] = b as f32;
-            v[2 * (e & 1) + 1] = c;
-        }
-        FieldGpuData { pool, dims, py, data, off: [inst_off as i32, field_off as i32, mat_off as i32, ind_off as i32] }
+        FieldGpuData { atlas, dims: self.atlas, data, off: [inst_off as i32, field_off as i32] }
     }
 
     pub fn write_inst(&self, data: &mut [[f32; 4]], i: usize) {
@@ -321,320 +289,49 @@ impl FieldLib {
         data[4 * i + 3] = [inst.field as f32, 0.0, 0.0, 0.0];
     }
 
-    /// (GPU pool MB, CPU MB)
+    /// (GPU atlas MB, CPU MB)
     pub fn mem_mb(&self) -> (f32, f32) {
         let mb = 1.0 / 1048576.0;
-        ((self.n_bricks * 1024) as f32 * mb, (self.n_bricks * 1024 + self.corners.len() * 4 + self.ind.len() * 8) as f32 * mb)
+        ((self.atlas.iter().product::<usize>() * 4) as f32 * mb, (self.dist.len() * 6) as f32 * mb)
     }
 }
 
 pub struct FieldGpuData {
-    pub pool: Vec<u8>,
+    /// RG16Float texels (distance, material id), x fastest
+    pub atlas: Vec<half::f16>,
     pub dims: [usize; 3],
-    pub py: usize,
     pub data: Vec<[f32; 4]>,
-    pub off: [i32; 4],
+    /// data offsets (vec4 units): instances, fields
+    pub off: [i32; 2],
 }
 
-/// Signed / unsigned trilinear lookups in the coarse whole-mesh bake, at brick coordinates.
-struct Coarse {
-    dist: Vec<f32>,
-    cd: [usize; 3],
-    k: f32,
-}
-
-impl Coarse {
-    fn tri(&self, x: f32, y: f32, z: f32, abs: bool) -> f32 {
-        let cd = self.cd;
-        let gx = (x / self.k).clamp(0.0, cd[0] as f32 - 1.001);
-        let gy = (y / self.k).clamp(0.0, cd[1] as f32 - 1.001);
-        let gz = (z / self.k).clamp(0.0, cd[2] as f32 - 1.001);
-        let (ix, iy, iz) = (gx as usize, gy as usize, gz as usize);
-        let (tx, ty, tz) = (gx - ix as f32, gy - iy as f32, gz - iz as f32);
-        let v = |i: usize, j: usize, l: usize| {
-            let d = self.dist[(ix + i) + cd[0] * ((iy + j) + cd[1] * (iz + l))];
-            if abs { d.abs() } else { d }
-        };
-        let c0 = (v(0, 0, 0) * (1.0 - tx) + v(1, 0, 0) * tx) * (1.0 - ty) + (v(0, 1, 0) * (1.0 - tx) + v(1, 1, 0) * tx) * ty;
-        let c1 = (v(0, 0, 1) * (1.0 - tx) + v(1, 0, 1) * tx) * (1.0 - ty) + (v(0, 1, 1) * (1.0 - tx) + v(1, 1, 1) * tx) * ty;
-        c0 * (1.0 - tz) + c1 * tz
-    }
-}
-
-fn build_field(src: &MeshSrc, h0: f32, outside: &[Vec3], single: bool) -> Option<FieldBuild> {
+fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
+    let src = &fs.mesh;
     let (mn, mx) = extent(&src.positions, &src.indices);
     if !(mn.x <= mx.x) {
         return None;
     }
-    let mut h = h0;
-    let pad = if single { REACH } else { 0.0 };
-    let nb_for = |h: f32| {
-        let e = (mx - mn + 4.0 * h + Vec3::splat(2.0 * pad)) / (BR as f32 * h);
-        [e.x.ceil().max(1.0) as usize, e.y.ceil().max(1.0) as usize, e.z.ceil().max(1.0) as usize]
+    let pad = if fs.single { REACH } else { 0.0 };
+    let dims_for = |h: f32| ((mx - mn + Vec3::splat(2.0 * pad) + 4.0 * h) / h).ceil().max(Vec3::ONE).as_uvec3().to_array().map(|v| v as usize);
+    let mut h = fs.h;
+    let fits = |d: [usize; 3]| {
+        if fs.single { d.into_iter().max().unwrap() <= MOVER_MAX } else { d.iter().product::<usize>() <= FIELD_MAX && d.into_iter().max().unwrap() <= ATLAS_MAX }
     };
-    let mut nb = nb_for(h);
-    if single {
-        while nb.into_iter().max().unwrap() > NBMAX {
-            h *= 1.1;
-            nb = nb_for(h);
-        }
+    while !fits(dims_for(h)) {
+        h *= 1.1;
     }
-    let bsz = BR as f32 * h;
-    let nbv = Vec3::new(nb[0] as f32, nb[1] as f32, nb[2] as f32);
-    let fmin = (mn + mx) * 0.5 - nbv * bsz * 0.5;
-    let nc = (nb[0] + 1) * (nb[1] + 1) * (nb[2] + 1);
-    let mut b = FieldBuild {
-        f: Field {
-            name: src.name.clone(),
-            min: fmin,
-            h,
-            nb,
-            ext: nbv * bsz,
-            lo: fmin,
-            hi: fmin + nbv * bsz,
-            ind_off: 0,
-            c_off: 0,
-            mat_base: 0,
-            bricks: 0,
-            chunks: 1,
-            single,
-            ctr: (mn + mx) * 0.5,
-            rad: src.indices.iter().flatten().map(|&i| (src.positions[i as usize] - (mn + mx) * 0.5).length()).fold(0.0, f32::max),
-        },
-        ind: vec![(-1, 0.0); nb[0] * nb[1] * nb[2]],
-        corners: vec![0.0; nc],
-        pool_g: vec![],
-        pool_c: vec![],
-        mats: vec![],
-        dense: 0,
-        bakes: 0,
-    };
-    let mut local_of = std::collections::HashMap::new();
-    let ta = nb.map(|n| n.div_ceil(NBMAX));
-    if ta == [1, 1, 1] {
-        bake_chunk(&mut b, &mut local_of, src, None, [0; 3], nb, 0, outside, None, 0.0);
-    } else {
-        // coarse whole-mesh bake: far field for the CPU corner lattice and a consistent sign for the chunks
-        let d = (2.0 * h).max(nb.into_iter().max().unwrap() as f32 * bsz / 224.0);
-        let k = d / bsz;
-        let cd = nb.map(|n| (n as f32 / k).ceil() as usize + 1);
-        let opts = BakeOpts { outside, quiet: true, ..Default::default() };
-        let rc = bake_grid(&src.positions, &src.indices, &src.tri_mat, fmin - d * 0.5, d, cd, &opts);
-        b.bakes += 1;
-        b.dense += cd[0] * cd[1] * cd[2];
-        let coarse = Coarse { dist: rc.dist, cd, k };
-        let tb = [0, 1, 2].map(|a| nb[a].div_ceil(ta[a]));
-        let mut lists: Vec<Vec<usize>> = vec![vec![]; ta[0] * ta[1] * ta[2]];
-        let reach = MARGIN as f32 * bsz + 0.5 * h;
-        for (t, tri) in src.indices.iter().enumerate() {
-            let v = tri.map(|i| src.positions[i as usize]);
-            let lo = v[0].min(v[1]).min(v[2]);
-            let hi = v[0].max(v[1]).max(v[2]);
-            let r0: Vec<usize> = (0..3).map(|a| ((lo[a] - reach - fmin[a]) / (tb[a] as f32 * bsz)).floor().max(0.0) as usize).collect();
-            let r1: Vec<i64> =
-                (0..3).map(|a| (((hi[a] + reach - fmin[a]) / (tb[a] as f32 * bsz)).floor() as i64).min(ta[a] as i64 - 1)).collect();
-            for z in r0[2] as i64..=r1[2] {
-                for y in r0[1] as i64..=r1[1] {
-                    for x in r0[0] as i64..=r1[0] {
-                        lists[x as usize + ta[0] * (y as usize + ta[1] * z as usize)].push(t);
-                    }
-                }
-            }
-        }
-        b.f.chunks = 0;
-        for z in 0..ta[2] {
-            for y in 0..ta[1] {
-                for x in 0..ta[0] {
-                    let b0 = [x * tb[0], y * tb[1], z * tb[2]];
-                    let n = [0, 1, 2].map(|a| (nb[a].min(b0[a] + tb[a])).saturating_sub(b0[a]));
-                    if n.contains(&0) {
-                        continue;
-                    }
-                    let list = &lists[x + ta[0] * (y + ta[1] * z)];
-                    b.f.chunks += 1;
-                    if list.is_empty() {
-                        empty_chunk(&mut b, b0, n, &coarse);
-                        continue;
-                    }
-                    bake_chunk(&mut b, &mut local_of, src, Some(list), b0, n, MARGIN, outside, Some(&coarse), 0.55 * d);
-                }
-            }
-        }
-    }
-    Some(b)
-}
-
-/// chunk without triangles: all bricks far, from the coarse bake (sign too)
-fn empty_chunk(b: &mut FieldBuild, b0: [usize; 3], n: [usize; 3], coarse: &Coarse) {
-    let nb = b.f.nb;
-    let (n0, h) = (nb[0] + 1, b.f.h);
-    let n01 = n0 * (nb[1] + 1);
-    for z in 0..n[2] {
-        for y in 0..n[1] {
-            for x in 0..n[0] {
-                let (gx, gy, gz) = (b0[0] + x, b0[1] + y, b0[2] + z);
-                let (cx, cy, cz) = (gx as f32 + 0.5, gy as f32 + 0.5, gz as f32 + 0.5);
-                let s = if coarse.tri(cx, cy, cz, false) < 0.0 { -1.0 } else { 1.0 };
-                b.ind[gx + nb[0] * (gy + nb[1] * gz)] = (-1, s * (0.5 * h).max(coarse.tri(cx, cy, cz, true) - BR as f32 * h));
-            }
-        }
-    }
-    for z in 0..=n[2] {
-        for y in 0..=n[1] {
-            for x in 0..=n[0] {
-                let (gx, gy, gz) = ((b0[0] + x) as f32, (b0[1] + y) as f32, (b0[2] + z) as f32);
-                let s = if coarse.tri(gx, gy, gz, false) < 0.0 { -1.0 } else { 1.0 };
-                b.corners[b0[0] + x + n0 * (b0[1] + y) + n01 * (b0[2] + z)] = s * coarse.tri(gx, gy, gz, true);
-            }
-        }
-    }
-}
-
-/// Dense bake of bricks [b0, b0+n) (+ apron of m bricks) and compression into the field's bricks / corners.
-#[allow(clippy::too_many_arguments)]
-fn bake_chunk(
-    b: &mut FieldBuild,
-    local_of: &mut std::collections::HashMap<u16, u8>,
-    src: &MeshSrc,
-    list: Option<&Vec<usize>>,
-    b0: [usize; 3],
-    n: [usize; 3],
-    m: usize,
-    outside: &[Vec3],
-    coarse: Option<&Coarse>,
-    surf_min: f32,
-) {
-    let sub;
-    let (pos, idx, tm) = match list {
-        Some(list) => {
-            let mut remap = std::collections::HashMap::new();
-            let mut p = vec![];
-            let mut ix = Vec::with_capacity(list.len());
-            let mut t = Vec::with_capacity(list.len());
-            for &k in list {
-                let tri = src.indices[k].map(|i| {
-                    *remap.entry(i).or_insert_with(|| {
-                        p.push(src.positions[i as usize]);
-                        (p.len() - 1) as u32
-                    })
-                });
-                ix.push(tri);
-                t.push(src.tri_mat[k]);
-            }
-            sub = (p, ix, t);
-            (&sub.0[..], &sub.1[..], &sub.2[..])
-        }
-        None => (&src.positions[..], &src.indices[..], &src.tri_mat[..]),
-    };
-    let (h, nb, fmin) = (b.f.h, b.f.nb, b.f.min);
-    let bsz = BR as f32 * h;
-    let lo = b0.map(|v| if v > 0 { m } else { 0 });
-    let hi = [0, 1, 2].map(|a| if b0[a] + n[a] < nb[a] { m } else { 0 });
-    let dims = [0, 1, 2].map(|a| (n[a] + lo[a] + hi[a]) * BR + 1);
-    let gmin = fmin + Vec3::new((b0[0] - lo[0]) as f32, (b0[1] - lo[1]) as f32, (b0[2] - lo[2]) as f32) * bsz - h * 0.5;
-    let d_coarse = coarse.map(|c| c.k * bsz).unwrap_or(1.0);
-    let hint = coarse.map(|c| {
-        move |x: usize, y: usize, z: usize| -> i8 {
-            let v = c.tri(
-                (b0[0] - lo[0]) as f32 + x as f32 / BR as f32,
-                (b0[1] - lo[1]) as f32 + y as f32 / BR as f32,
-                (b0[2] - lo[2]) as f32 + z as f32 / BR as f32,
-                false,
-            );
-            if v > 0.6 * d_coarse {
-                1
-            } else if v < -0.6 * d_coarse {
-                -1
-            } else {
-                0
-            }
-        }
-    });
-    let opts = BakeOpts {
-        outside,
-        sign_hint: hint.as_ref().map(|f| f as &(dyn Fn(usize, usize, usize) -> i8 + Sync)),
-        surf_min,
-        quiet: true,
-        ..Default::default()
-    };
-    let vol = bake_grid(pos, idx, tm, gmin, h, dims, &opts);
-    b.bakes += 1;
-    b.dense += dims[0] * dims[1] * dims[2];
-    let (dist, mat) = (&vol.dist, &vol.mat);
-    let (d0, d01) = (dims[0], dims[0] * dims[1]);
-    let (n0, n01) = (nb[0] + 1, (nb[0] + 1) * (nb[1] + 1));
-    let (keep, slack, enc_s, cpu_s) = (KEEP * h, 0.87 * h, 127.5 / (ENC * h), 256.0 / h);
-    let (ox, oy, oz) = (BR * lo[0], BR * lo[1], BR * lo[2]);
-    for z in 0..=n[2] {
-        for y in 0..=n[1] {
-            for x in 0..=n[0] {
-                let d = dist[ox + BR * x + d0 * (oy + BR * y) + d01 * (oz + BR * z)];
-                let (gx, gy, gz) = (b0[0] + x, b0[1] + y, b0[2] + z);
-                b.corners[gx + n0 * gy + n01 * gz] = match coarse {
-                    Some(c) => {
-                        let cap = if d.abs() < keep { f32::INFINITY } else { 0f32.max(c.tri(gx as f32, gy as f32, gz as f32, true)) };
-                        d.signum() * d.abs().min(cap)
-                    }
-                    None => d,
-                };
-            }
-        }
-    }
-    for bz in 0..n[2] {
-        for by in 0..n[1] {
-            for bx in 0..n[0] {
-                let o0 = ox + BR * bx + d0 * (oy + BR * by) + d01 * (oz + BR * bz);
-                let mut mn_a = f32::INFINITY;
-                for k in 0..8 {
-                    for j in 0..8 {
-                        let o = o0 + d0 * j + d01 * k;
-                        for i in 0..8 {
-                            mn_a = mn_a.min(dist[o + i].abs());
-                        }
-                    }
-                }
-                let e = (b0[0] + bx) + nb[0] * ((b0[1] + by) + nb[1] * (b0[2] + bz));
-                if mn_a >= keep {
-                    let mut mm = mn_a - slack;
-                    if let Some(c) = coarse {
-                        let cv = c.tri((b0[0] + bx) as f32 + 0.5, (b0[1] + by) as f32 + 0.5, (b0[2] + bz) as f32 + 0.5, true);
-                        mm = (0.25 * h).max(mm.min(cv - 0.87 * bsz));
-                    }
-                    b.ind[e] = (-1, if dist[o0] < 0.0 { -mm } else { mm });
-                    continue;
-                }
-                let bi = b.f.bricks;
-                b.f.bricks += 1;
-                let (gb, cb) = (b.pool_g.len(), b.pool_c.len());
-                b.pool_g.resize(gb + 1024, 0);
-                b.pool_c.resize(cb + 512, 0);
-                for k in 0..8 {
-                    for j in 0..8 {
-                        for i in 0..8 {
-                            let o = o0 + i + d0 * j + d01 * k;
-                            let s = i + 8 * (j + 8 * k);
-                            let d = dist[o];
-                            let gm = mat[o] as u16;
-                            let li = match local_of.get(&gm) {
-                                Some(&l) => l,
-                                None if b.mats.len() < 256 => {
-                                    let l = b.mats.len() as u8;
-                                    local_of.insert(gm, l);
-                                    b.mats.push(gm);
-                                    l
-                                }
-                                None => 255,
-                            };
-                            b.pool_g[gb + 2 * s] = (d * enc_s + 127.5).round().clamp(0.0, 255.0) as u8;
-                            b.pool_g[gb + 2 * s + 1] = li;
-                            b.pool_c[cb + s] = (d * cpu_s).round().clamp(-32767.0, 32767.0) as i16;
-                        }
-                    }
-                }
-                b.ind[e] = (bi as i32, 0.0);
-            }
-        }
-    }
+    let dims = dims_for(h);
+    let ext = Vec3::new(dims[0] as f32, dims[1] as f32, dims[2] as f32) * h;
+    let min = (mn + mx) * 0.5 - ext * 0.5;
+    let opts = BakeOpts { outside: &fs.outside, seen: &fs.seen, seen_xf: Some(fs.xf), quiet: true, ..Default::default() };
+    let vol = bake_grid(&src.positions, &src.indices, &src.tri_mat, min, h, dims, &opts);
+    let ctr = (mn + mx) * 0.5;
+    let rad = src.indices.iter().flatten().map(|&i| (src.positions[i as usize] - ctr).length()).fold(0.0, f32::max);
+    Some(FieldBuild {
+        f: Field { name: src.name.clone(), min, h, dims, lo: min, hi: min + ext, off: 0, atlas: [0; 3], ctr, rad },
+        dist: vol.dist,
+        mat: vol.mat,
+    })
 }
 
 // ---- BVH over boxes (instances) ---------------------------------------------------------------------------------

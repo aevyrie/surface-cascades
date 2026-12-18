@@ -29,10 +29,12 @@ pub struct Prelude {
     pub scene: &'static str,
     /// SDF provider file (shaders/sdf_*.wgsl)
     pub sdf: &'static str,
+    /// the SDF provider's static distance never changes with the camera (SdfProvider::fixed)
+    pub fixed: bool,
 }
 
 impl Prelude {
-    /// The static distance never changes: not with clipmaps (their levels move with the camera) nor where the scene's
+    /// The static distance never changes: not with a clipmap whose levels follow the camera, nor where the scene's
     /// static SDF reads the frame (animation).
     fn static_fixed(&self) -> bool {
         // the body of scene_static: from its opening brace to the matching closing one
@@ -45,7 +47,7 @@ impl Prelude {
             })?;
             Some(&r[..end.0])
         });
-        self.sdf != "sdf_clip.wgsl" && !body.is_some_and(|b| b.contains("frame."))
+        self.fixed && !body.is_some_and(|b| b.contains("frame."))
     }
     /// The light visibility cache (lookup.wgsl, light_vis.wgsl) holds where the static distance never changes.
     pub fn vis_cache(&self) -> bool {
@@ -163,7 +165,7 @@ pub fn cascade_info(scene: &Scene, levels: &[Level], nls: usize) -> Vec<CascadeI
 }
 
 pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet) -> SolverInit {
-    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl };
+    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, fixed: sdf.fixed };
     let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
     let levels: Vec<Level> = (0..rings.entries.len()).map(|e| rings.level(e)).collect();
     let levels = &levels;
@@ -455,13 +457,10 @@ impl Solver {
             label: Some("sdf"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            // x/y repeat: the clipmap texture is toroidal in x/y (the baked volume clamps its coordinates itself)
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
             ..Default::default()
         });
         let fields = crate::clipmap::FieldGpu::new(device, queue, init.fields.lock().unwrap().take(), &sdf_samp);
-        let sdf_vol_view = fields.clip_view.clone().unwrap_or(sdf_vol_view);
+        let (sdf_vol_view, sdf_mat_view) = fields.clip_views().unwrap_or((sdf_vol_view, sdf_mat_view));
         let casc_layout = layout(
             device,
             "cascade group1",
@@ -1405,15 +1404,16 @@ mod tests {
     use super::Prelude;
 
     /// The light visibility cache is on only where the static distance never changes: not for a static SDF that
-    /// reads frame.params, nor with clipmaps.
+    /// reads frame.params, nor with a clipmap whose levels follow the camera.
     #[test]
     fn vis_cache_only_for_a_fixed_static_field() {
         let fixed = "fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
-        let p = |scene, sdf| Prelude { scene, sdf }.vis_cache();
-        assert!(p(fixed, "sdf_baked.wgsl"));
-        assert!(!p(moving, "sdf_analytic.wgsl"));
-        assert!(!p(fixed, "sdf_clip.wgsl"));
+        let p = |scene, sdf, fixed| Prelude { scene, sdf, fixed }.vis_cache();
+        assert!(p(fixed, "sdf_baked.wgsl", true));
+        assert!(!p(moving, "sdf_analytic.wgsl", true));
+        assert!(p(fixed, "sdf_clip.wgsl", true));
+        assert!(!p(fixed, "sdf_clip.wgsl", false));
     }
 
     /// The need buffer's per-probe visibility words match the shaders' layout (common.wgsl vis_at).

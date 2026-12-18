@@ -133,6 +133,8 @@ pub struct BakeOpts<'a> {
     pub outside: &'a [Vec3],
     /// boxes (min, max) where the space is seen (the scene's probe volumes); empty = all of it
     pub seen: &'a [(Vec3, Vec3)],
+    /// the frame `seen` is given in, from the grid's: world-from-local rotation and translation (None: the same)
+    pub seen_xf: Option<(bevy::math::Mat3, Vec3)>,
     /// optional (x, y, z voxel) -> +1 / -1 / 0: a globally consistent sign (e.g. a coarse bake of the whole mesh)
     /// that overrides a component's local majority when it is confident (per-mesh field chunks)
     pub sign_hint: Option<&'a (dyn Fn(usize, usize, usize) -> i8 + Sync)>,
@@ -343,7 +345,7 @@ pub fn bake_grid(
             if dist[i] >= 0.0 { pos += 1 } else { neg += 1 }
             let (x, y, z) = (i % nx, (i / nx) % ny, i / (nx * ny));
             if !seen && dist[i] >= 0.0 {
-                let p = vox(x, y, z);
+                let p = match opts.seen_xf { Some((r, t)) => r * vox(x, y, z) + t, None => vox(x, y, z) };
                 seen = opts.seen.iter().any(|(a, b)| p.cmpge(*a).all() && p.cmple(*b).all());
             }
             if let (Some(hint), 0) = (opts.sign_hint, i & 3) {

@@ -1,51 +1,103 @@
-// Clipmap SDF provider.
-// Levels L: 128³ voxels of h_L = h0·2^L around the camera, toroidal, all in one RG16F 3D texture (group 0,
-// binding 5): level L occupies layers [L·129, L·129+128], layer 128 duplicates slot 0 so z wraps with hardware
-// trilinear (x/y wrap with the sampler's repeat mode). r = distance (clamped to CAP·h_L), g = material id.
-// Lookups take the finest level whose window contains p; saturated values fall back to coarser levels.
-const CLIP_N: f32 = 128.;
-fn clip_sample(L: i32, p: vec3f, h: f32) -> f32 {
-  let s = p / h - .5; let tz = s.z - CLIP_N * floor(s.z / CLIP_N);
-  let nz = 129. * su.clip.x;
-  return textureSampleLevel(sdf_vol, sdf_samp, vec3f((s.xy + .5) / CLIP_N, (f32(L) * 129. + tz + .5) / nz), 0.).r;
+// Clipmap SDF provider (mesh scenes): the instances' union, composited by clipmap.rs. Level L: a window of NB³
+// bricks (su.clip.y) of 8³ voxels of h_L = h0·2^L, world voxels [o_L, o_L + 8·NB) (o_L = su.clip_lv[L].yzw), stored
+// toroidally: world brick b is page b mod NB. Voxel v's centre is (v + ½)·h_L; brick b holds the points whose voxel
+// cell floor(p/h_L - ½) lies in [8b, 8b + 8). The page table (group 0 binding 6, RGBA32Uint, NB × NB × NB·levels)
+// holds per brick the static instances' pool slot, or EMPTY and their distance d_c at the brick's centre c (f32
+// bits) when no point of the brick comes within the band of their surface; and the rigid movers' pool slot, or EMPTY
+// where no mover comes within the cap. Slots hold 9³ voxels (the brick and its neighbours' first layer) in the brick
+// pool (binding 5, RG16Float: distance clamped to su.clip.w voxels, material id), so a point's trilinear read stays
+// in its slot: one page read and one filtered read per sample.
+// Empty static bricks: the distance is 1-Lipschitz, so at p it is at least |d_c| - |p - c| with d_c's sign. Without
+// a mover slot, the movers are bounded by their spheres (farther than the cap there).
+// The static instances alone are the static part (sdf_baked, map_static, shadow_static_d); the movers join the
+// dynamic part (clip_dyn), so a mover moving leaves the static part as it was.
+const CLIP_EMPTY: u32 = 0xffffffffu;
+fn clip_page(L: i32, b: vec3i) -> vec4u {
+  let nb = i32(su.clip.y); let s = b & vec3i(nb - 1);
+  return textureLoad(sdf_mat, vec3i(s.xy, L * nb + s.z), 0);
 }
-// distance (lower bound), finest level containing p (-1: outside all) and its voxel size
-fn clip_dh(p: vec3f, h: ptr<function, f32>, lv: ptr<function, i32>) -> f32 {
-  var d = -1e9; *lv = -1; *h = su.clip_lv[0].x;
-  let nl = i32(su.clip.x); let cap = su.clip.y;
+// the pool texel of slot's voxel (0..8)³ corner: 64 × 64 slots per layer (clipmap.rs POOL_XY)
+fn clip_slot(slot: u32) -> vec3f {
+  return vec3f(f32(slot & 63u), f32((slot >> 6u) & 63u), f32(slot >> 12u)) * 9.;
+}
+// the finest level whose window holds p's voxel cell (-1: none)
+fn clip_level(p: vec3f) -> i32 {
+  let nl = i32(su.clip.x); let n = 8. * su.clip.y;
   for (var L = 0; L < 8; L++) {
     if (L >= nl) { break; }
-    let c = su.clip_lv[L]; let g = p / c.x - c.yzw;
-    if (any(g < vec3f(1.)) || any(g > vec3f(CLIP_N - 1.))) { continue; }
-    let dl = clip_sample(L, p, c.x);
-    if (*lv < 0) { *lv = L; *h = c.x; }
-    d = max(d, dl);
-    if (dl < .9 * cap * c.x) { break; }
+    let c = su.clip_lv[L]; let v = floor(p / c.x - .5) - c.yzw;
+    if (all(v >= vec3f(0.)) && all(v < vec3f(n))) { return L; }
   }
-  if (*lv < 0) {
-    let c = su.clip_lv[nl - 1]; let lo = c.yzw * c.x; let hi = lo + CLIP_N * c.x; *h = c.x;
-    return length(p - clamp(p, lo, hi)) + cap * c.x;
+  return -1;
+}
+// static distance at p (a lower bound off the band), the level read (-1: outside every window) and its voxel size
+fn clip_dh(p: vec3f, h: ptr<function, f32>, lv: ptr<function, i32>) -> f32 {
+  let L = clip_level(p); *lv = L;
+  if (L < 0) {
+    // the coarsest window holds the scene (sdf.rs): outside it, its distance bounds every instance's
+    let nl = i32(su.clip.x); let c = su.clip_lv[nl - 1]; *h = c.x;
+    let lo = c.yzw * c.x; let hi = lo + 8. * su.clip.y * c.x;
+    return max(length(p - clamp(p, lo, hi)), c.x);
   }
-  return d;
+  let c = su.clip_lv[L]; *h = c.x;
+  let g = p / c.x - .5; let b = vec3i(floor(g)) >> vec3u(3u);
+  let e = clip_page(L, b);
+  if (e.x == CLIP_EMPTY) {
+    let dc = bitcast<f32>(e.y); let ctr = (vec3f(b * 8) + 4.5) * c.x;
+    let r = abs(dc) - length(p - ctr);
+    return select(-r, r, dc > 0.);
+  }
+  let l = g - vec3f(b * 8);
+  return textureSampleLevel(sdf_vol, sdf_samp, (clip_slot(e.x) + l + .5) * su.clip_pool.xyz, 0.).r;
+}
+// voxel c of level lv: (distance, material id); in an empty brick (its centre's distance, -1)
+fn clip_vox(lv: i32, c: vec3i) -> vec2f {
+  let b = c >> vec3u(3u); let e = clip_page(lv, b);
+  if (e.x == CLIP_EMPTY) { return vec2f(bitcast<f32>(e.y), -1.); }
+  return textureLoad(sdf_vol, vec3i(clip_slot(e.x)) + c - b * 8, 0).rg;
 }
 // material id: of the 8 voxels around p (level lv), the one closest to a surface
 fn clip_id(p: vec3f, lv: i32) -> f32 {
   if (lv < 0) { return 0.; }
-  let c = su.clip_lv[lv]; let b = vec3i(floor(p / c.x - .5));
+  let b = vec3i(floor(p / su.clip_lv[lv].x - .5));
   var best = 1e9; var id = 0.;
   for (var j = 0; j < 8; j++) {
-    let s = (b + vec3i(j & 1, (j >> 1) & 1, j >> 2)) & vec3i(127);
-    let r = textureLoad(sdf_vol, vec3i(s.xy, lv * 129 + s.z), 0).rg;
-    if (abs(r.x) < best) { best = abs(r.x); id = r.y; }
+    let r = clip_vox(lv, b + vec3i(j & 1, (j >> 1) & 1, j >> 2));
+    if (r.y >= 0. && abs(r.x) < best) { best = abs(r.x); id = r.y; }
   }
   return id;
 }
-fn sdf_baked(p: vec3f) -> vec2f { var h: f32; var lv: i32; let d = clip_dh(p, &h, &lv); return vec2f(d, clip_id(p, lv)); }
-// Material id at a ray hit p, for a ray along rd: as sdf_baked.wgsl's hit_id, on the level lv voxels.
-fn clip_vox(lv: i32, c: vec3i) -> vec2f {
-  let s = c & vec3i(127);
-  return textureLoad(sdf_vol, vec3i(s.xy, lv * 129 + s.z), 0).rg;
+fn sdf_baked(p: vec3f) -> vec2f {
+  var h: f32; var lv: i32; let d = clip_dh(p, &h, &lv);
+  if (d > 2. * h) { return vec2f(d, 0.); }   // far from surfaces the id is irrelevant
+  return vec2f(d, clip_id(p, lv));
 }
+fn clip_d(p: vec3f) -> f32 { var h: f32; var lv: i32; return clip_dh(p, &h, &lv); }
+// the rigid movers' (distance, material id) at p (movers in the clipmap; else none). sdf_movers_solid leaves out the
+// direct lights' movers: their spheres stand for the others where some mover is one (su.mv_n.w)
+fn clip_mv(p: vec3f) -> vec2f {
+  var r = vec2f(1e9, -1.);
+  if (su.clip.z == 0.) { return r; }
+  let L = clip_level(p);
+  if (L >= 0) {
+    let c = su.clip_lv[L]; let g = p / c.x - .5; let b = vec3i(floor(g)) >> vec3u(3u);
+    let e = clip_page(L, b);
+    if (e.z != CLIP_EMPTY && !(sdf_movers_solid && su.mv_n.w != 0u)) {
+      let l = g - vec3f(b * 8); let o = clip_slot(e.z);
+      let d = textureSampleLevel(sdf_vol, sdf_samp, (o + l + .5) * su.clip_pool.xyz, 0.).r;
+      return vec2f(d, textureLoad(sdf_vol, vec3i(o + round(l)), 0).g);
+    }
+  }
+  for (var i = 0u; i < 8u; i++) {
+    if (i >= su.mv_n.y) { break; }
+    let S = su.mv[5u * i + 3u]; let M = su.mv[5u * i + 4u]; let ds = length(p - S.xyz) - S.w;
+    if (S.w >= 0. && !(sdf_movers_solid && M.z != 0.) && ds < r.x) { r = vec2f(ds, M.y); }
+  }
+  return r;
+}
+// the dynamic part: the movers in the clipmap and scene_dynamic's other objects
+fn clip_dyn(p: vec3f) -> vec2f { sdf_in_map = true; let r = op_u(clip_mv(p), scene_dynamic(p)); sdf_in_map = false; return r; }
+// Material id at a ray hit p, for a ray along rd: as sdf_baked.wgsl's hit_id, on the level lv voxels.
 fn same_slope(v: vec2f, a: vec2f, z: vec2f) -> f32 {
   if (a.y == v.y && z.y == v.y) { return .5 * (a.x - z.x); }
   if (a.y == v.y) { return a.x - v.x; }
@@ -53,13 +105,14 @@ fn same_slope(v: vec2f, a: vec2f, z: vec2f) -> f32 {
   return 0.;
 }
 fn hit_id(p: vec3f, rd: vec3f) -> f32 {
-  var h: f32; var lv: i32; sdf_in_map = true; let ds = clip_dh(p, &h, &lv); let dy = scene_dynamic(p); sdf_in_map = false;
+  var h: f32; var lv: i32; let ds = clip_dh(p, &h, &lv); let dy = clip_dyn(p);
   if (dy.x < ds) { return dy.y; }
   if (lv < 0) { return 0.; }
   let b = vec3i(floor(p / su.clip_lv[lv].x - .5));
   var best = 1e9; var id = -1.; var bd = 1e9; var idn = 0.;
   for (var j = 0; j < 8; j++) {
     let c = b + vec3i(j & 1, (j >> 1) & 1, j >> 2); let v = clip_vox(lv, c);
+    if (v.y < 0.) { continue; }
     if (abs(v.x) < bd) { bd = abs(v.x); idn = v.y; }
     if (abs(v.x) >= best) { continue; }
     let ex = vec3i(1, 0, 0); let ey = vec3i(0, 1, 0); let ez = vec3i(0, 0, 1);
@@ -73,20 +126,23 @@ fn mesh_material(id: f32) -> Material {
   let m = mesh_mat(u32(id + .5));
   return Material(m.alb_rough.rgb, m.em_metal.rgb, m.alb_rough.a, m.em_metal.a);
 }
-fn map(p: vec3f) -> vec2f { sdf_in_map = true; let r = op_u(sdf_baked(p), scene_dynamic(p)); sdf_in_map = false; return r; }
-fn map_dh(p: vec3f, h: ptr<function, f32>) -> f32 {
-  var lv: i32; sdf_in_map = true; let d = min(clip_dh(p, h, &lv), scene_dynamic(p).x); sdf_in_map = false; return d;
-}
+fn map(p: vec3f) -> vec2f { return op_u(sdf_baked(p), clip_dyn(p)); }
+fn map_dh(p: vec3f, h: ptr<function, f32>) -> f32 { var lv: i32; return min(clip_dh(p, h, &lv), clip_dyn(p).x); }
 fn map_d(p: vec3f) -> f32 { var h: f32; return map_dh(p, &h); }
 fn calc_n(p: vec3f) -> vec3f {
   var h: f32; _ = map_dh(p, &h); let e = vec2f(max(.002, .35 * h), 0.);
   return grad_dir(vec3f(map_d(p + e.xyy) - map_d(p - e.xyy), map_d(p + e.yxy) - map_d(p - e.yxy), map_d(p + e.yyx) - map_d(p - e.yyx)));
 }
-// as the baked trace, with the near-surface step floor at 1/8 of the local clip level's voxel
+// as the baked trace, with the near-surface step floor at 1/8 of the local clip level's voxel: scene_dynamic is
+// re-evaluated only when its 1-Lipschitz lower bound (value at t_e minus the distance marched since) drops to the
+// static distance (VSKIP 8192: at every step)
 fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
-  var t = tmin;
+  var t = tmin; var dyn = -1e9; var t_e = tmin;
   for (var i = 0; i < 192; i++) {
-    var h: f32; let d = map_dh(ro + rd * t, &h);
+    let q = ro + rd * t; var h: f32; var lv: i32; var d = clip_dh(q, &h, &lv);
+    if ((VSKIP & 8192u) != 0u || dyn - (t - t_e) <= d) {
+      dyn = clip_dyn(q).x; t_e = t; d = min(d, dyn);
+    }
     if (d < max(.002, g_cone * t)) { return t; }
     t += max(d, min(.125 * h, d * 4.)); if (t > tmax) { return -1.; }
   }
@@ -95,14 +151,18 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
 
 // Soft-shadow helpers: static distance without its material id, dynamic (d, id), and how
 // far the long open-space steps may trust the distance.
-fn shadow_static_d(p: vec3f) -> f32 { var h: f32; var lv: i32; return clip_dh(p, &h, &lv); }
-const SH_LIP: f32 = .5;   // level seams are not 1-Lipschitz
-fn shadow_dyn(p: vec3f) -> vec2f { sdf_in_map = true; let r = scene_dynamic(p); sdf_in_map = false; return r; }
+fn shadow_static_d(p: vec3f) -> f32 { return clip_d(p); }
+const SH_LIP: f32 = 1.;   // every read bounds the distance from below (as the baked field)
+fn shadow_dyn(p: vec3f) -> vec2f { return clip_dyn(p); }
 // material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
 fn shadow_static_id(p: vec3f) -> f32 { return sdf_baked(p).y; }
 
 // Near-trace hits: the static part of map() (d, id), and the normal given the static and dynamic distances at p.
 // When the dynamic SDF (1-Lipschitz) clears the stencil, min(static, dynamic) = static at every tap: static-only taps
 // give exactly calc_n's normal without evaluating scene_dynamic six times.
-fn map_static(p: vec3f) -> vec2f { sdf_in_map = true; let r = sdf_baked(p); sdf_in_map = false; return r; }
-fn hit_normal(p: vec3f, ds: f32, dd: f32) -> vec3f { return calc_n(p); }   // per-level stencil: no shortcut
+fn map_static(p: vec3f) -> vec2f { return sdf_baked(p); }
+fn hit_normal(p: vec3f, ds: f32, dd: f32) -> vec3f {
+  var h: f32; var lv: i32; _ = clip_dh(p, &h, &lv); let e = vec2f(max(.002, .35 * h), 0.);
+  if (dd <= ds + 2.5 * e.x) { return calc_n(p); }
+  return grad_dir(vec3f(clip_d(p + e.xyy) - clip_d(p - e.xyy), clip_d(p + e.yxy) - clip_d(p - e.yxy), clip_d(p + e.yyx) - clip_d(p - e.yyx)));
+}

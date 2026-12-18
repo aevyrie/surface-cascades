@@ -1,0 +1,47 @@
+# Instance fields
+
+The scene is a set of instances: a mesh's own distance field (with material ids) placed by a rigid transform. No
+world field is baked. Fields are baked once per mesh and shared by its instances. A moving object is an instance whose
+transform changes; probes stay in world space and snap to the union of the instances. Rays never march the
+instances: the GPU composites their union into a sparse clipmap around the camera, and rays march that.
+
+## Per-mesh fields
+
+Dense grids in the mesh's frame (fields.rs): the mesh's box plus two voxels, sampled at voxel centres, all fields
+packed into one RG16Float atlas (distance, material id), read with one filtered sample. Outside its box a field reads
+max(o, |d(l)| − o) at the nearest box point l (o = |q − l|), a lower bound continuous with the inside. Voxel: the
+probes' (VOXELS_PER_PROBE per level-0 spacing), finer for small meshes. Scale is baked into the field. Each glTF part
+is sealed in its own placement (space that reaches no probe volume is solid); parts lying wholly inside one probe
+volume need no sealing and share a field per (mesh, scale).
+
+Baking (`FieldLib::add_meshes`) is CPU-only and separate from the upload (`FieldLib::gpu_data`, `FieldGpu::new`), so
+fields baked offline load into the same library.
+
+## Clipmap
+
+Levels L = 0..NL−1 (clipmap.rs, sdf_clip.wgsl): windows of 64³ bricks of 8³ voxels of h0·2^L, stored toroidally.
+Level 0's voxel is the world bake's; levels are added until one window holds every static instance. That level stays
+on them; finer ones follow the camera, re-centred by whole bricks. A scene that fits level 0's window (about 20 m at
+4 cm voxels) is held whole at the finest voxel.
+
+- Sparse: a page table (per level and brick) names a slot in a brick pool, or holds the union's distance d_c at the
+  brick's centre c. A brick gets a slot only when its centre is within half its diagonal plus the band (two voxels)
+  of a surface; elsewhere |d(p)| ≥ |d_c| − |p − c| (with d_c's sign) bounds every point of it by at least the band.
+- Slots hold 9³ voxels (the brick and its neighbours' first layer), so a trilinear read stays in one slot: a sample
+  is one page read and one filtered read, at the finest level whose window holds the point.
+- Composite (clip_composite.wgsl): one workgroup per brick, each voxel the least of the instances listed for the
+  brick (those whose boxes come within the cap, ten voxels, found through a BVH over the static instance boxes, plus
+  the rigid movers), clamped to the cap; the material id is the nearest instance's.
+- Incremental: a frame recomposites only the bricks a scrolled window enters and those within the cap of a moved
+  mover's old or new bounding sphere. An empty brick away from those keeps a d_c from an earlier frame; a mover that
+  moved since is bounded by its sphere there (sdf_clip.wgsl `clip_movers_bound`).
+- Memory: the page table is 64³·NL·8 bytes; the pool's capacity is twice the bricks the start needs.
+
+Skinned meshes stay out of the clipmap: their segments are read through the skin volume (scene_dynamic), as with the
+baked world field.
+
+## Correctness
+
+Every read bounds the union's distance from below: stored voxels are the union up to the f16 and trilinear error
+(clamped to the cap) and empty pages a 1-Lipschitz bound. Beyond the coarsest window, which holds every static instance, a read is the distance to the window. Hit ids and
+materials read the stored voxels as the baked field's do.
