@@ -251,10 +251,14 @@ the other side of a wall or of the mover itself. A probe that lies inside anothe
 where it overlaps the wall, a box's underside on the floor) is buried: its rays would start inside that solid, so
 neither lookups nor the mover's finer levels read it. So with world probes inside a moving object (a closed door
 over the floor's probes): lookups skip them, decided each time the probe integrates. A mover that reflects nothing
-(every material black, such as a moving sphere light) gets no probes: its radiance is its emission. Only movers in
-view update; mover level j updates every 2^max(j, L) frames, with L the world level whose range R·2ᴸ (Scheduling
-and time, for the mover's level-0 spacing) reaches the mover's bounding sphere: a far mover's probes update as
-often as the world probes that would light it there.
+(every material black, such as a moving sphere light) gets no probes: its radiance is its emission.
+
+A mover is read, by pixels and by ray hits on it, at one level: L, the world level whose range R·2ᴸ (Scheduling and
+time, for the mover's level-0 spacing) reaches the mover's bounding sphere, at most its top level. That is the
+spacing the world serves at that distance. Its levels below L are neither traced nor read, and level j ≥ L updates
+every 2^max(j, L) frames. Only movers in view update; one coming into view, or read at a finer level than it kept
+current, updates every level it traces at once, without history. Out of view it stays read at the finest level it
+kept current, or coarser as it recedes.
 
 **Skinned meshes** (glTF skins, `skin.rs`) are drawn and lit, but take no part in the light transport. The raster
 pass skins them in the vertex stage (`raster.wgsl` `vs_skin`): each vertex is Σ wⱼ Mⱼ v with Mⱼ the joint's world

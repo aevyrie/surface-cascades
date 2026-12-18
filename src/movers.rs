@@ -12,7 +12,8 @@
 //! 2. cascade: all levels in one dispatch, r0 * 2^j directions per side in the OBJECT frame; misses take the level
 //!    above's merged radiance (mover level j + 1 through seams, or the world parents), read from the previous frame
 //!    (ping-pong buffers); temporal blend (reset when bounce/light or a mover's on-state changes);
-//! 3. irradiance: cosine irradiance about the local normal + L1 SH (local frame) per level-0 probe.
+//! 3. irradiance: cosine irradiance about the local normal + L1 SH (local frame) per probe of the level the mover is
+//!    read at (its LOD level, `schedule`).
 //! They feed only pixels: the viewer's `irr_at` ends in `mover_irr` (shaders/mover_lookup.wgsl), and the near
 //! trace defers mover pixels to it (`mover_at`). Solver passes see the identity stub (lookup.wgsl).
 
@@ -132,8 +133,9 @@ pub fn place(scene: &Scene, extra: &[crate::sdf::MoverSdf], nl: usize) -> MoverI
     out
 }
 
-/// GPU side. Mover probes share the world probes' arrays: local pos / normal follow them in g_pn, level-0 irradiance
-/// follows theirs in g_irr (the solver allocates both from `pn_at` / `irr_at`).
+/// GPU side. Mover probes share the world probes' arrays: local pos / normal follow them in g_pn, irradiance (every
+/// level's probes, written for the level each mover is read at) follows theirs in g_irr (the solver allocates both from
+/// `pn_at` / `irr_at`).
 pub struct MoverGpu {
     pub u: wgpu::Buffer,
     /// 8 vec4 per probe (slot 0 = world pos, w = mover): also the overlay's position source
@@ -143,7 +145,7 @@ pub struct MoverGpu {
     cur: usize,
     /// radiance texels, all levels
     texels: u32,
-    /// level-0 probes (pixels, overlay, irradiance)
+    /// level-0 probes (the overlay)
     pub m: u32,
     /// probes of all levels
     m_all: u32,
@@ -153,6 +155,8 @@ pub struct MoverGpu {
     spheres: Vec<(Vec3, f32)>,
     /// per mover: inside the view frustum last frame
     seen: Vec<bool>,
+    /// per mover: the finest level whose radiance is current (the levels below it are not traced)
+    fine: Vec<i32>,
     last_key: Option<Vec<i32>>,
     pub active: bool,
     passes: Option<Passes>,
@@ -198,7 +202,7 @@ impl MoverGpu {
             uni.lv[j] = [first, count, rad_n as u32, r];
             rad_n += count as u64 * (r * r) as u64;
         }
-        uni.a = [mi.grids.len() as u32, 0, 0, m];
+        uni.a = [mi.grids.len() as u32, 0, 0, 0];
         uni.c = [1, r0, mi.levels.len() as u32, m_all];
         uni.off = [pn_at, irr_at, 0, 0];
         let n = m_all.max(1) as u64;
@@ -213,6 +217,7 @@ impl MoverGpu {
             uni,
             poses: mi.poses.clone(),
             seen: vec![false; spheres.len()],
+            fine: vec![0; spheres.len()],
             spheres,
             last_key: None,
             active: false,
@@ -280,7 +285,11 @@ impl MoverGpu {
     /// Camera-relative LOD as the world's (lod.rs): `lod_r` is the distance where the world's level-0 spacing `s0`
     /// projects to lodPx pixels (None: LOD off), so a mover's level-0 spacing s does at R = lod_r · s / s0. At a
     /// distance d from its bounding sphere the world serves a pixel from level L = ceil(log2(d / R)), which updates
-    /// every 2^L frames; every mover level below L updates that often too (info.x = L, at most MAX_LOD).
+    /// every 2^L frames (info.x = L, at most MAX_LOD). The mover is read at its level min(L, top) (mover_common.wgsl
+    /// mv_lv): the levels below it are neither traced nor read, and the levels from it up update every 2^max(j, L)
+    /// frames. A mover in view whose read level drops below the finest level it kept current updates from the new
+    /// level at once, without history, as on coming into view; out of view nothing updates, so it stays read at the
+    /// finest level it kept current or coarser.
     #[allow(clippy::too_many_arguments)]
     pub fn schedule(&mut self, queue: &wgpu::Queue, eye: Vec3, rt: Vec3, up: Vec3, fw: Vec3, tan_h: f32, aspect: f32, lod: Option<(f32, f32)>) {
         if !self.active {
@@ -294,12 +303,16 @@ impl MoverGpu {
             let rot = Mat3::from_cols(Vec3::from_slice(&self.uni.rot[i][0][..3]), Vec3::from_slice(&self.uni.rot[i][1][..3]), Vec3::from_slice(&self.uni.rot[i][2][..3]));
             let d = p + rot * c - eye;
             let vis = planes.iter().all(|n| n.dot(d) >= -(r + margin));
-            self.uni.info[i][0] = lod.map_or(0, |(lod_r, s0)| {
+            let l = lod.map_or(0, |(lod_r, s0)| {
                 let range = lod_r * self.uni.grid[i * MAXL][3] / s0;
                 ((d.length() - r).max(0.0) / range).log2().ceil().clamp(0.0, MAX_LOD as f32) as i32
             });
+            let read = l.min(self.uni.c[2] as i32 - 1);
+            let back = vis && (!self.seen[i] || read < self.fine[i]);
+            self.fine[i] = if vis { read } else { self.fine[i].max(read) };
+            self.uni.info[i][0] = if vis { l } else { l.max(self.fine[i]) };
             self.uni.info[i][2] = vis as i32;
-            self.uni.info[i][3] = (vis && !self.seen[i]) as i32;
+            self.uni.info[i][3] = back as i32;
             self.seen[i] = vis;
         }
         self.uni.c[0] = self.uni.c[0].wrapping_add(1);
@@ -323,6 +336,6 @@ impl MoverGpu {
         pass.set_pipeline(&irr_pipe);
         pass.set_bind_group(0, g0_irr, &[]);
         pass.set_bind_group(1, &p.irr_bg[self.cur], &[]);
-        dispatch_1d(&mut pass, self.m);
+        dispatch_1d(&mut pass, self.m_all);
     }
 }

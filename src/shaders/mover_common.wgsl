@@ -6,8 +6,8 @@ struct MoverU {
   rot: array<mat3x3f, 8>,     // world-from-local rotation
   grid: array<vec4f, 32>,     // [mover * MAXML + level]: local grid min, spacing
   dims: array<vec4i, 32>,     // [mover * MAXML + level]: nx, ny, nz, cell offset
-  info: array<vec4i, 8>,      // LOD level, active, in view (movers.rs schedule), just came into view
-  a: vec4u,                   // number of movers, viewer lookups on, contact on, level-0 probes
+  info: array<vec4i, 8>,      // LOD level, active, in view, update without history (movers.rs schedule)
+  a: vec4u,                   // number of movers, viewer lookups on, contact on, -
   b: vec4f,                   // contact range, temporal, fresh, -
   c: vec4u,                   // frame, r0, number of mover levels, probes of all levels
   lv: array<vec4u, 4>,        // per level: first probe, probe count, first radiance texel, r (directions per side)
@@ -23,5 +23,8 @@ fn mv_cell(m: i32, j: i32, c: vec3i) -> i32 {
   if (any(c < vec3i(0)) || any(c >= D.xyz)) { return -1; }
   return g_index(lvl.num.z + D.w + c.x + D.x * (c.y + D.y * c.z));
 }
-// level-0 probe k's data i (g_irr after the world probes, 5 per probe): cosine irradiance + L1 SH (local)
+// probe k's data i (g_irr after the world probes, 5 per probe): cosine irradiance + L1 SH (local); written for the
+// probes of the level their mover is read at (mover_irr.wgsl)
 fn mv_dat(k: i32, i: i32) -> vec4f { return g_irr[(i32(mu.off.y) + k) * 5 + i]; }
+// the level mover m is read at: its LOD level, at most its top level (movers.rs schedule). Below it nothing is traced.
+fn mv_lv(m: i32) -> i32 { return min(mu.info[m].x, i32(mu.c.z) - 1); }

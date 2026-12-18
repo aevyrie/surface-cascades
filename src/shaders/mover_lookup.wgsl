@@ -1,14 +1,14 @@
 // Viewer-side mover lookups; replaces the stub in lookup.wgsl for the viewer only.
-// Irradiance at local point pl / normal nl from mover m's probes. sh=false: like irr_lv (cosine irradiance about
-// the probe normal, normal-similarity² × trilinear × plane test); sh=true: L1 SH at nl, trilinear × front-of-point. Buried
-// probes (mover_irr.wgsl) are skipped.
+// Irradiance at local point pl / normal nl from mover m's probes of the level it is read at (mv_lv). sh=false: like
+// irr_lv (cosine irradiance about the probe normal, normal-similarity² × trilinear × plane test); sh=true: L1 SH at nl,
+// trilinear × front-of-point. Buried probes (mover_irr.wgsl) are skipped.
 fn mv_irr(m: i32, pl: vec3f, nl: vec3f, sh: bool, wr: ptr<function, f32>) -> vec3f {
-  let s = mu.grid[m * MAXML].w;
-  let g = (pl - mu.grid[m * MAXML].xyz) / s - .5; let b = vec3i(floor(g)); let f = g - floor(g);
+  let lv = mv_lv(m); let G = mu.grid[m * MAXML + lv]; let s = G.w;
+  let g = (pl - G.xyz) / s - .5; let b = vec3i(floor(g)); let f = g - floor(g);
   var acc = vec3f(0.); var ws = 0.; *wr = 0.;
   for (var j = 0; j < 8; j++) {
     let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
-    let k = mv_cell(m, 0, b + o); if (k < 0 || mv_dat(k, 0).w > .5) { continue; }
+    let k = mv_cell(m, lv, b + o); if (k < 0 || mv_dat(k, 0).w > .5) { continue; }
     let pp = mv_loc(2 * k).xyz; let pn = mv_loc(2 * k + 1).xyz;
     let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
     if (sh) {

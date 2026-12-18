@@ -47,8 +47,9 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
   per-part brick fields baked ahead of time; the analytic furnace test is traced exactly. Primary visibility for
   meshes is rasterized.
 - **Moving objects** carry their own object-space cascades (`movers.rs`): probe levels with the world cascade's
-  spacing ratios, directions and intervals, the top one merging into the world level above it. Level 0 is used for
-  every lookup on the mover, including cascade ray hits, so a bright mover doesn't light itself through world probes.
+  spacing ratios, directions and intervals, the top one merging into the world level above it. Every lookup on the
+  mover, including cascade ray hits, reads its own probes (so a bright mover doesn't light itself through world
+  probes), at the level the world's camera-relative LOD serves at its distance; the levels below it are not traced.
 - **Skinned meshes** (glTF skins, `skin.rs`) are rasterized with linear-blend skinning from the joint matrices of
   Bevy's animation and lit like any surface; they are in no distance field and have no probes, so they cast no
   shadow and add no bounce (`docs/ALGORITHM.md`, E12).

@@ -8,7 +8,8 @@
 // bright sources (a ceiling light hit or missed by a single ray) and neighbouring probes jump.
 // Mover levels read the level above from the previous frame (ping-pong buffers): one dispatch instead of one per
 // level (each is small and latency-bound); far-field changes reach level 0 within J frames. Temporal blend. Only movers
-// in view update (movers.rs schedule), and level j every 2^max(j, L) frames, L the mover's camera-relative LOD level.
+// in view update (movers.rs schedule), from the level they are read at (mv_lv) up, and level j every 2^max(j, L)
+// frames, L the mover's camera-relative LOD level.
 @group(1) @binding(0) var<storage, read> link: array<vec4f>;
 @group(1) @binding(1) var<storage, read> mv_prev: array<vec4f>;          // last frame's radiance
 @group(1) @binding(2) var<storage, read_write> mv_rad: array<vec4f>;
@@ -50,11 +51,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let uv = vec2f(f32(t0 % r), f32(t0 / r)) + .5; let rf = f32(r);
   let p0 = link[8 * k];
   let m = i32(p0.w + .5); let R = mu.rot[m]; let P = p0.xyz;
+  // the levels below the one the mover is read at (mv_lv) are not traced
+  if (j < mv_lv(m)) { mv_rad[ia] = mv_prev[ia]; return; }
   // a buried probe (link pass) has no radiance: its rays would start inside another solid
   if (link[8 * k + 7].x > .5) { mv_rad[ia] = vec4f(0.); return; }
   // a mover out of view keeps its radiance; level j updates every 2^max(j, L) frames (the world cascade's default
-  // rate; L: the mover's LOD level, movers.rs schedule), round robin over its probes; a mover just back in view
-  // updates every level, without history
+  // rate; L: the mover's LOD level, movers.rs schedule), round robin over its probes; a mover just back in view, or
+  // read at a finer level than it kept current, updates every level it is traced at, without history
   let back = mu.info[m].w != 0;
   let e = u32(max(j, mu.info[m].x));
   if (mu.info[m].z == 0 || (!back && (u32(k) + mu.c.x) % (1u << e) != 0u)) { mv_rad[ia] = mv_prev[ia]; return; }

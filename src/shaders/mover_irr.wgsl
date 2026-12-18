@@ -1,5 +1,6 @@
 // Mover pass 3: per-probe integration in the local frame (same weights as irradiance.wgsl): cosine irradiance about
-// the local normal + L1 SH (local directions), 5 vec4 per probe into g_irr after the world probes (group 0 binds a dummy for g_irr).
+// the local normal + L1 SH (local directions), 5 vec4 per probe into g_irr after the world probes (group 0 binds a
+// dummy for g_irr), for the probes of the level their mover is read at (mv_lv).
 // Slot 0's w: 1 for a buried probe (inside another solid: the link pass's test), which lookups skip
 // (mover_lookup.wgsl), else 0.
 @group(1) @binding(0) var<storage, read> mv_rad_in: array<vec4f>;
@@ -8,8 +9,11 @@
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let k = i32(flat_id(gid, nwg));
-  if (u32(k) >= mu.a.w) { return; }
-  let n = mv_loc(2 * k + 1).xyz; let r = i32(mu.c.y); let base = k * r * r;
+  if (u32(k) >= mu.c.w) { return; }
+  let ln = mv_loc(2 * k + 1); let n = ln.xyz; let lp = mv_loc(2 * k); let m = i32(lp.w + .5);
+  let j = i32(ln.w + .5);
+  if (j != mv_lv(m)) { return; }
+  let LV = mu.lv[j]; let r = i32(LV.w); let base = i32(LV.z) + (k - i32(LV.x)) * r * r;
   var E0 = vec3f(0.); var E1 = vec3f(0.); var Ex = vec3f(0.); var Ey = vec3f(0.); var Ez = vec3f(0.);
   var W0 = 0.; var W1 = 0.;
   for (var y = 0; y < r; y++) {
@@ -23,7 +27,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     }
   }
   let o = (i32(mu.off.y) + k) * 5;
-  let lp = mv_loc(2 * k); let m = i32(lp.w + .5);
   let buried = map(mu.pos[m].xyz + mu.rot[m] * lp.xyz).x < 0.;
   mv_out[o] = vec4f(select(vec3f(0.), E0 * PI / W0, W0 > 0.), select(0., 1., buried));
   let s = 4. * PI / W1;

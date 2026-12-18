@@ -635,11 +635,11 @@ impl Solver {
         let mut pn_all = pos_all;
         pn_all.extend_from_slice(&nrm_all);
         pn_all.extend(init.mesh_mats.iter().flat_map(|m| [[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]]]));
-        // mover probes follow in g_pn (local pos / normal) and g_irr (level-0 irradiance): see movers.rs
+        // mover probes follow in g_pn (local pos / normal) and g_irr (irradiance, every level): see movers.rs
         let mover_pn_at = pn_all.len() as u32;
         let mover_irr_n = init.movers.as_ref().map_or(0, |m| {
             pn_all.extend_from_slice(&m.loc);
-            m.probes0()
+            m.probes()
         });
         let pos = storage_init(device, "pos+nrm+mats", &pn_all);
         let irr = storage_zeroed(device, "probe data", (n_total + mover_irr_n) as u64 * 5 * 16);
