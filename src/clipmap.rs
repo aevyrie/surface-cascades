@@ -823,6 +823,16 @@ fn page_index(b: IVec3) -> usize {
     (s.x + NB * (s.y + NB * s.z)) as usize
 }
 
+/// The box of brick b's voxel centres (with its neighbours' first layer, as its slot holds them) at voxel h.
+fn brick_box(b: IVec3, h: f32) -> (Vec3, Vec3) {
+    ((b.as_vec3() * 8.0 + 0.5) * h, (b.as_vec3() * 8.0 + 8.5) * h)
+}
+
+/// From p to the box (0 inside it).
+fn box_dist(p: Vec3, (lo, hi): (Vec3, Vec3)) -> f32 {
+    (p - p.clamp(lo, hi)).length()
+}
+
 /// world dense sample j's element of Level::dense (toroidal), x fastest
 fn dense_index(j: IVec3) -> usize {
     let s = j.rem_euclid(IVec3::splat(DENSE));
@@ -887,7 +897,10 @@ impl Clip {
                 for z in lo.z..=hi.z {
                     for y in lo.y..=hi.y {
                         for x in lo.x..=hi.x {
-                            add(IVec3::new(x, y, z), false, &mut out);
+                            let b = IVec3::new(x, y, z);
+                            if box_dist(ctr, brick_box(b, lv.h)) <= rad + reach {
+                                add(b, false, &mut out);
+                            }
                         }
                     }
                 }
@@ -905,8 +918,9 @@ impl Clip {
     fn classify(&self, lib: &FieldLib, rigid: &[Rigid], d: &Dirty) -> (Option<Static>, Vec<i32>) {
         let h = self.levels[d.li].h;
         let cap = CAP * h;
-        let (lo, hi) = ((d.b.as_vec3() * 8.0 + 0.5) * h - cap, (d.b.as_vec3() * 8.0 + 8.5) * h + cap);
-        let movers = rigid.iter().filter(|m| (m.ctr + m.rad).cmpge(lo).all() && (m.ctr - m.rad).cmple(hi).all()).map(|m| m.inst as i32).collect();
+        let bx = brick_box(d.b, h);
+        let movers = rigid.iter().filter(|m| box_dist(m.ctr, bx) <= m.rad + cap).map(|m| m.inst as i32).collect();
+        let (lo, hi) = (bx.0 - cap, bx.1 + cap);
         if !d.stat {
             return (None, movers);
         }
