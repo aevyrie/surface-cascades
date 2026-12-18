@@ -95,15 +95,6 @@ def link_new(name, me):
     return ob
 
 
-def baked_mesh(o, M):
-    """a copy of o's mesh with M applied to its vertices (winding kept outward under a mirror)"""
-    me = o.data.copy()
-    me.transform(M)
-    if M.determinant() < 0:
-        me.flip_normals()
-    return me
-
-
 def join(name, obs):
     bpy.ops.object.select_all(action="DESELECT")
     for o in obs:
@@ -182,7 +173,7 @@ movers = []
 for k, name in MOVERS.items():
     t0, r0, _ = poses[k][0]
     node0 = Matrix.LocRotScale(t0, r0, None)
-    parts = [link_new(name, baked_mesh(o, node0.inverted() @ G @ o.matrix_world)) for o in groups[k]]
+    parts = [link_new(name, S.mesh_copy(o, node0.inverted() @ G @ o.matrix_world)) for o in groups[k]]
     ob = join(name, parts)
     ob.rotation_mode = "QUATERNION"
     prev = None
@@ -195,7 +186,7 @@ for k, name in MOVERS.items():
         ob.keyframe_insert("rotation_quaternion", frame=f)
     movers.append(ob)
 
-statics = [(o.name, link_new("static", baked_mesh(o, G @ o.matrix_world))) for o in static]
+statics = [(o.name, link_new("static", S.mesh_copy(o, G @ o.matrix_world))) for o in static]
 
 # ---- the skin: one skinned mesh, the armature at metres
 arm = bpy.data.objects["Armature"]
