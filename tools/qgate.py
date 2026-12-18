@@ -104,8 +104,9 @@ CYCLES_PILOT = 1024
 CYCLES_NOISE = 0.05
 CYCLES_MAX_SPP = 65536
 # Each Cycles render is one GPU slot (at most 15 s, tools/gpuq_blender.py), so the samples are rendered in passes: the
-# first of CYCLES_FIRST_PASS samples, the later ones sized from the slowest pass so far to take CYCLES_PASS_S
-CYCLES_FIRST_PASS = 128
+# first session's of CYCLES_FIRST_PASS samples (small enough for the slowest scenes: zoo's glossy station takes up to
+# 15 s for 128), the later ones sized from the slowest pass so far to take CYCLES_PASS_S
+CYCLES_FIRST_PASS = 32
 CYCLES_PASS_S = 8.0
 GPUQ_BLENDER = os.path.join(ROOT, "tools", "gpuq_blender.py")
 
