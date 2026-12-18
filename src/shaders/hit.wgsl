@@ -15,14 +15,15 @@ fn trace_i(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32, q: ptr<function, vec3f>) 
   let t = trace(ro, rd, tmin, tmax); *q = ro + rd * max(t, 0.); return t;
 }
 // Outgoing radiance back along the ray rd at its hit: emission (minus direct lights) + hit_albedo / π × (direct light
-// + bounce). Points inside solid (from trace_i) are first pushed back onto the nearest surface.
+// + bounce). Points inside solid (from trace_i) are first pushed back onto the nearest surface. The normal reads the
+// static part alone where the dynamic part provably clears its stencil (hit_normal).
 fn shade_hit(q0: vec3f, rd: vec3f) -> vec3f {
   var q = q0;
   for (var i = 0; i < 4; i++) { let d = map(q).x; if (d > -.003) { break; } q -= calc_n(q) * d; }
-  let m = map(q); let mat = material(q, m.y);
+  let ms = map_static(q); let md = shadow_dyn(q); let m = op_u(ms, md); let mat = material(q, m.y);
   var L = select(mat.em, vec3f(0.), is_direct_light(m.y));
   if (dot(mat.alb, mat.alb) > 0.) {
-    let n = calc_n(q);
+    let n = hit_normal(q, ms.x, md.x);
     var E = hit_direct(q, n);
     if (frame.bounce != 0u) {
       // LOD: lodHit 'c0' reads cascade-0 irradiance everywhere (stale outside its range)
