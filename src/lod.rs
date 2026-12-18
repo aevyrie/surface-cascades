@@ -16,9 +16,9 @@
 //! feedback: each shows up as a change in the probes it reaches, and wakes their readers.
 //! A slice updates at its deadline only: its trace is deterministic (no rotating samples), so refreshing a slice
 //! whose inputs did not change repeats its last result, and the GPU time is what the schedule requires.
-//! Moving objects (`mark_moved`): a slice with a direction whose own interval can meet an object that moved since the
-//! last frame updates in the frame it moved, whatever its deadline; the change then reaches the probes that merge it
-//! through the rule above.
+//! Moving objects (`mark_moved`): the texels whose ray over its interval can meet an object that moved since the last
+//! frame update in the frame it moved, whatever their slice's deadline, in runs of SUB_TEXELS (sub-units, a list of
+//! their own); the change then reaches the probes that merge them through the rule above.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -30,6 +30,8 @@ const HOLD: u32 = 16;
 const LATENCY: u32 = 4;
 /// most texels per slice: one compute workgroup (cascade.wgsl) holds whole slices
 const SLICE: u32 = 64;
+/// Texels per sub-unit: what a moving object updates (mark_moved), a run of consecutive texels within a slice.
+pub const SUB_TEXELS: u32 = 8;
 /// Slices per probe of an r × r map (level i: r = 4·2^i): at most SLICE texels each, and at least r/4 = 2^i, the level's
 /// period at rate 2. Slot u + frame then puts slice s of every probe of a level on the same frame, so each frame
 /// refreshes the same share of every probe: neighbouring probes never differ in age, which under changing light would
@@ -68,12 +70,13 @@ pub struct LodGrid {
     upl: u32,
     useen: Vec<[u32; 2]>,
     upd: Vec<u32>,
-    /// per slice: the LOD frame + 1 a moving object last came within its reach (mark_moved)
-    forced: Vec<u32>,
-    /// the level's interval [start, end) (set_shell), and per direction cell (DIR_CELLS² octahedral cells) and slice
-    /// the angle from the cell's centre to the slice's nearest texel centre, less the cell's and the texels' angular radii
-    shell: (f32, f32),
-    ang: Vec<f32>,
+    /// the LOD frame + 1 a moving object last came within reach (mark_moved): per probe of its near field, per sub-unit
+    /// (SUB_TEXELS texels; sub_pp per probe) of its rays
+    near_forced: Vec<u32>,
+    sub_forced: Vec<u32>,
+    sub_pp: u32,
+    /// the level's rays (set_shells), for mark_moved
+    shell: Option<Shell>,
     /// probes scheduled as needed / not needed on the last frame (stats)
     pub n_need: usize,
     pub n_direct: usize,
@@ -85,18 +88,18 @@ pub struct LodGrid {
 /// chunk edge in cells
 const CHUNK: usize = 8;
 
-/// Direction cells per side of mark_moved's angle tables (at most twice the level's octahedral resolution).
-const DIR_CELLS: u32 = 64;
+/// How far past a moving object's bounding sphere a trace can still read it: the hit tolerance (hit.wgsl trace) and
+/// the field's reach past the triangles, with margin.
+const MOVED_TOL: f32 = 0.01;
 
-/// Octahedral map (lookup.wgsl oct_enc): unit direction -> e in [-1, 1]².
-fn oct_enc(v: [f32; 3]) -> [f32; 2] {
-    let l = v[0].abs() + v[1].abs() + v[2].abs();
-    let (x, y, z) = (v[0] / l, v[1] / l, v[2] / l);
-    if z >= 0.0 {
-        return [x, y];
-    }
-    let s = |a: f32| if a >= 0.0 { 1.0 } else { -1.0 };
-    [(1.0 - y.abs()) * s(x), (1.0 - x.abs()) * s(y)]
+/// A level's rays as cascade.wgsl traces them (thin rays, CASC_CONE 0): per texel (row-major, slice u holding texels
+/// [u span, (u + 1) span)) its direction; per slice and per sub-unit the cone holding their directions.
+struct Shell {
+    start: f32,
+    end: f32,
+    dirs: Vec<[f32; 3]>,
+    cones: Vec<([f32; 3], f32)>,
+    sub_cones: Vec<([f32; 3], f32)>,
 }
 
 /// Octahedral map (common.wgsl oct_dec): e in [-1, 1]² -> unit direction.
@@ -149,12 +152,14 @@ pub struct Lod {
 }
 
 /// Per-frame work: per level a segment (offset, count) of (slice << 2 | needed << 1 | fresh) entries in `list` (slice
-/// = probe · slices per probe + slice; level 0 has one per probe), then the level-0 irradiance entries (global index
-/// << 1), then near-field entries for levels >= 1 (global index << 1).
+/// = probe · slices per probe + slice; level 0 has one per probe), then per level a segment of sub-unit entries
+/// (sub-unit << 2 | needed << 1 | fresh; sub-unit = probe · sub-units per probe + sub-unit, of SUB_TEXELS texels),
+/// then the level-0 irradiance entries (global index << 1), then near-field entries for levels >= 1 (global index << 1).
 pub struct LodWork {
     /// the value shaders stamp into the contribution marks this frame
     pub stamp: u32,
     pub seg: Vec<(u32, u32)>,
+    pub sub: Vec<(u32, u32)>,
     pub irr: (u32, u32),
     pub near: (u32, u32),
     pub list: Vec<u32>,
@@ -193,9 +198,10 @@ impl Lod {
                     upl,
                     useen: vec![[0; 2]; n * upl as usize],
                     upd: vec![0; n * upl as usize],
-                    forced: vec![0; n * upl as usize],
-                    shell: (0.0, 0.0),
-                    ang: vec![],
+                    near_forced: vec![0; n],
+                    sub_forced: vec![],
+                    sub_pp: 0,
+                    shell: None,
                     n_need: 0,
                     n_direct: 0,
                     n_changed: 0,
@@ -248,98 +254,113 @@ impl Lod {
             g.was_need[k] = true;
             g.useen[k * upl..(k + 1) * upl].fill([0; 2]);
             g.upd[k * upl..(k + 1) * upl].fill(0);
-            g.forced[k * upl..(k + 1) * upl].fill(0);
+            g.near_forced[k] = 0;
+            let spp = g.sub_pp as usize;
+            g.sub_forced[k * spp..(k + 1) * spp].fill(0);
         }
         self.last_cam = None;
     }
 
-    /// Entry e's interval [start, end) and octahedral resolution r (solver.rs CascadeInfo), for `mark_moved`.
-    pub fn set_shell(&mut self, e: usize, start: f32, end: f32, r: u32) {
-        let g = &mut self.grids[e];
-        g.shell = (start, end);
-        // texel directions, row-major as cascade.wgsl numbers them (slice u: texels [u span, (u + 1) span))
-        let centre = |i: f32, n: u32| i / n as f32 * 2.0 - 1.0;
-        let dot = |a: [f32; 3], b: [f32; 3]| (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).clamp(-1.0, 1.0);
-        // a cell's direction and angular radius: the largest angle to its corners and edge midpoints
-        let cell = |c: u32, n: u32| {
-            let (x, y) = ((c % n) as f32, (c / n) as f32);
-            let a = oct_dec([centre(x + 0.5, n), centre(y + 0.5, n)]);
-            let mut rad = 0.0f32;
-            for (dx, dy) in [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (0.0, 0.5), (1.0, 0.5), (0.0, 1.0), (0.5, 1.0), (1.0, 1.0)] {
-                rad = rad.max(dot(a, oct_dec([centre(x + dx, n), centre(y + dy, n)])).acos());
-            }
-            (a, rad)
-        };
-        let texels: Vec<([f32; 3], f32)> = (0..r * r).map(|j| cell(j, r)).collect();
-        let span = (r * r / g.upl) as usize;
-        let q = (2 * r).min(DIR_CELLS);
-        g.ang = (0..q * q)
-            .flat_map(|c| {
-                let (a, ra) = cell(c, q);
-                texels
-                    .chunks(span)
-                    .map(|sl| {
-                        let cmax = sl.iter().map(|t| dot(t.0, a)).fold(-1.0f32, f32::max);
-                        let rt = sl.iter().map(|t| t.1).fold(0.0f32, f32::max);
-                        // less a small slack: the edge samples bound the cells' radii only approximately
-                        cmax.acos() - rt - ra - 0.01
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+    /// Per entry its interval [start, end) and octahedral resolution r (solver.rs CascadeInfo), for `mark_moved`.
+    pub fn set_shells(&mut self, sh: &[(f32, f32, u32)]) {
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let dir = |x: u32, y: u32, n: u32| oct_dec([(x as f32 + 0.5) / n as f32 * 2.0 - 1.0, (y as f32 + 0.5) / n as f32 * 2.0 - 1.0]);
+        for (e, &(start, end, r)) in sh.iter().enumerate() {
+            let dirs: Vec<[f32; 3]> = (0..r * r).map(|j| dir(j % r, j / r, r)).collect();
+            let g = &mut self.grids[e];
+            let span = (r * r / g.upl) as usize;
+            assert!(span % SUB_TEXELS as usize == 0, "r = {r}: a slice holds whole sub-units");
+            // the cone holding a run of directions: their mean's axis, the largest angle from it
+            let cone = |sl: &[[f32; 3]]| {
+                let m = sl.iter().fold([0.0; 3], |a, w| [a[0] + w[0], a[1] + w[1], a[2] + w[2]]);
+                let l = dot(m, m).sqrt();
+                if l < 1e-3 * sl.len() as f32 {
+                    return ([0.0, 0.0, 1.0], std::f32::consts::PI);
+                }
+                let ax = [m[0] / l, m[1] / l, m[2] / l];
+                (ax, sl.iter().map(|w| dot(ax, *w).clamp(-1.0, 1.0).acos()).fold(0.0, f32::max) + 1e-4)
+            };
+            let cones = dirs.chunks(span).map(cone).collect();
+            let sub_cones = dirs.chunks(SUB_TEXELS as usize).map(cone).collect();
+            g.sub_pp = r * r / SUB_TEXELS;
+            g.sub_forced = vec![0; g.pos.len() * g.sub_pp as usize];
+            g.shell = Some(Shell { start, end, dirs, cones, sub_cones });
+        }
     }
 
     /// Moving objects this frame: per object a sphere holding it at this frame's pose and the last frame's (its bounding
-    /// sphere grown by how far any of its points moved). Every slice of every probe with a texel whose own interval
-    /// can meet one (the sphere crosses the interval's shell around the probe, and the texel's direction lies within
-    /// the sphere's angular radius of its centre) updates this frame (`schedule`), and so does the first slice of a
-    /// probe whose near field (inside its interval's start) it reaches. Call before `schedule`.
+    /// sphere grown by how far any of its points moved). Every sub-unit of every active probe with a texel whose ray
+    /// over its interval [start, end) can meet one (within MOVED_TOL) updates this frame (`schedule`), and so does
+    /// the near field (inside its interval's start) of a probe it reaches. The seams a texel traces at its interval's
+    /// ends (to its parents' starts, for its children) are a probe spacing long: a moving object there reaches the
+    /// texel through the change rule, as a parent's change does. Call after `update_active`, before `schedule`.
     pub fn mark_moved(&mut self, spheres: &[([f32; 3], f32)]) {
+        if spheres.is_empty() {
+            return;
+        }
         let stamp = self.frame + 1;
+        let epoch = self.epoch;
+        let pi = std::f32::consts::PI;
+        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let axpy = |a: [f32; 3], w: [f32; 3], t: f32| [a[0] - w[0] * t, a[1] - w[1] * t, a[2] - w[2] * t];
+        // whether a cone (axis, half-angle) holds a direction within lim of un
+        let near_cone = |(ax, half): ([f32; 3], f32), un: [f32; 3], lim: f32| half + lim >= pi || dot(ax, un) >= (half + lim).cos();
         for g in &mut self.grids {
-            let (start, end) = g.shell;
-            if g.ang.is_empty() {
-                continue;
-            }
+            let Some(sh) = &g.shell else { continue };
             let upl = g.upl as usize;
-            let q = ((g.ang.len() / upl) as f32).sqrt().round() as usize;
-            for &(c, rad) in spheres {
-                // chunks within reach of the shell's outside
-                let reach = end + rad + g.s;
-                let lo: Vec<i64> = (0..3).map(|a| ((c[a] - reach - g.min[a]) / g.cs).floor().max(0.0) as i64).collect();
-                let hi: Vec<i64> = (0..3).map(|a| (((c[a] + reach - g.min[a]) / g.cs).floor() as i64).min(g.cd[a] as i64 - 1)).collect();
-                for cz in lo[2]..=hi[2] {
-                    for cy in lo[1]..=hi[1] {
-                        for cx in lo[0]..=hi[0] {
-                            let ch = cx as usize + g.cd[0] * (cy as usize + g.cd[1] * cz as usize);
-                            for t in g.cstart[ch]..g.cstart[ch + 1] {
-                                let k = g.order[t as usize] as usize;
-                                let p = g.pos[k];
-                                let v = [c[0] - p[0], c[1] - p[1], c[2] - p[2]];
-                                let d = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                                if d - rad >= end {
+            let spp = g.sub_pp as usize;
+            let sps = spp / upl;
+            let nt = SUB_TEXELS as usize;
+            // chunks within reach of any sphere from the rays' ends (probes lie within their cells), each scanned once
+            let reach = sh.end + MOVED_TOL + g.s;
+            let lo: Vec<i64> = (0..3)
+                .map(|a| spheres.iter().map(|&(c, r)| ((c[a] - r - reach - g.min[a]) / g.cs).floor()).fold(f32::INFINITY, f32::min).max(0.0) as i64)
+                .collect();
+            let hi: Vec<i64> = (0..3)
+                .map(|a| (spheres.iter().map(|&(c, r)| ((c[a] + r + reach - g.min[a]) / g.cs).floor()).fold(f32::NEG_INFINITY, f32::max) as i64).min(g.cd[a] as i64 - 1))
+                .collect();
+            for cz in lo[2]..=hi[2] {
+                for cy in lo[1]..=hi[1] {
+                    for cx in lo[0]..=hi[0] {
+                        let ch = cx as usize + g.cd[0] * (cy as usize + g.cd[1] * cz as usize);
+                        for t in g.cstart[ch]..g.cstart[ch + 1] {
+                            let k = g.order[t as usize] as usize;
+                            if g.act_stamp[k] != epoch {
+                                continue;
+                            }
+                            let b0 = k * spp;
+                            for &(c, rad) in spheres {
+                                let rr = rad + MOVED_TOL;
+                                // the sphere's centre from the probe
+                                let v = sub(c, g.pos[k]);
+                                let d = dot(v, v).sqrt();
+                                if d - rr >= sh.end {
                                     continue;
                                 }
-                                let u0 = k * upl;
-                                if d - rad < start {
-                                    // within the probe's near field (cascade -1 of a coarse probe, near_field.wgsl),
-                                    // which updates with the first slice
-                                    g.forced[u0] = stamp;
-                                    if d + rad < start {
+                                if d - rr < sh.start {
+                                    // within the probe's near field (cascade -1 of a coarse probe, near_field.wgsl)
+                                    g.near_forced[k] = stamp;
+                                    if d + rr < sh.start {
                                         continue;
                                     }
                                 }
-                                if d <= rad {
-                                    g.forced[u0..u0 + upl].fill(stamp);
-                                    continue;
-                                }
-                                let th = (rad / d).asin();
-                                let e = oct_enc([v[0] / d, v[1] / d, v[2] / d]);
-                                let cell = |x: f32| ((x * 0.5 + 0.5) * q as f32).floor().clamp(0.0, q as f32 - 1.0) as usize;
-                                let row = &g.ang[(cell(e[1]) * q + cell(e[0])) * upl..][..upl];
-                                for (su, &a) in row.iter().enumerate() {
-                                    if a <= th {
-                                        g.forced[u0 + su] = stamp;
+                                // the angle about the centre's direction within which a ray can pass within rr of it
+                                let lim = if d > rr { (rr / d).asin() } else { pi };
+                                let un = if d > 0.0 { [v[0] / d, v[1] / d, v[2] / d] } else { [0.0, 0.0, 1.0] };
+                                let test = |j: usize| {
+                                    let w = sh.dirs[j];
+                                    let r1 = axpy(v, w, dot(v, w).clamp(sh.start, sh.end));
+                                    dot(r1, r1) < rr * rr
+                                };
+                                for su in 0..upl {
+                                    if !near_cone(sh.cones[su], un, lim) {
+                                        continue;
+                                    }
+                                    for b in su * sps..(su + 1) * sps {
+                                        if g.sub_forced[b0 + b] != stamp && near_cone(sh.sub_cones[b], un, lim) && (b * nt..(b + 1) * nt).any(test) {
+                                            g.sub_forced[b0 + b] = stamp;
+                                        }
                                     }
                                 }
                             }
@@ -488,6 +509,10 @@ impl Lod {
         let tracked = vis > 0 && self.ref_stamp > 0;
         // per level: the slices at their deadline
         let mut per_level: Vec<Vec<u32>> = vec![vec![]; self.grids.len()];
+        // per level: the sub-units a moving object reached in slices not due (mark_moved), and the probes whose near
+        // field it reached without their first slice due
+        let mut per_sub: Vec<Vec<u32>> = vec![vec![]; self.grids.len()];
+        let mut near_moved: Vec<Vec<u32>> = vec![vec![]; self.grids.len()];
         for (i, g) in self.grids.iter_mut().enumerate() {
             let p = rate.powi((i % self.nls) as i32).round().clamp(1.0, 32.0) as u32;
             let pf = p * if rr > 1 { rr } else { 1 };
@@ -512,12 +537,11 @@ impl Lod {
                     continue;
                 }
                 let base = if f == 2 { pf } else { p };
+                let sps = g.sub_pp / g.upl;
+                if g.near_forced[k as usize] == stamp {
+                    near_moved[i].push(k);
+                }
                 for u in k * g.upl..(k + 1) * g.upl {
-                    if g.forced[u as usize] == stamp {
-                        // a moving object within its reach (mark_moved)
-                        per_level[i].push(u << 2 | flags);
-                        continue;
-                    }
                     let us = g.useen[u as usize];
                     let changed = tracked && us[0] > horizon;
                     // woken: the fraction of its reads that saw a change
@@ -547,6 +571,15 @@ impl Lod {
                     // deadline: its round-robin slot, or overdue
                     if per <= 1 || (u + frame) % per == 0 || age >= per {
                         per_level[i].push(e);
+                        if u == k * g.upl && near_moved[i].last() == Some(&k) {
+                            near_moved[i].pop();   // its near field updates with this slice
+                        }
+                    } else {
+                        for b in u * sps..(u + 1) * sps {
+                            if g.sub_forced[b as usize] == stamp {
+                                per_sub[i].push(b << 2 | flags);
+                            }
+                        }
                     }
                 }
             }
@@ -563,11 +596,26 @@ impl Lod {
             }
             list.extend(l);
         }
+        let mut subs = Vec::with_capacity(self.grids.len());
+        for l in &per_sub {
+            subs.push((list.len() as u32, l.len() as u32));
+            list.extend(l);
+        }
         let irr0 = list.len() as u32;
         for i in (0..seg.len()).step_by(self.nls) {
             for t in 0..seg[i].1 {
                 let e = list[(seg[i].0 + t) as usize];
                 list.push((bases[i] + (e >> 2)) << 1);
+            }
+            // a probe's sub-units are consecutive: one entry per probe
+            let spp = self.grids[i].sub_pp.max(1);
+            let mut last = u32::MAX;
+            for &e in &per_sub[i] {
+                let k = (e >> 2) / spp;
+                if k != last {
+                    list.push((bases[i] + k) << 1);
+                    last = k;
+                }
             }
         }
         let irr = (irr0, list.len() as u32 - irr0);
@@ -583,9 +631,12 @@ impl Lod {
                     list.push((bases[i] + u / upl) << 1);
                 }
             }
+            for &k in &near_moved[i] {
+                list.push((bases[i] + k) << 1);
+            }
         }
         let near = (near0, list.len() as u32 - near0);
-        LodWork { stamp, seg, irr, near, list }
+        LodWork { stamp, seg, sub: subs, irr, near, list }
     }
 
     pub fn reset(&mut self) {

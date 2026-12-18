@@ -288,9 +288,11 @@ even share of every probe: neighbouring probes never differ in age, which under 
 probe-scale pattern moving from frame to frame. A slice whose luminance changed, or whose inputs changed, is
 refreshed within a 4-frame deadline, the rest at their level's rate. A moving object updates what it reaches in
 the frame it moves: per mover that moved, a sphere holding it at both poses (its bounding sphere grown by how far
-any of its points moved) marks every slice of every probe with a texel direction within the sphere's angular radius
-(plus a texel's) whose own interval crosses it, and the first slice (with its near field) of a probe whose interval
-start encloses part of it; the probes that merge those, and read them at their hits, follow by the change rule. A
+any of its points moved) marks the texels of every active probe whose thin ray passes through it within the ray's
+interval (tested exactly, after cone tests per slice and per run of 8 texels), and the near field of a probe whose
+interval start encloses part of it. The seams a texel traces at its interval's ends are a probe spacing long; an
+object there reaches the texel through the change rule, as a parent's change does. Where their slice is not due, the marked texels update in runs of 8 (a list of their own,
+dispatched with their level), and a run counts as changed against the same limit as a slice; the probes that merge those, and read them at their hits, follow by the change rule. A
 slice updates at its deadline only: its
 trace is deterministic, so refreshing unchanged inputs would repeat its last result, and the GPU time is what the
 schedule requires. Level entries update top-down in dependency waves: an entry runs after the entry it merges

@@ -262,18 +262,18 @@ struct CascUniform {
     has_upper: u32,
     /// first workgroup of the entry in its wave's dispatch
     wg0: u32,
-    /// LOD work list: offset, count, use list, -
+    /// LOD work list: offset, count, use list, texels per entry (0: a slice's)
     list: [u32; 4],
 }
 
 /// One cascade dispatch (cascade.wgsl `Wave`): the level entries of one dependency wave, each over its own whole
-/// workgroups.
+/// workgroups, as two segments with LOD (its slices, its sub-units).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct WaveUniform {
-    /// x = entries
+    /// x = segments
     n: [u32; 4],
-    seg: [CascUniform; MAXST],
+    seg: [CascUniform; 2 * MAXST],
 }
 
 /// A dependency wave's dispatch: its entries (each after the entry it merges into, which ran in an earlier wave),
@@ -550,7 +550,8 @@ impl Solver {
         // radiance: rgba16f (common.wgsl rad_pack)
         let rad = storage_zeroed(device, "rad all", rad_base as u64 * 8);
         // LOD: per-frame work list, and RN×RN near-field tiles for every probe of level >= 1
-        let work = storage_zeroed(device, "lod work", (n_units as u64 + 2 * n_total as u64 + 16) * 4);
+        // (slices, then sub-units of slices not due, then irradiance and near-field entries)
+        let work = storage_zeroed(device, "lod work", (n_units as u64 + rad_base as u64 / crate::lod::SUB_TEXELS as u64 + 2 * n_total as u64 + 16) * 4);
         let need = {
             let mut v = vec![0u32; need_len as usize];
             v.extend(index_all.iter().map(|&k| k as u32));
@@ -681,9 +682,7 @@ impl Solver {
             for e in nls..nl {
                 lod.set_inner(e, Some(inner_box(&lx, e, nls)));
             }
-            for (e, c) in init.info.iter().enumerate() {
-                lod.set_shell(e, c.start, c.end, c.r);
-            }
+            lod.set_shells(&init.info.iter().map(|c| (c.start, c.end, c.r)).collect::<Vec<_>>());
             lod
         };
 
@@ -943,7 +942,7 @@ impl Solver {
         for (i, c) in self.cascades.iter_mut().enumerate() {
             c.u.list = [w.seg[i].0, w.seg[i].1, 1, 0];
         }
-        self.write_waves(queue, Some(&w.seg));
+        self.write_waves(queue, Some((&w.seg, &w.sub)));
         let iu = IrrUniform { list: [w.irr.0, w.irr.1, 1, 0], near: [near_base, 0, 0, 0] };
         queue.write_buffer(&self.irr_u, 0, bytemuck::bytes_of(&iu));
         let iu = IrrUniform { list: [w.near.0, w.near.1, 1, 1], near: [near_base, 0, 0, 0] };
@@ -956,7 +955,7 @@ impl Solver {
         self.need_rb.want = lp.vis > 0;
         self.lod_stats = (0..nl).map(|i| [self.cascades[i].info.n, self.lod.grids[i].n_act as u32, w.seg[i].1]).collect();
         if std::env::var_os("LOD_DEBUG").is_some() {
-            eprintln!("LOD cam {:?} R {r} changed {:?} stats {:?} need {:?} irr {:?} near {:?}", cam, self.lod.grids.iter().map(|g| (g.n_changed, g.n_woken)).collect::<Vec<_>>(), self.lod_stats, self.lod.grids.iter().map(|g| (g.n_direct, g.n_need)).collect::<Vec<_>>(), w.irr, w.near);
+            eprintln!("LOD cam {:?} R {r} changed {:?} stats {:?} sub {:?} need {:?} irr {:?} near {:?}", cam, self.lod.grids.iter().map(|g| (g.n_changed, g.n_woken)).collect::<Vec<_>>(), self.lod_stats, w.sub.iter().map(|s| s.1).collect::<Vec<_>>(), self.lod.grids.iter().map(|g| (g.n_direct, g.n_need)).collect::<Vec<_>>(), w.irr, w.near);
         }
         if lp.track_age {
             for (i, &(o, n)) in w.seg.iter().enumerate() {
@@ -969,23 +968,27 @@ impl Solver {
     }
 
     /// The waves' entry tables for this frame: each entry over whole workgroups, as many invocations as its texels
-    /// (`seg`: the LOD work list's per-entry (offset, slices); None: every probe).
-    fn write_waves(&mut self, queue: &wgpu::Queue, seg: Option<&[(u32, u32)]>) {
+    /// (`seg`: the LOD work list's per-entry (offset, slices) and (offset, sub-units), each list a segment of its own;
+    /// None: every probe).
+    fn write_waves(&mut self, queue: &wgpu::Queue, seg: Option<(&[(u32, u32)], &[(u32, u32)])>) {
+        let st = crate::lod::SUB_TEXELS;
         for wv in &mut self.waves {
             let mut u = WaveUniform::zeroed();
             let (mut groups, mut n) = (0u32, 0usize);
             for &i in &wv.entries {
                 let c = &self.cascades[i];
-                let count = match seg {
-                    Some(seg) => seg[i].1 * crate::lod::unit_texels(c.info.r),
-                    None => c.info.n * c.info.r * c.info.r,
+                let parts = match seg {
+                    Some((seg, sub)) => [(seg[i].1 * crate::lod::unit_texels(c.info.r), c.u.list), (sub[i].1 * st, [sub[i].0, sub[i].1, 1, st])],
+                    None => [(c.info.n * c.info.r * c.info.r, c.u.list), (0, [0; 4])],
                 };
-                if count == 0 {
-                    continue;
+                for (count, list) in parts {
+                    if count == 0 {
+                        continue;
+                    }
+                    u.seg[n] = CascUniform { wg0: groups, list, ..c.u };
+                    n += 1;
+                    groups += count.div_ceil(64);
                 }
-                u.seg[n] = CascUniform { wg0: groups, ..c.u };
-                n += 1;
-                groups += count.div_ceil(64);
             }
             u.n = [n as u32, 0, 0, 0];
             wv.groups = groups;
