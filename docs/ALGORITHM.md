@@ -485,7 +485,9 @@ need only the end of its traced interval, which the direct pass takes from the c
 the lobe. Both passes evaluate the same functions on the same G-buffer sample, so the image is the one a single pass
 would give; the shadow marches run in a kernel with a fraction of the view shader's registers, at higher occupancy.
 The direct pass finds shadow factors coarse to fine: it marches at every fourth pixel in each direction first, a
-sixteenth of the pixels, then at the remaining pixels of every second one, then at the rest. Each point after the
+sixteenth of the pixels, then at the remaining pixels of every second one, then at the rest, each level a kernel of
+one thread per point (the samples keep their factors in records the next level reads). A pixel that is itself a
+sample takes all of its sample's factors, so no pixel's light is marched twice. Each point after the
 first level lies between one, two or four samples of the level above, and for each light its tile did not prove it
 takes their factor instead of a march where they lie on its own surface (normals within about 25°, offsets within a
 tenth of their distance from its tangent plane), agree, and each one's march showed that its factor holds for every

@@ -713,11 +713,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 // The direct pass (DL_PASS): per pixel, direct_px and direct_spec as shade evaluates them (direct_spec's lights beyond
 // the lobe's traced interval, which lobe_t_end gives without the cone), into the view scratch slots the view pass
 // reads first and then overwrites: the irradiance in the history half it writes, the highlights in SURF.
-// Shadow factors are found coarse to fine. A workgroup's 8x8 pixels lie between 5x5 samples at every second pixel
-// each way (pixels o + 2 (i, j), the last row and column shared with the next workgroups), whose factors it keeps
-// (w_sf); those at every fourth pixel (3x3, i and j even) march first. Each of the other samples, and then each
-// pixel, takes for each light the tile did not prove the factor of its 1, 2 or 4 surrounding samples of the level
-// above instead of a march, where those lie on its surface (normals within DL_SHARE_COS, offsets within
+// Shadow factors are found coarse to fine, in three kernels that each give one thread to one point: dl_coarse marches
+// the samples at every fourth pixel each way, dl_fine the other samples at every second pixel, dl_main the pixels. A
+// sample's record (DL_REC words in the view scratch, dl_rec) holds its factors and what each holds for. Each fine sample,
+// and then each pixel, takes for each light the tile did not prove the factor of its 1, 2 or 4 surrounding samples of
+// the level above instead of a march, where those lie on its surface (normals within DL_SHARE_COS, offsets within
 // DL_SHARE_PLANE of its tangent plane) and agree (within DL_SHARE_GAP), and each sample's march showed its factor
 // holds for every shadow ray starting as near it as this point's (soft_shadow_cone with g_mg: lit with every occluder
 // more than that distance outside its cone, or blocked that much deeper than it). A sample claims that distance as
@@ -725,90 +725,119 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 // it; a sample shared from the coarse ones keeps what is left of their distances. So a thin occluder near a sample's
 // ray (a pole, a cable) makes the points around it march: a shadow is missed only if it passes every sample's ray
 // at more than that distance and yet reaches a point's cone, which it cannot. Penumbrae (factors strictly between 0
-// and 1) always march. Elsewhere (shadow edges, silhouettes, creases) the points march too.
+// and 1) march. A pixel that is itself a sample takes every factor its sample found, so every pixel's lights are
+// marched at most once: by the pixel or by its sample.
 const DL_SHARE_GAP: f32 = .1;
 const DL_SHARE_COS: f32 = .9;
 const DL_SHARE_PLANE: f32 = .1;
 const DL_SHARE_C: f32 = 6.;   // >= the farthest pixel (and fine sample plus its pixels) from a coarse sample it serves, in pixels
 const DL_SHARE_F: f32 = 3.;   // >= the farthest pixel from a fine sample it serves
-var<workgroup> w_sf: array<f32, 325>;    // the samples' factors, 13 slots each (g_vis)
-var<workgroup> w_sm: array<u32, 25>;     // the slots each recorded (g_vis_m), bit 31: it has a surface
-var<workgroup> w_sc: array<u32, 25>;     // the slots whose factor holds within w_sp.w: anywhere (bits 0-12), in its tile (16-28)
-var<workgroup> w_sp: array<vec4f, 25>;   // its point, and the distance its factors hold within
-var<workgroup> w_sn: array<vec4f, 25>;   // its normal
+// Sample records, after the tiles in the view scratch (viewer.rs sizes it), one per point of the grid of every second
+// pixel (dl_dims: res / 2 + 2 each way, so every pixel has its samples on both sides), 3 entries each: the 13 factors as
+// f16 pairs (words 0-6), the slots recorded (word 7, g_vis_m; bit 31: the sample has a surface), the slots whose factor
+// holds within the claimed distance anywhere (word 8, bits 0-12) or in the sample's tile (bits 16-28), that distance
+// (word 9).
+fn dl_dims() -> vec2u { return vec2u(frame.res) / 2u + 2u; }
+fn dl_rec(q: vec2u) -> u32 {
+  let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u;
+  return 3u * npx() + 2u * nq.x * nq.y + 18u * nt.x * nt.y + 3u * (q.y * dl_dims().x + q.x);
+}
+fn dl_word(a: u32, w: u32) -> u32 { return bitcast<u32>(hist[a + w / 4u][w % 4u]); }
 // world size of a pixel at surface point p (normal n), seen along rd
 fn px_footprint(p: vec3f, n: vec3f, rd: vec3f) -> f32 {
   return length(p - frame.eye.xyz) * 2. * frame.tan_h / frame.res.y / max(abs(dot(n, rd)), .25);
 }
 // g_dl_use, g_dl_in, g_dl_ca, g_dl_m for the point at c (surface point p, normal n) on the grid whose surrounding
-// samples are s samples apart (s = 1: a pixel in its workgroup, between the samples; s = 2: a sample, between the
-// coarse ones)
+// samples are s samples apart (s = 1: a pixel, c its coordinates; s = 2: a fine sample, c its grid coordinates)
 fn dl_share(c: vec2u, s: u32, p: vec3f, n: vec3f) {
   g_dl_use = 0u; g_dl_ca = 0u; g_dl_m = 1e30; g_dl_in = vec4u(0u);
   let b = c / 2u; let f = .5 * vec2f(c % 2u);
-  // the point's screen tile, in units of the workgroup (a sample's coordinates reach the next workgroup's first row)
-  let tp = select(vec2u(0u), c / 4u, s == 2u);
-  var ks = array<u32, 4>(); var ws = array<f32, 4>(); var ns = 0u; var m = 0x1fffu; var ca = 0x1fffu; var mr = 1e30;
+  // the point's screen tile (8x8 pixels: 4x4 samples)
+  let tp = select(c / 8u, c / 4u, s == 2u);
+  var as_ = array<u32, 4>(); var ws = array<f32, 4>(); var ns = 0u; var m = 0x1fffu; var ca = 0x1fffu; var mr = 1e30;
   for (var j = 0u; j < 4u; j++) {
     let d = vec2u(j & 1u, j >> 1u);
     let w = select(1. - f.x, f.x, d.x == 1u) * select(1. - f.y, f.y, d.y == 1u);
     if (w <= 0.) { continue; }
-    let q = s * (b + d); let k = q.y * 5u + q.x;
-    let sm = w_sm[k]; if (sm == 0u) { return; }
-    let dp = w_sp[k].xyz - p;
-    if (dot(w_sn[k].xyz, n) < DL_SHARE_COS || abs(dot(dp, n)) > DL_SHARE_PLANE * length(dp) + .002) { return; }
+    let q = s * (b + d); let a = dl_rec(q);
+    let sm = dl_word(a, 7u); if (sm == 0u) { return; }
+    let gp = textureLoad(gb_pos, vec2i(2u * q), 0).xyz; let gn = textureLoad(gb_nrm, vec2i(2u * q), 0).xyz;
+    let dp = gp - p;
+    if (dot(gn, n) < DL_SHARE_COS || abs(dot(dp, n)) > DL_SHARE_PLANE * length(dp) + .002) { return; }
     // how far apart the two points' shadow rays start (both lifted px_lift along their normals)
-    let dr = length(dp) + px_lift() * length(w_sn[k].xyz - n) + .001;
-    if (dr > w_sp[k].w) { return; }
-    let cw = w_sc[k];
-    m &= sm & select(cw & 0x1fffu, cw >> 16u, all(q / 4u == tp)); ca &= cw & 0x1fffu; mr = min(mr, w_sp[k].w - dr);
-    ks[ns] = k; ws[ns] = w; ns++;
+    let dr = length(dp) + px_lift() * length(gn - n) + .001;
+    let M = bitcast<f32>(dl_word(a, 9u));
+    if (dr > M) { return; }
+    let cw = dl_word(a, 8u);
+    m &= sm & select(cw & 0x1fffu, cw >> 16u, all(q / 4u == tp)); ca &= cw & 0x1fffu; mr = min(mr, M - dr);
+    as_[ns] = a; ws[ns] = w; ns++;
   }
   for (var i = 0u; i < 13u; i++) {
     if ((m & (1u << i)) == 0u) { continue; }
     var lo = 1.; var hi = 0.; var v = 0.;
-    for (var j = 0u; j < ns; j++) { let a = w_sf[13u * ks[j] + i]; lo = min(lo, a); hi = max(hi, a); v += ws[j] * a; }
+    for (var j = 0u; j < ns; j++) { let x = unpack2x16float(dl_word(as_[j], i / 2u))[i % 2u]; lo = min(lo, x); hi = max(hi, x); v += ws[j] * x; }
     if (hi - lo > DL_SHARE_GAP) { continue; }
     g_dl_use |= 1u << i; g_dl_in[i / 4u] |= u32(round(clamp(v, 0., 1.) * 255.)) << (8u * (i % 4u));
   }
   g_dl_ca = g_dl_use & ca; g_dl_m = mr;
 }
-@compute @workgroup_size(8, 8)
-fn dl_main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) li: u32) {
-  let res = frame.res; let o = wid.xy * 8u;
-  // the coarse samples (ph 0: i, j even), then the others (ph 1: blended from the coarse ones where they agree)
-  for (var ph = 0u; ph < 2u; ph++) {
-    let c = vec2u(li % 5u, li / 5u); let coarse = (c.x & 1u) == 0u && (c.y & 1u) == 0u;
-    if (li < 25u && coarse == (ph == 0u)) {
-      let q = o + 2u * c;
-      var m = 0u;
-      if (f32(q.x) < res.x && f32(q.y) < res.y) {
-        let rq = cam_dir(vec2f(q) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
-        g_di = q.y * u32(res.x) + q.x;
-        let h = primary_hit(frame.eye.xyz, rq, vec2i(q));
-        if (h.ok) {
-          let M = select(DL_SHARE_F, DL_SHARE_C, ph == 0u) * px_footprint(h.p, h.n, rq);
-          var mr = 1e30;
-          if (ph == 1u) { dl_share(c, 2u, h.p, h.n); if (g_dl_use != 0u) { mr = g_dl_m; } }
-          g_mg = M; g_mg_n = vec4f(h.n, px_lift());
-          _ = direct_px(h.p, h.n); g_dl_use = 0u; g_dl_ca = 0u; g_mg = 0.;
-          for (var i = 0u; i < 13u; i++) { w_sf[13u * li + i] = g_vis[i]; }
-          w_sp[li] = vec4f(h.p, min(M, mr)); w_sn[li] = vec4f(h.n, 0.); m = g_vis_m | (1u << 31u);
-          w_sc[li] = (g_vis_ca & 0x1fffu) | ((g_vis_ct & 0x1fffu) << 16u);
-        }
-      }
-      w_sm[li] = m;
-    }
-    workgroupBarrier();
+// a pixel that is the sample at q: every factor the sample recorded
+fn dl_own(q: vec2u) {
+  g_dl_use = 0u; g_dl_ca = 0u; g_dl_in = vec4u(0u);
+  let a = dl_rec(q); let sm = dl_word(a, 7u) & 0x1fffu;
+  for (var i = 0u; i < 13u; i++) {
+    if ((sm & (1u << i)) == 0u) { continue; }
+    let x = unpack2x16float(dl_word(a, i / 2u))[i % 2u];
+    g_dl_use |= 1u << i; g_dl_in[i / 4u] |= u32(round(clamp(x, 0., 1.) * 255.)) << (8u * (i % 4u));
   }
-  let gid = o + lid.xy;
+}
+// march the sample at grid point q (fine: between the coarse ones, sharing theirs where it can) and store its record
+fn dl_sample(q: vec2u, fine: bool) {
+  let res = frame.res; let px = 2u * q;
+  var f = array<u32, 7>(); var m = 0u; var cl = 0u; var M = 0.;
+  if (f32(px.x) < res.x && f32(px.y) < res.y) {
+    let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
+    g_di = px.y * u32(res.x) + px.x;
+    let h = primary_hit(frame.eye.xyz, rd, vec2i(px));
+    if (h.ok) {
+      M = select(DL_SHARE_C, DL_SHARE_F, fine) * px_footprint(h.p, h.n, rd);
+      if (fine) { dl_share(q, 2u, h.p, h.n); if (g_dl_use != 0u) { M = min(M, g_dl_m); } }
+      g_mg = M; g_mg_n = vec4f(h.n, px_lift());
+      _ = direct_px(h.p, h.n); g_dl_use = 0u; g_dl_ca = 0u; g_mg = 0.;
+      for (var i = 0u; i < 7u; i++) { f[i] = pack2x16float(vec2f(g_vis[2u * i], select(0., g_vis[min(2u * i + 1u, 12u)], i < 6u))); }
+      m = g_vis_m | (1u << 31u); cl = (g_vis_ca & 0x1fffu) | ((g_vis_ct & 0x1fffu) << 16u);
+    }
+  }
+  let a = dl_rec(q);
+  hist[a] = bitcast<vec4f>(vec4u(f[0], f[1], f[2], f[3]));
+  hist[a + 1u] = bitcast<vec4f>(vec4u(f[4], f[5], f[6], m));
+  hist[a + 2u] = bitcast<vec4f>(vec4u(cl, bitcast<u32>(M), 0u, 0u));
+}
+// one thread per coarse sample: grid points (2i, 2j)
+@compute @workgroup_size(8, 8)
+fn dl_coarse(@builtin(global_invocation_id) gid: vec3u) {
+  let q = 2u * gid.xy;
+  if (any(q >= dl_dims())) { return; }
+  dl_sample(q, false);
+}
+// one thread per fine sample: the three other grid points of each coarse cell (x: 3 per cell)
+@compute @workgroup_size(8, 8)
+fn dl_fine(@builtin(global_invocation_id) gid: vec3u) {
+  let k = gid.x % 3u;
+  let q = 2u * vec2u(gid.x / 3u, gid.y) + vec2u(select(1u, 0u, k == 1u), select(0u, 1u, k >= 1u));
+  if (any(q >= dl_dims())) { return; }
+  dl_sample(q, true);
+}
+@compute @workgroup_size(8, 8)
+fn dl_main(@builtin(global_invocation_id) gid: vec3u) {
+  let res = frame.res;
   if (f32(gid.x) >= res.x || f32(gid.y) >= res.y) { return; }
   let rd = cam_dir(vec2f(gid.xy) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
   let di = gid.y * u32(res.x) + gid.x; g_di = di;
   let hit = primary_hit(frame.eye.xyz, rd, vec2i(gid.xy));
   if (!hit.ok) { return; }
   let p = hit.p; let n = hit.n; let mat = surf_mat(p, hit.id);
-  dl_share(lid.xy, 1u, p, n);
+  if (all((gid.xy & vec2u(1u)) == vec2u(0u))) { dl_own(gid.xy / 2u); } else { dl_share(gid.xy, 1u, p, n); }
   let E = direct_px(p, n); g_dl_use = 0u; g_dl_ca = 0u;
   var Sd = vec3f(0.);
   if (!lambert(mat)) {
