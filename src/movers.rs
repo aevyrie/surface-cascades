@@ -30,6 +30,8 @@ use crate::snapper::place_probes;
 pub const MAXM: usize = 8;
 /// mover cascade levels (the top one merges into the world level above it)
 pub const MAXL: usize = 4;
+/// slowest LOD update period of a mover level: every 2^MAX_LOD frames (the world's longest period, lod.rs)
+const MAX_LOD: u32 = 5;
 
 /// Mirrors `MoverU` in shaders/mover_common.wgsl (group 0, binding 11).
 #[repr(C)]
@@ -271,12 +273,16 @@ impl MoverGpu {
         queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
     }
 
-    /// Which movers' probes update this frame (call every frame, after `prepare`): those whose bounding sphere, widened
-    /// by the contact range, meets the view frustum (eye, basis rt / up / fw, tan of the half vertical field, aspect).
-    /// Their pixels are the only readers of mover probes, so one out of view keeps its radiance; on coming back into
-    /// view it updates every level at once, without its stale history (mover_casc.wgsl).
+    /// Which movers' probes update this frame, and how often (call every frame, after `prepare`): those whose bounding
+    /// sphere, widened by the contact range, meets the view frustum (eye, basis rt / up / fw, tan of the half vertical
+    /// field, aspect). Their pixels are the only readers of mover probes, so one out of view keeps its radiance; on
+    /// coming back into view it updates every level at once, without its stale history (mover_casc.wgsl).
+    /// Camera-relative LOD as the world's (lod.rs): `lod_r` is the distance where the world's level-0 spacing `s0`
+    /// projects to lodPx pixels (None: LOD off), so a mover's level-0 spacing s does at R = lod_r · s / s0. At a
+    /// distance d from its bounding sphere the world serves a pixel from level L = ceil(log2(d / R)), which updates
+    /// every 2^L frames; every mover level below L updates that often too (info.x = L, at most MAX_LOD).
     #[allow(clippy::too_many_arguments)]
-    pub fn schedule(&mut self, queue: &wgpu::Queue, eye: Vec3, rt: Vec3, up: Vec3, fw: Vec3, tan_h: f32, aspect: f32) {
+    pub fn schedule(&mut self, queue: &wgpu::Queue, eye: Vec3, rt: Vec3, up: Vec3, fw: Vec3, tan_h: f32, aspect: f32, lod: Option<(f32, f32)>) {
         if !self.active {
             return;
         }
@@ -288,6 +294,10 @@ impl MoverGpu {
             let rot = Mat3::from_cols(Vec3::from_slice(&self.uni.rot[i][0][..3]), Vec3::from_slice(&self.uni.rot[i][1][..3]), Vec3::from_slice(&self.uni.rot[i][2][..3]));
             let d = p + rot * c - eye;
             let vis = planes.iter().all(|n| n.dot(d) >= -(r + margin));
+            self.uni.info[i][0] = lod.map_or(0, |(lod_r, s0)| {
+                let range = lod_r * self.uni.grid[i * MAXL][3] / s0;
+                ((d.length() - r).max(0.0) / range).log2().ceil().clamp(0.0, MAX_LOD as f32) as i32
+            });
             self.uni.info[i][2] = vis as i32;
             self.uni.info[i][3] = (vis && !self.seen[i]) as i32;
             self.seen[i] = vis;

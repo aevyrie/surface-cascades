@@ -8,7 +8,7 @@
 // bright sources (a ceiling light hit or missed by a single ray) and neighbouring probes jump.
 // Mover levels read the level above from the previous frame (ping-pong buffers): one dispatch instead of one per
 // level (each is small and latency-bound); far-field changes reach level 0 within J frames. Temporal blend. Only movers
-// in view update (movers.rs schedule), and level j every 2^j frames.
+// in view update (movers.rs schedule), and level j every 2^max(j, L) frames, L the mover's camera-relative LOD level.
 @group(1) @binding(0) var<storage, read> link: array<vec4f>;
 @group(1) @binding(1) var<storage, read> mv_prev: array<vec4f>;          // last frame's radiance
 @group(1) @binding(2) var<storage, read_write> mv_rad: array<vec4f>;
@@ -52,10 +52,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let m = i32(p0.w + .5); let R = mu.rot[m]; let P = p0.xyz;
   // a buried probe (link pass) has no radiance: its rays would start inside another solid
   if (link[8 * k + 7].x > .5) { mv_rad[ia] = vec4f(0.); return; }
-  // a mover out of view keeps its radiance; level j > 0 updates every 2^j frames (the world cascade's default rate),
-  // round robin over its probes; a mover just back in view updates every level, without history
+  // a mover out of view keeps its radiance; level j updates every 2^max(j, L) frames (the world cascade's default
+  // rate; L: the mover's LOD level, movers.rs schedule), round robin over its probes; a mover just back in view
+  // updates every level, without history
   let back = mu.info[m].w != 0;
-  if (mu.info[m].z == 0 || (!back && (u32(k) + mu.c.x) % (1u << u32(j)) != 0u)) { mv_rad[ia] = mv_prev[ia]; return; }
+  let e = u32(max(j, mu.info[m].x));
+  if (mu.info[m].z == 0 || (!back && (u32(k) + mu.c.x) % (1u << e) != 0u)) { mv_rad[ia] = mv_prev[ia]; return; }
   let d = normalize(R * oct_dec(uv / rf * 2. - 1.));
   // a top-level probe without world parents (link pass) traces to the end of the world's last interval
   let orphan = j >= J - 1 && link[8 * k + 6].y > .5;

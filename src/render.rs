@@ -207,7 +207,8 @@ fn prepare_gi(
     if !f.freeze {
         gi.solver.movers.prepare(&queue, &st, f.movers, f.bounce, f.temporal, f.mover_contact);
     }
-    gi.solver.movers.schedule(&queue, f.eye, f.rt, f.up, f.fw, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32);
+    let lod = f.lod.then_some((f.lod_r, gi.solver.grid.2));
+    gi.solver.movers.schedule(&queue, f.eye, f.rt, f.up, f.fw, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32, lod);
     let (dims, gmin, s0) = gi.solver.grid;
     let l = &f.scene.lights;
     let mut u = FrameUniform {
