@@ -4,7 +4,7 @@
 // irradiance. Run before the cascade waves, for their dispatches, and again after them, when the irradiance and
 // near-field counters are complete.
 struct WakeArgsU { h: vec4u, ipw: array<vec4u, 16>, cap: array<vec4u, 16> }   // h: the slot's first counter, level entries
-@group(0) @binding(0) var<storage, read> wake: array<u32>;
+@group(0) @binding(0) var<storage, read> wake: array<u32>;   // the LOD work buffer, wake lists included
 @group(0) @binding(1) var<storage, read_write> args: array<u32>;
 @group(0) @binding(2) var<uniform> wu: WakeArgsU;
 

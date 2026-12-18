@@ -79,7 +79,7 @@ impl Prelude {
 /// ring reset list (ring_reset.wgsl): the slot took back the cell it last held, with the same probe (rings.rs alloc)
 const RESET_KEEP: u32 = 1 << 31;
 /// words per probe for the light visibility cache (common.wgsl VIS_WORDS)
-const VIS_WORDS: i32 = 9;
+pub(crate) const VIS_WORDS: i32 = 9;
 /// a light is dynamic while it moved within this many frames: probes cache its direct light apart from the static
 /// lights', refreshed every frame (light_vis.wgsl)
 const DYN_HOLD: u32 = 8;
@@ -327,11 +327,13 @@ struct WakeArgsUniform {
     cap: [[u32; 4]; 16],
 }
 
-/// The wake buffer's layout in words: per slot `hdr` counters (one per level entry, the irradiance and near-field
-/// probes), then from `lists` per slot `stride` words of lists (the slices from each entry's first slice, `n_units`
-/// in all, then the irradiance and the near-field probes, `n_total` each).
+/// The wake lists' layout in words, in the LOD work buffer after the work list (from `at`; one buffer, as the cascade
+/// pass's storage bindings are at the limit): per slot `hdr` counters (one per level entry, the irradiance and
+/// near-field probes), then from `at + lists` per slot `stride` words of lists (the slices from each entry's first
+/// slice, `n_units` in all, then the irradiance and the near-field probes, `n_total` each).
 #[derive(Clone, Copy)]
 struct WakeLayout {
+    at: u32,
     hdr: u32,
     lists: u32,
     stride: u32,
@@ -342,10 +344,14 @@ struct WakeLayout {
 
 impl WakeLayout {
     fn counter(&self, slot: u32, i: u32) -> u32 {
-        slot * self.hdr + i
+        self.at + slot * self.hdr + i
     }
     fn list(&self, slot: u32) -> u32 {
-        self.lists + slot * self.stride
+        self.at + self.lists + slot * self.stride
+    }
+    /// words in all, from `at`
+    fn len(&self) -> u32 {
+        self.lists + WAKE_SLOTS * self.stride
     }
 }
 
@@ -386,7 +392,6 @@ pub struct Solver {
     /// the wake lists and counters, the indirect dispatch sizes (wake_args.wgsl), and the wake lists' irradiance and
     /// near-field passes
     wake_waves: Vec<WaveGpu>,
-    wake: wgpu::Buffer,
     wake_lay: WakeLayout,
     wake_args: wgpu::Buffer,
     wake_args_pipe: Pipe<wgpu::ComputePipeline>,
@@ -524,7 +529,7 @@ impl Solver {
         let casc_layout = layout(
             device,
             "cascade group1",
-            &[uniform_entry(0), storage_entry(1, true), storage_entry(2, false), storage_entry(3, true), storage_entry(4, false)],
+            &[uniform_entry(0), storage_entry(1, true), storage_entry(2, false), storage_entry(3, false)],
         );
         let irr_layout =
             layout(device, "irr group1", &[storage_entry(0, false), uniform_entry(1), storage_entry(2, true), storage_entry(3, true)]);
@@ -620,9 +625,15 @@ impl Solver {
         let irr = storage_zeroed(device, "probe data", (n_total + mover_irr_n) as u64 * 5 * 16);
         // radiance: rgba16f (common.wgsl rad_pack)
         let rad = storage_zeroed(device, "rad all", rad_base as u64 * 8);
-        // LOD: per-frame work list, and RN×RN near-field tiles for every probe of level >= 1
-        // (slices, then sub-units of slices not due, then irradiance and near-field entries)
-        let work = storage_zeroed(device, "lod work", (n_units as u64 + rad_base as u64 / crate::lod::SUB_TEXELS as u64 + 2 * n_total as u64 + 16) * 4);
+        // LOD: per-frame work list (slices, then sub-units of slices not due, then irradiance and near-field entries),
+        // then the wake lists and counters (cascade.wgsl)
+        let wake_lay = {
+            let at = (n_units as u64 + rad_base as u64 / crate::lod::SUB_TEXELS as u64 + 2 * n_total as u64 + 16) as u32;
+            let hdr = nl as u32 + 2;
+            let stride = n_units + 2 * n_total;
+            WakeLayout { at, hdr, lists: WAKE_SLOTS * hdr, stride, n_units, n_total, nl: nl as u32 }
+        };
+        let work = storage_zeroed(device, "lod work", (wake_lay.at + wake_lay.len()) as u64 * 4);
         let need = {
             let mut v = vec![0u32; need_len as usize];
             v.extend(index_all.iter().map(|&k| k as u32));
@@ -630,13 +641,7 @@ impl Solver {
         };
         // the stamps, then the wake counters of the slot run in the frame copied (lod.rs apply_marks: wake demand)
         let need_rb = crate::lod::NeedReadback::new(device, 4 * n_total, nl as u32);
-        // wake lists and counters (cascade.wgsl), and the indirect dispatch sizes of the slot run each frame
-        let wake_lay = {
-            let hdr = nl as u32 + 2;
-            let stride = n_units + 2 * n_total;
-            WakeLayout { hdr, lists: WAKE_SLOTS * hdr, stride, n_units, n_total, nl: nl as u32 }
-        };
-        let wake = storage_zeroed(device, "wake lists", (wake_lay.lists + WAKE_SLOTS * wake_lay.stride) as u64 * 4);
+        // the indirect dispatch sizes of the wake slot run each frame
         let wake_args = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wake dispatch sizes"),
             size: (3 * (nl as u64 + 3) * 4).max(16),
@@ -694,7 +699,7 @@ impl Solver {
                     device,
                     &format!("cascade wave {w}"),
                     &casc_layout,
-                    &[ub.as_entire_binding(), par.as_entire_binding(), rad.as_entire_binding(), work.as_entire_binding(), wake.as_entire_binding()],
+                    &[ub.as_entire_binding(), par.as_entire_binding(), rad.as_entire_binding(), work.as_entire_binding()],
                 );
                 WaveGpu { entries, ub, bg, groups: 0 }
             })
@@ -707,14 +712,14 @@ impl Solver {
             .map(|(i, c)| {
                 let cap = c.info.n * crate::lod::units_per_probe(c.info.r);
                 let mut u = WaveUniform::zeroed();
-                u.n = [1, wake_lay.lists, wake_lay.stride, wake_lay.hdr];
+                u.n = [1, wake_lay.at, wake_lay.stride, wake_lay.hdr];
                 u.seg[0] = CascUniform { wg0: 0, list: [0, cap, 2, 0], ..c.u };
                 let ub = uniform_init(device, &format!("wake entry {i}"), &u);
                 let bg = bind_group(
                     device,
                     &format!("wake entry {i}"),
                     &casc_layout,
-                    &[ub.as_entire_binding(), par.as_entire_binding(), rad.as_entire_binding(), work.as_entire_binding(), wake.as_entire_binding()],
+                    &[ub.as_entire_binding(), par.as_entire_binding(), rad.as_entire_binding(), work.as_entire_binding()],
                 );
                 WaveGpu { entries: vec![i], ub, bg, groups: 0 }
             })
@@ -725,7 +730,7 @@ impl Solver {
             device,
             "wake args",
             &wake_args_layout,
-            &[wake.as_entire_binding(), wake_args.as_entire_binding(), wake_args_u.as_entire_binding()],
+            &[work.as_entire_binding(), wake_args.as_entire_binding(), wake_args_u.as_entire_binding()],
         );
         let wake_args_pipe = compute_pipeline(device, "wake args", || src("wake_args.wgsl").to_string(), &[&wake_args_layout]);
 
@@ -785,27 +790,27 @@ impl Solver {
             &near_layout,
             &[near_u.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
         );
-        // the wake lists' irradiance, near field and near irradiance read their lists and counts from the wake buffer
+        // the wake lists' irradiance, near field and near irradiance read their lists and counts from the work buffer
         let irr_u_wake = uniform_init(device, "irr u wake", &IrrUniform::zeroed());
         let irr_bg_wake = bind_group(
             device,
             "irr wake",
             &irr_layout,
-            &[irr.as_entire_binding(), irr_u_wake.as_entire_binding(), wake.as_entire_binding(), near_buf.as_entire_binding()],
+            &[irr.as_entire_binding(), irr_u_wake.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
         );
         let irr_u_wake_near = uniform_init(device, "irr u wake near", &IrrUniform::zeroed());
         let irr_bg_wake_near = bind_group(
             device,
             "irr wake near",
             &irr_layout,
-            &[irr.as_entire_binding(), irr_u_wake_near.as_entire_binding(), wake.as_entire_binding(), near_buf.as_entire_binding()],
+            &[irr.as_entire_binding(), irr_u_wake_near.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
         );
         let near_u_wake = uniform_init(device, "near u wake", &[0u32; 4]);
         let near_bg_wake = bind_group(
             device,
             "near wake",
             &near_layout,
-            &[near_u_wake.as_entire_binding(), wake.as_entire_binding(), near_buf.as_entire_binding()],
+            &[near_u_wake.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
         );
         let lod = {
             let lv: Vec<(f32, &[[f32; 4]], [usize; 3], u32)> = (0..nl)
@@ -874,7 +879,6 @@ impl Solver {
             cascades,
             waves,
             wake_waves,
-            wake,
             wake_lay,
             wake_args,
             wake_args_pipe,
@@ -1175,7 +1179,7 @@ impl Solver {
                     groups += count.div_ceil(64);
                 }
             }
-            u.n = [n as u32, self.wake_lay.lists, self.wake_lay.stride, self.wake_lay.hdr];
+            u.n = [n as u32, self.wake_lay.at, self.wake_lay.stride, self.wake_lay.hdr];
             wv.groups = groups;
             queue.write_buffer(&wv.ub, 0, bytemuck::bytes_of(&u));
         }
@@ -1390,11 +1394,11 @@ impl Solver {
             pass.set_bind_group(1, &self.irr_bg_wake_near, &[]);
             pass.dispatch_workgroups_indirect(&self.wake_args, 12 * (nl + 2));
             drop(pass);
-            let h = self.wake_lay.hdr as u64;
+            let (h, c0) = (self.wake_lay.hdr as u64, self.wake_lay.counter(slot, 0) as u64);
             if let Some(rb) = rb {
-                self.need_rb.copy_extra(enc, rb, &self.wake, 4 * h * slot as u64);
+                self.need_rb.copy_extra(enc, rb, &self.work, 4 * c0);
             }
-            enc.clear_buffer(&self.wake, 4 * h * slot as u64, Some(4 * h));
+            enc.clear_buffer(&self.work, 4 * c0, Some(4 * h));
         }
         self.movers.encode(enc, timer, &self.g0, &self.g0_irr);
     }

@@ -213,7 +213,7 @@ mod tests {
     #[test]
     fn pipelines_validate() {
         use super::src;
-        super::init();
+        init_once();
         let check = |name: &str, s: &str| -> Option<String> {
             let m = match naga::front::wgsl::parse_str(s) {
                 Ok(m) => m,
@@ -240,5 +240,68 @@ mod tests {
         bad.extend(check("clip composite", &format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"))));
         bad.extend(check("skin volume", &format!("{}\n{}", src("fields.wgsl"), src("skin_vol.wgsl"))));
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// The shader registry, set up once for the tests that compose sources (they run in parallel).
+    fn init_once() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(super::init);
+    }
+
+    /// WebGPU's default (and wgpu's downlevel) limit of storage buffers per shader stage.
+    const MAX_STORAGE_BUFFERS: usize = 8;
+
+    /// Every compute and render pipeline's source, composed as its pass composes it, declares at most
+    /// MAX_STORAGE_BUFFERS storage buffers. Each pass's explicit layout holds one entry per buffer its source declares
+    /// (the GI passes' group 0 is common.wgsl's), so this is the count its pipeline layout puts on the stage.
+    #[test]
+    fn storage_buffers_per_stage_within_limit() {
+        use super::src;
+        init_once();
+        let count = |name: &str, s: &str| -> Result<usize, String> {
+            let m = naga::front::wgsl::parse_str(s).map_err(|e| format!("{name}: {}", e.emit_to_string(s)))?;
+            Ok(m.global_variables.iter().filter(|(_, g)| matches!(g.space, naga::AddressSpace::Storage { .. })).count())
+        };
+        let furnace = crate::scenes::find("furnace").unwrap();
+        let scenes = crate::scenes::gltf_scene::WGSL.iter().flatten().map(|w| (*w, "sdf_clip.wgsl")).chain([(furnace.wgsl, "sdf_analytic.wgsl")]);
+        let mut srcs: Vec<(String, String)> = vec![];
+        for (scene, sdf) in scenes {
+            let t = crate::solver::Prelude { scene, sdf, fixed: true }.text();
+            let tv = t.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
+            let hit = src("hit.wgsl");
+            srcs.extend([
+                ("cascade", format!("{tv}\n{hit}\n{}", src("cascade.wgsl"))),
+                ("light_vis", format!("{t}\n{}", src("light_vis.wgsl"))),
+                ("irradiance", format!("{t}\n{}", src("irradiance.wgsl"))),
+                ("near field", format!("{t}\n{hit}\n{}", src("near_field.wgsl"))),
+                ("mover link", format!("{t}\n{hit}\n{}", src("mover_link.wgsl"))),
+                ("mover cascade", format!("{t}\n{hit}\n{}", src("mover_casc.wgsl"))),
+                ("mover irradiance", format!("{t}\n{hit}\n{}", src("mover_irr.wgsl"))),
+                ("view", format!("{tv}\n{}\n{}", src("camera.wgsl"), src("view.wgsl"))),
+            ]
+            .map(|(n, s)| (format!("{n} ({sdf})"), s)));
+        }
+        srcs.extend(
+            [
+                ("clip composite", format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"))),
+                ("skin volume", format!("{}\n{}", src("fields.wgsl"), src("skin_vol.wgsl"))),
+                ("wake args", src("wake_args.wgsl").to_string()),
+                ("ring reset", format!("const VIS_WORDS: i32 = {};\n{}", crate::solver::VIS_WORDS, src("ring_reset.wgsl"))),
+                ("taa", format!("{}\n{}", src("camera.wgsl"), src("taa.wgsl"))),
+                ("composite", src("composite.wgsl").to_string()),
+                ("flare", src("flare.wgsl").to_string()),
+                ("raster", src("raster.wgsl").to_string()),
+            ]
+            .map(|(n, s)| (n.to_string(), s)),
+        );
+        let mut bad = vec![];
+        for (name, s) in &srcs {
+            match count(name, s) {
+                Ok(n) if n > MAX_STORAGE_BUFFERS => bad.push(format!("{name}: {n} storage buffers")),
+                Ok(_) => {}
+                Err(e) => bad.push(e),
+            }
+        }
+        assert!(bad.is_empty(), "over {MAX_STORAGE_BUFFERS} storage buffers per stage:\n{}", bad.join("\n"));
     }
 }

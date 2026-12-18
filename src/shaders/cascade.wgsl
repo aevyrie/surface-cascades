@@ -14,25 +14,25 @@
 // list: offset, count, mode (0: every probe, 1: the work list, 2: this frame's wake list of the entry, count at most
 // list.y), texels per entry (0: a slice's; else a sub-unit's, lod.rs SUB_TEXELS)
 struct Casc { lv: i32, ulv: i32, has_upper: u32, wg0: u32, list: vec4u }
-// n.x = segments (two per level entry: 2 MAX_STACKS); y, z, w: the wake buffer's lists start, words per slot of lists,
-// words per slot of counters (wake_hdr, wake_list)
+// n.x = segments (two per level entry: 2 MAX_STACKS); y, z, w: where the wake lists start in `work`, words per slot of
+// lists, words per slot of counters (wake_hdr, wake_list)
 struct Wave { n: vec4u, seg: array<Casc, 32> }
 struct ParentLink { idx: array<vec4i, 2>, w: array<vec4f, 2> }
 @group(1) @binding(0) var<uniform> wave: Wave;
 var<private> casc: Casc;   // this workgroup's level entry
 @group(1) @binding(1) var<storage, read> c_par: array<ParentLink>;   // per global probe index
 @group(1) @binding(2) var<storage, read_write> c_rad: array<vec2u>;   // all levels, rgba16f with the seam code as alpha
-// LOD work list (per level a segment of (probe << 2) | needed << 1 | fresh); unused when casc.list.z == 0
-@group(1) @binding(3) var<storage, read> work: array<u32>;
-// Wake lists (solver.rs): WAKE_SLOTS slots, slot T % WAKE_SLOTS run in frame T. A slot's counters (wake_hdr): one per
+// LOD work list (per level a segment of (probe << 2) | needed << 1 | fresh; unused when casc.list.z == 0), then from
+// wave.n.y the wake lists. Wake lists (solver.rs): WAKE_SLOTS slots, slot T % WAKE_SLOTS run in frame T. First the
+// slots' counters (wake_hdr): one per
 // level entry, then the level-0 probes and the coarse probes whose wake run needs their irradiance or near field; its
 // lists (wake_list): per entry from its first slice (lvx.c[lv].w) the slice entries ((slice << 2) | needed << 1),
 // then the irradiance probes, then the near-field probes (global probe << 1).
-@group(1) @binding(4) var<storage, read_write> wake: array<atomic<u32>>;
+@group(1) @binding(3) var<storage, read_write> work: array<atomic<u32>>;
 const LATENCY: u32 = 4u;   // = lod.rs LATENCY
 const WAKE_SLOTS: u32 = 5u;   // LATENCY + 1: a slot is never filled while it is run
-fn wake_hdr(slot: u32) -> u32 { return slot * wave.n.w; }
-fn wake_list(slot: u32) -> u32 { return wave.n.y + slot * wave.n.z; }
+fn wake_hdr(slot: u32) -> u32 { return wave.n.y + slot * wave.n.w; }
+fn wake_list(slot: u32) -> u32 { return wave.n.y + WAKE_SLOTS * wave.n.w + slot * wave.n.z; }
 // Seam code of a texel of a level entry above a stack's level 0: the seam of length l its children's merge takes to its
 // start (texel()). 0 = not cached, SEAM_CLEAR = clear, c otherwise = blocked at l·(c − 1) / (SEAM_CLEAR − 2).
 const SEAM_CLEAR: u32 = 0xffffu;
@@ -183,9 +183,9 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
       let T = st + LATENCY - (gs + st) % LATENCY;
       g_need[gu + 1u] = T;
       let ws = T % WAKE_SLOTS;
-      let n = atomicAdd(&wake[wake_hdr(ws) + u32(casc.lv)], 1u);
+      let n = atomicAdd(&work[wake_hdr(ws) + u32(casc.lv)], 1u);
       // the slice's entry (a sub-unit's entry names the sub-unit)
-      if (n < u32(lvx.a[casc.lv].w) * upl) { atomicStore(&wake[wake_list(ws) + s0 + n], ((gs - s0) << 2u) | (g_ent & 2u)); }
+      if (n < u32(lvx.a[casc.lv].w) * upl) { atomicStore(&work[wake_list(ws) + s0 + n], ((gs - s0) << 2u) | (g_ent & 2u)); }
     }
     if (unit == span) {
       g_need[gu] = st;
@@ -195,11 +195,11 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
         let ws = st % WAKE_SLOTS; let N = u32(lvl.num.y); let U = wave.n.z - 2u * N;
         let g = u32(res.x - 1.);
         if (casc.lv % lvx.st.x == 0) {
-          let n = atomicAdd(&wake[wake_hdr(ws) + nl], 1u);
-          if (n < N) { atomicStore(&wake[wake_list(ws) + U + n], g << 1u); }
+          let n = atomicAdd(&work[wake_hdr(ws) + nl], 1u);
+          if (n < N) { atomicStore(&work[wake_list(ws) + U + n], g << 1u); }
         } else if ((gs - s0) % upl == 0u) {
-          let n = atomicAdd(&wake[wake_hdr(ws) + nl + 1u], 1u);
-          if (n < N) { atomicStore(&wake[wake_list(ws) + U + N + n], g << 1u); }
+          let n = atomicAdd(&work[wake_hdr(ws) + nl + 1u], 1u);
+          if (n < N) { atomicStore(&work[wake_list(ws) + U + N + n], g << 1u); }
         }
       }
     }
@@ -218,11 +218,11 @@ fn texel(i0: u32) -> vec2f {
     var e = 0u;
     if (casc.list.z == 2u) {
       let ws = u32(frame.lod2.w) % WAKE_SLOTS;
-      if (t >= min(atomicLoad(&wake[wake_hdr(ws) + u32(casc.lv)]), casc.list.y)) { return vec2f(0.); }
-      e = atomicLoad(&wake[wake_list(ws) + u32(C.w) + t]);
+      if (t >= min(atomicLoad(&work[wake_hdr(ws) + u32(casc.lv)]), casc.list.y)) { return vec2f(0.); }
+      e = atomicLoad(&work[wake_list(ws) + u32(C.w) + t]);
     } else {
       if (t >= casc.list.y) { return vec2f(0.); }
-      e = work[casc.list.x + t];
+      e = atomicLoad(&work[casc.list.x + t]);
     }
     fresh = f32(e & 1u); g_ent = e & ~1u;
       g_mark = select(0u, 2u, (e & 2u) != 0u && casc.lv % lvx.st.x <= BOUNCE_MARK_LV);   // a probe read for visible pixels: mark what its hits read
