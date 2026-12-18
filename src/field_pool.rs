@@ -10,8 +10,12 @@
 //! a scene whose pages all fit is resident whole from the start. A frame that needs more than the pool holds leaves
 //! the rest out: field_d reads such a page's points from the next coarser resident level (a looser lower bound) and
 //! the overflow is counted.
+//!
+//! Identical bricks share a slot (a flat face's bricks along it are the same bytes): a resident slot is found by its
+//! contents' hash, and a page's block names it as any other; a slot is freed when no resident page names it.
 
 use rayon::prelude::*;
+use std::collections::HashMap;
 
 use crate::bake::EMPTY_OUT;
 use crate::fields::{dir_empty, level_nb, level_np, world_box, FieldLib, IN16, OUT16, PB, PB3, S3};
@@ -42,6 +46,9 @@ pub struct FieldPool {
     n_blocks: usize,
     free: Vec<u32>,
     free_blocks: Vec<u32>,
+    /// resident slots by their contents' hash: (slot, pages' bricks naming it); per slot its hash
+    shared: HashMap<u128, (u32, u32)>,
+    hash: Vec<u128>,
     /// per library page: resident (pages wholly empty never are: their directory entry says so)
     res: Vec<Option<Res>>,
     resident: Vec<u32>,
@@ -58,6 +65,8 @@ pub struct FieldPool {
     /// since the last report: frames, pages and slots uploaded, decode ms, write ms, pages dropped and left out, the
     /// slowest frame's ms; and in all, pages left out
     stats: (u32, usize, usize, f64, f64, usize, usize, f64),
+    /// the resident pages' bricks (slots named, shared or not)
+    named: usize,
     pub overflow: usize,
 }
 
@@ -123,6 +132,8 @@ impl FieldPool {
             n_blocks,
             free: (0..cap as u32).rev().collect(),
             free_blocks: (0..n_blocks as u32).rev().collect(),
+            shared: HashMap::new(),
+            hash: vec![0; cap],
             res: (0..np).map(|_| None).collect(),
             resident: vec![],
             used,
@@ -132,6 +143,7 @@ impl FieldPool {
             dir,
             blocks,
             stats: (0, 0, 0, 0.0, 0.0, 0, 0, 0.0),
+            named: 0,
             overflow: 0,
         }
     }
@@ -190,7 +202,16 @@ impl FieldPool {
                     break;
                 }
                 let r = self.res[p as usize].take().unwrap();
-                self.free.extend(r.slots);
+                self.named -= r.slots.len();
+                for s in r.slots {
+                    let h = self.hash[s as usize];
+                    let e = self.shared.get_mut(&h).unwrap();
+                    e.1 -= 1;
+                    if e.1 == 0 {
+                        self.shared.remove(&h);
+                        self.free.push(s);
+                    }
+                }
                 self.free_blocks.push(r.block);
                 self.changed.push((p, dir_empty(lib.pages[p as usize].kind)));
                 dropped += 1;
@@ -198,17 +219,34 @@ impl FieldPool {
             self.resident.retain(|&p| self.res[p as usize].is_some());
         }
         let t1 = bevy::platform::time::Instant::now();
-        let pages: Vec<(u32, crate::fields::PageData)> = need.par_iter().map(|&p| (p, lib.decode_page(p as usize))).collect();
+        let pages: Vec<(u32, crate::fields::PageData, Vec<u128>)> = need
+            .par_iter()
+            .map(|&p| {
+                let d = lib.decode_page(p as usize);
+                let h = d.slots.chunks_exact(S3).map(|s| u128::from_le_bytes(blake3::hash(bytemuck::cast_slice(s)).as_bytes()[..16].try_into().unwrap())).collect();
+                (p, d, h)
+            })
+            .collect();
         let t2 = bevy::platform::time::Instant::now();
         let (mut slots_up, mut left) = (0, 0);
-        for (p, d) in pages {
-            if self.free_blocks.is_empty() || self.free.len() < d.slots.len() / S3 {
+        for (p, d, hashes) in pages {
+            if self.free_blocks.is_empty() || self.free.len() < hashes.iter().filter(|h| !self.shared.contains_key(h)).count() {
                 left += 1;
                 continue;
             }
             let block = self.free_blocks.pop().unwrap();
-            let slots: Vec<u32> = (0..d.slots.len() / S3).map(|_| self.free.pop().unwrap()).collect();
-            for (k, &s) in slots.iter().enumerate() {
+            let mut slots = Vec::with_capacity(hashes.len());
+            for (k, h) in hashes.into_iter().enumerate() {
+                if let Some(e) = self.shared.get_mut(&h) {
+                    e.1 += 1;
+                    slots.push(e.0);
+                    continue;
+                }
+                let s = self.free.pop().unwrap();
+                self.shared.insert(h, (s, 1));
+                self.hash[s as usize] = h;
+                slots.push(s);
+                slots_up += 1;
                 let s = s as usize;
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -234,7 +272,7 @@ impl FieldPool {
             debug_assert_eq!(entries.len(), PB3);
             queue.write_buffer(data, ((self.blocks + PB3 * block as usize) * 4) as u64, bytemuck::cast_slice(&entries));
             self.changed.push((p, block as f32));
-            slots_up += slots.len();
+            self.named += slots.len();
             self.res[p as usize] = Some(Res { block, slots });
             self.resident.push(p);
         }
@@ -262,10 +300,12 @@ impl FieldPool {
         let st = &self.stats;
         let n = st.0.max(1) as f64;
         format!(
-            "field pool: {:.1} of {:.1} MB resident ({} pages); {} frames: {:.1} pages ({:.1} MB) uploaded a frame, decode {:.2} ms and write {:.2} ms a frame ({:.3} and {:.3} ms a page), slowest frame {:.1} ms, {} dropped, {} left out ({} in all)",
+            "field pool: {:.1} of {:.1} MB resident ({} pages, {} bricks in {} slots); {} frames: {:.1} pages ({:.1} MB) uploaded a frame, decode {:.2} ms and write {:.2} ms a frame ({:.3} and {:.3} ms a page), slowest frame {:.1} ms, {} dropped, {} left out ({} in all)",
             used as f32 * mb,
             cap as f32 * mb,
             self.resident.len(),
+            self.named,
+            self.cap - self.free.len(),
             st.0,
             st.1 as f64 / n,
             (st.2 * SLOT_BYTES) as f64 / n * mb as f64,
