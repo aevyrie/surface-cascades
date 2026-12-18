@@ -261,7 +261,7 @@ function buildControls(cat, st) {
     toggle('Direct light', 'direct');
     toggle('Bounce lighting', 'bounce');
     toggle('Moving objects and lights', 'light');
-    toggle('Reflection rays', 'refl', 'Traced reflections on low-roughness surfaces');
+    choice('Reflections', 'refl', [['high', 'High'], ['medium', 'Medium'], ['off', 'Off']], 'Traced reflections on low-roughness surfaces. Medium: cheaper; glossy reflections a little sharper or blurrier than their roughness');
     range('Exposure', 'expo', 0.1, 6, 0.05, v => v.toFixed(2));
     toggle('Lens glare', 'flare', 'Starburst and halo of a camera lens around bright lights');
     range('Glare strength', 'flareI', 0, 4, 0.05, v => v.toFixed(2), '1: as much light as a real lens at f/8 diffracts');

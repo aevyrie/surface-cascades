@@ -195,7 +195,7 @@ fn lobe_t_end(p: vec3f, rough: f32) -> f32 {
     let ws = select(select(1. - rp.y, 1., rp.y <= .001), rp.y, t == 1);
     let j = i32(rp.x) + t; let b = j * nls(); let nl = stack_top(b) - b + 1;
     let lc = clamp(lf, lod - f32(j), f32(nl));
-    let c0 = i32(floor(lc)); let fr = lc - f32(c0); let c1 = min(c0 + 1, nl);
+    let c0 = i32(select(floor(lc), round(lc), REFL_MED)); let fr = select(lc - f32(c0), 0., REFL_MED); let c1 = min(c0 + 1, nl);
     te += ws * mix(lobe_start(b, c0), lobe_start(b, c1), fr);
   }
   return te;
@@ -215,7 +215,7 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
     let ws = select(select(1. - rp.y, 1., rp.y <= .001), rp.y, t == 1);
     let j = i32(rp.x) + t; let b = j * nls(); let nl = stack_top(b) - b + 1;
     let lc = clamp(lf, lod - f32(j), f32(nl));
-    let c0 = i32(floor(lc)); let fr = lc - f32(c0); let c1 = min(c0 + 1, nl);
+    let c0 = i32(select(floor(lc), round(lc), REFL_MED)); let fr = select(lc - f32(c0), 0., REFL_MED); let c1 = min(c0 + 1, nl);
     if (hi && fr <= .001) { continue; }
     Lb += ws * select(select(1. - fr, 1., fr <= .001), fr, hi) * lobe_beyond(b, select(c0, c1, hi), p, n, R);
   }
@@ -504,9 +504,12 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   return max(R, vec3f(0.));
 }
 
-// Pipeline specialization (one pipeline per DBG x PRIMARY): the viewer rewrites these two lines.
+// Pipeline specialization (one pipeline per DBG x PRIMARY x REFL_MED): the viewer rewrites these three lines.
 const DBG: u32 = 0u;
 const PRIMARY: u32 = 0u;
+// reflections at medium (setting refl): a lobe reads the merged level nearest its width, not the blend of the two
+// around it
+const REFL_MED: bool = false;
 
 // ---- primary visibility ------------------------------------------------------------------------------------------
 // 0: exact scene_static ∪ scene_dynamic (the solver may march the clipmap; the viewer doesn't)

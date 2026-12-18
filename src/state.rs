@@ -37,7 +37,8 @@ pub struct FrameState {
     pub probe_age: bool,
     /// 0 normal, 1 irradiance only, 2 normals
     pub debug: u32,
-    pub refl: bool,
+    /// reflections: 0 off, 1 medium, 2 high (viewer.rs REFL_STEPS)
+    pub refl: u8,
     /// near-field diffuse ("cascade -1"): 0 probes only, 1 per-pixel trace, 2 SDF AO × probes
     pub near: u32,
     pub near_rays: u32,

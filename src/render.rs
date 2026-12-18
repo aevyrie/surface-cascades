@@ -242,7 +242,7 @@ fn prepare_gi(
         debug: f.debug,
         overlay_col: f.overlay_col.extend(1.0).to_array(),
         temporal: f.temporal.clamp(0.0, 0.98),
-        view: [gi.solver.bias, gi.solver.t_max, f.refl as u32 as f32],
+        view: [gi.solver.bias, gi.solver.t_max, (f.refl > 0) as u32 as f32],
         lod: gi.solver.lod_u[0],
         lod2: gi.solver.lod_u[1],
         rects: [[0.0; 4]; 4 * MAX_RECTS],

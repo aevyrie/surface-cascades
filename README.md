@@ -116,7 +116,7 @@ switching to orbit picks the room the eye is in. C: fly / orbit camera (fly: WAS
 down/up, shift 4×; in fly mode D moves instead of toggling direct light). X: view (rc / path-traced reference /
 split, drag the divider / diff). Y: diff relative / absolute. , and .: diff scale. Z: freeze animation time (lets
 the reference converge with moving objects). V: GI on/off (off: direct light only). T: temporal reuse on/off. B: bounce. L: moving lights.
-D: direct lights. A: temporal antialiasing (orbit mode; in fly mode A moves). F: freeze GI. R: reflection rays. N: near field. M: near-trace rays (1–16). K: primary rays
+D: direct lights. A: temporal antialiasing (orbit mode; in fly mode A moves). F: freeze GI. R: reflections (high, medium, off). N: near field. M: near-trace rays (1–16). K: primary rays
 exact / sdf. G: debug view (shaded, irradiance, lighting, direct, specular, probe normals, probe count, normals,
 near-field occlusion). P or 1–5: probe overlay (mover probes in magenta). [ ]: exposure. O: LOD. J: LOD rate.
 U: mover probes. I: camera preset (rooms). H: HUD. F12: screenshot. Esc: quit.

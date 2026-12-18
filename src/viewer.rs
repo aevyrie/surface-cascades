@@ -89,6 +89,9 @@ struct Target {
 pub(crate) const TILE_N: u64 = 6 + 3 * crate::scenes::SLOT_WORDS as u64;
 const DBG0: &str = "const DBG: u32 = 0u;";
 const PRIM0: &str = "const PRIMARY: u32 = 0u;";
+const REFL0: &str = "const REFL_MED: bool = false;";
+/// reflections setting (refl): its steps by level (0 off, 1 medium, 2 high)
+pub const REFL_STEPS: [&str; 3] = ["off", "medium", "high"];
 const WG0: &str = "@compute @workgroup_size(8, 8)   // the viewer rewrites this line (VIEW_WG)";
 
 /// Composes the view source (viewer prelude + view.wgsl), before the per-pipeline specialization.
@@ -100,7 +103,7 @@ pub struct ViewPasses {
     /// view pipelines specialized per (debug view, primary mode), compiled on first use, each with its direct pass
     /// (view.wgsl dl_main, run before it where DL_PASS holds); `view_src` composes the full source with the
     /// specialization lines to rewrite
-    view_pipes: std::collections::HashMap<(u32, u32, bool), (Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>)>,
+    view_pipes: std::collections::HashMap<(u32, u32, bool, bool), (Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>)>,
     /// quarter-rate near trace (view.wgsl near_main), compiled with the first view pipeline
     near_pipe: Option<Pipe<wgpu::ComputePipeline>>,
     /// screen-tile shadow clearance (view.wgsl tile_main, tile_light_main, tile_mask_main), compiled with the first view
@@ -111,7 +114,7 @@ pub struct ViewPasses {
     view_ab: Option<(Vec<(String, String)>, (u32, u32))>,
     view_b: bool,
     view_src: ViewSrc,
-    view_key: (u32, u32),
+    view_key: (u32, u32, bool),
     /// view workgroup size (env VIEW_WG=XxY, default 8x8)
     view_wg: (u32, u32),
     ov_pipe: Pipe<wgpu::ComputePipeline>,
@@ -193,7 +196,7 @@ impl ViewPasses {
         let vp = view_prelude.clone();
         let view_src: ViewSrc = std::sync::Arc::new(move || {
             let s = format!("{}\n{}\n{}", vp(), src("camera.wgsl"), src("view.wgsl"));
-            assert!(s.contains(DBG0) && s.contains(PRIM0), "view.wgsl specialization lines missing");
+            assert!(s.contains(DBG0) && s.contains(PRIM0) && s.contains(REFL0), "view.wgsl specialization lines missing");
             // NEAR_NB_GAMMA=x: near-history neighbourhood clip width (tuning; view.wgsl NB_GAMMA, 1e9 = no clipping)
             match std::env::var("NEAR_NB_GAMMA").ok().and_then(|v| v.parse::<f32>().ok()) {
                 Some(g) => s.replace("const NB_GAMMA: f32 = 1.5;", &format!("const NB_GAMMA: f32 = {g:?};")),
@@ -217,7 +220,7 @@ impl ViewPasses {
         let view_u = uniform_init(device, "view params", &ViewU::zeroed());
         let ov_mover_u = uniform_init(device, "overlay movers", &OvUniform::zeroed());
         let raster = raster_pass;
-        Self { view_layout, ov_layout, view_pipes: Default::default(), near_pipe: None, tile_pipe: [None, None], view_src, view_key: (0, 0), view_b: false, view_ab: {
+        Self { view_layout, ov_layout, view_pipes: Default::default(), near_pipe: None, tile_pipe: [None, None], view_src, view_key: (0, 0, false), view_b: false, view_ab: {
             let wg = |v: &str| std::env::var(v).ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)) });
             let sub = std::env::var("VIEW_AB").ok().map(|s| s.split("&&&").map(|p| { let (a, b) = p.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) }).collect::<Vec<_>>());
             let wb = wg("VIEW_WG_B");
@@ -228,13 +231,13 @@ impl ViewPasses {
     /// Per-frame view uniform (near trace + reprojection camera + primary mode); call after `set_target`.
     /// Compile (once) and select the view pipeline for this frame's debug view and primary mode.
     pub fn select_pipeline(&mut self, device: &wgpu::Device, solver: &Solver, f: &FrameState) {
-        self.view_key = (f.debug, f.primary);
+        self.view_key = (f.debug, f.primary, f.refl == 1);
         self.view_b = self.view_ab.is_some() && self.frame_no % 2 == 1;
         for b in [false, true] {
             if b && self.view_ab.is_none() {
                 continue;
             }
-            let key = (f.debug, f.primary, b);
+            let key = (f.debug, f.primary, b, f.refl == 1);
             if self.view_pipes.contains_key(&key) {
                 continue;
             }
@@ -247,7 +250,9 @@ impl ViewPasses {
                     assert!(s.contains(from.as_str()), "VIEW_AB: '{from}' not found in the view source");
                     s = s.replace(from.as_str(), to);
                 }
-                s.replace(DBG0, &format!("const DBG: u32 = {}u;", key.0)).replace(PRIM0, &format!("const PRIMARY: u32 = {}u;", key.1))
+                s.replace(DBG0, &format!("const DBG: u32 = {}u;", key.0))
+                    .replace(PRIM0, &format!("const PRIMARY: u32 = {}u;", key.1))
+                    .replace(REFL0, &format!("const REFL_MED: bool = {};", key.3))
             });
             let s = source.clone();
             let pipe = compute_pipeline(device, "view", move || s(), &[&solver.g0_layout, &self.view_layout]);
@@ -264,7 +269,7 @@ impl ViewPasses {
             if self.near_pipe.is_none() {
                 self.near_pipe = Some(compute_pipeline_entry(device, "near trace", move || source(), "near_main", &[&solver.g0_layout, &self.view_layout]));
             }
-            info!("view pipeline (debug {}, primary {}{}) compiled in {:.0} ms", key.0, key.1, if b { ", B" } else { "" }, t0.elapsed().as_secs_f64() * 1e3);
+            info!("view pipeline (debug {}, primary {}{}{}) compiled in {:.0} ms", key.0, key.1, if key.3 { ", reflections medium" } else { "" }, if b { ", B" } else { "" }, t0.elapsed().as_secs_f64() * 1e3);
             self.view_pipes.insert(key, (pipe, dl));
         }
     }
@@ -425,7 +430,7 @@ impl ViewPasses {
         }
         {
             let b = self.view_b;
-            let Some((pipe, dl)) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b)) else { return };
+            let Some((pipe, dl)) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b, self.view_key.2)) else { return };
             let (Some(pipe), Some(dl)) = (pipe.get(), dl.get()) else { return };
             // the direct pass (view.wgsl DL_PASS: shaded views on the G-buffer)
             if f.primary == 2 && !self.sh_count && (f.debug == 0 || f.debug == 4) {
@@ -517,7 +522,8 @@ pub struct Controls {
     /// probe overlay coloured by update age (Shift+P, `probeAge`)
     pub probe_age: bool,
     pub debug: u32,
-    pub refl: bool,
+    /// reflections (setting refl, REFL_STEPS): 0 off, 1 medium, 2 high
+    pub refl: u8,
     /// near-field mode (0 probes, 1 pixel trace, 2 SDF AO) and rays per pixel
     pub near: u32,
     pub near_rays: u32,
@@ -592,7 +598,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "rooms": crate::scenes::camera_presets().iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "gi": c.gi, "textures": c.textures, "refl": c.refl, "expo": c.expo, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
+            "direct": c.direct, "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodRR": c.lod_rr, "lodVis": c.lod_vis,
             "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "giQuality": crate::solver::GI_QUALITY_MS.iter().find(|q| q.1 == c.gi_ms).map_or("high", |q| q.0),
@@ -620,7 +626,8 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "direct" => c.direct = b(),
         "gi" => c.gi = b(),
         "textures" => c.textures = b(),
-        "refl" => c.refl = b(),
+        // off / medium / high (1 / 0 and true / false: high / off)
+        "refl" => match REFL_STEPS.iter().position(|s| *s == v) { Some(i) => c.refl = i as u8, None => c.refl = if b() { 2 } else { 0 } },
         "expo" => match f() { Some(x) => c.expo = x.max(0.01), None => return false },
         "flare" => c.flare = b(),
         "flareI" | "flare-i" => match f() { Some(x) => c.flare_i = x.clamp(0.0, 10.0), None => return false },
@@ -1001,7 +1008,7 @@ impl Controls {
             probes: o.probes.unwrap_or(-1),
             probe_age: false,
             debug: o.debug.unwrap_or(0),
-            refl: !o.no_refl,
+            refl: if o.no_refl { 0 } else { 2 },
             near: o.near.unwrap_or(1),
             near_rays: o.near_rays.unwrap_or(4),
             near_res: o.near_res.unwrap_or(2),
@@ -1101,7 +1108,7 @@ fn keys(
         c.debug = (c.debug + 1) % DEBUG_VIEWS.len() as u32;
     }
     if kb.just_pressed(KeyCode::KeyR) {
-        c.refl = !c.refl;
+        c.refl = (c.refl + 2) % 3;
     }
     if kb.just_pressed(KeyCode::KeyN) {
         c.near = (c.near + 1) % 3;
@@ -1387,7 +1394,7 @@ fn hud(
         on(c.direct),
         on(c.gi),
         on(c.freeze),
-        on(c.refl),
+        REFL_STEPS[c.refl as usize],
         ["probes only", "pixel trace", "SDF AO"][c.near as usize],
         c.near_rays,
         if c.primary_sdf { "sdf" } else if cfg.raster { "raster" } else { "exact" },
