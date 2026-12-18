@@ -55,8 +55,8 @@ VIEWS = {
 }
 # glTF scenes (tools/scenes/<scene>.py -> assets/scenes/<scene>.glb) against Cycles: view -> (scene, camera); a scene
 # "<file>#<name>" is the glTF scene of that name in assets/scenes/<file>.glb (src/scenes/mod.rs split_spec).
-# Their reference is the Cycles render of the glb (tools/cycles_ref.py), cached by the hash of the glb, the render
-# script and its settings, and loaded with REF_FILE. Movers stay at their rest pose in surface-rc for now: time 0.
+# Their reference is the Cycles render of the glb (tools/cycles_ref.py), cached by cycles_key (the glb, the view and
+# the noise target), and loaded with REF_FILE. Movers stay at their rest pose in surface-rc for now: time 0.
 GLB = {"cornell-glb": ("cornell", "front"), "test-room-glb": ("test-room", "main"),
        "cove-glb": ("gi-showcase", "cove"), "reflector-glb": ("gi-showcase", "reflector"), "leak-glb": ("gi-showcase", "leak"),
        "city-street": ("city", "street"), "city-alley": ("city", "alley"), "city-courtyard": ("city", "courtyard"),
@@ -86,6 +86,19 @@ for _v, (_s, _c, *_) in GLB.items():
     _f, _, _n = _s.partition("#")
     VIEWS[_v] = ["--scene", f"assets/scenes/{_f}.glb" + (f"#{_n}" if _n else ""), "--room", _c, "--freeze-time", str(glb_time(_v))]
 BLENDER = os.environ.get("BLENDER", "blender")
+# A Cycles reference is ground truth: it depends on the scene and on what is rendered, not on the tooling that renders
+# it. Its key is the glb's bytes, the view and the noise target, and CYCLES_REF_VERSION, which changes only when what a
+# reference contains changes (the light paths or settings Cycles renders with); edits to the scripts that don't change
+# the image keep every cached reference.
+CYCLES_REF_VERSION = 1
+
+
+def cycles_key(glb, t_ms, cam, direct, name):
+    h = hashlib.sha256(open(glb, "rb").read())
+    h.update(f"v{CYCLES_REF_VERSION} {CYCLES_NOISE} 640x400 {t_ms} {cam} {direct} {name}".encode())
+    return h.hexdigest()[:16]
+
+
 CYCLES_CACHE = os.path.expanduser("~/.cache/surface-rc/cycles")
 # --direct: the direct term alone (RC --vskip indirect: emission + direct light, no probes, near field or reflection
 # rays) against references of first-vertex light only (--ref-depth 1), for the shadow estimator
@@ -179,7 +192,7 @@ def _mean(acc, tot):
 def cycles_ref(v):
     """the glb view's Cycles reference (.f32 at the reference resolution, 640x400; a -direct view: direct light only,
     cycles_ref.py --direct): the glb is rebuilt from its script, and Cycles renders it again only when the glb,
-    tools/cycles_ref.py or the settings changed"""
+    the view or CYCLES_REF_VERSION changed"""
     direct = v.endswith("-direct")
     scene, cam = GLB[v.removesuffix("-direct")][:2]
     t_ms = glb_time(v.removesuffix("-direct"))
@@ -189,11 +202,7 @@ def cycles_ref(v):
     blender([scene_script(file), "--", glb])
     spec = glb + (f"#{name}" if name else "")
     scene = scene.replace("#", "-")
-    h = hashlib.sha256()
-    for f in [glb, os.path.join(ROOT, "tools", "cycles_ref.py"), os.path.join(ROOT, "tools", "glb_import.py")]:
-        h.update(open(f, "rb").read())
-    h.update(f"{CYCLES_PILOT} {CYCLES_NOISE} {CYCLES_MAX_SPP} 640x400 {t_ms} {cam} {direct} {name}".encode())
-    out = os.path.join(CYCLES_CACHE, f"{scene}{'-direct' if direct else ''}-{h.hexdigest()[:16]}")
+    out = os.path.join(CYCLES_CACHE, f"{scene}{'-direct' if direct else ''}-{cycles_key(glb, t_ms, cam, direct, name)}")
     ref = os.path.join(out, cam + ".f32")
     if not os.path.exists(ref):
         print(f"  rendering the {v} Cycles reference (to per-pixel noise {CYCLES_NOISE}, cached)", file=sys.stderr, flush=True)
