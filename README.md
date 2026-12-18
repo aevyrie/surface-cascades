@@ -181,6 +181,8 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   are clean. The tools start `surface-rc` directly (it queues itself); Blender renders hold a slot per
   render (`blender -b --python tools/gpuq_blender.py --python <script>`); other GPU programs run under
   `gpuq run -- <cmd>`, which holds one slot for the whole command.
+- `tools/compare.py out.png [--cols N] [--title t] "label=a.png" ...`: a labelled comparison sheet, each panel with its
+  label above it; every side-by-side image (renders, references, before and after) is made with it.
 - `tools/qgate.py [--quick] [--scenes a,b] [--spp n] [--json out] [-- <RC args>]`: per view of the scene set, relL1,
   gradL1 (relative L1 of the differences between neighbouring 8×8 block means: blockiness, probe grids, shadow
   edges), ratio (mean RC / mean reference: above 1 is energy gain) and GPU ms. RC and reference are compared over the same
