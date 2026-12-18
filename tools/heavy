@@ -1,28 +1,13 @@
 #!/bin/sh
 # tools/heavy CMD...: runs a heavy job (a release build, a gate, a Blender render, a benchmark) so the machine stays
-# usable. One heavy job runs at a time machine-wide (a lock directory, freed when its holder exits); it also waits
-# while the one-minute load average is above HEAVY_MAX_LOAD (default 8 on this 10-core Mac). The job runs clamped to
-# background QoS (efficiency cores, behind every interactive app; children inherit it) at the lowest nice, with cargo
-# and Blender limited to 4 threads and cargo compiling without sccache. A job already inside tools/heavy (HEAVY_HELD set) runs straight away.
-[ -n "$HEAVY_HELD" ] && exec "$@"
-lock="$HOME/.cache/surface-rc/heavy.lock"
-mkdir -p "$(dirname "$lock")"
+# usable. It waits while the one-minute load average is above HEAVY_MAX_LOAD (default 8 on this 10-core Mac), then
+# runs the command clamped to background QoS (efficiency cores, behind every interactive app; children inherit it) at
+# the lowest nice, with cargo and Blender limited to 4 threads. Cargo compiles without sccache: its server runs
+# outside this process tree, so the compiles it ran would escape the clamp.
 max=${HEAVY_MAX_LOAD:-8}
-while :; do
-    if mkdir "$lock" 2>/dev/null; then
-        echo $$ > "$lock/pid"
-        load=$(sysctl -n vm.loadavg | awk '{printf "%d", $2}')
-        [ "$load" -lt "$max" ] && break
-        rm -rf "$lock"
-        echo "heavy: load $load >= $max, waiting" >&2
-    else
-        holder=$(cat "$lock/pid" 2>/dev/null)
-        if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then rm -rf "$lock"; continue; fi
-        echo "heavy: waiting for pid $holder's heavy job" >&2
-    fi
+while [ "$(sysctl -n vm.loadavg | awk '{printf "%d", $2}')" -ge "$max" ]; do
+    echo "heavy: load $(sysctl -n vm.loadavg | awk '{print $2}') >= $max, waiting" >&2
     sleep 20
 done
-trap 'rm -rf "$lock"' EXIT INT TERM HUP
-# no sccache: its server runs outside this process tree, so the compiles it ran would escape the QoS clamp
-export HEAVY_HELD=1 RUSTC_WRAPPER= CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4} BLENDER_THREADS=${BLENDER_THREADS:-4}
-taskpolicy -c background nice -n 19 "$@"
+export RUSTC_WRAPPER= CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4} BLENDER_THREADS=${BLENDER_THREADS:-4}
+exec taskpolicy -c background nice -n 19 "$@"
