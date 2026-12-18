@@ -396,10 +396,8 @@ const LIGHT_CUT: f32 = .004;
 // lights 0-7, sun 8, rectangles 9-12) is blocked from every point within VIS_RHO cascade-0 spacings of the probe, and
 // g_need[vis_at(k, 0)] holds the frame it was tested. A shadow march from such a point returns 0, so direct_light
 // skips it. A bit counts only if tested no earlier than the light last moved; only static geometry proves a bit, so
-// movers never leave one stale. VIS_CACHE is false where the static SDF is animated (Prelude::vis_cache). With a
-// clipmap, a probe's bits hold while every sample their proofs read is served by the level that served it then
-// (vis_box, clip_box_key): a window moving with the camera changes the field only near its faces, so only probes whose
-// proofs read there are retested.
+// movers never leave one stale. VIS_CACHE is false where the static geometry changes (Prelude::vis_cache); a clipmap's
+// windows following the camera change only which level answers a point, so a bit proved on any level stays true.
 // Every probe also caches each light's shadow factor at its position (vis_at(k, 4..7); light_vis.wgsl), which
 // probe-ray hits read instead of marching (hit_direct): the light reaching a hit feeds indirect light, a
 // probe-resolution quantity.
@@ -407,35 +405,6 @@ const VIS_CACHE: bool = true;
 // a probe read within this many frames stays current (light_vis.wgsl); hit_direct restamps it after half of that
 const VIS_HOLD: u32 = 16u;
 const VIS_RHO: f32 = 1.;
-// The clipmap levels that serve the box c ± e: a point's static distance is that of the finest level whose window
-// holds its voxel cell (sdf_clip.wgsl clip_level, where the windows nest), and each level's distance is a function of
-// the point alone. So the field over the box is the same while the same level serves each of its points, which this key
-// identifies: the finest level whose window holds all of the box, and the windows (origins) of the finer levels that
-// hold part of it. A level holding none of it, or a coarser one, adds only its absence. Constant without levels.
-fn clip_box_key(c: vec3f, e: vec3f) -> u32 {
-  let nl = i32(su.clip.x); let w = 8. * su.clip.y;
-  var h = 2166136261u;
-  for (var l = 0; l < nl; l++) {
-    let L = su.clip_lv[l];
-    // the points whose voxel cell floor(p / h - 1/2) the window [o, o + w) holds
-    let lo = (L.yzw + .5) * L.x; let hi = (L.yzw + w + .5) * L.x;
-    if (all(c - e >= lo) && all(c + e < hi)) { return (h ^ u32(l)) * 16777619u; }
-    if (any(c + e < lo) || any(c - e >= hi)) { continue; }
-    let o = bitcast<vec3u>(L.yzw);
-    h = (h ^ (u32(l) | 0x100u)) * 16777619u;
-    h = (h ^ o.x) * 16777619u; h = (h ^ o.y) * 16777619u; h = (h ^ o.z) * 16777619u;
-  }
-  return h ^ 0x80000000u;
-}
-// Probe k's blocked-bit box (vis_at(k, 9..11)): centre and half extent, as stored (f16 pairs; light_vis.wgsl
-// vis_box_store widens it so the stored box holds the samples).
-struct VisBox { c: vec3f, e: vec3f }
-fn vis_box(k: i32) -> VisBox {
-  let a = unpack2x16float(g_need[vis_at(k, 9)]); let b = unpack2x16float(g_need[vis_at(k, 10)]); let d = unpack2x16float(g_need[vis_at(k, 11)]);
-  return VisBox(vec3f(a, b.x), vec3f(b.y, d));
-}
-// probe k's blocked bits were proved on the field the box's samples read now
-fn vis_box_ok(k: i32) -> bool { let B = vis_box(k); return clip_box_key(B.c, B.e) == g_need[vis_at(k, 12)]; }
 // (blocked bits, frame tested) of the nearest level-0 probe within VIS_RHO spacings of ro ((0, 0): none)
 fn vis_word(ro: vec3f) -> vec2u {
   if (!VIS_CACHE) { return vec2u(0u); }
@@ -450,7 +419,7 @@ fn vis_word(ro: vec3f) -> vec2u {
     let d = g_pn[k].xyz - ro; let d2 = dot(d, d);
     if (d2 <= best) { best = d2; kb = k; }
   }
-  if (kb < 0 || !vis_box_ok(kb)) { return vec2u(0u); }
+  if (kb < 0) { return vec2u(0u); }
   return vec2u(g_need[4 * kb + 3], g_need[vis_at(kb, 0)]);
 }
 // light i is proved blocked at w's probe, tested no earlier than the light last moved (frame `moved`)
@@ -749,9 +718,7 @@ const TILE_BSTEPS: i32 = 32;
 // Where none of them faces the hit's way (nd = 0 for all: edges, undersides, small parts), a second tier weighs each
 // probe by its trilinear weight alone, among those that see the hit: in front of the hit's surface plane and the hit
 // in front of the probe's (probe_side, both ways, at the stack's base spacing, so never across a wall).
-// Only probes whose cache is current count (static lights since frame.num_rects.z, dynamic ones since .w; light_vis
-// refreshes a probe's factors before the cascades read them where the clipmap level serving its surroundings changed),
-// and every
+// Only probes whose cache is current count (static lights since frame.num_rects.z, dynamic ones since .w), and every
 // probe read is stamped (vis_at(k, 3), every VIS_HOLD / 2 frames: fewer writes) so light_vis keeps it current. Where no probe covers the hit it marches every
 // light, and so does a hit on a rigid moving object: the world's probes sit on the static surfaces, whose shadow says
 // nothing of a mover's (a sunlit card turning in a dark room is in the shadow of every probe around it). Skin

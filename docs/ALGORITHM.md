@@ -431,12 +431,10 @@ segments is solid, deeper than 2.5 times the cone's radius plus margin, at a gri
 samples' solid balls cover it (`light_vis.wgsl`). Shading points skip the march for a
 light their nearest such probe proved blocked, so the skip returns what the march would. A light that moved since a
 probe's test doesn't use its bit; movers never prove one. Probes that visible pixels read are retested when a light
-moves. With a clipmap the static distance at a point is that of the finest level whose window holds it, and each
-level's is a function of the point alone. So a probe's bits hold while the same level serves every sample their
-proofs read: the probe keeps the box holding those samples and a key of the levels serving it (the finest level
-holding all of it, and the windows of the finer ones holding part of it). A window that moves with the camera changes
-the field only near its faces, so a probe is retested only where its proofs read there. The cache is off where the
-static SDF is animated.
+moves. A probe's bits and shadow factors are facts about the static geometry, so they stay valid while it stays the
+same: a clipmap window moving with the camera changes which level answers a point, not what is there, and a bit
+proved on a finer level stays as true as a fresh one on a coarser level. The cache is off where the static SDF is
+animated.
 
 The opposite case, a march that returns exactly 1, is proved per 8×8-pixel screen tile and light before the view
 pass (from the G-buffer), so those pixels skip the march; the skip, too, returns what the march would. The march
@@ -486,7 +484,7 @@ sphere grown by how far it moved, against the cones' widest radius about the axi
 At a refresh, the distance field of the moving objects that occlude (moving direct lights don't: the march steps
 through them) is first cone-marched alone along each static light's shadow ray with its Lipschitz bound (as for the
 specular lobe), over a cone wide enough for the march's sub-cones. Where it clears them, the march reads the static field only, so the factor depends only on the probe's slot, the light and the
-static field: it is kept as it is, exactly, until the slot takes in a new cell, the light moves, the clipmap level serving the probe's surroundings changes, or a moving object
+static field: it is kept as it is, exactly, until the slot takes in a new cell, the light moves, or a moving object
 comes within reach of the cones (then the march reads both fields, at each refresh). A hit evaluates
 every light itself, unshadowed in closed form, and takes each one's shadow factor interpolated from the probes: from
 the levels of its ring stack finest first, each taking the share its irradiance weight covers (trilinear × normal
