@@ -259,7 +259,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
     if (SH_COUNT) { g_sh_stat.x += 1.; }
     var h: vec2f;
     if (legacy) { h = map(q); if (SH_COUNT) { g_sh_stat.y += 1.; g_sh_stat.z += 1.; } } else {
-      let ds = shadow_static_d(q);
+      var ds = 1e9; if (!g_sh_dyn) { ds = shadow_static_d(q); }
       if (dyn.x - (t - t_e) <= ds) { dyn = shadow_dyn(q); t_e = t; if (SH_COUNT) { g_sh_stat.y += 1.; } }
       if (dyn.x - (t - t_e) <= ds) { h = dyn; }                                   // dynamic is (or may be) nearest
       else if (static_lights() && ds < max(.01, res * tan_a * t)) { h = vec2f(ds, shadow_static_id_d(q, ds)); if (SH_COUNT) { g_sh_stat.z += 1.; } }
@@ -339,7 +339,7 @@ const SH_SPLIT: f32 = .5;
 // the disc the same way, and the open shares add. Distances only: the dynamic part is evaluated once per cross-section
 // and bounded below by 1-Lipschitz, ids are not read (an emitter in the cross-section counts as occluder).
 fn shadow_lat_d(q: vec3f, l: f32, dyn_m: f32) -> f32 {
-  var d = shadow_static_d(q);
+  var d = 1e9; if (!g_sh_dyn) { d = shadow_static_d(q); }
   if (dyn_m - l <= d) { d = min(d, shadow_dyn(q).x); }
   if (SH_COUNT) { g_sh_stat.y += 1.; }
   return d;
@@ -426,6 +426,10 @@ var<private> g_sh_skip: array<vec4f, 2u * S_WORDS>;
 // objects being proved clear of their cones
 var<private> g_vis_stat: u32 = 0u;
 var<private> g_sh_static: bool = false;
+// g_vis_dyn (light_vis.wgsl): the lights in the mask whose march reads the moving objects only (g_sh_dyn): their
+// static-only factor is kept apart
+var<private> g_vis_dyn: u32 = 0u;
+var<private> g_sh_dyn: bool = false;
 const LIGHT_CUT: f32 = .004;
 // Light visibility cache (light_vis.wgsl): for level-0 probe k, g_need[4k + 3] has bit i set if light slot i
 // (common.wgsl N_SLOTS) is blocked from every point within VIS_RHO cascade-0 spacings of the probe, and
@@ -538,7 +542,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
         if ((g_vis_use & bt) != 0u) { sh = factor(g_vis_in, u32(slot)); }
         else if (!skip) {
           let e = u32(slot) / 4u; let c = u32(slot) % 4u; sk = vec2f(g_sh_skip[e][c], g_sh_skip[S_WORDS + e][c]);
-          if (!(sk.x <= .01 && sk.y >= tmax)) { g_sh_static = (g_vis_stat & bt) != 0u; found = true; break; }
+          if (!(sk.x <= .01 && sk.y >= tmax)) { g_sh_static = (g_vis_stat & bt) != 0u; g_sh_dyn = (g_vis_dyn & bt) != 0u; found = true; break; }
         }
         E += K * (s * sh);
         if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; }

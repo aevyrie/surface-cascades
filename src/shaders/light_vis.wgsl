@@ -27,7 +27,8 @@
 // factor marched that way (bit i of vis_at(k, VIS_STATIC)) is kept as long as they stay clear, and marched again only once
 // one comes within reach. While no moving geometry changed since a probe's last refresh (frame.static_lights.y, the
 // frame of the last change, at most its stamp) and its static lights are current, every static light's factor still
-// holds, static-only or marched with the moving objects: the refresh keeps them all and only advances its stamp.
+// holds, static-only or marched with the moving objects: the refresh keeps them all and only advances its stamp. A
+// factor marched with the moving objects is marched in two parts, the static field's kept (see the march below).
 const VIS_N: i32 = 7;             // grid samples per side of the disk
 const VIS_FILL: u32 = 8u;         // probes never tested are first tested over this many frames
 const VIS_OFF: f32 = .015;
@@ -273,15 +274,37 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     m |= sw;
   }
   if (m == 0u && !due) { return; }
-  g_vis_rec = true; g_vis_all = true; g_vis_stat = ex;
-  _ = direct_light_m(P, nrm, SH_LIFT, m);
-  g_vis_rec = false; g_vis_all = false; g_vis_stat = 0u;
+  // The static lights marched with the moving objects (sp) are marched in two parts: on the static field alone (kept in
+  // VIS_SFAC while the cache is current; marched now where not kept, st, with the static-only factors) and on the
+  // moving objects alone along the same cones. Each gives the light's visible share past its own occluders; the factor
+  // is the less of the two, the share past both where one's occluders lie within the other's shadow. The static part's
+  // march is the bare one (g_vis_all), whose receiver plane covers the disc's lower side, where the moving objects'
+  // shadows over the probes' surfaces fall too.
+  let SM = select(0u, g_need[vis_at(k, VIS_SMASK)], cur);
+  let sp = m & ~dm & ~ex;
+  let st = (m & ex) | (sp & ~SM);
+  var V: array<f32, S_SLOTS>;
+  g_vis_rec = true; g_vis_all = true;
+  for (var ps = 0u; ps < 2u; ps++) {
+    g_vis_stat = select(st, 0u, ps == 1u); g_vis_dyn = select(0u, sp, ps == 1u);
+    _ = direct_light_m(P, nrm, SH_LIFT, select(st | dm, sp, ps == 1u));
+    if (ps == 0u) { V = g_vis; }
+  }
+  g_vis_rec = false; g_vis_all = false; g_vis_stat = 0u; g_vis_dyn = 0u;
   for (var j = 0u; j < S_WORDS; j++) {
     if (((m >> (4u * j)) & 15u) == 0u) { continue; }
     var v = unpack4x8unorm(g_need[vis_at(k, 4 + i32(j))]);
-    for (var c = 0u; c < 4u; c++) { let i = 4u * j + c; if ((m & (1u << i)) != 0u) { v[c] = g_vis[i]; } }
+    var vs = unpack4x8unorm(g_need[vis_at(k, VIS_SFAC + i32(j))]);
+    for (var c = 0u; c < 4u; c++) {
+      let i = 4u * j + c; let b = 1u << i;
+      if ((st & b) != 0u) { vs[c] = V[i]; }
+      if ((sp & b) != 0u) { v[c] = min(vs[c], g_vis[i]); }
+      else if ((m & b) != 0u) { v[c] = V[i]; }
+    }
     g_need[vis_at(k, 4 + i32(j))] = pack4x8unorm(v);
+    if (((st >> (4u * j)) & 15u) != 0u) { g_need[vis_at(k, VIS_SFAC + i32(j))] = pack4x8unorm(vs); }
   }
+  if (st != 0u || SM != g_need[vis_at(k, VIS_SMASK)]) { g_need[vis_at(k, VIS_SMASK)] = SM | st; }
   if (due) { g_need[vis_at(k, 1)] = F; g_need[vis_at(k, VIS_STATIC)] = ex; }
   // a factor marched again with the moving objects is no longer a kept static-only one
   if (sw != 0u) { g_need[vis_at(k, VIS_STATIC)] &= ~sw; }

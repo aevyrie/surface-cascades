@@ -93,8 +93,8 @@ impl Prelude {
 /// ring reset list (ring_reset.wgsl): the slot took back the cell it last held, with the same probe (rings.rs alloc)
 const RESET_KEEP: u32 = 1 << 31;
 /// words per probe for the light visibility cache (common.wgsl VIS_WORDS): 4 stamps, the light slots' factors, the
-/// static-only bits
-pub(crate) const VIS_WORDS: i32 = 5 + crate::scenes::SLOT_WORDS as i32;
+/// static-only bits, the bits of the static-only factors kept and those factors
+pub(crate) const VIS_WORDS: i32 = 6 + 2 * crate::scenes::SLOT_WORDS as i32;
 /// a light is dynamic while it moved within this many frames: probes cache its direct light apart from the static
 /// lights', refreshed every frame (light_vis.wgsl)
 const DYN_HOLD: u32 = 8;
