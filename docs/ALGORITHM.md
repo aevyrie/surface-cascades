@@ -40,7 +40,9 @@ A glTF material's base colour is its baseColorFactor times its baseColorTexture.
 the raster G-buffer samples the texture at the surface (each image at its own resolution, in sRGB arrays by
 power-of-two size, mipmapped in linear values, trilinear with anisotropic filtering) and the pixel shades with that albedo. Everything else that needs an
 albedo (the voxel materials, probe-ray, near-trace and reflection hits, light visibility) takes the material's mean
-albedo: the factor times the texture's mean over its pixels in linear values (`mesh.rs`). With the setting
+albedo: the factor times the texture's mean in linear values over the surface that wears it, the texels under the
+UVs of the material's triangles, each triangle weighted by its area (`mesh.rs`; an atlas holds many materials'
+parts, each its own mean). A textured emission takes its mean the same way. With the setting
 `textures` off, primary pixels take that mean too; the GI is the same either way, so the image keeps its light
 budget and its average brightness. The path-traced reference samples the texture at every hit (all of them, or
 none with `textures` off).

@@ -36,8 +36,9 @@ Conventions:
   numpy from simple shapes (brick, tiles, plank and herringbone floors, wallpaper prints, panelling and baseboards,
   rugs, framed pictures), supersampled for crisp edges, deterministic (the glb is the same every build). Repeating
   textures are box-projected in world metres (wall patterns line up with the floor at y = 0); fitted ones (Tex(...,
-  fit=True): pictures, rugs) span each face of their object. surface-rc's GI uses each texture's mean colour, as do
-  its primary pixels with textures off. The images ship inside the glb as JPEG.
+  fit=True): pictures, rugs) span each face of their object. surface-rc's GI uses each material's mean colour (its
+  texture's mean over the faces that wear it), as do its primary pixels with textures off. The images ship inside
+  the glb as JPEG.
 - Variants: a script may add Blender scenes (variant_scene) beside its first one, such as a scene by night. Each is a
   glTF scene of the same glb with its own nodes and extras, sharing the meshes, materials and images they have in
   common; surface-rc and tools/cycles_ref.py load the glTF scene <name> as `<file>.glb#<name>`, and the active scene

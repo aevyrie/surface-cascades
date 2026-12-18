@@ -1,9 +1,11 @@
 //! Minimal glTF 2.0 loader -> flat world-space triangle soup + per-material averages.
 //!
 //! Per glTF material:
-//!   albedo   = baseColorFactor.rgb × mean colour of baseColorTexture (sRGB-decoded, over its opaque pixels)
-//!   emission = emissiveFactor × average emissiveTexture × KHR_materials_emissive_strength (× emissive_scale)
-//!   rough    = roughnessFactor × average G of metallicRoughnessTexture; metal = metallicFactor (default 1) × average B
+//!   albedo   = baseColorFactor.rgb × mean colour of baseColorTexture (sRGB-decoded, over its opaque texels)
+//!   emission = emissiveFactor × mean emissiveTexture × KHR_materials_emissive_strength (× emissive_scale)
+//!   rough    = roughnessFactor × mean G of metallicRoughnessTexture; metal = metallicFactor (default 1) × mean B
+//! A texture's mean is over the surface that wears it (texture_means): the texels under the UVs of the material's
+//! triangles, each triangle weighted by its area (an atlas holds many materials' parts, each its own mean).
 //! Only the nodes of one glTF scene are read (`pick_scene`). Nodes targeted by an animation (with their subtrees)
 //! are left out: they are the scene's movers.
 //! Triangles of BLEND materials with alpha < 0.5 or transmission > 0.5 (glass, water) are dropped.
@@ -76,22 +78,128 @@ pub fn srgb_encode(c: f32) -> u8 {
     (s * 255.0 + 0.5) as u8
 }
 
-/// Average colour of an image over all its pixels (alpha < 0.5 skipped), optionally sRGB-decoded: the mean albedo of
-/// a base-colour texture, in linear values (what the GI uses for the textured material).
-fn average_image(bytes: &[u8], srgb_decode: bool) -> Option<[f32; 3]> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let lut: Vec<f64> = (0..256).map(|x| if srgb_decode { srgb(x as f32 / 255.0) as f64 } else { x as f64 / 255.0 }).collect();
-    let (mut r, mut g, mut b, mut w) = (0.0, 0.0, 0.0, 0.0);
-    for px in img.pixels() {
-        if px[3] < 128 {
-            continue;
+/// A material's textures that take a mean: base colour, metallic-roughness, emission.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Role {
+    Base,
+    MetalRough,
+    Emission,
+}
+
+/// A decoded image: rgba8 texels, rows top first.
+struct Texels {
+    w: usize,
+    h: usize,
+    px: Vec<[u8; 4]>,
+}
+
+/// Texel coordinate i of a wrapped texture coordinate (glTF samplers: repeat by default).
+fn wrap(x: f32, n: usize, mode: gltf::texture::WrappingMode) -> usize {
+    let t = x * n as f32;
+    let i = t.floor() as i64;
+    let n = n as i64;
+    (match mode {
+        gltf::texture::WrappingMode::ClampToEdge => i.clamp(0, n - 1),
+        gltf::texture::WrappingMode::Repeat => i.rem_euclid(n),
+        gltf::texture::WrappingMode::MirroredRepeat => {
+            let m = i.rem_euclid(2 * n);
+            if m < n { m } else { 2 * n - 1 - m }
         }
-        r += lut[px[0] as usize];
-        g += lut[px[1] as usize];
-        b += lut[px[2] as usize];
-        w += 1.0;
+    }) as usize
+}
+
+/// Per material and Role, the mean of its texture over the surface that wears it, in linear values (sRGB-decoded
+/// for base colour and emission): every triangle of every mesh primitive of the material, weighted by its area (in
+/// its mesh's frame), sampled at a grid of points over its UV triangle (about one per texel it covers, k x k for k up to MAX_K, the
+/// grid folded onto the triangle's barycentric half), each point the texel under it. Base-colour texels with alpha
+/// under 0.5 are cut out of the surface and left out. A material whose triangles cover no texel (none in the file)
+/// has no mean, and takes its factors alone.
+fn texture_means(doc: &gltf::Document, buffers: &[Vec<u8>], decoded: &HashMap<usize, Texels>) -> HashMap<(usize, Role), [f32; 3]> {
+    const MAX_K: usize = 16;
+    let lut_s: Vec<f64> = (0..256).map(|x| srgb(x as f32 / 255.0) as f64).collect();
+    let lut_l: Vec<f64> = (0..256).map(|x| x as f64 / 255.0).collect();
+    // the textured roles of a material: role, texture, TEXCOORD set
+    fn roles<'a>(m: &gltf::Material<'a>) -> Vec<(Role, gltf::Texture<'a>, u32)> {
+        let pbr = m.pbr_metallic_roughness();
+        let mut v = vec![];
+        if let Some(t) = pbr.base_color_texture() {
+            v.push((Role::Base, t.texture(), t.tex_coord()));
+        }
+        if let Some(t) = pbr.metallic_roughness_texture() {
+            v.push((Role::MetalRough, t.texture(), t.tex_coord()));
+        }
+        if let Some(t) = m.emissive_texture() {
+            v.push((Role::Emission, t.texture(), t.tex_coord()));
+        }
+        v
     }
-    Some(if w > 0.0 { [(r / w) as f32, (g / w) as f32, (b / w) as f32] } else { [0.0; 3] })
+    let prims: Vec<gltf::Primitive> = doc.meshes().flat_map(|m| m.primitives()).filter(|p| p.mode() == gltf::mesh::Mode::Triangles).collect();
+    let sums: HashMap<(usize, Role), [f64; 4]> = prims
+        .par_iter()
+        .map(|prim| {
+            let mut acc: HashMap<(usize, Role), [f64; 4]> = HashMap::new();
+            let Some(mi) = prim.material().index() else { return acc };
+            let reader = prim.reader(|b| Some(&buffers[b.index()][..]));
+            let Some(pos) = reader.read_positions().map(|p| p.collect::<Vec<_>>()) else { return acc };
+            let idx: Vec<u32> = reader.read_indices().map_or_else(|| (0..pos.len() as u32).collect(), |i| i.into_u32().collect());
+            for (role, tex, set) in roles(&prim.material()) {
+                let Some(img) = decoded.get(&tex.source().index()) else { continue };
+                let uv: Vec<[f32; 2]> = reader.read_tex_coords(set).map_or_else(|| vec![[0.0; 2]; pos.len()], |u| u.into_f32().collect());
+                let smp = tex.sampler();
+                let (ws, wt) = (smp.wrap_s(), smp.wrap_t());
+                let lut = if role == Role::MetalRough { &lut_l } else { &lut_s };
+                let a = acc.entry((mi, role)).or_insert([0.0; 4]);
+                for t in idx.chunks_exact(3) {
+                    let [p0, p1, p2] = [0, 1, 2].map(|j| Vec3::from_array(pos[t[j] as usize]));
+                    let area = 0.5 * (p1 - p0).cross(p2 - p0).length() as f64;
+                    if !(area > 0.0) {
+                        continue;
+                    }
+                    let [u0, u1, u2] = [0, 1, 2].map(|j| uv[t[j] as usize]);
+                    let (e1, e2) = ([u1[0] - u0[0], u1[1] - u0[1]], [u2[0] - u0[0], u2[1] - u0[1]]);
+                    let texels = 0.5 * (e1[0] * e2[1] - e1[1] * e2[0]).abs() * (img.w * img.h) as f32;
+                    // k x k points over the unit square folded onto the triangle (half of it): k² >= 2 x its texels
+                    let k = ((2.0 * texels).sqrt().ceil() as usize).clamp(1, MAX_K);
+                    let (mut c, mut n) = ([0.0f64; 3], 0usize);
+                    for i in 0..k {
+                        for j in 0..k {
+                            let (mut s, mut r) = ((i as f32 + 0.5) / k as f32, (j as f32 + 0.5) / k as f32);
+                            if s + r > 1.0 {
+                                (s, r) = (1.0 - s, 1.0 - r);
+                            }
+                            let (x, y) = (u0[0] + s * e1[0] + r * e2[0], u0[1] + s * e1[1] + r * e2[1]);
+                            let px = img.px[wrap(y, img.h, wt) * img.w + wrap(x, img.w, ws)];
+                            if role == Role::Base && px[3] < 128 {
+                                continue;
+                            }
+                            for ch in 0..3 {
+                                c[ch] += lut[px[ch] as usize];
+                            }
+                            n += 1;
+                        }
+                    }
+                    // the triangle's share: its area times the share of its points on the surface (alpha cut-outs)
+                    if n > 0 {
+                        let w = area / (k * k) as f64;
+                        for ch in 0..3 {
+                            a[ch] += w * c[ch];
+                        }
+                        a[3] += w * n as f64;
+                    }
+                }
+            }
+            acc
+        })
+        .reduce(HashMap::new, |mut x, y| {
+            for (k, v) in y {
+                let e = x.entry(k).or_insert([0.0; 4]);
+                for c in 0..4 {
+                    e[c] += v[c];
+                }
+            }
+            x
+        });
+    sums.into_iter().filter(|(_, v)| v[3] > 0.0).map(|(k, v)| (k, [(v[0] / v[3]) as f32, (v[1] / v[3]) as f32, (v[2] / v[3]) as f32])).collect()
 }
 
 /// The glTF scene named `name` (a scene spec's `#<name>`, scenes::split_spec), else the file's default scene, else its
@@ -123,20 +231,6 @@ pub fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_sca
         .collect::<Result<_, _>>()?;
     let doc = &gltf.document;
 
-    // Average every texture that a material uses (decoded once, in parallel).
-    let mut wanted: HashMap<(usize, bool), ()> = HashMap::new();
-    for m in doc.materials() {
-        let pbr = m.pbr_metallic_roughness();
-        if let Some(t) = pbr.base_color_texture() {
-            wanted.insert((t.texture().source().index(), true), ());
-        }
-        if let Some(t) = pbr.metallic_roughness_texture() {
-            wanted.insert((t.texture().source().index(), false), ());
-        }
-        if let Some(t) = m.emissive_texture() {
-            wanted.insert((t.texture().source().index(), true), ());
-        }
-    }
     let images: Vec<_> = doc.images().collect();
     let read_image = |i: usize| -> Option<Vec<u8>> {
         Some(match images[i].source() {
@@ -150,12 +244,28 @@ pub fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_sca
             }
         })
     };
-    let avgs: HashMap<(usize, bool), [f32; 3]> = wanted
-        .into_keys()
-        .collect::<Vec<_>>()
-        .into_par_iter()
-        .filter_map(|(i, s)| average_image(&read_image(i)?, s).map(|a| ((i, s), a)))
+    // every image a material takes a mean of, decoded once (in parallel), and the means (texture_means)
+    let mut used: Vec<usize> = doc
+        .materials()
+        .flat_map(|m| {
+            let pbr = m.pbr_metallic_roughness();
+            [pbr.base_color_texture().map(|t| t.texture()), pbr.metallic_roughness_texture().map(|t| t.texture()), m.emissive_texture().map(|t| t.texture())]
+        })
+        .flatten()
+        .map(|t| t.source().index())
         .collect();
+    used.sort();
+    used.dedup();
+    let decoded: HashMap<usize, Texels> = used
+        .into_par_iter()
+        .filter_map(|i| {
+            let img = image::load_from_memory(&read_image(i)?).ok()?.to_rgba8();
+            let (w, h) = (img.width() as usize, img.height() as usize);
+            Some((i, Texels { w, h, px: img.pixels().map(|p| p.0).collect() }))
+        })
+        .collect();
+    let means = texture_means(doc, &buffers, &decoded);
+    drop(decoded);
     let base_imgs: Vec<usize> = {
         let mut v: Vec<usize> = doc
             .materials()
@@ -170,7 +280,8 @@ pub fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_sca
     let mut skip = Vec::new();
     let mut materials: Vec<MeshMaterial> = doc
         .materials()
-        .map(|m| {
+        .enumerate()
+        .map(|(mi, m)| {
             let pbr = m.pbr_metallic_roughness();
             let f = pbr.base_color_factor();
             let transmission = m.transmission().map_or(0.0, |t| t.transmission_factor());
@@ -179,18 +290,16 @@ pub fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_sca
             let mut rough = pbr.roughness_factor();
             let mut metal = pbr.metallic_factor();
             let mut emission = Vec3::from_array(m.emissive_factor()) * m.emissive_strength().unwrap_or(1.0) * emissive_scale;
-            let tex = |t: Option<usize>, s: bool| t.and_then(|i| avgs.get(&(i, s))).map(|a| Vec3::from_array(*a));
-            if let Some(a) = tex(pbr.base_color_texture().map(|t| t.texture().source().index()), true) {
+            let mean = |r: Role| means.get(&(mi, r)).map(|a| Vec3::from_array(*a));
+            if let Some(a) = mean(Role::Base) {
                 albedo *= a;
             }
-            if let Some(a) = tex(pbr.metallic_roughness_texture().map(|t| t.texture().source().index()), false) {
+            if let Some(a) = mean(Role::MetalRough) {
                 rough *= a.y;
                 metal *= a.z;
             }
-            if emission.max_element() > 0.0 {
-                if let Some(a) = tex(m.emissive_texture().map(|t| t.texture().source().index()), true) {
-                    emission *= a;
-                }
+            if let Some(a) = mean(Role::Emission) {
+                emission *= a;
             }
             let bct = pbr.base_color_texture();
             let alpha_cut = match m.alpha_mode() {
@@ -335,4 +444,71 @@ pub fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A glb of two triangles sharing one 2x1 atlas (a red texel, a blue one): the first wears the red half as its
+    /// base colour, the second the blue half as its emission. Each material's mean is its own half's colour.
+    #[test]
+    fn texture_means_cover_the_worn_texels() {
+        let mut png = vec![];
+        let img = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]).unwrap();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let pos = f32s(&[0., 0., 0., 1., 0., 0., 0., 1., 0.]);
+        let uv_red = f32s(&[0.1, 0.1, 0.4, 0.1, 0.1, 0.9]);
+        let uv_blue = f32s(&[0.6, 0.1, 0.9, 0.1, 0.6, 0.9]);
+        let mut bin = [pos.clone(), uv_red.clone(), uv_blue.clone(), png.clone()].concat();
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let (np, nu) = (pos.len(), uv_red.len());
+        let json = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0, "scenes": [{"nodes": [0, 1]}],
+            "nodes": [{"mesh": 0}, {"mesh": 1}],
+            "meshes": [
+                {"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "material": 0}]},
+                {"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 2}, "material": 1}]}],
+            "materials": [
+                {"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}},
+                {"pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.5, 0.5, 1.0]}, "emissiveFactor": [1.0, 1.0, 1.0],
+                 "emissiveTexture": {"index": 0}}],
+            "textures": [{"source": 0}], "images": [{"bufferView": 3, "mimeType": "image/png"}],
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": np},
+                {"buffer": 0, "byteOffset": np, "byteLength": nu},
+                {"buffer": 0, "byteOffset": np + nu, "byteLength": nu},
+                {"buffer": 0, "byteOffset": np + 2 * nu, "byteLength": png.len()}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"},
+                {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"}]
+        });
+        let mut js = serde_json::to_vec(&json).unwrap();
+        while js.len() % 4 != 0 {
+            js.push(b' ');
+        }
+        let total = 12 + 8 + js.len() + 8 + bin.len();
+        let mut glb = vec![];
+        for w in [0x46546C67u32, 2, total as u32, js.len() as u32, 0x4E4F534A] {
+            glb.extend(w.to_le_bytes());
+        }
+        glb.extend(&js);
+        for w in [bin.len() as u32, 0x004E4942] {
+            glb.extend(w.to_le_bytes());
+        }
+        glb.extend(&bin);
+        let path = std::env::temp_dir().join(format!("texture_means_{}.glb", std::process::id()));
+        std::fs::write(&path, &glb).unwrap();
+        let m = load_gltf(&path, None, Mat4::IDENTITY, 1.0).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert!((m.materials[0].albedo - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-5, "{:?}", m.materials[0].albedo);
+        assert!((m.materials[1].emission - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-5, "{:?}", m.materials[1].emission);
+        assert!((m.materials[1].albedo - Vec3::splat(0.5)).length() < 1e-5);
+    }
 }
