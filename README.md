@@ -138,6 +138,8 @@ source (`load 4.1/10, GPU 12% busy, ac`). It ends `NOT COMPARABLE` when the load
 on battery (the GPU can then run at a fraction of its speed): that run's times don't compare with others'.
 Scripted runs (`--frames`, `--shot`, `--bench`, `--ghost`) ignore input and open without taking focus. They render headless at 1280×800 (`--headless-res WxH` sets another size) and fail after 120 s without a completed
 frame (`--watchdog s`; time spent waiting for the GPU doesn't count).
+A shot to be set beside a Cycles render takes `--flare 0`: Cycles renders have no lens glare, so with it the bright
+sources' halos read as a difference. The reference, split and diff views and the reference dumps are already without it.
 
 The GPU is shared machine-wide through gpuq (`~/code/gpuq`, installed with `cargo install --path ~/code/gpuq`; its
 README has the protocol), a queue that hands out slots of at most 15 s; a holder still running at 15 s is killed.
