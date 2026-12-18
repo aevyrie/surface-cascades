@@ -555,8 +555,10 @@ pub struct SparseVolume {
 /// Bake the triangles' distance within `band_vox` voxels of them, on the samples of `SparseVolume` (bricks `nb`).
 /// Distances are exact (the nearest triangle within the band); signs as `bake_grid`'s step 5, with components
 /// over the stored samples and, for the empty bricks, whole bricks (their samples all lie beyond the surface band,
-/// so each is connected); a component's vote counts the stored samples' local sides. `signed` false: magnitudes
-/// only, every empty brick EMPTY_OUT.
+/// so each is connected); a component's vote counts the stored samples' local sides. The samples reach past the
+/// triangles' bounds, so the component at their boundary is outside: it is empty when seen, whatever its vote (the
+/// vote counts only samples near the surface, where an open shell's back faces can outnumber its front). `signed`
+/// false: magnitudes only, every empty brick EMPTY_OUT.
 #[allow(clippy::too_many_arguments)]
 pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], min: Vec3, h: f32, nb: [usize; 3], band_vox: f32, opts: &BakeOpts, signed: bool) -> SparseVolume {
     const S: usize = B + 1;
@@ -743,10 +745,26 @@ pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], mi
         }
     }
 
-    // 4. per component: votes (stored samples' local sides), an `outside` point, a seen point
+    // 4. per component: votes (stored samples' local sides), an `outside` point, a seen point, the samples' boundary
     let nn = parent.len();
     let mut votes = vec![(0u64, 0u64); nn];
     let mut forced = vec![false; nn];
+    let mut edge = vec![false; nn];
+    for a in 0..3 {
+        let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+        for side in [0, n[a] - 1] {
+            for j in 0..n[b] {
+                for k in 0..n[c] {
+                    let mut v = [0; 3];
+                    (v[a], v[b], v[c]) = (side, j, k);
+                    if let Some((i, _)) = node(v) {
+                        let r = find(&mut parent, i as u32) as usize;
+                        edge[r] = true;
+                    }
+                }
+            }
+        }
+    }
     let mut seen = vec![opts.seen.is_empty(); nn];
     let in_seen = |p: Vec3| {
         let p = match opts.seen_xf { Some((r, t)) => r * p + t, None => p };
@@ -792,7 +810,7 @@ pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], mi
             forced[r] = true;
         }
     }
-    let sign = |r: usize| if forced[r] || (seen[r] && votes[r].0 >= votes[r].1) { 1.0 } else { -1.0 };
+    let sign = |r: usize| if forced[r] || (seen[r] && (edge[r] || votes[r].0 >= votes[r].1)) { 1.0 } else { -1.0 };
 
     // 5. signed samples; empty bricks inside
     let mut dist = Vec::with_capacity(ns * S3);
