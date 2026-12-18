@@ -32,14 +32,25 @@ fn clip_slot(e: u32) -> vec3f {
   let slot = e & ~CLIP_LIGHT;
   return vec3f(f32(slot & 63u), f32((slot >> 6u) & 63u), f32(slot >> 12u)) * 9.;
 }
-// the finest level whose window holds p's voxel cell (-1: none)
+// level L's window holds p's voxel cell
+fn clip_holds(L: i32, p: vec3f) -> bool {
+  let c = su.clip_lv[L]; let v = floor(p / c.x - .5) - c.yzw;
+  return all(v >= vec3f(0.)) && all(v < vec3f(8. * su.clip.y));
+}
+// the level whose window holds p's voxel cell, the finest where the windows nest (-1: none). The windows that follow
+// the camera are centred on it to within two of their bricks (clipmap.rs), so p's distance from level 0's centre
+// picks a level that holds it with a margin: from there down while the finer one holds p, else up to one that does
+const CLIP_SLACK: f32 = 40.;   // voxels: both centres' two bricks of drift, and a brick of snapping
 fn clip_level(p: vec3f) -> i32 {
-  let nl = i32(su.clip.x); let n = 8. * su.clip.y;
-  for (var L = 0; L < 8; L++) {
-    if (L >= nl) { break; }
-    let c = su.clip_lv[L]; let v = floor(p / c.x - .5) - c.yzw;
-    if (all(v >= vec3f(0.)) && all(v < vec3f(n))) { return L; }
+  let nl = i32(su.clip.x);
+  var L = 0;
+  if (nl > 1) {
+    let c = su.clip_lv[0]; let hw = 4. * su.clip.y;
+    let a = abs(p / c.x - c.yzw - hw);
+    L = clamp(i32(ceil(log2(max(max(a.x, max(a.y, a.z)) / (hw - CLIP_SLACK), 1.)))), 0, nl - 1);
+    for (; L > 0; L--) { if (!clip_holds(L - 1, p)) { break; } }
   }
+  for (; L < nl; L++) { if (clip_holds(L, p)) { return L; } }
   return -1;
 }
 const CLIP_BAND: f32 = 2.;   // clipmap.rs BAND
