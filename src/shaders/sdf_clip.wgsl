@@ -1,23 +1,29 @@
 // Clipmap SDF provider (mesh scenes): the instances' union, composited by clipmap.rs. Level L: a window of NB³
 // bricks (su.clip.y) of 8³ voxels of h_L = h0·2^L, world voxels [o_L, o_L + 8·NB) (o_L = su.clip_lv[L].yzw), stored
 // toroidally: world brick b is page b mod NB. Voxel v's centre is (v + ½)·h_L; brick b holds the points whose voxel
-// cell floor(p/h_L - ½) lies in [8b, 8b + 8). The page table (group 0 binding 6, RGBA32Uint, NB × NB × NB·levels)
-// holds per brick the static instances' pool slot, or EMPTY and their distance d_c at the brick's centre c (f32
-// bits) when no point of the brick comes within the band of their surface; and the rigid movers' pool slot, or EMPTY
-// where no mover comes within the cap. Slots hold 9³ voxels (the brick and its neighbours' first layer) in the brick
+// cell floor(p/h_L - ½) lies in [8b, 8b + 8). The page table (group 0 binding 6, R32Uint, NB × NB × 2·NB·levels:
+// the static pages of every level, then the movers') holds per brick a word for the static instances: their pool
+// slot, or CLIP_NO_SLOT with their distance d_c at the brick's centre c (f16, low bits) when no point of the brick
+// comes within the band of their surface; and one for the rigid movers: their pool slot, or CLIP_NO_SLOT where no
+// mover comes within the cap. Slots hold 9³ voxels (the brick and its neighbours' first layer) in the brick
 // pool (binding 5, RG16Float: distance clamped to su.clip.w voxels, material id), so a point's trilinear read stays
 // in its slot: one page read and one filtered read per sample.
 // Empty static bricks: the distance is 1-Lipschitz, so at p it is at least |d_c| - |p - c| with d_c's sign. Without
 // a mover slot, the movers are bounded by their spheres (farther than the cap there).
 // The static instances alone are the static part (sdf_baked, map_static, shadow_static_d); the movers join the
 // dynamic part (clip_dyn), so a mover moving leaves the static part as it was.
-const CLIP_EMPTY: u32 = 0xffffffffu;
-fn clip_page(L: i32, b: vec3i) -> vec4u {
+const CLIP_NO_SLOT: u32 = 0x80000000u;
+const CLIP_LIGHT: u32 = 0x40000000u;   // a static page's slot may hold a direct light's id
+// world brick b's static page word (k = 0) or movers' (k = 1) on level L
+fn clip_page(L: i32, b: vec3i, k: i32) -> u32 {
   let nb = i32(su.clip.y); let s = b & vec3i(nb - 1);
-  return textureLoad(sdf_mat, vec3i(s.xy, L * nb + s.z), 0);
+  return textureLoad(sdf_mat, vec3i(s.xy, (k * i32(su.clip.x) + L) * nb + s.z), 0).r;
 }
+// an empty static page's centre distance (f16 in the low bits)
+fn clip_dc(e: u32) -> f32 { return unpack2x16float(e & 0xffffu).x; }
 // the pool texel of slot's voxel (0..8)³ corner: 64 × 64 slots per layer (clipmap.rs POOL_XY)
-fn clip_slot(slot: u32) -> vec3f {
+fn clip_slot(e: u32) -> vec3f {
+  let slot = e & ~CLIP_LIGHT;
   return vec3f(f32(slot & 63u), f32((slot >> 6u) & 63u), f32(slot >> 12u)) * 9.;
 }
 // the finest level whose window holds p's voxel cell (-1: none)
@@ -41,28 +47,32 @@ fn clip_dh(p: vec3f, h: ptr<function, f32>, lv: ptr<function, i32>) -> f32 {
   }
   let c = su.clip_lv[L]; *h = c.x;
   let g = p / c.x - .5; let b = vec3i(floor(g)) >> vec3u(3u);
-  let e = clip_page(L, b);
-  if (e.x == CLIP_EMPTY) {
-    let dc = bitcast<f32>(e.y); let ctr = (vec3f(b * 8) + 4.5) * c.x;
+  let e = clip_page(L, b, 0);
+  if (e >= CLIP_NO_SLOT) {
+    let dc = clip_dc(e); let ctr = (vec3f(b * 8) + 4.5) * c.x;
     let r = abs(dc) - length(p - ctr);
     return select(-r, r, dc > 0.);
   }
   let l = g - vec3f(b * 8);
-  return textureSampleLevel(sdf_vol, sdf_samp, (clip_slot(e.x) + l + .5) * su.clip_pool.xyz, 0.).r;
+  return textureSampleLevel(sdf_vol, sdf_samp, (clip_slot(e) + l + .5) * su.clip_pool.xyz, 0.).r;
 }
 // voxel c of level lv: (distance, material id); in an empty brick (its centre's distance, -1)
 fn clip_vox(lv: i32, c: vec3i) -> vec2f {
-  let b = c >> vec3u(3u); let e = clip_page(lv, b);
-  if (e.x == CLIP_EMPTY) { return vec2f(bitcast<f32>(e.y), -1.); }
-  return textureLoad(sdf_vol, vec3i(clip_slot(e.x)) + c - b * 8, 0).rg;
+  let b = c >> vec3u(3u); let e = clip_page(lv, b, 0);
+  if (e >= CLIP_NO_SLOT) { return vec2f(clip_dc(e), -1.); }
+  return textureLoad(sdf_vol, vec3i(clip_slot(e)) + c - b * 8, 0).rg;
 }
-// material id: of the 8 voxels around p (level lv), the one closest to a surface
+// material id: of the 8 voxels around p (level lv), the one closest to a surface. They all lie in the slot of the
+// brick holding p's cell (its apron holds the upper neighbours' first layer): one page read; none without a slot
 fn clip_id(p: vec3f, lv: i32) -> f32 {
   if (lv < 0) { return 0.; }
-  let b = vec3i(floor(p / su.clip_lv[lv].x - .5));
+  let b = vec3i(floor(p / su.clip_lv[lv].x - .5)); let k = b >> vec3u(3u);
+  let e = clip_page(lv, k, 0);
+  if (e >= CLIP_NO_SLOT) { return 0.; }
+  let o = vec3i(clip_slot(e)) + b - k * 8;
   var best = 1e9; var id = 0.;
   for (var j = 0; j < 8; j++) {
-    let r = clip_vox(lv, b + vec3i(j & 1, (j >> 1) & 1, j >> 2));
+    let r = textureLoad(sdf_vol, o + vec3i(j & 1, (j >> 1) & 1, j >> 2), 0).rg;
     if (r.y >= 0. && abs(r.x) < best) { best = abs(r.x); id = r.y; }
   }
   return id;
@@ -81,9 +91,9 @@ fn clip_mv(p: vec3f) -> vec2f {
   let L = clip_level(p);
   if (L >= 0) {
     let c = su.clip_lv[L]; let g = p / c.x - .5; let b = vec3i(floor(g)) >> vec3u(3u);
-    let e = clip_page(L, b);
-    if (e.z != CLIP_EMPTY && !(sdf_movers_solid && su.mv_n.w != 0u)) {
-      let l = g - vec3f(b * 8); let o = clip_slot(e.z);
+    let e = clip_page(L, b, 1);
+    if (e < CLIP_NO_SLOT && !(sdf_movers_solid && su.mv_n.w != 0u)) {
+      let l = g - vec3f(b * 8); let o = clip_slot(e);
       let d = textureSampleLevel(sdf_vol, sdf_samp, (o + l + .5) * su.clip_pool.xyz, 0.).r;
       return vec2f(d, textureLoad(sdf_vol, vec3i(o + round(l)), 0).g);
     }
@@ -161,7 +171,14 @@ fn shadow_static_d(p: vec3f) -> f32 { return clip_d(p); }
 const SH_LIP: f32 = 1.;   // every read bounds the distance from below
 fn shadow_dyn(p: vec3f) -> vec2f { return clip_dyn(p); }
 // material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
-fn shadow_static_id(p: vec3f) -> f32 { return sdf_baked(p).y; }
+// (0 where p's brick has no slot or none of its instances may be a light: then id 0 is none, clipmap.rs LIGHT)
+fn shadow_static_id(p: vec3f) -> f32 {
+  var h: f32; var lv: i32; let d = clip_dh(p, &h, &lv);
+  if (lv < 0 || d > 2. * h) { return 0.; }
+  let e = clip_page(lv, vec3i(floor(p / h - .5)) >> vec3u(3u), 0);
+  if (e >= CLIP_NO_SLOT || (e & CLIP_LIGHT) == 0u) { return 0.; }
+  return clip_id(p, lv);
+}
 
 // Near-trace hits: the static part of map() (d, id), and the normal given the static and dynamic distances at p.
 // When the dynamic SDF (1-Lipschitz) clears the stencil, min(static, dynamic) = static at every tap: static-only taps

@@ -200,6 +200,12 @@ fn extent(p: &[Vec3], idx: &[[u32; 3]]) -> (Vec3, Vec3) {
 }
 
 impl FieldLib {
+    /// Field f's material ids (its palette).
+    pub fn mats(&self, f: usize) -> &[u16] {
+        let end = self.fields.get(f + 1).map_or(self.palette.len(), |n| n.pal);
+        &self.palette[self.fields[f].pal..end]
+    }
+
     /// Append baked fields; returns their indices (usize::MAX: none).
     pub fn add_built(&mut self, builds: Vec<Option<FieldBuild>>) -> Vec<usize> {
         builds

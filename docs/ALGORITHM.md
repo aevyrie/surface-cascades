@@ -394,7 +394,8 @@ read as an occluder and darken the wall along the ceiling. These lights' surface
 scene's `is_direct_light` ids: rays that hit them drop their emission, so light reaches surfaces only through this
 next-event term. The shadow march passes through them, so near a surface it needs the surface's material id, which
 the clipmap takes from one of the 8 voxels around the sample. A scene none of whose static surfaces is a direct
-light skips that lookup. Other
+light skips that lookup, and a brick none of whose instances has a light's material is flagged in its page word, so
+a sample there is known to be no light from the page read alone. Other
 emissive geometry is light the cascades gather like any other radiance.
 
 A light's shadow march returns 0 when its segment from the shading point toward the light's centre passes a point

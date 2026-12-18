@@ -33,6 +33,19 @@ pub const MAXL: usize = 8;
 const BAND: f32 = 2.0;
 /// an empty page's slot
 const EMPTY: u32 = u32::MAX;
+/// set in a page word without a slot (slots stay below LIGHT)
+const NO_SLOT: u32 = 1 << 31;
+/// set in a static page word whose slot may hold a direct light's id (sdf_clip.wgsl shadow_static_id)
+const LIGHT: u32 = 1 << 30;
+
+/// An empty static page: NO_SLOT and the distance d as f16, its magnitude rounded down (still a bound).
+fn empty_page(d: f32) -> u32 {
+    let mut h = half::f16::from_f32(d);
+    if h.to_f32().abs() > d.abs() {
+        h = half::f16::from_bits(h.to_bits() - 1);
+    }
+    NO_SLOT | h.to_bits() as u32
+}
 pub const MAXMV: usize = 32;
 /// the skin volume reaches this far past the skin segments' bounding spheres (as far as a mover's field, fields::REACH)
 const SKIN_MARGIN: f32 = crate::fields::REACH;
@@ -151,22 +164,27 @@ struct Level {
     o: Option<IVec3>,
     /// the origin of a window that holds every static instance: the level stays there
     pinned: Option<IVec3>,
-    /// per page (toroidal: world brick b at b mod NB, x fastest): the static instances' pool slot or EMPTY, their
-    /// distance at the brick's centre (f32 bits, EMPTY pages), the movers' pool slot or EMPTY, -
-    page: Vec<[u32; 4]>,
+    /// per page (toroidal: world brick b at b mod NB, x fastest), the static instances: their pool slot, or NO_SLOT
+    /// with their distance at the brick's centre in the low 16 bits (f16, rounded towards zero)
+    page: Vec<u32>,
+    /// per page, the movers: their pool slot or NO_SLOT
+    mpage: Vec<u32>,
     page_dirty: bool,
 }
 
 /// What a dirty brick needs: a slot with these instances listed, or none (the centre's distance).
 enum Brick {
     Empty(f32),
-    Band(f32, Vec<i32>),
+    /// the centre's distance, the instances, whether one of them may be a direct light
+    Band(f32, Vec<i32>, bool),
 }
 
 struct Clip {
     levels: Vec<Level>,
     bvh: Bvh,
     statics: Vec<usize>,
+    /// per instance: one of its field's materials may be a direct light
+    light: Vec<bool>,
     page_tex: wgpu::Texture,
     page_view: wgpu::TextureView,
     /// brick pool, created at the first composite (its capacity from the bricks the start needs)
@@ -216,8 +234,10 @@ fn rot_key(r: Mat3) -> [f32; 9] {
 }
 
 impl FieldGpu {
-    /// `samp` = group-0 sampler (binding 7). Without fields: 1×1 dummies.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, init: Option<FieldsInit>, samp: &wgpu::Sampler) -> Self {
+    /// `samp` = group-0 sampler (binding 7); `lights`: which static material ids are direct lights (solver.rs
+    /// static_lights; ids past it count as lights, and an id 0 that is one flags every brick). Without fields: 1×1
+    /// dummies.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, init: Option<FieldsInit>, samp: &wgpu::Sampler, lights: &[bool]) -> Self {
         use wgpu::util::DeviceExt;
         let mut uni = SdfUniform::zeroed();
         let Some(init) = init else {
@@ -327,7 +347,8 @@ impl FieldGpu {
         }
         if let Some(cfg) = init.clip {
             let nl = cfg.levels.min(MAXL);
-            let page_tex = device.create_texture(&tex3d_desc("clip pages", [NB as u32, NB as u32, (NB as usize * nl) as u32], wgpu::TextureFormat::Rgba32Uint, wgpu::TextureUsages::empty()));
+            // the static pages of levels 0..nl, then the movers'
+            let page_tex = device.create_texture(&tex3d_desc("clip pages", [NB as u32, NB as u32, (2 * NB as usize * nl) as u32], wgpu::TextureFormat::R32Uint, wgpu::TextureUsages::empty()));
             let l0 = layout(
                 device,
                 "clip composite g0",
@@ -370,7 +391,8 @@ impl FieldGpu {
                     h: cfg.h0 * 2f32.powi(l as i32),
                     o: None,
                     pinned: holding_window(cfg.h0 * 2f32.powi(l as i32), cfg.world),
-                    page: vec![[EMPTY, 0, EMPTY, 0]; (NB * NB * NB) as usize],
+                    page: vec![empty_page(0.0); (NB * NB * NB) as usize],
+                    mpage: vec![EMPTY; (NB * NB * NB) as usize],
                     page_dirty: true,
                 })
                 .collect();
@@ -379,6 +401,7 @@ impl FieldGpu {
                 levels,
                 bvh,
                 statics,
+                light: lib.instances.iter().map(|i| lights.first() != Some(&false) || lib.mats(i.field).iter().any(|&m| lights.get(m as usize) != Some(&false))).collect(),
                 page_view: page_tex.create_view(&Default::default()),
                 page_tex,
                 pool: None,
@@ -549,42 +572,46 @@ impl FieldGpu {
                 let lv = &mut clip.levels[d.li];
                 let e = page_index(d.b);
                 lv.page_dirty = true;
-                // a slot for `list` in page entry k (k = 0: the static instances, 2: the movers), or none
-                let mut put = |k: usize, list: Vec<i32>, page: &mut [u32; 4]| -> bool {
-                    let old = page[k];
+                // a slot for `list` in page word w, or none (w then holds NO_SLOT)
+                let mut put = |list: Vec<i32>, w: &mut u32| -> bool {
+                    let old = (*w & NO_SLOT == 0).then_some(*w & !LIGHT);
                     if list.is_empty() {
-                        if old != EMPTY {
-                            clip.free.push(old);
+                        if let Some(o) = old {
+                            clip.free.push(o);
                         }
-                        page[k] = EMPTY;
+                        *w = EMPTY;
                         return true;
                     }
-                    let Some(slot) = (if old != EMPTY { Some(old) } else { clip.free.pop() }) else {
+                    let Some(slot) = old.or_else(|| clip.free.pop()) else {
                         clip.overflow += 1;
-                        page[k] = EMPTY;
+                        *w = EMPTY;
                         return false;
                     };
-                    page[k] = slot;
+                    *w = slot;
                     clip.jobs.push([d.b.x, d.b.y, d.b.z, d.li as i32, slot as i32, clip.lists.len() as i32, list.len() as i32, 0]);
                     clip.lists.extend(list);
                     n_band += 1;
                     true
                 };
-                let page = &mut lv.page[e];
+                let w = &mut lv.page[e];
                 match stat {
                     None => {}
                     Some(Brick::Empty(dc)) => {
-                        put(0, vec![], page);
-                        page[1] = dc.to_bits();
+                        put(vec![], w);
+                        *w = empty_page(dc);
                     }
-                    Some(Brick::Band(dc, list)) => {
+                    Some(Brick::Band(dc, list, light)) => {
                         // without a slot (the pool is full) the brick keeps its centre's distance, a looser bound
-                        let stored = put(0, list, page);
-                        page[1] = if stored { 0 } else { dc.to_bits() };
+                        if !put(list, w) {
+                            *w = empty_page(dc);
+                        } else if light {
+                            *w |= LIGHT;
+                        }
                     }
                 }
-                put(2, movers, page);
+                put(movers, &mut lv.mpage[e]);
             }
+            let nl = clip.levels.len();
             for (li, lv) in clip.levels.iter_mut().enumerate() {
                 let o = lv.o.unwrap();
                 self.uni.clip_lv[li] = [lv.h, 8.0 * o.x as f32, 8.0 * o.y as f32, 8.0 * o.z as f32];
@@ -592,17 +619,19 @@ impl FieldGpu {
                     continue;
                 }
                 lv.page_dirty = false;
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &clip.page_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d { x: 0, y: 0, z: (li as i32 * NB) as u32 },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    bytemuck::cast_slice(&lv.page),
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16 * NB as u32), rows_per_image: Some(NB as u32) },
-                    wgpu::Extent3d { width: NB as u32, height: NB as u32, depth_or_array_layers: NB as u32 },
-                );
+                for (z, words) in [(li, &lv.page), (nl + li, &lv.mpage)] {
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &clip.page_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: 0, y: 0, z: (z as i32 * NB) as u32 },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        bytemuck::cast_slice(words),
+                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * NB as u32), rows_per_image: Some(NB as u32) },
+                        wgpu::Extent3d { width: NB as u32, height: NB as u32, depth_or_array_layers: NB as u32 },
+                    );
+                }
             }
             if !clip.jobs.is_empty() {
                 clip.upload_jobs(device, queue);
@@ -669,7 +698,7 @@ impl FieldGpu {
         let c = self.clip.as_ref()?;
         let mb = 1.0 / 1048576.0;
         let cap = c.pool_dims.iter().product::<u32>() as usize;
-        Some(((c.levels.len() * c.levels[0].page.len() * 16) as f32 * mb, ((cap - c.free.len()) * BRICK_BYTES) as f32 * mb, (cap * BRICK_BYTES) as f32 * mb))
+        Some(((c.levels.len() * c.levels[0].page.len() * 8) as f32 * mb, ((cap - c.free.len()) * BRICK_BYTES) as f32 * mb, (cap * BRICK_BYTES) as f32 * mb))
     }
 }
 
@@ -796,7 +825,8 @@ impl Clip {
         }
         let mut list = vec![];
         self.bvh.overlap(lo, hi, |k| list.push(self.statics[k] as i32));
-        (Some(Brick::Band(dc, list)), movers)
+        let light = list.iter().any(|&i| self.light[i as usize]);
+        (Some(Brick::Band(dc, list, light)), movers)
     }
 
     /// This frame's jobs and lists to the GPU (buffers grow to fit).

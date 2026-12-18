@@ -444,7 +444,7 @@ impl Solver {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let fields = crate::clipmap::FieldGpu::new(device, queue, init.fields.lock().unwrap().take(), &sdf_samp);
+        let fields = crate::clipmap::FieldGpu::new(device, queue, init.fields.lock().unwrap().take(), &sdf_samp, &ids);
         // the clipmap's brick pool and page table (1×1×1 dummies without one: analytic scenes)
         let (sdf_vol_view, sdf_mat_view) = fields.clip_views().unwrap_or_else(|| {
             let dummy = |label, format| device.create_texture(&tex3d_one(label, format)).create_view(&Default::default());
