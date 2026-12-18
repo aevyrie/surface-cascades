@@ -43,7 +43,7 @@ struct Frame {
   lod2: vec4f,                          // x = LOD on, y = blend band, z = bounce at hits reads cascade 0 (lodHit c0)
   num_rects: vec4u,                     // x = rectangle lights; y-w: dynamic lights (solver.rs vis_stamps)
   sun_ext: vec4f,                       // x = tan of the sun's angular radius (its soft-shadow cone)
-  static_lights: vec4u,                 // x = 1 if a static surface can be a direct light (solver.rs static_lights)
+  static_lights: vec4u,                 // x = 1 if a static surface can be a direct light (solver.rs static_lights), y = the frame the moving geometry last changed (vis_stamps)
   // rectangle lights: per light corner, e1, e2 (emitting toward e1 × e2), radiance (its w = frame the rectangle last
   // moved). Last, and only the scene's tier of them (SCENE_RECTS): the uniform holds MAX_RECTS, and a scene with
   // fewer rect lights reads a smaller uniform.

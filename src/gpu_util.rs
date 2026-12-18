@@ -42,7 +42,7 @@ pub struct FrameUniform {
     pub num_rects: [u32; 4],
     /// x = tan of the sun's angular radius
     pub sun_ext: [f32; 4],
-    /// x = Solver::static_lights
+    /// x = Solver::static_lights, y = the frame the moving geometry last changed (Solver::vis_stamps)
     pub static_lights: [u32; 4],
     /// rectangle lights: per light (corner, e1, e2, radiance); last (the shaders declare the scene's tier of them)
     pub rects: [[f32; 4]; 4 * crate::scenes::MAX_RECTS],

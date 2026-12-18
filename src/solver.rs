@@ -39,8 +39,16 @@ pub struct Prelude {
 impl Prelude {
     /// The scene's static SDF reads the frame (animation): its static distance changes with time.
     fn static_animated(&self) -> bool {
-        // the body of scene_static: from its opening brace to the matching closing one
-        let body = self.scene.split_once("fn scene_static").and_then(|(_, r)| {
+        self.reads_frame("fn scene_static")
+    }
+    /// The scene's dynamic SDF (scene_dynamic, besides the movers) reads the frame: it changes with time.
+    fn dynamic_animated(&self) -> bool {
+        self.reads_frame("fn scene_dynamic")
+    }
+    /// The body of the scene function `decl` reads the frame uniform.
+    fn reads_frame(&self, decl: &str) -> bool {
+        // the function's body: from its opening brace to the matching closing one
+        let body = self.scene.split_once(decl).and_then(|(_, r)| {
             let r = &r[r.find('{')?..];
             let mut depth = 0;
             let end = r.char_indices().find(|&(_, c)| {
@@ -442,6 +450,12 @@ pub struct Solver {
     vis_last: [[f32; 12]; N_SLOTS],
     vis_moved: [u32; N_SLOTS],
     vis_dyn_since: [u32; N_SLOTS],
+    /// the frame the moving geometry last changed (light_vis.wgsl), the frame time it was last checked against, whether
+    /// scene_dynamic reads the time, and whether motion goes untracked (MOVED_NOW=0: every frame counts as a change)
+    vis_geo: u32,
+    vis_time: f32,
+    vis_dyn_time: bool,
+    vis_untracked: bool,
     /// the light slots the scene uses this frame (common.wgsl n_slots)
     pub n_slots: u32,
     irr_bg: wgpu::BindGroup,
@@ -953,6 +967,10 @@ impl Solver {
             vis_last: [[0.0; 12]; N_SLOTS],
             vis_moved: [0; N_SLOTS],
             vis_dyn_since: [0; N_SLOTS],
+            vis_geo: 0,
+            vis_time: f32::NAN,
+            vis_dyn_time: init.prelude.dynamic_animated(),
+            vis_untracked: std::env::var("MOVED_NOW").is_ok_and(|v| v == "0"),
             n_slots: 9,
             irr_bg,
             movers,
@@ -1279,7 +1297,7 @@ impl Solver {
     /// Frame number and light-move stamps for the light visibility cache (common.wgsl Frame: sun_col.w = this frame,
     /// the frame each light last moved in light_col[i].w, sun_dir.w and rects[4i + 3].w), and the split of the lights
     /// into static and dynamic (num_rects.y: the dynamic lights' bits; z, w: the frame since which a cached static or
-    /// dynamic shadow factor is current).
+    /// dynamic shadow factor is current), and the frame the moving geometry last changed (static_lights.y).
     pub fn vis_stamps(&mut self, u: &mut crate::gpu_util::FrameUniform) {
         self.vis_frame += 1;
         let mut cur = [[0.0f32; 12]; N_SLOTS];
@@ -1330,6 +1348,14 @@ impl Solver {
             u.rects[4 * i + 3][3] = self.vis_moved[9 + i] as f32;
         }
         u.sun_col[3] = self.vis_frame as f32;
+        // a mover moved, turned on or off (the fields' list, posed earlier this frame), or the time changed where
+        // scene_dynamic reads it
+        let t_moved = self.vis_dyn_time && u.time != self.vis_time;
+        self.vis_time = u.time;
+        if t_moved || !self.fields.moved.is_empty() || self.vis_untracked {
+            self.vis_geo = f;
+        }
+        u.static_lights[1] = self.vis_geo;
     }
 
     /// Call after the frame's command buffers were submitted (maps the contribution-mark readback).
@@ -1564,6 +1590,16 @@ mod tests {
         assert!(p(fixed, "sdf_clip.wgsl", true));
         assert!(p(fixed, "sdf_clip.wgsl", false));
         assert!(!p(moving, "sdf_clip.wgsl", false));
+    }
+
+    /// Light visibility proofs are held across frames only while scene_dynamic doesn't read the time (vis_stamps).
+    #[test]
+    fn dynamic_sdf_reading_the_frame_counts_as_moving() {
+        let still = "fn scene_static(p: vec3f) -> vec2f { return vec2f(frame.time, 0.); }\nfn scene_dynamic(p: vec3f) -> vec2f { return vec2f(1e9, -1.); }";
+        let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(1., 0.); }\nfn scene_dynamic(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
+        let p = |scene| Prelude { scene, sdf: "sdf_analytic.wgsl", fixed: true, rects: 0 }.dynamic_animated();
+        assert!(!p(still));
+        assert!(p(moving));
     }
 
     /// The need buffer's per-probe visibility words match the shaders' layout (common.wgsl vis_at).
