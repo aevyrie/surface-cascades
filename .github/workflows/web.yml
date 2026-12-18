@@ -13,8 +13,9 @@ on:
       - ".github/workflows/web.yml"
   workflow_dispatch:
 
+# per ref: a manual run on a branch neither cancels nor is cancelled by main's
 concurrency:
-  group: web-deploy
+  group: web-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -23,6 +24,8 @@ permissions:
 jobs:
   # The web build (wasm); the site is staged and published by `publish` once the fields are baked.
   deploy:
+    # only main publishes the site; a manual run on a branch runs the smoke test alone
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
