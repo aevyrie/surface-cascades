@@ -15,7 +15,8 @@ The model is rebuilt for surface-rc:
   base-colour texture (scene_lib.plain_materials). The emissive texture marks the practicals (candle flames, the
   lantern's panes, the stove's grate): their faces become objects of their own, which glow by day; the rest of the
   mesh has no emission and is in both scenes.
-- Single-surface walls and other sheets get the minimum thickness (scene_lib.thicken_sheets).
+- The geometry is the model's own. Its single-surface walls and other sheets are thinner than
+  scene_lib.min_thickness, so they leak light.
 - At night each candle's flame card is replaced by a small sphere light at the flame and the lantern's panes by a
   sphere light inside its frame; the grate (a curved strip, not a rectangle) is a copy that glows brighter and
   lights the room through the cascades.
@@ -49,8 +50,7 @@ coll = sc.collection
 # ---- one static mesh in metres with plain materials
 src = [o for o in bpy.data.objects if o.type == "MESH"]
 assert len(src) == 1, src
-me = src[0].data.copy()
-me.transform(G @ src[0].matrix_world)
+me = S.mesh_copy(src[0], G @ src[0].matrix_world)
 names = [m.name for m in me.materials]
 mats = S.plain_materials(SRC)
 for i, n in enumerate(names):
@@ -108,9 +108,8 @@ def yup(p):
     return (p[0], p[2], -p[1])
 
 
-# ---- the practicals become objects of their own (day: glowing as they are), the rest gets the minimum thickness
+# ---- the practicals become objects of their own (day: glowing as they are)
 practicals = S.split_faces(inn, [fs for kind, fs, col, c, ext in groups], "practical")
-print("THICKENED", S.thicken_sheets(inn, S.min_thickness(), .25), "sheets")
 sc["sky"] = [.36, .45, .63]
 sc["exposure"] = .9
 S.sun("sun", (.55, .62, -.56), (13.0, 11.5, 9.5))  # over the back walls: they shade part of the room

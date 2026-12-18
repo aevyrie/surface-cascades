@@ -742,66 +742,6 @@ def face_texels(me, image):
     return px[np.clip((c[:, 1] % 1) * h, 0, h - 1).astype(int), np.clip((c[:, 0] % 1) * w, 0, w - 1).astype(int)]
 
 
-def thicken_sheets(ob, thickness, min_area, weld=1e-4):
-    """Gives every open sheet of ob that much thickness, extruded behind its faces (Solidify, offset -1): a connected
-    part whose faces mostly face one way (|sum of area x normal| > half its area) and whose extent along that mean
-    normal is under thickness, with at least min_area (m^2) of surface. Single-surface walls, awnings and signs of
-    imported models then meet the thickness rule (module docs); smaller cards (leaves, flames, panes) stay as they are.
-    ob's transform must be the identity. Returns the number of sheets."""
-    import numpy as np
-    me = ob.data
-    part = mesh_parts(me, weld)
-    nf = len(me.polygons)
-    area = np.empty(nf, np.float32)
-    me.polygons.foreach_get("area", area)
-    nrm = np.empty(nf * 3, np.float32)
-    me.polygons.foreach_get("normal", nrm)
-    nrm = nrm.reshape(-1, 3)
-    co = np.empty(len(me.vertices) * 3, np.float32)
-    me.vertices.foreach_get("co", co)
-    co = co.reshape(-1, 3)
-    fv = [f.vertices[:] for f in me.polygons]
-    sel = np.zeros(nf, bool)
-    n_sheets = 0
-    for p in range(part.max() + 1):
-        fs = np.nonzero(part == p)[0]
-        a = area[fs].sum()
-        s = (nrm[fs] * area[fs, None]).sum(0)
-        if a < min_area or np.linalg.norm(s) < .5 * a:
-            continue
-        d = co[sorted({v for f in fs for v in fv[f]})] @ (s / np.linalg.norm(s))
-        if d.max() - d.min() < thickness:
-            sel[fs] = True
-            n_sheets += 1
-    if not n_sheets:
-        return 0
-    bpy.ops.object.select_all(action="DESELECT")
-    bpy.context.view_layer.objects.active = ob
-    ob.select_set(True)
-    me.vertices.foreach_set("select", np.zeros(len(me.vertices), bool))
-    me.edges.foreach_set("select", np.zeros(len(me.edges), bool))
-    me.polygons.foreach_set("select", sel)
-    for f in me.polygons:
-        if f.select:
-            for v in f.vertices:
-                me.vertices[v].select = True
-    bpy.ops.object.mode_set(mode="EDIT")
-    bpy.ops.mesh.select_mode(type="FACE")
-    bpy.ops.mesh.separate(type="SELECTED")
-    bpy.ops.object.mode_set(mode="OBJECT")
-    sheet = next(o for o in bpy.context.selected_objects if o is not ob)
-    m = sheet.modifiers.new("thicken", "SOLIDIFY")
-    m.thickness, m.offset, m.use_even_offset = thickness, -1.0, True
-    bpy.ops.object.select_all(action="DESELECT")
-    bpy.context.view_layer.objects.active = sheet
-    sheet.select_set(True)
-    bpy.ops.object.modifier_apply(modifier=m.name)
-    ob.select_set(True)
-    bpy.context.view_layer.objects.active = ob
-    bpy.ops.object.join()
-    return n_sheets
-
-
 def split_faces(ob, face_sets, name):
     """Moves each set of ob's faces (indices) into an object of its own, named <name><k>, in ob's collections, with
     their materials, UVs and shading normals; the rest of ob keeps its shading normals. Returns the objects. ob's
