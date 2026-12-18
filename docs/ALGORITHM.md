@@ -489,7 +489,11 @@ plane, which the neighbouring rays share. A pole or cable passing near a sample'
 it march, and a shadow can be missed only by passing every sample's ray at more than D, which keeps it out of the
 points' cones. Penumbrae, edges, silhouettes and creases march. A march that skipped its tile's proved stretch, or
 read the static field alone because its tile's cones are proved clear of moving objects, holds only for points of
-the same tile.
+the same tile. Where a pixel still marches, its samples' marches shorten its march: each also proves the longest
+stretch of its ray over which every point keeps its cone's radius, widened by a tenth, plus the claimed distance D
+of clearance (its samples' Lipschitz reaches meeting, as for the sub-cones). A pixel within D of all of its samples
+skips their common stretch, as it skips its tile's proved stretch, so its march spends its steps only near the
+occluders.
 A light whose unshadowed irradiance at a pixel is at most 5% / N of the N lights' reaching it takes its shadow
 factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of the
 pixel's direct light, so their coarser shadows can move it by no more than that.

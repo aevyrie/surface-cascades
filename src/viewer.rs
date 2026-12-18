@@ -336,10 +336,10 @@ impl ViewPasses {
         // near-trace history, both halves (read one, write the other: vu.misc.w); depth lives in hdr.w
         let nquad = res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
         // view scratch (view.wgsl): history (2 npx), SURF (npx), NEAR (2 per quad), tiles (18 per 8x8 pixels), the direct
-        // pass's sample records (3 per point of the every-second-pixel grid, res / 2 + 2 each way: dl_rec)
+        // pass's sample records (view.wgsl DL_REC per point of the every-second-pixel grid, res / 2 + 2 each way: dl_rec)
         let ntile = res.x.div_ceil(8) as u64 * res.y.div_ceil(8) as u64;
         let nsmp = (res.x / 2 + 2) as u64 * (res.y / 2 + 2) as u64;
-        let hist = storage_zeroed(device, "view scratch", (3 * npx + 2 * nquad + 18 * ntile + 3 * nsmp) * 16);
+        let hist = storage_zeroed(device, "view scratch", (3 * npx + 2 * nquad + 18 * ntile + 6 * nsmp) * 16);
         let gbuf = GBuffer::new(device, if self.raster.is_some() { res } else { UVec2::ONE });
         let hdr = storage_zeroed(device, "view hdr", npx * 16);
         // the view pass's samples (TAA input)

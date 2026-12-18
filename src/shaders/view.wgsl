@@ -583,7 +583,10 @@ fn light_weak(p: vec3f, n: vec3f) -> u32 {
   for (var i = 0u; i < 13u; i++) { if (e[i] > 0. && e[i] <= DL_WEAK * tot / nr) { m |= 1u << i; } }
   return m;
 }
-var<private> g_dl_ca: u32 = 0u;   // of g_dl_use, those whose factor holds within g_dl_m of the point (g_vis_ca)
+var<private> g_dl_ca: u32 = 0u;
+// the stretches the pixel's marches may skip, proved by its samples' marches (dl_share; slots in g_dl_skm)
+var<private> g_dl_sk: array<vec2f, 13>;
+var<private> g_dl_skm: u32 = 0u;   // of g_dl_use, those whose factor holds within g_dl_m of the point (g_vis_ca)
 var<private> g_dl_m: f32 = 1e30;
 fn direct_px(p: vec3f, n: vec3f) -> vec3f {
   if (PRIMARY == 2u) {
@@ -607,6 +610,14 @@ fn direct_px(p: vec3f, n: vec3f) -> vec3f {
       }
     }
     g_sh_skip = array<vec4f, 8>(hist[k + 5u], hist[k + 6u], hist[k + 7u], hist[k + 8u], hist[k + 9u], hist[k + 10u], hist[k + 11u], hist[k + 12u]);
+    // the samples' stretches: joined to the tile's where they overlap, else the longer one
+    for (var i = 0u; i < 13u; i++) {
+      if ((g_dl_skm & (1u << i)) == 0u) { continue; }
+      let e = i / 4u; let c = i % 4u; let a = vec2f(g_sh_skip[e][c], g_sh_skip[4u + e][c]); let b = g_dl_sk[i];
+      var r = b;
+      if (a.y > a.x) { if (b.x <= a.y && a.x <= b.y) { r = vec2f(min(a.x, b.x), max(a.y, b.y)); } else if (a.y - a.x > b.y - b.x) { r = a; } }
+      g_sh_skip[e][c] = r.x; g_sh_skip[4u + e][c] = r.y;
+    }
   }
   g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u; g_vis_stat = 0u; g_sh_skip = array<vec4f, 8>();
   g_vis_pa = 0u; g_vis_pt = 0u;
@@ -722,14 +733,17 @@ const DL_SHARE_PLANE: f32 = .1;
 const DL_SHARE_C: f32 = 6.;   // >= the farthest pixel (and fine sample plus its pixels) from a coarse sample it serves, in pixels
 const DL_SHARE_F: f32 = 3.;   // >= the farthest pixel from a fine sample it serves
 // Sample records, after the tiles in the view scratch (viewer.rs sizes it), one per point of the grid of every second
-// pixel (dl_dims: res / 2 + 2 each way, so every pixel has its samples on both sides), 3 entries each: the 13 factors as
-// f16 pairs (words 0-6), the slots recorded (word 7, g_vis_m; bit 31: the sample has a surface), the slots whose factor
-// holds within the claimed distance anywhere (word 8, bits 0-12) or in the sample's tile (bits 16-28), that distance
-// (word 9).
+// pixel (dl_dims: res / 2 + 2 each way, so every pixel has its samples on both sides), DL_REC entries each: the 13
+// factors as f16 pairs (words 0-6), the slots recorded (word 7, g_vis_m; bit 31: the sample has a surface), the slots
+// whose factor holds within the claimed distance anywhere (word 8, bits 0-12) or in the sample's tile (bits 16-28),
+// that distance (word 9), the slots marched on the static field alone (word 10, g_vis_sst), per slot the stretch the
+// neighbouring points' marches may skip (words 11-23, g_vis_nb). A pixel whose samples all proved such a stretch for a
+// light (it lies within their claimed distances) skips their common part, joined to its tile's stretch.
+const DL_REC: u32 = 6u;
 fn dl_dims() -> vec2u { return vec2u(frame.res) / 2u + 2u; }
 fn dl_rec(q: vec2u) -> u32 {
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u;
-  return 3u * npx() + 2u * nq.x * nq.y + 18u * nt.x * nt.y + 3u * (q.y * dl_dims().x + q.x);
+  return 3u * npx() + 2u * nq.x * nq.y + 18u * nt.x * nt.y + DL_REC * (q.y * dl_dims().x + q.x);
 }
 fn dl_word(a: u32, w: u32) -> u32 { return bitcast<u32>(hist[a + w / 4u][w % 4u]); }
 // world size of a pixel at surface point p (normal n), seen along rd
@@ -739,11 +753,12 @@ fn px_footprint(p: vec3f, n: vec3f, rd: vec3f) -> f32 {
 // g_dl_use, g_dl_in, g_dl_ca, g_dl_m for the point at c (surface point p, normal n) on the grid whose surrounding
 // samples are s samples apart (s = 1: a pixel, c its coordinates; s = 2: a fine sample, c its grid coordinates)
 fn dl_share(c: vec2u, s: u32, p: vec3f, n: vec3f) {
-  g_dl_use = 0u; g_dl_ca = 0u; g_dl_m = 1e30; g_dl_in = vec4u(0u);
+  g_dl_use = 0u; g_dl_ca = 0u; g_dl_m = 1e30; g_dl_in = vec4u(0u); g_dl_skm = 0u;
   let b = c / 2u; let f = .5 * vec2f(c % 2u);
   // the point's screen tile (8x8 pixels: 4x4 samples)
   let tp = select(c / 8u, c / 4u, s == 2u);
   var as_ = array<u32, 4>(); var ws = array<f32, 4>(); var ns = 0u; var m = 0x1fffu; var ca = 0x1fffu; var mr = 1e30;
+  var sv = 0x1fffu;   // the slots whose stretch every sample's holds for this point
   for (var j = 0u; j < 4u; j++) {
     let d = vec2u(j & 1u, j >> 1u);
     let w = select(1. - f.x, f.x, d.x == 1u) * select(1. - f.y, f.y, d.y == 1u);
@@ -758,7 +773,9 @@ fn dl_share(c: vec2u, s: u32, p: vec3f, n: vec3f) {
     let M = bitcast<f32>(dl_word(a, 9u));
     if (dr > M) { return; }
     let cw = dl_word(a, 8u);
-    m &= sm & select(cw & 0x1fffu, cw >> 16u, all(q / 4u == tp)); ca &= cw & 0x1fffu; mr = min(mr, M - dr);
+    let same = all(q / 4u == tp);
+    m &= sm & select(cw & 0x1fffu, cw >> 16u, same); ca &= cw & 0x1fffu; mr = min(mr, M - dr);
+    sv &= sm & select(~dl_word(a, 10u), 0xffffffffu, same);
     as_[ns] = a; ws[ns] = w; ns++;
   }
   for (var i = 0u; i < 13u; i++) {
@@ -769,6 +786,16 @@ fn dl_share(c: vec2u, s: u32, p: vec3f, n: vec3f) {
     g_dl_use |= 1u << i; g_dl_in[i / 4u] |= u32(round(clamp(v, 0., 1.) * 255.)) << (8u * (i % 4u));
   }
   g_dl_ca = g_dl_use & ca; g_dl_m = mr;
+  // a pixel's marches skip the stretch all of its samples proved clear for it
+  if (s == 1u) {
+    let mk = sv & ~g_dl_use;
+    for (var i = 0u; i < 13u; i++) {
+      if ((mk & (1u << i)) == 0u) { continue; }
+      var lo = 0.; var hi = 1e30;
+      for (var j = 0u; j < ns; j++) { let x = unpack2x16float(dl_word(as_[j], 11u + i)); lo = max(lo, x.x); hi = min(hi, x.y); }
+      if (hi > lo) { g_dl_sk[i] = vec2f(lo, hi); g_dl_skm |= 1u << i; }
+    }
+  }
 }
 // a pixel that is the sample at q: every factor the sample recorded
 fn dl_own(q: vec2u) {
@@ -783,7 +810,7 @@ fn dl_own(q: vec2u) {
 // march the sample at grid point q (fine: between the coarse ones, sharing theirs where it can) and store its record
 fn dl_sample(q: vec2u, fine: bool) {
   let res = frame.res; let px = 2u * q;
-  var f = array<u32, 7>(); var m = 0u; var cl = 0u; var M = 0.;
+  var f = array<u32, 7>(); var m = 0u; var cl = 0u; var M = 0.; var sst = 0u; var nb = array<u32, 13>();
   if (f32(px.x) < res.x && f32(px.y) < res.y) {
     let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
     g_di = px.y * u32(res.x) + px.x;
@@ -795,12 +822,16 @@ fn dl_sample(q: vec2u, fine: bool) {
       _ = direct_px(h.p, h.n); g_dl_use = 0u; g_dl_ca = 0u; g_mg = 0.;
       for (var i = 0u; i < 7u; i++) { f[i] = pack2x16float(vec2f(g_vis[2u * i], select(0., g_vis[min(2u * i + 1u, 12u)], i < 6u))); }
       m = g_vis_m | (1u << 31u); cl = (g_vis_ca & 0x1fffu) | ((g_vis_ct & 0x1fffu) << 16u);
+      sst = g_vis_sst; nb = g_vis_nb;
     }
   }
   let a = dl_rec(q);
   hist[a] = bitcast<vec4f>(vec4u(f[0], f[1], f[2], f[3]));
   hist[a + 1u] = bitcast<vec4f>(vec4u(f[4], f[5], f[6], m));
-  hist[a + 2u] = bitcast<vec4f>(vec4u(cl, bitcast<u32>(M), 0u, 0u));
+  hist[a + 2u] = bitcast<vec4f>(vec4u(cl, bitcast<u32>(M), sst, nb[0]));
+  hist[a + 3u] = bitcast<vec4f>(vec4u(nb[1], nb[2], nb[3], nb[4]));
+  hist[a + 4u] = bitcast<vec4f>(vec4u(nb[5], nb[6], nb[7], nb[8]));
+  hist[a + 5u] = bitcast<vec4f>(vec4u(nb[9], nb[10], nb[11], nb[12]));
 }
 // one thread per coarse sample: grid points (2i, 2j)
 @compute @workgroup_size(8, 8)
@@ -827,7 +858,7 @@ fn dl_main(@builtin(global_invocation_id) gid: vec3u) {
   if (!hit.ok) { return; }
   let p = hit.p; let n = hit.n; let mat = surf_mat(p, hit.id);
   if (all((gid.xy & vec2u(1u)) == vec2u(0u))) { dl_own(gid.xy / 2u); } else { dl_share(gid.xy, 1u, p, n); }
-  let E = direct_px(p, n); g_dl_use = 0u; g_dl_ca = 0u;
+  let E = direct_px(p, n); g_dl_use = 0u; g_dl_ca = 0u; g_dl_skm = 0u;
   var Sd = vec3f(0.);
   if (!lambert(mat)) {
     let gi = !DIRECT_ONLY && frame.gi != 0u;
