@@ -262,7 +262,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
       let ds = shadow_static_d(q);
       if (dyn.x - (t - t_e) <= ds) { dyn = shadow_dyn(q); t_e = t; if (SH_COUNT) { g_sh_stat.y += 1.; } }
       if (dyn.x - (t - t_e) <= ds) { h = dyn; }                                   // dynamic is (or may be) nearest
-      else if (static_lights() && ds < max(.01, res * tan_a * t)) { h = vec2f(ds, shadow_static_id(q)); if (SH_COUNT) { g_sh_stat.z += 1.; } }
+      else if (static_lights() && ds < max(.01, res * tan_a * t)) { h = vec2f(ds, shadow_static_id_d(q, ds)); if (SH_COUNT) { g_sh_stat.z += 1.; } }
       else { h = vec2f(ds, -1e9); }                                               // id irrelevant (never a light)
     }
     var d = h.x;
@@ -707,7 +707,7 @@ fn tile_light(b: u32, c: vec3f, rho: f32, lift: f32, B: array<vec4f, 4>) -> vec2
       ta = t;
     }
     if (SH_LIP * d >= r) { let tn = t + (SH_LIP * d - r) / (1. + kap); if (tp == t) { tp = tn; } t = tn; continue; }
-    let id = select(shadow_static_id(q), dy.y, dy.x < ds && t_e == t);
+    let id = select(shadow_static_id_d(q, ds), dy.y, dy.x < ds && t_e == t);
     if (!is_direct_light(id)) { J = vec2f(ta, tp); done = true; break; }
     t += max(d, .01);
   }

@@ -9,8 +9,9 @@
 //! the brick pool (9³ voxels: the brick and its neighbours' first layer, so a trilinear read stays in the slot).
 //! Every other page holds the union's distance at the brick's centre, a bound for the whole brick (1-Lipschitz).
 //! Each level also has a dense grid of the static distance at every fourth voxel (DENSE³ samples over the window,
-//! two per brick axis, with no indirection): rays step on its trilinear read, a bound once its interpolation error
-//! is taken off, where that bound reaches CAP, and read the bricks everywhere nearer.
+//! two per brick axis, with no indirection): rays read it with the brick's page, and step on its trilinear read,
+//! a bound once its interpolation error is taken off, where that beats the brick's own bound or, for a stored
+//! brick, its distances' cap (CAP).
 //! Each frame the CPU finds the dirty bricks (those a scrolled window enters, and those within reach of an
 //! instance's old or new box when it moved), decides from the instances' CPU fields which need a slot, lists for
 //! each the instances that come within the cap of it (BVH over the static instance boxes, plus the movers), and the

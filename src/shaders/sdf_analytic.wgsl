@@ -23,6 +23,7 @@ const SH_LIP: f32 = 1.;
 fn shadow_dyn(p: vec3f) -> vec2f { return scene_dynamic(p); }
 // material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
 fn shadow_static_id(p: vec3f) -> f32 { return scene_static(p).y; }
+fn shadow_static_id_d(p: vec3f, d: f32) -> f32 { return scene_static(p).y; }   // d: the static distance at p
 
 // material id at a ray hit (the surface the ray meets): the exact field's id near surfaces is that already
 fn hit_id(p: vec3f, rd: vec3f) -> f32 { return map(p).y; }

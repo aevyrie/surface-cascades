@@ -15,9 +15,9 @@
 // texel j - 2·o_L (level L at z = DENSE·L). A static read starts there: its trilinear read v is within m of the
 // distance (1-Lipschitz: a corner sample differs by at most its distance from p, and the weighted sum of those is at
 // most the root of the weighted sum of their squares), so |v| - m with v's sign bounds it. m reaches 3.5 voxels, so
-// the bound stands alone only where it reaches the pool's cap (su.clip.w voxels): a slot's distances are clamped
-// there, so the page can tell no more. Elsewhere the page is read: a slot's distance as stored, an empty page's
-// bound raised to the dense one where both have the same sign (the larger of two lower bounds).
+// a read takes the page and the dense sample together (neither address depends on the other): an empty page gives
+// the larger of its bound and the dense one where both have the same sign; a slot gives its stored distance, unless
+// the dense bound reaches the pool's cap (su.clip.w voxels), where the slot's clamped distances can tell no more.
 // The static instances alone are the static part (sdf_baked, map_static, shadow_static_d); the movers join the
 // dynamic part (clip_dyn), so a mover moving leaves the static part as it was.
 const CLIP_NO_SLOT: u32 = 0x80000000u;
@@ -75,16 +75,16 @@ fn clip_dh(p: vec3f, h: ptr<function, f32>, lv: ptr<function, i32>) -> f32 {
     return max(length(p - clamp(p, lo, hi)), c.x);
   }
   let c = su.clip_lv[L]; *h = c.x;
-  var sg: f32; let dn = clip_dense(L, p, &sg);
-  if (dn >= su.clip.w * c.x) { return sg * dn; }
   let g = p / c.x - .5; let b = vec3i(floor(g)) >> vec3u(3u);
   let e = clip_page(L, b, 0);
+  var sg: f32; let dn = clip_dense(L, p, &sg);
   if (e >= CLIP_NO_SLOT) {
     let dc = clip_dc(e); let ctr = (vec3f(b * 8) + 4.5) * c.x;
     var r = max(abs(dc) - length(p - ctr), (CLIP_BAND - .8660254) * c.x);
     if ((sg > 0.) == (dc > 0.)) { r = max(r, dn); }
     return select(-r, r, dc > 0.);
   }
+  if (dn >= su.clip.w * c.x) { return sg * dn; }
   let l = g - vec3f(b * 8);
   return textureSampleLevel(sdf_vol, sdf_samp, (clip_slot(e) + l + .5) * su.clip_pool.xyz, 0.).r;
 }
@@ -98,9 +98,12 @@ fn clip_vox(lv: i32, c: vec3i) -> vec2f {
 // brick holding p's cell (its apron holds the upper neighbours' first layer): one page read; none without a slot
 fn clip_id(p: vec3f, lv: i32) -> f32 {
   if (lv < 0) { return 0.; }
-  let b = vec3i(floor(p / su.clip_lv[lv].x - .5)); let k = b >> vec3u(3u);
-  let e = clip_page(lv, k, 0);
+  return clip_id_e(p, lv, clip_page(lv, vec3i(floor(p / su.clip_lv[lv].x - .5)) >> vec3u(3u), 0));
+}
+// clip_id given that brick's static page word e
+fn clip_id_e(p: vec3f, lv: i32, e: u32) -> f32 {
   if (e >= CLIP_NO_SLOT) { return 0.; }
+  let b = vec3i(floor(p / su.clip_lv[lv].x - .5)); let k = b >> vec3u(3u);
   let o = vec3i(clip_slot(e)) + b - k * 8;
   var best = 1e9; var id = 0.;
   for (var j = 0; j < 8; j++) {
@@ -211,12 +214,16 @@ const SH_LIP: f32 = 1.;   // every read bounds the distance from below
 fn shadow_dyn(p: vec3f) -> vec2f { return clip_dyn(p); }
 // material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
 // (0 where p's brick has no slot or none of its instances may be a light: then id 0 is none, clipmap.rs LIGHT)
-fn shadow_static_id(p: vec3f) -> f32 {
-  var h: f32; var lv: i32; let d = clip_dh(p, &h, &lv);
-  if (lv < 0 || d > 2. * h) { return 0.; }
+fn shadow_static_id(p: vec3f) -> f32 { return shadow_static_id_d(p, clip_d(p)); }
+// the same where the static distance d at p is known: one page read (the one the distance read made) and its voxels
+fn shadow_static_id_d(p: vec3f, d: f32) -> f32 {
+  let lv = clip_level(p);
+  if (lv < 0) { return 0.; }
+  let h = su.clip_lv[lv].x;
+  if (d > 2. * h) { return 0.; }
   let e = clip_page(lv, vec3i(floor(p / h - .5)) >> vec3u(3u), 0);
-  if (e >= CLIP_NO_SLOT || (e & CLIP_LIGHT) == 0u) { return 0.; }
-  return clip_id(p, lv);
+  if ((e & CLIP_LIGHT) == 0u) { return 0.; }
+  return clip_id_e(p, lv, e);
 }
 
 // Near-trace hits: the static part of map() (d, id), and the normal given the static and dynamic distances at p.
