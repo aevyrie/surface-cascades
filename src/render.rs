@@ -193,6 +193,11 @@ fn prepare_gi(
             rate: f.lod_rate,
             hit_c0: f.lod_hit_c0,
             track_age: f.probe_age && f.probes >= 0,
+            update_ms: {
+                let p = perf.0.lock().unwrap();
+                let ms: f64 = p.passes.iter().filter(|((_, l), _)| l.starts_with("cascade") || l == "irradiance" || l == "near field" || l == "near irradiance").map(|(_, &v)| v).sum();
+                (p.supported && p.samples > 0 && ms > 0.0).then_some(ms)
+            },
         };
         gi.solver.prepare(&queue, f.bounce, f.light_on, &lp);
     }

@@ -214,6 +214,13 @@ pub fn ring_binding_bytes(rings: &crate::rings::RingSet) -> [(&'static str, u64)
 
 /// most level entries (entries.wgsl `Entries`)
 pub const MAXLV: usize = 64;
+/// GPU time per frame for the probe updates (cascade waves, irradiance, near field): the LOD scheduler lists as many
+/// cascade texels as fit it at the measured cost per texel (lod.rs schedule)
+const UPDATE_MS: f64 = 6.0;
+/// texel budget without GPU timings, and the range the measured one is held to
+const FALLBACK_TEXELS: u64 = 1 << 19;
+const MIN_TEXELS: u64 = 1 << 16;
+const MAX_TEXELS: u64 = 1 << 24;
 const MAXST: usize = crate::rings::MAX_STACKS;
 
 /// common.wgsl `Levels` (binding 9): counts and bounds. Its layout is part of the reference tracer's cache key, so it
@@ -314,6 +321,8 @@ pub struct LodParams {
     pub track_age: bool,
     /// the camera's view frustum (view-limited ring entries)
     pub view: Option<crate::rings::View>,
+    /// GPU ms of the probe update passes (cascades, irradiance, near field; smoothed), when timestamps are available
+    pub update_ms: Option<f64>,
 }
 
 pub struct CascadeGpu {
@@ -387,6 +396,9 @@ pub struct Solver {
     plan: Plan,
     /// (bounce, light_on) of the last full update with LOD wanted; None = LOD was off
     full_key: Option<(bool, bool)>,
+    /// cascade texels listed per frame, smoothed as the pass timings are (perf.rs), and the budget for the next frame
+    texel_ema: f64,
+    pub texel_budget: u64,
     /// frame-uniform LOD fields for this frame: (camera, R), (on, band, hit c0, -)
     pub lod_u: [[f32; 4]; 2],
     /// per level (total, active, updated) of the last update (HUD)
@@ -778,6 +790,8 @@ impl Solver {
             bases,
             plan: Plan::Full { near_all: 0 },
             full_key: None,
+            texel_ema: 0.0,
+            texel_budget: FALLBACK_TEXELS,
             lod_u: [[0.0; 4]; 2],
             lod_stats: Vec::new(),
             n_total,
@@ -920,6 +934,9 @@ impl Solver {
             }
             self.lod_u = [[0.0; 4]; 2];
             self.lod_stats = full(self);
+            // a full update's texels, so the cost per texel the budget takes from the smoothed timings counts them
+            let t: u64 = self.cascades.iter().map(|c| c.info.n as u64 * (c.info.r * c.info.r) as u64).sum();
+            self.texel_ema += (t as f64 - self.texel_ema) * if self.texel_ema == 0.0 { 1.0 } else { 0.05 };
             if lp.track_age {
                 self.age_last.fill(self.age_frame);
             }
@@ -938,7 +955,15 @@ impl Solver {
         }
         // the probes a moving object came within reach of update now (the fields were posed for this frame first)
         self.lod.mark_moved(&self.fields.moved);
-        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases);
+        // the texel budget: UPDATE_MS of GPU time at the measured cost per texel (the passes' smoothed ms over the texels
+        // listed, smoothed alike); without timings, a fixed count. Taken only while enough texels run that the passes'
+        // fixed costs don't count as the texels'.
+        if let Some(ms) = lp.update_ms.filter(|&m| m > 0.0 && self.texel_ema >= MIN_TEXELS as f64) {
+            let b = UPDATE_MS * self.texel_ema / ms;
+            self.texel_budget = b.clamp(MIN_TEXELS as f64, MAX_TEXELS as f64) as u64;
+        }
+        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, Some(self.texel_budget));
+        self.texel_ema += (w.texels as f64 - self.texel_ema) * if self.texel_ema == 0.0 { 1.0 } else { 0.05 };
         queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
         for (i, c) in self.cascades.iter_mut().enumerate() {
             c.u.list = [w.seg[i].0, w.seg[i].1, 1, 0];
@@ -956,7 +981,7 @@ impl Solver {
         self.need_rb.want = lp.vis > 0;
         self.lod_stats = (0..nl).map(|i| [self.cascades[i].info.n, self.lod.grids[i].n_act as u32, w.seg[i].1]).collect();
         if std::env::var_os("LOD_DEBUG").is_some() {
-            eprintln!("LOD cam {:?} R {r} changed {:?} stats {:?} sub {:?} need {:?} irr {:?} near {:?}", cam, self.lod.grids.iter().map(|g| (g.n_changed, g.n_woken)).collect::<Vec<_>>(), self.lod_stats, w.sub.iter().map(|s| s.1).collect::<Vec<_>>(), self.lod.grids.iter().map(|g| (g.n_direct, g.n_need)).collect::<Vec<_>>(), w.irr, w.near);
+            eprintln!("LOD texels {} budget {} cam {:?} R {r} changed {:?} stats {:?} sub {:?} need {:?} irr {:?} near {:?}", w.texels, self.texel_budget, cam, self.lod.grids.iter().map(|g| (g.n_changed, g.n_woken)).collect::<Vec<_>>(), self.lod_stats, w.sub.iter().map(|s| s.1).collect::<Vec<_>>(), self.lod.grids.iter().map(|g| (g.n_direct, g.n_need)).collect::<Vec<_>>(), w.irr, w.near);
         }
         if lp.track_age {
             for (i, &(o, n)) in w.seg.iter().enumerate() {

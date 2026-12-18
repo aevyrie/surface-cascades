@@ -296,8 +296,17 @@ interval start encloses part of it. The seams a texel traces at its interval's e
 object there reaches the texel through the change rule, as a parent's change does. Where their slice is not due, the marked texels update in runs of 8 (a list of their own,
 dispatched with their level), and a run counts as changed against the same limit as a slice; the probes that merge those, and read them at their hits, follow by the change rule. A
 slice updates at its deadline only: its
-trace is deterministic, so refreshing unchanged inputs would repeat its last result, and the GPU time is what the
-schedule requires. Level entries update top-down in dependency waves: an entry runs after the entry it merges
+trace is deterministic, so refreshing unchanged inputs would repeat its last result.
+
+The periods count ticks of each level entry's own round-robin clock. The probe updates (cascade waves, irradiance,
+near field) have a fixed GPU time per frame, 6 ms: the measured time per texel (the passes' smoothed timings over
+the texels listed) converts it to a texel budget, and the entries' due work is admitted in order until it is spent.
+Fresh probes (cells that entered a window, probes newly in LOD range) and the texels a moving object reaches always
+run: fresh probes' seam codes and history are invalid until they trace, and other probes merge them. Probes needed again come
+next, finer levels first, then each entry's periodic set due at its next tick, the entry that waited longest first.
+A periodic set runs whole or waits, and the clock ticks only when it runs, so under load an entry's periods stretch
+as a whole and the same slice of every probe still updates on the same tick; an entry that waited 32 frames runs
+over the budget. When everything due fits, the schedule is the nominal one. Level entries update top-down in dependency waves: an entry runs after the entry it merges
 into, and the entries of a wave (one per ring stack at most) share one dispatch. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
 clip.
 
