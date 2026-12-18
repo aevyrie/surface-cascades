@@ -317,9 +317,10 @@ pub fn bake_missing(srcs: &[FieldSrc], assets: &std::path::Path) -> (usize, usiz
         let ids = first_use(&group[0].0.mesh.tri_mat);
         for (s, p) in group {
             let mut v = b.clone();
-            // the palette's ids, by rank, in this source's ids
+            // the palette's ids, by rank, in this source's ids (an id no triangle has, the bake's where no triangle is
+            // near, stays)
             let own = first_use(&s.mesh.tri_mat);
-            v.palette = b.palette.iter().map(|m| own[ids.iter().position(|i| i == m).unwrap()]).collect();
+            v.palette = b.palette.iter().map(|m| ids.iter().position(|i| i == m).map_or(*m, |r| own[r])).collect();
             v.f.name = s.mesh.name.clone();
             let bytes = encode(&v);
             // written whole under a temporary name, then renamed: a reader never sees part of a file
