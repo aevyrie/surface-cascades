@@ -473,27 +473,7 @@ adds them to the pixel's indirect and reflected light (`view.wgsl` `dl_main`). O
 need only the end of its traced interval, which the direct pass takes from the cascade's level starts without tracing
 the lobe. Both passes evaluate the same functions on the same G-buffer sample, so the image is the one a single pass
 would give; the shadow marches run in a kernel with a fraction of the view shader's registers, at higher occupancy.
-The direct pass finds shadow factors coarse to fine: it marches at every fourth pixel in each direction first, a
-sixteenth of the pixels, then at the remaining pixels of every second one, then at the rest, each level a kernel of
-one thread per point (the samples keep their factors in records the next level reads). A pixel that is itself a
-sample takes all of its sample's factors, so no pixel's light is marched twice. Each point after the
-first level lies between one, two or four samples of the level above, and for each light its tile did not prove it
-takes their factor instead of a march where they lie on its own surface (normals within about 25°, offsets within a
-tenth of their distance from its tangent plane), agree, and each one's march showed that its factor holds for every
-shadow ray starting as near it as this point's. A sample claims a distance D, a few times its pixel's footprint on
-the surface, enough for every point that reads it. Its factor 1 holds within D if every occluder stays more than D
-outside its cone: its march's steps keep that margin over the points they skip, and a sample short of it drops the
-claim. Its factor 0 holds within D if the point that blocked lies deeper than the cone's radius by D plus the
-spacing of the march's samples in solid. Surfaces no nearer than the receiver's own tangent plane count as that
-plane, which the neighbouring rays share. A pole or cable passing near a sample's ray thus makes the points around
-it march, and a shadow can be missed only by passing every sample's ray at more than D, which keeps it out of the
-points' cones. Penumbrae, edges, silhouettes and creases march. A march that skipped its tile's proved stretch, or
-read the static field alone because its tile's cones are proved clear of moving objects, holds only for points of
-the same tile. Where a pixel still marches, its samples' marches shorten its march: each also proves the longest
-stretch of its ray over which every point keeps its cone's radius, widened by a tenth, plus the claimed distance D
-of clearance (its samples' Lipschitz reaches meeting, as for the sub-cones). A pixel within D of all of its samples
-skips their common stretch, as it skips its tile's proved stretch, so its march spends its steps only near the
-occluders.
+Each pixel marches its own shadow rays, one thread per pixel.
 A light whose unshadowed irradiance at a pixel is at most 5% / N of the N lights' reaching it takes its shadow
 factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of the
 pixel's direct light, so their coarser shadows can move it by no more than that.

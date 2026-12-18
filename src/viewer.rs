@@ -97,7 +97,7 @@ pub struct ViewPasses {
     /// view pipelines specialized per (debug view, primary mode), compiled on first use, each with its direct pass
     /// (view.wgsl dl_main, run before it where DL_PASS holds); `view_src` composes the full source with the
     /// specialization lines to rewrite
-    view_pipes: std::collections::HashMap<(u32, u32, bool), (Pipe<wgpu::ComputePipeline>, [Pipe<wgpu::ComputePipeline>; 3])>,
+    view_pipes: std::collections::HashMap<(u32, u32, bool), (Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>)>,
     /// quarter-rate near trace (view.wgsl near_main), compiled with the first view pipeline
     near_pipe: Option<Pipe<wgpu::ComputePipeline>>,
     /// screen-tile shadow clearance (view.wgsl tile_main, tile_light_main, tile_mask_main), compiled with the first view
@@ -248,11 +248,8 @@ impl ViewPasses {
             });
             let s = source.clone();
             let pipe = compute_pipeline(device, "view", move || s(), &[&solver.g0_layout, &self.view_layout]);
-            // the direct pass's kernels: coarse samples, fine samples, pixels
-            let dl = DL_KERNELS.map(|(l, e)| {
-                let s = source.clone();
-                compute_pipeline_entry(device, l, move || s(), e, &[&solver.g0_layout, &self.view_layout])
-            });
+            let s = source.clone();
+            let dl = compute_pipeline_entry(device, "direct light", move || s(), "dl_main", &[&solver.g0_layout, &self.view_layout]);
             if self.tile_pipe[b as usize].is_none() {
                 let (s, s2, s3) = (source.clone(), source.clone(), source.clone());
                 self.tile_pipe[b as usize] = Some([
@@ -335,11 +332,9 @@ impl ViewPasses {
         let npx = res.x as u64 * res.y as u64;
         // near-trace history, both halves (read one, write the other: vu.misc.w); depth lives in hdr.w
         let nquad = res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
-        // view scratch (view.wgsl): history (2 npx), SURF (npx), NEAR (2 per quad), tiles (18 per 8x8 pixels), the direct
-        // pass's sample records (view.wgsl DL_REC per point of the every-second-pixel grid, res / 2 + 2 each way: dl_rec)
+        // view scratch (view.wgsl): history (2 npx), SURF (npx), NEAR (2 per quad), tiles (18 per 8x8 pixels)
         let ntile = res.x.div_ceil(8) as u64 * res.y.div_ceil(8) as u64;
-        let nsmp = (res.x / 2 + 2) as u64 * (res.y / 2 + 2) as u64;
-        let hist = storage_zeroed(device, "view scratch", (3 * npx + 2 * nquad + 18 * ntile + 6 * nsmp) * 16);
+        let hist = storage_zeroed(device, "view scratch", (3 * npx + 2 * nquad + 18 * ntile) * 16);
         let gbuf = GBuffer::new(device, if self.raster.is_some() { res } else { UVec2::ONE });
         let hdr = storage_zeroed(device, "view hdr", npx * 16);
         // the view pass's samples (TAA input)
@@ -427,25 +422,14 @@ impl ViewPasses {
         {
             let b = self.view_b;
             let Some((pipe, dl)) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b)) else { return };
-            let (Some(pipe), Some(d0), Some(d1), Some(d2)) = (pipe.get(), dl[0].get(), dl[1].get(), dl[2].get()) else { return };
-            // the direct pass (view.wgsl DL_PASS: shaded views on the G-buffer): coarse samples (every fourth pixel each
-            // way), the other samples (three per coarse cell), the pixels, each timed apart ("direct light" is the pixels)
+            let (Some(pipe), Some(dl)) = (pipe.get(), dl.get()) else { return };
+            // the direct pass (view.wgsl DL_PASS: shaded views on the G-buffer)
             if f.primary == 2 && !self.sh_count && (f.debug == 0 || f.debug == 4) {
-                let (gx, gy) = (t.res.x / 2 + 2, t.res.y / 2 + 2);
-                let (cx, cy) = (gx.div_ceil(2), gy.div_ceil(2));
-                let suf = if b { " B" } else { "" };
-                for (label, p, n) in [
-                    ("direct light coarse", d0, [cx.div_ceil(8), cy.div_ceil(8)]),
-                    ("direct light fine", d1, [(3 * cx).div_ceil(8), cy.div_ceil(8)]),
-                    ("direct light", d2, [t.res.x.div_ceil(8), t.res.y.div_ceil(8)]),
-                ] {
-                    let name = format!("{label}{suf}");
-                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(&name) });
-                    pass.set_pipeline(&p);
-                    pass.set_bind_group(0, &solver.g0, &[]);
-                    pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
-                    pass.dispatch_workgroups(n[0], n[1], 1);
-                }
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("direct light"), timestamp_writes: timer.writes(if b { "direct light B" } else { "direct light" }) });
+                pass.set_pipeline(&dl);
+                pass.set_bind_group(0, &solver.g0, &[]);
+                pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
+                pass.dispatch_workgroups(t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1);
             }
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("view"), timestamp_writes: timer.writes(if b { "view B" } else { "view" }) });
             pass.set_pipeline(&pipe);
@@ -481,10 +465,6 @@ impl ViewPasses {
         }
     }
 }
-
-/// The direct pass's kernels, in dispatch order (view.wgsl dl_coarse, dl_fine, dl_main): label and entry point. They
-/// share one source, so each needs a label of its own (gpu_util claim_label).
-pub const DL_KERNELS: [(&str, &str); 3] = [("direct light coarse", "dl_coarse"), ("direct light fine", "dl_fine"), ("direct light", "dl_main")];
 
 // ---------------------------------------------------------------- main world
 

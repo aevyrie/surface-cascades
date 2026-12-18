@@ -254,10 +254,6 @@ mod tests {
         assert!(claim_label(&mut m, "flare rows_forward", "rows_forward").is_ok());
         assert!(claim_label(&mut m, "flare rows_forward", "rows_forward").is_ok());
         assert!(claim_label(&mut m, "flare rows_forward", "rows_inverse").is_err());
-        // the direct pass's three kernels, built from one source
-        for (label, entry) in crate::viewer::DL_KERNELS {
-            assert!(claim_label(&mut m, label, entry).is_ok(), "{label}");
-        }
     }
 }
 
