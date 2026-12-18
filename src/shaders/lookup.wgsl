@@ -114,16 +114,24 @@ fn irr_lv(lv: i32, p: vec3f, n: vec3f, vis: bool) -> vec3f {
   var acc = vec3f(0.); var ws = 0.; var wr = 0.;
   for (var j = 0; j < 8; j++) {
     let q = probe_w(lv, p, n, j, true); let k = q.k; if (k < 0) { continue; }
-    let pp = g_pn[k].xyz; let tri = q.tri;
     var w = q.w; var u = q.f - q.w;
     if (vis && q.f > 0.) {
-      let a = p + n * .02; let dv = pp - a; let L = length(dv);
+      let a = p + n * .02; let dv = g_pn[k].xyz - a; let L = length(dv);
       if (L > .02 && trace(a, dv / L, 0., L - .01) >= 0.) { w = 0.; u = 0.; }
     }
-    wr += w + u; w += 1e-4 * q.f;
-    acc += w * probe_data(k, 0).rgb; ws += w + u;
-    if (u > 0.) { acc += u * sh_irr(k, n); }
+    irr_probe(q, n, w, u, &acc, &ws, &wr);
   }
+  return irr_end(lv, p, n, acc, ws, wr);
+}
+// irr_lv's sums over a probe q of the level, with its cosine weight w and its SH weight u
+fn irr_probe(q: ProbeW, n: vec3f, w0: f32, u: f32, acc: ptr<function, vec3f>, ws: ptr<function, f32>, wr: ptr<function, f32>) {
+  var w = w0;
+  *wr += w + u; w += 1e-4 * q.f;
+  *acc += w * probe_data(q.k, 0).rgb; *ws += w + u;
+  if (u > 0.) { *acc += u * sh_irr(q.k, n); }
+}
+// irr_lv's result from its sums: the SH fallback where the weights vanish
+fn irr_end(lv: i32, p: vec3f, n: vec3f, acc: vec3f, ws: f32, wr: f32) -> vec3f {
   var E = select(vec3f(0.), acc / ws, ws > 0.);
   if (wr < .1) { E = mix(irr_fallback(p, n, lv), E, wr / .1); }
   return E;
@@ -749,76 +757,127 @@ fn tile_blocked(b: u32, c: vec3f, rho: f32, lift: f32, t0: f32) -> bool {
 }
 // steps of tile_blocked's axis march
 const TILE_BSTEPS: i32 = 32;
-// Direct light at a probe-ray hit: every light evaluated at the hit, its shadow factor interpolated from the probes'
-// cached visibility (light_vis.wgsl) instead of marched. The levels of the stack(s) ring_pick selects are read finest
-// first, each taking the share its weight covers (as irr_fallback), with the irradiance weights (probe_w: a probe's
-// factor of a light below its own surface's horizon is that surface's shadow, which a hit facing elsewhere lacks).
-// Where none of them faces the hit's way (nd = 0 for all: edges, undersides, small parts), a second tier weighs each
-// probe by its trilinear weight alone, among those that see the hit: in front of the hit's surface plane and the hit
-// in front of the probe's (probe_side, both ways, at the stack's base spacing, so never across a wall).
-// Only probes whose cache is current count (static lights since frame.num_rects.z, dynamic ones since .w), and every
-// probe read is stamped (vis_at(k, 3), every VIS_HOLD / 2 frames: fewer writes) so light_vis keeps it current. Where no probe covers the hit it marches every
-// light, and so does a hit on a rigid moving object: the world's probes sit on the static surfaces, whose shadow says
-// nothing of a mover's (a sunlit card turning in a dark room is in the shadow of every probe around it). Skin
-// segments carry no probes and take all their light from the world's, these factors too. One direct_light_m call
-// site (GPU compilers inline every call).
+// whether p lies on a rigid moving object (the world's probes say nothing of its shadows, hit_light)
 fn on_rigid_mover(p: vec3f) -> bool {
   sdf_rigid_only = true; let r = shadow_dyn(p).x < map_static(p).x; sdf_rigid_only = false;
   return r;
 }
-fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
-  g_vis_use = 0u;
-  if (VIS_CACHE && frame.direct != 0u && !on_rigid_mover(p)) {
-    let f = probe_factors(p + n * .01, n);
-    if (g_pf_ok) { g_vis_in = f; g_vis_use = 0x1fffu; }
-  }
-  var R = direct_light_m(p, n, SH_LIFT, 0x1fffu);
-  g_vis_use = 0u;
-  return R;
+// probe_read's read of one probe's shadow factors for level lv (tier 0: the irradiance weight; tier 1: trilinear
+// among the probes that see the hit), into the level's sums
+fn vis_probe(q: ProbeW, lv: i32, ro: vec3f, n: vec3f, tier: i32, acc: ptr<function, array<vec4f, 4>>, ws: ptr<function, f32>) {
+  let k = q.k; let F = u32(frame.sun_col.w); let dm = frame.num_rects.y;
+  if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
+  let cur = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && (dm == 0u || g_need[vis_at(k, 2)] >= max(frame.num_rects.w, 1u));
+  var w = q.w;
+  if (tier == 1) { let pp = g_pn[k].xyz; w = q.tri * probe_side(lv, pp, ro, n) * probe_side(lv, ro, pp, g_pn[lvl.num.y + k].xyz); }
+  w = select(0., w, cur);
+  if (w <= 0.) { return; }
+  for (var i = 0; i < 4; i++) { (*acc)[i] += w * unpack4x8unorm(g_need[vis_at(k, 4 + i)]); }
+  *ws += w;
 }
+// A level's sums into the factors V: the share of what `rest` leaves of the stack's weight wt that the level covers
+fn vis_level_end(acc: array<vec4f, 4>, ws: f32, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, 4>>) {
+  if (ws <= 0.) { return; }
+  let a = *rest * min(ws / .15, 1.);
+  for (var i = 0; i < 4; i++) { (*V)[i] += (wt * a / ws) * acc[i]; }
+  *rest -= a;
+}
+// The stack's levels from lv0 (its finest is e0) until covered
+fn vis_levels(e0: i32, lv0: i32, ro: vec3f, n: vec3f, tier: i32, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, 4>>) {
+  for (var lv = lv0; lv <= stack_top(e0); lv++) {
+    if (*rest <= 0.) { break; }
+    var acc = array<vec4f, 4>(); var ws = 0.;
+    for (var j = 0; j < 8; j++) {
+      let q = probe_w(lv, ro, n, j, false); if (q.k < 0) { continue; }
+      vis_probe(q, lv, ro, n, tier, &acc, &ws);
+    }
+    vis_level_end(acc, ws, wt, rest, V);
+  }
+}
+// Direct light at a probe-ray hit: every light evaluated at the hit, its shadow factor interpolated from the probes'
+// cached visibility (light_vis.wgsl, probe_factors) instead of marched. Where no probe covers the hit it marches every
+// light, and so does a hit on a rigid moving object: the world's probes sit on the static surfaces, whose shadow says
+// nothing of a mover's (a sunlit card turning in a dark room is in the shadow of every probe around it). Skin segments
+// carry no probes and take all their light from the world's, these factors too. With `bounce` also the irradiance
+// irr_terms(p + n * .01, n, false, base) gives there (HitLight.b), from the same read of the probes (probe_read).
+// One direct_light_m call site (GPU compilers inline every call).
+struct HitLight { d: vec3f, b: vec3f }
+fn hit_light(p: vec3f, n: vec3f, bounce: bool, base: bool) -> HitLight {
+  g_vis_use = 0u;
+  let dir = VIS_CACHE && frame.direct != 0u && !on_rigid_mover(p);
+  let f = probe_read(p + n * .01, n, dir, bounce, base);
+  if (g_pf_ok) { g_vis_in = f; g_vis_use = 0x1fffu; }
+  let R = direct_light_m(p, n, SH_LIFT, 0x1fffu);
+  g_vis_use = 0u;
+  return HitLight(R, g_pf_irr);
+}
+fn hit_direct(p: vec3f, n: vec3f) -> vec3f { return hit_light(p, n, false, false).d; }
 // every light's shadow factor at ro (normal n) interpolated from the probes, packed as g_vis_in (hit_direct);
 // g_pf_ok: some probe covered it
 var<private> g_pf_ok: bool = false;
-fn probe_factors(ro: vec3f, n: vec3f) -> vec4u {
-  g_pf_ok = false;
-  {
-    let rp = ring_pick(ro);
-    let F = u32(frame.sun_col.w); let dm = frame.num_rects.y;
-    var V = array<vec4f, 4>(); var cov = 0.;
-    // tq: (tier, stack) pairs; the second tier only where the first covered nothing
-    for (var tq = 0; tq < 4; tq++) {
-      let t = tq & 1; let tier = tq >> 1;
-      if (tq == 2 && cov > 0.) { break; }
+fn probe_factors(ro: vec3f, n: vec3f) -> vec4u { return probe_read(ro, n, true, false, false); }
+// probe_read's irradiance (with `irr`)
+var<private> g_pf_irr: vec3f;
+// With `vis` the lights' shadow factors at ro (normal n) from the probes (probe_factors), with `irr` the irradiance
+// irr_terms(ro, n, false, base) gives there (g_pf_irr). The levels of the stack(s) ring_pick selects are read finest
+// first, each taking the share its weight covers (as irr_fallback), with the irradiance weights (probe_w: a probe's
+// factor of a light below its own surface's horizon is that surface's shadow, which a point facing elsewhere lacks).
+// Where none of them faces the point's way (nd = 0 for all: edges, undersides, small parts), a second tier weighs each
+// probe by its trilinear weight alone, among those that see the point: in front of the point's surface plane and the
+// point in front of the probe's (probe_side, both ways, at the stack's base spacing, so never across a wall).
+// Only probes whose cache is current count (static lights since frame.num_rects.z, dynamic ones since .w), and every
+// probe read is stamped (vis_at(k, 3), every VIS_HOLD / 2 frames: fewer writes) so light_vis keeps it current.
+// A stack's finest level is the first both read where the point lies within its LOD range (or with base): there one
+// walk over its 8 probes serves both.
+fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool) -> vec4u {
+  g_pf_ok = false; g_pf_irr = vec3f(0.);
+  let rp = ring_pick(ro);
+  var Lq = 0.; if (irr && !base) { Lq = lod_level(ro); }
+  var V = array<vec4f, 4>(); var cov = 0.; var Eb = vec3f(0.);
+  // per stack (the one ring_pick selects, and the next across its band): its tier-0 factors, and its irradiance
+  // terms (irr_terms: level Lq - stack, blended to the next by the fraction)
+  for (var t = 0; t < 2; t++) {
+    let wt = select(1. - rp.y, rp.y, t == 1);
+    let d_on = vis && wt > 0.;
+    let i_on = irr && !(t == 1 && rp.y <= .001);
+    let wi = select(select(1. - rp.y, 1., rp.y <= .001), rp.y, t == 1);
+    let js = i32(rp.x) + t; let e0 = js * nls(); let top = stack_top(e0);
+    let lo = clamp(Lq - f32(js), 0., f32(top - e0)); let la = i32(lo); let fb = lo - f32(la);
+    var rest = 1.; var lv0 = e0;
+    if (i_on) {
+      let wl = select(1. - fb, 1., fb <= .001);
+      if (d_on && la == 0) {
+        var acc = array<vec4f, 4>(); var vws = 0.;
+        var ia = vec3f(0.); var iws = 0.; var iwr = 0.;
+        for (var j = 0; j < 8; j++) {
+          let q = probe_w(e0, ro, n, j, true); if (q.k < 0) { continue; }
+          vis_probe(q, e0, ro, n, 0, &acc, &vws);
+          irr_probe(q, n, q.w, q.f - q.w, &ia, &iws, &iwr);
+        }
+        vis_level_end(acc, vws, wt, &rest, &V);
+        Eb += wi * wl * irr_end(e0, ro, n, ia, iws, iwr);
+        lv0 = e0 + 1;
+      } else {
+        Eb += wi * wl * irr_lv(min(e0 + la, top), ro, n, false);
+      }
+    }
+    if (d_on) { vis_levels(e0, lv0, ro, n, 0, wt, &rest, &V); cov += wt * (1. - rest); }
+    if (i_on && fb > .001) { Eb += wi * fb * irr_lv(min(e0 + la + 1, top), ro, n, false); }
+  }
+  g_pf_irr = Eb;
+  // the second tier only where the first covered nothing
+  if (vis && cov <= 0.) {
+    for (var t = 0; t < 2; t++) {
       let wt = select(1. - rp.y, rp.y, t == 1); if (wt <= 0.) { continue; }
       let e0 = (i32(rp.x) + t) * nls();
       var rest = 1.;
-      for (var lv = e0; lv <= stack_top(e0); lv++) {
-        var acc = array<vec4f, 4>(); var ws = 0.;
-        for (var j = 0; j < 8; j++) {
-          let q = probe_w(lv, ro, n, j, false); let k = q.k; if (k < 0) { continue; }
-          if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
-          let cur = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && (dm == 0u || g_need[vis_at(k, 2)] >= max(frame.num_rects.w, 1u));
-          var w = q.w;
-          if (tier == 1) { let pp = g_pn[k].xyz; w = q.tri * probe_side(lv, pp, ro, n) * probe_side(lv, ro, pp, g_pn[lvl.num.y + k].xyz); }
-          w = select(0., w, cur);
-          if (w <= 0.) { continue; }
-          for (var i = 0; i < 4; i++) { acc[i] += w * unpack4x8unorm(g_need[vis_at(k, 4 + i)]); }
-          ws += w;
-        }
-        if (ws <= 0.) { continue; }
-        let a = rest * min(ws / .15, 1.);
-        for (var i = 0; i < 4; i++) { V[i] += (wt * a / ws) * acc[i]; }
-        rest -= a;
-        if (rest <= 0.) { break; }
-      }
+      vis_levels(e0, e0, ro, n, 1, wt, &rest, &V);
       cov += wt * (1. - rest);
     }
-    if (cov > 0.) {
-      g_pf_ok = true;
-      return vec4u(pack4x8unorm(V[0] / cov), pack4x8unorm(V[1] / cov), pack4x8unorm(V[2] / cov), pack4x8unorm(V[3] / cov));
-    }
   }
-  return vec4u(0u);
+  if (!vis || cov <= 0.) { return vec4u(0u); }
+  g_pf_ok = true;
+  return vec4u(pack4x8unorm(V[0] / cov), pack4x8unorm(V[1] / cov), pack4x8unorm(V[2] / cov), pack4x8unorm(V[3] / cov));
 }
 
 // Texel c of the r x r radiance map at base (a is not radiance: rad_unpack).

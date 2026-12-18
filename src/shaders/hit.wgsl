@@ -24,11 +24,14 @@ fn shade_hit(q0: vec3f, rd: vec3f) -> vec3f {
   var L = select(mat.em, vec3f(0.), is_direct_light(m.y));
   if (dot(mat.alb, mat.alb) > 0.) {
     let n = hit_normal(q, ms.x, md.x);
-    var E = hit_direct(q, n);
+    // direct light and bounce from one read of the probes around the hit (LOD: lodHit 'c0' reads cascade-0
+    // irradiance everywhere, stale outside its range)
+    let c0 = frame.lod2.z != 0.;
+    let hl = hit_light(q, n, frame.bounce != 0u, c0);
+    var E = hl.d;
     if (frame.bounce != 0u) {
-      // LOD: lodHit 'c0' reads cascade-0 irradiance everywhere (stale outside its range)
-      let qn = q + n * .01; let c0 = frame.lod2.z != 0.;
-      var Eb = irr_terms(qn, n, false, c0);
+      let qn = q + n * .01;
+      var Eb = hl.b;
       if (!c0) { Eb = mover_irr(qn, n, Eb); }
       E += Eb;
     }
