@@ -86,10 +86,21 @@ pub mod web {
                 }
             }
         }
-        let n = uris.len();
+        fetch_all(base_url, &uris, false, &path.display().to_string(), status).await
+    }
+
+    /// Fetch `paths` (relative to the asset root, served at `base_url`) into FILES; each is required.
+    pub async fn prefetch(base_url: &str, paths: &[PathBuf], what: &str, status: &dyn Fn(&str)) -> Result<(), String> {
+        fetch_all(base_url, paths, true, what, status).await
+    }
+
+    /// Fetch `paths` into FILES, 16 requests at a time. A path that fails is an error when `required`, else a warning.
+    async fn fetch_all(base_url: &str, paths: &[PathBuf], required: bool, what: &str, status: &dyn Fn(&str)) -> Result<(), String> {
+        let url = |p: &Path| format!("{}/{}", base_url.trim_end_matches('/'), key(p));
+        let n = paths.len();
         let win = web_sys::window().ok_or("no window")?;
         let mut done = 0;
-        for chunk in uris.chunks(16) {
+        for chunk in paths.chunks(16) {
             // start every request of the chunk, then wait for all (Promise.all)
             let arr = js_sys::Array::new();
             for p in chunk {
@@ -101,7 +112,11 @@ pub mod web {
             for (i, r) in resps.iter().enumerate() {
                 let r: web_sys::Response = r.dyn_into().map_err(|_| "not a Response")?;
                 if !r.ok() {
-                    web_sys::console::warn_1(&format!("glTF asset {}: HTTP {}", chunk[i].display(), r.status()).into());
+                    let msg = format!("{what}: {}: HTTP {}", chunk[i].display(), r.status());
+                    if required {
+                        return Err(msg);
+                    }
+                    web_sys::console::warn_1(&msg.into());
                     bufs.push(&js_sys::Promise::resolve(&wasm_bindgen::JsValue::NULL));
                 } else {
                     let p: js_sys::Promise = r.array_buffer().map_err(|e| format!("{e:?}"))?;
@@ -115,7 +130,7 @@ pub mod web {
                 }
             }
             done += chunk.len();
-            status(&format!("fetched {done}/{n} files of {}", path.display()));
+            status(&format!("fetched {done}/{n} files of {what}"));
         }
         Ok(())
     }

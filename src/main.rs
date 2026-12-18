@@ -7,6 +7,7 @@
 mod assets;
 mod bake;
 mod clipmap;
+mod field_asset;
 mod fields;
 mod flare;
 mod gltf_anim;
@@ -223,6 +224,7 @@ fn parse_args(raw: Vec<String>) -> Args {
                      [--cam orbit|fly] [--view rc|reference|split|diff] [--diff rel|abs] [--diff-scale f] [--split 0..1] [--freeze-time ms]\n  \
                      [--ref-scale f] [--ref-budget ms] [--ref-samples n] [--ref-depth n] [--ref-jitter 0|1]\n  \
                      [--bench secs|all [--bench-sec secs]]   (camera path benchmark: summary + bench/history.jsonl, exit)\n  \
+                     [--bake-fields [scene ...]]   (bake the clipmap's per-mesh fields into assets/scenes/fields, exit)\n  \
                      [--shot out.png [--frames n]]   (screenshot after n frames, print GPU timings, exit; a .shots file: a list of shots in one run)
                      [--headless-res WxH] [--watchdog s]   (scripted runs: output size; seconds without a frame before failing)",
                     keys.join("|")
@@ -281,6 +283,51 @@ fn bench_all() {
     }
 }
 
+/// `--bake-fields [scene ...]`: bake every scene's per-mesh fields that are missing (field_asset.rs) into
+/// assets/scenes/fields, one child process per scene (`--scene <key> --bake-only`; a process holds one glTF scene),
+/// and print each scene's bake time and file sizes. Baking every scene also removes the files none of them uses.
+#[cfg(not(target_arch = "wasm32"))]
+fn bake_fields() {
+    let given: Vec<String> = std::env::args().skip_while(|a| a != "--bake-fields").skip(1).take_while(|a| !a.starts_with("--")).collect();
+    let keys: Vec<String> = if given.is_empty() { scenes::SCENES.iter().map(|s| s.0.to_string()).collect() } else { given.clone() };
+    let exe = std::env::current_exe().expect("current exe");
+    let t0 = std::time::Instant::now();
+    let mut used = std::collections::HashSet::new();
+    for key in &keys {
+        let t = std::time::Instant::now();
+        let out = std::process::Command::new(&exe).args(["--scene", key, "--bake-only"]).stderr(std::process::Stdio::inherit()).output().expect("bake process");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "baking {key} failed ({}):\n{text}", out.status);
+        for l in text.lines() {
+            if let Some(k) = l.strip_prefix("BAKE-KEYS") {
+                used.extend(k.split_whitespace().map(String::from));
+            } else if l.starts_with("BAKE ") {
+                println!("{l} (process {:.1} s)", t.elapsed().as_secs_f64());
+            }
+        }
+    }
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join(field_asset::FIELD_DIR);
+    let (mut n, mut bytes, mut removed) = (0, 0, 0);
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let key = name.strip_suffix(&format!(".{}", field_asset::EXT));
+        if given.is_empty() && !key.is_some_and(|k| used.contains(k)) {
+            std::fs::remove_file(e.path()).unwrap_or_else(|err| panic!("{name}: {err}"));
+            removed += 1;
+        } else if key.is_some() {
+            n += 1;
+            bytes += e.metadata().map_or(0, |m| m.len());
+        }
+    }
+    println!(
+        "BAKE-SUMMARY {} scenes, {n} field files, {:.2} MB in {}; {removed} unused files removed; {:.1} s",
+        keys.len(),
+        bytes as f64 / 1048576.0,
+        dir.display(),
+        t0.elapsed().as_secs_f64()
+    );
+}
+
 fn main() {
     perf::mark_start();
     // web: the page loads scenes (web::rc_load, which starts the app with the first); an instance that only lists the
@@ -289,6 +336,10 @@ fn main() {
     return;
     #[cfg(not(target_arch = "wasm32"))]
     {
+        if std::env::args().any(|a| a == "--bake-fields") {
+            bake_fields();
+            return;
+        }
         let args = parse_args(cli_args());
         if args.bench_all {
             bench_all();
@@ -356,7 +407,23 @@ fn web_load(query: String) -> u32 {
         if !current() || loader::claimed() {
             return;
         }
-        let Some(mut b) = build_scene(&args) else { return };
+        let planned = plan_scene(&args);
+        // the clipmap's baked fields (field_asset.rs), fetched as the glb was
+        if let sdf::SdfPlan::Fields(c) = &planned.plan {
+            let paths: Vec<_> = field_asset::paths(&c.srcs).into_iter().map(|p| std::path::Path::new("assets").join(p)).collect();
+            let r = assets::web::prefetch(&web::asset_base(), &paths, "baked fields", &|s| web::status(s)).await;
+            if let Err(e) = r {
+                if current() {
+                    web::status(&format!("error: {e} (`cargo run --release -- --bake-fields` bakes them)"));
+                }
+                return;
+            }
+            // a later load may have planned its own scene meanwhile
+            if !current() {
+                return;
+            }
+        }
+        let Some(mut b) = build_planned(&args, planned) else { return };
         assets::web::clear();
         b.cfg.load = n;
         if RUNNING.swap(true, Ordering::Relaxed) {
@@ -379,9 +446,23 @@ fn scripted(args: &Args) -> bool {
     args.opts.shot.is_some() || args.opts.bench.is_some() || args.opts.ghost.is_some() || args.raw.iter().any(|a| a == "--frames")
 }
 
+/// A scene with its glTF loaded and its SDF planned (main.rs `plan_scene`), to be built (`build_planned`).
+struct Planned {
+    scene: scenes::Scene,
+    plan: sdf::SdfPlan,
+    /// the repository root (natively; on the web, the served asset root)
+    root: std::path::PathBuf,
+}
+
 /// Build the scene of `args` on the CPU (glTF, SDF bake, probe rings), ready for the app (loader.rs). None for
 /// `--bake-only`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn build_scene(args: &Args) -> Option<loader::SceneBuild> {
+    build_planned(args, plan_scene(args))
+}
+
+/// The scene of `args` with its glTF loaded and its SDF planned.
+fn plan_scene(args: &Args) -> Planned {
     let mut scene = scenes::find(&args.scene).unwrap_or_else(|| {
         let keys: Vec<_> = scenes::SCENES.iter().map(|s| s.0).collect();
         panic!("unknown scene '{}', available: {} or a .glb path", args.scene, keys.join(", "))
@@ -405,8 +486,58 @@ fn build_scene(args: &Args) -> Option<loader::SceneBuild> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(); // scene asset paths are relative to the repository root
     #[cfg(target_arch = "wasm32")]
     let root = std::path::PathBuf::new(); // web: asset paths are relative to the served asset root
-    let sdf = sdf::create_sdf(&mut scene, &root, &args.sdf);
-    if args.raw.iter().any(|a| a == "--bake-only") {
+    let plan = sdf::plan_sdf(&mut scene, &root, &args.sdf);
+    Planned { scene, plan, root }
+}
+
+/// Build a planned scene: its SDF (the clipmap's fields read, natively baked first where missing), probe rings and
+/// viewer configuration. None for `--bake-only`.
+fn build_planned(args: &Args, p: Planned) -> Option<loader::SceneBuild> {
+    let Planned { scene, plan, root } = p;
+    let bake_only = args.raw.iter().any(|a| a == "--bake-only");
+    let sdf = match plan {
+        sdf::SdfPlan::Ready(p) => p,
+        sdf::SdfPlan::Fields(c) => {
+            let assets_dir = root.join("assets");
+            // natively a field file that is missing is baked here, loudly (the web build ships them: web/dist.sh)
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let t0 = std::time::Instant::now();
+                let (baked, present, bytes) = field_asset::bake_missing(&c.srcs, &assets_dir);
+                if baked > 0 && !bake_only {
+                    eprintln!(
+                        "WARNING: {baked} of {} baked fields were missing from assets/{}: baked them now ({:.1} s). \
+                         `cargo run --release -- --bake-fields` bakes every scene's ahead of time.",
+                        baked + present,
+                        field_asset::FIELD_DIR,
+                        t0.elapsed().as_secs_f64()
+                    );
+                }
+                if bake_only {
+                    let keys: Vec<String> = c.srcs.iter().filter(|s| field_asset::has_triangles(s)).map(field_asset::field_key).collect();
+                    let gpu: u64 = keys
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .iter()
+                        .filter_map(|k| field_asset::gpu_bytes(&std::fs::read(assets_dir.join(field_asset::field_path(k))).ok()?))
+                        .sum();
+                    println!(
+                        "BAKE {}: {} fields ({baked} baked, {present} present), files {:.2} MB, GPU {:.1} MB, {:.1} s",
+                        args.scene,
+                        baked + present,
+                        bytes as f64 / 1048576.0,
+                        gpu as f64 / 1048576.0,
+                        t0.elapsed().as_secs_f64()
+                    );
+                    println!("BAKE-KEYS {}", keys.join(" "));
+                    return None;
+                }
+            }
+            let builds = field_asset::read(&c.srcs, &assets_dir).unwrap_or_else(|e| panic!("baked field: {e}"));
+            c.finish(builds)
+        }
+    };
+    if bake_only {
         return None; // debug: SDF bake (+ SDF_SLICES dumps) without opening a window
     }
     let t0 = bevy::platform::time::Instant::now();
