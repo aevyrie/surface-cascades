@@ -25,8 +25,8 @@ rays sphere-trace it: the analytic furnace test its exact SDF; glTF scenes a cli
 (what the level-0 probes resolve) composited from per-mesh fields (docs/plans/instance-fields.md; empty space that
 reaches none of the scene's probe volumes, such as the outside of a closed shell, is baked solid, as is space
 between coincident faces of touching solids). Rays step on a dense grid of the static distance at every fourth
-voxel, less its interpolation error, and read the sparse bricks only within the band of a surface; their steps are
-1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. Primary visibility is
+voxel, less its interpolation error, where that reaches the bricks' distance cap, and read the sparse bricks
+everywhere nearer; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. Primary visibility is
 exact: the raster G-buffer for meshes, moving ones drawn from their own triangles at the current pose, skinned ones
 skinned in the vertex stage (analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A pixel's surface point
 and shading normal are the mesh's: its position and interpolated vertex normal.

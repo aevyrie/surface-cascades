@@ -14,8 +14,10 @@
 // Dense samples (binding 12, R16Float): per level the static distance at every fourth voxel, centre (4j + 2)·h_L,
 // texel j - 2·o_L (level L at z = DENSE·L). A static read starts there: its trilinear read v is within m of the
 // distance (1-Lipschitz: a corner sample differs by at most its distance from p, and the weighted sum of those is at
-// most the root of the weighted sum of their squares), so |v| - m with v's sign bounds it; the page is read only
-// where that comes within the band.
+// most the root of the weighted sum of their squares), so |v| - m with v's sign bounds it. m reaches 3.5 voxels, so
+// the bound stands alone only where it reaches the pool's cap (su.clip.w voxels): a slot's distances are clamped
+// there, so the page can tell no more. Elsewhere the page is read: a slot's distance as stored, an empty page's
+// bound raised to the dense one where both have the same sign (the larger of two lower bounds).
 // The static instances alone are the static part (sdf_baked, map_static, shadow_static_d); the movers join the
 // dynamic part (clip_dyn), so a mover moving leaves the static part as it was.
 const CLIP_NO_SLOT: u32 = 0x80000000u;
@@ -74,12 +76,13 @@ fn clip_dh(p: vec3f, h: ptr<function, f32>, lv: ptr<function, i32>) -> f32 {
   }
   let c = su.clip_lv[L]; *h = c.x;
   var sg: f32; let dn = clip_dense(L, p, &sg);
-  if (dn > CLIP_BAND * c.x) { return sg * dn; }
+  if (dn >= su.clip.w * c.x) { return sg * dn; }
   let g = p / c.x - .5; let b = vec3i(floor(g)) >> vec3u(3u);
   let e = clip_page(L, b, 0);
   if (e >= CLIP_NO_SLOT) {
     let dc = clip_dc(e); let ctr = (vec3f(b * 8) + 4.5) * c.x;
-    let r = max(abs(dc) - length(p - ctr), (CLIP_BAND - .8660254) * c.x);
+    var r = max(abs(dc) - length(p - ctr), (CLIP_BAND - .8660254) * c.x);
+    if ((sg > 0.) == (dc > 0.)) { r = max(r, dn); }
     return select(-r, r, dc > 0.);
   }
   let l = g - vec3f(b * 8);
