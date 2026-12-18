@@ -253,13 +253,14 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
   var t_p = t; var d_p = 1.;                                                      // previous sample (t, distance)
   var t_in = -1.;                                                                 // entry crossing of the current solid run
   var rs = ShRun(-1., 0., 0., vec2f(0.)); g_sub_sk = vec2f(0.);                  // the sub-cones' stretch
+  var sp = vec3f(1., 0., -1.);                                                    // the static field's level stretch (shadow_static_d_ray)
   if (SH_COUNT) { g_sh_stat.w += 1.; }
   for (var i = 0; i < 128; i++) {
     let q = ro + rd * t;
     if (SH_COUNT) { g_sh_stat.x += 1.; }
     var h: vec2f;
     if (legacy) { h = map(q); if (SH_COUNT) { g_sh_stat.y += 1.; g_sh_stat.z += 1.; } } else {
-      var ds = 1e9; if (!g_sh_dyn) { ds = shadow_static_d(q); }
+      var ds = 1e9; if (!g_sh_dyn) { ds = shadow_static_d_ray(q, ro, rd, t, &sp); }
       if (dyn.x - (t - t_e) <= ds) { dyn = shadow_dyn(q); t_e = t; if (SH_COUNT) { g_sh_stat.y += 1.; } }
       if (dyn.x - (t - t_e) <= ds) { h = dyn; }                                   // dynamic is (or may be) nearest
       else if (static_lights() && ds < max(.01, res * tan_a * t)) { h = vec2f(ds, shadow_static_id_d(q, ds)); if (SH_COUNT) { g_sh_stat.z += 1.; } }

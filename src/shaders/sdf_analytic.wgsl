@@ -21,6 +21,8 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
 // Soft-shadow helpers: static distance without its material id, dynamic (d, id), and how
 // far the long open-space steps may trust the distance.
 fn shadow_static_d(p: vec3f) -> f32 { return scene_static(p).x; }
+// the same at the point p = o + r t of a march (sdf_clip.wgsl keeps its level in sp)
+fn shadow_static_d_ray(p: vec3f, o: vec3f, r: vec3f, t: f32, sp: ptr<function, vec3f>) -> f32 { return scene_static(p).x; }
 const SH_LIP: f32 = 1.;
 fn shadow_dyn(p: vec3f) -> vec2f { return scene_dynamic(p); }
 // material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)

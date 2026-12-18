@@ -68,6 +68,10 @@ fn clip_dense(L: i32, p: vec3f, s: ptr<function, f32>) -> f32 {
 // static distance at p (a lower bound off the band), the level read (-1: outside every window) and its voxel size
 fn clip_dh(p: vec3f, h: ptr<function, f32>, lv: ptr<function, i32>) -> f32 {
   let L = clip_level(p); *lv = L;
+  return clip_dh_l(p, L, h);
+}
+// clip_dh given p's level L (clip_level)
+fn clip_dh_l(p: vec3f, L: i32, h: ptr<function, f32>) -> f32 {
   if (L < 0) {
     // the coarsest window holds the scene (sdf.rs): outside it, its distance bounds every instance's
     let nl = i32(su.clip.x); let c = su.clip_lv[nl - 1]; *h = c.x;
@@ -87,6 +91,29 @@ fn clip_dh(p: vec3f, h: ptr<function, f32>, lv: ptr<function, i32>) -> f32 {
   if (dn >= su.clip.w * c.x) { return sg * dn; }
   let l = g - vec3f(b * 8);
   return textureSampleLevel(sdf_vol, sdf_samp, (clip_slot(e) + l + .5) * su.clip_pool.xyz, 0.).r;
+}
+// The stretch (t0, t1) of the ray o + r t over which level L (clip_level at t, -1: none) stays the finest window
+// holding the points: inside L's window shrunk by e and outside L - 1's grown by e (e: .05 of that level's voxel, far
+// above the rounding of a point's coordinates), on t's side of the finer window. The windows nest (each coarser one
+// twice as wide, centred to within two bricks), so every point of the stretch has level L. Empty (t1 <= t0) for -1.
+fn clip_box_t(L: i32, o: vec3f, r: vec3f, e: f32) -> vec2f {
+  let c = su.clip_lv[L];
+  let lo = (c.yzw + .5) * c.x + e; let hi = (c.yzw + 8. * su.clip.y + .5) * c.x - e;
+  let ir = select(vec3f(1e20), vec3f(-1e20), r < vec3f(0.)) * select(vec3f(1.), vec3f(0.), abs(r) >= vec3f(1e-20))
+         + select(vec3f(0.), 1. / r, abs(r) >= vec3f(1e-20));
+  let a = (lo - o) * ir; let b = (hi - o) * ir;
+  return vec2f(max(max(min(a.x, b.x), min(a.y, b.y)), min(a.z, b.z)), min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z)));
+}
+fn clip_span(L: i32, o: vec3f, r: vec3f, t: f32) -> vec2f {
+  if (L < 0) { return vec2f(1., 0.); }
+  var s = clip_box_t(L, o, r, .05 * su.clip_lv[L].x);
+  if (L > 0) {
+    let f = clip_box_t(L - 1, o, r, -.05 * su.clip_lv[L - 1].x);
+    if (f.y > f.x) {
+      if (t <= f.x) { s.y = min(s.y, f.x); } else if (t >= f.y) { s.x = max(s.x, f.y); } else { s = vec2f(1., 0.); }
+    }
+  }
+  return s;
 }
 // voxel c of level lv: (distance, material id); in an empty brick (its centre's distance, -1)
 fn clip_vox(lv: i32, c: vec3i) -> vec2f {
@@ -220,6 +247,13 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
 // Soft-shadow helpers: static distance without its material id, dynamic (d, id), and how
 // far the long open-space steps may trust the distance.
 fn shadow_static_d(p: vec3f) -> f32 { return clip_d(p); }
+// the same at the point p = o + r t of a march, which keeps sp: the stretch of t (xy) over which its last level (z)
+// holds (clip_span); within it the read takes that level
+fn shadow_static_d_ray(p: vec3f, o: vec3f, r: vec3f, t: f32, sp: ptr<function, vec3f>) -> f32 {
+  var L = i32((*sp).z);
+  if (!(t > (*sp).x && t < (*sp).y)) { L = clip_level(p); *sp = vec3f(clip_span(L, o, r, t), f32(L)); }
+  var h: f32; return clip_dh_l(p, L, &h);
+}
 const SH_LIP: f32 = 1.;   // every read bounds the distance from below
 fn shadow_dyn(p: vec3f) -> vec2f { return clip_dyn(p); }
 // material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
