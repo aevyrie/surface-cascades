@@ -67,7 +67,7 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 | `field_asset.rs` | per-mesh fields baked ahead of time (KTX2 files), read as the scene's glb is |
 | `field_pool.rs` | the fields' pages resident on the GPU: those the clipmap's composite reads, in a pool of fixed size |
 | `snapper.rs`, `linker.rs` | probe placement on surfaces; parent links |
-| `solver.rs`, `lod.rs` | cascades (one compute dispatch per dependency wave of level entries, all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
+| `solver.rs`, `lod.rs` | cascades (per dependency wave of level entries a trace-and-merge and a shade dispatch, all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
 | `taa.rs` | temporal antialiasing: jittered primary visibility resolved with reprojection and a neighbourhood clip |
 | `flare.rs`, `flare/psf.rs` | lens glare on the displayed image: the image convolved by FFT with a lens's point spread function |
 | `movers.rs` | object-space probes for moving objects |

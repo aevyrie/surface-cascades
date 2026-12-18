@@ -279,24 +279,26 @@ struct CascUniform {
     list: [u32; 4],
 }
 
-/// One cascade dispatch (cascade.wgsl `Wave`): the level entries of one dependency wave, each over its own whole
-/// workgroups, as two segments with LOD (its slices, its sub-units).
+/// One cascade dispatch pair (cascade.wgsl `Wave`): the level entries of one dependency wave, each over its own whole
+/// workgroups, as two segments with LOD (its slices, its sub-units), or one entry's wake list; and the dispatch's
+/// workgroups of them.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct WaveUniform {
-    /// x = segments
+    /// segments, then the wake lists' layout in `work` (start, words per slot of lists, words per slot of counters)
     n: [u32; 4],
+    /// the dispatch's first workgroup in the wave, its most workgroups, its scratch's first word in `work`
+    ch: [u32; 4],
     seg: [CascUniform; 2 * MAXST],
 }
 
-/// A dependency wave's dispatch: its entries (each after the entry it merges into, which ran in an earlier wave),
-/// uniform, bind group and this frame's workgroups.
-struct WaveGpu {
-    entries: Vec<usize>,
-    ub: wgpu::Buffer,
-    bg: wgpu::BindGroup,
-    groups: u32,
-}
+/// Most workgroups of a cascade work-list dispatch, and of an entry's wake list: a dispatch's trace-and-merge and its
+/// shade kernel share a scratch of SCR_WORDS words per texel (cascade.wgsl). The work lists of a wave run in chunks
+/// of CHUNK_GROUPS, one scratch after the other; the wake lists of a wave's entries run side by side, each in its own
+/// scratch of WAKE_GROUPS (at most WAKE_GROUPS workgroups' slices run from a wake list in a frame).
+const CHUNK_GROUPS: u32 = 8192;
+const WAKE_GROUPS: u32 = 2048;
+const SCR_WORDS: u32 = 8;
 
 /// irradiance pass: (offset, count, use list, near mode), (near base, -, -, -)
 #[repr(C)]
@@ -386,12 +388,19 @@ pub struct Solver {
     /// frame.static_lights (common.wgsl): 1 if a static surface can be a direct light (`static_lights`)
     pub static_lights: u32,
     pub cascades: Vec<CascadeGpu>,
-    /// cascade dispatches, top-down
-    waves: Vec<WaveGpu>,
-    /// per level entry its dispatch of this frame's wake list (cascade.wgsl), run in its wave after the work list's;
-    /// the wake lists and counters, the indirect dispatch sizes (wake_args.wgsl), and the wake lists' irradiance and
-    /// near-field passes
-    wake_waves: Vec<WaveGpu>,
+    /// dependency waves (their level entries), top-down, and this frame's work-list chunks (wave, workgroups)
+    waves: Vec<Vec<usize>>,
+    chunks: Vec<(usize, u32)>,
+    /// the cascade dispatches' tables (cascade.wgsl `Wave`), `wave_stride` bytes apart, a dynamic offset of `wave_bg`:
+    /// per level entry its wake list's, then this frame's chunks', at most `wave_max` of them
+    wave_ub: wgpu::Buffer,
+    wave_bg: wgpu::BindGroup,
+    wave_stride: u64,
+    wave_max: usize,
+    /// the cascade dispatches' scratch: its first word in `work`
+    scr0: u32,
+    /// per level entry its dispatch of this frame's wake list (cascade.wgsl) is record `e` of `wave_ub`, run in its
+    /// wave after the work list's
     wake_lay: WakeLayout,
     wake_args: wgpu::Buffer,
     wake_args_pipe: Pipe<wgpu::ComputePipeline>,
@@ -413,10 +422,11 @@ pub struct Solver {
     g0_casc: wgpu::BindGroup,
     /// irradiance passes (world and mover): probe data is the output, so group 0 gets a dummy there
     g0_irr: wgpu::BindGroup,
-    casc_pipe: Pipe<wgpu::ComputePipeline>,
+    /// the cascade's trace-and-merge (cascade.wgsl main) and shade (shade) kernels
+    casc_pipe: (Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>),
     /// in-process A/B (env CASC_AB='from=>to', several joined by '&&&', substituted in the composed cascade source):
     /// odd frames run this one, timed as "cascade wave <w> B"
-    casc_pipe_b: Option<Pipe<wgpu::ComputePipeline>>,
+    casc_pipe_b: Option<(Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>)>,
     irr_pipe: Pipe<wgpu::ComputePipeline>,
     /// light visibility cache (light_vis.wgsl), when the prelude has one
     vis_pipe: Option<Pipe<wgpu::ComputePipeline>>,
@@ -526,10 +536,21 @@ impl Solver {
             let dummy = |label, format| device.create_texture(&tex3d_one(label, format)).create_view(&Default::default());
             (dummy("sdf vol", wgpu::TextureFormat::R16Float), dummy("sdf mat", wgpu::TextureFormat::R32Uint), dummy("sdf dense", wgpu::TextureFormat::R16Float))
         });
+        let wave_size = std::num::NonZeroU64::new(std::mem::size_of::<WaveUniform>() as u64);
         let casc_layout = layout(
             device,
             "cascade group1",
-            &[uniform_entry(0), storage_entry(1, true), storage_entry(2, false), storage_entry(3, false)],
+            &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wave_size },
+                    count: None,
+                },
+                storage_entry(1, true),
+                storage_entry(2, false),
+                storage_entry(3, false),
+            ],
         );
         let irr_layout =
             layout(device, "irr group1", &[storage_entry(0, false), uniform_entry(1), storage_entry(2, true), storage_entry(3, true)]);
@@ -626,14 +647,18 @@ impl Solver {
         // radiance: rgba16f (common.wgsl rad_pack)
         let rad = storage_zeroed(device, "rad all", rad_base as u64 * 8);
         // LOD: per-frame work list (slices, then sub-units of slices not due, then irradiance and near-field entries),
-        // then the wake lists and counters (cascade.wgsl)
+        // then the wake lists and counters (cascade.wgsl), then the cascade dispatches' scratch: a work-list chunk's, or
+        // side by side the wake lists' of a wave's entries (a wave holds at most one entry per ring stack)
         let wake_lay = {
             let at = (n_units as u64 + rad_base as u64 / crate::lod::SUB_TEXELS as u64 + 2 * n_total as u64 + 16) as u32;
             let hdr = nl as u32 + 2;
             let stride = n_units + 2 * n_total;
             WakeLayout { at, hdr, lists: WAKE_SLOTS * hdr, stride, n_units, n_total, nl: nl as u32 }
         };
-        let work = storage_zeroed(device, "lod work", (wake_lay.at + wake_lay.len()) as u64 * 4);
+        let scr0 = wake_lay.at as u64 + wake_lay.len() as u64;
+        let scr_groups = CHUNK_GROUPS.max(nl.div_ceil(nls.max(1)) as u32 * WAKE_GROUPS) as u64;
+        let work = storage_zeroed(device, "lod work", (scr0 + scr_groups * 64 * SCR_WORDS as u64) * 4);
+        let scr0 = u32::try_from(scr0).expect("LOD work list beyond 2^32 words");
         let need = {
             let mut v = vec![0u32; need_len as usize];
             v.extend(index_all.iter().map(|&k| k as u32));
@@ -690,40 +715,50 @@ impl Solver {
             d
         };
         let n_waves = (0..nl).map(depth).max().unwrap_or(0) + 1;
-        let waves: Vec<WaveGpu> = (0..n_waves)
+        let waves: Vec<Vec<usize>> = (0..n_waves)
             .map(|w| {
                 let entries: Vec<usize> = (0..nl).filter(|&i| depth(i) == w).collect();
                 assert!(entries.len() <= MAXST, "wave {w}: more than {MAXST} level entries");
-                let ub = uniform_init(device, &format!("cascade wave {w}"), &WaveUniform::zeroed());
-                let bg = bind_group(
-                    device,
-                    &format!("cascade wave {w}"),
-                    &casc_layout,
-                    &[ub.as_entire_binding(), par.as_entire_binding(), rad.as_entire_binding(), work.as_entire_binding()],
-                );
-                WaveGpu { entries, ub, bg, groups: 0 }
+                entries
             })
             .collect();
-        // one wake dispatch per level entry: its slices of the slot run this frame (cascade.wgsl picks the slot from
-        // the frame's stamp), at most the slices the schedule grants it (list.y, written each frame)
-        let wake_waves: Vec<WaveGpu> = cascades
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
+        // dispatch tables: per entry its wake list's (one entry, its slices of the slot run this frame, cascade.wgsl
+        // picking the slot from the frame's stamp, at most the slices the schedule grants it: list.y, written each
+        // frame; its scratch beside those of its wave's other entries), then the work-list chunks'. A frame lists each
+        // texel at most once (a full update every texel), each entry's two segments over whole workgroups, and each
+        // wave ends in at most one partial chunk.
+        let full_groups: u64 = init.info.iter().map(|c| (c.n as u64 * (c.r * c.r) as u64).div_ceil(64) + 2).sum();
+        let wave_max = full_groups.div_ceil(CHUNK_GROUPS as u64) as usize + n_waves;
+        let align = device.limits().min_uniform_buffer_offset_alignment as u64;
+        let wave_stride = (std::mem::size_of::<WaveUniform>() as u64).div_ceil(align) * align;
+        let wave_ub = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cascade dispatches"),
+            size: wave_stride * (nl + wave_max) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        for wv in &waves {
+            for (j, &i) in wv.iter().enumerate() {
+                let c = &cascades[i];
                 let cap = c.info.n * crate::lod::units_per_probe(c.info.r);
                 let mut u = WaveUniform::zeroed();
                 u.n = [1, wake_lay.at, wake_lay.stride, wake_lay.hdr];
+                u.ch = [0, WAKE_GROUPS, scr0 + j as u32 * WAKE_GROUPS * 64 * SCR_WORDS, 0];
                 u.seg[0] = CascUniform { wg0: 0, list: [0, cap, 2, 0], ..c.u };
-                let ub = uniform_init(device, &format!("wake entry {i}"), &u);
-                let bg = bind_group(
-                    device,
-                    &format!("wake entry {i}"),
-                    &casc_layout,
-                    &[ub.as_entire_binding(), par.as_entire_binding(), rad.as_entire_binding(), work.as_entire_binding()],
-                );
-                WaveGpu { entries: vec![i], ub, bg, groups: 0 }
-            })
-            .collect();
+                queue.write_buffer(&wave_ub, i as u64 * wave_stride, bytemuck::bytes_of(&u));
+            }
+        }
+        let wave_bg = bind_group(
+            device,
+            "cascade",
+            &casc_layout,
+            &[
+                wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &wave_ub, offset: 0, size: wave_size }),
+                par.as_entire_binding(),
+                rad.as_entire_binding(),
+                work.as_entire_binding(),
+            ],
+        );
         let wake_args_layout = layout(device, "wake args", &[storage_entry(0, true), storage_entry(1, false), uniform_entry(2)]);
         let wake_args_u = uniform_init(device, "wake args", &WakeArgsUniform::zeroed());
         let wake_args_bg = bind_group(
@@ -840,22 +875,24 @@ impl Solver {
         };
         let casc_pipe_b = std::env::var("CASC_AB").ok().map(|ab| {
             let base = casc_src.clone();
-            compute_pipeline(
-                device,
-                "cascade B",
-                move || {
-                    let mut t = base();
-                    for sub in ab.split("&&&") {
-                        let (a, b) = sub.split_once("=>").expect("CASC_AB='from=>to'");
-                        assert!(t.contains(a), "CASC_AB: '{a}' not found in the cascade source");
-                        t = t.replace(a, b);
-                    }
-                    t
-                },
-                &[&g0_layout, &casc_layout],
+            let src = move || {
+                let mut t = base();
+                for sub in ab.split("&&&") {
+                    let (a, b) = sub.split_once("=>").expect("CASC_AB='from=>to'");
+                    assert!(t.contains(a), "CASC_AB: '{a}' not found in the cascade source");
+                    t = t.replace(a, b);
+                }
+                t
+            };
+            (
+                compute_pipeline_entry(device, "cascade B", src.clone(), "main", &[&g0_layout, &casc_layout]),
+                compute_pipeline_entry(device, "cascade shade B", src, "shade", &[&g0_layout, &casc_layout]),
             )
         });
-        let casc_pipe = compute_pipeline(device, "cascade", casc_src, &[&g0_layout, &casc_layout]);
+        let casc_pipe = (
+            compute_pipeline_entry(device, "cascade", casc_src.clone(), "main", &[&g0_layout, &casc_layout]),
+            compute_pipeline_entry(device, "cascade shade", casc_src, "shade", &[&g0_layout, &casc_layout]),
+        );
         let p = prelude.clone();
         let vis_pipe = prelude.vis_cache().then(|| compute_pipeline(device, "light vis", move || format!("{}\n{}", p.text(), src("light_vis.wgsl")), &[&g0_layout]));
         let p = prelude.clone();
@@ -878,7 +915,12 @@ impl Solver {
             prelude,
             cascades,
             waves,
-            wake_waves,
+            chunks: Vec::new(),
+            wave_ub,
+            wave_bg,
+            wave_stride,
+            wave_max,
+            scr0,
             wake_lay,
             wake_args,
             wake_args_pipe,
@@ -1133,11 +1175,13 @@ impl Solver {
             let mut au = WakeArgsUniform { h: [wl.counter(slot, 0), nl, 0, 0], ..WakeArgsUniform::zeroed() };
             // each entry's wake list runs at most the slices the schedule granted it (cascade.wgsl: list.y)
             let list_y = std::mem::offset_of!(WaveUniform, seg) + std::mem::offset_of!(CascUniform, list) + 4;
+            // (and at most the slices of its scratch's WAKE_GROUPS workgroups)
             for (i, c) in self.cascades.iter().enumerate() {
-                let grant = w.wake[i].min(c.info.n * crate::lod::units_per_probe(c.info.r));
-                au.ipw[i / 4][i % 4] = 64 / crate::lod::unit_texels(c.info.r);
+                let ipw = 64 / crate::lod::unit_texels(c.info.r);
+                let grant = w.wake[i].min(c.info.n * crate::lod::units_per_probe(c.info.r)).min(WAKE_GROUPS * ipw);
+                au.ipw[i / 4][i % 4] = ipw;
                 au.cap[i / 4][i % 4] = grant;
-                queue.write_buffer(&self.wake_waves[i].ub, list_y as u64, bytemuck::bytes_of(&grant));
+                queue.write_buffer(&self.wave_ub, i as u64 * self.wave_stride + list_y as u64, bytemuck::bytes_of(&grant));
             }
             queue.write_buffer(&self.wake_args_u, 0, bytemuck::bytes_of(&au));
         }
@@ -1159,12 +1203,17 @@ impl Solver {
     /// The waves' entry tables for this frame: each entry over whole workgroups, as many invocations as its texels
     /// (`seg`: the LOD work list's per-entry (offset, slices) and (offset, sub-units), each list a segment of its own;
     /// None: every probe).
+    /// Each wave's work lists run in chunks of at most CHUNK_GROUPS workgroups, a table each (`chunks`, `wave_ub`
+    /// after the wake lists' tables).
     fn write_waves(&mut self, queue: &wgpu::Queue, seg: Option<(&[(u32, u32)], &[(u32, u32)])>) {
         let st = crate::lod::SUB_TEXELS;
-        for wv in &mut self.waves {
+        let stride = self.wave_stride as usize;
+        let mut recs: Vec<u8> = Vec::new();
+        self.chunks.clear();
+        for (w, wv) in self.waves.iter().enumerate() {
             let mut u = WaveUniform::zeroed();
             let (mut groups, mut n) = (0u32, 0usize);
-            for &i in &wv.entries {
+            for &i in wv {
                 let c = &self.cascades[i];
                 let parts = match seg {
                     Some((seg, sub)) => [(seg[i].1 * crate::lod::unit_texels(c.info.r), c.u.list), (sub[i].1 * st, [sub[i].0, sub[i].1, 1, st])],
@@ -1180,8 +1229,20 @@ impl Solver {
                 }
             }
             u.n = [n as u32, self.wake_lay.at, self.wake_lay.stride, self.wake_lay.hdr];
-            wv.groups = groups;
-            queue.write_buffer(&wv.ub, 0, bytemuck::bytes_of(&u));
+            let mut g = 0;
+            while g < groups {
+                let c = (groups - g).min(CHUNK_GROUPS);
+                u.ch = [g, c, self.scr0, 0];
+                let at = self.chunks.len() * stride;
+                assert!(self.chunks.len() < self.wave_max, "cascade chunks beyond {}", self.wave_max);
+                recs.resize(at + stride, 0);
+                recs[at..at + std::mem::size_of::<WaveUniform>()].copy_from_slice(bytemuck::bytes_of(&u));
+                self.chunks.push((w, c));
+                g += c;
+            }
+        }
+        if !recs.is_empty() {
+            queue.write_buffer(&self.wave_ub, self.cascades.len() as u64 * self.wave_stride, &recs);
         }
     }
 
@@ -1268,8 +1329,8 @@ impl Solver {
     /// Encode one solver update: cascades top-down, then probe integration (and, with LOD, the near field of the
     /// coarse probes).
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
-        let (Some(casc_pipe), Some(irr_pipe), Some(near_pipe), Some(reset_pipe)) =
-            (self.casc_pipe.get(), self.irr_pipe.get(), self.near_pipe.get(), self.reset_pipe.get())
+        let (Some(casc_pipe), Some(casc_shade), Some(irr_pipe), Some(near_pipe), Some(reset_pipe)) =
+            (self.casc_pipe.0.get(), self.casc_pipe.1.get(), self.irr_pipe.get(), self.near_pipe.get(), self.reset_pipe.get())
         else {
             return;
         };
@@ -1314,29 +1375,36 @@ impl Solver {
             dispatch_1d(&mut pass, self.n_total);
         }
         wake_args(enc, timer, "wake sizes");
-        // top-down: each wave's entries read their parent entries, written by earlier waves; then, in the same pass,
-        // each entry's wake list of this frame (its slices that already ran from the work list skip)
-        let casc_b = self.casc_pipe_b.as_ref().filter(|_| self.vis_frame % 2 == 1).and_then(|p| p.get());
-        let casc_pipe = casc_b.clone().unwrap_or(casc_pipe);
+        // top-down: each wave's entries read their parent entries, written by earlier waves; per wave its work-list
+        // chunks, then its entries' wake lists of this frame (their slices that already ran from the work list skip),
+        // each as the trace and merge, then the shading of its hits, which reads that dispatch's scratch
+        let casc_b = self.casc_pipe_b.as_ref().filter(|_| self.vis_frame % 2 == 1).and_then(|(a, s)| Some((a.get()?, s.get()?)));
+        let b = if casc_b.is_some() { " B" } else { "" };
+        let (casc_pipe, casc_shade) = casc_b.unwrap_or((casc_pipe, casc_shade));
+        let nl = self.cascades.len();
         for (w, wv) in self.waves.iter().enumerate() {
-            if wv.groups == 0 && wake.is_none() {
-                continue;
+            let chunks: Vec<(usize, u32)> = self.chunks.iter().enumerate().filter(|c| c.1 .0 == w).map(|(d, c)| (nl + d, c.1)).collect();
+            let wakes = if wake.is_some() { wv.as_slice() } else { &[] };
+            // per pass: (table, workgroups or None for the wake list's indirect size, at entry i's args)
+            let mut runs: Vec<Vec<(usize, Option<u32>)>> = chunks.iter().map(|&(t, g)| vec![(t, Some(g))]).collect();
+            if !wakes.is_empty() {
+                runs.push(wakes.iter().map(|&i| (i, None)).collect());
             }
-            let label = format!("cascade wave {w}{}", if casc_b.is_some() { " B" } else { "" });
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(&label),
-                timestamp_writes: timer.writes(&label),
-            });
-            pass.set_pipeline(&casc_pipe);
-            pass.set_bind_group(0, &self.g0_casc, &[]);
-            if wv.groups > 0 {
-                pass.set_bind_group(1, &wv.bg, &[]);
-                dispatch_1d(&mut pass, wv.groups * 64);
-            }
-            if wake.is_some() {
-                for &i in &wv.entries {
-                    pass.set_bind_group(1, &self.wake_waves[i].bg, &[]);
-                    pass.dispatch_workgroups_indirect(&self.wake_args, 12 * i as u64);
+            for run in runs {
+                for (pipe, label) in [(&casc_pipe, format!("cascade wave {w}{b}")), (&casc_shade, format!("cascade shade {w}{b}"))] {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some(&label),
+                        timestamp_writes: timer.writes(&label),
+                    });
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, &self.g0_casc, &[]);
+                    for &(t, groups) in &run {
+                        pass.set_bind_group(1, &self.wave_bg, &[(t as u64 * self.wave_stride) as u32]);
+                        match groups {
+                            Some(g) => dispatch_1d(&mut pass, g * 64),
+                            None => pass.dispatch_workgroups_indirect(&self.wake_args, 12 * t as u64),
+                        }
+                    }
                 }
             }
         }

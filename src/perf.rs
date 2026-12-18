@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-const MAX_PASSES: u32 = 48;
+const MAX_PASSES: u32 = 64;
 const FREE: u8 = 0;
 const COPIED: u8 = 1;
 const MAPPING: u8 = 2;

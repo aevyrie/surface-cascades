@@ -323,7 +323,11 @@ under load; a cut slice waits for its next change or its periodic deadline.
 A periodic set runs whole or waits, and the clock ticks only when it runs, so under load an entry's periods stretch
 as a whole and the same slice of every probe still updates on the same tick; an entry that waited 32 frames runs
 over the budget. When everything due fits, the schedule is the nominal one. Level entries update top-down in dependency waves: an entry runs after the entry it merges
-into, and the entries of a wave (one per ring stack at most) share one dispatch. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
+into, and the entries of a wave (one per ring stack at most) share its dispatches. A wave runs as two kernels over
+the same texels: the interval trace and the merge, which store each texel's merged radiance and its one hit to shade;
+then the shading, where each workgroup gathers its texels with a hit onto consecutive invocations before it blends
+every texel into its history. Shading (direct light from the visibility cache, bounce from the probes' irradiance)
+then runs only on lanes that hit, and the trace's loops don't carry its registers. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
 clip.
 
 - **E7, temporal lag.** After a change, stale probes and history delay convergence. The step response is
