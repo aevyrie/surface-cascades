@@ -299,7 +299,7 @@ struct IrrUniform {
 
 /// What this frame's update does (decided in `prepare`).
 enum Plan {
-    /// every probe of every level; `near_all` = then the LOD near field for every coarse probe
+    /// every probe of every level, then the near field of every coarse probe (`near_all` of them)
     Full { near_all: u32 },
     Lod { seg: Vec<(u32, u32)>, irr: (u32, u32), near: (u32, u32) },
 }
@@ -933,8 +933,10 @@ impl Solver {
     }
 
     /// Decide this frame's update: a full update when LOD is off, on the first LOD frame and
-    /// whenever bounce/lightOn change (then the near field for every coarse probe, so out-of-range probes hold
-    /// sensible values); otherwise only the active, scheduled probes. Uploads the work list and per-pass uniforms.
+    /// whenever bounce/lightOn change; otherwise only the active, scheduled probes. A full update ends with the near
+    /// field of every coarse probe: a coarse probe's irradiance covers [0, start) only through it (near_field.wgsl),
+    /// and lookups read coarse levels with LOD off too (the irradiance fallback). Uploads the work list and per-pass
+    /// uniforms.
     pub fn prepare(&mut self, queue: &wgpu::Queue, bounce: bool, light_on: bool, lp: &LodParams) {
         self.follow_rings(queue, lp.cam, lp.view);
         let nl = self.cascades.len();
@@ -943,8 +945,10 @@ impl Solver {
         let near_base = self.near_base;
         let full = |s: &Self| s.cascades.iter().map(|c| [c.info.n, c.info.n, c.info.n]).collect::<Vec<_>>();
         if !want || self.full_key != Some(key) {
-            let near_all = if want { self.n_total - near_base } else { 0 };
-            if near_all > 0 {
+            let near_all = self.n_total - near_base;
+            // with LOD off every frame is full: the list and its uniforms stay from the last one
+            let listed = matches!(self.plan, Plan::Full { near_all: n } if n == near_all);
+            if near_all > 0 && !listed {
                 let list: Vec<u32> = (near_base..self.n_total).map(|g| g << 1).collect();
                 queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&list));
                 queue.write_buffer(&self.near_u, 0, bytemuck::cast_slice(&[0u32, near_all, near_base, 0]));
