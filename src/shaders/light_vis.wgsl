@@ -16,15 +16,18 @@
 //   bounds the cone's tan_a over the ball and s + 2 rho + .05 the march's t at the crossing.
 // A probe is tested once, then again after a light moves if a visible pixel read it within VIS_HOLD frames (lod.rs
 // HOLD); without LOD stamps every probe is. A light only moves in a test's favour by being retested, never by a
-// stale bit: lookup.wgsl drops bits tested before the light last moved, or on another static field (a clipmap's
-// windows moved since: clip_epoch), and the probe is retested when read. A light out of the ball's reach (below
+// stale bit: lookup.wgsl drops bits tested before the light last moved, or whose proofs' samples (the box holding
+// them, vis_box) a different clipmap level serves now (a window moved with the camera: clip_box_key), and the probe is
+// retested when read. A light out of the ball's reach (below
 // LIGHT_CUT everywhere in it, vis_unreached) gets its bit without the test, so a moving light's retests stay near it.
 // Shadow factors (probe-ray hits, lookup.wgsl hit_direct): every probe's soft shadow toward each light, from its
 // position, below its surface's horizon too (direct_light_m with g_vis_all), movers included, for probes read at
 // hits within VIS_HOLD frames, the static and the dynamic lights apart (solver.rs vis_stamps): a moving light costs a
 // refresh of its own factor, every frame. A static light's factor is due every VIS_PERIOD frames. Where the moving
 // objects that occlude are proved clear of its cones (vis_clear), its march reads the static field only: the factor then depends
-// only on the probe's slot, the light and the static field (clip_epoch), none of which changed while the cache stays current, so a
+// only on the probe's slot, the light and the static field, none of which changed while the cache stays current (with a
+// clipmap: the level serving the probe's surroundings, VIS_FBOX, is the one it marched on; factors feed indirect light,
+// and a level change farther along the march changes them by the field's error there), so a
 // factor marched that way (bit i of vis_at(k, 8)) is kept as long as they stay clear, and marched again only once
 // one comes within reach.
 const VIS_N: i32 = 7;             // grid samples per side of the disk
@@ -33,7 +36,20 @@ const VIS_OFF: f32 = .015;
 const VIS_PERIOD: u32 = 4u;       // shadow factors are refreshed at least this often (the change-response target)
 const VIS_N_LIGHTS: u32 = 13u;    // sphere lights 0-7, sun 8, rectangles 9-12
 
-fn vis_dist(q: vec3f) -> f32 { return shadow_static_d(q); }
+const VIS_FBOX: f32 = .5;         // half extent of the box about a probe whose clipmap levels its factors are keyed by
+// the box holding the samples of the current vis_test (its proof holds while the same clipmap levels serve them)
+var<private> g_vlo: vec3f;
+var<private> g_vhi: vec3f;
+fn vis_dist(q: vec3f) -> f32 { g_vlo = min(g_vlo, q); g_vhi = max(g_vhi, q); return shadow_static_d(q); }
+// store probe k's blocked-bit box [lo, hi] and its clipmap key: f16 centre and half extent, the half extent widened by
+// the rounding of both (relative 2^-11 each) so the stored box holds [lo, hi]; the key is of the box as stored
+fn vis_box_store(k: i32, lo: vec3f, hi: vec3f) {
+  let c = .5 * (lo + hi); let m = max(abs(c.x), max(abs(c.y), abs(c.z)));
+  let e = .5 * (hi - lo) * (1. + 1. / 512.) + m / 512. + .002;
+  g_need[vis_at(k, 9)] = pack2x16float(c.xy); g_need[vis_at(k, 10)] = pack2x16float(vec2f(c.z, e.x));
+  g_need[vis_at(k, 11)] = pack2x16float(e.yz);
+  let B = vis_box(k); g_need[vis_at(k, 12)] = clip_box_key(B.c, B.e);
+}
 fn vis_normal(q: vec3f) -> vec3f {
   let e = .01;
   return normalize(vec3f(vis_dist(q + vec3f(e, 0., 0.)) - vis_dist(q - vec3f(e, 0., 0.)),
@@ -208,27 +224,33 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     let sk = lvx.c[entry_of(k)].x;
     let n = min(frame.num_lights, MAX_LIGHTS); let nr = min(frame.num_rects.x, MAX_RECTS);
     // blocked bits: tested once, then again after a light moves if a visible pixel read the probe recently
-    let w = g_need[4 * k + 3]; let st = g_need[vis_at(k, 0)]; let ep = clip_epoch();
+    let w = g_need[4 * k + 3]; let st = g_need[vis_at(k, 0)];
+    let every = (1u << VIS_N_LIGHTS) - 1u;
     var stale = 0u;
     if (st == 0u) {
-      if ((u32(k) + F) % VIS_FILL == 0u) { stale = (1u << VIS_N_LIGHTS) - 1u; }
+      if ((u32(k) + F) % VIS_FILL == 0u) { stale = every; }
     } else if (recent || g_need[4 * k] + VIS_HOLD >= u32(frame.lod2.w)) {
-      // tested on another static field: every light again
-      if (g_need[vis_at(k, 9)] != ep) { stale = (1u << VIS_N_LIGHTS) - 1u; }
+      // proved on samples another clipmap level serves now: every light again
+      if (!vis_box_ok(k)) { stale = every; }
       for (var i = 0u; i < VIS_N_LIGHTS; i++) { if (vis_moved(i) > st) { stale |= 1u << i; } }
     }
     if (stale != 0u) {
       let rho = VIS_RHO * sk;
+      // the box of the proofs' samples: the ball, the kept bits' proofs (their box as stored), the new proofs'
+      var lo = P - rho; var hi = P + rho;
+      if (stale != every) { let B = vis_box(k); lo = min(lo, B.c - B.e); hi = max(hi, B.c + B.e); }
       var bits = 0u;
       for (var i = 0u; i < VIS_N_LIGHTS; i++) {
         if ((i >= n && i < 8u) || i >= 9u + nr) { continue; }
         // keep a bit that is still current (its light didn't move since the last test)
         if ((stale & (1u << i)) == 0u) { bits |= w & (1u << i); continue; }
-        if (vis_unreached(P, rho, i) || vis_test(P, rho, i)) { bits |= 1u << i; }
+        if (vis_unreached(P, rho, i)) { bits |= 1u << i; continue; }
+        g_vlo = P; g_vhi = P;
+        if (vis_test(P, rho, i)) { bits |= 1u << i; lo = min(lo, g_vlo); hi = max(hi, g_vhi); }
       }
       g_need[4 * k + 3] = bits;
       g_need[vis_at(k, 0)] = F;
-      g_need[vis_at(k, 9)] = ep;
+      vis_box_store(k, lo, hi);
     }
   }
   // shadow factors, for probes read at probe-ray hits recently (hits don't read them without direct light): of the
@@ -239,7 +261,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   if (!(recent || g_need[vis_at(k, 3)] + VIS_HOLD >= F) || frame.direct == 0u) { return; }
   let dm = frame.num_rects.y;
   let sf = g_need[vis_at(k, 1)];
-  let cur = sf >= max(frame.num_rects.z, 1u) && g_need[vis_at(k, 10)] == clip_epoch();
+  let fk = clip_box_key(P, vec3f(VIS_FBOX));
+  let cur = sf >= max(frame.num_rects.z, 1u) && g_need[vis_at(k, 13)] == fk;
   var due = (u32(k) + F) % VIS_PERIOD == 0u || (sf != 0u && !cur);
   var m = dm; var ex = 0u;
   if (due) {
@@ -277,7 +300,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     for (var c = 0u; c < 4u; c++) { let i = 4u * j + c; if (i < VIS_N_LIGHTS && (m & (1u << i)) != 0u) { v[c] = g_vis[i]; } }
     g_need[vis_at(k, 4 + i32(j))] = pack4x8unorm(v);
   }
-  if (due) { g_need[vis_at(k, 1)] = F; g_need[vis_at(k, 8)] = ex; g_need[vis_at(k, 10)] = clip_epoch(); }
+  if (due) { g_need[vis_at(k, 1)] = F; g_need[vis_at(k, 8)] = ex; g_need[vis_at(k, 13)] = fk; }
   // a factor marched again with the moving objects is no longer a kept static-only one
   if (sw != 0u) { g_need[vis_at(k, 8)] &= ~sw; }
   if (dm != 0u) { g_need[vis_at(k, 2)] = F; }

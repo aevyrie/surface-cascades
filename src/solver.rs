@@ -53,9 +53,9 @@ impl Prelude {
     fn static_fixed(&self) -> bool {
         self.fixed && !self.static_animated()
     }
-    /// The light visibility cache (lookup.wgsl, light_vis.wgsl) holds where the static distance is a function of
-    /// the clipmap's level windows alone (lookup.wgsl clip_epoch: a fixed field has one): every field but an
-    /// animated static SDF.
+    /// The light visibility cache (lookup.wgsl, light_vis.wgsl) holds where the static distance at a point is a
+    /// function of the point and of which clipmap level's window holds it (lookup.wgsl clip_box_key; a field without
+    /// levels: of the point alone): every field but an animated static SDF.
     pub fn vis_cache(&self) -> bool {
         // VIS_CACHE=0 turns it off (A/B)
         !self.static_animated() && std::env::var("VIS_CACHE").map_or(true, |v| v != "0")
@@ -79,7 +79,7 @@ impl Prelude {
 /// ring reset list (ring_reset.wgsl): the slot took back the cell it last held, with the same probe (rings.rs alloc)
 const RESET_KEEP: u32 = 1 << 31;
 /// words per probe for the light visibility cache (common.wgsl VIS_WORDS)
-const VIS_WORDS: i32 = 11;
+const VIS_WORDS: i32 = 14;
 /// a light is dynamic while it moved within this many frames: probes cache its direct light apart from the static
 /// lights', refreshed every frame (light_vis.wgsl)
 const DYN_HOLD: u32 = 8;
@@ -1263,7 +1263,8 @@ mod tests {
     use super::Prelude;
 
     /// The light visibility cache is on wherever the static distance follows from the clipmap's windows: not for a
-    /// static SDF that reads frame.params; a clipmap whose levels follow the camera keys its entries by its windows.
+    /// static SDF that reads frame.params; a clipmap whose levels follow the camera keys its entries by the levels
+    /// that serve the region they read.
     #[test]
     fn vis_cache_unless_the_static_sdf_is_animated() {
         let fixed = "fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }";
