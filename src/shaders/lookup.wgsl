@@ -632,14 +632,15 @@ fn tile_axis(b: u32, c: vec3f, rho: f32, lift: f32) -> TileAxis {
     return TileAxis(lv / D, true, true, D, Dn, Dp, T, T * Dp, D * max(1. - L.w / Dp, .01 / max(Dn, 1e-3)), 1. - L.w / Dn);
   }
   let i = b - 9u; if (i >= n_rects()) { return off; }
-  // a pixel's cone slope is at most re / D_j, so tan_a_j D_j <= re; its ray ends clear_j = min(re / max(cos_j, .1), .5 D_j)
-  // short of the centre, cos_j = |l_j . a| / |a| within dl = 2 rho / (D - rho) of the axis's
+  // a pixel's cone slope is re sqrt(cos_j) / D_j (direct_light_m), cos_j = |l_j . a| / |a| within dl = 2 rho / (D - rho)
+  // of the axis's, so tan_a_j D_j <= re sqrt(min(ca + dl, 1)) = kc; its ray ends clear_j = min(re / max(cos_j, .1), .5 D_j)
+  // short of the centre
   let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
   let lv = frame.rects[4u * i].xyz + .5 * (e1 + e2) - c; let D = length(lv); let l = lv / D;
   let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
   let Dn = D - rho; let Dp = D + rho; if (Dn <= re) { return off; }
-  let dl = 2. * rho / Dn; let ca = abs(dot(l, a)) / la;
-  return TileAxis(l, true, true, D, Dn, Dp, re / Dn, re, D * (1. - min(re / (Dp * max(ca + dl, .1)), .5)),
+  let dl = 2. * rho / Dn; let ca = abs(dot(l, a)) / la; let kc = re * sqrt(min(ca + dl, 1.));
+  return TileAxis(l, true, true, D, Dn, Dp, kc / Dn, kc, D * (1. - min(re / (Dp * max(ca + dl, .1)), .5)),
                   1. - min(re / (Dn * max(ca - dl, .1)), .5));
 }
 // The rate at which the radius r(s) = r0 + kap s about the axis point at s that holds every pixel's ray point and a

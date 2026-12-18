@@ -447,8 +447,9 @@ lie in a ball of radius ρ, so every pixel's ray, and the distance it needs, lie
 from the ball's centre toward the light. Toward the sun r(s) = ρ + 1 mm + κs (κ bounds every pixel's cone slope).
 The rays toward a sphere or rectangle light converge on its centre X, at distance D from the axis's origin: each
 pixel's ray at the fraction s/D of its way to X lies within ρ(1 − s/D) of the axis at s, where its cone's radius is
-at most K s/D (K bounds the cone slope times the distance to X, the same for every pixel of a rectangle: its disc's
-radius), so r(s) = ρ(1 − s/D) + 1 mm + K s/D. Along the axis the field's Lipschitz bound covers that radius: each
+at most K s/D (K bounds the cone slope times the distance to X; for a rectangle that product is the disc's radius
+times the square root of the cosine at which the pixel sees it, so K takes the largest cosine any ray from the ball
+can have), so r(s) = ρ(1 − s/D) + 1 mm + K s/D. Along the axis the field's Lipschitz bound covers that radius: each
 distance sample proves the axis clear up to the next step, like a sphere trace whose surface is pushed out by the
 growing radius. Next to the tile its own surface lies within that radius, so the first stretch is proved instead by
 one empty ball above the tile (the largest of four, along its mean normal), as far as every pixel's cone still lies
