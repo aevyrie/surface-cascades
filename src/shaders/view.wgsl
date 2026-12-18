@@ -563,12 +563,20 @@ fn px_lift() -> f32 { return frame.bias + SH_LIFT + skin_lift(); }
 // clear for the pixel's whole tile (tile_light_main) take shadow factor 1 instead of a march, those proved blocked 0;
 // the others' marches skip
 // the stretch the tile's proof covered, and read the static field only where the tile's cones toward the light are
-// proved clear of moving objects.
+// proved clear of moving objects. The lights in g_dl_use that the tile did not prove take their factor from g_dl_in
+// (the direct pass's shared factors, dl_share).
+var<private> g_dl_use: u32 = 0u;
+var<private> g_dl_in: vec4u;
 fn direct_px(p: vec3f, n: vec3f) -> vec3f {
   if (PRIMARY == 2u) {
     let px = vec2u(g_di % u32(frame.res.x), g_di / u32(frame.res.x)); let k = tile_at(px);
     let m = hist[k + 13u]; let mb = u32(m.z); g_vis_use = u32(m.x) | mb; g_vis_stat = u32(m.y); g_vis_in = vec4u(0xffffffffu);
     for (var i = 0u; i < 13u; i++) { if ((mb & (1u << i)) != 0u) { g_vis_in[i / 4u] &= ~(0xffu << (8u * (i % 4u))); } }
+    let sh = g_dl_use & ~g_vis_use;
+    for (var i = 0u; i < 13u; i++) {
+      if ((sh & (1u << i)) != 0u) { let b = 0xffu << (8u * (i % 4u)); g_vis_in[i / 4u] = (g_vis_in[i / 4u] & ~b) | (g_dl_in[i / 4u] & b); }
+    }
+    g_vis_use |= sh;
     g_sh_skip = array<vec4f, 8>(hist[k + 5u], hist[k + 6u], hist[k + 7u], hist[k + 8u], hist[k + 9u], hist[k + 10u], hist[k + 11u], hist[k + 12u]);
   }
   g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u; g_vis_stat = 0u; g_sh_skip = array<vec4f, 8>();
@@ -664,16 +672,71 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 // The direct pass (DL_PASS): per pixel, direct_px and direct_spec as shade evaluates them (direct_spec's lights beyond
 // the lobe's traced interval, which lobe_t_end gives without the cone), into the view scratch slots the view pass
 // reads first and then overwrites: the irradiance in the history half it writes, the highlights in SURF.
+// Shadow factors are marched at every second pixel each way first: a workgroup's 8x8 pixels lie between 5x5 such
+// samples (pixels o + 2 (i, j), the last row and column shared with the next workgroups), whose factors it keeps
+// (w_sf). A pixel then takes, for each light the tile did not prove, the bilinear blend of its 1, 2 or 4 surrounding
+// samples' factors instead of a march, where those samples lie on its surface (normals within DL_SHARE_COS, offsets
+// within DL_SHARE_PLANE of its tangent plane), each recorded that light, and their factors agree within DL_SHARE_GAP;
+// elsewhere (shadow edges, silhouettes, creases) it marches. A shadow narrower than two pixels that misses all of a
+// pixel's samples is missed.
+const DL_SHARE_GAP: f32 = .1;
+const DL_SHARE_COS: f32 = .9;
+const DL_SHARE_PLANE: f32 = .1;
+var<workgroup> w_sf: array<f32, 325>;    // the samples' factors, 13 slots each (g_vis)
+var<workgroup> w_sm: array<u32, 25>;     // the slots each recorded (g_vis_m), bit 31: it has a surface
+var<workgroup> w_sp: array<vec4f, 25>;   // its point
+var<workgroup> w_sn: array<vec4f, 25>;   // its normal
+// g_dl_use, g_dl_in for the pixel at c in its workgroup (surface point p, normal n)
+fn dl_share(c: vec2u, p: vec3f, n: vec3f) {
+  g_dl_use = 0u; g_dl_in = vec4u(0u);
+  let b = c / 2u; let f = .5 * vec2f(c % 2u);
+  var ks = array<u32, 4>(); var ws = array<f32, 4>(); var ns = 0u; var m = 0x1fffu;
+  for (var j = 0u; j < 4u; j++) {
+    let d = vec2u(j & 1u, j >> 1u);
+    let w = select(1. - f.x, f.x, d.x == 1u) * select(1. - f.y, f.y, d.y == 1u);
+    if (w <= 0.) { continue; }
+    let k = (b.y + d.y) * 5u + b.x + d.x;
+    let sm = w_sm[k]; if (sm == 0u) { return; }
+    let dp = w_sp[k].xyz - p;
+    if (dot(w_sn[k].xyz, n) < DL_SHARE_COS || abs(dot(dp, n)) > DL_SHARE_PLANE * length(dp) + .002) { return; }
+    m &= sm; ks[ns] = k; ws[ns] = w; ns++;
+  }
+  for (var i = 0u; i < 13u; i++) {
+    if ((m & (1u << i)) == 0u) { continue; }
+    var lo = 1.; var hi = 0.; var v = 0.;
+    for (var j = 0u; j < ns; j++) { let s = w_sf[13u * ks[j] + i]; lo = min(lo, s); hi = max(hi, s); v += ws[j] * s; }
+    if (hi - lo > DL_SHARE_GAP) { continue; }
+    g_dl_use |= 1u << i; g_dl_in[i / 4u] |= u32(round(clamp(v, 0., 1.) * 255.)) << (8u * (i % 4u));
+  }
+}
 @compute @workgroup_size(8, 8)
-fn dl_main(@builtin(global_invocation_id) gid: vec3u) {
-  let res = frame.res;
+fn dl_main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let res = frame.res; let o = wid.xy * 8u;
+  if (li < 25u) {
+    let q = o + 2u * vec2u(li % 5u, li / 5u);
+    var m = 0u;
+    if (f32(q.x) < res.x && f32(q.y) < res.y) {
+      let rq = cam_dir(vec2f(q) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
+      g_di = q.y * u32(res.x) + q.x;
+      let h = primary_hit(frame.eye.xyz, rq, vec2i(q));
+      if (h.ok) {
+        _ = direct_px(h.p, h.n);
+        for (var i = 0u; i < 13u; i++) { w_sf[13u * li + i] = g_vis[i]; }
+        w_sp[li] = vec4f(h.p, 0.); w_sn[li] = vec4f(h.n, 0.); m = g_vis_m | (1u << 31u);
+      }
+    }
+    w_sm[li] = m;
+  }
+  workgroupBarrier();
+  let gid = o + lid.xy;
   if (f32(gid.x) >= res.x || f32(gid.y) >= res.y) { return; }
   let rd = cam_dir(vec2f(gid.xy) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
   let di = gid.y * u32(res.x) + gid.x; g_di = di;
   let hit = primary_hit(frame.eye.xyz, rd, vec2i(gid.xy));
   if (!hit.ok) { return; }
   let p = hit.p; let n = hit.n; let mat = surf_mat(p, hit.id);
-  let E = direct_px(p, n);
+  dl_share(lid.xy, p, n);
+  let E = direct_px(p, n); g_dl_use = 0u;
   var Sd = vec3f(0.);
   if (!lambert(mat)) {
     let gi = !DIRECT_ONLY && frame.gi != 0u;

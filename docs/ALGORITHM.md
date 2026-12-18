@@ -478,6 +478,12 @@ adds them to the pixel's indirect and reflected light (`view.wgsl` `dl_main`). O
 need only the end of its traced interval, which the direct pass takes from the cascade's level starts without tracing
 the lobe. Both passes evaluate the same functions on the same G-buffer sample, so the image is the one a single pass
 would give; the shadow marches run in a kernel with a fraction of the view shader's registers, at higher occupancy.
+The direct pass marches shadows at every second pixel in each direction first, a quarter of the pixels. Every other
+pixel lies between one, two or four of those samples, and for each light its tile did not prove it takes their
+bilinear blend instead of a march, where they lie on its own surface (normals within about 25°, offsets within a
+tenth of their distance from its tangent plane) and their factors differ by at most 0.1; across shadow edges,
+silhouettes and creases it marches. Penumbrae vary smoothly over two pixels, so the blend is within that difference;
+a shadow narrower than two pixels that misses every sample around a pixel is lost.
 
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
 quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every

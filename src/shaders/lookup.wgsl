@@ -380,6 +380,7 @@ fn rect_illum(p: vec3f, n: vec3f, c: vec3f, e1: vec3f, e2: vec3f) -> f32 {
 // too (the returned irradiance is then meaningless). g_vis_use: the lights whose shadow factor is g_vis_in's (8 bits
 // each, the slots above; hit_direct) instead of a march.
 var<private> g_vis: array<f32, 13>;
+var<private> g_vis_m: u32 = 0u;   // the slots g_vis recorded
 var<private> g_vis_rec: bool = false;
 var<private> g_vis_all: bool = false;
 var<private> g_vis_use: u32 = 0u;
@@ -445,7 +446,7 @@ fn direct_light(p: vec3f, n: vec3f, lift: f32) -> vec3f { return direct_light_m(
 fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   if (frame.direct == 0u || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * lift;
-  if (g_vis_rec) { g_vis = array<f32, 13>(); }
+  if (g_vis_rec) { g_vis = array<f32, 13>(); g_vis_m = 0u; }
   var vw = vec2u(0u); if (g_vis_use != 0x1fffu) { vw = vis_word(ro); }
   let nl = min(frame.num_lights, MAX_LIGHTS); let nk = 1u + nl + min(frame.num_rects.x, MAX_RECTS);
   // the light being marched, and its march: cone j (-1 main, 0-3 sub-cones; -2 none: find the next light)
@@ -504,7 +505,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
           if (!(sk.x <= .01 && sk.y >= tmax)) { g_sh_static = (g_vis_stat & (1u << u32(slot))) != 0u; found = true; break; }
         }
         E += K * (s * sh);
-        if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; }
+        if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; g_vis_m |= 1u << u32(slot); }
       }
       if (!found) { break; }
       j = -1; t0 = .01; acc = 0.;
@@ -535,7 +536,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       // factors serve points with other normals)
       if (!g_vis_all) { sh = min(sh / max(smoothstep(-1., 1., (lift / tmax + dot(n, l)) / max(tan_a, .004)), 1e-3), 1.); }
       E += K * (s * sh);
-      if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; }
+      if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; g_vis_m |= 1u << u32(slot); }
       j = -2;
     }
   }
