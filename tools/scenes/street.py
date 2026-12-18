@@ -15,10 +15,11 @@ The model is rebuilt for surface-rc:
 - Materials: base-colour textures as they are, roughness ROUGH (the mean of the source's metallic-roughness
   textures, 0.85-0.87 for all but one small one; their metallic is 0), no normal or occlusion maps
   (scene_lib.plain_materials); only the base-colour images are kept in assets/third_party.
-- Single-surface sheets (awnings, signs) get the minimum thickness (scene_lib.thicken_sheets).
 - Lanterns and window panes are found by shape and texture colour: lanterns are round red parts 15-30 cm across,
   panes flat blue-grey parts 25-60 cm across. They become objects of their own: by day as they are, by night copies
   of glowing materials.
+- The geometry is the model's own. Its single-surface sheets (awnings, signs) are thinner than
+  scene_lib.min_thickness, so they leak light.
 
 Cameras: lane (down the lane at eye height toward the bridge), bridge (on the bridge, along the canal), overview (the
 whole diorama from above a corner), and fly (animated: a 10 s flight from the overview down into the lane and onto the
@@ -52,10 +53,7 @@ names = {o.name: [m.name for m in o.data.materials] for o in src}
 mats = S.plain_materials(SRC, rough_metal=(ROUGH, 0.0))
 meshes = []
 for o in src:
-    me = o.data.copy()
-    me.transform(G @ o.matrix_world)
-    if (G @ o.matrix_world).determinant() < 0:
-        me.flip_normals()
+    me = S.mesh_copy(o, G @ o.matrix_world)
     for i, n in enumerate(names[o.name]):
         me.materials[i] = mats[n]
     meshes.append(((o.parent.name if o.parent else o.name).replace("DomekRdy_", "").lower(), me))
@@ -108,7 +106,7 @@ middle = [sorted(st, key=lambda ln: ln[2][2])[1] for st in stacks]
 
 
 # ---- the lit parts become objects of their own (day: as they are), per house: each middle lantern, the other
-# lanterns, the window panes; then every sheet gets the minimum thickness (the larger panes among them)
+# lanterns, the window panes
 lit = []                                    # (object, kind)
 for ob in obs:
     sets = [([ln[1] for ln in middle if ln[0] is ob], "light"),
@@ -117,8 +115,6 @@ for ob in obs:
     sets = [(fs, kind) for parts, kind in sets for fs in (parts if kind == "light" else [np.concatenate(parts)] if parts else [])]
     if sets:
         lit += zip(S.split_faces(ob, [fs for fs, kind in sets], f"{ob.name}_lit"), [kind for fs, kind in sets])
-thick = sum(S.thicken_sheets(ob, S.min_thickness(), .25) for ob in obs + [o for o, kind in lit])
-print("THICKENED", thick, "sheets")
 sc["sky"] = [.36, .45, .63]
 sc["exposure"] = 1.0
 S.sun("sun", (.55, .7, .45), (13.0, 11.5, 9.5))

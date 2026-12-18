@@ -685,6 +685,22 @@ def plain_materials(gltf_path, rough_metal=None):
     return out
 
 
+def mesh_copy(o, M):
+    """A copy of o's mesh with M applied to its vertices (winding kept outward under a mirror) and its shading normals
+    carried over exactly, transformed with M (Mesh.transform re-derives custom normals, which turns some by degrees)"""
+    src = o.data
+    n3 = M.to_3x3().inverted().transposed()
+    cn = src.corner_normals
+    nrm = {(f.index, src.loops[li].vertex_index): cn[li].vector.copy() for f in src.polygons for li in f.loop_indices}
+    me = src.copy()
+    me.transform(M)
+    if M.determinant() < 0:
+        me.flip_normals()
+    me.normals_split_custom_set([(n3 @ nrm[(f.index, me.loops[li].vertex_index)]).normalized()
+                                 for f in me.polygons for li in f.loop_indices])
+    return me
+
+
 def mesh_parts(me, weld):
     """Connected parts of a mesh, vertices within weld (m) of each other joined (imports split vertices at UV seams):
     a part index per face"""
@@ -788,7 +804,8 @@ def thicken_sheets(ob, thickness, min_area, weld=1e-4):
 
 def split_faces(ob, face_sets, name):
     """Moves each set of ob's faces (indices) into an object of its own, named <name><k>, in ob's collections, with
-    their materials, UVs and shading normals. Returns the objects. ob's transform must be the identity."""
+    their materials, UVs and shading normals; the rest of ob keeps its shading normals. Returns the objects. ob's
+    transform must be the identity."""
     import numpy as np
     me = ob.data
     nrm = np.empty(len(me.loops) * 3, np.float32)
@@ -819,9 +836,14 @@ def split_faces(ob, face_sets, name):
         for c in ob.users_collection:
             c.objects.link(o)
         out.append(o)
+    gone = np.zeros(len(me.polygons), bool)
+    gone[np.concatenate([np.asarray(fs, np.int64) for fs in face_sets])] = True
+    kept = np.concatenate([nrm[f.loop_start:f.loop_start + f.loop_total] for f in me.polygons if not gone[f.index]])
     bmesh.ops.delete(bm, geom=[bm.faces[int(i)] for fs in face_sets for i in fs], context="FACES")
     bm.to_mesh(me)
     bm.free()
+    # the rest keeps its faces' normals too (smooth normals would change along the cut)
+    me.normals_split_custom_set(kept)
     return out
 
 
