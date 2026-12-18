@@ -4,10 +4,14 @@ street-corner diorama with a tram, a lucky cat and shops.
 
 Two glTF scenes in one glb, sharing the meshes and textures (scene_lib docs, Variants):
 - day (the default; surface-rc scene tokyo): golden hour, a warm low sun down the street and a dusk sky; the street
-  lamps (sphere lights), the paper lanterns and the shop interiors glow.
+  lamps glow faintly, the paper lanterns and the shop interiors glow.
 - night (tokyo.glb#night; surface-rc scene tokyo-night): a dim cool moon and a dark blue sky; the practical lights
-  carry the scene: the street lamps brighter, a rect light over each of the four lit shop windows shining down onto
+  carry the scene: the street lamps bright, a rect light over each of the four lit shop windows shining down onto
   the pavement in front of it, the interiors and the paper lanterns more strongly emissive.
+
+The street lamps are the model's own fixtures: the five round glass lenses facing down under their shades (parts of
+the glass mesh) become emissive surfaces of their own, each a rect light (gltf_scene.rs: the smallest rectangle round
+the lens, carrying the lens's power).
 
 The model is imported with Blender's glTF importer (which decodes its Draco meshes) and rebuilt for surface-rc:
 - Real-world size: UNIT m per model unit (3 m storeys, a 2.7 m wide tram), the base centred on the origin with its
@@ -23,8 +27,8 @@ The model is imported with Blender's glTF importer (which decodes its Draco mesh
 - Every other mesh is static geometry, transforms applied.
 - Textures and UVs are kept as they are (base colour, metallic-roughness, occlusion, the interiors' emission); a
   renderer without base-colour textures uses each material's mean texture colour (mesh.rs).
-- The night scene's lamps, interiors and lantern cable are copies of the day's objects with brighter materials (the
-  cable's copy keeps the day's animation).
+- The night scene's lamp lenses, interiors and lantern cable are copies of the day's objects with brighter materials
+  (the cable's copy keeps the day's animation).
 
 The model is thinner than scene_lib.min_thickness in many places (railings, wires, signs, leaves), so thin parts
 leak light; its foliage and wires are alpha-masked cards, solid in the SDF.
@@ -36,6 +40,7 @@ for the perf bench), in both scenes.
   blender -b --factory-startup --python tools/scenes/tokyo.py -- assets/scenes/tokyo.glb
 """
 import bmesh, math, os, sys
+import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bpy
 from mathutils import Matrix, Quaternion, Vector
@@ -239,11 +244,29 @@ sc.frame_set(0)
 sc["sky"] = [.16, .21, .32]
 sc["exposure"] = 1.6
 S.sun("sun", (-.88, .30, .37), (14.0, 9.5, 5.0))
+# the street lamps' lenses: the parts of the glass mesh facing down (net normal within 25 deg of straight down) of at
+# least LENS_AREA: the corner pole's lamp, the one on the shop front, the three hanging over the tram street
 LAMP = (1.0, .78, .5)
-lamp = S.material("lamp", (1, 1, 1), emission=LAMP, strength=60.0)
-LAMPS = [(7.0, 4.33, 7.3),       # under the street lamp's shade on the corner pole
-         (6.6, 6.92, -3.75)]      # a lamp hanging over the tram street
-lamps = [S.sphere(f"lamp{i}", p, .07, lamp, subdiv=3, extras={"light": "sphere"}) for i, p in enumerate(LAMPS)]
+LENS_AREA = .05                     # m²; the lenses are .07 and .12, the glass's other downward parts far smaller
+glass = next(o for o in statics if o.name == "Object649_glassmat_0")
+part = S.mesh_parts(glass.data, 1e-4 * UNIT)   # the import's weld, in metres
+fn = np.empty(len(glass.data.polygons) * 3, np.float32)
+glass.data.polygons.foreach_get("normal", fn)
+fa = np.empty(len(glass.data.polygons), np.float32)
+glass.data.polygons.foreach_get("area", fa)
+an = np.zeros((part.max() + 1, 3))
+np.add.at(an, part, fn.reshape(-1, 3) * fa[:, None])
+area = np.linalg.norm(an, axis=1)
+lens_parts = [p for p in range(len(an)) if area[p] >= LENS_AREA and an[p, 2] < -.9 * area[p]]
+assert len(lens_parts) == 5, [(p, area[p], an[p] / area[p]) for p in range(len(an)) if area[p] >= LENS_AREA]
+lenses = S.split_faces(glass, [np.flatnonzero(part == p) for p in lens_parts], "lamp_lens")
+lamp = S.material("lamp", (1, 1, 1), emission=LAMP, strength=4.0)
+for o in lenses:
+    o.data.materials.clear()
+    o.data.materials.append(lamp)
+    for f in o.data.polygons:
+        f.material_index = 0
+    o["light"] = "rect"
 
 # ---- night: everything but the sun, the lamps, the interiors and the lantern cable as they are; those three as
 # brighter copies; a rect light over each lit shop window; a dim cool moon and a dark blue sky
@@ -253,10 +276,10 @@ lantern_ob = movers[list(MOVERS).index("wire2")]
 for ob in statics + movers + [arm, skin]:
     if ob not in (interior_ob, lantern_ob):
         night.collection.objects.link(ob)
-lamp_night = S.material("lamp_night", (1, 1, 1), emission=LAMP, strength=150.0)
-for ob in lamps:
+lamp_night = S.material("lamp_night", (1, 1, 1), emission=LAMP, strength=100.0)
+for ob in lenses:
     o = S.with_material(ob, ob.name + "_night", lamp_night)
-    o["light"] = "sphere"
+    o["light"] = "rect"
     night.collection.objects.link(o)
 interiors_night = bpy.data.materials["interiors"].copy()
 interiors_night.name = "interiors_night"
