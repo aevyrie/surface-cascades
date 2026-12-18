@@ -23,7 +23,9 @@
 //! whose inputs did not change repeats its last result.
 //! Moving objects (`mark_moved`): the texels whose ray over its interval can meet an object that moved since the last
 //! frame update in the frame it moved, whatever their slice's deadline, in runs of SUB_TEXELS (sub-units, a list of
-//! their own); the change then reaches the probes that merge them through the rule above.
+//! their own). A run that changed queues its slice in the wake list like a changed slice, so those texels trace again
+//! within LATENCY with the irradiance the move fed (the moving object's light in their second bounce), and its change
+//! reaches the probes that merge them through the rule above.
 //! Budget: the periods above count ticks of the entry's own round-robin clock, not frames. Each frame the entries'
 //! due slices compete for a budget of texels (`schedule`); an entry whose due slices are admitted ticks, the others
 //! wait, so under load an entry's periods stretch as a whole and the same slice of every probe still updates on the
