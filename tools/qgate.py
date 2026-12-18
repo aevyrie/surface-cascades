@@ -155,7 +155,11 @@ def trace(v, spp, path, ref_args):
 
 
 def blender(args):
+    """a Blender run; one that gpuq killed (SIGKILL: a render outran its slot) runs once more"""
     r = subprocess.run([BLENDER, "-b", "--factory-startup", "--python"] + args, cwd=ROOT, capture_output=True, text=True)
+    if r.returncode == -9:
+        print("  blender was killed (a render outran its gpuq slot): running it again", file=sys.stderr, flush=True)
+        r = subprocess.run([BLENDER, "-b", "--factory-startup", "--python"] + args, cwd=ROOT, capture_output=True, text=True)
     if r.returncode != 0 or "Traceback" in r.stdout + r.stderr:
         # gpuq's queue lines left out: they would fill the tail
         log = "".join(l for l in (r.stdout + r.stderr).splitlines(True) if not l.startswith("gpuq: "))
