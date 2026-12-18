@@ -567,6 +567,33 @@ fn px_lift() -> f32 { return frame.bias + SH_LIFT + skin_lift(); }
 // (the direct pass's shared factors, dl_share).
 var<private> g_dl_use: u32 = 0u;
 var<private> g_dl_in: vec4u;
+// Weak lights: a light whose unshadowed irradiance at the pixel is at most DL_WEAK / N of all N lights' reaching it
+// takes its shadow factor interpolated from the probes (lookup.wgsl probe_factors, as probe-ray hits take theirs)
+// instead of a march: together such lights make at most DL_WEAK of the pixel's direct light, so the probes' coarser
+// shadow can move it by no more than that. The irradiances here are estimates for the choice only: sphere lights' and
+// the sun's exact, a rectangle's that of a point at its centre with its area (its cosine at the receiver widened by
+// its angular radius, so one straddling the horizon is not underrated).
+const DL_WEAK: f32 = .05;
+fn light_weak(p: vec3f, n: vec3f) -> u32 {
+  let Y = vec3f(.2126, .7152, .0722);
+  var e: array<f32, 13>; var tot = 0.; var nr = 0.;
+  if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) { e[8] = dot(frame.sun_col.xyz, Y) * max(dot(n, normalize(frame.sun_dir.xyz)), 0.); }
+  let nl = min(frame.num_lights, MAX_LIGHTS);
+  for (var i = 0u; i < nl; i++) {
+    let lv = frame.light_pos_r[i].xyz - p; let D = length(lv);
+    e[i] = dot(frame.light_col[i].xyz, Y) * sphere_illum(dot(n, lv / D), min(frame.light_pos_r[i].w / max(D, 1e-3), .999));
+  }
+  for (var i = 0u; i < min(frame.num_rects.x, MAX_RECTS); i++) {
+    let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
+    let a = cross(e1, e2); let la = length(a); let lv = c + .5 * (e1 + e2) - p; let D = max(length(lv), 1e-3);
+    let cl = -dot(lv, a) / (la * D); let cn = min(dot(n, lv) / D + sqrt(la / PI) / D, 1.);
+    e[9u + i] = dot(frame.rects[4u * i + 3u].xyz, Y) * min(la * max(cl, 0.) * max(cn, 0.) / (D * D), PI);
+  }
+  for (var i = 0u; i < 13u; i++) { tot += e[i]; nr += select(0., 1., e[i] > 0.); }
+  var m = 0u;
+  for (var i = 0u; i < 13u; i++) { if (e[i] > 0. && e[i] <= DL_WEAK * tot / nr) { m |= 1u << i; } }
+  return m;
+}
 var<private> g_dl_ca: u32 = 0u;   // of g_dl_use, those whose factor holds within g_dl_m of the point (g_vis_ca)
 var<private> g_dl_m: f32 = 1e30;
 fn direct_px(p: vec3f, n: vec3f) -> vec3f {
@@ -579,6 +606,17 @@ fn direct_px(p: vec3f, n: vec3f) -> vec3f {
       if ((sh & (1u << i)) != 0u) { let b = 0xffu << (8u * (i % 4u)); g_vis_in[i / 4u] = (g_vis_in[i / 4u] & ~b) | (g_dl_in[i / 4u] & b); }
     }
     g_vis_use |= sh; g_vis_pa = g_dl_ca & sh; g_vis_pt = g_vis_use & ~sh;
+    // the weak lights left take the probes' factors (light_weak)
+    let wk = light_weak(p, n) & ~g_vis_use;
+    if (VIS_CACHE && wk != 0u && !g_skin && !on_rigid_mover(p)) {
+      let f = probe_factors(p + n * px_lift(), n);
+      if (g_pf_ok) {
+        for (var i = 0u; i < 13u; i++) {
+          if ((wk & (1u << i)) != 0u) { let b = 0xffu << (8u * (i % 4u)); g_vis_in[i / 4u] = (g_vis_in[i / 4u] & ~b) | (f[i / 4u] & b); }
+        }
+        g_vis_use |= wk;
+      }
+    }
     g_sh_skip = array<vec4f, 8>(hist[k + 5u], hist[k + 6u], hist[k + 7u], hist[k + 8u], hist[k + 9u], hist[k + 10u], hist[k + 11u], hist[k + 12u]);
   }
   g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u; g_vis_stat = 0u; g_sh_skip = array<vec4f, 8>();

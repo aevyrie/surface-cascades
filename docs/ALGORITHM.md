@@ -493,6 +493,9 @@ it march, and a shadow can be missed only by passing every sample's ray at more 
 points' cones. Penumbrae, edges, silhouettes and creases march. A march that skipped its tile's proved stretch, or
 read the static field alone because its tile's cones are proved clear of moving objects, holds only for points of
 the same tile.
+A light whose unshadowed irradiance at a pixel is at most 5% / N of the N lights' reaching it takes its shadow
+factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of the
+pixel's direct light, so their coarser shadows can move it by no more than that.
 
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
 quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every

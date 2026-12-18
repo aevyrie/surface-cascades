@@ -769,7 +769,20 @@ fn on_rigid_mover(p: vec3f) -> bool {
 fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
   g_vis_use = 0u;
   if (VIS_CACHE && frame.direct != 0u && !on_rigid_mover(p)) {
-    let ro = p + n * .01; let rp = ring_pick(ro);
+    let f = probe_factors(p + n * .01, n);
+    if (g_pf_ok) { g_vis_in = f; g_vis_use = 0x1fffu; }
+  }
+  var R = direct_light_m(p, n, SH_LIFT, 0x1fffu);
+  g_vis_use = 0u;
+  return R;
+}
+// every light's shadow factor at ro (normal n) interpolated from the probes, packed as g_vis_in (hit_direct);
+// g_pf_ok: some probe covered it
+var<private> g_pf_ok: bool = false;
+fn probe_factors(ro: vec3f, n: vec3f) -> vec4u {
+  g_pf_ok = false;
+  {
+    let rp = ring_pick(ro);
     let F = u32(frame.sun_col.w); let dm = frame.num_rects.y;
     var V = array<vec4f, 4>(); var cov = 0.;
     // tq: (tier, stack) pairs; the second tier only where the first covered nothing
@@ -801,13 +814,11 @@ fn hit_direct(p: vec3f, n: vec3f) -> vec3f {
       cov += wt * (1. - rest);
     }
     if (cov > 0.) {
-      for (var i = 0; i < 4; i++) { g_vis_in[i] = pack4x8unorm(V[i] / cov); }
-      g_vis_use = 0x1fffu;
+      g_pf_ok = true;
+      return vec4u(pack4x8unorm(V[0] / cov), pack4x8unorm(V[1] / cov), pack4x8unorm(V[2] / cov), pack4x8unorm(V[3] / cov));
     }
   }
-  var R = direct_light_m(p, n, SH_LIFT, 0x1fffu);
-  g_vis_use = 0u;
-  return R;
+  return vec4u(0u);
 }
 
 // Texel c of the r x r radiance map at base (a is not radiance: rad_unpack).
