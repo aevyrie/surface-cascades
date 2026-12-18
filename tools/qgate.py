@@ -70,6 +70,8 @@ GLB = {"cornell-glb": ("cornell", "front"), "test-room-glb": ("test-room", "main
 ZOO = ["1.1-corners", "1.2-contact", "1.3-convex", "1.4-leaks", "1.5-detail", "2.1-bleed", "2.2-penumbra", "2.3-sun",
        "2.4-glossy", "2.5-emissive", "2.6-cove", "3.1-movers", "3.2-character", "3.3-gallery", "3.4-reflector"]
 GLB.update({f"zoo-{c.split('-', 1)[1]}": ("zoo", c) for c in ZOO})
+# 3.1 with the door closed: its back room lit only through the slit and the walls' leaks
+GLB["zoo-movers-closed"] = ("zoo", "3.1-movers", 6500)
 # the Sketchfab dioramas (tools/scenes/street.py, inn.py), by day and by their own lights at night (the glb's "night"
 # scene): <scene>[-night]-<camera>, outside the default gate
 DIORAMAS = {f"{s}{n}-{c}": (s + ("#night" if n else ""), c) for s, cams in (("street", ("lane", "bridge", "overview")),
