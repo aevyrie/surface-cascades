@@ -8,8 +8,14 @@
 // mover comes within the cap. Slots hold 9³ voxels (the brick and its neighbours' first layer) in the brick
 // pool (binding 5, RG16Float: distance clamped to su.clip.w voxels, material id), so a point's trilinear read stays
 // in its slot: one page read and one filtered read per sample.
-// Empty static bricks: the distance is 1-Lipschitz, so at p it is at least |d_c| - |p - c| with d_c's sign. Without
-// a mover slot, the movers are bounded by their spheres (farther than the cap there).
+// Empty static bricks: the distance is 1-Lipschitz, so at p it is at least |d_c| - |p - c| with d_c's sign, and no
+// voxel of theirs comes within the band, so no point within the band less half a voxel diagonal. Without a mover
+// slot, the movers are bounded by their spheres (farther than the cap there).
+// Dense samples (binding 12, R16Float): per level the static distance at every fourth voxel, centre (4j + 2)·h_L,
+// texel j - 2·o_L (level L at z = DENSE·L). A static read starts there: its trilinear read v is within m of the
+// distance (1-Lipschitz: a corner sample differs by at most its distance from p, and the weighted sum of those is at
+// most the root of the weighted sum of their squares), so |v| - m with v's sign bounds it; the page is read only
+// where that comes within the band.
 // The static instances alone are the static part (sdf_baked, map_static, shadow_static_d); the movers join the
 // dynamic part (clip_dyn), so a mover moving leaves the static part as it was.
 const CLIP_NO_SLOT: u32 = 0x80000000u;
@@ -36,6 +42,16 @@ fn clip_level(p: vec3f) -> i32 {
   }
   return -1;
 }
+const CLIP_BAND: f32 = 2.;   // clipmap.rs BAND
+// level L's dense read at p: the bound |v| - m (may be negative: no bound) and v's sign
+fn clip_dense(L: i32, p: vec3f, s: ptr<function, f32>) -> f32 {
+  let c = su.clip_lv[L]; let hd = 4. * c.x; let n = su.clip_dense.w;
+  let g = p / hd - .5 - .25 * c.yzw; let gc = clamp(g, vec3f(0.), vec3f(n - 1.));
+  let t = fract(gc);
+  let v = textureSampleLevel(sdf_dense, sdf_samp, (gc + vec3f(0., 0., f32(L) * n) + .5) * su.clip_dense.xyz, 0.).r;
+  *s = select(-1., 1., v > 0.);
+  return abs(v) - hd * (sqrt(dot(t, 1. - t)) + length(g - gc));
+}
 // static distance at p (a lower bound off the band), the level read (-1: outside every window) and its voxel size
 fn clip_dh(p: vec3f, h: ptr<function, f32>, lv: ptr<function, i32>) -> f32 {
   let L = clip_level(p); *lv = L;
@@ -46,11 +62,13 @@ fn clip_dh(p: vec3f, h: ptr<function, f32>, lv: ptr<function, i32>) -> f32 {
     return max(length(p - clamp(p, lo, hi)), c.x);
   }
   let c = su.clip_lv[L]; *h = c.x;
+  var sg: f32; let dn = clip_dense(L, p, &sg);
+  if (dn > CLIP_BAND * c.x) { return sg * dn; }
   let g = p / c.x - .5; let b = vec3i(floor(g)) >> vec3u(3u);
   let e = clip_page(L, b, 0);
   if (e >= CLIP_NO_SLOT) {
     let dc = clip_dc(e); let ctr = (vec3f(b * 8) + 4.5) * c.x;
-    let r = abs(dc) - length(p - ctr);
+    let r = max(abs(dc) - length(p - ctr), (CLIP_BAND - .8660254) * c.x);
     return select(-r, r, dc > 0.);
   }
   let l = g - vec3f(b * 8);

@@ -24,7 +24,8 @@ The scene is a signed distance field (SDF): `scene_static` ∪ `scene_dynamic` f
 rays sphere-trace it: the analytic furnace test its exact SDF; glTF scenes a clipmap of voxel size h = s₀/1.5625
 (what the level-0 probes resolve) composited from per-mesh fields (docs/plans/instance-fields.md; empty space that
 reaches none of the scene's probe volumes, such as the outside of a closed shell, is baked solid, as is space
-between coincident faces of touching solids). Primary visibility is
+between coincident faces of touching solids). Rays step on a dense grid of the static distance at every fourth
+voxel, less its interpolation error, and read the sparse bricks only within the band of a surface. Primary visibility is
 exact: the raster G-buffer for meshes, moving ones drawn from their own triangles at the current pose, skinned ones
 skinned in the vertex stage (analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A pixel's surface point
 and shading normal are the mesh's: its position and interpolated vertex normal.

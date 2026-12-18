@@ -8,6 +8,9 @@
 //! stored only when some point of it may lie within the band (BAND voxels) of a surface: its page names a slot of
 //! the brick pool (9³ voxels: the brick and its neighbours' first layer, so a trilinear read stays in the slot).
 //! Every other page holds the union's distance at the brick's centre, a bound for the whole brick (1-Lipschitz).
+//! Each level also has a dense grid of the static distance at every fourth voxel (DENSE³ samples over the window,
+//! two per brick axis, with no indirection): rays step on its trilinear read, a bound once its interpolation error
+//! is taken off, and read the bricks only where that bound comes within the band.
 //! Each frame the CPU finds the dirty bricks (those a scrolled window enters, and those within reach of an
 //! instance's old or new box when it moved), decides from the instances' CPU fields which need a slot, lists for
 //! each the instances that come within the cap of it (BVH over the static instance boxes, plus the movers), and the
@@ -39,13 +42,21 @@ const NO_SLOT: u32 = 1 << 31;
 /// set in a static page word whose slot may hold a direct light's id (sdf_clip.wgsl shadow_static_id)
 const LIGHT: u32 = 1 << 30;
 
-/// An empty static page: NO_SLOT and the distance d as f16, its magnitude rounded down (still a bound).
-fn empty_page(d: f32) -> u32 {
+/// dense samples per level window axis: one every 4 voxels
+const DENSE: i32 = CLIP_N / 4;
+
+/// d as f16 bits, its magnitude rounded down (still a bound)
+fn f16_bound(d: f32) -> u16 {
     let mut h = half::f16::from_f32(d);
     if h.to_f32().abs() > d.abs() {
         h = half::f16::from_bits(h.to_bits() - 1);
     }
-    NO_SLOT | h.to_bits() as u32
+    h.to_bits()
+}
+
+/// An empty static page: NO_SLOT and the distance d as f16, its magnitude rounded down.
+fn empty_page(d: f32) -> u32 {
+    NO_SLOT | f16_bound(d) as u32
 }
 pub const MAXMV: usize = 32;
 /// the skin volume reaches this far past the skin segments' bounding spheres (as far as a mover's field, fields::REACH)
@@ -61,6 +72,8 @@ pub struct SdfUniform {
     clip: [f32; 4],
     /// brick pool: 1 / texels per axis
     clip_pool: [f32; 4],
+    /// dense samples: 1 / texels per axis, samples per window axis
+    clip_dense: [f32; 4],
     f_off: [i32; 4],
     f_pool: [f32; 4],
     /// mesh movers, first skin segment, the segments' largest offset from the skinned mesh (f32 bits), 1 if a rigid
@@ -171,6 +184,10 @@ struct Level {
     /// per page, the movers: their pool slot or NO_SLOT
     mpage: Vec<u32>,
     page_dirty: bool,
+    /// the static instances' distance at dense sample j (world, centre (4j + 2)·h) at j mod DENSE (f16 bits, rounded
+    /// towards zero); brick b holds samples 2b + {0, 1}³
+    dense: Vec<u16>,
+    dense_dirty: bool,
 }
 
 /// What a dirty brick needs: a slot with these instances listed, or none (the centre's distance).
@@ -180,6 +197,9 @@ enum Brick {
     Band(f32, Vec<i32>, bool),
 }
 
+/// A dirty brick's static part: what it needs, and its 8 dense samples (x fastest).
+type Static = (Brick, [f32; 8]);
+
 struct Clip {
     levels: Vec<Level>,
     bvh: Bvh,
@@ -188,6 +208,10 @@ struct Clip {
     light: Vec<bool>,
     page_tex: wgpu::Texture,
     page_view: wgpu::TextureView,
+    /// the levels' dense samples: R16Float, DENSE² × DENSE per level, level L's window at z = DENSE·L, laid out from
+    /// the window's corner (not toroidally) so that trilinear reads filter in hardware
+    dense_tex: wgpu::Texture,
+    dense_view: wgpu::TextureView,
     /// brick pool, created at the first composite (its capacity from the bricks the start needs)
     pool: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// bricks along x, y; capacity
@@ -351,6 +375,7 @@ impl FieldGpu {
             let nl = cfg.levels.min(MAXL);
             // the static pages of levels 0..nl, then the movers'
             let page_tex = device.create_texture(&tex3d_desc("clip pages", [NB as u32, NB as u32, (2 * NB as usize * nl) as u32], wgpu::TextureFormat::R32Uint, wgpu::TextureUsages::empty()));
+            let dense_tex = device.create_texture(&tex3d_desc("clip dense", [DENSE as u32, DENSE as u32, (DENSE as usize * nl) as u32], wgpu::TextureFormat::R16Float, wgpu::TextureUsages::empty()));
             let l0 = layout(
                 device,
                 "clip composite g0",
@@ -396,9 +421,12 @@ impl FieldGpu {
                     page: vec![empty_page(0.0); (NB * NB * NB) as usize],
                     mpage: vec![EMPTY; (NB * NB * NB) as usize],
                     page_dirty: true,
+                    dense: vec![0; (DENSE * DENSE * DENSE) as usize],
+                    dense_dirty: true,
                 })
                 .collect();
             s.uni.clip = [nl as f32, NB as f32, cfg.movers_in_clip as u32 as f32, CAP];
+            s.uni.clip_dense = [1.0 / DENSE as f32, 1.0 / DENSE as f32, 1.0 / (DENSE as usize * nl) as f32, DENSE as f32];
             s.clip = Some(Clip {
                 levels,
                 bvh,
@@ -406,6 +434,8 @@ impl FieldGpu {
                 light: lib.instances.iter().map(|i| lights.first() != Some(&false) || lib.mats(i.field).iter().any(|&m| lights.get(m as usize) != Some(&false))).collect(),
                 page_view: page_tex.create_view(&Default::default()),
                 page_tex,
+                dense_view: dense_tex.create_view(&Default::default()),
+                dense_tex,
                 pool: None,
                 pool_dims: [0; 3],
                 free: vec![],
@@ -552,10 +582,10 @@ impl FieldGpu {
                 moved.clear();
             }
             let dirty = clip.dirty_bricks(cam, &moved, force);
-            let classes: Vec<(Option<Brick>, Vec<i32>)> = dirty.par_iter().map(|d| clip.classify(&lib, &rigid, d)).collect();
+            let classes: Vec<(Option<Static>, Vec<i32>)> = dirty.par_iter().map(|d| clip.classify(&lib, &rigid, d)).collect();
             if clip.pool.is_none() {
                 // capacity: twice what the start needs, at least 8192 bricks, whole 64 × 64 layers
-                let need = classes.iter().map(|c| matches!(c.0, Some(Brick::Band(..))) as u32 + !c.1.is_empty() as u32).sum::<u32>();
+                let need = classes.iter().map(|c| matches!(c.0, Some((Brick::Band(..), _))) as u32 + !c.1.is_empty() as u32).sum::<u32>();
                 let layers = (2 * need).max(8192).div_ceil(POOL_XY * POOL_XY);
                 clip.pool_dims = [POOL_XY, POOL_XY, layers];
                 let tex = device.create_texture(&tex3d_desc(
@@ -596,8 +626,16 @@ impl FieldGpu {
                     n_band += 1;
                     true
                 };
+                let brick = stat.map(|(brick, ds)| {
+                    for (k, v) in ds.into_iter().enumerate() {
+                        let j = 2 * d.b + IVec3::new(k as i32 & 1, (k as i32 >> 1) & 1, k as i32 >> 2);
+                        lv.dense[dense_index(j)] = f16_bound(v);
+                    }
+                    lv.dense_dirty = true;
+                    brick
+                });
                 let w = &mut lv.page[e];
-                match stat {
+                match brick {
                     None => {}
                     Some(Brick::Empty(dc)) => {
                         put(vec![], w);
@@ -618,6 +656,28 @@ impl FieldGpu {
             for (li, lv) in clip.levels.iter_mut().enumerate() {
                 let o = lv.o.unwrap();
                 self.uni.clip_lv[li] = [lv.h, 8.0 * o.x as f32, 8.0 * o.y as f32, 8.0 * o.z as f32];
+                if lv.dense_dirty {
+                    lv.dense_dirty = false;
+                    // from the window's corner: texel t holds sample 2o + t
+                    let n = DENSE as usize;
+                    let mut texels = vec![0u16; n * n * n];
+                    texels.par_chunks_mut(n * n).enumerate().for_each(|(z, layer)| {
+                        for (i, t) in layer.iter_mut().enumerate() {
+                            *t = lv.dense[dense_index(2 * o + IVec3::new((i % n) as i32, (i / n) as i32, z as i32))];
+                        }
+                    });
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &clip.dense_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: 0, y: 0, z: (li * n) as u32 },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        bytemuck::cast_slice(&texels),
+                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(2 * n as u32), rows_per_image: Some(n as u32) },
+                        wgpu::Extent3d { width: n as u32, height: n as u32, depth_or_array_layers: n as u32 },
+                    );
+                }
                 if !lv.page_dirty {
                     continue;
                 }
@@ -702,18 +762,19 @@ impl FieldGpu {
         clip.lists.clear();
     }
 
-    /// group 0 bindings 5 and 6 in clipmap mode: the brick pool and the page table
-    pub fn clip_views(&self) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
+    /// group 0 bindings 5, 6 and 12 in clipmap mode: the brick pool, the page table and the dense samples
+    pub fn clip_views(&self) -> Option<(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView)> {
         let c = self.clip.as_ref()?;
-        Some((c.pool.as_ref()?.1.clone(), c.page_view.clone()))
+        Some((c.pool.as_ref()?.1.clone(), c.page_view.clone(), c.dense_view.clone()))
     }
 
-    /// (page table, brick pool in use, brick pool allocated) MB
+    /// (page table and dense samples, brick pool in use, brick pool allocated) MB
     pub fn clip_mem_mb(&self) -> Option<(f32, f32, f32)> {
         let c = self.clip.as_ref()?;
         let mb = 1.0 / 1048576.0;
         let cap = c.pool_dims.iter().product::<u32>() as usize;
-        Some(((c.levels.len() * c.levels[0].page.len() * 8) as f32 * mb, ((cap - c.free.len()) * BRICK_BYTES) as f32 * mb, (cap * BRICK_BYTES) as f32 * mb))
+        let fixed = c.levels.len() * (c.levels[0].page.len() * 8 + c.levels[0].dense.len() * 2);
+        Some((fixed as f32 * mb, ((cap - c.free.len()) * BRICK_BYTES) as f32 * mb, (cap * BRICK_BYTES) as f32 * mb))
     }
 }
 
@@ -729,8 +790,9 @@ const BRICK_BYTES: usize = 9 * 9 * 9 * 4;
 /// listed for a brick are those within CAP voxels of it; a moved mover dirties the bricks within CAP voxels of its
 /// old and new spheres
 const CAP: f32 = 10.0;
-/// from a brick's centre to its farthest voxel (9³ voxels: offsets of ±4 voxels per axis)
-const HALF_DIAG: f32 = 6.9282;
+/// from a dense sample to the farthest of the brick's voxels nearest it (the 9³ voxels split in 2³ blocks around the
+/// samples: at most 2½ voxels per axis)
+const DENSE_REACH: f32 = 4.3302;
 
 /// A brick to recomposite: its level, world brick, and whether its static instances are (else only its movers).
 struct Dirty {
@@ -750,6 +812,12 @@ struct Rigid {
 fn page_index(b: IVec3) -> usize {
     let s = b.rem_euclid(IVec3::splat(NB));
     (s.x + NB * (s.y + NB * s.z)) as usize
+}
+
+/// world dense sample j's element of Level::dense (toroidal), x fastest
+fn dense_index(j: IVec3) -> usize {
+    let s = j.rem_euclid(IVec3::splat(DENSE));
+    (s.x + DENSE * (s.y + DENSE * s.z)) as usize
 }
 
 impl Clip {
@@ -822,10 +890,10 @@ impl Clip {
         out
     }
 
-    /// A dirty brick of level li. Its static instances (when `stat`): stored (those within CAP voxels of it
-    /// listed) when its centre is within HALF_DIAG + BAND voxels of their union's surface, else their distance at its
-    /// centre. Its movers: those whose spheres come within CAP voxels of it.
-    fn classify(&self, lib: &FieldLib, rigid: &[Rigid], d: &Dirty) -> (Option<Brick>, Vec<i32>) {
+    /// A dirty brick of level li. Its static instances (when `stat`): their union's distance at its 8 dense samples,
+    /// and stored (those within CAP voxels of it listed) when a sample is within DENSE_REACH + BAND voxels of the
+    /// surface, else their distance at its centre. Its movers: those whose spheres come within CAP voxels of it.
+    fn classify(&self, lib: &FieldLib, rigid: &[Rigid], d: &Dirty) -> (Option<Static>, Vec<i32>) {
         let h = self.levels[d.li].h;
         let cap = CAP * h;
         let (lo, hi) = ((d.b.as_vec3() * 8.0 + 0.5) * h - cap, (d.b.as_vec3() * 8.0 + 8.5) * h + cap);
@@ -833,16 +901,21 @@ impl Clip {
         if !d.stat {
             return (None, movers);
         }
-        let c = (d.b.as_vec3() * 8.0 + 4.5) * h;
         // the fields read as the composite reads them, from the level's mip
-        let dc = self.bvh.nearest(c, |k| lib.inst_value_mip(self.statics[k], c, d.li), f32::INFINITY);
-        if dc.abs() >= (HALF_DIAG + BAND) * h {
-            return (Some(Brick::Empty(dc)), movers);
+        let at = |c: Vec3| self.bvh.nearest(c, |k| lib.inst_value_mip(self.statics[k], c, d.li), f32::INFINITY);
+        let dc = at((d.b.as_vec3() * 8.0 + 4.5) * h);
+        // sample 2b + k sits at voxel 8b + 4k + 1½ (centre (4j + 2)·h)
+        let ds: [f32; 8] = std::array::from_fn(|k| {
+            let k = IVec3::new(k as i32 & 1, (k as i32 >> 1) & 1, k as i32 >> 2);
+            at(((d.b * 8 + k * 4).as_vec3() + 2.0) * h)
+        });
+        if ds.iter().all(|v| v.abs() >= (DENSE_REACH + BAND) * h) {
+            return (Some((Brick::Empty(dc), ds)), movers);
         }
         let mut list = vec![];
         self.bvh.overlap(lo, hi, |k| list.push(self.statics[k] as i32));
         let light = list.iter().any(|&i| self.light[i as usize]);
-        (Some(Brick::Band(dc, list, light)), movers)
+        (Some((Brick::Band(dc, list, light), ds)), movers)
     }
 
     /// This frame's jobs and lists to the GPU (buffers grow to fit).

@@ -431,6 +431,7 @@ impl Solver {
                 uniform_entry(9),
                 storage_entry(10, true),
                 uniform_entry(11),
+                tex3d_entry(12, wgpu::TextureSampleType::Float { filterable: true }),
                 uniform_entry(15),
                 tex3d_entry(16, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_entry(17, true),
@@ -445,10 +446,10 @@ impl Solver {
             ..Default::default()
         });
         let fields = crate::clipmap::FieldGpu::new(device, queue, init.fields.lock().unwrap().take(), &sdf_samp, &ids);
-        // the clipmap's brick pool and page table (1×1×1 dummies without one: analytic scenes)
-        let (sdf_vol_view, sdf_mat_view) = fields.clip_views().unwrap_or_else(|| {
+        // the clipmap's brick pool, page table and dense samples (1×1×1 dummies without one: analytic scenes)
+        let (sdf_vol_view, sdf_mat_view, sdf_dense_view) = fields.clip_views().unwrap_or_else(|| {
             let dummy = |label, format| device.create_texture(&tex3d_one(label, format)).create_view(&Default::default());
-            (dummy("sdf vol", wgpu::TextureFormat::R16Float), dummy("sdf mat", wgpu::TextureFormat::R32Uint))
+            (dummy("sdf vol", wgpu::TextureFormat::R16Float), dummy("sdf mat", wgpu::TextureFormat::R32Uint), dummy("sdf dense", wgpu::TextureFormat::R16Float))
         });
         let casc_layout = layout(
             device,
@@ -635,7 +636,7 @@ impl Solver {
                     levels_u.as_entire_binding(),
                     rad_b.as_entire_binding(),
                     movers.u.as_entire_binding(),
-                    pos.as_entire_binding(), // binding 12: unused (skipped)
+                    wgpu::BindingResource::TextureView(&sdf_dense_view),
                     pos.as_entire_binding(), // binding 13: unused (skipped)
                     pos.as_entire_binding(), // binding 14: unused (skipped)
                     fields.u.as_entire_binding(),
@@ -644,7 +645,7 @@ impl Solver {
                     need.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&fields.skin_view),
                 ],
-                &[1, 3, 12, 13, 14],
+                &[1, 3, 13, 14],
             )
         };
         let g0 = mk_g0("g0", &irr, &rad);
