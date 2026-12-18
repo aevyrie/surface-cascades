@@ -178,18 +178,25 @@ fn calc_n(p: vec3f) -> vec3f {
   return grad_dir(vec3f(map_d(p + e.xyy) - map_d(p - e.xyy), map_d(p + e.yxy) - map_d(p - e.yxy), map_d(p + e.yyx) - map_d(p - e.yyx)));
 }
 // Sphere tracing; running out of steps is a hit. Grazing rays: near-surface steps are floored at 1/8 of the local
-// clip level's voxel. scene_dynamic is re-evaluated only when its 1-Lipschitz lower bound (value at t_e minus the
-// distance marched since) drops to the static distance; above it min(static, dynamic) = static exactly (VSKIP 8192:
-// at every step)
+// clip level's voxel. Steps are over-relaxed (TRACE_RELAX times the distance): where a longer step's empty ball
+// doesn't reach back to where the plain step would have landed, the march goes back there and steps plainly from
+// then on, and a step past tmax is plain, so no surface is stepped over that plain steps would meet. scene_dynamic is
+// re-evaluated only when its 1-Lipschitz lower bound (value at t_e less the distance from it) drops to the static
+// distance; above it min(static, dynamic) = static exactly (VSKIP 8192: at every step)
+const TRACE_RELAX: f32 = 1.5;
 fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
   var t = tmin; var dyn = -1e9; var t_e = tmin;
+  var w = TRACE_RELAX; var sp = 0.; var spp = 0.;   // the relaxation; the last step's length and plain length
   for (var i = 0; i < 192; i++) {
     let q = ro + rd * t; var h: f32; var lv: i32; var d = clip_dh(q, &h, &lv);
-    if ((VSKIP & 8192u) != 0u || dyn - (t - t_e) <= d) {
+    if ((VSKIP & 8192u) != 0u || dyn - abs(t - t_e) <= d) {
       dyn = clip_dyn(q).x; t_e = t; d = min(d, dyn);
     }
+    if (sp > spp && spp + d < sp) { t += spp - sp; w = 1.; sp = spp; continue; }
     if (d < max(.002, g_cone * t)) { return t; }
-    t += max(d, min(.125 * h, d * 4.)); if (t > tmax) { return -1.; }
+    spp = max(d, min(.125 * h, d * 4.)); sp = max(w * d, spp);
+    if (t + sp > tmax) { sp = spp; }
+    t += sp; if (t > tmax) { return -1.; }
   }
   return t;
 }
