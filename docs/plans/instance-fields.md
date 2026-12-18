@@ -8,19 +8,29 @@ instances: the GPU composites their union into a sparse clipmap around the camer
 
 Sparse grids in the mesh's frame (fields.rs), as Lumen's mesh distance fields: over the mesh's box plus two voxels,
 only the bricks of 8³ cells within a narrow band (four voxels) of the surface are stored, each a slot of 9³ samples
-(its own and the next brick's first layer) in one brick pool, RG8Unorm (distance over ±band, material as an index
-into the field's palette); a brick table per field names each brick's slot or that it is empty outside or inside. A
-read is one table lookup and one filtered sample. Coarser levels (voxel 2h, 4h, …, the same band in their own
-voxels) store the magnitude, and the coarsest (at most two bricks per axis) every brick: an empty brick reads the
-first coarser level that stores the point (and reads below its band's edge), at least the band of each level passed,
-with the brick's sign. Reads are trilinear between exact samples at every level, so within about a voxel of the
+(its own and the next brick's first layer), RG8Unorm (signed distance over ±band, material as an index into the
+field's palette). Coarser levels (voxel 2h, 4h, …, the same band in their own voxels, signed as level 0) store the
+same, and the coarsest (at most two bricks per axis) every brick. A read starts at a level (the clipmap level that
+composites it: fields read at their voxel times 2^L, movers at level 0) and takes the first level from there that
+stores the point and reads below its band's edge, at least the band of each level passed, with the first level's sign.
+Reads are trilinear between exact samples at every level, so within about a voxel of the
 level whose band reaches the distance, at every distance. Outside its box a field reads max(o, |d(l)| − o) at the nearest box
 point l (o = |q − l|), a lower bound continuous with the inside. Memory follows the surface area. Voxel: the probes'
 (VOXELS_PER_PROBE per level-0 spacing), finer for small meshes, whatever the mesh's size. Scale is baked into the field. Each glTF part
 is sealed in its own placement (space that reaches no probe volume is solid); parts lying wholly inside one probe
 volume need no sealing and share a field per (mesh, scale).
 
-Baking (`build_field`) is CPU-only and separate from the upload (`FieldLib::gpu_data`, `FieldGpu::new`), so
+Pages: a level's bricks in pages of 8³ bricks, each wholly empty (outside or inside) or its bricks' codes and its
+slots as a zstd frame of its own, so a page decodes alone. The library keeps the pages compressed (the files' bytes);
+the CPU decodes those it reads into a cache of bounded size, and the GPU (field_pool.rs) holds in a pool of fixed size
+the pages this frame's composite jobs read: per job and listed instance, its field's pages from the job's level to
+the coarsest that the brick covers. The clipmap keeps what it composites, so no page is needed after its jobs ran;
+the least recently read are dropped when the pool is full. A page directory per level (always resident, an entry per
+page) names a resident page's block (per brick: its slot, or empty outside or inside), or that the page is wholly
+empty or not resident (a read goes on to the next level). Movers' fields and every field's coarsest level stay
+resident; a scene whose pages fit the pool is resident whole.
+
+Baking (`build_field`) is CPU-only and separate from the upload (`FieldLib::gpu_data`, field_pool.rs), so
 fields baked offline load into the same library.
 
 ## Clipmap

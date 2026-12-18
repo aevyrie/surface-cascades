@@ -7,30 +7,37 @@
 //! not the volume.
 //!
 //! Sparse, as levels of narrow bands (Lumen's mesh distance field mips). Level k has voxel h·2^k over the same box,
-//! in bricks of 8³ cells; a brick table per level names, for each brick, a slot of the brick pool or that the brick is
-//! empty: no surface within the band (BAND voxels of the level) of its samples. A slot holds the brick's 9³ samples
-//! (its own and the next brick's first layer, so a trilinear read stays in one slot), RG8Unorm: the distance, and the
-//! material as an index into the field's palette (at most 256 ids). Level 0 stores the signed distance over ±band and
-//! marks its empty bricks outside or inside; the coarser levels store the magnitude over 0 .. band. The coarsest
-//! level, the first whose bricks number at most TOP per axis, stores every brick, over 0 .. the largest distance.
-//! A read in an empty level-0 brick, or one at the band's edge (where a sample may be clamped to the band), takes the
-//! first coarser level that stores the point and reads below its own band's edge: its magnitude, at least the band
-//! of every level passed, with the brick's sign. Every level's read is trilinear between exact samples (within half a
-//! voxel diagonal of the distance, as level 0's), so a read is within about one voxel of the level whose band reaches
-//! //! the distance, at every distance, and memory follows the surface at every level. Outside its samples' box a field
-//! reads max(o, |d(l)| − o) at the box point l nearest the query (o = |q − l|), and a positive read is at least the
-//! distance to the mesh's bounds: lower bounds, continuous.
+//! in bricks of 8³ cells: a brick is stored where a surface comes within the band (BAND voxels of the level) of one
+//! of its samples, else it is empty, outside or inside. A stored brick is a slot of its 9³ samples (its own and the
+//! next brick's first layer, so a trilinear read stays in one slot), RG8Unorm: the signed distance over ±the level's
+//! range, and the material as an index into the field's palette (at most 256 ids). Level 0's signs are the bake's;
+//! a coarser level's are level 0's at its samples and brick centres. The coarsest level, the first whose bricks
+//! number at most TOP per axis, stores every brick, over ±the largest distance. A read starts at a level k0 (the
+//! clipmap's level: fields read at their own voxel times 2^k0) and takes the first level from there that stores the
+//! point and reads below its own band's edge: the distance, at least the band of every level passed, with the sign of
+//! the first level read. Every level's read is trilinear between exact samples (within half a voxel diagonal of the
+//! distance), so a read is within about one voxel of the level whose band reaches the distance, at every distance,
+//! and memory follows the surface at every level. Outside its samples' box a field reads max(o, |d(l)| − o) at the
+//! box point l nearest the query (o = |q − l|), and a positive read is at least the distance to the mesh's bounds:
+//! lower bounds, continuous.
+//!
+//! Pages: each level's bricks in pages of PB³. A page is empty outside or inside as a whole, or holds its bricks'
+//! codes (2 bits each: empty outside, inside, stored) and its stored bricks' slots, compressed on their own (zstd), so
+//! a page decodes alone. The library keeps the pages compressed; the CPU decodes those it reads into a cache of at
+//! most CPU_CACHE bytes (`FieldLib::page`), and the GPU holds those this frame's composite needs in a pool of fixed
+//! size (field_pool.rs).
 //!
 //! An instance is a field placed by a rigid transform (its scale is baked into the field); its world box bounds
 //! where the field is read. Rays never march the fields: the clipmap (clipmap.rs) composites their union.
-//! GPU (`gpu_data`; read by fields.wgsl field_d / field_mat): the brick pool (slots of 9³ texels, PX × PY × .. slots),
-//! and one storage buffer of vec4: per instance 4 (local-from-world rows, (field)), per field FH (see `gpu_data`), per
-//! level one, the brick tables, the palettes.
+//! GPU (`gpu_data`; read by fields.wgsl field_d / field_mat): the brick pool (field_pool.rs), and one storage buffer
+//! of vec4: per instance 4 (local-from-world rows, (field, 1 if dynamic)), per field FH (see `gpu_data`), per level
+//! one, the page directories, the palettes, the resident pages' blocks.
 //! Baking (`build_field`) runs on the CPU and is separate from the upload (`gpu_data`, then
 //! clipmap.rs `FieldGpu::new`), so fields baked ahead of time (field_asset.rs) load into the same library.
 
 use bevy::math::{Mat3, Mat4, UVec3, Vec3};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::bake::{bake_sparse, BakeOpts, EMPTY_IN, EMPTY_OUT};
 
@@ -45,8 +52,11 @@ const TOP: usize = 2;
 const B: usize = 8;
 const S: usize = B + 1;
 pub const S3: usize = S * S * S;
-/// Slots along x and y of the pool (WebGPU's maxTextureDimension3D, 2048, over S).
-const POOL_AXIS: usize = 2048 / S;
+/// Bricks per page along an axis, and per page.
+pub const PB: usize = 8;
+pub const PB3: usize = PB * PB * PB;
+/// Bytes of decoded pages the CPU keeps (`FieldLib::page`).
+const CPU_CACHE: usize = 256 << 20;
 /// vec4s per field in the GPU data (fields.wgsl FH).
 const FH: usize = 4;
 /// Half a voxel's diagonal, in voxels: a point of a brick is at most this far from one of its samples, and a trilinear
@@ -90,9 +100,9 @@ pub struct Field {
 /// One level of a field.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Level {
-    /// first entry of its brick table in the library (in a FieldBuild: in the build's)
-    pub table: usize,
-    /// stored distances span ±range (level 0) or 0 ..= range (the magnitude: the others)
+    /// its first page in the library (in a FieldBuild: in the build's); pages x fastest
+    pub page: usize,
+    /// stored distances span ±range
     pub range: f32,
     /// every point of an empty brick is at least this far from a surface
     pub floor: f32,
@@ -124,13 +134,83 @@ pub struct FieldSrc {
 #[derive(Clone)]
 pub struct FieldBuild {
     pub f: Field,
-    /// the levels' brick tables, in level order; per brick (x fastest): its slot among `slots`, or EMPTY_OUT /
-    /// EMPTY_IN. Slots are taken in table order.
-    pub table: Vec<u32>,
-    /// 9³ texels per slot (x fastest)
-    pub slots: Vec<[u8; 2]>,
+    /// the levels' pages, in level order
+    pub pages: Vec<Page>,
+    /// the codes of the pages that are not wholly empty
+    pub codes: Vec<Codes>,
+    /// the pages' slots, each page's a zstd frame (`Page::off`, `len`)
+    pub frames: Vec<u8>,
     /// material ids by texel index
     pub palette: Vec<u16>,
+}
+
+/// A page's bricks (x fastest): 2 bits each, 0 empty outside, 1 empty inside, 2 stored (bricks past the level's: 0).
+pub type Codes = [u8; PB3 / 4];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Page {
+    /// EMPTY_OUT / EMPTY_IN: every brick of it so; else its codes' index
+    pub kind: u32,
+    /// stored bricks; their slots (in brick order, 9³ texels each, x fastest) are the zstd frame at off .. off + len
+    pub n: u32,
+    pub off: usize,
+    pub len: u32,
+}
+
+/// A decoded page: per brick (x fastest) its slot among `slots`, or OUT16 / IN16.
+pub struct PageData {
+    pub table: [u16; PB3],
+    pub slots: Vec<[u8; 2]>,
+}
+pub const OUT16: u16 = u16::MAX - 1;
+pub const IN16: u16 = u16::MAX;
+
+impl PageData {
+    fn bytes(&self) -> usize {
+        2 * PB3 + 2 * self.slots.len()
+    }
+}
+
+/// The pages the CPU has decoded (`FieldLib::page`): at most CPU_CACHE bytes, the least recently read dropped first.
+#[derive(Default)]
+struct PageCache {
+    data: Vec<RwLock<Option<Arc<PageData>>>>,
+    /// per page, the clock when last read
+    used: Vec<AtomicU32>,
+    clock: AtomicU32,
+    bytes: AtomicUsize,
+    trim: Mutex<()>,
+}
+
+/// Pages per axis of a level of `nbk` bricks.
+pub fn level_np(nbk: [usize; 3]) -> [usize; 3] {
+    nbk.map(|b| b.div_ceil(PB))
+}
+
+/// A page's slots, compressed (natively; only the bake compresses).
+#[cfg(not(target_arch = "wasm32"))]
+fn compress(slots: &[[u8; 2]]) -> Vec<u8> {
+    zstd::bulk::compress(bytemuck::cast_slice(slots), ZSTD_LEVEL).expect("zstd")
+}
+/// Zstandard level of the pages: high, as they are written once and read often (decoding is as fast at any level).
+#[cfg(not(target_arch = "wasm32"))]
+const ZSTD_LEVEL: i32 = 19;
+
+/// n slots from a page's frame.
+pub fn decompress(frame: &[u8], n: usize) -> Vec<[u8; 2]> {
+    let mut slots = vec![[0u8; 2]; n * S3];
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let got = zstd::bulk::decompress_to_buffer(frame, bytemuck::cast_slice_mut(&mut slots)).expect("a field page's frame");
+        assert_eq!(got, 2 * n * S3, "a field page's frame");
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::io::Read;
+        let mut dec = ruzstd::decoding::StreamingDecoder::new(frame).expect("a field page's frame");
+        dec.read_exact(bytemuck::cast_slice_mut(&mut slots)).expect("a field page's frame");
+    }
+    slots
 }
 
 #[derive(Clone)]
@@ -150,11 +230,12 @@ pub struct Instance {
 pub struct FieldLib {
     pub fields: Vec<Field>,
     pub instances: Vec<Instance>,
-    /// every field's levels' brick tables (slots of `slots`, or EMPTY_OUT / EMPTY_IN)
-    table: Vec<u32>,
-    /// the brick pool: 9³ texels per slot
-    slots: Vec<[u8; 2]>,
+    /// every field's levels' pages, their codes and frames (FieldBuild)
+    pub pages: Vec<Page>,
+    codes: Vec<Codes>,
+    frames: Vec<u8>,
     palette: Vec<u16>,
+    cache: PageCache,
 }
 
 pub fn inv_rigid(r: Mat3, t: Vec3) -> [[f32; 4]; 3] {
@@ -212,12 +293,16 @@ impl FieldLib {
             .into_iter()
             .map(|b| match b {
                 Some(b) => {
-                    let base = self.slots.len() / S3;
                     let mut f = b.f;
-                    f.levels.iter_mut().for_each(|l| l.table += self.table.len());
+                    f.levels.iter_mut().for_each(|l| l.page += self.pages.len());
                     f.pal = self.palette.len();
-                    self.table.extend(b.table.iter().map(|&e| if e < EMPTY_OUT { e + base as u32 } else { e }));
-                    self.slots.extend_from_slice(&b.slots);
+                    let (c0, o0) = (self.codes.len() as u32, self.frames.len());
+                    self.pages.extend(b.pages.iter().map(|p| Page { kind: if p.kind < EMPTY_OUT { p.kind + c0 } else { p.kind }, off: p.off + o0, ..*p }));
+                    self.codes.extend_from_slice(&b.codes);
+                    self.frames.extend_from_slice(&b.frames);
+                    let c = &mut self.cache;
+                    c.data.resize_with(self.pages.len(), Default::default);
+                    c.used.resize_with(self.pages.len(), Default::default);
                     self.palette.extend_from_slice(&b.palette);
                     self.fields.push(f);
                     self.fields.len() - 1
@@ -234,115 +319,165 @@ impl FieldLib {
         self.instances.len() - 1
     }
 
-    /// CPU sample of field f at local q, as fields.wgsl field_d.
+    /// CPU sample of field f at local q, as fields.wgsl field_d from level 0.
     pub fn sample(&self, fi: usize, q: Vec3) -> f32 {
+        self.sample_mip(fi, q, 0)
+    }
+
+    /// CPU sample of field f at local q from level k0 (clamped to its levels), as fields.wgsl field_d.
+    pub fn sample_mip(&self, fi: usize, q: Vec3, k0: usize) -> f32 {
         let f = &self.fields[fi];
         let n = Vec3::new(f.dims[0] as f32, f.dims[1] as f32, f.dims[2] as f32);
         let g = (q - f.min) / f.h - 0.5;
         let l = g.clamp(Vec3::ZERO, n - 1.0);
         let o = (g - l).length() * f.h;
-        let d = self.sample_in(f, l);
+        let d = self.sample_in(f, l, k0);
         let d = if o > 0.0 { o.max(d.abs() - o) } else { d };
         // no triangle lies outside the mesh's bounds
         if d > 0.0 { d.max((q - q.clamp(f.lo, f.hi)).length()) } else { d }
     }
 
-    /// At l (level-0 sample units, within the samples' box): a stored level-0 brick's trilinear read, or an empty
-    /// brick's bound from the coarser levels.
-    fn sample_in(&self, f: &Field, l: Vec3) -> f32 {
-        // level k's entry at g (its sample units, clamped to its samples): (table entry, the point in its brick)
-        let entry = |lv: &Level, nb: [usize; 3], g: Vec3| {
-            let bi = [0, 1, 2].map(|a| ((g[a] / B as f32) as usize).min(nb[a] - 1));
-            let e = self.table[lv.table + bi[0] + nb[0] * (bi[1] + nb[1] * bi[2])];
-            (e, g - UVec3::from_array(bi.map(|b| (b * B) as u32)).as_vec3())
-        };
-        let nb = f.nb();
-        let (e, t) = entry(&f.levels[0], nb, l);
-        let (s, mut lo) = if e < EMPTY_OUT {
-            let v = (self.slot_read(e as usize, t) * 2.0 - 1.0) * f.levels[0].range;
-            // below the band's edge no sample of the read is clamped: the distance
-            if v.abs() < f.levels[0].range - DIAG * f.h {
-                return v;
-            }
-            (v.signum(), v.abs())
-        } else {
-            (if e == EMPTY_OUT { 1.0 } else { -1.0 }, f.levels[0].floor)
-        };
+    /// At l (level-0 sample units, within the samples' box), from level k0: the first level that stores the point and
+    /// reads below its band's edge, at least the floor of each level passed, with the first level's sign.
+    fn sample_in(&self, f: &Field, l: Vec3, k0: usize) -> f32 {
         let p = (l + 0.5) * f.h;
-        for (k, lv) in f.levels.iter().enumerate().skip(1) {
+        let (mut s, mut lo) = (0.0f32, 0.0f32);
+        for k in k0.min(f.levels.len() - 1)..f.levels.len() {
+            let lv = &f.levels[k];
             let hk = f.h * (1u32 << k) as f32;
-            let nbk = level_nb(nb, k);
+            let nbk = level_nb(f.nb(), k);
             let g = p / hk - 0.5;
             let gl = g.clamp(Vec3::ZERO, UVec3::from_array(nbk.map(|b| (b * B) as u32)).as_vec3());
-            let (e, t) = entry(lv, nbk, gl);
-            if e < EMPTY_OUT {
-                let m = self.slot_read(e as usize, t) * lv.range;
-                lo = lo.max(m - (g - gl).length() * hk);
-                if m < lv.range - DIAG * hk {
-                    break;
+            match self.read(lv, nbk, gl) {
+                Ok(v) => {
+                    if s == 0.0 {
+                        s = if v < 0.0 { -1.0 } else { 1.0 };
+                    }
+                    lo = lo.max(v.abs() - (g - gl).length() * hk);
+                    // below the band's edge no sample of the read is clamped: the distance
+                    if v.abs() < lv.range - DIAG * hk {
+                        break;
+                    }
                 }
-            } else {
-                lo = lo.max(lv.floor);
+                Err(e) => {
+                    if s == 0.0 {
+                        s = if e == EMPTY_IN { -1.0 } else { 1.0 };
+                    }
+                    lo = lo.max(lv.floor);
+                }
             }
         }
         s * lo
     }
 
-    /// Trilinear read of slot `slot`'s distance channel at t (0 ..= 8 per axis), in 0 ..= 1 (the GPU's filtering of
-    /// RG8Unorm).
-    fn slot_read(&self, slot: usize, t: Vec3) -> f32 {
-        let i = t.floor().min(Vec3::splat((S - 2) as f32));
-        let w = t - i;
-        let (x0, y0, z0) = (i.x as usize, i.y as usize, i.z as usize);
-        let at = |x: usize, y: usize, z: usize| self.slots[slot * S3 + x + S * (y + S * z)][0] as f32 / 255.0;
-        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-        let c0 = lerp(lerp(at(x0, y0, z0), at(x0 + 1, y0, z0), w.x), lerp(at(x0, y0 + 1, z0), at(x0 + 1, y0 + 1, z0), w.x), w.y);
-        let c1 = lerp(lerp(at(x0, y0, z0 + 1), at(x0 + 1, y0, z0 + 1), w.x), lerp(at(x0, y0 + 1, z0 + 1), at(x0 + 1, y0 + 1, z0 + 1), w.x), w.y);
-        lerp(c0, c1, w.z)
+    /// Level lv's read at g (its sample units, within its samples): the stored brick's trilinear distance, or the
+    /// empty brick's EMPTY_OUT / EMPTY_IN.
+    fn read(&self, lv: &Level, nbk: [usize; 3], g: Vec3) -> Result<f32, u32> {
+        let bi = [0, 1, 2].map(|a| ((g[a] / B as f32) as usize).min(nbk[a] - 1));
+        let np = level_np(nbk);
+        let pi = lv.page + bi[0] / PB + np[0] * (bi[1] / PB + np[1] * (bi[2] / PB));
+        if self.pages[pi].kind >= EMPTY_OUT {
+            return Err(self.pages[pi].kind);
+        }
+        let d = self.page(pi);
+        match d.table[bi[0] % PB + PB * (bi[1] % PB + PB * (bi[2] % PB))] {
+            OUT16 => Err(EMPTY_OUT),
+            IN16 => Err(EMPTY_IN),
+            s => {
+                let t = g - UVec3::from_array(bi.map(|b| (b * B) as u32)).as_vec3();
+                Ok((slot_read(&d.slots, s as usize, t) * 2.0 - 1.0) * lv.range)
+            }
+        }
+    }
+
+    /// Page pi decoded (not wholly empty).
+    pub fn decode_page(&self, pi: usize) -> PageData {
+        let pg = self.pages[pi];
+        let c = &self.codes[pg.kind as usize];
+        let mut table = [OUT16; PB3];
+        let mut n = 0u16;
+        for (li, e) in table.iter_mut().enumerate() {
+            *e = match c[li / 4] >> (2 * (li % 4)) & 3 {
+                0 => OUT16,
+                1 => IN16,
+                _ => {
+                    n += 1;
+                    n - 1
+                }
+            };
+        }
+        assert_eq!(n as u32, pg.n, "a field page's codes");
+        let slots = if pg.n > 0 { decompress(&self.frames[pg.off..pg.off + pg.len as usize], pg.n as usize) } else { vec![] };
+        PageData { table, slots }
+    }
+
+    /// Page pi decoded, through the CPU's cache.
+    pub fn page(&self, pi: usize) -> Arc<PageData> {
+        let c = &self.cache;
+        c.used[pi].store(c.clock.load(Relaxed), Relaxed);
+        if let Some(d) = c.data[pi].read().unwrap().as_ref() {
+            return d.clone();
+        }
+        let d = Arc::new(self.decode_page(pi));
+        {
+            let mut w = c.data[pi].write().unwrap();
+            if let Some(e) = w.as_ref() {
+                return e.clone();
+            }
+            *w = Some(d.clone());
+        }
+        if c.bytes.fetch_add(d.bytes(), Relaxed) + d.bytes() > CPU_CACHE {
+            self.trim();
+        }
+        d
+    }
+
+    /// Drop the least recently read decoded pages until the cache holds three quarters of CPU_CACHE.
+    fn trim(&self) {
+        let c = &self.cache;
+        let Ok(_one) = c.trim.try_lock() else { return };
+        c.clock.fetch_add(1, Relaxed);
+        let mut held: Vec<(u32, usize)> = (0..c.data.len()).filter(|&i| c.data[i].read().unwrap().is_some()).map(|i| (c.used[i].load(Relaxed), i)).collect();
+        held.sort_unstable();
+        for (_, i) in held {
+            if c.bytes.load(Relaxed) <= CPU_CACHE / 4 * 3 {
+                break;
+            }
+            if let Some(d) = c.data[i].write().unwrap().take() {
+                c.bytes.fetch_sub(d.bytes(), Relaxed);
+            }
+        }
     }
 
     pub fn inst_value(&self, i: usize, p: Vec3) -> f32 {
         self.placed_value(self.instances[i].field, &self.instances[i].inv, p)
     }
 
-    /// field `field` placed by the local-from-world rows `m`, at world p
-    pub fn placed_value(&self, field: usize, m: &[[f32; 4]; 3], p: Vec3) -> f32 {
-        let q = Vec3::new(
-            m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + m[0][3],
-            m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3],
-            m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + m[2][3],
-        );
-        self.sample(field, q)
+    /// Instance i at world p, read from level k0 (fields.wgsl field_d's mip).
+    pub fn inst_value_mip(&self, i: usize, p: Vec3, k0: usize) -> f32 {
+        let m = &self.instances[i].inv;
+        self.sample_mip(self.instances[i].field, local(m, p), k0)
     }
 
-    /// GPU data: the brick pool (RG8Unorm texels; slot s at (s mod PX, s / PX mod PY, s / (PX·PY))·9) and the data
-    /// buffer. Per field FH vec4s: (min, h), (mesh bounds lo, first level record), (mesh bounds hi, levels),
-    /// (level-0 samples per axis, palette element); per level one record: (brick table element, range, floor, -).
-    /// Indices are exact in f32 (below 2^24); a table entry is a slot, or -1 (EMPTY_OUT), -2 (EMPTY_IN).
-    pub fn gpu_data(&self) -> FieldGpuData {
-        let n = (self.slots.len() / S3).max(1);
-        let px = n.min(POOL_AXIS);
-        let py = n.div_ceil(px).min(POOL_AXIS);
-        let pz = n.div_ceil(px * py);
-        assert!(pz <= POOL_AXIS, "field brick pool: {n} slots exceed {POOL_AXIS}^3");
-        let dims = [px * S, py * S, pz * S];
-        let mut pool = vec![[0u8; 2]; dims[0] * dims[1] * dims[2]];
-        for (k, slot) in self.slots.chunks_exact(S3).enumerate() {
-            let o = [(k % px) * S, ((k / px) % py) * S, (k / (px * py)) * S];
-            for z in 0..S {
-                for y in 0..S {
-                    let at = o[0] + dims[0] * ((o[1] + y) + dims[1] * (o[2] + z));
-                    pool[at..at + S].copy_from_slice(&slot[S * (y + S * z)..S * (y + S * z) + S]);
-                }
-            }
-        }
+    /// field `field` placed by the local-from-world rows `m`, at world p
+    pub fn placed_value(&self, field: usize, m: &[[f32; 4]; 3], p: Vec3) -> f32 {
+        self.sample(field, local(m, p))
+    }
+
+    /// GPU data, with room for `blocks` resident pages' blocks. Per field FH vec4s: (min, h), (mesh bounds lo, first
+    /// level record), (mesh bounds hi, levels), (level-0 samples per axis, palette element); per level one record:
+    /// (its page directory's first element, range, floor, the blocks' first element). A directory entry per page: -1
+    /// (wholly EMPTY_OUT), -2 (EMPTY_IN), -3 (not resident), or its block; a block per resident page: per brick (x
+    /// fastest) its pool slot, -1 or -2. Indices are exact in f32 (below 2^24).
+    pub fn gpu_data(&self, blocks: usize) -> FieldGpuData {
         let inst_off = 0;
         let field_off = inst_off + 4 * self.instances.len().max(1);
         let level_off = field_off + FH * self.fields.len().max(1);
-        let table_off = level_off + self.fields.iter().map(|f| f.levels.len()).sum::<usize>().max(1);
-        let pal_off = table_off + self.table.len().div_ceil(4).max(1);
-        let total = pal_off + self.palette.len().div_ceil(4).max(1);
-        assert!(4 * total < 1 << 24, "field data: {total} vec4s (indices must stay exact in f32)");
+        let dir_off = level_off + self.fields.iter().map(|f| f.levels.len()).sum::<usize>().max(1);
+        let pal_off = dir_off + self.pages.len().div_ceil(4).max(1);
+        let block_off = pal_off + self.palette.len().div_ceil(4).max(1);
+        let total = block_off + PB3 / 4 * blocks.max(1);
+        assert!(4 * block_off < 1 << 24, "field data: {block_off} vec4s before the blocks (indices must stay exact in f32)");
         let mut data = vec![[0f32; 4]; total];
         for i in 0..self.instances.len() {
             self.write_inst(&mut data, i);
@@ -355,21 +490,17 @@ impl FieldLib {
             data[o + 2] = [f.hi.x, f.hi.y, f.hi.z, f.levels.len() as f32];
             data[o + 3] = [f.dims[0] as f32, f.dims[1] as f32, f.dims[2] as f32, (4 * pal_off + f.pal) as f32];
             for l in &f.levels {
-                data[lo] = [(4 * table_off + l.table) as f32, l.range, l.floor, 0.0];
+                data[lo] = [(4 * dir_off + l.page) as f32, l.range, l.floor, (4 * block_off) as f32];
                 lo += 1;
             }
         }
-        for (k, &e) in self.table.iter().enumerate() {
-            data[table_off + k / 4][k % 4] = match e {
-                EMPTY_OUT => -1.0,
-                EMPTY_IN => -2.0,
-                s => s as f32,
-            };
+        for (k, p) in self.pages.iter().enumerate() {
+            data[dir_off + k / 4][k % 4] = dir_empty(p.kind);
         }
         for (k, &m) in self.palette.iter().enumerate() {
             data[pal_off + k / 4][k % 4] = m as f32;
         }
-        FieldGpuData { pool, dims, data, off: [inst_off as i32, field_off as i32, px as i32, py as i32] }
+        FieldGpuData { data, off: [inst_off as i32, field_off as i32, 0, 0], dir: 4 * dir_off, blocks: 4 * block_off }
     }
 
     pub fn write_inst(&self, data: &mut [[f32; 4]], i: usize) {
@@ -377,23 +508,62 @@ impl FieldLib {
         data[4 * i] = inst.inv[0];
         data[4 * i + 1] = inst.inv[1];
         data[4 * i + 2] = inst.inv[2];
-        data[4 * i + 3] = [inst.field as f32, 0.0, 0.0, 0.0];
+        data[4 * i + 3] = [inst.field as f32, inst.dynamic as u32 as f32, 0.0, 0.0];
     }
 
-    /// (GPU MB: brick pool and tables, CPU MB: the same)
+    /// MB: every page's slots decoded, the pages as the library holds them (compressed, with their codes)
     pub fn mem_mb(&self) -> (f32, f32) {
-        let mb = (self.slots.len() * 2 + self.table.len() * 4) as f32 / 1048576.0;
-        (mb, mb)
+        let mb = 1.0 / 1048576.0;
+        let slots: usize = self.pages.iter().map(|p| p.n as usize * S3 * 2).sum();
+        let held = self.frames.len() + self.codes.len() * PB3 / 4 + self.pages.len() * std::mem::size_of::<Page>();
+        (slots as f32 * mb, held as f32 * mb)
+    }
+
+    /// Bytes of the pages the CPU holds decoded.
+    pub fn cache_bytes(&self) -> usize {
+        self.cache.bytes.load(Relaxed)
     }
 }
 
+/// A page directory entry for a page of kind `kind` that is not resident: wholly empty outside (-1), inside (-2), or
+/// not resident (-3).
+pub fn dir_empty(kind: u32) -> f32 {
+    match kind {
+        EMPTY_OUT => -1.0,
+        EMPTY_IN => -2.0,
+        _ => -3.0,
+    }
+}
+
+/// q = m · (p, 1), m local-from-world rows
+fn local(m: &[[f32; 4]; 3], p: Vec3) -> Vec3 {
+    Vec3::new(
+        m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + m[0][3],
+        m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3],
+        m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + m[2][3],
+    )
+}
+
+/// Trilinear read of slot `slot` of `slots`' distance channel at t (0 ..= 8 per axis), in 0 ..= 1 (the GPU's filtering
+/// of RG8Unorm).
+fn slot_read(slots: &[[u8; 2]], slot: usize, t: Vec3) -> f32 {
+    let i = t.floor().min(Vec3::splat((S - 2) as f32));
+    let w = t - i;
+    let (x0, y0, z0) = (i.x as usize, i.y as usize, i.z as usize);
+    let at = |x: usize, y: usize, z: usize| slots[slot * S3 + x + S * (y + S * z)][0] as f32 / 255.0;
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let c0 = lerp(lerp(at(x0, y0, z0), at(x0 + 1, y0, z0), w.x), lerp(at(x0, y0 + 1, z0), at(x0 + 1, y0 + 1, z0), w.x), w.y);
+    let c1 = lerp(lerp(at(x0, y0, z0 + 1), at(x0 + 1, y0, z0 + 1), w.x), lerp(at(x0, y0 + 1, z0 + 1), at(x0 + 1, y0 + 1, z0 + 1), w.x), w.y);
+    lerp(c0, c1, w.z)
+}
+
 pub struct FieldGpuData {
-    /// the brick pool, RG8Unorm texels (distance, palette index), x fastest
-    pub pool: Vec<[u8; 2]>,
-    pub dims: [usize; 3],
     pub data: Vec<[f32; 4]>,
-    /// data offsets (vec4 units): instances, fields; the pool's slots along x, y
+    /// data offsets (vec4 units): instances, fields; (the pool's slots along x, y: field_pool.rs)
     pub off: [i32; 4],
+    /// the page directories' and the blocks' first elements
+    pub dir: usize,
+    pub blocks: usize,
 }
 
 /// A field's grid: (box corner, voxel, bricks per axis; None: no triangles).
@@ -422,6 +592,7 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
     let (min, h, nb) = field_grid(fs)?;
     let (mn, mx) = extent(&src.positions, &src.indices);
     let dims = nb.map(|b| B * b + 1);
+    use rayon::prelude::*;
     let t0 = bevy::platform::time::Instant::now();
     // palette: the material ids, in order of first use
     let mut palette: Vec<u16> = vec![];
@@ -439,35 +610,134 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
     let opts = BakeOpts { outside: &fs.outside, seen: &fs.seen, seen_xf: Some(fs.xf), ..Default::default() };
     let band = BAND * h;
     let fine = bake_sparse(&src.positions, &src.indices, &src.tri_mat, min, h, nb, BAND, &opts, true);
-    let mut slots: Vec<[u8; 2]> = fine.dist.iter().zip(&fine.mat).map(|(&d, &m)| [q8(d / band * 0.5 + 0.5), pal(m)]).collect();
-    let mut table = fine.table;
-    let mut levels = vec![Level { table: 0, range: band, floor: band - HALF_DIAG * h }];
-    // the coarser levels: magnitudes (an empty brick's sign is level 0's)
+    // level 0's sign at a local point: its nearest sample's (beyond its samples, outside, as its reads there)
+    let n0 = dims.map(|d| d - 1);
+    let sign0 = |p: Vec3| -> bool {
+        let g = ((p - min) / h - 0.5).round();
+        if g.cmplt(Vec3::ZERO).any() || g.cmpgt(Vec3::new(n0[0] as f32, n0[1] as f32, n0[2] as f32)).any() {
+            return false;
+        }
+        let v = [g.x as usize, g.y as usize, g.z as usize];
+        let bi = [0, 1, 2].map(|a| (v[a] / B).min(nb[a] - 1));
+        match fine.table[bi[0] + nb[0] * (bi[1] + nb[1] * bi[2])] {
+            EMPTY_OUT => false,
+            EMPTY_IN => true,
+            e => fine.dist[e as usize * S3 + (v[0] - B * bi[0]) + S * ((v[1] - B * bi[1]) + S * (v[2] - B * bi[2]))] < 0.0,
+        }
+    };
+    let mut out = FieldBuild { f: Field { name: src.name.clone(), min, h, dims, lo: mn, hi: mx, ctr: Vec3::ZERO, rad: 0.0, levels: vec![], pal: 0 }, pages: vec![], codes: vec![], frames: vec![], palette: vec![] };
+    let slots: Vec<[u8; 2]> = fine.dist.iter().zip(&fine.mat).map(|(&d, &m)| [q8(d / band * 0.5 + 0.5), pal(m)]).collect();
+    out.f.levels.push(Level { page: 0, range: band, floor: band - HALF_DIAG * h });
+    paginate(nb, &fine.table, &slots, &mut out);
     let copts = BakeOpts::default();
     for k in 1.. {
         let hk = h * (1u32 << k) as f32;
         let nbk = level_nb(nb, k);
-        let (t, s0) = (table.len(), (slots.len() / S3) as u32);
-        // magnitudes, exact within the band (as level 0's)
-        // the coarsest stores every brick: its band reaches across its samples, and it spans 0 .. the largest distance
+        // the coarsest stores every brick: its band reaches across its samples, and it spans ± the largest distance
         let top = nbk.iter().all(|&b| b <= TOP);
         let band_vox = if top { (B as f32 * Vec3::from_array(nbk.map(|b| b as f32)).length() + 2.0).ceil() } else { BAND };
-        let v = bake_sparse(&src.positions, &src.indices, &src.tri_mat, min, hk, nbk, band_vox, &copts, false);
+        // magnitudes, exact within the band (as level 0's), signed as level 0
+        let mut v = bake_sparse(&src.positions, &src.indices, &src.tri_mat, min, hk, nbk, band_vox, &copts, false);
         let range = if top { v.dist.iter().fold(hk, |a, &d| a.max(d)) } else { BAND * hk };
-        table.extend(v.table.iter().map(|&e| if e < EMPTY_OUT { e + s0 } else { e }));
-        slots.extend(v.dist.iter().zip(&v.mat).map(|(&d, &m)| [q8(d / range), pal(m)]));
-        levels.push(Level { table: t, range, floor: range - HALF_DIAG * hk });
+        let corner = |b: usize| [b % nbk[0], (b / nbk[0]) % nbk[1], b / (nbk[0] * nbk[1])].map(|c| c * B);
+        let at = |c: [usize; 3], t: [usize; 3]| min + (Vec3::new((c[0] + t[0]) as f32, (c[1] + t[1]) as f32, (c[2] + t[2]) as f32) + 0.5) * hk;
+        for (b, e) in v.table.iter_mut().enumerate() {
+            if *e >= EMPTY_OUT && sign0(at(corner(b), [B / 2; 3])) {
+                *e = EMPTY_IN;
+            }
+        }
+        let (corner, at, sign0) = (&corner, &at, &sign0);
+        let stored: Vec<(usize, usize)> = v.table.iter().enumerate().filter(|&(_, &e)| e < EMPTY_OUT).map(|(b, &e)| (b, e as usize)).collect();
+        let signs: Vec<bool> = stored
+            .par_iter()
+            .flat_map_iter(|&(b, _)| {
+                let c = corner(b);
+                (0..S3).map(move |i| [i % S, (i / S) % S, i / (S * S)]).map(move |t| sign0(at(c, t)))
+            })
+            .collect();
+        for (j, &(_, e)) in stored.iter().enumerate() {
+            for i in 0..S3 {
+                if signs[j * S3 + i] {
+                    v.dist[e * S3 + i] = -v.dist[e * S3 + i];
+                }
+            }
+        }
+        let slots: Vec<[u8; 2]> = v.dist.iter().zip(&v.mat).map(|(&d, &m)| [q8(d / range * 0.5 + 0.5), pal(m)]).collect();
+        out.f.levels.push(Level { page: out.pages.len(), range, floor: range - HALF_DIAG * hk });
         if top {
-            assert!(table[t..].iter().all(|&e| e < EMPTY_OUT), "field {}: the coarsest level stores every brick", src.name);
+            assert!(v.table.iter().all(|&e| e < EMPTY_OUT), "field {}: the coarsest level stores every brick", src.name);
+        }
+        paginate(nbk, &v.table, &slots, &mut out);
+        if top {
             break;
         }
     }
+    let n_slots: u32 = out.pages.iter().map(|p| p.n).sum();
     if t0.elapsed().as_secs_f64() > 10.0 {
-        println!("field {}: h {h:.3} m, {:?} bricks, {} levels, {} slots; bake {:.1} s", src.name, nb, levels.len(), slots.len() / S3, t0.elapsed().as_secs_f64());
+        println!("field {}: h {h:.3} m, {:?} bricks, {} levels, {n_slots} slots, {} pages, {:.1} MB of frames; bake {:.1} s", src.name, nb, out.f.levels.len(), out.pages.len(), out.frames.len() as f32 / 1048576.0, t0.elapsed().as_secs_f64());
     }
-    let ctr = (mn + mx) * 0.5;
-    let rad = src.indices.iter().flatten().map(|&i| (src.positions[i as usize] - ctr).length()).fold(0.0, f32::max);
-    Some(FieldBuild { f: Field { name: src.name.clone(), min, h, dims, lo: mn, hi: mx, ctr, rad, levels, pal: 0 }, table, slots, palette })
+    out.f.ctr = (mn + mx) * 0.5;
+    out.f.rad = src.indices.iter().flatten().map(|&i| (src.positions[i as usize] - out.f.ctr).length()).fold(0.0, f32::max);
+    out.palette = palette;
+    Some(out)
+}
+
+/// A level's bricks (`table`, x fastest: a slot of `slots`, or EMPTY_OUT / EMPTY_IN), as pages of PB³ bricks appended
+/// to `out` (their frames compressed in parallel).
+fn paginate(nbk: [usize; 3], table: &[u32], slots: &[[u8; 2]], out: &mut FieldBuild) {
+    use rayon::prelude::*;
+    let np = level_np(nbk);
+    let pages: Vec<(Codes, u32, u32, Vec<u8>)> = (0..np[0] * np[1] * np[2])
+        .into_par_iter()
+        .map(|pi| {
+            let p = [pi % np[0], (pi / np[0]) % np[1], pi / (np[0] * np[1])];
+            let mut codes = [0u8; PB3 / 4];
+            let (mut n_in, mut n_out) = (0u32, 0u32);
+            let mut raw: Vec<[u8; 2]> = vec![];
+            for li in 0..PB3 {
+                let b = [p[0] * PB + li % PB, p[1] * PB + (li / PB) % PB, p[2] * PB + li / (PB * PB)];
+                if (0..3).any(|a| b[a] >= nbk[a]) {
+                    continue;
+                }
+                let code = match table[b[0] + nbk[0] * (b[1] + nbk[1] * b[2])] {
+                    EMPTY_OUT => {
+                        n_out += 1;
+                        0
+                    }
+                    EMPTY_IN => {
+                        n_in += 1;
+                        1
+                    }
+                    e => {
+                        raw.extend_from_slice(&slots[e as usize * S3..(e as usize + 1) * S3]);
+                        2
+                    }
+                };
+                codes[li / 4] |= code << (2 * (li % 4));
+            }
+            let n = (raw.len() / S3) as u32;
+            let kind = match (n, n_in, n_out) {
+                (0, 0, _) => EMPTY_OUT,
+                (0, _, 0) => EMPTY_IN,
+                _ => 0,
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let frame = if n > 0 { compress(&raw) } else { vec![] };
+            #[cfg(target_arch = "wasm32")]
+            let frame: Vec<u8> = unreachable!("fields are baked natively");
+            (codes, kind, n, frame)
+        })
+        .collect();
+    for (codes, kind, n, frame) in pages {
+        let kind = if kind == 0 {
+            out.codes.push(codes);
+            out.codes.len() as u32 - 1
+        } else {
+            kind
+        };
+        out.pages.push(Page { kind, n, off: out.frames.len(), len: frame.len() as u32 });
+        out.frames.extend(frame);
+    }
 }
 
 // ---- BVH over boxes (instances) ---------------------------------------------------------------------------------

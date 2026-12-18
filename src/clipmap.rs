@@ -19,6 +19,7 @@ use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 use std::sync::Arc;
 
+use crate::field_pool::FieldPool;
 use crate::fields::{inv_rigid, world_box, Bvh, FieldLib};
 use crate::gpu_util::*;
 use crate::perf::GpuTimer;
@@ -221,6 +222,8 @@ pub struct FieldGpu {
     uni: SdfUniform,
     lib: Option<Arc<FieldLib>>,
     inst_data: Vec<[f32; 4]>,
+    /// the fields' pages on the GPU (field_pool.rs)
+    fpool: Option<FieldPool>,
     movers: Vec<MeshMover>,
     clip: Option<Clip>,
     pub last: String,
@@ -256,6 +259,7 @@ impl FieldGpu {
                 uni,
                 lib: None,
                 inst_data: vec![],
+                fpool: None,
                 movers: vec![],
                 clip: None,
                 last: String::new(),
@@ -263,22 +267,17 @@ impl FieldGpu {
             };
         };
         let lib = init.lib;
-        let g = lib.gpu_data();
-        let pool = device.create_texture_with_data(
-            queue,
-            &tex3d_desc("field bricks", g.dims.map(|d| d as u32), wgpu::TextureFormat::Rg8Unorm, wgpu::TextureUsages::empty()),
-            Default::default(),
-            bytemuck::cast_slice(&g.pool),
-        );
+        let size = FieldPool::size(&lib);
+        let g = lib.gpu_data(size.1);
         let data = storage_init(device, "field data", &g.data);
         uni.f_off = g.off;
-        uni.f_pool = [1.0 / g.dims[0] as f32, 1.0 / g.dims[1] as f32, 1.0 / g.dims[2] as f32, 0.0];
+        let fpool = FieldPool::new(device, &lib, size, g.dir, g.blocks, &mut uni.f_off, &mut uni.f_pool);
         let first_skin = init.movers.iter().position(|m| m.skin).unwrap_or(init.movers.len());
         assert!(init.movers[first_skin..].iter().all(|m| m.skin), "skin segments must be the last mesh movers");
         assert!(first_skin <= 8, "more than 8 rigid mesh movers (fields.wgsl sdf_mesh_movers)");
         uni.mv_n = [init.movers.len() as u32, first_skin as u32, 0, init.movers[..first_skin].iter().any(|m| m.light) as u32];
         let u = uniform_init(device, "sdf u", &uni);
-        let pool_view = pool.create_view(&Default::default());
+        let pool_view = fpool.view.clone();
         let n_inst = lib.instances.len();
         let inst_data = g.data[..4 * n_inst].to_vec();
         let mut s = Self {
@@ -290,11 +289,14 @@ impl FieldGpu {
             uni,
             lib: None,
             inst_data,
+            fpool: Some(fpool),
             movers: init.movers,
             clip: None,
             last: String::new(),
             moved: vec![],
         };
+        // the pages that stay resident (the movers' fields, every field's coarsest level; all when they fit)
+        s.fpool.as_mut().unwrap().upload(queue, &lib, &s.data);
         if first_skin < s.movers.len() {
             // the volume's voxels per axis: the rest pose's segment spheres with slack, plus the margin
             let rest = SceneTime { time_ms: 0.0, light_on: true, poses: vec![], joints: vec![] };
@@ -426,6 +428,7 @@ impl FieldGpu {
             s.prepare(device, queue, &SceneTime { time_ms: 0.0, light_on: true, poses: vec![], joints: vec![] }, cfg.cam0, true);
             let (pages, used, cap) = s.clip_mem_mb().unwrap();
             println!("SDF clipmap memory: page table {pages:.1} MB, brick pool {used:.1} of {cap:.1} MB in use ({})", s.last);
+            println!("{}; CPU {:.1} MB of pages decoded", s.fpool.as_ref().unwrap().report(), s.lib.as_ref().unwrap().cache_bytes() as f32 / 1048576.0);
         } else {
             s.lib = Some(lib);
         }
@@ -515,7 +518,7 @@ impl FieldGpu {
                 mv.key = Some(key);
                 moved_any = true;
                 moved_skin |= mv.skin;
-                let d = [mv.inv[0], mv.inv[1], mv.inv[2], [mv.field as f32, 0.0, 0.0, 0.0]];
+                let d = [mv.inv[0], mv.inv[1], mv.inv[2], [mv.field as f32, 1.0, 0.0, 0.0]];
                 self.inst_data[4 * mv.inst..4 * mv.inst + 4].copy_from_slice(&d);
             }
             let wc = p.rot * c + p.pos;
@@ -634,6 +637,18 @@ impl FieldGpu {
                 }
             }
             if !clip.jobs.is_empty() {
+                // the field pages the jobs read: per listed instance, from the job's level (fields.wgsl field_d's mip)
+                if let Some(fp) = self.fpool.as_mut() {
+                    for j in &clip.jobs {
+                        let (li, h) = (j[3] as usize, clip.levels[j[3] as usize].h);
+                        let b = IVec3::new(j[0], j[1], j[2]).as_vec3();
+                        let (lo, hi) = ((b * 8.0 + 0.5) * h, (b * 8.0 + 8.5) * h);
+                        for &i in &clip.lists[j[5] as usize..(j[5] + j[6]) as usize] {
+                            fp.require(&lib, i as usize, lo, hi, li);
+                        }
+                    }
+                    fp.upload(queue, &lib, &self.data);
+                }
                 clip.upload_jobs(device, queue);
             }
             let used = clip.pool_dims.iter().product::<u32>() as usize - clip.free.len();
@@ -819,7 +834,8 @@ impl Clip {
             return (None, movers);
         }
         let c = (d.b.as_vec3() * 8.0 + 4.5) * h;
-        let dc = self.bvh.nearest(c, |k| lib.inst_value(self.statics[k], c), f32::INFINITY);
+        // the fields read as the composite reads them, from the level's mip
+        let dc = self.bvh.nearest(c, |k| lib.inst_value_mip(self.statics[k], c, d.li), f32::INFINITY);
         if dc.abs() >= (HALF_DIAG + BAND) * h {
             return (Some(Brick::Empty(dc)), movers);
         }

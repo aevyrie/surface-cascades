@@ -4,9 +4,10 @@
 //! empty, the boxes that seal what no probe sees) by fields.rs `build_field`, which `surface-rc --bake-fields` runs
 //! over every scene (natively the app runs it too for a file that is missing, loudly). Each field is one file, a KTX2
 //! 3D texture with Zstandard supercompression: its brick slots (RG8Unorm, 9 × 9 × 9·slots texels: the brick pool's
-//! texel format), and in its key/value data the field's frame, levels and palette (JSON) and its levels' brick tables
-//! in level order (2 bits per brick: empty outside, empty inside, or stored; the stored bricks take the slots in
-//! order). The bake quantises, so the file holds exactly what the library and the GPU read.
+//! texel format) in page order, each page's slots a zstd frame of their own (one stream to a KTX2 reader, a page at a
+//! time to the app), and in its key/value data the field's frame, levels and palette (JSON) and its pages (fields.rs
+//! `Page`: wholly empty outside or inside, or the codes of its bricks and its frame's length; zstd). The bake
+//! quantises, so the file holds exactly what the library and the GPU read; the app keeps the pages compressed.
 //!
 //! A file is named by a hash of everything its bake reads (`field_key`): the source and the bake's code. A changed
 //! glTF, scene setting or bake changes the name, so a file is never stale, only missing; parts and scenes whose fields
@@ -22,24 +23,25 @@ use std::sync::OnceLock;
 use crate::bake::{EMPTY_IN, EMPTY_OUT};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::fields::build_field;
-use crate::fields::{field_grid, level_nb, Field, FieldBuild, FieldSrc, Level, S3};
+use crate::fields::{field_grid, level_nb, level_np, Codes, Field, FieldBuild, FieldSrc, Level, Page, PB3, S3};
 
 /// Directory of the baked fields, relative to the asset root (assets/).
 pub const FIELD_DIR: &str = "scenes/fields";
 /// File extension (a KTX2 container)
 pub const EXT: &str = "sdf.ktx2";
-/// KTX2 key/value entries: the field's frame, levels and palette (JSON), its brick tables (2 bits per brick)
+/// KTX2 key/value entries: the field's frame, levels and palette (JSON), its pages (the uncompressed length, u32, then
+/// zstd: per page a byte, 0 empty outside, 1 inside, 2 neither and then its codes and its frame's length, u32)
 const META_KEY: &str = "surface-rc.field";
-const TABLE_KEY: &str = "surface-rc.bricks";
+const PAGES_KEY: &str = "surface-rc.pages";
 /// Layout of the file (its key/value data and texels); part of the key
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 
 /// Whether the source has a triangle (fields.rs build_field bakes nothing otherwise).
 pub fn has_triangles(src: &FieldSrc) -> bool {
     field_grid(src).is_some()
 }
 
-/// The code a field's bake runs: bake.rs, and fields.rs's constants and `field_grid` through `build_field`.
+/// The code a field's bake runs: bake.rs, and fields.rs's constants and `field_grid` through `build_field` and `paginate`.
 fn bake_code() -> &'static [u8] {
     static CODE: OnceLock<Vec<u8>> = OnceLock::new();
     CODE.get_or_init(|| {
@@ -50,7 +52,7 @@ fn bake_code() -> &'static [u8] {
             code += "\n";
         }
         let at = fields.find("pub fn field_grid(").expect("fields.rs: field_grid");
-        let bf = fields.find("pub fn build_field(").expect("fields.rs: build_field");
+        let bf = fields.find("fn paginate(").expect("fields.rs: paginate");
         let end = fields[bf..].find("\n}\n").map_or(fields.len(), |e| bf + e + 3);
         code += &fields[at..end];
         code.into_bytes()
@@ -95,19 +97,11 @@ pub fn field_path(key: &str) -> String {
     format!("{FIELD_DIR}/{key}.{EXT}")
 }
 
-/// Zstandard level of the files: high, as they are written once and downloaded often (the browser decodes any level
-/// at the same speed)
-#[cfg(not(target_arch = "wasm32"))]
-const ZSTD_LEVEL: i32 = 19;
-
 /// The field as a KTX2 file.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn encode(b: &FieldBuild) -> Vec<u8> {
     use ktx2::{Format, Header, Index, LevelIndex, SupercompressionScheme};
-    let mut z = zstd::bulk::Compressor::new(ZSTD_LEVEL).expect("zstd");
-    // large fields compress on several threads
-    let _ = z.set_parameter(zstd::stream::raw::CParameter::NbWorkers(std::thread::available_parallelism().map_or(1, |n| n.get()) as u32));
-    let level = z.compress(bytemuck::cast_slice::<_, u8>(&b.slots)).expect("zstd");
+    let n_slots: usize = b.pages.iter().map(|p| p.n as usize).sum();
     let block = ktx2::dfd::Block::Basic(ktx2::dfd::Basic::from_format(Format::R8G8_UNORM).expect("DFD of R8G8_UNORM").0).to_vec();
     let mut dfd = ((4 + block.len()) as u32).to_le_bytes().to_vec();
     dfd.extend(block);
@@ -117,18 +111,23 @@ pub fn encode(b: &FieldBuild) -> Vec<u8> {
         "ctr": f.ctr.to_array(), "rad": f.rad, "palette": b.palette,
         "levels": f.levels.iter().map(|l| [l.range, l.floor]).collect::<Vec<_>>(),
     });
-    let mut table = vec![0u8; b.table.len().div_ceil(4)];
-    for (k, &e) in b.table.iter().enumerate() {
-        let c = match e {
-            EMPTY_OUT => 0,
-            EMPTY_IN => 1,
-            _ => 2,
-        };
-        table[k / 4] |= c << (2 * (k % 4));
+    let mut pages = vec![];
+    for p in &b.pages {
+        match p.kind {
+            EMPTY_OUT => pages.push(0u8),
+            EMPTY_IN => pages.push(1),
+            c => {
+                pages.push(2);
+                pages.extend(b.codes[c as usize]);
+                pages.extend(p.len.to_le_bytes());
+            }
+        }
     }
+    let mut pages_kv = (pages.len() as u32).to_le_bytes().to_vec();
+    pages_kv.extend(zstd::bulk::compress(&pages, 19).expect("zstd"));
     // key/value entries, sorted by key, each padded to 4 bytes
     let mut kvd = vec![];
-    for (k, v) in [("KTXwriter", b"surface-rc field bake\0".to_vec()), (TABLE_KEY, table), (META_KEY, serde_json::to_vec(&meta).unwrap())] {
+    for (k, v) in [("KTXwriter", b"surface-rc field bake\0".to_vec()), (META_KEY, serde_json::to_vec(&meta).unwrap()), (PAGES_KEY, pages_kv)] {
         let n = k.len() + 1 + v.len();
         kvd.extend((n as u32).to_le_bytes());
         kvd.extend(k.as_bytes());
@@ -144,7 +143,7 @@ pub fn encode(b: &FieldBuild) -> Vec<u8> {
         type_size: 1,
         pixel_width: 9,
         pixel_height: 9,
-        pixel_depth: (b.slots.len() / 81) as u32,
+        pixel_depth: (9 * n_slots).max(1) as u32,
         layer_count: 0,
         face_count: 1,
         level_count: 1,
@@ -158,17 +157,17 @@ pub fn encode(b: &FieldBuild) -> Vec<u8> {
             sgd_byte_length: 0,
         },
     };
-    let li = LevelIndex { byte_offset: data_at as u64, byte_length: level.len() as u64, uncompressed_byte_length: (b.slots.len() * 2) as u64 };
-    let mut out = Vec::with_capacity(data_at + level.len());
+    let li = LevelIndex { byte_offset: data_at as u64, byte_length: b.frames.len() as u64, uncompressed_byte_length: (n_slots * S3 * 2) as u64 };
+    let mut out = Vec::with_capacity(data_at + b.frames.len());
     out.extend(header.as_bytes());
     out.extend(li.as_bytes());
     out.extend(dfd);
     out.extend(kvd);
-    out.extend(level);
+    out.extend(&b.frames);
     out
 }
 
-/// A field from its KTX2 file.
+/// A field from its KTX2 file (its pages left compressed).
 pub fn decode(bytes: &[u8]) -> Result<FieldBuild, String> {
     use std::io::Read;
     let r = ktx2::Reader::new(bytes).map_err(|e| format!("KTX2: {e:?}"))?;
@@ -190,42 +189,46 @@ pub fn decode(bytes: &[u8]) -> Result<FieldBuild, String> {
     if lv.len() < 2 {
         return Err(format!("{} levels", lv.len()));
     }
-    // each level's first table entry; the coarsest level stores every brick
+    // each level's first page
     let nb = dims.map(|d| (d - 1) / 8);
     let mut levels = vec![];
-    let mut nbt = 0;
+    let mut np = 0;
     for (k, l) in lv.iter().enumerate() {
-        levels.push(Level { table: nbt, range: l[0], floor: l[1] });
-        nbt += level_nb(nb, k).iter().product::<usize>();
+        levels.push(Level { page: np, range: l[0], floor: l[1] });
+        np += level_np(level_nb(nb, k)).iter().product::<usize>();
     }
-    let top = levels.last().unwrap().table;
-    let codes = kv(TABLE_KEY)?;
-    if codes.len() < nbt.div_ceil(4) {
-        return Err(format!("brick table: {} bytes for {nbt} bricks", codes.len()));
+    let pk = kv(PAGES_KEY)?;
+    if pk.len() < 4 {
+        return Err("no pages".into());
     }
-    let mut next = 0u32;
-    let table: Vec<u32> = (0..nbt)
-        .map(|k| match codes[k / 4] >> (2 * (k % 4)) & 3 {
-            0 => EMPTY_OUT,
-            1 => EMPTY_IN,
-            _ => {
-                next += 1;
-                next - 1
+    let mut raw = vec![0u8; u32::from_le_bytes(pk[..4].try_into().unwrap()) as usize];
+    ruzstd::decoding::StreamingDecoder::new(&pk[4..]).map_err(|e| format!("pages: {e}"))?.read_exact(&mut raw).map_err(|e| format!("pages: {e}"))?;
+    let (mut pages, mut codes) = (vec![], vec![]);
+    let (mut at, mut off) = (0, 0usize);
+    while at < raw.len() {
+        let kind = raw[at];
+        at += 1;
+        pages.push(match kind {
+            0 => Page { kind: EMPTY_OUT, n: 0, off, len: 0 },
+            1 => Page { kind: EMPTY_IN, n: 0, off, len: 0 },
+            2 if at + PB3 / 4 + 4 <= raw.len() => {
+                let c: Codes = raw[at..at + PB3 / 4].try_into().unwrap();
+                let len = u32::from_le_bytes(raw[at + PB3 / 4..at + PB3 / 4 + 4].try_into().unwrap());
+                at += PB3 / 4 + 4;
+                let n = c.iter().map(|&b| (0..4).filter(|i| b >> (2 * i) & 3 == 2).count() as u32).sum();
+                codes.push(c);
+                off += len as usize;
+                Page { kind: codes.len() as u32 - 1, n, off: off - len as usize, len }
             }
-        })
-        .collect();
-    let n = next as usize;
-    if table[top..].iter().any(|&e| e >= EMPTY_OUT) || hd.pixel_depth as usize != 9 * n || (hd.pixel_width, hd.pixel_height) != (9, 9) {
-        return Err(format!("{n} stored bricks (the coarsest level all of its), texture {}x{}x{}", hd.pixel_width, hd.pixel_height, hd.pixel_depth));
+            _ => return Err(format!("page {}: kind {kind}", pages.len())),
+        });
     }
+    let n: usize = pages.iter().map(|p| p.n as usize).sum();
     let level = r.levels().next().ok_or("no level")?;
-    let mut slots = vec![[0u8; 2]; n * S3];
-    let mut dec = ruzstd::decoding::StreamingDecoder::new(level.data).map_err(|e| format!("zstd: {e}"))?;
-    dec.read_exact(bytemuck::cast_slice_mut(&mut slots)).map_err(|e| format!("zstd: {e}"))?;
-    let palette: Vec<u16> = serde_json::from_value(get("palette")?).map_err(|e| format!("palette: {e}"))?;
-    if slots.iter().any(|t| t[1] as usize >= palette.len()) {
-        return Err("a palette index past the palette".into());
+    if pages.len() != np || off != level.data.len() || hd.pixel_depth as usize != (9 * n).max(1) || (hd.pixel_width, hd.pixel_height) != (9, 9) {
+        return Err(format!("{} pages of {np}, {off} bytes of frames of {}, {n} stored bricks, texture {}x{}x{}", pages.len(), level.data.len(), hd.pixel_width, hd.pixel_height, hd.pixel_depth));
     }
+    let palette: Vec<u16> = serde_json::from_value(get("palette")?).map_err(|e| format!("palette: {e}"))?;
     let field = Field {
         name: m["name"].as_str().unwrap_or_default().to_string(),
         min: v3("min")?,
@@ -238,19 +241,14 @@ pub fn decode(bytes: &[u8]) -> Result<FieldBuild, String> {
         levels,
         pal: 0,
     };
-    Ok(FieldBuild { f: field, table, slots, palette })
+    Ok(FieldBuild { f: field, pages, codes, frames: level.data.to_vec(), palette })
 }
 
-/// The GPU bytes of a field file's field (its brick slots and table), from its header.
+/// The bytes of a field file's slots decoded (all of its pages resident), from its header.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn gpu_bytes(bytes: &[u8]) -> Option<u64> {
     let r = ktx2::Reader::new(bytes).ok()?;
-    let meta = r.key_value_data().find(|(k, _)| *k == META_KEY)?.1;
-    let m = serde_json::from_slice::<serde_json::Value>(meta).ok()?;
-    let dims: [usize; 3] = serde_json::from_value(m.get("dims")?.clone()).ok()?;
-    let levels = m.get("levels")?.as_array()?.len();
-    let bricks: usize = (0..levels).map(|k| level_nb(dims.map(|d| (d - 1) / 8), k).iter().product::<usize>()).sum();
-    Some(r.header().pixel_depth as u64 * 81 * 2 + bricks as u64 * 4)
+    Some(r.levels().next()?.uncompressed_byte_length)
 }
 
 /// The files of `srcs`' fields, relative to the asset root (sources without triangles have none).
@@ -310,7 +308,7 @@ mod tests {
         let (a, b) = (&d.f, &s.f);
         assert_eq!((a.name.as_str(), a.min, a.h, a.dims, a.lo, a.hi, a.ctr, a.rad), (b.name.as_str(), b.min, b.h, b.dims, b.lo, b.hi, b.ctr, b.rad));
         assert_eq!(a.levels, b.levels);
-        assert_eq!((&d.table, &d.slots, &d.palette), (&s.table, &s.slots, &s.palette));
+        assert_eq!((&d.pages, &d.codes, &d.frames, &d.palette), (&s.pages, &s.codes, &s.frames, &s.palette));
         // the sparse field reads the shapes' distance: inside the cube, on its face, outside near and far; beyond the
         // band within about a voxel of the level whose band reaches the distance
         let mut lib = FieldLib::default();
@@ -328,7 +326,17 @@ mod tests {
                 assert!((got.abs() - want.abs()).abs() <= voxel && (got > 0.0) == (want > 0.0), "{p:?}: {got} is more than a voxel ({voxel}) off {want}");
             }
         }
-        println!("{} levels, {} slots for {} level-0 bricks", s.f.levels.len(), s.slots.len() / S3, s.f.dims.map(|d| (d - 1) / 8).iter().product::<usize>());
+        // from a coarser level k0, within about a voxel of that level (2^k0 h), with the sign
+        for k0 in 1..lib.fields[0].levels.len() {
+            let voxel = h * (1 << k0) as f32;
+            for (p, want) in pts {
+                let got = lib.sample_mip(0, p, k0);
+                println!("level {k0} {p:?}: {got} (want {want})");
+                assert!((got - want).abs() <= voxel.max(want.abs() / 2.0) && (want.abs() < voxel || (got > 0.0) == (want > 0.0)), "level {k0} {p:?}: {got} vs {want}");
+            }
+        }
+        let n: u32 = s.pages.iter().map(|p| p.n).sum();
+        println!("{} levels, {n} slots in {} pages for {} level-0 bricks, {} bytes of frames", s.f.levels.len(), s.pages.len(), s.f.dims.map(|d| (d - 1) / 8).iter().product::<usize>(), s.frames.len());
     }
 }
 

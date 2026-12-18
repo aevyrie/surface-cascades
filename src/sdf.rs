@@ -354,7 +354,7 @@ impl ClipPlan {
         let cpu = CpuInstanceSdf::new(lib.clone(), b.min, b.size);
         let (gpu_mb, cpu_mb) = lib.mem_mb();
         println!(
-            "SDF clipmap: voxel {h0:.3} m, {nl} levels of {CLIP_N}^3 (window {:.1} m .. {:.1} m), {} parts -> {} fields, {} instances, {} mesh movers; fields GPU {gpu_mb:.1} MB, CPU {cpu_mb:.1} MB, {:.0} ms",
+            "SDF clipmap: voxel {h0:.3} m, {nl} levels of {CLIP_N}^3 (window {:.1} m .. {:.1} m), {} parts -> {} fields, {} instances, {} mesh movers; fields {gpu_mb:.1} MB decoded, held as {cpu_mb:.1} MB, {:.0} ms",
             h0 * CLIP_N as f32,
             h0 * CLIP_N as f32 * 2f32.powi(nl as i32 - 1),
             self.n_parts,

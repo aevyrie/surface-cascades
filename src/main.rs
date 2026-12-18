@@ -8,6 +8,7 @@ mod assets;
 mod bake;
 mod clipmap;
 mod field_asset;
+mod field_pool;
 mod fields;
 mod flare;
 mod gltf_anim;

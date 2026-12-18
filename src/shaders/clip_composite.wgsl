@@ -23,7 +23,9 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: 
     let p = (vec3f(job.a.xyz * 8 + l) + .5) * h;
     var best = cap; var bmc = vec4i(-2);
     for (var k = 0; k < job.b.z; k++) {
-      var q: vec3f; let f = inst_local(c_list[job.b.y + k], p, &q); var mc: vec4i; let d = field_d(f, q, &mc);
+      // a static instance's field from the job's level (fields read at their voxel times 2^level), a mover's from 0
+      var q: vec3f; var mover: bool; let f = inst_local(c_list[job.b.y + k], p, &q, &mover);
+      var mc: vec4i; let d = field_d(f, q, select(job.a.w, 0, mover), &mc);
       if (d < best) { best = d; bmc = mc; }
     }
     var id = -1.;
