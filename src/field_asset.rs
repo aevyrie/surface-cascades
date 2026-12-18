@@ -63,6 +63,22 @@ fn bake_code() -> &'static [u8] {
 /// grid count (bake.rs ignores the others), so variants of a scene whose cameras differ share the fields the cameras
 /// are not in.
 pub fn field_key(src: &FieldSrc) -> String {
+    key_with(src, &src.mesh.tri_mat)
+}
+
+/// The material ids of `tri_mat` in order of first use.
+fn first_use(tri_mat: &[u16]) -> Vec<u16> {
+    let mut ids = vec![];
+    for &m in tri_mat {
+        if !ids.contains(&m) {
+            ids.push(m);
+        }
+    }
+    ids
+}
+
+/// The key of `src` were its triangles' materials `tri_mat`.
+fn key_with(src: &FieldSrc, tri_mat: &[u16]) -> String {
     let mut h = blake3::Hasher::new();
     let f32s = |h: &mut blake3::Hasher, v: &[f32]| {
         h.update(&(v.len() as u64).to_le_bytes());
@@ -77,8 +93,8 @@ pub fn field_key(src: &FieldSrc) -> String {
     vecs(&mut h, &m.positions);
     h.update(&(m.indices.len() as u64).to_le_bytes());
     h.update(bytemuck::cast_slice(&m.indices));
-    h.update(&(m.tri_mat.len() as u64).to_le_bytes());
-    h.update(bytemuck::cast_slice(&m.tri_mat));
+    h.update(&(tri_mat.len() as u64).to_le_bytes());
+    h.update(bytemuck::cast_slice(tri_mat));
     f32s(&mut h, &[src.h]);
     // bake.rs: a point counts in voxel floor((q - min) / h) when that is in the grid
     let (min, vh, nb) = field_grid(src).unwrap_or((Vec3::ZERO, 1.0, [0; 3]));
@@ -273,7 +289,9 @@ pub fn read(srcs: &[FieldSrc], assets: &Path) -> Result<Vec<Option<FieldBuild>>,
 }
 
 /// Native: bake and write the fields of `srcs` whose files are missing under the asset root `assets` (in parallel).
-/// Returns (files baked, files present, bytes of the files).
+/// Sources that differ only in their materials' ids (the same mesh in other colours: their triangles' ids relabelled
+/// one to one) bake once: the others' fields are that field with its palette relabelled. Returns (files written, files
+/// present, bytes of the files).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn bake_missing(srcs: &[FieldSrc], assets: &std::path::Path) -> (usize, usize, u64) {
     use rayon::prelude::*;
@@ -283,11 +301,31 @@ pub fn bake_missing(srcs: &[FieldSrc], assets: &std::path::Path) -> (usize, usiz
     if let Some((_, p)) = missing.first() {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     }
-    missing.par_iter().for_each(|(s, p)| {
-        let bytes = encode(&build_field(s).expect("a source with triangles bakes a field"));
-        // written whole under a temporary name, then renamed: a reader never sees part of a file
-        let tmp = p.with_extension("part");
-        std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, p)).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    // by shape: the key with each triangle's material replaced by its id's rank in first use
+    let mut shapes: Vec<(String, Vec<&(&FieldSrc, std::path::PathBuf)>)> = vec![];
+    for m in &missing {
+        let ids = first_use(&m.0.mesh.tri_mat);
+        let ranks: Vec<u16> = m.0.mesh.tri_mat.iter().map(|t| ids.iter().position(|i| i == t).unwrap() as u16).collect();
+        let k = key_with(m.0, &ranks);
+        match shapes.iter_mut().find(|s| s.0 == k) {
+            Some(s) => s.1.push(*m),
+            None => shapes.push((k, vec![*m])),
+        }
+    }
+    shapes.par_iter().for_each(|(_, group)| {
+        let b = build_field(group[0].0).expect("a source with triangles bakes a field");
+        let ids = first_use(&group[0].0.mesh.tri_mat);
+        for (s, p) in group {
+            let mut v = b.clone();
+            // the palette's ids, by rank, in this source's ids
+            let own = first_use(&s.mesh.tri_mat);
+            v.palette = b.palette.iter().map(|m| own[ids.iter().position(|i| i == m).unwrap()]).collect();
+            v.f.name = s.mesh.name.clone();
+            let bytes = encode(&v);
+            // written whole under a temporary name, then renamed: a reader never sees part of a file
+            let tmp = p.with_extension("part");
+            std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, p)).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        }
     });
     let bytes = todo.iter().map(|(_, p)| std::fs::metadata(p).map_or(0, |m| m.len())).sum();
     (missing.len(), todo.len() - missing.len(), bytes)
