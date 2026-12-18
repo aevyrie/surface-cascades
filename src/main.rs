@@ -145,7 +145,7 @@ fn parse_args(raw: Vec<String>) -> Args {
             "--pitch" => o.pitch = Some(num(&mut it, "--pitch")),
             "--dist" => o.dist = Some(num(&mut it, "--dist")),
             "--shot" => o.shot = it.next(),
-            "--frames" => o.frames = num(&mut it, "--frames"),
+            "--frames" => { o.frames = num(&mut it, "--frames"); o.frames_set = true; }
             "--headless-res" => {
                 let v: String = num(&mut it, "--headless-res");
                 let (w, h) = v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).expect("--headless-res WxH");
@@ -225,7 +225,8 @@ fn parse_args(raw: Vec<String>) -> Args {
                      [--ref-scale f] [--ref-budget ms] [--ref-samples n] [--ref-depth n] [--ref-jitter 0|1]\n  \
                      [--bench secs|all [--bench-sec secs]]   (camera path benchmark: summary + bench/history.jsonl, exit)\n  \
                      [--bake-fields [scene ...]]   (bake the clipmap's per-mesh fields into assets/scenes/fields, exit)\n  \
-                     [--shot out.png [--frames n]]   (screenshot after n frames, print GPU timings, exit; a .shots file: a list of shots in one run)
+                     [--shot out.png [--frames n]]   (screenshot after n frames, print GPU timings, exit; a .shots file: a list of shots in one run;
+                     --frames n alone: run n frames, print GPU timings, exit)
                      [--headless-res WxH] [--watchdog s]   (scripted runs: output size; seconds without a frame before failing)\n  \
                      [--label name]   (scripted runs: a short name in the GPU queue, default \"<scene> timing\" or \"<scene> render\")",
                     keys.join("|")

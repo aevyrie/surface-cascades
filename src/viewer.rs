@@ -428,20 +428,24 @@ impl ViewPasses {
             let b = self.view_b;
             let Some((pipe, dl)) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b)) else { return };
             let (Some(pipe), Some(d0), Some(d1), Some(d2)) = (pipe.get(), dl[0].get(), dl[1].get(), dl[2].get()) else { return };
-            // the direct pass (view.wgsl DL_PASS: shaded views on the G-buffer)
+            // the direct pass (view.wgsl DL_PASS: shaded views on the G-buffer): coarse samples (every fourth pixel each
+            // way), the other samples (three per coarse cell), the pixels, each timed apart ("direct light" is the pixels)
             if f.primary == 2 && !self.sh_count && (f.debug == 0 || f.debug == 4) {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("direct light"), timestamp_writes: timer.writes(if b { "direct light B" } else { "direct light" }) });
-                pass.set_bind_group(0, &solver.g0, &[]);
-                pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
-                // coarse samples (every fourth pixel each way), the other samples (three per coarse cell), the pixels
                 let (gx, gy) = (t.res.x / 2 + 2, t.res.y / 2 + 2);
                 let (cx, cy) = (gx.div_ceil(2), gy.div_ceil(2));
-                pass.set_pipeline(&d0);
-                pass.dispatch_workgroups(cx.div_ceil(8), cy.div_ceil(8), 1);
-                pass.set_pipeline(&d1);
-                pass.dispatch_workgroups((3 * cx).div_ceil(8), cy.div_ceil(8), 1);
-                pass.set_pipeline(&d2);
-                pass.dispatch_workgroups(t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1);
+                let suf = if b { " B" } else { "" };
+                for (label, p, n) in [
+                    ("direct light coarse", d0, [cx.div_ceil(8), cy.div_ceil(8)]),
+                    ("direct light fine", d1, [(3 * cx).div_ceil(8), cy.div_ceil(8)]),
+                    ("direct light", d2, [t.res.x.div_ceil(8), t.res.y.div_ceil(8)]),
+                ] {
+                    let name = format!("{label}{suf}");
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(&name) });
+                    pass.set_pipeline(&p);
+                    pass.set_bind_group(0, &solver.g0, &[]);
+                    pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
+                    pass.dispatch_workgroups(n[0], n[1], 1);
+                }
             }
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("view"), timestamp_writes: timer.writes(if b { "view B" } else { "view" }) });
             pass.set_pipeline(&pipe);
@@ -867,6 +871,9 @@ pub struct CliOpts {
     /// save a screenshot after `frames` frames, print the GPU timings, and exit
     pub shot: Option<String>,
     pub frames: u32,
+    /// --frames given: a scripted run that ends after `frames` frames even without --shot or --bench (printing the
+    /// GPU timings)
+    pub frames_set: bool,
     pub near: Option<u32>,
     pub near_rays: Option<u32>,
     pub near_res: Option<u32>,
@@ -1549,7 +1556,17 @@ fn auto_shot(
     mut script: Local<ShotScript>,
 ) {
     use std::sync::atomic::Ordering::SeqCst;
-    let Some(path) = &cfg.opts.shot else { return };
+    let Some(path) = &cfg.opts.shot else {
+        // --frames without a shot, bench or ghost test: run that many frames, print the timings, exit
+        if cfg.opts.frames_set && cfg.opts.bench.is_none() && cfg.opts.ghost.is_none() {
+            *n += 1;
+            if *n == cfg.opts.frames {
+                print_perf(&cfg, &perf, &shared, &diags);
+                exit.write(AppExit::Success);
+            }
+        }
+        return;
+    };
     if path.ends_with(".shots") {
         return shot_script(&mut script, path, &cfg, &perf, &shared, &diags, &mut exit);
     }
