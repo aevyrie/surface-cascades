@@ -142,7 +142,10 @@ fn prepare_gi(
         let entered = gpu.enter();
         let t0 = bevy::platform::time::Instant::now();
         let solver = Solver::new(wdev, &queue, &init);
-        let view = ViewPasses::new(wdev, &queue, &solver.prelude, &solver, init.raster.as_ref(), (init.ref_opts, init.time_dep, init.diag, &init.ref_scene), init.vskip);
+        let mut view = ViewPasses::new(wdev, &queue, &solver.prelude, &solver, init.raster.as_ref(), (init.ref_opts, init.time_dep, init.diag, &init.ref_scene), init.vskip);
+        // the view pipeline for the current debug view and primary mode too, so a scripted run's GPU slot (gpu_slot,
+        // taken on a later frame) has nothing left to compile
+        view.select_pipeline(wdev, &solver, &snap.0);
         info!("GPU setup (buffers + pipeline compile): {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         let timer = GpuTimer::new(wdev, &queue, &perf.0);
         drop(entered);
