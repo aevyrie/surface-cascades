@@ -6,7 +6,8 @@
 // The alpha of 1..3 holds the cosine irradiance of the merged radiance alone ([start, inf): what the pixel's near
 // trace merges with, near_open in lookup.wgsl); it equals slot 0 except in near mode.
 // LOD: integrate only the listed probes (list.z = 1), and in near mode (list.w = 1) from the near-field tiles
-// (RN x RN per probe of level >= 1, index g - near base) instead of the merged radiance.
+// (RN x RN per probe of level >= 1, index g - near base) instead of the merged radiance. A wake list (cascade.wgsl)
+// has its count in the list buffer itself, at near.y - 1 (at most list.y).
 struct IrrU { list: vec4u, near: vec4u }   // list: offset, count, use list, near mode; near.x = near base
 @group(1) @binding(0) var<storage, read_write> irr_out: array<vec4f>;
 @group(1) @binding(1) var<uniform> iu: IrrU;
@@ -21,7 +22,8 @@ fn irr_src(base: i32, near: bool, i: i32) -> vec3f {
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   var g = i32(flat_id(gid, nwg));
   if (iu.list.z != 0u) {
-    if (u32(g) >= iu.list.y) { return; }
+    var cnt = iu.list.y; if (iu.near.y != 0u) { cnt = min(work[iu.near.y - 1u], cnt); }
+    if (u32(g) >= cnt) { return; }
     g = i32(work[iu.list.x + u32(g)] >> 1u);
   } else if (g >= lvl.num.y) { return; }
   let lv = entry_of(g);

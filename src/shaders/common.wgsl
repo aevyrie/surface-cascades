@@ -57,10 +57,10 @@ fn hit_albedo(mat: Material, n: vec3f, rd: vec3f) -> vec3f {
 // Probe contribution marks (solver.rs, lod.rs): a pass with g_mark set stamps every probe it reads with this frame's
 // LOD frame number (frame.lod2.w); the CPU reads the stamps back to tell which probes reach the image.
 // Per probe k: [4k] read for a visible pixel (g_mark 1), [4k+1] read at a hit of such a probe (g_mark 2), [4k+2]
-// its merged radiance changed. Then per slice u (64 directions of a probe, lvl.c[lv].w = the level's first slice):
-// [4N + 4u] the slice changed, [4N + 4u + 1] probes it reads (merge parents, or at its hits) changed: stamp << 8 |
-// the fraction of its reads that did (×255), [4N + 4u + 2] its total luminance (fixed point), [4N + 4u + 3] its
-// total when last marked changed (cascade.wgsl).
+// its merged radiance changed. Then per slice u (64 directions of a probe, lvl.c[lv].w = the level's first slice),
+// on the GPU only (cascade.wgsl): [4N + 4u] the stamp of its last update, [4N + 4u + 1] the stamp it is queued to
+// run at from the wake lists (0: none), [4N + 4u + 2] its total luminance (fixed point), [4N + 4u + 3] its total
+// when it last counted as changed.
 // Only own changes wake readers, so a wake doesn't feed back on itself.
 // [4k + 3] of a level-0 probe: which lights it proved blocked; then, after the slices, VIS_WORDS per probe (vis_at(k, j);
 // light_vis.wgsl): 0 the frame its blocked bits were tested (level 0), 1 and 2 the frames its shadow factors of the
@@ -73,14 +73,17 @@ const VIS_WORDS: i32 = 14;
 fn vis_at(k: i32, j: i32) -> i32 { return lvl.num.w - 4 - VIS_WORDS * lvl.a[0].w + VIS_WORDS * (k - lvl.a[0].z) + j; }
 @group(0) @binding(18) var<storage, read_write> g_need: array<u32>;   // [0, lvl.num.w): need stamps; then the cell index (g_index)
 var<private> g_mark: u32 = 0u;
-// cascade pass: count reads, and reads of probes that changed in the last two completed frames (not this one: whether
-// the reader runs before or after the probe's own update this frame would decide it)
+// cascade pass: count reads, and reads of probes that changed since the reader's slice last updated (g_since, the
+// stamp of that update). A merge parent changed in that frame had run before it (dependency waves) and was merged
+// then (merge = true: only later changes count); a probe read at a hit is read through last frame's irradiance, so its
+// change in that frame was not seen yet and counts.
 var<private> g_watch: bool = false;
+var<private> g_since: u32 = 0u;
 var<private> g_reads: u32 = 0u;
 var<private> g_creads: u32 = 0u;
-fn watch_read(k: i32) {
-  let s = g_need[4 * k + 2]; let F = u32(frame.lod2.w);
-  if (g_watch) { g_reads += 1u; if (s < F && s + 2u >= F) { g_creads += 1u; } }
+fn watch_read(k: i32, merge: bool) {
+  let s = g_need[4 * k + 2];
+  if (g_watch) { g_reads += 1u; if (s != 0u && (s > g_since || (s == g_since && !merge))) { g_creads += 1u; } }
 }
 // All levels concatenated (see solver.rs): cell -> global probe index, probe pos/nrm, probe data (5 per probe).
 fn g_index(i: i32) -> i32 { return bitcast<i32>(g_need[lvl.num.w + i]); }

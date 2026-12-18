@@ -9,13 +9,16 @@
 //! space). The stamps come back a few frames later and spread to each probe's linker parents, per class. Probes with
 //! neither stamp in the last HOLD frames update V times slower, bounce-only probes V/4 times slower; a probe that
 //! becomes needed again updates next, ahead of the periodic sets. Only direct probes mark their hits.
-//! Change: probes are scheduled in slices (units_per_probe). A slice whose merged luminance moved by > 2% of its
-//! whole probe's (cascade.wgsl), in one update or since it was last marked, in the last HOLD frames gets period
-//! min(P, LATENCY) (LATENCY if no pixel reads it); other slices keep P. A slice that read changed probes (merge
-//! parents, or at its hits) is woken and gets the same period. Neither is slowed for visibility: light still building
-//! through a bounce chain reaches what is visible through probes no pixel reads. One rule covers lights, movers, time
-//! and bounce feedback: each shows up as a change in the probes it reaches, and wakes their readers, until a refresh
-//! moves a slice by less than the threshold and the chain stops.
+//! Change (on the GPU, cascade.wgsl): probes are scheduled in slices (units_per_probe). A slice whose update moved its
+//! luminance by more than CHANGE_REL of its share of the probe, in that update or since it last counted as changed, or
+//! that read probes which changed since its previous update (merge parents, or at its hits), queues itself for the
+//! next frame of its LATENCY round-robin slot, in a list the solver dispatches with the slice's level that frame (the
+//! wake lists, `wake_args.wgsl`); the CPU schedule below sets the level periods, the visibility slowdowns and how many
+//! slices each wake list may run. So a change is taken up from the frame it happens, with no readback in between, and
+//! is not slowed for visibility: light still building through a bounce chain reaches what is visible through probes no
+//! pixel reads. One rule covers lights, movers, time and bounce feedback: each shows up as a change in the probes it
+//! reaches, and wakes their readers, until a refresh moves a slice by less than the threshold and the chain stops; a
+//! still scene queues nothing.
 //! A slice updates at its deadline only: its trace is deterministic (no rotating samples), so refreshing a slice
 //! whose inputs did not change repeats its last result.
 //! Moving objects (`mark_moved`): the texels whose ray over its interval can meet an object that moved since the last
@@ -26,8 +29,12 @@
 //! wait, so under load an entry's periods stretch as a whole and the same slice of every probe still updates on the
 //! same tick. Fresh probes (new cells, newly active) and the texels a moving object reaches always run: fresh probes'
 //! seam codes and history are invalid until they trace, and their readers merge them. Probes that became needed again
-//! come next (held until admitted), then the entries' periodic sets, stalest first (finer levels first among equals);
-//! an entry left out for STARVE frames is admitted over the budget.
+//! come next (held until admitted), with the slices queued in the wake lists (finer levels first: an entry's wake list
+//! is granted as many slices as its slot held when last read back, `wake_dem`, as far as the budget goes), then the
+//! entries' periodic sets, stalest first (finer levels first among equals); an entry left out for STARVE frames is
+//! admitted over the budget. Budget left over after the periodic sets extends the wake grants, so when everything
+//! fits nothing queued is cut. A wake list runs its first `LodWork::wake` slices; the rest wait for their next change
+//! or their periodic deadline.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -35,8 +42,9 @@ use std::sync::Arc;
 /// a probe counts as needed if stamped within HOLD frames of the newest stamp read back (covers the 2×2 pixel
 /// rotation; measured in the readback's own frames, so readback latency doesn't matter)
 const HOLD: u32 = 16;
-/// latency target: a probe whose inputs changed updates within this many frames
-const LATENCY: u32 = 4;
+/// latency target: a slice whose inputs changed updates within this many frames (cascade.wgsl LATENCY; the solver
+/// keeps LATENCY + 1 wake lists)
+pub const LATENCY: u32 = 4;
 /// most texels per slice: one compute workgroup (cascade.wgsl) holds whole slices
 const SLICE: u32 = 64;
 /// Texels per sub-unit: what a moving object updates (mark_moved), a run of consecutive texels within a slice.
@@ -76,10 +84,8 @@ pub struct LodGrid {
     /// latest contribution stamps (LOD frame + 1): direct, bounce; and whether the probe counted as needed last frame
     seen: Vec<[u32; 2]>,
     was_need: Vec<bool>,
-    /// slices per probe; per slice: latest changed and woken stamps (woken: stamp << 8 | fraction of its reads that
-    /// changed, ×255), and the LOD frame of its last update
+    /// slices per probe; per slice the LOD frame of its last update
     upl: u32,
-    useen: Vec<[u32; 2]>,
     upd: Vec<u32>,
     /// the LOD frame + 1 a moving object last came within reach (mark_moved): per probe of its near field, per sub-unit
     /// (SUB_TEXELS texels; sub_pp per probe) of its rays
@@ -94,9 +100,6 @@ pub struct LodGrid {
     /// probes scheduled as needed / not needed on the last frame (stats)
     pub n_need: usize,
     pub n_direct: usize,
-    /// probes known to be changing (stamped), scheduled or not
-    pub n_changed: usize,
-    pub n_woken: usize,
 }
 
 /// chunk edge in cells
@@ -166,15 +169,19 @@ pub struct Lod {
     /// per entry: its round-robin clock (ticks when its periodic set is admitted) and the LOD frame of its last tick
     clock: Vec<u32>,
     last_tick: Vec<u32>,
+    /// per entry: the slices queued in its wake list in the slot last read back (one frame's demand)
+    wake_dem: Vec<u32>,
 }
 
 /// Per-frame work: per level a segment (offset, count) of (slice << 2 | needed << 1 | fresh) entries in `list` (slice
 /// = probe · slices per probe + slice; level 0 has one per probe), then per level a segment of sub-unit entries
 /// (sub-unit << 2 | needed << 1 | fresh; sub-unit = probe · sub-units per probe + sub-unit, of SUB_TEXELS texels),
 /// then the level-0 irradiance entries (global index << 1), then near-field entries for levels >= 1 (global index << 1).
-/// `texels`: the cascade texels listed.
+/// `texels`: the cascade texels listed, and the wake lists' expected (their demand within the grants). `wake`: per
+/// entry the most slices its wake list runs this frame.
 pub struct LodWork {
     pub texels: u64,
+    pub wake: Vec<u32>,
     /// the value shaders stamp into the contribution marks this frame
     pub stamp: u32,
     pub seg: Vec<(u32, u32)>,
@@ -215,7 +222,6 @@ impl Lod {
                     seen: vec![[0; 2]; n],
                     was_need: vec![true; n],
                     upl,
-                    useen: vec![[0; 2]; n * upl as usize],
                     upd: vec![0; n * upl as usize],
                     near_forced: vec![0; n],
                     sub_forced: vec![],
@@ -225,8 +231,6 @@ impl Lod {
                     shell: None,
                     n_need: 0,
                     n_direct: 0,
-                    n_changed: 0,
-                    n_woken: 0,
                 }
             })
             .collect();
@@ -239,7 +243,7 @@ impl Lod {
                 children[*p].push(e);
             }
         }
-        Self { grids, nls, parent, children, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, clock: vec![0; n], last_tick: vec![0; n] }
+        Self { grids, nls, parent, children, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, clock: vec![0; n], last_tick: vec![0; n], wake_dem: vec![0; n] }
     }
 
     /// Probe rings: the parent links of entry e's slots in `ks` changed (`links`: all of its links).
@@ -273,7 +277,6 @@ impl Lod {
             g.last_act[k] = -9;
             g.seen[k] = [0; 2];
             g.was_need[k] = true;
-            g.useen[k * upl..(k + 1) * upl].fill([0; 2]);
             g.upd[k * upl..(k + 1) * upl].fill(0);
             g.near_forced[k] = 0;
             let spp = g.sub_pp as usize;
@@ -480,14 +483,16 @@ impl Lod {
         }
     }
 
-    /// Fold read-back stamps in (4 per probe by global probe index, then 4 per slice), then spread the contribution
-    /// stamps to linker parents.
+    /// Fold read-back stamps in (4 per probe by global probe index), then spread the contribution stamps to linker
+    /// parents. After the probes' words: per level entry the slices its wake list's slot queued (wake_dem).
     pub fn apply_marks(&mut self, stamps: &[u32], bases: &[u32], n_probes: u32) {
-        let (pr, sl) = stamps.split_at((4 * n_probes as usize).min(stamps.len()));
-        // stamps: a probe's words 0-2 (word 3 is the light visibility cache), a slice's changed and woken words
-        let newest = pr.chunks(4).map(|p| p.iter().take(3).copied().max().unwrap_or(0)).max().unwrap_or(0).max(sl.chunks(4).map(|s| s[0].max(s.get(1).map_or(0, |w| w >> 8))).max().unwrap_or(0));
+        let pr = &stamps[..(4 * n_probes as usize).min(stamps.len())];
+        for (d, &c) in self.wake_dem.iter_mut().zip(&stamps[pr.len()..]) {
+            *d = c;
+        }
+        // a probe's words 0-2 (word 3 is the light visibility cache)
+        let newest = pr.chunks(4).map(|p| p.iter().take(3).copied().max().unwrap_or(0)).max().unwrap_or(0);
         self.ref_stamp = self.ref_stamp.max(newest);
-        let mut ub = 0usize;
         for (i, g) in self.grids.iter_mut().enumerate() {
             let b = bases[i] as usize;
             for (k, s) in g.seen.iter_mut().enumerate() {
@@ -495,12 +500,6 @@ impl Lod {
                     s[c] = s[c].max(pr.get(4 * (b + k) + c).copied().unwrap_or(0));
                 }
             }
-            for (u, s) in g.useen.iter_mut().enumerate() {
-                for c in 0..2 {
-                    s[c] = s[c].max(sl.get(4 * (ub + u) + c).copied().unwrap_or(0));
-                }
-            }
-            ub += g.useen.len();
         }
         for i in 0..self.grids.len().saturating_sub(1) {
             let Some(pi) = self.parent[i] else { continue };
@@ -523,14 +522,12 @@ impl Lod {
 
     /// This frame's work list. `bases[i]` = global index of level i's first probe; `near_base` = bases[1].
     /// `vis` = slow-down of probes that reach no visible pixel (0 = off). `budget`: the most cascade texels to list
-    /// beyond fresh probes and moved texels (None: every due slice).
+    /// beyond fresh probes and moved texels, the wake lists' included (None: every due slice, wake lists uncut).
     pub fn schedule(&mut self, rr: u32, rate: f32, vis: u32, bases: &[u32], budget: Option<u64>) -> LodWork {
         let frame = self.frame;
         self.frame = self.frame.wrapping_add(1);
         let stamp = frame + 1;
         let horizon = self.ref_stamp.saturating_sub(HOLD);
-        // without stamps (contribution scheduling off, or none read back yet) nothing is known to be settled
-        let tracked = vis > 0 && self.ref_stamp > 0;
         let n = self.grids.len();
         // Per entry, by class: Run, always listed (fresh probes; the sub-units a moving object reached and the near
         // fields it reached, in slices not otherwise listed); Pend, probes needed again; Tick, the periodic set due at
@@ -550,8 +547,6 @@ impl Lod {
             let clock = self.clock[i];
             g.n_need = 0;
             g.n_direct = 0;
-            g.n_changed = 0;
-            g.n_woken = 0;
             let sps = g.sub_pp / g.upl;
             for t in 0..g.n_act {
                 let (f, k) = (g.flags[t], g.act[t]);
@@ -594,27 +589,17 @@ impl Lod {
                 }
                 let base = if f == 2 { pf } else { p };
                 let mut first_due = false;
+                // the level's period, slowed where no pixel reads the probe (a changing slice also runs from the wake
+                // lists, cascade.wgsl, on the LATENCY deadline whatever this period)
+                let per = if !need {
+                    (base * vis).min(32.max(base))
+                } else if !direct {
+                    (base * (vis / 4).max(1)).min(16.max(base))   // bounce sources: in between
+                } else {
+                    base
+                };
                 for u in k * g.upl..(k + 1) * g.upl {
-                    let us = g.useen[u as usize];
-                    let changed = tracked && us[0] > horizon;
-                    // woken: some of its reads (merge parents, hits) saw a change
-                    let woken = tracked && us[1] >> 8 > horizon && us[1] & 255 > 0;
-                    g.n_changed += changed as usize;
-                    g.n_woken += woken as usize;
                     let e = u << 2 | flags;
-                    let mut per = if changed || woken {
-                        // the latency target; faster (level 0's every tick) only where a pixel reads it
-                        if need { base.min(LATENCY) } else { LATENCY }
-                    } else {
-                        base
-                    };
-                    if changed || woken {
-                        // light still building through it reaches what is visible: no slowdown
-                    } else if !need {
-                        per = (per * vis).min(32.max(per));
-                    } else if !direct {
-                        per = (per * (vis / 4).max(1)).min(16.max(per));   // bounce sources: in between
-                    }
                     // ticks since its last update
                     let age = clock.wrapping_sub(g.upd[u as usize]);
                     // deadline: its round-robin slot on the entry's clock, or overdue
@@ -635,20 +620,26 @@ impl Lod {
                 g.flags[t] &= !1; // fresh only on its first frame
             }
         }
-        // admission: Run, then Pend (finer levels first), then the Tick sets, stalest entry first; each class of an
-        // entry is admitted whole (Tick: its clock ticks) or held
+        // admission: Run, then Pend and the wake lists (finer levels first), then the Tick sets, stalest entry first;
+        // each class of an entry is admitted whole (Tick: its clock ticks) or held; a wake list is granted its demand,
+        // or what of it fits
         let cost = |g: &LodGrid, c: &Class| c.slices.len() as u64 * g.ut as u64;
         let mut used: u64 = self.grids.iter().zip(&run).map(|(g, c)| cost(g, c) + c.sub.len() as u64 * SUB_TEXELS as u64).sum();
         let cap = budget.unwrap_or(u64::MAX);
         let mut by_level: Vec<usize> = (0..n).collect();
         by_level.sort_by_key(|&i| (i % self.nls, i));
         let mut take_pend = vec![false; n];
+        let mut wake = vec![0u32; n];
         for &i in &by_level {
-            let c = cost(&self.grids[i], &pend[i]);
+            let g = &self.grids[i];
+            let c = cost(g, &pend[i]);
             if c > 0 && used + c <= cap {
                 used += c;
                 take_pend[i] = true;
             }
+            let (ut, all) = (g.ut.max(1) as u64, g.pos.len() as u64 * g.upl as u64);
+            wake[i] = (self.wake_dem[i] as u64).min(all).min(cap.saturating_sub(used) / ut) as u32;
+            used += wake[i] as u64 * ut;
         }
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|&i| (std::cmp::Reverse(frame.wrapping_sub(self.last_tick[i])), i % self.nls, i));
@@ -661,11 +652,21 @@ impl Lod {
                 take_tick[i] = true;
             }
         }
+        // the wake grants: the demand admitted above, as charged, then what budget is left (a slot can hold more than
+        // the last one read back), up to every slice of the entry
+        let mut texels: u64 = self.grids.iter().zip(&wake).map(|(g, &w)| w as u64 * g.ut as u64).sum();
+        for &i in &by_level {
+            let g = &self.grids[i];
+            let ut = g.ut.max(1) as u64;
+            let all = g.pos.len() as u64 * g.upl as u64;
+            let more = (cap.saturating_sub(used) / ut).min(all.saturating_sub(wake[i] as u64));
+            used += more * ut;
+            wake[i] = (wake[i] as u64 + more).min(u32::MAX as u64) as u32;
+        }
         // per entry: the slices listed, the sub-units (sorted: a probe's are consecutive) and the moved near fields
         let mut slices: Vec<Vec<u32>> = vec![vec![]; n];
         let mut subs: Vec<Vec<u32>> = vec![vec![]; n];
         let mut nears: Vec<Vec<u32>> = vec![vec![]; n];
-        let mut texels = 0u64;
         for i in 0..n {
             let g = &mut self.grids[i];
             let clock = self.clock[i];
@@ -745,7 +746,7 @@ impl Lod {
             }
         }
         let near = (near0, list.len() as u32 - near0);
-        LodWork { texels, stamp, seg, sub, irr, near, list }
+        LodWork { texels, wake, stamp, seg, sub, irr, near, list }
     }
 
     pub fn reset(&mut self) {
@@ -763,7 +764,9 @@ impl Lod {
 /// slot is in flight).
 pub struct NeedReadback {
     slots: Vec<(wgpu::Buffer, Arc<AtomicU8>)>,
+    /// bytes of stamps, then of extra words (copy_extra) after them
     size: u64,
+    extra: u64,
     /// copy this frame (set by the solver when contribution scheduling is on)
     pub want: bool,
 }
@@ -774,29 +777,44 @@ const MAPPING: u8 = 2;
 const MAPPED: u8 = 3;
 
 impl NeedReadback {
-    pub fn new(device: &wgpu::Device, n: u32) -> Self {
-        let size = (n as u64 * 4).max(16);
+    /// `n` stamp words, then `extra` words (copy_extra).
+    pub fn new(device: &wgpu::Device, n: u32, extra: u32) -> Self {
+        let (size, extra) = (n as u64 * 4, extra as u64 * 4);
         let slots = (0..3)
             .map(|_| {
                 let b = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("probe need readback"),
-                    size,
+                    size: (size + extra).max(16),
                     usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
                 (b, Arc::new(AtomicU8::new(FREE)))
             })
             .collect();
-        Self { slots, size, want: false }
+        Self { slots, size, extra, want: false }
     }
 
-    pub fn copy(&self, enc: &mut wgpu::CommandEncoder, src: &wgpu::Buffer) {
+    /// Copy the stamps from `src` into a free slot, if any (its extra words cleared); returns the slot for copy_extra.
+    pub fn copy(&self, enc: &mut wgpu::CommandEncoder, src: &wgpu::Buffer) -> Option<usize> {
         if !self.want {
-            return;
+            return None;
         }
-        if let Some((b, st)) = self.slots.iter().find(|(_, st)| st.load(Ordering::Acquire) == FREE) {
+        let s = self.slots.iter().position(|(_, st)| st.load(Ordering::Acquire) == FREE)?;
+        let (b, st) = &self.slots[s];
+        if self.size > 0 {
             enc.copy_buffer_to_buffer(src, 0, b, 0, self.size);
-            st.store(COPIED, Ordering::Release);
+        }
+        if self.extra > 0 {
+            enc.clear_buffer(b, self.size, Some(self.extra));
+        }
+        st.store(COPIED, Ordering::Release);
+        Some(s)
+    }
+
+    /// Copy the extra words from `src` at byte `offset` into the slot `copy` returned, later in the same encoder.
+    pub fn copy_extra(&self, enc: &mut wgpu::CommandEncoder, slot: usize, src: &wgpu::Buffer, offset: u64) {
+        if self.extra > 0 {
+            enc.copy_buffer_to_buffer(src, offset, &self.slots[slot].0, self.size, self.extra);
         }
     }
 
@@ -810,7 +828,8 @@ impl NeedReadback {
         }
     }
 
-    /// The newest mapped stamps, if any (older mapped slots are released).
+    /// The newest mapped stamps (by their stamp words), with the extra words after them, if any (older mapped slots
+    /// are released).
     pub fn take(&mut self) -> Option<Vec<u32>> {
         let mut out = None;
         for (b, st) in &self.slots {
@@ -819,7 +838,8 @@ impl NeedReadback {
             }
             if let Ok(v) = b.slice(..).get_mapped_range() {
                 let s: Vec<u32> = bytemuck::cast_slice(&v).to_vec();
-                if out.as_ref().is_none_or(|o: &Vec<u32>| s.iter().max() > o.iter().max()) {
+                let n = self.size as usize / 4;
+                if out.as_ref().is_none_or(|o: &Vec<u32>| s[..n].iter().max() > o[..n].iter().max()) {
                     out = Some(s);
                 }
             }
@@ -889,5 +909,20 @@ mod tests {
         assert_eq!((w.seg[0].1, w.seg[1].1), (10, 0));
         let w = lod.schedule(0, 2.0, 0, &[0, 10], Some(10 * 16));
         assert_eq!((w.seg[0].1, w.seg[1].1), (0, 5), "level 1 waited longer: its set (5 · 32 texels) goes first");
+    }
+
+    /// Wake lists are granted the demand last read back ahead of the periodic sets, then whatever budget is left, up
+    /// to every slice of the entry.
+    #[test]
+    fn budget_grants_wake_demand_before_periodic_sets() {
+        let mut lod = two_levels();
+        lod.schedule(0, 2.0, 0, &[0, 10], None);
+        lod.wake_dem = vec![4, 3];
+        let w = lod.schedule(0, 2.0, 0, &[0, 10], Some(4 * 16 + 3 * 32));
+        assert_eq!(w.wake, vec![4, 3]);
+        assert_eq!((w.seg[0].1, w.seg[1].1), (0, 0), "the periodic sets wait");
+        assert_eq!(w.texels, 4 * 16 + 3 * 32);
+        let w = lod.schedule(0, 2.0, 0, &[0, 10], None);
+        assert_eq!(w.wake, vec![10, 10], "without a budget nothing queued is cut");
     }
 }

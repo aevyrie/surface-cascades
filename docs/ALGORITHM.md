@@ -292,9 +292,13 @@ reads update less often. Each probe is scheduled in slices of its directions: at
 2ⁱ slices per level-i probe (its period at rate 2).
 The round-robin slot puts the same slice of every probe of a level on the same frame, so each frame refreshes an
 even share of every probe: neighbouring probes never differ in age, which under changing light would show as a
-probe-scale pattern moving from frame to frame. A slice whose luminance changed, or whose inputs changed, is
-refreshed within a 4-frame deadline, whether or not a visible pixel reads it (bounce light building through
-probes no pixel reads reaches the ones that are read), the rest at their level's rate. A moving object updates what it reaches in
+probe-scale pattern moving from frame to frame. A slice whose luminance changed (by more than 0.2% of its own or of
+its probe's mean slice, in one update or by drift since it last changed), or that read probes changed since its
+previous update, is refreshed within a 4-frame deadline, whether or not a visible pixel reads it (bounce light
+building through probes no pixel reads reaches the ones that are read), the rest at their level's rate. The GPU
+decides this as the slice runs: it queues the slice in the wake list of the frame its deadline slot comes up, and
+that frame runs the list with the slice's level (indirect dispatches sized on the GPU), so a change is taken up
+without a readback, and a still scene queues nothing. A moving object updates what it reaches in
 the frame it moves: per mover that moved, a sphere holding it at both poses (its bounding sphere grown by how far
 any of its points moved) marks the texels of every active probe whose thin ray passes through it within the ray's
 interval (tested exactly, after cone tests per slice and per run of 8 texels), and the near field of a probe whose
@@ -309,7 +313,10 @@ near field) have a fixed GPU time per frame, 6 ms: the measured time per texel (
 the texels listed) converts it to a texel budget, and the entries' due work is admitted in order until it is spent.
 Fresh probes (cells that entered a window, probes newly in LOD range) and the texels a moving object reaches always
 run: fresh probes' seam codes and history are invalid until they trace, and other probes merge them. Probes needed again come
-next, finer levels first, then each entry's periodic set due at its next tick, the entry that waited longest first.
+next, finer levels first, each entry with the slices queued in its wake list (as many as its last wake list read
+back held, while the budget lasts), then each entry's periodic set due at its next tick, the entry that waited
+longest first. Budget left after the periodic sets raises the wake lists' limits, so queued slices are cut only
+under load; a cut slice waits for its next change or its periodic deadline.
 A periodic set runs whole or waits, and the clock ticks only when it runs, so under load an entry's periods stretch
 as a whole and the same slice of every probe still updates on the same tick; an entry that waited 32 frames runs
 over the budget. When everything due fits, the schedule is the nominal one. Level entries update top-down in dependency waves: an entry runs after the entry it merges

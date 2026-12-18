@@ -48,7 +48,7 @@ fn cell_k(lv: i32, c0: vec3i) -> i32 {
 fn cell_probe(lv: i32, c0: vec3i) -> i32 {
   let k = cell_k(lv, c0);
   if (g_mark != 0u && k >= 0) { g_need[4 * k + i32(g_mark) - 1] = u32(frame.lod2.w); }
-  if (k >= 0) { watch_read(k); }
+  if (k >= 0) { watch_read(k, false); }
   return k;
 }
 fn probe_data(g: i32, i: i32) -> vec4f { return g_irr[g * 5 + i]; }

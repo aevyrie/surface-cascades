@@ -4,7 +4,9 @@
 // (box average of the level's r/RN x r/RN texels for that direction). The irradiance pass (near mode) then
 // integrates these tiles into the probe's data instead of its merged radiance.
 const RN: u32 = 8u;
-struct NearU { list: vec4u }   // offset, count, near base (first global probe of level 1), -
+// offset, count, near base (first global probe of level 1), and for a wake list (cascade.wgsl) the index + 1 of its
+// count in the list buffer (at most list.y)
+struct NearU { list: vec4u }
 @group(1) @binding(0) var<uniform> nu: NearU;
 @group(1) @binding(1) var<storage, read> work: array<u32>;   // global probe << 1
 @group(1) @binding(2) var<storage, read_write> near_out: array<vec4f>;
@@ -12,7 +14,8 @@ struct NearU { list: vec4u }   // offset, count, near base (first global probe o
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let i = flat_id(gid, nwg);
-  let t = i / (RN * RN); let on = t < nu.list.y;
+  var cnt = nu.list.y; if (nu.list.w != 0u) { cnt = min(work[nu.list.w - 1u], cnt); }
+  let t = i / (RN * RN); let on = t < cnt;
   var L = vec3f(0.); var o = 0u;
   if (on) {
     let j = i % (RN * RN); let uv = vec2u(j % RN, j / RN);

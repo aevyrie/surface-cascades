@@ -11,9 +11,12 @@
 // blend is in place (each invocation owns its texel; the upper level was written by an earlier dispatch).
 // One dispatch runs a dependency wave (solver.rs): the level entries whose parent entries ran in earlier waves, each
 // over its own whole workgroups from its first workgroup wg0.
-// list: offset, count, use list, texels per entry (0: a slice's; else a sub-unit's, lod.rs SUB_TEXELS)
+// list: offset, count, mode (0: every probe, 1: the work list, 2: this frame's wake list of the entry, count at most
+// list.y), texels per entry (0: a slice's; else a sub-unit's, lod.rs SUB_TEXELS)
 struct Casc { lv: i32, ulv: i32, has_upper: u32, wg0: u32, list: vec4u }
-struct Wave { n: vec4u, seg: array<Casc, 32> }   // n.x = segments (two per level entry: 2 MAX_STACKS)
+// n.x = segments (two per level entry: 2 MAX_STACKS); y, z, w: the wake buffer's lists start, words per slot of lists,
+// words per slot of counters (wake_hdr, wake_list)
+struct Wave { n: vec4u, seg: array<Casc, 32> }
 struct ParentLink { idx: array<vec4i, 2>, w: array<vec4f, 2> }
 @group(1) @binding(0) var<uniform> wave: Wave;
 var<private> casc: Casc;   // this workgroup's level entry
@@ -21,6 +24,15 @@ var<private> casc: Casc;   // this workgroup's level entry
 @group(1) @binding(2) var<storage, read_write> c_rad: array<vec2u>;   // all levels, rgba16f with the seam code as alpha
 // LOD work list (per level a segment of (probe << 2) | needed << 1 | fresh); unused when casc.list.z == 0
 @group(1) @binding(3) var<storage, read> work: array<u32>;
+// Wake lists (solver.rs): WAKE_SLOTS slots, slot T % WAKE_SLOTS run in frame T. A slot's counters (wake_hdr): one per
+// level entry, then the level-0 probes and the coarse probes whose wake run needs their irradiance or near field; its
+// lists (wake_list): per entry from its first slice (lvx.c[lv].w) the slice entries ((slice << 2) | needed << 1),
+// then the irradiance probes, then the near-field probes (global probe << 1).
+@group(1) @binding(4) var<storage, read_write> wake: array<atomic<u32>>;
+const LATENCY: u32 = 4u;   // = lod.rs LATENCY
+const WAKE_SLOTS: u32 = 5u;   // LATENCY + 1: a slot is never filled while it is run
+fn wake_hdr(slot: u32) -> u32 { return slot * wave.n.w; }
+fn wake_list(slot: u32) -> u32 { return wave.n.y + slot * wave.n.z; }
 // Seam code of a texel of a level entry above a stack's level 0: the seam of length l its children's merge takes to its
 // start (texel()). 0 = not cached, SEAM_CLEAR = clear, c otherwise = blocked at l·(c − 1) / (SEAM_CLEAR − 2).
 const SEAM_CLEAR: u32 = 0xffffu;
@@ -64,9 +76,10 @@ fn upper_quad(pk: i32, puv: vec2u, m: u32, qn: vec3f, qs: vec3f, rq: f32, gap: f
 }
 
 const CONE_K: f32 = 0.;
-// a slice's luminance change, relative to its probe's total, that marks it as changed (well above rgba16f's 0.05%
-// rounding)
-const CHANGE_REL: f32 = .02;
+// a slice's luminance change that marks it as changed, relative to its own luminance or to the mean slice of its
+// probe, whichever is more (a dim slice's change matters by what its readers receive): half a step of an 8-bit display,
+// four times rgba16f's 0.05% rounding (the rays are deterministic: below it nothing of the inputs changed)
+const CHANGE_REL: f32 = .002;
 // highest level whose hits mark bounce sources (coarse levels' long rays would mark most of the scene)
 const BOUNCE_MARK_LV: i32 = 0;
 // per workgroup slot (a probe, or a 64-texel slice of one): Σ|Δ luminance|, Σ luminance (fixed point), reads,
@@ -83,6 +96,9 @@ var<private> g_out: vec3f;
 var<private> g_sc: u32;
 var<private> g_o: u32;
 var<private> g_hist: f32;
+// the texel's work entry with the fresh bit cleared (what a wake queues), and whether it is fresh
+var<private> g_ent: u32;
+var<private> g_fresh: bool;
 
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
@@ -118,30 +134,56 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
     atomicAdd(&w_acc[slot * 4u + 3u], g_creads);
   }
   workgroupBarrier();
-  // the slot's first texel decides for the slice: changed if its luminance moved by more than CHANGE_REL of the
-  // whole probe's (what its readers receive; the other slices' totals are their last stored ones), in this update
-  // or since it was last marked, so a dim slice or a single direction doesn't count on its own but slow drift does;
-  // woken with the fraction of its reads that changed. A sub-unit counts its own change against the same limit and
-  // leaves the slice's stored luminance (its other texels were not traced).
+  // The slot's first texel decides for the slice: changed if its luminance moved by more than the CHANGE_REL limit in
+  // this update or since it last counted as changed (so slow drift, bounce light converging in small steps, adds up).
+  // A changed slice stamps its probe, which wakes the probe's readers. A changed slice, or one that read probes
+  // changed since its previous update, queues itself in the wake list of the next frame of its LATENCY round-robin
+  // slot (once per slot). A fresh slice's history was stale: its first update sets the reference, and is no change of
+  // light. A sub-unit counts its own change against the same limit and leaves the slice's stored luminance and update
+  // stamp (its other texels were not traced).
   if (res.x > 0. && li % unit == 0u && frame.lod2.w > 0.) {
     let gk = 4u * u32(res.x - 1.);
     let su = u32(lvl.num.y) * 4u;
-    let gu = su + 4u * u32(res.y);
+    let gs = u32(res.y);
+    let gu = su + 4u * gs;
     let st = u32(frame.lod2.w);
     let part = unit != span;
     let dl = f32(atomicLoad(&w_acc[slot * 4u])); var lu = atomicLoad(&w_acc[slot * 4u + 1u]);
     if (part) { lu = g_need[gu + 2u]; } else { g_need[gu + 2u] = lu; }
-    let upl = rr / span; let u0 = u32(res.y) - (u32(res.y) - u32(lvx.c[casc.lv].w)) % upl;
+    let s0 = u32(lvx.c[casc.lv].w); let upl = rr / span; let u0 = gs - (gs - s0) % upl;
     var tot = 0.;
     for (var s = 0u; s < upl; s++) { tot += f32(g_need[su + 4u * (u0 + s) + 2u]); }
-    // drift: small steps (bounce convergence) add up against the luminance the slice had when last marked
-    let lim = CHANGE_REL * max(tot, f32(lu));
-    if (dl > lim || abs(f32(lu) - f32(g_need[gu + 3u])) > lim) {
-      g_need[gk + 2u] = st; g_need[gu] = st;
+    let lim = CHANGE_REL * max(f32(lu), tot / f32(upl));
+    var changed = false;
+    if (g_fresh) { g_need[gu + 3u] = lu; }
+    else if (dl > lim || abs(f32(lu) - f32(g_need[gu + 3u])) > lim) {
+      changed = true; g_need[gk + 2u] = st;
       if (!part) { g_need[gu + 3u] = lu; }
     }
-    let rd = atomicLoad(&w_acc[slot * 4u + 2u]); let cr = atomicLoad(&w_acc[slot * 4u + 3u]);
-    if (cr > 0u) { g_need[gu + 1u] = (st << 8u) | u32(ceil(255. * f32(cr) / f32(max(rd, 1u)))); }
+    let cr = atomicLoad(&w_acc[slot * 4u + 3u]);
+    if (!part) {
+      g_need[gu] = st;
+      let nl = u32(lvl.num.x); let cap = u32(lvx.a[casc.lv].w) * upl;
+      let T = st + LATENCY - (gs + st) % LATENCY;
+      if (!g_fresh && (changed || cr > 0u) && g_need[gu + 1u] != T) {
+        g_need[gu + 1u] = T;
+        let ws = T % WAKE_SLOTS;
+        let n = atomicAdd(&wake[wake_hdr(ws) + u32(casc.lv)], 1u);
+        if (n < cap) { atomicStore(&wake[wake_list(ws) + s0 + n], g_ent); }
+      }
+      // a slice run from the wake list: its probe's irradiance (level 0) or near field (with its first slice) follows
+      if (casc.list.z == 2u) {
+        let ws = st % WAKE_SLOTS; let N = u32(lvl.num.y); let U = wave.n.z - 2u * N;
+        let g = u32(res.x - 1.);
+        if (casc.lv % lvx.st.x == 0) {
+          let n = atomicAdd(&wake[wake_hdr(ws) + nl], 1u);
+          if (n < N) { atomicStore(&wake[wake_list(ws) + U + n], g << 1u); }
+        } else if ((gs - s0) % upl == 0u) {
+          let n = atomicAdd(&wake[wake_hdr(ws) + nl + 1u], 1u);
+          if (n < N) { atomicStore(&wake[wake_list(ws) + U + N + n], g << 1u); }
+        }
+      }
+    }
   }
 }
 
@@ -154,12 +196,26 @@ fn texel(i0: u32) -> vec2f {
   if (casc.list.z != 0u) {
     let span = select(rr / slices(r), casc.list.w, casc.list.w != 0u);   // texels per entry
     let t = i / span;
-    if (t >= casc.list.y) { return vec2f(0.); }
-    let e = work[casc.list.x + t];
-    fresh = f32(e & 1u);
+    var e = 0u;
+    if (casc.list.z == 2u) {
+      let ws = u32(frame.lod2.w) % WAKE_SLOTS;
+      if (t >= min(atomicLoad(&wake[wake_hdr(ws) + u32(casc.lv)]), casc.list.y)) { return vec2f(0.); }
+      e = atomicLoad(&wake[wake_list(ws) + u32(C.w) + t]);
+    } else {
+      if (t >= casc.list.y) { return vec2f(0.); }
+      e = work[casc.list.x + t];
+    }
+    fresh = f32(e & 1u); g_ent = e & ~1u;
       g_mark = select(0u, 2u, (e & 2u) != 0u && casc.lv % lvx.st.x <= BOUNCE_MARK_LV);   // a probe read for visible pixels: mark what its hits read
     i = (e >> 2u) * span + i % span;   // slices are consecutive within a probe
   } else if (i >= u32(A.w) * rr) { return vec2f(0.); }
+  g_fresh = fresh > 0.;
+  // the slice's last update (watch_read); a queued slice that already ran this frame (the work list, earlier in its
+  // wave) is done
+  if (g_watch) {
+    g_since = g_need[4u * u32(lvl.num.y) + 4u * (u32(C.w) + i / (rr / slices(r)))];
+    if (casc.list.z == 2u && g_since == u32(frame.lod2.w)) { return vec2f(0.); }
+  }
   // cone tracing: a direction's texel covers ~4π/r² sr, half-angle ~sqrt(π)/r; CONE_K scales it (solver.rs, CASC_CONE)
   g_cone = CONE_K * 1.7725 / f32(r);
   let k = i / rr; let j = i % rr; let uv = vec2u(j % r, j / r);
@@ -215,7 +271,7 @@ fn texel(i0: u32) -> vec2f {
         v /= len; let ts = trace(e, v, 0., len);
         if (ts >= 0.) { if (bw == 0.) { bq = e + v * ts; } bw += w; continue; }
       }
-      watch_read(ubase + pk);
+      watch_read(ubase + pk, true);
       var bt = vec3f(0.);
       let u = upper_quad(pk, puv, m, qn, qs, dq, dd - ds, q0, end, &bt);
       L += w * u.rgb;

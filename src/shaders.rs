@@ -45,6 +45,7 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "skin_vol.wgsl",
     "taa.wgsl",
     "view.wgsl",
+    "wake_args.wgsl",
 );
 
 #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
