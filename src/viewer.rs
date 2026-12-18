@@ -1437,6 +1437,15 @@ fn hud(
 }
 
 /// The perf table a scripted run prints: GPU total and per-pass ms, and the error against the reference when it runs.
+/// The machine's state over the run's GPU slots, the worst of them (gpuq's grant conditions): `NOT COMPARABLE` when
+/// the load was above the CPU count or the Mac ran on battery, as timings taken then don't compare with others.
+fn run_conditions() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    return crate::gpuq::run_conditions().map_or("unknown (no gpuq grant recorded them)".into(), |c| c.describe());
+    #[cfg(target_arch = "wasm32")]
+    return "unknown (browser)".into();
+}
+
 fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &DiagnosticsStore) {
     let res = shared.0.lock().unwrap().res;
     let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
@@ -1447,6 +1456,7 @@ fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &
     } else {
         println!("PERF mode pipelined: passes that share no resource may overlap, and each one's time then includes the other's (PERF_SERIAL=1 runs them one at a time)");
     }
+    println!("PERF conditions: {}", run_conditions());
     if std::env::var_os("PERF_TRACE").is_some() {
         for (l, a, b) in &p.trace {
             println!("TRACE  {l:<16} {a:>8.3} {b:>8.3}");
@@ -1836,6 +1846,7 @@ fn finish_bench(b: &Bench, cfg: &ViewerConfig, log: &[Vec<(String, f64)>], res: 
         }
     }
     println!("BENCH {} ({}) {}x{} {:.0} s path x{} ({} measured GPU frames, warm-up excluded)", cfg.scene_key, cfg.scene_name, res.x, res.y, b.secs, b.laps, log.len());
+    println!("BENCH conditions: {}", run_conditions());
     println!("BENCH   {:<18} {:>8} {:>8} {:>8} {:>8}", "pass (ms)", "avg", "p50", "p95", "max");
     let mut passes = serde_json::Map::new();
     for l in &labels {

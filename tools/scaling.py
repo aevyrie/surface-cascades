@@ -7,7 +7,8 @@ Per size: probes per level, probe build and SDF bake times (load), the converged
 passes, and along the camera path the GPU frame time's mean, p95 and max, with the number of frames over 16.7 ms.
 The GPU time should stay flat once the slab outgrows the coarsest level's range around the camera; load time and
 probe count grow with the area. Sizes run to city scale (4 km); a size whose run fails (out of memory, a load past
-the watchdog) is reported with the renderer's last lines, and the sweep goes on.
+the watchdog) is reported with the renderer's last lines, and the sweep goes on. A size whose runs had high load or ran on
+battery (gpuq's grant conditions) ends its line with them: its times are NOT COMPARABLE.
 """
 import os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -32,6 +33,7 @@ for n in sizes:
     build = float(re.search(r"probe build (\d+) ms", out)[1])
     bake = re.search(r"SDF bake: .*?total (\d+) ms", out)
     gpu = float(re.search(r"gpu_total_ms ([\d.]+)", out)[1])
+    frozen_cond = qgate.conditions(out)
     passes = sorted(((float(ms), l) for l, ms in re.findall(r"^PERF   (.+?)\s+([\d.]+) ms$", out, re.M)), reverse=True)[:3]
     try:
         out = qgate.run(["--scene", f"assets/scenes/{v}.glb", "--room", "main", "--hud", "0", "--flare", "0",
@@ -41,8 +43,10 @@ for n in sizes:
         print(f"plane-{n}: bench failed: {str(e)[-600:]}", flush=True)
     tot = re.search(r"^BENCH   total\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)", out, re.M)
     over = re.search(r"over 16.7 ms: (\d+) of (\d+)", out)
+    bad = [f"{k}: {c[0]}" for k, c in (("frozen", frozen_cond), (path, qgate.conditions(out) if out else ("not run", True))) if not c[1]]
     rows.append((n, probes, build, bake[1] if bake else "?", gpu, passes, tot, over))
     print(f"plane-{n}: probes [{probes}]  load: probes {build:.0f} ms, bake {bake[1] if bake else '?'} ms  "
           f"frozen {gpu:.2f} ms ({', '.join(f'{l} {ms:.1f}' for ms, l in passes)})  "
           f"{path}: mean {tot[1] if tot else '?'} p95 {tot[3] if tot else '?'} max {tot[4] if tot else '?'} ms, "
-          f"over 16.7 ms {over[1] if over else '?'} of {over[2] if over else '?'}", flush=True)
+          f"over 16.7 ms {over[1] if over else '?'} of {over[2] if over else '?'}"
+          + (f"  -- times NOT COMPARABLE ({'; '.join(bad)})" if bad else ""), flush=True)

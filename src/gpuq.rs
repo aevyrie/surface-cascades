@@ -12,6 +12,95 @@ fn addr() -> String {
     std::env::var("GPUQ_ADDR").ok().filter(|a| !a.is_empty()).unwrap_or_else(|| "127.0.0.1:47474".into())
 }
 
+/// The machine's state when a slot was granted (the daemon's `grant` event): work outside the queue (CPU load, other
+/// apps on the GPU) or battery power slows timed work, so a timing taken then doesn't compare with one taken without.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Conditions {
+    /// 1-minute load average
+    pub load: f64,
+    /// logical CPUs (the load at which every core is busy)
+    pub cpus: u32,
+    /// the GPU's mean device utilisation (%) over the few seconds before the grant (None if not sampled)
+    pub gpu_busy: Option<f64>,
+    /// more load than CPUs
+    pub high: bool,
+    /// on battery (None if not known): the GPU may run at a fraction of its speed
+    pub on_battery: Option<bool>,
+    /// battery charge in %
+    pub battery_pct: Option<f64>,
+}
+
+impl Conditions {
+    /// From the grant event's JSON (None without a load: a daemon that doesn't record conditions).
+    fn from_json(j: &str) -> Option<Conditions> {
+        Some(Conditions {
+            load: json_f64_field(j, "load")?,
+            cpus: json_f64_field(j, "cpus").unwrap_or(0.) as u32,
+            gpu_busy: json_f64_field(j, "gpu_busy"),
+            high: json_raw_field(j, "high") == Some("true"),
+            on_battery: json_str_field(j, "power").map(|p| p == "battery"),
+            battery_pct: json_f64_field(j, "battery_pct"),
+        })
+    }
+    /// From the environment `gpuq run` gives its command (GPUQ_GRANT_LOAD, _CPUS, _GPU_BUSY, _POWER, _BATTERY).
+    fn from_env() -> Option<Conditions> {
+        let v = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<f64>().ok());
+        let load = v("GPUQ_GRANT_LOAD")?;
+        let cpus = v("GPUQ_GRANT_CPUS").unwrap_or(0.) as u32;
+        let power = std::env::var("GPUQ_GRANT_POWER").ok().filter(|p| !p.is_empty());
+        Some(Conditions { load, cpus, gpu_busy: v("GPUQ_GRANT_GPU_BUSY"), high: cpus > 0 && load > cpus as f64,
+            on_battery: power.map(|p| p == "battery"), battery_pct: v("GPUQ_GRANT_BATTERY") })
+    }
+    /// The worse of two: the higher load and GPU use, high or on battery if either was, the lower charge.
+    fn worst(self, o: Conditions) -> Conditions {
+        let max = |a: Option<f64>, b: Option<f64>| match (a, b) { (Some(a), Some(b)) => Some(a.max(b)), (a, b) => a.or(b) };
+        let min = |a: Option<f64>, b: Option<f64>| match (a, b) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
+        Conditions {
+            load: self.load.max(o.load),
+            cpus: self.cpus.max(o.cpus),
+            gpu_busy: max(self.gpu_busy, o.gpu_busy),
+            high: self.high || o.high,
+            on_battery: match (self.on_battery, o.on_battery) { (Some(a), Some(b)) => Some(a || b), (a, b) => a.or(b) },
+            battery_pct: min(self.battery_pct, o.battery_pct),
+        }
+    }
+    /// `load 4.1/10, GPU 12% busy, ac`, then `: NOT COMPARABLE (high load, on battery)` when either holds
+    pub fn describe(&self) -> String {
+        let mut s = format!("load {:.1}/{}", self.load, self.cpus);
+        if let Some(g) = self.gpu_busy {
+            s += &format!(", GPU {g:.0}% busy");
+        }
+        s += match self.on_battery {
+            Some(true) => ", on battery",
+            Some(false) => ", ac",
+            None => ", power unknown",
+        };
+        if let (Some(true), Some(p)) = (self.on_battery, self.battery_pct) {
+            s += &format!(" ({p:.0}%)");
+        }
+        let why: Vec<&str> = [(self.high, "high load"), (self.on_battery == Some(true), "on battery")].iter().filter(|w| w.0).map(|w| w.1).collect();
+        if !why.is_empty() {
+            s += &format!(": NOT COMPARABLE ({})", why.join(", "));
+        }
+        s
+    }
+}
+
+/// the worst conditions over this run's slots (None: no slot recorded any)
+static RUN_CONDITIONS: std::sync::Mutex<Option<Conditions>> = std::sync::Mutex::new(None);
+
+fn record(c: Option<Conditions>) {
+    if let Some(c) = c {
+        let mut w = RUN_CONDITIONS.lock().unwrap();
+        *w = Some(w.map_or(c, |w| w.worst(c)));
+    }
+}
+
+/// The worst conditions over the slots this run was granted (None if no grant recorded any).
+pub fn run_conditions() -> Option<Conditions> {
+    *RUN_CONDITIONS.lock().unwrap()
+}
+
 /// A granted, acknowledged slot; dropping it releases it.
 pub struct Slot {
     /// None inside an enclosing slot (`gpuq run` sets GPUQ_SLOT_DEADLINE): nothing to release
@@ -102,6 +191,7 @@ pub fn acquire(label: &str) -> io::Result<Slot> {
         if d <= now {
             return Err(io::Error::other("gpuq: the enclosing slot (GPUQ_SLOT_DEADLINE) has ended"));
         }
+        record(Conditions::from_env());
         return Ok(Slot { token: None, _stream: None, start: Instant::now(), length: Duration::from_millis(d - now) });
     }
     for _ in 0..20 {
@@ -156,6 +246,7 @@ fn request_once(label: &str) -> io::Result<Option<Slot>> {
                     eprintln!("gpuq: granted after {:.1} s", t0.elapsed().as_secs_f64());
                 }
                 let length = Duration::from_millis(json_num_field(&body, "slot_ms").unwrap_or(15_000));
+                record(Conditions::from_json(&data));
                 return Ok(Some(Slot { token: Some(token), _stream: Some(s), start, length }));
             }
             "missed" => return Ok(None),
@@ -263,8 +354,44 @@ fn json_str_field(json: &str, key: &str) -> Option<String> {
     None
 }
 
+/// a field's raw value in the daemon's flat JSON (a number, true, false or null), up to the next `,` or `}`
+fn json_raw_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\":");
+    let rest = &json[json.find(&pat)? + pat.len()..];
+    Some(rest[..rest.find([',', '}']).unwrap_or(rest.len())].trim())
+}
+
+/// a number field (None if absent or null)
+fn json_f64_field(json: &str, key: &str) -> Option<f64> {
+    json_raw_field(json, key)?.parse().ok()
+}
+
 fn json_num_field(json: &str, key: &str) -> Option<u64> {
     let pat = format!("\"{key}\":");
     let rest = &json[json.find(&pat)? + pat.len()..];
     rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditions_from_the_grant() {
+        let g = r#"{"token":"ab","class":"exclusive","ack_ms":100,"slot_ms":15000,"waited_ms":5310,"load":3.12,"cpus":10,"gpu_busy":12.0,"high":false,"power":"ac","battery_pct":80}"#;
+        let c = Conditions::from_json(g).unwrap();
+        assert_eq!(c, Conditions { load: 3.12, cpus: 10, gpu_busy: Some(12.), high: false, on_battery: Some(false), battery_pct: Some(80.) });
+        assert_eq!(c.describe(), "load 3.1/10, GPU 12% busy, ac");
+        let b = r#"{"token":"ab","load":12.5,"cpus":10,"gpu_busy":null,"high":true,"power":"battery","battery_pct":4}"#;
+        let d = Conditions::from_json(b).unwrap();
+        assert_eq!(d.gpu_busy, None);
+        assert_eq!(d.describe(), "load 12.5/10, on battery (4%): NOT COMPARABLE (high load, on battery)");
+        // the worst over slots
+        let w = c.worst(d);
+        assert!(w.high && w.on_battery == Some(true) && w.gpu_busy == Some(12.) && w.battery_pct == Some(4.) && w.load == 12.5);
+        // a daemon without conditions
+        assert_eq!(Conditions::from_json(r#"{"token":"ab","slot_ms":15000}"#), None);
+        let n = r#"{"load":1.0,"cpus":10,"gpu_busy":null,"high":false,"power":null,"battery_pct":null}"#;
+        assert_eq!(Conditions::from_json(n).unwrap().describe(), "load 1.0/10, power unknown");
+    }
 }

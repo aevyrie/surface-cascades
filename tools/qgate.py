@@ -13,6 +13,8 @@ before a commit and traces any reference that is missing. Each line shows the ch
 and gradL1 from tools/qgate_baseline.json. The GPU work goes through gpuq, the machine-wide GPU queue: the renderer takes
 its own slots (README "Scripted runs"), Cycles one slot per render (tools/gpuq_blender.py).
 
+A view whose GPU slots ran under high load or on battery (gpuq's grant conditions, the renderer's PERF conditions line)
+ends its line with them, and its gpu ms are marked NOT COMPARABLE: its quality numbers stand, its time does not.
 Per view: relL1 (relative L1 of luminance), ratio (mean RC / mean reference luminance: > 1 is energy gain), gradL1 (relative L1 of the differences between neighbouring 8x8 block
 means: blockiness, probe grids, shadow edges) and gpu_total_ms. Surface views (a smooth curved object filling the
 view) add tools/blocky.py's blocky (RC luminance on the surface about a smooth fit: a visible probe grid), its excess over
@@ -241,6 +243,15 @@ def cycles_ref_denoised(v):
     return out
 
 
+def conditions(out):
+    """the machine's state over the run's GPU slots (the renderer's PERF or BENCH conditions line: gpuq's grant
+    conditions, the worst of the run's slots), and whether its timings compare with others' (not under high load or on
+    battery)"""
+    c = re.search(r"^(?:PERF|BENCH) conditions: (.*)$", out, re.M)
+    text = c[1] if c else "unknown (no conditions line)"
+    return text, "NOT COMPARABLE" not in text
+
+
 def measure(v, rc_args, frames, spp, can_trace, ref_args):
     shot = os.path.join(tempfile.gettempdir(), f"qgate_{os.getpid()}.png")
     rc = os.path.join(tempfile.gettempdir(), f"qgate_rc_{os.getpid()}.f32")
@@ -260,7 +271,9 @@ def measure(v, rc_args, frames, spp, can_trace, ref_args):
     g = re.search(r"gpu_total_ms ([\d.]+)", out)
     if not m:
         sys.exit(f"no error line for {v}:\n{out[-2000:]}")
-    r = {"relL1": float(m[1]), "gradL1": float(m[5]), "ratio": float(m[6]), "gpu_ms": float(g[1]) if g else None}
+    cond, comparable = conditions(out)
+    r = {"relL1": float(m[1]), "gradL1": float(m[5]), "ratio": float(m[6]), "gpu_ms": float(g[1]) if g else None,
+         "conditions": cond, "comparable": comparable}
     if v in SURFACE:
         # reference resolution: the output's aspect (headless 1280x800) at the reference's pixel count
         n = os.path.getsize(ref) // 16
@@ -301,9 +314,13 @@ def main():
         b = base.get(v)
         delta = f"   {r['relL1'] - b['relL1']:+8.4f} {r['gradL1'] - b['gradL1']:+8.4f}" if b else ""
         extra = f"   blocky {r['blocky']:.4f} excess {r['excess']:.4f} bias {r['bias']:+.3f}" if "blocky" in r else ""
-        print(f"{v:12s} {r['relL1']:7.4f} {r['gradL1']:7.4f} {r['ratio']:6.3f} {r['gpu_ms'] or float('nan'):7.2f}{delta}{extra}", flush=True)
+        warn = "" if r["comparable"] else f"   gpu ms {r['conditions']}"
+        print(f"{v:12s} {r['relL1']:7.4f} {r['gradL1']:7.4f} {r['ratio']:6.3f} {r['gpu_ms'] or float('nan'):7.2f}{delta}{extra}{warn}", flush=True)
     n = len(res)
     print(f"{'mean':12s} {sum(r['relL1'] for r in res.values()) / n:7.4f} {sum(r['gradL1'] for r in res.values()) / n:7.4f}")
+    bad = [v for v, r in res.items() if not r["comparable"]]
+    if bad:
+        print(f"gpu ms NOT COMPARABLE in {len(bad)} of {n} views (high load or on battery; see their lines): {', '.join(bad)}")
     if "--json" in argv:
         with open(opt("--json", ""), "w") as f:
             json.dump({"args": rc_args, "spp": spp, "views": res}, f, indent=1)
