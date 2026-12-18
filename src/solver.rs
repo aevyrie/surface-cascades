@@ -235,12 +235,16 @@ pub fn ring_binding_bytes(rings: &crate::rings::RingSet) -> [(&'static str, u64)
 
 /// most level entries (entries.wgsl `Entries`)
 pub const MAXLV: usize = 64;
-/// GPU time per frame for the probe updates (cascade waves, irradiance, near field): the LOD scheduler lists as many
-/// cascade texels as fit it at the measured cost per texel (lod.rs schedule)
-const UPDATE_MS: f64 = 6.0;
-/// texel budget without GPU timings, and the range the measured one is held to
+/// GPU time per frame for the probe updates (cascade waves, irradiance, near field) at each GI quality (setting
+/// giQuality; the first is the default): the LOD scheduler lists as many cascade texels as fit it at the measured cost
+/// per texel (lod.rs schedule). Less time updates fewer probe slices a frame: light converges and follows changes more
+/// slowly, to the same result.
+pub const GI_QUALITY_MS: [(&str, f32); 3] = [("high", 6.0), ("medium", 4.0), ("low", 3.0)];
+/// texel budget without GPU timings, and the range the measured one is held to. The passes' time is a fixed part plus
+/// a cost per texel, so the budget settles where the texels' share fills what the fixed part leaves; the floor only
+/// keeps it off zero where the fixed part alone reaches the time given.
 const FALLBACK_TEXELS: u64 = 1 << 19;
-const MIN_TEXELS: u64 = 1 << 16;
+const MIN_TEXELS: u64 = 1 << 12;
 const MAX_TEXELS: u64 = 1 << 24;
 const MAXST: usize = crate::rings::MAX_STACKS;
 
@@ -388,6 +392,8 @@ pub struct LodParams {
     pub view: Option<crate::rings::View>,
     /// GPU ms of the probe update passes (cascades, irradiance, near field; smoothed), when timestamps are available
     pub update_ms: Option<f64>,
+    /// the GPU ms per frame the probe updates are given (GI_QUALITY_MS)
+    pub budget_ms: f64,
 }
 
 pub struct CascadeGpu {
@@ -1163,12 +1169,12 @@ impl Solver {
         }
         // the probes a moving object came within reach of update now (the fields were posed for this frame first)
         self.lod.mark_moved(&self.fields.moved);
-        // the texel budget: UPDATE_MS of GPU time at the measured cost per texel (the passes' smoothed ms over the texels
+        // the texel budget: budget_ms of GPU time at the measured cost per texel (the passes' smoothed ms over the texels
         // listed, smoothed alike); without timings, a fixed count. Taken only while enough texels run that the passes'
         // fixed costs don't count as the texels'. An in-process A/B (CASC_AB) keeps the fixed count: its two sides
         // alternate frames, and a budget measured over both would list each side's texels at the other's cost.
         if let Some(ms) = lp.update_ms.filter(|&m| m > 0.0 && self.texel_ema >= MIN_TEXELS as f64 && self.casc_pipe_b.is_none()) {
-            let b = UPDATE_MS * self.texel_ema / ms;
+            let b = lp.budget_ms * self.texel_ema / ms;
             self.texel_budget = b.clamp(MIN_TEXELS as f64, MAX_TEXELS as f64) as u64;
         }
         let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, Some(self.texel_budget));

@@ -57,6 +57,8 @@ pub struct FrameState {
     pub lod_rr: u32,
     pub lod_vis: u32,
     pub lod_rate: f32,
+    /// GPU ms per frame for the probe updates (setting giQuality, solver.rs GI_QUALITY_MS)
+    pub gi_ms: f32,
     pub lod_hit_c0: bool,
     /// object-space mover probes (settings movers / moverContact)
     pub movers: bool,

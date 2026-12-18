@@ -32,8 +32,8 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
   in age. A slice whose luminance changed by more than 0.2% of its slice share, or that read probes changed since its
   last update, queues itself on the GPU for its next frame within 4 (the latency target), with no readback in between;
   other slices keep their level's rate. The periods count ticks of each level entry's own clock, which ticks when the
-  entry's due slices fit the probe updates' GPU budget (6 ms per frame, converted to texels at the measured cost per
-  texel); under load the periods stretch, entry by entry, and the queued slices run as far as the budget goes. Lights, movers, animation and bounce feedback all reach the scheduler this way.
+  entry's due slices fit the probe updates' GPU budget (the GI quality setting `giQuality`: high 6 ms per frame, the
+  default; medium 4; low 3; converted to texels at the measured cost per texel); under load the periods stretch, entry by entry, and the queued slices run as far as the budget goes. Lights, movers, animation and bounce feedback all reach the scheduler this way.
   The cornell light step reaches 90% in 2 frames (16 with level periods alone). At V = 4
 the gate's 400-frame images match V = 0 (mean relL1 .1889 vs .1885) at about half the cascade cost on the
 gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
@@ -158,7 +158,7 @@ outside the queue. `gpuq status` shows the holders, the queue and recent kills.
 Overrides: `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 0-8`, `--bounce 0|1`,
 `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--near-res 1|2`, `--primary exact|sdf`,
 `--clip-voxel m`, `--clip-levels n`, `--mesh-voxel m`, `--sdf-movers clip|direct`, `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
-`--lod-px px` (6: level i is active out to where its spacing projects to px pixels), `--lod-vis v` (contribution scheduling, 4; 0 = off), `--flare 0|1` (lens glare, on), `--flare-i k` (glare strength, 1), `--flare-blades n` (iris blades, 3), `--taa 0|1` (on),
+`--lod-px px` (6: level i is active out to where its spacing projects to px pixels), `--gi-quality high|medium|low` (the probe updates' GPU ms per frame: 6, 4, 3), `--lod-vis v` (contribution scheduling, 4; 0 = off), `--flare 0|1` (lens glare, on), `--flare-i k` (glare strength, 1), `--flare-blades n` (iris blades, 3), `--taa 0|1` (on),
 `--movers 0|1`, `--mover-contact x`, `--textures 0|1` (on: base-colour textures on primary pixels; off: each material's mean albedo, which the GI uses either way), `--target x,y,z` (holds the camera there: a glTF scene's animated camera and presets don't move it), `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
 `--view rc|reference|split|diff`, `--diff rel|abs`, `--diff-scale f`, `--split 0..1`, `--freeze-time ms`,
 `--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-jitter 0|1` (1: sample positions uniform over each pixel, a box

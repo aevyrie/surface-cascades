@@ -535,6 +535,8 @@ pub struct Controls {
     pub lod_rr: u32,
     pub lod_rate: f32,
     pub lod_hit_c0: bool,
+    /// GPU ms per frame for the probe updates (setting giQuality: solver.rs GI_QUALITY_MS)
+    pub gi_ms: f32,
     /// probes that reach no visible pixel update this many times slower (0 = off)
     pub lod_vis: u32,
     pub movers: bool,
@@ -593,6 +595,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
             "direct": c.direct, "gi": c.gi, "textures": c.textures, "refl": c.refl, "expo": c.expo, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodRR": c.lod_rr, "lodVis": c.lod_vis,
             "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
+            "giQuality": crate::solver::GI_QUALITY_MS.iter().find(|q| q.1 == c.gi_ms).map_or("high", |q| q.0),
             "moverContact": c.mover_contact, "freezeCascades": c.freeze, "freeze": c.time_frozen.is_some(),
             "probes": c.probes, "probeAge": c.probe_age, "debug": DEBUG_KEYS[(c.debug as usize).min(DEBUG_KEYS.len() - 1)],
             "view": crate::reference::VIEWS[c.view as usize], "diff": if c.diff_abs { "abs" } else { "rel" },
@@ -637,6 +640,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "lodVis" | "lod-vis" => match u() { Some(x) => c.lod_vis = x, None => return false },
         "lodRate" | "lod-rate" => match f() { Some(x) => c.lod_rate = x.max(1.0), None => return false },
         "lodHit" | "lod-hit" => c.lod_hit_c0 = v == "c0",
+        "giQuality" | "gi-quality" => match crate::solver::GI_QUALITY_MS.iter().find(|q| q.0 == v) { Some(q) => c.gi_ms = q.1, None => return false },
         "movers" => c.movers = b(),
         "moverContact" | "mover-contact" => match f() { Some(x) => c.mover_contact = x.max(0.0), None => return false },
         "freezeCascades" | "freeze-cascades" => c.freeze = b(), // key F: stop updating the cascades
@@ -1010,6 +1014,7 @@ impl Controls {
             lod_vis: o.lod_vis.unwrap_or(4),
             lod_rate: o.lod_rate.unwrap_or(2.0),
             lod_hit_c0: o.lod_hit_c0,
+            gi_ms: crate::solver::GI_QUALITY_MS[0].1,
             movers: o.movers.unwrap_or(true),
             mover_contact: o.mover_contact.unwrap_or(0.0),
             freeze: false,
@@ -1327,6 +1332,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.lod_vis = c.lod_vis;
     f.lod_rate = c.lod_rate;
     f.lod_hit_c0 = c.lod_hit_c0;
+    f.gi_ms = c.gi_ms;
     f.movers = c.movers;
     f.mover_contact = c.mover_contact;
     f.freeze = c.freeze;

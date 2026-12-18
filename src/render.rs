@@ -198,6 +198,7 @@ fn prepare_gi(
             rate: f.lod_rate,
             hit_c0: f.lod_hit_c0,
             track_age: f.probe_age && f.probes >= 0,
+            budget_ms: f.gi_ms as f64,
             update_ms: {
                 let p = perf.0.lock().unwrap();
                 let ms: f64 = p.passes.iter().filter(|((_, l), _)| l.starts_with("cascade") || l.starts_with("wake") || l == "irradiance" || l == "near field" || l == "near irradiance").map(|(_, &v)| v).sum();
