@@ -1,0 +1,12 @@
+#!/bin/sh
+# tools/heavy CMD...: runs a heavy job (a release build, a gate, a Blender render, a benchmark) so the machine stays
+# usable. It waits while the one-minute load average is above HEAVY_MAX_LOAD (default 8 on this 10-core Mac), then
+# runs the command clamped to background QoS (efficiency cores, behind every interactive app; children inherit it)
+# at the lowest nice, with cargo and Blender limited to 4 threads.
+max=${HEAVY_MAX_LOAD:-8}
+while [ "$(sysctl -n vm.loadavg | awk '{printf "%d", $2}')" -ge "$max" ]; do
+    echo "heavy: load $(sysctl -n vm.loadavg | awk '{print $2}') >= $max, waiting" >&2
+    sleep 30
+done
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4} BLENDER_THREADS=${BLENDER_THREADS:-4}
+exec taskpolicy -c background nice -n 19 "$@"

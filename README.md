@@ -181,6 +181,7 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   are clean. The tools start `surface-rc` directly (it queues itself); Blender renders hold a slot per
   render (`blender -b --python tools/gpuq_blender.py --python <script>`); other GPU programs run under
   `gpuq run -- <cmd>`, which holds one slot for the whole command.
+- `tools/heavy CMD...`: every heavy job (release build, gate, Blender render, benchmark) runs through it. It waits while the load average is above 8, then runs the command at background priority on the efficiency cores, with cargo and Blender limited to 4 threads, so the machine stays usable.
 - `tools/compare.py out.png [--cols N] [--title t] "label=a.png" ...`: a labelled comparison sheet, each panel with its
   label above it; every side-by-side image (renders, references, before and after) is made with it.
 - `tools/qgate.py [--quick] [--scenes a,b] [--spp n] [--json out] [-- <RC args>]`: per view of the scene set, relL1,
