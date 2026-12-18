@@ -684,14 +684,20 @@ def plain_materials(gltf_path, rough_metal=None):
     return out
 
 
-def mesh_parts(me, weld):
-    """Connected parts of a mesh, vertices within weld (m) of each other joined (imports split vertices at UV seams):
-    a part index per face"""
+def welded_ids(me, weld):
+    """An id per vertex of a mesh, shared by vertices within weld (m) of each other (imports split vertices at UV
+    seams)"""
     import numpy as np
     co = np.empty(len(me.vertices) * 3, np.float32)
     me.vertices.foreach_get("co", co)
     _, vid = np.unique(np.round(co.reshape(-1, 3) / weld).astype(np.int64), axis=0, return_inverse=True)
-    vid = vid.ravel()
+    return vid.ravel()
+
+
+def mesh_parts(me, weld):
+    """Connected parts of a mesh, vertices within weld (m) of each other joined (welded_ids): a part index per face"""
+    import numpy as np
+    vid = welded_ids(me, weld)
     parent = np.arange(vid.max() + 1)
 
     def find(x):
@@ -725,15 +731,61 @@ def face_texels(me, image):
     return px[np.clip((c[:, 1] % 1) * h, 0, h - 1).astype(int), np.clip((c[:, 0] % 1) * w, 0, w - 1).astype(int)]
 
 
-def thicken_sheets(ob, thickness, min_area, weld=1e-4):
+def free_behind(me, depth):
+    """Per face of me (world coordinates: its object's transform the identity), whether the space behind it is free of
+    every mesh of the scene (evaluated, world coordinates) to depth: rays along -normal from its centre and from
+    points 90% of the way to each corner"""
+    import numpy as np
+    from mathutils.bvhtree import BVHTree
+    dg = bpy.context.evaluated_depsgraph_get()
+    vs, ps = [], []
+    for o in bpy.context.scene.objects:
+        if o.type != "MESH":
+            continue
+        e = o.evaluated_get(dg)
+        m = e.to_mesh()
+        k = len(vs)
+        vs += [e.matrix_world @ v.co for v in m.vertices]
+        ps += [[k + i for i in f.vertices] for f in m.polygons]
+        e.to_mesh_clear()
+    tree = BVHTree.FromPolygons(vs, ps)
+    free = np.ones(len(me.polygons), bool)
+    for f in me.polygons:
+        d = -f.normal
+        for p in [f.center] + [f.center + .9 * (me.vertices[v].co - f.center) for v in f.vertices]:
+            if tree.ray_cast(p + d * 1e-5, d, depth)[0] is not None:
+                free[f.index] = False
+                break
+    return free
+
+
+def thicken_sheets(ob, thickness, min_area, weld=1e-4, shells=False, skip_mats=()):
     """Gives every open sheet of ob that much thickness, extruded behind its faces (Solidify, offset -1): a connected
     part whose faces mostly face one way (|sum of area x normal| > half its area) and whose extent along that mean
     normal is under thickness, with at least min_area (m^2) of surface. Single-surface walls, awnings and signs of
     imported models then meet the thickness rule (module docs); smaller cards (leaves, flames, panes) stay as they are.
-    ob's transform must be the identity. Returns the number of sheets."""
+    With shells, also every open shell of at least min_area: a part with an edge of only one face (vertices welded,
+    welded_ids), whatever its shape (a box missing a side, a building without a floor), whose walls are single
+    surfaces; behind its faces it gets the same thickness. Then each face grows only into free space: one with any
+    surface of the scene's meshes less than thickness behind it (at its centre or near its corners) stays as it is,
+    since the two already bound a thin solid and growing would push through the other (a sign's back plate through
+    its face). Parts with a face of a material index in skip_mats stay as they are. ob's transform must be the
+    identity. Returns the number of parts thickened."""
     import numpy as np
     me = ob.data
     part = mesh_parts(me, weld)
+    is_open = np.zeros(part.max() + 1, bool)
+    if shells:
+        vid = welded_ids(me, weld)
+        keys = np.array([sorted((vid[a], vid[b])) for f in me.polygons for a, b in f.edge_keys], np.int64).reshape(-1, 2)
+        fe = np.repeat(np.arange(len(me.polygons)), [len(f.edge_keys) for f in me.polygons])
+        _, inv, cnt = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
+        is_open[np.unique(part[fe[cnt[inv.ravel()] == 1]])] = True
+    skip = np.zeros(part.max() + 1, bool)
+    if skip_mats:
+        mi = np.empty(len(me.polygons), np.int32)
+        me.polygons.foreach_get("material_index", mi)
+        skip[np.unique(part[np.isin(mi, list(skip_mats))])] = True
     nf = len(me.polygons)
     area = np.empty(nf, np.float32)
     me.polygons.foreach_get("area", area)
@@ -749,13 +801,22 @@ def thicken_sheets(ob, thickness, min_area, weld=1e-4):
     for p in range(part.max() + 1):
         fs = np.nonzero(part == p)[0]
         a = area[fs].sum()
-        s = (nrm[fs] * area[fs, None]).sum(0)
-        if a < min_area or np.linalg.norm(s) < .5 * a:
+        if a < min_area or skip[p]:
             continue
-        d = co[sorted({v for f in fs for v in fv[f]})] @ (s / np.linalg.norm(s))
-        if d.max() - d.min() < thickness:
+        s = (nrm[fs] * area[fs, None]).sum(0)
+        if is_open[p]:
+            thin = True
+        elif np.linalg.norm(s) < .5 * a:
+            continue
+        else:
+            d = co[sorted({v for f in fs for v in fv[f]})] @ (s / np.linalg.norm(s))
+            thin = d.max() - d.min() < thickness
+        if thin:
             sel[fs] = True
             n_sheets += 1
+    if shells and sel.any():
+        sel &= free_behind(me, thickness)
+    n_sheets = len(np.unique(part[sel]))
     if not n_sheets:
         return 0
     bpy.ops.object.select_all(action="DESELECT")
