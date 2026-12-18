@@ -567,6 +567,8 @@ fn px_lift() -> f32 { return frame.bias + SH_LIFT + skin_lift(); }
 // (the direct pass's shared factors, dl_share).
 var<private> g_dl_use: u32 = 0u;
 var<private> g_dl_in: vec4u;
+var<private> g_dl_ca: u32 = 0u;   // of g_dl_use, those whose factor holds within g_dl_m of the point (g_vis_ca)
+var<private> g_dl_m: f32 = 1e30;
 fn direct_px(p: vec3f, n: vec3f) -> vec3f {
   if (PRIMARY == 2u) {
     let px = vec2u(g_di % u32(frame.res.x), g_di / u32(frame.res.x)); let k = tile_at(px);
@@ -576,10 +578,11 @@ fn direct_px(p: vec3f, n: vec3f) -> vec3f {
     for (var i = 0u; i < 13u; i++) {
       if ((sh & (1u << i)) != 0u) { let b = 0xffu << (8u * (i % 4u)); g_vis_in[i / 4u] = (g_vis_in[i / 4u] & ~b) | (g_dl_in[i / 4u] & b); }
     }
-    g_vis_use |= sh;
+    g_vis_use |= sh; g_vis_pa = g_dl_ca & sh; g_vis_pt = g_vis_use & ~sh;
     g_sh_skip = array<vec4f, 8>(hist[k + 5u], hist[k + 6u], hist[k + 7u], hist[k + 8u], hist[k + 9u], hist[k + 10u], hist[k + 11u], hist[k + 12u]);
   }
   g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u; g_vis_stat = 0u; g_sh_skip = array<vec4f, 8>();
+  g_vis_pa = 0u; g_vis_pt = 0u;
   return E;
 }
 fn lambert(mat: Material) -> bool { return (mat.metal < .01 && mat.rough > .95) || (VSKIP & 16u) != 0u; }
@@ -672,62 +675,94 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 // The direct pass (DL_PASS): per pixel, direct_px and direct_spec as shade evaluates them (direct_spec's lights beyond
 // the lobe's traced interval, which lobe_t_end gives without the cone), into the view scratch slots the view pass
 // reads first and then overwrites: the irradiance in the history half it writes, the highlights in SURF.
-// Shadow factors are marched at every second pixel each way first: a workgroup's 8x8 pixels lie between 5x5 such
-// samples (pixels o + 2 (i, j), the last row and column shared with the next workgroups), whose factors it keeps
-// (w_sf). A pixel then takes, for each light the tile did not prove, the bilinear blend of its 1, 2 or 4 surrounding
-// samples' factors instead of a march, where those samples lie on its surface (normals within DL_SHARE_COS, offsets
-// within DL_SHARE_PLANE of its tangent plane), each recorded that light, and their factors agree within DL_SHARE_GAP;
-// elsewhere (shadow edges, silhouettes, creases) it marches. A shadow narrower than two pixels that misses all of a
-// pixel's samples is missed.
+// Shadow factors are found coarse to fine. A workgroup's 8x8 pixels lie between 5x5 samples at every second pixel
+// each way (pixels o + 2 (i, j), the last row and column shared with the next workgroups), whose factors it keeps
+// (w_sf); those at every fourth pixel (3x3, i and j even) march first. Each of the other samples, and then each
+// pixel, takes for each light the tile did not prove the factor of its 1, 2 or 4 surrounding samples of the level
+// above instead of a march, where those lie on its surface (normals within DL_SHARE_COS, offsets within
+// DL_SHARE_PLANE of its tangent plane) and agree (within DL_SHARE_GAP), and each sample's march showed its factor
+// holds for every shadow ray starting as near it as this point's (soft_shadow_cone with g_mg: lit with every occluder
+// more than that distance outside its cone, or blocked that much deeper than it). A sample claims that distance as
+// DL_SHARE_C (coarse) or DL_SHARE_F times its pixel's footprint on its surface, which covers every point that reads
+// it; a sample shared from the coarse ones keeps what is left of their distances. So a thin occluder near a sample's
+// ray (a pole, a cable) makes the points around it march: a shadow is missed only if it passes every sample's ray
+// at more than that distance and yet reaches a point's cone, which it cannot. Penumbrae (factors strictly between 0
+// and 1) always march. Elsewhere (shadow edges, silhouettes, creases) the points march too.
 const DL_SHARE_GAP: f32 = .1;
 const DL_SHARE_COS: f32 = .9;
 const DL_SHARE_PLANE: f32 = .1;
+const DL_SHARE_C: f32 = 6.;   // >= the farthest pixel (and fine sample plus its pixels) from a coarse sample it serves, in pixels
+const DL_SHARE_F: f32 = 3.;   // >= the farthest pixel from a fine sample it serves
 var<workgroup> w_sf: array<f32, 325>;    // the samples' factors, 13 slots each (g_vis)
 var<workgroup> w_sm: array<u32, 25>;     // the slots each recorded (g_vis_m), bit 31: it has a surface
-var<workgroup> w_sp: array<vec4f, 25>;   // its point
+var<workgroup> w_sc: array<u32, 25>;     // the slots whose factor holds within w_sp.w: anywhere (bits 0-12), in its tile (16-28)
+var<workgroup> w_sp: array<vec4f, 25>;   // its point, and the distance its factors hold within
 var<workgroup> w_sn: array<vec4f, 25>;   // its normal
-// g_dl_use, g_dl_in for the pixel at c in its workgroup (surface point p, normal n)
-fn dl_share(c: vec2u, p: vec3f, n: vec3f) {
-  g_dl_use = 0u; g_dl_in = vec4u(0u);
+// world size of a pixel at surface point p (normal n), seen along rd
+fn px_footprint(p: vec3f, n: vec3f, rd: vec3f) -> f32 {
+  return length(p - frame.eye.xyz) * 2. * frame.tan_h / frame.res.y / max(abs(dot(n, rd)), .25);
+}
+// g_dl_use, g_dl_in, g_dl_ca, g_dl_m for the point at c (surface point p, normal n) on the grid whose surrounding
+// samples are s samples apart (s = 1: a pixel in its workgroup, between the samples; s = 2: a sample, between the
+// coarse ones)
+fn dl_share(c: vec2u, s: u32, p: vec3f, n: vec3f) {
+  g_dl_use = 0u; g_dl_ca = 0u; g_dl_m = 1e30; g_dl_in = vec4u(0u);
   let b = c / 2u; let f = .5 * vec2f(c % 2u);
-  var ks = array<u32, 4>(); var ws = array<f32, 4>(); var ns = 0u; var m = 0x1fffu;
+  // the point's screen tile, in units of the workgroup (a sample's coordinates reach the next workgroup's first row)
+  let tp = select(vec2u(0u), c / 4u, s == 2u);
+  var ks = array<u32, 4>(); var ws = array<f32, 4>(); var ns = 0u; var m = 0x1fffu; var ca = 0x1fffu; var mr = 1e30;
   for (var j = 0u; j < 4u; j++) {
     let d = vec2u(j & 1u, j >> 1u);
     let w = select(1. - f.x, f.x, d.x == 1u) * select(1. - f.y, f.y, d.y == 1u);
     if (w <= 0.) { continue; }
-    let k = (b.y + d.y) * 5u + b.x + d.x;
+    let q = s * (b + d); let k = q.y * 5u + q.x;
     let sm = w_sm[k]; if (sm == 0u) { return; }
     let dp = w_sp[k].xyz - p;
     if (dot(w_sn[k].xyz, n) < DL_SHARE_COS || abs(dot(dp, n)) > DL_SHARE_PLANE * length(dp) + .002) { return; }
-    m &= sm; ks[ns] = k; ws[ns] = w; ns++;
+    // how far apart the two points' shadow rays start (both lifted px_lift along their normals)
+    let dr = length(dp) + px_lift() * length(w_sn[k].xyz - n) + .001;
+    if (dr > w_sp[k].w) { return; }
+    let cw = w_sc[k];
+    m &= sm & select(cw & 0x1fffu, cw >> 16u, all(q / 4u == tp)); ca &= cw & 0x1fffu; mr = min(mr, w_sp[k].w - dr);
+    ks[ns] = k; ws[ns] = w; ns++;
   }
   for (var i = 0u; i < 13u; i++) {
     if ((m & (1u << i)) == 0u) { continue; }
     var lo = 1.; var hi = 0.; var v = 0.;
-    for (var j = 0u; j < ns; j++) { let s = w_sf[13u * ks[j] + i]; lo = min(lo, s); hi = max(hi, s); v += ws[j] * s; }
+    for (var j = 0u; j < ns; j++) { let a = w_sf[13u * ks[j] + i]; lo = min(lo, a); hi = max(hi, a); v += ws[j] * a; }
     if (hi - lo > DL_SHARE_GAP) { continue; }
     g_dl_use |= 1u << i; g_dl_in[i / 4u] |= u32(round(clamp(v, 0., 1.) * 255.)) << (8u * (i % 4u));
   }
+  g_dl_ca = g_dl_use & ca; g_dl_m = mr;
 }
 @compute @workgroup_size(8, 8)
 fn dl_main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) li: u32) {
   let res = frame.res; let o = wid.xy * 8u;
-  if (li < 25u) {
-    let q = o + 2u * vec2u(li % 5u, li / 5u);
-    var m = 0u;
-    if (f32(q.x) < res.x && f32(q.y) < res.y) {
-      let rq = cam_dir(vec2f(q) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
-      g_di = q.y * u32(res.x) + q.x;
-      let h = primary_hit(frame.eye.xyz, rq, vec2i(q));
-      if (h.ok) {
-        _ = direct_px(h.p, h.n);
-        for (var i = 0u; i < 13u; i++) { w_sf[13u * li + i] = g_vis[i]; }
-        w_sp[li] = vec4f(h.p, 0.); w_sn[li] = vec4f(h.n, 0.); m = g_vis_m | (1u << 31u);
+  // the coarse samples (ph 0: i, j even), then the others (ph 1: blended from the coarse ones where they agree)
+  for (var ph = 0u; ph < 2u; ph++) {
+    let c = vec2u(li % 5u, li / 5u); let coarse = (c.x & 1u) == 0u && (c.y & 1u) == 0u;
+    if (li < 25u && coarse == (ph == 0u)) {
+      let q = o + 2u * c;
+      var m = 0u;
+      if (f32(q.x) < res.x && f32(q.y) < res.y) {
+        let rq = cam_dir(vec2f(q) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
+        g_di = q.y * u32(res.x) + q.x;
+        let h = primary_hit(frame.eye.xyz, rq, vec2i(q));
+        if (h.ok) {
+          let M = select(DL_SHARE_F, DL_SHARE_C, ph == 0u) * px_footprint(h.p, h.n, rq);
+          var mr = 1e30;
+          if (ph == 1u) { dl_share(c, 2u, h.p, h.n); if (g_dl_use != 0u) { mr = g_dl_m; } }
+          g_mg = M; g_mg_n = vec4f(h.n, px_lift());
+          _ = direct_px(h.p, h.n); g_dl_use = 0u; g_dl_ca = 0u; g_mg = 0.;
+          for (var i = 0u; i < 13u; i++) { w_sf[13u * li + i] = g_vis[i]; }
+          w_sp[li] = vec4f(h.p, min(M, mr)); w_sn[li] = vec4f(h.n, 0.); m = g_vis_m | (1u << 31u);
+          w_sc[li] = (g_vis_ca & 0x1fffu) | ((g_vis_ct & 0x1fffu) << 16u);
+        }
       }
+      w_sm[li] = m;
     }
-    w_sm[li] = m;
+    workgroupBarrier();
   }
-  workgroupBarrier();
   let gid = o + lid.xy;
   if (f32(gid.x) >= res.x || f32(gid.y) >= res.y) { return; }
   let rd = cam_dir(vec2f(gid.xy) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
@@ -735,8 +770,8 @@ fn dl_main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid:
   let hit = primary_hit(frame.eye.xyz, rd, vec2i(gid.xy));
   if (!hit.ok) { return; }
   let p = hit.p; let n = hit.n; let mat = surf_mat(p, hit.id);
-  dl_share(lid.xy, p, n);
-  let E = direct_px(p, n); g_dl_use = 0u;
+  dl_share(lid.xy, 1u, p, n);
+  let E = direct_px(p, n); g_dl_use = 0u; g_dl_ca = 0u;
   var Sd = vec3f(0.);
   if (!lambert(mat)) {
     let gi = !DIRECT_ONLY && frame.gi != 0u;

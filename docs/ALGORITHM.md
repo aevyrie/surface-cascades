@@ -478,12 +478,21 @@ adds them to the pixel's indirect and reflected light (`view.wgsl` `dl_main`). O
 need only the end of its traced interval, which the direct pass takes from the cascade's level starts without tracing
 the lobe. Both passes evaluate the same functions on the same G-buffer sample, so the image is the one a single pass
 would give; the shadow marches run in a kernel with a fraction of the view shader's registers, at higher occupancy.
-The direct pass marches shadows at every second pixel in each direction first, a quarter of the pixels. Every other
-pixel lies between one, two or four of those samples, and for each light its tile did not prove it takes their
-bilinear blend instead of a march, where they lie on its own surface (normals within about 25°, offsets within a
-tenth of their distance from its tangent plane) and their factors differ by at most 0.1; across shadow edges,
-silhouettes and creases it marches. Penumbrae vary smoothly over two pixels, so the blend is within that difference;
-a shadow narrower than two pixels that misses every sample around a pixel is lost.
+The direct pass finds shadow factors coarse to fine: it marches at every fourth pixel in each direction first, a
+sixteenth of the pixels, then at the remaining pixels of every second one, then at the rest. Each point after the
+first level lies between one, two or four samples of the level above, and for each light its tile did not prove it
+takes their factor instead of a march where they lie on its own surface (normals within about 25°, offsets within a
+tenth of their distance from its tangent plane), agree, and each one's march showed that its factor holds for every
+shadow ray starting as near it as this point's. A sample claims a distance D, a few times its pixel's footprint on
+the surface, enough for every point that reads it. Its factor 1 holds within D if every occluder stays more than D
+outside its cone: its march's steps keep that margin over the points they skip, and a sample short of it drops the
+claim. Its factor 0 holds within D if the point that blocked lies deeper than the cone's radius by D plus the
+spacing of the march's samples in solid. Surfaces no nearer than the receiver's own tangent plane count as that
+plane, which the neighbouring rays share. A pole or cable passing near a sample's ray thus makes the points around
+it march, and a shadow can be missed only by passing every sample's ray at more than D, which keeps it out of the
+points' cones. Penumbrae, edges, silhouettes and creases march. A march that skipped its tile's proved stretch, or
+read the static field alone because its tile's cones are proved clear of moving objects, holds only for points of
+the same tile.
 
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
 quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every
