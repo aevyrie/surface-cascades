@@ -183,7 +183,8 @@ struct Level {
     page: Vec<u32>,
     /// per page, the movers: their pool slot or NO_SLOT
     mpage: Vec<u32>,
-    page_dirty: bool,
+    /// per page kind (static, movers), the page layers (z mod NB) written since the last upload, one bit each
+    dirty_z: [u64; 2],
     /// the static instances' distance at dense sample j (world, centre (4j + 2)·h) at j mod DENSE (f16 bits, rounded
     /// towards zero); brick b holds samples 2b + {0, 1}³
     dense: Vec<u16>,
@@ -420,7 +421,7 @@ impl FieldGpu {
                     pinned: holding_window(cfg.h0 * 2f32.powi(l as i32), cfg.world),
                     page: vec![empty_page(0.0); (NB * NB * NB) as usize],
                     mpage: vec![EMPTY; (NB * NB * NB) as usize],
-                    page_dirty: true,
+                    dirty_z: [u64::MAX; 2],
                     dense: vec![0; (DENSE * DENSE * DENSE) as usize],
                     dense_dirty: true,
                 })
@@ -604,7 +605,11 @@ impl FieldGpu {
             for (d, (stat, movers)) in dirty.into_iter().zip(classes) {
                 let lv = &mut clip.levels[d.li];
                 let e = page_index(d.b);
-                lv.page_dirty = true;
+                let zbit = 1u64 << d.b.z.rem_euclid(NB);
+                lv.dirty_z[1] |= zbit;
+                if stat.is_some() {
+                    lv.dirty_z[0] |= zbit;
+                }
                 // a slot for `list` in page word w, or none (w then holds NO_SLOT)
                 let mut put = |list: Vec<i32>, w: &mut u32| -> bool {
                     let old = (*w & NO_SLOT == 0).then_some(*w & !LIGHT);
@@ -678,22 +683,26 @@ impl FieldGpu {
                         wgpu::Extent3d { width: n as u32, height: n as u32, depth_or_array_layers: n as u32 },
                     );
                 }
-                if !lv.page_dirty {
-                    continue;
-                }
-                lv.page_dirty = false;
-                for (z, words) in [(li, &lv.page), (nl + li, &lv.mpage)] {
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &clip.page_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d { x: 0, y: 0, z: (z as i32 * NB) as u32 },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        bytemuck::cast_slice(words),
-                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * NB as u32), rows_per_image: Some(NB as u32) },
-                        wgpu::Extent3d { width: NB as u32, height: NB as u32, depth_or_array_layers: NB as u32 },
-                    );
+                // the runs of written layers
+                for (k, z, words) in [(0, li, &lv.page), (1, nl + li, &lv.mpage)] {
+                    let mut bits = std::mem::take(&mut lv.dirty_z[k]);
+                    while bits != 0 {
+                        let z0 = bits.trailing_zeros();
+                        let n = (bits >> z0).trailing_ones();
+                        bits &= !(((1u128 << (z0 + n)) - 1) as u64);
+                        let layer = (NB * NB) as usize;
+                        queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &clip.page_tex,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d { x: 0, y: 0, z: (z as i32 * NB) as u32 + z0 },
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            bytemuck::cast_slice(&words[z0 as usize * layer..(z0 + n) as usize * layer]),
+                            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * NB as u32), rows_per_image: Some(NB as u32) },
+                            wgpu::Extent3d { width: NB as u32, height: NB as u32, depth_or_array_layers: n },
+                        );
+                    }
                 }
             }
             if !clip.jobs.is_empty() {
