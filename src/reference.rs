@@ -753,6 +753,7 @@ impl Reference {
             enc.clear_buffer(&t.acc, 0, None);
         }
         if !self.bands.is_empty() {
+            serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("reference"), timestamp_writes: timer.writes("reference") });
             pass.set_pipeline(&trace_pipe);
             pass.set_bind_group(0, g0, &[]);
@@ -762,6 +763,7 @@ impl Reference {
             }
         }
         {
+            serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("composite"), timestamp_writes: timer.writes("composite") });
             pass.set_pipeline(&comp_pipe);
             pass.set_bind_group(0, &t.bg_comp, &[]);

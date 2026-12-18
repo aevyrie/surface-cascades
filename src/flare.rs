@@ -230,6 +230,7 @@ impl Flare {
         else {
             return;
         };
+        serial_barrier(enc);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("flare"), timestamp_writes: timer.writes("flare") });
         // rows below the image region are zero, so only its rows are transformed, forward and back
         pass.set_bind_group(0, &t.groups[0], &[]);

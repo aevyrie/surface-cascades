@@ -126,7 +126,10 @@ history length.
 ## Scripted runs
 `--shot out.png --frames N` renders N frames, saves a screenshot, prints `PERF` lines with per-pass GPU ms, and
 exits. With `PERF_TRACE` set, each pass's line is its mean and p95 over the run's second half (every pass label
-seen, so an in-process A/B prints both sides), and `TRACE` lines give the last timed frame's pass timeline.
+seen, so an in-process A/B prints both sides), and `TRACE` lines give the last timed frame's pass timeline. Passes
+that share no resource may overlap on the GPU (the `TRACE` timeline shows it), and each one's time then includes the
+other's work; `PERF_SERIAL=1` runs every timed pass alone, so each line is that pass's own cost (frames take longer:
+use it for accounting, not for frame times). The `PERF mode` line says which mode a run used.
 Scripted runs (`--frames`, `--shot`, `--bench`, `--ghost`) ignore input and open without taking focus. They render headless at 1280×800 (`--headless-res WxH` sets another size) and fail after 120 s without a completed
 frame (`--watchdog s`; time spent waiting for the GPU doesn't count).
 

@@ -323,6 +323,7 @@ impl MoverGpu {
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup, g0_irr: &wgpu::BindGroup) {
         let (Some(p), true) = (&self.passes, self.active) else { return };
         let (Some(link_pipe), Some(casc_pipe), Some(irr_pipe)) = (p.link_pipe.get(), p.casc_pipe.get(), p.irr_pipe.get()) else { return };
+        serial_barrier(enc);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("movers"), timestamp_writes: timer.writes("movers") });
         pass.set_pipeline(&link_pipe);
         pass.set_bind_group(0, g0, &[]);

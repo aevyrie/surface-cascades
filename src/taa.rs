@@ -122,6 +122,7 @@ impl Taa {
         let Some(t) = &self.target else { return };
         match self.pipe.get().filter(|_| self.active) {
             Some(pipe) => {
+                serial_barrier(enc);
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("taa"), timestamp_writes: timer.writes("taa") });
                 pass.set_pipeline(&pipe);
                 pass.set_bind_group(0, &t.bg, &[]);

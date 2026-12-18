@@ -154,11 +154,45 @@ pub fn storage_zeroed(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Bu
 }
 
 pub fn uniform_init<T: Pod>(device: &wgpu::Device, label: &str, data: &T) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    if !perf_serial() {
+        return device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::bytes_of(data),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+    }
+    // serial accounting: a tail no shader reads, which serial_barrier writes
+    let at = (std::mem::size_of::<T>() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+    let mut bytes = bytemuck::bytes_of(data).to_vec();
+    bytes.resize((at + SERIAL_TAIL) as usize, 0);
+    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(label),
-        contents: bytemuck::bytes_of(data),
+        contents: &bytes,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    })
+    });
+    SERIAL_BUFS.lock().unwrap().push((buf.clone(), at));
+    buf
+}
+
+/// PERF_SERIAL (accounting runs): every timed pass runs alone. Passes that share no resource may otherwise overlap on
+/// the GPU (Metal orders passes by the resources they share), and a pass's timestamps then include the other's work.
+/// Here every uniform buffer (uniform_init) gets a tail no shader reads, and serial_barrier, before each timed pass,
+/// writes the tails: the write waits for every earlier pass that binds one of them, and every later one waits for
+/// the write, so the timed passes, which all bind one, run one after another. Off in normal runs.
+pub fn perf_serial() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var_os("PERF_SERIAL").is_some_and(|v| v != "0"))
+}
+const SERIAL_TAIL: u64 = 16;
+static SERIAL_BUFS: std::sync::Mutex<Vec<(wgpu::Buffer, u64)>> = std::sync::Mutex::new(Vec::new());
+/// before a timed pass (PERF_SERIAL; else nothing)
+pub fn serial_barrier(enc: &mut wgpu::CommandEncoder) {
+    if !perf_serial() {
+        return;
+    }
+    for (b, at) in SERIAL_BUFS.lock().unwrap().iter() {
+        enc.clear_buffer(b, *at, Some(SERIAL_TAIL));
+    }
 }
 
 /// Compute pipeline with entry point `main` from a composed source (see `shaders::Pipe`).

@@ -410,6 +410,7 @@ impl ViewPasses {
                         ("tile masks", pm, [ntile.div_ceil(64), 1]),
                     ] {
                         let tl = if vb { format!("{label} B") } else { label.to_string() };
+                        serial_barrier(enc);
                         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(&tl) });
                         pass.set_pipeline(&pipe);
                         pass.set_bind_group(0, &solver.g0, &[]);
@@ -425,12 +426,14 @@ impl ViewPasses {
             let (Some(pipe), Some(dl)) = (pipe.get(), dl.get()) else { return };
             // the direct pass (view.wgsl DL_PASS: shaded views on the G-buffer)
             if f.primary == 2 && !self.sh_count && (f.debug == 0 || f.debug == 4) {
+                serial_barrier(enc);
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("direct light"), timestamp_writes: timer.writes(if b { "direct light B" } else { "direct light" }) });
                 pass.set_pipeline(&dl);
                 pass.set_bind_group(0, &solver.g0, &[]);
                 pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
                 pass.dispatch_workgroups(t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1);
             }
+            serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("view"), timestamp_writes: timer.writes(if b { "view B" } else { "view" }) });
             pass.set_pipeline(&pipe);
             pass.set_bind_group(0, &solver.g0, &[]);
@@ -439,6 +442,7 @@ impl ViewPasses {
             pass.dispatch_workgroups(t.res.x.div_ceil(wg.0), t.res.y.div_ceil(wg.1), 1);
         }
         if let (1, 2.., true, Some(pipe)) = (f.near, f.near_res, f.history, self.near_pipe.as_ref().and_then(Pipe::get)) {
+            serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace"), timestamp_writes: timer.writes("near trace") });
             pass.set_pipeline(&pipe);
             pass.set_bind_group(0, &solver.g0, &[]);
@@ -453,6 +457,7 @@ impl ViewPasses {
         self.reference.encode(enc, timer, &solver.g0);
         if let Some(ov_pipe) = (f.probes >= 0 && (f.probes as usize) < t.bg_overlay.len()).then(|| self.ov_pipe.get()).flatten() {
             let lvl = f.probes as usize;
+            serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("overlay"), timestamp_writes: timer.writes("overlay") });
             pass.set_pipeline(&ov_pipe);
             pass.set_bind_group(0, &solver.g0, &[]);
@@ -1437,6 +1442,11 @@ fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &
     let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
     let p = perf.0.lock().unwrap();
     println!("PERF {} {}x{} fps {:.1} gpu_total_ms {:.3} gpu_span_ms {:.3}", cfg.scene_name, res.x, res.y, fps, p.total_ms, p.span_ms);
+    if crate::gpu_util::perf_serial() {
+        println!("PERF mode serial: each timed pass ran alone (PERF_SERIAL)");
+    } else {
+        println!("PERF mode pipelined: passes that share no resource may overlap, and each one's time then includes the other's (PERF_SERIAL=1 runs them one at a time)");
+    }
     if std::env::var_os("PERF_TRACE").is_some() {
         for (l, a, b) in &p.trace {
             println!("TRACE  {l:<16} {a:>8.3} {b:>8.3}");

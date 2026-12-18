@@ -558,6 +558,7 @@ impl RasterPass {
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
             })
         };
+        serial_barrier(enc);
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("gbuffer"),
             color_attachments: &[att(&g.views[0]), att(&g.views[1]), att(&g.views[2])],

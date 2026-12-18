@@ -1344,6 +1344,7 @@ impl Solver {
         };
         let wake_args = |enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, label: &str| {
             if let Some((_, p)) = &wake {
+                serial_barrier(enc);
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(label) });
                 pass.set_pipeline(p);
                 pass.set_bind_group(0, &self.wake_args_bg, &[]);
@@ -1364,6 +1365,7 @@ impl Solver {
             None => self.n_total,
         };
         if let Some(vis) = self.vis_pipe.as_ref().and_then(|p| p.get()) {
+            serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("light vis"),
                 timestamp_writes: timer.writes("light vis"),
@@ -1391,6 +1393,7 @@ impl Solver {
             }
             for run in runs {
                 for (pipe, label) in [(&casc_pipe, format!("cascade wave {w}{b}")), (&casc_shade, format!("cascade shade {w}{b}"))] {
+                    serial_barrier(enc);
                     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some(&label),
                         timestamp_writes: timer.writes(&label),
@@ -1408,6 +1411,7 @@ impl Solver {
             }
         }
         if irr_count > 0 {
+            serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("irradiance"),
                 timestamp_writes: timer.writes("irradiance"),
@@ -1424,6 +1428,7 @@ impl Solver {
         };
         if near > 0 {
             {
+                serial_barrier(enc);
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("near field"),
                     timestamp_writes: timer.writes("near field"),
@@ -1433,6 +1438,7 @@ impl Solver {
                 pass.set_bind_group(1, &self.near_bg, &[]);
                 dispatch_1d(&mut pass, near * 64);
             }
+            serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("near irradiance"),
                 timestamp_writes: timer.writes("near irradiance"),
@@ -1447,6 +1453,7 @@ impl Solver {
         if let Some((slot, _)) = wake {
             wake_args(enc, timer, "wake sizes 2");
             let nl = self.wake_lay.nl as u64;
+            serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("wake irradiance"), timestamp_writes: timer.writes("wake irradiance") });
             pass.set_pipeline(&irr_pipe);
             pass.set_bind_group(0, &self.g0_irr, &[]);

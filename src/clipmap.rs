@@ -627,6 +627,7 @@ impl FieldGpu {
     pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         let Some(clip) = self.clip.as_mut() else { return };
         let (false, Some(pipe), Some(g1)) = (clip.jobs.is_empty(), clip.pipe.get(), clip.g1.as_ref()) else { return };
+        serial_barrier(enc);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sdf update"), timestamp_writes: timer.writes("sdf update") });
         pass.set_pipeline(&pipe);
         pass.set_bind_group(0, &clip.g0, &[]);
