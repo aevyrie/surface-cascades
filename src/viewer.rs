@@ -1451,8 +1451,16 @@ fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &
             println!("TRACE  {l:<16} {a:>8.3} {b:>8.3}");
         }
     }
-    for ((_, label), ms) in &p.passes {
-        println!("PERF   {label:<12} {ms:>8.3} ms");
+    let stats = p.run_stats();
+    if stats.is_empty() {
+        for ((_, label), ms) in &p.passes {
+            println!("PERF   {label:<12} {ms:>8.3} ms");
+        }
+    }
+    // PERF_TRACE: every pass's mean and p95 over the run's second half (a pass occurring twice in a frame: #1)
+    for (label, nth, mean, p95, n) in &stats {
+        let l = if *nth > 0 { format!("{label} #{nth}") } else { label.clone() };
+        println!("PERF   {l:<20} mean {mean:>8.3} ms  p95 {p95:>8.3} ms  frames {n}");
     }
     if let Some(e) = p.ref_err {
         println!("PERF reference {} spp ({}x{}): relL1 {:.4} MRE {:.4} MAE {:.4} RMSE {:.4} gradL1 {:.4} ratio {:.4} (at {} spp)", p.ref_samples, p.ref_res[0], p.ref_res[1], e[0], e[1], e[2], e[3], e[5], e[6], e[4]);

@@ -125,8 +125,9 @@ history length.
 
 ## Scripted runs
 `--shot out.png --frames N` renders N frames, saves a screenshot, prints `PERF` lines with per-pass GPU ms, and
-exits. Scripted runs (`--frames`, `--shot`, `--bench`, `--ghost`) ignore input and open without taking focus.
-They render headless at 1280×800 (`--headless-res WxH` sets another size) and fail after 120 s without a completed
+exits. With `PERF_TRACE` set, each pass's line is its mean and p95 over the run's second half (every pass label
+seen, so an in-process A/B prints both sides), and `TRACE` lines give the last timed frame's pass timeline.
+Scripted runs (`--frames`, `--shot`, `--bench`, `--ghost`) ignore input and open without taking focus. They render headless at 1280×800 (`--headless-res WxH` sets another size) and fail after 120 s without a completed
 frame (`--watchdog s`; time spent waiting for the GPU doesn't count).
 
 The GPU is shared machine-wide through gpuq (`~/code/gpuq`, installed with `cargo install --path ~/code/gpuq`; its

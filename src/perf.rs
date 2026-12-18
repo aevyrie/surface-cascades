@@ -45,6 +45,32 @@ pub struct PerfData {
     pub ref_err: Option<[f64; 7]>,
     /// benchmark: when Some, every resolved frame's per-pass GPU ms is appended (label, ms)
     pub log: Option<Vec<Vec<(String, f64)>>>,
+    /// PERF_TRACE: every timed frame's ms per (label, its occurrence in the frame), in the order first seen, and the
+    /// frame's total (label "total"); `run_stats` reads them
+    pub run: Option<Vec<((String, usize), Vec<f64>)>>,
+}
+
+impl PerfData {
+    /// Per pass (label, occurrence), then the frame total: (mean, p95, frames) over the frames of the run's second
+    /// half that ran it (its first half is the solution's convergence)
+    pub fn run_stats(&self) -> Vec<(String, usize, f64, f64, usize)> {
+        let Some(run) = &self.run else { return vec![] };
+        let total = |k: &(String, usize)| k.0 == "total";
+        run.iter()
+            .filter(|(k, _)| !total(k))
+            .chain(run.iter().filter(|(k, _)| total(k)))
+            .filter_map(|((l, nth), v)| {
+                let mut h: Vec<f64> = v[v.len() / 2..].to_vec();
+                if h.is_empty() {
+                    return None;
+                }
+                let mean = h.iter().sum::<f64>() / h.len() as f64;
+                h.sort_by(|a, b| a.total_cmp(b));
+                let p95 = h[((h.len() as f64 * 0.95).ceil() as usize).clamp(1, h.len()) - 1];
+                Some((l.clone(), *nth, mean, p95, h.len()))
+            })
+            .collect()
+    }
 }
 
 pub type SharedPerf = Arc<Mutex<PerfData>>;
@@ -72,7 +98,13 @@ pub struct GpuTimer {
 impl GpuTimer {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, perf: &SharedPerf) -> Self {
         let supported = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
-        perf.lock().unwrap().supported = supported;
+        {
+            let mut p = perf.lock().unwrap();
+            p.supported = supported;
+            if std::env::var_os("PERF_TRACE").is_some() {
+                p.run = Some(Vec::new());
+            }
+        }
         let size = (MAX_PASSES * 2) as u64 * 8;
         let (qs, resolve, slots) = if supported {
             let qs = (0..2)
@@ -206,6 +238,17 @@ impl GpuTimer {
                         }).collect();
                         v.push(("total".into(), total));
                         log.push(v);
+                    }
+                    if let Some(run) = p.run.as_mut() {
+                        let mut push = |key: (String, usize), ms: f64| match run.iter_mut().find(|(k, _)| *k == key) {
+                            Some((_, v)) => v.push(ms),
+                            None => run.push((key, vec![ms])),
+                        };
+                        for (i, label) in slot.labels.iter().enumerate() {
+                            let nth = slot.labels[..i].iter().filter(|l| *l == label).count();
+                            push((label.clone(), nth), ticks[2 * i + 1].saturating_sub(ticks[2 * i]) as f64 * self.period_ns as f64 / 1e6);
+                        }
+                        push(("total".into(), 0), total);
                     }
                     p.samples += 1;
                     if slot.bench == 1 {
