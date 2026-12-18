@@ -105,11 +105,8 @@ RUN_TIMEOUT_S = 3600
 CYCLES_PILOT = 1024
 CYCLES_NOISE = 0.05
 CYCLES_MAX_SPP = 65536
-# Each Cycles render is one GPU slot (at most 15 s, tools/gpuq_blender.py), so the samples are rendered in passes: the
-# first session's of CYCLES_FIRST_PASS samples (small enough for the slowest scenes: zoo's glossy station takes up to
-# 15 s for 128), the later ones sized from the slowest pass so far to take CYCLES_PASS_S
-CYCLES_FIRST_PASS = 32
-CYCLES_PASS_S = 8.0
+# Each Cycles render is one GPU slot (at most 15 s, tools/gpuq_blender.py): cycles_ref.py renders each image in
+# passes sized to fit one at the GPU's measured rate
 GPUQ_BLENDER = os.path.join(ROOT, "tools", "gpuq_blender.py")
 
 
@@ -160,7 +157,9 @@ def trace(v, spp, path, ref_args):
 def blender(args):
     r = subprocess.run([BLENDER, "-b", "--factory-startup", "--python"] + args, cwd=ROOT, capture_output=True, text=True)
     if r.returncode != 0 or "Traceback" in r.stdout + r.stderr:
-        sys.exit(f"blender failed: {' '.join(args)}\n{(r.stdout + r.stderr)[-2000:]}")
+        # gpuq's queue lines left out: they would fill the tail
+        log = "".join(l for l in (r.stdout + r.stderr).splitlines(True) if not l.startswith("gpuq: "))
+        sys.exit(f"blender failed ({r.returncode}): {' '.join(args)}\n{log[-2000:]}")
     return r.stdout
 
 
@@ -197,24 +196,18 @@ def cycles_ref(v):
         t = time.time()
         # two halves of equal samples (even seeds, odd seeds): summed samples x image, and samples
         acc, n_half = [None, None], [0, 0]
-        half, seed, per_pass, s_per_spp = CYCLES_PILOT, 0, CYCLES_FIRST_PASS, 0.0  # half: samples each half still needs
+        half, seed = CYCLES_PILOT, 0  # half: samples each half still needs
         while True:
-            while half > 0:
-                p = min(per_pass, half)
-                pairs = min(half // p, 8)  # one Blender session: the scene loaded and its BVH built once
-                seeds = list(range(seed, seed + 2 * pairs))
-                log = blender([GPUQ_BLENDER, "--python", os.path.join(ROOT, "tools", "cycles_ref.py"), "--", spec, out + ".tmp", "--spp", str(p),
-                               "--seeds", ",".join(map(str, seeds)), "--res", "640x400", "--time-ms", str(t_ms), "--cameras", cam] + (["--direct"] if direct else []))
-                for i in seeds:
-                    im = array.array("f", open(os.path.join(out + ".tmp", str(i), cam + ".f32"), "rb").read())
-                    h = i % 2
-                    acc[h] = array.array("f", (p * y for y in im)) if acc[h] is None else array.array("f", map(lambda x, y: x + p * y, acc[h], im))
-                    n_half[h] += p
-                seed += 2 * pairs
-                half -= pairs * p
-                # pass size: CYCLES_PASS_S at the slowest rate seen (each render's slot time, GPUQ-SLOT lines)
-                s_per_spp = max([s_per_spp] + [float(x) / p for x in re.findall(r"^GPUQ-SLOT ([\d.]+)", log, re.M)])
-                per_pass = max(16, int(CYCLES_PASS_S / s_per_spp)) if s_per_spp > 0 else per_pass
+            # one Blender session (the scene loaded and its BVH built once): an image of `half` samples per half
+            seeds = [seed, seed + 1]
+            blender([GPUQ_BLENDER, "--python", os.path.join(ROOT, "tools", "cycles_ref.py"), "--", spec, out + ".tmp", "--spp", str(half),
+                     "--seeds", ",".join(map(str, seeds)), "--res", "640x400", "--time-ms", str(t_ms), "--cameras", cam] + (["--direct"] if direct else []))
+            for i in seeds:
+                im = array.array("f", open(os.path.join(out + ".tmp", str(i), cam + ".f32"), "rb").read())
+                h = i % 2
+                acc[h] = array.array("f", (half * y for y in im)) if acc[h] is None else array.array("f", map(lambda x, y: x + half * y, acc[h], im))
+                n_half[h] += half
+            seed += 2
             total = sum(n_half)
             a, b = _lum(_mean(acc[0], n_half[0])), _lum(_mean(acc[1], n_half[1]))
             noise = sum(abs(x - y) for x, y in zip(a, b)) / max(sum(a) + sum(b), 1e-9)
