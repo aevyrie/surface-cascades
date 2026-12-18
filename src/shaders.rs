@@ -206,4 +206,38 @@ mod tests {
         }
         assert!(bad.is_empty(), "WGSL operator precedence:\n{}", bad.join("\n"));
     }
+
+    /// The GI and view pipelines' sources, composed as solver.rs and viewer.rs compose them, and the clipmap
+    /// composite pass naga validates for every glTF scene variant on the clipmap and for the analytic furnace.
+    #[test]
+    fn pipelines_validate() {
+        use super::src;
+        super::init();
+        let check = |name: &str, s: &str| -> Option<String> {
+            let m = match naga::front::wgsl::parse_str(s) {
+                Ok(m) => m,
+                Err(e) => return Some(format!("{name}: {}", e.emit_to_string(s))),
+            };
+            let mut v = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
+            v.validate(&m).err().map(|e| format!("{name}: {}", e.emit_to_string(s)))
+        };
+        let furnace = crate::scenes::find("furnace").unwrap();
+        let scenes = crate::scenes::gltf_scene::WGSL.iter().flatten().map(|w| (*w, "sdf_clip.wgsl")).chain([(furnace.wgsl, "sdf_analytic.wgsl")]);
+        let mut bad = vec![];
+        for (scene, sdf) in scenes {
+            let t = crate::solver::Prelude { scene, sdf, fixed: true }.text();
+            let tv = t.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
+            for (name, s) in [
+                ("cascade", format!("{tv}\n{}\n{}", src("hit.wgsl"), src("cascade.wgsl"))),
+                ("light_vis", format!("{t}\n{}", src("light_vis.wgsl"))),
+                ("irradiance", format!("{t}\n{}", src("irradiance.wgsl"))),
+                ("view", format!("{tv}\n{}\n{}", src("camera.wgsl"), src("view.wgsl"))),
+            ] {
+                bad.extend(check(&format!("{name} ({sdf})"), &s));
+            }
+        }
+        bad.extend(check("clip composite", &format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"))));
+        bad.extend(check("skin volume", &format!("{}\n{}", src("fields.wgsl"), src("skin_vol.wgsl"))));
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
 }
