@@ -318,8 +318,9 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
 // The main cone skips the stretch sk of t (tile_light), over which every sample is known to keep the cone's radius
 // (and 1 mm) of distance. This is soft_shadow, the shadow factor direct_light_m computes per light.
 // Inside solid the march steps by the depth, at least a quarter of the cone's radius clamped to [.01, SH_WALL]. SH_WALL
-// is half the thinnest wall scenes are built with (tools/scenes scene_lib.min_thickness, at least 6.25 cm), so a run
-// through such a wall keeps a sample inside it.
+// is under half of an open surface's slab in the fields (fields.rs SHELL: 1.75 voxels, 7 cm at a 4 cm voxel) and half
+// the thinnest closed wall scenes are built with (tools/scenes scene_lib.min_thickness, at least 6.25 cm), so a run
+// through either keeps a sample inside it.
 const SH_WALL: f32 = .03;
 // soft_shadow: the widest gap between the bounds on several occluders' combined share of the disc that their middle
 // stands for it, instead of the sub-disc split

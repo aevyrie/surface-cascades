@@ -18,8 +18,8 @@ The model is rebuilt for surface-rc:
 - Lanterns and window panes are found by shape and texture colour: lanterns are round red parts 15-30 cm across,
   panes flat blue-grey parts 25-60 cm across. They become objects of their own: by day as they are, by night copies
   of glowing materials.
-- The geometry is the model's own. Its single-surface sheets (awnings, signs) are thinner than
-  scene_lib.min_thickness, so they leak light.
+- The geometry is the model's own, single-surface sheets (awnings, signs) included: surface-rc's fields give every
+  face a slab behind it, so they block light at any thickness.
 
 Cameras: lane (down the lane at eye height toward the bridge), bridge (on the bridge, along the canal), overview (the
 whole diorama from above a corner), and fly (animated: a 10 s flight from the overview down into the lane and onto the

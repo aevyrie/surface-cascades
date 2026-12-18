@@ -117,6 +117,10 @@ fn sdf_baked(p: vec3f) -> vec2f {
   if (d > 2. * h) { return vec2f(d, 0.); }   // far from surfaces the id is irrelevant
   return vec2f(d, clip_id(p, lv));
 }
+// The per-mesh fields hold every surface with a back shell SHELL voxels deep (fields.rs SHELL): a point on a
+// triangle's back lies inside it up to that depth of the voxel of the level answering it.
+const SHELL: f32 = 1.75;
+fn back_shell(p: vec3f) -> f32 { let L = clip_level(p); return SHELL * su.clip_lv[select(L, i32(su.clip.x) - 1, L < 0)].x; }
 fn clip_d(p: vec3f) -> f32 { var h: f32; var lv: i32; return clip_dh(p, &h, &lv); }
 // the rigid movers' (distance, material id) at p (movers in the clipmap; else none). sdf_movers_solid leaves out the
 // direct lights' movers: their spheres stand for the others where some mover is one (su.mv_n.w)

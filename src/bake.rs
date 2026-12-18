@@ -83,9 +83,10 @@ pub struct SparseVolume {
     /// per brick (x fastest): its samples among the distinct bricks', or EMPTY_OUT / EMPTY_IN
     pub table: Vec<u32>,
     /// per distinct brick, its 9³ samples (x fastest): signed distance (unsigned: its magnitude), clamped to the band;
-    /// material
+    /// material; whether the sample lies behind its nearest triangle (`BEHIND`)
     pub dist: Vec<f32>,
     pub mat: Vec<u16>,
+    pub behind: Vec<bool>,
 }
 
 pub(crate) const S: usize = B + 1;
@@ -270,10 +271,16 @@ fn bin(tris: &[Tri], min: Vec3, h: f32, nb: [usize; 3], band: f32) -> (Vec<u32>,
     (start, items)
 }
 
+/// A sample lies behind its nearest triangle when it is on the triangle's back side within 45° of its normal: (p - c)·n
+/// < -BEHIND |p - c| for the nearest point c (fields.rs: the field's back shell).
+pub const BEHIND: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
 /// A distinct brick's samples (the first brick of its shape's): per sample, the nearest triangle within the band, its
-/// distance with the local side's sign (INFINITY: none) and material; None when no sample has one.
+/// distance with the local side's sign (INFINITY: none), material and whether it lies behind it; None when no sample
+/// has one.
+type Brick = (Vec<f32>, Vec<u16>, Vec<bool>);
 #[allow(clippy::too_many_arguments)]
-fn eval_brick(tris: &[Tri], list: &[u32], min: Vec3, h: f32, o: [usize; 3], band: f32) -> Option<(Vec<f32>, Vec<u16>)> {
+fn eval_brick(tris: &[Tri], list: &[u32], min: Vec3, h: f32, o: [usize; 3], band: f32) -> Option<Brick> {
     let tie_eps = 1e-4 * h;
     let sample = |v: [usize; 3]| min + (Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32) + 0.5) * h;
     let mut best = vec![(f32::INFINITY, u32::MAX, Vec3::ZERO); S3];
@@ -305,15 +312,18 @@ fn eval_brick(tris: &[Tri], list: &[u32], min: Vec3, h: f32, o: [usize; 3], band
     }
     let mut dist = vec![f32::INFINITY; S3];
     let mut mat = vec![0u16; S3];
+    let mut behind = vec![false; S3];
     for (l, &(d, ti, cp)) in best.iter().enumerate() {
         if ti != u32::MAX {
             let t = &tris[ti as usize];
             let p = sample([o[0] + l % S, o[1] + (l / S) % S, o[2] + l / (S * S)]);
-            dist[l] = if (p - cp).dot(t.n) >= 0.0 { d } else { -d };
+            let side = (p - cp).dot(t.n);
+            dist[l] = if side >= 0.0 { d } else { -d };
             mat[l] = t.mat;
+            behind[l] = side < -BEHIND * d;
         }
     }
-    Some((dist, mat))
+    Some((dist, mat, behind))
 }
 
 /// A distinct brick's components: its samples beyond the surface band (|d| ≥ surf) labelled by 6-connectivity within
@@ -472,7 +482,7 @@ pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], mi
         })
         .collect();
     drop(keys);
-    let evals: Vec<Option<(Vec<f32>, Vec<u16>)>> = reps.par_iter().map(|&k| eval_brick(&tris, list(k), min, h, bcoord(k).map(|x| x * B), band)).collect();
+    let evals: Vec<Option<Brick>> = reps.par_iter().map(|&k| eval_brick(&tris, list(k), min, h, bcoord(k).map(|x| x * B), band)).collect();
     // per brick its shape (NONE: no sample within the band)
     let mut shape = vec![NONE; nbt];
     for (&k, &s) in cand.iter().zip(&cand_shape) {
@@ -484,20 +494,21 @@ pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], mi
 
     if !signed {
         let mut out_id = vec![NONE; evals.len()];
-        let (mut dist, mut mat) = (vec![], vec![]);
+        let (mut dist, mut mat, mut behind) = (vec![], vec![], vec![]);
         for (s, e) in evals.iter().enumerate() {
-            if let Some((d, m)) = e {
+            if let Some((d, m, b)) = e {
                 out_id[s] = (dist.len() / S3) as u32;
                 dist.extend(d.iter().map(|d| d.abs().min(band)));
                 mat.extend_from_slice(m);
+                behind.extend_from_slice(b);
             }
         }
         let table = shape.iter().map(|&s| if s == NONE { EMPTY_OUT } else { out_id[s as usize] }).collect();
-        return SparseVolume { table, dist, mat };
+        return SparseVolume { table, dist, mat, behind };
     }
 
     // 3. components: per distinct brick its labels; nodes are the stored bricks' labels, then the empty bricks
-    let info: Vec<Option<Comps>> = evals.par_iter().map(|e| e.as_ref().map(|(d, _)| comps(d, surf))).collect();
+    let info: Vec<Option<Comps>> = evals.par_iter().map(|e| e.as_ref().map(|(d, _, _)| comps(d, surf))).collect();
     let ci = |s: u32| info[s as usize].as_ref().unwrap();
     let mut base = vec![0u32; nbt];
     let mut nl = 0usize;
@@ -669,5 +680,6 @@ pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], mi
         .collect();
     let dist = bricks.concat();
     let mat = todo.iter().flat_map(|(s, _)| evals[*s as usize].as_ref().unwrap().1.iter().copied()).collect();
-    SparseVolume { table, dist, mat }
+    let behind = todo.iter().flat_map(|(s, _)| evals[*s as usize].as_ref().unwrap().2.iter().copied()).collect();
+    SparseVolume { table, dist, mat, behind }
 }

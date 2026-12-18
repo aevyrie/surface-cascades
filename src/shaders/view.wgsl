@@ -535,8 +535,11 @@ fn v_trace(ro: vec3f, rd: vec3f, tmax: f32) -> f32 {
 struct Hit { p: vec3f, n: vec3f, id: f32, ok: bool }
 var<private> g_alb: vec3f;
 var<private> g_has_alb: bool = false;   // textured base colour from the G-buffer (overrides material() albedo)
+var<private> g_bias: f32;               // the pixel's field-side offset along its normal (px_bias; primary_hit sets it)
+// a G-buffer pixel's field-side offset: half a voxel, and on a triangle's back (normal's w 2) the back shell's depth
+fn px_bias(p: vec3f, w: f32) -> f32 { return frame.bias + select(0., back_shell(p), w > 1.5); }
 fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
-  var h: Hit; h.ok = false;
+  var h: Hit; h.ok = false; g_bias = frame.bias;
   if (PRIMARY == 1u) {
     let t = trace(ro, rd, 0., frame.t_max); if (t < 0.) { return h; }
     h.p = ro + rd * t; h.id = map(h.p).y; h.n = calc_n(h.p); h.ok = true; return h;
@@ -547,7 +550,7 @@ fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
   }
   let g = textureLoad(gb_pos, px, 0); let gn = textureLoad(gb_nrm, px, 0);
   if (gn.w <= 0.) { return h; }
-  h.p = g.xyz; h.n = gn.xyz; h.id = g.w; h.ok = true;
+  h.p = g.xyz; h.n = gn.xyz; h.id = g.w; h.ok = true; g_bias = px_bias(h.p, gn.w);
   let ga = textureLoad(gb_alb, px, 0); g_has_alb = ga.w > .5; g_alb = ga.rgb;
   return h;
 }
@@ -559,8 +562,10 @@ fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
 const DIRECT_ONLY: bool = (VSKIP & 16384u) != 0u;
 // A primary hit is on the exact surface (the mesh's position and interpolated normal): direct light and its highlights
 // are evaluated there. Its shadow rays start px_lift() above it, since the distance field they march may place the
-// surface up to half a voxel (frame.bias) off; the probe and near-field lookups use the offset point pn.
-fn px_lift() -> f32 { return frame.bias + SH_LIFT; }
+// surface up to half a voxel (frame.bias) off; the probe and near-field lookups use the offset point pn. On a
+// triangle's back (G-buffer normal w 2, raster.wgsl) the field holds the back shell, so the pixel's offset point lies
+// beyond it as well (g_bias).
+fn px_lift() -> f32 { return g_bias + SH_LIFT; }
 // Direct light at the pixel's surface point, recording its shadow factors (g_vis) for direct_spec. The lights proved
 // clear for the pixel's whole tile (tile_light_main) take shadow factor 1 instead of a march, those proved blocked 0;
 // the others' marches skip the stretch the tile's proof covered, and read the static field only where the tile's cones
@@ -628,7 +633,7 @@ var<private> g_dl_e: vec3f;   // the direct pass's direct irradiance
 var<private> g_dl_s: vec3f;   // and highlights (direct_spec)
 fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>) -> vec3f {
   let mat = surf_mat(p, id);
-  let pn = p + n * frame.bias;   // primary hits are on the exact surface; the GI/shadow field may be offset by ~½ voxel
+  let pn = p + n * g_bias;   // primary hits are on the exact surface; the GI/shadow field may be offset by ~½ voxel
   let gi = !DIRECT_ONLY && frame.gi != 0u;
   var E = vec3f(0.);
   if (!DIRECT_ONLY) { E = near_indirect(p, pn, n); }
@@ -725,7 +730,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     return;
   }
   let p = hit.p; let n = hit.n; let m = vec2f(0., hit.id); let t = length(p - eye);
-  let pb = p + n * frame.bias;
+  let pb = p + n * g_bias;
   var c: vec3f; var sp: vec3f;
   switch (DBG) {
     case 1u: { c = near_indirect(p, pb, n) / PI; }
@@ -772,7 +777,7 @@ fn dl_main(@builtin(global_invocation_id) gid: vec3u) {
   var Sd = vec3f(0.);
   if (!lambert(mat)) {
     let gi = !DIRECT_ONLY && frame.gi != 0u;
-    g_lobe_t = select(0., lobe_t_end(p + n * frame.bias, mat.rough), gi);
+    g_lobe_t = select(0., lobe_t_end(p + n * g_bias, mat.rough), gi);
     Sd = direct_spec(p, n, -rd, mix(vec3f(.04), mat.alb, mat.metal), mat.rough);
   }
   hist[(1u - vu.misc.w) * npx() + di] = vec4f(E, 0.);
@@ -799,6 +804,7 @@ fn tile_at(px: vec2u) -> u32 {
 var<workgroup> w_tlo: array<atomic<u32>, 3>;   // origins' bounding box: min (as ~key), max (key) of each axis
 var<workgroup> w_thi: array<atomic<u32>, 3>;
 var<workgroup> w_tn: array<atomic<i32>, 4>;    // normals' sum (fixed point), valid pixels
+var<workgroup> w_tx: atomic<u32>;              // the largest lift beyond px_lift() (a back face's shell), as key
 // order-preserving u32 key of a float
 fn fkey(f: f32) -> u32 { let b = bitcast<u32>(f); return select(b | 0x80000000u, ~b, (b & 0x80000000u) != 0u); }
 fn fkey_inv(k: u32) -> f32 { return bitcast<f32>(select(~k, k & 0x7fffffffu, (k & 0x80000000u) != 0u)); }
@@ -808,7 +814,9 @@ fn tile_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocatio
   if (inb) {
     let gn = textureLoad(gb_nrm, vec2i(gid.xy), 0);
     if (gn.w > 0.) {
-      let o = textureLoad(gb_pos, vec2i(gid.xy), 0).xyz + gn.xyz * px_lift();
+      let gp = textureLoad(gb_pos, vec2i(gid.xy), 0).xyz;
+      g_bias = px_bias(gp, gn.w); atomicMax(&w_tx, fkey(g_bias - frame.bias));
+      let o = gp + gn.xyz * px_lift();
       for (var i = 0; i < 3; i++) { atomicMax(&w_tlo[i], ~fkey(o[i])); atomicMax(&w_thi[i], fkey(o[i])); atomicAdd(&w_tn[i], i32(round(gn[i] * 1024.))); }
       atomicAdd(&w_tn[3], 1);
     }
@@ -820,7 +828,10 @@ fn tile_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocatio
   if (atomicLoad(&w_tn[3]) == 0) { if (li == 0u) { hist[k] = vec4f(0., 0., 0., -1.); } return; }
   let lo = vec3f(fkey_inv(~atomicLoad(&w_tlo[0])), fkey_inv(~atomicLoad(&w_tlo[1])), fkey_inv(~atomicLoad(&w_tlo[2])));
   let hi = vec3f(fkey_inv(atomicLoad(&w_thi[0])), fkey_inv(atomicLoad(&w_thi[1])), fkey_inv(atomicLoad(&w_thi[2])));
-  let c = .5 * (lo + hi); let rho = .5 * length(hi - lo) + 1e-4;
+  // the proofs take every pixel's lift as px_lift() at the frame's bias: a larger one (a back face's) widens the
+  // origins' ball by its excess, so every receiver still lies within rho + px_lift() of c
+  g_bias = frame.bias;
+  let c = .5 * (lo + hi); let rho = .5 * length(hi - lo) + 1e-4 + fkey_inv(atomicLoad(&w_tx));
   if (li == 0u) { hist[k] = vec4f(c, rho); return; }
   // empty balls along the mean normal at 2, 8, 32, 128 rho, each its distance's radius
   let ns = vec3f(f32(atomicLoad(&w_tn[0])), f32(atomicLoad(&w_tn[1])), f32(atomicLoad(&w_tn[2])));
@@ -841,6 +852,7 @@ fn tile_light_main(@builtin(global_invocation_id) gid: vec3u) {
   let b = select(select(9u + a - nl - ns, 8u, a == nl && ns == 1u), a, a < nl);
   let k = tile_at(8u * vec2u(tile % nt.x, tile / nt.x));
   let C = hist[k]; if (C.w < 0.) { return; }
+  g_bias = frame.bias;   // the tile's ball (tile_main) holds the back faces' larger lifts
   let J = tile_light(b, C.xyz, C.w, px_lift(), array<vec4f, 4>(hist[k + 1u], hist[k + 2u], hist[k + 3u], hist[k + 4u]));
   // flags: 1 the cones are clear of moving objects, 2 the march returns 0 (tile_blocked)
   var fl = select(0., 1., tile_movers_clear(b, C.xyz, C.w, px_lift()));

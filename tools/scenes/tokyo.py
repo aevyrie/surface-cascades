@@ -30,8 +30,9 @@ The model is imported with Blender's glTF importer (which decodes its Draco mesh
 - The night scene's lamp lenses, interiors and lantern cable are copies of the day's objects with brighter materials
   (the cable's copy keeps the day's animation).
 
-The model is thinner than scene_lib.min_thickness in many places (railings, wires, signs, leaves), so thin parts
-leak light; its foliage and wires are alpha-masked cards, solid in the SDF.
+The model is thinner than scene_lib.min_thickness in many places (railings, wires, signs, leaves); its open surfaces
+block light at any thickness (surface-rc's fields give every face a slab behind it), and its foliage and wires are
+alpha-masked cards, solid in the SDF.
 
 Cameras: street (the front street at eye height), corner (the corner shop and the tram from above the crossing),
 overview (the whole diorama), and fly (animated: a 10 s flight from the street round the corner up to the overview,

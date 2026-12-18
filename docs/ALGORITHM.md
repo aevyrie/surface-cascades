@@ -24,15 +24,28 @@ The scene is a signed distance field (SDF): `scene_static` ∪ `scene_dynamic` f
 rays sphere-trace it: the analytic furnace test its exact SDF; glTF scenes a clipmap of voxel size h = s₀/1.5625
 (what the level-0 probes resolve) composited from per-mesh fields (docs/plans/instance-fields.md; empty space that
 reaches none of the scene's probe volumes, such as the outside of a closed shell, is baked solid, as is space
-between coincident faces of touching solids). Each ray sample reads a dense grid of the static distance at every fourth
+between coincident faces of touching solids). Every surface stands in the fields as at least a slab behind its faces,
+1.75 voxels of the level deep (fields.rs `SHELL`): a sample the bake leaves outside though it lies behind its nearest
+face, within 45° of the face's normal, takes the signed distance of the slab from that face. A narrow band of distances
+holds a sheet thinner than a voxel as a dip that need not go below zero, so a single-sided sheet or an open shell would
+let light through; with the slab it blocks rays as it does in the scene, whatever its thickness. The slab is deeper than
+a voxel's diagonal, so every cell a flat face cuts reads the face's own plane as its zero. Space behind a closed solid's
+faces is inside it already, so solids keep their shape, and a face's front, where light and the camera arrive, stays
+where it is. A coarser level's sample takes the slab only beyond level 0's half diagonal from the surface, where level
+0's nearest sample gives it the right side: nearer, a sample just inside a solid can read as outside and behind its
+face. A field with no slab anywhere keeps its exact empty-space floors; one with a slab lowers them by the slab's depth.
+A pixel on a triangle's back (its winding clockwise on screen) is inside its slab, so its field lookups
+start beyond it (`view.wgsl` `px_bias`). Each ray sample reads a dense grid of the static distance at every fourth
 voxel (less its interpolation error, a bound) together with its brick's page, and steps on the larger bound: the
 dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. Primary visibility is
 exact: the raster G-buffer for meshes, moving ones drawn from their own triangles at the current pose, skinned ones
 skinned in the vertex stage (analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A pixel's surface point
 and shading normal are the mesh's: its position and interpolated vertex normal.
 
-- **E1, SDF approximation.** Hits and normals are off by O(h). Walls thinner than about 2h open or close, which
-  causes leaks or false occlusion.
+- **E1, SDF approximation.** Hits and normals are off by O(h). Closed solids thinner than about 2h open (their
+  faces are each other's fronts, so neither gains the back slab), and gaps narrower than that close. An open
+  surface's back side is 1.75 voxels thicker than it is: its occlusion reaches that far behind it and, behind its
+  edges, past them; on a back face, contact shadows within that depth are missed.
 
 ## Materials
 
@@ -401,9 +414,9 @@ Lipschitz bound, the longest stretch of the ray over which every point of every 
 disc pay nothing extra.
 A pixel's lights and their cones run in one loop, one cone march per pass: a pixel that splits marches its sub-cones
 while the others in its SIMD group march their next lights' cones, instead of waiting for it.
-Inside solid the march steps at most 3 cm, half the thinnest wall scenes are built with (`scene_lib.min_thickness`,
-at least 6.25 cm), so a run through such a wall keeps a sample inside it; thinner geometry can read as no occluder in
-the inner half. A point deeper inside solid than the cone's radius blocks the whole disc.
+Inside solid the march steps at most 3 cm, under half of an open surface's slab in the fields (1.75 voxels, 7 cm at a
+4 cm voxel) and half the thinnest closed wall scenes are built with (`scene_lib.min_thickness`, at least 6.25 cm), so
+a run through either keeps a sample inside it. A point deeper inside solid than the cone's radius blocks the whole disc.
 A light's unoccluded irradiance counts only its part above the receiver's horizon, so its shadow is the visible share
 of that part. A cone toward a light near the horizon reaches below the receiver's own plane, which the march reads as
 an occluder covering exactly the part below the horizon; the share that plane alone would leave (it lies the lift plus

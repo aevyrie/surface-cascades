@@ -68,6 +68,23 @@ const HALF_DIAG: f32 = 0.8660254;
 /// A voxel's diagonal, in voxels: the samples of one trilinear read are within it of each other, so when one of them
 /// is clamped to the band (the distance at least the band there), all are at least the band less this.
 const DIAG: f32 = 1.7320508;
+/// The back shell's depth, in voxels of its level: every surface stands in the field as at least a slab this deep
+/// behind its faces, so a single-sided sheet or an open shell, thinner than a voxel or of no thickness at all, blocks
+/// rays as it does in the scene. A voxel's diagonal and a little more: every cell a flat face cuts has all its back
+/// samples within it, so a trilinear read there has the face's own plane as its zero (`shell`).
+pub const SHELL: f32 = 1.75;
+/// A sample's value with the back shell of depth e: where the bake left the sample outside (d >= 0) though it lies
+/// behind its nearest face (bake.rs BEHIND), the signed distance of the slab from that face to e behind it (-d in its
+/// nearer half, d - e beyond its middle); every other sample keeps the bake's value. Space inside a closed solid is
+/// already inside, so solids keep their shape; open surfaces gain the slab on their back side, and their front side,
+/// which light and the camera reach, stays where it is.
+fn shell(d: f32, behind: bool, e: f32) -> f32 {
+    if d >= 0.0 && behind {
+        if d < 0.5 * e { -d } else { d - e }
+    } else {
+        d
+    }
+}
 
 /// Triangles of one part in its local frame.
 pub struct MeshSrc {
@@ -88,7 +105,8 @@ pub struct Field {
     pub h: f32,
     /// samples per axis, 8·nb + 1
     pub dims: [usize; 3],
-    /// the mesh's bounds
+    /// the bounds of what the field holds: the mesh's, or with back shells (`SHELL`), which can reach past the mesh but
+    /// never past its samples, the samples' box
     pub lo: Vec3,
     pub hi: Vec3,
     /// bounding sphere of the triangles (local frame): centre, radius
@@ -661,7 +679,7 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
         }
     };
     let mut out = FieldBuild {
-        f: Field { name: src.name.clone(), min, h, dims, lo: mn, hi: mx, ctr: Vec3::ZERO, rad: 0.0, levels: vec![], pal: 0 },
+        f: Field { name: src.name.clone(), min, h, dims, lo: min + 0.5 * h, hi: min + (Vec3::new(dims[0] as f32, dims[1] as f32, dims[2] as f32) - 0.5) * h, ctr: Vec3::ZERO, rad: 0.0, levels: vec![], pal: 0 },
         pages: vec![],
         codes: vec![],
         ids: vec![],
@@ -682,7 +700,10 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
     let hash = |slots: &[[u8; 2]]| hash128(bytemuck::cast_slice(slots));
     // level 0: its bricks are distinct up to quantisation
     pal(&mut palette, &mut pal_of, &fine.mat);
-    let slots: Vec<[u8; 2]> = fine.dist.iter().zip(&fine.mat).map(|(&d, &m)| [q8(d / band * 0.5 + 0.5), pal_of[m as usize] as u8]).collect();
+    let e0 = SHELL * h;
+    // whether any sample of any level is in a back shell (a mesh with no open surface has none)
+    let shelled = std::sync::atomic::AtomicBool::new(fine.dist.iter().zip(&fine.behind).any(|(&d, &b)| d >= 0.0 && b));
+    let slots: Vec<[u8; 2]> = fine.dist.iter().zip(&fine.mat).zip(&fine.behind).map(|((&d, &m), &b)| [q8(shell(d, b, e0) / band * 0.5 + 0.5), pal_of[m as usize] as u8]).collect();
     let hashes: Vec<u128> = slots.par_chunks(S3).map(hash).collect();
     let id: Vec<u32> = slots.chunks(S3).zip(&hashes).map(|(s, &hh)| intern(s, hh)).collect();
     let table: Vec<u32> = fine.table.iter().map(|&e| if e >= EMPTY_OUT { e } else { id[e as usize] }).collect();
@@ -722,7 +743,14 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
                         .map(|i| {
                             let d = v.dist[e * S3 + i];
                             let d = if sign0(at(c, [i % S, (i / S) % S, i / (S * S)])) { -d } else { d };
-                            [q8(d / range * 0.5 + 0.5), pal_of[v.mat[e * S3 + i] as usize] as u8]
+                            // level 0's sign holds where the surface is farther than its nearest sample (HALF_DIAG
+                            // level-0 voxels): nearer, a sample inside a solid can read as outside and behind its
+                            // face, so the shell starts there
+                            let b = v.behind[e * S3 + i] && d >= HALF_DIAG * h;
+                            if d >= 0.0 && b {
+                                shelled.store(true, Relaxed);
+                            }
+                            [q8(shell(d, b, SHELL * hk) / range * 0.5 + 0.5), pal_of[v.mat[e * S3 + i] as usize] as u8]
                         })
                         .collect();
                     let hh = hash(&slots[..]);
@@ -738,6 +766,17 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
         if top {
             break;
         }
+    }
+    // a field with back shells: a point of an empty brick lies at least its floor from the triangles and so at least
+    // the floor less the level's shell from the shells' surface; its bounds are its samples' box, which holds the
+    // shells (a field without them keeps the mesh's bounds)
+    let shelled = shelled.into_inner();
+    if shelled {
+        for (k, l) in out.f.levels.iter_mut().enumerate() {
+            l.floor -= SHELL * h * (1u32 << k) as f32;
+        }
+    } else {
+        (out.f.lo, out.f.hi) = (mn, mx);
     }
     // the distinct bricks, CHUNK to a frame
     out.n_bricks = (bricks.len() / S3) as u32;
@@ -759,7 +798,8 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
         );
     }
     out.f.ctr = (mn + mx) * 0.5;
-    out.f.rad = src.indices.iter().flatten().map(|&i| (src.positions[i as usize] - out.f.ctr).length()).fold(0.0, f32::max);
+    // the triangles' bounding sphere, grown by level 0's back shell (a mover's field is read from level 0)
+    out.f.rad = src.indices.iter().flatten().map(|&i| (src.positions[i as usize] - out.f.ctr).length()).fold(0.0, f32::max) + if shelled { SHELL * h } else { 0.0 };
     out.palette = palette;
     Some(out)
 }

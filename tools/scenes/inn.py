@@ -15,8 +15,8 @@ The model is rebuilt for surface-rc:
   base-colour texture (scene_lib.plain_materials). The emissive texture marks the practicals (candle flames, the
   lantern's panes, the stove's grate): their faces become objects of their own, which glow by day; the rest of the
   mesh has no emission and is in both scenes.
-- The geometry is the model's own. Its single-surface walls and other sheets are thinner than
-  scene_lib.min_thickness, so they leak light.
+- The geometry is the model's own, single-surface walls and other sheets included: surface-rc's fields give every
+  face a slab behind it, so they block light at any thickness.
 - At night each candle's flame card is replaced by a small sphere light at the flame and the lantern's panes by a
   sphere light inside its frame; the grate (a curved strip, not a rectangle) is a copy that glows brighter and
   lights the room through the cascades.
