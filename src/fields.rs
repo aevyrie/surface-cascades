@@ -22,10 +22,11 @@
 //! lower bounds, continuous.
 //!
 //! Pages: each level's bricks in pages of PB³. A page is empty outside or inside as a whole, or holds its bricks'
-//! codes (2 bits each: empty outside, inside, stored) and its stored bricks' slots, compressed on their own (zstd), so
-//! a page decodes alone. The library keeps the pages compressed; the CPU decodes those it reads into a cache of at
-//! most CPU_CACHE bytes (`FieldLib::page`), and the GPU holds those this frame's composite needs in a pool of fixed
-//! size (field_pool.rs).
+//! codes (2 bits each: empty outside, inside, stored) and its stored bricks' ids among the field's distinct bricks:
+//! bricks that hold the same samples (a plane's along it, an edge's along the edge) are stored once, in chunks of
+//! CHUNK compressed on their own (zstd), so a chunk decodes alone. The library keeps the chunks compressed; the CPU
+//! decodes the pages and chunks it reads into caches of bounded size (`FieldLib::page`, `chunk`), and the GPU holds
+//! those this frame's composite needs in a pool of fixed size (field_pool.rs).
 //!
 //! An instance is a field placed by a rigid transform (its scale is baked into the field); its world box bounds
 //! where the field is read. Rays never march the fields: the clipmap (clipmap.rs) composites their union.
@@ -39,7 +40,7 @@ use bevy::math::{Mat3, Mat4, UVec3, Vec3};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use crate::bake::{bake_sparse, BakeOpts, EMPTY_IN, EMPTY_OUT};
+use crate::bake::{bake_sparse, hash128, BakeOpts, FxMap, EMPTY_IN, EMPTY_OUT};
 
 /// A mover's field is read within REACH of its bounding sphere (fields.wgsl sdf_mesh_movers; farther, the distance
 /// to that sphere): its box extends REACH past the mesh, so every read is inside the field.
@@ -55,8 +56,10 @@ pub const S3: usize = S * S * S;
 /// Bricks per page along an axis, and per page.
 pub const PB: usize = 8;
 pub const PB3: usize = PB * PB * PB;
-/// Bytes of decoded pages the CPU keeps (`FieldLib::page`).
+/// Bytes of decoded pages and chunks the CPU keeps (`FieldLib::page`, `chunk`).
 const CPU_CACHE: usize = 256 << 20;
+/// Distinct bricks per compressed chunk.
+pub const CHUNK: usize = 64;
 /// vec4s per field in the GPU data (fields.wgsl FH).
 const FH: usize = 4;
 /// Half a voxel's diagonal, in voxels: a point of a brick is at most this far from one of its samples, and a trilinear
@@ -138,7 +141,13 @@ pub struct FieldBuild {
     pub pages: Vec<Page>,
     /// the codes of the pages that are not wholly empty
     pub codes: Vec<Codes>,
-    /// the pages' slots, each page's a zstd frame (`Page::off`, `len`)
+    /// the stored bricks' ids among the distinct bricks, page by page (`Page::at`)
+    pub ids: Vec<u32>,
+    /// distinct bricks
+    pub n_bricks: u32,
+    /// the distinct bricks' slots (9³ texels each, x fastest), CHUNK bricks to a zstd frame: per chunk (offset, length)
+    /// in `frames`
+    pub chunks: Vec<(usize, u32)>,
     pub frames: Vec<u8>,
     /// material ids by texel index
     pub palette: Vec<u16>,
@@ -151,35 +160,74 @@ pub type Codes = [u8; PB3 / 4];
 pub struct Page {
     /// EMPTY_OUT / EMPTY_IN: every brick of it so; else its codes' index
     pub kind: u32,
-    /// stored bricks; their slots (in brick order, 9³ texels each, x fastest) are the zstd frame at off .. off + len
+    /// stored bricks (in brick order: their ids are ids[at .. at + n])
     pub n: u32,
-    pub off: usize,
-    pub len: u32,
+    pub at: usize,
 }
 
-/// A decoded page: per brick (x fastest) its slot among `slots`, or OUT16 / IN16.
+/// A decoded page: per brick (x fastest) its distinct brick in the library, or EMPTY_OUT / EMPTY_IN.
 pub struct PageData {
-    pub table: [u16; PB3],
-    pub slots: Vec<[u8; 2]>,
-}
-pub const OUT16: u16 = u16::MAX - 1;
-pub const IN16: u16 = u16::MAX;
-
-impl PageData {
-    fn bytes(&self) -> usize {
-        2 * PB3 + 2 * self.slots.len()
-    }
+    pub table: [u32; PB3],
 }
 
-/// The pages the CPU has decoded (`FieldLib::page`): at most CPU_CACHE bytes, the least recently read dropped first.
-#[derive(Default)]
-struct PageCache {
-    data: Vec<RwLock<Option<Arc<PageData>>>>,
-    /// per page, the clock when last read
+/// Decoded items (pages, chunks) on the CPU: at most CPU_CACHE bytes each, the least recently read dropped first.
+struct Cache<T> {
+    data: Vec<RwLock<Option<(Arc<T>, usize)>>>,
+    /// per item, the clock when last read
     used: Vec<AtomicU32>,
     clock: AtomicU32,
     bytes: AtomicUsize,
     trim: Mutex<()>,
+}
+
+impl<T> Default for Cache<T> {
+    fn default() -> Self {
+        Self { data: vec![], used: vec![], clock: AtomicU32::new(0), bytes: AtomicUsize::new(0), trim: Mutex::new(()) }
+    }
+}
+
+impl<T> Cache<T> {
+    fn resize(&mut self, n: usize) {
+        self.data.resize_with(n, Default::default);
+        self.used.resize_with(n, Default::default);
+    }
+
+    /// Item i, decoded by `make` (the item and its bytes) if it is not held.
+    fn get(&self, i: usize, make: impl FnOnce() -> (T, usize)) -> Arc<T> {
+        self.used[i].store(self.clock.load(Relaxed), Relaxed);
+        if let Some((d, _)) = self.data[i].read().unwrap().as_ref() {
+            return d.clone();
+        }
+        let (d, b) = make();
+        let d = Arc::new(d);
+        {
+            let mut w = self.data[i].write().unwrap();
+            if let Some((e, _)) = w.as_ref() {
+                return e.clone();
+            }
+            *w = Some((d.clone(), b));
+        }
+        if self.bytes.fetch_add(b, Relaxed) + b > CPU_CACHE {
+            self.trim();
+        }
+        d
+    }
+
+    /// Drop the least recently read items until three quarters of CPU_CACHE are held.
+    fn trim(&self) {
+        let Ok(_one) = self.trim.try_lock() else { return };
+        self.clock.fetch_add(1, Relaxed);
+        let mut held: Vec<(u32, usize)> = (0..self.data.len()).filter(|&i| self.data[i].read().unwrap().is_some()).map(|i| (self.used[i].load(Relaxed), i)).collect();
+        held.sort_unstable();
+        for (_, i) in held {
+            if self.bytes.load(Relaxed) <= CPU_CACHE / 4 * 3 {
+                break;
+            }
+            if let Some((_, b)) = self.data[i].write().unwrap().take() {
+                self.bytes.fetch_sub(b, Relaxed);
+            }
+        }
+    }
 }
 
 /// Pages per axis of a level of `nbk` bricks.
@@ -187,28 +235,32 @@ pub fn level_np(nbk: [usize; 3]) -> [usize; 3] {
     nbk.map(|b| b.div_ceil(PB))
 }
 
-/// A page's slots, compressed (natively; only the bake compresses).
+/// Slots, compressed (natively; only the bake compresses).
 #[cfg(not(target_arch = "wasm32"))]
 fn compress(slots: &[[u8; 2]]) -> Vec<u8> {
     zstd::bulk::compress(bytemuck::cast_slice(slots), ZSTD_LEVEL).expect("zstd")
 }
-/// Zstandard level of the pages: high, as they are written once and read often (decoding is as fast at any level).
+#[cfg(target_arch = "wasm32")]
+fn compress(_: &[[u8; 2]]) -> Vec<u8> {
+    unreachable!("fields are baked natively")
+}
+/// Zstandard level of the chunks: high, as they are written once and read often (decoding is as fast at any level).
 #[cfg(not(target_arch = "wasm32"))]
 const ZSTD_LEVEL: i32 = 19;
 
-/// n slots from a page's frame.
+/// n slots from a chunk's frame.
 pub fn decompress(frame: &[u8], n: usize) -> Vec<[u8; 2]> {
     let mut slots = vec![[0u8; 2]; n * S3];
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let got = zstd::bulk::decompress_to_buffer(frame, bytemuck::cast_slice_mut(&mut slots)).expect("a field page's frame");
-        assert_eq!(got, 2 * n * S3, "a field page's frame");
+        let got = zstd::bulk::decompress_to_buffer(frame, bytemuck::cast_slice_mut(&mut slots)).expect("a field chunk's frame");
+        assert_eq!(got, 2 * n * S3, "a field chunk's frame");
     }
     #[cfg(target_arch = "wasm32")]
     {
         use std::io::Read;
-        let mut dec = ruzstd::decoding::StreamingDecoder::new(frame).expect("a field page's frame");
-        dec.read_exact(bytemuck::cast_slice_mut(&mut slots)).expect("a field page's frame");
+        let mut dec = ruzstd::decoding::StreamingDecoder::new(frame).expect("a field chunk's frame");
+        dec.read_exact(bytemuck::cast_slice_mut(&mut slots)).expect("a field chunk's frame");
     }
     slots
 }
@@ -230,12 +282,18 @@ pub struct Instance {
 pub struct FieldLib {
     pub fields: Vec<Field>,
     pub instances: Vec<Instance>,
-    /// every field's levels' pages, their codes and frames (FieldBuild)
+    /// every field's levels' pages, their codes and ids, the distinct bricks' chunks (FieldBuild; a field's first brick
+    /// is a multiple of CHUNK, so brick b is in chunk b / CHUNK)
     pub pages: Vec<Page>,
     codes: Vec<Codes>,
+    ids: Vec<u32>,
+    pub n_bricks: usize,
+    /// per chunk: its frame's offset and length, its bricks
+    chunks: Vec<(usize, u32, u32)>,
     frames: Vec<u8>,
     palette: Vec<u16>,
-    cache: PageCache,
+    page_cache: Cache<PageData>,
+    chunk_cache: Cache<Vec<[u8; 2]>>,
 }
 
 pub fn inv_rigid(r: Mat3, t: Vec3) -> [[f32; 4]; 3] {
@@ -296,13 +354,16 @@ impl FieldLib {
                     let mut f = b.f;
                     f.levels.iter_mut().for_each(|l| l.page += self.pages.len());
                     f.pal = self.palette.len();
-                    let (c0, o0) = (self.codes.len() as u32, self.frames.len());
-                    self.pages.extend(b.pages.iter().map(|p| Page { kind: if p.kind < EMPTY_OUT { p.kind + c0 } else { p.kind }, off: p.off + o0, ..*p }));
+                    let (c0, i0, b0, o0) = (self.codes.len() as u32, self.ids.len(), self.chunks.len() * CHUNK, self.frames.len());
+                    self.pages.extend(b.pages.iter().map(|p| Page { kind: if p.kind < EMPTY_OUT { p.kind + c0 } else { p.kind }, at: p.at + i0, ..*p }));
                     self.codes.extend_from_slice(&b.codes);
+                    self.ids.extend(b.ids.iter().map(|&i| i + b0 as u32));
+                    let nc = b.chunks.len();
+                    self.chunks.extend(b.chunks.iter().enumerate().map(|(c, &(o, l))| (o + o0, l, if c + 1 < nc { CHUNK as u32 } else { b.n_bricks - (CHUNK * c) as u32 })));
                     self.frames.extend_from_slice(&b.frames);
-                    let c = &mut self.cache;
-                    c.data.resize_with(self.pages.len(), Default::default);
-                    c.used.resize_with(self.pages.len(), Default::default);
+                    self.n_bricks = b0 + b.n_bricks as usize;
+                    self.page_cache.resize(self.pages.len());
+                    self.chunk_cache.resize(self.chunks.len());
                     self.palette.extend_from_slice(&b.palette);
                     self.fields.push(f);
                     self.fields.len() - 1
@@ -379,74 +440,48 @@ impl FieldLib {
         if self.pages[pi].kind >= EMPTY_OUT {
             return Err(self.pages[pi].kind);
         }
-        let d = self.page(pi);
-        match d.table[bi[0] % PB + PB * (bi[1] % PB + PB * (bi[2] % PB))] {
-            OUT16 => Err(EMPTY_OUT),
-            IN16 => Err(EMPTY_IN),
-            s => {
+        match self.page(pi).table[bi[0] % PB + PB * (bi[1] % PB + PB * (bi[2] % PB))] {
+            e if e >= EMPTY_OUT => Err(e),
+            id => {
                 let t = g - UVec3::from_array(bi.map(|b| (b * B) as u32)).as_vec3();
-                Ok((slot_read(&d.slots, s as usize, t) * 2.0 - 1.0) * lv.range)
+                Ok((slot_read(&self.chunk(id as usize / CHUNK), id as usize % CHUNK, t) * 2.0 - 1.0) * lv.range)
             }
         }
     }
 
-    /// Page pi decoded (not wholly empty).
+    /// Page pi decoded (not wholly empty): its bricks' distinct bricks.
     pub fn decode_page(&self, pi: usize) -> PageData {
         let pg = self.pages[pi];
         let c = &self.codes[pg.kind as usize];
-        let mut table = [OUT16; PB3];
-        let mut n = 0u16;
+        let mut table = [EMPTY_OUT; PB3];
+        let mut n = 0;
         for (li, e) in table.iter_mut().enumerate() {
             *e = match c[li / 4] >> (2 * (li % 4)) & 3 {
-                0 => OUT16,
-                1 => IN16,
+                0 => EMPTY_OUT,
+                1 => EMPTY_IN,
                 _ => {
                     n += 1;
-                    n - 1
+                    self.ids[pg.at + n - 1]
                 }
             };
         }
         assert_eq!(n as u32, pg.n, "a field page's codes");
-        let slots = if pg.n > 0 { decompress(&self.frames[pg.off..pg.off + pg.len as usize], pg.n as usize) } else { vec![] };
-        PageData { table, slots }
+        PageData { table }
     }
 
     /// Page pi decoded, through the CPU's cache.
     pub fn page(&self, pi: usize) -> Arc<PageData> {
-        let c = &self.cache;
-        c.used[pi].store(c.clock.load(Relaxed), Relaxed);
-        if let Some(d) = c.data[pi].read().unwrap().as_ref() {
-            return d.clone();
-        }
-        let d = Arc::new(self.decode_page(pi));
-        {
-            let mut w = c.data[pi].write().unwrap();
-            if let Some(e) = w.as_ref() {
-                return e.clone();
-            }
-            *w = Some(d.clone());
-        }
-        if c.bytes.fetch_add(d.bytes(), Relaxed) + d.bytes() > CPU_CACHE {
-            self.trim();
-        }
-        d
+        self.page_cache.get(pi, || (self.decode_page(pi), 4 * PB3))
     }
 
-    /// Drop the least recently read decoded pages until the cache holds three quarters of CPU_CACHE.
-    fn trim(&self) {
-        let c = &self.cache;
-        let Ok(_one) = c.trim.try_lock() else { return };
-        c.clock.fetch_add(1, Relaxed);
-        let mut held: Vec<(u32, usize)> = (0..c.data.len()).filter(|&i| c.data[i].read().unwrap().is_some()).map(|i| (c.used[i].load(Relaxed), i)).collect();
-        held.sort_unstable();
-        for (_, i) in held {
-            if c.bytes.load(Relaxed) <= CPU_CACHE / 4 * 3 {
-                break;
-            }
-            if let Some(d) = c.data[i].write().unwrap().take() {
-                c.bytes.fetch_sub(d.bytes(), Relaxed);
-            }
-        }
+    /// Chunk c's slots (CHUNK bricks; a field's last chunk fewer), through the CPU's cache.
+    pub fn chunk(&self, c: usize) -> Arc<Vec<[u8; 2]>> {
+        self.chunk_cache.get(c, || {
+            let (o, l, n) = self.chunks[c];
+            let slots = decompress(&self.frames[o..o + l as usize], n as usize);
+            let b = 2 * slots.len();
+            (slots, b)
+        })
     }
 
     pub fn inst_value(&self, i: usize, p: Vec3) -> f32 {
@@ -511,17 +546,16 @@ impl FieldLib {
         data[4 * i + 3] = [inst.field as f32, inst.dynamic as u32 as f32, 0.0, 0.0];
     }
 
-    /// MB: every page's slots decoded, the pages as the library holds them (compressed, with their codes)
+    /// MB: the distinct bricks decoded, the fields as the library holds them (chunks compressed, pages' codes and ids)
     pub fn mem_mb(&self) -> (f32, f32) {
         let mb = 1.0 / 1048576.0;
-        let slots: usize = self.pages.iter().map(|p| p.n as usize * S3 * 2).sum();
-        let held = self.frames.len() + self.codes.len() * PB3 / 4 + self.pages.len() * std::mem::size_of::<Page>();
-        (slots as f32 * mb, held as f32 * mb)
+        let held = self.frames.len() + self.codes.len() * PB3 / 4 + self.ids.len() * 4 + self.pages.len() * std::mem::size_of::<Page>();
+        ((self.n_bricks * S3 * 2) as f32 * mb, held as f32 * mb)
     }
 
-    /// Bytes of the pages the CPU holds decoded.
+    /// Bytes of the pages and chunks the CPU holds decoded.
     pub fn cache_bytes(&self) -> usize {
-        self.cache.bytes.load(Relaxed)
+        self.page_cache.bytes.load(Relaxed) + self.chunk_cache.bytes.load(Relaxed)
     }
 }
 
@@ -597,13 +631,14 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
     // palette: the material ids, in order of first use
     let mut palette: Vec<u16> = vec![];
     let mut pal_of = vec![u16::MAX; 1 << 16];
-    let mut pal = |m: u16| -> u8 {
-        if pal_of[m as usize] == u16::MAX {
-            assert!(palette.len() < 256, "field {}: more than 256 materials", src.name);
-            pal_of[m as usize] = palette.len() as u16;
-            palette.push(m);
+    let pal = |palette: &mut Vec<u16>, pal_of: &mut [u16], mats: &[u16]| {
+        for &m in mats {
+            if pal_of[m as usize] == u16::MAX {
+                assert!(palette.len() < 256, "field {}: more than 256 materials", src.name);
+                pal_of[m as usize] = palette.len() as u16;
+                palette.push(m);
+            }
         }
-        pal_of[m as usize] as u8
     };
     let q8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     // level 0: signed, with the bake's sealing
@@ -625,10 +660,34 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
             e => fine.dist[e as usize * S3 + (v[0] - B * bi[0]) + S * ((v[1] - B * bi[1]) + S * (v[2] - B * bi[2]))] < 0.0,
         }
     };
-    let mut out = FieldBuild { f: Field { name: src.name.clone(), min, h, dims, lo: mn, hi: mx, ctr: Vec3::ZERO, rad: 0.0, levels: vec![], pal: 0 }, pages: vec![], codes: vec![], frames: vec![], palette: vec![] };
-    let slots: Vec<[u8; 2]> = fine.dist.iter().zip(&fine.mat).map(|(&d, &m)| [q8(d / band * 0.5 + 0.5), pal(m)]).collect();
+    let mut out = FieldBuild {
+        f: Field { name: src.name.clone(), min, h, dims, lo: mn, hi: mx, ctr: Vec3::ZERO, rad: 0.0, levels: vec![], pal: 0 },
+        pages: vec![],
+        codes: vec![],
+        ids: vec![],
+        n_bricks: 0,
+        chunks: vec![],
+        frames: vec![],
+        palette: vec![],
+    };
+    // the field's distinct bricks: their slots, and their ids by contents
+    let mut bricks: Vec<[u8; 2]> = vec![];
+    let mut by_hash: FxMap<u128, u32> = FxMap::default();
+    let mut intern = |slots: &[[u8; 2]], h: u128| -> u32 {
+        *by_hash.entry(h).or_insert_with(|| {
+            bricks.extend_from_slice(slots);
+            (bricks.len() / S3) as u32 - 1
+        })
+    };
+    let hash = |slots: &[[u8; 2]]| hash128(bytemuck::cast_slice(slots));
+    // level 0: its bricks are distinct up to quantisation
+    pal(&mut palette, &mut pal_of, &fine.mat);
+    let slots: Vec<[u8; 2]> = fine.dist.iter().zip(&fine.mat).map(|(&d, &m)| [q8(d / band * 0.5 + 0.5), pal_of[m as usize] as u8]).collect();
+    let hashes: Vec<u128> = slots.par_chunks(S3).map(hash).collect();
+    let id: Vec<u32> = slots.chunks(S3).zip(&hashes).map(|(s, &hh)| intern(s, hh)).collect();
+    let table: Vec<u32> = fine.table.iter().map(|&e| if e >= EMPTY_OUT { e } else { id[e as usize] }).collect();
     out.f.levels.push(Level { page: 0, range: band, floor: band - HALF_DIAG * h });
-    paginate(nb, &fine.table, &slots, &mut out);
+    paginate(nb, &table, &mut out);
     let copts = BakeOpts::default();
     for k in 1.. {
         let hk = h * (1u32 << k) as f32;
@@ -646,35 +705,58 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
                 *e = EMPTY_IN;
             }
         }
-        let (corner, at, sign0) = (&corner, &at, &sign0);
-        let stored: Vec<(usize, usize)> = v.table.iter().enumerate().filter(|&(_, &e)| e < EMPTY_OUT).map(|(b, &e)| (b, e as usize)).collect();
-        let signs: Vec<bool> = stored
-            .par_iter()
-            .flat_map_iter(|&(b, _)| {
-                let c = corner(b);
-                (0..S3).map(move |i| [i % S, (i / S) % S, i / (S * S)]).map(move |t| sign0(at(c, t)))
-            })
-            .collect();
-        for (j, &(_, e)) in stored.iter().enumerate() {
-            for i in 0..S3 {
-                if signs[j * S3 + i] {
-                    v.dist[e * S3 + i] = -v.dist[e * S3 + i];
-                }
-            }
-        }
-        let slots: Vec<[u8; 2]> = v.dist.iter().zip(&v.mat).map(|(&d, &m)| [q8(d / range * 0.5 + 0.5), pal(m)]).collect();
-        out.f.levels.push(Level { page: out.pages.len(), range, floor: range - HALF_DIAG * hk });
+        pal(&mut palette, &mut pal_of, &v.mat);
+        let (corner, at, sign0, pal_of) = (&corner, &at, &sign0, &pal_of);
         if top {
             assert!(v.table.iter().all(|&e| e < EMPTY_OUT), "field {}: the coarsest level stores every brick", src.name);
         }
-        paginate(nbk, &v.table, &slots, &mut out);
+        // each stored brick signed as level 0 at its samples (bricks of one unsigned brick can differ), quantised and
+        // interned, a batch at a time
+        let stored: Vec<usize> = (0..v.table.len()).filter(|&b| v.table[b] < EMPTY_OUT).collect();
+        for batch in stored.chunks(4096) {
+            let made: Vec<(Vec<[u8; 2]>, u128)> = batch
+                .par_iter()
+                .map(|&b| {
+                    let (c, e) = (corner(b), v.table[b] as usize);
+                    let slots: Vec<[u8; 2]> = (0..S3)
+                        .map(|i| {
+                            let d = v.dist[e * S3 + i];
+                            let d = if sign0(at(c, [i % S, (i / S) % S, i / (S * S)])) { -d } else { d };
+                            [q8(d / range * 0.5 + 0.5), pal_of[v.mat[e * S3 + i] as usize] as u8]
+                        })
+                        .collect();
+                    let hh = hash(&slots[..]);
+                    (slots, hh)
+                })
+                .collect();
+            for (&b, (slots, hh)) in batch.iter().zip(made) {
+                v.table[b] = intern(&slots, hh);
+            }
+        }
+        out.f.levels.push(Level { page: out.pages.len(), range, floor: range - HALF_DIAG * hk });
+        paginate(nbk, &v.table, &mut out);
         if top {
             break;
         }
     }
-    let n_slots: u32 = out.pages.iter().map(|p| p.n).sum();
-    if t0.elapsed().as_secs_f64() > 10.0 {
-        println!("field {}: h {h:.3} m, {:?} bricks, {} levels, {n_slots} slots, {} pages, {:.1} MB of frames; bake {:.1} s", src.name, nb, out.f.levels.len(), out.pages.len(), out.frames.len() as f32 / 1048576.0, t0.elapsed().as_secs_f64());
+    // the distinct bricks, CHUNK to a frame
+    out.n_bricks = (bricks.len() / S3) as u32;
+    let frames: Vec<Vec<u8>> = bricks.par_chunks(CHUNK * S3).map(compress).collect();
+    for f in frames {
+        out.chunks.push((out.frames.len(), f.len() as u32));
+        out.frames.extend(f);
+    }
+    if t0.elapsed().as_secs_f64() > 2.0 {
+        println!(
+            "field {}: h {h:.3} m, {:?} bricks, {} levels, {} stored, {} distinct, {:.1} MB of frames; bake {:.1} s",
+            src.name,
+            nb,
+            out.f.levels.len(),
+            out.ids.len(),
+            out.n_bricks,
+            out.frames.len() as f32 / 1048576.0,
+            t0.elapsed().as_secs_f64()
+        );
     }
     out.f.ctr = (mn + mx) * 0.5;
     out.f.rad = src.indices.iter().flatten().map(|&i| (src.positions[i as usize] - out.f.ctr).length()).fold(0.0, f32::max);
@@ -682,61 +764,46 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
     Some(out)
 }
 
-/// A level's bricks (`table`, x fastest: a slot of `slots`, or EMPTY_OUT / EMPTY_IN), as pages of PB³ bricks appended
-/// to `out` (their frames compressed in parallel).
-fn paginate(nbk: [usize; 3], table: &[u32], slots: &[[u8; 2]], out: &mut FieldBuild) {
-    use rayon::prelude::*;
+/// A level's bricks (`table`, x fastest: a distinct brick, or EMPTY_OUT / EMPTY_IN), as pages of PB³ bricks appended
+/// to `out`.
+fn paginate(nbk: [usize; 3], table: &[u32], out: &mut FieldBuild) {
     let np = level_np(nbk);
-    let pages: Vec<(Codes, u32, u32, Vec<u8>)> = (0..np[0] * np[1] * np[2])
-        .into_par_iter()
-        .map(|pi| {
-            let p = [pi % np[0], (pi / np[0]) % np[1], pi / (np[0] * np[1])];
-            let mut codes = [0u8; PB3 / 4];
-            let (mut n_in, mut n_out) = (0u32, 0u32);
-            let mut raw: Vec<[u8; 2]> = vec![];
-            for li in 0..PB3 {
-                let b = [p[0] * PB + li % PB, p[1] * PB + (li / PB) % PB, p[2] * PB + li / (PB * PB)];
-                if (0..3).any(|a| b[a] >= nbk[a]) {
-                    continue;
-                }
-                let code = match table[b[0] + nbk[0] * (b[1] + nbk[1] * b[2])] {
-                    EMPTY_OUT => {
-                        n_out += 1;
-                        0
-                    }
-                    EMPTY_IN => {
-                        n_in += 1;
-                        1
-                    }
-                    e => {
-                        raw.extend_from_slice(&slots[e as usize * S3..(e as usize + 1) * S3]);
-                        2
-                    }
-                };
-                codes[li / 4] |= code << (2 * (li % 4));
+    for pi in 0..np[0] * np[1] * np[2] {
+        let p = [pi % np[0], (pi / np[0]) % np[1], pi / (np[0] * np[1])];
+        let mut codes = [0u8; PB3 / 4];
+        let (mut n_in, mut n_out) = (0u32, 0u32);
+        let at = out.ids.len();
+        for li in 0..PB3 {
+            let b = [p[0] * PB + li % PB, p[1] * PB + (li / PB) % PB, p[2] * PB + li / (PB * PB)];
+            if (0..3).any(|a| b[a] >= nbk[a]) {
+                continue;
             }
-            let n = (raw.len() / S3) as u32;
-            let kind = match (n, n_in, n_out) {
-                (0, 0, _) => EMPTY_OUT,
-                (0, _, 0) => EMPTY_IN,
-                _ => 0,
+            let code = match table[b[0] + nbk[0] * (b[1] + nbk[1] * b[2])] {
+                EMPTY_OUT => {
+                    n_out += 1;
+                    0
+                }
+                EMPTY_IN => {
+                    n_in += 1;
+                    1
+                }
+                e => {
+                    out.ids.push(e);
+                    2
+                }
             };
-            #[cfg(not(target_arch = "wasm32"))]
-            let frame = if n > 0 { compress(&raw) } else { vec![] };
-            #[cfg(target_arch = "wasm32")]
-            let frame: Vec<u8> = unreachable!("fields are baked natively");
-            (codes, kind, n, frame)
-        })
-        .collect();
-    for (codes, kind, n, frame) in pages {
-        let kind = if kind == 0 {
-            out.codes.push(codes);
-            out.codes.len() as u32 - 1
-        } else {
-            kind
+            codes[li / 4] |= code << (2 * (li % 4));
+        }
+        let n = (out.ids.len() - at) as u32;
+        let kind = match (n, n_in, n_out) {
+            (0, 0, _) => EMPTY_OUT,
+            (0, _, 0) => EMPTY_IN,
+            _ => {
+                out.codes.push(codes);
+                out.codes.len() as u32 - 1
+            }
         };
-        out.pages.push(Page { kind, n, off: out.frames.len(), len: frame.len() as u32 });
-        out.frames.extend(frame);
+        out.pages.push(Page { kind, n, at });
     }
 }
 

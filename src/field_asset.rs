@@ -3,63 +3,49 @@
 //! A field is baked from its source (`FieldSrc`: a part's triangles in its own frame, its voxel, the points known to be
 //! empty, the boxes that seal what no probe sees) by fields.rs `build_field`, which `surface-rc --bake-fields` runs
 //! over every scene (natively the app runs it too for a file that is missing, loudly). Each field is one file, a KTX2
-//! 3D texture with Zstandard supercompression: its brick slots (RG8Unorm, 9 × 9 × 9·slots texels: the brick pool's
-//! texel format) in page order, each page's slots a zstd frame of their own (one stream to a KTX2 reader, a page at a
-//! time to the app), and in its key/value data the field's frame, levels and palette (JSON) and its pages (fields.rs
-//! `Page`: wholly empty outside or inside, or the codes of its bricks and its frame's length; zstd). The bake
-//! quantises, so the file holds exactly what the library and the GPU read; the app keeps the pages compressed.
+//! 3D texture with Zstandard supercompression: its distinct bricks' slots (RG8Unorm, 9 × 9 × 9·bricks texels: the
+//! brick pool's texel format), CHUNK bricks to a zstd frame (one stream to a KTX2 reader, a chunk at a time to the
+//! app), and in its key/value data the field's frame, levels and palette (JSON) and its pages (fields.rs `Page`: wholly
+//! empty outside or inside, or the codes of its bricks and their distinct bricks' ids; zstd). The bake quantises, so
+//! the file holds exactly what the library and the GPU read; the app keeps the chunks compressed.
 //!
-//! A file is named by a hash of everything its bake reads (`field_key`): the source and the bake's code. A changed
-//! glTF, scene setting or bake changes the name, so a file is never stale, only missing; parts and scenes whose fields
-//! would bake the same share one file.
+//! A file is named by a hash of what its bake reads (`field_key`): the source, and BAKE, the bake's version. A changed
+//! glTF, scene setting or bake output changes the name, so a file is never stale, only missing; parts and scenes whose
+//! fields would bake the same share one file. The file's layout (FORMAT) is not in the name: `decode` reads each
+//! layout it knows, and `bake_missing` rewrites a file of an older one in the current one without baking it.
 //!
 //! The app reads the files as it reads the scene's glTF (assets.rs: natively from disk, on the web fetched before the
 //! scene is built, main.rs web_load), one file per distinct field however many instances place it.
 
 use bevy::math::Vec3;
 use std::path::Path;
-use std::sync::OnceLock;
 
 use crate::bake::{EMPTY_IN, EMPTY_OUT};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::fields::build_field;
-use crate::fields::{field_grid, level_nb, level_np, Codes, Field, FieldBuild, FieldSrc, Level, Page, PB3, S3};
+use crate::fields::{field_grid, level_nb, level_np, Codes, Field, FieldBuild, FieldSrc, Level, Page, CHUNK, PB3, S3};
 
 /// Directory of the baked fields, relative to the asset root (assets/).
 pub const FIELD_DIR: &str = "scenes/fields";
 /// File extension (a KTX2 container)
 pub const EXT: &str = "sdf.ktx2";
-/// KTX2 key/value entries: the field's frame, levels and palette (JSON), its pages (the uncompressed length, u32, then
-/// zstd: per page a byte, 0 empty outside, 1 inside, 2 neither and then its codes and its frame's length, u32)
+/// KTX2 key/value entries: the field's frame, levels, palette and FORMAT (JSON); its pages and chunks (the
+/// uncompressed length, u32, then zstd: the distinct bricks, u32; per chunk its frame's length, u32; per page a byte, 0
+/// empty outside, 1 inside, 2 neither and then its codes; the stored bricks' ids, u32, page by page)
 const META_KEY: &str = "surface-rc.field";
 const PAGES_KEY: &str = "surface-rc.pages";
-/// Layout of the file (its key/value data and texels); part of the key
-const FORMAT: u32 = 4;
+/// Layout of the file (its key/value data and texels): not part of the name
+const FORMAT: u32 = 5;
+/// Version of the bake's output: part of the name. Any change to what `build_field` writes for a source changes it
+/// (the test `bake_output` holds a hash of one bake's output, so a change that does not fails).
+const BAKE: u32 = 1;
 
 /// Whether the source has a triangle (fields.rs build_field bakes nothing otherwise).
 pub fn has_triangles(src: &FieldSrc) -> bool {
     field_grid(src).is_some()
 }
 
-/// The code a field's bake runs: bake.rs, and fields.rs's constants and `field_grid` through `build_field` and `paginate`.
-fn bake_code() -> &'static [u8] {
-    static CODE: OnceLock<Vec<u8>> = OnceLock::new();
-    CODE.get_or_init(|| {
-        let fields = include_str!("fields.rs");
-        let mut code = include_str!("bake.rs").to_string();
-        for l in fields.lines().filter(|l| l.starts_with("const ") || l.starts_with("pub const ")) {
-            code += l;
-            code += "\n";
-        }
-        let at = fields.find("pub fn field_grid(").expect("fields.rs: field_grid");
-        let bf = fields.find("fn paginate(").expect("fields.rs: paginate");
-        let end = fields[bf..].find("\n}\n").map_or(fields.len(), |e| bf + e + 3);
-        code += &fields[at..end];
-        code.into_bytes()
-    })
-}
-
-/// Hash (hex) of everything the bake of `src` reads: the file's name. Of the empty points, only those in the field's
+/// Hash (hex) of what the bake of `src` reads, and its version: the file's name. Of the empty points, only those in the field's
 /// grid count (bake.rs ignores the others), so variants of a scene whose cameras differ share the fields the cameras
 /// are not in.
 pub fn field_key(src: &FieldSrc) -> String {
@@ -87,8 +73,7 @@ fn key_with(src: &FieldSrc, tri_mat: &[u16]) -> String {
         }
     };
     let vecs = |h: &mut blake3::Hasher, v: &[Vec3]| f32s(h, &v.iter().flat_map(|p| p.to_array()).collect::<Vec<_>>());
-    h.update(&FORMAT.to_le_bytes());
-    h.update(bake_code());
+    h.update(&BAKE.to_le_bytes());
     let m = &src.mesh;
     vecs(&mut h, &m.positions);
     h.update(&(m.indices.len() as u64).to_le_bytes());
@@ -117,17 +102,20 @@ pub fn field_path(key: &str) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn encode(b: &FieldBuild) -> Vec<u8> {
     use ktx2::{Format, Header, Index, LevelIndex, SupercompressionScheme};
-    let n_slots: usize = b.pages.iter().map(|p| p.n as usize).sum();
+    let n_slots = b.n_bricks as usize;
     let block = ktx2::dfd::Block::Basic(ktx2::dfd::Basic::from_format(Format::R8G8_UNORM).expect("DFD of R8G8_UNORM").0).to_vec();
     let mut dfd = ((4 + block.len()) as u32).to_le_bytes().to_vec();
     dfd.extend(block);
     let f = &b.f;
     let meta = serde_json::json!({
         "name": f.name, "min": f.min.to_array(), "h": f.h, "dims": f.dims, "lo": f.lo.to_array(), "hi": f.hi.to_array(),
-        "ctr": f.ctr.to_array(), "rad": f.rad, "palette": b.palette,
+        "ctr": f.ctr.to_array(), "rad": f.rad, "palette": b.palette, "format": FORMAT,
         "levels": f.levels.iter().map(|l| [l.range, l.floor]).collect::<Vec<_>>(),
     });
-    let mut pages = vec![];
+    let mut pages = b.n_bricks.to_le_bytes().to_vec();
+    for &(_, l) in &b.chunks {
+        pages.extend(l.to_le_bytes());
+    }
     for p in &b.pages {
         match p.kind {
             EMPTY_OUT => pages.push(0u8),
@@ -135,10 +123,10 @@ pub fn encode(b: &FieldBuild) -> Vec<u8> {
             c => {
                 pages.push(2);
                 pages.extend(b.codes[c as usize]);
-                pages.extend(p.len.to_le_bytes());
             }
         }
     }
+    pages.extend(bytemuck::cast_slice(&b.ids));
     let mut pages_kv = (pages.len() as u32).to_le_bytes().to_vec();
     pages_kv.extend(zstd::bulk::compress(&pages, 19).expect("zstd"));
     // key/value entries, sorted by key, each padded to 4 bytes
@@ -183,8 +171,13 @@ pub fn encode(b: &FieldBuild) -> Vec<u8> {
     out
 }
 
-/// A field from its KTX2 file (its pages left compressed).
+/// A field from its KTX2 file (its chunks left compressed).
 pub fn decode(bytes: &[u8]) -> Result<FieldBuild, String> {
+    decode_any(bytes).map(|d| d.0)
+}
+
+/// A field from its KTX2 file of any layout `decode` knows, in the current one, and the file's layout.
+fn decode_any(bytes: &[u8]) -> Result<(FieldBuild, u32), String> {
     use std::io::Read;
     let r = ktx2::Reader::new(bytes).map_err(|e| format!("KTX2: {e:?}"))?;
     let hd = r.header();
@@ -193,6 +186,10 @@ pub fn decode(bytes: &[u8]) -> Result<FieldBuild, String> {
     }
     let kv = |key: &str| r.key_value_data().find(|(k, _)| *k == key).map(|e| e.1).ok_or(format!("no {key}"));
     let m: serde_json::Value = serde_json::from_slice(kv(META_KEY)?).map_err(|e| e.to_string())?;
+    let format = m.get("format").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    if format != FORMAT {
+        return Err(format!("layout {format}, not {FORMAT}"));
+    }
     let get = |k: &str| m.get(k).cloned().ok_or(format!("no {k}"));
     let v3 = |k: &str| -> Result<Vec3, String> { serde_json::from_value::<[f32; 3]>(get(k)?).map(Vec3::from_array).map_err(|e| format!("{k}: {e}")) };
     let f = |k: &str| -> Result<f32, String> { serde_json::from_value::<f32>(get(k)?).map_err(|e| format!("{k}: {e}")) };
@@ -219,30 +216,42 @@ pub fn decode(bytes: &[u8]) -> Result<FieldBuild, String> {
     }
     let mut raw = vec![0u8; u32::from_le_bytes(pk[..4].try_into().unwrap()) as usize];
     ruzstd::decoding::StreamingDecoder::new(&pk[4..]).map_err(|e| format!("pages: {e}"))?.read_exact(&mut raw).map_err(|e| format!("pages: {e}"))?;
+    let u32_at = |raw: &[u8], at: usize| -> Result<u32, String> { raw.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or("pages: short".to_string()) };
+    let n_bricks = u32_at(&raw, 0)?;
+    let n_chunks = (n_bricks as usize).div_ceil(CHUNK);
+    let mut chunks = vec![];
+    let mut off = 0usize;
+    for c in 0..n_chunks {
+        let len = u32_at(&raw, 4 + 4 * c)?;
+        chunks.push((off, len));
+        off += len as usize;
+    }
     let (mut pages, mut codes) = (vec![], vec![]);
-    let (mut at, mut off) = (0, 0usize);
-    while at < raw.len() {
-        let kind = raw[at];
+    let (mut at, mut n_ids) = (4 + 4 * n_chunks, 0usize);
+    while pages.len() < np {
+        let kind = *raw.get(at).ok_or("pages: short")?;
         at += 1;
         pages.push(match kind {
-            0 => Page { kind: EMPTY_OUT, n: 0, off, len: 0 },
-            1 => Page { kind: EMPTY_IN, n: 0, off, len: 0 },
-            2 if at + PB3 / 4 + 4 <= raw.len() => {
+            0 => Page { kind: EMPTY_OUT, n: 0, at: n_ids },
+            1 => Page { kind: EMPTY_IN, n: 0, at: n_ids },
+            2 if at + PB3 / 4 <= raw.len() => {
                 let c: Codes = raw[at..at + PB3 / 4].try_into().unwrap();
-                let len = u32::from_le_bytes(raw[at + PB3 / 4..at + PB3 / 4 + 4].try_into().unwrap());
-                at += PB3 / 4 + 4;
+                at += PB3 / 4;
                 let n = c.iter().map(|&b| (0..4).filter(|i| b >> (2 * i) & 3 == 2).count() as u32).sum();
                 codes.push(c);
-                off += len as usize;
-                Page { kind: codes.len() as u32 - 1, n, off: off - len as usize, len }
+                n_ids += n as usize;
+                Page { kind: codes.len() as u32 - 1, n, at: n_ids - n as usize }
             }
             _ => return Err(format!("page {}: kind {kind}", pages.len())),
         });
     }
-    let n: usize = pages.iter().map(|p| p.n as usize).sum();
+    if raw.len() != at + 4 * n_ids {
+        return Err(format!("pages: {} bytes for {n_ids} ids after {at}", raw.len()));
+    }
+    let ids: Vec<u32> = raw[at..].chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
     let level = r.levels().next().ok_or("no level")?;
-    if pages.len() != np || off != level.data.len() || hd.pixel_depth as usize != (9 * n).max(1) || (hd.pixel_width, hd.pixel_height) != (9, 9) {
-        return Err(format!("{} pages of {np}, {off} bytes of frames of {}, {n} stored bricks, texture {}x{}x{}", pages.len(), level.data.len(), hd.pixel_width, hd.pixel_height, hd.pixel_depth));
+    if off != level.data.len() || hd.pixel_depth as usize != (9 * n_bricks as usize).max(1) || (hd.pixel_width, hd.pixel_height) != (9, 9) || ids.iter().any(|&i| i >= n_bricks) {
+        return Err(format!("{off} bytes of frames of {}, {n_bricks} bricks, texture {}x{}x{}, ids below {}", level.data.len(), hd.pixel_width, hd.pixel_height, hd.pixel_depth, ids.iter().max().map_or(0, |m| m + 1)));
     }
     let palette: Vec<u16> = serde_json::from_value(get("palette")?).map_err(|e| format!("palette: {e}"))?;
     let field = Field {
@@ -257,10 +266,10 @@ pub fn decode(bytes: &[u8]) -> Result<FieldBuild, String> {
         levels,
         pal: 0,
     };
-    Ok(FieldBuild { f: field, pages, codes, frames: level.data.to_vec(), palette })
+    Ok((FieldBuild { f: field, pages, codes, ids, n_bricks, chunks, frames: level.data.to_vec(), palette }, format))
 }
 
-/// The bytes of a field file's slots decoded (all of its pages resident), from its header.
+/// The bytes of a field file's distinct bricks decoded, from its header.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn gpu_bytes(bytes: &[u8]) -> Option<u64> {
     let r = ktx2::Reader::new(bytes).ok()?;
@@ -290,14 +299,33 @@ pub fn read(srcs: &[FieldSrc], assets: &Path) -> Result<Vec<Option<FieldBuild>>,
 
 /// Native: bake and write the fields of `srcs` whose files are missing under the asset root `assets` (in parallel).
 /// Sources that differ only in their materials' ids (the same mesh in other colours: their triangles' ids relabelled
-/// one to one) bake once: the others' fields are that field with its palette relabelled. Returns (files written, files
-/// present, bytes of the files).
+/// one to one) bake once: the others' fields are that field with its palette relabelled. A file present in an older
+/// layout is rewritten in the current one (`decode_any`); one that does not decode is baked again. Returns (files
+/// baked, files present, bytes of the files).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn bake_missing(srcs: &[FieldSrc], assets: &std::path::Path) -> (usize, usize, u64) {
     use rayon::prelude::*;
     let todo: Vec<(&FieldSrc, std::path::PathBuf)> =
         srcs.iter().filter(|s| has_triangles(s)).map(|s| (s, assets.join(field_path(&field_key(s))))).collect();
-    let missing: Vec<_> = todo.iter().filter(|(_, p)| !p.exists()).collect();
+    // present files: rewritten if of an older layout, missing if unreadable
+    let fresh: Vec<bool> = todo
+        .par_iter()
+        .map(|(_, p)| {
+            let Ok(bytes) = std::fs::read(p) else { return false };
+            match decode_any(&bytes) {
+                Ok((_, f)) if f == FORMAT => true,
+                Ok((b, _)) => {
+                    write(p, &encode(&b));
+                    true
+                }
+                Err(e) => {
+                    eprintln!("{}: {e}; baking it again", p.display());
+                    false
+                }
+            }
+        })
+        .collect();
+    let missing: Vec<_> = todo.iter().zip(&fresh).filter(|&(_, &f)| !f).map(|(t, _)| t).collect();
     if let Some((_, p)) = missing.first() {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     }
@@ -322,14 +350,18 @@ pub fn bake_missing(srcs: &[FieldSrc], assets: &std::path::Path) -> (usize, usiz
             let own = first_use(&s.mesh.tri_mat);
             v.palette = b.palette.iter().map(|m| ids.iter().position(|i| i == m).map_or(*m, |r| own[r])).collect();
             v.f.name = s.mesh.name.clone();
-            let bytes = encode(&v);
-            // written whole under a temporary name, then renamed: a reader never sees part of a file
-            let tmp = p.with_extension("part");
-            std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, p)).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            write(p, &encode(&v));
         }
     });
     let bytes = todo.iter().map(|(_, p)| std::fs::metadata(p).map_or(0, |m| m.len())).sum();
     (missing.len(), todo.len() - missing.len(), bytes)
+}
+
+/// Write a file whole under a temporary name, then rename it: a reader never sees part of a file.
+#[cfg(not(target_arch = "wasm32"))]
+fn write(p: &std::path::Path, bytes: &[u8]) {
+    let tmp = p.with_extension("part");
+    std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, p)).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
 }
 
 #[cfg(test)]
@@ -347,7 +379,7 @@ mod tests {
         let (a, b) = (&d.f, &s.f);
         assert_eq!((a.name.as_str(), a.min, a.h, a.dims, a.lo, a.hi, a.ctr, a.rad), (b.name.as_str(), b.min, b.h, b.dims, b.lo, b.hi, b.ctr, b.rad));
         assert_eq!(a.levels, b.levels);
-        assert_eq!((&d.pages, &d.codes, &d.frames, &d.palette), (&s.pages, &s.codes, &s.frames, &s.palette));
+        assert_eq!((&d.pages, &d.codes, &d.ids, d.n_bricks, &d.chunks, &d.frames, &d.palette), (&s.pages, &s.codes, &s.ids, s.n_bricks, &s.chunks, &s.frames, &s.palette));
         // the sparse field reads the shapes' distance: inside the cube, on its face, outside near and far; beyond the
         // band within about a voxel of the level whose band reaches the distance
         let mut lib = FieldLib::default();
@@ -374,8 +406,37 @@ mod tests {
                 assert!((got - want).abs() <= voxel.max(want.abs() / 2.0) && (want.abs() < voxel || (got > 0.0) == (want > 0.0)), "level {k0} {p:?}: {got} vs {want}");
             }
         }
-        let n: u32 = s.pages.iter().map(|p| p.n).sum();
-        println!("{} levels, {n} slots in {} pages for {} level-0 bricks, {} bytes of frames", s.f.levels.len(), s.pages.len(), s.f.dims.map(|d| (d - 1) / 8).iter().product::<usize>(), s.frames.len());
+        println!("{} levels, {} stored bricks ({} distinct) in {} pages for {} level-0 bricks, {} bytes of frames", s.f.levels.len(), s.ids.len(), s.n_bricks, s.pages.len(), s.f.dims.map(|d| (d - 1) / 8).iter().product::<usize>(), s.frames.len());
+    }
+
+    /// The bake's output for a fixed source: when it changes, BAKE must change (and this hash with it), so files of the
+    /// old output are not read as the new.
+    #[test]
+    fn bake_output() {
+        let mut b = MeshBuilder::default();
+        b.cube(Vec3::ZERO, Vec3::new(0.5, 0.25, 0.4), 3).sphere(Vec3::new(0.0, 0.6, 0.0), 0.3, 5, 16);
+        let src = FieldSrc { mesh: b.build("test"), h: 0.02, outside: vec![Vec3::splat(2.0)], single: false, seen: vec![], xf: (bevy::math::Mat3::IDENTITY, Vec3::ZERO) };
+        let s = build_field(&src).unwrap();
+        let mut h = blake3::Hasher::new();
+        let f = &s.f;
+        for v in [f.min, f.lo, f.hi, f.ctr] {
+            h.update(bytemuck::cast_slice(&v.to_array()));
+        }
+        h.update(bytemuck::cast_slice(&[f.h, f.rad]));
+        h.update(bytemuck::cast_slice(&f.levels.iter().flat_map(|l| [l.range, l.floor]).collect::<Vec<_>>()));
+        h.update(bytemuck::cast_slice(&s.palette));
+        for p in &s.pages {
+            h.update(&p.kind.to_le_bytes());
+        }
+        h.update(bytemuck::cast_slice(&s.codes.concat()));
+        h.update(bytemuck::cast_slice(&s.ids));
+        let mut bricks = vec![];
+        for (c, &(o, l)) in s.chunks.iter().enumerate() {
+            bricks.extend(crate::fields::decompress(&s.frames[o..o + l as usize], (s.n_bricks as usize - c * CHUNK).min(CHUNK)));
+        }
+        h.update(bytemuck::cast_slice(&bricks));
+        let got = h.finalize().to_hex()[..16].to_string();
+        assert_eq!(got, "028fee9f4e2f2b82", "the bake's output changed: change BAKE (field_asset.rs) and this hash to {got}");
     }
 }
 

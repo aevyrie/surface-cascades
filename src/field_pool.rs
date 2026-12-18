@@ -4,21 +4,23 @@
 //! A page is needed while a composite job reads it (clipmap.rs): the clipmap keeps what its jobs composite, so each
 //! frame `require` marks the pages this frame's jobs read (per listed instance, the pages of its field's levels from
 //! the job's level to the coarsest that the job's brick covers) and `upload` makes them resident before the jobs run:
-//! it drops the pages read least recently (not this frame) until they fit, decodes them, and writes their slots,
-//! blocks and directory entries. What a job reads is then a function of the job alone, not of earlier frames. The
-//! dynamic instances' fields and every field's coarsest level stay resident (a read never lacks a level to end at);
-//! a scene whose pages all fit is resident whole from the start. A frame that needs more than the pool holds leaves
-//! the rest out: field_d reads such a page's points from the next coarser resident level (a looser lower bound) and
-//! the overflow is counted.
+//! it drops the pages read least recently (not this frame) until they fit, decodes them and the chunks of their bricks
+//! not resident, and writes their slots, blocks and directory entries. What a job reads is then a function of the job
+//! alone, not of earlier frames. The dynamic instances' fields and every field's coarsest level stay resident (a read
+//! never lacks a level to end at); a scene whose pages all fit is resident whole from the start. A frame that needs
+//! more than the pool holds leaves the rest out: field_d reads such a page's points from the next coarser resident
+//! level (a looser lower bound) and the overflow is counted.
 //!
-//! Identical bricks share a slot (a flat face's bricks along it are the same bytes): a resident slot is found by its
-//! contents' hash, and a page's block names it as any other; a slot is freed when no resident page names it.
+//! A field's bricks are distinct (fields.rs); identical bricks of different fields (a mesh's colour variants, walls
+//! alike) share a slot too: a resident slot is found by its contents' hash, and a page's block names it as any
+//! other; a slot is freed when no resident page names it.
 
 use rayon::prelude::*;
 use std::collections::HashMap;
 
 use crate::bake::EMPTY_OUT;
-use crate::fields::{dir_empty, level_nb, level_np, world_box, FieldLib, IN16, OUT16, PB, PB3, S3};
+use crate::bake::{hash128, EMPTY_IN};
+use crate::fields::{dir_empty, level_nb, level_np, world_box, FieldLib, CHUNK, PB, PB3, S3};
 
 /// Bytes of brick slots on the GPU at most.
 pub const POOL_BYTES: usize = 256 << 20;
@@ -49,6 +51,8 @@ pub struct FieldPool {
     /// resident slots by their contents' hash: (slot, pages' bricks naming it); per slot its hash
     shared: HashMap<u128, (u32, u32)>,
     hash: Vec<u128>,
+    /// per library brick, its contents' hash once known (0: not yet)
+    brick_hash: Vec<u128>,
     /// per library page: resident (pages wholly empty never are: their directory entry says so)
     res: Vec<Option<Res>>,
     resident: Vec<u32>,
@@ -62,8 +66,8 @@ pub struct FieldPool {
     /// f_data elements of the directories and blocks
     dir: usize,
     blocks: usize,
-    /// since the last report: frames, pages and slots uploaded, decode ms, write ms, pages dropped and left out, the
-    /// slowest frame's ms; and in all, pages left out
+    /// since the last report: frames, pages and slots uploaded, decode (and hash) ms, write ms, pages dropped and left
+    /// out, the slowest frame's ms; and in all, pages left out
     stats: (u32, usize, usize, f64, f64, usize, usize, f64),
     /// the resident pages' bricks (slots named, shared or not)
     named: usize,
@@ -77,7 +81,7 @@ impl FieldPool {
     /// The pool for `lib`: (its slots, its blocks, whether every page fits): all of its pages if they fit, else the
     /// budget.
     pub fn size(lib: &FieldLib) -> (usize, usize, bool) {
-        let slots: usize = lib.pages.iter().map(|p| p.n as usize).sum();
+        let slots = lib.n_bricks;
         let mixed = lib.pages.iter().filter(|p| p.kind < EMPTY_OUT).count();
         let cap = POOL_BYTES / SLOT_BYTES;
         if slots <= cap && mixed <= cap.div_ceil(POOL_SLOTS_PER_BLOCK) {
@@ -134,6 +138,7 @@ impl FieldPool {
             free_blocks: (0..n_blocks as u32).rev().collect(),
             shared: HashMap::new(),
             hash: vec![0; cap],
+            brick_hash: vec![0; lib.n_bricks],
             res: (0..np).map(|_| None).collect(),
             resident: vec![],
             used,
@@ -219,27 +224,40 @@ impl FieldPool {
             self.resident.retain(|&p| self.res[p as usize].is_some());
         }
         let t1 = bevy::platform::time::Instant::now();
-        let pages: Vec<(u32, crate::fields::PageData, Vec<u128>)> = need
+        let pages: Vec<_> = need.par_iter().map(|&p| (p, lib.page(p as usize))).collect();
+        // the hashes of the bricks not seen yet, a chunk at a time
+        let mut todo: Vec<u32> = pages.iter().flat_map(|(_, d)| d.table.iter().copied()).filter(|&e| e < EMPTY_OUT && self.brick_hash[e as usize] == 0).collect();
+        todo.sort_unstable();
+        todo.dedup();
+        let by_chunk: Vec<&[u32]> = todo.chunk_by(|a, b| *a as usize / CHUNK == *b as usize / CHUNK).collect();
+        let hashed: Vec<(u32, u128)> = by_chunk
             .par_iter()
-            .map(|&p| {
-                let d = lib.decode_page(p as usize);
-                let h = d.slots.chunks_exact(S3).map(|s| u128::from_le_bytes(blake3::hash(bytemuck::cast_slice(s)).as_bytes()[..16].try_into().unwrap())).collect();
-                (p, d, h)
+            .flat_map_iter(|ids| {
+                let c = lib.chunk(ids[0] as usize / CHUNK);
+                ids.iter().map(move |&e| {
+                    let k = e as usize % CHUNK;
+                    (e, hash128(bytemuck::cast_slice(&c[k * S3..(k + 1) * S3])).max(1))
+                })
             })
             .collect();
+        for (e, h) in hashed {
+            self.brick_hash[e as usize] = h;
+        }
         let t2 = bevy::platform::time::Instant::now();
         let (mut slots_up, mut left) = (0, 0);
-        for (p, d, hashes) in pages {
-            if self.free_blocks.is_empty() || self.free.len() < hashes.iter().filter(|h| !self.shared.contains_key(h)).count() {
+        for (p, d) in pages {
+            let stored: Vec<u32> = d.table.iter().copied().filter(|&e| e < EMPTY_OUT).collect();
+            if self.free_blocks.is_empty() || self.free.len() < stored.iter().filter(|&&e| !self.shared.contains_key(&self.brick_hash[e as usize])).count() {
                 left += 1;
                 continue;
             }
             let block = self.free_blocks.pop().unwrap();
-            let mut slots = Vec::with_capacity(hashes.len());
-            for (k, h) in hashes.into_iter().enumerate() {
-                if let Some(e) = self.shared.get_mut(&h) {
-                    e.1 += 1;
-                    slots.push(e.0);
+            let mut slots = Vec::with_capacity(stored.len());
+            for &e in &stored {
+                let h = self.brick_hash[e as usize];
+                if let Some(en) = self.shared.get_mut(&h) {
+                    en.1 += 1;
+                    slots.push(en.0);
                     continue;
                 }
                 let s = self.free.pop().unwrap();
@@ -255,18 +273,22 @@ impl FieldPool {
                         origin: wgpu::Origin3d { x: (s % self.px * 9) as u32, y: ((s / self.px) % self.py * 9) as u32, z: (s / (self.px * self.py) * 9) as u32 },
                         aspect: wgpu::TextureAspect::All,
                     },
-                    bytemuck::cast_slice(&d.slots[k * S3..(k + 1) * S3]),
+                    bytemuck::cast_slice(&lib.chunk(e as usize / CHUNK)[e as usize % CHUNK * S3..][..S3]),
                     wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(18), rows_per_image: Some(9) },
                     wgpu::Extent3d { width: 9, height: 9, depth_or_array_layers: 9 },
                 );
             }
+            let mut k = 0;
             let entries: Vec<f32> = d
                 .table
                 .iter()
                 .map(|&e| match e {
-                    OUT16 => -1.0,
-                    IN16 => -2.0,
-                    s => slots[s as usize] as f32,
+                    EMPTY_OUT => -1.0,
+                    EMPTY_IN => -2.0,
+                    _ => {
+                        k += 1;
+                        slots[k - 1] as f32
+                    }
                 })
                 .collect();
             debug_assert_eq!(entries.len(), PB3);
