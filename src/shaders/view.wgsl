@@ -166,9 +166,12 @@ fn lobe_hit(q: vec3f, rd: vec3f) -> vec3f {
   let mat = material(q, hit_id(q, rd));
   var L = mat.em;
   if (dot(mat.alb, mat.alb) > 0.) {
-    // direct light and bounce at the hit from one read of the probes (lookup.wgsl hit_light), as probe-ray hits take them
+    // direct light and bounce at the hit from one read of the probes (lookup.wgsl hit_light): the bounce as probe-ray
+    // hits take it, the direct light the probes' stored light (g_hit_stored)
     let nq = calc_n(q); let qn = q + nq * .01;
+    g_hit_stored = true;
     let hl = hit_light(q, nq, true, false);
+    g_hit_stored = false;
     L += mat.alb * (1. - mat.metal * .5) / PI * (mover_irr(qn, nq, hl.b) + hl.d);
   }
   return L;

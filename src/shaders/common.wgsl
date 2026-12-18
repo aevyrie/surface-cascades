@@ -89,11 +89,13 @@ fn hit_albedo(mat: Material, n: vec3f, rd: vec3f) -> vec3f {
 // static and of the dynamic lights (frame.num_rects.y) were computed, 3 the frame a probe-ray hit last read them,
 // 4 to 4 + SLOT_WORDS - 1 the shadow factor of each light (8 bits; slot i in byte i % 4 of word 4 + i / 4; lookup.wgsl
 // hit_direct), VIS_STATIC which static lights' factors were marched on the static field only, VIS_SMASK which static
-// lights' static-only factors are kept, and from VIS_SFAC those factors (packed as the factors).
+// lights' static-only factors are kept, from VIS_SFAC those factors (packed as the factors), and at VIS_EDIR the
+// direct light at the probe from those factors (rgb as two pack2x16float words; lookup.wgsl hit_light's stored light).
 const VIS_STATIC: i32 = 4 + i32(SLOT_WORDS);
 const VIS_SMASK: i32 = VIS_STATIC + 1;
 const VIS_SFAC: i32 = VIS_SMASK + 1;
-const VIS_WORDS: i32 = VIS_SFAC + i32(SLOT_WORDS);
+const VIS_EDIR: i32 = VIS_SFAC + i32(SLOT_WORDS);
+const VIS_WORDS: i32 = VIS_EDIR + 2;
 fn vis_at(k: i32, j: i32) -> i32 { return lvl.num.w - 4 - VIS_WORDS * lvl.a[0].w + VIS_WORDS * (k - lvl.a[0].z) + j; }
 @group(0) @binding(18) var<storage, read_write> g_need: array<u32>;   // [0, lvl.num.w): need stamps; then the cell index (g_index)
 var<private> g_mark: u32 = 0u;

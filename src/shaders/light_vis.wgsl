@@ -309,4 +309,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   // a factor marched again with the moving objects is no longer a kept static-only one
   if (sw != 0u) { g_need[vis_at(k, VIS_STATIC)] &= ~sw; }
   if (dm != 0u) { g_need[vis_at(k, 2)] = F; }
+  // the direct light at the probe (position and normal) from its factors as they now stand, for hits that take the
+  // stored light (lookup.wgsl hit_light)
+  var fw = Words();
+  for (var j = 0u; j < S_WORDS; j++) { set_word(&fw, j, g_need[vis_at(k, 4 + i32(j))]); }
+  g_vis_in = fw; g_vis_use = ALL_SLOTS;
+  let Ed = direct_light_m(P, nrm, SH_LIFT, ALL_SLOTS);
+  g_vis_use = 0u;
+  g_need[vis_at(k, VIS_EDIR)] = pack2x16float(Ed.rg); g_need[vis_at(k, VIS_EDIR + 1)] = pack2x16float(vec2f(Ed.b, 0.));
 }

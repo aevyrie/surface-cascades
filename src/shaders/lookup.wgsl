@@ -762,7 +762,9 @@ fn on_rigid_mover(p: vec3f) -> bool {
 }
 // probe_read's read of one probe's shadow factors for level lv (tier 0: the irradiance weight; tier 1: trilinear
 // among the probes that see the hit), into the level's sums
-fn vis_probe(q: ProbeW, lv: i32, ro: vec3f, n: vec3f, tier: i32, acc: ptr<function, array<vec4f, S_WORDS>>, ws: ptr<function, f32>) {
+// the factor sums (S_WORDS vectors of 4) and, after them, the stored direct light's (VIS_EDIR, with g_hit_stored)
+const VIS_ACC: u32 = S_WORDS + 1u;
+fn vis_probe(q: ProbeW, lv: i32, ro: vec3f, n: vec3f, tier: i32, acc: ptr<function, array<vec4f, VIS_ACC>>, ws: ptr<function, f32>) {
   let k = q.k; let F = u32(frame.sun_col.w); let dm = frame.num_rects.y;
   if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
   let cur = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && (dm == 0u || g_need[vis_at(k, 2)] >= max(frame.num_rects.w, 1u));
@@ -771,20 +773,23 @@ fn vis_probe(q: ProbeW, lv: i32, ro: vec3f, n: vec3f, tier: i32, acc: ptr<functi
   w = select(0., w, cur);
   if (w <= 0.) { return; }
   for (var i = 0u; i < S_WORDS; i++) { (*acc)[i] += w * unpack4x8unorm(g_need[vis_at(k, 4 + i32(i))]); }
+  if (g_hit_stored) {
+    (*acc)[S_WORDS] += w * vec4f(unpack2x16float(g_need[vis_at(k, VIS_EDIR)]), unpack2x16float(g_need[vis_at(k, VIS_EDIR + 1)]).x, 0.);
+  }
   *ws += w;
 }
 // A level's sums into the factors V: the share of what `rest` leaves of the stack's weight wt that the level covers
-fn vis_level_end(acc: array<vec4f, S_WORDS>, ws: f32, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, S_WORDS>>) {
+fn vis_level_end(acc: array<vec4f, VIS_ACC>, ws: f32, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, VIS_ACC>>) {
   if (ws <= 0.) { return; }
   let a = *rest * min(ws / .15, 1.);
-  for (var i = 0u; i < S_WORDS; i++) { (*V)[i] += (wt * a / ws) * acc[i]; }
+  for (var i = 0u; i < VIS_ACC; i++) { (*V)[i] += (wt * a / ws) * acc[i]; }
   *rest -= a;
 }
 // The stack's levels from lv0 (its finest is e0) until covered
-fn vis_levels(e0: i32, lv0: i32, ro: vec3f, n: vec3f, tier: i32, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, S_WORDS>>) {
+fn vis_levels(e0: i32, lv0: i32, ro: vec3f, n: vec3f, tier: i32, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, VIS_ACC>>) {
   for (var lv = lv0; lv <= stack_top(e0); lv++) {
     if (*rest <= 0.) { break; }
-    var acc = array<vec4f, S_WORDS>(); var ws = 0.;
+    var acc = array<vec4f, VIS_ACC>(); var ws = 0.;
     for (var j = 0; j < 8; j++) {
       let q = probe_w(lv, ro, n, j, false); if (q.k < 0) { continue; }
       vis_probe(q, lv, ro, n, tier, &acc, &ws);
@@ -798,11 +803,15 @@ fn vis_levels(e0: i32, lv0: i32, ro: vec3f, n: vec3f, tier: i32, wt: f32, rest: 
 // nothing of a mover's (a sunlit card turning in a dark room is in the shadow of every probe around it). With
 // `bounce` also the irradiance irr_terms(p + n * .01, n, false, base) gives there (HitLight.b), from the same read of the probes (probe_read).
 // One direct_light_m call site (GPU compilers inline every call).
+// With g_hit_stored the direct light is the probes' stored light (light_vis.wgsl: each probe's lights at its own
+// position and normal, through its factors), interpolated as the factors are, where the probes cover the hit.
 struct HitLight { d: vec3f, b: vec3f }
+var<private> g_hit_stored: bool = false;
 fn hit_light(p: vec3f, n: vec3f, bounce: bool, base: bool) -> HitLight {
   g_vis_use = 0u;
   let dir = VIS_CACHE && frame.direct != 0u && !on_rigid_mover(p);
   let f = probe_read(p + n * .01, n, dir, bounce, base);
+  if (g_hit_stored && g_pf_ok) { return HitLight(g_pf_ed, g_pf_irr); }
   if (g_pf_ok) { g_vis_in = f; g_vis_use = ALL_SLOTS; }
   let R = direct_light_m(p, n, SH_LIFT, ALL_SLOTS);
   g_vis_use = 0u;
@@ -813,8 +822,9 @@ fn hit_direct(p: vec3f, n: vec3f) -> vec3f { return hit_light(p, n, false, false
 // g_pf_ok: some probe covered it
 var<private> g_pf_ok: bool = false;
 fn probe_factors(ro: vec3f, n: vec3f) -> Words { return probe_read(ro, n, true, false, false); }
-// probe_read's irradiance (with `irr`)
+// probe_read's irradiance (with `irr`), and with g_hit_stored the probes' stored direct light (VIS_EDIR)
 var<private> g_pf_irr: vec3f;
+var<private> g_pf_ed: vec3f;
 // With `vis` the lights' shadow factors at ro (normal n) from the probes (probe_factors), with `irr` the irradiance
 // irr_terms(ro, n, false, base) gives there (g_pf_irr). The levels of the stack(s) ring_pick selects are read finest
 // first, each taking the share its weight covers (as irr_fallback), with the irradiance weights (probe_w: a probe's
@@ -830,7 +840,7 @@ fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool) -> Words {
   g_pf_ok = false; g_pf_irr = vec3f(0.);
   let rp = ring_pick(ro);
   var Lq = 0.; if (irr && !base) { Lq = lod_level(ro); }
-  var V = array<vec4f, S_WORDS>(); var cov = 0.; var Eb = vec3f(0.);
+  var V = array<vec4f, VIS_ACC>(); var cov = 0.; var Eb = vec3f(0.);
   // per stack (the one ring_pick selects, and the next across its band): its tier-0 factors, and its irradiance
   // terms (irr_terms: level Lq - stack, blended to the next by the fraction)
   for (var t = 0; t < 2; t++) {
@@ -844,7 +854,7 @@ fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool) -> Words {
     if (i_on) {
       let wl = select(1. - fb, 1., fb <= .001);
       if (d_on && la == 0) {
-        var acc = array<vec4f, S_WORDS>(); var vws = 0.;
+        var acc = array<vec4f, VIS_ACC>(); var vws = 0.;
         var ia = vec3f(0.); var iws = 0.; var iwr = 0.;
         for (var j = 0; j < 8; j++) {
           let q = probe_w(e0, ro, n, j, true); if (q.k < 0) { continue; }
@@ -876,6 +886,7 @@ fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool) -> Words {
   if (!vis || cov <= 0.) { return f; }
   g_pf_ok = true;
   for (var i = 0u; i < S_WORDS; i++) { set_word(&f, i, pack4x8unorm(V[i] / cov)); }
+  g_pf_ed = V[S_WORDS].rgb / cov;
   return f;
 }
 
