@@ -1,4 +1,4 @@
-// SDF provider: map/calc_n/trace over scene_static ∪ scene_dynamic (scene_static may be sdf_baked()).
+// SDF provider of the analytic scenes: map/calc_n/trace over the exact scene_static ∪ scene_dynamic.
 fn map(p: vec3f) -> vec2f { return op_u(scene_static(p), scene_dynamic(p)); }
 fn map_d(p: vec3f) -> f32 { return map(p).x; }
 fn calc_n(p: vec3f) -> vec3f {
@@ -24,7 +24,7 @@ fn shadow_dyn(p: vec3f) -> vec2f { return scene_dynamic(p); }
 // material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
 fn shadow_static_id(p: vec3f) -> f32 { return scene_static(p).y; }
 
-// material id at a ray hit (sdf_baked.wgsl: the surface the ray meets); the exact field's id near surfaces is that already
+// material id at a ray hit (the surface the ray meets): the exact field's id near surfaces is that already
 fn hit_id(p: vec3f, rd: vec3f) -> f32 { return map(p).y; }
 // Near-trace hits: the static part of map() (d, id), and the normal given the static and dynamic distances at p.
 // When the dynamic SDF (1-Lipschitz) clears the stencil, min(static, dynamic) = static at every tap: static-only taps

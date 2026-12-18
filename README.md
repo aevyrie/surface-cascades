@@ -42,9 +42,9 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
   (per pixel, without noise), plus a contact term from a per-pixel trace where rays hit within that range. The trace runs at
   quarter rate (one pixel per 2×2 quad per frame), reused through reprojection, with history clipped to the
   neighbourhood's spread so it doesn't ghost.
-- **Geometry** is a signed distance field: glTF scenes are baked on the CPU, or composited into camera-centred
-  clipmaps from per-part brick fields; the analytic furnace test is baked to a volume (or traced exactly). Primary visibility
-  for meshes is rasterized.
+- **Geometry** is a signed distance field: glTF scenes are composited into a camera-centred sparse clipmap from
+  per-part brick fields baked ahead of time; the analytic furnace test is traced exactly. Primary visibility for
+  meshes is rasterized.
 - **Moving objects** carry their own object-space cascades (`movers.rs`): probe levels with the world cascade's
   spacing ratios, directions and intervals, the top one merging into the world level above it. Level 0 is used for
   every lookup on the mover, including cascade ray hits, so a bright mover doesn't light itself through world probes.
@@ -62,7 +62,7 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 | file | contents |
 |---|---|
 | `scenes/*.rs` | scenes: CPU SDF + WGSL (`scene_static`, `scene_dynamic`, `material`, `is_direct_light`, `sky`) + per-frame uniforms; `scene_lib.wgsl` shapes and ops |
-| `sdf.rs`, `bake.rs`, `fields.rs`, `clipmap.rs`, `mesh.rs` | SDF providers: baked volume, analytic, hybrid, brick fields, clipmaps; glTF loading and CPU bake |
+| `sdf.rs`, `bake.rs`, `fields.rs`, `clipmap.rs`, `mesh.rs` | SDF providers: analytic, brick fields, clipmap; glTF loading and the CPU field bake |
 | `field_asset.rs` | per-mesh fields baked ahead of time (KTX2 files), read as the scene's glb is |
 | `snapper.rs`, `linker.rs` | probe placement on surfaces; parent links |
 | `solver.rs`, `lod.rs` | cascades (one compute dispatch per dependency wave of level entries, all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
@@ -128,8 +128,7 @@ Run them one at a time: they share the GPU. They render headless at 1280×800
 
 Overrides: `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 0-8`, `--bounce 0|1`,
 `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--near-res 1|2`, `--primary exact|sdf`,
-`--sdf baked|analytic|hybrid|clipmap` (`--clip-voxel m`, `--clip-levels n`, `--mesh-voxel m`,
-`--sdf-movers clip|direct`), `--sdf-voxel m` (baked voxel), `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
+`--clip-voxel m`, `--clip-levels n`, `--mesh-voxel m`, `--sdf-movers clip|direct`, `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
 `--lod-px px` (6: level i is active out to where its spacing projects to px pixels), `--lod-vis v` (contribution scheduling, 4; 0 = off), `--flare 0|1` (lens glare, on), `--flare-i k` (glare strength, 1), `--flare-blades n` (iris blades, 3), `--taa 0|1` (on),
 `--movers 0|1`, `--mover-contact x`, `--textures 0|1` (on: base-colour textures on primary pixels; off: each material's mean albedo, which the GI uses either way), `--target x,y,z` (holds the camera there: a glTF scene's animated camera and presets don't move it), `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
 `--view rc|reference|split|diff`, `--diff rel|abs`, `--diff-scale f`, `--split 0..1`, `--freeze-time ms`,
@@ -208,7 +207,7 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   same radius and flux; each rect light gets an approximation: a spot light along its normal, a uniform
   65 deg cone carrying the rect's flux (pi L A), with no cosine falloff and point shadow maps instead of area
   shadows.
-- `./reftest.sh` checks the reference is bit-identical across `--sdf` modes and resolutions.
+- `./reftest.sh` checks the reference is bit-identical across field resolutions.
 - `./ab.sh` interleaves whole runs for timing A/Bs; `VIEW_AB='from=>to'` compiles a B view pipeline from a text
   substitution (several joined by `&&&`) and alternates it frame by frame (same clocks and contention).
 
@@ -331,7 +330,7 @@ picks a phase.
   solid angle (`oct_texel`), and the L1 SH lookup uses the kernel (1 + n·d)/4, which is never negative and
   integrates to π. A lookup then never exceeds π × the brightest radiance the probe saw, so each bounce scales energy
   by at most the albedo. `tools/invariants.py --only energy` checks it, including the gi-showcase leak room at several
-  `--sdf-voxel` sizes and the furnace at `--furnace-albedo 0.9` (emission 2 (1 − a), so the exact radiance stays 2).
+  `--clip-voxel` sizes and the furnace at `--furnace-albedo 0.9` (emission 2 (1 − a), so the exact radiance stays 2).
 - **Metal fast math** folds `x != x` to false: NaN tests must check the exponent bits.
 - **WGSL `select()` evaluates both sides**: never put an expensive fallback in it.
 - Shaders are compiled without naga's runtime checks (about 20% of the view pass on Metal); `WGSL_CHECKED=1`
@@ -344,7 +343,7 @@ picks a phase.
   Each compile logs its time; `COLD_SHADERS=1` bypasses the driver's shader cache, so the times are those of a first
   run (`COLD_SHADERS=<tag>`: bypasses it the first time the tag is used, for a second scene compiled after a first).
   The web page's status line counts the compiles the browser has finished.
-- Static lights (`frame.light_vox`): when no static material is a direct light (the scene's `direct_ids`), soft
+- Static lights (`frame.static_lights`): when no static material is a direct light (the scene's `direct_ids`), soft
   shadows skip material lookups.
 - Light visibility cache (`light_vis.wgsl`): each cascade-0 probe proves which lights static geometry blocks for every
   point within one spacing of it, and shading points skip those lights' shadow marches (the march would return 0).

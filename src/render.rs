@@ -231,14 +231,12 @@ fn prepare_gi(
         overlay_col: f.overlay_col.extend(1.0).to_array(),
         temporal: f.temporal.clamp(0.0, 0.98),
         view: [gi.solver.bias, gi.solver.t_max, f.refl as u32 as f32],
-        sdf_min: gi.solver.sdf_params.0,
-        sdf_ext: gi.solver.sdf_params.1,
         lod: gi.solver.lod_u[0],
         lod2: gi.solver.lod_u[1],
         rects: [[0.0; 4]; 16],
         num_rects: [l.rects.len().min(4) as u32, 0, 0, 0],
         sun_ext: [(0.5 * l.sun_angle).tan(), 0.0, 0.0, 0.0],
-        light_vox: gi.solver.light_vox,
+        static_lights: [gi.solver.static_lights, 0, 0, 0],
     };
     for (i, s) in l.spheres.iter().take(8).enumerate() {
         u.light_pos_r[i] = s.pos.extend(s.r).to_array();

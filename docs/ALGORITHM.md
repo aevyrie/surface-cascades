@@ -21,9 +21,10 @@ E(q) is read from the previous frame's probes, so each frame adds one bounce.
 ## Geometry
 
 The scene is a signed distance field (SDF): `scene_static` ∪ `scene_dynamic` from the scene's WGSL. All secondary
-rays sphere-trace an approximation of it: a baked volume of voxel size h (the scene's glTF mesh at h = s₀/1.5625,
-what the level-0 probes resolve; empty space that reaches none of the scene's probe volumes, such as the outside of
-a closed shell, is baked solid, as is space between coincident faces of touching solids; the analytic furnace test baked from its SDF), or a clipmap of mesh fields. Primary visibility is
+rays sphere-trace it: the analytic furnace test its exact SDF; glTF scenes a clipmap of voxel size h = s₀/1.5625
+(what the level-0 probes resolve) composited from per-mesh fields (docs/plans/instance-fields.md; empty space that
+reaches none of the scene's probe volumes, such as the outside of a closed shell, is baked solid, as is space
+between coincident faces of touching solids). Primary visibility is
 exact: the raster G-buffer for meshes, moving ones drawn from their own triangles at the current pose, skinned ones
 skinned in the vertex stage (analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A pixel's surface point
 and shading normal are the mesh's: its position and interpolated vertex normal.
@@ -71,7 +72,7 @@ surface, then takes the probe, when the empty cell one step along its normal hol
 out than its probe (a centre on the surface or behind it) leaves the probe to that cell. So every
 surface has a facing probe in each column up to the corner. Probes go only inside the scene's probe volumes
 when it has any (boxes that bound the surfaces a camera can see; the field and tracing cover the whole scene). The
-baked field has 1.56 voxels per s₀ (h = 0.64·s₀), so the snapped surfaces are resolved.
+clipmap has 1.56 voxels per s₀ (h = 0.64·s₀), so the snapped surfaces are resolved.
 Each probe stores rᵢ² = (4·2ⁱ)² octahedral directions. For each direction it traces the interval
 [tᵢ, tᵢ₊₁), with tᵢ = l₀(2ⁱ − 1) and l₀ = 1.92·s₀. The top level ends at the scene diagonal; beyond it is the sky.
 The merge combines a probe's own interval with radiance from the 8 trilinear parent probes of level i+1
@@ -392,10 +393,8 @@ ceiling's plane, and a disc of its whole area would reach past that plane, where
 read as an occluder and darken the wall along the ceiling. These lights' surfaces are the
 scene's `is_direct_light` ids: rays that hit them drop their emission, so light reaches surfaces only through this
 next-event term. The shadow march passes through them, so near a surface it needs the surface's material id, which
-the baked field takes from one of the 8 voxels around the sample. Where the material ids are baked on the CPU, the
-box of voxels holding a light's id is known, and a sample none of whose 8 voxels lie in it is known to be no light
-without reading them. Inside the box, bit 31 of each voxel's material id flags whether any voxel of the 2x2x2 cell it
-is the lowest corner of holds a light's id, so one read of that voxel settles a sample with no light near it. Other
+the clipmap takes from one of the 8 voxels around the sample. A scene none of whose static surfaces is a direct
+light skips that lookup. Other
 emissive geometry is light the cascades gather like any other radiance.
 
 A light's shadow march returns 0 when its segment from the shading point toward the light's centre passes a point

@@ -1,47 +1,30 @@
 //! SDF provider: how the scene's distance field is represented and traced.
-//! - Analytic scenes (default, `--sdf baked`): `scene_static` is baked into a 160-voxel volume (distance and
-//!   material id) by a GPU compute pass; the snapper/linker evaluate the CPU scene function directly. `--sdf analytic`
-//!   = no bake (map() evaluates the scene WGSL). The viewer's primary rays always use the exact `scene_static`.
-//! - Mesh scenes (`scene.mesh`, default): the glTF is loaded (mesh.rs); each glTF part gets its own field
-//!   (fields.rs; parts sharing a glTF mesh and scale share one where nothing of theirs is sealed), baked on the CPU,
-//!   and placed as an instance. Every frame the GPU composites the instances' union into a sparse camera-centred
-//!   clipmap (clipmap.rs, shaders/sdf_clip.wgsl), which rays march. CPU sdf() evaluates the fields directly.
-//! - `--sdf baked` (mesh scenes): one world volume baked on the CPU (bake.rs), sampled as a linear-filtered
-//!   R16Float 3D texture (shaders/sdf_baked.wgsl).
-//! - Mesh movers (any mesh mode): `scene.movers` entries with a `mesh` get a field too (sdf.rs fills their probe
-//!   sdf/bounds); the scene WGSL adds `sdf_mesh_movers(p)` to scene_dynamic.
-//! Other dynamic objects are analytic (`scene_dynamic`), never baked.
+//! - Analytic scenes: map() evaluates the scene WGSL's exact `scene_static ∪ scene_dynamic` (sdf_analytic.wgsl);
+//!   the snapper/linker evaluate the CPU scene function.
+//! - Mesh scenes (`scene.mesh`): the glTF is loaded (mesh.rs); each glTF part gets its own field (fields.rs; parts
+//!   sharing a glTF mesh and scale share one where nothing of theirs is sealed), baked ahead of time
+//!   (field_asset.rs), and placed as an instance. The GPU composites the instances' union into a sparse
+//!   camera-centred clipmap (clipmap.rs, shaders/sdf_clip.wgsl), which rays march. CPU sdf() evaluates the fields
+//!   directly.
+//! - Mesh movers: `scene.movers` entries with a `mesh` get a field too (sdf.rs fills their probe sdf/bounds); the
+//!   scene WGSL adds `sdf_mesh_movers(p)` to scene_dynamic.
+//! Other dynamic objects are analytic (`scene_dynamic`).
 
-use crate::bake::{bake, Volume};
 use crate::clipmap::{ClipCfg, FieldsInit, MeshMover, CLIP_N};
 use crate::fields::{decompose, CpuInstanceSdf, FieldLib, FieldSrc, MeshSrc};
 use crate::mesh::{load_gltf, MeshMaterial};
 use crate::scenes::{Bounds, Scene};
 use crate::snapper::{Geometry, MeshSurface};
 use bevy::math::{Mat4, Vec3};
-use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-/// GPU payload of a baked field.
-pub struct BakedGpu {
-    pub dims: [u32; 3],
-    /// distance per voxel; empty (with `mat`) = baked on the GPU from `scene_static` (analytic scenes)
-    pub dist: Vec<half::f16>,
-    /// material id per voxel
-    pub mat: Vec<u32>,
-    pub min: Vec3,
-    pub h: f32,
-    pub ext: Vec3,
-}
-
 pub struct SdfProvider {
     /// Shader file (src/shaders) defining `map(p) -> vec2f` (static ∪ dynamic), `calc_n(p)`, `trace(ro, rd, tmin, tmax) -> f32` (-1 = miss),
-    /// plus `sdf_baked()`/`mesh_material()` for mesh scenes.
+    /// plus `sdf_baked()`/`mesh_material()` for mesh scenes (the clipmap's static part).
     pub wgsl: &'static str,
     /// CPU static geometry (snapper): the distance, and for mesh scenes the triangles.
     pub sdf: Geometry,
-    pub baked: Option<BakedGpu>,
     /// mesh material table (alb.rgb, rough, em.rgb, metal)
     pub mesh_mats: Vec<[f32; 8]>,
     /// mesh scenes: raster data for the viewer's G-buffer
@@ -58,22 +41,18 @@ pub struct SdfProvider {
 
 pub type MoverSdf = (usize, Arc<dyn Fn(Vec3) -> f32 + Send + Sync>, Bounds);
 
-/// Command-line overrides (`--sdf`, `--clip-voxel`, `--clip-levels`, `--mesh-voxel`, `--sdf-movers`).
+/// Command-line overrides (`--clip-voxel`, `--clip-levels`, `--mesh-voxel`, `--sdf-movers`).
 #[derive(Default, Clone)]
 pub struct SdfOpts {
-    /// analytic scenes: "baked" (default) | "analytic" | "hybrid"; mesh scenes: clipmap (default) | "baked"
-    pub mode: String,
     pub clip_voxel: Option<f32>,
     pub clip_levels: Option<usize>,
     pub mesh_voxel: Option<f32>,
-    /// baked SDF voxel (m), overriding the scene's `sdf_voxel` and the mesh bake's resolution rule (`--sdf-voxel`)
-    pub sdf_voxel: Option<f32>,
     /// mesh movers only evaluated directly (`--sdf-movers direct`)
     pub movers_direct: bool,
 }
 
-/// The SDF provider of a scene: ready, or (mesh scenes' clipmap, the default) its per-mesh fields still to be baked
-/// or loaded (`ClipPlan`).
+/// The SDF provider of a scene: ready (analytic scenes), or (mesh scenes) its per-mesh fields still to be loaded
+/// (`ClipPlan`).
 pub enum SdfPlan {
     Ready(SdfProvider),
     Fields(Box<ClipPlan>),
@@ -81,60 +60,22 @@ pub enum SdfPlan {
 
 /// `root` = the repository root (mesh paths, assets/..., are relative to it).
 /// For mesh scenes this also sets `scene.bounds` from the mesh when the scene leaves it empty (size 0).
-/// `analytic` = `--sdf analytic` (no bake, analytic scenes only); default is baked.
 pub fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfPlan {
-    let analytic = o.mode == "analytic";
     let Some(spec) = scene.mesh.clone() else {
-        if o.mode == "clipmap" {
-            println!("sdf: clipmap mode needs a mesh scene; using baked");
-        }
-        if analytic {
-            println!("sdf: analytic");
-            return SdfPlan::Ready(SdfProvider {
-                wgsl: "sdf_analytic.wgsl",
-                sdf: Geometry::field(Box::new(scene.sdf)),
-                baked: None,
-                mesh_mats: vec![],
-                raster: None,
-                fields: None,
-                mover_sdfs: vec![],
-                voxel: None,
-                fixed: true,
-            });
-        }
-        // voxel: 160 along the scene bounds' longest axis unless set. The domain only sets the baked extent: it is
-        // snapped outward to the voxel lattice anchored at the bounds' corner, so the voxels sit where they would in a
-        // bake of the bounds alone.
-        let h = o.sdf_voxel.or(scene.sdf_voxel).unwrap_or(scene.bounds.size.max_element() / 160.0);
-        let b = geometry_domain(scene.sdf, &scene.bounds, scene.probes.s0);
         let past = surfaces_past_bounds(&scene.sdf, &scene.bounds, scene.probes.s0);
         if past > 0.0 {
             println!("WARNING: {}: surfaces past the probe bounds on {:.1}% of the bounds faces' cells (no probes there)", scene.key, 100.0 * past);
         }
-        let o0 = scene.bounds.min;
-        let lo = o0 + ((b.min - o0) / h).floor() * h;
-        let hi = o0 + ((b.min + b.size - o0) / h).ceil() * h;
-        let (min, h, dims) = crate::bake::make_grid(lo, hi - lo, 160, Some(h));
-        println!("SDF bake (analytic, on the GPU): {}x{}x{} voxels (h = {h:.3} m)", dims[0], dims[1], dims[2]);
-        let dims = dims.map(|d| d as u32);
-        // no voxel data: the GPU bakes scene_static into the volumes (solver.rs bake_static)
-        let baked = BakedGpu { dims, dist: vec![], mat: vec![], min, h, ext: Vec3::from_array(dims.map(|d| d as f32)) * h };
-        let mut p = SdfProvider {
-            wgsl: "sdf_baked.wgsl",
+        return SdfPlan::Ready(SdfProvider {
+            wgsl: "sdf_analytic.wgsl",
             sdf: Geometry::field(Box::new(scene.sdf)),
-            baked: Some(baked),
             mesh_mats: vec![],
             raster: None,
             fields: None,
             mover_sdfs: vec![],
-            voxel: Some(h),
+            voxel: None,
             fixed: true,
-        };
-        if o.mode == "hybrid" {
-            println!("sdf: hybrid (baked far, exact scene_static within 2 voxels)");
-            p.wgsl = "sdf_hybrid.wgsl";
-        }
-        return SdfPlan::Ready(p);
+        });
     };
     let path = root.join(spec.path);
     let xf = Mat4::from_translation(spec.offset) * Mat4::from_scale(Vec3::splat(spec.scale));
@@ -146,7 +87,6 @@ pub fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfPlan {
         let pad = Vec3::splat(0.05);
         scene.bounds = Bounds { min: lo - pad, size: hi - lo + 2.0 * pad };
     }
-    let (blo, bhi) = (scene.bounds.min, scene.bounds.min + scene.bounds.size);
     let mut outside: Vec<Vec3> = spec.outside.iter().map(|p| Vec3::from_array(*p)).collect();
     outside.push(scene.camera.target);
     outside.extend(scene.camera.eye);
@@ -167,36 +107,9 @@ pub fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfPlan {
     let raster = Some(crate::raster::RasterData::from_mesh(&mesh, &raster_movers, crate::scenes::gltf_scene::skin_raster()));
     // the triangles the probes snap to (snapper.rs)
     let surface = Some(MeshSurface::new(&mesh.positions, &mesh.indices, &mesh.normals));
-    // voxel: what the probes resolve, VOXELS_PER_PROBE per level-0 spacing (make_grid caps the voxel count)
-    let h = o.sdf_voxel.unwrap_or(scene.probes.s0 / VOXELS_PER_PROBE);
-    if o.mode != "baked" {
-        return SdfPlan::Fields(Box::new(clip_plan(scene, &mesh, &outside, h, o, (mesh_mats, raster, surface))));
-    }
-    let res = ((bhi - blo).max_element() / h).ceil() as u32;
-    // space that reaches no probe volume is solid (the outside of a closed shell)
-    let seen: Vec<(Vec3, Vec3)> = scene.probes.volumes.iter().map(|v| (v.min, v.min + v.size)).collect();
-    let vol: Arc<Volume> = Arc::new(bake(&mesh, blo, bhi, res, &outside, &seen));
-    let h = vol.h;
-    let mut p = baked_provider(vol, mesh_mats);
-    p.raster = raster;
-    p.sdf.mesh = surface;
-    // mesh movers: their own fields, evaluated directly by sdf_mesh_movers()
-    if scene.movers.iter().any(|m| m.mesh.is_some()) {
-        let mut lib = FieldLib::default();
-        let mv = add_mesh_movers(&mut lib, scene, o.mesh_voxel.unwrap_or(h / 2.0));
-        let lib = Arc::new(lib);
-        p.mover_sdfs = mover_sdfs(&lib, &mv);
-        p.fields = Some(FieldsInit { lib, clip: None, movers: mv.into_iter().map(|m| m.0).collect() });
-    }
-    SdfPlan::Ready(p)
-}
-
-/// Mesh movers: one field each, dynamic instances first.
-/// Returns (mover state, mover index, local bounds).
-fn add_mesh_movers(lib: &mut FieldLib, scene: &Scene, ht: f32) -> Vec<(MeshMover, usize, Bounds)> {
-    let (srcs, mv) = mesh_mover_srcs(scene, ht);
-    let fields = lib.add_meshes(srcs);
-    add_mover_instances(lib, &fields, &mv)
+    // voxel: what the probes resolve, VOXELS_PER_PROBE per level-0 spacing
+    let h = scene.probes.s0 / VOXELS_PER_PROBE;
+    SdfPlan::Fields(Box::new(clip_plan(scene, &mesh, &outside, h, o, (mesh_mats, raster, surface))))
 }
 
 /// A mesh mover's instance, to be placed once its field is there: (its field's source, mover index, local bounds,
@@ -309,96 +222,10 @@ pub fn surfaces_past_bounds(sdf: &dyn Fn(Vec3) -> f32, bounds: &Bounds, s0: f32)
     hit as f32 / tot.max(1) as f32
 }
 
-/// Baked voxels per level-0 probe spacing: a voxel of 0.64 spacings.
+/// Field voxels per level-0 probe spacing: a voxel of 0.64 spacings.
 const VOXELS_PER_PROBE: f32 = 1.5625;
 
-/// Bake domain of an analytic scene: the bounding box of its finite geometry plus BAKE_MARGIN level-0 cells, so
-/// openings and outer walls past the scene bounds are baked as they are rather than sealed (outside the volume solid
-/// stays solid). Surface cells (level-0 cells within reach of a surface) are counted per layer along each axis over a
-/// search box around the bounds; an infinite part (a ground plane, a solid that goes on) adds the same count to
-/// every layer, so the geometry spans the layers whose count exceeds that of the search box's outermost layer. The
-/// search box doubles its padding until the geometry stays clear of its faces.
-pub fn geometry_domain(sdf: fn(Vec3) -> f32, bounds: &Bounds, s0: f32) -> Bounds {
-    use rayon::prelude::*;
-    const BAKE_MARGIN: f32 = 8.0;
-    const BLOCK: usize = 16;
-    let reach = s0 * 0.87;
-    let mut pad = (bounds.size.max_element() / 8.0 / s0).ceil().max(4.0) as usize;
-    loop {
-        let lo = bounds.min - Vec3::splat(pad as f32 * s0);
-        let n: [usize; 3] = std::array::from_fn(|a| (bounds.size[a] / s0).ceil() as usize + 2 * pad);
-        let zero = || [vec![0u64; n[0]], vec![0u64; n[1]], vec![0u64; n[2]]];
-        let cell = |x: usize, y: usize, z: usize| lo + (Vec3::new(x as f32, y as f32, z as f32) + 0.5) * s0;
-        // Octree descent from blocks of BLOCK³ cells: a box of cells whose centre is farther from any surface than
-        // reach plus the distance to its farthest cell centre has no surface cell (1-Lipschitz) and is skipped;
-        // otherwise it is split in eight, down to single cells. Only cells near a surface are evaluated.
-        fn visit(r: [Range<usize>; 3], c: &mut [Vec<u64>; 3], at: &dyn Fn(usize, usize, usize) -> Vec3, sdf: fn(Vec3) -> f32, reach: f32, s0: f32) {
-            let (c0, c1) = (at(r[0].start, r[1].start, r[2].start), at(r[0].end - 1, r[1].end - 1, r[2].end - 1));
-            let d = sdf((c0 + c1) * 0.5).abs();
-            if r.iter().all(|r| r.len() == 1) {
-                if d < reach {
-                    c[0][r[0].start] += 1;
-                    c[1][r[1].start] += 1;
-                    c[2][r[2].start] += 1;
-                }
-                return;
-            }
-            if d >= reach + (c1 - c0).length() * 0.5 + 1e-3 * s0 {
-                return;
-            }
-            let halves = r.clone().map(|r| {
-                let m = r.start + r.len().div_ceil(2);
-                [r.start..m, m..r.end]
-            });
-            for k in 0..8 {
-                let sub: [Range<usize>; 3] = std::array::from_fn(|a| halves[a][(k >> a) & 1].clone());
-                if sub.iter().all(|r| !r.is_empty()) {
-                    visit(sub, c, at, sdf, reach, s0);
-                }
-            }
-        }
-        let nb: [usize; 3] = std::array::from_fn(|a| n[a].div_ceil(BLOCK));
-        let counts = (0..nb[0] * nb[1] * nb[2])
-            .into_par_iter()
-            .fold(zero, |mut c, b| {
-                let b = [b % nb[0], (b / nb[0]) % nb[1], b / (nb[0] * nb[1])];
-                visit(std::array::from_fn(|a| b[a] * BLOCK..((b[a] + 1) * BLOCK).min(n[a])), &mut c, &cell, sdf, reach, s0);
-                c
-            })
-            .reduce(zero, |mut a, b| {
-                for (u, v) in a.iter_mut().zip(b) {
-                    u.iter_mut().zip(v).for_each(|(p, q)| *p += q);
-                }
-                a
-            });
-        // per axis: first and last layer with more surface cells than the outermost layer on that side
-        let span: [Option<(usize, usize)>; 3] = std::array::from_fn(|a| {
-            let c = &counts[a];
-            let first = c.iter().position(|&k| k > c[0])?;
-            let last = c.iter().rposition(|&k| k > c[n[a] - 1])?;
-            Some((first, last))
-        });
-        let clear = span.iter().zip(n).all(|(sp, na)| sp.is_none_or(|(f, l)| f > 1 && l + 2 < na));
-        if !clear && (pad as f32 * s0) < 4.0 * bounds.size.max_element() {
-            pad *= 2;
-            continue;
-        }
-        let m = BAKE_MARGIN * s0;
-        let (mut min, mut max) = (bounds.min, bounds.min + bounds.size);
-        for a in 0..3 {
-            // an axis with no finite geometry keeps the bounds
-            if let Some((f, l)) = span[a] {
-                min[a] = lo[a] + f as f32 * s0 - m;
-                max[a] = lo[a] + (l + 1) as f32 * s0 + m;
-            }
-        }
-        println!("bake domain (geometry): min {min:?} max {max:?}");
-        return Bounds { min, size: max - min };
-    }
-}
-
-/// Mesh scenes: the instances' union, composited into a sparse clipmap (clipmap.rs). Level 0's voxel is `h` (the
-/// world bake's); levels are added until one holds every static instance (clipmap::levels_for).
+/// Mesh scenes: the instances' union, composited into a sparse clipmap (clipmap.rs). Level 0's voxel is `h`; levels are added until one holds every static instance (clipmap::levels_for).
 /// The instances' fields: one per glTF part, baked in the part's own frame at voxel `ht` (finer for small parts), its
 /// empty space that reaches no probe volume (in the part's placement) sealed as solid; parts sharing a glTF mesh and
 /// scale share a field where nothing of theirs is sealed (they lie wholly inside one probe volume). Mesh movers come
@@ -542,7 +369,6 @@ impl ClipPlan {
         SdfProvider {
             wgsl: "sdf_clip.wgsl",
             sdf,
-            baked: None,
             mesh_mats: self.mesh_mats,
             raster: self.raster,
             fields: Some(FieldsInit {
@@ -554,28 +380,5 @@ impl ClipPlan {
             voxel: Some(h0),
             fixed: crate::clipmap::holds_world(h0, world),
         }
-    }
-}
-
-fn baked_provider(vol: Arc<Volume>, mesh_mats: Vec<[f32; 8]>) -> SdfProvider {
-    let baked = BakedGpu {
-        dims: vol.dims.map(|d| d as u32),
-        dist: vol.dist.iter().map(|&d| half::f16::from_f32(d)).collect(),
-        mat: vol.mat.iter().map(|&m| m as u32).collect(),
-        min: vol.min,
-        h: vol.h,
-        ext: vol.ext(),
-    };
-    let v = vol.clone();
-    SdfProvider {
-        wgsl: "sdf_baked.wgsl",
-        sdf: Geometry::field(Box::new(move |p| v.sample(p))),
-        baked: Some(baked),
-        mesh_mats,
-        raster: None,
-        fields: None,
-        mover_sdfs: vec![],
-        voxel: Some(vol.h),
-        fixed: true,
     }
 }

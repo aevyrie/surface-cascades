@@ -1,5 +1,5 @@
 //! A scene defined entirely by one .glb (`--scene assets/scenes/<name>.glb`, authored by tools/scenes/<name>.py):
-//! geometry and materials through the mesh-scene path (mesh.rs, baked SDF), the cameras (the first in node order is
+//! geometry and materials through the mesh-scene path (mesh.rs, per-mesh fields), the cameras (the first in node order is
 //! the scene's camera; all of them are camera presets by node name, `--room <name>`; a camera node's extras
 //! `{"room": [min x, y, z, max x, y, z]}` give the box of what it views, which the orbit camera turns about; the
 //! preset of the first animated camera follows its animation), the environment (the glTF
@@ -581,7 +581,6 @@ pub fn scene(spec: &str) -> Scene {
         mesh: Some(MeshSpec { path, gltf_scene, scale: 1.0, offset: Vec3::ZERO, outside: &[], emissive_scale: 1.0, clip_voxel: None }),
         wgsl: WGSL[!mover_defs.is_empty() as usize][!direct.is_empty() as usize],
         bind,
-        sdf_voxel: None,
         movers: mover_defs,
         exposure,
         direct_ids: direct,

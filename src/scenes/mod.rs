@@ -1,4 +1,4 @@
-//! Scenes: geometry (a baked SDF of a glTF mesh, or an analytic SDF) + materials + lights.
+//! Scenes: geometry (a glTF mesh, or an analytic SDF) + materials + lights.
 //!
 //! A scene provides:
 //! - a CPU distance function to its STATIC geometry (`sdf`), used by the snapper and linker,
@@ -114,7 +114,7 @@ pub struct SceneUniforms {
     pub lights: Lights,
 }
 
-/// Triangle-mesh scene source (glTF), baked into an SDF volume at startup (see sdf.rs).
+/// Triangle-mesh scene source (glTF), traced through per-mesh fields (see sdf.rs).
 #[derive(Clone, Debug)]
 pub struct MeshSpec {
     /// path to a .gltf/.glb, relative to the repository root (assets/...)
@@ -186,8 +186,6 @@ pub struct Scene {
     /// Scene WGSL (see module docs).
     pub wgsl: &'static str,
     pub bind: fn(&SceneTime) -> SceneUniforms,
-    /// baked-field voxel size (m; takes precedence over the resolution)
-    pub sdf_voxel: Option<f32>,
     pub movers: Vec<MoverDef>,
     /// default exposure of the tonemap (1 - exp(-L k)); the `expo` setting overrides it
     pub exposure: f32,

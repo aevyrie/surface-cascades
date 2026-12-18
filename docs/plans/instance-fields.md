@@ -1,7 +1,6 @@
 # Instance fields
 
-The scene is a set of instances: a mesh's own distance field (with material ids) placed by a rigid transform. No
-world field is baked. Fields are baked once per mesh and shared by its instances. A moving object is an instance whose
+The scene is a set of instances: a mesh's own distance field (with material ids) placed by a rigid transform. Fields are baked once per mesh and shared by its instances. A moving object is an instance whose
 transform changes; probes stay in world space and snap to the union of the instances. Rays never march the
 instances: the GPU composites their union into a sparse clipmap around the camera, and rays march that.
 
@@ -21,13 +20,13 @@ point l (o = |q − l|), a lower bound continuous with the inside. Memory follow
 is sealed in its own placement (space that reaches no probe volume is solid); parts lying wholly inside one probe
 volume need no sealing and share a field per (mesh, scale).
 
-Baking (`FieldLib::add_meshes`) is CPU-only and separate from the upload (`FieldLib::gpu_data`, `FieldGpu::new`), so
+Baking (`build_field`) is CPU-only and separate from the upload (`FieldLib::gpu_data`, `FieldGpu::new`), so
 fields baked offline load into the same library.
 
 ## Clipmap
 
 Levels L = 0..NL−1 (clipmap.rs, sdf_clip.wgsl): windows of 64³ bricks of 8³ voxels of h0·2^L, stored toroidally.
-Level 0's voxel is the world bake's; levels are added until one window holds every static instance. That level stays
+Level 0's voxel is s₀/1.5625 (what the level-0 probes resolve); levels are added until one window holds every static instance. That level stays
 on them; finer ones follow the camera, re-centred by whole bricks. A scene that fits level 0's window (about 20 m at
 4 cm voxels) is held whole at the finest voxel.
 
@@ -44,11 +43,10 @@ on them; finer ones follow the camera, re-centred by whole bricks. A scene that 
   moved since is bounded by its sphere there (sdf_clip.wgsl `clip_movers_bound`).
 - Memory: the page table is 64³·NL·8 bytes; the pool's capacity is twice the bricks the start needs.
 
-Skinned meshes stay out of the clipmap: their segments are read through the skin volume (scene_dynamic), as with the
-baked world field.
+Skinned meshes stay out of the clipmap: their segments are read through the skin volume (scene_dynamic).
 
 ## Correctness
 
 Every read bounds the union's distance from below: stored voxels are the union up to the f16 and trilinear error
 (clamped to the cap) and empty pages a 1-Lipschitz bound. Beyond the coarsest window, which holds every static instance, a read is the distance to the window. Hit ids and
-materials read the stored voxels as the baked field's do.
+materials read the stored voxels (sdf_clip.wgsl hit_id).

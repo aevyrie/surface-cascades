@@ -26,11 +26,10 @@
 //! GPU (`gpu_data`; read by fields.wgsl field_d / field_mat): the brick pool (slots of 9³ texels, PX × PY × .. slots),
 //! and one storage buffer of vec4: per instance 4 (local-from-world rows, (field)), per field FH (see `gpu_data`), per
 //! level one, the brick tables, the palettes.
-//! Baking (`build_field`, `FieldLib::add_meshes`) runs on the CPU and is separate from the upload (`gpu_data`, then
+//! Baking (`build_field`) runs on the CPU and is separate from the upload (`gpu_data`, then
 //! clipmap.rs `FieldGpu::new`), so fields baked ahead of time (field_asset.rs) load into the same library.
 
 use bevy::math::{Mat3, Mat4, UVec3, Vec3};
-use rayon::prelude::*;
 use std::sync::OnceLock;
 
 use crate::bake::{bake_sparse, BakeOpts, EMPTY_IN, EMPTY_OUT};
@@ -201,12 +200,6 @@ fn extent(p: &[Vec3], idx: &[[u32; 3]]) -> (Vec3, Vec3) {
 }
 
 impl FieldLib {
-    /// Bake fields for `srcs` (in parallel) and append them; returns their indices (usize::MAX: no triangles).
-    pub fn add_meshes(&mut self, srcs: Vec<FieldSrc>) -> Vec<usize> {
-        let builds: Vec<Option<FieldBuild>> = srcs.into_par_iter().map(|s| build_field(&s)).collect();
-        self.add_built(builds)
-    }
-
     /// Append baked fields; returns their indices (usize::MAX: none).
     pub fn add_built(&mut self, builds: Vec<Option<FieldBuild>>) -> Vec<usize> {
         builds
@@ -437,14 +430,14 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
     };
     let q8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     // level 0: signed, with the bake's sealing
-    let opts = BakeOpts { outside: &fs.outside, seen: &fs.seen, seen_xf: Some(fs.xf), quiet: true, ..Default::default() };
+    let opts = BakeOpts { outside: &fs.outside, seen: &fs.seen, seen_xf: Some(fs.xf), ..Default::default() };
     let band = BAND * h;
     let fine = bake_sparse(&src.positions, &src.indices, &src.tri_mat, min, h, nb, BAND, &opts, true);
     let mut slots: Vec<[u8; 2]> = fine.dist.iter().zip(&fine.mat).map(|(&d, &m)| [q8(d / band * 0.5 + 0.5), pal(m)]).collect();
     let mut table = fine.table;
     let mut levels = vec![Level { table: 0, range: band, floor: band - HALF_DIAG * h }];
     // the coarser levels: magnitudes (an empty brick's sign is level 0's)
-    let copts = BakeOpts { quiet: true, ..Default::default() };
+    let copts = BakeOpts::default();
     for k in 1.. {
         let hk = h * (1u32 << k) as f32;
         let nbk = level_nb(nb, k);

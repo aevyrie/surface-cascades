@@ -19,17 +19,13 @@ struct Frame {
   overlay_col: vec4f,
   temporal: f32,                        // blend toward previous frame (0 = off)
   bias: f32, t_max: f32, refl: f32,     // viewer: primary-hit offset into the GI field, primary ray length, reflection rays on/off
-  sdf_min: vec4f,                       // baked SDF volume origin (xyz), voxel size (w)
-  sdf_ext: vec4f,                       // baked SDF volume extent (xyz)
   lod: vec4f,                           // camera-relative LOD: camera xyz, level-0 range R
   lod2: vec4f,                          // x = LOD on, y = blend band, z = bounce at hits reads cascade 0 (lodHit c0)
   rects: array<vec4f, 16>,              // rectangle lights: per light corner, e1, e2 (emitting toward e1 × e2), radiance
                                         // (its w = frame the rectangle last moved)
   num_rects: vec4u,                     // x = rectangle lights; y-w: dynamic lights (solver.rs vis_stamps)
   sun_ext: vec4f,                       // x = tan of the sun's angular radius (its soft-shadow cone)
-  light_vox: array<vec4i, 2>,           // baked voxels that can hold a direct light's id: lowest (xyz), w = a static
-                                        // surface can be a direct light; highest (xyz), w = the material texture flags
-                                        // the cells next to one (solver.rs light_voxels, light_cells)
+  static_lights: vec4u,                 // x = 1 if a static surface can be a direct light (solver.rs static_lights)
 }
 
 struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32 }
@@ -90,10 +86,10 @@ fn g_index(i: i32) -> i32 { return bitcast<i32>(g_need[lvl.num.w + i]); }
 // binding instead of three (WebGPU allows 10 storage buffers per stage).
 @group(0) @binding(2) var<storage, read> g_pn: array<vec4f>;
 @group(0) @binding(4) var<storage, read> g_irr: array<vec4f>;   // probe data (previous frame inside the solver; dummy in the irradiance pass)
-// Baked static SDF (mesh scenes; 1x1x1 dummies otherwise), see sdf_baked.wgsl.
+// The clipmap's brick pool and page table (mesh scenes; 1x1x1 dummies otherwise), see sdf_clip.wgsl.
 struct MeshMat { alb_rough: vec4f, em_metal: vec4f }
-@group(0) @binding(5) var sdf_vol: texture_3d<f32>;               // signed distance (R16Float, linear filtered)
-@group(0) @binding(6) var sdf_mat: texture_3d<u32>;               // material index per voxel
+@group(0) @binding(5) var sdf_vol: texture_3d<f32>;
+@group(0) @binding(6) var sdf_mat: texture_3d<u32>;
 @group(0) @binding(7) var sdf_samp: sampler;
 const MAXLV: i32 = 8;
 struct Levels {

@@ -1,4 +1,4 @@
-//! Per-mesh fields (fields.rs) baked ahead of time, for the clipmap (`--sdf clipmap`).
+//! Per-mesh fields (fields.rs) baked ahead of time, for the clipmap.
 //!
 //! A field is baked from its source (`FieldSrc`: a part's triangles in its own frame, its voxel, the points known to be
 //! empty, the boxes that seal what no probe sees) by fields.rs `build_field`, which `surface-rc --bake-fields` runs

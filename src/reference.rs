@@ -2,12 +2,12 @@
 //!
 //! - `shaders/reference.wgsl`: progressive path tracer, accumulating the running mean of linear radiance per pixel
 //!   in a storage buffer at `scale` × the view resolution.
-//! - Geometry is the true scene, independent of every real-time acceleration structure (baked / hybrid / clipmap
-//!   fields, mover fields): analytic scenes are sphere-traced through the exact `scene_static ∪ scene_dynamic` of the
+//! - Geometry is the true scene, independent of every real-time acceleration structure (the clipmap, the
+//!   per-mesh and mover fields): analytic scenes are sphere-traced through the exact `scene_static ∪ scene_dynamic` of the
 //!   scene WGSL; mesh scenes intersect their triangles (static glTF + mesh movers at their current pose) through
 //!   exact BVHs (ref_bvh.rs), with alpha-masked materials tested against the base-colour texture as the raster
 //!   G-buffer does. The shader is assembled from common + fields + scene_lib + scene WGSL only (no SDF provider,
-//!   no lookup), so it is the same whatever `--sdf` mode or resolution the real-time path runs with.
+//!   no lookup), so it is the same whatever field resolution the real-time path runs with.
 //! - Bounded work: bands of rows per frame (one dispatch per band; the seed is the pass index), sized to a GPU-time budget from
 //!   the measured "reference" pass time; tracing stops after `max_samples` passes over the image.
 //! - Reset whenever what it sees changes: camera, resolution, depth/scale, scene uniforms (params, lights, light

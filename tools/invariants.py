@@ -5,7 +5,7 @@ exits non-zero when a check has a failure that isn't listed in KNOWN.
   tools/invariants.py [--only energy,quality,surface,perf,budget,scale,knobs]
 
 - energy:  no energy gain, mean RC luminance <= the reference's (+2%) in every qgate view, furnace included (also at
-           albedo 0.9), and in the gi-showcase leak room at baked SDF voxel sizes ENERGY_VOXELS (a bounce gain above 1
+           albedo 0.9), and in the gi-showcase leak room at clipmap voxel sizes ENERGY_VOXELS (a bounce gain above 1
            runs its bounce-lit room up to white or non-finite within a few hundred frames)
 - quality: relL1 and gradL1 per qgate view no worse than tools/qgate_baseline.json (+3%); gradL1 is where a
            visible probe grid or blocky/smeared lighting shows. Update the baseline when a change improves it:
@@ -28,7 +28,7 @@ EXCESS_MAX, BIAS_MAX = 0.05, 0.10
 PERF_TOL, FRAME_MS = 1.10, 16.7
 SCALE_SCENES = ["furnace"]  # --world-scale scales analytic scenes only
 # renderer parameters a scene must not set (scenes/mod.rs Scene fields and per-mover overrides)
-KNOBS = [r"\bprobes\s*:\s*ProbeConfig\s*\{", r"\bsdf_voxel\s*:\s*Some", r"\bclip_voxel\s*:\s*Some", r"\bmax_ray\s*:\s*Some",
+KNOBS = [r"\bprobes\s*:\s*ProbeConfig\s*\{", r"\bclip_voxel\s*:\s*Some", r"\bmax_ray\s*:\s*Some",
          r"\bs0\s*:\s*Some", r"\boffset\s*:\s*Some"]
 GLB_KNOBS = r'sc\["probe_spacing"\]'
 # failures that are open work: (check, item) -> the consolidation step that removes them. Reported as KNOWN, they
@@ -77,7 +77,7 @@ def baseline():
 def energy(now, base):
     ratios = {v: r["ratio"] for v, r in now.items()}
     for vox in ENERGY_VOXELS:
-        r = qgate(["leak-open"], ["--sdf-voxel", vox], must=False)
+        r = qgate(["leak-open"], ["--clip-voxel", vox], must=False)
         ratios[f"leak-open voxel {vox}"] = r["leak-open"]["ratio"] if r else float("inf")
     bad = [(v, f"{v} {x:.3f}") for v, x in ratios.items() if not x <= ENERGY_TOL]
     report("energy", bad, f"mean RC / reference <= {ENERGY_TOL} (max {max(ratios.values()):.3f})")

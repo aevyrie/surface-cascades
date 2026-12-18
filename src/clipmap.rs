@@ -284,7 +284,7 @@ impl FieldGpu {
                 let c = p.rot * f.ctr + p.pos;
                 (lo, hi) = (lo.min(c - f.rad), hi.max(c + f.rad));
             }
-            // twice the segments' finest field voxel (mover fields are baked at half the world's voxel, sdf.rs)
+            // twice the segments' finest field voxel (mover fields are baked at half the clipmap's voxel, sdf.rs)
             let v0 = 2.0 * s.movers[first_skin..].iter().map(|m| lib.fields[m.field].h).fold(f32::INFINITY, f32::min);
             let dims = (((hi - lo) * SKIN_SLACK + 2.0 * SKIN_MARGIN) / v0).ceil().max(Vec3::splat(4.0)).as_uvec3().to_array();
             let tex = skin_texture(device, dims);

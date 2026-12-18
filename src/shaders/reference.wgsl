@@ -1,7 +1,7 @@
 // Path-traced ground-truth reference. Progressive unidirectional path tracer
 // over the TRUE scene geometry, independent of the solver and of every real-time acceleration structure:
-//  - Analytic geometry: sphere tracing the exact scene_static ∪ scene_dynamic of the scene WGSL (never the baked,
-//    hybrid or clipmap fields; the shader is assembled without an SDF provider, see reference.rs).
+//  - Analytic geometry: sphere tracing the exact scene_static ∪ scene_dynamic of the scene WGSL (never the clipmap
+//    or the per-mesh fields; the shader is assembled without an SDF provider, see reference.rs).
 //  - Mesh scenes: the glTF triangles and the mesh movers' triangles (at their current pose) through exact BVHs
 //    (ref_bvh.rs); scene_static's sdf_baked() and scene_dynamic's sdf_mesh_movers() are empty here. Shading normals
 //    and two-sidedness as the raster G-buffer (raster.wgsl); alpha-masked materials are tested against the

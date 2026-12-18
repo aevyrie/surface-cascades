@@ -97,7 +97,12 @@ fn clip_mv(p: vec3f) -> vec2f {
 }
 // the dynamic part: the movers in the clipmap and scene_dynamic's other objects
 fn clip_dyn(p: vec3f) -> vec2f { sdf_in_map = true; let r = op_u(clip_mv(p), scene_dynamic(p)); sdf_in_map = false; return r; }
-// Material id at a ray hit p, for a ray along rd: as sdf_baked.wgsl's hit_id, on the level lv voxels.
+// Material id at a ray hit p, for a ray along rd, from the level lv voxels. Where two surfaces lie closer than the
+// field resolves (an object resting on a surface), the voxels between them hold both, and the ray that met the floor
+// under the object would take the object's own material. So the id is the nearest voxel's among those whose own
+// surface faces the ray: the field's slope along rd at the voxel, from its neighbours of the same id (the distance to
+// one surface, smooth across the gap), is negative.
+// slope of the distance at voxel v (d, id) along an axis, from its neighbours a (+) and z (-) of the same id
 fn same_slope(v: vec2f, a: vec2f, z: vec2f) -> f32 {
   if (a.y == v.y && z.y == v.y) { return .5 * (a.x - z.x); }
   if (a.y == v.y) { return a.x - v.x; }
@@ -133,9 +138,10 @@ fn calc_n(p: vec3f) -> vec3f {
   var h: f32; _ = map_dh(p, &h); let e = vec2f(max(.002, .35 * h), 0.);
   return grad_dir(vec3f(map_d(p + e.xyy) - map_d(p - e.xyy), map_d(p + e.yxy) - map_d(p - e.yxy), map_d(p + e.yyx) - map_d(p - e.yyx)));
 }
-// as the baked trace, with the near-surface step floor at 1/8 of the local clip level's voxel: scene_dynamic is
-// re-evaluated only when its 1-Lipschitz lower bound (value at t_e minus the distance marched since) drops to the
-// static distance (VSKIP 8192: at every step)
+// Sphere tracing; running out of steps is a hit. Grazing rays: near-surface steps are floored at 1/8 of the local
+// clip level's voxel. scene_dynamic is re-evaluated only when its 1-Lipschitz lower bound (value at t_e minus the
+// distance marched since) drops to the static distance; above it min(static, dynamic) = static exactly (VSKIP 8192:
+// at every step)
 fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
   var t = tmin; var dyn = -1e9; var t_e = tmin;
   for (var i = 0; i < 192; i++) {
@@ -152,7 +158,7 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
 // Soft-shadow helpers: static distance without its material id, dynamic (d, id), and how
 // far the long open-space steps may trust the distance.
 fn shadow_static_d(p: vec3f) -> f32 { return clip_d(p); }
-const SH_LIP: f32 = 1.;   // every read bounds the distance from below (as the baked field)
+const SH_LIP: f32 = 1.;   // every read bounds the distance from below
 fn shadow_dyn(p: vec3f) -> vec2f { return clip_dyn(p); }
 // material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
 fn shadow_static_id(p: vec3f) -> f32 { return sdf_baked(p).y; }

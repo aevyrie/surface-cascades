@@ -511,7 +511,7 @@ const DBG: u32 = 0u;
 const PRIMARY: u32 = 0u;
 
 // ---- primary visibility ------------------------------------------------------------------------------------------
-// 0: exact scene_static ∪ scene_dynamic (the solver may use a baked field; the viewer doesn't)
+// 0: exact scene_static ∪ scene_dynamic (the solver may march the clipmap; the viewer doesn't)
 // 1: the SDF provider's map/trace (what GI rays see)
 // 2: rasterised mesh G-buffer (static mesh and mesh movers)
 fn v_map(p: vec3f) -> vec2f { return op_u(scene_static(p), scene_dynamic(p)); }

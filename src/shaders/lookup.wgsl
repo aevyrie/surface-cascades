@@ -207,7 +207,7 @@ const VSKIP: u32 = 0u;
 var<private> g_sh_stat: vec4f = vec4f(0.);
 const SH_COUNT: bool = (VSKIP & 256u) != 0u;
 // can a static surface be a direct light (Solver::new decides per scene; false: no static id lookups in soft_shadow)
-fn static_lights() -> bool { return frame.light_vox[0].w != 0; }
+fn static_lights() -> bool { return frame.static_lights.x != 0u; }
 // Speed-ups over the simple loop (map() with steps capped at 0.5 m; VSKIP 32 selects it):
 // - the static distance is read without its material id (shadow_static_d); the id is looked up only where it could
 //   change the result (a static surface closer than both 1 cm and the current penumbra radius).

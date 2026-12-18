@@ -23,7 +23,7 @@ use bytemuck::{Pod, Zeroable};
 /// The shader prelude every GI pass builds on: common + fields + scene_lib + the scene's WGSL + the SDF provider +
 /// mover_common + lookup (with the VIS_CACHE decision and the LIGHT_CUT override). It depends on the scene only
 /// through the scene's WGSL, which every glTF scene shares, so their pipelines are the same; what differs between
-/// them is data (scene uniforms, Solver::light_vox in the frame uniform, fields.wgsl's SdfU).
+/// them is data (scene uniforms, Solver::static_lights in the frame uniform, fields.wgsl's SdfU).
 #[derive(Clone)]
 pub struct Prelude {
     pub scene: &'static str,
@@ -54,11 +54,10 @@ impl Prelude {
         // VIS_CACHE=0 turns it off (A/B)
         self.static_fixed() && std::env::var("VIS_CACHE").map_or(true, |v| v != "0")
     }
-    /// The cascade's seam codes (cascade.wgsl) are cached where the static distance never changes and trace()
-    /// marches the static part of map() (sdf_hybrid's trace marches another static distance).
+    /// The cascade's seam codes (cascade.wgsl) are cached where the static distance never changes.
     pub fn seam_cache(&self) -> bool {
         // SEAM_CACHE=0 turns it off (A/B)
-        self.static_fixed() && self.sdf != "sdf_hybrid.wgsl" && std::env::var("SEAM_CACHE").map_or(true, |v| v != "0")
+        self.static_fixed() && std::env::var("SEAM_CACHE").map_or(true, |v| v != "0")
     }
     pub fn text(&self) -> String {
         let s = [&*src("common.wgsl"), &src("entries.wgsl"), &src("fields.wgsl"), &src("scene_lib.wgsl"), self.scene, &src(self.sdf), &src("mover_common.wgsl"), &src("lookup.wgsl")].join("\n");
@@ -70,9 +69,6 @@ impl Prelude {
         }
     }
 }
-
-/// light_voxels: every voxel
-const VOX_ALL: [[i32; 3]; 2] = [[0; 3], [1 << 30; 3]];
 
 /// ring reset list (ring_reset.wgsl): the slot took back the cell it last held, with the same probe (rings.rs alloc)
 const RESET_KEEP: u32 = 1 << 31;
@@ -118,8 +114,7 @@ pub struct SolverInit {
     pub bounds: ([f32; 3], [f32; 3]),
     pub grid_min: [f32; 3],
     pub s0: f32,
-    /// baked SDF volume (mesh scenes) and mesh material table
-    pub baked: Option<crate::sdf::BakedGpu>,
+    /// mesh material table
     pub mesh_mats: Vec<[f32; 8]>,
     /// the material ids that are direct lights (Scene::direct_ids)
     pub direct_ids: Vec<usize>,
@@ -185,7 +180,6 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet)
         bounds: (scene.bounds.min.to_array(), (scene.bounds.min + scene.bounds.size).to_array()),
         grid_min: scene.bounds.min.to_array(),
         s0: levels[0].s,
-        baked: sdf.baked,
         mesh_mats: sdf.mesh_mats,
         direct_ids: scene.direct_ids.clone(),
         raster: sdf.raster,
@@ -332,10 +326,8 @@ pub struct CascadeGpu {
 pub struct Solver {
     /// shader prelude; every pass builds on it
     pub prelude: Prelude,
-    /// frame.light_vox (common.wgsl): the box of baked voxels that can hold a direct light's id (`light_voxels`), w =
-    /// whether a static surface can be a direct light, then whether the material texture flags the cells next to a
-    /// direct light's id (`light_cells`)
-    pub light_vox: [[i32; 4]; 2],
+    /// frame.static_lights (common.wgsl): 1 if a static surface can be a direct light (`static_lights`)
+    pub static_lights: u32,
     pub cascades: Vec<CascadeGpu>,
     /// cascade dispatches, top-down
     waves: Vec<WaveGpu>,
@@ -401,8 +393,6 @@ pub struct Solver {
     pub lod_stats: Vec<[u32; 3]>,
     n_total: u32,
     pub grid: ([i32; 3], [f32; 3], f32),
-    /// (sdf_min.xyz + h, sdf_ext) for the frame uniform
-    pub sdf_params: ([f32; 4], [f32; 4]),
     /// primary-hit normal offset into the GI field, and primary ray length
     pub bias: f32,
     pub t_max: f32,
@@ -424,9 +414,7 @@ pub struct Solver {
 impl Solver {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, init: &SolverInit) -> Self {
         let ids = static_lights(&init.direct_ids, init.mesh_mats.len());
-        let cells = light_cells(init.baked.as_ref(), &ids);
-        let [lo, hi] = light_voxels(init.baked.as_ref(), &ids);
-        let light_vox = [[lo[0], lo[1], lo[2], ids.iter().any(|&l| l) as i32], [hi[0], hi[1], hi[2], cells.is_some() as i32]];
+        let static_lights = ids.iter().any(|&l| l) as u32;
         let prelude = init.prelude.clone();
         let frame = uniform_init(device, "frame", &FrameUniform::zeroed());
         let g0_layout = layout(
@@ -450,9 +438,6 @@ impl Solver {
                 tex3d_entry(19, wgpu::TextureSampleType::Float { filterable: true }),
             ],
         );
-        let (sdf_vol, sdf_mat, sdf_params) = baked_textures(device, queue, init.baked.as_ref(), cells.as_deref());
-        let sdf_vol_view = sdf_vol.create_view(&Default::default());
-        let sdf_mat_view = sdf_mat.create_view(&Default::default());
         let sdf_samp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sdf"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -460,7 +445,11 @@ impl Solver {
             ..Default::default()
         });
         let fields = crate::clipmap::FieldGpu::new(device, queue, init.fields.lock().unwrap().take(), &sdf_samp);
-        let (sdf_vol_view, sdf_mat_view) = fields.clip_views().unwrap_or((sdf_vol_view, sdf_mat_view));
+        // the clipmap's brick pool and page table (1×1×1 dummies without one: analytic scenes)
+        let (sdf_vol_view, sdf_mat_view) = fields.clip_views().unwrap_or_else(|| {
+            let dummy = |label, format| device.create_texture(&tex3d_one(label, format)).create_view(&Default::default());
+            (dummy("sdf vol", wgpu::TextureFormat::R16Float), dummy("sdf mat", wgpu::TextureFormat::R32Uint))
+        });
         let casc_layout = layout(
             device,
             "cascade group1",
@@ -657,40 +646,6 @@ impl Solver {
                 &[1, 3, 12, 13, 14],
             )
         };
-        if let Some(b) = init.baked.as_ref().filter(|b| b.dist.is_empty()) {
-            // the bake writes the baked volumes, so group 0 must not bind them: use 1×1×1 dummies there
-            let (dv, dm, _) = baked_textures(device, queue, None, None);
-            let (dvv, dmv) = (dv.create_view(&Default::default()), dm.create_view(&Default::default()));
-            let g0_dummy = bind_group_skip(
-                device,
-                "g0 bake",
-                &g0_layout,
-                &[
-                    frame.as_entire_binding(),
-                    pos.as_entire_binding(), // binding 1: unused (skipped)
-                    pos.as_entire_binding(),
-                    pos.as_entire_binding(), // binding 3: unused (skipped)
-                    irr.as_entire_binding(),
-                    wgpu::BindingResource::TextureView(&dvv),
-                    wgpu::BindingResource::TextureView(&dmv),
-                    wgpu::BindingResource::Sampler(&sdf_samp),
-                    entries_u.as_entire_binding(),
-                    levels_u.as_entire_binding(),
-                    rad.as_entire_binding(),
-                    movers.u.as_entire_binding(),
-                    pos.as_entire_binding(), // binding 12: unused (skipped)
-                    pos.as_entire_binding(), // binding 13: unused (skipped)
-                    pos.as_entire_binding(), // binding 14: unused (skipped)
-                    fields.u.as_entire_binding(),
-                    wgpu::BindingResource::TextureView(&fields.pool_view),
-                    fields.data.as_entire_binding(),
-                    need.as_entire_binding(),
-                    wgpu::BindingResource::TextureView(&fields.skin_view),
-                ],
-                &[1, 3, 12, 13, 14],
-            );
-            bake_static(device, queue, &prelude, &g0_layout, &g0_dummy, b, &sdf_vol, &sdf_mat);
-        }
         let g0 = mk_g0("g0", &irr, &rad);
         let g0_casc = mk_g0("g0 casc", &irr, &dummy);
         let g0_irr = mk_g0("g0 irr", &dummy, &rad);
@@ -827,8 +782,7 @@ impl Solver {
             lod_stats: Vec::new(),
             n_total,
             grid: (init.dims[0], init.grid_min, init.s0),
-            sdf_params,
-            light_vox,
+            static_lights,
             bias,
             t_max: (diag * 1.5).max(30.0),
             rings,
@@ -1243,104 +1197,8 @@ fn runs_gap(v: &[u32], gap: u32) -> Vec<(u32, usize)> {
     out
 }
 
-/// 3D textures for the baked field (1×1×1 dummies without one): distance R16Float, material R32Uint. When the
-/// provider has no voxel data (analytic scenes) they are left zeroed and filled by `bake_static` on the GPU.
-fn baked_textures(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    b: Option<&crate::sdf::BakedGpu>,
-    mat: Option<&[u32]>,
-) -> (wgpu::Texture, wgpu::Texture, ([f32; 4], [f32; 4])) {
-    use wgpu::util::DeviceExt;
-    let one_d = [half::f16::from_f32(1e3)];
-    let (dims, dist, params): ([u32; 3], &[half::f16], _) = match b {
-        Some(b) => (b.dims, &b.dist, ([b.min.x, b.min.y, b.min.z, b.h], [b.ext.x, b.ext.y, b.ext.z, 0.0])),
-        None => ([1, 1, 1], &one_d, ([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.0])),
-    };
-    let desc = |label, format, extra| wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d { width: dims[0], height: dims[1], depth_or_array_layers: dims[2] },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D3,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | extra,
-        view_formats: &[],
-    };
-    let vdesc = desc("sdf vol", wgpu::TextureFormat::R16Float, wgpu::TextureUsages::empty());
-    let vol = if dist.is_empty() {
-        device.create_texture(&vdesc)
-    } else {
-        device.create_texture_with_data(queue, &vdesc, wgpu::util::TextureDataOrder::LayerMajor, bytemuck::cast_slice(dist))
-    };
-    let mdesc = desc("sdf mat", wgpu::TextureFormat::R32Uint, wgpu::TextureUsages::STORAGE_BINDING);
-    let mat = match b {
-        Some(b) if !b.mat.is_empty() => {
-            device.create_texture_with_data(queue, &mdesc, wgpu::util::TextureDataOrder::LayerMajor, bytemuck::cast_slice(mat.unwrap_or(&b.mat)))
-        }
-        _ => device.create_texture(&mdesc),
-    };
-    (vol, mat, params)
-}
-
-/// GPU bake of scene_static into the baked volumes (analytic scenes in baked mode): distance into `vol`, material id
-/// into `mat`. In z slabs: each dispatch writes its distances to a slab buffer that is then copied into `vol`.
-fn bake_static(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    prelude: &Prelude,
-    g0_layout: &wgpu::BindGroupLayout,
-    g0_dummy: &wgpu::BindGroup,
-    b: &crate::sdf::BakedGpu,
-    vol: &wgpu::Texture,
-    mat: &wgpu::Texture,
-) {
-    #[repr(C)]
-    #[derive(Clone, Copy, Pod, Zeroable)]
-    struct BakeParams {
-        min_h: [f32; 4],
-        dims: [u32; 4],
-        slab: [u32; 4],
-    }
-    /// slab buffer size (within WebGPU's default storage binding limit)
-    const SLAB_BYTES: u64 = 64 << 20;
-    let [nx, ny, nz] = b.dims;
-    // slab rows: nx f16 distances, padded to the copy's row alignment
-    let row = (nx * 2).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let slab_nz = ((SLAB_BYTES / (row as u64 * ny as u64)) as u32).clamp(1, nz);
-    let buf = storage_zeroed(device, "sdf bake slab", row as u64 * ny as u64 * slab_nz as u64);
-    let mut tex_entry = storage_tex_entry(1, wgpu::TextureFormat::R32Uint);
-    if let wgpu::BindingType::StorageTexture { view_dimension, .. } = &mut tex_entry.ty {
-        *view_dimension = wgpu::TextureViewDimension::D3;
-    }
-    let l1 = layout(device, "sdf bake group1", &[uniform_entry(0), tex_entry, storage_entry(2, false)]);
-    let view = mat.create_view(&Default::default());
-    let p = prelude.clone();
-    let pipe = compute_pipeline(device, "sdf bake", move || format!("{}\n{}", p.text(), src("sdf_bake.wgsl")), &[g0_layout, &l1]).get().expect("sdf bake pipeline");
-    let mut enc = device.create_command_encoder(&Default::default());
-    for z0 in (0..nz).step_by(slab_nz as usize) {
-        let n = slab_nz.min(nz - z0);
-        let params = BakeParams { min_h: [b.min.x, b.min.y, b.min.z, b.h], dims: [nx, ny, nz, row / 4], slab: [z0, 0, 0, 0] };
-        let u = uniform_init(device, "sdf bake", &params);
-        let bg = bind_group(device, "sdf bake", &l1, &[u.as_entire_binding(), wgpu::BindingResource::TextureView(&view), buf.as_entire_binding()]);
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&pipe);
-            pass.set_bind_group(0, g0_dummy, &[]);
-            pass.set_bind_group(1, &bg, &[]);
-            pass.dispatch_workgroups(nx.div_ceil(2).div_ceil(4), ny.div_ceil(4), n.div_ceil(4));
-        }
-        enc.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(ny) } },
-            wgpu::TexelCopyTextureInfo { texture: vol, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: z0 }, aspect: wgpu::TextureAspect::All },
-            wgpu::Extent3d { width: nx, height: ny, depth_or_array_layers: n },
-        );
-    }
-    queue.submit([enc.finish()]);
-}
-
-/// Which static ids are direct lights (frame.light_vox[0].w, lookup.wgsl static_lights(): can a static surface be
-/// one? soft_shadow looks up the static material id only if so; `light_voxels`, `light_cells`): of the scene's
+/// Which static ids are direct lights (frame.static_lights, lookup.wgsl static_lights(): can a static surface be
+/// one? soft_shadow looks up the static material id only if so): of the scene's
 /// direct-light ids, the static ones (mesh scenes: the material indices; analytic scenes: 0..999, dynamic ids start at
 /// 1000).
 fn static_lights(direct_ids: &[usize], n_mesh_mats: usize) -> Vec<bool> {
@@ -1351,52 +1209,18 @@ fn static_lights(direct_ids: &[usize], n_mesh_mats: usize) -> Vec<bool> {
     ids
 }
 
-/// frame.light_vox (sdf_baked.wgsl): the box of voxel indices holding a direct light's id (`ids`, from static_lights), so
-/// that shadow_static_id knows any point whose 8 voxels lie outside it is no light without reading them (and answers
-/// id 0, which then is none). Every voxel where the material ids are not on the CPU (baked on the GPU) or where id 0
-/// is a light (sdf_baked's id far from surfaces); ids past `ids` count as lights.
-fn light_voxels(b: Option<&crate::sdf::BakedGpu>, ids: &[bool]) -> [[i32; 3]; 2] {
-    let Some(b) = b.filter(|b| !b.mat.is_empty()) else { return VOX_ALL };
-    if ids.first() != Some(&false) {
-        return VOX_ALL;
+/// A 1×1×1 3D texture (an unused binding).
+fn tex3d_one(label: &str, format: wgpu::TextureFormat) -> wgpu::TextureDescriptor<'_> {
+    wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
     }
-    let (mut lo, mut hi) = ([i32::MAX; 3], [-1; 3]);
-    let [nx, ny, _] = b.dims.map(|d| d as usize);
-    for (i, &m) in b.mat.iter().enumerate() {
-        if ids.get(m as usize) == Some(&false) {
-            continue;
-        }
-        let c = [i % nx, (i / nx) % ny, i / (nx * ny)];
-        for a in 0..3 {
-            lo[a] = lo[a].min(c[a] as i32);
-            hi[a] = hi[a].max(c[a] as i32);
-        }
-    }
-    println!("direct-light voxels: {lo:?} ..= {hi:?} of {:?}", b.dims);
-    [lo, hi]
-}
-
-/// frame.light_vox[1].w (sdf_baked.wgsl): the material ids to upload, with bit 31 set on voxel c where any of the 8 voxels
-/// c + {0, 1}^3 (clamped to the volume) holds a direct light's id (`ids`; ids past it count as lights). sdf_baked takes
-/// a point's id from those 8 voxels of the cell whose lowest voxel is c (clamped), so shadow_static_id knows a point
-/// whose cell has no flag is no light from one read. None (no flags) under the conditions `light_voxels` gives every
-/// voxel for.
-fn light_cells(b: Option<&crate::sdf::BakedGpu>, ids: &[bool]) -> Option<Vec<u32>> {
-    let b = b.filter(|b| !b.mat.is_empty())?;
-    if ids.first() != Some(&false) {
-        return None;
-    }
-    let [nx, ny, nz] = b.dims.map(|d| d as usize);
-    let mut l: Vec<bool> = b.mat.iter().map(|&m| ids.get(m as usize) != Some(&false)).collect();
-    // along each axis, OR in the next voxel (the last one keeps its own); ascending, so the next is read unchanged
-    for (stride, n) in [(1, nx), (nx, ny), (nx * ny, nz)] {
-        for i in 0..l.len() {
-            if (i / stride) % n + 1 < n && l[i + stride] {
-                l[i] = true;
-            }
-        }
-    }
-    Some(b.mat.iter().zip(&l).map(|(&m, &f)| if f { m | 1 << 31 } else { m }).collect())
 }
 
 #[cfg(test)]
@@ -1410,7 +1234,7 @@ mod tests {
         let fixed = "fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
         let p = |scene, sdf, fixed| Prelude { scene, sdf, fixed }.vis_cache();
-        assert!(p(fixed, "sdf_baked.wgsl", true));
+        assert!(p(fixed, "sdf_analytic.wgsl", true));
         assert!(!p(moving, "sdf_analytic.wgsl", true));
         assert!(p(fixed, "sdf_clip.wgsl", true));
         assert!(!p(fixed, "sdf_clip.wgsl", false));

@@ -80,7 +80,6 @@ pub fn scaled(mut s: Scene, k: f32) -> Scene {
     s.sdf = sdf;
     s.bind = bind;
     s.bounds = scale_bounds(s.bounds, k);
-    s.sdf_voxel = s.sdf_voxel.map(|v| v * k);
     let p = &mut s.probes;
     p.s0 *= k;
     p.offset *= k;
