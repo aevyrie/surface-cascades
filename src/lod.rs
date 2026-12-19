@@ -21,11 +21,6 @@
 //! still scene queues nothing.
 //! A slice updates at its deadline only: its trace is deterministic (no rotating samples), so refreshing a slice
 //! whose inputs did not change repeats its last result.
-//! Quiet back-off: a probe none of whose slices changed for QUIET frames, whose linker parents (what it merges) did
-//! not change either, in a scene whose lights, parameters and moving objects stayed as they are as long, takes
-//! QUIET_SLOW times its period. The change stamps come back with the contribution stamps (word 2 of a probe); a
-//! changed parent ends its children's back-off as soon as it is read back, and any change of the scene ends every
-//! probe's (`scene_changed`). A still scene that has converged then lists a fraction of its periodic work.
 //! Moving objects (`mark_moved`): the texels whose ray over its interval can meet an object that moved since the last
 //! frame update in the frame it moved, whatever their slice's deadline, in runs of SUB_TEXELS (sub-units, a list of
 //! their own). A run that changed queues its slice in the wake list like a changed slice, so those texels trace again
@@ -58,12 +53,6 @@ const SLICE: u32 = 64;
 pub const SUB_TEXELS: u32 = 8;
 /// frames an entry's periodic set may wait for the budget before it is admitted regardless
 const STARVE: u32 = 32;
-/// frames without a change of a probe, its linker parents or the scene before the probe's period backs off (two HOLDs:
-/// a change read back late still lands well within it)
-const QUIET: u32 = 2 * HOLD;
-/// period factor of a quiet probe, and the longest backed-off period (ticks of its entry's clock)
-const QUIET_SLOW: u32 = 8;
-const QUIET_MAX: u32 = 256;
 /// Slices per probe of an r × r map (level i: r = 4·2^i): at most SLICE texels each, and at least r/4 = 2^i, the level's
 /// period at rate 2. Slot u + frame then puts slice s of every probe of a level on the same frame, so each frame
 /// refreshes the same share of every probe: neighbouring probes never differ in age, which under changing light would
@@ -97,8 +86,6 @@ pub struct LodGrid {
     /// latest contribution stamps (LOD frame + 1): direct, bounce; and whether the probe counted as needed last frame
     seen: Vec<[u32; 2]>,
     was_need: Vec<bool>,
-    /// per probe the latest stamp (LOD frame + 1) one of its slices changed (read back), or it updated fresh
-    chg: Vec<u32>,
     /// slices per probe; per slice the LOD frame of its last update
     upl: u32,
     upd: Vec<u32>,
@@ -186,8 +173,6 @@ pub struct Lod {
     last_tick: Vec<u32>,
     /// per entry: the slices queued in its wake list in the slot last read back (one frame's demand)
     wake_dem: Vec<u32>,
-    /// the stamp (LOD frame + 1) of the scene's last change (scene_changed)
-    still: u32,
 }
 
 /// A moving object at one pose (ClipFields::moved): its bounding sphere (centre, radius) and its box (centre, unit
@@ -249,7 +234,6 @@ impl Lod {
                     last_act: vec![-9; n],
                     seen: vec![[0; 2]; n],
                     was_need: vec![true; n],
-                    chg: vec![0; n],
                     upl,
                     upd: vec![0; n * upl as usize],
                     near_forced: vec![0; n],
@@ -272,7 +256,7 @@ impl Lod {
                 children[*p].push(e);
             }
         }
-        Self { grids, nls, parent, children, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, clock: vec![0; n], last_tick: vec![0; n], wake_dem: vec![0; n], still: 0 }
+        Self { grids, nls, parent, children, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, clock: vec![0; n], last_tick: vec![0; n], wake_dem: vec![0; n] }
     }
 
     /// Probe rings: the parent links of entry e's slots in `ks` changed (`links`: all of its links).
@@ -306,7 +290,6 @@ impl Lod {
             g.last_act[k] = -9;
             g.seen[k] = [0; 2];
             g.was_need[k] = true;
-            g.chg[k] = 0;
             g.upd[k * upl..(k + 1) * upl].fill(0);
             g.near_forced[k] = 0;
             let spp = g.sub_pp as usize;
@@ -554,7 +537,6 @@ impl Lod {
                 for c in 0..2 {
                     s[c] = s[c].max(pr.get(4 * (b + k) + c).copied().unwrap_or(0));
                 }
-                g.chg[k] = g.chg[k].max(pr.get(4 * (b + k) + 2).copied().unwrap_or(0));
             }
         }
         for i in 0..self.grids.len().saturating_sub(1) {
@@ -597,28 +579,6 @@ impl Lod {
         let mut run: Vec<Class> = vec![Class::default(); n];
         let mut pend: Vec<Class> = vec![Class::default(); n];
         let mut tick: Vec<Class> = vec![Class::default(); n];
-        // per active probe the stamp its quiet back-off counts from: its own last change, its linker parents', the scene's
-        let calm: Vec<Vec<u32>> = (0..n)
-            .map(|i| {
-                let g = &self.grids[i];
-                let pg = self.parent[i].map(|p| &self.grids[p]);
-                g.act[..g.n_act]
-                    .iter()
-                    .map(|&k| {
-                        let k = k as usize;
-                        let mut c = g.chg[k].max(self.still);
-                        if let (Some(par), Some(pg)) = (&g.par, pg) {
-                            for &pk in &par[8 * k..8 * k + 8] {
-                                if pk >= 0 {
-                                    c = c.max(pg.chg.get(pk as usize).copied().unwrap_or(0));
-                                }
-                            }
-                        }
-                        c
-                    })
-                    .collect()
-            })
-            .collect();
         for (i, g) in self.grids.iter_mut().enumerate() {
             let p = rate.powi((i % self.nls) as i32).round().clamp(1.0, 32.0) as u32;
             let pf = p * if rr > 1 { rr } else { 1 };
@@ -638,7 +598,6 @@ impl Lod {
                 let flags = (direct as u32) << 1 | (f & 1) as u32;
                 if f & 1 != 0 {
                     g.pend[k as usize] = false;
-                    g.chg[k as usize] = stamp;
                     run[i].slices.extend((k * g.upl..(k + 1) * g.upl).map(|u| u << 2 | flags));
                     continue;
                 }
@@ -677,8 +636,6 @@ impl Lod {
                 } else {
                     base
                 };
-                let quiet = self.ref_stamp != 0 && stamp > calm[i][t].saturating_add(QUIET);
-                let per = if quiet { (per * QUIET_SLOW).min(QUIET_MAX.max(per)) } else { per };
                 for u in k * g.upl..(k + 1) * g.upl {
                     let e = u << 2 | flags;
                     // ticks since its last update
@@ -832,11 +789,6 @@ impl Lod {
 
     pub fn reset(&mut self) {
         self.last_cam = None;
-    }
-
-    /// The scene changed this frame (a light, its parameters, a moving object): every probe leaves its quiet back-off.
-    pub fn scene_changed(&mut self) {
-        self.still = self.frame + 1;
     }
 
     /// Level i's active probes (level-local index) and whether each is far (probe-age overlay).

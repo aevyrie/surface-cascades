@@ -394,9 +394,6 @@ pub struct LodParams {
     pub update_ms: Option<f64>,
     /// the GPU ms per frame the probe updates are given (GI_QUALITY_MS)
     pub budget_ms: f64,
-    /// a hash of what the probes' light depends on besides the geometry (lights, scene parameters, time, the direct
-    /// and GI switches): a change ends every probe's quiet back-off (lod.rs scene_changed)
-    pub scene_sig: u64,
 }
 
 pub struct CascadeGpu {
@@ -501,8 +498,6 @@ pub struct Solver {
     plan: Plan,
     /// (bounce, light_on) of the last full update with LOD wanted; None = LOD was off
     full_key: Option<(bool, bool)>,
-    /// LodParams::scene_sig of the last LOD frame
-    scene_sig: u64,
     /// cascade texels listed per frame, smoothed as the pass timings are (perf.rs), and the budget for the next frame
     texel_ema: f64,
     pub texel_budget: u64,
@@ -1009,7 +1004,6 @@ impl Solver {
             bases,
             plan: Plan::Full { near_all: 0 },
             full_key: None,
-            scene_sig: 0,
             texel_ema: 0.0,
             texel_budget: FALLBACK_TEXELS,
             lod_u: [[0.0; 4]; 2],
@@ -1175,11 +1169,6 @@ impl Solver {
         }
         // the probes a moving object came within reach of update now (the fields were posed for this frame first)
         self.lod.mark_moved(&self.fields.moved);
-        // a light, the scene's parameters or a moving object changed: the probes leave their quiet back-off
-        if lp.scene_sig != self.scene_sig || !self.fields.moved.is_empty() {
-            self.scene_sig = lp.scene_sig;
-            self.lod.scene_changed();
-        }
         // the texel budget: budget_ms of GPU time at the measured cost per texel (the passes' smoothed ms over the texels
         // listed, smoothed alike); without timings, a fixed count. Taken only while enough texels run that the passes'
         // fixed costs don't count as the texels'. An in-process A/B (CASC_AB) keeps the fixed count: its two sides
