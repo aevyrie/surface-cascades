@@ -90,12 +90,20 @@ pub(crate) const TILE_N: u64 = 6 + 3 * crate::scenes::SLOT_WORDS as u64;
 const DBG0: &str = "const DBG: u32 = 0u;";
 const PRIM0: &str = "const PRIMARY: u32 = 0u;";
 const REFL0: &str = "const REFL_MED: bool = false;";
-/// reflections setting (refl): its steps by level (0 off, 1 medium, 2 high)
-pub const REFL_STEPS: [&str; 3] = ["off", "medium", "high"];
+const REFL_HALF0: &str = "const REFL_HALF: bool = false;";
+/// reflections setting (refl): its steps by level (0 off, 1 medium: the nearest merged level, 2 high: traced at quarter
+/// rate, 3 full: traced at every pixel, the reference the others are judged against; key R cycles the first three)
+pub const REFL_STEPS: [&str; 4] = ["off", "medium", "high", "full"];
 const WG0: &str = "@compute @workgroup_size(8, 8)   // the viewer rewrites this line (VIEW_WG)";
 
 /// Composes the view source (viewer prelude + view.wgsl), before the per-pipeline specialization.
 type ViewSrc = std::sync::Arc<dyn Fn() -> String + Send + Sync>;
+
+/// The view pipeline's reflections specialization for setting refl: 1 medium (REFL_MED), 2 high (REFL_HALF, on the
+/// raster G-buffer only), 3 full; off shares full's pipeline (its lobes are not evaluated).
+fn refl_key(refl: u8) -> u8 {
+    if refl == 0 { 3 } else { refl }
+}
 
 pub struct ViewPasses {
     view_layout: wgpu::BindGroupLayout,
@@ -103,7 +111,9 @@ pub struct ViewPasses {
     /// view pipelines specialized per (debug view, primary mode), compiled on first use, each with its direct pass
     /// (view.wgsl dl_main, run before it where DL_PASS holds); `view_src` composes the full source with the
     /// specialization lines to rewrite
-    view_pipes: std::collections::HashMap<(u32, u32, bool, bool), (Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>)>,
+    /// per (debug, primary, B, reflections: refl_key): the view pass, the direct pass, and the quarter-rate reflections
+    /// pass where the source reflects at quarter rate (view.wgsl REFL_HALF)
+    view_pipes: std::collections::HashMap<(u32, u32, bool, u8), (Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>, Option<Pipe<wgpu::ComputePipeline>>)>,
     /// quarter-rate near trace (view.wgsl near_main), compiled with the first view pipeline
     near_pipe: Option<Pipe<wgpu::ComputePipeline>>,
     /// screen-tile shadow clearance (view.wgsl tile_main, tile_light_main, tile_mask_main), compiled with the first view
@@ -114,7 +124,7 @@ pub struct ViewPasses {
     view_ab: Option<(Vec<(String, String)>, (u32, u32))>,
     view_b: bool,
     view_src: ViewSrc,
-    view_key: (u32, u32, bool),
+    view_key: (u32, u32, u8),
     /// view workgroup size (env VIEW_WG=XxY, default 8x8)
     view_wg: (u32, u32),
     ov_pipe: Pipe<wgpu::ComputePipeline>,
@@ -196,7 +206,7 @@ impl ViewPasses {
         let vp = view_prelude.clone();
         let view_src: ViewSrc = std::sync::Arc::new(move || {
             let s = format!("{}\n{}\n{}", vp(), src("camera.wgsl"), src("view.wgsl"));
-            assert!(s.contains(DBG0) && s.contains(PRIM0) && s.contains(REFL0), "view.wgsl specialization lines missing");
+            assert!(s.contains(DBG0) && s.contains(PRIM0) && s.contains(REFL0) && s.contains(REFL_HALF0), "view.wgsl specialization lines missing");
             // NEAR_NB_GAMMA=x: near-history neighbourhood clip width (tuning; view.wgsl NB_GAMMA, 1e9 = no clipping)
             match std::env::var("NEAR_NB_GAMMA").ok().and_then(|v| v.parse::<f32>().ok()) {
                 Some(g) => s.replace("const NB_GAMMA: f32 = 1.5;", &format!("const NB_GAMMA: f32 = {g:?};")),
@@ -220,7 +230,7 @@ impl ViewPasses {
         let view_u = uniform_init(device, "view params", &ViewU::zeroed());
         let ov_mover_u = uniform_init(device, "overlay movers", &OvUniform::zeroed());
         let raster = raster_pass;
-        Self { view_layout, ov_layout, view_pipes: Default::default(), near_pipe: None, tile_pipe: [None, None], view_src, view_key: (0, 0, false), view_b: false, view_ab: {
+        Self { view_layout, ov_layout, view_pipes: Default::default(), near_pipe: None, tile_pipe: [None, None], view_src, view_key: (0, 0, 3), view_b: false, view_ab: {
             let wg = |v: &str| std::env::var(v).ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)) });
             let sub = std::env::var("VIEW_AB").ok().map(|s| s.split("&&&").map(|p| { let (a, b) = p.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) }).collect::<Vec<_>>());
             let wb = wg("VIEW_WG_B");
@@ -231,13 +241,13 @@ impl ViewPasses {
     /// Per-frame view uniform (near trace + reprojection camera + primary mode); call after `set_target`.
     /// Compile (once) and select the view pipeline for this frame's debug view and primary mode.
     pub fn select_pipeline(&mut self, device: &wgpu::Device, solver: &Solver, f: &FrameState) {
-        self.view_key = (f.debug, f.primary, f.refl == 1);
+        self.view_key = (f.debug, f.primary, refl_key(f.refl));
         self.view_b = self.view_ab.is_some() && self.frame_no % 2 == 1;
         for b in [false, true] {
             if b && self.view_ab.is_none() {
                 continue;
             }
-            let key = (f.debug, f.primary, b, f.refl == 1);
+            let key = (f.debug, f.primary, b, refl_key(f.refl));
             if self.view_pipes.contains_key(&key) {
                 continue;
             }
@@ -252,12 +262,16 @@ impl ViewPasses {
                 }
                 s.replace(DBG0, &format!("const DBG: u32 = {}u;", key.0))
                     .replace(PRIM0, &format!("const PRIMARY: u32 = {}u;", key.1))
-                    .replace(REFL0, &format!("const REFL_MED: bool = {};", key.3))
+                    .replace(REFL0, &format!("const REFL_MED: bool = {};", key.3 == 1))
+                    .replace(REFL_HALF0, &format!("const REFL_HALF: bool = {};", key.3 == 2 && key.1 == 2))
             });
             let s = source.clone();
             let pipe = compute_pipeline(device, "view", move || s(), &[&solver.g0_layout, &self.view_layout]);
             let s = source.clone();
             let dl = compute_pipeline_entry(device, "direct light", move || s(), "dl_main", &[&solver.g0_layout, &self.view_layout]);
+            let s = source.clone();
+            let half = source().contains("const REFL_HALF: bool = true;");
+            let sp = half.then(|| compute_pipeline_entry(device, "reflections", move || s(), "spec_main", &[&solver.g0_layout, &self.view_layout]));
             if self.tile_pipe[b as usize].is_none() {
                 let (s, s2, s3) = (source.clone(), source.clone(), source.clone());
                 self.tile_pipe[b as usize] = Some([
@@ -269,8 +283,8 @@ impl ViewPasses {
             if self.near_pipe.is_none() {
                 self.near_pipe = Some(compute_pipeline_entry(device, "near trace", move || source(), "near_main", &[&solver.g0_layout, &self.view_layout]));
             }
-            info!("view pipeline (debug {}, primary {}{}{}) compiled in {:.0} ms", key.0, key.1, if key.3 { ", reflections medium" } else { "" }, if b { ", B" } else { "" }, t0.elapsed().as_secs_f64() * 1e3);
-            self.view_pipes.insert(key, (pipe, dl));
+            info!("view pipeline (debug {}, primary {}{}{}) compiled in {:.0} ms", key.0, key.1, ["", ", reflections medium", ", reflections quarter rate", ""][key.3 as usize], if b { ", B" } else { "" }, t0.elapsed().as_secs_f64() * 1e3);
+            self.view_pipes.insert(key, (pipe, dl, sp));
         }
     }
 
@@ -340,9 +354,10 @@ impl ViewPasses {
         let npx = res.x as u64 * res.y as u64;
         // near-trace history, both halves (read one, write the other: vu.misc.w); depth lives in hdr.w
         let nquad = res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
-        // view scratch (view.wgsl): history (2 npx), SURF (npx), NEAR (2 per quad), tiles (TILE_N per 8x8 pixels)
+        // view scratch (view.wgsl): history (2 npx), SURF (npx), NEAR (2 per quad), tiles (TILE_N per 8x8 pixels),
+        // quarter-rate reflections (2 per quad: spec_at)
         let ntile = res.x.div_ceil(8) as u64 * res.y.div_ceil(8) as u64;
-        let hist = storage_zeroed(device, "view scratch", (3 * npx + 2 * nquad + TILE_N * ntile) * 16);
+        let hist = storage_zeroed(device, "view scratch", (3 * npx + 4 * nquad + TILE_N * ntile) * 16);
         let gbuf = GBuffer::new(device, if self.raster.is_some() { res } else { UVec2::ONE });
         let hdr = storage_zeroed(device, "view hdr", npx * 16);
         // the view pass's samples (TAA input)
@@ -430,8 +445,17 @@ impl ViewPasses {
         }
         {
             let b = self.view_b;
-            let Some((pipe, dl)) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b, self.view_key.2)) else { return };
+            let Some((pipe, dl, sp)) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b, self.view_key.2)) else { return };
             let (Some(pipe), Some(dl)) = (pipe.get(), dl.get()) else { return };
+            // the quarter-rate reflections (view.wgsl spec_main) on the G-buffer, before the view pass reads them
+            if let (2, Some(sp)) = (f.primary, sp.as_ref().and_then(Pipe::get)) {
+                serial_barrier(enc);
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("reflections"), timestamp_writes: timer.writes(if b { "reflections B" } else { "reflections" }) });
+                pass.set_pipeline(&sp);
+                pass.set_bind_group(0, &solver.g0, &[]);
+                pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
+                pass.dispatch_workgroups(t.res.x.div_ceil(2).div_ceil(8), t.res.y.div_ceil(2).div_ceil(8), 1);
+            }
             // the direct pass (view.wgsl DL_PASS: shaded views on the G-buffer)
             if f.primary == 2 && !self.sh_count && (f.debug == 0 || f.debug == 4) {
                 serial_barrier(enc);
@@ -522,7 +546,7 @@ pub struct Controls {
     /// probe overlay coloured by update age (Shift+P, `probeAge`)
     pub probe_age: bool,
     pub debug: u32,
-    /// reflections (setting refl, REFL_STEPS): 0 off, 1 medium, 2 high
+    /// reflections (setting refl, REFL_STEPS): 0 off, 1 medium, 2 high, 3 full
     pub refl: u8,
     /// near-field mode (0 probes, 1 pixel trace, 2 SDF AO) and rays per pixel
     pub near: u32,
@@ -1108,7 +1132,7 @@ fn keys(
         c.debug = (c.debug + 1) % DEBUG_VIEWS.len() as u32;
     }
     if kb.just_pressed(KeyCode::KeyR) {
-        c.refl = (c.refl + 2) % 3;
+        c.refl = (c.refl.min(2) + 2) % 3;
     }
     if kb.just_pressed(KeyCode::KeyN) {
         c.near = (c.near + 1) % 3;

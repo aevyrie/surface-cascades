@@ -203,6 +203,8 @@ fn lobe_t_end(p: vec3f, rough: f32) -> f32 {
   }
   return te;
 }
+// g_spec_untraced: the lobe's merged light from p alone, nothing traced (spec_half's fallback)
+var<private> g_spec_untraced: bool = false;
 fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
   let a = rough * rough;
   let lf = lobe_lf(rough);
@@ -223,7 +225,7 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
     Lb += ws * select(select(1. - fr, 1., fr <= .001), fr, hi) * lobe_beyond(b, select(c0, c1, hi), p, n, R);
   }
   var L = Lb;
-  let t_end = lobe_t_end(p, rough);
+  let t_end = select(lobe_t_end(p, rough), 0., g_spec_untraced);
   g_lobe_t = t_end;
   if (t_end > 0.) {
     let ro = p + n * .01; let tc = 1.25 * a;
@@ -513,6 +515,8 @@ const PRIMARY: u32 = 0u;
 // reflections at medium (setting refl): a lobe reads the merged level nearest its width, not the blend of the two
 // around it
 const REFL_MED: bool = false;
+// reflections at quarter rate (setting refl high, on the raster G-buffer: spec_main, spec_half)
+const REFL_HALF: bool = false;
 
 // ---- primary visibility ------------------------------------------------------------------------------------------
 // 0: exact scene_static ∪ scene_dynamic (the solver may march the clipmap; the viewer doesn't)
@@ -637,11 +641,62 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   let ab = env_brdf(mat.rough, NoV); let spec_w = spec_albedo(F0, ab);
   let kd = mat.alb * (1. - mat.metal) * (1. - (.04 * ab.x + ab.y));               // energy left for the diffuse lobe
   var Li = vec3f(0.);
-  if (gi) { Li = spec_radiance(pn, n, reflect(rd, n), mat.rough); }
+  if (gi) {
+    if (REFL_HALF) { Li = spec_half(pn, n, reflect(rd, n), mat.rough); } else { Li = spec_radiance(pn, n, reflect(rd, n), mat.rough); }
+  }
   var Sd: vec3f;
   if (DL_PASS) { Sd = g_dl_s; } else { Sd = direct_spec(p, n, V, F0, mat.rough); }
   *spec_out = spec_w * Li + spec_ms_gain(F0, ab) * Sd;
   return mat.em + kd / PI * E + *spec_out;
+}
+// Reflections at quarter rate (REFL_HALF): spec_main evaluates the lobe (spec_radiance) at one pixel of every 2x2 quad,
+// its top-left, on the G-buffer before the view pass of the same frame (view scratch, spec_at: radiance and roughness,
+// then the offset point and normal). A pixel takes the bilinear mean of the quads around it that lie on its surface
+// (as near_from_quads: offset from its tangent plane and distance within its pixel footprint, normals within about 25
+// degrees) with its roughness within REFL_HALF_DR; where none does, the lobe's merged light from its own point, untraced.
+const REFL_HALF_DR: f32 = .05;
+fn spec_at(q: u32) -> u32 {
+  let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u;
+  return 3u * npx() + 2u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * q;
+}
+fn spec_half(pn: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
+  let w = u32(frame.res.x); let s = vec2f(f32(g_di % w), f32(g_di / w)) * .5;
+  let q0 = vec2i(floor(s)); let f = s - vec2f(q0); let nq = vec2i(quads());
+  let fp = 2. * length(pn - frame.eye.xyz) * frame.tan_h / frame.res.y;
+  var acc = vec3f(0.); var ws = 0.;
+  for (var j = 0; j < 4; j++) {
+    let o = vec2i(j & 1, j >> 1); let q = q0 + o;
+    let wb = mix(1. - f.x, f.x, f32(o.x)) * mix(1. - f.y, f.y, f32(o.y));
+    if (wb <= 0. || any(q >= nq)) { continue; }
+    let k = spec_at(u32(q.y * nq.x + q.x)); let s1 = hist[k + 1u];
+    if (s1.x > 1e29) { continue; }
+    let dp = s1.xyz - pn;
+    if (abs(dot(dp, n)) > 1.5 * fp + .01 || length(dp) > 6. * fp + .03 || dot(unpack_n(s1.w), n) < .9) { continue; }
+    let s0 = hist[k];
+    if (abs(s0.w - rough) > REFL_HALF_DR) { continue; }
+    acc += wb * s0.rgb; ws += wb;
+  }
+  if (ws > 0.) { return acc / ws; }
+  g_spec_untraced = true; let L = spec_radiance(pn, n, R, rough); g_spec_untraced = false;
+  return L;
+}
+@compute @workgroup_size(8, 8)
+fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
+  let nq = quads(); if (gid.x >= nq.x || gid.y >= nq.y) { return; }
+  let k = spec_at(gid.y * nq.x + gid.x);
+  hist[k + 1u] = vec4f(1e30);
+  if (DIRECT_ONLY || frame.gi == 0u) { return; }
+  let res = frame.res; let px = vec2i(gid.xy) * 2;
+  g_mark = select(0u, 1u, frame.lod2.w > 0.);   // the probes the lobe reads, marked for the LOD as main marks them
+  let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
+  g_di = u32(px.y) * u32(res.x) + u32(px.x); g_px = vec2f(f32(px.x) + .5, res.y - f32(px.y) - .5);
+  let hit = primary_hit(frame.eye.xyz, rd, px);
+  if (!hit.ok) { return; }
+  let mat = surf_mat(hit.p, hit.id);
+  if (lambert(mat)) { return; }
+  let pn = hit.p + hit.n * frame.bias;
+  hist[k] = vec4f(spec_radiance(pn, hit.n, reflect(rd, hit.n), mat.rough), mat.rough);
+  hist[k + 1u] = vec4f(pn, pack_n(hit.n));
 }
 fn hue(h: f32) -> vec3f { return clamp(abs(fract(h + vec3f(0., 2. / 3., 1. / 3.)) * 6. - 3.) - 1., vec3f(0.), vec3f(1.)); }
 
