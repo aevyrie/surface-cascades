@@ -393,9 +393,21 @@ fn sphere_illum(cos_t: f32, sin_a: f32) -> f32 {
 }
 // Irradiance factor at p (normal n) of a one-sided rectangle (corner c, edges e1, e2, emitting toward e1 × e2) of
 // radiance 1: Lambert's closed form for a polygon, π × its form factor, after clipping it to p's upper hemisphere.
+// Each edge's integral (theta n . (a x b) / sin(theta)) takes theta / sin(theta) from Hill and Heitz's fit (Real-Time
+// Area Lighting: a Journey from Research to Production, 2016; view.wgsl's LTC highlights use it too), within 1e-4 of
+// the exact form; a rectangle wholly above the horizon (the common case) skips the clip.
+fn rect_edge(a: vec3f, b: vec3f) -> vec3f {
+  let x = dot(a, b); let y = abs(x);
+  let v = (.8543985 + (.4965155 + .0145206 * y) * y) / (3.4175940 + (4.1616724 + y) * y);   // theta / sin(theta) / 2 pi
+  return cross(a, b) * select(.5 * inverseSqrt(max(1. - x * x, 1e-7)) - v, v, x > 0.);
+}
 fn rect_illum(p: vec3f, n: vec3f, c: vec3f, e1: vec3f, e2: vec3f) -> f32 {
   if (dot(p - c, cross(e1, e2)) <= 0.) { return 0.; }
   var q = array<vec3f, 4>(c - p, c + e1 - p, c + e1 + e2 - p, c + e2 - p);
+  if (dot(n, q[0]) > 0. && dot(n, q[1]) > 0. && dot(n, q[2]) > 0. && dot(n, q[3]) > 0.) {
+    let a = normalize(q[0]); let b = normalize(q[1]); let d = normalize(q[2]); let e = normalize(q[3]);
+    return PI * abs(dot(n, rect_edge(a, b) + rect_edge(b, d) + rect_edge(d, e) + rect_edge(e, a)));
+  }
   var v: array<vec3f, 8>; var m = 0;
   for (var i = 0; i < 4; i++) {
     let a = q[i]; let b = q[(i + 1) % 4]; let da = dot(n, a); let db = dot(n, b);
@@ -405,10 +417,9 @@ fn rect_illum(p: vec3f, n: vec3f, c: vec3f, e1: vec3f, e2: vec3f) -> f32 {
   var s = 0.;
   for (var i = 0; i < m; i++) {
     let a = normalize(v[i]); let b = normalize(v[(i + 1) % m]);
-    let g = cross(a, b); let lg = length(g);
-    if (lg > 1e-7) { s += atan2(lg, dot(a, b)) * dot(n, g) / lg; }
+    s += dot(n, rect_edge(a, b));
   }
-  return .5 * abs(s);
+  return PI * abs(s);
 }
 // Irradiance from the sun, sphere lights and rectangle lights, with SDF soft shadows (frame.direct = 0 turns it off for debugging).
 // The view pass records the pixel's own shadow factors (per light slot: common.wgsl N_SLOTS) so direct_spec reuses them instead of

@@ -454,7 +454,9 @@ within about the emitter's own size of it. A scene has up to 12 rectangles; each
 sun 8, rectangles 9 on) in the shadow masks and factors. The buffers hold every slot, but a pass's own per-light
 arrays hold only the scene's (its rect lights rounded up to 4, compiled in) and its loops stop at them, so a scene
 pays only for the rectangles it has.
-A rectangle's unoccluded irradiance is Lambert's closed form for a polygon clipped to the receiver's hemisphere; its
+A rectangle's unoccluded irradiance is Lambert's closed form for a polygon clipped to the receiver's hemisphere (each
+edge's θ/sin θ from Hill and Heitz's fit, as the highlights' LTC integral takes it, within 1e-4 of the exact form; a
+rectangle wholly above the horizon, the common case, needs no clip); its
 shadow is a cone toward its centre with the penumbra of a disc of the same solid angle: its area seen at the angle
 between the ray and its normal. Seen edge-on, from a wall just below a ceiling light, it is a thin sliver in the
 ceiling's plane, and a disc of its whole area would reach past that plane, where the ceiling around the light would
