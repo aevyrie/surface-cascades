@@ -96,24 +96,23 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     var ds: array<vec3f, 4>;
     if (top) { for (var t = 0; t < 4; t++) { ds[t] = normalize(R * oct_dec((uv + vec2f(f32(t & 1), f32(t >> 1)) * .5 - .25) / rf * 2. - 1.)); } }
     let c2 = vec2i(i32(t0 % r), i32(t0 / r));
-    // mover parents: seams as cascade.wgsl. Each parent is reached through the short seam
-    // from the child ray's end e to the parent's ray start; a blocked seam shades its hit (shared by the texel's
-    // blocked seams). e is in free space (the child's interval escaped): the empty ball of radius map(e) clears
-    // shorter seams. (World parents of the top level: visibility weights from the link pass.)
-    let seam = !top;
+    // seams as cascade.wgsl: each parent, a mover probe or for the top level a world probe, is reached through the
+    // short seam from the child ray's end e to the parent's ray start; a blocked seam shades its hit (shared by the
+    // texel's blocked seams). e is in free space (the child's interval escaped): the empty ball of radius map(e)
+    // clears shorter seams. Without them a world parent a coarse spacing away, in view of the probe, reads its
+    // interval from a start beyond a wall the child's ray ends before (a closed door's room side: the next room).
     let e = P + d * tmax;
-    var de = 0.; if (seam) { de = map(e).x; }
+    let de = map(e).x;
     var bq = vec3f(0.); var bw = 0.; var ws = 0.;
     for (var c = 0; c < 8; c++) {
       let w = pw[c];
       if (pk[c] < 0 || w <= 0.) { continue; }
       ws += w;
-      if (seam) {
-        var v = link[8 * pk[c]].xyz + d * tmax - e; let len = length(v);
-        if (len > de) {
-          v /= len; let ts = trace(e, v, 0., len);
-          if (ts >= 0.) { if (bw == 0.) { bq = e + v * ts; } bw += w; continue; }
-        }
+      var q = link[8 * pk[c]].xyz; if (top) { q = g_pn[pk[c]].xyz; }
+      var v = q + d * tmax - e; let len = length(v);
+      if (len > de) {
+        v /= len; let ts = trace(e, v, 0., len);
+        if (ts >= 0.) { if (bw == 0.) { bq = e + v * ts; } bw += w; continue; }
       }
       if (top) { L3 += w * parent_rad(i32(link[8 * k + 6].x), pk[c], ds); } else { L3 += w * mover_quad(j + 1, pk[c], c2, select(vec3f(0.), mv_loc(2 * k + 1).xyz, j == 0)); }
     }

@@ -10,7 +10,7 @@
 //! 1. link: local -> world by the pose; for the top mover level, 8 parents in world level J (= mover levels) by cell
 //!    lookup (visibility-weighted);
 //! 2. cascade: all levels in one dispatch, r0 * 2^j directions per side in the OBJECT frame; misses take the level
-//!    above's merged radiance (mover level j + 1 through seams, or the world parents), read from the previous frame
+//!    above's merged radiance (mover level j + 1, or the world parents, through seams), read from the previous frame
 //!    (ping-pong buffers); temporal blend (reset when bounce/light or a mover's on-state changes);
 //! 3. irradiance: cosine irradiance about the local normal + L1 SH (local frame) per probe of the level the mover is
 //!    read at (its LOD level, `schedule`).

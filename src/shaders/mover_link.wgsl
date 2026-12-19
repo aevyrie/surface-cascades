@@ -3,9 +3,8 @@
 // face where it overlaps the wall, a box set on the floor) is buried: its rays start inside that solid, so it has no
 // radiance and nothing reads it (mover_casc.wgsl, mover_irr.wgsl). Parents only for the top mover level (J - 1,
 // J = mu.c.z): the world probes of level J by regular-grid cell lookup, trilinear over the cells whose probe the
-// probe sees (world parents are a coarse level's spacing away: per-texel seams would be long traces). A probe that
-// sees no level-J probe in its 8 cells (a floating object away from the static surfaces the world probes sit on, or a
-// face whose parents are all behind the mover or a wall) has no parent: its rays are traced to the end of the world's
+// probe sees (and per texel through seams, mover_casc.wgsl). A probe that sees no level-J probe in its 8 cells (a
+// floating object away from the static surfaces the world probes sit on, or a face whose parents are all behind the mover or a wall) has no parent: its rays are traced to the end of the world's
 // last interval instead (mover_casc.wgsl), never through a parent on the other side. Lower mover levels merge into
 // the mover level above (mover_casc.wgsl), so a mover's rays always match the world cascade's angular resolution for
 // their interval.
