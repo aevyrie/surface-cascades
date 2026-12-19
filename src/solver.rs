@@ -398,7 +398,12 @@ pub struct LodParams {
     pub update_ms: Option<f64>,
     /// the GPU ms per frame the probe updates are given (GI_QUALITY_MS)
     pub budget_ms: f64,
+    /// the CPU ms per frame the probe rings snap the cells their windows took in (rings.rs `follow`; None: all at once)
+    pub ring_ms: Option<f64>,
 }
+
+/// CPU ms per frame for snapping the cells the probe rings' windows took in, when the frame's caller budgets it
+pub const RING_MS: f64 = 2.0;
 
 pub struct CascadeGpu {
     pub info: CascadeInfo,
@@ -505,6 +510,8 @@ pub struct Solver {
     /// cascade texels listed per frame, smoothed as the pass timings are (perf.rs), and the budget for the next frame
     texel_ema: f64,
     pub texel_budget: u64,
+    /// the last ring follow's CPU ms: the rings' move and the new cells' snapping (rings.rs `follow`), its uploads
+    pub ring_ms: (f64, f64),
     /// frame-uniform LOD fields for this frame: (camera, R), (on, band, hit c0, -)
     pub lod_u: [[f32; 4]; 2],
     /// per level (total, active, updated) of the last update (HUD)
@@ -1010,6 +1017,7 @@ impl Solver {
             full_key: None,
             texel_ema: 0.0,
             texel_budget: 0,
+            ring_ms: (0.0, 0.0),
             lod_u: [[0.0; 4]; 2],
             lod_stats: Vec::new(),
             n_total,
@@ -1031,22 +1039,24 @@ impl Solver {
 
     /// Probe rings: move the stacks' windows with the camera (rings.rs) and upload what changed: the moved entries'
     /// slots (positions, normals), cell index, parent links and window origin, and the selection boxes.
-    fn follow_rings(&mut self, queue: &wgpu::Queue, cam: [f32; 3], view: Option<crate::rings::View>) {
+    fn follow_rings(&mut self, queue: &wgpu::Queue, cam: [f32; 3], view: Option<crate::rings::View>, budget_ms: Option<f64>) {
         // the resets encode ran are done; ones it did not run (pipelines not ready) stay listed
         if self.reset_ran.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.reset_pending.clear();
         }
         self.n_reset = self.reset_pending.len() as u32;
-        if self.rings.single || (self.rings_cam == Some(cam) && self.rings_view == view) {
+        if self.rings.single || (self.rings_cam == Some(cam) && self.rings_view == view && !self.rings.pending()) {
             return;
         }
         self.rings_cam = Some(cam);
         self.rings_view = view;
         let c = bevy::math::Vec3::from_array(cam);
+        let t0 = bevy::platform::time::Instant::now();
         let (moved, relinked) = match &self.cpu_sdf {
-            Some(geo) => self.rings.follow(geo, c, view),
+            Some(geo) => self.rings.follow(geo, c, view, budget_ms),
             None => (vec![], vec![]),
         };
+        let t1 = bevy::platform::time::Instant::now();
         let n = self.n_total as u64;
         let nls = self.rings.nls;
         for (e, fresh) in &moved {
@@ -1115,6 +1125,7 @@ impl Solver {
             self.lod.set_inner(e, Some(inner_box(&self.lx, e, nls)));
         }
         queue.write_buffer(&self.entries_u, 0, bytemuck::bytes_of(&self.lx));
+        self.ring_ms = ((t1 - t0).as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3);
     }
 
     /// Decide this frame's update: a full update when LOD is off, on the first LOD frame and
@@ -1123,7 +1134,8 @@ impl Solver {
     /// and lookups read coarse levels with LOD off too (the irradiance fallback). Uploads the work list and per-pass
     /// uniforms.
     pub fn prepare(&mut self, queue: &wgpu::Queue, bounce: bool, light_on: bool, lp: &LodParams) {
-        self.follow_rings(queue, lp.cam, lp.view);
+        self.ring_ms = (0.0, 0.0);
+        self.follow_rings(queue, lp.cam, lp.view, lp.ring_ms);
         let nl = self.cascades.len();
         let want = lp.on && nl > 1;
         let key = (bounce, light_on);

@@ -81,6 +81,8 @@ struct Slot {
     labels: Vec<String>,
     /// benchmark phase of the frame these timestamps belong to (FrameState::bench)
     bench: u8,
+    /// the frame's CPU sections (GpuTimer::cpu)
+    cpu: Vec<(String, f64)>,
 }
 
 pub struct GpuTimer {
@@ -90,8 +92,10 @@ pub struct GpuTimer {
     resolve: Option<wgpu::Buffer>,
     slots: Vec<Slot>,
     labels: Vec<String>,
-    /// the previous frame's labels and benchmark phase, resolved this frame
-    prev: (Vec<String>, u8),
+    /// the previous frame's labels, benchmark phase and CPU sections, resolved this frame
+    prev: (Vec<String>, u8, Vec<(String, f64)>),
+    /// this frame's CPU sections so far
+    cpu: Vec<(String, f64)>,
     period_ns: f32,
 }
 
@@ -129,14 +133,20 @@ impl GpuTimer {
                         mapped_at_creation: false,
                     }),
                     state: Arc::new(AtomicU8::new(FREE)),
-                    labels: vec![], bench: 0,
+                    labels: vec![], bench: 0, cpu: vec![],
                 })
                 .collect();
             (qs, Some(resolve), slots)
         } else {
             (vec![], None, vec![])
         };
-        Self { qs, cur: 0, resolve, slots, labels: vec![], prev: (vec![], 0), period_ns: queue.get_timestamp_period() }
+        Self { qs, cur: 0, resolve, slots, labels: vec![], prev: (vec![], 0, vec![]), cpu: vec![], period_ns: queue.get_timestamp_period() }
+    }
+
+    /// A CPU section of this frame's preparation (ms), logged with its passes in a benchmark (as "cpu <label>", not in
+    /// the frame's GPU total).
+    pub fn cpu(&mut self, label: &str, ms: f64) {
+        self.cpu.push((format!("cpu {label}"), ms));
     }
 
     pub fn frame_begin(&mut self) {
@@ -179,7 +189,8 @@ impl GpuTimer {
         }
         // PERF_SAME_FRAME: resolve in the frame itself (shows the race this avoids)
         let same = std::env::var_os("PERF_SAME_FRAME").is_some();
-        let (labels, bench) = if same { (std::mem::take(&mut self.labels), bench) } else { std::mem::replace(&mut self.prev, (std::mem::take(&mut self.labels), bench)) };
+        let now = (std::mem::take(&mut self.labels), bench, std::mem::take(&mut self.cpu));
+        let (labels, bench, cpu) = if same { now } else { std::mem::replace(&mut self.prev, now) };
         let qs = &self.qs[if same { self.cur } else { 1 - self.cur }];
         if !same {
             self.cur = 1 - self.cur;
@@ -191,6 +202,7 @@ impl GpuTimer {
         enc.copy_buffer_to_buffer(resolve, 0, &slot.buf, 0, 2 * n as u64 * 8);
         slot.labels = labels;
         slot.bench = bench;
+        slot.cpu = cpu;
         slot.state.store(COPIED, Ordering::Release);
     }
 
@@ -237,6 +249,7 @@ impl GpuTimer {
                             (l.clone(), ticks[2 * i + 1].saturating_sub(ticks[2 * i]) as f64 * self.period_ns as f64 / 1e6)
                         }).collect();
                         v.push(("total".into(), total));
+                        v.extend(slot.cpu.iter().cloned());
                         log.push(v);
                     }
                     if let Some(run) = p.run.as_mut() {

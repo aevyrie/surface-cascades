@@ -197,7 +197,9 @@ Stacks are added until a box reaches across the scene; a scene within K·s₀ is
 Each level of a stack stores probes in a window of its cells around the camera: the box, its band and a cell of
 trilinear support at level 0, a parent cell wider per level up (every probe's parents are stored), plus two cells of
 slack. The window moves by whole cells when the camera is more than two base cells (at least ¾ of its own cell) off
-its centre; an axis it spans whole stays put. Each (stack, level) pair thus holds about (2K)² × surface density
+its centre; an axis it spans whole stays put. The cells a move takes in are snapped 2 ms of CPU time a frame, the
+finest levels' first, and have no probe until then (they enter outside every box a lookup reads); scripted runs
+snap them on the frame of the move. Each (stack, level) pair thus holds about (2K)² × surface density
 probes with the same texel count, so probe memory, the probe count the scheduler walks and the cascade passes grow
 with the number of stacks, log₂(scene size / K·s₀), not with the scene's area.
 

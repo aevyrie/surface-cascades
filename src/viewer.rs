@@ -2006,6 +2006,19 @@ fn finish_bench(b: &Bench, cfg: &ViewerConfig, log: &[Vec<(String, f64)>], res: 
         let parts: Vec<String> = log[i].iter().filter(|(k, v)| k != "total" && *v > 0.3).map(|(k, v)| format!("{k} {v:.1}")).collect();
         println!("BENCH   slow frame #{i}: {:.2} ms = {}", tot_of(&log[i]), parts.join(", "));
     }
+    // BENCH_FRAMES=<file>: every measured frame, for frame-time charts: per GPU frame its passes (summed over a frame's
+    // runs) and CPU sections, and the main world's frame intervals
+    if let Some(path) = std::env::var_os("BENCH_FRAMES") {
+        let frames = serde_json::json!({ "gpu": log.iter().map(|f| {
+            // a pass that runs more than once a frame: its sum
+            let mut m = std::collections::BTreeMap::<&str, f64>::new();
+            for (k, v) in f {
+                *m.entry(k).or_default() += v;
+            }
+            m
+        }).collect::<Vec<_>>(), "interval": b.cpu_ms });
+        let _ = std::fs::write(path, frames.to_string());
+    }
     let mut cpu = b.cpu_ms.clone();
     let (cavg, c50, c95, cmax) = stat(&mut cpu);
     // presented frames: a frame interval over 1.5 vsync periods (25 ms at 60 Hz) is a dropped frame
