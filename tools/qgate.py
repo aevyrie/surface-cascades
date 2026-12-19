@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Quality gate over the scene set: error of the RC image against a converged path-traced reference, and GPU cost.
 
-  tools/qgate.py [--quick | --direct] [--spp N] [--ref-depth D] [--scenes a,b] [--json out.json] [-- <RC args, e.g. --near 0>]
+  tools/qgate.py [--quick | --direct] [--frames N] [--spp N] [--ref-depth D] [--scenes a,b] [--json out.json] [-- <RC args, e.g. --near 0>]
 --direct measures the direct-light views (DIRECT: the direct term alone against first-vertex references) instead.
 
 --ref-depth D caps the reference's path depth (1: direct light only, 2: one indirect bounce, ...; the sky counts as a
 bounce, as RC gathers it through probes) to compare against
 an RC run limited the same way (e.g. -- --bounce 0 against depth 2).
---quick measures the QUICK views at 200 frames instead of 400, for iterating (about 4x faster; relL1 within about 0.003
-of a full run, which is not fully converged on open scenes) against cached references only; the full gate runs
+--frames N renders every view N frames instead of its FRAMES count (convergence checks).
+--quick measures the QUICK views at QUICK_FRAMES, for iterating, against cached references only (cove is not converged
+by then: compare its quick runs with each other, not with the baseline); the full gate runs
 before a commit and traces any reference that is missing. Each line shows the change of relL1
 and gradL1 from tools/qgate_baseline.json. The GPU work goes through gpuq, the machine-wide GPU queue: the renderer takes
 its own slots (README "Scripted runs"), Cycles one slot per render (tools/gpuq_blender.py).
@@ -103,6 +104,12 @@ CYCLES_CACHE = os.path.expanduser("~/.cache/surface-rc/cycles")
 # --direct: the direct term alone (RC --vskip indirect: emission + direct light, no probes, near field or reflection
 # rays) against references of first-vertex light only (--ref-depth 1), for the shadow estimator
 DIRECT = {f"{v}-direct": VIEWS[v] + ["--vskip", "indirect"] for v in ["cornell", "test-room", "cove", "leak-closed", "cornell-glb", "test-room-glb"]}
+# frames each view renders before it is measured: enough for its light to converge at the scripted runs' fixed texel
+# budget (solver.rs TEXELS_PER_MS). gi-showcase's rooms, lit mostly by bounced light, take about 1000; the other views
+# are within 0.001 relL1 of their 1200-frame result by 400.
+FRAMES = {v: 1200 for v in ["cove", "reflector", "leak-open", "leak-closed", "cove-glb", "reflector-glb", "leak-glb", "leak-closed-glb"]}
+DEFAULT_FRAMES = 400
+QUICK_FRAMES = 200
 # the --quick subset: one view per kind of error (a box room with energy gain, open sky and leaks, a curved surface)
 QUICK = ["cornell", "cove", "leak-closed", "sphere"]
 # views framing one smooth curved surface: blocky.py runs on them
@@ -323,7 +330,8 @@ def main():
     res = {}
     print(f"{'view':12s} {'relL1':>7s} {'gradL1':>7s} {'ratio':>6s} {'gpu ms':>7s}   {'d relL1':>8s} {'d gradL1':>8s}   {' '.join(rc_args)}")
     for v in views:
-        r = measure(v, rc_args, 200 if "--quick" in argv else 400, spp, "--quick" not in argv,
+        frames = int(opt("--frames", QUICK_FRAMES if "--quick" in argv else FRAMES.get(v, DEFAULT_FRAMES)))
+        r = measure(v, rc_args, frames, spp, "--quick" not in argv,
                     ["--ref-depth", "1"] if v in DIRECT else ref_args)
         res[v] = r
         b = base.get(v)

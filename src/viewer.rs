@@ -1434,6 +1434,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.lod_hit_c0 = c.lod_hit_c0;
     f.gi_ms = c.gi_ms;
     f.shadow_q = c.shadow_q;
+    f.fixed_budget = cfg.headless;
     f.movers = c.movers;
     f.mover_contact = c.mover_contact;
     f.freeze = c.freeze;
@@ -1729,7 +1730,8 @@ fn auto_shot(
 
 /// Ghost test (--ghost cam|light:<prefix>): animation time frozen, GHOST_N0 frames to converge, then one step:
 /// `cam` turns the orbit camera by 20° (`cam=<deg>` by that much), `light` jumps animation time by 1.5 s (the lamp
-/// and car move), `time=<ms>` sets it (e.g. a door opening), `toggle` switches the lights. Raw frames
+/// and car move), `time=<ms>` sets it (e.g. a door opening), `toggle` switches the lights, `set=<key>=<value>,...`
+/// applies runtime settings (apply_setting; the run starts from others given on the command line). Raw frames
 /// (<prefix>_<k>.f16, see FrameState::capture_now) are dumped just before the step (k = pre), at k = 1, 2, 4, 8, 16,
 /// 32 frames after it, and 4 times once converged again (conv_0..3, 3 frames apart: their mean is the reference,
 /// their spread the noise floor).
@@ -1779,7 +1781,13 @@ fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>
             m if m.starts_with("cam=") => c.yaw += m[4..].parse::<f32>().expect("cam=<degrees>").to_radians(),
             m if m.starts_with("time=") => c.time_frozen = Some(m[5..].parse().expect("time=<ms>")),
             "toggle" => c.light_on = !c.light_on,
-            m => panic!("--ghost mode must be cam, cam=<deg>, light, time=<ms> or toggle, not {m}"),
+            m if m.starts_with("set=") => {
+                for kv in m[4..].split(',') {
+                    let (key, v) = kv.split_once('=').expect("set=<key>=<value>[,<key>=<value>...]");
+                    assert!(apply_setting(&mut c, &cfg, key, v), "--ghost set: unknown setting {kv}");
+                }
+            }
+            m => panic!("--ghost mode must be cam, cam=<deg>, light, time=<ms>, toggle or set=<key>=<value>,..., not {m}"),
         }
     }
     // exit once the conv captures have been read back (readback can take tens of frames when the GPU is busy)

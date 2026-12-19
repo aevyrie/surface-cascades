@@ -240,10 +240,13 @@ pub const MAXLV: usize = 64;
 /// per texel (lod.rs schedule). Less time updates fewer probe slices a frame: light converges and follows changes more
 /// slowly, to the same result.
 pub const GI_QUALITY_MS: [(&str, f32); 3] = [("high", 6.0), ("medium", 4.0), ("low", 3.0)];
-/// texel budget without GPU timings, and the range the measured one is held to. The passes' time is a fixed part plus
-/// a cost per texel, so the budget settles where the texels' share fills what the fixed part leaves; the floor only
-/// keeps it off zero where the fixed part alone reaches the time given.
-const FALLBACK_TEXELS: u64 = 1 << 19;
+/// cascade texels per ms of the update budget without GPU timings (scripted runs, an in-process A/B, the frames before
+/// the first timings): a nominal cost per texel (2^19 texels in the high setting's 6 ms), so the budget follows the
+/// quality setting and not the machine's load.
+/// With timings the budget is the measured cost's, held to [MIN_TEXELS, MAX_TEXELS]: the passes' time is a fixed part
+/// plus a cost per texel, so it settles where the texels' share fills what the fixed part leaves; the floor only keeps
+/// it off zero where the fixed part alone reaches the time given.
+const TEXELS_PER_MS: f64 = (1 << 19) as f64 / 6.0;
 const MIN_TEXELS: u64 = 1 << 12;
 const MAX_TEXELS: u64 = 1 << 24;
 const MAXST: usize = crate::rings::MAX_STACKS;
@@ -1005,7 +1008,7 @@ impl Solver {
             plan: Plan::Full { near_all: 0 },
             full_key: None,
             texel_ema: 0.0,
-            texel_budget: FALLBACK_TEXELS,
+            texel_budget: 0,
             lod_u: [[0.0; 4]; 2],
             lod_stats: Vec::new(),
             n_total,
@@ -1170,12 +1173,17 @@ impl Solver {
         // the probes a moving object came within reach of update now (the fields were posed for this frame first)
         self.lod.mark_moved(&self.fields.moved);
         // the texel budget: budget_ms of GPU time at the measured cost per texel (the passes' smoothed ms over the texels
-        // listed, smoothed alike); without timings, a fixed count. Taken only while enough texels run that the passes'
-        // fixed costs don't count as the texels'. An in-process A/B (CASC_AB) keeps the fixed count: its two sides
-        // alternate frames, and a budget measured over both would list each side's texels at the other's cost.
-        if let Some(ms) = lp.update_ms.filter(|&m| m > 0.0 && self.texel_ema >= MIN_TEXELS as f64 && self.casc_pipe_b.is_none()) {
-            let b = lp.budget_ms * self.texel_ema / ms;
-            self.texel_budget = b.clamp(MIN_TEXELS as f64, MAX_TEXELS as f64) as u64;
+        // listed, smoothed alike), taken only while enough texels run that the passes' fixed costs don't count as the
+        // texels'; without timings, at the nominal cost (TEXELS_PER_MS). An in-process A/B (CASC_AB) keeps the nominal
+        // one: its two sides alternate frames, and a budget measured over both would list each side's texels at the
+        // other's cost.
+        let nominal = (lp.budget_ms * TEXELS_PER_MS) as u64;
+        match lp.update_ms.filter(|&m| m > 0.0 && self.texel_ema >= MIN_TEXELS as f64) {
+            Some(ms) if self.casc_pipe_b.is_none() => {
+                self.texel_budget = (lp.budget_ms * self.texel_ema / ms).clamp(MIN_TEXELS as f64, MAX_TEXELS as f64) as u64;
+            }
+            _ if self.texel_budget == 0 || lp.update_ms.is_none() || self.casc_pipe_b.is_some() => self.texel_budget = nominal,
+            _ => {}
         }
         let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, Some(self.texel_budget));
         self.texel_ema += (w.texels as f64 - self.texel_ema) * if self.texel_ema == 0.0 { 1.0 } else { 0.05 };

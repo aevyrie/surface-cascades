@@ -3,73 +3,166 @@
  "spp": 1024,
  "views": {
   "cornell": {
-   "relL1": 0.1435,
-   "gradL1": 0.2333,
-   "ratio": 0.9883,
+   "relL1": 0.107,
+   "gradL1": 0.1221,
+   "ratio": 1.0075,
    "gpu_ms": 14.698
   },
   "test-room": {
-   "relL1": 0.1214,
-   "gradL1": 0.6693,
-   "ratio": 0.9853,
+   "relL1": 0.1235,
+   "gradL1": 0.4603,
+   "ratio": 1.0438,
    "gpu_ms": 18.3
   },
   "window-room": {
-   "relL1": 0.1237,
-   "gradL1": 0.3633,
-   "ratio": 0.9847,
+   "relL1": 0.1288,
+   "gradL1": 0.3526,
+   "ratio": 1.0489,
    "gpu_ms": 16.493
   },
   "house": {
-   "relL1": 0.2581,
-   "gradL1": 1.0128,
-   "ratio": 1.1079,
+   "relL1": 0.0548,
+   "gradL1": 0.6994,
+   "ratio": 1.0146,
    "gpu_ms": 18.365
   },
   "furnace": {
-   "relL1": 0.0085,
-   "gradL1": 1.0592,
-   "ratio": 1.0006,
+   "relL1": 0.0088,
+   "gradL1": 1.0832,
+   "ratio": 1.0022,
    "gpu_ms": 16.97
   },
   "furnace-0.9": {
-   "relL1": 0.0279,
-   "gradL1": 0.9775,
-   "ratio": 1.0147,
+   "relL1": 0.0268,
+   "gradL1": 1.0042,
+   "ratio": 1.0125,
    "gpu_ms": 14.504
   },
   "cove": {
-   "relL1": 0.1792,
-   "gradL1": 0.4102,
-   "ratio": 1.1442,
+   "relL1": 0.1267,
+   "gradL1": 0.3505,
+   "ratio": 0.9754,
    "gpu_ms": 40.531
   },
   "reflector": {
-   "relL1": 0.1868,
-   "gradL1": 0.6052,
-   "ratio": 0.9045,
+   "relL1": 0.1858,
+   "gradL1": 0.6429,
+   "ratio": 1.0072,
    "gpu_ms": 35.51
   },
   "leak-open": {
-   "relL1": 0.2517,
-   "gradL1": 0.5467,
-   "ratio": 0.9513,
+   "relL1": 0.2933,
+   "gradL1": 0.5101,
+   "ratio": 1.0496,
    "gpu_ms": 21.904
   },
   "leak-closed": {
-   "relL1": 0.379,
-   "gradL1": 0.4382,
-   "ratio": 1.0728,
+   "relL1": 0.3948,
+   "gradL1": 0.4179,
+   "ratio": 1.1265,
    "gpu_ms": 36.349
   },
   "sphere": {
-   "relL1": 0.0459,
-   "gradL1": 0.3595,
-   "ratio": 0.9826,
-   "gpu_ms": 14.374,
-   "blocky": 0.1078,
-   "excess": 0.0347,
-   "bias": 0.24
+   "relL1": 0.0327,
+   "gradL1": 0.1612,
+   "ratio": 1.0001,
+   "gpu_ms": 14.374
+  },
+  "tunnel": {
+   "relL1": 0.1743,
+   "gradL1": 0.1811,
+   "ratio": 0.8623,
+   "gpu_ms": 22.058
+  },
+  "gallery": {
+   "relL1": 0.0571,
+   "gradL1": 0.1942,
+   "ratio": 1.0118,
+   "gpu_ms": 48.948
+  },
+  "cornell-glb": {
+   "relL1": 0.0278,
+   "gradL1": 0.0454,
+   "ratio": 1.0067,
+   "gpu_ms": 16.409
+  },
+  "test-room-glb": {
+   "relL1": 0.0613,
+   "gradL1": 0.2211,
+   "ratio": 1.0238,
+   "gpu_ms": 20.562
+  },
+  "cove-glb": {
+   "relL1": 0.0815,
+   "gradL1": 0.2377,
+   "ratio": 0.9814,
+   "gpu_ms": 32.685
+  },
+  "reflector-glb": {
+   "relL1": 0.1526,
+   "gradL1": 0.5855,
+   "ratio": 1.0083,
+   "gpu_ms": 49.832
+  },
+  "leak-glb": {
+   "relL1": 0.1148,
+   "gradL1": 0.3017,
+   "ratio": 1.0584,
+   "gpu_ms": 32.887
+  },
+  "city-street": {
+   "relL1": 0.093,
+   "gradL1": 0.3021,
+   "ratio": 0.9193,
+   "gpu_ms": 71.269
+  },
+  "city-alley": {
+   "relL1": 0.0837,
+   "gradL1": 0.5384,
+   "ratio": 0.9642,
+   "gpu_ms": 64.36
+  },
+  "city-courtyard": {
+   "relL1": 0.2738,
+   "gradL1": 0.5035,
+   "ratio": 0.7307,
+   "gpu_ms": 62.994
+  },
+  "window-room-glb": {
+   "relL1": 0.1067,
+   "gradL1": 0.3093,
+   "ratio": 1.0483,
+   "gpu_ms": 26.084
+  },
+  "house-glb": {
+   "relL1": 0.0618,
+   "gradL1": 0.6504,
+   "ratio": 0.994,
+   "gpu_ms": 20.968
+  },
+  "gallery-glb": {
+   "relL1": 0.0329,
+   "gradL1": 0.1254,
+   "ratio": 1.0059,
+   "gpu_ms": 29.563
+  },
+  "leak-closed-glb": {
+   "relL1": 0.193,
+   "gradL1": 0.3003,
+   "ratio": 1.1347,
+   "gpu_ms": 47.771
+  },
+  "sphere-glb": {
+   "relL1": 0.0084,
+   "gradL1": 0.0296,
+   "ratio": 1.0002,
+   "gpu_ms": 15.591
+  },
+  "character-glb": {
+   "relL1": 0.0853,
+   "gradL1": 0.2718,
+   "ratio": 1.0508,
+   "gpu_ms": 20.577
   }
  }
 }

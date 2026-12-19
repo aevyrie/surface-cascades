@@ -63,6 +63,9 @@ pub struct FrameState {
     pub gi_ms: f32,
     /// direct-light shadow quality (setting shadowQuality, viewer.rs SHADOW_QUALITY): (grid stride, weak share)
     pub shadow_q: (u32, f32),
+    /// scripted runs (shots, gates, benches): the probe updates get gi_ms at a nominal cost per texel (solver.rs
+    /// TEXELS_PER_MS) rather than at the measured one, so what they converge to doesn't depend on the machine's load
+    pub fixed_budget: bool,
     pub lod_hit_c0: bool,
     /// object-space mover probes (settings movers / moverContact)
     pub movers: bool,
