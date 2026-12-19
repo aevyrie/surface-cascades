@@ -96,6 +96,7 @@ const BOUNCE_MARK_LV: i32 = 0;
 // changed reads
 var<workgroup> w_acc: array<atomic<u32>, 32>;   // per run of a slice or sub-unit in the workgroup (at most 8): 4
 var<workgroup> w_q: array<u32, 8>;   // per run: its global slice + 1 if it queues the slice (0: not)
+var<workgroup> w_c: array<u32, 8>;   // per run: 1 if it is its probe's first change this frame
 const ACC_Q: f32 = 4096.;
 const SLICE: u32 = 64u;   // = lod.rs SLICE
 // slices per probe of an r x r map (= lod.rs units_per_probe): at most SLICE texels each, at least r / 4
@@ -178,7 +179,7 @@ fn shade(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
   let b = pick(wid, nwg);
   if (b >= wave.ch.y) { return; }
   if (li < 32u) { atomicStore(&w_acc[li], 0u); }
-  if (li < 8u) { w_q[li] = 0u; }
+  if (li < 8u) { w_q[li] = 0u; w_c[li] = 0u; }
   if (li == 0u) { atomicStore(&w_n, 0u); }
   w_add[li] = vec3f(0.);
   g_watch = frame.lod2.w > 0.;
@@ -233,8 +234,9 @@ fn shade(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
   // this update or since it last counted as changed (so slow drift, bounce light converging in small steps, adds up).
   // A changed slice stamps its probe, which wakes the probe's readers. A changed slice, or one that read probes
   // changed since its previous update, queues itself in the wake list of the next frame of its LATENCY round-robin
-  // slot (once per slot). A fresh slice's history was stale: its first update sets the reference, and is no change of
-  // light. A sub-unit counts its own change against the same limit and leaves the slice's stored luminance and update
+  // slot (once per slot). A fresh slice's history was stale: its first update sets the reference; it stamps its probe
+  // (new light for its readers), and queues itself when it read probes changed or fresh themselves (on load, the
+  // bounce that its first update could not see yet). A sub-unit counts its own change against the same limit and leaves the slice's stored luminance and update
   // stamp (its other texels were not traced); changed, or reading changed probes, it queues its slice the same way, so
   // the texels a moving object reached trace again within the deadline, their hits shaded by the irradiance the move
   // fed since (the moving object's light in their second bounce).
@@ -254,14 +256,14 @@ fn shade(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
     for (var s = 0u; s < upl; s++) { tot += f32(g_need[su + 4u * (u0 + s) + 2u]); }
     let lim = CHANGE_REL * max(f32(lu), tot / f32(upl));
     var changed = false;
-    if (t.fresh) { g_need[gu + 3u] = lu; }
+    if (t.fresh) { g_need[gu + 3u] = lu; g_need[gk + 2u] = st; }
     else if (dl > lim || abs(f32(lu) - f32(g_need[gu + 3u])) > lim) {
-      changed = true; g_need[gk + 2u] = st;
+      changed = true; w_c[slot] = u32(g_need[gk + 2u] != st); g_need[gk + 2u] = st;
       if (!part) { g_need[gu + 3u] = lu; }
     }
     let cr = atomicLoad(&w_acc[slot * 4u + 3u]);
     let T = st + LATENCY - (gs + st) % LATENCY;
-    if (!t.fresh && (changed || cr > 0u) && g_need[gu + 1u] != T) { w_q[slot] = gs + 1u; }
+    if ((changed || cr > 0u) && g_need[gu + 1u] != T) { w_q[slot] = gs + 1u; }
   }
   workgroupBarrier();
   // queue: the slot's slice, unless an earlier run in the workgroup queues it (a slice's sub-units are consecutive in
@@ -287,13 +289,16 @@ fn shade(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
     if (unit == span) {
       g_need[gu] = st;
       let nl = u32(lvl.num.x);
-      // a slice run from the wake list: its probe's irradiance (level 0) or near field (with its first slice) follows
-      if (casc.list.z == 2u) {
+      // a slice run from the wake list: its probe's irradiance (level 0) or near field (with its first slice) follows;
+      // so does a coarser probe's near field, which holds the irradiance its readers' hits take, in the frame any of
+      // its slices changes (once: its first change this frame)
+      let lv0 = casc.lv % lvx.st.x == 0;
+      if (casc.list.z == 2u || (!lv0 && w_c[slot] != 0u)) {
         let ws = st % WAKE_SLOTS; let N = u32(lvl.num.y); let U = wave.n.z - 2u * N;
-        if (casc.lv % lvx.st.x == 0) {
+        if (lv0) {
           let n = atomicAdd(&work[wake_hdr(ws) + nl], 1u);
           if (n < N) { atomicStore(&work[wake_list(ws) + U + n], g << 1u); }
-        } else if ((gs - s0) % upl == 0u) {
+        } else if ((gs - s0) % upl == 0u || w_c[slot] != 0u) {
           let n = atomicAdd(&work[wake_hdr(ws) + nl + 1u], 1u);
           if (n < N) { atomicStore(&work[wake_list(ws) + U + N + n], g << 1u); }
         }

@@ -33,9 +33,9 @@
 //! so under load an entry's periods stretch as a whole and the same slice of every probe still updates on the same
 //! tick. Fresh probes (new cells, newly active) and the texels a moving object reaches (on their phase) always run:
 //! fresh probes' seam codes and history are invalid until they trace, and their readers merge them. Probes that became
-//! needed again come next (held until admitted), with the slices queued in the wake lists (finer levels first: an
-//! entry's wake list is granted as many slices as its slot held when last read back, `wake_dem`, as far as the budget
-//! goes), then the entries' periodic sets, stalest first (finer levels first among equals); an entry left out for
+//! needed again come next (held until admitted, finer levels first), then the slices queued in the wake lists (an
+//! entry's demand is as many slices as its slot held when last read back, `wake_dem`; over the budget the entries share
+//! what is left in proportion to their demand), then the entries' periodic sets, stalest first (finer levels first among equals); an entry left out for
 //! STARVE frames is admitted over the budget. Budget left over after the periodic sets extends the wake grants, so when
 //! everything fits nothing queued is cut. A wake list runs its first `LodWork::wake` slices; the rest wait for their
 //! next change or their periodic deadline.
@@ -672,9 +672,9 @@ impl Lod {
                 g.flags[t] &= !1; // fresh only on its first frame
             }
         }
-        // admission: Run, then Pend and the wake lists (finer levels first), then the Tick sets, stalest entry first;
-        // each class of an entry is admitted whole (Tick: its clock ticks) or held; a wake list is granted its demand,
-        // or what of it fits
+        // admission: Run, then Pend (finer levels first) and the wake lists (their demand, or a share of what is left in
+        // proportion to it), then the Tick sets, stalest entry first; each class of an entry is admitted whole (Tick:
+        // its clock ticks) or held
         let cost = |g: &LodGrid, c: &Class| c.slices.len() as u64 * g.ut as u64;
         let mut used: u64 = self.grids.iter().zip(&run).map(|(g, c)| cost(g, c) + c.sub.len() as u64 * SUB_TEXELS as u64).sum();
         let cap = budget.unwrap_or(u64::MAX);
@@ -683,15 +683,20 @@ impl Lod {
         let mut take_pend = vec![false; n];
         let mut wake = vec![0u32; n];
         for &i in &by_level {
-            let g = &self.grids[i];
-            let c = cost(g, &pend[i]);
+            let c = cost(&self.grids[i], &pend[i]);
             if c > 0 && used + c <= cap {
                 used += c;
                 take_pend[i] = true;
             }
-            let (ut, all) = (g.ut.max(1) as u64, g.pos.len() as u64 * g.upl as u64);
-            wake[i] = (self.wake_dem[i] as u64).min(all).min(cap.saturating_sub(used) / ut) as u32;
-            used += wake[i] as u64 * ut;
+        }
+        // the wake lists share what is left in proportion to their demand: every level's changes keep moving (a bounce
+        // building up runs through the coarse levels' far field as much as through the fine ones)
+        let dem: Vec<u64> = (0..n).map(|i| (self.wake_dem[i] as u64).min(self.grids[i].pos.len() as u64 * self.grids[i].upl as u64)).collect();
+        let want: u64 = (0..n).map(|i| dem[i] * self.grids[i].ut as u64).sum();
+        let left = cap.saturating_sub(used);
+        for i in 0..n {
+            wake[i] = if want <= left { dem[i] } else { (dem[i] as u128 * left as u128 / want as u128) as u64 } as u32;
+            used += wake[i] as u64 * self.grids[i].ut as u64;
         }
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|&i| (std::cmp::Reverse(frame.wrapping_sub(self.last_tick[i])), i % self.nls, i));
