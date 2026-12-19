@@ -84,8 +84,9 @@ or half the free space along the normal where less: in the crevice where an obje
 between the two): one
 per grid cell whose centre lies in empty space at most sᵢ from a surface (every column of cells along the axis
 nearest the surface normal has one). A cell's surface point is the scene's mesh point nearest its centre among
-faces that bound the field's free space (free half a level-0 spacing in front: not a face between touching solids,
-such as a floor running under a wall) and no farther from the centre than the field's distance to its surface plus
+faces that bound the field's free space (the field clears 2 mm, the traces' hit tolerance, somewhere within half a
+level-0 spacing in front: not a face between touching solids, such as a floor running under a wall, but a face in
+the crevice where an object rests on it, from where the crevice is a few millimetres wide) and no farther from the centre than the field's distance to its surface plus
 that half spacing; of faces equally near, as at an edge they share, the one the centre lies in front of or behind. Its
 normal is the mesh's there, as the G-buffer has it (vertex normals interpolated, else the face's), toward that free
 space, and the probe sits where the field's free space begins in front of the point, plus the offset. The field's

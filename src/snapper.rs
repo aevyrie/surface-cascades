@@ -6,6 +6,9 @@ use crate::fields::Bvh;
 use crate::scenes::{Bounds, ProbeConfig};
 use bevy::math::{IVec3, Vec3};
 
+/// The clearance a probe needs from every surface: the traces' hit tolerance (trace() in the shaders, 2 mm).
+const CLEAR: f32 = 0.002;
+
 /// CPU signed distance to static geometry.
 pub type SdfFn = dyn Fn(Vec3) -> f32 + Send + Sync;
 
@@ -42,10 +45,13 @@ impl Surface for Geometry {
     fn dist(&self, p: Vec3) -> f32 {
         (self.sdf)(p)
     }
-    /// A face bounds free space at q where the field is positive τ in front of it (winding's side first).
+    /// A face bounds free space at q where the field clears CLEAR somewhere within τ in front of it (winding's side
+    /// first), sampled at τ, τ/2, .. τ/16. A face between touching solids has none; one in a crevice that opens from
+    /// a contact (a ball resting on a floor) has it from where the crevice is a few CLEAR wide, its free space
+    /// running out before τ.
     fn face(&self, p: Vec3, r: f32, tau: f32) -> Option<(Vec3, Vec3)> {
-        let free = |x: Vec3| (self.sdf)(x) > 0.0;
-        self.mesh.as_ref()?.nearest(p, r, |q, f| [f, -f].into_iter().find(|&n| free(q + n * tau)))
+        let free = |q: Vec3, n: Vec3| (0..5).any(|k| (self.sdf)(q + n * (tau / (1 << k) as f32)) > CLEAR);
+        self.mesh.as_ref()?.nearest(p, r, |q, f| [f, -f].into_iter().find(|&n| free(q, n)))
     }
 }
 
@@ -178,8 +184,8 @@ impl Grid {
 
 /// The cell centre c moved to its nearest surface and offset along that surface's normal (offset); None outside the
 /// volumes. With triangles, the surface is the mesh's nearest c that bounds the field's free space (Surface::face,
-/// with free space τ, half a level-0 spacing, in front: a face between touching solids, such as a floor running under
-/// a wall, bounds none) and lies where the field puts c's surface (within τ of its distance d0), the normal the mesh's
+/// with free space within τ, half a level-0 spacing, in front: a face between touching solids, such as a floor running
+/// under a wall, bounds none) and lies where the field puts c's surface (within τ of its distance d0), the normal the mesh's
 /// there, and the probe sits in front of that point. The field alone
 /// resolves a surface only to its voxel: it rounds a concave edge (where a wall meets the floor) into a fillet about a
 /// voxel wide, whose gradient turns between the two faces, and projecting onto it slides a cell centre near the edge
@@ -357,5 +363,48 @@ mod tests {
         for (p, n) in mesh.pos.iter().zip(&mesh.nrm) {
             assert!((geo.sdf)(*p) > 0.0 && (if n.y > 0.5 { p.y } else { p.z }) > 0.0);
         }
+    }
+
+    /// A box resting on a floor (its bottom face on the floor's plane): no probe snaps to the floor under it or to its
+    /// bottom face, which bound no free space; the floor around it and the box's sides keep theirs.
+    #[test]
+    fn no_probes_between_touching_solids() {
+        let h = Vec3::new(0.3, 0.2, 0.3);
+        let c = Vec3::new(0.0, 0.2, 0.0);
+        let sdf: Box<SdfFn> = Box::new(move |p: Vec3| {
+            let q = (p - c).abs() - h;
+            let b = q.max(Vec3::ZERO).length() + q.x.max(q.y).max(q.z).min(0.0);
+            p.y.min(b)
+        });
+        let l = 1.0;
+        let mut pos = vec![Vec3::new(-l, 0.0, -l), Vec3::new(l, 0.0, -l), Vec3::new(l, 0.0, l), Vec3::new(-l, 0.0, l)];
+        let mut idx = vec![[0, 2, 1], [0, 3, 2]];
+        for s in [-1.0f32, 1.0] {
+            for ax in 0..3 {
+                // the box's face at c + s h_ax along axis ax, as two triangles
+                let (u, v) = ((ax + 1) % 3, (ax + 2) % 3);
+                let corner = |a: f32, b: f32| {
+                    let mut o = [0.0f32; 3];
+                    o[ax] = s * h[ax];
+                    o[u] = a * h[u];
+                    o[v] = b * h[v];
+                    c + Vec3::from_array(o)
+                };
+                let k = pos.len() as u32;
+                pos.extend([corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)]);
+                idx.extend([[k, k + 1, k + 2], [k, k + 2, k + 3]]);
+            }
+        }
+        let geo = Geometry { sdf, mesh: Some(MeshSurface::new(&pos, &idx, &[])) };
+        let bounds = Bounds { min: Vec3::new(-0.9, -0.3, -0.9), size: Vec3::splat(1.8) };
+        let cfg = ProbeConfig { s0: 0.1, levels: 1, ..Default::default() };
+        let lv = place_level(&geo, &Grid::new(&bounds, cfg.s0), &cfg);
+        let under = |p: &Vec3| p.x.abs() < h.x && p.z.abs() < h.z && p.y < 2.0 * h.y;
+        for (p, n) in lv.pos.iter().zip(&lv.nrm) {
+            assert!(!under(p), "probe {p} (normal {n}) inside the box's footprint below its top");
+            assert!(n.y > -0.5, "probe {p} faces the floor from the box's bottom");
+        }
+        assert!(lv.pos.iter().zip(&lv.nrm).any(|(p, n)| n.y > 0.999 && p.y < 0.05), "the floor keeps its probes");
+        assert!(lv.nrm.iter().any(|n| n.x.abs() > 0.999), "the box's sides keep theirs");
     }
 }
