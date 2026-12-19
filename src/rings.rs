@@ -56,8 +56,40 @@ const ESTIMATE_CLOSE: f32 = 1.25;
 /// steps of RingSet::sized's K grid per halving
 const K_STEPS: f32 = 64.0;
 
-/// Snapped cells near the surface (snapper::snap_near) by spacing and cell, shared by the builds `RingSet::sized` tries
-type SnapMemo = std::sync::RwLock<std::collections::HashMap<(u32, IVec3), Option<(Vec3, Vec3)>>>;
+/// The cells the builds `RingSet::sized` tries have snapped, by spacing (bits) and cell: those far from the surface
+/// (snapper::near_surface) as bits of 8³ blocks, and those near it with their probe (snapper::snap_near)
+#[derive(Default)]
+struct SnapMemo(std::sync::RwLock<SnapCells>);
+
+#[derive(Default)]
+struct SnapCells {
+    far: std::collections::HashMap<(u32, IVec3), [u64; 8]>,
+    near: std::collections::HashMap<(u32, IVec3), Option<(Vec3, Vec3)>>,
+}
+
+impl SnapCells {
+    fn bit(a: IVec3) -> (IVec3, usize) {
+        let i = a.rem_euclid(IVec3::splat(8));
+        (a.div_euclid(IVec3::splat(8)), (i.x + 8 * (i.y + 8 * i.z)) as usize)
+    }
+    /// cell a's probe at spacing (bits) s, if it was snapped (Some(None): none)
+    fn get(&self, s: u32, a: IVec3) -> Option<Option<(Vec3, Vec3)>> {
+        let (b, i) = Self::bit(a);
+        if self.far.get(&(s, b)).is_some_and(|w| w[i / 64] >> (i % 64) & 1 == 1) {
+            return Some(None);
+        }
+        self.near.get(&(s, a)).copied()
+    }
+    /// cell a snapped: near the surface with probe r, else far
+    fn put(&mut self, s: u32, a: IVec3, near: bool, r: Option<(Vec3, Vec3)>) {
+        if near {
+            self.near.insert((s, a), r);
+        } else {
+            let (b, i) = Self::bit(a);
+            self.far.entry((s, b)).or_default()[i / 64] |= 1 << (i % 64);
+        }
+    }
+}
 /// a free slot's position: far outside any window
 const FAR: Vec3 = Vec3::splat(1e9);
 /// crossfade band at each selection box face, in base cells of the stack
@@ -557,21 +589,29 @@ impl RingSet {
         self.anchor + self.entries[e].org.as_vec3() * self.entries[e].s
     }
 
-    /// Probes of these cells of entry e (parallel snap_cell; those near the surface looked up in, else added to, the
-    /// memo): (cell, position, normal).
+    /// Probes of these cells of entry e (parallel snap_cell; with a memo, the cells it holds read from it and the rest
+    /// added to it): (cell, position, normal).
     fn snap<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3], memo: Option<&SnapMemo>) -> Vec<(IVec3, Vec3, Vec3)> {
         let (g, cfg) = (self.entries[e].grid, &self.cfg);
-        let near = |a: IVec3, d0: f32| {
-            let Some(m) = memo else { return snap_near(sdf, &g, cfg, a, d0) };
-            let key = (g.s.to_bits(), a);
-            if let Some(&r) = m.read().unwrap().get(&key) {
-                return r;
-            }
-            let r = snap_near(sdf, &g, cfg, a, d0);
-            m.write().unwrap().insert(key, r);
-            r
+        // (near the surface, its probe)
+        let snap = |a: IVec3| near_surface(sdf, &g, a).map_or((false, None), |d0| (true, snap_near(sdf, &g, cfg, a, d0)));
+        let Some(memo) = memo else {
+            return cells.par_iter().filter_map(|&a| snap(a).1.map(|(p, n)| (a, p, n))).collect();
         };
-        cells.par_iter().filter_map(|&a| near(a, near_surface(sdf, &g, a)?).map(|(p, n)| (a, p, n))).collect()
+        let s = g.s.to_bits();
+        let known: Vec<Option<Option<(Vec3, Vec3)>>> = {
+            let m = memo.0.read().unwrap();
+            cells.par_iter().map(|&a| m.get(s, a)).collect()
+        };
+        let miss: Vec<IVec3> = cells.iter().zip(&known).filter(|k| k.1.is_none()).map(|k| *k.0).collect();
+        let got: Vec<(bool, Option<(Vec3, Vec3)>)> = miss.par_iter().map(|&a| snap(a)).collect();
+        let mut m = memo.0.write().unwrap();
+        for (&a, &(near, r)) in miss.iter().zip(&got) {
+            m.put(s, a, near, r);
+        }
+        // in the cells' order: the misses' probes in theirs
+        let mut got = got.into_iter();
+        cells.iter().zip(known).filter_map(|(&a, k)| k.unwrap_or_else(|| got.next().unwrap().1).map(|(p, n)| (a, p, n))).collect()
     }
 
     /// Links of every probe of entry e to its parents (trilinear corners in its parent entry, parent_entry).
