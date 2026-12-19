@@ -1739,7 +1739,10 @@ fn auto_shot(
 /// Stability modes dump HOLD_N consecutive frames (<prefix>_01..) after the GHOST_N0 frames, with no step: `hold`
 /// keeps animation time frozen, `step=<ms>` advances it by that much per frame (a fixed frame rate, independent of
 /// how long frames take). tools/flicker.py measures their frame-to-frame change.
+/// `settle` measures how GI settles from load: frames n = 15·2^j up to SETTLE_N / 2 (<prefix>_s<n>.f16), then conv_0..3
+/// from SETTLE_N on, with no step; tools/settle.py finds when it comes within 2% of them.
 const GHOST_N0: u32 = 400;
+const SETTLE_N: u32 = 7680;
 const HOLD_N: i64 = 32;
 fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, mut exit: MessageWriter<AppExit>) {
     let Some(spec) = &cfg.opts.ghost else { return };
@@ -1750,6 +1753,26 @@ fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>
     }
     let k = *n as i64 - GHOST_N0 as i64; // frame published now relative to the step (1 = first frame after it)
     let step = mode.strip_prefix("step=").map(|v| v.parse::<f64>().expect("step=<ms>"));
+    if mode == "settle" {
+        let n = *n;
+        let name = if n >= 15 && n <= SETTLE_N / 2 && (n / 15).is_power_of_two() && n % 15 == 0 {
+            Some(format!("s{n}"))
+        } else if n >= SETTLE_N && n <= SETTLE_N + 9 && (n - SETTLE_N) % 3 == 0 {
+            Some(format!("conv_{}", (n - SETTLE_N) / 3))
+        } else {
+            None
+        };
+        if let Some(name) = name {
+            shared.0.lock().unwrap().capture_now.push(format!("{prefix}_{name}.f16"));
+        }
+        if n > SETTLE_N + 100 && shared.0.lock().unwrap().capture_now.is_empty() {
+            exit.write(AppExit::Success);
+        } else if n >= SETTLE_N + 400 {
+            eprintln!("ghost: captures not read back 400 frames after the last one");
+            std::process::exit(3);
+        }
+        return;
+    }
     if mode == "hold" || step.is_some() {
         if let Some(ms) = step {
             c.time_frozen = Some(cfg.opts.freeze_time.unwrap_or(1000.0) + *n as f64 * ms);

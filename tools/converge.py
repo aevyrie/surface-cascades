@@ -28,14 +28,15 @@ def mean(imgs):
     return array("f", (sum(x) / len(x) for x in zip(*imgs)))
 
 
-for p in sys.argv[1:]:
-    conv = [load(f"{p}_conv_{i}.f16") for i in range(4)]
-    ref = mean(conv)
-    floor = sum(rel(conv[i], mean(conv[:i] + conv[i + 1:])) for i in range(4)) / 4
-    above = lambda e: max(e - floor, 0.0)
-    step = above(rel(load(f"{p}_pre.f16"), ref)) or 1e-9
-    err = {k: above(rel(load(f"{p}_{k}.f16"), ref)) for k in KS}
-    frac = {k: 1 - e / step for k, e in err.items()}
-    k90 = next((str(k) for k, f in frac.items() if f >= 0.9), ">32")
-    print(f"{p.split('/')[-1]:28s} floor {floor:.3f} step {step:.3f}  " + "  ".join(f"k{k}:{f:4.0%}" for k, f in frac.items())
-          + f"  -> 90% at {k90}")
+if __name__ == "__main__":
+    for p in sys.argv[1:]:
+        conv = [load(f"{p}_conv_{i}.f16") for i in range(4)]
+        ref = mean(conv)
+        floor = sum(rel(conv[i], mean(conv[:i] + conv[i + 1:])) for i in range(4)) / 4
+        above = lambda e: max(e - floor, 0.0)
+        step = above(rel(load(f"{p}_pre.f16"), ref)) or 1e-9
+        err = {k: above(rel(load(f"{p}_{k}.f16"), ref)) for k in KS}
+        frac = {k: 1 - e / step for k, e in err.items()}
+        k90 = next((str(k) for k, f in frac.items() if f >= 0.9), ">32")
+        print(f"{p.split('/')[-1]:28s} floor {floor:.3f} step {step:.3f}  " + "  ".join(f"k{k}:{f:4.0%}" for k, f in frac.items())
+              + f"  -> 90% at {k90}")

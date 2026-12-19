@@ -649,6 +649,17 @@ energy than it emitted.
   bounds only, so the bounds enclose every surface that faces the scene's open air (an open shell's rim, a floor
   running past an opening); loading an analytic scene warns when surfaces lie past them (`surfaces_past_bounds`).
 
+## Open problems
+
+- **Settling from load.** Each slice update adds one bounce, and the texel budget bounds how many slices update a
+  frame, so after load or a room switch the light builds up over as many sweeps of the active texels as the scene
+  needs bounces. At the high setting's budget (2^17 texels a frame) gallery comes within 2% of its converged image in
+  240 frames, and the high-albedo stress cases take far longer: gi-showcase's cove (5.1M active texels) 3840,
+  furnace-0.9 1920 (`--ghost settle`, `tools/settle.py`); the time scales with the budget. A candidate is an
+  irradiance accelerator: each probe keeps its texels' hits (the probe nearest each hit and its direct light) and
+  iterates the irradiance gathers alone, many times a frame and without tracing, so the cascade's sweeps start from a
+  nearly converged bounce field and only refine it.
+
 ## Invariants (automated)
 
 - **No energy gain** (furnace).
