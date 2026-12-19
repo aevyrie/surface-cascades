@@ -105,9 +105,12 @@ CYCLES_CACHE = os.path.expanduser("~/.cache/surface-rc/cycles")
 # rays) against references of first-vertex light only (--ref-depth 1), for the shadow estimator
 DIRECT = {f"{v}-direct": VIEWS[v] + ["--vskip", "indirect"] for v in ["cornell", "test-room", "cove", "leak-closed", "cornell-glb", "test-room-glb"]}
 # frames each view renders before it is measured: enough for its light to converge at the scripted runs' fixed texel
-# budget (solver.rs TEXELS_PER_MS). gi-showcase's rooms, lit mostly by bounced light, take about 1000; the other views
-# are within 0.001 relL1 of their 1200-frame result by 400.
-FRAMES = {v: 1200 for v in ["cove", "reflector", "leak-open", "leak-closed", "cove-glb", "reflector-glb", "leak-glb", "leak-closed-glb"]}
+# budget (solver.rs TEXELS_PER_MS; tools/settle.py). Most views are within 0.001 relL1 of their 1200-frame result by
+# 400; the rooms with more bounce light take longer, gi-showcase's (lit mostly by bounced light) and the 0.9 furnace
+# longest.
+FRAMES = {**{v: 1200 for v in ["test-room", "window-room", "character-glb"]},
+          **{v: 3840 for v in ["cove", "reflector", "leak-open", "leak-closed", "cove-glb", "reflector-glb", "leak-glb",
+                               "leak-closed-glb", "furnace-0.9"]}}
 DEFAULT_FRAMES = 400
 QUICK_FRAMES = 200
 # the --quick subset: one view per kind of error (a box room with energy gain, open sky and leaks, a curved surface)

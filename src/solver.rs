@@ -241,12 +241,13 @@ pub const MAXLV: usize = 64;
 /// slowly, to the same result.
 pub const GI_QUALITY_MS: [(&str, f32); 3] = [("high", 6.0), ("medium", 4.0), ("low", 3.0)];
 /// cascade texels per ms of the update budget without GPU timings (scripted runs, an in-process A/B, the frames before
-/// the first timings): a nominal cost per texel (2^19 texels in the high setting's 6 ms), so the budget follows the
-/// quality setting and not the machine's load.
+/// the first timings): a nominal cost per texel, so the budget follows the quality setting and not the machine's load.
+/// 2^17 texels in the high setting's 6 ms: about what the cascade passes take on the development GPU (gallery 4 ms,
+/// gi-showcase's leak 6, city 14).
 /// With timings the budget is the measured cost's, held to [MIN_TEXELS, MAX_TEXELS]: the passes' time is a fixed part
 /// plus a cost per texel, so it settles where the texels' share fills what the fixed part leaves; the floor only keeps
 /// it off zero where the fixed part alone reaches the time given.
-const TEXELS_PER_MS: f64 = (1 << 19) as f64 / 6.0;
+const TEXELS_PER_MS: f64 = (1 << 17) as f64 / 6.0;
 const MIN_TEXELS: u64 = 1 << 12;
 const MAX_TEXELS: u64 = 1 << 24;
 const MAXST: usize = crate::rings::MAX_STACKS;
