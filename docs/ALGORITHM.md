@@ -194,7 +194,9 @@ probes with the same texel count, so probe memory, the probe count the scheduler
 with the number of stacks, log₂(scene size / K·s₀), not with the scene's area.
 
 Memory bounds the LOD range. The radiance, the near-field tiles and the need stamps with the cell index are each one
-storage binding, at most the device's `max_storage_buffer_binding_size` (WebGPU's default, 128 MB, natively too).
+storage binding, at most WebGPU's default `max_storage_buffer_binding_size` (128 MB) on every device. (The device
+has the adapter's buffer sizes, which only the buffers sized by the output resolution use: the view scratch of a
+2560x1600 output is 320 MB.)
 Where the windows of that K would exceed it (dense geometry over a box much wider than the camera's height: the
 city), K shrinks by the square root of the excess (slots grow with the box's area) until every binding fits: each
 stack hands over to the next nearer the camera, so only those scenes read coarser probes at the far end of each box.

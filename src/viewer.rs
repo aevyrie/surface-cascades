@@ -372,7 +372,20 @@ impl ViewPasses {
         // pixel, the grid's stride at least 2)
         let ntile = res.x.div_ceil(8) as u64 * res.y.div_ceil(8) as u64;
         let nfac = 2 * res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
-        let hist = storage_zeroed(device, "view scratch", (3 * npx + 4 * nquad + TILE_N * ntile + nfac) * 16);
+        let scratch = (3 * npx + 4 * nquad + TILE_N * ntile + nfac) * 16;
+        // one buffer and one binding (main.rs device_limits: the adapter's buffer sizes)
+        let lim = device.limits();
+        let cap = lim.max_buffer_size.min(lim.max_storage_buffer_binding_size);
+        if scratch > cap {
+            bevy::log::error!(
+                "view: {}x{} needs a {} MB view scratch; this device's buffers hold at most {} MB",
+                res.x,
+                res.y,
+                scratch >> 20,
+                cap >> 20
+            );
+        }
+        let hist = storage_zeroed(device, "view scratch", scratch);
         let gbuf = GBuffer::new(device, if self.raster.is_some() { res } else { UVec2::ONE });
         let hdr = storage_zeroed(device, "view hdr", npx * 16);
         // the view pass's samples (TAA input)

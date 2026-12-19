@@ -493,6 +493,14 @@ fn web_limits() -> bevy::render::settings::WgpuLimits {
     bevy::render::settings::WgpuLimits::default()
 }
 
+/// The device's limits: WebGPU's defaults, but the buffer sizes the adapter offers (on the web as natively). The
+/// buffers sized by the output resolution (the view scratch, the TAA history) grow past the defaults' 256 MB buffer and
+/// 128 MB binding at retina resolutions (2560x1600: a 320 MB view scratch); everything sized by the scene keeps to
+/// the defaults (the probe rings' planning, `web_limits`).
+fn device_limits() -> bevy::render::settings::WgpuLimits {
+    bevy::render::settings::WgpuLimits { max_buffer_size: u64::MAX, max_storage_buffer_binding_size: u64::MAX, ..web_limits() }
+}
+
 /// Scripted runs: shots, benches, ghost tests, fixed frame counts.
 fn scripted(args: &Args) -> bool {
     args.opts.shot.is_some() || args.opts.bench.is_some() || args.opts.ghost.is_some() || args.raw.iter().any(|a| a == "--frames")
@@ -717,13 +725,14 @@ fn run(args: Args, scene: loader::SceneBuild) {
                 ..default()
             })
             .set(RenderPlugin {
-                // The adapter's WebGPU features (TIMESTAMP_QUERY for per-pass timings) at WebGPU's default limits.
+                // The adapter's WebGPU features (TIMESTAMP_QUERY for per-pass timings) at WebGPU's default limits,
+                // but the adapter's buffer sizes (device_limits).
                 render_creation: RenderCreation::Automatic(Box::new(WgpuSettings {
                     priority: WgpuSettingsPriority::Functionality,
                     // native runs get no more than a browser does (no native-only features, such as storage in
                     // adapter-specific texture formats), so a pipeline that the web build can't create fails natively too
                     disabled_features: Some(bevy::render::settings::WgpuFeatures::all_native_mask()),
-                    constrained_limits: Some(web_limits()),
+                    constrained_limits: Some(device_limits()),
                     ..default()
                 })),
                 ..default()
