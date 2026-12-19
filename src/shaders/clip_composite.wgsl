@@ -8,7 +8,7 @@ struct Job { a: vec4i, b: vec4i }                    // a: world brick, level; b
 @group(1) @binding(0) var<uniform> cu: CompU;
 @group(1) @binding(1) var<storage, read> jobs: array<Job>;
 @group(1) @binding(2) var<storage, read> c_list: array<i32>;
-@group(1) @binding(3) var pool_out: texture_storage_3d<rg16float, write>;
+@group(1) @binding(3) var pool_out: texture_storage_3d<rgba16float, write>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {

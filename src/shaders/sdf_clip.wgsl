@@ -6,8 +6,8 @@
 // slot, or CLIP_NO_SLOT with their distance d_c at the brick's centre c (f16, low bits) when no point of the brick
 // comes within the band of their surface; and one for the rigid movers: their pool slot, or CLIP_NO_SLOT where no
 // mover comes within the cap. Slots hold 9³ voxels (the brick and its neighbours' first layer) in the brick
-// pool (binding 5, RG16Float: distance clamped to su.clip.w voxels, material id), so a point's trilinear read stays
-// in its slot: one page read and one filtered read per sample.
+// pool (binding 5, RGBA16Float, as core WebGPU has no RG16Float storage: r the distance clamped to su.clip.w voxels,
+// g the material id), so a point's trilinear read stays in its slot: one page read and one filtered read per sample.
 // Empty static bricks: the distance is 1-Lipschitz, so at p it is at least |d_c| - |p - c| with d_c's sign, and no
 // voxel of theirs comes within the band, so no point within the band less half a voxel diagonal. Without a mover
 // slot, the movers are bounded by their spheres (farther than the cap there).

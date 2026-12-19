@@ -717,11 +717,12 @@ fn run(args: Args, scene: loader::SceneBuild) {
                 ..default()
             })
             .set(RenderPlugin {
-                // Max adapter features/limits: TIMESTAMP_QUERY for per-pass timings, big storage buffers.
+                // The adapter's WebGPU features (TIMESTAMP_QUERY for per-pass timings) at WebGPU's default limits.
                 render_creation: RenderCreation::Automatic(Box::new(WgpuSettings {
                     priority: WgpuSettingsPriority::Functionality,
-                    // native runs get no more than a browser does, so a pipeline that the web build can't create
-                    // fails natively too
+                    // native runs get no more than a browser does (no native-only features, such as storage in
+                    // adapter-specific texture formats), so a pipeline that the web build can't create fails natively too
+                    disabled_features: Some(bevy::render::settings::WgpuFeatures::all_native_mask()),
                     constrained_limits: Some(web_limits()),
                     ..default()
                 })),

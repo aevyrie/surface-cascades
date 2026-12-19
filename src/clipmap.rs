@@ -306,7 +306,7 @@ impl FieldGpu {
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::StorageTexture {
                             access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: wgpu::TextureFormat::Rg16Float,
+                            format: wgpu::TextureFormat::Rgba16Float,
                             view_dimension: wgpu::TextureViewDimension::D3,
                         },
                         count: None,
@@ -470,7 +470,7 @@ impl FieldGpu {
                 let tex = device.create_texture(&tex3d_desc(
                     "clip brick pool",
                     [9 * POOL_XY, 9 * POOL_XY, 9 * layers],
-                    wgpu::TextureFormat::Rg16Float,
+                    wgpu::TextureFormat::Rgba16Float,
                     wgpu::TextureUsages::STORAGE_BINDING,
                 ));
                 let view = tex.create_view(&Default::default());
@@ -661,8 +661,8 @@ const STATS_FRAMES: u32 = 240;
 const MAX_WG: u32 = 65535;
 /// pool slots along x and y (sdf_clip.wgsl clip_slot)
 const POOL_XY: u32 = 64;
-/// a slot's bytes (9³ RG16Float texels)
-const BRICK_BYTES: usize = 9 * 9 * 9 * 4;
+/// a slot's bytes (9³ RGBA16Float texels)
+const BRICK_BYTES: usize = 9 * 9 * 9 * 8;
 /// composited distances are clamped to CAP voxels (at least the band plus a brick's half diagonal), so the instances
 /// listed for a brick are those within CAP voxels of it; a moved mover dirties the bricks within CAP voxels of its
 /// old and new spheres
