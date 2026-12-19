@@ -204,6 +204,16 @@ fn prepare_gi(
                 let ms: f64 = p.passes.iter().filter(|((_, l), _)| l.starts_with("cascade") || l.starts_with("wake") || l == "irradiance" || l == "near field" || l == "near irradiance").map(|(_, &v)| v).sum();
                 (p.supported && p.samples > 0 && ms > 0.0).then_some(ms)
             },
+            scene_sig: {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                format!("{:?}", f.scene.lights).hash(&mut h);
+                for p in &f.scene.params {
+                    p.to_array().map(f32::to_bits).hash(&mut h);
+                }
+                (f.time_ms.to_bits(), f.direct, f.gi, f.bounce, f.light_on).hash(&mut h);
+                h.finish()
+            },
         };
         gi.solver.prepare(&queue, f.bounce, f.light_on, &lp);
     }
