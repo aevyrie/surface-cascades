@@ -206,6 +206,9 @@ struct Clip {
     marks: Vec<u32>,
     /// update cost since the last report: frames, CPU ms (sum, max), bricks dirty, bricks composited
     stats: (u32, f64, f64, usize, usize),
+    /// empty bricks of the first fill whose dense samples are still bounds from their centre (classify `rough`): level,
+    /// world brick, the centre's nearest instance; refined a few ms a frame, the last first
+    rough: Vec<(usize, IVec3, usize)>,
 }
 
 pub struct FieldGpu {
@@ -376,6 +379,7 @@ impl FieldGpu {
                 overflow: 0,
                 marks: vec![u32::MAX; (NB * NB * NB) as usize * nl],
                 stats: (0, 0.0, 0.0, 0, 0),
+                rough: vec![],
             });
             s.lib = Some(lib);
             // initial poses and every brick around the start camera
@@ -477,7 +481,12 @@ impl FieldGpu {
                 moved.clear();
             }
             let dirty = clip.dirty_bricks(cam, &moved, force);
-            let classes: Vec<(Option<Static>, Vec<i32>)> = dirty.par_iter().map(|d| clip.classify(&lib, &rigid, d)).collect();
+            // the first fill leaves the empty bricks far from the surface with rough dense samples (classify), refined
+            // over the next frames
+            if force {
+                clip.rough.clear();
+            }
+            let classes: Vec<_> = dirty.par_iter().map(|d| clip.classify(&lib, &rigid, d, force)).collect();
             if clip.pool.is_none() {
                 // capacity: twice what the start needs, at least 8192 bricks, whole 64 × 64 layers
                 let need = classes.iter().map(|c| matches!(c.0, Some((Brick::Band(..), _))) as u32 + !c.1.is_empty() as u32).sum::<u32>();
@@ -495,8 +504,11 @@ impl FieldGpu {
                 let t = [9 * POOL_XY, 9 * POOL_XY, 9 * layers].map(|v| 1.0 / v as f32);
                 self.uni.clip_pool = [t[0], t[1], t[2], 0.0];
             }
-            let (mut n_band, n_dirty) = (0, dirty.len());
-            for (d, (stat, movers)) in dirty.into_iter().zip(classes) {
+            let (mut n_band, n_dirty, mut refined) = (0, dirty.len(), String::new());
+            for (d, (stat, movers, rough)) in dirty.into_iter().zip(classes) {
+                if let Some(k) = rough {
+                    clip.rough.push((d.li, d.b, k));
+                }
                 let lv = &mut clip.levels[d.li];
                 let e = page_index(d.b);
                 let zbit = 1u64 << d.b.z.rem_euclid(NB);
@@ -550,6 +562,21 @@ impl FieldGpu {
                     }
                 }
                 put(movers, &mut lv.mpage[e]);
+            }
+            if force {
+                // the finest levels' first, each level's nearest the camera first (from the end)
+                let key = |&(li, b, _): &(usize, IVec3, usize), lvs: &[Level]| (li, (brick_centre(b, lvs[li].h) - cam).length_squared());
+                let lvs = &clip.levels;
+                clip.rough.sort_by(|a, b| key(b, lvs).partial_cmp(&key(a, lvs)).unwrap());
+                // scripted runs (shots, gates, timings) refine them at once, so their frames are the same on any machine
+                if crate::render::HEADLESS.load(std::sync::atomic::Ordering::Relaxed) {
+                    let t1 = bevy::platform::time::Instant::now();
+                    let n = clip.rough.len();
+                    clip.refine(&lib, f64::INFINITY);
+                    refined = format!(" ({n} bricks' rough dense samples refined in {:.0} ms)", t1.elapsed().as_secs_f64() * 1e3);
+                }
+            } else {
+                clip.refine(&lib, ROUGH_MS);
             }
             let nl = clip.levels.len();
             for (li, lv) in clip.levels.iter_mut().enumerate() {
@@ -617,7 +644,8 @@ impl FieldGpu {
             let used = clip.pool_dims.iter().product::<u32>() as usize - clip.free.len();
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             let over = if clip.overflow > 0 { format!(" ({} overflowed)", clip.overflow) } else { String::new() };
-            self.last = format!("{n_dirty} bricks dirty, {n_band} composited, {used} in the pool{over}, cpu {ms:.1} ms");
+            let rough = if force && refined.is_empty() { format!(", {} with rough dense samples", clip.rough.len()) } else { String::new() };
+            self.last = format!("{n_dirty} bricks dirty, {n_band} composited{rough}, {used} in the pool{over}, cpu {ms:.1} ms{refined}");
             // every STATS_FRAMES frames: the update's average cost
             if !force {
                 let st = &mut clip.stats;
@@ -686,6 +714,9 @@ const CAP: f32 = 10.0;
 /// from a dense sample to the farthest of the brick's voxels nearest it (the 9³ voxels split in 2³ blocks around the
 /// samples: at most 2½ voxels per axis)
 const DENSE_REACH: f32 = 4.3302;
+/// CPU time a frame for refining the first fill's rough dense samples (Clip::rough), and the bricks refined at once
+const ROUGH_MS: f64 = 4.0;
+const ROUGH_CHUNK: usize = 256;
 
 /// A brick to recomposite: its level, world brick, and whether its static instances are (else only its movers).
 struct Dirty {
@@ -710,6 +741,17 @@ fn page_index(b: IVec3) -> usize {
 /// The box of brick b's voxel centres (with its neighbours' first layer, as its slot holds them) at voxel h.
 fn brick_box(b: IVec3, h: f32) -> (Vec3, Vec3) {
     ((b.as_vec3() * 8.0 + 0.5) * h, (b.as_vec3() * 8.0 + 8.5) * h)
+}
+
+/// Brick b's centre at voxel h.
+fn brick_centre(b: IVec3, h: f32) -> Vec3 {
+    (b.as_vec3() * 8.0 + 4.5) * h
+}
+
+/// Brick b's dense sample j (x fastest): sample 2b + k sits at voxel 8b + 4k + 1½ (centre (4j + 2)·h).
+fn dense_sample(b: IVec3, j: usize, h: f32) -> Vec3 {
+    let k = IVec3::new(j as i32 & 1, (j as i32 >> 1) & 1, j as i32 >> 2);
+    ((b * 8 + k * 4).as_vec3() + 2.0) * h
 }
 
 /// From p to the box (0 inside it).
@@ -796,41 +838,70 @@ impl Clip {
         out
     }
 
+    /// Refines rough dense samples (`rough`) for about `ms` of CPU time, in chunks of ROUGH_CHUNK bricks; a brick its
+    /// level's window has left meanwhile is passed by (its samples are another brick's now, or will be).
+    fn refine(&mut self, lib: &FieldLib, ms: f64) {
+        let t0 = bevy::platform::time::Instant::now();
+        while !self.rough.is_empty() && t0.elapsed().as_secs_f64() * 1e3 < ms {
+            let chunk = self.rough.split_off(self.rough.len().saturating_sub(ROUGH_CHUNK));
+            let holds = |li: usize, b: IVec3| self.levels[li].o.is_some_and(|o| (b - o).cmpge(IVec3::ZERO).all() && (b - o).cmplt(IVec3::splat(NB)).all());
+            let ds: Vec<Option<[f32; 8]>> = chunk.par_iter().map(|&(li, b, k)| holds(li, b).then(|| self.dense_samples(lib, li, b, Some(k)))).collect();
+            for (&(li, b, _), ds) in chunk.iter().zip(ds) {
+                let Some(ds) = ds else { continue };
+                let lv = &mut self.levels[li];
+                for (k, v) in ds.into_iter().enumerate() {
+                    lv.dense[dense_index(2 * b + IVec3::new(k as i32 & 1, (k as i32 >> 1) & 1, k as i32 >> 2))] = f16_bound(v);
+                }
+                lv.dense_dirty = true;
+            }
+        }
+    }
+
     /// A dirty brick of level li. Its static instances (when `stat`): their union's distance at its 8 dense samples,
     /// and stored (those within CAP voxels of it listed) when a sample is within DENSE_REACH + BAND voxels of the
     /// surface, else their distance at its centre. Its movers: those whose spheres come within CAP voxels of it.
-    fn classify(&self, lib: &FieldLib, rigid: &[Rigid], d: &Dirty) -> (Option<Static>, Vec<i32>) {
+    /// `rough` (the first fill): a brick whose centre lies three DENSE_REACH and the band from the surface is empty
+    /// (no sample comes within the band, even were the fields' slopes up to 2), and its samples take the bound that
+    /// slope gives from the centre, the third value naming the centre's nearest instance to refine them from
+    /// (`dense_samples`).
+    fn classify(&self, lib: &FieldLib, rigid: &[Rigid], d: &Dirty, rough: bool) -> (Option<Static>, Vec<i32>, Option<usize>) {
         let h = self.levels[d.li].h;
         let cap = CAP * h;
         let bx = brick_box(d.b, h);
         let movers = rigid.iter().filter(|m| box_dist(m.ctr, bx) <= m.rad + cap).map(|m| m.inst as i32).collect();
         let (lo, hi) = (bx.0 - cap, bx.1 + cap);
         if !d.stat {
-            return (None, movers);
+            return (None, movers, None);
         }
         // the fields read as the composite reads them, from the level's mip
-        let val = |k: usize, c: Vec3| lib.inst_value_mip(self.statics[k], c, d.li);
-        let cc = (d.b.as_vec3() * 8.0 + 4.5) * h;
-        let (dc, kc) = self.bvh.nearest_item(cc, |k| val(k, cc), f32::INFINITY);
-        // a sample's search starts from the centre's nearest instance's value there (an upper bound of the least,
-        // pruning the instances that cannot reach it), where that is outside (inside, a search stops at its first
-        // solid, which the start would change)
-        let at = |c: Vec3| {
-            let seed = kc.map_or(f32::INFINITY, |k| val(k, c));
-            self.bvh.nearest(c, |k| val(k, c), if seed > 0.0 { seed } else { f32::INFINITY })
-        };
-        // sample 2b + k sits at voxel 8b + 4k + 1½ (centre (4j + 2)·h)
-        let ds: [f32; 8] = std::array::from_fn(|k| {
-            let k = IVec3::new(k as i32 & 1, (k as i32 >> 1) & 1, k as i32 >> 2);
-            at(((d.b * 8 + k * 4).as_vec3() + 2.0) * h)
-        });
+        let cc = brick_centre(d.b, h);
+        let (dc, kc) = self.bvh.nearest_item(cc, |k| lib.inst_value_mip(self.statics[k], cc, d.li), f32::INFINITY);
+        if let Some(k) = kc.filter(|_| rough && dc.abs() >= (3.0 * DENSE_REACH + BAND) * h) {
+            let ds = std::array::from_fn(|j| dc.signum() * (dc.abs() - 2.0 * (dense_sample(d.b, j, h) - cc).length()));
+            return (Some((Brick::Empty(dc), ds)), movers, Some(k));
+        }
+        let ds = self.dense_samples(lib, d.li, d.b, kc);
         if ds.iter().all(|v| v.abs() >= (DENSE_REACH + BAND) * h) {
-            return (Some((Brick::Empty(dc), ds)), movers);
+            return (Some((Brick::Empty(dc), ds)), movers, None);
         }
         let mut list = vec![];
         self.bvh.overlap(lo, hi, |k| list.push(self.statics[k] as i32));
         let light = list.iter().any(|&i| self.light[i as usize]);
-        (Some((Brick::Band(dc, list, light), ds)), movers)
+        (Some((Brick::Band(dc, list, light), ds)), movers, None)
+    }
+
+    /// Brick b of level li: the static instances' distance at its 8 dense samples (x fastest), each search starting
+    /// from the value there of kc, its centre's nearest instance (an upper bound of the least, pruning the instances
+    /// that cannot reach it), where that is outside (inside, a search stops at its first solid, which the start would
+    /// change).
+    fn dense_samples(&self, lib: &FieldLib, li: usize, b: IVec3, kc: Option<usize>) -> [f32; 8] {
+        let h = self.levels[li].h;
+        let val = |k: usize, c: Vec3| lib.inst_value_mip(self.statics[k], c, li);
+        std::array::from_fn(|j| {
+            let c = dense_sample(b, j, h);
+            let seed = kc.map_or(f32::INFINITY, |k| val(k, c));
+            self.bvh.nearest(c, |k| val(k, c), if seed > 0.0 { seed } else { f32::INFINITY })
+        })
     }
 
     /// This frame's jobs and lists to the GPU (buffers grow to fit).

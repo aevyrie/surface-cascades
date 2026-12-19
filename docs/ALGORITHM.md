@@ -53,7 +53,10 @@ A pixel whose offset point reads inside the field lies on a sheet's back (more t
 widened thin solid's face, so its field lookups start the slab's depth, or that depth, farther out (`sdf_clip.wgsl`
 `shell_lift`, `view.wgsl` `px_bias`). Each ray sample reads a dense grid of the static distance at every fourth
 voxel (less its interpolation error, a bound) together with its brick's page, and steps on the larger bound: the
-dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. Primary visibility is
+dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. The first fill sets the dense samples of a brick whose centre lies at least three
+dense-sample reaches plus the band from any surface to bounds from that centre's distance, and the following frames
+replace them with exact distances, the finest level's bricks nearest the camera first, 4 ms a frame (clipmap.rs
+`refine`); scripted runs refine them all at once. Primary visibility is
 exact: the raster G-buffer for meshes, moving ones drawn from their own triangles at the current pose, skinned ones
 skinned in the vertex stage (analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A pixel's surface point
 and shading normal are the mesh's: its position and interpolated vertex normal.
