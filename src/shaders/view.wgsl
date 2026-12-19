@@ -8,7 +8,8 @@ struct ViewU {
   misc: vec4u,       // frame counter, history valid, primary (0 exact, 1 sdf, 2 raster G-buffer), -
   near_dist: vec4f,  // x = near distance factor, y = 1: quarter-rate near trace (near_main, see below)
   jit: vec4f,        // xy: this frame's sub-pixel offset of the primary rays (TAA, taa.rs), in pixels
-  dl: vec4f,         // shadow quality (viewer.rs SHADOW_QUALITY): x the weak-light share DL_WEAK, y the grid stride (dl_main)
+  dl: vec4f,         // shadow quality (viewer.rs SHADOW_QUALITY): x the weak-light share DL_WEAK, y the grid stride (dl_main),
+                     // z the tiles' stride (tile_at)
 }
 @group(1) @binding(2) var<uniform> vu: ViewU;
 // View scratch, in res.x*res.y (npx) pixel units:
@@ -873,15 +874,17 @@ fn dl_fill_main(@builtin(global_invocation_id) gid: vec3u) {
 // slots whose cones moving objects are proved to stay clear of (tile_movers_clear; per slot, component b % 4 of entry
 // TILE_FLAGS + b / 4, 1: clear). tile_main (one workgroup per tile), tile_light_main (one thread per tile and light)
 // and tile_mask_main (one per tile) run before the view pass whenever the G-buffer does (PRIMARY 2), from its points
-// and normals.
+// and normals. Only the marched pixels read the tiles: a tile holds 8x8 of the pixels the direct pass marches (stride
+// s = vu.dl.z, the grid's where the direct pass runs, else 1: 8s x 8s pixels), and its proofs cover those pixels alone.
 const TILE_SKIP: u32 = 5u;
 const TILE_MASK: u32 = TILE_SKIP + 2u * SLOT_WORDS;
 const TILE_FLAGS: u32 = TILE_MASK + 1u;
 const TILE_N: u32 = TILE_FLAGS + SLOT_WORDS;
-fn tile_at(px: vec2u) -> u32 {
-  let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u;
-  return 3u * npx() + 2u * nq.x * nq.y + TILE_N * ((px.y / 8u) * nt.x + px.x / 8u);
-}
+fn tile_stride() -> u32 { return u32(vu.dl.z); }
+fn tiles() -> vec2u { let s = tile_stride(); return ((vec2u(frame.res) + s - 1u) / s + 7u) / 8u; }
+// tile t's entries (the region holds stride 1's tiles)
+fn tile_k(t: vec2u) -> u32 { let nq = quads(); return 3u * npx() + 2u * nq.x * nq.y + TILE_N * (t.y * tiles().x + t.x); }
+fn tile_at(px: vec2u) -> u32 { return tile_k(px / (8u * tile_stride())); }
 var<workgroup> w_tlo: array<atomic<u32>, 3>;   // origins' bounding box: min (as ~key), max (key) of each axis
 var<workgroup> w_thi: array<atomic<u32>, 3>;
 var<workgroup> w_tn: array<atomic<i32>, 4>;    // normals' sum (fixed point), valid pixels
@@ -891,11 +894,12 @@ fn fkey(f: f32) -> u32 { let b = bitcast<u32>(f); return select(b | 0x80000000u,
 fn fkey_inv(k: u32) -> f32 { return bitcast<f32>(select(~k, k & 0x7fffffffu, (k & 0x80000000u) != 0u)); }
 @compute @workgroup_size(8, 8)
 fn tile_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) li: u32) {
-  let inb = f32(gid.x) < frame.res.x && f32(gid.y) < frame.res.y;
+  let q = gid.xy * tile_stride();
+  let inb = f32(q.x) < frame.res.x && f32(q.y) < frame.res.y;
   if (inb) {
-    let gn = textureLoad(gb_nrm, vec2i(gid.xy), 0);
+    let gn = textureLoad(gb_nrm, vec2i(q), 0);
     if (gn.w > 0.) {
-      let gp = textureLoad(gb_pos, vec2i(gid.xy), 0).xyz;
+      let gp = textureLoad(gb_pos, vec2i(q), 0).xyz;
       g_bias = px_bias(gp, gn.xyz); atomicMax(&w_tx, fkey(g_bias - frame.bias));
       let o = gp + gn.xyz * px_lift();
       for (var i = 0; i < 3; i++) { atomicMax(&w_tlo[i], ~fkey(o[i])); atomicMax(&w_thi[i], fkey(o[i])); atomicAdd(&w_tn[i], i32(round(gn[i] * 1024.))); }
@@ -904,7 +908,7 @@ fn tile_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocatio
   }
   workgroupBarrier();
   if (li >= 5u) { return; }
-  let k = tile_at((gid.xy / 8u) * 8u);
+  let k = tile_k(gid.xy / 8u);
   if (li == 0u) { for (var i = TILE_SKIP; i < TILE_N; i++) { hist[k + i] = vec4f(0.); } }
   if (atomicLoad(&w_tn[3]) == 0) { if (li == 0u) { hist[k] = vec4f(0., 0., 0., -1.); } return; }
   let lo = vec3f(fkey_inv(~atomicLoad(&w_tlo[0])), fkey_inv(~atomicLoad(&w_tlo[1])), fkey_inv(~atomicLoad(&w_tlo[2])));
@@ -928,10 +932,10 @@ fn tile_light_main(@builtin(global_invocation_id) gid: vec3u) {
   // thread = tile * (lights in use) + light: sphere lights 0..nl-1, the sun (8), rectangles (9..)
   let nl = min(frame.num_lights, MAX_LIGHTS); let ns = select(0u, 1u, dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.);
   let na = nl + ns + n_rects(); if (na == 0u) { return; }
-  let nt = (vec2u(frame.res) + 7u) / 8u; let tile = gid.x / na; if (tile >= nt.x * nt.y) { return; }
+  let nt = tiles(); let tile = gid.x / na; if (tile >= nt.x * nt.y) { return; }
   let a = gid.x % na;
   let b = select(select(9u + a - nl - ns, 8u, a == nl && ns == 1u), a, a < nl);
-  let k = tile_at(8u * vec2u(tile % nt.x, tile / nt.x));
+  let k = tile_k(vec2u(tile % nt.x, tile / nt.x));
   let C = hist[k]; if (C.w < 0.) { return; }
   g_bias = frame.bias;   // the tile's ball (tile_main) holds the slabs' larger lifts
   let J = tile_light(b, C.xyz, C.w, px_lift(), array<vec4f, 4>(hist[k + 1u], hist[k + 2u], hist[k + 3u], hist[k + 4u]));
@@ -962,8 +966,8 @@ fn tile_light_main(@builtin(global_invocation_id) gid: vec3u) {
 // proved clear of moving objects into another (its y), the lights proved blocked into a third (its z)
 @compute @workgroup_size(64)
 fn tile_mask_main(@builtin(global_invocation_id) gid: vec3u) {
-  let nt = (vec2u(frame.res) + 7u) / 8u; if (gid.x >= nt.x * nt.y) { return; }
-  let k = tile_at(8u * vec2u(gid.x % nt.x, gid.x / nt.x)); var m = 0u; var ms = 0u; var mb = 0u;
+  let nt = tiles(); if (gid.x >= nt.x * nt.y) { return; }
+  let k = tile_k(vec2u(gid.x % nt.x, gid.x / nt.x)); var m = 0u; var ms = 0u; var mb = 0u;
   for (var i = 0u; i < S_WORDS; i++) {
     let a = hist[k + TILE_SKIP + i]; let b = hist[k + TILE_SKIP + SLOT_WORDS + i]; let s = hist[k + TILE_FLAGS + i];
     for (var c = 0u; c < 4u; c++) {

@@ -247,6 +247,11 @@ impl ViewPasses {
         b.and_then(|v| SHADOW_QUALITY.iter().find(|q| q.0 == v).map(|q| (q.1, q.2)).or_else(|| v.parse().ok().map(|s| (s, SHADOW_QUALITY[0].2))))
             .unwrap_or(f.shadow_q)
     }
+    /// The screen tiles' stride (view.wgsl tile_at): where the direct pass runs only its marched pixels read the tiles,
+    /// so a tile holds 8x8 of them; elsewhere the view pass marches every pixel.
+    fn tile_stride(&self, f: &FrameState) -> u32 {
+        if f.primary == 2 && !self.sh_count && (f.debug == 0 || f.debug == 4) { self.shadow_q(f).0.max(1) } else { 1 }
+    }
 
     /// Per-frame view uniform (near trace + reprojection camera + primary mode); call after `set_target`.
     /// Compile (once) and select the view pipeline for this frame's debug view and primary mode.
@@ -326,7 +331,7 @@ impl ViewPasses {
             misc: [self.frame_no, ok * f.history as u32, f.primary, (self.cur ^ 1) as u32],
             near_dist: [f.near_dist, (f.near == 1 && f.near_res >= 2 && f.history) as u32 as f32, 0.0, 0.0],
             jit: [jit.x, jit.y, 0.0, 0.0],
-            dl: { let q = self.shadow_q(f); [q.1, q.0 as f32, 0.0, 0.0] },
+            dl: { let q = self.shadow_q(f); [q.1, q.0 as f32, self.tile_stride(f) as f32, 0.0] },
         };
         queue.write_buffer(&self.view_u, 0, bytemuck::bytes_of(&u));
         let c = MOVER_PROBE_COLOR;
@@ -458,9 +463,11 @@ impl ViewPasses {
             let vb = self.view_b;
             if let Some([pb, pl, pm]) = self.tile_pipe[vb as usize].as_ref().map(|[a, b, c]| [a.get(), b.get(), c.get()]) {
                 if let (Some(pb), Some(pl), Some(pm)) = (pb, pl, pm) {
-                    let ntile = t.res.x.div_ceil(8) * t.res.y.div_ceil(8);
+                    let ts = self.tile_stride(f);
+                    let nt = [t.res.x.div_ceil(ts).div_ceil(8), t.res.y.div_ceil(ts).div_ceil(8)];
+                    let ntile = nt[0] * nt[1];
                     for (label, pipe, n) in [
-                        ("tile bounds", pb, [t.res.x.div_ceil(8), t.res.y.div_ceil(8)]),
+                        ("tile bounds", pb, nt),
                         ("tile lights", pl, [(ntile * solver.n_slots).div_ceil(64), 1]),
                         ("tile masks", pm, [ntile.div_ceil(64), 1]),
                     ] {

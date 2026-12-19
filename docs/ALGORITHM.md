@@ -473,8 +473,9 @@ same: a clipmap window moving with the camera changes which level answers a poin
 proved on a finer level stays as true as a fresh one on a coarser level. The cache is off where the static SDF is
 animated.
 
-The opposite case, a march that returns exactly 1, is proved per 8×8-pixel screen tile and light before the view
-pass (from the G-buffer), so those pixels skip the march; the skip, too, returns what the march would. The march
+The opposite case, a march that returns exactly 1, is proved per screen tile and light before the view pass (from the
+G-buffer), so those pixels skip the march; the skip, too, returns what the march would. A tile holds 8×8 of the pixels
+that march: on the shadow grid (below) 8s × 8s pixels, its ball bounding the grid pixels' ray origins alone. The march
 returns 1 when every sample of its ray keeps at least the cone's radius (and 1 mm) of distance. The tile's ray origins
 lie in a ball of radius ρ, so every pixel's ray, and the distance it needs, lie within a radius r(s) of one axis ray
 from the ball's centre toward the light. Toward the sun r(s) = ρ + 1 mm + κs (κ bounds every pixel's cone slope).
