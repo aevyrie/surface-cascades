@@ -264,16 +264,24 @@ fn snap_empty<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig, a: IVec
 /// solid cell nearest the surface does: one whose next cell along the normal lies no farther out than its probe (a
 /// centre on the surface, or behind it) leaves the probe to that cell.
 pub fn snap_cell<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig, a: IVec3) -> Option<(Vec3, Vec3)> {
+    snap_near(geo, g, cfg, a, near_surface(geo, g, a)?)
+}
+
+/// Cell a's centre distance d0 where the cell may hold a probe (-s < d0 ≤ s: the surface passes within a spacing
+/// of its centre); the rest of snap_cell, which costs the most, is `snap_near`.
+pub fn near_surface<S: Surface + ?Sized>(geo: &S, g: &Grid, a: IVec3) -> Option<f32> {
     if !g.contains(a) {
         return None;
     }
+    let d0 = geo.dist(g.centre(a));
+    (d0 > -g.s && d0 <= g.s).then_some(d0)
+}
+
+/// snap_cell of cell a whose centre distance is d0 (near_surface).
+pub fn snap_near<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig, a: IVec3, d0: f32) -> Option<(Vec3, Vec3)> {
     let c = g.centre(a);
-    let d0 = geo.dist(c);
     if d0 > 0.0 {
-        return if d0 <= g.s { snap(geo, cfg, c, d0, g.s) } else { None };
-    }
-    if d0 <= -g.s {
-        return None;
+        return snap(geo, cfg, c, d0, g.s);
     }
     let (p, n) = snap(geo, cfg, c, d0, g.s)?;
     // the empty-side cell across the surface: one step along the normal's dominant axis

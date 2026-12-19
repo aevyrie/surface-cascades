@@ -203,8 +203,11 @@ storage binding, at most WebGPU's default `max_storage_buffer_binding_size` (128
 has the adapter's buffer sizes, which only the buffers sized by the output resolution use: the view scratch of a
 2560x1600 output is 320 MB.)
 Where the windows of that K would exceed it (dense geometry over a box much wider than the camera's height: the
-city), K shrinks by the square root of the excess (slots grow with the box's area) until every binding fits: each
-stack hands over to the next nearer the camera, so only those scenes read coarser probes at the far end of each box.
+city), K is the largest on the grid K₀·2^(−n/64) whose bindings all fit: each stack hands over to the next nearer the
+camera, so only those scenes read coarser probes at the far end of each box. The search (rings.rs `RingSet::sized`)
+shrinks K by the square root of the excess (slots grow with the box's area), first on estimates that snap 1/32 of
+each window's cells, until one is within 25% of fitting; rings built from there bracket the largest fit and bisection
+finds it, so a K far too wide is never built whole.
 
 A level whose intervals end inside the box, l₀/s₀·(2ᵏ⁺¹ − 1) ≤ K, is view-limited: its window stores only the
 cells inside the camera's frustum dilated by 3 of its cells (freed a cell beyond that): only lookups near visible

@@ -33,7 +33,7 @@
 
 use crate::linker::ParentLink;
 use crate::scenes::{Bounds, ProbeConfig};
-use crate::snapper::{place_level, snap_cell, Grid, Surface};
+use crate::snapper::{near_surface, place_level, snap_near, Grid, Surface};
 use bevy::math::{IVec3, Vec3};
 use rayon::prelude::*;
 
@@ -47,6 +47,17 @@ pub const SINGLE_CELLS: f64 = (1u64 << 24) as f64;
 const CAP_FACTOR: f32 = 1.25;
 /// spare slots at least (a top-level probe of r = 64 is 32 KB of radiance)
 const CAP_MIN: usize = 16;
+/// The share of a window's cells an estimate snaps (picked by a hash of the cell, so a regular scene's lattice doesn't
+/// alias with it)
+const ESTIMATE_SHARE: f32 = 1.0 / 32.0;
+/// `RingSet::sized` builds the rings once an estimate's bytes come within this of the most that fit (the estimate
+/// reads high by several percent: the most probes a view holds is a maximum over noisy counts)
+const ESTIMATE_CLOSE: f32 = 1.25;
+/// steps of RingSet::sized's K grid per halving
+const K_STEPS: f32 = 64.0;
+
+/// Snapped cells near the surface (snapper::snap_near) by spacing and cell, shared by the builds `RingSet::sized` tries
+type SnapMemo = std::sync::RwLock<std::collections::HashMap<(u32, IVec3), Option<(Vec3, Vec3)>>>;
 /// a free slot's position: far outside any window
 const FAR: Vec3 = Vec3::splat(1e9);
 /// crossfade band at each selection box face, in base cells of the stack
@@ -254,7 +265,87 @@ pub struct RingSet {
 impl RingSet {
     /// `k`: selection half-extent in base cells (main.rs ring_k: where a stack's base spacing projects to the target
     /// probe footprint).
+    #[cfg(test)]
     pub fn new<S: Surface + ?Sized>(sdf: &S, bounds: &Bounds, cfg: &ProbeConfig, cam: Vec3, k: f32, view: Option<View>) -> Self {
+        Self::build(sdf, bounds, cfg, cam, k, view, 1.0, None)
+    }
+
+    /// The rings whose buffers fit, `over` (their bytes over the most allowed) at most 1, with the largest selection
+    /// half-extent on the grid k·2^(-n/K_STEPS) (n ≥ 0) that fits. Estimates (ESTIMATE_SHARE of each window's cells
+    /// snapped, no probes placed or linked) step K down by the bytes' growth with it, a power p (2 at first, a level's
+    /// slots growing with its box's area, then measured from the last two sizes), until one is within ESTIMATE_CLOSE;
+    /// rings built from there (sharing their snapped cells) bracket the largest fit, and bisection finds it.
+    pub fn sized<S: Surface + ?Sized>(
+        sdf: &S,
+        bounds: &Bounds,
+        cfg: &ProbeConfig,
+        cam: Vec3,
+        k: f32,
+        view: Option<View>,
+        over: impl Fn(&RingSet) -> f32,
+    ) -> Self {
+        let memo = SnapMemo::default();
+        let kn = |n: i32| k * 2f32.powf(-n as f32 / K_STEPS);
+        // grid step at or below k1 (K never grows past k: n ≥ 0)
+        let step = |k1: f32| ((k / k1).log2() * K_STEPS - 1e-3).ceil().max(0.0) as i32;
+        let try_n = |n: i32, share: f32| {
+            let t0 = bevy::platform::time::Instant::now();
+            let rs = Self::build(sdf, bounds, cfg, cam, kn(n), view, share, Some(&memo));
+            let o = over(&rs);
+            let what = if share < 1.0 { "estimate" } else { "built" };
+            println!("probe rings: K {:.1} needs {o:.2} storage bindings ({what}, {:.0} ms)", kn(n), t0.elapsed().as_secs_f64() * 1e3);
+            (rs, o)
+        };
+        let (mut last, mut p): (Option<(f32, f32)>, f32) = (None, 2.0);
+        let mut n = 0;
+        loop {
+            let (rs, o) = try_n(n, ESTIMATE_SHARE);
+            if rs.single {
+                return rs; // a single stack over the bounds is built whole either way
+            }
+            if o <= ESTIMATE_CLOSE {
+                break;
+            }
+            n = step(shrink(&mut last, &mut p, kn(n), o)).max(n + 1);
+        }
+        // bracket: fits at n_fit, not at n_over (n_over < n_fit)
+        let (mut n_over, mut fit): (i32, Option<(i32, RingSet)>) = (-1, None);
+        last = None;
+        while fit.is_none() {
+            let (rs, o) = try_n(n, 1.0);
+            if o <= 1.0 {
+                fit = Some((n, rs));
+            } else {
+                assert!(kn(n) >= 4.0, "probe rings: no selection box fits one storage binding");
+                n_over = n;
+                n = step(shrink(&mut last, &mut p, kn(n), o)).max(n + 1);
+            }
+        }
+        let (mut n_fit, mut best) = fit.unwrap();
+        while n_over < 0 && n_fit > 0 {
+            let up = step(kn(n_fit) * (1.0 / over(&best)).powf(1.0 / p) * 1.03).min(n_fit - 1);
+            let (rs, o) = try_n(up, 1.0);
+            if o <= 1.0 {
+                (n_fit, best) = (up, rs);
+            } else {
+                n_over = up;
+            }
+        }
+        while n_fit - n_over > 1 {
+            let mid = (n_fit + n_over) / 2;
+            let (rs, o) = try_n(mid, 1.0);
+            if o <= 1.0 {
+                (n_fit, best) = (mid, rs);
+            } else {
+                n_over = mid;
+            }
+        }
+        best
+    }
+
+    /// `share` < 1: an estimate (see `sized`)
+    #[allow(clippy::too_many_arguments)]
+    fn build<S: Surface + ?Sized>(sdf: &S, bounds: &Bounds, cfg: &ProbeConfig, cam: Vec3, k: f32, view: Option<View>, share: f32, memo: Option<&SnapMemo>) -> Self {
         let nls = cfg.levels;
         let cells = (bounds.size / cfg.s0).round();
         let (anchor, bmax) = (bounds.min, bounds.min + bounds.size);
@@ -332,8 +423,10 @@ impl RingSet {
                 let ent = &rs.entries[e];
                 let cells: Vec<IVec3> = window_cells(ent.org, ent.dims).collect();
                 let inside = cells.iter().filter(|&&a| ent.grid.contains(a)).count().max(1);
-                let found = rs.snap(sdf, e, &cells);
-                let mut fill = found.len() as f32 * cells.len() as f32 / inside as f32;
+                let picked: Vec<IVec3> = if share < 1.0 { cells.iter().copied().filter(|&a| picked(a, share)).collect() } else { vec![] };
+                let found = rs.snap(sdf, e, if share < 1.0 { &picked } else { &cells }, memo);
+                let snapped = if share < 1.0 { found.len() as f32 * cells.len() as f32 / picked.len().max(1) as f32 } else { found.len() as f32 };
+                let mut fill = snapped * cells.len() as f32 / inside as f32;
                 if let (true, Some(v)) = (limited, view) {
                     // the eye stays within the lag of the window's centre along its moving axes (then the window
                     // moves), and goes anywhere along an axis the window spans whole
@@ -353,6 +446,9 @@ impl RingSet {
                 ent.free = (0..cap as u32).collect();
                 ent.n_free = cap;
                 ent.left = vec![None; cap];
+                if share < 1.0 {
+                    continue;
+                }
                 if limited {
                     ent.view = Some((found, None));
                     rs.refit(e, view);
@@ -362,6 +458,9 @@ impl RingSet {
                     }
                 }
             }
+        }
+        if share < 1.0 {
+            return rs;
         }
         for e in 0..rs.entries.len() {
             rs.link(e);
@@ -458,10 +557,21 @@ impl RingSet {
         self.anchor + self.entries[e].org.as_vec3() * self.entries[e].s
     }
 
-    /// Probes of these cells of entry e (parallel snap): (cell, position, normal).
-    fn snap<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3]) -> Vec<(IVec3, Vec3, Vec3)> {
+    /// Probes of these cells of entry e (parallel snap_cell; those near the surface looked up in, else added to, the
+    /// memo): (cell, position, normal).
+    fn snap<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3], memo: Option<&SnapMemo>) -> Vec<(IVec3, Vec3, Vec3)> {
         let (g, cfg) = (self.entries[e].grid, &self.cfg);
-        cells.par_iter().filter_map(|&a| snap_cell(sdf, &g, cfg, a).map(|(p, n)| (a, p, n))).collect()
+        let near = |a: IVec3, d0: f32| {
+            let Some(m) = memo else { return snap_near(sdf, &g, cfg, a, d0) };
+            let key = (g.s.to_bits(), a);
+            if let Some(&r) = m.read().unwrap().get(&key) {
+                return r;
+            }
+            let r = snap_near(sdf, &g, cfg, a, d0);
+            m.write().unwrap().insert(key, r);
+            r
+        };
+        cells.par_iter().filter_map(|&a| near(a, near_surface(sdf, &g, a)?).map(|(p, n)| (a, p, n))).collect()
     }
 
     /// Links of every probe of entry e to its parents (trilinear corners in its parent entry, parent_entry).
@@ -545,7 +655,7 @@ impl RingSet {
             let fresh: Vec<IVec3> = window_cells(want, dims)
                 .filter(|a| !((*a - old_org).cmpge(IVec3::ZERO).all() && (*a - old_org).cmplt(dims).all()))
                 .collect();
-            let found = self.snap(sdf, e, &fresh);
+            let found = self.snap(sdf, e, &fresh, None);
             let ent = &mut self.entries[e];
             let new_slots = if let Some((known, _)) = ent.view.as_mut() {
                 known.extend(found);
@@ -630,6 +740,27 @@ fn view_bound(v: &View, eye: Vec3, shift: f32, pts: &[Vec3], keep: f32) -> usize
         })
         .max()
         .unwrap_or(0)
+}
+
+/// RingSet::sized: the K whose bytes would be 0.97 of the most allowed, from K k1 with bytes `o` over it, the bytes
+/// growing as K^p (p measured from the `last` such pair)
+fn shrink(last: &mut Option<(f32, f32)>, p: &mut f32, k1: f32, o: f32) -> f32 {
+    if let Some((k0, o0)) = *last {
+        let q = (o0 / o).ln() / (k0 / k1).ln();
+        *p = if q.is_finite() { q.clamp(1.0, 3.0) } else { *p };
+    }
+    *last = Some((k1, o));
+    k1 * (0.97 / o).powf(1.0 / *p)
+}
+
+/// whether an estimate snaps cell a: a hash of it below `share`
+fn picked(a: IVec3, share: f32) -> bool {
+    let mut h = (a.x as u32 as u64) | (a.y as u32 as u64) << 32;
+    h ^= (a.z as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    ((h >> 40) as f32) < share * (1u64 << 24) as f32
 }
 
 fn sorted(v: &mut Vec<u32>) -> Vec<u32> {
