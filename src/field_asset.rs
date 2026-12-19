@@ -11,8 +11,10 @@
 //!
 //! A file is named by a hash of what its bake reads (`field_key`): the source, and BAKE, the bake's version. A changed
 //! glTF, scene setting or bake output changes the name, so a file is never stale, only missing; parts and scenes whose
-//! fields would bake the same share one file. The file's layout (FORMAT) is not in the name: `decode` reads each
-//! layout it knows, and `bake_missing` rewrites a file of an older one in the current one without baking it.
+//! fields would bake the same share one file (a mesh's field, baked in its own frame with nothing sealed, is the same
+//! wherever it is placed: every layout of a procedural scene reads the same files, scenes/kit_city.rs). The file's
+//! layout (FORMAT) is not in the name: `decode` reads each layout it knows, and `bake_missing` rewrites a file of an
+//! older one in the current one without baking it.
 //!
 //! The app reads the files as it reads the scene's glTF (assets.rs: natively from disk, on the web fetched before the
 //! scene is built, main.rs web_load), one file per distinct field however many instances place it.
@@ -88,8 +90,11 @@ fn key_with(src: &FieldSrc, tri_mat: &[u16]) -> String {
     vecs(&mut h, &inside);
     h.update(&[src.single as u8]);
     vecs(&mut h, &src.seen.iter().flat_map(|(a, b)| [*a, *b]).collect::<Vec<_>>());
-    f32s(&mut h, &src.xf.0.to_cols_array());
-    vecs(&mut h, &[src.xf.1]);
+    // the placement is read only to seal (bake.rs seen_xf): a field with nothing sealed is the same wherever it is
+    if !src.seen.is_empty() {
+        f32s(&mut h, &src.xf.0.to_cols_array());
+        vecs(&mut h, &[src.xf.1]);
+    }
     h.finalize().to_hex()[..32].to_string()
 }
 

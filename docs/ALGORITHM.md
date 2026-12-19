@@ -24,7 +24,10 @@ The scene is a signed distance field (SDF): `scene_static` ∪ `scene_dynamic` f
 rays sphere-trace it: the analytic furnace test its exact SDF; glTF scenes a clipmap of voxel size h = s₀/1.5625
 (what the level-0 probes resolve) composited from per-mesh fields (docs/plans/instance-fields.md; empty space that
 reaches none of the scene's probe volumes, such as the outside of a closed shell, is baked solid, as is space
-between coincident faces of touching solids). Every face stands in the fields as at least a slab behind it, 1.75
+between coincident faces of touching solids). A field is baked in its mesh's own frame, from the glTF mesh's
+vertices at its node's scale, and placed by the node's rotation and translation: nodes that place one mesh at one
+scale, with nothing of theirs sealed, are instances of one field, the same in any scene or layout (a procedural
+city's pieces are baked once for every seed). Every face stands in the fields as at least a slab behind it, 1.75
 voxels of the level deep (fields.rs `SHELL`). A sample the bake leaves outside though it lies behind its nearest face,
 within 45° of the face's normal, takes the signed distance of the slab from that face, so a single-sided sheet or an
 open shell is a slab behind its faces that wraps round its edges. A sample in front of its nearest face and in the

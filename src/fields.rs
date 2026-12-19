@@ -1028,6 +1028,13 @@ impl CpuInstanceSdf {
             });
             let mut best = r;
             for &k in list.iter() {
+                // more than two voxels outside its box, an instance reads at least its distance to the box
+                // (`sample_mip`): one whose box lies as far as the least distance so far cannot lower it
+                let i = &self.lib.instances[self.statics[k as usize]];
+                let b = (p - p.clamp(i.box_min, i.box_max)).length();
+                if b >= best && b > 2.0 * self.lib.fields[i.field].h {
+                    continue;
+                }
                 best = best.min(val(k as usize));
             }
             if best < r {

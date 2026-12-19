@@ -225,10 +225,11 @@ pub fn surfaces_past_bounds(sdf: &dyn Fn(Vec3) -> f32, bounds: &Bounds, s0: f32)
 const VOXELS_PER_PROBE: f32 = 1.5625;
 
 /// Mesh scenes: the instances' union, composited into a sparse clipmap (clipmap.rs). Level 0's voxel is `h`; levels are added until one holds every static instance (clipmap::levels_for).
-/// The instances' fields: one per glTF part, baked in the part's own frame at voxel `ht` (finer for small parts), its
-/// empty space that reaches no probe volume (in the part's placement) sealed as solid; parts sharing a glTF mesh and
-/// scale share a field where nothing of theirs is sealed (they lie wholly inside one probe volume). Mesh movers come
-/// first (dynamic instances).
+/// The instances' fields: one per glTF part, baked in the part's own frame (its glTF mesh's vertices at its scale) at
+/// voxel `ht` (finer for small parts), its empty space that reaches no probe volume (in the part's placement) sealed
+/// as solid; parts sharing a glTF mesh and scale share a field where nothing of theirs is sealed (they lie wholly
+/// inside one probe volume). Such a field is the mesh's whatever its placement, so scenes and layouts that place a mesh
+/// at the same scale share its file (field_asset.rs). Mesh movers come first (dynamic instances).
 /// The fields are baked ahead of time (field_asset.rs): the plan holds what each is baked from, and `finish` places
 /// their instances once they are loaded.
 pub struct ClipPlan {
@@ -269,16 +270,22 @@ fn clip_plan(
     let mut keys: std::collections::HashMap<(usize, [i64; 3]), usize> = Default::default();
     let mut inst_of: Vec<(usize, bevy::math::Mat3, Vec3)> = vec![];
     for part in parts {
-        let (r, t, sc) = decompose(part.matrix).unwrap_or((bevy::math::Mat3::IDENTITY, Vec3::ZERO, Vec3::ONE));
+        let rigid = decompose(part.matrix).filter(|_| part.mesh != usize::MAX);
+        let (r, t, sc) = rigid.unwrap_or((bevy::math::Mat3::IDENTITY, Vec3::ZERO, Vec3::ONE));
         let rt = r.transpose();
-        // the part's triangles in its own frame: R^T (p - t)
+        // the scale to the key's precision: the parts of a key bake one field
+        let sq = sc.to_array().map(|v| (v * 1e5).round() as i64);
+        let sk = Vec3::from_array(sq.map(|v| v as f32 / 1e5));
+        // the part's triangles in its own frame: its glTF mesh's vertices at its scale (R · S p + t is its world
+        // matrix's M p), so a mesh's field is the same wherever it is placed; without a rigid placement, its world
+        // triangles
         let mut remap = std::collections::HashMap::new();
         let mut pos = vec![];
         let mut idx = vec![];
         for k in part.tri0..part.tri0 + part.n_tri {
             idx.push(mesh.indices[k].map(|i| {
                 *remap.entry(i).or_insert_with(|| {
-                    pos.push(rt * (mesh.positions[i as usize] - t));
+                    pos.push(if rigid.is_some() { sk * mesh.local[i as usize] } else { mesh.positions[i as usize] });
                     (pos.len() - 1) as u32
                 })
             }));
@@ -290,7 +297,7 @@ fn clip_plan(
         // nothing is sealed where the part's box (with the field's margin) lies inside one probe volume
         let (wlo, whi) = crate::fields::world_box(r, t, lo - 0.5, hi + 0.5);
         let open = seen.is_empty() || seen.iter().any(|(a, b)| wlo.cmpge(*a).all() && whi.cmple(*b).all());
-        let key = (part.mesh != usize::MAX && open).then(|| (part.mesh, sc.to_array().map(|v| (v * 1e5).round() as i64)));
+        let key = (rigid.is_some() && open).then_some((part.mesh, sq));
         let si = match key.and_then(|k| keys.get(&k).copied()) {
             Some(si) => si,
             None => {

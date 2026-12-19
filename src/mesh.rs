@@ -43,6 +43,9 @@ pub struct MeshPart {
 
 pub struct TriMesh {
     pub positions: Vec<Vec3>,
+    /// per vertex, its position in its glTF mesh's own frame (before the node transforms): per-mesh fields are baked
+    /// from these (sdf.rs), so a mesh's field is the same wherever its nodes place it
+    pub local: Vec<Vec3>,
     pub indices: Vec<[u32; 3]>,
     pub tri_mat: Vec<u16>,
     pub materials: Vec<MeshMaterial>,
@@ -335,6 +338,7 @@ pub fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_sca
 
     let mut out = TriMesh {
         positions: vec![],
+        local: vec![],
         indices: vec![],
         tri_mat: vec![],
         materials,
@@ -380,7 +384,9 @@ pub fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_sca
                     *skipped += idx.len() / 3;
                     continue;
                 }
-                out.positions.extend(pos.map(|p| m.transform_point3(Vec3::from_array(p))));
+                let pos: Vec<Vec3> = pos.map(Vec3::from_array).collect();
+                out.positions.extend(pos.iter().map(|&p| m.transform_point3(p)));
+                out.local.extend(pos);
                 let nm = m.inverse().transpose();
                 match reader.read_normals() {
                     Some(ns) => out.normals.extend(ns.map(|n| nm.transform_vector3(Vec3::from_array(n)).normalize_or_zero())),
