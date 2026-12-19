@@ -574,7 +574,12 @@ around it. In direction each probe's map is reconstructed with the quadratic B-s
 continued across the octahedral map's folded edges (the lower hemisphere's planes x = 0 and y = 0, where neighbouring
 directions lie on mirrored points of one edge), smooth in R (bilinear interpolation of texels as wide as the lobe would draw the texel grid into every high-contrast
 edge as star-shaped isolines). In space the read is trilinear over the 8 probes of the pixel's cell, weighted by
-normal similarity. Over [0, t_c) a cone of half-angle 1.25 α is sphere-traced along R. Moving objects are
+normal similarity. Over [0, t_c) a cone of half-angle 1.25 α is sphere-traced along R, and with the near trace on over at least the
+pixel's near field, [0, start of the near level), as the diffuse near trace: so a lobe wider than the near level's
+texel (rough metal) is occluded by geometry nearer than the probes' spacing, such as the floor where the object rests.
+The radiance beyond is still level c's, whose texels match the lobe; the cone's occluders replace the share of it
+they cover. Near a contact the cone's edge-share coverage over-occludes: the underside of gallery's rough metal sphere
+(roughness 0.65) resting on its plinth reads 13–17% darker than Cycles over the lowest tenth of its radius. Moving objects are
 first cone-marched alone along R (balls of their distance field that contain the cone's cross-section): when a few
 steps clear [0, t_c), no moving object can be hit or enter the cone, and the trace reads the static field only. Along
 the march x = d / r is the distance over the cone's radius r = 1.25 α t, signed: inside solid the march walks on (steps

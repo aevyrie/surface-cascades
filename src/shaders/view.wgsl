@@ -161,9 +161,10 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
 // 2.5 a), so beyond its start t_c the lobe reads level c's merged radiance (rad_level: B-spline in direction). Over
 // [0, t_c) a cone of half-angle 1.25 a is sphere-traced along R: a surface it meets covers the share of the lobe that
 // a straight edge at its signed distance from the axis leaves, with the surface's radiance where the axis entered it
-// or passed closest. Lobes narrower than the top level's texel trace to t_max (the sky beyond); lobes wider than level
-// 0's are irradiance. Hits and the cone's occluders keep is_direct_light emission: lights within the traced interval
-// reflect through the cone, and direct_spec gives the highlights of those beyond it (lobe_far).
+// or passed closest. Lobes narrower than the top level's texel trace to t_max (the sky beyond); the cone runs at least
+// over the near field's interval (lobe_lo), whose occluders cover their share of level c's radiance; lobes wider than
+// level 0's texel fade to irradiance. Hits and the cone's occluders keep is_direct_light emission: lights within the
+// traced interval reflect through the cone, and direct_spec gives the highlights of those beyond it (lobe_far).
 fn lobe_hit(q: vec3f, rd: vec3f) -> vec3f {
   let mat = material(q, hit_id(q, rd));
   var L = mat.em;
@@ -187,9 +188,20 @@ fn lobe_beyond(b: i32, k: i32, p: vec3f, n: vec3f, R: vec3f) -> vec3f {
 }
 // The lobe's fractional level lf (lobes wider than level 0's texel: lf <= -1, irradiance only)
 fn lobe_lf(rough: f32) -> f32 { let a = rough * rough; return log2(.89 / max(2.5 * a, .01)); }
+// The lowest level whose start ends the lobe's traced interval in stack j (relative to the stack's base): the level
+// kept at p (LOD level lod) and, with the near trace on, the near level, whose start ends the pixel's near field
+// (near_levels). A lobe wider than that level's texel traces its cone over the near field's interval, as the near
+// trace does, so geometry nearer than the probes' spacing (an object resting on the surface) occludes it; beyond the
+// cone it still reads the level its width picks, whose texels are as wide as the lobe, and the cone's occluders
+// replace the share of it they cover.
+fn lobe_lo(j: i32, p: vec3f, lod: f32) -> f32 {
+  var lo = lod - f32(j);
+  if (vu.near.x == 1u) { lo = max(lo, f32(near_level_j(j, p, i32(vu.near.z)) - j * nls())); }
+  return lo;
+}
 // The end of the lobe's traced interval at p: the ring stack at p and, across its band, the next (weight rp.y); in each
-// the start of the lobe's fractional level, blended between the two levels around it (0: nothing traced). Reads
-// uniforms only: the direct pass (dl_main) evaluates it for direct_spec, spec_radiance for its cone.
+// the start of the lobe's fractional level, at least lobe_lo, blended between the two levels around it (0: nothing
+// traced). Reads uniforms only: the direct pass (dl_main) evaluates it for direct_spec, spec_radiance for its cone.
 fn lobe_t_end(p: vec3f, rough: f32) -> f32 {
   let lf = lobe_lf(rough);
   if (lf <= -1. || frame.refl <= .5) { return 0.; }
@@ -199,7 +211,7 @@ fn lobe_t_end(p: vec3f, rough: f32) -> f32 {
     if (t == 1 && rp.y <= .001) { continue; }
     let ws = select(select(1. - rp.y, 1., rp.y <= .001), rp.y, t == 1);
     let j = i32(rp.x) + t; let b = j * nls(); let nl = stack_top(b) - b + 1;
-    let lc = clamp(lf, lod - f32(j), f32(nl));
+    let lc = clamp(lf, lobe_lo(j, p, lod), f32(nl));
     let c0 = i32(select(floor(lc), round(lc), REFL_MED)); let fr = select(lc - f32(c0), 0., REFL_MED); let c1 = min(c0 + 1, nl);
     te += ws * mix(lobe_start(b, c0), lobe_start(b, c1), fr);
   }
