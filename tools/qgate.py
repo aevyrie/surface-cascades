@@ -153,6 +153,12 @@ def view_args(v):
     return a + ([] if "--freeze-time" in a else ["--freeze-time", "1000"])
 
 
+def ref_key(out):
+    """the reference key the run ended on (REF_KEY: printed whenever what the traced image depends on changes)"""
+    keys = re.findall(r"^REF_KEY (\w+)$", out, re.M)
+    return keys[-1] if keys else None
+
+
 def trace(v, spp, path, ref_args):
     """trace and cache the view's reference (REF_DUMP). The image doesn't depend on the per-frame budget (seeds per pass);
     400 ms keeps the frame's RC passes a small share of the run (gi-showcase views: about 2.5 min)."""
@@ -161,7 +167,7 @@ def trace(v, spp, path, ref_args):
     t = time.time()
     out = run(view_args(v) + ["--hud", "0", "--view", "reference", "--ref-samples", str(spp), "--ref-budget", "400",
                                  "--frames", "200", "--shot", shot] + ref_args, {"REF_DUMP": path + ".tmp"})
-    if f"REF_KEY {os.path.basename(path)[:-4]}" not in out:
+    if ref_key(out) != os.path.basename(path)[:-4]:
         sys.exit(f"the {v} trace run has a different reference key than its measurement:\n{out[-2000:]}")
     os.replace(path + ".tmp", path)
     print(f"  traced in {time.time() - t:.0f} s", file=sys.stderr, flush=True)
@@ -266,13 +272,16 @@ def measure(v, rc_args, frames, spp, can_trace, ref_args):
         env["REF_FILE"] = cycles_ref(v)
     args = view_args(v) + ["--hud", "0", "--view", "diff", "--ref-samples", str(spp), "--frames", str(frames), "--shot", shot] + ref_args + rc_args
     out = run(args, env)
-    miss = re.search(r"REF_MISS (\S+)", out)
+    # the view's key is the run's last: a glTF scene's animation poses its movers from the second frame on, so its first
+    # frame keys another image, and the reference restarts on the posed one
+    key = ref_key(out)
+    miss = re.search(rf"REF_MISS (\S*{key}\.f32)", out)
     if miss:
         if not can_trace:
             sys.exit(f"no cached {v} reference ({miss[1]}): run the full gate once (it traces it)")
         trace(v, spp, miss[1], ref_args)
         out = run(args, env)
-    ref = os.path.join(CACHE, re.search(r"REF_KEY (\w+)", out)[1] + ".f32")
+    ref = os.path.join(CACHE, key + ".f32")
     m = re.search(r"relL1 ([\d.]+) MRE ([\d.]+) MAE ([\d.]+) RMSE ([\d.]+) gradL1 ([\d.]+) ratio ([\d.]+)", out)
     g = re.search(r"gpu_total_ms ([\d.]+)", out)
     if not m:
