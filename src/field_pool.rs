@@ -19,7 +19,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 
 use crate::bake::EMPTY_OUT;
-use crate::bake::{hash128, EMPTY_IN};
+use crate::bake::{hash128, EMPTY_IN, EMPTY_NEAR};
 use crate::fields::{dir_empty, level_nb, level_np, world_box, FieldLib, CHUNK, PB, PB3, S3};
 
 /// Bytes of brick slots on the GPU at most.
@@ -226,7 +226,7 @@ impl FieldPool {
         let t1 = bevy::platform::time::Instant::now();
         let pages: Vec<_> = need.par_iter().map(|&p| (p, lib.page(p as usize))).collect();
         // the hashes of the bricks not seen yet, a chunk at a time
-        let mut todo: Vec<u32> = pages.iter().flat_map(|(_, d)| d.table.iter().copied()).filter(|&e| e < EMPTY_OUT && self.brick_hash[e as usize] == 0).collect();
+        let mut todo: Vec<u32> = pages.iter().flat_map(|(_, d)| d.table.iter().copied()).filter(|&e| e < EMPTY_NEAR && self.brick_hash[e as usize] == 0).collect();
         todo.sort_unstable();
         todo.dedup();
         let by_chunk: Vec<&[u32]> = todo.chunk_by(|a, b| *a as usize / CHUNK == *b as usize / CHUNK).collect();
@@ -246,7 +246,7 @@ impl FieldPool {
         let t2 = bevy::platform::time::Instant::now();
         let (mut slots_up, mut left) = (0, 0);
         for (p, d) in pages {
-            let stored: Vec<u32> = d.table.iter().copied().filter(|&e| e < EMPTY_OUT).collect();
+            let stored: Vec<u32> = d.table.iter().copied().filter(|&e| e < EMPTY_NEAR).collect();
             if self.free_blocks.is_empty() || self.free.len() < stored.iter().filter(|&&e| !self.shared.contains_key(&self.brick_hash[e as usize])).count() {
                 left += 1;
                 continue;
@@ -285,6 +285,7 @@ impl FieldPool {
                 .map(|&e| match e {
                     EMPTY_OUT => -1.0,
                     EMPTY_IN => -2.0,
+                    EMPTY_NEAR => -4.0,
                     _ => {
                         k += 1;
                         slots[k - 1] as f32

@@ -22,8 +22,9 @@ struct SdfU {
 // c = (mesh bounds hi, levels), d = (level-0 samples per axis, palette element); a level record = (its page
 // directory's element, range, empty-brick floor, the blocks' element). A directory entry: -1 / -2 the page is wholly
 // empty outside / inside, -3 not resident (field_pool.rs: the read goes on to the next level), else its block: per
-// brick its slot, -1 or -2.
+// brick its slot, -1, -2 or -4: empty outside beside a back shell, whose floor is the level's less the shell's depth (level 0's: every level holds level 0's shell).
 const FH: i32 = 4;
+const F_SHELL: f32 = 1.75;   // fields.rs SHELL
 fn f_elem(i: i32) -> f32 { return f_data[i >> 2u][i & 3]; }
 // slot s's corner texel in the pool
 fn f_slot(s: i32) -> vec3f {
@@ -37,7 +38,7 @@ fn f_read(s: i32, t: vec3f, pal: f32, mc: ptr<function, vec4i>) -> f32 {
   return textureSampleLevel(f_pool, sdf_samp, (so + t + .5) * su.f_pool.xyz, 0.).r;
 }
 // the entry of level record L (bricks nb) at g (its sample units, within its samples): a slot, -1 / -2 empty outside /
-// inside, -3 not resident
+// inside, -3 not resident, -4 empty outside beside a back shell
 fn f_entry(L: vec4f, nb: vec3i, g: vec3f, bi: ptr<function, vec3i>) -> f32 {
   *bi = min(vec3i(g / 8.), nb - 1);
   let np = (nb + 7) / 8; let pg = *bi / 8; let lb = *bi % 8;
@@ -78,9 +79,9 @@ fn field_d(f: i32, q: vec3f, mip: i32, mc: ptr<function, vec4i>) -> f32 {
       lo = max(lo, abs(v) - length(gk - lk) * hk);
       // below the band's edge no sample of the read is clamped: the distance
       if (abs(v) < L.y - 1.7320508 * hk) { break; }
-    } else if (ek > -2.5) {
-      if (s == 0.) { s = select(-1., 1., ek > -1.5); }
-      lo = max(lo, L.z);
+    } else if (ek > -2.5 || ek < -3.5) {
+      if (s == 0.) { s = select(-1., 1., ek > -1.5 || ek < -3.5); }
+      lo = max(lo, L.z - select(0., F_SHELL * a.w, ek < -3.5));
     }
   }
   return f_bound(s * lo, o, om);

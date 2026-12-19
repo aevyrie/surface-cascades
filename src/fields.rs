@@ -22,8 +22,8 @@
 //! lower bounds, continuous.
 //!
 //! Pages: each level's bricks in pages of PB³. A page is empty outside or inside as a whole, or holds its bricks'
-//! codes (2 bits each: empty outside, inside, stored) and its stored bricks' ids among the field's distinct bricks:
-//! bricks that hold the same samples (a plane's along it, an edge's along the edge) are stored once, in chunks of
+//! codes (2 bits each: empty outside, inside, stored, or empty outside beside a back shell) and its stored bricks'
+//! ids among the field's distinct bricks: bricks that hold the same samples (a plane's along it, an edge's along the edge) are stored once, in chunks of
 //! CHUNK compressed on their own (zstd), so a chunk decodes alone. The library keeps the chunks compressed; the CPU
 //! decodes the pages and chunks it reads into caches of bounded size (`FieldLib::page`, `chunk`), and the GPU holds
 //! those this frame's composite needs in a pool of fixed size (field_pool.rs).
@@ -40,7 +40,7 @@ use bevy::math::{Mat3, Mat4, UVec3, Vec3};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use crate::bake::{bake_sparse, hash128, BakeOpts, FxMap, EMPTY_IN, EMPTY_OUT};
+use crate::bake::{bake_sparse, hash128, BakeOpts, FxMap, EMPTY_IN, EMPTY_NEAR, EMPTY_OUT};
 
 /// A mover's field is read within REACH of its bounding sphere (fields.wgsl sdf_mesh_movers; farther, the distance
 /// to that sphere): its box extends REACH past the mesh, so every read is inside the field.
@@ -68,7 +68,7 @@ const HALF_DIAG: f32 = 0.8660254;
 /// A voxel's diagonal, in voxels: the samples of one trilinear read are within it of each other, so when one of them
 /// is clamped to the band (the distance at least the band there), all are at least the band less this.
 const DIAG: f32 = 1.7320508;
-/// The back shell's depth, in voxels of its level: every surface stands in the field as at least a slab this deep
+/// The back shell's depth, in level-0 voxels (every level holds level 0's shell): every surface stands in the field as at least a slab this deep
 /// behind its faces, so a single-sided sheet or an open shell, thinner than a voxel or of no thickness at all, blocks
 /// rays as it does in the scene. A voxel's diagonal and a little more: every cell a flat face cuts has all its back
 /// samples within it, so a trilinear read there has the face's own plane as its zero (`shell`).
@@ -109,8 +109,8 @@ pub struct Field {
     pub h: f32,
     /// samples per axis, 8·nb + 1
     pub dims: [usize; 3],
-    /// the bounds of what the field holds: the mesh's, or with back shells (`SHELL`), which can reach past the mesh but
-    /// never past its samples, the samples' box
+    /// the bounds of what the field holds: the mesh's, grown by the back shells' depth (`SHELL`) where it has any,
+    /// within the samples' box
     pub lo: Vec3,
     pub hi: Vec3,
     /// bounding sphere of the triangles (local frame): centre, radius
@@ -175,7 +175,8 @@ pub struct FieldBuild {
     pub palette: Vec<u16>,
 }
 
-/// A page's bricks (x fastest): 2 bits each, 0 empty outside, 1 empty inside, 2 stored (bricks past the level's: 0).
+/// A page's bricks (x fastest): 2 bits each, 0 empty outside, 1 empty inside, 2 stored, 3 empty outside beside a back
+/// shell (EMPTY_NEAR; bricks past the level's: 0).
 pub type Codes = [u8; PB3 / 4];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -187,7 +188,7 @@ pub struct Page {
     pub at: usize,
 }
 
-/// A decoded page: per brick (x fastest) its distinct brick in the library, or EMPTY_OUT / EMPTY_IN.
+/// A decoded page: per brick (x fastest) its distinct brick in the library, or EMPTY_OUT / EMPTY_IN / EMPTY_NEAR.
 pub struct PageData {
     pub table: [u32; PB3],
 }
@@ -446,7 +447,7 @@ impl FieldLib {
                     if s == 0.0 {
                         s = if e == EMPTY_IN { -1.0 } else { 1.0 };
                     }
-                    lo = lo.max(lv.floor);
+                    lo = lo.max(if e == EMPTY_NEAR { lv.floor - SHELL * f.h } else { lv.floor });
                 }
             }
         }
@@ -454,7 +455,7 @@ impl FieldLib {
     }
 
     /// Level lv's read at g (its sample units, within its samples): the stored brick's trilinear distance, or the
-    /// empty brick's EMPTY_OUT / EMPTY_IN.
+    /// empty brick's EMPTY_OUT / EMPTY_IN / EMPTY_NEAR.
     fn read(&self, lv: &Level, nbk: [usize; 3], g: Vec3) -> Result<f32, u32> {
         let bi = [0, 1, 2].map(|a| ((g[a] / B as f32) as usize).min(nbk[a] - 1));
         let np = level_np(nbk);
@@ -463,7 +464,7 @@ impl FieldLib {
             return Err(self.pages[pi].kind);
         }
         match self.page(pi).table[bi[0] % PB + PB * (bi[1] % PB + PB * (bi[2] % PB))] {
-            e if e >= EMPTY_OUT => Err(e),
+            e if e >= EMPTY_NEAR => Err(e),
             id => {
                 let t = g - UVec3::from_array(bi.map(|b| (b * B) as u32)).as_vec3();
                 Ok((slot_read(&self.chunk(id as usize / CHUNK), id as usize % CHUNK, t) * 2.0 - 1.0) * lv.range)
@@ -481,6 +482,7 @@ impl FieldLib {
             *e = match c[li / 4] >> (2 * (li % 4)) & 3 {
                 0 => EMPTY_OUT,
                 1 => EMPTY_IN,
+                3 => EMPTY_NEAR,
                 _ => {
                     n += 1;
                     self.ids[pg.at + n - 1]
@@ -525,7 +527,7 @@ impl FieldLib {
     /// level record), (mesh bounds hi, levels), (level-0 samples per axis, palette element); per level one record:
     /// (its page directory's first element, range, floor, the blocks' first element). A directory entry per page: -1
     /// (wholly EMPTY_OUT), -2 (EMPTY_IN), -3 (not resident), or its block; a block per resident page: per brick (x
-    /// fastest) its pool slot, -1 or -2. Indices are exact in f32 (below 2^24).
+    /// fastest) its pool slot, -1, -2 or -4 (EMPTY_NEAR). Indices are exact in f32 (below 2^24).
     pub fn gpu_data(&self, blocks: usize) -> FieldGpuData {
         let inst_off = 0;
         let field_off = inst_off + 4 * self.instances.len().max(1);
@@ -705,12 +707,25 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
     // level 0: its bricks are distinct up to quantisation
     pal(&mut palette, &mut pal_of, &fine.mat);
     let e0 = SHELL * h;
-    // whether any sample of any level is in a back shell (a mesh with no open surface has none)
-    let shelled = std::sync::atomic::AtomicBool::new(fine.dist.iter().zip(&fine.back).any(|(&d, &b)| shell(d, b, e0) < d));
+    // whether any level holds back shell (a mesh with no open surface or thin solid has none)
+    let mut shells = false;
     let slots: Vec<[u8; 2]> = fine.dist.iter().zip(&fine.mat).zip(&fine.back).map(|((&d, &m), &b)| [q8(shell(d, b, e0) / band * 0.5 + 0.5), pal_of[m as usize] as u8]).collect();
     let hashes: Vec<u128> = slots.par_chunks(S3).map(hash).collect();
     let id: Vec<u32> = slots.chunks(S3).zip(&hashes).map(|(s, &hh)| intern(s, hh)).collect();
-    let table: Vec<u32> = fine.table.iter().map(|&e| if e >= EMPTY_OUT { e } else { id[e as usize] }).collect();
+    let mut table: Vec<u32> = fine.table.iter().map(|&e| if e >= EMPTY_OUT { e } else { id[e as usize] }).collect();
+    // level 0's bricks with a sample in a back shell
+    let shelled: Vec<bool> = fine
+        .table
+        .iter()
+        .map(|&e| {
+            let e = e as usize;
+            e < fine.dist.len() / S3 && (e * S3..(e + 1) * S3).any(|i| shell(fine.dist[i], fine.back[i], e0) < fine.dist[i])
+        })
+        .collect();
+    if shelled.contains(&true) {
+        shells = true;
+    }
+    near_shells(nb, &mut table, &shelled);
     out.f.levels.push(Level { page: 0, range: band, floor: band - HALF_DIAG * h });
     paginate(nb, &table, &mut out);
     let copts = BakeOpts::default();
@@ -738,51 +753,49 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
         // each stored brick signed as level 0 at its samples (bricks of one unsigned brick can differ), quantised and
         // interned, a batch at a time
         let stored: Vec<usize> = (0..v.table.len()).filter(|&b| v.table[b] < EMPTY_OUT).collect();
+        let mut shelled = vec![false; v.table.len()];
         for batch in stored.chunks(4096) {
-            let made: Vec<(Vec<[u8; 2]>, u128)> = batch
+            let made: Vec<(Vec<[u8; 2]>, u128, bool)> = batch
                 .par_iter()
                 .map(|&b| {
                     let (c, e) = (corner(b), v.table[b] as usize);
+                    let mut any = false;
                     let slots: Vec<[u8; 2]> = (0..S3)
                         .map(|i| {
                             let d = v.dist[e * S3 + i];
                             let d = if sign0(at(c, [i % S, (i / S) % S, i / (S * S)])) { -d } else { d };
-                            // level 0's sign holds where the surface is farther than its nearest sample (HALF_DIAG
-                            // level-0 voxels): nearer, a sample inside a solid can read as outside and behind its
-                            // face, so the shell starts there
+                            // level 0's shell, which this level bounds; level 0's sign holds where the surface is
+                            // farther than its nearest sample (HALF_DIAG level-0 voxels): nearer, a sample inside a
+                            // solid can read as outside and behind its face, so the shell starts there
                             let b = if d >= HALF_DIAG * h { v.back[e * S3 + i] } else { f32::INFINITY };
-                            let s = shell(d, b, SHELL * hk);
-                            if s < d {
-                                shelled.store(true, Relaxed);
-                            }
+                            let s = shell(d, b, e0);
+                            any |= s < d;
                             [q8(s / range * 0.5 + 0.5), pal_of[v.mat[e * S3 + i] as usize] as u8]
                         })
                         .collect();
                     let hh = hash(&slots[..]);
-                    (slots, hh)
+                    (slots, hh, any)
                 })
                 .collect();
-            for (&b, (slots, hh)) in batch.iter().zip(made) {
+            for (&b, (slots, hh, any)) in batch.iter().zip(made) {
+                if any {
+                    shelled[b] = true;
+                    shells = true;
+                }
                 v.table[b] = intern(&slots, hh);
             }
         }
+        near_shells(nbk, &mut v.table, &shelled);
         out.f.levels.push(Level { page: out.pages.len(), range, floor: range - HALF_DIAG * hk });
         paginate(nbk, &v.table, &mut out);
         if top {
             break;
         }
     }
-    // a field with back shells: a point of an empty brick lies at least its floor from the triangles and so at least
-    // the floor less the level's shell from the shells' surface; its bounds are its samples' box, which holds the
-    // shells (a field without them keeps the mesh's bounds)
-    let shelled = shelled.into_inner();
-    if shelled {
-        for (k, l) in out.f.levels.iter_mut().enumerate() {
-            l.floor -= SHELL * h * (1u32 << k) as f32;
-        }
-    } else {
-        (out.f.lo, out.f.hi) = (mn, mx);
-    }
+    // a back shell lies within its depth of the triangles: the bounds are the mesh's grown by it, within the
+    // samples' box
+    let grow = if shells { e0 } else { 0.0 };
+    (out.f.lo, out.f.hi) = ((mn - grow).max(out.f.lo), (mx + grow).min(out.f.hi));
     // the distinct bricks, CHUNK to a frame
     out.n_bricks = (bricks.len() / S3) as u32;
     let frames: Vec<Vec<u8>> = bricks.par_chunks(CHUNK * S3).map(compress).collect();
@@ -804,19 +817,37 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
     }
     out.f.ctr = (mn + mx) * 0.5;
     // the triangles' bounding sphere, grown by level 0's back shell (a mover's field is read from level 0)
-    out.f.rad = src.indices.iter().flatten().map(|&i| (src.positions[i as usize] - out.f.ctr).length()).fold(0.0, f32::max) + if shelled { SHELL * h } else { 0.0 };
+    out.f.rad = src.indices.iter().flatten().map(|&i| (src.positions[i as usize] - out.f.ctr).length()).fold(0.0, f32::max) + grow;
     out.palette = palette;
     Some(out)
 }
 
-/// A level's bricks (`table`, x fastest: a distinct brick, or EMPTY_OUT / EMPTY_IN), as pages of PB³ bricks appended
+/// A back shell lies within its depth e of the triangles, so it can be nearer than the level's floor only to a point
+/// of an empty brick beside a brick with a sample in it (`shelled`, per brick): such an outside brick is EMPTY_NEAR,
+/// whose floor is the level's less e. Bricks farther from the shells are a whole brick away from them, beyond the
+/// floor, and keep it.
+fn near_shells(nbk: [usize; 3], table: &mut [u32], shelled: &[bool]) {
+    let ix = |x: usize, y: usize, z: usize| x + nbk[0] * (y + nbk[1] * z);
+    let r = |c: usize, n: usize| c.saturating_sub(1)..(c + 2).min(n);
+    for z in 0..nbk[2] {
+        for y in 0..nbk[1] {
+            for x in 0..nbk[0] {
+                if table[ix(x, y, z)] == EMPTY_OUT && r(z, nbk[2]).any(|zz| r(y, nbk[1]).any(|yy| r(x, nbk[0]).any(|xx| shelled[ix(xx, yy, zz)]))) {
+                    table[ix(x, y, z)] = EMPTY_NEAR;
+                }
+            }
+        }
+    }
+}
+
+/// A level's bricks (`table`, x fastest: a distinct brick, or EMPTY_OUT / EMPTY_IN / EMPTY_NEAR), as pages of PB³ bricks appended
 /// to `out`.
 fn paginate(nbk: [usize; 3], table: &[u32], out: &mut FieldBuild) {
     let np = level_np(nbk);
     for pi in 0..np[0] * np[1] * np[2] {
         let p = [pi % np[0], (pi / np[0]) % np[1], pi / (np[0] * np[1])];
         let mut codes = [0u8; PB3 / 4];
-        let (mut n_in, mut n_out) = (0u32, 0u32);
+        let (mut n_in, mut n_out, mut n_near) = (0u32, 0u32, 0u32);
         let at = out.ids.len();
         for li in 0..PB3 {
             let b = [p[0] * PB + li % PB, p[1] * PB + (li / PB) % PB, p[2] * PB + li / (PB * PB)];
@@ -832,6 +863,10 @@ fn paginate(nbk: [usize; 3], table: &[u32], out: &mut FieldBuild) {
                     n_in += 1;
                     1
                 }
+                EMPTY_NEAR => {
+                    n_near += 1;
+                    3
+                }
                 e => {
                     out.ids.push(e);
                     2
@@ -840,9 +875,9 @@ fn paginate(nbk: [usize; 3], table: &[u32], out: &mut FieldBuild) {
             codes[li / 4] |= code << (2 * (li % 4));
         }
         let n = (out.ids.len() - at) as u32;
-        let kind = match (n, n_in, n_out) {
-            (0, 0, _) => EMPTY_OUT,
-            (0, _, 0) => EMPTY_IN,
+        let kind = match (n, n_in, n_out, n_near) {
+            (0, 0, _, 0) => EMPTY_OUT,
+            (0, _, 0, 0) => EMPTY_IN,
             _ => {
                 out.codes.push(codes);
                 out.codes.len() as u32 - 1

@@ -38,7 +38,7 @@ const PAGES_KEY: &str = "surface-rc.pages";
 const FORMAT: u32 = 5;
 /// Version of the bake's output: part of the name. Any change to what `build_field` writes for a source changes it
 /// (the test `bake_output` holds a hash of one bake's output, so a change that does not fails).
-const BAKE: u32 = 7;
+const BAKE: u32 = 11;
 
 /// Whether the source has a triangle (fields.rs build_field bakes nothing otherwise).
 pub fn has_triangles(src: &FieldSrc) -> bool {

@@ -75,6 +75,9 @@ pub struct BakeOpts<'a> {
 /// one, outside or inside.
 pub const EMPTY_OUT: u32 = u32::MAX - 1;
 pub const EMPTY_IN: u32 = u32::MAX;
+/// An empty brick outside beside a brick that holds back shell (fields.rs `SHELL`): its floor is the level's less the
+/// shell's depth. Every id from EMPTY_NEAR up is an empty brick.
+pub const EMPTY_NEAR: u32 = u32::MAX - 2;
 
 /// A narrow-band bake: samples min + (i + ½)·h for i = 0 ..= 8·nb along each axis, in bricks of 8³ cells. A brick is
 /// stored where a triangle comes within the band of one of its 9³ samples (its 8³ and the next brick's first layer);

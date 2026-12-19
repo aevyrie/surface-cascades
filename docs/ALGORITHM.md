@@ -37,9 +37,14 @@ every cell a flat face cuts reads the face's own plane as its zero. Space behind
 already, so solids thicker than the slab keep their shape, and a sheet's front, where light and the camera arrive,
 stays where it is. Only a farther face's own prism counts, and only an opposite face's: the 45° round a face's edge
 would reach its neighbours' fronts (the floor under a box's bottom face), and a box's side faces hold the space just
-above its top in their prisms. A coarser level's sample takes the slab only beyond level 0's half diagonal from the surface, where level
+above its top in their prisms. The slab is level 0's at every level: a coarser level bounds level 0's field (the
+lookup reaches it only beyond level 0's band), so a solid that is thin only against the coarser voxel keeps its
+shape there. A coarser level's sample takes the slab only beyond level 0's half diagonal from the surface, where level
 0's nearest sample gives it the right side: nearer, a sample just inside a solid can read as outside and behind its
-face. A field with no slab anywhere keeps its exact empty-space floors; one with a slab lowers them by the slab's depth.
+face. A slab lies within its depth of the triangles, so only an empty brick beside a brick holding slab can be nearer
+to it than the level's empty-space floor: such bricks are marked (a page code of their own) and read the floor less
+the slab's depth, still going on to coarser levels. Every other empty brick keeps the exact floor, and the field's
+bounds are the mesh's grown by the slab's depth.
 A pixel whose offset point reads inside the field lies on a sheet's back (more than a quarter voxel deep) or on a
 widened thin solid's face, so its field lookups start the slab's depth, or that depth, farther out (`sdf_clip.wgsl`
 `shell_lift`, `view.wgsl` `px_bias`). Each ray sample reads a dense grid of the static distance at every fourth
