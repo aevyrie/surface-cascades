@@ -159,7 +159,17 @@ struct Level {
     /// the static instances' distance at dense sample j (world, centre (4j + 2)·h) at j mod DENSE (f16 bits, rounded
     /// towards zero); brick b holds samples 2b + {0, 1}³
     dense: Vec<u16>,
-    dense_dirty: bool,
+    /// the texture's layers (z from the window's corner, sample 2o + t at texel t) written since the last upload
+    dense_dirty: std::ops::Range<i32>,
+}
+
+impl Level {
+    /// Dense samples written for brick b: its texture layers are uploaded with the frame.
+    fn dense_written(&mut self, b: IVec3) {
+        let z = 2 * (b.z - self.o.map_or(0, |o| o.z));
+        let r = &mut self.dense_dirty;
+        *r = if r.is_empty() { z..z + 2 } else { r.start.min(z)..r.end.max(z + 2) };
+    }
 }
 
 /// What a dirty brick needs: a slot with these instances listed, or none (the centre's distance).
@@ -349,7 +359,7 @@ impl FieldGpu {
                     mpage: vec![EMPTY; (NB * NB * NB) as usize],
                     dirty_z: [u64::MAX; 2],
                     dense: vec![0; (DENSE * DENSE * DENSE) as usize],
-                    dense_dirty: true,
+                    dense_dirty: 0..DENSE,
                 })
                 .collect();
             s.uni.clip = [nl as f32, NB as f32, cfg.movers_in_clip as u32 as f32, CAP];
@@ -543,7 +553,7 @@ impl FieldGpu {
                         let j = 2 * d.b + IVec3::new(k as i32 & 1, (k as i32 >> 1) & 1, k as i32 >> 2);
                         lv.dense[dense_index(j)] = f16_bound(v);
                     }
-                    lv.dense_dirty = true;
+                    lv.dense_written(d.b);
                     brick
                 });
                 let w = &mut lv.page[e];
@@ -584,26 +594,26 @@ impl FieldGpu {
             for (li, lv) in clip.levels.iter_mut().enumerate() {
                 let o = lv.o.unwrap();
                 self.uni.clip_lv[li] = [lv.h, 8.0 * o.x as f32, 8.0 * o.y as f32, 8.0 * o.z as f32];
-                if lv.dense_dirty {
-                    lv.dense_dirty = false;
-                    // from the window's corner: texel t holds sample 2o + t
+                if !lv.dense_dirty.is_empty() {
+                    // the written layers, from the window's corner: texel t holds sample 2o + t
+                    let zs = std::mem::replace(&mut lv.dense_dirty, 0..0);
                     let n = DENSE as usize;
-                    let mut texels = vec![0u16; n * n * n];
+                    let mut texels = vec![0u16; n * n * zs.len()];
                     texels.par_chunks_mut(n * n).enumerate().for_each(|(z, layer)| {
                         for (i, t) in layer.iter_mut().enumerate() {
-                            *t = lv.dense[dense_index(2 * o + IVec3::new((i % n) as i32, (i / n) as i32, z as i32))];
+                            *t = lv.dense[dense_index(2 * o + IVec3::new((i % n) as i32, (i / n) as i32, zs.start + z as i32))];
                         }
                     });
                     queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: &clip.dense_tex,
                             mip_level: 0,
-                            origin: wgpu::Origin3d { x: 0, y: 0, z: (li * n) as u32 },
+                            origin: wgpu::Origin3d { x: 0, y: 0, z: (li * n) as u32 + zs.start as u32 },
                             aspect: wgpu::TextureAspect::All,
                         },
                         bytemuck::cast_slice(&texels),
                         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(2 * n as u32), rows_per_image: Some(n as u32) },
-                        wgpu::Extent3d { width: n as u32, height: n as u32, depth_or_array_layers: n as u32 },
+                        wgpu::Extent3d { width: n as u32, height: n as u32, depth_or_array_layers: zs.len() as u32 },
                     );
                 }
                 // the runs of written layers
@@ -804,6 +814,8 @@ impl Clip {
             let old = if force { None } else { lv.o };
             lv.o = Some(o2);
             if old != Some(o2) {
+                // every texel holds another sample now
+                lv.dense_dirty = 0..DENSE;
                 let n = IVec3::splat(NB);
                 for z in 0..NB {
                     for y in 0..NB {
@@ -854,7 +866,7 @@ impl Clip {
                 for (k, v) in ds.into_iter().enumerate() {
                     lv.dense[dense_index(2 * b + IVec3::new(k as i32 & 1, (k as i32 >> 1) & 1, k as i32 >> 2))] = f16_bound(v);
                 }
-                lv.dense_dirty = true;
+                lv.dense_written(b);
             }
         }
     }
