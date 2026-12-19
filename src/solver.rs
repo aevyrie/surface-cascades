@@ -392,18 +392,17 @@ pub struct LodParams {
     pub vis: u32,
     /// record which probes update (probe-age overlay)
     pub track_age: bool,
-    /// the camera's view frustum (view-limited ring entries)
-    pub view: Option<crate::rings::View>,
     /// GPU ms of the probe update passes (cascades, irradiance, near field; smoothed), when timestamps are available
     pub update_ms: Option<f64>,
     /// the GPU ms per frame the probe updates are given (GI_QUALITY_MS)
     pub budget_ms: f64,
-    /// the CPU ms per frame the probe rings snap the cells their windows took in (rings.rs `follow`; None: all at once)
-    pub ring_ms: Option<f64>,
 }
 
-/// CPU ms per frame for snapping the cells the probe rings' windows took in, when the frame's caller budgets it
-pub const RING_MS: f64 = 2.0;
+/// The frame's CPU budget for the work a camera move brings in, when the caller budgets it (the viewer, benchmarks):
+/// nominal ms on one thread, times the worker threads, shared by the probe rings' snaps (first) and the clipmap's
+/// dense-sample refinement (the rest). Counted in work (cells, bricks) at nominal costs, so the same camera path does
+/// the same work on a machine whatever its timing.
+pub const FRAME_CPU_MS: f64 = 4.0;
 
 pub struct CascadeGpu {
     pub info: CascadeInfo,
@@ -512,6 +511,8 @@ pub struct Solver {
     pub texel_budget: u64,
     /// the last ring follow's CPU ms: the rings' move and the new cells' snapping (rings.rs `follow`), its uploads
     pub ring_ms: (f64, f64),
+    /// texels of the probes the last budgeted ring follow snapped: their first update, taken from the frame's budget
+    fresh_texels: u64,
     /// frame-uniform LOD fields for this frame: (camera, R), (on, band, hit c0, -)
     pub lod_u: [[f32; 4]; 2],
     /// per level (total, active, updated) of the last update (HUD)
@@ -1018,6 +1019,7 @@ impl Solver {
             texel_ema: 0.0,
             texel_budget: 0,
             ring_ms: (0.0, 0.0),
+            fresh_texels: 0,
             lod_u: [[0.0; 4]; 2],
             lod_stats: Vec::new(),
             n_total,
@@ -1039,23 +1041,34 @@ impl Solver {
 
     /// Probe rings: move the stacks' windows with the camera (rings.rs) and upload what changed: the moved entries'
     /// slots (positions, normals), cell index, parent links and window origin, and the selection boxes.
-    fn follow_rings(&mut self, queue: &wgpu::Queue, cam: [f32; 3], view: Option<crate::rings::View>, budget_ms: Option<f64>) {
+    /// `us`: the nominal CPU µs the rings' snaps may take this frame (None: every cell they took in); the probes they
+    /// give take their texels from the frame's cascade budget first, the coarsest levels' first (rings.rs `follow`).
+    /// Returns the nominal µs taken.
+    pub fn follow_rings(&mut self, queue: &wgpu::Queue, cam: [f32; 3], view: Option<crate::rings::View>, us: Option<f64>) -> f64 {
+        self.ring_ms = (0.0, 0.0);
+        self.fresh_texels = 0;
+        self.rings.snapped = (0.0, 0);
         // the resets encode ran are done; ones it did not run (pipelines not ready) stay listed
         if self.reset_ran.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.reset_pending.clear();
         }
         self.n_reset = self.reset_pending.len() as u32;
         if self.rings.single || (self.rings_cam == Some(cam) && self.rings_view == view && !self.rings.pending()) {
-            return;
+            return 0.0;
         }
         self.rings_cam = Some(cam);
         self.rings_view = view;
         let c = bevy::math::Vec3::from_array(cam);
         let t0 = bevy::platform::time::Instant::now();
+        let probe_texels: Vec<u64> = self.cascades.iter().map(|c| c.info.r as u64 * c.info.r as u64).collect();
+        let budget = us.map(|us| crate::rings::SnapBudget { us, texels: self.texel_budget.max(MIN_TEXELS), probe_texels: &probe_texels });
         let (moved, relinked) = match &self.cpu_sdf {
-            Some(geo) => self.rings.follow(geo, c, view, budget_ms),
+            Some(geo) => self.rings.follow(geo, c, view, budget),
             None => (vec![], vec![]),
         };
+        if us.is_some() {
+            self.fresh_texels = self.rings.snapped.1;
+        }
         let t1 = bevy::platform::time::Instant::now();
         let n = self.n_total as u64;
         let nls = self.rings.nls;
@@ -1126,6 +1139,7 @@ impl Solver {
         }
         queue.write_buffer(&self.entries_u, 0, bytemuck::bytes_of(&self.lx));
         self.ring_ms = ((t1 - t0).as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3);
+        self.rings.snapped.0
     }
 
     /// Decide this frame's update: a full update when LOD is off, on the first LOD frame and
@@ -1134,8 +1148,6 @@ impl Solver {
     /// and lookups read coarse levels with LOD off too (the irradiance fallback). Uploads the work list and per-pass
     /// uniforms.
     pub fn prepare(&mut self, queue: &wgpu::Queue, bounce: bool, light_on: bool, lp: &LodParams) {
-        self.ring_ms = (0.0, 0.0);
-        self.follow_rings(queue, lp.cam, lp.view, lp.ring_ms);
         let nl = self.cascades.len();
         let want = lp.on && nl > 1;
         let key = (bounce, light_on);
@@ -1198,7 +1210,8 @@ impl Solver {
             _ if self.texel_budget == 0 || lp.update_ms.is_none() || self.casc_pipe_b.is_some() => self.texel_budget = nominal,
             _ => {}
         }
-        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, Some(self.texel_budget));
+        // the probes the rings snapped this frame were given their texels first (follow_rings)
+        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, Some(if self.fresh_texels > 0 { self.texel_budget.saturating_sub(self.fresh_texels).max(MIN_TEXELS) } else { self.texel_budget }));
         self.texel_ema += (w.texels as f64 - self.texel_ema) * if self.texel_ema == 0.0 { 1.0 } else { 0.05 };
         queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
         for (i, c) in self.cascades.iter_mut().enumerate() {

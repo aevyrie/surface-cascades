@@ -55,9 +55,9 @@ widened thin solid's face, so its field lookups start the slab's depth, or that 
 voxel (less its interpolation error, a bound) together with its brick's page, and steps on the larger bound: the
 dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. A fill (the first, and the bricks a scrolling window takes in)
 sets the dense samples of a brick whose centre lies at least three dense-sample reaches plus the band from any surface
-to bounds from that centre's distance, and the following frames replace them with exact distances, 4 ms a frame
-(clipmap.rs `refine`): the latest fill's first, the first fill's from the finest level's bricks nearest the camera.
-Scripted runs other than benchmarks refine them on the frame of the fill. Primary visibility is
+to bounds from that centre's distance, and the following frames replace them with exact distances within the frame's
+CPU budget (below, Probe rings), the coarsest level's bricks first, each level's nearest the camera when filled first
+(clipmap.rs `refine`). Scripted runs other than benchmarks refine them on the frame of the fill. Primary visibility is
 exact: the raster G-buffer for meshes, moving ones drawn from their own triangles at the current pose, skinned ones
 skinned in the vertex stage (analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A pixel's surface point
 and shading normal are the mesh's: its position and interpolated vertex normal.
@@ -198,9 +198,15 @@ Stacks are added until a box reaches across the scene; a scene within K·s₀ is
 Each level of a stack stores probes in a window of its cells around the camera: the box, its band and a cell of
 trilinear support at level 0, a parent cell wider per level up (every probe's parents are stored), plus two cells of
 slack. The window moves by whole cells when the camera is more than two base cells (at least ¾ of its own cell) off
-its centre; an axis it spans whole stays put. The cells a move takes in are snapped 2 ms of CPU time a frame, the
-finest levels' first, and have no probe until then (they enter outside every box a lookup reads); scripted runs
-snap them on the frame of the move. Each (stack, level) pair thus holds about (2K)² × surface density
+its centre; an axis it spans whole stays put. The cells a move takes in are snapped within one budget a frame, the
+coarsest levels' first, and have no probe until then: they enter outside every box a lookup reads, and a lookup where
+a level has no probe falls back to the coarser levels. The budget is CPU work, 4 ms a frame per worker thread at
+nominal costs (counted in cells and bricks, so a camera path does the same work on a machine whatever its timing),
+which the snaps take first, then the clipmap's bricks a scroll took in (a level keeps its window from before the
+scroll until they are all in, docs/plans/instance-fields.md), then its refinement (Geometry); and GPU texels, the cascade budget
+(Scheduling and time), which a snapped probe's first update takes first. Under fast motion both go to the coarse levels, and
+the fine ones fill in as the camera slows; a cell that leaves its window before its turn is never snapped. Scripted
+runs other than benchmarks snap every cell on the frame of the move. Each (stack, level) pair thus holds about (2K)² × surface density
 probes with the same texel count, so probe memory, the probe count the scheduler walks and the cascade passes grow
 with the number of stacks, log₂(scene size / K·s₀), not with the scene's area.
 

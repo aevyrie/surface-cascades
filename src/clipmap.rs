@@ -147,6 +147,11 @@ struct Level {
     h: f32,
     /// window origin (world bricks)
     o: Option<IVec3>,
+    /// the origin of the window the GPU reads (its pages and dense texture): `o` once every brick the scrolls took in is
+    /// filled (Clip::staged), until then the window before them
+    shown: Option<IVec3>,
+    /// bricks a scroll took in still waiting in Clip::pending
+    n_pending: usize,
     /// the origin of a window that holds every static instance: the level stays there
     pinned: Option<IVec3>,
     /// per page (toroidal: world brick b at b mod NB, x fastest), the static instances: their pool slot, or NO_SLOT
@@ -166,10 +171,27 @@ struct Level {
 impl Level {
     /// Dense samples written for brick b: its texture layers are uploaded with the frame.
     fn dense_written(&mut self, b: IVec3) {
-        let z = 2 * (b.z - self.o.map_or(0, |o| o.z));
+        let z = (2 * (b.z - self.shown.or(self.o).map_or(0, |o| o.z))).rem_euclid(DENSE);
         let r = &mut self.dense_dirty;
-        *r = if r.is_empty() { z..z + 2 } else { r.start.min(z)..r.end.max(z + 2) };
+        *r = if r.start >= r.end { z..z + 2 } else { r.start.min(z)..r.end.max(z + 2) };
     }
+}
+
+/// A filled brick of a window not yet shown: its static page word (its slot, if any, composited already), dense
+/// samples, and the centre's nearest instance when they are rough.
+struct Staged {
+    w: u32,
+    ds: [f32; 8],
+    rough: Option<usize>,
+}
+
+/// A brick a scroll took in, waiting for the frame's budget: coarse levels first, each level's bricks nearest the
+/// camera (when they entered) first.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Pending {
+    li: usize,
+    near: std::cmp::Reverse<u32>,
+    b: [i32; 3],
 }
 
 /// What a dirty brick needs: a slot with these instances listed, or none (the centre's distance).
@@ -216,9 +238,12 @@ struct Clip {
     marks: Vec<u32>,
     /// update cost since the last report: frames, CPU ms (sum, max), bricks dirty, bricks composited
     stats: (u32, f64, f64, usize, usize),
-    /// empty bricks of the first fill whose dense samples are still bounds from their centre (classify `rough`): level,
-    /// world brick, the centre's nearest instance; refined a few ms a frame, the last first
-    rough: Vec<(usize, IVec3, usize)>,
+    /// empty bricks whose dense samples are still bounds from their centre, refined a budget a frame (Rough)
+    rough: std::collections::BinaryHeap<Rough>,
+    /// bricks scrolls took in, filled a budget a frame (prepare)
+    pending: std::collections::BinaryHeap<Pending>,
+    /// filled bricks of windows not yet shown (their pages hold the bricks they replace until then), by level and brick
+    staged: std::collections::BTreeMap<(usize, [i32; 3]), Staged>,
 }
 
 pub struct FieldGpu {
@@ -354,6 +379,8 @@ impl FieldGpu {
                 .map(|l| Level {
                     h: cfg.h0 * 2f32.powi(l as i32),
                     o: None,
+                    shown: None,
+                    n_pending: 0,
                     pinned: holding_window(cfg.h0 * 2f32.powi(l as i32), cfg.world),
                     page: vec![empty_page(0.0); (NB * NB * NB) as usize],
                     mpage: vec![EMPTY; (NB * NB * NB) as usize],
@@ -389,11 +416,13 @@ impl FieldGpu {
                 overflow: 0,
                 marks: vec![u32::MAX; (NB * NB * NB) as usize * nl],
                 stats: (0, 0.0, 0.0, 0, 0),
-                rough: vec![],
+                rough: Default::default(),
+                pending: Default::default(),
+                staged: Default::default(),
             });
             s.lib = Some(lib);
             // initial poses and every brick around the start camera
-            let budget = !crate::render::HEADLESS.load(std::sync::atomic::Ordering::Relaxed);
+            let budget = (!crate::render::HEADLESS.load(std::sync::atomic::Ordering::Relaxed)).then_some(0.0);
             s.prepare(device, queue, &SceneTime { time_ms: 0.0, light_on: true, poses: vec![], joints: vec![] }, cfg.cam0, true, budget);
             let (pages, used, cap) = s.clip_mem_mb().unwrap();
             println!("SDF clipmap memory: page table {pages:.1} MB, brick pool {used:.1} of {cap:.1} MB in use ({})", s.last);
@@ -409,7 +438,11 @@ impl FieldGpu {
     }
 
     /// Per frame, before the solver: mesh-mover poses; the clipmap's window scrolls and the bricks to recomposite.
-    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &SceneTime, cam: Vec3, force: bool, budget: bool) {
+    /// `budget_us`: the frame's CPU budget for the clipmap (solver::FRAME_CPU_MS, at nominal costs): the bricks scrolls
+    /// took in first (CLASSIFY_US each, staged until a level's are all in, the GPU reading its window from before), then the
+    /// rough dense samples' refinement (REFINE_US each). None: every brick on the frame it enters, every fill's dense
+    /// samples refined at once (fills classify rough only on the first).
+    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &SceneTime, cam: Vec3, force: bool, budget_us: Option<f64>) {
         let Some(lib) = self.lib.clone() else { return };
         // mesh movers -> instances (+ the direct-evaluation uniform block); moved movers' old and new spheres
         let mut moved: Vec<(Vec3, f32)> = vec![];
@@ -491,13 +524,93 @@ impl FieldGpu {
             if !clip.movers_in_clip {
                 moved.clear();
             }
-            let dirty = clip.dirty_bricks(cam, &moved, force);
+            let mut dirty = clip.dirty_bricks(cam, &moved, force);
             // the first fill, and with a budget every fill, leaves the empty bricks far from the surface with rough dense
             // samples (classify), refined over the next frames
             if force {
                 clip.rough.clear();
+                clip.pending.clear();
+                for lv in &mut clip.levels {
+                    lv.n_pending = 0;
+                }
             }
-            let classes: Vec<_> = dirty.par_iter().map(|d| clip.classify(&lib, &rigid, d, force || budget)).collect();
+            let mut us_left = budget_us.unwrap_or(0.0);
+            if budget_us.is_some() && !force {
+                // the bricks a scroll took in (their static part: only those are) wait their turn; movers' now
+                let (now, later): (Vec<Dirty>, Vec<Dirty>) = dirty.into_iter().partition(|d| !d.stat);
+                for d in later {
+                    let d2 = (brick_centre(d.b, clip.levels[d.li].h) - cam).length_squared();
+                    clip.pending.push(Pending { li: d.li, near: std::cmp::Reverse(d2.to_bits()), b: d.b.to_array() });
+                    clip.levels[d.li].n_pending += 1;
+                }
+                dirty = now;
+                let mut listed: std::collections::HashSet<(usize, IVec3)> = dirty.iter().map(|d| (d.li, d.b)).collect();
+                // a level whose scrolls' bricks are all filled shows its window: their pages replace those of the bricks
+                // that left (freeing their slots), and their movers' pages are filled with this frame's
+                for li in 0..clip.levels.len() {
+                    let key = |b: [i32; 3]| (li, b);
+                    let staged: Vec<([i32; 3], Staged)> = if clip.levels[li].n_pending == 0 {
+                        let keys: Vec<[i32; 3]> = clip.staged.range(key([i32::MIN; 3])..=key([i32::MAX; 3])).map(|(k, _)| k.1).collect();
+                        keys.into_iter().map(|b| (b, clip.staged.remove(&key(b)).unwrap())).collect()
+                    } else {
+                        vec![]
+                    };
+                    if staged.is_empty() {
+                        continue;
+                    }
+                    let lv = &mut clip.levels[li];
+                    let o = lv.o.unwrap();
+                    for (b, st) in staged {
+                        let b = IVec3::from_array(b);
+                        if (b - o).cmplt(IVec3::ZERO).any() || (b - o).cmpge(IVec3::splat(NB)).any() {
+                            // a later scroll took it out again
+                            if st.w & NO_SLOT == 0 {
+                                clip.free.push(st.w & !LIGHT);
+                            }
+                            continue;
+                        }
+                        let e = page_index(b);
+                        for w in [lv.page[e], lv.mpage[e]] {
+                            if w & NO_SLOT == 0 {
+                                clip.free.push(w & !LIGHT);
+                            }
+                        }
+                        lv.page[e] = st.w;
+                        lv.mpage[e] = EMPTY;
+                        let zbit = 1u64 << b.z.rem_euclid(NB);
+                        lv.dirty_z[0] |= zbit;
+                        lv.dirty_z[1] |= zbit;
+                        for (k, v) in st.ds.into_iter().enumerate() {
+                            lv.dense[dense_index(2 * b + IVec3::new(k as i32 & 1, (k as i32 >> 1) & 1, k as i32 >> 2))] = f16_bound(v);
+                        }
+                        if let Some(k) = st.rough {
+                            let d2 = (brick_centre(b, lv.h) - cam).length_squared();
+                            clip.rough.push(Rough { li, near: std::cmp::Reverse(d2.to_bits()), b: b.to_array(), k });
+                        }
+                        if listed.insert((li, b)) {
+                            dirty.push(Dirty { li, b, stat: false });
+                        }
+                    }
+                    lv.shown = lv.o;
+                    lv.dense_dirty = 0..DENSE;
+                }
+                let n = (us_left / CLASSIFY_US) as usize;
+                us_left -= n.min(clip.pending.len()) as f64 * CLASSIFY_US;
+                for p in std::iter::from_fn(|| clip.pending.pop()).take(n).collect::<Vec<_>>() {
+                    let (lv, b) = (&mut clip.levels[p.li], IVec3::from_array(p.b));
+                    lv.n_pending -= 1;
+                    // one a later scroll took out again is passed by
+                    let inside = lv.o.is_some_and(|o| (b - o).cmpge(IVec3::ZERO).all() && (b - o).cmplt(IVec3::splat(NB)).all());
+                    if inside {
+                        if !listed.insert((p.li, b)) {
+                            dirty.iter_mut().find(|d| d.li == p.li && d.b == b).unwrap().stat = true;
+                        } else {
+                            dirty.push(Dirty { li: p.li, b, stat: true });
+                        }
+                    }
+                }
+            }
+            let classes: Vec<_> = dirty.par_iter().map(|d| clip.classify(&lib, &rigid, d, force || budget_us.is_some())).collect();
             if clip.pool.is_none() {
                 // capacity: twice what the start needs, at least 8192 bricks, whole 64 × 64 layers
                 let need = classes.iter().map(|c| matches!(c.0, Some((Brick::Band(..), _))) as u32 + !c.1.is_empty() as u32).sum::<u32>();
@@ -517,8 +630,37 @@ impl FieldGpu {
             }
             let (mut n_band, n_dirty, mut refined) = (0, dirty.len(), String::new());
             for (d, (stat, movers, rough)) in dirty.into_iter().zip(classes) {
+                // with a budget, a brick of a window not yet shown is staged: its page still holds the brick it replaces
+                let o = clip.levels[d.li].shown;
+                if budget_us.is_some() && !force && o.is_some_and(|o| (d.b - o).cmplt(IVec3::ZERO).any() || (d.b - o).cmpge(IVec3::splat(NB)).any()) {
+                    let Some((brick, ds)) = stat else { continue };
+                    if let Some(old) = clip.staged.remove(&(d.li, d.b.to_array())) {
+                        if old.w & NO_SLOT == 0 {
+                            clip.free.push(old.w & !LIGHT);
+                        }
+                    }
+                    let mut w = EMPTY;
+                    match brick {
+                        Brick::Empty(dc) => w = empty_page(dc),
+                        Brick::Band(dc, list, light) => match clip.free.pop() {
+                            Some(slot) => {
+                                w = slot | if light { LIGHT } else { 0 };
+                                clip.jobs.push([d.b.x, d.b.y, d.b.z, d.li as i32, slot as i32, clip.lists.len() as i32, list.len() as i32, 0]);
+                                clip.lists.extend(list);
+                                n_band += 1;
+                            }
+                            None => {
+                                clip.overflow += 1;
+                                w = empty_page(dc);
+                            }
+                        },
+                    }
+                    clip.staged.insert((d.li, d.b.to_array()), Staged { w, ds, rough });
+                    continue;
+                }
                 if let Some(k) = rough {
-                    clip.rough.push((d.li, d.b, k));
+                    let d2 = (brick_centre(d.b, clip.levels[d.li].h) - cam).length_squared();
+                    clip.rough.push(Rough { li: d.li, near: std::cmp::Reverse(d2.to_bits()), b: d.b.to_array(), k });
                 }
                 let lv = &mut clip.levels[d.li];
                 let e = page_index(d.b);
@@ -574,25 +716,27 @@ impl FieldGpu {
                 }
                 put(movers, &mut lv.mpage[e]);
             }
-            if force {
-                // the finest levels' first, each level's nearest the camera first (from the end)
-                let key = |&(li, b, _): &(usize, IVec3, usize), lvs: &[Level]| (li, (brick_centre(b, lvs[li].h) - cam).length_squared());
-                let lvs = &clip.levels;
-                clip.rough.sort_by(|a, b| key(b, lvs).partial_cmp(&key(a, lvs)).unwrap());
-            }
             // without a budget (scripted runs: shots, gates, timings) they are refined at once, so their frames are the
-            // same on any machine; with one, a few ms a frame from the next frame on, the latest fill's first
-            if !budget && !clip.rough.is_empty() {
-                let t1 = bevy::platform::time::Instant::now();
-                let n = clip.rough.len();
-                clip.refine(&lib, f64::INFINITY);
-                refined = format!(" ({n} bricks' rough dense samples refined in {:.0} ms)", t1.elapsed().as_secs_f64() * 1e3);
-            } else if budget && !force {
-                clip.refine(&lib, ROUGH_MS);
+            // same on any machine; with one, `budget` bricks a frame from the next frame on (Rough's order)
+            match budget_us {
+                None if !clip.rough.is_empty() => {
+                    let t1 = bevy::platform::time::Instant::now();
+                    let n = clip.rough.len();
+                    clip.refine(&lib, usize::MAX);
+                    refined = format!(" ({n} bricks' rough dense samples refined in {:.0} ms)", t1.elapsed().as_secs_f64() * 1e3);
+                }
+                Some(_) if !force => clip.refine(&lib, (us_left.max(0.0) / REFINE_US) as usize),
+                _ => {}
             }
             let nl = clip.levels.len();
             for (li, lv) in clip.levels.iter_mut().enumerate() {
-                let o = lv.o.unwrap();
+                // a level whose scrolls' bricks are all in (none staged: their own frame, or none to fill) shows its window
+                // (every dense texel holds another sample)
+                if lv.n_pending == 0 && lv.shown != lv.o && clip.staged.range((li, [i32::MIN; 3])..=(li, [i32::MAX; 3])).next().is_none() {
+                    lv.shown = lv.o;
+                    lv.dense_dirty = 0..DENSE;
+                }
+                let o = lv.shown.unwrap();
                 self.uni.clip_lv[li] = [lv.h, 8.0 * o.x as f32, 8.0 * o.y as f32, 8.0 * o.z as f32];
                 if !lv.dense_dirty.is_empty() {
                     // the written layers, from the window's corner: texel t holds sample 2o + t
@@ -726,9 +870,25 @@ const CAP: f32 = 10.0;
 /// from a dense sample to the farthest of the brick's voxels nearest it (the 9³ voxels split in 2³ blocks around the
 /// samples: at most 2½ voxels per axis)
 const DENSE_REACH: f32 = 4.3302;
-/// CPU time a frame for refining the first fill's rough dense samples (Clip::rough), and the bricks refined at once
-const ROUGH_MS: f64 = 4.0;
+/// bricks refined at once (in parallel)
 const ROUGH_CHUNK: usize = 256;
+/// Nominal CPU cost of filling one brick a scroll took in, µs on one thread (classify with rough dense samples, and
+/// its page)
+pub const CLASSIFY_US: f64 = 15.0;
+/// Nominal CPU cost of refining one brick's rough dense samples, µs on one thread (the frame's budget is counted in
+/// bricks at this cost, solver::FRAME_CPU_MS)
+pub const REFINE_US: f64 = 7.0;
+
+/// An empty brick whose dense samples are still bounds from its centre (classify `rough`), refined coarse levels
+/// first, each level's bricks nearest the camera (when they were filled) first: level, the order of its squared
+/// distance's bits (positive floats order as their bits), world brick, the centre's nearest instance.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Rough {
+    li: usize,
+    near: std::cmp::Reverse<u32>,
+    b: [i32; 3],
+    k: usize,
+}
 
 /// A brick to recomposite: its level, world brick, and whether its static instances are (else only its movers).
 struct Dirty {
@@ -814,8 +974,6 @@ impl Clip {
             let old = if force { None } else { lv.o };
             lv.o = Some(o2);
             if old != Some(o2) {
-                // every texel holds another sample now
-                lv.dense_dirty = 0..DENSE;
                 let n = IVec3::splat(NB);
                 for z in 0..NB {
                     for y in 0..NB {
@@ -852,12 +1010,13 @@ impl Clip {
         out
     }
 
-    /// Refines rough dense samples (`rough`) for about `ms` of CPU time, in chunks of ROUGH_CHUNK bricks; a brick its
+    /// Refines the rough dense samples of up to n bricks (`rough`, in its order), in chunks of ROUGH_CHUNK; a brick its
     /// level's window has left meanwhile is passed by (its samples are another brick's now, or will be).
-    fn refine(&mut self, lib: &FieldLib, ms: f64) {
-        let t0 = bevy::platform::time::Instant::now();
-        while !self.rough.is_empty() && t0.elapsed().as_secs_f64() * 1e3 < ms {
-            let chunk = self.rough.split_off(self.rough.len().saturating_sub(ROUGH_CHUNK));
+    fn refine(&mut self, lib: &FieldLib, mut n: usize) {
+        while !self.rough.is_empty() && n > 0 {
+            let m = ROUGH_CHUNK.min(n);
+            n -= m;
+            let chunk: Vec<(usize, IVec3, usize)> = std::iter::from_fn(|| self.rough.pop()).take(m).map(|r| (r.li, IVec3::from_array(r.b), r.k)).collect();
             let holds = |li: usize, b: IVec3| self.levels[li].o.is_some_and(|o| (b - o).cmpge(IVec3::ZERO).all() && (b - o).cmplt(IVec3::splat(NB)).all());
             let ds: Vec<Option<[f32; 8]>> = chunk.par_iter().map(|&(li, b, k)| holds(li, b).then(|| self.dense_samples(lib, li, b, Some(k)))).collect();
             for (&(li, b, _), ds) in chunk.iter().zip(ds) {

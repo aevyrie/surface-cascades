@@ -183,19 +183,31 @@ fn prepare_gi(
     }
 
     let st = f.scene_time();
-    // CPU work a move brings in (probe-ring snaps, clipmap dense samples) spread over frames in a time budget, as the
-    // viewer does it; scripted runs other than benchmarks do it all on the frame that needs it (the same frames on any
-    // machine)
+    // The work a move brings in (probe-ring snaps, clipmap dense samples) spread over frames in one CPU budget
+    // (solver::FRAME_CPU_MS), as the viewer does it; scripted runs other than benchmarks do it all on the frame that
+    // needs it (the same frames on any machine).
     let budgeted = !HEADLESS.load(std::sync::atomic::Ordering::Relaxed) || f.bench != 0;
+    let mut cpu_us = budgeted.then(|| crate::solver::FRAME_CPU_MS * 1e3 * rayon::current_num_threads() as f64);
+    if !f.freeze {
+        // probe rings to the camera: their snaps first, the coarsest levels' first
+        let view = crate::rings::View { eye: f.eye, fw: f.fw, rt: f.rt, up: f.up, tan_h: f.tan_h, aspect: f.res.x as f32 / f.res.y.max(1) as f32 };
+        let taken = gi.solver.follow_rings(&queue, f.eye.to_array(), Some(view), cpu_us);
+        if let Some(us) = cpu_us.as_mut() {
+            *us -= taken;
+        }
+        let (snap, up) = gi.solver.ring_ms;
+        gi.timer.cpu("ring follow", snap);
+        gi.timer.cpu("ring upload", up);
+    }
     {
-        // clipmap scroll to the camera, mesh-mover poses (before the solver: its schedule reads which movers moved)
+        // clipmap scroll to the camera, mesh-mover poses (before the solver: its schedule reads which movers moved);
+        // the bricks its scrolls took in, then its dense-sample refinement, take what the rings left of the budget
         let t0 = bevy::platform::time::Instant::now();
-        gi.solver.fields.prepare(wdev, &queue, &st, f.eye, false, budgeted);
+        gi.solver.fields.prepare(wdev, &queue, &st, f.eye, false, cpu_us.map(|us| us.max(0.0)));
         gi.timer.cpu("clipmap", t0.elapsed().as_secs_f64() * 1e3);
     }
     if !f.freeze {
         let lp = crate::solver::LodParams {
-            view: Some(crate::rings::View { eye: f.eye, fw: f.fw, rt: f.rt, up: f.up, tan_h: f.tan_h, aspect: f.res.x as f32 / f.res.y.max(1) as f32 }),
             on: f.lod,
             cam: f.eye.to_array(),
             r: f.lod_r,
@@ -205,7 +217,6 @@ fn prepare_gi(
             hit_c0: f.lod_hit_c0,
             track_age: f.probe_age && f.probes >= 0,
             budget_ms: f.gi_ms as f64,
-            ring_ms: budgeted.then_some(crate::solver::RING_MS),
             update_ms: if f.fixed_budget {
                 None
             } else {
@@ -216,11 +227,7 @@ fn prepare_gi(
         };
         let t0 = bevy::platform::time::Instant::now();
         gi.solver.prepare(&queue, f.bounce, f.light_on, &lp);
-        let ms = t0.elapsed().as_secs_f64() * 1e3;
-        let (snap, up) = gi.solver.ring_ms;
-        gi.timer.cpu("ring follow", snap);
-        gi.timer.cpu("ring upload", up);
-        gi.timer.cpu("schedule", ms - snap - up);
+        gi.timer.cpu("schedule", t0.elapsed().as_secs_f64() * 1e3);
     }
     if f.probe_age && f.probes >= 0 {
         gi.solver.upload_age(&queue);

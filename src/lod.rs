@@ -32,7 +32,9 @@
 //! slices compete for a budget of texels (`schedule`); an entry whose due slices are admitted ticks, the others wait,
 //! so under load an entry's periods stretch as a whole and the same slice of every probe still updates on the same
 //! tick. Fresh probes (new cells, newly active) and the texels a moving object reaches (on their phase) always run:
-//! fresh probes' seam codes and history are invalid until they trace, and their readers merge them. Probes that became
+//! fresh probes' seam codes and history are invalid until they trace, and their readers merge them. A budgeted ring follow
+//! (solver follow_rings) gives the probes it snaps their texels first and the rest goes to the schedule, so new cells
+//! stay within it (one cell a frame at least). Probes that became
 //! needed again come next (held until admitted, finer levels first), then the slices queued in the wake lists (an
 //! entry's demand is as many slices as its slot held when last read back, `wake_dem`; over the budget the entries share
 //! what is left in proportion to their demand), then the entries' periodic sets, stalest first (finer levels first among equals); an entry left out for
