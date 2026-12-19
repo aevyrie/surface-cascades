@@ -190,6 +190,17 @@ pub struct Lod {
     still: u32,
 }
 
+/// A moving object at one pose (ClipFields::moved): its bounding sphere (centre, radius) and its box (centre, unit
+/// axes, half extents), both holding it.
+#[derive(Clone, Copy, Debug)]
+pub struct MovedPose {
+    pub c: [f32; 3],
+    pub r: f32,
+    pub bc: [f32; 3],
+    pub ax: [[f32; 3]; 3],
+    pub h: [f32; 3],
+}
+
 /// Per-frame work: per level a segment (offset, count) of (slice << 2 | needed << 1 | fresh) entries in `list` (slice
 /// = probe · slices per probe + slice; level 0 has one per probe), then per level a segment of sub-unit entries
 /// (sub-unit << 2 | needed << 1 | fresh; sub-unit = probe · sub-units per probe + sub-unit, of SUB_TEXELS texels),
@@ -333,14 +344,14 @@ impl Lod {
         }
     }
 
-    /// Moving objects this frame: per object a sphere holding it at this frame's pose and the last frame's (its bounding
-    /// sphere grown by how far any of its points moved). Every sub-unit of every active probe with a texel whose ray
-    /// over its interval [start, end) can meet one (within MOVED_TOL) updates this frame (`schedule`), and so does
-    /// the near field (inside its interval's start) of a probe it reaches. The seams a texel traces at its interval's
+    /// Moving objects this frame: per object its bounds at the last frame's pose and at this frame's (MovedPose). Every
+    /// sub-unit of every active probe with a texel whose ray over its interval [start, end) can meet one (within
+    /// MOVED_TOL: its sphere and its box) updates this frame (`schedule`), and so does the near field (inside its
+    /// interval's start) of a probe it reaches. The seams a texel traces at its interval's
     /// ends (to its parents' starts, for its children) are a probe spacing long: a moving object there reaches the
     /// texel through the change rule, as a parent's change does. Call after `update_active`, before `schedule`.
-    pub fn mark_moved(&mut self, spheres: &[([f32; 3], f32)]) {
-        if spheres.is_empty() {
+    pub fn mark_moved(&mut self, poses: &[MovedPose]) {
+        if poses.is_empty() {
             return;
         }
         let stamp = self.frame + 1;
@@ -360,10 +371,10 @@ impl Lod {
             // chunks within reach of any sphere from the rays' ends (probes lie within their cells), each scanned once
             let reach = sh.end + MOVED_TOL + g.s;
             let lo: Vec<i64> = (0..3)
-                .map(|a| spheres.iter().map(|&(c, r)| ((c[a] - r - reach - g.min[a]) / g.cs).floor()).fold(f32::INFINITY, f32::min).max(0.0) as i64)
+                .map(|a| poses.iter().map(|m| ((m.c[a] - m.r - reach - g.min[a]) / g.cs).floor()).fold(f32::INFINITY, f32::min).max(0.0) as i64)
                 .collect();
             let hi: Vec<i64> = (0..3)
-                .map(|a| (spheres.iter().map(|&(c, r)| ((c[a] + r + reach - g.min[a]) / g.cs).floor()).fold(f32::NEG_INFINITY, f32::max) as i64).min(g.cd[a] as i64 - 1))
+                .map(|a| (poses.iter().map(|m| ((m.c[a] + m.r + reach - g.min[a]) / g.cs).floor()).fold(f32::NEG_INFINITY, f32::max) as i64).min(g.cd[a] as i64 - 1))
                 .collect();
             for cz in lo[2]..=hi[2] {
                 for cy in lo[1]..=hi[1] {
@@ -375,15 +386,23 @@ impl Lod {
                                 continue;
                             }
                             let b0 = k * spp;
-                            for &(c, rad) in spheres {
-                                let rr = rad + MOVED_TOL;
+                            for m in poses {
+                                let rr = m.r + MOVED_TOL;
                                 // the sphere's centre from the probe
-                                let v = sub(c, g.pos[k]);
+                                let v = sub(m.c, g.pos[k]);
                                 let d = dot(v, v).sqrt();
                                 if d - rr >= sh.end {
                                     continue;
                                 }
-                                if d - rr < sh.start {
+                                // the probe in the box's frame, and the box grown by the tolerance
+                                let o: [f32; 3] = std::array::from_fn(|a| dot(sub(g.pos[k], m.bc), m.ax[a]));
+                                let he: [f32; 3] = std::array::from_fn(|a| m.h[a] + MOVED_TOL);
+                                let out: [f32; 3] = std::array::from_fn(|a| (o[a].abs() - he[a]).max(0.0));
+                                let box_d = dot(out, out).sqrt();
+                                if box_d >= sh.end {
+                                    continue;
+                                }
+                                if (d - rr).max(box_d) < sh.start {
                                     // within the probe's near field (cascade -1 of a coarse probe, near_field.wgsl)
                                     g.near_forced[k] = stamp;
                                     if d + rr < sh.start {
@@ -393,10 +412,27 @@ impl Lod {
                                 // the angle about the centre's direction within which a ray can pass within rr of it
                                 let lim = if d > rr { (rr / d).asin() } else { pi };
                                 let un = if d > 0.0 { [v[0] / d, v[1] / d, v[2] / d] } else { [0.0, 0.0, 1.0] };
+                                // the ray over [start, end] meets the sphere and the box (slabs)
                                 let test = |j: usize| {
                                     let w = sh.dirs[j];
                                     let r1 = axpy(v, w, dot(v, w).clamp(sh.start, sh.end));
-                                    dot(r1, r1) < rr * rr
+                                    if dot(r1, r1) >= rr * rr {
+                                        return false;
+                                    }
+                                    let (mut t0, mut t1) = (sh.start, sh.end);
+                                    for a in 0..3 {
+                                        let wa = dot(w, m.ax[a]);
+                                        if wa.abs() < 1e-8 {
+                                            if o[a].abs() > he[a] {
+                                                return false;
+                                            }
+                                            continue;
+                                        }
+                                        let (ta, tb) = ((-he[a] - o[a]) / wa, (he[a] - o[a]) / wa);
+                                        t0 = t0.max(ta.min(tb));
+                                        t1 = t1.min(ta.max(tb));
+                                    }
+                                    t0 <= t1
                                 };
                                 for su in 0..upl {
                                     if !near_cone(sh.cones[su], un, lim) {

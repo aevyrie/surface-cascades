@@ -220,9 +220,20 @@ pub struct FieldGpu {
     movers: Vec<MeshMover>,
     clip: Option<Clip>,
     pub last: String,
-    /// the movers that moved this frame (prepare): per mover a sphere holding it at this frame's pose and the last
-    /// frame's (its bounding sphere grown by how far it moved; where it turned on or off, the sphere at the pose it has)
-    pub moved: Vec<([f32; 3], f32)>,
+    /// the movers that moved this frame (prepare): per mover its bounds at the last frame's pose and at this frame's
+    /// (where it turned on or off, at the pose it has)
+    pub moved: Vec<crate::lod::MovedPose>,
+}
+
+/// A mover's bounds at a pose (rigid: rotation `rot`, then translation `pos`): its bounding sphere and its box.
+fn moved_pose(f: &crate::fields::Field, rot: Mat3, pos: Vec3) -> crate::lod::MovedPose {
+    crate::lod::MovedPose {
+        c: (rot * f.ctr + pos).to_array(),
+        r: f.rad,
+        bc: (rot * (0.5 * (f.lo + f.hi)) + pos).to_array(),
+        ax: [rot.x_axis.to_array(), rot.y_axis.to_array(), rot.z_axis.to_array()],
+        h: (0.5 * (f.hi - f.lo)).to_array(),
+    }
 }
 
 fn rot_key(r: Mat3) -> [f32; 9] {
@@ -409,11 +420,16 @@ impl FieldGpu {
                         let wc0 = rot0 * c + pos0;
                         let dr = (p.rot - rot0).to_cols_array().iter().map(|x| x * x).sum::<f32>().sqrt();
                         disp = if on0 && p.on { (wc - wc0).length() + r * dr } else { f32::MIN_POSITIVE };
-                        self.moved.push((if p.on { wc } else { wc0 }.to_array(), r + disp));
+                        if on0 {
+                            self.moved.push(moved_pose(f, rot0, pos0));
+                        }
+                        if p.on {
+                            self.moved.push(moved_pose(f, p.rot, p.pos));
+                        }
                     }
                     _ if p.on => {
                         disp = f32::MIN_POSITIVE;
-                        self.moved.push((wc.to_array(), r));
+                        self.moved.push(moved_pose(f, p.rot, p.pos));
                     }
                     _ => {}
                 }
