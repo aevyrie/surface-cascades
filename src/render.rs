@@ -183,10 +183,14 @@ fn prepare_gi(
     }
 
     let st = f.scene_time();
+    // CPU work a move brings in (probe-ring snaps, clipmap dense samples) spread over frames in a time budget, as the
+    // viewer does it; scripted runs other than benchmarks do it all on the frame that needs it (the same frames on any
+    // machine)
+    let budgeted = !HEADLESS.load(std::sync::atomic::Ordering::Relaxed) || f.bench != 0;
     {
         // clipmap scroll to the camera, mesh-mover poses (before the solver: its schedule reads which movers moved)
         let t0 = bevy::platform::time::Instant::now();
-        gi.solver.fields.prepare(wdev, &queue, &st, f.eye, false);
+        gi.solver.fields.prepare(wdev, &queue, &st, f.eye, false, budgeted);
         gi.timer.cpu("clipmap", t0.elapsed().as_secs_f64() * 1e3);
     }
     if !f.freeze {
@@ -201,9 +205,7 @@ fn prepare_gi(
             hit_c0: f.lod_hit_c0,
             track_age: f.probe_age && f.probes >= 0,
             budget_ms: f.gi_ms as f64,
-            // scripted runs snap every cell a frame needs on that frame (the same frames on any machine), benchmarks
-            // as the viewer does
-            ring_ms: (!crate::render::HEADLESS.load(std::sync::atomic::Ordering::Relaxed) || f.bench != 0).then_some(crate::solver::RING_MS),
+            ring_ms: budgeted.then_some(crate::solver::RING_MS),
             update_ms: if f.fixed_budget {
                 None
             } else {

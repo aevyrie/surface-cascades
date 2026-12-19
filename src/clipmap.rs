@@ -383,7 +383,8 @@ impl FieldGpu {
             });
             s.lib = Some(lib);
             // initial poses and every brick around the start camera
-            s.prepare(device, queue, &SceneTime { time_ms: 0.0, light_on: true, poses: vec![], joints: vec![] }, cfg.cam0, true);
+            let budget = !crate::render::HEADLESS.load(std::sync::atomic::Ordering::Relaxed);
+            s.prepare(device, queue, &SceneTime { time_ms: 0.0, light_on: true, poses: vec![], joints: vec![] }, cfg.cam0, true, budget);
             let (pages, used, cap) = s.clip_mem_mb().unwrap();
             println!("SDF clipmap memory: page table {pages:.1} MB, brick pool {used:.1} of {cap:.1} MB in use ({})", s.last);
             println!("{}; CPU {:.1} MB of pages decoded", s.fpool.as_ref().unwrap().report(), s.lib.as_ref().unwrap().cache_bytes() as f32 / 1048576.0);
@@ -398,7 +399,7 @@ impl FieldGpu {
     }
 
     /// Per frame, before the solver: mesh-mover poses; the clipmap's window scrolls and the bricks to recomposite.
-    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &SceneTime, cam: Vec3, force: bool) {
+    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &SceneTime, cam: Vec3, force: bool, budget: bool) {
         let Some(lib) = self.lib.clone() else { return };
         // mesh movers -> instances (+ the direct-evaluation uniform block); moved movers' old and new spheres
         let mut moved: Vec<(Vec3, f32)> = vec![];
@@ -481,12 +482,12 @@ impl FieldGpu {
                 moved.clear();
             }
             let dirty = clip.dirty_bricks(cam, &moved, force);
-            // the first fill leaves the empty bricks far from the surface with rough dense samples (classify), refined
-            // over the next frames
+            // the first fill, and with a budget every fill, leaves the empty bricks far from the surface with rough dense
+            // samples (classify), refined over the next frames
             if force {
                 clip.rough.clear();
             }
-            let classes: Vec<_> = dirty.par_iter().map(|d| clip.classify(&lib, &rigid, d, force)).collect();
+            let classes: Vec<_> = dirty.par_iter().map(|d| clip.classify(&lib, &rigid, d, force || budget)).collect();
             if clip.pool.is_none() {
                 // capacity: twice what the start needs, at least 8192 bricks, whole 64 × 64 layers
                 let need = classes.iter().map(|c| matches!(c.0, Some((Brick::Band(..), _))) as u32 + !c.1.is_empty() as u32).sum::<u32>();
@@ -568,14 +569,15 @@ impl FieldGpu {
                 let key = |&(li, b, _): &(usize, IVec3, usize), lvs: &[Level]| (li, (brick_centre(b, lvs[li].h) - cam).length_squared());
                 let lvs = &clip.levels;
                 clip.rough.sort_by(|a, b| key(b, lvs).partial_cmp(&key(a, lvs)).unwrap());
-                // scripted runs (shots, gates, timings) refine them at once, so their frames are the same on any machine
-                if crate::render::HEADLESS.load(std::sync::atomic::Ordering::Relaxed) {
-                    let t1 = bevy::platform::time::Instant::now();
-                    let n = clip.rough.len();
-                    clip.refine(&lib, f64::INFINITY);
-                    refined = format!(" ({n} bricks' rough dense samples refined in {:.0} ms)", t1.elapsed().as_secs_f64() * 1e3);
-                }
-            } else {
+            }
+            // without a budget (scripted runs: shots, gates, timings) they are refined at once, so their frames are the
+            // same on any machine; with one, a few ms a frame from the next frame on, the latest fill's first
+            if !budget && !clip.rough.is_empty() {
+                let t1 = bevy::platform::time::Instant::now();
+                let n = clip.rough.len();
+                clip.refine(&lib, f64::INFINITY);
+                refined = format!(" ({n} bricks' rough dense samples refined in {:.0} ms)", t1.elapsed().as_secs_f64() * 1e3);
+            } else if budget && !force {
                 clip.refine(&lib, ROUGH_MS);
             }
             let nl = clip.levels.len();
@@ -860,7 +862,7 @@ impl Clip {
     /// A dirty brick of level li. Its static instances (when `stat`): their union's distance at its 8 dense samples,
     /// and stored (those within CAP voxels of it listed) when a sample is within DENSE_REACH + BAND voxels of the
     /// surface, else their distance at its centre. Its movers: those whose spheres come within CAP voxels of it.
-    /// `rough` (the first fill): a brick whose centre lies three DENSE_REACH and the band from the surface is empty
+    /// `rough` (the first fill, and every fill with a budget): a brick whose centre lies three DENSE_REACH and the band from the surface is empty
     /// (no sample comes within the band, even were the fields' slopes up to 2), and its samples take the bound that
     /// slope gives from the centre, the third value naming the centre's nearest instance to refine them from
     /// (`dense_samples`).
