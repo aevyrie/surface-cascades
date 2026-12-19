@@ -22,21 +22,23 @@
 //! A slice updates at its deadline only: its trace is deterministic (no rotating samples), so refreshing a slice
 //! whose inputs did not change repeats its last result.
 //! Moving objects (`mark_moved`): the texels whose ray over its interval can meet an object that moved since the last
-//! frame update in the frame it moved, whatever their slice's deadline, in runs of SUB_TEXELS (sub-units, a list of
-//! their own). A run that changed queues its slice in the wake list like a changed slice, so those texels trace again
-//! within LATENCY with the irradiance the move fed (the moving object's light in their second bounce), and its change
-//! reaches the probes that merge them through the rule above.
-//! Budget: the periods above count ticks of the entry's own round-robin clock, not frames. Each frame the entries'
-//! due slices compete for a budget of texels (`schedule`); an entry whose due slices are admitted ticks, the others
-//! wait, so under load an entry's periods stretch as a whole and the same slice of every probe still updates on the
-//! same tick. Fresh probes (new cells, newly active) and the texels a moving object reaches always run: fresh probes'
-//! seam codes and history are invalid until they trace, and their readers merge them. Probes that became needed again
-//! come next (held until admitted), with the slices queued in the wake lists (finer levels first: an entry's wake list
-//! is granted as many slices as its slot held when last read back, `wake_dem`, as far as the budget goes), then the
-//! entries' periodic sets, stalest first (finer levels first among equals); an entry left out for STARVE frames is
-//! admitted over the budget. Budget left over after the periodic sets extends the wake grants, so when everything
-//! fits nothing queued is cut. A wake list runs its first `LodWork::wake` slices; the rest wait for their next change
-//! or their periodic deadline.
+//! frame update whatever their slice's deadline, in runs of SUB_TEXELS (sub-units, a list of their own): at levels 0-2
+//! in the frame it moved, at coarser levels (rays far from their probe, where the object fills little of what they
+//! gather) on a cadence of at most MOVED_LAG frames, each sub-unit on its phase, a move held until its sub-unit runs. A
+//! run that changed queues its slice in the wake list like a changed slice, so those texels trace again within LATENCY
+//! with the irradiance the move fed (the moving object's light in their second bounce), and its change reaches the
+//! probes that merge them through the rule above.
+//! Budget: the periods above count ticks of the entry's own round-robin clock, not frames. Each frame the entries' due
+//! slices compete for a budget of texels (`schedule`); an entry whose due slices are admitted ticks, the others wait,
+//! so under load an entry's periods stretch as a whole and the same slice of every probe still updates on the same
+//! tick. Fresh probes (new cells, newly active) and the texels a moving object reaches (on their phase) always run:
+//! fresh probes' seam codes and history are invalid until they trace, and their readers merge them. Probes that became
+//! needed again come next (held until admitted), with the slices queued in the wake lists (finer levels first: an
+//! entry's wake list is granted as many slices as its slot held when last read back, `wake_dem`, as far as the budget
+//! goes), then the entries' periodic sets, stalest first (finer levels first among equals); an entry left out for
+//! STARVE frames is admitted over the budget. Budget left over after the periodic sets extends the wake grants, so when
+//! everything fits nothing queued is cut. A wake list runs its first `LodWork::wake` slices; the rest wait for their
+//! next change or their periodic deadline.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -51,6 +53,10 @@ pub const LATENCY: u32 = 4;
 const SLICE: u32 = 64;
 /// Texels per sub-unit: what a moving object updates (mark_moved), a run of consecutive texels within a slice.
 pub const SUB_TEXELS: u32 = 8;
+/// Frames a sub-unit a moving object reached may wait for its phase: a quarter of level i's period at the LOD rate, at
+/// most this (60 Hz: 67 ms); at rate 2 levels 0-2 run in the frame of the move, level 3 every 2 frames, coarser ones
+/// every MOVED_LAG.
+const MOVED_LAG: u32 = 4;
 /// frames an entry's periodic set may wait for the budget before it is admitted regardless
 const STARVE: u32 = 32;
 /// Slices per probe of an r × r map (level i: r = 4·2^i): at most SLICE texels each, and at least r/4 = 2^i, the level's
@@ -93,6 +99,8 @@ pub struct LodGrid {
     /// (SUB_TEXELS texels; sub_pp per probe) of its rays
     near_forced: Vec<u32>,
     sub_forced: Vec<u32>,
+    /// per sub-unit the LOD frame + 1 it last ran (listed alone or in its slice): a move after it is still owed
+    sub_done: Vec<u32>,
     sub_pp: u32,
     /// texels per slice (set_shells), and per probe whether it became needed again and waits for the budget
     ut: u32,
@@ -238,6 +246,7 @@ impl Lod {
                     upd: vec![0; n * upl as usize],
                     near_forced: vec![0; n],
                     sub_forced: vec![],
+                    sub_done: vec![],
                     ut: SLICE,
                     pend: vec![false; n],
                     sub_pp: 0,
@@ -294,6 +303,7 @@ impl Lod {
             g.near_forced[k] = 0;
             let spp = g.sub_pp as usize;
             g.sub_forced[k * spp..(k + 1) * spp].fill(0);
+            g.sub_done[k * spp..(k + 1) * spp].fill(0);
             g.pend[k] = false;
         }
         self.last_cam = None;
@@ -323,6 +333,7 @@ impl Lod {
             g.sub_pp = r * r / SUB_TEXELS;
             g.ut = r * r / g.upl;
             g.sub_forced = vec![0; g.pos.len() * g.sub_pp as usize];
+            g.sub_done = vec![0; g.pos.len() * g.sub_pp as usize];
             g.shell = Some(Shell { start, end, dirs, cones, sub_cones });
         }
     }
@@ -582,6 +593,9 @@ impl Lod {
         for (i, g) in self.grids.iter_mut().enumerate() {
             let p = rate.powi((i % self.nls) as i32).round().clamp(1.0, 32.0) as u32;
             let pf = p * if rr > 1 { rr } else { 1 };
+            // the moved sub-units' cadence: those on this frame's phase (a probe's sub-unit index, as slices share it)
+            let lag = (p / 4).clamp(1, MOVED_LAG);
+            let spp = g.sub_pp;
             let clock = self.clock[i];
             g.n_need = 0;
             g.n_direct = 0;
@@ -605,10 +619,10 @@ impl Lod {
                     g.pend[k as usize] = true;
                 }
                 let moved_near = g.near_forced[k as usize] == stamp;
-                // the sub-units a moving object reached in slice u
+                // the sub-units of slice u a moving object reached since they last ran, on this frame's phase
                 let moved = |g: &LodGrid, u: u32, out: &mut Vec<u32>| {
                     for b in u * sps..(u + 1) * sps {
-                        if g.sub_forced[b as usize] == stamp {
+                        if g.sub_forced[b as usize] > g.sub_done[b as usize] && (b % spp + frame) % lag == 0 {
                             out.push(b << 2 | flags);
                         }
                     }
@@ -734,8 +748,14 @@ impl Lod {
                 self.clock[i] = clock.wrapping_add(1);
                 self.last_tick[i] = frame;
             }
+            let sps = g.sub_pp / g.upl;
             for &e in sl.iter() {
-                g.upd[(e >> 2) as usize] = clock;
+                let u = e >> 2;
+                g.upd[u as usize] = clock;
+                g.sub_done[(u * sps) as usize..((u + 1) * sps) as usize].fill(stamp);
+            }
+            for &e in sb.iter() {
+                g.sub_done[(e >> 2) as usize] = stamp;
             }
             sb.sort_unstable();
             texels += sl.len() as u64 * g.ut as u64 + sb.len() as u64 * SUB_TEXELS as u64;
