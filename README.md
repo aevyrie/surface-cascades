@@ -194,7 +194,8 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   `REF_CACHE`, `REF_DUMP`: tracer source, geometry, camera, uniforms, samples), so variants compare against the same
   converged image. Each line shows the change of relL1 and gradL1 from `tools/qgate_baseline.json`. `--quick`
   measures 4 views (cornell, cove, leak-closed, sphere) at half the frames for iterating (relL1 within about 0.003
-  of a full run); the full gate runs before a commit.
+  of a full run); the full gate runs before a commit. It stops when `target/release/surface-rc` was not compiled from
+  the checkout's own sources (the renderer prints `BUILD <source hash> <source tree>`, `build.rs`).
 - `tools/invariants.py`: the invariants of `docs/ALGORITHM.md`: no energy gain, no probe grid or brightness bias on a
   curved surface (the `sphere` view, `tools/blocky.py`), quality no worse than
   `tools/qgate_baseline.json`, scale invariance (`tools/scale_test.py`: the scene at ×0.01 / ×1 / ×100 via

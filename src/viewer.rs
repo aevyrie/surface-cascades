@@ -854,7 +854,11 @@ fn apply_queued(mut c: ResMut<Controls>, cfg: Res<ViewerConfig>) {
         }
         // every command-line argument is now applied: scripted callers check theirs against this line
         #[cfg(not(target_arch = "wasm32"))]
-        println!("ARGS {}", serde_json::to_string(&std::env::args().skip(1).collect::<Vec<_>>()).unwrap());
+        {
+            println!("ARGS {}", serde_json::to_string(&std::env::args().skip(1).collect::<Vec<_>>()).unwrap());
+            // the sources this binary was compiled from (build.rs) and the tree it reads shaders and assets from
+            println!("BUILD {} {}", env!("SOURCE_HASH"), env!("CARGO_MANIFEST_DIR"));
+        }
     }
     let q = std::mem::take(&mut *SETTINGS_QUEUE.lock().unwrap());
     for (k, v) in q {

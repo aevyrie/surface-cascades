@@ -24,7 +24,8 @@ the reference's own fine detail, and bias
 cached in ~/.cache/surface-rc/ref under the renderer's content key of the image (tracer source, geometry, camera, scene
 uniforms, sample count: REF_KEY / REF_CACHE / REF_DUMP in reference.rs), so later runs compare against the same
 converged image and only a change to what the reference sees traces it again.
-Before rendering it runs the shader lint (cargo test shaders::tests): WGSL that browsers reject fails the gate.
+Before rendering it runs the shader lint (cargo test shaders::tests): WGSL that browsers reject fails the gate. It stops
+when target/release/surface-rc was not compiled from this checkout's sources (the renderer's BUILD line, build.rs).
 """
 import array
 import hashlib
@@ -143,11 +144,48 @@ def run(args, env=None):
     out = r.stdout + r.stderr
     if r.returncode != 0:
         sys.exit(f"surface-rc failed ({r.returncode}): {' '.join(args)}\n{out[-2000:]}")
+    check_build(out)
     # the renderer prints the arguments it applied (ARGS, a JSON list): ours must be there token for token
     applied = re.search(r"^ARGS (.*)$", out, re.M)
     if not applied or json.loads(applied[1]) != args:
         sys.exit(f"surface-rc did not apply the arguments as given: {args}\n{applied[0] if applied else 'no ARGS line'}")
     return out
+
+
+def source_hash():
+    """build.rs's SOURCE_HASH of this checkout: FNV-1a 64 over Cargo.toml, Cargo.lock and the .rs files under src/ and
+    crates/, by sorted relative path, each as path, NUL, contents, NUL"""
+    files = [f for f in ["Cargo.toml", "Cargo.lock"] if os.path.isfile(os.path.join(ROOT, f))]
+    for top in ["src", "crates"]:
+        for d, _, names in os.walk(os.path.join(ROOT, top)):
+            files += [os.path.relpath(os.path.join(d, n), ROOT).replace(os.sep, "/") for n in names if n.endswith(".rs") or n == "Cargo.toml"]
+    h = 0xcbf29ce484222325
+    for f in sorted(files):
+        with open(os.path.join(ROOT, f), "rb") as fh:
+            data = f.encode() + b"\0" + fh.read() + b"\0"
+        for x in data:
+            h = ((h ^ x) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
+
+
+_checked = False
+
+
+def check_build(out):
+    """stop unless the binary was compiled from this checkout's sources and reads shaders and assets from it (BUILD line:
+    build.rs's SOURCE_HASH, CARGO_MANIFEST_DIR): a target dir shared between worktrees can hold another one's build,
+    and cargo can take a build as fresh by file times"""
+    global _checked
+    if _checked:
+        return
+    b = re.search(r"^BUILD (\w+) (.*)$", out, re.M)
+    if not b:
+        sys.exit(f"{EXE} prints no BUILD line: rebuild it (cargo build --release)")
+    want = source_hash()
+    if b[1] != want or os.path.realpath(b[2]) != os.path.realpath(ROOT):
+        sys.exit(f"{EXE} was built from other sources (source hash {b[1]} in {b[2]}; this checkout {want} in {ROOT}): "
+                 "rebuild it here (touch a changed file if cargo takes it as fresh)")
+    _checked = True
 
 
 def scene_script(scene):
