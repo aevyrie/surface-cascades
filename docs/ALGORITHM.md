@@ -29,8 +29,9 @@ voxels of the level deep (fields.rs `SHELL`). A sample the bake leaves outside t
 within 45° of the face's normal, takes the signed distance of the slab from that face, so a single-sided sheet or an
 open shell is a slab behind its faces that wraps round its edges. A sample in front of its nearest face and in the
 prism of a farther face roughly opposite it (bake.rs `BEHIND`) lies past a solid as thick as the two faces' distances
-differ; a solid thinner than the slab is widened about its middle to the slab's depth, each face moving out by half
-the difference (fields.rs `shell`). A narrow band of distances holds a sheet or a solid thinner than a voxel as a dip
+differ, and a sample inside a solid in the prism of the face opposite its nearest lies between faces as far apart as
+its two distances add up to; a solid thinner than the slab is widened about its middle to the slab's depth, inside as
+well as out, each face moving out by half the difference and its middle reading half the slab (fields.rs `shell`). A narrow band of distances holds a sheet or a solid thinner than a voxel as a dip
 that need not go below zero, so a single-sided sheet, an open shell or a thin board would let light through; with the
 slabs it blocks rays as it does in the scene, whatever its thickness. The slab is deeper than a voxel's diagonal, so
 every cell a flat face cuts reads the face's own plane as its zero. Space behind a closed solid's faces is inside it

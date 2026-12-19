@@ -86,10 +86,12 @@ pub struct SparseVolume {
     /// per brick (x fastest): its samples among the distinct bricks', or EMPTY_OUT / EMPTY_IN
     pub table: Vec<u32>,
     /// per distinct brick, its 9³ samples (x fastest): signed distance (unsigned: its magnitude), clamped to the band;
-    /// material; the distance of the face it lies behind (`BEHIND`, INFINITY: none within the band)
+    /// material; the distance of the face it lies behind (`BEHIND`, INFINITY: none within the band); the distance of
+    /// the face opposite its nearest whose prism holds it (`PRISM`, INFINITY: none within the band)
     pub dist: Vec<f32>,
     pub mat: Vec<u16>,
     pub back: Vec<f32>,
+    pub opp: Vec<f32>,
 }
 
 pub(crate) const S: usize = B + 1;
@@ -276,28 +278,26 @@ fn bin(tris: &[Tri], min: Vec3, h: f32, nb: [usize; 3], band: f32) -> (Vec<u32>,
 
 /// The face a sample lies behind (fields.rs: the field's back shell): its nearest triangle, when the sample is on that
 /// triangle's back side within 45° of its normal ((p - c)·n < -BEHIND |p - c| for the nearest point c), so the shell
-/// wraps round a sheet's edges; else the nearest triangle whose prism holds it (behind the triangle along its normal,
-/// within PRISM) if that faces away from the nearest one (their normals within 45° of opposite): the sample then lies
-/// in front of one face of a solid and behind its opposite face, past the solid's thickness. Only a face's own prism
-/// counts for the faces farther than the nearest, and only an opposite face: the 45° round a face's edge would reach
-/// its neighbours' fronts (a box's bottom face to the floor it stands on), and a box's side faces hold the space just
+/// wraps round a sheet's edges. The face opposite: the nearest triangle that faces away from the nearest one (their
+/// normals within 45° of opposite) and whose prism holds the sample (behind the triangle along its normal, within
+/// PRISM): a sample in front of one face of a solid then lies past the solid's thickness, and one inside it between
+/// its two faces. Only a face's own prism counts for the opposite face: the 45° round a face's edge would reach its
+/// neighbours' fronts (a box's bottom face to the floor it stands on), and a box's side faces hold the space just
 /// above its top in their prisms.
 pub const BEHIND: f32 = std::f32::consts::FRAC_1_SQRT_2;
 const PRISM: f32 = 0.99;
 
 /// A distinct brick's samples (the first brick of its shape's): per sample, the nearest triangle within the band, its
-/// distance with the local side's sign (INFINITY: none), material and the distance of the face it lies behind
-/// (`BEHIND`; INFINITY: none); None when no sample has one.
-type Brick = (Vec<f32>, Vec<u16>, Vec<f32>);
+/// distance with the local side's sign (INFINITY: none), material, and the distances of the face it lies behind and
+/// of the face opposite (`BEHIND`; INFINITY: none); None when no sample has one.
+type Brick = (Vec<f32>, Vec<u16>, Vec<f32>, Vec<f32>);
 #[allow(clippy::too_many_arguments)]
 fn eval_brick(tris: &[Tri], list: &[u32], min: Vec3, h: f32, o: [usize; 3], band: f32) -> Option<Brick> {
     let tie_eps = 1e-4 * h;
     let sample = |v: [usize; 3]| min + (Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32) + 0.5) * h;
     let mut best = vec![(f32::INFINITY, u32::MAX, Vec3::ZERO); S3];
-    // per sample the nearest triangle whose prism holds it: distance, normal
-    let mut prism = vec![(f32::INFINITY, Vec3::ZERO); S3];
-    for &ti in list {
-        let t = &tris[ti as usize];
+    // each triangle's samples within the band of its box in this brick: (sample, its index in the brick)
+    let near = |t: &Tri, f: &mut dyn FnMut(Vec3, usize)| {
         let tlo = t.a.min(t.b).min(t.c) - band;
         let thi = t.a.max(t.b).max(t.c) + band;
         let v0 = ((tlo - min) / h - 0.5).ceil().max(Vec3::ZERO);
@@ -306,24 +306,40 @@ fn eval_brick(tris: &[Tri], list: &[u32], min: Vec3, h: f32, o: [usize; 3], band
         for z in r[2].0..=r[2].1 {
             for y in r[1].0..=r[1].1 {
                 for x in r[0].0..=r[0].1 {
-                    let p = sample([x, y, z]);
-                    let cp = closest_on_tri(p, t.a, t.b, t.c);
-                    let d = (p - cp).length();
-                    let l = (x - o[0]) + S * ((y - o[1]) + S * (z - o[2]));
-                    // of equally near faces, the one whose solid contains p
-                    let tie = (d - best[l].0).abs() <= tie_eps;
-                    if d < band && (d < best[l].0 - tie_eps || (tie && (p - cp).dot(t.n) < 0.0)) {
-                        best[l] = (d, ti, cp);
-                    }
-                    if d < prism[l].0 && (p - cp).dot(t.n) < -PRISM * d {
-                        prism[l] = (d, t.n);
-                    }
+                    f(sample([x, y, z]), (x - o[0]) + S * ((y - o[1]) + S * (z - o[2])));
                 }
             }
         }
+    };
+    for &ti in list {
+        let t = &tris[ti as usize];
+        near(t, &mut |p, l| {
+            let cp = closest_on_tri(p, t.a, t.b, t.c);
+            let d = (p - cp).length();
+            // of equally near faces, the one whose solid contains p
+            let tie = (d - best[l].0).abs() <= tie_eps;
+            if d < band && (d < best[l].0 - tie_eps || (tie && (p - cp).dot(t.n) < 0.0)) {
+                best[l] = (d, ti, cp);
+            }
+        });
     }
     if best.iter().all(|b| b.1 == u32::MAX) {
         return None;
+    }
+    // per sample the face opposite its nearest
+    let mut opp = vec![f32::INFINITY; S3];
+    for &ti in list {
+        let t = &tris[ti as usize];
+        near(t, &mut |p, l| {
+            if best[l].1 == u32::MAX || t.n.dot(tris[best[l].1 as usize].n) >= -BEHIND {
+                return;
+            }
+            let cp = closest_on_tri(p, t.a, t.b, t.c);
+            let d = (p - cp).length();
+            if d < band && d < opp[l] && (p - cp).dot(t.n) < -PRISM * d {
+                opp[l] = d;
+            }
+        });
     }
     let mut dist = vec![f32::INFINITY; S3];
     let mut mat = vec![0u16; S3];
@@ -335,17 +351,12 @@ fn eval_brick(tris: &[Tri], list: &[u32], min: Vec3, h: f32, o: [usize; 3], band
             let side = (p - cp).dot(t.n);
             dist[l] = if side >= 0.0 { d } else { -d };
             mat[l] = t.mat;
-            let (dp, np) = prism[l];
-            back[l] = if side < -BEHIND * d {
-                d
-            } else if dp < band && np.dot(t.n) < -BEHIND {
-                dp
-            } else {
-                f32::INFINITY
-            };
+            if side < -BEHIND * d {
+                back[l] = d;
+            }
         }
     }
-    Some((dist, mat, back))
+    Some((dist, mat, back, opp))
 }
 
 /// A distinct brick's components: its samples beyond the surface band (|d| ≥ surf) labelled by 6-connectivity within
@@ -516,21 +527,22 @@ pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], mi
 
     if !signed {
         let mut out_id = vec![NONE; evals.len()];
-        let (mut dist, mut mat, mut back) = (vec![], vec![], vec![]);
+        let (mut dist, mut mat, mut back, mut opp) = (vec![], vec![], vec![], vec![]);
         for (s, e) in evals.iter().enumerate() {
-            if let Some((d, m, b)) = e {
+            if let Some((d, m, b, q)) = e {
                 out_id[s] = (dist.len() / S3) as u32;
                 dist.extend(d.iter().map(|d| d.abs().min(band)));
                 mat.extend_from_slice(m);
                 back.extend_from_slice(b);
+                opp.extend_from_slice(q);
             }
         }
         let table = shape.iter().map(|&s| if s == NONE { EMPTY_OUT } else { out_id[s as usize] }).collect();
-        return SparseVolume { table, dist, mat, back };
+        return SparseVolume { table, dist, mat, back, opp };
     }
 
     // 3. components: per distinct brick its labels; nodes are the stored bricks' labels, then the empty bricks
-    let info: Vec<Option<Comps>> = evals.par_iter().map(|e| e.as_ref().map(|(d, _, _)| comps(d, surf))).collect();
+    let info: Vec<Option<Comps>> = evals.par_iter().map(|e| e.as_ref().map(|(d, ..)| comps(d, surf))).collect();
     let ci = |s: u32| info[s as usize].as_ref().unwrap();
     let mut base = vec![0u32; nbt];
     let mut nl = 0usize;
@@ -703,5 +715,6 @@ pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], mi
     let dist = bricks.concat();
     let mat = todo.iter().flat_map(|(s, _)| evals[*s as usize].as_ref().unwrap().1.iter().copied()).collect();
     let back = todo.iter().flat_map(|(s, _)| evals[*s as usize].as_ref().unwrap().2.iter().copied()).collect();
-    SparseVolume { table, dist, mat, back }
+    let opp = todo.iter().flat_map(|(s, _)| evals[*s as usize].as_ref().unwrap().3.iter().copied()).collect();
+    SparseVolume { table, dist, mat, back, opp }
 }
