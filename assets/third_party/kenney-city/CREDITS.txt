@@ -1,0 +1,9 @@
+City Kit (Commercial 2.1, Roads, Suburban)
+by Kenney (https://kenney.nl)
+source: https://kenney.nl/assets (city-kit-commercial, city-kit-roads, city-kit-suburban), the copies in
+bevyengine/bevy_asset_files (kenney/) that Bevy's bevy_city example loads
+licence: Creative Commons Zero (CC0), https://creativecommons.org/publicdomain/zero/1.0/ (each kit's License.txt)
+
+The pieces here are the ones Bevy's bevy_city example builds its city from, with their colour-map textures, as
+distributed. tools/scenes/kenney_city_kit.py gathers them, unchanged, into assets/scenes/kenney-city-kit.glb (one
+mesh per piece and texture), from which surface-rc generates the scene bevy-city at load (src/scenes/kit_city.rs).

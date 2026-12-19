@@ -11,6 +11,7 @@ pub mod scaled;
 pub mod common;
 pub mod furnace;
 pub mod gltf_scene;
+pub mod kit_city;
 
 use bevy::math::{Mat3, Mat4, Vec3, Vec4};
 
@@ -204,7 +205,7 @@ pub struct Scene {
 
 /// The scene menu (web panel, `--scene <key>`, `--bench all`): key, name, and the glTF scene spec that defines the scene
 /// (a .glb built by tools/scenes/<script>.py, with `#<scene>` for a glTF scene other than its default; see
-/// gltf_scene.rs).
+/// gltf_scene.rs), or for a procedural scene the kit it is generated from at load (kit_city.rs).
 pub const SCENES: &[(&str, &str, &str)] = &[
     ("gi-showcase", "GI showcase (cove, reflector, leak)", "assets/scenes/gi-showcase.glb"),
     ("cornell", "Cornell box", "assets/scenes/cornell.glb"),
@@ -222,6 +223,7 @@ pub const SCENES: &[(&str, &str, &str)] = &[
     ("inn-night", "Fantasy inn at night (candles, lantern, stove)", "assets/scenes/inn.glb#night"),
     ("tokyo", "Littlest Tokyo (diorama by Glen Fox)", "assets/scenes/tokyo.glb"),
     ("tokyo-night", "Littlest Tokyo at night (lamps, shop lights, lanterns)", "assets/scenes/tokyo.glb#night"),
+    (kit_city::KEY, "Bevy city (procedural, Kenney kits)", kit_city::KIT),
 ];
 
 /// A glTF scene spec, `<file>.glb` or `<file>.glb#<name>`: the file, and the name of the glTF scene in it (None: the
@@ -234,22 +236,34 @@ pub fn split_spec(spec: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// The glTF scene spec of a scene key (a menu key, or a path to a .glb / .gltf with an optional `#<scene>`).
+/// The glTF scene spec of a scene key (a menu key, or a path to a .glb / .gltf with an optional `#<scene>`); for a
+/// procedural scene the kit it is generated from (the file to fetch before `find`).
 pub fn glb_path(key: &str) -> Option<&'static str> {
     let file = split_spec(key).0;
     if file.ends_with(".glb") || file.ends_with(".gltf") {
         return Some(Box::leak(key.to_string().into_boxed_str()));
     }
+    if kit_city::params(key).is_some() {
+        return Some(kit_city::KIT);
+    }
     SCENES.iter().find(|s| s.0 == key).map(|s| s.2)
 }
 
-/// The scene of a key: a menu scene, a .glb / .gltf path, or the hidden `furnace` test scene (tools/qgate.py,
-/// tools/invariants.py).
+/// The scene of a key: a menu scene, a .glb / .gltf path, a city of another seed and size (`bevy-city:<seed>:<size>`,
+/// kit_city.rs), or the hidden `furnace` test scene (tools/qgate.py, tools/invariants.py).
 pub fn find(key: &str) -> Option<Scene> {
     if key == "furnace" {
         return Some(furnace::scene());
     }
-    let mut s = gltf_scene::scene(glb_path(key)?);
+    let mut s = match kit_city::params(key) {
+        Some((seed, size)) => {
+            let mut s = gltf_scene::scene(kit_city::generate(seed, size));
+            s.key = Box::leak(key.to_string().into_boxed_str());
+            s.name = Box::leak(format!("Bevy city (seed {seed}, {size} x {size} blocks)").into_boxed_str());
+            s
+        }
+        None => gltf_scene::scene(glb_path(key)?),
+    };
     if let Some(e) = SCENES.iter().find(|s| s.0 == key) {
         (s.key, s.name) = (e.0, e.1);
     }

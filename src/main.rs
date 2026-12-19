@@ -648,8 +648,8 @@ fn build_planned(args: &Args, p: Planned) -> Option<loader::SceneBuild> {
     init.vskip = args.vskip;
     let mut cfg = viewer::ViewerConfig::new(&scene, init.info.clone(), args.scale, build_ms, args.opts.clone());
     cfg.headless = scripted(args) && cfg!(not(target_arch = "wasm32"));
-    // glTF scenes: Bevy plays the glb's animation, which poses the movers and the camera
-    let anim = scene.mesh.as_ref().filter(|m| m.path.ends_with(".glb")).map(|m| (m.path.to_string(), m.gltf_scene.map(String::from)));
+    // glTF scenes with animations: Bevy plays them, which poses the movers and the camera
+    let anim = scene.mesh.as_ref().filter(|m| m.path.ends_with(".glb") && scenes::gltf_scene::animated()).map(|m| (m.path.to_string(), m.gltf_scene.map(String::from)));
     Some(loader::SceneBuild { init, cfg, anim })
 }
 

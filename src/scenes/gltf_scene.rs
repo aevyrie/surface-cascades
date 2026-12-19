@@ -50,6 +50,8 @@ struct Loaded {
     /// skin joints: node name, inverse bind matrix, rest world transform
     joints: Vec<(String, Mat4, Mat4)>,
     skin: Option<crate::skin::SkinRaster>,
+    /// the file has animations (Bevy plays them: gltf_anim.rs)
+    animated: bool,
 }
 
 // The loaded scene (the last `scene` call), until `unload`: what its movers, lights and cameras read each frame.
@@ -110,6 +112,11 @@ const MAX_LIGHT_ID: u32 = 896u;
 pub const WGSL: [[&str; 2]; 2] = [gltf_wgsl!("vec2f(1e9, -1.)"), gltf_wgsl!("sdf_mesh_movers(p)")];
 /// material ids that can be direct lights: the bits of frame.params[1..8] (WGSL)
 const MAX_LIGHT_ID: usize = 896;
+
+/// Whether the loaded glTF has animations, which Bevy plays (main.rs, gltf_anim.rs).
+pub fn animated() -> bool {
+    loaded().is_some_and(|l| l.animated)
+}
 
 /// Name of the first camera node an animation moves (its preset follows the animation).
 pub fn animated_camera() -> Option<String> {
@@ -339,11 +346,9 @@ fn load_skins(
 /// cameras of that glTF scene.
 pub fn scene(spec: &str) -> Scene {
     let (path, gltf_scene) = super::split_spec(spec);
-    // natively from the repository, on the web from the files prefetched before the app starts (main.rs)
-    #[cfg(not(target_arch = "wasm32"))]
-    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
-    #[cfg(target_arch = "wasm32")]
-    let file = std::path::PathBuf::from(path);
+    // natively from the repository, on the web from the files prefetched before the app starts (main.rs), or the
+    // file a procedural scene made (assets.rs provide)
+    let file = crate::assets::file(path);
     let raw = crate::assets::read(&file).unwrap_or_else(|e| panic!("{e}"));
     let (doc, bufs, _) = gltf::import_slice(&raw).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut u = SceneUniforms::default();
@@ -511,7 +516,8 @@ pub fn scene(spec: &str) -> Scene {
         })
         .collect();
     let rects = u.lights.rects.len();
-    *LOADED.lock().unwrap() = Some(Arc::new(Loaded { uniforms: u, movers, rest: poses, joints, skin }));
+    let animated = doc.animations().next().is_some();
+    *LOADED.lock().unwrap() = Some(Arc::new(Loaded { uniforms: u, movers, rest: poses, joints, skin, animated }));
     let (path, gltf_scene, spec) = (leak(path.to_string()), gltf_scene.map(|s| leak(s.to_string())), leak(spec.to_string()));
     Scene {
         key: spec,

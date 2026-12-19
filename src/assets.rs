@@ -1,10 +1,50 @@
 //! File access for scene assets (glTF, buffers, images). Native: the filesystem. Web: files fetched over HTTP
-//! before the scene is built (`prefetch_gltf`), served from memory by the same `read` call.
+//! before the scene is built (`prefetch_gltf`), served from memory by the same `read` call. Both: a file the app
+//! makes itself (a procedural scene's glb, scenes/kit_city.rs: `provide`), served from memory before either.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// The file the app made (`provide`): its `key` and bytes.
+static MADE: Mutex<Option<(String, Arc<Vec<u8>>)>> = Mutex::new(None);
+
+/// Normalized key for a path ("a/./b/../c" -> "a/c"; the root of an absolute path left out).
+pub fn key(p: &Path) -> String {
+    let mut out: Vec<String> = vec![];
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(s) => out.push(s.to_string_lossy().into_owned()),
+            _ => {}
+        }
+    }
+    out.join("/")
+}
+
+/// A repository asset path (`assets/...`) as `read` takes it: natively under the repository root, on the web relative
+/// to the served asset root.
+pub fn file(rel: &str) -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    #[cfg(target_arch = "wasm32")]
+    let root = Path::new("");
+    root.join(rel)
+}
+
+/// Serve `bytes` as the file at `path` (as `file` gives it), in place of the last file provided: one procedural scene
+/// is loaded at a time.
+pub fn provide(path: &Path, bytes: Vec<u8>) {
+    *MADE.lock().unwrap() = Some((key(path), Arc::new(bytes)));
+}
 
 /// Read a file (path relative to the asset root, or absolute natively).
 pub fn read(path: &Path) -> Result<Vec<u8>, String> {
+    let made = MADE.lock().unwrap().as_ref().filter(|m| m.0 == key(path)).map(|m| m.1.clone());
+    if let Some(b) = made {
+        return Ok(b.to_vec());
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
@@ -14,7 +54,7 @@ pub fn read(path: &Path) -> Result<Vec<u8>, String> {
         web::FILES
             .lock()
             .unwrap()
-            .get(&web::key(path))
+            .get(&key(path))
             .cloned()
             .ok_or_else(|| format!("{}: not fetched", path.display()))
     }
@@ -22,6 +62,7 @@ pub fn read(path: &Path) -> Result<Vec<u8>, String> {
 
 #[cfg(target_arch = "wasm32")]
 pub mod web {
+    use super::key;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex};
@@ -29,21 +70,6 @@ pub mod web {
     use wasm_bindgen_futures::JsFuture;
 
     pub static FILES: LazyLock<Mutex<HashMap<String, Vec<u8>>>> = LazyLock::new(Default::default);
-
-    /// Normalized key for a path ("a/./b/../c" -> "a/c").
-    pub fn key(p: &Path) -> String {
-        let mut out: Vec<String> = vec![];
-        for c in p.components() {
-            match c {
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                std::path::Component::Normal(s) => out.push(s.to_string_lossy().into_owned()),
-                _ => {}
-            }
-        }
-        out.join("/")
-    }
 
     /// GET `url` as bytes.
     pub async fn fetch(url: &str) -> Result<Vec<u8>, String> {
