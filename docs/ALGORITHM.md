@@ -277,7 +277,8 @@ meets, as a specular hit is (`hit_id`, below): in the gap under a resting object
 nearest-voxel material switches between the object's and the floor's in voxel-sized blocks, which the hits would
 carry into the contact shadow as tinted patches. Rays start where the distance field is at least twice
 the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. The same trace runs on the solver side for coarse probes (`near_field.wgsl`). By default the rays run
-at quarter rate.
+at quarter rate: the top-left pixel of every 2×2 quad, its rays in a pattern fixed per pixel, so a still view's
+contact term is the same every frame.
 
 A pixel with a moving object within its trace's reach, at this frame's pose or the last frame's, is traced in the
 frame with 16 rays in a fixed per-pixel pattern and keeps no history: its contact term is that frame's alone. The
@@ -287,8 +288,10 @@ radius), subtracted from its bounding sphere's distance.
 Quad traces from the last frame and reprojected history describe the pose they were traced at, and next to a moving
 object they would trail it (a contact shadow left where a foot was, a lit patch where it now is).
 
-- **E6, estimator noise.** A few stochastic rays per pixel where geometry lies within t_k; history trades their
-  noise for lag (E7). Open surfaces carry none. Next to a moving object, 16 rays per pixel without history: a fixed
+- **E6, estimator noise.** A few rays per pixel where geometry lies within t_k, in a fixed per-pixel pattern: a
+  noise fixed on the screen, which a still view keeps; each pixel reads the 4×4 quads around it through a tent two
+  quads wide (surface-matched), so it averages up to 16 quads' patterns; as the view moves the pattern moves over the
+  surfaces and history averages it, trading noise for lag (E7). Open surfaces carry none. Next to a moving object, 16 rays per pixel without history: a fixed
   per-pixel noise there.
 
 ## Moving objects
@@ -393,8 +396,9 @@ object replaces it at once instead of ghosting. History is not rejected by depth
 alternates between the two surfaces, so a depth test would restart exactly the pixels that need the average. The blend is linear in radiance, so a still view converges to the box-filtered
 image.
 
-TAA is antialiasing only. The GI estimate feeds it already denoised: probes are per-pixel noise-free, and the near
-field's contact term has its own reprojected history and clip (E6). Debug views show the samples without TAA.
+TAA is antialiasing only. The GI estimate feeds it already denoised and fixed in time: probes are per-pixel
+noise-free, and the near field's contact term is traced in a pattern fixed per pixel, with its own reprojected
+history and clip (E6). Debug views show the samples without TAA.
 The reference traces each pixel with positions uniform over its area (the same box filter; Cycles references use a
 box filter of width 1), and `tools/qgate.py` compares RC and reference over the same footprint: the RC image
 box-filtered over each reference texel.

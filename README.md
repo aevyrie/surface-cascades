@@ -175,7 +175,9 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
 - `--ghost <mode>:<prefix>`: step response. Converges, applies one change and dumps raw frames after it. Modes:
   `cam` / `cam=<deg>` (turn), `light` (animation +1.5 s), `time=<ms>`, `toggle` (lights), `color=<name>`
   (gi-showcase). `tools/converge.py <prefix>` reports the error above the noise floor and the fraction of the step
-  reached 1–32 frames after it.
+  reached 1–32 frames after it. `hold`, `hold=<frame>` and `pan=<deg>` dump 32 consecutive frames
+  instead: the camera still from frame 400 or the given frame (GI settling), or turning that many degrees a frame
+  (frame-to-frame stability).
 
 ## Measuring quality
 - GPU work runs in slots machine-wide through gpuq (Scripted runs): timed runs hold exclusive slots, so GPU timings

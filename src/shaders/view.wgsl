@@ -306,7 +306,7 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
 // level k beyond d0. Its irradiance is near_open (level k's merged radiance as if every ray missed, per pixel without noise)
 // plus the contact term: vu.near.y cosine rays, each hit adding its shaded radiance minus the merged radiance in that
 // direction, which near_open counted. Misses add nothing, so only pixels with geometry within d0 carry noise, and
-// only the contact term is reprojected and accumulated (interleaved gradient noise rotated per frame).
+// only the contact term is reprojected and accumulated (interleaved gradient noise of the pixel, the same every frame).
 // 2: irr_at x SDF ambient occlusion.
 var<private> g_hist: vec4f = vec4f(0., 0., 0., -1.);
 var<private> g_px: vec2f;
@@ -332,8 +332,10 @@ fn npx() -> u32 { return u32(frame.res.x) * u32(frame.res.y); }
 fn quads() -> vec2u { return (vec2u(frame.res) + 1u) / 2u; }
 fn pack_n(n: vec3f) -> f32 { return bitcast<f32>(pack2x16snorm(oct_enc(n))); }
 fn unpack_n(w: f32) -> vec3f { return oct_dec(unpack2x16snorm(bitcast<u32>(w))); }
-// Quarter-rate near field: the previous frame's near_main results of the 2x2 quads around p's reprojected pixel,
-// weighted bilinearly and by surface match (the traced pixel's position/normal against this pixel's). w < 0: none.
+// Quarter-rate near field: the previous frame's near_main results of the 4x4 quads around p's reprojected pixel,
+// weighted by a tent two quads wide and by surface match (the traced pixel's position/normal against this pixel's).
+// Each quad traces its own fixed ray pattern, so the tent's quads together give the pixel up to 16 patterns' rays.
+// w < 0: none.
 var<private> g_nb_ok: bool = false;
 var<private> g_nb_lo: vec3f;
 var<private> g_nb_hi: vec3f;
@@ -349,7 +351,7 @@ fn near_from_quads(p: vec3f, pn: vec3f, n: vec3f) -> vec4f {
   let qf = (pf - .5) * .5; let q0 = vec2i(floor(qf)); let f = qf - vec2f(q0);
   let nq = vec2i(quads()); let fp = 2. * length(p - frame.eye.xyz) * frame.tan_h / res.y;   // pixel footprint
   var acc = vec3f(0.); var ws = 0.;
-  // 4x4 quads: the inner 2x2 give the bilinear estimate; every quad on the same surface (looser footprint) feeds the
+  // 4x4 quads: every quad on the same surface (a looser footprint beyond the inner 2x2) feeds the estimate and the
   // neighbourhood moments that bound the reprojected history in near_indirect (variance clipping)
   var m1 = vec3f(0.); var m2 = vec3f(0.); var mn = 0.;
   for (var j = 0; j < 16; j++) {
@@ -364,10 +366,8 @@ fn near_from_quads(p: vec3f, pn: vec3f, n: vec3f) -> vec4f {
     if (abs(dot(dp, n)) > sc * 1.5 * fp + .01 || length(dp) > sc * 6. * fp + .03 || dot(unpack_n(s.w), n) < .8) { continue; }
     let v = hist[k].rgb;
     m1 += v; m2 += v * v; mn += 1.;
-    if (inner) {
-      let w = mix(1. - f.x, f.x, f32(o.x)) * mix(1. - f.y, f.y, f32(o.y)) + 1e-3;
-      acc += w * v; ws += w;
-    }
+    let w = (2. - abs(f32(o.x) - f.x)) * (2. - abs(f32(o.y) - f.y)) + 1e-3;
+    acc += w * v; ws += w;
   }
   g_nb_ok = mn >= 4.;
   if (g_nb_ok) {
@@ -465,7 +465,7 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   // floating objects don't have), and so do dynamic objects without mover probes (see README).
   if (vu.near.x == 0u || nls() < 2 || mover_at(p, n) || scene_dynamic(p).x < .01) { return irr_at(pn, n, true); }
   if (vu.near.x == 2u) { return irr_at(pn, n, true) * sdf_ao(pn, n); }
-  let fr = select(5.588238 * f32(vu.misc.x % 64u), 0., (VSKIP & 128u) != 0u); var occ: f32;
+  var occ: f32;
   var U = vec3f(0.); var cov = 1.;   // open merged irradiance, and its probes' coverage (near_open)
   // across a ring band both stacks' near levels, crossfaded; the trace reaches the farther one's start
   let nl = near_levels(pn, i32(vu.near.z));
@@ -490,7 +490,7 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
     // no matching quad (disocclusion, first frame): no contact term until the pixel is traced
     if (e.w > 0.) { E = e.rgb; } else { E = vec3f(0.); }
   } else {
-    E = near_trace(pn, n, clamp(i32(vu.near.y), 1, 16), ign(g_px + fr), ign(g_px.yx + vec2f(17., 59.) + fr), &occ);
+    E = near_trace(pn, n, clamp(i32(vu.near.y), 1, 16), ign(g_px), ign(g_px.yx + vec2f(17., 59.)), &occ);
   }
   var cnt = 0.; var H = vec3f(0.);
   if (vu.misc.y != 0u && !live) {                          // reproject: same surface point seen last frame?
@@ -992,22 +992,21 @@ fn tile_mask_main(@builtin(global_invocation_id) gid: vec3u) {
   hist[k + TILE_MASK] = vec4f(f32(m), f32(ms), f32(mb), 0.);
 }
 
-// Quarter-rate near trace (vu.near_dist.y): one pixel per 2x2 quad, rotating through the quad over 4 frames, traced
-// with full SIMD occupancy; the view pass of the next frame reads the quads around each pixel (near_from_quads) and
+// Quarter-rate near trace (vu.near_dist.y): the top-left pixel of each 2x2 quad, its rays a fixed pattern of that
+// pixel, traced with full SIMD occupancy; the view pass of the next frame reads the quads around each pixel (near_from_quads) and
 // accumulates them in the per-pixel history as before.
 @compute @workgroup_size(8, 8)
 fn near_main(@builtin(global_invocation_id) gid: vec3u) {
   let nq = quads();
   if (gid.x >= nq.x || gid.y >= nq.y) { return; }
   g_mark = select(0u, 1u, frame.lod2.w > 0.);
-  let offs = array<vec2u, 4>(vec2u(0u, 0u), vec2u(1u, 1u), vec2u(1u, 0u), vec2u(0u, 1u));
-  let rp = min(gid.xy * 2u + offs[vu.misc.x % 4u], vec2u(frame.res) - 1u);
+  let rp = min(gid.xy * 2u, vec2u(frame.res) - 1u);
   let s = hist[2u * npx() + rp.y * u32(frame.res.x) + rp.x];
   let k = 3u * npx() + 2u * (gid.y * nq.x + gid.x);
   if (s.x > 1e29) { hist[k + 1u] = vec4f(1e30); return; }
   g_px = vec2f(f32(rp.x) + .5, frame.res.y - f32(rp.y) - .5);
-  let fr = select(5.588238 * f32(vu.misc.x % 64u), 0., (VSKIP & 128u) != 0u); var occ: f32;
-  let E = near_trace(s.xyz, unpack_n(s.w), clamp(i32(vu.near.y), 1, 16), ign(g_px + fr), ign(g_px.yx + vec2f(17., 59.) + fr), &occ);
+  var occ: f32;
+  let E = near_trace(s.xyz, unpack_n(s.w), clamp(i32(vu.near.y), 1, 16), ign(g_px), ign(g_px.yx + vec2f(17., 59.)), &occ);
   hist[k] = vec4f(E, occ);
   hist[k + 1u] = s;
 }

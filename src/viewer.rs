@@ -1742,7 +1742,7 @@ fn auto_shot(
 /// their spread the noise floor).
 /// tools/converge.py compares them.
 /// Stability modes dump HOLD_N consecutive frames (<prefix>_01..) after the GHOST_N0 frames, with no step: `hold`
-/// keeps animation time frozen, `step=<ms>` advances it by that much per frame (a fixed frame rate, independent of
+/// keeps animation time frozen (`hold=<n>`: from frame n instead, e.g. while GI settles), `step=<ms>` advances it by that much per frame (a fixed frame rate, independent of
 /// how long frames take). tools/flicker.py measures their frame-to-frame change.
 /// `settle` measures how GI settles from load: frames n = 15·2^j up to SETTLE_N / 2 (<prefix>_s<n>.f16), then conv_0..3
 /// from SETTLE_N on, with no step; tools/settle.py finds when it comes within 2% of them.
@@ -1756,8 +1756,10 @@ fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>
     if *n == 1 && c.time_frozen.is_none() {
         c.time_frozen = Some(cfg.opts.freeze_time.unwrap_or(1000.0));
     }
-    let k = *n as i64 - GHOST_N0 as i64; // frame published now relative to the step (1 = first frame after it)
+    let hold_at = mode.strip_prefix("hold=").map(|v| v.parse::<i64>().expect("hold=<frame>"));
+    let k = *n as i64 - hold_at.unwrap_or(GHOST_N0 as i64); // frame published now relative to the step (1 = first frame after it)
     let step = mode.strip_prefix("step=").map(|v| v.parse::<f64>().expect("step=<ms>"));
+    let pan = mode.strip_prefix("pan=").map(|v| v.parse::<f32>().expect("pan=<deg per frame>"));
     if mode == "settle" {
         let n = *n;
         let name = if n >= 15 && n <= SETTLE_N / 2 && (n / 15).is_power_of_two() && n % 15 == 0 {
@@ -1778,9 +1780,12 @@ fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>
         }
         return;
     }
-    if mode == "hold" || step.is_some() {
+    if mode == "hold" || hold_at.is_some() || step.is_some() || pan.is_some() {
         if let Some(ms) = step {
             c.time_frozen = Some(cfg.opts.freeze_time.unwrap_or(1000.0) + *n as f64 * ms);
+        }
+        if let (Some(d), true) = (pan, k >= 1) {
+            c.yaw += d.to_radians();
         }
         if (1..=HOLD_N).contains(&k) {
             shared.0.lock().unwrap().capture_now.push(format!("{prefix}_{k:02}.f16"));
