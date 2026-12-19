@@ -24,28 +24,35 @@ The scene is a signed distance field (SDF): `scene_static` ∪ `scene_dynamic` f
 rays sphere-trace it: the analytic furnace test its exact SDF; glTF scenes a clipmap of voxel size h = s₀/1.5625
 (what the level-0 probes resolve) composited from per-mesh fields (docs/plans/instance-fields.md; empty space that
 reaches none of the scene's probe volumes, such as the outside of a closed shell, is baked solid, as is space
-between coincident faces of touching solids). Every surface stands in the fields as at least a slab behind its faces,
-1.75 voxels of the level deep (fields.rs `SHELL`): a sample the bake leaves outside though it lies behind its nearest
-face, within 45° of the face's normal, takes the signed distance of the slab from that face. A narrow band of distances
-holds a sheet thinner than a voxel as a dip that need not go below zero, so a single-sided sheet or an open shell would
-let light through; with the slab it blocks rays as it does in the scene, whatever its thickness. The slab is deeper than
-a voxel's diagonal, so every cell a flat face cuts reads the face's own plane as its zero. Space behind a closed solid's
-faces is inside it already, so solids keep their shape, and a face's front, where light and the camera arrive, stays
-where it is. A coarser level's sample takes the slab only beyond level 0's half diagonal from the surface, where level
+between coincident faces of touching solids). Every face stands in the fields as at least a slab behind it, 1.75
+voxels of the level deep (fields.rs `SHELL`). A sample the bake leaves outside though it lies behind its nearest face,
+within 45° of the face's normal, takes the signed distance of the slab from that face, so a single-sided sheet or an
+open shell is a slab behind its faces that wraps round its edges. A sample in front of its nearest face and in the
+prism of a farther face roughly opposite it (bake.rs `BEHIND`) lies past a solid as thick as the two faces' distances
+differ; a solid thinner than the slab is widened about its middle to the slab's depth, each face moving out by half
+the difference (fields.rs `shell`). A narrow band of distances holds a sheet or a solid thinner than a voxel as a dip
+that need not go below zero, so a single-sided sheet, an open shell or a thin board would let light through; with the
+slabs it blocks rays as it does in the scene, whatever its thickness. The slab is deeper than a voxel's diagonal, so
+every cell a flat face cuts reads the face's own plane as its zero. Space behind a closed solid's faces is inside it
+already, so solids thicker than the slab keep their shape, and a sheet's front, where light and the camera arrive,
+stays where it is. Only a farther face's own prism counts, and only an opposite face's: the 45° round a face's edge
+would reach its neighbours' fronts (the floor under a box's bottom face), and a box's side faces hold the space just
+above its top in their prisms. A coarser level's sample takes the slab only beyond level 0's half diagonal from the surface, where level
 0's nearest sample gives it the right side: nearer, a sample just inside a solid can read as outside and behind its
 face. A field with no slab anywhere keeps its exact empty-space floors; one with a slab lowers them by the slab's depth.
-A pixel on a triangle's back (its winding clockwise on screen) is inside its slab, so its field lookups
-start beyond it (`view.wgsl` `px_bias`). Each ray sample reads a dense grid of the static distance at every fourth
+A pixel whose offset point reads inside the field lies on a sheet's back (more than a quarter voxel deep) or on a
+widened thin solid's face, so its field lookups start the slab's depth, or that depth, farther out (`sdf_clip.wgsl`
+`shell_lift`, `view.wgsl` `px_bias`). Each ray sample reads a dense grid of the static distance at every fourth
 voxel (less its interpolation error, a bound) together with its brick's page, and steps on the larger bound: the
 dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. Primary visibility is
 exact: the raster G-buffer for meshes, moving ones drawn from their own triangles at the current pose, skinned ones
 skinned in the vertex stage (analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A pixel's surface point
 and shading normal are the mesh's: its position and interpolated vertex normal.
 
-- **E1, SDF approximation.** Hits and normals are off by O(h). Closed solids thinner than about 2h open (their
-  faces are each other's fronts, so neither gains the back slab), and gaps narrower than that close. An open
+- **E1, SDF approximation.** Hits and normals are off by O(h). Gaps narrower than about 2h close. An open
   surface's back side is 1.75 voxels thicker than it is: its occlusion reaches that far behind it and, behind its
-  edges, past them; on a back face, contact shadows within that depth are missed.
+  edges, past them; a solid thinner than that reaches past each face by half the difference. On a sheet's back or a
+  widened face, contact shadows within that depth are missed.
 
 ## Materials
 

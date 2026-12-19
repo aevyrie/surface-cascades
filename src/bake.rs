@@ -83,10 +83,10 @@ pub struct SparseVolume {
     /// per brick (x fastest): its samples among the distinct bricks', or EMPTY_OUT / EMPTY_IN
     pub table: Vec<u32>,
     /// per distinct brick, its 9³ samples (x fastest): signed distance (unsigned: its magnitude), clamped to the band;
-    /// material; whether the sample lies behind its nearest triangle (`BEHIND`)
+    /// material; the distance of the face it lies behind (`BEHIND`, INFINITY: none within the band)
     pub dist: Vec<f32>,
     pub mat: Vec<u16>,
-    pub behind: Vec<bool>,
+    pub back: Vec<f32>,
 }
 
 pub(crate) const S: usize = B + 1;
@@ -271,19 +271,28 @@ fn bin(tris: &[Tri], min: Vec3, h: f32, nb: [usize; 3], band: f32) -> (Vec<u32>,
     (start, items)
 }
 
-/// A sample lies behind its nearest triangle when it is on the triangle's back side within 45° of its normal: (p - c)·n
-/// < -BEHIND |p - c| for the nearest point c (fields.rs: the field's back shell).
+/// The face a sample lies behind (fields.rs: the field's back shell): its nearest triangle, when the sample is on that
+/// triangle's back side within 45° of its normal ((p - c)·n < -BEHIND |p - c| for the nearest point c), so the shell
+/// wraps round a sheet's edges; else the nearest triangle whose prism holds it (behind the triangle along its normal,
+/// within PRISM) if that faces away from the nearest one (their normals within 45° of opposite): the sample then lies
+/// in front of one face of a solid and behind its opposite face, past the solid's thickness. Only a face's own prism
+/// counts for the faces farther than the nearest, and only an opposite face: the 45° round a face's edge would reach
+/// its neighbours' fronts (a box's bottom face to the floor it stands on), and a box's side faces hold the space just
+/// above its top in their prisms.
 pub const BEHIND: f32 = std::f32::consts::FRAC_1_SQRT_2;
+const PRISM: f32 = 0.99;
 
 /// A distinct brick's samples (the first brick of its shape's): per sample, the nearest triangle within the band, its
-/// distance with the local side's sign (INFINITY: none), material and whether it lies behind it; None when no sample
-/// has one.
-type Brick = (Vec<f32>, Vec<u16>, Vec<bool>);
+/// distance with the local side's sign (INFINITY: none), material and the distance of the face it lies behind
+/// (`BEHIND`; INFINITY: none); None when no sample has one.
+type Brick = (Vec<f32>, Vec<u16>, Vec<f32>);
 #[allow(clippy::too_many_arguments)]
 fn eval_brick(tris: &[Tri], list: &[u32], min: Vec3, h: f32, o: [usize; 3], band: f32) -> Option<Brick> {
     let tie_eps = 1e-4 * h;
     let sample = |v: [usize; 3]| min + (Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32) + 0.5) * h;
     let mut best = vec![(f32::INFINITY, u32::MAX, Vec3::ZERO); S3];
+    // per sample the nearest triangle whose prism holds it: distance, normal
+    let mut prism = vec![(f32::INFINITY, Vec3::ZERO); S3];
     for &ti in list {
         let t = &tris[ti as usize];
         let tlo = t.a.min(t.b).min(t.c) - band;
@@ -303,6 +312,9 @@ fn eval_brick(tris: &[Tri], list: &[u32], min: Vec3, h: f32, o: [usize; 3], band
                     if d < band && (d < best[l].0 - tie_eps || (tie && (p - cp).dot(t.n) < 0.0)) {
                         best[l] = (d, ti, cp);
                     }
+                    if d < prism[l].0 && (p - cp).dot(t.n) < -PRISM * d {
+                        prism[l] = (d, t.n);
+                    }
                 }
             }
         }
@@ -312,7 +324,7 @@ fn eval_brick(tris: &[Tri], list: &[u32], min: Vec3, h: f32, o: [usize; 3], band
     }
     let mut dist = vec![f32::INFINITY; S3];
     let mut mat = vec![0u16; S3];
-    let mut behind = vec![false; S3];
+    let mut back = vec![f32::INFINITY; S3];
     for (l, &(d, ti, cp)) in best.iter().enumerate() {
         if ti != u32::MAX {
             let t = &tris[ti as usize];
@@ -320,10 +332,17 @@ fn eval_brick(tris: &[Tri], list: &[u32], min: Vec3, h: f32, o: [usize; 3], band
             let side = (p - cp).dot(t.n);
             dist[l] = if side >= 0.0 { d } else { -d };
             mat[l] = t.mat;
-            behind[l] = side < -BEHIND * d;
+            let (dp, np) = prism[l];
+            back[l] = if side < -BEHIND * d {
+                d
+            } else if dp < band && np.dot(t.n) < -BEHIND {
+                dp
+            } else {
+                f32::INFINITY
+            };
         }
     }
-    Some((dist, mat, behind))
+    Some((dist, mat, back))
 }
 
 /// A distinct brick's components: its samples beyond the surface band (|d| ≥ surf) labelled by 6-connectivity within
@@ -494,17 +513,17 @@ pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], mi
 
     if !signed {
         let mut out_id = vec![NONE; evals.len()];
-        let (mut dist, mut mat, mut behind) = (vec![], vec![], vec![]);
+        let (mut dist, mut mat, mut back) = (vec![], vec![], vec![]);
         for (s, e) in evals.iter().enumerate() {
             if let Some((d, m, b)) = e {
                 out_id[s] = (dist.len() / S3) as u32;
                 dist.extend(d.iter().map(|d| d.abs().min(band)));
                 mat.extend_from_slice(m);
-                behind.extend_from_slice(b);
+                back.extend_from_slice(b);
             }
         }
         let table = shape.iter().map(|&s| if s == NONE { EMPTY_OUT } else { out_id[s as usize] }).collect();
-        return SparseVolume { table, dist, mat, behind };
+        return SparseVolume { table, dist, mat, back };
     }
 
     // 3. components: per distinct brick its labels; nodes are the stored bricks' labels, then the empty bricks
@@ -680,6 +699,6 @@ pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], mi
         .collect();
     let dist = bricks.concat();
     let mat = todo.iter().flat_map(|(s, _)| evals[*s as usize].as_ref().unwrap().1.iter().copied()).collect();
-    let behind = todo.iter().flat_map(|(s, _)| evals[*s as usize].as_ref().unwrap().2.iter().copied()).collect();
-    SparseVolume { table, dist, mat, behind }
+    let back = todo.iter().flat_map(|(s, _)| evals[*s as usize].as_ref().unwrap().2.iter().copied()).collect();
+    SparseVolume { table, dist, mat, back }
 }

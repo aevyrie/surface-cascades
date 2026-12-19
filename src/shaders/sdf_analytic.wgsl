@@ -1,8 +1,8 @@
 // SDF provider of the analytic scenes: map/calc_n/trace over the exact scene_static ∪ scene_dynamic.
 fn map(p: vec3f) -> vec2f { return op_u(scene_static(p), scene_dynamic(p)); }
 fn map_d(p: vec3f) -> f32 { return map(p).x; }
-// the exact field has no back shell (sdf_clip.wgsl)
-fn back_shell(p: vec3f) -> f32 { return 0.; }
+// the exact field has no slabs (sdf_clip.wgsl)
+fn shell_lift(p: vec3f, n: vec3f, b: f32) -> f32 { return 0.; }
 fn calc_n(p: vec3f) -> vec3f {
   let e = vec2f(.002, 0.);
   return grad_dir(vec3f(map(p + e.xyy).x - map(p - e.xyy).x, map(p + e.yxy).x - map(p - e.yxy).x, map(p + e.yyx).x - map(p - e.yyx).x));

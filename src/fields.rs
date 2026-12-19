@@ -73,16 +73,20 @@ const DIAG: f32 = 1.7320508;
 /// rays as it does in the scene. A voxel's diagonal and a little more: every cell a flat face cuts has all its back
 /// samples within it, so a trilinear read there has the face's own plane as its zero (`shell`).
 pub const SHELL: f32 = 1.75;
-/// A sample's value with the back shell of depth e: where the bake left the sample outside (d >= 0) though it lies
-/// behind its nearest face (bake.rs BEHIND), the signed distance of the slab from that face to e behind it (-d in its
-/// nearer half, d - e beyond its middle); every other sample keeps the bake's value. Space inside a closed solid is
-/// already inside, so solids keep their shape; open surfaces gain the slab on their back side, and their front side,
-/// which light and the camera reach, stays where it is.
-fn shell(d: f32, behind: bool, e: f32) -> f32 {
-    if d >= 0.0 && behind {
-        if d < 0.5 * e { -d } else { d - e }
-    } else {
+/// A sample's value with the back shell of depth e, where the bake left the sample outside (d >= 0) though it lies
+/// behind a face b away (bake.rs BEHIND); every other sample keeps the bake's value. Behind its nearest face (b = d: a
+/// sheet's back) it takes the slab from that face to e behind it: -b in its nearer half, b - e beyond its middle. In
+/// front of its nearest face and behind a farther one (b > d), it lies past a solid about b - d thick, which a solid
+/// thinner than the slab widens about its middle to the slab's depth: the lesser of d and (d + b - e) / 2, so each of
+/// its faces moves out by half the difference. Space inside a closed solid is already inside, so solids thicker than
+/// the slab keep their shape, and a sheet's front, which light and the camera reach, stays where it is.
+fn shell(d: f32, b: f32, e: f32) -> f32 {
+    if d < 0.0 || !(b < f32::INFINITY) {
         d
+    } else if b <= d {
+        d.min(if b < 0.5 * e { -b } else { b - e })
+    } else {
+        d.min(0.5 * (d + b - e))
     }
 }
 
@@ -702,8 +706,8 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
     pal(&mut palette, &mut pal_of, &fine.mat);
     let e0 = SHELL * h;
     // whether any sample of any level is in a back shell (a mesh with no open surface has none)
-    let shelled = std::sync::atomic::AtomicBool::new(fine.dist.iter().zip(&fine.behind).any(|(&d, &b)| d >= 0.0 && b));
-    let slots: Vec<[u8; 2]> = fine.dist.iter().zip(&fine.mat).zip(&fine.behind).map(|((&d, &m), &b)| [q8(shell(d, b, e0) / band * 0.5 + 0.5), pal_of[m as usize] as u8]).collect();
+    let shelled = std::sync::atomic::AtomicBool::new(fine.dist.iter().zip(&fine.back).any(|(&d, &b)| shell(d, b, e0) < d));
+    let slots: Vec<[u8; 2]> = fine.dist.iter().zip(&fine.mat).zip(&fine.back).map(|((&d, &m), &b)| [q8(shell(d, b, e0) / band * 0.5 + 0.5), pal_of[m as usize] as u8]).collect();
     let hashes: Vec<u128> = slots.par_chunks(S3).map(hash).collect();
     let id: Vec<u32> = slots.chunks(S3).zip(&hashes).map(|(s, &hh)| intern(s, hh)).collect();
     let table: Vec<u32> = fine.table.iter().map(|&e| if e >= EMPTY_OUT { e } else { id[e as usize] }).collect();
@@ -746,11 +750,12 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
                             // level 0's sign holds where the surface is farther than its nearest sample (HALF_DIAG
                             // level-0 voxels): nearer, a sample inside a solid can read as outside and behind its
                             // face, so the shell starts there
-                            let b = v.behind[e * S3 + i] && d >= HALF_DIAG * h;
-                            if d >= 0.0 && b {
+                            let b = if d >= HALF_DIAG * h { v.back[e * S3 + i] } else { f32::INFINITY };
+                            let s = shell(d, b, SHELL * hk);
+                            if s < d {
                                 shelled.store(true, Relaxed);
                             }
-                            [q8(shell(d, b, SHELL * hk) / range * 0.5 + 0.5), pal_of[v.mat[e * S3 + i] as usize] as u8]
+                            [q8(s / range * 0.5 + 0.5), pal_of[v.mat[e * S3 + i] as usize] as u8]
                         })
                         .collect();
                     let hh = hash(&slots[..]);

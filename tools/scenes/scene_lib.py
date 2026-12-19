@@ -15,12 +15,12 @@ Conventions:
 - Diffuse materials have no specular layer (Specular IOR Level 0, exported as KHR_materials_specular): Lambert.
 - Environment: the scene's custom property "sky" = [r, g, b] (exported as the glTF scene's extras) is a uniform sky
   radiance; without it the sky is black. cycles_ref.py makes it the world colour.
-- Thickness: every closed occluder between a light and a receiver must be at least two SDF voxels and one level-0
-  probe spacing thick (an open surface, a single-sided sheet or shell, blocks at any thickness: surface-rc's fields
-  give every face a slab behind it). surface-rc bakes a glb scene at a voxel of 0.64 level-0 probe spacings, and its level-0
+- Thickness: every surface blocks rays at any thickness, single-sided or closed (surface-rc's fields give every face
+  a slab 1.75 voxels deep behind it). A wall between a lit and an unlit space must still be at least one level-0 probe
+  spacing thick, so no probe reads light from its other side; min_thickness(spacing) gives the limit the built scenes
+  use, 1.28 spacings (two voxels: surface-rc bakes a glb scene at a voxel of 0.64 level-0 probe spacings). The level-0
   probe spacing is 0.0625 m, or the scene's custom property "probe_spacing" (exported as the glTF scene's extras;
-  a per-scene renderer parameter, set only by the scenes that need a coarser spacing):
-  min_thickness(spacing) gives the limit, 1.28 spacings. Thinner closed walls, shelves or panels leak light.
+  a per-scene renderer parameter, set only by the scenes that need a coarser spacing).
 - Probe volumes: probe_volume() boxes (empties tagged {"probe_volume": true}, drawn by nothing) bound where probes
   go: surface-rc places probes only on surfaces inside their union, so the outside of a closed shell, which no
   camera sees, gets none. Empty space that reaches no volume (outside a closed shell) is baked solid, so rays

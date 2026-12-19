@@ -80,23 +80,21 @@ fn base(v: VOut) -> vec4f {
 fn base_opaque(v: VOut) -> vec4f { var tx = vec4f(1.); if (ru.opts.x > .5) { tx = base(v); } return tx; }
 
 @fragment
-fn fs(v: VOut, @builtin(front_facing) ff: bool) -> FOut {
+fn fs(v: VOut) -> FOut {
   let tx = base(v);
   let f = mats[2u * v.mat]; let x = mats[2u * v.mat + 1u];
   let a = select(f.a, f.a * tx.a, x.x >= 0.);
   if (x.y >= 0. && a < x.y) { discard; }                     // alphaMode MASK (and BLEND treated as MASK 0.5)
-  return shade(v, tx, ff);
+  return shade(v, tx);
 }
 // opaque triangles (sorted first, see raster.rs): no discard, so early depth / HSR stay on
 @fragment
-fn fs_opaque(v: VOut, @builtin(front_facing) ff: bool) -> FOut { return shade(v, base_opaque(v), ff); }
+fn fs_opaque(v: VOut) -> FOut { return shade(v, base_opaque(v)); }
 // skinned meshes: shaded like any surface
 @fragment
-fn fs_skin(v: VOut, @builtin(front_facing) ff: bool) -> FOut { return shade(v, base_opaque(v), ff); }
+fn fs_skin(v: VOut) -> FOut { return shade(v, base_opaque(v)); }
 
-// G-buffer normal's w: 1 on a triangle's front (its winding counter-clockwise on screen), 2 on its back, where the
-// distance field holds the back shell (fields.rs SHELL), which the pixel's field-side lookups start beyond
-fn shade(v: VOut, tx: vec4f, ff: bool) -> FOut {
+fn shade(v: VOut, tx: vec4f) -> FOut {
   let f = mats[2u * v.mat]; let x = mats[2u * v.mat + 1u];
   let textured = x.x >= 0. && ru.opts.x > .5;
   let alb = select(f, f * tx, textured); let flag = select(0., 1., textured);
@@ -105,6 +103,6 @@ fn shade(v: VOut, tx: vec4f, ff: bool) -> FOut {
   var ns = v.n; let l = length(ns); ns = select(nf, ns / l, l > 0.); if (dot(ns, nf) < 0.) { ns = -ns; }
   let n = select(nf, ns, dot(ns, nf) > .5);                  // vertex normals unless they disagree badly with the face
   var o: FOut;
-  o.o0 = vec4f(v.p, f32(v.mat)); o.o1 = vec4f(n, select(2., 1., ff)); o.o2 = vec4f(alb.rgb, flag);
+  o.o0 = vec4f(v.p, f32(v.mat)); o.o1 = vec4f(n, 1.); o.o2 = vec4f(alb.rgb, flag);
   return o;
 }
