@@ -809,8 +809,16 @@ impl Clip {
             return (None, movers);
         }
         // the fields read as the composite reads them, from the level's mip
-        let at = |c: Vec3| self.bvh.nearest(c, |k| lib.inst_value_mip(self.statics[k], c, d.li), f32::INFINITY);
-        let dc = at((d.b.as_vec3() * 8.0 + 4.5) * h);
+        let val = |k: usize, c: Vec3| lib.inst_value_mip(self.statics[k], c, d.li);
+        let cc = (d.b.as_vec3() * 8.0 + 4.5) * h;
+        let (dc, kc) = self.bvh.nearest_item(cc, |k| val(k, cc), f32::INFINITY);
+        // a sample's search starts from the centre's nearest instance's value there (an upper bound of the least,
+        // pruning the instances that cannot reach it), where that is outside (inside, a search stops at its first
+        // solid, which the start would change)
+        let at = |c: Vec3| {
+            let seed = kc.map_or(f32::INFINITY, |k| val(k, c));
+            self.bvh.nearest(c, |k| val(k, c), if seed > 0.0 { seed } else { f32::INFINITY })
+        };
         // sample 2b + k sits at voxel 8b + 4k + 1½ (centre (4j + 2)·h)
         let ds: [f32; 8] = std::array::from_fn(|k| {
             let k = IVec3::new(k as i32 & 1, (k as i32 >> 1) & 1, k as i32 >> 2);

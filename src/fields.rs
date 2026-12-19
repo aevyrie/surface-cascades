@@ -961,34 +961,47 @@ impl Bvh {
         (a - p).max(p - b).max(Vec3::ZERO).length_squared()
     }
     /// min over items of value(i), pruning boxes farther than the current best (values must be ≥ box distance)
-    pub fn nearest(&self, p: Vec3, value: impl Fn(usize) -> f32, mut best: f32) -> f32 {
+    pub fn nearest(&self, p: Vec3, value: impl Fn(usize) -> f32, best: f32) -> f32 {
+        self.nearest_item(p, value, best).0
+    }
+    /// nearest, and the item whose value it is (None: none is below the `best` given). Once a value is ≤ 0 (p inside
+    /// a solid) it returns that leaf's least.
+    pub fn nearest_item(&self, p: Vec3, value: impl Fn(usize) -> f32, mut best: f32) -> (f32, Option<usize>) {
+        let mut arg = None;
         if self.nodes.is_empty() {
-            return best;
+            return (best, arg);
         }
-        let mut stack = vec![0usize];
-        while let Some(k) = stack.pop() {
-            let nd = self.nodes[k];
+        // median splits: depth log2(items), at most two entries a level
+        let (mut stack, mut n) = ([0usize; 128], 1);
+        while n > 0 {
+            n -= 1;
+            let nd = self.nodes[stack[n]];
             let d2 = Self::box_d2(nd.0, nd.1, p);
             if best <= 0.0 || d2 >= best * best {
                 continue;
             }
             if nd.2 < 0 {
                 for j in nd.4..nd.4 + nd.5 {
-                    best = best.min(value(self.items[j]));
+                    // an item whose box lies as far as the least value so far cannot lower it
+                    let (a, b) = self.boxes[self.items[j]];
+                    let d2 = Self::box_d2(a, b, p);
+                    if d2 == 0.0 || d2 < best * best && best > 0.0 {
+                        let v = value(self.items[j]);
+                        if v < best {
+                            (best, arg) = (v, Some(self.items[j]));
+                        }
+                    }
                 }
             } else {
                 let (a, b) = (nd.2 as usize, nd.3 as usize);
                 let (da, db) = (Self::box_d2(self.nodes[a].0, self.nodes[a].1, p), Self::box_d2(self.nodes[b].0, self.nodes[b].1, p));
-                if da < db {
-                    stack.push(b);
-                    stack.push(a);
-                } else {
-                    stack.push(a);
-                    stack.push(b);
-                }
+                let (first, then) = if da < db { (a, b) } else { (b, a) };
+                stack[n] = then;
+                stack[n + 1] = first;
+                n += 2;
             }
         }
-        best
+        (best, arg)
     }
 }
 
