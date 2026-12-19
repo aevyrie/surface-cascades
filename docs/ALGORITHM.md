@@ -507,7 +507,15 @@ adds them to the pixel's indirect and reflected light (`view.wgsl` `dl_main`). O
 need only the end of its traced interval, which the direct pass takes from the cascade's level starts without tracing
 the lobe. Both passes evaluate the same functions on the same G-buffer sample, so the image is the one a single pass
 would give; the shadow marches run in a kernel with a fraction of the view shader's registers, at higher occupancy.
-Each pixel marches its own shadow rays, one thread per pixel.
+Only the pixels on a grid march their shadow rays (setting `shadowQuality`: stride 4 by default, one pixel in 16; low
+8; reference 1, every pixel), one thread per grid pixel. Every other pixel takes each light's factor from the four
+grid pixels at the corners of its cell, weighted bilinearly, over the corners on its own surface (within the stride's
+pixel footprints of its plane, normals within 25°); with none it takes the corner nearest its plane. A marched factor
+is divided by the share of the cone above the receiver's plane, which differs from pixel to pixel on a curved
+surface, so the corners hand over each factor times their own plane's share and the pixel divides by its own. Only
+the corners that evaluated a light count for it (the probes' proof that it is blocked counts, as factor 0); a light
+below a corner's horizon or too faint there is unknown to that corner, and one that no corner knows is unshadowed.
+The grid is the same every frame, and the filled pixels' kernel has no march.
 A light whose unshadowed irradiance at a pixel is at most 5% / N of the N lights' reaching it takes its shadow
 factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of the
 pixel's direct light, so their coarser shadows can move it by no more than that.

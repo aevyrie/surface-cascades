@@ -8,6 +8,7 @@ struct ViewU {
   misc: vec4u,       // frame counter, history valid, primary (0 exact, 1 sdf, 2 raster G-buffer), -
   near_dist: vec4f,  // x = near distance factor, y = 1: quarter-rate near trace (near_main, see below)
   jit: vec4f,        // xy: this frame's sub-pixel offset of the primary rays (TAA, taa.rs), in pixels
+  dl: vec4f,         // shadow quality (viewer.rs SHADOW_QUALITY): x the weak-light share DL_WEAK, y the grid stride (dl_main)
 }
 @group(1) @binding(2) var<uniform> vu: ViewU;
 // View scratch, in res.x*res.y (npx) pixel units:
@@ -575,9 +576,9 @@ fn px_lift() -> f32 { return g_bias + SH_LIFT; }
 // instead of a march: together such lights make at most DL_WEAK of the pixel's direct light, so the probes' coarser
 // shadow can move it by no more than that. The irradiances here are estimates for the choice only: sphere lights' and
 // the sun's exact, a rectangle's that of a point at its centre with its area (its cosine at the receiver widened by
-// its angular radius, so one straddling the horizon is not underrated).
-const DL_WEAK: f32 = .05;
+// its angular radius, so one straddling the horizon is not underrated). DL_WEAK is the shadow quality setting's.
 fn light_weak(p: vec3f, n: vec3f) -> u32 {
+  let DL_WEAK = vu.dl.x;
   let Y = vec3f(.2126, .7152, .0722);
   var e: array<f32, S_SLOTS>; var tot = 0.; var nr = 0.;
   if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) { e[8] = dot(frame.sun_col.xyz, Y) * max(dot(n, normalize(frame.sun_dir.xyz)), 0.); }
@@ -764,16 +765,87 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 // The direct pass (DL_PASS): per pixel, direct_px and direct_spec as shade evaluates them (direct_spec's lights beyond
 // the lobe's traced interval, which lobe_t_end gives without the cone), into the view scratch slots the view pass
 // reads first and then overwrites: the irradiance in the history half it writes, the highlights in SURF.
-@compute @workgroup_size(8, 8)
-fn dl_main(@builtin(global_invocation_id) gid: vec3u) {
+// Shadow quality (setting shadowQuality, viewer.rs SHADOW_QUALITY): the pixels on a grid of stride s = vu.dl.y (every
+// s-th column of every s-th row; s = 1: all) march their shadow factors (dl_main), keeping them in the view scratch
+// after the tiles, and dl_fill_main gives each other pixel every light's factor from the four marched corners of its
+// grid cell: bilinear weights, over the corners on its surface (within s pixel footprints of its plane, and at least
+// two; normals within 25 degrees). A pixel with no corner on its surface (a sliver narrower than the grid) takes the
+// corner nearest its plane, and with no marched corner at all (each one the sky) its lights unshadowed. The corners
+// keep each light's factor times their cone's share above their plane (lookup.wgsl plane_share: for a marched light
+// its share of the cone before the plane's quotient), and the pixel divides the weighted mean by its own plane's
+// share, as its own march would (on a curved surface each pixel's plane differs; on a flat one the factor passes
+// through). Only the corners that evaluated a light count for it: one below a corner's horizon or too faint there is
+// unknown to that corner, and a light no corner knows (faint or below the horizon at all four) is unshadowed. Its
+// highlights see these factors (g_vis).
+// dl_fill_main's pipeline has no march (DL_FILL). The grid is the same every frame.
+fn dl_stride() -> u32 { return u32(vu.dl.y); }
+// a marched pixel's two entries, after the quarter-rate reflections' (spec_at): its factors times their plane shares
+// (S_WORDS words) and in word 7 the lights it evaluated (S_WORDS <= 6); grid columns ceil(res.x / 2) at most
+// (viewer.rs nfac)
+fn dl_fac_at(px: vec2u) -> u32 {
+  let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u; let s = dl_stride(); let r = px / s;
+  return 3u * npx() + 4u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (r.y * ((u32(frame.res.x) + s - 1u) / s) + r.x);
+}
+// the factors of p's cell's marched corners, into g_vis_in
+fn dl_fill(px: vec2u, p: vec3f, n: vec3f) {
+  let s = dl_stride(); let c0 = (px / s) * s; let fr = vec2f(px - c0) / f32(s);
+  let fp = 2. * frame.tan_h / frame.res.y * dot(p - frame.eye.xyz, frame.fw.xyz);   // a pixel's footprint at p
+  // per light: the weighted sum and weight of the corners that know it; any corner on p's surface
+  var acc = array<vec4f, S_WORDS>(); var cw = array<vec4f, S_WORDS>(); var ws = 0.;
+  var near = Words(); var near_m = 0u; var dn = 1e30;   // the corner nearest p's plane
+  for (var j = 0u; j < 4u; j++) {
+    let o = vec2u(j & 1u, j >> 1u); let q = c0 + o * s;
+    if (any(vec2f(q) >= frame.res)) { continue; }
+    let gn = textureLoad(gb_nrm, vec2i(q), 0);
+    if (gn.w <= 0.) { continue; }
+    let k = dl_fac_at(q);
+    var f: Words;
+    for (var v = 0u; v < S_VEC; v++) { f[v] = bitcast<vec4u>(hist[k + v]); }
+    let m = bitcast<u32>(hist[k + 1u].w);
+    let d = abs(dot(n, textureLoad(gb_pos, vec2i(q), 0).xyz - p));
+    if (d < dn) { dn = d; near = f; near_m = m; }
+    if (dot(gn.xyz, n) < .9 || d > max(f32(s), 2.) * fp) { continue; }
+    let b = select(1. - fr, fr, o == vec2u(1u)); let wq = max(b.x * b.y, 1e-4);
+    for (var w = 0u; w < S_WORDS; w++) {
+      let mb = vec4f((vec4u(m >> (4u * w)) >> vec4u(0u, 1u, 2u, 3u)) & vec4u(1u));
+      acc[w] += wq * mb * unpack4x8unorm(word(f, w)); cw[w] += wq * mb;
+    }
+    ws += wq;
+  }
+  var vin = Words();
+  for (var w = 0u; w < S_WORDS; w++) {
+    var x = select(vec4f(1.), acc[w] / max(cw[w], vec4f(1e-6)), cw[w] > vec4f(0.));
+    if (ws == 0.) {
+      let mb = (vec4u(near_m >> (4u * w)) >> vec4u(0u, 1u, 2u, 3u)) & vec4u(1u);
+      x = select(vec4f(1.), unpack4x8unorm(word(near, w)), mb != vec4u(0u));
+    }
+    set_word(&vin, w, pack4x8unorm(x));
+  }
+  g_vis_in = vin;
+}
+fn dl_px(px: vec2u) {
   let res = frame.res;
-  if (f32(gid.x) >= res.x || f32(gid.y) >= res.y) { return; }
-  let rd = cam_dir(vec2f(gid.xy) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
-  let di = gid.y * u32(res.x) + gid.x; g_di = di;
-  let hit = primary_hit(frame.eye.xyz, rd, vec2i(gid.xy));
+  if (f32(px.x) >= res.x || f32(px.y) >= res.y) { return; }
+  let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
+  let di = px.y * u32(res.x) + px.x; g_di = di;
+  let hit = primary_hit(frame.eye.xyz, rd, vec2i(px));
   if (!hit.ok) { return; }
   let p = hit.p; let n = hit.n; let mat = surf_mat(p, hit.id);
-  let E = direct_px(p, n);
+  var E: vec3f;
+  if (DL_FILL) { dl_fill(px, p, n); g_vis_use = ALL_SLOTS; g_vis_rec = true; E = direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u; }
+  else { E = direct_px(p, n); }
+  if (!DL_FILL && dl_stride() > 1u) {
+    var f = Words();
+    for (var w = 0u; w < S_WORDS; w++) {
+      var c = vec4f(0.);
+      for (var i = 0u; i < 4u; i++) { if (4u * w + i < S_SLOTS) { c[i] = g_vis_b[4u * w + i]; } }
+      set_word(&f, w, pack4x8unorm(c));
+    }
+    let k = dl_fac_at(px);
+    var hi = vec4u(0u); if (S_VEC == 2u) { hi = f[S_VEC - 1u]; }
+    hi.w = g_vis_m;
+    hist[k] = bitcast<vec4f>(f[0]); hist[k + 1u] = bitcast<vec4f>(hi);
+  }
   var Sd = vec3f(0.);
   if (!lambert(mat)) {
     let gi = !DIRECT_ONLY && frame.gi != 0u;
@@ -782,6 +854,15 @@ fn dl_main(@builtin(global_invocation_id) gid: vec3u) {
   }
   hist[(1u - vu.misc.w) * npx() + di] = vec4f(E, 0.);
   hist[2u * npx() + di] = vec4f(Sd, 0.);
+}
+// the marched pixels (dispatched over the grid) and the others (over every pixel; the grid's return)
+@compute @workgroup_size(8, 8)
+fn dl_main(@builtin(global_invocation_id) gid: vec3u) { dl_px(gid.xy * dl_stride()); }
+@compute @workgroup_size(8, 8)
+fn dl_fill_main(@builtin(global_invocation_id) gid: vec3u) {
+  let s = dl_stride();
+  if (all(gid.xy % s == vec2u(0u))) { return; }
+  dl_px(gid.xy);
 }
 
 // Screen tiles of 8x8 pixels (lookup.wgsl tile_light): per tile, after the near-trace quads in the view scratch,

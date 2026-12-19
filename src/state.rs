@@ -60,6 +60,8 @@ pub struct FrameState {
     pub lod_rate: f32,
     /// GPU ms per frame for the probe updates (setting giQuality, solver.rs GI_QUALITY_MS)
     pub gi_ms: f32,
+    /// direct-light shadow quality (setting shadowQuality, viewer.rs SHADOW_QUALITY): (grid stride, weak share)
+    pub shadow_q: (u32, f32),
     pub lod_hit_c0: bool,
     /// object-space mover probes (settings movers / moverContact)
     pub movers: bool,

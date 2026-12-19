@@ -421,6 +421,18 @@ var<private> g_vis_rec: bool = false;
 var<private> g_vis_all: bool = false;
 var<private> g_vis_use: u32 = 0u;
 var<private> g_vis_in: Words;
+// the direct pass's filled pixels (view.wgsl dl_fill_main) are given every light's factor: their pipeline sets this,
+// which leaves the march out of its code. With g_vis_rec, g_vis_b records each light's factor times its cone's share
+// above the receiver's plane (plane_share; for a marched light its share of the cone before the plane's quotient) and
+// g_vis_m the lights evaluated (those the probes prove blocked included, with factor 0; not those below the horizon or
+// too faint to count); a filled pixel's given factors are such products, which it divides by its own plane's share.
+const DL_FILL: bool = false;
+var<private> g_vis_b: array<f32, S_SLOTS>;
+var<private> g_vis_m: u32 = 0u;
+// the share of a light's cone (axis l, half-angle tangent tan_a, length tmax) above the receiver's plane (normal n)
+fn plane_share(lift: f32, tmax: f32, n: vec3f, l: vec3f, tan_a: f32) -> f32 {
+  return max(smoothstep(-1., 1., (lift / tmax + dot(n, l)) / max(tan_a, .004)), 1e-3);
+}
 // the stretch of t each light's march skips (same slots: start and end in component slot % 4 of entries slot / 4 and
 // S_WORDS + slot / 4): the view pass sets the one its tile's proof covered (tile_light)
 var<private> g_sh_skip: array<vec4f, 2u * S_WORDS>;
@@ -486,7 +498,7 @@ fn direct_light(p: vec3f, n: vec3f, lift: f32) -> vec3f { return direct_light_m(
 fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   if (frame.direct == 0u || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * lift;
-  if (g_vis_rec) { g_vis = array<f32, S_SLOTS>(); }
+  if (g_vis_rec) { g_vis = array<f32, S_SLOTS>(); g_vis_b = array<f32, S_SLOTS>(); g_vis_m = 0u; }
   var vw = vec2u(0u); if (g_vis_use != ALL_SLOTS) { vw = vis_word(ro); }
   let nl = min(frame.num_lights, MAX_LIGHTS); let nk = 1u + nl + n_rects();
   // the light being marched, and its march: cone j (-1 main, 0-3 sub-cones; -2 none: find the next light)
@@ -504,7 +516,8 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
         let k = kn; kn++;
         var skip: bool; s = 1.;
         if (k == 0u) {
-          if (!((mask & 256u) != 0u && dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0. && !vis_blocked(vw, 8u, frame.sun_dir.w))) { continue; }
+          if (!((mask & 256u) != 0u && dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.)) { continue; }
+          if (vis_blocked(vw, 8u, frame.sun_dir.w)) { if (g_vis_rec) { g_vis_m |= 256u; } continue; }
           l = normalize(frame.sun_dir.xyz); let c = dot(n, l);
           if (!(c > 0.) && !g_vis_all) { continue; }
           K = frame.sun_col.xyz * c; tmax = 30.; tan_a = frame.sun_ext.x; skip = (VSKIP & 1u) != 0u; slot = 8;
@@ -518,7 +531,8 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
           // negligible lights (far away; below LIGHT_CUT irradiance, faded in up to 2x) are dropped before their shadow ray
           let Ei = frame.light_col[i].xyz * f;
           let w = select(smoothstep(LIGHT_CUT, 2. * LIGHT_CUT, dot(Ei, vec3f(.2126, .7152, .0722))), 1., g_vis_all);
-          if (w <= 0. || vis_blocked(vw, i, frame.light_col[i].w)) { continue; }
+          if (w <= 0.) { continue; }
+          if (vis_blocked(vw, i, frame.light_col[i].w)) { if (g_vis_rec) { g_vis_m |= 1u << i; } continue; }
           let lr = frame.light_pos_r[i].xyz - ro; let Dr = length(lr); l = lr / Dr;
           K = Ei; s = w; tmax = max(Dr - R, .01); tan_a = sin_a / sqrt(1. - sin_a * sin_a); skip = (VSKIP & 2u) != 0u; slot = i32(i);
         } else {
@@ -536,18 +550,20 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
           let lv = c + .5 * (e1 + e2) - ro; let D = length(lv); l = lv / D;
           let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
           let clear = min(re / max(abs(dot(l, a)) / la, .1), .5 * D);
-          if (vis_blocked(vw, 9u + i, frame.rects[4u * i + 3u].w)) { continue; }
+          if (vis_blocked(vw, 9u + i, frame.rects[4u * i + 3u].w)) { if (g_vis_rec) { g_vis_m |= 1u << (9u + i); } continue; }
           K = frame.rects[4u * i + 3u].xyz; s = f; tmax = D - clear; tan_a = re * sqrt(abs(dot(l, a)) / la) / D; skip = (VSKIP & 2u) != 0u; slot = i32(9u + i);
         }
         var sh = 1.;
         let bt = 1u << u32(slot);
         if ((g_vis_use & bt) != 0u) { sh = factor(g_vis_in, u32(slot)); }
-        else if (!skip) {
+        else if (!skip && !DL_FILL) {
           let e = u32(slot) / 4u; let c = u32(slot) % 4u; sk = vec2f(g_sh_skip[e][c], g_sh_skip[S_WORDS + e][c]);
           if (!(sk.x <= .01 && sk.y >= tmax)) { g_sh_static = (g_vis_stat & bt) != 0u; g_sh_dyn = (g_vis_dyn & bt) != 0u; found = true; break; }
         }
+        let hz = plane_share(lift, tmax, n, l, tan_a);
+        if (DL_FILL && !g_vis_all) { sh = min(sh / hz, 1.); }
         E += K * (s * sh);
-        if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; }
+        if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; g_vis_b[slot] = sh * hz; g_vis_m |= bt; }
       }
       if (!found) { break; }
       j = -1; t0 = .01; acc = 0.;
@@ -579,9 +595,10 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
     if (sh >= 0.) {
       // the share the receiver's plane leaves (hz above); g_vis_all records the bare march (light_vis.wgsl: its
       // factors serve points with other normals)
-      if (!g_vis_all) { sh = min(sh / max(smoothstep(-1., 1., (lift / tmax + dot(n, l)) / max(tan_a, .004)), 1e-3), 1.); }
+      let hz = plane_share(lift, tmax, n, l, tan_a);
+      if (!g_vis_all) { sh = min(sh / hz, 1.); }
       E += K * (s * sh);
-      if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; }
+      if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; g_vis_b[slot] = sh * hz; g_vis_m |= 1u << u32(slot); }
       j = -2;
     }
   }
