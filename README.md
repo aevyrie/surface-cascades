@@ -246,6 +246,8 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
 - `./reftest.sh` checks the reference is bit-identical across field resolutions.
 - `./ab.sh` interleaves whole runs for timing A/Bs; `VIEW_AB='from=>to'` compiles a B view pipeline from a text
   substitution (several joined by `&&&`) and alternates it frame by frame (same clocks and contention).
+  `BUDGET_AB=<laps>` with `--bench` alternates the path's laps in pairs between the per-frame move budget and doing
+  a move's work all at once; each frame logs its side as the CPU section `ab budget off`.
 
 ## Web build (wasm32 + WebGPU)
 

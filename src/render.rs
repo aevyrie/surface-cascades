@@ -186,7 +186,10 @@ fn prepare_gi(
     // The work a move brings in (probe-ring snaps, clipmap dense samples) spread over frames in one CPU budget
     // (solver::FRAME_CPU_MS), as the viewer does it; scripted runs other than benchmarks do it all on the frame that
     // needs it (the same frames on any machine).
-    let budgeted = !HEADLESS.load(std::sync::atomic::Ordering::Relaxed) || f.bench != 0;
+    let budgeted = (!HEADLESS.load(std::sync::atomic::Ordering::Relaxed) || f.bench != 0) && !f.budget_off;
+    if *crate::viewer::BUDGET_AB > 0 {
+        gi.timer.cpu("ab budget off", f.budget_off as u32 as f64);
+    }
     let mut cpu_us = budgeted.then(|| crate::solver::FRAME_CPU_MS * 1e3 * rayon::current_num_threads() as f64);
     if !f.freeze {
         // probe rings to the camera: their snaps first, the coarsest levels' first

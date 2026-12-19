@@ -80,6 +80,9 @@ pub struct FrameState {
     pub split: f32,
     /// benchmark phase of this frame: 0 none, 1 warm-up, 2 measured (GPU timings logged only for 2)
     pub bench: u8,
+    /// in-process A/B of the move budget (BUDGET_AB, viewer.rs Bench): this benchmark frame does the work a move
+    /// brings in all at once, as unbudgeted runs do
+    pub budget_off: bool,
     /// scripted runs: save the output image (read back from the GPU, without the HUD) to this path
     pub capture: Option<String>,
     /// raw dump of this frame's output (Rgba16Float rows, header: width, height as u32), e.g. the ghost test
