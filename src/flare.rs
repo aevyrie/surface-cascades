@@ -1,17 +1,25 @@
-//! Lens glare (shaders/flare.wgsl): the view's linear radiance (the hdr buffer) convolved with a lens's point spread
-//! function by FFT, then tonemapped into the displayed image. It follows bevy_lens_flare
-//! (github.com/aevyrie/bevy_lens_flare): the same PSF (`flare/psf.rs`: Fraunhofer diffraction at an n-blade iris with
-//! dust and scratches, summed over wavelength, plus a power-law halo for scatter in the glass), the same convolution
-//! and the same defaults. Its ghosts, off by default there, are not part of it.
+//! Lens glare (shaders/flare.wgsl): the view's linear radiance convolved with a lens's point spread function by FFT.
+//! It follows bevy_lens_flare (github.com/aevyrie/bevy_lens_flare): the same PSF (`flare/psf.rs`: Fraunhofer
+//! diffraction at an n-blade iris with dust and scratches, summed over wavelength, plus a power-law halo for scatter in
+//! the glass), the same convolution, the same defaults and its optional firefly clamp. Its ghosts, off by default
+//! there, and its Bloom-matching kernel are not part of it.
 //!
 //! The glare conserves energy: each pixel keeps `1 - k` of its light and the glare carries the other `k`
 //! ([`glare_fraction`]: about 1% at the defaults, what a real lens's diffraction puts into its spikes at f/8), so it
 //! shows only around sources far brighter than their surroundings. The convolution runs on an N×N grid with the
 //! image averaged down into its top-left half and the rest zero, so light doesn't wrap around the screen; its cost
-//! doesn't depend on the glare's size. Most of it is the two full-resolution reads of the hdr buffer (the downsample
-//! and the composite); the transforms take about a fifth. The hdr buffer is left as is, so the reference dumps and
-//! diff views see the image without glare; the viewer skips it in the reference, split and diff views and in debug
-//! views.
+//! doesn't depend on the glare's size.
+//!
+//! It runs before temporal antialiasing, on the view pass's samples, and TAA (taa.rs) adds the glare as it reads
+//! them: the glare goes through TAA's history with the image, so it doesn't pulse with small, very bright lights that
+//! TAA doesn't fully settle, and a moving light keeps all of its glare. Most of its cost is the downsample's
+//! full-resolution read of the samples; the transforms take about a fifth. With TAA off, `composite` adds it to the
+//! hdr buffer and tonemaps. The viewer skips it in the reference, split and diff views and in debug views, so the
+//! reference dumps and diff statistics see the image without glare.
+//!
+//! Fireflies (setting flareFireflies, off by default): the downsample limits each pixel's luminance to the brightest
+//! of its eight neighbours', so a lone bright pixel of specular aliasing doesn't spread flickering glare. For
+//! viewing without TAA, which otherwise averages them out.
 
 mod psf;
 
@@ -37,7 +45,8 @@ struct FlareU {
     res: [u32; 2],
     intensity: f32,
     expo: f32,
-    _p: [f32; 2],
+    fireflies: u32,
+    _p: f32,
 }
 
 pub struct Flare {
@@ -48,6 +57,10 @@ pub struct Flare {
     composite: Pipe<wgpu::ComputePipeline>,
     sampler: wgpu::Sampler,
     target: Option<Target>,
+    /// this frame's glare fraction: 0 when the glare doesn't run
+    k: f32,
+    /// this frame's glare is composited by `encode_composite` (TAA off) rather than by TAA
+    composite_on: bool,
 }
 
 struct Target {
@@ -57,6 +70,8 @@ struct Target {
     /// rows (into grid A) and inverse rows (from grid B into the glare texture); columns (grid A into grid B);
     /// composite
     groups: [wgpu::BindGroup; 3],
+    /// the glare over the image region (TAA reads it)
+    glare: wgpu::TextureView,
     u: wgpu::Buffer,
     kernel: wgpu::Buffer,
     /// the iris blade count the kernel was built for
@@ -110,6 +125,7 @@ impl Flare {
                 tex,
                 sampler_entry(6),
                 storage_tex_entry(7, wgpu::TextureFormat::Rgba16Float),
+                storage_entry(8, false),
             ],
         );
         let source = || {
@@ -132,12 +148,14 @@ impl Flare {
             layout,
             sampler,
             target: None,
+            k: 0.0,
+            composite_on: false,
         }
     }
 
-    /// (Re)build the grids and the glare texture for the view's hdr buffer and output texture. The kernel is built on
-    /// the first `prepare` with the glare on.
-    pub fn set_target(&mut self, device: &wgpu::Device, hdr: &wgpu::Buffer, out: &wgpu::TextureView, res: UVec2) {
+    /// (Re)build the grids and the glare texture for the view pass's samples (`samples`), the resolved image (`hdr`)
+    /// and the output texture. The kernel is built on the first `prepare` with the glare on.
+    pub fn set_target(&mut self, device: &wgpu::Device, samples: &wgpu::Buffer, hdr: &wgpu::Buffer, out: &wgpu::TextureView, res: UVec2) {
         let region = image_region(N, res);
         // the image region is at most N / 2 tall, and rows below it stay zero: both grids hold N / 2 rows
         let grid_bytes = (N as u64) * (N as u64) * 16;
@@ -160,7 +178,7 @@ impl Flare {
         };
         let glare = mk_tex("flare glare", region);
         let dummy = mk_tex("flare dummy", UVec2::ONE);
-        let u = uniform_init(device, "flare u", &FlareU { region: region.to_array(), res: res.to_array(), intensity: 0.0, expo: 1.0, _p: [0.0; 2] });
+        let u = uniform_init(device, "flare u", &FlareU { region: region.to_array(), res: res.to_array(), intensity: 0.0, expo: 1.0, fireflies: 0, _p: 0.0 });
         let bg = |data: &wgpu::Buffer, spectrum: &wgpu::Buffer, read: &wgpu::TextureView, write: &wgpu::TextureView| {
             bind_group(
                 device,
@@ -168,25 +186,33 @@ impl Flare {
                 &self.layout,
                 &[
                     u.as_entire_binding(),
-                    hdr.as_entire_binding(),
+                    samples.as_entire_binding(),
                     data.as_entire_binding(),
                     spectrum.as_entire_binding(),
                     kernel.as_entire_binding(),
                     wgpu::BindingResource::TextureView(read),
                     wgpu::BindingResource::Sampler(&self.sampler),
                     wgpu::BindingResource::TextureView(write),
+                    hdr.as_entire_binding(),
                 ],
             )
         };
         let groups = [bg(&a, &b, &dummy, &glare), bg(&b, &a, &dummy, &glare), bg(&a, &b, &glare, out)];
-        self.target = Some(Target { res, region, groups, u, kernel, built: None });
+        self.target = Some(Target { res, region, groups, glare, u, kernel, built: None });
     }
 
-    /// Per-frame strength and exposure; builds the kernel when the glare is on and the iris changed (on the CPU, tens
-    /// of ms).
-    pub fn prepare(&mut self, queue: &wgpu::Queue, on: bool, intensity: f32, blades: u32, expo: f32) {
-        let Some(t) = &mut self.target else { return };
-        if on && t.built != Some(blades) {
+    /// Per-frame settings; builds the kernel when the glare is on and the iris changed (on the CPU, tens of ms).
+    /// `composite`: TAA is off this frame, so `encode_composite` adds the glare. Returns the glare's share of the
+    /// light for TAA to add (0 when the glare doesn't run this frame).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(&mut self, queue: &wgpu::Queue, on: bool, intensity: f32, blades: u32, fireflies: bool, expo: f32, composite: bool) -> f32 {
+        self.k = 0.0;
+        self.composite_on = false;
+        let Some(t) = &mut self.target else { return 0.0 };
+        if !on {
+            return 0.0;
+        }
+        if t.built != Some(blades) {
             let settings = psf::GlareSettings {
                 aperture: psf::Aperture { blades, ..Default::default() },
                 airy_radius: STARBURST_SIZE * t.region.y as f32,
@@ -210,26 +236,38 @@ impl Flare {
             queue.write_buffer(&t.kernel, 0, bytemuck::cast_slice(&packed));
             t.built = Some(blades);
         }
+        let ready = self.rows_forward.get().is_some() && self.columns_glare.get().is_some() && self.rows_inverse.get().is_some();
+        if !ready || (composite && self.composite.get().is_none()) {
+            return 0.0;
+        }
         let u = FlareU {
             region: t.region.to_array(),
             res: t.res.to_array(),
             intensity: glare_fraction(intensity, t.region),
             expo,
-            _p: [0.0; 2],
+            fireflies: fireflies as u32,
+            _p: 0.0,
         };
         queue.write_buffer(&t.u, 0, bytemuck::bytes_of(&u));
+        self.k = u.intensity;
+        self.composite_on = composite && u.intensity > 0.0;
+        self.k
     }
 
+    /// The glare texture (the image region's glare, which TAA samples); None before `set_target`.
+    pub fn glare(&self) -> Option<&wgpu::TextureView> {
+        self.target.as_ref().map(|t| &t.glare)
+    }
+
+    /// The glare from the view pass's samples, into the glare texture: before TAA.
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer) {
         let Some(t) = &self.target else { return };
-        if t.built.is_none() {
-            return;
-        }
-        let (Some(rows_forward), Some(columns_glare), Some(rows_inverse), Some(composite)) =
-            (self.rows_forward.get(), self.columns_glare.get(), self.rows_inverse.get(), self.composite.get())
-        else {
+        let (Some(rows_forward), Some(columns_glare), Some(rows_inverse)) = (self.rows_forward.get(), self.columns_glare.get(), self.rows_inverse.get()) else {
             return;
         };
+        if self.k <= 0.0 {
+            return;
+        }
         serial_barrier(enc);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("flare"), timestamp_writes: timer.writes("flare") });
         // rows below the image region are zero, so only its rows are transformed, forward and back
@@ -243,6 +281,17 @@ impl Flare {
         pass.set_bind_group(0, &t.groups[0], &[]);
         pass.set_pipeline(&rows_inverse);
         pass.dispatch_workgroups(t.region.y, 1, 1);
+    }
+
+    /// With TAA off: the glare added to the hdr buffer and the result tonemapped into the output. After TAA's copy of
+    /// the samples into the hdr buffer.
+    pub fn encode_composite(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer) {
+        let (Some(t), Some(composite)) = (&self.target, self.composite.get()) else { return };
+        if !self.composite_on {
+            return;
+        }
+        serial_barrier(enc);
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("flare composite"), timestamp_writes: timer.writes("flare composite") });
         pass.set_bind_group(0, &t.groups[2], &[]);
         pass.set_pipeline(&composite);
         pass.dispatch_workgroups(t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1);

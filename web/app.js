@@ -266,6 +266,7 @@ function buildControls(cat, st) {
     toggle('Lens glare', 'flare', 'Starburst and halo of a camera lens around bright lights');
     range('Glare strength', 'flareI', 0, 4, 0.05, v => v.toFixed(2), '1: as much light as a real lens at f/8 diffracts');
     range('Iris blades', 'flareBlades', 2, 9, 1, v => v < 3 ? 'round' : v, 'The starburst has one spike per blade (two for an even count)');
+    toggle('Glare firefly clamp', 'flareFireflies', 'Lone bright pixels spread no more glare than their neighbours, so flickering highlights don\'t make flickering glare. For viewing with TAA off, which otherwise averages them out');
   });
   section('Quality', true, () => {
     qualityRow();

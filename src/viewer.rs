@@ -82,7 +82,7 @@ struct Target {
     bg_ov_mover: wgpu::BindGroup,
     /// raster G-buffer (mesh scenes; 1×1 otherwise)
     gbuf: GBuffer,
-    /// linear radiance of the view after TAA (lens glare, reference diff, dumps)
+    /// linear radiance of the view after TAA, with the lens glare in the RC view (reference diff, dumps)
     _hdr: wgpu::Buffer,
 }
 
@@ -302,9 +302,13 @@ impl ViewPasses {
 
     pub fn prepare(&mut self, queue: &wgpu::Queue, f: &FrameState, perf: &crate::perf::SharedPerf) {
         self.reference.prepare(queue, f, self.time_dep, perf);
-        self.flare.prepare(queue, f.flare, f.flare_i, f.flare_blades, f.expo);
         // TAA resolves the shaded view (debug views and the --vskip count statistics show the raw samples)
-        let jit = self.taa.prepare(queue, f, self.frame_no, f.taa && f.debug == 0 && !self.sh_count);
+        let taa = f.taa && f.debug == 0 && !self.sh_count;
+        // lens glare: the RC view only (the reference views and debug views stay as they are); TAA adds it, or with
+        // TAA off its own composite
+        let glare_on = f.flare && f.flare_i > 0.0 && f.view == 0 && f.debug == 0 && !self.sh_count;
+        let glare = self.flare.prepare(queue, glare_on, f.flare_i, f.flare_blades, f.flare_fireflies, f.expo, !taa);
+        let jit = self.taa.prepare(queue, f, self.frame_no, taa, glare);
         let cam = [f.eye, f.rt, f.up, f.fw];
         let key = (f.near, f.near_rays, f.near_lv, f.debug, f.primary, f.res);
         let (pc, ok) = match &self.prev {
@@ -440,8 +444,8 @@ impl ViewPasses {
             ],
         );
         self.reference.set_target(device, view, &hdr, res);
-        self.flare.set_target(device, &hdr, view, res);
-        self.taa.set_target(device, &raw, &hdr, view, res);
+        self.flare.set_target(device, &raw, &hdr, view, res);
+        self.taa.set_target(device, &raw, &hdr, view, self.flare.glare().expect("flare target"), res);
         self.target = Some(Target { id, res, bg_view, bg_overlay, bg_ov_mover, gbuf, _hdr: hdr });
     }
 
@@ -517,11 +521,10 @@ impl ViewPasses {
             pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
             pass.dispatch_workgroups(t.res.x.div_ceil(2).div_ceil(8), t.res.y.div_ceil(2).div_ceil(8), 1);
         }
+        // lens glare from the samples, before TAA, which adds it (with TAA off, the glare's composite does)
+        self.flare.encode(enc, timer);
         self.taa.encode(enc, timer);
-        // lens glare: the RC view only (the reference views and debug views stay as they are)
-        if f.flare && f.flare_i > 0.0 && f.view == 0 && f.debug == 0 && !self.sh_count {
-            self.flare.encode(enc, timer);
-        }
+        self.flare.encode_composite(enc, timer);
         self.reference.encode(enc, timer, &solver.g0);
         if let Some(ov_pipe) = (f.probes >= 0 && (f.probes as usize) < t.bg_overlay.len()).then(|| self.ov_pipe.get()).flatten() {
             let lvl = f.probes as usize;
@@ -572,10 +575,11 @@ pub struct Controls {
     /// vertical field of view (radians): the scene camera's, or the camera preset's
     pub yfov: f32,
     /// lens glare (flare.rs): on, strength (1: a real lens at f/8; settings flare, flareI), iris blades (flareBlades;
-    /// fewer than 3: round)
+    /// fewer than 3: round), lone bright pixels clamped to their neighbours (flareFireflies)
     pub flare: bool,
     pub flare_i: f32,
     pub flare_blades: u32,
+    pub flare_fireflies: bool,
     /// temporal antialiasing (key A in orbit mode, `taa`)
     pub taa: bool,
     pub probes: i32,
@@ -670,7 +674,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "rooms": crate::scenes::camera_presets().iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
+            "direct": c.direct, "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodRR": c.lod_rr, "lodVis": c.lod_vis,
             "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "giQuality": crate::solver::GI_QUALITY_MS.iter().find(|q| q.1 == c.gi_ms).map_or("high", |q| q.0),
@@ -705,6 +709,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "flare" => c.flare = b(),
         "flareI" | "flare-i" => match f() { Some(x) => c.flare_i = x.clamp(0.0, 10.0), None => return false },
         "flareBlades" | "flare-blades" => match u() { Some(x) => c.flare_blades = x.min(16), None => return false },
+        "flareFireflies" | "flare-fireflies" => c.flare_fireflies = b(),
         "taa" => c.taa = b(),
         "near" => match u() { Some(x) if x <= 2 => c.near = x, _ => return false },
         "nearRays" | "near-rays" => match u() { Some(x) => c.near_rays = x.clamp(1, 16), None => return false },
@@ -1082,6 +1087,7 @@ impl Controls {
             flare: true,
             flare_i: 1.0,
             flare_blades: 3,
+            flare_fireflies: false,
             taa: true,
             probes: o.probes.unwrap_or(-1),
             probe_age: false,
@@ -1401,6 +1407,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.flare = c.flare;
     f.flare_i = c.flare_i;
     f.flare_blades = c.flare_blades;
+    f.flare_fireflies = c.flare_fireflies;
     f.taa = c.taa;
     f.probes = c.probes;
     f.probe_age = c.probe_age;

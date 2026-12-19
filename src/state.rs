@@ -25,10 +25,11 @@ pub struct FrameState {
     /// base-colour textures on primary pixels (false: the material's mean albedo, as everything the GI sees)
     pub textures: bool,
     pub expo: f32,
-    /// lens glare (flare.rs): on, strength (1: a real lens at f/8), iris blades
+    /// lens glare (flare.rs): on, strength (1: a real lens at f/8), iris blades, firefly clamp
     pub flare: bool,
     pub flare_i: f32,
     pub flare_blades: u32,
+    pub flare_fireflies: bool,
     /// temporal antialiasing (taa.rs)
     pub taa: bool,
     /// -1 = no overlay, else cascade level to draw

@@ -356,8 +356,8 @@ clip.
 A pixel's value is the radiance averaged over its area (a box pixel filter). One primary ray per pixel point-samples
 that average, so geometric edges and small highlights alias. Temporal antialiasing (`taa.rs`, `taa.wgsl`) spreads the
 samples over frames: frame n's primary rays pass through the offset Halton(2, 3)ₙ − ½ from their pixel centres (a
-16-frame cycle), in the exact SDF trace and in the raster G-buffer alike, and the shaded samples are resolved into
-the displayed image, before lens glare and tonemapping:
+16-frame cycle), in the exact SDF trace and in the raster G-buffer alike, and the shaded samples, with the lens glare
+added, are resolved into the displayed image, then tonemapped:
 
     C_n(x) = C_{n-1}(x') + (s_n(x) − C_{n-1}(x')) / k,   k = min(frames accumulated + 1, 16)
 
@@ -384,19 +384,23 @@ box-filtered over each reference texel.
 
 ## Lens glare
 
-The displayed image is the resolved radiance convolved with a camera lens's point spread function (`flare.rs`,
+The displayed image is the radiance convolved with a camera lens's point spread function (`flare.rs`,
 `flare.wgsl`; the method of bevy_lens_flare), then tonemapped. The PSF is Fraunhofer diffraction at the iris: the
 squared magnitude of the Fourier transform of an n-blade aperture with dust and scratches, summed over 16
 wavelengths (each a copy scaled by λ/550 nm, weighted by the CIE matching functions in linear sRGB), plus a
 power-law halo (falloff r^−2.5, 15% of the glare) for scatter in the glass. It is built on the CPU when the iris
-changes. Each frame the image is averaged into the top-left half of a 256×256 grid (zero elsewhere, so light
-doesn't wrap around; a texel is 10×10 pixels at 1280×800) and convolved in three passes, each line's FFT held in
-workgroup memory: the image's rows forward; each column of frequencies with its mirror column (the packed red and
+changes. Each frame the view pass's samples, before TAA, are averaged into the top-left half of a 256×256 grid
+(zero elsewhere, so light doesn't wrap around; a texel is 10×10 pixels at 1280×800) and convolved in three passes,
+each line's FFT held in workgroup memory and transformed with radix-4 butterflies: the image's rows forward; each column of frequencies with its mirror column (the packed red and
 green channels separate only with the spectrum at −k) forward, times the kernel's spectrum, and back; the rows
 back. Each pixel keeps 1 − k of its light and the glare carries k, with k set so the spikes
 hold what a real f/8 lens's diffraction puts there (about 1% of the light): glare moves light and adds none, so it
-shows around sources far brighter than their surroundings and nowhere else. The hdr buffer the reference and diff
-views compare is taken before it.
+shows around sources far brighter than their surroundings and nowhere else. TAA adds the glare to each sample as it
+reads it, so the glare is resolved with the image: it doesn't pulse with small, very bright lights that TAA doesn't
+fully settle, and lights that move keep their glare. With TAA off the glare has its own composite. An option
+(flareFireflies) limits each pixel's luminance in the glare's input to its brightest neighbour's, so a lone flickering
+highlight spreads no flickering glare without TAA. The reference, split and diff views, which the statistics and dumps
+come from, are without glare.
 
 ## Direct light
 

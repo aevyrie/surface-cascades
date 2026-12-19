@@ -1,7 +1,10 @@
 //! Temporal antialiasing (shaders/taa.wgsl). The view pass traces (or rasterizes) its primary visibility through a
 //! sub-pixel offset that cycles through the Halton (2, 3) sequence; this pass resolves those samples into the `hdr`
-//! buffer that the lens glare, the tonemapped output, the reference comparison and the dumps read. The view pass writes its
-//! samples to `raw`; with TAA off (or in debug views) `raw` is copied to `hdr` unchanged and there is no offset.
+//! buffer that the tonemapped output, the reference comparison and the dumps read. The view pass writes its samples
+//! to `raw`; with TAA off (or in debug views) `raw` is copied to `hdr` unchanged and there is no offset.
+//!
+//! The lens glare (flare.rs) is computed from the samples before this pass, which adds it to each sample as it reads
+//! it (`1 - k` of the sample's light plus `k` times the glare), so the glare is resolved with the image.
 
 use crate::gpu_util::*;
 use bevy::math::{UVec2, Vec2, Vec3};
@@ -38,6 +41,9 @@ struct TaaU {
     jit: [f32; 2],
     valid: u32,
     rd: u32,
+    /// the lens glare's share of the light (0: no glare this frame)
+    glare: f32,
+    _p: [f32; 3],
 }
 
 struct Target {
@@ -51,6 +57,7 @@ pub struct Taa {
     layout: wgpu::BindGroupLayout,
     pipe: Pipe<wgpu::ComputePipeline>,
     u: wgpu::Buffer,
+    sampler: wgpu::Sampler,
     target: Option<Target>,
     /// resolve this frame (else copy raw to hdr)
     active: bool,
@@ -61,33 +68,68 @@ pub struct Taa {
 
 impl Taa {
     pub fn new(device: &wgpu::Device) -> Self {
+        let glare = wgpu::BindGroupLayoutEntry {
+            binding: 5,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
         let layout = layout(
             device,
             "taa",
-            &[uniform_entry(0), storage_entry(1, true), storage_entry(2, false), storage_entry(3, false), storage_tex_entry(4, wgpu::TextureFormat::Rgba16Float)],
+            &[
+                uniform_entry(0),
+                storage_entry(1, true),
+                storage_entry(2, false),
+                storage_entry(3, false),
+                storage_tex_entry(4, wgpu::TextureFormat::Rgba16Float),
+                glare,
+                sampler_entry(6),
+            ],
         );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("taa glare"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let pipe = compute_pipeline(device, "taa", || format!("{}\n{}", src("camera.wgsl"), src("taa.wgsl")), &[&layout]);
         let u = uniform_init(device, "taa u", &TaaU::zeroed());
-        Self { layout, pipe, u, target: None, active: false, prev: None, rd: 0 }
+        Self { layout, pipe, u, sampler, target: None, active: false, prev: None, rd: 0 }
     }
 
-    /// `raw`: the view pass's samples; `hdr`: the resolved image; `out`: the tonemapped output texture.
-    pub fn set_target(&mut self, device: &wgpu::Device, raw: &wgpu::Buffer, hdr: &wgpu::Buffer, out: &wgpu::TextureView, res: UVec2) {
+    /// `raw`: the view pass's samples; `hdr`: the resolved image; `out`: the tonemapped output texture; `glare`: the
+    /// lens glare (flare.rs) over the image.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_target(&mut self, device: &wgpu::Device, raw: &wgpu::Buffer, hdr: &wgpu::Buffer, out: &wgpu::TextureView, glare: &wgpu::TextureView, res: UVec2) {
         let npx = res.x as u64 * res.y as u64;
         let hist = storage_zeroed(device, "taa history", 2 * npx * 16);
         let bg = bind_group(
             device,
             "taa",
             &self.layout,
-            &[self.u.as_entire_binding(), raw.as_entire_binding(), hdr.as_entire_binding(), hist.as_entire_binding(), wgpu::BindingResource::TextureView(out)],
+            &[
+                self.u.as_entire_binding(),
+                raw.as_entire_binding(),
+                hdr.as_entire_binding(),
+                hist.as_entire_binding(),
+                wgpu::BindingResource::TextureView(out),
+                wgpu::BindingResource::TextureView(glare),
+                wgpu::BindingResource::Sampler(&self.sampler),
+            ],
         );
         self.prev = None;
         self.target = Some(Target { res, bg, raw: raw.clone(), hdr: hdr.clone() });
     }
 
     /// This frame's sample offset (zero when TAA doesn't resolve it) after writing the resolve's uniform.
-    /// `active`: TAA on for this frame's image (the shaded view, not a debug view).
-    pub fn prepare(&mut self, queue: &wgpu::Queue, f: &crate::state::FrameState, frame_no: u32, active: bool) -> Vec2 {
+    /// `active`: TAA on for this frame's image (the shaded view, not a debug view). `glare`: the lens glare's share of
+    /// the light this frame (flare.rs prepare).
+    pub fn prepare(&mut self, queue: &wgpu::Queue, f: &crate::state::FrameState, frame_no: u32, active: bool, glare: f32) -> Vec2 {
         self.active = active;
         let Some(t) = &self.target else { return Vec2::ZERO };
         if !active {
@@ -111,6 +153,8 @@ impl Taa {
             jit: jit.to_array(),
             valid,
             rd: self.rd,
+            glare,
+            _p: [0.0; 3],
         };
         queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&u));
         self.rd ^= 1;

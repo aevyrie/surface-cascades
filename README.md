@@ -55,7 +55,8 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
   shadow and add no bounce (`docs/ALGORITHM.md`, E12).
 - **Antialiasing.** Primary rays (and the raster G-buffer) are offset within their pixel by a 16-frame Halton
   sequence; `taa.rs` blends each frame's samples into the reprojected history, clipped to the frame's own 3×3
-  neighbourhood, before lens glare and tonemapping. It antialiases only: the GI it receives is already denoised.
+  neighbourhood, with the lens glare added to its samples, then tonemaps. It antialiases only: the GI it receives is
+  already denoised.
 - **Reference.** A progressive path tracer (`reference.rs`) traces the true scene (exact analytic SDF, or triangle
   BVHs for meshes), independent of every real-time structure, for split/diff views and error stats.
 
@@ -70,7 +71,7 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 | `snapper.rs`, `linker.rs` | probe placement on surfaces; parent links |
 | `solver.rs`, `lod.rs` | cascades (per dependency wave of level entries a trace-and-merge and a shade dispatch, all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
 | `taa.rs` | temporal antialiasing: jittered primary visibility resolved with reprojection and a neighbourhood clip |
-| `flare.rs`, `flare/psf.rs` | lens glare on the displayed image: the image convolved by FFT with a lens's point spread function |
+| `flare.rs`, `flare/psf.rs` | lens glare: the view's samples convolved by FFT with a lens's point spread function, added before TAA |
 | `movers.rs` | object-space probes for moving objects |
 | `skin.rs` | skinned meshes: raster payload (bind pose, joints, weights) |
 | `viewer.rs`, `render.rs`, `main.rs` | view pass (shading, near trace, reflections), controls, render-graph glue, CLI |
