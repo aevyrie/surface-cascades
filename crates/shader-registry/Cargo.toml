@@ -12,7 +12,8 @@ futures-lite = "2"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # compaction to the entry points' code (shader_module)
 naga = { version = "30", features = ["wgsl-in"] }
-wgpu = { version = "30", default-features = false, features = ["wgsl", "naga-ir"] }
+# std: error scopes per thread (the pipes' first builds run on threads of their own)
+wgpu = { version = "30", default-features = false, features = ["wgsl", "naga-ir", "std"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen-futures = "0.4"

@@ -171,6 +171,9 @@ struct Slot<T> {
     err: Mutex<Option<String>>,
     /// a lazy pipe not built yet: the device its first `get` builds with
     pending: Mutex<Option<wgpu::Device>>,
+    /// natively, the first build of a pipe that isn't lazy, running on a thread of its own
+    #[cfg(not(target_arch = "wasm32"))]
+    building: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 /// A pipeline (or several built from one module) that is rebuilt when a shader file it reads changes.
@@ -188,6 +191,7 @@ impl<T: Clone + Send + 'static> Pipe<T> {
     /// The last pipeline that built successfully (None if no build has succeeded yet). A lazy pipe builds here
     /// the first time.
     pub fn get(&self) -> Option<T> {
+        self.0.wait();
         let pending = self.0.pending.lock().unwrap().take();
         if let Some(device) = pending {
             self.0.first_build(&device);
@@ -197,11 +201,14 @@ impl<T: Clone + Send + 'static> Pipe<T> {
 
     /// Number of successful builds: changes when the pipeline is rebuilt.
     pub fn version(&self) -> u32 {
+        self.0.wait();
         self.0.version.load(Ordering::Relaxed)
     }
 
     /// Build from `source` with `build` (which receives the compiled module). If the files on disk don't build,
-    /// the embedded copies are used (and an error in those panics).
+    /// the embedded copies are used (and an error in those panics). Natively the build runs on a thread of its own,
+    /// so the pipes created together compile in parallel (and alongside the caller's other work); the pipe's first
+    /// use waits for it. The web's pipelines compile in the browser, which returns at once.
     pub fn new(
         device: &wgpu::Device,
         label: &str,
@@ -211,7 +218,7 @@ impl<T: Clone + Send + 'static> Pipe<T> {
         Self::cached(device, label, source, build, false)
     }
 
-    /// As [`Pipe::new`], built on the first [`Pipe::get`] instead of now.
+    /// As [`Pipe::new`], built on the first [`Pipe::get`] instead of on creation.
     pub fn lazy(
         device: &wgpu::Device,
         label: &str,
@@ -244,6 +251,12 @@ impl<T: Clone + Send + 'static> Pipe<T> {
         if lazy {
             *pipe.0.pending.lock().unwrap() = Some(device.clone());
         } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let (slot, device) = (pipe.0.clone(), device.clone());
+                *pipe.0.building.lock().unwrap() = Some(std::thread::spawn(move || slot.first_build(&device)));
+            }
+            #[cfg(target_arch = "wasm32")]
             pipe.0.first_build(device);
         }
         if let Some(k) = key {
@@ -266,6 +279,8 @@ impl<T: Clone + Send + 'static> Pipe<T> {
             deps: Mutex::new(HashSet::new()),
             err: Mutex::new(None),
             pending: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            building: Mutex::new(None),
         });
         // a pipe not built yet has no files recorded, so a reload passes it by
         #[cfg(not(target_arch = "wasm32"))]
@@ -278,6 +293,16 @@ impl<T: Clone + Send + 'static> Pipe<T> {
 }
 
 impl<T: Clone + Send + 'static> Slot<T> {
+    /// Waits for the first build's thread, if it is still running (its panic is this thread's).
+    fn wait(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(h) = self.building.lock().unwrap().take() {
+            if let Err(e) = h.join() {
+                std::panic::resume_unwind(e);
+            }
+        }
+    }
+
     /// The first build: from the files, else from the embedded copies.
     fn first_build(&self, device: &wgpu::Device) {
         if let Err(e) = self.rebuild(device, false) {
@@ -394,6 +419,7 @@ trait Reload: Send + Sync {
 #[cfg(not(target_arch = "wasm32"))]
 impl<T: Clone + Send + 'static> Reload for Slot<T> {
     fn reload(&self, device: &wgpu::Device, changed: &HashSet<&'static str>) -> Option<Result<(), String>> {
+        self.wait();
         if self.deps.lock().unwrap().is_disjoint(changed) {
             return None;
         }

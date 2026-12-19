@@ -391,7 +391,9 @@ picks a phase.
   reaches it: the shadow march (`soft_shadow_cone`) has one call site in `soft_shadow`, `soft_shadow` one in
   `direct_light_m`, and `direct_light_m` one in `hit_direct` (lookup.wgsl). The view pipeline is specialized per
   (debug view, primary mode) and compiled on first use, as are the reference views' and the probe overlay's passes
-  (`Pipe::lazy`). Natively each module is compacted to what its entry points reach before the driver compiles it.
+  (`Pipe::lazy`). Natively each module is compacted to what its entry points reach before the driver compiles it, and
+  the pipelines created together compile in parallel, each on a thread of its own, alongside the scene's setup; a
+  pipeline's first use waits for its compile.
   Each compile logs its time; `COLD_SHADERS=1` bypasses the driver's shader cache, so the times are those of a first
   run (`COLD_SHADERS=<tag>`: bypasses it the first time the tag is used, for a second scene compiled after a first).
   The web page's status line counts the compiles the browser has finished.
