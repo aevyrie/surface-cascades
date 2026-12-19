@@ -2,7 +2,8 @@
 
   python3 report/build.py [--exe target/release/surface-rc] [--bevy tools/bevy-baseline/target/release/bevy-baseline]
 
-Every image and number on report/index.html comes from here:
+Every image and number on report/index.html comes from here, except the labelled comparison sheets in report/figs/
+(made with tools/compare.py and committed):
 - data.json: per view, error and brightness against the Cycles render of the scene's glTF file, and the GPU time per
   frame with its per-pass split; the commit and date of the build.
 - media/: per view, the render and the Cycles render denoised for display (tools/cycles_denoise.py); the step-by-step

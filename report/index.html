@@ -108,7 +108,7 @@ iframe.live{display:block;width:100%;aspect-ratio:16/10;max-height:80vh;border:0
   </div>
 </div></header>
 
-<nav class="toc" aria-label="Sections"><a href="#summary">In brief</a><a href="#live">Try it</a><a href="#approach">The idea</a><a href="#frame">One frame</a><a href="#how">Step by step</a><a href="#looks">Results</a><a href="#quality">Accuracy</a><a href="#bevy">Against plain Bevy</a><a href="#perf">Performance</a><a href="#limits">Limitations</a></nav>
+<nav class="toc" aria-label="Sections"><a href="#summary">In brief</a><a href="#live">Try it</a><a href="#approach">The idea</a><a href="#frame">One frame</a><a href="#choices">Design choices</a><a href="#how">Step by step</a><a href="#looks">Results</a><a href="#quality">Accuracy</a><a href="#bevy">Against plain Bevy</a><a href="#perf">Performance</a><a href="#limits">Limitations</a><a href="#next">Next</a></nav>
 
 <section class="band" id="summary"><div class="wrap two">
   <div>
@@ -147,15 +147,30 @@ iframe.live{display:block;width:100%;aspect-ratio:16/10;max-height:80vh;border:0
 
 <section class="band" id="frame"><div class="wrap">
   <h2>Inside one frame</h2>
-  <p>Every frame runs the same short pipeline. Each stage handles one range of light transport and leaves the next range to the stage after it, so nothing is counted twice.</p>
+  <p>Every frame runs the same short pipeline over one distance field of the scene. Each stage handles one range of light transport and leaves the next range to the stage after it, so nothing is counted twice.</p>
   <ol class="steps-list">
+    <li><b>The scene's distance field, built at load.</b> Probe rays, shadow cones and reflection cones sphere-trace a signed distance field, baked per mesh and composited into a sparse clipmap whose voxel matches the level-0 probe spacing. A field holds a surface thinner than a voxel only as a shallow dip, which rays would cross. So the bake gives every face a solid slab about 1.75 voxels deep behind it, wrapping round open edges, and widens closed boards thinner than that about their middle. Solids thicker than the slab keep their shape, and a sheet's front, where light and the camera arrive, stays where it is: single-sided roofs, open shells and thin boards block light as they do in the scene. Pixels on a sheet's back start their field lookups past the slab.</li>
     <li><b>Primary visibility, at full resolution.</b> Pixels see the exact triangles, jittered sub-pixel every frame for antialiasing. Materials, normals and depth come from here. The image is never rendered small and scaled up.</li>
-    <li><b>Direct light with soft shadows.</b> Each light is evaluated analytically. Its shadow is a cone traced through the distance field toward the light's disc, and the penumbra is estimated from how close the cone passes to the occluder on both sides of its edge, so penumbra width grows with distance from the occluder. Lights that can contribute at most a small, bounded fraction of a pixel's direct light skip their shadow march. Before the march, each 8×8 screen tile tries to prove a light unoccluded for all its pixels at once: one cone wide enough to contain every pixel's cone, marched with the distance field's bound. Tiles that pass skip the per-pixel march for that light; the rest march as usual, so contacts and penumbrae always come from the march.</li>
-    <li><b>Cascade update.</b> Probes trace their distance interval through the distance field, shade what they hit with direct light plus last frame's irradiance at the hit (which adds one bounce per frame), and merge with the level above. Each probe keeps a soft-shadow factor per light (still lights refreshed every 4 frames, moving lights every frame), and a hit's direct light reads its probes' factors instead of marching a new shadow ray. A scheduler updates the probes that matter to the current view, at a rate set by their level and whether anything near them changed.</li>
+    <li><b>Direct light with soft shadows.</b> Each light is evaluated analytically, in a pass of its own before shading. Its shadow is a cone traced through the distance field toward the light's disc, and the penumbra is estimated from how close the cone passes to the occluder on both sides of its edge, so penumbra width grows with distance from the occluder. Before the march, each 8×8 screen tile tries to prove a light clear for all its pixels at once (one cone wide enough to contain every pixel's cone), or blocked for all of them (solid deeper than any pixel's cone along the way, such as a wall between rooms). Proved tiles skip the per-pixel march; the rest march as usual, so contacts and penumbrae always come from the march. Lights that contribute at most a small, bounded fraction of a pixel's direct light take their shadow from the probes instead.</li>
+    <li><b>Cascade update.</b> Probes trace their distance interval through the distance field, shade what they hit with direct light plus last frame's irradiance at the hit (which adds one bounce per frame), and merge with the level above. Each probe keeps a soft-shadow factor per light in two parts: the static scene's share, kept until the probe's cell or the light changes, and the moving objects' share, marched again along the same cone only when a mover can reach it. The factor is the lesser of the two. Probe-ray hits evaluate each light in closed form and take its shadow from these factors instead of marching. A scheduler updates the probes that matter to the current view, within a fixed GPU budget per frame.</li>
     <li><b>Near field (cascade −1).</b> Level-0 probes are too coarse for contact shading at the pixel's own scale, so each pixel traces a few short rays itself, up to where level 0 begins. Their hits take shadows from the probes' cached factors, like probe-ray hits.</li>
-    <li><b>Reflections.</b> Smooth surfaces trace one mirror ray through the distance field and shade the hit with direct light plus probe irradiance, so reflections show off-screen and occluded parts of the scene, fully lit. Rougher surfaces read the probes' directional radiance. The mirror ray first checks the moving objects alone; when none can enter its cone, the main trace reads only the static scene.</li>
+    <li><b>Reflections.</b> Glossy surfaces trace a cone along the mirror direction, as wide as the GGX lobe, until its footprint reaches the probes' resolution, then read the probes' directional radiance beyond. Hits are shaded with emission, the probes' stored direct light and their irradiance, so reflections show off-screen and occluded parts of the scene, fully lit. The cone is traced once per 2×2 pixel quad; each pixel blends the quads around it that lie on its own surface, and takes the probes' radiance untraced where none does. On the gallery this costs about 0.9 ms against 2.9 ms for a cone per pixel, at the same error against Cycles. The specular term is GGX with multiple-scattering energy compensation, so rough metals keep the light that single scattering loses, as in Cycles.</li>
     <li><b>Resolve.</b> Temporal antialiasing combines the jittered frames, then lens glare and exposure.</li>
   </ol>
+  <div id="frameFigs" style="display:grid;gap:28px;margin-top:22px"></div>
+</div></section>
+
+<section class="band alt" id="choices"><div class="wrap">
+  <h2>Design choices</h2>
+  <ul>
+    <li><b>Nothing is baked but the geometry's distance field.</b> All light, direct and indirect, is computed live, so lights, objects and the camera can all move.</li>
+    <li><b>Probes sit on surfaces</b>, not in a volume grid or in screen space: they go where light is reflected, and they see what is off-screen.</li>
+    <li><b>Exact primary visibility, approximate secondary rays.</b> Pixels see the triangles; everything after the first hit reads the distance field, so its errors stay at the probes' scale and never touch silhouettes.</li>
+    <li><b>Scenes are used as authored.</b> Each is one glTF file, third-party dioramas included, with the source's own geometry and normals. Thin and open surfaces are the renderer's problem: the distance field bake makes them block light, not the scene's modeller.</li>
+    <li><b>Stable every frame.</b> Global illumination and shadows use no rotating samples and no noise resolved over time; temporal accumulation is only for antialiasing.</li>
+    <li><b>Speed for fidelity only through a few global settings</b>, never per scene: GI quality (6, 4 or 3 ms of probe updates per frame) and reflections (high traces a cone per 2×2 quad; medium reads the cascade level nearest the lobe's width; off skips the traced cone).</li>
+    <li><b>Cycles is the ground truth.</b> Every view is measured against Cycles rendering the same glTF file, and Cycles' own multiscatter GGX sets the specular energy the renderer matches.</li>
+  </ul>
 </div></section>
 
 <section class="band" id="how"><div class="wrap">
@@ -168,6 +183,7 @@ iframe.live{display:block;width:100%;aspect-ratio:16/10;max-height:80vh;border:0
   <h2>Results</h2>
   <h3 style="margin-top:0">Against Cycles</h3>
   <p>Drag across the image: the renderer on the left, Blender Cycles rendering the same glTF file at the same frame on the right. The Cycles images are denoised (OIDN) for display; the numbers below are measured against the raw renders. <span id="viewPick" role="tablist" aria-label="View"></span></p>
+  <div class="vizCtl" id="cmpMode" role="group" aria-label="Show"><button type="button" data-x="100">Cascades only</button><button type="button" data-x="50" aria-pressed="true">Split</button><button type="button" data-x="0">Cycles only</button><button type="button" id="cmpZoom">Expand both</button></div>
   <div class="cmp" id="cmp" role="slider" aria-label="Comparison divider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0"><img id="cmpB" alt="Cycles reference"><img class="top" id="cmpA" alt="Radiance cascades render"><span class="tag" style="left:8px">Cascades</span><span class="tag" style="right:8px">Cycles</span><div class="bar"></div></div>
   <h3>Warm-up from a cold start</h3>
   <p>The cove room from nothing, sampled at frames 1, 2, 4 … 256. Direct light is right on the first frame. This room is lit only by bounce light, and each frame adds one bounce, so a cold start is the worst case for convergence.</p>
@@ -211,10 +227,20 @@ iframe.live{display:block;width:100%;aspect-ratio:16/10;max-height:80vh;border:0
 <section class="band" id="limits"><div class="wrap">
   <h2>Known limitations</h2>
   <ul>
-    <li><b>The showcase's reflector and leak rooms read bright</b> against Cycles. Direct light there matches; the excess is bounce light from the coarsest cascade levels, whose long intervals reach past the rooms' thin roof and dividing wall. With the door closed, probes buried in the door still glow faintly into the sealed room.</li>
-    <li><b>Lit rooms read a few percent bright overall</b>: about 5% in the house and the cove, most of it on surfaces beside thin walls and window reveals. Energy is conserved in a closed test box, so the excess comes from how probe light passes between levels near thin solids, which is being traced.</li>
-    <li><b>Per-pixel shading dominates the frame.</b> The shading pass, which includes the soft-shadow march toward every light and the reflection rays, is the largest cost in every view; see the per-pass split above.</li>
+    <li><b>The showcase's cove and open leak room read dark</b> against Cycles (see the brightness column above), in their bounce light: the wall below the cove's shelf, and the open leak room around its doorway.</li>
+    <li><b>Thin surfaces are thicker in the distance field than in the scene.</b> A sheet's back is about 1.75 voxels deeper than the sheet, and a board thinner than that is widened about its middle, so contact shadows within that depth behind a sheet or on a widened board's faces are missed. Making thin surfaces block light costs about 1.6 ms per frame on the gallery.</li>
+    <li><b>Reflections are traced once per 2×2 quad.</b> A pixel whose quads all lie on other surfaces, such as a glossy feature a pixel or two wide, takes the probes' radiance without a traced cone.</li>
+    <li><b>Direct light dominates the frame.</b> The direct-light pass, which holds each pixel's soft-shadow marches toward every light, is the largest cost in most views, and most of the frame in the cove and the gallery: see the per-pass split above.</li>
     <li><b>Contact under small resting objects</b> shows a thin dark streak with a few coloured specks under the test room's gold ball, where Cycles has a softer contact shadow.</li>
+  </ul>
+</div></section>
+
+<section class="band alt" id="next"><div class="wrap">
+  <h2>Next</h2>
+  <ul>
+    <li><b>Win back the cost of thin-surface slabs</b>, about 1.6 ms on the gallery, without letting light through again. In progress.</li>
+    <li><b>Cut the direct-light pass</b>, the largest cost in most views, by reducing the shadow-march work per frame rather than tuning the pass.</li>
+    <li><b>Find the bounce light the cove and open leak room lose</b> against Cycles.</li>
   </ul>
 </div></section>
 
@@ -279,6 +305,13 @@ $("lbStage").addEventListener("touchend", e => {
 function registerStatic(){
   $("heroFig").innerHTML = zoomable("media/rc-cove.jpg", "Showcase cove room: three lights hidden on the shelf light the room by bounce alone.") + `<figcaption>The showcase's cove room, lit entirely by three lights hidden on the shelf.</figcaption>`;
   $("trio").outerHTML = [["cycles-test-room", "Cycles"], ["three-test-room-bevy", "Plain Bevy"], ["rc-test-room", "Radiance cascades"]].map(([f, c]) => zoomable(`media/${f}.jpg`, `Test room: ${c}`)).join("");
+  const FIGS = [
+    ["figs/street-thin.jpg", "Japanese street: a distance field without slabs (left), with slabs (middle), Cycles (right).", "Single-sided roofs and walls in the Japanese street. Left: a field without slabs lets the sun through them. Middle: with slabs. Right: Cycles."],
+    ["figs/street-wall.jpg", "Eave wall in the Japanese street at 1:1: no slabs, a uniformly inflated field, slabs, Cycles.", "The eave wall at 1:1. Inflating every surface darkens the wall and fattens shadows; slabs behind faces keep the sheet's front in place."],
+    ["figs/refl-rates.jpg", "Gallery spheres and ring at 1:1: reflections traced per pixel, per 2×1, per 2×2 quad, and Cycles.", "Reflections traced per pixel, per 2×1 and per 2×2 quad, against Cycles: the quarter-rate cone matches the full-rate one."],
+    ["figs/ggx-multiscatter.jpg", "Gallery metals at 1:1: single-scattering GGX, multiscatter GGX, Cycles.", "Rough metals with single-scattering GGX (left) lose energy; with multiscatter compensation (middle) they match Cycles (right)."],
+  ];
+  $("frameFigs").innerHTML = FIGS.map(([f, cap, short]) => `<figure>${zoomable(f, cap)}<figcaption>${esc(short)}</figcaption></figure>`).join("");
   CLIP_BASE = gallery.length; CLIP.forEach(n => gallery.push({src: clipSrc(n), cap: `Cove warm-up, frame ${n}`}));
 }
 let CLIP_BASE = 0;
@@ -319,7 +352,9 @@ $("roomPick").addEventListener("click", e => { const b = e.target.closest("butto
 
 // comparison slider: pointer drag (mouse and touch), keyboard arrows
 const cmp = $("cmp");
-const setX = x => { x = Math.max(0, Math.min(100, x)); cmp.style.setProperty("--x", x + "%"); cmp.setAttribute("aria-valuenow", Math.round(x)); };
+const setX = x => { x = Math.max(0, Math.min(100, x)); cmp.style.setProperty("--x", x + "%"); cmp.setAttribute("aria-valuenow", Math.round(x)); $("cmpMode").querySelectorAll("button[data-x]").forEach(b => b.setAttribute("aria-pressed", String(+b.dataset.x === Math.round(x)))); };
+$("cmpMode").addEventListener("click", e => { const b = e.target.closest("button[data-x]"); if (b) setX(+b.dataset.x); });
+$("cmpZoom").addEventListener("click", () => { const n = STILLS[view][1]; const i = gallery.push({src: $("cmpA").src, cap: `${n}: radiance cascades`}, {src: $("cmpB").src, cap: `${n}: Cycles`}) - 2; openAt(i); });
 const fromEvent = e => { const r = cmp.getBoundingClientRect(); setX(100 * (e.clientX - r.left) / r.width); };
 cmp.addEventListener("pointerdown", e => { cmp.setPointerCapture(e.pointerId); fromEvent(e); });
 cmp.addEventListener("pointermove", e => { if (cmp.hasPointerCapture(e.pointerId)) fromEvent(e); });
