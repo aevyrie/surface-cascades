@@ -51,10 +51,10 @@ on them; finer ones follow the camera, re-centred by whole bricks. A scene that 
 - Incremental: a frame recomposites only the bricks a scrolled window enters and those within the cap of a moved
   mover's old or new bounding sphere. An empty brick away from those keeps a d_c from an earlier frame; a mover that
   moved since is bounded by its sphere there (sdf_clip.wgsl `clip_movers_bound`). Under the frame's CPU budget
-  (ALGORITHM.md, Probe rings) the bricks a scroll enters are filled a share a frame, coarse levels first (their slots
-  composited as they are filled); until a level's are all in, the GPU keeps reading its window from before the
-  scroll, and the new bricks' pages and dense samples replace the old ones' in one frame (`Clip::staged`).
-- Memory: the page table is 64³·NL·8 bytes; the pool's capacity is twice the bricks the start needs.
+  (ALGORITHM.md, Probe rings) the bricks a scroll enters are classified a share a frame, coarse levels first; until
+  then, and until the brick cache gives them a slot, their pages read unfilled and the next coarser level answers.
+- Memory: the page table is 64³·NL·8 bytes; the pool is a brick cache of fixed memory (ALGORITHM.md, Geometry),
+  slots of 9³ RG8 texels.
 
 Skinned meshes are in no field (ALGORITHM.md E12).
 

@@ -57,7 +57,17 @@ dense one beats a stored brick's distance only past the bricks' distance cap; th
 sets the dense samples of a brick whose centre lies at least three dense-sample reaches plus the band from any surface
 to bounds from that centre's distance, and the following frames replace them with exact distances within the frame's
 CPU budget (below, Probe rings), the coarsest level's bricks first, each level's nearest the camera when filled first
-(clipmap.rs `refine`). Scripted runs other than benchmarks refine them on the frame of the fill. Primary visibility is
+(clipmap.rs `refine`). Scripted runs other than benchmarks refine them on the frame of the fill.
+
+The bricks that need a slot (those within the band of a surface) share a brick cache of fixed memory, a plain cap
+(128 MB by default, `--clip-mb`, setting clipMB at run time). A slot holds the brick's distances over its cap and its
+material ids at 8 bits each (RG8, filtered in hardware). A brick that a window takes in drops the one it replaces at
+once, slots included; until it is classified and given a slot its page reads unfilled, and every lookup there takes
+the next coarser level, whose window holds the point too, so a lookup always meets a filled brick (the coarsest
+level's are classified on the frame they enter). Slots go to the waiting bricks coarsest level first, and within a
+level in order of their distance from the view frustum (0 inside it); with none free, a brick takes the slot of the
+resident brick that comes last in that order (the finest level's farthest), if that comes after it. Lowering the cap
+evicts the same way, and a coarse level's detail is never given up for a finer one's. Primary visibility is
 exact: the raster G-buffer for meshes, moving ones drawn from their own triangles at the current pose, skinned ones
 skinned in the vertex stage (analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A pixel's surface point
 and shading normal are the mesh's: its position and interpolated vertex normal.
@@ -202,8 +212,8 @@ its centre; an axis it spans whole stays put. The cells a move takes in are snap
 coarsest levels' first, and have no probe until then: they enter outside every box a lookup reads, and a lookup where
 a level has no probe falls back to the coarser levels. The budget is CPU work, 4 ms a frame per worker thread at
 nominal costs (counted in cells and bricks, so a camera path does the same work on a machine whatever its timing),
-which the snaps take first, then the clipmap's bricks a scroll took in (a level keeps its window from before the
-scroll until they are all in, docs/plans/instance-fields.md), then its refinement (Geometry); and GPU texels, the cascade budget
+which the snaps take first, then the clipmap's bricks a scroll took in (unfilled until then: the coarser levels
+answer there, Geometry), then its refinement; and GPU texels, the cascade budget
 (Scheduling and time), which a snapped probe's first update takes first. Under fast motion both go to the coarse levels, and
 the fine ones fill in as the camera slows; a cell that leaves its window before its turn is never snapped. Scripted
 runs other than benchmarks snap every cell on the frame of the move. Each (stack, level) pair thus holds about (2K)² × surface density

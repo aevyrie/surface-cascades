@@ -41,11 +41,13 @@ pub struct SdfProvider {
 
 pub type MoverSdf = (usize, Arc<dyn Fn(Vec3) -> f32 + Send + Sync>, Bounds);
 
-/// Command-line overrides (`--clip-voxel`, `--clip-levels`, `--mesh-voxel`, `--sdf-movers`).
+/// Command-line overrides (`--clip-voxel`, `--clip-levels`, `--clip-mb`, `--mesh-voxel`, `--sdf-movers`).
 #[derive(Default, Clone)]
 pub struct SdfOpts {
     pub clip_voxel: Option<f32>,
     pub clip_levels: Option<usize>,
+    /// the clipmap brick cache's memory cap, MB (clipmap.rs CLIP_MB)
+    pub clip_mb: Option<f32>,
     pub mesh_voxel: Option<f32>,
     /// mesh movers only evaluated directly (`--sdf-movers direct`)
     pub movers_direct: bool,
@@ -246,6 +248,7 @@ pub struct ClipPlan {
     bounds: Bounds,
     cam0: Vec3,
     movers_in_clip: bool,
+    clip_mb: f32,
     mesh_mats: Vec<[f32; 8]>,
     raster: Option<crate::raster::RasterData>,
     surface: Option<MeshSurface>,
@@ -331,6 +334,7 @@ fn clip_plan(
         bounds: b,
         cam0,
         movers_in_clip: !o.movers_direct,
+        clip_mb: o.clip_mb.unwrap_or(crate::clipmap::CLIP_MB),
         mesh_mats,
         raster,
         surface,
@@ -369,6 +373,8 @@ impl ClipPlan {
             mv.len(),
             t0.elapsed().as_secs_f64() * 1e3
         );
+        // the brick pool holds a material id in 8 bits, 0 for none (clipmap.rs, clip_composite.wgsl)
+        assert!(self.mesh_mats.len() <= 255, "{} materials: the clipmap's slots hold at most 255", self.mesh_mats.len());
         let mover_sdfs = mover_sdfs(&lib, &mv);
         let mut sdf = Geometry::field(Box::new(move |p| cpu.eval(p)));
         sdf.mesh = self.surface;
@@ -379,7 +385,7 @@ impl ClipPlan {
             raster: self.raster,
             fields: Some(FieldsInit {
                 lib,
-                clip: Some(ClipCfg { h0, levels: nl, movers_in_clip: self.movers_in_clip, cam0: self.cam0, world }),
+                clip: Some(ClipCfg { h0, levels: nl, movers_in_clip: self.movers_in_clip, cam0: self.cam0, world, cap_mb: self.clip_mb }),
                 movers: mv.into_iter().map(|m| m.0).collect(),
             }),
             mover_sdfs,

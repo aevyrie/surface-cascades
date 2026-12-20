@@ -206,7 +206,11 @@ fn prepare_gi(
         // clipmap scroll to the camera, mesh-mover poses (before the solver: its schedule reads which movers moved);
         // the bricks its scrolls took in, then its dense-sample refinement, take what the rings left of the budget
         let t0 = bevy::platform::time::Instant::now();
-        gi.solver.fields.prepare(wdev, &queue, &st, f.eye, false, cpu_us.map(|us| us.max(0.0)));
+        if let Some(mb) = f.clip_mb {
+            gi.solver.fields.set_cap_mb(mb);
+        }
+        let view = crate::clipmap::ClipView::frustum(f.eye, f.fw, f.rt, f.up, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32);
+        gi.solver.fields.prepare(wdev, &queue, &st, view, false, cpu_us.map(|us| us.max(0.0)));
         gi.timer.cpu("clipmap", t0.elapsed().as_secs_f64() * 1e3);
     }
     if !f.freeze {
