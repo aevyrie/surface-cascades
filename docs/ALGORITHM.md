@@ -210,7 +210,11 @@ trilinear support at level 0, a parent cell wider per level up (every probe's pa
 slack. The window moves by whole cells when the camera is more than two base cells (at least ¾ of its own cell) off
 its centre; an axis it spans whole stays put. The cells a move takes in are snapped within one budget a frame, the
 coarsest levels' first, and have no probe until then: they enter outside every box a lookup reads, and a lookup where
-a level has no probe falls back to the coarser levels. The budget is CPU work, 4 ms a frame per worker thread at
+a level has no probe falls back to the coarser levels, up its stack and on through the next stacks' top levels. The
+coarsest level snaps all its cells on the frame of the move, whatever the budget, so that chain always ends in a probe.
+Each level's slots are a cache over the cells it has snapped: a cell takes a free slot, and with none free the slot
+of the resident ranked last if that ranks after it, by distance outside the view frustum (0 inside), then from the
+eye. An evicted cell stays known and takes a slot back when the view brings it up the ranking. The budget is CPU work, 4 ms a frame per worker thread at
 nominal costs (counted in cells and bricks, so a camera path does the same work on a machine whatever its timing),
 which the snaps take first, then the clipmap's bricks a scroll took in (unfilled until then: the coarser levels
 answer there, Geometry), then its refinement; and GPU texels, the cascade budget

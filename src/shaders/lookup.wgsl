@@ -24,6 +24,15 @@ fn oct_enc(v0: vec3f) -> vec2f {
 fn nls() -> i32 { return lvx.st.x; }
 // a stack's top level entry
 fn stack_top(e: i32) -> i32 { let b = e - e % nls(); return min(b + nls() - 1, lvl.num.x - 1); }
+// The next coarser level entry after lv: up its stack, then from a stack's top to the next stack's top (the level it
+// merges into); -1 past the last stack's top. Every fallback walks this chain, so a point a level has no probe for
+// reads the coarser ones, up to the last stack's top.
+fn coarser(lv: i32) -> i32 {
+  let t = stack_top(lv);
+  if (lv < t) { return lv + 1; }
+  if (t + 1 >= lvl.num.x) { return -1; }
+  return stack_top(t + 1);
+}
 // (stack, weight of the next stack) at p
 fn ring_pick(p: vec3f) -> vec2f {
   let ns = lvx.st.y;
@@ -59,12 +68,12 @@ fn probe_data(g: i32, i: i32) -> vec4f { return g_irr[g * 5 + i]; }
 // is a loop gain above 1.)
 fn sh_eval(b0: vec3f, bx: vec3f, by: vec3f, bz: vec3f, n: vec3f) -> vec3f { return .25 * (b0 + bx * n.x + by * n.y + bz * n.z); }
 fn sh_irr(g: i32, n: vec3f) -> vec3f { return sh_eval(probe_data(g, 1).rgb, probe_data(g, 2).rgb, probe_data(g, 3).rgb, probe_data(g, 4).rgb, n); }
-// Fallback where level lv0 has no usable probe nearby: L1-SH irradiance from the levels >= lv0 covering p, finest
-// first, each taking the share its trilinear weight over the probes on the surface's side (probe_side) covers, up to
+// Fallback where level lv0 has no usable probe nearby: L1-SH irradiance from lv0 and the coarser levels (`coarser`)
+// covering p, finest first, each taking the share its trilinear weight over the probes on the surface's side (probe_side) covers, up to
 // .15. A point no probe of any level is on the same side of (the outside of a closed shell) gets none.
 fn irr_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
   var E = vec3f(0.); var rest = 1.;
-  for (var lv = lv0; lv <= stack_top(lv0); lv++) {
+  for (var lv = lv0; lv >= 0; lv = coarser(lv)) {
     var acc = vec3f(0.); var ws = 0.;
     for (var j = 0; j < 8; j++) {
       let q = probe_w(lv, p, n, j, true); if (q.k < 0) { continue; }
@@ -815,9 +824,9 @@ fn vis_level_end(acc: array<vec4f, VIS_ACC>, ws: f32, wt: f32, rest: ptr<functio
   for (var i = 0u; i < VIS_ACC; i++) { (*V)[i] += (wt * a / ws) * acc[i]; }
   *rest -= a;
 }
-// The stack's levels from lv0 (its finest is e0) until covered
-fn vis_levels(e0: i32, lv0: i32, ro: vec3f, n: vec3f, tier: i32, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, VIS_ACC>>) {
-  for (var lv = lv0; lv <= stack_top(e0); lv++) {
+// The levels from lv0 up the coarser chain (`coarser`: its stack's, then the next stacks' tops) until covered
+fn vis_levels(lv0: i32, ro: vec3f, n: vec3f, tier: i32, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, VIS_ACC>>) {
+  for (var lv = lv0; lv >= 0; lv = coarser(lv)) {
     if (*rest <= 0.) { break; }
     var acc = array<vec4f, VIS_ACC>(); var ws = 0.;
     for (var j = 0; j < 8; j++) {
@@ -893,12 +902,12 @@ fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool) -> Words {
         }
         vis_level_end(acc, vws, wt, &rest, &V);
         Eb += wi * wl * irr_end(e0, ro, n, ia, iws, iwr);
-        lv0 = e0 + 1;
+        lv0 = coarser(e0);
       } else {
         Eb += wi * wl * irr_lv(min(e0 + la, top), ro, n, false);
       }
     }
-    if (d_on) { vis_levels(e0, lv0, ro, n, 0, wt, &rest, &V); cov += wt * (1. - rest); }
+    if (d_on) { vis_levels(lv0, ro, n, 0, wt, &rest, &V); cov += wt * (1. - rest); }
     if (i_on && fb > .001) { Eb += wi * fb * irr_lv(min(e0 + la + 1, top), ro, n, false); }
   }
   g_pf_irr = Eb;
@@ -908,7 +917,7 @@ fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool) -> Words {
       let wt = select(1. - rp.y, rp.y, t == 1); if (wt <= 0.) { continue; }
       let e0 = (i32(rp.x) + t) * nls();
       var rest = 1.;
-      vis_levels(e0, e0, ro, n, 1, wt, &rest, &V);
+      vis_levels(e0, ro, n, 1, wt, &rest, &V);
       cov += wt * (1. - rest);
     }
   }
