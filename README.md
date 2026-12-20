@@ -187,14 +187,15 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
 - `tools/heavy CMD...`: every heavy job (release build, gate, Blender render, benchmark) runs through it. It waits while the load average is above 8, then runs the command at background priority on the efficiency cores, with cargo and Blender limited to 4 threads, so the machine stays usable.
 - `tools/compare.py out.png [--cols N] [--title t] "label=a.png" ...`: a labelled comparison sheet, each panel with its
   label above it; every side-by-side image (renders, references, before and after) is made with it.
-- `tools/qgate.py [--quick] [--scenes a,b] [--spp n] [--json out] [-- <RC args>]`: per view of the scene set, relL1,
+- `tools/qgate.py [--quick] [--render-refs] [--scenes a,b] [--spp n] [--json out] [-- <RC args>]`: per view of the scene set, relL1,
   gradL1 (relative L1 of the differences between neighbouring 8×8 block means: blockiness, probe grids, shadow
   edges), ratio (mean RC / mean reference: above 1 is energy gain) and GPU ms. RC and reference are compared over the same
   footprint: the reference is box-filtered per pixel (`--ref-jitter`, Cycles' box filter of width 1) at half
   resolution, and the RC image (antialiased by TAA) is box-filtered over each reference texel. Each view's reference is traced once
   (1024 spp) and cached in `~/.cache/surface-rc/ref` under the renderer's content key of the image (`REF_KEY`,
   `REF_CACHE`, `REF_DUMP`: tracer source, geometry, camera, uniforms, samples), so variants compare against the same
-  converged image. Each line shows the change of relL1 and gradL1 from `tools/qgate_baseline.json`. `--quick`
+  converged image. A glb view whose Cycles reference isn't cached stops the gate: Blender renders it only with
+  `--render-refs`. Each line shows the change of relL1 and gradL1 from `tools/qgate_baseline.json`. `--quick`
   measures 4 views (cornell, cove, leak-closed, sphere) at half the frames for iterating (relL1 within about 0.003
   of a full run); the full gate runs before a commit. It stops when `target/release/surface-rc` was not compiled from
   the checkout's own sources (the renderer prints `BUILD <source hash> <source tree>`, `build.rs`).

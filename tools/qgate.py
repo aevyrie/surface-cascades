@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Quality gate over the scene set: error of the RC image against a converged path-traced reference, and GPU cost.
 
-  tools/qgate.py [--quick | --direct] [--frames N] [--spp N] [--ref-depth D] [--scenes a,b] [--json out.json] [-- <RC args, e.g. --near 0>]
+  tools/qgate.py [--quick | --direct] [--render-refs] [--frames N] [--spp N] [--ref-depth D] [--scenes a,b] [--json out.json] [-- <RC args, e.g. --near 0>]
 --direct measures the direct-light views (DIRECT: the direct term alone against first-vertex references) instead.
 
 --ref-depth D caps the reference's path depth (1: direct light only, 2: one indirect bounce, ...; the sky counts as a
@@ -10,7 +10,8 @@ an RC run limited the same way (e.g. -- --bounce 0 against depth 2).
 --frames N renders every view N frames instead of its FRAMES count (convergence checks).
 --quick measures the QUICK views at QUICK_FRAMES, for iterating, against cached references only (cove is not converged
 by then: compare its quick runs with each other, not with the baseline); the full gate runs
-before a commit and traces any reference that is missing. Each line shows the change of relL1
+before a commit and traces any reference that is missing. A missing Cycles reference stops the gate: Blender renders it
+only with --render-refs. Each line shows the change of relL1
 and gradL1 from tools/qgate_baseline.json. The GPU work goes through gpuq, the machine-wide GPU queue: the renderer takes
 its own slots (README "Scripted runs"), Cycles one slot per render (tools/gpuq_blender.py).
 
@@ -188,6 +189,23 @@ def check_build(out):
     _checked = True
 
 
+# --render-refs: render missing Cycles references (otherwise a missing one stops the gate)
+RENDER_REFS = False
+_built = set()
+
+
+def build_glb(file, glb):
+    """the scene's glb from its script, rebuilt only when it is missing or older than a scene script (once a run)"""
+    if file in _built:
+        return
+    d = os.path.join(ROOT, "tools", "scenes")
+    newest = max(os.path.getmtime(os.path.join(d, f)) for f in os.listdir(d) if f.endswith(".py"))
+    if not os.path.exists(glb) or os.path.getmtime(glb) < newest:
+        os.makedirs(os.path.dirname(glb), exist_ok=True)
+        blender([scene_script(file), "--", glb])
+    _built.add(file)
+
+
 def scene_script(scene):
     """tools/scenes/<scene>.py; a parametrised scene (plane-64) is its script's name without the parameter, and the
     script reads the parameter from the glb's name"""
@@ -252,12 +270,13 @@ def cycles_ref(v):
     t_ms = glb_time(v.removesuffix("-direct"))
     file, _, name = scene.partition("#")
     glb = os.path.join(ROOT, "assets", "scenes", file + ".glb")
-    os.makedirs(os.path.dirname(glb), exist_ok=True)
-    blender([scene_script(file), "--", glb])
+    build_glb(file, glb)
     spec = glb + (f"#{name}" if name else "")
     scene = scene.replace("#", "-")
     out = os.path.join(CYCLES_CACHE, f"{scene}{'-direct' if direct else ''}-{cycles_key(glb, t_ms, cam, direct, name)}")
     ref = os.path.join(out, cam + ".f32")
+    if not os.path.exists(ref) and not RENDER_REFS:
+        sys.exit(f"no cached Cycles reference for {v}: rendering one is heavy, so it runs only with --render-refs")
     if not os.path.exists(ref):
         print(f"  rendering the {v} Cycles reference (to per-pixel noise {CYCLES_NOISE}, cached)", file=sys.stderr, flush=True)
         t = time.time()
@@ -355,6 +374,8 @@ def main():
     argv = sys.argv[1:]
     rc_args = argv[argv.index("--") + 1:] if "--" in argv else []
     argv = argv[:argv.index("--")] if "--" in argv else argv
+    global RENDER_REFS
+    RENDER_REFS = "--render-refs" in argv
     opt = lambda k, d: argv[argv.index(k) + 1] if k in argv else d
     spp = int(opt("--spp", "1024"))
     ref_args = ["--ref-depth", opt("--ref-depth", "")] if "--ref-depth" in argv else []
