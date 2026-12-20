@@ -30,7 +30,7 @@ pub fn page_attr(name: &str) -> Option<String> {
 }
 
 /// Base URL that scene asset paths (e.g. `assets/scenes/...`) are relative to: the page's `data-asset-base`
-/// (a page served below its site's root, such as a hosted copy, gives "."), else the site root.
+/// (web/index.html gives ".", its own folder, so the site works under any path), else the site root.
 pub fn asset_base() -> String {
     page_attr("asset-base").unwrap_or_else(|| "/".into())
 }

@@ -3,250 +3,367 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Surface radiance cascades report</title>
-<meta name="claude:search" content="A technical report on a real-time global illumination renderer built on surface-attached radiance cascades: how it works, what it looks like, how close it gets to path-traced references, and what it costs per frame. Includes an interactive 3D view of probes and rays at each cascade level, drag sliders comparing renders with denoised Cycles references, a warm-up clip, and frame-time breakdowns. Reads like an engineering design review or research summary.">
+<title>Real-time global illumination with surface radiance cascades</title>
+<meta name="description" content="A real-time global illumination renderer for Bevy and WebGPU: radiance cascades attached to scene surfaces, soft shadows from a signed distance field, measured against Blender Cycles. With a live WebGPU demo.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Libre+Caslon+Text:wght@400;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@112,600;125,800&family=Public+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
 <style>
-:root{color-scheme:light dark;--bg:light-dark(#fff,#0d1416);--ink:light-dark(#14161a,#e6ecee);--mute:light-dark(#5b6168,#97a3a8);--rule:light-dark(#d9dcdf,#26323a);--teal:light-dark(#0b5d63,#5fb8be);--pane:light-dark(#eef4f4,#132024);--red:light-dark(#b4261a,#f08a7e);--l0:light-dark(#0b5d63,#5fb8be);--l1:light-dark(#3f8c91,#4a9aa0);--l2:light-dark(#79b4b7,#35767b);--l3:light-dark(#b2d5d6,#24555a)}
-:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+:root{color-scheme:light dark;--bg:light-dark(#fff,#111113);--ink:light-dark(#111114,#ececee);--dim:light-dark(#5d5d64,#a3a3aa);--line:light-dark(#e3e3e6,#2a2a2f);--panel:light-dark(#f4f4f5,#19191d);--red:light-dark(#cf2418,#ff5b4c);--disp:"Archivo","Arial Narrow",sans-serif}
 *{box-sizing:border-box;min-width:0}
-html{scroll-padding-top:20px}
-body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
-h1,h2,h3{font-family:"Libre Caslon Text",Georgia,serif;font-weight:400;line-height:1.1;margin:0}
-h1{font-size:clamp(32px,5vw,48px)}
-h2{font-size:clamp(25px,3.2vw,32px);margin-bottom:14px}
-h3{font-size:19px;margin:26px 0 6px;line-height:1.3}
-p{margin:0 0 14px;max-width:70ch}
-img{max-width:100%;display:block}
-.band{padding-block:clamp(28px,4vw,56px);padding-inline:max(5vw,16px)}
-.wrap{max-width:1240px;margin:0 auto}
-.alt{background:var(--pane)}
-.sub{color:var(--mute);margin-top:10px;max-width:70ch}
-.toc{display:flex;gap:8px 18px;overflow-x:auto;padding:14px max(5vw,16px);border-block:1px solid var(--rule);font-size:15px;white-space:nowrap}
-.toc a{color:var(--teal);text-decoration:none;flex:none}
-.toc a:hover{text-decoration:underline}
-.hero{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:clamp(20px,3vw,40px);margin-top:26px;align-items:start}
+html{scroll-padding-top:64px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 "Public Sans",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:var(--disp);font-stretch:125%;font-weight:800;line-height:1.05;margin:0 0 .45em;letter-spacing:-.01em}
+h1{font-size:clamp(34px,5.2vw,64px);max-width:18ch}
+h2{font-size:clamp(28px,3.6vw,46px);max-width:22ch}
+h2 .num{display:block;font:600 13px/1 "Public Sans",system-ui,sans-serif;letter-spacing:.12em;color:var(--red);margin-bottom:12px}
+h3{font-size:19px;font-stretch:112%;font-weight:600;letter-spacing:0;margin-top:1.6em}
+h2+h3,.flow h3,.limits h3{margin-top:0}
+p{margin:0 0 1em;max-width:66ch}
+a{color:var(--red)}
+img,video{max-width:100%;display:block}
+code{font:.88em/1.5 "JetBrains Mono",ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+pre{overflow-x:auto;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:16px 18px;margin:0}
+pre code{overflow-wrap:normal;font-size:14px}
 figure{margin:0}
-figcaption{color:var(--mute);font-size:14px;margin-top:8px}
-.figs{border-top:2px solid var(--ink)}
-.fig{padding:13px 0;border-bottom:1px solid var(--rule)}
-.fig b{display:block;font:400 clamp(28px,3.6vw,40px)/1 "Libre Caslon Text",Georgia,serif;color:var(--teal)}
-.fig span{font-size:14px;color:var(--mute)}
-.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(20px,4vw,56px)}
-ul{padding-left:20px;margin:0 0 14px;max-width:70ch}li{margin:4px 0}
+figcaption,.cap{color:var(--dim);font-size:14px;margin-top:10px;max-width:80ch}
+.band{padding-block:clamp(36px,6vw,96px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+.alt{background:var(--panel)}
+.lede{font-size:clamp(17px,1.6vw,20px);max-width:60ch}
+.wip{background:var(--panel);border-bottom:1px solid var(--line);border-top:3px solid var(--red);padding:10px max(5vw,16px);font-size:15px}.wip b{color:var(--red);font-weight:600}
+
+.hero{background:#000;color:#f2f2f2;padding-bottom:0;color-scheme:dark;--bg:#111113;--ink:#ececee;--dim:#a3a3aa;--line:#2a2a2f;--panel:#19191d;--red:#ff5b4c}
+.hero .byline{color:#a3a3aa;font-size:15px;margin:0 0 18px}
+.hero .lede{color:#c8c8cc}
+.acts{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
+.btn{display:inline-flex;align-items:center;min-height:44px;padding:0 20px;border-radius:999px;font:600 16px "Public Sans",system-ui,sans-serif;text-decoration:none;border:1px solid #fff;color:#000;background:#fff;cursor:pointer}
+.btn.ghost{background:none;color:#fff;border-color:#55555c}
+.hero .shot{margin-top:clamp(24px,3vw,40px)}
+.hero .shot img{width:100%;aspect-ratio:16/10;object-fit:cover;background:#111}
+.figs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-top:1px solid #2a2a2f}
+.figs div{padding:18px 18px 24px 0}
+.figs div+div{padding-left:18px}
+.figs b{display:block;font:800 clamp(26px,3vw,40px)/1 var(--disp);font-stretch:125%;color:#fff}
+.figs div:first-child b{font-size:clamp(34px,4.6vw,60px);color:#ff5b4c}
+.figs span{display:block;color:#a3a3aa;font-size:15px;margin-top:8px;max-width:34ch}
+
+nav{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 92%,transparent);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.scroll{display:flex;gap:26px;overflow-x:auto;white-space:nowrap;padding:14px max(5vw,16px);max-width:calc(1240px + 10vw);margin:0 auto}
+.scroll a{flex:none;color:var(--dim);text-decoration:none;font-size:15px;font-weight:500}
+.scroll a:hover{color:var(--ink)}
+
+.split{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(24px,4vw,64px);align-items:start}
+.split.rev{grid-template-columns:minmax(0,7fr) minmax(0,5fr)}
+.g2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(20px,3vw,40px)}
+.duo{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px}
+.trio{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px}
+.labs{display:grid;gap:3px;font-size:13px;color:var(--dim);margin-top:6px}
+.labs.l3{grid-template-columns:repeat(3,minmax(0,1fr))}
+
+.seg{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px}
+.seg button,.vizCtl button{font:500 15px "Public Sans",system-ui,sans-serif;color:var(--ink);background:var(--panel);border:0;border-radius:999px;padding:0 18px;min-height:44px;cursor:pointer}
+.alt .seg button,.alt .vizCtl button{background:var(--bg)}
+.seg button[aria-pressed=true],.seg button[aria-selected=true],.vizCtl button[aria-pressed=true],.vizCtl button[aria-selected=true]{background:var(--ink);color:var(--bg)}
+.vizCtl{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.vizCtl button{display:flex;align-items:center;gap:8px;font-size:14px;padding:0 14px;text-align:left}
+.vizCtl i{width:12px;height:12px;border-radius:50%;flex:none}
+.vizCtl b{font-weight:600}
+
+.picker{display:flex;gap:8px;overflow-x:auto;padding:2px 0 12px;scrollbar-width:thin}
+.picker button{flex:0 0 auto;width:150px;padding:0;border:2px solid transparent;border-radius:8px;background:var(--panel);color:var(--dim);font:600 13px/1.25 "Public Sans",system-ui,sans-serif;cursor:pointer;overflow:hidden;text-align:left}
+.alt .picker button{background:var(--bg)}
+.picker button img{display:block;width:100%;aspect-ratio:16/10;object-fit:cover}
+.picker button span{display:block;padding:6px 8px}
+.picker button:hover{color:var(--ink)}
+.picker button[aria-selected=true]{border-color:var(--red);color:var(--ink)}
+
+.cmp{position:relative;overflow:hidden;background:#000;aspect-ratio:16/10;user-select:none;-webkit-user-select:none;border-radius:4px;cursor:ew-resize;touch-action:pan-y}
+.cmp img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.cmp .top{clip-path:inset(0 calc(100% - var(--x,50%)) 0 0)}
+.cmp .rule{position:absolute;top:0;bottom:0;left:var(--x,50%);width:2px;margin-left:-1px;background:#fff;pointer-events:none}
+.cmp .rule::after{content:'';position:absolute;top:50%;left:50%;width:28px;height:28px;margin:-14px 0 0 -14px;border-radius:50%;background:rgba(0,0,0,.8);border:2px solid rgba(255,255,255,.85)}
+.cmp .tag{position:absolute;bottom:12px;padding:4px 10px;border-radius:3px;background:#000b;color:#fff;font-size:13px;pointer-events:none}
+.cmp .l{left:12px}.cmp .r{right:12px}
+button:focus-visible,a:focus-visible,.cmp:focus-visible{outline:2px solid var(--red);outline-offset:3px}
+
+.live{position:relative;aspect-ratio:16/10;max-height:80vh;width:100%;background:#000;border-radius:4px;overflow:hidden}
+.live iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+.live .poster{position:absolute;inset:0;display:grid;place-items:center;background:#000 center/cover no-repeat}
+.live .poster::before{content:'';position:absolute;inset:0;background:#0009}
+.live .poster .btn{position:relative}
+
+.flow{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 clamp(24px,4vw,56px);margin-top:28px;border-top:3px solid var(--ink)}
+.flow div{padding:18px 0 8px;border-bottom:1px solid var(--line)}
+.flow small{display:block;font-size:13px;color:var(--red);font-weight:600;margin-bottom:6px}
+.flow h3{font-size:17px}
+.flow p{font-size:15px;color:var(--dim);margin:0}
+.figrow{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:28px clamp(24px,4vw,56px);margin-top:clamp(32px,5vw,56px)}
+
+.why{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:28px 48px;margin-top:32px}
+.why>div{border-top:3px solid var(--red);padding-top:16px}
+.why h3{margin-top:0;font-size:17px}
+.why p{color:var(--dim);margin:0;font-size:15px}
+
+.step{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:clamp(16px,3vw,40px);padding:22px 0;border-top:1px solid var(--line);align-items:center}
+.step small{display:block;font-size:13px;color:var(--red);font-weight:600;margin-bottom:6px}
+.step h3{margin-top:0}
+.step p{color:var(--dim);font-size:15px;margin:0}
+
 .zoom{cursor:zoom-in;padding:0;border:0;background:none;display:block;width:100%}
-.zoom:focus-visible,button:focus-visible{outline:3px solid var(--teal);outline-offset:2px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:24px}
-.pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px}
-.svgwrap{overflow-x:auto}
-#viz2d{display:block;width:100%;background:var(--pane);border:1px solid var(--rule);color:var(--ink);cursor:crosshair}
-#vizlod{background:var(--pane);border:1px solid var(--rule);cursor:grab}#vizlod canvas{display:block}
-#viz3d{background:var(--pane);border:1px solid var(--rule);cursor:grab}#viz3d canvas{display:block}
-.vizCtl{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
-.vizCtl button{display:flex;align-items:center;gap:8px;font:500 14px Inter,sans-serif;min-height:40px;padding:0 12px;border:1px solid var(--rule);background:var(--bg);color:var(--ink);cursor:pointer;text-align:left}
-.vizCtl button[aria-selected=true],.vizCtl button[aria-pressed=true]{border-color:var(--ink);box-shadow:inset 0 0 0 1px var(--ink)}.vizCtl i{width:12px;height:12px;border-radius:50%;flex:none}
-svg text{font:13px Inter,sans-serif;fill:var(--ink)}
-svg .m{fill:var(--mute)}
-.row{display:grid;grid-template-columns:11em minmax(0,1fr) 4.2em;gap:10px;align-items:center;font-size:14px;margin:7px 0}
-.row i{display:block;height:16px;background:var(--teal)}
-.row i.lo{background:var(--l2)}
-.row em{font-style:normal;text-align:right;font-variant-numeric:tabular-nums}
-.note{font-size:14px;color:var(--mute)}
-.tbl{overflow-x:auto}
+.zoom img{width:100%;border-radius:3px}
+
+.player .ctl{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px;padding:6px 8px;background:var(--panel);border-radius:999px}
+.alt .player .ctl{background:var(--bg)}
+.player .ctl button{font:600 14px "Public Sans",system-ui,sans-serif;min-width:44px;min-height:36px;padding:0 14px;border-radius:999px;border:0;background:var(--ink);color:var(--bg);cursor:pointer}
+.player input{flex:1 1 160px;accent-color:var(--red);min-height:36px;cursor:pointer}
+.player output{font-variant-numeric:tabular-nums;min-width:6.5em;color:var(--dim);font-size:14px}
+
+#viz2d{display:block;width:100%;background:var(--bg);border:1px solid var(--line);border-radius:4px;color:var(--ink);cursor:crosshair}
+#viz3d,#vizlod{background:var(--bg);border:1px solid var(--line);border-radius:4px;cursor:grab;overflow:hidden}
+#viz3d canvas,#vizlod canvas{display:block}
+.note{font-size:15px;color:var(--dim)}
+
+.bars{display:grid;gap:10px;margin:14px 0 8px}
+.bar{display:grid;grid-template-columns:minmax(0,12em) minmax(0,1fr) 5em;gap:14px;align-items:center;font-size:15px}
+.bar .t{position:relative;height:20px}
+.bar i{position:absolute;inset:0 auto 0 0;background:var(--dim);border-radius:2px}
+.bar.me i{background:var(--red)}
+.bar em{font-style:normal;text-align:right;font-variant-numeric:tabular-nums;font-weight:600}
+
 table{border-collapse:collapse;width:100%;font-size:15px;font-variant-numeric:tabular-nums}
-th,td{text-align:right;padding:8px 10px;border-bottom:1px solid var(--rule)}
+th,td{text-align:right;padding:10px 14px 10px 0;border-bottom:1px solid var(--line);vertical-align:top}
 th:first-child,td:first-child{text-align:left}
-th{font-weight:600;font-size:13px;color:var(--mute)}
-.hi{color:var(--red);font-weight:600}
-.player .ctl{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:10px}
-.player button{font:500 15px Inter,sans-serif;min-width:44px;min-height:44px;padding:0 16px;border:1px solid var(--rule);background:var(--bg);color:var(--ink);cursor:pointer}
-.player input{flex:1 1 180px;accent-color:var(--teal);min-height:44px}
-.player output{font-variant-numeric:tabular-nums;min-width:6.5em}
-.missing{aspect-ratio:16/10;display:grid;place-items:center;border:1px dashed var(--rule);color:var(--mute);font-size:14px}
-.step{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:clamp(16px,3vw,40px);padding:22px 0;border-top:1px solid var(--rule);align-items:center}
-.step .n{font:400 15px "Libre Caslon Text",Georgia,serif;color:var(--teal)}
-.step h3{margin-top:2px}
-.duo{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px}
-#roomPick{display:inline-flex;gap:6px;margin-left:6px;vertical-align:middle}
-#viewPick{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
-#roomPick button,#viewPick button{font:500 14px Inter,sans-serif;min-height:40px;padding:0 14px;border:1px solid var(--rule);background:var(--bg);color:var(--ink);cursor:pointer}
-#roomPick button[aria-selected=true],#viewPick button[aria-selected=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
-.cmp{position:relative;touch-action:pan-y;user-select:none;-webkit-user-select:none;cursor:ew-resize;overflow:hidden}
-.cmp img{width:100%}
-.cmp .top{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--x,50%)) 0 0)}
-.cmp .bar{position:absolute;top:0;bottom:0;left:var(--x,50%);width:2px;background:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.4);transform:translateX(-1px)}
-.cmp .bar::after{content:"⇆";position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:40px;height:40px;border-radius:50%;background:#fff;color:#111;display:grid;place-items:center;font-size:18px}
-.cmp .tag{position:absolute;top:8px;padding:2px 8px;background:rgba(0,0,0,.6);color:#fff;font-size:13px}
-dialog{border:0;padding:0;margin:0;width:100vw;height:100dvh;max-width:none;max-height:none;background:#0a0c0e;color:#eef}
+th{color:var(--dim);font-weight:500;font-size:14px}
+td.hi{color:var(--red);font-weight:600}
+.tw{overflow-x:auto}
+ul{padding-left:1.1em;max-width:66ch;margin:0}li{margin-bottom:.6em}
+li::marker{color:var(--red)}
+.code{position:relative;margin:12px 0 22px}
+.code button{position:absolute;top:8px;right:8px;font:500 13px "Public Sans",sans-serif;min-height:32px;padding:0 12px;border-radius:4px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
+.limits{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px 36px;margin-top:24px}
+.limits div{border-top:1px solid var(--line);padding-top:14px}
+.limits h3{font-size:16px;margin-bottom:.35em}
+.limits p{font-size:15px;color:var(--dim);margin:0}
+footer{background:#000;color:#a3a3aa;font-size:14px}
+footer a{color:#fff}
+footer p{max-width:90ch}
+
+dialog{border:0;padding:0;margin:0;width:100vw;height:100dvh;max-width:none;max-height:none;background:#0a0a0b;color:#eee}
 dialog::backdrop{background:rgba(0,0,0,.8)}
 .lb{display:grid;grid-template-rows:auto minmax(0,1fr) auto;height:100%}
 .lb header{display:flex;justify-content:flex-end;gap:8px;padding:8px max(8px,env(safe-area-inset-right)) 0 8px}
-.lb button{font:500 16px Inter,sans-serif;min-width:48px;min-height:48px;border:1px solid #445;background:#151a1e;color:#eef;cursor:pointer}
+.lb button{font:500 16px "Public Sans",sans-serif;min-width:48px;min-height:48px;border:1px solid #333;border-radius:999px;background:#19191d;color:#eee;cursor:pointer}
 .lb .stage{display:grid;place-items:center;overflow:auto;touch-action:pinch-zoom pan-x pan-y;padding:6px}
 .lb .stage img{max-width:100%;max-height:100%;object-fit:contain}
 .lb .stage.full img{max-width:none;max-height:none}
-.lb footer{display:flex;align-items:center;gap:10px;padding:8px 12px max(12px,env(safe-area-inset-bottom));font-size:14px}
-.lb footer p{margin:0;flex:1}
-@media(max-width:760px){.step{grid-template-columns:minmax(0,1fr)}.hero,.two{grid-template-columns:minmax(0,1fr)}.row{grid-template-columns:8.5em minmax(0,1fr) 3.8em}}
-@media(max-width:600px){table{font-size:13px}th,td{padding:7px 6px}}
-.trio{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}@media(max-width:600px){.trio{grid-template-columns:1fr}}
-iframe.live{display:block;width:100%;aspect-ratio:16/10;max-height:80vh;border:0;border-radius:8px;background:#000;margin-top:12px}
+.lb footer{padding:8px 12px max(12px,env(safe-area-inset-bottom));font-size:14px;background:none}
+.lb footer p{margin:0}
+
+@media(max-width:900px){.split,.split.rev,.step,.flow,.figrow,.g2{grid-template-columns:minmax(0,1fr)}.limits{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+@media(max-width:600px){.figs,.why,.trio{grid-template-columns:minmax(0,1fr)}.figs div+div{padding-left:0}.limits{grid-template-columns:minmax(0,1fr)}.bar{grid-template-columns:minmax(0,1fr) 5em}.bar .t{grid-column:1/-1;grid-row:2}table{font-size:13px}.labs.l3{display:none}}
 </style>
 </head>
 <body>
-<header class="band"><div class="wrap">
+
+<div class="wip" role="note"><div class="wrap"><b>Work in progress.</b> The renderer, its measurements and this page are still changing.</div></div>
+
+<header class="band hero"><div class="wrap">
   <h1>Real-time global illumination with surface radiance cascades</h1>
-  <p class="sub">A renderer that computes multi-bounce diffuse light every frame, without baking, by attaching radiance cascades to scene surfaces: how it works, what it looks like next to Blender Cycles, and what it costs. <span id="buildInfo"></span></p>
-  <div class="hero">
-    <figure id="heroFig"></figure>
-    <div class="figs">
-      <div class="fig"><b id="figErr">–</b><span id="figErrCap">mean relative per-pixel error against Cycles</span></div>
-      <div class="fig"><b id="figRatio">–</b><span>range of total brightness against Cycles, where 1.00 is exact</span></div>
-      <div class="fig"><b id="figMs">–</b><span id="figMsCap">GPU time per frame, fastest to slowest view; 16.7 ms is 60 fps</span></div>
-    </div>
+  <p class="byline">Aevyrie Roessler &middot; December 19, 2026</p>
+  <p class="lede">I&rsquo;ve built a renderer that computes multi-bounce diffuse light every frame, with nothing baked but the geometry&rsquo;s distance field, by attaching radiance cascades to the scene&rsquo;s surfaces (<a href="#idea">The idea</a>). Lights, objects and the camera can all move: each frame adds one bounce, and soft shadows come from cones traced through the distance field (<a href="#frame">One frame</a>). Every scene is a glTF file, and every view is measured against Blender Cycles rendering the same file (<a href="#accuracy">Accuracy</a>). It is built on Bevy and wgpu, and runs natively and in the browser on WebGPU, from a Cornell box to a procedural city of five thousand pieces (<a href="#large">Large scenes</a>).</p>
+  <div class="acts">
+    <a class="btn" href="demo/?scene=test-room">Try it live</a>
+    <a class="btn ghost" href="https://github.com/aevyrie/surface-cascades">Source on GitHub</a>
+  </div>
+  <figure class="shot" id="heroFig"></figure>
+  <div class="figs">
+    <div><b id="figErr">&ndash;</b><span id="figErrCap">mean relative per-pixel error against Cycles</span></div>
+    <div><b id="figRatio">&ndash;</b><span>total brightness against Cycles, lowest to highest view, where 1.00 is exact</span></div>
+    <div><b id="figMs">&ndash;</b><span id="figMsCap">GPU time per frame, fastest to slowest view</span></div>
   </div>
 </div></header>
 
-<nav class="toc" aria-label="Sections"><a href="#summary">In brief</a><a href="#live">Try it</a><a href="#approach">The idea</a><a href="#frame">One frame</a><a href="#choices">Design choices</a><a href="#how">Step by step</a><a href="#looks">Results</a><a href="#quality">Accuracy</a><a href="#bevy">Against plain Bevy</a><a href="#perf">Performance</a><a href="#limits">Limitations</a><a href="#next">Next</a></nav>
-
-<section class="band" id="summary"><div class="wrap two">
-  <div>
-    <h2>In brief</h2>
-    <p>Indirect light comes from probes placed on the scene's surfaces and organised as radiance cascades: many fine, short-range probes near each surface, and progressively fewer, longer-range ones further out. Direct light is analytic, with soft shadows. Each frame adds one bounce, fed back through the probes, so lights, objects and the camera can all move and the image converges to full multi-bounce light within a few frames.</p>
-  </div>
-  <div>
-    <p>Nothing is baked. Probe spacing and ray lengths are derived from the geometry and the screen, with no per-scene tuning. Every scene is a glTF file built in Blender: the renderer loads it, and Cycles renders the reference from the same file.</p>
-  </div>
-</div></section>
+<nav aria-label="Sections"><div class="scroll"><a href="#live">Live demo</a><a href="#idea">The idea</a><a href="#frame">One frame</a><a href="#choices">Design choices</a><a href="#steps-sec">Step by step</a><a href="#results">Results</a><a href="#accuracy">Accuracy</a><a href="#bevy">Against Bevy</a><a href="#stable">Stable frames</a><a href="#large">Large scenes</a><a href="#perf">Performance</a><a href="#use">Running it</a><a href="#limits">Limits</a></div></nav>
 
 <section class="band" id="live"><div class="wrap">
-  <h2>Try it: the Cornell box, live in your browser</h2>
-  <p>The renderer itself, compiled to WebAssembly and running on your GPU through WebGPU: drag to orbit, scroll or pinch to zoom, and open the advanced panel for per-pass GPU timings and debug views. It needs a browser with WebGPU, such as a recent Chrome, Edge or Safari, and downloads about 27 MB. <a href="live/index.html">Open it on its own page</a>.</p>
-  <iframe class="live" src="live/index.html" title="Cornell box rendered live with surface radiance cascades" loading="lazy" allow="fullscreen"></iframe>
+  <h2><span class="num">01</span>Live demo</h2>
+  <p>The renderer itself, compiled to WebAssembly and running on your GPU through WebGPU. Drag to orbit, scroll or pinch to zoom, and open the advanced panel for per-pass GPU timings and debug views. It needs a browser with WebGPU, such as a recent Chrome or Edge. The renderer is about 28 MB, and each scene adds its model and baked distance fields, from under a megabyte to a few tens of megabytes. <a href="demo/?scene=test-room" id="liveOpen">Open it on its own page</a>.</p>
+  <div class="seg" id="liveScenes" role="group" aria-label="Scene"></div>
+  <div class="live" id="liveBox">
+    <div class="poster" id="livePoster"><button type="button" class="btn" id="liveStart">Start the live demo</button></div>
+  </div>
+  <p class="cap" id="liveCap"></p>
 </div></section>
 
-<section class="band alt" id="approach"><div class="wrap">
-  <h2>The idea: cascades on surfaces</h2>
-  <p>A probe that sees everything from up close needs few directions but must be dense; one that sees far away needs many directions but can be sparse. Radiance cascades split each ray into distance intervals and give each interval its own probe level: fine levels for short distances, coarse levels for long ones. Here the probes sit on the scene's surfaces rather than in a screen-space or volume grid.</p>
-  <h3>In 2D first</h3>
-  <canvas id="viz2d" role="img" aria-label="A 2D slice of a room with probes on the floor, wall and a box at four cascade levels, and their rays over each level's distance band"></canvas>
-  <div id="viz2dCtl" class="vizCtl" role="tablist" aria-label="Cascade level"></div>
-  <p class="note">A slice through a room: floor, left wall with a lamp, and a box. Pick a level. Its probes sit along every surface, twice as far apart as the level below, and trace twice as many directions over a band of distances that starts where the level below stops (dotted arcs) and reaches twice as far again. Rays stop at the first surface they hit; a dot marks the hit, yellow on the lamp. The black dot is a level-0 probe (click to move it); dashed lines join it to the two probes of each level above that it takes light from. "Rays from every probe" shows a whole level at once: together its probes cover their band of distances everywhere.</p>
-  <h3>The same in 3D</h3>
-  <div id="viz3d" role="img" aria-label="3D room with probes on its surfaces at four cascade levels, one probe's rays per level, and the parent probes each level merges from"></div>
-  <div id="vizCtl" class="vizCtl" role="tablist" aria-label="Cascade level"></div>
-  <p class="note">Pick a level. Its probes cover every surface, one per grid cell, twice as far apart as the level below. The black dot is a level-0 probe (click any surface to move it). The thick line follows one direction from it out to the lamp. Each level carries that direction over its own band of distances, from its probe nearest the black dot (ringed, on the surface). A level's band starts where the level below stops, so its line begins that far out from its probe; the dotted line runs from the probe to there. A thin black link marks each hand-off. "All rays" adds every ray of those probes (lower levels fainter, dots where rays hit) and dashed links to all the probes the black dot takes light from. Drag to turn the room.</p>
+<section class="band alt" id="idea"><div class="wrap">
+  <h2><span class="num">02</span>The idea: cascades on surfaces</h2>
+  <p class="lede">A probe that sees everything from up close needs few directions but must be dense; one that sees far away needs many directions but can be sparse. Radiance cascades split each ray into distance intervals and give each interval its own probe level: fine levels for short distances, coarse levels for long ones. Here the probes sit on the scene&rsquo;s surfaces rather than in a screen-space or volume grid, so empty space and solid interiors cost nothing.</p>
+  <div class="g2" style="margin-top:28px">
+    <div>
+      <h3>In 2D first</h3>
+      <canvas id="viz2d" role="img" aria-label="A 2D slice of a room with probes on the floor, wall and a box at four cascade levels, and their rays over each level's distance band"></canvas>
+      <div id="viz2dCtl" class="vizCtl" role="tablist" aria-label="Cascade level"></div>
+      <p class="note" style="margin-top:12px">A slice through a room: floor, left wall with a lamp, and a box. Pick a level. Its probes sit along every surface, twice as far apart as the level below, and trace twice as many directions over a band of distances that starts where the level below stops (dotted arcs) and reaches twice as far again. Rays stop at the first surface they hit; a dot marks the hit, yellow on the lamp. The black dot is a level-0 probe (click to move it); dashed lines join it to the two probes of each level above that it takes light from.</p>
+    </div>
+    <div>
+      <h3>The same in 3D</h3>
+      <div id="viz3d" role="img" aria-label="3D room with probes on its surfaces at four cascade levels, one probe's rays per level, and the parent probes each level merges from"></div>
+      <div id="vizCtl" class="vizCtl" role="tablist" aria-label="Cascade level"></div>
+      <p class="note" style="margin-top:12px">Pick a level. Its probes cover every surface, one per grid cell, twice as far apart as the level below. The black dot is a level-0 probe (click any surface to move it). The thick line follows one direction from it out to the lamp; each level carries that direction over its own band of distances, from its probe nearest the black dot (ringed). &ldquo;All rays&rdquo; adds every ray of those probes and dashed links to all the probes the black dot takes light from. Drag to turn the room.</p>
+    </div>
+  </div>
   <h3>Which probes update: levels follow the camera</h3>
   <div id="vizlod" role="img" aria-label="Third-person view of a scene with a moving camera; probes of each level near the camera light up, within rings that double in radius per level"></div>
   <div id="vizlodCtl" class="vizCtl" role="tablist" aria-label="Camera range view"></div>
-  <p class="note"><span id="vizlodStats"></span></p>
-  <p class="note">Every probe exists from load, but each level is kept up to date only near the camera, like a clipmap: level i within R·2ⁱ of it (the rings), plus every coarser probe that a live finer probe takes light from. The rest keep their last values. R is where the level-0 spacing covers 6 pixels on screen, R = s₀·H / (6 · 2·tan(fov/2)), so each level spans the same screen footprint at any scene scale or resolution. Here the levels are drawn as stacked layers above the surfaces, at an illustrative scale (s₀ = 0.5 m, R = 2.5 m). Drag to turn the view.</p>
-  <p class="note">Level i places probes on surfaces every s₀·2ⁱ and traces 16·4ⁱ directions over [l₀(2ⁱ−1), l₀(2ⁱ⁺¹−1)), with l₀ = 1.92·s₀. A ray that leaves its interval without a hit takes the radiance of the eight nearest probes one level up; a short seam ray to each of those probes stops their light from passing through walls. Secondary rays sphere-trace a signed distance field of the scene.</p>
+  <p class="note" style="margin-top:12px"><span id="vizlodStats"></span></p>
+  <p class="note">Each level is kept up to date only near the camera, like a clipmap: level i within R&middot;2<sup>i</sup> of it (the rings), plus every coarser probe that a live finer probe takes light from. R is where the level-0 spacing covers 6 pixels on screen, R = s₀&middot;H / (6 &middot; 2&middot;tan(fov/2)), so each level spans the same screen footprint at any scene scale or resolution. Level i places probes every s₀&middot;2<sup>i</sup> and traces 16&middot;4<sup>i</sup> directions over [l₀(2<sup>i</sup>&minus;1), l₀(2<sup>i+1</sup>&minus;1)), with l₀ = 1.92&middot;s₀. A ray that leaves its interval without a hit takes the radiance of the eight nearest probes one level up; a short seam ray to each of those probes stops their light from passing through walls. Drag to turn the view.</p>
 </div></section>
 
 <section class="band" id="frame"><div class="wrap">
-  <h2>Inside one frame</h2>
-  <p>Every frame runs the same short pipeline over one distance field of the scene. Each stage handles one range of light transport and leaves the next range to the stage after it, so nothing is counted twice.</p>
-  <ol class="steps-list">
-    <li><b>The scene's distance field, built at load.</b> Probe rays, shadow cones and reflection cones sphere-trace a signed distance field, baked per mesh and composited into a sparse clipmap whose voxel matches the level-0 probe spacing. A field holds a surface thinner than a voxel only as a shallow dip, which rays would cross. So the bake gives every face a solid slab about 1.75 voxels deep behind it, wrapping round open edges, and widens closed boards thinner than that about their middle. Solids thicker than the slab keep their shape, and a sheet's front, where light and the camera arrive, stays where it is: single-sided roofs, open shells and thin boards block light as they do in the scene. Pixels on a sheet's back start their field lookups past the slab.</li>
-    <li><b>Primary visibility, at full resolution.</b> Pixels see the exact triangles, jittered sub-pixel every frame for antialiasing. Materials, normals and depth come from here. The image is never rendered small and scaled up.</li>
-    <li><b>Direct light with soft shadows.</b> Each light is evaluated analytically, in a pass of its own before shading. Its shadow is a cone traced through the distance field toward the light's disc, and the penumbra is estimated from how close the cone passes to the occluder on both sides of its edge, so penumbra width grows with distance from the occluder. Before the march, each 8×8 screen tile tries to prove a light clear for all its pixels at once (one cone wide enough to contain every pixel's cone), or blocked for all of them (solid deeper than any pixel's cone along the way, such as a wall between rooms). Proved tiles skip the per-pixel march; the rest march as usual, so contacts and penumbrae always come from the march. Lights that contribute at most a small, bounded fraction of a pixel's direct light take their shadow from the probes instead.</li>
-    <li><b>Cascade update.</b> Probes trace their distance interval through the distance field, shade what they hit with direct light plus last frame's irradiance at the hit (which adds one bounce per frame), and merge with the level above. Each probe keeps a soft-shadow factor per light in two parts: the static scene's share, kept until the probe's cell or the light changes, and the moving objects' share, marched again along the same cone only when a mover can reach it. The factor is the lesser of the two. Probe-ray hits evaluate each light in closed form and take its shadow from these factors instead of marching. A scheduler updates the probes that matter to the current view, within a fixed GPU budget per frame.</li>
-    <li><b>Near field (cascade −1).</b> Level-0 probes are too coarse for contact shading at the pixel's own scale, so each pixel traces a few short rays itself, up to where level 0 begins. Their hits take shadows from the probes' cached factors, like probe-ray hits.</li>
-    <li><b>Reflections.</b> Glossy surfaces trace a cone along the mirror direction, as wide as the GGX lobe, until its footprint reaches the probes' resolution, then read the probes' directional radiance beyond. Hits are shaded with emission, the probes' stored direct light and their irradiance, so reflections show off-screen and occluded parts of the scene, fully lit. The cone is traced once per 2×2 pixel quad; each pixel blends the quads around it that lie on its own surface, and takes the probes' radiance untraced where none does. On the gallery this costs about 0.9 ms against 2.9 ms for a cone per pixel, at the same error against Cycles. The specular term is GGX with multiple-scattering energy compensation, so rough metals keep the light that single scattering loses, as in Cycles.</li>
-    <li><b>Resolve.</b> Temporal antialiasing combines the jittered frames, then lens glare and exposure.</li>
-  </ol>
-  <div id="frameFigs" style="display:grid;gap:28px;margin-top:22px"></div>
+  <h2><span class="num">03</span>Inside one frame</h2>
+  <p class="lede">Every frame runs the same short pipeline over one distance field of the scene. Each stage handles one range of light transport and leaves the next range to the stage after it, so nothing is counted twice.</p>
+  <div class="flow" id="flow"></div>
+  <div class="figrow" id="frameFigs"></div>
 </div></section>
 
 <section class="band alt" id="choices"><div class="wrap">
-  <h2>Design choices</h2>
-  <ul>
-    <li><b>Nothing is baked but the geometry's distance field.</b> All light, direct and indirect, is computed live, so lights, objects and the camera can all move.</li>
-    <li><b>Probes sit on surfaces</b>, not in a volume grid or in screen space: they go where light is reflected, and they see what is off-screen.</li>
-    <li><b>Exact primary visibility, approximate secondary rays.</b> Pixels see the triangles; everything after the first hit reads the distance field, so its errors stay at the probes' scale and never touch silhouettes.</li>
-    <li><b>Scenes are used as authored.</b> Each is one glTF file, third-party dioramas included, with the source's own geometry and normals. Thin and open surfaces are the renderer's problem: the distance field bake makes them block light, not the scene's modeller.</li>
-    <li><b>Stable every frame.</b> Global illumination and shadows use no rotating samples and no noise resolved over time; temporal accumulation is only for antialiasing.</li>
-    <li><b>Speed for fidelity only through a few global settings</b>, never per scene: GI quality (6, 4 or 3 ms of probe updates per frame) and reflections (high traces a cone per 2×2 quad; medium reads the cascade level nearest the lobe's width; off skips the traced cone).</li>
-    <li><b>Cycles is the ground truth.</b> Every view is measured against Cycles rendering the same glTF file, and Cycles' own multiscatter GGX sets the specular energy the renderer matches.</li>
-  </ul>
+  <h2><span class="num">04</span>Design choices</h2>
+  <div class="why" id="why"></div>
 </div></section>
 
-<section class="band" id="how"><div class="wrap">
-  <h2>Building an image, step by step</h2>
-  <p>Each stage below is the renderer's own diagnostic view of the same frame. <span id="roomPick" role="tablist" aria-label="Room"></span></p>
+<section class="band" id="steps-sec"><div class="wrap">
+  <h2><span class="num">05</span>Building an image, step by step</h2>
+  <p>Each stage below is the renderer&rsquo;s own diagnostic view of the same frame.</p>
+  <div class="seg" id="roomPick" role="tablist" aria-label="Room"></div>
   <div id="steps"></div>
 </div></section>
 
-<section class="band" id="looks"><div class="wrap">
-  <h2>Results</h2>
-  <h3 style="margin-top:0">Against Cycles</h3>
-  <p>Drag across the image: the renderer on the left, Blender Cycles rendering the same glTF file at the same frame on the right. The Cycles images are denoised (OIDN) for display; the numbers below are measured against the raw renders. <span id="viewPick" role="tablist" aria-label="View"></span></p>
-  <div class="vizCtl" id="cmpMode" role="group" aria-label="Show"><button type="button" data-x="100">Cascades only</button><button type="button" data-x="50" aria-pressed="true">Split</button><button type="button" data-x="0">Cycles only</button><button type="button" id="cmpZoom">Expand both</button></div>
-  <div class="cmp" id="cmp" role="slider" aria-label="Comparison divider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0"><img id="cmpB" alt="Cycles reference"><img class="top" id="cmpA" alt="Radiance cascades render"><span class="tag" style="left:8px">Cascades</span><span class="tag" style="right:8px">Cycles</span><div class="bar"></div></div>
-  <h3>Warm-up from a cold start</h3>
-  <p>The cove room from nothing, sampled at frames 1, 2, 4 … 256. Direct light is right on the first frame. This room is lit only by bounce light, and each frame adds one bounce, so a cold start is the worst case for convergence.</p>
-  <div class="player" id="clip">
-    <button class="zoom" id="clipZoom" aria-label="Expand frame"><img id="clipImg" alt="Cove after the first frame"></button>
-    <div class="ctl"><button id="play">Play</button><input id="scrub" type="range" min="0" max="8" value="0" aria-label="Frame"><output id="frameNo">frame 1</output></div>
+<section class="band alt" id="results"><div class="wrap">
+  <h2><span class="num">06</span>Results against Cycles</h2>
+  <p>Drag across the image: the renderer on the left, Blender Cycles rendering the same glTF file at the same frame on the right. The Cycles images are denoised (OIDN) for display; the numbers under <a href="#accuracy">Accuracy</a> are measured against the raw renders.</p>
+  <div class="picker" id="viewPick" role="tablist" aria-label="View"></div>
+  <div class="cmp" id="cmp" role="slider" aria-label="Comparison divider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0"><img id="cmpB" alt="Cycles reference"><img class="top" id="cmpA" alt="Radiance cascades render"><div class="rule"></div><span class="tag l">Cascades</span><span class="tag r">Cycles</span></div>
+  <div class="seg" id="cmpMode" role="group" aria-label="Show" style="margin-top:12px"><button type="button" data-x="100">Cascades only</button><button type="button" data-x="50" aria-pressed="true">Split</button><button type="button" data-x="0">Cycles only</button><button type="button" id="cmpZoom">Expand both</button></div>
+  <div class="split" style="margin-top:clamp(32px,5vw,64px)">
+    <div>
+      <h3 style="margin-top:0">Warm-up from a cold start</h3>
+      <p>The cove room from nothing, sampled at frames 1, 2, 4 &hellip; 256. Direct light is right on the first frame. This room is lit only by bounce light, and each frame adds one bounce, so a cold start is the worst case for convergence.</p>
+    </div>
+    <div class="player" id="clip">
+      <button class="zoom" id="clipZoom" aria-label="Expand frame"><img id="clipImg" alt="Cove after the first frame"></button>
+      <div class="ctl"><button id="play" type="button">Play</button><input id="scrub" type="range" min="0" max="8" value="0" aria-label="Frame"><output id="frameNo">frame 1</output></div>
+    </div>
   </div>
 </div></section>
 
-<section class="band alt" id="quality"><div class="wrap">
-  <h2>Accuracy</h2>
-  <p>Every view is compared with Cycles rendering the scene's glTF file to low noise, with no denoising or clamping, at the same frame of its animation. relL1 is the mean relative per-pixel error; brightness is total image brightness against Cycles, so 1.00 is exact. <span id="framesNote"></span></p>
-  <div class="tbl"><table>
-    <thead><tr><th>View</th><th>relL1</th><th>Brightness</th><th>GPU ms</th></tr></thead>
-    <tbody id="qt"></tbody>
-  </table></div>
-</div></section>
-
-<section class="band" id="bevy"><div class="wrap">
-  <h2>Against plain Bevy</h2>
-  <p>The same glTF file rendered three ways. Plain Bevy uses its standard materials, shadowed lights and no ambient term, so it shows what the cascades add: bounce light on the ceiling, colour bleeding from the walls, soft occlusion, and reflections in the gold sphere.</p>
-  <figure><div class="trio"><span id="trio"></span></div><figcaption>Test room at the same frame of its animation. Left: Cycles. Middle: plain Bevy. Right: radiance cascades.</figcaption></figure>
-</div></section>
-
-<section class="band alt" id="perf"><div class="wrap">
-  <h2>Performance</h2>
-  <div class="two">
+<section class="band" id="accuracy"><div class="wrap">
+  <div class="split">
     <div>
-      <h3 style="margin-top:0">Where the time goes</h3>
-      <p class="note" style="margin-bottom:8px" id="perfNote"></p>
-      <div id="perfbars"></div>
+      <h2><span class="num">07</span>Accuracy</h2>
+      <p>Every view is compared with Cycles rendering the scene&rsquo;s glTF file to low noise, with no denoising or clamping, at the same frame of its animation. relL1 is the mean relative per-pixel error; brightness is the total image brightness against Cycles, so 1.00 is exact. <span id="framesNote"></span></p>
+      <p>Cycles is the ground truth throughout: every change to the renderer names the error it reduces and is measured against these references, and Cycles&rsquo; own multiscatter GGX sets the specular energy the renderer matches.</p>
+    </div>
+    <div class="tw"><table>
+      <thead><tr><th>View</th><th>relL1</th><th>Brightness</th><th>GPU ms</th></tr></thead>
+      <tbody id="qt"></tbody>
+    </table></div>
+  </div>
+</div></section>
+
+<section class="band alt" id="bevy"><div class="wrap">
+  <h2><span class="num">08</span>Against plain Bevy</h2>
+  <p>The same glTF file rendered three ways. Plain Bevy uses its standard materials, shadowed lights and no ambient term, so it shows what the cascades add: bounce light on the ceiling, colour bleeding from the walls, soft occlusion, and reflections in the gold sphere.</p>
+  <figure><div class="trio" id="trio"></div><div class="labs l3"><span>Cycles</span><span>Plain Bevy</span><span>Radiance cascades</span></div><figcaption>The test room at the same frame of its animation.</figcaption></figure>
+</div></section>
+
+<section class="band" id="stable"><div class="wrap">
+  <h2><span class="num">09</span>Stable frames</h2>
+  <div class="split">
+    <div>
+      <p class="lede">Global illumination and shadows use no rotating samples and no noise resolved over time. A still camera sees the same image every frame, and temporal accumulation is only for antialiasing.</p>
+      <h3>Contact light in a fixed pattern</h3>
+      <p>The per-pixel near-field trace runs at quarter rate: one pixel per 2&times;2 quad traces a few short rays. Its rays follow a pattern fixed per pixel, so a still view&rsquo;s contact term is the same every frame, and each pixel reads the 4&times;4 quads around it through a tent two quads wide on its own surface, averaging 16 quads&rsquo; patterns. Reading only the nearest 2&times;2 quads left a fixed speckle. In the city with a still camera, indirect light only and TAA off, the frame-to-frame standard deviation went from 0.00123 to exactly 0. Next to a moving object the near field traces 16 rays per pixel in the frame and keeps no history, so a contact shadow never trails where a foot was.</p>
+      <h3>Probes age together</h3>
+      <p>Each frame refreshes the same slice of directions of every probe of a level, so neighbouring probes never differ in age: under changing light, probes of different ages would show as a probe-sized pattern moving from frame to frame. A slice whose light changed, or that read probes that changed, queues itself on the GPU and updates within 4 frames, with no readback in between; a still scene queues nothing.</p>
+      <h3>Glare before TAA</h3>
+      <p>The lens glare, the method of <a href="https://aevyrie.github.io/bevy_lens_flare/">bevy_lens_flare</a>, is added to each sample before TAA resolves it, so it doesn&rsquo;t pulse with small, very bright lights that TAA doesn&rsquo;t fully settle, and lights that move keep their glare.</p>
     </div>
     <div>
+      <figure><button class="zoom" data-src="media/test-room-nearocc.jpg" data-cap="Test room: how much of each pixel's hemisphere the near-field rays find blocked, from a pattern fixed per pixel."><img src="media/test-room-nearocc.jpg" alt="Test room in the near-field occlusion view: contact darkening along every edge and under the objects" loading="lazy"></button><figcaption>The near field&rsquo;s view of the test room: how much of each pixel&rsquo;s hemisphere its short rays find blocked. The pattern is fixed per pixel, so a still camera sees this same image every frame.</figcaption></figure>
+    </div>
+  </div>
+</div></section>
+
+<section class="band alt" id="large"><div class="wrap">
+  <h2><span class="num">10</span>Large scenes</h2>
+  <div class="split rev">
+    <div>
+      <figure><button class="zoom" data-src="figs/bevy-city-overview.jpg" data-cap="Bevy city, seed 5, 12 × 12 blocks, from Bevy's starting view."><img src="figs/bevy-city-overview.jpg" alt="A procedural city of mid- and high-rise blocks under a clear sky, seen from above, with sunlit streets and soft shadows between the towers" loading="lazy"></button></figure>
+      <figure style="margin-top:3px"><button class="zoom" data-src="figs/bevy-city-street.jpg" data-cap="Bevy city: down a street between the towers, lit mostly by the sky and bounce light."><img src="figs/bevy-city-street.jpg" alt="A street between tall buildings, the far end bright with sky, the near facades in bounce light" loading="lazy"></button></figure>
+      <p class="cap">Bevy city, seed 5, 12 &times; 12 blocks: the overview and the street views, from the native build at 1280&times;800.</p>
+    </div>
+    <div>
+      <h3 style="margin-top:0">Bevy city</h3>
+      <p>A procedural city after Bevy&rsquo;s <code>bevy_city</code> example, kitbashed from Kenney&rsquo;s City Kit Commercial, Roads and Suburban and generated at load from a seed and a size: blocks of forest, houses, mid-rise or high-rise buildings by a noise of their position, under a clear-day sun and sky. The default, 12 &times; 12 blocks, is 5,161 pieces and 1.77 million triangles. Each of the kits&rsquo; 99 pieces has its distance field baked once, 10.2 MB in all, and serves every seed and size. It is in the <a href="demo/?scene=bevy-city">live demo</a>.</p>
+      <h3>Probe rings</h3>
+      <p>A level&rsquo;s probes cost the same whatever the level, when every level covers the same area, and that area cannot be the world: a 4 km plane at a 6.25 cm level-0 spacing holds about four billion level-0 probes. So the cascade restarts at a coarser spacing with distance from the camera: each ring stack is the whole cascade scaled by 2<sup>j</sup>, and takes over where the screen shrinks the previous stack&rsquo;s spacing below 6 pixels. Every lookup crossfades between stacks across a band, so nothing switches at a box face. Probe memory and the work the scheduler walks grow with the number of stacks, the logarithm of the scene&rsquo;s size, not with its area.</p>
+      <h3>Coarse to fine under motion</h3>
+      <p>When the camera moves, the probe windows scroll and take in new cells. Snapping those cells&rsquo; probes, filling the distance field&rsquo;s new bricks and refining them share one CPU budget of 4 ms a frame per worker thread, and the new probes&rsquo; first updates take their texels from the GPU cascade budget first. Both work coarse to fine: under fast motion they go to the coarse levels, and the fine ones fill in as the camera slows. A cell that enters has no probe until it is snapped, but it enters outside every box a lookup reads, and a lookup where a level has no probe falls back to the coarser levels.</p>
+    </div>
+  </div>
+</div></section>
+
+<section class="band" id="perf"><div class="wrap">
+  <h2><span class="num">11</span>Performance</h2>
+  <div class="g2">
+    <div>
       <h3 style="margin-top:0">Frame time by view</h3>
-      <div id="scenebars"></div>
-      <p class="note">GPU time per frame, converged, one view at a time on an otherwise idle GPU, at 1280×800.</p>
+      <div class="bars" id="scenebars"></div>
+      <p class="cap">GPU time per frame, converged, one view at a time on an otherwise idle GPU, at 1280&times;800. <span id="machineNote"></span></p>
+    </div>
+    <div>
+      <h3 style="margin-top:0">Where the time goes</h3>
+      <div class="bars" id="perfbars"></div>
+      <p class="cap" id="perfNote"></p>
+    </div>
+  </div>
+  <p style="margin-top:24px">Speed is traded for fidelity only through a few global settings, never per scene. GI quality sets the probe updates&rsquo; GPU time per frame: 6, 4 or 3 ms, converted to a texel budget at the measured cost per texel; lower settings take longer to catch up after a change. Reflections at high trace a cone per 2&times;2 quad; medium reads the cascade level nearest the lobe&rsquo;s width; off skips the traced cone. Direct-light shadows march on a pixel grid of stride 4 by default, and each 8&times;8 screen tile first tries to prove a light clear or blocked for all its pixels at once.</p>
+</div></section>
+
+<section class="band alt" id="use"><div class="wrap">
+  <div class="split">
+    <div>
+      <h2><span class="num">12</span>Running it</h2>
+      <p>The renderer is a standalone Bevy app (Bevy 0.20, wgpu compute shaders). Each scene is one <code>.glb</code> in <code>assets/scenes/</code>, built in Blender by <code>tools/scenes/&lt;scene&gt;.py</code> or adapted from a published model, and <code>--scene</code> picks it.</p>
+      <div class="code"><button type="button" data-copy="run1">Copy</button><pre><code id="run1">cargo run --release -- --scene gi-showcase --room leak</code></pre></div>
+      <p>The web build compiles the same app to WebAssembly and serves it on <code>http://localhost:8080/web/?scene=cornell</code>.</p>
+      <div class="code"><button type="button" data-copy="run2">Copy</button><pre><code id="run2">./web/build.sh</code></pre></div>
+      <p><code>docs/ALGORITHM.md</code> in the repository is the specification: what each part computes and the error it introduces.</p>
+    </div>
+    <div>
+      <h3 style="margin-top:0">Scenes</h3>
+      <div class="tw"><table>
+        <thead><tr><th>Scene</th><th style="text-align:left">What it tests</th></tr></thead>
+        <tbody id="sceneTable"></tbody>
+      </table></div>
     </div>
   </div>
 </div></section>
 
 <section class="band" id="limits"><div class="wrap">
-  <h2>Known limitations</h2>
-  <ul>
-    <li><b>The showcase's cove and open leak room read dark</b> against Cycles (see the brightness column above), in their bounce light: the wall below the cove's shelf, and the open leak room around its doorway.</li>
-    <li><b>Thin surfaces are thicker in the distance field than in the scene.</b> A sheet's back is about 1.75 voxels deeper than the sheet, and a board thinner than that is widened about its middle, so contact shadows within that depth behind a sheet or on a widened board's faces are missed. Making thin surfaces block light costs about 1.6 ms per frame on the gallery.</li>
-    <li><b>Reflections are traced once per 2×2 quad.</b> A pixel whose quads all lie on other surfaces, such as a glossy feature a pixel or two wide, takes the probes' radiance without a traced cone.</li>
-    <li><b>Direct light dominates the frame.</b> The direct-light pass, which holds each pixel's soft-shadow marches toward every light, is the largest cost in most views, and most of the frame in the cove and the gallery: see the per-pass split above.</li>
-    <li><b>Contact under small resting objects</b> shows a thin dark streak with a few coloured specks under the test room's gold ball, where Cycles has a softer contact shadow.</li>
-  </ul>
+  <h2><span class="num">13</span>Limits and next steps</h2>
+  <div class="limits" id="lim"></div>
 </div></section>
 
-<section class="band alt" id="next"><div class="wrap">
-  <h2>Next</h2>
-  <ul>
-    <li><b>Win back the cost of thin-surface slabs</b>, about 1.6 ms on the gallery, without letting light through again. In progress.</li>
-    <li><b>Cut the direct-light pass</b>, the largest cost in most views, by reducing the shadow-march work per frame rather than tuning the pass.</li>
-    <li><b>Find the bounce light the cove and open leak room lose</b> against Cycles.</li>
-  </ul>
-</div></section>
-
+<footer class="band"><div class="wrap">
+  <p>Third-party scenes: &ldquo;Stylized Little Japanese Town Street&rdquo; by Micha&#322; Solarek, &ldquo;Fantasy Game Inn&rdquo; by sirsaugsage and &ldquo;Littlest Tokyo&rdquo; by Glen Fox, all CC BY 4.0 from Sketchfab; City Kit Commercial, Roads and Suburban by Kenney, CC0. The other scenes are built in Blender by the repository&rsquo;s scripts.</p>
+  <p>The code is dual licensed under MIT or Apache-2.0.</p>
+  <p style="margin:0"><a href="https://github.com/aevyrie/surface-cascades">github.com/aevyrie/surface-cascades</a></p>
+</div></footer>
 
 <dialog id="lb" aria-label="Expanded image"><div class="lb">
-  <header><button id="lbPrev" aria-label="Previous image">←</button><button id="lbNext" aria-label="Next image">→</button><button id="lbFull" aria-label="Actual size">1:1</button><button id="lbClose" aria-label="Close">✕</button></header>
+  <header><button id="lbPrev" aria-label="Previous image">&larr;</button><button id="lbNext" aria-label="Next image">&rarr;</button><button id="lbFull" aria-label="Actual size">1:1</button><button id="lbClose" aria-label="Close">&times;</button></header>
   <div class="stage" id="lbStage"><img id="lbImg" alt=""></div>
   <footer><p id="lbCap"></p></footer>
 </div></dialog>
@@ -260,16 +377,39 @@ iframe.live{display:block;width:100%;aspect-ratio:16/10;max-height:80vh;border:0
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 
-// the views report/build.py renders, in its order; numbers come from data.json
-const STILLS = [
-  ["cornell", "Cornell box"], ["test-room", "Test room"], ["window-room", "Window room, sun through a window"],
-  ["house", "House"], ["gallery", "Gallery: roughness from 0.05 to 0.9"], ["cove", "Showcase: cove, lights hidden on the shelf"],
-  ["reflector", "Showcase: reflector room"], ["leak-open", "Showcase: leak room, door open"],
-  ["leak-closed", "Showcase: leak room, door closed"], ["sphere", "Cornell's moving sphere, close up"]
+// the 3D views need WebGL: without it, say so in place of an empty box
+for (const id of ["viz3d", "vizlod"]) if (!$(id).querySelector("canvas")) $(id).innerHTML = `<p class="note" style="padding:16px;margin:0">This view needs WebGL, which this browser didn't provide.</p>`;
+
+// live demo: the iframe loads only when asked, so the page itself never starts WebGPU
+const LIVE = [
+  ["test-room", "Test room", "media/rc-test-room.jpg", "A box room with a ceiling light, a moving orange sphere light and a blue emitter behind a wall stub."],
+  ["cornell", "Cornell box", "media/rc-cornell.jpg", "The Cornell box, with a ceiling rectangle light and a blue sphere orbiting under it."],
+  ["gi-showcase", "GI showcase", "media/rc-cove.jpg", "Three rooms where indirect light is the point: the cove, the reflector and the leak room. Pick one under Room in the panel."],
+  ["gallery", "Gallery", "media/rc-gallery.jpg", "Glossy and metal materials under skylight strips and a wall panel, with two moving sphere lights."],
+  ["bevy-city", "Bevy city", "figs/bevy-city-overview.jpg", "The procedural city of five thousand Kenney pieces under a clear-day sun and sky."],
+  ["street", "Japanese street", "", "Michał Solarek's diorama of a lane crossing a canal, in mid-morning sun."],
+  ["tokyo-night", "Littlest Tokyo at night", "", "Glen Fox's street corner at night: street lamps, shop lights and paper lanterns, with a moving tram."],
+  ["inn-night", "Fantasy inn at night", "", "sirsaugsage's taproom lit by candles, a lantern and the stove's grate."],
 ];
-const SHORT = ["Cornell", "Test room", "Window room", "House", "Gallery", "Cove", "Reflector", "Leak, open", "Leak, closed", "Sphere"];
-const CLIP = [1, 2, 4, 8, 16, 32, 64, 128, 256];
-const clipSrc = n => `media/cold-cove-${String(n).padStart(3, "0")}.jpg`;
+let liveScene = 0, liveOn = false;
+const demoUrl = k => `demo/?scene=${encodeURIComponent(k)}`;
+function renderLive(){
+  $("liveScenes").innerHTML = LIVE.map(([, n], i) => `<button type="button" data-i="${i}" aria-pressed="${i === liveScene}">${esc(n)}</button>`).join("");
+  $("liveCap").textContent = LIVE[liveScene][3];
+  $("liveOpen").href = demoUrl(LIVE[liveScene][0]);
+  if (liveOn) {
+    let f = $("liveBox").querySelector("iframe");
+    if (!f) { f = document.createElement("iframe"); f.title = "Surface radiance cascades, running live"; f.allow = "fullscreen"; $("liveBox").appendChild(f); }
+    f.src = demoUrl(LIVE[liveScene][0]);
+    $("livePoster").hidden = true;
+  } else {
+    const poster = LIVE[liveScene][2];
+    $("livePoster").style.backgroundImage = poster ? `url(${poster})` : "none";
+  }
+}
+$("liveScenes").addEventListener("click", e => { const b = e.target.closest("button"); if (b) { liveScene = +b.dataset.i; renderLive(); } });
+$("liveStart").addEventListener("click", () => { liveOn = true; renderLive(); });
+renderLive();
 
 // lightbox: every expandable image registers here
 const gallery = [];
@@ -282,11 +422,14 @@ function openAt(i){
   $("lbStage").classList.remove("full");
   if (!lb.open) lb.showModal();
 }
-function zoomable(src, cap){
+function zoomable(src, cap, alt){
   const i = gallery.push({src, cap}) - 1;
-  return `<button class="zoom" data-i="${i}" aria-label="Expand: ${esc(cap)}"><img src="${esc(src)}" alt="${esc(cap)}" loading="lazy"></button>`;
+  return `<button class="zoom" data-i="${i}" aria-label="Expand: ${esc(cap)}"><img src="${esc(src)}" alt="${esc(alt || cap)}" loading="lazy"></button>`;
 }
-document.addEventListener("click", e => { const b = e.target.closest(".zoom[data-i]"); if (b) openAt(+b.dataset.i); });
+document.addEventListener("click", e => {
+  const b = e.target.closest(".zoom[data-i]"); if (b) { openAt(+b.dataset.i); return; }
+  const s = e.target.closest(".zoom[data-src]"); if (s) { const i = gallery.push({src: s.dataset.src, cap: s.dataset.cap}) - 1; openAt(i); }
+});
 $("lbClose").addEventListener("click", () => lb.close());
 $("lbPrev").addEventListener("click", () => openAt(cur - 1));
 $("lbNext").addEventListener("click", () => openAt(cur + 1));
@@ -302,19 +445,52 @@ $("lbStage").addEventListener("touchend", e => {
   tx = null;
 });
 
+// the frame pipeline
+const FLOW = [
+  ["The scene's distance field, built at load", "Probe rays, shadow cones and reflection cones sphere-trace a signed distance field, baked per mesh ahead of time and composited into a sparse clipmap whose voxel matches the level-0 probe spacing. The bake gives every face a solid slab about 1.75 voxels deep behind it and widens boards thinner than that about their middle, so single-sided roofs, open shells and thin boards block light as they do in the scene, while a sheet's front stays where it is."],
+  ["Primary visibility, at full resolution", "Pixels see the exact triangles, jittered sub-pixel every frame for antialiasing. Materials, normals and depth come from here. The image is never rendered small and scaled up."],
+  ["Direct light with soft shadows", "Each light is evaluated analytically. Its shadow is a cone traced through the distance field toward the light's disc, so penumbrae widen with distance from the occluder. Each 8×8 screen tile first tries to prove a light clear, or blocked, for all its pixels at once, and proved tiles skip the per-pixel march."],
+  ["Cascade update", "Probes trace their distance interval, shade what they hit with direct light plus last frame's irradiance at the hit (which adds one bounce per frame), and merge with the level above. Each probe caches a soft-shadow factor per light, so probe-ray hits evaluate lights in closed form instead of marching. A scheduler updates the probes that matter to the current view, within a fixed GPU budget per frame."],
+  ["Near field (cascade −1)", "Level-0 probes are too coarse for contact shading at the pixel's own scale, so each pixel acts as one more level below level 0: a few short rays, in a pattern fixed per pixel, replace the probes' radiance only in the directions that hit something close."],
+  ["Reflections", "Glossy surfaces trace a cone along the mirror direction, as wide as the GGX lobe, until its footprint reaches the probes' resolution, then read the probes' directional radiance beyond, so reflections show off-screen parts of the scene, fully lit. The cone is traced once per 2×2 quad. The specular term is GGX with multiple-scattering energy compensation, as in Cycles."],
+  ["Resolve", "Temporal antialiasing combines the jittered frames, with the lens glare added to each sample before it, then exposure and tonemapping."],
+];
+$("flow").innerHTML = FLOW.map(([h, p], i) => `<div><small>Step ${i + 1}</small><h3>${esc(h)}</h3><p>${esc(p)}</p></div>`).join("");
+
+const WHY = [
+  ["Nothing baked but the geometry", "All light, direct and indirect, is computed live, so lights, objects and the camera can all move. Only each mesh's distance field is baked ahead of time."],
+  ["Probes sit on surfaces", "Not in a volume grid or in screen space: they go where light is reflected, and they see what is off-screen."],
+  ["Exact primary visibility", "Pixels see the triangles; everything after the first hit reads the distance field, so its errors stay at the probes' scale and never touch silhouettes."],
+  ["Scenes are used as authored", "Each is one glTF file, third-party dioramas included, with the source's own geometry and normals. Thin and open surfaces are the renderer's problem, not the modeller's."],
+  ["Stable every frame", "No rotating samples and no noise resolved over time; temporal accumulation is only for antialiasing. See Stable frames."],
+  ["No per-scene settings", "Probe spacing and ray lengths are derived from the geometry and the screen. Speed is traded for fidelity only through a few global quality settings."],
+];
+$("why").innerHTML = WHY.map(([h, p]) => `<div><h3>${esc(h)}</h3><p>${esc(p)}</p></div>`).join("");
+
+// the views report/build.py renders, in its order; numbers come from data.json
+const STILLS = [
+  ["cornell", "Cornell box", "Cornell"], ["test-room", "Test room", "Test room"], ["window-room", "Window room, sun through a window", "Window room"],
+  ["house", "House", "House"], ["gallery", "Gallery: roughness from 0.05 to 0.9", "Gallery"], ["cove", "Showcase: cove, lights hidden on the shelf", "Cove"],
+  ["reflector", "Showcase: reflector room", "Reflector"], ["leak-open", "Showcase: leak room, door open", "Leak, open"],
+  ["leak-closed", "Showcase: leak room, door closed", "Leak, closed"], ["sphere", "Cornell's moving sphere, close up", "Sphere"]
+];
+const CLIP = [1, 2, 4, 8, 16, 32, 64, 128, 256];
+const clipSrc = n => `media/cold-cove-${String(n).padStart(3, "0")}.jpg`;
+let CLIP_BASE = 0;
+
+const FIGS = [
+  ["figs/street-thin.jpg", "Japanese street: a distance field without slabs (left), with slabs (middle), Cycles (right).", "Single-sided roofs and walls in the Japanese street. Left: a field without slabs lets the sun through them. Middle: with slabs. Right: Cycles."],
+  ["figs/street-wall.jpg", "Eave wall in the Japanese street at 1:1: no slabs, a uniformly inflated field, slabs, Cycles.", "The eave wall at 1:1. Inflating every surface darkens the wall and fattens shadows; slabs behind faces keep the sheet's front in place."],
+  ["figs/refl-rates.jpg", "Gallery spheres and ring at 1:1: reflections traced per pixel, per 2×1, per 2×2 quad, and Cycles.", "Reflections traced per pixel, per 2×1 and per 2×2 quad, against Cycles: the quarter-rate cone matches the full-rate one."],
+  ["figs/ggx-multiscatter.jpg", "Gallery metals at 1:1: single-scattering GGX, multiscatter GGX, Cycles.", "Rough metals with single-scattering GGX (left) lose energy; with multiscatter compensation (middle) they match Cycles (right)."],
+];
 function registerStatic(){
-  $("heroFig").innerHTML = zoomable("media/rc-cove.jpg", "Showcase cove room: three lights hidden on the shelf light the room by bounce alone.") + `<figcaption>The showcase's cove room, lit entirely by three lights hidden on the shelf.</figcaption>`;
-  $("trio").outerHTML = [["cycles-test-room", "Cycles"], ["three-test-room-bevy", "Plain Bevy"], ["rc-test-room", "Radiance cascades"]].map(([f, c]) => zoomable(`media/${f}.jpg`, `Test room: ${c}`)).join("");
-  const FIGS = [
-    ["figs/street-thin.jpg", "Japanese street: a distance field without slabs (left), with slabs (middle), Cycles (right).", "Single-sided roofs and walls in the Japanese street. Left: a field without slabs lets the sun through them. Middle: with slabs. Right: Cycles."],
-    ["figs/street-wall.jpg", "Eave wall in the Japanese street at 1:1: no slabs, a uniformly inflated field, slabs, Cycles.", "The eave wall at 1:1. Inflating every surface darkens the wall and fattens shadows; slabs behind faces keep the sheet's front in place."],
-    ["figs/refl-rates.jpg", "Gallery spheres and ring at 1:1: reflections traced per pixel, per 2×1, per 2×2 quad, and Cycles.", "Reflections traced per pixel, per 2×1 and per 2×2 quad, against Cycles: the quarter-rate cone matches the full-rate one."],
-    ["figs/ggx-multiscatter.jpg", "Gallery metals at 1:1: single-scattering GGX, multiscatter GGX, Cycles.", "Rough metals with single-scattering GGX (left) lose energy; with multiscatter compensation (middle) they match Cycles (right)."],
-  ];
+  gallery.length = 0;
+  $("heroFig").innerHTML = zoomable("media/rc-cove.jpg", "The showcase's cove room: three lights hidden on the shelf light the room by bounce alone.", "A white room lit only by light bouncing off its ceiling from lamps hidden on a shelf");
+  $("trio").innerHTML = [["cycles-test-room", "Cycles"], ["three-test-room-bevy", "Plain Bevy"], ["rc-test-room", "Radiance cascades"]].map(([f, c]) => zoomable(`media/${f}.jpg`, `Test room: ${c}`)).join("");
   $("frameFigs").innerHTML = FIGS.map(([f, cap, short]) => `<figure>${zoomable(f, cap)}<figcaption>${esc(short)}</figcaption></figure>`).join("");
   CLIP_BASE = gallery.length; CLIP.forEach(n => gallery.push({src: clipSrc(n), cap: `Cove warm-up, frame ${n}`}));
 }
-let CLIP_BASE = 0;
 registerStatic();
 
 // step by step: the renderer's diagnostic views of one frame, per room
@@ -325,7 +501,7 @@ const STEPS = [
   [["probes2", "pnormal"], "Coarser levels see further", "Level 2 (left) has four times the level-0 spacing and traces 256 directions over a longer interval. Each probe is oriented by the surface it sits on (right, coloured by normal), and integrates only the hemisphere above it."],
   [["count"], "How many probes each pixel uses", "A pixel blends the nearby level-0 probes, weighted by distance and by how well their surface agrees with its own. Bright areas have their full set of eight; dark spots near edges and thin features have few."],
   [["irr"], "Irradiance from the cascades", "Each probe integrates its merged radiance into irradiance with true solid-angle weights. This is the indirect light alone, before the near field and before materials."],
-  [["nearocc"], "Near field per pixel", "Probes are too coarse for contact light, so each pixel acts as one more cascade level below level 0: a few short cosine rays replace the probe radiance only in the directions that hit something close. Shown: how much of each pixel's hemisphere those rays find blocked."],
+  [["nearocc"], "Near field per pixel", "Probes are too coarse for contact light, so each pixel acts as one more cascade level below level 0: a few short rays replace the probe radiance only in the directions that hit something close. Shown: how much of each pixel's hemisphere those rays find blocked."],
   [["nobounce", "light"], "Bounces through the probes", "Where a probe ray hits a surface, it reads that surface's lighting from the previous frame's probes, so each frame adds one bounce. Left: bounce feedback off, direct light and one bounce. Right: converged lighting on white albedo, with every bounce."],
 ];
 let room = 0;
@@ -333,24 +509,24 @@ function renderSteps(){
   const v = ROOMS[room][0], rn = ROOMS[room][1];
   $("steps").innerHTML = STEPS.map(([imgs, title, text], i) => {
     const pics = imgs.map(k => zoomable(`media/${v}-${k}.jpg`, `${rn}: ${title}${imgs.length > 1 ? " (" + k + ")" : ""}`)).join("");
-    return `<div class="step"><div class="${imgs.length > 1 ? "duo" : ""}">${pics}</div><div><span class="n">${i + 1}</span><h3>${esc(title)}</h3><p>${esc(text)}</p></div></div>`;
+    return `<div class="step"><div class="${imgs.length > 1 ? "duo" : ""}">${pics}</div><div><small>Step ${i + 1}</small><h3>${esc(title)}</h3><p>${esc(text)}</p></div></div>`;
   }).join("");
-  $("roomPick").innerHTML = ROOMS.map(([, n], i) => `<button role="tab" aria-selected="${i === room}" data-r="${i}">${n}</button>`).join("");
+  $("roomPick").innerHTML = ROOMS.map(([, n], i) => `<button type="button" role="tab" aria-selected="${i === room}" data-r="${i}">${n}</button>`).join("");
 }
+$("roomPick").addEventListener("click", e => { const b = e.target.closest("button"); if (b) { room = +b.dataset.r; registerStatic(); renderSteps(); } });
+renderSteps();
+
+// comparison against Cycles: a strip of thumbnails, then the slider
 let view = 0;
+$("viewPick").innerHTML = STILLS.map(([k, , s], i) => `<button type="button" role="tab" aria-selected="${i === view}" data-v="${i}"><img src="media/rc-${k}.jpg" alt="" loading="lazy"><span>${esc(s)}</span></button>`).join("");
 function renderCmp(){
   const v = STILLS[view][0];
-  $("cmpA").src = `media/rc-${v}.jpg`;
-  $("cmpB").src = `media/cycles-${v}.jpg`;
-  $("cmpA").alt = `${STILLS[view][1]}: radiance cascades`;
-  $("cmpB").alt = `${STILLS[view][1]}: Cycles`;
-  $("viewPick").innerHTML = STILLS.map(([, n], i) => `<button role="tab" aria-selected="${i === view}" data-v="${i}">${esc(SHORT[i])}</button>`).join("");
+  $("cmpA").src = `media/rc-${v}.jpg`; $("cmpA").alt = `${STILLS[view][1]}: radiance cascades`;
+  $("cmpB").src = `media/cycles-${v}.jpg`; $("cmpB").alt = `${STILLS[view][1]}: Cycles`;
+  for (const b of $("viewPick").children) b.setAttribute("aria-selected", String(+b.dataset.v === view));
 }
 $("viewPick").addEventListener("click", e => { const b = e.target.closest("button"); if (b) { view = +b.dataset.v; renderCmp(); } });
 renderCmp();
-$("roomPick").addEventListener("click", e => { const b = e.target.closest("button"); if (b) { room = +b.dataset.r; gallery.length = 0; registerStatic(); renderSteps(); } });
-
-// comparison slider: pointer drag (mouse and touch), keyboard arrows
 const cmp = $("cmp");
 const setX = x => { x = Math.max(0, Math.min(100, x)); cmp.style.setProperty("--x", x + "%"); cmp.setAttribute("aria-valuenow", Math.round(x)); $("cmpMode").querySelectorAll("button[data-x]").forEach(b => b.setAttribute("aria-pressed", String(+b.dataset.x === Math.round(x)))); };
 $("cmpMode").addEventListener("click", e => { const b = e.target.closest("button[data-x]"); if (b) setX(+b.dataset.x); });
@@ -359,27 +535,53 @@ const fromEvent = e => { const r = cmp.getBoundingClientRect(); setX(100 * (e.cl
 cmp.addEventListener("pointerdown", e => { cmp.setPointerCapture(e.pointerId); fromEvent(e); });
 cmp.addEventListener("pointermove", e => { if (cmp.hasPointerCapture(e.pointerId)) fromEvent(e); });
 cmp.addEventListener("keydown", e => { const x = +cmp.getAttribute("aria-valuenow"); if (e.key === "ArrowLeft") setX(x - 5); if (e.key === "ArrowRight") setX(x + 5); });
-renderSteps();
 
 // numbers: data.json, written by report/build.py with the images
-const bars = (rows, fmt) => { const m = Math.max(...rows.map(r => r[1])); return rows.map(([l, v]) => `<div class="row"><span>${esc(l)}</span><i style="width:${(100 * v / m).toFixed(1)}%"></i><em>${esc(fmt(v))}</em></div>`).join(""); };
+const bars = (rows, fmt, me) => { const m = Math.max(...rows.map(r => r[1])); return rows.map(([l, v], i) => `<div class="bar${me === i ? " me" : ""}"><span>${esc(l)}</span><div class="t"><i style="width:${(100 * v / m).toFixed(1)}%"></i></div><em>${esc(fmt(v))}</em></div>`).join(""); };
 fetch("data.json").then(r => r.json()).then(d => {
   const vs = STILLS.map(([k]) => [k, d.views[k]]).filter(([, v]) => v);
   const mean = vs.reduce((s, [, v]) => s + v.relL1, 0) / vs.length;
   const rat = vs.map(([, v]) => v.ratio), ms = vs.map(([, v]) => v.gpu_ms);
-  $("buildInfo").textContent = `Every image and number below comes from one build (commit ${d.commit}, ${d.date}) at 1280×800 on an Apple M5 with a 10-core GPU.`;
+  const when = new Date(d.date + "T12:00:00Z").toLocaleDateString("en-US", {year: "numeric", month: "long", day: "numeric", timeZone: "UTC"});
   $("figErr").textContent = mean.toFixed(3);
   $("figErrCap").textContent = `mean relative per-pixel error against Cycles, over ${vs.length} views`;
   $("figRatio").textContent = `${Math.min(...rat).toFixed(2)}–${Math.max(...rat).toFixed(2)}`;
   $("figMs").textContent = `${Math.min(...ms).toFixed(0)}–${Math.max(...ms).toFixed(0)} ms`;
-  $("framesNote").textContent = `Renders are measured after ${d.frames} frames.`;
+  $("figMsCap").textContent = `GPU time per frame, fastest to slowest view, at 1280×800 on an Apple M5 with a 10-core GPU`;
+  $("framesNote").textContent = `Renders are measured after ${d.frames} frames, from one build of ${when}.`;
+  $("machineNote").textContent = `Apple M5 with a 10-core GPU; one build of ${when}.`;
   $("qt").innerHTML = vs.map(([, v]) => `<tr><td>${esc(v.label)}</td><td>${v.relL1.toFixed(3)}</td><td class="${Math.abs(v.ratio - 1) > 0.08 ? "hi" : ""}">${v.ratio.toFixed(2)}</td><td>${v.gpu_ms.toFixed(1)}</td></tr>`).join("");
-  $("scenebars").innerHTML = bars(vs.map(([, v]) => [v.label, v.gpu_ms]), v => v.toFixed(0) + " ms");
+  $("scenebars").innerHTML = bars(vs.map(([, v]) => [v.label, v.gpu_ms]), v => v.toFixed(1) + " ms");
   const slow = vs.reduce((a, b) => b[1].gpu_ms > a[1].gpu_ms ? b : a)[1];
-  $("perfNote").textContent = `GPU milliseconds per pass in the slowest view, ${slow.label}: ${slow.gpu_ms.toFixed(1)} ms in total.`;
-  $("perfbars").innerHTML = bars(Object.entries(slow.passes).filter(([, v]) => v >= 0.05).sort((a, b) => b[1] - a[1]), v => v.toFixed(1));
-});
+  $("perfNote").textContent = `GPU milliseconds per pass in the slowest view, ${slow.label}: ${slow.gpu_ms.toFixed(1)} ms in total. Passes under 0.05 ms are left out.`;
+  const passes = Object.entries(slow.passes).filter(([, v]) => v >= 0.05).sort((a, b) => b[1] - a[1]);
+  $("perfbars").innerHTML = bars(passes, v => v.toFixed(2), 0);
+}).catch(() => { $("framesNote").textContent = "The measurements (data.json) did not load."; });
 
+const SCENES = [
+  ["gi-showcase", "Three rooms where indirect light is the point: a cove lit only by ceiling bounce, a sunbeam on a turning card, and two rooms joined by a doorway and a slit."],
+  ["cornell, test-room", "Classic boxes with area lights, a moving sphere light and an emitter behind a wall stub."],
+  ["window-room", "Sun and sky through one window: everything but the sunlit patch is bounce light."],
+  ["gallery", "Glossy and metal materials at roughness 0.05 to 0.9."],
+  ["house", "Two storeys lit through windows, a swinging door, and a sealed closet that must stay black."],
+  ["tunnel", "A winding cave lit through its entrance, opening into a chamber of neon strips."],
+  ["zoo", "Thirteen test bays, one lighting case each: corners, contact, thin walls, penumbrae, colour bleeding and more."],
+  ["city, bevy-city", "A 400 m district at 1:1 scale, and the procedural city from Kenney's kits."],
+  ["street, inn, tokyo", "Third-party dioramas used as published, by day and at night."],
+];
+$("sceneTable").innerHTML = SCENES.map(([k, t]) => `<tr><td><code>${esc(k)}</code></td><td style="text-align:left">${esc(t)}</td></tr>`).join("");
+
+const LIM = [
+  ["Settling from load", "Each update adds one bounce, and the texel budget bounds how many update per frame, so after load the light builds up over as many sweeps as the scene needs bounces. The gallery comes within 2% of its converged image in 240 frames; the high-albedo cove takes 3840. Next: iterate the bounce field on the probes alone, many times a frame, so the cascade only refines it."],
+  ["Dark bounce in the cove and leak room", "The showcase's cove and open leak room read dark against Cycles in their bounce light: the wall below the cove's shelf, and the open leak room around its doorway. See the brightness column under Accuracy."],
+  ["Thin surfaces are thicker in the field", "A sheet's back is about 1.75 voxels deeper than the sheet, and a board thinner than that is widened about its middle, so contact shadows within that depth behind a sheet are missed."],
+  ["Reflections at quarter rate", "Reflections are traced once per 2×2 quad. A pixel whose quads all lie on other surfaces, such as a glossy feature a pixel or two wide, takes the probes' radiance without a traced cone."],
+  ["Direct light dominates the frame", "The direct-light pass, which holds each pixel's soft-shadow marches toward every light, is the largest cost in most views. Next: cut its shadow-march work per frame rather than tune the pass."],
+  ["Skinned meshes", "Skinned meshes are rasterized and lit like any surface, but they are in no distance field and have no probes, so they cast no shadow and add no bounce."],
+];
+$("lim").innerHTML = LIM.map(([h, p]) => `<div><h3>${esc(h)}</h3><p>${esc(p)}</p></div>`).join("");
+
+for (const b of document.querySelectorAll("[data-copy]")) b.addEventListener("click", async () => { try { await navigator.clipboard.writeText($(b.dataset.copy).textContent); b.textContent = "Copied"; } catch { b.textContent = "Select and copy"; } setTimeout(() => b.textContent = "Copy", 1500); });
 
 // clip player
 let k = 0, timer = null;

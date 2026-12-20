@@ -269,8 +269,9 @@ list is `pkg/catalog.json`, which `web/build.sh` writes from the wasm's `rc_cata
 shows at once, and stays when WebGPU is missing or the renderer fails; the panel then says why.
 
 A page can set defaults on its root element: `data-args="scene=cornell"` (settings the URL's parameters override,
-e.g. a hosted copy's starting scene), `data-asset-base="."` (scene files relative to the page rather than the site
-root) and `data-glb-json` (a host that doesn't serve .glb files: each scene as base64 in
+e.g. a hosted copy's starting scene), `data-asset-base` (the URL scene files are relative to; `web/index.html` gives
+".", the page's own folder, so the staged site works at a domain's root and under any path, and `web/serve.py` serves
+the repository's `assets/` at `/web/assets/` as well; without it, the site root) and `data-glb-json` (a host that doesn't serve .glb files: each scene as base64 in
 `assets/scenes/<name>.glb.json`, split into `<name>.glb.<i>.json` parts above the host's file size limit; written
 by `python3 web/glb_json.py <out> [MiB]`).
 
