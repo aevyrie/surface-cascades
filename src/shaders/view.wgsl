@@ -574,6 +574,8 @@ fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
 // reflection rays, as the reference at --ref-depth 1 sees it. frame.gi = 0 (setting `gi`) shades the same way at
 // runtime; near_indirect still runs then, so the near-field history stays current for turning GI back on.
 const DIRECT_ONLY: bool = (VSKIP & 16384u) != 0u;
+// VSKIP 32768: the direct pass ignores the tiles' proofs (every light marched in full)
+const NO_TILES: bool = (VSKIP & 32768u) != 0u;
 // A primary hit is on the exact surface (the mesh's position and interpolated normal): direct light and its highlights
 // are evaluated there. Its shadow rays start px_lift() above it, since the distance field they march may place the
 // surface up to half a voxel (frame.bias) off; the probe and near-field lookups use the offset point pn. Where the
@@ -614,7 +616,7 @@ fn light_weak(p: vec3f, n: vec3f) -> u32 {
 fn direct_px(p: vec3f, n: vec3f) -> vec3f {
   if (PRIMARY == 2u) {
     let px = vec2u(g_di % u32(frame.res.x), g_di / u32(frame.res.x)); let k = tile_at(px);
-    let m = hist[k + TILE_MASK]; let mb = u32(m.z); g_vis_use = u32(m.x) | mb; g_vis_stat = u32(m.y);
+    let m = select(hist[k + TILE_MASK], vec4f(0.), NO_TILES); let mb = u32(m.z); g_vis_use = u32(m.x) | mb; g_vis_stat = u32(m.y);
     var vin = Words();
     for (var w = 0u; w < S_WORDS; w++) { set_word(&vin, w, 0xffffffffu); }
     for (var i = 0u; i < S_SLOTS; i++) {
@@ -631,7 +633,7 @@ fn direct_px(p: vec3f, n: vec3f) -> vec3f {
         g_vis_use |= wk;
       }
     }
-    for (var w = 0u; w < S_WORDS; w++) { g_sh_skip[w] = hist[k + TILE_SKIP + w]; g_sh_skip[S_WORDS + w] = hist[k + TILE_SKIP + SLOT_WORDS + w]; }
+    for (var w = 0u; w < S_WORDS; w++) { if (NO_TILES) { break; } g_sh_skip[w] = hist[k + TILE_SKIP + w]; g_sh_skip[S_WORDS + w] = hist[k + TILE_SKIP + SLOT_WORDS + w]; }
     g_vis_in = vin;
   }
   g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u; g_vis_stat = 0u; g_sh_skip = array<vec4f, 2u * S_WORDS>();
@@ -882,16 +884,17 @@ fn dl_fill_main(@builtin(global_invocation_id) gid: vec3u) {
 // TILE_N entries: the shadow-ray origins' bounding ball (c, rho; rho < 0: no pixel), the empty balls above the tile
 // (1-4), per light slot (component b % 4 of entries TILE_SKIP + b / 4 and TILE_SKIP + SLOT_WORDS + b / 4: its start
 // and end) the stretch of the rays over which every pixel's march toward that light is proved to see no occluder
-// ((0, TILE_ALL): its march returns 1), then (entry TILE_MASK's x) the slots proved whole as one mask and (its y) the
-// slots whose cones moving objects are proved to stay clear of (tile_movers_clear; per slot, component b % 4 of entry
-// TILE_FLAGS + b / 4, 1: clear). tile_main (one workgroup per tile), tile_light_main (one thread per tile and light)
-// and tile_mask_main (one per tile) run before the view pass whenever the G-buffer does (PRIMARY 2), from its points
+// ((0, TILE_ALL): its march returns 1), then (entry TILE_MASK) the slots proved whole, proved clear of moving objects
+// (tile_movers_clear) and proved blocked, as three masks, then per slot (entry TILE_LT + b) its light thread's own
+// result: start, end, flags. tile_main (one workgroup per tile), tile_light_main (one thread per tile and light, each
+// writing only its slot's entry) and tile_mask_main (one per tile: it packs the slots' entries into the words and
+// masks) run before the view pass whenever the G-buffer does (PRIMARY 2), from its points
 // and normals. Only the marched pixels read the tiles: a tile holds 8x8 of the pixels the direct pass marches (stride
 // s = vu.dl.z, the grid's where the direct pass runs, else 1: 8s x 8s pixels), and its proofs cover those pixels alone.
 const TILE_SKIP: u32 = 5u;
 const TILE_MASK: u32 = TILE_SKIP + 2u * SLOT_WORDS;
-const TILE_FLAGS: u32 = TILE_MASK + 1u;
-const TILE_N: u32 = TILE_FLAGS + SLOT_WORDS;
+const TILE_LT: u32 = TILE_MASK + 1u;
+const TILE_N: u32 = TILE_LT + N_SLOTS;
 fn tile_stride() -> u32 { return u32(vu.dl.z); }
 fn tiles() -> vec2u { let s = tile_stride(); return ((vec2u(frame.res) + s - 1u) / s + 7u) / 8u; }
 // tile t's entries (the region holds stride 1's tiles)
@@ -954,40 +957,29 @@ fn tile_light_main(@builtin(global_invocation_id) gid: vec3u) {
   // flags: 1 the cones are clear of moving objects, 2 the march returns 0 (tile_blocked)
   var fl = select(0., 1., tile_movers_clear(b, C.xyz, C.w, px_lift()));
   if (!(J.x <= 0. && J.y >= TILE_ALL) && tile_blocked(b, C.xyz, C.w, px_lift(), select(0., J.y, J.y > J.x && J.y < TILE_ALL))) { fl += 2.; }
-  if (fl > 0.) {
-    let e = k + TILE_FLAGS + b / 4u;
-    switch (b % 4u) {
-      case 0u: { hist[e].x = fl; }
-      case 1u: { hist[e].y = fl; }
-      case 2u: { hist[e].z = fl; }
-      default: { hist[e].w = fl; }
-    }
-  }
-  if (J.y > J.x) {
-    // a constant component per store (a dynamic index may store the whole vector, racing the other lights' threads)
-    let e = k + TILE_SKIP + b / 4u;
-    switch (b % 4u) {
-      case 0u: { hist[e].x = J.x; hist[e + SLOT_WORDS].x = J.y; }
-      case 1u: { hist[e].y = J.x; hist[e + SLOT_WORDS].y = J.y; }
-      case 2u: { hist[e].z = J.x; hist[e + SLOT_WORDS].z = J.y; }
-      default: { hist[e].w = J.x; hist[e + SLOT_WORDS].w = J.y; }
-    }
-  }
+  // the slot's own entry, whole: lights sharing a word never store into the same vector (a component store may be
+  // compiled to a load and store of the whole vector, which would race)
+  let ok = J.y > J.x;
+  hist[k + TILE_LT + b] = vec4f(select(0., J.x, ok), select(0., J.y, ok), fl, 0.);
 }
-// one thread per tile: the lights proved for the rays' whole length into one mask (entry TILE_MASK's x, as a float), the lights
-// proved clear of moving objects into another (its y), the lights proved blocked into a third (its z)
+// one thread per tile: the slots' entries packed four to a word (their stretches' starts and ends), the lights proved
+// for the rays' whole length into one mask (entry TILE_MASK's x, as a float), the lights proved clear of moving objects
+// into another (its y), the lights proved blocked into a third (its z)
 @compute @workgroup_size(64)
 fn tile_mask_main(@builtin(global_invocation_id) gid: vec3u) {
   let nt = tiles(); if (gid.x >= nt.x * nt.y) { return; }
   let k = tile_k(vec2u(gid.x % nt.x, gid.x / nt.x)); var m = 0u; var ms = 0u; var mb = 0u;
-  for (var i = 0u; i < S_WORDS; i++) {
-    let a = hist[k + TILE_SKIP + i]; let b = hist[k + TILE_SKIP + SLOT_WORDS + i]; let s = hist[k + TILE_FLAGS + i];
+  for (var w = 0u; w < SLOT_WORDS; w++) {
+    var a = vec4f(0.); var e = vec4f(0.);
     for (var c = 0u; c < 4u; c++) {
-      if (a[c] <= 0. && b[c] >= TILE_ALL) { m |= 1u << (4u * i + c); }
-      let f = u32(s[c]);
-      if ((f & 1u) != 0u) { ms |= 1u << (4u * i + c); }
-      if ((f & 2u) != 0u) { mb |= 1u << (4u * i + c); }
+      let i = 4u * w + c; if (i >= N_SLOTS) { break; }
+      let lt = hist[k + TILE_LT + i]; a[c] = lt.x; e[c] = lt.y;
+      if (lt.y > lt.x && lt.x <= 0. && lt.y >= TILE_ALL) { m |= 1u << i; }
+      let f = u32(lt.z);
+      if ((f & 1u) != 0u) { ms |= 1u << i; }
+      if ((f & 2u) != 0u) { mb |= 1u << i; }
     }
+    hist[k + TILE_SKIP + w] = a; hist[k + TILE_SKIP + SLOT_WORDS + w] = e;
   }
   hist[k + TILE_MASK] = vec4f(f32(m), f32(ms), f32(mb), 0.);
 }

@@ -87,8 +87,8 @@ struct Target {
 }
 
 /// entries (vec4) per 8x8-pixel screen tile in the view scratch (view.wgsl TILE_N): the origins' ball, 4 empty balls,
-/// the light slots' proved stretches (start and end), the masks, the slots' flags
-pub(crate) const TILE_N: u64 = 6 + 3 * crate::scenes::SLOT_WORDS as u64;
+/// the light slots' proved stretches (start and end, four slots a word), the masks, one entry per slot
+pub(crate) const TILE_N: u64 = 6 + 2 * crate::scenes::SLOT_WORDS as u64 + crate::scenes::N_SLOTS as u64;
 const DBG0: &str = "const DBG: u32 = 0u;";
 const PRIM0: &str = "const PRIMARY: u32 = 0u;";
 const REFL0: &str = "const REFL_MED: bool = false;";
@@ -763,6 +763,16 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "diffScale" | "diff-scale" => match f() { Some(x) => c.diff_scale = x.max(0.01), None => return false },
         "split" => match f() { Some(x) => c.split = x.clamp(0.0, 1.0), None => return false },
         "cam" => c.set_fly(v == "fly"),
+        // orbit=<yaw°>,<pitch°>,<scale>: turn the orbit camera about its target by these angles and scale its distance
+        "orbit" => {
+            let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            let [dy, dp, s] = n[..] else { return false };
+            c.set_fly(false);
+            c.yaw += dy.to_radians();
+            c.pitch = (c.pitch + dp.to_radians()).clamp(-1.5, 1.5);
+            c.dist = (c.dist * s).clamp(0.2, c.max_dist);
+            c.sync_eye();
+        }
         "hud" => c.hud = b(),
         "camReset" => {
             let fly = c.fly;
