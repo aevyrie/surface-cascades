@@ -171,6 +171,8 @@ struct Level {
     want: std::collections::HashMap<u32, Want>,
     /// per page, the movers near the brick, resident or waiting for a slot
     mwant: std::collections::HashMap<u32, Want>,
+    /// per page, its brick waits in `Clip::pending` to be classified
+    pend: Vec<bool>,
 }
 
 impl Level {
@@ -179,6 +181,14 @@ impl Level {
         let z = (2 * (b.z - self.o.map_or(0, |o| o.z))).rem_euclid(DENSE);
         let r = &mut self.dense_dirty;
         *r = if r.start >= r.end { z..z + 2 } else { r.start.min(z)..r.end.max(z + 2) };
+    }
+
+    /// The world brick at page e of the window.
+    fn brick_at(&self, e: usize) -> IVec3 {
+        let o = self.o.unwrap();
+        let n = NB as usize;
+        let s = IVec3::new((e % n) as i32, (e / n % n) as i32, (e / (n * n)) as i32);
+        o + (s - o).rem_euclid(IVec3::splat(NB))
     }
 
     /// The window holds world brick b.
@@ -297,10 +307,16 @@ struct Clip {
     marks: Vec<u32>,
     /// update cost since the last report: frames, CPU ms (sum, max), bricks dirty, bricks composited
     stats: (u32, f64, f64, usize, usize),
+    /// the slowest frame's CPU ms per step since the last report (PHASES)
+    slowest: [f64; 7],
     /// empty bricks whose dense samples are still bounds from their centre, refined a budget a frame (Rough)
     rough: std::collections::BinaryHeap<Rough>,
-    /// bricks scrolls took in, classified a budget a frame (prepare)
+    /// bricks scrolls took in, classified a budget a frame (prepare); an entry counts while its level's `pend` marks
+    /// its page and the window holds it, others (taken out again, or listed twice) are passed by, and the queue is
+    /// rebuilt in the current view's order when they outnumber the bricks waiting
     pending: std::collections::BinaryHeap<Pending>,
+    /// the pages `pend` marks
+    n_pend: usize,
 }
 
 pub struct FieldGpu {
@@ -435,6 +451,7 @@ impl FieldGpu {
                     dense_dirty: 0..DENSE,
                     want: Default::default(),
                     mwant: Default::default(),
+                    pend: vec![false; (NB * NB * NB) as usize],
                 })
                 .collect();
             s.uni.clip = [nl as f32, NB as f32, cfg.movers_in_clip as u32 as f32, CAP];
@@ -484,8 +501,10 @@ impl FieldGpu {
                 evicted: 0,
                 marks: vec![u32::MAX; (NB * NB * NB) as usize * nl],
                 stats: (0, 0.0, 0.0, 0, 0),
+                slowest: [0.0; 7],
                 rough: Default::default(),
                 pending: Default::default(),
+                n_pend: 0,
             });
             s.lib = Some(lib);
             // initial poses and every brick around the start camera
@@ -593,12 +612,23 @@ impl FieldGpu {
             if !clip.movers_in_clip {
                 moved.clear();
             }
+            let mut ph = [0.0f64; 7];
+            let mut lap = bevy::platform::time::Instant::now();
+            let mut mark = |ph: &mut [f64; 7], k: usize| {
+                let t = bevy::platform::time::Instant::now();
+                ph[k] += (t - lap).as_secs_f64() * 1e3;
+                lap = t;
+            };
             let mut dirty = clip.dirty_bricks(cam, &moved, force);
             // the first fill, and with a budget every fill, leaves the empty bricks far from the surface with rough dense
             // samples (classify), refined over the next frames
             if force {
                 clip.rough.clear();
                 clip.pending.clear();
+                clip.n_pend = 0;
+                for lv in clip.levels.iter_mut() {
+                    lv.pend.fill(false);
+                }
             }
             // a brick a window takes in (every brick when `force`) drops the brick it replaces at once: its slots are
             // freed, and until it is filled its pages read CLIP_UNFILLED (the next coarser level answers) and its dense
@@ -606,6 +636,7 @@ impl FieldGpu {
             for d in dirty.iter().filter(|d| d.stat) {
                 clip.clear_brick(d.li, d.b);
             }
+            mark(&mut ph, 0);
             let nl = clip.levels.len();
             let mut us_left = budget_us.unwrap_or(0.0);
             if budget_us.is_some() && !force {
@@ -613,25 +644,40 @@ impl FieldGpu {
                 // level's (its fallback is no finer level's); movers' now
                 let (now, later): (Vec<Dirty>, Vec<Dirty>) = dirty.into_iter().partition(|d| !d.stat || d.li == nl - 1);
                 for d in later {
-                    let s = score(&view, brick_centre(d.b, clip.levels[d.li].h), 4.0 * 3f32.sqrt() * clip.levels[d.li].h);
+                    let lv = &mut clip.levels[d.li];
+                    let e = page_index(d.b);
+                    if !std::mem::replace(&mut lv.pend[e], true) {
+                        clip.n_pend += 1;
+                    }
+                    let s = score(&view, brick_centre(d.b, lv.h), 4.0 * 3f32.sqrt() * lv.h);
                     clip.pending.push(Pending { li: d.li, near: std::cmp::Reverse(s.to_bits()), b: d.b.to_array() });
+                }
+                if clip.pending.len() > 2 * clip.n_pend + 4096 {
+                    clip.rebuild_pending(&view);
                 }
                 dirty = now;
                 let mut listed: std::collections::HashSet<(usize, IVec3)> = dirty.iter().map(|d| (d.li, d.b)).collect();
                 let n = (us_left / CLASSIFY_US) as usize;
-                us_left -= n.min(clip.pending.len()) as f64 * CLASSIFY_US;
-                for p in std::iter::from_fn(|| clip.pending.pop()).take(n).collect::<Vec<_>>() {
+                let mut taken = 0;
+                while taken < n {
+                    let Some(p) = clip.pending.pop() else { break };
                     let b = IVec3::from_array(p.b);
-                    // one a later scroll took out again is passed by
-                    if clip.levels[p.li].holds(b) {
-                        if !listed.insert((p.li, b)) {
-                            dirty.iter_mut().find(|d| d.li == p.li && d.b == b).unwrap().stat = true;
-                        } else {
-                            dirty.push(Dirty { li: p.li, b, stat: true });
-                        }
+                    let lv = &mut clip.levels[p.li];
+                    let e = page_index(b);
+                    if !lv.holds(b) || !std::mem::replace(&mut lv.pend[e], false) {
+                        continue;
+                    }
+                    clip.n_pend -= 1;
+                    taken += 1;
+                    if !listed.insert((p.li, b)) {
+                        dirty.iter_mut().find(|d| d.li == p.li && d.b == b).unwrap().stat = true;
+                    } else {
+                        dirty.push(Dirty { li: p.li, b, stat: true });
                     }
                 }
+                us_left -= taken as f64 * CLASSIFY_US;
             }
+            mark(&mut ph, 1);
             let classes: Vec<_> = dirty.par_iter().map(|d| clip.classify(&lib, &rigid, d, force || budget_us.is_some())).collect();
             let n_dirty = dirty.len();
             for (d, (stat, movers, rough)) in dirty.into_iter().zip(classes) {
@@ -675,8 +721,10 @@ impl FieldGpu {
                     clip.fill_stale = true;
                 }
             }
+            mark(&mut ph, 2);
             // the cache: slots to the waiting bricks, coarsest level first, then nearest the view
             let (n_band, waiting) = clip.fill(&view, if budget_us.is_some() && !force { FILL_PER_FRAME } else { usize::MAX });
+            mark(&mut ph, 3);
             let mut refined = String::new();
             // without a budget (scripted runs: shots, gates, timings) they are refined at once, so their frames are the
             // same on any machine; with one, `budget` bricks a frame from the next frame on (Rough's order)
@@ -690,6 +738,7 @@ impl FieldGpu {
                 Some(_) if !force => clip.refine(&lib, (us_left.max(0.0) / REFINE_US) as usize),
                 _ => {}
             }
+            mark(&mut ph, 4);
             for (li, lv) in clip.levels.iter_mut().enumerate() {
                 let o = lv.o.unwrap();
                 self.uni.clip_lv[li] = [lv.h, 8.0 * o.x as f32, 8.0 * o.y as f32, 8.0 * o.z as f32];
@@ -737,6 +786,7 @@ impl FieldGpu {
                     }
                 }
             }
+            mark(&mut ph, 5);
             if !clip.jobs.is_empty() {
                 // the field pages the jobs read: per listed instance, from the job's level (fields.wgsl field_d's mip)
                 if let Some(fp) = self.fpool.as_mut() {
@@ -752,6 +802,7 @@ impl FieldGpu {
                 }
                 clip.upload_jobs(device, queue);
             }
+            mark(&mut ph, 6);
             let used = clip.cap as usize - clip.free.len();
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             let over = format!(" of {} ({waiting} bricks waiting for one, {} pending)", clip.cap, clip.pending.len());
@@ -759,15 +810,19 @@ impl FieldGpu {
             self.last = format!("{n_dirty} bricks dirty, {n_band} slots filled{rough}, {used} slots in use{over}, cpu {ms:.1} ms{refined}");
             // every STATS_FRAMES frames: the update's average cost
             if !force {
+                if ms > clip.stats.2 {
+                    clip.slowest = ph;
+                }
                 let st = &mut clip.stats;
                 *st = (st.0 + 1, st.1 + ms, st.2.max(ms), st.3 + n_dirty, st.4 + n_band);
                 if st.0 == STATS_FRAMES {
                     let n = st.0 as f64;
                     println!(
-                        "SDF clipmap updates: {} frames, cpu {:.2} ms avg ({:.2} max), {:.0} bricks dirty and {:.0} slots filled a frame, {} evicted, {used} slots in use{over}",
+                        "SDF clipmap updates: {} frames, cpu {:.2} ms avg ({:.2} max: {}), {:.0} bricks dirty and {:.0} slots filled a frame, {} evicted, {used} slots in use{over}",
                         st.0,
                         st.1 / n,
                         st.2,
+                        PHASES.iter().zip(clip.slowest).map(|(p, v)| format!("{p} {v:.1}")).collect::<Vec<_>>().join(", "),
                         st.3 as f64 / n,
                         st.4 as f64 / n,
                         clip.evicted
@@ -844,6 +899,9 @@ impl FieldGpu {
 
 /// frames between update-cost reports
 const STATS_FRAMES: u32 = 240;
+/// the update's steps, timed apart in the report: scroll (dirty_bricks, clear_brick), the pending queue, classify (and
+/// applying the classes), the cache fill, refine, the dense and page uploads, the composite jobs' field pages and upload
+const PHASES: [&str; 7] = ["scroll", "queue", "classify", "fill", "refine", "upload", "jobs"];
 /// workgroups along a dispatch axis (WebGPU's maxComputeWorkgroupsPerDimension)
 const MAX_WG: u32 = 65535;
 /// pool slots along x and y (sdf_clip.wgsl clip_slot)
@@ -1074,6 +1132,19 @@ impl Clip {
         self.fill_stale = n == max;
         self.n_waiting = wait.len() - n + vi;
         (n, self.n_waiting)
+    }
+
+    /// The pending queue anew: one entry per page `pend` marks, in the order of `view`.
+    fn rebuild_pending(&mut self, view: &ClipView) {
+        let mut v: Vec<Pending> = vec![];
+        for (li, lv) in self.levels.iter().enumerate() {
+            v.par_extend(lv.pend.par_iter().enumerate().filter(|(_, p)| **p).map(|(e, _)| {
+                let b = lv.brick_at(e);
+                let s = score(view, brick_centre(b, lv.h), 4.0 * 3f32.sqrt() * lv.h);
+                Pending { li, near: std::cmp::Reverse(s.to_bits()), b: b.to_array() }
+            }));
+        }
+        self.pending = v.into();
     }
 
     /// The want of a slot owner (level, kind, page).
