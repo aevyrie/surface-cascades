@@ -562,8 +562,10 @@ pixel footprints of its plane, normals within 25°); with none it takes the corn
 is divided by the share of the cone above the receiver's plane, which differs from pixel to pixel on a curved
 surface, so the corners hand over each factor times their own plane's share and the pixel divides by its own. Only
 the corners that evaluated a light count for it (the probes' proof that it is blocked counts, as factor 0); a light
-below a corner's horizon or too faint there is unknown to that corner, and one that no corner knows is unshadowed.
-The grid is the same every frame, and the filled pixels' kernel has no march.
+below a corner's horizon or too faint there is unknown to that corner. A light that reaches a pixel though no corner
+knows it (a sliver beside an edge, the last rows of the screen, whose cells have corners outside it) takes its factor
+from the probes, as probe-ray hits do (below); on a moving rigid object, or where no probe covers the pixel, it is
+unshadowed. The grid is the same every frame, and the filled pixels' kernel has no march.
 A light whose unshadowed irradiance at a pixel is at most 5% / N of the N lights' reaching it takes its shadow
 factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of the
 pixel's direct light, so their coarser shadows can move it by no more than that.
