@@ -790,8 +790,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 // its share of the cone before the plane's quotient), and the pixel divides the weighted mean by its own plane's
 // share, as its own march would (on a curved surface each pixel's plane differs; on a flat one the factor passes
 // through). Only the corners that evaluated a light count for it: one below a corner's horizon or too faint there is
-// unknown to that corner, and a light no corner knows (faint or below the horizon at all four) takes its factor from
-// the probes where it reaches the pixel (dl_unknown). Its highlights see these factors (g_vis).
+// unknown to that corner, and a light no corner knows (faint or below the horizon at all four) is unshadowed. Its
+// highlights see these factors (g_vis).
 // dl_fill_main's pipeline has no march (DL_FILL). The grid is the same every frame.
 fn dl_stride() -> u32 { return u32(vu.dl.y); }
 // a marched pixel's two entries, after the quarter-rate reflections' (spec_at): its factors times their plane shares
@@ -801,8 +801,8 @@ fn dl_fac_at(px: vec2u) -> u32 {
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u; let s = dl_stride(); let r = px / s;
   return 3u * npx() + 4u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (r.y * ((u32(frame.res.x) + s - 1u) / s) + r.x);
 }
-// the factors of p's cell's marched corners, into g_vis_in; returns the lights no corner knows
-fn dl_fill(px: vec2u, p: vec3f, n: vec3f) -> u32 {
+// the factors of p's cell's marched corners, into g_vis_in
+fn dl_fill(px: vec2u, p: vec3f, n: vec3f) {
   let s = dl_stride(); let c0 = (px / s) * s; let fr = vec2f(px - c0) / f32(s);
   let fp = 2. * frame.tan_h / frame.res.y * dot(p - frame.eye.xyz, frame.fw.xyz);   // a pixel's footprint at p
   // per light: the weighted sum and weight of the corners that know it; any corner on p's surface
@@ -827,35 +827,16 @@ fn dl_fill(px: vec2u, p: vec3f, n: vec3f) -> u32 {
     }
     ws += wq;
   }
-  var vin = Words(); var known = 0u;
+  var vin = Words();
   for (var w = 0u; w < S_WORDS; w++) {
-    var mk = vec4u(cw[w] > vec4f(0.));
     var x = select(vec4f(1.), acc[w] / max(cw[w], vec4f(1e-6)), cw[w] > vec4f(0.));
     if (ws == 0.) {
       let mb = (vec4u(near_m >> (4u * w)) >> vec4u(0u, 1u, 2u, 3u)) & vec4u(1u);
-      x = select(vec4f(1.), unpack4x8unorm(word(near, w)), mb != vec4u(0u)); mk = mb;
+      x = select(vec4f(1.), unpack4x8unorm(word(near, w)), mb != vec4u(0u));
     }
-    known |= (mk.x | (mk.y << 1u) | (mk.z << 2u) | (mk.w << 3u)) << (4u * w);
     set_word(&vin, w, pack4x8unorm(x));
   }
   g_vis_in = vin;
-  return ~known;
-}
-// The probes' factors (as weak lights take them) into g_vis_in for the lights `m` that reach p though no corner of its
-// cell knows them (the corners lie on surfaces facing away from them: a sliver beside an edge, the last rows of the
-// screen). False where there is none, or no probe factor to use.
-fn dl_unknown(p: vec3f, n: vec3f, m: u32) -> bool {
-  if (!VIS_CACHE || m == 0u || on_rigid_mover(p)) { return false; }
-  let f = probe_factors(p + n * px_lift(), n);
-  if (!g_pf_ok) { return false; }
-  var vin = g_vis_in;
-  for (var i = 0u; i < S_SLOTS; i++) {
-    if ((m & (1u << i)) != 0u) {
-      let b = 0xffu << (8u * (i % 4u)); set_word(&vin, i / 4u, (word(vin, i / 4u) & ~b) | (word(f, i / 4u) & b));
-    }
-  }
-  g_vis_in = vin;
-  return true;
 }
 fn dl_px(px: vec2u) {
   let res = frame.res;
@@ -866,16 +847,7 @@ fn dl_px(px: vec2u) {
   if (!hit.ok) { return; }
   let p = hit.p; let n = hit.n; let mat = surf_mat(p, hit.id);
   var E: vec3f;
-  if (DL_FILL) {
-    // evaluated again at the few pixels a light no corner knows turns out to reach (g_vis_m), with the probes' factor
-    var unk = dl_fill(px, p, n); g_vis_use = ALL_SLOTS; g_vis_rec = true;
-    for (var t = 0u; t < 2u; t++) {
-      E = direct_light(p, n, px_lift());
-      if (!dl_unknown(p, n, g_vis_m & unk)) { break; }
-      unk = 0u;
-    }
-    g_vis_rec = false; g_vis_use = 0u;
-  }
+  if (DL_FILL) { dl_fill(px, p, n); g_vis_use = ALL_SLOTS; g_vis_rec = true; E = direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u; }
   else { E = direct_px(p, n); }
   if (!DL_FILL && dl_stride() > 1u) {
     var f = Words();
