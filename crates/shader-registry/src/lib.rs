@@ -254,7 +254,11 @@ impl<T: Clone + Send + 'static> Pipe<T> {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let (slot, device) = (pipe.0.clone(), device.clone());
-                *pipe.0.building.lock().unwrap() = Some(std::thread::spawn(move || slot.first_build(&device)));
+                let building = Building::new();
+                *pipe.0.building.lock().unwrap() = Some(std::thread::spawn(move || {
+                    let _building = building;
+                    slot.first_build(&device)
+                }));
             }
             #[cfg(target_arch = "wasm32")]
             pipe.0.first_build(device);
@@ -372,6 +376,35 @@ fn checked<R>(device: &wgpu::Device, label: &str, f: impl FnOnce() -> R) -> Resu
 }
 
 // ---------------------------------------------------------------- compile progress
+
+/// First builds on threads of their own that haven't ended yet, each counted from before its thread starts.
+#[cfg(not(target_arch = "wasm32"))]
+static BUILDING: AtomicU32 = AtomicU32::new(0);
+
+/// One of them (its end counts also when it panics).
+#[cfg(not(target_arch = "wasm32"))]
+struct Building;
+#[cfg(not(target_arch = "wasm32"))]
+impl Building {
+    fn new() -> Self {
+        BUILDING.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Building {
+    fn drop(&mut self) {
+        BUILDING.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Wait until no pipe created so far is still compiling in the background.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn wait_all() {
+    while BUILDING.load(Ordering::Acquire) > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
 
 static STARTED: AtomicU32 = AtomicU32::new(0);
 static FINISHED: AtomicU32 = AtomicU32::new(0);

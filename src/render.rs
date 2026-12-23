@@ -445,6 +445,8 @@ fn take_slot() {
         return;
     }
     GPU_WAITING.store(true, Ordering::Relaxed);
+    // first the pipelines still compiling: that is CPU work, and on a loaded machine longer than a whole slot
+    crate::shaders::wait_all();
     let t = std::time::Instant::now();
     let slot = crate::gpuq::acquire(SLOT_LABEL.get().map_or("surface-rc", |l| l.as_str()));
     GPU_WAITED_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
