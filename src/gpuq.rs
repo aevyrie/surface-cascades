@@ -160,7 +160,7 @@ pub fn under_lockf() -> bool {
         let ppid = it.next()?.parse().ok()?;
         Some((pid, (ppid, it.collect::<Vec<_>>().join(" "))))
     }).collect();
-    let mut p = std::os::unix::process::parent_id();
+    let mut p = std::process::id();
     for _ in 0..64 {
         let Some((pp, comm)) = procs.get(&p) else { return false };
         if matches!(comm.rsplit('/').next(), Some("lockf" | "flock")) {
