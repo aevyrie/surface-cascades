@@ -194,8 +194,8 @@ fn parse_args(raw: Vec<String>) -> Args {
                         "refl" => a.opts.no_refl = true,
                         _ => a.vskip |= match k {
                             "sun" => 1, "lights" => 2, "neardl" => 4, "nearirr" => 8, "gloss" => 16,
-                            "legacy" => 32, "nearinloop" => 64, "count" => 256, "neartr" => 512, "nearhit" => 1024, "nearmiss" => 2048, "traceeager" => 8192, "indirect" => 16384, "tiles" => 32768,
-                            _ => panic!("--vskip: unknown '{k}' (sun,lights,neardl,nearirr,gloss,refl,legacy,nearinloop,count,neartr,nearhit,nearmiss,traceeager,indirect,tiles)"),
+                            "legacy" => 32, "count" => 256, "neartr" => 512, "nearhit" => 1024, "nearmiss" => 2048, "traceeager" => 8192, "indirect" => 16384, "tiles" => 32768,
+                            _ => panic!("--vskip: unknown '{k}' (sun,lights,neardl,nearirr,gloss,refl,legacy,count,neartr,nearhit,nearmiss,traceeager,indirect,tiles)"),
                         },
                     }
                 }
@@ -655,8 +655,8 @@ fn run(args: Args, scene: loader::SceneBuild) {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 let n = render::RENDER_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
                 let limit = if n == 0 { first_s } else { stall_s };
-                // time in line for the GPU is not a stall
-                if n != last || render::GPU_WAITING.load(std::sync::atomic::Ordering::Relaxed) {
+                // time in line for the GPU, or while shaders compile (minutes, cold, on some drivers), is not a stall
+                if n != last || render::GPU_WAITING.load(std::sync::atomic::Ordering::Relaxed) || shaders::building() {
                     (last, since) = (n, std::time::Instant::now());
                 } else if since.elapsed().as_secs() >= limit {
                     eprintln!("watchdog: no frame completed for {limit} s (after {n} frames)");

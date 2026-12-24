@@ -217,8 +217,9 @@ fn lobe_t_end(p: vec3f, rough: f32) -> f32 {
   }
   return te;
 }
-// g_spec_untraced: the lobe's merged light from p alone, nothing traced (spec_half's fallback)
-var<private> g_spec_untraced: bool = false;
+// SPEC_TRACE false (viewer.rs: the view pass where the lobes are traced at quarter rate): the lobe's merged light from
+// p alone, nothing traced (spec_half's fallback), and the march isn't compiled in
+const SPEC_TRACE: bool = true;
 fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
   let a = rough * rough;
   let lf = lobe_lf(rough);
@@ -239,9 +240,9 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
     Lb += ws * select(select(1. - fr, 1., fr <= .001), fr, hi) * lobe_beyond(b, select(c0, c1, hi), p, n, R);
   }
   var L = Lb;
-  let t_end = select(lobe_t_end(p, rough), 0., g_spec_untraced);
+  var t_end = 0.; if (SPEC_TRACE) { t_end = lobe_t_end(p, rough); }
   g_lobe_t = t_end;
-  if (t_end > 0.) {
+  if (SPEC_TRACE && t_end > 0.) {
     let ro = p + n * .01; let tc = 1.25 * a;
     // Moving objects first, alone: they matter only where they come within rho(t) = (tc + 5e-4) t + .002 of the axis,
     // which bounds both the cone's radius and the hit tolerance below. A ball free of them (radius D, the 1-Lipschitz
@@ -388,7 +389,6 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<funct
   let t = normalize(select(cross(n, vec3f(1., 0., 0.)), cross(n, vec3f(0., 1., 0.)), abs(n.y) < .999)); let b = cross(n, t);
   // small per-thread state (register pressure): compacted hit points, the hits' octahedral uv and hit masks
   var Lh = vec3f(0.); var nh = 0.; var hit = 0u; var hitb = 0u;
-  let inloop = (VSKIP & 64u) != 0u;
   var hq: array<vec3f, 16>; var nq = 0;   // hits, shaded after the loop (see below)
   var huv: array<vec2f, 16>;   // the hits' octahedral uv in [0, 1]
   var hw: array<f32, 16>;      // compacted hits' weights (1 outside a band)
@@ -407,7 +407,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<funct
     let ina = h >= 0. && h < da; let inb = h >= 0. && nl.w > 0. && h < db;
     let wh = select(0., 1. - nl.w, ina) + select(0., nl.w, inb);
     if (wh > 0.) {
-      if (inloop) { Lh += wh * near_hit_radiance(ro + d * h, d); } else { hq[nq] = ro + d * h; hd[nq] = d; hw[nq] = wh; nq++; }
+      hq[nq] = ro + d * h; hd[nq] = d; hw[nq] = wh; nq++;
       nh += wh; huv[i] = oct_enc(d) * .5 + .5;
       if (ina) { hit |= 1u << u32(i); }
       if (inb) { hitb |= 1u << u32(i); }
@@ -415,11 +415,9 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<funct
   }
   // shade the hits in a compacted loop (k-th hit of every pixel together) instead of inside the ray loop, so
   // divergent hits run max(hits) times per SIMD group rather than up to nr passes
-  if (!inloop) {
-    for (var k = 0; k < 16; k++) {
-      if (k >= nq || (VSKIP & 1024u) != 0u) { break; }
-      Lh += hw[k] * near_hit_radiance(hq[k], hd[k]);
-    }
+  for (var k = 0; k < 16; k++) {
+    if (k >= nq || (VSKIP & 1024u) != 0u) { break; }
+    Lh += hw[k] * near_hit_radiance(hq[k], hd[k]);
   }
   *occ = nh / f32(nr);
   // the merged radiance the hits occlude (near_open counted it). The hits sample a part of the hemisphere near_open
@@ -482,16 +480,17 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   var E: vec3f;   // contact term
   // traced by near_main after this pass at this frame's pose, read next frame
   if (vu.near_dist.y > .5) { hist[2u * npx() + g_di] = vec4f(pn, pack_n(n)); }
+  var nr = 0;     // rays to trace here
   if (live) {
     // a moving object within reach: this frame's pose, every ray (fixed per pixel), no history (near_moving)
-    E = near_trace(pn, n, NEAR_LIVE_RAYS, ign(g_px), ign(g_px.yx + vec2f(17., 59.)), &occ);
+    nr = NEAR_LIVE_RAYS;
   } else if (vu.near_dist.y > .5) {
     let e = near_from_quads(p, pn, n);
     // no matching quad (disocclusion, first frame): no contact term until the pixel is traced
     if (e.w > 0.) { E = e.rgb; } else { E = vec3f(0.); }
-  } else {
-    E = near_trace(pn, n, clamp(i32(vu.near.y), 1, 16), ign(g_px), ign(g_px.yx + vec2f(17., 59.)), &occ);
-  }
+  } else { nr = clamp(i32(vu.near.y), 1, 16); }
+  // (one call site: compilers inline every call)
+  if (nr > 0) { E = near_trace(pn, n, nr, ign(g_px), ign(g_px.yx + vec2f(17., 59.)), &occ); }
   var cnt = 0.; var H = vec3f(0.);
   if (vu.misc.y != 0u && !live) {                          // reproject: same surface point seen last frame?
     let pp = prev_px(p);
@@ -698,8 +697,7 @@ fn spec_half(pn: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
     acc += wb * s0.rgb; ws += wb;
   }
   if (ws > 0.) { return acc / ws; }
-  g_spec_untraced = true; let L = spec_radiance(pn, n, R, rough); g_spec_untraced = false;
-  return L;
+  return spec_radiance(pn, n, R, rough);
 }
 @compute @workgroup_size(8, 8)
 fn spec_main(@builtin(global_invocation_id) gid: vec3u) {

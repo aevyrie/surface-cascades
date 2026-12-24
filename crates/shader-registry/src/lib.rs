@@ -398,10 +398,16 @@ impl Drop for Building {
     }
 }
 
-/// Wait until no pipe created so far is still compiling in the background.
+/// Whether a pipe created so far is still compiling in the background.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn building() -> bool {
+    BUILDING.load(Ordering::Acquire) > 0
+}
+
+/// Wait until none is.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn wait_all() {
-    while BUILDING.load(Ordering::Acquire) > 0 {
+    while building() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }

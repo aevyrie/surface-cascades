@@ -7,7 +7,7 @@
 
 pub use shader_registry::{error, reload, src, watch, Pipe};
 #[cfg(not(target_arch = "wasm32"))]
-pub use shader_registry::wait_all;
+pub use shader_registry::{building, wait_all};
 #[cfg(target_arch = "wasm32")]
 pub use shader_registry::{on_progress, progress};
 

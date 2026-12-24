@@ -281,11 +281,11 @@ impl ViewPasses {
                     .replace(REFL_HALF0, &format!("const REFL_HALF: bool = {};", key.3 == 2 && key.1 == 2))
             });
             let s = source.clone();
-            let pipe = compute_pipeline(device, "view", move || s(), &[&solver.g0_layout, &self.view_layout]);
+            let half = source().contains("const REFL_HALF: bool = true;");
+            let pipe = compute_pipeline(device, "view", move || if half { s().replace(SPEC_TRACE0, "const SPEC_TRACE: bool = false;") } else { s() }, &[&solver.g0_layout, &self.view_layout]);
             let s = source.clone();
             let dl = compute_pipeline_entry(device, "direct light", move || s(), "dl_main", &[&solver.g0_layout, &self.view_layout]);
             let s = source.clone();
-            let half = source().contains("const REFL_HALF: bool = true;");
             let sp = half.then(|| compute_pipeline_entry(device, "reflections", move || s(), "spec_main", &[&solver.g0_layout, &self.view_layout]));
             let s = source.clone();
             let fill = compute_pipeline_entry(device, "direct light fill", move || s().replace(DL_FILL0, "const DL_FILL: bool = true;"), "dl_fill_main", &[&solver.g0_layout, &self.view_layout]);
@@ -654,6 +654,8 @@ pub struct Controls {
 /// URL keys of the debug views, in the order of DEBUG_VIEWS.
 /// lookup.wgsl's line that dl_fill_main's pipeline sets (view.wgsl: the filled pixels' pipeline has no march)
 const DL_FILL0: &str = "const DL_FILL: bool = false;";
+/// the view pipeline's where the reflections pass traces the lobes (view.wgsl spec_half)
+const SPEC_TRACE0: &str = "const SPEC_TRACE: bool = true;";
 
 /// Direct-light shadow quality (setting shadowQuality; the first is the default): (name, grid stride, weak-light
 /// share). The pixels on a grid of that stride march their shadow factors, the others take their grid cell's marched

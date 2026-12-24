@@ -246,9 +246,22 @@ fn mesh_material(id: f32) -> Material {
 fn map(p: vec3f) -> vec2f { return op_u(sdf_baked(p), clip_dyn(p)); }
 fn map_dh(p: vec3f, h: ptr<function, f32>) -> f32 { var lv: i32; return min(clip_dh(p, h, &lv), clip_dyn(p).x); }
 fn map_d(p: vec3f) -> f32 { var h: f32; return map_dh(p, &h); }
-fn calc_n(p: vec3f) -> vec3f {
-  var h: f32; _ = map_dh(p, &h); let e = vec2f(max(.002, .35 * h), 0.);
-  return grad_dir(vec3f(map_d(p + e.xyy) - map_d(p - e.xyy), map_d(p + e.yxy) - map_d(p - e.yxy), map_d(p + e.yyx) - map_d(p - e.yyx)));
+fn calc_n(p: vec3f) -> vec3f { return grad_n(p, 0., -1.); }
+// The field's normal at p by central differences, given the static and dynamic distances ds, dd there: where the dynamic
+// field (1-Lipschitz) clears the stencil, min(static, dynamic) = static at every tap, and only the static field is read.
+// The centre (its voxel size sets the step) and the six taps share one call site of the field: compilers inline every
+// call, and copies of the field read make up most of the compile time of a shader that shades hits.
+fn grad_n(p: vec3f, ds: f32, dd: f32) -> vec3f {
+  var e = 0.; var still = false; var g = vec3f(0.);
+  for (var i = -1; i < 6; i++) {
+    let ax = select(vec3f(0.), vec3f(1.), vec3i(i >> 1u) == vec3i(0, 1, 2)); let s = select(1., -1., (i & 1) == 1);
+    let q = p + ax * (s * e);
+    var h: f32; var lv: i32; var d = clip_dh(q, &h, &lv);
+    if (i < 0) { e = max(.002, .35 * h); still = dd > ds + 2.5 * e; continue; }
+    if (!still) { d = min(d, clip_dyn(q).x); }
+    g += ax * (s * d);
+  }
+  return grad_dir(g);
 }
 // Sphere tracing; running out of steps is a hit. Grazing rays: near-surface steps are floored at 1/8 of the local
 // clip level's voxel. Steps are over-relaxed (TRACE_RELAX times the distance): where a longer step's empty ball
@@ -301,11 +314,5 @@ fn shadow_static_id_d(p: vec3f, d: f32) -> f32 {
 }
 
 // Near-trace hits: the static part of map() (d, id), and the normal given the static and dynamic distances at p.
-// When the dynamic SDF (1-Lipschitz) clears the stencil, min(static, dynamic) = static at every tap: static-only taps
-// give exactly calc_n's normal without evaluating scene_dynamic six times.
 fn map_static(p: vec3f) -> vec2f { return sdf_baked(p); }
-fn hit_normal(p: vec3f, ds: f32, dd: f32) -> vec3f {
-  var h: f32; var lv: i32; _ = clip_dh(p, &h, &lv); let e = vec2f(max(.002, .35 * h), 0.);
-  if (dd <= ds + 2.5 * e.x) { return calc_n(p); }
-  return grad_dir(vec3f(clip_d(p + e.xyy) - clip_d(p - e.xyy), clip_d(p + e.yxy) - clip_d(p - e.yxy), clip_d(p + e.yyx) - clip_d(p - e.yyx)));
-}
+fn hit_normal(p: vec3f, ds: f32, dd: f32) -> vec3f { return grad_n(p, ds, dd); }
