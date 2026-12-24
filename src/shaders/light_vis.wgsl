@@ -36,10 +36,12 @@ const VIS_PERIOD: u32 = 4u;       // shadow factors are refreshed at least this 
 
 fn vis_dist(q: vec3f) -> f32 { return shadow_static_d(q); }
 fn vis_normal(q: vec3f) -> vec3f {
-  let e = .01;
-  return normalize(vec3f(vis_dist(q + vec3f(e, 0., 0.)) - vis_dist(q - vec3f(e, 0., 0.)),
-                         vis_dist(q + vec3f(0., e, 0.)) - vis_dist(q - vec3f(0., e, 0.)),
-                         vis_dist(q + vec3f(0., 0., e)) - vis_dist(q - vec3f(0., 0., e))) + vec3f(1e-9));
+  var g = vec3f(0.);
+  for (var i = 0; i < 6; i++) {   // (one call site: compilers inline every call)
+    let ax = select(vec3f(0.), vec3f(1.), vec3i(i >> 1u) == vec3i(0, 1, 2)); let s = select(1., -1., (i & 1) == 1);
+    g += ax * (s * vis_dist(q + ax * (s * .01)));
+  }
+  return normalize(g + vec3f(1e-9));
 }
 // every segment from the ball (P, rho) toward the light (centre c and radius R, or direction l for the sun) crosses
 // solid at the plane through m with normal nrm
@@ -50,24 +52,23 @@ fn vis_plane(P: vec3f, rho: f32, rp: f32, l: vec3f, sun: bool, c: vec3f, R: f32,
   let e = 1.25 * h * .7072 / ca + VIS_OFF;
   let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(l.y) > .9);
   let e1 = normalize(cross(l, up)); let e2 = cross(l, e1);
-  for (var a = 0; a < VIS_N; a++) {
-    for (var b = 0; b < VIS_N; b++) {
-      let u = vec2f(f32(a), f32(b)) * h - rp;
-      if (length(u) > rp + h * .7072) { continue; }
-      let x = P + e1 * u.x + e2 * u.y;
-      let dir = select(normalize(c - x), l, sun);
-      let den = dot(nrm, dir);
-      if (abs(den) < .2) { return false; }
-      let s = dot(nrm, m - x) / den;
-      // the crossing lies ahead of every point of the ball, and short of the light's sphere (sun: 30 m march)
-      if (s * dot(dir, l) < rho + e + .02) { return false; }
-      let q = x + dir * s;
-      if (select(length(c - q) < R + e + .02, s > 30. - 2. * rho - e, sun)) { return false; }
-      if (vis_dist(q) > -(e + 2.5 * tan_c * (s + 2. * rho + .05) + .06)) { return false; }
-      if (static_lights() && is_direct_light(shadow_static_id(q))) { return false; }
-    }
+  // one loop without returns inside it, each condition stated as what the proof needs (a NaN proves nothing)
+  var ok = true;
+  for (var i = 0; i < VIS_N * VIS_N; i++) {
+    if (!ok) { break; }
+    let u = vec2f(f32(i / VIS_N), f32(i % VIS_N)) * h - rp;
+    if (length(u) > rp + h * .7072) { continue; }
+    let x = P + e1 * u.x + e2 * u.y;
+    let dir = select(normalize(c - x), l, sun);
+    let den = dot(nrm, dir);
+    let s = dot(nrm, m - x) / den; let q = x + dir * s;
+    // the crossing lies ahead of every point of the ball, and short of the light's sphere (sun: 30 m march)
+    ok = abs(den) >= .2 && s * dot(dir, l) >= rho + e + .02;
+    ok = ok && select(length(c - q) >= R + e + .02, s <= 30. - 2. * rho - e, sun);
+    if (ok) { ok = vis_dist(q) <= -(e + 2.5 * tan_c * (s + 2. * rho + .05) + .06); }
+    if (ok && static_lights()) { ok = !is_direct_light(shadow_static_id(q)); }
   }
-  return true;
+  return ok;
 }
 // light slot i (common.wgsl N_SLOTS) blocked for every point within rho of P
 fn vis_test(P: vec3f, rho: f32, i: u32) -> bool {
@@ -91,23 +92,25 @@ fn vis_test(P: vec3f, rho: f32, i: u32) -> bool {
   tan_c = max(tan_c, .004);
   let rp = select(rho * D / sqrt(D * D - rho * rho), rho, sun);
   var t = rho + .02; var inside = false; var nrm = vec3f(0.); var m = vec3f(0.); var deep = 0.; var runs = 0;
-  for (var k = 0; k < 128; k++) {
-    if (t >= D - R - .02) { break; }
-    let q = P + l * t; let d = vis_dist(q);
+  var blocked = false;
+  for (var k = 0; k <= 128; k++) {
+    let end = k == 128 || t >= D - R - .02;
+    let q = P + l * t; var d = 0.; if (!end) { d = vis_dist(q); }
     if (d < 0.) {
       if (!inside) { inside = true; nrm = vis_normal(q); deep = 0.; }
       if (d < deep) { deep = d; m = q; }
       t += max(-d, .01);
-    } else {
-      if (inside) {
-        inside = false; runs++;
-        if (vis_plane(P, rho, rp, l, sun, c, R, m, nrm, tan_c)) { return true; }
-        if (runs >= 3) { return false; }
-      }
-      t += max(d, .01);
+      continue;
     }
+    // a run ended, or the march did inside one
+    if (inside) {
+      inside = false; runs++;
+      blocked = vis_plane(P, rho, rp, l, sun, c, R, m, nrm, tan_c);
+    }
+    if (blocked || end || runs >= 3) { break; }
+    t += max(d, .01);
   }
-  return inside && vis_plane(P, rho, rp, l, sun, c, R, m, nrm, tan_c);
+  return blocked;
 }
 
 // light slot i (sphere lights and rectangles) gives every point within rho of P less than LIGHT_CUT irradiance, so
