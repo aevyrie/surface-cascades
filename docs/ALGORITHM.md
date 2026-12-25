@@ -317,7 +317,7 @@ sees, and a probe that sees none traces its rays to the end of the world's last 
 the other side of a wall or of the mover itself. A probe that lies inside another solid (a sliding door's back face
 where it overlaps the wall, a box's underside on the floor) is buried: its rays would start inside that solid, so
 neither lookups nor the mover's finer levels read it. So with world probes inside a moving object (a closed door
-over the floor's probes): lookups skip them, decided each time the probe integrates. A mover that reflects nothing
+over the floor's probes) or inside static solid (snapped where a partition's end runs into a wall): lookups skip them, decided each time the probe integrates. A mover that reflects nothing
 (every material black, such as a moving sphere light) gets no probes: its radiance is its emission.
 
 A mover is read, by pixels and by ray hits on it, at one level: L, the world level whose range R·2ᴸ (Scheduling and
@@ -370,9 +370,13 @@ trace is deterministic, so refreshing unchanged inputs would repeat its last res
 The periods count ticks of each level entry's own round-robin clock. The probe updates (cascade waves, irradiance,
 near field) have a fixed GPU time per frame, 6 ms: the measured time per texel (the passes' smoothed timings over
 the texels listed) converts it to a texel budget, and the entries' due work is admitted in order until it is spent.
+The passes also have a fixed cost (dispatches, barriers), so the measured time per texel grows as the budget
+shrinks; the budget therefore keeps at least half its nominal texels (2^16 at 6 ms, whose cost is about the fixed
+one). Below that the frame saves little, and slices so rarely updated that neighbouring probes hold light of
+different ages show as blocks at the probes' spacing.
 Fresh probes (cells that entered a window, probes newly in LOD range) and the texels a moving object reaches always
 run: fresh probes' seam codes and history are invalid until they trace, and other probes merge them. Probes needed again come
-next, finer levels first, then the slices queued in the wake lists (each entry as many as its last wake list read
+next, finer levels first, as many whole probes as fit (the rest wait for the next frames), then the slices queued in the wake lists (each entry as many as its last wake list read
 back held; when they don't all fit, the entries share what is left in proportion to that, so a bounce building up
 moves through the coarse levels' far field as fast as through the fine levels), then each entry's periodic set due at its next tick, the entry that waited
 longest first. Budget left after the periodic sets raises the wake lists' limits, so queued slices are cut only
