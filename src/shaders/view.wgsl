@@ -224,12 +224,15 @@ fn lobe_t_end(p: vec3f, rough: f32) -> f32 {
 // SPEC_TRACE false (viewer.rs: the view pass where the lobes are traced at quarter rate): the lobe's merged light from
 // p alone, nothing traced (spec_half's fallback), and the march isn't compiled in
 const SPEC_TRACE: bool = true;
-fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
+// rgb: the lobe's radiance; a: the share the caller takes from the irradiance at p instead (irr_at / pi: spec_mix),
+// growing as the lobe widens past level 0's texel. Analytic lights beyond t_end are not included (direct_spec adds
+// their highlights).
+fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
   let lf = lobe_lf(rough); var L = vec3f(0.);
   if (lf > -1.) { L = lobe_radiance(p, n, R, rough, lf); }
-  if (lf < 0.) { L = mix(L, irr_at(p, n, false) / PI, min(-lf, 1.)); }
-  return L;   // analytic lights beyond t_end are not included (direct_spec adds their highlights)
+  return vec4f(L, clamp(-lf, 0., 1.));
 }
+fn spec_mix(L: vec4f, E: vec3f) -> vec3f { return mix(L.rgb, E / PI, L.a); }
 fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, lf: f32) -> vec3f {
   let a = rough * rough;
   // the ring stack at p and, across its band, the next (weight rp.y); in each the lobe's fractional level, its
@@ -483,7 +486,10 @@ fn near_own_rays(live: bool) -> i32 {
   if (live) { return NEAR_LIVE_RAYS; }
   return select(clamp(i32(vu.near.y), 1, 16), 0, vu.near_dist.y > .5);
 }
-fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
+// The pixel's indirect irradiance; with `spec` also the probes' irradiance there without the visibility test, for the
+// wide reflection lobes (g_spec_e; spec_mix).
+var<private> g_spec_e: vec3f;
+fn near_indirect(p: vec3f, pn: vec3f, n: vec3f, spec: bool) -> vec3f {
   // pixels on moving objects use the probes (mover_index; the near trace's misses read level-1 probes, which
   // floating objects don't have), and so do dynamic objects without mover probes (see README).
   var dy: vec2f;
@@ -491,7 +497,13 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   var R = vec3f(0.); var cov = 0.;
   if (!probes && vu.near.x != 2u) { R = near_estimate(p, pn, n, &cov); }
   // where few probes face the surface the near estimate's merged terms are partly missing: blend toward irr_at
-  if (cov < 1.) { R = mix(irr_at(pn, n, true), R, cov); }
+  // (one call site for both irradiances: compilers inline every call)
+  for (var k = 0; k < 2; k++) {
+    if (select(cov < 1., spec, k == 1)) {
+      let E = irr_at(pn, n, k == 0);
+      if (k == 0) { R = mix(E, R, cov); } else { g_spec_e = E; }
+    }
+  }
   if (!probes && vu.near.x == 2u) { R *= sdf_ao(pn, n); }
   return max(R, vec3f(0.));
 }
@@ -673,20 +685,22 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   let mat = surf_mat(p, id);
   let pn = p + n * g_bias;   // primary hits are on the exact surface; the GI/shadow field may be offset by ~½ voxel
   let gi = !DIRECT_ONLY && frame.gi != 0u;
+  // the reflection lobe first: near_indirect reads the irradiance its wide part takes
+  let V = -rd; let spec = !lambert(mat); var Ls = vec4f(0.);
+  if (gi && spec) {
+    if (REFL_HALF) { Ls = spec_half(pn, n, reflect(rd, n), mat.rough); } else { Ls = spec_radiance(pn, n, reflect(rd, n), mat.rough); }
+  }
   var E = vec3f(0.);
-  if (!DIRECT_ONLY) { E = near_indirect(p, pn, n); }
+  if (!DIRECT_ONLY) { E = near_indirect(p, pn, n, Ls.a > 0.); }
   if (!gi) { E = vec3f(0.); }
   if (DL_PASS) { E += g_dl_e; } else { E += direct_px(p, n); }
   *spec_out = vec3f(0.);
-  if (lambert(mat)) { return mat.em + mat.alb / PI * E; }   // plain Lambert
-  let V = -rd; let NoV = max(dot(n, V), 1e-3);
+  if (!spec) { return mat.em + mat.alb / PI * E; }   // plain Lambert
+  let NoV = max(dot(n, V), 1e-3);
   let F0 = mix(vec3f(.04), mat.alb, mat.metal);
   let ab = env_brdf(mat.rough, NoV); let spec_w = spec_albedo(F0, ab);
   let kd = mat.alb * (1. - mat.metal) * (1. - (.04 * ab.x + ab.y));               // energy left for the diffuse lobe
-  var Li = vec3f(0.);
-  if (gi) {
-    if (REFL_HALF) { Li = spec_half(pn, n, reflect(rd, n), mat.rough); } else { Li = spec_radiance(pn, n, reflect(rd, n), mat.rough); }
-  }
+  let Li = spec_mix(Ls, g_spec_e);
   var Sd: vec3f;
   if (DL_PASS) { Sd = g_dl_s; } else { Sd = direct_spec(p, n, V, F0, mat.rough); }
   *spec_out = spec_w * Li + spec_ms_gain(F0, ab) * Sd;
@@ -702,7 +716,7 @@ fn spec_at(q: u32) -> u32 {
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u;
   return 3u * npx() + 2u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * q;
 }
-fn spec_half(pn: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
+fn spec_half(pn: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
   let w = u32(frame.res.x); let s = vec2f(f32(g_di % w), f32(g_di / w)) * .5;
   let q0 = vec2i(floor(s)); let f = s - vec2f(q0); let nq = vec2i(quads());
   let fp = 2. * length(pn - frame.eye.xyz) * frame.tan_h / frame.res.y;
@@ -719,7 +733,7 @@ fn spec_half(pn: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
     if (abs(s0.w - rough) > REFL_HALF_DR) { continue; }
     acc += wb * s0.rgb; ws += wb;
   }
-  if (ws > 0.) { return acc / ws; }
+  if (ws > 0.) { return vec4f(acc / ws, 0.); }
   return spec_radiance(pn, n, R, rough);
 }
 @compute @workgroup_size(8, 8)
@@ -737,7 +751,9 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
   let mat = surf_mat(hit.p, hit.id);
   if (lambert(mat)) { return; }
   let pn = hit.p + hit.n * frame.bias;
-  hist[k] = vec4f(spec_radiance(pn, hit.n, reflect(rd, hit.n), mat.rough), mat.rough);
+  let L = spec_radiance(pn, hit.n, reflect(rd, hit.n), mat.rough); var E = vec3f(0.);
+  if (L.a > 0.) { E = irr_at(pn, hit.n, false); }
+  hist[k] = vec4f(spec_mix(L, E), mat.rough);
   hist[k + 1u] = vec4f(pn, pack_n(hit.n));
 }
 fn hue(h: f32) -> vec3f { return clamp(abs(fract(h + vec3f(0., 2. / 3., 1. / 3.)) * 6. - 3.) - 1., vec3f(0.), vec3f(1.)); }
@@ -770,8 +786,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let pb = p + n * g_bias;
   var c: vec3f; var sp: vec3f;
   switch (DBG) {
-    case 1u: { c = near_indirect(p, pb, n) / PI; }
-    case 2u: { c = (near_indirect(p, pb, n) + direct_light(p, n, px_lift())) / PI; }
+    case 1u: { c = near_indirect(p, pb, n, false) / PI; }
+    case 2u: { c = (near_indirect(p, pb, n, false) + direct_light(p, n, px_lift())) / PI; }
     case 3u: { c = direct_light(p, n, px_lift()) / PI; }
     case 4u: { _ = shade(p, rd, n, m.y, &sp); c = sp; }
     case 5u: {
