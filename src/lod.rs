@@ -761,27 +761,13 @@ impl Lod {
                                     }
                                     ball & slabs != 0
                                 };
-                                // whether a ray within `half` of w may meet the box: by its far end, or the object's, it is at
-                                // most that angle's arc from w's own ray, so that ray would meet the box grown by the arc
-                                let far = sh.end.min(d + rr);
-                                let close = |w: [f32; 3], half: f32| {
-                                    let (mut t0, mut t1) = (sh.start, far);
-                                    for a in 0..3 {
-                                        let (inv, e) = (1.0 / dot(w, m.ax[a]), he[a] + far * half);
-                                        let (ta, tb) = ((-e - o[a]) * inv, (e - o[a]) * inv);
-                                        t0 = t0.max(ta.min(tb));
-                                        t1 = t1.min(ta.max(tb));
-                                    }
-                                    t0 <= t1
-                                };
                                 let may = sh.dirs.near(un, lim);
                                 for i in 0..words {
                                     // (sub_pp is a power of two: only an entry's single word is not whole)
                                     let rest = !g.owed.bits[k * words + i] & all & may.map_or(u64::MAX, |m| m[i]);
                                     ones(rest, |b| {
                                         let b = 64 * i + b as usize;
-                                        let c = &sh.dirs.cones[b];
-                                        if c.near(un, lim, sl, cl) && close(c.ax, c.half) && meets(&sh.dirs.runs[b]) {
+                                        if sh.dirs.cones[b].near(un, lim, sl, cl) && meets(&sh.dirs.runs[b]) {
                                             g.owed.add(k, b);
                                             open -= 1;
                                             heat(&mut g.hot, &mut g.is_hot, k as u32);
@@ -1718,7 +1704,8 @@ pub mod tests {
         }
     }
 
-    /// Lists made ahead look through the changed probes once, and are those made one by one.
+    /// Lists made ahead look through the changed probes once, and hold what those made one by one do (a segment's order
+    /// may differ).
     #[test]
     fn lists_ahead_are_the_same() {
         let (mut a, mut b, mut subs, mut waited) = (two_levels(), two_levels(), 0, 0);
@@ -1733,7 +1720,15 @@ pub mod tests {
             // (a budget too small for a near field: those are picked by their age at a batch's first list)
             let [wa, wb] = [&mut a, &mut b].map(|l| now(l.schedule(0, 16.0, 0, &[0, 10], Some(200), &Pace::free())));
             assert_eq!((wa.near.1, wb.near.1), (0, 0));
-            assert_eq!((&wa.seg, &wa.sub, &wa.wake, &wa.list), (&wb.seg, &wb.sub, &wb.wake, &wb.list), "frame {f}");
+            let sorted = |w: &LodWork| {
+                let of = |&(o, n): &(u32, u32)| {
+                    let mut l = w.list[o as usize..(o + n) as usize].to_vec();
+                    l.sort_unstable();
+                    l
+                };
+                w.seg.iter().chain(&w.sub).chain([&w.irr, &(w.near.0, w.near_irr)]).map(of).collect::<Vec<_>>()
+            };
+            assert_eq!((&wa.wake, wa.texels, sorted(&wa)), (&wb.wake, wb.texels, sorted(&wb)), "frame {f}");
             subs += wa.sub.iter().map(|s| s.1).sum::<u32>();
             waited += a.grids.iter().flat_map(|g| &g.pend).filter(|&&p| p).count();
         }
