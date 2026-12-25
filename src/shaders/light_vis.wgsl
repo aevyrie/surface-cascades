@@ -196,12 +196,37 @@ fn vis_moved(i: u32) -> u32 {
   return u32(frame.rects[4u * (i - 9u) + 3u].w);
 }
 
-// The probes with work this frame: the dispatch sizes of `main`, then their count and indices. `scan` lists them, `main`
-// runs one thread per listed probe (solver.rs clears the counts before the scan; y = z = 1).
-struct VisOut { x: atomic<u32>, y: u32, z: u32, n: atomic<u32>, k: array<u32> }
-struct VisIn { x: u32, y: u32, z: u32, n: u32, k: array<u32> }
-@group(1) @binding(0) var<storage, read_write> vq_out: VisOut;
-@group(1) @binding(1) var<storage, read> vq: VisIn;
+// The frame's work, listed by `scan`: marches, one per light whose factor a probe has marched, and the probes with work.
+// `main` runs over both, one thread each: over the marches, then over the probes, which take in their marches' factors
+// (one light a thread: a probe's lights marched in turn made the pass as long as the longest probe's sum, however few
+// probes there were). Per dispatch (mode 0 the marches, 1 the probes) its size, the entries' count and the first word of
+// them in vq (solver.rs clears x and n before the scan).
+struct VisArgs { x: u32, y: u32, z: u32, n: u32, mode: u32, at: u32 }
+struct VisCount { x: atomic<u32>, y: u32, z: u32, n: atomic<u32>, mode: u32, at: u32, _p: array<u32, 58> }
+@group(1) @binding(0) var<storage, read_write> vq_n: array<VisCount, 2>;
+@group(1) @binding(1) var<storage, read_write> vq: array<u32>;
+@group(1) @binding(2) var<uniform> va: VisArgs;
+// A march: its probe (VJ_K), its light, and of its probe's need whether the light is dynamic, whether the probe's
+// kept factors are current and whether this is a full refresh; its thread writes the result over it: the light's
+// factor and its static-only one (8 bits each), which of them it marched, and whether the light was proved clear of the
+// moving objects. A probe: VQ_P words, itself with its need's bits, its first march, its marches' lights (in order) and
+// the lights whose blocked bits to test.
+const VJ_K: u32 = 0xffffffu;
+const VJ_DYN: u32 = 1u << 29u;
+const VJ_CUR: u32 = 1u << 30u;
+const VJ_DUE: u32 = 1u << 31u;
+const VP_TRACKED: u32 = 1u << 28u;
+const VP_HELD: u32 = 1u << 29u;
+const VQ_P: u32 = 4u;
+const VR_FAC: u32 = 1u << 16u;
+const VR_STAT: u32 = 1u << 17u;
+const VR_CLEAR: u32 = 1u << 18u;
+// n more entries of dispatch m: the first one's index
+fn vq_add(m: u32, n: u32) -> u32 {
+  let i = atomicAdd(&vq_n[m].n, n);
+  let g = (i + n + 63u) / 64u - (i + 63u) / 64u; if (g > 0u) { atomicAdd(&vq_n[m].x, g); }
+  return i;
+}
 
 // Probe k's position and normal: a world probe's (0 .. lvl.num.y), then a mover probe's at the mover's pose this frame.
 // ok false: a free ring slot (no normal: it keeps the words of the probe it last held, ring_reset.wgsl), or a mover
@@ -269,107 +294,121 @@ fn vis_need(k: i32, q: VisProbe) -> VisNeed {
   return r;
 }
 
+// Base probe k's blocked bits of the lights `stale`, at the probe's own stack's spacing
+fn vis_bits(k: i32, P: vec3f, stale: u32) {
+  let n = min(frame.num_lights, MAX_LIGHTS); let ns = n_slots();   // (loops: S_SLOTS, unrolled)
+  let w = g_need[4 * k + 3];
+  let rho = VIS_RHO * lvx.c[entry_of(k)].x;
+  var bits = 0u;
+  for (var i = 0u; i < S_SLOTS; i++) {
+    if ((i >= n && i < 8u) || i >= ns) { continue; }
+    // keep a bit that is still current (its light didn't move since the last test)
+    if ((stale & (1u << i)) == 0u) { bits |= w & (1u << i); continue; }
+    if (vis_unreached(P, rho, i) || vis_test(P, rho, i)) { bits |= 1u << i; }
+  }
+  g_need[4 * k + 3] = bits;
+  g_need[vis_at(k, 0)] = u32(frame.sun_col.w);
+}
+
 @compute @workgroup_size(64)
 fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let k = i32(flat_id(gid, nwg));
   if (k >= lvl.num.y + lvl.a[0].y) { return; }
   let q = vis_point(k); if (!q.ok) { return; }
   let r = vis_need(k, q);
-  if (r.dyn && frame.num_rects.y != 0u) { g_need[vis_at(k, 2)] = u32(frame.sun_col.w); }
-  if (r.stale == 0u && r.m == 0u && !r.due) {
-    if (r.tracked) { g_need[vis_at(k, 1)] = u32(frame.sun_col.w); }
+  let F = u32(frame.sun_col.w);
+  if (r.dyn && frame.num_rects.y != 0u) { g_need[vis_at(k, 2)] = F; }
+  // a full refresh takes every static light present, unless nothing moving changed since the last one: then every
+  // factor holds as it is
+  let held = r.due && r.cur && frame.static_lights.y <= g_need[vis_at(k, 1)];
+  var m = r.m;
+  if (r.due && !held) { for (var i = 0u; i < S_SLOTS; i++) { if (vis_static_light(i)) { m |= 1u << i; } } }
+  if (r.stale == 0u && m == 0u && !r.due) {
+    if (r.tracked) { g_need[vis_at(k, 1)] = F; }
     return;
   }
-  let i = atomicAdd(&vq_out.n, 1u);
-  if (i % 64u == 0u) { atomicAdd(&vq_out.x, 1u); }
-  vq_out.k[i] = u32(k);
+  let need = select(0u, VJ_CUR, r.cur) | select(0u, VJ_DUE, r.due);
+  let j0 = vq_n[0].at + vq_add(0u, countOneBits(m));
+  var j = j0;
+  for (var i = 0u; i < S_SLOTS; i++) {
+    if ((m & (1u << i)) == 0u) { continue; }
+    vq[j] = u32(k) | (i << 24u) | need | select(0u, VJ_DYN, (r.dm & (1u << i)) != 0u); j++;
+  }
+  let p = vq_n[1].at + VQ_P * vq_add(1u, 1u);
+  vq[p] = u32(k) | need | select(0u, VP_TRACKED, r.tracked) | select(0u, VP_HELD, held);
+  vq[p + 1u] = j0; vq[p + 2u] = m; vq[p + 3u] = r.stale;
 }
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
-  if (gid.x >= vq.n) { return; }
-  let k = i32(vq.k[gid.x]);
-  let q = vis_point(k); let P = q.P; let nrm = q.nrm;
-  let need = vis_need(k, q);
-  let F = u32(frame.sun_col.w); let stale = need.stale;
-  if (stale != 0u) {
-    // blocked bits, at the probe's own stack's spacing
-    let n = min(frame.num_lights, MAX_LIGHTS); let ns = n_slots();   // (loops: S_SLOTS, unrolled)
-    let w = g_need[4 * k + 3];
-    let rho = VIS_RHO * lvx.c[entry_of(k)].x;
-    var bits = 0u;
-    for (var i = 0u; i < S_SLOTS; i++) {
-      if ((i >= n && i < 8u) || i >= ns) { continue; }
-      // keep a bit that is still current (its light didn't move since the last test)
-      if ((stale & (1u << i)) == 0u) { bits |= w & (1u << i); continue; }
-      if (vis_unreached(P, rho, i) || vis_test(P, rho, i)) { bits |= 1u << i; }
-    }
-    g_need[4 * k + 3] = bits;
-    g_need[vis_at(k, 0)] = F;
-  }
-  let dm = need.dm; let cur = need.cur; let sw = need.sw;
-  var due = need.due; var m = need.m; var ex = 0u;
-  if (need.tracked) { g_need[vis_at(k, 1)] = F; }
-  if (due) {
-    // the static lights present whose factor was marched on the static field only since the cache is current; and
-    // whether every factor holds as it is (nothing moving changed since this probe's last refresh)
+  if (gid.x >= va.n) { return; }
+  let store = va.mode == 1u;
+  let at = va.at + select(1u, VQ_P, store) * gid.x;
+  let e = vq[at]; let k = i32(e & VJ_K); let q = vis_point(k); let P = q.P; let nrm = q.nrm;
+  let cur = (e & VJ_CUR) != 0u; let due = (e & VJ_DUE) != 0u; let F = u32(frame.sun_col.w);
+  // the lights marched on both fields or the static one (st), then on the moving objects alone (sp)
+  var st = 0u; var sp = 0u; var out = 0u; var vs = 0.;
+  if (store) {
+    if (vq[at + 3u] != 0u) { vis_bits(k, P, vq[at + 3u]); }
+    if ((e & VP_TRACKED) != 0u) { g_need[vis_at(k, 1)] = F; }
+    let m = vq[at + 2u]; if (m == 0u && !due) { return; }
+    // the marches' factors into the probe's words (a refresh's static lights marched on the static field only: ex)
     let E = select(0u, g_need[vis_at(k, VIS_STATIC)], cur);
-    let held = cur && frame.static_lights.y <= g_need[vis_at(k, 1)];
-    for (var i = 0u; i < S_SLOTS; i++) {
-      let b = 1u << i;
-      if (!vis_static_light(i)) { continue; }
-      if (held) { ex |= b & E; continue; }
-      if (vis_clear(P, nrm, i)) { ex |= b; if ((E & b) != 0u) { continue; } }
-      m |= b;
-    }
-    // every factor current and kept: only the refresh's frame to write (the factors hold through it)
-    if (cur && m == dm && ex == E) {
-      g_need[vis_at(k, 1)] = F;
-      due = false;
-    }
-  }
-  if (m == 0u && !due) { return; }
-  // The static lights marched with the moving objects (sp) are marched in two parts: on the static field alone (kept in
-  // VIS_SFAC while the cache is current; marched now where not kept, st, with the static-only factors) and on the
-  // moving objects alone along the same cones. Each gives the light's visible share past its own occluders; the factor
-  // is the less of the two, the share past both where one's occluders lie within the other's shadow. The static part's
-  // march is the bare one (g_vis_all), whose receiver plane covers the disc's lower side, where the moving objects'
-  // shadows over the probes' surfaces fall too.
-  let SM = select(0u, g_need[vis_at(k, VIS_SMASK)], cur);
-  let sp = m & ~dm & ~ex;
-  let st = (m & ex) | (sp & ~SM);
-  var V: array<f32, S_SLOTS>;
-  g_vis_rec = true; g_vis_all = true;
-  // a third pass (one call site: compilers inline every call): the direct light at the probe (position and normal) from
-  // its factors as they then stand, for hits that take the stored light (lookup.wgsl hit_light)
-  for (var ps = 0u; ps < 3u; ps++) {
-    if (ps == 2u) {
-      g_vis_rec = false; g_vis_all = false;
-      for (var j = 0u; j < S_WORDS; j++) {
-        if (((m >> (4u * j)) & 15u) == 0u) { continue; }
-        var v = unpack4x8unorm(g_need[vis_at(k, 4 + i32(j))]);
-        var vs = unpack4x8unorm(g_need[vis_at(k, VIS_SFAC + i32(j))]);
-        for (var c = 0u; c < 4u; c++) {
-          let i = 4u * j + c; let b = 1u << i;
-          if ((st & b) != 0u) { vs[c] = V[i]; }
-          if ((sp & b) != 0u) { v[c] = min(vs[c], g_vis[i]); }
-          else if ((m & b) != 0u) { v[c] = V[i]; }
-        }
-        g_need[vis_at(k, 4 + i32(j))] = pack4x8unorm(v);
-        if (((st >> (4u * j)) & 15u) != 0u) { g_need[vis_at(k, VIS_SFAC + i32(j))] = pack4x8unorm(vs); }
+    var ex = 0u; if ((e & VP_HELD) != 0u) { for (var i = 0u; i < S_SLOTS; i++) { if (vis_static_light(i)) { ex |= E & (1u << i); } } }
+    var SM = select(0u, g_need[vis_at(k, VIS_SMASK)], cur);
+    var j = vq[at + 1u]; var fw = Words();
+    for (var w = 0u; w < S_WORDS; w++) {
+      var v = g_need[vis_at(k, 4 + i32(w))]; var s = g_need[vis_at(k, VIS_SFAC + i32(w))];
+      for (var c = 0u; c < 4u; c++) {
+        let b = (1u << (4u * w)) << c; if ((m & b) == 0u) { continue; }
+        let r = vq[j]; j++; let sh = 8u * c;
+        if ((r & VR_FAC) != 0u) { v = insertBits(v, r & 255u, sh, 8u); }
+        if ((r & VR_STAT) != 0u) { s = insertBits(s, (r >> 8u) & 255u, sh, 8u); SM |= b; }
+        if ((r & VR_CLEAR) != 0u) { ex |= b; }
       }
-      var fw = Words();
-      for (var j = 0u; j < S_WORDS; j++) { set_word(&fw, j, g_need[vis_at(k, 4 + i32(j))]); }
-      g_vis_in = fw; g_vis_use = ALL_SLOTS;
+      g_need[vis_at(k, 4 + i32(w))] = v; g_need[vis_at(k, VIS_SFAC + i32(w))] = s;
+      set_word(&fw, w, v);
     }
-    g_vis_stat = select(0u, st, ps == 0u); g_vis_dyn = select(0u, sp, ps == 1u);
-    let Ed = direct_light_m(P, nrm, SH_LIFT, select(select(st | dm, sp, ps == 1u), ALL_SLOTS, ps == 2u));
-    if (ps == 0u) { V = g_vis; }
-    if (ps == 2u) { g_need[vis_at(k, VIS_EDIR)] = pack2x16float(Ed.rg); g_need[vis_at(k, VIS_EDIR + 1)] = pack2x16float(vec2f(Ed.b, 0.)); }
+    g_need[vis_at(k, VIS_SMASK)] = SM;
+    if (due) { g_need[vis_at(k, 1)] = F; g_need[vis_at(k, VIS_STATIC)] = ex; }
+    // a factor marched again with the moving objects is no longer a kept static-only one
+    else { g_need[vis_at(k, VIS_STATIC)] &= ~m; }
+    g_vis_in = fw; g_vis_use = ALL_SLOTS; st = ALL_SLOTS;
+  } else {
+    // A static light marched with the moving objects is marched in two parts: on the static field alone (kept in
+    // VIS_SFAC while the cache is current; marched now where not kept) and on the moving objects alone along the same
+    // cones. Each gives the light's visible share past its own occluders; the factor is the less of the two, the share
+    // past both where one's occluders lie within the other's shadow. The static part's march is the bare one
+    // (g_vis_all), whose receiver plane covers the disc's lower side, where the moving objects' shadows over the
+    // probes' surfaces fall too.
+    let i = (e >> 24u) & 31u; let b = 1u << i;
+    if ((e & VJ_DYN) != 0u) { st = b; }
+    else {
+      let clear = due && vis_clear(P, nrm, i);
+      if (clear) {
+        out = VR_CLEAR;
+        // marched on the static field only since the cache is current: the factor holds
+        if (cur && (g_need[vis_at(k, VIS_STATIC)] & b) != 0u) { vq[at] = out; return; }
+      } else { sp = b; }
+      if (clear || !cur || (g_need[vis_at(k, VIS_SMASK)] & b) == 0u) { st = b; g_vis_stat = b; }
+      else { vs = unpack4x8unorm(g_need[vis_at(k, VIS_SFAC + i32(i / 4u))])[i % 4u]; }
+    }
+    g_vis_rec = true; g_vis_all = true;
   }
-  g_vis_use = 0u;
-  if (st != 0u || SM != g_need[vis_at(k, VIS_SMASK)]) { g_need[vis_at(k, VIS_SMASK)] = SM | st; }
-  if (due) { g_need[vis_at(k, 1)] = F; g_need[vis_at(k, VIS_STATIC)] = ex; }
-  // a factor marched again with the moving objects is no longer a kept static-only one
-  if (sw != 0u) { g_need[vis_at(k, VIS_STATIC)] &= ~sw; }
+  // (one call site: compilers inline every call)
+  for (var ps = 0u; ps < 2u; ps++) {
+    let m = select(st, sp, ps == 1u); if (m == 0u) { continue; }
+    if (ps == 1u) { g_vis_stat = 0u; g_vis_dyn = sp; }
+    // a probe's: the direct light at its position and normal from its factors, for hits that take the stored light
+    // (lookup.wgsl hit_light)
+    let Ed = direct_light_m(P, nrm, SH_LIFT, m);
+    if (store) { g_need[vis_at(k, VIS_EDIR)] = pack2x16float(Ed.rg); g_need[vis_at(k, VIS_EDIR + 1)] = pack2x16float(vec2f(Ed.b, 0.)); return; }
+    let V = g_vis[(e >> 24u) & 31u];
+    if (ps == 1u) { out |= VR_FAC | u32(round(min(vs, V) * 255.)); }
+    else {
+      vs = V; if ((e & VJ_DYN) == 0u) { out |= VR_STAT | (u32(round(V * 255.)) << 8u); }
+      if (sp == 0u) { out |= VR_FAC | u32(round(V * 255.)); }
+    }
+  }
+  vq[at] = out;
 }
