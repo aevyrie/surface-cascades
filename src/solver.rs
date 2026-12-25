@@ -489,6 +489,11 @@ pub struct Solver {
     /// per-probe contribution stamps (group 0 binding 18) and their readback
     need: wgpu::Buffer,
     need_rb: crate::lod::NeedReadback,
+    /// the stamps as the scheduler reads them (need_bits.wgsl), and the pass that writes them
+    need_bits: wgpu::Buffer,
+    need_bits_u: wgpu::Buffer,
+    need_bits_bg: wgpu::BindGroup,
+    need_bits_pipe: Pipe<wgpu::ComputePipeline>,
     /// probe rings: slots that took in a new cell, reset on the GPU before the frame's passes (ring_reset.wgsl):
     /// the list (global index << 1 | base probe) not yet run, its upload, and whether encode ran it
     reset_pipe: Pipe<wgpu::ComputePipeline>,
@@ -709,8 +714,13 @@ impl Solver {
             v.extend(index_all.iter().map(|&k| k as u32));
             storage_init_usage(device, "probe need + cell index", &v, wgpu::BufferUsages::COPY_SRC)
         };
-        // the stamps, then the wake counters of the slot run in the frame copied (lod.rs apply_marks: wake demand)
-        let need_rb = crate::lod::NeedReadback::new(device, 4 * n_total, nl as u32);
+        // the marks, then the wake counters of the slot run in the frame copied (lod.rs apply_marks: wake demand)
+        let need_rb = crate::lod::NeedReadback::new(device, crate::lod::mark_words(n_total), nl as u32);
+        let need_bits = storage_zeroed(device, "probe need bits", crate::lod::mark_words(n_total) as u64 * 4);
+        let need_bits_u = uniform_init(device, "need bits", &[n_total, 0, 0, 0]);
+        let nb_layout = layout(device, "need bits", &[storage_entry(0, true), storage_entry(1, false), uniform_entry(2)]);
+        let need_bits_bg = bind_group(device, "need bits", &nb_layout, &[need.as_entire_binding(), need_bits.as_entire_binding(), need_bits_u.as_entire_binding()]);
+        let need_bits_pipe = compute_pipeline(device, "need bits", || src("need_bits.wgsl").to_string(), &[&nb_layout]);
         // the indirect dispatch sizes of the wake slot run each frame
         let wake_args = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wake dispatch sizes"),
@@ -1007,6 +1017,10 @@ impl Solver {
             work,
             need,
             need_rb,
+            need_bits,
+            need_bits_u,
+            need_bits_bg,
+            need_bits_pipe,
             reset_pipe,
             reset_bg,
             reset_list,
@@ -1197,10 +1211,9 @@ impl Solver {
         self.cpu_ms = vec![("active", lap())];
         if let Some(st) = self.need_rb.take() {
             if std::env::var_os("LOD_DEBUG").is_some() {
-                let pr = &st[..4 * self.n_total as usize];
-                let mx = pr.chunks(4).map(|p| p[0].max(p[1]).max(p[2])).max().unwrap_or(0);
-                let rec = |c: usize| pr.iter().skip(c).step_by(4).filter(|&&x| x + 16 > mx).count();
-                eprintln!("NEED max {mx} recent direct {} bounce {} changed {}", rec(0), rec(1), rec(2));
+                let (bits, rest) = st.split_at(crate::lod::mark_words(self.n_total) as usize - 1);
+                let rec = |m: u32| bits.iter().map(|w| (w & m).count_ones()).sum::<u32>();
+                eprintln!("NEED max {} recent direct {} bounce {}", rest[0], rec(0x5555_5555), rec(0xaaaa_aaaa));
             }
             self.lod.apply_marks(&st, &self.bases, self.n_total);
         }
@@ -1265,6 +1278,7 @@ impl Solver {
             queue.write_buffer(&self.wake_args_u, 0, bytemuck::bytes_of(&au));
         }
         self.need_rb.want = lp.vis > 0;
+        queue.write_buffer(&self.need_bits_u, 4, bytemuck::bytes_of(&self.lod.horizon()));
         self.lod_stats = (0..nl).map(|i| [self.cascades[i].info.n, self.lod.grids[i].n_act as u32, w.seg[i].1]).collect();
         if std::env::var_os("LOD_DEBUG").is_some() {
             eprintln!("LOD texels {} budget {} wake {:?} cam {:?} R {r} stats {:?} sub {:?} need {:?} irr {:?} near {:?}", w.texels, self.texel_budget, w.wake, cam, self.lod_stats, w.sub.iter().map(|s| s.1).collect::<Vec<_>>(), self.lod.grids.iter().map(|g| (g.n_direct, g.n_need)).collect::<Vec<_>>(), w.irr, w.near);
@@ -1448,8 +1462,18 @@ impl Solver {
             dispatch_1d(&mut pass, self.n_reset);
             self.reset_ran.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        // last frame's marks (view and cascades); this frame's wake counters follow them (below)
-        let rb = if lod.is_some() { self.need_rb.copy(enc, &self.need) } else { None };
+        // last frame's marks (view and cascades), read back; this frame's wake counters follow them (below)
+        let rb = lod.and_then(|_| Some((self.need_rb.free()?, self.need_bits_pipe.get()?))).map(|(slot, pipe)| {
+            serial_barrier(enc);
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("need bits"), timestamp_writes: timer.writes("need bits") });
+                pass.set_pipeline(&pipe);
+                pass.set_bind_group(0, &self.need_bits_bg, &[]);
+                dispatch_1d(&mut pass, self.n_total.div_ceil(16));
+            }
+            self.need_rb.copy(enc, slot, &self.need_bits);
+            slot
+        });
         let irr_count = match lod {
             Some((_, irr, _)) => irr.1,
             None => self.n_total,
