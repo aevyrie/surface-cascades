@@ -50,16 +50,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let uv = vec2f(f32(t0 % r), f32(t0 / r)) + .5; let rf = f32(r);
   let p0 = link[8 * k];
   let m = i32(p0.w + .5); let R = mu.rot[m]; let P = p0.xyz;
-  // the levels below the one the mover is read at (mv_lv) are not traced
-  if (j < mv_lv(m)) { mv_rad[ia] = mv_prev[ia]; return; }
   // a buried probe (link pass) has no radiance: its rays would start inside another solid
-  if (link[8 * k + 7].x > .5) { mv_rad[ia] = vec4f(0.); return; }
-  // level j updates every 2^(max(j, L) + z) frames (the world cascade's default rate; L: the mover's LOD level, z:
-  // what its readers and the texel budget slow it by, movers.rs schedule), round robin over its probes, those of a
-  // workgroup together; the levels finer than those a mover kept current update at once, without history
+  if (j >= mv_lv(m) && link[8 * k + 7].x > .5) { mv_rad[ia] = vec4f(0.); return; }
+  if (!mv_due(m, j, i)) { mv_rad[ia] = mv_prev[ia]; return; }
+  // the levels finer than those the mover kept current start without history
   let back = j < mu.info[m].w;
-  let e = u32(max(j, mu.info[m].x) + mu.info[m].z);
-  if (!back && (i / max(rr, 64u) + mu.c.x) % (1u << e) != 0u) { mv_rad[ia] = mv_prev[ia]; return; }
   let d = normalize(R * oct_dec(uv / rf * 2. - 1.));
   // a top-level probe without world parents (link pass) traces to the end of the world's last interval
   let orphan = j >= J - 1 && link[8 * k + 6].y > .5;
