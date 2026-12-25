@@ -631,7 +631,8 @@ quantity, so hits don't march shadow rays: every probe stores each light's soft-
 light, below its surface's horizon too; movers included). While hits read a probe, each frame checks what changed for
 it: a light whose cones a moving object that occludes moved within reach of (its bounding
 sphere grown by how far it moved, against the cones' widest radius about the axis) has its factor marched again, and
-so has a light that moves and reaches the probe, on the probe's turn, one frame in 4; the others hold as they are. The probes with work go on a list, and the marches run over the list alone. A probe that
+so has a light that moves and reaches the probe, on the probe's turn, one frame in 4; the others hold as they are. The marches go on a list, one per probe and light, that a pass runs in parallel; then each
+probe with work takes in its factors. A probe that
 comes to be read (new, or not read for 16 frames) has all its factors refreshed, spread over 4 frames.
 At such a refresh, the distance field of the moving objects that occlude (moving direct lights don't: the march steps
 through them) is first cone-marched alone along each static light's shadow ray with its Lipschitz bound (as for the
