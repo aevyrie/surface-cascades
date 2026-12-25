@@ -34,6 +34,7 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "mover_link.wgsl",
     "mover_lookup.wgsl",
     "near_field.wgsl",
+    "near_irr.wgsl",
     "need_bits.wgsl",
     "overlay.wgsl",
     "probe_ref.wgsl",
@@ -187,6 +188,15 @@ mod tests {
             "let a = array<u32, 4>(1u, 2u, 3u, 4u);", "atomicAdd(&w[i * 4u], 1u);", "if (a < b && c > d) { x = -y * z; }", "let p = &w;"] {
             assert!(super::precedence_lint("t", ok).is_empty(), "false positive: {ok}: {:?}", super::precedence_lint("t", ok));
         }
+    }
+
+    /// Every shader file is in the embedded list, the only copy the web has.
+    #[test]
+    fn every_shader_is_embedded() {
+        let list = include_str!("shaders.rs").split("embedded!(").nth(1).unwrap().split(");").next().unwrap();
+        let mut missing: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        missing.retain(|f| f.ends_with(".wgsl") && !list.contains(&format!("\"{f}\"")));
+        assert!(missing.is_empty(), "not embedded: {missing:?}");
     }
 
     /// Every shader file and every scene's WGSL passes the lint (browsers reject what it reports).
