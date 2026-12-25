@@ -396,7 +396,9 @@ picks a phase.
   restores them.
 - **Shader compile time.** GPU compilers inline every call, so a function is compiled once per call site that
   reaches it: the shadow march (`soft_shadow_cone`) has one call site in `soft_shadow`, `soft_shadow` one in
-  `direct_light_m`, and `direct_light_m` one in `hit_direct` (lookup.wgsl). The view pipeline is specialized per
+  `direct_light_m`, and `direct_light_m` one in `hit_direct` (lookup.wgsl). A search or a set of samples that reads the
+  field in several places is written as one loop with one read (`shadow_escape`, `clip_level`): NVIDIA's Direct3D 12
+  driver, which has the longest compiles, takes several times as long otherwise. The view pipeline is specialized per
   (debug view, primary mode) and compiled on first use, as are the reference views' and the probe overlay's passes
   (`Pipe::lazy`). Natively each module is compacted to what its entry points reach before the driver compiles it, and
   the pipelines created together compile in parallel, each on a thread of its own, alongside the scene's setup; a

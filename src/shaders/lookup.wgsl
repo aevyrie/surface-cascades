@@ -1051,4 +1051,3 @@ fn near_open(lv: i32, p: vec3f, n: vec3f) -> vec4f {
 
 // MOVER_STUB: identity in every solver pass; the viewer swaps in shaders/mover_lookup.wgsl (movers.rs).
 fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f { return E; }
-fn mover_at(p: vec3f, n: vec3f) -> bool { return false; }

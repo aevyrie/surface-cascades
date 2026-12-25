@@ -462,7 +462,7 @@ fn near_moving(p: vec3f, reach: f32) -> bool {
   return false;
 }
 fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
-  // pixels on moving objects use the probes (mover_at; the near trace's misses read level-1 probes, which
+  // pixels on moving objects use the probes (mover_index; the near trace's misses read level-1 probes, which
   // floating objects don't have), and so do dynamic objects without mover probes (see README).
   var dy: vec2f;
   let probes = vu.near.x == 0u || nls() < 2 || mover_index(p, n, &dy) >= 0 || dy.x < .01;

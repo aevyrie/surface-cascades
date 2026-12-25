@@ -46,7 +46,6 @@ fn mover_of(id: f32) -> i32 {
   }
   return -1;
 }
-fn mover_at(p: vec3f, n: vec3f) -> bool { var d: vec2f; return mover_index(p, n, &d) >= 0; }
 // Points on a mover use its probes; with contact on, static points within range blend in its probes' SH irradiance.
 fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f {
   if (mu.a.y == 0u) { return E; }
