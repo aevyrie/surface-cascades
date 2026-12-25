@@ -1,8 +1,9 @@
 // Per-probe integration for every level, 5 vec4 per global probe:
 // 0 cosine irradiance about the probe normal, 1 ΣL dω, 2..4 ΣL d.xyz dω (L1 SH). (group 0 binds a dummy for g_irr.)
-// The alpha of 0 is 1 for a buried probe: one inside a moving object (a closed door over the floor's probes), whose
-// rays start inside it; lookups skip it (probe_w). It is decided whenever the probe integrates, and a probe a mover
-// reaches updates in the frame the mover moves.
+// The alpha of 0 is 1 for a buried probe, whose rays start inside something: a moving object (a closed door over the
+// floor's probes), or static solid (a probe snapped where a partition's end runs into a wall). Lookups
+// skip it (probe_w). It is decided whenever the probe integrates, by the distance at which a ray has hit (trace), and
+// a probe a mover reaches updates in the frame the mover moves.
 // The alpha of 1..3 holds the cosine irradiance of the merged radiance alone ([start, inf): what the pixel's near
 // trace merges with, near_open in lookup.wgsl); it equals slot 0 except in near mode.
 // LOD: integrate only the listed probes (list.z = 1), and in near mode (list.w = 1) from the near-field tiles
@@ -63,7 +64,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     Em = select(vec3f(0.), Es * PI / Ws, Ws > 0.);
   }
   let o = g * 5;
-  irr_out[o] = vec4f(Ec, select(0., 1., scene_dynamic(g_pn[g].xyz).x < 0.));
+  irr_out[o] = vec4f(Ec, select(0., 1., map_d(g_pn[g].xyz) < .002));
   let s = 4. * PI / W1;
   irr_out[o + 1] = vec4f(E1 * s, Em.r);
   irr_out[o + 2] = vec4f(Ex * s, Em.g);

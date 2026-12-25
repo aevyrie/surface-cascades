@@ -316,7 +316,7 @@ sees, and a probe that sees none traces its rays to the end of the world's last 
 the other side of a wall or of the mover itself. A probe that lies inside another solid (a sliding door's back face
 where it overlaps the wall, a box's underside on the floor) is buried: its rays would start inside that solid, so
 neither lookups nor the mover's finer levels read it. So with world probes inside a moving object (a closed door
-over the floor's probes): lookups skip them, decided each time the probe integrates. A mover that reflects nothing
+over the floor's probes) or inside static solid (snapped where a partition's end runs into a wall): lookups skip them, decided each time the probe integrates. A mover that reflects nothing
 (every material black, such as a moving sphere light) gets no probes: its radiance is its emission.
 
 A mover is read, by pixels and by ray hits on it, at one level: L, the world level whose range R·2ᴸ (Scheduling and
