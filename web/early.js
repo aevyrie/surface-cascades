@@ -1,0 +1,185 @@
+// What a scene's first frame needs, asked for as the page opens, while the wasm still downloads: the GPU device, the
+// renderer's pipelines and the scene's files. web/record.mjs writes, per scene, the pipelines that the renderer will
+// create (pkg/scenes/<scene>.json) and the scene's baked fields in one file (.fields); the renderer then asks for its
+// device, pipelines and files as always, and gets these. Whatever it asks for that isn't here (other settings, a
+// scene without a recording) is made or fetched then.
+
+// ---- pipelines by content ------------------------------------------------------------------------------------------
+// A pipeline's key: everything its descriptor says, the objects in it (shader modules, layouts) by their own
+// descriptors, which `remember` keeps. Two pipelines of one key are interchangeable (WebGPU compares bind group
+// layouts by their entries).
+const made = new WeakMap();   // shader module -> code; bind group layout -> its entries' JSON; pipeline layout -> those of its groups
+const modules = new Map();    // a recorded pipeline's code -> its module, once made
+export function remember(device) {
+  const { createShaderModule, createBindGroupLayout, createPipelineLayout } = device;
+  device.createShaderModule = function (d) {
+    const m = modules.get(d.code) ?? createShaderModule.call(this, d);
+    if (modules.has(d.code)) modules.set(d.code, m);
+    made.set(m, d.code);
+    return m;
+  };
+  device.createBindGroupLayout = function (d) {
+    const l = createBindGroupLayout.call(this, d);
+    made.set(l, JSON.stringify([...d.entries]));
+    return l;
+  };
+  device.createPipelineLayout = function (d) {
+    const l = createPipelineLayout.call(this, d);
+    made.set(l, [...d.bindGroupLayouts].map(g => (g ? made.get(g) : null)));
+    return l;
+  };
+}
+export function spec(desc) {
+  const { module, entryPoint, constants } = desc.compute;
+  return { label: desc.label, entry: entryPoint, constants: { ...constants }, groups: made.get(desc.layout), code: made.get(module) };
+}
+const key = s => JSON.stringify([s.label, s.entry, s.constants, s.groups]) + s.code;
+
+const warm = new Map();   // key -> the promise of its pipeline
+/// The pipeline of `desc`, if it was asked for early.
+export const warmed = desc => (warm.size ? warm.get(key(spec(desc))) : undefined);
+
+// ---- compiling -----------------------------------------------------------------------------------------------------
+// Slowest first (seconds each on Direct3D 12), so that none of them is left to compile alone at the end; before them
+// the start view, which the first picture waits for.
+const ORDER = ['start view', 'near trace', 'reflections', 'mover cascade', 'near field', 'cascade', 'cascade shade', 'view',
+  'direct light', 'light vis', 'direct light fill', 'tile lights', 'mover link', 'tile bounds'];
+const rank = label => { const i = ORDER.indexOf(label); return i < 0 ? ORDER.length : i; };
+const waiting = [];   // [rank, start]
+let running = 0;
+// Compiles take every core the browser gives them (all but one), and the page's own thread, which sets the renderer up,
+// then hardly runs: until the first picture they leave it one more, and that of the start view, which is soon done.
+let most = Math.max(2, (navigator.hardwareConcurrency || 4) - 2);
+function next() {
+  while (waiting.length && running < most) {
+    running++;
+    waiting.shift()[1]().finally(() => { running--; next(); });
+  }
+}
+/// Compile the pipeline of the descriptor that `desc()` makes, in its label's turn.
+export const compile = (device, label, desc) => new Promise((done, failed) => {
+  const r = rank(label), at = waiting.findIndex(w => w[0] > r);
+  waiting.splice(at < 0 ? waiting.length : at, 0, [r, async () => device.createComputePipelineAsync(desc()).then(done, failed)]);
+  if (waiting.length === 1) queueMicrotask(next);   // when the task has asked for all of its own
+});
+/// The first picture is drawn (or there is none to wait for): compile as many at once as the browser does.
+export function allCores() { if (most !== Infinity) { most = Infinity; next(); } }
+
+// ---- the device ----------------------------------------------------------------------------------------------------
+const OPTIONS = { powerPreference: 'high-performance' };   // as bevy_render asks for its adapter
+// every feature wgpu may ask for, where the adapter has it (wgpu webgpu.rs FEATURES_MAPPING)
+const FEATURES = ['depth-clip-control', 'depth32float-stencil8', 'texture-compression-bc', 'texture-compression-bc-sliced-3d',
+  'texture-compression-etc2', 'texture-compression-astc', 'texture-compression-astc-sliced-3d', 'timestamp-query',
+  'indirect-first-instance', 'shader-f16', 'rg11b10ufloat-renderable', 'bgra8unorm-storage', 'float32-filterable',
+  'float32-blendable', 'dual-source-blending', 'clip-distances'];
+// the limits above WebGPU's defaults (main.rs device_limits)
+const LIMITS = ['maxBufferSize', 'maxStorageBufferBindingSize'];
+
+const fits = (device, { requiredFeatures = [], requiredLimits = {} }) => [...requiredFeatures].every(f => device.features.has(f))
+  && Object.entries(requiredLimits).every(([k, v]) => v === undefined || (k.startsWith('min') ? device.limits[k] <= v : device.limits[k] >= v));
+
+// the adapter the renderer will be given, and its device, made at once
+let adapter = Promise.resolve(null);
+let device = Promise.resolve(null);
+let dropped = false;   // the renderer took another device
+if (navigator.gpu) {
+  const requestAdapter = GPU.prototype.requestAdapter;
+  adapter = requestAdapter.call(navigator.gpu, OPTIONS).catch(() => null);
+  device = adapter.then(a => a?.requestDevice({
+    requiredFeatures: FEATURES.filter(f => a.features.has(f)),
+    requiredLimits: Object.fromEntries(LIMITS.map(k => [k, a.limits[k]])),
+  })).catch(() => null);
+  // the first renderer to ask for its adapter and device gets these, if they are what it asks for
+  let given = false;
+  GPU.prototype.requestAdapter = async function (o = {}) {
+    const a = given || o.powerPreference !== OPTIONS.powerPreference ? null : await adapter;
+    if (!a) return requestAdapter.call(this, o);
+    a.requestDevice = async d => {
+      const early = given ? null : await device;
+      given = true;
+      if (early && fits(early, d)) return early;
+      // another device: nothing made early belongs to it
+      console.warn('the device made early is not the one the renderer needs');
+      dropped = true;
+      warm.clear();
+      modules.clear();
+      early?.destroy();
+      return (await requestAdapter.call(this, o)).requestDevice(d);
+    };
+    return a;
+  };
+}
+
+// ---- a scene's recording -------------------------------------------------------------------------------------------
+/// Texts as runs of their distinct lines, which most of the pipelines' sources share: {lines, texts: [[from, count, ...]]}
+export function packTexts(texts) {
+  const at = new Map(), lines = [];
+  return { lines, texts: texts.map(t => {
+    const runs = [];
+    for (const l of t.split('\n')) {
+      let i = at.get(l);
+      if (i === undefined) { i = lines.length; at.set(l, i); lines.push(l); }
+      const n = runs.length;
+      if (n && runs[n - 2] + runs[n - 1] === i) runs[n - 1]++; else runs.push(i, 1);
+    }
+    return runs;
+  }) };
+}
+export function unpackTexts({ lines, texts }) {
+  return texts.map(runs => {
+    const out = [];
+    for (let i = 0; i < runs.length; i += 2) for (let k = 0; k < runs[i + 1]; k++) out.push(lines[runs[i] + k]);
+    return out.join('\n');
+  });
+}
+
+/// Compile the pipelines of the recording at `url`.
+export async function compileEarly(url) {
+  const [d, r] = await Promise.all([device, fetch(url).then(r => (r.ok ? r.json() : null))]);
+  if (!d || !r || dropped) return;
+  const texts = unpackTexts(r), groups = r.groups.map(g => (g === null ? null : d.createBindGroupLayout({ entries: JSON.parse(g) })));
+  for (const code of texts) modules.set(code, undefined);
+  for (const p of r.pipes) {
+    const code = texts[p.text];
+    const c = compile(d, p.label, () => ({
+      label: p.label,
+      layout: d.createPipelineLayout({ bindGroupLayouts: p.groups.map(i => groups[i]) }),
+      compute: { module: d.createShaderModule({ label: p.label, code }), entryPoint: p.entry, constants: p.constants },
+    }));
+    c.catch(() => {});   // the renderer that asks for it reports the error
+    warm.set(key({ ...p, groups: p.groups.map(i => r.groups[i]), code }), c);
+  }
+}
+
+// ---- a scene's files -----------------------------------------------------------------------------------------------
+// Files in one: a u32 (little endian) of the JSON's length, the JSON {path: length} padded to 4 bytes, their bytes.
+const files = new Map();   // absolute URL -> the promise of its bytes, until they are asked for
+const abs = u => new URL(u, document.baseURI).href;
+const fetch0 = window.fetch.bind(window);
+export function fetchEarly(url) {
+  const bytes = fetch0(url).then(r => (r.ok ? r.arrayBuffer() : Promise.reject()));
+  bytes.catch(() => {});   // asked for again by whoever needs it
+  files.set(abs(url), bytes);
+}
+const packs = [];   // [the URL its files start with, the promise of {URL: bytes}]
+/// Fetch the files under `base`/`dir` that are packed in the one at `url` (their paths there are relative to `base`).
+export function fetchPack(url, base, dir) {
+  const files = fetch0(url).then(r => (r.ok ? r.arrayBuffer() : Promise.reject())).then(buf => {
+    const n = new DataView(buf).getUint32(0, true), out = new Map();
+    let at = 4 + n;
+    for (const [p, len] of Object.entries(JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n))))) {
+      out.set(abs(`${base}/${p}`), new Uint8Array(buf, at, len));
+      at += len;
+    }
+    return out;
+  });
+  files.catch(() => {});   // without it each file is fetched by itself
+  packs.push([abs(`${base}/${dir}`), files]);
+}
+window.fetch = async (u, o) => {
+  const s = abs(String(u?.url ?? u));
+  const early = files.get(s) ?? packs.find(p => s.startsWith(p[0]))?.[1].then(m => m.get(s));
+  files.delete(s);
+  const bytes = await early?.catch(() => undefined);
+  return bytes ? new Response(bytes) : fetch0(u, o);
+};

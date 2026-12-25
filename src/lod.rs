@@ -47,6 +47,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 /// a probe counts as needed if stamped within HOLD frames of the newest stamp the CPU had read back when the marks were
 /// taken (covers the 2×2 pixel rotation; readback latency lengthens it by a few frames)
 pub const HOLD: u32 = 16;
@@ -122,17 +124,22 @@ pub struct LodGrid {
     cs: f32,
     cd: [usize; 3],
     pos: Vec<[f32; 3]>,
-    order: Vec<u32>,
-    cstart: Vec<u32>,
+    /// the grid's probes by chunk of CHUNK³ cells (cs a side), counted from `org` and wrapped around cd per axis: the
+    /// grid with one chunk to spare on either side, wherever its window moved; per probe its chunk and place in it
+    org: [f32; 3],
+    chunks: Vec<Vec<u32>>,
+    at: Vec<[u32; 2]>,
     /// 8 parent indices per probe (level i+1), from the linker
     par: Option<Vec<i32>>,
     act: Vec<u32>,
     /// per active entry: bit0 newly active, bit1 far
     flags: Vec<u8>,
     pub n_act: usize,
+    /// per probe: the epoch (update_active) it was last active in; whether its parents' `refs` count it; how many
+    /// parent links of active probes lead to it
     act_stamp: Vec<i32>,
-    par_stamp: Vec<i32>,
-    last_act: Vec<i32>,
+    counted: Vec<bool>,
+    refs: Vec<u32>,
     /// whether a direct (bit 0) or bounce (bit 1) stamp of the probe, or of one it is a linker parent of, is within HOLD
     /// frames of the newest (apply_marks); and whether the probe counted as needed last frame
     seen: Vec<u8>,
@@ -215,35 +222,63 @@ fn oct_dec(e: [f32; 2]) -> [f32; 3] {
     [v[0] / l, v[1] / l, v[2] / l]
 }
 
-/// Probes bucketed by chunk (counting sort): (probe order, per chunk its start in the order).
-fn chunk_order(pos: impl Iterator<Item = [f32; 3]>, n: usize, bmin: [f32; 3], cs: f32, cd: [usize; 3]) -> (Vec<u32>, Vec<u32>) {
-    let n_c = cd[0] * cd[1] * cd[2];
-    let mut cid = vec![0usize; n];
-    let mut cstart = vec![0u32; n_c + 1];
-    for (k, p) in pos.enumerate() {
-        let c: [usize; 3] = std::array::from_fn(|a| (((p[a] - bmin[a]) / cs).floor().max(0.0) as usize).min(cd[a] - 1));
-        cid[k] = c[0] + cd[0] * (c[1] + cd[1] * c[2]);
-        cstart[cid[k] + 1] += 1;
+/// `LodGrid::at` of a slot without a probe
+const NO_CHUNK: [u32; 2] = [u32::MAX; 2];
+
+/// The chunk coordinate, along an axis, of x (chunks of size cs from org).
+fn chunk_at(x: f32, org: f32, cs: f32) -> i64 {
+    ((x - org) / cs).floor() as i64
+}
+
+/// Adds `by` to the count of each probe the 8 links `par` lead to.
+fn add_refs(par: &[i32], refs: &mut [u32], by: i32) {
+    for &p in par {
+        if p >= 0 {
+            refs[p as usize] = refs[p as usize].wrapping_add_signed(by);
+        }
     }
-    for c in 0..n_c {
-        cstart[c + 1] += cstart[c];
+}
+
+impl LodGrid {
+    fn chunk(&self, c: [i64; 3]) -> usize {
+        let [x, y, z]: [usize; 3] = std::array::from_fn(|a| c[a].rem_euclid(self.cd[a] as i64) as usize);
+        x + self.cd[0] * (y + self.cd[1] * z)
     }
-    let mut fill = cstart[..n_c].to_vec();
-    let mut order = vec![0u32; n];
-    for k in 0..n {
-        order[fill[cid[k]] as usize] = k as u32;
-        fill[cid[k]] += 1;
+
+    /// Moves probe k to the chunk of its position, or out of the chunks if its slot is free (at rings::FAR).
+    fn place(&mut self, k: usize) {
+        let [c, i] = std::mem::replace(&mut self.at[k], NO_CHUNK);
+        if c != u32::MAX {
+            let l = &mut self.chunks[c as usize];
+            l.swap_remove(i as usize);
+            if let Some(&m) = l.get(i as usize) {
+                self.at[m as usize][1] = i;
+            }
+        }
+        let p = self.pos[k];
+        if p[0] < 0.5 * crate::rings::FAR.x {
+            let c = self.chunk(std::array::from_fn(|a| chunk_at(p[a], self.org[a], self.cs)));
+            self.at[k] = [c as u32, self.chunks[c].len() as u32];
+            self.chunks[c].push(k as u32);
+        }
     }
-    (order, cstart)
+}
+
+/// What an entry has due this frame, as list entries (`Lod::schedule`): the slices of probes in new cells, of probes
+/// needed again, those of its tick, and the sub-units a moving object reached.
+#[derive(Default)]
+struct Due {
+    new: Vec<u32>,
+    pend: Vec<u32>,
+    tick: Vec<u32>,
+    sub: Vec<u32>,
 }
 
 pub struct Lod {
     pub grids: Vec<LodGrid>,
-    /// levels per stack (level entry e = stack · nls + level); per entry its parent entry (rings::parent_entry) and
-    /// its child entries
+    /// levels per stack (level entry e = stack · nls + level); per entry its parent entry (rings::parent_entry)
     nls: usize,
     parent: Vec<Option<usize>>,
-    children: Vec<Vec<usize>>,
     s0: f32,
     epoch: i32,
     frame: u32,
@@ -261,6 +296,8 @@ pub struct Lod {
     tick_carry: Vec<u64>,
     /// per entry: the sub-unit (index within a probe) the moved texels go on from
     moved_at: Vec<u32>,
+    /// `schedule`'s lists, kept for their room
+    due: Vec<Due>,
     /// per entry: the slices queued in its wake list in the slot last read back (one frame's demand)
     wake_dem: Vec<u32>,
 }
@@ -308,25 +345,25 @@ impl Lod {
             .map(|(i, &(s, pos, dims, upl))| {
                 let bmin = mins[i];
                 let cs = s * CHUNK as f32;
-                let cd = dims.map(|d| d.div_ceil(CHUNK).max(1));
+                let cd = dims.map(|d| d.div_ceil(CHUNK).max(1) + 2);
                 let n = pos.len();
-                let (order, cstart) = chunk_order(pos.iter().map(|p| [p[0], p[1], p[2]]), n, bmin, cs, cd);
-                LodGrid {
+                let mut g = LodGrid {
                     s,
                     min: bmin,
                     inner: inner[i],
                     cs,
                     cd,
                     pos: pos.iter().map(|p| [p[0], p[1], p[2]]).collect(),
-                    order,
-                    cstart,
+                    org: bmin,
+                    chunks: vec![vec![]; cd[0] * cd[1] * cd[2]],
+                    at: vec![NO_CHUNK; n],
                     par: parents.get(i).cloned().flatten(),
                     act: vec![0; n],
                     flags: vec![0; n],
                     n_act: 0,
                     act_stamp: vec![-9; n],
-                    par_stamp: vec![-9; n],
-                    last_act: vec![-9; n],
+                    counted: vec![false; n],
+                    refs: vec![0; n],
                     seen: vec![0; n],
                     was_need: vec![true; n],
                     upl,
@@ -345,51 +382,74 @@ impl Lod {
                     shell: None,
                     n_need: 0,
                     n_direct: 0,
+                };
+                for k in 0..n {
+                    g.place(k);
                 }
+                g
             })
             .collect();
         let s0 = levels.first().map_or(1.0, |l| l.0);
         let n = grids.len();
         let parent: Vec<Option<usize>> = (0..n).map(|e| crate::rings::parent_entry(e, nls, n)).collect();
-        let mut children = vec![vec![]; n];
-        for (e, p) in parent.iter().enumerate() {
-            if let Some(p) = p {
-                children[*p].push(e);
-            }
-        }
-        Self { grids, nls, parent, children, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], clock: vec![0; n], tick_new: vec![true; n], tick_size: vec![0; n], tick_carry: vec![0; n], moved_at: vec![0; n], wake_dem: vec![0; n] }
+        Self { grids, nls, parent, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], clock: vec![0; n], tick_new: vec![true; n], tick_size: vec![0; n], tick_carry: vec![0; n], moved_at: vec![0; n], wake_dem: vec![0; n], due: vec![] }
     }
 
     /// Probe rings: the parent links of entry e's slots in `ks` changed (`links`: all of its links).
     pub fn update_parents(&mut self, e: usize, ks: &[u32], links: &[crate::linker::ParentLink]) {
-        match &mut self.grids[e].par {
-            Some(par) if par.len() == 8 * links.len() => {
-                for &k in ks {
-                    let k = k as usize;
-                    par[8 * k..8 * k + 8].copy_from_slice(&links[k].idx);
-                }
+        let mut none = vec![];
+        let (lo, hi) = self.grids.split_at_mut(e + 1);
+        let g = &mut lo[e];
+        let refs = match self.parent[e] {
+            Some(p) => &mut hi[p - e - 1].refs,
+            None => &mut none,
+        };
+        let whole: Vec<u32>;
+        let ks = match &mut g.par {
+            Some(par) if par.len() == 8 * links.len() => ks,
+            par => {
+                assert!(g.counted.iter().all(|c| !c) || par.is_none(), "entry {e}: as many links as before");
+                *par = Some(vec![-1; 8 * links.len()]);
+                whole = (0..links.len() as u32).collect();
+                &whole
             }
-            par => *par = Some(links.iter().flat_map(|l| l.idx).collect()),
+        };
+        let par = g.par.as_mut().unwrap();
+        for &k in ks {
+            let k = k as usize;
+            let p = &mut par[8 * k..8 * k + 8];
+            if g.counted[k] {
+                add_refs(p, refs, -1);
+                add_refs(&links[k].idx, refs, 1);
+            }
+            p.copy_from_slice(&links[k].idx);
         }
         self.last_cam = None;
         self.marks.clear();
     }
 
-    /// Probe rings: entry e's window moved (rings.rs). New positions and grid origin; the slots in
-    /// `fresh` hold new probes, which start over (no stamps, never updated: they update as newly active).
-    pub fn reset_entry(&mut self, e: usize, pos: &[bevy::math::Vec3], min: [f32; 3], fresh: &[u32]) {
-        let g = &mut self.grids[e];
+    /// Probe rings: entry e's window moved (rings.rs). The grid's origin, and the slots whose probes changed (`slots`)
+    /// with every slot's position; the slots in `fresh` hold new probes, which start over (no stamps, never updated:
+    /// they update as newly active).
+    pub fn reset_entry(&mut self, e: usize, pos: &[bevy::math::Vec3], min: [f32; 3], slots: &[u32], fresh: &[u32]) {
+        let (lo, hi) = self.grids.split_at_mut(e + 1);
+        let g = &mut lo[e];
         g.min = min;
-        g.pos = pos.iter().map(|p| p.to_array()).collect();
-        let (order, cstart) = chunk_order(g.pos.iter().copied(), g.pos.len(), min, g.cs, g.cd);
-        g.order = order;
-        g.cstart = cstart;
+        for &k in slots {
+            let k = k as usize;
+            g.pos[k] = pos[k].to_array();
+            g.place(k);
+            // a slot left free is no longer active
+            if g.at[k] == NO_CHUNK && std::mem::take(&mut g.counted[k]) {
+                if let (Some(par), Some(p)) = (&g.par, self.parent[e]) {
+                    add_refs(&par[8 * k..8 * k + 8], &mut hi[p - e - 1].refs, -1);
+                }
+            }
+        }
         let upl = g.upl as usize;
         for &k in fresh {
             let k = k as usize;
             g.act_stamp[k] = -9;
-            g.par_stamp[k] = -9;
-            g.last_act[k] = -9;
             g.seen[k] = 0;
             g.was_need[k] = true;
             g.upd[k * upl..(k + 1) * upl].fill(0);
@@ -453,6 +513,7 @@ impl Lod {
         let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let axpy = |a: [f32; 3], w: [f32; 3], t: f32| [a[0] - w[0] * t, a[1] - w[1] * t, a[2] - w[2] * t];
+        let mut near: Vec<&MovedPose> = vec![];
         for g in &mut self.grids {
             let Some(sh) = &g.shell else { continue };
             let upl = g.upl as usize;
@@ -461,23 +522,40 @@ impl Lod {
             let nt = SUB_TEXELS as usize;
             // chunks within reach of any sphere from the rays' ends (probes lie within their cells), each scanned once
             let reach = sh.end + MOVED_TOL + g.s;
-            let lo: Vec<i64> = (0..3)
-                .map(|a| poses.iter().map(|m| ((m.c[a] - m.r - reach - g.min[a]) / g.cs).floor()).fold(f32::INFINITY, f32::min).max(0.0) as i64)
-                .collect();
-            let hi: Vec<i64> = (0..3)
-                .map(|a| (poses.iter().map(|m| ((m.c[a] + m.r + reach - g.min[a]) / g.cs).floor()).fold(f32::NEG_INFINITY, f32::max) as i64).min(g.cd[a] as i64 - 1))
-                .collect();
+            let base: [i64; 3] = std::array::from_fn(|a| chunk_at(g.min[a], g.org[a], g.cs) - 1);
+            let lo: [i64; 3] =
+                std::array::from_fn(|a| poses.iter().map(|m| chunk_at(m.c[a] - m.r - reach, g.org[a], g.cs)).min().unwrap().max(base[a]));
+            let hi: [i64; 3] = std::array::from_fn(|a| {
+                poses.iter().map(|m| chunk_at(m.c[a] + m.r + reach, g.org[a], g.cs)).max().unwrap().min(base[a] + g.cd[a] as i64 - 1)
+            });
             for cz in lo[2]..=hi[2] {
                 for cy in lo[1]..=hi[1] {
                     for cx in lo[0]..=hi[0] {
-                        let ch = cx as usize + g.cd[0] * (cy as usize + g.cd[1] * cz as usize);
-                        for t in g.cstart[ch]..g.cstart[ch + 1] {
-                            let k = g.order[t as usize] as usize;
+                        let ch = g.chunk([cx, cy, cz]);
+                        if g.chunks[ch].is_empty() {
+                            continue;
+                        }
+                        // the objects whose spheres come within reach of the chunk's box (its probes' positions round
+                        // into it, so a little wider)
+                        let c = [cx, cy, cz];
+                        near.clear();
+                        near.extend(poses.iter().filter(|m| {
+                            let out: [f32; 3] = std::array::from_fn(|a| {
+                                let lo = g.org[a] + c[a] as f32 * g.cs;
+                                (lo - m.c[a]).max(m.c[a] - lo - g.cs).max(0.0)
+                            });
+                            dot(out, out).sqrt() - m.r - MOVED_TOL < sh.end + 0.01 * g.cs
+                        }));
+                        if near.is_empty() {
+                            continue;
+                        }
+                        for &k in &g.chunks[ch] {
+                            let k = k as usize;
                             if g.act_stamp[k] != epoch {
                                 continue;
                             }
                             let b0 = k * spp;
-                            for m in poses {
+                            for m in &near {
                                 let rr = m.r + MOVED_TOL;
                                 // the sphere's centre from the probe
                                 let v = sub(m.c, g.pos[k]);
@@ -564,69 +642,38 @@ impl Lod {
         self.last_r = r;
         self.epoch += 1;
         let e = self.epoch;
+        // finer entries first: a probe is active within its level's range, and as a parent of an active one
         for i in 0..self.grids.len() {
-            let (lo_g, hi_g) = self.grids.split_at_mut(i);
-            let g = &mut hi_g[0];
+            let (lo_g, hi_g) = self.grids.split_at_mut(i + 1);
+            let g = &mut lo_g[i];
+            let mut up = match self.parent[i] {
+                Some(p) => Some(&mut hi_g[p - i - 1].refs),
+                None => None,
+            };
             // level i's range: R·2^L for its spacing level L (s = s0·2^L)
             let ri = r * g.s / self.s0;
             let ra = ri + 3.0 * g.s;
             let (ra2, far2) = (ra * ra, (0.5 * ri) * (0.5 * ri));
             let mut n = 0usize;
-            // every parent of an active child probe (children have lower entry numbers)
-            for &ci in &self.children[i] {
-                let f = &lo_g[ci];
-                if let Some(par) = &f.par {
-                    for t in 0..f.n_act {
-                        let kb = f.act[t] as usize * 8;
-                        for j in 0..8 {
-                            let pk = par[kb + j];
-                            if pk < 0 {
-                                continue;
-                            }
-                            let pk = pk as usize;
-                            g.par_stamp[pk] = e;
-                            if g.act_stamp[pk] != e {
-                                g.act_stamp[pk] = e;
-                                g.act[n] = pk as u32;
-                                n += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            let lo: Vec<usize> =
-                (0..3).map(|a| ((cam[a] - ra - g.s - g.min[a]) / g.cs).floor().max(0.0) as usize).collect();
-            let hi: Vec<i64> = (0..3)
-                .map(|a| (((cam[a] + ra + g.s - g.min[a]) / g.cs).floor() as i64).min(g.cd[a] as i64 - 1))
-                .collect();
-            for cz in lo[2] as i64..=hi[2] {
-                for cy in lo[1] as i64..=hi[1] {
-                    for cx in lo[0] as i64..=hi[0] {
-                        let c = cx as usize + g.cd[0] * (cy as usize + g.cd[1] * cz as usize);
-                        for t in g.cstart[c]..g.cstart[c + 1] {
-                            let k = g.order[t as usize] as usize;
-                            if g.act_stamp[k] == e {
-                                continue;
-                            }
-                            let p = g.pos[k];
-                            let d2 = (p[0] - cam[0]).powi(2) + (p[1] - cam[1]).powi(2) + (p[2] - cam[2]).powi(2);
-                            let parent_only = g.inner.is_some_and(|(lo, hi)| (0..3).all(|a| p[a] > lo[a] && p[a] < hi[a]));
-                            if d2 <= ra2 && !parent_only {
-                                g.act_stamp[k] = e;
-                                g.act[n] = k as u32;
-                                n += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            for t in 0..n {
-                let k = g.act[t] as usize;
-                let p = g.pos[k];
+            for &k in g.chunks.iter().flatten() {
+                let ku = k as usize;
+                let p = g.pos[ku];
                 let d2 = (p[0] - cam[0]).powi(2) + (p[1] - cam[1]).powi(2) + (p[2] - cam[2]).powi(2);
-                let far = g.par_stamp[k] != e && d2 > far2;
-                g.flags[t] = (g.last_act[k] != e - 1) as u8 | if far { 2 } else { 0 };
-                g.last_act[k] = e;
+                let linked = g.refs[ku] > 0;
+                let parent_only = |(lo, hi): ([f32; 3], [f32; 3])| (0..3).all(|a| p[a] > lo[a] && p[a] < hi[a]);
+                let active = linked || (d2 <= ra2 && !g.inner.is_some_and(parent_only));
+                if active != g.counted[ku] {
+                    g.counted[ku] = active;
+                    if let (Some(par), Some(refs)) = (&g.par, &mut up) {
+                        add_refs(&par[8 * ku..8 * ku + 8], refs, if active { 1 } else { -1 });
+                    }
+                }
+                if active {
+                    g.act[n] = k;
+                    g.flags[n] = (g.act_stamp[ku] != e - 1) as u8 | if !linked && d2 > far2 { 2 } else { 0 };
+                    g.act_stamp[ku] = e;
+                    n += 1;
+                }
             }
             g.n_act = n;
         }
@@ -671,8 +718,17 @@ impl Lod {
         self.marks.clear();
         self.marks.extend_from_slice(bits);
         for (g, &b) in self.grids.iter_mut().zip(bases) {
-            for (i, s) in (b as usize..).zip(&mut g.seen) {
-                *s = (bits[i / 16] >> (2 * (i % 16))) as u8 & 3;
+            g.seen.fill(0);
+            let (b, n) = (b as usize, g.seen.len());
+            for w in b / 16..(b + n).div_ceil(16) {
+                let mut m = bits[w];
+                while m != 0 {
+                    let i = m.trailing_zeros() as usize / 2;
+                    if let Some(s) = (16 * w + i).checked_sub(b).and_then(|k| g.seen.get_mut(k)) {
+                        *s = (m >> (2 * i)) as u8 & 3;
+                    }
+                    m &= !(3 << (2 * i));
+                }
             }
         }
         for i in 0..self.grids.len().saturating_sub(1) {
@@ -763,24 +819,22 @@ impl Lod {
         let cap = cap.saturating_sub(near_work);
         // Per entry: the probes in new cells (always listed); the probes needed again; the slices due at the entry's
         // tick that have not run at it yet; the sub-units a moving object reached since they last ran. Slices and sub-units as list entries.
-        #[derive(Default)]
-        struct Due {
-            new: Vec<u32>,
-            pend: Vec<u32>,
-            tick: Vec<u32>,
-            sub: Vec<u32>,
-        }
-        let mut due: Vec<Due> = (0..n).map(|_| Due::default()).collect();
-        for (i, (g, d)) in self.grids.iter_mut().zip(&mut due).enumerate() {
+        let mut due = std::mem::take(&mut self.due);
+        due.resize_with(n, Due::default);
+        let (clocks, ref_stamp) = (&self.clock, self.ref_stamp);
+        self.grids.par_iter_mut().zip(&mut due).enumerate().for_each(|(i, (g, d))| {
+            for l in [&mut d.new, &mut d.pend, &mut d.tick, &mut d.sub] {
+                l.clear();
+            }
             let p = level_period(rate, i % nls);
             let pf = p * if rr > 1 { rr } else { 1 };
-            let clock = self.clock[i];
+            let clock = clocks[i];
             g.n_need = 0;
             g.n_direct = 0;
             for t in 0..g.n_act {
                 let (f, k) = (g.flags[t], g.act[t]);
                 let sn = g.seen[k as usize];
-                let direct = vis == 0 || self.ref_stamp == 0 || sn & 1 != 0;
+                let direct = vis == 0 || ref_stamp == 0 || sn & 1 != 0;
                 let need = direct || sn & 2 != 0;
                 let woke = need && !g.was_need[k as usize];
                 g.was_need[k as usize] = need;
@@ -818,11 +872,12 @@ impl Lod {
                 } else {
                     base
                 };
+                let on_turn = |x: u32| if per.is_power_of_two() { x & (per - 1) == 0 } else { x % per == 0 };
                 for u in units {
                     // ticks since its last update
                     let age = clock.wrapping_sub(g.upd[u as usize]);
                     // deadline: its round-robin slot on the entry's clock, or overdue; once a tick
-                    if age != 0 && (per <= 1 || (u + clock) % per == 0 || age >= per) {
+                    if age != 0 && (age >= per || on_turn(u + clock)) {
                         d.tick.push(u << 2 | flags);
                     }
                 }
@@ -830,7 +885,7 @@ impl Lod {
             for t in 0..g.n_act {
                 g.flags[t] &= !1; // newly active only on its first frame
             }
-        }
+        });
         let mut by_level: Vec<usize> = (0..n).collect();
         by_level.sort_by_key(|&i| (i % nls, i));
         let mut slices: Vec<Vec<u32>> = vec![vec![]; n];
@@ -838,7 +893,7 @@ impl Lod {
         // new cells
         let mut used = 0u64;
         for i in 0..n {
-            slices[i] = std::mem::take(&mut due[i].new);
+            slices[i] = std::mem::take(&mut due[i].new); // (back in `due` at the end, for its room)
             used += slices[i].len() as u64 * self.grids[i].ut as u64;
         }
         // The moved sub-units, by their index within the probe (a direction range, the same of every probe), from the
@@ -948,7 +1003,7 @@ impl Lod {
             used += more * g.ut as u64;
             wake[i] += more;
         }
-        let mut list = Vec::new();
+        let mut list = Vec::with_capacity(2 * slices.iter().map(Vec::len).sum::<usize>());
         let mut seg = Vec::with_capacity(n);
         for l in &slices {
             seg.push((list.len() as u32, l.len() as u32));
@@ -987,6 +1042,10 @@ impl Lod {
         list.extend(near_list);
         let near = (near0, near_n);
         let near_irr = list.len() as u32 - near0;
+        for (d, l) in due.iter_mut().zip(slices) {
+            d.new = l;
+        }
+        self.due = due;
         let wake = wake.iter().map(|&w| w.min(u32::MAX as u64) as u32).collect();
         LodWork { texels, work: used + near_work, wake, stamp, seg, sub, irr, near, near_irr, list }
     }
@@ -1170,7 +1229,7 @@ mod tests {
     fn new_cells_run_over_the_budget() {
         let mut lod = two_levels();
         let pos: Vec<bevy::math::Vec3> = lod.grids[1].pos.iter().map(|&p| p.into()).collect();
-        lod.reset_entry(1, &pos, [0.0; 3], &[1, 3]);
+        lod.reset_entry(1, &pos, [0.0; 3], &[1, 3], &[1, 3]);
         lod.update_active([0.0; 3], 10.0);
         let w = lod.schedule(0, 2.0, 0, &[0, 10], Some(0));
         let (o, n) = w.seg[1];
@@ -1240,6 +1299,49 @@ mod tests {
             }
         }
         assert!(ran.iter().all(|&r| r > 0), "{ran:?}");
+    }
+
+    /// The active sets kept up as slots change hands, links change and the camera moves are those worked out afresh: a
+    /// probe within its level's range, or a parent of an active one.
+    #[test]
+    fn active_sets_follow_changed_slots() {
+        use bevy::math::Vec3;
+        let mut lod = two_levels();
+        let mut seed = 7u32;
+        let mut rnd = |n: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) % n
+        };
+        let mut pos: Vec<Vec<Vec3>> = lod.grids.iter().map(|g| g.pos.iter().map(|&p| p.into()).collect()).collect();
+        let mut links = vec![crate::linker::ParentLink { idx: [-1; 8], w: [0.0; 8] }; 10];
+        lod.update_parents(0, &[], &links);
+        for step in 0..200 {
+            // a window that drifts through many chunks (0.8 a side at level 0), one slot free now and then
+            let min = step as f32 * 0.07;
+            for e in 0..2 {
+                let k = rnd(pos[e].len() as u32);
+                pos[e][k as usize] = if rnd(4) == 0 { crate::rings::FAR } else { Vec3::new(min + 0.1 * rnd(8) as f32, 0.1 * rnd(4) as f32, 0.05) };
+                lod.reset_entry(e, &pos[e], [min, 0.0, 0.0], &[k], &[k]);
+            }
+            let k = rnd(10) as usize;
+            links[k].idx = std::array::from_fn(|_| rnd(6) as i32 - 1);
+            // a free slot has no links, and none lead to one
+            for (l, p) in links.iter_mut().zip(&pos[0]) {
+                l.idx = l.idx.map(|i| if *p == crate::rings::FAR || i >= 0 && pos[1][i as usize] == crate::rings::FAR { -1 } else { i });
+            }
+            lod.update_parents(0, &(0..10).collect::<Vec<_>>(), &links);
+            let cam = [min + 0.1 * rnd(6) as f32, 0.0, 0.0];
+            let r = [0.1, 0.3][rnd(2) as usize];
+            lod.update_active(cam, r);
+            let near = |p: Vec3, s: f32| p.distance(cam.into()) <= r * s / 0.1 + 3.0 * s;
+            let a0: Vec<bool> = pos[0].iter().map(|&p| near(p, 0.1)).collect();
+            let a1: Vec<bool> = (0..5).map(|k| near(pos[1][k], 0.2) || (0..10).any(|c| a0[c] && links[c].idx.contains(&(k as i32)))).collect();
+            for (i, want) in [a0, a1].into_iter().enumerate() {
+                let mut got = vec![false; want.len()];
+                lod.active(i).for_each(|(k, _)| assert!(!std::mem::replace(&mut got[k as usize], true)));
+                assert_eq!(got, want, "step {step} level {i}");
+            }
+        }
     }
 
     /// The marks read back (need_bits.wgsl) reach the probes and their linker parents, and go when they do.

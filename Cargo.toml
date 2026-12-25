@@ -70,6 +70,14 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+# what builds a scene while the visitor waits: the scene code and the decoders of its textures and fields
+[profile.web.package]
+surface-rc = { opt-level = 3 }
+image = { opt-level = 3 }
+zune-jpeg = { opt-level = 3 }
+ruzstd = { opt-level = 3 }
+blake3 = { opt-level = 3 }
+
 # Web build (wasm32, WebGPU backend): see README "Web build".
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 bevy = { version = "0.20.1", default-features = false, features = ["webgpu"] }

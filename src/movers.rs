@@ -282,12 +282,12 @@ impl MoverGpu {
 
     /// Poses + pass parameters for this frame. `on` = state.moverProbes; contact = moverContact (m, 0 = off).
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare(&mut self, queue: &wgpu::Queue, t: &SceneTime, on: bool, bounce: bool, temporal: f32, contact: f32) {
+    pub fn prepare(&mut self, uploads: &mut crate::gpu_util::Uploads, t: &SceneTime, on: bool, bounce: bool, temporal: f32, contact: f32) {
         self.active = on && self.m > 0;
         if !self.active {
             self.last_key = None;
             self.uni.a[1] = 0;
-            queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
+            uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
             return;
         }
         let mut key = vec![bounce as i32, t.light_on as i32];
@@ -312,7 +312,7 @@ impl MoverGpu {
         self.uni.a[2] = (contact > 0.0) as u32;
         self.uni.a[3] = moved;
         self.uni.b = [if contact > 0.0 { contact } else { 0.25 }, temporal.clamp(0.0, 0.98), fresh as u32 as f32, 0.0];
-        queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
+        uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
     }
 
     /// Fold in the read-back stamps (common.wgsl mv_mark_at: per mover the last LOD frames its probes were read for a
@@ -336,7 +336,7 @@ impl MoverGpu {
     /// z: 0 where pixels read the mover's probes within HOLD frames, 1 where only ray hits did, UNREAD where nothing
     /// did (a mover behind a wall stays near current, for when it comes into view); then as much more for all of them
     /// as keeps the texels traced per frame within `budget`, however many movers there are.
-    pub fn schedule(&mut self, queue: &wgpu::Queue, eye: Vec3, lod: Option<(f32, f32)>, budget: u64) {
+    pub fn schedule(&mut self, uploads: &mut crate::gpu_util::Uploads, eye: Vec3, lod: Option<(f32, f32)>, budget: u64) {
         self.due = 0;
         if !self.active {
             return;
@@ -385,7 +385,7 @@ impl MoverGpu {
         }
         self.due = now + total(z);
         self.uni.c[0] = self.uni.c[0].wrapping_add(1);
-        queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
+        uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
     }
 
     /// `g0` = group 0 with everything real; `g0_irr` = the same with a dummy in place of the irradiance (written here).

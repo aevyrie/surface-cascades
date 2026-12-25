@@ -331,15 +331,15 @@ impl ViewPasses {
         }
     }
 
-    pub fn prepare(&mut self, queue: &wgpu::Queue, f: &FrameState, perf: &crate::perf::SharedPerf) {
+    pub fn prepare(&mut self, queue: &wgpu::Queue, uploads: &mut crate::gpu_util::Uploads, f: &FrameState, perf: &crate::perf::SharedPerf) {
         self.reference.prepare(queue, f, self.time_dep, perf);
         // TAA resolves the shaded view (debug views and the --vskip count statistics show the raw samples)
         let taa = f.taa && f.debug == 0 && !self.sh_count;
         // lens glare: the RC view only (the reference views and debug views stay as they are); TAA adds it, or with
         // TAA off its own composite
         let glare_on = f.flare && f.flare_i > 0.0 && f.view == 0 && f.debug == 0 && !self.sh_count;
-        let glare = self.flare.prepare(queue, glare_on, f.flare_i, f.flare_blades, f.flare_fireflies, f.expo, !taa);
-        let jit = self.taa.prepare(queue, f, self.frame_no, taa, glare);
+        let glare = self.flare.prepare(uploads, glare_on, f.flare_i, f.flare_blades, f.flare_fireflies, f.expo, !taa);
+        let jit = self.taa.prepare(uploads, f, self.frame_no, taa, glare);
         let cam = [f.eye, f.rt, f.up, f.fw];
         let key = (f.near, f.near_rays, f.near_lv, f.debug, f.primary, f.res);
         let (pc, ok) = match &self.prev {
@@ -359,28 +359,28 @@ impl ViewPasses {
             jit: [jit.x, jit.y, 0.0, 0.0],
             dl: { let q = self.shadow_q(f); [q.1, q.0 as f32, self.tile_stride(f) as f32, 0.0] },
         };
-        queue.write_buffer(&self.view_u, 0, bytemuck::bytes_of(&u));
+        uploads.write_buffer(&self.view_u, 0, bytemuck::bytes_of(&u));
         let c = MOVER_PROBE_COLOR;
         // probe-age overlay: mover probes update every frame while movers are on and the cascades aren't frozen
         self.mover_age = if f.freeze || !f.movers { (self.mover_age + 1).min(1023) } else { 0 };
         let heat = f.probe_age as u32;
         let ou = OvUniform { n: self.mover_n, mover: 1, _p: [self.mover_age | 1 << 10, heat], col: [c[0], c[1], c[2], f.overlay_size + 1.0] };
-        queue.write_buffer(&self.ov_mover_u, 0, bytemuck::bytes_of(&ou));
+        uploads.write_buffer(&self.ov_mover_u, 0, bytemuck::bytes_of(&ou));
         for u in &self.ov_uniforms {
-            queue.write_buffer(u, 12, bytemuck::bytes_of(&heat)); // OvUniform._p[1]
+            uploads.write_buffer(u, 12, bytemuck::bytes_of(&heat)); // OvUniform._p[1]
         }
-        self.prepare_raster(queue, f, jit);
+        self.prepare_raster(uploads, f, jit);
         self.frame_no = self.frame_no.wrapping_add(1);
         self.cur ^= 1;
         self.prev = Some((cam, key));
     }
 
     /// The G-buffer pass's uniforms, visible draws and joints; `jit`: the TAA offset in pixels.
-    pub fn prepare_raster(&mut self, queue: &wgpu::Queue, f: &FrameState, jit: Vec2) {
+    pub fn prepare_raster(&mut self, uploads: &mut crate::gpu_util::Uploads, f: &FrameState, jit: Vec2) {
         if let Some(r) = &mut self.raster {
             r.cull(f.eye, f.rt, f.up, f.fw, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32);
             let t = f.scene_time();
-            r.set_joints(queue, &t);
+            r.set_joints(uploads, &t);
             let ru = RasterU {
                 eye: f.eye.extend(0.0).to_array(),
                 rt: f.rt.extend(0.0).to_array(),
@@ -393,7 +393,7 @@ impl ViewPasses {
                 opts: [f.textures as u32 as f32, 0.0, 0.0, 0.0],
                 mv: r.mover_rows(&t),
             };
-            queue.write_buffer(&r.u, 0, bytemuck::bytes_of(&ru));
+            uploads.write_buffer(&r.u, 0, bytemuck::bytes_of(&ru));
         }
     }
 
@@ -1180,8 +1180,9 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
     if let Some(secs) = cfg.opts.bench {
         commands.insert_resource(Bench::new(secs, &cfg.opts.bench_path));
     }
-    // it only shows the output image and text: nothing to antialias
-    commands.spawn((Camera2d, Msaa::Off));
+    // it only shows the output image and text: nothing to antialias. The UI's camera by name: Bevy's own choice counts
+    // the inactive cameras of an animated glTF scene (gltf_anim.rs), and a UI on one of those is never drawn
+    commands.spawn((Camera2d, Msaa::Off, IsDefaultUiCamera));
     commands.spawn((
         OutputNode,
         ImageNode::default(),
@@ -1198,6 +1199,17 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
 }
 
 impl Controls {
+    /// Primary visibility (FrameState::primary).
+    fn primary(&self, cfg: &ViewerConfig) -> u32 {
+        if self.primary_sdf { 1 } else if cfg.raster { 2 } else { 0 }
+    }
+
+    /// A frame's settings that choose the view's pipelines (ViewPasses::select_pipeline).
+    #[cfg(target_arch = "wasm32")]
+    pub fn frame_key(&self, cfg: &ViewerConfig) -> FrameState {
+        FrameState { debug: self.debug, refl: self.refl, primary: self.primary(cfg), ..Default::default() }
+    }
+
     /// A scene's initial controls: its camera and exposure, with the command line's overrides.
     pub fn new(cfg: &ViewerConfig) -> Self {
         ROOM.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1566,7 +1578,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.near_dist = 1.0;
     f.near_hist = c.near_hist;
     f.near_lv = 1;
-    f.primary = if c.primary_sdf { 1 } else if cfg.raster { 2 } else { 0 };
+    f.primary = c.primary(&cfg);
     f.lod = c.lod;
     f.lod_rr = c.lod_rr;
     f.lod_vis = c.lod_vis;
