@@ -431,7 +431,8 @@ mod tests {
     }
 
     /// In the zoo, at every level a view could have: a brick's samples and its centre's distance are the least of all
-    /// the instances' (never more: a ray's step would pass a surface), and no more than the way to the nearest
+    /// the instances' (never more, but where FAR from the surfaces and still no more than the way to the nearest triangle: a
+    /// ray's step would pass a surface), and no more than the way to the nearest
     /// triangle but for what the fields' own reads are off by (under half a voxel); less than the least only FAR from
     /// the surfaces, by no more than the way to the centre, and in a scene whose fields' reads jump (CLIP_SCENE) in few
     /// other places; a brick without a slot holds no surface.
@@ -455,7 +456,9 @@ mod tests {
                     let mut one = |p: Vec3, v: f32| {
                         let d = least(p);
                         t.0 += 1;
-                        t.1 += (v > d + 1e-5 * d.abs()) as usize;
+                        // (the least is itself a bound, which can lie further below the distance)
+                        let over = v > d + 1e-5 * d.abs() && (d < FAR * h || v > (tris.nearest(p, f32::INFINITY, |_, n| Some(n)).unwrap().0 - p).length());
+                        t.1 += over as usize;
                         let under = v < d - 1e-5 * d.abs();
                         t.7 += (under && !(d >= FAR * h && d - v <= 2.0 * SLOPE * DENSE_REACH * h + 0.05 * d)) as usize;
                         t.2 += under as usize;
