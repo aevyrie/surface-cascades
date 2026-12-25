@@ -451,8 +451,9 @@ pub struct Lod {
     /// `schedule`'s lists, kept for their room; whether its last frame counted every probe as needed
     due: Vec<Due>,
     all_need: bool,
-    /// How many more lists follow the next one before anything else changes (`probe_job`): it picks their near fields as
-    /// well, `near_next`, in the order they run (None: the next list picks).
+    /// How many more lists follow the next one before anything else changes (`probe_job`): it looks through the `hot`
+    /// probes for all of them, and picks their near fields as well, `near_next`, in the order they run (None: the next
+    /// list is the first of its kind).
     pub ahead: usize,
     near_next: Option<std::collections::VecDeque<(f32, u32, u32)>>,
     /// per entry: the slices queued in its wake list in the slot last read back (one frame's demand)
@@ -760,13 +761,27 @@ impl Lod {
                                     }
                                     ball & slabs != 0
                                 };
+                                // whether a ray within `half` of w may meet the box: by its far end, or the object's, it is at
+                                // most that angle's arc from w's own ray, so that ray would meet the box grown by the arc
+                                let far = sh.end.min(d + rr);
+                                let close = |w: [f32; 3], half: f32| {
+                                    let (mut t0, mut t1) = (sh.start, far);
+                                    for a in 0..3 {
+                                        let (inv, e) = (1.0 / dot(w, m.ax[a]), he[a] + far * half);
+                                        let (ta, tb) = ((-e - o[a]) * inv, (e - o[a]) * inv);
+                                        t0 = t0.max(ta.min(tb));
+                                        t1 = t1.min(ta.max(tb));
+                                    }
+                                    t0 <= t1
+                                };
                                 let may = sh.dirs.near(un, lim);
                                 for i in 0..words {
                                     // (sub_pp is a power of two: only an entry's single word is not whole)
                                     let rest = !g.owed.bits[k * words + i] & all & may.map_or(u64::MAX, |m| m[i]);
                                     ones(rest, |b| {
                                         let b = 64 * i + b as usize;
-                                        if sh.dirs.cones[b].near(un, lim, sl, cl) && meets(&sh.dirs.runs[b]) {
+                                        let c = &sh.dirs.cones[b];
+                                        if c.near(un, lim, sl, cl) && close(c.ax, c.half) && meets(&sh.dirs.runs[b]) {
                                             g.owed.add(k, b);
                                             open -= 1;
                                             heat(&mut g.hot, &mut g.is_hot, k as u32);
@@ -988,6 +1003,7 @@ impl Lod {
         let nls = self.nls;
         let cap = budget.unwrap_or(u64::MAX);
         let share = |x: u64, num: u64, den: u64| (x as u128 * num as u128 / den.max(1) as u128) as u64;
+        let again = self.near_next.is_some();
         let (near_list, near_n) = self.near_fields(stamp, rate, vis, bases, (share(cap, NEAR_SHARE.0, NEAR_SHARE.1) / NEAR_COST) as usize, pace).await;
         // (the others' shares are of what the near fields leave, so together they can't take all of it)
         let near_work = near_n as u64 * NEAR_COST;
@@ -1017,17 +1033,18 @@ impl Lod {
         };
         let (clocks, tick_new) = (&self.clock, &self.tick_new);
         for (i, (g, d)) in self.grids.iter_mut().zip(&mut due).enumerate() {
-            for l in [&mut d.new, &mut d.pend] {
-                l.clear();
-            }
             let clock = clocks[i];
+            d.new.clear();
+            if !again {
+                d.pend.clear();
+            }
             if turned {
                 g.act[..g.n_act].iter().for_each(|&k| heat(&mut g.hot, &mut g.is_hot, k));
             }
             // (those still waiting stay; one no longer active comes back when it is again)
             let mut hot = std::mem::take(&mut g.hot);
-            let mut stay = 0;
-            for j in 0..hot.len() {
+            let mut stay = if again { hot.len() } else { 0 };
+            for j in stay..hot.len() {
                 if j % STEP == STEP - 1 {
                     pace.tick().await;
                 }
@@ -1151,7 +1168,7 @@ impl Lod {
                 g.pend[((e >> 2) / g.upl) as usize] = false;
                 g.upd[(e >> 2) as usize] = self.clock[i];
             }
-            slices[i].extend_from_slice(&l[..take * upl]);
+            slices[i].extend(l.drain(..take * upl));
             used += take as u64 * c;
         }
         // the wake lists share what is left in proportion to their demand: every level's changes keep moving (a bounce
@@ -1699,6 +1716,28 @@ pub mod tests {
             }
             assert!(listed < 4 * hold, "r {r}: {listed} listed for {hold}");
         }
+    }
+
+    /// Lists made ahead look through the changed probes once, and are those made one by one.
+    #[test]
+    fn lists_ahead_are_the_same() {
+        let (mut a, mut b, mut subs, mut waited) = (two_levels(), two_levels(), 0, 0);
+        for f in 0..60u32 {
+            for l in [&mut a, &mut b] {
+                if f % 4 == 0 {
+                    now(l.update_active([0.3 * (f / 4 % 4) as f32, 0.0, 0.0], [0.1, 0.4][f as usize / 4 % 2], &Pace::free()));
+                    now(l.mark_moved(&[mover(0.005 * f as f32)], &Pace::free()));
+                }
+            }
+            a.ahead = 3 - f as usize % 4;
+            // (a budget too small for a near field: those are picked by their age at a batch's first list)
+            let [wa, wb] = [&mut a, &mut b].map(|l| now(l.schedule(0, 16.0, 0, &[0, 10], Some(200), &Pace::free())));
+            assert_eq!((wa.near.1, wb.near.1), (0, 0));
+            assert_eq!((&wa.seg, &wa.sub, &wa.wake, &wa.list), (&wb.seg, &wb.sub, &wb.wake, &wb.list), "frame {f}");
+            subs += wa.sub.iter().map(|s| s.1).sum::<u32>();
+            waited += a.grids.iter().flat_map(|g| &g.pend).filter(|&&p| p).count();
+        }
+        assert!(subs > 0 && waited > 0, "{subs} moved sub-units ran, {waited} probes waited");
     }
 
     /// Lists made ahead share the pick of the first: the longest overdue near fields first, each once.

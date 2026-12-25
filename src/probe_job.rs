@@ -107,6 +107,16 @@ pub struct Batch {
     pub parts: [f64; 5],
 }
 
+impl Batch {
+    /// How many lists the next job makes, when this one took `frames`: one for each of them, but no more than take it as
+    /// long as its other parts, so a slow job isn't made slower still by lists for the frames it lasts.
+    pub fn next_lists(&self, frames: usize) -> usize {
+        let [rest @ .., lists] = self.parts;
+        let most = rest.iter().sum::<f64>() * self.lists.len() as f64 / lists.max(1e-6);
+        frames.min(most as usize).clamp(1, MAX_LISTS)
+    }
+}
+
 /// A buffer the rings' data lives in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Dst {
@@ -453,6 +463,18 @@ pub mod tests {
             let at: Vec<(Dst, u64, usize)> = w.copies.iter().map(|(d, o, r)| (*d, *o, r.len())).collect();
             assert_eq!(at, [(Dst::Pn, 48, 48), (Dst::Pos(0), 48, 48), (Dst::Pn, 18 * 16, 48), (Dst::Index, 109 * 4, 32 * 4), (Dst::Links, 3 * 64, 64)]);
         }
+    }
+
+    #[test]
+    fn lists_take_at_most_half_a_job() {
+        let b = |n: usize, rest: f64, lists: f64| Batch { lists: (0..n).map(|_| LodWork::default()).collect(), parts: [0.0, 0.5 * rest, 0.0, 0.5 * rest, lists], ..Default::default() };
+        // 2 ms a list
+        assert_eq!(b(4, 9.0, 8.0).next_lists(20), 4);
+        assert_eq!(b(4, 9.0, 8.0).next_lists(3), 3);
+        assert_eq!(b(1, 0.0, 2.0).next_lists(5), 1);
+        assert_eq!(b(1, 100.0, 2.0).next_lists(50), MAX_LISTS);
+        // (a batch made with LOD off has none)
+        assert_eq!(b(0, 1.0, 0.0).next_lists(1), 1);
     }
 
     /// The slices take part of the time a frame has left, and of a frame that has none a tenth.

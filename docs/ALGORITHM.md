@@ -467,7 +467,7 @@ The lists are made off the frame, by one job at a time on a thread of its own (`
 half of what a frame's other work leaves of the display's period, up to 4 ms, and at least 1 ms or a tenth of the
 frame). A job takes in what happened since the last: probes the rings placed, contribution marks read back, every
 pose the moving objects went through, the camera. It gives back a batch: the rings' buffer writes, and the lists of the
-next frames, as many as the last job took frames (at most 8). A frame runs the next list and never waits for a job; when
+next frames, as many as the last job took frames, but no more than take it as long as its other work (and at most 8). A frame runs the next list and never waits for a job; when
 the lists run out before the next batch is there, they run again, so light goes on settling and probes near a moving
 object go on following it, and the wake lists, which the GPU fills, run every frame either way. Being late is safe:
 - On the web a batch's buffer writes upload over the frames before it is applied, in each at most 28 KB per ms of the
