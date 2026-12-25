@@ -282,14 +282,87 @@ impl Cone {
     }
 }
 
-/// A level's rays as cascade.wgsl traces them (thin rays, CASC_CONE 0): per texel (row-major, slice u holding texels
-/// [u span, (u + 1) span)) its direction; per slice and per sub-unit the cone holding their directions.
+/// A level's rays as cascade.wgsl traces them (thin rays, CASC_CONE 0), over [start, end).
 struct Shell {
     start: f32,
     end: f32,
-    dirs: Vec<[f32; 3]>,
+    dirs: Arc<Dirs>,
+}
+
+/// The directions of an r × r octahedral map, by sub-unit (a run of SUB_TEXELS texels, row-major).
+struct Dirs {
+    /// per sub-unit its directions' x, y and z, and the cone holding them
+    runs: Vec<[[f32; SUB_TEXELS as usize]; 3]>,
     cones: Vec<Cone>,
-    sub_cones: Vec<Cone>,
+    /// per cell of a NEAR_CELLS² octahedral map and step of an angle up to a right one (NEAR_STEPS): a bit per sub-unit
+    /// that may hold a direction within that angle of one in the cell, in `words` words
+    near: Vec<u64>,
+    words: usize,
+}
+
+const NEAR_CELLS: usize = 16;
+const NEAR_STEPS: usize = 16;
+
+impl Dirs {
+    fn new(r: u32) -> Self {
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        // the cone holding a run of directions: their mean's axis, the largest angle from it
+        let cone = |sl: &[[f32; 3]], more: f32| {
+            let m = sl.iter().fold([0.0; 3], |a, w| [a[0] + w[0], a[1] + w[1], a[2] + w[2]]);
+            let l = dot(m, m).sqrt();
+            if l < 1e-3 * sl.len() as f32 {
+                return Cone::new([0.0, 0.0, 1.0], std::f32::consts::PI);
+            }
+            let ax = [m[0] / l, m[1] / l, m[2] / l];
+            Cone::new(ax, sl.iter().map(|w| dot(ax, *w).clamp(-1.0, 1.0).acos()).fold(0.0, f32::max) + more)
+        };
+        let at = |x: u32| (x as f32 + 0.5) / r as f32 * 2.0 - 1.0;
+        let dirs: Vec<[f32; 3]> = (0..r * r).map(|j| oct_dec([at(j % r), at(j / r)])).collect();
+        let runs = dirs.chunks(SUB_TEXELS as usize).map(|c| std::array::from_fn(|a| std::array::from_fn(|i| c[i][a]))).collect();
+        let cones: Vec<Cone> = dirs.chunks(SUB_TEXELS as usize).map(|c| cone(c, 1e-4)).collect();
+        let words = cones.len().div_ceil(64);
+        let mut near = vec![0u64; NEAR_CELLS * NEAR_CELLS * NEAR_STEPS * words];
+        for (c, of) in near.chunks_mut(NEAR_STEPS * words).enumerate() {
+            // the cell's directions: a grid of them over it, its edges included, and what lies between those (at most
+            // half a step of 1/32 along each axis of the map, which stretches lengths by less than 3)
+            let p = |i: usize, k: usize| (i as f32 + k as f32 / 4.0) / NEAR_CELLS as f32 * 2.0 - 1.0;
+            let grid: Vec<[f32; 3]> = (0..25).map(|k| oct_dec([p(c % NEAR_CELLS, k % 5), p(c / NEAR_CELLS, k / 5)])).collect();
+            let cell = cone(&grid, 0.07);
+            for (b, s) in cones.iter().enumerate() {
+                let gap = dot(cell.ax, s.ax).clamp(-1.0, 1.0).acos() - cell.half - s.half;
+                let first = (gap.max(0.0) / STEP_ANGLE) as usize;
+                for m in of.chunks_mut(words).skip(first) {
+                    m[b / 64] |= 1 << (b % 64);
+                }
+            }
+        }
+        Self { runs, cones, near, words }
+    }
+
+    /// The sub-units that may hold a direction within `lim` of u.
+    fn near(&self, u: [f32; 3], lim: f32) -> Option<&[u64]> {
+        // (beyond a right angle: any)
+        if lim > std::f32::consts::FRAC_PI_2 {
+            return None;
+        }
+        let cell = oct_enc(u).map(|e| (((e + 1.0) * 0.5 * NEAR_CELLS as f32) as usize).min(NEAR_CELLS - 1));
+        let i = (cell[1] * NEAR_CELLS + cell[0]) * NEAR_STEPS + ((lim / STEP_ANGLE) as usize).min(NEAR_STEPS - 1);
+        Some(&self.near[i * self.words..(i + 1) * self.words])
+    }
+}
+
+/// `Dirs::near`'s angle step: step i is for angles up to (i + 1) of them.
+const STEP_ANGLE: f32 = std::f32::consts::FRAC_PI_2 / NEAR_STEPS as f32;
+
+/// Octahedral map: unit direction -> e in [-1, 1]² (oct_dec's inverse).
+fn oct_enc(v: [f32; 3]) -> [f32; 2] {
+    let l = v[0].abs() + v[1].abs() + v[2].abs();
+    let (x, y) = (v[0] / l, v[1] / l);
+    if v[2] >= 0.0 {
+        return [x, y];
+    }
+    let s = |x: f32| if x >= 0.0 { 1.0 } else { -1.0 };
+    [(1.0 - y.abs()) * s(x), (1.0 - x.abs()) * s(y)]
 }
 
 /// Octahedral map (common.wgsl oct_dec): e in [-1, 1]² -> unit direction.
@@ -552,29 +625,20 @@ impl Lod {
 
     /// Per entry its interval [start, end) and octahedral resolution r (solver.rs CascadeInfo), for `mark_moved`.
     pub fn set_shells(&mut self, sh: &[(f32, f32, u32)]) {
-        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let dir = |x: u32, y: u32, n: u32| oct_dec([(x as f32 + 0.5) / n as f32 * 2.0 - 1.0, (y as f32 + 0.5) / n as f32 * 2.0 - 1.0]);
-        for (e, &(start, end, r)) in sh.iter().enumerate() {
-            let dirs: Vec<[f32; 3]> = (0..r * r).map(|j| dir(j % r, j / r, r)).collect();
-            let g = &mut self.grids[e];
-            let span = (r * r / g.upl) as usize;
-            assert!(span % SUB_TEXELS as usize == 0, "r = {r}: a slice holds whole sub-units");
-            // the cone holding a run of directions: their mean's axis, the largest angle from it
-            let cone = |sl: &[[f32; 3]]| {
-                let m = sl.iter().fold([0.0; 3], |a, w| [a[0] + w[0], a[1] + w[1], a[2] + w[2]]);
-                let l = dot(m, m).sqrt();
-                if l < 1e-3 * sl.len() as f32 {
-                    return Cone::new([0.0, 0.0, 1.0], std::f32::consts::PI);
+        let mut maps: Vec<(u32, Arc<Dirs>)> = vec![];
+        for (g, &(start, end, r)) in self.grids.iter_mut().zip(sh) {
+            assert!(r * r / g.upl % SUB_TEXELS == 0, "r = {r}: a slice holds whole sub-units");
+            let dirs = match maps.iter().find(|m| m.0 == r) {
+                Some(m) => m.1.clone(),
+                None => {
+                    maps.push((r, Arc::new(Dirs::new(r))));
+                    maps.last().unwrap().1.clone()
                 }
-                let ax = [m[0] / l, m[1] / l, m[2] / l];
-                Cone::new(ax, sl.iter().map(|w| dot(ax, *w).clamp(-1.0, 1.0).acos()).fold(0.0, f32::max) + 1e-4)
             };
-            let cones = dirs.chunks(span).map(cone).collect();
-            let sub_cones = dirs.chunks(SUB_TEXELS as usize).map(cone).collect();
             g.sub_pp = r * r / SUB_TEXELS;
             g.ut = r * r / g.upl;
             g.owed = Owed::new(g.pos.len(), g.sub_pp as usize);
-            g.shell = Some(Shell { start, end, dirs, cones, sub_cones });
+            g.shell = Some(Shell { start, end, dirs });
         }
     }
 
@@ -597,9 +661,8 @@ impl Lod {
         let mut near: Vec<&MovedPose> = vec![];
         for g in &mut self.grids {
             let Some(sh) = &g.shell else { continue };
-            let upl = g.upl as usize;
-            let sps = g.sub_pp as usize / upl;
-            let nt = SUB_TEXELS as usize;
+            let words = g.owed.words;
+            let all = u64::MAX >> (words as u32 * 64 - g.sub_pp);
             // chunks within reach of any sphere from the rays' ends (probes lie within their cells), each scanned once
             let reach = sh.end + MOVED_TOL + g.s;
             let base: [i64; 3] = std::array::from_fn(|a| chunk_at(g.min[a], g.org[a], g.cs) - 1);
@@ -671,36 +734,39 @@ impl Lod {
                                 let lim = if d > rr { (rr / d).asin() } else { pi };
                                 let (sl, cl) = lim.sin_cos();
                                 let un = if d > 0.0 { [v[0] / d, v[1] / d, v[2] / d] } else { [0.0, 0.0, 1.0] };
-                                // the ray over [start, end] meets the sphere and the box (slabs)
-                                let test = |j: usize| {
-                                    let w = sh.dirs[j];
-                                    let r1 = axpy(v, w, dot(v, w).clamp(sh.start, sh.end));
-                                    if dot(r1, r1) >= rr * rr {
+                                // whether one of a sub-unit's rays over [start, end] meets the sphere and the box (slabs)
+                                let meets = |[x, y, z]: &[[f32; SUB_TEXELS as usize]; 3]| {
+                                    let mut ball = 0;
+                                    for i in 0..x.len() {
+                                        let w = [x[i], y[i], z[i]];
+                                        let r1 = axpy(v, w, dot(v, w).max(sh.start).min(sh.end));
+                                        ball |= ((dot(r1, r1) < rr * rr) as u32) << i;
+                                    }
+                                    if ball == 0 {
                                         return false;
                                     }
-                                    let (mut t0, mut t1) = (sh.start, sh.end);
-                                    for a in 0..3 {
-                                        let wa = dot(w, m.ax[a]);
-                                        if wa.abs() < 1e-8 {
-                                            if o[a].abs() > he[a] {
-                                                return false;
-                                            }
-                                            continue;
+                                    let mut slabs = 0;
+                                    for i in 0..x.len() {
+                                        let w = [x[i], y[i], z[i]];
+                                        let (mut t0, mut t1) = (sh.start, sh.end);
+                                        for a in 0..3 {
+                                            // (along the slab: infinities of one sign outside it, of both inside)
+                                            let inv = 1.0 / dot(w, m.ax[a]);
+                                            let (ta, tb) = ((-he[a] - o[a]) * inv, (he[a] - o[a]) * inv);
+                                            t0 = t0.max(ta.min(tb));
+                                            t1 = t1.min(ta.max(tb));
                                         }
-                                        let (ta, tb) = ((-he[a] - o[a]) / wa, (he[a] - o[a]) / wa);
-                                        t0 = t0.max(ta.min(tb));
-                                        t1 = t1.min(ta.max(tb));
+                                        slabs |= ((t0 <= t1) as u32) << i;
                                     }
-                                    t0 <= t1
+                                    ball & slabs != 0
                                 };
-                                for su in 0..upl {
-                                    let rest = !g.owed.range(k, su * sps, sps) & (u64::MAX >> (64 - sps));
-                                    if rest == 0 || !sh.cones[su].near(un, lim, sl, cl) {
-                                        continue;
-                                    }
-                                    ones(rest, |i| {
-                                        let b = su * sps + i as usize;
-                                        if sh.sub_cones[b].near(un, lim, sl, cl) && (b * nt..(b + 1) * nt).any(test) {
+                                let may = sh.dirs.near(un, lim);
+                                for i in 0..words {
+                                    // (sub_pp is a power of two: only an entry's single word is not whole)
+                                    let rest = !g.owed.bits[k * words + i] & all & may.map_or(u64::MAX, |m| m[i]);
+                                    ones(rest, |b| {
+                                        let b = 64 * i + b as usize;
+                                        if sh.dirs.cones[b].near(un, lim, sl, cl) && meets(&sh.dirs.runs[b]) {
                                             g.owed.add(k, b);
                                             open -= 1;
                                             heat(&mut g.hot, &mut g.is_hot, k as u32);
@@ -1604,6 +1670,35 @@ pub mod tests {
             }
         }
         assert!(subs > 0, "the object reaches some sub-unit");
+    }
+
+    /// The table of the sub-units about a direction leaves out none whose cone comes within the angle, and few others.
+    #[test]
+    fn near_directions_miss_none() {
+        let mut seed = 5u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        for r in [4, 8, 16, 32, 64] {
+            let d = Dirs::new(r);
+            let (mut hold, mut listed) = (0, 0);
+            for _ in 0..4000 {
+                let u = oct_dec([2.0 * rnd() - 1.0, 2.0 * rnd() - 1.0]);
+                assert!(oct_dec(oct_enc(u)).iter().zip(u).all(|(a, b)| (a - b).abs() < 1e-5));
+                let lim = rnd() * rnd() * std::f32::consts::FRAC_PI_2;
+                let m = d.near(u, lim).unwrap();
+                for (b, c) in d.cones.iter().enumerate() {
+                    let on = m[b / 64] >> (b % 64) & 1 != 0;
+                    if c.near(u, lim, lim.sin(), lim.cos()) {
+                        assert!(on, "r {r}: sub-unit {b} about {u:?} within {lim}");
+                        hold += 1;
+                    }
+                    listed += on as u32;
+                }
+            }
+            assert!(listed < 4 * hold, "r {r}: {listed} listed for {hold}");
+        }
     }
 
     /// Lists made ahead share the pick of the first: the longest overdue near fields first, each once.
