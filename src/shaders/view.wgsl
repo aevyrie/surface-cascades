@@ -867,7 +867,7 @@ fn dl_corner_fac(C: DlCorners, i: u32) -> f32 {
 }
 // A pixel's direct light (dl_fill_main): each light's irradiance and highlight in one visit, through the
 // factor of the pixel's corners. A light whose factor is 0 adds nothing and isn't evaluated, but for the highlight of
-// a rectangle whose centre is below the horizon (spec_rect). Lights no corner knows that reach the pixel (the corners
+// a rectangle whose centre is below the horizon (spec_rect). Lights no corner (nor the grid's, in a refined cell) knows that reach the pixel (the corners
 // lie on surfaces facing away from them: a sliver beside an edge, the last rows of the screen) are visited again with
 // the probes' factors, as weak lights take them; unshadowed on a rigid mover or where no probe covers p.
 struct DlOut { E: vec3f, S: vec3f }
@@ -885,9 +885,9 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
     g_lobe_t = select(0., lobe_t_end(p + n * g_bias, mat.rough), !DIRECT_ONLY && frame.gi != 0u);
     S = spec_surf(n, V, mix(vec3f(.04), mat.alb, mat.metal), mat.rough);
   }
-  var C = dl_corners(px, p, n, dl_refined(px));
+  let at = dl_refined(px); var C = dl_corners(px, p, n, at);
   var miss = 0u; let nl = min(frame.num_lights, MAX_LIGHTS);
-  for (var t = 0u; t < 2u; t++) {
+  for (var t = 0u; t < 3u; t++) {
     let todo = select(miss, ALL_SLOTS, t == 0u); miss = 0u;
     for (var i = 0u; i < nl; i++) {
       let f = dl_corner_fac(C, i);
@@ -919,6 +919,8 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
       if (spec) { g_dl.S += spec_rect(S, p, i, g_dl_sh); }
     }
     if (miss == 0u) { break; }
+    // what a refined cell's samples don't know, the grid's corners may
+    if (t == 0u && at != 0u) { C = dl_corners(px, p, n, 0u); continue; }
     // one corner that knows every light, with the probes' factors
     C.b = vec4f(1., 0., 0., 0.); C.m = vec4u(ALL_SLOTS);
     var g = Words(); for (var v = 0u; v < S_VEC; v++) { g[v] = vec4u(0xffffffffu); }
@@ -1127,16 +1129,17 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
   }
   sharp &= any_m; if (sharp == 0u) { return; }
   // what each adds, at the first own corner that knows it
-  var tot = 0.; var lum = array<f32, S_SLOTS>();
+  var tot = 0.; var all = 0.; var lum = array<f32, S_SLOTS>();
   for (var b = any_m; b != 0u; b &= b - 1u) {
     let i = firstTrailingBit(b); let on = ((m >> vec4u(i)) & vec4u(1u)) != vec4u(0u);
     let j = select(select(select(3u, 2u, on.z), 1u, on.y), 0u, on.x); let q = vec2i(c0 + vec2u(j & 1u, j >> 1u) * s);
     let p = textureLoad(gb_pos, q, 0).xyz; let n = textureLoad(gb_nrm, q, 0).xyz; g_bias = px_bias(p, n);
-    lum[i] = dl_lum(dl_lit(i, p, n, p + n * px_lift())); tot += lum[i] * hi[i / 4u][i & 3u];
+    lum[i] = dl_lum(dl_lit(i, p, n, p + n * px_lift())); tot += lum[i] * hi[i / 4u][i & 3u]; all += lum[i];
   }
-  var todo = 0u;
+  // (not the weak ones, whose factors are the probes', as dl_march has it)
+  let cut = DL_EDGE_LUM * tot; let weak = vu.dl.x * all / f32(countOneBits(any_m)); var todo = 0u;
   for (var b = sharp; b != 0u; b &= b - 1u) {
-    let i = firstTrailingBit(b); if (lum[i] * (hi[i / 4u][i & 3u] - lo[i / 4u][i & 3u]) > DL_EDGE_LUM * tot) { todo |= 1u << i; }
+    let i = firstTrailingBit(b); if (lum[i] > weak && lum[i] * (hi[i / 4u][i & 3u] - lo[i / 4u][i & 3u]) > cut) { todo |= 1u << i; }
   }
   if (todo == 0u) { return; }
   let e = atomicAdd(&edges[0], 1u);
