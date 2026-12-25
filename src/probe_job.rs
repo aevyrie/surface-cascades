@@ -11,9 +11,9 @@
 use crate::job::Pace;
 use crate::linker::ParentLink;
 use crate::lod::{Lod, LodWork, MovedPose, mark_words};
+use crate::rings::RingUpdate;
 use bevy::math::{IVec3, Vec3};
 use bevy::platform::time::Instant;
-use std::sync::Arc;
 
 /// The most frames of work lists in one batch.
 pub const MAX_LISTS: usize = 8;
@@ -21,31 +21,9 @@ pub const MAX_LISTS: usize = 8;
 /// The job's time per frame on the web, whose build has no thread for it (ms).
 pub const SLICE_MS: f64 = 1.0;
 
-/// A change of the probe rings (rings.rs): complete in itself (positions, index and links agree once all of it is
-/// applied), applied in the order made, none left out.
-#[derive(Default)]
-pub struct RingUpdate {
-    pub entries: Vec<EntryUpdate>,
-}
-
-/// One level entry's part of a RingUpdate, its window as after it. Lists sorted by slot or cell, without repeats.
-pub struct EntryUpdate {
-    pub e: usize,
-    pub min: Vec3,
-    pub torus: IVec3,
-    pub lattice: (IVec3, IVec3),
-    /// changed slots: position (rings::FAR once free), normal
-    pub slots: Vec<(u32, Vec3, Vec3)>,
-    /// changed cells of the index: slot, or -1
-    pub cells: Vec<(u32, i32)>,
-    pub links: Vec<(u32, crate::linker::ParentLink)>,
-    /// slots that took in a cell, and whether each holds the same probe it last held
-    pub fresh: Vec<(u32, bool)>,
-}
-
 /// What a job works from, gathered by the frames since the last.
 pub struct Order {
-    pub rings: Vec<Arc<RingUpdate>>,
+    pub rings: Vec<RingUpdate>,
     /// the stacks' selection boxes (solver.rs ring_edges), and per entry the box whose probes serve only as parents
     pub edges: Edges,
     pub inner: Vec<Option<([f32; 3], [f32; 3])>>,
@@ -239,7 +217,7 @@ impl State {
 
     /// Takes the ring updates into the schedule and the entries' data, and lists the writes that bring the GPU there:
     /// runs of what changed, merged across small gaps (which rewrite what the GPU holds: fewer, larger writes).
-    async fn follow(&mut self, rings: &[Arc<RingUpdate>], pace: &Pace) -> Writes {
+    async fn follow(&mut self, rings: &[RingUpdate], pace: &Pace) -> Writes {
         let mut w = Writes::default();
         let n = self.rings.len();
         // per entry: changed slots, cells, links
@@ -335,7 +313,7 @@ mod tests {
     fn order(stamp: u32, lists: usize) -> Order {
         let p = Vec3::new(0.15, 0.15, 0.05);
         let link = ParentLink { idx: [2, -1, -1, -1, -1, -1, -1, -1], ..Default::default() };
-        let en = EntryUpdate {
+        let en = crate::rings::EntryUpdate {
             e: 0,
             min: Vec3::ZERO,
             torus: IVec3::X,
@@ -346,7 +324,7 @@ mod tests {
             fresh: vec![(3, false), (5, true)],
         };
         Order {
-            rings: vec![Arc::new(RingUpdate { entries: vec![en] })],
+            rings: vec![RingUpdate { cam: Vec3::ZERO, entries: vec![en] }],
             edges: Default::default(),
             inner: vec![None, None],
             marks: Some(vec![0x5555_5555, 0, 5, 2, 1]),

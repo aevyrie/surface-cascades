@@ -11,7 +11,7 @@
 //! - probe data: 5 `vec4f` per global probe (cosine irradiance, ΣL dω, ΣL d dω = L1 SH); read (previous frame)
 //!   by the cascade passes for bounce light.
 
-use crate::probe_job::{Batch, Dst, EntryUpdate, Order, RingEntry, RingUpdate, State, Trails, merge_marks};
+use crate::probe_job::{Batch, Dst, Order, RingEntry, State, Trails, merge_marks};
 use bevy::math::Vec3;
 use crate::gpu_util::*;
 use crate::linker::ParentLink;
@@ -395,9 +395,8 @@ pub struct LodParams {
 }
 
 /// The frame's CPU budget for the work a camera move brings in, when the caller budgets it (the viewer, benchmarks):
-/// nominal ms on one thread, times the worker threads, shared by the probe rings' snaps (first) and the clipmap's
-/// dense-sample refinement (the rest). Counted in work (cells, bricks) at nominal costs, so the same camera path does
-/// the same work on a machine whatever its timing.
+/// nominal ms on one thread, times the worker threads, for the clipmap's bricks and their refinement. Counted in work
+/// (bricks) at nominal costs, so the same camera path does the same work on a machine whatever its timing.
 pub const FRAME_CPU_MS: f64 = 4.0;
 
 pub struct CascadeGpu {
@@ -520,7 +519,7 @@ pub struct Solver {
     at: usize,
     ready: Option<Batch>,
     /// for the next job: ring updates, read-back marks, where the moving objects were
-    ring_updates: Vec<std::sync::Arc<RingUpdate>>,
+    ring_updates: Vec<crate::rings::RingUpdate>,
     marks: Option<Vec<u32>>,
     trails: Trails,
     /// the last LOD frame's number (the contribution marks'), and the newest one read back
@@ -542,17 +541,14 @@ pub struct Solver {
     /// primary-hit normal offset into the GI field, and primary ray length
     pub bias: f32,
     pub t_max: f32,
-    /// probe rings (rings.rs): windows follow the camera; the CPU distance snaps the cells they take in
-    pub rings: crate::rings::RingSet,
-    cpu_sdf: Option<crate::snapper::Geometry>,
+    /// probe rings (rings.rs): the job that moves their windows with the camera, and where their boxes lie
+    rings: crate::rings::RingJob,
+    boxes: crate::rings::Boxes,
     lx: EntriesUniform,
     entries_u: wgpu::Buffer,
     pn_buf: wgpu::Buffer,
     /// first global probe above the base levels (every stack's level 0 comes first)
     near_base: u32,
-    /// camera of the last ring update
-    rings_cam: Option<[f32; 3]>,
-    rings_view: Option<crate::rings::View>,
 }
 
 impl Solver {
@@ -657,7 +653,7 @@ impl Solver {
             lx.hi[e] = [hi.x, hi.y, hi.z, 0];
         }
         lx.st = [nls as i32, rings.stacks() as i32, n_base, 0];
-        let ring_box = ring_edges(&rings, bevy::math::Vec3::from_array(init.cam));
+        let ring_box = ring_edges(&rings.boxes, bevy::math::Vec3::from_array(init.cam));
         lx.ring_lo = ring_box.0;
         lx.ring_hi = ring_box.1;
         let max_bind = device.limits().max_storage_buffer_binding_size as u64;
@@ -1079,27 +1075,21 @@ impl Solver {
             static_lights,
             bias,
             t_max: (diag * 1.5).max(30.0),
-            rings,
-            cpu_sdf: init.cpu_sdf.lock().unwrap().take(),
+            boxes: rings.boxes,
+            rings: crate::rings::RingJob::new(rings, init.cpu_sdf.lock().unwrap().take().expect("solver built once per init"), init.info.iter().map(|c| c.r as u64 * c.r as u64).collect()),
             lx,
             entries_u,
             pn_buf: pos,
             near_base,
-            rings_cam: None,
-            rings_view: None,
         }
     }
 
     /// A frame's first step for the probes: looks whether the running job is done (on the web, runs it for a slice;
-    /// `sync`: waits), and if this frame's `prepare` can start the next one, moves the stacks' windows with the camera
-    /// for it (rings.rs).
-    /// `us`: the nominal CPU µs the rings' snaps may take this frame (None: every cell they took in); the probes they
-    /// give take their texels from half the frame's probe work (`work`), the coarsest levels' first (rings.rs `follow`).
-    /// Returns the nominal µs taken.
-    pub fn follow_rings(&mut self, cam: [f32; 3], view: Option<crate::rings::View>, us: Option<f64>, work: u32, sync: bool) -> f64 {
+    /// `sync`: waits), sends the rings after the camera, and if this frame's `prepare` can start the next job, takes an
+    /// update of theirs for it (`sync`: all, until they are there). `work`: the frame's probe work in texels; an
+    /// update's new probes, which all trace in the frame that applies it, take at most half.
+    pub fn follow_rings(&mut self, cam: [f32; 3], view: Option<crate::rings::View>, work: u32, sync: bool) {
         self.cpu_ms.clear();
-        self.rings.snapped = (0.0, 0);
-        self.rings.ms = [0.0; 3];
         // the resets encode ran are done; ones it did not run (pipelines not ready) stay listed
         if self.reset_ran.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.reset_pending.clear();
@@ -1115,25 +1105,26 @@ impl Solver {
         self.cpu_ms.push(("job slice", t0.elapsed().as_secs_f64() * 1e3));
         let spent = self.at >= self.batch.lists.len();
         self.start = self.state.is_some() && if sync { spent && self.ready.is_none() } else { spent || self.ready.is_none() };
-        if !self.start || self.rings.single || (self.rings_cam == Some(cam) && self.rings_view == view && !self.rings.pending()) {
-            return 0.0;
+        let (cam, texels) = (Vec3::from_array(cam), work as u64 / 2);
+        let t0 = bevy::platform::time::Instant::now();
+        if sync {
+            if self.start {
+                self.ring_updates.extend(self.rings.settle(cam, view, texels));
+            }
+        } else {
+            self.rings.follow(cam, view, texels);
+            self.rings.poll(crate::probe_job::SLICE_MS);
+            if self.start {
+                self.ring_updates.extend(self.rings.take());
+            }
         }
-        self.rings_cam = Some(cam);
-        self.rings_view = view;
-        let Some(geo) = &self.cpu_sdf else { return 0.0 };
-        let probe_texels: Vec<u64> = self.cascades.iter().map(|c| c.info.r as u64 * c.info.r as u64).collect();
-        let budget = us.map(|us| crate::rings::SnapBudget { us, texels: work as u64 / 2, probe_texels: &probe_texels });
-        let (moved, relinked) = self.rings.follow(geo, Vec3::from_array(cam), view, budget);
-        if !moved.is_empty() || !relinked.is_empty() {
-            self.ring_updates.push(std::sync::Arc::new(ring_update(&mut self.rings, &moved, &relinked)));
-        }
-        self.rings.snapped.0
+        self.cpu_ms.push(("ring slice", t0.elapsed().as_secs_f64() * 1e3));
     }
 
     /// Starts the next job, whose lists are for `lists` frames from the one numbered `first` on.
     fn start_job(&mut self, lp: &LodParams, first: u32, lists: usize) {
-        let edges = ring_edges(&self.rings, Vec3::from_array(lp.cam));
-        let nls = self.rings.nls;
+        let edges = ring_edges(&self.boxes, Vec3::from_array(lp.cam));
+        let nls = self.boxes.nls;
         let order = Order {
             rings: std::mem::take(&mut self.ring_updates),
             inner: (0..self.cascades.len()).map(|e| (e >= nls).then(|| inner_box(&edges, self.lx.c[e][0], e / nls))).collect(),
@@ -1628,9 +1619,9 @@ impl Solver {
 }
 
 /// Per ring stack: the selection box faces (open faces ±1e9), w = the crossfade band.
-fn ring_edges(rings: &crate::rings::RingSet, cam: bevy::math::Vec3) -> ([[f32; 4]; MAXST], [[f32; 4]; MAXST]) {
+fn ring_edges(rings: &crate::rings::Boxes, cam: bevy::math::Vec3) -> ([[f32; 4]; MAXST], [[f32; 4]; MAXST]) {
     let (mut lo, mut hi) = ([[0.0; 4]; MAXST], [[0.0; 4]; MAXST]);
-    for j in 0..rings.stacks() {
+    for j in 0..rings.stacks {
         let (l, h, band) = rings.sel_box(j, cam);
         lo[j] = [l.x, l.y, l.z, band];
         hi[j] = [h.x, h.y, h.z, band];
@@ -1644,33 +1635,6 @@ fn inner_box((lo, hi): &crate::probe_job::Edges, s: f32, j: usize) -> ([f32; 3],
     let (lo, hi) = (lo[j - 1], hi[j - 1]);
     let m = lo[3] + 2.0 * s;
     ([lo[0] + m, lo[1] + m, lo[2] + m], [hi[0] - m, hi[1] - m, hi[2] - m])
-}
-
-/// What `RingSet::follow` changed: the entries that moved or took in cells (`moved`, with the slots that did), and those
-/// relinked.
-fn ring_update(rings: &mut crate::rings::RingSet, moved: &[(usize, Vec<u32>)], relinked: &[usize]) -> RingUpdate {
-    let mut es: Vec<usize> = moved.iter().map(|m| m.0).chain(relinked.iter().copied()).collect();
-    es.sort_unstable();
-    es.dedup();
-    let entries = es.into_iter().map(|e| {
-        let en = &mut rings.entries[e];
-        let (slots, cells) = en.take_dirty();
-        let (links, kept) = (en.take_dirty_links(), en.take_kept());
-        let mut fresh = moved.iter().find(|m| m.0 == e).map_or(vec![], |m| m.1.clone());
-        fresh.sort_unstable();
-        let en = &rings.entries[e];
-        EntryUpdate {
-            e,
-            min: rings.min(e),
-            torus: en.torus(),
-            lattice: rings.lattice(e),
-            slots: slots.iter().map(|&k| (k, en.pos[k as usize], en.nrm[k as usize])).collect(),
-            cells: cells.iter().map(|&c| (c, en.slot_of[c as usize])).collect(),
-            links: links.iter().filter_map(|&k| Some((k, *en.links.get(k as usize)?))).collect(),
-            fresh: fresh.iter().map(|&k| (k, kept.binary_search(&k).is_ok())).collect(),
-        }
-    });
-    RingUpdate { entries: entries.collect() }
 }
 
 /// Which static ids are direct lights (frame.static_lights, lookup.wgsl static_lights(): can a static surface be
