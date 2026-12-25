@@ -190,13 +190,14 @@ mod tests {
         }
     }
 
-    /// Every shader file is in the embedded list, the only copy the web has.
+    /// Release and web builds carry every shader file (a web build has no source tree to fall back on).
+    #[cfg(not(debug_assertions))]
     #[test]
-    fn every_shader_is_embedded() {
-        let list = include_str!("shaders.rs").split("embedded!(").nth(1).unwrap().split(");").next().unwrap();
-        let mut missing: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
-        missing.retain(|f| f.ends_with(".wgsl") && !list.contains(&format!("\"{f}\"")));
-        assert!(missing.is_empty(), "not embedded: {missing:?}");
+    fn every_shader_file_is_embedded() {
+        for e in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders")).unwrap() {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            assert!(!name.ends_with(".wgsl") || super::EMBEDDED.iter().any(|(n, _)| *n == name), "{name} is not in EMBEDDED");
+        }
     }
 
     /// Every shader file and every scene's WGSL passes the lint (browsers reject what it reports).
