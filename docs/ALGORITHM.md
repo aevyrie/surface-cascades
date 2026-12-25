@@ -318,7 +318,7 @@ takes a hit's radiance from that tile and a miss's from the probe's merged radia
 
 The two run on different terms. A probe integrates in the frame any of its slices changes (the GPU queues it as the
 slice runs), so light from beyond start is never late. Its rays are traced only to keep the hits current: a frame
-traces at most 1,024 near fields (`lod.rs` NEAR_TRACES), whatever the scene. New probes come first, in the frame they
+traces at most 512 near fields (`lod.rs` NEAR_TRACES), whatever the scene. New probes come first, in the frame they
 enter, and are the only ones traced beyond that number. Then come the probes whose near field is out of date, because
 their radiance changed since its last trace (known to the CPU from the change marks it reads back, a few frames late)
 or because a moving object reached it: each is due 4 frames after its last trace at the earliest. The rest refresh at 8
