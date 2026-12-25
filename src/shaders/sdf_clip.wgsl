@@ -52,15 +52,17 @@ fn clip_holds(L: i32, p: vec3f) -> bool {
 const CLIP_SLACK: f32 = 40.;   // voxels: both centres' two bricks of drift, and a brick of snapping
 fn clip_level(p: vec3f) -> i32 {
   let nl = i32(su.clip.x);
-  var L = 0;
-  if (nl > 1) {
-    let c = su.clip_lv[0]; let hw = 4. * su.clip.y;
-    let a = abs(p / c.x - c.yzw - hw);
-    L = clamp(i32(ceil(log2(max(max(a.x, max(a.y, a.z)) / (hw - CLIP_SLACK), 1.)))), 0, nl - 1);
-    for (; L > 0; L--) { if (!clip_holds(L - 1, p)) { break; } }
+  let c = su.clip_lv[0]; let hw = 4. * su.clip.y;
+  let a = abs(p / c.x - c.yzw - hw);
+  let G = clamp(i32(ceil(log2(max(max(a.x, max(a.y, a.z)) / (hw - CLIP_SLACK), 1.)))), 0, nl - 1);
+  // one loop (it is inlined into every field read): the level below G tells which way to go on
+  var L = -1; var step = 0;
+  for (var M = max(G - 1, 0); M >= 0 && M < nl; M += step) {
+    let holds = clip_holds(M, p);
+    if (holds) { L = M; }
+    if (step == 0) { step = select(1, -1, holds); } else if (holds != (step < 0)) { break; }
   }
-  for (; L < nl; L++) { if (clip_holds(L, p)) { return L; } }
-  return -1;
+  return L;
 }
 const CLIP_BAND: f32 = 2.;   // clipmap.rs BAND
 // level L's dense read at p: the bound |v| - m (may be negative: no bound) and v's sign
