@@ -57,12 +57,15 @@ struct Gi {
     captured: Vec<String>,
     /// raw per-frame dumps in flight (FrameState::capture_now)
     raw_caps: Vec<(String, wgpu::Buffer, UVec2, u32, std::sync::Arc<std::sync::atomic::AtomicU8>)>,
-    /// benchmarks: the end of the last frame's GPU work, waited for after the next frame is submitted
+    /// benchmarks and timing runs: the end of the last frame's GPU work, waited for after the next frame is submitted
     in_flight: Option<wgpu::SubmissionIndex>,
 }
 
 /// scripted run without a window (set by main before the app starts)
 pub static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--timing` (set by main with HEADLESS): a scripted run paced as the live app is, one frame in flight and a move's CPU
+/// work budgeted. Its readbacks then arrive when the GPU gets to them, so its images can differ from run to run.
+pub static TIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct GiRenderPlugin {
     pub frame: SharedFrame,
@@ -210,9 +213,10 @@ fn prepare_gi(
 
     let st = f.scene_time();
     // The work a move brings in (probe-ring snaps, clipmap dense samples) spread over frames in one CPU budget
-    // (solver::FRAME_CPU_MS), as the viewer does it; scripted runs other than benchmarks do it all on the frame that
-    // needs it (the same frames on any machine).
-    let budgeted = (!HEADLESS.load(std::sync::atomic::Ordering::Relaxed) || f.bench != 0) && !f.budget_off;
+    // (solver::FRAME_CPU_MS), as the viewer does it; scripted runs other than benchmarks and timing runs do it all on the
+    // frame that needs it (the same frames on any machine).
+    let live = !HEADLESS.load(std::sync::atomic::Ordering::Relaxed) || TIMING.load(std::sync::atomic::Ordering::Relaxed);
+    let budgeted = (live || f.bench != 0) && !f.budget_off;
     if *crate::viewer::BUDGET_AB > 0 {
         gi.timer.cpu("ab budget off", f.budget_off as u32 as f64);
     }
@@ -421,13 +425,14 @@ fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Re
             f.capture = None; // tells the main world the file is written
         }
     }
-    // Benchmarks keep one frame in flight: once this frame is submitted, wait for the previous one. The GPU runs this
-    // frame while the CPU updates, extracts, prepares and encodes the next, so the frame interval is the slower of
-    // the two rather than their sum; every frame is still timed, and none queue up behind slow ones.
+    // Benchmarks and timing runs keep one frame in flight: once this frame is submitted, wait for the previous one. The
+    // GPU runs this frame while the CPU updates, extracts, prepares and encodes the next, so the frame interval is the
+    // slower of the two rather than their sum; every frame is still timed, and none queue up behind slow ones.
     // BENCH_PIPELINED=1: no wait (as in interactive use; some frames may go untimed).
     // Other headless runs wait for each frame: with no presentation to throttle them, frames would queue far ahead of
     // the GPU, and scripted shots see the same readback timing on every run.
-    let poll = if gi.frame.bench != 0 && !*BENCH_PIPELINED {
+    let paced = gi.frame.bench != 0 || TIMING.load(std::sync::atomic::Ordering::Relaxed);
+    let poll = if paced && !*BENCH_PIPELINED {
         let end = queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
         match gi.in_flight.replace(end) {
             Some(prev) => wgpu::PollType::Wait { submission_index: Some(prev), timeout: None },

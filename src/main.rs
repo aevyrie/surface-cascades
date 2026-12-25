@@ -55,6 +55,8 @@ struct Args {
     opts: viewer::CliOpts,
     ref_opts: reference::RefOpts,
     vskip: u32,
+    /// --timing: a scripted run paced as the live app is (render.rs TIMING)
+    timing: bool,
     /// --bench all: run every scene's benchmark in turn (child processes)
     bench_all: bool,
     /// the arguments as given
@@ -113,6 +115,7 @@ fn parse_args(raw: Vec<String>) -> Args {
         opts: viewer::CliOpts { frames: 240, ..Default::default() },
         ref_opts: Default::default(),
         vskip: 0,
+        timing: false,
         bench_all: false,
         raw: raw.clone(),
     };
@@ -165,6 +168,7 @@ fn parse_args(raw: Vec<String>) -> Args {
             "--mover-contact" => o.mover_contact = Some(num(&mut it, "--mover-contact")),
             "--lod-hit" => o.lod_hit_c0 = it.next().as_deref() == Some("c0"),
             "--novsync" => a.novsync = true,
+            "--timing" => a.timing = true,
             "--clip-voxel" => a.sdf.clip_voxel = Some(num(&mut it, "--clip-voxel")),
             "--clip-levels" => a.sdf.clip_levels = Some(num(&mut it, "--clip-levels")),
             "--clip-mb" => a.sdf.clip_mb = Some(num(&mut it, "--clip-mb")),
@@ -228,6 +232,7 @@ fn parse_args(raw: Vec<String>) -> Args {
                      [--bake-fields [scene ...]]   (bake the clipmap's per-mesh fields into assets/scenes/fields, exit)\n  \
                      [--shot out.png [--frames n]]   (screenshot after n frames, print GPU timings, exit; a .shots file: a list of shots in one run;
                      --frames n alone: run n frames, print GPU timings, exit)
+                     [--timing]   (scripted runs: paced as the live app, one frame in flight; for frame times, not for image comparisons)\n  \
                      [--headless-res WxH] [--watchdog s]   (scripted runs: output size; seconds without a frame before failing)\n  \
                      [--label name]   (scripted runs: a short name in the GPU queue, default \"<scene> timing\" or \"<scene> render\")",
                     keys.join("|")
@@ -397,10 +402,10 @@ fn gpu_queue(args: &Args) {
         eprintln!("gpu queue: {e}\nscripted runs take the GPU through gpuq (README \"Scripted runs\")");
         std::process::exit(4);
     }
-    // timed runs (benches, PERF_TRACE) run alone; renders judged by their image share the GPU. The name for the
+    // timed runs (benches, --timing, PERF_TRACE) run alone; renders judged by their image share the GPU. The name for the
     // queue's page: --label, or the scene and which of the two it is
     let after = |flag: &str| args.raw.iter().position(|a| a == flag).and_then(|i| args.raw.get(i + 1)).cloned();
-    let timed = args.opts.bench.is_some() || std::env::var_os("PERF_TRACE").is_some();
+    let timed = args.timing || args.opts.bench.is_some() || std::env::var_os("PERF_TRACE").is_some();
     let exclusive = timed || args.opts.shot.is_none();
     let what = if timed { "timing" } else if args.opts.shot.is_some() { "render" } else { "run" };
     let name = after("--label").unwrap_or_else(|| format!("{} {what}", after("--scene").unwrap_or_else(|| "default scene".into())));
@@ -667,6 +672,7 @@ fn run(args: Args, scene: loader::SceneBuild) {
     // throttled by the OS, which stalls the run); the output image is read back offscreen
     let headless = scene.cfg.headless;
     render::HEADLESS.store(headless, std::sync::atomic::Ordering::Relaxed);
+    render::TIMING.store(headless && args.timing, std::sync::atomic::Ordering::Relaxed);
 
     let frame = state::SharedFrame::default();
     let perf = perf::SharedPerf::default();
