@@ -297,6 +297,13 @@ reads the scene's glb (one file per distinct field, however many instances place
 load with its name; natively the app bakes it before it starts, with a warning. `./web/dist.sh` bakes them and ships
 them with the glbs.
 
+**Recordings.** The page asks for what a scene's first frame needs as it opens, while the wasm still downloads: the GPU
+device, the renderer's compute pipelines and the scene's files (`web/early.js`). `node web/record.mjs dist` (the last
+step of `./web/dist.sh`; no GPU) writes each scene's pipelines (`pkg/scenes/<scene>.json`, about 110 KB compressed) and
+its baked fields in one file (`.fields`) by building the scene in the wasm on a stand-in for WebGPU. The renderer asks
+for its device, pipelines and files as it does without them, and is given those already under way; a page without
+recordings (`web/build.sh`), or with settings that may change a shader, makes and fetches them then.
+
 **Deploy.** `.github/workflows/web.yml` builds the site with `./web/dist.sh` (the wasm build and the native field
 bake in parallel jobs) and pushes it to the `web-dist`
 branch on pushes to main that touch `src/`, `web/`, `assets/scenes/` or the Cargo files (a newer push cancels a running build).
@@ -422,8 +429,9 @@ picks a phase.
   pipeline's first use waits for its compile.
   Each compile logs its time; `COLD_SHADERS=1` bypasses the driver's shader cache, so the times are those of a first
   run (`COLD_SHADERS=<tag>`: bypasses it the first time the tag is used, for a second scene compiled after a first).
-  On the web the browser compiles them in the background, several at once and the slowest first (`web/pipelines.js`),
-  and the page's status line counts them. Until all are ready the page draws the scene's G-buffer in even light, with
+  On the web the browser compiles them in the background (`web/pipelines.js`), several at once, the start view's first
+  and then the slowest, from the moment the page opens where the scene has a recording (`web/early.js`); until the first
+  picture they leave cores free for the page's own setup. The page's status line counts them. Until all are ready the page draws the scene's G-buffer in even light, with
   a shader that reads no field, probe or light (view.wgsl `start_main`), so the scene can be moved through at once.
 - Static lights (`frame.static_lights`): when no static material is a direct light (the scene's `direct_ids`), soft
   shadows skip material lookups.

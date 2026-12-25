@@ -97,6 +97,8 @@ impl RasterData {
         imgs.sort();
         imgs.dedup();
         let top = TEX_MIN << (TEX_BUCKETS - 1);
+        // every 16-bit linear value's sRGB code
+        let codes: Vec<u8> = (0..=u16::MAX).map(|v| crate::mesh::srgb_encode(v as f32 / 65535.0)).collect();
         // (mip chain from the image's bucket size down to 1, smallest alpha of the source image)
         let decoded: Vec<Option<(Vec<Vec<u8>>, f32)>> = imgs
             .par_iter()
@@ -111,12 +113,12 @@ impl RasterData {
                     image::Rgba([lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize], p[3] as u16 * 257])
                 });
                 let enc = |im: &image::ImageBuffer<image::Rgba<u16>, Vec<u16>>| -> Vec<u8> {
-                    im.pixels()
-                        .flat_map(|p| {
-                            let c = |v: u16| crate::mesh::srgb_encode(v as f32 / 65535.0);
-                            [c(p[0]), c(p[1]), c(p[2]), ((p[3] as u32 + 128) / 257) as u8]
-                        })
-                        .collect()
+                    let mut out = Vec::with_capacity(im.len());
+                    for p in im.pixels() {
+                        let c = |v: u16| codes[v as usize];
+                        out.extend_from_slice(&[c(p[0]), c(p[1]), c(p[2]), ((p[3] as u32 + 128) / 257) as u8]);
+                    }
+                    out
                 };
                 // square power of two holding the image (scaled up, never down unless beyond the largest bucket)
                 let s = src.width().max(src.height()).next_power_of_two().clamp(TEX_MIN, top);
