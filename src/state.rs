@@ -43,11 +43,11 @@ pub struct FrameState {
     /// near-field diffuse ("cascade -1"): 0 probes only, 1 per-pixel trace, 2 SDF AO × probes
     pub near: u32,
     pub near_rays: u32,
-    /// 1: near trace every pixel; 2: one pixel per 2x2 quad per frame (view.wgsl near_main)
-    pub near_res: u32,
+    /// the near trace's points per frame (setting contactDetail, viewer.rs CONTACT_DETAIL)
+    pub near_points: u32,
     pub near_dist: f32,
     pub near_hist: u32,
-    /// master temporal switch: false = no history reused anywhere (cascade blend, near-field accumulation, quad reuse)
+    /// master temporal switch: false = no history reused anywhere (cascade blend, near-field accumulation)
     pub history: bool,
     pub near_lv: u32,
     /// primary visibility: 0 exact scene_static ∪ scene_dynamic, 1 SDF provider trace, 2 mesh raster G-buffer
@@ -59,15 +59,12 @@ pub struct FrameState {
     pub lod_rr: u32,
     pub lod_vis: u32,
     pub lod_rate: f32,
-    /// GPU ms per frame for the probe updates (setting giQuality, solver.rs GI_QUALITY_MS)
-    pub gi_ms: f32,
+    /// the probe updates' work per frame, in cascade texels (setting giQuality, solver.rs GI_QUALITY)
+    pub gi_work: u32,
     /// the clipmap brick cache's memory cap, MB (setting clipMB; None: the start's, `--clip-mb`)
     pub clip_mb: Option<f32>,
     /// direct-light shadow quality (setting shadowQuality, viewer.rs SHADOW_QUALITY): (grid stride, weak share)
     pub shadow_q: (u32, f32),
-    /// scripted runs (shots, gates, benches): the probe updates get gi_ms at a nominal cost per texel (solver.rs
-    /// TEXELS_PER_MS) rather than at the measured one, so what they converge to doesn't depend on the machine's load
-    pub fixed_budget: bool,
     pub lod_hit_c0: bool,
     /// object-space mover probes (settings movers / moverContact)
     pub movers: bool,

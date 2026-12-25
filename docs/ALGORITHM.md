@@ -217,8 +217,8 @@ of the resident ranked last if that ranks after it, by distance outside the view
 eye. An evicted cell stays known and takes a slot back when the view brings it up the ranking. The budget is CPU work, 4 ms a frame per worker thread at
 nominal costs (counted in cells and bricks, so a camera path does the same work on a machine whatever its timing),
 which the snaps take first, then the clipmap's bricks a scroll took in (unfilled until then: the coarser levels
-answer there, Geometry), then its refinement; and GPU texels, the cascade budget
-(Scheduling and time), which a snapped probe's first update takes first. Under fast motion both go to the coarse levels, and
+answer there, Geometry), then its refinement; and GPU texels, half the probe updates' work per frame (Scheduling and
+time). Under fast motion both go to the coarse levels, and
 the fine ones fill in as the camera slows; a cell that leaves its window before its turn is never snapped. Scripted
 runs other than benchmarks snap every cell on the frame of the move. Each (stack, level) pair thus holds about (2K)² × surface density
 probes with the same texel count, so probe memory, the probe count the scheduler walks and the cascade passes grow
@@ -290,24 +290,32 @@ there (a face over open space) the radiance beyond t_k is 0. A hit is shaded wit
 meets, as a specular hit is (`hit_id`, below): in the gap under a resting object, narrower than a voxel, the field's
 nearest-voxel material switches between the object's and the floor's in voxel-sized blocks, which the hits would
 carry into the contact shadow as tinted patches. Rays start where the distance field is at least twice
-the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. The same trace runs on the solver side for coarse probes (`near_field.wgsl`). By default the rays run
-at quarter rate: the top-left pixel of every 2×2 quad, its rays in a pattern fixed per pixel, so a still view's
-contact term is the same every frame.
+the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. The same trace runs on the solver side for coarse probes (`near_field.wgsl`). The rays run
+before the view pass, from this frame's G-buffer, at a fixed number of points per frame whatever the resolution and
+whatever moves (setting `contactDetail`; high, the default: 256,000; medium: 113,800): the pixels of a grid of stride
+s = max(2, √(pixels / points)), and nothing in it changes from frame to
+frame, so a still view's contact term is the same every frame. The points repeat 9 ray patterns over 3×3 tiles, together a
+stratified set of 9 times the rays. A pixel reads the 4×4 points around it through a box three cells wide centred on it
+(weights 1 − f, 1, 1, f along each axis), which weighs every pattern alike wherever the pixel lies: on one surface all
+pixels average the same directions, and no pattern shows. Only the points on its surface count (within its tangent
+plane and a pixel footprint scaled by s, normals within 37°).
+Where none is, a part narrower than the grid, it takes the nearest point within t_k that faces its way
+(normals within 60°).
 
-A pixel with a moving object within its trace's reach, at this frame's pose or the last frame's, is traced in the
-frame (before the view pass, by the same pipeline as the quads) with 16 rays in a fixed per-pixel pattern and keeps no
-history: its contact term is that frame's alone. The
+The contact term accumulates in a reprojected history, except at a pixel with a moving object within its trace's
+reach, at this frame's pose or the last frame's: its contact term is that frame's alone, as history describes the pose
+it was traced at, and next to a moving object would trail it (a contact shadow left where a foot was, a lit patch where
+it now is). The
 test is a lower bound on the object's distance at either pose: each mover that moved carries a bound on how far any
 of its points moved since the last frame (its sphere centre's step plus the rotation's change at its bounding
 radius), subtracted from its bounding sphere's distance.
-Quad traces from the last frame and reprojected history describe the pose they were traced at, and next to a moving
-object they would trail it (a contact shadow left where a foot was, a lit patch where it now is).
 
-- **E6, estimator noise.** A few rays per pixel where geometry lies within t_k, in a fixed per-pixel pattern: a
-  noise fixed on the screen, which a still view keeps; each pixel reads the 4×4 quads around it through a tent two
-  quads wide (surface-matched), so it averages up to 16 quads' patterns; as the view moves the pattern moves over the
-  surfaces and history averages it, trading noise for lag (E7). Open surfaces carry none. Next to a moving object, 16 rays per pixel without history: a fixed
-  per-pixel noise there.
+- **E6, estimator noise.** The contact term is an average over 9 N fixed directions (36 at the default 4 rays per point):
+  the edge of a near occluder's shadow has that many faint steps. Beside an edge, where some of the box's points lie on
+  another surface, the patterns no longer weigh alike and a trace of the 3 s pixel tile can show; history averages it as
+  the view moves, trading it for lag (E7), and next to a moving object it stays.
+- **E6b, contact blur.** The box spreads the contact term over 3 s pixels of its surface: a contact shadow is that much
+  wider, and lighter at its line, than the traced one (s = 2 at 1280×800; medium: 3).
 
 ## Moving objects
 
@@ -374,28 +382,39 @@ bounce with no pass of its own. The probes that merge those, and read them at th
 slice updates at its deadline only: its
 trace is deterministic, so refreshing unchanged inputs would repeat its last result.
 
-The periods count ticks of each level entry's own round-robin clock. The probe updates (cascade waves, irradiance,
-near field) have a fixed GPU time per frame, 6 ms: the measured time per texel (the passes' smoothed timings over
-the texels listed) converts it to a texel budget, and the entries' due work is admitted in order until it is spent.
-The passes also have a fixed cost (dispatches, barriers), so the measured time per texel grows as the budget
-shrinks; the budget therefore keeps at least half its nominal texels (2^16 at 6 ms, whose cost is about the fixed
-one). Below that the frame saves little, and slices so rarely updated that neighbouring probes hold light of
-different ages show as blocks at the probes' spacing.
-Fresh probes (cells that entered a window, probes newly in LOD range) and the texels a moving object reaches always
-run: fresh probes' seam codes and history are invalid until they trace, and other probes merge them. Probes needed again come
-next, finer levels first, as many whole probes as fit (the rest wait for the next frames), then the slices queued in the wake lists (each entry as many as its last wake list read
-back held; when they don't all fit, the entries share what is left in proportion to that, so a bounce building up
-moves through the coarse levels' far field as fast as through the fine levels), then each entry's periodic set due at its next tick, the entry that waited
-longest first. Budget left after the periodic sets raises the wake lists' limits, so queued slices are cut only
-under load; a cut slice waits for its next change or its periodic deadline.
-A periodic set runs whole or waits, and the clock ticks only when it runs, so under load an entry's periods stretch
-as a whole and the same slice of every probe still updates on the same tick; an entry that waited 32 frames runs
-over the budget. When everything due fits, the schedule is the nominal one. Level entries update top-down in dependency waves: an entry runs after the entry it merges
-into, and the entries of a wave (one per ring stack at most) share its dispatches. A wave runs as two kernels over
-the same texels: the interval trace and the merge, which store each texel's merged radiance and its one hit to shade;
-then the shading, where each workgroup gathers its texels with a hit onto consecutive invocations before it blends
-every texel into its history. Shading (direct light from the visibility cache, bounce from the probes' irradiance)
-then runs only on lanes that hit, and the trace's loops don't carry its registers. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
+The periods count ticks of each level entry's own round-robin clock. The probe updates do a fixed amount of work per
+frame, counted in cascade texels (`giQuality`: 2^17 at high, 3·2^15 at medium, 2^16 at low), whatever the scene, the
+camera or the time a frame takes; a near-field probe counts as its 64 rays. Every kind of update is taken from it, in
+this order, and every kind can be cut to what is left:
+- Probes in cells that entered a window. Their seam codes and history are invalid until they trace, and other probes
+  merge them, so they always run; the ring follow that snaps them (Probe rings) takes at most half the frame's work.
+- The texels a moving object reaches, up to 3/8 of the frame. They run by direction range, the same 8 directions of
+  every probe on the same frame, in turn: over their share, the time until an object's texels follow it grows.
+- Probes needed again and probes newly in LOD range (they hold older light), finer levels first, as many whole probes
+  as fit; the rest wait for the next frames.
+- The slices queued in the wake lists, after the near fields they bring: each entry as many as its last wake list read
+  back held; when they don't all fit, the entries share what is left in proportion to that, so a bounce building up
+  moves through the coarse levels' far field as fast as through the fine levels.
+- The entries' periodic sets, which keep three quarters of the frame from the kinds before them: while light
+  builds up everywhere, a sweep over the slices that waited longest brings it further per texel than running the
+  slices that changed last again and again. Each entry's part is in
+  proportion to its set, so under load every entry's periods stretch by the same factor. A set larger than its part
+  runs over several frames in an ordered dither of its probes' cells (`cell_phase`): any part of it is spread evenly
+  over space, so a lookup's eight probes hold the same mix of ages everywhere. The clock ticks when the set is done.
+
+Work left after the periodic sets raises the wake lists' limits, so queued slices are cut only under load; a cut slice
+waits for its next change or its periodic deadline. When everything due fits, the schedule is the nominal one. All of a frame's updates, of every level entry, run as
+one range of workgroups through three kernels, because a pass lasts until its slowest ray is done: one pass over all levels
+takes little longer than one over the longest rays. Only the sum over a texel's parents needs the levels in order, so
+- the trace runs on the whole range: each texel's interval, and which parent texels its merge reaches (the seams, stored
+  as bits), with its one hit to shade listed;
+- the shading runs on all listed hits, one per invocation: direct light from the visibility cache (the lights whose
+  cached factor is not 0), bounce from the probes' irradiance of the last frame;
+- the merge runs in dependency waves, top-down, an entry after the entry it merges into: it adds the parents' texels to
+  the texel's own, blends into the history and accounts the slices' changes, with no field reads.
+A slice both in the work list and in a wake list runs once, from the work list if its cell is new. A full update runs in chunks of 2^19
+texels, each through the three kernels, parents' texels first. A wake list's length is known on the GPU alone; its
+workgroups are dispatched for the most it may run, and those past its end stop at once. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
 clip.
 
 - **E7, temporal lag.** After a change, stale probes and history delay convergence. The step response is
@@ -423,7 +442,7 @@ alternates between the two surfaces, so a depth test would restart exactly the p
 image.
 
 TAA is antialiasing only. The GI estimate feeds it already denoised and fixed in time: probes are per-pixel
-noise-free, and the near field's contact term is traced in a pattern fixed per pixel, with its own reprojected
+noise-free, and the near field's contact term is traced in fixed patterns, with its own reprojected
 history and clip (E6). Debug views show the samples without TAA.
 The reference traces each pixel with positions uniform over its area (the same box filter; Cycles references use a
 box filter of width 1), and `tools/qgate.py` compares RC and reference over the same footprint: the RC image
@@ -700,7 +719,7 @@ energy than it emitted.
 
 - **Settling from load.** Each slice update adds one bounce, and the texel budget bounds how many slices update a
   frame, so after load or a room switch the light builds up over as many sweeps of the active texels as the scene
-  needs bounces. At the high setting's budget (2^17 texels a frame) gallery comes within 2% of its converged image in
+  needs bounces. At 2^17 texels a frame gallery comes within 2% of its converged image in
   240 frames, and the high-albedo stress cases take far longer: gi-showcase's cove (5.1M active texels) 3840,
   furnace-0.9 1920 (`--ghost settle`, `tools/settle.py`); the time scales with the budget. A candidate is an
   irradiance accelerator: each probe keeps its texels' hits (the probe nearest each hit and its direct light) and

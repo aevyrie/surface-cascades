@@ -532,11 +532,6 @@ impl FieldGpu {
     /// then: the coarser levels answer there), then the rough dense samples' refinement (REFINE_US each), and at most
     /// FILL_PER_FRAME slots filled. None: every brick on the frame it enters, every fill's dense samples refined at
     /// once (fills classify rough only on the first), every slot the cap allows filled.
-    /// Whether any mesh mover moved since the last frame, as the shaders see it (su.mv; view.wgsl near_moving).
-    pub fn any_moving(&self) -> bool {
-        (0..self.movers.len()).any(|k| self.uni.mv[5 * k + 4][3] > 0.0 && self.uni.mv[5 * k + 3][3] >= 0.0)
-    }
-
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &SceneTime, view: ClipView, force: bool, budget_us: Option<f64>) {
         let Some(lib) = self.lib.clone() else { return };
         let cam = view.eye;

@@ -32,16 +32,17 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
   in age. A slice whose luminance changed by more than 0.2% of its slice share, or that read probes changed since its
   last update, queues itself on the GPU for its next frame within 4 (the latency target), with no readback in between;
   other slices keep their level's rate. The periods count ticks of each level entry's own clock, which ticks when the
-  entry's due slices fit the probe updates' GPU budget (the GI quality setting `giQuality`: high 6 ms per frame, the
-  default; medium 4; low 3; converted to texels at the measured cost per texel); under load the periods stretch, entry by entry, and the queued slices run as far as the budget goes. Lights, movers, animation and bounce feedback all reach the scheduler this way.
+  entry's due slices have run. The probe updates do a fixed amount of work per frame (the GI quality setting
+  `giQuality`: 2^17 cascade texels at high, the default; 3·2^15 at medium; 2^16 at low); under load the periods stretch, a
+  set runs in parts over several frames, spread evenly over space, and the queued slices run as far as the budget goes. Lights, movers, animation and bounce feedback all reach the scheduler this way.
   The cornell light step reaches 90% in 2 frames (16 with level periods alone). At V = 4
 the gate's 400-frame images match V = 0 (mean relL1 .1889 vs .1885) at about half the cascade cost on the
 gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 - **Irradiance** is integrated per probe from cascade 0 (cosine irradiance about the probe normal + L1 SH for
   arbitrary normals). Pixels interpolate nearby probes with normal-similarity and plane weights.
 - **Near field.** The pixel is cascade −1 over [0, start_1): level 1's merged radiance as if nothing were nearer
-  (per pixel, without noise), plus a contact term from a per-pixel trace where rays hit within that range. The trace runs at
-  quarter rate (one pixel per 2×2 quad per frame), reused through reprojection, with history clipped to the
+  (per pixel, without noise), plus a contact term traced at a fixed number of points per frame on a pixel grid, before
+  the view pass, which spreads them over each surface. It accumulates through reprojection, with history clipped to the
   neighbourhood's spread so it doesn't ghost.
 - **Geometry** is a signed distance field: glTF scenes are composited into a camera-centred sparse clipmap from
   per-part brick fields baked ahead of time; the analytic furnace test is traced exactly. Primary visibility for
@@ -69,7 +70,7 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 | `field_asset.rs` | per-mesh fields baked ahead of time (KTX2 files), read as the scene's glb is |
 | `field_pool.rs` | the fields' pages resident on the GPU: those the clipmap's composite reads, in a pool of fixed size |
 | `snapper.rs`, `linker.rs` | probe placement on surfaces; parent links |
-| `solver.rs`, `lod.rs` | cascades (per dependency wave of level entries a trace-and-merge and a shade dispatch, all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
+| `solver.rs`, `lod.rs` | cascades (all levels traced in one dispatch and their hits shaded in one, then a merge per dependency wave of level entries; all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
 | `taa.rs` | temporal antialiasing: jittered primary visibility resolved with reprojection and a neighbourhood clip |
 | `flare.rs`, `flare/psf.rs` | lens glare: the view's samples convolved by FFT with a lens's point spread function, added before TAA |
 | `movers.rs` | object-space probes for moving objects |
@@ -128,8 +129,11 @@ history length.
 
 ## Scripted runs
 `--shot out.png --frames N` renders N frames, saves a screenshot, prints `PERF` lines with per-pass GPU ms, and
-exits. With `PERF_TRACE` set, each pass's line is its mean and p95 over the run's second half (every pass label
-seen, so an in-process A/B prints both sides), and `TRACE` lines give the last timed frame's pass timeline. Passes
+exits. `gpu_total_ms` is the sum of the timed passes; `gpu_frame_ms` the whole frame on the GPU, including the copies and
+Bevy's own passes that no pass time counts. `cpu` lines are the frame's CPU sections (`src/perf.rs` lists them).
+With `PERF_TRACE` or `--timing`, each line is a mean, p95 and worst over the run's second half (in a `.shots` script, over
+the step), with the CPU sections and the frame interval; every pass label seen is listed, so an in-process A/B prints
+both sides. With `PERF_TRACE`, `TRACE` lines give the last timed frame's pass timeline. Passes
 that share no resource may overlap on the GPU (the `TRACE` timeline shows it), and each one's time then includes the
 other's work; `PERF_SERIAL=1` runs every timed pass alone, so each line is that pass's own cost (frames take longer:
 use it for accounting, not for frame times). The `PERF mode` line says which mode a run used.
@@ -137,6 +141,13 @@ The `PERF conditions` line (`BENCH conditions` for `--bench`) gives the machine'
 worst over its slots: the load average against the CPU count, the GPU's use by others just before, and the power
 source (`load 4.1/10, GPU 12% busy, ac`). It ends `NOT COMPARABLE` when the load was above the CPU count or the Mac ran
 on battery (the GPU can then run at a fraction of its speed): that run's times don't compare with others'.
+`--timing` paces a scripted run as the live app: one frame in flight (the CPU prepares the next frame while the GPU runs
+this one, so the frame interval is the slower of the two), and a camera move's CPU work spread over frames. Without it a
+`--shot` run waits for the GPU every frame, which makes its images repeatable and its frame interval the sum of CPU and
+GPU time. Don't compare images from `--timing` runs.
+In a `.shots` script, a step given in seconds (`30s - freeze=0 sway=6`) runs that long: with `freeze=0` the scene's
+animation runs, and `sway=<s>` turns and slides the camera about its pose with that period, so `--timing` runs measure
+frames with things moving.
 Scripted runs (`--frames`, `--shot`, `--bench`, `--ghost`) ignore input and open without taking focus. They render headless at 1280×800 (`--headless-res WxH` sets another size) and fail after 120 s without a completed
 frame (`--watchdog s`; time spent waiting for the GPU doesn't count).
 A shot to be set beside a Cycles render takes `--flare 0`: Cycles renders have no lens glare, so with it the bright
@@ -149,7 +160,7 @@ pipelines first, then take a slot before their first frame's GPU work and releas
 idle, whenever the next frame might not fit (10 s into the slot, less two of its longest frames). A long run is a
 series of slots, and its frames don't depend on where they end: the app's clock leaves out the waits, so benchmark
 paths and frame intervals are as without the queue. The run prints `gpu slot: <s>, <n> frames` per slot. Timed runs
-(`--bench`, `PERF_TRACE`) take exclusive slots, which run alone; `--shot` renders take shared ones, which a few runs
+(`--bench`, `--timing`, `PERF_TRACE`) take exclusive slots, which run alone; `--shot` renders take shared ones, which a few runs
 use at once (`GPUQ_CLASS=exclusive` or `shared` overrides it). The queue shows each run by `--label <name>`, default
 `<scene> timing` or `<scene> render`. Interactive runs are reported to gpuq as GPU use outside the queue.
 `SURFACE_RC_GPUQ=off` runs without it, for machines without gpuq (CI); runs under the old lock (`lockf` on
@@ -157,7 +168,7 @@ use at once (`GPUQ_CLASS=exclusive` or `shared` overrides it). The queue shows e
 outside the queue. `gpuq status` shows the holders, the queue and recent kills.
 
 Overrides: `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 0-8`, `--bounce 0|1`,
-`--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--near-res 1|2`, `--primary exact|sdf`,
+`--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--contact-detail high|medium` (the near trace's points per frame: 256,000, the default; 113,800), `--primary exact|sdf`,
 `--clip-voxel m`, `--clip-levels n`, `--clip-mb n` (the clipmap brick cache's memory cap, MB), `--mesh-voxel m`, `--sdf-movers clip|direct`, `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
 `--lod-px px` (6: level i is active out to where its spacing projects to px pixels), `--gi-quality high|medium|low` (the probe updates' GPU ms per frame: 6, 4, 3), `--shadow-quality high|low|reference|1-8` (direct-light shadows traced on a pixel grid of stride 4, the default; 8; or 1, every pixel; or the stride given; the other pixels take their grid cell's corners' on the same surface), `--lod-vis v` (contribution scheduling, 4; 0 = off), `--flare 0|1` (lens glare, on), `--flare-i k` (glare strength, 1), `--flare-blades n` (iris blades, 3), `--taa 0|1` (on),
 `--movers 0|1`, `--mover-contact x`, `--textures 0|1` (on: base-colour textures on primary pixels; off: each material's mean albedo, which the GI uses either way), `--target x,y,z` (holds the camera there: a glTF scene's animated camera and presets don't move it), `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
@@ -177,7 +188,8 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   (gi-showcase). `tools/converge.py <prefix>` reports the error above the noise floor and the fraction of the step
   reached 1–32 frames after it. `hold`, `hold=<frame>` and `pan=<deg>` dump 32 consecutive frames
   instead: the camera still from frame 400 or the given frame (GI settling), or turning that many degrees a frame
-  (frame-to-frame stability).
+  (frame-to-frame stability); `step=<ms>` advances the animation by that much a frame. These end with the perf table
+  (with `PERF_TRACE`, each pass's mean over the run's second half: the cost of a frame with objects moving).
 
 ## Measuring quality
 - GPU work runs in slots machine-wide through gpuq (Scripted runs): timed runs hold exclusive slots, so GPU timings
@@ -402,7 +414,7 @@ picks a phase.
   point's static and dynamic distances share one level search (`field_at`), and what is known of a hit is passed on, not
   read again. The mesh movers' fields are left out of the marches where the clipmap holds the movers
   (`MOVERS_IN_CLIP`). A pass that only reads another's result doesn't carry its code: the near trace, which shades its
-  hits, has one pipeline for the quads and for the pixels traced at this frame's pose (`near_main`). To time a change,
+  hits, has a pipeline of its own (`near_main`). To time a change,
   compare the CPU time of compiles, which other work on the machine distorts much less than their duration. The view pipeline is specialized per
   (debug view, primary mode) and compiled on first use, as are the reference views' and the probe overlay's passes
   (`Pipe::lazy`). Natively each module is compacted to what its entry points reach before the driver compiles it, and

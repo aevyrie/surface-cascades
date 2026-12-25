@@ -71,7 +71,7 @@ GLB = {"cornell-glb": ("cornell", "front"), "test-room-glb": ("test-room", "main
        # the scaling benchmark: one ground slab of each size (tools/scenes/plane.py)
        **{f"plane-{16 << i}": (f"plane-{16 << i}", "main") for i in range(9)}}
 # the zoo's stations (tools/scenes/zoo.py): zoo-<slug> -> camera <number>-<slug>, outside the default gate
-ZOO = ["1.1-corners", "1.2-contact", "1.3-convex", "1.4-leaks", "1.5-detail", "2.1-bleed", "2.2-penumbra", "2.3-sun",
+ZOO = ["0-hall", "1.1-corners", "1.2-contact", "1.3-convex", "1.4-leaks", "1.5-detail", "2.1-bleed", "2.2-penumbra", "2.3-sun",
        "2.4-glossy", "2.5-emissive", "2.6-cove", "3.1-movers", "3.2-character", "3.3-gallery", "3.4-reflector"]
 GLB.update({f"zoo-{c.split('-', 1)[1]}": ("zoo", c) for c in ZOO})
 # 3.1 with the door closed: its back room lit only through the slit and the walls' leaks
@@ -106,8 +106,8 @@ CYCLES_CACHE = os.path.expanduser("~/.cache/surface-rc/cycles")
 # --direct: the direct term alone (RC --vskip indirect: emission + direct light, no probes, near field or reflection
 # rays) against references of first-vertex light only (--ref-depth 1), for the shadow estimator
 DIRECT = {f"{v}-direct": VIEWS[v] + ["--vskip", "indirect"] for v in ["cornell", "test-room", "cove", "leak-closed", "cornell-glb", "test-room-glb"]}
-# frames each view renders before it is measured: enough for its light to converge at the scripted runs' fixed texel
-# budget (solver.rs TEXELS_PER_MS; tools/settle.py). Most views are within 0.001 relL1 of their 1200-frame result by
+# frames each view renders before it is measured: enough for its light to converge at the default work per frame
+# (solver.rs GI_QUALITY; tools/settle.py). Most views are within 0.001 relL1 of their 1200-frame result by
 # 400; the rooms with more bounce light take longer, gi-showcase's (lit mostly by bounced light) and the 0.9 furnace
 # longest.
 FRAMES = {**{v: 1200 for v in ["test-room", "window-room", "character-glb"]},
