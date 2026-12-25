@@ -122,8 +122,8 @@ pub struct ViewPasses {
     /// per (debug, primary, B, reflections: refl_key): the view pass, the direct pass, the quarter-rate reflections
     /// pass where the source reflects at quarter rate (view.wgsl REFL_HALF), and the direct pass's filled pixels
     view_pipes: std::collections::HashMap<(u32, u32, bool, u8), (Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>, Option<Pipe<wgpu::ComputePipeline>>, Pipe<wgpu::ComputePipeline>)>,
-    /// near trace (view.wgsl near_main) per primary mode, compiled with its first view pipeline
-    near_pipe: std::collections::HashMap<u32, Pipe<wgpu::ComputePipeline>>,
+    /// near trace (view.wgsl near_main) per (primary mode, B), compiled with its first view pipeline
+    near_pipe: std::collections::HashMap<(u32, bool), Pipe<wgpu::ComputePipeline>>,
     /// screen-tile shadow clearance (view.wgsl tile_main, tile_light_main, tile_mask_main), compiled with the first view
     /// pipeline of each A/B variant
     tile_pipe: [Option<[Pipe<wgpu::ComputePipeline>; 3]>; 2],
@@ -312,7 +312,7 @@ impl ViewPasses {
                 ]);
             }
             let layouts = [&solver.g0_layout, &self.view_layout];
-            self.near_pipe.entry(key.1).or_insert_with(|| compute_pipeline_entry(device, "near trace", move || source(), "near_main", &layouts));
+            self.near_pipe.entry((key.1, b)).or_insert_with(|| compute_pipeline_entry(device, "near trace", move || source(), "near_main", &layouts));
             info!("view pipeline (debug {}, primary {}{}{}) compiled in {:.0} ms", key.0, key.1, ["", ", reflections medium", ", reflections quarter rate", ""][key.3 as usize], if b { ", B" } else { "" }, t0.elapsed().as_secs_f64() * 1e3);
             self.view_pipes.insert(key, (pipe, dl, sp, fill));
         }
@@ -529,9 +529,9 @@ impl ViewPasses {
             // every pixel without the quarter-rate near trace; the view pass reads their results
             let near_px = f.near == 1 && (solver.fields.any_moving() || f.near_res < 2 || !f.history);
             if near_px {
-                let Some(near) = self.near_pipe.get(&f.primary).and_then(Pipe::get) else { return };
+                let Some(near) = self.near_pipe.get(&(f.primary, self.view_b)).and_then(Pipe::get) else { return };
                 serial_barrier(enc);
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace pixels"), timestamp_writes: timer.writes("near trace pixels") });
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace pixels"), timestamp_writes: timer.writes(if b { "near trace pixels B" } else { "near trace pixels" }) });
                 pass.set_pipeline(&near);
                 pass.set_bind_group(0, &solver.g0, &[]);
                 pass.set_bind_group(1, &t.bg_near_px, &[]);
@@ -571,9 +571,9 @@ impl ViewPasses {
             let wg = if b { self.view_ab.as_ref().unwrap().1 } else { self.view_wg };
             pass.dispatch_workgroups(t.res.x.div_ceil(wg.0), t.res.y.div_ceil(wg.1), 1);
         }
-        if let (1, 2.., true, Some(pipe)) = (f.near, f.near_res, f.history, self.near_pipe.get(&f.primary).and_then(Pipe::get)) {
+        if let (1, 2.., true, Some(pipe)) = (f.near, f.near_res, f.history, self.near_pipe.get(&(f.primary, self.view_b)).and_then(Pipe::get)) {
             serial_barrier(enc);
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace"), timestamp_writes: timer.writes("near trace") });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace"), timestamp_writes: timer.writes(if self.view_b { "near trace B" } else { "near trace" }) });
             pass.set_pipeline(&pipe);
             pass.set_bind_group(0, &solver.g0, &[]);
             pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
