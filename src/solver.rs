@@ -244,10 +244,17 @@ pub const GI_QUALITY_MS: [(&str, f32); 3] = [("high", 6.0), ("medium", 4.0), ("l
 /// the first timings): a nominal cost per texel, so the budget follows the quality setting and not the machine's load.
 /// 2^17 texels in the high setting's 6 ms: about what the cascade passes take on the development GPU (gallery 4 ms,
 /// gi-showcase's leak 6, city 14).
-/// With timings the budget is the measured cost's, held to [MIN_TEXELS, MAX_TEXELS]: the passes' time is a fixed part
-/// plus a cost per texel, so it settles where the texels' share fills what the fixed part leaves; the floor only keeps
-/// it off zero where the fixed part alone reaches the time given.
+/// With timings the budget is the measured cost's, held between BUDGET_FLOOR of the nominal one and MAX_TEXELS: the
+/// passes' time is a fixed part (up to 20 dispatches with barriers between them, and the wake lists' irradiance and
+/// near fields) plus a cost per texel, so it settles where the texels' share fills what the fixed part leaves.
 const TEXELS_PER_MS: f64 = (1 << 17) as f64 / 6.0;
+/// The least share of its nominal texels a GPU time keeps. At the high setting's 2^16 texels they cost about what the
+/// passes' fixed part does (NVIDIA RTX 4070, zoo: 2.5-3 ms fixed, 5.5 ms per 2^17 texels): fewer save little of the
+/// frame's time and leave light unconverged for thousands of frames, slice by slice, which shows as blocks at the
+/// probes' spacing. So where the fixed part alone takes the time given (a slow GPU, or one clocked down because the
+/// frame leaves it idle), the updates run over it.
+const BUDGET_FLOOR: f64 = 0.5;
+/// the least texels given to what fresh probes leave of a frame's budget
 const MIN_TEXELS: u64 = 1 << 12;
 const MAX_TEXELS: u64 = 1 << 24;
 const MAXST: usize = crate::rings::MAX_STACKS;
@@ -1199,13 +1206,15 @@ impl Solver {
         self.lod.mark_moved(&self.fields.moved);
         // the texel budget: budget_ms of GPU time at the measured cost per texel (the passes' smoothed ms over the texels
         // listed, smoothed alike), taken only while enough texels run that the passes' fixed costs don't count as the
-        // texels'; without timings, at the nominal cost (TEXELS_PER_MS). An in-process A/B (CASC_AB) keeps the nominal
+        // texels' (half the floor: a budget at the floor lists a little less than it and must still be able to rise);
+        // without timings, at the nominal cost (TEXELS_PER_MS). An in-process A/B (CASC_AB) keeps the nominal
         // one: its two sides alternate frames, and a budget measured over both would list each side's texels at the
         // other's cost.
         let nominal = (lp.budget_ms * TEXELS_PER_MS) as u64;
-        match lp.update_ms.filter(|&m| m > 0.0 && self.texel_ema >= MIN_TEXELS as f64) {
+        let floor = nominal as f64 * BUDGET_FLOOR;
+        match lp.update_ms.filter(|&m| m > 0.0 && self.texel_ema >= 0.5 * floor) {
             Some(ms) if self.casc_pipe_b.is_none() => {
-                self.texel_budget = (lp.budget_ms * self.texel_ema / ms).clamp(MIN_TEXELS as f64, MAX_TEXELS as f64) as u64;
+                self.texel_budget = (lp.budget_ms * self.texel_ema / ms).clamp(floor, MAX_TEXELS as f64) as u64;
             }
             _ if self.texel_budget == 0 || lp.update_ms.is_none() || self.casc_pipe_b.is_some() => self.texel_budget = nominal,
             _ => {}

@@ -369,6 +369,10 @@ trace is deterministic, so refreshing unchanged inputs would repeat its last res
 The periods count ticks of each level entry's own round-robin clock. The probe updates (cascade waves, irradiance,
 near field) have a fixed GPU time per frame, 6 ms: the measured time per texel (the passes' smoothed timings over
 the texels listed) converts it to a texel budget, and the entries' due work is admitted in order until it is spent.
+The passes also have a fixed cost (dispatches, barriers), so the measured time per texel grows as the budget
+shrinks; the budget therefore keeps at least half its nominal texels (2^16 at 6 ms, whose cost is about the fixed
+one). Below that the frame saves little, and slices so rarely updated that neighbouring probes hold light of
+different ages show as blocks at the probes' spacing.
 Fresh probes (cells that entered a window, probes newly in LOD range) and the texels a moving object reaches always
 run: fresh probes' seam codes and history are invalid until they trace, and other probes merge them. Probes needed again come
 next, finer levels first, then the slices queued in the wake lists (each entry as many as its last wake list read
