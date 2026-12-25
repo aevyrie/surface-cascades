@@ -367,7 +367,7 @@ fn near_from_grid(p: vec3f, pn: vec3f, n: vec3f, reach: f32) -> vec4f {
   let qf = vec2f(f32(g_di % w), f32(g_di / w)) / s; let q0 = vec2i(floor(qf)); let f = qf - vec2f(q0);
   let nq = vec2i(near_grid());
   let fp = s * length(p - frame.eye.xyz) * frame.tan_h / frame.res.y;   // half a grid cell's footprint
-  var acc = vec3f(0.); var ws = 0.; var alt = vec4f(-1.); var da = reach;
+  var acc = vec3f(0.); var ws = 0.; var alt = 0u; var da = reach * reach;   // alt: the nearest point's entry
   // 4x4 points: every one on the same surface (a looser footprint beyond the inner 2x2) feeds the estimate and the
   // neighbourhood moments that bound the reprojected history in near_indirect (variance clipping)
   var m1 = vec3f(0.); var m2 = vec3f(0.); var mn = 0.;
@@ -377,11 +377,13 @@ fn near_from_grid(p: vec3f, pn: vec3f, n: vec3f, reach: f32) -> vec4f {
     let k = 3u * npx() + 2u * u32(q.y * nq.x + q.x);
     let t = hist[k + 1u];
     if (t.x > 1e29) { continue; }
-    let dp = t.xyz - pn; let v = hist[k].rgb; let nn = dot(unpack_n(t.w), n);
-    if (nn > .5 && length(dp) < da) { da = length(dp); alt = vec4f(v, 1.); }
+    let dp = t.xyz - pn; let d2 = dot(dp, dp); let nn = dot(unpack_n(t.w), n);
+    if (nn > .5 && d2 < da) { da = d2; alt = k; }
     let inner = all(o >= vec2i(0)) && all(o <= vec2i(1));
     let sc = select(2., 1., inner);
-    if (abs(dot(dp, n)) > sc * 1.5 * fp + .01 || length(dp) > sc * 6. * fp + .03 || nn < .8) { continue; }
+    let far = sc * 6. * fp + .03;
+    if (abs(dot(dp, n)) > sc * 1.5 * fp + .01 || d2 > far * far || nn < .8) { continue; }
+    let v = hist[k].rgb;
     m1 += v; m2 += v * v; mn += 1.;
     let b = select(select(vec2f(1.), f, o == vec2i(2)), 1. - f, o == vec2i(-1)); let w = b.x * b.y + 1e-3;
     acc += w * v; ws += w;
@@ -392,7 +394,7 @@ fn near_from_grid(p: vec3f, pn: vec3f, n: vec3f, reach: f32) -> vec4f {
     let r = NB_GAMMA * sd + .05 * abs(mu) + .002;
     g_nb_lo = mu - r; g_nb_hi = mu + r;
   }
-  if (ws <= 0.) { return alt; }
+  if (ws <= 0.) { if (alt == 0u) { return vec4f(-1.); } return vec4f(hist[alt].rgb, 1.); }
   return vec4f(acc / ws, 1.);
 }
 // Grid point g's two rotations of its rays (near_trace: within their strata of the polar angle, and in azimuth): of the
