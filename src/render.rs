@@ -275,30 +275,22 @@ fn prepare_gi(
 
     let gi = &mut *gi;
     let st = f.scene_time();
-    // The work a move brings in (probe-ring snaps, clipmap dense samples) spread over frames in one CPU budget
-    // (solver::FRAME_CPU_MS), as the viewer does it; scripted runs other than benchmarks and timing runs do it all on the
-    // frame that needs it (the same frames on any machine).
+    // The work a move brings in spread over frames: the probes' in jobs the frame never waits for (rings.rs,
+    // probe_job.rs), the clipmap's in a CPU budget (solver::FRAME_CPU_MS). Scripted runs other than benchmarks and timing
+    // runs do it all on the frame that needs it (the same frames on any machine).
     let live = !HEADLESS.load(std::sync::atomic::Ordering::Relaxed) || TIMING.load(std::sync::atomic::Ordering::Relaxed);
     let budgeted = (live || f.bench != 0) && !f.budget_off;
     if *crate::viewer::BUDGET_AB > 0 {
         gi.timer.cpu("ab budget off", f.budget_off as u32 as f64);
     }
-    let mut cpu_us = budgeted.then(|| crate::solver::FRAME_CPU_MS * 1e3 * rayon::current_num_threads() as f64);
+    let cpu_us = budgeted.then(|| crate::solver::FRAME_CPU_MS * 1e3 * rayon::current_num_threads() as f64);
     if !f.freeze {
-        // probe rings to the camera: their snaps first, the coarsest levels' first
         let view = crate::rings::View { eye: f.eye, fw: f.fw, rt: f.rt, up: f.up, tan_h: f.tan_h, aspect: f.res.x as f32 / f.res.y.max(1) as f32 };
-        let taken = gi.solver.follow_rings(&mut gi.uploads, f.eye.to_array(), Some(view), cpu_us, f.gi_work);
-        if let Some(us) = cpu_us.as_mut() {
-            *us -= taken;
-        }
-        let (snap, fit, link, (order, up)) = { let [a, b, c] = gi.solver.rings.ms; (a, b, c, gi.solver.ring_ms) };
-        for (label, ms) in [("ring snap", snap), ("ring fit", fit), ("ring link", link), ("ring order", order), ("ring upload", up)] {
-            gi.timer.cpu(label, ms);
-        }
+        gi.solver.follow_rings(f.eye.to_array(), Some(view), f.gi_work, !budgeted);
     }
     {
         // clipmap scroll to the camera, mesh-mover poses (before the solver: its schedule reads which movers moved);
-        // the bricks its scrolls took in, then its dense-sample refinement, take what the rings left of the budget
+        // the bricks its scrolls took in, then its dense-sample refinement, within the budget
         let t0 = Instant::now();
         if let Some(mb) = f.clip_mb {
             gi.solver.fields.set_cap_mb(mb);
@@ -326,7 +318,7 @@ fn prepare_gi(
             work: f.gi_work,
         };
         let t0 = Instant::now();
-        gi.solver.prepare(&mut gi.uploads, f.bounce, f.light_on, &lp);
+        gi.solver.prepare(&mut gi.uploads, f.bounce, f.light_on, &lp, !budgeted);
         for (label, ms) in std::mem::take(&mut gi.solver.cpu_ms) {
             gi.timer.cpu(label, ms);
         }

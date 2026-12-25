@@ -22,6 +22,7 @@ mod job;
 mod loader;
 mod lod;
 mod perf;
+mod probe_job;
 mod raster;
 mod reference;
 mod render;
