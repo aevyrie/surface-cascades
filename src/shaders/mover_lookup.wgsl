@@ -1,4 +1,4 @@
-// Viewer-side mover lookups; replaces the stub in lookup.wgsl for the viewer only.
+// Mover probe lookups; replaces the stubs in lookup.wgsl for the passes that read them (view, cascade, near field).
 // Irradiance at local point pl / normal nl from mover m's probes of the level it is read at (mv_lv). sh=false: like
 // probe_read (cosine irradiance about the probe normal, normal-similarity² × trilinear × plane test); sh=true: L1 SH at nl,
 // trilinear × front-of-point. Buried probes (mover_irr.wgsl) are skipped.
@@ -68,7 +68,41 @@ fn mover_light(p: vec3f, n: vec3f, on: i32) -> MoverE {
       sh = true; w = 1. - smoothstep(0., range, dy.x);
     }
   }
+  if (g_mark != 0u) {
+    let a = mv_mark_at(m, i32(g_mark) - 1); let st = u32(frame.lod2.w);
+    if (g_need[a] != st) { g_need[a] = st; }
+  }
   let Rt = transpose(mu.rot[m]);
   let e = mv_irr(m, Rt * (p - mu.pos[m].xyz), Rt * n, sh, &wr);
   return MoverE(e, clamp(wr / .1, 0., 1.) * w);
+}
+// Every light's shadow factor at p (normal n) on mover m (hit_mover), packed as g_vis_in, from the factors light_vis.wgsl keeps at the
+// mover's probes of the level it is read at: the same weights as its irradiance (mv_irr). Only factors of the last
+// VIS_PERIOD frames count (the probes move with the object; light_vis.wgsl keeps every one read recently that fresh). g_pf_ok false: no such probe
+// faces p's way (or the mover has no probes). Every probe read is stamped, as vis_probe stamps the world's.
+fn mover_factors(m: i32, p: vec3f, n: vec3f) -> Words {
+  g_pf_ok = false; var f = Words();
+  if (m < 0) { return f; }
+  let Rt = transpose(mu.rot[m]); let pl = Rt * (p - mu.pos[m].xyz); let nl = Rt * n;
+  let lv = mv_lv(m); let G = mu.grid[m * MAXML + lv]; let s = G.w;
+  let g = (pl - G.xyz) / s - .5; let b = vec3i(floor(g)); let t = g - floor(g);
+  let F = u32(frame.sun_col.w);
+  var acc = array<vec4f, S_WORDS>(); var ws = 0.;
+  for (var j = 0; j < 8; j++) {
+    let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
+    let i = mv_cell(m, lv, b + o); if (i < 0 || mv_dat(i, 0).w > .5) { continue; }
+    let k = lvl.num.y + i;
+    if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
+    let sf = g_need[vis_at(k, 1)];
+    if (sf < max(frame.num_rects.z, 1u) || sf + VIS_PERIOD <= F) { continue; }
+    let tw = mix(1. - t, t, vec3f(o)); let nd = max(dot(nl, mv_loc(2 * i + 1).xyz), 0.);
+    let w = tw.x * tw.y * tw.z * nd * nd * smoothstep(-.75 * s, -.25 * s, dot(mv_loc(2 * i).xyz - pl, nl));
+    if (w <= 0.) { continue; }
+    for (var c = 0u; c < S_WORDS; c++) { acc[c] += w * unpack4x8unorm(g_need[vis_at(k, 4 + i32(c))]); }
+    ws += w;
+  }
+  if (ws < .01) { return f; }
+  g_pf_ok = true;
+  for (var c = 0u; c < S_WORDS; c++) { set_word(&f, c, pack4x8unorm(acc[c] / ws)); }
+  return f;
 }

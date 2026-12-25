@@ -1,7 +1,7 @@
 // Mover pass 1 (FS_LINK): per probe (all mover levels) 8 vec4: 0 world pos (w = mover), 1 world normal, 2-3 parent
 // globals, 4-5 weights, 6 (world level, 1 = no parent), 7 (1 = buried). A probe inside another solid (a door's back
 // face where it overlaps the wall, a box set on the floor) is buried: its rays start inside that solid, so it has no
-// radiance and nothing reads it (mover_casc.wgsl, mover_irr.wgsl). Parents only for the top mover level (J - 1,
+// radiance and nothing reads it (mover_casc.wgsl, mover_irr.wgsl). Parents only for the top mover level's probes that update this frame (J - 1,
 // J = mu.c.z): the world probes of level J by regular-grid cell lookup, trilinear over the cells whose probe the
 // probe sees (and per texel through seams, mover_casc.wgsl). A probe that sees no level-J probe in its 8 cells (a
 // floating object away from the static surfaces the world probes sit on, or a face whose parents are all behind the mover or a wall) has no parent: its rays are traced to the end of the world's
@@ -24,7 +24,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let buried = map(P).x < 0.;
   link[o + 7] = vec4f(select(0., 1., buried), 0., 0., 0.);
   let J = i32(mu.c.z);
-  if (buried || i32(ln.w + .5) != J - 1) { return; }
+  let L = mu.lv[J - 1];
+  if (buried || i32(ln.w + .5) != J - 1 || !mv_due(m, J - 1, (u32(k) - L.x) * L.w * L.w)) { return; }
   var idx = array<f32, 8>(-1., -1., -1., -1., -1., -1., -1., -1.);
   var w: array<f32, 8>; var sv = 0.;
   // world level J of ring stack 0

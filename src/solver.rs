@@ -98,6 +98,8 @@ const RESET_KEEP: u32 = 1 << 31;
 /// words per probe for the light visibility cache (common.wgsl VIS_WORDS): 4 stamps, the light slots' factors, the
 /// static-only bits, the bits of the static-only factors kept and those factors, the direct light from them (2)
 pub(crate) const VIS_WORDS: i32 = 8 + 2 * crate::scenes::SLOT_WORDS as i32;
+/// words for the movers' read stamps (common.wgsl mv_mark_at): 2 per mover
+pub(crate) const MV_MARK_WORDS: i32 = 2 * crate::movers::MAXM as i32;
 /// a light is dynamic while it moved within this many frames: probes cache its direct light apart from the static
 /// lights', refreshed every frame (light_vis.wgsl)
 const DYN_HOLD: u32 = 8;
@@ -224,7 +226,7 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet)
 /// r² texels per slot), the near-field tiles (every slot above level 0) and the need stamps with the cell index
 /// (common.wgsl g_need). Each must fit one storage binding of the device (main.rs sizes the rings to it).
 pub fn ring_binding_bytes(rings: &crate::rings::RingSet) -> [(&'static str, u64); 3] {
-    let (mut rad, mut near, mut need) = (0u64, 0u64, 4u64);
+    let (mut rad, mut near, mut need) = (0u64, 0u64, MV_MARK_WORDS as u64);
     for (e, en) in rings.entries.iter().enumerate() {
         let (n, r) = (en.cap() as u64, 4u32 << (e % rings.nls));
         rad += n * (r * r) as u64 * 8;
@@ -242,10 +244,15 @@ pub const MAXLV: usize = 64;
 /// (lod.rs schedule): a fixed count, whatever the scene, the camera or the frame's time. Less work updates fewer probe
 /// slices a frame: light converges and follows changes more slowly, to the same result.
 pub const GI_QUALITY: [(&str, u32); 3] = [("high", 1 << 17), ("medium", 3 << 15), ("low", 1 << 16)];
+/// the most of that work the movers' probes take (movers.rs schedule), in texels
+pub fn mover_texels(work: u32) -> u64 {
+    work as u64 / 16
+}
 const MAXST: usize = crate::rings::MAX_STACKS;
 
 /// common.wgsl `Levels` (binding 9): counts and bounds. Its layout is part of the reference tracer's cache key, so it
-/// keeps 8 level rows; only a[0] is read, as the probes with light visibility words (vis_at): (r, 0, 0, every probe).
+/// keeps 8 level rows; only a[0] is read, as the probes with light visibility words (vis_at): (r, every mover probe, 0, every
+/// world probe).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LevelsUniform {
@@ -319,6 +326,14 @@ const DISP_BYTES: u64 = 16;
 struct IrrUniform {
     list: [u32; 4],
     near: [u32; 4],
+}
+
+/// The light visibility cache's passes (light_vis.wgsl): the sizes of this frame's work, and per entry point its pipeline
+/// and list binding (`march`: for the marches, then for the probes).
+struct VisPasses {
+    args: wgpu::Buffer,
+    scan: (Pipe<wgpu::ComputePipeline>, wgpu::BindGroup),
+    march: (Pipe<wgpu::ComputePipeline>, [wgpu::BindGroup; 2]),
 }
 
 /// What this frame's update does (decided in `prepare`).
@@ -437,7 +452,7 @@ pub struct Solver {
     casc_pipe_b: Option<[Pipe<wgpu::ComputePipeline>; 3]>,
     irr_pipe: Pipe<wgpu::ComputePipeline>,
     /// light visibility cache (light_vis.wgsl), when the prelude has one
-    vis_pipe: Option<Pipe<wgpu::ComputePipeline>>,
+    vis: Option<VisPasses>,
     /// frame number, and per light slot its last centre/radius (direction) and the frame that changed
     vis_frame: u32,
     vis_last: [[f32; 12]; N_SLOTS],
@@ -464,8 +479,9 @@ pub struct Solver {
     near_bg: wgpu::BindGroup,
     near_u: wgpu::Buffer,
     work: wgpu::Buffer,
-    /// per-probe contribution stamps (group 0 binding 18) and their readback
+    /// per-probe contribution stamps (group 0 binding 18), their words before the cell index, and their readback
     need: wgpu::Buffer,
+    need_len: i32,
     need_rb: crate::lod::NeedReadback,
     /// the stamps as the scheduler reads them (need_bits.wgsl), and the pass that writes them
     need_bits: wgpu::Buffer,
@@ -647,11 +663,14 @@ impl Solver {
             index_all.extend_from_slice(&m.cells);
         }
         // need stamps (4 per probe, read back by lod.rs, then 4 per probe slice, cascade.wgsl), the light visibility cache's words
-        // per probe (common.wgsl vis_at) and the cell index in one buffer
+        // per world and mover probe (common.wgsl vis_at), the movers' read stamps (mv_mark_at) and the cell index in one buffer
         // (common.wgsl g_need): one storage binding fewer, so the cascade pass stays within WebGPU's 10 storage
         // buffers per stage
         let n_units = ubase;
-        let need_len = 4 * base + 4 * n_units as i32 + VIS_WORDS * base + 4;
+        let n_mv = init.movers.as_ref().map_or(0, |m| m.probes());
+        lu.a[0][1] = n_mv as i32;
+        let vis_at = 4 * base + 4 * n_units as i32;
+        let need_len = vis_at + VIS_WORDS * (base + n_mv as i32) + MV_MARK_WORDS;
         lu.num = [nl as i32, base, mover_cells_at, need_len];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
         lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];
@@ -663,12 +682,11 @@ impl Solver {
         pn_all.extend(init.mesh_mats.iter().flat_map(|m| [[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]]]));
         // mover probes follow in g_pn (local pos / normal) and g_irr (irradiance, every level): see movers.rs
         let mover_pn_at = pn_all.len() as u32;
-        let mover_irr_n = init.movers.as_ref().map_or(0, |m| {
+        if let Some(m) = init.movers.as_ref() {
             pn_all.extend_from_slice(&m.loc);
-            m.probes()
-        });
+        }
         let pos = storage_init(device, "pos+nrm+mats", &pn_all);
-        let irr = storage_zeroed(device, "probe data", (n_total + mover_irr_n) as u64 * 5 * 16);
+        let irr = storage_zeroed(device, "probe data", (n_total + n_mv) as u64 * 5 * 16);
         // radiance: rgba16f (common.wgsl rad_pack)
         let rad = storage_zeroed(device, "rad all", rad_base as u64 * 8);
         // LOD: per-frame work list (slices, then sub-units of slices not due, then irradiance and near-field entries),
@@ -690,8 +708,9 @@ impl Solver {
             v.extend(index_all.iter().map(|&k| k as u32));
             storage_init_usage(device, "probe need + cell index", &v, wgpu::BufferUsages::COPY_SRC)
         };
-        // the marks, then the wake counters of the slot run in the frame copied (lod.rs apply_marks: wake demand)
-        let need_rb = crate::lod::NeedReadback::new(device, crate::lod::mark_words(n_total), nl as u32);
+        // the marks, then the wake counters of the slot run in the frame copied (lod.rs apply_marks: wake demand), then
+        // the movers' read stamps (movers.rs apply_marks)
+        let need_rb = crate::lod::NeedReadback::new(device, crate::lod::mark_words(n_total), nl as u32 + MV_MARK_WORDS as u32);
         let need_bits = storage_zeroed(device, "probe need bits", crate::lod::mark_words(n_total) as u64 * 4);
         let need_bits_u = uniform_init(device, "need bits", &[n_total, 0, 0, 0]);
         let nb_layout = layout(device, "need bits", &[storage_entry(0, true), storage_entry(1, false), uniform_entry(2)]);
@@ -706,7 +725,7 @@ impl Solver {
         });
         let reset_layout = layout(device, "ring reset", &[storage_entry(0, false), storage_entry(1, true), uniform_entry(2), storage_entry(3, false)]);
         let reset_list = storage_zeroed(device, "ring reset list", n_total as u64 * 8 + 64);
-        let reset_u = uniform_init(device, "ring reset", &[0u32, (need_len - 4 - VIS_WORDS * base) as u32, 0, 0]);
+        let reset_u = uniform_init(device, "ring reset", &[0u32, vis_at as u32, 0, 0]);
         let reset_bg = bind_group(device, "ring reset", &reset_layout, &[need.as_entire_binding(), reset_list.as_entire_binding(), reset_u.as_entire_binding(), rad.as_entire_binding()]);
         let reset_pipe = compute_pipeline(
             device,
@@ -895,14 +914,33 @@ impl Solver {
         });
         let casc_pipe = [("cascade trace", "main"), ("cascade shade", "shade"), ("cascade merge", "merge")].map(|(l, e)| compute_pipeline_entry(device, l, casc_src.clone(), e, &[&g0_layout, &casc_layout]));
         let p = prelude.clone();
-        let vis_pipe = prelude.vis_cache().then(|| compute_pipeline(device, "light vis", move || format!("{}\n{}", p.text(), src("light_vis.wgsl")), &[&g0_layout]));
+        let vis = prelude.vis_cache().then(|| {
+            // the marches and the probes with work, written by the scan (VisArgs: per dispatch [workgroups, 1, 1, count,
+            // mode, first word]), and the lists: 4 words per probe, then a march per probe and light
+            let n = n_total + n_mv;
+            let mut v = [0u32; 128];
+            v[..6].copy_from_slice(&[0, 1, 1, 0, 0, 4 * n]);
+            v[64..70].copy_from_slice(&[0, 1, 1, 0, 1, 0]);
+            let args = storage_init_usage(device, "light vis sizes", &v, wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::UNIFORM);
+            let list = storage_zeroed(device, "light vis list", 4 * n as u64 * (4 + N_SLOTS as u64));
+            let src = std::sync::Arc::new(move || format!("{}\n{}", p.text(), src("light_vis.wgsl")));
+            let part = |at: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &args, offset: at, size: wgpu::BufferSize::new(256) });
+            let ls = layout(device, "light vis scan", &[storage_entry(0, false), storage_entry(1, false)]);
+            let lm = layout(device, "light vis", &[storage_entry(1, false), uniform_entry(2)]);
+            let scan_bg = bind_group(device, "light vis scan", &ls, &[args.as_entire_binding(), list.as_entire_binding()]);
+            let main_bg = [0, 256].map(|at| bind_group_skip(device, "light vis", &lm, &[list.as_entire_binding(), list.as_entire_binding(), part(at)], &[0]));
+            let s = src.clone();
+            let scan = (compute_pipeline_entry(device, "light vis scan", move || s(), "scan", &[&g0_layout, &ls]), scan_bg);
+            let march = (compute_pipeline_entry(device, "light vis", move || src(), "main", &[&g0_layout, &lm]), main_bg);
+            VisPasses { args, scan, march }
+        });
         let p = prelude.clone();
         let irr_pipe = compute_pipeline(device, "irradiance", move || format!("{}\n{}", p.text(), src("irradiance.wgsl")), &[&g0_layout, &irr_layout]);
         let p = prelude.clone();
         let near_pipe = compute_pipeline(
             device,
             "near field",
-            move || format!("{}\n{}\n{}", p.text(), src("hit.wgsl"), src("near_field.wgsl")),
+            move || format!("{}\n{}\n{}", p.text().replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl")), src("hit.wgsl"), src("near_field.wgsl")),
             &[&g0_layout, &near_layout],
         );
         let p = prelude.clone();
@@ -944,7 +982,7 @@ impl Solver {
             casc_pipe,
             casc_pipe_b,
             irr_pipe,
-            vis_pipe,
+            vis,
             vis_frame: 0,
             vis_last: [[0.0; 12]; N_SLOTS],
             vis_moved: [0; N_SLOTS],
@@ -966,6 +1004,7 @@ impl Solver {
             near_u,
             work,
             need,
+            need_len,
             need_rb,
             need_bits,
             need_bits_u,
@@ -1160,12 +1199,14 @@ impl Solver {
                 eprintln!("NEED max {} recent direct {} bounce {}", rest[0], rec(0x5555_5555), rec(0xaaaa_aaaa));
             }
             self.lod.apply_marks(&st, &self.bases, self.n_total);
+            self.movers.apply_marks(&st[crate::lod::mark_words(self.n_total) as usize + self.wake_lay.nl as usize..], self.lod.ref_stamp);
         }
         self.cpu_ms.push(("marks", lap()));
         // the probes a moving object came within reach of update now (the fields were posed for this frame first)
         self.lod.mark_moved(&self.fields.moved);
         self.cpu_ms.push(("moved", lap()));
-        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, Some(lp.work as u64));
+        // (the movers' probes were given their texels first)
+        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, Some((lp.work as u64).saturating_sub(self.movers.due)));
         self.cpu_ms.push(("schedule", lap()));
         uploads.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
         self.write_waves(uploads, Some((&w.seg, &w.sub, if lp.vis > 0 { &w.wake[..] } else { &[] })));
@@ -1284,7 +1325,8 @@ impl Solver {
     /// Frame number and light-move stamps for the light visibility cache (common.wgsl Frame: sun_col.w = this frame,
     /// the frame each light last moved in light_col[i].w, sun_dir.w and rects[4i + 3].w), and the split of the lights
     /// into static and dynamic (num_rects.y: the dynamic lights' bits; z, w: the frame since which a cached static or
-    /// dynamic shadow factor is current), and the frame the moving geometry last changed (static_lights.y).
+    /// dynamic shadow factor is current), and the frame the moving geometry last changed (static_lights.y),
+    /// and whether it changes other than as the mesh movers list (z).
     pub fn vis_stamps(&mut self, u: &mut crate::gpu_util::FrameUniform) {
         self.vis_frame += 1;
         let mut cur = [[0.0f32; 12]; N_SLOTS];
@@ -1343,6 +1385,7 @@ impl Solver {
             self.vis_geo = f;
         }
         u.static_lights[1] = self.vis_geo;
+        u.static_lights[2] = (self.vis_dyn_time || self.vis_untracked) as u32;
     }
 
     /// Call after the frame's command buffers were submitted (maps the contribution-mark readback).
@@ -1385,22 +1428,31 @@ impl Solver {
                 dispatch_1d(&mut pass, self.n_total.div_ceil(32));
             }
             self.need_rb.copy(enc, slot, &self.need_bits);
+            let n = 4 * MV_MARK_WORDS as u64;
+            self.need_rb.copy_extra(enc, slot, &self.need, 4 * self.need_len as u64 - n, 4 * self.wake_lay.nl as u64, n);
             slot
         });
         let irr_count = match lod {
             Some(n) => n,
             None => self.n_total,
         };
-        if let Some(vis) = self.vis_pipe.as_ref().and_then(|p| p.get()) {
+        if let Some((v, scan, march)) = self.vis.as_ref().and_then(|v| Some((v, v.scan.0.get()?, v.march.0.get()?))) {
+            for at in [0, 12, 256, 268] {
+                enc.clear_buffer(&v.args, at, Some(4));
+            }
             serial_barrier(enc);
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("light vis"),
-                timestamp_writes: timer.writes("light vis"),
-            });
-            pass.set_pipeline(&vis);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light vis"), timestamp_writes: timer.writes("light vis") });
+            // which of the world and mover probes have work, then their marches, then those probes (light_vis.wgsl:
+            // blocked bits for the base probes, shadow factors for all)
+            pass.set_pipeline(&scan);
             pass.set_bind_group(0, &self.g0, &[]);
-            // every probe (light_vis.wgsl: blocked bits for the base probes, shadow factors for all)
-            dispatch_1d(&mut pass, self.n_total);
+            pass.set_bind_group(1, &v.scan.1, &[]);
+            dispatch_1d(&mut pass, self.n_total + self.movers.probes());
+            pass.set_pipeline(&march);
+            for (bg, at) in v.march.1.iter().zip([0, 256]) {
+                pass.set_bind_group(1, bg, &[]);
+                pass.dispatch_workgroups_indirect(&v.args, at);
+            }
         }
         // the cascades: each chunk's trace, the shading of its hits, then its merge, wave by wave (top-down: each reads
         // its parent entries' texels, merged by earlier waves)
@@ -1486,7 +1538,7 @@ impl Solver {
             drop(pass);
             let (h, c0) = (self.wake_lay.hdr as u64, self.wake_lay.counter(slot, 0) as u64);
             if let Some(rb) = rb {
-                self.need_rb.copy_extra(enc, rb, &self.work, 4 * c0);
+                self.need_rb.copy_extra(enc, rb, &self.work, 4 * c0, 0, 4 * self.wake_lay.nl as u64);
             }
             enc.clear_buffer(&self.work, 4 * c0, Some(4 * h));
         }

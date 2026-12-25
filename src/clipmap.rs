@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use crate::field_pool::FieldPool;
 use crate::fields::{inv_rigid, world_box, Bvh, FieldLib};
+use crate::lod::MovedPose;
 use crate::gpu_util::*;
 use crate::perf::GpuTimer;
 use crate::scenes::{Pose, SceneTime};
@@ -134,11 +135,13 @@ pub struct MeshMover {
     inv: [[f32; 4]; 3],
     bmin: Vec3,
     bmax: Vec3,
+    /// its bounds where the clipmap holds it
+    at: Option<MovedPose>,
 }
 
 impl MeshMover {
     pub fn new(field: usize, inst: usize, mat: f32, light: bool, pose: fn(&SceneTime) -> Pose) -> Self {
-        Self { field, inst, mat, light, pose, on: false, key: None, inv: [[0.0; 4]; 3], bmin: Vec3::ZERO, bmax: Vec3::ZERO }
+        Self { field, inst, mat, light, pose, on: false, key: None, inv: [[0.0; 4]; 3], bmin: Vec3::ZERO, bmax: Vec3::ZERO, at: None }
     }
 }
 
@@ -382,12 +385,12 @@ pub struct FieldGpu {
     pub last: String,
     /// the movers that moved this frame (prepare): per mover its bounds at the last frame's pose and at this frame's
     /// (where it turned on or off, at the pose it has)
-    pub moved: Vec<crate::lod::MovedPose>,
+    pub moved: Vec<MovedPose>,
 }
 
 /// A mover's bounds at a pose (rigid: rotation `rot`, then translation `pos`): its bounding sphere and its box.
-fn moved_pose(f: &crate::fields::Field, rot: Mat3, pos: Vec3) -> crate::lod::MovedPose {
-    crate::lod::MovedPose {
+fn moved_pose(f: &crate::fields::Field, rot: Mat3, pos: Vec3) -> MovedPose {
+    MovedPose {
         c: (rot * f.ctr + pos).to_array(),
         r: f.rad,
         bc: (rot * (0.5 * (f.lo + f.hi)) + pos).to_array(),
@@ -583,8 +586,8 @@ impl FieldGpu {
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &SceneTime, view: ClipView, force: bool, budget_us: Option<f64>) {
         let Some(lib) = self.lib.clone() else { return };
         let cam = view.eye;
-        // mesh movers -> instances (+ the direct-evaluation uniform block); moved movers' old and new spheres
-        let mut moved: Vec<(Vec3, f32)> = vec![];
+        // mesh movers -> instances (+ the direct-evaluation uniform block); moved movers' old and new bounds
+        let mut moved: Vec<MovedPose> = vec![];
         let mut moved_any = false;
         self.moved.clear();
         // MOVED_NOW=0: report no motion (A/B): the probes, shadow factors and near field it updates at once then
@@ -599,12 +602,11 @@ impl FieldGpu {
             // the rotation's change at the sphere's radius (Frobenius norm of the difference, at least the spectral)
             let mut disp = 0.0;
             if mv.key != Some(key) {
-                let wc = p.rot * c + p.pos;
                 match mv.key {
                     _ if !track => {}
                     Some((pos0, rot0, on0)) if on0 || p.on => {
                         let rot0 = Mat3::from_cols_array(&rot0);
-                        let wc0 = rot0 * c + pos0;
+                        let (wc, wc0) = (p.rot * c + p.pos, rot0 * c + pos0);
                         let dr = (p.rot - rot0).to_cols_array().iter().map(|x| x * x).sum::<f32>().sqrt();
                         disp = if on0 && p.on { (wc - wc0).length() + r * dr } else { f32::MIN_POSITIVE };
                         if on0 {
@@ -620,14 +622,13 @@ impl FieldGpu {
                     }
                     _ => {}
                 }
-                // the clipmap recomposites around a mover's old and new spheres
-                let old = self.uni.mv[5 * k + 3];
-                if mv.on {
-                    moved.push((Vec3::new(old[0], old[1], old[2]), old[3]));
-                }
+                // the clipmap recomposites around a mover's old and new bounds
+                moved.extend(mv.at.filter(|_| mv.on));
+                let at = moved_pose(f, p.rot, p.pos);
                 if p.on {
-                    moved.push((wc, r));
+                    moved.push(at);
                 }
+                mv.at = Some(at);
                 mv.inv = inv_rigid(p.rot, p.pos);
                 (mv.bmin, mv.bmax) = world_box(p.rot, p.pos, f.lo, f.hi);
                 mv.on = p.on;
@@ -652,10 +653,7 @@ impl FieldGpu {
             let rigid: Vec<Rigid> = if clip.movers_in_clip {
                 (0..self.movers.len())
                     .filter(|&k| self.movers[k].on)
-                    .map(|k| {
-                        let (m, s) = (&self.movers[k], self.uni.mv[5 * k + 3]);
-                        Rigid { inst: m.inst, ctr: Vec3::new(s[0], s[1], s[2]), rad: s[3] }
-                    })
+                    .filter_map(|k| Some(Rigid { inst: self.movers[k].inst, at: self.movers[k].at? }))
                     .collect()
             } else {
                 vec![]
@@ -729,7 +727,9 @@ impl FieldGpu {
                 us_left -= taken as f64 * CLASSIFY_US;
             }
             mark(&mut ph, 1);
-            let classes: Vec<_> = dirty.par_iter().map(|d| clip.classify(&lib, &rigid, d, force || budget_us.is_some())).collect();
+            // (a brick whose movers alone changed is a few box tests: not worth waking threads for)
+            let class = |d: &Dirty| clip.classify(&lib, &rigid, d, force || budget_us.is_some());
+            let classes: Vec<_> = if dirty.iter().any(|d| d.stat) { dirty.par_iter().map(class).collect() } else { dirty.iter().map(class).collect() };
             let n_dirty = dirty.len();
             for (d, (stat, movers, rough)) in dirty.into_iter().zip(classes) {
                 if let Some(k) = rough {
@@ -977,7 +977,7 @@ const STAGE_GROUP: u64 = 81 * 256;
 const COMP_U_STRIDE: u64 = 256;
 /// composited distances are clamped to CAP voxels (at least the band plus a brick's half diagonal), so the instances
 /// listed for a brick are those within CAP voxels of it; a moved mover dirties the bricks within CAP voxels of its
-/// old and new spheres
+/// old and new bounds (pose_dist)
 const CAP: f32 = 10.0;
 /// from a dense sample to the farthest of the brick's voxels nearest it (the 9³ voxels split in 2³ blocks around the
 /// samples: at most 2½ voxels per axis)
@@ -1014,11 +1014,10 @@ struct Dirty {
     stat: bool,
 }
 
-/// A rigid mover in the clipmap at this frame's pose: its instance and world sphere.
+/// A rigid mover in the clipmap: its instance and its bounds at this frame's pose.
 struct Rigid {
     inst: usize,
-    ctr: Vec3,
-    rad: f32,
+    at: MovedPose,
 }
 
 /// world brick b's page (toroidal), x fastest
@@ -1046,6 +1045,17 @@ fn dense_sample(b: IVec3, j: usize, h: f32) -> Vec3 {
 /// From p to the box (0 inside it).
 fn box_dist(p: Vec3, (lo, hi): (Vec3, Vec3)) -> f32 {
     (p - p.clamp(lo, hi)).length()
+}
+
+/// At most the distance from a mover's bounds to the box: to its sphere, or the gaps between the two boxes along the
+/// mover's axes or the world's (along any three perpendicular axes, the length of the gaps bounds the distance).
+fn pose_dist(m: &MovedPose, (lo, hi): (Vec3, Vec3)) -> f32 {
+    let sphere = box_dist(Vec3::from(m.c), (lo, hi)) - m.r;
+    let (d, e, h) = (0.5 * (lo + hi) - Vec3::from(m.bc), 0.5 * (hi - lo), Vec3::from(m.h));
+    let ax = m.ax.map(Vec3::from);
+    let own = Vec3::from_array(ax.map(|a| d.dot(a).abs() - e.dot(a.abs()))) - h;
+    let world = d.abs() - e - (ax[0].abs() * h.x + ax[1].abs() * h.y + ax[2].abs() * h.z);
+    sphere.max(own.max(Vec3::ZERO).length()).max(world.max(Vec3::ZERO).length())
 }
 
 /// world dense sample j's element of Level::dense (toroidal), x fastest
@@ -1224,9 +1234,9 @@ impl Clip {
     }
 
     /// The bricks to recomposite: those a level's window scrolls into (all of them when `force`; the static
-    /// instances and the movers), and those within CAP voxels of a moved mover's sphere (centre, radius) in a window
+    /// instances and the movers), and those within CAP voxels of a moved mover's bounds in a window
     /// (the movers only).
-    fn dirty_bricks(&mut self, cam: Vec3, moved: &[(Vec3, f32)], force: bool) -> Vec<Dirty> {
+    fn dirty_bricks(&mut self, cam: Vec3, moved: &[MovedPose], force: bool) -> Vec<Dirty> {
         let mut out: Vec<Dirty> = vec![];
         for li in 0..self.levels.len() {
             let lv = &mut self.levels[li];
@@ -1275,7 +1285,8 @@ impl Clip {
             }
             // CAP voxels, and one for the voxels a brick shares with its lower neighbours
             let reach = (CAP + 1.0) * lv.h;
-            for &(ctr, rad) in moved {
+            for m in moved {
+                let (ctr, rad) = (Vec3::from(m.c), m.r);
                 // brick b holds the points (8b + ½ .. 8b + 8½)·h
                 let lo = (((ctr - rad - reach) / lv.h - 0.5) / 8.0).floor().as_ivec3().max(o2);
                 let hi = (((ctr + rad + reach) / lv.h - 0.5) / 8.0).floor().as_ivec3().min(o2 + NB - 1);
@@ -1283,7 +1294,7 @@ impl Clip {
                     for y in lo.y..=hi.y {
                         for x in lo.x..=hi.x {
                             let b = IVec3::new(x, y, z);
-                            if box_dist(ctr, brick_box(b, lv.h)) <= rad + reach {
+                            if pose_dist(m, brick_box(b, lv.h)) <= reach {
                                 add(b, false, &mut out);
                             }
                         }
@@ -1319,7 +1330,7 @@ impl Clip {
 
     /// A dirty brick of level li. Its static instances (when `stat`): their union's distance at its 8 dense samples,
     /// and stored (those within CAP voxels of it listed) when a sample is within DENSE_REACH + BAND voxels of the
-    /// surface, else their distance at its centre. Its movers: those whose spheres come within CAP voxels of it.
+    /// surface, else their distance at its centre. Its movers: those whose bounds come within CAP voxels of it.
     /// `rough` (the first fill, and every fill with a budget): a brick whose centre lies three DENSE_REACH and the band from the surface is empty
     /// (no sample comes within the band, even were the fields' slopes up to 2), and its samples take the bound that
     /// slope gives from the centre, the third value naming the centre's nearest instance to refine them from
@@ -1328,7 +1339,7 @@ impl Clip {
         let h = self.levels[d.li].h;
         let cap = CAP * h;
         let bx = brick_box(d.b, h);
-        let movers = rigid.iter().filter(|m| box_dist(m.ctr, bx) <= m.rad + cap).map(|m| m.inst as i32).collect();
+        let movers = rigid.iter().filter(|m| pose_dist(&m.at, bx) <= cap).map(|m| m.inst as i32).collect();
         let (lo, hi) = (bx.0 - cap, bx.1 + cap);
         if !d.stat {
             return (None, movers, None);
