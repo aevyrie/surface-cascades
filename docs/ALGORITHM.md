@@ -290,7 +290,7 @@ there (a face over open space) the radiance beyond t_k is 0. A hit is shaded wit
 meets, as a specular hit is (`hit_id`, below): in the gap under a resting object, narrower than a voxel, the field's
 nearest-voxel material switches between the object's and the floor's in voxel-sized blocks, which the hits would
 carry into the contact shadow as tinted patches. Rays start where the distance field is at least twice
-the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. The same trace runs on the solver side for coarse probes (`near_field.wgsl`). The rays run
+the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. The solver traces [0, start) for coarse probes too (Coarse probes' near fields, below). The rays run
 before the view pass, from this frame's G-buffer, at a fixed number of points per frame whatever the resolution and
 whatever moves (setting `contactDetail`; high, the default: 256,000; medium: 113,800): the pixels of a grid of stride
 s = max(2, √(pixels / points)), and nothing in it changes from frame to
@@ -316,6 +316,22 @@ radius), subtracted from its bounding sphere's distance.
   the view moves, trading it for lag (E7), and next to a moving object it stays.
 - **E6b, contact blur.** The box spreads the contact term over 3 s pixels of its surface: a contact shadow is that much
   wider, and lighter at its line, than the traced one (s = 2 at 1280×800; medium: 3).
+
+### Coarse probes' near fields
+
+A level-i probe's merged radiance covers [start_i, ∞). Lookups that read level i for all light (hits, pixels beyond the
+finer level) need [0, start_i) as well: `near_field.wgsl` traces 8 × 8 octahedral directions over it and stores each
+hit's radiance, and nothing where a ray misses. The probe's integration (`near_irr.wgsl`, one workgroup per probe)
+takes a hit's radiance from that tile and a miss's from the probe's merged radiance in the same solid angle.
+
+The two run on different terms. A probe integrates in the frame any of its slices changes (the GPU queues it as the
+slice runs), so light from beyond start is never late. Its rays are traced only to keep the hits current: near fields
+take at most a quarter of the frame's fixed work (`lod.rs` NEAR_SHARE; at high 512 of them), whatever the scene. New probes come first, in the frame they
+enter, and are the only ones traced beyond that number. Then come the probes whose near field is out of date, because
+their radiance changed since its last trace (known to the CPU from the change marks it reads back, a few frames late)
+or because a moving object reached it: each is due 4 frames after its last trace at the earliest. The rest refresh at 8
+times their level's period. When more are due than fit, those overdue by the most of their own periods go first and
+the others wait.
 
 ## Moving objects
 
@@ -365,8 +381,8 @@ that frame runs the list with the slice's level (indirect dispatches sized on th
 without a readback, and a still scene queues nothing. A moving object updates what it reaches in
 the frame it moves: per mover that moved, a sphere holding it at both poses (its bounding sphere grown by how far
 any of its points moved) marks the texels of every active probe whose thin ray passes through it within the ray's
-interval (tested exactly, after cone tests per slice and per run of 8 texels), and the near field of a probe whose
-interval start encloses part of it. The seams a texel traces at its interval's ends are a probe spacing long; an
+interval (tested exactly, after cone tests per slice and per run of 8 texels), and makes the near field of a probe
+whose interval start encloses part of it out of date. The seams a texel traces at its interval's ends are a probe spacing long; an
 object there reaches the texel through the change rule, as a parent's change does. Where their slice is not due, the marked texels update in runs of 8 (a list of their own,
 dispatched with their level), and a run counts as changed against the same limit as a slice. A changed run queues
 its slice in the wake list as a changed slice does, so the texels the object reached trace again within the 4-frame
@@ -377,15 +393,17 @@ trace is deterministic, so refreshing unchanged inputs would repeat its last res
 
 The periods count ticks of each level entry's own round-robin clock. The probe updates do a fixed amount of work per
 frame, counted in cascade texels (`giQuality`: 2^17 at high, 3·2^15 at medium, 2^16 at low), whatever the scene, the
-camera or the time a frame takes; a near-field probe counts as its 64 rays. Every kind of update is taken from it, in
+camera or the time a frame takes; a near field counts as its 64 rays. Every kind of update is taken from it, in
 this order, and every kind can be cut to what is left:
+- The coarse probes' near fields, up to a quarter of the frame (Coarse probes' near fields); the shares below are of
+  what they leave.
 - Probes in cells that entered a window. Their seam codes and history are invalid until they trace, and other probes
   merge them, so they always run; the ring follow that snaps them (Probe rings) takes at most half the frame's work.
 - The texels a moving object reaches, up to 3/8 of the frame. They run by direction range, the same 8 directions of
   every probe on the same frame, in turn: over their share, the time until an object's texels follow it grows.
 - Probes needed again and probes newly in LOD range (they hold older light), finer levels first, as many whole probes
   as fit; the rest wait for the next frames.
-- The slices queued in the wake lists, after the near fields they bring: each entry as many as its last wake list read
+- The slices queued in the wake lists: each entry as many as its last wake list read
   back held; when they don't all fit, the entries share what is left in proportion to that, so a bounce building up
   moves through the coarse levels' far field as fast as through the fine levels.
 - The entries' periodic sets, which keep three quarters of the frame from the kinds before them: while light

@@ -40,9 +40,9 @@ const SCR_WORDS: u32 = 7u;   // = solver.rs SCR_WORDS
 // wave.n.y the wake lists, then per slice its last claim (claim_at), then the dispatches' scratch
 // and hit list. Wake lists (solver.rs): WAKE_SLOTS slots, slot
 // T % WAKE_SLOTS run in frame T. First the slots' counters (wake_hdr): one per
-// level entry, then the level-0 probes and the coarse probes whose wake run needs their irradiance or near field; its
+// level entry, then the level-0 probes and the coarse probes that integrate (irradiance.wgsl, near_irr.wgsl); its
 // lists (wake_list): per entry from its first slice (lvx.c[lv].w) the slice entries ((slice << 2) | needed << 1),
-// then the irradiance probes, then the near-field probes (global probe << 1).
+// then the level-0 probes, then the coarse ones (global probe << 1).
 @group(1) @binding(3) var<storage, read_write> work: array<atomic<u32>>;
 const LATENCY: u32 = 4u;   // = lod.rs LATENCY
 const WAKE_SLOTS: u32 = 5u;   // LATENCY + 1: a slot is never filled while it is run
@@ -111,7 +111,7 @@ const BOUNCE_MARK_LV: i32 = 0;
 // reads
 var<workgroup> w_acc: array<atomic<u32>, 24>;
 var<workgroup> w_q: array<u32, 8>;   // per run: its global slice + 1 if it queues the slice (0: not)
-var<workgroup> w_c: array<u32, 8>;   // per run: 1 if it is its probe's first change this frame
+var<workgroup> w_c: array<u32, 8>;   // per run: its probe + 1 if it is the probe's first change this frame (0: not)
 var<workgroup> w_run: array<u32, 8>;   // main, per slice of the workgroup: 1 if it is claimed here
 const ACC_Q: f32 = 4096.;
 const SLICE: u32 = 64u;   // = lod.rs SLICE
@@ -309,7 +309,7 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
     var changed = false;
     if (t.fresh) { g_need[gu + 3u] = lu; g_need[gk + 2u] = st; }
     else if (dl > lim || abs(f32(lu) - f32(g_need[gu + 3u])) > lim) {
-      changed = true; w_c[slot] = u32(g_need[gk + 2u] != st); g_need[gk + 2u] = st;
+      changed = true; w_c[slot] = select(0u, g + 1u, g_need[gk + 2u] != st); g_need[gk + 2u] = st;
       if (!part) { g_need[gu + 3u] = lu; }
     }
     let cr = atomicLoad(&w_acc[slot * 3u + 2u]);
@@ -337,23 +337,17 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
       // the slice's entry (a sub-unit's entry names the sub-unit)
       if (n < u32(A.w) * upl) { atomicStore(&work[wake_list(ws) + s0 + n], ((gs - s0) << 2u) | (t.ent & 2u)); }
     }
-    if (unit == span) {
-      g_need[gu] = st;
-      let nl = u32(lvl.num.x);
-      // a slice run from the wake list: its probe's irradiance (level 0) or near field (with its first slice) follows;
-      // so does a coarser probe's near field, which holds the irradiance its readers' hits take, in the frame any of
-      // its slices changes (once: its first change this frame)
-      let lv0 = casc.lv % lvx.st.x == 0;
-      if (casc.list.z == 2u || (!lv0 && w_c[slot] != 0u)) {
-        let ws = st % WAKE_SLOTS; let N = u32(lvl.num.y); let U = wave.n.z - 2u * N;
-        if (lv0) {
-          let n = atomicAdd(&work[wake_hdr(ws) + nl], 1u);
-          if (n < N) { atomicStore(&work[wake_list(ws) + U + n], g << 1u); }
-        } else if ((gs - s0) % upl == 0u || w_c[slot] != 0u) {
-          let n = atomicAdd(&work[wake_hdr(ws) + nl + 1u], 1u);
-          if (n < N) { atomicStore(&work[wake_list(ws) + U + N + n], g << 1u); }
-        }
-      }
+    if (unit == span) { g_need[gu] = st; }
+    // the probe's integration follows: at level 0 for a slice run from the wake list (lod.rs lists the others'), for a
+    // coarser probe on its first change this frame, whichever run it is
+    let lv0 = casc.lv % lvx.st.x == 0;
+    var integ = w_c[slot] != 0u;
+    if (lv0) { integ = casc.list.z == 2u; }
+    else { for (var s = 0u; s < slot; s++) { integ = integ && w_c[s] != w_c[slot]; } }
+    if (integ) {
+      let ws = st % WAKE_SLOTS; let N = u32(lvl.num.y); let U = wave.n.z - 2u * N; let c = select(1u, 0u, lv0);
+      let n = atomicAdd(&work[wake_hdr(ws) + u32(lvl.num.x) + c], 1u);
+      if (n < N) { atomicStore(&work[wake_list(ws) + U + c * N + n], g << 1u); }
     }
   }
 }
