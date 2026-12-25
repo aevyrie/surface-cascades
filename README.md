@@ -431,8 +431,8 @@ picks a phase.
   Each compile logs its time; `COLD_SHADERS=1` bypasses the driver's shader cache, so the times are those of a first
   run (`COLD_SHADERS=<tag>`: bypasses it the first time the tag is used, for a second scene compiled after a first).
   On the web the browser compiles them in the background (`web/pipelines.js`), several at once, the start view's first
-  and then the slowest, from the moment the page opens where the scene has a recording (`web/early.js`); until the first
-  picture they leave cores free for the page's own setup. The page's status line counts them. Until all are ready the page draws the scene's G-buffer in even light, with
+  and then the slowest, from the moment the page opens where the scene has a recording (`web/early.js`); they leave
+  two cores free, for the page and the browser. The page's status line counts them. Until all are ready the page draws the scene's G-buffer in even light, with
   a shader that reads no field, probe or light (view.wgsl `start_main`), so the scene can be moved through at once.
 - Static lights (`frame.static_lights`): when no static material is a direct light (the scene's `direct_ids`), soft
   shadows skip material lookups.

@@ -47,9 +47,10 @@ const ORDER = ['start view', 'hit shade', 'view', 'direct light', 'edge shadows'
 const rank = label => { const i = ORDER.indexOf(label); return i < 0 ? ORDER.length : i; };
 const waiting = [];   // [rank, start]
 let running = 0;
-// Compiles take every core the browser gives them (all but one), and the page's own thread, which sets the renderer up,
-// then hardly runs: until the first picture they leave it one more, and that of the start view, which is soon done.
-let most = Math.max(2, (navigator.hardwareConcurrency || 4) - 2);
+// Left alone, a browser compiles on all cores but one, and the page's own thread, which shares that one with the rest of
+// the browser, hardly runs until the last is done. One core more is left free for it, so that the page answers and the
+// start view moves meanwhile.
+const most = Math.max(2, (navigator.hardwareConcurrency || 4) - 2);
 function next() {
   while (waiting.length && running < most) {
     running++;
@@ -62,8 +63,6 @@ export const compile = (device, label, desc) => new Promise((done, failed) => {
   waiting.splice(at < 0 ? waiting.length : at, 0, [r, async () => device.createComputePipelineAsync(desc()).then(done, failed)]);
   if (waiting.length === 1) queueMicrotask(next);   // when the task has asked for all of its own
 });
-/// The first picture is drawn (or there is none to wait for): compile as many at once as the browser does.
-export function allCores() { if (most !== Infinity) { most = Infinity; next(); } }
 
 // ---- the device ----------------------------------------------------------------------------------------------------
 const OPTIONS = { powerPreference: 'high-performance' };   // as bevy_render asks for its adapter

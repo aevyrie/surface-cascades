@@ -6,7 +6,7 @@
 // (`rcStarting`, render.rs) frames run as soon as its start view has compiled, and show that; otherwise (a changed
 // setting needs new pipelines) animation frames are held and the last picture stays.
 // Pipelines the page asked for as it opened (early.js) are taken from there.
-import { allCores, compile, remember, warmed } from './early.js';
+import { compile, remember, warmed } from './early.js';
 
 let pending = 0, done = 0, total = 0, held = [], startReady = false;
 let onProgress = () => {}, onError = () => {};
@@ -15,7 +15,7 @@ export function pipelineProgress(progress, error) { onProgress = progress; onErr
 const raf = window.requestAnimationFrame.bind(window);
 const caf = window.cancelAnimationFrame.bind(window);
 let heldId = -1;   // ids of held callbacks are negative
-window.requestAnimationFrame = f => { if (!pending || (window.rcStarting && startReady)) return raf(f); if (!window.rcStarting) allCores(); held.push([--heldId, f]); return heldId; };
+window.requestAnimationFrame = f => { if (!pending || (window.rcStarting && startReady)) return raf(f); held.push([--heldId, f]); return heldId; };
 window.cancelAnimationFrame = id => { if (id < 0) held = held.filter(h => h[0] !== id); else caf(id); };
 function release() { const h = held; held = []; for (const [, f] of h) raf(f); }
 
@@ -40,7 +40,6 @@ if (window.GPUDevice) {
   pass.setPipeline = function (p) {
     const c = p instanceof GPUComputePipeline ? p : real.get(p);
     if (c) { skip.delete(this); setPipeline.call(this, c); } else skip.add(this);
-    if (c && p.label === 'start view') allCores();
   };
   pass.dispatchWorkgroups = function (...a) { if (!skip.has(this)) dispatchWorkgroups.apply(this, a); };
   pass.dispatchWorkgroupsIndirect = function (...a) { if (!skip.has(this)) dispatchWorkgroupsIndirect.apply(this, a); };
