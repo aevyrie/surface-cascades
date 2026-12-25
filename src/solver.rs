@@ -345,8 +345,9 @@ struct IrrUniform {
 enum Plan {
     /// every probe of every level, then the near field of every coarse probe (`near_all` of them)
     Full { near_all: u32 },
+    /// `near`: the list's near fields to trace, `near_irr`: the coarse probes to integrate from the same offset;
     /// `wake`: the wake slot run this frame (None: no change marks, contribution scheduling off)
-    Lod { seg: Vec<(u32, u32)>, irr: (u32, u32), near: (u32, u32), wake: Option<u32> },
+    Lod { seg: Vec<(u32, u32)>, irr: (u32, u32), near: (u32, u32), near_irr: u32, wake: Option<u32> },
 }
 
 /// wake lists (cascade.wgsl): slots, one run per frame (lod.rs LATENCY + 1: a slot is never filled while it runs)
@@ -449,8 +450,6 @@ pub struct Solver {
     irr_u_wake: wgpu::Buffer,
     irr_bg_wake_near: wgpu::BindGroup,
     irr_u_wake_near: wgpu::Buffer,
-    near_bg_wake: wgpu::BindGroup,
-    near_u_wake: wgpu::Buffer,
     /// parent links per global probe (a moving window rewrites its entry's)
     par: wgpu::Buffer,
     pub frame: wgpu::Buffer,
@@ -489,7 +488,9 @@ pub struct Solver {
     irr_bg_near: wgpu::BindGroup,
     irr_u: wgpu::Buffer,
     irr_u_near: wgpu::Buffer,
+    /// coarse probes: near field (near_field.wgsl) and integration (near_irr.wgsl)
     near_pipe: Pipe<wgpu::ComputePipeline>,
+    near_irr_pipe: Pipe<wgpu::ComputePipeline>,
     near_bg: wgpu::BindGroup,
     near_u: wgpu::Buffer,
     work: wgpu::Buffer,
@@ -719,7 +720,7 @@ impl Solver {
         // the indirect dispatch sizes of the wake slot run each frame
         let wake_args = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wake dispatch sizes"),
-            size: (3 * (nl as u64 + 3) * 4).max(16),
+            size: 3 * (nl as u64 + 2) * 4,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -874,7 +875,7 @@ impl Solver {
             &near_layout,
             &[near_u.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
         );
-        // the wake lists' irradiance, near field and near irradiance read their lists and counts from the work buffer
+        // the wake lists' level-0 and coarse irradiance read their lists and counts from the work buffer
         let irr_u_wake = uniform_init(device, "irr u wake", &IrrUniform::zeroed());
         let irr_bg_wake = bind_group(
             device,
@@ -888,13 +889,6 @@ impl Solver {
             "irr wake near",
             &irr_layout,
             &[irr.as_entire_binding(), irr_u_wake_near.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
-        );
-        let near_u_wake = uniform_init(device, "near u wake", &[0u32; 4]);
-        let near_bg_wake = bind_group(
-            device,
-            "near wake",
-            &near_layout,
-            &[near_u_wake.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
         );
         let lod = {
             let lv: Vec<(f32, &[[f32; 4]], [usize; 3], u32)> = (0..nl)
@@ -953,6 +947,8 @@ impl Solver {
             move || format!("{}\n{}\n{}", p.text(), src("hit.wgsl"), src("near_field.wgsl")),
             &[&g0_layout, &near_layout],
         );
+        let p = prelude.clone();
+        let near_irr_pipe = compute_pipeline(device, "near irradiance", move || format!("{}\n{}", p.text(), src("near_irr.wgsl")), &[&g0_layout, &irr_layout]);
         movers.build_passes(device, &prelude, &g0_layout, &irr);
         let diag = (0..3).map(|a| (init.bounds.1[a] - init.bounds.0[a]).powi(2)).sum::<f32>().sqrt();
         let bias = match init.voxel {
@@ -979,8 +975,6 @@ impl Solver {
             irr_u_wake,
             irr_bg_wake_near,
             irr_u_wake_near,
-            near_bg_wake,
-            near_u_wake,
             par,
             frame,
             g0_layout,
@@ -1007,6 +1001,7 @@ impl Solver {
             irr_u,
             irr_u_near,
             near_pipe,
+            near_irr_pipe,
             near_bg,
             near_u,
             work,
@@ -1171,7 +1166,7 @@ impl Solver {
                 let list: Vec<u32> = (near_base..self.n_total).map(|g| g << 1).collect();
                 queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&list));
                 queue.write_buffer(&self.near_u, 0, bytemuck::cast_slice(&[0u32, near_all, near_base, 0]));
-                let iu = IrrUniform { list: [0, near_all, 1, 1], near: [near_base, 0, 0, 0] };
+                let iu = IrrUniform { list: [0, near_all, 1, 0], near: [near_base, 0, 0, 0] };
                 queue.write_buffer(&self.irr_u_near, 0, bytemuck::bytes_of(&iu));
             }
             for c in &mut self.cascades {
@@ -1232,7 +1227,7 @@ impl Solver {
         self.write_waves(queue, Some((&w.seg, &w.sub)));
         let iu = IrrUniform { list: [w.irr.0, w.irr.1, 1, 0], near: [near_base, 0, 0, 0] };
         queue.write_buffer(&self.irr_u, 0, bytemuck::bytes_of(&iu));
-        let iu = IrrUniform { list: [w.near.0, w.near.1, 1, 1], near: [near_base, 0, 0, 0] };
+        let iu = IrrUniform { list: [w.near.0, w.near_irr, 1, 0], near: [near_base, 0, 0, 0] };
         queue.write_buffer(&self.irr_u_near, 0, bytemuck::bytes_of(&iu));
         queue.write_buffer(&self.near_u, 0, bytemuck::cast_slice(&[w.near.0, w.near.1, near_base, 0]));
         let cam = self.lod.last_cam.unwrap_or(lp.cam);
@@ -1248,9 +1243,8 @@ impl Solver {
             let iu = IrrUniform { list: [lists + wl.n_units, wl.n_total, 1, 0], near: [near_base, wl.counter(slot, nl) + 1, 0, 0] };
             queue.write_buffer(&self.irr_u_wake, 0, bytemuck::bytes_of(&iu));
             let near_at = lists + wl.n_units + wl.n_total;
-            let iu = IrrUniform { list: [near_at, wl.n_total, 1, 1], near: [near_base, wl.counter(slot, nl + 1) + 1, 0, 0] };
+            let iu = IrrUniform { list: [near_at, wl.n_total, 1, 0], near: [near_base, wl.counter(slot, nl + 1) + 1, 0, 0] };
             queue.write_buffer(&self.irr_u_wake_near, 0, bytemuck::bytes_of(&iu));
-            queue.write_buffer(&self.near_u_wake, 0, bytemuck::cast_slice(&[near_at, wl.n_total, near_base, wl.counter(slot, nl + 1) + 1]));
             let mut au = WakeArgsUniform { h: [wl.counter(slot, 0), nl, 0, 0], ..WakeArgsUniform::zeroed() };
             // each entry's wake list runs at most the slices the schedule granted it (cascade.wgsl: list.y)
             let list_y = std::mem::offset_of!(WaveUniform, seg) + std::mem::offset_of!(CascUniform, list) + 4;
@@ -1276,7 +1270,7 @@ impl Solver {
                 }
             }
         }
-        self.plan = Plan::Lod { seg: w.seg, irr: w.irr, near: w.near, wake };
+        self.plan = Plan::Lod { seg: w.seg, irr: w.irr, near: w.near, near_irr: w.near_irr, wake };
     }
 
     /// The waves' entry tables for this frame: each entry over whole workgroups, as many invocations as its texels
@@ -1418,13 +1412,13 @@ impl Solver {
     /// Encode one solver update: cascades top-down, then probe integration (and, with LOD, the near field of the
     /// coarse probes).
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
-        let (Some(casc_pipe), Some(casc_shade), Some(irr_pipe), Some(near_pipe), Some(reset_pipe)) =
-            (self.casc_pipe.0.get(), self.casc_pipe.1.get(), self.irr_pipe.get(), self.near_pipe.get(), self.reset_pipe.get())
+        let (Some(casc_pipe), Some(casc_shade), Some(irr_pipe), Some(near_pipe), Some(near_irr_pipe), Some(reset_pipe)) =
+            (self.casc_pipe.0.get(), self.casc_pipe.1.get(), self.irr_pipe.get(), self.near_pipe.get(), self.near_irr_pipe.get(), self.reset_pipe.get())
         else {
             return;
         };
         let lod = match &self.plan {
-            Plan::Lod { seg, irr, near, .. } => Some((seg, *irr, *near)),
+            Plan::Lod { irr, .. } => Some(irr.1),
             Plan::Full { .. } => None,
         };
         // this frame's wake slot, with its dispatch sizes pass
@@ -1438,7 +1432,7 @@ impl Solver {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(label) });
                 pass.set_pipeline(p);
                 pass.set_bind_group(0, &self.wake_args_bg, &[]);
-                pass.dispatch_workgroups((self.wake_lay.nl + 3).div_ceil(64), 1, 1);
+                pass.dispatch_workgroups((self.wake_lay.nl + 2).div_ceil(64), 1, 1);
             }
         };
         if self.n_reset > 0 {
@@ -1451,7 +1445,7 @@ impl Solver {
         // last frame's marks (view and cascades); this frame's wake counters follow them (below)
         let rb = if lod.is_some() { self.need_rb.copy(enc, &self.need) } else { None };
         let irr_count = match lod {
-            Some((_, irr, _)) => irr.1,
+            Some(n) => n,
             None => self.n_total,
         };
         if let Some(vis) = self.vis_pipe.as_ref().and_then(|p| p.get()) {
@@ -1511,50 +1505,51 @@ impl Solver {
             pass.set_bind_group(1, &self.irr_bg, &[]);
             dispatch_1d(&mut pass, irr_count);
         }
-        let near = match (&self.plan, lod) {
-            (_, Some((_, _, near))) => near.1,
-            (Plan::Full { near_all }, None) => *near_all,
-            _ => 0,
+        let (near, near_irr) = match self.plan {
+            Plan::Lod { near, near_irr, .. } => (near.1, near_irr),
+            Plan::Full { near_all } => (near_all, near_all),
         };
         if near > 0 {
-            {
-                serial_barrier(enc);
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("near field"),
-                    timestamp_writes: timer.writes("near field"),
-                });
-                pass.set_pipeline(&near_pipe);
-                pass.set_bind_group(0, &self.g0, &[]);
-                pass.set_bind_group(1, &self.near_bg, &[]);
-                dispatch_1d(&mut pass, near * 64);
-            }
+            serial_barrier(enc);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("near field"),
+                timestamp_writes: timer.writes("near field"),
+            });
+            pass.set_pipeline(&near_pipe);
+            pass.set_bind_group(0, &self.g0, &[]);
+            pass.set_bind_group(1, &self.near_bg, &[]);
+            dispatch_1d(&mut pass, near * 64);
+        }
+        // the wake lists' counters are complete now that the cascades queued their probes
+        if wake.is_some() {
+            wake_args(enc, timer, "wake sizes 2");
+        }
+        if near_irr > 0 || wake.is_some() {
             serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("near irradiance"),
                 timestamp_writes: timer.writes("near irradiance"),
             });
+            pass.set_pipeline(&near_irr_pipe);
+            pass.set_bind_group(0, &self.g0_irr, &[]);
+            if near_irr > 0 {
+                pass.set_bind_group(1, &self.irr_bg_near, &[]);
+                dispatch_1d(&mut pass, near_irr * 64);
+            }
+            if wake.is_some() {
+                pass.set_bind_group(1, &self.irr_bg_wake_near, &[]);
+                pass.dispatch_workgroups_indirect(&self.wake_args, 12 * (self.wake_lay.nl as u64 + 1));
+            }
+        }
+        // the wake lists' level-0 probes; then the slot's counters start over for its next turn
+        if let Some((slot, _)) = wake {
+            serial_barrier(enc);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("wake irradiance"), timestamp_writes: timer.writes("wake irradiance") });
             pass.set_pipeline(&irr_pipe);
             pass.set_bind_group(0, &self.g0_irr, &[]);
-            pass.set_bind_group(1, &self.irr_bg_near, &[]);
-            dispatch_1d(&mut pass, near);
-        }
-        // the wake lists' level-0 irradiance and coarse near fields, sized now that the cascades queued them; then the
-        // slot's counters start over for its next turn
-        if let Some((slot, _)) = wake {
-            wake_args(enc, timer, "wake sizes 2");
-            let nl = self.wake_lay.nl as u64;
-            for (label, pipe, g0, bg, at) in [
-                ("wake irradiance", &irr_pipe, &self.g0_irr, &self.irr_bg_wake, nl),
-                ("wake near field", &near_pipe, &self.g0, &self.near_bg_wake, nl + 1),
-                ("wake near irradiance", &irr_pipe, &self.g0_irr, &self.irr_bg_wake_near, nl + 2),
-            ] {
-                serial_barrier(enc);
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(label) });
-                pass.set_pipeline(pipe);
-                pass.set_bind_group(0, g0, &[]);
-                pass.set_bind_group(1, bg, &[]);
-                pass.dispatch_workgroups_indirect(&self.wake_args, 12 * at);
-            }
+            pass.set_bind_group(1, &self.irr_bg_wake, &[]);
+            pass.dispatch_workgroups_indirect(&self.wake_args, 12 * self.wake_lay.nl as u64);
+            drop(pass);
             let (h, c0) = (self.wake_lay.hdr as u64, self.wake_lay.counter(slot, 0) as u64);
             if let Some(rb) = rb {
                 self.need_rb.copy_extra(enc, rb, &self.work, 4 * c0);
