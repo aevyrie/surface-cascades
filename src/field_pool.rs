@@ -72,6 +72,8 @@ pub struct FieldPool {
     /// the resident pages' bricks (slots named, shared or not)
     named: usize,
     pub overflow: usize,
+    /// env CLIP_STATS: print the report every STATS_FRAMES frames
+    print_stats: bool,
 }
 
 /// frames between reports
@@ -150,6 +152,7 @@ impl FieldPool {
             stats: (0, 0, 0, 0.0, 0.0, 0, 0, 0.0),
             named: 0,
             overflow: 0,
+            print_stats: std::env::var_os("CLIP_STATS").is_some(),
         }
     }
 
@@ -308,8 +311,11 @@ impl FieldPool {
         let t3 = bevy::platform::time::Instant::now();
         let st = &mut self.stats;
         *st = (st.0 + 1, st.1 + want_blocks - left, st.2 + slots_up, st.3 + ms(t1, t2), st.4 + ms(t2, t3), st.5 + dropped, st.6 + left, st.7.max(ms(t0, t3)));
-        if st.0 == STATS_FRAMES || (st.0 == 1 && self.frame == 1) {
-            println!("{}", self.report());
+        if st.0 == STATS_FRAMES {
+            // (a line written takes a frame milliseconds)
+            if self.print_stats {
+                println!("{}", self.report());
+            }
             self.stats = (0, 0, 0, 0.0, 0.0, 0, 0, 0.0);
         }
         self.frame += 1;
