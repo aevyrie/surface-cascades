@@ -319,17 +319,22 @@ pub fn dispatch_1d(pass: &mut wgpu::ComputePass, count: u32) {
 pub struct Uploads {
     buf: Option<wgpu::Buffer>,
     data: Vec<u8>,
-    /// destination, its offset, the offset in `data`, bytes
-    copies: Vec<(wgpu::Buffer, u64, u64, u64)>,
+    /// source (None: `data`), the offset in it, destination, its offset, bytes
+    copies: Vec<(Option<wgpu::Buffer>, u64, wgpu::Buffer, u64, u64)>,
 }
 
 impl Uploads {
     /// As `Queue::write_buffer`: offset and length in multiples of 4 bytes.
     pub fn write_buffer(&mut self, dst: &wgpu::Buffer, offset: u64, bytes: &[u8]) {
         if !bytes.is_empty() {
-            self.copies.push((dst.clone(), offset, self.data.len() as u64, bytes.len() as u64));
+            self.copies.push((None, self.data.len() as u64, dst.clone(), offset, bytes.len() as u64));
             self.data.extend_from_slice(bytes);
         }
+    }
+
+    /// Copy `n` bytes of `src` from `at` on to `dst`, in order with the writes.
+    pub fn copy(&mut self, src: &wgpu::Buffer, at: u64, dst: &wgpu::Buffer, offset: u64, n: u64) {
+        self.copies.push((Some(src.clone()), at, dst.clone(), offset, n));
     }
 
     /// Encode what was written since the last flush (before any pass that reads it).
@@ -347,9 +352,11 @@ impl Uploads {
             }));
         }
         let buf = self.buf.as_ref().unwrap();
-        queue.write_buffer(buf, 0, &self.data);
-        for (dst, to, at, n) in self.copies.drain(..) {
-            enc.copy_buffer_to_buffer(buf, at, &dst, to, n);
+        if size > 0 {
+            queue.write_buffer(buf, 0, &self.data);
+        }
+        for (src, at, dst, to, n) in self.copies.drain(..) {
+            enc.copy_buffer_to_buffer(src.as_ref().unwrap_or(buf), at, &dst, to, n);
         }
         self.data.clear();
     }
