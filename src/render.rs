@@ -167,6 +167,15 @@ fn snapshot_frame(shared: Res<SharedFrame>, mut snap: ResMut<FrameSnap>) {
     snap.0.capture_now = pending;
 }
 
+/// A scene's passes: its buffers, textures and pipelines. The view pipeline for the frame's debug view and primary mode
+/// is among them, so a scripted run's GPU slot (gpu_slot, taken on a later frame) has nothing left to compile.
+pub fn passes(device: &wgpu::Device, queue: &wgpu::Queue, init: &crate::solver::SolverInit, f: &FrameState) -> (Solver, ViewPasses) {
+    let solver = Solver::new(device, queue, init);
+    let mut view = ViewPasses::new(device, queue, &solver.prelude, &solver, init.raster.as_ref(), (init.ref_opts, init.time_dep, init.diag, &init.ref_scene), init.vskip);
+    view.select_pipeline(device, &solver, f);
+    (solver, view)
+}
+
 fn prepare_gi(
     mut commands: Commands,
     gi: Option<ResMut<Gi>>,
@@ -201,11 +210,7 @@ fn prepare_gi(
         let gpu = GpuScope::new();
         let entered = gpu.enter();
         let t0 = Instant::now();
-        let solver = Solver::new(wdev, &queue, &init);
-        let mut view = ViewPasses::new(wdev, &queue, &solver.prelude, &solver, init.raster.as_ref(), (init.ref_opts, init.time_dep, init.diag, &init.ref_scene), init.vskip);
-        // the view pipeline for the current debug view and primary mode too, so a scripted run's GPU slot (gpu_slot,
-        // taken on a later frame) has nothing left to compile
-        view.select_pipeline(wdev, &solver, &snap.0);
+        let (solver, view) = passes(wdev, &queue, &init, &snap.0);
         info!("GPU setup (buffers + pipeline compile): {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         let timer = GpuTimer::new(wdev, &queue, &perf.0);
         drop(entered);

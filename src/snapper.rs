@@ -106,9 +106,17 @@ impl MeshSurface {
     /// line from that point to p: the face p is in front of (or behind), not one it is only beside.
     pub fn nearest(&self, p: Vec3, r: f32, side: impl Fn(Vec3, Vec3) -> Option<Vec3>) -> Option<(Vec3, Vec3)> {
         let at = |i: usize| crate::bake::closest_on_tri(p, self.tri[i][0], self.tri[i][1], self.tri[i][2]);
+        // the least distance so far: `side`, which costs the most, is asked only of a nearer face
+        let least = std::cell::Cell::new(r);
         let d = self.bvh.nearest(p, |i| {
             let q = at(i);
-            if side(q, self.nrm[i]).is_some() { (q - p).length() } else { f32::INFINITY }
+            let d = (q - p).length();
+            if d < least.get() && side(q, self.nrm[i]).is_some() {
+                least.set(d);
+                d
+            } else {
+                f32::INFINITY
+            }
         }, r);
         if d >= r {
             return None;

@@ -36,12 +36,29 @@ pub fn asset_base() -> String {
 
 /// Yield to the browser for one task (lets the status line paint before a long synchronous step).
 pub async fn next_frame() {
+    timeout(30).await;
+}
+
+async fn timeout(ms: i32) {
     let p = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(w) = web_sys::window() {
-            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 30);
+            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
         }
     });
     let _ = wasm_bindgen_futures::JsFuture::from(p).await;
+}
+
+/// Pauses for a long computation to await as it goes: each yields to the browser if it has run for 50 ms since the
+/// last, so the page takes what arrives meanwhile (the GPU device, which the pipelines' compiles wait for).
+pub fn pauses() -> impl AsyncFn() {
+    use bevy::platform::time::Instant;
+    let last = std::cell::Cell::new(Instant::now());
+    async move || {
+        if last.get().elapsed().as_millis() >= 50 {
+            timeout(0).await;
+            last.set(Instant::now());
+        }
+    }
 }
 
 // ---- bridge for the page's control panel (web/index.html) -------------------------------------------------------
@@ -65,6 +82,13 @@ pub fn rc_state() -> String {
 #[wasm_bindgen]
 pub fn rc_load(args: &str) -> u32 {
     crate::web_load(args.to_string())
+}
+
+/// Build a scene (`args` as rc_load's) and create the renderer's passes for it on whatever `navigator.gpu` is, without
+/// starting the app: web/record.mjs records the pipelines they make.
+#[wasm_bindgen]
+pub async fn rc_record(args: String) -> Result<(), JsValue> {
+    crate::web_record(&args).await.map_err(JsValue::from)
 }
 
 /// Scenes as JSON [[key, name, glTF scene spec], ...] with the default scene's key, and the debug view list
