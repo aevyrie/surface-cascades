@@ -931,10 +931,11 @@ fn lit_rect(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
 // take the probes'. A light is weak whose unshadowed irradiance at the pixel is at most DL_WEAK / N of that of
 // all N lights reaching it (proved blocked or not, so that no proof's edge shows): together at most DL_WEAK of that, so
 // the probes' coarser shadow can move it by no more than that (DL_WEAK is the shadow quality setting's). The rest are
-// marched: one loop over the lights and each one's cones (soft_shadow: the main cone, then the sub-cones of a split), one cone per pass, so all
-// share one call site of the march and a lane that splits marches its sub-cones while the others march their next
-// lights' cones. A march skips the stretch the tile's proof covered, and reads the static field only where the tile's
-// cones toward the light are proved clear of moving objects.
+// marched: one loop over the lights and each one's cones (soft_shadow: the main cone, then the sub-cones of a split),
+// one cone per pass, so all share one call site of the march and a lane that splits marches its sub-cones while the
+// others march their next lights' cones. Proofs are read before the loop, so no lane sits out a cone. A march skips
+// the stretch the tile's proof covered, and reads the static field only where the tile's cones toward the light are
+// proved clear of moving objects.
 var<private> g_dl_f: Words;
 fn dl_put(i: u32, f: f32) {
   let v = vec4u(u32(clamp(f, 0., 1.) * 255. + .5) << (8u * (i & 3u)));

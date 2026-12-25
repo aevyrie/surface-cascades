@@ -707,7 +707,7 @@ const SPEC_TRACE0: &str = "const SPEC_TRACE: bool = true;";
 const SHADOW_GRID_MAX: u32 = 130_000;
 
 /// Direct-light shadow quality (setting shadowQuality; the first is the default): (name, grid stride, weak-light
-/// share). The pixels on a grid of that stride march their shadow factors, the others take their grid cell's marched
+/// share). The pixels on a grid of that stride march their shadow factors, every pixel takes its grid cell's marched
 /// corners' on the same surface (view.wgsl dl_fill_main); reference marches every pixel. Lights whose unshadowed share
 /// of a pixel's direct light is at most the weak share over the lights' number take the probes' factors (view.wgsl
 /// dl_march). The setting also takes a stride (1-8) for the default share.
