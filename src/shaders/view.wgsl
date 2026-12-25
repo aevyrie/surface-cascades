@@ -823,24 +823,28 @@ fn dl_refined(px: vec2u) -> u32 {
 // The marched corners' packed factors, transposed: word w of the four corners in w[w] (S_WORDS <= 6), so a light's four
 // factors are one byte of each component; m: the lights each corner evaluated; b: the corners' weights
 struct DlCorners { w0: vec4u, w1: vec4u, w2: vec4u, w3: vec4u, w4: vec4u, w5: vec4u, m: vec4u, b: vec4f }
-// from the grid (at: the cell's entry in the list plus 1, 0: none), or in a refined cell from its samples around px
+// from the grid (at: the cell's entry in the list plus 1, 0: none), or in a refined cell from the samples around px, the
+// next cell's first ones past its last
 fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
-  var s = dl_stride(); let cell = (px / s) * s; var c0 = cell; var m = 0u; var o1 = vec2u(1u);
+  var s = dl_stride(); let cell = (px / s) * s; var c0 = cell; var st = vec2u(s); var m = 0u;
   if (at != 0u) {
-    let q = u32(hist[dl_refined_at(0u) - 1u].x); m = dl_side(q); let r = (px - cell) / q; s = q; c0 = cell + r * q;
-    o1 = select(vec2u(0u), vec2u(1u), r + 1u < vec2u(m));   // no sample past the cell's last
+    let q = u32(hist[dl_refined_at(0u) - 1u].x); m = dl_side(q); c0 = cell + ((px - cell) / q) * q;
+    st = min(vec2u(q), cell + s - c0); s = q;
   }
-  let fr = vec2f(px - c0) / f32(s);
+  let fr = vec2f(px - c0) / vec2f(st);
   let fp = 2. * frame.tan_h / frame.res.y * dot(p - frame.eye.xyz, frame.fw.xyz);   // a pixel's footprint at p
   var C = DlCorners(); var dn = 1e30; var near = vec4f(0.);   // the corner nearest p's plane
   for (var j = 0u; j < 4u; j++) {
-    let o = vec2u(j & 1u, j >> 1u); let q = c0 + o * s;
-    if (any(vec2f(q) >= frame.res) || (s == 1u && j > 0u) || any(o > o1)) { continue; }
+    let o = vec2u(j & 1u, j >> 1u); let q = c0 + o * st;
+    if (any(vec2f(q) >= frame.res) || (s == 1u && j > 0u)) { continue; }
     let gn = textureLoad(gb_nrm, vec2i(q), 0);
     if (gn.w <= 0.) { continue; }
-    let e = vec4u(0u, 1u, 2u, 3u) == vec4u(j);
     var k = vec2u(0u);
-    if (at != 0u) { let c = (q - cell) / s; k.x = dl_refined_at((at - 1u) * m * m + c.y * m + c.x); k.y = k.x + 1u; } else { k = dl_fac_at(q); }
+    if (at != 0u) {
+      let there = (q / dl_stride()) * dl_stride(); var e = at; if (any(there != cell)) { e = dl_refined(q); if (e == 0u) { continue; } }
+      let c = (q - there) / s; k.x = dl_refined_at((e - 1u) * m * m + c.y * m + c.x); k.y = k.x + 1u;
+    } else { k = dl_fac_at(q); }
+    let e = vec4u(0u, 1u, 2u, 3u) == vec4u(j);
     let f = bitcast<vec4u>(hist[k.x]); let g = bitcast<vec4u>(hist[k.y]);
     C.w0 = select(C.w0, vec4u(f.x), e); C.w1 = select(C.w1, vec4u(f.y), e); C.w2 = select(C.w2, vec4u(f.z), e);
     C.w3 = select(C.w3, vec4u(f.w), e); C.w4 = select(C.w4, vec4u(g.x), e); C.w5 = select(C.w5, vec4u(g.y), e);
