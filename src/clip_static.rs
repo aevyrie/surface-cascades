@@ -353,16 +353,60 @@ mod tests {
     use super::*;
     use crate::snapper::MeshSurface;
 
-    /// The zoo's fields as the app places them, level 0's voxel, and the static triangles.
-    fn zoo() -> (Arc<FieldLib>, f32, MeshSurface) {
+    /// A scene's fields as the app places them, level 0's voxel, and the static triangles.
+    fn scene(key: &str) -> (Arc<FieldLib>, f32, MeshSurface) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut scene = crate::scenes::find("zoo").expect("the zoo");
-        let crate::sdf::SdfPlan::Fields(plan) = crate::sdf::plan_sdf(&mut scene, root, &Default::default()) else { panic!("the zoo is a mesh scene") };
+        let mut scene = crate::scenes::find(key).expect(key);
+        let crate::sdf::SdfPlan::Fields(plan) = crate::sdf::plan_sdf(&mut scene, root, &Default::default()) else { panic!("{key} is no mesh scene") };
         let assets = root.join("assets");
         crate::field_asset::bake_missing(&plan.srcs, &assets);
         let builds = crate::field_asset::read(&plan.srcs, &assets).unwrap();
         let sdf = plan.finish(builds);
         (sdf.fields.unwrap().lib, sdf.voxel.unwrap(), sdf.sdf.mesh.unwrap())
+    }
+
+    /// Inside solids, where two overlap, and across their faces: samples and centres are the least of the instances'
+    /// distances there too, so none reads less deep than the deepest of them says, and none beyond a face as outside.
+    /// A block filled for some of its bricks gives them what the whole block does.
+    #[test]
+    fn samples_inside_solids() {
+        use crate::fields::{build_field, FieldSrc, MeshBuilder};
+        use bevy::math::Mat3;
+        let mut m = MeshBuilder::default();
+        m.cube(Vec3::ZERO, Vec3::new(2.6, 2.4, 2.5), 0);
+        let src = FieldSrc { mesh: m.build("solid"), h: 0.1, outside: vec![], single: false, seen: vec![], xf: (Mat3::IDENTITY, Vec3::ZERO) };
+        let mut lib = FieldLib::default();
+        let f = lib.add_built(vec![build_field(&src)])[0];
+        for (a, t) in [(0.0, Vec3::ZERO), (0.6, Vec3::new(3.1, 0.7, 0.4)), (1.1, Vec3::new(-9.0, 1.0, 6.0))] {
+            lib.add_instance(f, Mat3::from_rotation_y(a), t, false);
+        }
+        let s = Statics::new(Arc::new(lib), 0.1, vec![false; 3]);
+        let blocks: Vec<Block> = (0..12 * 12 * 12).map(|i| Block { li: 0, b: IVec3::new(i % 12, i / 12 % 12, i / 144) - 6, mask: u64::MAX }).collect();
+        for li in 0..2 {
+            let h = 0.1 * 2f32.powi(li as i32);
+            let of = |mask: u64| s.fill(&blocks.iter().map(|b| Block { li, mask, ..*b }).collect::<Vec<_>>());
+            let least = |p: Vec3| s.inst.iter().map(|&k| s.lib.inst_value_mip(k, p, li)).fold(f32::INFINITY, f32::min);
+            let (whole, some) = (of(u64::MAX), of(0x8001_0420_1248_8421));
+            let (mut inside, mut deep) = (0, 0);
+            for (w, p) in whole.iter().zip(&some) {
+                for (b, brick, ds) in &w.bricks {
+                    let c = brick_centre(*b, h);
+                    let all = (0..8).map(|j| (dense_sample(*b, j, h), ds[j])).chain(if let Brick::Empty(d) = brick { Some((c, *d)) } else { None });
+                    for (p, v) in all {
+                        let d = least(p);
+                        inside += (d < 0.0) as usize;
+                        deep += (d < -10.0 * h) as usize;
+                        assert!(if d < FAR * h { (v - d).abs() <= 1e-5 * d.abs() } else { v <= d }, "level {li} at {p}: {v} for {d}");
+                    }
+                }
+                for (b, _, ds) in &p.bricks {
+                    assert_eq!(*ds, w.bricks.iter().find(|q| q.0 == *b).unwrap().2, "level {li} brick {b}");
+                }
+                assert_eq!(p.bricks.len(), 0x8001_0420_1248_8421u64.count_ones() as usize);
+            }
+            println!("level {li}: {inside} distances inside, {deep} of them 10 voxels deep");
+            assert!(inside > 200 && (li > 0 || deep > 100));
+        }
     }
 
     /// Blocks of the window of level li about the scene's middle, one in `step`.
@@ -379,7 +423,8 @@ mod tests {
     /// the surfaces, by no more than the way to the centre; a brick without a slot holds no surface.
     #[test]
     fn zoo_samples_are_the_least_distances() {
-        let (lib, h0, tris) = zoo();
+        // CLIP_SCENE: another scene
+        let (lib, h0, tris) = scene(std::env::var("CLIP_SCENE").as_deref().unwrap_or("zoo"));
         let s = Statics::new(lib.clone(), h0, vec![false; lib.instances.len()]);
         for li in 0..4 {
             let h = h0 * 2f32.powi(li as i32);
