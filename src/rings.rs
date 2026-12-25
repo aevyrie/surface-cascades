@@ -342,7 +342,7 @@ impl RingSet {
     /// probe footprint).
     #[cfg(test)]
     pub fn new<S: Surface + ?Sized>(sdf: &S, bounds: &Bounds, cfg: &ProbeConfig, cam: Vec3, k: f32, view: Option<View>) -> Self {
-        Self::build(sdf, bounds, cfg, cam, k, view, 1.0, None)
+        bevy::tasks::block_on(Self::build(sdf, bounds, cfg, cam, k, view, 1.0, None, &async || ()))
     }
 
     /// The rings whose buffers fit, `over` (their bytes over the most allowed) at most 1, with the largest selection
@@ -350,7 +350,9 @@ impl RingSet {
     /// snapped, no probes placed or linked) step K down by the bytes' growth with it, a power p (2 at first, a level's
     /// slots growing with its box's area, then measured from the last two sizes), until one is within ESTIMATE_CLOSE;
     /// rings built from there (sharing their snapped cells) bracket the largest fit, and bisection finds it.
-    pub fn sized<S: Surface + ?Sized>(
+    /// `pause` is awaited between the levels.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sized<S: Surface + ?Sized>(
         sdf: &S,
         bounds: &Bounds,
         cfg: &ProbeConfig,
@@ -358,14 +360,15 @@ impl RingSet {
         k: f32,
         view: Option<View>,
         over: impl Fn(&RingSet) -> f32,
+        pause: &impl AsyncFn(),
     ) -> Self {
         let memo = SnapMemo::default();
         let kn = |n: i32| k * 2f32.powf(-n as f32 / K_STEPS);
         // grid step at or below k1 (K never grows past k: n ≥ 0)
         let step = |k1: f32| ((k / k1).log2() * K_STEPS - 1e-3).ceil().max(0.0) as i32;
-        let try_n = |n: i32, share: f32| {
+        let try_n = async |n: i32, share: f32| {
             let t0 = bevy::platform::time::Instant::now();
-            let rs = Self::build(sdf, bounds, cfg, cam, kn(n), view, share, Some(&memo));
+            let rs = Self::build(sdf, bounds, cfg, cam, kn(n), view, share, Some(&memo), pause).await;
             let o = over(&rs);
             let what = if share < 1.0 { "estimate" } else { "built" };
             println!("probe rings: K {:.1} needs {o:.2} storage bindings ({what}, {:.0} ms)", kn(n), t0.elapsed().as_secs_f64() * 1e3);
@@ -374,7 +377,7 @@ impl RingSet {
         let (mut last, mut p): (Option<(f32, f32)>, f32) = (None, 2.0);
         let mut n = 0;
         loop {
-            let (rs, o) = try_n(n, ESTIMATE_SHARE);
+            let (rs, o) = try_n(n, ESTIMATE_SHARE).await;
             if rs.single {
                 return rs; // a single stack over the bounds is built whole either way
             }
@@ -387,7 +390,7 @@ impl RingSet {
         let (mut n_over, mut fit): (i32, Option<(i32, RingSet)>) = (-1, None);
         last = None;
         while fit.is_none() {
-            let (rs, o) = try_n(n, 1.0);
+            let (rs, o) = try_n(n, 1.0).await;
             if o <= 1.0 {
                 fit = Some((n, rs));
             } else {
@@ -399,7 +402,7 @@ impl RingSet {
         let (mut n_fit, mut best) = fit.unwrap();
         while n_over < 0 && n_fit > 0 {
             let up = step(kn(n_fit) * (1.0 / over(&best)).powf(1.0 / p) * 1.03).min(n_fit - 1);
-            let (rs, o) = try_n(up, 1.0);
+            let (rs, o) = try_n(up, 1.0).await;
             if o <= 1.0 {
                 (n_fit, best) = (up, rs);
             } else {
@@ -408,7 +411,7 @@ impl RingSet {
         }
         while n_fit - n_over > 1 {
             let mid = (n_fit + n_over) / 2;
-            let (rs, o) = try_n(mid, 1.0);
+            let (rs, o) = try_n(mid, 1.0).await;
             if o <= 1.0 {
                 (n_fit, best) = (mid, rs);
             } else {
@@ -420,7 +423,17 @@ impl RingSet {
 
     /// `share` < 1: an estimate (see `sized`)
     #[allow(clippy::too_many_arguments)]
-    fn build<S: Surface + ?Sized>(sdf: &S, bounds: &Bounds, cfg: &ProbeConfig, cam: Vec3, k: f32, view: Option<View>, share: f32, memo: Option<&SnapMemo>) -> Self {
+    async fn build<S: Surface + ?Sized>(
+        sdf: &S,
+        bounds: &Bounds,
+        cfg: &ProbeConfig,
+        cam: Vec3,
+        k: f32,
+        view: Option<View>,
+        share: f32,
+        memo: Option<&SnapMemo>,
+        pause: &impl AsyncFn(),
+    ) -> Self {
         let nls = cfg.levels;
         let cells = (bounds.size / cfg.s0).round();
         let (anchor, bmax) = (bounds.min, bounds.min + bounds.size);
@@ -473,6 +486,7 @@ impl RingSet {
             // edge drop out of the link weights, as at the scene bounds)
             let r0 = (k + BAND_CELLS + 1.0) * sb;
             for kk in 0..nls {
+                pause().await;
                 let s = sb * 2f32.powi(kk as i32);
                 let grid = Grid::new(bounds, s);
                 let r = if kk == 0 { r0 } else { r0 + s };
