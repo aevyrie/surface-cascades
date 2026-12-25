@@ -59,15 +59,12 @@ pub struct FrameState {
     pub lod_rr: u32,
     pub lod_vis: u32,
     pub lod_rate: f32,
-    /// GPU ms per frame for the probe updates (setting giQuality, solver.rs GI_QUALITY_MS)
-    pub gi_ms: f32,
+    /// the probe updates' work per frame, in cascade texels (setting giQuality, solver.rs GI_QUALITY)
+    pub gi_work: u32,
     /// the clipmap brick cache's memory cap, MB (setting clipMB; None: the start's, `--clip-mb`)
     pub clip_mb: Option<f32>,
     /// direct-light shadow quality (setting shadowQuality, viewer.rs SHADOW_QUALITY): (grid stride, weak share)
     pub shadow_q: (u32, f32),
-    /// scripted runs (shots, gates, benches): the probe updates get gi_ms at a nominal cost per texel (solver.rs
-    /// TEXELS_PER_MS) rather than at the measured one, so what they converge to doesn't depend on the machine's load
-    pub fixed_budget: bool,
     pub lod_hit_c0: bool,
     /// object-space mover probes (settings movers / moverContact)
     pub movers: bool,
