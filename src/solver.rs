@@ -1236,7 +1236,7 @@ impl Solver {
         uploads.write_buffer(&self.need_bits_u, 4, bytemuck::cast_slice(&[self.lod.horizon(), self.lod.newest()]));
         self.lod_stats = (0..nl).map(|i| [self.cascades[i].info.n, self.lod.grids[i].n_act as u32, w.seg[i].1]).collect();
         if std::env::var_os("LOD_DEBUG").is_some() {
-            eprintln!("LOD texels {} work {} of {} wake {:?} cam {:?} R {r} stats {:?} sub {:?} need {:?} irr {:?} near {:?}", w.texels, w.work, lp.work, w.wake, cam, self.lod_stats, w.sub.iter().map(|s| s.1).collect::<Vec<_>>(), self.lod.grids.iter().map(|g| (g.n_direct, g.n_need)).collect::<Vec<_>>(), w.irr, w.near);
+            eprintln!("LOD texels {} work {} of {} wake {:?} cam {:?} R {r} stats {:?} sub {:?} need {:?} irr {:?} near {:?}", w.texels, w.work, lp.work, w.wake, cam, self.lod_stats, w.sub.iter().map(|s| s.1).collect::<Vec<_>>(), (0..self.lod.grids.len()).map(|i| self.lod.needed(i)).collect::<Vec<_>>(), w.irr, w.near);
         }
         if lp.track_age {
             for (i, &(o, n)) in w.seg.iter().enumerate() {

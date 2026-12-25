@@ -43,6 +43,8 @@
 //! periodic sets keep TICK_SHARE from those, and take the rest in proportion to their sizes. Work left over after the
 //! periodic sets extends the wake grants, so when everything fits nothing queued is cut. A wake list runs its first
 //! `LodWork::wake` slices; the rest wait for their next change or their periodic deadline.
+//! CPU cost: a tick's slices are listed as it begins and taken from that list over the frames it spans; beside them a
+//! frame looks only at the probes something happened to (`LodGrid::hot`).
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -132,8 +134,8 @@ pub struct LodGrid {
     /// 8 parent indices per probe (level i+1), from the linker
     par: Option<Vec<i32>>,
     act: Vec<u32>,
-    /// per active entry: bit0 newly active, bit1 far
-    flags: Vec<u8>,
+    /// per probe whether it is far (the outer half of its level's range) and no parent of an active one
+    far: Vec<bool>,
     pub n_act: usize,
     /// per probe: the epoch (update_active) it was last active in; whether its parents' `refs` count it; how many
     /// parent links of active probes lead to it
@@ -167,11 +169,24 @@ pub struct LodGrid {
     /// per probe: its slot took in a new cell and it has not updated since; its phase (cell_phase)
     new_cell: Vec<bool>,
     phase: Vec<u8>,
+    /// the probes `schedule` looks at this frame beside its tick's: newly active or in a new cell, needed or not needed
+    /// since the last frame, `pend` or `owed`; and per probe whether it is among them
+    hot: Vec<u32>,
+    is_hot: Vec<bool>,
+    /// the slices due when the entry's tick began, how many of them were passed so far, and whether they are in the
+    /// order of their probes' phases
+    tick: Vec<u32>,
+    tick_at: usize,
+    tick_spread: bool,
     /// the level's rays (set_shells), for mark_moved
     shell: Option<Shell>,
-    /// probes scheduled as needed / not needed on the last frame (stats)
-    pub n_need: usize,
-    pub n_direct: usize,
+}
+
+/// Puts probe k among the `hot` (LodGrid) if it isn't yet.
+fn heat(hot: &mut Vec<u32>, is_hot: &mut [bool], k: u32) {
+    if !std::mem::replace(&mut is_hot[k as usize], true) {
+        hot.push(k);
+    }
 }
 
 /// chunk edge in cells
@@ -265,12 +280,11 @@ impl LodGrid {
 }
 
 /// What an entry has due this frame, as list entries (`Lod::schedule`): the slices of probes in new cells, of probes
-/// needed again, those of its tick, and the sub-units a moving object reached.
+/// needed again, and the sub-units a moving object reached.
 #[derive(Default)]
 struct Due {
     new: Vec<u32>,
     pend: Vec<u32>,
-    tick: Vec<u32>,
     sub: Vec<u32>,
 }
 
@@ -296,8 +310,9 @@ pub struct Lod {
     tick_carry: Vec<u64>,
     /// per entry: the sub-unit (index within a probe) the moved texels go on from
     moved_at: Vec<u32>,
-    /// `schedule`'s lists, kept for their room
+    /// `schedule`'s lists, kept for their room; whether its last frame counted every probe as needed
     due: Vec<Due>,
+    all_need: bool,
     /// per entry: the slices queued in its wake list in the slot last read back (one frame's demand)
     wake_dem: Vec<u32>,
 }
@@ -359,7 +374,7 @@ impl Lod {
                     at: vec![NO_CHUNK; n],
                     par: parents.get(i).cloned().flatten(),
                     act: vec![0; n],
-                    flags: vec![0; n],
+                    far: vec![false; n],
                     n_act: 0,
                     act_stamp: vec![-9; n],
                     counted: vec![false; n],
@@ -379,9 +394,12 @@ impl Lod {
                     new_cell: vec![false; n],
                     phase: pos.iter().map(|p| cell_phase([p[0], p[1], p[2]], bmin, s)).collect(),
                     sub_pp: 0,
+                    hot: vec![],
+                    is_hot: vec![false; n],
+                    tick: vec![],
+                    tick_at: 0,
+                    tick_spread: false,
                     shell: None,
-                    n_need: 0,
-                    n_direct: 0,
                 };
                 for k in 0..n {
                     g.place(k);
@@ -392,7 +410,7 @@ impl Lod {
         let s0 = levels.first().map_or(1.0, |l| l.0);
         let n = grids.len();
         let parent: Vec<Option<usize>> = (0..n).map(|e| crate::rings::parent_entry(e, nls, n)).collect();
-        Self { grids, nls, parent, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], clock: vec![0; n], tick_new: vec![true; n], tick_size: vec![0; n], tick_carry: vec![0; n], moved_at: vec![0; n], wake_dem: vec![0; n], due: vec![] }
+        Self { grids, nls, parent, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], clock: vec![0; n], tick_new: vec![true; n], tick_size: vec![0; n], tick_carry: vec![0; n], moved_at: vec![0; n], wake_dem: vec![0; n], due: vec![], all_need: false }
     }
 
     /// Probe rings: the parent links of entry e's slots in `ks` changed (`links`: all of its links).
@@ -575,6 +593,7 @@ impl Lod {
                                     // within the probe's near field (cascade -1 of a coarse probe, near_field.wgsl)
                                     g.near_forced[k] = stamp;
                                     g.owed[k] = true;
+                                    heat(&mut g.hot, &mut g.is_hot, k as u32);
                                     if d + rr < sh.start {
                                         continue;
                                     }
@@ -613,6 +632,7 @@ impl Lod {
                                         if g.sub_forced[b0 + b] != stamp && sh.sub_cones[b].near(un, lim, sl, cl) && (b * nt..(b + 1) * nt).any(test) {
                                             g.sub_forced[b0 + b] = stamp;
                                             g.owed[k] = true;
+                                            heat(&mut g.hot, &mut g.is_hot, k as u32);
                                         }
                                     }
                                 }
@@ -670,7 +690,12 @@ impl Lod {
                 }
                 if active {
                     g.act[n] = k;
-                    g.flags[n] = (g.act_stamp[ku] != e - 1) as u8 | if !linked && d2 > far2 { 2 } else { 0 };
+                    g.far[ku] = !linked && d2 > far2;
+                    if g.act_stamp[ku] != e - 1 {
+                        // newly active: it waits for the budget
+                        g.pend[ku] = true;
+                        heat(&mut g.hot, &mut g.is_hot, k);
+                    }
                     g.act_stamp[ku] = e;
                     n += 1;
                 }
@@ -747,6 +772,13 @@ impl Lod {
                 }
             }
         }
+        for g in &mut self.grids {
+            for (k, (&s, &was)) in g.seen.iter().zip(&g.was_need).enumerate() {
+                if (s != 0) != was && g.act_stamp[k] == self.epoch {
+                    heat(&mut g.hot, &mut g.is_hot, k as u32);
+                }
+            }
+        }
     }
 
     /// This frame's near fields of the coarse probes (global index << 1): those to trace and their count, those in
@@ -817,73 +849,82 @@ impl Lod {
         // (the others' shares are of what the near fields leave, so together they can't take all of it)
         let near_work = near_n as u64 * NEAR_COST;
         let cap = cap.saturating_sub(near_work);
-        // Per entry: the probes in new cells (always listed); the probes needed again; the slices due at the entry's
-        // tick that have not run at it yet; the sub-units a moving object reached since they last ran. Slices and sub-units as list entries.
+        // Per entry: the slices of the probes in new cells (always listed) and of those needed again, and the sub-units a
+        // moving object reached since they last ran, all from the `hot` probes; and as a tick begins, the slices due at
+        // it. So a frame looks at what changed and at what it runs, and only a tick's first at every active probe.
         let mut due = std::mem::take(&mut self.due);
         due.resize_with(n, Due::default);
-        let (clocks, ref_stamp) = (&self.clock, self.ref_stamp);
+        let all_need = vis == 0 || self.ref_stamp == 0;
+        let turned = std::mem::replace(&mut self.all_need, all_need) != all_need;
+        let epoch = self.epoch;
+        // (whether a pixel reads the probe, whether a pixel or a hit does)
+        let need_of = |seen: u8| (all_need || seen & 1 != 0, all_need || seen != 0);
+        // Whether slice u of a probe is due on its entry's clock: at its round-robin slot of the level's period, or
+        // overdue; once a tick. The period is slowed where no pixel reads the probe (a changing slice also runs from the
+        // wake lists, cascade.wgsl, on the LATENCY deadline whatever this period).
+        let is_due = |i: usize, clock: u32, u: u32, upd: u32, far: bool, seen: u8| {
+            let p = level_period(rate, i % nls);
+            let base = if far { p * rr.max(1) } else { p };
+            let per = match need_of(seen) {
+                (_, false) => (base * vis).min(32.max(base)),
+                (false, _) => (base * (vis / 4).max(1)).min(16.max(base)), // bounce sources: in between
+                _ => base,
+            };
+            let age = clock.wrapping_sub(upd);
+            age != 0 && (age >= per || if per.is_power_of_two() { (u + clock) & (per - 1) == 0 } else { (u + clock) % per == 0 })
+        };
+        let (clocks, tick_new) = (&self.clock, &self.tick_new);
         self.grids.par_iter_mut().zip(&mut due).enumerate().for_each(|(i, (g, d))| {
-            for l in [&mut d.new, &mut d.pend, &mut d.tick, &mut d.sub] {
+            for l in [&mut d.new, &mut d.pend, &mut d.sub] {
                 l.clear();
             }
-            let p = level_period(rate, i % nls);
-            let pf = p * if rr > 1 { rr } else { 1 };
             let clock = clocks[i];
-            g.n_need = 0;
-            g.n_direct = 0;
-            for t in 0..g.n_act {
-                let (f, k) = (g.flags[t], g.act[t]);
-                let sn = g.seen[k as usize];
-                let direct = vis == 0 || ref_stamp == 0 || sn & 1 != 0;
-                let need = direct || sn & 2 != 0;
-                let woke = need && !g.was_need[k as usize];
-                g.was_need[k as usize] = need;
-                g.n_need += need as usize;
-                g.n_direct += direct as usize;
+            if turned {
+                g.act[..g.n_act].iter().for_each(|&k| heat(&mut g.hot, &mut g.is_hot, k));
+            }
+            // (those still waiting stay; one no longer active comes back when it is again)
+            let mut hot = std::mem::take(&mut g.hot);
+            hot.retain(|&ku| {
+                let k = ku as usize;
+                g.is_hot[k] = false;
+                if g.act_stamp[k] != epoch {
+                    return false;
+                }
+                let (direct, need) = need_of(g.seen[k]);
+                g.pend[k] |= need && !g.was_need[k];
+                g.was_need[k] = need;
                 let flags = (direct as u32) << 1;
-                let units = k * g.upl..(k + 1) * g.upl;
-                if g.new_cell[k as usize] {
-                    g.new_cell[k as usize] = false;
-                    g.pend[k as usize] = false;
+                let units = ku * g.upl..(ku + 1) * g.upl;
+                if std::mem::take(&mut g.new_cell[k]) {
+                    g.pend[k] = false;
+                    g.upd[units.start as usize..units.end as usize].fill(clock);
                     d.new.extend(units.map(|u| u << 2 | flags | 1));
-                    continue;
-                }
-                if g.owed[k as usize] {
-                    let b0 = k * g.sub_pp;
-                    let at = d.sub.len();
-                    d.sub.extend((b0..b0 + g.sub_pp).filter(|&b| g.sub_forced[b as usize] > g.sub_done[b as usize]).map(|b| b << 2 | flags));
-                    g.owed[k as usize] = d.sub.len() > at;
-                }
-                if woke || f & 1 != 0 {
-                    g.pend[k as usize] = true;
-                }
-                if g.pend[k as usize] {
-                    // the whole probe waits for the budget
-                    d.pend.extend(units.map(|u| u << 2 | flags));
-                    continue;
-                }
-                let base = if f & 2 != 0 { pf } else { p };
-                // the level's period, slowed where no pixel reads the probe (a changing slice also runs from the wake
-                // lists, cascade.wgsl, on the LATENCY deadline whatever this period)
-                let per = if !need {
-                    (base * vis).min(32.max(base))
-                } else if !direct {
-                    (base * (vis / 4).max(1)).min(16.max(base))   // bounce sources: in between
                 } else {
-                    base
-                };
-                let on_turn = |x: u32| if per.is_power_of_two() { x & (per - 1) == 0 } else { x % per == 0 };
-                for u in units {
-                    // ticks since its last update
-                    let age = clock.wrapping_sub(g.upd[u as usize]);
-                    // deadline: its round-robin slot on the entry's clock, or overdue; once a tick
-                    if age != 0 && (age >= per || on_turn(u + clock)) {
-                        d.tick.push(u << 2 | flags);
+                    if g.owed[k] {
+                        let b0 = ku * g.sub_pp;
+                        let at = d.sub.len();
+                        d.sub.extend((b0..b0 + g.sub_pp).filter(|&b| g.sub_forced[b as usize] > g.sub_done[b as usize]).map(|b| b << 2 | flags));
+                        g.owed[k] = d.sub.len() > at;
+                    }
+                    if g.pend[k] {
+                        // the whole probe waits for the budget
+                        d.pend.extend(units.map(|u| u << 2 | flags));
                     }
                 }
-            }
-            for t in 0..g.n_act {
-                g.flags[t] &= !1; // newly active only on its first frame
+                g.is_hot[k] = g.pend[k] || g.owed[k];
+                g.is_hot[k]
+            });
+            g.hot = hot;
+            if tick_new[i] {
+                (g.tick_at, g.tick_spread) = (0, false);
+                g.tick.clear();
+                for &ku in &g.act[..g.n_act] {
+                    let k = ku as usize;
+                    if !g.pend[k] && !g.new_cell[k] {
+                        let (far, seen) = (g.far[k], g.seen[k]);
+                        g.tick.extend((ku * g.upl..(ku + 1) * g.upl).filter(|&u| is_due(i, clock, u, g.upd[u as usize], far, seen)));
+                    }
+                }
             }
         });
         let mut by_level: Vec<usize> = (0..n).collect();
@@ -923,7 +964,7 @@ impl Lod {
             used += t;
         }
         // the periodic sets keep TICK_SHARE of the frame from what comes before them
-        let size: Vec<u64> = (0..n).map(|i| due[i].tick.len() as u64 * self.grids[i].ut as u64).collect();
+        let size: Vec<u64> = self.grids.iter().map(|g| (g.tick.len() - g.tick_at) as u64 * g.ut as u64).collect();
         for i in 0..n {
             if self.tick_new[i] {
                 self.tick_size[i] = size[i];
@@ -944,6 +985,7 @@ impl Lod {
             }
             for &e in &l[..take * upl] {
                 g.pend[((e >> 2) / g.upl) as usize] = false;
+                g.upd[(e >> 2) as usize] = self.clock[i];
             }
             slices[i].extend_from_slice(&l[..take * upl]);
             used += take as u64 * c;
@@ -969,21 +1011,31 @@ impl Lod {
             rest -= more;
         }
         for (i, g) in self.grids.iter_mut().enumerate() {
-            let (mut take, mut c) = (due[i].tick.len(), size[i]);
+            let mut most = usize::MAX;
             if give[i] < size[i] {
-                spread(&mut due[i].tick, |e| g.phase[((e >> 2) / g.upl) as usize]);
-                take = (give[i] / g.ut as u64) as usize;
-                c = take as u64 * g.ut as u64;
+                if !std::mem::replace(&mut g.tick_spread, true) {
+                    spread(&mut g.tick, |u| g.phase[(u / g.upl) as usize]);
+                }
+                most = (give[i] / g.ut as u64) as usize;
             }
-            let l = &due[i].tick;
-            slices[i].extend_from_slice(&l[..take]);
+            // what ran since the tick began, or is no longer due, is passed by
+            let (clock, first) = (self.clock[i], slices[i].len());
+            while g.tick_at < g.tick.len() && slices[i].len() - first < most {
+                let u = g.tick[g.tick_at];
+                g.tick_at += 1;
+                let k = (u / g.upl) as usize;
+                if g.act_stamp[k] == epoch && !g.pend[k] && !g.new_cell[k] && is_due(i, clock, u, g.upd[u as usize], g.far[k], g.seen[k]) {
+                    slices[i].push(u << 2 | (need_of(g.seen[k]).0 as u32) << 1);
+                }
+            }
+            let c = (slices[i].len() - first) as u64 * g.ut as u64;
             used += c;
             // (what is left of the entry's part, less than a slice, waits for its next frame)
-            let done = take == l.len();
+            let done = g.tick_at == g.tick.len();
             self.tick_carry[i] = if done { 0 } else { give[i] - c };
             for &e in &slices[i] {
                 let u = e >> 2;
-                g.upd[u as usize] = self.clock[i];
+                g.upd[u as usize] = clock;
                 if g.owed[(u / g.upl) as usize] {
                     let sps = g.sub_pp / g.upl;
                     g.sub_done[(u * sps) as usize..((u + 1) * sps) as usize].fill(stamp);
@@ -1057,7 +1109,14 @@ impl Lod {
     /// Level i's active probes (level-local index) and whether each is far (probe-age overlay).
     pub fn active(&self, i: usize) -> impl Iterator<Item = (u32, bool)> + '_ {
         let g = &self.grids[i];
-        g.act[..g.n_act].iter().zip(&g.flags[..g.n_act]).map(|(&k, &f)| (k, f & 2 != 0))
+        g.act[..g.n_act].iter().map(|&k| (k, g.far[k as usize]))
+    }
+
+    /// Level i's active probes read by a pixel, and by a pixel or a hit (debug).
+    pub fn needed(&self, i: usize) -> (usize, usize) {
+        let g = &self.grids[i];
+        let seen = |m: u8| g.act[..g.n_act].iter().filter(|&&k| self.all_need || g.seen[k as usize] & m != 0).count();
+        (seen(1), seen(3))
     }
 }
 
@@ -1188,6 +1247,27 @@ mod tests {
         lod
     }
 
+    /// `schedule` looks at every probe
+    fn heat_all(lod: &mut Lod) {
+        for g in &mut lod.grids {
+            (0..g.pos.len() as u32).for_each(|k| heat(&mut g.hot, &mut g.is_hot, k));
+        }
+    }
+
+    /// A probe the marks newly name runs on the next frame, whatever its slot; the others keep to their slower periods.
+    #[test]
+    fn a_probe_needed_again_runs_next() {
+        let mut lod = two_levels();
+        lod.schedule(0, 2.0, 8, &[0, 10], None);
+        for (n, k) in (0..30).map(|n| (n, n * 3 % 10)) {
+            lod.apply_marks(&[1 << (2 * k), 0, 5 + n, 0, 0], &[0, 10], 15);
+            let w = lod.schedule(0, 2.0, 8, &[0, 10], None);
+            let ran: Vec<u32> = w.list[..w.seg[0].1 as usize].iter().map(|e| e >> 2).collect();
+            assert!(ran.contains(&k), "step {n}, probe {k}: {ran:?}");
+            assert!(n == 0 || ran.len() < 6, "step {n}: {ran:?}");
+        }
+    }
+
     /// Every frame's work stays within the budget however large the due sets, at every kind of update but new cells;
     /// sets larger than it run in parts, every entry's at the same pace, and no slice runs twice in a tick.
     #[test]
@@ -1263,6 +1343,7 @@ mod tests {
         lod.grids[0].act.clear();
         lod.grids[0].n_act = 0;
         lod.grids[1].pend.fill(true);
+        heat_all(&mut lod);
         let mut frames = 0;
         while lod.grids[1].pend.contains(&true) {
             frames += 1;
@@ -1287,6 +1368,7 @@ mod tests {
             let stamp = lod.frame + 1;
             lod.grids[1].sub_forced.fill(stamp);
             lod.grids[1].owed.fill(true);
+            heat_all(&mut lod);
             let w = lod.schedule(0, 2.0, 0, &[0, 10], Some(100));
             assert_eq!(w.sub[0].1, 0);
             assert!(w.sub[1].1 as u64 * 8 <= 40, "one direction range of the 5 probes");
@@ -1371,6 +1453,7 @@ mod tests {
                 b.mark_moved(&m);
             }
             b.grids.iter_mut().for_each(|g| g.owed.fill(true));
+            heat_all(&mut b);
             let cap = Some(if f % 3 == 0 { 0 } else { 400 });
             let (wa, wb) = (a.schedule(0, 16.0, 0, &[0, 10], cap), b.schedule(0, 16.0, 0, &[0, 10], cap));
             assert_eq!(wa.list, wb.list, "frame {f}");
