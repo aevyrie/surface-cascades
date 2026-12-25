@@ -56,7 +56,9 @@ voxel (less its interpolation error, a bound) together with its brick's page, an
 dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. A fill (the first, and the bricks a scrolling window takes in)
 sets the dense samples of a brick whose centre lies at least three dense-sample reaches plus the band from any surface
 to bounds from that centre's distance, and the following frames replace them with exact distances within the frame's
-CPU budget (below, Probe rings; at most a quarter of it, since they only lengthen steps), the coarsest level's bricks
+CPU budget (4 ms a frame per worker thread at nominal costs, counted in bricks, so a camera path does the same work on
+a machine whatever its timing; the bricks a scroll took in go first, unfilled until then: the coarser levels answer
+there; the refinement takes at most a quarter, since it only lengthens steps), the coarsest level's bricks
 first, each level's in layers outward from the camera's when filled, so that a frame uploads only the few layers it
 wrote (clipmap.rs `refine`). Scripted runs other than benchmarks refine them on the frame of the fill.
 
@@ -209,19 +211,26 @@ Stacks are added until a box reaches across the scene; a scene within K·s₀ is
 Each level of a stack stores probes in a window of its cells around the camera: the box, its band and a cell of
 trilinear support at level 0, a parent cell wider per level up (every probe's parents are stored), plus two cells of
 slack. The window moves by whole cells when the camera is more than two base cells (at least ¾ of its own cell) off
-its centre; an axis it spans whole stays put. The cells a move takes in are snapped within one budget a frame, the
-coarsest levels' first, and have no probe until then: they enter outside every box a lookup reads, and a lookup where
-a level has no probe falls back to the coarser levels, up its stack and on through the next stacks' top levels. The
-coarsest level snaps all its cells on the frame of the move, whatever the budget, so that chain always ends in a probe.
+its centre; an axis it spans whole stays put. The cells a move takes in are then snapped, and have no probe until they
+are: a lookup where a level has no probe falls back to the coarser levels, up its stack and on through the next
+stacks' top levels, whose last holds the scene.
+
+No frame waits for this work. The rings belong to a job (`RingJob`, job.rs) on a thread of its own, at normal
+priority (lower, other programs that keep every core busy would hold back the light for seconds), with a third of the cores' number of threads (4 at most) to snap on; the web build, which has one thread, runs
+the same function for part of the time a frame has left (probe_job.rs `Slice`), and it can stop between any two cells.
+The job follows the newest camera through
+the levels, the coarsest first: it moves the level's window, gives slots to the cells it knows, then snaps, first what the
+view reads (the 8³-cell chunks nearest it first), and once every level has that, what lies behind the view. A finer level
+keeps its old window until its turn, so after a jump the coarse light returns while the old place's slots are still being
+freed. A newer camera takes over after each few chunks; a cell that leaves its window before its turn is
+never snapped. What changed goes to the frame in updates of at most 4096 slots, whose new probes have at most half the
+frame's probe work in texels, so what a frame applies is bounded whatever the camera does. An update holds the slots,
+the cell index and the links that go with them, so the probes a frame reads are always consistent. Under fast motion or after a jump the
+picture thus starts from the coarse levels and the fine ones fill in. Scripted runs wait for the job at every camera,
+so they are the same on any machine.
 Each level's slots are a cache over the cells it has snapped: a cell takes a free slot, and with none free the slot
 of the resident ranked last if that ranks after it, by distance outside the view frustum (0 inside), then from the
-eye. An evicted cell stays known and takes a slot back when the view brings it up the ranking. The budget is CPU work, 4 ms a frame per worker thread at
-nominal costs (counted in cells, those near the surface and bricks, so a camera path does the same work on a machine whatever its timing),
-which the snaps take first, then the clipmap's bricks a scroll took in (unfilled until then: the coarser levels
-answer there, Geometry), then its refinement; and GPU texels, half the probe updates' work per frame (Scheduling and
-time). Under fast motion both go to the coarse levels, and
-the fine ones fill in as the camera slows; a cell that leaves its window before its turn is never snapped. Scripted
-runs other than benchmarks snap every cell on the frame of the move. Each (stack, level) pair thus holds about (2K)² × surface density
+eye. An evicted cell stays known and takes a slot back when the view brings it up the ranking. Each (stack, level) pair thus holds about (2K)² × surface density
 probes with the same texel count, so probe memory, the probe count the scheduler walks and the cascade passes grow
 with the number of stacks, log₂(scene size / K·s₀), not with the scene's area.
 
@@ -240,8 +249,7 @@ A level whose intervals end inside the box, l₀/s₀·(2ᵏ⁺¹ − 1) ≤ K, 
 cells inside the camera's frustum dilated by 3 of its cells (freed a cell beyond that): only lookups near visible
 surfaces read it, and light from beyond the box reaches it through the first level whose intervals do, which is
 stored all round. The window refits when the view has turned or moved by a cell at its edge, so 2 cells of margin
-(trilinear support and the parents' support) remain; within the frame budget above, two levels refit a frame, those
-farthest behind first. A refit relinks only the slots it changed. A lookup or a
+(trilinear support and the parents' support) remain for the time an update takes to arrive. A refit relinks only the slots it changed. A lookup or a
 merge that finds no probe of a level at a point takes the next level of the stack up, the same fallback as at a
 window's edge. Cells that enter are new slots like any
 other (below): every slice is due, so they trace and merge their parents in the frame they enter.
@@ -407,7 +415,7 @@ this order, and every kind can be cut to what is left:
 - The coarse probes' near fields, up to a quarter of the frame (Coarse probes' near fields); the shares below are of
   what they leave.
 - Probes in cells that entered a window. Their seam codes and history are invalid until they trace, and other probes
-  merge them, so they always run; the ring follow that snaps them (Probe rings) takes at most half the frame's work.
+  merge them, so they always run; the ring updates that bring them (Probe rings) hold at most half the frame's work.
 - The texels a moving object reaches, up to 3/8 of the frame. They run by direction range, the same 8 directions of
   every probe on the same frame, in turn: over their share, the time until an object's texels follow it grows.
 - Probes needed again and probes newly in LOD range (they hold older light), finer levels first, as many whole probes
@@ -421,6 +429,22 @@ this order, and every kind can be cut to what is left:
   proportion to its set, so under load every entry's periods stretch by the same factor. A set larger than its part
   runs over several frames in an ordered dither of its probes' cells (`cell_phase`): any part of it is spread evenly
   over space, so a lookup's eight probes hold the same mix of ages everywhere. The clock ticks when the set is done.
+
+The lists are made off the frame, by one job at a time on a thread of its own (`probe_job.rs`; on the web in slices:
+half of what a frame's other work leaves of the display's period, up to 4 ms, and at least 1 ms or a tenth of the
+frame). A job takes in what happened since the last: probes the rings placed, contribution marks read back, every
+pose the moving objects went through, the camera. It gives back a batch: the rings' buffer writes, and the lists of the
+next frames, as many as the last job took frames (at most 8). A frame runs the next list and never waits for a job; when
+the lists run out before the next batch is there, they run again, so light goes on settling and probes near a moving
+object go on following it, and the wake lists, which the GPU fills, run every frame either way. Being late is safe:
+- A batch is applied whole, once the lists before it have run, so no list names a slot that has since changed hands.
+- A cell new in the index is traced in the frame the index takes it in, so no lookup reads the light its slot held before.
+- A list counts as run in the first frame it could run in. What changes between then and its real frame is newer than
+  it and is taken up again.
+- The selection boxes, the active sets' camera and the windows change with the batch, so lookups read only probes that
+  its lists keep current; a far jump of the camera shows the coarser levels until then.
+Scripted captures and tests wait for a batch each frame, made of what that frame sees, so they are the same on any
+machine; the live viewer, benchmarks and timing runs do not.
 
 Work left after the periodic sets raises the wake lists' limits, so queued slices are cut only under load; a cut slice
 waits for its next change or its periodic deadline. When everything due fits, the schedule is the nominal one. All of a frame's updates, of every level entry, run as
