@@ -517,7 +517,7 @@ pub struct Solver {
     /// cascade texels listed per frame, smoothed as the pass timings are (perf.rs), and the budget for the next frame
     texel_ema: f64,
     pub texel_budget: u64,
-    /// the last ring follow's CPU ms: the rings' move and the new cells' snapping (rings.rs `follow`), its uploads
+    /// the last ring follow's CPU ms: the schedule's share (lod.rs reset_entry, update_parents), its uploads
     pub ring_ms: (f64, f64),
     /// the last `prepare`'s CPU sections (ms)
     pub cpu_ms: Vec<(&'static str, f64)>,
@@ -533,7 +533,7 @@ pub struct Solver {
     pub bias: f32,
     pub t_max: f32,
     /// probe rings (rings.rs): windows follow the camera; the CPU distance snaps the cells they take in
-    rings: crate::rings::RingSet,
+    pub rings: crate::rings::RingSet,
     cpu_sdf: Option<crate::snapper::Geometry>,
     lx: EntriesUniform,
     entries_u: wgpu::Buffer,
@@ -1068,6 +1068,7 @@ impl Solver {
         self.ring_ms = (0.0, 0.0);
         self.fresh_texels = 0;
         self.rings.snapped = (0.0, 0);
+        self.rings.ms = [0.0; 3];
         // the resets encode ran are done; ones it did not run (pipelines not ready) stay listed
         if self.reset_ran.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.reset_pending.clear();
@@ -1079,7 +1080,6 @@ impl Solver {
         self.rings_cam = Some(cam);
         self.rings_view = view;
         let c = bevy::math::Vec3::from_array(cam);
-        let t0 = bevy::platform::time::Instant::now();
         let probe_texels: Vec<u64> = self.cascades.iter().map(|c| c.info.r as u64 * c.info.r as u64).collect();
         let budget = us.map(|us| crate::rings::SnapBudget { us, texels: self.texel_budget.max(MIN_TEXELS), probe_texels: &probe_texels });
         let (moved, relinked) = match &self.cpu_sdf {
@@ -1089,7 +1089,8 @@ impl Solver {
         if us.is_some() {
             self.fresh_texels = self.rings.snapped.1;
         }
-        let t1 = bevy::platform::time::Instant::now();
+        let t0 = bevy::platform::time::Instant::now();
+        let mut lod_ms = 0.0;
         let n = self.n_total as u64;
         let nls = self.rings.nls;
         for (e, fresh) in &moved {
@@ -1122,7 +1123,9 @@ impl Solver {
             let (lo, hi) = self.rings.lattice(e);
             self.lx.lo[e] = [lo.x, lo.y, lo.z, 0];
             self.lx.hi[e] = [hi.x, hi.y, hi.z, 0];
+            let t = bevy::platform::time::Instant::now();
             self.lod.reset_entry(e, &en.pos, m.to_array(), fresh);
+            lod_ms += t.elapsed().as_secs_f64() * 1e3;
             // a slot that took in a new cell starts over on the GPU too (ring_reset.wgsl, before the frame's passes);
             // one that took back the cell it last held keeps its light visibility words (RESET_KEEP)
             self.reset_pending.extend(fresh.iter().map(|&k| gb + k | if kept.binary_search(&k).is_ok() { RESET_KEEP } else { 0 }));
@@ -1148,7 +1151,9 @@ impl Solver {
                     let at = (self.bases[e] + k0) as u64 * std::mem::size_of::<ParentLink>() as u64;
                     queue.write_buffer(&self.par, at, bytemuck::cast_slice(&en.links[r]));
                 }
+                let t = bevy::platform::time::Instant::now();
                 self.lod.update_parents(e, &changed, &en.links);
+                lod_ms += t.elapsed().as_secs_f64() * 1e3;
             }
         }
         let (lo, hi) = ring_edges(&self.rings, c);
@@ -1158,7 +1163,7 @@ impl Solver {
             self.lod.set_inner(e, Some(inner_box(&self.lx, e, nls)));
         }
         queue.write_buffer(&self.entries_u, 0, bytemuck::bytes_of(&self.lx));
-        self.ring_ms = ((t1 - t0).as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3);
+        self.ring_ms = (lod_ms, t0.elapsed().as_secs_f64() * 1e3 - lod_ms);
         self.rings.snapped.0
     }
 

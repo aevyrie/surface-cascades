@@ -41,6 +41,7 @@ use crate::linker::ParentLink;
 use crate::scenes::{Bounds, ProbeConfig};
 use crate::snapper::{near_surface, place_level, snap_near, Grid, Surface};
 use bevy::math::{IVec3, Vec3};
+use bevy::platform::time::Instant;
 use rayon::prelude::*;
 
 /// how far the camera may move off a window's centre before it moves: this many base cells of the stack, and at
@@ -335,6 +336,8 @@ pub struct RingSet {
     pub entries: Vec<Entry>,
     /// the last `follow`'s snaps: their nominal CPU µs (SNAP_US), and the texels of the probes they gave
     pub snapped: (f64, u64),
+    /// the last `follow`'s CPU ms: the snaps, the slots' fits (and the windows' moves), the links
+    pub ms: [f64; 3],
 }
 
 impl RingSet {
@@ -425,7 +428,7 @@ impl RingSet {
         let cells = (bounds.size / cfg.s0).round();
         let (anchor, bmax) = (bounds.min, bounds.min + bounds.size);
         let rings_off = std::env::var("RINGS").is_ok_and(|v| v == "0");
-        let mut rs = Self { nls, s0: cfg.s0, anchor, bmax, cfg: *cfg, single: false, k, entries: vec![], snapped: (0.0, 0) };
+        let mut rs = Self { nls, s0: cfg.s0, anchor, bmax, cfg: *cfg, single: false, k, entries: vec![], snapped: (0.0, 0), ms: [0.0; 3] };
         if rings_off && (cells.x as f64) * (cells.y as f64) * (cells.z as f64) <= SINGLE_CELLS {
             rs.single = true;
             rs.k = f32::INFINITY;
@@ -721,9 +724,12 @@ impl RingSet {
     /// took in cells, with the slots that took in a new cell, and the entries relinked (those, or their parent entry).
     pub fn follow<S: Surface + ?Sized>(&mut self, sdf: &S, cam: Vec3, view: Option<View>, budget: Option<SnapBudget>) -> (Vec<(usize, Vec<u32>)>, Vec<usize>) {
         self.snapped = (0.0, 0);
+        self.ms = [0.0; 3];
         if self.single {
             return (vec![], vec![]);
         }
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+        let t0 = Instant::now();
         let n = self.entries.len();
         // per entry: whether it changed, the slots that took in a cell
         let mut moved: Vec<Option<Vec<u32>>> = vec![None; n];
@@ -783,7 +789,9 @@ impl RingSet {
                 us_left -= take as f64 * us;
                 self.snapped.0 += take as f64 * us;
                 let cells: Vec<IVec3> = self.entries[e].pending.drain(..take).collect();
+                let t = Instant::now();
                 let found = self.snap(sdf, e, &cells, None);
+                self.ms[0] += ms(t);
                 texels_left = texels_left.saturating_sub(found.len() as u64 * pt);
                 self.snapped.1 += found.len() as u64 * pt;
                 // a view-limited entry fits once its move's cells are all snapped; any other takes them in as they come
@@ -813,6 +821,8 @@ impl RingSet {
             let (fresh, _) = self.fit(e, view.or(last));
             moved[e].get_or_insert_with(Vec::new).extend(fresh);
         }
+        self.ms[1] = ms(t0) - self.ms[0];
+        let t1 = Instant::now();
         let nls = self.nls;
         let parents: Vec<usize> = (0..n).filter(|&e| self.entries[e].owed.1 && self.entries[e].pending.is_empty()).collect();
         let moved: Vec<(usize, Vec<u32>)> = moved.into_iter().enumerate().filter_map(|(e, m)| m.map(|m| (e, m))).collect();
@@ -831,6 +841,7 @@ impl RingSet {
                 self.link_slots(e, &ks);
             }
         }
+        self.ms[2] = ms(t1);
         (moved, relink)
     }
 

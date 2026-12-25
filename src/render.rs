@@ -283,9 +283,10 @@ fn prepare_gi(
         if let Some(us) = cpu_us.as_mut() {
             *us -= taken;
         }
-        let (snap, up) = gi.solver.ring_ms;
-        gi.timer.cpu("ring follow", snap);
-        gi.timer.cpu("ring upload", up);
+        let (snap, fit, link, (order, up)) = { let [a, b, c] = gi.solver.rings.ms; (a, b, c, gi.solver.ring_ms) };
+        for (label, ms) in [("ring snap", snap), ("ring fit", fit), ("ring link", link), ("ring order", order), ("ring upload", up)] {
+            gi.timer.cpu(label, ms);
+        }
     }
     {
         // clipmap scroll to the camera, mesh-mover poses (before the solver: its schedule reads which movers moved);
