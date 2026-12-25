@@ -1543,21 +1543,18 @@ impl Solver {
         if let Some((slot, _)) = wake {
             wake_args(enc, timer, "wake sizes 2");
             let nl = self.wake_lay.nl as u64;
-            serial_barrier(enc);
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("wake irradiance"), timestamp_writes: timer.writes("wake irradiance") });
-            pass.set_pipeline(&irr_pipe);
-            pass.set_bind_group(0, &self.g0_irr, &[]);
-            pass.set_bind_group(1, &self.irr_bg_wake, &[]);
-            pass.dispatch_workgroups_indirect(&self.wake_args, 12 * nl);
-            pass.set_pipeline(&near_pipe);
-            pass.set_bind_group(0, &self.g0, &[]);
-            pass.set_bind_group(1, &self.near_bg_wake, &[]);
-            pass.dispatch_workgroups_indirect(&self.wake_args, 12 * (nl + 1));
-            pass.set_pipeline(&irr_pipe);
-            pass.set_bind_group(0, &self.g0_irr, &[]);
-            pass.set_bind_group(1, &self.irr_bg_wake_near, &[]);
-            pass.dispatch_workgroups_indirect(&self.wake_args, 12 * (nl + 2));
-            drop(pass);
+            for (label, pipe, g0, bg, at) in [
+                ("wake irradiance", &irr_pipe, &self.g0_irr, &self.irr_bg_wake, nl),
+                ("wake near field", &near_pipe, &self.g0, &self.near_bg_wake, nl + 1),
+                ("wake near irradiance", &irr_pipe, &self.g0_irr, &self.irr_bg_wake_near, nl + 2),
+            ] {
+                serial_barrier(enc);
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(label) });
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, g0, &[]);
+                pass.set_bind_group(1, bg, &[]);
+                pass.dispatch_workgroups_indirect(&self.wake_args, 12 * at);
+            }
             let (h, c0) = (self.wake_lay.hdr as u64, self.wake_lay.counter(slot, 0) as u64);
             if let Some(rb) = rb {
                 self.need_rb.copy_extra(enc, rb, &self.work, 4 * c0);
