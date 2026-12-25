@@ -466,6 +466,11 @@ pub struct Solver {
     /// per-probe contribution stamps (group 0 binding 18) and their readback
     need: wgpu::Buffer,
     need_rb: crate::lod::NeedReadback,
+    /// the stamps as the scheduler reads them (need_bits.wgsl), and the pass that writes them
+    need_bits: wgpu::Buffer,
+    need_bits_u: wgpu::Buffer,
+    need_bits_bg: wgpu::BindGroup,
+    need_bits_pipe: Pipe<wgpu::ComputePipeline>,
     /// probe rings: slots that took in a new cell, reset on the GPU before the frame's passes (ring_reset.wgsl):
     /// the list (global index << 1 | base probe) not yet run, its upload, and whether encode ran it
     reset_pipe: Pipe<wgpu::ComputePipeline>,
@@ -487,8 +492,10 @@ pub struct Solver {
     plan: Plan,
     /// (bounce, light_on) of the last full update with LOD wanted; None = LOD was off
     full_key: Option<(bool, bool)>,
-    /// the last ring follow's CPU ms: the rings' move and the new cells' snapping (rings.rs `follow`), its uploads
+    /// the last ring follow's CPU ms: the schedule's share (lod.rs reset_entry, update_parents), its uploads
     pub ring_ms: (f64, f64),
+    /// the last `prepare`'s CPU sections (ms)
+    pub cpu_ms: Vec<(&'static str, f64)>,
     /// frame-uniform LOD fields for this frame: (camera, R), (on, band, hit c0, -)
     pub lod_u: [[f32; 4]; 2],
     /// per level (total, active, updated) of the last update (HUD)
@@ -499,7 +506,7 @@ pub struct Solver {
     pub bias: f32,
     pub t_max: f32,
     /// probe rings (rings.rs): windows follow the camera; the CPU distance snaps the cells they take in
-    rings: crate::rings::RingSet,
+    pub rings: crate::rings::RingSet,
     cpu_sdf: Option<crate::snapper::Geometry>,
     lx: EntriesUniform,
     entries_u: wgpu::Buffer,
@@ -682,8 +689,13 @@ impl Solver {
             v.extend(index_all.iter().map(|&k| k as u32));
             storage_init_usage(device, "probe need + cell index", &v, wgpu::BufferUsages::COPY_SRC)
         };
-        // the stamps, then the wake counters of the slot run in the frame copied (lod.rs apply_marks: wake demand)
-        let need_rb = crate::lod::NeedReadback::new(device, 4 * n_total, nl as u32 + 2);
+        // the marks, then the wake counters of the slot run in the frame copied (lod.rs apply_marks: wake demand)
+        let need_rb = crate::lod::NeedReadback::new(device, crate::lod::mark_words(n_total), nl as u32 + 2);
+        let need_bits = storage_zeroed(device, "probe need bits", crate::lod::mark_words(n_total) as u64 * 4);
+        let need_bits_u = uniform_init(device, "need bits", &[n_total, 0, 0, 0]);
+        let nb_layout = layout(device, "need bits", &[storage_entry(0, true), storage_entry(1, false), uniform_entry(2)]);
+        let need_bits_bg = bind_group(device, "need bits", &nb_layout, &[need.as_entire_binding(), need_bits.as_entire_binding(), need_bits_u.as_entire_binding()]);
+        let need_bits_pipe = compute_pipeline(device, "need bits", || src("need_bits.wgsl").to_string(), &[&nb_layout]);
         // the indirect dispatch sizes of the wake slot run each frame
         let wake_args = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wake dispatch sizes"),
@@ -960,6 +972,10 @@ impl Solver {
             work,
             need,
             need_rb,
+            need_bits,
+            need_bits_u,
+            need_bits_bg,
+            need_bits_pipe,
             reset_pipe,
             reset_bg,
             reset_list,
@@ -975,6 +991,7 @@ impl Solver {
             plan: Plan::Full { near_all: 0 },
             full_key: None,
             ring_ms: (0.0, 0.0),
+            cpu_ms: vec![],
             lod_u: [[0.0; 4]; 2],
             lod_stats: Vec::new(),
             n_total,
@@ -1002,6 +1019,7 @@ impl Solver {
     pub fn follow_rings(&mut self, queue: &wgpu::Queue, cam: [f32; 3], view: Option<crate::rings::View>, us: Option<f64>, work: u32) -> f64 {
         self.ring_ms = (0.0, 0.0);
         self.rings.snapped = (0.0, 0);
+        self.rings.ms = [0.0; 3];
         // the resets encode ran are done; ones it did not run (pipelines not ready) stay listed
         if self.reset_ran.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.reset_pending.clear();
@@ -1013,14 +1031,14 @@ impl Solver {
         self.rings_cam = Some(cam);
         self.rings_view = view;
         let c = bevy::math::Vec3::from_array(cam);
-        let t0 = bevy::platform::time::Instant::now();
         let probe_texels: Vec<u64> = self.cascades.iter().map(|c| c.info.r as u64 * c.info.r as u64).collect();
         let budget = us.map(|us| crate::rings::SnapBudget { us, texels: work as u64 / 2, probe_texels: &probe_texels });
         let (moved, relinked) = match &self.cpu_sdf {
             Some(geo) => self.rings.follow(geo, c, view, budget),
             None => (vec![], vec![]),
         };
-        let t1 = bevy::platform::time::Instant::now();
+        let t0 = bevy::platform::time::Instant::now();
+        let mut lod_ms = 0.0;
         let n = self.n_total as u64;
         let nls = self.rings.nls;
         for (e, fresh) in &moved {
@@ -1053,7 +1071,9 @@ impl Solver {
             let (lo, hi) = self.rings.lattice(e);
             self.lx.lo[e] = [lo.x, lo.y, lo.z, 0];
             self.lx.hi[e] = [hi.x, hi.y, hi.z, 0];
+            let t = bevy::platform::time::Instant::now();
             self.lod.reset_entry(e, &en.pos, m.to_array(), fresh);
+            lod_ms += t.elapsed().as_secs_f64() * 1e3;
             // a slot that took in a new cell starts over on the GPU too (ring_reset.wgsl, before the frame's passes);
             // one that took back the cell it last held keeps its light visibility words and seam codes (RESET_KEEP)
             let r = self.cascades[e].info.r;
@@ -1081,7 +1101,9 @@ impl Solver {
                     let at = (self.bases[e] + k0) as u64 * std::mem::size_of::<ParentLink>() as u64;
                     queue.write_buffer(&self.par, at, bytemuck::cast_slice(&en.links[r]));
                 }
+                let t = bevy::platform::time::Instant::now();
                 self.lod.update_parents(e, &changed, &en.links);
+                lod_ms += t.elapsed().as_secs_f64() * 1e3;
             }
         }
         let (lo, hi) = ring_edges(&self.rings, c);
@@ -1091,7 +1113,7 @@ impl Solver {
             self.lod.set_inner(e, Some(inner_box(&self.lx, e, nls)));
         }
         queue.write_buffer(&self.entries_u, 0, bytemuck::bytes_of(&self.lx));
-        self.ring_ms = ((t1 - t0).as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3);
+        self.ring_ms = (lod_ms, t0.elapsed().as_secs_f64() * 1e3 - lod_ms);
         self.rings.snapped.0
     }
 
@@ -1132,19 +1154,24 @@ impl Solver {
             return;
         }
         let r = lp.r.max(0.25);
+        let mut t = bevy::platform::time::Instant::now();
+        let mut lap = || (std::mem::replace(&mut t, bevy::platform::time::Instant::now())).elapsed().as_secs_f64() * 1e3;
         self.lod.update_active(lp.cam, r);
+        self.cpu_ms = vec![("active", lap())];
         if let Some(st) = self.need_rb.take() {
             if std::env::var_os("LOD_DEBUG").is_some() {
-                let pr = &st[..4 * self.n_total as usize];
-                let mx = pr.chunks(4).map(|p| p[0].max(p[1]).max(p[2])).max().unwrap_or(0);
-                let rec = |c: usize| pr.iter().skip(c).step_by(4).filter(|&&x| x + 16 > mx).count();
-                eprintln!("NEED max {mx} recent direct {} bounce {} changed {}", rec(0), rec(1), rec(2));
+                let (bits, rest) = st.split_at(crate::lod::mark_words(self.n_total) as usize - 1);
+                let rec = |m: u32| bits.iter().map(|w| (w & m).count_ones()).sum::<u32>();
+                eprintln!("NEED max {} recent direct {} bounce {}", rest[0], rec(0x5555_5555), rec(0xaaaa_aaaa));
             }
             self.lod.apply_marks(&st, &self.bases, self.n_total);
         }
+        self.cpu_ms.push(("marks", lap()));
         // the probes a moving object came within reach of update now (the fields were posed for this frame first)
         self.lod.mark_moved(&self.fields.moved);
+        self.cpu_ms.push(("moved", lap()));
         let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, Some(lp.work as u64));
+        self.cpu_ms.push(("schedule", lap()));
         queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
         self.write_waves(queue, Some((&w.seg, &w.sub, if lp.vis > 0 { &w.wake[..] } else { &[] })));
         let iu = IrrUniform { list: [w.irr.0, w.irr.1, 1, 0], near: [near_base, 0, 0, 0] };
@@ -1171,6 +1198,7 @@ impl Solver {
             queue.write_buffer(&self.wake_args_u, 0, bytemuck::cast_slice(&[wl.counter(slot, nl), 0, 0, 0]));
         }
         self.need_rb.want = lp.vis > 0;
+        queue.write_buffer(&self.need_bits_u, 4, bytemuck::bytes_of(&self.lod.horizon()));
         self.lod_stats = (0..nl).map(|i| [self.cascades[i].info.n, self.lod.grids[i].n_act as u32, w.seg[i].1]).collect();
         if std::env::var_os("LOD_DEBUG").is_some() {
             eprintln!("LOD texels {} work {} of {} wake {:?} cam {:?} R {r} stats {:?} sub {:?} need {:?} irr {:?} near {:?}", w.texels, w.work, lp.work, w.wake, cam, self.lod_stats, w.sub.iter().map(|s| s.1).collect::<Vec<_>>(), self.lod.grids.iter().map(|g| (g.n_direct, g.n_need)).collect::<Vec<_>>(), w.irr, w.near);
@@ -1353,8 +1381,18 @@ impl Solver {
             dispatch_1d(&mut pass, self.n_reset);
             self.reset_ran.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        // last frame's marks (view and cascades); this frame's wake counters follow them (below)
-        let rb = if lod.is_some() { self.need_rb.copy(enc, &self.need) } else { None };
+        // last frame's marks (view and cascades), read back; this frame's wake counters follow them (below)
+        let rb = lod.and_then(|_| Some((self.need_rb.free()?, self.need_bits_pipe.get()?))).map(|(slot, pipe)| {
+            serial_barrier(enc);
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("need bits"), timestamp_writes: timer.writes("need bits") });
+                pass.set_pipeline(&pipe);
+                pass.set_bind_group(0, &self.need_bits_bg, &[]);
+                dispatch_1d(&mut pass, self.n_total.div_ceil(16));
+            }
+            self.need_rb.copy(enc, slot, &self.need_bits);
+            slot
+        });
         let irr_count = match lod {
             Some((_, irr, _)) => irr.1,
             None => self.n_total,

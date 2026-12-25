@@ -290,24 +290,32 @@ there (a face over open space) the radiance beyond t_k is 0. A hit is shaded wit
 meets, as a specular hit is (`hit_id`, below): in the gap under a resting object, narrower than a voxel, the field's
 nearest-voxel material switches between the object's and the floor's in voxel-sized blocks, which the hits would
 carry into the contact shadow as tinted patches. Rays start where the distance field is at least twice
-the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. The same trace runs on the solver side for coarse probes (`near_field.wgsl`). By default the rays run
-at quarter rate: the top-left pixel of every 2×2 quad, its rays in a pattern fixed per pixel, so a still view's
-contact term is the same every frame.
+the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. The same trace runs on the solver side for coarse probes (`near_field.wgsl`). The rays run
+before the view pass, from this frame's G-buffer, at a fixed number of points per frame whatever the resolution and
+whatever moves (setting `contactDetail`; high, the default: 256,000; medium: 113,800): the pixels of a grid of stride
+s = max(2, √(pixels / points)), and nothing in it changes from frame to
+frame, so a still view's contact term is the same every frame. The points repeat 9 ray patterns over 3×3 tiles, together a
+stratified set of 9 times the rays. A pixel reads the 4×4 points around it through a box three cells wide centred on it
+(weights 1 − f, 1, 1, f along each axis), which weighs every pattern alike wherever the pixel lies: on one surface all
+pixels average the same directions, and no pattern shows. Only the points on its surface count (within its tangent
+plane and a pixel footprint scaled by s, normals within 37°).
+Where none is, a part narrower than the grid, it takes the nearest point within t_k that faces its way
+(normals within 60°).
 
-A pixel with a moving object within its trace's reach, at this frame's pose or the last frame's, is traced in the
-frame (before the view pass, by the same pipeline as the quads) with 16 rays in a fixed per-pixel pattern and keeps no
-history: its contact term is that frame's alone. The
+The contact term accumulates in a reprojected history, except at a pixel with a moving object within its trace's
+reach, at this frame's pose or the last frame's: its contact term is that frame's alone, as history describes the pose
+it was traced at, and next to a moving object would trail it (a contact shadow left where a foot was, a lit patch where
+it now is). The
 test is a lower bound on the object's distance at either pose: each mover that moved carries a bound on how far any
 of its points moved since the last frame (its sphere centre's step plus the rotation's change at its bounding
 radius), subtracted from its bounding sphere's distance.
-Quad traces from the last frame and reprojected history describe the pose they were traced at, and next to a moving
-object they would trail it (a contact shadow left where a foot was, a lit patch where it now is).
 
-- **E6, estimator noise.** A few rays per pixel where geometry lies within t_k, in a fixed per-pixel pattern: a
-  noise fixed on the screen, which a still view keeps; each pixel reads the 4×4 quads around it through a tent two
-  quads wide (surface-matched), so it averages up to 16 quads' patterns; as the view moves the pattern moves over the
-  surfaces and history averages it, trading noise for lag (E7). Open surfaces carry none. Next to a moving object, 16 rays per pixel without history: a fixed
-  per-pixel noise there.
+- **E6, estimator noise.** The contact term is an average over 9 N fixed directions (36 at the default 4 rays per point):
+  the edge of a near occluder's shadow has that many faint steps. Beside an edge, where some of the box's points lie on
+  another surface, the patterns no longer weigh alike and a trace of the 3 s pixel tile can show; history averages it as
+  the view moves, trading it for lag (E7), and next to a moving object it stays.
+- **E6b, contact blur.** The box spreads the contact term over 3 s pixels of its surface: a contact shadow is that much
+  wider, and lighter at its line, than the traced one (s = 2 at 1280×800; medium: 3).
 
 ## Moving objects
 
@@ -427,7 +435,7 @@ alternates between the two surfaces, so a depth test would restart exactly the p
 image.
 
 TAA is antialiasing only. The GI estimate feeds it already denoised and fixed in time: probes are per-pixel
-noise-free, and the near field's contact term is traced in a pattern fixed per pixel, with its own reprojected
+noise-free, and the near field's contact term is traced in fixed patterns, with its own reprojected
 history and clip (E6). Debug views show the samples without TAA.
 The reference traces each pixel with positions uniform over its area (the same box filter; Cycles references use a
 box filter of width 1), and `tools/qgate.py` compares RC and reference over the same footprint: the RC image

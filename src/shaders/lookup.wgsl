@@ -109,7 +109,13 @@ fn lod_level(p: vec3f) -> f32 {
 // Irradiance at p (normal n) from the probes (probe_read); vis: only those p sees; base: every stack's level 0.
 fn irr_terms(p: vec3f, n: vec3f, vis: bool, base: bool) -> vec3f { _ = probe_read(p, n, false, true, base, vis); return g_pf_irr; }
 // Cascade-0 irradiance (or, with LOD, the finest active level at p, blended across range and ring boundaries).
-fn irr_at(p: vec3f, n: vec3f, vis: bool) -> vec3f { return mover_irr(p, n, irr_terms(p, n, vis, false)); }
+// The movers' own light first (mover_light; on: the mover p is on, if known): where it makes up all of it, the world's
+// probes, and with vis their rays, are not read.
+fn irr_at(p: vec3f, n: vec3f, vis: bool, on: i32) -> vec3f {
+  let m = mover_light(p, n, on);
+  if (m.w >= 1.) { return m.e; }
+  return mix(irr_terms(p, n, vis, false), m.e, m.w);
+}
 
 // Debug helpers: usable cascade-0 probes around p, and the normal the lookup's cosine irradiance is about.
 fn probe_count_at(p: vec3f, n: vec3f, vis: bool) -> i32 {
@@ -1027,5 +1033,9 @@ fn near_open(lv: i32, p: vec3f, n: vec3f) -> vec4f {
   return vec4f(near_mix(aa, wa, ab, wb, wt), near_cov(wa, wb, wt));
 }
 
-// MOVER_STUB: identity in every solver pass; the viewer swaps in shaders/mover_lookup.wgsl (movers.rs).
-fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f { return E; }
+// MOVER_STUB: no mover's light where the mover probes aren't bound; the viewer and the cascades swap in
+// shaders/mover_lookup.wgsl (movers.rs).
+const MV_FIND: i32 = -2;
+struct MoverE { e: vec3f, w: f32 }
+fn mover_light(p: vec3f, n: vec3f, on: i32) -> MoverE { return MoverE(vec3f(0.), 0.); }
+fn hit_mover(f: FieldAt) -> i32 { return -1; }

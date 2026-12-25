@@ -14,11 +14,15 @@
 //!    (ping-pong buffers); temporal blend (reset when bounce/light or a mover's on-state changes);
 //! 3. irradiance: cosine irradiance about the local normal + L1 SH (local frame) per probe of the level the mover is
 //!    read at (its LOD level, `schedule`).
-//! They feed only pixels: the viewer's `irr_at` ends in `mover_irr` (shaders/mover_lookup.wgsl), and the near
-//! trace defers mover pixels to it (`mover_index`). Solver passes see the identity stub (lookup.wgsl).
+//! They feed only pixels: the viewer's `irr_at` begins with `mover_light` (shaders/mover_lookup.wgsl), and the
+//! near trace defers mover pixels to it (`mover_index`). Solver passes see the identity stub (lookup.wgsl).
 
 /// lookup.wgsl's identity mover lookup; passes that bind the mover probes swap in shaders/mover_lookup.wgsl.
-pub const MOVER_STUB: &str = "fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f { return E; }\n";
+pub const MOVER_STUB: &str = "\
+const MV_FIND: i32 = -2;\n\
+struct MoverE { e: vec3f, w: f32 }\n\
+fn mover_light(p: vec3f, n: vec3f, on: i32) -> MoverE { return MoverE(vec3f(0.), 0.); }\n\
+fn hit_mover(f: FieldAt) -> i32 { return -1; }\n";
 
 use bevy::math::{Mat3, Vec3};
 use bytemuck::{Pod, Zeroable};
