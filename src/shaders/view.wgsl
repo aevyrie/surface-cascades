@@ -26,10 +26,25 @@ struct ViewU {
 // linear radiance at the jittered sample (TAA input), w = depth
 @group(1) @binding(8) var<storage, read_write> hdr: array<vec4f>;
 // The hits of the near trace, then of the quarter-rate reflections, which hit_shade.wgsl shades and adds, times their
-// weights, to the point's result in hist. Per grid point, compacted, the first weight of 0 ending them:
+// weights, to the point's result in hist. Per grid point, compacted:
 // - near_main's near_hits() vec4s: per 4 hits their weights, then each one's (point, packed ray direction);
 // - spec_main's 3: (weight, how far off the surface it passed) of both, then each one's (point, packed direction).
 @group(1) @binding(11) var<storage, read_write> hits: array<vec4f>;
+// Its lists (hit_shade.wgsl): of the hits, then of the points that have any, from hit_points_at.
+@group(1) @binding(12) var<storage, read_write> hit_lists: array<atomic<u32>>;
+fn list_n(at: u32, n: u32) -> u32 {   // room for n entries: the first's place
+  let i = atomicAdd(&hit_lists[at], n);
+  // the 256s that start among them
+  let g = (i + n + 255u) / 256u - (i + 255u) / 256u; if (g > 0u) { atomicAdd(&hit_lists[at + 1u], g); }
+  return at + 2u + i;
+}
+// list point k's n hits, of `points` points with at most `most` each
+fn list_hits(k: u32, n: u32, points: u32, most: u32) {
+  if (n == 0u) { return; }
+  let a = list_n(0u, n);
+  for (var i = 0u; i < 16u; i++) { if (i >= n) { break; } atomicStore(&hit_lists[a + i], 16u * k + i); }
+  atomicStore(&hit_lists[list_n(2u + points * most, 1u)], 16u * k + n - 1u);
+}
 fn near_hits() -> u32 { return 5u * ((clamp(vu.near.y, 1u, 16u) + 3u) / 4u); }
 
 // Exponential tonemap; gamma is applied by the sRGB swapchain (no pow(1/2.2) here).
@@ -380,9 +395,10 @@ fn near_rot(g: vec2u) -> vec2f {
   return (vec2f(vec2u(3u * a + b, 3u * b + a)) + .5) / 9.;
 }
 const NEAR_CLEAR: f32 = .004;
-// near_trace's hits, compacted: (point, packed ray direction) and their weights in the contact term (0: none)
+// near_trace's hits, compacted: (point, packed ray direction) and their weights in the contact term, and their number
 var<private> g_near_h: array<vec4f, 16>;
 var<private> g_near_w: array<vec4f, 4>;
+var<private> g_near_n: u32;
 // The contact term but for its hits' light
 fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<function, f32>) -> vec3f {
   // across a ring band the trace serves both stacks' near levels: a hit counts for level a within its d0 and for b
@@ -414,6 +430,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<funct
       if (inb) { hitb |= 1u << u32(i); }
     }
   }
+  g_near_n = u32(nq);
   *occ = nh / f32(nr);
   // the merged radiance the hits occlude (near_open counted it). The hits sample a part of the hemisphere near_open
   // integrates, so their estimate cannot exceed it; where the two disagree (probes whose normals differ from the
@@ -669,12 +686,13 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
   let R = reflect(rd, hit.n); let L = lobe_radiance(pn, hit.n, R, mat.rough); var E = vec3f(0.);
   if (L.a > 0.) { E = irr_at(pn, hit.n, false, MV_FIND); }
   hist[k] = vec4f(spec_mix(L, E), mat.rough);
-  let at = 3u * (gid.y * nq.x + gid.x); var w = vec4f(0.); var i = 0u;
+  let g = gid.y * nq.x + gid.x; let at = 3u * g; var w = vec4f(0.); var i = 0u;
   for (var j = 0; j < 2; j++) {
     let h = g_lobe_h[j]; if (h.w <= 0.) { continue; }
     w[2u * i] = h.w * (1. - L.a); w[2u * i + 1u] = h.dq; i++; hits[at + i] = vec4f(h.q, pack_n(R));
   }
-  hits[at] = w;
+  if (i > 0u) { hits[at] = w; }
+  list_hits(g, i, nq.x * nq.y, 2u);
   hist[k + 1u] = vec4f(pn, pack_n(hit.n));
 }
 fn hue(h: f32) -> vec3f { return clamp(abs(fract(h + vec3f(0., 2. / 3., 1. / 3.)) * 6. - 3.) - 1., vec3f(0.), vec3f(1.)); }
@@ -1159,10 +1177,11 @@ fn near_main(@builtin(global_invocation_id) gid: vec3u) {
   let rot = near_rot(gid.xy);
   let E = near_trace(pn, hit.n, clamp(i32(vu.near.y), 1, 16), rot.x, rot.y, &occ);
   hist[k] = vec4f(E, occ); hist[k + 1u] = vec4f(pn, pack_n(hit.n));
-  let at = near_hits() * (gid.y * nq.x + gid.x);
+  let g = gid.y * nq.x + gid.x; let at = near_hits() * g;
   for (var i = 0u; i < 16u; i++) {
-    if (i >= vu.near.y) { break; }
+    if (i >= g_near_n) { break; }
     if (i % 4u == 0u) { hits[at + 5u * (i / 4u)] = g_near_w[i / 4u]; }
-    if (g_near_w[i / 4u][i % 4u] > 0.) { hits[at + 5u * (i / 4u) + 1u + i % 4u] = g_near_h[i]; }
+    hits[at + 5u * (i / 4u) + 1u + i % 4u] = g_near_h[i];
   }
+  list_hits(g, g_near_n, nq.x * nq.y, clamp(vu.near.y, 1u, 16u));
 }

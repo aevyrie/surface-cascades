@@ -1,7 +1,7 @@
 // The hits the solver's ray passes leave to hit_shade.wgsl, in the scratch of their dispatch (in `work` from disp.d.z,
 // SCR_WORDS per invocation): 0-2 the hit's point, 4 its weight, 7-9 the ray's direction, 10 g_since, 11 where its light goes;
 // of word 3 the bits HIT_WATCH (the pass counts reads of changed probes: g_watch) and from HIT_MARK g_mark. disp.d.w: the
-// hits' count, then their invocations. Their light, times the weight, replaces words 0-2 (HIT_HERE), or is added to a vec4 of
+// hits' list (hit_shade.wgsl): their count, the dispatch's size, then their invocations. Their light, times the weight, replaces words 0-2 (HIT_HERE), or is added to a vec4 of
 // the pass's output.
 struct Disp { d: vec4u, h: vec4u }
 const SCR_WORDS: u32 = 12u;   // = solver.rs SCR_WORDS
@@ -15,5 +15,7 @@ fn hit_put(x: u32, q: vec3f, rd: vec3f, w: f32, to: u32, flags: u32) {
   put3(o, q); put3(o + 7u, rd);
   atomicStore(&work[o + 3u], flags | (g_mark << HIT_MARK) | select(0u, HIT_WATCH, g_watch));
   atomicStore(&work[o + 4u], bitcast<u32>(w)); atomicStore(&work[o + 10u], g_since); atomicStore(&work[o + 11u], to);
-  atomicStore(&work[disp.d.w + 1u + atomicAdd(&work[disp.d.w], 1u)], x);
+  let i = atomicAdd(&work[disp.d.w], 1u);
+  if (i % 256u == 0u) { atomicAdd(&work[disp.d.w + 1u], 1u); }
+  atomicStore(&work[disp.d.w + 2u + i], x);
 }
