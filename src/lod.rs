@@ -156,15 +156,11 @@ pub struct LodGrid {
     /// last traced
     chg: Vec<u32>,
     near_at: Vec<u32>,
-    /// the LOD frame + 1 a moving object last came within reach (mark_moved): per probe of its near field, per sub-unit
-    /// (SUB_TEXELS texels; sub_pp per probe) of its rays
+    /// the LOD frame + 1 a moving object last came within reach of the probe's near field (mark_moved)
     near_forced: Vec<u32>,
-    sub_forced: Vec<u32>,
-    /// per sub-unit the LOD frame + 1 it last ran (listed alone or in its slice), kept while its probe is `owed`: a move
-    /// after it is still owed
-    sub_done: Vec<u32>,
-    /// per probe whether a moving object reached one of its sub-units that may not have run since
-    owed: Vec<bool>,
+    /// the sub-units (SUB_TEXELS texels; sub_pp per probe) whose rays one reached and that have not run since, alone or
+    /// in their slice
+    owed: Owed,
     sub_pp: u32,
     /// texels per slice (set_shells), and per probe whether it became needed again and waits for the budget
     ut: u32,
@@ -183,6 +179,73 @@ pub struct LodGrid {
     tick_spread: bool,
     /// the level's rays (set_shells), for mark_moved
     shell: Option<Shell>,
+}
+
+/// The sub-units an entry's probes owe, a bit each, and how many probes owe each (a direction range, the same of every
+/// probe): of the probes `counted`, which are the active ones once `schedule` has passed its `hot` probes.
+#[derive(Default)]
+struct Owed {
+    /// sub-units and words per probe
+    spp: usize,
+    words: usize,
+    bits: Vec<u64>,
+    counted: Vec<bool>,
+    count: Vec<u32>,
+}
+
+impl Owed {
+    fn new(n: usize, spp: usize) -> Self {
+        let words = spp.div_ceil(64);
+        Self { spp, words, bits: vec![0; n * words], counted: vec![false; n], count: vec![0; spp] }
+    }
+    /// How many sub-units probe k does not owe.
+    fn free(&self, k: usize) -> usize {
+        self.spp - self.bits[k * self.words..(k + 1) * self.words].iter().map(|w| w.count_ones() as usize).sum::<usize>()
+    }
+    /// Which of probe k's sub-units b.. it owes, as the low `n` bits (within a word).
+    fn range(&self, k: usize, b: usize, n: usize) -> u64 {
+        self.bits[k * self.words + b / 64] >> (b % 64) & (u64::MAX >> (64 - n))
+    }
+    fn add(&mut self, k: usize, b: usize) {
+        let w = &mut self.bits[k * self.words + b / 64];
+        if *w >> (b % 64) & 1 == 0 {
+            *w |= 1 << (b % 64);
+            self.count[b] += self.counted[k] as u32;
+        }
+    }
+    /// Counts or no longer counts probe k; whether it owes any.
+    fn set_counted(&mut self, k: usize, on: bool) -> bool {
+        let words = &self.bits[k * self.words..(k + 1) * self.words];
+        if std::mem::replace(&mut self.counted[k], on) != on {
+            for (i, &w) in words.iter().enumerate() {
+                ones(w, |b| {
+                    let c = &mut self.count[64 * i + b as usize];
+                    *c = if on { *c + 1 } else { *c - 1 };
+                });
+            }
+        }
+        words.iter().any(|&w| w != 0)
+    }
+    /// Probe k's sub-units b.. (n of them, within a word) have run.
+    fn clear(&mut self, k: usize, b: usize, n: usize) {
+        let ran = self.range(k, b, n);
+        self.bits[k * self.words + b / 64] ^= ran << (b % 64);
+        if self.counted[k] {
+            ones(ran, |i| self.count[b + i as usize] -= 1);
+        }
+    }
+    fn clear_all(&mut self, k: usize) {
+        self.set_counted(k, false);
+        self.bits[k * self.words..(k + 1) * self.words].fill(0);
+    }
+}
+
+/// Calls f with the place of each set bit, lowest first.
+fn ones(mut w: u64, mut f: impl FnMut(u32)) {
+    while w != 0 {
+        f(w.trailing_zeros());
+        w &= w - 1;
+    }
 }
 
 /// Puts probe k among the `hot` (LodGrid) if it isn't yet.
@@ -282,13 +345,12 @@ impl LodGrid {
     }
 }
 
-/// What an entry has due this frame, as list entries (`Lod::schedule`): the slices of probes in new cells, of probes
-/// needed again, and the sub-units a moving object reached.
+/// What an entry has due this frame, as list entries (`Lod::schedule`): the slices of probes in new cells and of probes
+/// needed again.
 #[derive(Default)]
 struct Due {
     new: Vec<u32>,
     pend: Vec<u32>,
-    sub: Vec<u32>,
 }
 
 pub struct Lod {
@@ -357,6 +419,8 @@ pub struct LodWork {
 
 /// Active-set and list loops pass a checkpoint every this many probes.
 const STEP: usize = 2048;
+/// `mark_moved`'s, whose probes take longer
+const MOVED_STEP: usize = 64;
 
 impl Lod {
     /// `levels`: per level (spacing, probe positions, grid dims); `parents[i]` = 8 parent indices per level-i probe.
@@ -393,9 +457,7 @@ impl Lod {
                     chg: vec![0; n],
                     near_at: vec![0; n],
                     near_forced: vec![0; n],
-                    sub_forced: vec![],
-                    sub_done: vec![],
-                    owed: vec![false; n],
+                    owed: Owed::new(n, 0),
                     ut: SLICE,
                     pend: vec![false; n],
                     new_cell: vec![false; n],
@@ -475,10 +537,7 @@ impl Lod {
             g.chg[k] = 0;
             g.near_at[k] = 0;
             g.near_forced[k] = 0;
-            let spp = g.sub_pp as usize;
-            g.sub_forced[k * spp..(k + 1) * spp].fill(0);
-            g.sub_done[k * spp..(k + 1) * spp].fill(0);
-            g.owed[k] = false;
+            g.owed.clear_all(k);
             g.pend[k] = false;
             g.new_cell[k] = true;
             g.phase[k] = cell_phase(g.pos[k], min, g.s);
@@ -510,8 +569,7 @@ impl Lod {
             let sub_cones = dirs.chunks(SUB_TEXELS as usize).map(cone).collect();
             g.sub_pp = r * r / SUB_TEXELS;
             g.ut = r * r / g.upl;
-            g.sub_forced = vec![0; g.pos.len() * g.sub_pp as usize];
-            g.sub_done = vec![0; g.pos.len() * g.sub_pp as usize];
+            g.owed = Owed::new(g.pos.len(), g.sub_pp as usize);
             g.shell = Some(Shell { start, end, dirs, cones, sub_cones });
         }
     }
@@ -536,8 +594,7 @@ impl Lod {
         for g in &mut self.grids {
             let Some(sh) = &g.shell else { continue };
             let upl = g.upl as usize;
-            let spp = g.sub_pp as usize;
-            let sps = spp / upl;
+            let sps = g.sub_pp as usize / upl;
             let nt = SUB_TEXELS as usize;
             // chunks within reach of any sphere from the rays' ends (probes lie within their cells), each scanned once
             let reach = sh.end + MOVED_TOL + g.s;
@@ -569,15 +626,17 @@ impl Lod {
                             continue;
                         }
                         pace.tick().await;
-                        for &k in &g.chunks[ch] {
+                        for (j, &k) in g.chunks[ch].iter().enumerate() {
+                            if j % MOVED_STEP == MOVED_STEP - 1 {
+                                pace.tick().await;
+                            }
                             let k = k as usize;
                             if g.act_stamp[k] != epoch {
                                 continue;
                             }
-                            let b0 = k * spp;
                             // A sub-unit still waiting from an earlier move traces with the objects where they are then:
                             // only the others need the tests below.
-                            let mut open = (b0..b0 + spp).filter(|&b| g.sub_forced[b] <= g.sub_done[b]).count();
+                            let mut open = g.owed.free(k);
                             for m in &near {
                                 let rr = m.r + MOVED_TOL;
                                 // the sphere's centre from the probe
@@ -597,8 +656,6 @@ impl Lod {
                                 if (d - rr).max(box_d) < sh.start {
                                     // within the probe's near field (cascade -1 of a coarse probe, near_field.wgsl)
                                     g.near_forced[k] = stamp;
-                                    g.owed[k] = true;
-                                    heat(&mut g.hot, &mut g.is_hot, k as u32);
                                     if d + rr < sh.start {
                                         continue;
                                     }
@@ -633,17 +690,18 @@ impl Lod {
                                     t0 <= t1
                                 };
                                 for su in 0..upl {
-                                    if !sh.cones[su].near(un, lim, sl, cl) {
+                                    let rest = !g.owed.range(k, su * sps, sps) & (u64::MAX >> (64 - sps));
+                                    if rest == 0 || !sh.cones[su].near(un, lim, sl, cl) {
                                         continue;
                                     }
-                                    for b in su * sps..(su + 1) * sps {
-                                        if g.sub_forced[b0 + b] <= g.sub_done[b0 + b] && sh.sub_cones[b].near(un, lim, sl, cl) && (b * nt..(b + 1) * nt).any(test) {
-                                            g.sub_forced[b0 + b] = stamp;
+                                    ones(rest, |i| {
+                                        let b = su * sps + i as usize;
+                                        if sh.sub_cones[b].near(un, lim, sl, cl) && (b * nt..(b + 1) * nt).any(test) {
+                                            g.owed.add(k, b);
                                             open -= 1;
-                                            g.owed[k] = true;
                                             heat(&mut g.hot, &mut g.is_hot, k as u32);
                                         }
-                                    }
+                                    });
                                 }
                             }
                         }
@@ -852,9 +910,8 @@ impl Lod {
         // (the others' shares are of what the near fields leave, so together they can't take all of it)
         let near_work = near_n as u64 * NEAR_COST;
         let cap = cap.saturating_sub(near_work);
-        // Per entry: the slices of the probes in new cells (always listed) and of those needed again, and the sub-units a
-        // moving object reached since they last ran, all from the `hot` probes; and as a tick begins, the slices due at
-        // it. So a frame looks at what changed and at what it runs, and only a tick's first at every active probe.
+        // Per entry: the slices of the probes in new cells (always listed) and of those needed again,
+        // and which probes' `owed` sub-units count, all from the `hot` probes; and as a tick begins, the slices due at it. So a frame looks at what changed and at what it runs, and only a tick's first at every active probe.
         let mut due = std::mem::take(&mut self.due);
         due.resize_with(n, Due::default);
         let all_need = vis == 0 || self.ref_stamp == 0;
@@ -878,7 +935,7 @@ impl Lod {
         };
         let (clocks, tick_new) = (&self.clock, &self.tick_new);
         for (i, (g, d)) in self.grids.iter_mut().zip(&mut due).enumerate() {
-            for l in [&mut d.new, &mut d.pend, &mut d.sub] {
+            for l in [&mut d.new, &mut d.pend] {
                 l.clear();
             }
             let clock = clocks[i];
@@ -896,6 +953,7 @@ impl Lod {
                 let k = ku as usize;
                 g.is_hot[k] = false;
                 if g.act_stamp[k] != epoch {
+                    g.owed.set_counted(k, false);
                     continue;
                 }
                 let (direct, need) = need_of(g.seen[k]);
@@ -903,23 +961,20 @@ impl Lod {
                 g.was_need[k] = need;
                 let flags = (direct as u32) << 1;
                 let units = ku * g.upl..(ku + 1) * g.upl;
+                let mut owes = false;
                 if std::mem::take(&mut g.new_cell[k]) {
                     g.pend[k] = false;
+                    g.owed.clear_all(k);
                     g.upd[units.start as usize..units.end as usize].fill(clock);
                     d.new.extend(units.map(|u| u << 2 | flags | 1));
                 } else {
-                    if g.owed[k] {
-                        let b0 = ku * g.sub_pp;
-                        let at = d.sub.len();
-                        d.sub.extend((b0..b0 + g.sub_pp).filter(|&b| g.sub_forced[b as usize] > g.sub_done[b as usize]).map(|b| b << 2 | flags));
-                        g.owed[k] = d.sub.len() > at;
-                    }
+                    owes = g.owed.set_counted(k, true);
                     if g.pend[k] {
                         // the whole probe waits for the budget
                         d.pend.extend(units.map(|u| u << 2 | flags));
                     }
                 }
-                g.is_hot[k] = g.pend[k] || g.owed[k];
+                g.is_hot[k] = g.pend[k] || owes;
                 if g.is_hot[k] {
                     hot[stay] = ku;
                     stay += 1;
@@ -956,26 +1011,37 @@ impl Lod {
         // The moved sub-units, by their index within the probe (a direction range, the same of every probe), from the
         // entry's cursor on: at most a lag's part of a probe's, and of the entries' MOVED_SHARE of the frame.
         let lag: Vec<u64> = (0..n).map(|i| (level_period(rate, i % nls) / 4).clamp(1, MOVED_LAG) as u64).collect();
-        let want: Vec<u64> = (0..n).map(|i| (due[i].sub.len() as u64 * SUB_TEXELS as u64).div_ceil(lag[i])).collect();
+        let owed: Vec<u64> = self.grids.iter().map(|g| g.owed.count.iter().map(|&c| c as u64).sum()).collect();
+        let want: Vec<u64> = (0..n).map(|i| (owed[i] * SUB_TEXELS as u64).div_ceil(lag[i])).collect();
         let all: u64 = want.iter().sum();
         let room = if budget.is_none() { all } else { all.min(share(cap, MOVED_SHARE.0, MOVED_SHARE.1)) };
         for i in 0..n {
             let g = &self.grids[i];
-            if due[i].sub.is_empty() {
+            if owed[i] == 0 {
                 continue;
             }
-            let spp = g.sub_pp;
-            let mut count = vec![0u64; spp as usize];
-            for &e in &due[i].sub {
-                count[((e >> 2) % spp) as usize] += SUB_TEXELS as u64;
-            }
+            let (spp, words) = (g.sub_pp, g.owed.words);
+            let count = |b: u32| g.owed.count[(b % spp) as usize] as u64 * SUB_TEXELS as u64;
             let (most, give) = ((spp as u64).div_ceil(lag[i]) as u32, share(want[i], room, all));
             let (c0, mut m, mut t) = (self.moved_at[i] % spp, 0, 0);
-            while m < most && (m == 0 || t + count[((c0 + m) % spp) as usize] <= give) {
-                t += count[((c0 + m) % spp) as usize];
+            while m < most && (m == 0 || t + count(c0 + m) <= give) {
+                t += count(c0 + m);
                 m += 1;
             }
-            subs[i].extend(due[i].sub.iter().filter(|&&e| ((e >> 2) % spp + spp - c0) % spp < m));
+            let mut mask = vec![0u64; words];
+            for b in (c0..c0 + m).map(|b| b % spp) {
+                mask[b as usize / 64] |= 1 << (b % 64);
+            }
+            for (j, &ku) in g.hot.iter().enumerate() {
+                if j % STEP == STEP - 1 {
+                    pace.tick().await;
+                }
+                let k = ku as usize;
+                let flags = (need_of(g.seen[k]).0 as u32) << 1;
+                for (w, (&x, &m)) in g.owed.bits[k * words..(k + 1) * words].iter().zip(&mask).enumerate() {
+                    ones(x & m, |b| subs[i].push((ku * spp + 64 * w as u32 + b) << 2 | flags));
+                }
+            }
             self.moved_at[i] = (c0 + m) % spp;
             used += t;
         }
@@ -1053,9 +1119,9 @@ impl Lod {
             for &e in &slices[i] {
                 let u = e >> 2;
                 g.upd[u as usize] = clock;
-                if g.owed[(u / g.upl) as usize] {
-                    let sps = g.sub_pp / g.upl;
-                    g.sub_done[(u * sps) as usize..((u + 1) * sps) as usize].fill(stamp);
+                let sps = (g.sub_pp / g.upl) as usize;
+                if sps > 0 {
+                    g.owed.clear((u / g.upl) as usize, (u % g.upl) as usize * sps, sps);
                 }
             }
             if done {
@@ -1082,10 +1148,12 @@ impl Lod {
         let mut sub = Vec::with_capacity(n);
         for (g, l) in self.grids.iter_mut().zip(&mut subs) {
             // (a sub-unit whose slice runs is covered by it)
-            l.retain(|&e| g.sub_done[(e >> 2) as usize] != stamp);
-            for &e in l.iter() {
-                g.sub_done[(e >> 2) as usize] = stamp;
-            }
+            l.retain(|&e| {
+                let (k, b) = (((e >> 2) / g.sub_pp) as usize, ((e >> 2) % g.sub_pp) as usize);
+                let owes = g.owed.range(k, b, 1) != 0;
+                g.owed.clear(k, b, 1);
+                owes
+            });
             sub.push((list.len() as u32, l.len() as u32));
             list.extend_from_slice(l);
             texels += l.len() as u64 * SUB_TEXELS as u64;
@@ -1376,9 +1444,7 @@ pub mod tests {
         now(lod.schedule(0, 2.0, 0, &[0, 10], None, &Pace::free()));
         let mut ran = vec![0; 5 * 8];
         for _ in 0..8 {
-            let stamp = lod.frame + 1;
-            lod.grids[1].sub_forced.fill(stamp);
-            lod.grids[1].owed.fill(true);
+            (0..5 * 8).for_each(|b| lod.grids[1].owed.add(b / 8, b % 8));
             heat_all(&mut lod);
             let w = now(lod.schedule(0, 2.0, 0, &[0, 10], Some(100), &Pace::free()));
             assert_eq!(w.sub[0].1, 0);
@@ -1457,50 +1523,69 @@ pub mod tests {
         // (what one move alone reaches, in a schedule with nothing waiting)
         let reach = |m: &MovedPose| {
             let mut l = two_levels();
-            l.grids.iter_mut().for_each(|g| g.sub_done.fill(0));
             now(l.mark_moved(&[*m], &Pace::free()));
-            l.grids.iter().map(|g| g.sub_forced.iter().map(|&f| f > 0).collect::<Vec<_>>()).collect::<Vec<_>>()
+            l.grids.iter().map(owes).collect::<Vec<_>>()
         };
-        let mut need: Vec<Vec<u32>> = lod.grids.iter().map(|g| vec![0; g.sub_forced.len()]).collect();
+        let mut need: Vec<Vec<bool>> = lod.grids.iter().map(|g| vec![false; g.pos.len() * g.sub_pp as usize]).collect();
         let mut waited = 0;
         for f in 1..80u32 {
             if f < 40 {
-                let c = [0.1 + 0.01 * f as f32, 0.1, 0.05];
-                let m = MovedPose { c, r: 0.08, bc: c, ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: [0.04; 3] };
-                now(lod.mark_moved(&[m], &Pace::free()));
-                for (n, r) in need.iter_mut().zip(reach(&m)) {
-                    n.iter_mut().zip(r).filter(|x| x.1).for_each(|x| *x.0 = lod.frame + 1);
+                now(lod.mark_moved(&[mover(0.01 * f as f32)], &Pace::free()));
+                for (n, r) in need.iter_mut().zip(reach(&mover(0.01 * f as f32))) {
+                    n.iter_mut().zip(r).for_each(|(n, r)| *n |= r);
                 }
             }
-            now(lod.schedule(0, 16.0, 0, &[0, 10], Some(100), &Pace::free()));
-            for (g, n) in lod.grids.iter().zip(&need) {
-                for (b, &n) in n.iter().enumerate().filter(|x| *x.1 > g.sub_done[x.0]) {
-                    assert!(g.sub_forced[b] > g.sub_done[b], "frame {f}: a move at {n} is forgotten");
-                    waited += 1;
-                }
+            let w = now(lod.schedule(0, 16.0, 0, &[0, 10], Some(100), &Pace::free()));
+            for (i, (g, n)) in lod.grids.iter().zip(&mut need).enumerate() {
+                let of = |(o, l): (u32, u32)| w.list[o as usize..(o + l) as usize].iter().map(|e| (e >> 2) as usize);
+                let sps = (g.sub_pp / g.upl) as usize;
+                of(w.seg[i]).for_each(|u| n[u * sps..(u + 1) * sps].fill(false));
+                of(w.sub[i]).for_each(|b| n[b] = false);
+                assert_eq!(&owes(g), n, "frame {f} level {i}: what moves reached and has not run since");
+                waited += n.iter().filter(|&&n| n).count();
             }
         }
         assert!(waited > 0, "nothing had to wait");
-        assert!(lod.grids.iter().zip(&need).all(|(g, n)| n.iter().zip(&g.sub_done).all(|(n, d)| n <= d)), "all have run in the end");
+        assert!(need.iter().flatten().all(|n| !n), "all have run in the end");
     }
 
-    /// Scanning only the probes a moving object reached (`owed`) lists what scanning every probe does.
+    fn mover(x: f32) -> MovedPose {
+        let c = [0.1 + x, 0.1, 0.05];
+        MovedPose { c, r: 0.08, bc: c, ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: [0.04; 3] }
+    }
+
+    fn owes(g: &LodGrid) -> Vec<bool> {
+        (0..g.pos.len() * g.owed.spp).map(|b| g.owed.range(b / g.owed.spp, b % g.owed.spp, 1) != 0).collect()
+    }
+
+    /// Scanning only the `hot` probes lists what scanning every probe does, and the counts are those of the active
+    /// probes' sub-units, as the active sets change and probes start over.
     #[test]
-    fn owed_probes_hold_every_moved_sub_unit() {
+    fn owed_counts_are_the_active_probes() {
         let (mut a, mut b, mut subs) = (two_levels(), two_levels(), 0);
-        for f in 0..40u32 {
-            if f % 7 < 3 {
-                let c = [0.1 + 0.02 * f as f32, 0.1, 0.05];
-                let m = [MovedPose { c, r: 0.08, bc: c, ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: [0.04; 3] }];
-                now(a.mark_moved(&m, &Pace::free()));
-                now(b.mark_moved(&m, &Pace::free()));
+        for f in 0..60u32 {
+            for l in [&mut a, &mut b] {
+                now(l.update_active([0.3 * (f / 5 % 4) as f32, 0.0, 0.0], [0.1, 0.4][f as usize / 5 % 2], &Pace::free()));
+                if f % 11 == 10 {
+                    let k = f % 5;
+                    let p = l.grids[1].pos[k as usize].into();
+                    l.reset_entry(1, l.grids[1].min, &[(k, p, Vec3::Y)], &[(k, false)]);
+                    now(l.update_active([0.0; 3], 10.0, &Pace::free()));
+                }
+                if f % 7 < 3 {
+                    now(l.mark_moved(&[mover(0.02 * (f % 40) as f32)], &Pace::free()));
+                }
             }
-            b.grids.iter_mut().for_each(|g| g.owed.fill(true));
             heat_all(&mut b);
             let cap = Some(if f % 3 == 0 { 0 } else { 400 });
             let (wa, wb) = (now(a.schedule(0, 16.0, 0, &[0, 10], cap, &Pace::free())), now(b.schedule(0, 16.0, 0, &[0, 10], cap, &Pace::free())));
             assert_eq!(wa.list, wb.list, "frame {f}");
             subs += wa.sub.iter().map(|s| s.1).sum::<u32>();
+            for g in &a.grids {
+                let (o, on) = (owes(g), |k: usize| g.act_stamp[k] == a.epoch);
+                let count: Vec<u32> = (0..g.owed.spp).map(|b| (0..g.pos.len()).filter(|&k| on(k) && o[k * g.owed.spp + b]).count() as u32).collect();
+                assert_eq!(g.owed.count, count, "frame {f}");
+            }
         }
         assert!(subs > 0, "the object reaches some sub-unit");
     }
