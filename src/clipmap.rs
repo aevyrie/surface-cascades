@@ -309,6 +309,8 @@ struct Clip {
     stats: (u32, f64, f64, usize, usize),
     /// the slowest frame's CPU ms per step since the last report (PHASES)
     slowest: [f64; 7],
+    /// env CLIP_STATS: report it and the averages (`stats`)
+    print_stats: bool,
     /// empty bricks whose dense samples are still bounds from their centre, refined a budget a frame (Rough)
     rough: std::collections::BinaryHeap<Rough>,
     /// bricks scrolls took in, classified a budget a frame (prepare); an entry counts while its level's `pend` marks
@@ -502,6 +504,7 @@ impl FieldGpu {
                 marks: vec![u32::MAX; (NB * NB * NB) as usize * nl],
                 stats: (0, 0.0, 0.0, 0, 0),
                 slowest: [0.0; 7],
+                print_stats: std::env::var_os("CLIP_STATS").is_some(),
                 rough: Default::default(),
                 pending: Default::default(),
                 n_pend: 0,
@@ -808,8 +811,8 @@ impl FieldGpu {
             let over = format!(" of {} ({waiting} bricks waiting for one, {} pending)", clip.cap, clip.pending.len());
             let rough = if force && refined.is_empty() { format!(", {} with rough dense samples", clip.rough.len()) } else { String::new() };
             self.last = format!("{n_dirty} bricks dirty, {n_band} slots filled{rough}, {used} slots in use{over}, cpu {ms:.1} ms{refined}");
-            // every STATS_FRAMES frames: the update's average cost
-            if !force {
+            // env CLIP_STATS: every STATS_FRAMES frames, the update's average cost (a line written takes a frame milliseconds)
+            if !force && clip.print_stats {
                 if ms > clip.stats.2 {
                     clip.slowest = ph;
                 }
