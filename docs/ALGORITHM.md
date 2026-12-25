@@ -327,6 +327,10 @@ every 2^max(j, L) frames. Only movers in view update; one coming into view, or r
 current, updates every level it traces at once, without history. Out of view it stays read at the finest level it
 kept current, or coarser as it recedes.
 
+The clipmap holds the rigid movers too, apart from the static instances: a mover that moves recomposites the bricks
+within the distance cap of its box at the old and the new pose, and a brick no mover comes that near bounds their
+distance by the cap.
+
 **Skinned meshes** (glTF skins, `skin.rs`) are drawn and lit, but take no part in the light transport. The raster
 pass skins them in the vertex stage (`raster.wgsl` `vs_skin`): each vertex is Σ wⱼ Mⱼ v with Mⱼ the joint's world
 transform from the animation times its inverse bind matrix, so the G-buffer has the exact skinned surface, and its
