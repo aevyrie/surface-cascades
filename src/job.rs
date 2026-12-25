@@ -87,6 +87,7 @@ impl<T: Send + 'static> Job<T> {
     }
 
     /// Whether a function was started whose result `poll` or `finish` has not returned.
+    #[cfg(test)]
     pub fn busy(&self) -> bool {
         self.busy
     }

@@ -211,6 +211,7 @@ struct Pending {
 }
 
 impl Pending {
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
