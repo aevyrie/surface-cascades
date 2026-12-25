@@ -36,20 +36,23 @@
 //! entry's part of the frame runs over several, its probes in the order of their cells' phases (cell_phase: any part of
 //! them is spread evenly over space), and the clock ticks when it is done, so under load an entry's periods stretch as a
 //! whole. In order: probes in new cells always run (their seam codes and history are invalid until they trace, and
-//! their readers merge them; solver follow_rings bounds them). The texels a moving object reaches take up to MOVED_SHARE,
+//! their readers merge them; rings.rs `follow` bounds them). The texels a moving object reaches take up to MOVED_SHARE,
 //! direction range by direction range. Probes needed again or newly in range come next (held until admitted, finer
 //! levels first), then the slices queued in the wake lists (an entry's demand is as many slices as its slot held when
 //! last read back, `wake_dem`; over the budget the entries share what is left in proportion to their demand). The
 //! periodic sets keep TICK_SHARE from those, and take the rest in proportion to their sizes. Work left over after the
 //! periodic sets extends the wake grants, so when everything fits nothing queued is cut. A wake list runs its first
 //! `LodWork::wake` slices; the rest wait for their next change or their periodic deadline.
+//! All of it runs off the frame, for the next frames at once (probe_job.rs), with a checkpoint (`Pace::tick`) every STEP
+//! probes for the web, where it runs in slices of the frame.
 //! CPU cost: a tick's slices are listed as it begins and taken from that list over the frames it spans; beside them a
-//! frame looks only at the probes something happened to (`LodGrid::hot`).
+//! list looks only at the probes something happened to (`LodGrid::hot`).
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
-use rayon::prelude::*;
+use crate::job::Pace;
+use bevy::math::Vec3;
 
 /// a probe counts as needed if stamped within HOLD frames of the newest stamp the CPU had read back when the marks were
 /// taken (covers the 2×2 pixel rotation; readback latency lengthens it by a few frames)
@@ -122,7 +125,7 @@ pub struct LodGrid {
     s: f32,
     /// grid origin, and the box whose probes only serve as linker parents (stacks above the first)
     min: [f32; 3],
-    inner: Option<([f32; 3], [f32; 3])>,
+    pub inner: Option<([f32; 3], [f32; 3])>,
     cs: f32,
     cd: [usize; 3],
     pos: Vec<[f32; 3]>,
@@ -295,7 +298,7 @@ pub struct Lod {
     parent: Vec<Option<usize>>,
     s0: f32,
     epoch: i32,
-    frame: u32,
+    pub frame: u32,
     pub last_cam: Option<[f32; 3]>,
     last_r: f32,
     /// newest stamp in the latest readback (0 = none yet: everything counts as needed)
@@ -319,7 +322,7 @@ pub struct Lod {
 
 /// A moving object at one pose (ClipFields::moved): its bounding sphere (centre, radius) and its box (centre, unit
 /// axes, half extents), both holding it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MovedPose {
     pub c: [f32; 3],
     pub r: f32,
@@ -335,6 +338,7 @@ pub struct MovedPose {
 /// `near` those whose near field traces, and of the `near_irr` from the same offset on, all integrate.
 /// `texels`: the cascade texels listed, and the wake lists' expected (their demand within the grants). `wake`: per
 /// entry the most slices its wake list runs this frame.
+#[derive(Default, Debug, PartialEq)]
 pub struct LodWork {
     pub texels: u64,
     /// the work given out, in texels, near fields and unused wake grants included: at most the budget, but for new
@@ -350,6 +354,9 @@ pub struct LodWork {
     pub near_irr: u32,
     pub list: Vec<u32>,
 }
+
+/// Active-set and list loops pass a checkpoint every this many probes.
+const STEP: usize = 2048;
 
 impl Lod {
     /// `levels`: per level (spacing, probe positions, grid dims); `parents[i]` = 8 parent indices per level-i probe.
@@ -413,8 +420,11 @@ impl Lod {
         Self { grids, nls, parent, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], clock: vec![0; n], tick_new: vec![true; n], tick_size: vec![0; n], tick_carry: vec![0; n], moved_at: vec![0; n], wake_dem: vec![0; n], due: vec![], all_need: false }
     }
 
-    /// Probe rings: the parent links of entry e's slots in `ks` changed (`links`: all of its links).
-    pub fn update_parents(&mut self, e: usize, ks: &[u32], links: &[crate::linker::ParentLink]) {
+    /// Probe rings: the parent links of some of entry e's slots changed.
+    pub fn update_parents(&mut self, e: usize, links: &[(u32, crate::linker::ParentLink)]) {
+        if links.is_empty() {
+            return;
+        }
         let mut none = vec![];
         let (lo, hi) = self.grids.split_at_mut(e + 1);
         let g = &mut lo[e];
@@ -422,40 +432,31 @@ impl Lod {
             Some(p) => &mut hi[p - e - 1].refs,
             None => &mut none,
         };
-        let whole: Vec<u32>;
-        let ks = match &mut g.par {
-            Some(par) if par.len() == 8 * links.len() => ks,
-            par => {
-                assert!(g.counted.iter().all(|c| !c) || par.is_none(), "entry {e}: as many links as before");
-                *par = Some(vec![-1; 8 * links.len()]);
-                whole = (0..links.len() as u32).collect();
-                &whole
-            }
-        };
-        let par = g.par.as_mut().unwrap();
-        for &k in ks {
-            let k = k as usize;
+        let n = g.pos.len();
+        let par = g.par.get_or_insert_with(|| vec![-1; 8 * n]);
+        for (k, l) in links {
+            let k = *k as usize;
             let p = &mut par[8 * k..8 * k + 8];
             if g.counted[k] {
                 add_refs(p, refs, -1);
-                add_refs(&links[k].idx, refs, 1);
+                add_refs(&l.idx, refs, 1);
             }
-            p.copy_from_slice(&links[k].idx);
+            p.copy_from_slice(&l.idx);
         }
         self.last_cam = None;
         self.marks.clear();
     }
 
-    /// Probe rings: entry e's window moved (rings.rs). The grid's origin, and the slots whose probes changed (`slots`)
-    /// with every slot's position; the slots in `fresh` hold new probes, which start over (no stamps, never updated:
-    /// they update as newly active).
-    pub fn reset_entry(&mut self, e: usize, pos: &[bevy::math::Vec3], min: [f32; 3], slots: &[u32], fresh: &[u32]) {
+    /// Probe rings: entry e's window moved (rings.rs). The grid's origin, and the slots whose probes changed (position,
+    /// normal); the slots in `fresh` hold new probes, which start over (no stamps, never updated: they update as newly
+    /// active).
+    pub fn reset_entry(&mut self, e: usize, min: [f32; 3], slots: &[(u32, Vec3, Vec3)], fresh: &[(u32, bool)]) {
         let (lo, hi) = self.grids.split_at_mut(e + 1);
         let g = &mut lo[e];
         g.min = min;
-        for &k in slots {
+        for &(k, p, _) in slots {
             let k = k as usize;
-            g.pos[k] = pos[k].to_array();
+            g.pos[k] = p.to_array();
             g.place(k);
             // a slot left free is no longer active
             if g.at[k] == NO_CHUNK && std::mem::take(&mut g.counted[k]) {
@@ -465,7 +466,7 @@ impl Lod {
             }
         }
         let upl = g.upl as usize;
-        for &k in fresh {
+        for &(k, _) in fresh {
             let k = k as usize;
             g.act_stamp[k] = -9;
             g.seen[k] = 0;
@@ -521,7 +522,7 @@ impl Lod {
     /// interval's start) of a probe it reaches. The seams a texel traces at its interval's
     /// ends (to its parents' starts, for its children) are a probe spacing long: a moving object there reaches the
     /// texel through the change rule, as a parent's change does. Call after `update_active`, before `schedule`.
-    pub fn mark_moved(&mut self, poses: &[MovedPose]) {
+    pub async fn mark_moved(&mut self, poses: &[MovedPose], pace: &Pace) {
         if poses.is_empty() {
             return;
         }
@@ -567,6 +568,7 @@ impl Lod {
                         if near.is_empty() {
                             continue;
                         }
+                        pace.tick().await;
                         for &k in &g.chunks[ch] {
                             let k = k as usize;
                             if g.act_stamp[k] != epoch {
@@ -644,14 +646,8 @@ impl Lod {
         }
     }
 
-    /// Probe rings: the box of entry e whose probes serve only as linker parents.
-    pub fn set_inner(&mut self, e: usize, inner: Option<([f32; 3], [f32; 3])>) {
-        // it moves with the camera, so the next active-set update (camera moved) applies it
-        self.grids[e].inner = inner;
-    }
-
     /// Recompute the active sets if the camera moved more than s0/4 (or R changed).
-    pub fn update_active(&mut self, cam: [f32; 3], r: f32) {
+    pub async fn update_active(&mut self, cam: [f32; 3], r: f32, pace: &Pace) {
         let moved = self.last_cam.is_none_or(|c| {
             ((cam[0] - c[0]).powi(2) + (cam[1] - c[1]).powi(2) + (cam[2] - c[2]).powi(2)).sqrt() > 0.25 * self.grids[0].s
         });
@@ -675,7 +671,10 @@ impl Lod {
             let ra = ri + 3.0 * g.s;
             let (ra2, far2) = (ra * ra, (0.5 * ri) * (0.5 * ri));
             let mut n = 0usize;
-            for &k in g.chunks.iter().flatten() {
+            for (j, &k) in g.chunks.iter().flatten().enumerate() {
+                if j % STEP == STEP - 1 {
+                    pace.tick().await;
+                }
                 let ku = k as usize;
                 let p = g.pos[ku];
                 let d2 = (p[0] - cam[0]).powi(2) + (p[1] - cam[1]).powi(2) + (p[2] - cam[2]).powi(2);
@@ -704,20 +703,10 @@ impl Lod {
         }
     }
 
-    /// The stamps older than this no longer count as needing their probe (the horizon need_bits.wgsl compares with).
-    pub fn horizon(&self) -> u32 {
-        self.ref_stamp.saturating_sub(HOLD)
-    }
-
-    /// The newest stamp taken: need_bits.wgsl marks the probes changed since.
-    pub fn newest(&self) -> u32 {
-        self.ref_stamp
-    }
-
     /// Take the read-back marks (need_bits.wgsl, by global probe index: 2 need bits per probe, spread to linker parents;
     /// a changed bit per probe; the newest stamp). After them the wake slot's counters: per level entry the slices it
     /// queued (wake_dem).
-    pub fn apply_marks(&mut self, words: &[u32], bases: &[u32], n_probes: u32) {
+    pub async fn apply_marks(&mut self, words: &[u32], bases: &[u32], n_probes: u32, pace: &Pace) {
         let (bits, rest) = words.split_at(mark_words(n_probes) as usize - 1);
         let (bits, changed) = bits.split_at(n_probes.div_ceil(16) as usize);
         self.ref_stamp = self.ref_stamp.max(rest[0]);
@@ -725,6 +714,7 @@ impl Lod {
             *d = c;
         }
         for (g, &b) in self.grids.iter_mut().zip(bases) {
+            pace.tick().await;
             let end = b as usize + g.chg.len();
             for (w, &m) in changed.iter().enumerate().take(end.div_ceil(32)).skip(b as usize / 32) {
                 let mut m = m;
@@ -743,6 +733,7 @@ impl Lod {
         self.marks.clear();
         self.marks.extend_from_slice(bits);
         for (g, &b) in self.grids.iter_mut().zip(bases) {
+            pace.tick().await;
             g.seen.fill(0);
             let (b, n) = (b as usize, g.seen.len());
             for w in b / 16..(b + n).div_ceil(16) {
@@ -761,6 +752,7 @@ impl Lod {
             let (lo, hi) = self.grids.split_at_mut(pi);
             let (c, p) = (&lo[i], &mut hi[0]);
             let Some(par) = &c.par else { continue };
+            pace.tick().await;
             for (k, &s) in c.seen.iter().enumerate() {
                 if s == 0 {
                     continue;
@@ -773,6 +765,7 @@ impl Lod {
             }
         }
         for g in &mut self.grids {
+            pace.tick().await;
             for (k, (&s, &was)) in g.seen.iter().zip(&g.was_need).enumerate() {
                 if (s != 0) != was && g.act_stamp[k] == self.epoch {
                     heat(&mut g.hot, &mut g.is_hot, k as u32);
@@ -784,15 +777,18 @@ impl Lod {
     /// This frame's near fields of the coarse probes (global index << 1): those to trace and their count, those in
     /// new cells and up to `most` in all, then probes that only integrate: those a moving object reached (their buried
     /// state follows it), and all of them without change marks (vis = 0), which queue them on the GPU otherwise.
-    fn near_fields(&mut self, stamp: u32, rate: f32, vis: u32, bases: &[u32], most: usize) -> (Vec<u32>, u32) {
+    async fn near_fields(&mut self, stamp: u32, rate: f32, vis: u32, bases: &[u32], most: usize, pace: &Pace) -> (Vec<u32>, u32) {
         let (nls, known) = (self.nls, vis > 0 && self.ref_stamp > 0);
         let mut list = vec![];
         // the candidates beside those in new cells: their age in periods, entry, probe
         let mut due: Vec<(f32, u32, u32)> = vec![];
         for (i, g) in self.grids.iter_mut().enumerate().filter(|(i, _)| i % nls != 0) {
             let p = level_period(rate, i % nls);
-            for t in 0..g.n_act {
-                let k = g.act[t] as usize;
+            for j in 0..g.n_act {
+                if j % STEP == STEP - 1 {
+                    pace.tick().await;
+                }
+                let k = g.act[j] as usize;
                 if g.new_cell[k] {
                     g.near_at[k] = stamp;
                     list.push((bases[i] + k as u32) << 1);
@@ -837,7 +833,7 @@ impl Lod {
     /// `vis` = slow-down of probes that reach no visible pixel (0 = off). `budget`: the frame's work, in cascade texels
     /// (a near-field probe counts as NEAR_COST of them), new cells, moved texels and the wake lists included (None:
     /// every due slice, wake lists uncut).
-    pub fn schedule(&mut self, rr: u32, rate: f32, vis: u32, bases: &[u32], budget: Option<u64>) -> LodWork {
+    pub async fn schedule(&mut self, rr: u32, rate: f32, vis: u32, bases: &[u32], budget: Option<u64>, pace: &Pace) -> LodWork {
         let frame = self.frame;
         self.frame = self.frame.wrapping_add(1);
         let stamp = frame + 1;
@@ -845,7 +841,7 @@ impl Lod {
         let nls = self.nls;
         let cap = budget.unwrap_or(u64::MAX);
         let share = |x: u64, num: u64, den: u64| (x as u128 * num as u128 / den.max(1) as u128) as u64;
-        let (near_list, near_n) = self.near_fields(stamp, rate, vis, bases, (share(cap, NEAR_SHARE.0, NEAR_SHARE.1) / NEAR_COST) as usize);
+        let (near_list, near_n) = self.near_fields(stamp, rate, vis, bases, (share(cap, NEAR_SHARE.0, NEAR_SHARE.1) / NEAR_COST) as usize, pace).await;
         // (the others' shares are of what the near fields leave, so together they can't take all of it)
         let near_work = near_n as u64 * NEAR_COST;
         let cap = cap.saturating_sub(near_work);
@@ -874,7 +870,7 @@ impl Lod {
             age != 0 && (age >= per || if per.is_power_of_two() { (u + clock) & (per - 1) == 0 } else { (u + clock) % per == 0 })
         };
         let (clocks, tick_new) = (&self.clock, &self.tick_new);
-        self.grids.par_iter_mut().zip(&mut due).enumerate().for_each(|(i, (g, d))| {
+        for (i, (g, d)) in self.grids.iter_mut().zip(&mut due).enumerate() {
             for l in [&mut d.new, &mut d.pend, &mut d.sub] {
                 l.clear();
             }
@@ -884,11 +880,16 @@ impl Lod {
             }
             // (those still waiting stay; one no longer active comes back when it is again)
             let mut hot = std::mem::take(&mut g.hot);
-            hot.retain(|&ku| {
+            let mut stay = 0;
+            for j in 0..hot.len() {
+                if j % STEP == STEP - 1 {
+                    pace.tick().await;
+                }
+                let ku = hot[j];
                 let k = ku as usize;
                 g.is_hot[k] = false;
                 if g.act_stamp[k] != epoch {
-                    return false;
+                    continue;
                 }
                 let (direct, need) = need_of(g.seen[k]);
                 g.pend[k] |= need && !g.was_need[k];
@@ -912,13 +913,20 @@ impl Lod {
                     }
                 }
                 g.is_hot[k] = g.pend[k] || g.owed[k];
-                g.is_hot[k]
-            });
+                if g.is_hot[k] {
+                    hot[stay] = ku;
+                    stay += 1;
+                }
+            }
+            hot.truncate(stay);
             g.hot = hot;
             if tick_new[i] {
                 (g.tick_at, g.tick_spread) = (0, false);
                 g.tick.clear();
-                for &ku in &g.act[..g.n_act] {
+                for (j, &ku) in g.act[..g.n_act].iter().enumerate() {
+                    if j % STEP == STEP - 1 {
+                        pace.tick().await;
+                    }
                     let k = ku as usize;
                     if !g.pend[k] && !g.new_cell[k] {
                         let (far, seen) = (g.far[k], g.seen[k]);
@@ -926,7 +934,8 @@ impl Lod {
                     }
                 }
             }
-        });
+        }
+        pace.tick().await;
         let mut by_level: Vec<usize> = (0..n).collect();
         by_level.sort_by_key(|&i| (i % nls, i));
         let mut slices: Vec<Vec<u32>> = vec![vec![]; n];
@@ -1011,6 +1020,7 @@ impl Lod {
             rest -= more;
         }
         for (i, g) in self.grids.iter_mut().enumerate() {
+            pace.tick().await;
             let mut most = usize::MAX;
             if give[i] < size[i] {
                 if !std::mem::replace(&mut g.tick_spread, true) {
@@ -1111,13 +1121,6 @@ impl Lod {
         let g = &self.grids[i];
         g.act[..g.n_act].iter().map(|&k| (k, g.far[k as usize]))
     }
-
-    /// Level i's active probes read by a pixel, and by a pixel or a hit (debug).
-    pub fn needed(&self, i: usize) -> (usize, usize) {
-        let g = &self.grids[i];
-        let seen = |m: u8| g.act[..g.n_act].iter().filter(|&&k| self.all_need || g.seen[k as usize] & m != 0).count();
-        (seen(1), seen(3))
-    }
 }
 
 /// Words of the marks need_bits.wgsl writes for n probes: the need bits, 16 probes to a word, the changed bits,
@@ -1217,8 +1220,9 @@ impl NeedReadback {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use bevy::tasks::block_on as now;
 
     /// Slices tile every probe exactly, and the cascade shader's slice size and workgroup match SLICE (a slice's
     /// change test is one workgroup's reduction).
@@ -1237,13 +1241,13 @@ mod tests {
     }
 
     /// One stack of two levels: 10 level-0 probes (r 4, one slice each) and 5 level-1 probes (r 8, two slices).
-    fn two_levels() -> Lod {
+    pub fn two_levels() -> Lod {
         let p0: Vec<[f32; 4]> = (0..10).map(|k| [0.05 + 0.1 * (k % 4) as f32, 0.05, 0.05, 1.0]).collect();
         let p1: Vec<[f32; 4]> = (0..5).map(|k| [0.1 + 0.2 * (k % 2) as f32, 0.1, 0.1, 1.0]).collect();
         let levels = [(0.1, p0.as_slice(), [4, 4, 4], units_per_probe(4)), (0.2, p1.as_slice(), [2, 2, 2], units_per_probe(8))];
         let mut lod = Lod::new(&levels, &[None, None], &[[0.0; 3], [0.0; 3]], &[None, None], 2);
         lod.set_shells(&[(0.0, 0.2, 4), (0.2, 0.6, 8)]);
-        lod.update_active([0.0; 3], 10.0);
+        now(lod.update_active([0.0; 3], 10.0, &Pace::free()));
         lod
     }
 
@@ -1258,10 +1262,10 @@ mod tests {
     #[test]
     fn a_probe_needed_again_runs_next() {
         let mut lod = two_levels();
-        lod.schedule(0, 2.0, 8, &[0, 10], None);
+        now(lod.schedule(0, 2.0, 8, &[0, 10], None, &Pace::free()));
         for (n, k) in (0..30).map(|n| (n, n * 3 % 10)) {
-            lod.apply_marks(&[1 << (2 * k), 0, 5 + n, 0, 0], &[0, 10], 15);
-            let w = lod.schedule(0, 2.0, 8, &[0, 10], None);
+            now(lod.apply_marks(&[1 << (2 * k), 0, 5 + n, 0, 0], &[0, 10], 15, &Pace::free()));
+            let w = now(lod.schedule(0, 2.0, 8, &[0, 10], None, &Pace::free()));
             let ran: Vec<u32> = w.list[..w.seg[0].1 as usize].iter().map(|e| e >> 2).collect();
             assert!(ran.contains(&k), "step {n}, probe {k}: {ran:?}");
             assert!(n == 0 || ran.len() < 6, "step {n}: {ran:?}");
@@ -1273,13 +1277,13 @@ mod tests {
     #[test]
     fn work_is_fixed_and_periodic_sets_split() {
         let mut lod = two_levels();
-        assert_eq!(lod.schedule(0, 2.0, 0, &[0, 10], None).texels, 10 * 16 + 5 * 64, "every probe is newly active");
+        assert_eq!(now(lod.schedule(0, 2.0, 0, &[0, 10], None, &Pace::free())).texels, 10 * 16 + 5 * 64, "every probe is newly active");
         // the sets: level 0 10 probes of 16 texels, level 1 5 slices of 32; and every 4 frames 5 near fields
         let b = 260;
         let mut last = vec![vec![0; 10], vec![0; 10]];
         for f in 1..200u32 {
             let c0 = lod.clock.clone();
-            let w = lod.schedule(0, 2.0, 0, &[0, 10], Some(b));
+            let w = now(lod.schedule(0, 2.0, 0, &[0, 10], Some(b), &Pace::free()));
             let work: u64 = w.seg[0].1 as u64 * 16 + w.seg[1].1 as u64 * 32 + w.near.1 as u64 * NEAR_COST;
             // (an entry's part carries over less than a slice)
             assert!(work <= b + 2 * 32, "frame {f}: {work}");
@@ -1295,11 +1299,11 @@ mod tests {
         assert!(lod.clock[0].abs_diff(lod.clock[1]) * 4 < lod.clock[0], "one pace: {:?}", lod.clock);
 
         let mut lod = two_levels();
-        lod.schedule(0, 2.0, 0, &[0, 10], None);
-        lod.schedule(0, 2.0, 0, &[0, 10], None);
+        now(lod.schedule(0, 2.0, 0, &[0, 10], None, &Pace::free()));
+        now(lod.schedule(0, 2.0, 0, &[0, 10], None, &Pace::free()));
         for _ in 0..4 {
             // without a budget: level 0 every tick; level 1 (period 2) one of its two slices of every probe per tick
-            let w = lod.schedule(0, 2.0, 0, &[0, 10], None);
+            let w = now(lod.schedule(0, 2.0, 0, &[0, 10], None, &Pace::free()));
             assert_eq!((w.seg[0].1, w.seg[1].1), (10, 5));
         }
     }
@@ -1308,14 +1312,14 @@ mod tests {
     #[test]
     fn new_cells_run_over_the_budget() {
         let mut lod = two_levels();
-        let pos: Vec<bevy::math::Vec3> = lod.grids[1].pos.iter().map(|&p| p.into()).collect();
-        lod.reset_entry(1, &pos, [0.0; 3], &[1, 3], &[1, 3]);
-        lod.update_active([0.0; 3], 10.0);
-        let w = lod.schedule(0, 2.0, 0, &[0, 10], Some(0));
+        let slots = [1, 3].map(|k| (k, Vec3::from(lod.grids[1].pos[k as usize]), Vec3::Y));
+        lod.reset_entry(1, [0.0; 3], &slots, &[(1, false), (3, false)]);
+        now(lod.update_active([0.0; 3], 10.0, &Pace::free()));
+        let w = now(lod.schedule(0, 2.0, 0, &[0, 10], Some(0), &Pace::free()));
         let (o, n) = w.seg[1];
         assert_eq!(w.list[o as usize..(o + n) as usize].iter().map(|e| (e >> 2, e & 1)).collect::<Vec<_>>(), vec![(2, 1), (3, 1), (6, 1), (7, 1)]);
         assert_eq!(w.seg[0].1, 0);
-        assert_eq!(lod.schedule(0, 2.0, 0, &[0, 10], Some(0)).texels, 0);
+        assert_eq!(now(lod.schedule(0, 2.0, 0, &[0, 10], Some(0), &Pace::free())).texels, 0);
     }
 
     /// Near fields: a new cell's traces in its first frame, a changed one's LATENCY frames after its last trace, an
@@ -1324,22 +1328,22 @@ mod tests {
     fn near_fields_trace_after_changes() {
         let mut lod = two_levels();
         lod.grids[1].new_cell.fill(true);
-        let w = lod.schedule(0, 2.0, 8, &[0, 10], None);
+        let w = now(lod.schedule(0, 2.0, 8, &[0, 10], None, &Pace::free()));
         assert_eq!((w.near.1, w.near_irr), (5, 5), "every coarse probe is in a new cell");
         lod.grids[1].chg[2] = 2;
         for f in 1..LATENCY * NEAR_IDLE {
-            let w = lod.schedule(0, 2.0, 8, &[0, 10], None);
+            let w = now(lod.schedule(0, 2.0, 8, &[0, 10], None, &Pace::free()));
             let want: &[u32] = if f == LATENCY { &[12 << 1] } else { &[] };
             assert_eq!(&w.list[w.near.0 as usize..], want, "frame {f}");
         }
-        assert_eq!(lod.schedule(0, 2.0, 8, &[0, 10], None).near.1, 4, "all but the one traced since");
+        assert_eq!(now(lod.schedule(0, 2.0, 8, &[0, 10], None, &Pace::free())).near.1, 4, "all but the one traced since");
     }
 
     /// Probes needed again are admitted as far as the budget goes, whole probes each frame, until none waits.
     #[test]
     fn budget_splits_a_pending_class() {
         let mut lod = two_levels();
-        lod.schedule(0, 2.0, 8, &[0, 10], None);
+        now(lod.schedule(0, 2.0, 8, &[0, 10], None, &Pace::free()));
         lod.grids[0].act.clear();
         lod.grids[0].n_act = 0;
         lod.grids[1].pend.fill(true);
@@ -1349,7 +1353,7 @@ mod tests {
             frames += 1;
             assert!(frames < 20, "still waiting: {:?}", lod.grids[1].pend);
             let before = lod.grids[1].pend.clone();
-            let w = lod.schedule(0, 2.0, 8, &[0, 10], Some(4 * 64));
+            let w = now(lod.schedule(0, 2.0, 8, &[0, 10], Some(4 * 64), &Pace::free()));
             let ran: Vec<u32> = w.list[w.seg[1].0 as usize..(w.seg[1].0 + w.seg[1].1) as usize].iter().map(|e| e >> 2).collect();
             for (k, _) in before.iter().zip(&lod.grids[1].pend).enumerate().filter(|(_, (b, a))| **b && !**a) {
                 assert!(ran.contains(&(2 * k as u32)) && ran.contains(&(2 * k as u32 + 1)), "both slices of probe {k}: {ran:?}");
@@ -1362,14 +1366,14 @@ mod tests {
     #[test]
     fn moved_texels_run_in_turn_within_their_share() {
         let mut lod = two_levels();
-        lod.schedule(0, 2.0, 0, &[0, 10], None);
+        now(lod.schedule(0, 2.0, 0, &[0, 10], None, &Pace::free()));
         let mut ran = vec![0; 5 * 8];
         for _ in 0..8 {
             let stamp = lod.frame + 1;
             lod.grids[1].sub_forced.fill(stamp);
             lod.grids[1].owed.fill(true);
             heat_all(&mut lod);
-            let w = lod.schedule(0, 2.0, 0, &[0, 10], Some(100));
+            let w = now(lod.schedule(0, 2.0, 0, &[0, 10], Some(100), &Pace::free()));
             assert_eq!(w.sub[0].1, 0);
             assert!(w.sub[1].1 as u64 * 8 <= 40, "one direction range of the 5 probes");
             for &e in &w.list[w.sub[1].0 as usize..(w.sub[1].0 + w.sub[1].1) as usize] {
@@ -1387,7 +1391,6 @@ mod tests {
     /// probe within its level's range, or a parent of an active one.
     #[test]
     fn active_sets_follow_changed_slots() {
-        use bevy::math::Vec3;
         let mut lod = two_levels();
         let mut seed = 7u32;
         let mut rnd = |n: u32| {
@@ -1396,14 +1399,13 @@ mod tests {
         };
         let mut pos: Vec<Vec<Vec3>> = lod.grids.iter().map(|g| g.pos.iter().map(|&p| p.into()).collect()).collect();
         let mut links = vec![crate::linker::ParentLink { idx: [-1; 8], w: [0.0; 8] }; 10];
-        lod.update_parents(0, &[], &links);
         for step in 0..200 {
             // a window that drifts through many chunks (0.8 a side at level 0), one slot free now and then
             let min = step as f32 * 0.07;
             for e in 0..2 {
                 let k = rnd(pos[e].len() as u32);
                 pos[e][k as usize] = if rnd(4) == 0 { crate::rings::FAR } else { Vec3::new(min + 0.1 * rnd(8) as f32, 0.1 * rnd(4) as f32, 0.05) };
-                lod.reset_entry(e, &pos[e], [min, 0.0, 0.0], &[k], &[k]);
+                lod.reset_entry(e, [min, 0.0, 0.0], &[(k, pos[e][k as usize], Vec3::Y)], &[(k, false)]);
             }
             let k = rnd(10) as usize;
             links[k].idx = std::array::from_fn(|_| rnd(6) as i32 - 1);
@@ -1411,10 +1413,10 @@ mod tests {
             for (l, p) in links.iter_mut().zip(&pos[0]) {
                 l.idx = l.idx.map(|i| if *p == crate::rings::FAR || i >= 0 && pos[1][i as usize] == crate::rings::FAR { -1 } else { i });
             }
-            lod.update_parents(0, &(0..10).collect::<Vec<_>>(), &links);
+            lod.update_parents(0, &(0..).zip(links.iter().copied()).collect::<Vec<_>>());
             let cam = [min + 0.1 * rnd(6) as f32, 0.0, 0.0];
             let r = [0.1, 0.3][rnd(2) as usize];
-            lod.update_active(cam, r);
+            now(lod.update_active(cam, r, &Pace::free()));
             let near = |p: Vec3, s: f32| p.distance(cam.into()) <= r * s / 0.1 + 3.0 * s;
             let a0: Vec<bool> = pos[0].iter().map(|&p| near(p, 0.1)).collect();
             let a1: Vec<bool> = (0..5).map(|k| near(pos[1][k], 0.2) || (0..10).any(|c| a0[c] && links[c].idx.contains(&(k as i32)))).collect();
@@ -1432,12 +1434,12 @@ mod tests {
         let mut lod = two_levels();
         lod.grids[0].par = Some((0..10).flat_map(|k| [k / 2; 8]).collect());
         // probe 3 of level 0 direct, probe 4 of level 1 bounce; the newest stamp; the wake demand
-        lod.apply_marks(&[1 << 6 | 2 << 28, 1 << 12, 40, 7, 8], &[0, 10], 15);
+        now(lod.apply_marks(&[1 << 6 | 2 << 28, 1 << 12, 40, 7, 8], &[0, 10], 15, &Pace::free()));
         assert_eq!((lod.grids[1].chg.as_slice(), lod.grids[0].chg.iter().max()), (&[0, 0, 40, 0, 0][..], Some(&0)));
         assert_eq!(lod.grids[0].seen, [0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
         assert_eq!(lod.grids[1].seen, [0, 1, 0, 0, 2]);
-        assert_eq!((lod.horizon(), lod.wake_dem.as_slice()), (40 - HOLD, &[7, 8][..]));
-        lod.apply_marks(&[0, 0, 41, 0, 0], &[0, 10], 15);
+        assert_eq!((lod.ref_stamp, lod.wake_dem.as_slice()), (40, &[7, 8][..]));
+        now(lod.apply_marks(&[0, 0, 41, 0, 0], &[0, 10], 15, &Pace::free()));
         assert!(lod.grids.iter().all(|g| g.seen.iter().all(|&s| s == 0)));
     }
 
@@ -1449,13 +1451,13 @@ mod tests {
             if f % 7 < 3 {
                 let c = [0.1 + 0.02 * f as f32, 0.1, 0.05];
                 let m = [MovedPose { c, r: 0.08, bc: c, ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: [0.04; 3] }];
-                a.mark_moved(&m);
-                b.mark_moved(&m);
+                now(a.mark_moved(&m, &Pace::free()));
+                now(b.mark_moved(&m, &Pace::free()));
             }
             b.grids.iter_mut().for_each(|g| g.owed.fill(true));
             heat_all(&mut b);
             let cap = Some(if f % 3 == 0 { 0 } else { 400 });
-            let (wa, wb) = (a.schedule(0, 16.0, 0, &[0, 10], cap), b.schedule(0, 16.0, 0, &[0, 10], cap));
+            let (wa, wb) = (now(a.schedule(0, 16.0, 0, &[0, 10], cap, &Pace::free())), now(b.schedule(0, 16.0, 0, &[0, 10], cap, &Pace::free())));
             assert_eq!(wa.list, wb.list, "frame {f}");
             subs += wa.sub.iter().map(|s| s.1).sum::<u32>();
         }
@@ -1467,16 +1469,16 @@ mod tests {
     #[test]
     fn budget_grants_wake_demand_before_periodic_sets() {
         let mut lod = two_levels();
-        lod.schedule(0, 2.0, 0, &[0, 10], None);
-        lod.schedule(0, 2.0, 0, &[0, 10], None);
+        now(lod.schedule(0, 2.0, 0, &[0, 10], None, &Pace::free()));
+        now(lod.schedule(0, 2.0, 0, &[0, 10], None, &Pace::free()));
         lod.wake_dem = vec![4, 3];
         let c0 = lod.clock.clone();
         for _ in 0..40 {
-            let w = lod.schedule(0, 2.0, 0, &[0, 10], Some((4 * 16 + 3 * 32) * 4));
+            let w = now(lod.schedule(0, 2.0, 0, &[0, 10], Some((4 * 16 + 3 * 32) * 4), &Pace::free()));
             assert!(w.wake[0] >= 4 && w.wake[1] >= 3, "{:?}", w.wake);
         }
         assert!(lod.clock.iter().zip(&c0).all(|(&c, &c0)| c.wrapping_sub(c0) > 1), "the periodic sets get through: {:?}", lod.clock);
-        let w = lod.schedule(0, 2.0, 0, &[0, 10], None);
+        let w = now(lod.schedule(0, 2.0, 0, &[0, 10], None, &Pace::free()));
         assert_eq!(w.wake, vec![10, 10], "without a budget nothing queued is cut");
     }
 

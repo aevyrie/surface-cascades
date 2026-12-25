@@ -287,12 +287,12 @@ fn prepare_gi(
     if !f.freeze {
         // probe rings to the camera: their snaps first, the coarsest levels' first
         let view = crate::rings::View { eye: f.eye, fw: f.fw, rt: f.rt, up: f.up, tan_h: f.tan_h, aspect: f.res.x as f32 / f.res.y.max(1) as f32 };
-        let taken = gi.solver.follow_rings(&mut gi.uploads, f.eye.to_array(), Some(view), cpu_us, f.gi_work);
+        let taken = gi.solver.follow_rings(f.eye.to_array(), Some(view), cpu_us, f.gi_work, !budgeted);
         if let Some(us) = cpu_us.as_mut() {
             *us -= taken;
         }
-        let (snap, fit, link, (order, up)) = { let [a, b, c] = gi.solver.rings.ms; (a, b, c, gi.solver.ring_ms) };
-        for (label, ms) in [("ring snap", snap), ("ring fit", fit), ("ring link", link), ("ring order", order), ("ring upload", up)] {
+        let [snap, fit, link] = gi.solver.rings.ms;
+        for (label, ms) in [("ring snap", snap), ("ring fit", fit), ("ring link", link)] {
             gi.timer.cpu(label, ms);
         }
     }
@@ -326,7 +326,7 @@ fn prepare_gi(
             work: f.gi_work,
         };
         let t0 = Instant::now();
-        gi.solver.prepare(&mut gi.uploads, f.bounce, f.light_on, &lp);
+        gi.solver.prepare(&mut gi.uploads, f.bounce, f.light_on, &lp, !budgeted);
         for (label, ms) in std::mem::take(&mut gi.solver.cpu_ms) {
             gi.timer.cpu(label, ms);
         }

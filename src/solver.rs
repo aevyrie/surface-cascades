@@ -11,6 +11,8 @@
 //! - probe data: 5 `vec4f` per global probe (cosine irradiance, ΣL dω, ΣL d dω = L1 SH); read (previous frame)
 //!   by the cascade passes for bounce light.
 
+use crate::probe_job::{Batch, Dst, EntryUpdate, Order, RingEntry, RingUpdate, State, Trails, merge_marks};
+use bevy::math::Vec3;
 use crate::gpu_util::*;
 use crate::linker::ParentLink;
 use crate::perf::GpuTimer;
@@ -94,7 +96,7 @@ impl Prelude {
 }
 
 /// ring reset list (ring_reset.wgsl): the slot took back the cell it last held, with the same probe (rings.rs alloc)
-const RESET_KEEP: u32 = 1 << 31;
+pub const RESET_KEEP: u32 = 1 << 31;
 /// words per probe for the light visibility cache (common.wgsl VIS_WORDS): 4 stamps, the light slots' factors, the
 /// static-only bits, the bits of the static-only factors kept and those factors, the direct light from them (2)
 pub(crate) const VIS_WORDS: i32 = 8 + 2 * crate::scenes::SLOT_WORDS as i32;
@@ -248,7 +250,7 @@ pub const GI_QUALITY: [(&str, u32); 3] = [("high", 1 << 17), ("medium", 3 << 15)
 pub fn mover_texels(work: u32) -> u64 {
     work as u64 / 16
 }
-const MAXST: usize = crate::rings::MAX_STACKS;
+pub const MAXST: usize = crate::rings::MAX_STACKS;
 
 /// common.wgsl `Levels` (binding 9): counts and bounds. Its layout is part of the reference tracer's cache key, so it
 /// keeps 8 level rows; only a[0] is read, as the probes with light visibility words (vis_at): (r, every mover probe, 0, every
@@ -503,14 +505,32 @@ pub struct Solver {
     pub age: wgpu::Buffer,
     age_last: Vec<u32>,
     age_frame: u32,
-    lod: crate::lod::Lod,
+    /// the probes' CPU work (probe_job.rs): its thread, and its state between two jobs
+    job: crate::job::Job<(Box<State>, Batch)>,
+    state: Option<Box<State>>,
+    /// frames the running job has taken so far, and those the last one took
+    job_frames: usize,
+    took: usize,
+    /// when the last job started: its batch shows what the frame saw then
+    asked: bevy::platform::time::Instant,
+    /// whether this frame's `prepare` starts a job (follow_rings)
+    start: bool,
+    /// the batch whose lists run, the next of them (past the end: they run again), and the finished batch after it
+    batch: Batch,
+    at: usize,
+    ready: Option<Batch>,
+    /// for the next job: ring updates, read-back marks, where the moving objects were
+    ring_updates: Vec<std::sync::Arc<RingUpdate>>,
+    marks: Option<Vec<u32>>,
+    trails: Trails,
+    /// the last LOD frame's number (the contribution marks'), and the newest one read back
+    stamp: u32,
+    newest: u32,
     /// global index of each level's first probe
     pub bases: Vec<u32>,
     plan: Plan,
     /// (bounce, light_on) of the last full update with LOD wanted; None = LOD was off
     full_key: Option<(bool, bool)>,
-    /// the last ring follow's CPU ms: the schedule's share (lod.rs reset_entry, update_parents), its uploads
-    pub ring_ms: (f64, f64),
     /// the last `prepare`'s CPU sections (ms)
     pub cpu_ms: Vec<(&'static str, f64)>,
     /// frame-uniform LOD fields for this frame: (camera, R), (on, band, hit c0, -)
@@ -528,8 +548,6 @@ pub struct Solver {
     lx: EntriesUniform,
     entries_u: wgpu::Buffer,
     pn_buf: wgpu::Buffer,
-    /// g_need offsets: the cell index, and the light visibility words
-    index_at: u32,
     /// first global probe above the base levels (every stack's level 0 comes first)
     near_base: u32,
     /// camera of the last ring update
@@ -882,11 +900,27 @@ impl Solver {
                 .collect();
             let mut lod = crate::lod::Lod::new(&lv, &par, &init.mins, &vec![None; nl], nls);
             for e in nls..nl {
-                lod.set_inner(e, Some(inner_box(&lx, e, nls)));
+                lod.grids[e].inner = Some(inner_box(&(lx.ring_lo, lx.ring_hi), lx.c[e][0], e / nls));
             }
             lod.set_shells(&init.info.iter().map(|c| (c.start, c.end, c.r)).collect::<Vec<_>>());
             lod
         };
+        let ring_data = (0..nl)
+            .map(|e| {
+                let (base, r) = (lx.a[e][2] as u32, init.info[e].r);
+                RingEntry {
+                    pos: init.pos[e].clone(),
+                    nrm: init.nrm[e].clone(),
+                    links: init.links.get(e).cloned().unwrap_or_default(),
+                    index: init.index[e].iter().map(|&k| if k < 0 { -1 } else { k + base as i32 }).collect(),
+                    base,
+                    index_at: need_len as u32 + lx.b[e][3] as u32,
+                    tex: lx.a[e][1] as u32,
+                    r,
+                    lr: if e % nls == 0 { 0 } else { r.ilog2() },
+                }
+            })
+            .collect();
 
         // ray hits on a mover take its irradiance from the mover's own probes (as the viewer does), not from world
         // probes, which see the mover itself: a bright mover would light itself (gi-showcase reflector card: red 2x)
@@ -1020,11 +1054,23 @@ impl Solver {
             age: storage_zeroed(device, "probe age", (n_total as u64 * 4).max(16)),
             age_last: vec![0; n_total as usize],
             age_frame: 1,
-            lod,
+            job: crate::job::Job::new("probe lists"),
+            state: Some(Box::new(State { lod, rings: ring_data, bases: bases.clone(), n_total })),
+            job_frames: 0,
+            took: 1,
+            asked: bevy::platform::time::Instant::now(),
+            start: false,
+            batch: Batch::default(),
+            at: 0,
+            ready: None,
+            ring_updates: vec![],
+            marks: None,
+            trails: Trails::default(),
+            stamp: 0,
+            newest: 0,
             bases,
             plan: Plan::Full { near_all: 0 },
             full_key: None,
-            ring_ms: (0.0, 0.0),
             cpu_ms: vec![],
             lod_u: [[0.0; 4]; 2],
             lod_stats: Vec::new(),
@@ -1038,20 +1084,20 @@ impl Solver {
             lx,
             entries_u,
             pn_buf: pos,
-            index_at: need_len as u32,
             near_base,
             rings_cam: None,
             rings_view: None,
         }
     }
 
-    /// Probe rings: move the stacks' windows with the camera (rings.rs) and upload what changed: the moved entries'
-    /// slots (positions, normals), cell index, parent links and window origin, and the selection boxes.
+    /// A frame's first step for the probes: looks whether the running job is done (on the web, runs it for a slice;
+    /// `sync`: waits), and if this frame's `prepare` can start the next one, moves the stacks' windows with the camera
+    /// for it (rings.rs).
     /// `us`: the nominal CPU µs the rings' snaps may take this frame (None: every cell they took in); the probes they
     /// give take their texels from half the frame's probe work (`work`), the coarsest levels' first (rings.rs `follow`).
     /// Returns the nominal µs taken.
-    pub fn follow_rings(&mut self, uploads: &mut crate::gpu_util::Uploads, cam: [f32; 3], view: Option<crate::rings::View>, us: Option<f64>, work: u32) -> f64 {
-        self.ring_ms = (0.0, 0.0);
+    pub fn follow_rings(&mut self, cam: [f32; 3], view: Option<crate::rings::View>, us: Option<f64>, work: u32, sync: bool) -> f64 {
+        self.cpu_ms.clear();
         self.rings.snapped = (0.0, 0);
         self.rings.ms = [0.0; 3];
         // the resets encode ran are done; ones it did not run (pipelines not ready) stay listed
@@ -1059,62 +1105,82 @@ impl Solver {
             self.reset_pending.clear();
         }
         self.n_reset = self.reset_pending.len() as u32;
-        if self.rings.single || (self.rings_cam == Some(cam) && self.rings_view == view && !self.rings.pending()) {
+        self.job_frames += 1;
+        let t0 = bevy::platform::time::Instant::now();
+        if let Some((state, batch)) = if sync { self.job.finish() } else { self.job.poll(crate::probe_job::SLICE_MS) } {
+            self.took = self.job_frames;
+            self.cpu_ms.extend([("job time", batch.ms), ("job frames", self.took as f64)]);
+            (self.state, self.ready) = (Some(state), Some(batch));
+        }
+        self.cpu_ms.push(("job slice", t0.elapsed().as_secs_f64() * 1e3));
+        let spent = self.at >= self.batch.lists.len();
+        self.start = self.state.is_some() && if sync { spent && self.ready.is_none() } else { spent || self.ready.is_none() };
+        if !self.start || self.rings.single || (self.rings_cam == Some(cam) && self.rings_view == view && !self.rings.pending()) {
             return 0.0;
         }
         self.rings_cam = Some(cam);
         self.rings_view = view;
-        let c = bevy::math::Vec3::from_array(cam);
+        let Some(geo) = &self.cpu_sdf else { return 0.0 };
         let probe_texels: Vec<u64> = self.cascades.iter().map(|c| c.info.r as u64 * c.info.r as u64).collect();
         let budget = us.map(|us| crate::rings::SnapBudget { us, texels: work as u64 / 2, probe_texels: &probe_texels });
-        let (moved, relinked) = match &self.cpu_sdf {
-            Some(geo) => self.rings.follow(geo, c, view, budget),
-            None => (vec![], vec![]),
-        };
-        let t0 = bevy::platform::time::Instant::now();
-        let mut lod_ms = 0.0;
-        let n = self.n_total as u64;
+        let (moved, relinked) = self.rings.follow(geo, Vec3::from_array(cam), view, budget);
+        if !moved.is_empty() || !relinked.is_empty() {
+            self.ring_updates.push(std::sync::Arc::new(ring_update(&mut self.rings, &moved, &relinked)));
+        }
+        self.rings.snapped.0
+    }
+
+    /// Starts the next job, whose lists are for `lists` frames from the one numbered `first` on.
+    fn start_job(&mut self, lp: &LodParams, first: u32, lists: usize) {
+        let edges = ring_edges(&self.rings, Vec3::from_array(lp.cam));
         let nls = self.rings.nls;
-        for (e, fresh) in &moved {
-            let e = *e;
-            let gb = self.bases[e];
-            let (slots, cells) = self.rings.entries[e].take_dirty();
-            let kept = self.rings.entries[e].take_kept();
-            let en = &self.rings.entries[e];
-            let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
-            // only what changed: runs of slots (positions, normals) and of index cells, merged across gaps of up to
-            // 4 KB (the CPU copy is current, so a gap rewrites what the GPU holds; fewer, larger writes)
-            for (k0, len) in runs_gap(&slots, 256) {
-                let r = k0 as usize..k0 as usize + len;
-                let pos: Vec<[f32; 4]> = en.pos[r.clone()].iter().map(|p| v4(p, 1.0)).collect();
-                let nrm: Vec<[f32; 4]> = en.nrm[r].iter().map(|p| v4(p, 0.0)).collect();
-                uploads.write_buffer(&self.pn_buf, (gb + k0) as u64 * 16, bytemuck::cast_slice(&pos));
-                uploads.write_buffer(&self.pn_buf, (n + (gb + k0) as u64) * 16, bytemuck::cast_slice(&nrm));
-                uploads.write_buffer(&self.cascades[e].pos, k0 as u64 * 16, bytemuck::cast_slice(&pos));
-            }
-            let ib = (self.index_at + self.lx.b[e][3] as u32) as u64;
-            for (t0, len) in runs_gap(&cells, 1024) {
-                let idx: Vec<i32> =
-                    en.slot_of[t0 as usize..t0 as usize + len].iter().map(|&k| if k < 0 { -1 } else { k + gb as i32 }).collect();
-                uploads.write_buffer(&self.need, (ib + t0 as u64) * 4, bytemuck::cast_slice(&idx));
-            }
-            let m = self.rings.min(e);
-            let t = en.torus();
+        let order = Order {
+            rings: std::mem::take(&mut self.ring_updates),
+            inner: (0..self.cascades.len()).map(|e| (e >= nls).then(|| inner_box(&edges, self.lx.c[e][0], e / nls))).collect(),
+            edges,
+            marks: self.marks.take_if(|_| lists > 0),
+            moved: if lists > 0 { self.trails.take() } else { vec![] },
+            cam: lp.cam,
+            r: lp.r.max(0.25),
+            rr: lp.rr,
+            rate: lp.rate.max(1.0),
+            vis: lp.vis,
+            // (the movers' probes were given their texels first)
+            budget: (lp.work as u64).saturating_sub(self.movers.due),
+            stamp: first,
+            lists,
+            track: lp.track_age,
+        };
+        let mut state = self.state.take().unwrap();
+        self.job_frames = 0;
+        self.asked = bevy::platform::time::Instant::now();
+        self.job.start(|pace| async move {
+            let batch = state.run(order, &pace).await;
+            (state, batch)
+        });
+    }
+
+    /// A finished batch: its ring updates go to the GPU, and its lists are next.
+    fn apply(&mut self, uploads: &mut crate::gpu_util::Uploads, b: Batch) {
+        for (dst, at, r) in &b.writes.copies {
+            let buf = match *dst {
+                Dst::Pn => &self.pn_buf,
+                Dst::Pos(e) => &self.cascades[e].pos,
+                Dst::Index => &self.need,
+                Dst::Links => &self.par,
+            };
+            uploads.write_buffer(buf, *at, &b.writes.data[r.clone()]);
+        }
+        for &(e, m, t, (lo, hi)) in &b.writes.windows {
             self.lx.d[e] = [m.x, m.y, m.z, 0.0];
             self.lx.o[e] = [t.x, t.y, t.z, 0];
-            let (lo, hi) = self.rings.lattice(e);
             self.lx.lo[e] = [lo.x, lo.y, lo.z, 0];
             self.lx.hi[e] = [hi.x, hi.y, hi.z, 0];
-            let t = bevy::platform::time::Instant::now();
-            self.lod.reset_entry(e, &en.pos, m.to_array(), &slots, fresh);
-            lod_ms += t.elapsed().as_secs_f64() * 1e3;
-            // a slot that took in a new cell starts over on the GPU too (ring_reset.wgsl, before the frame's passes);
-            // one that took back the cell it last held keeps its light visibility words and seam codes (RESET_KEEP)
-            let r = self.cascades[e].info.r;
-            let (t0, lr) = (self.lx.a[e][1] as u32, if e % nls == 0 { 0 } else { r.ilog2() });
-            self.reset_pending.extend(fresh.iter().map(|&k| [gb + k | if kept.binary_search(&k).is_ok() { RESET_KEEP } else { 0 }, t0 + k * r * r | lr << 28]));
         }
-        if self.reset_pending.len() as u32 != self.n_reset {
+        (self.lx.ring_lo, self.lx.ring_hi) = b.edges;
+        uploads.write_buffer(&self.entries_u, 0, bytemuck::bytes_of(&self.lx));
+        if !b.writes.resets.is_empty() {
+            self.reset_pending.extend_from_slice(&b.writes.resets);
             // a slot listed twice (resets not yet run) is reset once, in full if either listing is: the list never
             // outgrows the probes
             if self.reset_pending.len() > self.n_total as usize {
@@ -1125,44 +1191,64 @@ impl Solver {
             uploads.write_buffer(&self.reset_list, 0, bytemuck::cast_slice(&self.reset_pending));
             uploads.write_buffer(&self.reset_u, 0, bytemuck::bytes_of(&self.n_reset));
         }
-        for &e in &relinked {
-            let changed = self.rings.entries[e].take_dirty_links();
-            let en = &self.rings.entries[e];
-            if !en.links.is_empty() && !changed.is_empty() {
-                // parent indices are the parent entry's slots (cascade.wgsl adds its base); only the changed links
-                for (k0, len) in runs_gap(&changed, 64) {
-                    let r = k0 as usize..k0 as usize + len;
-                    let at = (self.bases[e] + k0) as u64 * std::mem::size_of::<ParentLink>() as u64;
-                    uploads.write_buffer(&self.par, at, bytemuck::cast_slice(&en.links[r]));
-                }
-                let t = bevy::platform::time::Instant::now();
-                self.lod.update_parents(e, &changed, &en.links);
-                lod_ms += t.elapsed().as_secs_f64() * 1e3;
-            }
-        }
-        let (lo, hi) = ring_edges(&self.rings, c);
-        self.lx.ring_lo = lo;
-        self.lx.ring_hi = hi;
-        for e in nls..self.cascades.len() {
-            self.lod.set_inner(e, Some(inner_box(&self.lx, e, nls)));
-        }
-        uploads.write_buffer(&self.entries_u, 0, bytemuck::bytes_of(&self.lx));
-        self.ring_ms = (lod_ms, t0.elapsed().as_secs_f64() * 1e3 - lod_ms);
-        self.rings.snapped.0
+        (self.batch, self.at) = (b, 0);
     }
 
     /// Decide this frame's update: a full update when LOD is off, on the first LOD frame and
-    /// whenever bounce/lightOn change; otherwise only the active, scheduled probes. A full update ends with the near
+    /// whenever bounce/lightOn change; otherwise the next work list of the newest batch (probe_job.rs) or, while none
+    /// is ready, the last one's lists again (light goes on settling, and follows what moves near them). `sync`: the
+    /// frame waits for a batch made of what it sees (scripted runs: the same frames on any machine). A full update ends with the near
     /// field of every coarse probe: a coarse probe's irradiance covers [0, start) only through it (near_field.wgsl),
     /// and lookups read coarse levels with LOD off too (the irradiance fallback). Uploads the work list and per-pass
     /// uniforms.
-    pub fn prepare(&mut self, uploads: &mut crate::gpu_util::Uploads, bounce: bool, light_on: bool, lp: &LodParams) {
+    pub fn prepare(&mut self, uploads: &mut crate::gpu_util::Uploads, bounce: bool, light_on: bool, lp: &LodParams, sync: bool) {
         let nl = self.cascades.len();
         let want = lp.on && nl > 1;
         let key = (bounce, light_on);
         let near_base = self.near_base;
         let full = |s: &Self| s.cascades.iter().map(|c| [c.info.n, c.info.n, c.info.n]).collect::<Vec<_>>();
-        if !want || self.full_key != Some(key) {
+        let is_full = !want || self.full_key != Some(key);
+        let mut t = bevy::platform::time::Instant::now();
+        let mut lap = || (std::mem::replace(&mut t, bevy::platform::time::Instant::now())).elapsed().as_secs_f64() * 1e3;
+        if let Some(st) = self.need_rb.take() {
+            let words = crate::lod::mark_words(self.n_total) as usize;
+            if std::env::var_os("LOD_DEBUG").is_some() {
+                let rec = |m: u32| st[..self.n_total.div_ceil(16) as usize].iter().map(|w| (w & m).count_ones()).sum::<u32>();
+                eprintln!("NEED max {} recent direct {} bounce {}", st[words - 1], rec(0x5555_5555), rec(0xaaaa_aaaa));
+            }
+            self.newest = self.newest.max(st[words - 1]);
+            self.movers.apply_marks(&st[words + self.wake_lay.nl as usize..], self.newest);
+            self.marks = Some(merge_marks(self.marks.take(), st, self.n_total));
+        }
+        if is_full {
+            // (it traces everything with the objects where they are now)
+            self.trails.take();
+        } else {
+            self.trails.add(&self.fields.moved);
+        }
+        self.cpu_ms.push(("marks", lap()));
+        if sync && self.start {
+            self.start_job(lp, self.stamp + 1, !is_full as usize);
+            let (state, batch) = self.job.finish().unwrap();
+            (self.state, self.ready) = (Some(state), Some(batch));
+        }
+        if self.at >= self.batch.lists.len() {
+            if let Some(b) = self.ready.take() {
+                self.cpu_ms.push(("batch age", self.asked.elapsed().as_secs_f64() * 1e3));
+                self.apply(uploads, b);
+            }
+        }
+        if !want {
+            self.at = self.batch.lists.len();
+        }
+        if !sync && self.start {
+            // for the frames after those the lists still to run take, as many as the last job took: its successor is
+            // then done when they have run
+            let left = self.batch.lists.len().saturating_sub(self.at).max(!is_full as usize) as u32;
+            self.start_job(lp, self.stamp + 1 + left, if want { self.took.clamp(1, crate::probe_job::MAX_LISTS) } else { 0 });
+        }
+        self.cpu_ms.push(("batch", lap()));
+        if is_full {
             let near_all = self.n_total - near_base;
             // with LOD off every frame is full: the list and its uniforms stay from the last one
             let listed = matches!(self.plan, Plan::Full { near_all: n } if n == near_all);
@@ -1177,9 +1263,6 @@ impl Solver {
             uploads.write_buffer(&self.irr_u, 0, bytemuck::bytes_of(&IrrUniform::zeroed()));
             self.plan = Plan::Full { near_all };
             self.full_key = if want { Some(key) } else { None };
-            if !want {
-                self.lod.reset();
-            }
             self.lod_u = [[0.0; 4]; 2];
             self.lod_stats = full(self);
             if lp.track_age {
@@ -1187,27 +1270,22 @@ impl Solver {
             }
             return;
         }
-        let r = lp.r.max(0.25);
-        let mut t = bevy::platform::time::Instant::now();
-        let mut lap = || (std::mem::replace(&mut t, bevy::platform::time::Instant::now())).elapsed().as_secs_f64() * 1e3;
-        self.lod.update_active(lp.cam, r);
-        self.cpu_ms = vec![("active", lap())];
-        if let Some(st) = self.need_rb.take() {
-            if std::env::var_os("LOD_DEBUG").is_some() {
-                let (bits, rest) = st.split_at(crate::lod::mark_words(self.n_total) as usize - 1);
-                let rec = |m: u32| bits[..self.n_total.div_ceil(16) as usize].iter().map(|w| (w & m).count_ones()).sum::<u32>();
-                eprintln!("NEED max {} recent direct {} bounce {}", rest[0], rec(0x5555_5555), rec(0xaaaa_aaaa));
-            }
-            self.lod.apply_marks(&st, &self.bases, self.n_total);
-            self.movers.apply_marks(&st[crate::lod::mark_words(self.n_total) as usize + self.wake_lay.nl as usize..], self.lod.ref_stamp);
+        self.stamp += 1;
+        // (none before the first batch: the full update traced everything)
+        let n = self.batch.lists.len();
+        let (cam, r) = if n > 0 { (self.batch.cam, self.batch.r) } else { (lp.cam, lp.r.max(0.25)) };
+        let again = self.at >= n;
+        let run = self.at.checked_rem(n);
+        let mut w = match run {
+            Some(k) => std::mem::take(&mut self.batch.lists[k]),
+            None => crate::lod::LodWork { seg: vec![(0, 0); nl], sub: vec![(0, 0); nl], wake: vec![0; nl], ..Default::default() },
+        };
+        if again {
+            // (its new cells hold their light by now)
+            w.list.iter_mut().for_each(|e| *e &= !1);
         }
-        self.cpu_ms.push(("marks", lap()));
-        // the probes a moving object came within reach of update now (the fields were posed for this frame first)
-        self.lod.mark_moved(&self.fields.moved);
-        self.cpu_ms.push(("moved", lap()));
-        // (the movers' probes were given their texels first)
-        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, Some((lp.work as u64).saturating_sub(self.movers.due)));
-        self.cpu_ms.push(("schedule", lap()));
+        self.at += 1;
+        self.cpu_ms.push(("list again", again as u32 as f64));
         uploads.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
         self.write_waves(uploads, Some((&w.seg, &w.sub, if lp.vis > 0 { &w.wake[..] } else { &[] })));
         let iu = IrrUniform { list: [w.irr.0, w.irr.1, 1, 0], near: [near_base, 0, 0, 0] };
@@ -1215,13 +1293,12 @@ impl Solver {
         let iu = IrrUniform { list: [w.near.0, w.near_irr, 1, 0], near: [near_base, 0, 0, 0] };
         uploads.write_buffer(&self.irr_u_near, 0, bytemuck::bytes_of(&iu));
         uploads.write_buffer(&self.near_u, 0, bytemuck::cast_slice(&[w.near.0, w.near.1, near_base, 0]));
-        let cam = self.lod.last_cam.unwrap_or(lp.cam);
         // w: the stamp shaders write into `need` this frame (0 = don't mark)
-        let stamp = if lp.vis > 0 { w.stamp as f32 } else { 0.0 };
+        let stamp = if lp.vis > 0 { self.stamp as f32 } else { 0.0 };
         self.lod_u = [[cam[0], cam[1], cam[2], r], [1.0, 0.25, lp.hit_c0 as u32 as f32, stamp]];
         // the wake slot this frame runs (cascade.wgsl: stamp % WAKE_SLOTS), its lists and counters for the passes
         // that read them
-        let wake = (lp.vis > 0).then(|| w.stamp % WAKE_SLOTS);
+        let wake = (lp.vis > 0).then(|| self.stamp % WAKE_SLOTS);
         if let Some(slot) = wake {
             let wl = self.wake_lay;
             let (lists, nl) = (wl.list(slot), wl.nl);
@@ -1233,10 +1310,10 @@ impl Solver {
             uploads.write_buffer(&self.wake_args_u, 0, bytemuck::cast_slice(&[wl.counter(slot, nl), 0, 0, 0]));
         }
         self.need_rb.want = lp.vis > 0;
-        uploads.write_buffer(&self.need_bits_u, 4, bytemuck::cast_slice(&[self.lod.horizon(), self.lod.newest()]));
-        self.lod_stats = (0..nl).map(|i| [self.cascades[i].info.n, self.lod.grids[i].n_act as u32, w.seg[i].1]).collect();
+        uploads.write_buffer(&self.need_bits_u, 4, bytemuck::cast_slice(&[self.newest.saturating_sub(crate::lod::HOLD), self.newest]));
+        self.lod_stats = (0..nl).map(|i| [self.cascades[i].info.n, self.batch.n_act.get(i).copied().unwrap_or(0), w.seg[i].1]).collect();
         if std::env::var_os("LOD_DEBUG").is_some() {
-            eprintln!("LOD texels {} work {} of {} wake {:?} cam {:?} R {r} stats {:?} sub {:?} need {:?} irr {:?} near {:?}", w.texels, w.work, lp.work, w.wake, cam, self.lod_stats, w.sub.iter().map(|s| s.1).collect::<Vec<_>>(), (0..self.lod.grids.len()).map(|i| self.lod.needed(i)).collect::<Vec<_>>(), w.irr, w.near);
+            eprintln!("LOD texels {} work {} of {} wake {:?} cam {:?} R {r} stats {:?} sub {:?} irr {:?} near {:?}", w.texels, w.work, lp.work, w.wake, cam, self.lod_stats, w.sub.iter().map(|s| s.1).collect::<Vec<_>>(), w.irr, w.near);
         }
         if lp.track_age {
             for (i, &(o, n)) in w.seg.iter().enumerate() {
@@ -1246,6 +1323,10 @@ impl Solver {
             }
         }
         self.plan = Plan::Lod { irr: w.irr, near: w.near, near_irr: w.near_irr, wake };
+        if let Some(k) = run {
+            self.batch.lists[k] = w;
+        }
+        self.cpu_ms.push(("list", lap()));
     }
 
     /// The frame's segments and dispatches: per wave its entries, each segment over whole workgroups, as many
@@ -1311,8 +1392,8 @@ impl Solver {
         match self.plan {
             Plan::Full { .. } => st.iter_mut().for_each(|s| *s |= ACTIVE),
             Plan::Lod { .. } => {
-                for (i, &b) in self.bases.iter().enumerate() {
-                    for (k, far) in self.lod.active(i) {
+                for (&b, act) in self.bases.iter().zip(&self.batch.active) {
+                    for &(k, far) in act {
                         st[(b + k) as usize] |= ACTIVE | if far { FAR } else { 0 };
                     }
                 }
@@ -1557,25 +1638,39 @@ fn ring_edges(rings: &crate::rings::RingSet, cam: bevy::math::Vec3) -> ([[f32; 4
     (lo, hi)
 }
 
-/// Entry e (stack j > 0): the box deep inside stack j-1's selection box (past its band and two of e's cells), whose
+/// An entry of stack j > 0 (spacing s): the box deep inside stack j-1's selection box (past its band and two of its cells), whose
 /// probes no lookup reads; they update only as linker parents.
-fn inner_box(lx: &EntriesUniform, e: usize, nls: usize) -> ([f32; 3], [f32; 3]) {
-    let j = e / nls;
-    let (lo, hi) = (lx.ring_lo[j - 1], lx.ring_hi[j - 1]);
-    let m = lo[3] + 2.0 * lx.c[e][0];
+fn inner_box((lo, hi): &crate::probe_job::Edges, s: f32, j: usize) -> ([f32; 3], [f32; 3]) {
+    let (lo, hi) = (lo[j - 1], hi[j - 1]);
+    let m = lo[3] + 2.0 * s;
     ([lo[0] + m, lo[1] + m, lo[2] + m], [hi[0] - m, hi[1] - m, hi[2] - m])
 }
 
-/// Runs (start, length) covering the sorted values in `v`, merging runs less than `gap` apart (fewer, larger writes).
-fn runs_gap(v: &[u32], gap: u32) -> Vec<(u32, usize)> {
-    let mut out: Vec<(u32, usize)> = vec![];
-    for &k in v {
-        match out.last_mut() {
-            Some((s, n)) if k < *s + *n as u32 + gap => *n = (k - *s) as usize + 1,
-            _ => out.push((k, 1)),
+/// What `RingSet::follow` changed: the entries that moved or took in cells (`moved`, with the slots that did), and those
+/// relinked.
+fn ring_update(rings: &mut crate::rings::RingSet, moved: &[(usize, Vec<u32>)], relinked: &[usize]) -> RingUpdate {
+    let mut es: Vec<usize> = moved.iter().map(|m| m.0).chain(relinked.iter().copied()).collect();
+    es.sort_unstable();
+    es.dedup();
+    let entries = es.into_iter().map(|e| {
+        let en = &mut rings.entries[e];
+        let (slots, cells) = en.take_dirty();
+        let (links, kept) = (en.take_dirty_links(), en.take_kept());
+        let mut fresh = moved.iter().find(|m| m.0 == e).map_or(vec![], |m| m.1.clone());
+        fresh.sort_unstable();
+        let en = &rings.entries[e];
+        EntryUpdate {
+            e,
+            min: rings.min(e),
+            torus: en.torus(),
+            lattice: rings.lattice(e),
+            slots: slots.iter().map(|&k| (k, en.pos[k as usize], en.nrm[k as usize])).collect(),
+            cells: cells.iter().map(|&c| (c, en.slot_of[c as usize])).collect(),
+            links: links.iter().filter_map(|&k| Some((k, *en.links.get(k as usize)?))).collect(),
+            fresh: fresh.iter().map(|&k| (k, kept.binary_search(&k).is_ok())).collect(),
         }
-    }
-    out
+    });
+    RingUpdate { entries: entries.collect() }
 }
 
 /// Which static ids are direct lights (frame.static_lights, lookup.wgsl static_lights(): can a static surface be
