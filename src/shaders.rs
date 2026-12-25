@@ -34,6 +34,7 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "mover_link.wgsl",
     "mover_lookup.wgsl",
     "near_field.wgsl",
+    "near_irr.wgsl",
     "need_bits.wgsl",
     "overlay.wgsl",
     "probe_ref.wgsl",
@@ -186,6 +187,16 @@ mod tests {
         for ok in ["let a = (s << 8u) | b;", "let a = (x & y) == z;", "let a = x | y | z;", "var<private> v: vec3<f32> = vec3<f32>(1.);",
             "let a = array<u32, 4>(1u, 2u, 3u, 4u);", "atomicAdd(&w[i * 4u], 1u);", "if (a < b && c > d) { x = -y * z; }", "let p = &w;"] {
             assert!(super::precedence_lint("t", ok).is_empty(), "false positive: {ok}: {:?}", super::precedence_lint("t", ok));
+        }
+    }
+
+    /// Release and web builds carry every shader file (a web build has no source tree to fall back on).
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn every_shader_file_is_embedded() {
+        for e in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders")).unwrap() {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            assert!(!name.ends_with(".wgsl") || super::EMBEDDED.iter().any(|(n, _)| *n == name), "{name} is not in EMBEDDED");
         }
     }
 
