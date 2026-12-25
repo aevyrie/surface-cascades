@@ -197,6 +197,10 @@ const MAX_POSES: usize = 8;
 /// count as one.
 const JOIN: f32 = 0.1;
 
+/// The most bounds a job tests per object, each of a part of its way: a slow job, whose objects went through many poses,
+/// isn't made slower still by them.
+const MOST_TESTED: usize = 2;
+
 impl Trails {
     /// Adds a frame's poses (per object its bounds at the frame before, where it was on, then at this one): an object
     /// goes on from its last pose.
@@ -218,7 +222,8 @@ impl Trails {
         }
     }
 
-    /// All poses since the last call, an object's neighbouring ones joined while their bounds stay close to its own.
+    /// All poses since the last call: an object's neighbouring ones joined while their bounds stay close to its own, then
+    /// to at most MOST_TESTED bounds.
     pub fn take(&mut self) -> Vec<MovedPose> {
         let mut out: Vec<MovedPose> = vec![];
         for t in std::mem::take(&mut self.0) {
@@ -229,6 +234,12 @@ impl Trails {
                     Some(u) => *out.last_mut().unwrap() = u,
                     None => out.push(*m),
                 }
+            }
+            let n = out.len() - first;
+            if n > MOST_TESTED {
+                let parts: Vec<MovedPose> = out[first..].chunks(n.div_ceil(MOST_TESTED)).map(|c| c[1..].iter().fold(c[0], |a, b| a.union(b))).collect();
+                out.truncate(first);
+                out.extend(parts);
             }
         }
         out
@@ -502,7 +513,7 @@ pub mod tests {
             t.add(&[pose(i as f32), pose(i as f32 + 1.0), pose(-(i as f32) - 10.0), pose(-(i as f32) - 11.0)]);
         }
         let all = t.take();
-        assert!(all.len() <= 2 * MAX_POSES, "{}", all.len());
+        assert!(all.len() <= 2 * MOST_TESTED, "{}", all.len());
         for x in (0..=100).map(|x| x as f32).chain((10..=110).map(|x| -(x as f32))) {
             assert!(all.iter().any(|p| (p.c[0] - x).abs() + 0.5 <= p.r + 1e-3 && (p.bc[0] - x).abs() + 0.4 <= p.h[0] + 1e-3), "pose at {x}");
         }
