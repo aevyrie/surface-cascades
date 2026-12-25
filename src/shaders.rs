@@ -34,6 +34,7 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "mover_link.wgsl",
     "mover_lookup.wgsl",
     "near_field.wgsl",
+    "need_bits.wgsl",
     "overlay.wgsl",
     "probe_ref.wgsl",
     "ring_reset.wgsl",
@@ -321,6 +322,7 @@ mod tests {
             [
                 ("clip composite", format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"))),
                 ("wake args", src("wake_args.wgsl").to_string()),
+                ("need bits", src("need_bits.wgsl").to_string()),
                 ("ring reset", format!("const VIS_WORDS: i32 = {};\n{}", crate::solver::VIS_WORDS, src("ring_reset.wgsl"))),
                 ("taa", format!("{}\n{}", src("camera.wgsl"), src("taa.wgsl"))),
                 ("composite", src("composite.wgsl").to_string()),

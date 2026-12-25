@@ -24,15 +24,17 @@ fn mv_irr(m: i32, pl: vec3f, nl: vec3f, sh: bool, wr: ptr<function, f32>) -> vec
   return select(vec3f(0.), acc / ws, ws > 0.);
 }
 // Index of the active mover whose surface p (normal n) is on, else -1: the nearest scene_dynamic surface is within
-// max(.1 m, s), has the mover's material id, and its gradient agrees with n. dy = scene_dynamic(p).
-fn mover_index(p: vec3f, n: vec3f, dy: ptr<function, vec2f>) -> i32 {
+// max(.1 m, s), has the mover's material id, and its gradient agrees with n. dy = scene_dynamic(p). find false: p is
+// known to be on none, and only dy is read.
+fn mover_index(p: vec3f, n: vec3f, find: bool, dy: ptr<function, vec2f>) -> i32 {
   // the object at p, then its distance's slope: one call site of the field (compilers inline every call)
   var m = -1; var g = vec3f(0.);
   for (var i = -1; i < 6; i++) {
     let ax = select(vec3f(0.), vec3f(.002), vec3i(i >> 1u) == vec3i(0, 1, 2)); let s = select(1., -1., (i & 1) == 1);
     let d = scene_dynamic(p + ax * s);
     if (i < 0) {
-      *dy = d; m = mover_of(d.y);
+      *dy = d; if (!find) { return -1; }
+      m = mover_of(d.y);
       if (mu.a.y == 0u || m < 0 || d.x >= max(.1, mu.grid[m * MAXML].w)) { return -1; }
     } else { g += select(vec3f(0.), vec3f(s * d.x), ax > vec3f(0.)); }
   }
@@ -46,18 +48,27 @@ fn mover_of(id: f32) -> i32 {
   }
   return -1;
 }
-// Points on a mover use its probes; with contact on, static points within range blend in its probes' SH irradiance.
-fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f {
-  if (mu.a.y == 0u) { return E; }
-  var dy: vec2f; var wr: f32;
-  let on = mover_index(p, n, &dy); var m = on; var w = 1.;
-  if (on < 0) {
-    let range = mu.b.x;
-    if (mu.a.z == 0u || dy.x >= range) { return E; }
-    m = mover_of(dy.y); if (m < 0) { return E; }
-    w = 1. - smoothstep(0., range, dy.x);
+// The mover a ray hit is on (f: the field there), -1: none that has probes
+fn hit_mover(f: FieldAt) -> i32 { if (mu.a.y == 0u || !on_rigid_mover(f)) { return -1; } return mover_of(f.d.y); }
+// The movers' irradiance e at p (normal n) and the share w of the light there it makes up; the world's probes make up the
+// rest. Points on a mover use its probes; with contact on, static points within range blend in its probes' SH
+// irradiance. on: the mover p is on, -1 none, MV_FIND unknown (mover_index).
+const MV_FIND: i32 = -2;
+struct MoverE { e: vec3f, w: f32 }
+fn mover_light(p: vec3f, n: vec3f, on: i32) -> MoverE {
+  let none = MoverE(vec3f(0.), 0.);
+  if (mu.a.y == 0u || (on == -1 && mu.a.z == 0u)) { return none; }
+  var m = on; var w = 1.; var sh = false; var wr: f32;
+  if (m < 0) {
+    var dy: vec2f; m = mover_index(p, n, on == MV_FIND, &dy);
+    if (m < 0) {
+      let range = mu.b.x;
+      if (mu.a.z == 0u || dy.x >= range) { return none; }
+      m = mover_of(dy.y); if (m < 0) { return none; }
+      sh = true; w = 1. - smoothstep(0., range, dy.x);
+    }
   }
   let Rt = transpose(mu.rot[m]);
-  let Em = mv_irr(m, Rt * (p - mu.pos[m].xyz), Rt * n, on < 0, &wr);
-  return mix(E, Em, clamp(wr / .1, 0., 1.) * w);
+  let e = mv_irr(m, Rt * (p - mu.pos[m].xyz), Rt * n, sh, &wr);
+  return MoverE(e, clamp(wr / .1, 0., 1.) * w);
 }

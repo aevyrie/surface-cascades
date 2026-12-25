@@ -109,7 +109,13 @@ fn lod_level(p: vec3f) -> f32 {
 // Irradiance at p (normal n) from the probes (probe_read); vis: only those p sees; base: every stack's level 0.
 fn irr_terms(p: vec3f, n: vec3f, vis: bool, base: bool) -> vec3f { _ = probe_read(p, n, false, true, base, vis); return g_pf_irr; }
 // Cascade-0 irradiance (or, with LOD, the finest active level at p, blended across range and ring boundaries).
-fn irr_at(p: vec3f, n: vec3f, vis: bool) -> vec3f { return mover_irr(p, n, irr_terms(p, n, vis, false)); }
+// The movers' own light first (mover_light; on: the mover p is on, if known): where it makes up all of it, the world's
+// probes, and with vis their rays, are not read.
+fn irr_at(p: vec3f, n: vec3f, vis: bool, on: i32) -> vec3f {
+  let m = mover_light(p, n, on);
+  if (m.w >= 1.) { return m.e; }
+  return mix(irr_terms(p, n, vis, false), m.e, m.w);
+}
 
 // Debug helpers: usable cascade-0 probes around p, and the normal the lookup's cosine irradiance is about.
 fn probe_count_at(p: vec3f, n: vec3f, vis: bool) -> i32 {
@@ -771,15 +777,26 @@ fn vis_level_end(acc: array<vec4f, VIS_ACC>, ws: f32, wt: f32, rest: ptr<functio
 // One direct_light_m call site (GPU compilers inline every call).
 // With g_hit_stored the direct light is the probes' stored light (light_vis.wgsl: each probe's lights at its own
 // position and normal, through its factors), interpolated as the factors are, where the probes cover the hit.
+// Lights whose factor is 0 are left out: they add nothing.
 struct HitLight { d: vec3f, b: vec3f }
+// the slots whose 8-bit factor in f is not 0
+fn lit_slots(f: Words) -> u32 {
+  var m = 0u;
+  for (var w = 0u; w < S_WORDS; w++) {
+    let v = word(f, w); let b = (((v & 0x7f7f7f7fu) + 0x7f7f7f7fu) | v) & 0x80808080u;   // per byte its top bit: not 0
+    m |= (((b >> 7u) & 1u) | ((b >> 14u) & 2u) | ((b >> 21u) & 4u) | ((b >> 28u) & 8u)) << (4u * w);
+  }
+  return m;
+}
 var<private> g_hit_stored: bool = false;
 fn hit_light(p: vec3f, n: vec3f, mover: bool, bounce: bool, base: bool) -> HitLight {
   g_vis_use = 0u;
   let dir = VIS_CACHE && frame.direct != 0u && !mover;
   let f = probe_read(p + n * .01, n, dir, bounce, base, false);
   if (g_hit_stored && g_pf_ok) { return HitLight(g_pf_ed, g_pf_irr); }
-  if (g_pf_ok) { g_vis_in = f; g_vis_use = ALL_SLOTS; }
-  let R = direct_light_m(p, n, SH_LIFT, ALL_SLOTS);
+  var lit = ALL_SLOTS;
+  if (g_pf_ok) { g_vis_in = f; g_vis_use = ALL_SLOTS; lit = lit_slots(f); }
+  let R = direct_light_m(p, n, SH_LIFT, lit);
   g_vis_use = 0u;
   return HitLight(R, g_pf_irr);
 }
@@ -1005,5 +1022,9 @@ fn near_open(lv: i32, p: vec3f, n: vec3f) -> vec4f {
   return vec4f(near_mix(aa, wa, ab, wb, wt), near_cov(wa, wb, wt));
 }
 
-// MOVER_STUB: identity in every solver pass; the viewer swaps in shaders/mover_lookup.wgsl (movers.rs).
-fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f { return E; }
+// MOVER_STUB: no mover's light where the mover probes aren't bound; the viewer and the cascades swap in
+// shaders/mover_lookup.wgsl (movers.rs).
+const MV_FIND: i32 = -2;
+struct MoverE { e: vec3f, w: f32 }
+fn mover_light(p: vec3f, n: vec3f, on: i32) -> MoverE { return MoverE(vec3f(0.), 0.); }
+fn hit_mover(f: FieldAt) -> i32 { return -1; }

@@ -66,7 +66,7 @@ struct ViewU {
     near: [u32; 4],
     /// frame counter, history valid, primary mode, -
     misc: [u32; 4],
-    /// near distance factor, quarter-rate near trace (1/0), the near trace's pixel dispatch (1/0)
+    /// near distance factor, the near trace's grid stride in pixels, its columns and rows (near_grid)
     near_dist: [f32; 4],
     /// xy: primary-ray sample offset in pixels (TAA)
     jit: [f32; 4],
@@ -79,8 +79,6 @@ struct Target {
     res: UVec2,
     /// ping-pong over the near-trace history buffers: [0] reads hist A / writes B, [1] the reverse
     bg_view: [wgpu::BindGroup; 2],
-    /// the near trace's pixel dispatch: `view_px_u` in place of the view uniform
-    bg_near_px: wgpu::BindGroup,
     bg_overlay: Vec<wgpu::BindGroup>,
     bg_ov_mover: wgpu::BindGroup,
     /// raster G-buffer (mesh scenes; 1×1 otherwise)
@@ -122,8 +120,8 @@ pub struct ViewPasses {
     /// per (debug, primary, B, reflections: refl_key): the view pass, the direct pass, the quarter-rate reflections
     /// pass where the source reflects at quarter rate (view.wgsl REFL_HALF), and the direct pass's filled pixels
     view_pipes: std::collections::HashMap<(u32, u32, bool, u8), (Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>, Option<Pipe<wgpu::ComputePipeline>>, Pipe<wgpu::ComputePipeline>)>,
-    /// near trace (view.wgsl near_main) per primary mode, compiled with its first view pipeline
-    near_pipe: std::collections::HashMap<u32, Pipe<wgpu::ComputePipeline>>,
+    /// near trace (view.wgsl near_main) per (primary mode, B), compiled with its first view pipeline
+    near_pipe: std::collections::HashMap<(u32, bool), Pipe<wgpu::ComputePipeline>>,
     /// screen-tile shadow clearance (view.wgsl tile_main, tile_light_main, tile_mask_main), compiled with the first view
     /// pipeline of each A/B variant
     tile_pipe: [Option<[Pipe<wgpu::ComputePipeline>; 3]>; 2],
@@ -144,8 +142,6 @@ pub struct ViewPasses {
     mover_n: u32,
     target: Option<Target>,
     view_u: wgpu::Buffer,
-    /// view_u with the near trace's pixel dispatch on
-    view_px_u: wgpu::Buffer,
     cur: usize,
     frame_no: u32,
     /// previous frame's camera (eye, rt, up, fw) and the settings that invalidate the near history
@@ -243,7 +239,6 @@ impl ViewPasses {
             .map(|(c, &b)| uniform_init(device, "overlay params", &OvUniform { n: c.info.n, mover: 0, _p: [b, 0], col: [0.0; 4] }))
             .collect();
         let view_u = uniform_init(device, "view params", &ViewU::zeroed());
-        let view_px_u = uniform_init(device, "near trace pixel params", &ViewU::zeroed());
         let ov_mover_u = uniform_init(device, "overlay movers", &OvUniform::zeroed());
         let raster = raster_pass;
         Self { #[cfg(target_arch = "wasm32")] start_pipe, view_layout, ov_layout, view_pipes: Default::default(), near_pipe: Default::default(), tile_pipe: [None, None], view_src, view_key: (0, 0, 3), view_b: false, view_ab: {
@@ -251,7 +246,7 @@ impl ViewPasses {
             let sub = std::env::var("VIEW_AB").ok().map(|s| s.split("&&&").map(|p| { let (a, b) = p.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) }).collect::<Vec<_>>());
             let wb = wg("VIEW_WG_B");
             (sub.is_some() || wb.is_some() || std::env::var("VIEW_SHADOW_B").is_ok()).then(|| (sub.unwrap_or_default(), wb.or(wg("VIEW_WG")).unwrap_or((8, 8))))
-        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, view_px_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1, flare: crate::flare::Flare::new(device), taa: crate::taa::Taa::new(device), sh_count: vskip & 256 != 0 }
+        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1, flare: crate::flare::Flare::new(device), taa: crate::taa::Taa::new(device), sh_count: vskip & 256 != 0 }
     }
 
     /// This frame's shadow quality (stride, weak share): the setting's, its stride widened (to 8 at most) until the grid
@@ -318,7 +313,7 @@ impl ViewPasses {
                 ]);
             }
             let layouts = [&solver.g0_layout, &self.view_layout];
-            self.near_pipe.entry(key.1).or_insert_with(|| compute_pipeline_entry(device, "near trace", move || source(), "near_main", &layouts));
+            self.near_pipe.entry((key.1, b)).or_insert_with(|| compute_pipeline_entry(device, "near trace", move || source(), "near_main", &layouts));
             info!("view pipeline (debug {}, primary {}{}{}) compiled in {:.0} ms", key.0, key.1, ["", ", reflections medium", ", reflections quarter rate", ""][key.3 as usize], if b { ", B" } else { "" }, t0.elapsed().as_secs_f64() * 1e3);
             self.view_pipes.insert(key, (pipe, dl, sp, fill));
         }
@@ -344,17 +339,15 @@ impl ViewPasses {
             prev_rt: pc[1].extend(0.0).to_array(),
             prev_up: pc[2].extend(0.0).to_array(),
             prev_fw: pc[3].extend(0.0).to_array(),
-            // history off: one frame of near-field accumulation, nothing reprojected, per-pixel trace (no quad reuse)
+            // history off: one frame of near-field accumulation, nothing reprojected
             near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), if f.history { f.near_hist.clamp(1, 31) } else { 1 }],
             // w: which half of the history buffer is read this frame (the bind group encode uses: cur after the flip)
             misc: [self.frame_no, ok * f.history as u32, f.primary, (self.cur ^ 1) as u32],
-            near_dist: [f.near_dist, (f.near == 1 && f.near_res >= 2 && f.history) as u32 as f32, 0.0, 0.0],
+            near_dist: { let (s, g) = near_grid(f.res, f.near_points); [f.near_dist, s, g[0] as f32, g[1] as f32] },
             jit: [jit.x, jit.y, 0.0, 0.0],
             dl: { let q = self.shadow_q(f); [q.1, q.0 as f32, self.tile_stride(f) as f32, 0.0] },
         };
         queue.write_buffer(&self.view_u, 0, bytemuck::bytes_of(&u));
-        let px = ViewU { near_dist: [u.near_dist[0], u.near_dist[1], 1.0, 0.0], ..u };
-        queue.write_buffer(&self.view_px_u, 0, bytemuck::bytes_of(&px));
         let c = MOVER_PROBE_COLOR;
         // probe-age overlay: mover probes update every frame while movers are on and the cascades aren't frozen
         self.mover_age = if f.freeze || !f.movers { (self.mover_age + 1).min(1023) } else { 0 };
@@ -420,7 +413,8 @@ impl ViewPasses {
         let npx = res.x as u64 * res.y as u64;
         // near-trace history, both halves (read one, write the other: vu.misc.w); depth lives in hdr.w
         let nquad = res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
-        // view scratch (view.wgsl): history (2 npx), SURF (npx), NEAR (2 per quad), tiles (TILE_N per 8x8 pixels),
+        // view scratch (view.wgsl): history (2 npx), direct highlights (npx), NEAR (2 per grid point:
+        // near_grid, at most a quad each), tiles (TILE_N per 8x8 pixels),
         // quarter-rate reflections (2 per quad: spec_at), the marched pixels' shadow factors (dl_fac_at: 2 per grid
         // pixel, the grid's stride at least 2)
         let ntile = res.x.div_ceil(8) as u64 * res.y.div_ceil(8) as u64;
@@ -466,7 +460,6 @@ impl ViewPasses {
             )
         };
         let bg_view = [mk(&self.view_u), mk(&self.view_u)];
-        let bg_near_px = mk(&self.view_px_u);
         self.prev = None;
         let bg_overlay = solver
             .cascades
@@ -496,7 +489,7 @@ impl ViewPasses {
         self.reference.set_target(device, view, &hdr, res);
         self.flare.set_target(device, &raw, &hdr, view, res);
         self.taa.set_target(device, &raw, &hdr, view, self.flare.glare().expect("flare target"), res);
-        self.target = Some(Target { id, res, bg_view, bg_near_px, bg_overlay, bg_ov_mover, gbuf, _hdr: hdr });
+        self.target = Some(Target { id, res, bg_view, bg_overlay, bg_ov_mover, gbuf, _hdr: hdr });
     }
 
     pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer, solver: &Solver, f: &FrameState) {
@@ -531,17 +524,16 @@ impl ViewPasses {
             let b = self.view_b;
             let Some((pipe, dl, sp, fill)) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b, self.view_key.2)) else { return };
             let (Some(pipe), Some(dl), Some(fill)) = (pipe.get(), dl.get(), fill.get()) else { return };
-            // the pixels that trace their own near field (view.wgsl near_own_rays): those a moving object is near, or
-            // every pixel without the quarter-rate near trace; the view pass reads their results
-            let near_px = f.near == 1 && (solver.fields.any_moving() || f.near_res < 2 || !f.history);
-            if near_px {
-                let Some(near) = self.near_pipe.get(&f.primary).and_then(Pipe::get) else { return };
+            // the near trace (view.wgsl near_main) at its grid's pixels of this frame's G-buffer; the view pass reads it
+            if f.near == 1 {
+                let Some(near) = self.near_pipe.get(&(f.primary, b)).and_then(Pipe::get) else { return };
+                let (_, g) = near_grid(t.res, f.near_points);
                 serial_barrier(enc);
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace pixels"), timestamp_writes: timer.writes("near trace pixels") });
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace"), timestamp_writes: timer.writes(if b { "near trace B" } else { "near trace" }) });
                 pass.set_pipeline(&near);
                 pass.set_bind_group(0, &solver.g0, &[]);
-                pass.set_bind_group(1, &t.bg_near_px, &[]);
-                pass.dispatch_workgroups(t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1);
+                pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
+                pass.dispatch_workgroups(g[0].div_ceil(8), g[1].div_ceil(8), 1);
             }
             // the quarter-rate reflections (view.wgsl spec_main) on the G-buffer, before the view pass reads them
             if let (2, Some(sp)) = (f.primary, sp.as_ref().and_then(Pipe::get)) {
@@ -575,14 +567,6 @@ impl ViewPasses {
             pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
             let wg = if b { self.view_ab.as_ref().unwrap().1 } else { self.view_wg };
             pass.dispatch_workgroups(t.res.x.div_ceil(wg.0), t.res.y.div_ceil(wg.1), 1);
-        }
-        if let (1, 2.., true, Some(pipe)) = (f.near, f.near_res, f.history, self.near_pipe.get(&f.primary).and_then(Pipe::get)) {
-            serial_barrier(enc);
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace"), timestamp_writes: timer.writes("near trace") });
-            pass.set_pipeline(&pipe);
-            pass.set_bind_group(0, &solver.g0, &[]);
-            pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
-            pass.dispatch_workgroups(t.res.x.div_ceil(2).div_ceil(8), t.res.y.div_ceil(2).div_ceil(8), 1);
         }
         // lens glare from the samples, before TAA, which adds it (with TAA off, the glare's composite does)
         self.flare.encode(enc, timer);
@@ -620,6 +604,10 @@ pub const DEBUG_VIEWS: [&str; 9] = [
     "near-field occlusion (hits within d0)",
 ];
 
+/// Controls::sway: radians, metres
+const SWAY_TURN: f32 = 0.6;
+const SWAY_SLIDE: f32 = 1.0;
+
 /// UI toggles (the checkboxes/sliders of index.html) and orbit camera.
 /// near-field history length (frames) by default; the neighbourhood clamp in near_indirect keeps it from ghosting
 pub const NEAR_HIST_DEFAULT: u32 = 31;
@@ -645,6 +633,9 @@ pub struct Controls {
     pub flare_fireflies: bool,
     /// temporal antialiasing (key A in orbit mode, `taa`)
     pub taa: bool,
+    /// scripted camera motion (setting `sway`): the period in s of a turn of ±SWAY_TURN and a slide of ±SWAY_SLIDE about
+    /// the camera's own pose (0: still)
+    pub sway: f32,
     pub probes: i32,
     /// probe overlay coloured by update age (Shift+P, `probeAge`)
     pub probe_age: bool,
@@ -654,7 +645,8 @@ pub struct Controls {
     /// near-field mode (0 probes, 1 pixel trace, 2 SDF AO) and rays per pixel
     pub near: u32,
     pub near_rays: u32,
-    pub near_res: u32,
+    /// the near trace's points per frame (setting contactDetail: CONTACT_DETAIL)
+    pub near_points: u32,
     /// master temporal switch (UI: Temporal reuse, key T): off = every frame from scratch, no history anywhere
     pub history: bool,
     /// near-field history length in frames (1..31; ignored when `history` is off)
@@ -668,8 +660,8 @@ pub struct Controls {
     pub lod_rr: u32,
     pub lod_rate: f32,
     pub lod_hit_c0: bool,
-    /// GPU ms per frame for the probe updates (setting giQuality: solver.rs GI_QUALITY_MS)
-    pub gi_ms: f32,
+    /// the probe updates' work per frame, in cascade texels (setting giQuality: solver.rs GI_QUALITY)
+    pub gi_work: u32,
     /// the clipmap brick cache's memory cap, MB (setting clipMB; None: the start's, `--clip-mb`)
     pub clip_mb: Option<f32>,
     /// direct-light shadow quality (setting shadowQuality: SHADOW_QUALITY's, or a grid stride): (stride, weak share)
@@ -721,6 +713,16 @@ const SHADOW_GRID_MAX: u32 = 130_000;
 /// dl_march). The setting also takes a stride (1-8) for the default share.
 pub const SHADOW_QUALITY: [(&str, u32, f32); 3] = [("high", 4, 0.05), ("low", 8, 0.05), ("reference", 1, 0.05)];
 
+/// Contact detail (setting contactDetail; the first is the default): (name, the near trace's points per frame). Fewer
+/// points widen the filter that spreads them over the pixels: softer contact shadows, at the same rays per pixel.
+pub const CONTACT_DETAIL: [(&str, u32); 2] = [("high", 256_000), ("medium", 113_800)];
+/// The near trace's grid (view.wgsl near_main) at a resolution for a budget of points: its stride in pixels, at least 2
+/// (a sixteenth's multiple), and its columns and rows.
+fn near_grid(res: UVec2, points: u32) -> (f32, [u32; 2]) {
+    let s = ((res.x as f32 * res.y as f32 / points as f32).sqrt() * 16.0).ceil().max(32.0) / 16.0;
+    (s, [(res.x as f32 / s).ceil() as u32, (res.y as f32 / s).ceil() as u32])
+}
+
 pub const DEBUG_KEYS: [&str; 9] = ["", "irr", "light", "direct", "spec", "pnormal", "count", "normal", "nearocc"];
 
 /// Latest UI snapshot (JSON, see ui_snapshot), read by the web page.
@@ -736,16 +738,16 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "cascades": cfg.cascades.iter().map(|ci| serde_json::json!({"s": ci.s, "dirs": ci.r * ci.r, "probes": ci.n,
             "rays": ci.n as u64 * (ci.r * ci.r) as u64})).collect::<Vec<_>>(),
         "passes": passes.iter().map(|(_, l, ms)| serde_json::json!([l, ms])).collect::<Vec<_>>(),
-        "gpuTotal": p.total_ms, "timer": p.samples > 0,
+        "gpuTotal": p.total_ms, "gpuFrame": p.frame_ms, "cpu": &p.cpu, "timer": p.samples > 0,
         "ref": {"spp": p.ref_samples, "res": p.ref_res, "paths": p.ref_paths, "err": p.ref_err},
         "fly": c.fly, "speed": c.speed,
         "rooms": crate::scenes::camera_presets().iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "nearRes": c.near_res, "history": c.history, "nearHist": c.near_hist,
+            "direct": c.direct, "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_points).map_or("", |q| q.0), "history": c.history, "nearHist": c.near_hist,
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodRR": c.lod_rr, "lodVis": c.lod_vis,
             "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
-            "giQuality": crate::solver::GI_QUALITY_MS.iter().find(|q| q.1 == c.gi_ms).map_or("high", |q| q.0),
+            "giQuality": crate::solver::GI_QUALITY.iter().find(|q| q.1 == c.gi_work).map_or("high", |q| q.0),
             "shadowQuality": SHADOW_QUALITY.iter().find(|q| (q.1, q.2) == c.shadow_q).map_or(c.shadow_q.0.to_string(), |q| q.0.to_string()),
             "moverContact": c.mover_contact, "freezeCascades": c.freeze, "freeze": c.time_frozen.is_some(),
             "probes": c.probes, "probeAge": c.probe_age, "debug": DEBUG_KEYS[(c.debug as usize).min(DEBUG_KEYS.len() - 1)],
@@ -781,7 +783,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "taa" => c.taa = b(),
         "near" => match u() { Some(x) if x <= 2 => c.near = x, _ => return false },
         "nearRays" | "near-rays" => match u() { Some(x) => c.near_rays = x.clamp(1, 16), None => return false },
-        "nearRes" | "near-res" => match u() { Some(x) => c.near_res = x.clamp(1, 2), None => return false },
+        "contactDetail" | "contact-detail" => match CONTACT_DETAIL.iter().find(|q| q.0 == v) { Some(q) => c.near_points = q.1, None => return false },
         "history" => c.history = b(),
         // furnace (scenes/furnace.rs): surface albedo (emission follows, so the exact radiance stays 2)
         "furnaceAlbedo" | "furnace-albedo" => match f() { Some(x) => crate::scenes::furnace::set_albedo(x), None => return false },
@@ -794,7 +796,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "lodRate" | "lod-rate" => match f() { Some(x) => c.lod_rate = x.max(1.0), None => return false },
         "lodHit" | "lod-hit" => c.lod_hit_c0 = v == "c0",
         "clipMB" => match f() { Some(x) => c.clip_mb = Some(x.max(0.0)), None => return false },
-        "giQuality" | "gi-quality" => match crate::solver::GI_QUALITY_MS.iter().find(|q| q.0 == v) { Some(q) => c.gi_ms = q.1, None => return false },
+        "giQuality" | "gi-quality" => match crate::solver::GI_QUALITY.iter().find(|q| q.0 == v) { Some(q) => c.gi_work = q.1, None => return false },
         "shadowQuality" | "shadow-quality" => match (SHADOW_QUALITY.iter().find(|q| q.0 == v), u()) {
             (Some(q), _) => c.shadow_q = (q.1, q.2),
             (None, Some(s)) if (1..=8).contains(&s) => c.shadow_q = (s, SHADOW_QUALITY[0].2),
@@ -811,6 +813,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
                 ms => Some(ms.parse().unwrap_or(c.last_time)),
             }
         }
+        "sway" => match f() { Some(x) => c.sway = x.max(0.0), None => return false },
         "probes" => match v.parse::<i32>() { Ok(x) => c.probes = x.clamp(-1, cfg.levels as i32 - 1), Err(_) => return false },
         "probeAge" | "probe-age" => c.probe_age = matches!(v, "1" | "on" | "true"),
         "debug" => match DEBUG_KEYS.iter().position(|k| *k == v).or_else(|| v.parse::<usize>().ok().filter(|&i| i < DEBUG_VIEWS.len())) {
@@ -1045,7 +1048,6 @@ pub struct CliOpts {
     pub frames_set: bool,
     pub near: Option<u32>,
     pub near_rays: Option<u32>,
-    pub near_res: Option<u32>,
     pub primary_sdf: bool,
     pub lod: Option<bool>,
     pub lod_px: Option<f32>,
@@ -1112,6 +1114,9 @@ impl Plugin for ViewerPlugin {
             .insert_resource(self.frame.clone())
             .insert_resource(PerfRes(self.perf.clone()))
             .add_systems(Startup, setup)
+            // the main world's CPU time (perf.rs)
+            .add_systems(First, (|p: Res<PerfRes>| crate::perf::main_start(&p.0)).before(bevy::time::TimeSystems))
+            .add_systems(Last, |p: Res<PerfRes>| crate::perf::main_end(&p.0))
             // while a scene is loaded (loader.rs installs and removes its ViewerConfig and Controls)
             .add_systems(
                 Update,
@@ -1127,7 +1132,8 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
     if let Some(secs) = cfg.opts.bench {
         commands.insert_resource(Bench::new(secs, &cfg.opts.bench_path));
     }
-    commands.spawn(Camera2d);
+    // it only shows the output image and text: nothing to antialias
+    commands.spawn((Camera2d, Msaa::Off));
     commands.spawn((
         OutputNode,
         ImageNode::default(),
@@ -1172,13 +1178,14 @@ impl Controls {
             flare_blades: 3,
             flare_fireflies: false,
             taa: true,
+            sway: 0.0,
             probes: o.probes.unwrap_or(-1),
             probe_age: false,
             debug: o.debug.unwrap_or(0),
             refl: if o.no_refl { 0 } else { 2 },
             near: o.near.unwrap_or(1),
             near_rays: o.near_rays.unwrap_or(4),
-            near_res: o.near_res.unwrap_or(2),
+            near_points: CONTACT_DETAIL[0].1,
             history: true,
             near_hist: NEAR_HIST_DEFAULT,
             primary_sdf: o.primary_sdf,
@@ -1188,7 +1195,7 @@ impl Controls {
             lod_vis: o.lod_vis.unwrap_or(4),
             lod_rate: o.lod_rate.unwrap_or(2.0),
             lod_hit_c0: o.lod_hit_c0,
-            gi_ms: crate::solver::GI_QUALITY_MS[0].1,
+            gi_work: crate::solver::GI_QUALITY[0].1,
             clip_mb: None,
             shadow_q: (SHADOW_QUALITY[0].1, SHADOW_QUALITY[0].2),
             movers: o.movers.unwrap_or(true),
@@ -1474,6 +1481,13 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     // a glTF scene's animated camera, when it is the current preset, takes the camera node's pose instead (finish_frame)
     let (eye, rt, up, fw) = match &bench {
         Some(b) if b.run_ms > -WARM_MS => b.basis,
+        _ if c.sway > 0.0 => {
+            let w = std::f32::consts::TAU * (c.last_time / 1e3 / c.sway as f64).fract() as f32;
+            let (eye, r, _, _) = c.basis();
+            let d = -dir_of(c.yaw + SWAY_TURN * w.sin(), c.pitch);
+            let rt = d.cross(Vec3::Y).normalize();
+            (eye + r * SWAY_SLIDE * (2.0 * w).sin(), rt, rt.cross(d), d)
+        }
         _ => c.basis(),
     };
     let mut f = shared.0.lock().unwrap();
@@ -1500,7 +1514,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.refl = c.refl;
     f.near = c.near;
     f.near_rays = c.near_rays;
-    f.near_res = c.near_res;
+    f.near_points = c.near_points;
     f.near_dist = 1.0;
     f.near_hist = c.near_hist;
     f.near_lv = 1;
@@ -1510,10 +1524,9 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.lod_vis = c.lod_vis;
     f.lod_rate = c.lod_rate;
     f.lod_hit_c0 = c.lod_hit_c0;
-    f.gi_ms = c.gi_ms;
+    f.gi_work = c.gi_work;
     f.clip_mb = c.clip_mb;
     f.shadow_q = c.shadow_q;
-    f.fixed_budget = cfg.headless;
     f.movers = c.movers;
     f.mover_contact = c.mover_contact;
     f.freeze = c.freeze;
@@ -1533,6 +1546,9 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.overlay_col = Vec3::from_array(PROBE_COLORS[lvl]);
 }
 
+/// seconds between updates of the HUD and of the page's snapshot (the page polls as often, web/app.js)
+const HUD_S: f64 = 0.25;
+
 fn hud(
     c: Res<Controls>,
     cfg: Res<ViewerConfig>,
@@ -1540,10 +1556,17 @@ fn hud(
     shared: Res<SharedFrame>,
     diags: Res<DiagnosticsStore>,
     mut text: Single<(&mut Text, &mut Visibility), With<HudText>>,
+    mut last: Local<Option<bevy::platform::time::Instant>>,
 ) {
-    *text.1 = if c.hud { Visibility::Inherited } else { Visibility::Hidden };
+    text.1.set_if_neq(if c.hud { Visibility::Inherited } else { Visibility::Hidden });
+    // the snapshot and the text a few times a second (writing and laying out the text costs more than the rest of the
+    // app's update)
+    if last.is_some_and(|t| t.elapsed().as_secs_f64() < HUD_S) {
+        return;
+    }
+    *last = Some(bevy::platform::time::Instant::now());
     {
-        // UI snapshot for the web page (controls + stats), a few times a second
+        // UI snapshot for the web page (controls + stats)
         let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
         let ft = diags.get(&FrameTimeDiagnosticsPlugin::FRAME_TIME).and_then(|d| d.smoothed()).unwrap_or(0.0);
         let res = shared.0.lock().unwrap().res;
@@ -1640,7 +1663,12 @@ fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &
     let res = shared.0.lock().unwrap().res;
     let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
     let p = perf.0.lock().unwrap();
-    println!("PERF {} {}x{} fps {:.1} gpu_total_ms {:.3} gpu_span_ms {:.3}", cfg.scene_name, res.x, res.y, fps, p.total_ms, p.span_ms);
+    println!("PERF {} {}x{} fps {:.1} gpu_total_ms {:.3} gpu_span_ms {:.3} gpu_frame_ms {:.3}", cfg.scene_name, res.x, res.y, fps, p.total_ms, p.span_ms, p.frame_ms);
+    if crate::render::TIMING.load(std::sync::atomic::Ordering::Relaxed) {
+        println!("PERF pacing: live (--timing), one frame in flight");
+    } else if cfg.headless {
+        println!("PERF pacing: the CPU waits for each frame's GPU work (fps is CPU + GPU time in series; --timing paces as the live app)");
+    }
     if crate::gpu_util::perf_serial() {
         println!("PERF mode serial: each timed pass ran alone (PERF_SERIAL)");
     } else {
@@ -1652,16 +1680,20 @@ fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &
             println!("TRACE  {l:<16} {a:>8.3} {b:>8.3}");
         }
     }
-    let stats = p.run_stats();
+    // PERF_TRACE, --timing: every pass and CPU section over the run's second half (its first is the solution's
+    // convergence), or a shot script's step (a pass occurring twice in a frame: #1)
+    let stats = p.run_stats(if cfg.opts.shot.as_ref().is_some_and(|s| s.ends_with(".shots")) { 0.0 } else { 0.5 });
     if stats.is_empty() {
         for ((_, label), ms) in &p.passes {
             println!("PERF   {label:<12} {ms:>8.3} ms");
         }
+        for (label, ms) in &p.cpu {
+            println!("PERF cpu  {label:<12} {ms:>8.3} ms");
+        }
     }
-    // PERF_TRACE: every pass's mean and p95 over the run's second half (a pass occurring twice in a frame: #1)
-    for (label, nth, mean, p95, n) in &stats {
-        let l = if *nth > 0 { format!("{label} #{nth}") } else { label.clone() };
-        println!("PERF   {l:<20} mean {mean:>8.3} ms  p95 {p95:>8.3} ms  frames {n}");
+    for s in &stats {
+        let l = if s.nth > 0 { format!("{} #{}", s.label, s.nth) } else { s.label.clone() };
+        println!("PERF   {l:<20} mean {:>8.3} ms  p95 {:>8.3} ms  worst {:>8.3} ms  frames {}", s.mean, s.p95, s.worst, s.frames);
     }
     if let Some(e) = p.ref_err {
         println!("PERF reference {} spp ({}x{}): relL1 {:.4} MRE {:.4} MAE {:.4} RMSE {:.4} gradL1 {:.4} ratio {:.4} (at {} spp)", p.ref_samples, p.ref_res[0], p.ref_res[1], e[0], e[1], e[2], e[3], e[5], e[6], e[4]);
@@ -1671,15 +1703,18 @@ fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &
 }
 
 /// A shot script (`--shot <file>.shots`): one scene load, then a list of shots taken in order. Each line is
-/// `<frames> <out.png | -> [key=value ...]`: apply the settings (runtime settings, as URL parameters; `REF_FILE=path`
+/// `<frames | seconds, as in 30s> <out.png | -> [key=value ...]`: apply the settings (runtime settings, as URL parameters; `REF_FILE=path`
 /// loads another reference image), run that many frames, save the output (`-`: none), and print `SHOT <out>` and the
 /// perf table. Frames count from the previous shot, so a shot that changes only what is displayed (a debug view,
 /// the reference) needs a few frames, and one that changes the solution (probes, bounce) needs it to reconverge.
 #[derive(Default)]
 pub struct ShotScript {
-    steps: Vec<(u32, String, Vec<(String, String)>)>,
+    /// (frames, seconds, output, settings); seconds 0: the frames count
+    steps: Vec<(u32, f64, String, Vec<(String, String)>)>,
     i: usize,
     n: u32,
+    /// when the step's frames began
+    t0: Option<bevy::platform::time::Instant>,
     /// 0 = apply the step's settings, 1 = running its frames, 2 = waiting for its capture
     phase: u8,
 }
@@ -1689,13 +1724,18 @@ fn shot_script(s: &mut ShotScript, file: &str, cfg: &ViewerConfig, perf: &PerfRe
         let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("--shot {file}: {e}"));
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             let mut w = line.split_whitespace();
-            let frames = w.next().and_then(|f| f.parse().ok()).unwrap_or_else(|| panic!("{file}: '{line}' needs <frames> <out>"));
+            let len = w.next().unwrap_or_default();
+            let len = match len.strip_suffix('s') {
+                Some(s) => s.parse().ok().map(|s| (1, s)),
+                None => len.parse().ok().map(|n| (n, 0.0)),
+            };
+            let (frames, secs) = len.unwrap_or_else(|| panic!("{file}: '{line}' needs <frames> <out>"));
             let out = w.next().unwrap_or_else(|| panic!("{file}: '{line}' needs <frames> <out>")).to_string();
             let sets = w.map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).unwrap_or_else(|| panic!("{file}: '{kv}' is not key=value"))).collect();
-            s.steps.push((frames, out, sets));
+            s.steps.push((frames, secs, out, sets));
         }
     }
-    let Some((frames, out, sets)) = s.steps.get(s.i) else {
+    let Some((frames, secs, out, sets)) = s.steps.get(s.i) else {
         exit.write(AppExit::Success);
         return;
     };
@@ -1710,11 +1750,15 @@ fn shot_script(s: &mut ShotScript, file: &str, cfg: &ViewerConfig, perf: &PerfRe
                     SETTINGS_QUEUE.lock().unwrap().push((k.clone(), v.clone()));
                 }
             }
-            (s.n, s.phase) = (0, 1);
+            // --timing: the step's own statistics
+            if let Some(run) = perf.0.lock().unwrap().run.as_mut() {
+                run.clear();
+            }
+            (s.n, s.phase, s.t0) = (0, 1, Some(bevy::platform::time::Instant::now()));
         }
         1 => {
             s.n += 1;
-            if s.n >= (*frames).max(1) {
+            if s.n >= (*frames).max(1) && s.t0.is_none_or(|t| t.elapsed().as_secs_f64() >= *secs) {
                 if out != "-" {
                     shared.0.lock().unwrap().capture = Some(out.clone());
                 }
@@ -1817,13 +1861,14 @@ fn auto_shot(
 /// tools/converge.py compares them.
 /// Stability modes dump HOLD_N consecutive frames (<prefix>_01..) after the GHOST_N0 frames, with no step: `hold`
 /// keeps animation time frozen (`hold=<n>`: from frame n instead, e.g. while GI settles), `step=<ms>` advances it by that much per frame (a fixed frame rate, independent of
-/// how long frames take). tools/flicker.py measures their frame-to-frame change.
+/// how long frames take). tools/flicker.py measures their frame-to-frame change. The run ends with the perf table
+/// (PERF_TRACE: means over its second half).
 /// `settle` measures how GI settles from load: frames n = 15·2^j up to SETTLE_N / 2 (<prefix>_s<n>.f16), then conv_0..3
 /// from SETTLE_N on, with no step; tools/settle.py finds when it comes within 2% of them.
 const GHOST_N0: u32 = 400;
 const SETTLE_N: u32 = 7680;
 const HOLD_N: i64 = 32;
-fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, mut exit: MessageWriter<AppExit>) {
+fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, perf: Res<PerfRes>, shared: Res<SharedFrame>, diags: Res<DiagnosticsStore>, mut exit: MessageWriter<AppExit>) {
     let Some(spec) = &cfg.opts.ghost else { return };
     let (mode, prefix) = spec.split_once(':').unwrap_or_else(|| panic!("--ghost needs cam:<prefix> or light:<prefix>"));
     *n += 1;
@@ -1865,6 +1910,7 @@ fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>
             shared.0.lock().unwrap().capture_now.push(format!("{prefix}_{k:02}.f16"));
         }
         if k > HOLD_N + 30 && shared.0.lock().unwrap().capture_now.is_empty() {
+            print_perf(&cfg, &perf, &shared, &diags);
             exit.write(AppExit::Success);
         } else if k >= HOLD_N + 400 {
             eprintln!("ghost: captures not read back 400 frames after the last one");
@@ -2091,7 +2137,7 @@ fn finish_bench(b: &Bench, cfg: &ViewerConfig, log: &[Vec<(String, f64)>], res: 
     let over = log.iter().filter(|f| tot_of(f) > 16.7).count();
     println!("BENCH   GPU frames over 16.7 ms: {over} of {}", log.len());
     for &i in idx.iter().take(3) {
-        let parts: Vec<String> = log[i].iter().filter(|(k, v)| k != "total" && *v > 0.3).map(|(k, v)| format!("{k} {v:.1}")).collect();
+        let parts: Vec<String> = log[i].iter().filter(|(k, v)| k != "total" && k != "frame" && *v > 0.3).map(|(k, v)| format!("{k} {v:.1}")).collect();
         println!("BENCH   slow frame #{i}: {:.2} ms = {}", tot_of(&log[i]), parts.join(", "));
     }
     // BENCH_FRAMES=<file>: every measured frame, for frame-time charts: per GPU frame its passes (summed over a frame's

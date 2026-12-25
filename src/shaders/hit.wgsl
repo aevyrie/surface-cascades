@@ -36,14 +36,9 @@ fn shade_hit(q0: vec3f, rd: vec3f) -> vec3f {
     // direct light and bounce from one read of the probes around the hit (LOD: lodHit 'c0' reads cascade-0
     // irradiance everywhere, stale outside its range)
     let c0 = frame.lod2.z != 0.;
-    let hl = hit_light(q, n, on_rigid_mover(f), frame.bounce != 0u, c0);
-    var E = hl.d;
-    if (frame.bounce != 0u) {
-      let qn = q + n * .01;
-      var Eb = hl.b;
-      if (!c0) { Eb = mover_irr(qn, n, Eb); }
-      E += Eb;
-    }
+    var m = MoverE(vec3f(0.), 0.); if (frame.bounce != 0u && !c0) { m = mover_light(q + n * .01, n, hit_mover(f)); }
+    let hl = hit_light(q, n, on_rigid_mover(f), frame.bounce != 0u && m.w < 1., c0);
+    let E = hl.d + mix(hl.b, m.e, m.w);
     L += hit_albedo(mat, n, rd) * E / PI;
   }
   return L;

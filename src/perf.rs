@@ -8,7 +8,14 @@
 //! blit in the same command buffer that does not wait for the counter samples of the passes before it: resolved in
 //! their own frame, the last pass's samples could still be the previous frame's, and its time read as anything up to
 //! a frame. One frame later every sample has long been written.
+//!
+//! A pair of its own round the whole frame (`PerfData::frame_ms`) also counts what no pass times: copies, clears, and
+//! Bevy's own passes (the output on the window, the UI). Beside it, the frame's CPU sections (`PerfData::cpu`): on the
+//! main thread `main` (the app's update) and `sync` (extraction; natively also the wait for the render thread), then on
+//! the render thread (the same thread on the web) `render`, its total without the waits, of which `prepare` (with its
+//! own parts before it), `encode`, `submit` and `present`; `acquire` and `gpu wait` are the waits.
 
+use bevy::platform::time::Instant;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,6 +40,10 @@ pub struct PerfData {
     pub span_ms: f64,
     /// the last timed frame's passes as (label, start, end) in ms from the frame's first start (PERF_TRACE)
     pub trace: Vec<(String, f64, f64)>,
+    /// EMA of the whole frame's GPU time, from before its first command to after Bevy's last pass
+    pub frame_ms: f64,
+    /// EMA ms per CPU section, in the order first seen
+    pub cpu: Vec<(String, f64)>,
     pub samples: u64,
     /// GPU frames timed during a benchmark warm-up
     pub warm_samples: u32,
@@ -45,29 +56,58 @@ pub struct PerfData {
     pub ref_err: Option<[f64; 7]>,
     /// benchmark: when Some, every resolved frame's per-pass GPU ms is appended (label, ms)
     pub log: Option<Vec<Vec<(String, f64)>>>,
-    /// PERF_TRACE: every timed frame's ms per (label, its occurrence in the frame), in the order first seen, and the
-    /// frame's total (label "total"); `run_stats` reads them
+    /// PERF_TRACE, --timing: every timed frame's ms per (label, its occurrence in the frame), in the order first seen,
+    /// the passes' total (label "total"), the whole frame ("frame"), the CPU sections ("cpu <section>") and the main
+    /// world's frame interval ("interval"); `run_stats` reads them
     pub run: Option<Vec<((String, usize), Vec<f64>)>>,
 }
 
+/// One line of `PerfData::run_stats`: a pass (label, its occurrence in the frame) or a summary.
+pub struct RunStat {
+    pub label: String,
+    pub nth: usize,
+    pub mean: f64,
+    pub p95: f64,
+    pub worst: f64,
+    pub frames: usize,
+}
+
 impl PerfData {
-    /// Per pass (label, occurrence), then the frame total: (mean, p95, frames) over the frames of the run's second
-    /// half that ran it (its first half is the solution's convergence)
-    pub fn run_stats(&self) -> Vec<(String, usize, f64, f64, usize)> {
+    /// A frame's CPU section (ms).
+    pub fn cpu(&mut self, label: &str, ms: f64) {
+        match self.cpu.iter_mut().find(|(l, _)| l == label) {
+            Some((_, e)) => *e += (ms - *e) * 0.05,
+            None => self.cpu.push((label.into(), ms)),
+        }
+        if self.run.is_some() {
+            self.log_run(format!("cpu {label}"), 0, ms);
+        }
+    }
+
+    pub fn log_run(&mut self, label: String, nth: usize, ms: f64) {
+        let Some(run) = self.run.as_mut() else { return };
+        match run.iter_mut().find(|(k, _)| k.1 == nth && k.0 == label) {
+            Some((_, v)) => v.push(ms),
+            None => run.push(((label, nth), vec![ms])),
+        }
+    }
+
+    /// Per pass, then the summaries, over the frames that ran it: those logged from `from` (0..1) of the way on.
+    pub fn run_stats(&self, from: f64) -> Vec<RunStat> {
         let Some(run) = &self.run else { return vec![] };
-        let total = |k: &(String, usize)| k.0 == "total";
+        let total = |k: &(String, usize)| k.0 == "total" || k.0 == "frame" || k.0 == "interval" || k.0.starts_with("cpu ");
         run.iter()
             .filter(|(k, _)| !total(k))
             .chain(run.iter().filter(|(k, _)| total(k)))
             .filter_map(|((l, nth), v)| {
-                let mut h: Vec<f64> = v[v.len() / 2..].to_vec();
+                let mut h: Vec<f64> = v[(v.len() as f64 * from) as usize..].to_vec();
                 if h.is_empty() {
                     return None;
                 }
                 let mean = h.iter().sum::<f64>() / h.len() as f64;
                 h.sort_by(|a, b| a.total_cmp(b));
                 let p95 = h[((h.len() as f64 * 0.95).ceil() as usize).clamp(1, h.len()) - 1];
-                Some((l.clone(), *nth, mean, p95, h.len()))
+                Some(RunStat { label: l.clone(), nth: *nth, mean, p95, worst: h[h.len() - 1], frames: h.len() })
             })
             .collect()
     }
@@ -86,7 +126,8 @@ struct Slot {
 }
 
 pub struct GpuTimer {
-    /// two query sets: this frame writes qs[cur], and resolves the previous frame's (qs[1 - cur], `prev`)
+    /// two query sets: this frame writes qs[cur], and resolves the previous frame's (qs[1 - cur], `prev`). Queries 0 and
+    /// 1 are the whole frame's, 2 + 2i and 3 + 2i its pass i's
     qs: Vec<wgpu::QuerySet>,
     cur: usize,
     resolve: Option<wgpu::Buffer>,
@@ -96,6 +137,8 @@ pub struct GpuTimer {
     prev: (Vec<String>, u8, Vec<(String, f64)>),
     /// this frame's CPU sections so far
     cpu: Vec<(String, f64)>,
+    /// between frame_begin and frame_end
+    open: bool,
     period_ns: f32,
 }
 
@@ -105,17 +148,17 @@ impl GpuTimer {
         {
             let mut p = perf.lock().unwrap();
             p.supported = supported;
-            if std::env::var_os("PERF_TRACE").is_some() {
+            if std::env::var_os("PERF_TRACE").is_some() || crate::render::TIMING.load(Ordering::Relaxed) {
                 p.run = Some(Vec::new());
             }
         }
-        let size = (MAX_PASSES * 2) as u64 * 8;
+        let size = (2 + MAX_PASSES * 2) as u64 * 8;
         let (qs, resolve, slots) = if supported {
             let qs = (0..2)
                 .map(|_| device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: Some("gi timestamps"),
                     ty: wgpu::QueryType::Timestamp,
-                    count: MAX_PASSES * 2,
+                    count: 2 + MAX_PASSES * 2,
                 }))
                 .collect();
             let resolve = device.create_buffer(&wgpu::BufferDescriptor {
@@ -140,17 +183,29 @@ impl GpuTimer {
         } else {
             (vec![], None, vec![])
         };
-        Self { qs, cur: 0, resolve, slots, labels: vec![], prev: (vec![], 0, vec![]), cpu: vec![], period_ns: queue.get_timestamp_period() }
+        Self { qs, cur: 0, resolve, slots, labels: vec![], prev: (vec![], 0, vec![]), cpu: vec![], open: false, period_ns: queue.get_timestamp_period() }
     }
 
-    /// A CPU section of this frame's preparation (ms), logged with its passes in a benchmark (as "cpu <label>", not in
-    /// the frame's GPU total).
+    /// A CPU section of this frame (ms), for `PerfData::cpu`, and logged with its passes in a benchmark (as
+    /// "cpu <label>", not in the frame's GPU total). One that ends after frame_end goes with the next frame.
     pub fn cpu(&mut self, label: &str, ms: f64) {
-        self.cpu.push((format!("cpu {label}"), ms));
+        self.cpu.push((label.into(), ms));
     }
 
-    pub fn frame_begin(&mut self) {
+    pub fn frame_begin(&mut self, enc: &mut wgpu::CommandEncoder) {
         self.labels.clear();
+        self.open = true;
+        self.frame_stamp(enc, 0);
+    }
+
+    /// The whole frame's timestamp `i` (0 start, 1 end), written by an empty pass: timestamps outside passes are not in
+    /// WebGPU.
+    fn frame_stamp(&self, enc: &mut wgpu::CommandEncoder, i: u32) {
+        let Some(query_set) = self.qs.get(self.cur) else { return };
+        enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("frame timestamp"),
+            timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set, beginning_of_pass_write_index: Some(i), end_of_pass_write_index: None }),
+        });
     }
 
     /// Timestamp writes for the next compute pass, labelled `label` (None if unsupported/full).
@@ -163,8 +218,8 @@ impl GpuTimer {
         self.labels.push(label.to_string());
         Some(wgpu::ComputePassTimestampWrites {
             query_set: qs,
-            beginning_of_pass_write_index: Some(2 * i),
-            end_of_pass_write_index: Some(2 * i + 1),
+            beginning_of_pass_write_index: Some(2 + 2 * i),
+            end_of_pass_write_index: Some(3 + 2 * i),
         })
     }
 
@@ -177,16 +232,29 @@ impl GpuTimer {
         self.labels.push(label.to_string());
         Some(wgpu::RenderPassTimestampWrites {
             query_set: qs,
-            beginning_of_pass_write_index: Some(2 * i),
-            end_of_pass_write_index: Some(2 * i + 1),
+            beginning_of_pass_write_index: Some(2 + 2 * i),
+            end_of_pass_write_index: Some(3 + 2 * i),
         })
     }
 
-    /// Resolve the previous frame's queries into a free readback slot (dropped if none is free), and switch query sets.
-    pub fn frame_end(&mut self, enc: &mut wgpu::CommandEncoder, bench: u8) {
-        if self.qs.is_empty() {
+    /// After the frame's last pass (nothing if no frame_begin): resolve the previous frame's queries into a free readback
+    /// slot (dropped if none is free), and switch query sets.
+    pub fn frame_end(&mut self, enc: &mut wgpu::CommandEncoder, bench: u8, perf: &SharedPerf) {
+        if !std::mem::take(&mut self.open) {
+            self.cpu.clear();
             return;
         }
+        {
+            let mut p = perf.lock().unwrap();
+            for (l, ms) in &self.cpu {
+                p.cpu(l, *ms);
+            }
+        }
+        if self.qs.is_empty() {
+            self.cpu.clear();
+            return;
+        }
+        self.frame_stamp(enc, 1);
         // PERF_SAME_FRAME: resolve in the frame itself (shows the race this avoids)
         let same = std::env::var_os("PERF_SAME_FRAME").is_some();
         let now = (std::mem::take(&mut self.labels), bench, std::mem::take(&mut self.cpu));
@@ -198,8 +266,8 @@ impl GpuTimer {
         let n = labels.len() as u32;
         let (Some(resolve), true) = (&self.resolve, n > 0) else { return };
         let Some(slot) = self.slots.iter_mut().find(|s| s.state.load(Ordering::Acquire) == FREE) else { return };
-        enc.resolve_query_set(qs, 0..2 * n, resolve, 0);
-        enc.copy_buffer_to_buffer(resolve, 0, &slot.buf, 0, 2 * n as u64 * 8);
+        enc.resolve_query_set(qs, 0..2 + 2 * n, resolve, 0);
+        enc.copy_buffer_to_buffer(resolve, 0, &slot.buf, 0, (2 + 2 * n) as u64 * 8);
         slot.labels = labels;
         slot.bench = bench;
         slot.cpu = cpu;
@@ -219,9 +287,10 @@ impl GpuTimer {
                 }
                 MAPPED => {
                     let n = slot.labels.len();
-                    let ticks: Vec<u64> = {
-                        let Ok(view) = slot.buf.slice(..(2 * n as u64 * 8)).get_mapped_range() else { slot.state.store(FREE, Ordering::Release); continue };
-                        bytemuck::cast_slice::<u8, u64>(&view).to_vec()
+                    let (frame, ticks): ([u64; 2], Vec<u64>) = {
+                        let Ok(view) = slot.buf.slice(..(2 + 2 * n as u64) * 8).get_mapped_range() else { slot.state.store(FREE, Ordering::Release); continue };
+                        let t = bytemuck::cast_slice::<u8, u64>(&view);
+                        ([t[0], t[1]], t[2..].to_vec())
                     };
                     slot.buf.unmap();
                     slot.state.store(FREE, Ordering::Release);
@@ -243,25 +312,25 @@ impl GpuTimer {
                     let t1 = (0..n).map(|i| ticks[2 * i + 1]).max().unwrap_or(0);
                     let ms_of = |t: u64| t.saturating_sub(t0) as f64 * self.period_ns as f64 / 1e6;
                     p.span_ms += (ms_of(t1) - p.span_ms) * a;
+                    let frame = frame[1].saturating_sub(frame[0]) as f64 * self.period_ns as f64 / 1e6;
+                    p.frame_ms += (frame - p.frame_ms) * a;
                     p.trace = slot.labels.iter().enumerate().map(|(i, l)| (l.clone(), ms_of(ticks[2 * i]), ms_of(ticks[2 * i + 1]))).collect();
                     if let (Some(log), 2) = (p.log.as_mut(), slot.bench) {
                         let mut v: Vec<(String, f64)> = slot.labels.iter().enumerate().map(|(i, l)| {
                             (l.clone(), ticks[2 * i + 1].saturating_sub(ticks[2 * i]) as f64 * self.period_ns as f64 / 1e6)
                         }).collect();
                         v.push(("total".into(), total));
-                        v.extend(slot.cpu.iter().cloned());
+                        v.push(("frame".into(), frame));
+                        v.extend(slot.cpu.iter().map(|(l, ms)| (format!("cpu {l}"), *ms)));
                         log.push(v);
                     }
-                    if let Some(run) = p.run.as_mut() {
-                        let mut push = |key: (String, usize), ms: f64| match run.iter_mut().find(|(k, _)| *k == key) {
-                            Some((_, v)) => v.push(ms),
-                            None => run.push((key, vec![ms])),
-                        };
+                    if p.run.is_some() {
                         for (i, label) in slot.labels.iter().enumerate() {
                             let nth = slot.labels[..i].iter().filter(|l| *l == label).count();
-                            push((label.clone(), nth), ticks[2 * i + 1].saturating_sub(ticks[2 * i]) as f64 * self.period_ns as f64 / 1e6);
+                            p.log_run(label.clone(), nth, ticks[2 * i + 1].saturating_sub(ticks[2 * i]) as f64 * self.period_ns as f64 / 1e6);
                         }
-                        push(("total".into(), 0), total);
+                        p.log_run("total".into(), 0, total);
+                        p.log_run("frame".into(), 0, frame);
                     }
                     p.samples += 1;
                     if slot.bench == 1 {
@@ -274,12 +343,37 @@ impl GpuTimer {
     }
 }
 
+/// The main world's update (viewer.rs main_start, main_end): when it started, and when it last ended.
+static MAIN: Mutex<(Option<Instant>, Option<Instant>)> = Mutex::new((None, None));
+
+/// The main world's update starts: its frame interval.
+pub fn main_start(perf: &SharedPerf) {
+    let now = Instant::now();
+    if let Some(last) = MAIN.lock().unwrap().0.replace(now) {
+        perf.lock().unwrap().log_run("interval".into(), 0, (now - last).as_secs_f64() * 1e3);
+    }
+}
+
+pub fn main_end(perf: &SharedPerf) {
+    let now = Instant::now();
+    let mut m = MAIN.lock().unwrap();
+    m.1 = Some(now);
+    if let Some(t) = m.0 {
+        perf.lock().unwrap().cpu("main", (now - t).as_secs_f64() * 1e3);
+    }
+}
+
+/// ms since the main world's update ended (0 before the first)
+pub fn since_main_end() -> f64 {
+    MAIN.lock().unwrap().1.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3)
+}
+
 /// Time to the first frame with GI output: from the process's start natively (`mark_start`, main.rs), from the
 /// page's navigation start on the web. Logged once.
-static START: std::sync::OnceLock<bevy::platform::time::Instant> = std::sync::OnceLock::new();
+static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 pub fn mark_start() {
-    START.get_or_init(bevy::platform::time::Instant::now);
+    START.get_or_init(Instant::now);
 }
 
 /// Web: time to the first frame of the start view (viewer.rs encode_start), logged once.
