@@ -721,6 +721,9 @@ fn run(args: Args, scene: loader::SceneBuild) {
             }),
     )
     .insert_resource(ClearColor(Color::BLACK))
+    // full rate without the focus too: Bevy's default runs an unfocused window, or a canvas while the page's panel or
+    // the address bar has the focus, on a 60 Hz timer. A hidden tab gets no animation frames, so it stops.
+    .insert_resource(bevy::winit::WinitSettings::continuous())
     .insert_resource(slot.clone())
     .add_plugins(viewer::ViewerPlugin { frame: frame.clone(), perf: perf.clone() })
     .add_plugins(render::GiRenderPlugin { frame, perf, slot })
