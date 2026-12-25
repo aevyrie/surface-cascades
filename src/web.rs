@@ -24,6 +24,11 @@ pub fn compile_progress(finished: u32, started: u32) {
     }
 }
 
+/// Whether the browser is still compiling pipelines in the background (web/pipelines.js): their passes can't run yet.
+pub fn compiling() -> bool {
+    js_sys::Reflect::get(&js_sys::global(), &"rcCompiling".into()).is_ok_and(|v| v.is_truthy())
+}
+
 /// A setting the page gives on its root element (`<html data-NAME="...">`), if any.
 pub fn page_attr(name: &str) -> Option<String> {
     web_sys::window()?.document()?.document_element()?.get_attribute(&format!("data-{name}"))

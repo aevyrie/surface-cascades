@@ -12,6 +12,8 @@
 // The UI has no keys (keys fly the camera), and every UI click hands the keyboard focus back to the canvas.
 // The pkg is loaded with a build id in its URLs (web/build.sh writes pkg/build-id.txt), so a browser can never pair a
 // cached old surface-rc.js with a new wasm (or the reverse), whatever cache headers the server sends.
+import { pipelineProgress } from './pipelines.js';
+
 const BUILD = await fetch('./pkg/build-id.txt', { cache: 'no-store' }).then(r => r.ok ? r.text() : '').catch(() => '');
 const V = encodeURIComponent(BUILD.trim() || String(Date.now()));
 
@@ -32,6 +34,7 @@ function showStatus(text, err = false) {
   $('status').textContent = text;
   $('status').classList.toggle('err', err);
 }
+pipelineProgress((done, total) => showStatus(done < total ? `compiling shaders (${done} of ${total})...` : ''), m => showStatus('error: ' + m, true));
 
 const cat = await fetch(`./pkg/catalog.json?v=${V}`).then(r => r.json()).catch(() => null);
 if (!cat) showStatus('error: no scene list (pkg/catalog.json); is the build complete?', true);

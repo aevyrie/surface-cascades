@@ -162,6 +162,16 @@ fn prepare_gi(
         return;
     };
     let _entered = gi.gpu.enter();
+    // web: nothing is prepared or encoded while pipelines compile (run_gi), so no work prepared for a pass is lost. The
+    // frame's own view pipelines first: a changed setting may need new ones.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let gi = &mut *gi;
+        gi.view.select_pipeline(wdev, &gi.solver, &snap.0);
+        if crate::web::compiling() {
+            return;
+        }
+    }
     // raw captures are queued by the main world and taken here exactly once
     let f = snap.0.clone();
     snap.0.capture_now.clear();
@@ -296,6 +306,10 @@ fn prepare_gi(
 
 fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>) {
     let Some(mut gi) = gi else { return };
+    #[cfg(target_arch = "wasm32")]
+    if crate::web::compiling() {
+        return;
+    }
     let gi = &mut *gi;
     let _entered = gi.gpu.enter();
     let enc = ctx.command_encoder();
