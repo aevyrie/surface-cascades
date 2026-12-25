@@ -4,8 +4,8 @@
 // (createComputePipelineAsync). Until all have compiled, animation frames are held and `rcCompiling` is set, which
 // keeps the frame that created them from preparing or encoding any of the renderer's work (render.rs); a pass that
 // still uses a stand-in skips its dispatches.
-let pending = 0, done = 0, total = 0, held = [], tick = 0;
-let onProgress = () => {}, onError = () => {}, failed = false;
+let pending = 0, done = 0, total = 0, held = [];
+let onProgress = () => {}, onError = () => {};
 export function pipelineProgress(progress, error) { onProgress = progress; onError = error; }
 
 const raf = window.requestAnimationFrame.bind(window);
@@ -21,12 +21,11 @@ if (window.GPUDevice) {
   GPUDevice.prototype.createComputePipeline = function (desc) {
     const p = { label: desc.label };
     if (!pending) { done = 0; total = 0; }
-    if (!pending) tick = setInterval(() => { if (!failed) onProgress(done, total); }, 250);   // (web.rs clears the line too)
     pending++; total++; window.rcCompiling = true; onProgress(done, total);
     this.createComputePipelineAsync(desc).then(c => {
       real.set(p, c); done++; pending--; onProgress(done, total);
-      if (!pending) { window.rcCompiling = false; clearInterval(tick); release(); }
-    }, e => { failed = true; onError(`shader '${desc.label}': ${e.message}`); });
+      if (!pending) { window.rcCompiling = false; release(); }
+    }, e => onError(`shader '${desc.label}': ${e.message}`));
     return p;
   };
   const pass = GPUComputePassEncoder.prototype, { setPipeline, dispatchWorkgroups, dispatchWorkgroupsIndirect } = pass;

@@ -23,10 +23,6 @@
 //! Natively a module is handed to wgpu as naga IR with everything its entry points don't reach removed, so the
 //! backend compiler sees only the code the pipeline runs (the browser's WGSL compiler does the same itself).
 //!
-//! Compiles are counted ([`progress`], [`on_progress`]): natively each finishes before its pipeline call returns,
-//! on the web the browser compiles in its GPU process and a compile counts as finished when the error scope around
-//! it resolves.
-//!
 //! This is a crate of its own so that its state outlives Rust hot patches of the application: a patch gets fresh
 //! copies of the statics of the crate being patched, while statics of its dependencies stay shared.
 
@@ -343,17 +339,15 @@ impl<T: Clone + Send + 'static> Slot<T> {
 }
 
 /// Run the compile `f` inside a validation error scope, counted in [`progress`]. Natively the error (if any) is
-/// returned and the compile time logged. The web can't wait for the scope: it resolves once the browser has
-/// compiled, which counts the compile as finished; an error there panics (the page shows it).
+/// returned and the compile time logged. The web can't wait for the scope: an error
+/// there panics (the page shows it). The page counts the web's compiles (web/pipelines.js).
 fn checked<R>(device: &wgpu::Device, label: &str, f: impl FnOnce() -> R) -> Result<R, String> {
-    compile_started();
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     #[cfg(not(target_arch = "wasm32"))]
     {
         let t0 = std::time::Instant::now();
         let r = f();
         let e = futures_lite::future::block_on(scope.pop());
-        compile_finished();
         if e.is_none() {
             println!("shader '{label}' compiled in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         }
@@ -366,7 +360,6 @@ fn checked<R>(device: &wgpu::Device, label: &str, f: impl FnOnce() -> R) -> Resu
         let label = label.to_string();
         wasm_bindgen_futures::spawn_local(async move {
             let e = pop.await;
-            compile_finished();
             if let Some(e) = e {
                 panic!("shader '{label}': {e}");
             }
@@ -409,36 +402,6 @@ pub fn building() -> bool {
 pub fn wait_all() {
     while building() {
         std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-
-static STARTED: AtomicU32 = AtomicU32::new(0);
-static FINISHED: AtomicU32 = AtomicU32::new(0);
-static PROGRESS: OnceLock<fn(u32, u32)> = OnceLock::new();
-
-/// Compiles (finished, started) so far.
-pub fn progress() -> (u32, u32) {
-    (FINISHED.load(Ordering::Relaxed), STARTED.load(Ordering::Relaxed))
-}
-
-/// Call `f(finished, started)` whenever a compile starts or finishes.
-pub fn on_progress(f: fn(u32, u32)) {
-    let _ = PROGRESS.set(f);
-}
-
-fn compile_started() {
-    STARTED.fetch_add(1, Ordering::Relaxed);
-    if let Some(f) = PROGRESS.get() {
-        let (d, s) = progress();
-        f(d, s);
-    }
-}
-
-fn compile_finished() {
-    FINISHED.fetch_add(1, Ordering::Relaxed);
-    if let Some(f) = PROGRESS.get() {
-        let (d, s) = progress();
-        f(d, s);
     }
 }
 

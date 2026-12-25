@@ -131,8 +131,8 @@ fn prepare_gi(
         if slot.init.is_none() {
             return;
         }
-        // web: the browser compiles in its GPU process, and the page doesn't repaint until that is done, so the
-        // status line says so a frame before the pipelines are created (then counts them, web.rs compile_progress)
+        // web: the scene setup below blocks the page, so the status line says what comes next a frame before it (the
+        // page then counts the compiles, web/pipelines.js)
         #[cfg(target_arch = "wasm32")]
         if std::mem::replace(&mut *announced, slot.scene) != slot.scene {
             crate::web::status("compiling shaders...");
@@ -153,11 +153,8 @@ fn prepare_gi(
         commands.insert_resource(Gi { scene: slot.scene, gpu, solver, view, timer, frame: FrameState::default(), have_image: false, capture: None, capture_tex: None, captured: vec![], raw_caps: vec![], in_flight: None });
         // no pipeline left to compile (all of them were compiled before): nothing clears the status line
         #[cfg(target_arch = "wasm32")]
-        {
-            let (finished, started) = crate::shaders::progress();
-            if finished >= started {
-                crate::web::status("");
-            }
+        if !crate::web::compiling() {
+            crate::web::status("");
         }
         return;
     };

@@ -429,8 +429,6 @@ fn web_load(query: String) -> u32 {
             }
         }));
         shaders::init();
-        // from the first pipeline on, the status line shows the shader compiles, and clears when they are done
-        shaders::on_progress(web::compile_progress);
     });
     let n = LOADS.fetch_add(1, Ordering::Relaxed) + 1;
     let current = move || LOADS.load(Ordering::Relaxed) == n;

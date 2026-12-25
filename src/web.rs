@@ -13,17 +13,6 @@ fn set_status(msg: &str) {
     }
 }
 
-/// Shader compile progress (shaders::on_progress): the status line counts the compiles the browser has finished
-/// of those started so far, and clears when all have finished.
-pub fn compile_progress(finished: u32, started: u32) {
-    if finished < started {
-        set_status(&format!("compiling shaders ({finished} of {started})..."));
-    } else {
-        web_sys::console::log_1(&format!("{finished} shaders compiled").into());
-        set_status("");
-    }
-}
-
 /// Whether the browser is still compiling pipelines in the background (web/pipelines.js): their passes can't run yet.
 pub fn compiling() -> bool {
     js_sys::Reflect::get(&js_sys::global(), &"rcCompiling".into()).is_ok_and(|v| v.is_truthy())
