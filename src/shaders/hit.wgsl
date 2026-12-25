@@ -4,13 +4,18 @@
 fn trace_i(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32, q: ptr<function, vec3f>) -> f32 {
   let A = ro + rd * tmin;
   let c = clamp(A, lvl.bmin.xyz + 1e-3, lvl.bmax.xyz - 1e-3);
-  if (map(c).x < 0. && (any(c != A) || tmin > 0.)) {
+  var e = c; var solid = any(c != A) || tmin > 0.;
+  if (solid) {
     // Shade the face the ray entered through, not the nearest face: walk back along -rd (steps of the distance to
     // the nearest surface, at least 1 cm; a small overshoot lands just outside the entry face, which shade_hit
     // projects onto). The nearest face of a wall can be the next room's, or the sunlit top of a roof slab.
-    var e = c;
-    if (all(c == A)) { for (var i = 0; i < 24; i++) { let d = map(e).x; if (d > -.002) { break; } e -= rd * (max(-d, .01) + .001); } }
-    *q = e; return tmin;
+    for (var i = 0; i < 24; i++) {   // (one call site of map: compilers inline every call)
+      let d = map(e).x;
+      if (i == 0) { solid = d < 0.; if (!solid || any(c != A)) { break; } }
+      if (d > -.002) { break; }
+      e -= rd * (max(-d, .01) + .001);
+    }
+    if (solid) { *q = e; return tmin; }
   }
   let t = trace(ro, rd, tmin, tmax); *q = ro + rd * max(t, 0.); return t;
 }
@@ -19,10 +24,11 @@ fn trace_i(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32, q: ptr<function, vec3f>) 
 // static part alone where the dynamic part provably clears its stencil (hit_normal). The field is read as its
 // static and dynamic parts (map = op_u of the two in every SDF provider), once per point.
 fn shade_hit(q0: vec3f, rd: vec3f) -> vec3f {
-  var q = q0; var ms = map_static(q); var md = shadow_dyn(q);
-  for (var i = 0; i < 4; i++) {
-    let d = op_u(ms, md).x; if (d > -.003) { break; }
-    q -= calc_n(q) * d; ms = map_static(q); md = shadow_dyn(q);
+  var q = q0; var ms: vec2f; var md: vec2f;
+  for (var i = 0; i < 5; i++) {
+    ms = map_static(q); md = shadow_dyn(q);
+    let d = op_u(ms, md).x; if (d > -.003 || i == 4) { break; }
+    q -= calc_n(q) * d;
   }
   let m = op_u(ms, md); let mat = material(q, m.y);
   var L = select(mat.em, vec3f(0.), is_direct_light(m.y));

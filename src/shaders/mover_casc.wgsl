@@ -67,7 +67,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let tmin = select(lvx.c[j].y, 0., j == 0); let tmax = select(lvx.c[j].z, lvx.c[lvl.num.x - 1].z, orphan);
   var L3 = vec3f(0.); var a = 0.; var q: vec3f;
   let tt = trace_i(P, d, tmin, tmax, &q);
-  if (tt >= 0.) { L3 = shade_hit(q, d); a = 1.; }
+  // the hit to shade and its weight in L3, whose terms sum to ws (one shade_hit call site: compilers inline every call)
+  var hw = 0.; var ws = 0.;
+  if (tt >= 0.) { hw = 1.; ws = 1.; a = 1.; }
   else if (orphan) { L3 = sky(d); }
   else {
     // parents: mover level j + 1 around the probe (trilinear in the local frame x facing the same way), or for the
@@ -103,7 +105,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     // interval from a start beyond a wall the child's ray ends before (a closed door's room side: the next room).
     let e = P + d * tmax;
     let de = map(e).x;
-    var bq = vec3f(0.); var bw = 0.; var ws = 0.;
+    var bq = vec3f(0.); var bw = 0.;
     for (var c = 0; c < 8; c++) {
       let w = pw[c];
       if (pk[c] < 0 || w <= 0.) { continue; }
@@ -116,8 +118,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       }
       if (top) { L3 += w * parent_rad(i32(link[8 * k + 6].x), pk[c], ds); } else { L3 += w * mover_quad(j + 1, pk[c], c2, select(vec3f(0.), mv_loc(2 * k + 1).xyz, j == 0)); }
     }
-    if (bw > 0.) { L3 += bw * shade_hit(bq, d); a = bw / ws; }
-    if (ws > 0.) { L3 /= ws; } else { L3 = sky(d); }
+    if (bw > 0.) { q = bq; hw = bw; a = bw / ws; }
+    if (ws <= 0.) { L3 = sky(d); }
   }
+  if (hw > 0.) { L3 += hw * shade_hit(q, d); }
+  if (ws > 0.) { L3 /= ws; }
   mv_rad[ia] = mix(vec4f(L3, a), mv_prev[ia], mu.b.y * (1. - max(mu.b.z, f32(back))));
 }

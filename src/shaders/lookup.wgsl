@@ -277,20 +277,25 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
     }
     var d = h.x;
     let solid = h.y == -1e9 || !is_direct_light(h.y);
-    if (solid && d < .001) {
+    let inside = solid && d < .001;
+    if (inside) {
       // inside a solid run: the whole cone is blocked once a point is deeper than its radius
       if (-d >= tan_a * t) { return vec3f(0.); }
       run_close(&rs);
       if (t_in < 0.) { t_in = mix(t_p, t, clamp(d_p / max(d_p - d, 1e-6), 0., 1.)); xc = 1.; if (t_f < 0.) { t_f = t_p; } }
       t_p = t; d_p = d;
       t += max(-d, clamp(.25 * tan_a * t, .01, SH_WALL));
-    } else {
-      if (t_in >= 0.) {
-        let t_out = mix(t_p, t, clamp(-d_p / max(max(d, 0.) - d_p, 1e-6), 0., 1.));
-        let v = shadow_escape(ro, rd, t_in, t_out, tan_a); vis = min(vis, v);
+    }
+    // a solid run ends: at this open sample, or at the ray's end (one call site: compilers inline every call)
+    if (t_in >= 0. && (!inside || t >= tmax)) {
+      let t_out = select(mix(t_p, t, clamp(-d_p / max(max(d, 0.) - d_p, 1e-6), 0., 1.)), t_p, inside);
+      let v = shadow_escape(ro, rd, t_in, t_out, tan_a); vis = min(vis, v); oc += 1. - v;
+      if (!inside) {
         if (vis <= 0.) { return vec3f(0.); }
-        t_in = -1.; oc += 1. - v; xc = -1.; x_p = 0.;
+        t_in = -1.; xc = -1.; x_p = 0.;
       }
+    }
+    if (!inside) {
       if (solid) {
         let x = d / (tan_a * t); res = min(res, x);
         if (x < 1. && t_f < 0.) { t_f = t_p; }
@@ -310,8 +315,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
       if (t >= sk.x && t < sk.y && xc >= 1.) { t = sk.y; run_close(&rs); }
     }
     if (t >= tmax) {
-      if (t_in >= 0.) { let v = shadow_escape(ro, rd, t_in, t_p, tan_a); vis = min(vis, v); oc += 1. - v; }
-      else if (xc >= 0. && xc < 1.) { oc += 1. - smoothstep(-1., 1., xc); }
+      if (t_in < 0. && xc >= 0. && xc < 1.) { oc += 1. - smoothstep(-1., 1., xc); }
       run_close(&rs); g_sub_sk = rs.b;
       return vec3f(min(smoothstep(-1., 1., res), vis), oc, t_f);
     }
@@ -349,31 +353,34 @@ const SH_SPLIT: f32 = .5;
 // (smoothstep(-1, 1, -e)). The opposite direction and the remaining neighbour fit the far edge of a bar narrower than
 // the disc the same way, and the open shares add. Distances only: the dynamic part is evaluated once per cross-section
 // and bounded below by 1-Lipschitz, ids are not read (an emitter in the cross-section counts as occluder).
-fn shadow_lat_d(q: vec3f, l: f32, dyn_m: f32) -> f32 {
-  var d = 1e9; if (!g_sh_dyn) { d = shadow_static_d(q); }
-  if (dyn_m - l <= d) { d = min(d, shadow_dyn(q).x); }
-  if (SH_COUNT) { g_sh_stat.y += 1.; }
-  return d;
-}
-// largest exit (units of r; 0: none found within the disc's rim) per direction in the cross-section at m
-fn shadow_exits(m: vec3f, e1: vec3f, e2: vec3f, r: f32) -> vec4f {
-  var dyn_m = 1e9; if (!g_sh_static) { dyn_m = shadow_dyn(m).x; }
-  var x = vec4f(0.);
-  for (var j = 0; j < 4; j++) {
-    let u = select(e1, e2, (j & 1) == 1) * select(1., -1., j >= 2);
-    let dr = shadow_lat_d(m + u * r, r, dyn_m);
-    if (dr < .001) { x[j] = 2.; continue; }
-    let dh = shadow_lat_d(m + u * (.5 * r), .5 * r, dyn_m);
-    x[j] = max(select(1. - dr / r, .5 - dh / r, dh >= .001), 1e-4);
-  }
-  return x;
-}
+// The samples share one loop and one call site of each field: with loops nested over the cross-sections and directions
+// this function is most of the compile time of every shader that marches shadows (NVIDIA on Direct3D 12).
 fn shadow_escape(ro: vec3f, rd: vec3f, t0: f32, t1: f32, tan_a: f32) -> f32 {
   let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(rd.y) > .9);
   let e1 = normalize(cross(rd, up)); let e2 = cross(rd, e1);
   let ta = mix(t0, t1, .25); let tb = mix(t0, t1, .75);
-  var x = shadow_exits(ro + rd * ta, e1, e2, tan_a * ta);
-  if (tb - ta > .002) { x = max(x, shadow_exits(ro + rd * tb, e1, e2, tan_a * tb)); }
+  // largest exit (units of the cone's radius r; 0: none found within the disc's rim) per direction
+  var x = vec4f(0.);
+  // per cross-section: the dynamic distance at its centre (k = -1), then per direction the rim (k even) and r/2 (odd)
+  let taps = select(9, 18, tb - ta > .002);
+  var dyn_m = 1e9; var dr = 0.;
+  for (var i = 0; i < taps; i++) {
+    let k = i % 9 - 1; let t = select(ta, tb, i >= 9); let r = tan_a * t;
+    let half = (k & 1) == 1;
+    if (k < 0) { dyn_m = 1e9; if (g_sh_static) { continue; } }
+    else if (half && dr < .001) { continue; }
+    let l = select(select(r, .5 * r, half), 0., k < 0);
+    let j = k >> 1u;
+    let q = ro + rd * t + select(e1, e2, (j & 1) == 1) * select(l, -l, j >= 2);
+    var d = 1e9; if (k >= 0 && !g_sh_dyn) { d = shadow_static_d(q); }
+    if (k < 0 || dyn_m - l <= d) { d = min(d, shadow_dyn(q).x); }
+    if (k < 0) { dyn_m = d; continue; }
+    if (SH_COUNT) { g_sh_stat.y += 1.; }
+    var e = 2.;
+    if (half) { e = max(select(1. - dr / r, .5 - d / r, d >= .001), 1e-4); }
+    else { dr = d; if (d >= .001) { continue; } }
+    x = max(x, select(vec4f(0.), vec4f(e), vec4i(j) == vec4i(0, 1, 2, 3)));
+  }
   // 1 / exit per direction (0: no exit within the rim)
   let w = select(1. / x, vec4f(0.), x >= vec4f(1.));
   // the best direction j, its better neighbour n (j + 1 or j + 3 mod 4); then the opposite edge from j + 2 and the

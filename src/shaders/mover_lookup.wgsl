@@ -24,41 +24,41 @@ fn mv_irr(m: i32, pl: vec3f, nl: vec3f, sh: bool, wr: ptr<function, f32>) -> vec
   return select(vec3f(0.), acc / ws, ws > 0.);
 }
 // Index of the active mover whose surface p (normal n) is on, else -1: the nearest scene_dynamic surface is within
-// max(.1 m, s), has the mover's material id, and its gradient agrees with n. dist = that distance.
-fn mover_index(p: vec3f, n: vec3f, dist: ptr<function, f32>) -> i32 {
-  *dist = 1e9; if (mu.a.y == 0u) { return -1; }
-  let dy = scene_dynamic(p); *dist = dy.x;
+// max(.1 m, s), has the mover's material id, and its gradient agrees with n. dy = scene_dynamic(p).
+fn mover_index(p: vec3f, n: vec3f, dy: ptr<function, vec2f>) -> i32 {
+  // the object at p, then its distance's slope: one call site of the field (compilers inline every call)
+  var m = -1; var g = vec3f(0.);
+  for (var i = -1; i < 6; i++) {
+    let ax = select(vec3f(0.), vec3f(.002), vec3i(i >> 1u) == vec3i(0, 1, 2)); let s = select(1., -1., (i & 1) == 1);
+    let d = scene_dynamic(p + ax * s);
+    if (i < 0) {
+      *dy = d; m = mover_of(d.y);
+      if (mu.a.y == 0u || m < 0 || d.x >= max(.1, mu.grid[m * MAXML].w)) { return -1; }
+    } else { g += select(vec3f(0.), vec3f(s * d.x), ax > vec3f(0.)); }
+  }
+  return select(-1, m, dot(g, n) > .7 * length(g));
+}
+// the mover with probes whose material id is id (-1: none)
+fn mover_of(id: f32) -> i32 {
   for (var m = 0; m < MAXM; m++) {
     if (m >= i32(mu.a.x)) { break; }
-    if (mu.info[m].y == 0 || abs(dy.y - mu.pos[m].w) > .5) { continue; }
-    if (dy.x >= max(.1, mu.grid[m * MAXML].w)) { return -1; }
-    let e = vec2f(.002, 0.);
-    let g = vec3f(scene_dynamic(p + e.xyy).x - scene_dynamic(p - e.xyy).x, scene_dynamic(p + e.yxy).x - scene_dynamic(p - e.yxy).x,
-                  scene_dynamic(p + e.yyx).x - scene_dynamic(p - e.yyx).x);
-    return select(-1, m, dot(g, n) > .7 * length(g));
+    if (mu.info[m].y != 0 && abs(id - mu.pos[m].w) <= .5) { return m; }
   }
   return -1;
 }
-fn mover_at(p: vec3f, n: vec3f) -> bool { var d: f32; return mover_index(p, n, &d) >= 0; }
+fn mover_at(p: vec3f, n: vec3f) -> bool { var d: vec2f; return mover_index(p, n, &d) >= 0; }
 // Points on a mover use its probes; with contact on, static points within range blend in its probes' SH irradiance.
 fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f {
   if (mu.a.y == 0u) { return E; }
-  var dist: f32; var wr: f32;
-  let m = mover_index(p, n, &dist);
-  if (m >= 0) {
-    let Rt = transpose(mu.rot[m]);
-    let Em = mv_irr(m, Rt * (p - mu.pos[m].xyz), Rt * n, false, &wr);
-    return mix(E, Em, clamp(wr / .1, 0., 1.));
+  var dy: vec2f; var wr: f32;
+  let on = mover_index(p, n, &dy); var m = on; var w = 1.;
+  if (on < 0) {
+    let range = mu.b.x;
+    if (mu.a.z == 0u || dy.x >= range) { return E; }
+    m = mover_of(dy.y); if (m < 0) { return E; }
+    w = 1. - smoothstep(0., range, dy.x);
   }
-  if (mu.a.z == 0u) { return E; }
-  let dy = scene_dynamic(p); let range = mu.b.x;
-  if (dy.x >= range) { return E; }
-  for (var k = 0; k < MAXM; k++) {
-    if (k >= i32(mu.a.x)) { break; }
-    if (mu.info[k].y == 0 || abs(dy.y - mu.pos[k].w) > .5) { continue; }
-    let Rt = transpose(mu.rot[k]);
-    let Em = mv_irr(k, Rt * (p - mu.pos[k].xyz), Rt * n, true, &wr);
-    return mix(E, Em, clamp(wr / .1, 0., 1.) * (1. - smoothstep(0., range, dy.x)));
-  }
-  return E;
+  let Rt = transpose(mu.rot[m]);
+  let Em = mv_irr(m, Rt * (p - mu.pos[m].xyz), Rt * n, on < 0, &wr);
+  return mix(E, Em, clamp(wr / .1, 0., 1.) * w);
 }

@@ -221,9 +221,13 @@ fn lobe_t_end(p: vec3f, rough: f32) -> f32 {
 // p alone, nothing traced (spec_half's fallback), and the march isn't compiled in
 const SPEC_TRACE: bool = true;
 fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
+  let lf = lobe_lf(rough); var L = vec3f(0.);
+  if (lf > -1.) { L = lobe_radiance(p, n, R, rough, lf); }
+  if (lf < 0.) { L = mix(L, irr_at(p, n, false) / PI, min(-lf, 1.)); }
+  return L;   // analytic lights beyond t_end are not included (direct_spec adds their highlights)
+}
+fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, lf: f32) -> vec3f {
   let a = rough * rough;
-  let lf = lobe_lf(rough);
-  if (lf <= -1.) { return irr_at(p, n, false) / PI; }
   // the ring stack at p and, across its band, the next (weight rp.y); in each the lobe's fractional level, its
   // merged radiance beyond blended between the two levels. Up to four (stack, level) terms through one lobe_beyond
   // call site (GPU compilers inline every call); one cone, to the blended end (lobe_t_end).
@@ -298,8 +302,7 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec3f {
       L = mix(L, lobe_hit(q, v), 1. - smoothstep(-1., 1., x));
     }
   }
-  if (lf < 0.) { L = mix(L, irr_at(p, n, false) / PI, -lf); }
-  return L;   // analytic lights beyond t_end are not included (direct_spec adds their highlights)
+  return L;
 }
 
 // ---- near-field indirect diffuse ("cascade -1", vu.near.x) ------------------------------------------------------
@@ -461,8 +464,17 @@ fn near_moving(p: vec3f, reach: f32) -> bool {
 fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   // pixels on moving objects use the probes (mover_at; the near trace's misses read level-1 probes, which
   // floating objects don't have), and so do dynamic objects without mover probes (see README).
-  if (vu.near.x == 0u || nls() < 2 || mover_at(p, n) || scene_dynamic(p).x < .01) { return irr_at(pn, n, true); }
-  if (vu.near.x == 2u) { return irr_at(pn, n, true) * sdf_ao(pn, n); }
+  var dy: vec2f;
+  let probes = vu.near.x == 0u || nls() < 2 || mover_index(p, n, &dy) >= 0 || dy.x < .01;
+  var R = vec3f(0.); var cov = 0.;
+  if (!probes && vu.near.x != 2u) { R = near_estimate(p, pn, n, &cov); }
+  // where few probes face the surface the near estimate's merged terms are partly missing: blend toward irr_at
+  if (cov < 1.) { R = mix(irr_at(pn, n, true), R, cov); }
+  if (!probes && vu.near.x == 2u) { R *= sdf_ao(pn, n); }
+  return max(R, vec3f(0.));
+}
+// the near field's estimate at the pixel, and the coverage of its merged terms' probes
+fn near_estimate(p: vec3f, pn: vec3f, n: vec3f, cover: ptr<function, f32>) -> vec3f {
   var occ: f32;
   var U = vec3f(0.); var cov = 1.;   // open merged irradiance, and its probes' coverage (near_open)
   // across a ring band both stacks' near levels, crossfaded; the trace reaches the farther one's start
@@ -516,10 +528,8 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   E = mix(H, E, 1. / cnt);
   // a live pixel's estimate is this frame's: the next frame takes it as history only if nothing moved in reach since
   g_hist = vec4f(E, floor(length(p - frame.eye.xyz) * 1024. + .5) * 32. + cnt);
-  // where few probes face the surface the near estimate's merged terms are partly missing: blend toward irr_at
-  var R = U + E;
-  if (cov < 1.) { R = mix(irr_at(pn, n, true), R, cov); }
-  return max(R, vec3f(0.));
+  *cover = cov;
+  return U + E;
 }
 
 // Pipeline specialization (one pipeline per DBG x PRIMARY x REFL_MED): the viewer rewrites these three lines.
