@@ -41,8 +41,8 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 - **Irradiance** is integrated per probe from cascade 0 (cosine irradiance about the probe normal + L1 SH for
   arbitrary normals). Pixels interpolate nearby probes with normal-similarity and plane weights.
 - **Near field.** The pixel is cascade −1 over [0, start_1): level 1's merged radiance as if nothing were nearer
-  (per pixel, without noise), plus a contact term traced at a fixed number of points per frame on a pixel grid, before
-  the view pass, which spreads them over each surface. It accumulates through reprojection, with history clipped to the
+  plus a contact term, both found at a fixed number of points per frame on a pixel grid and averaged over each surface
+  there, before the view pass, which interpolates them. The estimate accumulates through reprojection, with history clipped to the
   neighbourhood's spread so it doesn't ghost.
 - **Geometry** is a signed distance field: glTF scenes are composited into a camera-centred sparse clipmap from
   per-part brick fields baked ahead of time; the analytic furnace test is traced exactly. Primary visibility for
@@ -422,7 +422,7 @@ picks a phase.
   point's static and dynamic distances share one level search (`field_at`), and what is known of a hit is passed on, not
   read again. The mesh movers' fields are left out of the marches where the clipmap holds the movers
   (`MOVERS_IN_CLIP`). A pass that only reads another's result doesn't carry its code: the near trace, which shades its
-  hits, has a pipeline of its own (`near_main`). To time a change,
+  hits, has a pipeline of its own (`near_main`), and so has the filter of its points (`near_filter_main`). To time a change,
   compare the CPU time of compiles, which other work on the machine distorts much less than their duration. The view pipeline is specialized per
   (debug view, primary mode) and compiled on first use, as are the reference views' and the probe overlay's passes
   (`Pipe::lazy`). Natively each module is compacted to what its entry points reach before the driver compiles it, and

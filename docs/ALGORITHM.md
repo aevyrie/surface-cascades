@@ -283,8 +283,7 @@ its own normal, scaled to the pixel normal by the ratio of its L1-SH irradiance 
 the probe weights of the irradiance lookup. Each of the N cosine rays that hits within t_k replaces the merged
 radiance in its direction with the hit's, so one interval partition is counted once. The merged radiance the hits
 remove is capped at U: they sample part of the hemisphere U integrates, and where the probes' normals differ from the
-pixel's (a corner) U's L1-SH transfer can read below the hits' texels. U is evaluated per pixel
-without noise; only the contact term is stochastic and reprojected. Where the level-k probes facing the pixel carry
+pixel's (a corner) U's L1-SH transfer can read below the hits' texels. Where the level-k probes facing the pixel carry
 under a tenth of the trilinear weight of the cell's probes (an outward face whose cell's probes all face elsewhere,
 a contact cell whose probes sit under an object), U and the hits' merged radiance fade to the probes in front of
 the surface, by trilinear weight; with none
@@ -297,15 +296,24 @@ before the view pass, from this frame's G-buffer, at a fixed number of points pe
 whatever moves (setting `contactDetail`; high, the default: 256,000; medium: 113,800): the pixels of a grid of stride
 s = max(2, √(pixels / points)), and nothing in it changes from frame to
 frame, so a still view's contact term is the same every frame. The points repeat 9 ray patterns over 3×3 tiles, together a
-stratified set of 9 times the rays. A pixel reads the 4×4 points around it through a box three cells wide centred on it
-(weights 1 − f, 1, 1, f along each axis), which weighs every pattern alike wherever the pixel lies: on one surface all
-pixels average the same directions, and no pattern shows. Only the points on its surface count (within its tangent
-plane and a pixel footprint scaled by s, normals within 37°).
-Where none is, a part narrower than the grid, it takes the nearest point within t_k that faces its way
-(normals within 60°).
+stratified set of 9 times the rays. Each point reads the level-k probes (U and the L_k its hits remove) not at its own
+place but up to half a cell away along the surface, each pattern at its own offset, or as far as a ray along the surface
+gets, so not past a wall. Normalised over the few probes that face the surface, the trilinear weights jump from cell to
+cell, and on the face between two cells they leave everything to the probes in that face, however little those face
+the surface: read in one place, that is a line along every such face on a small object, in the colour of what is
+beside it. The 9 offsets stratify a cell's extent, so their mean reads the probes through the weights spread over a cell.
 
-The contact term accumulates in a reprojected history, except at a pixel with a moving object within its trace's
-reach, at this frame's pose or the last frame's: its contact term is that frame's alone, as history describes the pose
+`near_filter_main` averages E over the points around each point by a tent 3 points wide each way (weights 1, 2, 3, 2, 1
+along each axis), and a pixel interpolates the 4 filtered points around it. A pattern comes back every third point, so
+under a tent of that width it is interpolated linearly and all patterns weigh alike everywhere: neither a pattern nor
+its places show. A narrower box that also weighs them alike holds each pattern's value over two points of every three
+and shows a contact shadow's edge as steps. Only the points on the same surface count (within its tangent
+plane and a pixel footprint scaled by s, fading out to nothing at normals 37° apart), and each by the share of its trilinear weight whose probes
+face the surface. Where no point is on the pixel's surface, a part narrower than the grid, it takes the nearest within
+t_k that faces its way (normals within 60°), and where there is none the probes' irradiance.
+
+E accumulates in a reprojected history, except at a pixel with a moving object within its trace's
+reach, at this frame's pose or the last frame's: its estimate is that frame's alone, as history describes the pose
 it was traced at, and next to a moving object would trail it (a contact shadow left where a foot was, a lit patch where
 it now is). The
 test is a lower bound on the object's distance at either pose: each mover that moved carries a bound on how far any
@@ -313,10 +321,11 @@ of its points moved since the last frame (its sphere centre's step plus the rota
 radius), subtracted from its bounding sphere's distance.
 
 - **E6, estimator noise.** The contact term is an average over 9 N fixed directions (36 at the default 4 rays per point):
-  the edge of a near occluder's shadow has that many faint steps. Beside an edge, where some of the box's points lie on
+  the edge of a near occluder's shadow has that many faint steps, each a ramp 6 s pixels wide. Beside an edge, where some of the tent's points lie on
   another surface, the patterns no longer weigh alike and a trace of the 3 s pixel tile can show; history averages it as
   the view moves, trading it for lag (E7), and next to a moving object it stays.
-- **E6b, contact blur.** The box spreads the contact term over 3 s pixels of its surface: a contact shadow is that much
+- **E6b, contact blur.** The tent and the interpolation spread the estimate over up to 6 s pixels of its surface (a
+  standard deviation of 1.2 s): a contact shadow is that much
   wider, and lighter at its line, than the traced one (s = 2 at 1280×800; medium: 3).
 
 ### Coarse probes' near fields
@@ -462,7 +471,7 @@ alternates between the two surfaces, so a depth test would restart exactly the p
 image.
 
 TAA is antialiasing only. The GI estimate feeds it already denoised and fixed in time: probes are per-pixel
-noise-free, and the near field's contact term is traced in fixed patterns, with its own reprojected
+noise-free, and the near field is traced in fixed patterns, with its own reprojected
 history and clip (E6). Debug views show the samples without TAA.
 The reference traces each pixel with positions uniform over its area (the same box filter; Cycles references use a
 box filter of width 1), and `tools/qgate.py` compares RC and reference over the same footprint: the RC image
