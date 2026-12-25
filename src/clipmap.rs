@@ -454,7 +454,7 @@ impl FieldGpu {
                     pend: vec![false; (NB * NB * NB) as usize],
                 })
                 .collect();
-            s.uni.clip = [nl as f32, NB as f32, cfg.movers_in_clip as u32 as f32, CAP];
+            s.uni.clip = [nl as f32, NB as f32, 0.0, CAP];
             s.uni.clip_dense = [1.0 / DENSE as f32, 1.0 / DENSE as f32, 1.0 / (DENSE as usize * nl) as f32, DENSE as f32];
             // the pool: the cap's slots in whole layers of POOL_XY² (at most the 3D texture's depth)
             let lim = device.limits().max_texture_dimension_3d;

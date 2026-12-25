@@ -2,7 +2,7 @@
 // (sdf_mesh_movers). Group-0 bindings 15-17 (1×1 dummies when the scene has no fields).
 struct SdfU {
   clip_lv: array<vec4f, 8>,   // clipmap level: voxel h, window origin (world voxels, a multiple of the brick)
-  clip: vec4f,                // levels, bricks per window axis, movers in the clipmap (1/0), cap (voxels)
+  clip: vec4f,                // levels, bricks per window axis, -, cap (voxels)
   clip_pool: vec4f,           // brick pool (sdf_clip.wgsl): 1 / texels per axis
   clip_dense: vec4f,          // dense samples (sdf_clip.wgsl): 1 / texels per axis, samples per window axis
   f_off: vec4i,               // data offsets (vec4 units): instances, fields; the brick pool's slots along x, y
@@ -98,15 +98,16 @@ fn inst_local(i: i32, p: vec3f, q: ptr<function, vec3f>, mover: ptr<function, bo
 
 // Mesh movers, evaluated directly from their fields (scene WGSL calls this in scene_dynamic). With the
 // movers in the clipmap, the clipmap provider (sdf_clip.wgsl clip_dyn) sets sdf_in_map: it reads them there.
+// MOVERS_IN_CLIP: the clipmap holds the movers (solver.rs Prelude sets it).
+const MOVERS_IN_CLIP: bool = false;
 var<private> sdf_in_map: bool = false;
 // sdf_movers_solid: only the movers that occlude (not the direct lights, which shadow marches step through)
 var<private> sdf_movers_solid: bool = false;
 fn sdf_mesh_movers(p: vec3f) -> vec2f {
   var r = vec2f(1e9, -1.);
-  // movers in the clipmap are already in map()'s static part
-  let n = select(su.mv_n.x, 0u, sdf_in_map && su.clip.z != 0.);
+  if (MOVERS_IN_CLIP && sdf_in_map) { return r; }
   for (var i = 0u; i < 8u; i++) {
-    if (i >= n) { break; }
+    if (i >= su.mv_n.x) { break; }
     let S = su.mv[5u * i + 3u]; let M = su.mv[5u * i + 4u];
     if (S.w < 0. || (sdf_movers_solid && M.z != 0.)) { continue; }
     let ds = length(p - S.xyz) - S.w;

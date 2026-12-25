@@ -165,15 +165,16 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
 // over the near field's interval (lobe_lo), whose occluders cover their share of level c's radiance; lobes wider than
 // level 0's texel fade to irradiance. Hits and the cone's occluders keep is_direct_light emission: lights within the
 // traced interval reflect through the cone, and direct_spec gives the highlights of those beyond it (lobe_far).
-fn lobe_hit(q: vec3f, rd: vec3f) -> vec3f {
-  let mat = material(q, hit_id(q, rd));
+// (nq, f: the field's normal and values at the hit)
+fn lobe_hit(q: vec3f, rd: vec3f, nq: vec3f, f: FieldAt) -> vec3f {
+  let mat = material(q, hit_id(q, rd, f));
   var L = mat.em;
   if (dot(mat.alb, mat.alb) > 0.) {
     // direct light and bounce at the hit from one read of the probes (lookup.wgsl hit_light): the bounce as probe-ray
     // hits take it, the direct light the probes' stored light (g_hit_stored)
-    let nq = calc_n(q); let qn = q + nq * .01;
+    let qn = q + nq * .01;
     g_hit_stored = true;
-    let hl = hit_light(q, nq, true, false);
+    let hl = hit_light(q, nq, on_rigid_mover(f), true, false);
     g_hit_stored = false;
     L += mat.alb * (1. - mat.metal * .5) / PI * (mover_irr(qn, nq, hl.b) + hl.d);
   }
@@ -298,8 +299,14 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, lf: f32) -> vec3f {
     for (var j = 0; j < 2; j++) {
       let x = select(xf, xb, j == 0); if (x >= 1.) { continue; }
       var q = ro + R * select(tf, tb, j == 0); let dq = select(df, db, j == 0); var v = R;
-      if (dq > 0.) { let nq = calc_n(q); q -= nq * dq; v = -nq; }
-      L = mix(L, lobe_hit(q, v), 1. - smoothstep(-1., 1., x));
+      // the field at the hit; a near miss is first moved onto the surface it passed (one call site of the field)
+      var nq: vec3f; var f: FieldAt;
+      for (var k = 0; k < 2; k++) {
+        f = field_at(q); nq = hit_normal(q, f.s.x, f.d.x);
+        if (k == 1 || dq <= 0.) { break; }
+        q -= nq * dq; v = -nq;
+      }
+      L = mix(L, lobe_hit(q, v, nq, f), 1. - smoothstep(-1., 1., x));
     }
   }
   return L;
@@ -317,14 +324,14 @@ var<private> g_px: vec2f;
 fn ign(px: vec2f) -> f32 { return fract(52.9829189 * fract(dot(px, vec2f(.06711056, .00583715)))); }
 // A near-trace hit's radiance: emission, or its albedo (hit_albedo) over the light reaching it. That light only feeds the pixel's
 // indirect light, as at a probe ray's hit, so its direct part reads the probes' cached shadow factors instead of
-// marching (lookup.wgsl hit_direct).
+// marching (lookup.wgsl hit_light).
 fn near_hit_radiance(q: vec3f, rd: vec3f) -> vec3f {
-  let ms = map_static(q); let md = scene_dynamic(q); let m = op_u(ms, md); let mat = material(q, hit_id(q, rd));
+  let f = field_at(q); let m = op_u(f.s, f.d); let mat = material(q, hit_id(q, rd, f));
   var L = select(mat.em, vec3f(0.), is_direct_light(m.y));
   if (dot(mat.alb, mat.alb) > 0.) {
     // direct light and bounce from one read of the probes (lookup.wgsl hit_light)
-    let nq = hit_normal(q, ms.x, md.x); var E = vec3f(0.);
-    let hl = hit_light(q, nq, (VSKIP & 8u) == 0u, false);
+    let nq = hit_normal(q, f.s.x, f.d.x); var E = vec3f(0.);
+    let hl = hit_light(q, nq, on_rigid_mover(f), (VSKIP & 8u) == 0u, false);
     if ((VSKIP & 4u) == 0u) { E += hl.d; }
     if ((VSKIP & 8u) == 0u) { E += mover_irr(q + nq * .01, nq, hl.b); }
     L += hit_albedo(mat, nq, rd) / PI * E;
@@ -633,7 +640,7 @@ fn direct_px(p: vec3f, n: vec3f) -> vec3f {
     }
     // the weak lights left take the probes' factors (light_weak)
     let wk = light_weak(p, n) & ~g_vis_use;
-    if (VIS_CACHE && wk != 0u && !on_rigid_mover(p)) {
+    if (VIS_CACHE && wk != 0u && !on_rigid_mover(field_at(p))) {
       let f = probe_factors(p + n * px_lift(), n);
       if (g_pf_ok) {
         for (var i = 0u; i < S_SLOTS; i++) {
@@ -853,7 +860,7 @@ fn dl_fill(px: vec2u, p: vec3f, n: vec3f) -> u32 {
 // cell knows them (the corners lie on surfaces facing away from them: a sliver beside an edge, the last rows of the
 // screen). False where there is none, or no probe factor to use.
 fn dl_unknown(p: vec3f, n: vec3f, m: u32) -> bool {
-  if (!VIS_CACHE || m == 0u || on_rigid_mover(p)) { return false; }
+  if (!VIS_CACHE || m == 0u || on_rigid_mover(field_at(p))) { return false; }
   let f = probe_factors(p + n * px_lift(), n);
   if (!g_pf_ok) { return false; }
   var vin = g_vis_in;

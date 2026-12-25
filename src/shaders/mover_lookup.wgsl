@@ -1,6 +1,6 @@
 // Viewer-side mover lookups; replaces the stub in lookup.wgsl for the viewer only.
 // Irradiance at local point pl / normal nl from mover m's probes of the level it is read at (mv_lv). sh=false: like
-// irr_lv (cosine irradiance about the probe normal, normal-similarity² × trilinear × plane test); sh=true: L1 SH at nl,
+// probe_read (cosine irradiance about the probe normal, normal-similarity² × trilinear × plane test); sh=true: L1 SH at nl,
 // trilinear × front-of-point. Buried probes (mover_irr.wgsl) are skipped.
 fn mv_irr(m: i32, pl: vec3f, nl: vec3f, sh: bool, wr: ptr<function, f32>) -> vec3f {
   let lv = mv_lv(m); let G = mu.grid[m * MAXML + lv]; let s = G.w;

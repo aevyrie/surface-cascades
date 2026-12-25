@@ -34,6 +34,8 @@ pub struct Prelude {
     pub fixed: bool,
     /// the scene's rect lights (Scene::rects)
     pub rects: usize,
+    /// the clipmap holds the mesh movers (sdf_clip.wgsl clip_mv; not with `--sdf-movers direct`)
+    pub movers_in_clip: bool,
 }
 
 impl Prelude {
@@ -78,6 +80,7 @@ impl Prelude {
     }
     pub fn text(&self) -> String {
         let s = [&*src("common.wgsl"), &src("entries.wgsl"), &src("fields.wgsl"), &src("scene_lib.wgsl"), self.scene, &src(self.sdf), &src("mover_common.wgsl"), &src("lookup.wgsl")].join("\n");
+        let s = s.replace("const MOVERS_IN_CLIP: bool = false;", &format!("const MOVERS_IN_CLIP: bool = {};", self.movers_in_clip));
         let s = s.replace("const VIS_CACHE: bool = true;", &format!("const VIS_CACHE: bool = {};", self.vis_cache()));
         // the passes' per-slot arrays hold the scene's slots only (common.wgsl SCENE_RECTS): its rect lights rounded up to 4
         let tier = (self.rects.div_ceil(4) * 4).clamp(4, MAX_RECTS);
@@ -181,7 +184,7 @@ pub fn cascade_info(scene: &Scene, levels: &[Level], nls: usize) -> Vec<CascadeI
 }
 
 pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet) -> SolverInit {
-    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, fixed: sdf.fixed, rects: scene.rects };
+    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, fixed: sdf.fixed, rects: scene.rects, movers_in_clip: sdf.fields.as_ref().and_then(|f| f.clip.as_ref()).is_some_and(|c| c.movers_in_clip) };
     let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
     let levels: Vec<Level> = (0..rings.entries.len()).map(|e| rings.level(e)).collect();
     let levels = &levels;
@@ -1624,7 +1627,7 @@ mod tests {
     fn vis_cache_unless_the_static_sdf_is_animated() {
         let fixed = "fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
-        let p = |scene, sdf, fixed| Prelude { scene, sdf, fixed, rects: 0 }.vis_cache();
+        let p = |scene, sdf, fixed| Prelude { scene, sdf, fixed, rects: 0, movers_in_clip: false }.vis_cache();
         assert!(p(fixed, "sdf_analytic.wgsl", true));
         assert!(!p(moving, "sdf_analytic.wgsl", true));
         assert!(p(fixed, "sdf_clip.wgsl", true));
@@ -1637,7 +1640,7 @@ mod tests {
     fn dynamic_sdf_reading_the_frame_counts_as_moving() {
         let still = "fn scene_static(p: vec3f) -> vec2f { return vec2f(frame.time, 0.); }\nfn scene_dynamic(p: vec3f) -> vec2f { return vec2f(1e9, -1.); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(1., 0.); }\nfn scene_dynamic(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
-        let p = |scene| Prelude { scene, sdf: "sdf_analytic.wgsl", fixed: true, rects: 0 }.dynamic_animated();
+        let p = |scene| Prelude { scene, sdf: "sdf_analytic.wgsl", fixed: true, rects: 0, movers_in_clip: false }.dynamic_animated();
         assert!(!p(still));
         assert!(p(moving));
     }

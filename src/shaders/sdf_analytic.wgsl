@@ -21,16 +21,22 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
 // Soft-shadow helpers: static distance without its material id, dynamic (d, id), and how
 // far the long open-space steps may trust the distance.
 fn shadow_static_d(p: vec3f) -> f32 { return scene_static(p).x; }
-// the same at the point p = o + r t of a march (sdf_clip.wgsl keeps its level in sp)
-fn shadow_static_d_ray(p: vec3f, o: vec3f, r: vec3f, t: f32, sp: ptr<function, vec3f>) -> f32 { return scene_static(p).x; }
+// the shadow march's reads of a point's parts at its level (sdf_clip.wgsl; the exact field has one)
+fn march_level(p: vec3f, o: vec3f, r: vec3f, t: f32, on_ray: bool, sp: ptr<function, vec3f>) -> i32 { return 0; }
+fn march_static(p: vec3f, L: i32) -> f32 { return scene_static(p).x; }
+fn march_dyn(p: vec3f, L: i32) -> vec2f { return scene_dynamic(p); }
+fn march_static_id(p: vec3f, L: i32, d: f32) -> f32 { return scene_static(p).y; }
 const SH_LIP: f32 = 1.;
 fn shadow_dyn(p: vec3f) -> vec2f { return scene_dynamic(p); }
 // material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
 fn shadow_static_id(p: vec3f) -> f32 { return scene_static(p).y; }
 fn shadow_static_id_d(p: vec3f, d: f32) -> f32 { return scene_static(p).y; }   // d: the static distance at p
 
-// material id at a ray hit (the surface the ray meets): the exact field's id near surfaces is that already
-fn hit_id(p: vec3f, rd: vec3f) -> f32 { return map(p).y; }
+// The field at a point: its static and dynamic (distance, material id)
+struct FieldAt { s: vec2f, d: vec2f }
+fn field_at(p: vec3f) -> FieldAt { return FieldAt(scene_static(p), scene_dynamic(p)); }
+// material id at a ray hit (the surface the ray meets), f the field there: the exact field's id near surfaces is that already
+fn hit_id(p: vec3f, rd: vec3f, f: FieldAt) -> f32 { return op_u(f.s, f.d).y; }
 // Near-trace hits: the static part of map() (d, id), and the normal given the static and dynamic distances at p.
 // When the dynamic SDF (1-Lipschitz) clears the stencil, min(static, dynamic) = static at every tap: static-only taps
 // give exactly calc_n's normal without evaluating scene_dynamic six times.
