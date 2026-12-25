@@ -775,9 +775,10 @@ fn vis_level_end(acc: array<vec4f, VIS_ACC>, ws: f32, wt: f32, rest: ptr<functio
   *rest -= a;
 }
 // Direct light at a probe-ray hit: every light evaluated at the hit, its shadow factor interpolated from the probes'
-// cached visibility (light_vis.wgsl, probe_factors) instead of marched. Where no probe covers the hit it marches every
-// light, and so does a hit on a rigid moving object (`mover`: on_rigid_mover): the world's probes sit on the static surfaces, whose shadow says
-// nothing of a mover's (a sunlit card turning in a dark room is in the shadow of every probe around it). With
+// cached visibility (light_vis.wgsl, probe_factors) instead of marched. A hit on a rigid moving object (`mover`:
+// on_rigid_mover) takes them from the object's own probes (mover_factors): the world's probes sit on the static surfaces,
+// whose shadow says nothing of a mover's (a sunlit card turning in a dark room is in the shadow of every probe around
+// it). Where no probe covers the hit it marches every light. With
 // `bounce` also the irradiance irr_terms(p + n * .01, n, false, base) gives there (HitLight.b), from the same read of the probes (probe_read).
 // One direct_light_m call site (GPU compilers inline every call).
 // With g_hit_stored the direct light is the probes' stored light (light_vis.wgsl: each probe's lights at its own
@@ -787,9 +788,11 @@ var<private> g_hit_stored: bool = false;
 fn hit_light(p: vec3f, n: vec3f, mover: bool, bounce: bool, base: bool) -> HitLight {
   g_vis_use = 0u;
   let dir = VIS_CACHE && frame.direct != 0u && !mover;
-  let f = probe_read(p + n * .01, n, dir, bounce, base, false);
-  if (g_hit_stored && g_pf_ok) { return HitLight(g_pf_ed, g_pf_irr); }
-  if (g_pf_ok) { g_vis_in = f; g_vis_use = ALL_SLOTS; }
+  // (the factors go straight to g_vis_in: DXC loses them through a local that is assigned again)
+  g_vis_in = probe_read(p + n * .01, n, dir, bounce, base, false);
+  if (mover && VIS_CACHE && frame.direct != 0u) { g_vis_in = mover_factors(p + n * .01, n); }
+  if (!mover && g_hit_stored && g_pf_ok) { return HitLight(g_pf_ed, g_pf_irr); }
+  if (g_pf_ok) { g_vis_use = ALL_SLOTS; }
   let R = direct_light_m(p, n, SH_LIFT, ALL_SLOTS);
   g_vis_use = 0u;
   return HitLight(R, g_pf_irr);
@@ -1016,5 +1019,6 @@ fn near_open(lv: i32, p: vec3f, n: vec3f) -> vec4f {
   return vec4f(near_mix(aa, wa, ab, wb, wt), near_cov(wa, wb, wt));
 }
 
-// MOVER_STUB: identity in every solver pass; the viewer swaps in shaders/mover_lookup.wgsl (movers.rs).
+// MOVER_STUB: no mover probes; the passes that read them swap in shaders/mover_lookup.wgsl (movers.rs).
 fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f { return E; }
+fn mover_factors(p: vec3f, n: vec3f) -> Words { g_pf_ok = false; return Words(); }

@@ -106,11 +106,12 @@ const VIS_SMASK: i32 = VIS_STATIC + 1;
 const VIS_SFAC: i32 = VIS_SMASK + 1;
 const VIS_EDIR: i32 = VIS_SFAC + i32(SLOT_WORDS);
 const VIS_WORDS: i32 = VIS_EDIR + 2;
-// Then, up to lvl.num.w, two words per mover (mv_mark_at): the LOD frames its probes were last read for a visible pixel
-// (g_mark 1) and at a hit of a probe such a pixel read (g_mark 2; movers.rs schedule).
+// The mover probes' words follow the world probes': mover probe i (mover_common.wgsl) is k = lvl.num.y + i, lvl.a[0].y of
+// them. Then, up to lvl.num.w, two words per mover (mv_mark_at): the LOD frames its probes were last read for a visible
+// pixel (g_mark 1) and at a hit of a probe such a pixel read (g_mark 2; movers.rs schedule).
 const MV_MARK_WORDS: i32 = 16;
 fn mv_mark_at(m: i32, c: i32) -> i32 { return lvl.num.w - MV_MARK_WORDS + 2 * m + c; }
-fn vis_at(k: i32, j: i32) -> i32 { return lvl.num.w - MV_MARK_WORDS - VIS_WORDS * (lvl.a[0].w - k) + j; }
+fn vis_at(k: i32, j: i32) -> i32 { return lvl.num.w - MV_MARK_WORDS - VIS_WORDS * (lvl.a[0].w + lvl.a[0].y - k) + j; }
 @group(0) @binding(18) var<storage, read_write> g_need: array<u32>;   // [0, lvl.num.w): need stamps; then the cell index (g_index)
 var<private> g_mark: u32 = 0u;
 // cascade pass: count reads, and reads of probes that changed since the reader's slice last updated (g_since, the

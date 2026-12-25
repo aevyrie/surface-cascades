@@ -22,7 +22,8 @@
 // position, below its surface's horizon too (direct_light_m with g_vis_all), movers included, for probes read at
 // hits within VIS_HOLD frames, the static and the dynamic lights apart (solver.rs vis_stamps): a moving light costs a
 // refresh of its own factor, every frame. A static light's factor is marched when a probe comes to be read, and again
-// when a moving object moves within reach of its cones (vis_need). Where at a full refresh the moving objects that occlude are proved clear of its cones (vis_clear), its march reads the static field only: the factor then depends
+// when a moving object moves within reach of its cones (vis_need). A mover's own probes (movers.rs) keep factors the same
+// way, for hits on the mover, marched again whenever it moves. Where at a full refresh the moving objects that occlude are proved clear of its cones (vis_clear), its march reads the static field only: the factor then depends
 // only on the probe's slot, the light and the static field, none of which changed while the cache stays current, so a
 // factor marched that way (bit i of vis_at(k, VIS_STATIC)) is kept as long as they stay clear, and marched again only once
 // one comes within reach. While no moving geometry changed since a probe's last refresh (frame.static_lights.y, the
@@ -203,12 +204,18 @@ struct VisIn { x: u32, y: u32, z: u32, n: u32, k: array<u32> }
 @group(1) @binding(0) var<storage, read_write> vq_out: VisOut;
 @group(1) @binding(1) var<storage, read> vq: VisIn;
 
-// Probe k's position and normal. ok false: a free ring slot (no normal: it keeps the words of the probe it last held,
-// ring_reset.wgsl).
-struct VisProbe { P: vec3f, nrm: vec3f, ok: bool }
+// Probe k's position and normal: a world probe's (0 .. lvl.num.y), then a mover probe's at the mover's pose this frame.
+// ok false: a free ring slot (no normal: it keeps the words of the probe it last held, ring_reset.wgsl), or a mover
+// probe no hit reads (a mover switched off, a level it isn't read at, a buried probe). mv: its mover, -1 for the world's.
+struct VisProbe { P: vec3f, nrm: vec3f, mv: i32, ok: bool }
 fn vis_point(k: i32) -> VisProbe {
-  let nrm = g_pn[lvl.num.y + k].xyz;
-  return VisProbe(g_pn[k].xyz, nrm, dot(nrm, nrm) > 0.);
+  if (k < lvl.num.y) {
+    let nrm = g_pn[lvl.num.y + k].xyz;
+    return VisProbe(g_pn[k].xyz, nrm, -1, dot(nrm, nrm) > 0.);
+  }
+  let i = k - lvl.num.y; let p = mv_loc(2 * i); let n = mv_loc(2 * i + 1); let m = i32(p.w + .5);
+  let ok = mu.a.y != 0u && mu.info[m].y != 0 && i32(n.w + .5) == mv_lv(m) && mv_dat(i, 0).w <= .5;
+  return VisProbe(mu.pos[m].xyz + mu.rot[m] * p.xyz, normalize(mu.rot[m] * n.xyz), m, ok);
 }
 // What probe k needs this frame:
 // - stale: the lights whose blocked bits to test (base probes). Tested once, then again after a light moves if a visible
@@ -219,7 +226,8 @@ fn vis_point(k: i32) -> VisProbe {
 //   else changes a factor, and this frame's check keeps all of them current.
 // - due: a full refresh, for a probe not checked last frame (new, or read again), or whose lights changed set (cur
 //   false), or where geometry moves other than as su.mv lists (frame.static_lights.z). New probes spread it over
-//   VIS_PERIOD frames, hits reading coarser levels meanwhile.
+//   VIS_PERIOD frames, hits reading coarser levels meanwhile. The factors kept from before (cur) hold for the static
+//   field at the probe's position, so a mover's probes keep none across a move or a gap.
 struct VisNeed { stale: u32, m: u32, sw: u32, due: bool, cur: bool, tracked: bool }
 fn vis_static_light(i: u32) -> bool {
   return !((frame.num_rects.y & (1u << i)) != 0u || (i >= min(frame.num_lights, MAX_LIGHTS) && i < 8u) || i >= n_slots()
@@ -227,7 +235,7 @@ fn vis_static_light(i: u32) -> bool {
 }
 fn vis_need(k: i32, q: VisProbe) -> VisNeed {
   var r = VisNeed(0u, 0u, 0u, false, false, false);
-  let F = u32(frame.sun_col.w);
+  let F = u32(frame.sun_col.w); let world = q.mv < 0;
   let recent = !(frame.lod2.x > 0.) || u32(frame.lod2.w) <= VIS_HOLD;
   if (k < lvx.st.z) {
     let st = g_need[vis_at(k, 0)];
@@ -237,11 +245,12 @@ fn vis_need(k: i32, q: VisProbe) -> VisNeed {
       for (var i = 0u; i < S_SLOTS; i++) { if (i < n_slots() && vis_moved(i) > st) { r.stale |= 1u << i; } }
     }
   }
-  if (!(recent || g_need[vis_at(k, 3)] + VIS_HOLD >= F) || frame.direct == 0u) { return r; }
+  if (!((recent && world) || g_need[vis_at(k, 3)] + VIS_HOLD >= F) || frame.direct == 0u) { return r; }
   let sf = g_need[vis_at(k, 1)]; let last = sf != 0u && sf + 1u >= F;
   r.cur = sf >= max(frame.num_rects.z, 1u);
+  if (!world) { r.cur = r.cur && last && (mu.a.w & (1u << u32(q.mv))) == 0u; }
   r.tracked = r.cur && last && frame.static_lights.z == 0u;
-  r.due = !r.tracked && ((u32(k) + F) % VIS_PERIOD == 0u || (sf != 0u && !r.cur));
+  r.due = !r.tracked && (!world || (u32(k) + F) % VIS_PERIOD == 0u || (sf != 0u && !r.cur));
   if (!r.due && r.cur && movers_moved()) {
     for (var i = 0u; i < S_SLOTS; i++) { if (vis_static_light(i) && vis_moved_reach(q.P, q.nrm, i)) { r.sw |= 1u << i; } }
   }
@@ -252,7 +261,7 @@ fn vis_need(k: i32, q: VisProbe) -> VisNeed {
 @compute @workgroup_size(64)
 fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let k = i32(flat_id(gid, nwg));
-  if (k >= lvl.num.y) { return; }
+  if (k >= lvl.num.y + lvl.a[0].y) { return; }
   let q = vis_point(k); if (!q.ok) { return; }
   let r = vis_need(k, q);
   if (r.stale == 0u && r.m == 0u && !r.due) {

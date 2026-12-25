@@ -269,7 +269,8 @@ pub fn mover_texels(gi_ms: f64) -> u64 {
 const MAXST: usize = crate::rings::MAX_STACKS;
 
 /// common.wgsl `Levels` (binding 9): counts and bounds. Its layout is part of the reference tracer's cache key, so it
-/// keeps 8 level rows; only a[0] is read, as the probes with light visibility words (vis_at): (r, 0, 0, every probe).
+/// keeps 8 level rows; only a[0] is read, as the probes with light visibility words (vis_at): (r, every mover probe, 0, every
+/// world probe).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LevelsUniform {
@@ -687,13 +688,14 @@ impl Solver {
             index_all.extend_from_slice(&m.cells);
         }
         // need stamps (4 per probe, read back by lod.rs, then 4 per probe slice, cascade.wgsl), the light visibility cache's words
-        // per probe (common.wgsl vis_at), the movers' read stamps (mv_mark_at) and the cell index in one buffer
+        // per world and mover probe (common.wgsl vis_at), the movers' read stamps (mv_mark_at) and the cell index in one buffer
         // (common.wgsl g_need): one storage binding fewer, so the cascade pass stays within WebGPU's 10 storage
         // buffers per stage
         let n_units = ubase;
         let n_mv = init.movers.as_ref().map_or(0, |m| m.probes());
+        lu.a[0][1] = n_mv as i32;
         let vis_at = 4 * base + 4 * n_units as i32;
-        let need_len = vis_at + VIS_WORDS * base + MV_MARK_WORDS;
+        let need_len = vis_at + VIS_WORDS * (base + n_mv as i32) + MV_MARK_WORDS;
         lu.num = [nl as i32, base, mover_cells_at, need_len];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
         lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];
@@ -963,7 +965,7 @@ impl Solver {
         let vis = prelude.vis_cache().then(|| {
             // the probes with work: [workgroups, 1, 1, count, indices..], written by the scan, read by the marches and
             // as their dispatch size
-            let list = storage_init_usage(device, "light vis list", &{ let mut v = vec![0u32; 4 + n_total as usize]; (v[1], v[2]) = (1, 1); v }, wgpu::BufferUsages::INDIRECT);
+            let list = storage_init_usage(device, "light vis list", &{ let mut v = vec![0u32; 4 + (n_total + n_mv) as usize]; (v[1], v[2]) = (1, 1); v }, wgpu::BufferUsages::INDIRECT);
             let src = std::sync::Arc::new(move || format!("{}\n{}", p.text(), src("light_vis.wgsl")));
             let [scan, march] = [("light vis scan", "scan", 0u32), ("light vis", "main", 1)].map(|(label, entry, b)| {
                 let l = layout(device, label, &[storage_entry(b, b == 1)]);
@@ -979,7 +981,7 @@ impl Solver {
         let near_pipe = compute_pipeline(
             device,
             "near field",
-            move || format!("{}\n{}\n{}", p.text(), src("hit.wgsl"), src("near_field.wgsl")),
+            move || format!("{}\n{}\n{}", p.text().replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl")), src("hit.wgsl"), src("near_field.wgsl")),
             &[&g0_layout, &near_layout],
         );
         movers.build_passes(device, &prelude, &g0_layout, &irr);
@@ -1497,12 +1499,12 @@ impl Solver {
             enc.clear_buffer(&v.list, 12, Some(4));
             serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light vis"), timestamp_writes: timer.writes("light vis") });
-            // which probes have work, then those (light_vis.wgsl: blocked bits for the base
+            // which of the world and mover probes have work, then those (light_vis.wgsl: blocked bits for the base
             // probes, shadow factors for all)
             pass.set_pipeline(&scan);
             pass.set_bind_group(0, &self.g0, &[]);
             pass.set_bind_group(1, &v.scan.1, &[]);
-            dispatch_1d(&mut pass, self.n_total);
+            dispatch_1d(&mut pass, self.n_total + self.movers.probes());
             pass.set_pipeline(&march);
             pass.set_bind_group(1, &v.march.1, &[]);
             pass.dispatch_workgroups_indirect(&v.list, 0);

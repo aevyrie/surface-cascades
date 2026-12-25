@@ -7,7 +7,7 @@ struct MoverU {
   grid: array<vec4f, 32>,     // [mover * MAXML + level]: local grid min, spacing
   dims: array<vec4i, 32>,     // [mover * MAXML + level]: nx, ny, nz, cell offset
   info: array<vec4i, 8>,      // LOD level, active, its period's extra log2, finest level current (movers.rs schedule)
-  a: vec4u,                   // number of movers, lookups on, contact on, -
+  a: vec4u,                   // number of movers, lookups on, contact on, bits: the movers that moved this frame
   b: vec4f,                   // contact range, temporal, fresh, -
   c: vec4u,                   // frame, r0, number of mover levels, probes of all levels
   lv: array<vec4u, 4>,        // per level: first probe, probe count, first radiance texel, r (directions per side)

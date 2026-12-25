@@ -15,12 +15,14 @@
 //! 3. irradiance: cosine irradiance about the local normal + L1 SH (local frame) per probe of the level the mover is
 //!    read at (its LOD level, `schedule`).
 //! They feed pixels on movers and ray hits on them: `irr_at` and the hits' bounce end in `mover_irr`
-//! (shaders/mover_lookup.wgsl), and the near trace defers mover pixels to it (`mover_index`). Passes that
-//! read neither see the stub (lookup.wgsl). Which movers are read, and by what, comes back in stamps (`apply_marks`): it
+//! (shaders/mover_lookup.wgsl), and the near trace defers mover pixels to it (`mover_index`). The probes also keep the
+//! lights' shadow factors where hits on their mover read them (light_vis.wgsl, `mover_factors`). Passes that read
+//! neither see the stubs (lookup.wgsl). Which movers are read, and by what, comes back in stamps (`apply_marks`): it
 //! sets how often each updates (`schedule`).
 
-/// lookup.wgsl's identity mover lookup; passes that bind the mover probes swap in shaders/mover_lookup.wgsl.
-pub const MOVER_STUB: &str = "fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f { return E; }\n";
+/// lookup.wgsl's mover lookups without mover probes; passes that bind the mover probes swap in shaders/mover_lookup.wgsl.
+pub const MOVER_STUB: &str = "fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f { return E; }\n\
+fn mover_factors(p: vec3f, n: vec3f) -> Words { g_pf_ok = false; return Words(); }\n";
 
 use bevy::math::{Mat3, Vec3};
 use bytemuck::{Pod, Zeroable};
@@ -285,11 +287,13 @@ impl MoverGpu {
             return;
         }
         let mut key = vec![bounce as i32, t.light_on as i32];
+        let mut moved = 0u32;
         for (i, pose) in self.poses.iter().enumerate() {
             let p = pose(t);
             let pos = [p.pos.x, p.pos.y, p.pos.z, self.uni.pos[i][3]];
             let c: Mat3 = p.rot;
             let rot = [c.x_axis.extend(0.0).to_array(), c.y_axis.extend(0.0).to_array(), c.z_axis.extend(0.0).to_array()];
+            moved |= ((self.uni.pos[i] != pos || self.uni.rot[i] != rot || self.uni.info[i][1] != p.on as i32) as u32) << i;
             (self.uni.pos[i], self.uni.rot[i]) = (pos, rot);
             self.uni.info[i][1] = p.on as i32;
             key.push(p.on as i32);
@@ -302,6 +306,7 @@ impl MoverGpu {
         self.last_key = Some(key);
         self.uni.a[1] = 1;
         self.uni.a[2] = (contact > 0.0) as u32;
+        self.uni.a[3] = moved;
         self.uni.b = [if contact > 0.0 { contact } else { 0.25 }, temporal.clamp(0.0, 0.98), fresh as u32 as f32, 0.0];
         queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
     }
