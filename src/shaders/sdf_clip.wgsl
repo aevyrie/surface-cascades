@@ -153,17 +153,19 @@ fn clip_id(p: vec3f, lv: i32) -> f32 {
   if (lv < 0) { return 0.; }
   return clip_id_e(p, lv, clip_page(lv, vec3i(floor(p / su.clip_lv[lv].x - .5)) >> vec3u(3u), 0));
 }
-// clip_id given that brick's static page word e
+// clip_id given that brick's static page word e; g_id_one: all 8 voxels hold that id
+var<private> g_id_one: bool = false;
 fn clip_id_e(p: vec3f, lv: i32, e: u32) -> f32 {
   if (e >= CLIP_NO_SLOT) { return 0.; }
   let b = vec3i(floor(p / su.clip_lv[lv].x - .5)); let k = b >> vec3u(3u);
   let o = vec3i(clip_slot(e)) + b - k * 8;
-  var best = 1e9; var id = 0.;
+  var best = 1e9; var id = 0.; var lo = 1e9; var hi = -1.;
   for (var j = 0; j < 8; j++) {
     let v = textureLoad(sdf_vol, o + vec3i(j & 1, (j >> 1) & 1, j >> 2), 0).rg;
-    let r = vec2f(abs(v.x * 255. - 128.), clip_dec_id(v.y));
+    let r = vec2f(abs(v.x * 255. - 128.), clip_dec_id(v.y)); lo = min(lo, r.y); hi = max(hi, r.y);
     if (r.y >= 0. && r.x < best) { best = r.x; id = r.y; }
   }
+  g_id_one = lo >= 0. && lo == hi;
   return id;
 }
 fn sdf_baked(p: vec3f) -> vec2f { var lv: i32; return clip_static(p, clip_level(p), &lv); }
@@ -209,12 +211,13 @@ fn clip_mv(p: vec3f, L0: i32) -> vec2f {
 fn clip_dyn(p: vec3f) -> vec2f { return clip_dyn_l(p, clip_level(p)); }
 // clip_dyn given p's window level L: a point whose static and dynamic parts are both read finds its level once
 fn clip_dyn_l(p: vec3f, L: i32) -> vec2f { sdf_in_map = true; let r = op_u(clip_mv(p, L), scene_dynamic(p)); sdf_in_map = false; return r; }
-// The field at a point: its static and dynamic (distance, material id), and the level the static part was read at
-struct FieldAt { s: vec2f, d: vec2f, lv: i32 }
+// The field at a point: its static and dynamic (distance, material id), the level the static part was read
+// at, and whether its 8 voxels there all hold its id (then hit_id has nothing to choose)
+struct FieldAt { s: vec2f, d: vec2f, lv: i32, one: bool }
 fn field_at(p: vec3f) -> FieldAt {
-  let L = clip_level(p); var lv: i32;
-  let s = clip_static(p, L, &lv);
-  return FieldAt(s, clip_dyn_l(p, L), lv);
+  let L = clip_level(p); var lv: i32; g_id_one = false;
+  let s = clip_static(p, L, &lv); let one = g_id_one;
+  return FieldAt(s, clip_dyn_l(p, L), lv, one);
 }
 // Material id at a ray hit p (f: the field there), for a ray along rd, from the level lv voxels. Where two surfaces lie closer than the
 // field resolves (an object resting on a surface), the voxels between them hold both, and the ray that met the floor
@@ -230,6 +233,7 @@ fn same_slope(v: vec2f, a: vec2f, z: vec2f) -> f32 {
 }
 fn hit_id(p: vec3f, rd: vec3f, f: FieldAt) -> f32 {
   if (f.d.x < f.s.x) { return f.d.y; }
+  if (f.one) { return f.s.y; }
   let lv = f.lv; if (lv < 0) { return 0.; }
   let b = vec3i(floor(p / su.clip_lv[lv].x - .5));
   var best = 1e9; var id = -1.; var bd = 1e9; var idn = 0.;
