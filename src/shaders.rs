@@ -8,7 +8,6 @@
 pub use shader_registry::{error, reload, src, watch, Pipe};
 #[cfg(not(target_arch = "wasm32"))]
 pub use shader_registry::{building, wait_all};
-#[cfg(target_arch = "wasm32")]
 
 #[cfg(any(not(debug_assertions), target_arch = "wasm32"))]
 macro_rules! embedded {
