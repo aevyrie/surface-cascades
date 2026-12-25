@@ -261,7 +261,7 @@ impl MoverGpu {
         let l3 = layout(device, "mover casc g1", &[storage_entry(0, true), storage_entry(1, true), storage_entry(2, false)]);
         let mk = |label: &str, file: &'static str, l: &wgpu::BindGroupLayout| {
             let p = prelude.clone();
-            compute_pipeline(device, label, move || format!("{}\n{}\n{}", p.text(), src("hit.wgsl"), src(file)), &[g0_layout, l])
+            compute_pipeline(device, label, move || format!("{}\n{}\n{}", p.text().replace(MOVER_STUB, &src("mover_lookup.wgsl")), src("hit.wgsl"), src(file)), &[g0_layout, l])
         };
         self.passes = Some(Passes {
             link_pipe: mk("mover link", "mover_link.wgsl", &l1),

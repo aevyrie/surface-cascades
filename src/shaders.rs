@@ -310,10 +310,10 @@ mod tests {
                 ("cascade", format!("{tv}\n{hit}\n{}", src("cascade.wgsl"))),
                 ("light_vis", format!("{t}\n{}", src("light_vis.wgsl"))),
                 ("irradiance", format!("{t}\n{}", src("irradiance.wgsl"))),
-                ("near field", format!("{t}\n{hit}\n{}", src("near_field.wgsl"))),
-                ("mover link", format!("{t}\n{hit}\n{}", src("mover_link.wgsl"))),
-                ("mover cascade", format!("{t}\n{hit}\n{}", src("mover_casc.wgsl"))),
-                ("mover irradiance", format!("{t}\n{hit}\n{}", src("mover_irr.wgsl"))),
+                ("near field", format!("{tv}\n{hit}\n{}", src("near_field.wgsl"))),
+                ("mover link", format!("{tv}\n{hit}\n{}", src("mover_link.wgsl"))),
+                ("mover cascade", format!("{tv}\n{hit}\n{}", src("mover_casc.wgsl"))),
+                ("mover irradiance", format!("{tv}\n{hit}\n{}", src("mover_irr.wgsl"))),
                 ("view", format!("{tv}\n{}\n{}", src("camera.wgsl"), src("view.wgsl"))),
             ]
             .map(|(n, s)| (format!("{n} ({sdf})"), s)));
