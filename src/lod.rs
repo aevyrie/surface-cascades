@@ -499,6 +499,7 @@ impl Lod {
         let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let axpy = |a: [f32; 3], w: [f32; 3], t: f32| [a[0] - w[0] * t, a[1] - w[1] * t, a[2] - w[2] * t];
+        let mut near: Vec<&MovedPose> = vec![];
         for g in &mut self.grids {
             let Some(sh) = &g.shell else { continue };
             let upl = g.upl as usize;
@@ -517,13 +518,30 @@ impl Lod {
                 for cy in lo[1]..=hi[1] {
                     for cx in lo[0]..=hi[0] {
                         let ch = g.chunk([cx, cy, cz]);
+                        if g.chunks[ch].is_empty() {
+                            continue;
+                        }
+                        // the objects whose spheres come within reach of the chunk's box (its probes' positions round
+                        // into it, so a little wider)
+                        let c = [cx, cy, cz];
+                        near.clear();
+                        near.extend(poses.iter().filter(|m| {
+                            let out: [f32; 3] = std::array::from_fn(|a| {
+                                let lo = g.org[a] + c[a] as f32 * g.cs;
+                                (lo - m.c[a]).max(m.c[a] - lo - g.cs).max(0.0)
+                            });
+                            dot(out, out).sqrt() - m.r - MOVED_TOL < sh.end + 0.01 * g.cs
+                        }));
+                        if near.is_empty() {
+                            continue;
+                        }
                         for &k in &g.chunks[ch] {
                             let k = k as usize;
                             if g.act_stamp[k] != epoch {
                                 continue;
                             }
                             let b0 = k * spp;
-                            for m in poses {
+                            for m in &near {
                                 let rr = m.r + MOVED_TOL;
                                 // the sphere's centre from the probe
                                 let v = sub(m.c, g.pos[k]);
