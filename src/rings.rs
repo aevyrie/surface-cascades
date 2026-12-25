@@ -66,8 +66,8 @@ const K_STEPS: f32 = 64.0;
 /// Nominal CPU cost of trying one cell, µs on one thread, and of looking for the probe of one near the surface
 /// (snapper::snap_near) at the base spacing s0 (at spacing s, √(s/s0) times that: its searches reach farther). `follow`'s budget counts these, so the same camera
 /// path snaps the same cells on any machine.
-const SNAP_US: f64 = 0.5;
-const NEAR_US: f64 = 8.0;
+const SNAP_US: f64 = 1.5;
+const NEAR_US: f64 = 14.0;
 /// Under a budget `follow` snaps as many cells at once as what is left pays for if each is near the surface, then again
 /// with what the others left over, until a round would be under this part of the level's first: small rounds don't
 /// pay for sharing them among the threads.
