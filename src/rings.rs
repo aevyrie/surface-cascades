@@ -1790,28 +1790,22 @@ mod tests {
             View { eye, fw, rt, up: rt.cross(fw), tan_h: 0.5, aspect: 1.6 }
         };
         let v0 = view(Vec3::new(5.0, 1.0, 5.0), Vec3::X);
-        let mut rs = RingSet::new(&*sdf, &bounds, &cfg, v0.eye, 32.0, Some(v0));
-        track(&mut rs, &*sdf, v0.eye, Some(v0));
-        let held = |rs: &RingSet| -> Vec<Vec<(u32, IVec3, Vec3, Vec3)>> {
-            rs.entries.iter().map(|e| (0..e.cap()).filter_map(|k| e.cell_of[k].map(|a| (k as u32, a, e.pos[k], e.nrm[k]))).collect()).collect()
-        };
-        let before = held(&rs);
-        for e in &mut rs.entries {
-            e.state.fill(SlotState::Same);
-        }
-        track(&mut rs, &*sdf, v0.eye, Some(view(v0.eye, Vec3::NEG_X)));
-        for e in &mut rs.entries {
-            e.state.fill(SlotState::Same);
-        }
-        track(&mut rs, &*sdf, v0.eye, Some(v0));
-        let after = held(&rs);
+        let rs = RingSet::new(&*sdf, &bounds, &cfg, v0.eye, 32.0, Some(v0));
+        // per slot the probe the GPU's data is for: the last one an update put there
+        let mut held = Mirror::of(&rs);
+        let mut job = RingJob::on(Job::sliced(), rs, Geometry::field(sdf), vec![]);
         let mut back = 0;
-        for (e, (b, a)) in before.iter().zip(&after).enumerate() {
-            for k in (0..rs.entries[e].cap() as u32).filter(|&k| rs.entries[e].state[k as usize] == SlotState::Kept) {
-                // a slot taken back holds the cell and probe it held before
-                let was = b.iter().find(|h| h.0 == k).expect("kept slot held no cell before");
-                assert_eq!(a.iter().find(|h| h.0 == k), Some(was), "entry {e} slot {k}");
-                back += 1;
+        for v in [view(v0.eye, Vec3::NEG_X), v0] {
+            for en in job.settle(v.eye, Some(v), 1 << 20).iter().flat_map(|u| &u.entries) {
+                for &(k, p, n) in en.slots.iter().filter(|s| s.1 != FAR) {
+                    let was = std::mem::replace(&mut held.0[en.e].1[k as usize], (p, n));
+                    if en.fresh.contains(&(k, true)) {
+                        assert_eq!(was, (p, n), "entry {} slot {k}", en.e);
+                        back += 1;
+                    } else {
+                        assert!(en.fresh.contains(&(k, false)), "entry {} slot {k}: a new probe not listed", en.e);
+                    }
+                }
             }
         }
         assert!(back > 0, "no cell took back its slot");
