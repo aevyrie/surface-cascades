@@ -43,7 +43,7 @@ export const warmed = desc => (warm.size ? warm.get(key(spec(desc))) : undefined
 // Slowest first (seconds each on Direct3D 12), so that none of them is left to compile alone at the end; before them
 // the start view, which the first picture waits for.
 const ORDER = ['start view', 'near trace', 'reflections', 'mover cascade', 'near field', 'cascade', 'cascade shade', 'view',
-  'direct light', 'light vis', 'direct light fill', 'tile lights', 'mover link', 'tile bounds'];
+  'direct light', 'edge shadows', 'light vis', 'direct light fill', 'tile lights', 'mover link', 'tile bounds'];
 const rank = label => { const i = ORDER.indexOf(label); return i < 0 ? ORDER.length : i; };
 const waiting = [];   // [rank, start]
 let running = 0;
