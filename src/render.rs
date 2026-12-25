@@ -51,6 +51,8 @@ struct Gi {
     solver: Solver,
     view: ViewPasses,
     timer: GpuTimer,
+    /// the frame's buffer writes: gathered by prepare_gi, encoded first by run_gi
+    uploads: crate::gpu_util::Uploads,
     frame: FrameState,
     have_image: bool,
     /// offscreen capture: (path, readback buffer, size, padded row bytes, mapped flag)
@@ -211,7 +213,7 @@ fn prepare_gi(
         drop(entered);
         #[cfg(target_arch = "wasm32")]
         let start = view.can_start(&snap.0);
-        commands.insert_resource(Gi { scene: slot.scene, gpu, solver, view, timer, frame: FrameState::default(), #[cfg(target_arch = "wasm32")] starting: true, have_image: false, capture: None, capture_tex: None, captured: vec![], raw_caps: vec![], in_flight: None });
+        commands.insert_resource(Gi { scene: slot.scene, gpu, solver, view, timer, uploads: Default::default(), frame: FrameState::default(), #[cfg(target_arch = "wasm32")] starting: true, have_image: false, capture: None, capture_tex: None, captured: vec![], raw_caps: vec![], in_flight: None });
         // no pipeline left to compile (all of them were compiled before): nothing clears the status line
         #[cfg(target_arch = "wasm32")]
         if !crate::web::compiling() {
@@ -238,8 +240,8 @@ fn prepare_gi(
             gi.have_image = false;
             if let Some((h, img)) = f.image.as_ref().filter(|_| start).and_then(|h| Some((h, images.get(h)?))) {
                 gi.view.set_target(wdev, &gi.solver, h.id(), &img.texture_view, f.res);
-                gi.view.prepare_raster(&queue, f, Vec2::ZERO);
-                queue.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&frame_uniform(&gi.solver, f)));
+                gi.view.prepare_raster(&mut gi.uploads, f, Vec2::ZERO);
+                gi.uploads.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&frame_uniform(&gi.solver, f)));
                 gi.have_image = true;
             }
             return;
@@ -262,10 +264,11 @@ fn prepare_gi(
     if gi.have_image {
         let gi = &mut *gi;
         gi.view.select_pipeline(wdev, &gi.solver, &f);
-        gi.view.prepare(&queue, &f, &perf.0);
+        gi.view.prepare(&queue, &mut gi.uploads, &f, &perf.0);
         gi.timer.cpu("view uniforms", t_prepare.elapsed().as_secs_f64() * 1e3);
     }
 
+    let gi = &mut *gi;
     let st = f.scene_time();
     // The work a move brings in (probe-ring snaps, clipmap dense samples) spread over frames in one CPU budget
     // (solver::FRAME_CPU_MS), as the viewer does it; scripted runs other than benchmarks and timing runs do it all on the
@@ -279,7 +282,7 @@ fn prepare_gi(
     if !f.freeze {
         // probe rings to the camera: their snaps first, the coarsest levels' first
         let view = crate::rings::View { eye: f.eye, fw: f.fw, rt: f.rt, up: f.up, tan_h: f.tan_h, aspect: f.res.x as f32 / f.res.y.max(1) as f32 };
-        let taken = gi.solver.follow_rings(&queue, f.eye.to_array(), Some(view), cpu_us);
+        let taken = gi.solver.follow_rings(&mut gi.uploads, f.eye.to_array(), Some(view), cpu_us);
         if let Some(us) = cpu_us.as_mut() {
             *us -= taken;
         }
@@ -319,23 +322,23 @@ fn prepare_gi(
             },
         };
         let t0 = Instant::now();
-        gi.solver.prepare(&queue, f.bounce, f.light_on, &lp);
+        gi.solver.prepare(&mut gi.uploads, f.bounce, f.light_on, &lp);
         for (label, ms) in std::mem::take(&mut gi.solver.cpu_ms) {
             gi.timer.cpu(label, ms);
         }
         gi.timer.cpu("probes", t0.elapsed().as_secs_f64() * 1e3);
     }
     if f.probe_age && f.probes >= 0 {
-        gi.solver.upload_age(&queue);
+        gi.solver.upload_age(&mut gi.uploads);
     }
     if !f.freeze {
-        gi.solver.movers.prepare(&queue, &st, f.movers, f.bounce, f.temporal, f.mover_contact);
+        gi.solver.movers.prepare(&mut gi.uploads, &st, f.movers, f.bounce, f.temporal, f.mover_contact);
     }
     let lod = f.lod.then_some((f.lod_r, gi.solver.grid.2));
-    gi.solver.movers.schedule(&queue, f.eye, f.rt, f.up, f.fw, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32, lod);
+    gi.solver.movers.schedule(&mut gi.uploads, f.eye, f.rt, f.up, f.fw, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32, lod);
     let mut u = frame_uniform(&gi.solver, &f);
     gi.solver.vis_stamps(&mut u);
-    queue.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&u));
+    gi.uploads.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&u));
     gi.frame = f;
     gi.timer.cpu("prepare", t_prepare.elapsed().as_secs_f64() * 1e3);
 }
@@ -390,8 +393,9 @@ fn frame_uniform(solver: &Solver, f: &FrameState) -> FrameUniform {
     u
 }
 
-fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>) {
+fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, queue: Res<RenderQueue>) {
     let Some(mut gi) = gi else { return };
+    let device = ctx.render_device().clone();
     #[cfg(target_arch = "wasm32")]
     if crate::web::compiling() {
         let gi = &mut *gi;
@@ -399,6 +403,7 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>) {
             let _entered = gi.gpu.enter();
             let enc = ctx.command_encoder();
             gi.timer.frame_begin(enc);
+            gi.uploads.flush(device.wgpu_device(), &queue, enc);
             gi.view.encode_start(enc, &mut gi.timer, &gi.solver);
         }
         return;
@@ -408,6 +413,7 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>) {
     let t0 = Instant::now();
     let enc = ctx.command_encoder();
     gi.timer.frame_begin(enc);
+    gi.uploads.flush(device.wgpu_device(), &queue, enc);
     gi.solver.fields.encode(enc, &mut gi.timer);
     if !gi.frame.freeze {
         gi.solver.encode(enc, &mut gi.timer);

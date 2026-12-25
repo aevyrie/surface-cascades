@@ -1071,7 +1071,7 @@ impl Solver {
     /// `us`: the nominal CPU µs the rings' snaps may take this frame (None: every cell they took in); the probes they
     /// give take their texels from the frame's cascade budget first, the coarsest levels' first (rings.rs `follow`).
     /// Returns the nominal µs taken.
-    pub fn follow_rings(&mut self, queue: &wgpu::Queue, cam: [f32; 3], view: Option<crate::rings::View>, us: Option<f64>) -> f64 {
+    pub fn follow_rings(&mut self, uploads: &mut crate::gpu_util::Uploads, cam: [f32; 3], view: Option<crate::rings::View>, us: Option<f64>) -> f64 {
         self.ring_ms = (0.0, 0.0);
         self.fresh_texels = 0;
         self.rings.snapped = (0.0, 0);
@@ -1113,15 +1113,15 @@ impl Solver {
                 let r = k0 as usize..k0 as usize + len;
                 let pos: Vec<[f32; 4]> = en.pos[r.clone()].iter().map(|p| v4(p, 1.0)).collect();
                 let nrm: Vec<[f32; 4]> = en.nrm[r].iter().map(|p| v4(p, 0.0)).collect();
-                queue.write_buffer(&self.pn_buf, (gb + k0) as u64 * 16, bytemuck::cast_slice(&pos));
-                queue.write_buffer(&self.pn_buf, (n + (gb + k0) as u64) * 16, bytemuck::cast_slice(&nrm));
-                queue.write_buffer(&self.cascades[e].pos, k0 as u64 * 16, bytemuck::cast_slice(&pos));
+                uploads.write_buffer(&self.pn_buf, (gb + k0) as u64 * 16, bytemuck::cast_slice(&pos));
+                uploads.write_buffer(&self.pn_buf, (n + (gb + k0) as u64) * 16, bytemuck::cast_slice(&nrm));
+                uploads.write_buffer(&self.cascades[e].pos, k0 as u64 * 16, bytemuck::cast_slice(&pos));
             }
             let ib = (self.index_at + self.lx.b[e][3] as u32) as u64;
             for (t0, len) in runs_gap(&cells, 1024) {
                 let idx: Vec<i32> =
                     en.slot_of[t0 as usize..t0 as usize + len].iter().map(|&k| if k < 0 { -1 } else { k + gb as i32 }).collect();
-                queue.write_buffer(&self.need, (ib + t0 as u64) * 4, bytemuck::cast_slice(&idx));
+                uploads.write_buffer(&self.need, (ib + t0 as u64) * 4, bytemuck::cast_slice(&idx));
             }
             let m = self.rings.min(e);
             let t = en.torus();
@@ -1145,8 +1145,8 @@ impl Solver {
                 self.reset_pending.dedup_by_key(|v| *v & !RESET_KEEP);
             }
             self.n_reset = self.reset_pending.len() as u32;
-            queue.write_buffer(&self.reset_list, 0, bytemuck::cast_slice(&self.reset_pending));
-            queue.write_buffer(&self.reset_u, 0, bytemuck::bytes_of(&self.n_reset));
+            uploads.write_buffer(&self.reset_list, 0, bytemuck::cast_slice(&self.reset_pending));
+            uploads.write_buffer(&self.reset_u, 0, bytemuck::bytes_of(&self.n_reset));
         }
         for &e in &relinked {
             let changed = self.rings.entries[e].take_dirty_links();
@@ -1156,7 +1156,7 @@ impl Solver {
                 for (k0, len) in runs_gap(&changed, 64) {
                     let r = k0 as usize..k0 as usize + len;
                     let at = (self.bases[e] + k0) as u64 * std::mem::size_of::<ParentLink>() as u64;
-                    queue.write_buffer(&self.par, at, bytemuck::cast_slice(&en.links[r]));
+                    uploads.write_buffer(&self.par, at, bytemuck::cast_slice(&en.links[r]));
                 }
                 let t = bevy::platform::time::Instant::now();
                 self.lod.update_parents(e, &changed, &en.links);
@@ -1169,7 +1169,7 @@ impl Solver {
         for e in nls..self.cascades.len() {
             self.lod.set_inner(e, Some(inner_box(&self.lx, e, nls)));
         }
-        queue.write_buffer(&self.entries_u, 0, bytemuck::bytes_of(&self.lx));
+        uploads.write_buffer(&self.entries_u, 0, bytemuck::bytes_of(&self.lx));
         self.ring_ms = (lod_ms, t0.elapsed().as_secs_f64() * 1e3 - lod_ms);
         self.rings.snapped.0
     }
@@ -1179,7 +1179,7 @@ impl Solver {
     /// field of every coarse probe: a coarse probe's irradiance covers [0, start) only through it (near_field.wgsl),
     /// and lookups read coarse levels with LOD off too (the irradiance fallback). Uploads the work list and per-pass
     /// uniforms.
-    pub fn prepare(&mut self, queue: &wgpu::Queue, bounce: bool, light_on: bool, lp: &LodParams) {
+    pub fn prepare(&mut self, uploads: &mut crate::gpu_util::Uploads, bounce: bool, light_on: bool, lp: &LodParams) {
         let nl = self.cascades.len();
         let want = lp.on && nl > 1;
         let key = (bounce, light_on);
@@ -1191,16 +1191,16 @@ impl Solver {
             let listed = matches!(self.plan, Plan::Full { near_all: n } if n == near_all);
             if near_all > 0 && !listed {
                 let list: Vec<u32> = (near_base..self.n_total).map(|g| g << 1).collect();
-                queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&list));
-                queue.write_buffer(&self.near_u, 0, bytemuck::cast_slice(&[0u32, near_all, near_base, 0]));
+                uploads.write_buffer(&self.work, 0, bytemuck::cast_slice(&list));
+                uploads.write_buffer(&self.near_u, 0, bytemuck::cast_slice(&[0u32, near_all, near_base, 0]));
                 let iu = IrrUniform { list: [0, near_all, 1, 1], near: [near_base, 0, 0, 0] };
-                queue.write_buffer(&self.irr_u_near, 0, bytemuck::bytes_of(&iu));
+                uploads.write_buffer(&self.irr_u_near, 0, bytemuck::bytes_of(&iu));
             }
             for c in &mut self.cascades {
                 c.u.list = [0; 4];
             }
-            self.write_waves(queue, None);
-            queue.write_buffer(&self.irr_u, 0, bytemuck::bytes_of(&IrrUniform::zeroed()));
+            self.write_waves(uploads, None);
+            uploads.write_buffer(&self.irr_u, 0, bytemuck::bytes_of(&IrrUniform::zeroed()));
             self.plan = Plan::Full { near_all };
             self.full_key = if want { Some(key) } else { None };
             if !want {
@@ -1252,16 +1252,16 @@ impl Solver {
         let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, Some(if self.fresh_texels > 0 { self.texel_budget.saturating_sub(self.fresh_texels).max(MIN_TEXELS) } else { self.texel_budget }));
         self.cpu_ms.push(("schedule", lap()));
         self.texel_ema += (w.texels as f64 - self.texel_ema) * if self.texel_ema == 0.0 { 1.0 } else { 0.05 };
-        queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
+        uploads.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
         for (i, c) in self.cascades.iter_mut().enumerate() {
             c.u.list = [w.seg[i].0, w.seg[i].1, 1, 0];
         }
-        self.write_waves(queue, Some((&w.seg, &w.sub)));
+        self.write_waves(uploads, Some((&w.seg, &w.sub)));
         let iu = IrrUniform { list: [w.irr.0, w.irr.1, 1, 0], near: [near_base, 0, 0, 0] };
-        queue.write_buffer(&self.irr_u, 0, bytemuck::bytes_of(&iu));
+        uploads.write_buffer(&self.irr_u, 0, bytemuck::bytes_of(&iu));
         let iu = IrrUniform { list: [w.near.0, w.near.1, 1, 1], near: [near_base, 0, 0, 0] };
-        queue.write_buffer(&self.irr_u_near, 0, bytemuck::bytes_of(&iu));
-        queue.write_buffer(&self.near_u, 0, bytemuck::cast_slice(&[w.near.0, w.near.1, near_base, 0]));
+        uploads.write_buffer(&self.irr_u_near, 0, bytemuck::bytes_of(&iu));
+        uploads.write_buffer(&self.near_u, 0, bytemuck::cast_slice(&[w.near.0, w.near.1, near_base, 0]));
         let cam = self.lod.last_cam.unwrap_or(lp.cam);
         // w: the stamp shaders write into `need` this frame (0 = don't mark)
         let stamp = if lp.vis > 0 { w.stamp as f32 } else { 0.0 };
@@ -1273,11 +1273,11 @@ impl Solver {
             let wl = self.wake_lay;
             let (lists, nl) = (wl.list(slot), wl.nl);
             let iu = IrrUniform { list: [lists + wl.n_units, wl.n_total, 1, 0], near: [near_base, wl.counter(slot, nl) + 1, 0, 0] };
-            queue.write_buffer(&self.irr_u_wake, 0, bytemuck::bytes_of(&iu));
+            uploads.write_buffer(&self.irr_u_wake, 0, bytemuck::bytes_of(&iu));
             let near_at = lists + wl.n_units + wl.n_total;
             let iu = IrrUniform { list: [near_at, wl.n_total, 1, 1], near: [near_base, wl.counter(slot, nl + 1) + 1, 0, 0] };
-            queue.write_buffer(&self.irr_u_wake_near, 0, bytemuck::bytes_of(&iu));
-            queue.write_buffer(&self.near_u_wake, 0, bytemuck::cast_slice(&[near_at, wl.n_total, near_base, wl.counter(slot, nl + 1) + 1]));
+            uploads.write_buffer(&self.irr_u_wake_near, 0, bytemuck::bytes_of(&iu));
+            uploads.write_buffer(&self.near_u_wake, 0, bytemuck::cast_slice(&[near_at, wl.n_total, near_base, wl.counter(slot, nl + 1) + 1]));
             let mut au = WakeArgsUniform { h: [wl.counter(slot, 0), nl, 0, 0], ..WakeArgsUniform::zeroed() };
             // each entry's wake list runs at most the slices the schedule granted it (cascade.wgsl: list.y)
             let list_y = std::mem::offset_of!(WaveUniform, seg) + std::mem::offset_of!(CascUniform, list) + 4;
@@ -1287,12 +1287,12 @@ impl Solver {
                 let grant = w.wake[i].min(c.info.n * crate::lod::units_per_probe(c.info.r)).min(WAKE_GROUPS * ipw);
                 au.ipw[i / 4][i % 4] = ipw;
                 au.cap[i / 4][i % 4] = grant;
-                queue.write_buffer(&self.wave_ub, i as u64 * self.wave_stride + list_y as u64, bytemuck::bytes_of(&grant));
+                uploads.write_buffer(&self.wave_ub, i as u64 * self.wave_stride + list_y as u64, bytemuck::bytes_of(&grant));
             }
-            queue.write_buffer(&self.wake_args_u, 0, bytemuck::bytes_of(&au));
+            uploads.write_buffer(&self.wake_args_u, 0, bytemuck::bytes_of(&au));
         }
         self.need_rb.want = lp.vis > 0;
-        queue.write_buffer(&self.need_bits_u, 4, bytemuck::bytes_of(&self.lod.horizon()));
+        uploads.write_buffer(&self.need_bits_u, 4, bytemuck::bytes_of(&self.lod.horizon()));
         self.lod_stats = (0..nl).map(|i| [self.cascades[i].info.n, self.lod.grids[i].n_act as u32, w.seg[i].1]).collect();
         if std::env::var_os("LOD_DEBUG").is_some() {
             eprintln!("LOD texels {} budget {} wake {:?} cam {:?} R {r} stats {:?} sub {:?} need {:?} irr {:?} near {:?}", w.texels, self.texel_budget, w.wake, cam, self.lod_stats, w.sub.iter().map(|s| s.1).collect::<Vec<_>>(), self.lod.grids.iter().map(|g| (g.n_direct, g.n_need)).collect::<Vec<_>>(), w.irr, w.near);
@@ -1312,7 +1312,7 @@ impl Solver {
     /// None: every probe).
     /// Each wave's work lists run in chunks of at most CHUNK_GROUPS workgroups, a table each (`chunks`, `wave_ub`
     /// after the wake lists' tables).
-    fn write_waves(&mut self, queue: &wgpu::Queue, seg: Option<(&[(u32, u32)], &[(u32, u32)])>) {
+    fn write_waves(&mut self, uploads: &mut crate::gpu_util::Uploads, seg: Option<(&[(u32, u32)], &[(u32, u32)])>) {
         let st = crate::lod::SUB_TEXELS;
         let stride = self.wave_stride as usize;
         let mut recs: Vec<u8> = Vec::new();
@@ -1349,13 +1349,13 @@ impl Solver {
             }
         }
         if !recs.is_empty() {
-            queue.write_buffer(&self.wave_ub, self.cascades.len() as u64 * self.wave_stride, &recs);
+            uploads.write_buffer(&self.wave_ub, self.cascades.len() as u64 * self.wave_stride, &recs);
         }
     }
 
     /// Probe-age overlay: upload each probe's frames since its last update and its LOD state (call once per frame
     /// after `prepare`, also while the cascades are frozen).
-    pub fn upload_age(&mut self, queue: &wgpu::Queue) {
+    pub fn upload_age(&mut self, uploads: &mut crate::gpu_util::Uploads) {
         const ACTIVE: u32 = 1 << 10;
         const FAR: u32 = 1 << 11;
         let now = self.age_frame;
@@ -1370,7 +1370,7 @@ impl Solver {
                 }
             }
         }
-        queue.write_buffer(&self.age, 0, bytemuck::cast_slice(&st));
+        uploads.write_buffer(&self.age, 0, bytemuck::cast_slice(&st));
         self.age_frame += 1;
     }
 

@@ -129,7 +129,7 @@ impl Taa {
     /// This frame's sample offset (zero when TAA doesn't resolve it) after writing the resolve's uniform.
     /// `active`: TAA on for this frame's image (the shaded view, not a debug view). `glare`: the lens glare's share of
     /// the light this frame (flare.rs prepare).
-    pub fn prepare(&mut self, queue: &wgpu::Queue, f: &crate::state::FrameState, frame_no: u32, active: bool, glare: f32) -> Vec2 {
+    pub fn prepare(&mut self, uploads: &mut crate::gpu_util::Uploads, f: &crate::state::FrameState, frame_no: u32, active: bool, glare: f32) -> Vec2 {
         self.active = active;
         let Some(t) = &self.target else { return Vec2::ZERO };
         if !active {
@@ -156,7 +156,7 @@ impl Taa {
             glare,
             _p: [0.0; 3],
         };
-        queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&u));
+        uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&u));
         self.rd ^= 1;
         self.prev = Some((cam, key));
         jit

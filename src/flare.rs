@@ -205,7 +205,7 @@ impl Flare {
     /// `composite`: TAA is off this frame, so `encode_composite` adds the glare. Returns the glare's share of the
     /// light for TAA to add (0 when the glare doesn't run this frame).
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare(&mut self, queue: &wgpu::Queue, on: bool, intensity: f32, blades: u32, fireflies: bool, expo: f32, composite: bool) -> f32 {
+    pub fn prepare(&mut self, uploads: &mut crate::gpu_util::Uploads, on: bool, intensity: f32, blades: u32, fireflies: bool, expo: f32, composite: bool) -> f32 {
         self.k = 0.0;
         self.composite_on = false;
         let Some(t) = &mut self.target else { return 0.0 };
@@ -233,7 +233,7 @@ impl Flare {
                     [h(k[0]) | h(k[1]) << 16, h(k[2])]
                 })
                 .collect();
-            queue.write_buffer(&t.kernel, 0, bytemuck::cast_slice(&packed));
+            uploads.write_buffer(&t.kernel, 0, bytemuck::cast_slice(&packed));
             t.built = Some(blades);
         }
         let ready = self.rows_forward.get().is_some() && self.columns_glare.get().is_some() && self.rows_inverse.get().is_some();
@@ -248,7 +248,7 @@ impl Flare {
             fireflies: fireflies as u32,
             _p: 0.0,
         };
-        queue.write_buffer(&t.u, 0, bytemuck::bytes_of(&u));
+        uploads.write_buffer(&t.u, 0, bytemuck::bytes_of(&u));
         self.k = u.intensity;
         self.composite_on = composite && u.intensity > 0.0;
         self.k

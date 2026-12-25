@@ -256,12 +256,12 @@ impl MoverGpu {
 
     /// Poses + pass parameters for this frame. `on` = state.moverProbes; contact = moverContact (m, 0 = off).
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare(&mut self, queue: &wgpu::Queue, t: &SceneTime, on: bool, bounce: bool, temporal: f32, contact: f32) {
+    pub fn prepare(&mut self, uploads: &mut crate::gpu_util::Uploads, t: &SceneTime, on: bool, bounce: bool, temporal: f32, contact: f32) {
         self.active = on && self.m > 0;
         if !self.active {
             self.last_key = None;
             self.uni.a[1] = 0;
-            queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
+            uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
             return;
         }
         let mut key = vec![bounce as i32, t.light_on as i32];
@@ -279,7 +279,7 @@ impl MoverGpu {
         self.uni.a[1] = 1;
         self.uni.a[2] = (contact > 0.0) as u32;
         self.uni.b = [if contact > 0.0 { contact } else { 0.25 }, temporal.clamp(0.0, 0.98), fresh as u32 as f32, 0.0];
-        queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
+        uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
     }
 
     /// Which movers' probes update this frame, and how often (call every frame, after `prepare`): those whose bounding
@@ -295,7 +295,7 @@ impl MoverGpu {
     /// level at once, without history, as on coming into view; out of view nothing updates, so it stays read at the
     /// finest level it kept current or coarser.
     #[allow(clippy::too_many_arguments)]
-    pub fn schedule(&mut self, queue: &wgpu::Queue, eye: Vec3, rt: Vec3, up: Vec3, fw: Vec3, tan_h: f32, aspect: f32, lod: Option<(f32, f32)>) {
+    pub fn schedule(&mut self, uploads: &mut crate::gpu_util::Uploads, eye: Vec3, rt: Vec3, up: Vec3, fw: Vec3, tan_h: f32, aspect: f32, lod: Option<(f32, f32)>) {
         if !self.active {
             return;
         }
@@ -320,7 +320,7 @@ impl MoverGpu {
             self.seen[i] = vis;
         }
         self.uni.c[0] = self.uni.c[0].wrapping_add(1);
-        queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
+        uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
     }
 
     /// `g0` = group 0 with everything real; `g0_irr` = the same with a dummy in place of the irradiance (written here).
