@@ -58,6 +58,8 @@ pub struct Batch {
     pub active: Vec<Vec<(u32, bool)>>,
     /// from the job's start to its end (ms; in slices, the time between them included)
     pub ms: f64,
+    /// its parts (ms): the ring updates, the active sets, the marks, the moved objects, the lists
+    pub parts: [f64; 5],
 }
 
 /// A buffer the rings' data lives in.
@@ -102,7 +104,7 @@ pub fn merge_marks(old: Option<Vec<u32>>, mut new: Vec<u32>, n_probes: u32) -> V
 }
 
 impl MovedPose {
-    /// Bounds holding both: the smallest sphere around the two, and the box along the axes.
+    /// Bounds holding both: the smallest sphere around the two, and the box along the axes of `o`.
     fn union(&self, o: &MovedPose) -> MovedPose {
         let (a, b) = (Vec3::from(self.c), Vec3::from(o.c));
         let d = (b - a).length();
@@ -114,13 +116,16 @@ impl MovedPose {
             let r = 0.5 * (d + self.r + o.r);
             (a + (b - a) * ((r - self.r) / d), r)
         };
-        let ext = |m: &MovedPose| {
-            let h: Vec3 = (0..3).map(|i| Vec3::from(m.ax[i]).abs() * m.h[i]).sum();
-            (Vec3::from(m.bc) - h, Vec3::from(m.bc) + h)
-        };
-        let ((l0, h0), (l1, h1)) = (ext(self), ext(o));
-        let (lo, hi) = (l0.min(l1), h0.max(h1));
-        MovedPose { c: c.to_array(), r, bc: (0.5 * (lo + hi)).to_array(), ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: (0.5 * (hi - lo)).to_array() }
+        let ax = o.ax.map(Vec3::from);
+        let v = Vec3::from(self.bc) - Vec3::from(o.bc);
+        // along each axis the extent of this box about its centre, then of both about o's
+        let ext: [(f32, f32); 3] = std::array::from_fn(|i| {
+            let h: f32 = (0..3).map(|j| ax[i].dot(Vec3::from(self.ax[j])).abs() * self.h[j]).sum();
+            let at = ax[i].dot(v);
+            ((at - h).min(-o.h[i]), (at + h).max(o.h[i]))
+        });
+        let bc = (0..3).fold(Vec3::from(o.bc), |p, i| p + ax[i] * (0.5 * (ext[i].0 + ext[i].1)));
+        MovedPose { c: c.to_array(), r, bc: bc.to_array(), ax: o.ax, h: ext.map(|(l, u)| 0.5 * (u - l)) }
     }
 }
 
@@ -131,6 +136,10 @@ pub struct Trails(Vec<Vec<MovedPose>>);
 
 /// the poses of an object past which neighbouring ones are joined, two by two
 const MAX_POSES: usize = 8;
+
+/// How much larger than an object the bounds of several of its poses may be, in its radius: poses closer than that
+/// count as one.
+const JOIN: f32 = 0.1;
 
 impl Trails {
     /// Adds a frame's poses (per object its bounds at the frame before, where it was on, then at this one): an object
@@ -153,8 +162,20 @@ impl Trails {
         }
     }
 
+    /// All poses since the last call, an object's neighbouring ones joined while their bounds stay close to its own.
     pub fn take(&mut self) -> Vec<MovedPose> {
-        std::mem::take(&mut self.0).concat()
+        let mut out: Vec<MovedPose> = vec![];
+        for t in std::mem::take(&mut self.0) {
+            let first = out.len();
+            for m in &t {
+                let u = out[first..].last().map(|l| l.union(m)).filter(|u| u.r <= m.r * (1.0 + JOIN) && (0..3).all(|i| u.h[i] <= m.h[i] + JOIN * m.r));
+                match u {
+                    Some(u) => *out.last_mut().unwrap() = u,
+                    None => out.push(*m),
+                }
+            }
+        }
+        out
     }
 }
 
@@ -184,7 +205,10 @@ pub struct State {
 impl State {
     pub async fn run(&mut self, o: Order, pace: &Pace) -> Batch {
         let t0 = Instant::now();
+        let (mut parts, mut t) = ([0.0; 5], t0);
+        let mut lap = |i: usize| parts[i] = std::mem::replace(&mut t, Instant::now()).elapsed().as_secs_f64() * 1e3;
         let writes = self.follow(&o.rings, pace).await;
+        lap(0);
         let lod = &mut self.lod;
         for (g, &inner) in lod.grids.iter_mut().zip(&o.inner) {
             g.inner = inner;
@@ -194,14 +218,18 @@ impl State {
             lod.reset();
         } else {
             lod.update_active(o.cam, o.r, pace).await;
+            lap(1);
             if let Some(w) = &o.marks {
                 lod.apply_marks(w, &self.bases, self.n_total, pace).await;
             }
+            lap(2);
             lod.frame = o.stamp - 1;
             lod.mark_moved(&o.moved, pace).await;
+            lap(3);
             for _ in 0..o.lists {
                 lists.push(lod.schedule(o.rr, o.rate, o.vis, &self.bases, Some(o.budget), pace).await);
             }
+            lap(4);
         }
         Batch {
             writes,
@@ -212,6 +240,7 @@ impl State {
             n_act: lod.grids.iter().map(|g| g.n_act as u32).collect(),
             active: if o.track { (0..lod.grids.len()).map(|i| lod.active(i).collect()).collect() } else { vec![] },
             ms: t0.elapsed().as_secs_f64() * 1e3,
+            parts,
         }
     }
 
@@ -390,6 +419,31 @@ mod tests {
             assert!(all.iter().any(|p| (p.c[0] - x).abs() + 0.5 <= p.r + 1e-3 && (p.bc[0] - x).abs() + 0.4 <= p.h[0] + 1e-3), "pose at {x}");
         }
         assert!(t.take().is_empty());
+    }
+
+    /// Poses close together count as one, whose bounds hold them all; poses far apart stay apart.
+    #[test]
+    fn close_poses_join() {
+        let turned = |x: f32, a: f32| {
+            let (s, c) = a.sin_cos();
+            MovedPose { ax: [[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]], ..pose(x) }
+        };
+        let all: Vec<MovedPose> = (0..6).map(|i| turned(0.01 * i as f32, 0.02 * i as f32)).collect();
+        let mut t = Trails::default();
+        all.windows(2).for_each(|w| t.add(w));
+        let got = t.take();
+        assert_eq!(got.len(), 1);
+        let u = &got[0];
+        for m in &all {
+            assert!((Vec3::from(u.c) - Vec3::from(m.c)).length() + m.r <= u.r + 1e-5);
+            for k in 0..8 {
+                let corner = (0..3).fold(Vec3::from(m.bc), |p, i| p + Vec3::from(m.ax[i]) * m.h[i] * if k >> i & 1 == 0 { 1.0 } else { -1.0 });
+                let d = corner - Vec3::from(u.bc);
+                assert!((0..3).all(|i| d.dot(Vec3::from(u.ax[i])).abs() <= u.h[i] + 1e-5));
+            }
+        }
+        t.add(&[pose(0.0), pose(2.0)]);
+        assert_eq!(t.take(), [pose(0.0), pose(2.0)]);
     }
 
     /// Marks a job has not taken keep their changes; the stamps are the later ones'.

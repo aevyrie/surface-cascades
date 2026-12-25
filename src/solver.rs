@@ -1100,6 +1100,7 @@ impl Solver {
         if let Some((state, batch)) = if sync { self.job.finish() } else { self.job.poll(crate::probe_job::SLICE_MS) } {
             self.took = self.job_frames;
             self.cpu_ms.extend([("job time", batch.ms), ("job frames", self.took as f64)]);
+            self.cpu_ms.extend(["job rings", "job active", "job marks", "job moved", "job lists"].into_iter().zip(batch.parts));
             (self.state, self.ready) = (Some(state), Some(batch));
         }
         self.cpu_ms.push(("job slice", t0.elapsed().as_secs_f64() * 1e3));
