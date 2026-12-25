@@ -1003,6 +1003,8 @@ fn dl_march(px: vec2u, p: vec3f, n: vec3f) -> u32 {
         sk = vec2f(dot(hist[tk + TILE_SKIP + i / 4u], select(vec4f(0.), vec4f(1.), c)),
                    dot(hist[tk + TILE_SKIP + SLOT_WORDS + i / 4u], select(vec4f(0.), vec4f(1.), c)));
       }
+      // proved clear up to the ray's end: a march would take its first sample past it
+      if (sk.x <= .01 && sk.y >= L.tmax) { dl_put(i, hz); continue; }
       g_sh_static = (tm.y & (1u << i)) != 0u;
       j = -1; t0 = .01; acc = 0.;
     }
