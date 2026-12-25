@@ -18,6 +18,7 @@ mod gpuq;
 mod mesh;
 mod movers;
 mod linker;
+mod job;
 mod loader;
 mod lod;
 mod perf;
