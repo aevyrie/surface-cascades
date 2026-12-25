@@ -144,6 +144,9 @@ on battery (the GPU can then run at a fraction of its speed): that run's times d
 this one, so the frame interval is the slower of the two), and a camera move's CPU work spread over frames. Without it a
 `--shot` run waits for the GPU every frame, which makes its images repeatable and its frame interval the sum of CPU and
 GPU time. Don't compare images from `--timing` runs.
+In a `.shots` script, a step given in seconds (`30s - freeze=0 sway=6`) runs that long: with `freeze=0` the scene's
+animation runs, and `sway=<s>` turns and slides the camera about its pose with that period, so `--timing` runs measure
+frames with things moving.
 Scripted runs (`--frames`, `--shot`, `--bench`, `--ghost`) ignore input and open without taking focus. They render headless at 1280×800 (`--headless-res WxH` sets another size) and fail after 120 s without a completed
 frame (`--watchdog s`; time spent waiting for the GPU doesn't count).
 A shot to be set beside a Cycles render takes `--flare 0`: Cycles renders have no lens glare, so with it the bright

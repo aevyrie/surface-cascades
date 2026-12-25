@@ -615,6 +615,10 @@ pub const DEBUG_VIEWS: [&str; 9] = [
     "near-field occlusion (hits within d0)",
 ];
 
+/// Controls::sway: radians, metres
+const SWAY_TURN: f32 = 0.6;
+const SWAY_SLIDE: f32 = 1.0;
+
 /// UI toggles (the checkboxes/sliders of index.html) and orbit camera.
 /// near-field history length (frames) by default; the neighbourhood clamp in near_indirect keeps it from ghosting
 pub const NEAR_HIST_DEFAULT: u32 = 31;
@@ -640,6 +644,9 @@ pub struct Controls {
     pub flare_fireflies: bool,
     /// temporal antialiasing (key A in orbit mode, `taa`)
     pub taa: bool,
+    /// scripted camera motion (setting `sway`): the period in s of a turn of ±SWAY_TURN and a slide of ±SWAY_SLIDE about
+    /// the camera's own pose (0: still)
+    pub sway: f32,
     pub probes: i32,
     /// probe overlay coloured by update age (Shift+P, `probeAge`)
     pub probe_age: bool,
@@ -805,6 +812,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
                 ms => Some(ms.parse().unwrap_or(c.last_time)),
             }
         }
+        "sway" => match f() { Some(x) => c.sway = x.max(0.0), None => return false },
         "probes" => match v.parse::<i32>() { Ok(x) => c.probes = x.clamp(-1, cfg.levels as i32 - 1), Err(_) => return false },
         "probeAge" | "probe-age" => c.probe_age = matches!(v, "1" | "on" | "true"),
         "debug" => match DEBUG_KEYS.iter().position(|k| *k == v).or_else(|| v.parse::<usize>().ok().filter(|&i| i < DEBUG_VIEWS.len())) {
@@ -1169,6 +1177,7 @@ impl Controls {
             flare_blades: 3,
             flare_fireflies: false,
             taa: true,
+            sway: 0.0,
             probes: o.probes.unwrap_or(-1),
             probe_age: false,
             debug: o.debug.unwrap_or(0),
@@ -1471,6 +1480,13 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     // a glTF scene's animated camera, when it is the current preset, takes the camera node's pose instead (finish_frame)
     let (eye, rt, up, fw) = match &bench {
         Some(b) if b.run_ms > -WARM_MS => b.basis,
+        _ if c.sway > 0.0 => {
+            let w = std::f32::consts::TAU * (c.last_time / 1e3 / c.sway as f64).fract() as f32;
+            let (eye, r, _, _) = c.basis();
+            let d = -dir_of(c.yaw + SWAY_TURN * w.sin(), c.pitch);
+            let rt = d.cross(Vec3::Y).normalize();
+            (eye + r * SWAY_SLIDE * (2.0 * w).sin(), rt, rt.cross(d), d)
+        }
         _ => c.basis(),
     };
     let mut f = shared.0.lock().unwrap();
@@ -1677,15 +1693,18 @@ fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &
 }
 
 /// A shot script (`--shot <file>.shots`): one scene load, then a list of shots taken in order. Each line is
-/// `<frames> <out.png | -> [key=value ...]`: apply the settings (runtime settings, as URL parameters; `REF_FILE=path`
+/// `<frames | seconds, as in 30s> <out.png | -> [key=value ...]`: apply the settings (runtime settings, as URL parameters; `REF_FILE=path`
 /// loads another reference image), run that many frames, save the output (`-`: none), and print `SHOT <out>` and the
 /// perf table. Frames count from the previous shot, so a shot that changes only what is displayed (a debug view,
 /// the reference) needs a few frames, and one that changes the solution (probes, bounce) needs it to reconverge.
 #[derive(Default)]
 pub struct ShotScript {
-    steps: Vec<(u32, String, Vec<(String, String)>)>,
+    /// (frames, seconds, output, settings); seconds 0: the frames count
+    steps: Vec<(u32, f64, String, Vec<(String, String)>)>,
     i: usize,
     n: u32,
+    /// when the step's frames began
+    t0: Option<bevy::platform::time::Instant>,
     /// 0 = apply the step's settings, 1 = running its frames, 2 = waiting for its capture
     phase: u8,
 }
@@ -1695,13 +1714,18 @@ fn shot_script(s: &mut ShotScript, file: &str, cfg: &ViewerConfig, perf: &PerfRe
         let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("--shot {file}: {e}"));
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             let mut w = line.split_whitespace();
-            let frames = w.next().and_then(|f| f.parse().ok()).unwrap_or_else(|| panic!("{file}: '{line}' needs <frames> <out>"));
+            let len = w.next().unwrap_or_default();
+            let len = match len.strip_suffix('s') {
+                Some(s) => s.parse().ok().map(|s| (1, s)),
+                None => len.parse().ok().map(|n| (n, 0.0)),
+            };
+            let (frames, secs) = len.unwrap_or_else(|| panic!("{file}: '{line}' needs <frames> <out>"));
             let out = w.next().unwrap_or_else(|| panic!("{file}: '{line}' needs <frames> <out>")).to_string();
             let sets = w.map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).unwrap_or_else(|| panic!("{file}: '{kv}' is not key=value"))).collect();
-            s.steps.push((frames, out, sets));
+            s.steps.push((frames, secs, out, sets));
         }
     }
-    let Some((frames, out, sets)) = s.steps.get(s.i) else {
+    let Some((frames, secs, out, sets)) = s.steps.get(s.i) else {
         exit.write(AppExit::Success);
         return;
     };
@@ -1720,11 +1744,11 @@ fn shot_script(s: &mut ShotScript, file: &str, cfg: &ViewerConfig, perf: &PerfRe
             if let Some(run) = perf.0.lock().unwrap().run.as_mut() {
                 run.clear();
             }
-            (s.n, s.phase) = (0, 1);
+            (s.n, s.phase, s.t0) = (0, 1, Some(bevy::platform::time::Instant::now()));
         }
         1 => {
             s.n += 1;
-            if s.n >= (*frames).max(1) {
+            if s.n >= (*frames).max(1) && s.t0.is_none_or(|t| t.elapsed().as_secs_f64() >= *secs) {
                 if out != "-" {
                     shared.0.lock().unwrap().capture = Some(out.clone());
                 }
