@@ -1396,8 +1396,8 @@ impl Io {
     }
 }
 
-/// The rings, following the newest camera off the frame: on a thread of their own (with a few more, all below normal
-/// priority, that snap), or on the web in slices of the frame's (`poll`).
+/// The rings, following the newest camera off the frame: on a thread of their own (with a few more that
+/// snap), or on the web in slices of the frame's (`poll`).
 pub struct RingJob {
     /// None: a single stack, which never moves
     job: Option<Job<()>>,
