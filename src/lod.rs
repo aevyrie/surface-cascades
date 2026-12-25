@@ -675,21 +675,20 @@ impl Lod {
             }
         }
         // admission: Run, then Pend (finer levels first) and the wake lists (their demand, or a share of what is left in
-        // proportion to it), then the Tick sets, stalest entry first; each class of an entry is admitted whole (Tick:
-        // its clock ticks) or held
+        // proportion to it), then the Tick sets, stalest entry first. Pend is admitted probe by probe, as many as fit (an
+        // entry's class can be larger than any frame's budget; the rest wait); a Tick set whole (its clock ticks) or held
         let cost = |g: &LodGrid, c: &Class| c.slices.len() as u64 * g.ut as u64;
         let mut used: u64 = self.grids.iter().zip(&run).map(|(g, c)| cost(g, c) + c.sub.len() as u64 * SUB_TEXELS as u64).sum();
         let cap = budget.unwrap_or(u64::MAX);
         let mut by_level: Vec<usize> = (0..n).collect();
         by_level.sort_by_key(|&i| (i % self.nls, i));
-        let mut take_pend = vec![false; n];
+        let mut take_pend = vec![0usize; n];   // probes
         let mut wake = vec![0u32; n];
         for &i in &by_level {
-            let c = cost(&self.grids[i], &pend[i]);
-            if c > 0 && used + c <= cap {
-                used += c;
-                take_pend[i] = true;
-            }
+            let g = &self.grids[i];
+            let c = g.upl as u64 * g.ut as u64;   // a probe's texels
+            take_pend[i] = (pend[i].slices.len() / g.upl as usize).min((cap.saturating_sub(used) / c.max(1)) as usize);
+            used += take_pend[i] as u64 * c;
         }
         // the wake lists share what is left in proportion to their demand: every level's changes keep moving (a bounce
         // building up runs through the coarse levels' far field as much as through the fine ones)
@@ -729,11 +728,13 @@ impl Lod {
         for i in 0..n {
             let g = &mut self.grids[i];
             let clock = self.clock[i];
-            if take_pend[i] {
-                for &e in &pend[i].slices {
-                    g.pend[((e >> 2) / g.upl) as usize] = false;
-                }
+            // the pending probes admitted (their slices come first), and those that still wait
+            let mut held = Class { slices: pend[i].slices.split_off(take_pend[i] * g.upl as usize), ..Default::default() };
+            for &e in &pend[i].slices {
+                g.pend[((e >> 2) / g.upl) as usize] = false;
             }
+            (held.sub, pend[i].sub) = pend[i].sub.iter().partition(|&&e| g.pend[((e >> 2) / g.sub_pp) as usize]);
+            (held.near, pend[i].near) = pend[i].near.iter().partition(|&&k| g.pend[k as usize]);
             let (sl, sb, nr) = (&mut slices[i], &mut subs[i], &mut nears[i]);
             let mut r = std::mem::take(&mut run[i]);
             sb.append(&mut r.sub);
@@ -749,7 +750,8 @@ impl Lod {
                 }
             };
             put(&mut r, true);
-            put(&mut pend[i], take_pend[i]);
+            put(&mut pend[i], true);
+            put(&mut held, false);
             put(&mut tick[i], take_tick[i]);
             if take_tick[i] {
                 self.clock[i] = clock.wrapping_add(1);
@@ -974,6 +976,19 @@ mod tests {
         assert_eq!((w.seg[0].1, w.seg[1].1), (10, 0));
         let w = lod.schedule(0, 2.0, 0, &[0, 10], Some(10 * 16));
         assert_eq!((w.seg[0].1, w.seg[1].1), (0, 5), "level 1 waited longer: its set (5 · 32 texels) goes first");
+    }
+
+    /// Probes needed again are admitted as far as the budget goes, whole probes each frame, until none waits.
+    #[test]
+    fn budget_splits_a_pending_class() {
+        let mut lod = two_levels();
+        lod.schedule(0, 2.0, 0, &[0, 10], None);
+        lod.grids[1].pend.fill(true);
+        for (slices, left) in [(4, 3), (4, 1), (2, 0)] {
+            let w = lod.schedule(0, 2.0, 0, &[0, 10], Some(2 * 64));
+            assert_eq!(w.seg[1].1, slices, "two slices a probe");
+            assert_eq!(lod.grids[1].pend.iter().filter(|&&p| p).count(), left);
+        }
     }
 
     /// Wake lists are granted the demand last read back ahead of the periodic sets, then whatever budget is left, up

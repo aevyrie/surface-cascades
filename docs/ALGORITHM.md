@@ -375,7 +375,7 @@ one). Below that the frame saves little, and slices so rarely updated that neigh
 different ages show as blocks at the probes' spacing.
 Fresh probes (cells that entered a window, probes newly in LOD range) and the texels a moving object reaches always
 run: fresh probes' seam codes and history are invalid until they trace, and other probes merge them. Probes needed again come
-next, finer levels first, then the slices queued in the wake lists (each entry as many as its last wake list read
+next, finer levels first, as many whole probes as fit (the rest wait for the next frames), then the slices queued in the wake lists (each entry as many as its last wake list read
 back held; when they don't all fit, the entries share what is left in proportion to that, so a bounce building up
 moves through the coarse levels' far field as fast as through the fine levels), then each entry's periodic set due at its next tick, the entry that waited
 longest first. Budget left after the periodic sets raises the wake lists' limits, so queued slices are cut only
