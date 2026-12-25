@@ -290,7 +290,7 @@ there (a face over open space) the radiance beyond t_k is 0. A hit is shaded wit
 meets, as a specular hit is (`hit_id`, below): in the gap under a resting object, narrower than a voxel, the field's
 nearest-voxel material switches between the object's and the floor's in voxel-sized blocks, which the hits would
 carry into the contact shadow as tinted patches. Rays start where the distance field is at least twice
-the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. The same trace runs on the solver side for coarse probes (`near_field.wgsl`). The rays run
+the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. The solver traces [0, start) for coarse probes too (Coarse probes' near fields, below). The rays run
 before the view pass, from this frame's G-buffer, at a fixed number of points per frame whatever the resolution and
 whatever moves (setting `contactDetail`; high, the default: 256,000; medium: 113,800): the pixels of a grid of stride
 s = max(2, √(pixels / points)), and nothing in it changes from frame to
@@ -316,6 +316,22 @@ radius), subtracted from its bounding sphere's distance.
   the view moves, trading it for lag (E7), and next to a moving object it stays.
 - **E6b, contact blur.** The box spreads the contact term over 3 s pixels of its surface: a contact shadow is that much
   wider, and lighter at its line, than the traced one (s = 2 at 1280×800; medium: 3).
+
+### Coarse probes' near fields
+
+A level-i probe's merged radiance covers [start_i, ∞). Lookups that read level i for all light (hits, pixels beyond the
+finer level) need [0, start_i) as well: `near_field.wgsl` traces 8 × 8 octahedral directions over it and stores each
+hit's radiance, and nothing where a ray misses. The probe's integration (`near_irr.wgsl`, one workgroup per probe)
+takes a hit's radiance from that tile and a miss's from the probe's merged radiance in the same solid angle.
+
+The two run on different terms. A probe integrates in the frame any of its slices changes (the GPU queues it as the
+slice runs), so light from beyond start is never late. Its rays are traced only to keep the hits current: near fields
+take at most a quarter of the frame's fixed work (`lod.rs` NEAR_SHARE; at high 512 of them), whatever the scene. New probes come first, in the frame they
+enter, and are the only ones traced beyond that number. Then come the probes whose near field is out of date, because
+their radiance changed since its last trace (known to the CPU from the change marks it reads back, a few frames late)
+or because a moving object reached it: each is due 4 frames after its last trace at the earliest. The rest refresh at 8
+times their level's period. When more are due than fit, those overdue by the most of their own periods go first and
+the others wait.
 
 ## Moving objects
 
@@ -372,8 +388,8 @@ that frame runs the list with the slice's level (indirect dispatches sized on th
 without a readback, and a still scene queues nothing. A moving object updates what it reaches in
 the frame it moves: per mover that moved, a sphere holding it at both poses (its bounding sphere grown by how far
 any of its points moved) marks the texels of every active probe whose thin ray passes through it within the ray's
-interval (tested exactly, after cone tests per slice and per run of 8 texels), and the near field of a probe whose
-interval start encloses part of it. The seams a texel traces at its interval's ends are a probe spacing long; an
+interval (tested exactly, after cone tests per slice and per run of 8 texels), and makes the near field of a probe
+whose interval start encloses part of it out of date. The seams a texel traces at its interval's ends are a probe spacing long; an
 object there reaches the texel through the change rule, as a parent's change does. Where their slice is not due, the marked texels update in runs of 8 (a list of their own,
 dispatched with their level), and a run counts as changed against the same limit as a slice. A changed run queues
 its slice in the wake list as a changed slice does, so the texels the object reached trace again within the 4-frame
@@ -384,15 +400,17 @@ trace is deterministic, so refreshing unchanged inputs would repeat its last res
 
 The periods count ticks of each level entry's own round-robin clock. The probe updates do a fixed amount of work per
 frame, counted in cascade texels (`giQuality`: 2^17 at high, 3·2^15 at medium, 2^16 at low), whatever the scene, the
-camera or the time a frame takes; a near-field probe counts as its 64 rays. Every kind of update is taken from it, in
+camera or the time a frame takes; a near field counts as its 64 rays. Every kind of update is taken from it, in
 this order, and every kind can be cut to what is left:
+- The coarse probes' near fields, up to a quarter of the frame (Coarse probes' near fields); the shares below are of
+  what they leave.
 - Probes in cells that entered a window. Their seam codes and history are invalid until they trace, and other probes
   merge them, so they always run; the ring follow that snaps them (Probe rings) takes at most half the frame's work.
 - The texels a moving object reaches, up to 3/8 of the frame. They run by direction range, the same 8 directions of
   every probe on the same frame, in turn: over their share, the time until an object's texels follow it grows.
 - Probes needed again and probes newly in LOD range (they hold older light), finer levels first, as many whole probes
   as fit; the rest wait for the next frames.
-- The slices queued in the wake lists, after the near fields they bring: each entry as many as its last wake list read
+- The slices queued in the wake lists: each entry as many as its last wake list read
   back held; when they don't all fit, the entries share what is left in proportion to that, so a bounce building up
   moves through the coarse levels' far field as fast as through the fine levels.
 - The entries' periodic sets, which keep three quarters of the frame from the kinds before them: while light
@@ -502,6 +520,8 @@ Lipschitz bound, the longest stretch of the ray over which every point of every 
 disc pay nothing extra.
 A pixel's lights and their cones run in one loop, one cone march per pass: a pixel that splits marches its sub-cones
 while the others in its SIMD group march their next lights' cones, instead of waiting for it.
+In the open the march steps by the distance, but at least half of the cone's radius (2 mm to 3 cm): closer samples
+would resolve an occluder's edge finer than the cone is wide.
 Inside solid the march steps at most 3 cm, under half of an open surface's slab in the fields (1.75 voxels, 7 cm at a
 4 cm voxel) and half the thinnest closed wall scenes are built with (`scene_lib.min_thickness`, at least 6.25 cm), so
 a run through either keeps a sample inside it. A point deeper inside solid than the cone's radius blocks the whole disc.
@@ -574,32 +594,37 @@ pixels' marches toward that light then read the static field only, as a probe's 
 (below): no moving object can enter their cones.
 It also proves the other side, that every pixel's march returns 0: the march returns 0 at its first solid sample
 deeper than its cone's radius r, and next to any point it passes it has a sample within half of max(r, 3 cm) (inside
-solid it steps less than that unless it is already that deep; outside it never steps past solid). So an axis point
+solid it steps less than that unless it is already that deep; outside, where it may step farther than the distance, it
+steps at most half of r and 3 cm). So an axis point
 of static solid whose depth exceeds ρ(1 − s/D) + r + (½ + T) max(r, 3 cm) (T: the slope bound, r = K s/D, toward the
 sun ρ and T s) blocks every pixel, if the march's next sample still lies short of every ray's end, the point is no
 light's surface, and no moving object comes within the samples' reach. The axis is walked through the first two solid
 runs it meets. Blocked lights take shadow factor 0 without a march; this covers the walls between rooms that are too
 thin for the probes' larger balls (below) to prove.
 
-A pixel's direct light and its highlights (`direct_spec`) are shaded in a pass of their own before the view pass, which
-adds them to the pixel's indirect and reflected light (`view.wgsl` `dl_main`). Of the specular lobe the highlights
-need only the end of its traced interval, which the direct pass takes from the cascade's level starts without tracing
-the lobe. Both passes evaluate the same functions on the same G-buffer sample, so the image is the one a single pass
-would give; the shadow marches run in a kernel with a fraction of the view shader's registers, at higher occupancy.
-Only the pixels on a grid march their shadow rays (setting `shadowQuality`: stride 4 by default, one pixel in 16; low
-8; reference 1, every pixel), one thread per grid pixel. Every other pixel takes each light's factor from the four
-grid pixels at the corners of its cell, weighted bilinearly, over the corners on its own surface (within the stride's
-pixel footprints of its plane, normals within 25°); with none it takes the corner nearest its plane. A marched factor
-is divided by the share of the cone above the receiver's plane, which differs from pixel to pixel on a curved
-surface, so the corners hand over each factor times their own plane's share and the pixel divides by its own. Only
-the corners that evaluated a light count for it (the probes' proof that it is blocked counts, as factor 0); a light
-below a corner's horizon or too faint there is unknown to that corner. A light that reaches a pixel though no corner
-knows it (a sliver beside an edge, the last rows of the screen, whose cells have corners outside it) takes its factor
-from the probes, as probe-ray hits do (below); on a moving rigid object, or where no probe covers the pixel, it is
-unshadowed. The grid is the same every frame, and the filled pixels' kernel has no march.
-A light whose unshadowed irradiance at a pixel is at most 5% / N of the N lights' reaching it takes its shadow
-factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of the
-pixel's direct light, so their coarser shadows can move it by no more than that.
+A pixel's direct light and its highlights are shaded in two passes of their own before the view pass, which adds them
+to the pixel's indirect and reflected light. The first (`view.wgsl` `dl_main`) marches the shadows and keeps only each
+light's shadow factor; it runs on a grid of pixels (setting `shadowQuality`: stride 4 by default, one pixel in 16; low
+8; reference 1, every pixel). Above 1920x1080 the stride widens, to 8 at most, so that the grid keeps at most 130,000
+points and the marches cost the same at any resolution. The second (`dl_fill_main`) runs on every pixel without a
+march: it visits each light once, takes its factor, and adds its irradiance and highlight. A light whose factor is 0
+is not evaluated, so a pixel pays for the lights that reach it. Of the specular lobe the highlights need only the end
+of its traced interval, which comes from the cascade's level starts without tracing the lobe. The fill keeps the
+factors in vectors, picks bytes by shifts, and reads the LTC table once per pixel for all rectangles.
+
+A pixel takes each light's factor from the four grid pixels at the corners of its cell, weighted bilinearly, over the
+corners on its own surface (within the stride's pixel footprints of its plane, normals within 25°); with none it takes
+the corner nearest its plane. A marched factor is divided by the share of the cone above the receiver's plane, which
+differs from pixel to pixel on a curved surface, so the corners hand over each factor times their own plane's share
+and the pixel divides by its own. Only the corners that evaluated a light count for it (a proof that it is blocked
+counts, as factor 0); a light below a corner's horizon or too faint there is unknown to that corner. A light that
+reaches a pixel though no corner knows it (a sliver beside an edge, the last rows of the screen, whose cells have
+corners outside it) takes its factor from the probes, as probe-ray hits do (below); on a moving rigid object, or where
+no probe covers the pixel, it is unshadowed. The grid is the same every frame.
+A light whose unshadowed irradiance at a grid pixel is at most 5% / N of that of the N lights reaching it takes its
+shadow factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of
+what the N can give, so their coarser shadows can move the pixel's direct light by no more than that. Lights proved
+blocked count too: otherwise the choice, and with it the light's shadow, would change from one tile to the next.
 
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
 quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every
