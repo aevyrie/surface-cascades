@@ -782,15 +782,26 @@ fn vis_level_end(acc: array<vec4f, VIS_ACC>, ws: f32, wt: f32, rest: ptr<functio
 // One direct_light_m call site (GPU compilers inline every call).
 // With g_hit_stored the direct light is the probes' stored light (light_vis.wgsl: each probe's lights at its own
 // position and normal, through its factors), interpolated as the factors are, where the probes cover the hit.
+// Lights whose factor is 0 are left out: they add nothing.
 struct HitLight { d: vec3f, b: vec3f }
+// the slots whose 8-bit factor in f is not 0
+fn lit_slots(f: Words) -> u32 {
+  var m = 0u;
+  for (var w = 0u; w < S_WORDS; w++) {
+    let v = word(f, w); let b = (((v & 0x7f7f7f7fu) + 0x7f7f7f7fu) | v) & 0x80808080u;   // per byte its top bit: not 0
+    m |= (((b >> 7u) & 1u) | ((b >> 14u) & 2u) | ((b >> 21u) & 4u) | ((b >> 28u) & 8u)) << (4u * w);
+  }
+  return m;
+}
 var<private> g_hit_stored: bool = false;
 fn hit_light(p: vec3f, n: vec3f, mover: bool, bounce: bool, base: bool) -> HitLight {
   g_vis_use = 0u;
   let dir = VIS_CACHE && frame.direct != 0u && !mover;
   let f = probe_read(p + n * .01, n, dir, bounce, base, false);
   if (g_hit_stored && g_pf_ok) { return HitLight(g_pf_ed, g_pf_irr); }
-  if (g_pf_ok) { g_vis_in = f; g_vis_use = ALL_SLOTS; }
-  let R = direct_light_m(p, n, SH_LIFT, ALL_SLOTS);
+  var lit = ALL_SLOTS;
+  if (g_pf_ok) { g_vis_in = f; g_vis_use = ALL_SLOTS; lit = lit_slots(f); }
+  let R = direct_light_m(p, n, SH_LIFT, lit);
   g_vis_use = 0u;
   return HitLight(R, g_pf_irr);
 }
