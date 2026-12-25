@@ -327,7 +327,7 @@ enum Plan {
     Full { near_all: u32 },
     /// `near`: the list's near fields to trace, `near_irr`: the coarse probes to integrate from the same offset;
     /// `wake`: the wake slot run this frame (None: no change marks, contribution scheduling off)
-    Lod { seg: Vec<(u32, u32)>, irr: (u32, u32), near: (u32, u32), near_irr: u32, wake: Option<u32> },
+    Lod { irr: (u32, u32), near: (u32, u32), near_irr: u32, wake: Option<u32> },
 }
 
 /// wake lists (cascade.wgsl): slots, one run per frame (lod.rs LATENCY + 1: a slot is never filled while it runs)
@@ -1204,7 +1204,7 @@ impl Solver {
                 }
             }
         }
-        self.plan = Plan::Lod { seg: w.seg, irr: w.irr, near: w.near, near_irr: w.near_irr, wake };
+        self.plan = Plan::Lod { irr: w.irr, near: w.near, near_irr: w.near_irr, wake };
     }
 
     /// The frame's segments and dispatches: per wave its entries, each segment over whole workgroups, as many

@@ -395,7 +395,8 @@ The periods count ticks of each level entry's own round-robin clock. The probe u
 frame, counted in cascade texels (`giQuality`: 2^17 at high, 3·2^15 at medium, 2^16 at low), whatever the scene, the
 camera or the time a frame takes; a near field counts as its 64 rays. Every kind of update is taken from it, in
 this order, and every kind can be cut to what is left:
-- The coarse probes' near fields, up to a quarter of the frame (Coarse probes' near fields).
+- The coarse probes' near fields, up to a quarter of the frame (Coarse probes' near fields); the shares below are of
+  what they leave.
 - Probes in cells that entered a window. Their seam codes and history are invalid until they trace, and other probes
   merge them, so they always run; the ring follow that snaps them (Probe rings) takes at most half the frame's work.
 - The texels a moving object reaches, up to 3/8 of the frame. They run by direction range, the same 8 directions of
