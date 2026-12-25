@@ -217,10 +217,12 @@ stacks' top levels, whose last holds the scene.
 
 No frame waits for this work. The rings belong to a job (`RingJob`, job.rs) on a thread of its own, below normal
 priority, with a third of the cores' number of threads (4 at most) to snap on; the web build, which has one thread, runs
-the same function for about 1 ms a frame, and it can stop between any two cells. The job follows the newest camera: it moves the windows, gives slots to the cells it knows, then
-snaps, first what the view reads and then what lies behind it, in each case the coarsest levels first and in a level the 8³-cell chunks nearest
-the view first. A newer camera takes over after each few chunks; a cell that leaves its window before its turn is
-never snapped. What changed goes to the frame in updates of at most 1024 slots, whose new probes have at most half the
+the same function for about 1 ms a frame, and it can stop between any two cells. The job follows the newest camera through
+the levels, the coarsest first: it moves the level's window, gives slots to the cells it knows, then snaps, first what the
+view reads (the 8³-cell chunks nearest it first), and once every level has that, what lies behind the view. A finer level
+keeps its old window until its turn, so after a jump the coarse light returns while the old place's slots are still being
+freed. A newer camera takes over after each few chunks; a cell that leaves its window before its turn is
+never snapped. What changed goes to the frame in updates of at most 4096 slots, whose new probes have at most half the
 frame's probe work in texels, so what a frame applies is bounded whatever the camera does. An update holds the slots,
 the cell index and the links that go with them, so the probes a frame reads are always consistent. Under fast motion or after a jump the
 picture thus starts from the coarse levels and the fine ones fill in. Scripted runs wait for the job at every camera,
