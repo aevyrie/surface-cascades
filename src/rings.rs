@@ -84,8 +84,8 @@ struct SnapMemo(std::sync::RwLock<SnapCells>);
 
 #[derive(Default)]
 struct SnapCells {
-    far: std::collections::HashMap<(u32, IVec3), [u64; 8]>,
-    near: std::collections::HashMap<(u32, IVec3), Option<(Vec3, Vec3)>>,
+    far: bevy::platform::collections::HashMap<(u32, IVec3), [u64; 8]>,
+    near: bevy::platform::collections::HashMap<(u32, IVec3), Option<(Vec3, Vec3)>>,
 }
 
 impl SnapCells {
@@ -171,7 +171,7 @@ pub struct Entry {
     n_free: usize,
     /// per free slot: the cell it last held, with that cell's probe (position, normal); `held` maps such cells back
     left: Vec<Option<(IVec3, Vec3, Vec3)>>,
-    held: std::collections::HashMap<IVec3, u32>,
+    held: bevy::platform::collections::HashMap<IVec3, u32>,
     /// slots that took back the cell they last held, with the same probe, since the last take_kept
     kept: Vec<u32>,
     pub pos: Vec<Vec3>,
@@ -195,6 +195,8 @@ pub struct Entry {
     /// changed while cells were pending: a refit (view-limited), and the entries that merge into it relinked in full,
     /// owed once they are all snapped
     owed: (bool, bool),
+    /// cells that gained or lost their slot since the entries that merge into this one were last linked to it
+    changed: Vec<IVec3>,
     /// changed since the last upload (take_dirty): slots (position, normal), toroidal index cells, links
     dirty_slots: Vec<u32>,
     dirty_cells: Vec<u32>,
@@ -226,6 +228,7 @@ impl Entry {
             last: None,
             pending: Default::default(),
             owed: (false, false),
+            changed: vec![],
             dirty_slots: vec![],
             dirty_cells: vec![],
             dirty_links: vec![],
@@ -297,6 +300,7 @@ impl Entry {
         self.cell_of[k as usize] = Some(a);
         self.pos[k as usize] = p;
         self.nrm[k as usize] = n;
+        self.changed.push(a);
         self.dirty_slots.push(k);
         self.dirty_cells.push(t as u32);
         Some(k)
@@ -317,6 +321,7 @@ impl Entry {
                 let cell_of = &self.cell_of;
                 self.free.retain(|&j| cell_of[j as usize].is_none() && !std::mem::replace(&mut listed[j as usize], true));
             }
+            self.changed.push(a);
             self.dirty_slots.push(k as u32);
             self.dirty_cells.push(t as u32);
         }
@@ -541,6 +546,7 @@ impl RingSet {
         for en in &mut rs.entries {
             en.take_dirty();
             en.take_dirty_links();
+            en.changed.clear();
         }
         rs
     }
@@ -701,19 +707,37 @@ impl RingSet {
         c.links = links;
     }
 
-    /// Links of entry e's slots in `ks` only (its parent entry unchanged: only these slots took in or gave up a cell).
-    fn link_slots(&mut self, e: usize, ks: &[u32]) {
+    /// Links of entry e's slots in `ks`, and with `parent` of those whose parents include a cell that changed in the
+    /// parent entry (`Entry::changed`).
+    fn link_slots(&mut self, e: usize, ks: &[u32], parent: bool) {
         let Some(pe) = parent_entry(e, self.nls, self.entries.len()) else { return };
         let (lo, hi) = self.entries.split_at_mut(pe);
         let (c, p) = (&mut lo[e], &hi[0]);
         if c.links.len() != c.pos.len() {
             return self.link(e);
         }
-        for &k in ks {
-            let k = k as usize;
-            c.links[k] = if c.cell_of[k].is_some() { link(self.anchor, c.pos[k], p) } else { ParentLink { idx: [-1; 8], w: [0.0; 8] } };
+        let anchor = self.anchor;
+        let mut ks = ks.to_vec();
+        if parent && !p.changed.is_empty() {
+            // the lowest corner cells (link_base) of the probes a changed cell is a parent of, by toroidal cell
+            let mut near = vec![false; p.slot_of.len()];
+            for &a in &p.changed {
+                for j in 0..8 {
+                    near[p.tc(a - corner(j))] = true;
+                }
+            }
+            let (pos, cell_of) = (&c.pos, &c.cell_of);
+            let of = |k: &u32| cell_of[*k as usize].is_some() && near[p.tc(link_base(anchor, pos[*k as usize], p).0)];
+            ks.par_extend((0..pos.len() as u32).into_par_iter().with_min_len(4096).filter(of));
         }
-        c.dirty_links.extend_from_slice(ks);
+        for k in ks {
+            let i = k as usize;
+            let l = if c.cell_of[i].is_some() { link(anchor, c.pos[i], p) } else { ParentLink { idx: [-1; 8], w: [0.0; 8] } };
+            if l.idx != c.links[i].idx || l.w != c.links[i].w {
+                c.links[i] = l;
+                c.dirty_links.push(k);
+            }
+        }
     }
 
     /// Moves every window the camera is more than its lag off centre, then snaps the cells that entered: all of them,
@@ -832,14 +856,13 @@ impl RingSet {
         for &p in &parents {
             self.entries[p].owed.1 = false;
         }
-        // an entry whose parent entry changed relinks every probe; one that only changed itself, its changed slots
+        // the entries' changed slots, and the probes that merge a cell that changed in the parent entry
         for &e in &relink {
-            if parent_entry(e, self.nls, n).is_some_and(|p| parents.contains(&p)) || !moved.iter().any(|m| m.0 == e) {
-                self.link(e);
-            } else {
-                let ks = self.entries[e].dirty_slots.clone();
-                self.link_slots(e, &ks);
-            }
+            let ks = self.entries[e].dirty_slots.clone();
+            self.link_slots(e, &ks, parent_entry(e, self.nls, n).is_some_and(|p| parents.contains(&p)));
+        }
+        for &p in &parents {
+            self.entries[p].changed.clear();
         }
         self.ms[2] = ms(t1);
         (moved, relink)
@@ -938,15 +961,24 @@ fn window_cells(org: IVec3, dims: IVec3) -> impl Iterator<Item = IVec3> {
     (0..dims.z).flat_map(move |z| (0..dims.y).flat_map(move |y| (0..dims.x).map(move |x| org + IVec3::new(x, y, z))))
 }
 
-/// trilinear parents of a probe at q in entry p (local slot indices, weights normalised over the present ones)
-fn link(anchor: Vec3, q: Vec3, p: &Entry) -> ParentLink {
+/// the lowest of the 8 cells of entry p whose centres surround q (from the anchor), and q's place among them
+fn link_base(anchor: Vec3, q: Vec3, p: &Entry) -> (IVec3, Vec3) {
     let g = (q - anchor) / p.s - 0.5;
     let b = g.floor();
-    let f = g - b;
-    let bi = b.as_ivec3();
+    (b.as_ivec3(), g - b)
+}
+
+/// corner j of 8
+fn corner(j: i32) -> IVec3 {
+    IVec3::new(j & 1, (j >> 1) & 1, j >> 2)
+}
+
+/// trilinear parents of a probe at q in entry p (local slot indices, weights normalised over the present ones)
+fn link(anchor: Vec3, q: Vec3, p: &Entry) -> ParentLink {
+    let (bi, f) = link_base(anchor, q, p);
     let mut l = ParentLink::default();
     for j in 0..8 {
-        let o = IVec3::new(j & 1, (j >> 1) & 1, j >> 2);
+        let o = corner(j);
         let pi = p.slot_at(bi + o);
         let tw = (if o.x == 1 { f.x } else { 1.0 - f.x }) * (if o.y == 1 { f.y } else { 1.0 - f.y }) * (if o.z == 1 { f.z } else { 1.0 - f.z });
         l.idx[j as usize] = pi;
@@ -1026,6 +1058,20 @@ mod tests {
             let same = kept[e].len() == rs.entries[e].links.len()
                 && kept[e].iter().zip(&rs.entries[e].links).all(|(a, b)| a.idx == b.idx && a.w == b.w);
             assert!(same, "entry {e}: incremental links differ from a full relink");
+        }
+        // and under a budget, once every cell is snapped
+        let mut rb = RingSet::new(&*sdf, &bounds, &cfg, v0.eye, 32.0, Some(v0));
+        let px = vec![16; rb.entries.len()];
+        for v in [view(v0.eye, Vec3::Z), v1] {
+            rb.follow(&*sdf, v.eye, Some(v), Some(SnapBudget { us: 300.0, texels: u64::MAX, probe_texels: &px }));
+        }
+        while rb.pending() {
+            rb.follow(&*sdf, v1.eye, Some(v1), Some(SnapBudget { us: 300.0, texels: u64::MAX, probe_texels: &px }));
+        }
+        for e in 0..rb.entries.len() {
+            let kept = rb.entries[e].links.clone();
+            rb.link(e);
+            assert!(kept.iter().zip(&rb.entries[e].links).all(|(a, b)| a.idx == b.idx && a.w == b.w), "entry {e}: links under a budget");
         }
         let fresh = RingSet::new(&*sdf, &bounds, &cfg, v1.eye, 32.0, Some(v1));
         let omni = RingSet::new(&*sdf, &bounds, &cfg, v1.eye, 32.0, None);
