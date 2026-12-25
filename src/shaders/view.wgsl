@@ -25,6 +25,12 @@ struct ViewU {
 @group(1) @binding(7) var gb_alb: texture_2d<f32>;
 // linear radiance at the jittered sample (TAA input), w = depth
 @group(1) @binding(8) var<storage, read_write> hdr: array<vec4f>;
+// The hits of the near trace, then of the quarter-rate reflections, which hit_shade.wgsl shades and adds, times their
+// weights, to the point's result in hist. Per grid point, compacted, the first weight of 0 ending them:
+// - near_main's near_hits() vec4s: per 4 hits their weights, then each one's (point, packed ray direction);
+// - spec_main's 3: (weight, how far off the surface it passed) of both, then each one's (point, packed direction).
+@group(1) @binding(11) var<storage, read_write> hits: array<vec4f>;
+fn near_hits() -> u32 { return 5u * ((clamp(vu.near.y, 1u, 16u) + 3u) / 4u); }
 
 // Exponential tonemap; gamma is applied by the sRGB swapchain (no pow(1/2.2) here).
 fn tonemap(c: vec3f) -> vec3f { return 1. - exp(-max(c, vec3f(0.)) * frame.expo); }
@@ -167,21 +173,6 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
 // over the near field's interval (lobe_lo), whose occluders cover their share of level c's radiance; lobes wider than
 // level 0's texel fade to irradiance. Hits and the cone's occluders keep is_direct_light emission: lights within the
 // traced interval reflect through the cone, and direct_spec gives the highlights of those beyond it (lobe_far).
-// (nq, f: the field's normal and values at the hit)
-fn lobe_hit(q: vec3f, rd: vec3f, nq: vec3f, f: FieldAt) -> vec3f {
-  let mat = material(q, hit_id(q, rd, f));
-  var L = mat.em;
-  if (dot(mat.alb, mat.alb) > 0.) {
-    // direct light and bounce at the hit from one read of the probes (lookup.wgsl hit_light): the bounce as probe-ray
-    // hits take it, the direct light the probes' stored light (g_hit_stored)
-    let on = hit_mover(f); let m = mover_light(q + nq * .01, nq, on);
-    g_hit_stored = true;
-    let hl = hit_light(q, nq, on_rigid_mover(f), on, m.w < 1., false);
-    g_hit_stored = false;
-    L += mat.alb * (1. - mat.metal * .5) / PI * (mix(hl.b, m.e, m.w) + hl.d);
-  }
-  return L;
-}
 // Level k of the ring stack whose base entry is b (k past the stack's top: the sky beyond the traced cone, which then
 // runs to t_max).
 fn lobe_start(b: i32, k: i32) -> f32 { return select(frame.t_max, lvx.c[b + k].y, b + k <= stack_top(b)); }
@@ -227,12 +218,20 @@ const SPEC_TRACE: bool = true;
 // growing as the lobe widens past level 0's texel. Analytic lights beyond t_end are not included (direct_spec adds
 // their highlights).
 fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
-  let lf = lobe_lf(rough); var L = vec3f(0.);
-  if (lf > -1.) { L = lobe_radiance(p, n, R, rough, lf); }
-  return vec4f(L, clamp(-lf, 0., 1.));
+  var L = lobe_radiance(p, n, R, rough);
+  if (SPEC_TRACE) {
+    for (var j = 0; j < 2; j++) { let h = g_lobe_h[j]; if (h.w > 0.) { L += vec4f(h.w * hit_radiance(h.q, R, h.dq, HIT_LOBE), 0.); } }
+  }
+  return L;
 }
+// a surface the lobe's cone meets: its weight in the lobe (0: none), a point on it, or as far as dq off it
+struct LobeHit { q: vec3f, w: f32, dq: f32 }
+var<private> g_lobe_h: array<LobeHit, 2>;
 fn spec_mix(L: vec4f, E: vec3f) -> vec3f { return mix(L.rgb, E / PI, L.a); }
-fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, lf: f32) -> vec3f {
+// spec_radiance without the light of the surfaces the cone meets, which it leaves in g_lobe_h
+fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
+  g_lobe_h[0].w = 0.; g_lobe_h[1].w = 0.; g_lobe_t = 0.;
+  let lf = lobe_lf(rough); let wide = clamp(-lf, 0., 1.); if (lf <= -1.) { return vec4f(0., 0., 0., wide); }
   let a = rough * rough;
   // the ring stack at p and, across its band, the next (weight rp.y); in each the lobe's fractional level, its
   // merged radiance beyond blended between the two levels. Up to four (stack, level) terms through one lobe_beyond
@@ -300,21 +299,15 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, lf: f32) -> vec3f {
       if (t >= t_end) { break; }
       t = min(t + select(max(d, .001), max(-d, .5 * r), hit), t_end);
     }
-    // front to back over the back surface and Lb (one lobe_hit call site)
+    // the front surface over the back one over Lb
     for (var j = 0; j < 2; j++) {
       let x = select(xf, xb, j == 0); if (x >= 1.) { continue; }
-      var q = ro + R * select(tf, tb, j == 0); let dq = select(df, db, j == 0); var v = R;
-      // the field at the hit; a near miss is first moved onto the surface it passed (one call site of the field)
-      var nq: vec3f; var f: FieldAt;
-      for (var k = 0; k < 2; k++) {
-        f = field_at(q); nq = hit_normal(q, f.s.x, f.d.x);
-        if (k == 1 || dq <= 0.) { break; }
-        q -= nq * dq; v = -nq;
-      }
-      L = mix(L, lobe_hit(q, v, nq, f), 1. - smoothstep(-1., 1., x));
+      let w = 1. - smoothstep(-1., 1., x);
+      L *= 1. - w; g_lobe_h[0].w *= 1. - w;
+      g_lobe_h[j] = LobeHit(ro + R * select(tf, tb, j == 0), w, select(df, db, j == 0));
     }
   }
-  return L;
+  return vec4f(L, wide);
 }
 
 // ---- near-field indirect diffuse ("cascade -1", vu.near.x) ------------------------------------------------------
@@ -325,23 +318,6 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, lf: f32) -> vec3f {
 // reprojected and accumulated.
 // 2: irr_at x SDF ambient occlusion.
 var<private> g_hist: vec4f = vec4f(0., 0., 0., -1.);
-// A near-trace hit's radiance: emission, or its albedo (hit_albedo) over the light reaching it. That light only feeds the pixel's
-// indirect light, as at a probe ray's hit, so its direct part reads the probes' cached shadow factors instead of
-// marching (lookup.wgsl hit_light).
-fn near_hit_radiance(q: vec3f, rd: vec3f) -> vec3f {
-  let f = field_at(q); let m = op_u(f.s, f.d); let mat = material(q, hit_id(q, rd, f));
-  var L = select(mat.em, vec3f(0.), is_direct_light(m.y));
-  if (dot(mat.alb, mat.alb) > 0.) {
-    // direct light and bounce from one read of the probes (lookup.wgsl hit_light)
-    let nq = hit_normal(q, f.s.x, f.d.x); let on = hit_mover(f); var E = vec3f(0.);
-    var m = MoverE(vec3f(0.), 0.); if ((VSKIP & 8u) == 0u) { m = mover_light(q + nq * .01, nq, on); }
-    let hl = hit_light(q, nq, on_rigid_mover(f), on, (VSKIP & 8u) == 0u && m.w < 1., false);
-    if ((VSKIP & 4u) == 0u) { E += hl.d; }
-    if ((VSKIP & 8u) == 0u) { E += mix(hl.b, m.e, m.w); }
-    L += hit_albedo(mat, nq, rd) / PI * E;
-  }
-  return L;
-}
 var<private> g_di: u32;               // this pixel's index (main)
 fn npx() -> u32 { return u32(frame.res.x) * u32(frame.res.y); }
 fn quads() -> vec2u { return (vec2u(frame.res) + 1u) / 2u; }
@@ -404,6 +380,10 @@ fn near_rot(g: vec2u) -> vec2f {
   return (vec2f(vec2u(3u * a + b, 3u * b + a)) + .5) / 9.;
 }
 const NEAR_CLEAR: f32 = .004;
+// near_trace's hits, compacted: (point, packed ray direction) and their weights in the contact term (0: none)
+var<private> g_near_h: array<vec4f, 16>;
+var<private> g_near_w: array<vec4f, 4>;
+// The contact term but for its hits' light
 fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<function, f32>) -> vec3f {
   // across a ring band the trace serves both stacks' near levels: a hit counts for level a within its d0 and for b
   // within its own, crossfaded by the band weight (near_levels)
@@ -411,12 +391,9 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<funct
   let da = vu.near_dist.x * near_level_start(nl.a); let db = vu.near_dist.x * near_level_start(nl.b);
   let d0 = select(da, max(da, db), nl.w > 0.);
   let t = normalize(select(cross(n, vec3f(1., 0., 0.)), cross(n, vec3f(0., 1., 0.)), abs(n.y) < .999)); let b = cross(n, t);
-  // small per-thread state (register pressure): compacted hit points, the hits' octahedral uv and hit masks
-  var Lh = vec3f(0.); var nh = 0.; var hit = 0u; var hitb = 0u;
-  var hq: array<vec3f, 16>; var nq = 0;   // hits, shaded after the loop (see below)
-  var huv: array<vec2f, 16>;   // the hits' octahedral uv in [0, 1]
-  var hw: array<f32, 16>;      // compacted hits' weights (1 outside a band)
-  var hd: array<vec3f, 16>;    // compacted hits' ray directions (the hit's material: hit_id)
+  // small per-thread state (register pressure): the hits' octahedral uv in [0, 1] and masks, their number
+  var nh = 0.; var hit = 0u; var hitb = 0u; var nq = 0;
+  var huv: array<vec2f, 16>; g_near_w = array<vec4f, 4>();
   // The rays start where the field clears trace()'s hit tolerance (.002) twice over. Near a concave edge the offset
   // pixel pn can lie within it of the other face (the bias exceeds its height above it, or the trilinear field reads
   // short of the true distance there), and every ray would hit at t = 0 and return the radiance of the pixel's own spot.
@@ -431,17 +408,11 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<funct
     let ina = h >= 0. && h < da; let inb = h >= 0. && nl.w > 0. && h < db;
     let wh = select(0., 1. - nl.w, ina) + select(0., nl.w, inb);
     if (wh > 0.) {
-      hq[nq] = ro + d * h; hd[nq] = d; hw[nq] = wh; nq++;
+      g_near_h[nq] = vec4f(ro + d * h, pack_n(d)); g_near_w[nq >> 2u][nq & 3] = wh * PI / f32(nr); nq++;
       nh += wh; huv[i] = oct_enc(d) * .5 + .5;
       if (ina) { hit |= 1u << u32(i); }
       if (inb) { hitb |= 1u << u32(i); }
     }
-  }
-  // shade the hits in a compacted loop (k-th hit of every pixel together) instead of inside the ray loop, so
-  // divergent hits run max(hits) times per SIMD group rather than up to nr passes
-  for (var k = 0; k < 16; k++) {
-    if (k >= nq || (VSKIP & 1024u) != 0u) { break; }
-    Lh += hw[k] * near_hit_radiance(hq[k], hd[k]);
   }
   *occ = nh / f32(nr);
   // the merged radiance the hits occlude (near_open counted it). The hits sample a part of the hemisphere near_open
@@ -459,7 +430,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<funct
       Lf += wt * min(PI * rad_level_sum_uv(lv, pn, n, &uv, sel, nr) / f32(nr), near_open(lv, pn, n).rgb);
     }
   }
-  return PI * Lh / f32(nr) - Lf;
+  return -Lf;
 }
 fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {
   let nl = near_levels(pn, i32(vu.near.z));
@@ -695,9 +666,15 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
   let mat = surf_mat(hit.p, hit.id);
   if (lambert(mat)) { return; }
   let pn = hit.p + hit.n * frame.bias;
-  let L = spec_radiance(pn, hit.n, reflect(rd, hit.n), mat.rough); var E = vec3f(0.);
+  let R = reflect(rd, hit.n); let L = lobe_radiance(pn, hit.n, R, mat.rough); var E = vec3f(0.);
   if (L.a > 0.) { E = irr_at(pn, hit.n, false, MV_FIND); }
   hist[k] = vec4f(spec_mix(L, E), mat.rough);
+  let at = 3u * (gid.y * nq.x + gid.x); var w = vec4f(0.); var i = 0u;
+  for (var j = 0; j < 2; j++) {
+    let h = g_lobe_h[j]; if (h.w <= 0.) { continue; }
+    w[2u * i] = h.w * (1. - L.a); w[2u * i + 1u] = h.dq; i++; hits[at + i] = vec4f(h.q, pack_n(R));
+  }
+  hits[at] = w;
   hist[k + 1u] = vec4f(pn, pack_n(hit.n));
 }
 fn hue(h: f32) -> vec3f { return clamp(abs(fract(h + vec3f(0., 2. / 3., 1. / 3.)) * 6. - 3.) - 1., vec3f(0.), vec3f(1.)); }
@@ -1182,4 +1159,10 @@ fn near_main(@builtin(global_invocation_id) gid: vec3u) {
   let rot = near_rot(gid.xy);
   let E = near_trace(pn, hit.n, clamp(i32(vu.near.y), 1, 16), rot.x, rot.y, &occ);
   hist[k] = vec4f(E, occ); hist[k + 1u] = vec4f(pn, pack_n(hit.n));
+  let at = near_hits() * (gid.y * nq.x + gid.x);
+  for (var i = 0u; i < 16u; i++) {
+    if (i >= vu.near.y) { break; }
+    if (i % 4u == 0u) { hits[at + 5u * (i / 4u)] = g_near_w[i / 4u]; }
+    if (g_near_w[i / 4u][i % 4u] > 0.) { hits[at + 5u * (i / 4u) + 1u + i % 4u] = g_near_h[i]; }
+  }
 }

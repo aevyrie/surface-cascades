@@ -244,7 +244,7 @@ fn prepare_gi(
         if crate::web::compiling() {
             gi.have_image = false;
             if let Some((h, img)) = f.image.as_ref().filter(|_| start).and_then(|h| Some((h, images.get(h)?))) {
-                gi.view.set_target(wdev, &gi.solver, h.id(), &img.texture_view, f.res);
+                gi.view.set_target(wdev, &gi.solver, h.id(), &img.texture_view, f);
                 gi.view.prepare_raster(&mut gi.uploads, f, Vec2::ZERO);
                 gi.uploads.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&frame_uniform(&gi.solver, f)));
                 gi.have_image = true;
@@ -261,7 +261,7 @@ fn prepare_gi(
     if let Some(h) = &f.image {
         if let Some(img) = images.get(h) {
             let gi = &mut *gi;
-            gi.view.set_target(wdev, &gi.solver, h.id(), &img.texture_view, f.res);
+            gi.view.set_target(wdev, &gi.solver, h.id(), &img.texture_view, &f);
             gi.have_image = true;
             gi.capture_tex = Some((*img.texture).clone());
         }

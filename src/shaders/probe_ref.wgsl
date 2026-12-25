@@ -4,7 +4,7 @@
 // over passes. Slot t (pixel index within a half) samples level t % (levels + 1), at a fixed pseudo-random texel of
 // that level (or, HL_VIEW, of the level's largest-weight lookup probe at a fixed random primary surface point); slot
 // level `levels` is the irradiance lookup at a primary surface point (the hit of a fixed random camera ray per slot).
-// Direct lights reach probes only through shade_hit's next-event estimation, so wherever the reference's first vertex
+// Direct lights reach probes only through hit_radiance's next-event estimation, so wherever the reference's first vertex
 // is a direct light it holds 0.
 //
 // Primary-point slot (both halves 0 where the point is a direct light or outside class HL_CLASS):
@@ -112,7 +112,7 @@ fn hl_ref_irr(o: vec3f, n: vec3f) -> vec3f {
   if (h1.t >= 0. && is_direct_light(h1.id)) { return vec3f(0.); }
   return rf_path(o, dir) * RF_PI;
 }
-// RC's transport along a ray: the outgoing radiance shade_hit gives its first hit (emission, plus hit_albedo / π × the
+// RC's transport along a ray: the outgoing radiance hit_radiance gives its first hit (emission, plus hit_albedo / π × the
 // next-event direct light and the HL_HITLV lookup), or the sky on escape; a = 1 where it first sees a direct light
 // (rgb 0, as the cascades never see their emission).
 fn hl_rc_ray(o: vec3f, d: vec3f) -> vec4f {
@@ -272,7 +272,7 @@ fn hl_lod(p: vec3f) -> f32 {
   }
   return f32(lvx.st.x - 1);
 }
-// The lookup at a hit: level lv, or (lv < 0) the one shade_hit reads (level 0 under lodHit c0, else irr_at's
+// The lookup at a hit: level lv, or (lv < 0) the one hit_radiance reads (level 0 under lodHit c0, else irr_at's
 // camera-distance LOD blend).
 fn hl_irr_hit(lv: i32, p: vec3f, n: vec3f) -> vec3f {
   if (lv >= 0) { return hl_irr_lv(lv, p, n); }
@@ -295,7 +295,7 @@ const HL_VIEW: bool = false;
 // primary-point slot modes (see the header)
 const HL_HIT: bool = false;
 const HL_FIX: bool = false;
-// lookup level read at hits by HL_HIT, HL_FIX and HL_DIR: -1 the one shade_hit reads
+// lookup level read at hits by HL_HIT, HL_FIX and HL_DIR: -1 the one hit_radiance reads
 const HL_HITLV: i32 = -1;
 // HL_ONLY: trace only the primary-point slot (the per-level radiance rows hold 0), for a short run
 const HL_ONLY: bool = false;

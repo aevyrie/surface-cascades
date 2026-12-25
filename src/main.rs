@@ -196,9 +196,9 @@ fn parse_args(raw: Vec<String>) -> Args {
                     match k {
                         "refl" => a.opts.no_refl = true,
                         _ => a.vskip |= match k {
-                            "sun" => 1, "lights" => 2, "neardl" => 4, "nearirr" => 8, "gloss" => 16,
-                            "legacy" => 32, "count" => 256, "neartr" => 512, "nearhit" => 1024, "nearmiss" => 2048, "traceeager" => 8192, "indirect" => 16384, "tiles" => 32768,
-                            _ => panic!("--vskip: unknown '{k}' (sun,lights,neardl,nearirr,gloss,refl,legacy,count,neartr,nearhit,nearmiss,traceeager,indirect,tiles)"),
+                            "sun" => 1, "lights" => 2, "gloss" => 16,
+                            "legacy" => 32, "count" => 256, "neartr" => 512, "nearmiss" => 2048, "traceeager" => 8192, "indirect" => 16384, "tiles" => 32768,
+                            _ => panic!("--vskip: unknown '{k}' (sun,lights,gloss,refl,legacy,count,neartr,nearmiss,traceeager,indirect,tiles)"),
                         },
                     }
                 }

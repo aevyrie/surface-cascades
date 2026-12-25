@@ -81,6 +81,12 @@ struct Target {
     bg_view: [wgpu::BindGroup; 2],
     bg_overlay: Vec<wgpu::BindGroup>,
     bg_ov_mover: wgpu::BindGroup,
+    /// the passes that leave hits to hit_shade.wgsl (view.wgsl near_main, spec_main), and those hits' shading
+    bg_trace: wgpu::BindGroup,
+    bg_near_hits: wgpu::BindGroup,
+    bg_lobe_hits: wgpu::BindGroup,
+    /// room for hits, vec4s
+    hits: u64,
     /// raster G-buffer (mesh scenes; 1×1 otherwise)
     gbuf: GBuffer,
     /// linear radiance of the view after TAA, with the lens glare in the RC view (reference diff, dumps)
@@ -129,6 +135,10 @@ pub struct ViewPasses {
     /// odd frames run the B pipeline, timed as "view B", so both variants see the same clocks and GPU contention
     view_ab: Option<(Vec<(String, String)>, (u32, u32))>,
     view_b: bool,
+    trace_layout: wgpu::BindGroupLayout,
+    /// hit_shade.wgsl `HitU` of the near trace's and the reflections' hits
+    near_hit_u: wgpu::Buffer,
+    lobe_hit_u: wgpu::Buffer,
     view_src: ViewSrc,
     view_key: (u32, u32, u8),
     /// view workgroup size (env VIEW_WG=XxY, default 8x8)
@@ -194,6 +204,7 @@ impl ViewPasses {
                 storage_entry(9, true),
             ],
         );
+        let trace_layout = layout(device, "view trace group1", &[uniform_entry(2), storage_entry(3, false), gtex(5), gtex(6), gtex(7), storage_entry(11, false)]);
         let ov_layout = layout(
             device,
             "overlay group1",
@@ -211,7 +222,7 @@ impl ViewPasses {
         });
         let vp = view_prelude.clone();
         let view_src: ViewSrc = std::sync::Arc::new(move || {
-            let s = format!("{}\n{}\n{}", vp(), src("camera.wgsl"), src("view.wgsl"));
+            let s = format!("{}\n{}\n{}\n{}", vp(), src("hit.wgsl"), src("camera.wgsl"), src("view.wgsl"));
             assert!(s.contains(DBG0) && s.contains(PRIM0) && s.contains(REFL0) && s.contains(REFL_HALF0), "view.wgsl specialization lines missing");
             // NEAR_NB_GAMMA=x: near-history neighbourhood clip width (tuning; view.wgsl NB_GAMMA, 1e9 = no clipping)
             match std::env::var("NEAR_NB_GAMMA").ok().and_then(|v| v.parse::<f32>().ok()) {
@@ -241,7 +252,7 @@ impl ViewPasses {
         let view_u = uniform_init(device, "view params", &ViewU::zeroed());
         let ov_mover_u = uniform_init(device, "overlay movers", &OvUniform::zeroed());
         let raster = raster_pass;
-        Self { #[cfg(target_arch = "wasm32")] start_pipe, view_layout, ov_layout, view_pipes: Default::default(), near_pipe: Default::default(), tile_pipe: [None, None], view_src, view_key: (0, 0, 3), view_b: false, view_ab: {
+        Self { #[cfg(target_arch = "wasm32")] start_pipe, trace_layout, near_hit_u: uniform_init(device, "near hits", &[0u32; 8]), lobe_hit_u: uniform_init(device, "reflection hits", &[0u32; 8]), view_layout, ov_layout, view_pipes: Default::default(), near_pipe: Default::default(), tile_pipe: [None, None], view_src, view_key: (0, 0, 3), view_b: false, view_ab: {
             let wg = |v: &str| std::env::var(v).ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)) });
             let sub = std::env::var("VIEW_AB").ok().map(|s| s.split("&&&").map(|p| { let (a, b) = p.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) }).collect::<Vec<_>>());
             let wb = wg("VIEW_WG_B");
@@ -301,7 +312,7 @@ impl ViewPasses {
             let s = source.clone();
             let dl = compute_pipeline_entry(device, "direct light", move || s(), "dl_main", &[&solver.g0_layout, &self.view_layout]);
             let s = source.clone();
-            let sp = half.then(|| compute_pipeline_entry(device, "reflections", move || s(), "spec_main", &[&solver.g0_layout, &self.view_layout]));
+            let sp = half.then(|| compute_pipeline_entry(device, "reflections", move || s(), "spec_main", &[&solver.g0_layout, &self.trace_layout]));
             let s = source.clone();
             let fill = compute_pipeline_entry(device, "direct light fill", move || s(), "dl_fill_main", &[&solver.g0_layout, &self.view_layout]);
             if self.tile_pipe[b as usize].is_none() {
@@ -312,7 +323,7 @@ impl ViewPasses {
                     compute_pipeline_entry(device, "tile masks", move || s3(), "tile_mask_main", &[&solver.g0_layout, &self.view_layout]),
                 ]);
             }
-            let layouts = [&solver.g0_layout, &self.view_layout];
+            let layouts = [&solver.g0_layout, &self.trace_layout];
             self.near_pipe.entry((key.1, b)).or_insert_with(|| compute_pipeline_entry(device, "near trace", move || source(), "near_main", &layouts));
             info!("view pipeline (debug {}, primary {}{}{}) compiled in {:.0} ms", key.0, key.1, ["", ", reflections medium", ", reflections quarter rate", ""][key.3 as usize], if b { ", B" } else { "" }, t0.elapsed().as_secs_f64() * 1e3);
             self.view_pipes.insert(key, (pipe, dl, sp, fill));
@@ -357,6 +368,12 @@ impl ViewPasses {
         for u in &self.ov_uniforms {
             uploads.write_buffer(u, 12, bytemuck::bytes_of(&heat)); // OvUniform._p[1]
         }
+        // the hits' shading (hit_shade.wgsl HitU, its kinds as hit.wgsl's): the grid, hits per point; kind, first result, vec4s per point
+        let (_, g) = near_grid(f.res, f.near_points);
+        let near = [g[0], g[1], u.near[1], 0, 1, 3 * f.res.x * f.res.y, near_hits(u.near[1]), 0];
+        uploads.write_buffer(&self.near_hit_u, 0, bytemuck::cast_slice(&near));
+        let lobe = [f.res.x.div_ceil(2), f.res.y.div_ceil(2), 2, 0, 2, spec_at(f.res) as u32, LOBE_HITS, 0];
+        uploads.write_buffer(&self.lobe_hit_u, 0, bytemuck::cast_slice(&lobe));
         self.prepare_raster(uploads, f, jit);
         self.frame_no = self.frame_no.wrapping_add(1);
         self.cur ^= 1;
@@ -403,8 +420,12 @@ impl ViewPasses {
         pass.dispatch_workgroups(t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1);
     }
 
-    pub fn set_target(&mut self, device: &wgpu::Device, solver: &Solver, id: AssetId<Image>, view: &wgpu::TextureView, res: UVec2) {
-        if self.target.as_ref().is_some_and(|t| t.id == id && t.res == res) {
+    pub fn set_target(&mut self, device: &wgpu::Device, solver: &Solver, id: AssetId<Image>, view: &wgpu::TextureView, f: &FrameState) {
+        let res = f.res;
+        let (_, g) = near_grid(res, f.near_points);
+        let quads = res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
+        let hits = (g[0] as u64 * g[1] as u64 * near_hits(f.near_rays.clamp(1, 16)) as u64).max(quads * LOBE_HITS as u64);
+        if self.target.as_ref().is_some_and(|t| t.id == id && t.res == res && t.hits >= hits) {
             if let Some(t) = &self.target {
                 self.reference.set_target(device, view, &t._hdr, res);
             }
@@ -460,6 +481,22 @@ impl ViewPasses {
             )
         };
         let bg_view = [mk(&self.view_u), mk(&self.view_u)];
+        // the near trace's hits, then the reflections'
+        let hit_buf = storage_zeroed(device, "view hits", hits * 16);
+        let bg_trace = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("view trace"),
+            layout: &self.trace_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 2, resource: self.view_u.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: hist.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&gbuf.views[0]) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&gbuf.views[1]) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&gbuf.views[2]) },
+                wgpu::BindGroupEntry { binding: 11, resource: hit_buf.as_entire_binding() },
+            ],
+        });
+        let shade = |u: &wgpu::Buffer| bind_group(device, "view hits", &solver.hit.layout, &[u.as_entire_binding(), hit_buf.as_entire_binding(), hist.as_entire_binding()]);
+        let (bg_near_hits, bg_lobe_hits) = (shade(&self.near_hit_u), shade(&self.lobe_hit_u));
         self.prev = None;
         let bg_overlay = solver
             .cascades
@@ -489,7 +526,7 @@ impl ViewPasses {
         self.reference.set_target(device, view, &hdr, res);
         self.flare.set_target(device, &raw, &hdr, view, res);
         self.taa.set_target(device, &raw, &hdr, view, self.flare.glare().expect("flare target"), res);
-        self.target = Some(Target { id, res, bg_view, bg_overlay, bg_ov_mover, gbuf, _hdr: hdr });
+        self.target = Some(Target { id, res, bg_view, bg_overlay, bg_ov_mover, bg_trace, bg_near_hits, bg_lobe_hits, hits, gbuf, _hdr: hdr });
     }
 
     pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer, solver: &Solver, f: &FrameState) {
@@ -523,7 +560,7 @@ impl ViewPasses {
         {
             let b = self.view_b;
             let Some((pipe, dl, sp, fill)) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b, self.view_key.2)) else { return };
-            let (Some(pipe), Some(dl), Some(fill)) = (pipe.get(), dl.get(), fill.get()) else { return };
+            let (Some(pipe), Some(dl), Some(fill), Some(shade), Some(sum)) = (pipe.get(), dl.get(), fill.get(), solver.hit.pipe.get(), solver.hit.sum.get()) else { return };
             // the near trace (view.wgsl near_main) at its grid's pixels of this frame's G-buffer; the view pass reads it
             if f.near == 1 {
                 let Some(near) = self.near_pipe.get(&(f.primary, b)).and_then(Pipe::get) else { return };
@@ -532,7 +569,12 @@ impl ViewPasses {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace"), timestamp_writes: timer.writes(if b { "near trace B" } else { "near trace" }) });
                 pass.set_pipeline(&near);
                 pass.set_bind_group(0, &solver.g0, &[]);
-                pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
+                pass.set_bind_group(1, &t.bg_trace, &[]);
+                pass.dispatch_workgroups(g[0].div_ceil(8), g[1].div_ceil(8), 1);
+                pass.set_pipeline(&shade);
+                pass.set_bind_group(1, &t.bg_near_hits, &[]);
+                pass.dispatch_workgroups(g[0].div_ceil(8), g[1].div_ceil(8), f.near_rays.clamp(1, 16));
+                pass.set_pipeline(&sum);
                 pass.dispatch_workgroups(g[0].div_ceil(8), g[1].div_ceil(8), 1);
             }
             // the quarter-rate reflections (view.wgsl spec_main) on the G-buffer, before the view pass reads them
@@ -541,7 +583,12 @@ impl ViewPasses {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("reflections"), timestamp_writes: timer.writes(if b { "reflections B" } else { "reflections" }) });
                 pass.set_pipeline(&sp);
                 pass.set_bind_group(0, &solver.g0, &[]);
-                pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
+                pass.set_bind_group(1, &t.bg_trace, &[]);
+                pass.dispatch_workgroups(t.res.x.div_ceil(2).div_ceil(8), t.res.y.div_ceil(2).div_ceil(8), 1);
+                pass.set_pipeline(&shade);
+                pass.set_bind_group(1, &t.bg_lobe_hits, &[]);
+                pass.dispatch_workgroups(t.res.x.div_ceil(2).div_ceil(8), t.res.y.div_ceil(2).div_ceil(8), 2);
+                pass.set_pipeline(&sum);
                 pass.dispatch_workgroups(t.res.x.div_ceil(2).div_ceil(8), t.res.y.div_ceil(2).div_ceil(8), 1);
             }
             // the direct pass (view.wgsl DL_PASS: shaded views on the G-buffer): the marched pixels' shadow factors, then
@@ -721,6 +768,18 @@ pub const CONTACT_DETAIL: [(&str, u32); 2] = [("high", 256_000), ("medium", 113_
 fn near_grid(res: UVec2, points: u32) -> (f32, [u32; 2]) {
     let s = ((res.x as f32 * res.y as f32 / points as f32).sqrt() * 16.0).ceil().max(32.0) / 16.0;
     (s, [(res.x as f32 / s).ceil() as u32, (res.y as f32 / s).ceil() as u32])
+}
+
+/// view.wgsl near_hits: vec4s per near-trace point for its hits
+fn near_hits(rays: u32) -> u32 {
+    5 * rays.div_ceil(4)
+}
+/// vec4s per quarter-rate reflection point for its hits (view.wgsl spec_main)
+const LOBE_HITS: u32 = 3;
+/// view.wgsl spec_at's first element in the view scratch
+fn spec_at(res: UVec2) -> u64 {
+    let n = |d: u32| res.x.div_ceil(d) as u64 * res.y.div_ceil(d) as u64;
+    3 * res.x as u64 * res.y as u64 + 2 * n(2) + TILE_N * n(8)
 }
 
 pub const DEBUG_KEYS: [&str; 9] = ["", "irr", "light", "direct", "spec", "pnormal", "count", "normal", "nearocc"];

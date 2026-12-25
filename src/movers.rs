@@ -11,7 +11,7 @@
 //!    lookup (visibility-weighted);
 //! 2. cascade: all levels in one dispatch, r0 * 2^j directions per side in the OBJECT frame; misses take the level
 //!    above's merged radiance (mover level j + 1, or the world parents, through seams), read from the previous frame
-//!    (ping-pong buffers); temporal blend (reset when bounce/light or a mover's on-state changes);
+//!    (the other half of the buffer); its hits are shaded by hit_shade.wgsl; temporal blend (reset when bounce/light or a mover's on-state changes);
 //! 3. irradiance: cosine irradiance about the local normal + L1 SH (local frame) per probe of the level the mover is
 //!    read at (its LOD level, `schedule`).
 //! They feed pixels on movers and ray hits on them: the viewer's `irr_at` and the hits' bounce begin with `mover_light`
@@ -24,7 +24,7 @@
 pub const MOVER_STUB: &str = "\
 const MV_FIND: i32 = -2;\n\
 struct MoverE { e: vec3f, w: f32 }\n\
-fn mover_light(p: vec3f, n: vec3f, on: i32) -> MoverE { return MoverE(vec3f(0.), 0.); }\n\
+fn mover_light(p: vec3f, n: vec3f, on: i32, known: bool) -> MoverE { return MoverE(vec3f(0.), 0.); }\n\
 fn hit_mover(f: FieldAt) -> i32 { return -1; }\n\
 fn mover_factors(m: i32, p: vec3f, n: vec3f) -> Words { g_pf_ok = false; return Words(); }\n";
 
@@ -150,11 +150,11 @@ pub struct MoverGpu {
     pub u: wgpu::Buffer,
     /// 8 vec4 per probe (slot 0 = world pos, w = mover): also the overlay's position source
     pub link: wgpu::Buffer,
-    /// radiance, ping-pong: the cascade writes rad[cur] and reads the level above (and history) from the other
-    rad: [wgpu::Buffer; 2],
+    /// radiance, two halves of `texels`: the cascade writes half `cur` and reads the level above (and history) from the other
+    rad: wgpu::Buffer,
     cur: usize,
     /// radiance texels, all levels
-    texels: u32,
+    pub texels: u32,
     /// level-0 probes (the overlay)
     pub m: u32,
     /// probes of all levels
@@ -183,9 +183,9 @@ struct Passes {
     casc_pipe: Pipe<wgpu::ComputePipeline>,
     irr_pipe: Pipe<wgpu::ComputePipeline>,
     link_bg: wgpu::BindGroup,
-    /// [cur]: writes rad[cur]
-    casc_bg: [wgpu::BindGroup; 2],
-    irr_bg: [wgpu::BindGroup; 2],
+    casc_bg: wgpu::BindGroup,
+    hit_bg: wgpu::BindGroup,
+    irr_bg: wgpu::BindGroup,
 }
 
 impl MoverGpu {
@@ -230,7 +230,7 @@ impl MoverGpu {
         Self {
             u: uniform_init(device, "mover u", &uni),
             link: storage_zeroed(device, "mover link", n * 8 * 16),
-            rad: [0, 1].map(|_| storage_zeroed(device, "mover rad", rad_n.max(1) * 16)),
+            rad: storage_zeroed(device, "mover rad", 2 * rad_n.max(1) * 16),
             cur: 0,
             texels: rad_n as u32,
             m,
@@ -252,26 +252,28 @@ impl MoverGpu {
 
     /// Pipelines (need the solver prelude and group-0 layout).
     /// `irr`: the probe irradiance buffer (g_irr), which the mover irradiance pass writes from `off[1]`
-    pub fn build_passes(&mut self, device: &wgpu::Device, prelude: &crate::solver::Prelude, g0_layout: &wgpu::BindGroupLayout, irr: &wgpu::Buffer) {
+    pub fn build_passes(&mut self, device: &wgpu::Device, prelude: &crate::solver::Prelude, g0_layout: &wgpu::BindGroupLayout, irr: &wgpu::Buffer, hit: &crate::solver::HitPass) {
         if self.m == 0 {
             return;
         }
         let l1 = layout(device, "mover link g1", &[storage_entry(0, false)]);
         let l2 = layout(device, "mover irr g1", &[storage_entry(0, true), storage_entry(1, false)]);
-        let l3 = layout(device, "mover casc g1", &[storage_entry(0, true), storage_entry(1, true), storage_entry(2, false)]);
+        let l3 = layout(device, "mover casc g1", &[storage_entry(0, true), storage_entry(1, false), storage_entry(2, false), dyn_uniform_entry(3, crate::solver::DISP_BYTES)]);
         let mk = |label: &str, file: &'static str, l: &wgpu::BindGroupLayout| {
             let p = prelude.clone();
-            compute_pipeline(device, label, move || format!("{}\n{}\n{}", p.text().replace(MOVER_STUB, &src("mover_lookup.wgsl")), src("hit.wgsl"), src(file)), &[g0_layout, l])
+            compute_pipeline(device, label, move || {
+                let put = if file == "mover_casc.wgsl" { src("hit_put.wgsl") } else { "".into() };
+                format!("{}\n{}\n{put}\n{}", p.text().replace(MOVER_STUB, &src("mover_lookup.wgsl")), src("hit.wgsl"), src(file))
+            }, &[g0_layout, l])
         };
         self.passes = Some(Passes {
             link_pipe: mk("mover link", "mover_link.wgsl", &l1),
             casc_pipe: mk("mover cascade", "mover_casc.wgsl", &l3),
             irr_pipe: mk("mover irradiance", "mover_irr.wgsl", &l2),
             link_bg: bind_group(device, "mover link", &l1, &[self.link.as_entire_binding()]),
-            casc_bg: [0, 1].map(|c| {
-                bind_group(device, "mover casc", &l3, &[self.link.as_entire_binding(), self.rad[1 - c].as_entire_binding(), self.rad[c].as_entire_binding()])
-            }),
-            irr_bg: [0, 1].map(|c| bind_group(device, "mover irr", &l2, &[self.rad[c].as_entire_binding(), irr.as_entire_binding()])),
+            casc_bg: bind_group(device, "mover casc", &l3, &[self.link.as_entire_binding(), self.rad.as_entire_binding(), hit.work(), hit.chunk_binding()]),
+            hit_bg: hit.bind(device, &self.rad),
+            irr_bg: bind_group(device, "mover irr", &l2, &[self.rad.as_entire_binding(), irr.as_entire_binding()]),
         });
     }
 
@@ -307,6 +309,8 @@ impl MoverGpu {
             self.fine.fill(MAXL as i32);
         }
         self.cur ^= 1;
+        self.uni.off[2] = self.cur as u32 * self.texels;
+        self.uni.off[3] = (self.cur ^ 1) as u32 * self.texels;
         self.last_key = Some(key);
         self.uni.a[1] = 1;
         self.uni.a[2] = (contact > 0.0) as u32;
@@ -389,23 +393,28 @@ impl MoverGpu {
     }
 
     /// `g0` = group 0 with everything real; `g0_irr` = the same with a dummy in place of the irradiance (written here).
-    pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup, g0_irr: &wgpu::BindGroup) {
+    pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup, g0_irr: &wgpu::BindGroup, hit: &crate::solver::HitPass) {
         let (Some(p), true) = (&self.passes, self.active) else { return };
-        let (Some(link_pipe), Some(casc_pipe), Some(irr_pipe)) = (p.link_pipe.get(), p.casc_pipe.get(), p.irr_pipe.get()) else { return };
-        serial_barrier(enc);
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("movers"), timestamp_writes: timer.writes("movers") });
-        pass.set_pipeline(&link_pipe);
-        pass.set_bind_group(0, g0, &[]);
-        pass.set_bind_group(1, &p.link_bg, &[]);
-        dispatch_1d(&mut pass, self.m_all);
-        pass.set_pipeline(&casc_pipe);
-        pass.set_bind_group(1, &p.casc_bg[self.cur], &[]);
-        dispatch_1d(&mut pass, self.texels);
-        drop(pass);
+        let (Some(link_pipe), Some(casc_pipe), Some(shade), Some(irr_pipe)) = (p.link_pipe.get(), p.casc_pipe.get(), hit.pipe.get(), p.irr_pipe.get()) else { return };
+        for (rays, at) in hit.chunks(self.texels) {
+            hit.clear(enc);
+            serial_barrier(enc);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("movers"), timestamp_writes: timer.writes("movers") });
+            pass.set_bind_group(0, g0, &[]);
+            if at == 0 {
+                pass.set_pipeline(&link_pipe);
+                pass.set_bind_group(1, &p.link_bg, &[]);
+                dispatch_1d(&mut pass, self.m_all);
+            }
+            pass.set_pipeline(&casc_pipe);
+            pass.set_bind_group(1, &p.casc_bg, &[at]);
+            dispatch_1d(&mut pass, rays);
+            hit.shade(&mut pass, &shade, g0, &p.hit_bg, rays);
+        }
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("movers irr"), timestamp_writes: timer.writes("movers irr") });
         pass.set_pipeline(&irr_pipe);
         pass.set_bind_group(0, g0_irr, &[]);
-        pass.set_bind_group(1, &p.irr_bg[self.cur], &[]);
+        pass.set_bind_group(1, &p.irr_bg, &[]);
         dispatch_1d(&mut pass, self.m_all);
     }
 }

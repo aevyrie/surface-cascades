@@ -628,6 +628,10 @@ shadow factor from the probes, as probe-ray hits do (below), instead of a march.
 what the N can give, so their coarser shadows can move the pixel's direct light by no more than that. Lights proved
 blocked count too: otherwise the choice, and with it the light's shadow, would change from one tile to the next.
 
+The hits of every ray pass (cascades, coarse probes' near fields, mover cascades, near trace, reflections) are shaded
+in one place (`hit_shade.wgsl`): the pass that traces stores each hit's point, direction and weight, and a dispatch right
+after it, one thread per hit, adds the hit's light times its weight to the ray's result.
+
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
 quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every
 light, below its surface's horizon too; movers included). While hits read a probe, each frame checks what changed for

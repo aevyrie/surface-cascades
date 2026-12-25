@@ -11,7 +11,7 @@ struct MoverU {
   b: vec4f,                   // contact range, temporal, fresh, -
   c: vec4u,                   // frame, r0, number of mover levels, probes of all levels
   lv: array<vec4u, 4>,        // per level: first probe, probe count, first radiance texel, r (directions per side)
-  off: vec4u,                 // first vec4 of the probes' local pos / normal in g_pn, first probe in g_irr
+  off: vec4u,                 // first vec4 of the probes' local pos / normal in g_pn, first probe in g_irr; this frame's and last frame's first texel (mover_casc.wgsl mv_rad)
 }
 @group(0) @binding(11) var<uniform> mu: MoverU;
 // local cell -> global mover probe (-1): g_index from lvl.num.z (see solver.rs)

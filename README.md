@@ -420,8 +420,9 @@ picks a phase.
   (`soft_shadow_cone`), a hit's light and irradiance from the probes (`probe_read`), a normal's taps (`hit_normal`). A
   point's static and dynamic distances share one level search (`field_at`), and what is known of a hit is passed on, not
   read again. The mesh movers' fields are left out of the marches where the clipmap holds the movers
-  (`MOVERS_IN_CLIP`). A pass that only reads another's result doesn't carry its code: the near trace, which shades its
-  hits, has a pipeline of its own (`near_main`). To time a change,
+  (`MOVERS_IN_CLIP`). A pass that only reads another's result doesn't carry its code: the passes that trace rays (cascades,
+  near fields, mover cascades, near trace, quarter-rate reflections) leave their hits in a buffer, and one pipeline shades
+  them all (`hit_shade.wgsl`), a thread per hit. To time a change,
   compare the CPU time of compiles, which other work on the machine distorts much less than their duration. The view pipeline is specialized per
   (debug view, primary mode) and compiled on first use, as are the reference views' and the probe overlay's passes
   (`Pipe::lazy`). Natively each module is compacted to what its entry points reach before the driver compiles it, and

@@ -3,7 +3,7 @@
 // dummy for g_irr), for the probes of the level their mover is read at (mv_lv).
 // Slot 0's w: 1 for a buried probe (inside another solid: the link pass's test), which lookups skip
 // (mover_lookup.wgsl), else 0.
-@group(1) @binding(0) var<storage, read> mv_rad_in: array<vec4f>;
+@group(1) @binding(0) var<storage, read> mv_rad_in: array<vec4f>;   // mover_casc.wgsl mv_rad
 @group(1) @binding(1) var<storage, read_write> mv_out: array<vec4f>;
 
 @compute @workgroup_size(64)
@@ -13,7 +13,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let ln = mv_loc(2 * k + 1); let n = ln.xyz; let lp = mv_loc(2 * k); let m = i32(lp.w + .5);
   let j = i32(ln.w + .5);
   if (j != mv_lv(m)) { return; }
-  let LV = mu.lv[j]; let r = i32(LV.w); let base = i32(LV.z) + (k - i32(LV.x)) * r * r;
+  let LV = mu.lv[j]; let r = i32(LV.w); let base = i32(mu.off.z + LV.z) + (k - i32(LV.x)) * r * r;
   var E0 = vec3f(0.); var E1 = vec3f(0.); var Ex = vec3f(0.); var Ey = vec3f(0.); var Ez = vec3f(0.);
   var W0 = 0.; var W1 = 0.;
   for (var y = 0; y < r; y++) {
