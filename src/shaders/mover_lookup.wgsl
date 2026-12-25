@@ -1,4 +1,4 @@
-// Viewer-side mover lookups; replaces the stub in lookup.wgsl for the viewer only.
+// Mover probe lookups; replaces the stub in lookup.wgsl for the passes that read them (view, cascade).
 // Irradiance at local point pl / normal nl from mover m's probes of the level it is read at (mv_lv). sh=false: like
 // probe_read (cosine irradiance about the probe normal, normal-similarity² × trilinear × plane test); sh=true: L1 SH at nl,
 // trilinear × front-of-point. Buried probes (mover_irr.wgsl) are skipped.
@@ -56,6 +56,10 @@ fn mover_irr(p: vec3f, n: vec3f, E: vec3f) -> vec3f {
     if (mu.a.z == 0u || dy.x >= range) { return E; }
     m = mover_of(dy.y); if (m < 0) { return E; }
     w = 1. - smoothstep(0., range, dy.x);
+  }
+  if (g_mark != 0u) {
+    let a = mv_mark_at(m, i32(g_mark) - 1); let st = u32(frame.lod2.w);
+    if (g_need[a] != st) { g_need[a] = st; }
   }
   let Rt = transpose(mu.rot[m]);
   let Em = mv_irr(m, Rt * (p - mu.pos[m].xyz), Rt * n, on < 0, &wr);

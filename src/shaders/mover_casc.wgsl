@@ -1,15 +1,14 @@
 // Mover pass 2 (FS_CASC): the mover's own cascade, all levels in one dispatch. Level j has the world cascade's
 // directions (r = r0 * 2^j per side, in the OBJECT frame, so history stays attached to the object) and interval
-// ([0, end_0] or [start_j, end_j]); its probes sit on the object (spacing s * 2^j, local grid). Misses take the merged
+// ([start_j, end_j], from 0 at the level the mover is read at, which nothing finer completes); its probes sit on the object (spacing s * 2^j, local grid). Misses take the merged
 // radiance of the level above over the texel's footprint: mover level j + 1 (trilinear in the local frame, weighted
 // by facing the same way; the 2x2 parent texels the child texel covers), or for the top mover level
 // the world probes of level J (link pass; 4 bilinear taps, world directions). Each ray thus covers only the distances
 // its angular resolution resolves: one set of r0 x r0 directions traced out to a coarse world level aliases small
 // bright sources (a ceiling light hit or missed by a single ray) and neighbouring probes jump.
 // Mover levels read the level above from the previous frame (ping-pong buffers): one dispatch instead of one per
-// level (each is small and latency-bound); far-field changes reach level 0 within J frames. Temporal blend. Only movers
-// in view update (movers.rs schedule), from the level they are read at (mv_lv) up, and level j every 2^max(j, L)
-// frames, L the mover's camera-relative LOD level.
+// level (each is small and latency-bound); far-field changes reach level 0 within J updates. Temporal blend. A mover
+// updates from the level it is read at (mv_lv) up, each level at the rate movers.rs schedule sets.
 @group(1) @binding(0) var<storage, read> link: array<vec4f>;
 @group(1) @binding(1) var<storage, read> mv_prev: array<vec4f>;          // last frame's radiance
 @group(1) @binding(2) var<storage, read_write> mv_rad: array<vec4f>;
@@ -55,16 +54,16 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   if (j < mv_lv(m)) { mv_rad[ia] = mv_prev[ia]; return; }
   // a buried probe (link pass) has no radiance: its rays would start inside another solid
   if (link[8 * k + 7].x > .5) { mv_rad[ia] = vec4f(0.); return; }
-  // a mover out of view keeps its radiance; level j updates every 2^max(j, L) frames (the world cascade's default
-  // rate; L: the mover's LOD level, movers.rs schedule), round robin over its probes; a mover just back in view, or
-  // read at a finer level than it kept current, updates every level it is traced at, without history
-  let back = mu.info[m].w != 0;
-  let e = u32(max(j, mu.info[m].x));
-  if (mu.info[m].z == 0 || (!back && (u32(k) + mu.c.x) % (1u << e) != 0u)) { mv_rad[ia] = mv_prev[ia]; return; }
+  // level j updates every 2^(max(j, L) + z) frames (the world cascade's default rate; L: the mover's LOD level, z:
+  // what its readers and the texel budget slow it by, movers.rs schedule), round robin over its probes, those of a
+  // workgroup together; the levels finer than those a mover kept current update at once, without history
+  let back = j < mu.info[m].w;
+  let e = u32(max(j, mu.info[m].x) + mu.info[m].z);
+  if (!back && (i / max(rr, 64u) + mu.c.x) % (1u << e) != 0u) { mv_rad[ia] = mv_prev[ia]; return; }
   let d = normalize(R * oct_dec(uv / rf * 2. - 1.));
   // a top-level probe without world parents (link pass) traces to the end of the world's last interval
   let orphan = j >= J - 1 && link[8 * k + 6].y > .5;
-  let tmin = select(lvx.c[j].y, 0., j == 0); let tmax = select(lvx.c[j].z, lvx.c[lvl.num.x - 1].z, orphan);
+  let tmin = select(lvx.c[j].y, 0., j == mv_lv(m)); let tmax = select(lvx.c[j].z, lvx.c[lvl.num.x - 1].z, orphan);
   var L3 = vec3f(0.); var a = 0.; var q: vec3f;
   let tt = trace_i(P, d, tmin, tmax, &q);
   // the hit to shade and its weight in L3, whose terms sum to ws (one shade_hit call site: compilers inline every call)

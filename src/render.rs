@@ -239,6 +239,12 @@ fn prepare_gi(
         gi.solver.fields.prepare(wdev, &queue, &st, view, false, cpu_us.map(|us| us.max(0.0)));
         gi.timer.cpu("clipmap", t0.elapsed().as_secs_f64() * 1e3);
     }
+    // the movers' probes, before the solver, whose texel budget they take their share of
+    if !f.freeze {
+        gi.solver.movers.prepare(&queue, &st, f.movers, f.bounce, f.temporal, f.mover_contact);
+    }
+    let lod = f.lod.then_some((f.lod_r, gi.solver.grid.2));
+    gi.solver.movers.schedule(&queue, f.eye, lod, crate::solver::mover_texels(f.gi_ms as f64));
     if !f.freeze {
         let lp = crate::solver::LodParams {
             on: f.lod,
@@ -254,7 +260,7 @@ fn prepare_gi(
                 None
             } else {
                 let p = perf.0.lock().unwrap();
-                let ms: f64 = p.passes.iter().filter(|((_, l), _)| l.starts_with("cascade") || l.starts_with("wake") || l == "irradiance" || l == "near field" || l == "near irradiance").map(|(_, &v)| v).sum();
+                let ms: f64 = p.passes.iter().filter(|((_, l), _)| l.starts_with("cascade") || l.starts_with("wake") || l.starts_with("movers") || l == "irradiance" || l == "near field" || l == "near irradiance").map(|(_, &v)| v).sum();
                 (p.supported && p.samples > 0 && ms > 0.0).then_some(ms)
             },
         };
@@ -265,11 +271,6 @@ fn prepare_gi(
     if f.probe_age && f.probes >= 0 {
         gi.solver.upload_age(&queue);
     }
-    if !f.freeze {
-        gi.solver.movers.prepare(&queue, &st, f.movers, f.bounce, f.temporal, f.mover_contact);
-    }
-    let lod = f.lod.then_some((f.lod_r, gi.solver.grid.2));
-    gi.solver.movers.schedule(&queue, f.eye, f.rt, f.up, f.fw, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32, lod);
     let mut u = frame_uniform(&gi.solver, &f);
     gi.solver.vis_stamps(&mut u);
     queue.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&u));

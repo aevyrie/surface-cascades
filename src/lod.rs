@@ -47,7 +47,7 @@ use std::sync::Arc;
 
 /// a probe counts as needed if stamped within HOLD frames of the newest stamp read back (covers the 2×2 pixel
 /// rotation; measured in the readback's own frames, so readback latency doesn't matter)
-const HOLD: u32 = 16;
+pub const HOLD: u32 = 16;
 /// latency target: a slice whose inputs changed updates within this many frames (cascade.wgsl LATENCY; the solver
 /// keeps LATENCY + 1 wake lists)
 pub const LATENCY: u32 = 4;
@@ -177,7 +177,7 @@ pub struct Lod {
     pub last_cam: Option<[f32; 3]>,
     last_r: f32,
     /// newest stamp in the latest readback (0 = none yet: everything counts as needed)
-    ref_stamp: u32,
+    pub ref_stamp: u32,
     /// per entry: its round-robin clock (ticks when its periodic set is admitted) and the LOD frame of its last tick
     clock: Vec<u32>,
     last_tick: Vec<u32>,
@@ -878,11 +878,11 @@ impl NeedReadback {
         Some(s)
     }
 
-    /// Copy the extra words from `src` at byte `offset` into the slot `copy` returned, later in the same encoder.
-    pub fn copy_extra(&self, enc: &mut wgpu::CommandEncoder, slot: usize, src: &wgpu::Buffer, offset: u64) {
-        if self.extra > 0 {
-            enc.copy_buffer_to_buffer(src, offset, &self.slots[slot].0, self.size, self.extra);
-        }
+    /// Copy `len` bytes from `src` at `offset` into the extra words (at byte `at` of them) of the slot `copy` returned,
+    /// later in the same encoder.
+    pub fn copy_extra(&self, enc: &mut wgpu::CommandEncoder, slot: usize, src: &wgpu::Buffer, offset: u64, at: u64, len: u64) {
+        assert!(at + len <= self.extra);
+        enc.copy_buffer_to_buffer(src, offset, &self.slots[slot].0, self.size + at, len);
     }
 
     pub fn after_submit(&mut self) {

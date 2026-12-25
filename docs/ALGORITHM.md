@@ -322,10 +322,13 @@ over the floor's probes) or inside static solid (snapped where a partition's end
 
 A mover is read, by pixels and by ray hits on it, at one level: L, the world level whose range R·2ᴸ (Scheduling and
 time, for the mover's level-0 spacing) reaches the mover's bounding sphere, at most its top level. That is the
-spacing the world serves at that distance. Its levels below L are neither traced nor read, and level j ≥ L updates
-every 2^max(j, L) frames. Only movers in view update; one coming into view, or read at a finer level than it kept
-current, updates every level it traces at once, without history. Out of view it stays read at the finest level it
-kept current, or coarser as it recedes.
+spacing the world serves at that distance. Its levels below L are neither traced nor read; level L's rays start at the
+probe, the others' at their interval. Level j ≥ L updates every 2^(max(j, L) + z) frames. z is 0 for a mover whose
+probes a pixel read lately, 1 where only ray hits did, and 3 where nothing did (a mover behind a wall stays near
+current, for when it comes into view): lookups stamp the mover they read, and the stamps come back with the world
+probes'. Then z grows for all movers together until the texels they trace in a frame fit a 16th of the GI budget, of
+which they are part, so their cost has a ceiling however many there are. Levels a mover comes to be read at finer than
+those it kept current are brought in at once.
 
 The clipmap holds the rigid movers too, apart from the static instances: a mover that moves recomposites the bricks
 within the distance cap of its box at the old and the new pose, and a brick no mover comes that near bounds their

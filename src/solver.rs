@@ -98,6 +98,8 @@ const RESET_KEEP: u32 = 1 << 31;
 /// words per probe for the light visibility cache (common.wgsl VIS_WORDS): 4 stamps, the light slots' factors, the
 /// static-only bits, the bits of the static-only factors kept and those factors, the direct light from them (2)
 pub(crate) const VIS_WORDS: i32 = 8 + 2 * crate::scenes::SLOT_WORDS as i32;
+/// words for the movers' read stamps (common.wgsl mv_mark_at): 2 per mover
+pub(crate) const MV_MARK_WORDS: i32 = 2 * crate::movers::MAXM as i32;
 /// a light is dynamic while it moved within this many frames: probes cache its direct light apart from the static
 /// lights', refreshed every frame (light_vis.wgsl)
 const DYN_HOLD: u32 = 8;
@@ -224,7 +226,7 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet)
 /// r² texels per slot), the near-field tiles (every slot above level 0) and the need stamps with the cell index
 /// (common.wgsl g_need). Each must fit one storage binding of the device (main.rs sizes the rings to it).
 pub fn ring_binding_bytes(rings: &crate::rings::RingSet) -> [(&'static str, u64); 3] {
-    let (mut rad, mut near, mut need) = (0u64, 0u64, 4u64);
+    let (mut rad, mut near, mut need) = (0u64, 0u64, MV_MARK_WORDS as u64);
     for (e, en) in rings.entries.iter().enumerate() {
         let (n, r) = (en.cap() as u64, 4u32 << (e % rings.nls));
         rad += n * (r * r) as u64 * 8;
@@ -260,6 +262,10 @@ const BUDGET_FLOOR: f64 = 0.5;
 /// the least texels given to what fresh probes leave of a frame's budget
 const MIN_TEXELS: u64 = 1 << 12;
 const MAX_TEXELS: u64 = 1 << 24;
+/// the most texels the movers' probes trace per frame (movers.rs schedule), out of the budget: a 16th of its nominal
+pub fn mover_texels(gi_ms: f64) -> u64 {
+    (gi_ms * TEXELS_PER_MS / 16.0) as u64
+}
 const MAXST: usize = crate::rings::MAX_STACKS;
 
 /// common.wgsl `Levels` (binding 9): counts and bounds. Its layout is part of the reference tracer's cache key, so it
@@ -501,8 +507,9 @@ pub struct Solver {
     near_bg: wgpu::BindGroup,
     near_u: wgpu::Buffer,
     work: wgpu::Buffer,
-    /// per-probe contribution stamps (group 0 binding 18) and their readback
+    /// per-probe contribution stamps (group 0 binding 18), their words before the cell index, and their readback
     need: wgpu::Buffer,
+    need_len: i32,
     need_rb: crate::lod::NeedReadback,
     /// probe rings: slots that took in a new cell, reset on the GPU before the frame's passes (ring_reset.wgsl):
     /// the list (global index << 1 | base probe) not yet run, its upload, and whether encode ran it
@@ -680,13 +687,13 @@ impl Solver {
             index_all.extend_from_slice(&m.cells);
         }
         // need stamps (4 per probe, read back by lod.rs, then 4 per probe slice, cascade.wgsl), the light visibility cache's words
-        // per probe (common.wgsl vis_at) and the cell index in one buffer
+        // per probe (common.wgsl vis_at), the movers' read stamps (mv_mark_at) and the cell index in one buffer
         // (common.wgsl g_need): one storage binding fewer, so the cascade pass stays within WebGPU's 10 storage
         // buffers per stage
         let n_units = ubase;
         let n_mv = init.movers.as_ref().map_or(0, |m| m.probes());
         let vis_at = 4 * base + 4 * n_units as i32;
-        let need_len = vis_at + VIS_WORDS * base + 4;
+        let need_len = vis_at + VIS_WORDS * base + MV_MARK_WORDS;
         lu.num = [nl as i32, base, mover_cells_at, need_len];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
         lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];
@@ -723,8 +730,9 @@ impl Solver {
             v.extend(index_all.iter().map(|&k| k as u32));
             storage_init_usage(device, "probe need + cell index", &v, wgpu::BufferUsages::COPY_SRC)
         };
-        // the stamps, then the wake counters of the slot run in the frame copied (lod.rs apply_marks: wake demand)
-        let need_rb = crate::lod::NeedReadback::new(device, 4 * n_total, nl as u32);
+        // the stamps, then the wake counters of the slot run in the frame copied (lod.rs apply_marks: wake demand), then
+        // the movers' read stamps (movers.rs apply_marks)
+        let need_rb = crate::lod::NeedReadback::new(device, 4 * n_total, nl as u32 + MV_MARK_WORDS as u32);
         // the indirect dispatch sizes of the wake slot run each frame
         let wake_args = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wake dispatch sizes"),
@@ -1032,6 +1040,7 @@ impl Solver {
             near_u,
             work,
             need,
+            need_len,
             need_rb,
             reset_pipe,
             reset_bg,
@@ -1225,6 +1234,7 @@ impl Solver {
                 eprintln!("NEED max {mx} recent direct {} bounce {} changed {}", rec(0), rec(1), rec(2));
             }
             self.lod.apply_marks(&st, &self.bases, self.n_total);
+            self.movers.apply_marks(&st[4 * self.n_total as usize + self.wake_lay.nl as usize..], self.lod.ref_stamp);
         }
         // the probes a moving object came within reach of update now (the fields were posed for this frame first)
         self.lod.mark_moved(&self.fields.moved);
@@ -1243,9 +1253,10 @@ impl Solver {
             _ if self.texel_budget == 0 || lp.update_ms.is_none() || self.casc_pipe_b.is_some() => self.texel_budget = nominal,
             _ => {}
         }
-        // the probes the rings snapped this frame were given their texels first (follow_rings)
-        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, Some(if self.fresh_texels > 0 { self.texel_budget.saturating_sub(self.fresh_texels).max(MIN_TEXELS) } else { self.texel_budget }));
-        self.texel_ema += (w.texels as f64 - self.texel_ema) * if self.texel_ema == 0.0 { 1.0 } else { 0.05 };
+        // the probes the rings snapped this frame were given their texels first (follow_rings), and the movers' theirs
+        let first = self.fresh_texels + self.movers.due;
+        let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, Some(if first > 0 { self.texel_budget.saturating_sub(first).max(MIN_TEXELS) } else { self.texel_budget }));
+        self.texel_ema += ((w.texels + self.movers.due) as f64 - self.texel_ema) * if self.texel_ema == 0.0 { 1.0 } else { 0.05 };
         queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
         for (i, c) in self.cascades.iter_mut().enumerate() {
             c.u.list = [w.seg[i].0, w.seg[i].1, 1, 0];
@@ -1473,6 +1484,10 @@ impl Solver {
         }
         // last frame's marks (view and cascades); this frame's wake counters follow them (below)
         let rb = if lod.is_some() { self.need_rb.copy(enc, &self.need) } else { None };
+        if let Some(rb) = rb {
+            let n = 4 * MV_MARK_WORDS as u64;
+            self.need_rb.copy_extra(enc, rb, &self.need, 4 * self.need_len as u64 - n, 4 * self.wake_lay.nl as u64, n);
+        }
         let irr_count = match lod {
             Some((_, irr, _)) => irr.1,
             None => self.n_total,
@@ -1587,7 +1602,7 @@ impl Solver {
             drop(pass);
             let (h, c0) = (self.wake_lay.hdr as u64, self.wake_lay.counter(slot, 0) as u64);
             if let Some(rb) = rb {
-                self.need_rb.copy_extra(enc, rb, &self.work, 4 * c0);
+                self.need_rb.copy_extra(enc, rb, &self.work, 4 * c0, 0, 4 * nl);
             }
             enc.clear_buffer(&self.work, 4 * c0, Some(4 * h));
         }
