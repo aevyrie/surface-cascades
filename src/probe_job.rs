@@ -18,8 +18,35 @@ use bevy::platform::time::Instant;
 /// The most frames of work lists in one batch.
 pub const MAX_LISTS: usize = 8;
 
-/// The job's time per frame on the web, whose build has no thread for it (ms).
-pub const SLICE_MS: f64 = 1.0;
+/// The jobs' time per frame on the web, whose build has no thread for them (ms): half of what the frame's other work leaves
+/// of the display's period, but at least SLICE_LEAST or SLICE_SHARE of the frame, and at most SLICE_MOST.
+pub struct Slice {
+    /// the display's period, as far as frames have shown it, and the other work of a frame
+    period: f64,
+    busy: f64,
+    pub ms: f64,
+}
+
+pub const SLICE_LEAST: f64 = 1.0;
+const SLICE_SHARE: f64 = 0.1;
+const SLICE_MOST: f64 = 4.0;
+
+impl Default for Slice {
+    fn default() -> Self {
+        Self { period: 1e3 / 60.0, busy: 0.0, ms: SLICE_LEAST }
+    }
+}
+
+impl Slice {
+    /// After a frame: its interval, and its work on the thread without the slices (ms).
+    pub fn follow(&mut self, interval: f64, busy: f64) {
+        // the shortest interval lately; missed frames don't count as a longer period, or they would go on being missed
+        self.period = interval.min(self.period * 1.01).clamp(4.0, 1e3 / 60.0);
+        self.busy = busy.max(0.9 * self.busy + 0.1 * busy);
+        let least = (SLICE_SHARE * interval).clamp(SLICE_LEAST, SLICE_MOST);
+        self.ms = (0.5 * (self.period - self.busy)).clamp(least, SLICE_MOST);
+    }
+}
 
 /// What a job works from, gathered by the frames since the last.
 pub struct Order {
@@ -405,6 +432,23 @@ mod tests {
             let at: Vec<(Dst, u64, usize)> = w.copies.iter().map(|(d, o, r)| (*d, *o, r.len())).collect();
             assert_eq!(at, [(Dst::Pn, 48, 48), (Dst::Pn, 18 * 16, 48), (Dst::Pos(0), 48, 48), (Dst::Index, 109 * 4, 32 * 4), (Dst::Links, 3 * 64, 64)]);
         }
+    }
+
+    /// The slices take part of the time a frame has left, and of a frame that has none a tenth.
+    #[test]
+    fn slices_fill_spare_time() {
+        let settle = |interval: f64, busy: f64| {
+            let mut s = Slice::default();
+            (0..500).for_each(|_| s.follow(interval, busy));
+            s.ms
+        };
+        assert_eq!(settle(16.7, 4.0), SLICE_MOST);
+        assert!((settle(16.7, 12.0) - 2.33).abs() < 0.01);
+        assert_eq!(settle(8.3, 8.0), SLICE_LEAST);
+        // a frame of the GPU's or one that missed its refresh has no more time for it
+        assert!((settle(33.3, 15.0) - 3.33).abs() < 0.01);
+        assert!((settle(25.0, 24.0) - 2.5).abs() < 1e-9);
+        assert_eq!(settle(200.0, 200.0), SLICE_MOST);
     }
 
     /// However many frames an object moved for, its poses stay few and cover everywhere it was.

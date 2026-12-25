@@ -512,6 +512,10 @@ pub struct Solver {
     took: usize,
     /// when the last job started: its batch shows what the frame saw then
     asked: bevy::platform::time::Instant,
+    /// the two jobs' time a frame where they have no thread (the rings' job has what this one leaves, and at least
+    /// SLICE_LEAST); and what they took this frame
+    pub slice: crate::probe_job::Slice,
+    pub sliced: f64,
     /// whether this frame's `prepare` starts a job (follow_rings)
     start: bool,
     /// the batch whose lists run, the next of them (past the end: they run again), and the finished batch after it
@@ -1059,6 +1063,8 @@ impl Solver {
             batch: Batch::default(),
             at: 0,
             ready: None,
+            slice: Default::default(),
+            sliced: 0.0,
             ring_updates: vec![],
             marks: None,
             trails: Trails::default(),
@@ -1097,13 +1103,14 @@ impl Solver {
         self.n_reset = self.reset_pending.len() as u32;
         self.job_frames += 1;
         let t0 = bevy::platform::time::Instant::now();
-        if let Some((state, batch)) = if sync { self.job.finish() } else { self.job.poll(crate::probe_job::SLICE_MS) } {
+        if let Some((state, batch)) = if sync { self.job.finish() } else { self.job.poll(self.slice.ms) } {
             self.took = self.job_frames;
             self.cpu_ms.extend([("job time", batch.ms), ("job frames", self.took as f64)]);
             self.cpu_ms.extend(["job rings", "job active", "job marks", "job moved", "job lists"].into_iter().zip(batch.parts));
             (self.state, self.ready) = (Some(state), Some(batch));
         }
-        self.cpu_ms.push(("job slice", t0.elapsed().as_secs_f64() * 1e3));
+        self.sliced = t0.elapsed().as_secs_f64() * 1e3;
+        self.cpu_ms.push(("job slice", self.sliced));
         let spent = self.at >= self.batch.lists.len();
         self.start = self.state.is_some() && if sync { spent && self.ready.is_none() } else { spent || self.ready.is_none() };
         let (cam, texels) = (Vec3::from_array(cam), work as u64 / 2);
@@ -1114,12 +1121,14 @@ impl Solver {
             }
         } else {
             self.rings.follow(cam, view, texels);
-            self.rings.poll(crate::probe_job::SLICE_MS);
+            self.rings.poll((self.slice.ms - self.sliced).max(crate::probe_job::SLICE_LEAST));
             if self.start {
                 self.ring_updates.extend(self.rings.take());
             }
         }
-        self.cpu_ms.push(("ring slice", t0.elapsed().as_secs_f64() * 1e3));
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.sliced += ms;
+        self.cpu_ms.push(("ring slice", ms));
     }
 
     /// Starts the next job, whose lists are for `lists` frames from the one numbered `first` on.

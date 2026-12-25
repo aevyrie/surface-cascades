@@ -516,6 +516,9 @@ fn readback_timings(gi: Option<ResMut<Gi>>, mut clock: ResMut<RenderClock>, perf
     for (label, ms) in [("sync", clock.sync), ("acquire", clock.acquire), ("submit", clock.submit), ("present", present), ("gpu wait", wait), ("render", render)] {
         gi.timer.cpu(label, ms);
     }
+    let (interval, main) = crate::perf::last_frame();
+    let sliced = gi.solver.sliced;
+    gi.solver.slice.follow(interval, main + render - sliced);
     #[cfg(not(target_arch = "wasm32"))]
     slot_frame_end(device.wgpu_device(), false);
 }

@@ -217,7 +217,7 @@ stacks' top levels, whose last holds the scene.
 
 No frame waits for this work. The rings belong to a job (`RingJob`, job.rs) on a thread of its own, below normal
 priority, with a third of the cores' number of threads (4 at most) to snap on; the web build, which has one thread, runs
-the same function for about 1 ms a frame, and it can stop between any two cells. The job follows the newest camera: it moves the windows, gives slots to the cells it knows, then
+the same function for part of the time a frame has left (probe_job.rs `Slice`), and it can stop between any two cells. The job follows the newest camera: it moves the windows, gives slots to the cells it knows, then
 snaps, first what the view reads and then what lies behind it, in each case the coarsest levels first and in a level the 8³-cell chunks nearest
 the view first. A newer camera takes over after each few chunks; a cell that leaves its window before its turn is
 never snapped. What changed goes to the frame in updates of at most 1024 slots, whose new probes have at most half the
@@ -427,8 +427,9 @@ this order, and every kind can be cut to what is left:
   runs over several frames in an ordered dither of its probes' cells (`cell_phase`): any part of it is spread evenly
   over space, so a lookup's eight probes hold the same mix of ages everywhere. The clock ticks when the set is done.
 
-The lists are made off the frame, by one job at a time on a thread of its own (`probe_job.rs`; on the web in slices of
-1 ms a frame). A job takes in what happened since the last: probes the rings placed, contribution marks read back, every
+The lists are made off the frame, by one job at a time on a thread of its own (`probe_job.rs`; on the web in slices:
+half of what a frame's other work leaves of the display's period, up to 4 ms, and at least 1 ms or a tenth of the
+frame). A job takes in what happened since the last: probes the rings placed, contribution marks read back, every
 pose the moving objects went through, the camera. It gives back a batch: the rings' buffer writes, and the lists of the
 next frames, as many as the last job took frames (at most 8). A frame runs the next list and never waits for a job; when
 the lists run out before the next batch is there, they run again, so light goes on settling and probes near a moving
