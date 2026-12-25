@@ -42,7 +42,7 @@ export const warmed = desc => (warm.size ? warm.get(key(spec(desc))) : undefined
 // ---- compiling -----------------------------------------------------------------------------------------------------
 // Slowest first (seconds each on Direct3D 12), so that none of them is left to compile alone at the end; before them
 // the start view, which the first picture waits for.
-const ORDER = ['start view', 'hit shade', 'view', 'direct light', 'light vis', 'cascade trace', 'direct light fill', 'reflections',
+const ORDER = ['start view', 'hit shade', 'view', 'direct light', 'edge shadows', 'light vis', 'cascade trace', 'direct light fill', 'reflections',
   'near trace', 'tile lights', 'mover cascade', 'near irradiance', 'mover link', 'near field', 'tile bounds', 'light vis scan'];
 const rank = label => { const i = ORDER.indexOf(label); return i < 0 ? ORDER.length : i; };
 const waiting = [];   // [rank, start]
@@ -155,7 +155,12 @@ export async function compileEarly(url) {
 // Files in one: a u32 (little endian) of the JSON's length, the JSON {path: length} padded to 4 bytes, their bytes.
 const files = new Map();   // absolute URL -> the promise of its bytes, until they are asked for
 const abs = u => new URL(u, document.baseURI).href;
-const fetch0 = window.fetch.bind(window);
+const fetch1 = window.fetch.bind(window);
+// A dropped connection is tried again, twice: a scene asks for up to a hundred files at once and needs them all.
+const fetch0 = (u, o, tries = 2) => fetch1(u, o).catch(e => {
+  if (!tries || e.name === 'AbortError' || (o?.method ?? u?.method ?? 'GET') !== 'GET') throw e;
+  return new Promise(r => setTimeout(r, 300)).then(() => fetch0(u, o, tries - 1));
+});
 export function fetchEarly(url) {
   const bytes = fetch0(url).then(r => (r.ok ? r.arrayBuffer() : Promise.reject()));
   bytes.catch(() => {});   // asked for again by whoever needs it
