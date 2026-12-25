@@ -47,6 +47,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 /// a probe counts as needed if stamped within HOLD frames of the newest stamp the CPU had read back when the marks were
 /// taken (covers the 2×2 pixel rotation; readback latency lengthens it by a few frames)
 pub const HOLD: u32 = 16;
@@ -262,6 +264,16 @@ impl LodGrid {
     }
 }
 
+/// What an entry has due this frame, as list entries (`Lod::schedule`): the slices of probes in new cells, of probes
+/// needed again, those of its tick, and the sub-units a moving object reached.
+#[derive(Default)]
+struct Due {
+    new: Vec<u32>,
+    pend: Vec<u32>,
+    tick: Vec<u32>,
+    sub: Vec<u32>,
+}
+
 pub struct Lod {
     pub grids: Vec<LodGrid>,
     /// levels per stack (level entry e = stack · nls + level); per entry its parent entry (rings::parent_entry)
@@ -284,6 +296,8 @@ pub struct Lod {
     tick_carry: Vec<u64>,
     /// per entry: the sub-unit (index within a probe) the moved texels go on from
     moved_at: Vec<u32>,
+    /// `schedule`'s lists, kept for their room
+    due: Vec<Due>,
     /// per entry: the slices queued in its wake list in the slot last read back (one frame's demand)
     wake_dem: Vec<u32>,
 }
@@ -378,7 +392,7 @@ impl Lod {
         let s0 = levels.first().map_or(1.0, |l| l.0);
         let n = grids.len();
         let parent: Vec<Option<usize>> = (0..n).map(|e| crate::rings::parent_entry(e, nls, n)).collect();
-        Self { grids, nls, parent, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], clock: vec![0; n], tick_new: vec![true; n], tick_size: vec![0; n], tick_carry: vec![0; n], moved_at: vec![0; n], wake_dem: vec![0; n] }
+        Self { grids, nls, parent, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], clock: vec![0; n], tick_new: vec![true; n], tick_size: vec![0; n], tick_carry: vec![0; n], moved_at: vec![0; n], wake_dem: vec![0; n], due: vec![] }
     }
 
     /// Probe rings: the parent links of entry e's slots in `ks` changed (`links`: all of its links).
@@ -805,24 +819,22 @@ impl Lod {
         let cap = cap.saturating_sub(near_work);
         // Per entry: the probes in new cells (always listed); the probes needed again; the slices due at the entry's
         // tick that have not run at it yet; the sub-units a moving object reached since they last ran. Slices and sub-units as list entries.
-        #[derive(Default)]
-        struct Due {
-            new: Vec<u32>,
-            pend: Vec<u32>,
-            tick: Vec<u32>,
-            sub: Vec<u32>,
-        }
-        let mut due: Vec<Due> = (0..n).map(|_| Due::default()).collect();
-        for (i, (g, d)) in self.grids.iter_mut().zip(&mut due).enumerate() {
+        let mut due = std::mem::take(&mut self.due);
+        due.resize_with(n, Due::default);
+        let (clocks, ref_stamp) = (&self.clock, self.ref_stamp);
+        self.grids.par_iter_mut().zip(&mut due).enumerate().for_each(|(i, (g, d))| {
+            for l in [&mut d.new, &mut d.pend, &mut d.tick, &mut d.sub] {
+                l.clear();
+            }
             let p = level_period(rate, i % nls);
             let pf = p * if rr > 1 { rr } else { 1 };
-            let clock = self.clock[i];
+            let clock = clocks[i];
             g.n_need = 0;
             g.n_direct = 0;
             for t in 0..g.n_act {
                 let (f, k) = (g.flags[t], g.act[t]);
                 let sn = g.seen[k as usize];
-                let direct = vis == 0 || self.ref_stamp == 0 || sn & 1 != 0;
+                let direct = vis == 0 || ref_stamp == 0 || sn & 1 != 0;
                 let need = direct || sn & 2 != 0;
                 let woke = need && !g.was_need[k as usize];
                 g.was_need[k as usize] = need;
@@ -873,7 +885,7 @@ impl Lod {
             for t in 0..g.n_act {
                 g.flags[t] &= !1; // newly active only on its first frame
             }
-        }
+        });
         let mut by_level: Vec<usize> = (0..n).collect();
         by_level.sort_by_key(|&i| (i % nls, i));
         let mut slices: Vec<Vec<u32>> = vec![vec![]; n];
@@ -881,7 +893,7 @@ impl Lod {
         // new cells
         let mut used = 0u64;
         for i in 0..n {
-            slices[i] = std::mem::take(&mut due[i].new);
+            slices[i] = std::mem::take(&mut due[i].new); // (back in `due` at the end, for its room)
             used += slices[i].len() as u64 * self.grids[i].ut as u64;
         }
         // The moved sub-units, by their index within the probe (a direction range, the same of every probe), from the
@@ -991,7 +1003,7 @@ impl Lod {
             used += more * g.ut as u64;
             wake[i] += more;
         }
-        let mut list = Vec::new();
+        let mut list = Vec::with_capacity(2 * slices.iter().map(Vec::len).sum::<usize>());
         let mut seg = Vec::with_capacity(n);
         for l in &slices {
             seg.push((list.len() as u32, l.len() as u32));
@@ -1030,6 +1042,10 @@ impl Lod {
         list.extend(near_list);
         let near = (near0, near_n);
         let near_irr = list.len() as u32 - near0;
+        for (d, l) in due.iter_mut().zip(slices) {
+            d.new = l;
+        }
+        self.due = due;
         let wake = wake.iter().map(|&w| w.min(u32::MAX as u64) as u32).collect();
         LodWork { texels, work: used + near_work, wake, stamp, seg, sub, irr, near, near_irr, list }
     }
