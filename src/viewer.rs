@@ -1132,7 +1132,8 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
     if let Some(secs) = cfg.opts.bench {
         commands.insert_resource(Bench::new(secs, &cfg.opts.bench_path));
     }
-    commands.spawn(Camera2d);
+    // it only shows the output image and text: nothing to antialias
+    commands.spawn((Camera2d, Msaa::Off));
     commands.spawn((
         OutputNode,
         ImageNode::default(),
@@ -1546,6 +1547,9 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.overlay_col = Vec3::from_array(PROBE_COLORS[lvl]);
 }
 
+/// seconds between updates of the HUD and of the page's snapshot (the page polls as often, web/app.js)
+const HUD_S: f64 = 0.25;
+
 fn hud(
     c: Res<Controls>,
     cfg: Res<ViewerConfig>,
@@ -1553,10 +1557,17 @@ fn hud(
     shared: Res<SharedFrame>,
     diags: Res<DiagnosticsStore>,
     mut text: Single<(&mut Text, &mut Visibility), With<HudText>>,
+    mut last: Local<Option<bevy::platform::time::Instant>>,
 ) {
-    *text.1 = if c.hud { Visibility::Inherited } else { Visibility::Hidden };
+    text.1.set_if_neq(if c.hud { Visibility::Inherited } else { Visibility::Hidden });
+    // the snapshot and the text a few times a second (writing and laying out the text costs more than the rest of the
+    // app's update)
+    if last.is_some_and(|t| t.elapsed().as_secs_f64() < HUD_S) {
+        return;
+    }
+    *last = Some(bevy::platform::time::Instant::now());
     {
-        // UI snapshot for the web page (controls + stats), a few times a second
+        // UI snapshot for the web page (controls + stats)
         let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
         let ft = diags.get(&FrameTimeDiagnosticsPlugin::FRAME_TIME).and_then(|d| d.smoothed()).unwrap_or(0.0);
         let res = shared.0.lock().unwrap().res;
