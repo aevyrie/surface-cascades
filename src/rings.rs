@@ -1429,7 +1429,7 @@ impl RingJob {
             #[cfg(not(target_arch = "wasm32"))]
             if !pace.sliced() {
                 let n = (std::thread::available_parallelism().map_or(1, |n| n.get()) / 3).clamp(1, 4);
-                io.pool = rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("probe snaps {i}")).start_handler(|_| crate::job::below_normal()).build().ok();
+                io.pool = rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("probe snaps {i}")).build().ok();
             }
             io.pace = pace;
             while let Some(r) = io.request().await {

@@ -215,8 +215,8 @@ its centre; an axis it spans whole stays put. The cells a move takes in are then
 are: a lookup where a level has no probe falls back to the coarser levels, up its stack and on through the next
 stacks' top levels, whose last holds the scene.
 
-No frame waits for this work. The rings belong to a job (`RingJob`, job.rs) on a thread of its own, below normal
-priority, with a third of the cores' number of threads (4 at most) to snap on; the web build, which has one thread, runs
+No frame waits for this work. The rings belong to a job (`RingJob`, job.rs) on a thread of its own, at normal
+priority (lower, other programs that keep every core busy would hold back the light for seconds), with a third of the cores' number of threads (4 at most) to snap on; the web build, which has one thread, runs
 the same function for part of the time a frame has left (probe_job.rs `Slice`), and it can stop between any two cells.
 The job follows the newest camera through
 the levels, the coarsest first: it moves the level's window, gives slots to the cells it knows, then snaps, first what the

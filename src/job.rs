@@ -1,7 +1,8 @@
 //! Work that takes longer than a frame may, off the frame: a job runs one async function at a time, which owns its state
 //! and gives it back with its result. A frame starts it, looks at it (`poll`) and never waits for it.
 //!
-//! Natively each job has a thread of its own below normal priority. On the web, whose build has one thread, `poll` runs
+//! Natively each job has a thread of its own, at normal priority: below it, other programs that keep every core busy would
+//! hold back the light for seconds. On the web, whose build has one thread, `poll` runs
 //! the function for the ms it is given: the function awaits `Pace::tick` at its checkpoints, where it stops once that
 //! time is used and goes on from at the next `poll`. A scripted run that must be the same every time waits for the
 //! result (`finish`).
@@ -66,7 +67,6 @@ impl<T: Send + 'static> Job<T> {
         std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
-                below_normal();
                 while let Ok(f) = todo.recv() {
                     if put.send(bevy::tasks::block_on(f)).is_err() {
                         return;
@@ -151,22 +151,6 @@ impl<T: Send + 'static> Job<T> {
                 return Some(r);
             }
         }
-    }
-}
-
-/// Lets the threads the frame waits for go first (this thread's priority; Windows, whose scheduler otherwise gives a
-/// busy thread whole time slices of a core they need).
-#[cfg(not(target_arch = "wasm32"))]
-pub fn below_normal() {
-    #[cfg(windows)]
-    {
-        unsafe extern "system" {
-            fn GetCurrentThread() -> *mut std::ffi::c_void;
-            fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
-        }
-        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
-        // SAFETY: the pseudo handle of the calling thread is always valid
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     }
 }
 
