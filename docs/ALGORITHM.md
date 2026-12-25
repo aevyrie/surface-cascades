@@ -56,8 +56,9 @@ voxel (less its interpolation error, a bound) together with its brick's page, an
 dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. A fill (the first, and the bricks a scrolling window takes in)
 sets the dense samples of a brick whose centre lies at least three dense-sample reaches plus the band from any surface
 to bounds from that centre's distance, and the following frames replace them with exact distances within the frame's
-CPU budget (below, Probe rings), the coarsest level's bricks first, each level's nearest the camera when filled first
-(clipmap.rs `refine`). Scripted runs other than benchmarks refine them on the frame of the fill.
+CPU budget (below, Probe rings; at most a quarter of it, since they only lengthen steps), the coarsest level's bricks
+first, each level's in layers outward from the camera's when filled, so that a frame uploads only the few layers it
+wrote (clipmap.rs `refine`). Scripted runs other than benchmarks refine them on the frame of the fill.
 
 The bricks that need a slot (those within the band of a surface) share a brick cache of fixed memory, a plain cap
 (128 MB by default, `--clip-mb`, setting clipMB at run time). A slot holds the brick's distances over its cap and its
