@@ -394,7 +394,7 @@ pub struct LodParams {
 
 /// The frame's CPU budget for the work a camera move brings in, when the caller budgets it (the viewer, benchmarks):
 /// nominal ms on one thread, times the worker threads, shared by the probe rings' snaps (first) and the clipmap's
-/// dense-sample refinement (the rest). Counted in work (cells, bricks) at nominal costs, so the same camera path does
+/// bricks (the rest). Counted in work (cells, bricks) at nominal costs, so the same camera path does
 /// the same work on a machine whatever its timing.
 pub const FRAME_CPU_MS: f64 = 4.0;
 

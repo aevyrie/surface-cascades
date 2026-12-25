@@ -319,6 +319,65 @@ pub struct FieldLib {
     chunk_cache: Cache<Vec<[u8; 2]>>,
 }
 
+/// Where a read finds the decoded pages and chunks: the library's caches (`FieldLib`), or a `Reader` over them.
+trait Decoded {
+    /// brick i of page pi (PageData::table)
+    fn entry(&mut self, pi: usize, i: usize) -> u32;
+    /// distinct brick id's distance channel at t (`slot_read`)
+    fn texel(&mut self, id: usize, t: Vec3) -> f32;
+}
+
+impl Decoded for &FieldLib {
+    fn entry(&mut self, pi: usize, i: usize) -> u32 {
+        self.page(pi).table[i]
+    }
+    fn texel(&mut self, id: usize, t: Vec3) -> f32 {
+        slot_read(&self.chunk(id / CHUNK), id % CHUNK, t)
+    }
+}
+
+/// Pages, and chunks, a `Reader` holds on to.
+const HELD: usize = 16;
+
+/// Reads many points near each other: it holds the pages and chunks it read last (each at its index mod HELD), so most
+/// reads take no lock and count no reference.
+pub struct Reader<'a> {
+    lib: &'a FieldLib,
+    pages: [Option<(usize, Arc<PageData>)>; HELD],
+    chunks: [Option<(usize, Arc<Vec<[u8; 2]>>)>; HELD],
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(lib: &'a FieldLib) -> Self {
+        Self { lib, pages: std::array::from_fn(|_| None), chunks: std::array::from_fn(|_| None) }
+    }
+
+    /// `FieldLib::inst_value_mip`, where the instance's distance at p is known to be at least `least` (inside or out).
+    pub fn inst_value(&mut self, i: usize, p: Vec3, k0: usize, least: f32) -> f32 {
+        let lib = self.lib;
+        let inst = &lib.instances[i];
+        lib.sample_with(self, inst.field, local(&inst.inv, p), k0, least)
+    }
+}
+
+impl Decoded for Reader<'_> {
+    fn entry(&mut self, pi: usize, i: usize) -> u32 {
+        let h = &mut self.pages[pi % HELD];
+        if h.as_ref().is_none_or(|h| h.0 != pi) {
+            *h = Some((pi, self.lib.page(pi)));
+        }
+        h.as_ref().unwrap().1.table[i]
+    }
+    fn texel(&mut self, id: usize, t: Vec3) -> f32 {
+        let c = id / CHUNK;
+        let h = &mut self.chunks[c % HELD];
+        if h.as_ref().is_none_or(|h| h.0 != c) {
+            *h = Some((c, self.lib.chunk(c)));
+        }
+        slot_read(&h.as_ref().unwrap().1, id % CHUNK, t)
+    }
+}
+
 pub fn inv_rigid(r: Mat3, t: Vec3) -> [[f32; 4]; 3] {
     let rt = r.transpose();
     let o = -(rt * t);
@@ -410,29 +469,46 @@ impl FieldLib {
 
     /// CPU sample of field f at local q from level k0 (clamped to its levels), as fields.wgsl field_d.
     pub fn sample_mip(&self, fi: usize, q: Vec3, k0: usize) -> f32 {
+        self.sample_with(&mut &*self, fi, q, k0, 0.0)
+    }
+
+    /// `sample_mip` through `dec`, where the field's distance at q is known to be at least `least`, inside or out: the
+    /// levels whose bands end short of that hold no more than its sign there, which the others hold too, and are not
+    /// read.
+    fn sample_with(&self, dec: &mut impl Decoded, fi: usize, q: Vec3, k0: usize, least: f32) -> f32 {
         let f = &self.fields[fi];
         let n = Vec3::new(f.dims[0] as f32, f.dims[1] as f32, f.dims[2] as f32);
         let g = (q - f.min) / f.h - 0.5;
         let l = g.clamp(Vec3::ZERO, n - 1.0);
         let o = (g - l).length() * f.h;
-        let d = self.sample_in(f, l, k0);
+        // so far out that |d(l)| - o, at most the largest distance a level holds less o, is no more than o: the distance
+        // to the bounds, which are within the samples' box, is the greater, whatever the field reads
+        if o > 0.0 && 2.0 * o >= f.levels.iter().fold(0.0, |a, l| l.range.max(a)) {
+            return (q - q.clamp(f.lo, f.hi)).length().max(o);
+        }
+        let d = self.sample_in(dec, f, l, k0, least - o);
         let d = if o > 0.0 { o.max(d.abs() - o) } else { d };
         // no triangle lies outside the mesh's bounds
         if d > 0.0 { d.max((q - q.clamp(f.lo, f.hi)).length()) } else { d }
     }
 
     /// At l (level-0 sample units, within the samples' box), from level k0: the first level that stores the point and
-    /// reads below its band's edge, at least the floor of each level passed, with the first level's sign.
-    fn sample_in(&self, f: &Field, l: Vec3, k0: usize) -> f32 {
+    /// reads below its band's edge, at least the floor of each level read, with the first one's sign. Levels whose range
+    /// is at most `least`, but the coarsest, are passed over.
+    fn sample_in(&self, dec: &mut impl Decoded, f: &Field, l: Vec3, k0: usize, least: f32) -> f32 {
         let p = (l + 0.5) * f.h;
         let (mut s, mut lo) = (0.0f32, 0.0f32);
-        for k in k0.min(f.levels.len() - 1)..f.levels.len() {
+        let top = f.levels.len() - 1;
+        for k in k0.min(top)..=top {
             let lv = &f.levels[k];
+            if k < top && lv.range <= least {
+                continue;
+            }
             let hk = f.h * (1u32 << k) as f32;
             let nbk = level_nb(f.nb(), k);
             let g = p / hk - 0.5;
             let gl = g.clamp(Vec3::ZERO, UVec3::from_array(nbk.map(|b| (b * B) as u32)).as_vec3());
-            match self.read(lv, nbk, gl) {
+            match self.read(dec, lv, nbk, gl) {
                 Ok(v) => {
                     if s == 0.0 {
                         s = if v < 0.0 { -1.0 } else { 1.0 };
@@ -456,18 +532,18 @@ impl FieldLib {
 
     /// Level lv's read at g (its sample units, within its samples): the stored brick's trilinear distance, or the
     /// empty brick's EMPTY_OUT / EMPTY_IN / EMPTY_NEAR.
-    fn read(&self, lv: &Level, nbk: [usize; 3], g: Vec3) -> Result<f32, u32> {
+    fn read(&self, dec: &mut impl Decoded, lv: &Level, nbk: [usize; 3], g: Vec3) -> Result<f32, u32> {
         let bi = [0, 1, 2].map(|a| ((g[a] / B as f32) as usize).min(nbk[a] - 1));
         let np = level_np(nbk);
         let pi = lv.page + bi[0] / PB + np[0] * (bi[1] / PB + np[1] * (bi[2] / PB));
         if self.pages[pi].kind >= EMPTY_OUT {
             return Err(self.pages[pi].kind);
         }
-        match self.page(pi).table[bi[0] % PB + PB * (bi[1] % PB + PB * (bi[2] % PB))] {
+        match dec.entry(pi, bi[0] % PB + PB * (bi[1] % PB + PB * (bi[2] % PB))) {
             e if e >= EMPTY_NEAR => Err(e),
             id => {
                 let t = g - UVec3::from_array(bi.map(|b| (b * B) as u32)).as_vec3();
-                Ok((slot_read(&self.chunk(id as usize / CHUNK), id as usize % CHUNK, t) * 2.0 - 1.0) * lv.range)
+                Ok((dec.texel(id as usize, t) * 2.0 - 1.0) * lv.range)
             }
         }
     }
@@ -602,13 +678,24 @@ fn local(m: &[[f32; 4]; 3], p: Vec3) -> Vec3 {
     )
 }
 
+/// v / 255
+static UNORM: [f32; 256] = {
+    let mut t = [0.0; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    t
+};
+
 /// Trilinear read of slot `slot` of `slots`' distance channel at t (0 ..= 8 per axis), in 0 ..= 1 (the GPU's filtering
 /// of RG8Unorm).
 fn slot_read(slots: &[[u8; 2]], slot: usize, t: Vec3) -> f32 {
-    let i = t.floor().min(Vec3::splat((S - 2) as f32));
-    let w = t - i;
-    let (x0, y0, z0) = (i.x as usize, i.y as usize, i.z as usize);
-    let at = |x: usize, y: usize, z: usize| slots[slot * S3 + x + S * (y + S * z)][0] as f32 / 255.0;
+    let [x0, y0, z0] = t.to_array().map(|v| (v as usize).min(S - 2));
+    let w = t - Vec3::new(x0 as f32, y0 as f32, z0 as f32);
+    let s: &[[u8; 2]; S3] = slots[slot * S3..(slot + 1) * S3].try_into().unwrap();
+    let at = |x: usize, y: usize, z: usize| UNORM[s[x + S * (y + S * z)][0] as usize];
     let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
     let c0 = lerp(lerp(at(x0, y0, z0), at(x0 + 1, y0, z0), w.x), lerp(at(x0, y0 + 1, z0), at(x0 + 1, y0 + 1, z0), w.x), w.y);
     let c1 = lerp(lerp(at(x0, y0, z0 + 1), at(x0 + 1, y0, z0 + 1), w.x), lerp(at(x0, y0 + 1, z0 + 1), at(x0 + 1, y0 + 1, z0 + 1), w.x), w.y);
@@ -988,12 +1075,12 @@ impl Bvh {
         }
     }
     /// min over items of value(i), pruning boxes farther than the current best (values must be ≥ box distance)
-    pub fn nearest(&self, p: Vec3, value: impl Fn(usize) -> f32, best: f32) -> f32 {
+    pub fn nearest(&self, p: Vec3, value: impl FnMut(usize) -> f32, best: f32) -> f32 {
         self.nearest_item(p, value, best).0
     }
     /// nearest, and the item whose value it is (None: none is below the `best` given). Once a value is ≤ 0 (p inside
     /// a solid) it returns that leaf's least.
-    pub fn nearest_item(&self, p: Vec3, value: impl Fn(usize) -> f32, mut best: f32) -> (f32, Option<usize>) {
+    pub fn nearest_item(&self, p: Vec3, mut value: impl FnMut(usize) -> f32, mut best: f32) -> (f32, Option<usize>) {
         let mut arg = None;
         if self.nodes.is_empty() {
             return (best, arg);

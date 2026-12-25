@@ -53,12 +53,14 @@ A pixel whose offset point reads inside the field lies on a sheet's back (more t
 widened thin solid's face, so its field lookups start the slab's depth, or that depth, farther out (`sdf_clip.wgsl`
 `shell_lift`, `view.wgsl` `px_bias`). Each ray sample reads a dense grid of the static distance at every fourth
 voxel (less its interpolation error, a bound) together with its brick's page, and steps on the larger bound: the
-dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. A fill (the first, and the bricks a scrolling window takes in)
-sets the dense samples of a brick whose centre lies at least three dense-sample reaches plus the band from any surface
-to bounds from that centre's distance, and the following frames replace them with exact distances within the frame's
-CPU budget (below, Probe rings; at most a quarter of it, since they only lengthen steps), the coarsest level's bricks
-first, each level's in layers outward from the camera's when filled, so that a frame uploads only the few layers it
-wrote (clipmap.rs `refine`). Scripted runs other than benchmarks refine them on the frame of the fill.
+dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. A brick's static part
+(the union's distance at its centre and its dense samples) is filled whole (clip_static.rs), in blocks of 4³ bricks: a
+search finds the instances that can be the nearest to some point of the block, its eighths keep those that can be
+there, and each sample is the least of the distances of the few left at its brick, the same as over all instances. A
+brick 64 voxels or more from every surface takes them as bounds from its centre's distance: its page bounds a step
+there as well, and the exact samples would add a few hundredths to it at most. The first fill is done as the scene loads; the bricks a scrolling window takes in are filled over the
+next frames, natively on a thread of low priority, on the web, which has no threads, within the frame's CPU budget
+(below, Probe rings; at most a quarter of it). Scripted runs other than benchmarks fill them on the frame of the move.
 
 The bricks that need a slot (those within the band of a surface) share a brick cache of fixed memory, a plain cap
 (128 MB by default, `--clip-mb`, setting clipMB at run time). A slot holds the brick's distances over its cap and its
@@ -217,8 +219,8 @@ Each level's slots are a cache over the cells it has snapped: a cell takes a fre
 of the resident ranked last if that ranks after it, by distance outside the view frustum (0 inside), then from the
 eye. An evicted cell stays known and takes a slot back when the view brings it up the ranking. The budget is CPU work, 4 ms a frame per worker thread at
 nominal costs (counted in cells, those near the surface and bricks, so a camera path does the same work on a machine whatever its timing),
-which the snaps take first, then the clipmap's bricks a scroll took in (unfilled until then: the coarser levels
-answer there, Geometry), then its refinement; and GPU texels, half the probe updates' work per frame (Scheduling and
+which the snaps take first, then on the web the clipmap's bricks a scroll took in (unfilled until then: the coarser levels
+answer there, Geometry); and GPU texels, half the probe updates' work per frame (Scheduling and
 time). Under fast motion both go to the coarse levels, and
 the fine ones fill in as the camera slows; a cell that leaves its window before its turn is never snapped. Scripted
 runs other than benchmarks snap every cell on the frame of the move. Each (stack, level) pair thus holds about (2K)² × surface density

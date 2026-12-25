@@ -275,7 +275,7 @@ fn prepare_gi(
 
     let gi = &mut *gi;
     let st = f.scene_time();
-    // The work a move brings in (probe-ring snaps, clipmap dense samples) spread over frames in one CPU budget
+    // The work a move brings in (probe-ring snaps, clipmap bricks) spread over frames in one CPU budget
     // (solver::FRAME_CPU_MS), as the viewer does it; scripted runs other than benchmarks and timing runs do it all on the
     // frame that needs it (the same frames on any machine).
     let live = !HEADLESS.load(std::sync::atomic::Ordering::Relaxed) || TIMING.load(std::sync::atomic::Ordering::Relaxed);
@@ -298,7 +298,7 @@ fn prepare_gi(
     }
     {
         // clipmap scroll to the camera, mesh-mover poses (before the solver: its schedule reads which movers moved);
-        // the bricks its scrolls took in, then its dense-sample refinement, take what the rings left of the budget
+        // the bricks its scrolls took in take what the rings left of the budget
         let t0 = Instant::now();
         if let Some(mb) = f.clip_mb {
             gi.solver.fields.set_cap_mb(mb);

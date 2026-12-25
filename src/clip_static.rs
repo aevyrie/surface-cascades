@@ -1,0 +1,429 @@
+//! What the static instances put in the clipmap's bricks (clipmap.rs): for each brick its distance at the centre, its
+//! dense samples, and whether it needs a slot. Bricks are filled in blocks of BLOCK³. A block's bricks lie near each
+//! other, so few of the scene's instances can be the nearest to any of them: one search finds those of the block, its
+//! eighths keep those of them that can be nearest there, and a brick is left with the few it has to read. Each sample is
+//! the least of their distances, the same as over all instances; far from every surface (FAR) it is a bound from the
+//! centre's distance instead. The distance at a box's centre also bounds
+//! an instance's distance over the whole box from below, so its reads there start at the level of its field whose band
+//! reaches that far (fields.rs `Reader`).
+//!
+//! What a brick gets depends only on its place, so natively a thread fills the bricks a scroll took in beside the
+//! frames (`Filler`).
+
+use bevy::math::{IVec3, Vec3};
+use rayon::prelude::*;
+use std::sync::Arc;
+
+use crate::clipmap::{brick_box, brick_centre, dense_sample, BAND, CAP, DENSE_REACH};
+use crate::fields::{Bvh, FieldLib, Reader};
+
+/// bricks per block along an axis (blocks lie at multiples of it)
+pub const BLOCK: i32 = 4;
+/// blocks a thread takes at a time
+const RUN: usize = 8;
+/// a distance changes by at most this times the way between two points (a field's reads, trilinear between samples of
+/// levels ever coarser, are a little steeper than a distance)
+const SLOPE: f32 = 1.05;
+
+/// bricks at least this many voxels from every surface take their dense samples as bounds from their centre's distance:
+/// a ray there has as good a bound from the brick's page, and the samples' own distances would add a few hundredths to
+/// its step at most
+const FAR: f32 = 64.0;
+
+/// What a brick needs: a slot with these instances listed, or none (the centre's distance).
+pub enum Brick {
+    Empty(f32),
+    /// the instances, whether one of them may be a direct light
+    Band(Vec<i32>, bool),
+}
+
+/// Bricks of a block to fill: level, block (its lowest brick is BLOCK times it), a bit per brick (x fastest).
+#[derive(Clone, Copy)]
+pub struct Block {
+    pub li: usize,
+    pub b: IVec3,
+    pub mask: u64,
+}
+
+/// A filled block: per brick asked for, its world brick, what it needs, and its 8 dense samples (x fastest).
+pub struct Filled {
+    pub li: usize,
+    pub b: IVec3,
+    pub bricks: Vec<(IVec3, Brick, [f32; 8])>,
+}
+
+/// A brick's bit in its block's mask.
+pub fn brick_bit(b: IVec3) -> u64 {
+    let s = b.rem_euclid(IVec3::splat(BLOCK));
+    1 << (s.x + BLOCK * (s.y + BLOCK * s.z))
+}
+
+pub struct Statics {
+    lib: Arc<FieldLib>,
+    /// level 0's voxel
+    h0: f32,
+    /// the static instances, and their boxes' tree
+    inst: Vec<usize>,
+    bvh: Bvh,
+    /// per instance of the library: one of its field's materials may be a direct light
+    light: Vec<bool>,
+}
+
+/// An instance that may be the nearest somewhere in a box of points.
+#[derive(Clone, Copy)]
+struct Near {
+    /// the library's instance
+    k: usize,
+    lo: Vec3,
+    hi: Vec3,
+    /// two voxels of its field: its reads nearer than this to its box can lie below the distance to the box
+    edge: f32,
+    /// from its box to the box of points
+    gap: f32,
+    /// its distance is at least this over the box of points, inside or out
+    least: f32,
+}
+
+/// A box of n³ bricks from brick b.
+#[derive(Clone, Copy)]
+struct Part {
+    b: IVec3,
+    n: i32,
+}
+
+/// Between two boxes (0 where they meet).
+fn gap(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> f32 {
+    (a.0 - b.1).max(b.0 - a.1).max(Vec3::ZERO).length()
+}
+
+impl Statics {
+    pub fn new(lib: Arc<FieldLib>, h0: f32, light: Vec<bool>) -> Self {
+        let inst: Vec<usize> = (0..lib.instances.len()).filter(|&i| !lib.instances[i].dynamic).collect();
+        let bvh = Bvh::new(inst.iter().map(|&i| (lib.instances[i].box_min, lib.instances[i].box_max)).collect());
+        Self { lib, h0, inst, bvh, light }
+    }
+
+    /// The blocks filled, in parallel where there are threads.
+    pub fn fill(&self, blocks: &[Block]) -> Vec<Filled> {
+        blocks
+            .par_chunks(RUN)
+            .flat_map_iter(|run| {
+                let mut rd = Reader::new(&self.lib);
+                let mut near = vec![];
+                run.iter().map(move |b| self.block(&mut rd, &mut near, *b)).collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn block(&self, rd: &mut Reader, near: &mut Vec<Near>, bl: Block) -> Filled {
+        let h = self.h0 * 2f32.powi(bl.li as i32);
+        let part = Part { b: bl.b * BLOCK, n: BLOCK };
+        let mut out = Filled { li: bl.li, b: bl.b, bricks: Vec::with_capacity(bl.mask.count_ones() as usize) };
+        // the instances that may be the nearest to a point of the block: within what the nearest to its centre allows
+        let (c, r) = part.ball(h);
+        let d = self.bvh.nearest(c, |k| rd.inst_value(self.inst[k], c, bl.li, 0.0), f32::INFINITY);
+        near.clear();
+        self.bvh.within(c, SLOPE * (d.max(0.0) + r) + r, |k, (lo, hi)| {
+            let k = self.inst[k];
+            near.push(Near { k, lo, hi, edge: 2.0 * self.lib.fields[self.lib.instances[k].field].h, gap: 0.0, least: 0.0 });
+        });
+        let all = (0, near.len());
+        self.part(rd, near, all, h, &bl, part, &mut out.bricks);
+        out
+    }
+
+    /// The bricks of `part` the block asks for, whose nearest instances are among near[from.0 .. from.1].
+    #[allow(clippy::too_many_arguments)]
+    fn part(&self, rd: &mut Reader, near: &mut Vec<Near>, from: (usize, usize), h: f32, bl: &Block, part: Part, out: &mut Vec<(IVec3, Brick, [f32; 8])>) {
+        if !part.wanted(bl.mask) {
+            return;
+        }
+        let (c, r) = part.ball(h);
+        let pts = part.points(h);
+        // the least distance at the centre, and with it which of the instances can be the nearest anywhere in the part
+        let first = near.len();
+        let (mut d, mut arg) = (f32::INFINITY, first);
+        let reach = |d: f32| SLOPE * (d.max(0.0) + r);
+        for i in from.0..from.1 {
+            let mut q = near[i];
+            q.gap = gap((q.lo, q.hi), pts);
+            if q.gap > reach(d) {
+                continue;
+            }
+            q.least = q.least.max(q.gap);
+            if q.dist(c) < d.max(q.edge) {
+                let v = rd.inst_value(q.k, c, bl.li, q.least);
+                q.least = q.least.max(v.abs() / SLOPE - SLOPE * r);
+                if v < d {
+                    (d, arg) = (v, near.len());
+                }
+            }
+            near.push(q);
+        }
+        // the nearest at the centre first, then those within reach
+        let mut end = first;
+        if arg < near.len() {
+            near.swap(first, arg);
+            end += 1;
+            for i in first + 1..near.len() {
+                if near[i].gap <= reach(d) {
+                    near.swap(end, i);
+                    end += 1;
+                }
+            }
+        }
+        near.truncate(end);
+        if part.n == 2 && d / SLOPE - SLOPE * r >= FAR * h {
+            for k in 0..8 {
+                let b = part.b + IVec3::new(k & 1, k >> 1 & 1, k >> 2);
+                if bl.mask & brick_bit(b) != 0 {
+                    let c = brick_centre(b, h);
+                    let d = least(rd, &near[first..], c, bl.li);
+                    out.push((b, Brick::Empty(d), std::array::from_fn(|j| d - SLOPE * (dense_sample(b, j, h) - c).length())));
+                }
+            }
+        } else if part.n > 1 {
+            let n = part.n / 2;
+            for k in 0..8 {
+                self.part(rd, near, (first, end), h, bl, Part { b: part.b + n * IVec3::new(k & 1, k >> 1 & 1, k >> 2), n }, out);
+            }
+        } else {
+            let b = part.b;
+            let ds: [f32; 8] = std::array::from_fn(|j| least(rd, &near[first..], dense_sample(b, j, h), bl.li));
+            // no point of a brick whose samples all lie this far from the surface comes within the band
+            let brick = if ds.iter().all(|v| v.abs() >= (DENSE_REACH + BAND) * h) {
+                Brick::Empty(d)
+            } else {
+                let (lo, hi) = brick_box(b, h);
+                let mut list = vec![];
+                self.bvh.overlap(lo - CAP * h, hi + CAP * h, |k| list.push(self.inst[k] as i32));
+                let light = list.iter().any(|&i| self.light[i as usize]);
+                Brick::Band(list, light)
+            };
+            out.push((b, brick, ds));
+        }
+        near.truncate(first);
+    }
+}
+
+/// The least of the instances' distances at p, read from level li.
+fn least(rd: &mut Reader, near: &[Near], p: Vec3, li: usize) -> f32 {
+    let (mut d, mut d2) = (f32::INFINITY, f32::INFINITY);
+    for q in near {
+        // (squared: most are farther than the least so far)
+        let b2 = (p - p.clamp(q.lo, q.hi)).length_squared();
+        if b2 < d2.max(q.edge * q.edge) {
+            d = d.min(rd.inst_value(q.k, p, li, q.least));
+            d2 = d.max(0.0) * d.max(0.0);
+        }
+    }
+    d
+}
+
+impl Near {
+    /// From p to its box (0 inside it).
+    fn dist(&self, p: Vec3) -> f32 {
+        (p - p.clamp(self.lo, self.hi)).length()
+    }
+}
+
+impl Part {
+    /// The box of the bricks' dense samples (their centres lie in it).
+    fn points(&self, h: f32) -> (Vec3, Vec3) {
+        (dense_sample(self.b, 0, h), dense_sample(self.b + self.n - 1, 7, h))
+    }
+
+    /// A ball round those points: at a brick's centre, or the middle of the samples.
+    fn ball(&self, h: f32) -> (Vec3, f32) {
+        if self.n == 1 {
+            return (brick_centre(self.b, h), DENSE_REACH * h);
+        }
+        let (lo, hi) = self.points(h);
+        (0.5 * (lo + hi), 0.5 * (hi - lo).length())
+    }
+
+    /// One of its bricks is in the block's mask.
+    fn wanted(&self, mask: u64) -> bool {
+        let s = self.b.rem_euclid(IVec3::splat(BLOCK));
+        // the bits of n³ bricks from the block's corner
+        let bits = match self.n {
+            1 => 1u64,
+            2 => 0x33_0033,
+            _ => u64::MAX,
+        };
+        mask & bits << (s.x + BLOCK * (s.y + BLOCK * s.z)) != 0
+    }
+}
+
+/// Fills blocks for the frames to come: natively on a thread of its own, below the frame's threads in priority; on the
+/// web, which has none, within `next`.
+pub struct Filler {
+    #[cfg(not(target_arch = "wasm32"))]
+    to: std::sync::mpsc::Sender<Vec<Block>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    done: std::sync::Mutex<std::sync::mpsc::Receiver<Vec<Filled>>>,
+    /// lists of blocks sent and not back yet
+    #[cfg(not(target_arch = "wasm32"))]
+    out: usize,
+    #[cfg(target_arch = "wasm32")]
+    statics: Arc<Statics>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Filler {
+    pub fn new(statics: Arc<Statics>) -> Self {
+        Self { statics }
+    }
+
+    pub fn ready(&self) -> bool {
+        true
+    }
+
+    pub fn next(&mut self, blocks: Vec<Block>) -> Vec<Filled> {
+        self.statics.fill(&blocks)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Filler {
+    pub fn new(statics: Arc<Statics>) -> Self {
+        let (to, todo) = std::sync::mpsc::channel::<Vec<Block>>();
+        let (give, done) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("clipmap fill".into())
+            .spawn(move || {
+                low_priority();
+                let mut near = vec![];
+                // until the clipmap is dropped
+                while let Ok(blocks) = todo.recv() {
+                    let mut rd = Reader::new(&statics.lib);
+                    if give.send(blocks.iter().map(|b| statics.block(&mut rd, &mut near, *b)).collect()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("a thread for the clipmap");
+        Self { to, done: std::sync::Mutex::new(done), out: 0 }
+    }
+
+    /// It takes blocks: at most one frame's wait while it fills another's.
+    pub fn ready(&self) -> bool {
+        self.out < 2
+    }
+
+    /// Hands it `blocks` to fill, and takes one list it has filled, if any.
+    pub fn next(&mut self, blocks: Vec<Block>) -> Vec<Filled> {
+        if !blocks.is_empty() {
+            self.to.send(blocks).expect("the clipmap's thread");
+            self.out += 1;
+        }
+        if self.out == 0 {
+            return vec![];
+        }
+        match self.done.get_mut().unwrap().try_recv() {
+            Ok(f) => {
+                self.out -= 1;
+                f
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => vec![],
+            Err(e) => panic!("the clipmap's thread: {e}"),
+        }
+    }
+}
+
+/// Lowers the calling thread's priority where the system has thread priorities to set without rights.
+#[cfg(not(target_arch = "wasm32"))]
+fn low_priority() {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+        }
+        const THREAD_PRIORITY_LOWEST: i32 = -2;
+        // SAFETY: kernel32's functions, on the calling thread's own handle
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapper::MeshSurface;
+
+    /// The zoo's fields as the app places them, level 0's voxel, and the static triangles.
+    fn zoo() -> (Arc<FieldLib>, f32, MeshSurface) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut scene = crate::scenes::find("zoo").expect("the zoo");
+        let crate::sdf::SdfPlan::Fields(plan) = crate::sdf::plan_sdf(&mut scene, root, &Default::default()) else { panic!("the zoo is a mesh scene") };
+        let assets = root.join("assets");
+        crate::field_asset::bake_missing(&plan.srcs, &assets);
+        let builds = crate::field_asset::read(&plan.srcs, &assets).unwrap();
+        let sdf = plan.finish(builds);
+        (sdf.fields.unwrap().lib, sdf.voxel.unwrap(), sdf.sdf.mesh.unwrap())
+    }
+
+    /// Blocks of the window of level li about the scene's middle, one in `step`.
+    fn blocks(s: &Statics, li: usize, step: usize) -> Vec<Block> {
+        let h = s.h0 * 2f32.powi(li as i32);
+        let (lo, hi) = s.inst.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), &i| (a.min(s.lib.instances[i].box_min), b.max(s.lib.instances[i].box_max)));
+        let o = (0.5 * (lo + hi) / (8.0 * BLOCK as f32 * h)).round().as_ivec3() - 8;
+        (0..16 * 16 * 16).step_by(step).map(|i| Block { li, b: o + IVec3::new(i % 16, i / 16 % 16, i / 256), mask: u64::MAX }).collect()
+    }
+
+    /// In the zoo, at every level a view could have: a brick's samples and its centre's distance are the least of all
+    /// the instances' (never more: a ray's step would pass a surface), and no more than the way to the nearest
+    /// triangle but for what the fields' own reads are off by (under half a voxel); less than the least only FAR from
+    /// the surfaces, by no more than the way to the centre; a brick without a slot holds no surface.
+    #[test]
+    fn zoo_samples_are_the_least_distances() {
+        let (lib, h0, tris) = zoo();
+        let s = Statics::new(lib.clone(), h0, vec![false; lib.instances.len()]);
+        for li in 0..4 {
+            let h = h0 * 2f32.powi(li as i32);
+            let filled = s.fill(&blocks(&s, li, 7));
+            let least = |p: Vec3| s.inst.iter().map(|&k| lib.inst_value_mip(k, p, li)).fold(f32::INFINITY, f32::min);
+            // per brick: samples, those over and under the least, the worst of each, samples past the triangles', the worst
+            let sums: Vec<(usize, usize, usize, f32, f32, usize, f32)> = filled
+                .par_iter()
+                .flat_map_iter(|f| f.bricks.iter())
+                .map(|(b, brick, ds)| {
+                    let mut t = (0, 0, 0, 0f32, 0f32, 0, 0f32);
+                    let mut one = |p: Vec3, v: f32| {
+                        let d = least(p);
+                        t.0 += 1;
+                        t.1 += (v > d + 1e-5 * d.abs()) as usize;
+                        let under = v < d - 1e-5 * d.abs();
+                        assert!(!under || d >= FAR * h && d - v <= 2.0 * SLOPE * DENSE_REACH * h + 0.05 * d, "level {li} brick {b}: {v} for {d}");
+                        t.2 += under as usize;
+                        t.3 = t.3.max((v - d) / h);
+                        t.4 = t.4.max((d - v) / h);
+                        d
+                    };
+                    for (j, &v) in ds.iter().enumerate() {
+                        one(dense_sample(*b, j, h), v);
+                    }
+                    let c = brick_centre(*b, h);
+                    if let Brick::Empty(v) = brick {
+                        assert!(one(c, *v).abs() > BAND * h, "level {li} brick {b}: empty beside a surface");
+                    }
+                    // the triangles, at one sample a brick
+                    if ds[0] > 0.0 {
+                        let p = dense_sample(*b, 0, h);
+                        let q = tris.nearest(p, f32::INFINITY, |_, n| Some(n)).unwrap().0;
+                        let over = (ds[0] - (q - p).length()) / h;
+                        t.5 += (over > 1e-3) as usize;
+                        t.6 = t.6.max(over);
+                    }
+                    t
+                })
+                .collect();
+            let t = sums.iter().fold((0, 0, 0, 0f32, 0f32, 0, 0f32), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3.max(b.3), a.4.max(b.4), a.5 + b.5, a.6.max(b.6)));
+            println!("level {li}: {} distances, {} over the least (by {} voxels at most), {} under (by {}); {} of {} past the triangles, by {} voxels at most", t.0, t.1, t.3, t.2, t.4, t.5, sums.len(), t.6);
+            assert_eq!(t.1, 0, "level {li}");
+            assert!(t.6 < 0.5, "level {li}");
+        }
+    }
+}
