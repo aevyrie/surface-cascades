@@ -6,7 +6,8 @@ struct ViewU {
   prev_eye: vec4f, prev_rt: vec4f, prev_up: vec4f, prev_fw: vec4f,   // previous frame's camera (near-trace reprojection)
   near: vec4u,       // mode (0 off, 1 trace, 2 SDF AO), rays, level, history max
   misc: vec4u,       // frame counter, history valid, primary (0 exact, 1 sdf, 2 raster G-buffer), -
-  near_dist: vec4f,  // x = near distance factor, y = 1: quarter-rate near trace (near_main, see below)
+  near_dist: vec4f,  // x = near distance factor, y = 1: quarter-rate near trace (near_main, see below), z = 1: near_main's
+                     // pixel dispatch
   jit: vec4f,        // xy: this frame's sub-pixel offset of the primary rays (TAA, taa.rs), in pixels
   dl: vec4f,         // shadow quality (viewer.rs SHADOW_QUALITY): x the weak-light share DL_WEAK, y the grid stride (dl_main),
                      // z the tiles' stride (tile_at)
@@ -23,7 +24,9 @@ struct ViewU {
 @group(1) @binding(5) var gb_pos: texture_2d<f32>;
 @group(1) @binding(6) var gb_nrm: texture_2d<f32>;
 @group(1) @binding(7) var gb_alb: texture_2d<f32>;
-@group(1) @binding(8) var<storage, read_write> hdr: array<vec4f>;   // linear radiance at the jittered sample (TAA input), w = depth
+// linear radiance at the jittered sample (TAA input), w = depth; until the view pass writes it, the contact terms of the
+// pixels that trace their own near field (near_main)
+@group(1) @binding(8) var<storage, read_write> hdr: array<vec4f>;
 
 // Exponential tonemap; gamma is applied by the sRGB swapchain (no pow(1/2.2) here).
 fn tonemap(c: vec3f) -> vec3f { return 1. - exp(-max(c, vec3f(0.)) * frame.expo); }
@@ -468,6 +471,18 @@ fn near_moving(p: vec3f, reach: f32) -> bool {
   }
   return false;
 }
+// Whether the pixel's near field (of near levels nl) has a moving object within its reach.
+fn near_live(pn: vec3f, nl: NearLv) -> bool {
+  // across a ring band the trace reaches the farther of both stacks' near levels' starts
+  let d0 = vu.near_dist.x * select(near_level_start(nl.a), max(near_level_start(nl.a), near_level_start(nl.b)), nl.w > 0.);
+  return near_moving(pn, d0 + NEAR_CLEAR);
+}
+// The rays the pixel traces itself this frame (near_main's pixel dispatch): live (near_live) all NEAR_LIVE_RAYS, else
+// without the quarter-rate near trace vu.near.y, and with it none (0): the pixel reads the quads' traces.
+fn near_own_rays(live: bool) -> i32 {
+  if (live) { return NEAR_LIVE_RAYS; }
+  return select(clamp(i32(vu.near.y), 1, 16), 0, vu.near_dist.y > .5);
+}
 fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
   // pixels on moving objects use the probes (mover_index; the near trace's misses read level-1 probes, which
   // floating objects don't have), and so do dynamic objects without mover probes (see README).
@@ -482,12 +497,10 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f) -> vec3f {
 }
 // the near field's estimate at the pixel, and the coverage of its merged terms' probes
 fn near_estimate(p: vec3f, pn: vec3f, n: vec3f, cover: ptr<function, f32>) -> vec3f {
-  var occ: f32;
   var U = vec3f(0.); var cov = 1.;   // open merged irradiance, and its probes' coverage (near_open)
-  // across a ring band both stacks' near levels, crossfaded; the trace reaches the farther one's start
+  // across a ring band both stacks' near levels, crossfaded
   let nl = near_levels(pn, i32(vu.near.z));
-  let d0 = vu.near_dist.x * select(near_level_start(nl.a), max(near_level_start(nl.a), near_level_start(nl.b)), nl.w > 0.);
-  let live = near_moving(pn, d0 + NEAR_CLEAR);
+  let live = near_live(pn, nl);
   if ((VSKIP & 2048u) == 0u) {
     var u = vec4f(0.);
     for (var s = 0; s < 2; s++) {
@@ -496,20 +509,13 @@ fn near_estimate(p: vec3f, pn: vec3f, n: vec3f, cover: ptr<function, f32>) -> ve
     }
     U = u.rgb; cov = u.w;
   }
-  var E: vec3f;   // contact term
   // traced by near_main after this pass at this frame's pose, read next frame
   if (vu.near_dist.y > .5) { hist[2u * npx() + g_di] = vec4f(pn, pack_n(n)); }
-  var nr = 0;     // rays to trace here
-  if (live) {
-    // a moving object within reach: this frame's pose, every ray (fixed per pixel), no history (near_moving)
-    nr = NEAR_LIVE_RAYS;
-  } else if (vu.near_dist.y > .5) {
-    let e = near_from_quads(p, pn, n);
-    // no matching quad (disocclusion, first frame): no contact term until the pixel is traced
-    if (e.w > 0.) { E = e.rgb; } else { E = vec3f(0.); }
-  } else { nr = clamp(i32(vu.near.y), 1, 16); }
-  // (one call site: compilers inline every call)
-  if (nr > 0) { E = near_trace(pn, n, nr, ign(g_px), ign(g_px.yx + vec2f(17., 59.)), &occ); }
+  // the contact term: the pixel's own rays at this frame's pose (near_main, before this pass), or the quads' around it;
+  // no matching quad (disocclusion, first frame): none until the pixel is traced
+  var E = vec3f(0.);
+  if (near_own_rays(live) > 0) { E = hdr[g_di].rgb; }
+  else { let e = near_from_quads(p, pn, n); if (e.w > 0.) { E = e.rgb; } }
   var cnt = 0.; var H = vec3f(0.);
   if (vu.misc.y != 0u && !live) {                          // reproject: same surface point seen last frame?
     let pp = prev_px(p);
@@ -1027,21 +1033,37 @@ fn tile_mask_main(@builtin(global_invocation_id) gid: vec3u) {
   hist[k + TILE_MASK] = vec4f(f32(m), f32(ms), f32(mb), 0.);
 }
 
-// Quarter-rate near trace (vu.near_dist.y): the top-left pixel of each 2x2 quad, its rays a fixed pattern of that
-// pixel, traced with full SIMD occupancy; the view pass of the next frame reads the quads around each pixel (near_from_quads) and
-// accumulates them in the per-pixel history as before.
+// The near trace, in a pipeline of its own (near_trace shades its hits: the bulk of what the near field compiles), with
+// two dispatches. After the view pass, the quarter-rate trace (vu.near_dist.y): the top-left pixel of each 2x2 quad, its
+// rays a fixed pattern of that pixel, traced with full SIMD occupancy; the view pass of the next frame reads the quads
+// around each pixel (near_from_quads) and accumulates them in the per-pixel history. Before it, where any pixel may trace
+// its own rays (near_own_rays), one thread per pixel (vu.near_dist.z): the contact term goes to hdr, which the view pass
+// reads before it writes the pixel. Pixels on moving objects take the probes there (near_indirect): no rays.
 @compute @workgroup_size(8, 8)
 fn near_main(@builtin(global_invocation_id) gid: vec3u) {
-  let nq = quads();
+  let own = vu.near_dist.z > .5; let res = vec2u(frame.res);
+  let nq = select(quads(), res, own);
   if (gid.x >= nq.x || gid.y >= nq.y) { return; }
-  g_mark = select(0u, 1u, frame.lod2.w > 0.);
-  let rp = min(gid.xy * 2u, vec2u(frame.res) - 1u);
-  let s = hist[2u * npx() + rp.y * u32(frame.res.x) + rp.x];
+  let px = select(min(gid.xy * 2u, res - 1u), gid.xy, own); let di = px.y * res.x + px.x;
   let k = 3u * npx() + 2u * (gid.y * nq.x + gid.x);
-  if (s.x > 1e29) { hist[k + 1u] = vec4f(1e30); return; }
-  g_px = vec2f(f32(rp.x) + .5, frame.res.y - f32(rp.y) - .5);
+  g_px = vec2f(f32(px.x) + .5, frame.res.y - f32(px.y) - .5);
+  var pn: vec3f; var n: vec3f; var nr = clamp(i32(vu.near.y), 1, 16);
+  if (own) {
+    let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, frame.res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
+    let hit = primary_hit(frame.eye.xyz, rd, vec2i(px));
+    if (!hit.ok || nls() < 2) { return; }
+    n = hit.n; pn = hit.p + n * g_bias;
+    nr = near_own_rays(near_live(pn, near_levels(pn, i32(vu.near.z))));
+    if (nr == 0 || scene_dynamic(hit.p).x < .01) { return; }
+  } else {
+    let s = hist[2u * npx() + di];
+    hist[k + 1u] = s;
+    if (s.x > 1e29) { return; }
+    pn = s.xyz; n = unpack_n(s.w);
+  }
+  // the pixel's marks for the LOD as main's, one pixel of each 2x2 block a frame; every quad's
+  g_mark = select(0u, 1u, frame.lod2.w > 0. && (!own || ((px.x & 1u) | ((px.y & 1u) << 1u)) == (u32(frame.lod2.w) & 3u)));
   var occ: f32;
-  let E = near_trace(s.xyz, unpack_n(s.w), clamp(i32(vu.near.y), 1, 16), ign(g_px), ign(g_px.yx + vec2f(17., 59.)), &occ);
-  hist[k] = vec4f(E, occ);
-  hist[k + 1u] = s;
+  let E = near_trace(pn, n, nr, ign(g_px), ign(g_px.yx + vec2f(17., 59.)), &occ);
+  if (own) { hdr[di] = vec4f(E, 0.); } else { hist[k] = vec4f(E, occ); }
 }

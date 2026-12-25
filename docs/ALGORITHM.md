@@ -295,7 +295,8 @@ at quarter rate: the top-left pixel of every 2×2 quad, its rays in a pattern fi
 contact term is the same every frame.
 
 A pixel with a moving object within its trace's reach, at this frame's pose or the last frame's, is traced in the
-frame with 16 rays in a fixed per-pixel pattern and keeps no history: its contact term is that frame's alone. The
+frame (before the view pass, by the same pipeline as the quads) with 16 rays in a fixed per-pixel pattern and keeps no
+history: its contact term is that frame's alone. The
 test is a lower bound on the object's distance at either pose: each mover that moved carries a bound on how far any
 of its points moved since the last frame (its sphere centre's step plus the rotation's change at its bounding
 radius), subtracted from its bounding sphere's distance.

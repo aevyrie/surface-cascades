@@ -66,6 +66,7 @@ struct ViewU {
     near: [u32; 4],
     /// frame counter, history valid, primary mode, -
     misc: [u32; 4],
+    /// near distance factor, quarter-rate near trace (1/0), the near trace's pixel dispatch (1/0)
     near_dist: [f32; 4],
     /// xy: primary-ray sample offset in pixels (TAA)
     jit: [f32; 4],
@@ -78,6 +79,8 @@ struct Target {
     res: UVec2,
     /// ping-pong over the near-trace history buffers: [0] reads hist A / writes B, [1] the reverse
     bg_view: [wgpu::BindGroup; 2],
+    /// the near trace's pixel dispatch: `view_px_u` in place of the view uniform
+    bg_near_px: wgpu::BindGroup,
     bg_overlay: Vec<wgpu::BindGroup>,
     bg_ov_mover: wgpu::BindGroup,
     /// raster G-buffer (mesh scenes; 1×1 otherwise)
@@ -116,8 +119,8 @@ pub struct ViewPasses {
     /// per (debug, primary, B, reflections: refl_key): the view pass, the direct pass, the quarter-rate reflections
     /// pass where the source reflects at quarter rate (view.wgsl REFL_HALF), and the direct pass's filled pixels
     view_pipes: std::collections::HashMap<(u32, u32, bool, u8), (Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>, Option<Pipe<wgpu::ComputePipeline>>, Pipe<wgpu::ComputePipeline>)>,
-    /// quarter-rate near trace (view.wgsl near_main), compiled with the first view pipeline
-    near_pipe: Option<Pipe<wgpu::ComputePipeline>>,
+    /// near trace (view.wgsl near_main) per primary mode, compiled with its first view pipeline
+    near_pipe: std::collections::HashMap<u32, Pipe<wgpu::ComputePipeline>>,
     /// screen-tile shadow clearance (view.wgsl tile_main, tile_light_main, tile_mask_main), compiled with the first view
     /// pipeline of each A/B variant
     tile_pipe: [Option<[Pipe<wgpu::ComputePipeline>; 3]>; 2],
@@ -138,6 +141,8 @@ pub struct ViewPasses {
     mover_n: u32,
     target: Option<Target>,
     view_u: wgpu::Buffer,
+    /// view_u with the near trace's pixel dispatch on
+    view_px_u: wgpu::Buffer,
     cur: usize,
     frame_no: u32,
     /// previous frame's camera (eye, rt, up, fw) and the settings that invalidate the near history
@@ -230,14 +235,15 @@ impl ViewPasses {
             .map(|(c, &b)| uniform_init(device, "overlay params", &OvUniform { n: c.info.n, mover: 0, _p: [b, 0], col: [0.0; 4] }))
             .collect();
         let view_u = uniform_init(device, "view params", &ViewU::zeroed());
+        let view_px_u = uniform_init(device, "near trace pixel params", &ViewU::zeroed());
         let ov_mover_u = uniform_init(device, "overlay movers", &OvUniform::zeroed());
         let raster = raster_pass;
-        Self { view_layout, ov_layout, view_pipes: Default::default(), near_pipe: None, tile_pipe: [None, None], view_src, view_key: (0, 0, 3), view_b: false, view_ab: {
+        Self { view_layout, ov_layout, view_pipes: Default::default(), near_pipe: Default::default(), tile_pipe: [None, None], view_src, view_key: (0, 0, 3), view_b: false, view_ab: {
             let wg = |v: &str| std::env::var(v).ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)) });
             let sub = std::env::var("VIEW_AB").ok().map(|s| s.split("&&&").map(|p| { let (a, b) = p.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) }).collect::<Vec<_>>());
             let wb = wg("VIEW_WG_B");
             (sub.is_some() || wb.is_some() || std::env::var("VIEW_SHADOW_B").is_ok()).then(|| (sub.unwrap_or_default(), wb.or(wg("VIEW_WG")).unwrap_or((8, 8))))
-        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1, flare: crate::flare::Flare::new(device), taa: crate::taa::Taa::new(device), sh_count: vskip & 256 != 0 }
+        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, view_px_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1, flare: crate::flare::Flare::new(device), taa: crate::taa::Taa::new(device), sh_count: vskip & 256 != 0 }
     }
 
     /// This frame's shadow quality (stride, weak share): the setting's, or in the B frames of an in-process A/B the one
@@ -297,9 +303,8 @@ impl ViewPasses {
                     compute_pipeline_entry(device, "tile masks", move || s3(), "tile_mask_main", &[&solver.g0_layout, &self.view_layout]),
                 ]);
             }
-            if self.near_pipe.is_none() {
-                self.near_pipe = Some(compute_pipeline_entry(device, "near trace", move || source(), "near_main", &[&solver.g0_layout, &self.view_layout]));
-            }
+            let layouts = [&solver.g0_layout, &self.view_layout];
+            self.near_pipe.entry(key.1).or_insert_with(|| compute_pipeline_entry(device, "near trace", move || source(), "near_main", &layouts));
             info!("view pipeline (debug {}, primary {}{}{}) compiled in {:.0} ms", key.0, key.1, ["", ", reflections medium", ", reflections quarter rate", ""][key.3 as usize], if b { ", B" } else { "" }, t0.elapsed().as_secs_f64() * 1e3);
             self.view_pipes.insert(key, (pipe, dl, sp, fill));
         }
@@ -334,6 +339,8 @@ impl ViewPasses {
             dl: { let q = self.shadow_q(f); [q.1, q.0 as f32, self.tile_stride(f) as f32, 0.0] },
         };
         queue.write_buffer(&self.view_u, 0, bytemuck::bytes_of(&u));
+        let px = ViewU { near_dist: [u.near_dist[0], u.near_dist[1], 1.0, 0.0], ..u };
+        queue.write_buffer(&self.view_px_u, 0, bytemuck::bytes_of(&px));
         let c = MOVER_PROBE_COLOR;
         // probe-age overlay: mover probes update every frame while movers are on and the cascades aren't frozen
         self.mover_age = if f.freeze || !f.movers { (self.mover_age + 1).min(1023) } else { 0 };
@@ -401,7 +408,7 @@ impl ViewPasses {
         let raw = storage_zeroed(device, "view samples", npx * 16);
         // LTC LUTs for rectangle-light highlights (view.wgsl ltc_lut)
         let ltc = storage_init(device, "ltc luts", &ltc_luts());
-        let mk = |_a: usize| {
+        let mk = |u: &wgpu::Buffer| {
             bind_group_skip(
                 device,
                 "view",
@@ -409,7 +416,7 @@ impl ViewPasses {
                 &[
                     wgpu::BindingResource::TextureView(view),
                     hist.as_entire_binding(), // 1: unused (skipped)
-                    self.view_u.as_entire_binding(),
+                    u.as_entire_binding(),
                     hist.as_entire_binding(),
                     hist.as_entire_binding(), // 4: unused (skipped)
                     wgpu::BindingResource::TextureView(&gbuf.views[0]),
@@ -421,7 +428,8 @@ impl ViewPasses {
                 &[1, 4],
             )
         };
-        let bg_view = [mk(0), mk(1)];
+        let bg_view = [mk(&self.view_u), mk(&self.view_u)];
+        let bg_near_px = mk(&self.view_px_u);
         self.prev = None;
         let bg_overlay = solver
             .cascades
@@ -451,7 +459,7 @@ impl ViewPasses {
         self.reference.set_target(device, view, &hdr, res);
         self.flare.set_target(device, &raw, &hdr, view, res);
         self.taa.set_target(device, &raw, &hdr, view, self.flare.glare().expect("flare target"), res);
-        self.target = Some(Target { id, res, bg_view, bg_overlay, bg_ov_mover, gbuf, _hdr: hdr });
+        self.target = Some(Target { id, res, bg_view, bg_near_px, bg_overlay, bg_ov_mover, gbuf, _hdr: hdr });
     }
 
     pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer, solver: &Solver, f: &FrameState) {
@@ -486,6 +494,18 @@ impl ViewPasses {
             let b = self.view_b;
             let Some((pipe, dl, sp, fill)) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b, self.view_key.2)) else { return };
             let (Some(pipe), Some(dl), Some(fill)) = (pipe.get(), dl.get(), fill.get()) else { return };
+            // the pixels that trace their own near field (view.wgsl near_own_rays): those a moving object is near, or
+            // every pixel without the quarter-rate near trace; the view pass reads their results
+            let near_px = f.near == 1 && (solver.fields.any_moving() || f.near_res < 2 || !f.history);
+            if near_px {
+                let Some(near) = self.near_pipe.get(&f.primary).and_then(Pipe::get) else { return };
+                serial_barrier(enc);
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace pixels"), timestamp_writes: timer.writes("near trace pixels") });
+                pass.set_pipeline(&near);
+                pass.set_bind_group(0, &solver.g0, &[]);
+                pass.set_bind_group(1, &t.bg_near_px, &[]);
+                pass.dispatch_workgroups(t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1);
+            }
             // the quarter-rate reflections (view.wgsl spec_main) on the G-buffer, before the view pass reads them
             if let (2, Some(sp)) = (f.primary, sp.as_ref().and_then(Pipe::get)) {
                 serial_barrier(enc);
@@ -520,7 +540,7 @@ impl ViewPasses {
             let wg = if b { self.view_ab.as_ref().unwrap().1 } else { self.view_wg };
             pass.dispatch_workgroups(t.res.x.div_ceil(wg.0), t.res.y.div_ceil(wg.1), 1);
         }
-        if let (1, 2.., true, Some(pipe)) = (f.near, f.near_res, f.history, self.near_pipe.as_ref().and_then(Pipe::get)) {
+        if let (1, 2.., true, Some(pipe)) = (f.near, f.near_res, f.history, self.near_pipe.get(&f.primary).and_then(Pipe::get)) {
             serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace"), timestamp_writes: timer.writes("near trace") });
             pass.set_pipeline(&pipe);
