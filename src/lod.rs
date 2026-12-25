@@ -378,6 +378,10 @@ pub struct Lod {
     /// `schedule`'s lists, kept for their room; whether its last frame counted every probe as needed
     due: Vec<Due>,
     all_need: bool,
+    /// How many more lists follow the next one before anything else changes (`probe_job`): it picks their near fields as
+    /// well, `near_next`, in the order they run (None: the next list picks).
+    pub ahead: usize,
+    near_next: Option<std::collections::VecDeque<(f32, u32, u32)>>,
     /// per entry: the slices queued in its wake list in the slot last read back (one frame's demand)
     wake_dem: Vec<u32>,
 }
@@ -479,7 +483,7 @@ impl Lod {
         let s0 = levels.first().map_or(1.0, |l| l.0);
         let n = grids.len();
         let parent: Vec<Option<usize>> = (0..n).map(|e| crate::rings::parent_entry(e, nls, n)).collect();
-        Self { grids, nls, parent, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], clock: vec![0; n], tick_new: vec![true; n], tick_size: vec![0; n], tick_carry: vec![0; n], moved_at: vec![0; n], wake_dem: vec![0; n], due: vec![], all_need: false }
+        Self { grids, nls, parent, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], clock: vec![0; n], tick_new: vec![true; n], tick_size: vec![0; n], tick_carry: vec![0; n], moved_at: vec![0; n], wake_dem: vec![0; n], due: vec![], all_need: false, ahead: 0, near_next: None }
     }
 
     /// Probe rings: the parent links of some of entry e's slots changed.
@@ -845,9 +849,12 @@ impl Lod {
     async fn near_fields(&mut self, stamp: u32, rate: f32, vis: u32, bases: &[u32], most: usize, pace: &Pace) -> (Vec<u32>, u32) {
         let (nls, known) = (self.nls, vis > 0 && self.ref_stamp > 0);
         let mut list = vec![];
+        // (what an earlier list picked stands: no new cells, marks or moves since)
+        let next = self.near_next.take();
+        let picked = next.is_some();
         // the candidates beside those in new cells: their age in periods, entry, probe
         let mut due: Vec<(f32, u32, u32)> = vec![];
-        for (i, g) in self.grids.iter_mut().enumerate().filter(|(i, _)| i % nls != 0) {
+        for (i, g) in self.grids.iter_mut().enumerate().filter(|(i, _)| !picked && i % nls != 0) {
             let p = level_period(rate, i % nls);
             for j in 0..g.n_act {
                 if j % STEP == STEP - 1 {
@@ -873,18 +880,27 @@ impl Lod {
         }
         // the longest overdue first
         let room = most.saturating_sub(list.len());
-        if due.len() > room {
-            if room > 0 {
-                due.select_nth_unstable_by(room - 1, |a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+        let mut next = next.unwrap_or_else(|| {
+            let by_age = |a: &(f32, u32, u32), b: &(f32, u32, u32)| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2)));
+            let all = room.saturating_add(self.ahead.saturating_mul(most));
+            if due.len() > all {
+                if all > 0 {
+                    due.select_nth_unstable_by(all - 1, by_age);
+                }
+                due.truncate(all);
             }
-            due.truncate(room);
-        }
-        for (_, i, k) in due {
+            if self.ahead > 0 {
+                due.sort_unstable_by(by_age);
+            }
+            due.into()
+        });
+        for (_, i, k) in next.drain(..room.min(next.len())) {
             self.grids[i as usize].near_at[k as usize] = stamp;
             list.push((bases[i as usize] + k) << 1);
         }
+        self.near_next = (self.ahead > 0).then_some(next);
         let traced = list.len() as u32;
-        for (i, g) in self.grids.iter().enumerate().filter(|(i, _)| i % nls != 0) {
+        for (i, g) in self.grids.iter().enumerate().filter(|(i, _)| (!picked || vis == 0) && i % nls != 0) {
             for &k in &g.act[..g.n_act] {
                 if (vis == 0 || g.near_forced[k as usize] == stamp) && g.near_at[k as usize] != stamp {
                     list.push((bases[i] + k) << 1);
@@ -1588,6 +1604,28 @@ pub mod tests {
             }
         }
         assert!(subs > 0, "the object reaches some sub-unit");
+    }
+
+    /// Lists made ahead share the pick of the first: the longest overdue near fields first, each once.
+    #[test]
+    fn lists_ahead_share_the_near_fields() {
+        let run = |lists: usize| {
+            let mut lod = two_levels();
+            now(lod.apply_marks(&[0x5555_5555, 0, 200, 0, 0], &[0, 10], 15, &Pace::free()));
+            (lod.frame, lod.grids[1].near_at) = (300, vec![205, 201, 203, 202, 204]);
+            lod.grids[1].new_cell.fill(false);
+            (0..lists)
+                .map(|i| {
+                    lod.ahead = lists - 1 - i;
+                    // (a near field a list: 1/4 of the budget)
+                    let w = now(lod.schedule(1, 2.0, 8, &[0, 10], Some(4 * 64), &Pace::free()));
+                    assert_eq!(w.near.1, 1);
+                    w.list[w.near.0 as usize] >> 1
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(5), [11, 13, 12, 14, 10]);
+        assert_eq!(run(1), [11]);
     }
 
     /// Wake lists are granted the demand last read back, but for the share the periodic sets keep, then whatever budget

@@ -226,7 +226,8 @@ impl State {
             lod.frame = o.stamp - 1;
             lod.mark_moved(&o.moved, pace).await;
             lap(3);
-            for _ in 0..o.lists {
+            for i in 0..o.lists {
+                lod.ahead = o.lists - 1 - i;
                 lists.push(lod.schedule(o.rr, o.rate, o.vis, &self.bases, Some(o.budget), pace).await);
             }
             lap(4);
