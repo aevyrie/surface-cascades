@@ -81,9 +81,10 @@ struct Target {
     bg_view: [wgpu::BindGroup; 2],
     bg_overlay: Vec<wgpu::BindGroup>,
     bg_ov_mover: wgpu::BindGroup,
-    /// the shadow edges' passes' bindings, and their list of cells
+    /// the shadow edges' passes' bindings, their list of cells, and the second one's workgroups copied from it
     bg_edge: wgpu::BindGroup,
     edges: wgpu::Buffer,
+    edge_args: wgpu::Buffer,
     /// raster G-buffer (mesh scenes; 1×1 otherwise)
     gbuf: GBuffer,
     /// linear radiance of the view after TAA, with the lens glare in the RC view (reference diff, dumps)
@@ -471,8 +472,19 @@ impl ViewPasses {
             )
         };
         let bg_view = [mk(&self.view_u), mk(&self.view_u)];
-        // the refined cells: their number, then two words each (at most the cells of a grid of stride 2)
-        let edges = storage_zeroed(device, "shadow edges", (1 + nfac) * 4);
+        // the refined cells: their number, the workgroups, then two words each (at most the cells of a grid of stride 2)
+        let edges = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow edges"),
+            size: (4 + nfac) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let edge_args = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("edge shadows args"),
+            size: 12,
+            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let bg_edge = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow edges"),
             layout: &self.edge_layout,
@@ -514,7 +526,7 @@ impl ViewPasses {
         self.reference.set_target(device, view, &hdr, res);
         self.flare.set_target(device, &raw, &hdr, view, res);
         self.taa.set_target(device, &raw, &hdr, view, self.flare.glare().expect("flare target"), res);
-        self.target = Some(Target { id, res, bg_view, bg_overlay, bg_ov_mover, bg_edge, edges, gbuf, _hdr: hdr });
+        self.target = Some(Target { id, res, bg_view, bg_overlay, bg_ov_mover, bg_edge, edges, edge_args, gbuf, _hdr: hdr });
     }
 
     pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer, solver: &Solver, f: &FrameState) {
@@ -579,19 +591,21 @@ impl ViewPasses {
                 let edge = self.edge_pipe[b as usize].as_ref().and_then(|[a, b]| Some((a.get()?, b.get()?))).filter(|_| s > 1);
                 let mut passes = vec![("direct light", &dl, &t.bg_view[self.cur], marched)];
                 if let Some((find, march)) = &edge {
-                    enc.clear_buffer(&t.edges, 0, Some(4));
+                    enc.clear_buffer(&t.edges, 0, Some(16));
                     passes.push(("shadow edges", find, &t.bg_edge, marched));
-                    passes.push(("edge shadows", march, &t.bg_edge, [DL_REFINE_MAX / 64, 1, 1]));
+                    passes.push(("edge shadows", march, &t.bg_edge, [0; 3]));
                 }
                 passes.push(("direct light fill", &fill, &t.bg_view[self.cur], every));
                 for (label, pipe, bg, n) in passes {
+                    if n[0] == 0 { enc.copy_buffer_to_buffer(&t.edges, 4, &t.edge_args, 0, 12); }
                     serial_barrier(enc);
                     let tl = if b { format!("{label} B") } else { label.to_string() };
                     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(&tl) });
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, &solver.g0, &[]);
                     pass.set_bind_group(1, bg, &[]);
-                    pass.dispatch_workgroups(n[0], n[1], n[2]);
+                    // [0; 3]: the listed cells'
+                    if n[0] == 0 { pass.dispatch_workgroups_indirect(&t.edge_args, 0) } else { pass.dispatch_workgroups(n[0], n[1], n[2]) }
                 }
             }
             serial_barrier(enc);
@@ -736,9 +750,6 @@ pub struct Controls {
 /// URL keys of the debug views, in the order of DEBUG_VIEWS.
 /// the view pipeline's where the reflections pass traces the lobes (view.wgsl spec_half)
 const SPEC_TRACE0: &str = "const SPEC_TRACE: bool = true;";
-
-/// Threads of the shadow edges' marches (view.wgsl DL_REFINE_MAX)
-const DL_REFINE_MAX: u32 = 131072;
 
 /// Direct-light shadow quality (setting shadowQuality; the first is the default): (name, grid stride, weak-light
 /// share, the grid's points at most: above that the stride widens, Viewer::shadow_q; 130,000 is stride 4 at 1920x1080).
