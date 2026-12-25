@@ -276,7 +276,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
         x_p = x;
       } else { d = max(d, .01); }
       t_p = t; d_p = d;
-      var st = max(clamp(d, .002, .5), (SH_LIP * d - tan_a * t) / (1. + tan_a));
+      var st = max(clamp(d, clamp(.5 * tan_a * t, .002, SH_WALL), .5), (SH_LIP * d - tan_a * t) / (1. + tan_a));
       if (legacy) { st = clamp(d, .002, .5); }
       if (g_sub_k > 0.) { let m = SH_LIP * d - (g_sub_k * t + .001); run_add(&rs, solid && m >= 0., t, m, g_sub_k); }
       t += st;
@@ -302,6 +302,8 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
 // longest stretch over which the main cone's march proved every point of theirs clear (g_sub_sk).
 // The main cone skips the stretch sk of t (tile_light), over which every sample is known to keep the cone's radius
 // (and 1 mm) of distance. This is soft_shadow, the shadow factor direct_light_m computes per light.
+// In the open the march steps by the distance, at least half of the cone's radius clamped to [.002, SH_WALL]: samples
+// closer than that would resolve an occluder's edge finer than the cone is wide.
 // Inside solid the march steps by the depth, at least a quarter of the cone's radius clamped to [.01, SH_WALL]. SH_WALL
 // is under half of an open surface's slab in the fields (fields.rs SHELL: 1.75 voxels, 7 cm at a 4 cm voxel) and half
 // the thinnest closed wall scenes are built with (tools/scenes scene_lib.min_thickness, at least 6.25 cm), so a run

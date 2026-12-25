@@ -476,6 +476,8 @@ Lipschitz bound, the longest stretch of the ray over which every point of every 
 disc pay nothing extra.
 A pixel's lights and their cones run in one loop, one cone march per pass: a pixel that splits marches its sub-cones
 while the others in its SIMD group march their next lights' cones, instead of waiting for it.
+In the open the march steps by the distance, but at least half of the cone's radius (2 mm to 3 cm): closer samples
+would resolve an occluder's edge finer than the cone is wide.
 Inside solid the march steps at most 3 cm, under half of an open surface's slab in the fields (1.75 voxels, 7 cm at a
 4 cm voxel) and half the thinnest closed wall scenes are built with (`scene_lib.min_thickness`, at least 6.25 cm), so
 a run through either keeps a sample inside it. A point deeper inside solid than the cone's radius blocks the whole disc.
@@ -548,7 +550,8 @@ pixels' marches toward that light then read the static field only, as a probe's 
 (below): no moving object can enter their cones.
 It also proves the other side, that every pixel's march returns 0: the march returns 0 at its first solid sample
 deeper than its cone's radius r, and next to any point it passes it has a sample within half of max(r, 3 cm) (inside
-solid it steps less than that unless it is already that deep; outside it never steps past solid). So an axis point
+solid it steps less than that unless it is already that deep; outside, where it may step farther than the distance, it
+steps at most half of r and 3 cm). So an axis point
 of static solid whose depth exceeds ρ(1 − s/D) + r + (½ + T) max(r, 3 cm) (T: the slope bound, r = K s/D, toward the
 sun ρ and T s) blocks every pixel, if the march's next sample still lies short of every ray's end, the point is no
 light's surface, and no moving object comes within the samples' reach. The axis is walked through the first two solid
