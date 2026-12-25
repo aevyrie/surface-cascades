@@ -83,8 +83,8 @@ struct SnapMemo(std::sync::RwLock<SnapCells>);
 
 #[derive(Default)]
 struct SnapCells {
-    far: std::collections::HashMap<(u32, IVec3), [u64; 8]>,
-    near: std::collections::HashMap<(u32, IVec3), Option<(Vec3, Vec3)>>,
+    far: bevy::platform::collections::HashMap<(u32, IVec3), [u64; 8]>,
+    near: bevy::platform::collections::HashMap<(u32, IVec3), Option<(Vec3, Vec3)>>,
 }
 
 impl SnapCells {
