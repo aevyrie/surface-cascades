@@ -960,6 +960,12 @@ fn dl_moved(i: u32) -> f32 {   // the frame light i last moved
   return frame.rects[4u * (i - 9u) + 3u].w;
 }
 fn dl_lum(L: Lit) -> f32 { return dot(L.K, vec3f(.2126, .7152, .0722)) * L.s; }
+fn dl_skip(tk: u32, i: u32) -> vec2f {   // the stretch of light i's rays that tile tk's proof covers
+  if (NO_TILES) { return vec2f(0.); }
+  let c = select(vec4f(0.), vec4f(1.), vec4u(0u, 1u, 2u, 3u) == vec4u(i & 3u));
+  return vec2f(dot(hist[tk + TILE_SKIP + i / 4u], c), dot(hist[tk + TILE_SKIP + SLOT_WORDS + i / 4u], c));
+}
+fn dl_clear(sk: vec2f, tmax: f32) -> bool { return sk.x <= .01 && sk.y >= tmax; }
 fn dl_march(px: vec2u, p: vec3f, n: vec3f) -> u32 {
   if (frame.direct == 0u) { return 0u; }
   let lift = px_lift(); let ro = p + n * lift;
@@ -979,6 +985,8 @@ fn dl_march(px: vec2u, p: vec3f, n: vec3f) -> u32 {
     let i = firstTrailingBit(m); let b = 1u << i; let L = dl_lit(i, p, n, ro);
     if ((tm.x & b) != 0u || (VSKIP & select(2u, 1u, i == 8u)) != 0u) { dl_put(i, plane_share(lift, L.tmax, n, L.l, L.tan_a)); }
     else if (dl_lum(L) <= weak) { wk |= b; }
+    // proved clear up to the ray's end: a march would take its first sample past it
+    else if (dl_clear(dl_skip(tk, i), L.tmax)) { dl_put(i, plane_share(lift, L.tmax, n, L.l, L.tan_a)); }
     else { todo |= b; }
   }
   if (wk != 0u) {
@@ -998,13 +1006,7 @@ fn dl_march(px: vec2u, p: vec3f, n: vec3f) -> u32 {
       if (todo == 0u) { break; }
       i = firstTrailingBit(todo); todo &= todo - 1u;
       L = dl_lit(i, p, n, ro); hz = plane_share(lift, L.tmax, n, L.l, L.tan_a);
-      let c = vec4u(0u, 1u, 2u, 3u) == vec4u(i & 3u); sk = vec2f(0.);
-      if (!NO_TILES) {
-        sk = vec2f(dot(hist[tk + TILE_SKIP + i / 4u], select(vec4f(0.), vec4f(1.), c)),
-                   dot(hist[tk + TILE_SKIP + SLOT_WORDS + i / 4u], select(vec4f(0.), vec4f(1.), c)));
-      }
-      // proved clear up to the ray's end: a march would take its first sample past it
-      if (sk.x <= .01 && sk.y >= L.tmax) { dl_put(i, hz); continue; }
+      sk = dl_skip(tk, i);
       g_sh_static = (tm.y & (1u << i)) != 0u;
       j = -1; t0 = .01; acc = 0.;
     }
