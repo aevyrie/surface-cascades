@@ -91,6 +91,11 @@ impl<T: Send + 'static> Job<T> {
         self.busy
     }
 
+    /// Whether it runs on a thread of its own.
+    pub fn on_thread(&self) -> bool {
+        !matches!(self.runner, Runner::Sliced(..))
+    }
+
     /// Starts a function (in slices: at the next poll). Only when the job is not `busy`.
     pub fn start<F: Future<Output = T> + Send + 'static>(&mut self, f: impl FnOnce(Pace) -> F) {
         assert!(!self.busy, "a job runs one function at a time");
