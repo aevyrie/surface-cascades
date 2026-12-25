@@ -20,7 +20,8 @@ html,body{margin:0;height:100%;background:#000;overflow:hidden;font:12px/1.4 var
   background:#19191d;color:#ececee;border-top:3px solid #ff5b4c;border-bottom:1px solid #2a2a2f;font-size:12.5px;z-index:10;
   padding:0 calc(12px + env(safe-area-inset-right)) 0 calc(12px + env(safe-area-inset-left));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #wip b{color:#ff5b4c;font-weight:600;margin-right:.35em}
-canvas{display:block;width:100%;height:100%;cursor:grab;outline:none}
+canvas{display:block;width:100%;height:100%;cursor:grab;outline:none;
+  touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none} /* the camera's, not the browser's scroll and zoom */
 button{font:inherit;color:inherit}
 
 /* glass panels; hidden mode fades them out, leaving only the canvas and the faint #showbtn */

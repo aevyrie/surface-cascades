@@ -318,7 +318,10 @@ function buildControls(cat, st) {
   });
 }
 
-const HINT = {
+const HINT = matchMedia('(pointer:coarse)').matches ? {
+  fly: 'Drag to look · hold two fingers and push to fly',
+  orbit: 'Drag to orbit · pinch to zoom',
+} : {
   fly: 'Drag to look · WASD to fly · Q/E down/up · Shift ×4 · wheel sets speed',
   orbit: 'Drag to orbit · wheel or pinch to zoom',
 };

@@ -113,7 +113,8 @@ shader hot reload.
 ## Controls
 The web page has no setting keys (its panel holds every setting); there keys only move the fly camera. Natively:
 the camera starts in fly mode (`--cam orbit` starts in orbit). Drag to look/orbit, scroll to change speed (fly) or zoom
-(orbit). The orbit turns about the centre of the camera preset's room (a glb camera's `room` box), else of the scene;
+(orbit). Touch: one finger drags, two pinch to zoom (orbit) or fly the way they are pushed while held, faster the
+farther (fly). The orbit turns about the centre of the camera preset's room (a glb camera's `room` box), else of the scene;
 switching to orbit picks the room the eye is in. C: fly / orbit camera (fly: WASD, Q/E or space
 down/up, shift 4×; in fly mode D moves instead of toggling direct light). X: view (rc / path-traced reference /
 split, drag the divider / diff). Y: diff relative / absolute. , and .: diff scale. Z: freeze animation time (lets
