@@ -40,8 +40,8 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 - **Irradiance** is integrated per probe from cascade 0 (cosine irradiance about the probe normal + L1 SH for
   arbitrary normals). Pixels interpolate nearby probes with normal-similarity and plane weights.
 - **Near field.** The pixel is cascade −1 over [0, start_1): level 1's merged radiance as if nothing were nearer
-  (per pixel, without noise), plus a contact term from a per-pixel trace where rays hit within that range. The trace runs at
-  quarter rate (one pixel per 2×2 quad per frame), reused through reprojection, with history clipped to the
+  (per pixel, without noise), plus a contact term traced at a fixed number of points per frame on a pixel grid, before
+  the view pass, which spreads them over each surface. It accumulates through reprojection, with history clipped to the
   neighbourhood's spread so it doesn't ghost.
 - **Geometry** is a signed distance field: glTF scenes are composited into a camera-centred sparse clipmap from
   per-part brick fields baked ahead of time; the analytic furnace test is traced exactly. Primary visibility for
@@ -157,7 +157,7 @@ use at once (`GPUQ_CLASS=exclusive` or `shared` overrides it). The queue shows e
 outside the queue. `gpuq status` shows the holders, the queue and recent kills.
 
 Overrides: `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 0-8`, `--bounce 0|1`,
-`--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--near-res 1|2`, `--primary exact|sdf`,
+`--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--contact-detail high|medium` (the near trace's points per frame: 256,000, the default; 113,800), `--primary exact|sdf`,
 `--clip-voxel m`, `--clip-levels n`, `--clip-mb n` (the clipmap brick cache's memory cap, MB), `--mesh-voxel m`, `--sdf-movers clip|direct`, `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
 `--lod-px px` (6: level i is active out to where its spacing projects to px pixels), `--gi-quality high|medium|low` (the probe updates' GPU ms per frame: 6, 4, 3), `--shadow-quality high|low|reference|1-8` (direct-light shadows traced on a pixel grid of stride 4, the default; 8; or 1, every pixel; or the stride given; the other pixels take their grid cell's corners' on the same surface), `--lod-vis v` (contribution scheduling, 4; 0 = off), `--flare 0|1` (lens glare, on), `--flare-i k` (glare strength, 1), `--flare-blades n` (iris blades, 3), `--taa 0|1` (on),
 `--movers 0|1`, `--mover-contact x`, `--textures 0|1` (on: base-colour textures on primary pixels; off: each material's mean albedo, which the GI uses either way), `--target x,y,z` (holds the camera there: a glTF scene's animated camera and presets don't move it), `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
@@ -177,7 +177,8 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   (gi-showcase). `tools/converge.py <prefix>` reports the error above the noise floor and the fraction of the step
   reached 1–32 frames after it. `hold`, `hold=<frame>` and `pan=<deg>` dump 32 consecutive frames
   instead: the camera still from frame 400 or the given frame (GI settling), or turning that many degrees a frame
-  (frame-to-frame stability).
+  (frame-to-frame stability); `step=<ms>` advances the animation by that much a frame. These end with the perf table
+  (with `PERF_TRACE`, each pass's mean over the run's second half: the cost of a frame with objects moving).
 
 ## Measuring quality
 - GPU work runs in slots machine-wide through gpuq (Scripted runs): timed runs hold exclusive slots, so GPU timings
@@ -402,7 +403,7 @@ picks a phase.
   point's static and dynamic distances share one level search (`field_at`), and what is known of a hit is passed on, not
   read again. The mesh movers' fields are left out of the marches where the clipmap holds the movers
   (`MOVERS_IN_CLIP`). A pass that only reads another's result doesn't carry its code: the near trace, which shades its
-  hits, has one pipeline for the quads and for the pixels traced at this frame's pose (`near_main`). To time a change,
+  hits, has a pipeline of its own (`near_main`). To time a change,
   compare the CPU time of compiles, which other work on the machine distorts much less than their duration. The view pipeline is specialized per
   (debug view, primary mode) and compiled on first use, as are the reference views' and the probe overlay's passes
   (`Pipe::lazy`). Natively each module is compacted to what its entry points reach before the driver compiles it, and

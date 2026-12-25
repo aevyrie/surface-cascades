@@ -154,7 +154,6 @@ fn parse_args(raw: Vec<String>) -> Args {
             "--watchdog" => WATCHDOG_S.store(num(&mut it, "--watchdog"), std::sync::atomic::Ordering::Relaxed),
             "--near" => o.near = Some(num(&mut it, "--near")),
             "--near-rays" => o.near_rays = Some(num(&mut it, "--near-rays")),
-            "--near-res" => o.near_res = Some(num(&mut it, "--near-res")),
             "--primary" => o.primary_sdf = it.next().as_deref() == Some("sdf"),
             "--lod" => o.lod = Some(num::<u8>(&mut it, "--lod") != 0),
             "--lod-px" => o.lod_px = Some(num(&mut it, "--lod-px")),
