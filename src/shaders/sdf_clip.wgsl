@@ -4,12 +4,13 @@
 // cell floor(p/h_L - ½) lies in [8b, 8b + 8). The page table (group 0 binding 6, R32Uint, NB × NB × 2·NB·levels:
 // the static pages of every level, then the movers') holds per brick a word for the static instances: their pool
 // slot, or CLIP_NO_SLOT with their distance d_c at the brick's centre c (f16, low bits) when no point of the brick
-// comes within the band of their surface; and one for the rigid movers: their pool slot, or CLIP_NO_SLOT where no
+// comes within the band of their surface; and one for the rigid movers: their slot in the movers' pool, or CLIP_EMPTY where no
 // mover comes within the cap. Either word is CLIP_UNFILLED where the brick has no slot yet (not filled since it
 // entered the window, or evicted: the brick cache, clipmap.rs): every reader then takes the next coarser level at
 // that point (clip_fill), whose window holds it too. Slots hold 9³ voxels (the brick and its neighbours' first layer)
 // in the brick pool (binding 5, RG8Unorm: r the distance clamped to ±su.clip.w voxels, 0 at 128/255; g the material
 // id + 1, 0 for none), so a point's trilinear read stays in its slot: one page read and one filtered read per sample.
+// The movers' pool (binding 13, RGBA8Unorm, of which r and g are used) holds the same per slot.
 // Empty static bricks: the distance is 1-Lipschitz, so at p it is at least |d_c| - |p - c| with d_c's sign, and no
 // voxel of theirs comes within the band, so no point within the band less half a voxel diagonal. Without a mover
 // slot, the movers are bounded by their spheres, and by the cap where the page says none is within it.
@@ -41,6 +42,11 @@ fn clip_dc(e: u32) -> f32 { return unpack2x16float(e & 0xffffu).x; }
 fn clip_slot(e: u32) -> vec3f {
   let slot = e & ~CLIP_LIGHT;
   return vec3f(f32(slot & 63u), f32((slot >> 6u) & 63u), f32(slot >> 12u)) * 9.;
+}
+// the same in the movers' pool (clip_movers.rs)
+const MV_XY: u32 = 32u;
+fn clip_mv_slot(slot: u32) -> vec3f {
+  return vec3f(f32(slot % MV_XY), f32((slot / MV_XY) % MV_XY), f32(slot / (MV_XY * MV_XY))) * 9.;
 }
 // level L's window holds p's voxel cell
 fn clip_holds(L: i32, p: vec3f) -> bool {
@@ -194,9 +200,9 @@ fn clip_mv(p: vec3f, L0: i32) -> vec2f {
     var e: u32; let L = clip_fill(p, L0, 1, &e);
     let c = su.clip_lv[L]; let g = p / c.x - .5; let b = vec3i(floor(g)) >> vec3u(3u);
     if (e < CLIP_NO_SLOT && !(sdf_movers_solid && su.mv_n.w != 0u)) {
-      let l = g - vec3f(b * 8); let o = clip_slot(e);
-      let d = clip_dec(textureSampleLevel(sdf_vol, sdf_samp, (o + l + .5) * su.clip_pool.xyz, 0.).r, c.x);
-      return vec2f(d, clip_dec_id(textureLoad(sdf_vol, vec3i(o + round(l)), 0).g));
+      let l = g - vec3f(b * 8); let o = clip_mv_slot(e); let k = 1. / (9. * f32(MV_XY));
+      let d = clip_dec(textureSampleLevel(sdf_mv, sdf_samp, (o + l + .5) * vec3f(k, k, su.clip_pool.w / 9.), 0.).r, c.x);
+      return vec2f(d, clip_dec_id(textureLoad(sdf_mv, vec3i(o + round(l)), 0).g));
     }
     if (e == CLIP_EMPTY) { far = su.clip.w * c.x; }
   }

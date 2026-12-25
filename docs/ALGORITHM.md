@@ -358,9 +358,13 @@ probes'. Then z grows for all movers together until the texels they trace in a f
 which they are part, so their cost has a ceiling however many there are. Levels a mover comes to be read at finer than
 those it kept current are brought in at once.
 
-The clipmap holds the rigid movers too, apart from the static instances: a mover that moves recomposites the bricks
-within the distance cap of its box at the old and the new pose, and a brick no mover comes that near bounds their
-distance by the cap.
+The clipmap holds the rigid movers too, apart from the static instances (`clip_movers.rs`): the bricks within the
+distance cap of a mover's box have slots in a pool of the movers' own, and a brick no mover comes that near bounds
+their distance by the cap. When a mover moves, the CPU lists the bricks it is near now, and one compute dispatch writes
+their distances from the movers' fields straight into the pool (RGBA8, a format WebGPU lets shaders write), so a frame
+costs one command however many bricks change; bricks whose movers all stand still keep theirs. The pool's 8192 slots
+bound that cost: they go to the coarsest level first, then to the bricks nearest the view, and a brick left without
+one takes the next coarser level.
 
 **Skinned meshes** (glTF skins, `skin.rs`) are drawn and lit, but take no part in the light transport. The raster
 pass skins them in the vertex stage (`raster.wgsl` `vs_skin`): each vertex is Σ wⱼ Mⱼ v with Mⱼ the joint's world

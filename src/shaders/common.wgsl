@@ -132,12 +132,13 @@ fn g_index(i: i32) -> i32 { return bitcast<i32>(g_need[lvl.num.w + i]); }
 // binding instead of three (WebGPU allows 10 storage buffers per stage).
 @group(0) @binding(2) var<storage, read> g_pn: array<vec4f>;
 @group(0) @binding(4) var<storage, read> g_irr: array<vec4f>;   // probe data (previous frame inside the solver; dummy in the irradiance pass)
-// The clipmap's brick pool, page table and dense samples (mesh scenes; 1x1x1 dummies otherwise), see sdf_clip.wgsl.
+// The clipmap's brick pool, page table, dense samples and movers' brick pool (mesh scenes; 1x1x1 dummies otherwise), see sdf_clip.wgsl.
 struct MeshMat { alb_rough: vec4f, em_metal: vec4f }
 @group(0) @binding(5) var sdf_vol: texture_3d<f32>;
 @group(0) @binding(6) var sdf_mat: texture_3d<u32>;
 @group(0) @binding(7) var sdf_samp: sampler;
 @group(0) @binding(12) var sdf_dense: texture_3d<f32>;
+@group(0) @binding(13) var sdf_mv: texture_3d<f32>;
 const MAXLV: i32 = 8;
 struct Levels {
   a: array<vec4i, 8>,   // (r, radiance base texel, global probe base, probe count)

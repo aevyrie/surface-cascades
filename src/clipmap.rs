@@ -15,12 +15,11 @@
 //! two per brick axis, with no indirection): rays read it with the brick's page, and step on its trilinear read,
 //! a bound once its interpolation error is taken off, where that beats the brick's own bound or, for a stored
 //! brick, its distances' cap (CAP).
-//! Each frame the CPU finds the dirty bricks (those a scrolled window enters, and those within reach of an
-//! instance's old or new box when it moved), decides from the instances' CPU fields which need a slot (clip_static.rs;
-//! the bricks a scroll took in a few blocks a frame), lists for each the instances that come within the cap of it (BVH
-//! over the static instance boxes, plus the movers), and the GPU composites those bricks: per voxel the least distance
-//! over the listed instances (clip_composite.wgsl). The cost follows what changed; memory follows the level count and
-//! NB.
+//! Each frame the CPU finds the bricks a scrolled window enters, decides from the instances' CPU fields which need a
+//! slot (clip_static.rs; a few blocks a frame), lists for each the instances that come within the cap of it (BVH over
+//! the static instance boxes), and the GPU composites those bricks: per voxel the least distance over the listed
+//! instances (clip_composite.wgsl). The rigid movers have bricks of their own, with page words and a pool beside the
+//! static ones (clip_movers.rs). The cost follows what changed; memory follows the level count and NB.
 
 use bevy::math::{IVec3, Mat3, Vec3};
 use bytemuck::{Pod, Zeroable};
@@ -28,6 +27,7 @@ use rayon::prelude::*;
 use std::sync::Arc;
 
 use crate::bake::FxMap;
+use crate::clip_movers::{MoverBricks, Rigid, MV_LAYERS, MV_XY};
 use crate::clip_static::{brick_bit, Block, Brick, Filled, Filler, Statics, BLOCK};
 use crate::field_pool::FieldPool;
 use crate::fields::{inv_rigid, world_box, FieldLib};
@@ -38,15 +38,15 @@ use crate::scenes::{Pose, SceneTime};
 
 /// voxels per level window axis, and bricks
 pub const CLIP_N: i32 = 512;
-const NB: i32 = CLIP_N / 8;
+pub const NB: i32 = CLIP_N / 8;
 /// most levels
 pub const MAXL: usize = 8;
 /// a brick is stored where a point of it may come within BAND voxels of a surface
 pub const BAND: f32 = 2.0;
-/// an empty page's slot
-const EMPTY: u32 = u32::MAX;
+/// a movers' page word where none comes within the cap of the brick (sdf_clip.wgsl CLIP_EMPTY)
+pub const EMPTY: u32 = u32::MAX;
 /// set in a page word without a slot (slots stay below LIGHT)
-const NO_SLOT: u32 = 1 << 31;
+pub const NO_SLOT: u32 = 1 << 31;
 /// set in a static page word whose slot may hold a direct light's id (sdf_clip.wgsl shadow_static_id)
 const LIGHT: u32 = 1 << 30;
 
@@ -74,7 +74,7 @@ pub const MAXMV: usize = 32;
 pub struct SdfUniform {
     clip_lv: [[f32; 4]; MAXL],
     clip: [f32; 4],
-    /// brick pool: 1 / texels per axis
+    /// 1 / texels per axis of the brick pool, 1 / layers of the movers' (sdf_clip.wgsl clip_mv)
     clip_pool: [f32; 4],
     /// dense samples: 1 / texels per axis, samples per window axis
     clip_dense: [f32; 4],
@@ -164,7 +164,7 @@ struct Level {
     /// per page (toroidal: world brick b at b mod NB, x fastest), the static instances: their pool slot, or NO_SLOT
     /// with their distance at the brick's centre in the low 16 bits (f16, rounded towards zero)
     page: Vec<u32>,
-    /// per page, the movers: their pool slot or NO_SLOT
+    /// per page, the movers (clip_movers.rs): their slot in the movers' pool, EMPTY or CLIP_UNFILLED
     mpage: Vec<u32>,
     /// per page kind (static, movers), the page layers (z mod NB) written since the last upload, one bit each
     dirty_z: [u64; 2],
@@ -176,8 +176,6 @@ struct Level {
     dense_dirty: Vec<[i32; 4]>,
     /// per page, the band bricks' static instances (a slot's composite lists them), resident or waiting for a slot
     want: FxMap<u32, Want>,
-    /// per page, the movers near the brick, resident or waiting for a slot
-    mwant: FxMap<u32, Want>,
     /// per page, its brick's static part is still to be filled (`Clip::pending`, `Clip::filler`)
     pend: Vec<bool>,
 }
@@ -236,6 +234,17 @@ impl Level {
         out
     }
 
+    /// Page word k (0 static, 1 movers) of page e, to be uploaded with the frame; whether it changed.
+    fn set_word(&mut self, k: usize, e: u32, w: u32) -> bool {
+        let words = if k == 0 { &mut self.page } else { &mut self.mpage };
+        let new = words[e as usize] != w;
+        if new {
+            words[e as usize] = w;
+            self.dirty_z[k] |= 1u64 << (e / (NB * NB) as u32);
+        }
+        new
+    }
+
     /// The window holds world brick b.
     fn holds(&self, b: IVec3) -> bool {
         self.o.is_some_and(|o| (b - o).cmpge(IVec3::ZERO).all() && (b - o).cmplt(IVec3::splat(NB)).all())
@@ -279,7 +288,7 @@ impl ClipView {
 }
 
 /// A brick's place in the cache's order within its level: from the view frustum to its centre c, less r (0 inside).
-fn score(v: &ClipView, c: Vec3, r: f32) -> f32 {
+pub fn score(v: &ClipView, c: Vec3, r: f32) -> f32 {
     let d = match &v.planes {
         Some(ps) => ps.iter().map(|(n, d)| n.dot(c) + d).fold(f32::MIN, f32::max),
         None => (c - v.eye).length(),
@@ -339,16 +348,19 @@ struct Clip {
     jobs_buf: wgpu::Buffer,
     list_buf: wgpu::Buffer,
     g1: Option<wgpu::BindGroup>,
-    movers_in_clip: bool,
-    /// this frame's composite jobs: (world brick, level), (slot, list offset, count, 0)
+    /// the rigid movers' bricks (none: they are only evaluated directly), their pool (RGBA8Unorm, MV_XY² slots a layer
+    /// of 9 texels) and what composites them
+    movers: Option<MoverBricks>,
+    mv_view: wgpu::TextureView,
+    mv_pipe: Pipe<wgpu::ComputePipeline>,
+    /// this frame's composite jobs of static bricks: (world brick, level), (slot, list offset, count, 0)
     jobs: Vec<[i32; 8]>,
     lists: Vec<i32>,
     /// evictions since the last report
     evicted: usize,
-    /// per level and page: its index in this frame's dirty list (u32::MAX: none)
-    marks: Vec<u32>,
-    /// update cost since the last report: frames, CPU ms (sum, max), bricks dirty, bricks composited
-    stats: (u32, f64, f64, usize, usize),
+    /// update cost since the last report: frames, CPU ms (sum, max), bricks scrolled in, slots filled, movers' bricks
+    /// composited
+    stats: (u32, f64, f64, usize, usize, usize),
     /// the slowest frame's CPU ms per step since the last report (PHASES)
     slowest: [f64; PHASES.len()],
     /// env CLIP_STATS: report it and the averages (`stats`)
@@ -468,9 +480,19 @@ impl FieldGpu {
                     storage_entry(1, true),
                     storage_entry(2, true),
                     storage_entry(3, false),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: MV_FORMAT, view_dimension: wgpu::TextureViewDimension::D3 },
+                        count: None,
+                    },
                 ],
             );
             let pipe = compute_pipeline(device, "clip composite", || format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl")), &[&l0, &l1]);
+            let mv_pipe = compute_pipeline_entry(device, "clip movers", || format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl")), "movers", &[&l0, &l1]);
+            let movers = (cfg.movers_in_clip && !s.movers.is_empty()).then(|| MoverBricks::new(nl));
+            let mv_dims = if movers.is_some() { [9 * MV_XY, 9 * MV_XY, 9 * MV_LAYERS] } else { [1; 3] };
+            let mv_view = device.create_texture(&tex3d_desc("clip mover bricks", mv_dims, MV_FORMAT, wgpu::TextureUsages::STORAGE_BINDING)).create_view(&Default::default());
             let g0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("clip composite g0"),
                 layout: &l0,
@@ -494,7 +516,6 @@ impl FieldGpu {
                     dense: vec![0; (DENSE * DENSE * DENSE) as usize],
                     dense_dirty: vec![ALL_DIRTY; NB as usize],
                     want: Default::default(),
-                    mwant: Default::default(),
                     pend: vec![false; (NB * NB * NB) as usize],
                 })
                 .collect();
@@ -506,7 +527,7 @@ impl FieldGpu {
             let pool_tex = device.create_texture(&tex3d_desc("clip brick pool", [9 * POOL_XY, 9 * POOL_XY, 9 * slots / (POOL_XY * POOL_XY)], wgpu::TextureFormat::Rg8Unorm, wgpu::TextureUsages::empty()));
             let pool_view = pool_tex.create_view(&Default::default());
             let t = [9 * POOL_XY, 9 * POOL_XY, 9 * slots / (POOL_XY * POOL_XY)].map(|v| 1.0 / v as f32);
-            s.uni.clip_pool = [t[0], t[1], t[2], 0.0];
+            s.uni.clip_pool = [t[0], t[1], t[2], 1.0 / MV_LAYERS as f32];
             let cap = cap_slots(cfg.cap_mb).min(slots);
             s.clip = Some(Clip {
                 levels,
@@ -538,12 +559,13 @@ impl FieldGpu {
                 jobs_buf: storage_zeroed(device, "clip jobs", 32),
                 list_buf: storage_zeroed(device, "clip lists", 16),
                 g1: None,
-                movers_in_clip: cfg.movers_in_clip,
+                movers,
+                mv_view,
+                mv_pipe,
                 jobs: vec![],
                 lists: vec![],
                 evicted: 0,
-                marks: vec![u32::MAX; (NB * NB * NB) as usize * nl],
-                stats: (0, 0.0, 0.0, 0, 0),
+                stats: (0, 0.0, 0.0, 0, 0, 0),
                 slowest: [0.0; PHASES.len()],
                 print_stats: std::env::var_os("CLIP_STATS").is_some(),
                 pending: Default::default(),
@@ -574,9 +596,8 @@ impl FieldGpu {
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &SceneTime, view: ClipView, force: bool, budget_us: Option<f64>) {
         let Some(lib) = self.lib.clone() else { return };
         let cam = view.eye;
-        // mesh movers -> instances (+ the direct-evaluation uniform block); moved movers' old and new bounds
-        let mut moved: Vec<MovedPose> = vec![];
-        let mut moved_any = false;
+        // mesh movers -> instances (+ the direct-evaluation uniform block); which of them moved
+        let mut moved = vec![false; self.movers.len()];
         self.moved.clear();
         // MOVED_NOW=0: report no motion (A/B): the probes, shadow factors and near field it updates at once then
         // catch up through their change detection and history as they would for a still object
@@ -610,18 +631,12 @@ impl FieldGpu {
                     }
                     _ => {}
                 }
-                // the clipmap recomposites around a mover's old and new bounds
-                moved.extend(mv.at.filter(|_| mv.on));
-                let at = moved_pose(f, p.rot, p.pos);
-                if p.on {
-                    moved.push(at);
-                }
-                mv.at = Some(at);
+                mv.at = Some(moved_pose(f, p.rot, p.pos));
                 mv.inv = inv_rigid(p.rot, p.pos);
                 (mv.bmin, mv.bmax) = world_box(p.rot, p.pos, f.lo, f.hi);
                 mv.on = p.on;
                 mv.key = Some(key);
-                moved_any = true;
+                moved[k] = true;
                 let d = [mv.inv[0], mv.inv[1], mv.inv[2], [mv.field as f32, 1.0, 0.0, 0.0]];
                 self.inst_data[4 * mv.inst..4 * mv.inst + 4].copy_from_slice(&d);
             }
@@ -632,23 +647,11 @@ impl FieldGpu {
             self.uni.mv[5 * k + 3] = [wc.x, wc.y, wc.z, if mv.on { r } else { -1.0 }];
             self.uni.mv[5 * k + 4] = [mv.field as f32, mv.mat, mv.light as u32 as f32, disp];
         }
-        if moved_any {
+        if moved.contains(&true) {
             queue.write_buffer(&self.data, 0, bytemuck::cast_slice(&self.inst_data));
         }
         if let Some(clip) = self.clip.as_mut() {
             let t0 = bevy::platform::time::Instant::now();
-            // the movers in the clipmap
-            let rigid: Vec<Rigid> = if clip.movers_in_clip {
-                (0..self.movers.len())
-                    .filter(|&k| self.movers[k].on)
-                    .filter_map(|k| Some(Rigid { inst: self.movers[k].inst, at: self.movers[k].at? }))
-                    .collect()
-            } else {
-                vec![]
-            };
-            if !clip.movers_in_clip {
-                moved.clear();
-            }
             let mut ph = [0.0f64; PHASES.len()];
             let mut lap = bevy::platform::time::Instant::now();
             let mut mark = |ph: &mut [f64; PHASES.len()], k: usize| {
@@ -656,12 +659,12 @@ impl FieldGpu {
                 ph[k] += (t - lap).as_secs_f64() * 1e3;
                 lap = t;
             };
-            let dirty = clip.dirty_bricks(cam, &moved, force);
-            // a brick a window takes in (every brick when `force`) drops the brick it replaces at once: its slots are
-            // freed, and until it is filled its pages read CLIP_UNFILLED (the next coarser level answers) and its dense
+            let dirty = clip.dirty_bricks(cam, force);
+            // a brick a window takes in (every brick when `force`) drops the brick it replaces at once: its slot is
+            // freed, and until it is filled its page reads CLIP_UNFILLED (the next coarser level answers) and its dense
             // samples 0 (a read beside it, interpolating them, bounds the distance by less)
-            for d in dirty.iter().filter(|d| d.stat) {
-                clip.clear_brick(d.li, d.b);
+            for &(li, b) in &dirty {
+                clip.clear_brick(li, b);
             }
             mark(&mut ph, 0);
             // the bricks a scroll took in wait their turn, but the coarsest level's (its fallback is no finer level's)
@@ -687,21 +690,24 @@ impl FieldGpu {
             mark(&mut ph, 1);
             for blocks in now.chunks(BLOCKS_AT_ONCE) {
                 for f in clip.statics.fill(blocks) {
-                    clip.put_static(f, &rigid);
+                    clip.put_static(f);
                 }
             }
             if let Some(us) = budget_us.filter(|_| wait) {
-                n_dirty += clip.fill_pending(us, &rigid);
-            }
-            // around the movers that moved: their boxes against the bricks near them
-            for d in dirty.iter().filter(|d| !d.stat) {
-                let near = near_movers(&rigid, brick_box(d.b, clip.levels[d.li].h), clip.levels[d.li].h);
-                clip.put_movers(d.li, d.b, near);
+                n_dirty += clip.fill_pending(us);
             }
             mark(&mut ph, 2);
+            if let Some(mb) = clip.movers.as_mut() {
+                let rigid: Vec<Option<Rigid>> = self.movers.iter().zip(&moved).map(|(m, &moved)| m.at.filter(|_| m.on).map(|at| Rigid { inst: m.inst, at, moved })).collect();
+                let lv: Vec<(f32, IVec3)> = clip.levels.iter().map(|l| (l.h, l.o.unwrap())).collect();
+                mb.update(&lv, &rigid, &view, |li, e, w| {
+                    clip.levels[li].set_word(1, e as u32, w);
+                });
+            }
+            mark(&mut ph, 3);
             // the cache: slots to the waiting bricks, coarsest level first, then nearest the view
             let (n_band, waiting) = clip.fill(&view, if wait { FILL_PER_FRAME } else { usize::MAX });
-            mark(&mut ph, 3);
+            mark(&mut ph, 4);
             for (li, lv) in clip.levels.iter_mut().enumerate() {
                 let o = lv.o.unwrap();
                 self.uni.clip_lv[li] = [lv.h, 8.0 * o.x as f32, 8.0 * o.y as f32, 8.0 * o.z as f32];
@@ -741,7 +747,7 @@ impl FieldGpu {
                     }
                 }
             }
-            mark(&mut ph, 4);
+            mark(&mut ph, 5);
             if !clip.jobs.is_empty() {
                 // the field pages the jobs read: per listed instance, from the job's level (fields.wgsl field_d's mip)
                 if let Some(fp) = self.fpool.as_mut() {
@@ -755,9 +761,12 @@ impl FieldGpu {
                     }
                     fp.upload(queue, &lib, &self.data);
                 }
+            }
+            let n_mv = clip.movers.as_ref().map_or(0, |m| m.jobs.len());
+            if !clip.jobs.is_empty() || n_mv > 0 {
                 clip.upload_jobs(device, queue);
             }
-            mark(&mut ph, 5);
+            mark(&mut ph, 6);
             let used = clip.cap as usize - clip.free.len();
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             let over = format!(" of {} ({waiting} bricks waiting for one, {} pending)", clip.cap, clip.n_pend);
@@ -768,20 +777,21 @@ impl FieldGpu {
                     clip.slowest = ph;
                 }
                 let st = &mut clip.stats;
-                *st = (st.0 + 1, st.1 + ms, st.2.max(ms), st.3 + n_dirty, st.4 + n_band);
+                *st = (st.0 + 1, st.1 + ms, st.2.max(ms), st.3 + n_dirty, st.4 + n_band, st.5 + n_mv);
                 if st.0 == STATS_FRAMES {
                     let n = st.0 as f64;
                     println!(
-                        "SDF clipmap updates: {} frames, cpu {:.2} ms avg ({:.2} max: {}), {:.0} bricks dirty and {:.0} slots filled a frame, {} evicted, {used} slots in use{over}",
+                        "SDF clipmap updates: {} frames, cpu {:.2} ms avg ({:.2} max: {}), {:.0} bricks dirty, {:.0} slots filled and {:.0} movers' bricks composited a frame, {} evicted, {used} slots in use{over}",
                         st.0,
                         st.1 / n,
                         st.2,
                         PHASES.iter().zip(clip.slowest).map(|(p, v)| format!("{p} {v:.1}")).collect::<Vec<_>>().join(", "),
                         st.3 as f64 / n,
                         st.4 as f64 / n,
+                        st.5 as f64 / n,
                         clip.evicted
                     );
-                    *st = (0, 0.0, 0.0, 0, 0);
+                    *st = (0, 0.0, 0.0, 0, 0, 0);
                     clip.evicted = 0;
                 }
             }
@@ -790,10 +800,21 @@ impl FieldGpu {
     }
 
     /// Composite this frame's slots (before the solver): per chunk of CHUNK_JOBS jobs, the composite into the staging
-    /// buffer, then each job's copy into its slot.
+    /// buffer, then each job's copy into its slot; and the movers' bricks, which the composite writes in place.
     pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         let Some(clip) = self.clip.as_mut() else { return };
-        let (false, Some(pipe), Some(g1)) = (clip.jobs.is_empty(), clip.pipe.get(), clip.g1.as_ref()) else { return };
+        let Some(g1) = clip.g1.as_ref() else { return };
+        let chunks = clip.jobs.len().div_ceil(CHUNK_JOBS as usize);
+        if let (Some(mb), Some(pipe)) = (clip.movers.as_mut().filter(|m| !m.jobs.is_empty()), clip.mv_pipe.get()) {
+            serial_barrier(enc);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("clip movers"), timestamp_writes: timer.writes("clip movers") });
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, &clip.g0, &[]);
+            pass.set_bind_group(1, g1, &[(chunks as u64 * COMP_U_STRIDE) as u32]);
+            pass.dispatch_workgroups(mb.jobs.len() as u32, 1, 1);
+            mb.jobs.clear();
+        }
+        let (false, Some(pipe)) = (clip.jobs.is_empty(), clip.pipe.get()) else { return };
         for (c, chunk) in clip.jobs.chunks(CHUNK_JOBS as usize).enumerate() {
             serial_barrier(enc);
             let tw = if c == 0 { timer.writes("sdf update") } else { None };
@@ -826,10 +847,11 @@ impl FieldGpu {
         clip.lists.clear();
     }
 
-    /// group 0 bindings 5, 6 and 12 in clipmap mode: the brick pool, the page table and the dense samples
-    pub fn clip_views(&self) -> Option<(wgpu::TextureView, wgpu::TextureView, wgpu::TextureView)> {
+    /// group 0 bindings 5, 6, 12 and 13 in clipmap mode: the brick pool, the page table, the dense samples and the
+    /// movers' brick pool
+    pub fn clip_views(&self) -> Option<[wgpu::TextureView; 4]> {
         let c = self.clip.as_ref()?;
-        Some((c.pool.1.clone(), c.page_view.clone(), c.dense_view.clone()))
+        Some([c.pool.1.clone(), c.page_view.clone(), c.dense_view.clone(), c.mv_view.clone()])
     }
 
     /// (page table and dense samples, brick pool in use, the cap) MB
@@ -854,9 +876,9 @@ impl FieldGpu {
 /// frames between update-cost reports
 const STATS_FRAMES: u32 = 240;
 /// the update's steps, timed apart in the report: scroll (dirty_bricks, clear_brick), the pending queue, the bricks'
-/// static part and movers (put_static, put_movers), the cache fill, the dense and page uploads, the composite jobs'
+/// static part (put_static), the movers' bricks (clip_movers.rs), the cache fill, the dense and page uploads, the composite jobs'
 /// field pages and upload
-const PHASES: [&str; 6] = ["scroll", "queue", "bricks", "fill", "upload", "jobs"];
+const PHASES: [&str; 7] = ["scroll", "queue", "bricks", "movers", "fill", "upload", "jobs"];
 /// workgroups along a dispatch axis (WebGPU's maxComputeWorkgroupsPerDimension)
 const MAX_WG: u32 = 65535;
 /// pool slots along x and y (sdf_clip.wgsl clip_slot)
@@ -869,13 +891,16 @@ pub const CLIP_MB: f32 = 128.0;
 fn cap_slots(mb: f32) -> u32 {
     (mb.max(0.0) as f64 * 1048576.0 / BRICK_BYTES as f64) as u32
 }
-/// a slot's owner word: level << 28 | kind (0 static, 1 movers) << 27 | page; none
+/// the movers' brick pool: the distance and the material id of a slot in its first two channels (a format that
+/// WebGPU lets a shader write)
+const MV_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// a slot's owner word: level << 28 | page; none
 const NO_OWNER: u32 = u32::MAX;
-fn owner_word(li: usize, kind: u32, e: u32) -> u32 {
-    (li as u32) << 28 | kind << 27 | e
+fn owner_word(li: usize, e: u32) -> u32 {
+    (li as u32) << 28 | e
 }
 /// a page word without a slot yet: the next coarser level answers (sdf_clip.wgsl CLIP_UNFILLED)
-const CLIP_UNFILLED: u32 = NO_SLOT | 0x7fff;
+pub const CLIP_UNFILLED: u32 = NO_SLOT | 0x7fff;
 /// slots filled a frame at most with a budget
 const FILL_PER_FRAME: usize = 4096;
 /// jobs a composite dispatch writes into the staging buffer (a multiple of STAGE_LANES)
@@ -887,8 +912,7 @@ const STAGE_GROUP: u64 = 81 * 256;
 /// the composite uniforms' stride (dynamic offsets: WebGPU's minUniformBufferOffsetAlignment)
 const COMP_U_STRIDE: u64 = 256;
 /// composited distances are clamped to CAP voxels (at least the band plus a brick's half diagonal), so the instances
-/// listed for a brick are those within CAP voxels of it; a moved mover dirties the bricks within CAP voxels of its
-/// old and new bounds (pose_dist)
+/// listed for a brick are those within CAP voxels of it
 pub const CAP: f32 = 10.0;
 /// from a dense sample to the farthest of the brick's voxels nearest it (the 9³ voxels split in 2³ blocks around the
 /// samples: at most 2½ voxels per axis)
@@ -903,21 +927,8 @@ const FILL_SHARE: f64 = 0.25;
 /// frame, at a small part of a millisecond per thousand
 const BRICKS_PER_FRAME: usize = 4096;
 
-/// A brick to recomposite: its level, world brick, and whether its static instances are (else only its movers).
-struct Dirty {
-    li: usize,
-    b: IVec3,
-    stat: bool,
-}
-
-/// A rigid mover in the clipmap: its instance and its bounds at this frame's pose.
-struct Rigid {
-    inst: usize,
-    at: MovedPose,
-}
-
 /// world brick b's page (toroidal), x fastest
-fn page_index(b: IVec3) -> usize {
+pub fn page_index(b: IVec3) -> usize {
     let s = b.rem_euclid(IVec3::splat(NB));
     (s.x + NB * (s.y + NB * s.z)) as usize
 }
@@ -938,27 +949,6 @@ pub fn dense_sample(b: IVec3, j: usize, h: f32) -> Vec3 {
     ((b * 8 + k * 4).as_vec3() + 2.0) * h
 }
 
-/// From p to the box (0 inside it).
-fn box_dist(p: Vec3, (lo, hi): (Vec3, Vec3)) -> f32 {
-    (p - p.clamp(lo, hi)).length()
-}
-
-/// At most the distance from a mover's bounds to the box: to its sphere, or the gaps between the two boxes along the
-/// mover's axes or the world's (along any three perpendicular axes, the length of the gaps bounds the distance).
-fn pose_dist(m: &MovedPose, (lo, hi): (Vec3, Vec3)) -> f32 {
-    let sphere = box_dist(Vec3::from(m.c), (lo, hi)) - m.r;
-    let (d, e, h) = (0.5 * (lo + hi) - Vec3::from(m.bc), 0.5 * (hi - lo), Vec3::from(m.h));
-    let ax = m.ax.map(Vec3::from);
-    let own = Vec3::from_array(ax.map(|a| d.dot(a).abs() - e.dot(a.abs()))) - h;
-    let world = d.abs() - e - (ax[0].abs() * h.x + ax[1].abs() * h.y + ax[2].abs() * h.z);
-    sphere.max(own.max(Vec3::ZERO).length()).max(world.max(Vec3::ZERO).length())
-}
-
-/// The movers whose bounds come within CAP voxels (of size h) of the box.
-fn near_movers(rigid: &[Rigid], bx: (Vec3, Vec3), h: f32) -> Vec<i32> {
-    rigid.iter().filter(|m| pose_dist(&m.at, bx) <= CAP * h).map(|m| m.inst as i32).collect()
-}
-
 /// world dense sample j's element of Level::dense (toroidal), x fastest
 fn dense_index(j: IVec3) -> usize {
     let s = j.rem_euclid(IVec3::splat(DENSE));
@@ -966,16 +956,10 @@ fn dense_index(j: IVec3) -> usize {
 }
 
 impl Clip {
-    /// Page word k (0 static, 1 movers) of level li's page e, to be uploaded with the frame.
-    fn set_word(&mut self, li: usize, k: usize, e: u32, w: u32) {
-        let lv = &mut self.levels[li];
-        let words = if k == 0 { &mut lv.page } else { &mut lv.mpage };
-        if words[e as usize] != w {
-            words[e as usize] = w;
-            lv.dirty_z[k] |= 1u64 << (e / (NB * NB) as u32);
-            if w == CLIP_UNFILLED {
-                self.fill_stale = true;
-            }
+    /// The static page word of level li's page e, to be uploaded with the frame.
+    fn set_word(&mut self, li: usize, e: u32, w: u32) {
+        if self.levels[li].set_word(0, e, w) && w == CLIP_UNFILLED {
+            self.fill_stale = true;
         }
     }
 
@@ -989,20 +973,17 @@ impl Clip {
         self.fill_stale = true;
     }
 
-    /// The page brick b of level li takes in its window: the brick it replaces gives up its slots and wants, and until
-    /// it is classified and filled its words read CLIP_UNFILLED and its dense samples 0.
+    /// The page brick b of level li takes in its window: the brick it replaces gives up its slot and want, and until
+    /// it is filled its word reads CLIP_UNFILLED and its dense samples 0.
     fn clear_brick(&mut self, li: usize, b: IVec3) {
         let e = page_index(b) as u32;
-        for k in 0..2 {
-            let w = if k == 0 { self.levels[li].page[e as usize] } else { self.levels[li].mpage[e as usize] };
-            if w & NO_SLOT == 0 {
-                self.release(w);
-            }
-            self.set_word(li, k, e, CLIP_UNFILLED);
+        let w = self.levels[li].page[e as usize];
+        if w & NO_SLOT == 0 {
+            self.release(w);
         }
+        self.set_word(li, e, CLIP_UNFILLED);
         let lv = &mut self.levels[li];
         lv.want.remove(&e);
-        lv.mwant.remove(&e);
         for k in 0..8 {
             lv.dense[dense_index(2 * b + IVec3::new(k & 1, (k >> 1) & 1, k >> 2))] = 0;
         }
@@ -1033,14 +1014,12 @@ impl Clip {
             return (0, self.n_waiting);
         }
         self.fill_view = Some(*view);
-        let mut wait: Vec<(usize, u32, u32, IVec3)> = vec![];
+        let mut wait: Vec<(usize, u32, IVec3)> = vec![];
         for (li, lv) in self.levels.iter().enumerate() {
-            for (k, wants, words) in [(0u32, &lv.want, &lv.page), (1, &lv.mwant, &lv.mpage)] {
-                wait.extend(wants.iter().filter(|(e, _)| words[**e as usize] == CLIP_UNFILLED).map(|(&e, w)| (li, k, e, w.b)));
-            }
+            wait.extend(lv.want.iter().filter(|(e, _)| lv.page[**e as usize] == CLIP_UNFILLED).map(|(&e, w)| (li, e, w.b)));
         }
         // the best `max` waiting, in rank order
-        let mut cand: Vec<(u64, usize)> = wait.par_iter().enumerate().map(|(i, c)| (self.rank(view, c.0, c.3), i)).collect();
+        let mut cand: Vec<(u64, usize)> = wait.par_iter().enumerate().map(|(i, c)| (self.rank(view, c.0, c.2), i)).collect();
         let take = max.min(cand.len());
         if take < cand.len() {
             cand.select_nth_unstable(take);
@@ -1066,7 +1045,7 @@ impl Clip {
         let mut vi = 0;
         let mut n = 0;
         for &(r, i) in &cand {
-            let (li, k, e, b) = wait[i];
+            let (li, e, b) = wait[i];
             let slot = match self.free.pop() {
                 Some(s) => s,
                 None => {
@@ -1079,12 +1058,12 @@ impl Clip {
                     s
                 }
             };
-            let want = self.want_of(li, k, e);
+            let want = &self.levels[li].want[&e];
             let (light, list) = (want.light, want.list.clone());
             let w = slot | if light { LIGHT } else { 0 };
-            self.owner[slot as usize] = owner_word(li, k, e);
+            self.owner[slot as usize] = owner_word(li, e);
             self.slot_b[slot as usize] = b;
-            self.set_word(li, k as usize, e, w);
+            self.set_word(li, e, w);
             self.job(li, b, w, &list);
             n += 1;
         }
@@ -1095,7 +1074,7 @@ impl Clip {
     }
 
     /// Marks the bricks `dirty` takes in (`pend`) and returns their blocks; `force`: every brick is one.
-    fn enqueue(&mut self, dirty: &[Dirty], force: bool) -> Vec<Block> {
+    fn enqueue(&mut self, dirty: &[(usize, IVec3)], force: bool) -> Vec<Block> {
         if force {
             self.pending.clear();
             self.n_pend = 0;
@@ -1103,16 +1082,16 @@ impl Clip {
         }
         let mut at: FxMap<(usize, [i32; 3]), usize> = Default::default();
         let mut out: Vec<Block> = vec![];
-        for d in dirty.iter().filter(|d| d.stat) {
-            if !std::mem::replace(&mut self.levels[d.li].pend[page_index(d.b)], true) {
+        for &(li, q) in dirty {
+            if !std::mem::replace(&mut self.levels[li].pend[page_index(q)], true) {
                 self.n_pend += 1;
             }
-            let b = d.b.div_euclid(IVec3::splat(BLOCK));
-            let i = *at.entry((d.li, b.to_array())).or_insert_with(|| {
-                out.push(Block { li: d.li, b, mask: 0 });
+            let b = q.div_euclid(IVec3::splat(BLOCK));
+            let i = *at.entry((li, b.to_array())).or_insert_with(|| {
+                out.push(Block { li, b, mask: 0 });
                 out.len() - 1
             });
-            out[i].mask |= brick_bit(d.b);
+            out[i].mask |= brick_bit(q);
         }
         out
     }
@@ -1133,7 +1112,7 @@ impl Clip {
     /// A frame's part of the bricks scrolls took in: on the web the budget's (`us`: what the frame's has left), filled
     /// here; natively up to BRICKS_PER_FRAME handed to the clipmap's thread, and those it has ready put in place.
     /// Returns how many bricks were.
-    fn fill_pending(&mut self, us: f64, rigid: &[Rigid]) -> usize {
+    fn fill_pending(&mut self, us: f64) -> usize {
         let mut n = if cfg!(target_arch = "wasm32") { (us * FILL_SHARE / BRICK_US).max(1.0) as i64 } else { BRICKS_PER_FRAME as i64 };
         let mut blocks = vec![];
         while n > 0 && self.filler.ready() {
@@ -1143,7 +1122,7 @@ impl Clip {
                 blocks.push(b);
             }
         }
-        self.filler.next(blocks).into_iter().map(|f| self.put_static(f, rigid)).sum()
+        self.filler.next(blocks).into_iter().map(|f| self.put_static(f)).sum()
     }
 
     /// The pending queue anew: the blocks with bricks to fill, in the order of `view`.
@@ -1168,13 +1147,8 @@ impl Clip {
     }
 
     /// Puts a filled block's bricks in place, those still to be filled (`pend`; a brick may have left the window since,
-    /// or been filled twice); returns how many. A brick's movers go with it.
-    fn put_static(&mut self, f: Filled, rigid: &[Rigid]) -> usize {
-        let h = self.levels[f.li].h;
-        // most blocks have no mover near
-        let (lo, _) = brick_box(f.b * BLOCK, h);
-        let (_, hi) = brick_box(f.b * BLOCK + BLOCK - 1, h);
-        let movers = !near_movers(rigid, (lo, hi), h).is_empty();
+    /// or been filled twice); returns how many.
+    fn put_static(&mut self, f: Filled) -> usize {
         let mut n = 0;
         for (b, brick, ds) in f.bricks {
             let e = page_index(b);
@@ -1189,51 +1163,21 @@ impl Clip {
             }
             lv.dense_written(b);
             match brick {
-                Brick::Empty(dc) => self.set_word(f.li, 0, e as u32, empty_page(dc)),
+                Brick::Empty(dc) => self.set_word(f.li, e as u32, empty_page(dc)),
                 // a band brick waits for a slot (fill)
                 Brick::Band(list, light) => {
                     lv.want.insert(e as u32, Want { b, list, light });
                     self.fill_stale = true;
                 }
             }
-            self.put_movers(f.li, b, if movers { near_movers(rigid, brick_box(b, h), h) } else { vec![] });
         }
         n
-    }
-
-    /// Brick b's movers are `near`: a resident brick is recomposited in its slot, one without movers near drops its
-    /// slot, others wait for one.
-    fn put_movers(&mut self, li: usize, b: IVec3, near: Vec<i32>) {
-        let e = page_index(b) as u32;
-        let w = self.levels[li].mpage[e as usize];
-        if near.is_empty() {
-            self.levels[li].mwant.remove(&e);
-            if w & NO_SLOT == 0 {
-                self.release(w);
-            }
-            self.set_word(li, 1, e, EMPTY);
-        } else {
-            if w & NO_SLOT == 0 {
-                self.job(li, b, w, &near);
-            } else {
-                self.set_word(li, 1, e, CLIP_UNFILLED);
-            }
-            self.levels[li].mwant.insert(e, Want { b, list: near, light: false });
-            self.fill_stale = true;
-        }
-    }
-
-    /// The want of a slot owner (level, kind, page).
-    fn want_of(&self, li: usize, k: u32, e: u32) -> &Want {
-        let lv = &self.levels[li];
-        if k == 0 { &lv.want[&e] } else { &lv.mwant[&e] }
     }
 
     /// Slot s's brick gives it up: its page reads CLIP_UNFILLED until a slot is free for it again.
     fn evict(&mut self, s: u32) {
         let o = std::mem::replace(&mut self.owner[s as usize], NO_OWNER);
-        let (li, k, e) = ((o >> 28) as usize, o >> 27 & 1, o & ((1 << 27) - 1));
-        self.set_word(li, k as usize, e, CLIP_UNFILLED);
+        self.set_word((o >> 28) as usize, o & ((1 << 28) - 1), CLIP_UNFILLED);
         self.evicted += 1;
     }
 
@@ -1250,24 +1194,10 @@ impl Clip {
         self.fill_stale = true;
     }
 
-    /// The bricks to recomposite: those a level's window scrolls into (all of them when `force`; the static
-    /// instances and the movers), and those within CAP voxels of a moved mover's bounds in a window
-    /// (the movers only).
-    fn dirty_bricks(&mut self, cam: Vec3, moved: &[MovedPose], force: bool) -> Vec<Dirty> {
-        let mut out: Vec<Dirty> = vec![];
-        for li in 0..self.levels.len() {
-            let lv = &mut self.levels[li];
-            let marks = &mut self.marks[li * (NB * NB * NB) as usize..(li + 1) * (NB * NB * NB) as usize];
-            let mut add = |b: IVec3, stat: bool, out: &mut Vec<Dirty>| {
-                let e = page_index(b);
-                if marks[e] == u32::MAX {
-                    marks[e] = out.len() as u32;
-                    out.push(Dirty { li, b, stat });
-                } else {
-                    out[marks[e] as usize].stat |= stat;
-                }
-            };
-            let start = out.len();
+    /// Moves the windows after the camera and returns the bricks they take in (level, brick; all of them when `force`).
+    fn dirty_bricks(&mut self, cam: Vec3, force: bool) -> Vec<(usize, IVec3)> {
+        let mut out = vec![];
+        for (li, lv) in self.levels.iter_mut().enumerate() {
             // re-centre (by whole bricks) when the camera is more than two bricks off the window's centre
             let c = cam / (8.0 * lv.h);
             let centre = |v: f32| (v - NB as f32 / 2.0).round() as i32;
@@ -1285,54 +1215,43 @@ impl Clip {
             };
             let old = if force { None } else { lv.o };
             lv.o = Some(o2);
-            if old != Some(o2) {
-                // the dense texture is laid out from the window's corner: all of it moves
-                lv.dense_dirty.fill(ALL_DIRTY);
-                let n = IVec3::splat(NB);
-                for z in 0..NB {
-                    for y in 0..NB {
-                        for x in 0..NB {
-                            let b = o2 + IVec3::new(x, y, z);
-                            if old.is_none_or(|o| (b - o).cmplt(IVec3::ZERO).any() || (b - o).cmpge(n).any()) {
-                                add(b, true, &mut out);
-                            }
+            if old == Some(o2) {
+                continue;
+            }
+            // the dense texture is laid out from the window's corner: all of it moves
+            lv.dense_dirty.fill(ALL_DIRTY);
+            let n = IVec3::splat(NB);
+            for z in 0..NB {
+                for y in 0..NB {
+                    for x in 0..NB {
+                        let b = o2 + IVec3::new(x, y, z);
+                        if old.is_none_or(|o| (b - o).cmplt(IVec3::ZERO).any() || (b - o).cmpge(n).any()) {
+                            out.push((li, b));
                         }
                     }
                 }
-            }
-            // CAP voxels, and one for the voxels a brick shares with its lower neighbours
-            let reach = (CAP + 1.0) * lv.h;
-            for m in moved {
-                let (ctr, rad) = (Vec3::from(m.c), m.r);
-                // brick b holds the points (8b + ½ .. 8b + 8½)·h
-                let lo = (((ctr - rad - reach) / lv.h - 0.5) / 8.0).floor().as_ivec3().max(o2);
-                let hi = (((ctr + rad + reach) / lv.h - 0.5) / 8.0).floor().as_ivec3().min(o2 + NB - 1);
-                for z in lo.z..=hi.z {
-                    for y in lo.y..=hi.y {
-                        for x in lo.x..=hi.x {
-                            let b = IVec3::new(x, y, z);
-                            if pose_dist(m, brick_box(b, lv.h)) <= reach {
-                                add(b, false, &mut out);
-                            }
-                        }
-                    }
-                }
-            }
-            for d in &out[start..] {
-                marks[page_index(d.b)] = u32::MAX;
             }
         }
         out
     }
 
-    /// This frame's jobs, lists and per-chunk uniforms to the GPU (buffers grow to fit).
+    /// This frame's jobs, lists and uniforms to the GPU (buffers grow to fit): the static bricks', a chunk each, then
+    /// the movers' as one.
     fn upload_jobs(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let jb = (self.jobs.len() * 32) as u64;
-        let lb = (self.lists.len().max(1) * 4) as u64;
-        let chunks = self.jobs.len().div_ceil(CHUNK_JOBS as usize);
+        let (mut jobs, mut lists) = (self.jobs.clone(), self.lists.clone());
+        if let Some(m) = &self.movers {
+            let at = lists.len() as i32;
+            jobs.extend(m.jobs.iter().map(|j| [j[0], j[1], j[2], j[3], j[4], j[5] + at, j[6], 0]));
+            lists.extend(&m.lists);
+        }
+        let jb = (jobs.len() * 32) as u64;
+        let lb = (lists.len().max(1) * 4) as u64;
+        let stat = self.jobs.len() as u32;
+        // (first job, jobs) per dispatch
+        let runs: Vec<(u32, u32)> = (0..stat).step_by(CHUNK_JOBS as usize).map(|a| (a, CHUNK_JOBS.min(stat - a))).chain([(stat, jobs.len() as u32 - stat)]).collect();
         let mut rebind = self.g1.is_none();
-        if self.comp_u.size() < chunks as u64 * COMP_U_STRIDE {
-            self.comp_u = comp_u_buffer(device, chunks.next_power_of_two());
+        if self.comp_u.size() < runs.len() as u64 * COMP_U_STRIDE {
+            self.comp_u = comp_u_buffer(device, runs.len().next_power_of_two());
             rebind = true;
         }
         if self.jobs_buf.size() < jb {
@@ -1345,20 +1264,19 @@ impl Clip {
         }
         if rebind {
             let u = wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.comp_u, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<CompU>() as u64) });
-            self.g1 = Some(bind_group(device, "clip composite g1", &self.l1, &[u, self.jobs_buf.as_entire_binding(), self.list_buf.as_entire_binding(), self.stage.as_entire_binding()]));
+            self.g1 = Some(bind_group(device, "clip composite g1", &self.l1, &[u, self.jobs_buf.as_entire_binding(), self.list_buf.as_entire_binding(), self.stage.as_entire_binding(), wgpu::BindingResource::TextureView(&self.mv_view)]));
         }
-        queue.write_buffer(&self.jobs_buf, 0, bytemuck::cast_slice(&self.jobs));
-        if !self.lists.is_empty() {
-            queue.write_buffer(&self.list_buf, 0, bytemuck::cast_slice(&self.lists));
+        queue.write_buffer(&self.jobs_buf, 0, bytemuck::cast_slice(&jobs));
+        if !lists.is_empty() {
+            queue.write_buffer(&self.list_buf, 0, bytemuck::cast_slice(&lists));
         }
         let mut cu = CompU::zeroed();
         for (l, lv) in self.levels.iter().enumerate() {
             cu.lv[l] = [lv.h, CAP * lv.h, 0.0, 0.0];
         }
-        let mut bytes = vec![0u8; chunks * COMP_U_STRIDE as usize];
-        for c in 0..chunks {
-            let first = c as u32 * CHUNK_JOBS;
-            cu.pool = [0, 0, (self.jobs.len() as u32 - first).min(CHUNK_JOBS), first];
+        let mut bytes = vec![0u8; runs.len() * COMP_U_STRIDE as usize];
+        for (c, (first, n)) in runs.into_iter().enumerate() {
+            cu.pool = [0, 0, n, first];
             let at = c * COMP_U_STRIDE as usize;
             bytes[at..at + std::mem::size_of::<CompU>()].copy_from_slice(bytemuck::bytes_of(&cu));
         }
@@ -1408,7 +1326,6 @@ mod tests {
             dense: vec![0; (DENSE * DENSE * DENSE) as usize],
             dense_dirty: vec![ALL_DIRTY; NB as usize],
             want: Default::default(),
-            mwant: Default::default(),
             pend: vec![],
         };
         let mut tex = vec![u16::MAX; lv.dense.len()];

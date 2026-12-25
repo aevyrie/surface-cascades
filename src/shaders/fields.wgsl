@@ -3,7 +3,7 @@
 struct SdfU {
   clip_lv: array<vec4f, 8>,   // clipmap level: voxel h, window origin (world voxels, a multiple of the brick)
   clip: vec4f,                // levels, bricks per window axis, -, cap (voxels)
-  clip_pool: vec4f,           // brick pool (sdf_clip.wgsl): 1 / texels per axis
+  clip_pool: vec4f,           // brick pool (sdf_clip.wgsl): 1 / texels per axis; the movers' pool: 1 / its layers
   clip_dense: vec4f,          // dense samples (sdf_clip.wgsl): 1 / texels per axis, samples per window axis
   f_off: vec4i,               // data offsets (vec4 units): instances, fields; the brick pool's slots along x, y
   f_pool: vec4f,              // 1 / brick pool dims (texels)

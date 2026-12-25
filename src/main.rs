@@ -6,6 +6,7 @@
 
 mod assets;
 mod bake;
+mod clip_movers;
 mod clip_static;
 mod clipmap;
 mod field_asset;
