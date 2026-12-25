@@ -215,7 +215,7 @@ coarsest level snaps all its cells on the frame of the move, whatever the budget
 Each level's slots are a cache over the cells it has snapped: a cell takes a free slot, and with none free the slot
 of the resident ranked last if that ranks after it, by distance outside the view frustum (0 inside), then from the
 eye. An evicted cell stays known and takes a slot back when the view brings it up the ranking. The budget is CPU work, 4 ms a frame per worker thread at
-nominal costs (counted in cells, probes and bricks, so a camera path does the same work on a machine whatever its timing),
+nominal costs (counted in cells, those near the surface and bricks, so a camera path does the same work on a machine whatever its timing),
 which the snaps take first, then the clipmap's bricks a scroll took in (unfilled until then: the coarser levels
 answer there, Geometry), then its refinement; and GPU texels, half the probe updates' work per frame (Scheduling and
 time). Under fast motion both go to the coarse levels, and

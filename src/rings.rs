@@ -63,17 +63,17 @@ const ESTIMATE_SHARE: f32 = 1.0 / 32.0;
 const ESTIMATE_CLOSE: f32 = 1.25;
 /// steps of RingSet::sized's K grid per halving
 const K_STEPS: f32 = 64.0;
-/// Nominal CPU cost of trying one cell, µs on one thread, and of a probe found in one of the base spacing s0 (one of
-/// spacing s costs √(s/s0) times that: its searches reach farther). `follow`'s budget counts these, so the same camera
+/// Nominal CPU cost of trying one cell, µs on one thread, and of looking for the probe of one near the surface
+/// (snapper::snap_near) at the base spacing s0 (at spacing s, √(s/s0) times that: its searches reach farther). `follow`'s budget counts these, so the same camera
 /// path snaps the same cells on any machine.
 const SNAP_US: f64 = 0.5;
-const PROBE_US: f64 = 3.0;
-/// Under a budget `follow` snaps as many cells at once as what is left pays for if each gives a probe, then again with
-/// what those that gave none left over, until a round would be under this part of the level's first: small rounds don't
+const NEAR_US: f64 = 8.0;
+/// Under a budget `follow` snaps as many cells at once as what is left pays for if each is near the surface, then again
+/// with what the others left over, until a round would be under this part of the level's first: small rounds don't
 /// pay for sharing them among the threads.
 const SNAP_ROUNDS: usize = 8;
 
-/// What `follow` may snap this frame: nominal CPU µs (SNAP_US, PROBE_US), and the texels of the probes the cells
+/// What `follow` may snap this frame: nominal CPU µs (SNAP_US, NEAR_US), and the texels of the probes the cells
 /// give (probe_texels per entry: each new probe traces its whole map on its first update)
 pub struct SnapBudget<'a> {
     pub us: f64,
@@ -454,7 +454,7 @@ pub struct RingSet {
     /// selection half-extent in base cells
     pub k: f32,
     pub entries: Vec<Entry>,
-    /// the last `follow`'s snaps: their nominal CPU µs (SNAP_US, PROBE_US), and the texels of the probes they gave
+    /// the last `follow`'s snaps: their nominal CPU µs (SNAP_US, NEAR_US), and the texels of the probes they gave
     pub snapped: (f64, u64),
     /// the last `follow`'s CPU ms: the snaps, the slots' fits (and the windows' moves), the links
     pub ms: [f64; 3],
@@ -925,13 +925,13 @@ impl RingSet {
         let s_top = self.entries.iter().map(|en| en.s).fold(0.0, f32::max);
         'snap: for e in order {
             let pt = budget.as_ref().map_or(0, |b| b.probe_texels[e].max(1));
-            let probe_us = PROBE_US * ((self.entries[e].s / self.s0) as f64).sqrt();
+            let near_us = NEAR_US * ((self.entries[e].s / self.s0) as f64).sqrt();
             let mut first = 0;
             let whole = self.entries[e].s >= s_top;
             while !self.entries[e].pending.is_empty() {
                 // each cell takes at most one probe: a chunk never lists more texels than are left (one cell at least
                 // a frame, however coarse its probe)
-                let fit = if budget.is_some() && !whole { ((us_left.max(0.0) / (SNAP_US + probe_us)) as usize).min((texels_left / pt).min(usize::MAX as u64) as usize) } else { usize::MAX };
+                let fit = if budget.is_some() && !whole { ((us_left.max(0.0) / (SNAP_US + near_us)) as usize).min((texels_left / pt).min(usize::MAX as u64) as usize) } else { usize::MAX };
                 let take = fit.max((taken == 0) as usize).min(self.entries[e].pending.n);
                 first = first.max(take);
                 if take == 0 || (take < self.entries[e].pending.n && take * SNAP_ROUNDS < first) {
@@ -940,9 +940,13 @@ impl RingSet {
                 taken += take;
                 let cells: Vec<IVec3> = self.entries[e].pending.take(take);
                 let t = Instant::now();
-                let found = self.snap(sdf, e, &cells, None);
+                // the cells near the surface, then their probes
+                let grid = self.entries[e].grid;
+                let near: Vec<(IVec3, f32)> = cells.par_iter().filter_map(|&a| near_surface(sdf, &grid, a).map(|d0| (a, d0))).collect();
+                let cfg = &self.cfg;
+                let found: Vec<(IVec3, Vec3, Vec3)> = near.par_iter().filter_map(|&(a, d0)| snap_near(sdf, &grid, cfg, a, d0).map(|(p, n)| (a, p, n))).collect();
                 self.ms[0] += ms(t);
-                let us = take as f64 * SNAP_US + found.len() as f64 * probe_us;
+                let us = take as f64 * SNAP_US + near.len() as f64 * near_us;
                 us_left -= us;
                 self.snapped.0 += us;
                 texels_left = texels_left.saturating_sub(found.len() as u64 * pt);
