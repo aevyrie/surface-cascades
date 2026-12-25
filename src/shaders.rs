@@ -301,14 +301,21 @@ mod tests {
 
     /// Every compute and render pipeline's source, composed as its pass composes it, declares at most
     /// MAX_STORAGE_BUFFERS storage buffers. Each pass's explicit layout holds one entry per buffer its source declares
-    /// (the GI passes' group 0 is common.wgsl's), so this is the count its pipeline layout puts on the stage.
+    /// (the GI passes' group 0 is common.wgsl's), so this is the count its pipeline layout puts on the stage. view.wgsl
+    /// serves two layouts (viewer.rs view_layout, edge_layout): each is counted without the group 1 bindings it lacks.
     #[test]
     fn storage_buffers_per_stage_within_limit() {
         use super::src;
         init_once();
+        let lacks = |name: &str| -> &[u32] {
+            match name { n if n.starts_with("view ") => &[10], n if n.starts_with("shadow edges ") => &[8, 9], _ => &[] }
+        };
         let count = |name: &str, s: &str| -> Result<usize, String> {
             let m = naga::front::wgsl::parse_str(s).map_err(|e| format!("{name}: {}", e.emit_to_string(s)))?;
-            Ok(m.global_variables.iter().filter(|(_, g)| matches!(g.space, naga::AddressSpace::Storage { .. })).count())
+            Ok(m.global_variables.iter().filter(|(_, g)| {
+                let absent = g.binding.as_ref().is_some_and(|b| b.group == 1 && lacks(name).contains(&b.binding));
+                matches!(g.space, naga::AddressSpace::Storage { .. }) && !absent
+            }).count())
         };
         let furnace = crate::scenes::find("furnace").unwrap();
         let scenes = crate::scenes::gltf_scene::WGSL.iter().flatten().map(|w| (*w, "sdf_clip.wgsl")).chain([(furnace.wgsl, "sdf_analytic.wgsl")]);
@@ -326,6 +333,7 @@ mod tests {
                 ("mover cascade", format!("{tv}\n{hit}\n{}", src("mover_casc.wgsl"))),
                 ("mover irradiance", format!("{tv}\n{hit}\n{}", src("mover_irr.wgsl"))),
                 ("view", format!("{tv}\n{}\n{}", src("camera.wgsl"), src("view.wgsl"))),
+                ("shadow edges", format!("{tv}\n{}\n{}", src("camera.wgsl"), src("view.wgsl"))),
             ]
             .map(|(n, s)| (format!("{n} ({sdf})"), s)));
         }

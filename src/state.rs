@@ -63,8 +63,8 @@ pub struct FrameState {
     pub gi_work: u32,
     /// the clipmap brick cache's memory cap, MB (setting clipMB; None: the start's, `--clip-mb`)
     pub clip_mb: Option<f32>,
-    /// direct-light shadow quality (setting shadowQuality, viewer.rs SHADOW_QUALITY): (grid stride, weak share)
-    pub shadow_q: (u32, f32),
+    /// direct-light shadow quality (setting shadowQuality, viewer.rs SHADOW_QUALITY): (grid stride, weak share, grid points)
+    pub shadow_q: (u32, f32, u32),
     pub lod_hit_c0: bool,
     /// object-space mover probes (settings movers / moverContact)
     pub movers: bool,
