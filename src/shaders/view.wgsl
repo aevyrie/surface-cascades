@@ -320,12 +320,10 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, lf: f32) -> vec3f {
 // 1: the pixel is cascade level -1 over [0, d0), d0 = near_dist x start of level k = near_levels(p), merged with
 // level k beyond d0. Its irradiance is near_open (level k's merged radiance as if every ray missed, per pixel without noise)
 // plus the contact term: vu.near.y cosine rays, each hit adding its shaded radiance minus the merged radiance in that
-// direction, which near_open counted. Misses add nothing, so only pixels with geometry within d0 carry noise, and
-// only the contact term is reprojected and accumulated (interleaved gradient noise of the pixel, the same every frame).
+// direction, which near_open counted. Misses add nothing, and only the contact term is
+// reprojected and accumulated.
 // 2: irr_at x SDF ambient occlusion.
 var<private> g_hist: vec4f = vec4f(0., 0., 0., -1.);
-var<private> g_px: vec2f;
-fn ign(px: vec2f) -> f32 { return fract(52.9829189 * fract(dot(px, vec2f(.06711056, .00583715)))); }
 // A near-trace hit's radiance: emission, or its albedo (hit_albedo) over the light reaching it. That light only feeds the pixel's
 // indirect light, as at a probe ray's hit, so its direct part reads the probes' cached shadow factors instead of
 // marching (lookup.wgsl hit_light).
@@ -352,9 +350,10 @@ fn unpack_n(w: f32) -> vec3f { return oct_dec(unpack2x16snorm(bitcast<u32>(w)));
 // viewer.rs near_grid keeps the points per frame within a budget at any resolution).
 fn near_grid() -> vec2u { return vec2u(vu.near_dist.zw); }
 // The contact term at p (surface offset point pn, normal n) from this frame's near_main results at the 4x4 grid points
-// around the pixel, weighted by a tent two cells wide and by surface match (the traced pixel's position/normal against
-// this pixel's). Each grid point traces its own fixed ray pattern, so the tent's points together give the pixel up to
-// 16 patterns' rays. Where none matches (a part between the grid's points), the nearest one that faces its way within
+// around the pixel, by a box three cells wide centred on it (weights 1 - f, 1, 1, f along each axis) and by surface match
+// (the traced pixel's position/normal against this pixel's). The points repeat 9 ray patterns, one per place in a 3x3
+// tile (near_rot), and the box weighs each alike wherever the pixel lies, so on one surface every pixel takes the same
+// 9 patterns' rays in equal parts and none of the patterns shows. Where no point matches (a part between the grid's points), the nearest one that faces its way within
 // `reach` (the near field's extent). w < 0: none.
 var<private> g_nb_ok: bool = false;
 var<private> g_nb_lo: vec3f;
@@ -384,7 +383,7 @@ fn near_from_grid(p: vec3f, pn: vec3f, n: vec3f, reach: f32) -> vec4f {
     let sc = select(2., 1., inner);
     if (abs(dot(dp, n)) > sc * 1.5 * fp + .01 || length(dp) > sc * 6. * fp + .03 || nn < .8) { continue; }
     m1 += v; m2 += v * v; mn += 1.;
-    let w = (2. - abs(f32(o.x) - f.x)) * (2. - abs(f32(o.y) - f.y)) + 1e-3;
+    let b = select(select(vec2f(1.), f, o == vec2i(2)), 1. - f, o == vec2i(-1)); let w = b.x * b.y + 1e-3;
     acc += w * v; ws += w;
   }
   g_nb_ok = mn >= 4.;
@@ -395,6 +394,13 @@ fn near_from_grid(p: vec3f, pn: vec3f, n: vec3f, reach: f32) -> vec4f {
   }
   if (ws <= 0.) { return alt; }
   return vec4f(acc / ws, 1.);
+}
+// Grid point g's two rotations of its rays (near_trace: within their strata of the polar angle, and in azimuth): of the
+// 3x3 tile's 9 patterns the t-th, Hammersley's 9 points in base 3, so that together they stratify 9 times the rays. The
+// tile is a Latin square of both digits: each row and column of it spans both rotations.
+fn near_rot(g: vec2u) -> vec2f {
+  let a = (g.x + g.y) % 3u; let b = (g.x + 2u * g.y) % 3u;
+  return (vec2f(vec2u(3u * a + b, 3u * b + a)) + .5) / 9.;
 }
 const NEAR_CLEAR: f32 = .004;
 fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<function, f32>) -> vec3f {
@@ -732,7 +738,7 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
   let res = frame.res; let px = vec2i(gid.xy) * 2;
   g_mark = select(0u, 1u, frame.lod2.w > 0.);   // the probes the lobe reads, marked for the LOD as main marks them
   let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
-  g_di = u32(px.y) * u32(res.x) + u32(px.x); g_px = vec2f(f32(px.x) + .5, res.y - f32(px.y) - .5);
+  g_di = u32(px.y) * u32(res.x) + u32(px.x);
   let hit = primary_hit(frame.eye.xyz, rd, px);
   if (!hit.ok) { return; }
   let mat = surf_mat(hit.p, hit.id);
@@ -756,7 +762,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let rd = cam_dir(vec2f(gid.xy) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
   let eye = frame.eye.xyz;
   let di = gid.y * u32(res.x) + gid.x;
-  g_px = vec2f(f32(gid.x) + .5, res.y - f32(gid.y) - .5);   // gl_FragCoord convention (y up) for the noise
   g_di = di;
   let hit = primary_hit(eye, rd, pix);
   // the direct pass's results, the irradiance in the history half this pass overwrites below
@@ -1051,7 +1056,7 @@ fn tile_mask_main(@builtin(global_invocation_id) gid: vec3u) {
 }
 
 // The near trace, in a pipeline of its own (near_trace shades its hits: the bulk of what the near field compiles), before
-// the view pass: one thread per grid point (near_grid), its rays a fixed pattern of its pixel, on this frame's G-buffer.
+// the view pass: one thread per grid point (near_grid), its rays in a fixed pattern (near_rot), on this frame's G-buffer.
 // The view pass reads the points around each pixel (near_from_grid) and accumulates them in the per-pixel history.
 // Points on moving objects trace nothing: their pixels take the probes (near_indirect).
 @compute @workgroup_size(8, 8)
@@ -1060,13 +1065,13 @@ fn near_main(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= nq.x || gid.y >= nq.y) { return; }
   let px = vec2u(vec2f(gid.xy) * vu.near_dist.y); let k = 3u * npx() + 2u * (gid.y * nq.x + gid.x);
   hist[k + 1u] = vec4f(1e30);
-  g_px = vec2f(f32(px.x) + .5, frame.res.y - f32(px.y) - .5);
   let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, frame.res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
   let hit = primary_hit(frame.eye.xyz, rd, vec2i(px));
   if (!hit.ok || nls() < 2 || scene_dynamic(hit.p).x < .01) { return; }
   let pn = hit.p + hit.n * g_bias;
   g_mark = select(0u, 1u, frame.lod2.w > 0.);   // the probes the point reads, marked for the LOD as main marks its own
   var occ: f32;
-  let E = near_trace(pn, hit.n, clamp(i32(vu.near.y), 1, 16), ign(g_px), ign(g_px.yx + vec2f(17., 59.)), &occ);
+  let rot = near_rot(gid.xy);
+  let E = near_trace(pn, hit.n, clamp(i32(vu.near.y), 1, 16), rot.x, rot.y, &occ);
   hist[k] = vec4f(E, occ); hist[k + 1u] = vec4f(pn, pack_n(hit.n));
 }
