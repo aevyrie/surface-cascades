@@ -101,8 +101,11 @@ pub struct LodGrid {
     /// (SUB_TEXELS texels; sub_pp per probe) of its rays
     near_forced: Vec<u32>,
     sub_forced: Vec<u32>,
-    /// per sub-unit the LOD frame + 1 it last ran (listed alone or in its slice): a move after it is still owed
+    /// per sub-unit the LOD frame + 1 it last ran (listed alone or in its slice), kept while its probe is `owed`: a move
+    /// after it is still owed
     sub_done: Vec<u32>,
+    /// per probe whether a moving object reached one of its sub-units that may not have run since
+    owed: Vec<bool>,
     sub_pp: u32,
     /// texels per slice (set_shells), and per probe whether it became needed again and waits for the budget
     ut: u32,
@@ -249,6 +252,7 @@ impl Lod {
                     near_forced: vec![0; n],
                     sub_forced: vec![],
                     sub_done: vec![],
+                    owed: vec![false; n],
                     ut: SLICE,
                     pend: vec![false; n],
                     sub_pp: 0,
@@ -306,6 +310,7 @@ impl Lod {
             let spp = g.sub_pp as usize;
             g.sub_forced[k * spp..(k + 1) * spp].fill(0);
             g.sub_done[k * spp..(k + 1) * spp].fill(0);
+            g.owed[k] = false;
             g.pend[k] = false;
         }
         self.last_cam = None;
@@ -437,6 +442,7 @@ impl Lod {
                                     for b in su * sps..(su + 1) * sps {
                                         if g.sub_forced[b0 + b] != stamp && near_cone(sh.sub_cones[b], un, lim) && (b * nt..(b + 1) * nt).any(test) {
                                             g.sub_forced[b0 + b] = stamp;
+                                            g.owed[k] = true;
                                         }
                                     }
                                 }
@@ -621,8 +627,16 @@ impl Lod {
                     g.pend[k as usize] = true;
                 }
                 let moved_near = g.near_forced[k as usize] == stamp;
+                if g.owed[k as usize] {
+                    let r = (k * spp) as usize..((k + 1) * spp) as usize;
+                    g.owed[k as usize] = g.sub_forced[r.clone()].iter().zip(&g.sub_done[r]).any(|(f, d)| f > d);
+                }
+                let owed = g.owed[k as usize];
                 // the sub-units of slice u a moving object reached since they last ran, on this frame's phase
                 let moved = |g: &LodGrid, u: u32, out: &mut Vec<u32>| {
+                    if !owed {
+                        return;
+                    }
                     for b in u * sps..(u + 1) * sps {
                         if g.sub_forced[b as usize] > g.sub_done[b as usize] && (b % spp + frame) % lag == 0 {
                             out.push(b << 2 | flags);
@@ -759,7 +773,9 @@ impl Lod {
             for &e in sl.iter() {
                 let u = e >> 2;
                 g.upd[u as usize] = clock;
-                g.sub_done[(u * sps) as usize..((u + 1) * sps) as usize].fill(stamp);
+                if g.owed[(u / g.upl) as usize] {
+                    g.sub_done[(u * sps) as usize..((u + 1) * sps) as usize].fill(stamp);
+                }
             }
             for &e in sb.iter() {
                 g.sub_done[(e >> 2) as usize] = stamp;
