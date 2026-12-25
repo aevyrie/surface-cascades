@@ -1072,7 +1072,7 @@ impl Solver {
             self.lx.lo[e] = [lo.x, lo.y, lo.z, 0];
             self.lx.hi[e] = [hi.x, hi.y, hi.z, 0];
             let t = bevy::platform::time::Instant::now();
-            self.lod.reset_entry(e, &en.pos, m.to_array(), fresh);
+            self.lod.reset_entry(e, &en.pos, m.to_array(), &slots, fresh);
             lod_ms += t.elapsed().as_secs_f64() * 1e3;
             // a slot that took in a new cell starts over on the GPU too (ring_reset.wgsl, before the frame's passes);
             // one that took back the cell it last held keeps its light visibility words and seam codes (RESET_KEEP)

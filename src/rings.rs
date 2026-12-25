@@ -116,7 +116,7 @@ impl SnapCells {
     }
 }
 /// a free slot's position: far outside any window
-const FAR: Vec3 = Vec3::splat(1e9);
+pub const FAR: Vec3 = Vec3::splat(1e9);
 /// crossfade band at each selection box face, in base cells of the stack
 pub const BAND_CELLS: f32 = 2.0;
 /// most stacks (entries.wgsl ring_lo / ring_hi)
