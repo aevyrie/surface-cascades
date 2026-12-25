@@ -56,8 +56,9 @@ voxel (less its interpolation error, a bound) together with its brick's page, an
 dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. A fill (the first, and the bricks a scrolling window takes in)
 sets the dense samples of a brick whose centre lies at least three dense-sample reaches plus the band from any surface
 to bounds from that centre's distance, and the following frames replace them with exact distances within the frame's
-CPU budget (below, Probe rings), the coarsest level's bricks first, each level's nearest the camera when filled first
-(clipmap.rs `refine`). Scripted runs other than benchmarks refine them on the frame of the fill.
+CPU budget (below, Probe rings; at most a quarter of it, since they only lengthen steps), the coarsest level's bricks
+first, each level's in layers outward from the camera's when filled, so that a frame uploads only the few layers it
+wrote (clipmap.rs `refine`). Scripted runs other than benchmarks refine them on the frame of the fill.
 
 The bricks that need a slot (those within the band of a surface) share a brick cache of fixed memory, a plain cap
 (128 MB by default, `--clip-mb`, setting clipMB at run time). A slot holds the brick's distances over its cap and its
@@ -215,7 +216,7 @@ coarsest level snaps all its cells on the frame of the move, whatever the budget
 Each level's slots are a cache over the cells it has snapped: a cell takes a free slot, and with none free the slot
 of the resident ranked last if that ranks after it, by distance outside the view frustum (0 inside), then from the
 eye. An evicted cell stays known and takes a slot back when the view brings it up the ranking. The budget is CPU work, 4 ms a frame per worker thread at
-nominal costs (counted in cells and bricks, so a camera path does the same work on a machine whatever its timing),
+nominal costs (counted in cells, those near the surface and bricks, so a camera path does the same work on a machine whatever its timing),
 which the snaps take first, then the clipmap's bricks a scroll took in (unfilled until then: the coarser levels
 answer there, Geometry), then its refinement; and GPU texels, half the probe updates' work per frame (Scheduling and
 time). Under fast motion both go to the coarse levels, and
@@ -239,7 +240,8 @@ A level whose intervals end inside the box, l₀/s₀·(2ᵏ⁺¹ − 1) ≤ K, 
 cells inside the camera's frustum dilated by 3 of its cells (freed a cell beyond that): only lookups near visible
 surfaces read it, and light from beyond the box reaches it through the first level whose intervals do, which is
 stored all round. The window refits when the view has turned or moved by a cell at its edge, so 2 cells of margin
-(trilinear support and the parents' support) always remain; a refit relinks only the slots it changed. A lookup or a
+(trilinear support and the parents' support) remain; within the frame budget above, two levels refit a frame, those
+farthest behind first. A refit relinks only the slots it changed. A lookup or a
 merge that finds no probe of a level at a point takes the next level of the stack up, the same fallback as at a
 window's edge. Cells that enter are new slots like any
 other (below): every slice is due, so they trace and merge their parents in the frame they enter.

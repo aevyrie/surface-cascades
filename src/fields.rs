@@ -960,6 +960,33 @@ impl Bvh {
     fn box_d2(a: Vec3, b: Vec3, p: Vec3) -> f32 {
         (a - p).max(p - b).max(Vec3::ZERO).length_squared()
     }
+    /// The items (with their boxes) whose boxes come within r of p.
+    pub fn within(&self, p: Vec3, r: f32, mut cb: impl FnMut(usize, (Vec3, Vec3))) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        // (depth as in nearest_item)
+        let (mut stack, mut n) = ([0usize; 128], 1);
+        while n > 0 {
+            n -= 1;
+            let nd = self.nodes[stack[n]];
+            if Self::box_d2(nd.0, nd.1, p) >= r * r {
+                continue;
+            }
+            if nd.2 < 0 {
+                for &i in &self.items[nd.4..nd.4 + nd.5] {
+                    let bx = self.boxes[i];
+                    if Self::box_d2(bx.0, bx.1, p) < r * r {
+                        cb(i, bx);
+                    }
+                }
+            } else {
+                stack[n] = nd.2 as usize;
+                stack[n + 1] = nd.3 as usize;
+                n += 2;
+            }
+        }
+    }
     /// min over items of value(i), pruning boxes farther than the current best (values must be ≥ box distance)
     pub fn nearest(&self, p: Vec3, value: impl Fn(usize) -> f32, best: f32) -> f32 {
         self.nearest_item(p, value, best).0

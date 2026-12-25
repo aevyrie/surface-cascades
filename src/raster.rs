@@ -529,10 +529,10 @@ impl RasterPass {
     }
 
     /// The skinning matrices at time t (joint world × inverse bind, gltf_scene::skin_matrices).
-    pub fn set_joints(&self, queue: &wgpu::Queue, t: &SceneTime) {
+    pub fn set_joints(&self, uploads: &mut crate::gpu_util::Uploads, t: &SceneTime) {
         if self.skin_n > 0 {
             let a: Vec<[f32; 16]> = crate::scenes::gltf_scene::skin_matrices(t).iter().map(|m| m.to_cols_array()).collect();
-            queue.write_buffer(&self.joints, 0, bytemuck::cast_slice(&a));
+            uploads.write_buffer(&self.joints, 0, bytemuck::cast_slice(&a));
         }
     }
 
