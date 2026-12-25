@@ -173,11 +173,11 @@ fn lobe_hit(q: vec3f, rd: vec3f, nq: vec3f, f: FieldAt) -> vec3f {
   if (dot(mat.alb, mat.alb) > 0.) {
     // direct light and bounce at the hit from one read of the probes (lookup.wgsl hit_light): the bounce as probe-ray
     // hits take it, the direct light the probes' stored light (g_hit_stored)
-    let qn = q + nq * .01;
+    let m = mover_light(q + nq * .01, nq, hit_mover(f));
     g_hit_stored = true;
-    let hl = hit_light(q, nq, on_rigid_mover(f), true, false);
+    let hl = hit_light(q, nq, on_rigid_mover(f), m.w < 1., false);
     g_hit_stored = false;
-    L += mat.alb * (1. - mat.metal * .5) / PI * (mover_irr(qn, nq, hl.b) + hl.d);
+    L += mat.alb * (1. - mat.metal * .5) / PI * (mix(hl.b, m.e, m.w) + hl.d);
   }
   return L;
 }
@@ -335,9 +335,10 @@ fn near_hit_radiance(q: vec3f, rd: vec3f) -> vec3f {
   if (dot(mat.alb, mat.alb) > 0.) {
     // direct light and bounce from one read of the probes (lookup.wgsl hit_light)
     let nq = hit_normal(q, f.s.x, f.d.x); var E = vec3f(0.);
-    let hl = hit_light(q, nq, on_rigid_mover(f), (VSKIP & 8u) == 0u, false);
+    var m = MoverE(vec3f(0.), 0.); if ((VSKIP & 8u) == 0u) { m = mover_light(q + nq * .01, nq, hit_mover(f)); }
+    let hl = hit_light(q, nq, on_rigid_mover(f), (VSKIP & 8u) == 0u && m.w < 1., false);
     if ((VSKIP & 4u) == 0u) { E += hl.d; }
-    if ((VSKIP & 8u) == 0u) { E += mover_irr(q + nq * .01, nq, hl.b); }
+    if ((VSKIP & 8u) == 0u) { E += mix(hl.b, m.e, m.w); }
     L += hit_albedo(mat, nq, rd) / PI * E;
   }
   return L;
@@ -484,14 +485,14 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f, spec: bool) -> vec3f {
   // pixels on moving objects use the probes (mover_index; the near trace's misses read level-1 probes, which
   // floating objects don't have), and so do dynamic objects without mover probes (see README).
   var dy: vec2f;
-  let probes = vu.near.x == 0u || nls() < 2 || mover_index(p, n, &dy) >= 0 || dy.x < .01;
+  let on = mover_index(p, n, true, &dy); let probes = vu.near.x == 0u || nls() < 2 || on >= 0 || dy.x < .01;
   var R = vec3f(0.); var cov = 0.;
   if (!probes && vu.near.x != 2u) { R = near_estimate(p, pn, n, &cov); }
   // where few probes face the surface the near estimate's merged terms are partly missing: blend toward irr_at
   // (one call site for both irradiances: compilers inline every call)
   for (var k = 0; k < 2; k++) {
     if (select(cov < 1., spec, k == 1)) {
-      let E = irr_at(pn, n, k == 0);
+      let E = irr_at(pn, n, k == 0, on);
       if (k == 0) { R = mix(E, R, cov); } else { g_spec_e = E; }
     }
   }
@@ -738,7 +739,7 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
   if (lambert(mat)) { return; }
   let pn = hit.p + hit.n * frame.bias;
   let L = spec_radiance(pn, hit.n, reflect(rd, hit.n), mat.rough); var E = vec3f(0.);
-  if (L.a > 0.) { E = irr_at(pn, hit.n, false); }
+  if (L.a > 0.) { E = irr_at(pn, hit.n, false, MV_FIND); }
   hist[k] = vec4f(spec_mix(L, E), mat.rough);
   hist[k + 1u] = vec4f(pn, pack_n(hit.n));
 }
