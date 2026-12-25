@@ -597,11 +597,11 @@ impl FieldGpu {
         self.clip.is_some()
     }
 
-    /// Per frame, before the solver: mesh-mover poses; the clipmap's window scrolls, the bricks to recomposite, and the
-    /// brick cache's slots (`fill`, ranked by `view`). `budget_us`: the frame's CPU budget for the work a move brings
-    /// in (solver::FRAME_CPU_MS): the bricks scrolls took in are filled over the next frames (`fill_pending`; until
-    /// then the coarser levels answer there), and the cache's slots are searched and exchanged over frames (`fill_some`). None: every brick on the frame
-    /// it enters, every slot the cap allows filled.
+    /// Per frame, before the solver: mesh-mover poses and the movers' bricks; the clipmap's window scrolls, the bricks to
+    /// composite, and the brick cache's slots (`fill`, ranked by `view`). `budget_us`: the frame's CPU budget for the
+    /// work a move brings in (solver::FRAME_CPU_MS): the bricks scrolls took in are filled over the next frames
+    /// (`fill_pending`; until then the coarser levels answer there), and the cache's slots are searched and exchanged
+    /// over frames (`fill_some`). None: every brick on the frame it enters, every slot the cap allows filled.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &SceneTime, view: ClipView, force: bool, budget_us: Option<f64>) {
         let Some(lib) = self.lib.clone() else { return };
         let cam = view.eye;

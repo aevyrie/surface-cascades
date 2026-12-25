@@ -65,9 +65,9 @@ next frames, natively on a thread of low priority, on the web, which has no thre
 The bricks that need a slot (those within the band of a surface) share a brick cache of fixed memory, a plain cap
 (128 MB by default, `--clip-mb`, setting clipMB at run time). A slot holds the brick's distances over its cap and its
 material ids at 8 bits each (RG8, filtered in hardware). A brick that a window takes in drops the one it replaces at
-once, slots included; until it is classified and given a slot its page reads unfilled, and every lookup there takes
+once, slots included; until it is filled and given a slot its page reads unfilled, and every lookup there takes
 the next coarser level, whose window holds the point too, so a lookup always meets a filled brick (the coarsest
-level's are classified on the frame they enter). Slots go to the waiting bricks coarsest level first, and within a
+level's are filled on the frame they enter). Slots go to the waiting bricks coarsest level first, and within a
 level in order of their distance from the view frustum (0 inside it); with none free, a brick takes the slot of the
 resident brick that comes last in that order (the finest level's farthest), if that comes after it. Interactive
 frames spread that search over 16 frames and the exchange it finds over the next ones, 256 slots a frame at most, and
