@@ -282,7 +282,7 @@ fn prepare_gi(
     if !f.freeze {
         // probe rings to the camera: their snaps first, the coarsest levels' first
         let view = crate::rings::View { eye: f.eye, fw: f.fw, rt: f.rt, up: f.up, tan_h: f.tan_h, aspect: f.res.x as f32 / f.res.y.max(1) as f32 };
-        let taken = gi.solver.follow_rings(&mut gi.uploads, f.eye.to_array(), Some(view), cpu_us);
+        let taken = gi.solver.follow_rings(&mut gi.uploads, f.eye.to_array(), Some(view), cpu_us, f.gi_work);
         if let Some(us) = cpu_us.as_mut() {
             *us -= taken;
         }
@@ -312,14 +312,7 @@ fn prepare_gi(
             rate: f.lod_rate,
             hit_c0: f.lod_hit_c0,
             track_age: f.probe_age && f.probes >= 0,
-            budget_ms: f.gi_ms as f64,
-            update_ms: if f.fixed_budget {
-                None
-            } else {
-                let p = perf.0.lock().unwrap();
-                let ms: f64 = p.passes.iter().filter(|((_, l), _)| l.starts_with("cascade") || l.starts_with("wake") || l == "irradiance" || l == "near field" || l == "near irradiance").map(|(_, &v)| v).sum();
-                (p.supported && p.samples > 0 && ms > 0.0).then_some(ms)
-            },
+            work: f.gi_work,
         };
         let t0 = Instant::now();
         gi.solver.prepare(&mut gi.uploads, f.bounce, f.light_on, &lp);

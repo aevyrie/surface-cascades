@@ -32,8 +32,9 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
   in age. A slice whose luminance changed by more than 0.2% of its slice share, or that read probes changed since its
   last update, queues itself on the GPU for its next frame within 4 (the latency target), with no readback in between;
   other slices keep their level's rate. The periods count ticks of each level entry's own clock, which ticks when the
-  entry's due slices fit the probe updates' GPU budget (the GI quality setting `giQuality`: high 6 ms per frame, the
-  default; medium 4; low 3; converted to texels at the measured cost per texel); under load the periods stretch, entry by entry, and the queued slices run as far as the budget goes. Lights, movers, animation and bounce feedback all reach the scheduler this way.
+  entry's due slices have run. The probe updates do a fixed amount of work per frame (the GI quality setting
+  `giQuality`: 2^17 cascade texels at high, the default; 3·2^15 at medium; 2^16 at low); under load the periods stretch, a
+  set runs in parts over several frames, spread evenly over space, and the queued slices run as far as the budget goes. Lights, movers, animation and bounce feedback all reach the scheduler this way.
   The cornell light step reaches 90% in 2 frames (16 with level periods alone). At V = 4
 the gate's 400-frame images match V = 0 (mean relL1 .1889 vs .1885) at about half the cascade cost on the
 gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
@@ -69,7 +70,7 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 | `field_asset.rs` | per-mesh fields baked ahead of time (KTX2 files), read as the scene's glb is |
 | `field_pool.rs` | the fields' pages resident on the GPU: those the clipmap's composite reads, in a pool of fixed size |
 | `snapper.rs`, `linker.rs` | probe placement on surfaces; parent links |
-| `solver.rs`, `lod.rs` | cascades (per dependency wave of level entries a trace-and-merge and a shade dispatch, all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
+| `solver.rs`, `lod.rs` | cascades (all levels traced in one dispatch and their hits shaded in one, then a merge per dependency wave of level entries; all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
 | `taa.rs` | temporal antialiasing: jittered primary visibility resolved with reprojection and a neighbourhood clip |
 | `flare.rs`, `flare/psf.rs` | lens glare: the view's samples convolved by FFT with a lens's point spread function, added before TAA |
 | `movers.rs` | object-space probes for moving objects |

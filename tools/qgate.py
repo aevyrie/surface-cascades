@@ -106,8 +106,8 @@ CYCLES_CACHE = os.path.expanduser("~/.cache/surface-rc/cycles")
 # --direct: the direct term alone (RC --vskip indirect: emission + direct light, no probes, near field or reflection
 # rays) against references of first-vertex light only (--ref-depth 1), for the shadow estimator
 DIRECT = {f"{v}-direct": VIEWS[v] + ["--vskip", "indirect"] for v in ["cornell", "test-room", "cove", "leak-closed", "cornell-glb", "test-room-glb"]}
-# frames each view renders before it is measured: enough for its light to converge at the scripted runs' fixed texel
-# budget (solver.rs TEXELS_PER_MS; tools/settle.py). Most views are within 0.001 relL1 of their 1200-frame result by
+# frames each view renders before it is measured: enough for its light to converge at the default work per frame
+# (solver.rs GI_QUALITY; tools/settle.py). Most views are within 0.001 relL1 of their 1200-frame result by
 # 400; the rooms with more bounce light take longer, gi-showcase's (lit mostly by bounced light) and the 0.9 furnace
 # longest.
 FRAMES = {**{v: 1200 for v in ["test-room", "window-room", "character-glb"]},

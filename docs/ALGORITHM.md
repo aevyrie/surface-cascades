@@ -217,8 +217,8 @@ of the resident ranked last if that ranks after it, by distance outside the view
 eye. An evicted cell stays known and takes a slot back when the view brings it up the ranking. The budget is CPU work, 4 ms a frame per worker thread at
 nominal costs (counted in cells, probes and bricks, so a camera path does the same work on a machine whatever its timing),
 which the snaps take first, then the clipmap's bricks a scroll took in (unfilled until then: the coarser levels
-answer there, Geometry), then its refinement; and GPU texels, the cascade budget
-(Scheduling and time), which a snapped probe's first update takes first. Under fast motion both go to the coarse levels, and
+answer there, Geometry), then its refinement; and GPU texels, half the probe updates' work per frame (Scheduling and
+time). Under fast motion both go to the coarse levels, and
 the fine ones fill in as the camera slows; a cell that leaves its window before its turn is never snapped. Scripted
 runs other than benchmarks snap every cell on the frame of the move. Each (stack, level) pair thus holds about (2K)² × surface density
 probes with the same texel count, so probe memory, the probe count the scheduler walks and the cascade passes grow
@@ -376,28 +376,39 @@ bounce with no pass of its own. The probes that merge those, and read them at th
 slice updates at its deadline only: its
 trace is deterministic, so refreshing unchanged inputs would repeat its last result.
 
-The periods count ticks of each level entry's own round-robin clock. The probe updates (cascade waves, irradiance,
-near field) have a fixed GPU time per frame, 6 ms: the measured time per texel (the passes' smoothed timings over
-the texels listed) converts it to a texel budget, and the entries' due work is admitted in order until it is spent.
-The passes also have a fixed cost (dispatches, barriers), so the measured time per texel grows as the budget
-shrinks; the budget therefore keeps at least half its nominal texels (2^16 at 6 ms, whose cost is about the fixed
-one). Below that the frame saves little, and slices so rarely updated that neighbouring probes hold light of
-different ages show as blocks at the probes' spacing.
-Fresh probes (cells that entered a window, probes newly in LOD range) and the texels a moving object reaches always
-run: fresh probes' seam codes and history are invalid until they trace, and other probes merge them. Probes needed again come
-next, finer levels first, as many whole probes as fit (the rest wait for the next frames), then the slices queued in the wake lists (each entry as many as its last wake list read
-back held; when they don't all fit, the entries share what is left in proportion to that, so a bounce building up
-moves through the coarse levels' far field as fast as through the fine levels), then each entry's periodic set due at its next tick, the entry that waited
-longest first. Budget left after the periodic sets raises the wake lists' limits, so queued slices are cut only
-under load; a cut slice waits for its next change or its periodic deadline.
-A periodic set runs whole or waits, and the clock ticks only when it runs, so under load an entry's periods stretch
-as a whole and the same slice of every probe still updates on the same tick; an entry that waited 32 frames runs
-over the budget. When everything due fits, the schedule is the nominal one. Level entries update top-down in dependency waves: an entry runs after the entry it merges
-into, and the entries of a wave (one per ring stack at most) share its dispatches. A wave runs as two kernels over
-the same texels: the interval trace and the merge, which store each texel's merged radiance and its one hit to shade;
-then the shading, where each workgroup gathers its texels with a hit onto consecutive invocations before it blends
-every texel into its history. Shading (direct light from the visibility cache, bounce from the probes' irradiance)
-then runs only on lanes that hit, and the trace's loops don't carry its registers. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
+The periods count ticks of each level entry's own round-robin clock. The probe updates do a fixed amount of work per
+frame, counted in cascade texels (`giQuality`: 2^17 at high, 3·2^15 at medium, 2^16 at low), whatever the scene, the
+camera or the time a frame takes; a near-field probe counts as its 64 rays. Every kind of update is taken from it, in
+this order, and every kind can be cut to what is left:
+- Probes in cells that entered a window. Their seam codes and history are invalid until they trace, and other probes
+  merge them, so they always run; the ring follow that snaps them (Probe rings) takes at most half the frame's work.
+- The texels a moving object reaches, up to 3/8 of the frame. They run by direction range, the same 8 directions of
+  every probe on the same frame, in turn: over their share, the time until an object's texels follow it grows.
+- Probes needed again and probes newly in LOD range (they hold older light), finer levels first, as many whole probes
+  as fit; the rest wait for the next frames.
+- The slices queued in the wake lists, after the near fields they bring: each entry as many as its last wake list read
+  back held; when they don't all fit, the entries share what is left in proportion to that, so a bounce building up
+  moves through the coarse levels' far field as fast as through the fine levels.
+- The entries' periodic sets, which keep three quarters of the frame from the kinds before them: while light
+  builds up everywhere, a sweep over the slices that waited longest brings it further per texel than running the
+  slices that changed last again and again. Each entry's part is in
+  proportion to its set, so under load every entry's periods stretch by the same factor. A set larger than its part
+  runs over several frames in an ordered dither of its probes' cells (`cell_phase`): any part of it is spread evenly
+  over space, so a lookup's eight probes hold the same mix of ages everywhere. The clock ticks when the set is done.
+
+Work left after the periodic sets raises the wake lists' limits, so queued slices are cut only under load; a cut slice
+waits for its next change or its periodic deadline. When everything due fits, the schedule is the nominal one. All of a frame's updates, of every level entry, run as
+one range of workgroups through three kernels, because a pass lasts until its slowest ray is done: one pass over all levels
+takes little longer than one over the longest rays. Only the sum over a texel's parents needs the levels in order, so
+- the trace runs on the whole range: each texel's interval, and which parent texels its merge reaches (the seams, stored
+  as bits), with its one hit to shade listed;
+- the shading runs on all listed hits, one per invocation: direct light from the visibility cache (the lights whose
+  cached factor is not 0), bounce from the probes' irradiance of the last frame;
+- the merge runs in dependency waves, top-down, an entry after the entry it merges into: it adds the parents' texels to
+  the texel's own, blends into the history and accounts the slices' changes, with no field reads.
+A slice both in the work list and in a wake list runs once, from the work list if its cell is new. A full update runs in chunks of 2^19
+texels, each through the three kernels, parents' texels first. A wake list's length is known on the GPU alone; its
+workgroups are dispatched for the most it may run, and those past its end stop at once. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
 clip.
 
 - **E7, temporal lag.** After a change, stale probes and history delay convergence. The step response is
@@ -699,7 +710,7 @@ energy than it emitted.
 
 - **Settling from load.** Each slice update adds one bounce, and the texel budget bounds how many slices update a
   frame, so after load or a room switch the light builds up over as many sweeps of the active texels as the scene
-  needs bounces. At the high setting's budget (2^17 texels a frame) gallery comes within 2% of its converged image in
+  needs bounces. At 2^17 texels a frame gallery comes within 2% of its converged image in
   240 frames, and the high-albedo stress cases take far longer: gi-showcase's cove (5.1M active texels) 3840,
   furnace-0.9 1920 (`--ghost settle`, `tools/settle.py`); the time scales with the budget. A candidate is an
   irradiance accelerator: each probe keeps its texels' hits (the probe nearest each hit and its direct light) and

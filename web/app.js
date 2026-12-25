@@ -289,7 +289,7 @@ function buildControls(cat, st) {
     choice('LOD hit bounce', 'lodHit', [['lod', 'Finest active level'], ['c0', 'Cascade 0 (stale far)']]);
     choice('Shadow quality', 'shadowQuality', [['high', 'High'], ['low', 'Low'], ['reference', 'Reference']], 'Direct-light shadows are traced on a pixel grid (high: 1 pixel in 16, low: 1 in 64; reference: every pixel), the other pixels taking their grid neighbours\' on the same surface.');
     choice('Contact detail', 'contactDetail', [['high', 'High'], ['medium', 'Medium']], 'Points per frame at which nearby geometry is traced for contact shadows. Medium: fewer, and softer contact shadows.');
-    choice('GI quality', 'giQuality', [['high', 'High (6 ms)'], ['medium', 'Medium (4 ms)'], ['low', 'Low (3 ms)']], 'Lower GI quality: cheaper per frame, same final lighting, but lighting takes longer to catch up after lights or objects change.');
+    choice('GI quality', 'giQuality', [['high', 'High'], ['medium', 'Medium'], ['low', 'Low']], 'Lower GI quality: cheaper per frame, same final lighting, but lighting takes longer to catch up after lights or objects change.');
   });
   section('Cascades &amp; near field', false, () => {
     toggle('Temporal reuse', 'history', 'Off: every frame from scratch (no cascade blend, no near-field history)');
