@@ -13,6 +13,7 @@
 // The pkg is loaded with a build id in its URLs (web/build.sh writes pkg/build-id.txt), so a browser can never pair a
 // cached old surface-rc.js with a new wasm (or the reverse), whatever cache headers the server sends.
 import { pipelineProgress } from './pipelines.js';
+import { compileEarly, fetchEarly, fetchPack } from './early.js';
 
 const BUILD = await fetch('./pkg/build-id.txt', { cache: 'no-store' }).then(r => r.ok ? r.text() : '').catch(() => '');
 const V = encodeURIComponent(BUILD.trim() || String(Date.now()));
@@ -39,15 +40,9 @@ pipelineProgress((done, total) => showStatus(done < total ? `compiling shaders (
 const cat = await fetch(`./pkg/catalog.json?v=${V}`).then(r => r.json()).catch(() => null);
 if (!cat) showStatus('error: no scene list (pkg/catalog.json); is the build complete?', true);
 
-// Why the renderer can't run here ('' when it can), asked once.
-const gpuMissing = (async () => {
-  if (!isSecureContext) return 'error: WebGPU needs a secure page (https or localhost), so the scene can\'t be shown.';
-  if (!navigator.gpu) return 'error: this browser has no WebGPU, so the scene can\'t be shown. A recent Chrome, Edge or Safari has it.';
-  try {
-    if (!await navigator.gpu.requestAdapter()) return 'error: WebGPU found no GPU it can use, so the scene can\'t be shown.';
-  } catch (e) { return 'error: WebGPU failed (' + e + '), so the scene can\'t be shown.'; }
-  return '';
-})();
+// Why the renderer can't run here ('' when it can, as far as the page can tell: a missing GPU is the renderer's to report)
+const gpuMissing = !isSecureContext ? 'error: WebGPU needs a secure page (https or localhost), so the scene can\'t be shown.'
+  : !navigator.gpu ? 'error: this browser has no WebGPU, so the scene can\'t be shown. A recent Chrome, Edge or Safari has it.' : '';
 
 // A host that doesn't serve .glb files gets each scene as base64 in JSON (`<html data-glb-json>`; files made by
 // web/glb_json.py): `<name>.glb.json` holds the base64 string, or {"parts": n} for a file split into
@@ -89,13 +84,19 @@ const init = () => ready ??= (async () => {
   await g.default({ module_or_path: `./pkg/surface-rc_bg.wasm?v=${V}` });
   wasm = g;
 })();
-// it downloads and compiles while the GPU check runs (a browser's first takes seconds); load() reports a failure
-if (isSecureContext && navigator.gpu) {
+// it downloads and compiles while the browser finds the GPU (its first time takes seconds); load() reports a failure
+if (!gpuMissing) {
   init().catch(() => {});
-  // the scene's file too, into the browser's cache, where the renderer's own request finds it
+  // with it the scene's file, its baked fields, and its pipelines unless a setting may change them (early.js)
   const key = params.get('scene') ?? defaults.get('scene') ?? cat?.default;
   const file = (cat?.scenes.find(s => s[0] === key)?.[2] ?? '').split('#')[0];
-  if (file.endsWith('.glb') && !('glbJson' in root.dataset)) fetch(`${root.dataset.assetBase ?? ''}/${file}`).catch(() => {});
+  const base = root.dataset.assetBase ?? '';
+  if (file.endsWith('.glb')) {
+    if (!('glbJson' in root.dataset)) fetchEarly(`${base}/${file}`);
+    fetchPack(`./pkg/scenes/${key}.fields?v=${V}`, base, 'assets/scenes/fields/');
+    const same = ['scene', 'ui', 'cam', 'room'];
+    if ([...params.keys(), ...defaults.keys()].every(k => same.includes(k))) compileEarly(`./pkg/scenes/${key}.json?v=${V}`).catch(() => {});
+  }
 }
 let loadN = -1;       // the latest load's number: its scene's state (`load`) is the one the panel shows
 // the setting goes to the renderer and the URL; the wasm export takes strings only
@@ -106,8 +107,7 @@ window.rc = { set: (k, v) => wasm?.rc_set(String(k), String(v)), state: () => wa
 // Load the scene of the current parameters: the page's defaults, then the URL's (but `ui`, which is the page's).
 async function load() {
   resetPanel();
-  const why = await gpuMissing;
-  if (why) { showStatus(why, true); return; }
+  if (gpuMissing) { showStatus(gpuMissing, true); return; }
   // after an error the renderer may have stopped (a panic ends the instance): a fresh page loads the scene
   if (wasm && $('status').classList.contains('err')) { location.search = params.toString(); return; }
   try { await init(); } catch (e) { showStatus('error: ' + e, true); return; }

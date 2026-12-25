@@ -67,6 +67,13 @@ pub fn rc_load(args: &str) -> u32 {
     crate::web_load(args.to_string())
 }
 
+/// Build a scene (`args` as rc_load's) and create the renderer's passes for it on whatever `navigator.gpu` is, without
+/// starting the app: web/record.mjs records the pipelines they make.
+#[wasm_bindgen]
+pub async fn rc_record(args: String) -> Result<(), JsValue> {
+    crate::web_record(&args).await.map_err(JsValue::from)
+}
+
 /// Scenes as JSON [[key, name, glTF scene spec], ...] with the default scene's key, and the debug view list
 /// [[key, name], ...]. Needs no GPU and no started app (web/build.sh writes it to pkg/catalog.json).
 #[wasm_bindgen]

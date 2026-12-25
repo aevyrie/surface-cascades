@@ -1138,6 +1138,17 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
 }
 
 impl Controls {
+    /// Primary visibility (FrameState::primary).
+    fn primary(&self, cfg: &ViewerConfig) -> u32 {
+        if self.primary_sdf { 1 } else if cfg.raster { 2 } else { 0 }
+    }
+
+    /// A frame's settings that choose the view's pipelines (ViewPasses::select_pipeline).
+    #[cfg(target_arch = "wasm32")]
+    pub fn frame_key(&self, cfg: &ViewerConfig) -> FrameState {
+        FrameState { debug: self.debug, refl: self.refl, primary: self.primary(cfg), ..Default::default() }
+    }
+
     /// A scene's initial controls: its camera and exposure, with the command line's overrides.
     pub fn new(cfg: &ViewerConfig) -> Self {
         ROOM.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1498,7 +1509,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.near_dist = 1.0;
     f.near_hist = c.near_hist;
     f.near_lv = 1;
-    f.primary = if c.primary_sdf { 1 } else if cfg.raster { 2 } else { 0 };
+    f.primary = c.primary(&cfg);
     f.lod = c.lod;
     f.lod_rr = c.lod_rr;
     f.lod_vis = c.lod_vis;

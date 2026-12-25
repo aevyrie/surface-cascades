@@ -434,15 +434,11 @@ fn web_load(query: String) -> u32 {
     let current = move || LOADS.load(Ordering::Relaxed) == n;
     wasm_bindgen_futures::spawn_local(async move {
         let args = parse_args(url_args(&query));
-        // the scene's glb, before scenes::find reads it
-        if let Some(path) = scenes::glb_path(&args.scene) {
-            let r = assets::web::prefetch_gltf(&web::asset_base(), std::path::Path::new(scenes::split_spec(path).0), &|s| web::status(s)).await;
-            if let Err(e) = r {
-                if current() {
-                    web::status(&format!("error: {e}"));
-                }
-                return;
+        if let Err(e) = web_fetch_glb(&args).await {
+            if current() {
+                web::status(&format!("error: {e}"));
             }
+            return;
         }
         if !current() {
             return;
@@ -459,22 +455,23 @@ fn web_load(query: String) -> u32 {
             return;
         }
         let planned = plan_scene(&args);
-        // the clipmap's baked fields (field_asset.rs), fetched as the glb was
-        if let sdf::SdfPlan::Fields(c) = &planned.plan {
-            let paths: Vec<_> = field_asset::paths(&c.srcs).into_iter().map(|p| std::path::Path::new("assets").join(p)).collect();
-            let r = assets::web::prefetch(&web::asset_base(), &paths, "baked fields", &|s| web::status(s)).await;
-            if let Err(e) = r {
-                if current() {
-                    web::status(&format!("error: {e} (`cargo run --release -- --bake-fields` bakes them)"));
-                }
-                return;
+        if let Err(e) = web_fetch_fields(&planned).await {
+            if current() {
+                web::status(&format!("error: {e}"));
             }
-            // a later load may have planned its own scene meanwhile
-            if !current() {
-                return;
-            }
+            return;
         }
-        let Some(mut b) = build_planned(&args, planned) else { return };
+        // a later load may have planned its own scene meanwhile
+        if !current() {
+            return;
+        }
+        let Some((scene, sdf)) = build_sdf(&args, planned) else { return };
+        // the browser hands over the GPU device, and starts compiling for it, between the synchronous steps
+        web::next_frame().await;
+        if !current() {
+            return;
+        }
+        let mut b = build_probes(&args, scene, sdf);
         assets::web::clear();
         b.cfg.load = n;
         if RUNNING.swap(true, Ordering::Relaxed) {
@@ -484,6 +481,40 @@ fn web_load(query: String) -> u32 {
         }
     });
     n
+}
+
+/// Fetch the scene's glb, which scenes::find reads.
+#[cfg(target_arch = "wasm32")]
+async fn web_fetch_glb(args: &Args) -> Result<(), String> {
+    let Some(path) = scenes::glb_path(&args.scene) else { return Ok(()) };
+    assets::web::prefetch_gltf(&web::asset_base(), std::path::Path::new(scenes::split_spec(path).0), &|s| web::status(s)).await
+}
+
+/// Fetch the clipmap's baked fields (field_asset.rs), which build_planned reads.
+#[cfg(target_arch = "wasm32")]
+async fn web_fetch_fields(planned: &Planned) -> Result<(), String> {
+    let sdf::SdfPlan::Fields(c) = &planned.plan else { return Ok(()) };
+    let paths: Vec<_> = field_asset::paths(&c.srcs).into_iter().map(|p| std::path::Path::new("assets").join(p)).collect();
+    let r = assets::web::prefetch(&web::asset_base(), &paths, "baked fields", &|s| web::status(s)).await;
+    r.map_err(|e| format!("{e} (`cargo run --release -- --bake-fields` bakes them)"))
+}
+
+/// Build the scene of `query` and create the renderer's passes for it, without the app (web::rc_record: the page's
+/// build runs this on a stand-in for WebGPU that records the pipelines).
+#[cfg(target_arch = "wasm32")]
+async fn web_record(query: &str) -> Result<(), String> {
+    shaders::init();
+    let args = parse_args(url_args(query));
+    web_fetch_glb(&args).await?;
+    let planned = plan_scene(&args);
+    web_fetch_fields(&planned).await?;
+    let b = build_planned(&args, planned).ok_or("no scene")?;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::BROWSER_WEBGPU, ..wgpu::InstanceDescriptor::new_without_display_handle() });
+    let adapter = instance.request_adapter(&Default::default()).await.map_err(|e| e.to_string())?;
+    let limits = adapter.limits().or_worse_values_from(&device_limits());
+    let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() }).await.map_err(|e| e.to_string())?;
+    render::passes(&device, &queue, &b.init, &viewer::Controls::new(&b.cfg).frame_key(&b.cfg));
+    Ok(())
 }
 
 /// WebGPU's default limits (what every WebGPU implementation offers without asking for more). Native runs are
@@ -552,6 +583,12 @@ fn plan_scene(args: &Args) -> Planned {
 /// Build a planned scene: its SDF (the clipmap's fields read, natively baked first where missing), probe rings and
 /// viewer configuration. None for `--bake-only`.
 fn build_planned(args: &Args, p: Planned) -> Option<loader::SceneBuild> {
+    let (scene, sdf) = build_sdf(args, p)?;
+    Some(build_probes(args, scene, sdf))
+}
+
+/// The planned scene and its distance field, from its baked per-mesh fields. None for `--bake-only`.
+fn build_sdf(args: &Args, p: Planned) -> Option<(scenes::Scene, sdf::SdfProvider)> {
     let Planned { scene, plan, root } = p;
     let bake_only = args.raw.iter().any(|a| a == "--bake-only");
     let sdf = match plan {
@@ -599,6 +636,11 @@ fn build_planned(args: &Args, p: Planned) -> Option<loader::SceneBuild> {
     if bake_only {
         return None; // debug: SDF bake (+ SDF_SLICES dumps) without opening a window
     }
+    Some((scene, sdf))
+}
+
+/// The scene with its probes placed on its surfaces.
+fn build_probes(args: &Args, scene: scenes::Scene, sdf: sdf::SdfProvider) -> loader::SceneBuild {
     let t0 = bevy::platform::time::Instant::now();
     // probe rings around the initial camera (rings.rs): snapped and linked
     // its stacks' boxes reach where their base spacing projects to the target footprint (at the output height)
@@ -632,7 +674,7 @@ fn build_planned(args: &Args, p: Planned) -> Option<loader::SceneBuild> {
     cfg.headless = scripted(args) && cfg!(not(target_arch = "wasm32"));
     // glTF scenes with animations: Bevy plays them, which poses the movers and the camera
     let anim = scene.mesh.as_ref().filter(|m| m.path.ends_with(".glb") && scenes::gltf_scene::animated()).map(|m| (m.path.to_string(), m.gltf_scene.map(String::from)));
-    Some(loader::SceneBuild { init, cfg, anim })
+    loader::SceneBuild { init, cfg, anim }
 }
 
 fn run(args: Args, scene: loader::SceneBuild) {
