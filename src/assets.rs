@@ -120,13 +120,13 @@ pub mod web {
         fetch_all(base_url, paths, true, what, status).await
     }
 
-    /// Fetch `paths` into FILES, 16 requests at a time. A path that fails is an error when `required`, else a warning.
+    /// Fetch `paths` into FILES, 128 requests at a time (small files: a round trip, not their bytes, is what each costs). A path that fails is an error when `required`, else a warning.
     async fn fetch_all(base_url: &str, paths: &[PathBuf], required: bool, what: &str, status: &dyn Fn(&str)) -> Result<(), String> {
         let url = |p: &Path| format!("{}/{}", base_url.trim_end_matches('/'), key(p));
         let n = paths.len();
         let win = web_sys::window().ok_or("no window")?;
         let mut done = 0;
-        for chunk in paths.chunks(16) {
+        for chunk in paths.chunks(128) {
             // start every request of the chunk, then wait for all (Promise.all)
             let arr = js_sys::Array::new();
             for p in chunk {

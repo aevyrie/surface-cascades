@@ -83,12 +83,20 @@ if ('glbJson' in root.dataset) glbFromJson();
 
 // ---- the wasm -------------------------------------------------------------------------------------------------------
 let wasm = null;      // its exports, once initialised
-let ready = null;     // the initialisation, started by the first load
+let ready = null;     // the initialisation
 const init = () => ready ??= (async () => {
   const g = await import(`./pkg/surface-rc.js?v=${V}`);
   await g.default({ module_or_path: `./pkg/surface-rc_bg.wasm?v=${V}` });
   wasm = g;
 })();
+// it downloads and compiles while the GPU check runs (a browser's first takes seconds); load() reports a failure
+if (isSecureContext && navigator.gpu) {
+  init().catch(() => {});
+  // the scene's file too, into the browser's cache, where the renderer's own request finds it
+  const key = params.get('scene') ?? defaults.get('scene') ?? cat?.default;
+  const file = (cat?.scenes.find(s => s[0] === key)?.[2] ?? '').split('#')[0];
+  if (file.endsWith('.glb') && !('glbJson' in root.dataset)) fetch(`${root.dataset.assetBase ?? ''}/${file}`).catch(() => {});
+}
 let loadN = -1;       // the latest load's number: its scene's state (`load`) is the one the panel shows
 // the setting goes to the renderer and the URL; the wasm export takes strings only
 const set = (k, v) => { wasm?.rc_set(String(k), String(v)); setParam(k, v); };
