@@ -655,8 +655,17 @@ impl Lod {
         self.marks.clear();
         self.marks.extend_from_slice(bits);
         for (g, &b) in self.grids.iter_mut().zip(bases) {
-            for (i, s) in (b as usize..).zip(&mut g.seen) {
-                *s = (bits[i / 16] >> (2 * (i % 16))) as u8 & 3;
+            g.seen.fill(0);
+            let (b, n) = (b as usize, g.seen.len());
+            for w in b / 16..(b + n).div_ceil(16) {
+                let mut m = bits[w];
+                while m != 0 {
+                    let i = m.trailing_zeros() as usize / 2;
+                    if let Some(s) = (16 * w + i).checked_sub(b).and_then(|k| g.seen.get_mut(k)) {
+                        *s = (m >> (2 * i)) as u8 & 3;
+                    }
+                    m &= !(3 << (2 * i));
+                }
             }
         }
         for i in 0..self.grids.len().saturating_sub(1) {
@@ -750,11 +759,12 @@ impl Lod {
                 } else {
                     base
                 };
+                let on_turn = |x: u32| if per.is_power_of_two() { x & (per - 1) == 0 } else { x % per == 0 };
                 for u in units {
                     // ticks since its last update
                     let age = clock.wrapping_sub(g.upd[u as usize]);
                     // deadline: its round-robin slot on the entry's clock, or overdue; once a tick
-                    if age != 0 && (per <= 1 || (u + clock) % per == 0 || age >= per) {
+                    if age != 0 && (age >= per || on_turn(u + clock)) {
                         d.tick.push(u << 2 | flags);
                     }
                 }
