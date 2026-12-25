@@ -88,7 +88,7 @@ struct Target {
     /// room for hits, vec4s and list entries (hit_shade.wgsl)
     hits: (u64, u64),
     lists: wgpu::Buffer,
-    /// the shadow edges' passes' bindings, their list of cells, and the second one's workgroups copied from it
+    /// the shadow marches' and edges' bindings, their list of cells, and the workgroups that march it copied from it
     bg_edge: wgpu::BindGroup,
     edges: wgpu::Buffer,
     edge_args: wgpu::Buffer,
@@ -144,8 +144,8 @@ pub struct ViewPasses {
     /// hit_shade.wgsl `HitU` of the near trace's and the reflections' hits
     near_hit_u: wgpu::Buffer,
     lobe_hit_u: wgpu::Buffer,
-    /// shadow edges (view.wgsl dl_edge_main, dl_refine_main) per B, compiled with its first G-buffer view pipeline
-    edge_pipe: [Option<[Pipe<wgpu::ComputePipeline>; 2]>; 2],
+    /// shadow edges (view.wgsl dl_edge_main) per B, compiled with its first G-buffer view pipeline
+    edge_pipe: [Option<Pipe<wgpu::ComputePipeline>>; 2],
     edge_layout: wgpu::BindGroupLayout,
     view_src: ViewSrc,
     view_key: (u32, u32, u8),
@@ -213,7 +213,7 @@ impl ViewPasses {
             ],
         );
         let trace_layout = layout(device, "view trace group1", &[uniform_entry(2), storage_entry(3, false), gtex(5), gtex(6), gtex(7), storage_entry(11, false), storage_entry(12, false)]);
-        // the shadow edges' passes: the view's bindings they use, and their list
+        // the marches' and the shadow edges' passes: the view's bindings they use, and the list of cells
         let edge_layout = layout(device, "shadow edges group1", &[uniform_entry(2), storage_entry(3, false), gtex(5), gtex(6), gtex(7), storage_entry(10, false)]);
         let ov_layout = layout(
             device,
@@ -316,7 +316,7 @@ impl ViewPasses {
             let half = source().contains("const REFL_HALF: bool = true;");
             let pipe = compute_pipeline(device, "view", move || if half { s().replace(SPEC_TRACE0, "const SPEC_TRACE: bool = false;") } else { s() }, &[&solver.g0_layout, &self.view_layout]);
             let s = source.clone();
-            let dl = compute_pipeline_entry(device, "direct light", move || s(), "dl_main", &[&solver.g0_layout, &self.view_layout]);
+            let dl = compute_pipeline_entry(device, "direct light", move || s(), "dl_main", &[&solver.g0_layout, &self.edge_layout]);
             let s = source.clone();
             let sp = half.then(|| compute_pipeline_entry(device, "reflections", move || s(), "spec_main", &[&solver.g0_layout, &self.trace_layout]));
             let s = source.clone();
@@ -330,11 +330,8 @@ impl ViewPasses {
                 ]);
             }
             if key.1 == 2 && self.edge_pipe[b as usize].is_none() {
-                let (s, s2) = (source.clone(), source.clone());
-                self.edge_pipe[b as usize] = Some([
-                    compute_pipeline_entry(device, "shadow edges", move || s(), "dl_edge_main", &[&solver.g0_layout, &self.edge_layout]),
-                    compute_pipeline_entry(device, "edge shadows", move || s2(), "dl_refine_main", &[&solver.g0_layout, &self.edge_layout]),
-                ]);
+                let s = source.clone();
+                self.edge_pipe[b as usize] = Some(compute_pipeline_entry(device, "shadow edges", move || s(), "dl_edge_main", &[&solver.g0_layout, &self.edge_layout]));
             }
             let layouts = [&solver.g0_layout, &self.trace_layout];
             self.near_pipe.entry((key.1, b)).or_insert_with(|| compute_pipeline_entry(device, "near trace", move || source(), "near_main", &layouts));
@@ -642,13 +639,13 @@ impl ViewPasses {
                 let s = self.shadow_q(f).0.max(1);
                 let marched = [t.res.x.div_ceil(s).div_ceil(8), t.res.y.div_ceil(s).div_ceil(8), 1];
                 let every = [t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1];
-                // between them, the cells that a shadow edge crosses are refined (dl_edge_main, dl_refine_main)
-                let edge = self.edge_pipe[b as usize].as_ref().and_then(|[a, b]| Some((a.get()?, b.get()?))).filter(|_| s > 1);
-                let mut passes = vec![("direct light", &dl, &t.bg_view[self.cur], marched)];
-                if let Some((find, march)) = &edge {
-                    enc.clear_buffer(&t.edges, 0, Some(16));
+                // between them, the cells that a shadow edge crosses are refined (dl_edge_main, then dl_main again)
+                let edge = self.edge_pipe[b as usize].as_ref().and_then(Pipe::get).filter(|_| s > 1);
+                enc.clear_buffer(&t.edges, 0, Some(16));
+                let mut passes = vec![("direct light", &dl, &t.bg_edge, marched)];
+                if let Some(find) = &edge {
                     passes.push(("shadow edges", find, &t.bg_edge, marched));
-                    passes.push(("edge shadows", march, &t.bg_edge, [0; 3]));
+                    passes.push(("edge shadows", &dl, &t.bg_edge, [0; 3]));
                 }
                 passes.push(("direct light fill", &fill, &t.bg_view[self.cur], every));
                 for (label, pipe, bg, n) in passes {
@@ -810,7 +807,7 @@ const SPEC_TRACE0: &str = "const SPEC_TRACE: bool = true;";
 /// share, the grid's points at most: above that the stride widens, Viewer::shadow_q; 130,000 is stride 4 at 1920x1080).
 /// The pixels on a grid of that stride march their shadow factors, every pixel takes its grid cell's marched corners'
 /// on the same surface (view.wgsl dl_fill_main), and cells that a shadow edge crosses are marched per pixel
-/// (dl_refine_main); reference marches every pixel. Lights whose unshadowed share of a pixel's direct light is at most
+/// (dl_main); reference marches every pixel. Lights whose unshadowed share of a pixel's direct light is at most
 /// the weak share over the lights' number take the probes' factors (view.wgsl dl_march). The setting also takes a
 /// stride (1-8), used as it is, for the default share.
 pub const SHADOW_QUALITY: [(&str, u32, f32, u32); 3] = [("high", 4, 0.05, 130_000), ("low", 8, 0.05, 130_000), ("reference", 1, 0.05, u32::MAX)];

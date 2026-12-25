@@ -47,7 +47,7 @@ fn list_hits(k: u32, n: u32, points: u32, most: u32) {
 }
 fn near_hits() -> u32 { return 5u * ((clamp(vu.near.y, 1u, 16u) + 3u) / 4u); }
 
-// Shadow edges (dl_edge_main, dl_refine_main): how many grid cells are listed, dl_refine_main's workgroups (x, y, z),
+// Shadow edges (dl_edge_main, dl_main): how many grid cells are listed, the workgroups that march them (x, y, z),
 // then per cell its grid index and its lights to march
 @group(1) @binding(10) var<storage, read_write> edges: array<atomic<u32>>;
 
@@ -798,7 +798,7 @@ fn dl_fac_at(px: vec2u) -> vec2u {
   let k = 3u * npx() + 4u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (r.y * ((w + s - 1u) / s) + r.x);
   return vec2u(k, k + 1u);
 }
-// The refined samples (dl_refine_main), after the grid's entries: sample t's two entries, laid out as the grid's. The
+// The refined samples (dl_main), after the grid's entries: sample t's two entries, laid out as the grid's. The
 // entry before them holds the samples' step q.
 fn dl_grid() -> vec2u { return (vec2u(frame.res) + dl_stride() - 1u) / dl_stride(); }
 fn dl_refined_at(t: u32) -> u32 {
@@ -955,7 +955,7 @@ fn lit_rect(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
   let clear = min(re / max(ca, .1), .5 * D);
   return Lit(frame.rects[4u * i + 3u].xyz, f, l, D - clear, re * sqrt(ca) / D);
 }
-// A marched pixel's lights, those of mask (dl_main, dl_refine_main), into g_dl_f: every light's factor times its plane share, 8 bits each; returns the
+// A marched pixel's lights, those of mask (dl_main), into g_dl_f: every light's factor times its plane share, 8 bits each; returns the
 // lights that reach p. A light proved blocked (for the pixel's whole tile, tile_light_main, or by the probes,
 // vis_blocked) keeps factor 0; one proved clear for the whole tile has its plane share. The weak ones of the rest
 // take the probes'. A light is weak whose unshadowed irradiance at the pixel is at most weak_share / N of that of
@@ -1061,16 +1061,35 @@ fn dl_march(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32, split: bo
   return known;
 }
 // the marched pixels' factors, dispatched over the grid
+// What it marches: every pixel of the grid while the list of cells to refine is empty, else those cells' samples
 @compute @workgroup_size(8, 8)
-fn dl_main(@builtin(global_invocation_id) gid: vec3u) {
-  let px = gid.xy * dl_stride(); let res = frame.res;
-  if (f32(px.x) >= res.x || f32(px.y) >= res.y) { return; }
+fn dl_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let cells = atomicLoad(&edges[0]); let refine = cells > 0u; let res = frame.res;
+  var px = gid.xy * dl_stride(); var mask = ALL_SLOTS; var k = vec2u(0u);
+  if (refine) {
+    let t = 64u * wid.x + li; let room = dl_room();
+    var q = 1u; for (; q < (dl_stride() + 1u) / 2u; q++) { let m = dl_side(q); if (cells * m * m <= room) { break; } }
+    if (t == 0u) { hist[dl_refined_at(0u) - 1u] = vec4f(f32(q), 0., 0., 0.); }
+    let m = dl_side(q); let e = t / (m * m);
+    if (e >= cells || (e + 1u) * m * m > room) { return; }
+    let c = atomicLoad(&edges[4u + 2u * e]); mask = atomicLoad(&edges[5u + 2u * e]);
+    let r = t % (m * m); let gw = dl_grid().x; px = vec2u(c % gw, c / gw) * dl_stride() + vec2u(r % m, r / m) * q;
+    k = vec2u(0u, 1u) + dl_refined_at(t);
+  }
+  if (any(vec2f(px) >= res)) { return; }
+  if (!refine) { k = dl_fac_at(px); }
   let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
   g_di = px.y * u32(res.x) + px.x;
   let hit = primary_hit(frame.eye.xyz, rd, vec2i(px));
-  let k = dl_fac_at(px);
-  if (!hit.ok) { hist[k.y] = vec4f(0.); return; }
-  g_dl_f = Words(); let known = dl_march(px, hit.p, hit.n, ALL_SLOTS, vu.dl.x, true);
+  if (!hit.ok) { if (!refine) { hist[k.y] = vec4f(0.); } return; }
+  g_dl_f = Words(); var known = 0u;
+  if (refine) {   // the other lights keep the corners' mean
+    let C = dl_corners(px, hit.p, hit.n, 0u);
+    for (var b = (C.m.x | C.m.y | C.m.z | C.m.w) & ~mask; b != 0u; b &= b - 1u) {
+      let i = firstTrailingBit(b); let f = dl_corner_fac(C, i); if (f >= 0.) { dl_put(i, f); known |= 1u << i; }
+    }
+  }
+  known |= dl_march(px, hit.p, hit.n, mask, select(vu.dl.x, 0., refine), !refine);
   dl_store(k, known);
 }
 fn dl_store(k: vec2u, known: u32) {
@@ -1082,7 +1101,7 @@ fn dl_store(k: vec2u, known: u32) {
 // may cross are refined. dl_edge_main lists each cell whose 4x4 corners (its own and those around them, as an edge's faint
 // rim reaches into cells whose own corners agree) have factors for a light that differ by more than DL_EDGE, and each
 // whose own corners lie on different surfaces (a contact shadow along the crease can be thinner than a cell), where that
-// can make more than DL_EDGE_LUM of the light there, with those lights; dl_refine_main marches them at samples q pixels
+// can make more than DL_EDGE_LUM of the light there, with those lights; dl_main then marches them at samples q pixels
 // apart in the listed cells (the other lights keep the corners' mean), and the fill takes such a cell's samples for its
 // corners. q is 1, every pixel, unless that takes more than DL_REFINE_MAX samples: then the least that fits, for every
 // listed cell alike, up to 2x2 samples a cell: a softer edge. So the cost is bounded at any resolution. (Cells that don't
@@ -1142,26 +1161,6 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
   // the workgroups for every pixel of the cells, or for all the room
   atomicMax(&edges[1], (min((e + 1u) * s * s, dl_room()) + 63u) / 64u); atomicStore(&edges[2], 1u); atomicStore(&edges[3], 1u);
   let k = dl_fac_at(c0).y; var h = bitcast<vec4u>(hist[k]); h.z = e + 1u; hist[k] = bitcast<vec4f>(h);
-}
-@compute @workgroup_size(64)
-fn dl_refine_main(@builtin(global_invocation_id) gid: vec3u) {
-  let t = gid.x; let cells = atomicLoad(&edges[0]); let room = dl_room();
-  var q = 1u; for (; q < (dl_stride() + 1u) / 2u; q++) { let m = dl_side(q); if (cells * m * m <= room) { break; } }
-  if (t == 0u) { hist[dl_refined_at(0u) - 1u] = vec4f(f32(q), 0., 0., 0.); }
-  let m = dl_side(q); let e = t / (m * m);
-  if (e >= cells || (e + 1u) * m * m > room) { return; }
-  let c = atomicLoad(&edges[4u + 2u * e]); let mask = atomicLoad(&edges[5u + 2u * e]);
-  let r = t % (m * m); let gw = dl_grid().x; let px = vec2u(c % gw, c / gw) * dl_stride() + vec2u(r % m, r / m) * q;
-  let res = frame.res; if (any(vec2f(px) >= res)) { return; }
-  let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
-  g_di = px.y * u32(res.x) + px.x;
-  let hit = primary_hit(frame.eye.xyz, rd, vec2i(px)); if (!hit.ok) { return; }
-  let C = dl_corners(px, hit.p, hit.n, 0u); g_dl_f = Words(); var known = 0u;
-  for (var b = (C.m.x | C.m.y | C.m.z | C.m.w) & ~mask; b != 0u; b &= b - 1u) {
-    let i = firstTrailingBit(b); let f = dl_corner_fac(C, i); if (f >= 0.) { dl_put(i, f); known |= 1u << i; }
-  }
-  known |= dl_march(px, hit.p, hit.n, mask, 0., false);
-  let k = dl_refined_at(t); dl_store(vec2u(k, k + 1u), known);
 }
 // the light through them, dispatched over every pixel
 @compute @workgroup_size(8, 8)

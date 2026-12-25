@@ -630,7 +630,7 @@ passes the cells such an edge may cross are refined. `dl_edge_main` lists, with 
 corners (its own and those around them: an edge's faint rim reaches into cells whose own corners agree) have factors for a
 light that differ by more than 0.35, and each whose own corners lie on different surfaces (a contact shadow along the crease
 can be thinner than a cell), where that can make more than 3% of the direct light there; not lights weak enough to take
-the probes' factors (below), which both the grid and its cells do. `dl_refine_main` marches these
+the probes' factors (below), which both the grid and its cells do. `dl_main`, run again, marches these
 lights at the listed cells' own pixels, with one cone each where the grid's marches split a penumbra's; the other lights
 keep the corners' mean. The tile's proofs are used where the pixel's ray starts inside the tile's ball. The fill then
 takes such a cell's samples in place of its corners. At most 131,072 samples are marched: where every pixel of the listed
