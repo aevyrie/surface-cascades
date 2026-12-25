@@ -15,7 +15,7 @@
 // voxel of theirs comes within the band, so no point within the band less half a voxel diagonal. Without a mover
 // slot, the movers are bounded by their spheres, and by the cap where the page says none is within it.
 // Dense samples (binding 12, R16Float): per level the static distance at every fourth voxel, centre (4j + 2)·h_L,
-// texel j - 2·o_L (level L at z = DENSE·L). A static read starts there: its trilinear read v is within m of the
+// texel j mod DENSE (level L at z = (DENSE + 1)·L, its first layer again after the last; the sampler repeats in x, y). A static read starts there: its trilinear read v is within m of the
 // distance (1-Lipschitz: a corner sample differs by at most its distance from p, and the weighted sum of those is at
 // most the root of the weighted sum of their squares), so |v| - m with v's sign bounds it. m reaches 3.5 voxels, so
 // a read takes the page and the dense sample together (neither address depends on the other): an empty page gives
@@ -77,7 +77,9 @@ fn clip_dense(L: i32, p: vec3f, s: ptr<function, f32>) -> f32 {
   let c = su.clip_lv[L]; let hd = 4. * c.x; let n = su.clip_dense.w;
   let g = p / hd - .5 - .25 * c.yzw; let gc = clamp(g, vec3f(0.), vec3f(n - 1.));
   let t = fract(gc);
-  let v = textureSampleLevel(sdf_dense, sdf_samp, (gc + vec3f(0., 0., f32(L) * n) + .5) * su.clip_dense.xyz, 0.).r;
+  // texels: j mod n, the two a read lies between always neighbours
+  let w = .25 * c.yzw; var q = gc + w - n * floor(w / n); if (q.z >= n) { q.z -= n; }
+  let v = textureSampleLevel(sdf_dense, sdf_samp, (q + vec3f(0., 0., f32(L) * (n + 1.)) + .5) * su.clip_dense.xyz, 0.).r;
   *s = select(-1., 1., v > 0.);
   return abs(v) - hd * (sqrt(dot(t, 1. - t)) + length(g - gc));
 }

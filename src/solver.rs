@@ -567,6 +567,9 @@ impl Solver {
         );
         let sdf_samp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sdf"),
+            // the clipmap's dense samples are stored toroidally (sdf_clip.wgsl clip_dense)
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()

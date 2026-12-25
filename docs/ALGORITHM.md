@@ -69,7 +69,9 @@ once, slots included; until it is classified and given a slot its page reads unf
 the next coarser level, whose window holds the point too, so a lookup always meets a filled brick (the coarsest
 level's are classified on the frame they enter). Slots go to the waiting bricks coarsest level first, and within a
 level in order of their distance from the view frustum (0 inside it); with none free, a brick takes the slot of the
-resident brick that comes last in that order (the finest level's farthest), if that comes after it. Lowering the cap
+resident brick that comes last in that order (the finest level's farthest), if that comes after it. Interactive
+frames spread that search over 16 frames and the exchange it finds over the next ones, 256 slots a frame at most, and
+move one level's window a frame; other runs do it whole each frame. Lowering the cap
 evicts the same way, and a coarse level's detail is never given up for a finer one's. Primary visibility is
 exact: the raster G-buffer for meshes, moving ones drawn from their own triangles at the current pose, skinned ones
 skinned in the vertex stage (analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A pixel's surface point
