@@ -1811,13 +1811,14 @@ fn auto_shot(
 /// tools/converge.py compares them.
 /// Stability modes dump HOLD_N consecutive frames (<prefix>_01..) after the GHOST_N0 frames, with no step: `hold`
 /// keeps animation time frozen (`hold=<n>`: from frame n instead, e.g. while GI settles), `step=<ms>` advances it by that much per frame (a fixed frame rate, independent of
-/// how long frames take). tools/flicker.py measures their frame-to-frame change.
+/// how long frames take). tools/flicker.py measures their frame-to-frame change. The run ends with the perf table
+/// (PERF_TRACE: means over its second half).
 /// `settle` measures how GI settles from load: frames n = 15·2^j up to SETTLE_N / 2 (<prefix>_s<n>.f16), then conv_0..3
 /// from SETTLE_N on, with no step; tools/settle.py finds when it comes within 2% of them.
 const GHOST_N0: u32 = 400;
 const SETTLE_N: u32 = 7680;
 const HOLD_N: i64 = 32;
-fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, mut exit: MessageWriter<AppExit>) {
+fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, perf: Res<PerfRes>, shared: Res<SharedFrame>, diags: Res<DiagnosticsStore>, mut exit: MessageWriter<AppExit>) {
     let Some(spec) = &cfg.opts.ghost else { return };
     let (mode, prefix) = spec.split_once(':').unwrap_or_else(|| panic!("--ghost needs cam:<prefix> or light:<prefix>"));
     *n += 1;
@@ -1859,6 +1860,7 @@ fn ghost_test(mut n: Local<u32>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>
             shared.0.lock().unwrap().capture_now.push(format!("{prefix}_{k:02}.f16"));
         }
         if k > HOLD_N + 30 && shared.0.lock().unwrap().capture_now.is_empty() {
+            print_perf(&cfg, &perf, &shared, &diags);
             exit.write(AppExit::Success);
         } else if k >= HOLD_N + 400 {
             eprintln!("ghost: captures not read back 400 frames after the last one");

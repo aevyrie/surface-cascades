@@ -177,7 +177,8 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   (gi-showcase). `tools/converge.py <prefix>` reports the error above the noise floor and the fraction of the step
   reached 1–32 frames after it. `hold`, `hold=<frame>` and `pan=<deg>` dump 32 consecutive frames
   instead: the camera still from frame 400 or the given frame (GI settling), or turning that many degrees a frame
-  (frame-to-frame stability).
+  (frame-to-frame stability); `step=<ms>` advances the animation by that much a frame. These end with the perf table
+  (with `PERF_TRACE`, each pass's mean over the run's second half: the cost of a frame with objects moving).
 
 ## Measuring quality
 - GPU work runs in slots machine-wide through gpuq (Scripted runs): timed runs hold exclusive slots, so GPU timings
