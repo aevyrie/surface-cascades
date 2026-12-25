@@ -577,10 +577,10 @@ counts, as factor 0); a light below a corner's horizon or too faint there is unk
 reaches a pixel though no corner knows it (a sliver beside an edge, the last rows of the screen, whose cells have
 corners outside it) takes its factor from the probes, as probe-ray hits do (below); on a moving rigid object, or where
 no probe covers the pixel, it is unshadowed. The grid is the same every frame.
-A light whose unshadowed irradiance at a grid pixel is at most 5% / N of that of the N lights reaching it and not
-proved blocked takes its shadow factor from the probes, as probe-ray hits do (below), instead of a march. Together such
-lights make at most 5% of what those lights can give, so their coarser shadows can move the pixel's direct light by no
-more than that.
+A light whose unshadowed irradiance at a grid pixel is at most 5% / N of that of the N lights reaching it takes its
+shadow factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of
+what the N can give, so their coarser shadows can move the pixel's direct light by no more than that. Lights proved
+blocked count too: otherwise the choice, and with it the light's shadow, would change from one tile to the next.
 
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
 quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every

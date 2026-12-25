@@ -938,7 +938,7 @@ fn lit_rect(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
 // lights that reach p. A light proved blocked (for the pixel's whole tile, tile_light_main, or by the probes,
 // vis_blocked) keeps factor 0; one proved clear for the whole tile has its plane share. The weak ones of the rest
 // take the probes'. A light is weak whose unshadowed irradiance at the pixel is at most DL_WEAK / N of that of
-// all N lights reaching it and not proved blocked: together such lights make at most DL_WEAK of what these can give, so
+// all N lights reaching it (proved blocked or not, so that no proof's edge shows): together at most DL_WEAK of that, so
 // the probes' coarser shadow can move it by no more than that (DL_WEAK is the shadow quality setting's). The rest are
 // marched: one loop over the lights and each one's cones (soft_shadow: the main cone, then the sub-cones of a split), one cone per pass, so all
 // share one call site of the march and a lane that splits marches its sub-cones while the others march their next
@@ -970,11 +970,11 @@ fn dl_march(px: vec2u, p: vec3f, n: vec3f) -> u32 {
   for (var m = slots; m != 0u; m &= m - 1u) {
     let i = firstTrailingBit(m); let b = 1u << i; let L = dl_lit(i, p, n, ro);
     if (L.s <= 0.) { continue; }
-    known |= b;
-    if ((tm.z & b) == 0u && !vis_blocked(vw, i, dl_moved(i))) { open |= b; tot += dl_lum(L); }
+    known |= b; tot += dl_lum(L);
+    if ((tm.z & b) == 0u && !vis_blocked(vw, i, dl_moved(i))) { open |= b; }
   }
   // the factors known without a march
-  let weak = vu.dl.x * tot / f32(max(countOneBits(open), 1u)); var wk = 0u; var todo = 0u;
+  let weak = vu.dl.x * tot / f32(max(countOneBits(known), 1u)); var wk = 0u; var todo = 0u;
   for (var m = open; m != 0u; m &= m - 1u) {
     let i = firstTrailingBit(m); let b = 1u << i; let L = dl_lit(i, p, n, ro);
     if ((tm.x & b) != 0u || (VSKIP & select(2u, 1u, i == 8u)) != 0u) { dl_put(i, plane_share(lift, L.tmax, n, L.l, L.tan_a)); }
