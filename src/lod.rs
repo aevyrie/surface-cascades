@@ -125,14 +125,34 @@ const CHUNK: usize = 8;
 /// the field's reach past the triangles, with margin.
 const MOVED_TOL: f32 = 0.01;
 
+/// The directions within `half` of `ax`.
+#[derive(Clone, Copy)]
+struct Cone {
+    ax: [f32; 3],
+    half: f32,
+    sin: f32,
+    cos: f32,
+}
+
+impl Cone {
+    fn new(ax: [f32; 3], half: f32) -> Self {
+        Cone { ax, half, sin: half.sin(), cos: half.cos() }
+    }
+    /// whether it holds a direction within `lim` of `u` (sl, cl: lim's sine and cosine)
+    fn near(&self, u: [f32; 3], lim: f32, sl: f32, cl: f32) -> bool {
+        let ax = self.ax;
+        self.half + lim >= std::f32::consts::PI || ax[0] * u[0] + ax[1] * u[1] + ax[2] * u[2] >= self.cos * cl - self.sin * sl
+    }
+}
+
 /// A level's rays as cascade.wgsl traces them (thin rays, CASC_CONE 0): per texel (row-major, slice u holding texels
 /// [u span, (u + 1) span)) its direction; per slice and per sub-unit the cone holding their directions.
 struct Shell {
     start: f32,
     end: f32,
     dirs: Vec<[f32; 3]>,
-    cones: Vec<([f32; 3], f32)>,
-    sub_cones: Vec<([f32; 3], f32)>,
+    cones: Vec<Cone>,
+    sub_cones: Vec<Cone>,
 }
 
 /// Octahedral map (common.wgsl oct_dec): e in [-1, 1]² -> unit direction.
@@ -335,10 +355,10 @@ impl Lod {
                 let m = sl.iter().fold([0.0; 3], |a, w| [a[0] + w[0], a[1] + w[1], a[2] + w[2]]);
                 let l = dot(m, m).sqrt();
                 if l < 1e-3 * sl.len() as f32 {
-                    return ([0.0, 0.0, 1.0], std::f32::consts::PI);
+                    return Cone::new([0.0, 0.0, 1.0], std::f32::consts::PI);
                 }
                 let ax = [m[0] / l, m[1] / l, m[2] / l];
-                (ax, sl.iter().map(|w| dot(ax, *w).clamp(-1.0, 1.0).acos()).fold(0.0, f32::max) + 1e-4)
+                Cone::new(ax, sl.iter().map(|w| dot(ax, *w).clamp(-1.0, 1.0).acos()).fold(0.0, f32::max) + 1e-4)
             };
             let cones = dirs.chunks(span).map(cone).collect();
             let sub_cones = dirs.chunks(SUB_TEXELS as usize).map(cone).collect();
@@ -366,8 +386,6 @@ impl Lod {
         let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let axpy = |a: [f32; 3], w: [f32; 3], t: f32| [a[0] - w[0] * t, a[1] - w[1] * t, a[2] - w[2] * t];
-        // whether a cone (axis, half-angle) holds a direction within lim of un
-        let near_cone = |(ax, half): ([f32; 3], f32), un: [f32; 3], lim: f32| half + lim >= pi || dot(ax, un) >= (half + lim).cos();
         for g in &mut self.grids {
             let Some(sh) = &g.shell else { continue };
             let upl = g.upl as usize;
@@ -417,6 +435,7 @@ impl Lod {
                                 }
                                 // the angle about the centre's direction within which a ray can pass within rr of it
                                 let lim = if d > rr { (rr / d).asin() } else { pi };
+                                let (sl, cl) = lim.sin_cos();
                                 let un = if d > 0.0 { [v[0] / d, v[1] / d, v[2] / d] } else { [0.0, 0.0, 1.0] };
                                 // the ray over [start, end] meets the sphere and the box (slabs)
                                 let test = |j: usize| {
@@ -441,11 +460,11 @@ impl Lod {
                                     t0 <= t1
                                 };
                                 for su in 0..upl {
-                                    if !near_cone(sh.cones[su], un, lim) {
+                                    if !sh.cones[su].near(un, lim, sl, cl) {
                                         continue;
                                     }
                                     for b in su * sps..(su + 1) * sps {
-                                        if g.sub_forced[b0 + b] != stamp && near_cone(sh.sub_cones[b], un, lim) && (b * nt..(b + 1) * nt).any(test) {
+                                        if g.sub_forced[b0 + b] != stamp && sh.sub_cones[b].near(un, lim, sl, cl) && (b * nt..(b + 1) * nt).any(test) {
                                             g.sub_forced[b0 + b] = stamp;
                                             g.owed[k] = true;
                                         }
