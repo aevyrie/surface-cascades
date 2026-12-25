@@ -374,17 +374,23 @@ let hudMore = !small;
 $('hud').onclick = () => { hudMore = !hudMore; };
 const esc = s => String(s).replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[ch]);
 function hudHtml(st) {
-  const gpu = st.passes.length ? `<div><b>${st.gpuTotal.toFixed(2)}</b><small>GPU ms</small></div>` : '';
+  const gpu = st.passes.length ? `<div><b>${st.gpuFrame.toFixed(2)}</b><small>GPU ms</small></div>` : '';
+  // the page's one thread: the app's update, extraction and rendering (perf.rs), without the browser's own work
+  const cpu = Object.fromEntries(st.cpu), cpuMs = (cpu.main ?? 0) + (cpu.sync ?? 0) + (cpu.render ?? 0);
   let h = `<div class="stats"><div><b>${st.fps.toFixed(0)}</b><small>fps</small></div>`
-    + `<div><b>${st.frameMs.toFixed(1)}</b><small>CPU ms</small></div>${gpu}<span class="res">${st.res[0]}×${st.res[1]}</span></div>`;
+    + `<div><b>${cpuMs.toFixed(1)}</b><small>CPU ms</small></div>${gpu}<span class="res">${st.res[0]}×${st.res[1]}</span></div>`;
   if (!hudMore) return h;
   h += `<div class="more">`;
   if (st.passes.length) {
     const max = Math.max(...st.passes.map(p => p[1]), 1e-3);
     h += `<h4>GPU passes</h4><table>`;
     for (const [l, ms] of st.passes) h += `<tr><td>${esc(l)}</td><td class="bar"><i style="width:${(100 * ms / max).toFixed(0)}%"></i></td><td>${ms.toFixed(3)}</td></tr>`;
-    h += `<tr class="tot"><td>total</td><td></td><td>${st.gpuTotal.toFixed(3)}</td></tr></table>`;
+    h += `<tr class="tot"><td>total</td><td></td><td>${st.gpuTotal.toFixed(3)}</td></tr>`
+      + `<tr class="tot"><td>whole frame</td><td></td><td>${st.gpuFrame.toFixed(3)}</td></tr></table>`;
   } else h += `<div class="note">GPU timestamps unavailable (WebGPU 'timestamp-query' not exposed)</div>`;
+  h += `<h4>CPU</h4><table>`;
+  for (const [l, ms] of st.cpu) h += `<tr><td>${esc(l)}</td><td class="bar"><i style="width:${Math.min(100, 100 * ms / Math.max(cpuMs, 1e-3)).toFixed(0)}%"></i></td><td>${ms.toFixed(3)}</td></tr>`;
+  h += `</table>`;
   h += `<h4>Cascades</h4><table><tr><th>#</th><th>spacing</th><th>dirs</th><th>probes</th><th>rays</th></tr>`;
   let tot = 0;
   st.cascades.forEach((c, i) => { tot += c.rays; h += `<tr><td>${i}</td><td>${c.s.toFixed(4)}</td><td>${c.dirs}</td><td>${c.probes}</td><td>${c.rays}</td></tr>`; });

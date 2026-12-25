@@ -599,6 +599,10 @@ pub const DEBUG_VIEWS: [&str; 9] = [
     "near-field occlusion (hits within d0)",
 ];
 
+/// Controls::sway: radians, metres
+const SWAY_TURN: f32 = 0.6;
+const SWAY_SLIDE: f32 = 1.0;
+
 /// UI toggles (the checkboxes/sliders of index.html) and orbit camera.
 /// near-field history length (frames) by default; the neighbourhood clamp in near_indirect keeps it from ghosting
 pub const NEAR_HIST_DEFAULT: u32 = 31;
@@ -624,6 +628,9 @@ pub struct Controls {
     pub flare_fireflies: bool,
     /// temporal antialiasing (key A in orbit mode, `taa`)
     pub taa: bool,
+    /// scripted camera motion (setting `sway`): the period in s of a turn of ±SWAY_TURN and a slide of ±SWAY_SLIDE about
+    /// the camera's own pose (0: still)
+    pub sway: f32,
     pub probes: i32,
     /// probe overlay coloured by update age (Shift+P, `probeAge`)
     pub probe_age: bool,
@@ -725,7 +732,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "cascades": cfg.cascades.iter().map(|ci| serde_json::json!({"s": ci.s, "dirs": ci.r * ci.r, "probes": ci.n,
             "rays": ci.n as u64 * (ci.r * ci.r) as u64})).collect::<Vec<_>>(),
         "passes": passes.iter().map(|(_, l, ms)| serde_json::json!([l, ms])).collect::<Vec<_>>(),
-        "gpuTotal": p.total_ms, "timer": p.samples > 0,
+        "gpuTotal": p.total_ms, "gpuFrame": p.frame_ms, "cpu": &p.cpu, "timer": p.samples > 0,
         "ref": {"spp": p.ref_samples, "res": p.ref_res, "paths": p.ref_paths, "err": p.ref_err},
         "fly": c.fly, "speed": c.speed,
         "rooms": crate::scenes::camera_presets().iter().map(|r| r.0).collect::<Vec<_>>(),
@@ -800,6 +807,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
                 ms => Some(ms.parse().unwrap_or(c.last_time)),
             }
         }
+        "sway" => match f() { Some(x) => c.sway = x.max(0.0), None => return false },
         "probes" => match v.parse::<i32>() { Ok(x) => c.probes = x.clamp(-1, cfg.levels as i32 - 1), Err(_) => return false },
         "probeAge" | "probe-age" => c.probe_age = matches!(v, "1" | "on" | "true"),
         "debug" => match DEBUG_KEYS.iter().position(|k| *k == v).or_else(|| v.parse::<usize>().ok().filter(|&i| i < DEBUG_VIEWS.len())) {
@@ -1100,6 +1108,9 @@ impl Plugin for ViewerPlugin {
             .insert_resource(self.frame.clone())
             .insert_resource(PerfRes(self.perf.clone()))
             .add_systems(Startup, setup)
+            // the main world's CPU time (perf.rs)
+            .add_systems(First, (|p: Res<PerfRes>| crate::perf::main_start(&p.0)).before(bevy::time::TimeSystems))
+            .add_systems(Last, |p: Res<PerfRes>| crate::perf::main_end(&p.0))
             // while a scene is loaded (loader.rs installs and removes its ViewerConfig and Controls)
             .add_systems(
                 Update,
@@ -1115,7 +1126,8 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
     if let Some(secs) = cfg.opts.bench {
         commands.insert_resource(Bench::new(secs, &cfg.opts.bench_path));
     }
-    commands.spawn(Camera2d);
+    // it only shows the output image and text: nothing to antialias
+    commands.spawn((Camera2d, Msaa::Off));
     commands.spawn((
         OutputNode,
         ImageNode::default(),
@@ -1160,6 +1172,7 @@ impl Controls {
             flare_blades: 3,
             flare_fireflies: false,
             taa: true,
+            sway: 0.0,
             probes: o.probes.unwrap_or(-1),
             probe_age: false,
             debug: o.debug.unwrap_or(0),
@@ -1462,6 +1475,13 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     // a glTF scene's animated camera, when it is the current preset, takes the camera node's pose instead (finish_frame)
     let (eye, rt, up, fw) = match &bench {
         Some(b) if b.run_ms > -WARM_MS => b.basis,
+        _ if c.sway > 0.0 => {
+            let w = std::f32::consts::TAU * (c.last_time / 1e3 / c.sway as f64).fract() as f32;
+            let (eye, r, _, _) = c.basis();
+            let d = -dir_of(c.yaw + SWAY_TURN * w.sin(), c.pitch);
+            let rt = d.cross(Vec3::Y).normalize();
+            (eye + r * SWAY_SLIDE * (2.0 * w).sin(), rt, rt.cross(d), d)
+        }
         _ => c.basis(),
     };
     let mut f = shared.0.lock().unwrap();
@@ -1521,6 +1541,9 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.overlay_col = Vec3::from_array(PROBE_COLORS[lvl]);
 }
 
+/// seconds between updates of the HUD and of the page's snapshot (the page polls as often, web/app.js)
+const HUD_S: f64 = 0.25;
+
 fn hud(
     c: Res<Controls>,
     cfg: Res<ViewerConfig>,
@@ -1528,10 +1551,17 @@ fn hud(
     shared: Res<SharedFrame>,
     diags: Res<DiagnosticsStore>,
     mut text: Single<(&mut Text, &mut Visibility), With<HudText>>,
+    mut last: Local<Option<bevy::platform::time::Instant>>,
 ) {
-    *text.1 = if c.hud { Visibility::Inherited } else { Visibility::Hidden };
+    text.1.set_if_neq(if c.hud { Visibility::Inherited } else { Visibility::Hidden });
+    // the snapshot and the text a few times a second (writing and laying out the text costs more than the rest of the
+    // app's update)
+    if last.is_some_and(|t| t.elapsed().as_secs_f64() < HUD_S) {
+        return;
+    }
+    *last = Some(bevy::platform::time::Instant::now());
     {
-        // UI snapshot for the web page (controls + stats), a few times a second
+        // UI snapshot for the web page (controls + stats)
         let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
         let ft = diags.get(&FrameTimeDiagnosticsPlugin::FRAME_TIME).and_then(|d| d.smoothed()).unwrap_or(0.0);
         let res = shared.0.lock().unwrap().res;
@@ -1628,7 +1658,12 @@ fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &
     let res = shared.0.lock().unwrap().res;
     let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
     let p = perf.0.lock().unwrap();
-    println!("PERF {} {}x{} fps {:.1} gpu_total_ms {:.3} gpu_span_ms {:.3}", cfg.scene_name, res.x, res.y, fps, p.total_ms, p.span_ms);
+    println!("PERF {} {}x{} fps {:.1} gpu_total_ms {:.3} gpu_span_ms {:.3} gpu_frame_ms {:.3}", cfg.scene_name, res.x, res.y, fps, p.total_ms, p.span_ms, p.frame_ms);
+    if crate::render::TIMING.load(std::sync::atomic::Ordering::Relaxed) {
+        println!("PERF pacing: live (--timing), one frame in flight");
+    } else if cfg.headless {
+        println!("PERF pacing: the CPU waits for each frame's GPU work (fps is CPU + GPU time in series; --timing paces as the live app)");
+    }
     if crate::gpu_util::perf_serial() {
         println!("PERF mode serial: each timed pass ran alone (PERF_SERIAL)");
     } else {
@@ -1640,16 +1675,20 @@ fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &
             println!("TRACE  {l:<16} {a:>8.3} {b:>8.3}");
         }
     }
-    let stats = p.run_stats();
+    // PERF_TRACE, --timing: every pass and CPU section over the run's second half (its first is the solution's
+    // convergence), or a shot script's step (a pass occurring twice in a frame: #1)
+    let stats = p.run_stats(if cfg.opts.shot.as_ref().is_some_and(|s| s.ends_with(".shots")) { 0.0 } else { 0.5 });
     if stats.is_empty() {
         for ((_, label), ms) in &p.passes {
             println!("PERF   {label:<12} {ms:>8.3} ms");
         }
+        for (label, ms) in &p.cpu {
+            println!("PERF cpu  {label:<12} {ms:>8.3} ms");
+        }
     }
-    // PERF_TRACE: every pass's mean and p95 over the run's second half (a pass occurring twice in a frame: #1)
-    for (label, nth, mean, p95, n) in &stats {
-        let l = if *nth > 0 { format!("{label} #{nth}") } else { label.clone() };
-        println!("PERF   {l:<20} mean {mean:>8.3} ms  p95 {p95:>8.3} ms  frames {n}");
+    for s in &stats {
+        let l = if s.nth > 0 { format!("{} #{}", s.label, s.nth) } else { s.label.clone() };
+        println!("PERF   {l:<20} mean {:>8.3} ms  p95 {:>8.3} ms  worst {:>8.3} ms  frames {}", s.mean, s.p95, s.worst, s.frames);
     }
     if let Some(e) = p.ref_err {
         println!("PERF reference {} spp ({}x{}): relL1 {:.4} MRE {:.4} MAE {:.4} RMSE {:.4} gradL1 {:.4} ratio {:.4} (at {} spp)", p.ref_samples, p.ref_res[0], p.ref_res[1], e[0], e[1], e[2], e[3], e[5], e[6], e[4]);
@@ -1659,15 +1698,18 @@ fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &
 }
 
 /// A shot script (`--shot <file>.shots`): one scene load, then a list of shots taken in order. Each line is
-/// `<frames> <out.png | -> [key=value ...]`: apply the settings (runtime settings, as URL parameters; `REF_FILE=path`
+/// `<frames | seconds, as in 30s> <out.png | -> [key=value ...]`: apply the settings (runtime settings, as URL parameters; `REF_FILE=path`
 /// loads another reference image), run that many frames, save the output (`-`: none), and print `SHOT <out>` and the
 /// perf table. Frames count from the previous shot, so a shot that changes only what is displayed (a debug view,
 /// the reference) needs a few frames, and one that changes the solution (probes, bounce) needs it to reconverge.
 #[derive(Default)]
 pub struct ShotScript {
-    steps: Vec<(u32, String, Vec<(String, String)>)>,
+    /// (frames, seconds, output, settings); seconds 0: the frames count
+    steps: Vec<(u32, f64, String, Vec<(String, String)>)>,
     i: usize,
     n: u32,
+    /// when the step's frames began
+    t0: Option<bevy::platform::time::Instant>,
     /// 0 = apply the step's settings, 1 = running its frames, 2 = waiting for its capture
     phase: u8,
 }
@@ -1677,13 +1719,18 @@ fn shot_script(s: &mut ShotScript, file: &str, cfg: &ViewerConfig, perf: &PerfRe
         let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("--shot {file}: {e}"));
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             let mut w = line.split_whitespace();
-            let frames = w.next().and_then(|f| f.parse().ok()).unwrap_or_else(|| panic!("{file}: '{line}' needs <frames> <out>"));
+            let len = w.next().unwrap_or_default();
+            let len = match len.strip_suffix('s') {
+                Some(s) => s.parse().ok().map(|s| (1, s)),
+                None => len.parse().ok().map(|n| (n, 0.0)),
+            };
+            let (frames, secs) = len.unwrap_or_else(|| panic!("{file}: '{line}' needs <frames> <out>"));
             let out = w.next().unwrap_or_else(|| panic!("{file}: '{line}' needs <frames> <out>")).to_string();
             let sets = w.map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).unwrap_or_else(|| panic!("{file}: '{kv}' is not key=value"))).collect();
-            s.steps.push((frames, out, sets));
+            s.steps.push((frames, secs, out, sets));
         }
     }
-    let Some((frames, out, sets)) = s.steps.get(s.i) else {
+    let Some((frames, secs, out, sets)) = s.steps.get(s.i) else {
         exit.write(AppExit::Success);
         return;
     };
@@ -1698,11 +1745,15 @@ fn shot_script(s: &mut ShotScript, file: &str, cfg: &ViewerConfig, perf: &PerfRe
                     SETTINGS_QUEUE.lock().unwrap().push((k.clone(), v.clone()));
                 }
             }
-            (s.n, s.phase) = (0, 1);
+            // --timing: the step's own statistics
+            if let Some(run) = perf.0.lock().unwrap().run.as_mut() {
+                run.clear();
+            }
+            (s.n, s.phase, s.t0) = (0, 1, Some(bevy::platform::time::Instant::now()));
         }
         1 => {
             s.n += 1;
-            if s.n >= (*frames).max(1) {
+            if s.n >= (*frames).max(1) && s.t0.is_none_or(|t| t.elapsed().as_secs_f64() >= *secs) {
                 if out != "-" {
                     shared.0.lock().unwrap().capture = Some(out.clone());
                 }
@@ -2081,7 +2132,7 @@ fn finish_bench(b: &Bench, cfg: &ViewerConfig, log: &[Vec<(String, f64)>], res: 
     let over = log.iter().filter(|f| tot_of(f) > 16.7).count();
     println!("BENCH   GPU frames over 16.7 ms: {over} of {}", log.len());
     for &i in idx.iter().take(3) {
-        let parts: Vec<String> = log[i].iter().filter(|(k, v)| k != "total" && *v > 0.3).map(|(k, v)| format!("{k} {v:.1}")).collect();
+        let parts: Vec<String> = log[i].iter().filter(|(k, v)| k != "total" && k != "frame" && *v > 0.3).map(|(k, v)| format!("{k} {v:.1}")).collect();
         println!("BENCH   slow frame #{i}: {:.2} ms = {}", tot_of(&log[i]), parts.join(", "));
     }
     // BENCH_FRAMES=<file>: every measured frame, for frame-time charts: per GPU frame its passes (summed over a frame's

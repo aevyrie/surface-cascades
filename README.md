@@ -128,8 +128,11 @@ history length.
 
 ## Scripted runs
 `--shot out.png --frames N` renders N frames, saves a screenshot, prints `PERF` lines with per-pass GPU ms, and
-exits. With `PERF_TRACE` set, each pass's line is its mean and p95 over the run's second half (every pass label
-seen, so an in-process A/B prints both sides), and `TRACE` lines give the last timed frame's pass timeline. Passes
+exits. `gpu_total_ms` is the sum of the timed passes; `gpu_frame_ms` the whole frame on the GPU, including the copies and
+Bevy's own passes that no pass time counts. `cpu` lines are the frame's CPU sections (`src/perf.rs` lists them).
+With `PERF_TRACE` or `--timing`, each line is a mean, p95 and worst over the run's second half (in a `.shots` script, over
+the step), with the CPU sections and the frame interval; every pass label seen is listed, so an in-process A/B prints
+both sides. With `PERF_TRACE`, `TRACE` lines give the last timed frame's pass timeline. Passes
 that share no resource may overlap on the GPU (the `TRACE` timeline shows it), and each one's time then includes the
 other's work; `PERF_SERIAL=1` runs every timed pass alone, so each line is that pass's own cost (frames take longer:
 use it for accounting, not for frame times). The `PERF mode` line says which mode a run used.
@@ -137,6 +140,13 @@ The `PERF conditions` line (`BENCH conditions` for `--bench`) gives the machine'
 worst over its slots: the load average against the CPU count, the GPU's use by others just before, and the power
 source (`load 4.1/10, GPU 12% busy, ac`). It ends `NOT COMPARABLE` when the load was above the CPU count or the Mac ran
 on battery (the GPU can then run at a fraction of its speed): that run's times don't compare with others'.
+`--timing` paces a scripted run as the live app: one frame in flight (the CPU prepares the next frame while the GPU runs
+this one, so the frame interval is the slower of the two), and a camera move's CPU work spread over frames. Without it a
+`--shot` run waits for the GPU every frame, which makes its images repeatable and its frame interval the sum of CPU and
+GPU time. Don't compare images from `--timing` runs.
+In a `.shots` script, a step given in seconds (`30s - freeze=0 sway=6`) runs that long: with `freeze=0` the scene's
+animation runs, and `sway=<s>` turns and slides the camera about its pose with that period, so `--timing` runs measure
+frames with things moving.
 Scripted runs (`--frames`, `--shot`, `--bench`, `--ghost`) ignore input and open without taking focus. They render headless at 1280×800 (`--headless-res WxH` sets another size) and fail after 120 s without a completed
 frame (`--watchdog s`; time spent waiting for the GPU doesn't count).
 A shot to be set beside a Cycles render takes `--flare 0`: Cycles renders have no lens glare, so with it the bright
@@ -149,7 +159,7 @@ pipelines first, then take a slot before their first frame's GPU work and releas
 idle, whenever the next frame might not fit (10 s into the slot, less two of its longest frames). A long run is a
 series of slots, and its frames don't depend on where they end: the app's clock leaves out the waits, so benchmark
 paths and frame intervals are as without the queue. The run prints `gpu slot: <s>, <n> frames` per slot. Timed runs
-(`--bench`, `PERF_TRACE`) take exclusive slots, which run alone; `--shot` renders take shared ones, which a few runs
+(`--bench`, `--timing`, `PERF_TRACE`) take exclusive slots, which run alone; `--shot` renders take shared ones, which a few runs
 use at once (`GPUQ_CLASS=exclusive` or `shared` overrides it). The queue shows each run by `--label <name>`, default
 `<scene> timing` or `<scene> render`. Interactive runs are reported to gpuq as GPU use outside the queue.
 `SURFACE_RC_GPUQ=off` runs without it, for machines without gpuq (CI); runs under the old lock (`lockf` on

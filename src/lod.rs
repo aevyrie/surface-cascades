@@ -45,8 +45,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
-/// a probe counts as needed if stamped within HOLD frames of the newest stamp read back (covers the 2×2 pixel
-/// rotation; measured in the readback's own frames, so readback latency doesn't matter)
+/// a probe counts as needed if stamped within HOLD frames of the newest stamp the CPU had read back when the marks were
+/// taken (covers the 2×2 pixel rotation; readback latency lengthens it by a few frames)
 const HOLD: u32 = 16;
 /// latency target: a slice whose inputs changed updates within this many frames (cascade.wgsl LATENCY; the solver
 /// keeps LATENCY + 1 wake lists)
@@ -91,8 +91,9 @@ pub struct LodGrid {
     act_stamp: Vec<i32>,
     par_stamp: Vec<i32>,
     last_act: Vec<i32>,
-    /// latest contribution stamps (LOD frame + 1): direct, bounce; and whether the probe counted as needed last frame
-    seen: Vec<[u32; 2]>,
+    /// whether a direct (bit 0) or bounce (bit 1) stamp of the probe, or of one it is a linker parent of, is within HOLD
+    /// frames of the newest (apply_marks); and whether the probe counted as needed last frame
+    seen: Vec<u8>,
     was_need: Vec<bool>,
     /// slices per probe; per slice the LOD frame of its last update
     upl: u32,
@@ -101,8 +102,11 @@ pub struct LodGrid {
     /// (SUB_TEXELS texels; sub_pp per probe) of its rays
     near_forced: Vec<u32>,
     sub_forced: Vec<u32>,
-    /// per sub-unit the LOD frame + 1 it last ran (listed alone or in its slice): a move after it is still owed
+    /// per sub-unit the LOD frame + 1 it last ran (listed alone or in its slice), kept while its probe is `owed`: a move
+    /// after it is still owed
     sub_done: Vec<u32>,
+    /// per probe whether a moving object reached one of its sub-units that may not have run since
+    owed: Vec<bool>,
     sub_pp: u32,
     /// texels per slice (set_shells), and per probe whether it became needed again and waits for the budget
     ut: u32,
@@ -121,14 +125,34 @@ const CHUNK: usize = 8;
 /// the field's reach past the triangles, with margin.
 const MOVED_TOL: f32 = 0.01;
 
+/// The directions within `half` of `ax`.
+#[derive(Clone, Copy)]
+struct Cone {
+    ax: [f32; 3],
+    half: f32,
+    sin: f32,
+    cos: f32,
+}
+
+impl Cone {
+    fn new(ax: [f32; 3], half: f32) -> Self {
+        Cone { ax, half, sin: half.sin(), cos: half.cos() }
+    }
+    /// whether it holds a direction within `lim` of `u` (sl, cl: lim's sine and cosine)
+    fn near(&self, u: [f32; 3], lim: f32, sl: f32, cl: f32) -> bool {
+        let ax = self.ax;
+        self.half + lim >= std::f32::consts::PI || ax[0] * u[0] + ax[1] * u[1] + ax[2] * u[2] >= self.cos * cl - self.sin * sl
+    }
+}
+
 /// A level's rays as cascade.wgsl traces them (thin rays, CASC_CONE 0): per texel (row-major, slice u holding texels
 /// [u span, (u + 1) span)) its direction; per slice and per sub-unit the cone holding their directions.
 struct Shell {
     start: f32,
     end: f32,
     dirs: Vec<[f32; 3]>,
-    cones: Vec<([f32; 3], f32)>,
-    sub_cones: Vec<([f32; 3], f32)>,
+    cones: Vec<Cone>,
+    sub_cones: Vec<Cone>,
 }
 
 /// Octahedral map (common.wgsl oct_dec): e in [-1, 1]² -> unit direction.
@@ -178,6 +202,8 @@ pub struct Lod {
     last_r: f32,
     /// newest stamp in the latest readback (0 = none yet: everything counts as needed)
     ref_stamp: u32,
+    /// the marks `seen` was built from (empty: build it from the next)
+    marks: Vec<u32>,
     /// per entry: its round-robin clock (ticks when its periodic set is admitted) and the LOD frame of its last tick
     clock: Vec<u32>,
     last_tick: Vec<u32>,
@@ -242,13 +268,14 @@ impl Lod {
                     act_stamp: vec![-9; n],
                     par_stamp: vec![-9; n],
                     last_act: vec![-9; n],
-                    seen: vec![[0; 2]; n],
+                    seen: vec![0; n],
                     was_need: vec![true; n],
                     upl,
                     upd: vec![0; n * upl as usize],
                     near_forced: vec![0; n],
                     sub_forced: vec![],
                     sub_done: vec![],
+                    owed: vec![false; n],
                     ut: SLICE,
                     pend: vec![false; n],
                     sub_pp: 0,
@@ -267,7 +294,7 @@ impl Lod {
                 children[*p].push(e);
             }
         }
-        Self { grids, nls, parent, children, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, clock: vec![0; n], last_tick: vec![0; n], wake_dem: vec![0; n] }
+        Self { grids, nls, parent, children, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], clock: vec![0; n], last_tick: vec![0; n], wake_dem: vec![0; n] }
     }
 
     /// Probe rings: the parent links of entry e's slots in `ks` changed (`links`: all of its links).
@@ -282,6 +309,7 @@ impl Lod {
             par => *par = Some(links.iter().flat_map(|l| l.idx).collect()),
         }
         self.last_cam = None;
+        self.marks.clear();
     }
 
     /// Probe rings: entry e's window moved (rings.rs). New positions and grid origin; the slots in
@@ -299,16 +327,18 @@ impl Lod {
             g.act_stamp[k] = -9;
             g.par_stamp[k] = -9;
             g.last_act[k] = -9;
-            g.seen[k] = [0; 2];
+            g.seen[k] = 0;
             g.was_need[k] = true;
             g.upd[k * upl..(k + 1) * upl].fill(0);
             g.near_forced[k] = 0;
             let spp = g.sub_pp as usize;
             g.sub_forced[k * spp..(k + 1) * spp].fill(0);
             g.sub_done[k * spp..(k + 1) * spp].fill(0);
+            g.owed[k] = false;
             g.pend[k] = false;
         }
         self.last_cam = None;
+        self.marks.clear();
     }
 
     /// Per entry its interval [start, end) and octahedral resolution r (solver.rs CascadeInfo), for `mark_moved`.
@@ -325,10 +355,10 @@ impl Lod {
                 let m = sl.iter().fold([0.0; 3], |a, w| [a[0] + w[0], a[1] + w[1], a[2] + w[2]]);
                 let l = dot(m, m).sqrt();
                 if l < 1e-3 * sl.len() as f32 {
-                    return ([0.0, 0.0, 1.0], std::f32::consts::PI);
+                    return Cone::new([0.0, 0.0, 1.0], std::f32::consts::PI);
                 }
                 let ax = [m[0] / l, m[1] / l, m[2] / l];
-                (ax, sl.iter().map(|w| dot(ax, *w).clamp(-1.0, 1.0).acos()).fold(0.0, f32::max) + 1e-4)
+                Cone::new(ax, sl.iter().map(|w| dot(ax, *w).clamp(-1.0, 1.0).acos()).fold(0.0, f32::max) + 1e-4)
             };
             let cones = dirs.chunks(span).map(cone).collect();
             let sub_cones = dirs.chunks(SUB_TEXELS as usize).map(cone).collect();
@@ -356,8 +386,6 @@ impl Lod {
         let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let axpy = |a: [f32; 3], w: [f32; 3], t: f32| [a[0] - w[0] * t, a[1] - w[1] * t, a[2] - w[2] * t];
-        // whether a cone (axis, half-angle) holds a direction within lim of un
-        let near_cone = |(ax, half): ([f32; 3], f32), un: [f32; 3], lim: f32| half + lim >= pi || dot(ax, un) >= (half + lim).cos();
         for g in &mut self.grids {
             let Some(sh) = &g.shell else { continue };
             let upl = g.upl as usize;
@@ -407,6 +435,7 @@ impl Lod {
                                 }
                                 // the angle about the centre's direction within which a ray can pass within rr of it
                                 let lim = if d > rr { (rr / d).asin() } else { pi };
+                                let (sl, cl) = lim.sin_cos();
                                 let un = if d > 0.0 { [v[0] / d, v[1] / d, v[2] / d] } else { [0.0, 0.0, 1.0] };
                                 // the ray over [start, end] meets the sphere and the box (slabs)
                                 let test = |j: usize| {
@@ -431,12 +460,13 @@ impl Lod {
                                     t0 <= t1
                                 };
                                 for su in 0..upl {
-                                    if !near_cone(sh.cones[su], un, lim) {
+                                    if !sh.cones[su].near(un, lim, sl, cl) {
                                         continue;
                                     }
                                     for b in su * sps..(su + 1) * sps {
-                                        if g.sub_forced[b0 + b] != stamp && near_cone(sh.sub_cones[b], un, lim) && (b * nt..(b + 1) * nt).any(test) {
+                                        if g.sub_forced[b0 + b] != stamp && sh.sub_cones[b].near(un, lim, sl, cl) && (b * nt..(b + 1) * nt).any(test) {
                                             g.sub_forced[b0 + b] = stamp;
+                                            g.owed[k] = true;
                                         }
                                     }
                                 }
@@ -534,22 +564,27 @@ impl Lod {
         }
     }
 
-    /// Fold read-back stamps in (4 per probe by global probe index), then spread the contribution stamps to linker
-    /// parents. After the probes' words: per level entry the slices its wake list's slot queued (wake_dem).
-    pub fn apply_marks(&mut self, stamps: &[u32], bases: &[u32], n_probes: u32) {
-        let pr = &stamps[..(4 * n_probes as usize).min(stamps.len())];
-        for (d, &c) in self.wake_dem.iter_mut().zip(&stamps[pr.len()..]) {
+    /// The stamps older than this no longer count as needing their probe (the horizon need_bits.wgsl compares with).
+    pub fn horizon(&self) -> u32 {
+        self.ref_stamp.saturating_sub(HOLD)
+    }
+
+    /// Take the read-back marks (need_bits.wgsl: 2 bits per probe by global probe index, then the newest stamp), spread
+    /// to linker parents. After them: per level entry the slices its wake list's slot queued (wake_dem).
+    pub fn apply_marks(&mut self, words: &[u32], bases: &[u32], n_probes: u32) {
+        let (bits, rest) = words.split_at(mark_words(n_probes) as usize - 1);
+        self.ref_stamp = self.ref_stamp.max(rest[0]);
+        for (d, &c) in self.wake_dem.iter_mut().zip(&rest[1..]) {
             *d = c;
         }
-        // a probe's words 0-2 (word 3 is the light visibility cache)
-        let newest = pr.chunks(4).map(|p| p.iter().take(3).copied().max().unwrap_or(0)).max().unwrap_or(0);
-        self.ref_stamp = self.ref_stamp.max(newest);
-        for (i, g) in self.grids.iter_mut().enumerate() {
-            let b = bases[i] as usize;
-            for (k, s) in g.seen.iter_mut().enumerate() {
-                for c in 0..2 {
-                    s[c] = s[c].max(pr.get(4 * (b + k) + c).copied().unwrap_or(0));
-                }
+        if self.marks == bits {
+            return;
+        }
+        self.marks.clear();
+        self.marks.extend_from_slice(bits);
+        for (g, &b) in self.grids.iter_mut().zip(bases) {
+            for (i, s) in (b as usize..).zip(&mut g.seen) {
+                *s = (bits[i / 16] >> (2 * (i % 16))) as u8 & 3;
             }
         }
         for i in 0..self.grids.len().saturating_sub(1) {
@@ -558,13 +593,12 @@ impl Lod {
             let (c, p) = (&lo[i], &mut hi[0]);
             let Some(par) = &c.par else { continue };
             for (k, &s) in c.seen.iter().enumerate() {
-                if s[0] == 0 && s[1] == 0 {
+                if s == 0 {
                     continue;
                 }
                 for &pk in &par[k * 8..k * 8 + 8] {
                     if pk >= 0 {
-                        let q = &mut p.seen[pk as usize];
-                        *q = [q[0].max(s[0]), q[1].max(s[1])];
+                        p.seen[pk as usize] |= s;
                     }
                 }
             }
@@ -578,7 +612,6 @@ impl Lod {
         let frame = self.frame;
         self.frame = self.frame.wrapping_add(1);
         let stamp = frame + 1;
-        let horizon = self.ref_stamp.saturating_sub(HOLD);
         let n = self.grids.len();
         // Per entry, by class: Run, always listed (fresh probes; the sub-units a moving object reached and the near
         // fields it reached, in slices not otherwise listed); Pend, probes needed again; Tick, the periodic set due at
@@ -605,8 +638,8 @@ impl Lod {
             for t in 0..g.n_act {
                 let (f, k) = (g.flags[t], g.act[t]);
                 let sn = g.seen[k as usize];
-                let direct = vis == 0 || self.ref_stamp == 0 || sn[0] > horizon;
-                let need = direct || sn[1] > horizon;
+                let direct = vis == 0 || self.ref_stamp == 0 || sn & 1 != 0;
+                let need = direct || sn & 2 != 0;
                 let woke = need && !g.was_need[k as usize];
                 g.was_need[k as usize] = need;
                 g.n_need += need as usize;
@@ -621,8 +654,16 @@ impl Lod {
                     g.pend[k as usize] = true;
                 }
                 let moved_near = g.near_forced[k as usize] == stamp;
+                if g.owed[k as usize] {
+                    let r = (k * spp) as usize..((k + 1) * spp) as usize;
+                    g.owed[k as usize] = g.sub_forced[r.clone()].iter().zip(&g.sub_done[r]).any(|(f, d)| f > d);
+                }
+                let owed = g.owed[k as usize];
                 // the sub-units of slice u a moving object reached since they last ran, on this frame's phase
                 let moved = |g: &LodGrid, u: u32, out: &mut Vec<u32>| {
+                    if !owed {
+                        return;
+                    }
                     for b in u * sps..(u + 1) * sps {
                         if g.sub_forced[b as usize] > g.sub_done[b as usize] && (b % spp + frame) % lag == 0 {
                             out.push(b << 2 | flags);
@@ -761,7 +802,9 @@ impl Lod {
             for &e in sl.iter() {
                 let u = e >> 2;
                 g.upd[u as usize] = clock;
-                g.sub_done[(u * sps) as usize..((u + 1) * sps) as usize].fill(stamp);
+                if g.owed[(u / g.upl) as usize] {
+                    g.sub_done[(u * sps) as usize..((u + 1) * sps) as usize].fill(stamp);
+                }
             }
             for &e in sb.iter() {
                 g.sub_done[(e >> 2) as usize] = stamp;
@@ -827,11 +870,16 @@ impl Lod {
     }
 }
 
-/// Ring of staging buffers that read the contribution stamps back without stalling (a copy is skipped while every
+/// Words of the marks need_bits.wgsl writes for n probes: 16 probes to a word, then the newest stamp.
+pub fn mark_words(n: u32) -> u32 {
+    n.div_ceil(16) + 1
+}
+
+/// Ring of staging buffers that read the contribution marks back without stalling (a copy is skipped while every
 /// slot is in flight).
 pub struct NeedReadback {
     slots: Vec<(wgpu::Buffer, Arc<AtomicU8>)>,
-    /// bytes of stamps, then of extra words (copy_extra) after them
+    /// bytes of marks, then of extra words (copy_extra) after them
     size: u64,
     extra: u64,
     /// copy this frame (set by the solver when contribution scheduling is on)
@@ -844,7 +892,7 @@ const MAPPING: u8 = 2;
 const MAPPED: u8 = 3;
 
 impl NeedReadback {
-    /// `n` stamp words, then `extra` words (copy_extra).
+    /// `n` mark words (the last the newest stamp), then `extra` words (copy_extra).
     pub fn new(device: &wgpu::Device, n: u32, extra: u32) -> Self {
         let (size, extra) = (n as u64 * 4, extra as u64 * 4);
         let slots = (0..3)
@@ -861,12 +909,13 @@ impl NeedReadback {
         Self { slots, size, extra, want: false }
     }
 
-    /// Copy the stamps from `src` into a free slot, if any (its extra words cleared); returns the slot for copy_extra.
-    pub fn copy(&self, enc: &mut wgpu::CommandEncoder, src: &wgpu::Buffer) -> Option<usize> {
-        if !self.want {
-            return None;
-        }
-        let s = self.slots.iter().position(|(_, st)| st.load(Ordering::Acquire) == FREE)?;
+    /// The slot this frame's marks can go to, if any is free and they are wanted.
+    pub fn free(&self) -> Option<usize> {
+        self.slots.iter().position(|(_, st)| st.load(Ordering::Acquire) == FREE).filter(|_| self.want)
+    }
+
+    /// Copy the marks from `src` into free slot `s` (its extra words cleared, for copy_extra).
+    pub fn copy(&self, enc: &mut wgpu::CommandEncoder, s: usize, src: &wgpu::Buffer) {
         let (b, st) = &self.slots[s];
         if self.size > 0 {
             enc.copy_buffer_to_buffer(src, 0, b, 0, self.size);
@@ -875,7 +924,6 @@ impl NeedReadback {
             enc.clear_buffer(b, self.size, Some(self.extra));
         }
         st.store(COPIED, Ordering::Release);
-        Some(s)
     }
 
     /// Copy the extra words from `src` at byte `offset` into the slot `copy` returned, later in the same encoder.
@@ -895,7 +943,7 @@ impl NeedReadback {
         }
     }
 
-    /// The newest mapped stamps (by their stamp words), with the extra words after them, if any (older mapped slots
+    /// The newest mapped marks (by their newest stamp), with the extra words after them, if any (older mapped slots
     /// are released).
     pub fn take(&mut self) -> Option<Vec<u32>> {
         let mut out = None;
@@ -905,8 +953,8 @@ impl NeedReadback {
             }
             if let Ok(v) = b.slice(..).get_mapped_range() {
                 let s: Vec<u32> = bytemuck::cast_slice(&v).to_vec();
-                let n = self.size as usize / 4;
-                if out.as_ref().is_none_or(|o: &Vec<u32>| s[..n].iter().max() > o[..n].iter().max()) {
+                let newest = self.size as usize / 4 - 1;
+                if out.as_ref().is_none_or(|o: &Vec<u32>| s[newest] > o[newest]) {
                     out = Some(s);
                 }
             }
@@ -989,6 +1037,40 @@ mod tests {
             assert_eq!(w.seg[1].1, slices, "two slices a probe");
             assert_eq!(lod.grids[1].pend.iter().filter(|&&p| p).count(), left);
         }
+    }
+
+    /// The marks read back (need_bits.wgsl) reach the probes and their linker parents, and go when they do.
+    #[test]
+    fn marks_spread_to_linker_parents() {
+        let mut lod = two_levels();
+        lod.grids[0].par = Some((0..10).flat_map(|k| [k / 2; 8]).collect());
+        // probe 3 of level 0 direct, probe 4 of level 1 bounce; the newest stamp; the wake demand
+        lod.apply_marks(&[1 << 6 | 2 << 28, 40, 7, 8], &[0, 10], 15);
+        assert_eq!(lod.grids[0].seen, [0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(lod.grids[1].seen, [0, 1, 0, 0, 2]);
+        assert_eq!((lod.horizon(), lod.wake_dem.as_slice()), (40 - HOLD, &[7, 8][..]));
+        lod.apply_marks(&[0, 41, 0, 0], &[0, 10], 15);
+        assert!(lod.grids.iter().all(|g| g.seen.iter().all(|&s| s == 0)));
+    }
+
+    /// Scanning only the probes a moving object reached (`owed`) lists what scanning every probe does.
+    #[test]
+    fn owed_probes_hold_every_moved_sub_unit() {
+        let (mut a, mut b, mut subs) = (two_levels(), two_levels(), 0);
+        for f in 0..40u32 {
+            if f % 7 < 3 {
+                let c = [0.1 + 0.02 * f as f32, 0.1, 0.05];
+                let m = [MovedPose { c, r: 0.08, bc: c, ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: [0.04; 3] }];
+                a.mark_moved(&m);
+                b.mark_moved(&m);
+            }
+            b.grids.iter_mut().for_each(|g| g.owed.fill(true));
+            let cap = Some(if f % 3 == 0 { 0 } else { 400 });
+            let (wa, wb) = (a.schedule(0, 16.0, 0, &[0, 10], cap), b.schedule(0, 16.0, 0, &[0, 10], cap));
+            assert_eq!(wa.list, wb.list, "frame {f}");
+            subs += wa.sub.iter().map(|s| s.1).sum::<u32>();
+        }
+        assert!(subs > 0, "the object reaches some sub-unit");
     }
 
     /// Wake lists are granted the demand last read back ahead of the periodic sets, then whatever budget is left, up
