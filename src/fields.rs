@@ -354,6 +354,11 @@ impl<'a> Reader<'a> {
 
     /// `FieldLib::inst_value_mip`, where the instance's distance at p is known to be at least `least` (inside or out).
     pub fn inst_value(&mut self, i: usize, p: Vec3, k0: usize, least: f32) -> f32 {
+        self.inst_read(i, p, k0, least).0
+    }
+
+    /// `inst_value`, and how far at most it exceeds the distance (inside: the depth).
+    pub fn inst_read(&mut self, i: usize, p: Vec3, k0: usize, least: f32) -> (f32, f32) {
         let lib = self.lib;
         let inst = &lib.instances[i];
         lib.sample_with(self, inst.field, local(&inst.inv, p), k0, least)
@@ -469,13 +474,13 @@ impl FieldLib {
 
     /// CPU sample of field f at local q from level k0 (clamped to its levels), as fields.wgsl field_d.
     pub fn sample_mip(&self, fi: usize, q: Vec3, k0: usize) -> f32 {
-        self.sample_with(&mut &*self, fi, q, k0, 0.0)
+        self.sample_with(&mut &*self, fi, q, k0, 0.0).0
     }
 
     /// `sample_mip` through `dec`, where the field's distance at q is known to be at least `least`, inside or out: the
     /// levels whose bands end short of that hold no more than its sign there, which the others hold too, and are not
-    /// read.
-    fn sample_with(&self, dec: &mut impl Decoded, fi: usize, q: Vec3, k0: usize, least: f32) -> f32 {
+    /// read. Also how far at most the value exceeds the distance.
+    fn sample_with(&self, dec: &mut impl Decoded, fi: usize, q: Vec3, k0: usize, least: f32) -> (f32, f32) {
         let f = &self.fields[fi];
         let n = Vec3::new(f.dims[0] as f32, f.dims[1] as f32, f.dims[2] as f32);
         let g = (q - f.min) / f.h - 0.5;
@@ -484,20 +489,21 @@ impl FieldLib {
         // so far out that |d(l)| - o, at most the largest distance a level holds less o, is no more than o: the distance
         // to the bounds, which are within the samples' box, is the greater, whatever the field reads
         if o > 0.0 && 2.0 * o >= f.levels.iter().fold(0.0, |a, l| l.range.max(a)) {
-            return (q - q.clamp(f.lo, f.hi)).length().max(o);
+            return ((q - q.clamp(f.lo, f.hi)).length().max(o), 0.0);
         }
-        let d = self.sample_in(dec, f, l, k0, least - o);
+        let (d, over) = self.sample_in(dec, f, l, k0, least - o);
         let d = if o > 0.0 { o.max(d.abs() - o) } else { d };
         // no triangle lies outside the mesh's bounds
-        if d > 0.0 { d.max((q - q.clamp(f.lo, f.hi)).length()) } else { d }
+        (if d > 0.0 { d.max((q - q.clamp(f.lo, f.hi)).length()) } else { d }, over)
     }
 
     /// At l (level-0 sample units, within the samples' box), from level k0: the first level that stores the point and
     /// reads below its band's edge, at least the floor of each level read, with the first one's sign. Levels whose range
-    /// is at most `least`, but the coarsest, are passed over.
-    fn sample_in(&self, dec: &mut impl Decoded, f: &Field, l: Vec3, k0: usize, least: f32) -> f32 {
+    /// is at most `least`, but the coarsest, are passed over. Also how far at most that exceeds the distance: half the
+    /// diagonal of the voxels it was read between (HALF_DIAG); a floor doesn't.
+    fn sample_in(&self, dec: &mut impl Decoded, f: &Field, l: Vec3, k0: usize, least: f32) -> (f32, f32) {
         let p = (l + 0.5) * f.h;
-        let (mut s, mut lo) = (0.0f32, 0.0f32);
+        let (mut s, mut lo, mut over) = (0.0f32, 0.0f32, 0.0f32);
         let top = f.levels.len() - 1;
         for k in k0.min(top)..=top {
             let lv = &f.levels[k];
@@ -513,7 +519,10 @@ impl FieldLib {
                     if s == 0.0 {
                         s = if v < 0.0 { -1.0 } else { 1.0 };
                     }
-                    lo = lo.max(v.abs() - (g - gl).length() * hk);
+                    let d = v.abs() - (g - gl).length() * hk;
+                    if d > lo {
+                        (lo, over) = (d, HALF_DIAG * hk);
+                    }
                     // below the band's edge no sample of the read is clamped: the distance
                     if v.abs() < lv.range - DIAG * hk {
                         break;
@@ -523,11 +532,14 @@ impl FieldLib {
                     if s == 0.0 {
                         s = if e == EMPTY_IN { -1.0 } else { 1.0 };
                     }
-                    lo = lo.max(if e == EMPTY_NEAR { lv.floor - SHELL * f.h } else { lv.floor });
+                    let d = if e == EMPTY_NEAR { lv.floor - SHELL * f.h } else { lv.floor };
+                    if d > lo {
+                        (lo, over) = (d, 0.0);
+                    }
                 }
             }
         }
-        s * lo
+        (s * lo, over)
     }
 
     /// Level lv's read at g (its sample units, within its samples): the stored brick's trilinear distance, or the

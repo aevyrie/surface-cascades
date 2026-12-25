@@ -163,8 +163,8 @@ impl Statics {
             }
             q.least = q.least.max(q.gap);
             if q.dist(c) < d.max(q.edge) {
-                let v = rd.inst_value(q.k, c, bl.li, q.least);
-                q.least = q.least.max(v.abs() / SLOPE - SLOPE * r);
+                let (v, over) = rd.inst_read(q.k, c, bl.li, q.least);
+                q.least = q.least.max(v.abs() - over - r);
                 if v < d {
                     (d, arg) = (v, near.len());
                 }
