@@ -11,10 +11,12 @@ use crate::solver::Solver;
 use crate::state::{FrameState, SharedFrame};
 use crate::viewer::ViewPasses;
 use bevy::core_pipeline::schedule::camera_driver;
+use bevy::platform::time::Instant;
 use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssets;
-use bevy::render::renderer::{RenderContext, RenderDevice, RenderGraph, RenderQueue};
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue};
 use bevy::render::texture::GpuImage;
+use bevy::render::view::prepare_windows;
 use bevy::render::{ExtractSchedule, Render, RenderApp, RenderSystems};
 
 #[derive(Resource, Clone)]
@@ -81,11 +83,15 @@ impl Plugin for GiRenderPlugin {
             .insert_resource(self.slot.clone())
             .insert_resource(SharedPerfRes(self.perf.clone()))
             .init_resource::<FrameSnap>()
+            .init_resource::<RenderClock>()
             .add_systems(ExtractSchedule, snapshot_frame)
             .add_systems(Render, prepare_gi.in_set(RenderSystems::Prepare))
             .add_systems(Render, gpu_slot.in_set(RenderSystems::Prepare).after(prepare_gi))
             .add_systems(Render, readback_timings.in_set(RenderSystems::Cleanup))
-            .add_systems(RenderGraph, run_gi.before(camera_driver));
+            .add_systems(RenderGraph, (run_gi.before(camera_driver), end_gi.after(camera_driver).in_set(RenderGraphSystems::Render)))
+            // the frame's CPU sections (RenderClock)
+            .add_systems(Render, (clock_start.before(RenderSystems::ExtractCommands), clock_mark.before(prepare_windows), clock_acquired.after(prepare_windows).before(RenderSystems::Prepare)))
+            .add_systems(RenderGraph, clock_submitted.in_set(RenderGraphSystems::Finish));
         // Bevy's hot patch plugin only marks the main world; the render world's executors refresh their systems'
         // function pointers when its own HotPatchChanges changes
         #[cfg(feature = "hotpatch")]
@@ -98,6 +104,53 @@ fn forward_hotpatch(main: bevy::render::Extract<Res<bevy::ecs::HotPatchChanges>>
     if main.is_changed() {
         render.set_changed();
     }
+}
+
+/// The render thread's CPU sections of a frame (perf.rs): when it started, the end of the last section, and the waits
+/// its total leaves out.
+#[derive(Resource)]
+struct RenderClock {
+    start: Instant,
+    mark: Instant,
+    waits: f64,
+    /// sections timed before the frame's `Gi` is at hand (ms)
+    sync: f64,
+    acquire: f64,
+    submit: f64,
+}
+
+impl Default for RenderClock {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self { start: now, mark: now, waits: 0.0, sync: 0.0, acquire: 0.0, submit: 0.0 }
+    }
+}
+
+impl RenderClock {
+    /// ms since the last mark, which moves to now
+    fn lap(&mut self) -> f64 {
+        let now = Instant::now();
+        (now - std::mem::replace(&mut self.mark, now)).as_secs_f64() * 1e3
+    }
+}
+
+fn clock_start(mut c: ResMut<RenderClock>) {
+    *c = RenderClock { sync: crate::perf::since_main_end(), ..default() };
+}
+
+fn clock_mark(mut c: ResMut<RenderClock>) {
+    c.lap();
+}
+
+/// The window's next surface texture is here (with vsync, the wait for the display).
+fn clock_acquired(mut c: ResMut<RenderClock>) {
+    c.acquire = c.lap();
+    c.waits += c.acquire;
+}
+
+/// The frame's command buffers are finished and submitted (since end_gi).
+fn clock_submitted(mut c: ResMut<RenderClock>) {
+    c.submit = c.lap();
 }
 
 /// The main world's frame state as of its last update. Taken during extraction, while the main world waits, so each
@@ -147,7 +200,7 @@ fn prepare_gi(
         let Some(init) = slot.init.take() else { return };
         let gpu = GpuScope::new();
         let entered = gpu.enter();
-        let t0 = bevy::platform::time::Instant::now();
+        let t0 = Instant::now();
         let solver = Solver::new(wdev, &queue, &init);
         let mut view = ViewPasses::new(wdev, &queue, &solver.prelude, &solver, init.raster.as_ref(), (init.ref_opts, init.time_dep, init.diag, &init.ref_scene), init.vskip);
         // the view pipeline for the current debug view and primary mode too, so a scripted run's GPU slot (gpu_slot,
@@ -168,6 +221,7 @@ fn prepare_gi(
         crate::web::set_starting(start);
         return;
     };
+    let t_prepare = Instant::now();
     let _entered = gi.gpu.enter();
     // web: the frame's own view pipelines first (a changed setting may need new ones). While any compile, nothing of
     // the renderer's is prepared or encoded (run_gi), so no work prepared for a pass is lost: a scene's first frames
@@ -209,6 +263,7 @@ fn prepare_gi(
         let gi = &mut *gi;
         gi.view.select_pipeline(wdev, &gi.solver, &f);
         gi.view.prepare(&queue, &f, &perf.0);
+        gi.timer.cpu("view uniforms", t_prepare.elapsed().as_secs_f64() * 1e3);
     }
 
     let st = f.scene_time();
@@ -235,7 +290,7 @@ fn prepare_gi(
     {
         // clipmap scroll to the camera, mesh-mover poses (before the solver: its schedule reads which movers moved);
         // the bricks its scrolls took in, then its dense-sample refinement, take what the rings left of the budget
-        let t0 = bevy::platform::time::Instant::now();
+        let t0 = Instant::now();
         if let Some(mb) = f.clip_mb {
             gi.solver.fields.set_cap_mb(mb);
         }
@@ -262,9 +317,12 @@ fn prepare_gi(
                 (p.supported && p.samples > 0 && ms > 0.0).then_some(ms)
             },
         };
-        let t0 = bevy::platform::time::Instant::now();
+        let t0 = Instant::now();
         gi.solver.prepare(&queue, f.bounce, f.light_on, &lp);
-        gi.timer.cpu("schedule", t0.elapsed().as_secs_f64() * 1e3);
+        for (label, ms) in std::mem::take(&mut gi.solver.cpu_ms) {
+            gi.timer.cpu(label, ms);
+        }
+        gi.timer.cpu("probes", t0.elapsed().as_secs_f64() * 1e3);
     }
     if f.probe_age && f.probes >= 0 {
         gi.solver.upload_age(&queue);
@@ -278,6 +336,7 @@ fn prepare_gi(
     gi.solver.vis_stamps(&mut u);
     queue.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&u));
     gi.frame = f;
+    gi.timer.cpu("prepare", t_prepare.elapsed().as_secs_f64() * 1e3);
 }
 
 /// The frame uniform but for the lights' change stamps (Solver::vis_stamps).
@@ -338,16 +397,16 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>) {
         if gi.starting && gi.have_image {
             let _entered = gi.gpu.enter();
             let enc = ctx.command_encoder();
-            gi.timer.frame_begin();
+            gi.timer.frame_begin(enc);
             gi.view.encode_start(enc, &mut gi.timer, &gi.solver);
-            gi.timer.frame_end(enc, 0);
         }
         return;
     }
     let gi = &mut *gi;
     let _entered = gi.gpu.enter();
+    let t0 = Instant::now();
     let enc = ctx.command_encoder();
-    gi.timer.frame_begin();
+    gi.timer.frame_begin(enc);
     gi.solver.fields.encode(enc, &mut gi.timer);
     if !gi.frame.freeze {
         gi.solver.encode(enc, &mut gi.timer);
@@ -393,14 +452,22 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>) {
             }
         }
     }
-    let enc = ctx.command_encoder();
-    gi.timer.frame_end(enc, gi.frame.bench);
+    gi.timer.cpu("encode", t0.elapsed().as_secs_f64() * 1e3);
+}
+
+/// Close the frame's timing after Bevy's own passes, the last before the submission.
+fn end_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, mut clock: ResMut<RenderClock>) {
+    if let Some(mut gi) = gi {
+        let bench = gi.frame.bench;
+        gi.timer.frame_end(ctx.command_encoder(), bench, &perf.0);
+    }
+    clock.lap();
 }
 
 /// render-world frames completed (scripted runs' watchdog, main.rs)
 pub static RENDER_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Res<RenderDevice>, queue: Res<RenderQueue>, shared: Res<SharedFrame>) {
+fn readback_timings(gi: Option<ResMut<Gi>>, mut clock: ResMut<RenderClock>, perf: Res<SharedPerfRes>, device: Res<RenderDevice>, queue: Res<RenderQueue>, shared: Res<SharedFrame>) {
     RENDER_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some(mut gi) = gi else {
         // the scene went: its next one is built on the CPU, without the GPU
@@ -408,6 +475,7 @@ fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Re
         slot_frame_end(device.wgpu_device(), true);
         return;
     };
+    let present = clock.lap();
     if gi.have_image {
         #[cfg(target_arch = "wasm32")]
         let starting = gi.starting;
@@ -443,7 +511,13 @@ fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Re
     } else {
         wgpu::PollType::Poll
     };
+    let t0 = Instant::now();
     let _ = device.wgpu_device().poll(poll);
+    let wait = t0.elapsed().as_secs_f64() * 1e3;
+    let render = clock.start.elapsed().as_secs_f64() * 1e3 - clock.waits - wait;
+    for (label, ms) in [("sync", clock.sync), ("acquire", clock.acquire), ("submit", clock.submit), ("present", present), ("gpu wait", wait), ("render", render)] {
+        gi.timer.cpu(label, ms);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     slot_frame_end(device.wgpu_device(), false);
 }

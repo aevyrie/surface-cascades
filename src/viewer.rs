@@ -730,7 +730,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "cascades": cfg.cascades.iter().map(|ci| serde_json::json!({"s": ci.s, "dirs": ci.r * ci.r, "probes": ci.n,
             "rays": ci.n as u64 * (ci.r * ci.r) as u64})).collect::<Vec<_>>(),
         "passes": passes.iter().map(|(_, l, ms)| serde_json::json!([l, ms])).collect::<Vec<_>>(),
-        "gpuTotal": p.total_ms, "timer": p.samples > 0,
+        "gpuTotal": p.total_ms, "gpuFrame": p.frame_ms, "cpu": &p.cpu, "timer": p.samples > 0,
         "ref": {"spp": p.ref_samples, "res": p.ref_res, "paths": p.ref_paths, "err": p.ref_err},
         "fly": c.fly, "speed": c.speed,
         "rooms": crate::scenes::camera_presets().iter().map(|r| r.0).collect::<Vec<_>>(),
@@ -1106,6 +1106,9 @@ impl Plugin for ViewerPlugin {
             .insert_resource(self.frame.clone())
             .insert_resource(PerfRes(self.perf.clone()))
             .add_systems(Startup, setup)
+            // the main world's CPU time (perf.rs)
+            .add_systems(First, (|p: Res<PerfRes>| crate::perf::main_start(&p.0)).before(bevy::time::TimeSystems))
+            .add_systems(Last, |p: Res<PerfRes>| crate::perf::main_end(&p.0))
             // while a scene is loaded (loader.rs installs and removes its ViewerConfig and Controls)
             .add_systems(
                 Update,
@@ -1634,7 +1637,12 @@ fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &
     let res = shared.0.lock().unwrap().res;
     let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
     let p = perf.0.lock().unwrap();
-    println!("PERF {} {}x{} fps {:.1} gpu_total_ms {:.3} gpu_span_ms {:.3}", cfg.scene_name, res.x, res.y, fps, p.total_ms, p.span_ms);
+    println!("PERF {} {}x{} fps {:.1} gpu_total_ms {:.3} gpu_span_ms {:.3} gpu_frame_ms {:.3}", cfg.scene_name, res.x, res.y, fps, p.total_ms, p.span_ms, p.frame_ms);
+    if crate::render::TIMING.load(std::sync::atomic::Ordering::Relaxed) {
+        println!("PERF pacing: live (--timing), one frame in flight");
+    } else if cfg.headless {
+        println!("PERF pacing: the CPU waits for each frame's GPU work (fps is CPU + GPU time in series; --timing paces as the live app)");
+    }
     if crate::gpu_util::perf_serial() {
         println!("PERF mode serial: each timed pass ran alone (PERF_SERIAL)");
     } else {
@@ -1646,16 +1654,20 @@ fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &
             println!("TRACE  {l:<16} {a:>8.3} {b:>8.3}");
         }
     }
-    let stats = p.run_stats();
+    // PERF_TRACE, --timing: every pass and CPU section over the run's second half (its first is the solution's
+    // convergence), or a shot script's step (a pass occurring twice in a frame: #1)
+    let stats = p.run_stats(if cfg.opts.shot.as_ref().is_some_and(|s| s.ends_with(".shots")) { 0.0 } else { 0.5 });
     if stats.is_empty() {
         for ((_, label), ms) in &p.passes {
             println!("PERF   {label:<12} {ms:>8.3} ms");
         }
+        for (label, ms) in &p.cpu {
+            println!("PERF cpu  {label:<12} {ms:>8.3} ms");
+        }
     }
-    // PERF_TRACE: every pass's mean and p95 over the run's second half (a pass occurring twice in a frame: #1)
-    for (label, nth, mean, p95, n) in &stats {
-        let l = if *nth > 0 { format!("{label} #{nth}") } else { label.clone() };
-        println!("PERF   {l:<20} mean {mean:>8.3} ms  p95 {p95:>8.3} ms  frames {n}");
+    for s in &stats {
+        let l = if s.nth > 0 { format!("{} #{}", s.label, s.nth) } else { s.label.clone() };
+        println!("PERF   {l:<20} mean {:>8.3} ms  p95 {:>8.3} ms  worst {:>8.3} ms  frames {}", s.mean, s.p95, s.worst, s.frames);
     }
     if let Some(e) = p.ref_err {
         println!("PERF reference {} spp ({}x{}): relL1 {:.4} MRE {:.4} MAE {:.4} RMSE {:.4} gradL1 {:.4} ratio {:.4} (at {} spp)", p.ref_samples, p.ref_res[0], p.ref_res[1], e[0], e[1], e[2], e[3], e[5], e[6], e[4]);
@@ -1703,6 +1715,10 @@ fn shot_script(s: &mut ShotScript, file: &str, cfg: &ViewerConfig, perf: &PerfRe
                 } else {
                     SETTINGS_QUEUE.lock().unwrap().push((k.clone(), v.clone()));
                 }
+            }
+            // --timing: the step's own statistics
+            if let Some(run) = perf.0.lock().unwrap().run.as_mut() {
+                run.clear();
             }
             (s.n, s.phase) = (0, 1);
         }
@@ -2085,7 +2101,7 @@ fn finish_bench(b: &Bench, cfg: &ViewerConfig, log: &[Vec<(String, f64)>], res: 
     let over = log.iter().filter(|f| tot_of(f) > 16.7).count();
     println!("BENCH   GPU frames over 16.7 ms: {over} of {}", log.len());
     for &i in idx.iter().take(3) {
-        let parts: Vec<String> = log[i].iter().filter(|(k, v)| k != "total" && *v > 0.3).map(|(k, v)| format!("{k} {v:.1}")).collect();
+        let parts: Vec<String> = log[i].iter().filter(|(k, v)| k != "total" && k != "frame" && *v > 0.3).map(|(k, v)| format!("{k} {v:.1}")).collect();
         println!("BENCH   slow frame #{i}: {:.2} ms = {}", tot_of(&log[i]), parts.join(", "));
     }
     // BENCH_FRAMES=<file>: every measured frame, for frame-time charts: per GPU frame its passes (summed over a frame's

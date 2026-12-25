@@ -514,6 +514,8 @@ pub struct Solver {
     pub texel_budget: u64,
     /// the last ring follow's CPU ms: the rings' move and the new cells' snapping (rings.rs `follow`), its uploads
     pub ring_ms: (f64, f64),
+    /// the last `prepare`'s CPU sections (ms)
+    pub cpu_ms: Vec<(&'static str, f64)>,
     /// texels of the probes the last budgeted ring follow snapped: their first update, taken from the frame's budget
     fresh_texels: u64,
     /// frame-uniform LOD fields for this frame: (camera, R), (on, band, hit c0, -)
@@ -1022,6 +1024,7 @@ impl Solver {
             texel_ema: 0.0,
             texel_budget: 0,
             ring_ms: (0.0, 0.0),
+            cpu_ms: vec![],
             fresh_texels: 0,
             lod_u: [[0.0; 4]; 2],
             lod_stats: Vec::new(),
@@ -1188,7 +1191,10 @@ impl Solver {
             return;
         }
         let r = lp.r.max(0.25);
+        let mut t = bevy::platform::time::Instant::now();
+        let mut lap = || (std::mem::replace(&mut t, bevy::platform::time::Instant::now())).elapsed().as_secs_f64() * 1e3;
         self.lod.update_active(lp.cam, r);
+        self.cpu_ms = vec![("active", lap())];
         if let Some(st) = self.need_rb.take() {
             if std::env::var_os("LOD_DEBUG").is_some() {
                 let pr = &st[..4 * self.n_total as usize];
@@ -1198,8 +1204,10 @@ impl Solver {
             }
             self.lod.apply_marks(&st, &self.bases, self.n_total);
         }
+        self.cpu_ms.push(("marks", lap()));
         // the probes a moving object came within reach of update now (the fields were posed for this frame first)
         self.lod.mark_moved(&self.fields.moved);
+        self.cpu_ms.push(("moved", lap()));
         // the texel budget: budget_ms of GPU time at the measured cost per texel (the passes' smoothed ms over the texels
         // listed, smoothed alike), taken only while enough texels run that the passes' fixed costs don't count as the
         // texels'; without timings, at the nominal cost (TEXELS_PER_MS). An in-process A/B (CASC_AB) keeps the nominal
@@ -1215,6 +1223,7 @@ impl Solver {
         }
         // the probes the rings snapped this frame were given their texels first (follow_rings)
         let w = self.lod.schedule(lp.rr, lp.rate.max(1.0), lp.vis, &self.bases, Some(if self.fresh_texels > 0 { self.texel_budget.saturating_sub(self.fresh_texels).max(MIN_TEXELS) } else { self.texel_budget }));
+        self.cpu_ms.push(("schedule", lap()));
         self.texel_ema += (w.texels as f64 - self.texel_ema) * if self.texel_ema == 0.0 { 1.0 } else { 0.05 };
         queue.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
         for (i, c) in self.cascades.iter_mut().enumerate() {
