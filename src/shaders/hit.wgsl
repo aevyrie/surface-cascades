@@ -21,23 +21,22 @@ fn trace_i(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32, q: ptr<function, vec3f>) 
 }
 // Outgoing radiance back along the ray rd at its hit: emission (minus direct lights) + hit_albedo / π × (direct light
 // + bounce). Points inside solid (from trace_i) are first pushed back onto the nearest surface. The normal reads the
-// static part alone where the dynamic part provably clears its stencil (hit_normal). The field is read as its
-// static and dynamic parts (map = op_u of the two in every SDF provider), once per point.
+// static part alone where the dynamic part provably clears its stencil (hit_normal). The field is read once per point,
+// and the push and the hit's shading share the normal's call site (compilers inline every call).
 fn shade_hit(q0: vec3f, rd: vec3f) -> vec3f {
-  var q = q0; var ms: vec2f; var md: vec2f;
+  var q = q0; var f: FieldAt; var n: vec3f;
   for (var i = 0; i < 5; i++) {
-    ms = map_static(q); md = shadow_dyn(q);
-    let d = op_u(ms, md).x; if (d > -.003 || i == 4) { break; }
-    q -= calc_n(q) * d;
+    f = field_at(q); n = hit_normal(q, f.s.x, f.d.x);
+    let d = min(f.s.x, f.d.x); if (d > -.003 || i == 4) { break; }
+    q -= n * d;
   }
-  let m = op_u(ms, md); let mat = material(q, m.y);
+  let m = op_u(f.s, f.d); let mat = material(q, m.y);
   var L = select(mat.em, vec3f(0.), is_direct_light(m.y));
   if (dot(mat.alb, mat.alb) > 0.) {
-    let n = hit_normal(q, ms.x, md.x);
     // direct light and bounce from one read of the probes around the hit (LOD: lodHit 'c0' reads cascade-0
     // irradiance everywhere, stale outside its range)
     let c0 = frame.lod2.z != 0.;
-    let hl = hit_light(q, n, frame.bounce != 0u, c0);
+    let hl = hit_light(q, n, on_rigid_mover(f), frame.bounce != 0u, c0);
     var E = hl.d;
     if (frame.bounce != 0u) {
       let qn = q + n * .01;

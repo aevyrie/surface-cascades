@@ -53,13 +53,13 @@ fn cell_k(lv: i32, c0: vec3i) -> i32 {
   if (any(c < vec3i(0)) || any(c >= B.xyz)) { return -1; }
   return g_index(cell_off(lv, c));
 }
-// cell_k of a probe whose radiance the caller reads: marked for the LOD (g_mark, watch_read)
-fn cell_probe(lv: i32, c0: vec3i) -> i32 {
-  let k = cell_k(lv, c0);
-  if (g_mark != 0u && k >= 0) { g_need[4 * k + i32(g_mark) - 1] = u32(frame.lod2.w); }
-  if (k >= 0) { watch_read(k, false); }
-  return k;
+// a probe (-1: none) whose radiance the caller reads: marked for the LOD (g_mark, watch_read)
+fn mark_read(k: i32) {
+  if (k < 0) { return; }
+  if (g_mark != 0u) { g_need[4 * k + i32(g_mark) - 1] = u32(frame.lod2.w); }
+  watch_read(k, false);
 }
+fn cell_probe(lv: i32, c0: vec3i) -> i32 { let k = cell_k(lv, c0); mark_read(k); return k; }
 fn probe_data(g: i32, i: i32) -> vec4f { return g_irr[g * 5 + i]; }
 // Irradiance about normal n from a probe's band 0 (ΣL dω) and band 1 (ΣL d dω): ∫L (1 + n·d)/4 dω. The kernel
 // (1 + n·d)/4 is the sharpest of a + b n·d that is never negative (b <= a) and integrates to π like max(n·d, 0), so the
@@ -68,25 +68,6 @@ fn probe_data(g: i32, i: i32) -> vec4f { return g_irr[g * 5 + i]; }
 // is a loop gain above 1.)
 fn sh_eval(b0: vec3f, bx: vec3f, by: vec3f, bz: vec3f, n: vec3f) -> vec3f { return .25 * (b0 + bx * n.x + by * n.y + bz * n.z); }
 fn sh_irr(g: i32, n: vec3f) -> vec3f { return sh_eval(probe_data(g, 1).rgb, probe_data(g, 2).rgb, probe_data(g, 3).rgb, probe_data(g, 4).rgb, n); }
-// Fallback where level lv0 has no usable probe nearby: L1-SH irradiance from lv0 and the coarser levels (`coarser`)
-// covering p, finest first, each taking the share its trilinear weight over the probes on the surface's side (probe_side) covers, up to
-// .15. A point no probe of any level is on the same side of (the outside of a closed shell) gets none.
-fn irr_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
-  var E = vec3f(0.); var rest = 1.;
-  for (var lv = lv0; lv >= 0; lv = coarser(lv)) {
-    var acc = vec3f(0.); var ws = 0.;
-    for (var j = 0; j < 8; j++) {
-      let q = probe_w(lv, p, n, j, true); if (q.k < 0) { continue; }
-      let fq = q.tri * probe_side(lv, g_pn[q.k].xyz, p, n); if (fq <= 0.) { continue; }
-      acc += fq * sh_irr(q.k, n); ws += fq;
-    }
-    if (ws <= 0.) { continue; }
-    let a = rest * min(ws / .15, 1.);
-    E += a * acc / ws; rest -= a;
-    if (rest <= 0.) { break; }
-  }
-  return select(vec3f(0.), E / (1. - rest), rest < 1.);
-}
 // Share of a probe at pp on the side of the surface at p (normal n), for the reads that must not cross a wall (the
 // irradiance fallback, the specular lobe's radiance): 1 up to a quarter of the stack's base spacing s_b behind the
 // surface plane, 0 from three quarters (probes sit 2 cm off their own surface, and on a curved surface or across a
@@ -99,51 +80,20 @@ fn probe_side(lv: i32, pp: vec3f, p: vec3f, n: vec3f) -> f32 {
 }
 // Weight of corner j of p's cell at level lv for a surface with normal n: trilinear × normal-similarity², minus
 // probes well behind the surface plane (w); f, the same without the normal factor. k < 0: no probe there. Irradiance
-// and hits' shadow factors both read through it; `rad`: the caller reads the probe's radiance (cell_probe marks it for
+// and hits' shadow factors both read through it; `rad`: the caller reads the probe's radiance (mark_read marks it for
 // the LOD). A buried probe (inside a moving object, irradiance.wgsl) is no probe.
 struct ProbeW { k: i32, w: f32, tri: f32, f: f32 }
 fn probe_w(lv: i32, p: vec3f, n: vec3f, j: i32, rad: bool) -> ProbeW {
   let s0 = lvx.c[lv].x;
   let g = (p - lvx.d[lv].xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);
   let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
-  var k = -1; if (rad) { k = cell_probe(lv, b + o); } else { k = cell_k(lv, b + o); }
+  let k = cell_k(lv, b + o); if (rad) { mark_read(k); }
   if (k < 0 || probe_data(k, 0).w > .5) { return ProbeW(-1, 0., 0., 0.); }
   let pp = g_pn[k].xyz; let pn = g_pn[lvl.num.y + k].xyz;
   let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
   let nd = max(dot(n, pn), 0.);
   let fr = tri * smoothstep(-.75 * s0, -.25 * s0, dot(pp - p, n));
   return ProbeW(k, fr * nd * nd, tri, fr);
-}
-// Diffuse irradiance at p (normal n) from nearby probes of level lv (probe_w); optional visibility test; SH fallback
-// where the weights vanish. Every probe in front of the surface keeps its trilinear weight: the share its normal
-// agrees with n (nd²) reads its cosine irradiance, the rest its L1-SH irradiance at n. So the estimate stays a full
-// trilinear interpolation where few probes face the surface (the underside of an object resting on another, whose
-// cells' probes face the floor or the room), instead of the facing few, renormalised, each taking over a cell.
-fn irr_lv(lv: i32, p: vec3f, n: vec3f, vis: bool) -> vec3f {
-  var acc = vec3f(0.); var ws = 0.; var wr = 0.;
-  for (var j = 0; j < 8; j++) {
-    let q = probe_w(lv, p, n, j, true); let k = q.k; if (k < 0) { continue; }
-    var w = q.w; var u = q.f - q.w;
-    if (vis && q.f > 0.) {
-      let a = p + n * .02; let dv = g_pn[k].xyz - a; let L = length(dv);
-      if (L > .02 && trace(a, dv / L, 0., L - .01) >= 0.) { w = 0.; u = 0.; }
-    }
-    irr_probe(q, n, w, u, &acc, &ws, &wr);
-  }
-  return irr_end(lv, p, n, acc, ws, wr);
-}
-// irr_lv's sums over a probe q of the level, with its cosine weight w and its SH weight u
-fn irr_probe(q: ProbeW, n: vec3f, w0: f32, u: f32, acc: ptr<function, vec3f>, ws: ptr<function, f32>, wr: ptr<function, f32>) {
-  var w = w0;
-  *wr += w + u; w += 1e-4 * q.f;
-  *acc += w * probe_data(q.k, 0).rgb; *ws += w + u;
-  if (u > 0.) { *acc += u * sh_irr(q.k, n); }
-}
-// irr_lv's result from its sums: the SH fallback where the weights vanish
-fn irr_end(lv: i32, p: vec3f, n: vec3f, acc: vec3f, ws: f32, wr: f32) -> vec3f {
-  var E = select(vec3f(0.), acc / ws, ws > 0.);
-  if (wr < .1) { E = mix(irr_fallback(p, n, lv), E, wr / .1); }
-  return E;
 }
 // Camera-relative LOD: spacing level L (s = s0·2^L) is kept up to date within R·2^L of the camera; lookups read the
 // finest level whose range covers p, blending to the next over the last `band` of the range. 0 when LOD is off.
@@ -156,26 +106,8 @@ fn lod_level(p: vec3f) -> f32 {
   }
   return 24.;
 }
-// Irradiance at p (normal n) from the ring stack ring_pick selects and, across its band, the next one (weight rp.y);
-// in stack j its level L - j (clamped to the stack), blended to the next level by the fraction, for the LOD spacing
-// level L (base: L = 0, every stack's level 0). Up to four (stack, level) terms through one irr_lv call site (GPU
-// compilers inline every call).
-fn irr_terms(p: vec3f, n: vec3f, vis: bool, base: bool) -> vec3f {
-  let rp = ring_pick(p); var L = 0.;
-  if (!base) { L = lod_level(p); }
-  var E = vec3f(0.);
-  for (var q = 0; q < 4; q++) {
-    let t = q >> 1u; let hi = (q & 1) == 1;
-    if (t == 1 && rp.y <= .001) { continue; }
-    let ws = select(select(1. - rp.y, 1., rp.y <= .001), rp.y, t == 1);
-    let j = i32(rp.x) + t; let b = j * nls(); let top = stack_top(b);
-    let lo = clamp(L - f32(j), 0., f32(top - b)); let la = i32(lo); let fb = lo - f32(la);
-    if (hi && fb <= .001) { continue; }
-    let wl = select(select(1. - fb, 1., fb <= .001), fb, hi);
-    E += ws * wl * irr_lv(min(b + la + select(0, 1, hi), top), p, n, vis);
-  }
-  return E;
-}
+// Irradiance at p (normal n) from the probes (probe_read); vis: only those p sees; base: every stack's level 0.
+fn irr_terms(p: vec3f, n: vec3f, vis: bool, base: bool) -> vec3f { _ = probe_read(p, n, false, true, base, vis); return g_pf_irr; }
 // Cascade-0 irradiance (or, with LOD, the finest active level at p, blended across range and ring boundaries).
 fn irr_at(p: vec3f, n: vec3f, vis: bool) -> vec3f { return mover_irr(p, n, irr_terms(p, n, vis, false)); }
 
@@ -192,7 +124,7 @@ fn probe_count_at(p: vec3f, n: vec3f, vis: bool) -> i32 {
   return cnt;
 }
 // The normal the cascade-0 lookup at p (surface normal n) takes its cosine irradiance about: the probes' normals
-// weighted as irr_lv weights their cosine irradiance (probe_w: trilinear × normal agreement², minus probes behind
+// weighted as probe_read weights their cosine irradiance (probe_w: trilinear × normal agreement², minus probes behind
 // the surface); where no probe faces the surface, weighted by trilinear weight in front of it; zero without probes.
 fn probe_normal_at(p: vec3f, n: vec3f) -> vec3f {
   let e = i32(ring_pick(p).x) * nls(); var sw = vec3f(0.); var sf = vec3f(0.); var found = false;
@@ -210,7 +142,7 @@ fn probe_normal_at(p: vec3f, n: vec3f) -> vec3f {
 // to the nearest occluder's edge) and the visible fraction is smoothstep(-1, 1, min x), the share of a disc that a
 // straight edge at x leaves (within 2%), so the penumbra is centred on the geometric shadow edge. Blocked side: for
 // each solid run the ray crosses, the visible fraction is the share of the disc outside the run's silhouette seen
-// along the ray (shadow_escape), from the run's cross-sections where the ray enters and leaves it (the crossings
+// along the ray (the escape taps), from the run's cross-sections where the ray enters and leaves it (the crossings
 // interpolated between the march's samples). A point deeper than r inside solid blocks the whole cone, so the march
 // returns 0 there. The result is the least visible fraction found. Running out of steps counts as occluded.
 // Direct-light emitters are transparent.
@@ -226,7 +158,7 @@ const SH_COUNT: bool = (VSKIP & 256u) != 0u;
 // can a static surface be a direct light (Solver::new decides per scene; false: no static id lookups in soft_shadow)
 fn static_lights() -> bool { return frame.static_lights.x != 0u; }
 // Speed-ups over the simple loop (map() with steps capped at 0.5 m; VSKIP 32 selects it):
-// - the static distance is read without its material id (shadow_static_d); the id is looked up only where it could
+// - the static distance is read without its material id (march_static); the id is looked up only where it could
 //   change the result (a static surface closer than both 1 cm and the current penumbra radius).
 // - scene_dynamic is evaluated lazily: its last value minus the distance marched since is a lower bound
 //   (1-Lipschitz); while that exceeds the static distance the minimum is the static distance.
@@ -253,6 +185,9 @@ fn run_add(r: ptr<function, ShRun>, ok: bool, t: f32, m: f32, k: f32) {
   if ((*r).s >= 0. && !(ok && (*r).f + bk >= t - (*r).t)) { run_close(r); }
   if (ok) { if ((*r).s < 0.) { (*r).s = t - bk; } (*r).t = t; (*r).f = m / (1. + k); }
 }
+// The samples of the ray and the taps of its solid runs' cross-sections (a run's escape, below) share one loop and one
+// call site of each part of the field: compilers inline every call, and the field reads of this march are much of the
+// compile time of every shader that shades hits. A lane whose run ended takes its taps while the others march on.
 fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk: vec2f) -> vec3f {
   var res = 1.; var vis = 1.; var t = select(t0, sk.y, t0 >= sk.x && t0 < sk.y);
   var oc = 0.; var t_f = -1.; var xc = 1.; var x_p = 1.;                         // summed shares of the occluders seen, t of the first close approach, lit-side minimum tracking
@@ -262,34 +197,69 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
   var t_p = t; var d_p = 1.;                                                      // previous sample (t, distance)
   var t_in = -1.;                                                                 // entry crossing of the current solid run
   var rs = ShRun(-1., 0., 0., vec2f(0.)); g_sub_sk = vec2f(0.);                  // the sub-cones' stretch
-  var sp = vec3f(1., 0., -1.);                                                    // the static field's level stretch (shadow_static_d_ray)
+  var sp = vec3f(1., 0., -1.);                                                    // the field's level stretch (march_level)
+  var d = 0.; var solid = false; var inside = false;                              // the last sample: its distance, an occluder's, inside it
+  var n = 0;                                                                      // samples taken
+  // the run's escape: the next tap (-1: none, the ray's samples), their number, the cross-sections' t, the distance
+  // of the moving objects at the section's centre, the direction's distance at the rim, the exits
+  var tap = -1; var taps = 0; var tc = vec2f(0.); var dyn_m = 1e9; var dr = 0.; var ex = vec4f(0.);
   if (SH_COUNT) { g_sh_stat.w += 1.; }
-  for (var i = 0; i < 128; i++) {
-    let q = ro + rd * t;
-    if (SH_COUNT) { g_sh_stat.x += 1.; }
-    var h: vec2f;
-    if (legacy) { h = map(q); if (SH_COUNT) { g_sh_stat.y += 1.; g_sh_stat.z += 1.; } } else {
-      var ds = 1e9; if (!g_sh_dyn) { ds = shadow_static_d_ray(q, ro, rd, t, &sp); }
-      if (dyn.x - (t - t_e) <= ds) { dyn = shadow_dyn(q); t_e = t; if (SH_COUNT) { g_sh_stat.y += 1.; } }
-      if (dyn.x - (t - t_e) <= ds) { h = dyn; }                                   // dynamic is (or may be) nearest
-      else if (static_lights() && ds < max(.01, res * tan_a * t)) { h = vec2f(ds, shadow_static_id_d(q, ds)); if (SH_COUNT) { g_sh_stat.z += 1.; } }
-      else { h = vec2f(ds, -1e9); }                                               // id irrelevant (never a light)
+  loop {
+    let mt = tap < 0;
+    // a tap: k = -1 the section's centre, then per direction j the rim (k even) and r / 2 (odd), l off the ray
+    let k = tap % 9 - 1; let j = k >> 1u; let tt = select(tc.x, tc.y, tap >= 9); let r = tan_a * tt;
+    let half = (k & 1) == 1; let l = select(select(r, .5 * r, half), 0., k < 0);
+    var q = ro + rd * select(tt, t, mt);
+    if (!mt) {
+      let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(rd.y) > .9);
+      let e1 = normalize(cross(rd, up)); let e2 = cross(rd, e1);
+      q += select(e1, e2, (j & 1) == 1) * select(l, -l, j >= 2);
     }
-    var d = h.x;
-    let solid = h.y == -1e9 || !is_direct_light(h.y);
-    let inside = solid && d < .001;
-    if (inside) {
-      // inside a solid run: the whole cone is blocked once a point is deeper than its radius
-      if (-d >= tan_a * t) { return vec3f(0.); }
-      run_close(&rs);
-      if (t_in < 0.) { t_in = mix(t_p, t, clamp(d_p / max(d_p - d, 1e-6), 0., 1.)); xc = 1.; if (t_f < 0.) { t_f = t_p; } }
-      t_p = t; d_p = d;
-      t += max(-d, clamp(.25 * tan_a * t, .01, SH_WALL));
-    }
-    // a solid run ends: at this open sample, or at the ray's end (one call site: compilers inline every call)
-    if (t_in >= 0. && (!inside || t >= tmax)) {
-      let t_out = select(mix(t_p, t, clamp(-d_p / max(max(d, 0.) - d_p, 1e-6), 0., 1.)), t_p, inside);
-      let v = shadow_escape(ro, rd, t_in, t_out, tan_a); vis = min(vis, v); oc += 1. - v;
+    let L = march_level(q, ro, rd, t, mt, &sp);
+    var ds = 1e9; if (!g_sh_dyn && (mt || k >= 0)) { ds = march_static(q, L); }
+    // the moving objects only where the bound their last distance gives (lb) doesn't keep them farther
+    var lb = select(dyn_m - l, dyn.x - (t - t_e), mt); if (select(k < 0, legacy, mt)) { lb = -1e9; }
+    let near = lb <= ds; var dy = vec2f(1e9, -1e9);
+    if (near) { dy = march_dyn(q, L); if (SH_COUNT) { g_sh_stat.y += 1.; } }
+    if (mt) {
+      if (SH_COUNT) { g_sh_stat.x += 1.; }
+      if (near) { dyn = dy; t_e = t; }
+      var h = vec2f(ds, -1e9);                                                    // id irrelevant (never a light)
+      if (near && dy.x <= ds) { h = dy; }                                         // dynamic is (or may be) nearest
+      else if (legacy || (static_lights() && ds < max(.01, res * tan_a * t))) { h.y = march_static_id(q, L, ds); if (SH_COUNT) { g_sh_stat.z += 1.; } }
+      d = h.x;
+      solid = h.y == -1e9 || !is_direct_light(h.y);
+      inside = solid && d < .001;
+      if (inside) {
+        // inside a solid run: the whole cone is blocked once a point is deeper than its radius
+        if (-d >= tan_a * t) { return vec3f(0.); }
+        run_close(&rs);
+        if (t_in < 0.) { t_in = mix(t_p, t, clamp(d_p / max(d_p - d, 1e-6), 0., 1.)); xc = 1.; if (t_f < 0.) { t_f = t_p; } }
+        t_p = t; d_p = d;
+        t += max(-d, clamp(.25 * tan_a * t, .01, SH_WALL));
+      }
+      // a solid run ends, at this open sample or at the ray's end: its escape
+      if (t_in >= 0. && (!inside || t >= tmax)) {
+        let t_out = select(mix(t_p, t, clamp(-d_p / max(max(d, 0.) - d_p, 1e-6), 0., 1.)), t_p, inside);
+        tc = mix(vec2f(t_in), vec2f(t_out), vec2f(.25, .75)); taps = select(9, 18, tc.y - tc.x > .002);
+        ex = vec4f(0.); dyn_m = 1e9; tap = select(0, 1, g_sh_static);
+        continue;
+      }
+    } else {
+      let dt = min(ds, dy.x);
+      if (k < 0) { dyn_m = dt; }
+      else {
+        var e = 2.;
+        if (half) { e = max(select(1. - dr / r, .5 - dt / r, dt >= .001), 1e-4); } else { dr = dt; }
+        if (half || dt < .001) { ex = max(ex, select(vec4f(0.), vec4f(e), vec4i(j) == vec4i(0, 1, 2, 3))); }
+      }
+      // the next tap: no r / 2 where the rim is solid, no centre without moving objects
+      tap++;
+      if (tap % 9 > 0 && (tap % 9) % 2 == 0 && dr < .001) { tap++; }
+      if (tap % 9 == 0) { dyn_m = 1e9; if (g_sh_static) { tap++; } }
+      if (tap < taps) { continue; }
+      tap = -1;
+      let v = escape_share(ex); vis = min(vis, v); oc += 1. - v;
       if (!inside) {
         if (vis <= 0.) { return vec3f(0.); }
         t_in = -1.; xc = -1.; x_p = 0.;
@@ -319,6 +289,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
       run_close(&rs); g_sub_sk = rs.b;
       return vec3f(min(smoothstep(-1., 1., res), vis), oc, t_f);
     }
+    n++; if (n >= 128) { break; }
   }
   return vec3f(0.);
 }
@@ -342,7 +313,7 @@ const SH_GAP: f32 = .2;
 // x (distance over cone radius) must rise this far above a lit-side minimum for the next minimum to count as a
 // separate occluder.
 const SH_SPLIT: f32 = .5;
-// Visible fraction of the cone's disc around a solid run [t0, t1] of the ray: the share outside the run's silhouette
+// A run's escape: the visible fraction of the cone's disc around a solid run of the ray, the share outside the run's silhouette
 // seen along the ray. Lateral exits from the ray, in units of the cone's radius, are found in 4 directions 90 degrees
 // apart in the cross-sections at both ends of the run, and each direction keeps the farther of the two (the
 // silhouette of a run through a tilted slab spans both ends). Per cross-section a direction first samples the cone's
@@ -352,35 +323,9 @@ const SH_SPLIT: f32 = .5;
 // e = 1 / sqrt(1/l1^2 + 1/l2^2) from the two (a neighbour without an exit adds 0); the disc is open beyond it
 // (smoothstep(-1, 1, -e)). The opposite direction and the remaining neighbour fit the far edge of a bar narrower than
 // the disc the same way, and the open shares add. Distances only: the dynamic part is evaluated once per cross-section
-// and bounded below by 1-Lipschitz, ids are not read (an emitter in the cross-section counts as occluder).
-// The samples share one loop and one call site of each field: with loops nested over the cross-sections and directions
-// this function is most of the compile time of every shader that marches shadows (NVIDIA on Direct3D 12).
-fn shadow_escape(ro: vec3f, rd: vec3f, t0: f32, t1: f32, tan_a: f32) -> f32 {
-  let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(rd.y) > .9);
-  let e1 = normalize(cross(rd, up)); let e2 = cross(rd, e1);
-  let ta = mix(t0, t1, .25); let tb = mix(t0, t1, .75);
-  // largest exit (units of the cone's radius r; 0: none found within the disc's rim) per direction
-  var x = vec4f(0.);
-  // per cross-section: the dynamic distance at its centre (k = -1), then per direction the rim (k even) and r/2 (odd)
-  let taps = select(9, 18, tb - ta > .002);
-  var dyn_m = 1e9; var dr = 0.;
-  for (var i = 0; i < taps; i++) {
-    let k = i % 9 - 1; let t = select(ta, tb, i >= 9); let r = tan_a * t;
-    let half = (k & 1) == 1;
-    if (k < 0) { dyn_m = 1e9; if (g_sh_static) { continue; } }
-    else if (half && dr < .001) { continue; }
-    let l = select(select(r, .5 * r, half), 0., k < 0);
-    let j = k >> 1u;
-    let q = ro + rd * t + select(e1, e2, (j & 1) == 1) * select(l, -l, j >= 2);
-    var d = 1e9; if (k >= 0 && !g_sh_dyn) { d = shadow_static_d(q); }
-    if (k < 0 || dyn_m - l <= d) { d = min(d, shadow_dyn(q).x); }
-    if (k < 0) { dyn_m = d; continue; }
-    if (SH_COUNT) { g_sh_stat.y += 1.; }
-    var e = 2.;
-    if (half) { e = max(select(1. - dr / r, .5 - d / r, d >= .001), 1e-4); }
-    else { dr = d; if (d >= .001) { continue; } }
-    x = max(x, select(vec4f(0.), vec4f(e), vec4i(j) == vec4i(0, 1, 2, 3)));
-  }
+// and bounded below by 1-Lipschitz, ids are not read (an emitter in the cross-section counts as occluder). x: the
+// largest exit per direction (units of the cone's radius r; 0: none found within the disc's rim).
+fn escape_share(x: vec4f) -> f32 {
   // 1 / exit per direction (0: no exit within the rim)
   let w = select(1. / x, vec4f(0.), x >= vec4f(1.));
   // the best direction j, its better neighbour n (j + 1 or j + 3 mod 4); then the opposite edge from j + 2 and the
@@ -442,7 +387,7 @@ fn rect_illum(p: vec3f, n: vec3f, c: vec3f, e1: vec3f, e2: vec3f) -> f32 {
 // tracing a second, hard shadow ray per light (g_vis_rec around the pixel's call).
 // g_vis_all (light_vis.wgsl): record every light in the mask, below the surface's horizon and the negligible-light cut
 // too (the returned irradiance is then meaningless). g_vis_use: the lights whose shadow factor is g_vis_in's (8 bits
-// each, the slots above; hit_direct) instead of a march.
+// each, the slots above; hit_light) instead of a march.
 var<private> g_vis: array<f32, S_SLOTS>;
 var<private> g_vis_rec: bool = false;
 var<private> g_vis_all: bool = false;
@@ -479,10 +424,10 @@ const LIGHT_CUT: f32 = .004;
 // movers never leave one stale. VIS_CACHE is false where the static geometry changes (Prelude::vis_cache); a clipmap's
 // windows following the camera change only which level answers a point, so a bit proved on any level stays true.
 // Every probe also caches each light's shadow factor at its position (vis_at(k, 4 ..); light_vis.wgsl), which
-// probe-ray hits read instead of marching (hit_direct): the light reaching a hit feeds indirect light, a
+// probe-ray hits read instead of marching (hit_light): the light reaching a hit feeds indirect light, a
 // probe-resolution quantity.
 const VIS_CACHE: bool = true;
-// a probe read within this many frames stays current (light_vis.wgsl); hit_direct restamps it after half of that
+// a probe read within this many frames stays current (light_vis.wgsl); hit_light restamps it after half of that
 const VIS_HOLD: u32 = 16u;
 const VIS_RHO: f32 = 1.;
 // (blocked bits, frame tested) of the nearest level-0 probe within VIS_RHO spacings of ro ((0, 0): none)
@@ -802,10 +747,8 @@ fn tile_blocked(b: u32, c: vec3f, rho: f32, lift: f32, t0: f32) -> bool {
 }
 // steps of tile_blocked's axis march
 const TILE_BSTEPS: i32 = 32;
-// whether p lies on a rigid moving object (the world's probes say nothing of its shadows, hit_light)
-fn on_rigid_mover(p: vec3f) -> bool {
-  return shadow_dyn(p).x < map_static(p).x;
-}
+// whether the point whose field is f lies on a rigid moving object (the world's probes say nothing of its shadows, hit_light)
+fn on_rigid_mover(f: FieldAt) -> bool { return f.d.x < f.s.x; }
 // probe_read's read of one probe's shadow factors for level lv (tier 0: the irradiance weight; tier 1: trilinear
 // among the probes that see the hit), into the level's sums
 // the factor sums (S_WORDS vectors of 4) and, after them, the stored direct light's (VIS_EDIR, with g_hit_stored)
@@ -831,21 +774,9 @@ fn vis_level_end(acc: array<vec4f, VIS_ACC>, ws: f32, wt: f32, rest: ptr<functio
   for (var i = 0u; i < VIS_ACC; i++) { (*V)[i] += (wt * a / ws) * acc[i]; }
   *rest -= a;
 }
-// The levels from lv0 up the coarser chain (`coarser`: its stack's, then the next stacks' tops) until covered
-fn vis_levels(lv0: i32, ro: vec3f, n: vec3f, tier: i32, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, VIS_ACC>>) {
-  for (var lv = lv0; lv >= 0; lv = coarser(lv)) {
-    if (*rest <= 0.) { break; }
-    var acc = array<vec4f, VIS_ACC>(); var ws = 0.;
-    for (var j = 0; j < 8; j++) {
-      let q = probe_w(lv, ro, n, j, false); if (q.k < 0) { continue; }
-      vis_probe(q, lv, ro, n, tier, &acc, &ws);
-    }
-    vis_level_end(acc, ws, wt, rest, V);
-  }
-}
 // Direct light at a probe-ray hit: every light evaluated at the hit, its shadow factor interpolated from the probes'
 // cached visibility (light_vis.wgsl, probe_factors) instead of marched. Where no probe covers the hit it marches every
-// light, and so does a hit on a rigid moving object: the world's probes sit on the static surfaces, whose shadow says
+// light, and so does a hit on a rigid moving object (`mover`: on_rigid_mover): the world's probes sit on the static surfaces, whose shadow says
 // nothing of a mover's (a sunlit card turning in a dark room is in the shadow of every probe around it). With
 // `bounce` also the irradiance irr_terms(p + n * .01, n, false, base) gives there (HitLight.b), from the same read of the probes (probe_read).
 // One direct_light_m call site (GPU compilers inline every call).
@@ -853,27 +784,36 @@ fn vis_levels(lv0: i32, ro: vec3f, n: vec3f, tier: i32, wt: f32, rest: ptr<funct
 // position and normal, through its factors), interpolated as the factors are, where the probes cover the hit.
 struct HitLight { d: vec3f, b: vec3f }
 var<private> g_hit_stored: bool = false;
-fn hit_light(p: vec3f, n: vec3f, bounce: bool, base: bool) -> HitLight {
+fn hit_light(p: vec3f, n: vec3f, mover: bool, bounce: bool, base: bool) -> HitLight {
   g_vis_use = 0u;
-  let dir = VIS_CACHE && frame.direct != 0u && !on_rigid_mover(p);
-  let f = probe_read(p + n * .01, n, dir, bounce, base);
+  let dir = VIS_CACHE && frame.direct != 0u && !mover;
+  let f = probe_read(p + n * .01, n, dir, bounce, base, false);
   if (g_hit_stored && g_pf_ok) { return HitLight(g_pf_ed, g_pf_irr); }
   if (g_pf_ok) { g_vis_in = f; g_vis_use = ALL_SLOTS; }
   let R = direct_light_m(p, n, SH_LIFT, ALL_SLOTS);
   g_vis_use = 0u;
   return HitLight(R, g_pf_irr);
 }
-fn hit_direct(p: vec3f, n: vec3f) -> vec3f { return hit_light(p, n, false, false).d; }
-// every light's shadow factor at ro (normal n) interpolated from the probes, packed as g_vis_in (hit_direct);
+// every light's shadow factor at ro (normal n) interpolated from the probes, packed as g_vis_in (hit_light);
 // g_pf_ok: some probe covered it
 var<private> g_pf_ok: bool = false;
-fn probe_factors(ro: vec3f, n: vec3f) -> Words { return probe_read(ro, n, true, false, false); }
+fn probe_factors(ro: vec3f, n: vec3f) -> Words { return probe_read(ro, n, true, false, false, false); }
 // probe_read's irradiance (with `irr`), and with g_hit_stored the probes' stored direct light (VIS_EDIR)
 var<private> g_pf_irr: vec3f;
 var<private> g_pf_ed: vec3f;
-// With `vis` the lights' shadow factors at ro (normal n) from the probes (probe_factors), with `irr` the irradiance
-// irr_terms(ro, n, false, base) gives there (g_pf_irr). The levels of the stack(s) ring_pick selects are read finest
-// first, each taking the share its weight covers (as irr_fallback), with the irradiance weights (probe_w: a probe's
+// With `vis` the lights' shadow factors at ro (normal n) from the probes (probe_factors); with `irr` the irradiance
+// there (g_pf_irr). Both read the ring stack ring_pick selects and, across its band, the next one (weight rp.y).
+// Irradiance: in stack j the level L - j (clamped to the stack), blended to the next level by the fraction, for the LOD
+// spacing level L (base: L = 0, every stack's level 0). Of a level, every probe in front of the surface keeps its
+// trilinear weight (probe_w): the share its normal agrees with n (nd²) reads its cosine irradiance, the rest its L1-SH
+// irradiance at n. So the estimate stays a full trilinear interpolation where few probes face the surface (the
+// underside of an object resting on another, whose cells' probes face the floor or the room), instead of the facing
+// few, renormalised, each taking over a cell. With `see` a probe counts only where p sees it (a ray).
+// Where a level's weights vanish: L1-SH irradiance from it and the coarser levels (`coarser`) covering p, finest first,
+// each taking the share its trilinear weight over the probes on the surface's side (probe_side) covers, up to .15. A
+// point no probe of any level is on the same side of (the outside of a closed shell) gets none.
+// Shadow factors: a stack's levels are read finest first, up the coarser chain until covered, each taking the share its
+// weight covers, with the irradiance weights (probe_w: a probe's
 // factor of a light below its own surface's horizon is that surface's shadow, which a point facing elsewhere lacks).
 // Where none of them faces the point's way (nd = 0 for all: edges, undersides, small parts), a second tier weighs each
 // probe by its trilinear weight alone, among those that see the point: in front of the point's surface plane and the
@@ -881,53 +821,80 @@ var<private> g_pf_ed: vec3f;
 // Only probes whose cache is current count (static lights since frame.num_rects.z, dynamic ones since .w), and every
 // probe read is stamped (vis_at(k, 3), every VIS_HOLD / 2 frames: fewer writes) so light_vis keeps it current.
 // A stack's finest level is the first both read where the point lies within its LOD range (or with base): there one
-// walk over its 8 probes serves both.
-fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool) -> Words {
+// read of its 8 probes serves both.
+// Every read is a pass of one loop over (stack, job, level), with one call site of the probe's weights and data (GPU
+// compilers inline every call). Jobs: PR_LO, PR_HI the irradiance's two levels, PR_VIS the factors, PR_TIER2 their
+// second tier (after both stacks').
+const PR_LO: i32 = 0; const PR_HI: i32 = 1; const PR_VIS: i32 = 2; const PR_TIER2: i32 = 3;
+fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool, see: bool) -> Words {
   g_pf_ok = false; g_pf_irr = vec3f(0.);
   let rp = ring_pick(ro);
   var Lq = 0.; if (irr && !base) { Lq = lod_level(ro); }
   var V = array<vec4f, VIS_ACC>(); var cov = 0.; var Eb = vec3f(0.);
-  // per stack (the one ring_pick selects, and the next across its band): its tier-0 factors, and its irradiance
-  // terms (irr_terms: level Lq - stack, blended to the next by the fraction)
-  for (var t = 0; t < 2; t++) {
+  var t = 0; var job = select(PR_VIS, PR_LO, irr);
+  var lv = -1;                                        // the level read (-1: the job starts)
+  var w = 0.;                                         // the job's weight
+  var rv = 1.; var v0 = i32(rp.x) * nls();            // the factors' uncovered share of the stack, their next level
+  var fb = false; var rf = 1.; var Ef = vec3f(0.);    // the irradiance's SH fallback: its uncovered share and sum
+  loop {
+    let j0 = i32(rp.x) + t; let e0 = j0 * nls();
     let wt = select(1. - rp.y, rp.y, t == 1);
-    let d_on = vis && wt > 0.;
-    let i_on = irr && !(t == 1 && rp.y <= .001);
-    let wi = select(select(1. - rp.y, 1., rp.y <= .001), rp.y, t == 1);
-    let js = i32(rp.x) + t; let e0 = js * nls(); let top = stack_top(e0);
-    let lo = clamp(Lq - f32(js), 0., f32(top - e0)); let la = i32(lo); let fb = lo - f32(la);
-    var rest = 1.; var lv0 = e0;
-    if (i_on) {
-      let wl = select(1. - fb, 1., fb <= .001);
-      if (d_on && la == 0) {
-        var acc = array<vec4f, VIS_ACC>(); var vws = 0.;
-        var ia = vec3f(0.); var iws = 0.; var iwr = 0.;
-        for (var j = 0; j < 8; j++) {
-          let q = probe_w(e0, ro, n, j, true); if (q.k < 0) { continue; }
-          vis_probe(q, e0, ro, n, 0, &acc, &vws);
-          irr_probe(q, n, q.w, q.f - q.w, &ia, &iws, &iwr);
-        }
-        vis_level_end(acc, vws, wt, &rest, &V);
-        Eb += wi * wl * irr_end(e0, ro, n, ia, iws, iwr);
-        lv0 = coarser(e0);
-      } else {
-        Eb += wi * wl * irr_lv(min(e0 + la, top), ro, n, false);
-      }
+    if (lv < 0) {
+      if (irr && job < PR_VIS) {
+        let top = stack_top(e0); let lo = clamp(Lq - f32(j0), 0., f32(top - e0)); let la = i32(lo); let fr = lo - f32(la);
+        w = select(select(1. - rp.y, 1., rp.y <= .001), rp.y, t == 1) * select(select(1. - fr, 1., fr <= .001), fr, job == PR_HI);
+        if (!(t == 1 && rp.y <= .001) && !(job == PR_HI && fr <= .001)) { lv = min(e0 + la + job, top); }
+      } else if (vis && wt > 0. && rv > 0.) { lv = v0; }
     }
-    if (d_on) { vis_levels(lv0, ro, n, 0, wt, &rest, &V); cov += wt * (1. - rest); }
-    if (i_on && fb > .001) { Eb += wi * fb * irr_lv(min(e0 + la + 1, top), ro, n, false); }
+    if (lv >= 0) {
+      let i_on = irr && job < PR_VIS;
+      let v_on = vis && (job >= PR_VIS || (job == PR_LO && !fb && lv == e0 && wt > 0.));
+      var acc = array<vec4f, VIS_ACC>(); var vs = 0.;
+      var A = vec3f(0.); var ws = 0.; var wr = 0.;
+      for (var j = 0; j < 8; j++) {
+        let q = probe_w(lv, ro, n, j, i_on); if (q.k < 0) { continue; }
+        if (v_on) { vis_probe(q, lv, ro, n, select(0, 1, job == PR_TIER2), &acc, &vs); }
+        if (i_on) {
+          // its cosine weight and its SH weight
+          var wc = q.w; var wu = q.f - q.w;
+          if (fb) { wc = 0.; wu = q.tri * probe_side(lv, g_pn[q.k].xyz, ro, n); }
+          else {
+            if (see && q.f > 0.) {
+              let a = ro + n * .02; let dv = g_pn[q.k].xyz - a; let l = length(dv);
+              if (l > .02 && trace(a, dv / l, 0., l - .01) >= 0.) { wc = 0.; wu = 0.; }
+            }
+            wr += wc + wu; wc += 1e-4 * q.f;
+            A += wc * probe_data(q.k, 0).rgb;
+          }
+          if (wu > 0.) { A += wu * sh_irr(q.k, n); }
+          ws += wc + max(wu, 0.);
+        }
+      }
+      if (v_on) { vis_level_end(acc, vs, wt, &rv, &V); v0 = coarser(lv); }
+      if (i_on) {
+        if (!fb) {
+          let c = min(wr / .1, 1.);
+          if (ws > 0.) { Eb += (w * c / ws) * A; }
+          if (c < 1.) { fb = true; w *= 1. - c; rf = 1.; Ef = vec3f(0.); continue; }
+          lv = -1;
+        } else {
+          if (ws > 0.) { let a = rf * min(ws / .15, 1.); Ef += (a / ws) * A; rf -= a; }
+          lv = select(-1, coarser(lv), rf > 0.);
+          if (lv < 0) { fb = false; if (rf < 1.) { Eb += (w / (1. - rf)) * Ef; } }
+        }
+      } else { lv = select(-1, v0, rv > 0.); }
+      if (lv >= 0) { continue; }
+    }
+    // the next job, of the stack or of the next one
+    if (job < PR_VIS) { job++; continue; }
+    if (vis) { cov += wt * (1. - rv); }
+    rv = 1.; v0 = (j0 + 1) * nls();
+    if (t == 0) { t = 1; if (job == PR_VIS) { job = select(PR_VIS, PR_LO, irr); } continue; }
+    // the second tier only where the first covered nothing
+    if (job == PR_TIER2 || !vis || cov > 0.) { break; }
+    job = PR_TIER2; t = 0; v0 = i32(rp.x) * nls();
   }
   g_pf_irr = Eb;
-  // the second tier only where the first covered nothing
-  if (vis && cov <= 0.) {
-    for (var t = 0; t < 2; t++) {
-      let wt = select(1. - rp.y, rp.y, t == 1); if (wt <= 0.) { continue; }
-      let e0 = (i32(rp.x) + t) * nls();
-      var rest = 1.;
-      vis_levels(e0, ro, n, 1, wt, &rest, &V);
-      cov += wt * (1. - rest);
-    }
-  }
   var f = Words();
   if (!vis || cov <= 0.) { return f; }
   g_pf_ok = true;

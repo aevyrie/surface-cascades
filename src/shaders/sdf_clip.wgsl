@@ -77,31 +77,26 @@ fn clip_dense(L: i32, p: vec3f, s: ptr<function, f32>) -> f32 {
 // From window level L0 (clip_level, >= 0) up: the finest level whose brick at p is filled (its page word k in *e;
 // the coarsest level's, filled or not)
 fn clip_fill(p: vec3f, L0: i32, k: i32, e: ptr<function, u32>) -> i32 {
-  let nl = i32(su.clip.x);
   var L = L0;
-  for (; L < nl - 1; L++) {
+  loop {
     *e = clip_page(L, vec3i(floor(p / su.clip_lv[L].x - .5)) >> vec3u(3u), k);
-    if (*e != CLIP_UNFILLED) { return L; }
+    if (*e != CLIP_UNFILLED || L >= i32(su.clip.x) - 1) { break; }
+    L++;
   }
-  *e = clip_page(L, vec3i(floor(p / su.clip_lv[L].x - .5)) >> vec3u(3u), k);
   return L;
 }
 // static distance at p (a lower bound off the band), the level read (-1: outside every window) and its voxel size
-fn clip_dh(p: vec3f, h: ptr<function, f32>, lv: ptr<function, i32>) -> f32 {
-  let L = clip_level(p);
-  if (L < 0) { *lv = L; return clip_dh_l(p, L, h); }
-  var e: u32; let F = clip_fill(p, L, 0, &e); *lv = F;
-  return clip_dh_e(p, F, e, h);
-}
+fn clip_dh(p: vec3f, h: ptr<function, f32>, lv: ptr<function, i32>) -> f32 { return clip_dh_l(p, clip_level(p), h, lv); }
 // clip_dh given p's window level L (clip_level)
-fn clip_dh_l(p: vec3f, L: i32, h: ptr<function, f32>) -> f32 {
+fn clip_dh_l(p: vec3f, L: i32, h: ptr<function, f32>, lv: ptr<function, i32>) -> f32 {
+  *lv = L;
   if (L < 0) {
     // the coarsest window holds the scene (sdf.rs): outside it, its distance bounds every instance's
     let nl = i32(su.clip.x); let c = su.clip_lv[nl - 1]; *h = c.x;
     let lo = c.yzw * c.x; let hi = lo + 8. * su.clip.y * c.x;
     return max(length(p - clamp(p, lo, hi)), c.x);
   }
-  var e: u32; let F = clip_fill(p, L, 0, &e);
+  var e: u32; let F = clip_fill(p, L, 0, &e); *lv = F;
   return clip_dh_e(p, F, e, h);
 }
 // clip_dh given p's filled level L and its static page word e there
@@ -171,10 +166,12 @@ fn clip_id_e(p: vec3f, lv: i32, e: u32) -> f32 {
   }
   return id;
 }
-fn sdf_baked(p: vec3f) -> vec2f {
-  var h: f32; var lv: i32; let d = clip_dh(p, &h, &lv);
+fn sdf_baked(p: vec3f) -> vec2f { var lv: i32; return clip_static(p, clip_level(p), &lv); }
+// the static (distance, material id) at p given its window level L, and the level read
+fn clip_static(p: vec3f, L: i32, lv: ptr<function, i32>) -> vec2f {
+  var h: f32; let d = clip_dh_l(p, L, &h, lv);
   if (d > 2. * h) { return vec2f(d, 0.); }   // far from surfaces the id is irrelevant
-  return vec2f(d, clip_id(p, lv));
+  return vec2f(d, clip_id(p, *lv));
 }
 // The per-mesh fields hold every face with a slab SHELL voxels deep behind it, and widen solids thinner than that about
 // their middle (fields.rs shell). A surface point's offset point p + n b (b: the half voxel the field may place the
@@ -187,12 +184,11 @@ fn shell_lift(p: vec3f, n: vec3f, b: f32) -> f32 {
   return select(max(-d, 0.), SHELL * h, d < -.25 * h);
 }
 fn clip_d(p: vec3f) -> f32 { var h: f32; var lv: i32; return clip_dh(p, &h, &lv); }
-// the rigid movers' (distance, material id) at p (movers in the clipmap; else none). sdf_movers_solid leaves out the
+// the rigid movers' (distance, material id) at p, whose window level is L0 (movers in the clipmap; else none). sdf_movers_solid leaves out the
 // direct lights' movers: their spheres stand for the others where some mover is one (su.mv_n.w)
-fn clip_mv(p: vec3f) -> vec2f {
+fn clip_mv(p: vec3f, L0: i32) -> vec2f {
   var r = vec2f(1e9, -1.);
-  if (su.clip.z == 0.) { return r; }
-  let L0 = clip_level(p);
+  if (!MOVERS_IN_CLIP) { return r; }
   if (L0 >= 0) {
     var e: u32; let L = clip_fill(p, L0, 1, &e);
     let c = su.clip_lv[L]; let g = p / c.x - .5; let b = vec3i(floor(g)) >> vec3u(3u);
@@ -210,8 +206,17 @@ fn clip_mv(p: vec3f) -> vec2f {
   return r;
 }
 // the dynamic part: the movers in the clipmap and scene_dynamic's other objects
-fn clip_dyn(p: vec3f) -> vec2f { sdf_in_map = true; let r = op_u(clip_mv(p), scene_dynamic(p)); sdf_in_map = false; return r; }
-// Material id at a ray hit p, for a ray along rd, from the level lv voxels. Where two surfaces lie closer than the
+fn clip_dyn(p: vec3f) -> vec2f { return clip_dyn_l(p, clip_level(p)); }
+// clip_dyn given p's window level L: a point whose static and dynamic parts are both read finds its level once
+fn clip_dyn_l(p: vec3f, L: i32) -> vec2f { sdf_in_map = true; let r = op_u(clip_mv(p, L), scene_dynamic(p)); sdf_in_map = false; return r; }
+// The field at a point: its static and dynamic (distance, material id), and the level the static part was read at
+struct FieldAt { s: vec2f, d: vec2f, lv: i32 }
+fn field_at(p: vec3f) -> FieldAt {
+  let L = clip_level(p); var lv: i32;
+  let s = clip_static(p, L, &lv);
+  return FieldAt(s, clip_dyn_l(p, L), lv);
+}
+// Material id at a ray hit p (f: the field there), for a ray along rd, from the level lv voxels. Where two surfaces lie closer than the
 // field resolves (an object resting on a surface), the voxels between them hold both, and the ray that met the floor
 // under the object would take the object's own material. So the id is the nearest voxel's among those whose own
 // surface faces the ray: the field's slope along rd at the voxel, from its neighbours of the same id (the distance to
@@ -223,10 +228,9 @@ fn same_slope(v: vec2f, a: vec2f, z: vec2f) -> f32 {
   if (z.y == v.y) { return v.x - z.x; }
   return 0.;
 }
-fn hit_id(p: vec3f, rd: vec3f) -> f32 {
-  var h: f32; var lv: i32; let ds = clip_dh(p, &h, &lv); let dy = clip_dyn(p);
-  if (dy.x < ds) { return dy.y; }
-  if (lv < 0) { return 0.; }
+fn hit_id(p: vec3f, rd: vec3f, f: FieldAt) -> f32 {
+  if (f.d.x < f.s.x) { return f.d.y; }
+  let lv = f.lv; if (lv < 0) { return 0.; }
   let b = vec3i(floor(p / su.clip_lv[lv].x - .5));
   var best = 1e9; var id = -1.; var bd = 1e9; var idn = 0.;
   for (var j = 0; j < 8; j++) {
@@ -245,22 +249,21 @@ fn mesh_material(id: f32) -> Material {
   let m = mesh_mat(u32(id + .5));
   return Material(m.alb_rough.rgb, m.em_metal.rgb, m.alb_rough.a, m.em_metal.a);
 }
-fn map(p: vec3f) -> vec2f { return op_u(sdf_baked(p), clip_dyn(p)); }
-fn map_dh(p: vec3f, h: ptr<function, f32>) -> f32 { var lv: i32; return min(clip_dh(p, h, &lv), clip_dyn(p).x); }
-fn map_d(p: vec3f) -> f32 { var h: f32; return map_dh(p, &h); }
-fn calc_n(p: vec3f) -> vec3f { return grad_n(p, 0., -1.); }
+fn map(p: vec3f) -> vec2f { let f = field_at(p); return op_u(f.s, f.d); }
+fn map_d(p: vec3f) -> f32 { let L = clip_level(p); var h: f32; var lv: i32; return min(clip_dh_l(p, L, &h, &lv), clip_dyn_l(p, L).x); }
+fn calc_n(p: vec3f) -> vec3f { return hit_normal(p, 0., -1.); }
 // The field's normal at p by central differences, given the static and dynamic distances ds, dd there: where the dynamic
 // field (1-Lipschitz) clears the stencil, min(static, dynamic) = static at every tap, and only the static field is read.
 // The centre (its voxel size sets the step) and the six taps share one call site of the field: compilers inline every
 // call, and copies of the field read make up most of the compile time of a shader that shades hits.
-fn grad_n(p: vec3f, ds: f32, dd: f32) -> vec3f {
+fn hit_normal(p: vec3f, ds: f32, dd: f32) -> vec3f {
   var e = 0.; var still = false; var g = vec3f(0.);
   for (var i = -1; i < 6; i++) {
     let ax = select(vec3f(0.), vec3f(1.), vec3i(i >> 1u) == vec3i(0, 1, 2)); let s = select(1., -1., (i & 1) == 1);
     let q = p + ax * (s * e);
-    var h: f32; var lv: i32; var d = clip_dh(q, &h, &lv);
+    let L = clip_level(q); var h: f32; var lv: i32; var d = clip_dh_l(q, L, &h, &lv);
     if (i < 0) { e = max(.002, .35 * h); still = dd > ds + 2.5 * e; continue; }
-    if (!still) { d = min(d, clip_dyn(q).x); }
+    if (!still) { d = min(d, clip_dyn_l(q, L).x); }
     g += ax * (s * d);
   }
   return grad_dir(g);
@@ -276,9 +279,9 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
   var t = tmin; var dyn = -1e9; var t_e = tmin;
   var w = TRACE_RELAX; var sp = 0.; var spp = 0.;   // the relaxation; the last step's length and plain length
   for (var i = 0; i < 192; i++) {
-    let q = ro + rd * t; var h: f32; var lv: i32; var d = clip_dh(q, &h, &lv);
+    let q = ro + rd * t; let L = clip_level(q); var h: f32; var lv: i32; var d = clip_dh_l(q, L, &h, &lv);
     if ((VSKIP & 8192u) != 0u || dyn - abs(t - t_e) <= d) {
-      dyn = clip_dyn(q).x; t_e = t; d = min(d, dyn);
+      dyn = clip_dyn_l(q, L).x; t_e = t; d = min(d, dyn);
     }
     if (sp > spp && spp + d < sp) { t += spp - sp; w = 1.; sp = spp; continue; }
     if (d < max(.002, g_cone * t)) { return t; }
@@ -292,21 +295,25 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
 // Soft-shadow helpers: static distance without its material id, dynamic (d, id), and how
 // far the long open-space steps may trust the distance.
 fn shadow_static_d(p: vec3f) -> f32 { return clip_d(p); }
-// the same at the point p = o + r t of a march, which keeps sp: the stretch of t (xy) over which its last level (z)
-// holds (clip_span); within it the read takes that level
-fn shadow_static_d_ray(p: vec3f, o: vec3f, r: vec3f, t: f32, sp: ptr<function, vec3f>) -> f32 {
-  var L = i32((*sp).z);
-  if (!(t > (*sp).x && t < (*sp).y)) { L = clip_level(p); *sp = vec3f(clip_span(L, o, r, t), f32(L)); }
-  var h: f32; return clip_dh_l(p, L, &h);
+// The shadow march (lookup.wgsl soft_shadow_cone) finds a point's level once and reads its parts there.
+// march_level: the level of p; on the ray (p = o + r t) it keeps sp, the stretch of t (xy) over which its last level (z)
+// holds (clip_span), and within it takes that level.
+fn march_level(p: vec3f, o: vec3f, r: vec3f, t: f32, on_ray: bool, sp: ptr<function, vec3f>) -> i32 {
+  if (on_ray && t > (*sp).x && t < (*sp).y) { return i32((*sp).z); }
+  let L = clip_level(p);
+  if (on_ray) { *sp = vec3f(clip_span(L, o, r, t), f32(L)); }
+  return L;
 }
+fn march_static(p: vec3f, L: i32) -> f32 { var h: f32; var lv: i32; return clip_dh_l(p, L, &h, &lv); }
+fn march_dyn(p: vec3f, L: i32) -> vec2f { return clip_dyn_l(p, L); }
 const SH_LIP: f32 = 1.;   // every read bounds the distance from below
 fn shadow_dyn(p: vec3f) -> vec2f { return clip_dyn(p); }
 // material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
 // (0 where p's brick has no slot or none of its instances may be a light: then id 0 is none, clipmap.rs LIGHT)
 fn shadow_static_id(p: vec3f) -> f32 { return shadow_static_id_d(p, clip_d(p)); }
 // the same where the static distance d at p is known: one page read (the one the distance read made) and its voxels
-fn shadow_static_id_d(p: vec3f, d: f32) -> f32 {
-  let L = clip_level(p);
+fn shadow_static_id_d(p: vec3f, d: f32) -> f32 { return march_static_id(p, clip_level(p), d); }
+fn march_static_id(p: vec3f, L: i32, d: f32) -> f32 {
   if (L < 0) { return 0.; }
   var e: u32; let lv = clip_fill(p, L, 0, &e);
   let h = su.clip_lv[lv].x;
@@ -315,6 +322,5 @@ fn shadow_static_id_d(p: vec3f, d: f32) -> f32 {
   return clip_id_e(p, lv, e);
 }
 
-// Near-trace hits: the static part of map() (d, id), and the normal given the static and dynamic distances at p.
+// The static part of map() (d, id).
 fn map_static(p: vec3f) -> vec2f { return sdf_baked(p); }
-fn hit_normal(p: vec3f, ds: f32, dd: f32) -> vec3f { return grad_n(p, ds, dd); }

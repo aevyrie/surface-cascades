@@ -395,10 +395,15 @@ picks a phase.
 - Shaders are compiled without naga's runtime checks (about 20% of the view pass on Metal); `WGSL_CHECKED=1`
   restores them.
 - **Shader compile time.** GPU compilers inline every call, so a function is compiled once per call site that
-  reaches it: the shadow march (`soft_shadow_cone`) has one call site in `soft_shadow`, `soft_shadow` one in
-  `direct_light_m`, and `direct_light_m` one in `hit_direct` (lookup.wgsl). A search or a set of samples that reads the
-  field in several places is written as one loop with one read (`shadow_escape`, `clip_level`): NVIDIA's Direct3D 12
-  driver, which has the longest compiles, takes several times as long otherwise. The view pipeline is specialized per
+  reaches it, and NVIDIA's Direct3D 12 driver, which has the longest compiles, takes time in proportion to the reads of
+  the distance field and the probes left after inlining. So the heavy functions have one call site each, and code that
+  reads the field or the probes in several places is one loop with one read: the shadow march with its occluders' cross-sections
+  (`soft_shadow_cone`), a hit's light and irradiance from the probes (`probe_read`), a normal's taps (`hit_normal`). A
+  point's static and dynamic distances share one level search (`field_at`), and what is known of a hit is passed on, not
+  read again. The mesh movers' fields are left out of the marches where the clipmap holds the movers
+  (`MOVERS_IN_CLIP`). A pass that only reads another's result doesn't carry its code: the near trace, which shades its
+  hits, has one pipeline for the quads and for the pixels traced at this frame's pose (`near_main`). To time a change,
+  compare the CPU time of compiles, which other work on the machine distorts much less than their duration. The view pipeline is specialized per
   (debug view, primary mode) and compiled on first use, as are the reference views' and the probe overlay's passes
   (`Pipe::lazy`). Natively each module is compacted to what its entry points reach before the driver compiles it, and
   the pipelines created together compile in parallel, each on a thread of its own, alongside the scene's setup; a

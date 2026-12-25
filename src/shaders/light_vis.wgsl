@@ -18,7 +18,7 @@
 // HOLD); without LOD stamps every probe is. A light only moves in a test's favour by being retested, never by a
 // stale bit: lookup.wgsl drops bits tested before the light last moved. A light out of the ball's reach (below
 // LIGHT_CUT everywhere in it, vis_unreached) gets its bit without the test, so a moving light's retests stay near it.
-// Shadow factors (probe-ray hits, lookup.wgsl hit_direct): every probe's soft shadow toward each light, from its
+// Shadow factors (probe-ray hits, lookup.wgsl hit_light): every probe's soft shadow toward each light, from its
 // position, below its surface's horizon too (direct_light_m with g_vis_all), movers included, for probes read at
 // hits within VIS_HOLD frames, the static and the dynamic lights apart (solver.rs vis_stamps): a moving light costs a
 // refresh of its own factor, every frame. A static light's factor is due every VIS_PERIOD frames. Where the moving
@@ -288,36 +288,37 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let st = (m & ex) | (sp & ~SM);
   var V: array<f32, S_SLOTS>;
   g_vis_rec = true; g_vis_all = true;
-  for (var ps = 0u; ps < 2u; ps++) {
-    g_vis_stat = select(st, 0u, ps == 1u); g_vis_dyn = select(0u, sp, ps == 1u);
-    _ = direct_light_m(P, nrm, SH_LIFT, select(st | dm, sp, ps == 1u));
-    if (ps == 0u) { V = g_vis; }
-  }
-  g_vis_rec = false; g_vis_all = false; g_vis_stat = 0u; g_vis_dyn = 0u;
-  for (var j = 0u; j < S_WORDS; j++) {
-    if (((m >> (4u * j)) & 15u) == 0u) { continue; }
-    var v = unpack4x8unorm(g_need[vis_at(k, 4 + i32(j))]);
-    var vs = unpack4x8unorm(g_need[vis_at(k, VIS_SFAC + i32(j))]);
-    for (var c = 0u; c < 4u; c++) {
-      let i = 4u * j + c; let b = 1u << i;
-      if ((st & b) != 0u) { vs[c] = V[i]; }
-      if ((sp & b) != 0u) { v[c] = min(vs[c], g_vis[i]); }
-      else if ((m & b) != 0u) { v[c] = V[i]; }
+  // a third pass (one call site: compilers inline every call): the direct light at the probe (position and normal) from
+  // its factors as they then stand, for hits that take the stored light (lookup.wgsl hit_light)
+  for (var ps = 0u; ps < 3u; ps++) {
+    if (ps == 2u) {
+      g_vis_rec = false; g_vis_all = false;
+      for (var j = 0u; j < S_WORDS; j++) {
+        if (((m >> (4u * j)) & 15u) == 0u) { continue; }
+        var v = unpack4x8unorm(g_need[vis_at(k, 4 + i32(j))]);
+        var vs = unpack4x8unorm(g_need[vis_at(k, VIS_SFAC + i32(j))]);
+        for (var c = 0u; c < 4u; c++) {
+          let i = 4u * j + c; let b = 1u << i;
+          if ((st & b) != 0u) { vs[c] = V[i]; }
+          if ((sp & b) != 0u) { v[c] = min(vs[c], g_vis[i]); }
+          else if ((m & b) != 0u) { v[c] = V[i]; }
+        }
+        g_need[vis_at(k, 4 + i32(j))] = pack4x8unorm(v);
+        if (((st >> (4u * j)) & 15u) != 0u) { g_need[vis_at(k, VIS_SFAC + i32(j))] = pack4x8unorm(vs); }
+      }
+      var fw = Words();
+      for (var j = 0u; j < S_WORDS; j++) { set_word(&fw, j, g_need[vis_at(k, 4 + i32(j))]); }
+      g_vis_in = fw; g_vis_use = ALL_SLOTS;
     }
-    g_need[vis_at(k, 4 + i32(j))] = pack4x8unorm(v);
-    if (((st >> (4u * j)) & 15u) != 0u) { g_need[vis_at(k, VIS_SFAC + i32(j))] = pack4x8unorm(vs); }
+    g_vis_stat = select(0u, st, ps == 0u); g_vis_dyn = select(0u, sp, ps == 1u);
+    let Ed = direct_light_m(P, nrm, SH_LIFT, select(select(st | dm, sp, ps == 1u), ALL_SLOTS, ps == 2u));
+    if (ps == 0u) { V = g_vis; }
+    if (ps == 2u) { g_need[vis_at(k, VIS_EDIR)] = pack2x16float(Ed.rg); g_need[vis_at(k, VIS_EDIR + 1)] = pack2x16float(vec2f(Ed.b, 0.)); }
   }
+  g_vis_use = 0u;
   if (st != 0u || SM != g_need[vis_at(k, VIS_SMASK)]) { g_need[vis_at(k, VIS_SMASK)] = SM | st; }
   if (due) { g_need[vis_at(k, 1)] = F; g_need[vis_at(k, VIS_STATIC)] = ex; }
   // a factor marched again with the moving objects is no longer a kept static-only one
   if (sw != 0u) { g_need[vis_at(k, VIS_STATIC)] &= ~sw; }
   if (dm != 0u) { g_need[vis_at(k, 2)] = F; }
-  // the direct light at the probe (position and normal) from its factors as they now stand, for hits that take the
-  // stored light (lookup.wgsl hit_light)
-  var fw = Words();
-  for (var j = 0u; j < S_WORDS; j++) { set_word(&fw, j, g_need[vis_at(k, 4 + i32(j))]); }
-  g_vis_in = fw; g_vis_use = ALL_SLOTS;
-  let Ed = direct_light_m(P, nrm, SH_LIFT, ALL_SLOTS);
-  g_vis_use = 0u;
-  g_need[vis_at(k, VIS_EDIR)] = pack2x16float(Ed.rg); g_need[vis_at(k, VIS_EDIR + 1)] = pack2x16float(vec2f(Ed.b, 0.));
 }
