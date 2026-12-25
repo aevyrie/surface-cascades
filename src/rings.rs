@@ -22,9 +22,10 @@
 //! No frame waits for any of this. The rings belong to a job (`RingJob`, job.rs) that follows the newest camera
 //! (`RingSet::track`) and publishes what it changed in bounded parts (`RingUpdate`): each is complete in itself, its cell
 //! index, probes and links agreeing once it is applied whole, so the frame draws with the probes it has and the coarser
-//! levels answer where finer ones are still to come. For a camera the job first moves the windows (finest levels first,
-//! so that probes go before the parents they merge), then gives slots to cells it already knows, then snaps: what the
-//! view reads before what lies behind it, the coarse levels first, the chunks nearest the view first in a level. A newer
+//! levels answer where finer ones are still to come. For a camera the job goes through the levels, the coarsest
+//! first: it moves the level's window, gives slots to cells it already knows, then snaps those the view reads, the chunks
+//! nearest the view first. A finer level keeps its old window until its turn, so after a jump the light comes back from
+//! the coarse levels on while the old place's slots are still being freed. What lies behind the view follows. A newer
 //! camera takes over between two rounds of snapping; a cell that leaves its window before its turn is never snapped.
 //!
 //! View-limited entries: a level whose intervals end inside its stack's selection box (l0·(2^(k+1) − 1) ≤ K·sb)
@@ -69,8 +70,8 @@ const ESTIMATE_CLOSE: f32 = 1.25;
 const K_STEPS: f32 = 64.0;
 /// The most an update changes (`RingUpdate`): slots, and links (but for the children of its last changed parent). The
 /// texels of its fresh probes are bounded too (`RingJob::follow`): each traces its whole map on the frame it arrives.
-const UPDATE_SLOTS: usize = 1024;
-const UPDATE_LINKS: usize = 4096;
+const UPDATE_SLOTS: usize = 4096;
+const UPDATE_LINKS: usize = 8192;
 /// updates published and not yet taken; with these waiting, the job gathers more into the next one
 const QUEUED: usize = 2;
 /// chunks snapped between two looks for a newer camera
@@ -211,6 +212,7 @@ struct Pending {
 }
 
 impl Pending {
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
@@ -1174,22 +1176,20 @@ impl RingSet {
         best.into_iter().map(|b| b.1).collect()
     }
 
-    /// Brings the rings to camera `cam` with view `view`: the windows, the slots of the cells they know, then the cells
-    /// still to be snapped. False if a newer camera arrived first: the rings are consistent, and what is left is found
-    /// again from there.
+    /// Brings the rings to camera `cam` with view `view`, coarse levels first: each level's window, the slots of the
+    /// cells it knows, then its cells still to be snapped. False if a newer camera arrived first: the rings are
+    /// consistent, and what is left is found again from there.
     async fn track<S: Surface + ?Sized>(&mut self, sdf: &S, cam: Vec3, view: Option<View>, io: &mut Io) -> bool {
         io.cam = cam;
         let order = self.order.clone();
-        for &e in order.iter().rev() {
-            self.move_window(e, cam, io).await;
-        }
-        for &e in &order {
-            if self.entries[e].owed || view.is_some_and(|v| self.behind(e, v) >= REFIT_CELLS) {
-                self.fit(e, view.or(self.entries[e].last), io).await;
-            }
-        }
         for seen in [true, false] {
             for &e in &order {
+                if seen {
+                    self.move_window(e, cam, io).await;
+                    if self.entries[e].owed || view.is_some_and(|v| self.behind(e, v) >= REFIT_CELLS) {
+                        self.fit(e, view.or(self.entries[e].last), io).await;
+                    }
+                }
                 loop {
                     let chunks = self.next_chunks(e, cam, view, seen);
                     if chunks.is_empty() {
