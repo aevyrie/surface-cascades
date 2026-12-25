@@ -427,6 +427,9 @@ const LIGHT_CUT: f32 = .004;
 const VIS_CACHE: bool = true;
 // a probe read within this many frames stays current (light_vis.wgsl); hit_light restamps it after half of that
 const VIS_HOLD: u32 = 16u;
+// the factors that a moving light or a moving object's motion changes are marched again every so many frames, and read
+// until then (the change-response target); full refreshes of the factors spread over as many
+const VIS_PERIOD: u32 = 4u;
 const VIS_RHO: f32 = 1.;
 // (blocked bits, frame tested) of the nearest level-0 probe within VIS_RHO spacings of ro ((0, 0): none)
 fn vis_word(ro: vec3f) -> vec2u {
@@ -751,7 +754,8 @@ const VIS_ACC: u32 = S_WORDS + 1u;
 fn vis_probe(q: ProbeW, lv: i32, ro: vec3f, n: vec3f, tier: i32, acc: ptr<function, array<vec4f, VIS_ACC>>, ws: ptr<function, f32>) {
   let k = q.k; let F = u32(frame.sun_col.w); let dm = frame.num_rects.y;
   if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
-  let cur = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && (dm == 0u || g_need[vis_at(k, 2)] >= max(frame.num_rects.w, 1u));
+  let sd = g_need[vis_at(k, 2)];
+  let cur = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && (dm == 0u || sd >= max(frame.num_rects.w, 1u) || (sd != 0u && sd + VIS_PERIOD > F));
   var w = q.w;
   if (tier == 1) { let pp = g_pn[k].xyz; w = q.tri * probe_side(lv, pp, ro, n) * probe_side(lv, ro, pp, g_pn[lvl.num.y + k].xyz); }
   w = select(0., w, cur);
@@ -770,9 +774,10 @@ fn vis_level_end(acc: array<vec4f, VIS_ACC>, ws: f32, wt: f32, rest: ptr<functio
   *rest -= a;
 }
 // Direct light at a probe-ray hit: every light evaluated at the hit, its shadow factor interpolated from the probes'
-// cached visibility (light_vis.wgsl, probe_factors) instead of marched. Where no probe covers the hit it marches every
-// light, and so does a hit on a rigid moving object (`mover`: on_rigid_mover): the world's probes sit on the static surfaces, whose shadow says
-// nothing of a mover's (a sunlit card turning in a dark room is in the shadow of every probe around it). With
+// cached visibility (light_vis.wgsl, probe_factors) instead of marched. A hit on a rigid moving object (`mover`:
+// on_rigid_mover) takes them from the object's own probes (mover_factors): the world's probes sit on the static surfaces,
+// whose shadow says nothing of a mover's (a sunlit card turning in a dark room is in the shadow of every probe around
+// it). Where no probe covers the hit it marches every light. With
 // `bounce` also the irradiance irr_terms(p + n * .01, n, false, base) gives there (HitLight.b), from the same read of the probes (probe_read).
 // One direct_light_m call site (GPU compilers inline every call).
 // With g_hit_stored the direct light is the probes' stored light (light_vis.wgsl: each probe's lights at its own
@@ -789,13 +794,15 @@ fn lit_slots(f: Words) -> u32 {
   return m;
 }
 var<private> g_hit_stored: bool = false;
-fn hit_light(p: vec3f, n: vec3f, mover: bool, bounce: bool, base: bool) -> HitLight {
+fn hit_light(p: vec3f, n: vec3f, mover: bool, on: i32, bounce: bool, base: bool) -> HitLight {
   g_vis_use = 0u;
   let dir = VIS_CACHE && frame.direct != 0u && !mover;
-  let f = probe_read(p + n * .01, n, dir, bounce, base, false);
-  if (g_hit_stored && g_pf_ok) { return HitLight(g_pf_ed, g_pf_irr); }
+  // (the factors go straight to g_vis_in: DXC loses them through a local that is assigned again)
+  g_vis_in = probe_read(p + n * .01, n, dir, bounce, base, false);
+  if (mover && VIS_CACHE && frame.direct != 0u) { g_vis_in = mover_factors(on, p + n * .01, n); }
+  if (!mover && g_hit_stored && g_pf_ok) { return HitLight(g_pf_ed, g_pf_irr); }
   var lit = ALL_SLOTS;
-  if (g_pf_ok) { g_vis_in = f; g_vis_use = ALL_SLOTS; lit = lit_slots(f); }
+  if (g_pf_ok) { g_vis_use = ALL_SLOTS; lit = lit_slots(g_vis_in); }
   let R = direct_light_m(p, n, SH_LIFT, lit);
   g_vis_use = 0u;
   return HitLight(R, g_pf_irr);
@@ -1022,9 +1029,10 @@ fn near_open(lv: i32, p: vec3f, n: vec3f) -> vec4f {
   return vec4f(near_mix(aa, wa, ab, wb, wt), near_cov(wa, wb, wt));
 }
 
-// MOVER_STUB: no mover's light where the mover probes aren't bound; the viewer and the cascades swap in
+// MOVER_STUB: no mover's light where the mover probes aren't bound; the viewer and the passes with ray hits swap in
 // shaders/mover_lookup.wgsl (movers.rs).
 const MV_FIND: i32 = -2;
 struct MoverE { e: vec3f, w: f32 }
 fn mover_light(p: vec3f, n: vec3f, on: i32) -> MoverE { return MoverE(vec3f(0.), 0.); }
 fn hit_mover(f: FieldAt) -> i32 { return -1; }
+fn mover_factors(m: i32, p: vec3f, n: vec3f) -> Words { g_pf_ok = false; return Words(); }

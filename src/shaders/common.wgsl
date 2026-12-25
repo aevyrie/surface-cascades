@@ -43,7 +43,7 @@ struct Frame {
   lod2: vec4f,                          // x = LOD on, y = blend band, z = bounce at hits reads cascade 0 (lodHit c0)
   num_rects: vec4u,                     // x = rectangle lights; y-w: dynamic lights (solver.rs vis_stamps)
   sun_ext: vec4f,                       // x = tan of the sun's angular radius (its soft-shadow cone)
-  static_lights: vec4u,                 // x = 1 if a static surface can be a direct light (solver.rs static_lights), y = the frame the moving geometry last changed (vis_stamps)
+  static_lights: vec4u,                 // x = 1 if a static surface can be a direct light (solver.rs static_lights), y = the frame the moving geometry last changed (vis_stamps), z = 1 if it moves other than as the mesh movers su.mv lists
   // rectangle lights: per light corner, e1, e2 (emitting toward e1 × e2), radiance (its w = frame the rectangle last
   // moved). Last, and only the scene's tier of them (SCENE_RECTS): the uniform holds MAX_RECTS, and a scene with
   // fewer rect lights reads a smaller uniform.
@@ -106,7 +106,12 @@ const VIS_SMASK: i32 = VIS_STATIC + 1;
 const VIS_SFAC: i32 = VIS_SMASK + 1;
 const VIS_EDIR: i32 = VIS_SFAC + i32(SLOT_WORDS);
 const VIS_WORDS: i32 = VIS_EDIR + 2;
-fn vis_at(k: i32, j: i32) -> i32 { return lvl.num.w - 4 - VIS_WORDS * lvl.a[0].w + VIS_WORDS * (k - lvl.a[0].z) + j; }
+// The mover probes' words follow the world probes': mover probe i (mover_common.wgsl) is k = lvl.num.y + i, lvl.a[0].y of
+// them. Then, up to lvl.num.w, two words per mover (mv_mark_at): the LOD frames its probes were last read for a visible
+// pixel (g_mark 1) and at a hit of a probe such a pixel read (g_mark 2; movers.rs schedule).
+const MV_MARK_WORDS: i32 = 16;
+fn mv_mark_at(m: i32, c: i32) -> i32 { return lvl.num.w - MV_MARK_WORDS + 2 * m + c; }
+fn vis_at(k: i32, j: i32) -> i32 { return lvl.num.w - MV_MARK_WORDS - VIS_WORDS * (lvl.a[0].w + lvl.a[0].y - k) + j; }
 @group(0) @binding(18) var<storage, read_write> g_need: array<u32>;   // [0, lvl.num.w): need stamps; then the cell index (g_index)
 var<private> g_mark: u32 = 0u;
 // cascade pass: count reads, and reads of probes that changed since the reader's slice last updated (g_since, the

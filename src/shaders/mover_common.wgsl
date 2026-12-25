@@ -6,8 +6,8 @@ struct MoverU {
   rot: array<mat3x3f, 8>,     // world-from-local rotation
   grid: array<vec4f, 32>,     // [mover * MAXML + level]: local grid min, spacing
   dims: array<vec4i, 32>,     // [mover * MAXML + level]: nx, ny, nz, cell offset
-  info: array<vec4i, 8>,      // LOD level, active, in view, update without history (movers.rs schedule)
-  a: vec4u,                   // number of movers, viewer lookups on, contact on, -
+  info: array<vec4i, 8>,      // LOD level, active, its period's extra log2, finest level current (movers.rs schedule)
+  a: vec4u,                   // number of movers, lookups on, contact on, bits: the movers that moved this frame
   b: vec4f,                   // contact range, temporal, fresh, -
   c: vec4u,                   // frame, r0, number of mover levels, probes of all levels
   lv: array<vec4u, 4>,        // per level: first probe, probe count, first radiance texel, r (directions per side)
@@ -28,3 +28,11 @@ fn mv_cell(m: i32, j: i32, c: vec3i) -> i32 {
 fn mv_dat(k: i32, i: i32) -> vec4f { return g_irr[(i32(mu.off.y) + k) * 5 + i]; }
 // the level mover m is read at: its LOD level, at most its top level (movers.rs schedule). Below it nothing is traced.
 fn mv_lv(m: i32) -> i32 { return min(mu.info[m].x, i32(mu.c.z) - 1); }
+// whether texel i of mover m's level j (counted over the level's probes, r² each) updates this frame: every
+// 2^(max(j, L) + z) frames (the world cascade's default rate; L: the mover's LOD level, z: what its readers and the
+// texel budget slow it by, movers.rs schedule), round robin over the probes, those of a cascade workgroup together;
+// a level finer than those the mover kept current, every frame. No level below the one it is read at.
+fn mv_due(m: i32, j: i32, i: u32) -> bool {
+  let rr = mu.lv[j].w * mu.lv[j].w; let e = u32(max(j, mu.info[m].x) + mu.info[m].z);
+  return j >= mv_lv(m) && (j < mu.info[m].w || (i / max(rr, 64u) + mu.c.x) % (1u << e) == 0u);
+}

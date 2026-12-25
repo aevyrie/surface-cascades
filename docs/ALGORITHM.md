@@ -346,10 +346,17 @@ over the floor's probes) or inside static solid (snapped where a partition's end
 
 A mover is read, by pixels and by ray hits on it, at one level: L, the world level whose range R·2ᴸ (Scheduling and
 time, for the mover's level-0 spacing) reaches the mover's bounding sphere, at most its top level. That is the
-spacing the world serves at that distance. Its levels below L are neither traced nor read, and level j ≥ L updates
-every 2^max(j, L) frames. Only movers in view update; one coming into view, or read at a finer level than it kept
-current, updates every level it traces at once, without history. Out of view it stays read at the finest level it
-kept current, or coarser as it recedes.
+spacing the world serves at that distance. Its levels below L are neither traced nor read; level L's rays start at the
+probe, the others' at their interval. Level j ≥ L updates every 2^(max(j, L) + z) frames. z is 0 for a mover whose
+probes a pixel read lately, 1 where only ray hits did, and 3 where nothing did (a mover behind a wall stays near
+current, for when it comes into view): lookups stamp the mover they read, and the stamps come back with the world
+probes'. Then z grows for all movers together until the texels they trace in a frame fit a 16th of the GI budget, of
+which they are part, so their cost has a ceiling however many there are. Levels a mover comes to be read at finer than
+those it kept current are brought in at once.
+
+The clipmap holds the rigid movers too, apart from the static instances: a mover that moves recomposites the bricks
+within the distance cap of its box at the old and the new pose, and a brick no mover comes that near bounds their
+distance by the cap.
 
 **Skinned meshes** (glTF skins, `skin.rs`) are drawn and lit, but take no part in the light transport. The raster
 pass skins them in the vertex stage (`raster.wgsl` `vs_skin`): each vertex is Σ wⱼ Mⱼ v with Mⱼ the joint's world
@@ -632,14 +639,17 @@ blocked count too: otherwise the choice, and with it the light's shadow, would c
 
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
 quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every
-light, below its surface's horizon too; movers included), refreshed every 4 frames while hits read it, at once when a
-light moves, and at once for a light whose cones a moving object that occludes moved within reach of (its bounding
-sphere grown by how far it moved, against the cones' widest radius about the axis).
-At a refresh, the distance field of the moving objects that occlude (moving direct lights don't: the march steps
+light, below its surface's horizon too; movers included). While hits read a probe, each frame checks what changed for
+it: a light whose cones a moving object that occludes moved within reach of (its bounding
+sphere grown by how far it moved, against the cones' widest radius about the axis) has its factor marched again, and
+so has a light that moves and reaches the probe, on the probe's turn, one frame in 4; the others hold as they are. The marches go on a list, one per probe and light, that a pass runs in parallel; then each
+probe with work takes in its factors. A probe that
+comes to be read (new, or not read for 16 frames) has all its factors refreshed, spread over 4 frames.
+At such a refresh, the distance field of the moving objects that occlude (moving direct lights don't: the march steps
 through them) is first cone-marched alone along each static light's shadow ray with its Lipschitz bound (as for the
 specular lobe), over a cone wide enough for the march's sub-cones. Where it clears them, the march reads the static field only, so the factor depends only on the probe's slot, the light and the
 static field: it is kept as it is, exactly, until the slot takes in a new cell, the light moves, or a moving object
-comes within reach of the cones (then the march reads both fields, at each refresh). A hit evaluates
+comes within reach of the cones (then the march reads both fields). A hit evaluates
 every light itself, unshadowed in closed form, and takes each one's shadow factor interpolated from the probes: from
 the levels of its ring stack finest first, each taking the share its irradiance weight covers (trilinear × normal
 similarity: a probe's factor of a light below its own surface's horizon is that surface's shadow), as the irradiance
@@ -647,10 +657,11 @@ fallback reads them, so a hit out of view of the view-limited levels reads the c
 faces the hit's way (edges, undersides, small parts), a second pass
 weighs each probe by its trilinear weight alone, among those that see the hit: in front of the hit's surface plane,
 and the hit in front of the probe's, both within a quarter of the stack's base spacing (as the irradiance fallback),
-so never a probe across a wall. Only where neither covers it with a current cache, or on a rigid moving object, does
-a hit march its lights: the world's probes sit on
-the static surfaces, and their shadow says nothing of a mover's surface (a sunlit card turning in a dark room lies in
-the shadow of every probe around it).
+so never a probe across a wall. A hit on a rigid moving object takes the factors from the object's own probes, with
+the weights of their irradiance: the world's probes sit on the static surfaces, and their shadow says nothing of a
+mover's surface (a sunlit card turning in a dark room lies in the shadow of every probe around it). A mover's probes
+move with it, so while it moves all the factors that hits read there are marched again, each probe's one frame in 4. Only where no probe
+covers it with a current cache does a hit march its lights.
 
 - **E8, shadow approximation.** Penumbrae are estimated from straight edges: the SDF's minimum distance along
   the ray outside occluders, and two cross-sections of each occluder the ray passes through, so at corners (two

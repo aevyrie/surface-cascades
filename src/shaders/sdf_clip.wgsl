@@ -12,7 +12,7 @@
 // id + 1, 0 for none), so a point's trilinear read stays in its slot: one page read and one filtered read per sample.
 // Empty static bricks: the distance is 1-Lipschitz, so at p it is at least |d_c| - |p - c| with d_c's sign, and no
 // voxel of theirs comes within the band, so no point within the band less half a voxel diagonal. Without a mover
-// slot, the movers are bounded by their spheres (farther than the cap there).
+// slot, the movers are bounded by their spheres, and by the cap where the page says none is within it.
 // Dense samples (binding 12, R16Float): per level the static distance at every fourth voxel, centre (4j + 2)·h_L,
 // texel j - 2·o_L (level L at z = DENSE·L). A static read starts there: its trilinear read v is within m of the
 // distance (1-Lipschitz: a corner sample differs by at most its distance from p, and the weighted sum of those is at
@@ -24,6 +24,7 @@
 // dynamic part (clip_dyn), so a mover moving leaves the static part as it was.
 const CLIP_NO_SLOT: u32 = 0x80000000u;
 const CLIP_LIGHT: u32 = 0x40000000u;   // a static page's slot may hold a direct light's id
+const CLIP_EMPTY: u32 = 0xffffffffu;   // a movers' page: none within the cap of the brick (clipmap.rs EMPTY)
 const CLIP_UNFILLED: u32 = 0x80007fffu;   // no slot yet: the next coarser level answers (CLIP_NO_SLOT with an f16 NaN)
 // a slot's distance (r: 0 at 128/255, ±1 at 1/255 and 1) in voxels of the cap su.clip.w, times the level's voxel h;
 // its material id (g: id + 1, 0 for none)
@@ -187,7 +188,7 @@ fn clip_d(p: vec3f) -> f32 { var h: f32; var lv: i32; return clip_dh(p, &h, &lv)
 // the rigid movers' (distance, material id) at p, whose window level is L0 (movers in the clipmap; else none). sdf_movers_solid leaves out the
 // direct lights' movers: their spheres stand for the others where some mover is one (su.mv_n.w)
 fn clip_mv(p: vec3f, L0: i32) -> vec2f {
-  var r = vec2f(1e9, -1.);
+  var r = vec2f(1e9, -1.); var far = -1e9;
   if (!MOVERS_IN_CLIP) { return r; }
   if (L0 >= 0) {
     var e: u32; let L = clip_fill(p, L0, 1, &e);
@@ -197,13 +198,15 @@ fn clip_mv(p: vec3f, L0: i32) -> vec2f {
       let d = clip_dec(textureSampleLevel(sdf_vol, sdf_samp, (o + l + .5) * su.clip_pool.xyz, 0.).r, c.x);
       return vec2f(d, clip_dec_id(textureLoad(sdf_vol, vec3i(o + round(l)), 0).g));
     }
+    if (e == CLIP_EMPTY) { far = su.clip.w * c.x; }
   }
   for (var i = 0u; i < 8u; i++) {
     if (i >= su.mv_n.x) { break; }
     let S = su.mv[5u * i + 3u]; let M = su.mv[5u * i + 4u]; let ds = length(p - S.xyz) - S.w;
     if (S.w >= 0. && !(sdf_movers_solid && M.z != 0.) && ds < r.x) { r = vec2f(ds, M.y); }
   }
-  return r;
+  // (inside a sphere too, where the mover's box stays clear of the brick)
+  return vec2f(max(r.x, far), r.y);
 }
 // the dynamic part: the movers in the clipmap and scene_dynamic's other objects
 fn clip_dyn(p: vec3f) -> vec2f { return clip_dyn_l(p, clip_level(p)); }

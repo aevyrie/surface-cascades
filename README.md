@@ -429,7 +429,7 @@ picks a phase.
   shadows skip material lookups.
 - Light visibility cache (`light_vis.wgsl`): each cascade-0 probe proves which lights static geometry blocks for every
   point within one spacing of it, and shading points skip those lights' shadow marches (the march would return 0).
-  Bits tested before a light last moved are ignored. Every probe also caches each light's shadow factor at its
+  Bits tested before a light last moved are ignored. Every probe, the movers' own included, also caches each light's shadow factor at its
   position: probe-ray hits evaluate the lights in closed form with those factors interpolated instead of marching.
   Off with clipmaps and scenes whose static SDF is animated; `VIS_CACHE=0` turns it off (A/B).
 - Tile shadow clearance (view.wgsl `tile_main`, `tile_light_main`; lookup.wgsl `tile_light`): per 8×8-pixel tile and

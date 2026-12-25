@@ -178,9 +178,9 @@ fn lobe_hit(q: vec3f, rd: vec3f, nq: vec3f, f: FieldAt) -> vec3f {
   if (dot(mat.alb, mat.alb) > 0.) {
     // direct light and bounce at the hit from one read of the probes (lookup.wgsl hit_light): the bounce as probe-ray
     // hits take it, the direct light the probes' stored light (g_hit_stored)
-    let m = mover_light(q + nq * .01, nq, hit_mover(f));
+    let on = hit_mover(f); let m = mover_light(q + nq * .01, nq, on);
     g_hit_stored = true;
-    let hl = hit_light(q, nq, on_rigid_mover(f), m.w < 1., false);
+    let hl = hit_light(q, nq, on_rigid_mover(f), on, m.w < 1., false);
     g_hit_stored = false;
     L += mat.alb * (1. - mat.metal * .5) / PI * (mix(hl.b, m.e, m.w) + hl.d);
   }
@@ -337,9 +337,9 @@ fn near_hit_radiance(q: vec3f, rd: vec3f) -> vec3f {
   var L = select(mat.em, vec3f(0.), is_direct_light(m.y));
   if (dot(mat.alb, mat.alb) > 0.) {
     // direct light and bounce from one read of the probes (lookup.wgsl hit_light)
-    let nq = hit_normal(q, f.s.x, f.d.x); var E = vec3f(0.);
-    var m = MoverE(vec3f(0.), 0.); if ((VSKIP & 8u) == 0u) { m = mover_light(q + nq * .01, nq, hit_mover(f)); }
-    let hl = hit_light(q, nq, on_rigid_mover(f), (VSKIP & 8u) == 0u && m.w < 1., false);
+    let nq = hit_normal(q, f.s.x, f.d.x); let on = hit_mover(f); var E = vec3f(0.);
+    var m = MoverE(vec3f(0.), 0.); if ((VSKIP & 8u) == 0u) { m = mover_light(q + nq * .01, nq, on); }
+    let hl = hit_light(q, nq, on_rigid_mover(f), on, (VSKIP & 8u) == 0u && m.w < 1., false);
     if ((VSKIP & 4u) == 0u) { E += hl.d; }
     if ((VSKIP & 8u) == 0u) { E += mix(hl.b, m.e, m.w); }
     L += hit_albedo(mat, nq, rd) / PI * E;
