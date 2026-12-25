@@ -435,6 +435,9 @@ const LIGHT_CUT: f32 = .004;
 const VIS_CACHE: bool = true;
 // a probe read within this many frames stays current (light_vis.wgsl); hit_light restamps it after half of that
 const VIS_HOLD: u32 = 16u;
+// the factors that a moving light or a moving object's motion changes are marched again every so many frames, and read
+// until then (the change-response target); full refreshes of the factors spread over as many
+const VIS_PERIOD: u32 = 4u;
 const VIS_RHO: f32 = 1.;
 // (blocked bits, frame tested) of the nearest level-0 probe within VIS_RHO spacings of ro ((0, 0): none)
 fn vis_word(ro: vec3f) -> vec2u {
@@ -762,7 +765,8 @@ const VIS_ACC: u32 = S_WORDS + 1u;
 fn vis_probe(q: ProbeW, lv: i32, ro: vec3f, n: vec3f, tier: i32, acc: ptr<function, array<vec4f, VIS_ACC>>, ws: ptr<function, f32>) {
   let k = q.k; let F = u32(frame.sun_col.w); let dm = frame.num_rects.y;
   if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
-  let cur = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && (dm == 0u || g_need[vis_at(k, 2)] >= max(frame.num_rects.w, 1u));
+  let sd = g_need[vis_at(k, 2)];
+  let cur = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && (dm == 0u || sd >= max(frame.num_rects.w, 1u) || (sd != 0u && sd + VIS_PERIOD > F));
   var w = q.w;
   if (tier == 1) { let pp = g_pn[k].xyz; w = q.tri * probe_side(lv, pp, ro, n) * probe_side(lv, ro, pp, g_pn[lvl.num.y + k].xyz); }
   w = select(0., w, cur);

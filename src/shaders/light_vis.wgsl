@@ -21,9 +21,9 @@
 // Shadow factors (probe-ray hits, lookup.wgsl hit_light): every probe's soft shadow toward each light, from its
 // position, below its surface's horizon too (direct_light_m with g_vis_all), movers included, for probes read at
 // hits within VIS_HOLD frames, the static and the dynamic lights apart (solver.rs vis_stamps): a moving light costs a
-// refresh of its own factor, every frame. A static light's factor is marched when a probe comes to be read, and again
+// refresh of its own factor, every VIS_PERIOD frames, and a static light's factor is marched when a probe comes to be read, and again
 // when a moving object moves within reach of its cones (vis_need). A mover's own probes (movers.rs) keep factors the same
-// way, for hits on the mover, marched again whenever it moves. Where at a full refresh the moving objects that occlude are proved clear of its cones (vis_clear), its march reads the static field only: the factor then depends
+// way, for hits on the mover, marched again every VIS_PERIOD frames while it moves. Where at a full refresh the moving objects that occlude are proved clear of its cones (vis_clear), its march reads the static field only: the factor then depends
 // only on the probe's slot, the light and the static field, none of which changed while the cache stays current, so a
 // factor marched that way (bit i of vis_at(k, VIS_STATIC)) is kept as long as they stay clear, and marched again only once
 // one comes within reach. While no moving geometry changed since a probe's last refresh (frame.static_lights.y, the
@@ -33,7 +33,6 @@
 const VIS_N: i32 = 7;             // grid samples per side of the disk
 const VIS_FILL: u32 = 8u;         // probes never tested are first tested over this many frames
 const VIS_OFF: f32 = .015;
-const VIS_PERIOD: u32 = 4u;       // full refreshes of the shadow factors spread over this many frames (the change-response target)
 
 fn vis_dist(q: vec3f) -> f32 { return shadow_static_d(q); }
 fn vis_normal(q: vec3f) -> vec3f {
@@ -221,15 +220,17 @@ fn vis_point(k: i32) -> VisProbe {
 // - stale: the lights whose blocked bits to test (base probes). Tested once, then again after a light moves if a visible
 //   pixel read the probe recently.
 // - m: the lights whose shadow factors to march, for probes read at probe-ray hits recently (hits don't read them without
-//   direct light: read). The dynamic lights' (frame.num_rects.y) every frame, of those that reach a hit reading the
+//   direct light: read). The dynamic lights' (frame.num_rects.y) on the probe's turn (dyn), one frame in VIS_PERIOD, if
+//   one moved since it last did, or at once where they are older than that; of those that reach a hit reading the
 //   probe (dm; within two spacings: elsewhere hits drop the light before its factor). The static lights' when a moving object moved
 //   within reach of their cones (sw): su.mv lists every motion, so for a probe checked last frame too (tracked) nothing
 //   else changes a factor, and this frame's check keeps all of them current.
 // - due: a full refresh, for a probe not checked last frame (new, or read again), or whose lights changed set (cur
 //   false), or where geometry moves other than as su.mv lists (frame.static_lights.z). New probes spread it over
 //   VIS_PERIOD frames, hits reading coarser levels meanwhile. The factors kept from before (cur) hold for the static
-//   field at the probe's position, so a mover's probes keep none across a move or a gap.
-struct VisNeed { stale: u32, read: bool, dm: u32, m: u32, sw: u32, due: bool, cur: bool, tracked: bool }
+//   field at the probe's position, so a mover's probes keep none across a move or a gap: while it moves they are
+//   refreshed in full, on their turn as the dynamic lights' factors.
+struct VisNeed { stale: u32, dyn: bool, dm: u32, m: u32, sw: u32, due: bool, cur: bool, tracked: bool }
 fn vis_static_light(i: u32) -> bool {
   return !((frame.num_rects.y & (1u << i)) != 0u || (i >= min(frame.num_lights, MAX_LIGHTS) && i < 8u) || i >= n_slots()
            || (i == 8u && !(dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.)));
@@ -247,16 +248,20 @@ fn vis_need(k: i32, q: VisProbe) -> VisNeed {
     }
   }
   if (!((recent && world) || g_need[vis_at(k, 3)] + VIS_HOLD >= F) || frame.direct == 0u) { return r; }
-  r.read = true;
-  if (frame.num_rects.y != 0u) {
+  let turn = (u32(k) + F) % VIS_PERIOD == 0u;
+  let sf = g_need[vis_at(k, 1)]; let last = sf != 0u && sf + 1u >= F;
+  r.cur = sf >= max(frame.num_rects.z, 1u);
+  let old = !r.cur || sf + VIS_PERIOD <= F;
+  if (!world) { r.cur = r.cur && last && (mu.a.w & (1u << u32(q.mv))) == 0u; }
+  r.tracked = r.cur && last && frame.static_lights.z == 0u;
+  r.due = !r.tracked && (turn || select(old, sf != 0u && !r.cur, world));
+  // (sd = F: the scan listed it for them this frame)
+  let sd = g_need[vis_at(k, 2)];
+  r.dyn = sd == F || (sd < max(frame.num_rects.w, 1u) && (turn || sd + VIS_PERIOD <= F)) || (!world && r.due);
+  if (r.dyn && frame.num_rects.y != 0u) {
     let s = select(mu.grid[max(q.mv, 0) * MAXML + mv_lv(max(q.mv, 0))].w, lvx.c[entry_of(min(k, lvl.num.y - 1))].x, world);
     for (var i = 0u; i < S_SLOTS; i++) { if ((frame.num_rects.y & (1u << i)) != 0u && !vis_unreached(q.P, 2. * s, i)) { r.dm |= 1u << i; } }
   }
-  let sf = g_need[vis_at(k, 1)]; let last = sf != 0u && sf + 1u >= F;
-  r.cur = sf >= max(frame.num_rects.z, 1u);
-  if (!world) { r.cur = r.cur && last && (mu.a.w & (1u << u32(q.mv))) == 0u; }
-  r.tracked = r.cur && last && frame.static_lights.z == 0u;
-  r.due = !r.tracked && (!world || (u32(k) + F) % VIS_PERIOD == 0u || (sf != 0u && !r.cur));
   if (!r.due && r.cur && movers_moved()) {
     for (var i = 0u; i < S_SLOTS; i++) { if (vis_static_light(i) && vis_moved_reach(q.P, q.nrm, i)) { r.sw |= 1u << i; } }
   }
@@ -270,7 +275,7 @@ fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   if (k >= lvl.num.y + lvl.a[0].y) { return; }
   let q = vis_point(k); if (!q.ok) { return; }
   let r = vis_need(k, q);
-  if (r.read && frame.num_rects.y != 0u) { g_need[vis_at(k, 2)] = u32(frame.sun_col.w); }
+  if (r.dyn && frame.num_rects.y != 0u) { g_need[vis_at(k, 2)] = u32(frame.sun_col.w); }
   if (r.stale == 0u && r.m == 0u && !r.due) {
     if (r.tracked) { g_need[vis_at(k, 1)] = u32(frame.sun_col.w); }
     return;

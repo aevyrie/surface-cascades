@@ -77,8 +77,8 @@ fn mover_light(p: vec3f, n: vec3f, on: i32) -> MoverE {
   return MoverE(e, clamp(wr / .1, 0., 1.) * w);
 }
 // Every light's shadow factor at p (normal n) on mover m (hit_mover), packed as g_vis_in, from the factors light_vis.wgsl keeps at the
-// mover's probes of the level it is read at: the same weights as its irradiance (mv_irr). Only factors of this frame count
-// (the probes move with the object, and light_vis.wgsl checks every one read recently each frame). g_pf_ok false: no such probe
+// mover's probes of the level it is read at: the same weights as its irradiance (mv_irr). Only factors of the last
+// VIS_PERIOD frames count (the probes move with the object; light_vis.wgsl keeps every one read recently that fresh). g_pf_ok false: no such probe
 // faces p's way (or the mover has no probes). Every probe read is stamped, as vis_probe stamps the world's.
 fn mover_factors(m: i32, p: vec3f, n: vec3f) -> Words {
   g_pf_ok = false; var f = Words();
@@ -93,7 +93,8 @@ fn mover_factors(m: i32, p: vec3f, n: vec3f) -> Words {
     let i = mv_cell(m, lv, b + o); if (i < 0 || mv_dat(i, 0).w > .5) { continue; }
     let k = lvl.num.y + i;
     if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
-    if (g_need[vis_at(k, 1)] != F) { continue; }
+    let sf = g_need[vis_at(k, 1)];
+    if (sf < max(frame.num_rects.z, 1u) || sf + VIS_PERIOD <= F) { continue; }
     let tw = mix(1. - t, t, vec3f(o)); let nd = max(dot(nl, mv_loc(2 * i + 1).xyz), 0.);
     let w = tw.x * tw.y * tw.z * nd * nd * smoothstep(-.75 * s, -.25 * s, dot(mv_loc(2 * i).xyz - pl, nl));
     if (w <= 0.) { continue; }

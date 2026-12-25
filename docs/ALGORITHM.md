@@ -604,9 +604,9 @@ pixel's direct light, so their coarser shadows can move it by no more than that.
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
 quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every
 light, below its surface's horizon too; movers included). While hits read a probe, each frame checks what changed for
-it: a light that moved, or a light whose cones a moving object that occludes moved within reach of (its bounding
-sphere grown by how far it moved, against the cones' widest radius about the axis), has its factor marched again; the
-others hold as they are. The probes with work go on a list, and the marches run over the list alone. A probe that
+it: a light whose cones a moving object that occludes moved within reach of (its bounding
+sphere grown by how far it moved, against the cones' widest radius about the axis) has its factor marched again, and
+so has a light that moves and reaches the probe, on the probe's turn, one frame in 4; the others hold as they are. The probes with work go on a list, and the marches run over the list alone. A probe that
 comes to be read (new, or not read for 16 frames) has all its factors refreshed, spread over 4 frames.
 At such a refresh, the distance field of the moving objects that occlude (moving direct lights don't: the march steps
 through them) is first cone-marched alone along each static light's shadow ray with its Lipschitz bound (as for the
@@ -623,7 +623,7 @@ and the hit in front of the probe's, both within a quarter of the stack's base s
 so never a probe across a wall. A hit on a rigid moving object takes the factors from the object's own probes, with
 the weights of their irradiance: the world's probes sit on the static surfaces, and their shadow says nothing of a
 mover's surface (a sunlit card turning in a dark room lies in the shadow of every probe around it). A mover's probes
-move with it, so each frame it moves all the factors that hits read there are marched again. Only where no probe
+move with it, so while it moves all the factors that hits read there are marched again, each probe's one frame in 4. Only where no probe
 covers it with a current cache does a hit march its lights.
 
 - **E8, shadow approximation.** Penumbrae are estimated from straight edges: the SDF's minimum distance along
