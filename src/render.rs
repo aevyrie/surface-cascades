@@ -39,6 +39,9 @@ impl GpuScope {
 
 #[derive(Resource)]
 struct Gi {
+    /// web: this scene's pipelines haven't all compiled yet
+    #[cfg(target_arch = "wasm32")]
+    starting: bool,
     /// the scene (SceneSlot generation) this was built for
     scene: u32,
     /// the GPU resources made for the scene (by prepare_gi and run_gi)
@@ -150,22 +153,38 @@ fn prepare_gi(
         info!("GPU setup (buffers + pipeline compile): {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         let timer = GpuTimer::new(wdev, &queue, &perf.0);
         drop(entered);
-        commands.insert_resource(Gi { scene: slot.scene, gpu, solver, view, timer, frame: FrameState::default(), have_image: false, capture: None, capture_tex: None, captured: vec![], raw_caps: vec![], in_flight: None });
+        #[cfg(target_arch = "wasm32")]
+        let start = view.can_start(&snap.0);
+        commands.insert_resource(Gi { scene: slot.scene, gpu, solver, view, timer, frame: FrameState::default(), #[cfg(target_arch = "wasm32")] starting: true, have_image: false, capture: None, capture_tex: None, captured: vec![], raw_caps: vec![], in_flight: None });
         // no pipeline left to compile (all of them were compiled before): nothing clears the status line
         #[cfg(target_arch = "wasm32")]
         if !crate::web::compiling() {
             crate::web::status("");
         }
+        #[cfg(target_arch = "wasm32")]
+        crate::web::set_starting(start);
         return;
     };
     let _entered = gi.gpu.enter();
-    // web: nothing is prepared or encoded while pipelines compile (run_gi), so no work prepared for a pass is lost. The
-    // frame's own view pipelines first: a changed setting may need new ones.
+    // web: the frame's own view pipelines first (a changed setting may need new ones). While any compile, nothing of
+    // the renderer's is prepared or encoded (run_gi), so no work prepared for a pass is lost: a scene's first frames
+    // show its G-buffer in even light (viewer.rs encode_start), later ones are held by the page (web/pipelines.js).
     #[cfg(target_arch = "wasm32")]
     {
         let gi = &mut *gi;
-        gi.view.select_pipeline(wdev, &gi.solver, &snap.0);
+        let f = &snap.0;
+        gi.view.select_pipeline(wdev, &gi.solver, f);
+        gi.starting &= crate::web::compiling();
+        let start = gi.starting && gi.view.can_start(f);
+        crate::web::set_starting(start);
         if crate::web::compiling() {
+            gi.have_image = false;
+            if let Some((h, img)) = f.image.as_ref().filter(|_| start).and_then(|h| Some((h, images.get(h)?))) {
+                gi.view.set_target(wdev, &gi.solver, h.id(), &img.texture_view, f.res);
+                gi.view.prepare_raster(&queue, f, Vec2::ZERO);
+                queue.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&frame_uniform(&gi.solver, f)));
+                gi.have_image = true;
+            }
             return;
         }
     }
@@ -251,7 +270,15 @@ fn prepare_gi(
     }
     let lod = f.lod.then_some((f.lod_r, gi.solver.grid.2));
     gi.solver.movers.schedule(&queue, f.eye, f.rt, f.up, f.fw, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32, lod);
-    let (dims, gmin, s0) = gi.solver.grid;
+    let mut u = frame_uniform(&gi.solver, &f);
+    gi.solver.vis_stamps(&mut u);
+    queue.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&u));
+    gi.frame = f;
+}
+
+/// The frame uniform but for the lights' change stamps (Solver::vis_stamps).
+fn frame_uniform(solver: &Solver, f: &FrameState) -> FrameUniform {
+    let (dims, gmin, s0) = solver.grid;
     let l = &f.scene.lights;
     let mut u = FrameUniform {
         sun_dir: l.sun_dir.extend(0.0).to_array(),
@@ -278,13 +305,13 @@ fn prepare_gi(
         debug: f.debug,
         overlay_col: f.overlay_col.extend(1.0).to_array(),
         temporal: f.temporal.clamp(0.0, 0.98),
-        view: [gi.solver.bias, gi.solver.t_max, (f.refl > 0) as u32 as f32],
-        lod: gi.solver.lod_u[0],
-        lod2: gi.solver.lod_u[1],
+        view: [solver.bias, solver.t_max, (f.refl > 0) as u32 as f32],
+        lod: solver.lod_u[0],
+        lod2: solver.lod_u[1],
         rects: [[0.0; 4]; 4 * MAX_RECTS],
         num_rects: [l.rects.len().min(MAX_RECTS) as u32, 0, 0, 0],
         sun_ext: [(0.5 * l.sun_angle).tan(), 0.0, 0.0, 0.0],
-        static_lights: [gi.solver.static_lights, 0, 0, 0],
+        static_lights: [solver.static_lights, 0, 0, 0],
     };
     for (i, s) in l.spheres.iter().take(MAX_LIGHTS).enumerate() {
         u.light_pos_r[i] = s.pos.extend(s.r).to_array();
@@ -296,15 +323,21 @@ fn prepare_gi(
         u.rects[4 * i + 2] = r.e2.extend(0.0).to_array();
         u.rects[4 * i + 3] = r.col.extend(0.0).to_array();
     }
-    gi.solver.vis_stamps(&mut u);
-    queue.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&u));
-    gi.frame = f;
+    u
 }
 
 fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>) {
     let Some(mut gi) = gi else { return };
     #[cfg(target_arch = "wasm32")]
     if crate::web::compiling() {
+        let gi = &mut *gi;
+        if gi.starting && gi.have_image {
+            let _entered = gi.gpu.enter();
+            let enc = ctx.command_encoder();
+            gi.timer.frame_begin();
+            gi.view.encode_start(enc, &mut gi.timer, &gi.solver);
+            gi.timer.frame_end(enc, 0);
+        }
         return;
     }
     let gi = &mut *gi;
@@ -372,7 +405,11 @@ fn readback_timings(gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRes>, device: Re
         return;
     };
     if gi.have_image {
-        crate::perf::first_frame();
+        #[cfg(target_arch = "wasm32")]
+        let starting = gi.starting;
+        #[cfg(not(target_arch = "wasm32"))]
+        let starting = false;
+        if starting { crate::perf::first_picture() } else { crate::perf::first_frame() }
     }
     gi.timer.after_submit(&perf.0);
     gi.view.reference.after_submit(&perf.0);

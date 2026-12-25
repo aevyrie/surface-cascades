@@ -18,6 +18,11 @@ pub fn compiling() -> bool {
     js_sys::Reflect::get(&js_sys::global(), &"rcCompiling".into()).is_ok_and(|v| v.is_truthy())
 }
 
+/// Tell the page whether frames can be drawn while pipelines compile (web/pipelines.js holds them otherwise).
+pub fn set_starting(on: bool) {
+    let _ = js_sys::Reflect::set(&js_sys::global(), &"rcStarting".into(), &on.into());
+}
+
 /// A setting the page gives on its root element (`<html data-NAME="...">`), if any.
 pub fn page_attr(name: &str) -> Option<String> {
     web_sys::window()?.document()?.document_element()?.get_attribute(&format!("data-{name}"))

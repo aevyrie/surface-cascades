@@ -405,8 +405,9 @@ picks a phase.
   pipeline's first use waits for its compile.
   Each compile logs its time; `COLD_SHADERS=1` bypasses the driver's shader cache, so the times are those of a first
   run (`COLD_SHADERS=<tag>`: bypasses it the first time the tag is used, for a second scene compiled after a first).
-  On the web the browser compiles them in the background, several at once (`web/pipelines.js`); the renderer starts
-  when all are ready, and the page's status line counts them.
+  On the web the browser compiles them in the background, several at once and the slowest first (`web/pipelines.js`),
+  and the page's status line counts them. Until all are ready the page draws the scene's G-buffer in even light, with
+  a shader that reads no field, probe or light (view.wgsl `start_main`), so the scene can be moved through at once.
 - Static lights (`frame.static_lights`): when no static material is a direct light (the scene's `direct_ids`), soft
   shadows skip material lookups.
 - Light visibility cache (`light_vis.wgsl`): each cascade-0 probe proves which lights static geometry blocks for every

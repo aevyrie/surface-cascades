@@ -785,6 +785,21 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   hist[(1u - vu.misc.w) * u32(res.x * res.y) + di] = g_hist;
 }
 
+// The picture until the page's shaders have compiled (web; viewer.rs encode_start): the raster G-buffer's colours under
+// an even light that is brighter on surfaces facing up, in units of the exposure. It reads no distance field, probe or
+// light, so it compiles in a moment.
+@compute @workgroup_size(8, 8)
+fn start_main(@builtin(global_invocation_id) gid: vec3u) {
+  let res = vec2u(frame.res); if (any(gid.xy >= res)) { return; }
+  let px = vec2i(gid.xy); let gn = textureLoad(gb_nrm, px, 0);
+  var c = sky(cam_dir(vec2f(gid.xy) + .5, frame.res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz));
+  if (gn.w > 0.) {
+    let g = textureLoad(gb_pos, px, 0); let ga = textureLoad(gb_alb, px, 0); let mat = material(g.xyz, g.w);
+    c = mat.em + select(mat.alb, ga.rgb, ga.w > .5) * (.6 + .25 * gn.y + .1 * gn.x) / frame.expo;
+  }
+  textureStore(out_tex, px, vec4f(tonemap(c), 1.));
+}
+
 // The direct pass (DL_PASS): per pixel, direct_px and direct_spec as shade evaluates them (direct_spec's lights beyond
 // the lobe's traced interval, which lobe_t_end gives without the cone), into the view scratch slots the view pass
 // reads first and then overwrites: the irradiance in the history half it writes, the highlights in SURF.

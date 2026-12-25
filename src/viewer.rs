@@ -108,6 +108,9 @@ fn refl_key(refl: u8) -> u8 {
 }
 
 pub struct ViewPasses {
+    /// the picture while the others compile (encode_start)
+    #[cfg(target_arch = "wasm32")]
+    start_pipe: Pipe<wgpu::ComputePipeline>,
     view_layout: wgpu::BindGroupLayout,
     ov_layout: wgpu::BindGroupLayout,
     /// view pipelines specialized per (debug view, primary mode), compiled on first use, each with its direct pass
@@ -215,6 +218,11 @@ impl ViewPasses {
                 None => s,
             }
         });
+        #[cfg(target_arch = "wasm32")]
+        let start_pipe = {
+            let s = view_src.clone();
+            compute_pipeline_entry(device, "start view", move || s(), "start_main", &[&solver.g0_layout, &view_layout])
+        };
         // the probe overlay compiles when it is first shown
         let ov_pipe = lazy_compute_pipeline(
             device,
@@ -232,7 +240,7 @@ impl ViewPasses {
         let view_u = uniform_init(device, "view params", &ViewU::zeroed());
         let ov_mover_u = uniform_init(device, "overlay movers", &OvUniform::zeroed());
         let raster = raster_pass;
-        Self { view_layout, ov_layout, view_pipes: Default::default(), near_pipe: None, tile_pipe: [None, None], view_src, view_key: (0, 0, 3), view_b: false, view_ab: {
+        Self { #[cfg(target_arch = "wasm32")] start_pipe, view_layout, ov_layout, view_pipes: Default::default(), near_pipe: None, tile_pipe: [None, None], view_src, view_key: (0, 0, 3), view_b: false, view_ab: {
             let wg = |v: &str| std::env::var(v).ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)) });
             let sub = std::env::var("VIEW_AB").ok().map(|s| s.split("&&&").map(|p| { let (a, b) = p.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) }).collect::<Vec<_>>());
             let wb = wg("VIEW_WG_B");
@@ -343,6 +351,14 @@ impl ViewPasses {
         for u in &self.ov_uniforms {
             queue.write_buffer(u, 12, bytemuck::bytes_of(&heat)); // OvUniform._p[1]
         }
+        self.prepare_raster(queue, f, jit);
+        self.frame_no = self.frame_no.wrapping_add(1);
+        self.cur ^= 1;
+        self.prev = Some((cam, key));
+    }
+
+    /// The G-buffer pass's uniforms, visible draws and joints; `jit`: the TAA offset in pixels.
+    pub fn prepare_raster(&mut self, queue: &wgpu::Queue, f: &FrameState, jit: Vec2) {
         if let Some(r) = &mut self.raster {
             r.cull(f.eye, f.rt, f.up, f.fw, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32);
             let t = f.scene_time();
@@ -361,9 +377,24 @@ impl ViewPasses {
             };
             queue.write_buffer(&r.u, 0, bytemuck::bytes_of(&ru));
         }
-        self.frame_no = self.frame_no.wrapping_add(1);
-        self.cur ^= 1;
-        self.prev = Some((cam, key));
+    }
+
+    /// Whether this frame can be drawn before the renderer's own pipelines have compiled (encode_start).
+    #[cfg(target_arch = "wasm32")]
+    pub fn can_start(&self, f: &FrameState) -> bool {
+        self.raster.is_some() && f.primary == 2 && f.view == 0 && f.debug == 0
+    }
+
+    /// The G-buffer and the picture made from it alone (view.wgsl start_main), while the other pipelines compile.
+    #[cfg(target_arch = "wasm32")]
+    pub fn encode_start(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer, solver: &Solver) {
+        let (Some(t), Some(r), Some(pipe)) = (&self.target, &self.raster, self.start_pipe.get()) else { return };
+        r.encode(enc, timer, &t.gbuf);
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("start view"), timestamp_writes: None });
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &solver.g0, &[]);
+        pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
+        pass.dispatch_workgroups(t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1);
     }
 
     pub fn set_target(&mut self, device: &wgpu::Device, solver: &Solver, id: AssetId<Image>, view: &wgpu::TextureView, res: UVec2) {

@@ -282,6 +282,18 @@ pub fn mark_start() {
     START.get_or_init(bevy::platform::time::Instant::now);
 }
 
+/// Web: time to the first frame of the start view (viewer.rs encode_start), logged once.
+pub fn first_picture() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !DONE.swap(true, Ordering::Relaxed) {
+            let ms = web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now());
+            web_sys::console::log_1(&format!("first picture: {ms:.0} ms after navigation start").into());
+        }
+    }
+}
+
 pub fn first_frame() {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if DONE.swap(true, Ordering::Relaxed) {
