@@ -356,11 +356,20 @@ fn sphere_illum(cos_t: f32, sin_a: f32) -> f32 {
 // radiance 1: Lambert's closed form for a polygon, π × its form factor, after clipping it to p's upper hemisphere.
 // Each edge's integral (theta n . (a x b) / sin(theta)) takes theta / sin(theta) from Hill and Heitz's fit (Real-Time
 // Area Lighting: a Journey from Research to Production, 2016; view.wgsl's LTC highlights use it too), within 1e-4 of
-// the exact form; a rectangle wholly above the horizon (the common case) skips the clip.
+// the exact form. An edge crossing the horizon is cut there; the horizon crosses a rectangle's outline at most twice,
+// and the clipped outline closes from the crossing where it goes under to the one where it comes back up.
 fn rect_edge(a: vec3f, b: vec3f) -> vec3f {
   let x = dot(a, b); let y = abs(x);
   let v = (.8543985 + (.4965155 + .0145206 * y) * y) / (3.4175940 + (4.1616724 + y) * y);   // theta / sin(theta) / 2 pi
   return cross(a, b) * select(.5 * inverseSqrt(max(1. - x * x, 1e-7)) - v, v, x > 0.);
+}
+fn rect_clip_edge(n: vec3f, a: vec3f, b: vec3f, dn: ptr<function, vec3f>, up: ptr<function, vec3f>) -> vec3f {
+  let da = dot(n, a); let db = dot(n, b);
+  if (da < 0. && db < 0.) { return vec3f(0.); }
+  if (da >= 0. && db >= 0.) { return rect_edge(normalize(a), normalize(b)); }
+  let x = normalize(a + (b - a) * (da / (da - db)));
+  if (da >= 0.) { *dn = x; return rect_edge(normalize(a), x); }
+  *up = x; return rect_edge(x, normalize(b));
 }
 fn rect_illum(p: vec3f, n: vec3f, c: vec3f, e1: vec3f, e2: vec3f) -> f32 {
   if (dot(p - c, cross(e1, e2)) <= 0.) { return 0.; }
@@ -369,18 +378,10 @@ fn rect_illum(p: vec3f, n: vec3f, c: vec3f, e1: vec3f, e2: vec3f) -> f32 {
     let a = normalize(q[0]); let b = normalize(q[1]); let d = normalize(q[2]); let e = normalize(q[3]);
     return PI * abs(dot(n, rect_edge(a, b) + rect_edge(b, d) + rect_edge(d, e) + rect_edge(e, a)));
   }
-  var v: array<vec3f, 8>; var m = 0;
-  for (var i = 0; i < 4; i++) {
-    let a = q[i]; let b = q[(i + 1) % 4]; let da = dot(n, a); let db = dot(n, b);
-    if (da >= 0.) { v[m] = a; m++; }
-    if ((da >= 0.) != (db >= 0.)) { v[m] = a + (b - a) * (da / (da - db)); m++; }
-  }
-  var s = 0.;
-  for (var i = 0; i < m; i++) {
-    let a = normalize(v[i]); let b = normalize(v[(i + 1) % m]);
-    s += dot(n, rect_edge(a, b));
-  }
-  return PI * abs(s);
+  var dn = vec3f(0.); var up = vec3f(0.);   // the crossings, normalized
+  let s = rect_clip_edge(n, q[0], q[1], &dn, &up) + rect_clip_edge(n, q[1], q[2], &dn, &up)
+        + rect_clip_edge(n, q[2], q[3], &dn, &up) + rect_clip_edge(n, q[3], q[0], &dn, &up);
+  return PI * abs(dot(n, s + rect_edge(dn, up)));
 }
 // Irradiance from the sun, sphere lights and rectangle lights, with SDF soft shadows (frame.direct = 0 turns it off for debugging).
 // The view pass records the pixel's own shadow factors (per light slot: common.wgsl N_SLOTS) so direct_spec reuses them instead of
@@ -393,21 +394,10 @@ var<private> g_vis_rec: bool = false;
 var<private> g_vis_all: bool = false;
 var<private> g_vis_use: u32 = 0u;
 var<private> g_vis_in: Words;
-// the direct pass's filled pixels (view.wgsl dl_fill_main) are given every light's factor: their pipeline sets this,
-// which leaves the march out of its code. With g_vis_rec, g_vis_b records each light's factor times its cone's share
-// above the receiver's plane (plane_share; for a marched light its share of the cone before the plane's quotient) and
-// g_vis_m the lights evaluated (those the probes prove blocked included, with factor 0; not those below the horizon or
-// too faint to count); a filled pixel's given factors are such products, which it divides by its own plane's share.
-const DL_FILL: bool = false;
-var<private> g_vis_b: array<f32, S_SLOTS>;
-var<private> g_vis_m: u32 = 0u;
 // the share of a light's cone (axis l, half-angle tangent tan_a, length tmax) above the receiver's plane (normal n)
 fn plane_share(lift: f32, tmax: f32, n: vec3f, l: vec3f, tan_a: f32) -> f32 {
   return max(smoothstep(-1., 1., (lift / tmax + dot(n, l)) / max(tan_a, .004)), 1e-3);
 }
-// the stretch of t each light's march skips (same slots: start and end in component slot % 4 of entries slot / 4 and
-// S_WORDS + slot / 4): the view pass sets the one its tile's proof covered (tile_light)
-var<private> g_sh_skip: array<vec4f, 2u * S_WORDS>;
 // g_vis_stat (light_vis.wgsl): the lights in the mask whose march reads the static field only (g_sh_static), moving
 // objects being proved clear of their cones
 var<private> g_vis_stat: u32 = 0u;
@@ -470,11 +460,11 @@ fn direct_light(p: vec3f, n: vec3f, lift: f32) -> vec3f { return direct_light_m(
 fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   if (frame.direct == 0u || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * lift;
-  if (g_vis_rec) { g_vis = array<f32, S_SLOTS>(); g_vis_b = array<f32, S_SLOTS>(); g_vis_m = 0u; }
+  if (g_vis_rec) { g_vis = array<f32, S_SLOTS>(); }
   var vw = vec2u(0u); if (g_vis_use != ALL_SLOTS) { vw = vis_word(ro); }
   let nl = min(frame.num_lights, MAX_LIGHTS); let nk = 1u + nl + n_rects();
   // the light being marched, and its march: cone j (-1 main, 0-3 sub-cones; -2 none: find the next light)
-  var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var slot = -1; var sk = vec2f(0.);
+  var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var slot = -1;
   var j = -2; var e1 = vec3f(0.); var e2 = vec3f(0.); var t0 = .01; var acc = 0.;
   var ssk = vec2f(0.);   // the stretch the sub-cones skip (soft_shadow_cone g_sub_sk)
   var kn = 0u;
@@ -489,7 +479,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
         var skip: bool; s = 1.;
         if (k == 0u) {
           if (!((mask & 256u) != 0u && dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.)) { continue; }
-          if (vis_blocked(vw, 8u, frame.sun_dir.w)) { if (g_vis_rec) { g_vis_m |= 256u; } continue; }
+          if (vis_blocked(vw, 8u, frame.sun_dir.w)) { continue; }
           l = normalize(frame.sun_dir.xyz); let c = dot(n, l);
           if (!(c > 0.) && !g_vis_all) { continue; }
           K = frame.sun_col.xyz * c; tmax = 30.; tan_a = frame.sun_ext.x; skip = (VSKIP & 1u) != 0u; slot = 8;
@@ -504,7 +494,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
           let Ei = frame.light_col[i].xyz * f;
           let w = select(smoothstep(LIGHT_CUT, 2. * LIGHT_CUT, dot(Ei, vec3f(.2126, .7152, .0722))), 1., g_vis_all);
           if (w <= 0.) { continue; }
-          if (vis_blocked(vw, i, frame.light_col[i].w)) { if (g_vis_rec) { g_vis_m |= 1u << i; } continue; }
+          if (vis_blocked(vw, i, frame.light_col[i].w)) { continue; }
           let lr = frame.light_pos_r[i].xyz - ro; let Dr = length(lr); l = lr / Dr;
           K = Ei; s = w; tmax = max(Dr - R, .01); tan_a = sin_a / sqrt(1. - sin_a * sin_a); skip = (VSKIP & 2u) != 0u; slot = i32(i);
         } else {
@@ -522,20 +512,17 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
           let lv = c + .5 * (e1 + e2) - ro; let D = length(lv); l = lv / D;
           let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
           let clear = min(re / max(abs(dot(l, a)) / la, .1), .5 * D);
-          if (vis_blocked(vw, 9u + i, frame.rects[4u * i + 3u].w)) { if (g_vis_rec) { g_vis_m |= 1u << (9u + i); } continue; }
+          if (vis_blocked(vw, 9u + i, frame.rects[4u * i + 3u].w)) { continue; }
           K = frame.rects[4u * i + 3u].xyz; s = f; tmax = D - clear; tan_a = re * sqrt(abs(dot(l, a)) / la) / D; skip = (VSKIP & 2u) != 0u; slot = i32(9u + i);
         }
         var sh = 1.;
         let bt = 1u << u32(slot);
         if ((g_vis_use & bt) != 0u) { sh = factor(g_vis_in, u32(slot)); }
-        else if (!skip && !DL_FILL) {
-          let e = u32(slot) / 4u; let c = u32(slot) % 4u; sk = vec2f(g_sh_skip[e][c], g_sh_skip[S_WORDS + e][c]);
-          if (!(sk.x <= .01 && sk.y >= tmax)) { g_sh_static = (g_vis_stat & bt) != 0u; g_sh_dyn = (g_vis_dyn & bt) != 0u; found = true; break; }
+        else if (!skip) {
+          g_sh_static = (g_vis_stat & bt) != 0u; g_sh_dyn = (g_vis_dyn & bt) != 0u; found = true; break;
         }
-        let hz = plane_share(lift, tmax, n, l, tan_a);
-        if (DL_FILL && !g_vis_all) { sh = min(sh / hz, 1.); }
         E += K * (s * sh);
-        if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; g_vis_b[slot] = sh * hz; g_vis_m |= bt; }
+        if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; }
       }
       if (!found) { break; }
       j = -1; t0 = .01; acc = 0.;
@@ -546,7 +533,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       dj = normalize(l + (e1 * cos(a) + e2 * sin(a)) * (.49 * tan_a)); tj = .675 * tan_a;
     }
     g_sub_k = select(0., .49 * tan_a + max(.675 * tan_a, .004), j < 0);
-    let c = soft_shadow_cone(ro, dj, tmax, tj, t0, select(ssk, sk, j < 0));
+    let c = soft_shadow_cone(ro, dj, tmax, tj, t0, select(ssk, vec2f(0.), j < 0));
     if (j < 0) { ssk = g_sub_sk; }
     g_sub_k = 0.;
     var sh = -1.;
@@ -570,7 +557,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       let hz = plane_share(lift, tmax, n, l, tan_a);
       if (!g_vis_all) { sh = min(sh / hz, 1.); }
       E += K * (s * sh);
-      if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; g_vis_b[slot] = sh * hz; g_vis_m |= 1u << u32(slot); }
+      if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; }
       j = -2;
     }
   }

@@ -35,7 +35,7 @@ fn tonemap(c: vec3f) -> vec3f { return 1. - exp(-max(c, vec3f(0.)) * frame.expo)
 // shade's direct_light call records in g_vis), for
 // lights beyond the specular lobe's traced interval g_lobe_t (spec_radiance's cone sees nearer ones). Sphere lights
 // widen the lobe by their size (roughness a + r / 2d; the widened GGX stays normalized, so the highlight keeps the
-// light's full energy). Rectangles integrate GGX over their polygon with linearly transformed cosines (ltc_rect, bevy_pbr's).
+// light's full energy). Rectangles integrate GGX over their polygon with linearly transformed cosines (spec_rect, bevy_pbr's).
 var<private> g_lobe_t: f32 = 0.;
 // share of a light at distance d outside the traced interval (a band of ±20% about its end)
 fn lobe_far(d: f32) -> f32 { return clamp((d / max(g_lobe_t, 1e-4) - .8) / .4, 0., 1.); }
@@ -49,7 +49,8 @@ fn ltc_lut(l: u32, uv: vec2f) -> vec4f {
              mix(ltc_texel(l, i0 + vec2u(0u, 1u)), ltc_texel(l, i0 + vec2u(1u, 1u)), t.x), t.y);
 }
 
-// ---- from bevy_pbr 0.20.1 render/pbr_lighting.wesl (the clip streams its vertices instead of listing them) ----
+// ---- from bevy_pbr 0.20.1 render/pbr_lighting.wesl (the clip streams its vertices
+// instead of listing them; spec_surf makes the local inverse matrix) ----
 /// Linearly Transformed Cosines (LTC) area light evaluation.
 /// Based on: Heitz et al. 2016, "Real-Time Polygonal-Light Shading with Linearly Transformed Cosines"
 ///
@@ -80,17 +81,10 @@ fn ltc_clip_edge(a: vec3f, b: vec3f, st: ptr<function, LtcClip>) {
 }
 
 fn ltc_integrate_quad(
-    N: vec3<f32>,
-    V: vec3<f32>,
     P: vec3<f32>,
-    Minv: mat3x3<f32>,
+    Minv_local: mat3x3<f32>,
     points: array<vec3<f32>, 4>
 ) -> f32 {
-    let T1 = normalize(V - N * dot(V, N));
-    let T2 = -cross(N, T1);
-
-    let Minv_local = Minv * transpose(mat3x3<f32>(T1, T2, N));
-
     // Transform quad vertices into LTC-distorted space
     let L0 = Minv_local * (points[0] - P);
     let L1 = Minv_local * (points[1] - P);
@@ -112,50 +106,57 @@ fn ltc_integrate_quad(
 }
 // ---- end of bevy_pbr ----
 
-// GGX reflectance of the rectangle (corner c, edges e1, e2) at p seen from V: bevy_pbr's rect_light specular term
-// (LUT lookup, inverse matrix, quad integral, F0 · magnitude + (1 - F0) · Fresnel weight). |sum|: either winding.
-fn ltc_rect(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32, c: vec3f, e1: vec3f, e2: vec3f) -> vec3f {
-  let NdotV = clamp(dot(n, V), 1e-4, 1.);
-  let uv = vec2f(rough, sqrt(1. - NdotV));
-  let t1 = ltc_lut(0u, uv); let t2 = ltc_lut(1u, uv);
-  let Minv = mat3x3f(vec3f(t1.x, 0., t1.y), vec3f(0., 1., 0.), vec3f(t1.z, 0., t1.w));
-  let spec = ltc_integrate_quad(n, V, p, Minv, array<vec3f, 4>(c, c + e1, c + e1 + e2, c + e2));
-  return abs(spec) * (F0 * t2.x + (1. - F0) * t2.y);
+// A surface as its highlights read it: normal, view direction, F0, GGX alpha and Smith k, and for the rectangles the
+// inverse LTC matrix from world space and the term's magnitude (bevy_pbr's rect_light: LUT lookup, F0 · magnitude +
+// (1 - F0) · Fresnel weight), the same for every rectangle
+struct SpecSurf { n: vec3f, V: vec3f, F0: vec3f, a: f32, NoV: f32, M: mat3x3f, F: vec3f }
+fn spec_surf(n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> SpecSurf {
+  var S: SpecSurf; let NoV = dot(n, V);
+  S.n = n; S.V = V; S.F0 = F0; S.a = max(rough * rough, .003); S.NoV = max(NoV, 1e-3);
+  if (n_rects() > 0u) {
+    let uv = vec2f(rough, sqrt(1. - clamp(NoV, 1e-4, 1.)));
+    let t1 = ltc_lut(0u, uv); let t2 = ltc_lut(1u, uv);
+    let T1 = normalize(V - n * NoV); let T2 = -cross(n, T1);
+    S.M = mat3x3f(vec3f(t1.x, 0., t1.y), vec3f(0., 1., 0.), vec3f(t1.z, 0., t1.w)) * transpose(mat3x3f(T1, T2, n));
+    S.F = F0 * t2.x + (1. - F0) * t2.y;
+  }
+  return S;
+}
+// GGX highlight of irradiance E (on a surface facing it) from l, for the lobe alpha aa
+fn spec_ggx(S: SpecSurf, l: vec3f, NoL: f32, aa: f32, E: vec3f) -> vec3f {
+  let k = S.a * .5;
+  let h = normalize(l + S.V); let NoH = max(dot(S.n, h), 0.); let VoH = max(dot(S.V, h), 0.);
+  let dd = NoH * NoH * (aa * aa - 1.) + 1.; let D = aa * aa / (PI * dd * dd);
+  let vis = .25 / ((NoL * (1. - k) + k) * (S.NoV * (1. - k) + k));
+  return D * vis * NoL * E * (S.F0 + (1. - S.F0) * pow(1. - VoH, 5.));
+}
+// Each light's highlight at p given its shadow factor sh
+fn spec_sun(S: SpecSurf, sh: f32) -> vec3f {
+  let l = normalize(frame.sun_dir.xyz); let NoL = dot(S.n, l);
+  if (NoL <= 0. || sh <= 0.) { return vec3f(0.); }
+  return spec_ggx(S, l, NoL, S.a, frame.sun_col.xyz * sh);
+}
+fn spec_sphere(S: SpecSurf, p: vec3f, i: u32, sh: f32) -> vec3f {
+  let L4 = frame.light_pos_r[i]; let dl = L4.xyz - p; let d = length(dl); let l = dl / d; let NoL = dot(S.n, l);
+  let w = lobe_far(d) * sh;
+  if (NoL <= 0. || w <= 0.) { return vec3f(0.); }
+  return spec_ggx(S, l, NoL, min(1., S.a + L4.w / (2. * d)), frame.light_col[i].xyz * (PI * L4.w * L4.w / (d * d) * w));
+}
+// (|sum|: either winding.) Shadowed like its diffuse term (the pixel's soft shadow toward the centre) while the centre
+// is above the horizon.
+fn spec_rect(S: SpecSurf, p: vec3f, i: u32, sh: f32) -> vec3f {
+  let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
+  let dl = c + .5 * (e1 + e2) - p;
+  let w = select(1., sh, dot(S.n, dl) > 0.) * lobe_far(length(dl));
+  if (w <= 0. || dot(dl, cross(e1, e2)) >= 0.) { return vec3f(0.); }   // one-sided: emits toward -e1 x e2
+  return frame.rects[4u * i + 3u].xyz * S.F * (abs(ltc_integrate_quad(p, S.M, array<vec3f, 4>(c, c + e1, c + e1 + e2, c + e2))) * w);
 }
 fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
   if (frame.direct == 0u) { return vec3f(0.); }
-  let a = max(rough * rough, .003); let NoV = max(dot(n, V), 1e-3); let k = a * .5;
-  var acc = vec3f(0.);
-  for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) {
-    let L4 = frame.light_pos_r[i]; let dl = L4.xyz - p; let d = length(dl); let l = dl / d;
-    let NoL = dot(n, l); if (NoL <= 0.) { continue; }
-    let wt = lobe_far(d) * g_vis[i]; if (wt <= 0.) { continue; }
-    let aa = min(1., a + L4.w / (2. * d));
-    let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
-    let dd = NoH * NoH * (aa * aa - 1.) + 1.; let D = aa * aa / (PI * dd * dd);
-    let vis = .25 / ((NoL * (1. - k) + k) * (NoV * (1. - k) + k));
-    let F = F0 + (1. - F0) * pow(1. - VoH, 5.);
-    let E = frame.light_col[i].xyz * PI * L4.w * L4.w / (d * d) * NoL;
-    acc += D * vis * F * E * wt;
-  }
-  for (var i = 0u; i < n_rects(); i++) {
-    let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz; let ar = cross(e1, e2);
-    let dl = frame.rects[4u * i].xyz + .5 * (e1 + e2) - p; let d = length(dl); let l = dl / d;
-    if (dot(l, ar) >= 0.) { continue; }   // one-sided: emits toward -e1 x e2
-    // shadowed like its diffuse term (the pixel's soft shadow toward the centre) while the centre is above the horizon
-    let w = select(1., g_vis[9u + i], dot(n, l) > 0.) * lobe_far(d); if (w <= 0.) { continue; }
-    acc += frame.rects[4u * i + 3u].xyz * ltc_rect(p, n, V, F0, rough, frame.rects[4u * i].xyz, e1, e2) * w;
-  }
-  if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) {
-    let l = normalize(frame.sun_dir.xyz); let NoL = dot(n, l);
-    let sh = g_vis[8];
-    if (NoL > 0. && sh > 0.) {
-      let h = normalize(l + V); let NoH = max(dot(n, h), 0.); let VoH = max(dot(V, h), 0.);
-      let dd = NoH * NoH * (a * a - 1.) + 1.; let D = a * a / (PI * dd * dd);
-      let vis = .25 / ((NoL * (1. - k) + k) * (NoV * (1. - k) + k));
-      acc += D * vis * (F0 + (1. - F0) * pow(1. - VoH, 5.)) * frame.sun_col.xyz * NoL * sh;
-    }
-  }
+  let S = spec_surf(n, V, F0, rough); var acc = vec3f(0.);
+  for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) { acc += spec_sphere(S, p, i, g_vis[i]); }
+  for (var i = 0u; i < n_rects(); i++) { acc += spec_rect(S, p, i, g_vis[9u + i]); }
+  if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) { acc += spec_sun(S, g_vis[8]); }
   return acc;
 }
 // ---- specular lobe ---------------------------------------------------------------------------------------------
@@ -616,61 +617,11 @@ const NO_TILES: bool = (VSKIP & 32768u) != 0u;
 // pixel's point lies in a face's slab (a triangle's back, or a thin solid's face; sdf_clip.wgsl shell_lift), its offset
 // point lies beyond the slab as well (g_bias).
 fn px_lift() -> f32 { return g_bias + SH_LIFT; }
-// Direct light at the pixel's surface point, recording its shadow factors (g_vis) for direct_spec. The lights proved
-// clear for the pixel's whole tile (tile_light_main) take shadow factor 1 instead of a march, those proved blocked 0;
-// the others' marches skip the stretch the tile's proof covered, and read the static field only where the tile's cones
-// toward the light are proved clear of moving objects.
-// Weak lights: a light whose unshadowed irradiance at the pixel is at most DL_WEAK / N of all N lights' reaching it
-// takes its shadow factor interpolated from the probes (lookup.wgsl probe_factors, as probe-ray hits take theirs)
-// instead of a march: together such lights make at most DL_WEAK of the pixel's direct light, so the probes' coarser
-// shadow can move it by no more than that. The irradiances here are estimates for the choice only: sphere lights' and
-// the sun's exact, a rectangle's that of a point at its centre with its area (its cosine at the receiver widened by
-// its angular radius, so one straddling the horizon is not underrated). DL_WEAK is the shadow quality setting's.
-fn light_weak(p: vec3f, n: vec3f) -> u32 {
-  let DL_WEAK = vu.dl.x;
-  let Y = vec3f(.2126, .7152, .0722);
-  var e: array<f32, S_SLOTS>; var tot = 0.; var nr = 0.;
-  if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) { e[8] = dot(frame.sun_col.xyz, Y) * max(dot(n, normalize(frame.sun_dir.xyz)), 0.); }
-  let nl = min(frame.num_lights, MAX_LIGHTS);
-  for (var i = 0u; i < nl; i++) {
-    let lv = frame.light_pos_r[i].xyz - p; let D = length(lv);
-    e[i] = dot(frame.light_col[i].xyz, Y) * sphere_illum(dot(n, lv / D), min(frame.light_pos_r[i].w / max(D, 1e-3), .999));
-  }
-  for (var i = 0u; i < n_rects(); i++) {
-    let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
-    let a = cross(e1, e2); let la = length(a); let lv = c + .5 * (e1 + e2) - p; let D = max(length(lv), 1e-3);
-    let cl = -dot(lv, a) / (la * D); let cn = min(dot(n, lv) / D + sqrt(la / PI) / D, 1.);
-    e[9u + i] = dot(frame.rects[4u * i + 3u].xyz, Y) * min(la * max(cl, 0.) * max(cn, 0.) / (D * D), PI);
-  }
-  for (var i = 0u; i < S_SLOTS; i++) { tot += e[i]; nr += select(0., 1., e[i] > 0.); }
-  var m = 0u;
-  for (var i = 0u; i < S_SLOTS; i++) { if (e[i] > 0. && e[i] <= DL_WEAK * tot / nr) { m |= 1u << i; } }
-  return m;
-}
+// Direct light at the pixel's surface point, every light marched, recording its shadow factors (g_vis) for direct_spec:
+// where the direct pass doesn't run (DL_PASS). The shadow statistics (--vskip 256) count that pass's marches instead.
 fn direct_px(p: vec3f, n: vec3f) -> vec3f {
-  if (PRIMARY == 2u) {
-    let px = vec2u(g_di % u32(frame.res.x), g_di / u32(frame.res.x)); let k = tile_at(px);
-    let m = select(hist[k + TILE_MASK], vec4f(0.), NO_TILES); let mb = u32(m.z); g_vis_use = u32(m.x) | mb; g_vis_stat = u32(m.y);
-    var vin = Words();
-    for (var w = 0u; w < S_WORDS; w++) { set_word(&vin, w, 0xffffffffu); }
-    for (var i = 0u; i < S_SLOTS; i++) {
-      if ((mb & (1u << i)) != 0u) { set_word(&vin, i / 4u, word(vin, i / 4u) & ~(0xffu << (8u * (i % 4u)))); }
-    }
-    // the weak lights left take the probes' factors (light_weak)
-    let wk = light_weak(p, n) & ~g_vis_use;
-    if (VIS_CACHE && wk != 0u && !on_rigid_mover(field_at(p))) {
-      let f = probe_factors(p + n * px_lift(), n);
-      if (g_pf_ok) {
-        for (var i = 0u; i < S_SLOTS; i++) {
-          if ((wk & (1u << i)) != 0u) { let b = 0xffu << (8u * (i % 4u)); set_word(&vin, i / 4u, (word(vin, i / 4u) & ~b) | (word(f, i / 4u) & b)); }
-        }
-        g_vis_use |= wk;
-      }
-    }
-    for (var w = 0u; w < S_WORDS; w++) { if (NO_TILES) { break; } g_sh_skip[w] = hist[k + TILE_SKIP + w]; g_sh_skip[S_WORDS + w] = hist[k + TILE_SKIP + SLOT_WORDS + w]; }
-    g_vis_in = vin;
-  }
-  g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false; g_vis_use = 0u; g_vis_stat = 0u; g_sh_skip = array<vec4f, 2u * S_WORDS>();
+  if (SH_COUNT && PRIMARY == 2u) { let w = u32(frame.res.x); _ = dl_march(vec2u(g_di % w, g_di / w), p, n); return vec3f(0.); }
+  g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false;
   return E;
 }
 fn lambert(mat: Material) -> bool { return (mat.metal < .01 && mat.rough > .95) || (VSKIP & 16u) != 0u; }
@@ -829,12 +780,13 @@ fn start_main(@builtin(global_invocation_id) gid: vec3u) {
   textureStore(out_tex, px, vec4f(tonemap(c), 1.));
 }
 
-// The direct pass (DL_PASS): per pixel, direct_px and direct_spec as shade evaluates them (direct_spec's lights beyond
-// the lobe's traced interval, which lobe_t_end gives without the cone), into the view scratch slots the view pass
-// reads first and then overwrites: the irradiance in the history half it writes, the highlights in SURF.
+// The direct pass (DL_PASS): per pixel, the direct irradiance and highlights shade adds, as direct_px and direct_spec
+// evaluate them (the highlights of the lights beyond the lobe's traced interval, which lobe_t_end gives without the
+// cone), into the view scratch slots the view pass reads first and then overwrites: the irradiance in the history half
+// it writes, the highlights in SURF.
 // Shadow quality (setting shadowQuality, viewer.rs SHADOW_QUALITY): the pixels on a grid of stride s = vu.dl.y (every
 // s-th column of every s-th row; s = 1: all) march their shadow factors (dl_main), keeping them in the view scratch
-// after the tiles, and dl_fill_main gives each other pixel every light's factor from the four marched corners of its
+// after the tiles, and dl_fill_main gives each pixel every light's factor from the four marched corners of its
 // grid cell: bilinear weights, over the corners on its surface (within s pixel footprints of its plane, and at least
 // two; normals within 25 degrees). A pixel with no corner on its surface (a sliver narrower than the grid) takes the
 // corner nearest its plane, and with no marched corner at all (each one the sky) its lights unshadowed. The corners
@@ -843,121 +795,272 @@ fn start_main(@builtin(global_invocation_id) gid: vec3u) {
 // share, as its own march would (on a curved surface each pixel's plane differs; on a flat one the factor passes
 // through). Only the corners that evaluated a light count for it: one below a corner's horizon or too faint there is
 // unknown to that corner, and a light no corner knows (faint or below the horizon at all four) takes its factor from
-// the probes where it reaches the pixel (dl_unknown). Its highlights see these factors (g_vis).
-// dl_fill_main's pipeline has no march (DL_FILL). The grid is the same every frame.
+// the probes where it reaches the pixel (dl_fill_px). Its highlights see these factors. dl_fill_main has no march. The
+// grid is the same every frame.
 fn dl_stride() -> u32 { return u32(vu.dl.y); }
-// a marched pixel's two entries, after the quarter-rate reflections' (spec_at): its factors times their plane shares
-// (S_WORDS words) and in word 7 the lights it evaluated (S_WORDS <= 6); grid columns ceil(res.x / 2) at most
-// (viewer.rs nfac)
-fn dl_fac_at(px: vec2u) -> u32 {
-  let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u; let s = dl_stride(); let r = px / s;
-  return 3u * npx() + 4u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (r.y * ((u32(frame.res.x) + s - 1u) / s) + r.x);
+// a marched pixel's two entries: its factors times their plane shares (S_WORDS words) and in word 7 the lights it
+// evaluated (S_WORDS <= 6). After the quarter-rate reflections' (spec_at), grid columns ceil(res.x / 2) at most
+// (viewer.rs nfac); at stride 1, where only the pixel itself reads them, its two slots of the pass's results.
+fn dl_fac_at(px: vec2u) -> vec2u {
+  let s = dl_stride(); let w = u32(frame.res.x);
+  if (s == 1u) { return vec2u((1u - vu.misc.w) * npx(), 2u * npx()) + px.y * w + px.x; }
+  let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u; let r = px / s;
+  let k = 3u * npx() + 4u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (r.y * ((w + s - 1u) / s) + r.x);
+  return vec2u(k, k + 1u);
 }
-// the factors of p's cell's marched corners, into g_vis_in; returns the lights no corner knows
-fn dl_fill(px: vec2u, p: vec3f, n: vec3f) -> u32 {
+// The marched corners' packed factors, transposed: word w of the four corners in w[w] (S_WORDS <= 6), so a light's four
+// factors are one byte of each component; m: the lights each corner evaluated; b: the corners' weights
+struct DlCorners { w0: vec4u, w1: vec4u, w2: vec4u, w3: vec4u, w4: vec4u, w5: vec4u, m: vec4u, b: vec4f }
+fn dl_corners(px: vec2u, p: vec3f, n: vec3f) -> DlCorners {
   let s = dl_stride(); let c0 = (px / s) * s; let fr = vec2f(px - c0) / f32(s);
   let fp = 2. * frame.tan_h / frame.res.y * dot(p - frame.eye.xyz, frame.fw.xyz);   // a pixel's footprint at p
-  // per light: the weighted sum and weight of the corners that know it; any corner on p's surface
-  var acc = array<vec4f, S_WORDS>(); var cw = array<vec4f, S_WORDS>(); var ws = 0.;
-  var near = Words(); var near_m = 0u; var dn = 1e30;   // the corner nearest p's plane
+  var C = DlCorners(); var dn = 1e30; var near = vec4f(0.);   // the corner nearest p's plane
   for (var j = 0u; j < 4u; j++) {
     let o = vec2u(j & 1u, j >> 1u); let q = c0 + o * s;
-    if (any(vec2f(q) >= frame.res)) { continue; }
+    if (any(vec2f(q) >= frame.res) || (s == 1u && j > 0u)) { continue; }
     let gn = textureLoad(gb_nrm, vec2i(q), 0);
     if (gn.w <= 0.) { continue; }
-    let k = dl_fac_at(q);
-    var f: Words;
-    for (var v = 0u; v < S_VEC; v++) { f[v] = bitcast<vec4u>(hist[k + v]); }
-    let m = bitcast<u32>(hist[k + 1u].w);
+    let e = vec4u(0u, 1u, 2u, 3u) == vec4u(j);
+    let k = dl_fac_at(q); let f = bitcast<vec4u>(hist[k.x]); let g = bitcast<vec4u>(hist[k.y]);
+    C.w0 = select(C.w0, vec4u(f.x), e); C.w1 = select(C.w1, vec4u(f.y), e); C.w2 = select(C.w2, vec4u(f.z), e);
+    C.w3 = select(C.w3, vec4u(f.w), e); C.w4 = select(C.w4, vec4u(g.x), e); C.w5 = select(C.w5, vec4u(g.y), e);
+    C.m = select(C.m, vec4u(g.w), e);
     let d = abs(dot(n, textureLoad(gb_pos, vec2i(q), 0).xyz - p));
-    if (d < dn) { dn = d; near = f; near_m = m; }
+    if (d < dn) { dn = d; near = select(vec4f(0.), vec4f(1.), e); }
     if (dot(gn.xyz, n) < .9 || d > max(f32(s), 2.) * fp) { continue; }
-    let b = select(1. - fr, fr, o == vec2u(1u)); let wq = max(b.x * b.y, 1e-4);
-    for (var w = 0u; w < S_WORDS; w++) {
-      let mb = vec4f((vec4u(m >> (4u * w)) >> vec4u(0u, 1u, 2u, 3u)) & vec4u(1u));
-      acc[w] += wq * mb * unpack4x8unorm(word(f, w)); cw[w] += wq * mb;
-    }
-    ws += wq;
+    let b = select(1. - fr, fr, o == vec2u(1u));
+    C.b = select(C.b, vec4f(max(b.x * b.y, 1e-4)), e);
   }
-  var vin = Words(); var known = 0u;
-  for (var w = 0u; w < S_WORDS; w++) {
-    var mk = vec4u(cw[w] > vec4f(0.));
-    var x = select(vec4f(1.), acc[w] / max(cw[w], vec4f(1e-6)), cw[w] > vec4f(0.));
-    if (ws == 0.) {
-      let mb = (vec4u(near_m >> (4u * w)) >> vec4u(0u, 1u, 2u, 3u)) & vec4u(1u);
-      x = select(vec4f(1.), unpack4x8unorm(word(near, w)), mb != vec4u(0u)); mk = mb;
-    }
-    known |= (mk.x | (mk.y << 1u) | (mk.z << 2u) | (mk.w << 3u)) << (4u * w);
-    set_word(&vin, w, pack4x8unorm(x));
-  }
-  g_vis_in = vin;
-  return ~known;
+  if (all(C.b == vec4f(0.))) { C.b = near; }
+  return C;
 }
-// The probes' factors (as weak lights take them) into g_vis_in for the lights `m` that reach p though no corner of its
-// cell knows them (the corners lie on surfaces facing away from them: a sliver beside an edge, the last rows of the
-// screen). False where there is none, or no probe factor to use.
-fn dl_unknown(p: vec3f, n: vec3f, m: u32) -> bool {
-  if (!VIS_CACHE || m == 0u || on_rigid_mover(field_at(p))) { return false; }
-  let f = probe_factors(p + n * px_lift(), n);
-  if (!g_pf_ok) { return false; }
-  var vin = g_vis_in;
-  for (var i = 0u; i < S_SLOTS; i++) {
-    if ((m & (1u << i)) != 0u) {
-      let b = 0xffu << (8u * (i % 4u)); set_word(&vin, i / 4u, (word(vin, i / 4u) & ~b) | (word(f, i / 4u) & b));
+// light slot i's factor times plane share from the corners that know it; negative: none does
+fn dl_corner_fac(C: DlCorners, i: u32) -> f32 {
+  var w = select(select(C.w0, C.w1, (i & 4u) != 0u), select(C.w2, C.w3, (i & 4u) != 0u), i >= 8u);
+  if (S_WORDS > 4u) { w = select(w, select(C.w4, C.w5, (i & 4u) != 0u), i >= 16u); }
+  let b = C.b * vec4f((C.m >> vec4u(i)) & vec4u(1u)); let s = dot(b, vec4f(1.));
+  return select(-1., dot(b, vec4f((w >> vec4u(8u * (i & 3u))) & vec4u(255u))) / (255. * s), s > 0.);
+}
+// A pixel's direct light (dl_fill_main): each light's irradiance and highlight in one visit, through the
+// factor of the pixel's corners. A light whose factor is 0 adds nothing and isn't evaluated, but for the highlight of
+// a rectangle whose centre is below the horizon (spec_rect). Lights no corner knows that reach the pixel (the corners
+// lie on surfaces facing away from them: a sliver beside an edge, the last rows of the screen) are visited again with
+// the probes' factors, as weak lights take them; unshadowed on a rigid mover or where no probe covers p.
+struct DlOut { E: vec3f, S: vec3f }
+var<private> g_dl: DlOut;
+var<private> g_dl_sh: f32;   // the shadow factor of dl_add's light
+fn dl_add(L: Lit, f: f32, n: vec3f) {
+  g_dl_sh = min(f / plane_share(px_lift(), L.tmax, n, L.l, L.tan_a), 1.);
+  g_dl.E += L.K * (L.s * g_dl_sh);
+}
+fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
+  if (frame.direct == 0u) { return; }
+  let ro = p + n * px_lift(); let spec = !lambert(mat);
+  var S: SpecSurf;
+  if (spec) {
+    g_lobe_t = select(0., lobe_t_end(p + n * g_bias, mat.rough), !DIRECT_ONLY && frame.gi != 0u);
+    S = spec_surf(n, V, mix(vec3f(.04), mat.alb, mat.metal), mat.rough);
+  }
+  var C = dl_corners(px, p, n);
+  var miss = 0u; let nl = min(frame.num_lights, MAX_LIGHTS);
+  for (var t = 0u; t < 2u; t++) {
+    let todo = select(miss, ALL_SLOTS, t == 0u); miss = 0u;
+    for (var i = 0u; i < nl; i++) {
+      let f = dl_corner_fac(C, i);
+      if ((todo & (1u << i)) == 0u || f == 0.) { continue; }
+      let L = lit_sphere(i, p, n, ro);
+      if (L.s <= 0.) { continue; }
+      if (f < 0.) { miss |= 1u << i; continue; }
+      dl_add(L, f, n);
+      if (spec) { g_dl.S += spec_sphere(S, p, i, g_dl_sh); }
+    }
+    let fs = dl_corner_fac(C, 8u);
+    if ((todo & 256u) != 0u && fs != 0.) {
+      let L = lit_sun(n);
+      if (L.s > 0.) {
+        if (fs < 0.) { miss |= 256u; }
+        else { dl_add(L, fs, n); if (spec) { g_dl.S += spec_sun(S, g_dl_sh); } }
+      }
+    }
+    for (var i = 0u; i < n_rects(); i++) {
+      let b = 1u << (9u + i); if ((todo & b) == 0u) { continue; }
+      let f = dl_corner_fac(C, 9u + i); g_dl_sh = 0.;
+      if (f != 0.) {
+        let L = lit_rect(i, p, n, ro);
+        if (L.s > 0.) {
+          if (f < 0.) { miss |= b; continue; }
+          dl_add(L, f, n);
+        }
+      }
+      if (spec) { g_dl.S += spec_rect(S, p, i, g_dl_sh); }
+    }
+    if (miss == 0u) { break; }
+    // one corner that knows every light, with the probes' factors
+    C.b = vec4f(1., 0., 0., 0.); C.m = vec4u(ALL_SLOTS);
+    var g = Words(); for (var v = 0u; v < S_VEC; v++) { g[v] = vec4u(0xffffffffu); }
+    if (VIS_CACHE && !on_rigid_mover(field_at(p))) { let pf = probe_factors(ro, n); if (g_pf_ok) { g = pf; } }
+    C.w0 = vec4u(g[0].x); C.w1 = vec4u(g[0].y); C.w2 = vec4u(g[0].z); C.w3 = vec4u(g[0].w);
+    if (S_VEC == 2u) { C.w4 = vec4u(g[S_VEC - 1u].x); C.w5 = vec4u(g[S_VEC - 1u].y); }
+  }
+}
+// One light as direct light takes it at p (normal n; shadow rays from ro): irradiance K s unshadowed, the part above the
+// receiver's horizon only (sphere_illum, rect_illum clip it; the sun's cosine); its shadow cone: axis l, length tmax,
+// half-angle tangent tan_a. s <= 0: it doesn't reach p. The same light as lookup.wgsl direct_light_m gives a hit.
+struct Lit { K: vec3f, s: f32, l: vec3f, tmax: f32, tan_a: f32 }
+fn lit_sun(n: vec3f) -> Lit {
+  let l = normalize(frame.sun_dir.xyz); let c = dot(n, l);
+  let on = dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0. && c > 0.;
+  return Lit(frame.sun_col.xyz * c, select(0., 1., on), l, 30., frame.sun_ext.x);
+}
+fn lit_sphere(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
+  let c = frame.light_pos_r[i].xyz; let R = frame.light_pos_r[i].w;
+  let lv = c - p; let D = length(lv); let sin_a = min(R / max(D, 1e-3), .999);
+  let E = frame.light_col[i].xyz * sphere_illum(dot(n, lv / D), sin_a);
+  // negligible lights (far away; below LIGHT_CUT irradiance, faded in up to 2x) are dropped before their shadow ray
+  let w = smoothstep(LIGHT_CUT, 2. * LIGHT_CUT, dot(E, vec3f(.2126, .7152, .0722)));
+  let lr = c - ro; let Dr = length(lr);
+  return Lit(E, w, lr / Dr, max(Dr - R, .01), sin_a / sqrt(1. - sin_a * sin_a));
+}
+// rectangles: shadowed toward the centre, with the penumbra of a disc of the same solid angle: the rectangle's area seen
+// at angle cos = |l . a| / |a| (radius re sqrt(cos), re the radius of a disc of its area). A rectangle seen edge-on is a
+// thin sliver in its own plane; a disc of its full area would reach past that plane, where the surface around the
+// rectangle (a ceiling) would read as an occluder. The cone stops where its rim is still re above the rectangle's
+// plane, so the surface the rectangle lies in never touches the rim near it.
+fn lit_rect(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
+  let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
+  let f = rect_illum(p, n, c, e1, e2);
+  let lv = c + .5 * (e1 + e2) - ro; let D = length(lv); let l = lv / D;
+  let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI); let ca = abs(dot(l, a)) / la;
+  let clear = min(re / max(ca, .1), .5 * D);
+  return Lit(frame.rects[4u * i + 3u].xyz, f, l, D - clear, re * sqrt(ca) / D);
+}
+// A marched pixel's lights (dl_main), into g_dl_f: every light's factor times its plane share, 8 bits each; returns the
+// lights that reach p. A light proved blocked (for the pixel's whole tile, tile_light_main, or by the probes,
+// vis_blocked) keeps factor 0; one proved clear for the whole tile has its plane share. The weak ones of the rest
+// take the probes'. A light is weak whose unshadowed irradiance at the pixel is at most DL_WEAK / N of that of
+// all N lights reaching it and not proved blocked: together such lights make at most DL_WEAK of what these can give, so
+// the probes' coarser shadow can move it by no more than that (DL_WEAK is the shadow quality setting's). The rest are
+// marched: one loop over the lights and each one's cones (soft_shadow: the main cone, then the sub-cones of a split), one cone per pass, so all
+// share one call site of the march and a lane that splits marches its sub-cones while the others march their next
+// lights' cones. A march skips the stretch the tile's proof covered, and reads the static field only where the tile's
+// cones toward the light are proved clear of moving objects.
+var<private> g_dl_f: Words;
+fn dl_put(i: u32, f: f32) {
+  let v = vec4u(u32(clamp(f, 0., 1.) * 255. + .5) << (8u * (i & 3u)));
+  g_dl_f[select(0u, i / 16u, S_VEC == 2u)] |= select(vec4u(0u), v, vec4u(0u, 1u, 2u, 3u) == vec4u((i >> 2u) & 3u));
+}
+fn dl_lit(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
+  if (i == 8u) { return lit_sun(n); }
+  if (i < 8u) { return lit_sphere(i, p, n, ro); }
+  return lit_rect(i - 9u, p, n, ro);
+}
+fn dl_moved(i: u32) -> f32 {   // the frame light i last moved
+  if (i == 8u) { return frame.sun_dir.w; }
+  if (i < 8u) { return frame.light_col[i].w; }
+  return frame.rects[4u * (i - 9u) + 3u].w;
+}
+fn dl_lum(L: Lit) -> f32 { return dot(L.K, vec3f(.2126, .7152, .0722)) * L.s; }
+fn dl_march(px: vec2u, p: vec3f, n: vec3f) -> u32 {
+  if (frame.direct == 0u) { return 0u; }
+  let lift = px_lift(); let ro = p + n * lift;
+  let tk = tile_at(px); let tm = select(vec3u(hist[tk + TILE_MASK].xyz), vec3u(0u), NO_TILES);   // clear, clear of movers, blocked
+  // the lights reaching p, and those of them not proved blocked (the others' factors stay 0)
+  let vw = vis_word(ro); var known = 0u; var open = 0u; var tot = 0.;
+  let slots = ((1u << min(frame.num_lights, MAX_LIGHTS)) - 1u) | 256u | (((1u << n_rects()) - 1u) << 9u);
+  for (var m = slots; m != 0u; m &= m - 1u) {
+    let i = firstTrailingBit(m); let b = 1u << i; let L = dl_lit(i, p, n, ro);
+    if (L.s <= 0.) { continue; }
+    known |= b;
+    if ((tm.z & b) == 0u && !vis_blocked(vw, i, dl_moved(i))) { open |= b; tot += dl_lum(L); }
+  }
+  // the factors known without a march
+  let weak = vu.dl.x * tot / f32(max(countOneBits(open), 1u)); var wk = 0u; var todo = 0u;
+  for (var m = open; m != 0u; m &= m - 1u) {
+    let i = firstTrailingBit(m); let b = 1u << i; let L = dl_lit(i, p, n, ro);
+    if ((tm.x & b) != 0u || (VSKIP & select(2u, 1u, i == 8u)) != 0u) { dl_put(i, plane_share(lift, L.tmax, n, L.l, L.tan_a)); }
+    else if (dl_lum(L) <= weak) { wk |= b; }
+    else { todo |= b; }
+  }
+  if (wk != 0u) {
+    var f = Words(); g_pf_ok = false;
+    if (VIS_CACHE && !on_rigid_mover(field_at(p))) { f = probe_factors(ro, n); }
+    if (!g_pf_ok) { todo |= wk; wk = 0u; }
+    for (var m = wk; m != 0u; m &= m - 1u) {
+      let i = firstTrailingBit(m); let L = dl_lit(i, p, n, ro);
+      dl_put(i, factor(f, i) * plane_share(lift, L.tmax, n, L.l, L.tan_a));
     }
   }
-  g_vis_in = vin;
-  return true;
+  // the marches: light i's cone j (-1 main, 0-3 sub-cones; -2: the next light)
+  var i = 0u; var L = Lit(); var hz = 1.; var j = -2; var sk = vec2f(0.); var ssk = vec2f(0.); var t0 = .01; var acc = 0.;
+  var e1 = vec3f(0.); var e2 = vec3f(0.);
+  loop {
+    if (j == -2) {
+      if (todo == 0u) { break; }
+      i = firstTrailingBit(todo); todo &= todo - 1u;
+      L = dl_lit(i, p, n, ro); hz = plane_share(lift, L.tmax, n, L.l, L.tan_a);
+      let c = vec4u(0u, 1u, 2u, 3u) == vec4u(i & 3u); sk = vec2f(0.);
+      if (!NO_TILES) {
+        sk = vec2f(dot(hist[tk + TILE_SKIP + i / 4u], select(vec4f(0.), vec4f(1.), c)),
+                   dot(hist[tk + TILE_SKIP + SLOT_WORDS + i / 4u], select(vec4f(0.), vec4f(1.), c)));
+      }
+      g_sh_static = (tm.y & (1u << i)) != 0u;
+      j = -1; t0 = .01; acc = 0.;
+    }
+    var dj = L.l; var tj = L.tan_a;
+    if (j >= 0) {
+      let a = 6.2831853 * f32(j) / 4.;
+      dj = normalize(L.l + (e1 * cos(a) + e2 * sin(a)) * (.49 * L.tan_a)); tj = .675 * L.tan_a;
+    }
+    g_sub_k = select(0., .49 * L.tan_a + max(.675 * L.tan_a, .004), j < 0);
+    let c = soft_shadow_cone(ro, dj, L.tmax, tj, t0, select(ssk, sk, j < 0));
+    g_sub_k = 0.;
+    var sh = -1.;
+    if (j < 0) {
+      // the bounds on the disc's visible share, or the split (lookup.wgsl direct_light_m)
+      ssk = g_sub_sk; let lo = min(max(1. - c.y, 0.), c.x);
+      if (c.x <= 0. || c.x >= 1. || c.x - lo <= SH_GAP) { sh = .5 * (c.x + lo); }
+      else {
+        let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(L.l.y) > .9);
+        e1 = normalize(cross(L.l, up)); e2 = cross(L.l, e1);
+        t0 = max(.01, .8 * c.z); j = 0;
+      }
+    } else {
+      acc += c.x; j++;
+      if (j == 4) { sh = acc / 4.; }
+    }
+    if (sh >= 0.) { dl_put(i, min(sh, hz)); j = -2; }
+  }
+  g_sh_static = false;
+  return known;
 }
-fn dl_px(px: vec2u) {
-  let res = frame.res;
+// the marched pixels' factors, dispatched over the grid
+@compute @workgroup_size(8, 8)
+fn dl_main(@builtin(global_invocation_id) gid: vec3u) {
+  let px = gid.xy * dl_stride(); let res = frame.res;
+  if (f32(px.x) >= res.x || f32(px.y) >= res.y) { return; }
+  let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
+  g_di = px.y * u32(res.x) + px.x;
+  let hit = primary_hit(frame.eye.xyz, rd, vec2i(px));
+  if (!hit.ok) { return; }
+  g_dl_f = Words(); let known = dl_march(px, hit.p, hit.n);
+  let k = dl_fac_at(px);
+  var hi = vec4u(0u); if (S_VEC == 2u) { hi = g_dl_f[S_VEC - 1u]; }
+  hi.w = known;
+  hist[k.x] = bitcast<vec4f>(g_dl_f[0]); hist[k.y] = bitcast<vec4f>(hi);
+}
+// the light through them, dispatched over every pixel
+@compute @workgroup_size(8, 8)
+fn dl_fill_main(@builtin(global_invocation_id) gid: vec3u) {
+  let px = gid.xy; let res = frame.res;
   if (f32(px.x) >= res.x || f32(px.y) >= res.y) { return; }
   let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
   let di = px.y * u32(res.x) + px.x; g_di = di;
   let hit = primary_hit(frame.eye.xyz, rd, vec2i(px));
   if (!hit.ok) { return; }
-  let p = hit.p; let n = hit.n; let mat = surf_mat(p, hit.id);
-  var E: vec3f;
-  if (DL_FILL) {
-    // evaluated again at the few pixels a light no corner knows turns out to reach (g_vis_m), with the probes' factor
-    var unk = dl_fill(px, p, n); g_vis_use = ALL_SLOTS; g_vis_rec = true;
-    for (var t = 0u; t < 2u; t++) {
-      E = direct_light(p, n, px_lift());
-      if (!dl_unknown(p, n, g_vis_m & unk)) { break; }
-      unk = 0u;
-    }
-    g_vis_rec = false; g_vis_use = 0u;
-  }
-  else { E = direct_px(p, n); }
-  if (!DL_FILL && dl_stride() > 1u) {
-    var f = Words();
-    for (var w = 0u; w < S_WORDS; w++) {
-      var c = vec4f(0.);
-      for (var i = 0u; i < 4u; i++) { if (4u * w + i < S_SLOTS) { c[i] = g_vis_b[4u * w + i]; } }
-      set_word(&f, w, pack4x8unorm(c));
-    }
-    let k = dl_fac_at(px);
-    var hi = vec4u(0u); if (S_VEC == 2u) { hi = f[S_VEC - 1u]; }
-    hi.w = g_vis_m;
-    hist[k] = bitcast<vec4f>(f[0]); hist[k + 1u] = bitcast<vec4f>(hi);
-  }
-  var Sd = vec3f(0.);
-  if (!lambert(mat)) {
-    let gi = !DIRECT_ONLY && frame.gi != 0u;
-    g_lobe_t = select(0., lobe_t_end(p + n * g_bias, mat.rough), gi);
-    Sd = direct_spec(p, n, -rd, mix(vec3f(.04), mat.alb, mat.metal), mat.rough);
-  }
-  hist[(1u - vu.misc.w) * npx() + di] = vec4f(E, 0.);
-  hist[2u * npx() + di] = vec4f(Sd, 0.);
-}
-// the marched pixels (dispatched over the grid) and the others (over every pixel; the grid's return)
-@compute @workgroup_size(8, 8)
-fn dl_main(@builtin(global_invocation_id) gid: vec3u) { dl_px(gid.xy * dl_stride()); }
-@compute @workgroup_size(8, 8)
-fn dl_fill_main(@builtin(global_invocation_id) gid: vec3u) {
-  let s = dl_stride();
-  if (all(gid.xy % s == vec2u(0u))) { return; }
-  dl_px(gid.xy);
+  g_dl = DlOut(vec3f(0.), vec3f(0.));
+  dl_fill_px(px, hit.p, hit.n, -rd, surf_mat(hit.p, hit.id));
+  hist[(1u - vu.misc.w) * npx() + di] = vec4f(g_dl.E, 0.);
+  hist[2u * npx() + di] = vec4f(g_dl.S, 0.);
 }
 
 // Screen tiles of 8x8 pixels (lookup.wgsl tile_light): per tile, after the near-trace quads in the view scratch,

@@ -555,25 +555,31 @@ light's surface, and no moving object comes within the samples' reach. The axis 
 runs it meets. Blocked lights take shadow factor 0 without a march; this covers the walls between rooms that are too
 thin for the probes' larger balls (below) to prove.
 
-A pixel's direct light and its highlights (`direct_spec`) are shaded in a pass of their own before the view pass, which
-adds them to the pixel's indirect and reflected light (`view.wgsl` `dl_main`). Of the specular lobe the highlights
-need only the end of its traced interval, which the direct pass takes from the cascade's level starts without tracing
-the lobe. Both passes evaluate the same functions on the same G-buffer sample, so the image is the one a single pass
-would give; the shadow marches run in a kernel with a fraction of the view shader's registers, at higher occupancy.
-Only the pixels on a grid march their shadow rays (setting `shadowQuality`: stride 4 by default, one pixel in 16; low
-8; reference 1, every pixel), one thread per grid pixel. Every other pixel takes each light's factor from the four
-grid pixels at the corners of its cell, weighted bilinearly, over the corners on its own surface (within the stride's
-pixel footprints of its plane, normals within 25°); with none it takes the corner nearest its plane. A marched factor
-is divided by the share of the cone above the receiver's plane, which differs from pixel to pixel on a curved
-surface, so the corners hand over each factor times their own plane's share and the pixel divides by its own. Only
-the corners that evaluated a light count for it (the probes' proof that it is blocked counts, as factor 0); a light
-below a corner's horizon or too faint there is unknown to that corner. A light that reaches a pixel though no corner
-knows it (a sliver beside an edge, the last rows of the screen, whose cells have corners outside it) takes its factor
-from the probes, as probe-ray hits do (below); on a moving rigid object, or where no probe covers the pixel, it is
-unshadowed. The grid is the same every frame, and the filled pixels' kernel has no march.
-A light whose unshadowed irradiance at a pixel is at most 5% / N of the N lights' reaching it takes its shadow
-factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of the
-pixel's direct light, so their coarser shadows can move it by no more than that.
+A pixel's direct light and its highlights are shaded in two passes of their own before the view pass, which adds them
+to the pixel's indirect and reflected light. The first (`view.wgsl` `dl_main`) marches the shadows and keeps only each
+light's shadow factor; it runs on a grid of pixels (setting `shadowQuality`: stride 4 by default, one pixel in 16; low
+8; reference 1, every pixel). Above 1920x1080 the stride widens, to 8 at most, so that the grid keeps at most 130,000
+points and the marches cost the same at any resolution. The second (`dl_fill_main`) runs on every pixel without a
+march: it visits each light once, takes its factor, and adds its irradiance and highlight. A light whose factor is 0
+is not evaluated, so a pixel pays for the lights that reach it. Of the specular lobe the highlights need only the end
+of its traced interval, which comes from the cascade's level starts without tracing the lobe. The fill keeps the
+factors in vectors and picks bytes by shifts instead of indexing arrays at run time, and reads the LTC table once per
+pixel for all rectangles: compiled for D3D12, a loop of highlights over run-time-indexed arrays costs several times
+the rest of the pass.
+
+A pixel takes each light's factor from the four grid pixels at the corners of its cell, weighted bilinearly, over the
+corners on its own surface (within the stride's pixel footprints of its plane, normals within 25°); with none it takes
+the corner nearest its plane. A marched factor is divided by the share of the cone above the receiver's plane, which
+differs from pixel to pixel on a curved surface, so the corners hand over each factor times their own plane's share
+and the pixel divides by its own. Only the corners that evaluated a light count for it (a proof that it is blocked
+counts, as factor 0); a light below a corner's horizon or too faint there is unknown to that corner. A light that
+reaches a pixel though no corner knows it (a sliver beside an edge, the last rows of the screen, whose cells have
+corners outside it) takes its factor from the probes, as probe-ray hits do (below); on a moving rigid object, or where
+no probe covers the pixel, it is unshadowed. The grid is the same every frame.
+A light whose unshadowed irradiance at a grid pixel is at most 5% / N of that of the N lights reaching it and not
+proved blocked takes its shadow factor from the probes, as probe-ray hits do (below), instead of a march. Together such
+lights make at most 5% of what those lights can give, so their coarser shadows can move the pixel's direct light by no
+more than that.
 
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
 quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every
