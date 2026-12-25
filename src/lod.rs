@@ -575,6 +575,9 @@ impl Lod {
                                 continue;
                             }
                             let b0 = k * spp;
+                            // A sub-unit still waiting from an earlier move traces with the objects where they are then:
+                            // only the others need the tests below.
+                            let mut open = (b0..b0 + spp).filter(|&b| g.sub_forced[b] <= g.sub_done[b]).count();
                             for m in &near {
                                 let rr = m.r + MOVED_TOL;
                                 // the sphere's centre from the probe
@@ -599,6 +602,9 @@ impl Lod {
                                     if d + rr < sh.start {
                                         continue;
                                     }
+                                }
+                                if open == 0 {
+                                    continue;
                                 }
                                 // the angle about the centre's direction within which a ray can pass within rr of it
                                 let lim = if d > rr { (rr / d).asin() } else { pi };
@@ -631,8 +637,9 @@ impl Lod {
                                         continue;
                                     }
                                     for b in su * sps..(su + 1) * sps {
-                                        if g.sub_forced[b0 + b] != stamp && sh.sub_cones[b].near(un, lim, sl, cl) && (b * nt..(b + 1) * nt).any(test) {
+                                        if g.sub_forced[b0 + b] <= g.sub_done[b0 + b] && sh.sub_cones[b].near(un, lim, sl, cl) && (b * nt..(b + 1) * nt).any(test) {
                                             g.sub_forced[b0 + b] = stamp;
+                                            open -= 1;
                                             g.owed[k] = true;
                                             heat(&mut g.hot, &mut g.is_hot, k as u32);
                                         }
@@ -1441,6 +1448,40 @@ pub mod tests {
         assert_eq!((lod.ref_stamp, lod.wake_dem.as_slice()), (40, &[7, 8][..]));
         now(lod.apply_marks(&[0, 0, 41, 0, 0], &[0, 10], 15, &Pace::free()));
         assert!(lod.grids.iter().all(|g| g.seen.iter().all(|&s| s == 0)));
+    }
+
+    /// Under a budget that leaves sub-units waiting for many frames, each one a move could have touched runs after it.
+    #[test]
+    fn a_waiting_sub_unit_covers_later_moves() {
+        let mut lod = two_levels();
+        // (what one move alone reaches, in a schedule with nothing waiting)
+        let reach = |m: &MovedPose| {
+            let mut l = two_levels();
+            l.grids.iter_mut().for_each(|g| g.sub_done.fill(0));
+            now(l.mark_moved(&[*m], &Pace::free()));
+            l.grids.iter().map(|g| g.sub_forced.iter().map(|&f| f > 0).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        let mut need: Vec<Vec<u32>> = lod.grids.iter().map(|g| vec![0; g.sub_forced.len()]).collect();
+        let mut waited = 0;
+        for f in 1..80u32 {
+            if f < 40 {
+                let c = [0.1 + 0.01 * f as f32, 0.1, 0.05];
+                let m = MovedPose { c, r: 0.08, bc: c, ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: [0.04; 3] };
+                now(lod.mark_moved(&[m], &Pace::free()));
+                for (n, r) in need.iter_mut().zip(reach(&m)) {
+                    n.iter_mut().zip(r).filter(|x| x.1).for_each(|x| *x.0 = lod.frame + 1);
+                }
+            }
+            now(lod.schedule(0, 16.0, 0, &[0, 10], Some(100), &Pace::free()));
+            for (g, n) in lod.grids.iter().zip(&need) {
+                for (b, &n) in n.iter().enumerate().filter(|x| *x.1 > g.sub_done[x.0]) {
+                    assert!(g.sub_forced[b] > g.sub_done[b], "frame {f}: a move at {n} is forgotten");
+                    waited += 1;
+                }
+            }
+        }
+        assert!(waited > 0, "nothing had to wait");
+        assert!(lod.grids.iter().zip(&need).all(|(g, n)| n.iter().zip(&g.sub_done).all(|(n, d)| n <= d)), "all have run in the end");
     }
 
     /// Scanning only the probes a moving object reached (`owed`) lists what scanning every probe does.
