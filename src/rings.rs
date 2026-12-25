@@ -26,9 +26,10 @@
 //! only gathers light from within the ring, which in-view probes trace in every direction themselves. Its window keeps
 //! every snapped cell on the CPU but gives slots only to those inside the view frustum dilated by VIEW_MARGIN of its
 //! cells; lookups outside fall back to the coarser levels (lookup.wgsl irr_fallback, as at the scene bounds). The
-//! frustum is refitted when the view has turned or moved by REFIT_CELLS of its cells at the window's edge, so at least
-//! VIEW_MARGIN − REFIT_CELLS cells of margin always remain; a refit that changes no slot changes nothing else. Coarser levels stay omnidirectional: hits of in-view probes' rays
-//! out of view read them. Env RING_VIEW=0 keeps every level omnidirectional (A/B checks).
+//! frustum is refitted when the view has turned or moved by REFIT_CELLS of its cells at the window's edge, which leaves
+//! VIEW_MARGIN − REFIT_CELLS cells of margin (under a budget REFITS levels a frame, those farthest behind first, so a
+//! fast turn can use up more of it); a refit that changes no slot changes nothing else. Coarser levels stay
+//! omnidirectional: hits of in-view probes' rays out of view read them. Env RING_VIEW=0 keeps every level omnidirectional (A/B checks).
 //!
 //! A stack's top level merges into the next stack's top level (`parent_entry`): the far field keeps the top level's
 //! angular resolution, as in the plain cascade, at twice the spacing per stack. The last stack's top traces to the
@@ -62,15 +63,18 @@ const ESTIMATE_SHARE: f32 = 1.0 / 32.0;
 const ESTIMATE_CLOSE: f32 = 1.25;
 /// steps of RingSet::sized's K grid per halving
 const K_STEPS: f32 = 64.0;
-/// cells `follow` snaps at once (in parallel) under a budget
-const SNAP_CHUNK: usize = 512;
-/// Nominal CPU cost of snapping one cell of the base spacing s0, µs on one thread; a cell of spacing s costs s/s0 times
-/// that (its searches reach that much farther). `follow`'s budget counts these, so the same camera path snaps the
-/// same cells on any machine.
-const SNAP_US: f64 = 0.45;
+/// Nominal CPU cost of trying one cell, µs on one thread, and of looking for the probe of one near the surface
+/// (snapper::snap_near) at the base spacing s0 (at spacing s, √(s/s0) times that: its searches reach farther). `follow`'s budget counts these, so the same camera
+/// path snaps the same cells on any machine.
+const SNAP_US: f64 = 1.5;
+const NEAR_US: f64 = 14.0;
+/// Under a budget `follow` snaps as many cells at once as what is left pays for if each is near the surface, then again
+/// with what the others left over, until a round would be under this part of the level's first: small rounds don't
+/// pay for sharing them among the threads.
+const SNAP_ROUNDS: usize = 8;
 
-/// What `follow` may snap this frame: nominal CPU µs (SNAP_US), and the texels of the probes the cells give
-/// (probe_texels per entry: each new probe traces its whole map on its first update)
+/// What `follow` may snap this frame: nominal CPU µs (SNAP_US, NEAR_US), and the texels of the probes the cells
+/// give (probe_texels per entry: each new probe traces its whole map on its first update)
 pub struct SnapBudget<'a> {
     pub us: f64,
     pub texels: u64,
@@ -112,7 +116,7 @@ impl SnapCells {
     }
 }
 /// a free slot's position: far outside any window
-const FAR: Vec3 = Vec3::splat(1e9);
+pub const FAR: Vec3 = Vec3::splat(1e9);
 /// crossfade band at each selection box face, in base cells of the stack
 pub const BAND_CELLS: f32 = 2.0;
 /// most stacks (entries.wgsl ring_lo / ring_hi)
@@ -122,6 +126,9 @@ const VIEW_MARGIN: f32 = 3.0;
 /// view-limited entries: refit when the view has turned or moved by this many of the level's cells at the window's
 /// edge (VIEW_MARGIN − REFIT_CELLS cells of margin remain: trilinear support and the parents' support)
 const REFIT_CELLS: f32 = 1.0;
+/// most view-limited entries refitted in a frame under a budget (a refit moves slots, and with them uploads, links and
+/// the update schedule's lists). The rest wait their turn on the margin that remains, then their edge reads coarser levels.
+const REFITS: usize = 2;
 
 /// The camera's view frustum (view-limited entries).
 #[derive(Clone, Copy, PartialEq)]
@@ -155,6 +162,112 @@ fn rank_cmp(a: (f32, f32), b: (f32, f32)) -> std::cmp::Ordering {
     a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
 }
 
+/// cells along a side of the chunks an entry keeps its snapped cells in
+const CHUNK: i32 = 8;
+
+/// An entry's snapped cells with their probes, by chunk of CHUNK³ cells: a refit passes by the chunks whose cells all
+/// keep their slots, or all go on without one, so it costs what the view's edge crosses and not the whole window.
+#[derive(Default)]
+struct Known {
+    chunks: std::collections::BTreeMap<[i32; 3], Chunk>,
+    n: usize,
+}
+
+#[derive(Default)]
+struct Chunk {
+    cells: Vec<(IVec3, Vec3, Vec3)>,
+    /// how many of them have a slot
+    held: usize,
+    /// a box holding their probes
+    lo: Vec3,
+    hi: Vec3,
+}
+
+impl Known {
+    fn key(a: IVec3) -> [i32; 3] {
+        a.div_euclid(IVec3::splat(CHUNK)).to_array()
+    }
+    fn extend(&mut self, cells: impl IntoIterator<Item = (IVec3, Vec3, Vec3)>) {
+        for c in cells {
+            let ch = self.chunks.entry(Self::key(c.0)).or_insert_with(|| Chunk { lo: c.1, hi: c.1, ..Default::default() });
+            (ch.lo, ch.hi) = (ch.lo.min(c.1), ch.hi.max(c.1));
+            ch.cells.push(c);
+            self.n += 1;
+        }
+    }
+    /// cell a took a slot (1) or gave it up (-1)
+    fn hold(&mut self, a: IVec3, by: isize) {
+        if let Some(c) = self.chunks.get_mut(&Self::key(a)) {
+            c.held = c.held.wrapping_add_signed(by);
+        }
+    }
+    /// Forget the cells outside the window (org, dims): they gave up their slots first.
+    fn crop(&mut self, org: IVec3, dims: IVec3) {
+        let n = &mut self.n;
+        self.chunks.retain(|k, c| {
+            if !chunk_within(*k, org, dims) {
+                let was = c.cells.len();
+                c.cells.retain(|w| within(w.0, org, dims));
+                *n -= was - c.cells.len();
+            }
+            !c.cells.is_empty()
+        });
+    }
+}
+
+/// Cells still to be snapped, in the order they entered, as runs along x (first cell, length): a move of the window lists
+/// its rows and not its cells, whose number the view's jump to another place makes large.
+#[derive(Default)]
+struct Pending {
+    runs: std::collections::VecDeque<(IVec3, i32)>,
+    n: usize,
+}
+
+impl Pending {
+    fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+    fn extend(&mut self, runs: impl IntoIterator<Item = (IVec3, i32)>) {
+        for r in runs {
+            self.n += r.1 as usize;
+            self.runs.push_back(r);
+        }
+    }
+    /// Forget the cells outside the window (org, dims).
+    fn crop(&mut self, org: IVec3, dims: IVec3) {
+        self.runs.retain_mut(|(a, len)| {
+            let (x0, x1) = (a.x.max(org.x), (a.x + *len).min(org.x + dims.x));
+            (a.x, *len) = (x0, x1 - x0);
+            *len > 0 && within(*a, org, dims)
+        });
+        self.n = self.runs.iter().map(|r| r.1 as usize).sum();
+    }
+    /// The first n cells (n ≤ self.n), taken out.
+    fn take(&mut self, n: usize) -> Vec<IVec3> {
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            let (a, len) = self.runs.front_mut().unwrap();
+            let k = (*len).min((n - out.len()) as i32);
+            out.extend((0..k).map(|x| *a + IVec3::X * x));
+            (a.x, *len) = (a.x + k, *len - k);
+            if *len == 0 {
+                self.runs.pop_front();
+            }
+        }
+        self.n -= n;
+        out
+    }
+}
+
+fn within(a: IVec3, org: IVec3, dims: IVec3) -> bool {
+    (a - org).cmpge(IVec3::ZERO).all() && (a - org).cmplt(dims).all()
+}
+/// whether the window holds every cell of chunk k
+fn chunk_within(k: [i32; 3], org: IVec3, dims: IVec3) -> bool {
+    let a = IVec3::from_array(k) * CHUNK;
+    within(a, org, dims) && within(a + CHUNK - 1, org, dims)
+}
+
 pub struct Entry {
     pub s: f32,
     /// the level's lattice over the scene bounds (cells a probe may take)
@@ -185,13 +298,13 @@ pub struct Entry {
     /// camera offset from the window's centre (cells) that moves it
     lag: f32,
     /// every snapped cell of the window with its probe: slots hold as many as fit, ranked by the view (`fit`)
-    known: Vec<(IVec3, Vec3, Vec3)>,
+    known: Known,
     /// view-limited: slots only for known cells in the dilated frustum
     limited: bool,
     /// the view of the last fit (None: none yet, or fitted without a view)
     last: Option<View>,
     /// cells that entered the window and are still to be snapped (`follow`), in the order they entered
-    pending: std::collections::VecDeque<IVec3>,
+    pending: Pending,
     /// changed while cells were pending: a refit (view-limited), and the entries that merge into it relinked in full,
     /// owed once they are all snapped
     owed: (bool, bool),
@@ -223,7 +336,7 @@ impl Entry {
             overflow: 0,
             moving: [false; 3],
             lag: f32::INFINITY,
-            known: vec![],
+            known: Known::default(),
             limited: false,
             last: None,
             pending: Default::default(),
@@ -255,7 +368,7 @@ impl Entry {
         (t.x + self.dims.x * (t.y + self.dims.y * t.z)) as usize
     }
     fn inside(&self, a: IVec3) -> bool {
-        (a - self.org).cmpge(IVec3::ZERO).all() && (a - self.org).cmplt(self.dims).all()
+        within(a, self.org, self.dims)
     }
     /// slot of cell a (from the anchor), or -1
     fn slot_at(&self, a: IVec3) -> i32 {
@@ -300,6 +413,7 @@ impl Entry {
         self.cell_of[k as usize] = Some(a);
         self.pos[k as usize] = p;
         self.nrm[k as usize] = n;
+        self.known.hold(a, 1);
         self.changed.push(a);
         self.dirty_slots.push(k);
         self.dirty_cells.push(t as u32);
@@ -321,6 +435,7 @@ impl Entry {
                 let cell_of = &self.cell_of;
                 self.free.retain(|&j| cell_of[j as usize].is_none() && !std::mem::replace(&mut listed[j as usize], true));
             }
+            self.known.hold(a, -1);
             self.changed.push(a);
             self.dirty_slots.push(k as u32);
             self.dirty_cells.push(t as u32);
@@ -339,10 +454,12 @@ pub struct RingSet {
     /// selection half-extent in base cells
     pub k: f32,
     pub entries: Vec<Entry>,
-    /// the last `follow`'s snaps: their nominal CPU µs (SNAP_US), and the texels of the probes they gave
+    /// the last `follow`'s snaps: their nominal CPU µs (SNAP_US, NEAR_US), and the texels of the probes they gave
     pub snapped: (f64, u64),
     /// the last `follow`'s CPU ms: the snaps, the slots' fits (and the windows' moves), the links
     pub ms: [f64; 3],
+    /// refits the last `follow` left for the next (REFITS)
+    refits_left: bool,
 }
 
 impl RingSet {
@@ -446,7 +563,7 @@ impl RingSet {
         let cells = (bounds.size / cfg.s0).round();
         let (anchor, bmax) = (bounds.min, bounds.min + bounds.size);
         let rings_off = std::env::var("RINGS").is_ok_and(|v| v == "0");
-        let mut rs = Self { nls, s0: cfg.s0, anchor, bmax, cfg: *cfg, single: false, k, entries: vec![], snapped: (0.0, 0), ms: [0.0; 3] };
+        let mut rs = Self { nls, s0: cfg.s0, anchor, bmax, cfg: *cfg, single: false, k, entries: vec![], snapped: (0.0, 0), ms: [0.0; 3], refits_left: false };
         if rings_off && (cells.x as f64) * (cells.y as f64) * (cells.z as f64) <= SINGLE_CELLS {
             rs.single = true;
             rs.k = f32::INFINITY;
@@ -546,7 +663,7 @@ impl RingSet {
                 if share < 1.0 {
                     continue;
                 }
-                ent.known = found;
+                ent.known.extend(found);
                 ent.limited = limited;
                 rs.fit(e, view);
             }
@@ -576,18 +693,32 @@ impl RingSet {
         let s = en.s;
         let (add, keep) = (VIEW_MARGIN * s, (VIEW_MARGIN + 1.0) * s);
         let limited = en.limited;
-        let near = |p: Vec3, m: f32| !limited || view.is_none_or(|v| v.outside(p) <= m);
         en.last = view;
         let mut released = false;
-        for slot in 0..en.cell_of.len() {
-            if en.cell_of[slot].is_some() && !near(en.pos[slot], keep) {
-                en.release(slot);
-                released = true;
+        // the wanted cells without a slot, by chunk (deterministic: each chunk's in the order they were snapped), ranked
+        // first to last when they don't all fit (a stable sort)
+        let mut want: Vec<(IVec3, Vec3, Vec3)> = vec![];
+        let mut leave: Vec<usize> = vec![];
+        for c in en.known.chunks.values() {
+            let v = view.filter(|_| limited);
+            // the chunk's probes lie within r of the middle of their box, and so do their distances outside the view
+            let (d, r) = v.map_or((f32::NEG_INFINITY, 0.0), |v| (v.outside(0.5 * (c.lo + c.hi)), 0.5 * c.lo.distance(c.hi) + 1e-3 * s));
+            if (c.held == c.cells.len() && d + r <= keep) || (c.held == 0 && d - r > add) {
+                continue;
+            }
+            for &w in &c.cells {
+                let (k, d) = (en.slot_at(w.0), v.map_or(f32::NEG_INFINITY, |v| v.outside(w.1)));
+                if k >= 0 && d > keep {
+                    leave.push(k as usize);
+                } else if k < 0 && d <= add {
+                    want.push(w);
+                }
             }
         }
-        // the wanted cells without a slot, in the order they were snapped (deterministic: window order, then each
-        // move's entering cells), ranked first to last when they don't all fit (a stable sort)
-        let mut want: Vec<(IVec3, Vec3, Vec3)> = en.known.iter().filter(|w| near(w.1, add) && en.slot_at(w.0) < 0).copied().collect();
+        for k in leave {
+            en.release(k);
+            released = true;
+        }
         if want.len() > en.n_free {
             want.sort_by(|a, b| rank_cmp(rank(view, a.1), rank(view, b.1)));
         }
@@ -619,18 +750,18 @@ impl RingSet {
         let changed = released || !fresh.is_empty();
         (fresh, changed)
     }
-    /// whether entry e's slots need a fit for view v: it is view-limited, or holds more cells than slots (its ranks
-    /// pick which have one), and the view turned or moved by REFIT_CELLS cells at its window's edge
-    fn needs_refit(&self, e: usize, v: View) -> bool {
+    /// How far entry e's slots are behind view v, in cells: how much the view turned or moved at the window's edge since
+    /// their last fit. 0 for an entry whose slots don't depend on it: not view-limited, and with a slot for every cell
+    /// it holds (short of slots, their ranks pick which cells have one).
+    fn behind(&self, e: usize, v: View) -> f32 {
         let en = &self.entries[e];
-        if !en.limited && en.known.len() <= en.cap() {
-            return false;
+        if !en.limited && en.known.n <= en.cap() {
+            return 0.0;
         }
-        let Some(last) = en.last else { return true };
-        let r = 0.5 * en.dims.max_element() as f32 * en.s;
+        let Some(last) = en.last.filter(|l| v.tan_h == l.tan_h && v.aspect == l.aspect) else { return f32::INFINITY };
+        let r = 0.5 * en.dims.max_element() as f32;
         let turn = (1.0 - v.fw.dot(last.fw)).max(0.0).sqrt() * std::f32::consts::SQRT_2 * r;
-        let d = REFIT_CELLS * en.s;
-        turn >= d || v.eye.distance(last.eye) >= d || v.tan_h != last.tan_h || v.aspect != last.aspect
+        turn.max(v.eye.distance(last.eye) / en.s)
     }
 
     pub fn stacks(&self) -> usize {
@@ -778,30 +909,25 @@ impl RingSet {
                 continue;
             }
             if self.lag(&self.entries[e], cam).abs().max_element() <= self.entries[e].lag {
-                if let Some(v) = view.filter(|&v| self.needs_refit(e, v)) {
-                    let (fresh, changed) = self.fit(e, Some(v));
-                    if changed {
-                        moved[e] = Some(fresh);
-                    }
-                }
                 continue;
             }
             let want = self.want_org(&self.entries[e], cam);
             let ent = &mut self.entries[e];
             let old_org = ent.org;
             ent.org = want;
-            // free the slots whose cells left the window, and forget the cells that left it unsnapped
-            for slot in 0..ent.cap() {
-                if ent.cell_of[slot].is_some_and(|a| !ent.inside(a)) {
-                    ent.release(slot);
+            // free the slots whose cells left the window, and forget the cells that left it
+            let left: Vec<IVec3> = ent.known.chunks.iter().filter(|(k, _)| !chunk_within(**k, want, ent.dims)).flat_map(|(_, c)| c.cells.iter().map(|w| w.0)).filter(|&a| !within(a, want, ent.dims)).collect();
+            for a in left {
+                let slot = ent.slot_of[ent.tc(a)];
+                if slot >= 0 && ent.cell_of[slot as usize] == Some(a) {
+                    ent.release(slot as usize);
                 }
             }
-            let (o, d) = (want, ent.dims);
-            let inside = |w: IVec3| (w - o).cmpge(IVec3::ZERO).all() && (w - o).cmplt(d).all();
-            ent.pending.retain(|&a| inside(a));
-            ent.known.retain(|w| inside(w.0));
+            let d = ent.dims;
+            ent.pending.crop(want, d);
+            ent.known.crop(want, d);
             refit[e] = ent.limited;
-            ent.pending.extend(window_cells(want, d).filter(|a| !((*a - old_org).cmpge(IVec3::ZERO).all() && (*a - old_org).cmplt(d).all())));
+            ent.pending.extend(entered_runs(want, old_org, d));
             moved[e] = Some(vec![]);
         }
         // snap the pending cells, the coarsest levels' first (each finer level's probes merge them as parents)
@@ -813,23 +939,30 @@ impl RingSet {
         let s_top = self.entries.iter().map(|en| en.s).fold(0.0, f32::max);
         'snap: for e in order {
             let pt = budget.as_ref().map_or(0, |b| b.probe_texels[e].max(1));
-            let us = SNAP_US * (self.entries[e].s / self.s0) as f64;
+            let near_us = NEAR_US * ((self.entries[e].s / self.s0) as f64).sqrt();
+            let mut first = 0;
             let whole = self.entries[e].s >= s_top;
             while !self.entries[e].pending.is_empty() {
                 // each cell takes at most one probe: a chunk never lists more texels than are left (one cell at least
                 // a frame, however coarse its probe)
-                let fit = if budget.is_some() && !whole { SNAP_CHUNK.min((us_left / us) as usize).min((texels_left / pt).min(usize::MAX as u64) as usize) } else { usize::MAX };
-                let take = fit.max((taken == 0) as usize).min(self.entries[e].pending.len());
-                if take == 0 {
+                let fit = if budget.is_some() && !whole { ((us_left.max(0.0) / (SNAP_US + near_us)) as usize).min((texels_left / pt).min(usize::MAX as u64) as usize) } else { usize::MAX };
+                let take = fit.max((taken == 0) as usize).min(self.entries[e].pending.n);
+                first = first.max(take);
+                if take == 0 || (take < self.entries[e].pending.n && take * SNAP_ROUNDS < first) {
                     break 'snap;
                 }
                 taken += take;
-                us_left -= take as f64 * us;
-                self.snapped.0 += take as f64 * us;
-                let cells: Vec<IVec3> = self.entries[e].pending.drain(..take).collect();
+                let cells: Vec<IVec3> = self.entries[e].pending.take(take);
                 let t = Instant::now();
-                let found = self.snap(sdf, e, &cells, None);
+                // the cells near the surface, then their probes
+                let grid = self.entries[e].grid;
+                let near: Vec<(IVec3, f32)> = cells.par_iter().filter_map(|&a| near_surface(sdf, &grid, a).map(|d0| (a, d0))).collect();
+                let cfg = &self.cfg;
+                let found: Vec<(IVec3, Vec3, Vec3)> = near.par_iter().filter_map(|&(a, d0)| snap_near(sdf, &grid, cfg, a, d0).map(|(p, n)| (a, p, n))).collect();
                 self.ms[0] += ms(t);
+                let us = take as f64 * SNAP_US + near.len() as f64 * near_us;
+                us_left -= us;
+                self.snapped.0 += us;
                 texels_left = texels_left.saturating_sub(found.len() as u64 * pt);
                 self.snapped.1 += found.len() as u64 * pt;
                 // a view-limited entry fits once its move's cells are all snapped; any other takes them in as they come
@@ -845,19 +978,34 @@ impl RingSet {
                 }
             }
         }
-        // the refits and full relinks an entry's changes owe wait until its pending cells are all snapped (once a move's,
-        // not once a frame's share of them)
-        for e in 0..n {
-            let ent = &mut self.entries[e];
-            ent.owed.0 |= refit[e];
-            ent.owed.1 |= moved[e].is_some();
+        // a view-limited entry's refit after a move waits until its pending cells are all snapped (once a move's, not once
+        // a frame's share of them); a refit for the view doesn't. Under a budget the entries farthest behind go first,
+        // the coarser of equals, REFITS a frame
+        let mut due: Vec<(f32, usize)> = vec![];
+        for e in (0..n).rev() {
+            if self.entries[e].pos.is_empty() {
+                continue;
+            }
+            self.entries[e].owed.0 |= refit[e];
+            let owed = self.entries[e].owed.0 && self.entries[e].pending.is_empty();
+            let by = view.map_or(0.0, |v| self.behind(e, v));
+            if owed || by >= REFIT_CELLS {
+                due.push((by + owed as u32 as f32, e));
+            }
         }
-        let refits: Vec<usize> = (0..n).filter(|&e| self.entries[e].owed.0 && self.entries[e].pending.is_empty()).collect();
-        for e in refits {
-            self.entries[e].owed.0 = false;
+        due.sort_by(|a, b| b.0.total_cmp(&a.0).then(self.entries[b.1].s.total_cmp(&self.entries[a.1].s)));
+        self.refits_left = budget.is_some() && due.len() > REFITS;
+        for (_, e) in due.into_iter().take(if budget.is_some() { REFITS } else { usize::MAX }) {
+            self.entries[e].owed.0 &= !self.entries[e].pending.is_empty();
             let last = self.entries[e].last;
-            let (fresh, _) = self.fit(e, view.or(last));
-            moved[e].get_or_insert_with(Vec::new).extend(fresh);
+            let (fresh, changed) = self.fit(e, view.or(last));
+            if changed {
+                moved[e].get_or_insert_with(Vec::new).extend(fresh);
+            }
+        }
+        // so does the relink of the entries that merge into a changed one
+        for e in 0..n {
+            self.entries[e].owed.1 |= moved[e].is_some();
         }
         self.ms[1] = ms(t0) - self.ms[0];
         let t1 = Instant::now();
@@ -882,9 +1030,9 @@ impl RingSet {
         (moved, relink)
     }
 
-    /// Whether cells that entered a window are still to be snapped (`follow` with a budget).
+    /// Whether a budgeted `follow` left work for the next: cells that entered a window still to be snapped, refits.
     pub fn pending(&self) -> bool {
-        self.entries.iter().any(|en| !en.pending.is_empty())
+        self.entries.iter().any(|en| !en.pending.is_empty() || en.owed.0) || self.refits_left
     }
 
     /// Entry e as a snapper level (slots as probes, the toroidal index as the grid index).
@@ -987,6 +1135,17 @@ fn corner(j: i32) -> IVec3 {
     IVec3::new(j & 1, (j >> 1) & 1, j >> 2)
 }
 
+/// the cells of the window (org, dims) that the window (old, dims) doesn't hold, in window_cells' order, as runs along x
+fn entered_runs(org: IVec3, old: IVec3, dims: IVec3) -> impl Iterator<Item = (IVec3, i32)> {
+    let rows = (0..dims.z).flat_map(move |z| (0..dims.y).map(move |y| org + IVec3::new(0, y, z)));
+    rows.flat_map(move |r| {
+        // the row's part of the old window: none, or [a, b)
+        let (a, b) = if within(IVec3::new(old.x, r.y, r.z), old, dims) { ((old.x - r.x).clamp(0, dims.x), (old.x + dims.x - r.x).clamp(0, dims.x)) } else { (0, 0) };
+        [(r, a), (r + IVec3::X * b, dims.x - b)]
+    })
+    .filter(|r| r.1 > 0)
+}
+
 /// trilinear parents of a probe at q in entry p (local slot indices, weights normalised over the present ones)
 fn link(anchor: Vec3, q: Vec3, p: &Entry) -> ParentLink {
     let (bi, f) = link_base(anchor, q, p);
@@ -1020,6 +1179,26 @@ mod tests {
                 Some(p) => assert_eq!(s(p), 2.0 * s(e), "entry {e} -> {p}"),
                 None => assert!(e == n - 1, "entry {e} has no parent"),
             }
+        }
+    }
+
+    /// The cells a moved window takes in, row by row, are those of it the old window doesn't hold, in its order.
+    #[test]
+    fn entered_cells_are_the_new_ones() {
+        let (old, d) = (IVec3::new(-3, 2, 5), IVec3::new(7, 3, 6));
+        for by in [IVec3::ZERO, IVec3::X, IVec3::new(-2, 0, 0), IVec3::new(3, -1, 2), IVec3::new(9, 0, 0), IVec3::new(-7, 0, 1), IVec3::new(0, 4, 0)] {
+            let new: Vec<IVec3> = window_cells(old + by, d).filter(|&a| !within(a, old, d)).collect();
+            let mut p = Pending::default();
+            p.extend(entered_runs(old + by, old, d));
+            assert_eq!(p.n, new.len());
+            // taken in two parts; then what a further move leaves of them
+            let (n, k) = (p.n, p.n / 3);
+            assert_eq!([p.take(k), p.take(n - k)].concat(), new, "moved by {by}");
+            assert!(p.is_empty() && p.runs.is_empty());
+            p.extend(entered_runs(old + by, old, d));
+            let org = old + by + IVec3::new(2, 1, -1);
+            p.crop(org, d);
+            assert_eq!(p.take(p.n), new.into_iter().filter(|&a| within(a, org, d)).collect::<Vec<_>>());
         }
     }
 
@@ -1064,6 +1243,12 @@ mod tests {
         assert!(rs.entries.iter().any(|e| e.is_view_limited()));
         for v in [view(v0.eye, Vec3::Z), view(v0.eye, Vec3::NEG_X), v1] {
             rs.follow(&*sdf, v.eye, Some(v), None);
+        }
+        // each chunk's count of cells with a slot, and the cells' count, are what they count
+        for en in &rs.entries {
+            assert_eq!(en.known.n, en.known.chunks.values().map(|c| c.cells.len()).sum::<usize>());
+            assert!(en.known.chunks.values().all(|c| c.held == c.cells.iter().filter(|w| en.slot_at(w.0) >= 0).count()));
+            assert_eq!(en.count(), en.known.chunks.values().map(|c| c.held).sum::<usize>());
         }
         // the links kept up slot by slot match a full relink
         let kept: Vec<Vec<ParentLink>> = rs.entries.iter().map(|e| e.links.clone()).collect();

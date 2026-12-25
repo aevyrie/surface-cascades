@@ -168,8 +168,9 @@ struct Level {
     /// the static instances' distance at dense sample j (world, centre (4j + 2)·h) at j mod DENSE (f16 bits, rounded
     /// towards zero); brick b holds samples 2b + {0, 1}³
     dense: Vec<u16>,
-    /// the texture's layers (z from the window's corner, sample 2o + t at texel t) written since the last upload
-    dense_dirty: std::ops::Range<i32>,
+    /// per layer of bricks (z from the window's corner), the rectangle of them (x0, y0, x1, y1, from the corner; empty
+    /// where x0 ≥ x1) with samples written since the last upload
+    dense_dirty: Vec<[i32; 4]>,
     /// per page, the band bricks' static instances (a slot's composite lists them), resident or waiting for a slot
     want: std::collections::HashMap<u32, Want>,
     /// per page, the movers near the brick, resident or waiting for a slot
@@ -178,12 +179,58 @@ struct Level {
     pend: Vec<bool>,
 }
 
+/// a layer of Level::dense_dirty without samples to upload, and one with all of them
+const CLEAN: [i32; 4] = [NB, NB, 0, 0];
+const ALL_DIRTY: [i32; 4] = [0, 0, NB, NB];
+
 impl Level {
-    /// Dense samples written for brick b: its texture layers are uploaded with the frame.
+    /// Dense samples written for brick b of the window: its texels are uploaded with the frame.
     fn dense_written(&mut self, b: IVec3) {
-        let z = (2 * (b.z - self.o.map_or(0, |o| o.z))).rem_euclid(DENSE);
-        let r = &mut self.dense_dirty;
-        *r = if r.start >= r.end { z..z + 2 } else { r.start.min(z)..r.end.max(z + 2) };
+        let p = b - self.o.unwrap();
+        let r = &mut self.dense_dirty[p.z as usize];
+        *r = [r[0].min(p.x), r[1].min(p.y), r[2].max(p.x + 1), r[3].max(p.y + 1)];
+    }
+
+    /// The boxes of bricks (from the window's corner: lowest, one past the highest) that hold the samples written since
+    /// the last call: neighbouring layers' rectangles joined where that adds at most half to what is uploaded.
+    fn take_dense_dirty(&mut self) -> Vec<(IVec3, IVec3)> {
+        let mut out: Vec<(IVec3, IVec3)> = vec![];
+        for (z, r) in self.dense_dirty.iter_mut().enumerate() {
+            let [x0, y0, x1, y1] = std::mem::replace(r, CLEAN);
+            if x0 >= x1 {
+                continue;
+            }
+            let (lo, hi) = (IVec3::new(x0, y0, z as i32), IVec3::new(x1, y1, z as i32 + 1));
+            let size = |(lo, hi): (IVec3, IVec3)| (hi - lo).element_product();
+            if let Some(b) = out.last_mut().filter(|b| b.1.z == lo.z) {
+                let u = (b.0.min(lo), b.1.max(hi));
+                if 2 * size(u) <= 3 * (size(*b) + size((lo, hi))) {
+                    *b = u;
+                    continue;
+                }
+            }
+            out.push((lo, hi));
+        }
+        out
+    }
+
+    /// The dense samples of the bricks lo .. hi (from the window's corner), as the texture lays them out.
+    fn dense_texels(&self, lo: IVec3, hi: IVec3) -> Vec<u16> {
+        let j0 = 2 * (self.o.unwrap() + lo);
+        let n = 2 * (hi - lo);
+        let mut out = Vec::with_capacity(n.element_product() as usize);
+        // a row is one run of samples, or two where it wraps around
+        let x = j0.x.rem_euclid(DENSE);
+        let k = n.x.min(DENSE - x) as usize;
+        for z in 0..n.z {
+            for y in 0..n.y {
+                let row = dense_index(IVec3::new(0, j0.y + y, j0.z + z));
+                let a = row + x as usize;
+                out.extend_from_slice(&self.dense[a..a + k]);
+                out.extend_from_slice(&self.dense[row..row + n.x as usize - k]);
+            }
+        }
+        out
     }
 
     /// The world brick at page e of the window.
@@ -312,6 +359,8 @@ struct Clip {
     stats: (u32, f64, f64, usize, usize),
     /// the slowest frame's CPU ms per step since the last report (PHASES)
     slowest: [f64; 7],
+    /// env CLIP_STATS: report it and the averages (`stats`)
+    print_stats: bool,
     /// empty bricks whose dense samples are still bounds from their centre, refined a budget a frame (Rough)
     rough: std::collections::BinaryHeap<Rough>,
     /// bricks scrolls took in, classified a budget a frame (prepare); an entry counts while its level's `pend` marks
@@ -451,7 +500,7 @@ impl FieldGpu {
                     mpage: vec![EMPTY; (NB * NB * NB) as usize],
                     dirty_z: [u64::MAX; 2],
                     dense: vec![0; (DENSE * DENSE * DENSE) as usize],
-                    dense_dirty: 0..DENSE,
+                    dense_dirty: vec![ALL_DIRTY; NB as usize],
                     want: Default::default(),
                     mwant: Default::default(),
                     pend: vec![false; (NB * NB * NB) as usize],
@@ -505,6 +554,7 @@ impl FieldGpu {
                 marks: vec![u32::MAX; (NB * NB * NB) as usize * nl],
                 stats: (0, 0.0, 0.0, 0, 0),
                 slowest: [0.0; 7],
+                print_stats: std::env::var_os("CLIP_STATS").is_some(),
                 rough: Default::default(),
                 pending: Default::default(),
                 n_pend: 0,
@@ -529,7 +579,8 @@ impl FieldGpu {
     /// Per frame, before the solver: mesh-mover poses; the clipmap's window scrolls, the bricks to recomposite, and the
     /// brick cache's slots (`fill`, ranked by `view`). `budget_us`: the frame's CPU budget for the clipmap
     /// (solver::FRAME_CPU_MS, at nominal costs): the bricks scrolls took in first (CLASSIFY_US each, unfilled until
-    /// then: the coarser levels answer there), then the rough dense samples' refinement (REFINE_US each), and at most
+    /// then: the coarser levels answer there), then the rough dense samples' refinement (REFINE_US each, REFINE_SHARE of
+    /// the budget at most), and at most
     /// FILL_PER_FRAME slots filled. None: every brick on the frame it enters, every fill's dense samples refined at
     /// once (fills classify rough only on the first), every slot the cap allows filled.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &SceneTime, view: ClipView, force: bool, budget_us: Option<f64>) {
@@ -683,7 +734,8 @@ impl FieldGpu {
             for (d, (stat, movers, rough)) in dirty.into_iter().zip(classes) {
                 if let Some(k) = rough {
                     let s = score(&view, brick_centre(d.b, clip.levels[d.li].h), 0.0);
-                    clip.rough.push(Rough { li: d.li, near: std::cmp::Reverse(s.to_bits()), b: d.b.to_array(), k });
+                    let layer = (d.b.z - (view.eye.z / (8.0 * clip.levels[d.li].h)).floor() as i32).abs();
+                    clip.rough.push(Rough { li: d.li, layer: std::cmp::Reverse(layer), near: std::cmp::Reverse(s.to_bits()), b: d.b.to_array(), k });
                 }
                 let e = page_index(d.b) as u32;
                 if let Some((brick, ds)) = stat {
@@ -735,33 +787,25 @@ impl FieldGpu {
                     clip.refine(&lib, usize::MAX);
                     refined = format!(" ({n} bricks' rough dense samples refined in {:.0} ms)", t1.elapsed().as_secs_f64() * 1e3);
                 }
-                Some(_) if !force => clip.refine(&lib, (us_left.max(0.0) / REFINE_US) as usize),
+                Some(us) if !force => clip.refine(&lib, (us_left.clamp(0.0, REFINE_SHARE * us) / REFINE_US) as usize),
                 _ => {}
             }
             mark(&mut ph, 4);
             for (li, lv) in clip.levels.iter_mut().enumerate() {
                 let o = lv.o.unwrap();
                 self.uni.clip_lv[li] = [lv.h, 8.0 * o.x as f32, 8.0 * o.y as f32, 8.0 * o.z as f32];
-                if !lv.dense_dirty.is_empty() {
-                    // the written layers, from the window's corner: texel t holds sample 2o + t
-                    let zs = std::mem::replace(&mut lv.dense_dirty, 0..0);
-                    let n = DENSE as usize;
-                    let mut texels = vec![0u16; n * n * zs.len()];
-                    texels.par_chunks_mut(n * n).enumerate().for_each(|(z, layer)| {
-                        for (i, t) in layer.iter_mut().enumerate() {
-                            *t = lv.dense[dense_index(2 * o + IVec3::new((i % n) as i32, (i / n) as i32, zs.start + z as i32))];
-                        }
-                    });
+                for (lo, hi) in lv.take_dense_dirty() {
+                    let (at, n) = ((2 * lo).as_uvec3(), (2 * (hi - lo)).as_uvec3());
                     queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: &clip.dense_tex,
                             mip_level: 0,
-                            origin: wgpu::Origin3d { x: 0, y: 0, z: (li * n) as u32 + zs.start as u32 },
+                            origin: wgpu::Origin3d { x: at.x, y: at.y, z: li as u32 * DENSE as u32 + at.z },
                             aspect: wgpu::TextureAspect::All,
                         },
-                        bytemuck::cast_slice(&texels),
-                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(2 * n as u32), rows_per_image: Some(n as u32) },
-                        wgpu::Extent3d { width: n as u32, height: n as u32, depth_or_array_layers: zs.len() as u32 },
+                        bytemuck::cast_slice(&lv.dense_texels(lo, hi)),
+                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(2 * n.x), rows_per_image: Some(n.y) },
+                        wgpu::Extent3d { width: n.x, height: n.y, depth_or_array_layers: n.z },
                     );
                 }
                 // the runs of written layers
@@ -808,8 +852,8 @@ impl FieldGpu {
             let over = format!(" of {} ({waiting} bricks waiting for one, {} pending)", clip.cap, clip.pending.len());
             let rough = if force && refined.is_empty() { format!(", {} with rough dense samples", clip.rough.len()) } else { String::new() };
             self.last = format!("{n_dirty} bricks dirty, {n_band} slots filled{rough}, {used} slots in use{over}, cpu {ms:.1} ms{refined}");
-            // every STATS_FRAMES frames: the update's average cost
-            if !force {
+            // env CLIP_STATS: every STATS_FRAMES frames, the update's average cost (a line written takes a frame milliseconds)
+            if !force && clip.print_stats {
                 if ms > clip.stats.2 {
                     clip.slowest = ph;
                 }
@@ -947,12 +991,17 @@ pub const CLASSIFY_US: f64 = 15.0;
 /// bricks at this cost, solver::FRAME_CPU_MS)
 pub const REFINE_US: f64 = 7.0;
 
+/// The refinement's part of the clipmap's budget: it only lengthens rays' steps, so it runs behind everything else.
+const REFINE_SHARE: f64 = 0.25;
+
 /// An empty brick whose dense samples are still bounds from its centre (classify `rough`), refined coarse levels
-/// first, each level's bricks nearest the camera (when they were filled) first: level, the order of its squared
-/// distance's bits (positive floats order as their bits), world brick, the centre's nearest instance.
+/// first, each level's layers of bricks outward from the camera's (when they were filled), so that a frame's bricks
+/// lie together and little of the texture is uploaded: level, layers from the camera's, its distance from the view's
+/// bits (positive floats order as their bits), world brick, the centre's nearest instance.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Rough {
     li: usize,
+    layer: std::cmp::Reverse<i32>,
     near: std::cmp::Reverse<u32>,
     b: [i32; 3],
     k: usize,
@@ -1079,7 +1128,7 @@ impl Clip {
     /// that is higher than its own. It runs when the view, the waiting bricks, the free slots or the cap changed (or
     /// the last ran out of `max`). Returns the slots filled and the bricks still waiting.
     fn fill(&mut self, view: &ClipView, max: usize) -> (usize, usize) {
-        if !self.fill_stale && self.fill_view == Some(*view) {
+        if !self.fill_stale && (self.n_waiting == 0 || self.fill_view == Some(*view)) {
             return (0, self.n_waiting);
         }
         self.fill_view = Some(*view);
@@ -1221,7 +1270,7 @@ impl Clip {
             lv.o = Some(o2);
             if old != Some(o2) {
                 // the dense texture is laid out from the window's corner: all of it moves
-                lv.dense_dirty = 0..DENSE;
+                lv.dense_dirty.fill(ALL_DIRTY);
                 let n = IVec3::splat(NB);
                 for z in 0..NB {
                     for y in 0..NB {
@@ -1312,17 +1361,31 @@ impl Clip {
         (Some((Brick::Band(list, light), ds)), movers, None)
     }
 
-    /// Brick b of level li: the static instances' distance at its 8 dense samples (x fastest), each search starting
-    /// from the value there of kc, its centre's nearest instance (an upper bound of the least, pruning the instances
-    /// that cannot reach it), where that is outside (inside, a search stops at its first solid, which the start would
-    /// change).
+    /// Brick b of level li: the static instances' distance at its 8 dense samples (x fastest). From kc, its centre's
+    /// nearest instance: where that is outside, its value at a sample bounds the least there, so only the instances
+    /// whose boxes come that near a sample can lower it, and one search about the centre finds those of all 8. A sample
+    /// inside a solid is searched for alone (a search stops at its first solid, so its order counts).
     fn dense_samples(&self, lib: &FieldLib, li: usize, b: IVec3, kc: Option<usize>) -> [f32; 8] {
         let h = self.levels[li].h;
         let val = |k: usize, c: Vec3| lib.inst_value_mip(self.statics[k], c, li);
-        std::array::from_fn(|j| {
-            let c = dense_sample(b, j, h);
-            let seed = kc.map_or(f32::INFINITY, |k| val(k, c));
-            self.bvh.nearest(c, |k| val(k, c), if seed > 0.0 { seed } else { f32::INFINITY })
+        let at: [Vec3; 8] = std::array::from_fn(|j| dense_sample(b, j, h));
+        let Some(kc) = kc else { return at.map(|c| self.bvh.nearest(c, |k| val(k, c), f32::INFINITY)) };
+        let mut best = at.map(|c| val(kc, c));
+        let seed = best;
+        let cc = brick_centre(b, h);
+        let reach = (0..8).map(|j| best[j].max(0.0) + (at[j] - cc).length()).fold(0.0, f32::max);
+        self.bvh.within(cc, reach, |k, bx| {
+            if k != kc {
+                for (c, v) in at.iter().zip(&mut best) {
+                    if *v > 0.0 && box_dist(*c, bx) < *v {
+                        *v = v.min(val(k, *c));
+                    }
+                }
+            }
+        });
+        std::array::from_fn(|j| match best[j] {
+            v if v > 0.0 => v,
+            _ => self.bvh.nearest(at[j], |k| val(k, at[j]), if seed[j] > 0.0 { seed[j] } else { f32::INFINITY }),
         })
     }
 
@@ -1390,3 +1453,65 @@ fn tex3d_desc(label: &str, dims: [u32; 3], format: wgpu::TextureFormat, extra: w
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The boxes a frame uploads bring the texture (laid out from the window's corner) to the samples as they stand,
+    /// also where the window's rows wrap around the toroidal store, and hold little beside the bricks written.
+    #[test]
+    fn dense_uploads_hold_what_was_written() {
+        let o = IVec3::new(-37, 5, 60);
+        let mut lv = Level {
+            h: 0.1,
+            o: Some(o),
+            pinned: None,
+            page: vec![],
+            mpage: vec![],
+            dirty_z: [0; 2],
+            dense: vec![0; (DENSE * DENSE * DENSE) as usize],
+            dense_dirty: vec![ALL_DIRTY; NB as usize],
+            want: Default::default(),
+            mwant: Default::default(),
+            pend: vec![],
+        };
+        let mut tex = vec![u16::MAX; lv.dense.len()];
+        let upload = |lv: &mut Level, tex: &mut [u16]| {
+            let mut n = 0;
+            for (lo, hi) in lv.take_dense_dirty() {
+                let (lo2, hi2) = (2 * lo, 2 * hi);
+                let mut t = lv.dense_texels(lo, hi).into_iter();
+                for z in lo2.z..hi2.z {
+                    for y in lo2.y..hi2.y {
+                        for x in lo2.x..hi2.x {
+                            tex[(x + DENSE * (y + DENSE * z)) as usize] = t.next().unwrap();
+                            n += 1;
+                        }
+                    }
+                }
+                assert!(t.next().is_none());
+            }
+            n
+        };
+        assert_eq!(upload(&mut lv, &mut tex), DENSE * DENSE * DENSE);
+        let mut v = 0;
+        for bricks in [vec![IVec3::ZERO], (0..NB).map(|y| IVec3::new(NB - 1, y, 7)).collect(), vec![IVec3::new(3, 9, 20), IVec3::new(50, 60, 21), IVec3::new(4, 9, 22)]] {
+            for &p in &bricks {
+                for k in 0..8 {
+                    v += 1;
+                    lv.dense[dense_index(2 * (o + p) + IVec3::new(k & 1, k >> 1 & 1, k >> 2))] = v;
+                }
+                lv.dense_written(o + p);
+            }
+            assert_eq!(upload(&mut lv, &mut tex), 8 * bricks.len() as i32);
+            for z in 0..DENSE {
+                for y in 0..DENSE {
+                    for x in 0..DENSE {
+                        assert_eq!(tex[(x + DENSE * (y + DENSE * z)) as usize], lv.dense[dense_index(2 * o + IVec3::new(x, y, z))]);
+                    }
+                }
+            }
+        }
+        assert_eq!(upload(&mut lv, &mut tex), 0);
+    }
+}

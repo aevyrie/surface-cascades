@@ -310,3 +310,47 @@ pub fn dispatch_1d(pass: &mut wgpu::ComputePass, count: u32) {
     let y = groups.div_ceil(x);
     pass.dispatch_workgroups(x, y, 1);
 }
+
+/// A frame's buffer writes, staged together: `write_buffer` keeps the bytes, and `flush` uploads them all with one queue
+/// write and copies each to its place at the start of the frame's commands. (A queue write of its own allocates and
+/// maps a staging buffer; on D3D12 that costs tens of µs each, whatever its size.) Later writes land over earlier ones;
+/// the queue's own writes land before all of them.
+#[derive(Default)]
+pub struct Uploads {
+    buf: Option<wgpu::Buffer>,
+    data: Vec<u8>,
+    /// destination, its offset, the offset in `data`, bytes
+    copies: Vec<(wgpu::Buffer, u64, u64, u64)>,
+}
+
+impl Uploads {
+    /// As `Queue::write_buffer`: offset and length in multiples of 4 bytes.
+    pub fn write_buffer(&mut self, dst: &wgpu::Buffer, offset: u64, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.copies.push((dst.clone(), offset, self.data.len() as u64, bytes.len() as u64));
+            self.data.extend_from_slice(bytes);
+        }
+    }
+
+    /// Encode what was written since the last flush (before any pass that reads it).
+    pub fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder) {
+        if self.copies.is_empty() {
+            return;
+        }
+        let size = self.data.len() as u64;
+        if self.buf.as_ref().is_none_or(|b| b.size() < size) {
+            self.buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("uploads"),
+                size: size.next_power_of_two(),
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let buf = self.buf.as_ref().unwrap();
+        queue.write_buffer(buf, 0, &self.data);
+        for (dst, to, at, n) in self.copies.drain(..) {
+            enc.copy_buffer_to_buffer(buf, at, &dst, to, n);
+        }
+        self.data.clear();
+    }
+}
