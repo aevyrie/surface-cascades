@@ -595,11 +595,12 @@ light's surface, and no moving object comes within the samples' reach. The axis 
 runs it meets. Blocked lights take shadow factor 0 without a march; this covers the walls between rooms that are too
 thin for the probes' larger balls (below) to prove.
 
-A pixel's direct light and its highlights are shaded in two passes of their own before the view pass, which adds them
+A pixel's direct light and its highlights are shaded in passes of their own before the view pass, which adds them
 to the pixel's indirect and reflected light. The first (`view.wgsl` `dl_main`) marches the shadows and keeps only each
 light's shadow factor; it runs on a grid of pixels (setting `shadowQuality`: stride 4 by default, one pixel in 16; low
 8; reference 1, every pixel). Above 1920x1080 the stride widens, to 8 at most, so that the grid keeps at most 130,000
-points and the marches cost the same at any resolution. The second (`dl_fill_main`) runs on every pixel without a
+points and the marches cost the same at any resolution (a stride given as a number is used as it is). The last
+(`dl_fill_main`) runs on every pixel without a
 march: it visits each light once, takes its factor, and adds its irradiance and highlight. A light whose factor is 0
 is not evaluated, so a pixel pays for the lights that reach it. Of the specular lobe the highlights need only the end
 of its traced interval, which comes from the cascade's level starts without tracing the lobe. The fill keeps the
@@ -614,6 +615,16 @@ counts, as factor 0); a light below a corner's horizon or too faint there is unk
 reaches a pixel though no corner knows it (a sliver beside an edge, the last rows of the screen, whose cells have
 corners outside it) takes its factor from the probes, as probe-ray hits do (below); on a moving rigid object, or where
 no probe covers the pixel, it is unshadowed. The grid is the same every frame.
+
+Interpolated from the grid, a shadow edge narrower than a cell would turn into steps a cell long. So between those passes
+the cells such an edge crosses are refined. `dl_edge_main` lists each cell whose corners' factors for a light differ by
+more than 0.2, where that difference makes more than 3% of the direct light there, with those lights. `dl_refine_main`
+marches these lights at the listed cells' own pixels (the other lights keep the corners' mean; the tile's proofs are
+used where the pixel's ray starts inside the tile's ball), and the fill takes such a cell's samples in place of its
+corners. A penumbra wider than a few cells stays interpolated. At most 131,072 samples are marched: where every pixel of
+the listed cells would take more, every second or third one is, for all of them alike, and the fill interpolates
+between those, which softens the edges. So the cost is bounded at any resolution.
+
 A light whose unshadowed irradiance at a grid pixel is at most 5% / N of that of the N lights reaching it takes its
 shadow factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of
 what the N can give, so their coarser shadows can move the pixel's direct light by no more than that. Lights proved
