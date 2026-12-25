@@ -341,6 +341,14 @@ struct IrrUniform {
     near: [u32; 4],
 }
 
+/// The light visibility cache's passes (light_vis.wgsl): the list of probes with work this frame, and per entry point
+/// its pipeline and list binding.
+struct VisPasses {
+    list: wgpu::Buffer,
+    scan: (Pipe<wgpu::ComputePipeline>, wgpu::BindGroup),
+    march: (Pipe<wgpu::ComputePipeline>, wgpu::BindGroup),
+}
+
 /// What this frame's update does (decided in `prepare`).
 enum Plan {
     /// every probe of every level, then the near field of every coarse probe (`near_all` of them)
@@ -468,7 +476,7 @@ pub struct Solver {
     casc_pipe_b: Option<(Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>)>,
     irr_pipe: Pipe<wgpu::ComputePipeline>,
     /// light visibility cache (light_vis.wgsl), when the prelude has one
-    vis_pipe: Option<Pipe<wgpu::ComputePipeline>>,
+    vis: Option<VisPasses>,
     /// frame number, and per light slot its last centre/radius (direction) and the frame that changed
     vis_frame: u32,
     vis_last: [[f32; 12]; N_SLOTS],
@@ -676,7 +684,9 @@ impl Solver {
         // (common.wgsl g_need): one storage binding fewer, so the cascade pass stays within WebGPU's 10 storage
         // buffers per stage
         let n_units = ubase;
-        let need_len = 4 * base + 4 * n_units as i32 + VIS_WORDS * base + 4;
+        let n_mv = init.movers.as_ref().map_or(0, |m| m.probes());
+        let vis_at = 4 * base + 4 * n_units as i32;
+        let need_len = vis_at + VIS_WORDS * base + 4;
         lu.num = [nl as i32, base, mover_cells_at, need_len];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
         lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];
@@ -688,12 +698,11 @@ impl Solver {
         pn_all.extend(init.mesh_mats.iter().flat_map(|m| [[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]]]));
         // mover probes follow in g_pn (local pos / normal) and g_irr (irradiance, every level): see movers.rs
         let mover_pn_at = pn_all.len() as u32;
-        let mover_irr_n = init.movers.as_ref().map_or(0, |m| {
+        if let Some(m) = init.movers.as_ref() {
             pn_all.extend_from_slice(&m.loc);
-            m.probes()
-        });
+        }
         let pos = storage_init(device, "pos+nrm+mats", &pn_all);
-        let irr = storage_zeroed(device, "probe data", (n_total + mover_irr_n) as u64 * 5 * 16);
+        let irr = storage_zeroed(device, "probe data", (n_total + n_mv) as u64 * 5 * 16);
         // radiance: rgba16f (common.wgsl rad_pack)
         let rad = storage_zeroed(device, "rad all", rad_base as u64 * 8);
         // LOD: per-frame work list (slices, then sub-units of slices not due, then irradiance and near-field entries),
@@ -725,7 +734,7 @@ impl Solver {
         });
         let reset_layout = layout(device, "ring reset", &[storage_entry(0, false), storage_entry(1, true), uniform_entry(2)]);
         let reset_list = storage_zeroed(device, "ring reset list", n_total as u64 * 4 + 64);
-        let reset_u = uniform_init(device, "ring reset", &[0u32, (need_len - 4 - VIS_WORDS * base) as u32, 0, 0]);
+        let reset_u = uniform_init(device, "ring reset", &[0u32, vis_at as u32, 0, 0]);
         let reset_bg = bind_group(device, "ring reset", &reset_layout, &[need.as_entire_binding(), reset_list.as_entire_binding(), reset_u.as_entire_binding()]);
         let reset_pipe = compute_pipeline(
             device,
@@ -943,7 +952,19 @@ impl Solver {
             compute_pipeline_entry(device, "cascade shade", casc_src, "shade", &[&g0_layout, &casc_layout]),
         );
         let p = prelude.clone();
-        let vis_pipe = prelude.vis_cache().then(|| compute_pipeline(device, "light vis", move || format!("{}\n{}", p.text(), src("light_vis.wgsl")), &[&g0_layout]));
+        let vis = prelude.vis_cache().then(|| {
+            // the probes with work: [workgroups, 1, 1, count, indices..], written by the scan, read by the marches and
+            // as their dispatch size
+            let list = storage_init_usage(device, "light vis list", &{ let mut v = vec![0u32; 4 + n_total as usize]; (v[1], v[2]) = (1, 1); v }, wgpu::BufferUsages::INDIRECT);
+            let src = std::sync::Arc::new(move || format!("{}\n{}", p.text(), src("light_vis.wgsl")));
+            let [scan, march] = [("light vis scan", "scan", 0u32), ("light vis", "main", 1)].map(|(label, entry, b)| {
+                let l = layout(device, label, &[storage_entry(b, b == 1)]);
+                let bg = bind_group_skip(device, label, &l, &[list.as_entire_binding(), list.as_entire_binding()], &[1 - b]);
+                let s = src.clone();
+                (compute_pipeline_entry(device, label, move || s(), entry, &[&g0_layout, &l]), bg)
+            });
+            VisPasses { list, scan, march }
+        });
         let p = prelude.clone();
         let irr_pipe = compute_pipeline(device, "irradiance", move || format!("{}\n{}", p.text(), src("irradiance.wgsl")), &[&g0_layout, &irr_layout]);
         let p = prelude.clone();
@@ -990,7 +1011,7 @@ impl Solver {
             casc_pipe,
             casc_pipe_b,
             irr_pipe,
-            vis_pipe,
+            vis,
             vis_frame: 0,
             vis_last: [[0.0; 12]; N_SLOTS],
             vis_moved: [0; N_SLOTS],
@@ -1349,7 +1370,8 @@ impl Solver {
     /// Frame number and light-move stamps for the light visibility cache (common.wgsl Frame: sun_col.w = this frame,
     /// the frame each light last moved in light_col[i].w, sun_dir.w and rects[4i + 3].w), and the split of the lights
     /// into static and dynamic (num_rects.y: the dynamic lights' bits; z, w: the frame since which a cached static or
-    /// dynamic shadow factor is current), and the frame the moving geometry last changed (static_lights.y).
+    /// dynamic shadow factor is current), and the frame the moving geometry last changed (static_lights.y),
+    /// and whether it changes other than as the mesh movers list (z).
     pub fn vis_stamps(&mut self, u: &mut crate::gpu_util::FrameUniform) {
         self.vis_frame += 1;
         let mut cur = [[0.0f32; 12]; N_SLOTS];
@@ -1408,6 +1430,7 @@ impl Solver {
             self.vis_geo = f;
         }
         u.static_lights[1] = self.vis_geo;
+        u.static_lights[2] = (self.vis_dyn_time || self.vis_untracked) as u32;
     }
 
     /// Call after the frame's command buffers were submitted (maps the contribution-mark readback).
@@ -1454,16 +1477,20 @@ impl Solver {
             Some((_, irr, _)) => irr.1,
             None => self.n_total,
         };
-        if let Some(vis) = self.vis_pipe.as_ref().and_then(|p| p.get()) {
+        if let Some((v, scan, march)) = self.vis.as_ref().and_then(|v| Some((v, v.scan.0.get()?, v.march.0.get()?))) {
+            enc.clear_buffer(&v.list, 0, Some(4));
+            enc.clear_buffer(&v.list, 12, Some(4));
             serial_barrier(enc);
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("light vis"),
-                timestamp_writes: timer.writes("light vis"),
-            });
-            pass.set_pipeline(&vis);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light vis"), timestamp_writes: timer.writes("light vis") });
+            // which probes have work, then those (light_vis.wgsl: blocked bits for the base
+            // probes, shadow factors for all)
+            pass.set_pipeline(&scan);
             pass.set_bind_group(0, &self.g0, &[]);
-            // every probe (light_vis.wgsl: blocked bits for the base probes, shadow factors for all)
+            pass.set_bind_group(1, &v.scan.1, &[]);
             dispatch_1d(&mut pass, self.n_total);
+            pass.set_pipeline(&march);
+            pass.set_bind_group(1, &v.march.1, &[]);
+            pass.dispatch_workgroups_indirect(&v.list, 0);
         }
         wake_args(enc, timer, "wake sizes");
         // top-down: each wave's entries read their parent entries, written by earlier waves; per wave its work-list

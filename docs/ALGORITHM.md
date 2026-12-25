@@ -581,14 +581,16 @@ pixel's direct light, so their coarser shadows can move it by no more than that.
 
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
 quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every
-light, below its surface's horizon too; movers included), refreshed every 4 frames while hits read it, at once when a
-light moves, and at once for a light whose cones a moving object that occludes moved within reach of (its bounding
-sphere grown by how far it moved, against the cones' widest radius about the axis).
-At a refresh, the distance field of the moving objects that occlude (moving direct lights don't: the march steps
+light, below its surface's horizon too; movers included). While hits read a probe, each frame checks what changed for
+it: a light that moved, or a light whose cones a moving object that occludes moved within reach of (its bounding
+sphere grown by how far it moved, against the cones' widest radius about the axis), has its factor marched again; the
+others hold as they are. The probes with work go on a list, and the marches run over the list alone. A probe that
+comes to be read (new, or not read for 16 frames) has all its factors refreshed, spread over 4 frames.
+At such a refresh, the distance field of the moving objects that occlude (moving direct lights don't: the march steps
 through them) is first cone-marched alone along each static light's shadow ray with its Lipschitz bound (as for the
 specular lobe), over a cone wide enough for the march's sub-cones. Where it clears them, the march reads the static field only, so the factor depends only on the probe's slot, the light and the
 static field: it is kept as it is, exactly, until the slot takes in a new cell, the light moves, or a moving object
-comes within reach of the cones (then the march reads both fields, at each refresh). A hit evaluates
+comes within reach of the cones (then the march reads both fields). A hit evaluates
 every light itself, unshadowed in closed form, and takes each one's shadow factor interpolated from the probes: from
 the levels of its ring stack finest first, each taking the share its irradiance weight covers (trilinear × normal
 similarity: a probe's factor of a light below its own surface's horizon is that surface's shadow), as the irradiance

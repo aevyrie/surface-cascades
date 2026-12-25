@@ -1,4 +1,4 @@
-// Light visibility cache (lookup.wgsl vis_word): one thread per level-0 probe proves, from the static distance
+// Light visibility cache (lookup.wgsl vis_word): one thread per level-0 probe with work (scan, main) proves, from the static distance
 // field, which lights no point x within rho = VIS_RHO spacings of the probe can see. soft_shadow returns 0 when its
 // segment from x toward the light's centre has a sample deeper inside solid (not a direct light) than the cone's
 // radius tan_a t there. The march never steps past a zero of the distance, and inside solid steps by the depth (at
@@ -21,8 +21,8 @@
 // Shadow factors (probe-ray hits, lookup.wgsl hit_light): every probe's soft shadow toward each light, from its
 // position, below its surface's horizon too (direct_light_m with g_vis_all), movers included, for probes read at
 // hits within VIS_HOLD frames, the static and the dynamic lights apart (solver.rs vis_stamps): a moving light costs a
-// refresh of its own factor, every frame. A static light's factor is due every VIS_PERIOD frames. Where the moving
-// objects that occlude are proved clear of its cones (vis_clear), its march reads the static field only: the factor then depends
+// refresh of its own factor, every frame. A static light's factor is marched when a probe comes to be read, and again
+// when a moving object moves within reach of its cones (vis_need). Where at a full refresh the moving objects that occlude are proved clear of its cones (vis_clear), its march reads the static field only: the factor then depends
 // only on the probe's slot, the light and the static field, none of which changed while the cache stays current, so a
 // factor marched that way (bit i of vis_at(k, VIS_STATIC)) is kept as long as they stay clear, and marched again only once
 // one comes within reach. While no moving geometry changed since a probe's last refresh (frame.static_lights.y, the
@@ -32,7 +32,7 @@
 const VIS_N: i32 = 7;             // grid samples per side of the disk
 const VIS_FILL: u32 = 8u;         // probes never tested are first tested over this many frames
 const VIS_OFF: f32 = .015;
-const VIS_PERIOD: u32 = 4u;       // shadow factors are refreshed at least this often (the change-response target)
+const VIS_PERIOD: u32 = 4u;       // full refreshes of the shadow factors spread over this many frames (the change-response target)
 
 fn vis_dist(q: vec3f) -> f32 { return shadow_static_d(q); }
 fn vis_normal(q: vec3f) -> vec3f {
@@ -196,63 +196,107 @@ fn vis_moved(i: u32) -> u32 {
   return u32(frame.rects[4u * (i - 9u) + 3u].w);
 }
 
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
-  // every probe (global 0 .. lvl.num.y); blocked bits for the base probes (every stack's level 0: 0 .. lvx.st.z), each
-  // at its own stack's spacing
-  let k = i32(flat_id(gid, nwg));
-  if (k >= lvl.num.y) { return; }
-  // a free ring slot (no normal) keeps the words of the probe it last held (ring_reset.wgsl)
+// The probes with work this frame: the dispatch sizes of `main`, then their count and indices. `scan` lists them, `main`
+// runs one thread per listed probe (solver.rs clears the counts before the scan; y = z = 1).
+struct VisOut { x: atomic<u32>, y: u32, z: u32, n: atomic<u32>, k: array<u32> }
+struct VisIn { x: u32, y: u32, z: u32, n: u32, k: array<u32> }
+@group(1) @binding(0) var<storage, read_write> vq_out: VisOut;
+@group(1) @binding(1) var<storage, read> vq: VisIn;
+
+// Probe k's position and normal. ok false: a free ring slot (no normal: it keeps the words of the probe it last held,
+// ring_reset.wgsl).
+struct VisProbe { P: vec3f, nrm: vec3f, ok: bool }
+fn vis_point(k: i32) -> VisProbe {
   let nrm = g_pn[lvl.num.y + k].xyz;
-  if (dot(nrm, nrm) == 0.) { return; }
+  return VisProbe(g_pn[k].xyz, nrm, dot(nrm, nrm) > 0.);
+}
+// What probe k needs this frame:
+// - stale: the lights whose blocked bits to test (base probes). Tested once, then again after a light moves if a visible
+//   pixel read the probe recently.
+// - m: the lights whose shadow factors to march, for probes read at probe-ray hits recently (hits don't read them without
+//   direct light). The dynamic lights' (frame.num_rects.y) every frame. The static lights' when a moving object moved
+//   within reach of their cones (sw): su.mv lists every motion, so for a probe checked last frame too (tracked) nothing
+//   else changes a factor, and this frame's check keeps all of them current.
+// - due: a full refresh, for a probe not checked last frame (new, or read again), or whose lights changed set (cur
+//   false), or where geometry moves other than as su.mv lists (frame.static_lights.z). New probes spread it over
+//   VIS_PERIOD frames, hits reading coarser levels meanwhile.
+struct VisNeed { stale: u32, m: u32, sw: u32, due: bool, cur: bool, tracked: bool }
+fn vis_static_light(i: u32) -> bool {
+  return !((frame.num_rects.y & (1u << i)) != 0u || (i >= min(frame.num_lights, MAX_LIGHTS) && i < 8u) || i >= n_slots()
+           || (i == 8u && !(dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.)));
+}
+fn vis_need(k: i32, q: VisProbe) -> VisNeed {
+  var r = VisNeed(0u, 0u, 0u, false, false, false);
   let F = u32(frame.sun_col.w);
   let recent = !(frame.lod2.x > 0.) || u32(frame.lod2.w) <= VIS_HOLD;
-  let P = g_pn[k].xyz;
   if (k < lvx.st.z) {
-    let sk = lvx.c[entry_of(k)].x;
-    let n = min(frame.num_lights, MAX_LIGHTS); let ns = n_slots();   // (loops: S_SLOTS, unrolled)
-    // blocked bits: tested once, then again after a light moves if a visible pixel read the probe recently
-    let w = g_need[4 * k + 3]; let st = g_need[vis_at(k, 0)];
-    var stale = 0u;
+    let st = g_need[vis_at(k, 0)];
     if (st == 0u) {
-      if ((u32(k) + F) % VIS_FILL == 0u) { stale = ALL_SLOTS; }
+      if ((u32(k) + F) % VIS_FILL == 0u) { r.stale = ALL_SLOTS; }
     } else if (recent || g_need[4 * k] + VIS_HOLD >= u32(frame.lod2.w)) {
-      for (var i = 0u; i < S_SLOTS; i++) { if (i < ns && vis_moved(i) > st) { stale |= 1u << i; } }
-    }
-    if (stale != 0u) {
-      let rho = VIS_RHO * sk;
-      var bits = 0u;
-      for (var i = 0u; i < S_SLOTS; i++) {
-        if ((i >= n && i < 8u) || i >= ns) { continue; }
-        // keep a bit that is still current (its light didn't move since the last test)
-        if ((stale & (1u << i)) == 0u) { bits |= w & (1u << i); continue; }
-        if (vis_unreached(P, rho, i) || vis_test(P, rho, i)) { bits |= 1u << i; }
-      }
-      g_need[4 * k + 3] = bits;
-      g_need[vis_at(k, 0)] = F;
+      for (var i = 0u; i < S_SLOTS; i++) { if (i < n_slots() && vis_moved(i) > st) { r.stale |= 1u << i; } }
     }
   }
-  // shadow factors, for probes read at probe-ray hits recently (hits don't read them without direct light): of the
-  // static lights every VIS_PERIOD frames (movers reach hits within that; a new probe's first ones too, so probes
-  // entering a ring window spread over the period, and hits read coarser levels meanwhile) and at once when they are
-  // out of date, each only where the moving objects reach its cones or its factor is not a current static-only one;
-  // of the dynamic lights (frame.num_rects.y) every frame
-  if (!(recent || g_need[vis_at(k, 3)] + VIS_HOLD >= F) || frame.direct == 0u) { return; }
-  let dm = frame.num_rects.y;
-  let sf = g_need[vis_at(k, 1)];
-  let cur = sf >= max(frame.num_rects.z, 1u);
-  var due = (u32(k) + F) % VIS_PERIOD == 0u || (sf != 0u && !cur);
-  var m = dm; var ex = 0u;
+  if (!(recent || g_need[vis_at(k, 3)] + VIS_HOLD >= F) || frame.direct == 0u) { return r; }
+  let sf = g_need[vis_at(k, 1)]; let last = sf != 0u && sf + 1u >= F;
+  r.cur = sf >= max(frame.num_rects.z, 1u);
+  r.tracked = r.cur && last && frame.static_lights.z == 0u;
+  r.due = !r.tracked && ((u32(k) + F) % VIS_PERIOD == 0u || (sf != 0u && !r.cur));
+  if (!r.due && r.cur && movers_moved()) {
+    for (var i = 0u; i < S_SLOTS; i++) { if (vis_static_light(i) && vis_moved_reach(q.P, q.nrm, i)) { r.sw |= 1u << i; } }
+  }
+  r.m = frame.num_rects.y | r.sw;
+  return r;
+}
+
+@compute @workgroup_size(64)
+fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+  let k = i32(flat_id(gid, nwg));
+  if (k >= lvl.num.y) { return; }
+  let q = vis_point(k); if (!q.ok) { return; }
+  let r = vis_need(k, q);
+  if (r.stale == 0u && r.m == 0u && !r.due) {
+    if (r.tracked) { g_need[vis_at(k, 1)] = u32(frame.sun_col.w); }
+    return;
+  }
+  let i = atomicAdd(&vq_out.n, 1u);
+  if (i % 64u == 0u) { atomicAdd(&vq_out.x, 1u); }
+  vq_out.k[i] = u32(k);
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= vq.n) { return; }
+  let k = i32(vq.k[gid.x]);
+  let q = vis_point(k); let P = q.P; let nrm = q.nrm;
+  let need = vis_need(k, q);
+  let F = u32(frame.sun_col.w); let stale = need.stale;
+  if (stale != 0u) {
+    // blocked bits, at the probe's own stack's spacing
+    let n = min(frame.num_lights, MAX_LIGHTS); let ns = n_slots();   // (loops: S_SLOTS, unrolled)
+    let w = g_need[4 * k + 3];
+    let rho = VIS_RHO * lvx.c[entry_of(k)].x;
+    var bits = 0u;
+    for (var i = 0u; i < S_SLOTS; i++) {
+      if ((i >= n && i < 8u) || i >= ns) { continue; }
+      // keep a bit that is still current (its light didn't move since the last test)
+      if ((stale & (1u << i)) == 0u) { bits |= w & (1u << i); continue; }
+      if (vis_unreached(P, rho, i) || vis_test(P, rho, i)) { bits |= 1u << i; }
+    }
+    g_need[4 * k + 3] = bits;
+    g_need[vis_at(k, 0)] = F;
+  }
+  let dm = frame.num_rects.y; let cur = need.cur; let sw = need.sw;
+  var due = need.due; var m = need.m; var ex = 0u;
+  if (need.tracked) { g_need[vis_at(k, 1)] = F; }
   if (due) {
     // the static lights present whose factor was marched on the static field only since the cache is current; and
     // whether every factor holds as it is (nothing moving changed since this probe's last refresh)
     let E = select(0u, g_need[vis_at(k, VIS_STATIC)], cur);
-    let held = cur && frame.static_lights.y <= sf;
-    let n = min(frame.num_lights, MAX_LIGHTS);
-    let sun = dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.;
+    let held = cur && frame.static_lights.y <= g_need[vis_at(k, 1)];
     for (var i = 0u; i < S_SLOTS; i++) {
       let b = 1u << i;
-      if ((dm & b) != 0u || (i >= n && i < 8u) || (i == 8u && !sun) || i >= n_slots()) { continue; }
+      if (!vis_static_light(i)) { continue; }
       if (held) { ex |= b & E; continue; }
       if (vis_clear(P, nrm, i)) { ex |= b; if ((E & b) != 0u) { continue; } }
       m |= b;
@@ -260,21 +304,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     // every factor current and kept: only the refresh's frame to write (the factors hold through it)
     if (cur && m == dm && ex == E) {
       g_need[vis_at(k, 1)] = F;
-      if (dm == 0u) { return; }
       due = false;
     }
-  }
-  var sw = 0u;
-  if (!due && cur && movers_moved()) {
-    // between refreshes: the static lights whose cones a moving object moved within reach of, at once
-    let n = min(frame.num_lights, MAX_LIGHTS);
-    let sun = dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.;
-    for (var i = 0u; i < S_SLOTS; i++) {
-      let b = 1u << i;
-      if ((dm & b) != 0u || (i >= n && i < 8u) || (i == 8u && !sun) || i >= n_slots()) { continue; }
-      if (vis_moved_reach(P, nrm, i)) { sw |= b; }
-    }
-    m |= sw;
   }
   if (m == 0u && !due) { return; }
   // The static lights marched with the moving objects (sp) are marched in two parts: on the static field alone (kept in
