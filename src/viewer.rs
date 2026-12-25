@@ -1132,8 +1132,9 @@ fn setup(mut commands: Commands, cfg: Res<ViewerConfig>) {
     if let Some(secs) = cfg.opts.bench {
         commands.insert_resource(Bench::new(secs, &cfg.opts.bench_path));
     }
-    // it only shows the output image and text: nothing to antialias
-    commands.spawn((Camera2d, Msaa::Off));
+    // it only shows the output image and text: nothing to antialias. The UI's camera by name: Bevy's own choice counts
+    // the inactive cameras of an animated glTF scene (gltf_anim.rs), and a UI on one of those is never drawn
+    commands.spawn((Camera2d, Msaa::Off, IsDefaultUiCamera));
     commands.spawn((
         OutputNode,
         ImageNode::default(),
