@@ -27,9 +27,12 @@ pub struct Slice {
     pub ms: f64,
 }
 
-pub const SLICE_LEAST: f64 = 1.0;
+const SLICE_LEAST: f64 = 1.0;
 const SLICE_SHARE: f64 = 0.1;
 const SLICE_MOST: f64 = 4.0;
+/// What the rings' first way to the camera leaves of a frame (ms; `Slice::fill`): for the browser, and a frame longer than
+/// the last.
+const FILL_SPARE: f64 = 3.0;
 
 /// Bytes of a finished batch's writes the web uploads per ms of the display's period: a queue write of much more can wait
 /// for the browser's GPU process.
@@ -49,6 +52,13 @@ impl Slice {
         self.busy = busy.max(0.9 * self.busy + 0.1 * busy);
         let least = (SLICE_SHARE * interval).clamp(SLICE_LEAST, SLICE_MOST);
         self.ms = (0.5 * (self.period - self.busy)).clamp(least, SLICE_MOST);
+    }
+
+    /// The rings' time in this frame after `sliced` ms of the job's. `first`: they have yet to reach a camera, the light
+    /// lacks its finer levels, and they take all that the frame leaves but FILL_SPARE, up to half the period.
+    pub fn rings(&self, sliced: f64, first: bool) -> f64 {
+        let fill = if first { (self.period - self.busy - sliced - FILL_SPARE).min(0.5 * self.period) } else { 0.0 };
+        (self.ms - sliced).max(SLICE_LEAST).max(fill)
     }
 
     /// How many bytes of a finished batch's writes this frame uploads (natively all).
@@ -470,6 +480,21 @@ pub mod tests {
         assert!((settle(33.3, 15.0) - 3.33).abs() < 0.01);
         assert!((settle(25.0, 24.0) - 2.5).abs() < 1e-9);
         assert_eq!(settle(200.0, 200.0), SLICE_MOST);
+    }
+
+    /// Until the rings first reach a camera they take what a frame leaves, and never more.
+    #[test]
+    fn the_first_rings_fill_the_frame() {
+        let s = |busy: f64| {
+            let mut s = Slice::default();
+            (0..500).for_each(|_| s.follow(16.0, busy));
+            s
+        };
+        assert!((s(4.0).rings(3.0, true) - 6.0).abs() < 0.01);
+        assert!((s(0.0).rings(0.0, true) - 8.0).abs() < 0.01);
+        assert_eq!(s(15.0).rings(2.0, true), SLICE_LEAST);
+        assert_eq!(s(4.0).rings(3.0, false), SLICE_LEAST);
+        assert_eq!(s(4.0).rings(0.5, false), SLICE_MOST - 0.5);
     }
 
     /// However many frames an object moved for, its poses stay few and cover everywhere it was.

@@ -1279,7 +1279,7 @@ impl Solver {
             }
         } else {
             self.rings.follow(cam, view, texels);
-            self.rings.poll((self.slice.ms - self.sliced).max(crate::probe_job::SLICE_LEAST));
+            self.rings.poll(self.slice.rings(self.sliced, self.rings.first()));
             if self.start {
                 self.ring_updates.extend(self.rings.take());
             }

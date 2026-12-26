@@ -1558,6 +1558,11 @@ impl RingJob {
         self.job.is_none() || self.settled == self.n
     }
 
+    /// Whether they have yet to reach a camera.
+    pub fn first(&self) -> bool {
+        self.settled == 0
+    }
+
     /// Waits until the rings are at this camera: all the updates on the way, the same for the same cameras however long
     /// they take. For scripted runs.
     pub fn settle(&mut self, cam: Vec3, view: Option<View>, texels: u64) -> Vec<RingUpdate> {
