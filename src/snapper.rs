@@ -170,7 +170,9 @@ fn grad<S: Surface + ?Sized>(geo: &S, p: Vec3) -> Vec3 {
     if l > 0.0 { g / l } else { g }
 }
 
-/// A level's lattice over the scene bounds: cell a (a < dims) is centred at min + (a + 0.5)·s.
+/// A level's lattice over the scene bounds: cell a (a < dims) is centred at min + (a + 0.5)·s. At least one cell along
+/// each axis: a level coarser than the scene is high still has probes, as the finer levels merge into it and only the
+/// last sees the sky.
 #[derive(Clone, Copy)]
 pub struct Grid {
     pub min: Vec3,
@@ -180,7 +182,7 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(bounds: &Bounds, s: f32) -> Self {
-        Self { min: bounds.min, dims: (bounds.size / s).round().as_ivec3(), s }
+        Self { min: bounds.min, dims: (bounds.size / s).round().as_ivec3().max(IVec3::ONE), s }
     }
     pub fn contains(&self, a: IVec3) -> bool {
         a.cmpge(IVec3::ZERO).all() && a.cmplt(self.dims).all()

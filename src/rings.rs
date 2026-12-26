@@ -790,7 +790,7 @@ impl RingSet {
                     Entry {
                         s,
                         grid,
-                        dims: grid.dims.max(IVec3::ONE),
+                        dims: grid.dims,
                         org: IVec3::ZERO,
                         slot_of: if l.index.is_empty() { vec![-1] } else { l.index },
                         cell_of,
@@ -827,7 +827,7 @@ impl RingSet {
                 let lag = (LAG * sb / s).max(0.75);
                 let half = (r / s + lag + 0.5).ceil() as i32;
                 let moving: [bool; 3] = std::array::from_fn(|a| 2 * half < grid.dims[a] + 2);
-                let dims = IVec3::from_array(std::array::from_fn(|a| if moving[a] { 2 * half } else { grid.dims[a].max(1) }));
+                let dims = IVec3::from_array(std::array::from_fn(|a| if moving[a] { 2 * half } else { grid.dims[a] }));
                 let mut ent = Entry {
                     dims,
                     slot_of: vec![-1; (dims.x * dims.y * dims.z) as usize],
@@ -1731,6 +1731,26 @@ mod tests {
             match parent_entry(e, nls, n) {
                 Some(p) => assert_eq!(s(p), 2.0 * s(e), "entry {e} -> {p}"),
                 None => assert!(e == n - 1, "entry {e} has no parent"),
+            }
+        }
+    }
+
+    /// A scene much wider than high: every entry has probes, also those coarser than the scene is high, and every probe
+    /// has a parent (a ray without one would lose the light beyond its interval).
+    #[test]
+    fn low_wide_scenes_have_every_parent() {
+        let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| p.y.min((p - Vec3::new(150.0, 5.0, 150.0)).length() - 5.0));
+        let bounds = Bounds { min: Vec3::new(0.0, -1.0, 0.0), size: Vec3::new(200.0, 12.0, 200.0) };
+        let cfg = ProbeConfig { s0: 0.5, levels: 4, ..Default::default() };
+        let mut rs = RingSet::new(&*sdf, &bounds, &cfg, Vec3::new(140.0, 2.0, 140.0), 16.0, None);
+        track(&mut rs, &*sdf, Vec3::new(140.0, 2.0, 140.0), None);
+        let n = rs.entries.len();
+        assert!(rs.entries[n - 1].s > 4.0 * bounds.size.y);
+        for (e, en) in rs.entries.iter().enumerate() {
+            assert!(en.count() > 0, "entry {e} (spacing {}) has no probe", en.s);
+            if parent_entry(e, rs.nls, n).is_some() {
+                let lone = en.cell_of.iter().zip(&en.links).filter(|(a, l)| a.is_some() && l.idx.iter().all(|&i| i < 0)).count();
+                assert_eq!(lone, 0, "entry {e} (spacing {}): probes without a parent", en.s);
             }
         }
     }

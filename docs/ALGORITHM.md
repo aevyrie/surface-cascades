@@ -137,6 +137,8 @@ when it has any (boxes that bound the surfaces a camera can see; the field and t
 clipmap has 1.56 voxels per s₀ (h = 0.64·s₀), so the snapped surfaces are resolved.
 Each probe stores rᵢ² = (4·2ⁱ)² octahedral directions. For each direction it traces the interval
 [tᵢ, tᵢ₊₁), with tᵢ = l₀(2ⁱ − 1) and l₀ = 1.92·s₀. The top level ends at the scene diagonal; beyond it is the sky.
+Every level's grid has at least one cell along each axis, however coarse: a level spaced wider than the scene is high
+still holds probes, so the chain of parents reaches the level that sees the sky.
 The merge combines a probe's own interval with radiance from the 8 trilinear parent probes of level i+1
 (`linker.rs`) wherever its ray escapes. Irradiance (cosine-weighted about the probe normal, plus L1 SH) is
 integrated per probe, each octahedral texel weighted by its solid angle. Lookups at a point weight nearby probes by
