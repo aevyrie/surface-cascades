@@ -301,9 +301,8 @@ function buildControls(cat, st) {
     choice('GI quality', 'giQuality', [['high', 'High'], ['medium', 'Medium'], ['low', 'Low']], 'Lower GI quality: cheaper per frame, same final lighting, but lighting takes longer to catch up after lights or objects change.');
   });
   section('Cascades &amp; near field', false, () => {
-    toggle('Temporal reuse', 'history', 'Off: every frame from scratch (no cascade blend, no near-field history)');
+    toggle('Temporal reuse', 'history', 'Off: every frame from scratch (no cascade blend)');
     range('Cascade blend', 'temporal', 0, 0.98, 0.01, v => v.toFixed(2));
-    range('Near history', 'nearHist', 1, 31, 1, v => v + ' frames');
     choice('Near field', 'near', [['0', 'Probes only'], ['1', 'Pixel trace (cascade −1)'], ['2', 'SDF AO × probes']]);
     range('Near rays', 'nearRays', 1, 16, 1, v => v + ' rays');
     toggle('Mover probes', 'movers');

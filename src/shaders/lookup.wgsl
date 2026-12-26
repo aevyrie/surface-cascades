@@ -1014,8 +1014,10 @@ fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 
 // Irradiance at p (normal n) from level lv's merged radiance alone, as if nothing were nearer than its start: the
 // expectation of the near trace's merged term when every ray misses, with the same probe weights. Each probe gives its
 // merged-only cosine irradiance about its own normal (alpha of slots 1..3), carried to n by the ratio of its L1-SH
-// irradiance at n to that at its normal (exact where the normals agree, never negative). w: the probes' coverage.
-fn near_open(lv: i32, p: vec3f, n: vec3f) -> vec4f {
+// irradiance at n to that at its normal (exact where the normals agree, never negative). c: the share of the cell's
+// trilinear weight whose probes face the surface; cov: the probes' coverage.
+struct NearOpen { E: vec3f, c: f32, cov: f32 }
+fn near_open(lv: i32, p: vec3f, n: vec3f) -> NearOpen {
   var aa = vec3f(0.); var wa = 0.; var ab = vec3f(0.); var wb = 0.; var wt = 0.;
   for (var j = 0; j < 8; j++) {
     let q = near_w(lv, p, n, j); let gk = q.k; if (gk < 0) { continue; }
@@ -1026,7 +1028,7 @@ fn near_open(lv: i32, p: vec3f, n: vec3f) -> vec4f {
     let e = vec3f(s0.a, sx.a, sy.a) * (Sn + 1e-6) / (Sp + 1e-6);
     aa += q.wa * e; wa += q.wa; ab += q.wb * e; wb += q.wb;
   }
-  return vec4f(near_mix(aa, wa, ab, wb, wt), near_cov(wa, wb, wt));
+  return NearOpen(near_mix(aa, wa, ab, wb, wt), select(0., wa / wt, wt > 0.), near_cov(wa, wb, wt));
 }
 
 // MOVER_STUB: no mover's light where the mover probes aren't bound; the viewer and the passes with ray hits swap in

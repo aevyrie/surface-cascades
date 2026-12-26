@@ -623,7 +623,7 @@ impl FieldGpu {
         // mesh movers -> instances (+ the direct-evaluation uniform block); which of them moved
         let mut moved = vec![false; self.movers.len()];
         self.moved.clear();
-        // MOVED_NOW=0: report no motion (A/B): the probes, shadow factors and near field it updates at once then
+        // MOVED_NOW=0: report no motion (A/B): the probes and shadow factors it updates at once then
         // catch up through their change detection and history as they would for a still object
         let track = std::env::var("MOVED_NOW").map_or(true, |v| v != "0");
         for (k, mv) in self.movers.iter_mut().enumerate() {
@@ -631,17 +631,11 @@ impl FieldGpu {
             let key = (p.pos, rot_key(p.rot), p.on);
             let f = &lib.fields[mv.field];
             let (c, r) = (f.ctr, f.rad);
-            // how far any point of the mover moved since the last frame (0: it didn't): its sphere centre's step plus
-            // the rotation's change at the sphere's radius (Frobenius norm of the difference, at least the spectral)
-            let mut disp = 0.0;
             if mv.key != Some(key) {
                 match mv.key {
                     _ if !track => {}
                     Some((pos0, rot0, on0)) if on0 || p.on => {
                         let rot0 = Mat3::from_cols_array(&rot0);
-                        let (wc, wc0) = (p.rot * c + p.pos, rot0 * c + pos0);
-                        let dr = (p.rot - rot0).to_cols_array().iter().map(|x| x * x).sum::<f32>().sqrt();
-                        disp = if on0 && p.on { (wc - wc0).length() + r * dr } else { f32::MIN_POSITIVE };
                         if on0 {
                             self.moved.push(moved_pose(f, rot0, pos0));
                         }
@@ -649,10 +643,7 @@ impl FieldGpu {
                             self.moved.push(moved_pose(f, p.rot, p.pos));
                         }
                     }
-                    _ if p.on => {
-                        disp = f32::MIN_POSITIVE;
-                        self.moved.push(moved_pose(f, p.rot, p.pos));
-                    }
+                    _ if p.on => self.moved.push(moved_pose(f, p.rot, p.pos)),
                     _ => {}
                 }
                 mv.at = Some(moved_pose(f, p.rot, p.pos));
@@ -669,7 +660,7 @@ impl FieldGpu {
             self.uni.mv[5 * k + 1] = mv.inv[1];
             self.uni.mv[5 * k + 2] = mv.inv[2];
             self.uni.mv[5 * k + 3] = [wc.x, wc.y, wc.z, if mv.on { r } else { -1.0 }];
-            self.uni.mv[5 * k + 4] = [mv.field as f32, mv.mat, mv.light as u32 as f32, disp];
+            self.uni.mv[5 * k + 4] = [mv.field as f32, mv.mat, mv.light as u32 as f32, 0.0];
         }
         if moved.contains(&true) {
             queue.write_buffer(&self.data, 0, bytemuck::cast_slice(&self.inst_data));

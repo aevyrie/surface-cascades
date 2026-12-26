@@ -41,9 +41,8 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 - **Irradiance** is integrated per probe from cascade 0 (cosine irradiance about the probe normal + L1 SH for
   arbitrary normals). Pixels interpolate nearby probes with normal-similarity and plane weights.
 - **Near field.** The pixel is cascade −1 over [0, start_1): level 1's merged radiance as if nothing were nearer
-  (per pixel, without noise), plus a contact term traced at a fixed number of points per frame on a pixel grid, before
-  the view pass, which spreads them over each surface. It accumulates through reprojection, with history clipped to the
-  neighbourhood's spread so it doesn't ghost.
+  plus a contact term, both found at a fixed number of points per frame on a pixel grid and averaged over each surface
+  there, before the view pass, which interpolates them. Each frame's estimate stands alone: no history.
 - **Geometry** is a signed distance field: glTF scenes are composited into a camera-centred sparse clipmap from
   per-part brick fields baked ahead of time; the analytic furnace test is traced exactly. Primary visibility for
   meshes is rasterized.
@@ -125,9 +124,7 @@ exact / sdf. G: debug view (shaded, irradiance, lighting, direct, specular, prob
 near-field occlusion). P or 1–5: probe overlay (mover probes in magenta). [ ]: exposure. O: LOD. J: LOD rate.
 U: mover probes. I: camera preset (rooms). H: HUD. F12: screenshot. Esc: quit.
 
-**Temporal reuse** (T, `history`): off renders every frame from scratch: no cascade blend, no near-field history,
-near field traced per pixel. Temporal antialiasing (A, `taa`) is separate: it only antialiases the final image. On: `temporal` is the cascade blend factor and `nearHist` (1–31 frames) the near-field
-history length.
+**Temporal reuse** (T, `history`): off renders every frame from scratch: no cascade blend. Temporal antialiasing (A, `taa`) is separate: it only antialiases the final image. On: `temporal` is the cascade blend factor.
 
 ## Scripted runs
 `--shot out.png --frames N` renders N frames, saves a screenshot, prints `PERF` lines with per-pass GPU ms, and
@@ -169,7 +166,7 @@ use at once (`GPUQ_CLASS=exclusive` or `shared` overrides it). The queue shows e
 `~/.cache/surface-rc/gpu.lock`, or `SURFACE_RC_GPU_LOCKED`) skip it, as that lock is their turn, and are reported as
 outside the queue. `gpuq status` shows the holders, the queue and recent kills.
 
-Overrides: `--temporal`, `--history 0|1`, `--near-hist n`, `--probes`, `--debug 0-8`, `--bounce 0|1`,
+Overrides: `--temporal`, `--history 0|1`, `--probes`, `--debug 0-8`, `--bounce 0|1`,
 `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--contact-detail high|medium` (the near trace's points per frame: 256,000, the default; 113,800), `--primary exact|sdf`,
 `--clip-voxel m`, `--clip-levels n`, `--clip-mb n` (the clipmap brick cache's memory cap, MB), `--mesh-voxel m`, `--sdf-movers clip|direct`, `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
 `--lod-px px` (6: level i is active out to where its spacing projects to px pixels), `--gi-quality high|medium|low` (the probe updates' GPU ms per frame: 6, 4, 3), `--shadow-quality high|low|reference|1-8` (direct-light shadows traced on a pixel grid of stride 4, the default; 8; or 1, every pixel; or the stride given; the other pixels take their grid cell's corners' on the same surface), `--lod-vis v` (contribution scheduling, 4; 0 = off), `--flare 0|1` (lens glare, on), `--flare-i k` (glare strength, 1), `--flare-blades n` (iris blades, 3), `--taa 0|1` (on),
@@ -316,7 +313,7 @@ bake in parallel jobs) and pushes it to the `web-dist`
 branch on pushes to main that touch `src/`, `web/`, `assets/scenes/` or the Cargo files (a newer push cancels a running build).
 Netlify publishes that branch as is.
 
-- **Panel and URL.** Every control is a URL parameter (`?scene=gi-showcase&room=leak&view=split&nearHist=8`);
+- **Panel and URL.** Every control is a URL parameter (`?scene=gi-showcase&room=leak&view=split&nearRays=8`);
   changes are written back to the URL. CLI flags work as parameters with the `--` dropped. The panel's mode switch
   picks one of three modes, kept in the URL as `ui`: Minimal (no `ui`: scene, room, camera, GI on/off, quality
   Low/High: presets of `lodPx` and `nearRays`, table `QUALITY` in `web/app.js`), Full (`ui=advanced`: every control
@@ -429,7 +426,8 @@ picks a phase.
   read again. The mesh movers' fields are left out of the marches where the clipmap holds the movers
   (`MOVERS_IN_CLIP`). A pass that only reads another's result doesn't carry its code: the passes that trace rays (cascades,
   near fields, mover cascades, near trace, quarter-rate reflections) leave their hits in a buffer, and one pipeline shades
-  them all (`hit_shade.wgsl`), a thread per hit. To time a change,
+  them all (`hit_shade.wgsl`), a thread per hit; the filter of the near
+  trace's points has one of its own (`near_filter_main`). To time a change,
   compare the CPU time of compiles, which other work on the machine distorts much less than their duration. The view pipeline is specialized per
   (debug view, primary mode) and compiled on first use, as are the reference views' and the probe overlay's passes
   (`Pipe::lazy`); the reference's triangle BVH is built then too. Natively each module is compacted to what its entry points reach before the driver compiles it, and
@@ -455,7 +453,7 @@ picks a phase.
 - Under vsync the GPU clock drops until the work fills the frame, so GPU ms is not a direct measure of headroom;
   dropped frames are.
 - Env: `LOD_DEBUG` per-level active/updated counts; `MV_DEBUG` mesh-mover field samples; `LIGHT_CUT`, `CASC_CONE`,
-  `NEAR_NB_GAMMA`, `RASTER_SMALL` tuning overrides.
+  `RASTER_SMALL` tuning overrides.
 
 # License
 

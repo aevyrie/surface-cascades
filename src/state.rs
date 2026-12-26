@@ -46,9 +46,6 @@ pub struct FrameState {
     /// the near trace's points per frame (setting contactDetail, viewer.rs CONTACT_DETAIL)
     pub near_points: u32,
     pub near_dist: f32,
-    pub near_hist: u32,
-    /// master temporal switch: false = no history reused anywhere (cascade blend, near-field accumulation)
-    pub history: bool,
     pub near_lv: u32,
     /// primary visibility: 0 exact scene_static ∪ scene_dynamic, 1 SDF provider trace, 2 mesh raster G-buffer
     pub primary: u32,

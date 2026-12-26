@@ -3,9 +3,7 @@
 // 5 cascade-0 probe normals, 6 valid probe count, 7 surface normals, 8 near-field occlusion.
 @group(1) @binding(0) var out_tex: texture_storage_2d<rgba16float, write>;
 struct ViewU {
-  prev_eye: vec4f, prev_rt: vec4f, prev_up: vec4f, prev_fw: vec4f,   // previous frame's camera (near-trace reprojection)
-  near: vec4u,       // mode (0 off, 1 trace, 2 SDF AO), rays, level, history max
-  misc: vec4u,       // frame counter, history valid, primary (0 exact, 1 sdf, 2 raster G-buffer), -
+  near: vec4u,       // mode (0 off, 1 trace, 2 SDF AO), rays, level, -
   near_dist: vec4f,  // x = near distance factor, y = the near trace's grid stride in pixels, zw = its columns and rows
   jit: vec4f,        // xy: this frame's sub-pixel offset of the primary rays (TAA, taa.rs), in pixels
   dl: vec4f,         // shadow quality (viewer.rs SHADOW_QUALITY): x the weak-light share DL_WEAK, y the grid stride (dl_main),
@@ -13,11 +11,10 @@ struct ViewU {
 }
 @group(1) @binding(2) var<uniform> vu: ViewU;
 // View scratch, in res.x*res.y (npx) pixel units:
-//   [0, 2 npx)   near-trace history, two halves: read half vu.misc.w, write the other (until the view pass writes
-//                it, the direct pass's irradiance: dl_main)
-//   [2, 3 npx)   the direct pass's highlights
-//   [3 npx, +2 per quad)  NEAR: near_main's result per grid point (near_grid; the region holds stride 2's points):
-//                (E, occ), (the traced pixel's pn, packed normal); pn.x = 1e30: none
+//   [0, 2 npx)   the direct pass's irradiance, then its highlights (dl_main)
+//   [2 npx, +3 per quad)  NEAR, per grid point (near_grid; the region holds stride 2's points): near_main's result
+//                (T, near_enc(c, cov)), (the traced pixel's pn, packed normal; pn.x = 1e30: none), 2 per point; then
+//                near_filter_main's (T, cov), 1 per point
 @group(1) @binding(3) var<storage, read_write> hist: array<vec4f>;
 // raster G-buffer (mesh scenes): (pos, id), (n, valid), (albedo, textured)
 @group(1) @binding(5) var gb_pos: texture_2d<f32>;
@@ -336,12 +333,11 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
 
 // ---- near-field indirect diffuse ("cascade -1", vu.near.x) ------------------------------------------------------
 // 1: the pixel is cascade level -1 over [0, d0), d0 = near_dist x start of level k = near_levels(p), merged with
-// level k beyond d0. Its irradiance is near_open (level k's merged radiance as if every ray missed, per pixel without noise)
-// plus the contact term: vu.near.y cosine rays, each hit adding its shaded radiance minus the merged radiance in that
-// direction, which near_open counted. Misses add nothing, and only the contact term is
-// reprojected and accumulated.
+// level k beyond d0. Its irradiance T is near_open (level k's merged radiance as if every ray missed) plus the contact
+// term: vu.near.y cosine rays, each hit adding its shaded radiance minus the merged radiance in that direction, which
+// near_open counted. It is found at the points of a grid (near_main), filtered there (near_filter_main) and
+// interpolated at the pixel (near_from_grid), each frame from that frame's points alone.
 // 2: irr_at x SDF ambient occlusion.
-var<private> g_hist: vec4f = vec4f(0., 0., 0., -1.);
 var<private> g_di: u32;               // this pixel's index (main)
 fn npx() -> u32 { return u32(frame.res.x) * u32(frame.res.y); }
 fn quads() -> vec2u { return (vec2u(frame.res) + 1u) / 2u; }
@@ -350,51 +346,50 @@ fn unpack_n(w: f32) -> vec3f { return oct_dec(unpack2x16snorm(bitcast<u32>(w)));
 // The near trace's grid: point g traces pixel floor(g s), s = vu.near_dist.y pixels (at least 2, not always whole:
 // viewer.rs near_grid keeps the points per frame within a budget at any resolution).
 fn near_grid() -> vec2u { return vec2u(vu.near_dist.zw); }
-// The contact term at p (surface offset point pn, normal n) from this frame's near_main results at the 4x4 grid points
-// around the pixel, by a box three cells wide centred on it (weights 1 - f, 1, 1, f along each axis) and by surface match
-// (the traced pixel's position/normal against this pixel's). The points repeat 9 ray patterns, one per place in a 3x3
-// tile (near_rot), and the box weighs each alike wherever the pixel lies, so on one surface every pixel takes the same
-// 9 patterns' rays in equal parts and none of the patterns shows. Where no point matches (a part between the grid's points), the nearest one that faces its way within
-// `reach` (the near field's extent). w < 0: none.
-var<private> g_nb_ok: bool = false;
-var<private> g_nb_lo: vec3f;
-var<private> g_nb_hi: vec3f;
-// neighbourhood clip width in standard deviations of the current quad samples (NEAR_NB_GAMMA, viewer.rs)
-const NB_GAMMA: f32 = 1.5;
-// p's position in the previous frame's image (camera.wgsl; z <= 0: behind that camera)
-fn prev_px(p: vec3f) -> vec3f { return cam_px(p, vu.prev_eye.xyz, vu.prev_rt.xyz, vu.prev_up.xyz, vu.prev_fw.xyz, frame.res, frame.tan_h); }
-fn near_from_grid(p: vec3f, pn: vec3f, n: vec3f, reach: f32) -> vec4f {
-  let s = vu.near_dist.y; let w = u32(frame.res.x);
-  let qf = vec2f(f32(g_di % w), f32(g_di / w)) / s; let q0 = vec2i(floor(qf)); let f = qf - vec2f(q0);
-  let nq = vec2i(near_grid());
-  let fp = s * length(p - frame.eye.xyz) * frame.tan_h / frame.res.y;   // half a grid cell's footprint
-  var acc = vec3f(0.); var ws = 0.; var alt = vec4f(-1.); var da = reach;
-  // 4x4 points: every one on the same surface (a looser footprint beyond the inner 2x2) feeds the estimate and the
-  // neighbourhood moments that bound the reprojected history in near_indirect (variance clipping)
-  var m1 = vec3f(0.); var m2 = vec3f(0.); var mn = 0.;
+fn near_raw(q: vec2u) -> u32 { return 2u * npx() + 2u * (q.y * near_grid().x + q.x); }
+fn near_flt(q: vec2u) -> u32 { let nq = quads(); return 2u * npx() + 2u * nq.x * nq.y + q.y * near_grid().x + q.x; }
+// two shares in [0, 1] as a whole number below 2^20 (exact in a float, and never a NaN)
+fn near_enc(a: f32, b: f32) -> f32 { return floor(saturate(a) * 1023. + .5) * 1024. + floor(saturate(b) * 1023. + .5); }
+fn near_dec(w: f32) -> vec2f { let a = floor(w / 1024.); return vec2f(a, w - a * 1024.) / 1023.; }
+// How far grid point t (its traced pixel's pn, packed normal) counts for the surface at p with normal n: 0 off its
+// tangent plane, farther than its footprint fp (half a grid cell's; r: the reach in cells) allows, or facing elsewhere (over 37
+// degrees), up to 1 for the same normal.
+fn near_match(t: vec4f, p: vec3f, n: vec3f, fp: f32, r: f32) -> f32 {
+  if (t.x > 1e29) { return 0.; }
+  let dp = t.xyz - p;
+  if (abs(dot(dp, n)) > r * 1.5 * fp + .01 || length(dp) > r * 6. * fp + .03) { return 0.; }
+  return saturate((dot(unpack_n(t.w), n) - .8) * 5.);
+}
+fn near_fp(p: vec3f) -> f32 { return vu.near_dist.y * length(p - frame.eye.xyz) * frame.tan_h / frame.res.y; }
+// The filtered irradiance (near_filter_main) at p (surface offset point pn, normal n): bilinear over the 4 grid points
+// around the pixel that lie on its surface; where none does (a part between the grid's points), the nearest of the 4x4
+// that faces its way within `reach` (the near field's extent). cov: the coverage of its merged terms' probes (0: no point).
+struct NearPx { T: vec3f, cov: f32 }
+fn near_from_grid(pn: vec3f, n: vec3f, reach: f32) -> NearPx {
+  let w = u32(frame.res.x); let nq = vec2i(near_grid()); let fp = near_fp(pn);
+  let qf = vec2f(f32(g_di % w), f32(g_di / w)) / vu.near_dist.y; let q0 = vec2i(floor(qf)); let f = qf - vec2f(q0);
+  var acc = vec3f(0.); var ws = 0.; var wc = 0.;   // wc: the weights times the points' coverage
+  for (var j = 0; j < 4; j++) {
+    let o = vec2i(j & 1, j >> 1); let q = q0 + o;
+    if (any(q >= nq)) { continue; }
+    let m = near_match(hist[near_raw(vec2u(q)) + 1u], pn, n, fp, 1.);
+    if (m <= 0.) { continue; }
+    let b = mix(1. - f, f, vec2f(o)); let v = hist[near_flt(vec2u(q))];
+    let u = m * (b.x * b.y + 1e-3); ws += u; wc += u * v.a; acc += u * v.a * v.rgb;
+  }
+  // (full coverage exactly 1, whatever the mean rounds to: near_indirect reads the probes below it)
+  if (ws > 0.) { return NearPx(acc / max(wc, 1e-9), min(wc / ws * 1.001, 1.)); }
+  var da = reach; var best = vec2i(-1);
   for (var j = 0; j < 16; j++) {
-    let o = vec2i(j & 3, j >> 2) - 1; let q = q0 + o;
+    let q = q0 + vec2i(j & 3, j >> 2) - 1;
     if (any(q < vec2i(0)) || any(q >= nq)) { continue; }
-    let k = 3u * npx() + 2u * u32(q.y * nq.x + q.x);
-    let t = hist[k + 1u];
+    let t = hist[near_raw(vec2u(q)) + 1u];
     if (t.x > 1e29) { continue; }
-    let dp = t.xyz - pn; let v = hist[k].rgb; let nn = dot(unpack_n(t.w), n);
-    if (nn > .5 && length(dp) < da) { da = length(dp); alt = vec4f(v, 1.); }
-    let inner = all(o >= vec2i(0)) && all(o <= vec2i(1));
-    let sc = select(2., 1., inner);
-    if (abs(dot(dp, n)) > sc * 1.5 * fp + .01 || length(dp) > sc * 6. * fp + .03 || nn < .8) { continue; }
-    m1 += v; m2 += v * v; mn += 1.;
-    let b = select(select(vec2f(1.), f, o == vec2i(2)), 1. - f, o == vec2i(-1)); let w = b.x * b.y + 1e-3;
-    acc += w * v; ws += w;
+    let d = length(t.xyz - pn);
+    if (d < da && dot(unpack_n(t.w), n) > .5) { da = d; best = q; }
   }
-  g_nb_ok = mn >= 4.;
-  if (g_nb_ok) {
-    let mu = m1 / mn; let sd = sqrt(max(m2 / mn - mu * mu, vec3f(0.)));
-    let r = NB_GAMMA * sd + .05 * abs(mu) + .002;
-    g_nb_lo = mu - r; g_nb_hi = mu + r;
-  }
-  if (ws <= 0.) { return alt; }
-  return vec4f(acc / ws, 1.);
+  if (best.x < 0) { return NearPx(vec3f(0.), 0.); }
+  let v = hist[near_flt(vec2u(best))]; return NearPx(v.rgb, v.a);
 }
 // Grid point g's two rotations of its rays (near_trace: within their strata of the polar angle, and in azimuth): of the
 // 3x3 tile's 9 patterns the t-th, Hammersley's 9 points in base 3, so that together they stratify 9 times the rays. The
@@ -408,8 +403,15 @@ const NEAR_CLEAR: f32 = .004;
 var<private> g_near_h: array<vec4f, 16>;
 var<private> g_near_w: array<vec4f, 4>;
 var<private> g_near_n: u32;
-// The contact term but for its hits' light
-fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<function, f32>) -> vec3f {
+// The irradiance T at pn (normal n) from nr rays, whose merged part (near_open, and the merged radiance the hits
+// occlude) reads the probes up to half a cell away along the surface, each way by `rot`: the 9 patterns' offsets
+// stratify the cell's extent, so their mean (near_filter_main) reads the probes through the trilinear weights spread
+// over a cell. The trilinear weights alone, normalised over the probes that face the surface, leave the face between
+// two cells to whichever probes lie on it, however little they face it, and jump there where one probe faces it in
+// each. The hits' light is left out: they go to hit_shade.wgsl (g_near_h, g_near_w), which adds it to T.
+// c: the share of the cell's trilinear weight that faces the surface, the point's weight in the filter.
+struct NearT { T: vec3f, c: f32, cov: f32, occ: f32 }
+fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
   // across a ring band the trace serves both stacks' near levels: a hit counts for level a within its d0 and for b
   // within its own, crossfaded by the band weight (near_levels)
   let nl = near_levels(pn, i32(vu.near.z));
@@ -422,60 +424,60 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<funct
   // The rays start where the field clears trace()'s hit tolerance (.002) twice over. Near a concave edge the offset
   // pixel pn can lie within it of the other face (the bias exceeds its height above it, or the trilinear field reads
   // short of the true distance there), and every ray would hit at t = 0 and return the radiance of the pixel's own spot.
-  var ro = pn; let dro = map_d(pn);
-  if (dro < NEAR_CLEAR) { ro += calc_n(pn) * (NEAR_CLEAR - dro); }
-  for (var i = 0; i < 16; i++) {
+  // A point inside another solid lies in a gap narrower than its offset, which the field and the probes do not resolve.
+  // `open`: as the gap closes on it, by the solid's depth there where its surface faces this one, light gets in no more.
+  var ro = pn; let dro = map_d(pn); var open = 1.;
+  if (dro < NEAR_CLEAR) {
+    let g = calc_n(pn); ro += g * (NEAR_CLEAR - dro);
+    open = 1. - saturate(-dot(g, n)) * saturate(-dro / frame.bias);
+  }
+  // ray -1 runs along the surface to where the probes are read, which so stays on this side of any wall
+  let off = t * (rot.y - .5) + b * (rot.x - .5); let ol = length(off); let od = off / max(ol, 1e-6);
+  let omax = ol * max(lvx.c[nl.a].x, lvx.c[nl.b].x); var orun = omax;
+  for (var i = -1; i < 16; i++) {
     if (i >= nr) { break; }
-    let u = (f32(i) + rot1) / f32(nr); let ph = 6.2831853 * fract(f32(i) * .618034 + rot2); let r = sqrt(u);
-    let d = normalize(t * (r * cos(ph)) + b * (r * sin(ph)) + n * sqrt(max(1. - u, 0.)));
+    let u = (f32(max(i, 0)) + rot.x) / f32(nr); let ph = 6.2831853 * fract(f32(i) * .618034 + rot.y); let r = sqrt(u);
+    let d = select(normalize(t * (r * cos(ph)) + b * (r * sin(ph)) + n * sqrt(max(1. - u, 0.))), od, i < 0);
     var h = -1.;
-    if ((VSKIP & 512u) == 0u) { h = trace(ro, d, 0., d0); }
+    if ((VSKIP & 512u) == 0u) { h = trace(ro, d, 0., select(d0, omax, i < 0)); }
+    if (i < 0) { if (h >= 0.) { orun = h; } continue; }
     let ina = h >= 0. && h < da; let inb = h >= 0. && nl.w > 0. && h < db;
     let wh = select(0., 1. - nl.w, ina) + select(0., nl.w, inb);
     if (wh > 0.) {
-      g_near_h[nq] = vec4f(ro + d * h, pack_n(d)); g_near_w[nq >> 2u][nq & 3] = wh * PI / f32(nr); nq++;
+      g_near_h[nq] = vec4f(ro + d * h, pack_n(d)); g_near_w[nq >> 2u][nq & 3] = open * wh * PI / f32(nr); nq++;
       nh += wh; huv[i] = oct_enc(d) * .5 + .5;
       if (ina) { hit |= 1u << u32(i); }
       if (inb) { hitb |= 1u << u32(i); }
     }
   }
   g_near_n = u32(nq);
-  *occ = nh / f32(nr);
   // the merged radiance the hits occlude (near_open counted it). The hits sample a part of the hemisphere near_open
   // integrates, so their estimate cannot exceed it; where the two disagree (probes whose normals differ from the
   // pixel's, as in a corner, carry near_open's L1-SH ratio but give the hits their own texels) it is capped there.
   // Across a ring band, each stack's part is capped by its own near_open and the two are crossfaded.
-  var Lf = vec3f(0.);
+  var M = vec3f(0.); var cv = vec2f(0.);
   if ((VSKIP & 2048u) == 0u) {
     var uv: array<vec2f, 16>;
     for (var s = 0; s < 2; s++) {
       let lv = select(nl.a, nl.b, s == 1); let sel = select(hit, hitb, s == 1); let wt = select(1. - nl.w, nl.w, s == 1);
-      if (sel == 0u || wt <= 0.) { continue; }
-      let rf = f32(lvx.a[lv].x);
-      for (var i = 0; i < 16; i++) { if (i >= nr) { break; } uv[i] = clamp(huv[i] * rf, vec2f(.5), vec2f(rf - .5)); }
-      Lf += wt * min(PI * rad_level_sum_uv(lv, pn, n, &uv, sel, nr) / f32(nr), near_open(lv, pn, n).rgb);
+      if (wt <= 0.) { continue; }
+      let q = pn + od * min(orun, ol * lvx.c[lv].x);
+      let U = near_open(lv, q, n); var Lf = vec3f(0.);
+      if (sel != 0u) {
+        let rf = f32(lvx.a[lv].x);
+        for (var i = 0; i < 16; i++) { if (i >= nr) { break; } uv[i] = clamp(huv[i] * rf, vec2f(.5), vec2f(rf - .5)); }
+        Lf = min(PI * rad_level_sum_uv(lv, q, n, &uv, sel, nr) / f32(nr), U.E);
+      }
+      M += wt * (U.E - Lf); cv += wt * vec2f(U.c, U.cov);
     }
   }
-  return -Lf;
+  return NearT(open * M, cv.x, cv.y, nh / f32(nr));
 }
 fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {
   let nl = near_levels(pn, i32(vu.near.z));
   let d0 = vu.near_dist.x * mix(near_level_start(nl.a), near_level_start(nl.b), nl.w); var occ = 0.;
   for (var k = 1; k <= 5; k++) { let h = d0 * f32(k) / 5.; occ += clamp((h - map_d(pn + n * h)) / h, 0., 1.); }
   return 1. - .5 * occ / 5.;
-}
-// Whether a moving object lies within `reach` of p at this frame's pose or the last frame's: then the contact term
-// depends on the pose, so the reprojected history doesn't hold for it. (This frame's
-// estimate holds for the next frame if nothing moves within reach meanwhile, which that frame tests.) Each mover that
-// moved since the last frame carries a bound on how far any of its points moved (su.mv[5k + 4].w, clipmap.rs), so
-// its bounding sphere's distance now less that bound is a lower bound on its distance at either pose.
-fn near_moving(p: vec3f, reach: f32) -> bool {
-  for (var i = 0u; i < su.mv_n.x; i++) {
-    let S = su.mv[5u * i + 3u]; let w = su.mv[5u * i + 4u].w;
-    if (w <= 0. || S.w < 0.) { continue; }
-    if (length(p - S.xyz) - S.w - w < reach) { return true; }
-  }
-  return false;
 }
 // The near field's extent at a point of near levels nl: across a ring band the trace reaches the farther of both stacks'
 // near levels' starts.
@@ -491,8 +493,9 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f, spec: bool) -> vec3f {
   var dy: vec2f;
   let on = mover_index(p, n, true, &dy); let probes = vu.near.x == 0u || nls() < 2 || on >= 0 || dy.x < .01;
   var R = vec3f(0.); var cov = 0.;
-  if (!probes && vu.near.x != 2u) { R = near_estimate(p, pn, n, &cov); }
-  // where few probes face the surface the near estimate's merged terms are partly missing: blend toward irr_at
+  if (!probes && vu.near.x != 2u) { let e = near_from_grid(pn, n, near_reach(near_levels(pn, i32(vu.near.z)))); R = e.T; cov = e.cov; }
+  // where few probes face the surface the near estimate's merged terms are partly missing, and a part that no grid
+  // point stands for has none: blend toward irr_at
   // (one call site for both irradiances: compilers inline every call)
   for (var k = 0; k < 2; k++) {
     if (select(cov < 1., spec, k == 1)) {
@@ -503,51 +506,6 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f, spec: bool) -> vec3f {
   if (!probes && vu.near.x == 2u) { R *= sdf_ao(pn, n); }
   return max(R, vec3f(0.));
 }
-// the near field's estimate at the pixel, and the coverage of its merged terms' probes
-fn near_estimate(p: vec3f, pn: vec3f, n: vec3f, cover: ptr<function, f32>) -> vec3f {
-  var U = vec3f(0.); var cov = 1.;   // open merged irradiance, and its probes' coverage (near_open)
-  // across a ring band both stacks' near levels, crossfaded
-  let nl = near_levels(pn, i32(vu.near.z));
-  let reach = near_reach(nl); let live = near_moving(pn, reach + NEAR_CLEAR);
-  if ((VSKIP & 2048u) == 0u) {
-    var u = vec4f(0.);
-    for (var s = 0; s < 2; s++) {
-      if (s == 1 && nl.w <= 0.) { continue; }
-      u += select(1. - nl.w, nl.w, s == 1) * near_open(select(nl.a, nl.b, s == 1), pn, n);
-    }
-    U = u.rgb; cov = u.w;
-  }
-  // the contact term: the grid points' around the pixel, traced on this frame's G-buffer
-  var E = vec3f(0.); let e = near_from_grid(p, pn, n, reach); if (e.w > 0.) { E = e.rgb; }
-  var cnt = 0.; var H = vec3f(0.);
-  if (vu.misc.y != 0u && !live) {                          // reproject: same surface point seen last frame?
-    let pp = prev_px(p);
-    if (pp.z > 0.) {
-      let res = frame.res;
-      let q = vec2i(floor(pp.xy));
-      if (all(q >= vec2i(0)) && all(q < vec2i(res))) {
-        let h = hist[i32(vu.misc.w) * i32(res.x * res.y) + q.y * i32(res.x) + q.x];
-        let dn = length(p - vu.prev_eye.xyz);
-        if (h.a >= 0. && abs(floor(h.a / 32.) / 1024. - dn) < .01 + .02 * dn) { cnt = h.a % 32.; H = h.rgb; }
-      }
-    }
-  }
-  // history outside the current neighbourhood (lighting changed, moved object, wrong surface): clip it into the
-  // range, and when the clip was large restart the average from few frames so the new value takes over quickly
-  if (cnt > 0. && g_nb_ok) {
-    let Hc = clamp(H, g_nb_lo, g_nb_hi);
-    let moved = length(Hc - H) / (length(Hc) + .01);
-    if (moved > .1) { cnt = min(cnt, 3.); }
-    H = Hc;
-  }
-  cnt = min(cnt + 1., f32(vu.near.w));
-  E = mix(H, E, 1. / cnt);
-  // a live pixel's estimate is this frame's: the next frame takes it as history only if nothing moved in reach since
-  g_hist = vec4f(E, floor(length(p - frame.eye.xyz) * 1024. + .5) * 32. + cnt);
-  *cover = cov;
-  return U + E;
-}
-
 // Pipeline specialization (one pipeline per DBG x PRIMARY x REFL_MED): the viewer rewrites these three lines.
 const DBG: u32 = 0u;
 const PRIMARY: u32 = 0u;
@@ -597,7 +555,7 @@ fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
 // Outgoing radiance; the specular part is also returned through spec_out for the debug view.
 // VSKIP 16384 (direct light only): emission plus the direct term, nothing from the probes, the near field or
 // reflection rays, as the reference at --ref-depth 1 sees it. frame.gi = 0 (setting `gi`) shades the same way at
-// runtime; near_indirect still runs then, so the near-field history stays current for turning GI back on.
+// runtime.
 const DIRECT_ONLY: bool = (VSKIP & 16384u) != 0u;
 // VSKIP 32768: the direct pass ignores the tiles' proofs (every light marched in full)
 const NO_TILES: bool = (VSKIP & 32768u) != 0u;
@@ -655,7 +613,7 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
 const REFL_HALF_DR: f32 = .05;
 fn spec_at(q: u32) -> u32 {
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u;
-  return 3u * npx() + 2u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * q;
+  return 2u * npx() + 3u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * q;
 }
 fn spec_half(pn: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
   let w = u32(frame.res.x); let s = vec2f(f32(g_di % w), f32(g_di / w)) * .5;
@@ -719,13 +677,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let di = gid.y * u32(res.x) + gid.x;
   g_di = di;
   let hit = primary_hit(eye, rd, pix);
-  // the direct pass's results, the irradiance in the history half this pass overwrites below
-  if (DL_PASS && hit.ok) { g_dl_e = hist[(1u - vu.misc.w) * npx() + di].rgb; g_dl_s = hist[2u * npx() + di].rgb; }
+  // the direct pass's results
+  if (DL_PASS && hit.ok) { g_dl_e = hist[di].rgb; g_dl_s = hist[npx() + di].rgb; }
   if (!hit.ok) {
     let cs = select(vec3f(.05, 0., .05), sky(rd), DBG == 0u);
     textureStore(out_tex, pix, vec4f(tonemap(cs), 1.));
     hdr[di] = vec4f(cs, 1e9);   // w = view depth (overlay depth test)
-    hist[(1u - vu.misc.w) * u32(res.x * res.y) + di] = vec4f(0., 0., 0., -1.);
     return;
   }
   let p = hit.p; let n = hit.n; let m = vec2f(0., hit.id); let t = length(p - eye);
@@ -751,13 +708,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       c = -log(max(1. - c, vec3f(1e-4))) / frame.expo;
     }
     case 7u: { c = n * .5 + .5; c = -log(max(1. - c * c, vec3f(1e-4))) / frame.expo; }
-    case 8u: { var occ: f32; _ = near_trace(pb, n, 16, .5, .5, &occ); c = -log(max(1. - vec3f(occ), vec3f(1e-4))) / frame.expo; }
+    case 8u: { let occ = near_trace(pb, n, 16, vec2f(.5)).occ; c = -log(max(1. - vec3f(occ), vec3f(1e-4))) / frame.expo; }
     default: { c = shade(p, rd, n, m.y, &sp); }
   }
   if (SH_COUNT) { c = g_sh_stat.xyz; c.z += 1e4 * g_sh_stat.w; textureStore(out_tex, pix, vec4f(g_sh_stat)); }
   else { textureStore(out_tex, pix, vec4f(tonemap(c), 1.)); }
   hdr[di] = vec4f(c, t);   // w = view depth (overlay depth test)
-  hist[(1u - vu.misc.w) * u32(res.x * res.y) + di] = g_hist;
 }
 
 // The picture until the page's shaders have compiled (web; viewer.rs encode_start): the raster G-buffer's colours under
@@ -777,8 +733,7 @@ fn start_main(@builtin(global_invocation_id) gid: vec3u) {
 
 // The direct pass (DL_PASS): per pixel, the direct irradiance and highlights shade adds, as direct_px and direct_spec
 // evaluate them (the highlights of the lights beyond the lobe's traced interval, which lobe_t_end gives without the
-// cone), into the view scratch slots the view pass reads: the irradiance in the history half that pass then
-// overwrites, and the highlights.
+// cone), into the view scratch slots the view pass reads.
 // Shadow quality (setting shadowQuality, viewer.rs SHADOW_QUALITY): the pixels on a grid of stride s = vu.dl.y (every
 // s-th column of every s-th row; s = 1: all) march their shadow factors (dl_main), keeping them in the view scratch
 // after the tiles, and dl_fill_main gives each pixel every light's factor from the four marched corners of its
@@ -798,9 +753,9 @@ fn dl_stride() -> u32 { return u32(vu.dl.y); }
 // (viewer.rs nfac); at stride 1, where only the pixel itself reads them, its two slots of the pass's results.
 fn dl_fac_at(px: vec2u) -> vec2u {
   let s = dl_stride(); let w = u32(frame.res.x);
-  if (s == 1u) { return vec2u((1u - vu.misc.w) * npx(), 2u * npx()) + px.y * w + px.x; }
+  if (s == 1u) { return vec2u(0u, npx()) + px.y * w + px.x; }
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u; let r = px / s;
-  let k = 3u * npx() + 4u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (r.y * ((w + s - 1u) / s) + r.x);
+  let k = 2u * npx() + 5u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (r.y * ((w + s - 1u) / s) + r.x);
   return vec2u(k, k + 1u);
 }
 // The refined samples (dl_main), after the grid's entries: sample t's two entries, laid out as the grid's. The
@@ -808,7 +763,7 @@ fn dl_fac_at(px: vec2u) -> vec2u {
 fn dl_grid() -> vec2u { return (vec2u(frame.res) + dl_stride() - 1u) / dl_stride(); }
 fn dl_refined_at(t: u32) -> u32 {
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u; let g = dl_grid();
-  return 3u * npx() + 4u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (g.x * g.y + t) + 1u;
+  return 2u * npx() + 5u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (g.x * g.y + t) + 1u;
 }
 // how many samples fit: DL_REFINE_MAX, in the room the grid leaves
 fn dl_room() -> u32 { let nq = quads(); let g = dl_grid(); return min(DL_REFINE_MAX, nq.x * nq.y - min(g.x * g.y, nq.x * nq.y)); }
@@ -1178,8 +1133,8 @@ fn dl_fill_main(@builtin(global_invocation_id) gid: vec3u) {
   if (!hit.ok) { return; }
   g_dl = DlOut(vec3f(0.), vec3f(0.));
   dl_fill_px(px, hit.p, hit.n, -rd, surf_mat(hit.p, hit.id));
-  hist[(1u - vu.misc.w) * npx() + di] = vec4f(g_dl.E, 0.);
-  hist[2u * npx() + di] = vec4f(g_dl.S, 0.);
+  hist[di] = vec4f(g_dl.E, 0.);
+  hist[npx() + di] = vec4f(g_dl.S, 0.);
 }
 
 // Screen tiles of 8x8 pixels (lookup.wgsl tile_light): per tile, after the near-trace quads in the view scratch,
@@ -1200,7 +1155,7 @@ const TILE_N: u32 = TILE_LT + N_SLOTS;
 fn tile_stride() -> u32 { return u32(vu.dl.z); }
 fn tiles() -> vec2u { let s = tile_stride(); return ((vec2u(frame.res) + s - 1u) / s + 7u) / 8u; }
 // tile t's entries (the region holds stride 1's tiles)
-fn tile_k(t: vec2u) -> u32 { let nq = quads(); return 3u * npx() + 2u * nq.x * nq.y + TILE_N * (t.y * tiles().x + t.x); }
+fn tile_k(t: vec2u) -> u32 { let nq = quads(); return 2u * npx() + 3u * nq.x * nq.y + TILE_N * (t.y * tiles().x + t.x); }
 fn tile_at(px: vec2u) -> u32 { return tile_k(px / (8u * tile_stride())); }
 var<workgroup> w_tlo: array<atomic<u32>, 3>;   // origins' bounding box: min (as ~key), max (key) of each axis
 var<workgroup> w_thi: array<atomic<u32>, 3>;
@@ -1286,25 +1241,23 @@ fn tile_mask_main(@builtin(global_invocation_id) gid: vec3u) {
   hist[k + TILE_MASK] = vec4f(f32(m), f32(ms), f32(mb), 0.);
 }
 
-// The near trace, in a pipeline of its own (near_trace shades its hits: the bulk of what the near field compiles), before
-// the view pass: one thread per grid point (near_grid), its rays in a fixed pattern (near_rot), on this frame's G-buffer.
-// The view pass reads the points around each pixel (near_from_grid) and accumulates them in the per-pixel history.
+// The near trace, in a pipeline of its own, before the view pass: one thread per grid point (near_grid), its rays in a
+// fixed pattern (near_rot), on this frame's G-buffer. hit_shade.wgsl then adds its hits' light, near_filter_main
+// averages neighbouring points, and the view pass reads those around each pixel (near_from_grid).
 // Points on moving objects trace nothing: their pixels take the probes (near_indirect).
 @compute @workgroup_size(8, 8)
 fn near_main(@builtin(global_invocation_id) gid: vec3u) {
   let nq = near_grid();
   if (gid.x >= nq.x || gid.y >= nq.y) { return; }
-  let px = vec2u(vec2f(gid.xy) * vu.near_dist.y); let k = 3u * npx() + 2u * (gid.y * nq.x + gid.x);
+  let px = vec2u(vec2f(gid.xy) * vu.near_dist.y); let k = near_raw(gid.xy);
   hist[k + 1u] = vec4f(1e30);
   let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, frame.res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
   let hit = primary_hit(frame.eye.xyz, rd, vec2i(px));
   if (!hit.ok || nls() < 2 || scene_dynamic(hit.p).x < .01) { return; }
   let pn = hit.p + hit.n * g_bias;
   g_mark = select(0u, 1u, frame.lod2.w > 0.);   // the probes the point reads, marked for the LOD as main marks its own
-  var occ: f32;
-  let rot = near_rot(gid.xy);
-  let E = near_trace(pn, hit.n, clamp(i32(vu.near.y), 1, 16), rot.x, rot.y, &occ);
-  hist[k] = vec4f(E, occ); hist[k + 1u] = vec4f(pn, pack_n(hit.n));
+  let e = near_trace(pn, hit.n, clamp(i32(vu.near.y), 1, 16), near_rot(gid.xy));
+  hist[k] = vec4f(e.T, near_enc(e.c, e.cov)); hist[k + 1u] = vec4f(pn, pack_n(hit.n));
   let g = gid.y * nq.x + gid.x; let at = near_hits() * g;
   for (var i = 0u; i < 16u; i++) {
     if (i >= g_near_n) { break; }
@@ -1312,4 +1265,30 @@ fn near_main(@builtin(global_invocation_id) gid: vec3u) {
     hits[at + 5u * (i / 4u) + 1u + i % 4u] = g_near_h[i];
   }
   list_hits(g, g_near_n, nq.x * nq.y, clamp(vu.near.y, 1u, 16u));
+}
+// Each grid point's irradiance averaged with its neighbours' on its surface, by a tent 3 cells wide each way. The
+// points repeat 9 patterns, one per place in a 3x3 tile (near_rot): under a tent of the tile's width each pattern is
+// interpolated linearly between its places and all weigh alike everywhere, so neither a pattern nor its places show.
+// The points also count by the probes that face them (NearT.c; at least .05, or a shadow whose points have none would
+// end in a step where the first that has some takes over), and in the irradiance by their probes' coverage: one
+// without probes knows none, and its share of the coverage goes to irr_at (near_indirect).
+@compute @workgroup_size(8, 8)
+fn near_filter_main(@builtin(global_invocation_id) gid: vec3u) {
+  let nq = vec2i(near_grid());
+  if (any(vec2i(gid.xy) >= nq)) { return; }
+  let t = hist[near_raw(gid.xy) + 1u];
+  if (t.x > 1e29) { return; }   // no pixel reads it
+  let n = unpack_n(t.w); let fp = near_fp(t.xyz);
+  var acc = vec3f(0.); var wc = 0.; var ws = 0.;
+  for (var j = 0; j < 25; j++) {
+    let o = vec2i(j % 5, j / 5) - 2; let q = vec2i(gid.xy) + o;
+    if (any(q < vec2i(0)) || any(q >= nq)) { continue; }
+    let k = near_raw(vec2u(q)); let a = abs(o);
+    let m = near_match(hist[k + 1u], t.xyz, n, fp, f32(max(max(a.x, a.y), 1)));
+    if (m <= 0.) { continue; }
+    let v = hist[k]; let c = near_dec(v.a);
+    let w = m * f32((3 - a.x) * (3 - a.y)) * (c.x + .05);
+    ws += w; wc += w * c.y; acc += w * c.y * v.rgb;
+  }
+  hist[near_flt(gid.xy)] = vec4f(acc / max(wc, 1e-9), wc / ws);
 }

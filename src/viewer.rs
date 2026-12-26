@@ -58,14 +58,8 @@ const MOVER_PROBE_COLOR: [f32; 3] = [1.0, 0.2, 0.85];
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ViewU {
-    prev_eye: [f32; 4],
-    prev_rt: [f32; 4],
-    prev_up: [f32; 4],
-    prev_fw: [f32; 4],
-    /// near mode, rays, level, history max
+    /// near mode, rays, level, -
     near: [u32; 4],
-    /// frame counter, history valid, primary mode, -
-    misc: [u32; 4],
     /// near distance factor, the near trace's grid stride in pixels, its columns and rows (near_grid)
     near_dist: [f32; 4],
     /// xy: primary-ray sample offset in pixels (TAA)
@@ -77,8 +71,7 @@ struct ViewU {
 struct Target {
     id: AssetId<Image>,
     res: UVec2,
-    /// ping-pong over the near-trace history buffers: [0] reads hist A / writes B, [1] the reverse
-    bg_view: [wgpu::BindGroup; 2],
+    bg_view: wgpu::BindGroup,
     bg_overlay: Vec<wgpu::BindGroup>,
     bg_ov_mover: wgpu::BindGroup,
     /// the passes that leave hits to hit_shade.wgsl (view.wgsl near_main, spec_main), and those hits' shading
@@ -139,8 +132,8 @@ pub struct ViewPasses {
     /// per (debug, primary, B, reflections: refl_key): the view pass, the direct pass, the quarter-rate reflections
     /// pass where the source reflects at quarter rate (view.wgsl REFL_HALF), and the direct pass's filled pixels
     view_pipes: std::collections::HashMap<(u32, u32, bool, u8), (Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>, Option<Pipe<wgpu::ComputePipeline>>, Pipe<wgpu::ComputePipeline>)>,
-    /// near trace (view.wgsl near_main) per (primary mode, B), compiled with its first view pipeline
-    near_pipe: std::collections::HashMap<(u32, bool), Pipe<wgpu::ComputePipeline>>,
+    /// near trace and its filter (view.wgsl near_main, near_filter_main) per (primary mode, B), compiled with its first view pipeline
+    near_pipe: std::collections::HashMap<(u32, bool), [Pipe<wgpu::ComputePipeline>; 2]>,
     /// screen-tile shadow clearance (view.wgsl tile_main, tile_light_main, tile_mask_main), compiled with the first view
     /// pipeline of each A/B variant
     tile_pipe: [Option<[Pipe<wgpu::ComputePipeline>; 3]>; 2],
@@ -168,10 +161,7 @@ pub struct ViewPasses {
     mover_n: u32,
     target: Option<Target>,
     view_u: wgpu::Buffer,
-    cur: usize,
     frame_no: u32,
-    /// previous frame's camera (eye, rt, up, fw) and the settings that invalidate the near history
-    prev: Option<([Vec3; 4], (u32, u32, u32, u32, u32, UVec2))>,
     raster: Option<RasterPass>,
     /// path-traced reference + reference/split/diff composite, once one of its views is shown (select_reference)
     pub reference: Option<crate::reference::Reference>,
@@ -247,11 +237,7 @@ impl ViewPasses {
         let view_src: ViewSrc = std::sync::Arc::new(move || {
             let s = format!("{}\n{}\n{}\n{}", vp(), src("hit.wgsl"), src("camera.wgsl"), src("view.wgsl"));
             assert!(s.contains(DBG0) && s.contains(PRIM0) && s.contains(REFL0) && s.contains(REFL_HALF0), "view.wgsl specialization lines missing");
-            // NEAR_NB_GAMMA=x: near-history neighbourhood clip width (tuning; view.wgsl NB_GAMMA, 1e9 = no clipping)
-            match std::env::var("NEAR_NB_GAMMA").ok().and_then(|v| v.parse::<f32>().ok()) {
-                Some(g) => s.replace("const NB_GAMMA: f32 = 1.5;", &format!("const NB_GAMMA: f32 = {g:?};")),
-                None => s,
-            }
+            s
         });
         #[cfg(target_arch = "wasm32")]
         let start_pipe = {
@@ -279,7 +265,7 @@ impl ViewPasses {
             let sub = std::env::var("VIEW_AB").ok().map(|s| s.split("&&&").map(|p| { let (a, b) = p.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) }).collect::<Vec<_>>());
             let wb = wg("VIEW_WG_B");
             (sub.is_some() || wb.is_some() || std::env::var("VIEW_SHADOW_B").is_ok()).then(|| (sub.unwrap_or_default(), wb.or(wg("VIEW_WG")).unwrap_or((8, 8))))
-        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference: None, ref_init, time_dep, flare: crate::flare::Flare::new(device), taa: crate::taa::Taa::new(device), sh_count: vskip & 256 != 0 }
+        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, frame_no: 0, raster, reference: None, ref_init, time_dep, flare: crate::flare::Flare::new(device), taa: crate::taa::Taa::new(device), sh_count: vskip & 256 != 0 }
     }
 
     /// Build the reference (its BVH over every triangle, its buffers) if this frame is the first to show one of its views.
@@ -355,7 +341,13 @@ impl ViewPasses {
                 self.edge_pipe[b as usize] = Some(compute_pipeline_entry(device, "shadow edges", move || s(), "dl_edge_main", &[&solver.g0_layout, &self.edge_layout]));
             }
             let layouts = [&solver.g0_layout, &self.trace_layout];
-            self.near_pipe.entry((key.1, b)).or_insert_with(|| compute_pipeline_entry(device, "near trace", move || source(), "near_main", &layouts));
+            self.near_pipe.entry((key.1, b)).or_insert_with(|| {
+                let s = source.clone();
+                [
+                    compute_pipeline_entry(device, "near trace", move || source(), "near_main", &layouts),
+                    compute_pipeline_entry(device, "near filter", move || s(), "near_filter_main", &layouts),
+                ]
+            });
             info!("view pipeline (debug {}, primary {}{}{}) compiled in {:.0} ms", key.0, key.1, ["", ", reflections medium", ", reflections quarter rate", ""][key.3 as usize], if b { ", B" } else { "" }, t0.elapsed().as_secs_f64() * 1e3);
             self.view_pipes.insert(key, (pipe, dl, sp, fill));
         }
@@ -372,21 +364,8 @@ impl ViewPasses {
         let glare_on = f.flare && f.flare_i > 0.0 && f.view == 0 && f.debug == 0 && !self.sh_count;
         let glare = self.flare.prepare(uploads, glare_on, f.flare_i, f.flare_blades, f.flare_fireflies, f.expo, !taa);
         let jit = self.taa.prepare(uploads, f, self.frame_no, taa, glare);
-        let cam = [f.eye, f.rt, f.up, f.fw];
-        let key = (f.near, f.near_rays, f.near_lv, f.debug, f.primary, f.res);
-        let (pc, ok) = match &self.prev {
-            Some((pc, k)) if *k == key => (*pc, 1),
-            _ => (cam, 0),
-        };
         let u = ViewU {
-            prev_eye: pc[0].extend(0.0).to_array(),
-            prev_rt: pc[1].extend(0.0).to_array(),
-            prev_up: pc[2].extend(0.0).to_array(),
-            prev_fw: pc[3].extend(0.0).to_array(),
-            // history off: one frame of near-field accumulation, nothing reprojected
-            near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), if f.history { f.near_hist.clamp(1, 31) } else { 1 }],
-            // w: which half of the history buffer is read this frame (the bind group encode uses: cur after the flip)
-            misc: [self.frame_no, ok * f.history as u32, f.primary, (self.cur ^ 1) as u32],
+            near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), 0],
             near_dist: { let (s, g) = near_grid(f.res, f.near_points); [f.near_dist, s, g[0] as f32, g[1] as f32] },
             jit: [jit.x, jit.y, 0.0, 0.0],
             dl: { let q = self.shadow_q(f); [q.1, q.0 as f32, self.tile_stride(f) as f32, 0.0] },
@@ -403,14 +382,12 @@ impl ViewPasses {
         }
         // the hits' shading (hit_shade.wgsl HitU, its kinds as hit.wgsl's)
         let (_, g) = near_grid(f.res, f.near_points);
-        let near = [2 + g[0] * g[1] * u.near[1], 0, 0, 0, 1, 3 * f.res.x * f.res.y, near_hits(u.near[1]), 0];
+        let near = [2 + g[0] * g[1] * u.near[1], 0, 0, 0, 1, 2 * f.res.x * f.res.y, near_hits(u.near[1]), 0];
         uploads.write_buffer(&self.near_hit_u, 0, bytemuck::cast_slice(&near));
         let lobe = [2 + 2 * f.res.x.div_ceil(2) * f.res.y.div_ceil(2), 0, 0, 0, 2, spec_at(f.res) as u32, LOBE_HITS, 0];
         uploads.write_buffer(&self.lobe_hit_u, 0, bytemuck::cast_slice(&lobe));
         self.prepare_raster(uploads, f, jit);
         self.frame_no = self.frame_no.wrapping_add(1);
-        self.cur ^= 1;
-        self.prev = Some((cam, key));
     }
 
     /// The G-buffer pass's uniforms, visible draws and joints; `jit`: the TAA offset in pixels.
@@ -449,7 +426,7 @@ impl ViewPasses {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("start view"), timestamp_writes: None });
         pass.set_pipeline(&pipe);
         pass.set_bind_group(0, &solver.g0, &[]);
-        pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
+        pass.set_bind_group(1, &t.bg_view, &[]);
         pass.dispatch_workgroups(t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1);
     }
 
@@ -467,15 +444,14 @@ impl ViewPasses {
             return;
         }
         let npx = res.x as u64 * res.y as u64;
-        // near-trace history, both halves (read one, write the other: vu.misc.w); depth lives in hdr.w
         let nquad = res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
-        // view scratch (view.wgsl): history (2 npx), direct highlights (npx), NEAR (2 per grid point:
+        // view scratch (view.wgsl): direct irradiance and highlights (npx each), NEAR (3 per grid point:
         // near_grid, at most a quad each), tiles (TILE_N per 8x8 pixels),
         // quarter-rate reflections (2 per quad: spec_at), the marched pixels' shadow factors (dl_fac_at: 2 per grid
         // pixel, the grid's stride at least 2) and in the room it leaves the refined samples' (dl_refined_at)
         let ntile = res.x.div_ceil(8) as u64 * res.y.div_ceil(8) as u64;
         let nfac = 2 * res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
-        let scratch = (3 * npx + 4 * nquad + TILE_N * ntile + nfac + 1) * 16;
+        let scratch = (2 * npx + 5 * nquad + TILE_N * ntile + nfac + 1) * 16;
         // one buffer and one binding (main.rs device_limits: the adapter's buffer sizes)
         let lim = device.limits();
         let cap = lim.max_buffer_size.min(lim.max_storage_buffer_binding_size);
@@ -495,27 +471,24 @@ impl ViewPasses {
         let raw = storage_zeroed(device, "view samples", npx * 16);
         // LTC LUTs for rectangle-light highlights (view.wgsl ltc_lut)
         let ltc = storage_init(device, "ltc luts", &ltc_luts());
-        let mk = |u: &wgpu::Buffer| {
-            bind_group_skip(
-                device,
-                "view",
-                &self.view_layout,
-                &[
-                    wgpu::BindingResource::TextureView(view),
-                    hist.as_entire_binding(), // 1: unused (skipped)
-                    u.as_entire_binding(),
-                    hist.as_entire_binding(),
-                    hist.as_entire_binding(), // 4: unused (skipped)
-                    wgpu::BindingResource::TextureView(&gbuf.views[0]),
-                    wgpu::BindingResource::TextureView(&gbuf.views[1]),
-                    wgpu::BindingResource::TextureView(&gbuf.views[2]),
-                    raw.as_entire_binding(),
-                    ltc.as_entire_binding(),
-                ],
-                &[1, 4],
-            )
-        };
-        let bg_view = [mk(&self.view_u), mk(&self.view_u)];
+        let bg_view = bind_group_skip(
+            device,
+            "view",
+            &self.view_layout,
+            &[
+                wgpu::BindingResource::TextureView(view),
+                hist.as_entire_binding(), // 1: unused (skipped)
+                self.view_u.as_entire_binding(),
+                hist.as_entire_binding(),
+                hist.as_entire_binding(), // 4: unused (skipped)
+                wgpu::BindingResource::TextureView(&gbuf.views[0]),
+                wgpu::BindingResource::TextureView(&gbuf.views[1]),
+                wgpu::BindingResource::TextureView(&gbuf.views[2]),
+                raw.as_entire_binding(),
+                ltc.as_entire_binding(),
+            ],
+            &[1, 4],
+        );
         // the refined cells: their number, the workgroups, then two words each (at most the cells of a grid of stride 2)
         let edges = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shadow edges"),
@@ -559,7 +532,6 @@ impl ViewPasses {
         });
         let shade = |u: &wgpu::Buffer| bind_group(device, "view hits", &solver.hit.layout, &[u.as_entire_binding(), hit_buf.as_entire_binding(), hist.as_entire_binding(), lists.as_entire_binding()]);
         let (bg_near_hits, bg_lobe_hits) = (shade(&self.near_hit_u), shade(&self.lobe_hit_u));
-        self.prev = None;
         let bg_overlay = solver
             .cascades
             .iter()
@@ -615,7 +587,7 @@ impl ViewPasses {
                         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(&tl) });
                         pass.set_pipeline(&pipe);
                         pass.set_bind_group(0, &solver.g0, &[]);
-                        pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
+                        pass.set_bind_group(1, &t.bg_view, &[]);
                         pass.dispatch_workgroups(n[0], n[1], 1);
                     }
                 }
@@ -625,9 +597,11 @@ impl ViewPasses {
             let b = self.view_b;
             let Some((pipe, dl, sp, fill)) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b, self.view_key.2)) else { return };
             let (Some(pipe), Some(dl), Some(fill), Some(shade), Some(sum)) = (pipe.get(), dl.get(), fill.get(), solver.hit.pipe.get(), solver.hit.sum.get()) else { return };
-            // the near trace (view.wgsl near_main) at its grid's pixels of this frame's G-buffer; the view pass reads it
+            // the near trace (view.wgsl near_main) at its grid's pixels of this frame's G-buffer, its hits' light, and the
+            // filter of its points (near_filter_main), which the view pass reads
             if f.near == 1 {
-                let Some(near) = self.near_pipe.get(&(f.primary, b)).and_then(Pipe::get) else { return };
+                let Some([near, filter]) = self.near_pipe.get(&(f.primary, b)) else { return };
+                let (Some(near), Some(filter)) = (near.get(), filter.get()) else { return };
                 let (_, g) = near_grid(t.res, f.near_points);
                 let points = points_list(g[0] * g[1] * f.near_rays.clamp(1, 16));
                 for at in [0, points] {
@@ -642,6 +616,13 @@ impl ViewPasses {
                 drop(pass);
                 let label = if b { "near trace hits B" } else { "near trace hits" };
                 solver.hit.run(enc, timer, label, &solver.g0, &t.bg_near_hits, &t.lists, &[(&shade, 0), (&sum, points)]);
+                serial_barrier(enc);
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near filter"), timestamp_writes: timer.writes(if b { "near filter B" } else { "near filter" }) });
+                pass.set_pipeline(&filter);
+                pass.set_bind_group(0, &solver.g0, &[]);
+                pass.set_bind_group(1, &t.bg_trace, &[]);
+                pass.dispatch_workgroups(g[0].div_ceil(8), g[1].div_ceil(8), 1);
+                drop(pass);
             }
             // the quarter-rate reflections (view.wgsl spec_main) on the G-buffer, before the view pass reads them
             if let (2, Some(sp)) = (f.primary, sp.as_ref().and_then(Pipe::get)) {
@@ -673,7 +654,7 @@ impl ViewPasses {
                     passes.push(("shadow edges", find, &t.bg_edge, marched));
                     passes.push(("edge shadows", &dl, &t.bg_edge, [0; 3]));
                 }
-                passes.push(("direct light fill", &fill, &t.bg_view[self.cur], every));
+                passes.push(("direct light fill", &fill, &t.bg_view, every));
                 for (label, pipe, bg, n) in passes {
                     if n[0] == 0 { enc.copy_buffer_to_buffer(&t.edges, 4, &t.edge_args, 0, 12); }
                     serial_barrier(enc);
@@ -690,7 +671,7 @@ impl ViewPasses {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("view"), timestamp_writes: timer.writes(if b { "view B" } else { "view" }) });
             pass.set_pipeline(&pipe);
             pass.set_bind_group(0, &solver.g0, &[]);
-            pass.set_bind_group(1, &t.bg_view[self.cur], &[]);
+            pass.set_bind_group(1, &t.bg_view, &[]);
             let wg = if b { self.view_ab.as_ref().unwrap().1 } else { self.view_wg };
             pass.dispatch_workgroups(t.res.x.div_ceil(wg.0), t.res.y.div_ceil(wg.1), 1);
         }
@@ -737,9 +718,6 @@ const SWAY_TURN: f32 = 0.6;
 const SWAY_SLIDE: f32 = 1.0;
 
 /// UI toggles (the checkboxes/sliders of index.html) and orbit camera.
-/// near-field history length (frames) by default; the neighbourhood clamp in near_indirect keeps it from ghosting
-pub const NEAR_HIST_DEFAULT: u32 = 31;
-
 #[derive(Resource)]
 pub struct Controls {
     pub light_on: bool,
@@ -775,10 +753,8 @@ pub struct Controls {
     pub near_rays: u32,
     /// the near trace's points per frame (setting contactDetail: CONTACT_DETAIL)
     pub near_points: u32,
-    /// master temporal switch (UI: Temporal reuse, key T): off = every frame from scratch, no history anywhere
+    /// master temporal switch (UI: Temporal reuse, key T): off = no cascade blend, every frame from scratch
     pub history: bool,
-    /// near-field history length in frames (1..31; ignored when `history` is off)
-    pub near_hist: u32,
     /// primary visibility: 0 exact (or raster for mesh scenes), 1 sdf
     pub primary_sdf: bool,
     /// camera-relative LOD (settings lod/lodPx/lodRR/lodRate/lodHit)
@@ -870,7 +846,7 @@ const LOBE_HITS: u32 = 3;
 /// view.wgsl spec_at's first element in the view scratch
 fn spec_at(res: UVec2) -> u64 {
     let n = |d: u32| res.x.div_ceil(d) as u64 * res.y.div_ceil(d) as u64;
-    3 * res.x as u64 * res.y as u64 + 2 * n(2) + TILE_N * n(8)
+    2 * res.x as u64 * res.y as u64 + 3 * n(2) + TILE_N * n(8)
 }
 
 pub const DEBUG_KEYS: [&str; 9] = ["", "irr", "light", "direct", "spec", "pnormal", "count", "normal", "nearocc"];
@@ -894,7 +870,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res:
         "rooms": crate::scenes::camera_presets().iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_points).map_or("", |q| q.0), "history": c.history, "nearHist": c.near_hist,
+            "direct": c.direct, "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_points).map_or("", |q| q.0), "history": c.history,
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodRR": c.lod_rr, "lodVis": c.lod_vis,
             "lodRate": c.lod_rate, "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "giQuality": crate::solver::GI_QUALITY.iter().find(|q| q.1 == c.gi_work).map_or("high", |q| q.0),
@@ -937,7 +913,6 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "history" => c.history = b(),
         // furnace (scenes/furnace.rs): surface albedo (emission follows, so the exact radiance stays 2)
         "furnaceAlbedo" | "furnace-albedo" => match f() { Some(x) => crate::scenes::furnace::set_albedo(x), None => return false },
-        "nearHist" | "near-hist" => match u() { Some(x) => c.near_hist = x.clamp(1, 31), None => return false },
         "primary" => c.primary_sdf = v == "sdf",
         "lod" => c.lod = b(),
         "lodPx" | "lod-px" => match f() { Some(x) => c.lod_px = x.max(0.5), None => return false },
@@ -1210,7 +1185,7 @@ pub struct CliOpts {
     pub diff_scale: Option<f32>,
     pub split: Option<f32>,
     pub freeze_time: Option<f64>,
-    /// ghost test (--ghost cam|light:<prefix>): step response of the near-field history, see ghost_test
+    /// ghost test (--ghost cam|light:<prefix>): step response of the picture, see ghost_test
     pub ghost: Option<String>,
     /// benchmark: run the camera path for this many seconds, print the summary and exit
     pub bench: Option<f32>,
@@ -1345,7 +1320,6 @@ impl Controls {
             near_rays: o.near_rays.unwrap_or(4),
             near_points: CONTACT_DETAIL[0].1,
             history: true,
-            near_hist: NEAR_HIST_DEFAULT,
             primary_sdf: o.primary_sdf,
             lod: o.lod.unwrap_or(true),
             lod_px: o.lod_px.unwrap_or(PROBE_PX),
@@ -1690,9 +1664,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.time_ms = time_ms;
     f.light_on = c.light_on;
     f.bounce = c.bounce;
-    // temporal off: no history anywhere (the cascade blend too)
     f.temporal = if c.history { c.temporal } else { 0.0 };
-    f.history = c.history;
     f.direct = c.direct;
     f.gi = c.gi;
     f.textures = c.textures;
@@ -1710,7 +1682,6 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.near_rays = c.near_rays;
     f.near_points = c.near_points;
     f.near_dist = 1.0;
-    f.near_hist = c.near_hist;
     f.near_lv = 1;
     f.primary = c.primary(&cfg);
     f.lod = c.lod;
@@ -1776,10 +1747,9 @@ fn hud(
         s += &format!("SHADER ERROR (last good pipeline kept; details in the terminal)\n{e}\n\n");
     }
     s += &format!(
-        "[T] temporal {} (blend {:.2}, near {} fr)  [B] bounce {}\n[L] light {}  [D] direct {}  [V] GI {}  [F] freeze {}  [R] refl {}\n[N] near {}  [M] {} rays  [K] primary {}\n[O] LOD {} {:.1} px  [J] rate {}^i  [U] mover probes {}\n[G] view {}  [C] cam {}  [Z] time {}\n[X] {} [Y] diff {} [,/.] {:.2}\n[P/1-{}] probes {}  [ / ] expo {:.2}  [H] hud\n",
+        "[T] temporal {} (blend {:.2})  [B] bounce {}\n[L] light {}  [D] direct {}  [V] GI {}  [F] freeze {}  [R] refl {}\n[N] near {}  [M] {} rays  [K] primary {}\n[O] LOD {} {:.1} px  [J] rate {}^i  [U] mover probes {}\n[G] view {}  [C] cam {}  [Z] time {}\n[X] {} [Y] diff {} [,/.] {:.2}\n[P/1-{}] probes {}  [ / ] expo {:.2}  [H] hud\n",
         on(c.history),
         c.temporal,
-        c.near_hist,
         on(c.bounce),
         on(c.light_on),
         on(c.direct),

@@ -51,7 +51,8 @@ the slab's depth, still going on to coarser levels. Every other empty brick keep
 bounds are the mesh's grown by the slab's depth.
 A pixel whose offset point reads inside the field lies on a sheet's back (more than a quarter voxel deep) or on a
 widened thin solid's face, so its field lookups start the slab's depth, or that depth, farther out (`sdf_clip.wgsl`
-`shell_lift`, `view.wgsl` `px_bias`). Each ray sample reads a dense grid of the static distance at every fourth
+`shell_lift`, `view.wgsl` `px_bias`). If the point the slab's depth farther out is inside as well, the solid is another
+one resting on the surface, not a slab, and the lookups stay at the offset point. Each ray sample reads a dense grid of the static distance at every fourth
 voxel (less its interpolation error, a bound) together with its brick's page, and steps on the larger bound: the
 dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. A brick's static part
 (the union's distance at its centre and its dense samples) is filled whole (clip_static.rs), in blocks of 4³ bricks: a
@@ -305,8 +306,7 @@ its own normal, scaled to the pixel normal by the ratio of its L1-SH irradiance 
 the probe weights of the irradiance lookup. Each of the N cosine rays that hits within t_k replaces the merged
 radiance in its direction with the hit's, so one interval partition is counted once. The merged radiance the hits
 remove is capped at U: they sample part of the hemisphere U integrates, and where the probes' normals differ from the
-pixel's (a corner) U's L1-SH transfer can read below the hits' texels. U is evaluated per pixel
-without noise; only the contact term is stochastic and reprojected. Where the level-k probes facing the pixel carry
+pixel's (a corner) U's L1-SH transfer can read below the hits' texels. Where the level-k probes facing the pixel carry
 under a tenth of the trilinear weight of the cell's probes (an outward face whose cell's probes all face elsewhere,
 a contact cell whose probes sit under an object), U and the hits' merged radiance fade to the probes in front of
 the surface, by trilinear weight; with none
@@ -314,31 +314,39 @@ there (a face over open space) the radiance beyond t_k is 0. A hit is shaded wit
 meets, as a specular hit is (`hit_id`, below): in the gap under a resting object, narrower than a voxel, the field's
 nearest-voxel material switches between the object's and the floor's in voxel-sized blocks, which the hits would
 carry into the contact shadow as tinted patches. Rays start where the distance field is at least twice
-the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. The solver traces [0, start) for coarse probes too (Coarse probes' near fields, below). The rays run
+the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. Where it lies inside
+another solid, the gap between the two is narrower than the offset (half a voxel), and neither the field nor the probes
+resolve the light in it: E is scaled by 1 − o·min(d / b, 1), with d the point's depth in the solid, b the offset and o =
+max(−∇d·n, 0) how squarely the solid faces the surface. So it falls to 0 where the two touch, and a wall beside the
+surface (o = 0) leaves it as it is. The solver traces [0, start) for coarse probes too (Coarse probes' near fields, below). The rays run
 before the view pass, from this frame's G-buffer, at a fixed number of points per frame whatever the resolution and
 whatever moves (setting `contactDetail`; high, the default: 256,000; medium: 113,800): the pixels of a grid of stride
 s = max(2, √(pixels / points)), and nothing in it changes from frame to
 frame, so a still view's contact term is the same every frame. The points repeat 9 ray patterns over 3×3 tiles, together a
-stratified set of 9 times the rays. A pixel reads the 4×4 points around it through a box three cells wide centred on it
-(weights 1 − f, 1, 1, f along each axis), which weighs every pattern alike wherever the pixel lies: on one surface all
-pixels average the same directions, and no pattern shows. Only the points on its surface count (within its tangent
-plane and a pixel footprint scaled by s, normals within 37°).
-Where none is, a part narrower than the grid, it takes the nearest point within t_k that faces its way
-(normals within 60°).
+stratified set of 9 times the rays. Each point reads the level-k probes (U and the L_k its hits remove) not at its own
+place but up to half a cell away along the surface, each pattern at its own offset, or as far as a ray along the surface
+gets, so not past a wall. Normalised over the few probes that face the surface, the trilinear weights jump from cell to
+cell, and on the face between two cells they leave everything to the probes in that face, however little those face
+the surface: read in one place, that is a line along every such face on a small object, in the colour of what is
+beside it. The 9 offsets stratify a cell's extent, so their mean reads the probes through the weights spread over a cell.
 
-The contact term accumulates in a reprojected history, except at a pixel with a moving object within its trace's
-reach, at this frame's pose or the last frame's: its contact term is that frame's alone, as history describes the pose
-it was traced at, and next to a moving object would trail it (a contact shadow left where a foot was, a lit patch where
-it now is). The
-test is a lower bound on the object's distance at either pose: each mover that moved carries a bound on how far any
-of its points moved since the last frame (its sphere centre's step plus the rotation's change at its bounding
-radius), subtracted from its bounding sphere's distance.
+`near_filter_main` averages E over the points around each point by a tent 3 points wide each way (weights 1, 2, 3, 2, 1
+along each axis), and a pixel interpolates the 4 filtered points around it. A pattern comes back every third point, so
+under a tent of that width it is interpolated linearly and all patterns weigh alike everywhere: neither a pattern nor
+its places show. A narrower box that also weighs them alike holds each pattern's value over two points of every three
+and shows a contact shadow's edge as steps. Only the points on the same surface count (within its tangent
+plane and a pixel footprint scaled by s, fading out to nothing at normals 37° apart), and each by the share of its trilinear weight whose probes
+face the surface plus 0.05, so that a contact shadow whose points have no such probes blends into the light beside it; a point without probes on the surface's side adds nothing to E and lowers its coverage (E9). Where no point is on the pixel's surface, a part narrower than the grid, it takes the nearest within
+t_k that faces its way (normals within 60°), and where there is none the probes' irradiance.
+
+E is the frame's own: every pattern's part is in each pixel's average, so nothing is left for a history to average, and
+a contact shadow neither trails what casts it nor lags the light.
 
 - **E6, estimator noise.** The contact term is an average over 9 N fixed directions (36 at the default 4 rays per point):
-  the edge of a near occluder's shadow has that many faint steps. Beside an edge, where some of the box's points lie on
-  another surface, the patterns no longer weigh alike and a trace of the 3 s pixel tile can show; history averages it as
-  the view moves, trading it for lag (E7), and next to a moving object it stays.
-- **E6b, contact blur.** The box spreads the contact term over 3 s pixels of its surface: a contact shadow is that much
+  the edge of a near occluder's shadow has that many faint steps, each a ramp 6 s pixels wide. Beside an edge, where some of the tent's points lie on
+  another surface, the patterns no longer weigh alike and a trace of the 3 s pixel tile can show.
+- **E6b, contact blur.** The tent and the interpolation spread the estimate over up to 6 s pixels of its surface (a
+  standard deviation of 1.2 s): a contact shadow is that much
   wider, and lighter at its line, than the traced one (s = 2 at 1280×800; medium: 3).
 
 ### Coarse probes' near fields
@@ -478,10 +486,9 @@ takes little longer than one over the longest rays. Only the sum over a texel's 
   the texel's own, blends into the history and accounts the slices' changes, with no field reads.
 A slice both in the work list and in a wake list runs once, from the work list if its cell is new. A full update runs in chunks of 2^19
 texels, each through the three kernels, parents' texels first. A wake list's length is known on the GPU alone; its
-workgroups are dispatched for the most it may run, and those past its end stop at once. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
-clip.
+workgroups are dispatched for the most it may run, and those past its end stop at once. Bounces arrive one per frame.
 
-- **E7, temporal lag.** After a change, stale probes and history delay convergence. The step response is
+- **E7, temporal lag.** After a change, stale probes delay convergence. The step response is
   measured with `--ghost` and `tools/converge.py`.
 
 ## Antialiasing
@@ -506,7 +513,7 @@ alternates between the two surfaces, so a depth test would restart exactly the p
 image.
 
 TAA is antialiasing only. The GI estimate feeds it already denoised and fixed in time: probes are per-pixel
-noise-free, and the near field's contact term is traced in fixed patterns, with its own reprojected
+noise-free, and the near field is traced in fixed patterns, with its own reprojected
 history and clip (E6). Debug views show the samples without TAA.
 The reference traces each pixel with positions uniform over its area (the same box filter; Cycles references use a
 box filter of width 1), and `tools/qgate.py` compares RC and reference over the same footprint: the RC image
