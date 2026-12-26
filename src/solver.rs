@@ -657,6 +657,9 @@ pub struct Solver {
     batch: Batch,
     at: usize,
     ready: Option<Batch>,
+    /// the finished batch's writes on their way to the GPU (`stage`), and how many bytes of them are there
+    stage_buf: Option<wgpu::Buffer>,
+    staged: usize,
     /// for the next job: ring updates, read-back marks, where the moving objects were
     ring_updates: Vec<crate::rings::RingUpdate>,
     marks: Option<Vec<u32>>,
@@ -1199,6 +1202,8 @@ impl Solver {
             batch: Batch::default(),
             at: 0,
             ready: None,
+            stage_buf: None,
+            staged: 0,
             slice: Default::default(),
             sliced: 0.0,
             ring_updates: vec![],
@@ -1239,15 +1244,19 @@ impl Solver {
         self.job_frames += 1;
         let t0 = bevy::platform::time::Instant::now();
         if let Some((state, batch)) = if sync { self.job.finish() } else { self.job.poll(self.slice.ms) } {
-            self.took = self.job_frames;
-            self.cpu_ms.extend([("job time", batch.ms), ("job frames", self.took as f64)]);
+            // (with the frames its writes take to upload)
+            self.took = self.job_frames + batch.writes.data.len().div_ceil(self.slice.upload()).saturating_sub(1);
+            self.cpu_ms.extend([("job time", batch.ms), ("job frames", self.job_frames as f64), ("batch KB", batch.writes.data.len() as f64 / 1024.0), ("batch copies", batch.writes.copies.len() as f64)]);
             self.cpu_ms.extend(["job rings", "job active", "job marks", "job moved", "job lists"].into_iter().zip(batch.parts));
-            (self.state, self.ready) = (Some(state), Some(batch));
+            (self.state, self.ready, self.staged) = (Some(state), Some(batch), 0);
         }
         self.sliced = t0.elapsed().as_secs_f64() * 1e3;
         self.cpu_ms.push(("job slice", self.sliced));
         let spent = self.at >= self.batch.lists.len();
-        self.start = self.state.is_some() && if sync { spent && self.ready.is_none() } else { spent || self.ready.is_none() };
+        self.start = self.state.is_some() && if sync { spent && self.ready.is_none() } else {
+            // (a finished batch in the way is applied this frame)
+            self.ready.as_ref().is_none_or(|b| spent && self.staged.saturating_add(self.slice.upload()) >= b.writes.data.len())
+        };
         let (cam, texels) = (Vec3::from_array(cam), work as u64 / 2);
         let t0 = bevy::platform::time::Instant::now();
         if sync {
@@ -1296,7 +1305,28 @@ impl Solver {
         });
     }
 
-    /// A finished batch: its ring updates go to the GPU, and its lists are next.
+    /// Uploads this frame's part (`Slice::upload`; `all`: the rest) of the finished batch's writes to a buffer of their own, from which
+    /// `apply` copies them into place. Returns whether all are there.
+    fn stage(&mut self, device: &wgpu::Device, uploads: &mut crate::gpu_util::Uploads, all: bool) -> bool {
+        let Some(b) = &self.ready else { return false };
+        let data = &b.writes.data;
+        if self.staged < data.len() {
+            if self.staged == 0 && self.stage_buf.as_ref().is_none_or(|s| s.size() < data.len() as u64) {
+                self.stage_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("batch writes"),
+                    size: data.len().next_power_of_two() as u64,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            }
+            let end = if all { data.len() } else { data.len().min(self.staged.saturating_add(self.slice.upload())) };
+            uploads.write_buffer(self.stage_buf.as_ref().unwrap(), self.staged as u64, &data[self.staged..end]);
+            self.staged = end;
+        }
+        self.staged >= data.len()
+    }
+
+    /// A finished batch, its writes staged: its ring updates go into place, and its lists are next.
     fn apply(&mut self, uploads: &mut crate::gpu_util::Uploads, b: Batch) {
         for (dst, at, r) in &b.writes.copies {
             let buf = match *dst {
@@ -1305,7 +1335,7 @@ impl Solver {
                 Dst::Index => &self.need,
                 Dst::Links => &self.par,
             };
-            uploads.write_buffer(buf, *at, &b.writes.data[r.clone()]);
+            uploads.copy(self.stage_buf.as_ref().unwrap(), r.start as u64, buf, *at, r.len() as u64);
         }
         for &(e, m, t, (lo, hi)) in &b.writes.windows {
             self.lx.d[e] = [m.x, m.y, m.z, 0.0];
@@ -1336,7 +1366,7 @@ impl Solver {
     /// field of every coarse probe: a coarse probe's irradiance covers [0, start) only through it (near_field.wgsl),
     /// and lookups read coarse levels with LOD off too (the irradiance fallback). Uploads the work list and per-pass
     /// uniforms.
-    pub fn prepare(&mut self, uploads: &mut crate::gpu_util::Uploads, bounce: bool, light_on: bool, lp: &LodParams, sync: bool) {
+    pub fn prepare(&mut self, device: &wgpu::Device, uploads: &mut crate::gpu_util::Uploads, bounce: bool, light_on: bool, lp: &LodParams, sync: bool) {
         let nl = self.cascades.len();
         let want = lp.on && nl > 1;
         let key = (bounce, light_on);
@@ -1360,9 +1390,9 @@ impl Solver {
         if sync && self.start {
             self.start_job(lp, 0, !is_full as usize);
             let (state, batch) = self.job.finish().unwrap();
-            (self.state, self.ready) = (Some(state), Some(batch));
+            (self.state, self.ready, self.staged) = (Some(state), Some(batch), 0);
         }
-        if self.at >= self.batch.lists.len() {
+        if self.stage(device, uploads, sync) && self.at >= self.batch.lists.len() {
             if let Some(b) = self.ready.take() {
                 self.cpu_ms.push(("batch age", self.asked.elapsed().as_secs_f64() * 1e3));
                 self.apply(uploads, b);
@@ -1852,29 +1882,33 @@ mod tests {
     }
 
     /// The hand-over between jobs and frames (`follow_rings`, `prepare`) with LOD off for a while during jobs that take
-    /// several frames: a list's number is never given out twice, no list runs before its number's frame, and the cells
-    /// a batch brings are traced in the frame that applies it.
+    /// several frames, and batches whose writes take several to upload (`stage`): a list's number is never given out
+    /// twice, no list runs before its number's frame, no batch takes the place of one not applied yet, and the cells a
+    /// batch brings are traced in the frame that applies it.
     #[test]
     fn lod_goes_off_and_on_during_jobs() {
         use crate::probe_job::{tests::{order, state}, Batch, State, MAX_LISTS};
-        // `takes`: the frames a job takes; LOD is off for `off` frames from frame `from` on
-        let run = |takes: usize, from: usize, off: usize| {
-            let what = format!("jobs of {takes} frames, LOD off in frames {from}..{}", from + off);
+        // `takes`: the frames a job takes, `parts`: those its batch uploads in; LOD is off for `off` frames from frame
+        // `from` on
+        let run = |takes: usize, parts: usize, from: usize, off: usize| {
+            let what = format!("jobs of {takes} frames, uploads of {parts}, LOD off in frames {from}..{}", from + off);
             let mut turns = super::Turns::default();
             let (mut batch, mut at, mut ready): (Batch, usize, Option<Batch>) = (Batch::default(), 0, None);
             let mut idle: Option<Box<State>> = Some(state());
             let mut job: Option<(usize, Box<State>, Batch)> = None;
-            let (mut took, mut given) = (0, 0);
-            for f in 0..from + off + 6 * takes {
+            let (mut took, mut given, mut staged) = (0, 0, 0);
+            for f in 0..from + off + 6 * (takes + parts) {
                 let (want, key) = (!(from..from + off).contains(&f), (f / 11 % 2 == 0, true));
                 // follow_rings
                 if let Some((_, s, b)) = job.take_if(|j| f >= j.0) {
-                    (idle, ready, took) = (Some(s), Some(b), takes);
+                    assert!(ready.is_none(), "{what}: frame {f} drops a batch");
+                    (idle, ready, took, staged) = (Some(s), Some(b), takes + parts - 1, 0);
                 }
-                let start = idle.is_some() && (at >= batch.lists.len() || ready.is_none());
+                let start = idle.is_some() && ready.as_ref().is_none_or(|_| at >= batch.lists.len() && staged + 1 >= parts);
                 // prepare
                 let mut brought = false;
-                if at >= batch.lists.len() {
+                staged += ready.is_some() as usize;
+                if staged >= parts && at >= batch.lists.len() {
                     if let Some(b) = ready.take() {
                         (batch, at, brought) = (b, 0, true);
                         turns.applied(batch.lists.len());
@@ -1915,8 +1949,11 @@ mod tests {
             }
         };
         for takes in 1..=6 {
-            for from in 3 * takes..5 * takes {
-                (1..=2 * takes + 1).for_each(|off| run(takes, from, off));
+            for parts in 1..=4 {
+                let turn = takes + parts - 1;
+                for from in 3 * turn..5 * turn {
+                    (1..=2 * turn + 1).for_each(|off| run(takes, parts, from, off));
+                }
             }
         }
     }
