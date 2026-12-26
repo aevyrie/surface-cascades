@@ -323,7 +323,9 @@ Netlify publishes that branch as is.
   in-canvas HUD is a switch in the Debug group.
 - **GI off** (`gi=0`, key V): final shading without indirect light (probes, near field, reflections), only direct
   light and emission; the probes keep updating, so turning it back on is immediate.
-- **Scripting.** `window.rc.set(key, value)`, `rc.state()` (JSON), `rc.catalog()`.
+- **Scripting.** `window.rc.set(key, value)`, `rc.state()` (JSON), `rc.catalog()`; `rc.lit()` tells
+  whether the scene picked last is on the screen with its lighting (while it loads: the scene before it, then its own
+  surfaces in even light).
 - **Headless screenshots.** `node web/shot.mjs '<query>' out.png [seconds]` drives headless Chrome over DevTools.
 - **Limits.** 10 storage buffers per shader stage (group 0 is packed to fit, natively too); no threads (probe
   placement is single-threaded); no filesystem (no bench, shots or dumps); browser shader checks cost about
