@@ -5,7 +5,7 @@
 struct ViewU {
   near: vec4u,       // mode (0 off, 1 trace, 2 SDF AO), rays, level, -
   near_dist: vec4f,  // x = near distance factor, y = the near trace's grid stride in pixels, zw = its columns and rows
-  jit: vec4f,        // xy: this frame's sub-pixel offset of the primary rays (TAA, taa.rs), in pixels
+  jit: vec4f,        // xy: this frame's sub-pixel offset of the primary rays (TAA, taa.rs), in pixels; z: 1 where TAA makes the image
   dl: vec4f,         // shadow quality (viewer.rs SHADOW_QUALITY): x the weak-light share DL_WEAK, y the grid stride (dl_main),
                      // z the tiles' stride (tile_at)
 }
@@ -20,8 +20,9 @@ struct ViewU {
 @group(1) @binding(5) var gb_pos: texture_2d<f32>;
 @group(1) @binding(6) var gb_nrm: texture_2d<f32>;
 @group(1) @binding(7) var gb_alb: texture_2d<f32>;
-// linear radiance at the jittered sample (TAA input), w = depth
-@group(1) @binding(8) var<storage, read_write> hdr: array<vec4f>;
+// linear radiance at the jittered sample (TAA's and the glare's input), w = depth
+@group(1) @binding(8) var samples: texture_storage_2d<rgba16float, write>;
+const SAMPLE_MAX: f32 = 6e4;   // below the largest half float
 // The hits of the near trace, then of the quarter-rate reflections, which hit_shade.wgsl shades and adds, times their
 // weights, to the point's result in hist. Per grid point, compacted:
 // - near_main's near_hits() vec4s: per 4 hits their weights, then each one's (point, packed ray direction);
@@ -681,8 +682,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (DL_PASS && hit.ok) { g_dl_e = hist[di].rgb; g_dl_s = hist[npx() + di].rgb; }
   if (!hit.ok) {
     let cs = select(vec3f(.05, 0., .05), sky(rd), DBG == 0u);
-    textureStore(out_tex, pix, vec4f(tonemap(cs), 1.));
-    hdr[di] = vec4f(cs, 1e9);   // w = view depth (overlay depth test)
+    if (vu.jit.z == 0.) { textureStore(out_tex, pix, vec4f(tonemap(cs), 1.)); }
+    textureStore(samples, pix, vec4f(min(cs, vec3f(SAMPLE_MAX)), SAMPLE_MAX));
     return;
   }
   let p = hit.p; let n = hit.n; let m = vec2f(0., hit.id); let t = length(p - eye);
@@ -712,8 +713,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     default: { c = shade(p, rd, n, m.y, &sp); }
   }
   if (SH_COUNT) { c = g_sh_stat.xyz; c.z += 1e4 * g_sh_stat.w; textureStore(out_tex, pix, vec4f(g_sh_stat)); }
-  else { textureStore(out_tex, pix, vec4f(tonemap(c), 1.)); }
-  hdr[di] = vec4f(c, t);   // w = view depth (overlay depth test)
+  else if (vu.jit.z == 0.) { textureStore(out_tex, pix, vec4f(tonemap(c), 1.)); }
+  textureStore(samples, pix, min(vec4f(c, t), vec4f(SAMPLE_MAX)));
 }
 
 // The picture until the page's shaders have compiled (web; viewer.rs encode_start): the raster G-buffer's colours under
