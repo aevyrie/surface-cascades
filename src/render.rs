@@ -321,7 +321,7 @@ fn prepare_gi(
             work: f.gi_work,
         };
         let t0 = Instant::now();
-        gi.solver.prepare(&mut gi.uploads, f.bounce, f.light_on, &lp, !budgeted);
+        gi.solver.prepare(wdev, &mut gi.uploads, f.bounce, f.light_on, &lp, !budgeted);
         for (label, ms) in std::mem::take(&mut gi.solver.cpu_ms) {
             gi.timer.cpu(label, ms);
         }
