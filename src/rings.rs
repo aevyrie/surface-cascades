@@ -23,10 +23,11 @@
 //! (`RingSet::track`) and publishes what it changed in bounded parts (`RingUpdate`): each is complete in itself, its cell
 //! index, probes and links agreeing once it is applied whole, so the frame draws with the probes it has and the coarser
 //! levels answer where finer ones are still to come. For a camera the job goes through the levels, the coarsest
-//! first: it moves the level's window, gives slots to cells it already knows, then snaps those the view reads, the chunks
-//! nearest the view first. A finer level keeps its old window until its turn, so after a jump the light comes back from
-//! the coarse levels on while the old place's slots are still being freed. What lies behind the view follows. A newer
-//! camera takes over between two rounds of snapping; a cell that leaves its window before its turn is never snapped.
+//! first: it moves the level's window, gives slots to cells it already knows, then snaps the rest, the chunks nearest the
+//! view first; what a view-limited level (below) has out of its slots' reach waits for every level's other cells. A finer
+//! level keeps its old window until its turn, so after a jump the light comes back from the coarse levels on while the old
+//! place's slots are still being freed. A newer camera takes over between two rounds of snapping; a cell that leaves its
+//! window before its turn is never snapped.
 //!
 //! View-limited entries: a level whose intervals end inside its stack's selection box (l0·(2^(k+1) − 1) ≤ K·sb)
 //! only gathers light from within the ring, which in-view probes trace in every direction themselves. Its window keeps
@@ -1351,8 +1352,13 @@ impl Io {
     }
     /// Whether a newer request arrived (or none will: the other side is gone).
     fn overtaken(&mut self) -> bool {
-        if let Some((requests, _)) = &self.link {
-            self.newer = requests.try_iter().last().or(self.newer.take());
+        use std::sync::mpsc::TryRecvError;
+        while let Some((requests, _)) = self.link.as_ref().filter(|_| !self.closed) {
+            match requests.try_recv() {
+                Ok(r) => self.newer = Some(r),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => self.closed = true,
+            }
         }
         self.closed || self.newer.is_some()
     }
@@ -1370,7 +1376,7 @@ impl Io {
                 Err(TryRecvError::Disconnected) => return None,
             }
         }
-        self.newer.take()
+        self.newer.take().filter(|_| !self.closed)
     }
     /// Sends m once there is room for it.
     async fn send(&mut self, mut m: Message) {
@@ -1881,5 +1887,48 @@ mod tests {
         for (e, (have, want)) in probes(&c).iter().zip(probes(&fresh)).enumerate() {
             assert!(want.iter().all(|p| have.binary_search(p).is_ok()), "entry {e}");
         }
+    }
+
+    /// A job whose other side is dropped ends within a round of snapping, also where it has nothing to send.
+    #[test]
+    fn a_dropped_job_ends_mid_track() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        use std::sync::Arc;
+        let bounds = Bounds { min: Vec3::ZERO, size: Vec3::new(40.0, 4.0, 40.0) };
+        let cfg = ProbeConfig { s0: 0.25, levels: 3, ..Default::default() };
+        let (from, to) = (Vec3::new(5.0, 1.0, 5.0), Vec3::new(35.0, 1.0, 33.0));
+        let new = || RingSet::new(&Geometry::field(Box::new(|p: Vec3| p.y - 0.3)), &bounds, &cfg, from, 32.0, None);
+        // no surface at all where the rings go: no probes, so no updates
+        let all = Arc::new(AtomicUsize::new(0));
+        let count = all.clone();
+        track(&mut new(), &Geometry::field(Box::new(move |_: Vec3| { count.fetch_add(1, SeqCst); 1e3 })), to, None);
+        // (looked up, reached: the job is in the middle of its first round, where it waits until the drop)
+        let (seen, reached, gone) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let sdf = {
+            let (seen, reached, gone) = (seen.clone(), reached.clone(), gone.clone());
+            move |_: Vec3| {
+                seen.fetch_add(1, SeqCst);
+                reached.store(true, SeqCst);
+                while !gone.load(SeqCst) {
+                    std::thread::yield_now();
+                }
+                1e3
+            }
+        };
+        let mut job = RingJob::on(Job::new("test rings"), new(), Geometry::field(Box::new(sdf)), vec![]);
+        job.follow(to, None, 1 << 20);
+        // (the updates that free the old place's slots are taken as they come)
+        while !reached.load(SeqCst) {
+            job.take();
+            std::thread::yield_now();
+        }
+        drop(job);
+        gone.store(true, SeqCst);
+        // the geometry goes with the thread
+        while Arc::strong_count(&seen) > 1 {
+            std::thread::yield_now();
+        }
+        let (seen, all) = (seen.load(SeqCst), all.load(SeqCst));
+        assert!(seen <= ROUND_CHUNKS * (CHUNK as usize).pow(3) && all > 4 * seen, "{seen} of {all} lookups");
     }
 }

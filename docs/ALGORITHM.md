@@ -219,8 +219,9 @@ No frame waits for this work. The rings belong to a job (`RingJob`, job.rs) on a
 priority (lower, other programs that keep every core busy would hold back the light for seconds), with a third of the cores' number of threads (4 at most) to snap on; the web build, which has one thread, runs
 the same function for part of the time a frame has left (probe_job.rs `Slice`), and it can stop between any two cells.
 The job follows the newest camera through
-the levels, the coarsest first: it moves the level's window, gives slots to the cells it knows, then snaps, first what the
-view reads (the 8³-cell chunks nearest it first), and once every level has that, what lies behind the view. A finer level
+the levels, the coarsest first: it moves the level's window, gives slots to the cells it knows, then snaps the
+others, the 8³-cell chunks nearest the view first. Of a view-limited level (below) it leaves the chunks out of the dilated
+frustum's reach, which get no slots, until every level has the rest. A finer level
 keeps its old window until its turn, so after a jump the coarse light returns while the old place's slots are still being
 freed. A newer camera takes over after each few chunks; a cell that leaves its window before its turn is
 never snapped. What changed goes to the frame in updates of at most 4096 slots, whose new probes have at most half the

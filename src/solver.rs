@@ -406,6 +406,45 @@ pub struct CascadeGpu {
     u: CascUniform,
 }
 
+/// The numbers of the frames' lists, and which frames update in full instead.
+#[derive(Default)]
+struct Turns {
+    /// the last LOD frame's number (the contribution marks'), and the last one given to a job's list: past `stamp` while
+    /// that list is still to run
+    stamp: u32,
+    handed: u32,
+    /// (bounce, light_on) of the last full update with LOD wanted; None: the next LOD frame is a full one
+    full_key: Option<(bool, bool)>,
+}
+
+impl Turns {
+    /// Whether a frame updates everything: with LOD off, on the first LOD frame, whenever bounce or lightOn change, and
+    /// where a batch without lists is applied.
+    fn is_full(&self, want: bool, key: (bool, bool)) -> bool {
+        !want || self.full_key != Some(key)
+    }
+    /// The number of a job's first list, which runs after `left` more frames; the others count on from it.
+    fn hand(&mut self, left: u32, lists: usize) -> u32 {
+        let first = self.stamp + 1 + left;
+        if lists > 0 {
+            self.handed = first + lists as u32 - 1;
+        }
+        first
+    }
+    /// A batch with this many lists is applied. One made with LOD off has none, so nothing but a full update traces the
+    /// cells it brings.
+    fn applied(&mut self, lists: usize) {
+        if lists == 0 {
+            self.full_key = None;
+        }
+    }
+    /// LOD is off: the lists still to come do not run. The schedule has them down as run at their numbers, so later ones
+    /// count on from there.
+    fn skip(&mut self) {
+        self.stamp = self.stamp.max(self.handed);
+    }
+}
+
 pub struct Solver {
     /// shader prelude; every pass builds on it
     pub prelude: Prelude,
@@ -526,14 +565,12 @@ pub struct Solver {
     ring_updates: Vec<crate::rings::RingUpdate>,
     marks: Option<Vec<u32>>,
     trails: Trails,
-    /// the last LOD frame's number (the contribution marks'), and the newest one read back
-    stamp: u32,
+    turns: Turns,
+    /// the newest of the LOD frames' numbers read back
     newest: u32,
     /// global index of each level's first probe
     pub bases: Vec<u32>,
     plan: Plan,
-    /// (bounce, light_on) of the last full update with LOD wanted; None = LOD was off
-    full_key: Option<(bool, bool)>,
     /// the last `prepare`'s CPU sections (ms)
     pub cpu_ms: Vec<(&'static str, f64)>,
     /// frame-uniform LOD fields for this frame: (camera, R), (on, band, hit c0, -)
@@ -1068,11 +1105,10 @@ impl Solver {
             ring_updates: vec![],
             marks: None,
             trails: Trails::default(),
-            stamp: 0,
+            turns: Turns::default(),
             newest: 0,
             bases,
             plan: Plan::Full { near_all: 0 },
-            full_key: None,
             cpu_ms: vec![],
             lod_u: [[0.0; 4]; 2],
             lod_stats: Vec::new(),
@@ -1131,8 +1167,8 @@ impl Solver {
         self.cpu_ms.push(("ring slice", ms));
     }
 
-    /// Starts the next job, whose lists are for `lists` frames from the one numbered `first` on.
-    fn start_job(&mut self, lp: &LodParams, first: u32, lists: usize) {
+    /// Starts the next job, whose lists are for `lists` frames, after `left` more.
+    fn start_job(&mut self, lp: &LodParams, left: u32, lists: usize) {
         let edges = ring_edges(&self.boxes, Vec3::from_array(lp.cam));
         let nls = self.boxes.nls;
         let order = Order {
@@ -1148,7 +1184,7 @@ impl Solver {
             vis: lp.vis,
             // (the movers' probes were given their texels first)
             budget: (lp.work as u64).saturating_sub(self.movers.due),
-            stamp: first,
+            stamp: self.turns.hand(left, lists),
             lists,
             track: lp.track_age,
         };
@@ -1195,8 +1231,7 @@ impl Solver {
         (self.batch, self.at) = (b, 0);
     }
 
-    /// Decide this frame's update: a full update when LOD is off, on the first LOD frame and
-    /// whenever bounce/lightOn change; otherwise the next work list of the newest batch (probe_job.rs) or, while none
+    /// Decide this frame's update: a full update where `Turns::is_full` says so; otherwise the next work list of the newest batch (probe_job.rs) or, while none
     /// is ready, the last one's lists again (light goes on settling, and follows what moves near them). `sync`: the
     /// frame waits for a batch made of what it sees (scripted runs: the same frames on any machine). A full update ends with the near
     /// field of every coarse probe: a coarse probe's irradiance covers [0, start) only through it (near_field.wgsl),
@@ -1208,7 +1243,7 @@ impl Solver {
         let key = (bounce, light_on);
         let near_base = self.near_base;
         let full = |s: &Self| s.cascades.iter().map(|c| [c.info.n, c.info.n, c.info.n]).collect::<Vec<_>>();
-        let is_full = !want || self.full_key != Some(key);
+        let is_full = self.turns.is_full(want, key);
         let mut t = bevy::platform::time::Instant::now();
         let mut lap = || (std::mem::replace(&mut t, bevy::platform::time::Instant::now())).elapsed().as_secs_f64() * 1e3;
         if let Some(st) = self.need_rb.take() {
@@ -1221,15 +1256,10 @@ impl Solver {
             self.movers.apply_marks(&st[words + self.wake_lay.nl as usize..], self.newest);
             self.marks = Some(merge_marks(self.marks.take(), st, self.n_total));
         }
-        if is_full {
-            // (it traces everything with the objects where they are now)
-            self.trails.take();
-        } else {
-            self.trails.add(&self.fields.moved);
-        }
+        self.trails.add(&self.fields.moved);
         self.cpu_ms.push(("marks", lap()));
         if sync && self.start {
-            self.start_job(lp, self.stamp + 1, !is_full as usize);
+            self.start_job(lp, 0, !is_full as usize);
             let (state, batch) = self.job.finish().unwrap();
             (self.state, self.ready) = (Some(state), Some(batch));
         }
@@ -1237,16 +1267,23 @@ impl Solver {
             if let Some(b) = self.ready.take() {
                 self.cpu_ms.push(("batch age", self.asked.elapsed().as_secs_f64() * 1e3));
                 self.apply(uploads, b);
+                self.turns.applied(self.batch.lists.len());
             }
         }
         if !want {
             self.at = self.batch.lists.len();
+            self.turns.skip();
+        }
+        let is_full = self.turns.is_full(want, key);
+        if is_full {
+            // (it traces everything with the objects where they are now)
+            self.trails.take();
         }
         if !sync && self.start {
             // for the frames after those the lists still to run take, as many as the last job took: its successor is
             // then done when they have run
             let left = self.batch.lists.len().saturating_sub(self.at).max(!is_full as usize) as u32;
-            self.start_job(lp, self.stamp + 1 + left, if want { self.took.clamp(1, crate::probe_job::MAX_LISTS) } else { 0 });
+            self.start_job(lp, left, if want { self.took.clamp(1, crate::probe_job::MAX_LISTS) } else { 0 });
         }
         self.cpu_ms.push(("batch", lap()));
         if is_full {
@@ -1263,7 +1300,7 @@ impl Solver {
             self.write_waves(uploads, None);
             uploads.write_buffer(&self.irr_u, 0, bytemuck::bytes_of(&IrrUniform::zeroed()));
             self.plan = Plan::Full { near_all };
-            self.full_key = if want { Some(key) } else { None };
+            self.turns.full_key = want.then_some(key);
             self.lod_u = [[0.0; 4]; 2];
             self.lod_stats = full(self);
             if lp.track_age {
@@ -1271,7 +1308,7 @@ impl Solver {
             }
             return;
         }
-        self.stamp += 1;
+        self.turns.stamp += 1;
         // (none before the first batch: the full update traced everything)
         let n = self.batch.lists.len();
         let (cam, r) = if n > 0 { (self.batch.cam, self.batch.r) } else { (lp.cam, lp.r.max(0.25)) };
@@ -1295,11 +1332,11 @@ impl Solver {
         uploads.write_buffer(&self.irr_u_near, 0, bytemuck::bytes_of(&iu));
         uploads.write_buffer(&self.near_u, 0, bytemuck::cast_slice(&[w.near.0, w.near.1, near_base, 0]));
         // w: the stamp shaders write into `need` this frame (0 = don't mark)
-        let stamp = if lp.vis > 0 { self.stamp as f32 } else { 0.0 };
+        let stamp = if lp.vis > 0 { self.turns.stamp as f32 } else { 0.0 };
         self.lod_u = [[cam[0], cam[1], cam[2], r], [1.0, 0.25, lp.hit_c0 as u32 as f32, stamp]];
         // the wake slot this frame runs (cascade.wgsl: stamp % WAKE_SLOTS), its lists and counters for the passes
         // that read them
-        let wake = (lp.vis > 0).then(|| self.stamp % WAKE_SLOTS);
+        let wake = (lp.vis > 0).then(|| self.turns.stamp % WAKE_SLOTS);
         if let Some(slot) = wake {
             let wl = self.wake_lay;
             let (lists, nl) = (wl.list(slot), wl.nl);
@@ -1709,4 +1746,73 @@ mod tests {
         assert!(src.contains(&format!("const WAKE_SLOTS: u32 = {}u;", super::WAKE_SLOTS)));
     }
 
+    /// The hand-over between jobs and frames (`follow_rings`, `prepare`) with LOD off for a while during jobs that take
+    /// several frames: a list's number is never given out twice, no list runs before its number's frame, and the cells
+    /// a batch brings are traced in the frame that applies it.
+    #[test]
+    fn lod_goes_off_and_on_during_jobs() {
+        use crate::probe_job::{tests::{order, state}, Batch, State, MAX_LISTS};
+        // `takes`: the frames a job takes; LOD is off for `off` frames from frame `from` on
+        let run = |takes: usize, from: usize, off: usize| {
+            let what = format!("jobs of {takes} frames, LOD off in frames {from}..{}", from + off);
+            let mut turns = super::Turns::default();
+            let (mut batch, mut at, mut ready): (Batch, usize, Option<Batch>) = (Batch::default(), 0, None);
+            let mut idle: Option<Box<State>> = Some(state());
+            let mut job: Option<(usize, Box<State>, Batch)> = None;
+            let (mut took, mut given) = (0, 0);
+            for f in 0..from + off + 6 * takes {
+                let (want, key) = (!(from..from + off).contains(&f), (f / 11 % 2 == 0, true));
+                // follow_rings
+                if let Some((_, s, b)) = job.take_if(|j| f >= j.0) {
+                    (idle, ready, took) = (Some(s), Some(b), takes);
+                }
+                let start = idle.is_some() && (at >= batch.lists.len() || ready.is_none());
+                // prepare
+                let mut brought = false;
+                if at >= batch.lists.len() {
+                    if let Some(b) = ready.take() {
+                        (batch, at, brought) = (b, 0, true);
+                        turns.applied(batch.lists.len());
+                    }
+                }
+                if !want {
+                    at = batch.lists.len();
+                    turns.skip();
+                }
+                let full = turns.is_full(want, key);
+                if start {
+                    let lists = if want { took.clamp(1, MAX_LISTS) } else { 0 };
+                    let left = batch.lists.len().saturating_sub(at).max(!full as usize) as u32;
+                    let first = turns.hand(left, lists);
+                    let mut s = idle.take().unwrap();
+                    let b = bevy::tasks::block_on(s.run(order(first, lists), &crate::job::Pace::free()));
+                    for l in &b.lists {
+                        assert!(l.stamp > given, "{what}: frame {f} gives out {} after {given}", l.stamp);
+                        given = l.stamp;
+                    }
+                    job = Some((f + takes, s, b));
+                }
+                if full {
+                    turns.full_key = want.then_some(key);
+                    continue;
+                }
+                turns.stamp += 1;
+                let list = batch.lists.get(at);
+                at += 1;
+                if let Some(l) = list {
+                    assert!(l.stamp <= turns.stamp, "{what}: frame {f} is {}, its list {}", turns.stamp, l.stamp);
+                }
+                if brought {
+                    // (`order`: slots 3 and 5 of entry 0)
+                    let ran = |k: u32| list.is_some_and(|l| l.list[..l.seg[0].1 as usize].iter().any(|e| e >> 2 == k && e & 1 != 0));
+                    assert!(ran(3) && ran(5), "{what}: frame {f} brings cells and does not trace them");
+                }
+            }
+        };
+        for takes in 1..=6 {
+            for from in 3 * takes..5 * takes {
+                (1..=2 * takes + 1).for_each(|off| run(takes, from, off));
+            }
+        }
+    }
 }
