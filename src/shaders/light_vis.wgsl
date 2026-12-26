@@ -353,11 +353,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     if (vq[at + 3u] != 0u) { vis_bits(k, P, vq[at + 3u]); }
     if ((e & VP_TRACKED) != 0u) { g_need[vis_at(k, 1)] = F; }
     let m = vq[at + 2u]; if (m == 0u && !due) { return; }
-    // the marches' factors into the probe's words (a refresh's static lights marched on the static field only: ex)
+    // the marches' factors into the probe's words (a refresh's static lights marched on the static field only: ex) and
+    // straight into g_vis_in (DXC loses them through a local array copied there: the stored light would lack the sun)
     let E = select(0u, g_need[vis_at(k, VIS_STATIC)], cur);
     var ex = 0u; if ((e & VP_HELD) != 0u) { for (var i = 0u; i < S_SLOTS; i++) { if (vis_static_light(i)) { ex |= E & (1u << i); } } }
     var SM = select(0u, g_need[vis_at(k, VIS_SMASK)], cur);
-    var j = vq[at + 1u]; var fw = Words();
+    var j = vq[at + 1u];
     for (var w = 0u; w < S_WORDS; w++) {
       var v = g_need[vis_at(k, 4 + i32(w))]; var s = g_need[vis_at(k, VIS_SFAC + i32(w))];
       for (var c = 0u; c < 4u; c++) {
@@ -368,13 +369,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         if ((r & VR_CLEAR) != 0u) { ex |= b; }
       }
       g_need[vis_at(k, 4 + i32(w))] = v; g_need[vis_at(k, VIS_SFAC + i32(w))] = s;
-      set_word(&fw, w, v);
+      if (S_VEC == 1u) { g_vis_in[0][w] = v; } else { g_vis_in[w / 4u][w % 4u] = v; }
     }
     g_need[vis_at(k, VIS_SMASK)] = SM;
     if (due) { g_need[vis_at(k, 1)] = F; g_need[vis_at(k, VIS_STATIC)] = ex; }
     // a factor marched again with the moving objects is no longer a kept static-only one
     else { g_need[vis_at(k, VIS_STATIC)] &= ~m; }
-    g_vis_in = fw; g_vis_use = ALL_SLOTS; st = ALL_SLOTS;
+    g_vis_use = ALL_SLOTS; st = ALL_SLOTS;
   } else {
     // A static light marched with the moving objects is marched in two parts: on the static field alone (kept in
     // VIS_SFAC while the cache is current; marched now where not kept) and on the moving objects alone along the same
