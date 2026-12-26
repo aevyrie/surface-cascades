@@ -259,8 +259,9 @@ pub struct RasterU {
     pub mv: [[f32; 4]; 3 * MAX_MV],
 }
 
-/// position + material id, normal, albedo + textured flag
-pub const GBUF_FORMATS: [wgpu::TextureFormat; 3] = [wgpu::TextureFormat::Rgba32Float, wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float];
+/// distance along the pixel's ray; normal, material id + 1 (0: no surface; half floats hold ids below 2048 exactly);
+/// albedo + textured flag (in sRGB, as the base-colour textures are stored)
+pub const GBUF_FORMATS: [wgpu::TextureFormat; 3] = [wgpu::TextureFormat::R32Float, wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba8UnormSrgb];
 
 pub struct RasterPass {
     /// (opaque, alpha-masked)
@@ -370,7 +371,7 @@ impl GBuffer {
         };
         Self {
             res,
-            views: [mk("gbuf pos", GBUF_FORMATS[0]), mk("gbuf nrm", GBUF_FORMATS[1]), mk("gbuf alb", GBUF_FORMATS[2])],
+            views: [mk("gbuf dist", GBUF_FORMATS[0]), mk("gbuf nrm", GBUF_FORMATS[1]), mk("gbuf alb", GBUF_FORMATS[2])],
             depth: mk("gbuf depth", wgpu::TextureFormat::Depth32Float),
         }
     }
@@ -378,6 +379,7 @@ impl GBuffer {
 
 impl RasterPass {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, d: &RasterData) -> Self {
+        assert!(d.mats.len() < 2048, "the G-buffer holds material ids below 2048 (GBUF_FORMATS)");
         let vs = wgpu::ShaderStages::VERTEX;
         let fs = wgpu::ShaderStages::FRAGMENT;
         let buf = |b: u32, vis| wgpu::BindGroupLayoutEntry {

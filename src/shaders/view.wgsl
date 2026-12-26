@@ -16,8 +16,9 @@ struct ViewU {
 //                (T, near_enc(c, cov)), (the traced pixel's pn, packed normal; pn.x = 1e30: none), 2 per point; then
 //                near_filter_main's (T, cov), 1 per point
 @group(1) @binding(3) var<storage, read_write> hist: array<vec4f>;
-// raster G-buffer (mesh scenes): (pos, id), (n, valid), (albedo, textured)
-@group(1) @binding(5) var gb_pos: texture_2d<f32>;
+// raster G-buffer (mesh scenes): distance along the pixel's ray (gb_point); (n, material id + 1; 0: no surface);
+// (albedo, textured)
+@group(1) @binding(5) var gb_dist: texture_2d<f32>;
 @group(1) @binding(6) var gb_nrm: texture_2d<f32>;
 @group(1) @binding(7) var gb_alb: texture_2d<f32>;
 // linear radiance at the jittered sample (TAA's and the glare's input), w = depth
@@ -536,6 +537,10 @@ var<private> g_has_alb: bool = false;   // textured base colour from the G-buffe
 var<private> g_bias: f32;               // the pixel's field-side offset along its normal (px_bias; primary_hit sets it)
 // a G-buffer pixel's field-side offset: half a voxel, and the slab's depth where its point lies in one (shell_lift)
 fn px_bias(p: vec3f, n: vec3f) -> f32 { return frame.bias + shell_lift(p, n, frame.bias); }
+// the ray through a pixel's sample position: its centre plus this frame's TAA offset (the raster G-buffer is jittered alike)
+fn px_ray(px: vec2f) -> vec3f { return cam_dir(px + .5 + vu.jit.xy, frame.res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz); }
+// a G-buffer pixel's surface point (gb_dist: its distance along the pixel's ray)
+fn gb_point(px: vec2i) -> vec3f { return frame.eye.xyz + px_ray(vec2f(px)) * textureLoad(gb_dist, px, 0).x; }
 fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
   var h: Hit; h.ok = false; g_bias = frame.bias;
   if (PRIMARY == 1u) {
@@ -546,9 +551,9 @@ fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
     let t = v_trace(ro, rd, frame.t_max); if (t < 0.) { return h; }
     h.p = ro + rd * t; h.id = v_map(h.p).y; h.n = v_nrm(h.p); h.ok = true; return h;
   }
-  let g = textureLoad(gb_pos, px, 0); let gn = textureLoad(gb_nrm, px, 0);
+  let gn = textureLoad(gb_nrm, px, 0);
   if (gn.w <= 0.) { return h; }
-  h.p = g.xyz; h.n = gn.xyz; h.id = g.w; h.ok = true; g_bias = px_bias(h.p, h.n);
+  h.p = ro + rd * textureLoad(gb_dist, px, 0).x; h.n = gn.xyz; h.id = gn.w - 1.; h.ok = true; g_bias = px_bias(h.p, h.n);
   let ga = textureLoad(gb_alb, px, 0); g_has_alb = ga.w > .5; g_alb = ga.rgb;
   return h;
 }
@@ -644,7 +649,7 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
   if (DIRECT_ONLY || frame.gi == 0u) { return; }
   let res = frame.res; let px = vec2i(gid.xy) * 2;
   g_mark = select(0u, 1u, frame.lod2.w > 0.);   // the probes the lobe reads, marked for the LOD as main marks them
-  let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
+  let rd = px_ray(vec2f(px));
   g_di = u32(px.y) * u32(res.x) + u32(px.x);
   let hit = primary_hit(frame.eye.xyz, rd, px);
   if (!hit.ok) { return; }
@@ -672,8 +677,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let pix = vec2i(gid.xy);
   // contribution marks from one pixel per 2×2 block per frame, rotating (lod.rs holds marks over several frames)
   g_mark = select(0u, 1u, frame.lod2.w > 0. && ((gid.x & 1u) | ((gid.y & 1u) << 1u)) == (u32(frame.lod2.w) & 3u));
-  // the pixel's sample position: its centre plus this frame's TAA offset (the raster G-buffer is jittered alike)
-  let rd = cam_dir(vec2f(gid.xy) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
+  let rd = px_ray(vec2f(gid.xy));
   let eye = frame.eye.xyz;
   let di = gid.y * u32(res.x) + gid.x;
   g_di = di;
@@ -726,7 +730,7 @@ fn start_main(@builtin(global_invocation_id) gid: vec3u) {
   let px = vec2i(gid.xy); let gn = textureLoad(gb_nrm, px, 0);
   var c = sky(cam_dir(vec2f(gid.xy) + .5, frame.res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz));
   if (gn.w > 0.) {
-    let g = textureLoad(gb_pos, px, 0); let ga = textureLoad(gb_alb, px, 0); let mat = material(g.xyz, g.w);
+    let ga = textureLoad(gb_alb, px, 0); let mat = material(gb_point(px), gn.w - 1.);
     c = mat.em + select(mat.alb, ga.rgb, ga.w > .5) * (.6 + .25 * gn.y + .1 * gn.x) / frame.expo;
   }
   textureStore(out_tex, px, vec4f(tonemap(c), 1.));
@@ -805,7 +809,7 @@ fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
     C.w0 = select(C.w0, vec4u(f.x), e); C.w1 = select(C.w1, vec4u(f.y), e); C.w2 = select(C.w2, vec4u(f.z), e);
     C.w3 = select(C.w3, vec4u(f.w), e); C.w4 = select(C.w4, vec4u(g.x), e); C.w5 = select(C.w5, vec4u(g.y), e);
     C.m = select(C.m, vec4u(g.w), e);
-    let d = abs(dot(n, textureLoad(gb_pos, vec2i(q), 0).xyz - p));
+    let d = abs(dot(n, gb_point(vec2i(q)) - p));
     if (d < dn) { dn = d; near = select(vec4f(0.), vec4f(1.), e); }
     if (dot(gn.xyz, n) < .9 || d > max(f32(s), 2.) * fp) { continue; }
     let b = select(1. - fr, fr, o == vec2u(1u));
@@ -1039,7 +1043,7 @@ fn dl_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) wid
   }
   if (any(vec2f(px) >= res)) { return; }
   if (!refine) { k = dl_fac_at(px); }
-  let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
+  let rd = px_ray(vec2f(px));
   g_di = px.y * u32(res.x) + px.x;
   let hit = primary_hit(frame.eye.xyz, rd, vec2i(px));
   if (!hit.ok) { if (!refine) { hist[k.y] = vec4f(0.); } return; }
@@ -1094,7 +1098,7 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
   for (var j = 0u; j < 4u; j++) {
     let q = vec2i(c0 + vec2u(j & 1u, j >> 1u) * s); if (any(vec2f(q) >= frame.res)) { continue; }
     let n = textureLoad(gb_nrm, q, 0); if (n.w <= 0.) { continue; }
-    let p = textureLoad(gb_pos, q, 0).xyz; if (n0.w <= 0.) { n0 = n; p0 = p; }
+    let p = gb_point(q); if (n0.w <= 0.) { n0 = n; p0 = p; }
     crease = crease || dot(n.xyz, n0.xyz) < .9 || abs(dot(n0.xyz, p - p0)) > f32(s) * 2. * frame.tan_h / frame.res.y * dot(p - frame.eye.xyz, frame.fw.xyz);
   }
   var sharp = 0u;
@@ -1108,7 +1112,7 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
   for (var b = any_m; b != 0u; b &= b - 1u) {
     let i = firstTrailingBit(b); let on = ((m >> vec4u(i)) & vec4u(1u)) != vec4u(0u);
     let j = select(select(select(3u, 2u, on.z), 1u, on.y), 0u, on.x); let q = vec2i(c0 + vec2u(j & 1u, j >> 1u) * s);
-    let p = textureLoad(gb_pos, q, 0).xyz; let n = textureLoad(gb_nrm, q, 0).xyz; g_bias = px_bias(p, n);
+    let p = gb_point(q); let n = textureLoad(gb_nrm, q, 0).xyz; g_bias = px_bias(p, n);
     lum[i] = dl_lum(dl_lit(i, p, n, p + n * px_lift())); tot += lum[i] * hi[i / 4u][i & 3u]; all += lum[i];
   }
   // (not the weak ones, whose factors are the probes', as dl_march has it)
@@ -1128,7 +1132,7 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
 fn dl_fill_main(@builtin(global_invocation_id) gid: vec3u) {
   let px = gid.xy; let res = frame.res;
   if (f32(px.x) >= res.x || f32(px.y) >= res.y) { return; }
-  let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
+  let rd = px_ray(vec2f(px));
   let di = px.y * u32(res.x) + px.x; g_di = di;
   let hit = primary_hit(frame.eye.xyz, rd, vec2i(px));
   if (!hit.ok) { return; }
@@ -1172,7 +1176,7 @@ fn tile_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocatio
   if (inb) {
     let gn = textureLoad(gb_nrm, vec2i(q), 0);
     if (gn.w > 0.) {
-      let gp = textureLoad(gb_pos, vec2i(q), 0).xyz;
+      let gp = gb_point(vec2i(q));
       g_bias = px_bias(gp, gn.xyz); atomicMax(&w_tx, fkey(g_bias - frame.bias));
       let o = gp + gn.xyz * px_lift();
       for (var i = 0; i < 3; i++) { atomicMax(&w_tlo[i], ~fkey(o[i])); atomicMax(&w_thi[i], fkey(o[i])); atomicAdd(&w_tn[i], i32(round(gn[i] * 1024.))); }
@@ -1252,7 +1256,7 @@ fn near_main(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= nq.x || gid.y >= nq.y) { return; }
   let px = vec2u(vec2f(gid.xy) * vu.near_dist.y); let k = near_raw(gid.xy);
   hist[k + 1u] = vec4f(1e30);
-  let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, frame.res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
+  let rd = px_ray(vec2f(px));
   let hit = primary_hit(frame.eye.xyz, rd, vec2i(px));
   if (!hit.ok || nls() < 2 || scene_dynamic(hit.p).x < .01) { return; }
   let pn = hit.p + hit.n * g_bias;
