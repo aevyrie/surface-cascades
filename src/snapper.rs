@@ -329,24 +329,21 @@ pub fn place_probes<S: Surface + ?Sized>(geo: &S, bounds: &Bounds, cfg: &ProbeCo
 pub fn place_level<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig) -> Level {
     use rayon::prelude::*;
     let dims = g.dims.max(IVec3::ZERO).to_array().map(|d| d as usize);
-    // per z slice in parallel (rayon: the calling thread on wasm), then concatenated in cell order
-    let slices: Vec<Vec<(usize, Vec3, Vec3)>> = (0..dims[2])
+    // by blocks, in parallel (rayon: the calling thread on wasm), those far from every surface passed by; then in cell order
+    const SIDE: i32 = 8;
+    let blocks = (g.dims.max(IVec3::ZERO) + SIDE - 1) / SIDE;
+    let mut found: Vec<(usize, Vec3, Vec3)> = (0..blocks.element_product())
         .into_par_iter()
-        .map(|z| {
-            let mut out = vec![];
-            for y in 0..dims[1] {
-                for x in 0..dims[0] {
-                    if let Some((p, n)) = snap_cell(geo, g, cfg, IVec3::new(x as i32, y as i32, z as i32)) {
-                        out.push((x + dims[0] * (y + dims[1] * z), p, n));
-                    }
-                }
-            }
-            out
-        })
+        .map(|i| IVec3::new(i % blocks.x, i / blocks.x % blocks.y, i / (blocks.x * blocks.y)) * SIDE)
+        .filter(|&lo| near_block(geo, g, lo, SIDE))
+        .flat_map_iter(|lo| (0..SIDE * SIDE * SIDE).map(move |c| lo + IVec3::new(c % SIDE, c / SIDE % SIDE, c / (SIDE * SIDE))))
+        .filter(|a| a.cmplt(g.dims).all())
+        .filter_map(|a| snap_cell(geo, g, cfg, a).map(|(p, n)| (a.x as usize + dims[0] * (a.y as usize + dims[1] * a.z as usize), p, n)))
         .collect();
+    found.sort_unstable_by_key(|f| f.0);
     let mut index = vec![-1i32; dims[0] * dims[1] * dims[2]];
     let (mut pos, mut nrm) = (Vec::new(), Vec::new());
-    for (c, p, n) in slices.into_iter().flatten() {
+    for (c, p, n) in found {
         index[c] = pos.len() as i32;
         pos.push(p);
         nrm.push(n);
@@ -357,6 +354,26 @@ pub fn place_level<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// place_level gives the probes of every cell in turn, in cell order, whatever blocks it passes by.
+    #[test]
+    fn a_level_holds_every_cells_probe() {
+        let sdf: Box<SdfFn> = Box::new(|p: Vec3| (p.y + 1.3).min(p.distance(Vec3::new(0.4, 0.2, -0.3)) - 0.9));
+        let geo = Geometry::field(sdf);
+        let cfg = ProbeConfig { s0: 0.17, levels: 1, ..Default::default() };
+        let g = Grid::new(&Bounds { min: Vec3::new(-3.1, -2.0, -4.3), size: Vec3::new(6.8, 7.2, 7.2) }, cfg.s0);
+        let l = place_level(&geo, &g, &cfg);
+        let cells = (0..g.dims.z).flat_map(|z| (0..g.dims.y).flat_map(move |y| (0..g.dims.x).map(move |x| IVec3::new(x, y, z))));
+        let (mut n, mut found) = (0, vec![]);
+        for a in cells {
+            let probe = snap_cell(&geo, &g, &cfg, a);
+            assert_eq!(l.index[n], probe.map_or(-1, |_| found.len() as i32), "cell {a}");
+            found.extend(probe);
+            n += 1;
+        }
+        assert!(found.len() > 1000);
+        assert_eq!(found, l.pos.iter().copied().zip(l.nrm.iter().copied()).collect::<Vec<_>>());
+    }
 
     /// A wall meeting a floor, whose field rounds the concave edge into a fillet (as a voxel field does): probes near
     /// the edge take the normal of the floor or the wall from the triangles, where the field's own gradient blends them.
