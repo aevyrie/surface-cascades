@@ -284,7 +284,7 @@ pub struct RasterU {
     pub rt: [f32; 4],
     pub up: [f32; 4],
     pub fw: [f32; 4],
-    /// tan_h, aspect, near, far
+    /// tan_h, aspect, near, -
     pub proj: [f32; 4],
     /// xy: TAA sample offset in normalized device coordinates
     pub jit: [f32; 4],
@@ -492,7 +492,7 @@ impl RasterPass {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
                     depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -566,7 +566,7 @@ impl RasterPass {
             color_attachments: &[att(&g.views[0]), att(&g.views[1]), att(&g.views[2])],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &g.depth,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
                 stencil_ops: None,
             }),
             timestamp_writes: timer.render_writes("gbuffer"),

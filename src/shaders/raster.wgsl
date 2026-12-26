@@ -1,6 +1,6 @@
 // Mesh G-buffer by vertex pulling: the static mesh in world space, the mesh movers' triangles in their own frame,
 // posed by mv, and skinned meshes by linear-blend skinning (vs_skin) (raster.rs).
-// proj: tan_h, aspect, near, far; jit.xy: TAA offset (NDC); mv: per mover (raster.rs MAX_MV = 8), world-from-local
+// proj: tan_h, aspect, near; jit.xy: TAA offset (NDC); mv: per mover (raster.rs MAX_MV = 8), world-from-local
 // rows (zero while it is off); opts.x: base-colour textures on (1) or off (0: no textured albedo in the G-buffer, so
 // primary pixels take the material's mean albedo, as the GI does)
 struct RasterU { eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f, proj: vec4f, jit: vec4f, opts: vec4f, mv: array<vec4f, 24> }
@@ -41,10 +41,11 @@ fn vs(@builtin(vertex_index) k: u32) -> VOut {
   o.pos = project(o.p);
   return o;
 }
+// Reversed depth without a far plane: near / w, 1 at the near plane and 0 at infinity. A float is finest near 0, where the
+// far distances land, so surfaces separate at the same fraction of their distance everywhere.
 fn project(p: vec3f) -> vec4f {
   let d = p - ru.eye.xyz; let w = dot(d, ru.fw.xyz);
-  let n = ru.proj.z; let f = ru.proj.w;
-  return vec4f(dot(d, ru.rt.xyz) / (ru.proj.x * ru.proj.y) + ru.jit.x * w, dot(d, ru.up.xyz) / ru.proj.x + ru.jit.y * w, (w - n) * f / (f - n), w);
+  return vec4f(dot(d, ru.rt.xyz) / (ru.proj.x * ru.proj.y) + ru.jit.x * w, dot(d, ru.up.xyz) / ru.proj.x + ru.jit.y * w, ru.proj.z, w);
 }
 // linear-blend skinning: Σ wⱼ Mⱼ applied to the bind-pose position and normal
 @vertex

@@ -80,6 +80,8 @@ evicts the same way: a place gives up its finest detail first. Primary visibilit
 meshes, moving ones drawn from their own triangles at the current pose, skinned ones skinned in the vertex stage
 (analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A
 pixel's surface point and shading normal are the mesh's: its position and interpolated vertex normal.
+Its depth is reversed (near over distance, in 32-bit floats), so surfaces separate at the same fraction of their
+distance everywhere, about 1e-7.
 
 - **E1, SDF approximation.** Hits and normals are off by O(h). Gaps narrower than about 2h close. An open
   surface's back side is 1.75 voxels thicker than it is: its occlusion reaches that far behind it and, behind its
