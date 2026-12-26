@@ -77,6 +77,7 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 | `skin.rs` | skinned meshes: raster payload (bind pose, joints, weights) |
 | `viewer.rs`, `render.rs`, `main.rs` | view pass (shading, near trace, reflections), controls, render-graph glue, CLI |
 | `raster.rs` | raster G-buffer for mesh scenes |
+| `ray8.rs` | eight rays at a time against a moving object's bounds: vector instructions on the web (`tools/ray8_check.sh` compares them with the scalar code) |
 | `reference.rs`, `ref_bvh.rs` | path-traced reference, error stats |
 | `perf.rs` | per-pass GPU timestamps |
 | `shaders.rs`, `crates/shader-registry` | shader files, pipelines rebuilt when a file they read changes |

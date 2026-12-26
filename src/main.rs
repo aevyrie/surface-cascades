@@ -26,6 +26,7 @@ mod lod;
 mod perf;
 mod probe_job;
 mod raster;
+mod ray8;
 mod reference;
 mod render;
 mod scenes;

@@ -42,8 +42,11 @@ const cat = await fetch(`./pkg/catalog.json?v=${V}`).then(r => r.json()).catch((
 if (!cat) showStatus('error: no scene list (pkg/catalog.json); is the build complete?', true);
 
 // Why the renderer can't run here ('' when it can, as far as the page can tell: a missing GPU is the renderer's to report)
-const gpuMissing = !isSecureContext ? 'error: WebGPU needs a secure page (https or localhost), so the scene can\'t be shown.'
-  : !navigator.gpu ? 'error: this browser has no WebGPU, so the scene can\'t be shown. A recent Chrome, Edge or Safari has it.' : '';
+const missing = !isSecureContext ? 'error: WebGPU needs a secure page (https or localhost), so the scene can\'t be shown.'
+  : !navigator.gpu ? 'error: this browser has no WebGPU, so the scene can\'t be shown. A recent Chrome, Edge or Safari has it.'
+  // (the smallest module with a vector instruction)
+  : !WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]))
+    ? 'error: this browser\'s WebAssembly has no vector instructions (SIMD), so the scene can\'t be shown. A recent Chrome, Edge or Safari has them.' : '';
 
 // A host that doesn't serve .glb files gets each scene as base64 in JSON (`<html data-glb-json>`; files made by
 // web/glb_json.py): `<name>.glb.json` holds the base64 string, or {"parts": n} for a file split into
@@ -100,7 +103,7 @@ function early() {
   }
 }
 // the wasm downloads and compiles while the browser finds the GPU (its first time takes seconds); load() reports a failure
-if (!gpuMissing) {
+if (!missing) {
   init().catch(() => {});
   early();
 }
@@ -113,7 +116,7 @@ window.rc = { set: (k, v) => wasm?.rc_set(String(k), String(v)), state: () => wa
 // Load the scene of the current parameters: the page's defaults, then the URL's (but `ui`, which is the page's).
 async function load() {
   resetPanel();
-  if (gpuMissing) { showStatus(gpuMissing, true); return; }
+  if (missing) { showStatus(missing, true); return; }
   // after an error the renderer may have stopped (a panic ends the instance): a fresh page loads the scene
   if (wasm && $('status').classList.contains('err')) { location.search = params.toString(); return; }
   try { await init(); } catch (e) { showStatus('error: ' + e, true); return; }

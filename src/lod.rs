@@ -52,6 +52,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::job::Pace;
+use crate::ray8::{self, Bounds, Rays};
 use bevy::math::Vec3;
 
 /// a probe counts as needed if stamped within HOLD frames of the newest stamp the CPU had read back when the marks were
@@ -292,7 +293,7 @@ struct Shell {
 /// The directions of an r × r octahedral map, by sub-unit (a run of SUB_TEXELS texels, row-major).
 struct Dirs {
     /// per sub-unit its directions' x, y and z, and the cone holding them
-    runs: Vec<[[f32; SUB_TEXELS as usize]; 3]>,
+    runs: Vec<Rays>,
     cones: Vec<Cone>,
     /// per cell of a NEAR_CELLS² octahedral map and step of an angle up to a right one (NEAR_STEPS): a bit per sub-unit
     /// that may hold a direction within that angle of one in the cell, in `words` words
@@ -658,7 +659,6 @@ impl Lod {
         let pi = std::f32::consts::PI;
         let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let axpy = |a: [f32; 3], w: [f32; 3], t: f32| [a[0] - w[0] * t, a[1] - w[1] * t, a[2] - w[2] * t];
         let mut near: Vec<&MovedPose> = vec![];
         for g in &mut self.grids {
             let Some(sh) = &g.shell else { continue };
@@ -735,43 +735,21 @@ impl Lod {
                                 let lim = if d > rr { (rr / d).asin() } else { pi };
                                 let (sl, cl) = lim.sin_cos();
                                 let un = if d > 0.0 { [v[0] / d, v[1] / d, v[2] / d] } else { [0.0, 0.0, 1.0] };
-                                // whether one of a sub-unit's rays over [start, end] meets the sphere and the box (slabs)
-                                let meets = |[x, y, z]: &[[f32; SUB_TEXELS as usize]; 3]| {
-                                    let mut ball = 0;
-                                    for i in 0..x.len() {
-                                        let w = [x[i], y[i], z[i]];
-                                        let r1 = axpy(v, w, dot(v, w).max(sh.start).min(sh.end));
-                                        ball |= ((dot(r1, r1) < rr * rr) as u32) << i;
-                                    }
-                                    if ball == 0 {
-                                        return false;
-                                    }
-                                    let mut slabs = 0;
-                                    for i in 0..x.len() {
-                                        let w = [x[i], y[i], z[i]];
-                                        let (mut t0, mut t1) = (sh.start, sh.end);
-                                        for a in 0..3 {
-                                            // (along the slab: infinities of one sign outside it, of both inside)
-                                            let inv = 1.0 / dot(w, m.ax[a]);
-                                            let (ta, tb) = ((-he[a] - o[a]) * inv, (he[a] - o[a]) * inv);
-                                            t0 = t0.max(ta.min(tb));
-                                            t1 = t1.min(ta.max(tb));
-                                        }
-                                        slabs |= ((t0 <= t1) as u32) << i;
-                                    }
-                                    ball & slabs != 0
-                                };
+                                let b = Bounds { v, rr2: rr * rr, o, he, ax: m.ax, start: sh.start, end: sh.end };
                                 let may = sh.dirs.near(un, lim);
                                 for i in 0..words {
                                     // (sub_pp is a power of two: only an entry's single word is not whole)
                                     let rest = !g.owed.bits[k * words + i] & all & may.map_or(u64::MAX, |m| m[i]);
-                                    ones(rest, |b| {
-                                        let b = 64 * i + b as usize;
-                                        if sh.dirs.cones[b].near(un, lim, sl, cl) && meets(&sh.dirs.runs[b]) {
-                                            g.owed.add(k, b);
-                                            open -= 1;
-                                            heat(&mut g.hot, &mut g.is_hot, k as u32);
-                                        }
+                                    let mut ahead = 0;
+                                    ones(rest, |j| ahead |= (sh.dirs.cones[64 * i + j as usize].near(un, lim, sl, cl) as u64) << j);
+                                    if ahead == 0 {
+                                        continue;
+                                    }
+                                    // those with a ray that meets the sphere and the box over [start, end]
+                                    ones(ray8::meeting(ahead, &sh.dirs.runs[64 * i..], &b), |j| {
+                                        g.owed.add(k, 64 * i + j as usize);
+                                        open -= 1;
+                                        heat(&mut g.hot, &mut g.is_hot, k as u32);
                                     });
                                 }
                             }
