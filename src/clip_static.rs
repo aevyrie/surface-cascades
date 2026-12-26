@@ -4,10 +4,11 @@
 //! eighths keep those of them that can be nearest there, and a brick is left with the few it has to read. Each sample is
 //! the least of their distances and of a bound on those left out (`cut`), so it is never more than over all instances,
 //! and the same but where a field's reads jump (off its bands they are bounds). A field's read can exceed the way to the
-//! surface, and a ray steps by a sample beyond the band, so there a sample is what the read says for sure (`clear`).
-//! Far from every surface (FAR) it is a bound from the centre's distance instead. The distance at a box's centre also
-//! bounds an instance's distance over the whole box from below, so its reads there start at the level of its field whose
-//! band reaches that far (fields.rs `Reader`).
+//! surface, and a ray steps by a sample beyond the band, so there a sample is what the read says for sure (`clear`). In a
+//! box far from every surface for its size (FAR) the samples are bounds from the distance at its centre instead, and no
+//! smaller box is looked at. The distance at a box's centre also bounds an instance's distance over the whole box from
+//! below: it leaves out instances whose own boxes reach nearer than they do, and the reads left start at the level of the
+//! instance's field whose band reaches that far (fields.rs `Reader`).
 //!
 //! What a brick gets depends only on its place, so natively a thread fills the bricks a scroll took in beside the
 //! frames (`Filler`).
@@ -27,10 +28,10 @@ const RUN: usize = 8;
 /// levels ever coarser, are a little steeper than a distance)
 const SLOPE: f32 = 1.05;
 
-/// bricks at least this many voxels from every surface take their dense samples as bounds from their centre's distance:
-/// a ray there has as good a bound from the brick's page, and the samples' own distances would add a few hundredths to
-/// its step at most
-const FAR: f32 = 64.0;
+/// a box whose distance at its centre is at least this many times what it can change by within the box takes its
+/// bricks' distances and samples as bounds from that one: at most a quarter lower than the distances there, at a corner
+/// on the side away from the surface, so a ray crossing this empty space takes a few more of its longest steps
+const FAR: f32 = 7.0;
 
 /// What a brick needs: a slot with these instances listed, or none (the centre's distance).
 pub enum Brick {
@@ -77,12 +78,15 @@ struct Near {
     k: usize,
     lo: Vec3,
     hi: Vec3,
-    /// two voxels of its field: its reads nearer than this to its box can lie below the distance to the box
+    /// two voxels of its field at the level read first: its reads can lie below the way to its box or its surface by
+    /// that much
     edge: f32,
-    /// from its box to the box of points
+    /// from its box to the box of points, or `out` if that is more
     gap: f32,
     /// its distance is at least this over the box of points, inside or out
     least: f32,
+    /// its reads are at least this over the box of points, all outside it (0: not known)
+    out: f32,
 }
 
 /// The instances left for a box of points: near[from .. to]; those left out are at least `cut` from all of it.
@@ -135,7 +139,7 @@ impl Statics {
         let cut = SLOPE * (d.max(0.0) + r);
         self.bvh.within(c, cut + r, |k, (lo, hi)| {
             let k = self.inst[k];
-            near.push(Near { k, lo, hi, edge: 2.0 * self.lib.fields[self.lib.instances[k].field].h, gap: 0.0, least: 0.0 });
+            near.push(Near { k, lo, hi, edge: 2.0 * self.lib.fields[self.lib.instances[k].field].h * 2f32.powi(bl.li as i32), gap: 0.0, least: 0.0, out: 0.0 });
         });
         let all = Left { from: 0, to: near.len(), cut };
         self.part(rd, near, all, h, &bl, part, &mut out.bricks);
@@ -157,7 +161,7 @@ impl Statics {
         let mut cut = left.cut;
         for i in left.from..left.to {
             let mut q = near[i];
-            q.gap = gap((q.lo, q.hi), pts);
+            q.gap = gap((q.lo, q.hi), pts).max(q.out);
             if q.gap > reach(d) {
                 cut = cut.min(q.gap);
                 continue;
@@ -167,6 +171,12 @@ impl Statics {
                 let (v, low) = rd.inst_read(q.k, c, bl.li, q.least);
                 sure = sure.min(clear(v, low, h));
                 q.least = q.least.max(low - r);
+                // (behind its faces it reads less than the way to them, by its back shell)
+                let out = low - r - q.edge;
+                if v > 0.0 && out > 0.0 {
+                    q.out = q.out.max(out);
+                    q.gap = q.gap.max(q.out);
+                }
                 if v < d {
                     (d, arg) = (v, near.len());
                 }
@@ -188,13 +198,14 @@ impl Statics {
             }
         }
         near.truncate(end);
-        if part.n == 2 && d / SLOPE - SLOPE * r >= FAR * h {
-            for k in 0..8 {
-                let b = part.b + IVec3::new(k & 1, k >> 1 & 1, k >> 2);
+        // (the instances left out may be nearer)
+        let near_c = sure.min(cut);
+        if near_c >= FAR * SLOPE * r {
+            let at = |p: Vec3| near_c - SLOPE * (p - c).length();
+            for k in 0..part.n * part.n * part.n {
+                let b = part.b + IVec3::new(k % part.n, k / part.n % part.n, k / (part.n * part.n));
                 if bl.mask & brick_bit(b) != 0 {
-                    let c = brick_centre(b, h);
-                    let d = least(rd, &near[first..], c, bl.li, h).min(cut);
-                    out.push((b, Brick::Empty(d), std::array::from_fn(|j| d - SLOPE * (dense_sample(b, j, h) - c).length())));
+                    out.push((b, Brick::Empty(at(brick_centre(b, h))), std::array::from_fn(|j| at(dense_sample(b, j, h)))));
                 }
             }
         } else if part.n > 1 {
@@ -207,7 +218,7 @@ impl Statics {
             let ds: [f32; 8] = std::array::from_fn(|j| least(rd, &near[first..], dense_sample(b, j, h), bl.li, h).min(cut));
             // no point of a brick whose samples all lie this far from the surface comes within the band
             let brick = if ds.iter().all(|v| v.abs() >= (DENSE_REACH + BAND) * h) {
-                Brick::Empty(sure.min(cut))
+                Brick::Empty(near_c)
             } else {
                 let (lo, hi) = brick_box(b, h);
                 let mut list = vec![];
@@ -233,7 +244,7 @@ fn least(rd: &mut Reader, near: &[Near], p: Vec3, li: usize, h: f32) -> f32 {
     for q in near {
         // (squared: most are farther than the least so far)
         let b2 = (p - p.clamp(q.lo, q.hi)).length_squared();
-        if b2 < d2.max(q.edge * q.edge) {
+        if b2 < d2.max(q.edge * q.edge) && (q.out < d || q.out == 0.0) {
             let (v, low) = rd.inst_read(q.k, p, li, q.least);
             d = d.min(clear(v, low, h));
             d2 = d.max(0.0) * d.max(0.0);
@@ -375,6 +386,9 @@ mod tests {
     use super::*;
     use crate::snapper::MeshSurface;
 
+    /// voxels: no point of a box FAR from the surfaces is nearer to them (the smallest box: a brick)
+    const OFF: f32 = (FAR - 1.0) * SLOPE * DENSE_REACH;
+
     /// The least of all the instances' distances at p as a brick keeps them, and as their fields read.
     fn all(s: &Statics, p: Vec3, li: usize) -> (f32, f32) {
         let h = s.h0 * 2f32.powi(li as i32);
@@ -428,7 +442,7 @@ mod tests {
                         inside += (d < 0.0) as usize;
                         deep += (d < -10.0 * h) as usize;
                         // (off the band the finer levels, known not to hold the nearest, may not be read)
-                        assert!(if d < BAND * h { (v - d).abs() <= 1e-5 * d.abs() } else { v <= read * 1.00001 && (d >= FAR * h || v >= 0.8 * d) }, "level {li} at {p}: {v} for {d}");
+                        assert!(if d < BAND * h { (v - d).abs() <= 1e-5 * d.abs() } else { v <= read * 1.00001 && (d >= OFF * h || v >= 0.8 * d) }, "level {li} at {p}: {v} for {d}");
                     }
                 }
                 for (b, _, ds) in &p.bricks {
@@ -451,8 +465,8 @@ mod tests {
 
     /// In the zoo, at every level a view could have: within the band a brick's samples and its centre's distance are
     /// the least of all the instances'; beyond it, where a ray steps by them, no more than the way to the nearest
-    /// triangle (the step would pass it), and less than the least only FAR from the surfaces, by no more than the way
-    /// to the centre, or, in a scene whose fields' reads jump (CLIP_SCENE), in few other places; a brick without a slot
+    /// triangle (the step would pass it), and less than the least only FAR from the surfaces, by at most a
+    /// quarter of it, or, in a scene whose fields' reads jump (CLIP_SCENE), in few other places; a brick without a slot
     /// holds no surface.
     #[test]
     fn zoo_samples_are_the_least_distances() {
@@ -484,7 +498,7 @@ mod tests {
                         let over = v > d + 1e-5 * d.abs() && (d <= BAND * h || v > way(p) + 1e-3 * h);
                         t.1 += over as usize;
                         let under = v < d - 1e-5 * d.abs();
-                        t.7 += (under && !(d >= FAR * h && d - v <= 2.0 * SLOPE * DENSE_REACH * h + 0.05 * d)) as usize;
+                        t.7 += (under && !(d >= OFF * h && v >= 0.74 * d)) as usize;
                         t.2 += under as usize;
                         t.3 = t.3.max((v - d) / h);
                         t.4 = t.4.max((d - v) / h);
