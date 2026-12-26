@@ -25,8 +25,29 @@ struct ViewU {
 @group(1) @binding(7) var gb_alb: texture_2d<f32>;
 // linear radiance at the jittered sample (TAA input), w = depth
 @group(1) @binding(8) var<storage, read_write> hdr: array<vec4f>;
+// The hits of the near trace, then of the quarter-rate reflections, which hit_shade.wgsl shades and adds, times their
+// weights, to the point's result in hist. Per grid point, compacted:
+// - near_main's near_hits() vec4s: per 4 hits their weights, then each one's (point, packed ray direction);
+// - spec_main's 3: (weight, how far off the surface it passed) of both, then each one's (point, packed direction).
+@group(1) @binding(11) var<storage, read_write> hits: array<vec4f>;
+// Its lists (hit_shade.wgsl): of the hits, then, past room for the most there can be, of the points that have any.
+@group(1) @binding(12) var<storage, read_write> hit_lists: array<atomic<u32>>;
+fn list_n(at: u32, n: u32) -> u32 {   // room for n entries: the first's place
+  let i = atomicAdd(&hit_lists[at], n);
+  // the 256s that start among them
+  let g = (i + n + 255u) / 256u - (i + 255u) / 256u; if (g > 0u) { atomicAdd(&hit_lists[at + 1u], g); }
+  return at + 2u + i;
+}
+// list point k's n hits, of `points` points with at most `most` each
+fn list_hits(k: u32, n: u32, points: u32, most: u32) {
+  if (n == 0u) { return; }
+  let a = list_n(0u, n);
+  for (var i = 0u; i < 16u; i++) { if (i >= n) { break; } atomicStore(&hit_lists[a + i], 16u * k + i); }
+  atomicStore(&hit_lists[list_n(2u + points * most, 1u)], 16u * k + n - 1u);
+}
+fn near_hits() -> u32 { return 5u * ((clamp(vu.near.y, 1u, 16u) + 3u) / 4u); }
 
-// Shadow edges (dl_edge_main, dl_refine_main): how many grid cells are listed, dl_refine_main's workgroups (x, y, z),
+// Shadow edges (dl_edge_main, dl_main): how many grid cells are listed, the workgroups that march them (x, y, z),
 // then per cell its grid index and its lights to march
 @group(1) @binding(10) var<storage, read_write> edges: array<atomic<u32>>;
 
@@ -171,21 +192,6 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
 // over the near field's interval (lobe_lo), whose occluders cover their share of level c's radiance; lobes wider than
 // level 0's texel fade to irradiance. Hits and the cone's occluders keep is_direct_light emission: lights within the
 // traced interval reflect through the cone, and direct_spec gives the highlights of those beyond it (lobe_far).
-// (nq, f: the field's normal and values at the hit)
-fn lobe_hit(q: vec3f, rd: vec3f, nq: vec3f, f: FieldAt) -> vec3f {
-  let mat = material(q, hit_id(q, rd, f));
-  var L = mat.em;
-  if (dot(mat.alb, mat.alb) > 0.) {
-    // direct light and bounce at the hit from one read of the probes (lookup.wgsl hit_light): the bounce as probe-ray
-    // hits take it, the direct light the probes' stored light (g_hit_stored)
-    let on = hit_mover(f); let m = mover_light(q + nq * .01, nq, on);
-    g_hit_stored = true;
-    let hl = hit_light(q, nq, on_rigid_mover(f), on, m.w < 1., false);
-    g_hit_stored = false;
-    L += mat.alb * (1. - mat.metal * .5) / PI * (mix(hl.b, m.e, m.w) + hl.d);
-  }
-  return L;
-}
 // Level k of the ring stack whose base entry is b (k past the stack's top: the sky beyond the traced cone, which then
 // runs to t_max).
 fn lobe_start(b: i32, k: i32) -> f32 { return select(frame.t_max, lvx.c[b + k].y, b + k <= stack_top(b)); }
@@ -231,12 +237,20 @@ const SPEC_TRACE: bool = true;
 // growing as the lobe widens past level 0's texel. Analytic lights beyond t_end are not included (direct_spec adds
 // their highlights).
 fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
-  let lf = lobe_lf(rough); var L = vec3f(0.);
-  if (lf > -1.) { L = lobe_radiance(p, n, R, rough, lf); }
-  return vec4f(L, clamp(-lf, 0., 1.));
+  var L = lobe_radiance(p, n, R, rough);
+  if (SPEC_TRACE) {
+    for (var j = 0; j < 2; j++) { let h = g_lobe_h[j]; if (h.w > 0.) { L += vec4f(h.w * hit_radiance(h.q, R, h.dq, HIT_LOBE), 0.); } }
+  }
+  return L;
 }
+// a surface the lobe's cone meets: its weight in the lobe (0: none), a point on it, or as far as dq off it
+struct LobeHit { q: vec3f, w: f32, dq: f32 }
+var<private> g_lobe_h: array<LobeHit, 2>;
 fn spec_mix(L: vec4f, E: vec3f) -> vec3f { return mix(L.rgb, E / PI, L.a); }
-fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, lf: f32) -> vec3f {
+// spec_radiance without the light of the surfaces the cone meets, which it leaves in g_lobe_h
+fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
+  g_lobe_h[0].w = 0.; g_lobe_h[1].w = 0.; g_lobe_t = 0.;
+  let lf = lobe_lf(rough); let wide = clamp(-lf, 0., 1.); if (lf <= -1.) { return vec4f(0., 0., 0., wide); }
   let a = rough * rough;
   // the ring stack at p and, across its band, the next (weight rp.y); in each the lobe's fractional level, its
   // merged radiance beyond blended between the two levels. Up to four (stack, level) terms through one lobe_beyond
@@ -304,21 +318,15 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, lf: f32) -> vec3f {
       if (t >= t_end) { break; }
       t = min(t + select(max(d, .001), max(-d, .5 * r), hit), t_end);
     }
-    // front to back over the back surface and Lb (one lobe_hit call site)
+    // the front surface over the back one over Lb
     for (var j = 0; j < 2; j++) {
       let x = select(xf, xb, j == 0); if (x >= 1.) { continue; }
-      var q = ro + R * select(tf, tb, j == 0); let dq = select(df, db, j == 0); var v = R;
-      // the field at the hit; a near miss is first moved onto the surface it passed (one call site of the field)
-      var nq: vec3f; var f: FieldAt;
-      for (var k = 0; k < 2; k++) {
-        f = field_at(q); nq = hit_normal(q, f.s.x, f.d.x);
-        if (k == 1 || dq <= 0.) { break; }
-        q -= nq * dq; v = -nq;
-      }
-      L = mix(L, lobe_hit(q, v, nq, f), 1. - smoothstep(-1., 1., x));
+      let w = 1. - smoothstep(-1., 1., x);
+      L *= 1. - w; g_lobe_h[0].w *= 1. - w;
+      g_lobe_h[j] = LobeHit(ro + R * select(tf, tb, j == 0), w, select(df, db, j == 0));
     }
   }
-  return L;
+  return vec4f(L, wide);
 }
 
 // ---- near-field indirect diffuse ("cascade -1", vu.near.x) ------------------------------------------------------
@@ -329,23 +337,6 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, lf: f32) -> vec3f {
 // reprojected and accumulated.
 // 2: irr_at x SDF ambient occlusion.
 var<private> g_hist: vec4f = vec4f(0., 0., 0., -1.);
-// A near-trace hit's radiance: emission, or its albedo (hit_albedo) over the light reaching it. That light only feeds the pixel's
-// indirect light, as at a probe ray's hit, so its direct part reads the probes' cached shadow factors instead of
-// marching (lookup.wgsl hit_light).
-fn near_hit_radiance(q: vec3f, rd: vec3f) -> vec3f {
-  let f = field_at(q); let m = op_u(f.s, f.d); let mat = material(q, hit_id(q, rd, f));
-  var L = select(mat.em, vec3f(0.), is_direct_light(m.y));
-  if (dot(mat.alb, mat.alb) > 0.) {
-    // direct light and bounce from one read of the probes (lookup.wgsl hit_light)
-    let nq = hit_normal(q, f.s.x, f.d.x); let on = hit_mover(f); var E = vec3f(0.);
-    var m = MoverE(vec3f(0.), 0.); if ((VSKIP & 8u) == 0u) { m = mover_light(q + nq * .01, nq, on); }
-    let hl = hit_light(q, nq, on_rigid_mover(f), on, (VSKIP & 8u) == 0u && m.w < 1., false);
-    if ((VSKIP & 4u) == 0u) { E += hl.d; }
-    if ((VSKIP & 8u) == 0u) { E += mix(hl.b, m.e, m.w); }
-    L += hit_albedo(mat, nq, rd) / PI * E;
-  }
-  return L;
-}
 var<private> g_di: u32;               // this pixel's index (main)
 fn npx() -> u32 { return u32(frame.res.x) * u32(frame.res.y); }
 fn quads() -> vec2u { return (vec2u(frame.res) + 1u) / 2u; }
@@ -408,6 +399,11 @@ fn near_rot(g: vec2u) -> vec2f {
   return (vec2f(vec2u(3u * a + b, 3u * b + a)) + .5) / 9.;
 }
 const NEAR_CLEAR: f32 = .004;
+// near_trace's hits, compacted: (point, packed ray direction) and their weights in the contact term, and their number
+var<private> g_near_h: array<vec4f, 16>;
+var<private> g_near_w: array<vec4f, 4>;
+var<private> g_near_n: u32;
+// The contact term but for its hits' light
 fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<function, f32>) -> vec3f {
   // across a ring band the trace serves both stacks' near levels: a hit counts for level a within its d0 and for b
   // within its own, crossfaded by the band weight (near_levels)
@@ -415,12 +411,9 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<funct
   let da = vu.near_dist.x * near_level_start(nl.a); let db = vu.near_dist.x * near_level_start(nl.b);
   let d0 = select(da, max(da, db), nl.w > 0.);
   let t = normalize(select(cross(n, vec3f(1., 0., 0.)), cross(n, vec3f(0., 1., 0.)), abs(n.y) < .999)); let b = cross(n, t);
-  // small per-thread state (register pressure): compacted hit points, the hits' octahedral uv and hit masks
-  var Lh = vec3f(0.); var nh = 0.; var hit = 0u; var hitb = 0u;
-  var hq: array<vec3f, 16>; var nq = 0;   // hits, shaded after the loop (see below)
-  var huv: array<vec2f, 16>;   // the hits' octahedral uv in [0, 1]
-  var hw: array<f32, 16>;      // compacted hits' weights (1 outside a band)
-  var hd: array<vec3f, 16>;    // compacted hits' ray directions (the hit's material: hit_id)
+  // small per-thread state (register pressure): the hits' octahedral uv in [0, 1] and masks, their number
+  var nh = 0.; var hit = 0u; var hitb = 0u; var nq = 0;
+  var huv: array<vec2f, 16>; g_near_w = array<vec4f, 4>();
   // The rays start where the field clears trace()'s hit tolerance (.002) twice over. Near a concave edge the offset
   // pixel pn can lie within it of the other face (the bias exceeds its height above it, or the trilinear field reads
   // short of the true distance there), and every ray would hit at t = 0 and return the radiance of the pixel's own spot.
@@ -435,18 +428,13 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<funct
     let ina = h >= 0. && h < da; let inb = h >= 0. && nl.w > 0. && h < db;
     let wh = select(0., 1. - nl.w, ina) + select(0., nl.w, inb);
     if (wh > 0.) {
-      hq[nq] = ro + d * h; hd[nq] = d; hw[nq] = wh; nq++;
+      g_near_h[nq] = vec4f(ro + d * h, pack_n(d)); g_near_w[nq >> 2u][nq & 3] = wh * PI / f32(nr); nq++;
       nh += wh; huv[i] = oct_enc(d) * .5 + .5;
       if (ina) { hit |= 1u << u32(i); }
       if (inb) { hitb |= 1u << u32(i); }
     }
   }
-  // shade the hits in a compacted loop (k-th hit of every pixel together) instead of inside the ray loop, so
-  // divergent hits run max(hits) times per SIMD group rather than up to nr passes
-  for (var k = 0; k < 16; k++) {
-    if (k >= nq || (VSKIP & 1024u) != 0u) { break; }
-    Lh += hw[k] * near_hit_radiance(hq[k], hd[k]);
-  }
+  g_near_n = u32(nq);
   *occ = nh / f32(nr);
   // the merged radiance the hits occlude (near_open counted it). The hits sample a part of the hemisphere near_open
   // integrates, so their estimate cannot exceed it; where the two disagree (probes whose normals differ from the
@@ -463,7 +451,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot1: f32, rot2: f32, occ: ptr<funct
       Lf += wt * min(PI * rad_level_sum_uv(lv, pn, n, &uv, sel, nr) / f32(nr), near_open(lv, pn, n).rgb);
     }
   }
-  return PI * Lh / f32(nr) - Lf;
+  return -Lf;
 }
 fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {
   let nl = near_levels(pn, i32(vu.near.z));
@@ -699,9 +687,16 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
   let mat = surf_mat(hit.p, hit.id);
   if (lambert(mat)) { return; }
   let pn = hit.p + hit.n * frame.bias;
-  let L = spec_radiance(pn, hit.n, reflect(rd, hit.n), mat.rough); var E = vec3f(0.);
+  let R = reflect(rd, hit.n); let L = lobe_radiance(pn, hit.n, R, mat.rough); var E = vec3f(0.);
   if (L.a > 0.) { E = irr_at(pn, hit.n, false, MV_FIND); }
   hist[k] = vec4f(spec_mix(L, E), mat.rough);
+  let g = gid.y * nq.x + gid.x; let at = 3u * g; var w = vec4f(0.); var i = 0u;
+  for (var j = 0; j < 2; j++) {
+    let h = g_lobe_h[j]; if (h.w <= 0.) { continue; }
+    w[2u * i] = h.w * (1. - L.a); w[2u * i + 1u] = h.dq; i++; hits[at + i] = vec4f(h.q, pack_n(R));
+  }
+  if (i > 0u) { hits[at] = w; }
+  list_hits(g, i, nq.x * nq.y, 2u);
   hist[k + 1u] = vec4f(pn, pack_n(hit.n));
 }
 fn hue(h: f32) -> vec3f { return clamp(abs(fract(h + vec3f(0., 2. / 3., 1. / 3.)) * 6. - 3.) - 1., vec3f(0.), vec3f(1.)); }
@@ -803,7 +798,7 @@ fn dl_fac_at(px: vec2u) -> vec2u {
   let k = 3u * npx() + 4u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (r.y * ((w + s - 1u) / s) + r.x);
   return vec2u(k, k + 1u);
 }
-// The refined samples (dl_refine_main), after the grid's entries: sample t's two entries, laid out as the grid's. The
+// The refined samples (dl_main), after the grid's entries: sample t's two entries, laid out as the grid's. The
 // entry before them holds the samples' step q.
 fn dl_grid() -> vec2u { return (vec2u(frame.res) + dl_stride() - 1u) / dl_stride(); }
 fn dl_refined_at(t: u32) -> u32 {
@@ -960,7 +955,7 @@ fn lit_rect(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
   let clear = min(re / max(ca, .1), .5 * D);
   return Lit(frame.rects[4u * i + 3u].xyz, f, l, D - clear, re * sqrt(ca) / D);
 }
-// A marched pixel's lights, those of mask (dl_main, dl_refine_main), into g_dl_f: every light's factor times its plane share, 8 bits each; returns the
+// A marched pixel's lights, those of mask (dl_main), into g_dl_f: every light's factor times its plane share, 8 bits each; returns the
 // lights that reach p. A light proved blocked (for the pixel's whole tile, tile_light_main, or by the probes,
 // vis_blocked) keeps factor 0; one proved clear for the whole tile has its plane share. The weak ones of the rest
 // take the probes'. A light is weak whose unshadowed irradiance at the pixel is at most weak_share / N of that of
@@ -1066,16 +1061,35 @@ fn dl_march(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32, split: bo
   return known;
 }
 // the marched pixels' factors, dispatched over the grid
+// What it marches: every pixel of the grid while the list of cells to refine is empty, else those cells' samples
 @compute @workgroup_size(8, 8)
-fn dl_main(@builtin(global_invocation_id) gid: vec3u) {
-  let px = gid.xy * dl_stride(); let res = frame.res;
-  if (f32(px.x) >= res.x || f32(px.y) >= res.y) { return; }
+fn dl_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let cells = atomicLoad(&edges[0]); let refine = cells > 0u; let res = frame.res;
+  var px = gid.xy * dl_stride(); var mask = ALL_SLOTS; var k = vec2u(0u);
+  if (refine) {
+    let t = 64u * wid.x + li; let room = dl_room();
+    var q = 1u; for (; q < (dl_stride() + 1u) / 2u; q++) { let m = dl_side(q); if (cells * m * m <= room) { break; } }
+    if (t == 0u) { hist[dl_refined_at(0u) - 1u] = vec4f(f32(q), 0., 0., 0.); }
+    let m = dl_side(q); let e = t / (m * m);
+    if (e >= cells || (e + 1u) * m * m > room) { return; }
+    let c = atomicLoad(&edges[4u + 2u * e]); mask = atomicLoad(&edges[5u + 2u * e]);
+    let r = t % (m * m); let gw = dl_grid().x; px = vec2u(c % gw, c / gw) * dl_stride() + vec2u(r % m, r / m) * q;
+    k = vec2u(0u, 1u) + dl_refined_at(t);
+  }
+  if (any(vec2f(px) >= res)) { return; }
+  if (!refine) { k = dl_fac_at(px); }
   let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
   g_di = px.y * u32(res.x) + px.x;
   let hit = primary_hit(frame.eye.xyz, rd, vec2i(px));
-  let k = dl_fac_at(px);
-  if (!hit.ok) { hist[k.y] = vec4f(0.); return; }
-  g_dl_f = Words(); let known = dl_march(px, hit.p, hit.n, ALL_SLOTS, vu.dl.x, true);
+  if (!hit.ok) { if (!refine) { hist[k.y] = vec4f(0.); } return; }
+  g_dl_f = Words(); var known = 0u;
+  if (refine) {   // the other lights keep the corners' mean
+    let C = dl_corners(px, hit.p, hit.n, 0u);
+    for (var b = (C.m.x | C.m.y | C.m.z | C.m.w) & ~mask; b != 0u; b &= b - 1u) {
+      let i = firstTrailingBit(b); let f = dl_corner_fac(C, i); if (f >= 0.) { dl_put(i, f); known |= 1u << i; }
+    }
+  }
+  known |= dl_march(px, hit.p, hit.n, mask, select(vu.dl.x, 0., refine), !refine);
   dl_store(k, known);
 }
 fn dl_store(k: vec2u, known: u32) {
@@ -1087,7 +1101,7 @@ fn dl_store(k: vec2u, known: u32) {
 // may cross are refined. dl_edge_main lists each cell whose 4x4 corners (its own and those around them, as an edge's faint
 // rim reaches into cells whose own corners agree) have factors for a light that differ by more than DL_EDGE, and each
 // whose own corners lie on different surfaces (a contact shadow along the crease can be thinner than a cell), where that
-// can make more than DL_EDGE_LUM of the light there, with those lights; dl_refine_main marches them at samples q pixels
+// can make more than DL_EDGE_LUM of the light there, with those lights; dl_main then marches them at samples q pixels
 // apart in the listed cells (the other lights keep the corners' mean), and the fill takes such a cell's samples for its
 // corners. q is 1, every pixel, unless that takes more than DL_REFINE_MAX samples: then the least that fits, for every
 // listed cell alike, up to 2x2 samples a cell: a softer edge. So the cost is bounded at any resolution. (Cells that don't
@@ -1147,26 +1161,6 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
   // the workgroups for every pixel of the cells, or for all the room
   atomicMax(&edges[1], (min((e + 1u) * s * s, dl_room()) + 63u) / 64u); atomicStore(&edges[2], 1u); atomicStore(&edges[3], 1u);
   let k = dl_fac_at(c0).y; var h = bitcast<vec4u>(hist[k]); h.z = e + 1u; hist[k] = bitcast<vec4f>(h);
-}
-@compute @workgroup_size(64)
-fn dl_refine_main(@builtin(global_invocation_id) gid: vec3u) {
-  let t = gid.x; let cells = atomicLoad(&edges[0]); let room = dl_room();
-  var q = 1u; for (; q < (dl_stride() + 1u) / 2u; q++) { let m = dl_side(q); if (cells * m * m <= room) { break; } }
-  if (t == 0u) { hist[dl_refined_at(0u) - 1u] = vec4f(f32(q), 0., 0., 0.); }
-  let m = dl_side(q); let e = t / (m * m);
-  if (e >= cells || (e + 1u) * m * m > room) { return; }
-  let c = atomicLoad(&edges[4u + 2u * e]); let mask = atomicLoad(&edges[5u + 2u * e]);
-  let r = t % (m * m); let gw = dl_grid().x; let px = vec2u(c % gw, c / gw) * dl_stride() + vec2u(r % m, r / m) * q;
-  let res = frame.res; if (any(vec2f(px) >= res)) { return; }
-  let rd = cam_dir(vec2f(px) + .5 + vu.jit.xy, res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz);
-  g_di = px.y * u32(res.x) + px.x;
-  let hit = primary_hit(frame.eye.xyz, rd, vec2i(px)); if (!hit.ok) { return; }
-  let C = dl_corners(px, hit.p, hit.n, 0u); g_dl_f = Words(); var known = 0u;
-  for (var b = (C.m.x | C.m.y | C.m.z | C.m.w) & ~mask; b != 0u; b &= b - 1u) {
-    let i = firstTrailingBit(b); let f = dl_corner_fac(C, i); if (f >= 0.) { dl_put(i, f); known |= 1u << i; }
-  }
-  known |= dl_march(px, hit.p, hit.n, mask, 0., false);
-  let k = dl_refined_at(t); dl_store(vec2u(k, k + 1u), known);
 }
 // the light through them, dispatched over every pixel
 @compute @workgroup_size(8, 8)
@@ -1306,4 +1300,11 @@ fn near_main(@builtin(global_invocation_id) gid: vec3u) {
   let rot = near_rot(gid.xy);
   let E = near_trace(pn, hit.n, clamp(i32(vu.near.y), 1, 16), rot.x, rot.y, &occ);
   hist[k] = vec4f(E, occ); hist[k + 1u] = vec4f(pn, pack_n(hit.n));
+  let g = gid.y * nq.x + gid.x; let at = near_hits() * g;
+  for (var i = 0u; i < 16u; i++) {
+    if (i >= g_near_n) { break; }
+    if (i % 4u == 0u) { hits[at + 5u * (i / 4u)] = g_near_w[i / 4u]; }
+    hits[at + 5u * (i / 4u) + 1u + i % 4u] = g_near_h[i];
+  }
+  list_hits(g, g_near_n, nq.x * nq.y, clamp(vu.near.y, 1u, 16u));
 }

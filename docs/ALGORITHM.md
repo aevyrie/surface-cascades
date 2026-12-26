@@ -655,7 +655,7 @@ passes the cells such an edge may cross are refined. `dl_edge_main` lists, with 
 corners (its own and those around them: an edge's faint rim reaches into cells whose own corners agree) have factors for a
 light that differ by more than 0.35, and each whose own corners lie on different surfaces (a contact shadow along the crease
 can be thinner than a cell), where that can make more than 3% of the direct light there; not lights weak enough to take
-the probes' factors (below), which both the grid and its cells do. `dl_refine_main` marches these
+the probes' factors (below), which both the grid and its cells do. `dl_main`, run again, marches these
 lights at the listed cells' own pixels, with one cone each where the grid's marches split a penumbra's; the other lights
 keep the corners' mean. The tile's proofs are used where the pixel's ray starts inside the tile's ball. The fill then
 takes such a cell's samples in place of its corners. At most 131,072 samples are marched: where every pixel of the listed
@@ -667,6 +667,10 @@ A light whose unshadowed irradiance at a grid pixel is at most 5% / N of that of
 shadow factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of
 what the N can give, so their coarser shadows can move the pixel's direct light by no more than that. Lights proved
 blocked count too: otherwise the choice, and with it the light's shadow, would change from one tile to the next.
+
+The hits of every ray pass (cascades, coarse probes' near fields, mover cascades, near trace, reflections) are shaded
+in one place (`hit_shade.wgsl`): the pass that traces stores each hit's point, direction and weight, and a dispatch right
+after it, one thread per hit, adds the hit's light times its weight to the ray's result.
 
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
 quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every
