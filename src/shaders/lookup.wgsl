@@ -111,10 +111,31 @@ fn irr_terms(p: vec3f, n: vec3f, vis: bool, base: bool) -> vec3f { _ = probe_rea
 // Cascade-0 irradiance (or, with LOD, the finest active level at p, blended across range and ring boundaries).
 // The movers' own light first (mover_light; on: the mover p is on, if known): where it makes up all of it, the world's
 // probes, and with vis their rays, are not read.
+// g_pf_miss: the share of it that no probe on the surface's side gives, at any level.
 fn irr_at(p: vec3f, n: vec3f, vis: bool, on: i32) -> vec3f {
-  let m = mover_light(p, n, on, false);
+  let m = mover_light(p, n, on, false); g_pf_miss = 0.;
   if (m.w >= 1.) { return m.e; }
-  return mix(irr_terms(p, n, vis, false), m.e, m.w);
+  let E = irr_terms(p, n, vis, false); g_pf_miss *= 1. - m.w;
+  return mix(E, m.e, m.w);
+}
+// The irradiance's fallback (its test, its levels) for a surface at p whose side normal is ns, evaluated for normal n:
+// rgb, and in a the share of it some probe gives. test: only whether there is a probe (a > 0). Else p lies on
+// a surface that is only known to be met along -ns, and p must be on the probe's side too, as it is not for those on
+// that surface's back.
+fn side_irr(p: vec3f, ns: vec3f, n: vec3f, test: bool) -> vec4f {
+  var E = vec3f(0.); var rest = 1.;
+  for (var lv = i32(ring_pick(p).x) * nls(); lv >= 0 && rest > 0.; lv = coarser(lv)) {
+    var A = vec3f(0.); var ws = 0.;
+    for (var j = 0; j < 8; j++) {
+      let c = probe_w(lv, p, ns, j, false); if (c.k < 0) { continue; }
+      let w = c.tri * probe_side(lv, g_pn[c.k].xyz, p, ns); if (w <= 0.) { continue; }
+      if (test) { return vec4f(1.); }
+      let v = w * probe_side(lv, p, g_pn[c.k].xyz, g_pn[lvl.num.y + c.k].xyz);
+      if (v > 0.) { A += v * sh_irr(c.k, n); ws += v; }
+    }
+    if (ws > 0.) { let k = rest * min(ws / .15, 1.); E += (k / ws) * A; rest -= k; }
+  }
+  return select(vec4f(0.), vec4f(E / (1. - rest), 1. - rest), rest < 1.);
 }
 
 // Debug helpers: usable cascade-0 probes around p, and the normal the lookup's cosine irradiance is about.
@@ -829,7 +850,7 @@ fn hit_light(p: vec3f, n: vec3f, mover: bool, on: i32, bounce: bool, base: bool)
 var<private> g_pf_ok: bool = false;
 fn probe_factors(ro: vec3f, n: vec3f) -> Words { return probe_read(ro, n, true, false, false, false); }
 // probe_read's irradiance (with `irr`), and with g_hit_stored the probes' stored direct light (VIS_EDIR)
-var<private> g_pf_irr: vec3f;
+var<private> g_pf_irr: vec3f; var<private> g_pf_miss: f32;
 var<private> g_pf_ed: vec3f;
 // With `vis` the lights' shadow factors at ro (normal n) from the probes (probe_factors); with `irr` the irradiance
 // there (g_pf_irr). Both read the ring stack ring_pick selects and, across its band, the next one (weight rp.y).
@@ -857,7 +878,7 @@ var<private> g_pf_ed: vec3f;
 // second tier (after both stacks').
 const PR_LO: i32 = 0; const PR_HI: i32 = 1; const PR_VIS: i32 = 2; const PR_TIER2: i32 = 3;
 fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool, see: bool) -> Words {
-  g_pf_ok = false; g_pf_irr = vec3f(0.);
+  g_pf_ok = false; g_pf_irr = vec3f(0.); g_pf_miss = 0.;
   let rp = ring_pick(ro);
   var Lq = 0.; if (irr && !base) { Lq = lod_level(ro); }
   var V = array<vec4f, VIS_ACC>(); var cov = 0.; var Eb = vec3f(0.);
@@ -910,7 +931,7 @@ fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool, see: bool) 
         } else {
           if (ws > 0.) { let a = rf * min(ws / .15, 1.); Ef += (a / ws) * A; rf -= a; }
           lv = select(-1, coarser(lv), rf > 0.);
-          if (lv < 0) { fb = false; if (rf < 1.) { Eb += (w / (1. - rf)) * Ef; } }
+          if (lv < 0) { fb = false; if (rf < 1.) { Eb += (w / (1. - rf)) * Ef; } else { g_pf_miss += w; } }
         }
       } else { lv = select(-1, v0, rv > 0.); }
       if (lv >= 0) { continue; }
