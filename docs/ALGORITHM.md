@@ -321,18 +321,12 @@ plane and a pixel footprint scaled by s, fading out to nothing at normals 37° a
 face the surface; a point without probes on the surface's side adds nothing to E and lowers its coverage (E9). Where no point is on the pixel's surface, a part narrower than the grid, it takes the nearest within
 t_k that faces its way (normals within 60°), and where there is none the probes' irradiance.
 
-E accumulates in a reprojected history, except at a pixel with a moving object within its trace's
-reach, at this frame's pose or the last frame's: its estimate is that frame's alone, as history describes the pose
-it was traced at, and next to a moving object would trail it (a contact shadow left where a foot was, a lit patch where
-it now is). The
-test is a lower bound on the object's distance at either pose: each mover that moved carries a bound on how far any
-of its points moved since the last frame (its sphere centre's step plus the rotation's change at its bounding
-radius), subtracted from its bounding sphere's distance.
+E is the frame's own: every pattern's part is in each pixel's average, so nothing is left for a history to average, and
+a contact shadow neither trails what casts it nor lags the light.
 
 - **E6, estimator noise.** The contact term is an average over 9 N fixed directions (36 at the default 4 rays per point):
   the edge of a near occluder's shadow has that many faint steps, each a ramp 6 s pixels wide. Beside an edge, where some of the tent's points lie on
-  another surface, the patterns no longer weigh alike and a trace of the 3 s pixel tile can show; history averages it as
-  the view moves, trading it for lag (E7), and next to a moving object it stays.
+  another surface, the patterns no longer weigh alike and a trace of the 3 s pixel tile can show.
 - **E6b, contact blur.** The tent and the interpolation spread the estimate over up to 6 s pixels of its surface (a
   standard deviation of 1.2 s): a contact shadow is that much
   wider, and lighter at its line, than the traced one (s = 2 at 1280×800; medium: 3).
@@ -468,10 +462,9 @@ takes little longer than one over the longest rays. Only the sum over a texel's 
   the texel's own, blends into the history and accounts the slices' changes, with no field reads.
 A slice both in the work list and in a wake list runs once, from the work list if its cell is new. A full update runs in chunks of 2^19
 texels, each through the three kernels, parents' texels first. A wake list's length is known on the GPU alone; its
-workgroups are dispatched for the most it may run, and those past its end stop at once. Bounces arrive one per frame. Pixel history holds up to 31 frames, with a neighbourhood
-clip.
+workgroups are dispatched for the most it may run, and those past its end stop at once. Bounces arrive one per frame.
 
-- **E7, temporal lag.** After a change, stale probes and history delay convergence. The step response is
+- **E7, temporal lag.** After a change, stale probes delay convergence. The step response is
   measured with `--ghost` and `tools/converge.py`.
 
 ## Antialiasing

@@ -8,7 +8,7 @@ struct SdfU {
   f_off: vec4i,               // data offsets (vec4 units): instances, fields; the brick pool's slots along x, y
   f_pool: vec4f,              // 1 / brick pool dims (texels)
   mv_n: vec4u,                // mesh movers (at most 8), -, -, 1 if one is a direct light
-  mv: array<vec4f, 160>,      // per mover: local-from-world rows (3), (world centre, bounding-sphere radius of the triangles; < 0 = off), (field, material, 1 if a direct light, how far any of its points moved since the last frame: 0 if it didn't)
+  mv: array<vec4f, 160>,      // per mover: local-from-world rows (3), (world centre, bounding-sphere radius of the triangles; < 0 = off), (field, material, 1 if a direct light, -)
 }
 @group(0) @binding(15) var<uniform> su: SdfU;
 @group(0) @binding(16) var f_pool: texture_3d<f32>;               // field brick pool, RG8Unorm: distance, palette index
