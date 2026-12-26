@@ -133,13 +133,20 @@ fn pixel(p: vec2u) -> vec3f {
 }
 
 // The image averaged over grid texel `t` of the image region: the mean of the pixels whose block it is (the blocks
-// partition the image, so every pixel's light enters the grid once).
+// partition the image, so every pixel's light enters the grid once). A bilinear read at the corner between four pixels
+// is their mean; an odd block's last column and row are read at their pixels' centres, and count half.
 fn downsample(t: vec2u) -> vec4f {
   let lo = t * fu.res / fu.region;
   let hi = max((t + 1u) * fu.res / fu.region, lo + 1u);
+  let step = select(2u, 1u, fu.fireflies != 0u);
   var c = vec3f(0.);
-  for (var y = lo.y; y < hi.y; y++) {
-    for (var x = lo.x; x < hi.x; x++) { c += pixel(vec2u(x, y)); }
+  for (var y = lo.y; y < hi.y; y += step) {
+    for (var x = lo.x; x < hi.x; x += step) {
+      let p = vec2u(x, y); let n = min(hi - p, vec2u(step));
+      if (step == 1u) { c += pixel(p); continue; }
+      let s = textureSampleLevel(samples, samp, (vec2f(p) + .5 * vec2f(n)) / vec2f(fu.res), 0.).rgb;
+      c += clamp(s, vec3f(0.), vec3f(6e4)) * f32(n.x * n.y);
+    }
   }
   let n = hi - lo;
   return vec4f(c / f32(n.x * n.y), 0.);
