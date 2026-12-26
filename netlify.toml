@@ -1,0 +1,51 @@
+# Copied into dist/ by web/dist.sh: Netlify publishes the web-dist branch as built, without a build of its own.
+[build]
+  publish = "."
+  command = ""
+
+# Netlify merges every rule that matches a path, so the rules below match disjoint paths.
+
+# The page, its script, the scenes, the build id and the scene list revalidate on every load.
+[[headers]]
+  for = "/"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
+  for = "/index.html"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
+  for = "/app.js"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
+  for = "/early.js"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
+  for = "/pipelines.js"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
+  for = "/pkg/build-id.txt"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
+  for = "/pkg/catalog.json"
+  [headers.values]
+    Cache-Control = "no-cache"
+
+# The wasm, its bindings and the scenes' recordings are requested with the build id in their URL (?v=<id>), so a cached
+# copy is never stale.
+[[headers]]
+  for = "/pkg/surface-rc*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+[[headers]]
+  for = "/pkg/scenes/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
