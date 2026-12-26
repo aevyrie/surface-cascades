@@ -180,7 +180,7 @@ pub fn precedence_lint(name: &str, src: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     #[test]
     fn precedence_lint_catches_what_tint_rejects() {
         for bad in ["let a = s << 8u | b;", "let a = x & y == z;", "let a = x + y | z;", "let a = 1u << 2u << 3u;", "f(a | b & c);"] {
@@ -294,7 +294,7 @@ mod tests {
     }
 
     /// The shader registry, set up once for the tests that compose sources (they run in parallel).
-    fn init_once() {
+    pub fn init_once() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(super::init);
     }

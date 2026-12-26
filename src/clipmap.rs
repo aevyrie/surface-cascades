@@ -487,8 +487,8 @@ impl FieldGpu {
         if let Some(cfg) = init.clip {
             let nl = cfg.levels.min(MAXL);
             // the static pages of levels 0..nl, then the movers'
-            let page_tex = device.create_texture(&tex3d_desc("clip pages", [NB as u32, NB as u32, (2 * NB as usize * nl) as u32], wgpu::TextureFormat::R32Uint, wgpu::TextureUsages::empty()));
-            let dense_tex = device.create_texture(&tex3d_desc("clip dense", [DENSE as u32, DENSE as u32, ((DENSE as usize + 1) * nl) as u32], wgpu::TextureFormat::R16Float, wgpu::TextureUsages::empty()));
+            let page_tex = device.create_texture(&tex3d_desc("clip pages", [NB as u32, NB as u32, (2 * NB as usize * nl) as u32], wgpu::TextureFormat::R32Uint, READ_BACK));
+            let dense_tex = device.create_texture(&tex3d_desc("clip dense", [DENSE as u32, DENSE as u32, ((DENSE as usize + 1) * nl) as u32], wgpu::TextureFormat::R16Float, READ_BACK));
             let l0 = layout(
                 device,
                 "clip composite g0",
@@ -546,7 +546,7 @@ impl FieldGpu {
             // the pool: the cap's slots in whole layers of POOL_XY² (at most the 3D texture's depth)
             let lim = device.limits().max_texture_dimension_3d;
             let slots = cap_slots(cfg.cap_mb).div_ceil(POOL_XY * POOL_XY).clamp(1, lim / 9) * POOL_XY * POOL_XY;
-            let pool_tex = device.create_texture(&tex3d_desc("clip brick pool", [9 * POOL_XY, 9 * POOL_XY, 9 * slots / (POOL_XY * POOL_XY)], wgpu::TextureFormat::Rg8Unorm, wgpu::TextureUsages::empty()));
+            let pool_tex = device.create_texture(&tex3d_desc("clip brick pool", [9 * POOL_XY, 9 * POOL_XY, 9 * slots / (POOL_XY * POOL_XY)], wgpu::TextureFormat::Rg8Unorm, READ_BACK));
             let pool_view = pool_tex.create_view(&Default::default());
             let t = [9 * POOL_XY, 9 * POOL_XY, 9 * slots / (POOL_XY * POOL_XY)].map(|v| 1.0 / v as f32);
             s.uni.clip_pool = [t[0], t[1], t[2], 1.0 / MV_LAYERS as f32];
@@ -728,6 +728,14 @@ impl FieldGpu {
                 self.uni.clip_lv[li] = [lv.h, 8.0 * o.x as f32, 8.0 * o.y as f32, 8.0 * o.z as f32];
                 for (lo, hi) in lv.take_dense_dirty() {
                     let n = (hi - lo).as_uvec3();
+                    // its rows packed: wgpu's D3D12 takes a copy's layers to lie the copy's own height apart,
+                    // whatever rows_per_image says
+                    let mut texels: Vec<u16> = Vec::with_capacity((n.x * n.y * n.z) as usize);
+                    for z in lo.z..hi.z {
+                        for y in lo.y..hi.y {
+                            texels.extend_from_slice(&lv.dense[dense_index(IVec3::new(lo.x, y, z))..][..n.x as usize]);
+                        }
+                    }
                     let write = |z: i32, depth: u32| {
                         queue.write_texture(
                             wgpu::TexelCopyTextureInfo {
@@ -736,8 +744,8 @@ impl FieldGpu {
                                 origin: wgpu::Origin3d { x: lo.x as u32, y: lo.y as u32, z: li as u32 * (DENSE as u32 + 1) + z as u32 },
                                 aspect: wgpu::TextureAspect::All,
                             },
-                            bytemuck::cast_slice(&lv.dense[dense_index(lo)..]),
-                            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(2 * DENSE as u32), rows_per_image: Some(DENSE as u32) },
+                            bytemuck::cast_slice(&texels),
+                            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(2 * n.x), rows_per_image: Some(n.y) },
                             wgpu::Extent3d { width: n.x, height: n.y, depth_or_array_layers: depth },
                         );
                     };
@@ -904,6 +912,8 @@ const STATS_FRAMES: u32 = 240;
 const PHASES: [&str; 7] = ["scroll", "queue", "bricks", "movers", "fill", "upload", "jobs"];
 /// pool slots along x and y (sdf_clip.wgsl clip_slot)
 const POOL_XY: u32 = 64;
+/// what the tests read back
+const READ_BACK: wgpu::TextureUsages = if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() };
 /// a slot's bytes (9³ RG8Unorm texels)
 const BRICK_BYTES: usize = 9 * 9 * 9 * 2;
 /// the brick cache's memory cap by default, MB (`--clip-mb`, setting clipMB)
@@ -1532,5 +1542,107 @@ mod tests {
             }
         }
         assert_eq!(upload(&mut lv, &mut tex), 0);
+    }
+
+    /// Texture t's texels, rows and layers packed.
+    fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, t: &wgpu::Texture) -> Vec<u8> {
+        let (size, texel) = (t.size(), t.format().block_copy_size(None).unwrap());
+        let row = (texel * size.width).next_multiple_of(256);
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (row * size.height * size.depth_or_array_layers) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(size.height) };
+        enc.copy_texture_to_buffer(t.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buf, layout }, size);
+        queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let bytes = buf.slice(..).get_mapped_range().unwrap();
+        bytes.chunks(row as usize).flat_map(|r| &r[..(texel * size.width) as usize]).copied().collect()
+    }
+
+    /// What the GPU holds that it shouldn't: page words, dense samples, and resident bricks with a voxel more than a
+    /// voxel's length off the least of the listed instances' distances (the fields' own reads differ by less).
+    fn gpu_faults(device: &wgpu::Device, queue: &wgpu::Queue, g: &FieldGpu) -> [usize; 3] {
+        let (clip, lib) = (g.clip.as_ref().unwrap(), g.lib.as_ref().unwrap());
+        let differ = |a: &[u8], b: &[u8], n: usize| a.par_chunks(n).zip(b.par_chunks(n)).filter(|(a, b)| a != b).count();
+        let pages: Vec<u32> = clip.levels.iter().flat_map(|l| l.page.clone()).collect();
+        let dense: Vec<u16> = clip.levels.iter().flat_map(|l| l.dense.iter().chain(&l.dense[..(DENSE * DENSE) as usize])).copied().collect();
+        let (pages_up, dense_up) = (read_back(device, queue, &clip.page_tex), read_back(device, queue, &clip.dense_tex));
+        let size = clip.pool.0.size();
+        let texels = read_back(device, queue, &clip.pool.0);
+        let bricks = (0..clip.cap).into_par_iter().filter(|&s| clip.owner[s as usize] != NO_OWNER).filter(|&s| {
+            let (li, b) = ((clip.owner[s as usize] >> 28) as usize, clip.slot_b[s as usize]);
+            let lv = &clip.levels[li];
+            let list = &lv.want[&(page_index(b) as u32)].list;
+            let slot = 9 * IVec3::new((s % POOL_XY) as i32, (s / POOL_XY % POOL_XY) as i32, (s / (POOL_XY * POOL_XY)) as i32);
+            (0..729).any(|v| {
+                let l = IVec3::new(v % 9, v / 9 % 9, v / 81);
+                let p = ((8 * b + l).as_vec3() + 0.5) * lv.h;
+                let d = list.iter().map(|&i| lib.inst_value_mip(i as usize, p, li)).fold(CAP * lv.h, f32::min) / lv.h;
+                let t = (slot + l).as_uvec3();
+                let read = texels[2 * ((t.z * size.height + t.y) * size.width + t.x) as usize];
+                ((read as f32 - 128.0) / 127.0 * CAP - d.clamp(-CAP, CAP)).abs() > 1.0
+            })
+        });
+        [differ(&pages_up, bytemuck::cast_slice(&pages), 4), differ(&dense_up, bytemuck::cast_slice(&dense), 2), bricks.count()]
+    }
+
+    /// The GPU holds what the CPU says (`gpu_faults`) after a first fill larger than the pool, and once the windows have
+    /// followed the eye away from it with a frame's budget, on every backend and shader compiler there is. Needs a GPU:
+    /// run with --ignored; env CLIP_SCENE: the scene.
+    #[test]
+    #[ignore]
+    fn the_gpu_holds_the_clipmap() {
+        crate::shaders::tests::init_once();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let key = std::env::var("CLIP_SCENE").ok().filter(|k| !k.is_empty()).unwrap_or("bevy-city".into());
+        let mut wrong = vec![];
+        for (backend, compiler) in [(wgpu::Backends::VULKAN, "fxc"), (wgpu::Backends::METAL, "fxc"), (wgpu::Backends::DX12, "fxc"), (wgpu::Backends::DX12, "dxc")] {
+            unsafe { std::env::set_var("WGPU_DX12_COMPILER", compiler) };
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: backend, backend_options: wgpu::BackendOptions::from_env_or_default(), ..wgpu::InstanceDescriptor::new_without_display_handle() });
+            let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() };
+            let Ok(adapter) = bevy::tasks::block_on(instance.request_adapter(&options)) else { continue };
+            let most = adapter.limits();
+            let limits = wgpu::Limits { max_buffer_size: most.max_buffer_size, max_storage_buffer_binding_size: most.max_storage_buffer_binding_size, ..Default::default() };
+            let (device, queue) = bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() })).unwrap();
+            let mut scene = crate::scenes::find(&key).unwrap();
+            let on_ground = scene.camera.target;
+            let crate::sdf::SdfPlan::Fields(plan) = crate::sdf::plan_sdf(&mut scene, root, &Default::default()) else { panic!("{key} is no mesh scene") };
+            let assets = root.join("assets");
+            crate::field_asset::bake_missing(&plan.srcs, &assets);
+            let builds = crate::field_asset::read(&plan.srcs, &assets).unwrap();
+            let mut init = plan.finish(builds).fields.unwrap();
+            init.clip.as_mut().unwrap().cam0 = on_ground;
+            shader_registry::forget();
+            let linear = wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() };
+            let mut g = FieldGpu::new(&device, &queue, Some(init), &device.create_sampler(&linear), &[false; 300]);
+            let mut timer = GpuTimer::new(&device, &queue, &Default::default());
+            let mut frame = |g: &mut FieldGpu| {
+                let mut enc = device.create_command_encoder(&Default::default());
+                g.encode(&mut enc, &mut timer);
+                queue.submit([enc.finish()]);
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            };
+            frame(&mut g);
+            let first = gpu_faults(&device, &queue, &g);
+            let still = SceneTime { time_ms: 0.0, light_on: true, poses: vec![], joints: vec![] };
+            let eye = on_ground + Vec3::new(24.0, 43.0, 34.0);
+            let mut quiet = 0;
+            while quiet < 3 * SEARCH_PARTS {
+                g.prepare(&device, &queue, &still, ClipView { eye, planes: None }, false, Some(1000.0));
+                let clip = g.clip.as_ref().unwrap();
+                quiet = if clip.jobs.is_empty() && clip.n_pend == 0 { quiet + 1 } else { 0 };
+                frame(&mut g);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let moved = gpu_faults(&device, &queue, &g);
+            println!("{key}, {:?} {compiler}: page words, dense samples, bricks wrong: {first:?} after the first fill, {moved:?} after a move ({})", adapter.get_info().backend, g.last);
+            wrong.push((first, moved));
+        }
+        assert!(wrong.iter().all(|w| *w == ([0; 3], [0; 3])), "{wrong:?}");
     }
 }
