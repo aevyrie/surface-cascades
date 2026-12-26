@@ -426,8 +426,13 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
   // The rays start where the field clears trace()'s hit tolerance (.002) twice over. Near a concave edge the offset
   // pixel pn can lie within it of the other face (the bias exceeds its height above it, or the trilinear field reads
   // short of the true distance there), and every ray would hit at t = 0 and return the radiance of the pixel's own spot.
-  var ro = pn; let dro = map_d(pn);
-  if (dro < NEAR_CLEAR) { ro += calc_n(pn) * (NEAR_CLEAR - dro); }
+  // A point inside another solid lies in a gap narrower than its offset, which the field and the probes do not resolve.
+  // `open`: as the gap closes on it, by the solid's depth there where its surface faces this one, light gets in no more.
+  var ro = pn; let dro = map_d(pn); var open = 1.;
+  if (dro < NEAR_CLEAR) {
+    let g = calc_n(pn); ro += g * (NEAR_CLEAR - dro);
+    open = 1. - saturate(-dot(g, n)) * saturate(-dro / frame.bias);
+  }
   // ray -1 runs along the surface to where the probes are read, which so stays on this side of any wall
   let off = t * (rot.y - .5) + b * (rot.x - .5); let ol = length(off); let od = off / max(ol, 1e-6);
   let omax = ol * max(lvx.c[nl.a].x, lvx.c[nl.b].x); var orun = omax;
@@ -473,7 +478,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
       M += wt * (U.E - Lf); cv += wt * vec2f(U.c, U.cov);
     }
   }
-  return NearT(PI * Lh / f32(nr) + M, cv.x, cv.y, nh / f32(nr));
+  return NearT(open * (PI * Lh / f32(nr) + M), cv.x, cv.y, nh / f32(nr));
 }
 fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {
   let nl = near_levels(pn, i32(vu.near.z));

@@ -178,11 +178,18 @@ fn clip_static(p: vec3f, L: i32, lv: ptr<function, i32>) -> vec2f {
 // their middle (fields.rs shell). A surface point's offset point p + n b (b: the half voxel the field may place the
 // surface off) that reads inside lies in one: deeper than a quarter voxel, on a sheet's back, where the field falls
 // further along n before it rises past the slab, so the lookups start the slab's depth farther out; less deep, on a
-// widened thin solid's face, where the field rises along n, so they start that much farther out.
+// widened thin solid's face, where the field rises along n, so they start that much farther out. Where the slab's depth
+// farther out is still inside, the solid is another one, resting on the surface: lookups stay at p + n b.
 const SHELL: f32 = 1.75;
 fn shell_lift(p: vec3f, n: vec3f, b: f32) -> f32 {
-  var h: f32; var lv: i32; let d = clip_dh(p + n * b, &h, &lv);
-  return select(max(-d, 0.), SHELL * h, d < -.25 * h);
+  var h: f32; var lv: i32; var d = 0.; var l = 0.;
+  for (var i = 0; i < 2; i++) {   // (one call site of the field)
+    d = clip_dh(p + n * (b + l), &h, &lv);
+    if (i == 1) { return select(l, 0., d < 0.); }
+    if (d >= -.25 * h) { break; }
+    l = SHELL * h;
+  }
+  return max(-d, 0.);
 }
 fn clip_d(p: vec3f) -> f32 { var h: f32; var lv: i32; return clip_dh(p, &h, &lv); }
 // the rigid movers' (distance, material id) at p, whose window level is L0 (movers in the clipmap; else none). sdf_movers_solid leaves out the

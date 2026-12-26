@@ -51,7 +51,8 @@ the slab's depth, still going on to coarser levels. Every other empty brick keep
 bounds are the mesh's grown by the slab's depth.
 A pixel whose offset point reads inside the field lies on a sheet's back (more than a quarter voxel deep) or on a
 widened thin solid's face, so its field lookups start the slab's depth, or that depth, farther out (`sdf_clip.wgsl`
-`shell_lift`, `view.wgsl` `px_bias`). Each ray sample reads a dense grid of the static distance at every fourth
+`shell_lift`, `view.wgsl` `px_bias`). If the point the slab's depth farther out is inside as well, the solid is another
+one resting on the surface, not a slab, and the lookups stay at the offset point. Each ray sample reads a dense grid of the static distance at every fourth
 voxel (less its interpolation error, a bound) together with its brick's page, and steps on the larger bound: the
 dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. A fill (the first, and the bricks a scrolling window takes in)
 sets the dense samples of a brick whose centre lies at least three dense-sample reaches plus the band from any surface
@@ -300,7 +301,11 @@ there (a face over open space) the radiance beyond t_k is 0. A hit is shaded wit
 meets, as a specular hit is (`hit_id`, below): in the gap under a resting object, narrower than a voxel, the field's
 nearest-voxel material switches between the object's and the floor's in voxel-sized blocks, which the hits would
 carry into the contact shadow as tinted patches. Rays start where the distance field is at least twice
-the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. The solver traces [0, start) for coarse probes too (Coarse probes' near fields, below). The rays run
+the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. Where it lies inside
+another solid, the gap between the two is narrower than the offset (half a voxel), and neither the field nor the probes
+resolve the light in it: E is scaled by 1 − o·min(d / b, 1), with d the point's depth in the solid, b the offset and o =
+max(−∇d·n, 0) how squarely the solid faces the surface. So it falls to 0 where the two touch, and a wall beside the
+surface (o = 0) leaves it as it is. The solver traces [0, start) for coarse probes too (Coarse probes' near fields, below). The rays run
 before the view pass, from this frame's G-buffer, at a fixed number of points per frame whatever the resolution and
 whatever moves (setting `contactDetail`; high, the default: 256,000; medium: 113,800): the pixels of a grid of stride
 s = max(2, √(pixels / points)), and nothing in it changes from frame to
