@@ -49,7 +49,7 @@ pub type MoverSdf = (usize, Arc<dyn Fn(Vec3) -> f32 + Send + Sync>, Bounds);
 pub struct SdfOpts {
     pub clip_voxel: Option<f32>,
     pub clip_levels: Option<usize>,
-    /// the clipmap brick cache's memory cap, MB (clipmap.rs CLIP_MB)
+    /// the clipmap brick cache's memory cap, MB (None: clipmap.rs default_cap_mb)
     pub clip_mb: Option<f32>,
     pub mesh_voxel: Option<f32>,
     /// mesh movers only evaluated directly (`--sdf-movers direct`)
@@ -252,7 +252,7 @@ pub struct ClipPlan {
     bounds: Bounds,
     cam0: Vec3,
     movers_in_clip: bool,
-    clip_mb: f32,
+    clip_mb: Option<f32>,
     mesh_mats: Vec<crate::mesh::MatRow>,
     raster: Option<crate::raster::RasterData>,
     surface: Option<MeshSurface>,
@@ -344,7 +344,7 @@ async fn clip_plan(
         bounds: b,
         cam0,
         movers_in_clip: !o.movers_direct,
-        clip_mb: o.clip_mb.unwrap_or(crate::clipmap::CLIP_MB),
+        clip_mb: o.clip_mb,
         mesh_mats,
         raster,
         surface,
@@ -433,7 +433,7 @@ impl ClipPlan {
             raster: self.raster,
             fields: Some(FieldsInit {
                 lib,
-                clip: Some(ClipCfg { h0, levels: nl, movers_in_clip: self.movers_in_clip, cam0: self.cam0, world, cap_mb: self.clip_mb }),
+                clip: Some(ClipCfg { h0, levels: nl, movers_in_clip: self.movers_in_clip, cam0: self.cam0, world, cap_mb: self.clip_mb, pool: None }),
                 movers: mv.into_iter().map(|m| m.0).collect(),
                 bodies,
                 first: None,

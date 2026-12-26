@@ -377,3 +377,27 @@ impl Uploads {
         self.data.clear();
     }
 }
+
+/// The GPU's memory in bytes, as its backend reports it: DX12 the adapter's own video memory, Vulkan the largest heap
+/// on the device, Metal the most the system recommends the app to use. None: unknown.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn gpu_memory(adapter: &wgpu::Adapter) -> Option<u64> {
+    // SAFETY (all of them): the handles are only read, while the adapter lives
+    #[cfg(windows)]
+    if let Some(a) = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() } {
+        return unsafe { a.raw_adapter().GetDesc1() }.ok().map(|d| d.DedicatedVideoMemory as u64);
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(a) = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() } {
+        let m = unsafe { a.shared_instance().raw_instance().get_physical_device_memory_properties(a.raw_physical_device()) };
+        // (bit 0: DEVICE_LOCAL)
+        return m.memory_heaps_as_slice().iter().filter(|h| h.flags.as_raw() & 1 != 0).map(|h| h.size).max();
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(a) = unsafe { adapter.as_hal::<wgpu::hal::api::Metal>() } {
+        use objc2_metal::MTLDevice;
+        return Some(a.raw_device().recommendedMaxWorkingSetSize());
+    }
+    let _ = adapter;
+    None
+}

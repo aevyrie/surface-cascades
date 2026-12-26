@@ -35,6 +35,10 @@ naga = { version = "30", features = ["wgsl-in", "wgsl-out"] }
 # writes the baked fields (field_asset.rs; the app decodes them with ruzstd, which bevy uses)
 zstd = { version = "0.13", default-features = false, features = ["zstdmt"] }
 
+# the GPU's memory (gpu_util.rs gpu_memory); already in wgpu's dependency tree
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice"] }
+
 [features]
 # Rust hot patching of systems (dev builds under the Dioxus CLI: `dx serve --hot-patch`, see README "Development")
 hotpatch = ["bevy/hotpatching"]

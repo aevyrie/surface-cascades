@@ -39,6 +39,33 @@ impl GpuScope {
     }
 }
 
+/// The web: a scene's brick cache (clipmap.rs), created before its other GPU resources and in the scope they join.
+#[cfg(target_arch = "wasm32")]
+struct PoolWait {
+    scene: u32,
+    gpu: GpuScope,
+    mb: f32,
+    tex: wgpu::Texture,
+    /// the GPU had no room for it, once that is known
+    failed: std::sync::Arc<std::sync::OnceLock<bool>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl PoolWait {
+    fn new(device: &wgpu::Device, scene: u32, fields: &crate::clipmap::FieldsInit, mb: f32) -> Self {
+        let gpu = GpuScope::new();
+        let entered = gpu.enter();
+        let (tex, err) = fields.try_pool(device, mb);
+        drop(entered);
+        let failed = std::sync::Arc::new(std::sync::OnceLock::new());
+        let set = failed.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = set.set(err.await);
+        });
+        Self { scene, gpu, mb, tex, failed }
+    }
+}
+
 #[derive(Resource)]
 struct Gi {
     /// web: this scene's pipelines haven't all compiled yet
@@ -188,7 +215,9 @@ fn prepare_gi(
     mut snap: ResMut<FrameSnap>,
     perf: Res<SharedPerfRes>,
     images: Res<RenderAssets<GpuImage>>,
+    #[cfg(not(target_arch = "wasm32"))] adapter: Res<bevy::render::renderer::RenderAdapter>,
     #[cfg(target_arch = "wasm32")] mut announced: Local<u32>,
+    #[cfg(target_arch = "wasm32")] mut wait: Local<Option<PoolWait>>,
 ) {
     let wdev = device.wgpu_device();
     crate::shaders::reload(wdev);
@@ -202,6 +231,8 @@ fn prepare_gi(
         #[cfg(target_arch = "wasm32")]
         crate::web::forget_compiles();
         if slot.init.is_none() {
+            #[cfg(target_arch = "wasm32")]
+            wait.take();
             return;
         }
         // web: the scene setup below blocks the page, so the status line says what comes next a frame before it (the
@@ -211,7 +242,41 @@ fn prepare_gi(
             crate::web::status("compiling shaders...");
             return;
         }
+        // the clipmap's brick cache: natively its size from the GPU's memory; on the web its texture ahead of the rest,
+        // because a frame or more passes until it is known whether the GPU had room for it
+        #[cfg(target_arch = "wasm32")]
+        let mut ahead = None;
+        #[cfg(target_arch = "wasm32")]
+        let scene = slot.scene;
+        if let Some(f) = slot.init.as_mut().and_then(|i| i.fields.get_mut().unwrap().as_mut()).filter(|f| f.clip.is_some()) {
+            #[cfg(not(target_arch = "wasm32"))]
+            f.clip.as_mut().unwrap().cap_mb.get_or_insert_with(|| crate::clipmap::default_cap_mb(crate::gpu_util::gpu_memory(&adapter)));
+            #[cfg(target_arch = "wasm32")]
+            {
+                use crate::clipmap::{CLIP_MB, CLIP_MB_LOW};
+                let w = wait.take().filter(|w| w.scene == scene).unwrap_or_else(|| PoolWait::new(wdev, scene, f, f.clip.as_ref().unwrap().cap_mb.unwrap_or(CLIP_MB)));
+                match w.failed.get().copied() {
+                    None => {
+                        *wait = Some(w);
+                        return;
+                    }
+                    Some(true) if w.mb > CLIP_MB_LOW => {
+                        warn!("clipmap: no memory for a brick cache of {} MB, {CLIP_MB_LOW} MB instead", w.mb);
+                        drop(w);
+                        *wait = Some(PoolWait::new(wdev, scene, f, CLIP_MB_LOW));
+                        return;
+                    }
+                    Some(_) => {
+                        f.clip.as_mut().unwrap().pool = Some((w.tex, w.mb));
+                        ahead = Some(w.gpu);
+                    }
+                }
+            }
+        }
         let Some(init) = slot.init.take() else { return };
+        #[cfg(target_arch = "wasm32")]
+        let gpu = ahead.unwrap_or_else(GpuScope::new);
+        #[cfg(not(target_arch = "wasm32"))]
         let gpu = GpuScope::new();
         let entered = gpu.enter();
         let t0 = Instant::now();

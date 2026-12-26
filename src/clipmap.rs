@@ -112,8 +112,10 @@ pub struct ClipCfg {
     pub cam0: Vec3,
     /// the static instances' world box
     pub world: (Vec3, Vec3),
-    /// the brick cache's memory cap, MB
-    pub cap_mb: f32,
+    /// the brick cache's memory cap, MB (None: CLIP_MB; natively render.rs puts the GPU's `default_cap_mb` here)
+    pub cap_mb: Option<f32>,
+    /// the web: the cache's texture, created ahead (render.rs PoolWait), and the cap it is for
+    pub pool: Option<(wgpu::Texture, f32)>,
 }
 
 /// The window of a level of voxel h holding the box `world` (with two bricks to spare on each side), if it can:
@@ -182,6 +184,13 @@ pub struct FieldsInit {
 }
 
 impl FieldsInit {
+    /// The brick cache for a cap of mb MB (`try_pool`), once the levels are filled.
+    #[cfg(target_arch = "wasm32")]
+    pub fn try_pool(&self, device: &wgpu::Device, mb: f32) -> (wgpu::Texture, impl Future<Output = bool> + use<>) {
+        let (_, levels) = self.first.as_ref().expect("FieldsInit::fill_first");
+        try_pool(device, pool_slots(mb, need(levels), device.limits().max_texture_dimension_3d))
+    }
+
     /// The clipmap's CPU side, every brick of its windows round the start camera filled: a few seconds of one thread for
     /// a large scene, so it belongs to the scene's build, which on the web gives way to the page at each `pause`.
     /// `lights`: which static material ids are direct lights (solver.rs static_lights; ids past it count as lights, and
@@ -787,11 +796,10 @@ impl FieldGpu {
             let (statics, levels) = init.first.expect("FieldsInit::fill_first");
             s.uni.clip = [nl as f32, NB as f32, 0.0, CAP];
             s.uni.clip_dense = [1.0 / DENSE as f32, 1.0 / DENSE as f32, 1.0 / ((DENSE as usize + 1) * nl) as f32, DENSE as f32];
-            // the pool: the cap's slots, but no more than the scene can need
-            let slots = pool_slots(cfg.cap_mb, need(levels.iter().map(|l| l.pinned.map(|_| l.want.len()))), device.limits().max_texture_dimension_3d);
-            let pool_tex = pool_texture(device, slots);
+            let (pool_tex, cap_mb) = cfg.pool.unwrap_or_else(|| new_pool(device, cfg.cap_mb.unwrap_or(CLIP_MB), need(&levels)));
+            let slots = pool_tex.depth_or_array_layers() / 9 * POOL_XY * POOL_XY;
             s.uni.clip_pool = pool_scale(slots);
-            let cap = cap_slots(cfg.cap_mb).min(slots);
+            let cap = cap_slots(cap_mb).min(slots);
             s.clip = Some(Clip {
                 levels,
                 filler: Filler::new(statics.clone()),
@@ -1200,8 +1208,15 @@ const POOL_XY: u32 = 64;
 const READ_BACK: wgpu::TextureUsages = if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() };
 /// a slot's bytes (9³ RG8Unorm texels)
 const BRICK_BYTES: usize = 9 * 9 * 9 * 2;
-/// the brick cache's memory cap by default, MB (`--clip-mb`, setting clipMB)
+/// the brick cache's memory cap, MB, where the GPU's memory is unknown (`--clip-mb`, setting clipMB)
 pub const CLIP_MB: f32 = 128.0;
+/// ... and where the GPU has no room for the cap's
+pub const CLIP_MB_LOW: f32 = 64.0;
+/// The cap by default on a GPU with `memory` bytes: 1/32 of it, from CLIP_MB to 512 MB.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn default_cap_mb(memory: Option<u64>) -> f32 {
+    memory.map_or(CLIP_MB, |b| (b as f64 / 32.0 / 1048576.0).clamp(CLIP_MB as f64, 512.0) as f32)
+}
 /// The slots a cap of mb MB holds.
 fn cap_slots(mb: f32) -> u32 {
     (mb.max(0.0) as f64 * 1048576.0 / BRICK_BYTES as f64) as u32
@@ -1223,10 +1238,33 @@ fn pool_scale(slots: u32) -> [f32; 4] {
 fn pool_texture(device: &wgpu::Device, slots: u32) -> wgpu::Texture {
     device.create_texture(&tex3d_desc("clip brick pool", pool_dims(slots), wgpu::TextureFormat::Rg8Unorm, READ_BACK))
 }
-/// The most slots a scene can need: per level, the bricks it stores if its window holds the scene and so never moves
-/// (`Some`), else up to every brick of the window.
-fn need(levels: impl Iterator<Item = Option<usize>>) -> u32 {
-    levels.map(|n| n.unwrap_or((NB * NB * NB) as usize) as u32).sum()
+/// A pool of `slots`, and whether the GPU had no room for it (the texture is no good then).
+fn try_pool(device: &wgpu::Device, slots: u32) -> (wgpu::Texture, impl Future<Output = bool> + use<>) {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let tex = pool_texture(device, slots);
+    let err = scope.pop();
+    (tex, async move { err.await.is_some() })
+}
+/// The pool for a cap of mb MB and a scene that can need `need` slots, or for CLIP_MB_LOW if the GPU has no room for it;
+/// and that cap. (The web can't wait for the answer here: render.rs PoolWait.)
+fn new_pool(device: &wgpu::Device, mb: f32, need: u32) -> (wgpu::Texture, f32) {
+    let lim = device.limits().max_texture_dimension_3d;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (tex, failed) = try_pool(device, pool_slots(mb, need, lim));
+        if !bevy::tasks::block_on(failed) || mb <= CLIP_MB_LOW {
+            return (tex, mb);
+        }
+        println!("clipmap: no memory for a brick cache of {mb} MB, {CLIP_MB_LOW} MB instead");
+        (pool_texture(device, pool_slots(CLIP_MB_LOW, need, lim)), CLIP_MB_LOW)
+    }
+    #[cfg(target_arch = "wasm32")]
+    (pool_texture(device, pool_slots(mb, need, lim)), mb)
+}
+/// The most slots a scene can need: per level, the bricks it stores if its window holds the scene and so never moves,
+/// else up to every brick of the window.
+fn need(levels: &[Level]) -> u32 {
+    levels.iter().map(|l| if l.pinned.is_some() { l.want.len() as u32 } else { (NB * NB * NB) as u32 }).sum()
 }
 /// the movers' brick pool: the distance and the material id of a slot in its first two channels (a format that
 /// WebGPU lets a shader write)
@@ -1706,8 +1744,11 @@ mod tests {
     fn pool_holds_the_cap_or_the_need() {
         let layer = POOL_XY * POOL_XY;
         let window = (NB * NB * NB) as u32;
-        assert_eq!(need([Some(2905)].into_iter()), 2905);
-        assert_eq!(need([None, None, Some(6891)].into_iter()), 2 * window + 6891);
+        let cfg = ClipCfg { h0: 0.1, levels: 3, movers_in_clip: true, cam0: Vec3::ZERO, world: (Vec3::splat(-80.0), Vec3::splat(80.0)), cap_mb: None, pool: None };
+        let mut levels: Vec<Level> = (0..3).map(|li| Level::new(&cfg, li)).collect();
+        assert!(levels[1].pinned.is_none() && levels[2].pinned.is_some());
+        levels[2].want.insert(7, Want { b: IVec3::ZERO, list: vec![], light: false });
+        assert_eq!(need(&levels), 2 * window + 1);
         assert_eq!(pool_slots(128.0, 2905, 2048), layer);
         assert_eq!(pool_slots(128.0, 0, 2048), layer);
         assert_eq!(pool_slots(128.0, layer + 1, 2048), 2 * layer);
@@ -1717,6 +1758,14 @@ mod tests {
             assert!(n >= cap_slots(mb) && n < cap_slots(mb) + layer);
         }
         assert_eq!(pool_slots(1e6, u32::MAX, 2048), 2048 / 9 * layer);
+    }
+
+    /// 1/32 of the GPU's memory within the limits; the web's size where it is unknown.
+    #[test]
+    fn default_cap_is_a_part_of_the_gpus_memory() {
+        let gb = |n: u64| Some(n << 30);
+        let caps = [None, gb(1), gb(4), gb(8), gb(12), gb(16), gb(24)].map(default_cap_mb);
+        assert_eq!(caps, [128.0, 128.0, 128.0, 256.0, 384.0, 512.0, 512.0]);
     }
 
     /// The coarsest level's bricks come first in the cache's order, and every other brick comes after the one a level up

@@ -5377,6 +5377,7 @@ dependencies = [
  "js-sys",
  "ktx2",
  "naga",
+ "objc2-metal 0.3.2",
  "rayon",
  "ruzstd",
  "serde_json",
