@@ -391,7 +391,8 @@ fn near_from_grid(pn: vec3f, n: vec3f, reach: f32) -> NearPx {
     let b = mix(1. - f, f, vec2f(o)); let v = hist[near_flt(vec2u(q))]; let u = m * (b.x * b.y + 1e-3);
     acc += u * v.rgb; sc += u * near_dec(v.a); ws += u;
   }
-  if (ws > 0.) { return NearPx(acc / ws, sc.x / ws, sc.y / ws, true); }
+  // (full coverage exactly 1, whatever the mean rounds to: near_indirect reads the probes below it)
+  if (ws > 0.) { return NearPx(acc / ws, sc.x / ws, min(sc.y / ws * 1.001, 1.), true); }
   var da = reach; var best = vec2i(-1);
   for (var j = 0; j < 16; j++) {
     let q = q0 + vec2i(j & 3, j >> 2) - 1;
