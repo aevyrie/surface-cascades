@@ -860,7 +860,7 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
     }
     let fs = dl_corner_fac(C, 8u);
     if ((todo & 256u) != 0u && fs != 0.) {
-      let L = lit_sun(n);
+      let L = lit_sun(n, ro);
       if (L.s > 0.) {
         if (fs < 0.) { miss |= 256u; }
         else { dl_add(L, fs, n); if (spec) { g_dl.S += spec_sun(S, g_dl_sh); } }
@@ -893,10 +893,10 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
 // receiver's horizon only (sphere_illum, rect_illum clip it; the sun's cosine); its shadow cone: axis l, length tmax,
 // half-angle tangent tan_a. s <= 0: it doesn't reach p. The same light as lookup.wgsl direct_light_m gives a hit.
 struct Lit { K: vec3f, s: f32, l: vec3f, tmax: f32, tan_a: f32 }
-fn lit_sun(n: vec3f) -> Lit {
+fn lit_sun(n: vec3f, ro: vec3f) -> Lit {
   let l = normalize(frame.sun_dir.xyz); let c = dot(n, l);
   let on = dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0. && c > 0.;
-  return Lit(frame.sun_col.xyz * c, select(0., 1., on), l, 30., frame.sun_ext.x);
+  return Lit(frame.sun_col.xyz * c, select(0., 1., on), l, sun_end(ro, l, 0.), frame.sun_ext.x);
 }
 fn lit_sphere(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
   let c = frame.light_pos_r[i].xyz; let R = frame.light_pos_r[i].w;
@@ -937,7 +937,7 @@ fn dl_put(i: u32, f: f32) {
   g_dl_f[select(0u, i / 16u, S_VEC == 2u)] |= select(vec4u(0u), v, vec4u(0u, 1u, 2u, 3u) == vec4u((i >> 2u) & 3u));
 }
 fn dl_lit(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
-  if (i == 8u) { return lit_sun(n); }
+  if (i == 8u) { return lit_sun(n, ro); }
   if (i < 8u) { return lit_sphere(i, p, n, ro); }
   return lit_rect(i - 9u, p, n, ro);
 }

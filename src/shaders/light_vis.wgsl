@@ -62,9 +62,10 @@ fn vis_plane(P: vec3f, rho: f32, rp: f32, l: vec3f, sun: bool, c: vec3f, R: f32,
     let dir = select(normalize(c - x), l, sun);
     let den = dot(nrm, dir);
     let s = dot(nrm, m - x) / den; let q = x + dir * s;
-    // the crossing lies ahead of every point of the ball, and short of the light's sphere (sun: 30 m march)
+    // the crossing lies ahead of every point of the ball, and short of the light's sphere (the sun: of the rays' end, R
+    // from P)
     ok = abs(den) >= .2 && s * dot(dir, l) >= rho + e + .02;
-    ok = ok && select(length(c - q) >= R + e + .02, s <= 30. - 2. * rho - e, sun);
+    ok = ok && select(length(c - q) >= R + e + .02, s <= R - 2. * rho - e, sun);
     if (ok) { ok = vis_dist(q) <= -(e + 2.5 * tan_c * (s + 2. * rho + .05) + .06); }
     if (ok && static_lights()) { ok = !is_direct_light(shadow_static_id(q)); }
   }
@@ -73,10 +74,10 @@ fn vis_plane(P: vec3f, rho: f32, rp: f32, l: vec3f, sun: bool, c: vec3f, R: f32,
 // light slot i (common.wgsl N_SLOTS) blocked for every point within rho of P
 fn vis_test(P: vec3f, rho: f32, i: u32) -> bool {
   let sun = i == 8u;
-  var l: vec3f; var D = 30.; var R = 0.; var c = vec3f(0.); var tan_c = .02;
+  var l: vec3f; var D = 0.; var R = 0.; var c = vec3f(0.); var tan_c = .02;
   if (sun) {
     if (dot(frame.sun_col.xyz, frame.sun_col.xyz) <= 0.) { return false; }
-    l = normalize(frame.sun_dir.xyz);
+    l = normalize(frame.sun_dir.xyz); D = sun_end(P, l, -rho);
   } else if (i < 8u) {
     c = frame.light_pos_r[i].xyz; R = frame.light_pos_r[i].w; D = length(c - P); l = (c - P) / max(D, 1e-6);
     tan_c = R / sqrt(max((D - rho) * (D - rho) - R * R, 1e-6));
@@ -105,7 +106,7 @@ fn vis_test(P: vec3f, rho: f32, i: u32) -> bool {
     // a run ended, or the march did inside one
     if (inside) {
       inside = false; runs++;
-      blocked = vis_plane(P, rho, rp, l, sun, c, R, m, nrm, tan_c);
+      blocked = vis_plane(P, rho, rp, l, sun, c, select(R, D, sun), m, nrm, tan_c);
     }
     if (blocked || end || runs >= 3) { break; }
     t += max(d, .01);
@@ -141,7 +142,7 @@ fn vis_cone(P: vec3f, nrm: vec3f, i: u32) -> VisCone {
   let ro = P + nrm * SH_LIFT;
   var l: vec3f; var tmax: f32; var tan_a: f32;
   if (i == 8u) {
-    l = normalize(frame.sun_dir.xyz); tmax = 30.; tan_a = frame.sun_ext.x;
+    l = normalize(frame.sun_dir.xyz); tmax = sun_end(ro, l, 0.); tan_a = frame.sun_ext.x;
   } else if (i < 8u) {
     let c = frame.light_pos_r[i].xyz; let R = frame.light_pos_r[i].w;
     let sin_a = min(R / max(length(c - P), 1e-3), .999);

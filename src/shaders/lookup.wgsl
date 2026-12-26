@@ -391,6 +391,13 @@ fn rect_illum(p: vec3f, n: vec3f, c: vec3f, e1: vec3f, e2: vec3f) -> f32 {
         + rect_clip_edge(n, q[2], q[3], &dn, &up) + rect_clip_edge(n, q[3], q[0], &dn, &up);
   return PI * abs(dot(n, s + rect_edge(dn, up)));
 }
+// How far the sun's rays (direction l toward it) run: to where they leave the scene's bounds, past which nothing casts
+// a shadow. The ray from p leaves by the nearest of the three faces toward the sun; with r > 0 the farthest any ray
+// starting within r of p runs, with r < 0 how far all starting within -r of it do.
+fn sun_end(p: vec3f, l: vec3f, r: f32) -> f32 {
+  let a = max(abs(l), vec3f(1e-6)); let e = (select(p - lvl.bmin.xyz, lvl.bmax.xyz - p, l > vec3f(0.)) + r) / a;
+  return max(min(e.x, min(e.y, e.z)), .01);
+}
 // Irradiance from the sun, sphere lights and rectangle lights, with SDF soft shadows (frame.direct = 0 turns it off for debugging).
 // The view pass records the pixel's own shadow factors (per light slot: common.wgsl N_SLOTS) so direct_spec reuses them instead of
 // tracing a second, hard shadow ray per light (g_vis_rec around the pixel's call).
@@ -493,7 +500,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
           if (vis_blocked(vw, 8u, frame.sun_dir.w)) { continue; }
           l = normalize(frame.sun_dir.xyz); let c = dot(n, l);
           if (!(c > 0.) && !g_vis_all) { continue; }
-          K = frame.sun_col.xyz * c; tmax = 30.; tan_a = frame.sun_ext.x; skip = (VSKIP & 1u) != 0u; slot = 8;
+          K = frame.sun_col.xyz * c; tmax = sun_end(ro, l, 0.); tan_a = frame.sun_ext.x; skip = (VSKIP & 1u) != 0u; slot = 8;
         } else if (k <= nl) {
           let i = k - 1u;
           if ((mask & (1u << i)) == 0u) { continue; }
@@ -613,7 +620,8 @@ fn tile_axis(b: u32, c: vec3f, rho: f32, lift: f32) -> TileAxis {
   let off = TileAxis(vec3f(0.), false, false, 0., 0., 0., 0., 0., 0., 0.);
   if (b == 8u) {
     if (dot(frame.sun_col.xyz, frame.sun_col.xyz) <= 0.) { return off; }
-    return TileAxis(normalize(frame.sun_dir.xyz), true, false, 0., 0., 0., frame.sun_ext.x, 0., 30., 30.);
+    let l = normalize(frame.sun_dir.xyz);
+    return TileAxis(l, true, false, 0., 0., 0., frame.sun_ext.x, 0., sun_end(c, l, rho), sun_end(c, l, -rho));
   }
   if (b < 8u) {
     if (b >= min(frame.num_lights, MAX_LIGHTS)) { return off; }

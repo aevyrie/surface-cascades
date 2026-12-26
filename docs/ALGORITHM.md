@@ -611,6 +611,9 @@ light skips that lookup, and a brick none of whose instances has a light's mater
 a sample there is known to be no light from the page read alone. Other
 emissive geometry is light the cascades gather like any other radiance.
 
+A sun ray runs to where it leaves the scene's bounds, past which nothing casts a shadow (`lookup.wgsl` `sun_end`): the
+march, the probes' tests and the tiles' proofs below all take that end.
+
 A light's shadow march returns 0 when its segment from the shading point toward the light's centre passes a point
 deeper inside solid than the cone's radius there. Each cascade-0 probe proves, from the static distance field, which
 lights are blocked in that sense for every point within one cascade-0 spacing of it: some plane crossing all those
