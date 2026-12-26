@@ -733,11 +733,13 @@ fn tile_light(b: u32, c: vec3f, rho: f32, lift: f32, B: array<vec4f, 4>) -> vec2
 // radius is below r + T max(r, .03): d0 >= r + (.5 + T) max(r, .03) makes it return there, if the later sample lies
 // short of the ray's end (fend) and within the march. The point is static solid, not a light's (its id), with no
 // moving object within the samples' reach (they read the static field there, as light_vis's blocked proof does).
-// The walk starts at pixel t t0 (where tile_light's clear proof ended: no solid before it).
+// The walk starts at pixel t t0 (where tile_light's clear proof ended: no solid before it), past the stretch a ray that
+// starts inside solid skips (start_slab).
 fn tile_blocked(b: u32, c: vec3f, rho: f32, lift: f32, t0: f32) -> bool {
   let A = tile_axis(b, c, rho, lift); if (!A.ok) { return false; }
   let T = max(A.T, .004); let K = max(A.Kt, .004 * A.Dp);
-  var t = select(t0, t0 * A.D / max(A.Dn, 1e-6), A.conv); var runs = 0; var inside = false;
+  let ts = max(t0, start_slab(c));
+  var t = select(ts, ts * A.D / max(A.Dn, 1e-6), A.conv); var runs = 0; var inside = false;
   for (var i = 0; i < TILE_BSTEPS; i++) {
     let q = c + A.l * t; let d = shadow_static_d(q);
     if (d >= 0.) {
