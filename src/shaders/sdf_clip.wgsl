@@ -324,6 +324,11 @@ fn march_level(p: vec3f, o: vec3f, r: vec3f, t: f32, on_ray: bool, sp: ptr<funct
 }
 fn march_static(p: vec3f, L: i32) -> f32 { var h: f32; var lv: i32; return clip_dh_l(p, L, &h, &lv); }
 fn march_dyn(p: vec3f, L: i32) -> vec2f { return clip_dyn_l(p, L); }
+// how far a shadow ray that starts inside solid goes on before it counts as blocked, at window level L: .7 of a voxel. A
+// longer step loses more of the shadow inside recesses, a shorter one leaves more of the field's margin dark.
+fn march_skip(L: i32) -> f32 { return .7 * su.clip_lv[max(L, 0)].x; }
+// march_skip for rays from around p: what lies nearer may be skipped, so it proves none of them blocked
+fn start_skip(p: vec3f) -> f32 { return march_skip(clip_level(p)); }
 const SH_LIP: f32 = 1.;   // every read bounds the distance from below
 fn shadow_dyn(p: vec3f) -> vec2f { return clip_dyn(p); }
 // material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
