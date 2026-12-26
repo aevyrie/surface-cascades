@@ -344,14 +344,14 @@ fn runs_gap(v: &[u32], gap: usize) -> Vec<std::ops::Range<usize>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn pose(x: f32) -> MovedPose {
         MovedPose { c: [x, 0.0, 0.0], r: 0.5, bc: [x, 0.0, 0.0], ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: [0.4, 0.3, 0.2] }
     }
 
-    fn state() -> Box<State> {
+    pub fn state() -> Box<State> {
         let lod = crate::lod::tests::two_levels();
         let entry = |n: usize, cells: usize, base: u32, index_at: u32, r: u32| RingEntry {
             pos: vec![[0.0; 4]; n],
@@ -367,7 +367,7 @@ mod tests {
         Box::new(State { lod, rings: vec![entry(10, 64, 0, 100, 4), entry(5, 8, 10, 164, 8)], bases: vec![0, 10], n_total: 15 })
     }
 
-    fn order(stamp: u32, lists: usize) -> Order {
+    pub fn order(stamp: u32, lists: usize) -> Order {
         let p = Vec3::new(0.15, 0.15, 0.05);
         let link = ParentLink { idx: [2, -1, -1, -1, -1, -1, -1, -1], ..Default::default() };
         let en = crate::rings::EntryUpdate {
