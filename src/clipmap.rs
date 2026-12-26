@@ -589,7 +589,7 @@ struct Clip {
     dense_view: wgpu::TextureView,
     /// brick pool (RG8Unorm, POOL_XY² slots a layer of 9 texels)
     pool: (wgpu::Texture, wgpu::TextureView),
-    /// slots allocated: the pool's size, the cap's at the start (FieldGpu::set_cap_mb)
+    /// slots allocated: the pool's size, the cap's at the start or what the scene can need if that is less
     slots: u32,
     /// slots in use at most: the cap
     cap: u32,
@@ -787,13 +787,10 @@ impl FieldGpu {
             let (statics, levels) = init.first.expect("FieldsInit::fill_first");
             s.uni.clip = [nl as f32, NB as f32, 0.0, CAP];
             s.uni.clip_dense = [1.0 / DENSE as f32, 1.0 / DENSE as f32, 1.0 / ((DENSE as usize + 1) * nl) as f32, DENSE as f32];
-            // the pool: the cap's slots in whole layers of POOL_XY² (at most the 3D texture's depth)
-            let lim = device.limits().max_texture_dimension_3d;
-            let slots = cap_slots(cfg.cap_mb).div_ceil(POOL_XY * POOL_XY).clamp(1, lim / 9) * POOL_XY * POOL_XY;
-            let pool_tex = device.create_texture(&tex3d_desc("clip brick pool", [9 * POOL_XY, 9 * POOL_XY, 9 * slots / (POOL_XY * POOL_XY)], wgpu::TextureFormat::Rg8Unorm, READ_BACK));
-            let pool_view = pool_tex.create_view(&Default::default());
-            let t = [9 * POOL_XY, 9 * POOL_XY, 9 * slots / (POOL_XY * POOL_XY)].map(|v| 1.0 / v as f32);
-            s.uni.clip_pool = [t[0], t[1], t[2], 1.0 / MV_LAYERS as f32];
+            // the pool: the cap's slots, but no more than the scene can need
+            let slots = pool_slots(cfg.cap_mb, need(levels.iter().map(|l| l.pinned.map(|_| l.want.len()))), device.limits().max_texture_dimension_3d);
+            let pool_tex = pool_texture(device, slots);
+            s.uni.clip_pool = pool_scale(slots);
             let cap = cap_slots(cfg.cap_mb).min(slots);
             s.clip = Some(Clip {
                 levels,
@@ -803,7 +800,7 @@ impl FieldGpu {
                 page_tex,
                 dense_view: dense_tex.create_view(&Default::default()),
                 dense_tex,
-                pool: (pool_tex, pool_view),
+                pool: (pool_tex.clone(), pool_tex.create_view(&Default::default())),
                 slots,
                 cap,
                 owner: vec![NO_OWNER; slots as usize],
@@ -1178,8 +1175,8 @@ impl FieldGpu {
         Some((fixed as f32 * mb, ((c.cap as usize - c.free.len()) * BRICK_BYTES) as f32 * mb, (c.cap as usize * BRICK_BYTES) as f32 * mb))
     }
 
-    /// The brick cache's memory cap, MB: at most the pool allocated at the start (ClipCfg::cap_mb). Lowering it
-    /// evicts bricks (Clip::fill's order); raising it lets more fill.
+    /// The brick cache's memory cap, MB: at most the pool allocated at the start (ClipCfg::cap_mb, or all the scene
+    /// can need). Lowering it evicts bricks (Clip::fill's order); raising it lets more fill.
     pub fn set_cap_mb(&mut self, mb: f32) {
         let Some(c) = self.clip.as_mut() else { return };
         let cap = cap_slots(mb).min(c.slots);
@@ -1208,6 +1205,28 @@ pub const CLIP_MB: f32 = 128.0;
 /// The slots a cap of mb MB holds.
 fn cap_slots(mb: f32) -> u32 {
     (mb.max(0.0) as f64 * 1048576.0 / BRICK_BYTES as f64) as u32
+}
+/// The pool's slots for a cap of mb MB and a scene that can need `need`: whole layers of POOL_XY², at most the 3D
+/// texture's depth `lim`.
+fn pool_slots(mb: f32, need: u32, lim: u32) -> u32 {
+    cap_slots(mb).min(need).div_ceil(POOL_XY * POOL_XY).clamp(1, lim / 9) * POOL_XY * POOL_XY
+}
+/// The texels of a pool of `slots`.
+fn pool_dims(slots: u32) -> [u32; 3] {
+    [9 * POOL_XY, 9 * POOL_XY, 9 * slots / (POOL_XY * POOL_XY)]
+}
+/// Its uniform, SdfU::clip_pool: one over each of them, and over the movers' pool's layers.
+fn pool_scale(slots: u32) -> [f32; 4] {
+    let [x, y, z] = pool_dims(slots).map(|v| 1.0 / v as f32);
+    [x, y, z, 1.0 / MV_LAYERS as f32]
+}
+fn pool_texture(device: &wgpu::Device, slots: u32) -> wgpu::Texture {
+    device.create_texture(&tex3d_desc("clip brick pool", pool_dims(slots), wgpu::TextureFormat::Rg8Unorm, READ_BACK))
+}
+/// The most slots a scene can need: per level, the bricks it stores if its window holds the scene and so never moves
+/// (`Some`), else up to every brick of the window.
+fn need(levels: impl Iterator<Item = Option<usize>>) -> u32 {
+    levels.map(|n| n.unwrap_or((NB * NB * NB) as usize) as u32).sum()
 }
 /// the movers' brick pool: the distance and the material id of a slot in its first two channels (a format that
 /// WebGPU lets a shader write)
@@ -1680,6 +1699,25 @@ fn tex3d_desc(label: &str, dims: [u32; 3], format: wgpu::TextureFormat, extra: w
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pool holds the cap's slots, or all a scene can need if that is less: the bricks of the levels that stay, and
+    /// a whole window of each that moves.
+    #[test]
+    fn pool_holds_the_cap_or_the_need() {
+        let layer = POOL_XY * POOL_XY;
+        let window = (NB * NB * NB) as u32;
+        assert_eq!(need([Some(2905)].into_iter()), 2905);
+        assert_eq!(need([None, None, Some(6891)].into_iter()), 2 * window + 6891);
+        assert_eq!(pool_slots(128.0, 2905, 2048), layer);
+        assert_eq!(pool_slots(128.0, 0, 2048), layer);
+        assert_eq!(pool_slots(128.0, layer + 1, 2048), 2 * layer);
+        // the cap's slots all fit, in less than a layer more than it
+        for mb in [64.0, 128.0, 384.0, 512.0] {
+            let n = pool_slots(mb, 6 * window, 2048);
+            assert!(n >= cap_slots(mb) && n < cap_slots(mb) + layer);
+        }
+        assert_eq!(pool_slots(1e6, u32::MAX, 2048), 2048 / 9 * layer);
+    }
 
     /// The coarsest level's bricks come first in the cache's order, and every other brick comes after the one a level up
     /// that holds it, wherever the eye: a place never has a finer brick and lacks a coarser one.

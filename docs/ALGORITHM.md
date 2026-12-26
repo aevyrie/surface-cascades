@@ -67,7 +67,9 @@ next frames, natively on a thread of low priority, on the web, which has no thre
 at most a quarter of it). Scripted runs other than benchmarks fill them on the frame of the move.
 
 The bricks that need a slot (those within the band of a surface) share a brick cache of fixed memory, a plain cap
-(128 MB by default, `--clip-mb`, setting clipMB at run time). A slot holds the brick's distances over its cap and its
+(128 MB by default, `--clip-mb`, setting clipMB at run time). It is allocated as the scene loads, no larger than the
+scene can need: a level whose window holds the scene never moves and needs the bricks it has, any other at most a
+window's. A slot holds the brick's distances over its cap and its
 material ids at 8 bits each (RG8, filtered in hardware). A brick that a window takes in drops the one it replaces at
 once, slots included; until it is filled and given a slot its page reads unfilled, and every lookup there takes
 the next coarser level, whose window holds the point too, so a lookup always meets a filled brick (the coarsest
