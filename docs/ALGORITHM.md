@@ -715,10 +715,13 @@ can be thinner than a cell), where that can make more than 3% of the direct ligh
 the probes' factors (below), which both the grid and its cells do. `dl_main`, run again, marches these
 lights at the listed cells' own pixels; the other lights
 keep the corners' mean. The tile's proofs are used where the pixel's ray starts inside the tile's ball. The fill then
-takes such a cell's samples in place of its corners. At most 131,072 samples are marched: where every pixel of the listed
-cells would take more, they are spaced by the least number of pixels that fits, in all cells alike, and the fill
-interpolates between them, also across the borders of neighbouring refined cells, which softens the edges. A light that no
-sample near the pixel knows takes the grid corners' factor. So the cost is bounded at any resolution.
+takes such a cell's samples in place of its corners. Where every pixel of the listed
+cells would take more than 131,072 samples, they are spaced by the least number of pixels that stays below that, in all
+cells alike and at most half a cell, and the fill interpolates between them, also across the borders of neighbouring
+refined cells, which softens the edges. Every listed cell is refined, with 2x2 samples at least, also where that takes
+more: the list is in the order the cells arrive, which changes from frame to frame, so any that were left out would be
+others each frame, and the shadow edges of a still picture would flicker. The grid bounds the cost: four samples for each
+of its points. A light that no sample near the pixel knows takes the grid corners' factor.
 
 A light whose unshadowed irradiance at a grid pixel is at most 5% / N of that of the N lights reaching it takes its
 shadow factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of
