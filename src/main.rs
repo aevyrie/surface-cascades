@@ -453,8 +453,10 @@ fn web_load(query: String) -> u32 {
         web::next_frame().await;
         let planned = plan_scene(&args);
         web_fetch_fields(&planned).await?;
-        let Some((scene, sdf)) = build_sdf(&args, planned) else { return Ok(()) };
-        let rings = place_probes(&args, &scene, &sdf, &web::pauses()).await;
+        let Some((scene, mut sdf)) = build_sdf(&args, planned) else { return Ok(()) };
+        let pause = web::pauses();
+        fill_clipmap(&scene, &mut sdf, &pause).await;
+        let rings = place_probes(&args, &scene, &sdf, &pause).await;
         let mut b = finish_build(&args, scene, sdf, rings);
         assets::web::clear();
         b.cfg.load = n;
@@ -501,7 +503,8 @@ async fn web_record(query: &str) -> Result<(), String> {
     web_fetch_glb(&args).await?;
     let planned = plan_scene(&args);
     web_fetch_fields(&planned).await?;
-    let (scene, sdf) = build_sdf(&args, planned).ok_or("no scene")?;
+    let (scene, mut sdf) = build_sdf(&args, planned).ok_or("no scene")?;
+    fill_clipmap(&scene, &mut sdf, &async || ()).await;
     let rings = place_probes(&args, &scene, &sdf, &async || ()).await;
     let b = finish_build(&args, scene, sdf, rings);
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::BROWSER_WEBGPU, ..wgpu::InstanceDescriptor::new_without_display_handle() });
@@ -532,7 +535,7 @@ fn scripted(args: &Args) -> bool {
     args.opts.shot.is_some() || args.opts.bench.is_some() || args.opts.ghost.is_some() || args.raw.iter().any(|a| a == "--frames")
 }
 
-/// A scene with its glTF loaded and its SDF planned (main.rs `plan_scene`), to be built (`build_sdf`, `place_probes`, `finish_build`).
+/// A scene with its glTF loaded and its SDF planned (main.rs `plan_scene`), to be built (`build_sdf`, `fill_clipmap`, `place_probes`, `finish_build`).
 struct Planned {
     scene: scenes::Scene,
     plan: sdf::SdfPlan,
@@ -544,8 +547,11 @@ struct Planned {
 /// `--bake-only`. (On the web, web_load takes these steps, with awaits between them.)
 #[cfg(not(target_arch = "wasm32"))]
 fn build_scene(args: &Args) -> Option<loader::SceneBuild> {
-    let (scene, sdf) = build_sdf(args, plan_scene(args))?;
-    let rings = bevy::tasks::block_on(place_probes(args, &scene, &sdf, &async || ()));
+    let (scene, mut sdf) = build_sdf(args, plan_scene(args))?;
+    let rings = bevy::tasks::block_on(async {
+        fill_clipmap(&scene, &mut sdf, &async || ()).await;
+        place_probes(args, &scene, &sdf, &async || ()).await
+    });
     Some(finish_build(args, scene, sdf, rings))
 }
 
@@ -629,6 +635,16 @@ fn build_sdf(args: &Args, p: Planned) -> Option<(scenes::Scene, sdf::SdfProvider
         return None; // debug: SDF bake (+ SDF_SLICES dumps) without opening a window
     }
     Some((scene, sdf))
+}
+
+/// The clipmap's bricks around the initial camera (clipmap.rs FieldsInit::fill_first).
+async fn fill_clipmap(scene: &scenes::Scene, sdf: &mut sdf::SdfProvider, pause: &impl AsyncFn()) {
+    let t0 = bevy::platform::time::Instant::now();
+    let lights = solver::static_lights(&scene.direct_ids, sdf.mesh_mats.len());
+    if let Some(f) = &mut sdf.fields {
+        f.fill_first(&lights, pause).await;
+        println!("clipmap: first fill {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+    }
 }
 
 /// The scene's probe rings around its initial camera (rings.rs), placed in full (scripted runs) or as far as a first

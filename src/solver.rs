@@ -736,7 +736,7 @@ impl Solver {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let fields = crate::clipmap::FieldGpu::new(device, queue, init.fields.lock().unwrap().take(), &sdf_samp, &ids);
+        let fields = crate::clipmap::FieldGpu::new(device, queue, init.fields.lock().unwrap().take(), &sdf_samp);
         // the clipmap's brick pool, page table, dense samples and movers' brick pool (1×1×1 dummies without one: analytic scenes)
         let [sdf_vol_view, sdf_mat_view, sdf_dense_view, sdf_mv_view] = fields.clip_views().unwrap_or_else(|| {
             let dummy = |label, format| device.create_texture(&tex3d_one(label, format)).create_view(&Default::default());
@@ -1848,7 +1848,7 @@ fn inner_box((lo, hi): &crate::probe_job::Edges, s: f32, j: usize) -> ([f32; 3],
 /// one? soft_shadow looks up the static material id only if so): of the scene's
 /// direct-light ids, the static ones (mesh scenes: the material indices; analytic scenes: 0..999, dynamic ids start at
 /// 1000).
-fn static_lights(direct_ids: &[usize], n_mesh_mats: usize) -> Vec<bool> {
+pub fn static_lights(direct_ids: &[usize], n_mesh_mats: usize) -> Vec<bool> {
     let n = if n_mesh_mats > 0 { n_mesh_mats } else { 1000 };
     let ids: Vec<bool> = (0..n).map(|i| direct_ids.contains(&i)).collect();
     let any = ids.iter().any(|&l| l);
