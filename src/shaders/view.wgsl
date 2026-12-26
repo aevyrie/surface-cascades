@@ -1269,7 +1269,8 @@ fn near_main(@builtin(global_invocation_id) gid: vec3u) {
 // Each grid point's irradiance averaged with its neighbours' on its surface, by a tent 3 cells wide each way. The
 // points repeat 9 patterns, one per place in a 3x3 tile (near_rot): under a tent of the tile's width each pattern is
 // interpolated linearly between its places and all weigh alike everywhere, so neither a pattern nor its places show.
-// The points also count by the probes that face them (NearT.c), and in the irradiance by their probes' coverage: one
+// The points also count by the probes that face them (NearT.c; at least .05, or a shadow whose points have none would
+// end in a step where the first that has some takes over), and in the irradiance by their probes' coverage: one
 // without probes knows none, and its share of the coverage goes to irr_at (near_indirect).
 @compute @workgroup_size(8, 8)
 fn near_filter_main(@builtin(global_invocation_id) gid: vec3u) {
@@ -1286,7 +1287,7 @@ fn near_filter_main(@builtin(global_invocation_id) gid: vec3u) {
     let m = near_match(hist[k + 1u], t.xyz, n, fp, f32(max(max(a.x, a.y), 1)));
     if (m <= 0.) { continue; }
     let v = hist[k]; let c = near_dec(v.a);
-    let w = m * f32((3 - a.x) * (3 - a.y)) * (c.x + 1e-3);
+    let w = m * f32((3 - a.x) * (3 - a.y)) * (c.x + .05);
     ws += w; wc += w * c.y; acc += w * c.y * v.rgb;
   }
   hist[near_flt(gid.xy)] = vec4f(acc / max(wc, 1e-9), wc / ws);
