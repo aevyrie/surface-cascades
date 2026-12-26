@@ -195,8 +195,8 @@ fn direct_spec(p: vec3f, n: vec3f, V: vec3f, F0: vec3f, rough: f32) -> vec3f {
 // Level k of the ring stack whose base entry is b (k past the stack's top: the sky beyond the traced cone, which then
 // runs to t_max).
 fn lobe_start(b: i32, k: i32) -> f32 { return select(frame.t_max, lvx.c[b + k].y, b + k <= stack_top(b)); }
-fn lobe_beyond(b: i32, k: i32, p: vec3f, n: vec3f, R: vec3f) -> vec3f {
-  if (b + k > stack_top(b)) { return sky(R); }
+fn lobe_beyond(b: i32, k: i32, p: vec3f, n: vec3f, R: vec3f) -> vec4f {   // a: rad_level's
+  if (b + k > stack_top(b)) { return vec4f(sky(R), 1.); }
   return rad_level(b + k, p, n, R);
 }
 // The lobe's fractional level lf (lobes wider than level 0's texel: lf <= -1, irradiance only)
@@ -246,10 +246,14 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
 // a surface the lobe's cone meets: its weight in the lobe (0: none), a point on it, or as far as dq off it
 struct LobeHit { q: vec3f, w: f32, dq: f32 }
 var<private> g_lobe_h: array<LobeHit, 2>;
-fn spec_mix(L: vec4f, E: vec3f) -> vec3f { return mix(L.rgb, E / PI, L.a); }
+// The share of the lobe beyond its cone that no probe of the levels it reads gives (new cells whose probes are on their
+// way, parts no probe faces): it reads the irradiance too, which falls back to coarser levels and covers the whole
+// distance, where a coarser level's radiance starts beyond the walls nearer than its start.
+var<private> g_lobe_m: f32 = 0.;
+fn spec_mix(L: vec4f, E: vec3f) -> vec3f { return mix(L.rgb + g_lobe_m * E / PI, E / PI, L.a); }
 // spec_radiance without the light of the surfaces the cone meets, which it leaves in g_lobe_h
 fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
-  g_lobe_h[0].w = 0.; g_lobe_h[1].w = 0.; g_lobe_t = 0.;
+  g_lobe_h[0].w = 0.; g_lobe_h[1].w = 0.; g_lobe_t = 0.; g_lobe_m = 0.;
   let lf = lobe_lf(rough); let wide = clamp(-lf, 0., 1.); if (lf <= -1.) { return vec4f(0., 0., 0., wide); }
   let a = rough * rough;
   // the ring stack at p and, across its band, the next (weight rp.y); in each the lobe's fractional level, its
@@ -265,7 +269,8 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
     let lc = clamp(lf, lod - f32(j), f32(nl));
     let c0 = i32(select(floor(lc), round(lc), REFL_MED)); let fr = select(lc - f32(c0), 0., REFL_MED); let c1 = min(c0 + 1, nl);
     if (hi && fr <= .001) { continue; }
-    Lb += ws * select(select(1. - fr, 1., fr <= .001), fr, hi) * lobe_beyond(b, select(c0, c1, hi), p, n, R);
+    let wl = ws * select(select(1. - fr, 1., fr <= .001), fr, hi); let B = lobe_beyond(b, select(c0, c1, hi), p, n, R);
+    Lb += wl * B.rgb; if (B.a == 0.) { g_lobe_m += wl; }
   }
   var L = Lb;
   var t_end = 0.; if (SPEC_TRACE) { t_end = lobe_t_end(p, rough); }
@@ -322,7 +327,7 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
     for (var j = 0; j < 2; j++) {
       let x = select(xf, xb, j == 0); if (x >= 1.) { continue; }
       let w = 1. - smoothstep(-1., 1., x);
-      L *= 1. - w; g_lobe_h[0].w *= 1. - w;
+      L *= 1. - w; g_lobe_m *= 1. - w; g_lobe_h[0].w *= 1. - w;
       g_lobe_h[j] = LobeHit(ro + R * select(tf, tb, j == 0), w, select(df, db, j == 0));
     }
   }
@@ -627,7 +632,7 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
     if (REFL_HALF) { Ls = spec_half(pn, n, reflect(rd, n), mat.rough); } else { Ls = spec_radiance(pn, n, reflect(rd, n), mat.rough); }
   }
   var E = vec3f(0.);
-  if (!DIRECT_ONLY) { E = near_indirect(p, pn, n, Ls.a > 0.); }
+  if (!DIRECT_ONLY) { E = near_indirect(p, pn, n, Ls.a > 0. || g_lobe_m > 0.); }
   if (!gi) { E = vec3f(0.); }
   if (DL_PASS) { E += g_dl_e; } else { E += direct_px(p, n); }
   *spec_out = vec3f(0.);
@@ -688,7 +693,7 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
   if (lambert(mat)) { return; }
   let pn = hit.p + hit.n * frame.bias;
   let R = reflect(rd, hit.n); let L = lobe_radiance(pn, hit.n, R, mat.rough); var E = vec3f(0.);
-  if (L.a > 0.) { E = irr_at(pn, hit.n, false, MV_FIND); }
+  if (L.a > 0. || g_lobe_m > 0.) { E = irr_at(pn, hit.n, false, MV_FIND); }
   hist[k] = vec4f(spec_mix(L, E), mat.rough);
   let g = gid.y * nq.x + gid.x; let at = 3u * g; var w = vec4f(0.); var i = 0u;
   for (var j = 0; j < 2; j++) {

@@ -932,8 +932,8 @@ fn oct_wrap(c: vec2i, r: i32) -> vec2i {
 // around dir (continued across the map's edges, oct_wrap): smooth (C1) in dir, where bilinear interpolation of texels
 // as wide as the lobe shows the texel grid as star-shaped isolines at every high-contrast edge. In space, trilinear
 // over the 8 probes of p's cell on the surface's side (probe_side) weighted by normal similarity (n: the surface's
-// normal).
-fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec3f {
+// normal). a: 1, or 0 where the level has no probe on that side.
+fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec4f {
   let A = lvx.a[lv]; let r = A.x; let rf = f32(r);
   let u = (oct_enc(dir) * .5 + .5) * rf; let c = vec2i(floor(u)); let x = u - floor(u) - .5;
   let wx = vec3f(.5 * (.5 - x.x) * (.5 - x.x), .75 - x.x * x.x, .5 * (.5 + x.x) * (.5 + x.x));
@@ -954,7 +954,7 @@ fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec3f {
     }
     acc += w * s; ws += w;
   }
-  return select(vec3f(0.), acc / ws, ws > 0.);
+  return select(vec4f(0.), vec4f(acc / ws, 1.), ws > 0.);
 }
 // ---- near trace support ---------------------------------------------------------------------------------------
 // Level whose merged radiance [start_lv, inf) completes the viewer's per-pixel trace over [0, start_lv).

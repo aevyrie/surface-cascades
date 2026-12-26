@@ -723,7 +723,9 @@ around it. In direction each probe's map is reconstructed with the quadratic B-s
 continued across the octahedral map's folded edges (the lower hemisphere's planes x = 0 and y = 0, where neighbouring
 directions lie on mirrored points of one edge), smooth in R (bilinear interpolation of texels as wide as the lobe would draw the texel grid into every high-contrast
 edge as star-shaped isolines). In space the read is trilinear over the 8 probes of the pixel's cell, weighted by
-normal similarity. Over [0, t_c) a cone of half-angle 1.25 α is sphere-traced along R, and with the near trace on over at least the
+normal similarity. A level without a probe there on the surface's side (new cells whose probes are still on their way)
+leaves its share to the pixel's irradiance over π, which falls back to coarser levels: smooth light, never black. A
+coarser level's radiance would not do, as it starts beyond the walls nearer than its start. Over [0, t_c) a cone of half-angle 1.25 α is sphere-traced along R, and with the near trace on over at least the
 pixel's near field, [0, start of the near level), as the diffuse near trace: so a lobe wider than the near level's
 texel (rough metal) is occluded by geometry nearer than the probes' spacing, such as the floor where the object rests.
 The radiance beyond is still level c's, whose texels match the lobe; the cone's occluders replace the share of it
