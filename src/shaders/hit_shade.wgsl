@@ -2,7 +2,7 @@
 // compilers inline every call: a pass that shades its own hits holds the whole of it, hit.wgsl hit_radiance), a thread per
 // listed hit. A list: its length, the 256s of threads it takes (its indirect dispatch: that many times 4 workgroups), then
 // its entries. hu.h.x, whose hits:
-// - HIT_PROBE, the solver's (cascade, near field, mover cascade: hit_put.wgsl): an entry is the ray's scratch;
+// - HIT_PROBE, the solver's (cascade, near field, mover cascade: hit_put.wgsl): an entry is the hit's place in the scratch;
 // - HIT_NEAR, HIT_LOBE, the near trace's or the quarter-rate reflections' (view.wgsl view_hits): an entry is 16 times its
 //   grid point plus which of its hits. The light goes in place of the hit's point, and `sum`, over the list of the points with
 //   hits (16 times the point plus their number), adds a point's to its result.

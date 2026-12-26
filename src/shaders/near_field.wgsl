@@ -22,5 +22,5 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   var q: vec3f; let to = u32(g - i32(nu.list.z)) * RN * RN + j;
   let hit = trace_i(g_pn[g].xyz, d, 0., lvx.c[entry_of(g)].y, &q) >= 0.;
   near_out[to] = vec4f(0., 0., 0., select(0., 1., hit));
-  if (hit) { hit_put(i, q, d, 1., to, 0u); }
+  if (hit) { hit_put(HIT_NEXT, q, d, 1., to, 0u); }
 }

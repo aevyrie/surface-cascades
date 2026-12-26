@@ -173,6 +173,8 @@ pub struct MoverGpu {
     /// per mover and level: radiance texels; and those traced this frame, all movers (schedule)
     tex_n: Vec<[u64; MAXL]>,
     pub due: u64,
+    /// the most texels that can trace this frame, for the scratch their hits take
+    most: u64,
     last_key: Option<Vec<i32>>,
     pub active: bool,
     passes: Option<Passes>,
@@ -241,6 +243,7 @@ impl MoverGpu {
             newest: 0,
             tex_n,
             due: 0,
+            most: 0,
             fine: vec![MAXL as i32; spheres.len()],
             bring: vec![(0, 0); spheres.len()],
             spheres,
@@ -341,12 +344,12 @@ impl MoverGpu {
     /// did (a mover behind a wall stays near current, for when it comes into view); then as much more for all of them
     /// as keeps the texels traced per frame within `budget`, however many movers there are.
     pub fn schedule(&mut self, uploads: &mut crate::gpu_util::Uploads, eye: Vec3, lod: Option<(f32, f32)>, budget: u64) {
-        self.due = 0;
+        (self.due, self.most) = (0, 0);
         if !self.active {
             return;
         }
         let top = self.uni.c[2] as i32 - 1;
-        let mut texels: Vec<(i32, u64)> = vec![]; // (period's log2, texels) per mover level traced
+        let mut texels: Vec<(i32, u64, u64)> = vec![]; // (period's log2, texels, those of a group) per mover level traced
         let mut now = 0u64;
         for (i, &(c, r)) in self.spheres.iter().enumerate() {
             let p = Vec3::from_slice(&self.uni.pos[i][..3]);
@@ -378,16 +381,19 @@ impl MoverGpu {
                 if j < bring {
                     now += n;
                 } else {
-                    texels.push((j.max(l) + z, n));
+                    let r = self.uni.lv[j as usize][3] as u64;
+                    texels.push((j.max(l) + z, n, (r * r).max(64)));
                 }
             }
         }
-        let total = |z: i32| texels.iter().map(|&(e, n)| n >> (e + z)).sum::<u64>();
+        let total = |z: i32| texels.iter().map(|&(e, n, _)| n >> (e + z)).sum::<u64>();
         let z = (0..MAX_LOD as i32).find(|&z| total(z) <= budget).unwrap_or(MAX_LOD as i32);
         for info in &mut self.uni.info[..self.spheres.len()] {
             info[2] += z;
         }
         self.due = now + total(z);
+        // (mover_common.wgsl mv_due takes whole groups; a level's texels begin and end within one)
+        self.most = now + texels.iter().map(|&(e, n, g)| n.min((n / (g << (e + z)) + 2) * g)).sum::<u64>();
         self.uni.c[0] = self.uni.c[0].wrapping_add(1);
         uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
     }
@@ -396,7 +402,7 @@ impl MoverGpu {
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup, g0_irr: &wgpu::BindGroup, hit: &crate::solver::HitPass) {
         let (Some(p), true) = (&self.passes, self.active) else { return };
         let (Some(link_pipe), Some(casc_pipe), Some(shade), Some(irr_pipe)) = (p.link_pipe.get(), p.casc_pipe.get(), hit.pipe.get(), p.irr_pipe.get()) else { return };
-        for (rays, at) in hit.chunks(self.texels) {
+        for (rays, at) in hit.chunks(self.texels, self.most) {
             hit.clear(enc);
             serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("movers"), timestamp_writes: timer.writes("movers") });
