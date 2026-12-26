@@ -45,6 +45,21 @@ impl Pace {
     }
 }
 
+/// Runs `f` to its end, on the web in slices of 50 ms with `between` awaited after each.
+pub async fn in_slices<T>(between: &impl AsyncFn(), f: impl AsyncFnOnce(Pace) -> T) -> T {
+    let until = cfg!(target_arch = "wasm32").then(|| Arc::new(Mutex::new(Instant::now())));
+    let mut f = std::pin::pin!(f(Pace { until: until.clone() }));
+    loop {
+        if let Some(u) = &until {
+            *u.lock().unwrap() = Instant::now() + std::time::Duration::from_millis(50);
+        }
+        if let Poll::Ready(r) = f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            return r;
+        }
+        between().await;
+    }
+}
+
 enum Runner<T> {
     #[cfg(not(target_arch = "wasm32"))]
     Thread { work: std::sync::mpsc::Sender<Work<T>>, done: Mutex<std::sync::mpsc::Receiver<T>> },

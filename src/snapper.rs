@@ -285,6 +285,13 @@ pub fn near_surface<S: Surface + ?Sized>(geo: &S, g: &Grid, a: IVec3) -> Option<
     (d0 > -g.s && d0 <= g.s).then_some(d0)
 }
 
+/// Whether the block of n³ cells from cell o may hold one near a surface (near_surface). The field is a distance bound, so
+/// between its centre and a cell's it changes by at most their distance; a tenth more for its interpolation.
+pub fn near_block<S: Surface + ?Sized>(geo: &S, g: &Grid, o: IVec3, n: i32) -> bool {
+    let c = g.min + (o.as_vec3() + 0.5 * n as f32) * g.s;
+    geo.dist(c).abs() <= g.s * (1.0 + 1.1 * 0.5 * 3f32.sqrt() * (n - 1) as f32)
+}
+
 /// snap_cell of cell a whose centre distance is d0 (near_surface).
 pub fn snap_near<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig, a: IVec3, d0: f32) -> Option<(Vec3, Vec3)> {
     let c = g.centre(a);

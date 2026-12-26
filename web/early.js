@@ -53,6 +53,8 @@ let running = 0, queued = false, taken = 0;
 // the browser, hardly runs until the last is done. One core more is left free for it, so that the page answers and the
 // start view moves meanwhile.
 const most = Math.max(2, (navigator.hardwareConcurrency || 4) - 2);
+/// How many have yet to start: until then the renderer goes on with the scene's build (web.rs compiles_waiting).
+globalThis.rcCompilesWaiting = () => waiting.size;
 /// `n` cores are for work that the scene's build waits for (textures.js): that many compiles fewer start meanwhile.
 export function take(n) { taken = n; next(); }
 function next() {
