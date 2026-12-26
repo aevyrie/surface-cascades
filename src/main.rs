@@ -414,7 +414,7 @@ fn gpu_queue(args: &Args) {
 
 /// Web (web::rc_load): load the scene of `query` (the page's settings as a URL query). Its glTF files are fetched over
 /// HTTP while the current scene keeps running; then the current scene goes (loader.rs), and the new one is built as
-/// natively and installed in the app, or starts the app if this is the first. A later load supersedes this one at any
+/// natively and installed in the app, or starts the app if this is the first. A later load ends this one at its next
 /// await. Returns the load's number (the scene's state carries it as `load`).
 #[cfg(target_arch = "wasm32")]
 fn web_load(query: String) -> u32 {
@@ -435,18 +435,9 @@ fn web_load(query: String) -> u32 {
         shaders::init();
     });
     let n = LOADS.fetch_add(1, Ordering::Relaxed) + 1;
-    let current = move || LOADS.load(Ordering::Relaxed) == n;
-    wasm_bindgen_futures::spawn_local(async move {
+    let load = async move {
         let args = parse_args(url_args(&query));
-        if let Err(e) = web_fetch_glb(&args).await {
-            if current() {
-                web::status(&format!("error: {e}"));
-            }
-            return;
-        }
-        if !current() {
-            return;
-        }
+        web_fetch_glb(&args).await?;
         // the current scene goes before the next is built: the scene globals are then free, and its GPU memory too
         loader::unload();
         while loader::claimed() {
@@ -455,25 +446,10 @@ fn web_load(query: String) -> u32 {
         web::status("building scene (SDF bake, probes)...");
         // let the status line paint before the (synchronous) bake
         web::next_frame().await;
-        if !current() || loader::claimed() {
-            return;
-        }
         let planned = plan_scene(&args);
-        if let Err(e) = web_fetch_fields(&planned).await {
-            if current() {
-                web::status(&format!("error: {e}"));
-            }
-            return;
-        }
-        // a later load may have planned its own scene meanwhile
-        if !current() {
-            return;
-        }
-        let Some((scene, sdf)) = build_sdf(&args, planned) else { return };
+        web_fetch_fields(&planned).await?;
+        let Some((scene, sdf)) = build_sdf(&args, planned) else { return Ok(()) };
         let rings = place_probes(&args, &scene, &sdf, &web::pauses()).await;
-        if !current() {
-            return;
-        }
         let mut b = finish_build(&args, scene, sdf, rings);
         assets::web::clear();
         b.cfg.load = n;
@@ -481,6 +457,12 @@ fn web_load(query: String) -> u32 {
             loader::submit(b);
         } else {
             run(args, b);
+        }
+        Ok::<_, String>(())
+    };
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Some(Err(e)) = web::unless(|| LOADS.load(Ordering::Relaxed) != n, load).await {
+            web::status(&format!("error: {e}"));
         }
     });
     n

@@ -199,6 +199,8 @@ fn prepare_gi(
         return;
     }
     let Some(mut gi) = gi else {
+        #[cfg(target_arch = "wasm32")]
+        crate::web::forget_compiles();
         if slot.init.is_none() {
             return;
         }
