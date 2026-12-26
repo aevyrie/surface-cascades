@@ -567,20 +567,31 @@ share of the disc outside the run's silhouette seen along the ray (the inner hal
 found in four directions 90° apart, each sampled at the cone's rim and halfway, in two cross-sections of the run (a
 quarter of the way in from where the ray enters and leaves it, the crossings interpolated between samples, so the
 estimate does not depend on where the steps fall); each direction keeps the farther exit, since a run through a
-tilted slab casts a silhouette wider than any one cross-section. The two nearest exits fit a straight edge, and the
-opposite direction fits the far edge of a bar narrower than the disc; the open shares on either side add.
-One cone sees only the occluder covering most of the disc. It also sums the shares of the disc that the separate
-occluders it passes cover on their own (solid runs, and lit-side minima of the edge distance that it rises clearly
-above in between). The disc's visible share then lies between one minus that sum (the occluders cover disjoint parts
-of it) and the least visible share of any one of them (they cover nested parts). Where those bounds are within 0.2,
-the shadow is their middle; otherwise the disc is split into four sub-discs (radius 0.675 of its own, centres at
-0.49 of its radius) and their cone marches, started just before the first close approach, are averaged, so occluders
-covering different parts of the disc add up. The main march also proves, from its own samples and the field's
-Lipschitz bound, the longest stretch of the ray over which every point of every sub-cone keeps its own radius (and
-1 mm) of distance; the sub-cones skip it, as every march skips its tile's proved stretch. Lone edges, the common case, and occluders that cover little of the
-disc pay nothing extra.
-A pixel's lights and their cones run in one loop, one cone march per pass: a pixel that splits marches its sub-cones
-while the others in its SIMD group march their next lights' cones, instead of waiting for it.
+tilted slab casts a silhouette wider than any one cross-section. An exit lies where the distance, taken linear between
+the ray (one more sample per cross-section), the halfway point and the rim, crosses zero. The two nearest exits fit a
+straight edge, and the opposite direction fits the far edge of a bar narrower than the disc; the open shares on either
+side add. The far edge takes the outermost place its samples allow instead, because a cross-section through a solid's
+corner also ends on the far side, where the silhouette goes on. The second nearest exit counts less the nearer it lies
+to the rim, and nothing there, where it is lost from sight: the share has no step.
+The disc has the light's solid angle. A rectangle is longer one way than the other: its cross-sections are sampled along its
+own two edges as seen from the point, each to its own length (an ellipse of the rectangle's area), and the disc counts as
+blocked at once only by solid deeper than the longer one. The outer half of its penumbra is that of the round disc.
+A ray can meet several occluders: solid runs, and closest approaches after which the edge gives back more than 0.02 of
+the disc. Each covers a share of the disc on one side: a run's nearest exits tell the open side, and for a closest
+approach four samples at the rim do, taken only when it isn't the ray's only occluder or the ray goes on past it. What
+stays covered at the widest opening between two of them counts once: they may be one occluder, and so a second approach
+to the same surface fades in from nothing. The rest of the smaller share is joined by the angle between the open sides:
+on the same side it lies behind the larger one and adds nothing, at right angles it covers its share of what the larger
+one leaves open, and on opposite sides it adds in full, as far as anything is open. So one march per light gives the
+shadow of a ball on a box, or of two bars.
+That is the pixels' march (`dl_cone`, view.wgsl). The shadow factors kept at probes, and the hits that march their own,
+take a coarser one (`soft_shadow_cone`, lookup.wgsl): their light is read a cell away. It takes every light as a round
+disc, and an exit no farther than an open sample's position minus its distance. It bounds what several occluders cover:
+the disc's visible share lies between one minus the sum of their shares (they cover disjoint parts of it) and the least
+visible share of any one of them (nested parts). Where those bounds are within 0.2, the factor is their middle;
+otherwise the cones of four sub-discs (radius 0.675 of the disc's, centres at 0.49 of it), started just before the first
+close approach, are averaged. They skip the longest stretch of the ray over which the main march proves, from its own
+samples and the field's Lipschitz bound, that every point of theirs keeps its radius (and 1 mm) of distance.
 In the open the march steps by the distance, but at least half of the cone's radius (2 mm to 3 cm): closer samples
 would resolve an occluder's edge finer than the cone is wide.
 Inside solid the march steps at most 3 cm, under half of an open surface's slab in the fields (1.75 voxels, 7 cm at a
@@ -657,8 +668,8 @@ it stepped through). Every sample a march would take in that stretch keeps the d
 nothing (the march does not skip while it tracks a minimum below the cone's radius, whose rise it must see), and the
 march spends its steps near the receiver and the occluder instead of on the open stretch between. The proofs run one thread per tile
 and light. The same thread proves, for the tile and light, that the moving objects that occlude stay clear of every
-cone the tile's pixels march, sub-cones included: the axis is cone-marched on their distance field alone with a
-radius that holds all of those cones (r(s) with 1.2 times the cone slope bound, plus 0.004). Its
+cone the tile's pixels march: the axis is cone-marched on their distance field alone with a
+radius that holds all of those cones (r(s) with the bound on their slope, a rectangle's by its longer axis, plus 0.004). Its
 pixels' marches toward that light then read the static field only, as a probe's do where its cones are proved clear
 (below): no moving object can enter their cones.
 It also proves the other side, that every pixel's march returns 0: the march returns 0 at its first solid sample
@@ -698,7 +709,7 @@ corners (its own and those around them: an edge's faint rim reaches into cells w
 light that differ by more than 0.35, and each whose own corners lie on different surfaces (a contact shadow along the crease
 can be thinner than a cell), where that can make more than 3% of the direct light there; not lights weak enough to take
 the probes' factors (below), which both the grid and its cells do. `dl_main`, run again, marches these
-lights at the listed cells' own pixels, with one cone each where the grid's marches split a penumbra's; the other lights
+lights at the listed cells' own pixels; the other lights
 keep the corners' mean. The tile's proofs are used where the pixel's ray starts inside the tile's ball. The fill then
 takes such a cell's samples in place of its corners. At most 131,072 samples are marched: where every pixel of the listed
 cells would take more, they are spaced by the least number of pixels that fits, in all cells alike, and the fill
@@ -742,9 +753,10 @@ covers it with a current cache does a hit march its lights.
 
 - **E8, shadow approximation.** Penumbrae are estimated from straight edges: the SDF's minimum distance along
   the ray outside occluders, and two cross-sections of each occluder the ray passes through, so at corners (two
-  edges meeting in the disc), or where several occluders share the disc, their width is approximate. Several
-  occluders in one penumbra are summed over four sub-discs, each again from straight edges, unless the bounds on
-  their combined share are within 0.2 (then their middle). Measured against
+  edges meeting in the disc), or where several occluders share the disc, their width is approximate; several
+  occluders are joined by the angle between their open sides, not by their outlines (at probes: bounded, or summed over
+  four sub-discs). A rectangle's penumbra is an ellipse's where the
+  ray passes through an occluder and a disc's outside. Measured against
   Cycles direct-only references (qgate's `-glb-direct` views). The reference tracer's sun is a delta light, so
   against it the sun's penumbra (angular radius 0.02) reads as error in the sun-lit `*-direct` views. At probe-ray
   hits and the specular cone's hits, direct light is interpolated from cascade-0 probes, so shadow edges and light
