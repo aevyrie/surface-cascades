@@ -152,7 +152,10 @@ taking the share their trilinear weight covers. Being on the surface's side here
 stack's base spacing s_b behind the surface plane (fading out by three quarters), at every level: walls are at least
 s₀ thick (`scene_lib.min_thickness`), so in stack 0 the fallback never reads a probe on a wall's other side, however
 coarse the level, and a surface with no probe on its side (the outside of a closed shell, outside every probe volume)
-gets no probe light. The specular lobe's radiance beyond its traced interval reads probes by the same test. Grid cells past the scene bounds clamp to the grid's
+gets no probe light. In the view the near trace stands in for it, as where a surface's own probes are still on the way:
+a grid point with no probe on its side at any level traces one ray straight ahead, over two spacings of the stack's top
+level, and takes the irradiance there of the probes on this side of the surface it lands on, their L1 SH evaluated at the point's own
+normal. Nothing solid lies between, and a surface that faces nothing within that reach stays dark. The specular lobe's radiance beyond its traced interval reads probes by the same test. Grid cells past the scene bounds clamp to the grid's
 edge, so surfaces just outside the bounds use the outermost probes.
 
 - **E2, angular discretisation.** Each texel averages a solid angle of about 4π/rᵢ². Small, bright sources

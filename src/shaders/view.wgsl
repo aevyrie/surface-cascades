@@ -412,6 +412,9 @@ var<private> g_near_n: u32;
 // two cells to whichever probes lie on it, however little they face it, and jump there where one probe faces it in
 // each. The hits' light is left out: they go to hit_shade.wgsl (g_near_h, g_near_w), which adds it to T.
 // c: the share of the cell's trilinear weight that faces the surface, the point's weight in the filter.
+// A point with no probe on its side at any level (one whose probes are still on the way, an inside corner between them)
+// traces one ray instead, straight ahead over two spacings of its stack's top level, and takes the light of the probes
+// where that lands (side_irr): nothing solid lies between. Nothing there, no light.
 struct NearT { T: vec3f, c: f32, cov: f32, occ: f32 }
 fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
   // across a ring band the trace serves both stacks' near levels: a hit counts for level a within its d0 and for b
@@ -436,12 +439,22 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
   // ray -1 runs along the surface to where the probes are read, which so stays on this side of any wall
   let off = t * (rot.y - .5) + b * (rot.x - .5); let ol = length(off); let od = off / max(ol, 1e-6);
   let omax = ol * max(lvx.c[nl.a].x, lvx.c[nl.b].x); var orun = omax;
+  var alone = false;
   for (var i = -1; i < 16; i++) {
     if (i >= nr) { break; }
     let u = (f32(max(i, 0)) + rot.x) / f32(nr); let ph = 6.2831853 * fract(f32(i) * .618034 + rot.y); let r = sqrt(u);
-    let d = select(normalize(t * (r * cos(ph)) + b * (r * sin(ph)) + n * sqrt(max(1. - u, 0.))), od, i < 0);
+    var d = select(normalize(t * (r * cos(ph)) + b * (r * sin(ph)) + n * sqrt(max(1. - u, 0.))), od, i < 0);
+    var reach = select(d0, omax, i < 0);
+    if (alone) { d = n; reach = 2. * lvx.c[stack_top(nl.a)].x; }
     var h = -1.;
-    if ((VSKIP & 512u) == 0u) { h = trace(ro, d, 0., select(d0, omax, i < 0)); }
+    if ((VSKIP & 512u) == 0u) { h = trace(ro, d, 0., reach); }
+    if (i < 0 || alone) {
+      // (alone: the surface landed on is taken to face straight back)
+      var F = vec4f(0.);
+      if (i < 0 || h >= 0.) { F = side_irr(select(ro + n * h, pn, i < 0), select(-n, n, i < 0), n, i < 0); }
+      if (alone) { g_near_n = 0u; return NearT(open * F.rgb, 0., 1., 0.); }
+      alone = F.a <= 0.;
+    }
     if (i < 0) { if (h >= 0.) { orun = h; } continue; }
     let ina = h >= 0. && h < da; let inb = h >= 0. && nl.w > 0. && h < db;
     let wh = select(0., 1. - nl.w, ina) + select(0., nl.w, inb);
@@ -502,7 +515,7 @@ fn near_indirect(p: vec3f, pn: vec3f, n: vec3f, spec: bool) -> vec3f {
   for (var k = 0; k < 2; k++) {
     if (select(cov < 1., spec, k == 1)) {
       let E = irr_at(pn, n, k == 0, on);
-      if (k == 0) { R = mix(E, R, cov); } else { g_spec_e = E; }
+      if (k == 0) { R = mix(E, R, cov); } else { g_spec_e = E + g_pf_miss * R; }
     }
   }
   if (!probes && vu.near.x == 2u) { R *= sdf_ao(pn, n); }
@@ -657,7 +670,14 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
   if (lambert(mat)) { return; }
   let pn = hit.p + hit.n * frame.bias;
   let R = reflect(rd, hit.n); let L = lobe_radiance(pn, hit.n, R, mat.rough); var E = vec3f(0.);
-  if (L.a > 0. || g_lobe_m > 0.) { E = irr_at(pn, hit.n, false, MV_FIND); }
+  if (L.a > 0. || g_lobe_m > 0.) {
+    E = irr_at(pn, hit.n, false, MV_FIND);
+    // (what no probe gives, the near trace's grid point there has, on the same surface: near_trace)
+    if (g_pf_miss > 0. && vu.near.x == 1u) {
+      let q = min(vec2u(vec2f(px) / vu.near_dist.y), near_grid() - 1u);
+      if (near_match(hist[near_raw(q) + 1u], pn, hit.n, near_fp(pn), 1.) > 0.) { E += g_pf_miss * hist[near_flt(q)].rgb; }
+    }
+  }
   hist[k] = vec4f(spec_mix(L, E), mat.rough);
   let g = gid.y * nq.x + gid.x; let at = 3u * g; var w = vec4f(0.); var i = 0u;
   for (var j = 0; j < 2; j++) {
