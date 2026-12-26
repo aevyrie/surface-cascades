@@ -301,7 +301,6 @@ pub fn bucket_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindG
 /// The base-colour buckets on the GPU, one sRGB 2D array each (a 1×1 white placeholder for an empty one). A bucket
 /// larger than the device's max_texture_dimension_2d starts at the mip that fits. Prints their sizes and memory.
 fn upload_buckets(device: &wgpu::Device, queue: &wgpu::Queue, buckets: &[Vec<Vec<Vec<u8>>>]) -> Vec<wgpu::TextureView> {
-    use wgpu::util::DeviceExt;
     let max = device.limits().max_texture_dimension_2d;
     let mut bytes = 0usize;
     let mut sizes = vec![];
@@ -311,33 +310,36 @@ fn upload_buckets(device: &wgpu::Device, queue: &wgpu::Queue, buckets: &[Vec<Vec
         .map(|(k, layers)| {
             let skip = (TEX_MIN << k).trailing_zeros().saturating_sub(max.max(1).ilog2()) as usize;
             let (s, nl, mips) = if layers.is_empty() { (1, 1, 1) } else { ((TEX_MIN << k) >> skip, layers.len() as u32, (layers[0].len() - skip) as u32) };
-            let mut data = vec![];
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("base colour array"),
+                size: wgpu::Extent3d { width: s, height: s, depth_or_array_layers: nl },
+                mip_level_count: mips,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let write = |layer: usize, mip: usize, texels: &[u8]| {
+                let w = s >> mip;
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: mip as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 }, aspect: wgpu::TextureAspect::All },
+                    texels,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: None },
+                    wgpu::Extent3d { width: w, height: w, depth_or_array_layers: 1 },
+                );
+            };
             if layers.is_empty() {
-                data.extend_from_slice(&[255u8; 4]);
+                write(0, 0, &[255; 4]);
             } else {
-                for l in layers {
-                    for m in &l[skip..] {
-                        data.extend_from_slice(m);
+                for (i, l) in layers.iter().enumerate() {
+                    for (k, m) in l[skip..].iter().enumerate() {
+                        write(i, k, m);
+                        bytes += m.len();
                     }
                 }
-                bytes += data.len();
                 sizes.push(format!("{s}² x {nl}"));
             }
-            let tex = device.create_texture_with_data(
-                queue,
-                &wgpu::TextureDescriptor {
-                    label: Some("base colour array"),
-                    size: wgpu::Extent3d { width: s, height: s, depth_or_array_layers: nl },
-                    mip_level_count: mips,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &data,
-            );
             tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
         })
         .collect();
