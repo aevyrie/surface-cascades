@@ -678,7 +678,10 @@ fn finish_build(args: &Args, scene: scenes::Scene, sdf: sdf::SdfProvider, (rings
     let mut cfg = viewer::ViewerConfig::new(&scene, init.info.clone(), args.scale, build_ms, args.opts.clone());
     cfg.headless = scripted(args) && cfg!(not(target_arch = "wasm32"));
     // glTF scenes with animations: Bevy plays them, which poses the movers and the camera
-    let anim = scene.mesh.as_ref().filter(|m| m.path.ends_with(".glb") && scenes::gltf_scene::animated()).map(|m| (m.path.to_string(), m.gltf_scene.map(String::from)));
+    let anim = scene.mesh.as_ref().filter(|m| m.path.ends_with(".glb") && scenes::gltf_scene::animated()).map(|m| {
+        let glb = assets::read(&assets::file(m.path)).and_then(|b| gltf_anim::moving_parts(&b)).unwrap_or_else(|e| panic!("{}: {e}", m.path));
+        gltf_anim::AnimBuild { path: m.path.to_string(), glb, scene: m.gltf_scene.map(String::from) }
+    });
     loader::SceneBuild { init, cfg, anim }
 }
 
@@ -741,17 +744,6 @@ fn run(args: Args, scene: loader::SceneBuild) {
                 }),
                 // headless: no windows, so the app runs until a scripted mode writes AppExit
                 exit_condition: if headless { bevy::window::ExitCondition::DontExit } else { bevy::window::ExitCondition::OnAllClosed },
-                ..default()
-            })
-            // glTF scenes' animation (gltf_anim.rs) loads the glb through Bevy's asset server: assets/ of the repository
-            .set(AssetPlugin {
-                #[cfg(not(target_arch = "wasm32"))]
-                file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets").into(),
-                // web: fetched from assets/ under web::asset_base, without .meta files
-                #[cfg(target_arch = "wasm32")]
-                file_path: format!("{}/assets", web::asset_base().trim_end_matches('/')),
-                #[cfg(target_arch = "wasm32")]
-                meta_check: bevy::asset::AssetMetaCheck::Never,
                 ..default()
             })
             .set(RenderPlugin {

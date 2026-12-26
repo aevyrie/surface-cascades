@@ -233,7 +233,7 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   `~/.cache/surface-rc/cycles` by the hash of the glb (rebuilt from its script on every run), `tools/cycles_ref.py` and
   the settings, loaded with `REF_FILE` so the renderer computes the same statistics as for the other views; `-direct`
   references are Cycles' direct light only (`cycles_ref.py --direct`). The glb's animation is played by Bevy
-  (`src/gltf_anim.rs`: bevy_gltf clips, paused at the frame time) and poses the animated nodes, which are movers.
+  (`src/gltf_anim.rs`: bevy_gltf clips, paused at the frame time; Bevy is given the glb's nodes and clips only) and poses the animated nodes, which are movers.
   Every glTF camera is a camera preset by node name (`--room <name>`); a camera node's extras `{"room": [min, max]}`
   (six numbers, `scene_lib.camera(..., room=)`) are the box it views, which the orbit camera turns about and zooms
   out to; the first animated camera's preset follows its animation. The glTF scene's extras `{"sky": [r, g, b]}`
