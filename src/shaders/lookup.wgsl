@@ -112,7 +112,7 @@ fn irr_terms(p: vec3f, n: vec3f, vis: bool, base: bool) -> vec3f { _ = probe_rea
 // The movers' own light first (mover_light; on: the mover p is on, if known): where it makes up all of it, the world's
 // probes, and with vis their rays, are not read.
 fn irr_at(p: vec3f, n: vec3f, vis: bool, on: i32) -> vec3f {
-  let m = mover_light(p, n, on);
+  let m = mover_light(p, n, on, false);
   if (m.w >= 1.) { return m.e; }
   return mix(irr_terms(p, n, vis, false), m.e, m.w);
 }
@@ -1033,6 +1033,6 @@ fn near_open(lv: i32, p: vec3f, n: vec3f) -> vec4f {
 // shaders/mover_lookup.wgsl (movers.rs).
 const MV_FIND: i32 = -2;
 struct MoverE { e: vec3f, w: f32 }
-fn mover_light(p: vec3f, n: vec3f, on: i32) -> MoverE { return MoverE(vec3f(0.), 0.); }
+fn mover_light(p: vec3f, n: vec3f, on: i32, known: bool) -> MoverE { return MoverE(vec3f(0.), 0.); }
 fn hit_mover(f: FieldAt) -> i32 { return -1; }
 fn mover_factors(m: i32, p: vec3f, n: vec3f) -> Words { g_pf_ok = false; return Words(); }

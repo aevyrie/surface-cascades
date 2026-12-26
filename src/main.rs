@@ -200,9 +200,9 @@ fn parse_args(raw: Vec<String>) -> Args {
                     match k {
                         "refl" => a.opts.no_refl = true,
                         _ => a.vskip |= match k {
-                            "sun" => 1, "lights" => 2, "neardl" => 4, "nearirr" => 8, "gloss" => 16,
-                            "legacy" => 32, "count" => 256, "neartr" => 512, "nearhit" => 1024, "nearmiss" => 2048, "traceeager" => 8192, "indirect" => 16384, "tiles" => 32768,
-                            _ => panic!("--vskip: unknown '{k}' (sun,lights,neardl,nearirr,gloss,refl,legacy,count,neartr,nearhit,nearmiss,traceeager,indirect,tiles)"),
+                            "sun" => 1, "lights" => 2, "gloss" => 16,
+                            "legacy" => 32, "count" => 256, "neartr" => 512, "nearmiss" => 2048, "traceeager" => 8192, "indirect" => 16384, "tiles" => 32768,
+                            _ => panic!("--vskip: unknown '{k}' (sun,lights,gloss,refl,legacy,count,neartr,nearmiss,traceeager,indirect,tiles)"),
                         },
                     }
                 }
@@ -418,7 +418,7 @@ fn gpu_queue(args: &Args) {
 
 /// Web (web::rc_load): load the scene of `query` (the page's settings as a URL query). Its glTF files are fetched over
 /// HTTP while the current scene keeps running; then the current scene goes (loader.rs), and the new one is built as
-/// natively and installed in the app, or starts the app if this is the first. A later load supersedes this one at any
+/// natively and installed in the app, or starts the app if this is the first. A later load ends this one at its next
 /// await. Returns the load's number (the scene's state carries it as `load`).
 #[cfg(target_arch = "wasm32")]
 fn web_load(query: String) -> u32 {
@@ -439,18 +439,9 @@ fn web_load(query: String) -> u32 {
         shaders::init();
     });
     let n = LOADS.fetch_add(1, Ordering::Relaxed) + 1;
-    let current = move || LOADS.load(Ordering::Relaxed) == n;
-    wasm_bindgen_futures::spawn_local(async move {
+    let load = async move {
         let args = parse_args(url_args(&query));
-        if let Err(e) = web_fetch_glb(&args).await {
-            if current() {
-                web::status(&format!("error: {e}"));
-            }
-            return;
-        }
-        if !current() {
-            return;
-        }
+        web_fetch_glb(&args).await?;
         // the current scene goes before the next is built: the scene globals are then free, and its GPU memory too
         loader::unload();
         while loader::claimed() {
@@ -459,25 +450,10 @@ fn web_load(query: String) -> u32 {
         web::status("building scene (SDF bake, probes)...");
         // let the status line paint before the (synchronous) bake
         web::next_frame().await;
-        if !current() || loader::claimed() {
-            return;
-        }
         let planned = plan_scene(&args);
-        if let Err(e) = web_fetch_fields(&planned).await {
-            if current() {
-                web::status(&format!("error: {e}"));
-            }
-            return;
-        }
-        // a later load may have planned its own scene meanwhile
-        if !current() {
-            return;
-        }
-        let Some((scene, sdf)) = build_sdf(&args, planned) else { return };
+        web_fetch_fields(&planned).await?;
+        let Some((scene, sdf)) = build_sdf(&args, planned) else { return Ok(()) };
         let rings = place_probes(&args, &scene, &sdf, &web::pauses()).await;
-        if !current() {
-            return;
-        }
         let mut b = finish_build(&args, scene, sdf, rings);
         assets::web::clear();
         b.cfg.load = n;
@@ -485,6 +461,12 @@ fn web_load(query: String) -> u32 {
             loader::submit(b);
         } else {
             run(args, b);
+        }
+        Ok::<_, String>(())
+    };
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Some(Err(e)) = web::unless(|| LOADS.load(Ordering::Relaxed) != n, load).await {
+            web::status(&format!("error: {e}"));
         }
     });
     n
@@ -522,7 +504,8 @@ async fn web_record(query: &str) -> Result<(), String> {
     let adapter = instance.request_adapter(&Default::default()).await.map_err(|e| e.to_string())?;
     let limits = adapter.limits().or_worse_values_from(&device_limits());
     let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() }).await.map_err(|e| e.to_string())?;
-    render::passes(&device, &queue, &b.init, &viewer::Controls::new(&b.cfg).frame_key(&b.cfg));
+    let f = viewer::Controls::new(&b.cfg).frame_key(&b.cfg);
+    render::passes(&device, &queue, b.init, &f);
     Ok(())
 }
 
@@ -682,7 +665,10 @@ fn finish_build(args: &Args, scene: scenes::Scene, sdf: sdf::SdfProvider, (rings
     let mut cfg = viewer::ViewerConfig::new(&scene, init.info.clone(), args.scale, build_ms, args.opts.clone());
     cfg.headless = scripted(args) && cfg!(not(target_arch = "wasm32"));
     // glTF scenes with animations: Bevy plays them, which poses the movers and the camera
-    let anim = scene.mesh.as_ref().filter(|m| m.path.ends_with(".glb") && scenes::gltf_scene::animated()).map(|m| (m.path.to_string(), m.gltf_scene.map(String::from)));
+    let anim = scene.mesh.as_ref().filter(|m| m.path.ends_with(".glb") && scenes::gltf_scene::animated()).map(|m| {
+        let glb = assets::read(&assets::file(m.path)).and_then(|b| gltf_anim::moving_parts(&b)).unwrap_or_else(|e| panic!("{}: {e}", m.path));
+        gltf_anim::AnimBuild { path: m.path.to_string(), glb, scene: m.gltf_scene.map(String::from) }
+    });
     loader::SceneBuild { init, cfg, anim }
 }
 
@@ -745,17 +731,6 @@ fn run(args: Args, scene: loader::SceneBuild) {
                 }),
                 // headless: no windows, so the app runs until a scripted mode writes AppExit
                 exit_condition: if headless { bevy::window::ExitCondition::DontExit } else { bevy::window::ExitCondition::OnAllClosed },
-                ..default()
-            })
-            // glTF scenes' animation (gltf_anim.rs) loads the glb through Bevy's asset server: assets/ of the repository
-            .set(AssetPlugin {
-                #[cfg(not(target_arch = "wasm32"))]
-                file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets").into(),
-                // web: fetched from assets/ under web::asset_base, without .meta files
-                #[cfg(target_arch = "wasm32")]
-                file_path: format!("{}/assets", web::asset_base().trim_end_matches('/')),
-                #[cfg(target_arch = "wasm32")]
-                meta_check: bevy::asset::AssetMetaCheck::Never,
                 ..default()
             })
             .set(RenderPlugin {

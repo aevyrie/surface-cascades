@@ -235,7 +235,7 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   `~/.cache/surface-rc/cycles` by the hash of the glb (rebuilt from its script on every run), `tools/cycles_ref.py` and
   the settings, loaded with `REF_FILE` so the renderer computes the same statistics as for the other views; `-direct`
   references are Cycles' direct light only (`cycles_ref.py --direct`). The glb's animation is played by Bevy
-  (`src/gltf_anim.rs`: bevy_gltf clips, paused at the frame time) and poses the animated nodes, which are movers.
+  (`src/gltf_anim.rs`: bevy_gltf clips, paused at the frame time; Bevy is given the glb's nodes and clips only) and poses the animated nodes, which are movers.
   Every glTF camera is a camera preset by node name (`--room <name>`); a camera node's extras `{"room": [min, max]}`
   (six numbers, `scene_lib.camera(..., room=)`) are the box it views, which the orbit camera turns about and zooms
   out to; the first animated camera's preset follows its animation. The glTF scene's extras `{"sky": [r, g, b]}`
@@ -299,12 +299,13 @@ reads the scene's glb (one file per distinct field, however many instances place
 load with its name; natively the app bakes it before it starts, with a warning. `./web/dist.sh` bakes them and ships
 them with the glbs.
 
-**Recordings.** The page asks for what a scene's first frame needs as it opens, while the wasm still downloads: the GPU
-device, the renderer's compute pipelines and the scene's files (`web/early.js`). `node web/record.mjs dist` (the last
+**Recordings.** The page asks for what a scene's first frame needs as it opens, while the wasm still downloads, and as a
+scene is picked from the list, while the renderer builds it: the GPU device, the renderer's compute pipelines and the scene's files (`web/early.js`). `node web/record.mjs dist` (the last
 step of `./web/dist.sh`; no GPU) writes each scene's pipelines (`pkg/scenes/<scene>.json`, about 110 KB compressed) and
 its baked fields in one file (`.fields`) by building the scene in the wasm on a stand-in for WebGPU. The renderer asks
 for its device, pipelines and files as it does without them, and is given those already under way; a page without
-recordings (`web/build.sh`), or with settings that may change a shader, makes and fetches them then.
+recordings (`web/build.sh`), or with settings that may change a shader, makes and fetches them then. Picking another scene before
+the last has loaded ends that one's downloads, its CPU work and its compiles that haven't started.
 
 **Deploy.** `.github/workflows/web.yml` builds the site with `./web/dist.sh` (the wasm build and the native field
 bake in parallel jobs) and pushes it to the `web-dist`
@@ -422,18 +423,19 @@ picks a phase.
   (`soft_shadow_cone`), a hit's light and irradiance from the probes (`probe_read`), a normal's taps (`hit_normal`). A
   point's static and dynamic distances share one level search (`field_at`), and what is known of a hit is passed on, not
   read again. The mesh movers' fields are left out of the marches where the clipmap holds the movers
-  (`MOVERS_IN_CLIP`). A pass that only reads another's result doesn't carry its code: the near trace, which shades its
-  hits, has a pipeline of its own (`near_main`). To time a change,
+  (`MOVERS_IN_CLIP`). A pass that only reads another's result doesn't carry its code: the passes that trace rays (cascades,
+  near fields, mover cascades, near trace, quarter-rate reflections) leave their hits in a buffer, and one pipeline shades
+  them all (`hit_shade.wgsl`), a thread per hit. To time a change,
   compare the CPU time of compiles, which other work on the machine distorts much less than their duration. The view pipeline is specialized per
   (debug view, primary mode) and compiled on first use, as are the reference views' and the probe overlay's passes
-  (`Pipe::lazy`). Natively each module is compacted to what its entry points reach before the driver compiles it, and
+  (`Pipe::lazy`); the reference's triangle BVH is built then too. Natively each module is compacted to what its entry points reach before the driver compiles it, and
   the pipelines created together compile in parallel, each on a thread of its own, alongside the scene's setup; a
   pipeline's first use waits for its compile.
   Each compile logs its time; `COLD_SHADERS=1` bypasses the driver's shader cache, so the times are those of a first
   run (`COLD_SHADERS=<tag>`: bypasses it the first time the tag is used, for a second scene compiled after a first).
   On the web the browser compiles them in the background (`web/pipelines.js`), several at once, the start view's first
-  and then the slowest, from the moment the page opens where the scene has a recording (`web/early.js`); until the first
-  picture they leave cores free for the page's own setup. The page's status line counts them. Until all are ready the page draws the scene's G-buffer in even light, with
+  and then the slowest, from the moment the page opens or the scene is picked where the scene has a recording (`web/early.js`); they leave
+  two cores free, for the page and the browser. The page's status line counts them. Until all are ready the page draws the scene's G-buffer in even light, with
   a shader that reads no field, probe or light (view.wgsl `start_main`), so the scene can be moved through at once.
 - Static lights (`frame.static_lights`): when no static material is a direct light (the scene's `direct_ids`), soft
   shadows skip material lookups.

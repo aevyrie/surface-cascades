@@ -25,6 +25,8 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "fields.wgsl",
     "flare.wgsl",
     "hit.wgsl",
+    "hit_put.wgsl",
+    "hit_shade.wgsl",
     "irradiance.wgsl",
     "light_vis.wgsl",
     "lookup.wgsl",
@@ -241,10 +243,11 @@ mod tests {
             let t = crate::solver::Prelude { scene, sdf, fixed: true, rects, movers_in_clip: sdf == "sdf_clip.wgsl" }.text();
             let tv = t.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
             for (name, s) in [
-                ("cascade", format!("{tv}\n{}\n{}", src("hit.wgsl"), src("cascade.wgsl"))),
+                ("cascade", format!("{tv}\n{}\n{}\n{}", src("hit.wgsl"), src("hit_put.wgsl"), src("cascade.wgsl"))),
+                ("hit shade", format!("{tv}\n{}\n{}", src("hit.wgsl"), src("hit_shade.wgsl"))),
                 ("light_vis", format!("{t}\n{}", src("light_vis.wgsl"))),
                 ("irradiance", format!("{t}\n{}", src("irradiance.wgsl"))),
-                ("view", format!("{tv}\n{}\n{}", src("camera.wgsl"), src("view.wgsl"))),
+                ("view", format!("{tv}\n{}\n{}\n{}", src("hit.wgsl"), src("camera.wgsl"), src("view.wgsl"))),
             ] {
                 bad.extend(check(&format!("{name} ({sdf}, {rects} rects)"), &s));
             }
@@ -262,7 +265,7 @@ mod tests {
         init_once();
         let scene = crate::scenes::gltf_scene::WGSL.iter().flatten().next().unwrap();
         let t = crate::solver::Prelude { scene, sdf: "sdf_clip.wgsl", fixed: true, rects: crate::scenes::MAX_RECTS, movers_in_clip: true }.text();
-        let s = format!("{}\n{}\n{}", t.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl")), src("camera.wgsl"), src("view.wgsl"));
+        let s = format!("{}\n{}\n{}\n{}", t.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl")), src("hit.wgsl"), src("camera.wgsl"), src("view.wgsl"));
         let m = naga::front::wgsl::parse_str(&s).map_err(|e| e.emit_to_string(&s)).unwrap();
         let c = |name: &str| -> u64 {
             let (_, k) = m.constants.iter().find(|(_, k)| k.name.as_deref() == Some(name)).unwrap_or_else(|| panic!("no const {name}"));
@@ -299,23 +302,17 @@ mod tests {
     /// WebGPU's default (and wgpu's downlevel) limit of storage buffers per shader stage.
     const MAX_STORAGE_BUFFERS: usize = 8;
 
-    /// Every compute and render pipeline's source, composed as its pass composes it, declares at most
-    /// MAX_STORAGE_BUFFERS storage buffers. Each pass's explicit layout holds one entry per buffer its source declares
-    /// (the GI passes' group 0 is common.wgsl's), so this is the count its pipeline layout puts on the stage. view.wgsl
-    /// serves two layouts (viewer.rs view_layout, edge_layout): each is counted without the group 1 bindings it lacks.
+    /// Every compute and render pipeline's entry point, its source composed as its pass composes it, uses at most
+    /// MAX_STORAGE_BUFFERS storage buffers.
     #[test]
     fn storage_buffers_per_stage_within_limit() {
         use super::src;
         init_once();
-        let lacks = |name: &str| -> &[u32] {
-            match name { n if n.starts_with("view ") => &[10], n if n.starts_with("shadow edges ") => &[8, 9], _ => &[] }
-        };
         let count = |name: &str, s: &str| -> Result<usize, String> {
             let m = naga::front::wgsl::parse_str(s).map_err(|e| format!("{name}: {}", e.emit_to_string(s)))?;
-            Ok(m.global_variables.iter().filter(|(_, g)| {
-                let absent = g.binding.as_ref().is_some_and(|b| b.group == 1 && lacks(name).contains(&b.binding));
-                matches!(g.space, naga::AddressSpace::Storage { .. }) && !absent
-            }).count())
+            let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&m).map_err(|e| format!("{name}: {e:?}"))?;
+            let storage = |i: usize| m.global_variables.iter().filter(|(h, g)| matches!(g.space, naga::AddressSpace::Storage { .. }) && !info.get_entry_point(i)[*h].is_empty()).count();
+            Ok((0..m.entry_points.len()).map(storage).max().unwrap_or(0))
         };
         let furnace = crate::scenes::find("furnace").unwrap();
         let scenes = crate::scenes::gltf_scene::WGSL.iter().flatten().map(|w| (*w, "sdf_clip.wgsl")).chain([(furnace.wgsl, "sdf_analytic.wgsl")]);
@@ -323,17 +320,17 @@ mod tests {
         for (scene, sdf) in scenes {
             let t = crate::solver::Prelude { scene, sdf, fixed: true, rects: crate::scenes::MAX_RECTS, movers_in_clip: sdf == "sdf_clip.wgsl" }.text();
             let tv = t.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
-            let hit = src("hit.wgsl");
+            let (hit, put) = (src("hit.wgsl"), src("hit_put.wgsl"));
             srcs.extend([
-                ("cascade", format!("{tv}\n{hit}\n{}", src("cascade.wgsl"))),
+                ("cascade", format!("{tv}\n{hit}\n{put}\n{}", src("cascade.wgsl"))),
+                ("hit shade", format!("{tv}\n{hit}\n{}", src("hit_shade.wgsl"))),
                 ("light_vis", format!("{t}\n{}", src("light_vis.wgsl"))),
                 ("irradiance", format!("{t}\n{}", src("irradiance.wgsl"))),
-                ("near field", format!("{tv}\n{hit}\n{}", src("near_field.wgsl"))),
+                ("near field", format!("{tv}\n{hit}\n{put}\n{}", src("near_field.wgsl"))),
                 ("mover link", format!("{tv}\n{hit}\n{}", src("mover_link.wgsl"))),
-                ("mover cascade", format!("{tv}\n{hit}\n{}", src("mover_casc.wgsl"))),
+                ("mover cascade", format!("{tv}\n{hit}\n{put}\n{}", src("mover_casc.wgsl"))),
                 ("mover irradiance", format!("{tv}\n{hit}\n{}", src("mover_irr.wgsl"))),
-                ("view", format!("{tv}\n{}\n{}", src("camera.wgsl"), src("view.wgsl"))),
-                ("shadow edges", format!("{tv}\n{}\n{}", src("camera.wgsl"), src("view.wgsl"))),
+                ("view", format!("{tv}\n{hit}\n{}\n{}", src("camera.wgsl"), src("view.wgsl"))),
             ]
             .map(|(n, s)| (format!("{n} ({sdf})"), s)));
         }

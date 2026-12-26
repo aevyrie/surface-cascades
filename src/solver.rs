@@ -315,12 +315,104 @@ struct WaveUniform {
     seg: [[CascUniform; 3]; MAXLV],
 }
 
-/// Most workgroups of a cascade dispatch: a range of more runs in chunks of them, which share a scratch of SCR_WORDS words
-/// per texel and a list of the texels with a hit (cascade.wgsl).
+/// Most workgroups of a dispatch of rays (cascades, near field, mover cascade): more run in chunks of them, which share a
+/// scratch of SCR_WORDS words per ray and a list of the rays with a hit (hit_put.wgsl).
 const CHUNK_GROUPS: u32 = 8192;
-const SCR_WORDS: u32 = 7;
-/// a dispatch's uniform (cascade.wgsl `Disp`): four words
-const DISP_BYTES: u64 = 16;
+const SCR_WORDS: u32 = 12;
+/// a dispatch's uniform (hit_put.wgsl `Disp`): eight words
+pub const DISP_BYTES: u64 = 32;
+
+const HIT_RUNS: usize = 2;
+/// The one pipeline that shades every ray pass's hits (hit_shade.wgsl), and where the solver's passes leave them.
+pub struct HitPass {
+    pub pipe: Pipe<wgpu::ComputePipeline>,
+    /// adds the view's hits' light up per point (hit_shade.wgsl sum)
+    pub sum: Pipe<wgpu::ComputePipeline>,
+    pub layout: wgpu::BindGroupLayout,
+    /// hit_shade.wgsl `HitU` of the solver's hits: they all use one scratch and one list, in turn
+    u: wgpu::Buffer,
+    work: wgpu::Buffer,
+    /// the hits' list in `work` (byte)
+    list: u64,
+    /// the indirect dispatches of the lists being run: each one's 256s of threads, 4, 1 (hit_shade.wgsl)
+    args: wgpu::Buffer,
+    /// per chunk of the near field's or the mover cascade's rays the dispatch's uniform (hit_put.wgsl `Disp`), at a
+    /// dynamic offset (chunk_layout, chunk_binding)
+    chunk_ub: wgpu::Buffer,
+    /// in place of the view's lists
+    no_list: wgpu::Buffer,
+    stride: u64,
+}
+
+impl HitPass {
+    /// `groups`: the most workgroups the chunked passes have
+    fn new(device: &wgpu::Device, prelude: &Prelude, g0_layout: &wgpu::BindGroupLayout, work: &wgpu::Buffer, scr0: u32, groups: u32) -> Self {
+        let list = scr0 + CHUNK_GROUPS * 64 * SCR_WORDS;
+        let align = device.limits().min_uniform_buffer_offset_alignment as u64;
+        let stride = DISP_BYTES.div_ceil(align) * align;
+        let mut chunks: Vec<u8> = vec![];
+        for g in (0..groups.max(1)).step_by(CHUNK_GROUPS as usize) {
+            chunks.extend_from_slice(bytemuck::cast_slice(&[g, 0, scr0, list, 0, 0, 0, 0]));
+            chunks.resize(chunks.len().next_multiple_of(stride as usize), 0);
+        }
+        let layout = layout(device, "hit shade", &[uniform_entry(0), storage_entry(1, false), storage_entry(2, false), storage_entry(3, true)]);
+        let p = prelude.clone();
+        let text = std::sync::Arc::new(move || format!("{}\n{}\n{}", p.text().replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl")), src("hit.wgsl"), src("hit_shade.wgsl")));
+        let text2 = text.clone();
+        let pipe = compute_pipeline(device, "hit shade", move || text(), &[g0_layout, &layout]);
+        let sum = compute_pipeline_entry(device, "hit sum", move || text2(), "sum", &[g0_layout, &layout]);
+        Self {
+            pipe,
+            sum,
+            layout,
+            u: uniform_init(device, "hit shade", &[0, 0, scr0, list, 0, 0, 0, 0]),
+            work: work.clone(),
+            list: 4 * list as u64,
+            args: storage_init_usage(device, "hit dispatch", &[[0u32, 4, 1]; HIT_RUNS], wgpu::BufferUsages::INDIRECT),
+            no_list: storage_zeroed(device, "no view hits", 16),
+            chunk_ub: storage_init_usage(device, "ray chunks", &chunks, wgpu::BufferUsages::UNIFORM),
+            stride,
+        }
+    }
+    /// Group 1 for the solver's hits whose pass writes `out` (hit_shade.wgsl hit_out).
+    pub fn bind(&self, device: &wgpu::Device, out: &wgpu::Buffer) -> wgpu::BindGroup {
+        bind_group(device, "hit shade", &self.layout, &[self.u.as_entire_binding(), self.work.as_entire_binding(), out.as_entire_binding(), self.no_list.as_entire_binding()])
+    }
+    pub fn chunk_binding(&self) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.chunk_ub, offset: 0, size: wgpu::BufferSize::new(DISP_BYTES) })
+    }
+    pub fn work(&self) -> wgpu::BindingResource<'_> {
+        self.work.as_entire_binding()
+    }
+    /// A pass's rays in chunks: each one's rays and its uniform's dynamic offset.
+    pub fn chunks(&self, rays: u32) -> impl Iterator<Item = (u32, u32)> {
+        let (most, stride) = (CHUNK_GROUPS * 64, self.stride as u32);
+        (0..rays.div_ceil(most)).map(move |i| ((rays - i * most).min(most), i * stride))
+    }
+    /// Start the list of hits over, before the pass that finds them.
+    pub fn clear(&self, enc: &mut wgpu::CommandEncoder) {
+        enc.clear_buffer(&self.work, self.list, Some(8));
+    }
+    /// Shade the hits the solver's pass just listed, timed as `label`.
+    pub fn shade(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, label: &str, pipe: &wgpu::ComputePipeline, g0: &wgpu::BindGroup, bg: &wgpu::BindGroup) {
+        self.run(enc, timer, label, g0, bg, &self.work, &[(pipe, self.list)]);
+    }
+    /// Run each pipeline over its list (hit_shade.wgsl), which starts at a byte of `lists`, in one pass; at most HIT_RUNS.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, label: &str, g0: &wgpu::BindGroup, bg: &wgpu::BindGroup, lists: &wgpu::Buffer, runs: &[(&wgpu::ComputePipeline, u64)]) {
+        serial_barrier(enc);
+        for (i, (_, at)) in runs.iter().enumerate() {
+            enc.copy_buffer_to_buffer(lists, at + 4, &self.args, 12 * i as u64, 4);
+        }
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(label) });
+        pass.set_bind_group(0, g0, &[]);
+        pass.set_bind_group(1, bg, &[]);
+        for (i, (pipe, _)) in runs.iter().enumerate() {
+            pass.set_pipeline(pipe);
+            pass.dispatch_workgroups_indirect(&self.args, 12 * i as u64);
+        }
+    }
+}
 
 /// irradiance pass: (offset, count, use list, near mode), (near base, -, -, -)
 #[repr(C)]
@@ -486,10 +578,14 @@ pub struct Solver {
     /// irradiance passes (world and mover): probe data is the output, so group 0 gets a dummy there
     g0_irr: wgpu::BindGroup,
     /// the cascade's kernels: cascade.wgsl main, shade, merge
-    casc_pipe: [Pipe<wgpu::ComputePipeline>; 3],
+    casc_pipe: [Pipe<wgpu::ComputePipeline>; 2],
     /// in-process A/B (env CASC_AB='from=>to', several joined by '&&&', substituted in the composed cascade source):
     /// odd frames run this one, timed as "cascade trace B" and so on
-    casc_pipe_b: Option<[Pipe<wgpu::ComputePipeline>; 3]>,
+    casc_pipe_b: Option<[Pipe<wgpu::ComputePipeline>; 2]>,
+    /// every ray pass's hits, and group 1 for the cascades' and the near field's
+    pub hit: HitPass,
+    hit_bg: wgpu::BindGroup,
+    hit_bg_near: wgpu::BindGroup,
     irr_pipe: Pipe<wgpu::ComputePipeline>,
     /// light visibility cache (light_vis.wgsl), when the prelude has one
     vis: Option<VisPasses>,
@@ -645,12 +741,7 @@ impl Solver {
             device,
             "cascade group1",
             &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: disp_size },
-                    count: None,
-                },
+                dyn_uniform_entry(0, DISP_BYTES),
                 storage_entry(1, true),
                 storage_entry(2, false),
                 storage_entry(3, false),
@@ -659,7 +750,7 @@ impl Solver {
         );
         let irr_layout =
             layout(device, "irr group1", &[storage_entry(0, false), uniform_entry(1), storage_entry(2, true), storage_entry(3, true)]);
-        let near_layout = layout(device, "near group1", &[uniform_entry(0), storage_entry(1, true), storage_entry(2, false)]);
+        let near_layout = layout(device, "near group1", &[uniform_entry(0), storage_entry(1, false), storage_entry(2, false), dyn_uniform_entry(3, DISP_BYTES)]);
         let dummy = storage_zeroed(device, "dummy", 64);
 
         // All level entries concatenated: global probe index = base[e] + slot, every stack's level 0 first (the base
@@ -765,7 +856,7 @@ impl Solver {
         // (the slices' claims lie between the wake lists and the scratch, the hit list after it)
         let claim0 = wake_lay.at as u64 + wake_lay.len() as u64;
         let scr0 = claim0 + n_units as u64;
-        let work = storage_zeroed(device, "lod work", (scr0 + CHUNK_GROUPS as u64 * 64 * (SCR_WORDS as u64 + 1) + 1) * 4);
+        let work = storage_zeroed(device, "lod work", (scr0 + CHUNK_GROUPS as u64 * 64 * (SCR_WORDS as u64 + 1) + 2) * 4);
         let scr0 = u32::try_from(scr0).expect("LOD work list beyond 2^32 words");
         let need = {
             let mut v = vec![0u32; need_len as usize];
@@ -915,12 +1006,17 @@ impl Solver {
             &irr_layout,
             &[irr.as_entire_binding(), irr_u_near.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
         );
+        // (mover levels start on whole workgroups: MoverGpu::texels)
+        let hit = HitPass::new(device, &prelude, &g0_layout, &work, scr0, (n_total - near_base).max(movers.texels.div_ceil(64)));
+        // (the cascades' hits take their light in place: nothing writes the output, which can't be `dummy`, read in g0_casc)
+        let hit_bg = hit.bind(device, &storage_zeroed(device, "no hit output", 64));
+        let hit_bg_near = hit.bind(device, &near_buf);
         let near_u = uniform_init(device, "near u", &[0u32; 4]);
         let near_bg = bind_group(
             device,
             "near",
             &near_layout,
-            &[near_u.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
+            &[near_u.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding(), hit.chunk_binding()],
         );
         // the wake lists' level-0 and coarse irradiance read their lists and counts from the work buffer
         let irr_u_wake = uniform_init(device, "irr u wake", &IrrUniform::zeroed());
@@ -974,7 +1070,7 @@ impl Solver {
             let p = prelude.clone();
             move || {
                 let text = p.text().replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
-                format!("{}\n{}\n{}", text, src("hit.wgsl"), src("cascade.wgsl"))
+                format!("{}\n{}\n{}\n{}", text, src("hit.wgsl"), src("hit_put.wgsl"), src("cascade.wgsl"))
                     .replace("const CONE_K: f32 = 0.;", &format!("const CONE_K: f32 = {:?};", std::env::var("CASC_CONE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0)))
                     .replace("const SEAM_CACHE: bool = true;", &format!("const SEAM_CACHE: bool = {};", p.seam_cache()))
             }
@@ -990,9 +1086,9 @@ impl Solver {
                 }
                 t
             };
-            [("cascade trace B", "main"), ("cascade shade B", "shade"), ("cascade merge B", "merge")].map(|(l, e)| compute_pipeline_entry(device, l, src.clone(), e, &[&g0_layout, &casc_layout]))
+            [("cascade trace B", "main"), ("cascade merge B", "merge")].map(|(l, e)| compute_pipeline_entry(device, l, src.clone(), e, &[&g0_layout, &casc_layout]))
         });
-        let casc_pipe = [("cascade trace", "main"), ("cascade shade", "shade"), ("cascade merge", "merge")].map(|(l, e)| compute_pipeline_entry(device, l, casc_src.clone(), e, &[&g0_layout, &casc_layout]));
+        let casc_pipe = [("cascade trace", "main"), ("cascade merge", "merge")].map(|(l, e)| compute_pipeline_entry(device, l, casc_src.clone(), e, &[&g0_layout, &casc_layout]));
         let p = prelude.clone();
         let vis = prelude.vis_cache().then(|| {
             // the marches and the probes with work, written by the scan (VisArgs: per dispatch [workgroups, 1, 1, count,
@@ -1020,12 +1116,12 @@ impl Solver {
         let near_pipe = compute_pipeline(
             device,
             "near field",
-            move || format!("{}\n{}\n{}", p.text().replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl")), src("hit.wgsl"), src("near_field.wgsl")),
+            move || format!("{}\n{}\n{}", p.text().replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl")), src("hit.wgsl"), &format!("{}\n{}", src("hit_put.wgsl"), src("near_field.wgsl"))),
             &[&g0_layout, &near_layout],
         );
         let p = prelude.clone();
         let near_irr_pipe = compute_pipeline(device, "near irradiance", move || format!("{}\n{}", p.text(), src("near_irr.wgsl")), &[&g0_layout, &irr_layout]);
-        movers.build_passes(device, &prelude, &g0_layout, &irr);
+        movers.build_passes(device, &prelude, &g0_layout, &irr, &hit);
         let diag = (0..3).map(|a| (init.bounds.1[a] - init.bounds.0[a]).powi(2)).sum::<f32>().sqrt();
         let bias = match init.voxel {
             Some(h) => (0.5 * h).max(0.005),
@@ -1060,6 +1156,9 @@ impl Solver {
             g0_casc,
             g0_irr,
             casc_pipe,
+            hit,
+            hit_bg,
+            hit_bg_near,
             casc_pipe_b,
             irr_pipe,
             vis,
@@ -1417,7 +1516,7 @@ impl Solver {
             runs.extend(at.windows(2).map(|w| (w[0].max(g), w[1].min(end))).filter(|r| r.0 < r.1).map(|(a, b)| (a, b - a)));
             for &(a, n) in &runs {
                 let hits = self.scr0 + CHUNK_GROUPS * 64 * SCR_WORDS;
-                recs.extend_from_slice(bytemuck::cast_slice(&[a, n, self.scr0 + (a - g) * 64 * SCR_WORDS, hits]));
+                recs.extend_from_slice(bytemuck::cast_slice(&[a, n, self.scr0 + (a - g) * 64 * SCR_WORDS, hits, 0, 0, 0, 0]));
                 recs.resize(recs.len().next_multiple_of(self.disp_stride as usize), 0);
             }
             self.chunks.push(runs);
@@ -1524,9 +1623,9 @@ impl Solver {
     /// Encode one solver update: cascades top-down, then probe integration (and, with LOD, the near field of the
     /// coarse probes).
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
-        let get3 = |[a, b, c]: &[Pipe<wgpu::ComputePipeline>; 3]| Some([a.get()?, b.get()?, c.get()?]);
-        let (Some(casc), Some(irr_pipe), Some(near_pipe), Some(near_irr_pipe), Some(reset_pipe), Some(wake_args_pipe)) =
-            (get3(&self.casc_pipe), self.irr_pipe.get(), self.near_pipe.get(), self.near_irr_pipe.get(), self.reset_pipe.get(), self.wake_args_pipe.get())
+        let get2 = |[a, b]: &[Pipe<wgpu::ComputePipeline>; 2]| Some([a.get()?, b.get()?]);
+        let (Some(casc), Some(shade), Some(irr_pipe), Some(near_pipe), Some(near_irr_pipe), Some(reset_pipe), Some(wake_args_pipe)) =
+            (get2(&self.casc_pipe), self.hit.pipe.get(), self.irr_pipe.get(), self.near_pipe.get(), self.near_irr_pipe.get(), self.reset_pipe.get(), self.wake_args_pipe.get())
         else {
             return;
         };
@@ -1584,22 +1683,25 @@ impl Solver {
         }
         // the cascades: each chunk's trace, the shading of its hits, then its merge, wave by wave (top-down: each reads
         // its parent entries' texels, merged by earlier waves)
-        let casc_b = self.casc_pipe_b.as_ref().filter(|_| self.vis_frame % 2 == 1).and_then(get3);
+        let casc_b = self.casc_pipe_b.as_ref().filter(|_| self.vis_frame % 2 == 1).and_then(get2);
         let b = if casc_b.is_some() { " B" } else { "" };
         let casc = casc_b.unwrap_or(casc);
-        let hits = 4 * (self.scr0 + CHUNK_GROUPS * 64 * SCR_WORDS) as u64;
         let mut d = 0;
         for runs in &self.chunks {
-            enc.clear_buffer(&self.work, hits, Some(4));
-            for (pipe, name, runs) in [(&casc[0], "trace", 0..1), (&casc[1], "shade", 0..1), (&casc[2], "merge", 1..runs.len())].map(|(p, n, r)| (p, n, r.map(|j| (d + j, runs[j].1)))) {
+            self.hit.clear(enc);
+            for (pipe, name, range) in [(Some(&casc[0]), "trace", 0..1), (None, "shade", 0..1), (Some(&casc[1]), "merge", 1..runs.len())] {
                 let label = format!("cascade {name}{b}");
+                let Some(pipe) = pipe else {
+                    self.hit.shade(enc, timer, &label, &shade, &self.g0_casc, &self.hit_bg);
+                    continue;
+                };
                 serial_barrier(enc);
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(&label), timestamp_writes: timer.writes(&label) });
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, &self.g0_casc, &[]);
-                for (j, groups) in runs {
-                    pass.set_bind_group(1, &self.wave_bg, &[(j as u64 * self.disp_stride) as u32]);
-                    dispatch_1d(&mut pass, groups * 64);
+                for j in range {
+                    pass.set_bind_group(1, &self.wave_bg, &[((d + j) as u64 * self.disp_stride) as u32]);
+                    dispatch_1d(&mut pass, runs[j].1 * 64);
                 }
             }
             d += runs.len();
@@ -1619,7 +1721,8 @@ impl Solver {
             Plan::Lod { near, near_irr, .. } => (near.1, near_irr),
             Plan::Full { near_all } => (near_all, near_all),
         };
-        if near > 0 {
+        for (rays, at) in self.hit.chunks(near * 64) {
+            self.hit.clear(enc);
             serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("near field"),
@@ -1627,8 +1730,10 @@ impl Solver {
             });
             pass.set_pipeline(&near_pipe);
             pass.set_bind_group(0, &self.g0, &[]);
-            pass.set_bind_group(1, &self.near_bg, &[]);
-            dispatch_1d(&mut pass, near * 64);
+            pass.set_bind_group(1, &self.near_bg, &[at]);
+            dispatch_1d(&mut pass, rays);
+            drop(pass);
+            self.hit.shade(enc, timer, "near field", &shade, &self.g0, &self.hit_bg_near);
         }
         // the wake lists' probes, sized now that the cascades queued them
         if wake.is_some() {
@@ -1670,7 +1775,7 @@ impl Solver {
             }
             enc.clear_buffer(&self.work, 4 * c0, Some(4 * h));
         }
-        self.movers.encode(enc, timer, &self.g0, &self.g0_irr);
+        self.movers.encode(enc, timer, &self.g0, &self.g0_irr, &self.hit);
     }
 }
 
