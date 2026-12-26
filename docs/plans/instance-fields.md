@@ -58,7 +58,7 @@ on them; finer ones follow the camera, re-centred by whole bricks. A scene that 
 - Memory: the page table is 64³·NL·8 bytes; the pool is a brick cache of fixed memory (ALGORITHM.md, Geometry),
   slots of 9³ RG8 texels.
 
-Skinned meshes are in no field (ALGORITHM.md E12).
+Skinned meshes have no field: the movers' composite evaluates their bones (ALGORITHM.md, Skinned meshes).
 
 ## Correctness
 

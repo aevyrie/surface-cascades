@@ -47,10 +47,10 @@ fn hit_radiance(q0: vec3f, rd0: vec3f, dq: f32, kind: u32) -> vec3f {
     // direct light and bounce from one read of the probes around the hit (LOD: lodHit 'c0' has probe rays read
     // cascade-0 irradiance everywhere, stale outside its range)
     let c0 = kind == HIT_PROBE && frame.lod2.z != 0.; let bounce = kind != HIT_PROBE || frame.bounce != 0u;
-    let on = hit_mover(f);
+    let on = hit_mover(f, q);
     var m = MoverE(vec3f(0.), 0.); if (bounce && !c0) { m = mover_light(q + n * .01, n, on, true); }
     g_hit_stored = lobe;
-    let hl = hit_light(q, n, on_rigid_mover(f), on, bounce && m.w < 1., c0);
+    let hl = hit_light(q, n, on_rigid_mover(f, q), on, bounce && m.w < 1., c0);
     g_hit_stored = false;
     var alb = mat.alb * (1. - mat.metal * .5); if (!lobe) { alb = hit_albedo(mat, n, rd); }
     L += alb * (hl.d + mix(hl.b, m.e, m.w)) / PI;

@@ -37,6 +37,7 @@ fn shadow_static_id_d(p: vec3f, d: f32) -> f32 { return scene_static(p).y; }   /
 // The field at a point: its static and dynamic (distance, material id)
 struct FieldAt { s: vec2f, d: vec2f }
 fn field_at(p: vec3f) -> FieldAt { return FieldAt(scene_static(p), scene_dynamic(p)); }
+fn on_skin(p: vec3f, id: f32) -> bool { return false; }
 // material id at a ray hit (the surface the ray meets), f the field there: the exact field's id near surfaces is that already
 fn hit_id(p: vec3f, rd: vec3f, f: FieldAt) -> f32 { return op_u(f.s, f.d).y; }
 // Near-trace hits: the static part of map() (d, id), and the normal given the static and dynamic distances at p.
@@ -48,3 +49,5 @@ fn hit_normal(p: vec3f, ds: f32, dd: f32) -> vec3f {
   if (dd <= ds + 2.5 * e.x) { return calc_n(p); }
   return grad_dir(vec3f(scene_static(p + e.xyy).x - scene_static(p - e.xyy).x, scene_static(p + e.yxy).x - scene_static(p - e.yxy).x, scene_static(p + e.yyx).x - scene_static(p - e.yyx).x));
 }
+// (no skinned meshes)
+fn body_holds(p: vec3f) -> bool { return false; }

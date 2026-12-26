@@ -7,7 +7,7 @@
 // copy's rows are a multiple of 256 bytes apart, as buffer-to-texture copies need. The rigid movers' bricks (entry
 // point movers, clip_movers.rs) go straight to their own pool, whose format shaders can write.
 @group(0) @binding(7) var sdf_samp: sampler;
-struct CompU { lv: array<vec4f, 8>, pool: vec4u }   // per level (voxel h, cap); -, -, jobs, first job
+struct CompU { lv: array<vec4f, 8>, pool: vec4u }   // per level (voxel h, cap); -, first bone's job, jobs, first job
 struct Job { a: vec4i, b: vec4i }                    // a: world brick, level; b: pool slot, list offset, count
 @group(1) @binding(0) var<uniform> cu: CompU;
 @group(1) @binding(1) var<storage, read> jobs: array<Job>;
@@ -19,19 +19,31 @@ const STAGE_LANES: u32 = 12u;   // clipmap.rs STAGE_LANES
 const STAGE_ROW: u32 = 64u;     // words: 256 bytes
 const BAND: f32 = 2.;           // clipmap.rs BAND
 
+// Distance from bone i of the skinned meshes' bodies (skin.rs PosedBone rows, four vec4f in place of two jobs): a
+// rectangle in its frame's xy plane, grown by its radius; m: its material
+fn bone_d(i: i32, p: vec3f, m: ptr<function, f32>) -> f32 {
+  let j = cu.pool.y + 2u * u32(i); let A = jobs[j]; let B = jobs[j + 1u]; let s = bitcast<vec4f>(B.b); let w = vec4f(p, 1.);
+  *m = s.w;
+  let q = vec3f(dot(bitcast<vec4f>(A.a), w), dot(bitcast<vec4f>(A.b), w), dot(bitcast<vec4f>(B.a), w));
+  return length(vec3f(max(abs(q.xy) - s.xy, vec2f(0.)), q.z)) - s.z;
+}
+
 // voxel l of the job's brick: two RG8 texels' bytes (distance, id)
 fn voxel(job: Job, l: vec3i, h: f32, cap: f32) -> u32 {
   let p = (vec3f(job.a.xyz * 8 + l) + .5) * h;
-  var best = cap; var bmc = vec4i(-2);
+  var best = cap; var bmc = vec4i(-2); var bm = -1.;
   for (var k = 0; k < job.b.z; k++) {
+    let c = c_list[job.b.y + k];
+    if (c < 0) { var m: f32; let d = bone_d(-1 - c, p, &m); if (d < best) { best = d; bm = m; } continue; }
     // a static instance's field from the job's level (fields read at their voxel times 2^level), a mover's from 0
-    var q: vec3f; var mover: bool; let f = inst_local(c_list[job.b.y + k], p, &q, &mover);
+    var q: vec3f; var mover: bool; let f = inst_local(c, p, &q, &mover);
     var mc: vec4i; var sure: f32; var d = field_ds(f, q, select(job.a.w, 0, mover), &mc, &sure);
     if (d > BAND * h) { d = max(sure, BAND * h); }   // clip_static.rs `clear`
-    if (d < best) { best = d; bmc = mc; }
+    if (d < best) { best = d; bmc = mc; bm = -1.; }
   }
   var id = 0u;
-  if (bmc.x != -2) { id = u32(clamp(field_mat(bmc) + 1., 0., 255.)); }
+  if (bm >= 0.) { id = u32(clamp(bm + 1., 0., 255.)); }
+  else if (bmc.x != -2) { id = u32(clamp(field_mat(bmc) + 1., 0., 255.)); }
   // (beyond the band rounded down, to stay a bound)
   let s = 128. + 127. * clamp(best / cap, -1., 1.); let r = u32(select(round(s), floor(s), best > BAND * h));
   return r | (id << 8u);

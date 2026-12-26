@@ -48,8 +48,8 @@ fn mover_of(id: f32) -> i32 {
   }
   return -1;
 }
-// The mover a ray hit is on (f: the field there), -1: none that has probes
-fn hit_mover(f: FieldAt) -> i32 { if (mu.a.y == 0u || !on_rigid_mover(f)) { return -1; } return mover_of(f.d.y); }
+// The mover a ray hit p is on (f: the field there), -1: none that has probes
+fn hit_mover(f: FieldAt, p: vec3f) -> i32 { if (mu.a.y == 0u || !on_rigid_mover(f, p)) { return -1; } return mover_of(f.d.y); }
 // The movers' irradiance e at p (normal n) and the share w of the light there it makes up; the world's probes make up the
 // rest. Points on a mover use its probes; with contact on, static points within range blend in its probes' SH
 // irradiance. on: the mover p is on, -1 none, MV_FIND unknown (mover_index); `known`, a constant at every call: never the

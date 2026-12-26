@@ -81,7 +81,8 @@ fn probe_side(lv: i32, pp: vec3f, p: vec3f, n: vec3f) -> f32 {
 // Weight of corner j of p's cell at level lv for a surface with normal n: trilinear × normal-similarity², minus
 // probes well behind the surface plane (w); f, the same without the normal factor. k < 0: no probe there. Irradiance
 // and hits' shadow factors both read through it; `rad`: the caller reads the probe's radiance (mark_read marks it for
-// the LOD). A buried probe (inside solid or a moving object, irradiance.wgsl) is no probe.
+// the LOD). A buried probe (inside solid or a moving object, irradiance.wgsl) is no probe,
+// nor is one that a body holds now.
 struct ProbeW { k: i32, w: f32, tri: f32, f: f32 }
 fn probe_w(lv: i32, p: vec3f, n: vec3f, j: i32, rad: bool) -> ProbeW {
   let s0 = lvx.c[lv].x;
@@ -90,6 +91,7 @@ fn probe_w(lv: i32, p: vec3f, n: vec3f, j: i32, rad: bool) -> ProbeW {
   let k = cell_k(lv, b + o); if (rad) { mark_read(k); }
   if (k < 0 || probe_data(k, 0).w > .5) { return ProbeW(-1, 0., 0., 0.); }
   let pp = g_pn[k].xyz; let pn = g_pn[lvl.num.y + k].xyz;
+  if (body_holds(pp)) { return ProbeW(-1, 0., 0., 0.); }
   let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
   let nd = max(dot(n, pn), 0.);
   let fr = tri * smoothstep(-.75 * s0, -.25 * s0, dot(pp - p, n));
@@ -786,8 +788,9 @@ fn tile_blocked(b: u32, c: vec3f, rho: f32, lift: f32, t0: f32) -> bool {
 }
 // steps of tile_blocked's axis march
 const TILE_BSTEPS: i32 = 32;
-// whether the point whose field is f lies on a rigid moving object (the world's probes say nothing of its shadows, hit_light)
-fn on_rigid_mover(f: FieldAt) -> bool { return f.d.x < f.s.x; }
+// whether the point p, whose field is f, lies on a rigid moving object (the world's probes say nothing of its shadows,
+// hit_light; a skinned mesh has no probes of its own and is lit from the world's)
+fn on_rigid_mover(f: FieldAt, p: vec3f) -> bool { return f.d.x < f.s.x && !on_skin(p, f.d.y); }
 // probe_read's read of one probe's shadow factors for level lv (tier 0: the irradiance weight; tier 1: trilinear
 // among the probes that see the hit), into the level's sums
 // the factor sums (S_WORDS vectors of 4) and, after them, the stored direct light's (VIS_EDIR, with g_hit_stored)
@@ -1077,5 +1080,5 @@ fn near_open(lv: i32, p: vec3f, n: vec3f) -> NearOpen {
 const MV_FIND: i32 = -2;
 struct MoverE { e: vec3f, w: f32 }
 fn mover_light(p: vec3f, n: vec3f, on: i32, known: bool) -> MoverE { return MoverE(vec3f(0.), 0.); }
-fn hit_mover(f: FieldAt) -> i32 { return -1; }
+fn hit_mover(f: FieldAt, p: vec3f) -> i32 { return -1; }
 fn mover_factors(m: i32, p: vec3f, n: vec3f) -> Words { g_pf_ok = false; return Words(); }

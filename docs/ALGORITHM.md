@@ -410,17 +410,25 @@ costs one command however many bricks change; bricks whose movers all stand stil
 bound that cost: they go in the brick cache's order, and a brick left without
 one takes the next coarser level.
 
-**Skinned meshes** (glTF skins, `skin.rs`) are drawn and lit, but take no part in the light transport. The raster
-pass skins them in the vertex stage (`raster.wgsl` `vs_skin`): each vertex is Σ wⱼ Mⱼ v with Mⱼ the joint's world
-transform from the animation times its inverse bind matrix (a rigid mesh hanging from a joint, such as a helmet, is
-drawn with them, every vertex on that joint with weight 1), so the G-buffer has the exact skinned surface, and its
-pixels are shaded like any surface's: direct light with shadows from the scene, the probes and the near field around
-them. They are in no distance field and have no probes, so the rest of the scene does not see them:
+**Skinned meshes** (glTF skins, `skin.rs`) are drawn from their own triangles: the raster pass skins them in the vertex
+stage (`raster.wgsl` `vs_skin`), each vertex Σ wⱼ Mⱼ v with Mⱼ the joint's world transform from the animation times its
+inverse bind matrix (a rigid mesh hanging from a joint, such as a helmet, is drawn with them, every vertex on that
+joint with weight 1), so the G-buffer has the exact skinned surface, and its pixels are shaded like any surface's. To
+every ray they are bodies of bones. For each joint that moves some vertices most, a rectangle grown by a radius (a
+capsule for a limb, a plate with round edges for a flat part) is fitted at load to those vertices at rest: along their
+principal axes, as thick as they are along the shortest, drawn in until it lies inside the skin (a surface point
+inside its own bone would lie in its shadow) and carried on past a joint for as long as it stays there. Joints that
+hang from one another are of one body, so a mesh of several animals is several (the largest eight). A body is one more
+mover in the clipmap: the composite takes the least distance over its bones, at the joints' poses of the frame. Shadow
+rays, the near trace, probe rays and reflections meet it there; a hit has the material of most of its vertices and reads
+the world's probes, their irradiance and their shadow factors. When it moves, the shadow factors it reaches update at
+once, and probes meet it in their turns: a body's many poses would double the search for the rays that
+reach a moving object (`mark_moved`), and every other mover's light would wait for it. A lookup skips a probe that a
+body holds in this frame (`body_holds`), whatever the probe's last update said.
 
-- **E12, skins out of the transport.** A skinned mesh casts no shadow and occludes no probe ray, and its own surface
-  reflects no light onto anything (no contact shadow under a walking character, no bounce from it). Its pixels read
-  the light of the scene as if it were absent: the probes and near-field rays near it pass through it, so its
-  self-occlusion (an arm against the body) is missing. The in-app reference does not contain it either.
+- **E12, bones for skins.** The rays meet the bones, a little inside the skin and without its detail: a shadow is
+  narrower by about a tenth of the limb, and creases, fingers and cloth that no joint moves have no shadow of their
+  own. A body has no probes: its pixels read the world's.
 
 ## Scheduling and time
 

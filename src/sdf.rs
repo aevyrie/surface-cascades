@@ -427,6 +427,7 @@ impl ClipPlan {
                 lib,
                 clip: Some(ClipCfg { h0, levels: nl, movers_in_clip: self.movers_in_clip, cam0: self.cam0, world, cap_mb: self.clip_mb }),
                 movers: mv.into_iter().map(|m| m.0).collect(),
+                bodies: crate::scenes::gltf_scene::skin_bodies(),
                 first: None,
             }),
             mover_sdfs,

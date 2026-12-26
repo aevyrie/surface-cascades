@@ -1,4 +1,4 @@
-//! The rigid movers' part of the clipmap (clipmap.rs): per level the bricks a mover comes within the cap (CAP) of, each
+//! The movers' part of the clipmap (clipmap.rs; rigid ones, and the skinned meshes' bodies): per level the bricks a mover comes within the cap (CAP) of, each
 //! with a slot in a pool of their own, whose distances the GPU composites anew when one of its movers moved
 //! (clip_composite.wgsl `movers`). Every other page reads EMPTY: no mover within the cap. The composite writes the
 //! pool's texels itself, all bricks in one dispatch, so what a frame costs hardly grows with their number, and the
@@ -21,11 +21,18 @@ const RUN: i32 = 4;
 /// A mover in the clipmap at this frame's pose.
 #[derive(Clone, Copy)]
 pub struct Rigid {
-    /// its instance (the composite's lists)
-    pub inst: usize,
+    /// what the composite lists for it: the entries from the first on, this many (an instance, or a body's bones:
+    /// `bones`)
+    pub inst: i32,
+    pub n: i32,
     pub at: MovedPose,
     /// it moved, or was turned on, since the last update
     pub moved: bool,
+}
+
+/// The composite's entries of `n` bones from the first on: bone i is entry -1 - i (clip_composite.wgsl).
+pub fn bones(first: usize, n: usize) -> (i32, i32) {
+    (-((first + n) as i32), n as i32)
 }
 
 /// A brick some mover comes within the cap of.
@@ -135,7 +142,7 @@ impl MoverBricks {
         self.jobs.clear();
         self.lists.clear();
         // the lists of movers: few differ
-        let mut lists: Vec<(u32, i32)> = vec![];
+        let mut lists: Vec<(u32, i32, i32)> = vec![];
         for (i, n) in new.iter_mut().enumerate() {
             self.marks[page(n.li, n.b)] = u32::MAX;
             if keep[i] && n.slot == NO_SLOT {
@@ -145,13 +152,17 @@ impl MoverBricks {
             if !keep[i] || !stale[i] {
                 continue;
             }
-            let at = lists.iter().find(|l| l.0 == n.movers).map(|l| l.1).unwrap_or_else(|| {
+            let of = lists.iter().position(|l| l.0 == n.movers).unwrap_or_else(|| {
                 let at = self.lists.len() as i32;
-                self.lists.extend(movers.iter().enumerate().filter(|(k, _)| n.movers >> k & 1 != 0).map(|(_, m)| m.unwrap().inst as i32));
-                lists.push((n.movers, at));
-                at
+                self.lists.extend(movers.iter().enumerate().filter(|(k, _)| n.movers >> k & 1 != 0).flat_map(|(_, m)| {
+                    let m = m.unwrap();
+                    m.inst..m.inst + m.n
+                }));
+                lists.push((n.movers, at, self.lists.len() as i32 - at));
+                lists.len() - 1
             });
-            self.jobs.push([n.b.x, n.b.y, n.b.z, n.li as i32, n.slot as i32, at, n.movers.count_ones() as i32, 0]);
+            let (_, at, len) = lists[of];
+            self.jobs.push([n.b.x, n.b.y, n.b.z, n.li as i32, n.slot as i32, at, len, 0]);
         }
         self.bricks = new;
     }
@@ -238,7 +249,7 @@ mod tests {
                 Some(at(Vec3::new(1.0, 0.0, 0.0), Vec3::splat(0.3))),
                 (t % 9 < 5).then(|| at(Vec3::new(0.0, (t / 4) as f32 * 0.5 - 3.0, 0.4), Vec3::new(0.2, 0.7, 0.2))),
             ];
-            let movers: Vec<Option<Rigid>> = poses.iter().zip(&last).enumerate().map(|(k, (p, l))| p.map(|at| Rigid { inst: 10 + k, at, moved: *l != Some(at.c) })).collect();
+            let movers: Vec<Option<Rigid>> = poses.iter().zip(&last).enumerate().map(|(k, (p, l))| p.map(|at| Rigid { inst: 10 + k as i32, n: 1, at, moved: *l != Some(at.c) })).collect();
             last = poses.iter().map(|p| p.map(|p| p.c)).collect();
             mb.update(&levels, &movers, eye, |li, e, w| words[li][e] = w);
             if t % 11 == 3 {
@@ -279,7 +290,7 @@ mod tests {
         let o = IVec3::splat(-NB / 2);
         let (levels, eye) = ([(0.05, o), (0.1, o)], Vec3::new(-9.0, 0.0, 0.0));
         for t in 0..4 {
-            let m = Rigid { inst: 0, at: at(Vec3::new(0.3 * t as f32, 0.0, 0.0), Vec3::splat(4.0)), moved: true };
+            let m = Rigid { inst: 0, n: 1, at: at(Vec3::new(0.3 * t as f32, 0.0, 0.0), Vec3::splat(4.0)), moved: true };
             mb.update(&levels, &[Some(m)], eye, |li, e, w| words[li][e] = w);
             mb.jobs.clear();
             let n = |li: usize, f: fn(u32) -> bool| words[li].iter().filter(|&&w| f(w)).count();

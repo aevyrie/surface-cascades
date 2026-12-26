@@ -1653,7 +1653,7 @@ impl Solver {
         // scene_dynamic reads it
         let t_moved = self.vis_dyn_time && u.time != self.vis_time;
         self.vis_time = u.time;
-        if t_moved || !self.fields.moved.is_empty() || self.vis_untracked {
+        if t_moved || !self.fields.moved.is_empty() || self.fields.body_moved || self.vis_untracked {
             self.vis_geo = f;
         }
         u.static_lights[1] = self.vis_geo;

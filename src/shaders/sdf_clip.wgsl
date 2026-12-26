@@ -200,7 +200,7 @@ fn shell_lift(p: vec3f, n: vec3f, b: f32) -> f32 {
   return max(-d, 0.);
 }
 fn clip_d(p: vec3f) -> f32 { var h: f32; var lv: i32; return clip_dh(p, &h, &lv); }
-// the rigid movers' (distance, material id) at p, whose window level is L0 (movers in the clipmap; else none). sdf_movers_solid leaves out the
+// the movers' and the skinned meshes' bodies' (distance, material id) at p, whose window level is L0 (movers in the clipmap; else none). sdf_movers_solid leaves out the
 // direct lights' movers: their spheres stand for the others where some mover is one (su.mv_n.w)
 fn clip_mv(p: vec3f, L0: i32) -> vec2f {
   var r = vec2f(1e9, -1.); var far = -1e9;
@@ -215,13 +215,21 @@ fn clip_mv(p: vec3f, L0: i32) -> vec2f {
     }
     if (e == CLIP_EMPTY) { far = su.clip.w * c.x; }
   }
-  for (var i = 0u; i < 8u; i++) {
-    if (i >= su.mv_n.x) { break; }
+  for (var i = 0u; i < 16u; i++) {
+    if (i >= su.mv_n.y) { break; }
     let S = su.mv[5u * i + 3u]; let M = su.mv[5u * i + 4u]; let ds = length(p - S.xyz) - S.w;
     if (S.w >= 0. && !(sdf_movers_solid && M.z != 0.) && ds < r.x) { r = vec2f(ds, M.y); }
   }
   // (inside a sphere too, where the mover's box stays clear of the brick)
   return vec2f(max(r.x, far), r.y);
+}
+// whether the moving surface of material id at p is a skinned mesh's: one of its bodies has the material, and p in its sphere
+fn on_skin(p: vec3f, id: f32) -> bool {
+  for (var i = su.mv_n.x; i < su.mv_n.y; i++) {
+    let S = su.mv[5u * i + 3u];
+    if (abs(su.mv[5u * i + 4u].y - id) < .5 && length(p - S.xyz) < S.w + .05) { return true; }
+  }
+  return false;
 }
 // the dynamic part: the movers in the clipmap and scene_dynamic's other objects
 fn clip_dyn(p: vec3f) -> vec2f { return clip_dyn_l(p, clip_level(p)); }
@@ -347,3 +355,11 @@ fn march_static_id(p: vec3f, L: i32, d: f32) -> f32 {
 
 // The static part of map() (d, id).
 fn map_static(p: vec3f) -> vec2f { return sdf_baked(p); }
+// whether a skinned mesh's body holds the probe at p now (its irradiance's own word on that is as old as its last update)
+fn body_holds(p: vec3f) -> bool {
+  for (var i = su.mv_n.x; i < su.mv_n.y; i++) {
+    let S = su.mv[5u * i + 3u];
+    if (length(p - S.xyz) < S.w) { return clip_mv(p, clip_level(p)).x < .002; }
+  }
+  return false;
+}

@@ -906,7 +906,7 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
     // one corner that knows every light, with the probes' factors
     C.b = vec4f(1., 0., 0., 0.); C.m = vec4u(ALL_SLOTS);
     var g = Words(); for (var v = 0u; v < S_VEC; v++) { g[v] = vec4u(0xffffffffu); }
-    if (VIS_CACHE && !on_rigid_mover(field_at(p))) { let pf = probe_factors(ro, n); if (g_pf_ok) { g = pf; } }
+    if (VIS_CACHE && !on_rigid_mover(field_at(p), p)) { let pf = probe_factors(ro, n); if (g_pf_ok) { g = pf; } }
     C.w0 = vec4u(g[0].x); C.w1 = vec4u(g[0].y); C.w2 = vec4u(g[0].z); C.w3 = vec4u(g[0].w);
     if (S_VEC == 2u) { C.w4 = vec4u(g[S_VEC - 1u].x); C.w5 = vec4u(g[S_VEC - 1u].y); }
   }
@@ -1190,7 +1190,7 @@ fn dl_march(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32) -> u32 {
   }
   if (wk != 0u) {
     var f = Words(); g_pf_ok = false;
-    if (VIS_CACHE && !on_rigid_mover(field_at(p))) { f = probe_factors(ro, n); }
+    if (VIS_CACHE && !on_rigid_mover(field_at(p), p)) { f = probe_factors(ro, n); }
     if (!g_pf_ok) { todo |= wk; wk = 0u; }
     for (var m = wk; m != 0u; m &= m - 1u) {
       let i = firstTrailingBit(m); let L = dl_lit(i, p, n, ro);

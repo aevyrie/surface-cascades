@@ -25,7 +25,7 @@ pub const MOVER_STUB: &str = "\
 const MV_FIND: i32 = -2;\n\
 struct MoverE { e: vec3f, w: f32 }\n\
 fn mover_light(p: vec3f, n: vec3f, on: i32, known: bool) -> MoverE { return MoverE(vec3f(0.), 0.); }\n\
-fn hit_mover(f: FieldAt) -> i32 { return -1; }\n\
+fn hit_mover(f: FieldAt, p: vec3f) -> i32 { return -1; }\n\
 fn mover_factors(m: i32, p: vec3f, n: vec3f) -> Words { g_pf_ok = false; return Words(); }\n";
 
 use bevy::math::{Mat3, Vec3};

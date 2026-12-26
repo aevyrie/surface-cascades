@@ -1,9 +1,13 @@
 //! Skinned meshes (glTF skins), drawn by the raster pass: skinned in its vertex stage (raster.wgsl `vs_skin`,
 //! linear-blend skinning by the joint matrices of Bevy's animation) into the G-buffer, where they are lit like any
-//! surface. They are in no distance field and have no probes, so they cast no shadow and add no bounce
-//! (docs/ALGORITHM.md, Skinned meshes).
+//! surface. In the light transport `bodies` of rounded boxes, one per bone, stand for them (docs/ALGORITHM.md, Skinned
+//! meshes).
 
-use bevy::math::Vec3;
+use bevy::math::{Mat3, Mat4, Vec3};
+
+/// at most this many bodies (the clipmap's movers hold a bit each), and bones a body
+pub const MAX_BODIES: usize = 8;
+pub const MAX_BONES: usize = 24;
 
 /// A skinned mesh in its bind pose (mesh space), joints indexed into the scene's joint list.
 #[derive(Default)]
@@ -39,5 +43,303 @@ impl SkinMesh {
             vtx.push([self.vmat[i] as f32, 0.0, 0.0, 0.0]);
         }
         SkinRaster { vtx, idx: self.tris.iter().flatten().copied().collect(), joints }
+    }
+}
+
+/// A bone's shape: a rectangle of half sizes `h` in its frame's xy plane, grown by `r`: a capsule for a limb, a plate
+/// with round edges for a flat body part.
+#[derive(Clone, Debug)]
+pub struct Bone {
+    pub joint: usize,
+    /// its frame in the mesh's bind pose: the world's from it = the joint's skinning matrix × this
+    pub frame: Mat4,
+    pub h: [f32; 2],
+    pub r: f32,
+}
+
+/// The bones of a part of the skinned meshes that hangs together (a mesh may hold several animals).
+#[derive(Clone, Debug)]
+pub struct Body {
+    pub bones: Vec<Bone>,
+    /// the material of most of its vertices
+    pub mat: u32,
+}
+
+/// A bone at a frame's pose (its scale taken into h and r).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PosedBone {
+    pub rot: Mat3,
+    pub pos: Vec3,
+    pub h: [f32; 2],
+    pub r: f32,
+}
+
+impl PosedBone {
+    /// distance from its surface (negative inside)
+    fn dist(&self, p: Vec3) -> f32 {
+        let q = self.rot.transpose() * (p - self.pos);
+        Vec3::new((q.x.abs() - self.h[0]).max(0.0), (q.y.abs() - self.h[1]).max(0.0), q.z).length() - self.r
+    }
+    /// its world box
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        let e = self.rot.x_axis.abs() * self.h[0] + self.rot.y_axis.abs() * self.h[1] + self.r;
+        (self.pos - e, self.pos + e)
+    }
+    /// at most how far a point of it moved since `was`
+    pub fn moved(&self, was: &Self) -> f32 {
+        let turn = (self.rot - was.rot).to_cols_array().iter().map(|x| x * x).sum::<f32>().sqrt();
+        (self.pos - was.pos).length() + turn * (self.h[0].hypot(self.h[1]) + self.r) + (self.r - was.r).abs()
+    }
+    /// what the composite reads (clip_composite.wgsl bone_d): the rows of the frame from the world's, (h, r, material)
+    pub fn rows(&self, mat: u32) -> [[f32; 4]; 4] {
+        let row = |a: Vec3| a.extend(-a.dot(self.pos)).to_array();
+        [row(self.rot.x_axis), row(self.rot.y_axis), row(self.rot.z_axis), [self.h[0], self.h[1], self.r, mat as f32]]
+    }
+}
+
+impl Bone {
+    /// at the skinning matrices `m`
+    pub fn at(&self, m: &[Mat4]) -> PosedBone {
+        let a = m[self.joint] * self.frame;
+        let s = a.determinant().abs().cbrt().max(1e-9);
+        // (orthonormal: a joint may be scaled along an axis)
+        let x = a.x_axis.truncate().normalize_or(Vec3::X);
+        let y = a.y_axis.truncate().reject_from_normalized(x).normalize_or(x.any_orthonormal_vector());
+        PosedBone { rot: Mat3::from_cols(x, y, x.cross(y)), pos: a.w_axis.truncate(), h: self.h.map(|h| h * s), r: self.r * s }
+    }
+}
+
+/// The principal axes of points about their mean, the longest first (Jacobi rotations of the covariance).
+fn axes(p: &[Vec3]) -> [Vec3; 3] {
+    let m = p.iter().sum::<Vec3>() / p.len() as f32;
+    let mut c = [[0.0f32; 3]; 3];
+    for q in p.iter().map(|q| *q - m) {
+        for (i, row) in c.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v += q[i] * q[j];
+            }
+        }
+    }
+    let mut v = [Vec3::X, Vec3::Y, Vec3::Z];
+    for k in 0..24 {
+        let (a, b) = [(0, 1), (1, 2), (0, 2)][k % 3];
+        if c[a][b].abs() < 1e-12 {
+            continue;
+        }
+        let (s, co) = (0.5 * (2.0 * c[a][b]).atan2(c[a][a] - c[b][b])).sin_cos();
+        let (va, vb) = (v[a], v[b]);
+        (v[a], v[b]) = (va * co + vb * s, vb * co - va * s);
+        for row in c.iter_mut() {
+            (row[a], row[b]) = (row[a] * co + row[b] * s, row[b] * co - row[a] * s);
+        }
+        for j in 0..3 {
+            (c[a][j], c[b][j]) = (c[a][j] * co + c[b][j] * s, c[b][j] * co - c[a][j] * s);
+        }
+    }
+    let half = |a: Vec3| {
+        let (lo, hi) = extent(p, a);
+        hi - lo
+    };
+    v.sort_by(|a, b| half(*b).total_cmp(&half(*a)));
+    v
+}
+
+fn extent(p: &[Vec3], a: Vec3) -> (f32, f32) {
+    p.iter().fold((f32::MAX, f32::MIN), |(l, h), q| (l.min(q.dot(a)), h.max(q.dot(a))))
+}
+
+/// The shape of a bone inside the surface of its points `own` (world space, at rest), `all` the body's: the surface
+/// must stay outside, or it would shade itself.
+fn fit(own: &[Vec3], all: &[Vec3]) -> Option<PosedBone> {
+    let ax = axes(own);
+    let e: Vec<(f32, f32)> = ax.iter().map(|a| extent(own, *a)).collect();
+    let half = |k: usize| 0.5 * (e[k].1 - e[k].0);
+    let pos = (0..3).map(|k| ax[k] * 0.5 * (e[k].0 + e[k].1)).sum::<Vec3>();
+    let mut r = half(2);
+    if r <= 0.0 {
+        return None;
+    }
+    let mut b = PosedBone { rot: Mat3::from_cols(ax[0], ax[1], ax[0].cross(ax[1])), pos, h: [half(0) - r, half(1) - r], r };
+    let clear = 0.1 * r + 0.002;
+    // of the bone's own points at most one in 20 lies closer than `clear`
+    let mut d: Vec<f32> = own.iter().map(|p| b.dist(*p)).collect();
+    let k = d.len() / 20;
+    let low = *d.select_nth_unstable_by(k, f32::total_cmp).1;
+    r += (low - clear).min(0.0);
+    if r <= 0.0 {
+        return None;
+    }
+    b.r = r;
+    // on into the neighbouring bone, by at most 1.5 r, where the body goes on past the end: the joints close, and no
+    // end comes through the skin of a bent one
+    let inside = |b: &PosedBone| all.iter().filter(|p| b.dist(**p) < 0.5 * clear).count();
+    let most = inside(&b) + all.len() / 200;
+    for end in [1.0, -1.0] {
+        for _ in 0..6 {
+            let step = 0.125 * r;
+            let longer = PosedBone { pos: b.pos + ax[0] * end * step, h: [b.h[0] + step, b.h[1]], ..b };
+            if inside(&longer) > most {
+                break;
+            }
+            b = longer;
+        }
+    }
+    Some(b)
+}
+
+/// The skinned meshes' bodies: a shape for each joint that moves vertices most, at the rest pose's skinning matrices
+/// `rest`. Joints that move a triangle together, or of which one hangs from the other (`parent`), are of one body; a
+/// joint that moves no vertex joins nothing (the root of several animals). The largest MAX_BODIES.
+pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Body> {
+    let n = rest.len();
+    let at = |i: usize| (0..4).map(|k| rest[sm.joints[i][k] as usize].transform_point3(sm.pos[i]) * sm.weights[i][k]).sum::<Vec3>();
+    let top = |i: usize| sm.joints[i][(0..4).max_by(|&a, &b| sm.weights[i][a].total_cmp(&sm.weights[i][b])).unwrap()] as usize;
+    // the vertices of each joint (a few thousand say enough of a shape)
+    let step = (sm.pos.len() / 40000).max(1);
+    let mut own: Vec<Vec<Vec3>> = vec![vec![]; n];
+    let mut mats: Vec<Vec<u32>> = vec![vec![]; n];
+    for i in (0..sm.pos.len()).step_by(step) {
+        own[top(i)].push(at(i));
+        mats[top(i)].push(sm.vmat[i]);
+    }
+    let mut of: Vec<usize> = (0..n).collect();
+    fn root(of: &[usize], mut j: usize) -> usize {
+        while of[j] != j {
+            j = of[j];
+        }
+        j
+    }
+    for t in &sm.tris {
+        let a = root(&of, top(t[0] as usize));
+        for &i in t {
+            for k in (0..4).filter(|&k| sm.weights[i as usize][k] > 0.0) {
+                let b = root(&of, sm.joints[i as usize][k] as usize);
+                let a = root(&of, a);
+                of[b] = a;
+            }
+        }
+    }
+    for (j, p) in parent.iter().enumerate() {
+        if let Some(p) = p.filter(|&p| !own[j].is_empty() && !own[p].is_empty()) {
+            let (a, b) = (root(&of, p), root(&of, j));
+            of[b] = a;
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = vec![];
+    for j in (0..n).filter(|&j| own[j].len() >= 8) {
+        let r = root(&of, j);
+        match groups.iter_mut().find(|g| root(&of, g[0]) == r) {
+            Some(g) => g.push(j),
+            None => groups.push(vec![j]),
+        }
+    }
+    if groups.len() > MAX_BODIES {
+        let size = |g: &Vec<usize>| {
+            let (lo, hi) = g.iter().flat_map(|&j| &own[j]).fold((Vec3::MAX, Vec3::MIN), |(l, h), p| (l.min(*p), h.max(*p)));
+            (hi - lo).length()
+        };
+        groups.sort_by(|a, b| size(b).total_cmp(&size(a)));
+        groups.truncate(MAX_BODIES);
+    }
+    groups
+        .iter()
+        .filter_map(|g| {
+            let all: Vec<Vec3> = g.iter().flat_map(|&j| own[j].iter().copied()).collect();
+            let all: Vec<Vec3> = all.iter().step_by((all.len() / 4000).max(1)).copied().collect();
+            let mut bones: Vec<Bone> = g
+                .iter()
+                .filter_map(|&joint| {
+                    let b = fit(&own[joint], &all)?;
+                    Some(Bone { joint, frame: rest[joint].inverse() * Mat4::from_translation(b.pos) * Mat4::from_mat3(b.rot), h: b.h, r: b.r })
+                })
+                .collect();
+            // (sizes in the joints' own units: `Bone::at` scales them back)
+            for b in &mut bones {
+                let s = (rest[b.joint] * b.frame).determinant().abs().cbrt();
+                (b.h, b.r) = (b.h.map(|h| h / s), b.r / s);
+            }
+            let size = |b: &Bone| (b.h[0] + b.r) * (b.h[1] + b.r) * b.r;
+            bones.sort_by(|a, b| size(b).total_cmp(&size(a)));
+            bones.truncate(MAX_BONES);
+            let mut m: Vec<u32> = g.iter().flat_map(|&j| mats[j].iter().copied()).collect();
+            m.sort_unstable();
+            let mat = m.chunk_by(|a, b| a == b).max_by_key(|c| c.len())?[0];
+            (!bones.is_empty()).then_some(Body { bones, mat })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tube of radius r from a to b with round ends, its vertices split between two joints at the middle.
+    fn tube(sm: &mut SkinMesh, a: Vec3, b: Vec3, r: f32, j: [u16; 2]) {
+        let (z, l) = ((b - a).normalize(), (b - a).length());
+        let x = z.any_orthonormal_vector();
+        let y = z.cross(x);
+        let v0 = sm.pos.len() as u32;
+        let (nu, nv) = (24u32, 40u32);
+        for i in 0..=nv {
+            // along the profile: a quarter circle, the side, a quarter circle
+            let t = i as f32 / nv as f32 * 3.0;
+            let (h, w) = match t {
+                t if t < 1.0 => (-(t * 1.5708).cos() * r, (t * 1.5708).sin() * r),
+                t if t < 2.0 => ((t - 1.0) * l, r),
+                t => (l + ((t - 2.0) * 1.5708).sin() * r, ((t - 2.0) * 1.5708).cos() * r),
+            };
+            for k in 0..nu {
+                let (s, c) = (k as f32 / nu as f32 * std::f32::consts::TAU).sin_cos();
+                sm.pos.push(a + z * h + (x * c + y * s) * w);
+                let f = ((h / l - 0.4) * 5.0).clamp(0.0, 1.0);
+                sm.joints.push([j[0], j[1], 0, 0]);
+                sm.weights.push([1.0 - f, f, 0.0, 0.0]);
+                sm.vmat.push(3);
+                if i < nv {
+                    let (p, q) = (v0 + i * nu + k, v0 + i * nu + (k + 1) % nu);
+                    sm.tris.extend([[p, q, p + nu], [q, q + nu, p + nu]]);
+                }
+            }
+        }
+    }
+
+    /// Two limbs of two bones each, neither hanging from the other: two bodies whose shapes lie inside the surface at
+    /// rest and bent, fill most of its width, and close at the joint.
+    #[test]
+    fn bones_lie_inside_the_skin() {
+        let mut sm = SkinMesh::default();
+        tube(&mut sm, Vec3::ZERO, Vec3::Y, 0.07, [0, 1]);
+        tube(&mut sm, Vec3::new(3.0, 0.2, 0.0), Vec3::new(3.6, 0.9, 0.3), 0.05, [2, 3]);
+        // (joints in units of their own)
+        let bind = [0.01, 0.01, 1.0, 1.0].map(|s| Mat4::from_scale(Vec3::splat(s)));
+        for i in 0..sm.pos.len() {
+            let j = sm.joints[i][0] as usize;
+            sm.pos[i] /= bind[j].x_axis.x;
+        }
+        let rest = bind;
+        // (one body where the second limb hangs from the first)
+        assert_eq!(bodies(&sm, &rest, &[None, Some(0), Some(0), Some(2)]).len(), 1);
+        let b = bodies(&sm, &rest, &[None, Some(0), None, Some(2)]);
+        assert_eq!(b.len(), 2);
+        assert!(b.iter().all(|b| b.bones.len() == 2 && b.mat == 3), "{b:?}");
+        for bend in [0.0f32, 0.3] {
+            let knee = Mat4::from_translation(Vec3::Y * 0.5) * Mat4::from_rotation_x(bend) * Mat4::from_translation(Vec3::Y * -0.5);
+            let m = [rest[0], knee * rest[1], rest[2], rest[3]];
+            for b in &b {
+                let posed: Vec<PosedBone> = b.bones.iter().map(|b| b.at(&m)).collect();
+                let d = |p: Vec3| posed.iter().map(|b| b.dist(p)).fold(f32::MAX, f32::min);
+                let mut far = 0.0f32;
+                for i in (0..sm.pos.len()).filter(|&i| b.bones.iter().any(|b| b.joint == sm.joints[i][0] as usize)) {
+                    let p = (0..2).map(|k| m[sm.joints[i][k] as usize].transform_point3(sm.pos[i]) * sm.weights[i][k]).sum::<Vec3>();
+                    let v = d(p);
+                    assert!(v > -0.004, "bend {bend}: skin {v} inside a bone");
+                    far = far.max(v);
+                }
+                assert!(far < 0.045, "bend {bend}: a bone {far} short of the skin");
+                assert!(posed.iter().all(|b| b.r > 0.035));
+            }
+            let limb: Vec<PosedBone> = b.iter().find(|b| b.bones[0].joint < 2).unwrap().bones.iter().map(|b| b.at(&m)).collect();
+            assert!(limb.iter().all(|b| b.dist(Vec3::Y * 0.5) < 0.0), "bend {bend}: open at the joint {limb:?}");
+        }
     }
 }

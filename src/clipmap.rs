@@ -27,7 +27,8 @@ use rayon::prelude::*;
 use std::sync::Arc;
 
 use crate::bake::FxMap;
-use crate::clip_movers::{MoverBricks, Rigid, MV_LAYERS, MV_XY};
+use crate::clip_movers::{bones, MoverBricks, Rigid, MV_LAYERS, MV_XY};
+use crate::skin::{Body, PosedBone};
 use crate::clip_static::{brick_bit, Block, Brick, Filled, Filler, Statics, BLOCK};
 use crate::field_pool::FieldPool;
 use crate::fields::{inv_rigid, world_box, FieldLib};
@@ -88,7 +89,7 @@ pub struct SdfUniform {
     clip_dense: [f32; 4],
     f_off: [i32; 4],
     f_pool: [f32; 4],
-    /// mesh movers (at most 8), -, -, 1 if one is a direct light
+    /// mesh movers (at most 8), with the skinned meshes' bodies after them, -, 1 if one is a direct light
     mv_n: [u32; 4],
     mv: [[f32; 4]; 5 * MAXMV],
 }
@@ -98,7 +99,7 @@ pub struct SdfUniform {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CompU {
     lv: [[f32; 4]; MAXL],
-    /// -, -, the chunk's jobs, its first job
+    /// -, the first bone's job, the chunk's jobs, its first job
     pool: [u32; 4],
 }
 
@@ -166,6 +167,8 @@ pub struct FieldsInit {
     pub lib: Arc<FieldLib>,
     pub clip: Option<ClipCfg>,
     pub movers: Vec<MeshMover>,
+    /// the skinned meshes' bodies
+    pub bodies: Vec<Body>,
     /// the clipmap's levels round the start camera (`fill_first`), and the static instances they were filled from
     pub first: Option<(Arc<Statics>, Vec<Level>)>,
 }
@@ -606,6 +609,8 @@ struct Clip {
     movers: Option<MoverBricks>,
     mv_view: wgpu::TextureView,
     mv_pipe: Pipe<wgpu::ComputePipeline>,
+    /// the skinned meshes' bones at this frame's pose (PosedBone::rows)
+    bones: Vec<[[f32; 4]; 4]>,
     /// this frame's composite jobs of static bricks: (world brick, level), (slot, list offset, count, 0)
     jobs: Vec<[i32; 8]>,
     lists: Vec<i32>,
@@ -639,11 +644,15 @@ pub struct FieldGpu {
     /// the fields' pages on the GPU (field_pool.rs)
     fpool: Option<FieldPool>,
     movers: Vec<MeshMover>,
+    /// the skinned meshes' bodies (skin.rs), their bones at this frame's pose and their bounds there
+    bodies: Vec<(Body, Vec<PosedBone>, Option<MovedPose>)>,
     clip: Option<Clip>,
     pub last: String,
     /// the movers that moved this frame (prepare): per mover its bounds at the last frame's pose and at this frame's
     /// (where it turned on or off, at the pose it has)
     pub moved: Vec<MovedPose>,
+    /// a skinned mesh's body moved this frame: the shadow factors follow it at once, the probes in their turns
+    pub body_moved: bool,
 }
 
 /// A mover's bounds at a pose (rigid: rotation `rot`, then translation `pos`): its bounding sphere and its box.
@@ -655,6 +664,13 @@ fn moved_pose(f: &crate::fields::Field, rot: Mat3, pos: Vec3) -> MovedPose {
         ax: [rot.x_axis.to_array(), rot.y_axis.to_array(), rot.z_axis.to_array()],
         h: (0.5 * (f.hi - f.lo)).to_array(),
     }
+}
+
+/// A body's bounds: the box of its bones, and the sphere about it.
+fn body_pose(b: &[PosedBone]) -> MovedPose {
+    let (lo, hi) = b.iter().map(|b| b.bounds()).fold((Vec3::MAX, Vec3::MIN), |(l, h), b| (l.min(b.0), h.max(b.1)));
+    let (c, h) = ((0.5 * (lo + hi)).to_array(), 0.5 * (hi - lo));
+    MovedPose { c, r: h.length(), bc: c, ax: Mat3::IDENTITY.to_cols_array_2d(), h: h.to_array() }
 }
 
 fn rot_key(r: Mat3) -> [f32; 9] {
@@ -682,9 +698,11 @@ impl FieldGpu {
                 inst_data: vec![],
                 fpool: None,
                 movers: vec![],
+                bodies: vec![],
                 clip: None,
                 last: String::new(),
                 moved: vec![],
+                body_moved: false,
             };
         };
         let lib = init.lib;
@@ -708,9 +726,12 @@ impl FieldGpu {
             inst_data,
             fpool: Some(fpool),
             movers: init.movers,
+            // (they are in the clipmap or nowhere)
+            bodies: init.bodies.into_iter().filter(|_| init.clip.as_ref().is_some_and(|c| c.movers_in_clip)).map(|b| (b, vec![], None)).collect(),
             clip: None,
             last: String::new(),
             moved: vec![],
+            body_moved: false,
         };
         // the pages that stay resident (the movers' fields, every field's coarsest level; all when they fit)
         s.fpool.as_mut().unwrap().upload(queue, &lib, &s.data);
@@ -742,7 +763,7 @@ impl FieldGpu {
             );
             let pipe = compute_pipeline(device, "clip composite", || format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl")), &[&l0, &l1]);
             let mv_pipe = compute_pipeline_entry(device, "clip movers", || format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl")), "movers", &[&l0, &l1]);
-            let movers = (cfg.movers_in_clip && !s.movers.is_empty()).then(|| MoverBricks::new(nl));
+            let movers = (cfg.movers_in_clip && !(s.movers.is_empty() && s.bodies.is_empty())).then(|| MoverBricks::new(nl));
             let mv_dims = if movers.is_some() { [9 * MV_XY, 9 * MV_XY, 9 * MV_LAYERS] } else { [1; 3] };
             let mv_view = device.create_texture(&tex3d_desc("clip mover bricks", mv_dims, MV_FORMAT, wgpu::TextureUsages::STORAGE_BINDING)).create_view(&Default::default());
             let g0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -800,6 +821,7 @@ impl FieldGpu {
                 movers,
                 mv_view,
                 mv_pipe,
+                bones: vec![],
                 jobs: vec![],
                 lists: vec![],
                 evicted: 0,
@@ -877,7 +899,27 @@ impl FieldGpu {
             self.uni.mv[5 * k + 3] = [wc.x, wc.y, wc.z, if mv.on { r } else { -1.0 }];
             self.uni.mv[5 * k + 4] = [mv.field as f32, mv.mat, mv.light as u32 as f32, 0.0];
         }
-        if moved.contains(&true) {
+        // the skinned meshes' bodies, after the movers
+        let n_mv = self.movers.len();
+        self.uni.mv_n[1] = (n_mv + self.bodies.len()) as u32;
+        self.body_moved = false;
+        let m = if self.bodies.is_empty() { vec![] } else { crate::scenes::gltf_scene::skin_matrices(t) };
+        for (k, (body, was, at)) in self.bodies.iter_mut().enumerate() {
+            let now: Vec<PosedBone> = body.bones.iter().map(|b| b.at(&m)).collect();
+            let step = now.iter().zip(&*was).map(|(b, w)| b.moved(w)).fold(0.0, f32::max);
+            if now != *was {
+                let to = body_pose(&now);
+                self.body_moved = track;
+                (*was, *at) = (now, Some(to));
+                moved.push(true);
+            } else {
+                moved.push(false);
+            }
+            let b = at.unwrap();
+            self.uni.mv[5 * (n_mv + k) + 3] = [b.c[0], b.c[1], b.c[2], b.r];
+            self.uni.mv[5 * (n_mv + k) + 4] = [0.0, body.mat as f32, 0.0, if track { step } else { 0.0 }];
+        }
+        if moved[..n_mv].contains(&true) {
             queue.write_buffer(&self.data, 0, bytemuck::cast_slice(&self.inst_data));
         }
         if let Some(clip) = self.clip.as_mut() {
@@ -928,7 +970,13 @@ impl FieldGpu {
             }
             mark(&mut ph, 2);
             if let Some(mb) = clip.movers.as_mut() {
-                let rigid: Vec<Option<Rigid>> = self.movers.iter().zip(&moved).map(|(m, &moved)| m.at.filter(|_| m.on).map(|at| Rigid { inst: m.inst, at, moved })).collect();
+                let mut rigid: Vec<Option<Rigid>> = self.movers.iter().zip(&moved).map(|(m, &moved)| m.at.filter(|_| m.on).map(|at| Rigid { inst: m.inst as i32, n: 1, at, moved })).collect();
+                clip.bones.clear();
+                for ((body, now, at), &moved) in self.bodies.iter().zip(&moved[n_mv..]) {
+                    let (inst, n) = bones(clip.bones.len(), now.len());
+                    clip.bones.extend(now.iter().map(|b| b.rows(body.mat)));
+                    rigid.push(at.map(|at| Rigid { inst, n, at, moved }));
+                }
                 let lv: Vec<(f32, IVec3)> = clip.levels.iter().map(|l| (l.h, l.o)).collect();
                 mb.update(&lv, &rigid, view.eye, |li, e, w| {
                     clip.levels[li].set_word(1, e as u32, w);
@@ -1544,11 +1592,14 @@ impl Clip {
             jobs.extend(m.jobs.iter().map(|j| [j[0], j[1], j[2], j[3], j[4], j[5] + at, j[6], 0]));
             lists.extend(&m.lists);
         }
+        let n_jobs = jobs.len() as u32;
+        // the bones' rows after them, each in place of two jobs
+        jobs.extend_from_slice(bytemuck::cast_slice(&self.bones));
         let jb = (jobs.len() * 32) as u64;
         let lb = (lists.len().max(1) * 4) as u64;
         let stat = self.jobs.len() as u32;
         // (first job, jobs) per dispatch
-        let runs: Vec<(u32, u32)> = (0..stat).step_by(CHUNK_JOBS as usize).map(|a| (a, CHUNK_JOBS.min(stat - a))).chain([(stat, jobs.len() as u32 - stat)]).collect();
+        let runs: Vec<(u32, u32)> = (0..stat).step_by(CHUNK_JOBS as usize).map(|a| (a, CHUNK_JOBS.min(stat - a))).chain([(stat, n_jobs - stat)]).collect();
         let mut rebind = self.g1.is_none();
         if self.comp_u.size() < runs.len() as u64 * COMP_U_STRIDE {
             self.comp_u = comp_u_buffer(device, runs.len().next_power_of_two());
@@ -1576,7 +1627,7 @@ impl Clip {
         }
         let mut bytes = vec![0u8; runs.len() * COMP_U_STRIDE as usize];
         for (c, (first, n)) in runs.into_iter().enumerate() {
-            cu.pool = [0, 0, n, first];
+            cu.pool = [0, n_jobs, n, first];
             let at = c * COMP_U_STRIDE as usize;
             bytes[at..at + std::mem::size_of::<CompU>()].copy_from_slice(bytemuck::bytes_of(&cu));
         }
@@ -1641,7 +1692,7 @@ mod tests {
         }
         let world = lib.instances.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), i| (a.min(i.box_min), b.max(i.box_max)));
         let cfg = || ClipCfg { h0: 0.1, levels: 2, movers_in_clip: true, cam0: Vec3::new(1.0, 2.0, 3.0), world, cap_mb: 1.0 };
-        let mut init = FieldsInit { lib: Arc::new(lib), clip: Some(cfg()), movers: vec![], first: None };
+        let mut init = FieldsInit { lib: Arc::new(lib), clip: Some(cfg()), movers: vec![], bodies: vec![], first: None };
         bevy::tasks::block_on(init.fill_first(&[true], None, &async || ()));
         let levels = init.first.unwrap().1;
         let bytes: Vec<u8> = levels.iter().flat_map(Level::bytes).collect();

@@ -47,8 +47,8 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
   mover, including cascade ray hits, reads its own probes (so a bright mover doesn't light itself through world
   probes), at the level the world's camera-relative LOD serves at its distance; the levels below it are not traced.
 - **Skinned meshes** (glTF skins, `skin.rs`) are rasterized with linear-blend skinning from the joint matrices of
-  Bevy's animation and lit like any surface; they are in no distance field and have no probes, so they cast no
-  shadow and add no bounce (`docs/ALGORITHM.md`, E12).
+  Bevy's animation and lit like any surface; rounded boxes fitted to their bones stand for them in the clipmap, so they
+  cast shadows and add bounce (`docs/ALGORITHM.md`, Skinned meshes).
 - **Antialiasing.** Primary rays (and the raster G-buffer) are offset within their pixel by a 16-frame Halton
   sequence; `taa.rs` blends each frame's samples into the reprojected history, clipped to the frame's own 3×3
   neighbourhood, with the lens glare added to its samples, then tonemaps. It antialiases only: the GI it receives is
@@ -70,7 +70,7 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
 | `taa.rs` | temporal antialiasing: jittered primary visibility resolved with reprojection and a neighbourhood clip |
 | `flare.rs`, `flare/psf.rs` | lens glare: the view's samples convolved by FFT with a lens's point spread function, added before TAA |
 | `movers.rs` | object-space probes for moving objects |
-| `skin.rs` | skinned meshes: raster payload (bind pose, joints, weights) |
+| `skin.rs` | skinned meshes: raster payload (bind pose, joints, weights), and the bodies of bones rays meet |
 | `viewer.rs`, `render.rs`, `main.rs` | view pass (shading, near trace, reflections), controls, render-graph glue, CLI |
 | `raster.rs` | raster G-buffer for mesh scenes |
 | `ray8.rs` | eight rays at a time against a moving object's bounds: vector instructions on the web (`tools/ray8_check.sh` compares them with the scalar code) |

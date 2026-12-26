@@ -22,7 +22,7 @@
 // position, below its surface's horizon too (direct_light_m with g_vis_all), movers included, for probes read at
 // hits within VIS_HOLD frames, the static and the dynamic lights apart (solver.rs vis_stamps): a moving light costs a
 // refresh of its own factor, every VIS_PERIOD frames, and a static light's factor is marched when a probe comes to be read, and again
-// when a moving object moves within reach of its cones (vis_need). A mover's own probes (movers.rs) keep factors the same
+// when a skinned mesh's body moves within reach of its cones (vis_need). A mover's own probes (movers.rs) keep factors the same
 // way, for hits on the mover, marched again every VIS_PERIOD frames while it moves. Where at a full refresh the moving objects that occlude are proved clear of its cones (vis_clear), its march reads the static field only: the factor then depends
 // only on the probe's slot, the light and the static field, none of which changed while the cache stays current, so a
 // factor marched that way (bit i of vis_at(k, VIS_STATIC)) is kept as long as they stay clear, and marched again only once
@@ -170,25 +170,23 @@ fn vis_clear(P: vec3f, nrm: vec3f, i: u32) -> bool {
   sdf_movers_solid = false;
   return clear;
 }
-// Whether a moving object that occludes moved within reach of light i's cones from P since the last frame: then the
-// factor changes now, whatever the last refresh found. Each mover that moved carries a bound on how far any of its
-// points moved (su.mv[5j + 4].w, clipmap.rs): its bounding sphere grown by it holds it at both poses, and the march's
-// cones lie within k tmax + .01 of the axis.
+// Whether a skinned mesh's body moved within reach of light i's cones from P since the last frame: then the factor changes
+// now, whatever the last refresh found. Each body that moved carries a bound on how far any of its points moved
+// (su.mv[5j + 4].w, clipmap.rs): its bounding sphere grown by it holds it at both poses, and the march's cones lie within
+// k tmax + .01 of the axis. A rigid mover carries none: the factors keep it at its pose of their last march.
 fn vis_moved_reach(P: vec3f, nrm: vec3f, i: u32) -> bool {
   let cn = vis_cone(P, nrm, i);
-  for (var j = 0u; j < su.mv_n.x; j++) {
-    let M = su.mv[5u * j + 4u];
-    if (M.w <= 0. || M.z != 0.) { continue; }
+  for (var j = su.mv_n.x; j < su.mv_n.y; j++) {
+    let step = su.mv[5u * j + 4u].w; if (step <= 0.) { continue; }
     let S = su.mv[5u * j + 3u];
-    if (S.w < 0.) { return true; }   // turned off: where it was is not kept
     let t = clamp(dot(S.xyz - cn.ro, cn.l), 0., cn.tmax);
-    if (length(cn.ro + cn.l * t - S.xyz) - S.w - M.w < cn.k * cn.tmax + .01) { return true; }
+    if (length(cn.ro + cn.l * t - S.xyz) - S.w - step < cn.k * cn.tmax + .01) { return true; }
   }
   return false;
 }
-// any moving object that occludes moved since the last frame
-fn movers_moved() -> bool {
-  for (var j = 0u; j < su.mv_n.x; j++) { let M = su.mv[5u * j + 4u]; if (M.w > 0. && M.z == 0.) { return true; } }
+// any body moved since the last frame
+fn bodies_moved() -> bool {
+  for (var j = su.mv_n.x; j < su.mv_n.y; j++) { if (su.mv[5u * j + 4u].w > 0.) { return true; } }
   return false;
 }
 // frame light i last moved
@@ -249,9 +247,8 @@ fn vis_point(k: i32) -> VisProbe {
 // - m: the lights whose shadow factors to march, for probes read at probe-ray hits recently (hits don't read them without
 //   direct light: read). The dynamic lights' (frame.num_rects.y) on the probe's turn (dyn), one frame in VIS_PERIOD, if
 //   one moved since it last did, or at once where they are older than that; of those that reach a hit reading the
-//   probe (dm; within two spacings: elsewhere hits drop the light before its factor). The static lights' when a moving object moved
-//   within reach of their cones (sw): su.mv lists every motion, so for a probe checked last frame too (tracked) nothing
-//   else changes a factor, and this frame's check keeps all of them current.
+//   probe (dm; within two spacings: elsewhere hits drop the light before its factor). The static lights' when a
+//   skinned mesh's body moved within reach of their cones (sw).
 // - due: a full refresh, for a probe not checked last frame (new, or read again), or whose lights changed set (cur
 //   false), or where geometry moves other than as su.mv lists (frame.static_lights.z). New probes spread it over
 //   VIS_PERIOD frames, hits reading coarser levels meanwhile. The factors kept from before (cur) hold for the static
@@ -289,7 +286,7 @@ fn vis_need(k: i32, q: VisProbe) -> VisNeed {
     let s = select(mu.grid[max(q.mv, 0) * MAXML + mv_lv(max(q.mv, 0))].w, lvx.c[entry_of(min(k, lvl.num.y - 1))].x, world);
     for (var i = 0u; i < S_SLOTS; i++) { if ((frame.num_rects.y & (1u << i)) != 0u && !vis_unreached(q.P, 2. * s, i)) { r.dm |= 1u << i; } }
   }
-  if (!r.due && r.cur && movers_moved()) {
+  if (!r.due && r.cur && bodies_moved()) {
     for (var i = 0u; i < S_SLOTS; i++) { if (vis_static_light(i) && vis_moved_reach(q.P, q.nrm, i)) { r.sw |= 1u << i; } }
   }
   r.m = r.dm | r.sw;

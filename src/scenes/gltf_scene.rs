@@ -51,6 +51,7 @@ struct Loaded {
     /// skin joints: node name, inverse bind matrix, rest world transform
     joints: Vec<(String, Mat4, Mat4)>,
     skin: Option<crate::skin::SkinRaster>,
+    bodies: Vec<crate::skin::Body>,
     /// the file has animations (Bevy plays them: gltf_anim.rs)
     animated: bool,
 }
@@ -173,6 +174,11 @@ pub fn skin_matrices(t: &SceneTime) -> Vec<Mat4> {
 /// The skinned meshes' raster payload, when the scene has any.
 pub fn skin_raster() -> Option<crate::skin::SkinRaster> {
     loaded().and_then(|l| l.skin.clone())
+}
+
+/// The skinned meshes' bodies (skin.rs).
+pub fn skin_bodies() -> Vec<crate::skin::Body> {
+    loaded().map_or(vec![], |l| l.bodies.clone())
 }
 
 fn mesh(i: usize) -> MeshSrc {
@@ -312,19 +318,22 @@ fn on_joints<'a>(doc: &'a gltf::Document, scene: &gltf::Scene<'a>, animated: &[b
 
 /// The skinned meshes and the rigid ones on a skin's joints (`on_joints`): the joints (node name, inverse bind matrix,
 /// rest world transform), each skin's once for all its meshes, then one for each rigid mesh, which moves with its
-/// joint's node from its own place on it; and the meshes' raster payload.
+/// joint's node from its own place on it; the meshes' raster payload and their bodies.
+#[allow(clippy::type_complexity)]
 fn load_skins(
     bufs: &[gltf::buffer::Data],
     skinned: &[gltf::Node],
     rigid: &[(gltf::Node, gltf::Node)],
     world: &[Mat4],
-) -> (Vec<(String, Mat4, Mat4)>, Option<crate::skin::SkinRaster>) {
+) -> (Vec<(String, Mat4, Mat4)>, Option<crate::skin::SkinRaster>, Vec<crate::skin::Body>) {
     if skinned.is_empty() && rigid.is_empty() {
-        return (vec![], None);
+        return (vec![], None, vec![]);
     }
     let name = |n: &gltf::Node| n.name().unwrap_or("joint").to_string();
     let mut joints: Vec<(String, Mat4, Mat4)> = vec![];
     let mut sm = crate::skin::SkinMesh::default();
+    // of each joint, its node and the joint it hangs from
+    let (mut nodes, mut parent): (Vec<usize>, Vec<Option<usize>>) = (vec![], vec![]);
     // the first joint of each skin listed so far
     let mut first: std::collections::HashMap<usize, u16> = Default::default();
     for node in skinned {
@@ -335,6 +344,10 @@ fn load_skins(
                 Some(it) => it.map(|m| Mat4::from_cols_array_2d(&m)).collect(),
                 None => vec![Mat4::IDENTITY; skin.joints().count()],
             };
+            let of: Vec<gltf::Node> = skin.joints().collect();
+            let over = |j: &gltf::Node| of.iter().position(|p| p.children().any(|c| c.index() == j.index()));
+            parent.extend(of.iter().map(|j| over(j).map(|p| p + base as usize)));
+            nodes.extend(of.iter().map(|j| j.index()));
             joints.extend(skin.joints().zip(ibm).map(|(j, m)| (name(&j), m, world[j.index()])));
             base
         });
@@ -342,12 +355,16 @@ fn load_skins(
     }
     for (node, joint) in rigid {
         let rest = world[joint.index()];
+        parent.push(nodes.iter().position(|&n| n == joint.index()));
+        nodes.push(joint.index());
         joints.push((name(joint), rest.inverse() * world[node.index()], rest));
         add_mesh(&mut sm, node, bufs, Hold::Joint(joints.len() as u16 - 1));
     }
-    println!("skin: {} joints, {} triangles", joints.len(), sm.tris.len());
+    let rest: Vec<Mat4> = joints.iter().map(|(_, ibm, rest)| *rest * *ibm).collect();
+    let bodies = crate::skin::bodies(&sm, &rest, &parent);
+    println!("skin: {} joints, {} triangles, bodies of {:?} bones", joints.len(), sm.tris.len(), bodies.iter().map(|b| b.bones.len()).collect::<Vec<_>>());
     let raster = sm.raster(joints.len());
-    (joints, Some(raster))
+    (joints, Some(raster), bodies)
 }
 
 /// What holds a mesh's vertices: their own joints and weights, counted from the skin's first joint; or one joint.
@@ -517,7 +534,7 @@ pub fn scene(spec: &str) -> Scene {
         }
         stack.extend(node.children().map(|c| (c, xf)));
     }
-    let (joints, skin) = load_skins(&bufs, &skinned, &on_joints(&doc, &the_scene, &animated), &world);
+    let (joints, skin, bodies) = load_skins(&bufs, &skinned, &on_joints(&doc, &the_scene, &animated), &world);
     direct.sort();
     direct.dedup();
     cams.sort_by_key(|c| c.0);
@@ -571,7 +588,7 @@ pub fn scene(spec: &str) -> Scene {
         .collect();
     let rects = u.lights.rects.len();
     let animated = doc.animations().next().is_some();
-    *LOADED.lock().unwrap() = Some(Arc::new(Loaded { uniforms: u, movers, rest: poses, joints, skin, animated }));
+    *LOADED.lock().unwrap() = Some(Arc::new(Loaded { uniforms: u, movers, rest: poses, joints, skin, bodies, animated }));
     let (path, gltf_scene, spec) = (leak(path.to_string()), gltf_scene.map(|s| leak(s.to_string())), leak(spec.to_string()));
     Scene {
         key: spec,
@@ -698,7 +715,7 @@ mod tests {
         let rigid = on_joints(doc, &doc.scenes().next().unwrap(), &animated);
         // the hat alone: what hangs below an animated node that is no joint isn't a skin's
         assert_eq!(rigid.iter().map(|(n, j)| (n.name().unwrap(), j.name().unwrap())).collect::<Vec<_>>(), [("hat", "head")]);
-        let (j, r) = load_skins(bufs, &skinned, &rigid, &posed(doc, 0.0, 0.0));
+        let (j, r, _) = load_skins(bufs, &skinned, &rigid, &posed(doc, 0.0, 0.0));
         (j, r.unwrap())
     }
 
