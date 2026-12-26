@@ -239,8 +239,8 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
       if (inside) {
         // inside a solid run: the whole cone is blocked once a point is deeper than its radius
         if (-d >= tan_a * t) {
-          let sl = march_slab(L);
-          if (n == 0 && t < sl && sl < tmax) { t = sl; t_p = t; n++; continue; }   // out of the slab it starts in
+          let sl = march_skip(L);
+          if (n == 0 && t < sl && sl < tmax) { t = sl; t_p = t; n++; continue; }   // out of the margin it starts in
           return vec3f(0.);
         }
         run_close(&rs);
@@ -316,7 +316,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
 // closer than that would resolve an occluder's edge finer than the cone is wide.
 // A receiver lies on a surface, so outside every solid. A ray that starts inside one starts in the margin by which the
 // field there is wider than the scene: a thin solid's slab, or a coarse level's error (a window's bar far away). The
-// march goes on past the slab's depth in that level's voxels (march_slab); a solid that reaches so far covers it still.
+// march goes on .7 of that level's voxel along the ray (march_skip); a solid that reaches so far covers it still.
 // Inside solid the march steps by the depth, at least a quarter of the cone's radius clamped to [.01, SH_WALL]. SH_WALL
 // is under half of an open surface's slab in the fields (fields.rs SHELL: 1.75 voxels, 7 cm at a 4 cm voxel) and half
 // the thinnest closed wall scenes are built with (tools/scenes scene_lib.min_thickness, at least 6.25 cm), so a run
@@ -734,11 +734,11 @@ fn tile_light(b: u32, c: vec3f, rho: f32, lift: f32, B: array<vec4f, 4>) -> vec2
 // short of the ray's end (fend) and within the march. The point is static solid, not a light's (its id), with no
 // moving object within the samples' reach (they read the static field there, as light_vis's blocked proof does).
 // The walk starts at pixel t t0 (where tile_light's clear proof ended: no solid before it), past the stretch a ray that
-// starts inside solid skips (start_slab).
+// starts inside solid skips (start_skip).
 fn tile_blocked(b: u32, c: vec3f, rho: f32, lift: f32, t0: f32) -> bool {
   let A = tile_axis(b, c, rho, lift); if (!A.ok) { return false; }
   let T = max(A.T, .004); let K = max(A.Kt, .004 * A.Dp);
-  let ts = max(t0, start_slab(c));
+  let ts = max(t0, start_skip(c));
   var t = select(ts, ts * A.D / max(A.Dn, 1e-6), A.conv); var runs = 0; var inside = false;
   for (var i = 0; i < TILE_BSTEPS; i++) {
     let q = c + A.l * t; let d = shadow_static_d(q);

@@ -24,8 +24,8 @@ fn shadow_static_d(p: vec3f) -> f32 { return scene_static(p).x; }
 // the shadow march's reads of a point's parts at its level (sdf_clip.wgsl; the exact field has one)
 fn march_level(p: vec3f, o: vec3f, r: vec3f, t: f32, on_ray: bool, sp: ptr<function, vec3f>) -> i32 { return 0; }
 fn march_static(p: vec3f, L: i32) -> f32 { return scene_static(p).x; }
-fn march_slab(L: i32) -> f32 { return 0.; }
-fn start_slab(p: vec3f) -> f32 { return 0.; }
+fn march_skip(L: i32) -> f32 { return 0.; }
+fn start_skip(p: vec3f) -> f32 { return 0.; }
 fn march_dyn(p: vec3f, L: i32) -> vec2f { return scene_dynamic(p); }
 fn march_static_id(p: vec3f, L: i32, d: f32) -> f32 { return scene_static(p).y; }
 const SH_LIP: f32 = 1.;

@@ -52,7 +52,7 @@ fn vis_plane(P: vec3f, rho: f32, rp: f32, l: vec3f, sun: bool, c: vec3f, R: f32,
   let e = 1.25 * h * .7072 / ca + VIS_OFF;
   let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(l.y) > .9);
   let e1 = normalize(cross(l, up)); let e2 = cross(l, e1);
-  let sl = max(start_slab(P), .02);
+  let sl = max(start_skip(P), .02);
   // one loop without returns inside it, each condition stated as what the proof needs (a NaN proves nothing)
   var ok = true;
   for (var i = 0; i < VIS_N * VIS_N; i++) {
@@ -63,7 +63,7 @@ fn vis_plane(P: vec3f, rho: f32, rp: f32, l: vec3f, sun: bool, c: vec3f, R: f32,
     let dir = select(normalize(c - x), l, sun);
     let den = dot(nrm, dir);
     let s = dot(nrm, m - x) / den; let q = x + dir * s;
-    // the crossing lies ahead of every point of the ball, past the stretch its ray may skip (start_slab), and short of the
+    // the crossing lies ahead of every point of the ball, past the stretch its ray may skip (start_skip), and short of the
     // light's sphere (the sun: of the rays' end, R from P)
     ok = abs(den) >= .2 && s * dot(dir, l) >= rho + e + sl;
     ok = ok && select(length(c - q) >= R + e + .02, s <= R - 2. * rho - e, sun);
