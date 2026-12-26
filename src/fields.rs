@@ -357,7 +357,7 @@ impl<'a> Reader<'a> {
         self.inst_read(i, p, k0, least).0
     }
 
-    /// `inst_value`, and how far at most it exceeds the distance (inside: the depth).
+    /// `inst_value`, and the most that is sure of its size: the distance (inside: the depth) is at least that.
     pub fn inst_read(&mut self, i: usize, p: Vec3, k0: usize, least: f32) -> (f32, f32) {
         let lib = self.lib;
         let inst = &lib.instances[i];
@@ -479,31 +479,32 @@ impl FieldLib {
 
     /// `sample_mip` through `dec`, where the field's distance at q is known to be at least `least`, inside or out: the
     /// levels whose bands end short of that hold no more than its sign there, which the others hold too, and are not
-    /// read. Also how far at most the value exceeds the distance.
+    /// read. Also a bound from below on the distance's size.
     fn sample_with(&self, dec: &mut impl Decoded, fi: usize, q: Vec3, k0: usize, least: f32) -> (f32, f32) {
         let f = &self.fields[fi];
         let n = Vec3::new(f.dims[0] as f32, f.dims[1] as f32, f.dims[2] as f32);
         let g = (q - f.min) / f.h - 0.5;
         let l = g.clamp(Vec3::ZERO, n - 1.0);
         let o = (g - l).length() * f.h;
+        // no triangle lies outside the mesh's bounds
+        let bounds = (q - q.clamp(f.lo, f.hi)).length();
         // so far out that |d(l)| - o, at most the largest distance a level holds less o, is no more than o: the distance
         // to the bounds, which are within the samples' box, is the greater, whatever the field reads
         if o > 0.0 && 2.0 * o >= f.levels.iter().fold(0.0, |a, l| l.range.max(a)) {
-            return ((q - q.clamp(f.lo, f.hi)).length().max(o), 0.0);
+            let d = bounds.max(o);
+            return (d, d);
         }
-        let (d, over) = self.sample_in(dec, f, l, k0, least - o);
-        let d = if o > 0.0 { o.max(d.abs() - o) } else { d };
-        // no triangle lies outside the mesh's bounds
-        (if d > 0.0 { d.max((q - q.clamp(f.lo, f.hi)).length()) } else { d }, over)
+        let (d, low) = self.sample_in(dec, f, l, k0, least - o);
+        let (d, low) = if o > 0.0 { (o.max(d.abs() - o), o.max(low - o)) } else { (d, low) };
+        if d > 0.0 { (d.max(bounds), low.max(bounds)) } else { (d, low) }
     }
 
     /// At l (level-0 sample units, within the samples' box), from level k0: the first level that stores the point and
     /// reads below its band's edge, at least the floor of each level read, with the first one's sign. Levels whose range
-    /// is at most `least`, but the coarsest, are passed over. Also how far at most that exceeds the distance: half the
-    /// diagonal of the voxels it was read between (HALF_DIAG); a floor doesn't.
+    /// is at most `least`, but the coarsest, are passed over. Also a bound from below on the distance's size (`sure`).
     fn sample_in(&self, dec: &mut impl Decoded, f: &Field, l: Vec3, k0: usize, least: f32) -> (f32, f32) {
         let p = (l + 0.5) * f.h;
-        let (mut s, mut lo, mut over) = (0.0f32, 0.0f32, 0.0f32);
+        let (mut s, mut lo, mut low) = (0.0f32, 0.0f32, 0.0f32);
         let top = f.levels.len() - 1;
         for k in k0.min(top)..=top {
             let lv = &f.levels[k];
@@ -519,10 +520,9 @@ impl FieldLib {
                     if s == 0.0 {
                         s = if v < 0.0 { -1.0 } else { 1.0 };
                     }
-                    let d = v.abs() - (g - gl).length() * hk;
-                    if d > lo {
-                        (lo, over) = (d, HALF_DIAG * hk);
-                    }
+                    let off = (g - gl).length() * hk;
+                    lo = lo.max(v.abs() - off);
+                    low = low.max(sure(v.abs(), lv.range, gl, hk) - off);
                     // below the band's edge no sample of the read is clamped: the distance
                     if v.abs() < lv.range - DIAG * hk {
                         break;
@@ -533,13 +533,11 @@ impl FieldLib {
                         s = if e == EMPTY_IN { -1.0 } else { 1.0 };
                     }
                     let d = if e == EMPTY_NEAR { lv.floor - SHELL * f.h } else { lv.floor };
-                    if d > lo {
-                        (lo, over) = (d, 0.0);
-                    }
+                    (lo, low) = (lo.max(d), low.max(d));
                 }
             }
         }
-        (s * lo, over)
+        (s * lo, low)
     }
 
     /// Level lv's read at g (its sample units, within its samples): the stored brick's trilinear distance, or the
@@ -700,6 +698,18 @@ static UNORM: [f32; 256] = {
     }
     t
 };
+
+/// What a trilinear read v of a level's distances says for sure: samples a voxel hk apart, 8 bits over ±range, at g (in
+/// samples). From a point's nearest place on the surface, at distance D, each sample around it is at most its own way
+/// w: the read is at most the mean of those ways, and the mean of w² is D² plus the samples' variance about the point,
+/// t (1 - t) voxels² an axis. So D² is at least the read's square less that. The read alone exceeds D beside edges and
+/// thin things, by up to 0.87 voxels.
+fn sure(v: f32, range: f32, g: Vec3, hk: f32) -> f32 {
+    let t = g.fract();
+    // (a sample rounded to 8 bits is up to half a step off)
+    let v = (v - range / 255.0).max(0.0);
+    (v * v - (t * (1.0 - t)).element_sum() * hk * hk).max(0.0).sqrt()
+}
 
 /// Trilinear read of slot `slot` of `slots`' distance channel at t (0 ..= 8 per axis), in 0 ..= 1 (the GPU's filtering
 /// of RG8Unorm).
