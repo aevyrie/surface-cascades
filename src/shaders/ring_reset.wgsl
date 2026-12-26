@@ -1,4 +1,4 @@
-// Probe rings (solver.rs follow_rings): slots that took in a new cell start over. Per listed slot (x: global probe
+// Probe rings (probe_job.rs follow): slots that took in a new cell start over. Per listed slot (x: global probe
 // index; bit 31: the slot took back the cell it last held, with the same probe. y: its first texel in the radiance, its
 // map's log2(side) from bit 28, 0 for a map without seam codes) its contribution stamps are zeroed, and, unless it took
 // back its cell, its blocked bits and light visibility words (blocked bits proved at the old cell's position would skip

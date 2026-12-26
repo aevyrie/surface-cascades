@@ -71,6 +71,7 @@ gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
 | `field_pool.rs` | the fields' pages resident on the GPU: those the clipmap's composite reads, in a pool of fixed size |
 | `snapper.rs`, `linker.rs` | probe placement on surfaces; parent links |
 | `solver.rs`, `lod.rs` | cascades (all levels traced in one dispatch and their hits shaded in one, then a merge per dependency wave of level entries; all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
+| `probe_job.rs`, `job.rs` | the probes' CPU work off the frame: ring updates and work lists for the next frames, made on a thread of their own (in slices on the web) |
 | `taa.rs` | temporal antialiasing: jittered primary visibility resolved with reprojection and a neighbourhood clip |
 | `flare.rs`, `flare/psf.rs` | lens glare: the view's samples convolved by FFT with a lens's point spread function, added before TAA |
 | `movers.rs` | object-space probes for moving objects |

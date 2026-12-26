@@ -345,12 +345,20 @@ impl GpuTimer {
 
 /// The main world's update (viewer.rs main_start, main_end): when it started, and when it last ended.
 static MAIN: Mutex<(Option<Instant>, Option<Instant>)> = Mutex::new((None, None));
+/// The last frame interval and main world update (ms).
+static LAST: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+
+pub fn last_frame() -> (f64, f64) {
+    *LAST.lock().unwrap()
+}
 
 /// The main world's update starts: its frame interval.
 pub fn main_start(perf: &SharedPerf) {
     let now = Instant::now();
     if let Some(last) = MAIN.lock().unwrap().0.replace(now) {
-        perf.lock().unwrap().log_run("interval".into(), 0, (now - last).as_secs_f64() * 1e3);
+        let ms = (now - last).as_secs_f64() * 1e3;
+        LAST.lock().unwrap().0 = ms;
+        perf.lock().unwrap().log_run("interval".into(), 0, ms);
     }
 }
 
@@ -359,7 +367,9 @@ pub fn main_end(perf: &SharedPerf) {
     let mut m = MAIN.lock().unwrap();
     m.1 = Some(now);
     if let Some(t) = m.0 {
-        perf.lock().unwrap().cpu("main", (now - t).as_secs_f64() * 1e3);
+        let ms = (now - t).as_secs_f64() * 1e3;
+        LAST.lock().unwrap().1 = ms;
+        perf.lock().unwrap().cpu("main", ms);
     }
 }
 
