@@ -857,16 +857,13 @@ impl FieldGpu {
             pass.set_pipeline(&pipe);
             pass.set_bind_group(0, &clip.g0, &[]);
             pass.set_bind_group(1, g1, &[(c as u64 * COMP_U_STRIDE) as u32]);
-            let n = chunk.len() as u32;
-            pass.dispatch_workgroups(n.min(MAX_WG), n.div_ceil(MAX_WG), 1);
+            pass.dispatch_workgroups(chunk.len().div_ceil(2) as u32, 1, 1);
             drop(pass);
-            for (j, job) in chunk.iter().enumerate() {
-                let s = job[4] as u32;
-                let j = j as u64;
+            for (j, s, n) in copy_runs(chunk.iter().map(|job| job[4] as u32)) {
                 enc.copy_buffer_to_texture(
                     wgpu::TexelCopyBufferInfo {
                         buffer: &clip.stage,
-                        layout: wgpu::TexelCopyBufferLayout { offset: j / STAGE_LANES as u64 * STAGE_GROUP + j % STAGE_LANES as u64 * 20, bytes_per_row: Some(256), rows_per_image: Some(9) },
+                        layout: wgpu::TexelCopyBufferLayout { offset: (j / STAGE_LANES) as u64 * STAGE_GROUP + (j % STAGE_LANES) as u64 * 18, bytes_per_row: Some(STAGE_ROW), rows_per_image: Some(9) },
                     },
                     wgpu::TexelCopyTextureInfo {
                         texture: &clip.pool.0,
@@ -874,7 +871,7 @@ impl FieldGpu {
                         origin: wgpu::Origin3d { x: 9 * (s % POOL_XY), y: 9 * (s / POOL_XY % POOL_XY), z: 9 * (s / (POOL_XY * POOL_XY)) },
                         aspect: wgpu::TextureAspect::All,
                     },
-                    wgpu::Extent3d { width: 9, height: 9, depth_or_array_layers: 9 },
+                    wgpu::Extent3d { width: 9 * n, height: 9, depth_or_array_layers: 9 },
                 );
             }
         }
@@ -914,8 +911,6 @@ const STATS_FRAMES: u32 = 240;
 /// static part (put_static), the movers' bricks (clip_movers.rs), the cache fill, the dense and page uploads, the composite jobs'
 /// field pages and upload
 const PHASES: [&str; 7] = ["scroll", "queue", "bricks", "movers", "fill", "upload", "jobs"];
-/// workgroups along a dispatch axis (WebGPU's maxComputeWorkgroupsPerDimension)
-const MAX_WG: u32 = 65535;
 /// pool slots along x and y (sdf_clip.wgsl clip_slot)
 const POOL_XY: u32 = 64;
 /// a slot's bytes (9³ RG8Unorm texels)
@@ -942,11 +937,29 @@ const SEARCH_PARTS: usize = 16;
 const SEARCH_KEEP: usize = 512;
 const FILL_PER_FRAME: usize = 256;
 /// jobs a composite dispatch writes into the staging buffer (a multiple of STAGE_LANES)
-const CHUNK_JOBS: u32 = 1200;
-/// jobs side by side in the staging buffer's 256-byte rows (20 bytes each: clip_composite.wgsl STAGE_LANES)
-const STAGE_LANES: u32 = 12;
-/// a group of STAGE_LANES jobs' bytes in the staging buffer: 81 rows of 256
-const STAGE_GROUP: u64 = 81 * 256;
+const CHUNK_JOBS: u32 = 19 * STAGE_LANES;
+/// jobs side by side in the staging buffer's rows, 18 bytes each (clip_composite.wgsl STAGE_LANES): a row of the pool's
+const STAGE_LANES: u32 = POOL_XY;
+/// such a row's bytes: a multiple of 256
+const STAGE_ROW: u32 = 1280;
+/// a group of STAGE_LANES jobs' bytes in the staging buffer: 81 rows
+const STAGE_GROUP: u64 = 81 * STAGE_ROW as u64;
+
+/// The copies that put a chunk's jobs in their slots, one per run of jobs beside each other in the staging buffer whose
+/// slots are too: (first job, first slot, jobs). A cache filled from empty gives its slots out in order, so a scene's
+/// first fill takes one copy per POOL_XY bricks: a copy costs the CPU (on the web that of two processes) as much
+/// whatever its size.
+fn copy_runs(slots: impl Iterator<Item = u32>) -> Vec<(u32, u32, u32)> {
+    let mut out: Vec<(u32, u32, u32)> = vec![];
+    for (j, s) in slots.enumerate() {
+        let j = j as u32;
+        match out.last_mut() {
+            Some((_, s0, n)) if s == *s0 + *n && s % POOL_XY != 0 && j % STAGE_LANES != 0 => *n += 1,
+            _ => out.push((j, s, 1)),
+        }
+    }
+    out
+}
 /// the composite uniforms' stride (dynamic offsets: WebGPU's minUniformBufferOffsetAlignment)
 const COMP_U_STRIDE: u64 = 256;
 /// composited distances are clamped to CAP voxels (at least the band plus a brick's half diagonal), so the instances
@@ -1457,6 +1470,23 @@ mod tests {
             let up = b.div_euclid(IVec3::splat(2));
             assert!(rank(eye, nl, li + 1, 2.0 * h, up) < rank(eye, nl, li, h, b), "eye {eye} level {li} brick {b}");
             assert!(rank(eye, nl, nl - 1, 0.64, 9 * b) < rank(eye, nl, li, h, b));
+        }
+    }
+
+    /// Every job has one place in one copy, at the slot it asks for; slots given out in order make whole rows.
+    #[test]
+    fn copies_put_every_job_in_its_slot() {
+        let in_order: Vec<u32> = (0..CHUNK_JOBS).collect();
+        assert_eq!(copy_runs(in_order.iter().copied()).len() as u32, CHUNK_JOBS / POOL_XY);
+        let offset: Vec<u32> = (10..200).collect();
+        let mixed: Vec<u32> = (0..500u32).map(|i| if i % 7 < 4 { i } else { i * 7919 % 4096 }).chain([5, 5, 6]).collect();
+        for slots in [in_order, offset, mixed] {
+            let mut at = vec![];
+            for (j, s, n) in copy_runs(slots.iter().copied()) {
+                assert_eq!((s / POOL_XY, j / STAGE_LANES), ((s + n - 1) / POOL_XY, (j + n - 1) / STAGE_LANES));
+                at.extend((0..n).map(|k| (j + k, s + k)));
+            }
+            assert_eq!(at, slots.iter().enumerate().map(|(j, &s)| (j as u32, s)).collect::<Vec<_>>());
         }
     }
 
