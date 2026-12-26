@@ -59,7 +59,8 @@ fn vs_skin(@builtin(vertex_index) k: u32) -> VOut {
   return o;
 }
 
-struct FOut { @location(0) o0: vec4f, @location(1) o1: vec4f, @location(2) o2: vec4f }
+// distance along the pixel's ray; normal, material id + 1; albedo, textured flag (raster.rs GBUF_FORMATS)
+struct FOut { @location(0) o0: f32, @location(1) o1: vec4f, @location(2) o2: vec4f }
 
 // the texel of the material's base-colour layer (layer 0 of bucket 0, unused, for untextured materials), with the
 // derivatives of the uv taken first: the bucket varies per pixel, and textureSampleGrad needs no uniform control flow
@@ -104,6 +105,6 @@ fn shade(v: VOut, tx: vec4f) -> FOut {
   var ns = v.n; let l = length(ns); ns = select(nf, ns / l, l > 0.); if (dot(ns, nf) < 0.) { ns = -ns; }
   let n = select(nf, ns, dot(ns, nf) > .5);                  // vertex normals unless they disagree badly with the face
   var o: FOut;
-  o.o0 = vec4f(v.p, f32(v.mat)); o.o1 = vec4f(n, 1.); o.o2 = vec4f(alb.rgb, flag);
+  o.o0 = length(v.p - ru.eye.xyz); o.o1 = vec4f(n, f32(v.mat + 1u)); o.o2 = vec4f(alb.rgb, flag);
   return o;
 }

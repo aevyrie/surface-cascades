@@ -1,6 +1,6 @@
 // Lens glare by FFT convolution of the view's linear radiance (flare.rs), as in bevy_lens_flare.
 //
-// Its input is the view pass's samples, before temporal antialiasing (the `samples` buffer, TAA's input). The grid is
+// Its input is the view pass's samples, before temporal antialiasing (the `samples` texture, TAA's input). The grid is
 // N x N with the image region (averaged down from the samples) in its top left corner; the rest is zero, which keeps
 // the circular convolution from wrapping light around the screen's edges. Red and green are packed into one complex
 // number (R + iG), blue into another (B + 0i), so one complex FFT transforms all three channels. Every frame:
@@ -36,7 +36,7 @@ const PI: f32 = 3.141592653589793;
 struct FU { region: vec2u, res: vec2u, intensity: f32, expo: f32, fireflies: u32, _p: f32 }
 @group(0) @binding(0) var<uniform> fu: FU;
 // the view pass's samples (rgb, w = depth)
-@group(0) @binding(1) var<storage, read> samples: array<vec4f>;
+@group(0) @binding(1) var samples: texture_2d<f32>;
 // rows_forward: the row transforms, column-major (kx * H + y); columns_glare: the column results, row-major
 // (y * N + kx)
 @group(0) @binding(2) var<storage, read_write> data: array<vec4f>;
@@ -118,7 +118,7 @@ fn butterflies(sign: f32, t: u32, count: u32) {
 fn lum(c: vec3f) -> f32 { return dot(c, vec3f(.2126, .7152, .0722)); }
 
 // Sample `p`'s light, clamped like the tonemap's input, so one non-finite sample can't spread over the whole spectrum.
-fn sample_at(p: vec2u) -> vec3f { return clamp(samples[p.y * fu.res.x + p.x].rgb, vec3f(0.), vec3f(6e4)); }
+fn sample_at(p: vec2u) -> vec3f { return clamp(textureLoad(samples, p, 0).rgb, vec3f(0.), vec3f(6e4)); }
 
 // Pixel `p`'s light for the glare: with `fireflies`, its luminance at most its brightest neighbour's.
 fn pixel(p: vec2u) -> vec3f {
@@ -133,13 +133,20 @@ fn pixel(p: vec2u) -> vec3f {
 }
 
 // The image averaged over grid texel `t` of the image region: the mean of the pixels whose block it is (the blocks
-// partition the image, so every pixel's light enters the grid once).
+// partition the image, so every pixel's light enters the grid once). A bilinear read at the corner between four pixels
+// is their mean; an odd block's last column and row are read at their pixels' centres, and count half.
 fn downsample(t: vec2u) -> vec4f {
   let lo = t * fu.res / fu.region;
   let hi = max((t + 1u) * fu.res / fu.region, lo + 1u);
+  let step = select(2u, 1u, fu.fireflies != 0u);
   var c = vec3f(0.);
-  for (var y = lo.y; y < hi.y; y++) {
-    for (var x = lo.x; x < hi.x; x++) { c += pixel(vec2u(x, y)); }
+  for (var y = lo.y; y < hi.y; y += step) {
+    for (var x = lo.x; x < hi.x; x += step) {
+      let p = vec2u(x, y); let n = min(hi - p, vec2u(step));
+      if (step == 1u) { c += pixel(p); continue; }
+      let s = textureSampleLevel(samples, samp, (vec2f(p) + .5 * vec2f(n)) / vec2f(fu.res), 0.).rgb;
+      c += clamp(s, vec3f(0.), vec3f(6e4)) * f32(n.x * n.y);
+    }
   }
   let n = hi - lo;
   return vec4f(c / f32(n.x * n.y), 0.);

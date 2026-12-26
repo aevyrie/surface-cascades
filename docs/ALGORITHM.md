@@ -81,7 +81,9 @@ evicts the same way: a place gives up its finest detail first. Primary visibilit
 meshes, moving ones drawn from their own triangles at the current pose, skinned ones skinned in the vertex stage
 (analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A
 pixel's surface point and shading normal are the mesh's: its position and interpolated vertex normal.
-Its depth is reversed (near over distance, in 32-bit floats), so surfaces separate at the same fraction of their
+The G-buffer keeps, per pixel, the distance along the pixel's ray (32-bit float; the point is rebuilt from it), the
+normal and material id (half floats) and the albedo (8 bits in sRGB, as the textures store it).
+The raster depth is reversed (near over distance, in 32-bit floats), so surfaces separate at the same fraction of their
 distance everywhere, about 1e-7.
 
 - **E1, SDF approximation.** Hits and normals are off by O(h). Gaps narrower than about 2h close. An open
@@ -510,7 +512,8 @@ space the clip would darken: compression is concave, so with noisy samples clipp
 history only ever moves toward what the current frame shows nearby; a disocclusion, a change in lighting or a moving
 object replaces it at once instead of ghosting. History is not rejected by depth: at an edge the jittered sample
 alternates between the two surfaces, so a depth test would restart exactly the pixels that need the average. The blend is linear in radiance, so a still view converges to the box-filtered
-image.
+image. The history holds half floats, each result rounded to the nearest: a blend that would move a pixel by less than
+half a step leaves it, so it can rest up to 8 steps (0.4%) from the average.
 
 TAA is antialiasing only. The GI estimate feeds it already denoised and fixed in time: probes are per-pixel
 noise-free, and the near field is traced in fixed patterns, with its own reprojected
@@ -536,8 +539,8 @@ each line's FFT held in workgroup memory and transformed with radix-4 butterflie
 green channels separate only with the spectrum at −k) forward, times the kernel's spectrum, and back; the rows
 back. Each pixel keeps 1 − k of its light and the glare carries k, with k set so the spikes
 hold what a real f/8 lens's diffraction puts there (about 1% of the light): glare moves light and adds none, so it
-shows around sources far brighter than their surroundings and nowhere else. TAA adds the glare to each sample as it
-reads it, so the glare is resolved with the image: it doesn't pulse with small, very bright lights that TAA doesn't
+shows around sources far brighter than their surroundings and nowhere else. TAA adds the glare to the samples (a
+pixel's 3×3 neighbourhood takes the glare at the pixel), so the glare is resolved with the image: it doesn't pulse with small, very bright lights that TAA doesn't
 fully settle, and lights that move keep their glare. With TAA off the glare has its own composite. An option
 (flareFireflies) limits each pixel's luminance in the glare's input to its brightest neighbour's, so a lone flickering
 highlight spreads no flickering glare without TAA. The reference, split and diff views, which the statistics and dumps

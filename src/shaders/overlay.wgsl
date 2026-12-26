@@ -44,13 +44,14 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let dist = length(v);
   let rad = select(frame.overlay_size, ov.col.w, mover) * .5;
   let R = i32(ceil(rad));
+  let near = dist - .005 - .001 * dist;   // (depths are half floats)
   for (var dy = -R; dy <= R; dy++) {
     for (var dx = -R; dx <= R; dx++) {
       let q = vec2i(floor(c)) + vec2i(dx, dy);
       let o = vec2f(q) + .5 - c;
       if (dot(o, o) > rad * rad) { continue; }
       if (q.x < 0 || q.y < 0 || f32(q.x) >= res.x || f32(q.y) >= res.y) { continue; }
-      if (dist > depth[u32(q.y) * u32(res.x) + u32(q.x)].w + .005) { continue; }
+      if (near > depth[u32(q.y) * u32(res.x) + u32(q.x)].w) { continue; }
       textureStore(out_tex, q, vec4f(col, 1.));
     }
   }

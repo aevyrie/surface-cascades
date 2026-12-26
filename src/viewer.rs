@@ -62,7 +62,7 @@ struct ViewU {
     near: [u32; 4],
     /// near distance factor, the near trace's grid stride in pixels, its columns and rows (near_grid)
     near_dist: [f32; 4],
-    /// xy: primary-ray sample offset in pixels (TAA)
+    /// xy: primary-ray sample offset in pixels (TAA); z: 1 where TAA makes the image
     jit: [f32; 4],
     /// shadow quality (SHADOW_QUALITY): x the weak-light share, y the grid stride
     dl: [f32; 4],
@@ -211,7 +211,7 @@ impl ViewPasses {
                 gtex(5),
                 gtex(6),
                 gtex(7),
-                storage_entry(8, false),
+                storage_tex_entry(8, wgpu::TextureFormat::Rgba16Float),
                 storage_entry(9, true),
             ],
         );
@@ -361,13 +361,17 @@ impl ViewPasses {
         let taa = f.taa && f.debug == 0 && !self.sh_count;
         // lens glare: the RC view only (the reference views and debug views stay as they are); TAA adds it, or with
         // TAA off its own composite
+        // (the view's own image stands until TAA's pipeline has compiled)
+        let taa = taa && self.taa.ready();
         let glare_on = f.flare && f.flare_i > 0.0 && f.view == 0 && f.debug == 0 && !self.sh_count;
+        // who reads the resolved radiance: the reference views, the probe overlay's depth test, the glare's composite
+        let keep = crate::reference::shown(f) || f.probes >= 0 || !taa && glare_on;
         let glare = self.flare.prepare(uploads, glare_on, f.flare_i, f.flare_blades, f.flare_fireflies, f.expo, !taa);
-        let jit = self.taa.prepare(uploads, f, self.frame_no, taa, glare);
+        let jit = self.taa.prepare(uploads, f, self.frame_no, taa, glare, keep);
         let u = ViewU {
             near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), 0],
             near_dist: { let (s, g) = near_grid(f.res, f.near_points); [f.near_dist, s, g[0] as f32, g[1] as f32] },
-            jit: [jit.x, jit.y, 0.0, 0.0],
+            jit: [jit.x, jit.y, taa as u32 as f32, 0.0],
             dl: { let q = self.shadow_q(f); [q.1, q.0 as f32, self.tile_stride(f) as f32, 0.0] },
         };
         uploads.write_buffer(&self.view_u, 0, bytemuck::bytes_of(&u));
@@ -468,7 +472,7 @@ impl ViewPasses {
         let gbuf = GBuffer::new(device, if self.raster.is_some() { res } else { UVec2::ONE });
         let hdr = storage_zeroed(device, "view hdr", npx * 16);
         // the view pass's samples (TAA input)
-        let raw = storage_zeroed(device, "view samples", npx * 16);
+        let raw = half_texture(device, "view samples", res);
         // LTC LUTs for rectangle-light highlights (view.wgsl ltc_lut)
         let ltc = storage_init(device, "ltc luts", &ltc_luts());
         let bg_view = bind_group_skip(
@@ -484,7 +488,7 @@ impl ViewPasses {
                 wgpu::BindingResource::TextureView(&gbuf.views[0]),
                 wgpu::BindingResource::TextureView(&gbuf.views[1]),
                 wgpu::BindingResource::TextureView(&gbuf.views[2]),
-                raw.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&raw),
                 ltc.as_entire_binding(),
             ],
             &[1, 4],

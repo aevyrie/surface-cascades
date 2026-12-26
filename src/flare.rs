@@ -103,8 +103,8 @@ fn glare_fraction(intensity: f32, region: UVec2) -> f32 {
 
 impl Flare {
     pub fn new(device: &wgpu::Device) -> Self {
-        let tex = wgpu::BindGroupLayoutEntry {
-            binding: 5,
+        let tex = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -118,11 +118,11 @@ impl Flare {
             "flare",
             &[
                 uniform_entry(0),
-                storage_entry(1, true),
+                tex(1),
                 storage_entry(2, false),
                 storage_entry(3, true),
                 storage_entry(4, true),
-                tex,
+                tex(5),
                 sampler_entry(6),
                 storage_tex_entry(7, wgpu::TextureFormat::Rgba16Float),
                 storage_entry(8, false),
@@ -155,29 +155,15 @@ impl Flare {
 
     /// (Re)build the grids and the glare texture for the view pass's samples (`samples`), the resolved image (`hdr`)
     /// and the output texture. The kernel is built on the first `prepare` with the glare on.
-    pub fn set_target(&mut self, device: &wgpu::Device, samples: &wgpu::Buffer, hdr: &wgpu::Buffer, out: &wgpu::TextureView, res: UVec2) {
+    pub fn set_target(&mut self, device: &wgpu::Device, samples: &wgpu::TextureView, hdr: &wgpu::Buffer, out: &wgpu::TextureView, res: UVec2) {
         let region = image_region(N, res);
         // the image region is at most N / 2 tall, and rows below it stay zero: both grids hold N / 2 rows
         let grid_bytes = (N as u64) * (N as u64) * 16;
         let a = storage_zeroed(device, "flare grid a", grid_bytes / 2);
         let b = storage_zeroed(device, "flare grid b", grid_bytes / 2);
         let kernel = storage_zeroed(device, "flare kernel", (N as u64 / 2 + 1) * N as u64 * 8);
-        let mk_tex = |label: &str, s: UVec2| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: s.x, height: s.y, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        };
-        let glare = mk_tex("flare glare", region);
-        let dummy = mk_tex("flare dummy", UVec2::ONE);
+        let glare = half_texture(device, "flare glare", region);
+        let dummy = half_texture(device, "flare dummy", UVec2::ONE);
         let u = uniform_init(device, "flare u", &FlareU { region: region.to_array(), res: res.to_array(), intensity: 0.0, expo: 1.0, fireflies: 0, _p: 0.0 });
         let bg = |data: &wgpu::Buffer, spectrum: &wgpu::Buffer, read: &wgpu::TextureView, write: &wgpu::TextureView| {
             bind_group(
@@ -186,7 +172,7 @@ impl Flare {
                 &self.layout,
                 &[
                     u.as_entire_binding(),
-                    samples.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(samples),
                     data.as_entire_binding(),
                     spectrum.as_entire_binding(),
                     kernel.as_entire_binding(),
