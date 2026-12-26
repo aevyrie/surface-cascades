@@ -410,7 +410,7 @@ impl MoverGpu {
             pass.set_bind_group(1, &p.casc_bg, &[at]);
             dispatch_1d(&mut pass, rays);
             drop(pass);
-            hit.shade(enc, timer, "movers", &shade, g0, &p.hit_bg);
+            hit.shade(enc, timer, "movers hits", &shade, g0, &p.hit_bg);
         }
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("movers irr"), timestamp_writes: timer.writes("movers irr") });
         pass.set_pipeline(&irr_pipe);

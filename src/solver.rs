@@ -1777,7 +1777,7 @@ impl Solver {
             pass.set_bind_group(1, &self.near_bg, &[at]);
             dispatch_1d(&mut pass, rays);
             drop(pass);
-            self.hit.shade(enc, timer, "near field", &shade, &self.g0, &self.hit_bg_near);
+            self.hit.shade(enc, timer, "near field hits", &shade, &self.g0, &self.hit_bg_near);
         }
         // the wake lists' probes, sized now that the cascades queued them
         if wake.is_some() {
