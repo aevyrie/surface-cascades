@@ -300,7 +300,8 @@ them with the glbs.
 scene is picked from the list, while the renderer builds it: the GPU device, the renderer's compute pipelines and the scene's files (`web/early.js`). `node web/record.mjs dist` (the last
 step of `./web/dist.sh`; no GPU) writes each scene's pipelines (`pkg/scenes/<scene>.json`, about 110 KB compressed) and
 its baked fields in one file (`.fields`) by building the scene in the wasm on a stand-in for WebGPU. The renderer asks
-for its device, pipelines and files as it does without them, and is given those already under way; a page without
+for its device, pipelines and files as it does without them, and is given those already under way. Behind a scene on the
+screen pipelines start one by one, so their shaders' parsing never holds up its frames for long. A page without
 recordings (`web/build.sh`), or with settings that may change a shader, makes and fetches them then. Picking another scene before
 the last has loaded ends that one's downloads, its CPU work and its compiles that haven't started.
 
