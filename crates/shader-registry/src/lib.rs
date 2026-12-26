@@ -183,6 +183,12 @@ pub struct Pipe<T>(Arc<Slot<T>>);
 /// One device per process: the pipelines belong to the device of the pipe's first creation.
 static CACHE: Mutex<Option<HashMap<(String, String), Arc<dyn std::any::Any + Send + Sync>>>> = Mutex::new(None);
 
+/// Empty the cache: pipes made from now on are built anew (their pipelines may be ones that never compiled, which the
+/// web's compiles in the background leave behind). Pipes in use stay as they are.
+pub fn forget() {
+    CACHE.lock().unwrap().take();
+}
+
 impl<T: Clone + Send + 'static> Pipe<T> {
     /// The last pipeline that built successfully (None if no build has succeeded yet). A lazy pipe builds here
     /// the first time.

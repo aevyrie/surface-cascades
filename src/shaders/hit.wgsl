@@ -7,7 +7,7 @@ fn trace_i(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32, q: ptr<function, vec3f>) 
   var e = c; var solid = any(c != A) || tmin > 0.;
   if (solid) {
     // Shade the face the ray entered through, not the nearest face: walk back along -rd (steps of the distance to
-    // the nearest surface, at least 1 cm; a small overshoot lands just outside the entry face, which shade_hit
+    // the nearest surface, at least 1 cm; a small overshoot lands just outside the entry face, which hit_radiance
     // projects onto). The nearest face of a wall can be the next room's, or the sunlit top of a roof slab.
     for (var i = 0; i < 24; i++) {   // (one call site of map: compilers inline every call)
       let d = map(e).x;
@@ -19,28 +19,41 @@ fn trace_i(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32, q: ptr<function, vec3f>) 
   }
   let t = trace(ro, rd, tmin, tmax); *q = ro + rd * max(t, 0.); return t;
 }
-// Outgoing radiance back along the ray rd at its hit: emission (minus direct lights) + hit_albedo / π × (direct light
-// + bounce). Points inside solid (from trace_i) are first pushed back onto the nearest surface. The normal reads the
-// static part alone where the dynamic part provably clears its stencil (hit_normal). The field is read once per point,
-// and the push and the hit's shading share the normal's call site (compilers inline every call).
-fn shade_hit(q0: vec3f, rd: vec3f) -> vec3f {
-  var q = q0; var f: FieldAt; var n: vec3f;
+// Outgoing radiance back along the ray rd at its hit: emission + albedo / π × (direct light + bounce), the light read from
+// the probes around the hit (lookup.wgsl hit_light). kind:
+// - HIT_PROBE, a probe ray's: emission minus direct lights, hit_albedo; a point inside solid (trace_i) is first pushed back
+//   onto the nearest surface;
+// - HIT_NEAR, the near trace's: the same light, at the hit as it is, whose material hit_id finds;
+// - HIT_LOBE, the reflection cone's: all emission (is_direct_light's too: lights within the traced interval reflect through
+//   the cone), the direct light the probes' stored light (g_hit_stored), the bounce as probe-ray hits take it. A near miss,
+//   dq off the surface it passed, is first moved onto it.
+// The normal reads the static part alone where the dynamic part provably clears its stencil (hit_normal). The field is read
+// once per point, and the pushes and the hit's shading share the normal's call site (compilers inline every call).
+const HIT_PROBE: u32 = 0u;
+const HIT_NEAR: u32 = 1u;
+const HIT_LOBE: u32 = 2u;
+fn hit_radiance(q0: vec3f, rd0: vec3f, dq: f32, kind: u32) -> vec3f {
+  var q = q0; var rd = rd0; var f: FieldAt; var n: vec3f; let lobe = kind == HIT_LOBE;
   for (var i = 0; i < 5; i++) {
     f = field_at(q); n = hit_normal(q, f.s.x, f.d.x);
-    let d = min(f.s.x, f.d.x); if (d > -.003 || i == 4) { break; }
-    q -= n * d;
+    let d = select(min(f.s.x, f.d.x), dq, lobe);
+    if (select(kind == HIT_NEAR || d > -.003 || i == 4, i == 1 || d <= 0., lobe)) { break; }
+    q -= n * d; if (lobe) { rd = -n; }
   }
-  let m = op_u(f.s, f.d); let mat = material(q, m.y);
-  var L = select(mat.em, vec3f(0.), is_direct_light(m.y));
+  let own = op_u(f.s, f.d).y; var id = own; if (kind != HIT_PROBE) { id = hit_id(q, rd, f); }
+  let mat = material(q, id);
+  var L = select(mat.em, vec3f(0.), !lobe && is_direct_light(own));
   if (dot(mat.alb, mat.alb) > 0.) {
-    // direct light and bounce from one read of the probes around the hit (LOD: lodHit 'c0' reads cascade-0
-    // irradiance everywhere, stale outside its range)
-    let c0 = frame.lod2.z != 0.;
+    // direct light and bounce from one read of the probes around the hit (LOD: lodHit 'c0' has probe rays read
+    // cascade-0 irradiance everywhere, stale outside its range)
+    let c0 = kind == HIT_PROBE && frame.lod2.z != 0.; let bounce = kind != HIT_PROBE || frame.bounce != 0u;
     let on = hit_mover(f);
-    var m = MoverE(vec3f(0.), 0.); if (frame.bounce != 0u && !c0) { m = mover_light(q + n * .01, n, on); }
-    let hl = hit_light(q, n, on_rigid_mover(f), on, frame.bounce != 0u && m.w < 1., c0);
-    let E = hl.d + mix(hl.b, m.e, m.w);
-    L += hit_albedo(mat, n, rd) * E / PI;
+    var m = MoverE(vec3f(0.), 0.); if (bounce && !c0) { m = mover_light(q + n * .01, n, on, true); }
+    g_hit_stored = lobe;
+    let hl = hit_light(q, n, on_rigid_mover(f), on, bounce && m.w < 1., c0);
+    g_hit_stored = false;
+    var alb = mat.alb * (1. - mat.metal * .5); if (!lobe) { alb = hit_albedo(mat, n, rd); }
+    L += alb * (hl.d + mix(hl.b, m.e, m.w)) / PI;
   }
   return L;
 }

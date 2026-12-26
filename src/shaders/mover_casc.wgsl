@@ -6,12 +6,14 @@
 // the world probes of level J (link pass; 4 bilinear taps, world directions). Each ray thus covers only the distances
 // its angular resolution resolves: one set of r0 x r0 directions traced out to a coarse world level aliases small
 // bright sources (a ceiling light hit or missed by a single ray) and neighbouring probes jump.
-// Mover levels read the level above from the previous frame (ping-pong buffers): one dispatch instead of one per
+// Mover levels read the level above from the previous frame (the other half of mv_rad): one dispatch instead of one per
 // level (each is small and latency-bound); far-field changes reach level 0 within J updates. Temporal blend. A mover
 // updates from the level it is read at (mv_lv) up, each level at the rate movers.rs schedule sets.
 @group(1) @binding(0) var<storage, read> link: array<vec4f>;
-@group(1) @binding(1) var<storage, read> mv_prev: array<vec4f>;          // last frame's radiance
-@group(1) @binding(2) var<storage, read_write> mv_rad: array<vec4f>;
+@group(1) @binding(1) var<storage, read_write> mv_rad: array<vec4f>;   // from texel mu.off.z this frame's radiance, from mu.off.w last frame's
+@group(1) @binding(2) var<storage, read_write> work: array<atomic<u32>>;
+@group(1) @binding(3) var<uniform> disp: Disp;   // d.x: the dispatch's first workgroup
+fn mv_prev(i: u32) -> vec4f { return mv_rad[mu.off.w + i]; }
 
 fn parent_rad(lv: i32, g: i32, ds: array<vec3f, 4>) -> vec3f {
   let A = lvx.a[lv]; let r = A.x; let base = A.y + (g - A.z) * r * r; let rf = f32(r);
@@ -28,7 +30,7 @@ fn mover_quad(j: i32, k: i32, c: vec2i, nc: vec3f) -> vec3f {
   var s = vec3f(0.); var w = 0.; var sc = vec3f(0.); var wc = 0.;
   for (var i = 0; i < 4; i++) {
     let t = 2 * c + vec2i(i & 1, i >> 1);
-    let tx = oct_texel((vec2f(t) + .5) / f32(r) * 2. - 1.); let Lt = mv_prev[base + t.y * r + t.x].rgb;
+    let tx = oct_texel((vec2f(t) + .5) / f32(r) * 2. - 1.); let Lt = mv_prev(u32(base + t.y * r + t.x)).rgb;
     s += tx.w * Lt; w += tx.w;
     let cw = tx.w * max(dot(nc, tx.xyz), 0.); sc += cw * Lt; wc += cw;
   }
@@ -39,7 +41,7 @@ fn mover_quad(j: i32, k: i32, c: vec2i, nc: vec3f) -> vec3f {
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let J = i32(mu.c.z);
-  let ia = flat_id(gid, nwg);
+  let x = flat_id(gid, nwg); let ia = disp.d.x * 64u + x; let to = mu.off.z + ia;
   // level of radiance texel ia: levels are stored in order from texel lv[j].z
   var j = 0;
   for (var l = 1; l < MAXML; l++) { if (l < J && ia >= mu.lv[l].z) { j = l; } }
@@ -51,8 +53,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let p0 = link[8 * k];
   let m = i32(p0.w + .5); let R = mu.rot[m]; let P = p0.xyz;
   // a buried probe (link pass) has no radiance: its rays would start inside another solid
-  if (j >= mv_lv(m) && link[8 * k + 7].x > .5) { mv_rad[ia] = vec4f(0.); return; }
-  if (!mv_due(m, j, i)) { mv_rad[ia] = mv_prev[ia]; return; }
+  if (j >= mv_lv(m) && link[8 * k + 7].x > .5) { mv_rad[to] = vec4f(0.); return; }
+  if (!mv_due(m, j, i)) { mv_rad[to] = mv_prev(ia); return; }
   // the levels finer than those the mover kept current start without history
   let back = j < mu.info[m].w;
   let d = normalize(R * oct_dec(uv / rf * 2. - 1.));
@@ -61,7 +63,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let tmin = select(lvx.c[j].y, 0., j == mv_lv(m)); let tmax = select(lvx.c[j].z, lvx.c[lvl.num.x - 1].z, orphan);
   var L3 = vec3f(0.); var a = 0.; var q: vec3f;
   let tt = trace_i(P, d, tmin, tmax, &q);
-  // the hit to shade and its weight in L3, whose terms sum to ws (one shade_hit call site: compilers inline every call)
+  // the hit to shade and its weight in L3, whose terms sum to ws
   var hw = 0.; var ws = 0.;
   if (tt >= 0.) { hw = 1.; ws = 1.; a = 1.; }
   else if (orphan) { L3 = sky(d); }
@@ -115,7 +117,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     if (bw > 0.) { q = bq; hw = bw; a = bw / ws; }
     if (ws <= 0.) { L3 = sky(d); }
   }
-  if (hw > 0.) { L3 += hw * shade_hit(q, d); }
-  if (ws > 0.) { L3 /= ws; }
-  mv_rad[ia] = mix(vec4f(L3, a), mv_prev[ia], mu.b.y * (1. - max(mu.b.z, f32(back))));
+  if (ws > 0.) { L3 /= ws; hw /= ws; }
+  // the history's share; the hit's light joins the rest (hit_shade.wgsl)
+  let h = mu.b.y * (1. - max(mu.b.z, f32(back)));
+  mv_rad[to] = mix(vec4f(L3, a), mv_prev(ia), h);
+  if (hw > 0.) { hit_put(x, q, d, hw * (1. - h), to, 0u); }
 }

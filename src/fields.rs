@@ -887,7 +887,59 @@ fn paginate(nbk: [usize; 3], table: &[u32], out: &mut FieldBuild) {
     }
 }
 
-// ---- BVH over boxes (instances) ---------------------------------------------------------------------------------
+// ---- BVH over boxes (instances, triangles) ----------------------------------------------------------------------
+/// An item of a BVH while it is built: twice its box's centre.
+#[derive(Clone, Copy)]
+struct Mid {
+    at: [f32; 3],
+    item: u32,
+}
+
+impl Mid {
+    /// Items from which a radix sort beats a comparison sort.
+    const RADIX: usize = 2048;
+
+    /// Stable sort along `ax`, in f32::total_cmp's order.
+    fn sort(mids: &mut [Mid], ax: usize, tmp: &mut Vec<Mid>) {
+        if mids.len() < Self::RADIX {
+            mids.sort_by(|p, q| p.at[ax].total_cmp(&q.at[ax]));
+            return;
+        }
+        // by 11 bits at a time, the lowest first, of the bits that order as the values do
+        let digit = |m: &Mid, d: usize| {
+            let b = m.at[ax].to_bits();
+            (if b >> 31 == 1 { !b } else { b | 1 << 31 }) as usize >> (11 * d) & 2047
+        };
+        let mut starts = [[0u32; 2048]; 3];
+        for m in mids.iter() {
+            for (d, s) in starts.iter_mut().enumerate() {
+                s[digit(m, d)] += 1;
+            }
+        }
+        tmp.clear();
+        tmp.extend_from_slice(mids);
+        let (mut from, mut to, mut swapped) = (&mut *mids, &mut tmp[..], false);
+        for (d, s) in starts.iter_mut().enumerate() {
+            if s.iter().any(|&n| n as usize == from.len()) {
+                continue; // all alike in this digit
+            }
+            let mut at = 0;
+            for n in s.iter_mut() {
+                at += std::mem::replace(n, at);
+            }
+            for m in from.iter() {
+                let k = &mut s[digit(m, d)];
+                to[*k as usize] = *m;
+                *k += 1;
+            }
+            (from, to, swapped) = (to, from, !swapped);
+        }
+        if swapped {
+            to.copy_from_slice(from);
+        }
+    }
+}
+
 pub struct Bvh {
     items: Vec<usize>,
     boxes: Vec<(Vec3, Vec3)>,
@@ -897,40 +949,34 @@ pub struct Bvh {
 
 impl Bvh {
     pub fn new(boxes: Vec<(Vec3, Vec3)>) -> Self {
-        let n = boxes.len();
-        let mut b = Bvh { items: (0..n).collect(), boxes, nodes: vec![] };
-        if n > 0 {
-            b.build(0, n);
+        let mut mids: Vec<Mid> = boxes.iter().enumerate().map(|(i, b)| Mid { at: (b.0 + b.1).to_array(), item: i as u32 }).collect();
+        let mut b = Bvh { items: vec![], boxes, nodes: vec![] };
+        if !mids.is_empty() {
+            b.build(&mut mids, 0, usize::MAX, &mut vec![]);
         }
+        b.items = mids.iter().map(|m| m.item as usize).collect();
         b
     }
-    fn build(&mut self, lo: usize, hi: usize) -> i32 {
-        let id = self.nodes.len();
-        let (mut mn, mut mx, mut cmn, mut cmx) = (Vec3::INFINITY, Vec3::NEG_INFINITY, Vec3::INFINITY, Vec3::NEG_INFINITY);
-        for k in lo..hi {
-            let (a, c) = self.boxes[self.items[k]];
-            mn = mn.min(a);
-            mx = mx.max(c);
-            let ce = (a + c) * 0.5;
-            cmn = cmn.min(ce);
-            cmx = cmx.max(ce);
-        }
-        self.nodes.push((mn, mx, -1, -1, lo, hi - lo));
-        if hi - lo <= 4 {
+    /// The node over `mids`, items `lo..`, which are in order along axis `sorted` (none: usize::MAX).
+    fn build(&mut self, mids: &mut [Mid], lo: usize, sorted: usize, tmp: &mut Vec<Mid>) -> i32 {
+        let (id, n) = (self.nodes.len(), mids.len());
+        self.nodes.push((Vec3::INFINITY, Vec3::NEG_INFINITY, -1, -1, lo, n));
+        if n <= 4 {
+            let (mn, mx) = mids.iter().map(|m| self.boxes[m.item as usize]).fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+            (self.nodes[id].0, self.nodes[id].1) = (mn, mx);
             return id as i32;
         }
-        let e = cmx - cmn;
+        let (mn, mx) = mids.iter().map(|m| Vec3::from_array(m.at)).fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |a, p| (a.0.min(p), a.1.max(p)));
+        let e = mx * 0.5 - mn * 0.5;
         let ax = if e.x >= e.y && e.x >= e.z { 0 } else if e.y >= e.z { 1 } else { 2 };
-        let boxes = &self.boxes;
-        self.items[lo..hi].sort_by(|&p, &q| {
-            let (a, b) = ((boxes[p].0 + boxes[p].1)[ax], (boxes[q].0 + boxes[q].1)[ax]);
-            a.total_cmp(&b)
-        });
-        let mid = (lo + hi) / 2;
-        let l = self.build(lo, mid);
-        let r = self.build(mid, hi);
-        self.nodes[id].2 = l;
-        self.nodes[id].3 = r;
+        if ax != sorted {
+            Mid::sort(mids, ax, tmp);
+        }
+        let (a, b) = mids.split_at_mut(n / 2);
+        let l = self.build(a, lo, ax, tmp);
+        let r = self.build(b, lo + n / 2, ax, tmp);
+        let (a, b) = (self.nodes[l as usize], self.nodes[r as usize]);
+        self.nodes[id] = (a.0.min(b.0), a.1.max(b.1), l, r, lo, n);
         id as i32
     }
     pub fn overlap(&self, mn: Vec3, mx: Vec3, mut cb: impl FnMut(usize)) {
@@ -1138,5 +1184,28 @@ impl MeshBuilder {
     }
     pub fn build(&self, name: &str) -> MeshSrc {
         MeshSrc { name: name.into(), positions: self.pos.clone(), indices: self.idx.clone(), tri_mat: self.mat.clone(), normals: vec![], uvs: vec![] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Mid;
+
+    /// The radix sort orders as the stable comparison sort does, ties, negative and equal values included.
+    #[test]
+    fn mid_sort_is_the_stable_order() {
+        let mut s = 7u64;
+        for (n, steps) in [(Mid::RADIX, 16), (5 * Mid::RADIX + 3, 4096), (Mid::RADIX, 1)] {
+            let mut a: Vec<Mid> = (0..n as u32)
+                .map(|item| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    Mid { at: [((s >> 40) % steps) as f32 * 0.37 - 100.0 * (s >> 63) as f32; 3], item }
+                })
+                .collect();
+            let mut b = a.clone();
+            b.sort_by(|p, q| p.at[1].total_cmp(&q.at[1]));
+            Mid::sort(&mut a, 1, &mut vec![]);
+            assert!(a.iter().zip(&b).all(|(p, q)| p.item == q.item));
+        }
     }
 }

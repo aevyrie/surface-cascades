@@ -52,15 +52,16 @@ fn mover_of(id: f32) -> i32 {
 fn hit_mover(f: FieldAt) -> i32 { if (mu.a.y == 0u || !on_rigid_mover(f)) { return -1; } return mover_of(f.d.y); }
 // The movers' irradiance e at p (normal n) and the share w of the light there it makes up; the world's probes make up the
 // rest. Points on a mover use its probes; with contact on, static points within range blend in its probes' SH
-// irradiance. on: the mover p is on, -1 none, MV_FIND unknown (mover_index).
+// irradiance. on: the mover p is on, -1 none, MV_FIND unknown (mover_index); `known`, a constant at every call: never the
+// last, and the search for it isn't compiled in.
 const MV_FIND: i32 = -2;
 struct MoverE { e: vec3f, w: f32 }
-fn mover_light(p: vec3f, n: vec3f, on: i32) -> MoverE {
+fn mover_light(p: vec3f, n: vec3f, on: i32, known: bool) -> MoverE {
   let none = MoverE(vec3f(0.), 0.);
   if (mu.a.y == 0u || (on == -1 && mu.a.z == 0u)) { return none; }
   var m = on; var w = 1.; var sh = false; var wr: f32;
   if (m < 0) {
-    var dy: vec2f; m = mover_index(p, n, on == MV_FIND, &dy);
+    var dy: vec2f; if (known) { dy = scene_dynamic(p); } else { m = mover_index(p, n, on == MV_FIND, &dy); }
     if (m < 0) {
       let range = mu.b.x;
       if (mu.a.z == 0u || dy.x >= range) { return none; }

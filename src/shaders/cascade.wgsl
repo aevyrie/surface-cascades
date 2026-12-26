@@ -14,8 +14,8 @@
 // update), parents before their children. Only the sum over the parents' radiance needs that order, so the range runs as
 // - main, all of it at once: the interval trace, and which of the parents' texels the ray's merge reaches (seams). Per
 //   texel it stores in the scratch (in `work` from disp.d.z, SCR_WORDS per texel) those as bits, the seam code, and the
-//   one hit to shade (its point and weight), which it lists (from disp.d.w: their count, then their texels).
-// - shade, all listed hits at once, one per invocation: the hit's radiance (shade_hit: direct light and bounce) times
+//   one hit to shade, which it lists (hit_put.wgsl).
+// - hit_shade.wgsl, all listed hits at once, one per invocation: the hit's radiance (direct light and bounce) times
 //   its weight, in place of its point. It reads the probes' irradiance, last frame's.
 // - merge, a dispatch per dependency wave, top-down: adds the parents' texels, blends into the history and accounts the
 //   slices' changes. It reads no field and no light.
@@ -27,13 +27,10 @@ struct Casc { lv: i32, ulv: i32, has_upper: u32, wg0: u32, list: vec4u }
 // n.x = segments (three per level entry); y, z, w: where the wake lists start in `work`, words per slot of
 // lists, words per slot of counters (wake_hdr, wake_list). m.x: where the slices' claims start in `work`.
 struct Wave { n: vec4u, m: vec4u, seg: array<Casc, 192> }
-// a dispatch's first workgroup of the range, its workgroups, its first texel's scratch in `work`, and its hit list
-struct Disp { d: vec4u }
 struct ParentLink { idx: array<vec4i, 2>, w: array<vec4f, 2> }
-@group(1) @binding(0) var<uniform> disp: Disp;
+@group(1) @binding(0) var<uniform> disp: Disp;   // d: its first workgroup of the range, its workgroups, then hit_put.wgsl's
 @group(1) @binding(4) var<uniform> wave: Wave;
 var<private> casc: Casc;   // this workgroup's level entry
-const SCR_WORDS: u32 = 7u;   // = solver.rs SCR_WORDS
 @group(1) @binding(1) var<storage, read> c_par: array<ParentLink>;   // per global probe index
 @group(1) @binding(2) var<storage, read_write> c_rad: array<vec2u>;   // all levels, rgba16f with the seam code as alpha
 // LOD work list (per level a segment of (probe << 2) | needed << 1 | fresh; unused when casc.list.z == 0), then from
@@ -125,8 +122,8 @@ var<private> g_hq: vec3f;
 var<private> g_hw: f32;
 var<private> g_st: u32;
 var<private> g_bl: u32;
-// Scratch words: 0-2 the hit's point, or the radiance without the parents'; 3 the seam code, RAN, HIT_CHANGED (shade); 4
-// the hit's weight; 5 g_st; 6 g_bl.
+// Scratch words (hit_put.wgsl): 0-2 the hit's point, then its light, or the radiance without the parents'; 3 the seam code,
+// RAN, HIT_CHANGED (hit_shade.wgsl); 5 g_st; 6 g_bl.
 const RAN: u32 = 1u << 16u;
 const HIT_CHANGED: u32 = 1u << 17u;
 
@@ -195,30 +192,9 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   let x = b * 64u + li; let o = disp.d.z + x * SCR_WORDS;
   if (!t.ok || (claim && w_run[li / span] == 0u)) { atomicStore(&work[o + 3u], 0u); return; }
   texel(t);
-  let q = select(g_out, g_hq, g_hw > 0.);
-  atomicStore(&work[o], bitcast<u32>(q.x)); atomicStore(&work[o + 1u], bitcast<u32>(q.y)); atomicStore(&work[o + 2u], bitcast<u32>(q.z));
-  atomicStore(&work[o + 3u], g_sc | RAN); atomicStore(&work[o + 4u], bitcast<u32>(g_hw));
   atomicStore(&work[o + 5u], g_st); atomicStore(&work[o + 6u], g_bl);
-  if (g_hw > 0.) { atomicStore(&work[disp.d.w + 1u + atomicAdd(&work[disp.d.w], 1u)], x); }
-}
-
-// dispatched over as many invocations as main's: those past the hits' count end at once
-@compute @workgroup_size(64)
-fn shade(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
-  let h = flat_id(gid, nwg);
-  if (h >= atomicLoad(&work[disp.d.w])) { return; }
-  let x = atomicLoad(&work[disp.d.w + 1u + h]); let o = disp.d.z + x * SCR_WORDS;
-  let wg = disp.d.x + x / 64u;
-  pick(wg);
-  g_watch = frame.lod2.w > 0.;
-  let t = texel_id((wg - casc.wg0) * 64u + x % 64u);
-  let hq = vec3f(bitcast<f32>(atomicLoad(&work[o])), bitcast<f32>(atomicLoad(&work[o + 1u])), bitcast<f32>(atomicLoad(&work[o + 2u])));
-  // cone tracing: a direction's texel covers ~4π/r² sr, half-angle ~sqrt(π)/r; CONE_K scales it (solver.rs, CASC_CONE)
-  g_cone = CONE_K * 1.7725 / f32(t.r);
   g_mark = t.mark;
-  let L = bitcast<f32>(atomicLoad(&work[o + 4u])) * shade_hit(hq, tx_dir(t));
-  atomicStore(&work[o], bitcast<u32>(L.x)); atomicStore(&work[o + 1u], bitcast<u32>(L.y)); atomicStore(&work[o + 2u], bitcast<u32>(L.z));
-  if (g_creads > 0u) { atomicOr(&work[o + 3u], HIT_CHANGED); }
+  if (g_hw > 0.) { hit_put(x, g_hq, tx_dir(t), g_hw, HIT_HERE, g_sc | RAN); } else { put3(o, g_out); atomicStore(&work[o + 3u], g_sc | RAN); }
 }
 
 // The merged parents' radiance along texel t's direction: per parent its texels' weighted mean, the blocked ones black

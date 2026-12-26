@@ -446,6 +446,8 @@ pose the moving objects went through, the camera. It gives back a batch: the rin
 next frames, as many as the last job took frames (at most 8). A frame runs the next list and never waits for a job; when
 the lists run out before the next batch is there, they run again, so light goes on settling and probes near a moving
 object go on following it, and the wake lists, which the GPU fills, run every frame either way. Being late is safe:
+- On the web a batch's buffer writes upload over the frames before it is applied, in each at most 28 KB per ms of the
+  display's period (470 KB at 60 Hz).
 - A batch is applied whole, once the lists before it have run, so no list names a slot that has since changed hands.
 - A cell new in the index is traced in the frame the index takes it in, so no lookup reads the light its slot held before.
 - A list counts as run in the first frame it could run in. What changes between then and its real frame is newer than
@@ -662,7 +664,7 @@ passes the cells such an edge may cross are refined. `dl_edge_main` lists, with 
 corners (its own and those around them: an edge's faint rim reaches into cells whose own corners agree) have factors for a
 light that differ by more than 0.35, and each whose own corners lie on different surfaces (a contact shadow along the crease
 can be thinner than a cell), where that can make more than 3% of the direct light there; not lights weak enough to take
-the probes' factors (below), which both the grid and its cells do. `dl_refine_main` marches these
+the probes' factors (below), which both the grid and its cells do. `dl_main`, run again, marches these
 lights at the listed cells' own pixels, with one cone each where the grid's marches split a penumbra's; the other lights
 keep the corners' mean. The tile's proofs are used where the pixel's ray starts inside the tile's ball. The fill then
 takes such a cell's samples in place of its corners. At most 131,072 samples are marched: where every pixel of the listed
@@ -674,6 +676,10 @@ A light whose unshadowed irradiance at a grid pixel is at most 5% / N of that of
 shadow factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of
 what the N can give, so their coarser shadows can move the pixel's direct light by no more than that. Lights proved
 blocked count too: otherwise the choice, and with it the light's shadow, would change from one tile to the next.
+
+The hits of every ray pass (cascades, coarse probes' near fields, mover cascades, near trace, reflections) are shaded
+in one place (`hit_shade.wgsl`): the pass that traces stores each hit's point, direction and weight, and a dispatch right
+after it, one thread per hit, adds the hit's light times its weight to the ray's result.
 
 Light reaching a probe ray's hit, or a hit of the viewer's near trace, only feeds indirect light, a probe-resolution
 quantity, so hits don't march shadow rays: every probe stores each light's soft-shadow factor at its position (every
@@ -724,7 +730,9 @@ around it. In direction each probe's map is reconstructed with the quadratic B-s
 continued across the octahedral map's folded edges (the lower hemisphere's planes x = 0 and y = 0, where neighbouring
 directions lie on mirrored points of one edge), smooth in R (bilinear interpolation of texels as wide as the lobe would draw the texel grid into every high-contrast
 edge as star-shaped isolines). In space the read is trilinear over the 8 probes of the pixel's cell, weighted by
-normal similarity. Over [0, t_c) a cone of half-angle 1.25 α is sphere-traced along R, and with the near trace on over at least the
+normal similarity. A level without a probe there on the surface's side (new cells whose probes are still on their way)
+leaves its share to the pixel's irradiance over π, which falls back to coarser levels: smooth light, never black. A
+coarser level's radiance would not do, as it starts beyond the walls nearer than its start. Over [0, t_c) a cone of half-angle 1.25 α is sphere-traced along R, and with the near trace on over at least the
 pixel's near field, [0, start of the near level), as the diffuse near trace: so a lobe wider than the near level's
 texel (rough metal) is occluded by geometry nearer than the probes' spacing, such as the floor where the object rests.
 The radiance beyond is still level c's, whose texels match the lobe; the cone's occluders replace the share of it

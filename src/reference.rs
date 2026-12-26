@@ -250,6 +250,11 @@ pub static RC_DUMP_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// set by a shot script that changed REF_FILE: the reference pass reloads it
 pub static REF_RELOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the frame shows one of the reference views (VIEWS past the first).
+pub fn shown(f: &FrameState) -> bool {
+    f.view != 0 && f.debug == 0
+}
+
 pub struct Reference {
     trace_pipe: Pipe<wgpu::ComputePipeline>,
     trace_layout: wgpu::BindGroupLayout,
@@ -601,7 +606,7 @@ impl Reference {
     /// Plan this frame. `time_dep`: the scene animates through time (reset on time changes).
     pub fn prepare(&mut self, queue: &wgpu::Queue, f: &FrameState, time_dep: bool, perf: &SharedPerf) {
         let Some(t) = &self.target else { return };
-        self.active = f.view != 0 && f.debug == 0;
+        self.active = shown(f);
         self.bands.clear();
         let cu = CompU {
             res: t.res.to_array(),

@@ -12,8 +12,8 @@
 // The UI has no keys (keys fly the camera), and every UI click hands the keyboard focus back to the canvas.
 // The pkg is loaded with a build id in its URLs (web/build.sh writes pkg/build-id.txt), so a browser can never pair a
 // cached old surface-rc.js with a new wasm (or the reverse), whatever cache headers the server sends.
-import { pipelineProgress } from './pipelines.js';
-import { compileEarly, fetchEarly, fetchPack } from './early.js';
+import { leaveScene, pipelineProgress } from './pipelines.js';
+import { startScene } from './early.js';
 
 const BUILD = await fetch('./pkg/build-id.txt', { cache: 'no-store' }).then(r => r.ok ? r.text() : '').catch(() => '');
 const V = encodeURIComponent(BUILD.trim() || String(Date.now()));
@@ -84,19 +84,21 @@ const init = () => ready ??= (async () => {
   await g.default({ module_or_path: `./pkg/surface-rc_bg.wasm?v=${V}` });
   wasm = g;
 })();
-// it downloads and compiles while the browser finds the GPU (its first time takes seconds); load() reports a failure
-if (!gpuMissing) {
-  init().catch(() => {});
-  // with it the scene's file, its baked fields, and its pipelines unless a setting may change them (early.js)
+// the scene's file, its baked fields, and its pipelines unless a setting may change them (early.js), ahead of load()
+function early() {
   const key = params.get('scene') ?? defaults.get('scene') ?? cat?.default;
   const file = (cat?.scenes.find(s => s[0] === key)?.[2] ?? '').split('#')[0];
   const base = root.dataset.assetBase ?? '';
+  const same = ['scene', 'ui', 'cam', 'room', 'lodPx', 'nearRays'];
   if (file.endsWith('.glb')) {
-    if (!('glbJson' in root.dataset)) fetchEarly(`${base}/${file}`);
-    fetchPack(`./pkg/scenes/${key}.fields?v=${V}`, base, 'assets/scenes/fields/');
-    const same = ['scene', 'ui', 'cam', 'room'];
-    if ([...params.keys(), ...defaults.keys()].every(k => same.includes(k))) compileEarly(`./pkg/scenes/${key}.json?v=${V}`).catch(() => {});
+    startScene('glbJson' in root.dataset ? null : `${base}/${file}`, base, `./pkg/scenes/${key}`, `?v=${V}`,
+      [...params.keys(), ...defaults.keys()].every(k => same.includes(k)));
   }
+}
+// the wasm downloads and compiles while the browser finds the GPU (its first time takes seconds); load() reports a failure
+if (!gpuMissing) {
+  init().catch(() => {});
+  early();
 }
 let loadN = -1;       // the latest load's number: its scene's state (`load`) is the one the panel shows
 // the setting goes to the renderer and the URL; the wasm export takes strings only
@@ -221,6 +223,8 @@ function sceneRow() {
   row('Scene', null, selectEl(opts, key, v => {
     params.delete('cam'); params.delete('room');
     setParam('scene', v);
+    leaveScene();
+    early();
     load();
   }));
 }

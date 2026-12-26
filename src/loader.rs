@@ -15,11 +15,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A scene built on the CPU, ready to install: the render world's GPU setup data, the viewer's configuration, and the
-/// glb that Bevy animates (its path and glTF scene).
+/// animation that Bevy plays.
 pub struct SceneBuild {
     pub init: SolverInit,
     pub cfg: ViewerConfig,
-    pub anim: Option<(String, Option<String>)>,
+    pub anim: Option<crate::gltf_anim::AnimBuild>,
 }
 
 /// The render world's scene: its generation, and its SolverInit until render.rs takes it to build the GPU state.
@@ -85,8 +85,8 @@ pub fn install(world: &mut World, b: SceneBuild) {
     CLAIMED.store(true, Ordering::Release);
     world.insert_resource(Controls::new(&b.cfg));
     world.insert_resource(b.cfg);
-    if let Some((path, scene)) = b.anim {
-        crate::gltf_anim::start(world, path, scene);
+    if let Some(a) = b.anim {
+        crate::gltf_anim::start(world, a);
     }
     let mut slot = world.resource::<SceneSlot>().0.lock().unwrap();
     slot.scene += 1;

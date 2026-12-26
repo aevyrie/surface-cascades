@@ -18,6 +18,23 @@ pub fn compiling() -> bool {
     js_sys::Reflect::get(&js_sys::global(), &"rcCompiling".into()).is_ok_and(|v| v.is_truthy())
 }
 
+/// The scene is gone: its pipelines that haven't started to compile go too, here (the registry's cache) and in the page.
+/// What has compiled the page keeps, and gives to a scene that asks for it again.
+pub fn forget_compiles() {
+    if compiling() {
+        shader_registry::forget();
+        if let Ok(f) = js_sys::Reflect::get(&js_sys::global(), &"rcForget".into()).and_then(|f| f.dyn_into::<js_sys::Function>()) {
+            let _ = f.call0(&wasm_bindgen::JsValue::NULL);
+        }
+    }
+}
+
+/// `f`'s result, or None as soon as `stale` holds when it would go on: `f` is dropped there.
+pub async fn unless<T>(stale: impl Fn() -> bool, f: impl std::future::Future<Output = T>) -> Option<T> {
+    let mut f = std::pin::pin!(f);
+    std::future::poll_fn(|cx| if stale() { std::task::Poll::Ready(None) } else { f.as_mut().poll(cx).map(Some) }).await
+}
+
 /// Tell the page whether frames can be drawn while pipelines compile (web/pipelines.js holds them otherwise).
 pub fn set_starting(on: bool) {
     let _ = js_sys::Reflect::set(&js_sys::global(), &"rcStarting".into(), &on.into());

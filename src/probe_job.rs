@@ -31,6 +31,10 @@ pub const SLICE_LEAST: f64 = 1.0;
 const SLICE_SHARE: f64 = 0.1;
 const SLICE_MOST: f64 = 4.0;
 
+/// Bytes of a finished batch's writes the web uploads per ms of the display's period: a queue write of much more can wait
+/// for the browser's GPU process.
+const UPLOAD_RATE: f64 = 28.0 * 1024.0;
+
 impl Default for Slice {
     fn default() -> Self {
         Self { period: 1e3 / 60.0, busy: 0.0, ms: SLICE_LEAST }
@@ -45,6 +49,11 @@ impl Slice {
         self.busy = busy.max(0.9 * self.busy + 0.1 * busy);
         let least = (SLICE_SHARE * interval).clamp(SLICE_LEAST, SLICE_MOST);
         self.ms = (0.5 * (self.period - self.busy)).clamp(least, SLICE_MOST);
+    }
+
+    /// How many bytes of a finished batch's writes this frame uploads (natively all).
+    pub fn upload(&self) -> usize {
+        if cfg!(target_arch = "wasm32") { (UPLOAD_RATE * self.period) as usize & !3 } else { usize::MAX }
     }
 }
 
@@ -70,6 +79,10 @@ pub struct Order {
 }
 
 pub type Edges = ([[f32; 4]; crate::solver::MAXST], [[f32; 4]; crate::solver::MAXST]);
+
+/// Changed cells of the index less than this apart are written as one run. A smaller gap uploads less in more copies, which
+/// are cheap on the web and not in D3D12.
+const CELL_GAP: usize = if cfg!(target_arch = "wasm32") { 64 } else { 1024 };
 
 /// What a job made: the ring updates' buffer writes, applied in the frame its first list runs, and the lists.
 #[derive(Default)]
@@ -113,10 +126,11 @@ pub struct Writes {
 }
 
 impl Writes {
-    fn put<T: bytemuck::Pod>(&mut self, dst: Dst, at: u64, v: &[T]) {
+    fn put<T: bytemuck::Pod>(&mut self, dst: Dst, at: u64, v: &[T]) -> std::ops::Range<usize> {
         let a = self.data.len();
         self.data.extend_from_slice(bytemuck::cast_slice(v));
         self.copies.push((dst, at, a..self.data.len()));
+        a..self.data.len()
     }
 }
 
@@ -314,11 +328,11 @@ impl State {
             }
             for r in runs_gap(&d[0], 256) {
                 let at = m.base as u64 + r.start as u64;
-                w.put(Dst::Pn, at * 16, &m.pos[r.clone()]);
-                w.put(Dst::Pn, (self.n_total as u64 + at) * 16, &m.nrm[r.clone()]);
-                w.put(Dst::Pos(e), r.start as u64 * 16, &m.pos[r]);
+                let pos = w.put(Dst::Pn, at * 16, &m.pos[r.clone()]);
+                w.copies.push((Dst::Pos(e), r.start as u64 * 16, pos));
+                w.put(Dst::Pn, (self.n_total as u64 + at) * 16, &m.nrm[r]);
             }
-            for r in runs_gap(&d[1], 1024) {
+            for r in runs_gap(&d[1], CELL_GAP) {
                 w.put(Dst::Index, (m.index_at as u64 + r.start as u64) * 4, &m.index[r]);
             }
             for r in runs_gap(&d[2], 64) {
@@ -430,7 +444,7 @@ pub mod tests {
             let w = &x.writes;
             assert_eq!(w.resets, [[3, 3 * 16 | 2 << 28], [5 | crate::solver::RESET_KEEP, 5 * 16 | 2 << 28]]);
             let at: Vec<(Dst, u64, usize)> = w.copies.iter().map(|(d, o, r)| (*d, *o, r.len())).collect();
-            assert_eq!(at, [(Dst::Pn, 48, 48), (Dst::Pn, 18 * 16, 48), (Dst::Pos(0), 48, 48), (Dst::Index, 109 * 4, 32 * 4), (Dst::Links, 3 * 64, 64)]);
+            assert_eq!(at, [(Dst::Pn, 48, 48), (Dst::Pos(0), 48, 48), (Dst::Pn, 18 * 16, 48), (Dst::Index, 109 * 4, 32 * 4), (Dst::Links, 3 * 64, 64)]);
         }
     }
 

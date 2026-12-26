@@ -1,20 +1,22 @@
-//! Animation of glTF scenes (scenes/gltf_scene.rs): Bevy loads the same .glb (bevy_gltf), plays all of its
+//! Animation of glTF scenes (scenes/gltf_scene.rs): Bevy loads the .glb's nodes and animations (`moving_parts`: no
+//! meshes, textures or cameras, which would be read and decoded for nothing) with bevy_gltf, plays all of its
 //! animation clips (AnimationGraph + AnimationPlayer) paused at the frame time, and the movers and the camera take
 //! their poses from the animated nodes' global transforms, and skinned meshes their joint matrices. The poses go into the frame state with the time they
 //! were posed at (FrameState::poses, anim_camera), so a rendered frame takes them from its own snapshot: every pass
-//! of the frame sees the same poses, those of the frame's time. Nothing of the spawned glTF scene is drawn by Bevy: its
-//! cameras are deactivated, and surface-rc renders the scene itself. A scene switch (loader.rs) ends the animation
+//! of the frame sees the same poses, those of the frame's time. A scene switch (loader.rs) ends the animation
 //! (`stop`: the spawned scene and the glb's assets go) and starts the next scene's (`start`).
 
 use crate::scenes::gltf_scene;
 use crate::state::SharedFrame;
 use bevy::animation::graph::{AnimationGraph, AnimationGraphHandle, AnimationNodeIndex};
 use bevy::animation::{AnimationClip, AnimationPlayer};
-use bevy::asset::RenderAssetUsages;
-use bevy::gltf::{Gltf, GltfLoaderSettings};
+use bevy::asset::io::embedded::EmbeddedAssetRegistry;
+use bevy::gltf::Gltf;
 use bevy::math::{Mat3, Mat4};
 use bevy::prelude::*;
 use bevy::world_serialization::WorldAssetRoot;
+use serde_json::Value;
+use std::path::Path;
 
 /// The systems; a scene's animation runs while its `Anim` exists (`start`, `stop`).
 pub struct GltfAnimPlugin;
@@ -23,9 +25,18 @@ pub struct GltfAnimPlugin;
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AnimPoses;
 
+/// A scene's animation, ready to play.
+pub struct AnimBuild {
+    /// the .glb, relative to the repository root (assets/scenes/<x>.glb)
+    pub path: String,
+    /// its nodes and animations (`moving_parts`)
+    pub glb: Vec<u8>,
+    /// the glTF scene of it to play, by name (None: its default scene)
+    pub scene: Option<String>,
+}
+
 #[derive(Resource)]
 struct Anim {
-    /// the .glb, relative to the repository root (assets/scenes/<x>.glb)
     path: String,
     /// the glTF scene of it that is spawned, by name (None: its default scene)
     scene: Option<String>,
@@ -44,13 +55,72 @@ impl Plugin for GltfAnimPlugin {
         app.add_systems(Update, load.run_if(on))
             // after Update, where the viewer sets the frame's time
             .add_systems(PostUpdate, drive.before(bevy::app::AnimationSystems).run_if(on))
-            .add_systems(PostUpdate, (no_cameras, read_poses.in_set(AnimPoses).run_if(on)).after(TransformSystems::Propagate));
+            .add_systems(PostUpdate, read_poses.in_set(AnimPoses).run_if(on).after(TransformSystems::Propagate));
     }
 }
 
-/// Play the glb's animation (`path`: the .glb, relative to the repository root; `scene`: its glTF scene, None: the
-/// default one) for the scene that gltf_scene has loaded.
-pub fn start(world: &mut World, path: String, scene: Option<String>) {
+/// The glb `raw` with its scenes, nodes and animations alone. Errors name what is malformed.
+pub fn moving_parts(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let glb = gltf::binary::Glb::from_slice(raw).map_err(|e| e.to_string())?;
+    let bin = glb.bin.as_deref().unwrap_or(&[]);
+    let old: Value = serde_json::from_slice(&glb.json).map_err(|e| e.to_string())?;
+    let mut new = serde_json::Map::new();
+    for k in ["asset", "scene", "scenes", "nodes", "animations"] {
+        if let Some(v) = old.get(k) {
+            new.insert(k.into(), v.clone());
+        }
+    }
+    for n in new.get_mut("nodes").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+        n.retain(|k, _| !matches!(k.as_str(), "mesh" | "skin" | "camera" | "weights" | "extensions"));
+    }
+    // the accessors that the clips read, their bytes one after another
+    let (mut accessors, mut views, mut bytes) = (vec![], vec![], vec![]);
+    let mut at = std::collections::HashMap::new();
+    for a in new.get_mut("animations").and_then(Value::as_array_mut).into_iter().flatten() {
+        // (morph weights belong to meshes)
+        if let Some(c) = a["channels"].as_array_mut() {
+            c.retain(|c| c["target"]["path"] != "weights");
+        }
+        for s in a["samplers"].as_array_mut().into_iter().flatten() {
+            for k in ["input", "output"] {
+                let i = s[k].as_u64().ok_or("an animation sampler without its accessors")?;
+                let n = match at.get(&i) {
+                    Some(&n) => n,
+                    None => {
+                        let mut acc = old["accessors"][i as usize].clone();
+                        for p in ["", "/sparse/indices", "/sparse/values"] {
+                            let Some(v) = acc.pointer_mut(p).and_then(|o| o.get_mut("bufferView")) else { continue };
+                            let mut view = old["bufferViews"][v.as_u64().unwrap_or(u64::MAX) as usize].clone();
+                            let (o, n) = (view["byteOffset"].as_u64().unwrap_or(0) as usize, view["byteLength"].as_u64().unwrap_or(0) as usize);
+                            let part = bin.get(o..o + n).filter(|_| view["buffer"] == 0).ok_or("an animation outside the glb's own buffer")?;
+                            view["byteOffset"] = bytes.len().into();
+                            bytes.extend_from_slice(part);
+                            bytes.resize(bytes.len().next_multiple_of(4), 0);
+                            *v = views.len().into();
+                            views.push(view);
+                        }
+                        accessors.push(acc);
+                        at.insert(i, accessors.len() - 1);
+                        accessors.len() - 1
+                    }
+                };
+                s[k] = n.into();
+            }
+        }
+    }
+    if !bytes.is_empty() {
+        new.insert("buffers".into(), serde_json::json!([{ "byteLength": bytes.len() }]));
+        new.insert("bufferViews".into(), views.into());
+        new.insert("accessors".into(), accessors.into());
+    }
+    let json = serde_json::to_vec(&new).map_err(|e| e.to_string())?;
+    let header = gltf::binary::Header { magic: *b"glTF", version: 2, length: 0 };
+    gltf::binary::Glb { header, json: json.into(), bin: (!bytes.is_empty()).then(|| bytes.into()) }.to_vec().map_err(|e| e.to_string())
+}
+
+/// Play the animation for the scene that gltf_scene has loaded.
+pub fn start(world: &mut World, AnimBuild { path, glb, scene }: AnimBuild) {
+    world.resource::<EmbeddedAssetRegistry>().insert_asset(path.clone().into(), Path::new(&path), glb);
     world.insert_resource(Anim {
         path,
         scene,
@@ -77,19 +147,7 @@ fn load(mut a: ResMut<Anim>, server: Res<AssetServer>, gltfs: Res<Assets<Gltf>>,
         return;
     }
     let Some(h) = a.gltf.clone() else {
-        // the asset root is the repository's assets/ (main.rs AssetPlugin)
-        let rel = a.path.strip_prefix("assets/").unwrap_or(&a.path).to_string();
-        // only its nodes and animation are used: none of its meshes, materials or textures goes to the GPU
-        a.gltf = Some(
-            server
-                .load_builder()
-                .with_settings(|s: &mut GltfLoaderSettings| {
-                    s.load_meshes = RenderAssetUsages::empty();
-                    s.load_materials = RenderAssetUsages::empty();
-                    s.load_lights = false;
-                })
-                .load(rel),
-        );
+        a.gltf = Some(server.load(format!("embedded://{}", a.path)));
         return;
     };
     let Some(g) = gltfs.get(&h) else { return };
@@ -118,13 +176,6 @@ fn drive(a: Res<Anim>, frame: Res<SharedFrame>, clips: Res<Assets<AnimationClip>
     }
 }
 
-/// the glTF's cameras are only read, never rendered by Bevy
-fn no_cameras(mut cams: Query<&mut Camera, (Added<Camera>, With<Name>)>) {
-    for mut c in &mut cams {
-        c.is_active = false;
-    }
-}
-
 /// the movers', the skin joints' and the animated camera's poses at the frame's time into the frame state (the rest
 /// pose of a mover or joint whose node isn't spawned yet)
 fn read_poses(a: Res<Anim>, frame: Res<SharedFrame>, nodes: Query<(&Name, &GlobalTransform)>) {
@@ -148,4 +199,29 @@ fn read_poses(a: Res<Anim>, frame: Res<SharedFrame>, nodes: Query<(&Name, &Globa
     // every joint or none: skin_matrices falls back to the rest pose for all of them
     f.joints = joints.into_iter().collect::<Option<Vec<Mat4>>>().unwrap_or_default();
     f.anim_camera = camera;
+}
+
+#[cfg(test)]
+mod tests {
+    /// Of a scene's glb the animation keeps every node, by index and name, and every clip's keys, and no mesh or image.
+    #[test]
+    fn moving_parts_keep_nodes_and_clips() {
+        let keys = |g: &gltf::Gltf| -> Vec<Vec<f32>> {
+            let read = |a: gltf::Accessor| -> Vec<f32> {
+                let v = a.view().unwrap();
+                let n = a.count() * a.dimensions().multiplicity() * 4;
+                let at = v.offset() + a.offset();
+                g.blob.as_ref().unwrap()[at..at + n].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+            };
+            g.animations().flat_map(|a| a.samplers().flat_map(|s| [read(s.input()), read(s.output())]).collect::<Vec<_>>()).collect()
+        };
+        for f in ["tokyo", "street", "character"] {
+            let raw = std::fs::read(format!("{}/assets/scenes/{f}.glb", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            let (a, b) = (gltf::Gltf::from_slice(&raw).unwrap(), gltf::Gltf::from_slice(&super::moving_parts(&raw).unwrap()).unwrap());
+            let nodes = |g: &gltf::Gltf| g.nodes().map(|n| (n.name().map(String::from), n.transform().matrix(), n.children().map(|c| c.index()).collect::<Vec<_>>())).collect::<Vec<_>>();
+            assert_eq!(nodes(&a), nodes(&b), "{f}");
+            assert_eq!(keys(&a), keys(&b), "{f}");
+            assert!(b.meshes().len() == 0 && b.images().len() == 0, "{f}");
+        }
+    }
 }
