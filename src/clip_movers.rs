@@ -2,13 +2,13 @@
 //! with a slot in a pool of their own, whose distances the GPU composites anew when one of its movers moved
 //! (clip_composite.wgsl `movers`). Every other page reads EMPTY: no mover within the cap. The composite writes the
 //! pool's texels itself, all bricks in one dispatch, so what a frame costs hardly grows with their number, and the
-//! pool's size bounds it: slots go to the coarsest level's bricks first, then within a level to those nearest the
-//! view, and a brick left without one reads CLIP_UNFILLED (the next coarser level answers).
+//! pool's size bounds it: slots go in the brick cache's order (clipmap.rs `rank`), and a brick left without one
+//! reads CLIP_UNFILLED (the next coarser level answers).
 
 use bevy::math::{IVec3, Vec3};
 use rayon::prelude::*;
 
-use crate::clipmap::{brick_box, brick_centre, page_index, score, ClipView, CAP, CLIP_UNFILLED, EMPTY, NB, NO_SLOT};
+use crate::clipmap::{brick_box, brick_centre, page_index, rank, CAP, CLIP_UNFILLED, EMPTY, NB, NO_SLOT};
 use crate::lod::MovedPose;
 
 /// slots along the pool's x and y (sdf_clip.wgsl MV_XY), and its layers of them
@@ -72,7 +72,7 @@ impl MoverBricks {
     /// The movers' bricks at this frame's poses, `levels` being each level's voxel and window origin: `set` takes the
     /// page words that may have changed (level, page, word), and `jobs` the bricks to composite: those with a mover
     /// that moved, came near or left, and those new to their slot (all of them where the last jobs were not run).
-    pub fn update(&mut self, levels: &[(f32, IVec3)], movers: &[Option<Rigid>], view: &ClipView, mut set: impl FnMut(usize, usize, u32)) {
+    pub fn update(&mut self, levels: &[(f32, IVec3)], movers: &[Option<Rigid>], eye: Vec3, mut set: impl FnMut(usize, usize, u32)) {
         let windows = !self.at.iter().copied().eq(levels.iter().map(|l| l.1));
         let redo = !self.jobs.is_empty();
         self.near.resize(movers.len(), vec![]);
@@ -109,12 +109,11 @@ impl MoverBricks {
         let mut order: Vec<u32> = (0..new.len() as u32).collect();
         let mut keep = vec![true; new.len()];
         if new.len() > MV_SLOTS {
-            let rank = |i: u32| {
+            let place = |i: u32| {
                 let n = &new[i as usize];
-                let h = levels[n.li].0;
-                (levels.len() - n.li, score(view, brick_centre(n.b, h), 4.0 * 3f32.sqrt() * h).to_bits(), i)
+                (rank(eye, levels.len(), n.li, levels[n.li].0, n.b), i)
             };
-            order.select_nth_unstable_by_key(MV_SLOTS, |&i| rank(i));
+            order.select_nth_unstable_by_key(MV_SLOTS, |&i| place(i));
             order[MV_SLOTS..].iter().for_each(|&i| keep[i as usize] = false);
         }
         // a brick that stays keeps its slot, with what it holds if its movers are the same and stood still
@@ -228,7 +227,7 @@ mod tests {
         let mut words = vec![vec![EMPTY; (NB * NB * NB) as usize]; 2];
         // per slot: what its last job composited
         let mut held: HashMap<u32, (usize, IVec3, Vec<(usize, [f32; 3])>)> = Default::default();
-        let view = ClipView { eye: Vec3::ZERO, planes: None };
+        let eye = Vec3::ZERO;
         let mut last: Vec<Option<[f32; 3]>> = vec![None; 3];
         let mut composited = vec![];
         for t in 0..60 {
@@ -241,7 +240,7 @@ mod tests {
             ];
             let movers: Vec<Option<Rigid>> = poses.iter().zip(&last).enumerate().map(|(k, (p, l))| p.map(|at| Rigid { inst: 10 + k, at, moved: *l != Some(at.c) })).collect();
             last = poses.iter().map(|p| p.map(|p| p.c)).collect();
-            mb.update(&levels, &movers, &view, |li, e, w| words[li][e] = w);
+            mb.update(&levels, &movers, eye, |li, e, w| words[li][e] = w);
             if t % 11 == 3 {
                 continue; // the composite did not run
             }
@@ -265,23 +264,23 @@ mod tests {
             }
             assert_eq!(slots, mb.used(), "frame {t}");
             composited.push(slots);
-            mb.update(&levels, &movers.iter().map(|m| m.map(|m| Rigid { moved: false, ..m })).collect::<Vec<_>>(), &view, |_, _, _| panic!("a still frame writes pages"));
+            mb.update(&levels, &movers.iter().map(|m| m.map(|m| Rigid { moved: false, ..m })).collect::<Vec<_>>(), eye, |_, _, _| panic!("a still frame writes pages"));
             assert!(mb.jobs.is_empty());
         }
         assert!(composited.iter().all(|&n| n > 100), "{composited:?}");
     }
 
-    /// More bricks than slots: the coarser level has all of its own, the finer one those nearest the view, the others
+    /// More bricks than slots: the coarser level has all of its own, the finer one those nearest the eye, the others
     /// read CLIP_UNFILLED; as the mover goes on, none is held twice or lost.
     #[test]
     fn slots_run_out_at_the_finest_level_first() {
         let mut mb = MoverBricks::new(2);
         let mut words = vec![vec![EMPTY; (NB * NB * NB) as usize]; 2];
         let o = IVec3::splat(-NB / 2);
-        let (levels, view) = ([(0.05, o), (0.1, o)], ClipView { eye: Vec3::new(-9.0, 0.0, 0.0), planes: None });
+        let (levels, eye) = ([(0.05, o), (0.1, o)], Vec3::new(-9.0, 0.0, 0.0));
         for t in 0..4 {
             let m = Rigid { inst: 0, at: at(Vec3::new(0.3 * t as f32, 0.0, 0.0), Vec3::splat(4.0)), moved: true };
-            mb.update(&levels, &[Some(m)], &view, |li, e, w| words[li][e] = w);
+            mb.update(&levels, &[Some(m)], eye, |li, e, w| words[li][e] = w);
             mb.jobs.clear();
             let n = |li: usize, f: fn(u32) -> bool| words[li].iter().filter(|&&w| f(w)).count();
             assert_eq!(n(1, |w| w == CLIP_UNFILLED), 0);
@@ -292,7 +291,7 @@ mod tests {
             assert_eq!((slots.len(), mb.used()), (MV_SLOTS, MV_SLOTS));
             let far = |f: fn(u32) -> bool| -> Vec<f32> {
                 let bricks = (0..NB * NB * NB).map(|i| o + IVec3::new(i % NB, i / NB % NB, i / (NB * NB)));
-                bricks.filter(|&b| f(words[0][page_index(b)])).map(|b| (brick_centre(b, 0.05) - view.eye).length()).collect()
+                bricks.filter(|&b| f(words[0][page_index(b)])).map(|b| (brick_centre(b, 0.05) - eye).length()).collect()
             };
             let (held, waiting) = (far(|w| w < NO_SLOT), far(|w| w == CLIP_UNFILLED));
             assert!(held.into_iter().fold(0.0, f32::max) <= waiting.into_iter().fold(f32::MAX, f32::min) + 1e-4);

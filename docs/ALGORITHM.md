@@ -68,15 +68,18 @@ The bricks that need a slot (those within the band of a surface) share a brick c
 material ids at 8 bits each (RG8, filtered in hardware). A brick that a window takes in drops the one it replaces at
 once, slots included; until it is filled and given a slot its page reads unfilled, and every lookup there takes
 the next coarser level, whose window holds the point too, so a lookup always meets a filled brick (the coarsest
-level's are filled on the frame they enter). Slots go to the waiting bricks coarsest level first, and within a
-level in order of their distance from the view frustum (0 inside it); with none free, a brick takes the slot of the
-resident brick that comes last in that order (the finest level's farthest), if that comes after it. Interactive
-frames spread that search over 16 frames and the exchange it finds over the next ones, 256 slots a frame at most, and
-move one level's window a frame; other runs do it whole each frame. Lowering the cap
-evicts the same way, and a coarse level's detail is never given up for a finer one's. Primary visibility is
-exact: the raster G-buffer for meshes, moving ones drawn from their own triangles at the current pose, skinned ones
-skinned in the vertex stage (analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A pixel's surface point
-and shading normal are the mesh's: its position and interpolated vertex normal.
+level's are filled on the frame they enter). Slots go to the waiting bricks in an order (`rank`): the coarsest
+level's first, which every place falls back on, then all others by their distance from the eye, counted in voxels of
+their own level. A cache too small for all of them thus ends each level's detail at the same number of its voxels
+from the eye, where a voxel has about the same size on the screen, and a brick always comes after the coarser one
+around it. The view's direction plays no part: what casts a shadow or bounces light into the view is as often
+outside it. With none free, a brick takes the slot of the resident brick that comes last in that order, if that
+comes after it. Interactive frames spread that search over 16 frames and the exchange it finds over the next ones,
+256 slots a frame at most, and move one level's window a frame; other runs do it whole each frame. Lowering the cap
+evicts the same way: a place gives up its finest detail first. Primary visibility is exact: the raster G-buffer for
+meshes, moving ones drawn from their own triangles at the current pose, skinned ones skinned in the vertex stage
+(analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A
+pixel's surface point and shading normal are the mesh's: its position and interpolated vertex normal.
 
 - **E1, SDF approximation.** Hits and normals are off by O(h). Gaps narrower than about 2h close. An open
   surface's back side is 1.75 voxels thicker than it is: its occlusion reaches that far behind it and, behind its
@@ -373,7 +376,7 @@ distance cap of a mover's box have slots in a pool of the movers' own, and a bri
 their distance by the cap. When a mover moves, the CPU lists the bricks it is near now, and one compute dispatch writes
 their distances from the movers' fields straight into the pool (RGBA8, a format WebGPU lets shaders write), so a frame
 costs one command however many bricks change; bricks whose movers all stand still keep theirs. The pool's 8192 slots
-bound that cost: they go to the coarsest level first, then to the bricks nearest the view, and a brick left without
+bound that cost: they go in the brick cache's order, and a brick left without
 one takes the next coarser level.
 
 **Skinned meshes** (glTF skins, `skin.rs`) are drawn and lit, but take no part in the light transport. The raster

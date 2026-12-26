@@ -9,7 +9,7 @@
 //! the brick pool (9³ voxels: the brick and its neighbours' first layer, so a trilinear read stays in the slot, at 8
 //! bits each: the distance over its cap and the material id). Every other page holds the union's distance at the
 //! brick's centre, a bound for the whole brick (1-Lipschitz). The pool is a cache of fixed memory (`Clip::fill`):
-//! slots go to the coarsest level's bricks first, then to those nearest the view frustum, and a brick without one
+//! slots go to the coarsest level's bricks first, then to those nearest the eye (`rank`), and a brick without one
 //! (not filled yet, or evicted) reads CLIP_UNFILLED, where lookups take the next coarser level.
 //! Each level also has a dense grid of the static distance at every fourth voxel (DENSE³ samples over the window,
 //! two per brick axis, with no indirection): rays read it with the brick's page, and step on its trilinear read,
@@ -243,8 +243,9 @@ struct Want {
     light: bool,
 }
 
-/// The view the cache ranks bricks by (FieldGpu::prepare): the eye and the outward unit normals and offsets of the
-/// frustum's side planes and of the plane through the eye facing back (n · p + d > 0 outside); none: the eye alone.
+/// The view the clipmap serves (FieldGpu::prepare): the eye, which the cache ranks bricks by, and the outward unit
+/// normals and offsets of the frustum's side planes and of the plane through the eye facing back (n · p + d > 0
+/// outside); none: the eye alone.
 #[derive(Clone, Copy, PartialEq)]
 pub struct ClipView {
     pub eye: Vec3,
@@ -272,13 +273,27 @@ impl ClipView {
     }
 }
 
-/// A brick's place in the cache's order within its level: from the view frustum to its centre c, less r (0 inside).
+/// From the view frustum to a sphere about c (0 inside).
 pub fn score(v: &ClipView, c: Vec3, r: f32) -> f32 {
     let d = match &v.planes {
         Some(ps) => ps.iter().map(|(n, d)| n.dot(c) + d).fold(f32::MIN, f32::max),
         None => (c - v.eye).length(),
     };
     (d - r).max(0.0)
+}
+
+/// A brick's place in the cache's order (lower first to fill, higher first to evict), of nl levels: the coarsest level's
+/// first, which every place falls back on; then by the distance from the eye in voxels of the brick's level. So a cache
+/// too small for all of them ends every level's detail at the same number of its voxels from the eye, where a voxel has
+/// about the same size on the screen, whichever way the view looks: what casts a shadow or bounces light into it is as
+/// often outside. The brick a level up that holds a brick comes before it (half as many voxels away or fewer), so
+/// detail is only ever given up from the finest level down.
+pub fn rank(eye: Vec3, nl: usize, li: usize, h: f32, b: IVec3) -> u64 {
+    // (half a voxel wider than the brick, so that a coarser brick's sphere holds those of the bricks inside it)
+    let (c, r) = (brick_centre(b, h), 4.5 * 3f32.sqrt() * h);
+    let far = ((c - eye).length() - r).max(0.0) / h;
+    let up = nl - 1 - li;
+    ((up > 0) as u64) << 40 | (far.to_bits() as u64) << 8 | up as u64
 }
 
 /// A block (clip_static.rs `Block`) with bricks a scroll took in, waiting for its turn: coarse levels first, each
@@ -339,7 +354,7 @@ struct Clip {
     owner: Vec<u32>,
     slot_b: Vec<IVec3>,
     /// the view of the last fill, whether something changed since (Clip::fill), and the bricks it left waiting
-    fill_view: Option<ClipView>,
+    fill_eye: Option<Vec3>,
     fill_stale: bool,
     n_waiting: usize,
     search: Search,
@@ -549,7 +564,7 @@ impl FieldGpu {
                 cap,
                 owner: vec![NO_OWNER; slots as usize],
                 slot_b: vec![IVec3::ZERO; slots as usize],
-                fill_view: None,
+                fill_eye: None,
                 fill_stale: true,
                 n_waiting: 0,
                 search: Default::default(),
@@ -585,7 +600,7 @@ impl FieldGpu {
             // initial poses and every brick around the start camera
             s.prepare(device, queue, &SceneTime { time_ms: 0.0, light_on: true, poses: vec![], joints: vec![] }, ClipView { eye: cfg.cam0, planes: None }, true, None);
             let (pages, used, cap) = s.clip_mem_mb().unwrap();
-            println!("SDF clipmap memory: page table {pages:.1} MB, brick pool {used:.1} of {cap:.1} MB in use ({})", s.last);
+            println!("SDF clipmap memory: page table {pages:.1} MB, brick pool {used:.1} of {cap:.1} MB in use ({}; by level {})", s.last, s.clip.as_ref().unwrap().by_level());
             println!("{}; CPU {:.1} MB of pages decoded", s.fpool.as_ref().unwrap().report(), s.lib.as_ref().unwrap().cache_bytes() as f32 / 1048576.0);
         } else {
             s.lib = Some(lib);
@@ -598,7 +613,7 @@ impl FieldGpu {
     }
 
     /// Per frame, before the solver: mesh-mover poses and the movers' bricks; the clipmap's window scrolls, the bricks to
-    /// composite, and the brick cache's slots (`fill`, ranked by `view`). `budget_us`: the frame's CPU budget for the
+    /// composite, and the brick cache's slots (`fill`, ranked from its eye). `budget_us`: the frame's CPU budget for the
     /// work a move brings in (solver::FRAME_CPU_MS): the bricks scrolls took in are filled over the next frames
     /// (`fill_pending`; until then the coarser levels answer there), and the cache's slots are searched and exchanged
     /// over frames (`fill_some`). None: every brick on the frame it enters, every slot the cap allows filled.
@@ -709,13 +724,13 @@ impl FieldGpu {
             if let Some(mb) = clip.movers.as_mut() {
                 let rigid: Vec<Option<Rigid>> = self.movers.iter().zip(&moved).map(|(m, &moved)| m.at.filter(|_| m.on).map(|at| Rigid { inst: m.inst, at, moved })).collect();
                 let lv: Vec<(f32, IVec3)> = clip.levels.iter().map(|l| (l.h, l.o.unwrap())).collect();
-                mb.update(&lv, &rigid, &view, |li, e, w| {
+                mb.update(&lv, &rigid, view.eye, |li, e, w| {
                     clip.levels[li].set_word(1, e as u32, w);
                 });
             }
             mark(&mut ph, 3);
-            // the cache: slots to the waiting bricks, coarsest level first, then nearest the view
-            let (n_band, waiting) = if wait { clip.fill_some(&view) } else { clip.fill(&view) };
+            // the cache: slots to the waiting bricks, in the order of `rank`
+            let (n_band, waiting) = if wait { clip.fill_some(view.eye) } else { clip.fill(view.eye) };
             mark(&mut ph, 4);
             for (li, lv) in clip.levels.iter_mut().enumerate() {
                 let o = lv.o.unwrap();
@@ -792,12 +807,13 @@ impl FieldGpu {
                     clip.slowest = ph;
                 }
                 clip.phases.iter_mut().zip(ph).for_each(|(a, v)| *a += v);
+                let levels = if clip.stats.0 + 1 == STATS_FRAMES { clip.by_level() } else { String::new() };
                 let st = &mut clip.stats;
                 *st = (st.0 + 1, st.1 + ms, st.2.max(ms), st.3 + n_dirty, st.4 + n_band, st.5 + n_mv);
                 if st.0 == STATS_FRAMES {
                     let n = st.0 as f64;
                     println!(
-                        "SDF clipmap updates: {} frames, cpu {:.2} ms avg ({}; {:.2} max: {}), {:.0} bricks dirty, {:.0} slots filled and {:.0} movers' bricks composited a frame, {} evicted, {used} slots in use{over}",
+                        "SDF clipmap updates: {} frames, cpu {:.2} ms avg ({}; {:.2} max: {}), {:.0} bricks dirty, {:.0} slots filled and {:.0} movers' bricks composited a frame, {} evicted, {used} slots in use{over}, by level {}",
                         st.0,
                         st.1 / n,
                         PHASES.iter().zip(clip.phases).map(|(p, v)| format!("{p} {:.2}", v / n)).collect::<Vec<_>>().join(", "),
@@ -806,7 +822,8 @@ impl FieldGpu {
                         st.3 as f64 / n,
                         st.4 as f64 / n,
                         st.5 as f64 / n,
-                        clip.evicted
+                        clip.evicted,
+                        levels
                     );
                     *st = (0, 0.0, 0.0, 0, 0, 0);
                     clip.evicted = 0;
@@ -1020,24 +1037,27 @@ impl Clip {
         self.lists.extend_from_slice(list);
     }
 
-    /// A slot owner's rank (lower first to fill, higher first to evict): the coarsest level first, then within a level
-    /// the brick's distance from the view frustum (`score`, its bits ordering as the non-negative floats do).
-    fn rank(&self, view: &ClipView, li: usize, b: IVec3) -> u64 {
-        let h = self.levels[li].h;
-        let tier = (self.levels.len() - 1 - li) as u64;
-        tier << 32 | score(view, brick_centre(b, h), 4.0 * 3f32.sqrt() * h).to_bits() as u64
+    /// Brick b of level li's `rank`.
+    fn rank(&self, eye: Vec3, li: usize, b: IVec3) -> u64 {
+        rank(eye, self.levels.len(), li, self.levels[li].h, b)
+    }
+
+    /// Per level, the finest first: the bricks with a slot of those that need one.
+    fn by_level(&self) -> String {
+        let of = |lv: &Level| format!("{}/{}", lv.want.keys().filter(|&&e| lv.page[e as usize] & NO_SLOT == 0).count(), lv.want.len());
+        self.levels.iter().map(of).collect::<Vec<_>>().join(" ")
     }
 
     /// `fill` with a budget: a search over SEARCH_PARTS frames, each ranking a part of the pages and of the slots and
     /// keeping the waiting bricks of the lowest rank and the residents of the highest; the frames after its end exchange
     /// them, FILL_PER_FRAME a frame, while the next one runs. Returns the slots filled and the bricks last found waiting.
-    fn fill_some(&mut self, view: &ClipView) -> (usize, usize) {
-        if self.search.part == SEARCH_PARTS && (self.fill_stale || self.n_waiting > 0 && self.fill_view != Some(*view) || self.search.more && self.search.next.0.is_empty()) {
+    fn fill_some(&mut self, eye: Vec3) -> (usize, usize) {
+        if self.search.part == SEARCH_PARTS && (self.fill_stale || self.n_waiting > 0 && self.fill_eye != Some(eye) || self.search.more && self.search.next.0.is_empty()) {
             self.search.part = 0;
             self.search.waiting = 0;
             self.search.more = false;
             self.fill_stale = false;
-            self.fill_view = Some(*view);
+            self.fill_eye = Some(eye);
         }
         if self.search.part < SEARCH_PARTS {
             let i = self.search.part;
@@ -1048,7 +1068,7 @@ impl Clip {
                 let (li, e) = (k / n3, k % n3);
                 let lv = &self.levels[li];
                 if lv.page[e] == CLIP_UNFILLED && !lv.pend[e] {
-                    wait.push((self.rank(view, li, lv.brick(e as u32)), owner_word(li, e as u32)));
+                    wait.push((self.rank(eye, li, lv.brick(e as u32)), owner_word(li, e as u32)));
                 }
             }
             self.search.waiting += wait.len();
@@ -1059,7 +1079,7 @@ impl Clip {
             }
             let mut held: Vec<(u64, u32)> = vec![];
             if self.free.len() < SEARCH_PARTS * SEARCH_KEEP {
-                held.extend(part(self.cap as usize).filter(|&s| self.owner[s] != NO_OWNER).map(|s| (self.rank(view, (self.owner[s] >> 28) as usize, self.slot_b[s]), s as u32)));
+                held.extend(part(self.cap as usize).filter(|&s| self.owner[s] != NO_OWNER).map(|s| (self.rank(eye, (self.owner[s] >> 28) as usize, self.slot_b[s]), s as u32)));
                 if held.len() > SEARCH_KEEP {
                     let keep = held.len() - SEARCH_KEEP;
                     held.select_nth_unstable(keep);
@@ -1092,7 +1112,7 @@ impl Clip {
                 let (vr, s) = self.search.next.1.pop()?;
                 // (the slot may have another brick by now)
                 let o = self.owner[s as usize];
-                let now = if o == NO_OWNER { 0 } else { self.rank(view, (o >> 28) as usize, self.slot_b[s as usize]) };
+                let now = if o == NO_OWNER { 0 } else { self.rank(eye, (o >> 28) as usize, self.slot_b[s as usize]) };
                 (vr.min(now) > r).then(|| {
                     self.evict(s);
                     s
@@ -1124,19 +1144,19 @@ impl Clip {
 
     /// The brick cache: slots to the bricks waiting for one (wants whose page reads CLIP_UNFILLED) in rank order; with
     /// no slot free a brick takes the slot of the resident brick of the highest rank, if that is higher than its own.
-    /// It runs when the view, the waiting bricks, the free slots or the cap changed. Returns the slots filled and the
+    /// It runs when the eye, the waiting bricks, the free slots or the cap changed. Returns the slots filled and the
     /// bricks still waiting.
-    fn fill(&mut self, view: &ClipView) -> (usize, usize) {
-        if !self.fill_stale && (self.n_waiting == 0 || self.fill_view == Some(*view)) {
+    fn fill(&mut self, eye: Vec3) -> (usize, usize) {
+        if !self.fill_stale && (self.n_waiting == 0 || self.fill_eye == Some(eye)) {
             return (0, self.n_waiting);
         }
-        self.fill_view = Some(*view);
+        self.fill_eye = Some(eye);
         let mut wait: Vec<(usize, u32, IVec3)> = vec![];
         for (li, lv) in self.levels.iter().enumerate() {
             wait.extend(lv.want.iter().filter(|(e, _)| lv.page[**e as usize] == CLIP_UNFILLED).map(|(&e, w)| (li, e, w.b)));
         }
         // the waiting, in rank order
-        let mut cand: Vec<(u64, usize)> = wait.par_iter().enumerate().map(|(i, c)| (self.rank(view, c.0, c.2), i)).collect();
+        let mut cand: Vec<(u64, usize)> = wait.par_iter().enumerate().map(|(i, c)| (self.rank(eye, c.0, c.2), i)).collect();
         cand.par_sort_unstable();
         // the residents of the highest rank, as many as the slots short, highest first
         let short = cand.len().saturating_sub(self.free.len());
@@ -1145,7 +1165,7 @@ impl Clip {
             victims = (0..self.cap)
                 .into_par_iter()
                 .filter(|&s| self.owner[s as usize] != NO_OWNER)
-                .map(|s| (self.rank(view, (self.owner[s as usize] >> 28) as usize, self.slot_b[s as usize]), s))
+                .map(|s| (self.rank(eye, (self.owner[s as usize] >> 28) as usize, self.slot_b[s as usize]), s))
                 .collect();
             let by_desc = |a: &(u64, u32), b: &(u64, u32)| b.cmp(a);
             if short < victims.len() {
@@ -1423,6 +1443,22 @@ fn tex3d_desc(label: &str, dims: [u32; 3], format: wgpu::TextureFormat, extra: w
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The coarsest level's bricks come first in the cache's order, and every other brick comes after the one a level up
+    /// that holds it, wherever the eye: a place never has a finer brick and lacks a coarser one.
+    #[test]
+    fn a_brick_ranks_after_the_coarser_one_around_it() {
+        let nl = 5;
+        for k in 0..20000i32 {
+            let r = |i: i32| ((k * 7 + i) as f32 * 0.754877).fract() * 2.0 - 1.0;
+            let eye = 40.0 * Vec3::new(r(0), r(1), r(2));
+            let (li, h) = ((k % 4) as usize, 0.04 * 2f32.powi(k % 4));
+            let b = (20.0 * Vec3::new(r(6), r(2), r(4)) * (0.1 + (k % 11) as f32)).as_ivec3();
+            let up = b.div_euclid(IVec3::splat(2));
+            assert!(rank(eye, nl, li + 1, 2.0 * h, up) < rank(eye, nl, li, h, b), "eye {eye} level {li} brick {b}");
+            assert!(rank(eye, nl, nl - 1, 0.64, 9 * b) < rank(eye, nl, li, h, b));
+        }
+    }
 
     /// The boxes a frame uploads bring the texture (laid out as the store) to the samples as they stand, also where the
     /// window's rows wrap around, and hold whole blocks: those with a brick written.
