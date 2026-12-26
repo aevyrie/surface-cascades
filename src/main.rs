@@ -518,7 +518,8 @@ async fn web_record(query: &str) -> Result<(), String> {
     let adapter = instance.request_adapter(&Default::default()).await.map_err(|e| e.to_string())?;
     let limits = adapter.limits().or_worse_values_from(&device_limits());
     let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() }).await.map_err(|e| e.to_string())?;
-    render::passes(&device, &queue, &b.init, &viewer::Controls::new(&b.cfg).frame_key(&b.cfg));
+    let f = viewer::Controls::new(&b.cfg).frame_key(&b.cfg);
+    render::passes(&device, &queue, b.init, &f);
     Ok(())
 }
 

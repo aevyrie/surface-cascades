@@ -119,6 +119,14 @@ fn refl_key(refl: u8) -> u8 {
     if refl == 0 { 3 } else { refl }
 }
 
+/// What the path-traced reference is built from (`ViewPasses::select_reference`).
+pub struct RefInit {
+    pub opts: crate::reference::RefOpts,
+    pub diag: f32,
+    pub scene: crate::reference::RefScene,
+    pub raster: Option<RasterData>,
+}
+
 pub struct ViewPasses {
     /// the picture while the others compile (encode_start)
     #[cfg(target_arch = "wasm32")]
@@ -165,8 +173,9 @@ pub struct ViewPasses {
     /// previous frame's camera (eye, rt, up, fw) and the settings that invalidate the near history
     prev: Option<([Vec3; 4], (u32, u32, u32, u32, u32, UVec2))>,
     raster: Option<RasterPass>,
-    /// path-traced reference + reference/split/diff composite
-    pub reference: crate::reference::Reference,
+    /// path-traced reference + reference/split/diff composite, once one of its views is shown (select_reference)
+    pub reference: Option<crate::reference::Reference>,
+    ref_init: RefInit,
     /// lens glare on the displayed RC image
     flare: crate::flare::Flare,
     /// temporal antialiasing of the view pass's samples
@@ -182,12 +191,16 @@ impl ViewPasses {
         queue: &wgpu::Queue,
         prelude: &crate::solver::Prelude,
         solver: &Solver,
-        raster: Option<&RasterData>,
-        ref_init: (crate::reference::RefOpts, bool, f32, &crate::reference::RefScene),
+        time_dep: bool,
+        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))] mut ref_init: RefInit,
         vskip: u32,
     ) -> Self {
-        let raster_pass = raster.map(|d| RasterPass::new(device, queue, d));
-        let reference = crate::reference::Reference::new(device, &solver.g0_layout, ref_init.2, ref_init.0, ref_init.3, raster.zip(raster_pass.as_ref().map(|r| &r.base_tex)));
+        let raster = ref_init.raster.as_ref().map(|d| RasterPass::new(device, queue, d));
+        // of the textures' texels the reference reads only its cache key (native)
+        #[cfg(target_arch = "wasm32")]
+        if let Some(r) = &mut ref_init.raster {
+            r.buckets = vec![];
+        }
         let gtex = |b| wgpu::BindGroupLayoutEntry {
             binding: b,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -261,13 +274,21 @@ impl ViewPasses {
             .collect();
         let view_u = uniform_init(device, "view params", &ViewU::zeroed());
         let ov_mover_u = uniform_init(device, "overlay movers", &OvUniform::zeroed());
-        let raster = raster_pass;
         Self { #[cfg(target_arch = "wasm32")] start_pipe, edge_pipe: [None, None], edge_layout, trace_layout, near_hit_u: uniform_init(device, "near hits", &[0u32; 8]), lobe_hit_u: uniform_init(device, "reflection hits", &[0u32; 8]), view_layout, ov_layout, view_pipes: Default::default(), near_pipe: Default::default(), tile_pipe: [None, None], view_src, view_key: (0, 0, 3), view_b: false, view_ab: {
             let wg = |v: &str| std::env::var(v).ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)) });
             let sub = std::env::var("VIEW_AB").ok().map(|s| s.split("&&&").map(|p| { let (a, b) = p.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) }).collect::<Vec<_>>());
             let wb = wg("VIEW_WG_B");
             (sub.is_some() || wb.is_some() || std::env::var("VIEW_SHADOW_B").is_ok()).then(|| (sub.unwrap_or_default(), wb.or(wg("VIEW_WG")).unwrap_or((8, 8))))
-        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference, time_dep: ref_init.1, flare: crate::flare::Flare::new(device), taa: crate::taa::Taa::new(device), sh_count: vskip & 256 != 0 }
+        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, cur: 0, frame_no: 0, prev: None, raster, reference: None, ref_init, time_dep, flare: crate::flare::Flare::new(device), taa: crate::taa::Taa::new(device), sh_count: vskip & 256 != 0 }
+    }
+
+    /// Build the reference (its BVH over every triangle, its buffers) if this frame is the first to show one of its views.
+    pub fn select_reference(&mut self, device: &wgpu::Device, solver: &Solver, f: &FrameState) {
+        if self.reference.is_none() && crate::reference::shown(f) {
+            let i = &mut self.ref_init;
+            let raster = i.raster.take();
+            self.reference = Some(crate::reference::Reference::new(device, &solver.g0_layout, i.diag, i.opts, &i.scene, raster.as_ref().zip(self.raster.as_ref().map(|r| &r.base_tex))));
+        }
     }
 
     /// This frame's shadow quality (stride, weak share): the setting's, its stride widened (to 8 at most) until the grid
@@ -341,7 +362,9 @@ impl ViewPasses {
     }
 
     pub fn prepare(&mut self, queue: &wgpu::Queue, uploads: &mut crate::gpu_util::Uploads, f: &FrameState, perf: &crate::perf::SharedPerf) {
-        self.reference.prepare(queue, f, self.time_dep, perf);
+        if let Some(r) = &mut self.reference {
+            r.prepare(queue, f, self.time_dep, perf);
+        }
         // TAA resolves the shaded view (debug views and the --vskip count statistics show the raw samples)
         let taa = f.taa && f.debug == 0 && !self.sh_count;
         // lens glare: the RC view only (the reference views and debug views stay as they are); TAA adds it, or with
@@ -432,13 +455,14 @@ impl ViewPasses {
 
     pub fn set_target(&mut self, device: &wgpu::Device, solver: &Solver, id: AssetId<Image>, view: &wgpu::TextureView, f: &FrameState) {
         let res = f.res;
+        self.select_reference(device, solver, f);
         let (_, g) = near_grid(res, f.near_points);
         let quads = res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
         let (rays, pts) = (f.near_rays.clamp(1, 16), g[0] as u64 * g[1] as u64);
         let hits = ((pts * near_hits(rays) as u64).max(quads * LOBE_HITS as u64), (pts * (rays as u64 + 1)).max(quads * 3) + 4);
         if self.target.as_ref().is_some_and(|t| t.id == id && t.res == res && t.hits.0 >= hits.0 && t.hits.1 >= hits.1) {
-            if let Some(t) = &self.target {
-                self.reference.set_target(device, view, &t._hdr, res);
+            if let (Some(t), Some(r)) = (&self.target, &mut self.reference) {
+                r.set_target(device, view, &t._hdr, res);
             }
             return;
         }
@@ -561,7 +585,9 @@ impl ViewPasses {
                 solver.age.as_entire_binding(),
             ],
         );
-        self.reference.set_target(device, view, &hdr, res);
+        if let Some(r) = &mut self.reference {
+            r.set_target(device, view, &hdr, res);
+        }
         self.flare.set_target(device, &raw, &hdr, view, res);
         self.taa.set_target(device, &raw, &hdr, view, self.flare.glare().expect("flare target"), res);
         self.target = Some(Target { id, res, bg_view, bg_overlay, bg_ov_mover, bg_edge, edges, edge_args, bg_trace, bg_near_hits, bg_lobe_hits, hits, lists, gbuf, _hdr: hdr });
@@ -672,7 +698,9 @@ impl ViewPasses {
         self.flare.encode(enc, timer);
         self.taa.encode(enc, timer);
         self.flare.encode_composite(enc, timer);
-        self.reference.encode(enc, timer, &solver.g0);
+        if let Some(r) = &mut self.reference {
+            r.encode(enc, timer, &solver.g0);
+        }
         if let Some(ov_pipe) = (f.probes >= 0 && (f.probes as usize) < t.bg_overlay.len()).then(|| self.ov_pipe.get()).flatten() {
             let lvl = f.probes as usize;
             serial_barrier(enc);

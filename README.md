@@ -425,7 +425,7 @@ picks a phase.
   them all (`hit_shade.wgsl`), a thread per hit. To time a change,
   compare the CPU time of compiles, which other work on the machine distorts much less than their duration. The view pipeline is specialized per
   (debug view, primary mode) and compiled on first use, as are the reference views' and the probe overlay's passes
-  (`Pipe::lazy`). Natively each module is compacted to what its entry points reach before the driver compiles it, and
+  (`Pipe::lazy`); the reference's triangle BVH is built then too. Natively each module is compacted to what its entry points reach before the driver compiles it, and
   the pipelines created together compile in parallel, each on a thread of its own, alongside the scene's setup; a
   pipeline's first use waits for its compile.
   Each compile logs its time; `COLD_SHADERS=1` bypasses the driver's shader cache, so the times are those of a first
