@@ -650,9 +650,9 @@ pub struct Solver {
     /// the probes' CPU work (probe_job.rs): its thread, and its state between two jobs
     job: crate::job::Job<(Box<State>, Batch)>,
     state: Option<Box<State>>,
-    /// frames the running job has taken so far, and those the last one took
+    /// frames the running job has taken so far, and how many lists the next one makes
     job_frames: usize,
-    took: usize,
+    lists: usize,
     /// the two jobs' time a frame where they have no thread (the rings' job has what this one leaves, and at least
     /// SLICE_LEAST); and what they took this frame
     pub slice: crate::probe_job::Slice,
@@ -1213,7 +1213,7 @@ impl Solver {
             job: crate::job::Job::new("probe lists"),
             state: Some(Box::new(State { lod, rings: ring_data, bases: bases.clone(), n_total })),
             job_frames: 0,
-            took: 1,
+            lists: 1,
             start: false,
             batch: Batch::default(),
             at: 0,
@@ -1262,8 +1262,8 @@ impl Solver {
         let t0 = bevy::platform::time::Instant::now();
         if let Some((state, batch)) = if sync { self.job.finish() } else { self.job.poll(self.slice.ms) } {
             // (or the frames its writes take to upload: the next job runs meanwhile)
-            self.took = self.job_frames.max(batch.writes.data.len().div_ceil(self.slice.upload()));
-            self.cpu_ms.extend([("job time", batch.ms), ("job frames", self.job_frames as f64), ("batch KB", batch.writes.data.len() as f64 / 1024.0), ("batch copies", batch.writes.copies.len() as f64)]);
+            self.lists = batch.next_lists(self.job_frames.max(batch.writes.data.len().div_ceil(self.slice.upload())));
+            self.cpu_ms.extend([("job time", batch.ms), ("job frames", self.job_frames as f64), ("job n lists", batch.lists.len() as f64), ("batch KB", batch.writes.data.len() as f64 / 1024.0), ("batch copies", batch.writes.copies.len() as f64)]);
             self.cpu_ms.extend(["job rings", "job active", "job marks", "job moved", "job lists"].into_iter().zip(batch.parts));
             self.finished(state, batch);
         }
@@ -1434,10 +1434,10 @@ impl Solver {
             self.trails.take();
         }
         if !sync && self.start {
-            // for the frames after those the lists still to run take, as many as the last job took: its successor is
+            // for the frames after those the lists still to run take, about as many as the last job took: its successor is
             // then done when they have run
             let left = lists_left(self.batch.lists.len(), self.at, self.ready.as_ref().map(|b| b.lists.len()), is_full);
-            self.start_job(lp, left, if want { self.took.clamp(1, crate::probe_job::MAX_LISTS) } else { 0 });
+            self.start_job(lp, left, if want { self.lists } else { 0 });
         }
         self.cpu_ms.push(("batch", lap()));
         if is_full {

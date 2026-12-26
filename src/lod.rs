@@ -52,6 +52,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::job::Pace;
+use crate::ray8::{self, Bounds, Rays};
 use bevy::math::Vec3;
 
 /// a probe counts as needed if stamped within HOLD frames of the newest stamp the CPU had read back when the marks were
@@ -292,7 +293,7 @@ struct Shell {
 /// The directions of an r × r octahedral map, by sub-unit (a run of SUB_TEXELS texels, row-major).
 struct Dirs {
     /// per sub-unit its directions' x, y and z, and the cone holding them
-    runs: Vec<[[f32; SUB_TEXELS as usize]; 3]>,
+    runs: Vec<Rays>,
     cones: Vec<Cone>,
     /// per cell of a NEAR_CELLS² octahedral map and step of an angle up to a right one (NEAR_STEPS): a bit per sub-unit
     /// that may hold a direction within that angle of one in the cell, in `words` words
@@ -451,8 +452,9 @@ pub struct Lod {
     /// `schedule`'s lists, kept for their room; whether its last frame counted every probe as needed
     due: Vec<Due>,
     all_need: bool,
-    /// How many more lists follow the next one before anything else changes (`probe_job`): it picks their near fields as
-    /// well, `near_next`, in the order they run (None: the next list picks).
+    /// How many more lists follow the next one before anything else changes (`probe_job`): it looks through the `hot`
+    /// probes for all of them, and picks their near fields as well, `near_next`, in the order they run (None: the next
+    /// list is the first of its kind).
     pub ahead: usize,
     near_next: Option<std::collections::VecDeque<(f32, u32, u32)>>,
     /// per entry: the slices queued in its wake list in the slot last read back (one frame's demand)
@@ -657,7 +659,6 @@ impl Lod {
         let pi = std::f32::consts::PI;
         let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let axpy = |a: [f32; 3], w: [f32; 3], t: f32| [a[0] - w[0] * t, a[1] - w[1] * t, a[2] - w[2] * t];
         let mut near: Vec<&MovedPose> = vec![];
         for g in &mut self.grids {
             let Some(sh) = &g.shell else { continue };
@@ -734,43 +735,21 @@ impl Lod {
                                 let lim = if d > rr { (rr / d).asin() } else { pi };
                                 let (sl, cl) = lim.sin_cos();
                                 let un = if d > 0.0 { [v[0] / d, v[1] / d, v[2] / d] } else { [0.0, 0.0, 1.0] };
-                                // whether one of a sub-unit's rays over [start, end] meets the sphere and the box (slabs)
-                                let meets = |[x, y, z]: &[[f32; SUB_TEXELS as usize]; 3]| {
-                                    let mut ball = 0;
-                                    for i in 0..x.len() {
-                                        let w = [x[i], y[i], z[i]];
-                                        let r1 = axpy(v, w, dot(v, w).max(sh.start).min(sh.end));
-                                        ball |= ((dot(r1, r1) < rr * rr) as u32) << i;
-                                    }
-                                    if ball == 0 {
-                                        return false;
-                                    }
-                                    let mut slabs = 0;
-                                    for i in 0..x.len() {
-                                        let w = [x[i], y[i], z[i]];
-                                        let (mut t0, mut t1) = (sh.start, sh.end);
-                                        for a in 0..3 {
-                                            // (along the slab: infinities of one sign outside it, of both inside)
-                                            let inv = 1.0 / dot(w, m.ax[a]);
-                                            let (ta, tb) = ((-he[a] - o[a]) * inv, (he[a] - o[a]) * inv);
-                                            t0 = t0.max(ta.min(tb));
-                                            t1 = t1.min(ta.max(tb));
-                                        }
-                                        slabs |= ((t0 <= t1) as u32) << i;
-                                    }
-                                    ball & slabs != 0
-                                };
+                                let b = Bounds { v, rr2: rr * rr, o, he, ax: m.ax, start: sh.start, end: sh.end };
                                 let may = sh.dirs.near(un, lim);
                                 for i in 0..words {
                                     // (sub_pp is a power of two: only an entry's single word is not whole)
                                     let rest = !g.owed.bits[k * words + i] & all & may.map_or(u64::MAX, |m| m[i]);
-                                    ones(rest, |b| {
-                                        let b = 64 * i + b as usize;
-                                        if sh.dirs.cones[b].near(un, lim, sl, cl) && meets(&sh.dirs.runs[b]) {
-                                            g.owed.add(k, b);
-                                            open -= 1;
-                                            heat(&mut g.hot, &mut g.is_hot, k as u32);
-                                        }
+                                    let mut ahead = 0;
+                                    ones(rest, |j| ahead |= (sh.dirs.cones[64 * i + j as usize].near(un, lim, sl, cl) as u64) << j);
+                                    if ahead == 0 {
+                                        continue;
+                                    }
+                                    // those with a ray that meets the sphere and the box over [start, end]
+                                    ones(ray8::meeting(ahead, &sh.dirs.runs[64 * i..], &b), |j| {
+                                        g.owed.add(k, 64 * i + j as usize);
+                                        open -= 1;
+                                        heat(&mut g.hot, &mut g.is_hot, k as u32);
                                     });
                                 }
                             }
@@ -988,6 +967,7 @@ impl Lod {
         let nls = self.nls;
         let cap = budget.unwrap_or(u64::MAX);
         let share = |x: u64, num: u64, den: u64| (x as u128 * num as u128 / den.max(1) as u128) as u64;
+        let again = self.near_next.is_some();
         let (near_list, near_n) = self.near_fields(stamp, rate, vis, bases, (share(cap, NEAR_SHARE.0, NEAR_SHARE.1) / NEAR_COST) as usize, pace).await;
         // (the others' shares are of what the near fields leave, so together they can't take all of it)
         let near_work = near_n as u64 * NEAR_COST;
@@ -1017,17 +997,18 @@ impl Lod {
         };
         let (clocks, tick_new) = (&self.clock, &self.tick_new);
         for (i, (g, d)) in self.grids.iter_mut().zip(&mut due).enumerate() {
-            for l in [&mut d.new, &mut d.pend] {
-                l.clear();
-            }
             let clock = clocks[i];
+            d.new.clear();
+            if !again {
+                d.pend.clear();
+            }
             if turned {
                 g.act[..g.n_act].iter().for_each(|&k| heat(&mut g.hot, &mut g.is_hot, k));
             }
             // (those still waiting stay; one no longer active comes back when it is again)
             let mut hot = std::mem::take(&mut g.hot);
-            let mut stay = 0;
-            for j in 0..hot.len() {
+            let mut stay = if again { hot.len() } else { 0 };
+            for j in stay..hot.len() {
                 if j % STEP == STEP - 1 {
                     pace.tick().await;
                 }
@@ -1151,7 +1132,7 @@ impl Lod {
                 g.pend[((e >> 2) / g.upl) as usize] = false;
                 g.upd[(e >> 2) as usize] = self.clock[i];
             }
-            slices[i].extend_from_slice(&l[..take * upl]);
+            slices[i].extend(l.drain(..take * upl));
             used += take as u64 * c;
         }
         // the wake lists share what is left in proportion to their demand: every level's changes keep moving (a bounce
@@ -1699,6 +1680,37 @@ pub mod tests {
             }
             assert!(listed < 4 * hold, "r {r}: {listed} listed for {hold}");
         }
+    }
+
+    /// Lists made ahead look through the changed probes once, and hold what those made one by one do (a segment's order
+    /// may differ).
+    #[test]
+    fn lists_ahead_are_the_same() {
+        let (mut a, mut b, mut subs, mut waited) = (two_levels(), two_levels(), 0, 0);
+        for f in 0..60u32 {
+            for l in [&mut a, &mut b] {
+                if f % 4 == 0 {
+                    now(l.update_active([0.3 * (f / 4 % 4) as f32, 0.0, 0.0], [0.1, 0.4][f as usize / 4 % 2], &Pace::free()));
+                    now(l.mark_moved(&[mover(0.005 * f as f32)], &Pace::free()));
+                }
+            }
+            a.ahead = 3 - f as usize % 4;
+            // (a budget too small for a near field: those are picked by their age at a batch's first list)
+            let [wa, wb] = [&mut a, &mut b].map(|l| now(l.schedule(0, 16.0, 0, &[0, 10], Some(200), &Pace::free())));
+            assert_eq!((wa.near.1, wb.near.1), (0, 0));
+            let sorted = |w: &LodWork| {
+                let of = |&(o, n): &(u32, u32)| {
+                    let mut l = w.list[o as usize..(o + n) as usize].to_vec();
+                    l.sort_unstable();
+                    l
+                };
+                w.seg.iter().chain(&w.sub).chain([&w.irr, &(w.near.0, w.near_irr)]).map(of).collect::<Vec<_>>()
+            };
+            assert_eq!((&wa.wake, wa.texels, sorted(&wa)), (&wb.wake, wb.texels, sorted(&wb)), "frame {f}");
+            subs += wa.sub.iter().map(|s| s.1).sum::<u32>();
+            waited += a.grids.iter().flat_map(|g| &g.pend).filter(|&&p| p).count();
+        }
+        assert!(subs > 0 && waited > 0, "{subs} moved sub-units ran, {waited} probes waited");
     }
 
     /// Lists made ahead share the pick of the first: the longest overdue near fields first, each once.

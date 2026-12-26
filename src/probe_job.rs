@@ -107,6 +107,16 @@ pub struct Batch {
     pub parts: [f64; 5],
 }
 
+impl Batch {
+    /// How many lists the next job makes, when this one took `frames`: one for each of them, but no more than take it as
+    /// long as its other parts, so a slow job isn't made slower still by lists for the frames it lasts.
+    pub fn next_lists(&self, frames: usize) -> usize {
+        let [rest @ .., lists] = self.parts;
+        let most = rest.iter().sum::<f64>() * self.lists.len() as f64 / lists.max(1e-6);
+        frames.min(most as usize).clamp(1, MAX_LISTS)
+    }
+}
+
 /// A buffer the rings' data lives in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Dst {
@@ -187,6 +197,10 @@ const MAX_POSES: usize = 8;
 /// count as one.
 const JOIN: f32 = 0.1;
 
+/// The most bounds a job tests per object, each of a part of its way: a slow job, whose objects went through many poses,
+/// isn't made slower still by them.
+const MOST_TESTED: usize = 2;
+
 impl Trails {
     /// Adds a frame's poses (per object its bounds at the frame before, where it was on, then at this one): an object
     /// goes on from its last pose.
@@ -208,7 +222,8 @@ impl Trails {
         }
     }
 
-    /// All poses since the last call, an object's neighbouring ones joined while their bounds stay close to its own.
+    /// All poses since the last call: an object's neighbouring ones joined while their bounds stay close to its own, then
+    /// to at most MOST_TESTED bounds.
     pub fn take(&mut self) -> Vec<MovedPose> {
         let mut out: Vec<MovedPose> = vec![];
         for t in std::mem::take(&mut self.0) {
@@ -219,6 +234,12 @@ impl Trails {
                     Some(u) => *out.last_mut().unwrap() = u,
                     None => out.push(*m),
                 }
+            }
+            let n = out.len() - first;
+            if n > MOST_TESTED {
+                let parts: Vec<MovedPose> = out[first..].chunks(n.div_ceil(MOST_TESTED)).map(|c| c[1..].iter().fold(c[0], |a, b| a.union(b))).collect();
+                out.truncate(first);
+                out.extend(parts);
             }
         }
         out
@@ -455,6 +476,18 @@ pub mod tests {
         }
     }
 
+    #[test]
+    fn lists_take_at_most_half_a_job() {
+        let b = |n: usize, rest: f64, lists: f64| Batch { lists: (0..n).map(|_| LodWork::default()).collect(), parts: [0.0, 0.5 * rest, 0.0, 0.5 * rest, lists], ..Default::default() };
+        // 2 ms a list
+        assert_eq!(b(4, 9.0, 8.0).next_lists(20), 4);
+        assert_eq!(b(4, 9.0, 8.0).next_lists(3), 3);
+        assert_eq!(b(1, 0.0, 2.0).next_lists(5), 1);
+        assert_eq!(b(1, 100.0, 2.0).next_lists(50), MAX_LISTS);
+        // (a batch made with LOD off has none)
+        assert_eq!(b(0, 1.0, 0.0).next_lists(1), 1);
+    }
+
     /// The slices take part of the time a frame has left, and of a frame that has none a tenth.
     #[test]
     fn slices_fill_spare_time() {
@@ -480,7 +513,7 @@ pub mod tests {
             t.add(&[pose(i as f32), pose(i as f32 + 1.0), pose(-(i as f32) - 10.0), pose(-(i as f32) - 11.0)]);
         }
         let all = t.take();
-        assert!(all.len() <= 2 * MAX_POSES, "{}", all.len());
+        assert!(all.len() <= 2 * MOST_TESTED, "{}", all.len());
         for x in (0..=100).map(|x| x as f32).chain((10..=110).map(|x| -(x as f32))) {
             assert!(all.iter().any(|p| (p.c[0] - x).abs() + 0.5 <= p.r + 1e-3 && (p.bc[0] - x).abs() + 0.4 <= p.h[0] + 1e-3), "pose at {x}");
         }
