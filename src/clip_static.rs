@@ -3,10 +3,11 @@
 //! other, so few of the scene's instances can be the nearest to any of them: one search finds those of the block, its
 //! eighths keep those of them that can be nearest there, and a brick is left with the few it has to read. Each sample is
 //! the least of their distances and of a bound on those left out (`cut`), so it is never more than over all instances,
-//! and the same but where a field's reads jump (off its bands they are bounds); far from every surface (FAR) it is a bound from the
-//! centre's distance instead. The distance at a box's centre also bounds
-//! an instance's distance over the whole box from below, so its reads there start at the level of its field whose band
-//! reaches that far (fields.rs `Reader`).
+//! and the same but where a field's reads jump (off its bands they are bounds). A field's read can exceed the way to the
+//! surface, and a ray steps by a sample beyond the band, so there a sample is what the read says for sure (`clear`).
+//! Far from every surface (FAR) it is a bound from the centre's distance instead. The distance at a box's centre also
+//! bounds an instance's distance over the whole box from below, so its reads there start at the level of its field whose
+//! band reaches that far (fields.rs `Reader`).
 //!
 //! What a brick gets depends only on its place, so natively a thread fills the bricks a scroll took in beside the
 //! frames (`Filler`).
@@ -151,7 +152,7 @@ impl Statics {
         let pts = part.points(h);
         // the least distance at the centre, and with it which of the instances can be the nearest anywhere in the part
         let first = near.len();
-        let (mut d, mut arg) = (f32::INFINITY, first);
+        let (mut d, mut sure, mut arg) = (f32::INFINITY, f32::INFINITY, first);
         let reach = |d: f32| SLOPE * (d.max(0.0) + r);
         let mut cut = left.cut;
         for i in left.from..left.to {
@@ -163,8 +164,9 @@ impl Statics {
             }
             q.least = q.least.max(q.gap);
             if q.dist(c) < d.max(q.edge) {
-                let (v, over) = rd.inst_read(q.k, c, bl.li, q.least);
-                q.least = q.least.max(v.abs() - over - r);
+                let (v, low) = rd.inst_read(q.k, c, bl.li, q.least);
+                sure = sure.min(clear(v, low, h));
+                q.least = q.least.max(low - r);
                 if v < d {
                     (d, arg) = (v, near.len());
                 }
@@ -191,7 +193,7 @@ impl Statics {
                 let b = part.b + IVec3::new(k & 1, k >> 1 & 1, k >> 2);
                 if bl.mask & brick_bit(b) != 0 {
                     let c = brick_centre(b, h);
-                    let d = least(rd, &near[first..], c, bl.li).min(cut);
+                    let d = least(rd, &near[first..], c, bl.li, h).min(cut);
                     out.push((b, Brick::Empty(d), std::array::from_fn(|j| d - SLOPE * (dense_sample(b, j, h) - c).length())));
                 }
             }
@@ -202,10 +204,10 @@ impl Statics {
             }
         } else {
             let b = part.b;
-            let ds: [f32; 8] = std::array::from_fn(|j| least(rd, &near[first..], dense_sample(b, j, h), bl.li).min(cut));
+            let ds: [f32; 8] = std::array::from_fn(|j| least(rd, &near[first..], dense_sample(b, j, h), bl.li, h).min(cut));
             // no point of a brick whose samples all lie this far from the surface comes within the band
             let brick = if ds.iter().all(|v| v.abs() >= (DENSE_REACH + BAND) * h) {
-                Brick::Empty(d.min(cut))
+                Brick::Empty(sure.min(cut))
             } else {
                 let (lo, hi) = brick_box(b, h);
                 let mut list = vec![];
@@ -219,14 +221,21 @@ impl Statics {
     }
 }
 
-/// The least of the instances' distances at p, read from level li.
-fn least(rd: &mut Reader, near: &[Near], p: Vec3, li: usize) -> f32 {
+/// An instance's distance as a brick keeps it, from its field's read v and what that says for sure (`inst_read`), voxel
+/// h: beyond the band, where a ray steps by it, no more than is sure; within, where the pool's texels decide, the read.
+fn clear(v: f32, low: f32, h: f32) -> f32 {
+    if v > BAND * h { low.max(BAND * h) } else { v }
+}
+
+/// The least of the instances' distances at p (`clear`), read from level li, voxel h.
+fn least(rd: &mut Reader, near: &[Near], p: Vec3, li: usize, h: f32) -> f32 {
     let (mut d, mut d2) = (f32::INFINITY, f32::INFINITY);
     for q in near {
         // (squared: most are farther than the least so far)
         let b2 = (p - p.clamp(q.lo, q.hi)).length_squared();
         if b2 < d2.max(q.edge * q.edge) {
-            d = d.min(rd.inst_value(q.k, p, li, q.least));
+            let (v, low) = rd.inst_read(q.k, p, li, q.least);
+            d = d.min(clear(v, low, h));
             d2 = d.max(0.0) * d.max(0.0);
         }
     }
@@ -366,6 +375,16 @@ mod tests {
     use super::*;
     use crate::snapper::MeshSurface;
 
+    /// The least of all the instances' distances at p as a brick keeps them, and as their fields read.
+    fn all(s: &Statics, p: Vec3, li: usize) -> (f32, f32) {
+        let h = s.h0 * 2f32.powi(li as i32);
+        let mut rd = Reader::new(&s.lib);
+        s.inst.iter().fold((f32::INFINITY, f32::INFINITY), |a, &k| {
+            let (v, low) = rd.inst_read(k, p, li, 0.0);
+            (a.0.min(clear(v, low, h)), a.1.min(v))
+        })
+    }
+
     /// A scene's fields as the app places them, level 0's voxel, and the static triangles.
     fn scene(key: &str) -> (Arc<FieldLib>, f32, MeshSurface) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -398,18 +417,18 @@ mod tests {
         for li in 0..2 {
             let h = 0.1 * 2f32.powi(li as i32);
             let of = |mask: u64| s.fill(&blocks.iter().map(|b| Block { li, mask, ..*b }).collect::<Vec<_>>());
-            let least = |p: Vec3| s.inst.iter().map(|&k| s.lib.inst_value_mip(k, p, li)).fold(f32::INFINITY, f32::min);
             let (whole, some) = (of(u64::MAX), of(0x8001_0420_1248_8421));
             let (mut inside, mut deep) = (0, 0);
             for (w, p) in whole.iter().zip(&some) {
                 for (b, brick, ds) in &w.bricks {
                     let c = brick_centre(*b, h);
-                    let all = (0..8).map(|j| (dense_sample(*b, j, h), ds[j])).chain(if let Brick::Empty(d) = brick { Some((c, *d)) } else { None });
-                    for (p, v) in all {
-                        let d = least(p);
+                    let kept = (0..8).map(|j| (dense_sample(*b, j, h), ds[j])).chain(if let Brick::Empty(d) = brick { Some((c, *d)) } else { None });
+                    for (p, v) in kept {
+                        let (d, read) = all(&s, p, li);
                         inside += (d < 0.0) as usize;
                         deep += (d < -10.0 * h) as usize;
-                        assert!(if d < FAR * h { (v - d).abs() <= 1e-5 * d.abs() } else { v <= d }, "level {li} at {p}: {v} for {d}");
+                        // (off the band the finer levels, known not to hold the nearest, may not be read)
+                        assert!(if d < BAND * h { (v - d).abs() <= 1e-5 * d.abs() } else { v <= read * 1.00001 && (d >= FAR * h || v >= 0.8 * d) }, "level {li} at {p}: {v} for {d}");
                     }
                 }
                 for (b, _, ds) in &p.bricks {
@@ -430,33 +449,39 @@ mod tests {
         (0..16 * 16 * 16).step_by(step).map(|i| Block { li, b: o + IVec3::new(i % 16, i / 16 % 16, i / 256), mask: u64::MAX }).collect()
     }
 
-    /// In the zoo, at every level a view could have: a brick's samples and its centre's distance are the least of all
-    /// the instances' (never more, but where FAR from the surfaces and still no more than the way to the nearest
-    /// triangle: a ray's step would pass a surface), and no more than the way to the nearest triangle but for what the fields' own reads are off by (under half a voxel); less than the least only FAR from
-    /// the surfaces, by no more than the way to the centre, and in a scene whose fields' reads jump (CLIP_SCENE) in few
-    /// other places; a brick without a slot holds no surface.
+    /// In the zoo, at every level a view could have: within the band a brick's samples and its centre's distance are
+    /// the least of all the instances'; beyond it, where a ray steps by them, no more than the way to the nearest
+    /// triangle (the step would pass it), and less than the least only FAR from the surfaces, by no more than the way
+    /// to the centre, or, in a scene whose fields' reads jump (CLIP_SCENE), in few other places; a brick without a slot
+    /// holds no surface.
     #[test]
     fn zoo_samples_are_the_least_distances() {
-        // CLIP_SCENE: another scene
-        let key = std::env::var("CLIP_SCENE").ok().filter(|k| !k.is_empty()).unwrap_or("zoo".into());
-        let (lib, h0, tris) = scene(&key);
+        // CLIP_SCENE: other scenes, comma-separated
+        for key in std::env::var("CLIP_SCENE").ok().filter(|k| !k.is_empty()).unwrap_or("zoo".into()).split(',') {
+            samples_are_the_least_distances(key);
+        }
+    }
+
+    fn samples_are_the_least_distances(key: &str) {
+        let (lib, h0, tris) = scene(key);
         let s = Statics::new(lib.clone(), h0, vec![false; lib.instances.len()]);
         for li in 0..4 {
             let h = h0 * 2f32.powi(li as i32);
             let filled = s.fill(&blocks(&s, li, 7));
-            let least = |p: Vec3| s.inst.iter().map(|&k| lib.inst_value_mip(k, p, li)).fold(f32::INFINITY, f32::min);
-            // per brick: samples, those over and under the least, the worst of each, samples past the triangles', the worst,
-            // those under it not FAR, the least's own worst past the triangles
+            // the way from p to the triangles
+            let way = |p: Vec3| (tris.nearest(p, f32::INFINITY, |_, n| Some(n)).unwrap().0 - p).length();
+            // per brick: samples, those over and under the least, the worst of each, samples beyond the band past the
+            // triangles, the worst of all, those under it not FAR, the fields' own worst past the triangles
             let sums: Vec<(usize, usize, usize, f32, f32, usize, f32, usize, f32)> = filled
                 .par_iter()
                 .flat_map_iter(|f| f.bricks.iter())
                 .map(|(b, brick, ds)| {
                     let mut t = (0, 0, 0, 0f32, 0f32, 0, 0f32, 0, 0f32);
                     let mut one = |p: Vec3, v: f32| {
-                        let d = least(p);
+                        let d = all(&s, p, li).0;
                         t.0 += 1;
                         // (the least is itself a bound, which can lie further below the distance)
-                        let over = v > d + 1e-5 * d.abs() && (d < FAR * h || v > (tris.nearest(p, f32::INFINITY, |_, n| Some(n)).unwrap().0 - p).length());
+                        let over = v > d + 1e-5 * d.abs() && (d <= BAND * h || v > way(p) + 1e-3 * h);
                         t.1 += over as usize;
                         let under = v < d - 1e-5 * d.abs();
                         t.7 += (under && !(d >= FAR * h && d - v <= 2.0 * SLOPE * DENSE_REACH * h + 0.05 * d)) as usize;
@@ -475,19 +500,19 @@ mod tests {
                     // the triangles, at one sample a brick
                     if ds[0] > 0.0 {
                         let p = dense_sample(*b, 0, h);
-                        let q = tris.nearest(p, f32::INFINITY, |_, n| Some(n)).unwrap().0;
-                        let over = (ds[0] - (q - p).length()) / h;
-                        t.5 += (over > 1e-3) as usize;
+                        let (q, read) = (way(p), all(&s, p, li).1);
+                        let over = (ds[0] - q) / h;
+                        t.5 += (ds[0] > 1.001 * BAND * h && over > 1e-3) as usize;
                         t.6 = t.6.max(over);
-                        t.8 = t.8.max((least(p) - (q - p).length()) / h);
+                        t.8 = t.8.max((read - q) / h);
                     }
                     t
                 })
                 .collect();
             let t = sums.iter().fold((0, 0, 0, 0f32, 0f32, 0, 0f32, 0, 0f32), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3.max(b.3), a.4.max(b.4), a.5 + b.5, a.6.max(b.6), a.7 + b.7, a.8.max(b.8)));
-            println!("level {li}: {} distances, {} over the least (by {} voxels at most), {} under (by {}), {} of them not far; {} of {} past the triangles, by {} voxels at most (the least of all: {})", t.0, t.1, t.3, t.2, t.4, t.7, t.5, sums.len(), t.6, t.8);
-            assert_eq!(t.1, 0, "level {li}");
-            assert!(t.7 * 100 < t.0 && (key != "zoo" || t.7 == 0 && t.6 < 0.5), "level {li}");
+            println!("level {li} of {key}: {} distances, {} over the least (by {} voxels at most), {} under (by {}), {} of them not far; {} of {} beyond the band past the triangles; all, by {} voxels at most (as read: {})", t.0, t.1, t.3, t.2, t.4, t.7, t.5, sums.len(), t.6, t.8);
+            assert_eq!((t.1, t.5), (0, 0), "level {li}");
+            assert!(t.7 * 100 < t.0 && (key != "zoo" || t.7 == 0), "level {li}");
         }
     }
 }
