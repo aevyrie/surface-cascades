@@ -309,7 +309,7 @@ under a tent of that width it is interpolated linearly and all patterns weigh al
 its places show. A narrower box that also weighs them alike holds each pattern's value over two points of every three
 and shows a contact shadow's edge as steps. Only the points on the same surface count (within its tangent
 plane and a pixel footprint scaled by s, fading out to nothing at normals 37° apart), and each by the share of its trilinear weight whose probes
-face the surface. Where no point is on the pixel's surface, a part narrower than the grid, it takes the nearest within
+face the surface; a point without probes on the surface's side adds nothing to E and lowers its coverage (E9). Where no point is on the pixel's surface, a part narrower than the grid, it takes the nearest within
 t_k that faces its way (normals within 60°), and where there is none the probes' irradiance.
 
 E accumulates in a reprojected history, except at a pixel with a moving object within its trace's

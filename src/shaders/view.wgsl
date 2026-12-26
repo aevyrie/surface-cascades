@@ -382,17 +382,17 @@ fn prev_px(p: vec3f) -> vec3f { return cam_px(p, vu.prev_eye.xyz, vu.prev_rt.xyz
 fn near_from_grid(pn: vec3f, n: vec3f, reach: f32) -> NearPx {
   let w = u32(frame.res.x); let nq = vec2i(near_grid()); let fp = near_fp(pn);
   let qf = vec2f(f32(g_di % w), f32(g_di / w)) / vu.near_dist.y; let q0 = vec2i(floor(qf)); let f = qf - vec2f(q0);
-  var acc = vec3f(0.); var sc = vec2f(0.); var ws = 0.;
+  var acc = vec3f(0.); var sd = 0.; var ws = 0.; var wc = 0.;   // wc: the weights times the points' coverage
   for (var j = 0; j < 4; j++) {
     let o = vec2i(j & 1, j >> 1); let q = q0 + o;
     if (any(q >= nq)) { continue; }
     let m = near_match(hist[near_raw(vec2u(q)) + 1u], pn, n, fp, 1.);
     if (m <= 0.) { continue; }
-    let b = mix(1. - f, f, vec2f(o)); let v = hist[near_flt(vec2u(q))]; let u = m * (b.x * b.y + 1e-3);
-    acc += u * v.rgb; sc += u * near_dec(v.a); ws += u;
+    let b = mix(1. - f, f, vec2f(o)); let v = hist[near_flt(vec2u(q))]; let c = near_dec(v.a);
+    let u = m * (b.x * b.y + 1e-3); ws += u; wc += u * c.y; acc += u * c.y * v.rgb; sd += u * c.y * c.x;
   }
   // (full coverage exactly 1, whatever the mean rounds to: near_indirect reads the probes below it)
-  if (ws > 0.) { return NearPx(acc / ws, sc.x / ws, min(sc.y / ws * 1.001, 1.), true); }
+  if (ws > 0.) { let k = max(wc, 1e-9); return NearPx(acc / k, sd / k, min(wc / ws * 1.001, 1.), true); }
   var da = reach; var best = vec2i(-1);
   for (var j = 0; j < 16; j++) {
     let q = q0 + vec2i(j & 3, j >> 2) - 1;
@@ -1319,7 +1319,8 @@ fn near_main(@builtin(global_invocation_id) gid: vec3u) {
 // Each grid point's irradiance averaged with its neighbours' on its surface, by a tent 3 cells wide each way. The
 // points repeat 9 patterns, one per place in a 3x3 tile (near_rot): under a tent of the tile's width each pattern is
 // interpolated linearly between its places and all weigh alike everywhere, so neither a pattern nor its places show.
-// The points also count by the probes that face them (NearT.c).
+// The points also count by the probes that face them (NearT.c), and in the irradiance by their probes' coverage: one
+// without probes knows none, and its share of the coverage goes to irr_at (near_indirect).
 @compute @workgroup_size(8, 8)
 fn near_filter_main(@builtin(global_invocation_id) gid: vec3u) {
   let nq = vec2i(near_grid());
@@ -1327,7 +1328,7 @@ fn near_filter_main(@builtin(global_invocation_id) gid: vec3u) {
   let t = hist[near_raw(gid.xy) + 1u];
   if (t.x > 1e29) { return; }   // no pixel reads it
   let n = unpack_n(t.w); let fp = near_fp(t.xyz);
-  var m1 = vec3f(0.); var m2 = vec3f(0.); var cv = 0.; var ws = 0.;
+  var m1 = vec3f(0.); var m2 = vec3f(0.); var wc = 0.; var ws = 0.;
   for (var j = 0; j < 25; j++) {
     let o = vec2i(j % 5, j / 5) - 2; let q = vec2i(gid.xy) + o;
     if (any(q < vec2i(0)) || any(q >= nq)) { continue; }
@@ -1336,8 +1337,8 @@ fn near_filter_main(@builtin(global_invocation_id) gid: vec3u) {
     if (m <= 0.) { continue; }
     let v = hist[k]; let c = near_dec(v.a);
     let w = m * f32((3 - a.x) * (3 - a.y)) * (c.x + 1e-3);
-    m1 += w * v.rgb; m2 += w * v.rgb * v.rgb; cv += w * c.y; ws += w;
+    let u = w * c.y; m1 += u * v.rgb; m2 += u * v.rgb * v.rgb; wc += u; ws += w;
   }
-  let mu = m1 / ws; let sd = sqrt(max(m2 / ws - mu * mu, vec3f(0.))) / (mu + .002);
-  hist[near_flt(gid.xy)] = vec4f(mu, near_enc(max(sd.x, max(sd.y, sd.z)) / NEAR_SPREAD, cv / ws));
+  let k = max(wc, 1e-9); let mu = m1 / k; let sd = sqrt(max(m2 / k - mu * mu, vec3f(0.))) / (mu + .002);
+  hist[near_flt(gid.xy)] = vec4f(mu, near_enc(max(sd.x, max(sd.y, sd.z)) / NEAR_SPREAD, wc / ws));
 }
