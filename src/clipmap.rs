@@ -1220,7 +1220,7 @@ impl Clip {
         (mask != 0).then_some(Block { li, b, mask })
     }
 
-    /// A frame's part of the bricks scrolls took in: on the web the budget's (`us`: what the frame's has left), filled
+    /// A frame's part of the bricks scrolls took in: on the web the budget's (`us`), filled
     /// here; natively up to BRICKS_PER_FRAME handed to the clipmap's thread, and those it has ready put in place.
     /// Returns how many bricks were.
     fn fill_pending(&mut self, us: f64) -> usize {

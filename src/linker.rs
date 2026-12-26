@@ -7,7 +7,7 @@
 use bytemuck::{Pod, Zeroable};
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable, Default)]
+#[derive(Clone, Copy, Pod, Zeroable, Default, PartialEq, Debug)]
 pub struct ParentLink {
     pub idx: [i32; 8],
     pub w: [f32; 8],

@@ -737,6 +737,8 @@ pub struct Controls {
     centre: Vec3,
     eye: Vec3,
     speed: f32,
+    /// two fingers flying the camera: their ids, and their midpoint when the second one landed (orbit())
+    stick: Option<((u64, u64), Vec2)>,
     yaw: f32,
     pitch: f32,
     dist: f32,
@@ -1274,6 +1276,7 @@ impl Controls {
             centre: cfg.pivot,
             eye: c.target + dir_of(yaw, pitch) * dist,
             speed: (cfg.diag / 12.0).max(0.5),
+            stick: None,
             yaw,
             pitch,
             dist,
@@ -1409,6 +1412,7 @@ fn orbit(
     buttons: Res<ButtonInput<MouseButton>>,
     kb: Res<ButtonInput<KeyCode>>,
     scroll: Res<AccumulatedMouseScroll>,
+    touches: Res<Touches>,
     time: Res<Time>,
     window: Option<Single<&Window>>,
 ) {
@@ -1416,22 +1420,30 @@ fn orbit(
         return;
     }
     let (cursor, win_w) = window.map_or((None, headless_res().x as f32), |w| (w.cursor_position(), w.width()));
-    // split view: drag the divider (within 8 px of it)
-    let near_split = |c: &Controls| c.view == 2 && cursor.is_some_and(|p| (p.x - c.split * win_w).abs() < 8.0);
-    if buttons.just_pressed(MouseButton::Left) && near_split(&c) {
+    let mut fingers: Vec<_> = touches.iter().collect();
+    fingers.sort_unstable_by_key(|t| t.id());
+    // one finger drags as the mouse does
+    let finger = if let [t] = fingers[..] { Some(t) } else { None };
+    let (at, held, down, reach) = match finger {
+        Some(t) => (Some(t.position()), true, touches.just_pressed(t.id()), 24.0),
+        None => (cursor, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left), 8.0),
+    };
+    // split view: drag the divider (within `reach` px of it)
+    if down && c.view == 2 && at.is_some_and(|p| (p.x - c.split * win_w).abs() < reach) {
         c.split_drag = true;
     }
-    if !buttons.pressed(MouseButton::Left) {
+    if !held {
         c.split_drag = false;
     }
     if c.split_drag {
-        if let Some(p) = cursor {
+        if let Some(p) = at {
             c.split = (p.x / win_w).clamp(0.0, 1.0);
         }
         c.drag = None;
-    } else if buttons.pressed(MouseButton::Left) {
-        if let (Some(p), Some(last)) = (cursor, c.drag) {
-            let d = p - last;
+    } else if held {
+        // a finger's own movement: another one may have dragged before it
+        let d = finger.map(|t| t.delta()).or_else(|| Some(at? - c.drag?));
+        if let Some(d) = d.filter(|d| *d != Vec2::ZERO) {
             if c.fly {
                 c.yaw -= d.x * 0.005;
                 c.pitch = (c.pitch + d.y * 0.005).clamp(-1.5, 1.5);
@@ -1439,9 +1451,35 @@ fn orbit(
                 c.turn(-d.x * 0.005, d.y * 0.005);
             }
         }
-        c.drag = cursor;
+        c.drag = if finger.is_some() { None } else { at };
     } else {
         c.drag = None;
+    }
+    // two fingers: orbit zooms by their pinch; fly moves the way they are pushed from where the second one landed,
+    // faster the farther (the set speed at STICK px, 4x at most), until they lift
+    if let [a, b, ..] = fingers[..] {
+        let mid = 0.5 * (a.position() + b.position());
+        let ids = (a.id(), b.id());
+        let from = c.stick.filter(|s| s.0 == ids).map_or(mid, |s| s.1);
+        c.stick = Some((ids, from));
+        if c.fly {
+            const STICK: f32 = 80.0;
+            let d = mid - from;
+            let push = ((d.length() - 6.0) / STICK).clamp(0.0, 4.0);
+            let (_, r, _, f) = c.basis();
+            let v = c.speed * push * time.delta_secs().min(0.1);
+            c.eye += (r * d.x - f * d.y).normalize_or_zero() * v;
+        } else {
+            let (was, now) = (a.previous_position().distance(b.previous_position()), a.position().distance(b.position()));
+            if was > 1.0 && now > 1.0 && was != now {
+                c.refocus();
+                // in proportion to the distance, but near the target (the eye may start there) to the room's size
+                let step = (now / was).ln() * c.dist.max(0.25 * c.max_dist);
+                c.dist = (c.dist - step).clamp(0.2, c.max_dist);
+            }
+        }
+    } else {
+        c.stick = None;
     }
     // fly: WASD, Q/E (or space) down/up, shift = 4x
     if c.fly {
