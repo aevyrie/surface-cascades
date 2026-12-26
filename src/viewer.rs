@@ -640,7 +640,7 @@ impl ViewPasses {
                 pass.set_bind_group(1, &t.bg_trace, &[]);
                 pass.dispatch_workgroups(g[0].div_ceil(8), g[1].div_ceil(8), 1);
                 drop(pass);
-                let label = if b { "near trace B" } else { "near trace" };
+                let label = if b { "near trace hits B" } else { "near trace hits" };
                 solver.hit.run(enc, timer, label, &solver.g0, &t.bg_near_hits, &t.lists, &[(&shade, 0), (&sum, points)]);
             }
             // the quarter-rate reflections (view.wgsl spec_main) on the G-buffer, before the view pass reads them
@@ -656,7 +656,7 @@ impl ViewPasses {
                 pass.set_bind_group(1, &t.bg_trace, &[]);
                 pass.dispatch_workgroups(t.res.x.div_ceil(2).div_ceil(8), t.res.y.div_ceil(2).div_ceil(8), 1);
                 drop(pass);
-                let label = if b { "reflections B" } else { "reflections" };
+                let label = if b { "reflections hits B" } else { "reflections hits" };
                 solver.hit.run(enc, timer, label, &solver.g0, &t.bg_lobe_hits, &t.lists, &[(&shade, 0), (&sum, points)]);
             }
             // the direct pass (view.wgsl DL_PASS: shaded views on the G-buffer): the marched pixels' shadow factors, then
@@ -2319,7 +2319,8 @@ fn finish_bench(b: &Bench, cfg: &ViewerConfig, log: &[Vec<(String, f64)>], res: 
     println!("BENCH   {:<18} {:>8} {:>8} {:>8} {:>8}", "pass (ms)", "avg", "p50", "p95", "max");
     let mut passes = serde_json::Map::new();
     for l in &labels {
-        let mut v: Vec<f64> = log.iter().filter_map(|f| f.iter().find(|(k, _)| k == l).map(|x| x.1)).collect();
+        // a pass that runs more than once a frame: its sum, over the frames it runs in
+        let mut v: Vec<f64> = log.iter().filter(|f| f.iter().any(|(k, _)| k == l)).map(|f| f.iter().filter(|(k, _)| k == l).map(|x| x.1).sum()).collect();
         let (avg, p50, p95, max) = stat(&mut v);
         println!("BENCH   {l:<18} {avg:>8.3} {p50:>8.3} {p95:>8.3} {max:>8.3}");
         passes.insert(l.clone(), serde_json::json!({ "avg": avg, "p50": p50, "p95": p95, "max": max }));

@@ -37,6 +37,7 @@ mod rings;
 mod solver;
 mod state;
 mod taa;
+mod texture;
 mod viewer;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -472,11 +473,14 @@ fn web_load(query: String) -> u32 {
     n
 }
 
-/// Fetch the scene's glb, which scenes::find reads.
+/// Fetch the scene's glb, which scenes::find reads, and decode its textures.
 #[cfg(target_arch = "wasm32")]
 async fn web_fetch_glb(args: &Args) -> Result<(), String> {
     let Some(path) = scenes::glb_path(&args.scene) else { return Ok(()) };
-    assets::web::prefetch_gltf(&web::asset_base(), std::path::Path::new(scenes::split_spec(path).0), &|s| web::status(s)).await
+    let path = std::path::Path::new(scenes::split_spec(path).0);
+    assets::web::prefetch_gltf(&web::asset_base(), path, &|s| web::status(s)).await?;
+    texture::web::prepare(path).await;
+    Ok(())
 }
 
 /// Fetch the clipmap's baked fields (field_asset.rs), which build_sdf reads.
@@ -627,7 +631,8 @@ fn build_sdf(args: &Args, p: Planned) -> Option<(scenes::Scene, sdf::SdfProvider
     Some((scene, sdf))
 }
 
-/// The scene's probe rings around its initial camera (rings.rs), snapped and linked, and the ms they took.
+/// The scene's probe rings around its initial camera (rings.rs), placed in full (scripted runs) or as far as a first
+/// frame needs, and the ms they took.
 async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider, pause: &impl AsyncFn()) -> (rings::RingSet, f64) {
     let t0 = bevy::platform::time::Instant::now();
     // the stacks' boxes reach where their base spacing projects to the target footprint (at the output height)
@@ -644,10 +649,18 @@ async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider
     // stack hands over to the next nearer the camera) until they fit
     let max_bind = web_limits().max_storage_buffer_binding_size as f32;
     let over = |r: &rings::RingSet| solver::ring_binding_bytes(r).iter().map(|b| b.1 as f32 / max_bind).fold(0.0, f32::max);
-    let rings = rings::RingSet::sized(&sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view), over, pause).await;
+    let mut rings = rings::RingSet::sized(&sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view), over, pause).await;
+    let sized_ms = t0.elapsed().as_secs_f64() * 1e3;
+    // a live app starts with the coarse levels, and with as much of the rest as is there by the time the pipelines are
+    let whole = scripted(args);
+    #[cfg(target_arch = "wasm32")]
+    let ready = move || !whole && web::compiles_waiting() == 0;
+    #[cfg(not(target_arch = "wasm32"))]
+    let ready = move || !whole;
+    rings.place(&sdf.sdf, view.eye, Some(view), ready, pause).await;
     let build_ms = t0.elapsed().as_secs_f64() * 1e3;
     println!(
-        "probe build {build_ms:.0} ms; {} ring stacks of {} levels (K {:.1} cells); probes per level: {:?}; slots {}",
+        "probe build {build_ms:.0} ms ({sized_ms:.0} to size it); {} ring stacks of {} levels (K {:.1} cells); probes per level: {:?}; slots {}",
         rings.stacks(),
         rings.nls,
         rings.k,

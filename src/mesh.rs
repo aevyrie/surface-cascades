@@ -10,6 +10,7 @@
 //! are left out: they are the scene's movers.
 //! Triangles of BLEND materials with alpha < 0.5 or transmission > 0.5 (glass, water) are dropped.
 
+use crate::texture::Texture;
 use bevy::math::{Mat4, Vec3};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -52,8 +53,8 @@ pub struct TriMesh {
     /// raster data: world normals per vertex (zero = absent), base-colour UVs per vertex
     pub normals: Vec<Vec3>,
     pub uvs: Vec<[f32; 2]>,
-    /// encoded bytes of every image used as a base-colour texture (index = glTF image index)
-    pub images: HashMap<usize, Vec<u8>>,
+    /// every image used as a base-colour texture, with its mips (index = glTF image index)
+    pub images: HashMap<usize, Texture>,
     /// per glTF node with triangles (empty for procedural meshes)
     pub parts: Vec<MeshPart>,
 }
@@ -89,13 +90,6 @@ enum Role {
     Emission,
 }
 
-/// A decoded image: rgba8 texels, rows top first.
-struct Texels {
-    w: usize,
-    h: usize,
-    px: Vec<[u8; 4]>,
-}
-
 /// Texel coordinate i of a wrapped texture coordinate (glTF samplers: repeat by default).
 fn wrap(x: f32, n: usize, mode: gltf::texture::WrappingMode) -> usize {
     let t = x * n as f32;
@@ -117,7 +111,7 @@ fn wrap(x: f32, n: usize, mode: gltf::texture::WrappingMode) -> usize {
 /// grid folded onto the triangle's barycentric half), each point the texel under it. Base-colour texels with alpha
 /// under 0.5 are cut out of the surface and left out. A material whose triangles cover no texel (none in the file)
 /// has no mean, and takes its factors alone.
-fn texture_means(doc: &gltf::Document, buffers: &[Vec<u8>], decoded: &HashMap<usize, Texels>) -> HashMap<(usize, Role), [f32; 3]> {
+fn texture_means(doc: &gltf::Document, buffers: &[Vec<u8>], decoded: &HashMap<usize, Texture>) -> HashMap<(usize, Role), [f32; 3]> {
     const MAX_K: usize = 16;
     let lut_s: Vec<f64> = (0..256).map(|x| srgb(x as f32 / 255.0) as f64).collect();
     let lut_l: Vec<f64> = (0..256).map(|x| x as f64 / 255.0).collect();
@@ -147,6 +141,7 @@ fn texture_means(doc: &gltf::Document, buffers: &[Vec<u8>], decoded: &HashMap<us
             let idx: Vec<u32> = reader.read_indices().map_or_else(|| (0..pos.len() as u32).collect(), |i| i.into_u32().collect());
             for (role, tex, set) in roles(&prim.material()) {
                 let Some(img) = decoded.get(&tex.source().index()) else { continue };
+                let px = img.texels();
                 let uv: Vec<[f32; 2]> = reader.read_tex_coords(set).map_or_else(|| vec![[0.0; 2]; pos.len()], |u| u.into_f32().collect());
                 let smp = tex.sampler();
                 let (ws, wt) = (smp.wrap_s(), smp.wrap_t());
@@ -171,7 +166,7 @@ fn texture_means(doc: &gltf::Document, buffers: &[Vec<u8>], decoded: &HashMap<us
                                 (s, r) = (1.0 - s, 1.0 - r);
                             }
                             let (x, y) = (u0[0] + s * e1[0] + r * e2[0], u0[1] + s * e1[1] + r * e2[1]);
-                            let px = img.px[wrap(y, img.h, wt) * img.w + wrap(x, img.w, ws)];
+                            let px = px[wrap(y, img.h, wt) * img.w + wrap(x, img.w, ws)];
                             if role == Role::Base && px[3] < 128 {
                                 continue;
                             }
@@ -247,38 +242,11 @@ pub fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_sca
             }
         })
     };
-    // every image a material takes a mean of, decoded once (in parallel), and the means (texture_means)
-    let mut used: Vec<usize> = doc
-        .materials()
-        .flat_map(|m| {
-            let pbr = m.pbr_metallic_roughness();
-            [pbr.base_color_texture().map(|t| t.texture()), pbr.metallic_roughness_texture().map(|t| t.texture()), m.emissive_texture().map(|t| t.texture())]
-        })
-        .flatten()
-        .map(|t| t.source().index())
-        .collect();
-    used.sort();
-    used.dedup();
-    let decoded: HashMap<usize, Texels> = used
-        .into_par_iter()
-        .filter_map(|i| {
-            let img = image::load_from_memory(&read_image(i)?).ok()?.to_rgba8();
-            let (w, h) = (img.width() as usize, img.height() as usize);
-            Some((i, Texels { w, h, px: img.pixels().map(|p| p.0).collect() }))
-        })
-        .collect();
-    let means = texture_means(doc, &buffers, &decoded);
-    drop(decoded);
-    let base_imgs: Vec<usize> = {
-        let mut v: Vec<usize> = doc
-            .materials()
-            .filter_map(|m| m.pbr_metallic_roughness().base_color_texture().map(|t| t.texture().source().index()))
-            .collect();
-        v.sort();
-        v.dedup();
-        v
-    };
-    let image_bytes: HashMap<usize, Vec<u8>> = base_imgs.into_par_iter().filter_map(|i| Some((i, read_image(i)?))).collect();
+    // every image a material uses, decoded once (in parallel), and the means (texture_means)
+    let mut textures: HashMap<usize, Texture> =
+        crate::texture::used(doc).into_par_iter().filter_map(|(i, mips)| Some((i, crate::texture::load(path, i, mips, || read_image(i))?))).collect();
+    let means = texture_means(doc, &buffers, &textures);
+    textures.retain(|_, t| !t.mips.is_empty());
 
     let mut skip = Vec::new();
     let mut materials: Vec<MeshMaterial> = doc
@@ -344,7 +312,7 @@ pub fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_sca
         materials,
         normals: vec![],
         uvs: vec![],
-        images: image_bytes,
+        images: textures,
         parts: vec![],
     };
     let mut skipped = 0usize;

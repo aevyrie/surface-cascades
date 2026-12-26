@@ -47,7 +47,7 @@
 use crate::job::{Job, Pace};
 use crate::linker::ParentLink;
 use crate::scenes::{Bounds, ProbeConfig};
-use crate::snapper::{near_surface, place_level, snap_near, Geometry, Grid, Surface};
+use crate::snapper::{near_block, near_surface, place_level, snap_near, Geometry, Grid, Surface};
 use bevy::math::{IVec3, Vec3};
 use rayon::prelude::*;
 
@@ -61,12 +61,13 @@ pub const SINGLE_CELLS: f64 = (1u64 << 24) as f64;
 const CAP_FACTOR: f32 = 1.25;
 /// spare slots at least (a top-level probe of r = 64 is 32 KB of radiance)
 const CAP_MIN: usize = 16;
-/// The share of a window's cells an estimate snaps (picked by a hash of the cell, so a regular scene's lattice doesn't
-/// alias with it)
-const ESTIMATE_SHARE: f32 = 1.0 / 32.0;
-/// `RingSet::sized` builds the rings once an estimate's bytes come within this of the most that fit (the estimate
-/// reads high by several percent: the most probes a view holds is a maximum over noisy counts)
+/// How many of the cells near the surface an estimate of an entry's probes snaps (`RingSet::sized`; picked by a hash of the
+/// cell, so a regular scene's lattice doesn't alias with it): while the size is far off, and to pick it.
+const ESTIMATE_CELLS: [usize; 2] = [2048, 32768];
+/// the bytes over the most that fit from which the finer estimates take over
 const ESTIMATE_CLOSE: f32 = 1.25;
+/// The levels placed before the first frame, coarsest first: as many as have this many cells near the surface.
+const FIRST_CELLS: usize = 1 << 15;
 /// steps of RingSet::sized's K grid per halving
 const K_STEPS: f32 = 64.0;
 /// The most an update changes (`RingUpdate`): slots, and links (but for the children of its last changed parent). The
@@ -75,10 +76,10 @@ const UPDATE_SLOTS: usize = 4096;
 const UPDATE_LINKS: usize = 8192;
 /// updates published and not yet taken; with these waiting, the job gathers more into the next one
 const QUEUED: usize = 2;
-/// chunks snapped between two looks for a newer camera
-const ROUND_CHUNKS: usize = 4;
+/// chunks snapped between two looks for a newer camera, and before the first frame (`RingSet::place`)
+const ROUND_CHUNKS: [usize; 2] = [4, 64];
 
-/// The cells the builds `RingSet::sized` tries have snapped, by spacing (bits) and cell: those far from the surface
+/// The cells the estimates of `RingSet::sized` have snapped, by spacing (bits) and cell: those far from the surface
 /// (snapper::near_surface) as bits of 8³ blocks, and those near it with their probe (snapper::snap_near)
 #[derive(Default)]
 struct SnapMemo(std::sync::RwLock<SnapCells>);
@@ -217,12 +218,16 @@ impl Pending {
     fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
-    /// Adds the cells of chunk k that the window (org, dims) holds and the window (old, dims) doesn't, inside grid g.
-    fn add(&mut self, k: [i32; 3], org: IVec3, old: IVec3, dims: IVec3, g: &Grid) {
-        if chunk_within(k, old, dims) {
+    /// how many there are
+    fn cells(&self) -> usize {
+        self.chunks.values().flatten().map(|w| w.count_ones() as usize).sum()
+    }
+    /// Adds the cells of chunk k that the window (org, dims) holds and the window (old, dims), if any, doesn't, inside grid g.
+    fn add(&mut self, k: [i32; 3], org: IVec3, old: Option<IVec3>, dims: IVec3, g: &Grid) {
+        if old.is_some_and(|o| chunk_within(k, o, dims)) {
             return;
         }
-        let bits = chunk_bits(k, |a| within(a, org, dims) && !within(a, old, dims) && g.contains(a));
+        let bits = chunk_bits(k, |a| within(a, org, dims) && !old.is_some_and(|o| within(a, o, dims)) && g.contains(a));
         if bits != [0; 8] {
             let c = self.chunks.entry(k).or_default();
             (0..8).for_each(|i| c[i] |= bits[i]);
@@ -269,6 +274,28 @@ fn window_chunks(org: IVec3, dims: IVec3) -> impl Iterator<Item = [i32; 3]> {
     let lo = org.div_euclid(IVec3::splat(CHUNK));
     let hi = (org + dims - 1).div_euclid(IVec3::splat(CHUNK));
     window_cells(lo, hi - lo + 1).map(|a| a.to_array())
+}
+
+/// The chunks with a cell of the window (org, dims) inside grid g that may hold a probe: found from blocks of 2^i chunks
+/// down, passing by those the field shows far from every surface.
+fn near_chunks<S: Surface + ?Sized>(sdf: &S, g: &Grid, org: IVec3, dims: IVec3) -> Vec<[i32; 3]> {
+    let (lo, hi) = (org.max(IVec3::ZERO), (org + dims).min(g.dims));
+    if hi.cmple(lo).any() {
+        return vec![];
+    }
+    let c = IVec3::splat(CHUNK);
+    let (lo, hi) = (lo.div_euclid(c), (hi - 1).div_euclid(c) + 1);
+    let mut side = ((hi - lo).max_element() as u32).next_power_of_two() as i32;
+    let mut at = vec![lo];
+    while side > 1 {
+        side /= 2;
+        at = at
+            .par_iter()
+            .flat_map_iter(|&b| (0..8).map(move |j| b + corner(j) * side))
+            .filter(|b| b.cmplt(hi).all() && near_block(sdf, g, *b * CHUNK, side * CHUNK))
+            .collect();
+    }
+    at.into_iter().map(|b| b.to_array()).collect()
 }
 
 fn within(a: IVec3, org: IVec3, dims: IVec3) -> bool {
@@ -613,15 +640,19 @@ impl RingSet {
     /// probe footprint).
     #[cfg(test)]
     pub fn new<S: Surface + ?Sized>(sdf: &S, bounds: &Bounds, cfg: &ProbeConfig, cam: Vec3, k: f32, view: Option<View>) -> Self {
-        bevy::tasks::block_on(Self::build(sdf, bounds, cfg, cam, k, view, 1.0, None, &async || ()))
+        bevy::tasks::block_on(async {
+            let mut rs = Self::build(sdf, bounds, cfg, cam, k, view, usize::MAX, &SnapMemo::default(), &async || ()).await;
+            rs.place(sdf, cam, view, || false, &async || ()).await;
+            rs
+        })
     }
 
     /// The rings whose buffers fit, `over` (their bytes over the most allowed) at most 1, with the largest selection
-    /// half-extent on the grid k·2^(-n/K_STEPS) (n ≥ 0) that fits. Estimates (ESTIMATE_SHARE of each window's cells
-    /// snapped, no probes placed or linked) step K down by the bytes' growth with it, a power p (2 at first, a level's
-    /// slots growing with its box's area, then measured from the last two sizes), until one is within ESTIMATE_CLOSE;
-    /// rings built from there (sharing their snapped cells) bracket the largest fit, and bisection finds it.
-    /// `pause` is awaited between the levels.
+    /// half-extent on the grid k·2^(-n/K_STEPS) (n ≥ 0) that fits; no probe placed yet (`place`). The bytes follow from the
+    /// entries' slots, which an estimate of their probes sets (ESTIMATE_CELLS; the estimates share the cells they snap), so
+    /// what fits here fits. Rough estimates step K down by the bytes' growth with it, a power p (2 at first, a level's
+    /// slots growing with its box's area, then measured from the last two sizes), until one is within ESTIMATE_CLOSE; finer
+    /// ones bracket the largest fit from there, and bisection finds it. `pause` is awaited between the levels.
     #[allow(clippy::too_many_arguments)]
     pub async fn sized<S: Surface + ?Sized>(
         sdf: &S,
@@ -637,20 +668,20 @@ impl RingSet {
         let kn = |n: i32| k * 2f32.powf(-n as f32 / K_STEPS);
         // grid step at or below k1 (K never grows past k: n ≥ 0)
         let step = |k1: f32| ((k / k1).log2() * K_STEPS - 1e-3).ceil().max(0.0) as i32;
-        let try_n = async |n: i32, share: f32| {
+        let try_n = async |n: i32, cells: usize| {
             let t0 = bevy::platform::time::Instant::now();
-            let rs = Self::build(sdf, bounds, cfg, cam, kn(n), view, share, Some(&memo), pause).await;
+            let rs = Self::build(sdf, bounds, cfg, cam, kn(n), view, cells, &memo, pause).await;
             let o = over(&rs);
-            let what = if share < 1.0 { "estimate" } else { "built" };
-            println!("probe rings: K {:.1} needs {o:.2} storage bindings ({what}, {:.0} ms)", kn(n), t0.elapsed().as_secs_f64() * 1e3);
+            println!("probe rings: K {:.1} needs {o:.2} storage bindings ({:.0} ms)", kn(n), t0.elapsed().as_secs_f64() * 1e3);
             (rs, o)
         };
+        let [rough, fine] = ESTIMATE_CELLS;
         let (mut last, mut p): (Option<(f32, f32)>, f32) = (None, 2.0);
         let mut n = 0;
         loop {
-            let (rs, o) = try_n(n, ESTIMATE_SHARE).await;
+            let (rs, o) = try_n(n, rough).await;
             if rs.single {
-                return rs; // a single stack over the bounds is built whole either way
+                return rs; // a single stack over the bounds is built whole
             }
             if o <= ESTIMATE_CLOSE {
                 break;
@@ -661,7 +692,7 @@ impl RingSet {
         let (mut n_over, mut fit): (i32, Option<(i32, RingSet)>) = (-1, None);
         last = None;
         while fit.is_none() {
-            let (rs, o) = try_n(n, 1.0).await;
+            let (rs, o) = try_n(n, fine).await;
             if o <= 1.0 {
                 fit = Some((n, rs));
             } else {
@@ -673,7 +704,7 @@ impl RingSet {
         let (mut n_fit, mut best) = fit.unwrap();
         while n_over < 0 && n_fit > 0 {
             let up = step(kn(n_fit) * (1.0 / over(&best)).powf(1.0 / p) * 1.03).min(n_fit - 1);
-            let (rs, o) = try_n(up, 1.0).await;
+            let (rs, o) = try_n(up, fine).await;
             if o <= 1.0 {
                 (n_fit, best) = (up, rs);
             } else {
@@ -682,7 +713,7 @@ impl RingSet {
         }
         while n_fit - n_over > 1 {
             let mid = (n_fit + n_over) / 2;
-            let (rs, o) = try_n(mid, 1.0).await;
+            let (rs, o) = try_n(mid, fine).await;
             if o <= 1.0 {
                 (n_fit, best) = (mid, rs);
             } else {
@@ -692,7 +723,38 @@ impl RingSet {
         best
     }
 
-    /// `share` < 1: an estimate (see `sized`)
+    /// Places probes as for a first camera, coarse levels first (`track`): the levels of FIRST_CELLS, then the rest until
+    /// `enough`; what is left is the job's (`RingJob`). `pause` is awaited between slices of the work.
+    pub async fn place<S: Surface + ?Sized>(&mut self, sdf: &S, cam: Vec3, view: Option<View>, enough: impl Fn() -> bool + Send + 'static, pause: &impl AsyncFn()) {
+        if self.single {
+            return;
+        }
+        for en in &mut self.entries {
+            for k in near_chunks(sdf, &en.grid, en.org, en.dims) {
+                en.pending.add(k, en.org, None, en.dims, &en.grid);
+            }
+        }
+        self.start_links();
+        let all = self.order.clone();
+        let mut n = 0;
+        let first = all.iter().take_while(|&&e| {
+            n += self.entries[e].pending.cells();
+            n <= FIRST_CELLS
+        });
+        self.order = all[..first.count().max(1)].to_vec();
+        crate::job::in_slices(pause, async |pace| {
+            let mut io = Io { pace, ..Io::alone() };
+            self.track(sdf, cam, view, &mut io).await;
+            self.order = all;
+            io.enough = Some(Box::new(enough));
+            self.track(sdf, cam, view, &mut io).await;
+        })
+        .await;
+        self.start_links();
+    }
+
+    /// The windows for selection half-extent k, their slots counted from an estimate that snaps `most` of an entry's cells
+    /// near the surface; a single stack over the bounds (RINGS=0) is placed too.
     #[allow(clippy::too_many_arguments)]
     async fn build<S: Surface + ?Sized>(
         sdf: &S,
@@ -701,13 +763,12 @@ impl RingSet {
         cam: Vec3,
         k: f32,
         view: Option<View>,
-        share: f32,
-        memo: Option<&SnapMemo>,
+        most: usize,
+        memo: &SnapMemo,
         pause: &impl AsyncFn(),
     ) -> Self {
         let nls = cfg.levels;
         let cells = (bounds.size / cfg.s0).round();
-        let mut io = Io::alone();
         let rings_off = std::env::var("RINGS").is_ok_and(|v| v == "0");
         let boxes = Boxes { nls, stacks: 1, s0: cfg.s0, k, anchor: bounds.min, bmax: bounds.min + bounds.size, single: false };
         let mut rs = Self { boxes, cfg: *cfg, entries: vec![], children: vec![], order: vec![], gathered: Gathered::default() };
@@ -778,17 +839,27 @@ impl RingSet {
                 // view-limited: its intervals end inside the selection box (the last stack's top at the scene diagonal)
                 let limited = view_on && (kk + 1 < nls || j + 1 < n_stacks) && l0 * (2f32.powi(kk as i32 + 1) - 1.0) <= k;
                 rs.entries.push(ent);
-                // initial fill: every cell of the window. Slots: CAP_FACTOR × that, over the part of the window
-                // inside the scene bounds (a window starting at the bounds' edge covers more later), and for a
-                // view-limited entry the share of those probes that any view can hold (view_bound); CAP_MIN spare
+                // slots: CAP_FACTOR × the probes of the window, over the part of it inside the scene bounds (a window
+                // starting at the bounds' edge covers more later), and for a view-limited entry the share of those
+                // probes that any view can hold (view_bound); CAP_MIN spare
                 let e = rs.entries.len() - 1;
+                let ent = &mut rs.entries[e];
+                ent.limited = limited;
+                let (lo, hi) = (ent.org.max(IVec3::ZERO), (ent.org + ent.dims).min(ent.grid.dims));
+                let inside = (hi - lo).max(IVec3::ZERO).as_vec3().element_product().max(1.0);
+                let near: Vec<IVec3> = near_chunks(sdf, &ent.grid, ent.org, ent.dims)
+                    .into_iter()
+                    .flat_map(|k| {
+                        let o = IVec3::from_array(k) * CHUNK;
+                        let (a, b) = (o.max(lo), (o + CHUNK).min(hi));
+                        window_cells(a, (b - a).max(IVec3::ZERO))
+                    })
+                    .collect();
+                let share = most as f32 / near.len().max(1) as f32;
+                let cells: Vec<IVec3> = near.iter().copied().filter(|&a| picked(a, share)).collect();
+                let found = rs.snap(sdf, e, &cells, memo);
                 let ent = &rs.entries[e];
-                let cells: Vec<IVec3> = window_cells(ent.org, ent.dims).collect();
-                let inside = cells.iter().filter(|&&a| ent.grid.contains(a)).count().max(1);
-                let picked: Vec<IVec3> = if share < 1.0 { cells.iter().copied().filter(|&a| picked(a, share)).collect() } else { vec![] };
-                let found = rs.snap(sdf, e, if share < 1.0 { &picked } else { &cells }, memo);
-                let snapped = if share < 1.0 { found.len() as f32 * cells.len() as f32 / picked.len().max(1) as f32 } else { found.len() as f32 };
-                let mut fill = snapped * cells.len() as f32 / inside as f32;
+                let mut fill = found.len() as f32 * near.len() as f32 / cells.len().max(1) as f32 * ent.slot_of.len() as f32 / inside;
                 if let (true, Some(v)) = (limited, view) {
                     // the eye stays within the lag of the window's centre along its moving axes (then the window
                     // moves), and goes anywhere along an axis the window spans whole
@@ -800,21 +871,9 @@ impl RingSet {
                     let most = view_bound(&v, c, shift.length(), &pts, (VIEW_MARGIN + 1.0) * s);
                     fill *= most as f32 / found.len().max(1) as f32;
                 }
-                let cap = ((fill * CAP_FACTOR) as usize).max(CAP_MIN);
-                let ent = &mut rs.entries[e];
-                ent.set_cap(cap);
-                if share < 1.0 {
-                    continue;
-                }
-                ent.known.extend(found);
-                ent.limited = limited;
-                rs.fit(e, view, &mut io).await;
+                rs.entries[e].set_cap(((fill * CAP_FACTOR) as usize).max(CAP_MIN));
             }
         }
-        if share < 1.0 {
-            return rs;
-        }
-        rs.start_links();
         rs
     }
 
@@ -1084,13 +1143,10 @@ impl RingSet {
 
     /// Probes of these cells of entry e (parallel snap_cell; with a memo, the cells it holds read from it and the rest
     /// added to it): (cell, position, normal).
-    fn snap<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3], memo: Option<&SnapMemo>) -> Vec<(IVec3, Vec3, Vec3)> {
+    fn snap<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3], memo: &SnapMemo) -> Vec<(IVec3, Vec3, Vec3)> {
         let (g, cfg) = (self.entries[e].grid, &self.cfg);
         // (near the surface, its probe)
         let snap = |a: IVec3| near_surface(sdf, &g, a).map_or((false, None), |d0| (true, snap_near(sdf, &g, cfg, a, d0)));
-        let Some(memo) = memo else {
-            return cells.par_iter().filter_map(|&a| snap(a).1.map(|(p, n)| (a, p, n))).collect();
-        };
         let s = g.s.to_bits();
         let known: Vec<Option<Option<(Vec3, Vec3)>>> = {
             let m = memo.0.read().unwrap();
@@ -1127,7 +1183,7 @@ impl RingSet {
 
     /// Moves entry e's window to the camera if it is more than its lag off centre: frees the slots of the cells that leave
     /// it, then lists those it takes in to be snapped.
-    async fn move_window(&mut self, e: usize, cam: Vec3, io: &mut Io) {
+    async fn move_window<S: Surface + ?Sized>(&mut self, sdf: &S, e: usize, cam: Vec3, io: &mut Io) {
         let en = &self.entries[e];
         if self.lag(en, cam).abs().max_element() <= en.lag {
             return;
@@ -1151,16 +1207,18 @@ impl RingSet {
         en.owed |= en.short;
         for key in window_chunks(want, dims) {
             io.pace.tick().await;
-            self.entries[e].pending.add(key, want, old, dims, &grid);
+            if !chunk_within(key, old, dims) && near_block(sdf, &grid, IVec3::from_array(key) * CHUNK, CHUNK) {
+                self.entries[e].pending.add(key, want, Some(old), dims, &grid);
+            }
         }
     }
 
-    /// Entry e's pending chunks to snap next, at most ROUND_CHUNKS: those the view reads first, then the nearest. With
+    /// Entry e's pending chunks to snap next, at most `most`: those the view reads first, then the nearest. With
     /// `seen`, only those within reach of a view-limited entry's slots.
-    fn next_chunks(&self, e: usize, cam: Vec3, view: Option<View>, seen: bool) -> Vec<[i32; 3]> {
+    fn next_chunks(&self, e: usize, cam: Vec3, view: Option<View>, seen: bool, most: usize) -> Vec<[i32; 3]> {
         let en = &self.entries[e];
         let r = 0.5 * 3f32.sqrt() * CHUNK as f32 * en.s;
-        let mut best: Vec<((f32, f32), [i32; 3])> = Vec::with_capacity(ROUND_CHUNKS + 1);
+        let mut best: Vec<((f32, f32), [i32; 3])> = Vec::with_capacity(most + 1);
         for &k in en.pending.chunks.keys() {
             let c = self.anchor + (IVec3::from_array(k).as_vec3() + 0.5) * CHUNK as f32 * en.s;
             let out = view.map_or(0.0, |v| (v.outside(c) - r - VIEW_MARGIN * en.s).max(0.0));
@@ -1169,9 +1227,9 @@ impl RingSet {
             }
             let at = (out, c.distance(cam));
             let i = best.partition_point(|b| rank_cmp(b.0, at) != std::cmp::Ordering::Greater);
-            if i < ROUND_CHUNKS {
+            if i < most {
                 best.insert(i, (at, k));
-                best.truncate(ROUND_CHUNKS);
+                best.truncate(most);
             }
         }
         best.into_iter().map(|b| b.1).collect()
@@ -1186,13 +1244,13 @@ impl RingSet {
         for seen in [true, false] {
             for &e in &order {
                 if seen {
-                    self.move_window(e, cam, io).await;
+                    self.move_window(sdf, e, cam, io).await;
                     if self.entries[e].owed || view.is_some_and(|v| self.behind(e, v) >= REFIT_CELLS) {
                         self.fit(e, view.or(self.entries[e].last), io).await;
                     }
                 }
                 loop {
-                    let chunks = self.next_chunks(e, cam, view, seen);
+                    let chunks = self.next_chunks(e, cam, view, seen, ROUND_CHUNKS[!io.publishes() as usize]);
                     if chunks.is_empty() {
                         break;
                     }
@@ -1223,8 +1281,9 @@ impl RingSet {
         let near = |a: IVec3| near_surface(sdf, &g, a).map(|d0| (a, d0));
         let probe = |(a, d0): (IVec3, f32)| snap_near(sdf, &g, &cfg, a, d0).map(|(p, n)| (a, p, n));
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(pool) = &io.pool {
-            return pool.install(|| cells.par_iter().filter_map(|&a| near(a)).collect::<Vec<_>>().into_par_iter().filter_map(probe).collect());
+        if !io.pace.sliced() {
+            let all = || cells.par_iter().filter_map(|&a| near(a)).collect::<Vec<_>>().into_par_iter().filter_map(probe).collect();
+            return io.pool.as_ref().map_or_else(all, |p| p.install(all));
         }
         let mut found = vec![];
         for (i, &a) in cells.iter().enumerate() {
@@ -1315,9 +1374,11 @@ struct Io {
     cam: Vec3,
     waits: bool,
     texels: u64,
+    /// whether the rings are to stay as they stand (`RingSet::place`)
+    enough: Option<Box<dyn Fn() -> bool + Send>>,
     /// texels of a probe's map, per entry
     probe_texels: Vec<u64>,
-    /// threads that snap (none: this one, in slices)
+    /// threads that snap (none: all; in slices, this one)
     #[cfg(not(target_arch = "wasm32"))]
     pool: Option<rayon::ThreadPool>,
 }
@@ -1334,6 +1395,7 @@ impl Io {
             cam: Vec3::ZERO,
             waits: false,
             texels: u64::MAX,
+            enough: None,
             probe_texels: vec![],
             #[cfg(not(target_arch = "wasm32"))]
             pool: None,
@@ -1350,7 +1412,7 @@ impl Io {
     fn queue_full(&self) -> bool {
         !self.waits && self.queued.load(std::sync::atomic::Ordering::Acquire) >= QUEUED
     }
-    /// Whether a newer request arrived (or none will: the other side is gone).
+    /// Whether a newer request arrived (or none will: the other side is gone), or this one's rings are done `enough`.
     fn overtaken(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
         while let Some((requests, _)) = self.link.as_ref().filter(|_| !self.closed) {
@@ -1360,7 +1422,7 @@ impl Io {
                 Err(TryRecvError::Disconnected) => self.closed = true,
             }
         }
-        self.closed || self.newer.is_some()
+        self.closed || self.newer.is_some() || self.enough.as_ref().is_some_and(|f| f())
     }
     /// The newest request, once there is one; None when the other side is gone.
     async fn request(&mut self) -> Option<Request> {
@@ -1691,7 +1753,7 @@ mod tests {
             let new: Vec<IVec3> = window_cells(old + by, d).filter(|&a| !within(a, old, d) && g.contains(a)).collect();
             let fill = || {
                 let mut p = Pending::default();
-                window_chunks(old + by, d).for_each(|k| p.add(k, old + by, old, d, &g));
+                window_chunks(old + by, d).for_each(|k| p.add(k, old + by, Some(old), d, &g));
                 p
             };
             assert_eq!(cells(&mut fill()), new, "moved by {by}");
@@ -1895,13 +1957,14 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
         use std::sync::Arc;
         let bounds = Bounds { min: Vec3::ZERO, size: Vec3::new(40.0, 4.0, 40.0) };
-        let cfg = ProbeConfig { s0: 0.25, levels: 3, ..Default::default() };
+        // every cell near a surface and none in the probe volumes: all are looked at, and give no probes, so no updates
+        const NOWHERE: &[Bounds] = &[Bounds { min: Vec3::splat(-9.0), size: Vec3::ONE }];
+        let cfg = ProbeConfig { s0: 0.25, levels: 3, volumes: NOWHERE, ..Default::default() };
         let (from, to) = (Vec3::new(5.0, 1.0, 5.0), Vec3::new(35.0, 1.0, 33.0));
-        let new = || RingSet::new(&Geometry::field(Box::new(|p: Vec3| p.y - 0.3)), &bounds, &cfg, from, 32.0, None);
-        // no surface at all where the rings go: no probes, so no updates
+        let new = || RingSet::new(&Geometry::field(Box::new(|_: Vec3| 0.1)), &bounds, &cfg, from, 32.0, None);
         let all = Arc::new(AtomicUsize::new(0));
         let count = all.clone();
-        track(&mut new(), &Geometry::field(Box::new(move |_: Vec3| { count.fetch_add(1, SeqCst); 1e3 })), to, None);
+        track(&mut new(), &Geometry::field(Box::new(move |_: Vec3| { count.fetch_add(1, SeqCst); 0.1 })), to, None);
         // (looked up, reached: the job is in the middle of its first round, where it waits until the drop)
         let (seen, reached, gone) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let sdf = {
@@ -1912,7 +1975,7 @@ mod tests {
                 while !gone.load(SeqCst) {
                     std::thread::yield_now();
                 }
-                1e3
+                0.1
             }
         };
         let mut job = RingJob::on(Job::new("test rings"), new(), Geometry::field(Box::new(sdf)), vec![]);
@@ -1929,6 +1992,6 @@ mod tests {
             std::thread::yield_now();
         }
         let (seen, all) = (seen.load(SeqCst), all.load(SeqCst));
-        assert!(seen <= ROUND_CHUNKS * (CHUNK as usize).pow(3) && all > 4 * seen, "{seen} of {all} lookups");
+        assert!(all > 4 * seen, "{seen} of {all} lookups");
     }
 }

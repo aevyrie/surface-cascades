@@ -78,6 +78,12 @@ pub fn pauses() -> impl AsyncFn() {
     }
 }
 
+/// How many of the pipelines the page asked for ahead of the renderer (web/early.js) have yet to start compiling.
+pub fn compiles_waiting() -> usize {
+    let f = js_sys::Reflect::get(&js_sys::global(), &"rcCompilesWaiting".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok());
+    f.and_then(|f| f.call0(&JsValue::NULL).ok()?.as_f64()).map_or(0, |n| n as usize)
+}
+
 // ---- bridge for the page's control panel (web/index.html) -------------------------------------------------------
 use wasm_bindgen::prelude::*;
 
@@ -99,6 +105,12 @@ pub fn rc_state() -> String {
 #[wasm_bindgen]
 pub fn rc_load(args: &str) -> u32 {
     crate::web_load(args.to_string())
+}
+
+/// Decode a texture image, in a worker (texture.rs, web/textures.js); undefined if it can't be.
+#[wasm_bindgen]
+pub fn rc_texture(bytes: &[u8], mips: bool) -> Option<js_sys::Array> {
+    crate::texture::web::decoded(bytes, mips)
 }
 
 /// Build a scene (`args` as rc_load's) and create the renderer's passes for it on whatever `navigator.gpu` is, without

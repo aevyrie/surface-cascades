@@ -237,6 +237,9 @@ frame's probe work in texels, so what a frame applies is bounded whatever the ca
 the cell index and the links that go with them, so the probes a frame reads are always consistent. Under fast motion or after a jump the
 picture thus starts from the coarse levels and the fine ones fill in. Scripted runs wait for the job at every camera,
 so they are the same on any machine.
+The first camera is reached the same way (`RingSet::place`). Before the first frame come the coarsest levels, as many as
+have 32768 cells near a surface together; the web build then goes on with the others for as long as pipelines wait to compile, as
+nothing could be drawn sooner. The job does the rest.
 Each level's slots are a cache over the cells it has snapped: a cell takes a free slot, and with none free the slot
 of the resident ranked last if that ranks after it, by distance outside the view frustum (0 inside), then from the
 eye. An evicted cell stays known and takes a slot back when the view brings it up the ranking. Each (stack, level) pair thus holds about (2K)² × surface density
@@ -250,9 +253,11 @@ has the adapter's buffer sizes, which only the buffers sized by the output resol
 Where the windows of that K would exceed it (dense geometry over a box much wider than the camera's height: the
 city), K is the largest on the grid K₀·2^(−n/64) whose bindings all fit: each stack hands over to the next nearer the
 camera, so only those scenes read coarser probes at the far end of each box. The search (rings.rs `RingSet::sized`)
-shrinks K by the square root of the excess (slots grow with the box's area), first on estimates that snap 1/32 of
-each window's cells, until one is within 25% of fitting; rings built from there bracket the largest fit and bisection
-finds it, so a K far too wide is never built whole.
+shrinks K by the square root of the excess (slots grow with the box's area) on estimates of the levels' probes: the field
+at a block's centre bounds how near any of its cells comes to a surface, which leaves out most of a window; of the
+cells left, an estimate snaps at most 2048 a level while K is far off, then at most 32768 to bracket the largest
+fit and bisect to it. The estimates set the slots, so what fits by them fits, and a K far too wide is never
+placed. An estimate too low by a few percent costs slots of the 25% spare, not memory.
 
 A level whose intervals end inside the box, l₀/s₀·(2ᵏ⁺¹ − 1) ≤ K, is view-limited: its window stores only the
 cells inside the camera's frustum dilated by 3 of its cells (freed a cell beyond that): only lookups near visible

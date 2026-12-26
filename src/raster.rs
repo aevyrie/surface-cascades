@@ -6,7 +6,7 @@
 //! surface the view shades has the mesh's own position and interpolated normal. Skinned meshes (skin.rs) are drawn
 //! last, opaque, by `vs_skin`: linear-blend skinning by the joint matrices of the frame (`set_joints`).
 //! Base-colour textures: kept at their own resolution, in sRGB 2D arrays by size (TEX_BUCKETS buckets: square powers
-//! of two from TEX_MIN to TEX_MIN << 7; an image is scaled up to the next one that holds it, larger than the last or
+//! of two from TEX_MIN to TEX_MAX; an image is scaled up to the next one that holds it, larger than the last or
 //! than the device allows: scaled down), mipmapped on the CPU in linear values, anisotropic filtering. A material
 //! records its image's bucket and layer. The G-buffer's textured flag (RasterU.opts.x, setting
 //! `textures`) says whether primary pixels take the textured base colour or the material's mean albedo.
@@ -15,9 +15,9 @@ use crate::fields::MeshSrc;
 use crate::gpu_util::*;
 use crate::mesh::TriMesh;
 use crate::scenes::{Pose, SceneTime};
+use crate::texture::{TEX_MAX, TEX_MIN};
 use bevy::math::{UVec2, Vec3};
 use bytemuck::{Pod, Zeroable};
-use rayon::prelude::*;
 
 /// CPU-side raster payload (built in the main world, uploaded in the render world).
 const CLUSTER: u32 = 512;
@@ -25,8 +25,7 @@ const CLUSTER: u32 = 512;
 pub const MAX_MV: usize = 8;
 /// base-colour texture buckets (raster.wgsl / reference.wgsl bind one array per bucket): bucket k holds TEX_MIN << k
 /// square images
-pub const TEX_BUCKETS: usize = 8;
-pub const TEX_MIN: u32 = 64;
+pub const TEX_BUCKETS: usize = (TEX_MAX / TEX_MIN).ilog2() as usize + 1;
 /// layers per bucket (WebGPU's default maxTextureArrayLayers); an image that doesn't fit moves to the next bucket down
 const TEX_LAYERS: usize = 256;
 
@@ -68,9 +67,10 @@ pub struct RasterData {
 
 impl RasterData {
     /// `movers`: the mesh movers' triangles in their own frame and their poses (at most MAX_MV); `skin`: the skinned
-    /// meshes.
-    pub fn from_mesh(m: &TriMesh, movers: &[(MeshSrc, fn(&SceneTime) -> Pose)], skin: Option<crate::skin::SkinRaster>) -> Self {
+    /// meshes. Takes the mesh's images.
+    pub fn from_mesh(m: &mut TriMesh, movers: &[(MeshSrc, fn(&SceneTime) -> Pose)], skin: Option<crate::skin::SkinRaster>) -> Self {
         let t0 = bevy::platform::time::Instant::now();
+        let mut images = std::mem::take(&mut m.images);
         // smooth normals (area-weighted) where the file has none
         let mut sn = vec![Vec3::ZERO; m.positions.len()];
         for t in &m.indices {
@@ -93,52 +93,16 @@ impl RasterData {
         }
         let tri = m.indices.iter().zip(&m.tri_mat).map(|(t, &mt)| [t[0], t[1], t[2], mt as u32]).collect();
 
-        let mut imgs: Vec<usize> = m.materials.iter().filter_map(|x| x.base_tex).filter(|i| m.images.contains_key(i)).collect();
+        let mut imgs: Vec<usize> = m.materials.iter().filter_map(|x| x.base_tex).filter(|i| images.contains_key(i)).collect();
         imgs.sort();
         imgs.dedup();
-        let top = TEX_MIN << (TEX_BUCKETS - 1);
-        // every 16-bit linear value's sRGB code
-        let codes: Vec<u8> = (0..=u16::MAX).map(|v| crate::mesh::srgb_encode(v as f32 / 65535.0)).collect();
-        // (mip chain from the image's bucket size down to 1, smallest alpha of the source image)
-        let decoded: Vec<Option<(Vec<Vec<u8>>, f32)>> = imgs
-            .par_iter()
-            .map(|i| {
-                let img = image::load_from_memory(&m.images[i]).map_err(|e| eprintln!("base colour texture {i}: {e}")).ok()?;
-                let src = img.to_rgba8();
-                let amin = src.pixels().map(|p| p.0[3]).min().unwrap_or(255) as f32 / 255.0;
-                // resized and mipmapped in linear values (16 bits), so every level keeps the image's mean albedo
-                let lut: Vec<u16> = (0..256).map(|x| (crate::mesh::srgb(x as f32 / 255.0) * 65535.0 + 0.5) as u16).collect();
-                let lin = image::ImageBuffer::<image::Rgba<u16>, _>::from_fn(src.width(), src.height(), |x, y| {
-                    let p = src.get_pixel(x, y).0;
-                    image::Rgba([lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize], p[3] as u16 * 257])
-                });
-                let enc = |im: &image::ImageBuffer<image::Rgba<u16>, Vec<u16>>| -> Vec<u8> {
-                    let mut out = Vec::with_capacity(im.len());
-                    for p in im.pixels() {
-                        let c = |v: u16| codes[v as usize];
-                        out.extend_from_slice(&[c(p[0]), c(p[1]), c(p[2]), ((p[3] as u32 + 128) / 257) as u8]);
-                    }
-                    out
-                };
-                // square power of two holding the image (scaled up, never down unless beyond the largest bucket)
-                let s = src.width().max(src.height()).next_power_of_two().clamp(TEX_MIN, top);
-                let mut lv = if src.width() == s && src.height() == s { lin } else { image::imageops::resize(&lin, s, s, image::imageops::FilterType::Triangle) };
-                let mut chain = vec![enc(&lv)];
-                let mut w = s;
-                while w > 1 {
-                    w /= 2;
-                    lv = image::imageops::resize(&lv, w, w, image::imageops::FilterType::Triangle);
-                    chain.push(enc(&lv));
-                }
-                Some((chain, amin))
-            })
-            .collect();
         // image -> (bucket, layer); a full bucket passes the image to the next one down (its chain without the top mip)
         let mut slot_of = std::collections::HashMap::new();
         let mut buckets: Vec<Vec<Vec<Vec<u8>>>> = vec![vec![]; TEX_BUCKETS];
         let mut amin_of = std::collections::HashMap::new();
-        for (i, d) in imgs.iter().zip(decoded) {
-            let Some((mut chain, amin)) = d else { continue };
+        for i in &imgs {
+            let d = images.remove(i).unwrap();
+            let (mut chain, amin) = (d.mips, d.alpha_min);
             // chain length = log2(size) + 1, and size = TEX_MIN << k
             let mut k = chain.len() - 1 - TEX_MIN.trailing_zeros() as usize;
             while buckets[k].len() >= TEX_LAYERS && k > 0 {

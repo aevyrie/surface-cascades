@@ -315,8 +315,8 @@ struct WaveUniform {
     seg: [[CascUniform; 3]; MAXLV],
 }
 
-/// Most workgroups of a dispatch of rays (cascades, near field, mover cascade): more run in chunks of them, which share a
-/// scratch of SCR_WORDS words per ray and a list of the rays with a hit (hit_put.wgsl).
+/// Most workgroups of a dispatch of rays (cascades, near field, mover cascade) that may each leave a hit: more run in chunks
+/// of them, which share a scratch of SCR_WORDS words per ray and a list of the hits (hit_put.wgsl).
 const CHUNK_GROUPS: u32 = 8192;
 const SCR_WORDS: u32 = 12;
 /// a dispatch's uniform (hit_put.wgsl `Disp`): eight words
@@ -384,9 +384,11 @@ impl HitPass {
     pub fn work(&self) -> wgpu::BindingResource<'_> {
         self.work.as_entire_binding()
     }
-    /// A pass's rays in chunks: each one's rays and its uniform's dynamic offset.
-    pub fn chunks(&self, rays: u32) -> impl Iterator<Item = (u32, u32)> {
-        let (most, stride) = (CHUNK_GROUPS * 64, self.stride as u32);
+    /// A pass's rays, of which at most `hits` leave a hit, in chunks whose hits the scratch holds: each one's rays and its
+    /// uniform's dynamic offset.
+    pub fn chunks(&self, rays: u32, hits: u64) -> impl Iterator<Item = (u32, u32)> {
+        let (room, stride) = (CHUNK_GROUPS * 64, self.stride as u32);
+        let most = if hits <= room as u64 { rays.max(1) } else { room };
         (0..rays.div_ceil(most)).map(move |i| ((rays - i * most).min(most), i * stride))
     }
     /// Start the list of hits over, before the pass that finds them.
@@ -1765,7 +1767,7 @@ impl Solver {
             Plan::Lod { near, near_irr, .. } => (near.1, near_irr),
             Plan::Full { near_all } => (near_all, near_all),
         };
-        for (rays, at) in self.hit.chunks(near * 64) {
+        for (rays, at) in self.hit.chunks(near * 64, near as u64 * 64) {
             self.hit.clear(enc);
             serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1777,7 +1779,7 @@ impl Solver {
             pass.set_bind_group(1, &self.near_bg, &[at]);
             dispatch_1d(&mut pass, rays);
             drop(pass);
-            self.hit.shade(enc, timer, "near field", &shade, &self.g0, &self.hit_bg_near);
+            self.hit.shade(enc, timer, "near field hits", &shade, &self.g0, &self.hit_bg_near);
         }
         // the wake lists' probes, sized now that the cascades queued them
         if wake.is_some() {
