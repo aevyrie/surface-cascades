@@ -1,11 +1,10 @@
-// Clipmap composite (clipmap.rs): one workgroup per two brick jobs. A job computes its brick's 9³ voxels (the brick and
+// Clipmap composite (clipmap.rs): one workgroup per brick job. A job computes its brick's 9³ voxels (the brick and
 // its neighbours' first layer): per voxel the least distance over the instances listed for the brick (those that come
 // within the cap of it), clamped to the cap, and the material id at the nearest instance's voxel. They go to the
 // staging buffer as RG8 texels (sdf_clip.wgsl clip_dec: the distance over the cap, 0 at 128; the id + 1, 0 for none),
-// from which the CPU's copies put the bricks in their pool slots: jobs in groups of STAGE_LANES, a group's 81 rows (y,
-// then z) STAGE_ROW words apart (a multiple of 256 bytes, as buffer-to-texture copies need), a row the 9 texels of each
-// job after those of the job before, so that one copy takes a run of jobs whose slots lie side by side. Two jobs' 18
-// texels are 9 words. The rigid movers' bricks (entry
+// from which the CPU's copies put each brick in its pool slot: jobs in groups of STAGE_LANES, a group's 81 rows (y,
+// then z) STAGE_ROW bytes apart, a job's 9 texels of a row at 20 bytes per lane (5 words, the last half used), so a
+// copy's rows are a multiple of 256 bytes apart, as buffer-to-texture copies need. The rigid movers' bricks (entry
 // point movers, clip_movers.rs) go straight to their own pool, whose format shaders can write.
 @group(0) @binding(7) var sdf_samp: sampler;
 struct CompU { lv: array<vec4f, 8>, pool: vec4u }   // per level (voxel h, cap); -, -, jobs, first job
@@ -16,8 +15,8 @@ struct Job { a: vec4i, b: vec4i }                    // a: world brick, level; b
 @group(1) @binding(3) var<storage, read_write> stage: array<u32>;
 @group(1) @binding(4) var mv_pool: texture_storage_3d<rgba8unorm, write>;
 const MV_XY: i32 = 32;          // clip_movers.rs MV_XY
-const STAGE_LANES: u32 = 64u;   // clipmap.rs STAGE_LANES
-const STAGE_ROW: u32 = 320u;    // words: clipmap.rs STAGE_ROW
+const STAGE_LANES: u32 = 12u;   // clipmap.rs STAGE_LANES
+const STAGE_ROW: u32 = 64u;     // words: 256 bytes
 
 // voxel l of the job's brick: two RG8 texels' bytes (distance, id)
 fn voxel(job: Job, l: vec3i, h: f32, cap: f32) -> u32 {
@@ -37,20 +36,18 @@ fn voxel(job: Job, l: vec3i, h: f32, cap: f32) -> u32 {
 
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
-  let j = 2u * wid.x;
-  let base = (j / STAGE_LANES) * 81u * STAGE_ROW + (j % STAGE_LANES) / 2u * 9u;
-  // 81 rows of 9 words, two texels each: 0-8 the first job's, 9-17 the second's
-  for (var i = li; i < 729u; i += 64u) {
-    let row = i / 9u;
-    var v = 0u;
-    for (var t = 0u; t < 2u; t++) {
-      let x = 2u * (i % 9u) + t;
-      if (j + x / 9u >= cu.pool.z) { continue; }
-      let job = jobs[cu.pool.w + j + x / 9u];
-      let L = cu.lv[job.a.w];
-      v |= voxel(job, vec3i(i32(x % 9u), i32(row % 9u), i32(row / 9u)), L.x, L.y) << (16u * t);
-    }
-    stage[base + row * STAGE_ROW + i % 9u] = v;
+  let j = wid.x + 65535u * wid.y;
+  if (j >= cu.pool.z) { return; }
+  let job = jobs[cu.pool.w + j];
+  let L = cu.lv[job.a.w]; let h = L.x; let cap = L.y;
+  let base = (j / STAGE_LANES) * 81u * STAGE_ROW + (j % STAGE_LANES) * 5u;
+  // 81 rows of 5 words: texels 2w, 2w + 1 (w < 4), texel 8 alone
+  for (var i = li; i < 405u; i += 64u) {
+    let row = i / 5u; let w = i % 5u;
+    let y = i32(row % 9u); let z = i32(row / 9u);
+    var v = voxel(job, vec3i(i32(2u * w), y, z), h, cap);
+    if (w < 4u) { v |= voxel(job, vec3i(i32(2u * w) + 1, y, z), h, cap) << 16u; }
+    stage[base + row * STAGE_ROW + w] = v;
   }
 }
 
