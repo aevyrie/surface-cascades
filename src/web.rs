@@ -101,6 +101,12 @@ pub fn rc_load(args: &str) -> u32 {
     crate::web_load(args.to_string())
 }
 
+/// Decode a texture image, in a worker (texture.rs, web/textures.js); undefined if it can't be.
+#[wasm_bindgen]
+pub fn rc_texture(bytes: &[u8], mips: bool) -> Option<js_sys::Array> {
+    crate::texture::web::decoded(bytes, mips)
+}
+
 /// Build a scene (`args` as rc_load's) and create the renderer's passes for it on whatever `navigator.gpu` is, without
 /// starting the app: web/record.mjs records the pipelines they make.
 #[wasm_bindgen]

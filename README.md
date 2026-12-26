@@ -307,6 +307,10 @@ for its device, pipelines and files as it does without them, and is given those 
 recordings (`web/build.sh`), or with settings that may change a shader, makes and fetches them then. Picking another scene before
 the last has loaded ends that one's downloads, its CPU work and its compiles that haven't started.
 
+**Textures.** On the web up to three workers decode a scene's texture images and make their mips, where the images are
+more than 300 kB (`web/textures.js`; the same code as natively, `src/texture.rs`), and end when the last is done.
+Meanwhile as many fewer pipelines compile, so that the scene's build isn't kept waiting for a core.
+
 **Deploy.** `.github/workflows/web.yml` builds the site with `./web/dist.sh` (the wasm build and the native field
 bake in parallel jobs) and pushes it to the `web-dist`
 branch on pushes to main that touch `src/`, `web/`, `assets/scenes/` or the Cargo files (a newer push cancels a running build).

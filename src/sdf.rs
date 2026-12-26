@@ -81,7 +81,7 @@ pub fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfPlan {
     };
     let path = root.join(spec.path);
     let xf = Mat4::from_translation(spec.offset) * Mat4::from_scale(Vec3::splat(spec.scale));
-    let mesh = load_gltf(&path, spec.gltf_scene, xf, spec.emissive_scale).unwrap_or_else(|e| panic!("loading mesh scene: {e}"));
+    let mut mesh = load_gltf(&path, spec.gltf_scene, xf, spec.emissive_scale).unwrap_or_else(|e| panic!("loading mesh scene: {e}"));
     let (lo, hi) = mesh.aabb();
     println!("mesh bounds: min {lo:?} max {hi:?}");
     if scene.bounds.size.min_element() <= 0.0 {
@@ -105,7 +105,7 @@ pub fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfPlan {
         }
     }
     let raster_movers: Vec<_> = scene.movers.iter().filter_map(|m| Some(((m.mesh?)(), m.pose))).take(crate::raster::MAX_MV).collect();
-    let raster = Some(crate::raster::RasterData::from_mesh(&mesh, &raster_movers, crate::scenes::gltf_scene::skin_raster()));
+    let raster = Some(crate::raster::RasterData::from_mesh(&mut mesh, &raster_movers, crate::scenes::gltf_scene::skin_raster()));
     // the triangles the probes snap to (snapper.rs)
     let surface = Some(MeshSurface::new(&mesh.positions, &mesh.indices, &mesh.normals));
     // voxel: what the probes resolve, VOXELS_PER_PROBE per level-0 spacing

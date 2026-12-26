@@ -48,14 +48,16 @@ const rank = label => { const i = ORDER.indexOf(label); return i < 0 ? ORDER.len
 const jobs = new Map();   // key -> {key, rank, load, asked, start, pipeline}: every pipeline asked for, kept for later scenes
 const waiting = new Set();   // the jobs not started
 let load = 0;   // the page's scene loads: a later one's pipelines go first
-let running = 0, queued = false;
+let running = 0, queued = false, taken = 0;
 // Left alone, a browser compiles on all cores but one, and the page's own thread, which shares that one with the rest of
 // the browser, hardly runs until the last is done. One core more is left free for it, so that the page answers and the
 // start view moves meanwhile.
 const most = Math.max(2, (navigator.hardwareConcurrency || 4) - 2);
+/// `n` cores are for work that the scene's build waits for (textures.js): that many compiles fewer start meanwhile.
+export function take(n) { taken = n; next(); }
 function next() {
   queued = false;
-  while (waiting.size && running < most) {
+  while (waiting.size && running < Math.max(1, most - taken)) {
     const j = [...waiting].reduce((a, b) => (b.load - a.load || a.rank - b.rank) > 0 ? b : a);
     waiting.delete(j);
     running++;

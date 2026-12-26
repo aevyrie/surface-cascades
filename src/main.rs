@@ -37,6 +37,7 @@ mod rings;
 mod solver;
 mod state;
 mod taa;
+mod texture;
 mod viewer;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -472,11 +473,14 @@ fn web_load(query: String) -> u32 {
     n
 }
 
-/// Fetch the scene's glb, which scenes::find reads.
+/// Fetch the scene's glb, which scenes::find reads, and decode its textures.
 #[cfg(target_arch = "wasm32")]
 async fn web_fetch_glb(args: &Args) -> Result<(), String> {
     let Some(path) = scenes::glb_path(&args.scene) else { return Ok(()) };
-    assets::web::prefetch_gltf(&web::asset_base(), std::path::Path::new(scenes::split_spec(path).0), &|s| web::status(s)).await
+    let path = std::path::Path::new(scenes::split_spec(path).0);
+    assets::web::prefetch_gltf(&web::asset_base(), path, &|s| web::status(s)).await?;
+    texture::web::prepare(path).await;
+    Ok(())
 }
 
 /// Fetch the clipmap's baked fields (field_asset.rs), which build_sdf reads.

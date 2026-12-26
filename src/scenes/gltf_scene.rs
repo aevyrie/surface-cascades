@@ -350,7 +350,8 @@ pub fn scene(spec: &str) -> Scene {
     // file a procedural scene made (assets.rs provide)
     let file = crate::assets::file(path);
     let raw = crate::assets::read(&file).unwrap_or_else(|e| panic!("{e}"));
-    let (doc, bufs, _) = gltf::import_slice(&raw).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let gltf::Gltf { document: doc, blob } = gltf::Gltf::from_slice(&raw).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let bufs = gltf::import_buffers(&doc, None, blob).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut u = SceneUniforms::default();
     let mut direct: Vec<usize> = vec![];
     // every camera: (node index, name, eye, forward, animated, yfov, room); the first in node order is the scene's camera

@@ -13,7 +13,8 @@
 // The pkg is loaded with a build id in its URLs (web/build.sh writes pkg/build-id.txt), so a browser can never pair a
 // cached old surface-rc.js with a new wasm (or the reverse), whatever cache headers the server sends.
 import { leaveScene, pipelineProgress } from './pipelines.js';
-import { startScene } from './early.js';
+import { startScene, take } from './early.js';
+import { dropTextures, textureWasm } from './textures.js';
 
 const BUILD = await fetch('./pkg/build-id.txt', { cache: 'no-store' }).then(r => r.ok ? r.text() : '').catch(() => '');
 const V = encodeURIComponent(BUILD.trim() || String(Date.now()));
@@ -80,8 +81,11 @@ if ('glbJson' in root.dataset) glbFromJson();
 let wasm = null;      // its exports, once initialised
 let ready = null;     // the initialisation
 const init = () => ready ??= (async () => {
-  const g = await import(`./pkg/surface-rc.js?v=${V}`);
-  await g.default({ module_or_path: `./pkg/surface-rc_bg.wasm?v=${V}` });
+  const js = new URL(`./pkg/surface-rc.js?v=${V}`, import.meta.url).href, url = `./pkg/surface-rc_bg.wasm?v=${V}`;
+  // (streamed where the server gives the wasm its MIME type)
+  const [g, module] = await Promise.all([import(js), WebAssembly.compileStreaming(fetch(url)).catch(async () => WebAssembly.compile(await (await fetch(url)).arrayBuffer()))]);
+  await g.default({ module_or_path: module });
+  textureWasm(js, module, take);
   wasm = g;
 })();
 // the scene's file, its baked fields, and its pipelines unless a setting may change them (early.js), ahead of load()
@@ -224,6 +228,7 @@ function sceneRow() {
     params.delete('cam'); params.delete('room');
     setParam('scene', v);
     leaveScene();
+    dropTextures();
     early();
     load();
   }));
