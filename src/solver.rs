@@ -537,6 +537,12 @@ impl Turns {
     }
 }
 
+/// How many frames' numbers pass before a job's first list, when it starts in a frame whose lists are `n`, the next of them
+/// `at`, with a finished batch of `ready` lists still uploading.
+fn lists_left(n: usize, at: usize, ready: Option<usize>, is_full: bool) -> u32 {
+    (n.saturating_sub(at).max(!is_full as usize) + ready.unwrap_or(0)) as u32
+}
+
 pub struct Solver {
     /// shader prelude; every pass builds on it
     pub prelude: Prelude,
@@ -645,8 +651,6 @@ pub struct Solver {
     /// frames the running job has taken so far, and those the last one took
     job_frames: usize,
     took: usize,
-    /// when the last job started: its batch shows what the frame saw then
-    asked: bevy::platform::time::Instant,
     /// the two jobs' time a frame where they have no thread (the rings' job has what this one leaves, and at least
     /// SLICE_LEAST); and what they took this frame
     pub slice: crate::probe_job::Slice,
@@ -660,6 +664,8 @@ pub struct Solver {
     /// the finished batch's writes on their way to the GPU (`stage`), and how many bytes of them are there
     stage_buf: Option<wgpu::Buffer>,
     staged: usize,
+    /// the batch finished while `ready` was still uploading
+    next: Option<Batch>,
     /// for the next job: ring updates, read-back marks, where the moving objects were
     ring_updates: Vec<crate::rings::RingUpdate>,
     marks: Option<Vec<u32>>,
@@ -1197,13 +1203,13 @@ impl Solver {
             state: Some(Box::new(State { lod, rings: ring_data, bases: bases.clone(), n_total })),
             job_frames: 0,
             took: 1,
-            asked: bevy::platform::time::Instant::now(),
             start: false,
             batch: Batch::default(),
             at: 0,
             ready: None,
             stage_buf: None,
             staged: 0,
+            next: None,
             slice: Default::default(),
             sliced: 0.0,
             ring_updates: vec![],
@@ -1244,19 +1250,16 @@ impl Solver {
         self.job_frames += 1;
         let t0 = bevy::platform::time::Instant::now();
         if let Some((state, batch)) = if sync { self.job.finish() } else { self.job.poll(self.slice.ms) } {
-            // (with the frames its writes take to upload)
-            self.took = self.job_frames + batch.writes.data.len().div_ceil(self.slice.upload()).saturating_sub(1);
+            // (or the frames its writes take to upload: the next job runs meanwhile)
+            self.took = self.job_frames.max(batch.writes.data.len().div_ceil(self.slice.upload()));
             self.cpu_ms.extend([("job time", batch.ms), ("job frames", self.job_frames as f64), ("batch KB", batch.writes.data.len() as f64 / 1024.0), ("batch copies", batch.writes.copies.len() as f64)]);
             self.cpu_ms.extend(["job rings", "job active", "job marks", "job moved", "job lists"].into_iter().zip(batch.parts));
-            (self.state, self.ready, self.staged) = (Some(state), Some(batch), 0);
+            self.finished(state, batch);
         }
         self.sliced = t0.elapsed().as_secs_f64() * 1e3;
         self.cpu_ms.push(("job slice", self.sliced));
         let spent = self.at >= self.batch.lists.len();
-        self.start = self.state.is_some() && if sync { spent && self.ready.is_none() } else {
-            // (a finished batch in the way is applied this frame)
-            self.ready.as_ref().is_none_or(|b| spent && self.staged.saturating_add(self.slice.upload()) >= b.writes.data.len())
-        };
+        self.start = self.state.is_some() && self.next.is_none() && if sync { spent && self.ready.is_none() } else { spent || self.ready.is_none() };
         let (cam, texels) = (Vec3::from_array(cam), work as u64 / 2);
         let t0 = bevy::platform::time::Instant::now();
         if sync {
@@ -1295,14 +1298,24 @@ impl Solver {
             stamp: self.turns.hand(left, lists),
             lists,
             track: lp.track_age,
+            asked: bevy::platform::time::Instant::now(),
         };
         let mut state = self.state.take().unwrap();
         self.job_frames = 0;
-        self.asked = bevy::platform::time::Instant::now();
         self.job.start(|pace| async move {
             let batch = state.run(order, &pace).await;
             (state, batch)
         });
+    }
+
+    /// A job's result: its batch is applied after those before it.
+    fn finished(&mut self, state: Box<State>, batch: Batch) {
+        self.state = Some(state);
+        if self.ready.is_none() {
+            (self.ready, self.staged) = (Some(batch), 0);
+        } else {
+            self.next = Some(batch);
+        }
     }
 
     /// Uploads this frame's part (`Slice::upload`; `all`: the rest) of the finished batch's writes to a buffer of their own, from which
@@ -1390,12 +1403,13 @@ impl Solver {
         if sync && self.start {
             self.start_job(lp, 0, !is_full as usize);
             let (state, batch) = self.job.finish().unwrap();
-            (self.state, self.ready, self.staged) = (Some(state), Some(batch), 0);
+            self.finished(state, batch);
         }
         if self.stage(device, uploads, sync) && self.at >= self.batch.lists.len() {
             if let Some(b) = self.ready.take() {
-                self.cpu_ms.push(("batch age", self.asked.elapsed().as_secs_f64() * 1e3));
+                self.cpu_ms.extend(b.asked.map(|t| ("batch age", t.elapsed().as_secs_f64() * 1e3)));
                 self.apply(uploads, b);
+                (self.ready, self.staged) = (self.next.take(), 0);
                 self.turns.applied(self.batch.lists.len());
             }
         }
@@ -1411,7 +1425,7 @@ impl Solver {
         if !sync && self.start {
             // for the frames after those the lists still to run take, as many as the last job took: its successor is
             // then done when they have run
-            let left = self.batch.lists.len().saturating_sub(self.at).max(!is_full as usize) as u32;
+            let left = lists_left(self.batch.lists.len(), self.at, self.ready.as_ref().map(|b| b.lists.len()), is_full);
             self.start_job(lp, left, if want { self.took.clamp(1, crate::probe_job::MAX_LISTS) } else { 0 });
         }
         self.cpu_ms.push(("batch", lap()));
@@ -1893,7 +1907,7 @@ mod tests {
         let run = |takes: usize, parts: usize, from: usize, off: usize| {
             let what = format!("jobs of {takes} frames, uploads of {parts}, LOD off in frames {from}..{}", from + off);
             let mut turns = super::Turns::default();
-            let (mut batch, mut at, mut ready): (Batch, usize, Option<Batch>) = (Batch::default(), 0, None);
+            let (mut batch, mut at, mut ready, mut next): (Batch, usize, Option<Batch>, Option<Batch>) = (Batch::default(), 0, None, None);
             let mut idle: Option<Box<State>> = Some(state());
             let mut job: Option<(usize, Box<State>, Batch)> = None;
             let (mut took, mut given, mut staged) = (0, 0, 0);
@@ -1901,16 +1915,22 @@ mod tests {
                 let (want, key) = (!(from..from + off).contains(&f), (f / 11 % 2 == 0, true));
                 // follow_rings
                 if let Some((_, s, b)) = job.take_if(|j| f >= j.0) {
-                    assert!(ready.is_none(), "{what}: frame {f} drops a batch");
-                    (idle, ready, took, staged) = (Some(s), Some(b), takes + parts - 1, 0);
+                    assert!(next.is_none(), "{what}: frame {f} drops a batch");
+                    (idle, took) = (Some(s), takes.max(parts));
+                    if ready.is_none() {
+                        (ready, staged) = (Some(b), 0);
+                    } else {
+                        next = Some(b);
+                    }
                 }
-                let start = idle.is_some() && ready.as_ref().is_none_or(|_| at >= batch.lists.len() && staged + 1 >= parts);
+                let start = idle.is_some() && next.is_none() && (at >= batch.lists.len() || ready.is_none());
                 // prepare
                 let mut brought = false;
                 staged += ready.is_some() as usize;
                 if staged >= parts && at >= batch.lists.len() {
                     if let Some(b) = ready.take() {
                         (batch, at, brought) = (b, 0, true);
+                        (ready, staged) = (next.take(), 0);
                         turns.applied(batch.lists.len());
                     }
                 }
@@ -1921,7 +1941,7 @@ mod tests {
                 let full = turns.is_full(want, key);
                 if start {
                     let lists = if want { took.clamp(1, MAX_LISTS) } else { 0 };
-                    let left = batch.lists.len().saturating_sub(at).max(!full as usize) as u32;
+                    let left = super::lists_left(batch.lists.len(), at, ready.as_ref().map(|b| b.lists.len()), full);
                     let first = turns.hand(left, lists);
                     let mut s = idle.take().unwrap();
                     let b = bevy::tasks::block_on(s.run(order(first, lists), &crate::job::Pace::free()));
@@ -1950,7 +1970,7 @@ mod tests {
         };
         for takes in 1..=6 {
             for parts in 1..=4 {
-                let turn = takes + parts - 1;
+                let turn = takes.max(parts);
                 for from in 3 * turn..5 * turn {
                     (1..=2 * turn + 1).for_each(|off| run(takes, parts, from, off));
                 }

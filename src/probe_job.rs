@@ -76,13 +76,16 @@ pub struct Order {
     pub lists: usize,
     /// list the active probes as well (probe-age overlay)
     pub track: bool,
+    /// when it was gathered
+    pub asked: Instant,
 }
 
 pub type Edges = ([[f32; 4]; crate::solver::MAXST], [[f32; 4]; crate::solver::MAXST]);
 
-/// Changed cells of the index less than this apart are written as one run. A smaller gap uploads less in more copies, which
+/// Changed cells of the index, and links, less than this apart are written as one run. A smaller gap uploads less in more copies, which
 /// are cheap on the web and not in D3D12.
 const CELL_GAP: usize = if cfg!(target_arch = "wasm32") { 64 } else { 1024 };
+const LINK_GAP: usize = if cfg!(target_arch = "wasm32") { 4 } else { 64 };
 
 /// What a job made: the ring updates' buffer writes, applied in the frame its first list runs, and the lists.
 #[derive(Default)]
@@ -96,6 +99,8 @@ pub struct Batch {
     /// per entry its active probes: how many, and which (`Order::track`: level-local index, far)
     pub n_act: Vec<u32>,
     pub active: Vec<Vec<(u32, bool)>>,
+    /// when the frame it was made from was
+    pub asked: Option<Instant>,
     /// from the job's start to its end (ms; in slices, the time between them included)
     pub ms: f64,
     /// its parts (ms): the ring updates, the active sets, the marks, the moved objects, the lists
@@ -281,6 +286,7 @@ impl State {
             lists,
             n_act: lod.grids.iter().map(|g| g.n_act as u32).collect(),
             active: if o.track { (0..lod.grids.len()).map(|i| lod.active(i).collect()).collect() } else { vec![] },
+            asked: Some(o.asked),
             ms: t0.elapsed().as_secs_f64() * 1e3,
             parts,
         }
@@ -335,7 +341,7 @@ impl State {
             for r in runs_gap(&d[1], CELL_GAP) {
                 w.put(Dst::Index, (m.index_at as u64 + r.start as u64) * 4, &m.index[r]);
             }
-            for r in runs_gap(&d[2], 64) {
+            for r in runs_gap(&d[2], LINK_GAP) {
                 // (parent indices are the parent entry's slots: cascade.wgsl adds its base)
                 w.put(Dst::Links, (m.base as u64 + r.start as u64) * std::mem::size_of::<ParentLink>() as u64, &m.links[r]);
             }
@@ -409,6 +415,7 @@ pub mod tests {
             stamp,
             lists,
             track: true,
+            asked: Instant::now(),
         }
     }
 
