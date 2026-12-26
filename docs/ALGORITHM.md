@@ -583,6 +583,9 @@ would resolve an occluder's edge finer than the cone is wide.
 Inside solid the march steps at most 3 cm, under half of an open surface's slab in the fields (1.75 voxels, 7 cm at a
 4 cm voxel) and half the thinnest closed wall scenes are built with (`scene_lib.min_thickness`, at least 6.25 cm), so
 a run through either keeps a sample inside it. A point deeper inside solid than the cone's radius blocks the whole disc.
+The receiver lies on a surface, so outside every solid: a ray that starts inside one starts in the margin by which the
+field there is wider than the scene (a thin solid's slab, or a coarse level's error, as beside a window's bar far away),
+and the march goes on past the slab's depth in that level's voxels. A solid that reaches so far covers the point still.
 A light's unoccluded irradiance counts only its part above the receiver's horizon, so its shadow is the visible share
 of that part. A cone toward a light near the horizon reaches below the receiver's own plane, which the march reads as
 an occluder covering exactly the part below the horizon; the share that plane alone would leave (it lies the lift plus

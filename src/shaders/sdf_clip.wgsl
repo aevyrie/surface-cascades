@@ -324,6 +324,8 @@ fn march_level(p: vec3f, o: vec3f, r: vec3f, t: f32, on_ray: bool, sp: ptr<funct
 }
 fn march_static(p: vec3f, L: i32) -> f32 { var h: f32; var lv: i32; return clip_dh_l(p, L, &h, &lv); }
 fn march_dyn(p: vec3f, L: i32) -> vec2f { return clip_dyn_l(p, L); }
+// the slab's depth (SHELL) at window level L
+fn march_slab(L: i32) -> f32 { return SHELL * su.clip_lv[max(L, 0)].x; }
 const SH_LIP: f32 = 1.;   // every read bounds the distance from below
 fn shadow_dyn(p: vec3f) -> vec2f { return clip_dyn(p); }
 // material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)

@@ -238,7 +238,11 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
       inside = solid && d < .001;
       if (inside) {
         // inside a solid run: the whole cone is blocked once a point is deeper than its radius
-        if (-d >= tan_a * t) { return vec3f(0.); }
+        if (-d >= tan_a * t) {
+          let sl = march_slab(L);
+          if (n == 0 && t < sl && sl < tmax) { t = sl; t_p = t; n++; continue; }   // out of the slab it starts in
+          return vec3f(0.);
+        }
         run_close(&rs);
         if (t_in < 0.) { t_in = mix(t_p, t, clamp(d_p / max(d_p - d, 1e-6), 0., 1.)); xc = 1.; if (t_f < 0.) { t_f = t_p; } }
         t_p = t; d_p = d;
@@ -310,6 +314,9 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
 // (and 1 mm) of distance. This is soft_shadow, the shadow factor direct_light_m computes per light.
 // In the open the march steps by the distance, at least half of the cone's radius clamped to [.002, SH_WALL]: samples
 // closer than that would resolve an occluder's edge finer than the cone is wide.
+// A receiver lies on a surface, so outside every solid. A ray that starts inside one starts in the margin by which the
+// field there is wider than the scene: a thin solid's slab, or a coarse level's error (a window's bar far away). The
+// march goes on past the slab's depth in that level's voxels (march_slab); a solid that reaches so far covers it still.
 // Inside solid the march steps by the depth, at least a quarter of the cone's radius clamped to [.01, SH_WALL]. SH_WALL
 // is under half of an open surface's slab in the fields (fields.rs SHELL: 1.75 voxels, 7 cm at a 4 cm voxel) and half
 // the thinnest closed wall scenes are built with (tools/scenes scene_lib.min_thickness, at least 6.25 cm), so a run
