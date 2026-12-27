@@ -457,6 +457,7 @@ fn web_load(query: String) -> u32 {
         let mut planned = job::in_slices(&pause, async |pace| plan_scene(&args, &pace).await).await;
         web_fetch_fields(&mut planned, &pause).await?;
         let Some((scene, mut sdf)) = build_sdf(&args, planned) else { return Ok(()) };
+        order_coplanar(&mut sdf, &pause).await;
         fill_clipmap(&scene, &mut sdf, &pause).await;
         let probes = place_probes(&args, &scene, &sdf, &pause).await;
         let mut b = finish_build(&args, scene, sdf, probes);
@@ -509,6 +510,7 @@ async fn web_record(query: &str) -> Result<(), String> {
     let mut planned = plan_scene(&args, &job::Pace::free()).await;
     web_fetch_fields(&mut planned, &async || ()).await?;
     let (scene, mut sdf) = build_sdf(&args, planned).ok_or("no scene")?;
+    order_coplanar(&mut sdf, &async || ()).await;
     fill_clipmap(&scene, &mut sdf, &async || ()).await;
     let probes = place_probes(&args, &scene, &sdf, &async || ()).await;
     let b = finish_build(&args, scene, sdf, probes);
@@ -540,7 +542,7 @@ fn scripted(args: &Args) -> bool {
     args.opts.shot.is_some() || args.opts.bench.is_some() || args.opts.ghost.is_some() || args.raw.iter().any(|a| a == "--frames")
 }
 
-/// A scene with its glTF loaded and its SDF planned (main.rs `plan_scene`), to be built (`build_sdf`, `fill_clipmap`, `place_probes`, `finish_build`).
+/// A scene with its glTF loaded and its SDF planned (main.rs `plan_scene`), to be built (`build_sdf`, `order_coplanar`, `fill_clipmap`, `place_probes`, `finish_build`).
 struct Planned {
     scene: scenes::Scene,
     plan: sdf::SdfPlan,
@@ -554,6 +556,7 @@ struct Planned {
 fn build_scene(args: &Args) -> Option<loader::SceneBuild> {
     let (scene, mut sdf) = build_sdf(args, job::now(plan_scene(args, &job::Pace::free())))?;
     let probes = bevy::tasks::block_on(async {
+        order_coplanar(&mut sdf, &async || ()).await;
         fill_clipmap(&scene, &mut sdf, &async || ()).await;
         place_probes(args, &scene, &sdf, &async || ()).await
     });
@@ -641,6 +644,13 @@ fn build_sdf(args: &Args, p: Planned) -> Option<(scenes::Scene, sdf::SdfProvider
         return None; // debug: SDF bake (+ SDF_SLICES dumps) without opening a window
     }
     Some((scene, sdf))
+}
+
+/// The order in which the mesh's coplanar surfaces draw (raster.rs RasterData::order_coplanar).
+async fn order_coplanar(sdf: &mut sdf::SdfProvider, pause: &impl AsyncFn()) {
+    if let Some(r) = &mut sdf.raster {
+        r.order_coplanar(sdf.geometry, pause).await;
+    }
 }
 
 /// The clipmap's bricks around the initial camera (clipmap.rs FieldsInit::fill_first).

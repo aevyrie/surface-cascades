@@ -343,7 +343,7 @@ impl Reference {
                     let [(p0, n0, t0), (p1, n1, t1), (p2, n2, t2)] = [v(ix[0]), v(ix[1]), v(ix[2])];
                     let f = (p1 - p0).cross(p2 - p0).normalize_or_zero();
                     let n = [n0, n1, n2].map(|n| if n.length_squared() > 0.0 { n.normalize() } else { f });
-                    Tri { p: [p0, p1, p2], n, uv: [t0, t1, t2], mat: r.vmat[ix[0] as usize] }
+                    Tri { p: [p0, p1, p2], n, uv: [t0, t1, t2], mat: r.vmat[ix[0] as usize] & 0xffff }
                 })
                 .collect();
             if !tris.is_empty() {

@@ -16,8 +16,9 @@ use crate::gpu_util::*;
 use crate::mesh::TriMesh;
 use crate::scenes::{Pose, SceneTime};
 use crate::texture::{TEX_MAX, TEX_MIN};
-use bevy::math::{UVec2, Vec3};
+use bevy::math::{UVec2, Vec2, Vec3};
 use bytemuck::{Pod, Zeroable};
+use rayon::prelude::*;
 
 /// CPU-side raster payload (built in the main world, uploaded in the render world).
 const CLUSTER: u32 = 512;
@@ -28,6 +29,10 @@ pub const MAX_MV: usize = 8;
 pub const TEX_BUCKETS: usize = (TEX_MAX / TEX_MIN).ilog2() as usize + 1;
 /// layers per bucket (WebGPU's default maxTextureArrayLayers); an image that doesn't fit moves to the next bucket down
 const TEX_LAYERS: usize = 256;
+
+/// bits of the vertex material word above the material's 16 and the mover's 4
+const RANK_SHIFT: u32 = 20;
+const MAX_RANK: u32 = 15;
 
 static SMALL_CULL: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| std::env::var("RASTER_SMALL").ok().and_then(|v| v.parse().ok()));
 
@@ -43,10 +48,13 @@ pub struct RasterData {
     /// per vertex (pos, u), (normal, v)
     pub vp: Vec<[f32; 4]>,
     pub vn: Vec<[f32; 4]>,
-    /// material per vertex
+    /// material per vertex | (mover + 1) << 16 | the triangle's place in front of those it is coplanar with
+    /// (`order_coplanar`) << RANK_SHIFT
     pub vmat: Vec<u32>,
     /// 3 per triangle, in cluster order
     pub index: Vec<u32>,
+    /// each static triangle's number in the mesh, until `order_coplanar`
+    order: Vec<u32>,
     /// static triangles: [0, n_tri) of the index buffer; the movers' follow
     pub n_tri: u32,
     /// triangles [0, n_opaque) have no alpha cutoff (sorted first)
@@ -183,6 +191,7 @@ impl RasterData {
         pace.tick().await;
         sort_by_bits(&mut keys, 31, pace).await;
         let tri: Vec<[u32; 4]> = keys.iter().map(|&(_, i)| tri[i as usize]).collect();
+        let order = keys.into_iter().map(|k| k.1).collect();
         pace.tick().await;
         let n_opaque = tri.iter().take_while(|t| !masked(t)).count() as u32;
         let mut clusters = vec![];
@@ -268,8 +277,226 @@ impl RasterData {
             mv_tris.len()
         );
         let mv_poses = movers.iter().map(|m| m.1).collect();
-        Self { vp, vn, vmat, index, mats, buckets, n_opaque, clusters, n_tri, mv_tri, mv_poses, skin }
+        Self { vp, vn, vmat, index, order, mats, buckets, n_opaque, clusters, n_tri, mv_tri, mv_poses, skin }
     }
+
+    /// Gives surfaces at the same place an order, which they have none of by depth: rounding would choose one per pixel
+    /// and frame. A triangle's rank (`coplanar_ranks`) goes into its vertices' material words, and raster.wgsl
+    /// project_ranked draws it that much nearer. `geometry` (sdf.rs `ClipPlan::hash_geometry`) names the ranks stored
+    /// ahead (stored.rs); a page without them draws unranked.
+    pub async fn order_coplanar(&mut self, geometry: Option<blake3::Hash>, pause: &impl AsyncFn()) {
+        let t0 = bevy::platform::time::Instant::now();
+        let order = std::mem::take(&mut self.order);
+        let name = match geometry {
+            Some(g) => {
+                let draws = crate::job::in_slices(pause, async |pace| {
+                    let mut h = blake3::Hasher::new();
+                    for part in order.chunks(1 << 16) {
+                        pace.tick().await;
+                        h.update(bytemuck::cast_slice(part));
+                    }
+                    h.finalize()
+                });
+                Some(crate::stored::Name::new(RANKS).hash(&g).hash(&draws.await))
+            }
+            None => None,
+        };
+        let ranked = crate::stored::or_none("coplanar order", name, async |b| ranked_from(b, order.len()), async || self.ranked(&order), |r| ranked_bytes(r)).await;
+        let ranked = ranked.unwrap_or_default();
+        // the ranked triangles get vertices of their own
+        crate::job::in_slices(pause, async |pace| {
+            let mut own = std::collections::HashMap::with_capacity(2 * ranked.len());
+            for (k, &(t, rank)) in ranked.iter().enumerate() {
+                if k % 1024 == 0 {
+                    pace.tick().await;
+                }
+                for ix in &mut self.index[3 * t as usize..][..3] {
+                    let v = *ix as usize;
+                    *ix = *own.entry((*ix, rank)).or_insert_with(|| {
+                        self.vp.push(self.vp[v]);
+                        self.vn.push(self.vn[v]);
+                        self.vmat.push(self.vmat[v] | rank << RANK_SHIFT);
+                        self.vp.len() as u32 - 1
+                    });
+                }
+            }
+        })
+        .await;
+        let n = ranked.len();
+        println!("raster: {n} triangles in front of coplanar ones, {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+    }
+
+    /// The triangles of a rank above 0, in the index buffer's order, each with its rank. `order`: their numbers in the
+    /// mesh, by which they are ranked.
+    fn ranked(&self, order: &[u32]) -> Vec<(u32, u32)> {
+        let mut tris = vec![[Vec3::ZERO; 3]; order.len()];
+        for (t, &i) in self.index.chunks_exact(3).zip(order) {
+            tris[i as usize] = [t[0], t[1], t[2]].map(|v| Vec3::from_slice(&self.vp[v as usize][..3]));
+        }
+        let ranks = coplanar_ranks(&tris);
+        order.iter().enumerate().map(|(t, &i)| (t as u32, ranks[i as usize])).filter(|r| r.1 > 0).collect()
+    }
+}
+
+/// Triangles to a task of `coplanar_ranks`
+const TIE_CHUNK: usize = 4096;
+/// How far a surface moves in front of one it is coplanar with, in pixels: twice the 1/256 the rasterizer rounds
+/// vertices to, which tilts two triangles' depths apart by as much.
+pub const COPLANAR_PX: f32 = 1.0 / 128.0;
+
+/// The stored ranks and the version of the code that computes them. Any change to what `coplanar_ranks` gives for the
+/// same triangles, or to `ranked_bytes`, changes it (the test `coplanar_ranks_output` holds a hash of one result, so a
+/// change that does not fails).
+const RANKS: &str = "coplanar order 1";
+
+/// `RasterData::ranked`'s list for the scene's stored results: per entry the triangles from the one before, and its
+/// rank in the low 4 bits, 7 bits to a byte.
+fn ranked_bytes(ranked: &[(u32, u32)]) -> Vec<u8> {
+    let (mut out, mut last) = (vec![], 0);
+    for &(t, rank) in ranked {
+        let mut v = (t - last) as u64 * 16 + rank as u64;
+        while v > 127 {
+            out.push(v as u8 | 128);
+            v >>= 7;
+        }
+        out.push(v as u8);
+        last = t;
+    }
+    out
+}
+
+/// The list, of `n` triangles, from its bytes; None if they aren't one's.
+fn ranked_from(b: &[u8], n: usize) -> Option<Vec<(u32, u32)>> {
+    let (mut out, mut t, mut v, mut shift) = (vec![], 0u64, 0u64, 0);
+    for &x in b {
+        v |= ((x & 127) as u64) << shift;
+        shift += 7;
+        if x < 128 {
+            t += v >> 4;
+            if t >= n as u64 || v & 15 == 0 {
+                return None;
+            }
+            out.push((t as u32, v as u32 & 15));
+            (v, shift) = (0, 0);
+        } else if shift > 35 {
+            return None;
+        }
+    }
+    (shift == 0).then_some(out)
+}
+
+/// Each triangle's rank among those it overlaps in one plane: 0, or one more than the highest of the earlier triangles
+/// there, so the later one is in front. Coplanar: within 8 roundings of the largest coordinate.
+/// A triangle enters the cells its bounds touch in the plane across its normal's largest axis, by its plane's height
+/// at the cell's centre; coplanar triangles of a cell meet at one height (or next to a step of it, hence both).
+fn coplanar_ranks(tris: &[[Vec3; 3]]) -> Vec<u32> {
+    let ext = tris.iter().flatten().fold(0f32, |a, p| a.max(p.abs().max_element()));
+    let tol = (8.0 * f32::EPSILON * ext).max(1e-6);
+    let step = 16.0 * tol;
+    let cell = (ext / 64.0).max(1e-3);
+    let at = |i: u32| tris[i as usize];
+    let across = |v: Vec3, ax: usize| Vec2::new(v[(ax + 1) % 3], v[(ax + 2) % 3]);
+    // (without SSE4.1, f32::floor is a call)
+    let floor = |x: f32| {
+        let i = x as i32;
+        i - (x < i as f32) as i32
+    };
+    // (cell and height, triangle | axis << 30)
+    let mut faces: Vec<(u64, u32)> = (0..tris.len().div_ceil(TIE_CHUNK))
+        .into_par_iter()
+        .map(|c| {
+            let mut out = Vec::with_capacity(2 * TIE_CHUNK);
+            for i in (c * TIE_CHUNK) as u32..((c + 1) * TIE_CHUNK).min(tris.len()) as u32 {
+                let p = at(i);
+                let n = (p[1] - p[0]).cross(p[2] - p[0]);
+                let a = n.abs();
+                let m = a.max_element();
+                if !(m > 0.0) {
+                    continue;
+                }
+                // across a 45 degree face rounding may choose either axis: the lower one until the other is clearly larger
+                let ax = if a.x >= 0.999 * m { 0 } else if a.y >= 0.999 * m { 1 } else { 2 };
+                let q = p.map(|p| across(p, ax));
+                let (lo, hi) = (q[0].min(q[1]).min(q[2]) / cell, q[0].max(q[1]).max(q[2]) / cell);
+                let slope = across(n, ax) / n[ax];
+                for y in floor(lo.y)..=floor(hi.y) {
+                    for x in floor(lo.x)..=floor(hi.x) {
+                        let c = (Vec2::new(x as f32, y as f32) + 0.5) * cell;
+                        let h = (p[0][ax] - slope.dot(c - q[0])) / step;
+                        let k = floor(h);
+                        let f = h - k as f32;
+                        let key = |k: i32| [x, y, k, ax as i32].iter().fold(0u64, |h, &v| (h ^ v as u32 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29));
+                        out.push((key(k), i | (ax as u32) << 30));
+                        if f < 0.125 {
+                            out.push((key(k - 1), i | (ax as u32) << 30));
+                        } else if f > 0.875 {
+                            out.push((key(k + 1), i | (ax as u32) << 30));
+                        }
+                    }
+                }
+            }
+            out
+        })
+        .flatten_iter()
+        .collect();
+    faces.par_sort_unstable();
+    // the overlapping pairs (later, earlier)
+    let mut pairs: Vec<(u32, u32)> = faces
+        .par_chunk_by(|a, b| a.0 == b.0)
+        .flat_map_iter(|g| {
+            let mut out = vec![];
+            if g.len() == 1 {
+                return out;
+            }
+            let ax = (g[0].1 >> 30) as usize;
+            // each triangle's bounds across the axis
+            let g: Vec<(u32, Vec2, Vec2)> = g
+                .iter()
+                .map(|&(_, i)| {
+                    let i = i & 0x3fff_ffff;
+                    let q = at(i).map(|p| across(p, ax));
+                    (i, q[0].min(q[1]).min(q[2]) + 4.0 * tol, q[0].max(q[1]).max(q[2]))
+                })
+                .collect();
+            for (k, &(j, lo, hi)) in g.iter().enumerate().skip(1) {
+                for &(i, l, h) in &g[..k] {
+                    if l.x >= hi.x || lo.x >= h.x || l.y >= hi.y || lo.y >= h.y {
+                        continue;
+                    }
+                    let (a, b) = (at(i), at(j));
+                    if !overlap(a.map(|p| across(p, ax)), b.map(|p| across(p, ax)), 4.0 * tol) {
+                        continue;
+                    }
+                    // the larger one's plane is the surer
+                    let (na, nb) = ((a[1] - a[0]).cross(a[2] - a[0]), (b[1] - b[0]).cross(b[2] - b[0]));
+                    let (s, l, n) = if na.length_squared() < nb.length_squared() { (a, b, nb) } else { (b, a, na) };
+                    let n = n.normalize_or_zero();
+                    if s.iter().all(|&p| (p - l[0]).dot(n).abs() <= tol) {
+                        out.push((j, i));
+                    }
+                }
+            }
+            out
+        })
+        .collect();
+    pairs.par_sort_unstable();
+    let mut rank = vec![0u32; tris.len()];
+    for (j, i) in pairs {
+        rank[j as usize] = rank[j as usize].max((rank[i as usize] + 1).min(MAX_RANK));
+    }
+    rank
+}
+
+/// Whether two triangles of a plane share an area: no edge of either has the other within `e` of its outer side.
+fn overlap(a: [Vec2; 3], b: [Vec2; 3], e: f32) -> bool {
+    let apart = |a: &[Vec2; 3], b: &[Vec2; 3]| {
+        let s = (a[1] - a[0]).perp_dot(a[2] - a[0]).signum();
+        (0..3).any(|k| {
+            let d = (a[(k + 1) % 3] - a[k]).normalize_or_zero();
+            b.iter().all(|&p| s * d.perp_dot(p - a[k]) <= e)
+        })
+    };
+    !apart(&a, &b) && !apart(&b, &a)
 }
 
 #[repr(C)]
@@ -624,6 +851,8 @@ impl RasterPass {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn bits_sort_as_a_stable_sort() {
         let mut v: Vec<(u32, u32)> = (0..5000u32).map(|i| (i.wrapping_mul(2654435761) >> 1 & !0xff0, i)).collect();
@@ -632,5 +861,49 @@ mod tests {
         w.sort_by_key(|e| e.0);
         crate::job::now(super::sort_by_bits(&mut v, 31, &crate::job::Pace::free()));
         assert_eq!(v, w);
+    }
+    /// A quad (two triangles) at height z, in the plane tilted by `m`.
+    fn quad(tris: &mut Vec<[Vec3; 3]>, x: f32, y: f32, w: f32, z: f32, m: f32) {
+        let [a, b, c, d] = [(x, y), (x + w, y), (x + w, y + w), (x, y + w)].map(|(x, y)| Vec3::new(x, y, z + m * x));
+        tris.extend([[a, b, c], [a, c, d]]);
+    }
+
+    #[test]
+    fn coplanar_ranks_order_overlaps_only() {
+        for m in [0.0, 0.3, 1.0, 5.0] {
+            let mut tris = vec![];
+            quad(&mut tris, 100.0, 0.0, 8.0, 3.0, m); // the first
+            quad(&mut tris, 101.0, 1.0, 0.5, 3.0, m); // on it
+            quad(&mut tris, 101.1, 1.1, 0.2, 3.0, m); // on both
+            quad(&mut tris, 108.0, 0.0, 8.0, 3.0, m); // beside it, sharing an edge
+            quad(&mut tris, 100.0, 0.0, 8.0, 3.01, m); // 1 cm above
+            quad(&mut tris, 108.0, 0.0, 8.0, 3.0, m); // the one beside it again
+            let r = coplanar_ranks(&tris);
+            assert_eq!(r[..2], [0, 0], "slope {m}");
+            assert_eq!(r[2..4].iter().max(), Some(&1), "slope {m}");
+            assert_eq!(r[4..6].iter().max(), Some(&2), "slope {m}");
+            assert_eq!(r[6..10], [0; 4], "slope {m}");
+            assert_eq!(r[10], 1, "slope {m}");
+        }
+    }
+
+    /// The stored list reads back as it was; what it is changes only with RANKS.
+    #[test]
+    fn coplanar_ranks_output() {
+        let mut tris = vec![];
+        for i in 0..400u32 {
+            let f = |k: u32| (i.wrapping_mul(k) >> 8 & 1023) as f32 / 64.0;
+            quad(&mut tris, f(2654435761), f(1597334677), 0.3 + f(3812015801) / 8.0, (i % 3) as f32, (i % 2) as f32 * 0.7);
+        }
+        let ranked: Vec<_> = (0u32..).zip(coplanar_ranks(&tris)).filter(|r| r.1 > 0).collect();
+        assert!(ranked.len() > 100);
+        let bytes = ranked_bytes(&ranked);
+        assert_eq!(ranked_from(&bytes, tris.len()).as_ref(), Some(&ranked));
+        assert_eq!(ranked_from(&[], 0), Some(vec![]));
+        assert!(ranked_from(&bytes, ranked.last().unwrap().0 as usize).is_none() && ranked_from(&[&bytes[..], &[128]].concat(), tris.len()).is_none());
+        let far = vec![(3, 1), (200_000_000, 15)];
+        assert_eq!(ranked_from(&ranked_bytes(&far), 200_000_001), Some(far));
+        let got = blake3::hash(&bytes).to_hex()[..16].to_string();
+        assert_eq!(got, "2c446920128215ed", "the ranks changed: change RANKS and this hash to {got}");
     }
 }

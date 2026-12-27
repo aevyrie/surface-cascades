@@ -1,13 +1,13 @@
 // Mesh G-buffer by vertex pulling: the static mesh in world space, the mesh movers' triangles in their own frame,
 // posed by mv, and skinned meshes by linear-blend skinning (vs_skin) (raster.rs).
-// proj: tan_h, aspect, near; jit.xy: TAA offset (NDC); mv: per mover (raster.rs MAX_MV = 8), world-from-local
+// proj: tan_h, aspect, near, coplanar angle (project_ranked); jit.xy: TAA offset (NDC); mv: per mover (raster.rs MAX_MV = 8), world-from-local
 // rows (zero while it is off); opts.x: base-colour textures on (1) or off (0: no textured albedo in the G-buffer, so
 // primary pixels take the material's mean albedo, as the GI does)
 struct RasterU { eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f, proj: vec4f, jit: vec4f, opts: vec4f, mv: array<vec4f, 24> }
 @group(0) @binding(0) var<uniform> ru: RasterU;
 @group(0) @binding(1) var<storage, read> vpos: array<vec4f>;   // (pos, u)
 @group(0) @binding(2) var<storage, read> vnrm: array<vec4f>;   // (normal, v)
-@group(0) @binding(3) var<storage, read> vmat: array<u32>;    // material per vertex (indexed draw) | (mover + 1) << 16
+@group(0) @binding(3) var<storage, read> vmat: array<u32>;    // material per vertex (indexed draw) | (mover + 1) << 16 | coplanar rank << 20
 @group(0) @binding(4) var<storage, read> mats: array<vec4f>;   // 2 per material: baseColorFactor, (layer or -1, alpha cutoff or -1, bucket, -)
 @group(0) @binding(5) var base_samp: sampler;
 // skinned meshes (skin.rs): 5 per vertex: (pos, u), (normal, v), joints, weights, (material, -, -, -) in the bind pose;
@@ -32,13 +32,27 @@ fn vs(@builtin(vertex_index) k: u32) -> VOut {
   let a = vpos[k]; let b = vnrm[k]; let mw = vmat[k];
   var o: VOut;
   o.p = a.xyz; o.n = b.xyz; o.uv = vec2f(a.w, b.w); o.mat = mw & 0xffffu;
-  let mv = mw >> 16u;
+  let mv = (mw >> 16u) & 15u;
   if (mv > 0u) {
     let r0 = ru.mv[3u * mv - 3u]; let r1 = ru.mv[3u * mv - 2u]; let r2 = ru.mv[3u * mv - 1u];
     o.p = vec3f(dot(r0.xyz, a.xyz) + r0.w, dot(r1.xyz, a.xyz) + r1.w, dot(r2.xyz, a.xyz) + r2.w);
     o.n = vec3f(dot(r0.xyz, b.xyz), dot(r1.xyz, b.xyz), dot(r2.xyz, b.xyz));
   }
-  o.pos = project(o.p);
+  o.pos = project_ranked(o.p, o.n, mw >> 20u);
+  return o;
+}
+// A surface in front of rank others it is coplanar with (raster.rs coplanar_ranks) takes the depth of a plane rank * s
+// nearer along its normal. The nearer plane's reversed depth is the plane's own times 1 + s / c, c the eye's distance from
+// it, at every pixel, so a flat surface stays flat. s covers what tells two triangles of one plane apart: the rounding of
+// positions, and the rasterizer's rounding of vertices, a fixed angle of the pixel's distance. That is under a pixel's
+// 1/128 for each rank, so nothing hidden comes into view. Seen edge-on, c is at least 1/50 of the distance.
+fn project_ranked(p: vec3f, n: vec3f, rank: u32) -> vec4f {
+  var o = project(p);
+  if (rank > 0u) {
+    let d = p - ru.eye.xyz; let r = length(d); let a = abs(p) + abs(ru.eye.xyz);
+    let s = ru.proj.w * r + 1.2e-7 * max(a.x, max(a.y, a.z));
+    o.z *= 1. + f32(rank) * s / max(abs(dot(d, normalize(n))), .02 * r);
+  }
   return o;
 }
 // Reversed depth without a far plane: near / w, 1 at the near plane and 0 at infinity. A float is finest near 0, where the

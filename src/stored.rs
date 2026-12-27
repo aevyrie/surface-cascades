@@ -2,6 +2,7 @@
 //! each result to the scene's fields file, under a name that is a hash of everything it is computed from (`Name`),
 //! the version of the code that computes it included. A load whose inputs differ (another camera, another setting)
 //! finds no result of its name and computes it, so a stored result is never a wrong one, only missing.
+//! One that takes the page too long to compute it does without (`or_none`).
 
 /// The hash of a result's inputs.
 #[derive(Clone)]
@@ -48,7 +49,7 @@ pub async fn or<T>(what: &str, name: Option<Name>, read: impl AsyncFnOnce(&[u8])
             Some(b) => read(b).await,
             None => None,
         };
-        web_sys::console::log_1(&format!("{what}: {}", if stored.is_some() { "stored" } else { "computed" }).into());
+        web_sys::console::log_1(&format!("{what}: {}", if stored.is_some() { "stored" } else { "not stored" }).into());
         if let Some(r) = stored {
             return r;
         }
@@ -65,6 +66,18 @@ pub async fn or<T>(what: &str, name: Option<Name>, read: impl AsyncFnOnce(&[u8])
     }
 }
 
+/// `or` for a result that is too slow to compute as a page loads: without a stored one the page gets None. The build that
+/// records computes it, and natively it always is.
+pub async fn or_none<T>(what: &str, name: Option<Name>, read: impl AsyncFnOnce(&[u8]) -> Option<T>, compute: impl AsyncFnOnce() -> T, write: impl FnOnce(&T) -> Vec<u8>) -> Option<T> {
+    #[cfg(target_arch = "wasm32")]
+    let on = web::recording();
+    #[cfg(not(target_arch = "wasm32"))]
+    let on = true;
+    let compute = async || if on { Some(compute().await) } else { None };
+    // (written only while a build records, when there is one)
+    or(what, name, async |b| read(b).await.map(Some), compute, |r| r.as_ref().map_or(vec![], write)).await
+}
+
 #[cfg(target_arch = "wasm32")]
 mod web {
     use wasm_bindgen::{JsCast, JsValue};
@@ -78,9 +91,14 @@ mod web {
 
     /// Hands a result to the build that records, if one does.
     pub fn put(path: &str, bytes: impl FnOnce() -> Vec<u8>) {
-        if function("rcStore").is_some() {
+        if recording() {
             call("rcStore", &[path.into(), js_sys::Uint8Array::from(&bytes()[..]).into()]);
         }
+    }
+
+    /// Whether a build records.
+    pub fn recording() -> bool {
+        function("rcStore").is_some()
     }
 
     /// The page's function (web/early.js, web/record.mjs), if it has it.

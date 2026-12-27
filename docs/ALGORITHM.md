@@ -84,7 +84,12 @@ pixel's surface point and shading normal are the mesh's: its position and interp
 The G-buffer keeps, per pixel, the distance along the pixel's ray (32-bit float; the point is rebuilt from it), the
 normal and material id (half floats) and the albedo (8 bits in sRGB, as the textures store it).
 The raster depth is reversed (near over distance, in 32-bit floats), so surfaces separate at the same fraction of their
-distance everywhere, about 1e-7.
+distance everywhere, about 1e-7. Surfaces at the same place have no order by depth, so the scene's build gives them
+one: each static triangle is ranked over the earlier ones it overlaps in one plane (`raster.rs` `coplanar_ranks`), and a
+ranked surface takes the depth of a plane 1/128 of a pixel, plus the rounding of positions, nearer along its normal per
+rank (`raster.wgsl` `project_ranked`): more than rounding can tilt two triangles of a plane apart, and too little to
+bring a hidden surface into view. All other triangles keep their exact depth. The web page has the ranks stored with the
+scene's fields (src/stored.rs) and never computes them: geometry other than the recorded draws unranked there.
 
 - **E1, SDF approximation.** Hits and normals are off by O(h). Gaps narrower than about 2h close. An open
   surface's back side is 1.75 voxels thicker than it is: its occlusion reaches that far behind it and, behind its
