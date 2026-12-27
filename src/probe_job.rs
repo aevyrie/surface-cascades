@@ -19,7 +19,9 @@ use bevy::platform::time::Instant;
 pub const MAX_LISTS: usize = 8;
 
 /// The jobs' time per frame on the web, whose build has no thread for them (ms): half of what the frame's other work leaves
-/// of the display's period, but at least SLICE_LEAST or SLICE_SHARE of the frame, and at most SLICE_MOST.
+/// of the display's period; or SLICE_SHARE of the frame where that is more, and twice that as far as it costs no refresh:
+/// up to what is left of the period, or where the other work alone is longer than it. At least SLICE_LEAST, at most
+/// SLICE_MOST.
 pub struct Slice {
     /// the display's period, as far as frames have shown it, and the other work of a frame
     period: f64,
@@ -50,8 +52,9 @@ impl Slice {
         // the shortest interval lately; missed frames don't count as a longer period, or they would go on being missed
         self.period = interval.min(self.period * 1.01).clamp(4.0, 1e3 / 60.0);
         self.busy = busy.max(0.9 * self.busy + 0.1 * busy);
-        let least = (SLICE_SHARE * interval).clamp(SLICE_LEAST, SLICE_MOST);
-        self.ms = (0.5 * (self.period - self.busy)).clamp(least, SLICE_MOST);
+        let (left, share) = (self.period - self.busy, SLICE_SHARE * interval);
+        let free = if left > 0.0 { left.min(2.0 * share) } else { 2.0 * share };
+        self.ms = (0.5 * left).max(share).max(free).clamp(SLICE_LEAST, SLICE_MOST);
     }
 
     /// The rings' time in this frame after `sliced` ms of the job's. `first`: they have yet to reach a camera, the light
@@ -498,7 +501,7 @@ pub mod tests {
         assert_eq!(b(0, 1.0, 0.0).next_lists(1), 1);
     }
 
-    /// The slices take part of the time a frame has left, and of a frame that has none a tenth.
+    /// The slices take part of the time a frame has left, and of one with little left a share.
     #[test]
     fn slices_fill_spare_time() {
         let settle = |interval: f64, busy: f64| {
@@ -507,11 +510,13 @@ pub mod tests {
             s.ms
         };
         assert_eq!(settle(16.7, 4.0), SLICE_MOST);
-        assert!((settle(16.7, 12.0) - 2.33).abs() < 0.01);
+        assert!((settle(10.0, 5.0) - 2.5).abs() < 0.01);
+        assert!((settle(16.0, 12.0) - 3.2).abs() < 0.01);
+        assert!((settle(16.0, 14.0) - 2.0).abs() < 0.01);
         assert_eq!(settle(8.3, 8.0), SLICE_LEAST);
-        // a frame of the GPU's or one that missed its refresh has no more time for it
+        // a frame longer than its refresh
+        assert!((settle(18.0, 17.0) - 3.6).abs() < 0.01);
         assert!((settle(33.3, 15.0) - 3.33).abs() < 0.01);
-        assert!((settle(25.0, 24.0) - 2.5).abs() < 1e-9);
         assert_eq!(settle(200.0, 200.0), SLICE_MOST);
     }
 

@@ -467,8 +467,9 @@ this order, and every kind can be cut to what is left:
   over space, so a lookup's eight probes hold the same mix of ages everywhere. The clock ticks when the set is done.
 
 The lists are made off the frame, by one job at a time on a thread of its own (`probe_job.rs`; on the web in slices:
-half of what a frame's other work leaves of the display's period, up to 4 ms, and at least 1 ms or a tenth of the
-frame; until the rings first reach a camera they take all a frame leaves but 3 ms, up to half the period). A job takes in what happened since the last: probes the rings placed, contribution marks read back, every
+half of what a frame's other work leaves of the display's period, or if more a tenth of the frame, and a fifth where that
+costs no refresh, always 1 to 4 ms; until the rings first reach a camera they take all a frame leaves but 3 ms, up to
+half the period). A job takes in what happened since the last: probes the rings placed, contribution marks read back, every
 pose the moving objects went through, the camera. It gives back a batch: the rings' buffer writes, and the lists of the
 next frames, as many as the last job took frames, but no more than take it as long as its other work (and at most 8). A frame runs the next list and never waits for a job; when
 the lists run out before the next batch is there, they run again, so light goes on settling and probes near a moving
