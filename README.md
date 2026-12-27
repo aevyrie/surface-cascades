@@ -301,8 +301,8 @@ them with the glbs.
 scene is picked from the list, while the renderer builds it: the GPU device, the renderer's compute pipelines and the scene's files (`web/early.js`). `node web/record.mjs dist` (the last
 step of `./web/dist.sh`; no GPU) writes each scene's pipelines (`pkg/scenes/<scene>.json`, about 110 KB compressed) and
 its baked fields in one file (`.fields`) by building the scene in the wasm on a stand-in for WebGPU. With the fields go
-the slowest result of the scene's start (`src/stored.rs`: the probe rings' sizes), named by a hash of
-all it is computed from and its code's version: a load with another camera or setting finds none and computes it.
+the slowest results of the scene's start (`src/stored.rs`: the probe rings' sizes, the clipmap's first fill), each named by a hash of
+all it is computed from and its code's version: a load with another camera or setting finds none and computes them.
 `node web/stored.mjs dist <url>` checks that Chrome computes the same. The renderer asks
 for its device, pipelines and files as it does without them, and is given those already under way. Behind a scene on the
 screen pipelines start one by one, so their shaders' parsing never holds up its frames for long. A page without

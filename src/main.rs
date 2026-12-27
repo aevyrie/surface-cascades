@@ -648,7 +648,7 @@ async fn fill_clipmap(scene: &scenes::Scene, sdf: &mut sdf::SdfProvider, pause: 
     let t0 = bevy::platform::time::Instant::now();
     let lights = solver::static_lights(&scene.direct_ids, sdf.mesh_mats.len());
     if let Some(f) = &mut sdf.fields {
-        f.fill_first(&lights, pause).await;
+        f.fill_first(&lights, sdf.geometry, pause).await;
         println!("clipmap: first fill {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
     }
 }

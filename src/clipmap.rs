@@ -62,6 +62,14 @@ fn f16_bound(d: f32) -> u16 {
     h.to_bits()
 }
 
+/// f16 bits as a number (an i16's bits) that grows with the value, and back.
+fn ordered(h: u16) -> u16 {
+    if h >> 15 == 1 { !(h & 0x7fff) } else { h }
+}
+fn unordered(v: u16) -> u16 {
+    if v >> 15 == 1 { 0x8000 | !v } else { v }
+}
+
 /// An empty static page: NO_SLOT and the distance d as f16, its magnitude rounded down.
 fn empty_page(d: f32) -> u32 {
     NO_SLOT | f16_bound(d) as u32
@@ -166,26 +174,50 @@ impl FieldsInit {
     /// The clipmap's CPU side, every brick of its windows round the start camera filled: a few seconds of one thread for
     /// a large scene, so it belongs to the scene's build, which on the web gives way to the page at each `pause`.
     /// `lights`: which static material ids are direct lights (solver.rs static_lights; ids past it count as lights, and
-    /// an id 0 that is one flags every brick).
-    pub async fn fill_first(&mut self, lights: &[bool], pause: &impl AsyncFn()) {
+    /// an id 0 that is one flags every brick). `geometry`: the hash of the instances and their fields (sdf.rs
+    /// `ClipPlan::hash_geometry`), which names the fill stored ahead (stored.rs).
+    pub async fn fill_first(&mut self, lights: &[bool], geometry: Option<blake3::Hash>, pause: &impl AsyncFn()) {
         let Some(cfg) = &self.clip else { return };
         let lib = &self.lib;
-        let light = lib.instances.iter().map(|i| lights.first() != Some(&false) || lib.mats(i.field).iter().any(|&m| lights.get(m as usize) != Some(&false))).collect();
+        let light: Vec<bool> = lib.instances.iter().map(|i| lights.first() != Some(&false) || lib.mats(i.field).iter().any(|&m| lights.get(m as usize) != Some(&false))).collect();
+        let name = geometry.map(|g| cfg.fill_name(&g, &light));
         let statics = Arc::new(Statics::new(lib.clone(), cfg.h0, light));
-        let mut levels = vec![];
-        for li in 0..cfg.levels {
-            let mut lv = Level::new(cfg, li);
-            for blocks in lv.blocks(li).chunks(BLOCKS_AT_ONCE) {
-                for f in statics.fill(blocks) {
-                    for (b, brick, ds) in f.bricks {
-                        lv.put(b, brick, ds);
+        let fill = async || {
+            let mut levels = vec![];
+            for li in 0..cfg.levels {
+                let mut lv = Level::new(cfg, li);
+                for blocks in lv.blocks(li).chunks(BLOCKS_AT_ONCE) {
+                    for f in statics.fill(blocks) {
+                        for (b, brick, ds) in f.bricks {
+                            lv.put(b, brick, ds);
+                        }
                     }
+                    pause().await;
                 }
-                pause().await;
+                levels.push(lv);
             }
-            levels.push(lv);
-        }
+            levels
+        };
+        let read = async |b: &[u8]| Level::all_from(cfg, b, pause).await;
+        let levels = crate::stored::or("clipmap's first fill", name, read, fill, |l| l.iter().flat_map(Level::bytes).collect()).await;
         self.first = Some((statics, levels));
+    }
+}
+
+/// The first fill and the version of the code that computes it. Any change to what `FieldsInit::fill_first` gives for the
+/// same inputs, or to `Level::bytes`, changes it (the test `fill_output` holds a hash of one fill's, so a change that
+/// does not fails).
+const FILL: &str = "clipmap fill 1";
+
+impl ClipCfg {
+    /// The name (stored.rs) of the first fill of instances of this `geometry`, `light` per instance.
+    fn fill_name(&self, geometry: &blake3::Hash, light: &[bool]) -> crate::stored::Name {
+        let light: Vec<u32> = light.iter().map(|&l| l as u32).collect();
+        crate::stored::Name::new(FILL)
+            .hash(geometry)
+            .f32s(&[&[self.h0][..], &self.cam0.to_array(), &self.world.0.to_array(), &self.world.1.to_array()].concat())
+            .u32s(&[self.levels as u32, light.len() as u32])
+            .u32s(&light)
     }
 }
 
@@ -234,6 +266,107 @@ impl Level {
             want: Default::default(),
             pend: vec![true; n],
         }
+    }
+
+    /// The level with every brick filled, for `all_from`, in a form that deflates well: neighbouring distances differ
+    /// little. The dense samples, as differences from what their neighbours before them give (Lorenzo); the empty pages'
+    /// distances, from the mean of the brick's samples; the band bricks in the pages' order: the pages from one to the
+    /// next, the instances' count and whether one may be a light, the instances.
+    fn bytes(&self) -> Vec<u8> {
+        let n = DENSE as usize;
+        let at = |x: usize, y: usize, z: usize| if x.min(y).min(z) == 0 { 0 } else { ordered(self.dense[x - 1 + n * (y - 1 + n * (z - 1))]) };
+        let dense = (0..n * n * n).map(|i| {
+            let (x, y, z) = (i % n + 1, i / n % n + 1, i / (n * n) + 1);
+            (0..8).fold(0u16, |r, k| {
+                let v = at(x - (k & 1), y - (k >> 1 & 1), z - (k >> 2));
+                if (k as u32).count_ones() % 2 == 0 { r.wrapping_add(v) } else { r.wrapping_sub(v) }
+            })
+        });
+        let page = self.page.iter().enumerate().map(|(e, &w)| if w == CLIP_UNFILLED { 0 } else { ordered(w as u16).wrapping_sub(self.dense_mean(e)) });
+        let mut out = vec![];
+        for diffs in [dense.collect::<Vec<_>>(), page.collect()] {
+            let z: Vec<u16> = diffs.into_iter().map(|d| (d << 1) ^ ((d as i16 >> 15) as u16)).collect();
+            out.extend(z.iter().map(|z| *z as u8));
+            out.extend(z.iter().map(|z| (*z >> 8) as u8));
+        }
+        let mut band: Vec<_> = self.want.iter().collect();
+        band.sort_by_key(|w| *w.0);
+        let mut words = vec![band.len() as u32];
+        let mut last = 0;
+        for (&e, w) in band {
+            words.extend([e - last, (w.list.len() as u32) << 1 | w.light as u32]);
+            words.extend(w.list.iter().map(|&i| i as u32));
+            last = e;
+        }
+        out.extend(words.into_iter().flat_map(u32::to_le_bytes));
+        out
+    }
+
+    /// The levels of `cfg` from the `bytes` of each, one after the other; None if they aren't those.
+    async fn all_from(cfg: &ClipCfg, mut b: &[u8], pause: &impl AsyncFn()) -> Option<Vec<Self>> {
+        let mut levels = vec![];
+        for li in 0..cfg.levels {
+            let mut lv = Self::new(cfg, li);
+            lv.fill_from(&mut b, pause).await?;
+            levels.push(lv);
+        }
+        b.is_empty().then_some(levels)
+    }
+
+    /// Every brick of a new level, from the front of `b`, which goes on past them.
+    async fn fill_from(&mut self, b: &mut &[u8], pause: &impl AsyncFn()) -> Option<()> {
+        let diff = |lo: u8, hi: u8| {
+            let z = u16::from_le_bytes([lo, hi]);
+            (z >> 1) ^ 0u16.wrapping_sub(z & 1)
+        };
+        let n = DENSE as usize;
+        let (lo, hi) = (b.split_off(..n * n * n)?, b.split_off(..n * n * n)?);
+        // the layer below, and in the layer the sums of the rows before
+        let mut below = vec![0u16; n * n];
+        for z in 0..n {
+            let mut rows = vec![0u16; n];
+            for y in 0..n {
+                let mut row = 0u16;
+                for x in 0..n {
+                    let i = x + n * (y + n * z);
+                    row = row.wrapping_add(diff(lo[i], hi[i]));
+                    rows[x] = rows[x].wrapping_add(row);
+                    let v = &mut below[x + n * y];
+                    *v = v.wrapping_add(rows[x]);
+                    self.dense[i] = unordered(*v);
+                }
+            }
+            pause().await;
+        }
+        let (lo, hi) = (b.split_off(..self.page.len())?, b.split_off(..self.page.len())?);
+        for e in 0..self.page.len() {
+            self.page[e] = NO_SLOT | unordered(diff(lo[e], hi[e]).wrapping_add(self.dense_mean(e))) as u32;
+            if e % 4096 == 0 {
+                pause().await;
+            }
+        }
+        let mut word = || Some(u32::from_le_bytes(b.split_off(..4)?.try_into().unwrap()));
+        let mut e = 0;
+        for k in 0..word()? {
+            e += word()?;
+            let w = word()?;
+            let list = (0..w >> 1).map(|_| word().map(|i| i as i32)).collect::<Option<_>>()?;
+            *self.page.get_mut(e as usize)? = CLIP_UNFILLED;
+            self.want.insert(e, Want { b: self.brick(e), list, light: w & 1 == 1 });
+            if k % 1024 == 0 {
+                pause().await;
+            }
+        }
+        self.pend.fill(false);
+        Some(())
+    }
+
+    /// The mean of the dense samples of the brick at page e, as `ordered` numbers.
+    fn dense_mean(&self, e: usize) -> u16 {
+        let e = e as i32;
+        let s = 2 * IVec3::new(e % NB, e / NB % NB, e / (NB * NB));
+        let sum: i32 = (0..8).map(|k| ordered(self.dense[dense_index(s + IVec3::new(k & 1, k >> 1 & 1, k >> 2))]) as i16 as i32).sum();
+        (sum >> 3) as u16
     }
 
     /// Block b of this level, li, with its bricks still to be filled, if there are any.
@@ -1494,6 +1627,52 @@ mod tests {
         }
     }
 
+    /// The first fill read back from its bytes is the fill; what it is changes only with FILL, and with any input its name.
+    #[test]
+    fn fill_output() {
+        use crate::fields::{build_field, FieldSrc, MeshBuilder};
+        let mut m = MeshBuilder::default();
+        m.cube(Vec3::ZERO, Vec3::new(2.6, 2.4, 2.5), 0);
+        let src = FieldSrc { mesh: m.build("solid"), h: 0.1, outside: vec![], single: false, seen: vec![], xf: (Mat3::IDENTITY, Vec3::ZERO) };
+        let mut lib = FieldLib::default();
+        let f = lib.add_built(vec![build_field(&src)])[0];
+        for (a, t) in [(0.0, Vec3::ZERO), (0.6, Vec3::new(3.1, 0.7, 0.4)), (1.1, Vec3::new(-9.0, 1.0, 40.0))] {
+            lib.add_instance(f, Mat3::from_rotation_y(a), t, false);
+        }
+        let world = lib.instances.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), i| (a.min(i.box_min), b.max(i.box_max)));
+        let cfg = || ClipCfg { h0: 0.1, levels: 2, movers_in_clip: true, cam0: Vec3::new(1.0, 2.0, 3.0), world, cap_mb: 1.0 };
+        let mut init = FieldsInit { lib: Arc::new(lib), clip: Some(cfg()), movers: vec![], first: None };
+        bevy::tasks::block_on(init.fill_first(&[true], None, &async || ()));
+        let levels = init.first.unwrap().1;
+        let bytes: Vec<u8> = levels.iter().flat_map(Level::bytes).collect();
+        let from = |b: &[u8]| bevy::tasks::block_on(Level::all_from(&cfg(), b, &async || ()));
+        let back = from(&bytes).unwrap();
+        for (a, b) in levels.iter().zip(&back) {
+            assert!(a.page == b.page && a.mpage == b.mpage && a.dense == b.dense && a.pend == b.pend);
+            assert!(a.o == b.o && a.pinned == b.pinned && a.h == b.h && a.dirty_z == b.dirty_z && a.dense_dirty == b.dense_dirty);
+            assert!(a.want.len() > 100 && a.want.len() == b.want.len());
+            assert!(a.want.iter().all(|(e, w)| b.want.get(e).is_some_and(|v| v.b == w.b && v.list == w.list && v.light == w.light)));
+        }
+        assert!(from(&bytes[..bytes.len() - 4]).is_none() && from(&[&bytes[..], &[0; 4]].concat()).is_none() && from(&[]).is_none());
+        assert!((0..=u16::MAX).all(|h| unordered(ordered(h)) == h));
+        let got = blake3::hash(&bytes).to_hex()[..16].to_string();
+        assert_eq!(got, "fd54ea673edbef89", "the first fill's bytes changed: change FILL and this hash to {got}");
+
+        let g = blake3::hash(b"geometry");
+        let base = cfg().fill_name(&g, &[true, false]).finish();
+        assert_eq!(base, cfg().fill_name(&g, &[true, false]).finish());
+        assert_ne!(base, cfg().fill_name(&blake3::hash(b"other"), &[true, false]).finish());
+        assert_ne!(base, cfg().fill_name(&g, &[true, true]).finish());
+        for other in [
+            ClipCfg { h0: 0.11, ..cfg() },
+            ClipCfg { levels: 3, ..cfg() },
+            ClipCfg { cam0: Vec3::ZERO, ..cfg() },
+            ClipCfg { world: (world.0, world.1 + 1.0), ..cfg() },
+        ] {
+            assert_ne!(base, other.fill_name(&g, &[true, false]).finish());
+        }
+    }
+
     /// The boxes a frame uploads bring the texture (laid out as the store) to the samples as they stand, also where the
     /// window's rows wrap around, and hold whole blocks: those with a brick written.
     #[test]
@@ -1620,7 +1799,7 @@ mod tests {
             let builds = crate::field_asset::read(&plan.srcs, &assets).unwrap();
             let mut init = plan.finish(builds).fields.unwrap();
             init.clip.as_mut().unwrap().cam0 = on_ground;
-            bevy::tasks::block_on(init.fill_first(&[false; 300], &async || ()));
+            bevy::tasks::block_on(init.fill_first(&[false; 300], None, &async || ()));
             shader_registry::forget();
             let linear = wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() };
             let mut g = FieldGpu::new(&device, &queue, Some(init), &device.create_sampler(&linear));
