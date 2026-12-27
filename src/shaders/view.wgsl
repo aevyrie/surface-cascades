@@ -552,6 +552,8 @@ var<private> g_bias: f32;               // the pixel's field-side offset along i
 fn px_bias(p: vec3f, n: vec3f) -> f32 { return frame.bias + shell_lift(p, n, frame.bias); }
 // the ray through a pixel's sample position: its centre plus this frame's TAA offset (the raster G-buffer is jittered alike)
 fn px_ray(px: vec2f) -> vec3f { return cam_dir(px + .5 + vu.jit.xy, frame.res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz); }
+// a G-buffer pixel's normal, of unit length (a half float's rounding leaves it short, by what a highlight shows), and material id + 1
+fn gb_normal(px: vec2i) -> vec4f { let g = textureLoad(gb_nrm, px, 0); return vec4f(g.xyz / max(length(g.xyz), 1e-6), g.w); }
 // a G-buffer pixel's surface point (gb_dist: its distance along the pixel's ray)
 fn gb_point(px: vec2i) -> vec3f { return frame.eye.xyz + px_ray(vec2f(px)) * textureLoad(gb_dist, px, 0).x; }
 fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
@@ -564,7 +566,7 @@ fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
     let t = v_trace(ro, rd, frame.t_max); if (t < 0.) { return h; }
     h.p = ro + rd * t; h.id = v_map(h.p).y; h.n = v_nrm(h.p); h.ok = true; return h;
   }
-  let gn = textureLoad(gb_nrm, px, 0);
+  let gn = gb_normal(px);
   if (gn.w <= 0.) { return h; }
   h.p = ro + rd * textureLoad(gb_dist, px, 0).x; h.n = gn.xyz; h.id = gn.w - 1.; h.ok = true; g_bias = px_bias(h.p, h.n);
   let ga = textureLoad(gb_alb, px, 0); g_has_alb = ga.w > .5; g_alb = ga.rgb;
@@ -747,7 +749,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 @compute @workgroup_size(8, 8)
 fn start_main(@builtin(global_invocation_id) gid: vec3u) {
   let res = vec2u(frame.res); if (any(gid.xy >= res)) { return; }
-  let px = vec2i(gid.xy); let gn = textureLoad(gb_nrm, px, 0);
+  let px = vec2i(gid.xy); let gn = gb_normal(px);
   var c = sky(cam_dir(vec2f(gid.xy) + .5, frame.res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz));
   if (gn.w > 0.) {
     let ga = textureLoad(gb_alb, px, 0); let mat = material(gb_point(px), gn.w - 1.);
@@ -817,7 +819,7 @@ fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
   for (var j = 0u; j < 4u; j++) {
     let o = vec2u(j & 1u, j >> 1u); let q = c0 + o * st;
     if (any(vec2f(q) >= frame.res) || (s == 1u && j > 0u)) { continue; }
-    let gn = textureLoad(gb_nrm, vec2i(q), 0);
+    let gn = gb_normal(vec2i(q));
     if (gn.w <= 0.) { continue; }
     var k = vec2u(0u);
     if (at != 0u) {
@@ -1283,7 +1285,7 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
   var n0 = vec4f(0.); var p0 = vec3f(0.); var crease = false;
   for (var j = 0u; j < 4u; j++) {
     let q = vec2i(c0 + vec2u(j & 1u, j >> 1u) * s); if (any(vec2f(q) >= frame.res)) { continue; }
-    let n = textureLoad(gb_nrm, q, 0); if (n.w <= 0.) { continue; }
+    let n = gb_normal(q); if (n.w <= 0.) { continue; }
     let p = gb_point(q); if (n0.w <= 0.) { n0 = n; p0 = p; }
     crease = crease || dot(n.xyz, n0.xyz) < .9 || abs(dot(n0.xyz, p - p0)) > f32(s) * 2. * frame.tan_h / frame.res.y * dot(p - frame.eye.xyz, frame.fw.xyz);
   }
@@ -1298,7 +1300,7 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
   for (var b = any_m; b != 0u; b &= b - 1u) {
     let i = firstTrailingBit(b); let on = ((m >> vec4u(i)) & vec4u(1u)) != vec4u(0u);
     let j = select(select(select(3u, 2u, on.z), 1u, on.y), 0u, on.x); let q = vec2i(c0 + vec2u(j & 1u, j >> 1u) * s);
-    let p = gb_point(q); let n = textureLoad(gb_nrm, q, 0).xyz; g_bias = px_bias(p, n);
+    let p = gb_point(q); let n = gb_normal(q).xyz; g_bias = px_bias(p, n);
     lum[i] = dl_lum(dl_lit(i, p, n, p + n * px_lift())); tot += lum[i] * hi[i / 4u][i & 3u]; all += lum[i];
   }
   // (not the weak ones, whose factors are the probes', as dl_march has it)
@@ -1360,7 +1362,7 @@ fn tile_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocatio
   let q = gid.xy * tile_stride();
   let inb = f32(q.x) < frame.res.x && f32(q.y) < frame.res.y;
   if (inb) {
-    let gn = textureLoad(gb_nrm, vec2i(q), 0);
+    let gn = gb_normal(vec2i(q));
     if (gn.w > 0.) {
       let gp = gb_point(vec2i(q));
       g_bias = px_bias(gp, gn.xyz); atomicMax(&w_tx, fkey(g_bias - frame.bias));
