@@ -459,13 +459,15 @@ this order, and every kind can be cut to what is left:
 - Probes in cells that entered a window. Their seam codes and history are invalid until they trace, and other probes
   merge them, so they always run; the ring updates that bring them (Probe rings) hold at most half the frame's work.
 - The texels a moving object reaches, up to 3/8 of the frame. They run by direction range, the same 8 directions of
-  every probe on the same frame, in turn: over their share, the time until an object's texels follow it grows.
+  every probe on the same frame, in turn (a range larger than the share in parts, its probes in the order of their
+  cells' phases): over their share, the time until an object's texels follow it grows.
 - Probes needed again and probes newly in LOD range (they hold older light), finer levels first, as many whole probes
-  as fit; the rest wait for the next frames.
+  as fit beside the wake lists, which leave them half of their common share; the rest wait for the next frames.
 - The slices queued in the wake lists: each entry as many as its last wake list read
   back held; when they don't all fit, the entries share what is left in proportion to that, so a bounce building up
   moves through the coarse levels' far field as fast as through the fine levels.
-- The entries' periodic sets, which keep three quarters of the frame from the kinds before them: while light
+- The entries' periodic sets, which keep three quarters of what the moving objects leave from the two kinds before
+  them, and hold the waiting probes too, so waiting never stops a probe's light: while light
   builds up everywhere, a sweep over the slices that waited longest brings it further per texel than running the
   slices that changed last again and again. Each entry's part is in
   proportion to its set, so under load every entry's periods stretch by the same factor. A set larger than its part
