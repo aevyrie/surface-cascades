@@ -8,18 +8,46 @@
 // A scene that goes before its pipelines have compiled (another was picked) takes the ones not started with it
 // (`rcForget`, which the renderer calls once the scene is gone); until then its frames aren't held, so that it can go.
 // Pipelines the page asked for ahead of the renderer (early.js) are taken from there.
+// Frames also wait here for the GPU (SLOW).
 import { compile, drop, key, remember, spec } from './early.js';
 
-let pending = 0, done = 0, total = 0, held = [], startReady = false, leaving = false, scene = 0;
+let pending = 0, done = 0, total = 0, startReady = false, leaving = false, scene = 0;
 let onProgress = () => {}, onError = () => {};
 export function pipelineProgress(progress, error) { onProgress = progress; onError = error; }
 
-const raf = window.requestAnimationFrame.bind(window);
-const caf = window.cancelAnimationFrame.bind(window);
-let heldId = -1;   // ids of held callbacks are negative
-window.requestAnimationFrame = f => { if (!pending || leaving || (window.rcStarting && startReady)) return raf(f); held.push([--heldId, f]); return heldId; };
-window.cancelAnimationFrame = id => { if (id < 0) held = held.filter(h => h[0] !== id); else caf(id); };
-function release() { const h = held; held = []; for (const [, f] of h) raf(f); }
+// A GPU that takes longer than SLOW ms per frame gets at most two at once, one it works on and one waiting: the next
+// waits until one is done. Browsers take many more, then stop the page until most are done: frames come in bursts.
+// A faster GPU isn't held up: browsers report finished frames some 20 ms apart, and waiting on those makes bursts too.
+const SLOW = 25;
+let ahead = 0, each = 16, last = 0;   // frames not finished; ms from one finished to the next, on average; when the last was
+let queue = null, lastId = 0;
+const asked = new Map();   // callbacks to come: id -> {f, the browser's id, or 0 while it waits here}
+if (window.GPUQueue) {
+  const { submit } = GPUQueue.prototype;
+  GPUQueue.prototype.submit = function (b) { queue = this; return submit.call(this, b); };
+}
+const raf0 = window.requestAnimationFrame.bind(window), caf0 = window.cancelAnimationFrame.bind(window);
+const hold = () => pending && !leaving && !(window.rcStarting && startReady);
+// (the GPU's frames are counted as the callback comes, not as it is asked for: that is in the frame before)
+function request(id, a) {
+  a.raw = hold() ? 0 : raf0(t => {
+    a.raw = 0;
+    if (each > SLOW && ahead > 1) return;
+    asked.delete(id);
+    queue = null;
+    try { a.f(t); } finally {
+      if (queue) { if (!ahead++) last = performance.now(); queue.onSubmittedWorkDone().then(frameDone, frameDone); }
+    }
+  });
+}
+function frameDone() {
+  const now = performance.now();
+  each = Math.max(each + .1 * (Math.min(now - last, 200) - each), .5); last = now;   // (several can be reported at once)
+  ahead--; release();
+}
+window.requestAnimationFrame = f => { const a = { f, raw: 0 }; asked.set(++lastId, a); request(lastId, a); return lastId; };
+window.cancelAnimationFrame = id => { const a = asked.get(id); if (a?.raw) caf0(a.raw); asked.delete(id); };
+function release() { for (const [id, a] of asked) if (!a.raw) request(id, a); }
 /// Another scene was picked.
 export function leaveScene() { leaving = pending > 0; release(); }
 window.rcForget = () => { drop(true); scene++; pending = 0; leaving = false; window.rcCompiling = false; };
