@@ -81,7 +81,7 @@ const GROUP: usize = if cfg!(target_arch = "wasm32") { 256 } else { usize::MAX }
 /// chunks snapped between two looks for a newer camera, and before the first frame (`RingSet::place`)
 const ROUND_CHUNKS: [usize; 2] = [4, 64];
 
-/// The cells the estimates of `RingSet::sized` have snapped, by spacing (bits) and cell: those far from the surface
+/// The cells the estimates of `RingSet::sized` have snapped, which its first placement takes, by spacing (bits) and cell: those far from the surface
 /// (snapper::near_surface) as bits of 8³ blocks, and those near it with their probe (snapper::snap_near)
 #[derive(Default)]
 struct SnapMemo(std::sync::RwLock<SnapCells>);
@@ -647,6 +647,8 @@ pub struct RingSet {
     /// the entries, coarsest spacing first
     order: Vec<usize>,
     gathered: Gathered,
+    /// what the search for their size snapped (`sized`), until they are placed (`place`)
+    snapped: SnapCells,
 }
 
 impl std::ops::Deref for RingSet {
@@ -741,6 +743,7 @@ impl RingSet {
                 n_over = mid;
             }
         }
+        best.snapped = memo.0.into_inner().unwrap();
         best
     }
 
@@ -816,6 +819,7 @@ impl RingSet {
             self.track(sdf, cam, view, &mut io).await;
         })
         .await;
+        self.snapped = SnapCells::default();
         self.start_links();
     }
 
@@ -835,7 +839,7 @@ impl RingSet {
         let cells = (bounds.size / cfg.s0).round();
         let rings_off = std::env::var("RINGS").is_ok_and(|v| v == "0");
         let boxes = Boxes { nls, stacks: 1, s0: cfg.s0, k, anchor: bounds.min, bmax: bounds.min + bounds.size, single: false };
-        let mut rs = Self { boxes, cfg: *cfg, entries: vec![], children: vec![], order: vec![], gathered: Gathered::default() };
+        let mut rs = Self { boxes, cfg: *cfg, entries: vec![], children: vec![], order: vec![], gathered: Gathered::default(), snapped: SnapCells::default() };
         if rings_off && (cells.x as f64) * (cells.y as f64) * (cells.z as f64) <= SINGLE_CELLS {
             rs.boxes.single = true;
             rs.boxes.k = f32::INFINITY;
@@ -1354,8 +1358,13 @@ impl RingSet {
     /// The probes of these cells of entry e: (cell, position, normal), in the cells' order.
     async fn snap_round<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3], io: &mut Io) -> Vec<(IVec3, Vec3, Vec3)> {
         let (g, cfg) = (self.entries[e].grid, self.cfg);
-        let near = |a: IVec3| near_surface(sdf, &g, a).map(|d0| (a, d0));
-        let probe = |(a, d0): (IVec3, f32)| snap_near(sdf, &g, &cfg, a, d0).map(|(p, n)| (a, p, n));
+        let s = g.s.to_bits();
+        // a cell near a surface: its probe if it was snapped before, else its distance
+        let near = |a: IVec3| match self.snapped.get(s, a) {
+            Some(r) => r.map(|r| (a, Ok(r))),
+            None => near_surface(sdf, &g, a).map(|d0| (a, Err(d0))),
+        };
+        let probe = |(a, c): (IVec3, Result<(Vec3, Vec3), f32>)| c.ok().or_else(|| snap_near(sdf, &g, &cfg, a, c.unwrap_err())).map(|(p, n)| (a, p, n));
         #[cfg(not(target_arch = "wasm32"))]
         if !io.pace.sliced() {
             let all = || cells.par_iter().filter_map(|&a| near(a)).collect::<Vec<_>>().into_par_iter().filter_map(probe).collect();
