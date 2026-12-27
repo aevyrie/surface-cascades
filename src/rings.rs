@@ -78,7 +78,8 @@ const UPDATE_LINKS: usize = 8192;
 const QUEUED: usize = 2;
 /// cells or blocks looked up between two pauses of the sizing (natively, where nothing waits, all)
 const GROUP: usize = if cfg!(target_arch = "wasm32") { 256 } else { usize::MAX };
-/// chunks snapped between two looks for a newer camera, and before the first frame (`RingSet::place`)
+/// chunks snapped between two looks for a newer camera, or on the web's one thread for whether a start has `enough`, and
+/// in a start with threads (`RingSet::place`)
 const ROUND_CHUNKS: [usize; 2] = [4, 64];
 
 /// The cells the estimates of `RingSet::sized` have snapped, which its first placement takes, by spacing (bits) and cell: those far from the surface
@@ -902,8 +903,10 @@ impl RingSet {
             let mut io = Io { pace, ..Io::alone() };
             self.track(sdf, cam, view, &mut io).await;
             self.order = all;
-            io.enough = Some(Box::new(enough));
-            self.track(sdf, cam, view, &mut io).await;
+            if !enough() {
+                io.enough = Some(Box::new(enough));
+                self.track(sdf, cam, view, &mut io).await;
+            }
         })
         .await;
         self.snapped = SnapCells::default();
@@ -1408,6 +1411,7 @@ impl RingSet {
     async fn track<S: Surface + ?Sized>(&mut self, sdf: &S, cam: Vec3, view: Option<View>, io: &mut Io) -> bool {
         io.cam = cam;
         let order = self.order.clone();
+        let round = ROUND_CHUNKS[!(io.publishes() || io.pace.sliced()) as usize];
         for seen in [true, false] {
             for &e in &order {
                 if seen {
@@ -1417,7 +1421,7 @@ impl RingSet {
                     }
                 }
                 loop {
-                    let chunks = self.next_chunks(e, cam, view, seen, ROUND_CHUNKS[!io.publishes() as usize]);
+                    let chunks = self.next_chunks(e, cam, view, seen, round);
                     if chunks.is_empty() {
                         break;
                     }
