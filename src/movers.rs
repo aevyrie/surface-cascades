@@ -34,7 +34,7 @@ use bytemuck::{Pod, Zeroable};
 use crate::gpu_util::*;
 use crate::perf::GpuTimer;
 use crate::scenes::{Bounds, MoverDef, Pose, ProbeConfig, Scene, SceneTime};
-use crate::snapper::place_probes;
+use crate::snapper::{place_level, Grid};
 
 pub const MAXM: usize = 8;
 /// mover cascade levels (the top one merges into the world level above it)
@@ -90,7 +90,7 @@ impl MoverInit {
 /// Place each probe-carrying mover's cascade-0 probes in its local frame.
 /// `extra` = mesh movers' (mover index, local sdf, local bounds) from the SDF provider.
 /// `nl` = world cascade levels: movers get levels 0..min(nl - 1, MAXL), the top one merging into the world level above.
-pub fn place(scene: &Scene, extra: &[crate::sdf::MoverSdf], nl: usize) -> MoverInit {
+pub async fn place(scene: &Scene, extra: &[crate::sdf::MoverSdf], nl: usize, pace: &crate::job::Pace) -> MoverInit {
     let t0 = bevy::platform::time::Instant::now();
     let mut out = MoverInit { names: vec![], mats: vec![], poses: vec![], grids: vec![], cells: vec![], loc: vec![], levels: vec![], place_ms: 0.0 };
     type Sdf = std::sync::Arc<dyn Fn(Vec3) -> f32 + Send + Sync>;
@@ -118,7 +118,7 @@ pub fn place(scene: &Scene, extra: &[crate::sdf::MoverSdf], nl: usize) -> MoverI
             let max = ((b.min + b.size + s) / sj - 1e-6).ceil() * sj;
             let gb = Bounds { min, size: max - min };
             let cfg = ProbeConfig { s0: sj, levels: 1, offset: m.offset.unwrap_or(0.02), ..Default::default() };
-            let lv = place_probes(&**f, &gb, &cfg).remove(0);
+            let lv = place_level(&**f, &Grid::new(&gb, sj), &cfg, pace).await;
             let base = (out.loc.len() / 2) as i32;
             let cell_off = out.cells.len() as i32;
             out.cells.extend(lv.index.iter().map(|&k| if k < 0 { -1 } else { k + base }));

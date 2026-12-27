@@ -67,9 +67,18 @@ pub struct MeshSurface {
 
 impl MeshSurface {
     /// `vn`: per-vertex normals (empty, or zero per vertex, where absent).
+    #[cfg(test)]
     pub fn new(pos: &[Vec3], idx: &[[u32; 3]], vn: &[Vec3]) -> Self {
+        crate::job::now(Self::paced(pos, idx, vn, &crate::job::Pace::free()))
+    }
+
+    /// `new`, with checkpoints.
+    pub async fn paced(pos: &[Vec3], idx: &[[u32; 3]], vn: &[Vec3], pace: &crate::job::Pace) -> Self {
         let (mut tri, mut nrm, mut vns) = (vec![], vec![], vec![]);
-        for t in idx {
+        for (i, t) in idx.iter().enumerate() {
+            if i % 4096 == 0 {
+                pace.tick().await;
+            }
             let [a, b, c] = t.map(|i| pos[i as usize]);
             let n = (b - a).cross(c - a).normalize_or_zero();
             if n != Vec3::ZERO {
@@ -78,8 +87,20 @@ impl MeshSurface {
                 vns.push(t.map(|i| vn.get(i as usize).copied().unwrap_or(Vec3::ZERO)));
             }
         }
-        let bvh = Bvh::new(tri.iter().map(|t| (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]))).collect());
+        let bvh = Bvh::paced(tri.iter().map(|t| (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]))).collect(), pace).await;
         Self { tri, nrm, vn: vns, bvh }
+    }
+
+    /// Adds what the surface is made of to a hash.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub async fn hash(&self, h: &mut blake3::Hasher, pace: &crate::job::Pace) {
+        h.update(&(self.tri.len() as u64).to_le_bytes());
+        for v in [&self.tri, &self.vn] {
+            for part in v.chunks(4096) {
+                pace.tick().await;
+                h.update(bytemuck::cast_slice(&part.iter().map(|t| t.map(|p| p.to_array())).collect::<Vec<_>>()));
+            }
+        }
     }
 
     /// The normal of triangle i at its point q: the vertex normals interpolated as the raster interpolates them (the
@@ -320,26 +341,29 @@ pub fn snap_near<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig, a: I
     Some((p, n))
 }
 
-/// Every level's probes over the scene bounds (snap_cell for each cell, cells in index order).
-pub fn place_probes<S: Surface + ?Sized>(geo: &S, bounds: &Bounds, cfg: &ProbeConfig) -> Vec<Level> {
-    (0..cfg.levels).map(|i| place_level(geo, &Grid::new(bounds, cfg.s0 * 2f32.powi(i as i32)), cfg)).collect()
-}
-
 /// The probes of every cell of grid g.
-pub fn place_level<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig) -> Level {
+pub async fn place_level<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig, pace: &crate::job::Pace) -> Level {
     use rayon::prelude::*;
     let dims = g.dims.max(IVec3::ZERO).to_array().map(|d| d as usize);
     // by blocks, in parallel (rayon: the calling thread on wasm), those far from every surface passed by; then in cell order
     const SIDE: i32 = 8;
     let blocks = (g.dims.max(IVec3::ZERO) + SIDE - 1) / SIDE;
-    let mut found: Vec<(usize, Vec3, Vec3)> = (0..blocks.element_product())
-        .into_par_iter()
-        .map(|i| IVec3::new(i % blocks.x, i / blocks.x % blocks.y, i / (blocks.x * blocks.y)) * SIDE)
-        .filter(|&lo| near_block(geo, g, lo, SIDE))
-        .flat_map_iter(|lo| (0..SIDE * SIDE * SIDE).map(move |c| lo + IVec3::new(c % SIDE, c / SIDE % SIDE, c / (SIDE * SIDE))))
-        .filter(|a| a.cmplt(g.dims).all())
-        .filter_map(|a| snap_cell(geo, g, cfg, a).map(|(p, n)| (a.x as usize + dims[0] * (a.y as usize + dims[1] * a.z as usize), p, n)))
-        .collect();
+    let n = blocks.element_product();
+    // blocks between two checkpoints
+    let group = if pace.sliced() { 4 } else { n.max(1) };
+    let mut found: Vec<(usize, Vec3, Vec3)> = vec![];
+    for from in (0..n).step_by(group as usize) {
+        pace.tick().await;
+        found.par_extend(
+            (from..n.min(from + group))
+                .into_par_iter()
+                .map(|i| IVec3::new(i % blocks.x, i / blocks.x % blocks.y, i / (blocks.x * blocks.y)) * SIDE)
+                .filter(|&lo| near_block(geo, g, lo, SIDE))
+                .flat_map_iter(|lo| (0..SIDE * SIDE * SIDE).map(move |c| lo + IVec3::new(c % SIDE, c / SIDE % SIDE, c / (SIDE * SIDE))))
+                .filter(|a| a.cmplt(g.dims).all())
+                .filter_map(|a| snap_cell(geo, g, cfg, a).map(|(p, n)| (a.x as usize + dims[0] * (a.y as usize + dims[1] * a.z as usize), p, n))),
+        );
+    }
     found.sort_unstable_by_key(|f| f.0);
     let mut index = vec![-1i32; dims[0] * dims[1] * dims[2]];
     let (mut pos, mut nrm) = (Vec::new(), Vec::new());
@@ -354,6 +378,7 @@ pub fn place_level<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job::{now, Pace};
 
     /// place_level gives the probes of every cell in turn, in cell order, whatever blocks it passes by.
     #[test]
@@ -362,7 +387,7 @@ mod tests {
         let geo = Geometry::field(sdf);
         let cfg = ProbeConfig { s0: 0.17, levels: 1, ..Default::default() };
         let g = Grid::new(&Bounds { min: Vec3::new(-3.1, -2.0, -4.3), size: Vec3::new(6.8, 7.2, 7.2) }, cfg.s0);
-        let l = place_level(&geo, &g, &cfg);
+        let l = now(place_level(&geo, &g, &cfg, &Pace::free()));
         let cells = (0..g.dims.z).flat_map(|z| (0..g.dims.y).flat_map(move |y| (0..g.dims.x).map(move |x| IVec3::new(x, y, z))));
         let (mut n, mut found) = (0, vec![]);
         for a in cells {
@@ -395,10 +420,10 @@ mod tests {
         let cfg = ProbeConfig { s0: 0.25, levels: 1, ..Default::default() };
         let g = Grid::new(&bounds, cfg.s0);
         let off_axis = |l: &Level| l.nrm.iter().filter(|n| n.y.abs().max(n.z.abs()) < 0.999).count();
-        let field = place_level(&*sdf, &g, &cfg);
+        let field = now(place_level(&*sdf, &g, &cfg, &Pace::free()));
         assert!(off_axis(&field) > 0, "the fillet's gradient turns between the faces");
         let geo = Geometry { sdf, mesh: Some(MeshSurface::new(&pos, &idx, &[])) };
-        let mesh = place_level(&geo, &g, &cfg);
+        let mesh = now(place_level(&geo, &g, &cfg, &Pace::free()));
         assert_eq!(off_axis(&mesh), 0);
         assert!(mesh.nrm.iter().any(|n| n.y > 0.999) && mesh.nrm.iter().any(|n| n.z > 0.999));
         // every probe is in front of its face and in the field's free space
@@ -440,7 +465,7 @@ mod tests {
         let geo = Geometry { sdf, mesh: Some(MeshSurface::new(&pos, &idx, &[])) };
         let bounds = Bounds { min: Vec3::new(-0.9, -0.3, -0.9), size: Vec3::splat(1.8) };
         let cfg = ProbeConfig { s0: 0.1, levels: 1, ..Default::default() };
-        let lv = place_level(&geo, &Grid::new(&bounds, cfg.s0), &cfg);
+        let lv = now(place_level(&geo, &Grid::new(&bounds, cfg.s0), &cfg, &Pace::free()));
         let under = |p: &Vec3| p.x.abs() < h.x && p.z.abs() < h.z && p.y < 2.0 * h.y;
         for (p, n) in lv.pos.iter().zip(&lv.nrm) {
             assert!(!under(p), "probe {p} (normal {n}) inside the box's footprint below its top");

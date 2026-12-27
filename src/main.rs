@@ -37,6 +37,7 @@ mod snapper;
 mod rings;
 mod solver;
 mod state;
+mod stored;
 mod taa;
 mod texture;
 mod viewer;
@@ -450,15 +451,15 @@ fn web_load(query: String) -> u32 {
             web::next_frame().await;
         }
         web::status("building scene (SDF bake, probes)...");
-        // let the status line paint before the (synchronous) bake
+        // let the status line paint first
         web::next_frame().await;
-        let planned = plan_scene(&args);
-        web_fetch_fields(&planned).await?;
-        let Some((scene, mut sdf)) = build_sdf(&args, planned) else { return Ok(()) };
         let pause = web::pauses();
+        let mut planned = job::in_slices(&pause, async |pace| plan_scene(&args, &pace).await).await;
+        web_fetch_fields(&mut planned, &pause).await?;
+        let Some((scene, mut sdf)) = build_sdf(&args, planned) else { return Ok(()) };
         fill_clipmap(&scene, &mut sdf, &pause).await;
-        let rings = place_probes(&args, &scene, &sdf, &pause).await;
-        let mut b = finish_build(&args, scene, sdf, rings);
+        let probes = place_probes(&args, &scene, &sdf, &pause).await;
+        let mut b = finish_build(&args, scene, sdf, probes);
         assets::web::clear();
         b.cfg.load = n;
         if RUNNING.swap(true, Ordering::Relaxed) {
@@ -486,11 +487,14 @@ async fn web_fetch_glb(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// Fetch the clipmap's baked fields (field_asset.rs), which build_sdf reads.
+/// Fetch the clipmap's baked fields (field_asset.rs), which build_sdf reads, and hash the geometry, which names what is
+/// stored with them.
 #[cfg(target_arch = "wasm32")]
-async fn web_fetch_fields(planned: &Planned) -> Result<(), String> {
-    let sdf::SdfPlan::Fields(c) = &planned.plan else { return Ok(()) };
-    let paths: Vec<_> = field_asset::paths(&c.srcs).into_iter().map(|p| std::path::Path::new("assets").join(p)).collect();
+async fn web_fetch_fields(planned: &mut Planned, pause: &impl AsyncFn()) -> Result<(), String> {
+    let sdf::SdfPlan::Fields(c) = &mut planned.plan else { return Ok(()) };
+    let files = field_asset::paths(&c.srcs);
+    job::in_slices(pause, async |pace| c.hash_geometry(&files, &pace).await).await;
+    let paths: Vec<_> = files.into_iter().map(|p| std::path::Path::new("assets").join(p)).collect();
     let r = assets::web::prefetch(&web::asset_base(), &paths, "baked fields", &|s| web::status(s)).await;
     r.map_err(|e| format!("{e} (`cargo run --release -- --bake-fields` bakes them)"))
 }
@@ -502,12 +506,12 @@ async fn web_record(query: &str) -> Result<(), String> {
     shaders::init();
     let args = parse_args(url_args(query));
     web_fetch_glb(&args).await?;
-    let planned = plan_scene(&args);
-    web_fetch_fields(&planned).await?;
+    let mut planned = plan_scene(&args, &job::Pace::free()).await;
+    web_fetch_fields(&mut planned, &async || ()).await?;
     let (scene, mut sdf) = build_sdf(&args, planned).ok_or("no scene")?;
     fill_clipmap(&scene, &mut sdf, &async || ()).await;
-    let rings = place_probes(&args, &scene, &sdf, &async || ()).await;
-    let b = finish_build(&args, scene, sdf, rings);
+    let probes = place_probes(&args, &scene, &sdf, &async || ()).await;
+    let b = finish_build(&args, scene, sdf, probes);
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::BROWSER_WEBGPU, ..wgpu::InstanceDescriptor::new_without_display_handle() });
     let adapter = instance.request_adapter(&Default::default()).await.map_err(|e| e.to_string())?;
     let limits = adapter.limits().or_worse_values_from(&device_limits());
@@ -548,20 +552,21 @@ struct Planned {
 /// `--bake-only`. (On the web, web_load takes these steps, with awaits between them.)
 #[cfg(not(target_arch = "wasm32"))]
 fn build_scene(args: &Args) -> Option<loader::SceneBuild> {
-    let (scene, mut sdf) = build_sdf(args, plan_scene(args))?;
-    let rings = bevy::tasks::block_on(async {
+    let (scene, mut sdf) = build_sdf(args, job::now(plan_scene(args, &job::Pace::free())))?;
+    let probes = bevy::tasks::block_on(async {
         fill_clipmap(&scene, &mut sdf, &async || ()).await;
         place_probes(args, &scene, &sdf, &async || ()).await
     });
-    Some(finish_build(args, scene, sdf, rings))
+    Some(finish_build(args, scene, sdf, probes))
 }
 
 /// The scene of `args` with its glTF loaded and its SDF planned.
-fn plan_scene(args: &Args) -> Planned {
+async fn plan_scene(args: &Args, pace: &job::Pace) -> Planned {
     let mut scene = scenes::find(&args.scene).unwrap_or_else(|| {
         let keys: Vec<_> = scenes::SCENES.iter().map(|s| s.0).collect();
         panic!("unknown scene '{}', available: {} or a .glb path", args.scene, keys.join(", "))
     });
+    pace.tick().await;
     if let Some(k) = args.world_scale {
         scene = scenes::scaled::scaled(scene, k);
     }
@@ -581,7 +586,7 @@ fn plan_scene(args: &Args) -> Planned {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(); // scene asset paths are relative to the repository root
     #[cfg(target_arch = "wasm32")]
     let root = std::path::PathBuf::new(); // web: asset paths are relative to the served asset root
-    let plan = sdf::plan_sdf(&mut scene, &root, &args.sdf);
+    let plan = sdf::plan_sdf(&mut scene, &root, &args.sdf, pace).await;
     Planned { scene, plan, root }
 }
 
@@ -643,14 +648,15 @@ async fn fill_clipmap(scene: &scenes::Scene, sdf: &mut sdf::SdfProvider, pause: 
     let t0 = bevy::platform::time::Instant::now();
     let lights = solver::static_lights(&scene.direct_ids, sdf.mesh_mats.len());
     if let Some(f) = &mut sdf.fields {
-        f.fill_first(&lights, pause).await;
+        f.fill_first(&lights, sdf.geometry, pause).await;
         println!("clipmap: first fill {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
     }
 }
 
-/// The scene's probe rings around its initial camera (rings.rs), placed in full (scripted runs) or as far as a first
-/// frame needs, and the ms they took.
-async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider, pause: &impl AsyncFn()) -> (rings::RingSet, f64) {
+/// The movers' probes (movers.rs), and the scene's probe rings around its initial camera (rings.rs), placed in full
+/// (scripted runs) or as far as a first frame needs, with the ms the rings took.
+async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider, pause: &impl AsyncFn()) -> (movers::MoverInit, rings::RingSet, f64) {
+    let movers = job::in_slices(pause, async |pace| movers::place(scene, &sdf.mover_sdfs, scene.probes.levels, &pace).await).await;
     let t0 = bevy::platform::time::Instant::now();
     // the stacks' boxes reach where their base spacing projects to the target footprint (at the output height)
     let k = viewer::ring_k(args.opts.lod_px.unwrap_or(viewer::PROBE_PX), viewer::headless_res().y as f32, scene.camera.yfov);
@@ -666,7 +672,15 @@ async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider
     // stack hands over to the next nearer the camera) until they fit
     let max_bind = web_limits().max_storage_buffer_binding_size as f32;
     let over = |r: &rings::RingSet| solver::ring_binding_bytes(r).iter().map(|b| b.1 as f32 / max_bind).fold(0.0, f32::max);
-    let mut rings = rings::RingSet::sized(&sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view), over, pause).await;
+    let name = sdf.geometry.map(|g| rings::RingSet::sizes_name(&g, &scene.bounds, &scene.probes, view.eye, k, &view, max_bind));
+    let mut rings = stored::or(
+        "probe rings' sizes",
+        name,
+        async |b| rings::RingSet::of_sizes(&sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view), over, b, pause).await,
+        async || rings::RingSet::sized(&sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view), over, pause).await,
+        |r| r.sizes(),
+    )
+    .await;
     let sized_ms = t0.elapsed().as_secs_f64() * 1e3;
     // a live app starts with the coarse levels, and with as much of the rest as is there by the time the pipelines are
     let whole = scripted(args);
@@ -684,12 +698,12 @@ async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider
         rings.entries.iter().map(|e| e.count()).collect::<Vec<_>>(),
         rings.entries.iter().map(|e| e.cap()).sum::<usize>()
     );
-    (rings, build_ms)
+    (movers, rings, build_ms)
 }
 
 /// The scene ready for the app: its GPU setup data and viewer configuration.
-fn finish_build(args: &Args, scene: scenes::Scene, sdf: sdf::SdfProvider, (rings, build_ms): (rings::RingSet, f64)) -> loader::SceneBuild {
-    let mut init = solver::build_init(&scene, sdf, rings);
+fn finish_build(args: &Args, scene: scenes::Scene, sdf: sdf::SdfProvider, (movers, rings, build_ms): (movers::MoverInit, rings::RingSet, f64)) -> loader::SceneBuild {
+    let mut init = solver::build_init(&scene, sdf, rings, movers);
     init.ref_opts = args.ref_opts;
     init.vskip = args.vskip;
     let mut cfg = viewer::ViewerConfig::new(&scene, init.info.clone(), args.scale, build_ms, args.opts.clone());

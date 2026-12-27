@@ -45,13 +45,24 @@ impl Pace {
     }
 }
 
-/// Runs `f` to its end, on the web in slices of 50 ms with `between` awaited after each.
+/// Runs a job's function to its end in place, which with `Pace::free` it reaches without a stop.
+pub fn now<T>(f: impl Future<Output = T>) -> T {
+    match std::pin::pin!(f).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(r) => r,
+        Poll::Pending => panic!("a function run in place stopped"),
+    }
+}
+
+/// How long the build of a scene may hold the page's thread at once, ms: with the page's own work, a frame under 50.
+pub const SLICE_MS: u64 = 35;
+
+/// Runs `f` to its end, on the web in slices of SLICE_MS with `between` awaited after each.
 pub async fn in_slices<T>(between: &impl AsyncFn(), f: impl AsyncFnOnce(Pace) -> T) -> T {
     let until = cfg!(target_arch = "wasm32").then(|| Arc::new(Mutex::new(Instant::now())));
     let mut f = std::pin::pin!(f(Pace { until: until.clone() }));
     loop {
         if let Some(u) = &until {
-            *u.lock().unwrap() = Instant::now() + std::time::Duration::from_millis(50);
+            *u.lock().unwrap() = Instant::now() + std::time::Duration::from_millis(SLICE_MS);
         }
         if let Poll::Ready(r) = f.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             return r;

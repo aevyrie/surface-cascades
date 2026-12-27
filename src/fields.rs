@@ -40,6 +40,7 @@ use bevy::math::{Mat3, Mat4, UVec3, Vec3};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use crate::job::Pace;
 use crate::bake::{bake_sparse, hash128, BakeOpts, FxMap, EMPTY_IN, EMPTY_NEAR, EMPTY_OUT};
 
 /// A mover's field is read within REACH of its bounding sphere (fields.wgsl sdf_mesh_movers; farther, the distance
@@ -1058,35 +1059,49 @@ pub struct Bvh {
 
 impl Bvh {
     pub fn new(boxes: Vec<(Vec3, Vec3)>) -> Self {
-        let mut mids: Vec<Mid> = boxes.iter().enumerate().map(|(i, b)| Mid { at: (b.0 + b.1).to_array(), item: i as u32 }).collect();
-        let mut b = Bvh { items: vec![], boxes, nodes: vec![] };
-        if !mids.is_empty() {
-            b.build(&mut mids, 0, usize::MAX, &mut vec![]);
-        }
-        b.items = mids.iter().map(|m| m.item as usize).collect();
-        b
+        crate::job::now(Self::paced(boxes, &Pace::free()))
     }
-    /// The node over `mids`, items `lo..`, which are in order along axis `sorted` (none: usize::MAX).
-    fn build(&mut self, mids: &mut [Mid], lo: usize, sorted: usize, tmp: &mut Vec<Mid>) -> i32 {
-        let (id, n) = (self.nodes.len(), mids.len());
-        self.nodes.push((Vec3::INFINITY, Vec3::NEG_INFINITY, -1, -1, lo, n));
-        if n <= 4 {
-            let (mn, mx) = mids.iter().map(|m| self.boxes[m.item as usize]).fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |a, b| (a.0.min(b.0), a.1.max(b.1)));
-            (self.nodes[id].0, self.nodes[id].1) = (mn, mx);
-            return id as i32;
+    /// `new`, with checkpoints.
+    pub async fn paced(boxes: Vec<(Vec3, Vec3)>, pace: &Pace) -> Self {
+        let mut mids: Vec<Mid> = boxes.iter().enumerate().map(|(i, b)| Mid { at: (b.0 + b.1).to_array(), item: i as u32 }).collect();
+        let (mut nodes, mut tmp): (Vec<(Vec3, Vec3, i32, i32, usize, usize)>, _) = (vec![], vec![]);
+        // The nodes still to be made, each before its children, the left one's subtree before the right one: the first of its
+        // mids, how many, the axis along which they are in order (none: usize::MAX), and the node whose right child it is.
+        let mut todo = vec![(0, mids.len(), usize::MAX, None)];
+        while let Some((lo, n, sorted, right_of)) = todo.pop().filter(|t| t.1 > 0) {
+            let id = nodes.len();
+            if let Some(p) = right_of {
+                let p: &mut (Vec3, Vec3, i32, i32, usize, usize) = &mut nodes[p];
+                p.3 = id as i32;
+            }
+            let mids = &mut mids[lo..lo + n];
+            if n <= 4 {
+                let (mn, mx) = mids.iter().map(|m| boxes[m.item as usize]).fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+                nodes.push((mn, mx, -1, -1, lo, n));
+                continue;
+            }
+            let (mn, mx) = mids.iter().map(|m| Vec3::from_array(m.at)).fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |a, p| (a.0.min(p), a.1.max(p)));
+            let e = mx * 0.5 - mn * 0.5;
+            let ax = if e.x >= e.y && e.x >= e.z { 0 } else if e.y >= e.z { 1 } else { 2 };
+            if ax != sorted {
+                Mid::sort(mids, ax, &mut tmp);
+            }
+            nodes.push((mn, mx, id as i32 + 1, -1, lo, n));
+            todo.push((lo + n / 2, n - n / 2, ax, Some(id)));
+            todo.push((lo, n / 2, ax, None));
+            if n > 64 {
+                pace.tick().await;
+            }
         }
-        let (mn, mx) = mids.iter().map(|m| Vec3::from_array(m.at)).fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |a, p| (a.0.min(p), a.1.max(p)));
-        let e = mx * 0.5 - mn * 0.5;
-        let ax = if e.x >= e.y && e.x >= e.z { 0 } else if e.y >= e.z { 1 } else { 2 };
-        if ax != sorted {
-            Mid::sort(mids, ax, tmp);
+        // a node's bounds from its children's, which come after it
+        for id in (0..nodes.len()).rev() {
+            let (_, _, l, r, ..) = nodes[id];
+            if l >= 0 {
+                let (a, b) = (nodes[l as usize], nodes[r as usize]);
+                (nodes[id].0, nodes[id].1) = (a.0.min(b.0), a.1.max(b.1));
+            }
         }
-        let (a, b) = mids.split_at_mut(n / 2);
-        let l = self.build(a, lo, ax, tmp);
-        let r = self.build(b, lo + n / 2, ax, tmp);
-        let (a, b) = (self.nodes[l as usize], self.nodes[r as usize]);
-        self.nodes[id] = (a.0.min(b.0), a.1.max(b.1), l, r, lo, n);
-        id as i32
+        Self { items: mids.iter().map(|m| m.item as usize).collect(), boxes, nodes }
     }
     pub fn overlap(&self, mn: Vec3, mx: Vec3, mut cb: impl FnMut(usize)) {
         if self.nodes.is_empty() {

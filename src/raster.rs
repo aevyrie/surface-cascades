@@ -65,10 +65,31 @@ pub struct RasterData {
     pub skin: Option<crate::skin::SkinRaster>,
 }
 
+/// Sorts by the low `bits` bits of the keys (.0), equal ones staying in order: a byte at a time, the lowest first.
+async fn sort_by_bits(v: &mut Vec<(u32, u32)>, bits: u32, pace: &crate::job::Pace) {
+    let mut to = vec![(0, 0); v.len()];
+    for shift in (0..bits).step_by(8) {
+        let digit = |k: u32| (k >> shift & 255) as usize;
+        let mut at = [0usize; 256];
+        v.iter().for_each(|e| at[digit(e.0)] += 1);
+        let mut sum = 0;
+        for a in &mut at {
+            sum += std::mem::replace(a, sum);
+        }
+        for &e in v.iter() {
+            let a = &mut at[digit(e.0)];
+            to[*a] = e;
+            *a += 1;
+        }
+        std::mem::swap(v, &mut to);
+        pace.tick().await;
+    }
+}
+
 impl RasterData {
     /// `movers`: the mesh movers' triangles in their own frame and their poses (at most MAX_MV); `skin`: the skinned
     /// meshes. Takes the mesh's images.
-    pub fn from_mesh(m: &mut TriMesh, movers: &[(MeshSrc, fn(&SceneTime) -> Pose)], skin: Option<crate::skin::SkinRaster>) -> Self {
+    pub async fn from_mesh(m: &mut TriMesh, movers: &[(MeshSrc, fn(&SceneTime) -> Pose)], skin: Option<crate::skin::SkinRaster>, pace: &crate::job::Pace) -> Self {
         let t0 = bevy::platform::time::Instant::now();
         let mut images = std::mem::take(&mut m.images);
         // smooth normals (area-weighted) where the file has none
@@ -80,6 +101,7 @@ impl RasterData {
                 sn[i as usize] += fnrm;
             }
         }
+        pace.tick().await;
         let n = m.positions.len();
         let mut vp: Vec<[f32; 4]> = Vec::with_capacity(n);
         let mut vn: Vec<[f32; 4]> = Vec::with_capacity(n);
@@ -91,6 +113,7 @@ impl RasterData {
             vp.push([p.x, p.y, p.z, uv[0]]);
             vn.push([nr.x, nr.y, nr.z, uv[1]]);
         }
+        pace.tick().await;
         let tri = m.indices.iter().zip(&m.tri_mat).map(|(t, &mt)| [t[0], t[1], t[2], mt as u32]).collect();
 
         let mut imgs: Vec<usize> = m.materials.iter().filter_map(|x| x.base_tex).filter(|i| images.contains_key(i)).collect();
@@ -136,7 +159,7 @@ impl RasterData {
         // early depth / hidden-surface removal on (any discard in the shader turns it off for the whole draw)
         // Within each part, triangles are in Morton order of their centroids and cut into CLUSTER-triangle clusters
         // whose bounds are frustum-culled on the CPU every frame (RasterPass::cull): only visible ranges are drawn.
-        let mut tri: Vec<[u32; 4]> = tri;
+        let tri: Vec<[u32; 4]> = tri;
         let masked = |t: &[u32; 4]| mats.get(t[3] as usize).is_some_and(|m: &[f32; 8]| m[5] >= 0.0);
         let (lo, hi) = vp.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), v: &[f32; 4]| {
             let p = Vec3::new(v[0], v[1], v[2]);
@@ -155,7 +178,12 @@ impl RasterData {
             let q = ((centroid(t) - lo) / cell).as_uvec3();
             spread(q.x) | (spread(q.y) << 1) | (spread(q.z) << 2)
         };
-        tri.sort_by_cached_key(|t| (masked(t), morton(t)));
+        pace.tick().await;
+        let mut keys: Vec<(u32, u32)> = tri.iter().enumerate().map(|(i, t)| ((masked(t) as u32) << 30 | morton(t), i as u32)).collect();
+        pace.tick().await;
+        sort_by_bits(&mut keys, 31, pace).await;
+        let tri: Vec<[u32; 4]> = keys.iter().map(|&(_, i)| tri[i as usize]).collect();
+        pace.tick().await;
         let n_opaque = tri.iter().take_while(|t| !masked(t)).count() as u32;
         let mut clusters = vec![];
         for (start, end) in [(0, n_opaque), (n_opaque, tri.len() as u32)] {
@@ -175,6 +203,7 @@ impl RasterData {
         }
         // indexed draw (the post-transform cache shares vertices): material per vertex, so a vertex used by triangles
         // of different materials is duplicated
+        pace.tick().await;
         let mut vmat = vec![u32::MAX; vp.len()];
         let mut index = Vec::with_capacity(tri.len() * 3);
         let mut dup = 0usize;
@@ -194,6 +223,7 @@ impl RasterData {
             }
         }
         // vertices in order of first use by the (cluster-ordered) index buffer: vertex fetch stays local in memory
+        pace.tick().await;
         let mut remap = vec![u32::MAX; vp.len()];
         let (mut vp2, mut vn2, mut vmat2) = (Vec::with_capacity(vp.len()), Vec::with_capacity(vp.len()), Vec::with_capacity(vp.len()));
         for ix in index.iter_mut() {
@@ -206,6 +236,7 @@ impl RasterData {
             }
             *ix = remap[v];
         }
+        pace.tick().await;
         let (mut vp, mut vn, mut vmat) = (vp2, vn2, vmat2);
         // movers: three vertices per triangle, in the mover's frame; material word = material | (mover + 1) << 16.
         // Opaque triangles first, as for the static ones.
@@ -588,5 +619,18 @@ impl RasterPass {
                 _ => self.draw.push((c.start, c.end)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bits_sort_as_a_stable_sort() {
+        let mut v: Vec<(u32, u32)> = (0..5000u32).map(|i| (i.wrapping_mul(2654435761) >> 1 & !0xff0, i)).collect();
+        v.extend_from_within(..700);
+        let mut w = v.clone();
+        w.sort_by_key(|e| e.0);
+        crate::job::now(super::sort_by_bits(&mut v, 31, &crate::job::Pace::free()));
+        assert_eq!(v, w);
     }
 }

@@ -10,6 +10,7 @@
 //! are left out: they are the scene's movers.
 //! Triangles of BLEND materials with alpha < 0.5 or transmission > 0.5 (glass, water) are dropped.
 
+use crate::job::Pace;
 use crate::texture::Texture;
 use bevy::math::{Mat4, Vec3};
 use rayon::prelude::*;
@@ -111,7 +112,7 @@ fn wrap(x: f32, n: usize, mode: gltf::texture::WrappingMode) -> usize {
 /// grid folded onto the triangle's barycentric half), each point the texel under it. Base-colour texels with alpha
 /// under 0.5 are cut out of the surface and left out. A material whose triangles cover no texel (none in the file)
 /// has no mean, and takes its factors alone.
-fn texture_means(doc: &gltf::Document, buffers: &[Vec<u8>], decoded: &HashMap<usize, Texture>) -> HashMap<(usize, Role), [f32; 3]> {
+async fn texture_means(doc: &gltf::Document, buffers: &[Vec<u8>], decoded: &HashMap<usize, Texture>, pace: &Pace) -> HashMap<(usize, Role), [f32; 3]> {
     const MAX_K: usize = 16;
     let lut_s: Vec<f64> = (0..256).map(|x| srgb(x as f32 / 255.0) as f64).collect();
     let lut_l: Vec<f64> = (0..256).map(|x| x as f64 / 255.0).collect();
@@ -131,72 +132,82 @@ fn texture_means(doc: &gltf::Document, buffers: &[Vec<u8>], decoded: &HashMap<us
         v
     }
     let prims: Vec<gltf::Primitive> = doc.meshes().flat_map(|m| m.primitives()).filter(|p| p.mode() == gltf::mesh::Mode::Triangles).collect();
-    let sums: HashMap<(usize, Role), [f64; 4]> = prims
-        .par_iter()
-        .map(|prim| {
-            let mut acc: HashMap<(usize, Role), [f64; 4]> = HashMap::new();
-            let Some(mi) = prim.material().index() else { return acc };
-            let reader = prim.reader(|b| Some(&buffers[b.index()][..]));
-            let Some(pos) = reader.read_positions().map(|p| p.collect::<Vec<_>>()) else { return acc };
-            let idx: Vec<u32> = reader.read_indices().map_or_else(|| (0..pos.len() as u32).collect(), |i| i.into_u32().collect());
-            for (role, tex, set) in roles(&prim.material()) {
-                let Some(img) = decoded.get(&tex.source().index()) else { continue };
-                let px = img.texels();
-                let uv: Vec<[f32; 2]> = reader.read_tex_coords(set).map_or_else(|| vec![[0.0; 2]; pos.len()], |u| u.into_f32().collect());
-                let smp = tex.sampler();
-                let (ws, wt) = (smp.wrap_s(), smp.wrap_t());
-                let lut = if role == Role::MetalRough { &lut_l } else { &lut_s };
-                let a = acc.entry((mi, role)).or_insert([0.0; 4]);
-                for t in idx.chunks_exact(3) {
-                    let [p0, p1, p2] = [0, 1, 2].map(|j| Vec3::from_array(pos[t[j] as usize]));
-                    let area = 0.5 * (p1 - p0).cross(p2 - p0).length() as f64;
-                    if !(area > 0.0) {
-                        continue;
-                    }
-                    let [u0, u1, u2] = [0, 1, 2].map(|j| uv[t[j] as usize]);
-                    let (e1, e2) = ([u1[0] - u0[0], u1[1] - u0[1]], [u2[0] - u0[0], u2[1] - u0[1]]);
-                    let texels = 0.5 * (e1[0] * e2[1] - e1[1] * e2[0]).abs() * (img.w * img.h) as f32;
-                    // k x k points over the unit square folded onto the triangle (half of it): k² >= 2 x its texels
-                    let k = ((2.0 * texels).sqrt().ceil() as usize).clamp(1, MAX_K);
-                    let (mut c, mut n) = ([0.0f64; 3], 0usize);
-                    for i in 0..k {
-                        for j in 0..k {
-                            let (mut s, mut r) = ((i as f32 + 0.5) / k as f32, (j as f32 + 0.5) / k as f32);
-                            if s + r > 1.0 {
-                                (s, r) = (1.0 - s, 1.0 - r);
-                            }
-                            let (x, y) = (u0[0] + s * e1[0] + r * e2[0], u0[1] + s * e1[1] + r * e2[1]);
-                            let px = px[wrap(y, img.h, wt) * img.w + wrap(x, img.w, ws)];
-                            if role == Role::Base && px[3] < 128 {
-                                continue;
-                            }
-                            for ch in 0..3 {
-                                c[ch] += lut[px[ch] as usize];
-                            }
-                            n += 1;
+    // the weighted sums of one primitive's triangles, and their weight
+    let prim_sums = async |prim: &gltf::Primitive, pace: &Pace| {
+        let mut acc: Vec<((usize, Role), [f64; 4])> = vec![];
+        let Some(mi) = prim.material().index() else { return acc };
+        let reader = prim.reader(|b| Some(&buffers[b.index()][..]));
+        let Some(pos) = reader.read_positions().map(|p| p.collect::<Vec<_>>()) else { return acc };
+        let idx: Vec<u32> = reader.read_indices().map_or_else(|| (0..pos.len() as u32).collect(), |i| i.into_u32().collect());
+        for (role, tex, set) in roles(&prim.material()) {
+            let Some(img) = decoded.get(&tex.source().index()) else { continue };
+            let px = img.texels();
+            let uv: Vec<[f32; 2]> = reader.read_tex_coords(set).map_or_else(|| vec![[0.0; 2]; pos.len()], |u| u.into_f32().collect());
+            let smp = tex.sampler();
+            let (ws, wt) = (smp.wrap_s(), smp.wrap_t());
+            let lut = if role == Role::MetalRough { &lut_l } else { &lut_s };
+            acc.push(((mi, role), [0.0; 4]));
+            let a = &mut acc.last_mut().unwrap().1;
+            for (n, t) in idx.chunks_exact(3).enumerate() {
+                if n % 256 == 0 {
+                    pace.tick().await;
+                }
+                let [p0, p1, p2] = [0, 1, 2].map(|j| Vec3::from_array(pos[t[j] as usize]));
+                let area = 0.5 * (p1 - p0).cross(p2 - p0).length() as f64;
+                if !(area > 0.0) {
+                    continue;
+                }
+                let [u0, u1, u2] = [0, 1, 2].map(|j| uv[t[j] as usize]);
+                let (e1, e2) = ([u1[0] - u0[0], u1[1] - u0[1]], [u2[0] - u0[0], u2[1] - u0[1]]);
+                let texels = 0.5 * (e1[0] * e2[1] - e1[1] * e2[0]).abs() * (img.w * img.h) as f32;
+                // k x k points over the unit square folded onto the triangle (half of it): k² >= 2 x its texels
+                let k = ((2.0 * texels).sqrt().ceil() as usize).clamp(1, MAX_K);
+                let (mut c, mut n) = ([0.0f64; 3], 0usize);
+                for i in 0..k {
+                    for j in 0..k {
+                        let (mut s, mut r) = ((i as f32 + 0.5) / k as f32, (j as f32 + 0.5) / k as f32);
+                        if s + r > 1.0 {
+                            (s, r) = (1.0 - s, 1.0 - r);
                         }
-                    }
-                    // the triangle's share: its area times the share of its points on the surface (alpha cut-outs)
-                    if n > 0 {
-                        let w = area / (k * k) as f64;
+                        let (x, y) = (u0[0] + s * e1[0] + r * e2[0], u0[1] + s * e1[1] + r * e2[1]);
+                        let px = px[wrap(y, img.h, wt) * img.w + wrap(x, img.w, ws)];
+                        if role == Role::Base && px[3] < 128 {
+                            continue;
+                        }
                         for ch in 0..3 {
-                            a[ch] += w * c[ch];
+                            c[ch] += lut[px[ch] as usize];
                         }
-                        a[3] += w * n as f64;
+                        n += 1;
                     }
                 }
-            }
-            acc
-        })
-        .reduce(HashMap::new, |mut x, y| {
-            for (k, v) in y {
-                let e = x.entry(k).or_insert([0.0; 4]);
-                for c in 0..4 {
-                    e[c] += v[c];
+                // the triangle's share: its area times the share of its points on the surface (alpha cut-outs)
+                if n > 0 {
+                    let w = area / (k * k) as f64;
+                    for ch in 0..3 {
+                        a[ch] += w * c[ch];
+                    }
+                    a[3] += w * n as f64;
                 }
             }
-            x
-        });
+        }
+        acc
+    };
+    let of_prims: Vec<Vec<((usize, Role), [f64; 4])>> = if pace.sliced() {
+        let mut v = vec![];
+        for p in &prims {
+            v.push(prim_sums(p, pace).await);
+        }
+        v
+    } else {
+        prims.par_iter().map(|p| crate::job::now(prim_sums(p, &Pace::free()))).collect()
+    };
+    let mut sums: HashMap<(usize, Role), [f64; 4]> = HashMap::new();
+    for (k, v) in of_prims.into_iter().flatten() {
+        let e = sums.entry(k).or_insert([0.0; 4]);
+        for c in 0..4 {
+            e[c] += v[c];
+        }
+    }
     sums.into_iter().filter(|(_, v)| v[3] > 0.0).map(|(k, v)| (k, [(v[0] / v[3]) as f32, (v[1] / v[3]) as f32, (v[2] / v[3]) as f32])).collect()
 }
 
@@ -210,7 +221,7 @@ pub fn pick_scene<'a>(doc: &'a gltf::Document, name: Option<&str>) -> Result<glt
 }
 
 /// The nodes of the glTF scene `scene` (pick_scene); `emissive_scale` multiplies every material's emission.
-pub fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_scale: f32) -> Result<TriMesh, String> {
+pub async fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_scale: f32, pace: &Pace) -> Result<TriMesh, String> {
     let t0 = bevy::platform::time::Instant::now();
     let raw = crate::assets::read(path)?;
     let gltf = gltf::Gltf::from_slice(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -227,6 +238,7 @@ pub fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_sca
             gltf::buffer::Source::Uri(u) => crate::assets::read(&base.join(percent_decode(u))),
         })
         .collect::<Result<_, _>>()?;
+    pace.tick().await;
     let doc = &gltf.document;
 
     let images: Vec<_> = doc.images().collect();
@@ -242,10 +254,20 @@ pub fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_sca
             }
         })
     };
-    // every image a material uses, decoded once (in parallel), and the means (texture_means)
-    let mut textures: HashMap<usize, Texture> =
-        crate::texture::used(doc).into_par_iter().filter_map(|(i, mips)| Some((i, crate::texture::load(path, i, mips, || read_image(i))?))).collect();
-    let means = texture_means(doc, &buffers, &textures);
+    // every image a material uses, decoded once (in parallel where there are threads), and the means (texture_means)
+    let decode = |(i, mips): (usize, bool)| Some((i, crate::texture::load(path, i, mips, || read_image(i))?));
+    let used = crate::texture::used(doc);
+    let mut textures: HashMap<usize, Texture> = if pace.sliced() {
+        let mut v = HashMap::new();
+        for u in used {
+            v.extend(decode(u));
+            pace.tick().await;
+        }
+        v
+    } else {
+        used.into_par_iter().filter_map(decode).collect()
+    };
+    let means = texture_means(doc, &buffers, &textures, pace).await;
     textures.retain(|_, t| !t.mips.is_empty());
 
     let mut skip = Vec::new();
@@ -316,18 +338,21 @@ pub fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_sca
         parts: vec![],
     };
     let mut skipped = 0usize;
-    fn visit(
-        node: gltf::Node,
-        parent: Mat4,
-        buffers: &[Vec<u8>],
-        skip: &[bool],
-        animated: &[bool],
-        def_mat: u16,
-        out: &mut TriMesh,
-        skipped: &mut usize,
-    ) {
+    let scene = pick_scene(doc, scene)?;
+    // animated nodes (and what hangs below them) and skinned meshes are movers, not static geometry
+    let mut animated = vec![false; doc.nodes().len()];
+    for a in doc.animations() {
+        for c in a.channels() {
+            animated[c.target().node().index()] = true;
+        }
+    }
+    // each node, then its children in order
+    let mut todo: Vec<(gltf::Node, Mat4)> = scene.nodes().map(|n| (n, transform)).collect();
+    todo.reverse();
+    while let Some((node, parent)) = todo.pop() {
+        pace.tick().await;
         if animated[node.index()] {
-            return;
+            continue;
         }
         let m = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
         // skinned meshes are posed by their joints (scenes/gltf_scene.rs), not static geometry
@@ -349,7 +374,7 @@ pub fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_sca
                     None => (0..nv).collect(),
                 };
                 if mi.is_some_and(|i| skip[i]) {
-                    *skipped += idx.len() / 3;
+                    skipped += idx.len() / 3;
                     continue;
                 }
                 let pos: Vec<Vec3> = pos.map(Vec3::from_array).collect();
@@ -374,20 +399,9 @@ pub fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_sca
                 out.parts.last_mut().unwrap().n_tri += idx.len() / 3;
             }
         }
-        for c in node.children() {
-            visit(c, m, buffers, skip, animated, def_mat, out, skipped);
-        }
-    }
-    let scene = pick_scene(doc, scene)?;
-    // animated nodes (and what hangs below them) and skinned meshes are movers, not static geometry
-    let mut animated = vec![false; doc.nodes().len()];
-    for a in doc.animations() {
-        for c in a.channels() {
-            animated[c.target().node().index()] = true;
-        }
-    }
-    for n in scene.nodes() {
-        visit(n, transform, &buffers, &skip, &animated, def_mat, &mut out, &mut skipped);
+        let at = todo.len();
+        todo.extend(node.children().map(|c| (c, m)));
+        todo[at..].reverse();
     }
     out.parts.retain(|p| p.n_tri > 0);
     println!(
@@ -479,7 +493,7 @@ mod tests {
         glb.extend(&bin);
         let path = std::env::temp_dir().join(format!("texture_means_{}.glb", std::process::id()));
         std::fs::write(&path, &glb).unwrap();
-        let m = load_gltf(&path, None, Mat4::IDENTITY, 1.0).unwrap();
+        let m = crate::job::now(load_gltf(&path, None, Mat4::IDENTITY, 1.0, &Pace::free())).unwrap();
         std::fs::remove_file(&path).ok();
         assert!((m.materials[0].albedo - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-5, "{:?}", m.materials[0].albedo);
         assert!((m.materials[1].emission - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-5, "{:?}", m.materials[1].emission);

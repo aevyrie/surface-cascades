@@ -269,7 +269,9 @@ shrinks K by the square root of the excess (slots grow with the box's area) on e
 at a block's centre bounds how near any of its cells comes to a surface, which leaves out most of a window; of the
 cells left, an estimate snaps at most 2048 a level while K is far off, then at most 32768 to bracket the largest
 fit and bisect to it. The estimates set the slots, so what fits by them fits, and a K far too wide is never
-placed. An estimate too low by a few percent costs slots of the 25% spare, not memory.
+placed. An estimate too low by a few percent costs slots of the 25% spare, not memory. For a scene as it opens the web
+page has K and the slots stored with the scene's fields (src/stored.rs), named by a hash of what the search reads; any
+other camera or setting searches.
 
 A level whose intervals end inside the box, l₀/s₀·(2ᵏ⁺¹ − 1) ≤ K, is view-limited: its window stores only the
 cells inside the camera's frustum dilated by 3 of its cells (freed a cell beyond that): only lookups near visible
