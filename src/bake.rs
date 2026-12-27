@@ -278,46 +278,24 @@ fn bin(tris: &[Tri], min: Vec3, h: f32, nb: [usize; 3], band: f32) -> (Vec<u32>,
 
 /// The face a sample lies behind (fields.rs: the field's back shell): its nearest triangle, when the sample is on that
 /// triangle's back side within 45° of its normal ((p - c)·n < -BEHIND |p - c| for the nearest point c), so the shell
-/// wraps round a sheet's edges. A sample beside its nearest triangle, neither in front of it nor behind it by that
-/// measure (off its edge: the side of a letter whose foot reaches through a sign), takes the nearest triangle that
-/// has the foot of its perpendicular (FOOT), on either side, in its stead, where the edge touches that triangle (TOUCH;
-/// a leaf beside another's edge is open) and no solid's front lies between them.
-/// The face opposite: the nearest triangle that faces away from the nearest one (their normals within 45° of opposite)
-/// and whose prism holds the sample (behind the triangle along its normal, within PRISM): a sample in front of one face
-/// of a solid then lies past the solid's thickness, and one inside it between its two faces. Only a face's own prism
-/// counts for the opposite face: the 45° round a face's edge would reach its neighbours' fronts (a box's bottom face to
-/// the floor it stands on), and a box's side faces hold the space just above its top in their prisms.
+/// wraps round a sheet's edges. The face opposite: the nearest triangle that faces away from the nearest one (their
+/// normals within 45° of opposite) and whose prism holds the sample (behind the triangle along its normal, within
+/// PRISM): a sample in front of one face of a solid then lies past the solid's thickness, and one inside it between
+/// its two faces. Only a face's own prism counts for the opposite face: the 45° round a face's edge would reach its
+/// neighbours' fronts (a box's bottom face to the floor it stands on), and a box's side faces hold the space just
+/// above its top in their prisms.
 pub const BEHIND: f32 = std::f32::consts::FRAC_1_SQRT_2;
 const PRISM: f32 = 0.99;
-/// (p - c)·n over |p - c| above which c is the foot of the perpendicular from p, up to rounding
-const FOOT: f32 = 0.99999;
-/// Voxels from a face within which an edge behind it touches it: less than the samples resolve
-const TOUCH: f32 = 0.25;
 
 /// A distinct brick's samples (the first brick of its shape's): per sample, the nearest triangle within the band, its
 /// distance with the local side's sign (INFINITY: none), material, and the distances of the face it lies behind and
 /// of the face opposite (`BEHIND`; INFINITY: none); None when no sample has one.
 type Brick = (Vec<f32>, Vec<u16>, Vec<f32>, Vec<f32>);
-/// Whether the segment from p to q enters a solid at the triangle: crosses it from its front, up to q (which may lie on
-/// the edge of a front).
-fn enters(p: Vec3, q: Vec3, t: &Tri) -> bool {
-    let (sp, sq) = ((p - t.a).dot(t.n), (q - t.a).dot(t.n));
-    if sp <= 0.0 || sq > 1e-3 * (q - p).length() {
-        return false;
-    }
-    let x = p + (q - p) * (sp / (sp - sq));
-    // (a hair wider than the triangle: a ridge between two must not let the segment through)
-    let e = 1e-3 * (q - p).length();
-    [(t.a, t.b), (t.b, t.c), (t.c, t.a)].iter().all(|&(u, v)| (v - u).cross(x - u).dot(t.n) >= -e * (v - u).length())
-}
 #[allow(clippy::too_many_arguments)]
 fn eval_brick(tris: &[Tri], list: &[u32], min: Vec3, h: f32, o: [usize; 3], band: f32) -> Option<Brick> {
     let tie_eps = 1e-4 * h;
     let sample = |v: [usize; 3]| min + (Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32) + 0.5) * h;
     let mut best = vec![(f32::INFINITY, u32::MAX, Vec3::ZERO); S3];
-    // per sample the nearest triangle that has the foot of its perpendicular: its distance, the foot, whether the
-    // sample is behind it
-    let mut faced = vec![(f32::INFINITY, Vec3::ZERO, false); S3];
     // each triangle's samples within the band of its box in this brick: (sample, its index in the brick)
     let near = |t: &Tri, f: &mut dyn FnMut(Vec3, usize)| {
         let tlo = t.a.min(t.b).min(t.c) - band;
@@ -342,10 +320,6 @@ fn eval_brick(tris: &[Tri], list: &[u32], min: Vec3, h: f32, o: [usize; 3], band
             let tie = (d - best[l].0).abs() <= tie_eps;
             if d < band && (d < best[l].0 - tie_eps || (tie && (p - cp).dot(t.n) < 0.0)) {
                 best[l] = (d, ti, cp);
-            }
-            let side = (p - cp).dot(t.n);
-            if d < band && side.abs() > FOOT * d && (d < faced[l].0 - tie_eps || (side < 0.0 && d <= faced[l].0 + tie_eps)) {
-                faced[l] = (d, cp, side < 0.0);
             }
         });
     }
@@ -379,15 +353,6 @@ fn eval_brick(tris: &[Tri], list: &[u32], min: Vec3, h: f32, o: [usize; 3], band
             mat[l] = t.mat;
             if side < -BEHIND * d {
                 back[l] = d;
-            } else if d > tie_eps && side <= BEHIND * d && faced[l].2 {
-                // (on the triangle, its side is only rounding; not through a solid, from an edge of its front to its far
-                // side)
-                let (b, q, _) = faced[l];
-                // how far the nearest point lies behind that face
-                let deep = b - (cp - p).dot(q - p) / b;
-                if deep <= TOUCH * h && !list.iter().any(|&i| enters(p, q, &tris[i as usize])) {
-                    back[l] = b;
-                }
             }
         }
     }
@@ -752,77 +717,4 @@ pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], mi
     let back = todo.iter().flat_map(|(s, _)| evals[*s as usize].as_ref().unwrap().2.iter().copied()).collect();
     let opp = todo.iter().flat_map(|(s, _)| evals[*s as usize].as_ref().unwrap().3.iter().copied()).collect();
     SparseVolume { table, dist, mat, back, opp }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Per sample of a bake with 1 cm voxels from (-0.08, -0.08, -0.08): the sample, its distance, that of the face it
-    /// lies behind.
-    fn samples(pos: &[Vec3], idx: &[[u32; 3]]) -> Vec<(Vec3, f32, f32)> {
-        let (min, h, nb) = (Vec3::splat(-0.08), 0.01, [2; 3]);
-        // (its distances have no sign)
-        let v = bake_sparse(pos, idx, &vec![0; idx.len()], min, h, nb, 8.0, &BakeOpts::default(), false);
-        let mut out = vec![];
-        for (b, &e) in v.table.iter().enumerate().filter(|b| *b.1 < EMPTY_OUT) {
-            for i in 0..S3 {
-                let c = [b % 2 * B + i % S, b / 2 % 2 * B + i / S % S, b / 4 * B + i / (S * S)].map(|c| c as f32 + 0.5);
-                out.push((min + Vec3::from_array(c) * h, v.dist[e as usize * S3 + i], v.back[e as usize * S3 + i]));
-            }
-        }
-        out
-    }
-
-    /// Behind a sheet, beside the foot of a letter that reaches through it, a sample lies behind the sheet.
-    #[test]
-    fn sheet_behind_a_letters_foot() {
-        let quad = |x: f32, y: f32| [Vec3::new(-x, -y, 0.0), Vec3::new(x, -y, 0.0), Vec3::new(x, y, 0.0), Vec3::new(-x, y, 0.0)];
-        let mut pos = quad(0.3, 0.3).to_vec();
-        let mut idx = vec![[0, 1, 2], [0, 2, 3]];
-        // the letter: a stroke 6 mm wide, its sides from 2 mm behind the sheet to 4 mm before it, and its front
-        let low = quad(0.003, 0.05).map(|p| p - Vec3::Z * 0.002);
-        pos.extend(low);
-        pos.extend(low.map(|p| p + Vec3::Z * 0.006));
-        for k in 0..4 {
-            let (a, b) = (4 + k, 4 + (k + 1) % 4);
-            idx.extend([[a, b, b + 4], [a, b + 4, a + 4]]);
-        }
-        idx.extend([[8, 9, 10], [8, 10, 11]]);
-        let s = samples(&pos, &idx);
-        assert!(s.iter().any(|s| s.0.z < 0.0) && s.iter().any(|s| s.0.z > 0.0));
-        for (p, d, b) in s {
-            assert_eq!(b < f32::INFINITY, p.z < 0.0, "{p} {d} {b}");
-        }
-    }
-
-    /// Beside a sheet's edge, a farther sheet that the edge does not touch leaves the sample open.
-    #[test]
-    fn open_beside_a_leaf() {
-        // a sheet facing +z at 0, and 2 cm behind it the upper edge of one facing +x
-        let pos = [[-0.3f32, -0.3, 0.0], [0.3, -0.3, 0.0], [0.3, 0.3, 0.0], [-0.3, 0.3, 0.0], [0.001, -0.3, -0.3], [0.001, 0.3, -0.3], [0.001, 0.3, -0.02], [0.001, -0.3, -0.02]].map(Vec3::from_array);
-        let s = samples(&pos, &[[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]]);
-        // (beside the second one's edge: the sheet is farther than it is)
-        let beside: Vec<_> = s.iter().filter(|s| s.0.z < -0.012 && s.0.z > -0.018 && s.0.x > 0.0 && s.0.x < 0.006).collect();
-        assert!(!beside.is_empty() && beside.iter().all(|s| s.2 == f32::INFINITY), "{beside:?}");
-    }
-
-    /// Beside an edge of a closed solid, a sharp ridge or a thin board's, no sample lies behind the solid's far side.
-    #[test]
-    fn nothing_behind_a_closed_solids_edge() {
-        // convex solids as the outlines they are swept along z from
-        for outline in [&[[-0.01f32, -0.03], [0.01, -0.03], [0.0, 0.02]][..], &[[-0.05, 0.0], [0.05, 0.0], [0.05, 0.03], [-0.05, 0.03]][..]] {
-            let n = outline.len() as u32;
-            let pos: Vec<Vec3> = [-0.06f32, 0.06].iter().flat_map(|&z| outline.iter().map(move |p| Vec3::new(p[0], p[1], z))).collect();
-            let mut idx: Vec<[u32; 3]> = (1..n - 1).flat_map(|k| [[0, k + 1, k], [n, n + k, n + k + 1]]).collect();
-            idx.extend((0..n).flat_map(|k| [[k, (k + 1) % n, n + (k + 1) % n], [k, n + (k + 1) % n, n + k]]));
-            for (p, d, b) in samples(&pos, &idx) {
-                let outside = idx.iter().any(|t| {
-                    let [a, b, c] = t.map(|i| pos[i as usize]);
-                    (p - a).dot((b - a).cross(c - a)) > 0.0
-                });
-                assert!(!outside || b == f32::INFINITY || b <= d * 1.001, "{n} corners: {p} {d} {b}");
-            }
-        }
-    }
 }

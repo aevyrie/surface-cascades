@@ -30,43 +30,39 @@ scale, with nothing of theirs sealed, are instances of one field, the same in an
 city's pieces are baked once for every seed). Every face stands in the fields as at least a slab behind it, 1.75
 voxels of the level deep (fields.rs `SHELL`). A sample the bake leaves outside though it lies behind its nearest face,
 within 45° of the face's normal, takes the signed distance of the slab from that face, so a single-sided sheet or an
-open shell is a slab behind its faces that wraps round its edges. A sample beside its nearest face, off its edge (the
-side of a raised letter whose foot reaches through a sign), goes instead by the nearest face that has the foot of its
-perpendicular, where the edge touches that face (within a quarter voxel) and no solid's front lies between the two. A
-sample in front of its nearest face and in the prism of a farther face roughly opposite it (bake.rs `BEHIND`) lies past
-a solid as thick as the two faces' distances differ, and a sample inside a solid in the prism of the face opposite its
-nearest lies between faces as far apart as its two distances add up to; a solid thinner than the slab is widened about
-its middle to the slab's depth, inside as well as out, each face moving out by half the difference and its middle
-reading half the slab (fields.rs `shell`). A narrow band of distances holds a sheet or a solid thinner than a voxel as a
-dip that need not go below zero, so a single-sided sheet, an open shell or a thin board would let light through; with
-the slabs it blocks rays as it does in the scene, whatever its thickness. The slab is deeper than a voxel's diagonal, so
+open shell is a slab behind its faces that wraps round its edges. A sample in front of its nearest face and in the
+prism of a farther face roughly opposite it (bake.rs `BEHIND`) lies past a solid as thick as the two faces' distances
+differ, and a sample inside a solid in the prism of the face opposite its nearest lies between faces as far apart as
+its two distances add up to; a solid thinner than the slab is widened about its middle to the slab's depth, inside as
+well as out, each face moving out by half the difference and its middle reading half the slab (fields.rs `shell`). A narrow band of distances holds a sheet or a solid thinner than a voxel as a dip
+that need not go below zero, so a single-sided sheet, an open shell or a thin board would let light through; with the
+slabs it blocks rays as it does in the scene, whatever its thickness. The slab is deeper than a voxel's diagonal, so
 every cell a flat face cuts reads the face's own plane as its zero. Space behind a closed solid's faces is inside it
-already, so solids thicker than the slab keep their shape, and a sheet's front, where light and the camera arrive, stays
-where it is. Only a farther face's own prism counts, and only an opposite face's: the 45° round a face's edge would
-reach its neighbours' fronts (the floor under a box's bottom face), and a box's side faces hold the space just above its
-top in their prisms. The slab is level 0's at every level: a coarser level bounds level 0's field (the lookup reaches it
-only beyond level 0's band), so a solid that is thin only against the coarser voxel keeps its shape there. A coarser
-level's sample takes the slab only beyond level 0's half diagonal from the surface, where level 0's nearest sample gives
-it the right side: nearer, a sample just inside a solid can read as outside and behind its face. A slab lies within its
-depth of the triangles, so only an empty brick beside a brick holding slab can be nearer to it than the level's
-empty-space floor: such bricks are marked (a page code of their own) and read the floor less the slab's depth, still
-going on to coarser levels. Every other empty brick keeps the exact floor, and the field's bounds are the mesh's grown
-by the slab's depth. A pixel whose offset point reads inside the field lies on a sheet's back (more than a quarter voxel
-deep) or on a widened thin solid's face, so its field lookups start the slab's depth, or that depth, farther out
-(`sdf_clip.wgsl` `shell_lift`, `view.wgsl` `px_bias`). If the point the slab's depth farther out is inside as well, the
-solid is another one resting on the surface, not a slab, and the lookups stay at the offset point. Each ray sample reads
-a dense grid of the static distance at every fourth voxel (less its interpolation error, a bound) together with its
-brick's page, and steps on the larger bound: the dense one beats a stored brick's distance only past the bricks'
-distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a
-gap. A brick's static part (the union's distance at its centre and its dense samples) is filled whole (clip_static.rs),
-in blocks of 4³ bricks: a search finds the instances that can be the nearest to some point of the block, its eighths
-keep those that can be there, and each sample is the least of the distances of the few left at its brick, the same as
-over all instances. A brick 64 voxels or more from every surface takes them as bounds from its centre's distance: its
-page bounds a step there as well, and the exact samples would add a few hundredths to it at most. The first fill is done
-as the scene loads; the bricks a scrolling window takes in are filled over the next frames, natively on a thread of low
-priority, on the web, which has no threads, within the frame's CPU budget (4 ms a frame at nominal costs, counted in
-bricks, so a camera path does the same work on a machine whatever its timing; at most a quarter of it). Scripted runs
-other than benchmarks fill them on the frame of the move.
+already, so solids thicker than the slab keep their shape, and a sheet's front, where light and the camera arrive,
+stays where it is. Only a farther face's own prism counts, and only an opposite face's: the 45° round a face's edge
+would reach its neighbours' fronts (the floor under a box's bottom face), and a box's side faces hold the space just
+above its top in their prisms. The slab is level 0's at every level: a coarser level bounds level 0's field (the
+lookup reaches it only beyond level 0's band), so a solid that is thin only against the coarser voxel keeps its
+shape there. A coarser level's sample takes the slab only beyond level 0's half diagonal from the surface, where level
+0's nearest sample gives it the right side: nearer, a sample just inside a solid can read as outside and behind its
+face. A slab lies within its depth of the triangles, so only an empty brick beside a brick holding slab can be nearer
+to it than the level's empty-space floor: such bricks are marked (a page code of their own) and read the floor less
+the slab's depth, still going on to coarser levels. Every other empty brick keeps the exact floor, and the field's
+bounds are the mesh's grown by the slab's depth.
+A pixel whose offset point reads inside the field lies on a sheet's back (more than a quarter voxel deep) or on a
+widened thin solid's face, so its field lookups start the slab's depth, or that depth, farther out (`sdf_clip.wgsl`
+`shell_lift`, `view.wgsl` `px_bias`). If the point the slab's depth farther out is inside as well, the solid is another
+one resting on the surface, not a slab, and the lookups stay at the offset point. Each ray sample reads a dense grid of the static distance at every fourth
+voxel (less its interpolation error, a bound) together with its brick's page, and steps on the larger bound: the
+dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. A brick's static part
+(the union's distance at its centre and its dense samples) is filled whole (clip_static.rs), in blocks of 4³ bricks: a
+search finds the instances that can be the nearest to some point of the block, its eighths keep those that can be
+there, and each sample is the least of the distances of the few left at its brick, the same as over all instances. A
+brick 64 voxels or more from every surface takes them as bounds from its centre's distance: its page bounds a step
+there as well, and the exact samples would add a few hundredths to it at most. The first fill is done as the scene loads; the bricks a scrolling window takes in are filled over the
+next frames, natively on a thread of low priority, on the web, which has no threads, within the frame's CPU budget
+(4 ms a frame at nominal costs, counted in bricks, so a camera path does the same work on a machine whatever its timing;
+at most a quarter of it). Scripted runs other than benchmarks fill them on the frame of the move.
 
 The bricks that need a slot (those within the band of a surface) share a brick cache of fixed memory, a plain cap
 (128 MB by default, `--clip-mb`, setting clipMB at run time). A slot holds the brick's distances over its cap and its
