@@ -10,12 +10,12 @@
 //! are left out: they are the scene's movers.
 //! Triangles of BLEND materials with alpha < 0.5 or transmission > 0.5 (glass, water) are dropped.
 
-use crate::job::Pace;
-use crate::texture::Texture;
+use crate::job::{in_slices, Pace};
+use crate::texture::{Images, Texture};
 use bevy::math::{Mat4, Vec3};
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub struct MeshMaterial {
@@ -54,8 +54,9 @@ pub struct TriMesh {
     /// raster data: world normals per vertex (zero = absent), base-colour UVs per vertex
     pub normals: Vec<Vec3>,
     pub uvs: Vec<[f32; 2]>,
-    /// every image used as a base-colour texture, with its mips (index = glTF image index)
-    pub images: HashMap<usize, Texture>,
+    /// the base-colour textures (index = glTF image index): the levels of their mip chains, and their smallest alpha
+    pub textures: HashMap<usize, (usize, f32)>,
+    pub images: Images,
     /// per glTF node with triangles (empty for procedural meshes)
     pub parts: Vec<MeshPart>,
 }
@@ -84,11 +85,43 @@ pub fn srgb_encode(c: f32) -> u8 {
 }
 
 /// A material's textures that take a mean: base colour, metallic-roughness, emission.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 enum Role {
     Base,
     MetalRough,
     Emission,
+}
+
+/// What a scene's build reads of its textures, which the web page has stored with the scene's fields (stored.rs): it then
+/// builds while they decode.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Facts {
+    /// texture_means, by material and Role
+    means: Vec<((usize, Role), [f32; 3])>,
+    /// `TriMesh::textures`, by image
+    textures: Vec<(usize, usize, f32)>,
+}
+
+/// `Facts` and the version of what finds them (texture_means, `Texture::decode`): any change to what they give changes it.
+const FACTS: &str = "texture facts 1";
+
+impl Facts {
+    /// Words: the number of means, then each mean's material, role and colour, then each texture's image, levels and alpha.
+    fn bytes(&self) -> Vec<u8> {
+        let means = self.means.iter().flat_map(|((m, r), c)| [*m as u32, *r as u32].into_iter().chain(c.map(f32::to_bits)));
+        let textures = self.textures.iter().flat_map(|&(i, n, a)| [i as u32, n as u32, a.to_bits()]);
+        std::iter::once(self.means.len() as u32).chain(means).chain(textures).flat_map(u32::to_le_bytes).collect()
+    }
+    fn from(b: &[u8]) -> Option<Self> {
+        let w: Vec<u32> = b.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let (&n, w) = w.split_first()?;
+        let (means, textures) = w.split_at_checked(5 * n as usize)?;
+        let mean = |w: &[u32]| Some(((w[0] as usize, *[Role::Base, Role::MetalRough, Role::Emission].get(w[1] as usize)?), [2, 3, 4].map(|c| f32::from_bits(w[c]))));
+        Some(Self {
+            means: means.chunks_exact(5).map(mean).collect::<Option<_>>()?,
+            textures: textures.chunks_exact(3).map(|w| (w[0] as usize, w[1] as usize, f32::from_bits(w[2]))).collect(),
+        })
+    }
 }
 
 /// Texel coordinate i of a wrapped texture coordinate (glTF samplers: repeat by default).
@@ -220,9 +253,9 @@ pub fn pick_scene<'a>(doc: &'a gltf::Document, name: Option<&str>) -> Result<glt
     }
 }
 
-/// The nodes of the glTF scene `scene` (pick_scene); `emissive_scale` multiplies every material's emission.
-pub async fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_scale: f32, pace: &Pace) -> Result<TriMesh, String> {
-    let t0 = bevy::platform::time::Instant::now();
+/// The nodes of the glTF scene `scene` (pick_scene); `emissive_scale` multiplies every material's emission. `pause` is
+/// awaited between slices of the work.
+pub async fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissive_scale: f32, pause: &impl AsyncFn()) -> Result<TriMesh, String> {
     let raw = crate::assets::read(path)?;
     let gltf = gltf::Gltf::from_slice(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
@@ -238,38 +271,71 @@ pub async fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissi
             gltf::buffer::Source::Uri(u) => crate::assets::read(&base.join(percent_decode(u))),
         })
         .collect::<Result<_, _>>()?;
-    pace.tick().await;
+    pause().await;
     let doc = &gltf.document;
 
-    let images: Vec<_> = doc.images().collect();
-    let read_image = |i: usize| -> Option<Vec<u8>> {
-        Some(match images[i].source() {
-            gltf::image::Source::View { view, .. } => {
-                let b = &buffers[view.buffer().index()];
-                b[view.offset()..view.offset() + view.length()].to_vec()
+    let mut images = Images::new(doc, base, buffers);
+    // what the facts are found from: the file and the buffers beside it (images beside it have no name)
+    let name = if cfg!(target_arch = "wasm32") && images.embedded() {
+        let name = in_slices(pause, async |pace| {
+            let mut h = blake3::Hasher::new();
+            let beside = doc.buffers().filter(|b| matches!(b.source(), gltf::buffer::Source::Uri(_))).map(|b| &images.buffers[b.index()]);
+            for file in std::iter::once(&raw).chain(beside) {
+                h.update(&(file.len() as u64).to_le_bytes());
+                for part in file.chunks(1 << 20) {
+                    pace.tick().await;
+                    h.update(part);
+                }
             }
-            gltf::image::Source::Uri { uri, .. } => {
-                let p: PathBuf = base.join(percent_decode(uri));
-                crate::assets::read(&p).map_err(|e| eprintln!("glTF: can't read {e}")).ok()?
-            }
-        })
-    };
-    // every image a material uses, decoded once (in parallel where there are threads), and the means (texture_means)
-    let decode = |(i, mips): (usize, bool)| Some((i, crate::texture::load(path, i, mips, || read_image(i))?));
-    let used = crate::texture::used(doc);
-    let mut textures: HashMap<usize, Texture> = if pace.sliced() {
-        let mut v = HashMap::new();
-        for u in used {
-            v.extend(decode(u));
-            pace.tick().await;
-        }
-        v
+            crate::stored::Name::new(FACTS).hash(&h.finalize())
+        });
+        Some(name.await)
     } else {
-        used.into_par_iter().filter_map(decode).collect()
+        None
     };
-    let means = texture_means(doc, &buffers, &textures, pace).await;
-    textures.retain(|_, t| !t.mips.is_empty());
+    let facts = crate::stored::or(
+        "texture facts",
+        name,
+        async |b| Facts::from(b),
+        async || {
+            let all = images.all();
+            #[cfg(target_arch = "wasm32")]
+            images.start(&all);
+            images.decode(&all, pause).await;
+            let means = in_slices(pause, async |pace| texture_means(doc, &images.buffers, &images.decoded, &pace).await).await;
+            let mut f = Facts { means: means.into_iter().collect(), textures: vec![] };
+            f.means.sort_by_key(|m| m.0);
+            f.textures = images.decoded.iter().filter(|(_, t)| !t.mips.is_empty()).map(|(&i, t)| (i, t.mips.len(), t.alpha_min)).collect();
+            f.textures.sort_by_key(|t| t.0);
+            f
+        },
+        |f| f.bytes(),
+    )
+    .await;
+    let textures: HashMap<_, _> = facts.textures.iter().map(|&(i, n, a)| (i, (n, a))).collect();
+    images.decoded.retain(|i, _| textures.contains_key(i));
+    #[cfg(target_arch = "wasm32")]
+    if images.decoded.is_empty() {
+        images.start(&facts.textures.iter().map(|t| t.0).collect::<Vec<_>>());
+    }
+    let means: HashMap<_, _> = facts.means.into_iter().collect();
+    in_slices(pause, async |pace| flatten(doc, path, scene, transform, emissive_scale, &means, textures, images, &pace).await).await
+}
 
+/// load_gltf's mesh, from the textures' means and what else TriMesh holds of them.
+#[allow(clippy::too_many_arguments)]
+async fn flatten(
+    doc: &gltf::Document,
+    path: &Path,
+    scene: Option<&str>,
+    transform: Mat4,
+    emissive_scale: f32,
+    means: &HashMap<(usize, Role), [f32; 3]>,
+    textures: HashMap<usize, (usize, f32)>,
+    images: Images,
+    pace: &Pace,
+) -> Result<TriMesh, String> {
+    let t0 = bevy::platform::time::Instant::now();
     let mut skip = Vec::new();
     let mut materials: Vec<MeshMaterial> = doc
         .materials()
@@ -334,7 +400,8 @@ pub async fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissi
         materials,
         normals: vec![],
         uvs: vec![],
-        images: textures,
+        textures,
+        images,
         parts: vec![],
     };
     let mut skipped = 0usize;
@@ -365,7 +432,7 @@ pub async fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissi
                     continue;
                 }
                 let mi = prim.material().index();
-                let reader = prim.reader(|b| Some(&buffers[b.index()][..]));
+                let reader = prim.reader(|b| Some(&out.images.buffers[b.index()][..]));
                 let Some(pos) = reader.read_positions() else { continue };
                 let base = out.positions.len() as u32;
                 let nv = pos.len() as u32;
@@ -438,6 +505,13 @@ pub fn percent_decode(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn facts_come_back() {
+        let f = Facts { means: vec![((0, Role::Base), [0.25, 0.5, 1.0]), ((3, Role::Emission), [0.1, 0.2, 0.3])], textures: vec![(2, 11, 0.0), (5, 7, 1.0)] };
+        assert_eq!(Facts::from(&f.bytes()), Some(f));
+        assert_eq!(Facts::from(&[9, 0, 0, 0]), None);
+    }
+
     /// A glb of two triangles sharing one 2x1 atlas (a red texel, a blue one): the first wears the red half as its
     /// base colour, the second the blue half as its emission. Each material's mean is its own half's colour.
     #[test]
@@ -493,7 +567,7 @@ mod tests {
         glb.extend(&bin);
         let path = std::env::temp_dir().join(format!("texture_means_{}.glb", std::process::id()));
         std::fs::write(&path, &glb).unwrap();
-        let m = crate::job::now(load_gltf(&path, None, Mat4::IDENTITY, 1.0, &Pace::free())).unwrap();
+        let m = crate::job::now(load_gltf(&path, None, Mat4::IDENTITY, 1.0, &async || ())).unwrap();
         std::fs::remove_file(&path).ok();
         assert!((m.materials[0].albedo - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-5, "{:?}", m.materials[0].albedo);
         assert!((m.materials[1].emission - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-5, "{:?}", m.materials[1].emission);

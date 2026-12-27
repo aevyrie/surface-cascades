@@ -12,7 +12,7 @@ if (typeof window === 'undefined') {
   };
 }
 
-// The renderer's build waits for the images, so the pipelines leave them these cores (early.js `take`).
+// A scene's first frame waits for the images, so the pipelines leave them these cores (early.js `take`).
 const MOST = 3;
 let source = null;           // {js, module}: the wasm's bindings (their URL) and its compiled module
 let workers = [], waiting = [];   // [worker, the job it has: {bytes, mips, done}]; the jobs without a worker

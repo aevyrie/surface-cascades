@@ -301,7 +301,8 @@ them with the glbs.
 scene is picked from the list, while the renderer builds it: the GPU device, the renderer's compute pipelines and the scene's files (`web/early.js`). `node web/record.mjs dist` (the last
 step of `./web/dist.sh`; no GPU) writes each scene's pipelines (`pkg/scenes/<scene>.json`, about 110 KB compressed) and
 its baked fields in one file (`.fields`) by building the scene in the wasm on a stand-in for WebGPU. With the fields go
-the slowest results of the scene's start (`src/stored.rs`: the probe rings' sizes, their first probes, the clipmap's first fill, the draw order of coplanar surfaces), each named by a hash of
+the slowest results of the scene's start (`src/stored.rs`: the probe rings' sizes, their first probes, the movers' probes, the clipmap's first fill, the draw order of coplanar surfaces, the
+textures' mean colours), each named by a hash of
 all it is computed from and its code's version: a load with another camera or setting finds none and computes them. The draw order
 depends on the geometry alone and is too slow for the page: other geometry than the recorded (another city seed) draws without it.
 `node web/stored.mjs dist <url>` checks that Chrome computes the same. The renderer asks
@@ -312,7 +313,8 @@ the last has loaded ends that one's downloads, its CPU work and its compiles tha
 
 **Textures.** On the web up to three workers decode a scene's texture images and make their mips, where the images are
 more than 300 kB (`web/textures.js`; the same code as natively, `src/texture.rs`), and end when the last is done.
-Meanwhile as many fewer pipelines compile, so that the scene's build isn't kept waiting for a core.
+The page builds the scene meanwhile: what the build reads of the images (their mean colours, their mips' number and least alpha) is stored
+with the scene. As many fewer pipelines compile, so that the first frame isn't kept waiting for a core.
 
 **Deploy.** `.github/workflows/web.yml` builds the site with `./web/dist.sh` (the wasm build and the native field
 bake in parallel jobs) and pushes it to the `web-dist`

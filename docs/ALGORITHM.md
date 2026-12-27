@@ -104,7 +104,7 @@ power-of-two size, mipmapped in linear values, trilinear with anisotropic filter
 albedo (the voxel materials, probe-ray, near-trace and reflection hits, light visibility) takes the material's mean
 albedo: the factor times the texture's mean in linear values over the surface that wears it, the texels under the
 UVs of the material's triangles, each triangle weighted by its area (`mesh.rs`; an atlas holds many materials'
-parts, each its own mean). A textured emission takes its mean the same way. With the setting
+parts, each its own mean; the web page has the means stored with the scene's fields). A textured emission takes its mean the same way. With the setting
 `textures` off, primary pixels take that mean too; the GI is the same either way, so the image keeps its light
 budget and its average brightness. The path-traced reference samples the texture at every hit (all of them, or
 none with `textures` off).
@@ -382,7 +382,8 @@ the others wait.
 
 ## Moving objects
 
-Movers carry their own level-0 probes in the object's frame (`movers.rs`). Their intervals run up to the start of
+Movers carry their own level-0 probes in the object's frame (`movers.rs`; the web page has them stored with the scene's
+fields, src/stored.rs). Their intervals run up to the start of
 the world level they merge into, and they are re-linked to world parents every frame: only the parents the probe
 sees, and a probe that sees none traces its rays to the end of the world's last interval rather than read light from
 the other side of a wall or of the mover itself. A probe that lies inside another solid (a sliding door's back face

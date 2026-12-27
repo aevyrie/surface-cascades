@@ -65,7 +65,8 @@ pub enum SdfPlan {
 
 /// `root` = the repository root (mesh paths, assets/..., are relative to it).
 /// For mesh scenes this also sets `scene.bounds` from the mesh when the scene leaves it empty (size 0).
-pub async fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts, pace: &Pace) -> SdfPlan {
+/// `pause` is awaited between slices of the work.
+pub async fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts, pause: &impl AsyncFn()) -> SdfPlan {
     let Some(spec) = scene.mesh.clone() else {
         let past = surfaces_past_bounds(&scene.sdf, &scene.bounds, scene.probes.s0);
         if past > 0.0 {
@@ -85,7 +86,7 @@ pub async fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts, pace: &Pace) 
     };
     let path = root.join(spec.path);
     let xf = Mat4::from_translation(spec.offset) * Mat4::from_scale(Vec3::splat(spec.scale));
-    let mut mesh = load_gltf(&path, spec.gltf_scene, xf, spec.emissive_scale, pace).await.unwrap_or_else(|e| panic!("loading mesh scene: {e}"));
+    let mut mesh = load_gltf(&path, spec.gltf_scene, xf, spec.emissive_scale, pause).await.unwrap_or_else(|e| panic!("loading mesh scene: {e}"));
     let (lo, hi) = mesh.aabb();
     println!("mesh bounds: min {lo:?} max {hi:?}");
     if scene.bounds.size.min_element() <= 0.0 {
@@ -109,12 +110,15 @@ pub async fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts, pace: &Pace) 
         }
     }
     let raster_movers: Vec<_> = scene.movers.iter().filter_map(|m| Some(((m.mesh?)(), m.pose))).take(crate::raster::MAX_MV).collect();
-    let raster = Some(crate::raster::RasterData::from_mesh(&mut mesh, &raster_movers, crate::scenes::gltf_scene::skin_raster(), pace).await);
-    // the triangles the probes snap to (snapper.rs)
-    let surface = Some(MeshSurface::paced(&mesh.positions, &mesh.indices, &mesh.normals, pace).await);
-    // voxel: what the probes resolve, VOXELS_PER_PROBE per level-0 spacing
-    let h = scene.probes.s0 / VOXELS_PER_PROBE;
-    SdfPlan::Fields(Box::new(clip_plan(scene, &mesh, &outside, h, o, (mesh_mats, raster, surface), pace).await))
+    crate::job::in_slices(pause, async |pace| {
+        let raster = Some(crate::raster::RasterData::from_mesh(&mut mesh, &raster_movers, crate::scenes::gltf_scene::skin_raster(), &pace).await);
+        // the triangles the probes snap to (snapper.rs)
+        let surface = Some(MeshSurface::paced(&mesh.positions, &mesh.indices, &mesh.normals, &pace).await);
+        // voxel: what the probes resolve, VOXELS_PER_PROBE per level-0 spacing
+        let h = scene.probes.s0 / VOXELS_PER_PROBE;
+        SdfPlan::Fields(Box::new(clip_plan(scene, &mesh, &outside, h, o, (mesh_mats, raster, surface), &pace).await))
+    })
+    .await
 }
 
 /// A mesh mover's instance, to be placed once its field is there: (its field's source, mover index, local bounds,
@@ -354,7 +358,8 @@ async fn clip_plan(
 
 impl ClipPlan {
     /// Hashes what the static geometry is made of, for the names of what is computed from it (stored.rs): the fields'
-    /// `files` (field_asset.rs `paths` of `srcs`, named by their content), where they are placed, and the triangles.
+    /// `files` (field_asset.rs `paths` of `srcs`, named by their content), where they are placed and which movers have
+    /// them, and the triangles.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub async fn hash_geometry(&mut self, files: &[String], pace: &Pace) {
         let mut h = blake3::Hasher::new();
@@ -367,6 +372,9 @@ impl ClipPlan {
             h.update(&(*si as u32).to_le_bytes());
             h.update(bytemuck::cast_slice(&r.to_cols_array()));
             h.update(bytemuck::cast_slice(&t.to_array()));
+        }
+        for MoverPlan(si, i, ..) in &self.movers {
+            h.update(bytemuck::cast_slice(&[*si as u32, *i as u32]));
         }
         if let Some(s) = &self.surface {
             s.hash(&mut h, pace).await;

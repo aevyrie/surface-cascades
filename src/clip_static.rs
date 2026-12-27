@@ -403,7 +403,7 @@ mod tests {
     fn scene(key: &str) -> (Arc<FieldLib>, f32, MeshSurface) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut scene = crate::scenes::find(key).expect(key);
-        let crate::sdf::SdfPlan::Fields(plan) = crate::job::now(crate::sdf::plan_sdf(&mut scene, root, &Default::default(), &crate::job::Pace::free())) else { panic!("{key} is no mesh scene") };
+        let crate::sdf::SdfPlan::Fields(plan) = crate::job::now(crate::sdf::plan_sdf(&mut scene, root, &Default::default(), &async || ())) else { panic!("{key} is no mesh scene") };
         let assets = root.join("assets");
         crate::field_asset::bake_missing(&plan.srcs, &assets);
         let builds = crate::field_asset::read(&plan.srcs, &assets).unwrap();

@@ -34,7 +34,7 @@ use bytemuck::{Pod, Zeroable};
 use crate::gpu_util::*;
 use crate::perf::GpuTimer;
 use crate::scenes::{Bounds, MoverDef, Pose, ProbeConfig, Scene, SceneTime};
-use crate::snapper::{place_level, Grid};
+use crate::snapper::{place_level, Grid, Level};
 
 pub const MAXM: usize = 8;
 /// mover cascade levels (the top one merges into the world level above it)
@@ -87,10 +87,47 @@ impl MoverInit {
     }
 }
 
+/// `place`'s probes and the version of what snaps them (snapper.rs place_level, `FieldLib::sample`): any change to what
+/// they give changes it.
+const PLACED: &str = "mover probes 1";
+
+/// For `levels_from`: the levels' probe numbers, then all levels' probes, number by number: the cell, position and normal.
+fn levels_bytes(levels: &[Level]) -> Vec<u8> {
+    let cells = levels.iter().flat_map(|l| l.index.iter().enumerate().filter(|c| *c.1 >= 0).map(|c| c.0 as u32));
+    let vec = |of: fn(&Level) -> &Vec<Vec3>, c: usize| levels.iter().flat_map(move |l| of(l).iter().map(move |v| v[c].to_bits()));
+    let head = levels.iter().map(|l| l.n() as u32);
+    head.chain(cells).chain((0..3).flat_map(|c| vec(|l| &l.pos, c))).chain((0..3).flat_map(|c| vec(|l| &l.nrm, c))).flat_map(u32::to_le_bytes).collect()
+}
+
+/// The levels on `grids` that `levels_bytes` made these of.
+fn levels_from(grids: &[Grid], b: &[u8]) -> Option<Vec<Level>> {
+    let w: Vec<u32> = b.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+    let (head, w) = w.split_at_checked(grids.len())?;
+    let n = head.iter().map(|&n| n as usize).sum::<usize>();
+    if b.len() != 4 * (head.len() + 7 * n) {
+        return None;
+    }
+    let v = |i: usize, k: usize| Vec3::from_array([0, 1, 2].map(|c| f32::from_bits(w[(i + c) * n + k])));
+    let mut at = 0;
+    let level = |(g, &m): (&Grid, &u32)| {
+        let ks = at..at + m as usize;
+        at = ks.end;
+        let mut index = vec![-1; g.dims.element_product() as usize];
+        for (i, k) in ks.clone().enumerate() {
+            *index.get_mut(w[k] as usize)? = i as i32;
+        }
+        let dims = g.dims.to_array().map(|d| d as usize);
+        Some(Level { s: g.s, dims, index, pos: ks.clone().map(|k| v(1, k)).collect(), nrm: ks.map(|k| v(4, k)).collect(), min: g.min })
+    };
+    grids.iter().zip(head).map(level).collect()
+}
+
 /// Place each probe-carrying mover's cascade-0 probes in its local frame.
 /// `extra` = mesh movers' (mover index, local sdf, local bounds) from the SDF provider.
 /// `nl` = world cascade levels: movers get levels 0..min(nl - 1, MAXL), the top one merging into the world level above.
-pub async fn place(scene: &Scene, extra: &[crate::sdf::MoverSdf], nl: usize, pace: &crate::job::Pace) -> MoverInit {
+/// `geometry` (sdf.rs `ClipPlan::hash_geometry`) names the probes the web page has stored (stored.rs); `pause` is awaited
+/// between slices of the work.
+pub async fn place(scene: &Scene, extra: &[crate::sdf::MoverSdf], geometry: Option<blake3::Hash>, nl: usize, pause: &impl AsyncFn()) -> MoverInit {
     let t0 = bevy::platform::time::Instant::now();
     let mut out = MoverInit { names: vec![], mats: vec![], poses: vec![], grids: vec![], cells: vec![], loc: vec![], levels: vec![], place_ms: 0.0 };
     type Sdf = std::sync::Arc<dyn Fn(Vec3) -> f32 + Send + Sync>;
@@ -106,19 +143,56 @@ pub async fn place(scene: &Scene, extra: &[crate::sdf::MoverSdf], nl: usize, pac
         })
         .take(MAXM)
         .collect();
+    if list.is_empty() {
+        return out;
+    }
     let nlv = nl.saturating_sub(1).clamp(1, MAXL);
-    out.grids = vec![vec![]; list.len()];
+    // level-major: each mover's grid at the level
+    let mut grids = vec![];
     for j in 0..nlv {
-        let first = (out.loc.len() / 2) as u32;
-        for (i, (m, f, b)) in list.iter().enumerate() {
+        for (m, _, b) in &list {
             let s = m.s0.unwrap_or(scene.probes.s0);
             let sj = s * (1 << j) as f32;
             // grid padded by one level-0 cell, aligned to the level's spacing
             let min = ((b.min - s) / sj + 1e-6).floor() * sj;
             let max = ((b.min + b.size + s) / sj - 1e-6).ceil() * sj;
-            let gb = Bounds { min, size: max - min };
-            let cfg = ProbeConfig { s0: sj, levels: 1, offset: m.offset.unwrap_or(0.02), ..Default::default() };
-            let lv = place_level(&**f, &Grid::new(&gb, sj), &cfg, pace).await;
+            grids.push(Grid::new(&Bounds { min, size: max - min }, sj));
+        }
+    }
+    let offset = |m: &MoverDef| m.offset.unwrap_or(0.02);
+    // (a mover whose field is code has no name)
+    let named = geometry.filter(|_| list.iter().all(|(m, ..)| extra.iter().any(|e| std::ptr::eq(&scene.movers[e.0], *m))));
+    let name = named.map(|g| {
+        let grids: Vec<f32> = grids.iter().flat_map(|g| [g.min.x, g.min.y, g.min.z, g.s].into_iter().chain(g.dims.to_array().map(|d| d as f32))).collect();
+        let index: Vec<u32> = list.iter().map(|(m, ..)| scene.movers.iter().position(|x| std::ptr::eq(x, *m)).unwrap() as u32).collect();
+        let offsets: Vec<f32> = list.iter().map(|(m, ..)| offset(m)).collect();
+        crate::stored::Name::new(PLACED).hash(&g).u32s(&[list.len() as u32, nlv as u32]).u32s(&index).f32s(&offsets).f32s(&grids)
+    });
+    let levels = crate::stored::or(
+        "movers' probes",
+        name,
+        async |b| levels_from(&grids, b),
+        async || {
+            crate::job::in_slices(pause, async |pace| {
+                let mut v = vec![];
+                for (g, (m, f, _)) in grids.iter().zip(list.iter().cycle()) {
+                    let cfg = ProbeConfig { s0: g.s, levels: 1, offset: offset(m), ..Default::default() };
+                    v.push(place_level(&**f, g, &cfg, &pace).await);
+                }
+                v
+            })
+            .await
+        },
+        |l| levels_bytes(l),
+    )
+    .await;
+    out.names = list.iter().map(|l| l.0.name).collect();
+    out.mats = list.iter().map(|l| l.0.mat).collect();
+    out.poses = list.iter().map(|l| l.0.pose).collect();
+    out.grids = vec![vec![]; list.len()];
+    for (j, level) in levels.chunks(list.len()).enumerate() {
+        let first = (out.loc.len() / 2) as u32;
+        for (i, lv) in level.iter().enumerate() {
             let base = (out.loc.len() / 2) as i32;
             let cell_off = out.cells.len() as i32;
             out.cells.extend(lv.index.iter().map(|&k| if k < 0 { -1 } else { k + base }));
@@ -127,12 +201,7 @@ pub async fn place(scene: &Scene, extra: &[crate::sdf::MoverSdf], nl: usize, pac
                 out.loc.push([n.x, n.y, n.z, j as f32]);
             }
             let d = lv.dims.map(|v| v as i32);
-            out.grids[i].push(([min.x, min.y, min.z, sj], [d[0], d[1], d[2], cell_off]));
-            if j == 0 {
-                out.names.push(m.name);
-                out.mats.push(m.mat);
-                out.poses.push(m.pose);
-            }
+            out.grids[i].push(([lv.min.x, lv.min.y, lv.min.z, lv.s], [d[0], d[1], d[2], cell_off]));
         }
         out.levels.push((first, (out.loc.len() / 2) as u32 - first));
     }
@@ -423,5 +492,23 @@ impl MoverGpu {
         pass.set_bind_group(0, g0_irr, &[]);
         pass.set_bind_group(1, &p.irr_bg, &[]);
         dispatch_1d(&mut pass, self.m_all);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placed_levels_come_back() {
+        let ball = |p: Vec3| p.length() - 1.0;
+        let grids = [0.25, 0.5].map(|s| Grid::new(&Bounds { min: Vec3::splat(-1.5), size: Vec3::splat(3.0) }, s));
+        let levels = grids.map(|g| crate::job::now(place_level(&ball as &crate::snapper::SdfFn, &g, &ProbeConfig { s0: g.s, levels: 1, ..Default::default() }, &crate::job::Pace::free())));
+        assert!(levels.iter().all(|l| l.n() > 0));
+        let bytes = levels_bytes(&levels);
+        for (a, b) in levels.iter().zip(levels_from(&grids, &bytes).unwrap()) {
+            assert!((a.s, a.dims, a.min) == (b.s, b.dims, b.min) && a.index == b.index && a.pos == b.pos && a.nrm == b.nrm);
+        }
+        assert!(levels_from(&grids, &bytes[4..]).is_none());
     }
 }

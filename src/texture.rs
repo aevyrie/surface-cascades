@@ -1,7 +1,12 @@
 //! The scenes' texture images: decoded once each, for the materials' means (mesh.rs) and, with their mips, for the
 //! raster's base-colour arrays (raster.rs). On the web workers decode them, where there is enough to decode, with this
-//! same code (web::rc_texture, web/textures.js), before the scene is built (`web::prepare`); `load` then hands them out.
+//! same code (web::rc_texture, web/textures.js), while the page builds the scene (`Images`).
 
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 /// The mips' sizes: powers of two from TEX_MIN to TEX_MAX (raster.rs has a texture array per size).
@@ -111,21 +116,83 @@ impl Texture {
     }
 }
 
-/// Image `i` of the glTF file at `path`, whose encoded bytes `read` gives; None if it can't be decoded.
-pub fn load(path: &std::path::Path, i: usize, mips: bool, read: impl Fn() -> Option<Vec<u8>>) -> Option<Texture> {
-    #[cfg(target_arch = "wasm32")]
-    if let Some(t) = web::take(path, i) {
-        return Some(t);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = (path, i);
-    Texture::decode(&read()?, mips).map_err(|e| eprintln!("texture {i}: {e}")).ok()
+/// The images a glTF file's materials use, each decoded once it is needed.
+#[derive(Default)]
+pub struct Images {
+    /// the file's buffers
+    pub buffers: Vec<Vec<u8>>,
+    /// by index: the encoded bytes, and whether it takes mips (`used`)
+    from: BTreeMap<usize, (Encoded, bool)>,
+    pub decoded: HashMap<usize, Texture>,
 }
 
-/// The images of a glTF file that `load` is asked for, and whether with mips: those of its materials' base colour (with),
+enum Encoded {
+    /// a range of a buffer
+    In(usize, std::ops::Range<usize>),
+    File(PathBuf),
+}
+
+impl Images {
+    /// Of `doc`, read from a file in the directory `base`.
+    pub fn new(doc: &gltf::Document, base: &Path, buffers: Vec<Vec<u8>>) -> Self {
+        let images: Vec<_> = doc.images().collect();
+        let encoded = |i: usize| match images[i].source() {
+            gltf::image::Source::View { view, .. } => Encoded::In(view.buffer().index(), view.offset()..view.offset() + view.length()),
+            gltf::image::Source::Uri { uri, .. } => Encoded::File(base.join(crate::mesh::percent_decode(uri))),
+        };
+        let from = used(doc).into_iter().map(|(i, mips)| (i, (encoded(i), mips))).collect();
+        Self { buffers, from, decoded: HashMap::new() }
+    }
+
+    pub fn all(&self) -> Vec<usize> {
+        self.from.keys().copied().collect()
+    }
+
+    /// Whether the file and its buffers hold them all.
+    pub fn embedded(&self) -> bool {
+        self.from.values().all(|(e, _)| matches!(e, Encoded::In(..)))
+    }
+
+    fn bytes(&self, i: usize) -> Option<Cow<'_, [u8]>> {
+        match &self.from[&i].0 {
+            Encoded::In(b, r) => self.buffers[*b].get(r.clone()).map(Cow::Borrowed),
+            Encoded::File(p) => crate::assets::read(p).map_err(|e| eprintln!("glTF: can't read {e}")).ok().map(Cow::Owned),
+        }
+    }
+
+    /// Has the page's workers begin with `which`, in place of what they were at.
+    #[cfg(target_arch = "wasm32")]
+    pub fn start(&self, which: &[usize]) {
+        web::ask(which.iter().filter_map(|&i| Some((i, self.bytes(i)?, self.from[&i].1))).collect());
+    }
+
+    /// Decodes `which` into `decoded`, without those that can't be: from the workers what they were given, else here (in
+    /// parallel where there are threads).
+    pub async fn decode(&mut self, which: &[usize], pause: &impl AsyncFn()) {
+        let here = |i: usize| Texture::decode(&self.bytes(i)?, self.from[&i].1).map_err(|e| eprintln!("texture {i}: {e}")).ok();
+        let todo = which.iter().copied().filter(|i| !self.decoded.contains_key(i));
+        #[cfg(target_arch = "wasm32")]
+        let new = {
+            let mut v = vec![];
+            for i in todo {
+                v.extend(web::take(i).await.or_else(|| here(i)).map(|t| (i, t)));
+                pause().await;
+            }
+            v
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let new: Vec<_> = {
+            let _ = pause;
+            todo.collect::<Vec<_>>().into_par_iter().filter_map(|i| Some((i, here(i)?))).collect()
+        };
+        self.decoded.extend(new);
+    }
+}
+
+/// The images of a glTF file that its materials use, and whether with mips: those of their base colour (with),
 /// metallic-roughness and emission.
-pub fn used(doc: &gltf::Document) -> std::collections::BTreeMap<usize, bool> {
-    let mut out = std::collections::BTreeMap::new();
+fn used(doc: &gltf::Document) -> BTreeMap<usize, bool> {
+    let mut out = BTreeMap::new();
     for m in doc.materials() {
         let pbr = m.pbr_metallic_roughness();
         for (t, mips) in [(pbr.base_color_texture(), true), (pbr.metallic_roughness_texture(), false), (m.emissive_texture(), false)] {
@@ -140,60 +207,40 @@ pub fn used(doc: &gltf::Document) -> std::collections::BTreeMap<usize, bool> {
 #[cfg(target_arch = "wasm32")]
 pub mod web {
     use super::Texture;
+    use std::borrow::Cow;
+    use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::path::Path;
-    use std::sync::Mutex;
     use wasm_bindgen::JsCast;
 
-    /// The prepared images, by file and index.
-    static READY: Mutex<Option<HashMap<(String, usize), Texture>>> = Mutex::new(None);
+    thread_local! {
+        /// The images the workers were given, by index: their answers (rc_texture's, or null).
+        static ASKED: RefCell<HashMap<usize, js_sys::Promise>> = RefCell::default();
+    }
 
-    /// Encoded bytes from which a scene's images are worth the workers' start.
+    /// Encoded bytes from which images are worth the workers' start.
     const WORKERS_FROM: usize = 300_000;
 
-    pub fn take(path: &Path, i: usize) -> Option<Texture> {
-        READY.lock().unwrap().as_mut()?.remove(&(crate::assets::key(path), i))
-    }
-
-    /// Have the page's workers decode the images that the glb at `path` (fetched) uses. An image they don't is decoded
-    /// when it is asked for.
-    pub async fn prepare(path: &Path) {
-        *READY.lock().unwrap() = None;
+    /// Gives the page's workers `images` (index, encoded bytes, whether with mips) to decode, unless they are few.
+    pub fn ask(images: Vec<(usize, Cow<[u8]>, bool)>) {
+        ASKED.take();
         let Some(decode) = js_sys::Reflect::get(&js_sys::global(), &"rcTexture".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok()) else { return };
-        let asked = ask(path, &decode).unwrap_or_default();
-        let key = crate::assets::key(path);
-        for (i, p) in asked {
-            // the worker's answer (rc_texture), or null
-            let Some(t) = wasm_bindgen_futures::JsFuture::from(p).await.ok().and_then(|a| a.dyn_into::<js_sys::Array>().ok()) else { continue };
-            let n = |k: u32| t.get(k).as_f64().unwrap_or(0.0);
-            let level = |k: u32| t.get(k).unchecked_into::<js_sys::Uint8Array>().to_vec();
-            let tex = Texture { w: n(0) as usize, h: n(1) as usize, alpha_min: n(2) as f32, px: level(3), mips: (4..t.length()).map(level).collect() };
-            READY.lock().unwrap().get_or_insert_default().insert((key.clone(), i), tex);
+        if images.iter().map(|x| x.1.len()).sum::<usize>() < WORKERS_FROM {
+            return;
         }
+        let ask = |(i, bytes, mips): (usize, Cow<[u8]>, bool)| Some((i, decode.call2(&wasm_bindgen::JsValue::NULL, &js_sys::Uint8Array::from(&*bytes), &mips.into()).ok()?.dyn_into().ok()?));
+        ASKED.set(images.into_iter().filter_map(ask).collect());
     }
 
-    /// The images asked of `decode`, by index; None if they are few, or the file can't be read (the scene's build says why).
-    fn ask(path: &Path, decode: &js_sys::Function) -> Option<Vec<(usize, js_sys::Promise)>> {
-        // read in place: the file is tens of megabytes, and an old scene may be drawing
-        let files = crate::assets::web::FILES.lock().unwrap();
-        let glb = gltf::binary::Glb::from_slice(files.get(&crate::assets::key(path))?).ok()?;
-        let doc = gltf::Document::from_json_without_validation(gltf::json::Root::from_slice(&glb.json).ok()?);
-        let blob = glb.bin.as_deref()?;
-        let images: Vec<_> = super::used(&doc)
-            .into_iter()
-            .filter_map(|(i, mips)| match doc.images().nth(i)?.source() {
-                gltf::image::Source::View { view, .. } if view.buffer().index() == 0 => Some((i, mips, blob.get(view.offset()..view.offset() + view.length())?)),
-                _ => None,
-            })
-            .collect();
-        if images.iter().map(|x| x.2.len()).sum::<usize>() < WORKERS_FROM {
-            return None;
-        }
-        let ask = |(i, mips, bytes): (usize, bool, &[u8])| Some((i, decode.call2(&wasm_bindgen::JsValue::NULL, &js_sys::Uint8Array::from(bytes), &mips.into()).ok()?.dyn_into().ok()?));
-        Some(images.into_iter().filter_map(ask).collect())
+    /// Image `i` from the workers; None if they weren't given it, or can't decode it.
+    pub async fn take(i: usize) -> Option<Texture> {
+        let answer = ASKED.with_borrow_mut(|a| a.remove(&i))?;
+        let t = wasm_bindgen_futures::JsFuture::from(answer).await.ok()?.dyn_into::<js_sys::Array>().ok()?;
+        let n = |k: u32| t.get(k).as_f64().unwrap_or(0.0);
+        let level = |k: u32| t.get(k).unchecked_into::<js_sys::Uint8Array>().to_vec();
+        Some(Texture { w: n(0) as usize, h: n(1) as usize, alpha_min: n(2) as f32, px: level(3), mips: (4..t.length()).map(level).collect() })
     }
 
-    /// A worker's side of `prepare`: [width, height, least alpha, texels, mips...].
+    /// A worker's side of `ask`: [width, height, least alpha, texels, mips...].
     pub fn decoded(bytes: &[u8], mips: bool) -> Option<js_sys::Array> {
         let t = Texture::decode(bytes, mips).ok()?;
         let out = js_sys::Array::of3(&(t.w as f64).into(), &(t.h as f64).into(), &(t.alpha_min as f64).into());

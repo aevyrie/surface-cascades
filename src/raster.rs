@@ -15,7 +15,7 @@ use crate::fields::MeshSrc;
 use crate::gpu_util::*;
 use crate::mesh::TriMesh;
 use crate::scenes::{Pose, SceneTime};
-use crate::texture::{TEX_MAX, TEX_MIN};
+use crate::texture::{Images, TEX_MAX, TEX_MIN};
 use bevy::math::{UVec2, Vec2, Vec3};
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
@@ -67,8 +67,11 @@ pub struct RasterData {
     pub clusters: Vec<Cluster>,
     /// per material (baseColorFactor), (texture layer or -1, alpha cutoff or -1, texture bucket, 0)
     pub mats: Vec<[f32; 8]>,
-    /// base-colour texture arrays per bucket (TEX_BUCKETS): the mip chain of each layer (RGBA8 sRGB)
+    /// base-colour texture arrays per bucket (TEX_BUCKETS): the mip chain of each layer (RGBA8 sRGB); empty until
+    /// `fill_textures`
     pub buckets: Vec<Vec<Vec<Vec<u8>>>>,
+    /// what fills them: the images, and in the layers' order each one's index, bucket and first mip there
+    images: Option<(Images, Vec<(usize, usize, usize)>)>,
     /// the scene's skinned meshes
     pub skin: Option<crate::skin::SkinRaster>,
 }
@@ -96,10 +99,9 @@ async fn sort_by_bits(v: &mut Vec<(u32, u32)>, bits: u32, pace: &crate::job::Pac
 
 impl RasterData {
     /// `movers`: the mesh movers' triangles in their own frame and their poses (at most MAX_MV); `skin`: the skinned
-    /// meshes. Takes the mesh's images.
+    /// meshes. Takes the mesh's images, which `fill_textures` decodes.
     pub async fn from_mesh(m: &mut TriMesh, movers: &[(MeshSrc, fn(&SceneTime) -> Pose)], skin: Option<crate::skin::SkinRaster>, pace: &crate::job::Pace) -> Self {
         let t0 = bevy::platform::time::Instant::now();
-        let mut images = std::mem::take(&mut m.images);
         // smooth normals (area-weighted) where the file has none
         let mut sn = vec![Vec3::ZERO; m.positions.len()];
         for t in &m.indices {
@@ -124,29 +126,30 @@ impl RasterData {
         pace.tick().await;
         let tri = m.indices.iter().zip(&m.tri_mat).map(|(t, &mt)| [t[0], t[1], t[2], mt as u32]).collect();
 
-        let mut imgs: Vec<usize> = m.materials.iter().filter_map(|x| x.base_tex).filter(|i| images.contains_key(i)).collect();
+        let mut imgs: Vec<usize> = m.materials.iter().filter_map(|x| x.base_tex).filter(|i| m.textures.contains_key(i)).collect();
         imgs.sort();
         imgs.dedup();
         // image -> (bucket, layer); a full bucket passes the image to the next one down (its chain without the top mip)
         let mut slot_of = std::collections::HashMap::new();
-        let mut buckets: Vec<Vec<Vec<Vec<u8>>>> = vec![vec![]; TEX_BUCKETS];
+        let mut layers = [0; TEX_BUCKETS];
+        let mut from = vec![];
         let mut amin_of = std::collections::HashMap::new();
         for i in &imgs {
-            let d = images.remove(i).unwrap();
-            let (mut chain, amin) = (d.mips, d.alpha_min);
+            let (levels, amin) = m.textures[i];
             // chain length = log2(size) + 1, and size = TEX_MIN << k
-            let mut k = chain.len() - 1 - TEX_MIN.trailing_zeros() as usize;
-            while buckets[k].len() >= TEX_LAYERS && k > 0 {
-                chain.remove(0);
+            let size = levels - 1 - TEX_MIN.trailing_zeros() as usize;
+            let mut k = size;
+            while layers[k] >= TEX_LAYERS && k > 0 {
                 k -= 1;
             }
-            if buckets[k].len() >= TEX_LAYERS {
+            if layers[k] >= TEX_LAYERS {
                 eprintln!("raster: more than {TEX_LAYERS} base-colour textures of {TEX_MIN}² or less; image {i} left out");
                 continue;
             }
             amin_of.insert(*i, amin);
-            slot_of.insert(*i, (k as f32, buckets[k].len() as f32));
-            buckets[k].push(chain);
+            slot_of.insert(*i, (k as f32, layers[k] as f32));
+            layers[k] += 1;
+            from.push((*i, k, size - k));
         }
         let mats: Vec<[f32; 8]> = m
             .materials
@@ -161,7 +164,7 @@ impl RasterData {
                 [f[0], f[1], f[2], f[3], layer, cut, bucket, 0.0]
             })
             .collect();
-        let sizes: Vec<String> = buckets.iter().enumerate().filter(|b| !b.1.is_empty()).map(|(k, b)| format!("{}² x {}", TEX_MIN << k, b.len())).collect();
+        let sizes: Vec<String> = layers.iter().enumerate().filter(|b| *b.1 > 0).map(|(k, n)| format!("{}² x {n}", TEX_MIN << k)).collect();
         println!("raster: {} base-colour textures ({}), {:.0} ms", slot_of.len(), sizes.join(", "), t0.elapsed().as_secs_f64() * 1e3);
         // opaque triangles first, alpha-masked last: the opaque draw uses a fragment shader without discard, which keeps
         // early depth / hidden-surface removal on (any discard in the shader turns it off for the whole draw)
@@ -277,7 +280,18 @@ impl RasterData {
             mv_tris.len()
         );
         let mv_poses = movers.iter().map(|m| m.1).collect();
-        Self { vp, vn, vmat, index, order, mats, buckets, n_opaque, clusters, n_tri, mv_tri, mv_poses, skin }
+        let images = Some((std::mem::take(&mut m.images), from));
+        Self { vp, vn, vmat, index, order, mats, buckets: vec![vec![]; TEX_BUCKETS], images, n_opaque, clusters, n_tri, mv_tri, mv_poses, skin }
+    }
+
+    /// Decodes the base-colour textures, or takes them from the workers (texture.rs `Images`).
+    pub async fn fill_textures(&mut self, pause: &impl AsyncFn()) {
+        let Some((mut images, from)) = self.images.take() else { return };
+        images.decode(&from.iter().map(|f| f.0).collect::<Vec<_>>(), pause).await;
+        for (i, k, first) in from {
+            let mut mips = images.decoded.remove(&i).expect("an image that has decoded before").mips;
+            self.buckets[k].push(mips.split_off(first));
+        }
     }
 
     /// Gives surfaces at the same place an order, which they have none of by depth: rounding would choose one per pixel
