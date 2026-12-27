@@ -19,7 +19,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 
 use crate::bake::EMPTY_OUT;
-use crate::bake::{hash128, EMPTY_IN, EMPTY_NEAR};
+use crate::bake::{EMPTY_IN, EMPTY_NEAR};
 use crate::fields::{dir_empty, level_nb, level_np, world_box, FieldLib, CHUNK, PB, PB3, S3};
 
 /// Bytes of brick slots on the GPU at most.
@@ -74,6 +74,18 @@ pub struct FieldPool {
     pub overflow: usize,
     /// env CLIP_STATS: print the report every STATS_FRAMES frames
     print_stats: bool,
+}
+
+/// 128 bits that tell a brick's contents from any other's (within a run); never 0.
+fn brick_hash(bytes: &[u8]) -> u128 {
+    use bevy::platform::hash::FixedState;
+    use std::hash::{BuildHasher, Hasher};
+    let half = |seed: u64| {
+        let mut h = FixedState::with_seed(seed).build_hasher();
+        h.write(bytes);
+        h.finish() as u128
+    };
+    (half(1) << 64 | half(2)).max(1)
 }
 
 /// frames between reports
@@ -239,7 +251,7 @@ impl FieldPool {
                 let c = lib.chunk(ids[0] as usize / CHUNK);
                 ids.iter().map(move |&e| {
                     let k = e as usize % CHUNK;
-                    (e, hash128(bytemuck::cast_slice(&c[k * S3..(k + 1) * S3])).max(1))
+                    (e, brick_hash(bytemuck::cast_slice(&c[k * S3..(k + 1) * S3])))
                 })
             })
             .collect();
@@ -247,7 +259,9 @@ impl FieldPool {
             self.brick_hash[e as usize] = h;
         }
         let t2 = bevy::platform::time::Instant::now();
-        let (mut slots_up, mut left) = (0, 0);
+        let mut left = 0;
+        // the slots that take in a brick
+        let mut fresh: Vec<(u32, u32)> = vec![];
         for (p, d) in pages {
             let stored: Vec<u32> = d.table.iter().copied().filter(|&e| e < EMPTY_NEAR).collect();
             if self.free_blocks.is_empty() || self.free.len() < stored.iter().filter(|&&e| !self.shared.contains_key(&self.brick_hash[e as usize])).count() {
@@ -267,19 +281,7 @@ impl FieldPool {
                 self.shared.insert(h, (s, 1));
                 self.hash[s as usize] = h;
                 slots.push(s);
-                slots_up += 1;
-                let s = s as usize;
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d { x: (s % self.px * 9) as u32, y: ((s / self.px) % self.py * 9) as u32, z: (s / (self.px * self.py) * 9) as u32 },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    bytemuck::cast_slice(&lib.chunk(e as usize / CHUNK)[e as usize % CHUNK * S3..][..S3]),
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(18), rows_per_image: Some(9) },
-                    wgpu::Extent3d { width: 9, height: 9, depth_or_array_layers: 9 },
-                );
+                fresh.push((s, e));
             }
             let mut k = 0;
             let entries: Vec<f32> = d
@@ -302,6 +304,8 @@ impl FieldPool {
             self.res[p as usize] = Some(Res { block, slots });
             self.resident.push(p);
         }
+        let slots_up = fresh.len();
+        self.write_bricks(queue, lib, fresh);
         for &(p, v) in &self.changed {
             queue.write_buffer(data, ((self.dir + p as usize) * 4) as u64, bytemuck::bytes_of(&v));
         }
@@ -319,6 +323,35 @@ impl FieldPool {
             self.stats = (0, 0, 0, 0.0, 0.0, 0, 0, 0.0);
         }
         self.frame += 1;
+    }
+
+    /// Writes library bricks into slots, (slot, brick): neighbours along x in one write.
+    fn write_bricks(&self, queue: &wgpu::Queue, lib: &FieldLib, mut fresh: Vec<(u32, u32)>) {
+        fresh.sort_unstable();
+        let row = |s: u32| s as usize / self.px;
+        let mut texels: Vec<[u8; 2]> = vec![];
+        for run in fresh.chunk_by(|a, b| b.0 == a.0 + 1 && row(a.0) == row(b.0)) {
+            let n = run.len();
+            texels.resize(n * S3, [0; 2]);
+            for (i, &(_, e)) in run.iter().enumerate() {
+                let c = lib.chunk(e as usize / CHUNK);
+                for (j, line) in c[e as usize % CHUNK * S3..][..S3].chunks_exact(9).enumerate() {
+                    texels[(j * n + i) * 9..][..9].copy_from_slice(line);
+                }
+            }
+            let s = run[0].0 as usize;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: (s % self.px * 9) as u32, y: (row(s as u32) % self.py * 9) as u32, z: (row(s as u32) / self.py * 9) as u32 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&texels),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(18 * n as u32), rows_per_image: Some(9) },
+                wgpu::Extent3d { width: 9 * n as u32, height: 9, depth_or_array_layers: 9 },
+            );
+        }
     }
 
     /// Resident MB and capacity; the uploads since the last report.

@@ -859,11 +859,11 @@ pub const DEBUG_KEYS: [&str; 9] = ["", "irr", "light", "direct", "spec", "pnorma
 pub static UI_STATE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 /// Controls (URL names) and HUD stats as JSON for the web page.
-fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, res: UVec2, fps: f64, ft: f64) -> serde_json::Value {
+fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, lit: bool, res: UVec2, fps: f64, ft: f64) -> serde_json::Value {
     let mut passes: Vec<(usize, String, f64)> = p.passes.iter().map(|((i, l), ms)| (*i, l.clone(), *ms)).collect();
     passes.sort_by_key(|x| x.0);
     serde_json::json!({
-        "scene": cfg.scene_key, "name": cfg.scene_name, "load": cfg.load, "res": [res.x, res.y], "fps": fps, "frameMs": ft,
+        "scene": cfg.scene_key, "name": cfg.scene_name, "load": cfg.load, "lit": lit, "res": [res.x, res.y], "fps": fps, "frameMs": ft,
         "buildMs": cfg.build_ms, "raster": cfg.raster, "levels": cfg.levels,
         "cascades": cfg.cascades.iter().map(|ci| serde_json::json!({"s": ci.s, "dirs": ci.r * ci.r, "probes": ci.n,
             "rays": ci.n as u64 * (ci.r * ci.r) as u64})).collect::<Vec<_>>(),
@@ -1723,6 +1723,7 @@ fn hud(
     cfg: Res<ViewerConfig>,
     perf: Res<PerfRes>,
     shared: Res<SharedFrame>,
+    slot: Res<crate::loader::SceneSlot>,
     diags: Res<DiagnosticsStore>,
     mut text: Single<(&mut Text, &mut Visibility), With<HudText>>,
     mut last: Local<Option<bevy::platform::time::Instant>>,
@@ -1739,7 +1740,8 @@ fn hud(
         let fps = diags.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
         let ft = diags.get(&FrameTimeDiagnosticsPlugin::FRAME_TIME).and_then(|d| d.smoothed()).unwrap_or(0.0);
         let res = shared.0.lock().unwrap().res;
-        *UI_STATE.lock().unwrap() = ui_snapshot(&c, &cfg, &perf.0.lock().unwrap(), res, fps, ft).to_string();
+        let lit = crate::render::LIT.load(std::sync::atomic::Ordering::Relaxed) == slot.0.lock().unwrap().scene;
+        *UI_STATE.lock().unwrap() = ui_snapshot(&c, &cfg, &perf.0.lock().unwrap(), lit, res, fps, ft).to_string();
     }
     if !c.hud {
         return;

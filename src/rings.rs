@@ -76,6 +76,8 @@ const UPDATE_SLOTS: usize = 4096;
 const UPDATE_LINKS: usize = 8192;
 /// updates published and not yet taken; with these waiting, the job gathers more into the next one
 const QUEUED: usize = 2;
+/// cells or blocks looked up between two pauses of the sizing (natively, where nothing waits, all)
+const GROUP: usize = if cfg!(target_arch = "wasm32") { 256 } else { usize::MAX };
 /// chunks snapped between two looks for a newer camera, and before the first frame (`RingSet::place`)
 const ROUND_CHUNKS: [usize; 2] = [4, 64];
 
@@ -277,8 +279,8 @@ fn window_chunks(org: IVec3, dims: IVec3) -> impl Iterator<Item = [i32; 3]> {
 }
 
 /// The chunks with a cell of the window (org, dims) inside grid g that may hold a probe: found from blocks of 2^i chunks
-/// down, passing by those the field shows far from every surface.
-fn near_chunks<S: Surface + ?Sized>(sdf: &S, g: &Grid, org: IVec3, dims: IVec3) -> Vec<[i32; 3]> {
+/// down, passing by those the field shows far from every surface. `pause` is awaited between groups of lookups.
+async fn near_chunks<S: Surface + ?Sized>(sdf: &S, g: &Grid, org: IVec3, dims: IVec3, pause: &impl AsyncFn()) -> Vec<[i32; 3]> {
     let (lo, hi) = (org.max(IVec3::ZERO), (org + dims).min(g.dims));
     if hi.cmple(lo).any() {
         return vec![];
@@ -289,11 +291,17 @@ fn near_chunks<S: Surface + ?Sized>(sdf: &S, g: &Grid, org: IVec3, dims: IVec3) 
     let mut at = vec![lo];
     while side > 1 {
         side /= 2;
-        at = at
-            .par_iter()
-            .flat_map_iter(|&b| (0..8).map(move |j| b + corner(j) * side))
-            .filter(|b| b.cmplt(hi).all() && near_block(sdf, g, *b * CHUNK, side * CHUNK))
-            .collect();
+        let mut near = vec![];
+        for group in at.chunks(GROUP / 8) {
+            near.par_extend(
+                group
+                    .par_iter()
+                    .flat_map_iter(|&b| (0..8).map(move |j| b + corner(j) * side))
+                    .filter(|b| b.cmplt(hi).all() && near_block(sdf, g, *b * CHUNK, side * CHUNK)),
+            );
+            pause().await;
+        }
+        at = near;
     }
     at.into_iter().map(|b| b.to_array()).collect()
 }
@@ -730,7 +738,7 @@ impl RingSet {
             return;
         }
         for en in &mut self.entries {
-            for k in near_chunks(sdf, &en.grid, en.org, en.dims) {
+            for k in near_chunks(sdf, &en.grid, en.org, en.dims, pause).await {
                 en.pending.add(k, en.org, None, en.dims, &en.grid);
             }
         }
@@ -847,7 +855,8 @@ impl RingSet {
                 ent.limited = limited;
                 let (lo, hi) = (ent.org.max(IVec3::ZERO), (ent.org + ent.dims).min(ent.grid.dims));
                 let inside = (hi - lo).max(IVec3::ZERO).as_vec3().element_product().max(1.0);
-                let near: Vec<IVec3> = near_chunks(sdf, &ent.grid, ent.org, ent.dims)
+                let near: Vec<IVec3> = near_chunks(sdf, &ent.grid, ent.org, ent.dims, pause)
+                    .await
                     .into_iter()
                     .flat_map(|k| {
                         let o = IVec3::from_array(k) * CHUNK;
@@ -857,7 +866,7 @@ impl RingSet {
                     .collect();
                 let share = most as f32 / near.len().max(1) as f32;
                 let cells: Vec<IVec3> = near.iter().copied().filter(|&a| picked(a, share)).collect();
-                let found = rs.snap(sdf, e, &cells, memo);
+                let found = rs.snap(sdf, e, &cells, memo, pause).await;
                 let ent = &rs.entries[e];
                 let mut fill = found.len() as f32 * near.len() as f32 / cells.len().max(1) as f32 * ent.slot_of.len() as f32 / inside;
                 if let (true, Some(v)) = (limited, view) {
@@ -1142,8 +1151,8 @@ impl RingSet {
     }
 
     /// Probes of these cells of entry e (parallel snap_cell; with a memo, the cells it holds read from it and the rest
-    /// added to it): (cell, position, normal).
-    fn snap<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3], memo: &SnapMemo) -> Vec<(IVec3, Vec3, Vec3)> {
+    /// added to it): (cell, position, normal). `pause` is awaited between groups of them.
+    async fn snap<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3], memo: &SnapMemo, pause: &impl AsyncFn()) -> Vec<(IVec3, Vec3, Vec3)> {
         let (g, cfg) = (self.entries[e].grid, &self.cfg);
         // (near the surface, its probe)
         let snap = |a: IVec3| near_surface(sdf, &g, a).map_or((false, None), |d0| (true, snap_near(sdf, &g, cfg, a, d0)));
@@ -1153,7 +1162,11 @@ impl RingSet {
             cells.par_iter().map(|&a| m.get(s, a)).collect()
         };
         let miss: Vec<IVec3> = cells.iter().zip(&known).filter(|k| k.1.is_none()).map(|k| *k.0).collect();
-        let got: Vec<(bool, Option<(Vec3, Vec3)>)> = miss.par_iter().map(|&a| snap(a)).collect();
+        let mut got: Vec<(bool, Option<(Vec3, Vec3)>)> = Vec::with_capacity(miss.len());
+        for group in miss.chunks(GROUP) {
+            got.par_extend(group.par_iter().map(|&a| snap(a)));
+            pause().await;
+        }
         let mut m = memo.0.write().unwrap();
         for (&a, &(near, r)) in miss.iter().zip(&got) {
             m.put(s, a, near, r);
@@ -1556,6 +1569,11 @@ impl RingJob {
     /// Whether the rings are where the last camera asked for (their updates taken or not).
     pub fn settled(&self) -> bool {
         self.job.is_none() || self.settled == self.n
+    }
+
+    /// Whether they have yet to reach a camera.
+    pub fn first(&self) -> bool {
+        self.settled == 0
     }
 
     /// Waits until the rings are at this camera: all the updates on the way, the same for the same cameras however long

@@ -57,13 +57,22 @@ const most = Math.max(2, (navigator.hardwareConcurrency || 4) - 2);
 globalThis.rcCompilesWaiting = () => waiting.size;
 /// `n` cores are for work that the scene's build waits for (textures.js): that many compiles fewer start meanwhile.
 export function take(n) { taken = n; next(); }
+// The browser's GPU process parses a pipeline's shader (up to 0.1 s) on the thread that draws, so while another scene is on
+// the screen pipelines start one by one, each once the last one's shader is parsed and a few frames have passed.
+const APART = 50;   // ms
+let parsing = false;
 function next() {
   queued = false;
-  while (waiting.size && running < Math.max(1, most - taken)) {
+  while (waiting.size && running < Math.max(1, most - taken) && !parsing) {
     const j = [...waiting].reduce((a, b) => (b.load - a.load || a.rank - b.rank) > 0 ? b : a);
     waiting.delete(j);
     running++;
     j.start().finally(() => { running--; next(); });
+    if (load > 1 && j.module) {
+      parsing = true;
+      const go = () => setTimeout(() => { parsing = false; next(); }, APART);
+      j.module.getCompilationInfo().then(go, go);
+    }
   }
 }
 /// The pipeline of key `k`, of the descriptor that `desc()` makes, compiled in its label's turn. `asked`: by the
@@ -72,7 +81,11 @@ export function compile(device, k, label, desc, asked) {
   let j = jobs.get(k);
   if (!j) {
     j = { key: k, rank: rank(label), asked: false };
-    j.pipeline = new Promise((done, failed) => { j.start = async () => device.createComputePipelineAsync(desc()).then(done, failed); });
+    j.pipeline = new Promise((done, failed) => { j.start = async () => {
+      const d = desc();
+      j.module = d.compute.module;
+      return device.createComputePipelineAsync(d).then(done, failed);
+    }; });
     jobs.set(k, j);
     waiting.add(j);
     if (!queued) { queued = true; queueMicrotask(next); }   // when the task has asked for all of its own

@@ -301,7 +301,8 @@ them with the glbs.
 scene is picked from the list, while the renderer builds it: the GPU device, the renderer's compute pipelines and the scene's files (`web/early.js`). `node web/record.mjs dist` (the last
 step of `./web/dist.sh`; no GPU) writes each scene's pipelines (`pkg/scenes/<scene>.json`, about 110 KB compressed) and
 its baked fields in one file (`.fields`) by building the scene in the wasm on a stand-in for WebGPU. The renderer asks
-for its device, pipelines and files as it does without them, and is given those already under way; a page without
+for its device, pipelines and files as it does without them, and is given those already under way. Behind a scene on the
+screen pipelines start one by one, so their shaders' parsing never holds up its frames for long. A page without
 recordings (`web/build.sh`), or with settings that may change a shader, makes and fetches them then. Picking another scene before
 the last has loaded ends that one's downloads, its CPU work and its compiles that haven't started.
 
@@ -324,7 +325,9 @@ Netlify publishes that branch as is.
   in-canvas HUD is a switch in the Debug group.
 - **GI off** (`gi=0`, key V): final shading without indirect light (probes, near field, reflections), only direct
   light and emission; the probes keep updating, so turning it back on is immediate.
-- **Scripting.** `window.rc.set(key, value)`, `rc.state()` (JSON), `rc.catalog()`.
+- **Scripting.** `window.rc.set(key, value)`, `rc.state()` (JSON), `rc.catalog()`; `rc.lit()` tells
+  whether the scene picked last is on the screen with its lighting (while it loads: the scene before it, then its own
+  surfaces in even light).
 - **Headless screenshots.** `node web/shot.mjs '<query>' out.png [seconds]` drives headless Chrome over DevTools.
 - **Limits.** 10 storage buffers per shader stage (group 0 is packed to fit, natively too); no threads (probe
   placement is single-threaded); no filesystem (no bench, shots or dumps); browser shader checks cost about

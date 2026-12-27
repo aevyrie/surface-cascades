@@ -111,7 +111,9 @@ let loadN = -1;       // the latest load's number: its scene's state (`load`) is
 // the setting goes to the renderer and the URL; the wasm export takes strings only
 const set = (k, v) => { wasm?.rc_set(String(k), String(v)); setParam(k, v); };
 // scripting / web/shot.mjs: the wasm exports
-window.rc = { set: (k, v) => wasm?.rc_set(String(k), String(v)), state: () => wasm?.rc_state() ?? '', catalog: () => JSON.stringify(cat) };
+window.rc = { set: (k, v) => wasm?.rc_set(String(k), String(v)), state: () => wasm?.rc_state() ?? '', catalog: () => JSON.stringify(cat),
+  // whether the scene picked last is on the screen, lit: not the one before it, nor its own G-buffer while pipelines compile
+  lit: () => { const s = wasm?.rc_state(); if (!s) return false; const { load, lit } = JSON.parse(s); return load === loadN && lit; } };
 
 // Load the scene of the current parameters: the page's defaults, then the URL's (but `ui`, which is the page's).
 async function load() {

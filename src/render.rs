@@ -467,6 +467,8 @@ fn end_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, perf: Res<SharedPerfRe
 
 /// render-world frames completed (scripted runs' watchdog, main.rs)
 pub static RENDER_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The scene (SceneSlot generation) last drawn with all of the renderer's passes: not the start view (viewer.rs encode_start).
+pub static LIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn readback_timings(gi: Option<ResMut<Gi>>, mut clock: ResMut<RenderClock>, perf: Res<SharedPerfRes>, device: Res<RenderDevice>, queue: Res<RenderQueue>, shared: Res<SharedFrame>) {
     RENDER_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -482,7 +484,12 @@ fn readback_timings(gi: Option<ResMut<Gi>>, mut clock: ResMut<RenderClock>, perf
         let starting = gi.starting;
         #[cfg(not(target_arch = "wasm32"))]
         let starting = false;
-        if starting { crate::perf::first_picture() } else { crate::perf::first_frame() }
+        if starting {
+            crate::perf::first_picture();
+        } else {
+            crate::perf::first_frame();
+            LIT.store(gi.scene, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     gi.timer.after_submit(&perf.0);
     if let Some(r) = &mut gi.view.reference {
