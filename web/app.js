@@ -9,12 +9,16 @@
 // parameters override them.
 // The page's own parameter `ui` picks the mode: absent = minimal (scene and the main settings), `advanced` = full
 // (every control and the timing HUD), `hidden` = canvas only. `ui=advanced,hidden` is hidden, returning to full.
+// `hitch` beside them records the late frames (hitch.js).
 // The UI has no keys (keys fly the camera), and every UI click hands the keyboard focus back to the canvas.
 // The pkg is loaded with a build id in its URLs (web/build.sh writes pkg/build-id.txt), so a browser can never pair a
 // cached old surface-rc.js with a new wasm (or the reverse), whatever cache headers the server sends.
 import { leaveScene, pipelineProgress } from './pipelines.js';
 import { startScene, take } from './early.js';
 import { dropTextures, textureWasm } from './textures.js';
+
+// `ui=hitch`: a recorder of the scene's late frames, in place before anything asks for a frame (hitch.js)
+if ((new URLSearchParams(location.search).get('ui') ?? '').split(',').includes('hitch')) await import('./hitch.js');
 
 const BUILD = await fetch('./pkg/build-id.txt', { cache: 'no-store' }).then(r => r.ok ? r.text() : '').catch(() => '');
 const V = encodeURIComponent(BUILD.trim() || String(Date.now()));
@@ -254,10 +258,10 @@ function cameraRow() {
 // Quality presets: settings that trade GPU cost for quality. The control shows the preset the current settings match
 // ('Custom' when none does; it is shown, not offered).
 const QUALITY = {
-  low: { lodPx: 16, nearRays: 2 },
-  high: { lodPx: 6, nearRays: 4 },
+  low: { lodPx: 6, nearRays: 2, giQuality: 'high', shadowQuality: 'low', contactDetail: 'medium' },
+  high: { lodPx: 6, nearRays: 4, giQuality: 'high', shadowQuality: 'high', contactDetail: 'high' },
 };
-const qualityOf = c => Object.keys(QUALITY).find(q => Object.entries(QUALITY[q]).every(([k, v]) => +c[k] === v)) || 'custom';
+const qualityOf = c => Object.keys(QUALITY).find(q => Object.entries(QUALITY[q]).every(([k, v]) => String(c[k]) === String(v))) || 'custom';
 function qualityRow() {
   const g = segmented([['low', 'Low'], ['high', 'High'], ['custom', 'Custom']], qualityOf, v => {
     if (QUALITY[v]) for (const [k, x] of Object.entries(QUALITY[v])) set(k, x);
@@ -265,7 +269,7 @@ function qualityRow() {
   const custom = g.lastChild; custom.classList.add('ghost');
   const showCustom = c => { custom.hidden = qualityOf(c) !== 'custom'; };
   showCustom(cur); syncs.push(showCustom);
-  row('Quality', 'Presets of the LOD footprint and near-field rays', g);
+  row('Quality', 'Presets of the LOD footprint, near-field rays, contact detail, shadow quality and GI quality', g);
 }
 
 const TEX_HINT = 'Off: flat materials, each its texture\'s mean colour (the albedo the GI uses either way)';
