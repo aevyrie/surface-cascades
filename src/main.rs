@@ -458,8 +458,8 @@ fn web_load(query: String) -> u32 {
         web_fetch_fields(&mut planned, &pause).await?;
         let Some((scene, mut sdf)) = build_sdf(&args, planned) else { return Ok(()) };
         fill_clipmap(&scene, &mut sdf, &pause).await;
-        let rings = place_probes(&args, &scene, &sdf, &pause).await;
-        let mut b = finish_build(&args, scene, sdf, rings);
+        let probes = place_probes(&args, &scene, &sdf, &pause).await;
+        let mut b = finish_build(&args, scene, sdf, probes);
         assets::web::clear();
         b.cfg.load = n;
         if RUNNING.swap(true, Ordering::Relaxed) {
@@ -510,8 +510,8 @@ async fn web_record(query: &str) -> Result<(), String> {
     web_fetch_fields(&mut planned, &async || ()).await?;
     let (scene, mut sdf) = build_sdf(&args, planned).ok_or("no scene")?;
     fill_clipmap(&scene, &mut sdf, &async || ()).await;
-    let rings = place_probes(&args, &scene, &sdf, &async || ()).await;
-    let b = finish_build(&args, scene, sdf, rings);
+    let probes = place_probes(&args, &scene, &sdf, &async || ()).await;
+    let b = finish_build(&args, scene, sdf, probes);
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::BROWSER_WEBGPU, ..wgpu::InstanceDescriptor::new_without_display_handle() });
     let adapter = instance.request_adapter(&Default::default()).await.map_err(|e| e.to_string())?;
     let limits = adapter.limits().or_worse_values_from(&device_limits());
@@ -553,11 +553,11 @@ struct Planned {
 #[cfg(not(target_arch = "wasm32"))]
 fn build_scene(args: &Args) -> Option<loader::SceneBuild> {
     let (scene, mut sdf) = build_sdf(args, job::now(plan_scene(args, &job::Pace::free())))?;
-    let rings = bevy::tasks::block_on(async {
+    let probes = bevy::tasks::block_on(async {
         fill_clipmap(&scene, &mut sdf, &async || ()).await;
         place_probes(args, &scene, &sdf, &async || ()).await
     });
-    Some(finish_build(args, scene, sdf, rings))
+    Some(finish_build(args, scene, sdf, probes))
 }
 
 /// The scene of `args` with its glTF loaded and its SDF planned.
@@ -653,9 +653,10 @@ async fn fill_clipmap(scene: &scenes::Scene, sdf: &mut sdf::SdfProvider, pause: 
     }
 }
 
-/// The scene's probe rings around its initial camera (rings.rs), placed in full (scripted runs) or as far as a first
-/// frame needs, and the ms they took.
-async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider, pause: &impl AsyncFn()) -> (rings::RingSet, f64) {
+/// The movers' probes (movers.rs), and the scene's probe rings around its initial camera (rings.rs), placed in full
+/// (scripted runs) or as far as a first frame needs, with the ms the rings took.
+async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider, pause: &impl AsyncFn()) -> (movers::MoverInit, rings::RingSet, f64) {
+    let movers = job::in_slices(pause, async |pace| movers::place(scene, &sdf.mover_sdfs, scene.probes.levels, &pace).await).await;
     let t0 = bevy::platform::time::Instant::now();
     // the stacks' boxes reach where their base spacing projects to the target footprint (at the output height)
     let k = viewer::ring_k(args.opts.lod_px.unwrap_or(viewer::PROBE_PX), viewer::headless_res().y as f32, scene.camera.yfov);
@@ -697,12 +698,12 @@ async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider
         rings.entries.iter().map(|e| e.count()).collect::<Vec<_>>(),
         rings.entries.iter().map(|e| e.cap()).sum::<usize>()
     );
-    (rings, build_ms)
+    (movers, rings, build_ms)
 }
 
 /// The scene ready for the app: its GPU setup data and viewer configuration.
-fn finish_build(args: &Args, scene: scenes::Scene, sdf: sdf::SdfProvider, (rings, build_ms): (rings::RingSet, f64)) -> loader::SceneBuild {
-    let mut init = solver::build_init(&scene, sdf, rings);
+fn finish_build(args: &Args, scene: scenes::Scene, sdf: sdf::SdfProvider, (movers, rings, build_ms): (movers::MoverInit, rings::RingSet, f64)) -> loader::SceneBuild {
+    let mut init = solver::build_init(&scene, sdf, rings, movers);
     init.ref_opts = args.ref_opts;
     init.vskip = args.vskip;
     let mut cfg = viewer::ViewerConfig::new(&scene, init.info.clone(), args.scale, build_ms, args.opts.clone());

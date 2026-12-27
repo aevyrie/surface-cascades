@@ -187,7 +187,7 @@ pub fn cascade_info(scene: &Scene, levels: &[Level], nls: usize) -> Vec<CascadeI
         .collect()
 }
 
-pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet) -> SolverInit {
+pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet, movers: crate::movers::MoverInit) -> SolverInit {
     let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, fixed: sdf.fixed, rects: scene.rects, movers_in_clip: sdf.fields.as_ref().and_then(|f| f.clip.as_ref()).is_some_and(|c| c.movers_in_clip) };
     let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
     let levels: Vec<Level> = (0..rings.entries.len()).map(|e| rings.level(e)).collect();
@@ -211,7 +211,7 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet)
         mesh_mats: sdf.mesh_mats,
         direct_ids: scene.direct_ids.clone(),
         raster: sdf.raster,
-        movers: Some(crate::movers::place(scene, &sdf.mover_sdfs, nls)).filter(|m| m.probes() > 0),
+        movers: Some(movers).filter(|m| m.probes() > 0),
         fields: std::sync::Mutex::new(sdf.fields),
         voxel: sdf.voxel,
         ring_set: std::sync::Mutex::new(Some(rings)),

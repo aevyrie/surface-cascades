@@ -843,7 +843,7 @@ impl RingSet {
                 .map(|kk| {
                     let s = cfg.s0 * 2f32.powi(kk as i32);
                     let grid = Grid::new(bounds, s);
-                    let l = place_level(sdf, &grid, cfg);
+                    let l = crate::job::now(place_level(sdf, &grid, cfg, &crate::job::Pace::free()));
                     let mut cell_of = vec![None; l.pos.len()];
                     let d = l.dims;
                     for (c, &k) in l.index.iter().enumerate() {
