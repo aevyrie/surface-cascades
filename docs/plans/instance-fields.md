@@ -47,7 +47,9 @@ on them; finer ones follow the camera, re-centred by whole bricks. A scene that 
   is one page read and one filtered read, at the finest level whose window holds the point.
 - Composite (clip_composite.wgsl): one workgroup per brick, each voxel the least of the instances listed for the
   brick (those whose boxes come within the cap, ten voxels, found through a BVH over the static instance boxes, plus
-  the rigid movers), clamped to the cap; the material id is the nearest instance's.
+  the rigid movers), clamped to the cap; the material id is the nearest instance's. A field's read can
+  exceed the way to the surface, so beyond the band, where a ray steps by it, a voxel keeps what the reads say for
+  sure (fields.rs `sure`), as the dense samples do.
 - Incremental: a frame recomposites only the bricks a scrolled window enters and those within the cap of a moved
   mover's old or new bounding sphere. An empty brick away from those keeps a d_c from an earlier frame; a mover that
   moved since is bounded by its sphere there (sdf_clip.wgsl `clip_movers_bound`). Under the frame's CPU budget

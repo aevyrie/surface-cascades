@@ -353,7 +353,7 @@ impl<'a> Reader<'a> {
         Self { lib, pages: std::array::from_fn(|_| None), chunks: std::array::from_fn(|_| None) }
     }
 
-    /// `FieldLib::inst_value_mip`, where the instance's distance at p is known to be at least `least` (inside or out).
+    /// Instance i at world p, read from level k0 (fields.wgsl field_d's mip), where its distance is known to be at least `least` (inside or out).
     pub fn inst_value(&mut self, i: usize, p: Vec3, k0: usize, least: f32) -> f32 {
         self.inst_read(i, p, k0, least).0
     }
@@ -597,12 +597,6 @@ impl FieldLib {
 
     pub fn inst_value(&self, i: usize, p: Vec3) -> f32 {
         self.placed_value(self.instances[i].field, &self.instances[i].inv, p)
-    }
-
-    /// Instance i at world p, read from level k0 (fields.wgsl field_d's mip).
-    pub fn inst_value_mip(&self, i: usize, p: Vec3, k0: usize) -> f32 {
-        let m = &self.instances[i].inv;
-        self.sample_mip(self.instances[i].field, local(m, p), k0)
     }
 
     /// field `field` placed by the local-from-world rows `m`, at world p

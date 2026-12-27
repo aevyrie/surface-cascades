@@ -1747,8 +1747,12 @@ mod tests {
     }
 
     /// What the GPU holds that it shouldn't: page words, dense samples, and resident bricks with a voxel more than a
-    /// voxel's length off the least of the listed instances' distances (the fields' own reads differ by less).
-    fn gpu_faults(device: &wgpu::Device, queue: &wgpu::Queue, g: &FieldGpu) -> [usize; 3] {
+    /// voxel's length off the least of the listed instances' distances as a brick keeps them (clip_static.rs `clear`;
+    /// the fields' own reads differ by less; where a read jumps from one level of a field to another, the two sides may
+    /// fall differently, so either will do), with one beyond the band that says more than the way to the triangles
+    /// `tris` (tried at a voxel per brick), or that differ from a neighbour on the voxels both hold. Also how many
+    /// voxels were tried against the triangles, and the most that one, and a trilinear read beside it, exceeds the way.
+    fn gpu_faults(device: &wgpu::Device, queue: &wgpu::Queue, g: &FieldGpu, tris: &crate::snapper::MeshSurface) -> ([usize; 5], String) {
         let (clip, lib) = (g.clip.as_ref().unwrap(), g.lib.as_ref().unwrap());
         let differ = |a: &[u8], b: &[u8], n: usize| a.par_chunks(n).zip(b.par_chunks(n)).filter(|(a, b)| a != b).count();
         let pages: Vec<u32> = clip.levels.iter().flat_map(|l| l.page.clone()).collect();
@@ -1756,21 +1760,53 @@ mod tests {
         let (pages_up, dense_up) = (read_back(device, queue, &clip.page_tex), read_back(device, queue, &clip.dense_tex));
         let size = clip.pool.0.size();
         let texels = read_back(device, queue, &clip.pool.0);
-        let bricks = (0..clip.cap).into_par_iter().filter(|&s| clip.owner[s as usize] != NO_OWNER).filter(|&s| {
-            let (li, b) = ((clip.owner[s as usize] >> 28) as usize, clip.slot_b[s as usize]);
-            let lv = &clip.levels[li];
-            let list = &lv.want[&(page_index(b) as u32)].list;
-            let slot = 9 * IVec3::new((s % POOL_XY) as i32, (s / POOL_XY % POOL_XY) as i32, (s / (POOL_XY * POOL_XY)) as i32);
-            (0..729).any(|v| {
-                let l = IVec3::new(v % 9, v / 9 % 9, v / 81);
-                let p = ((8 * b + l).as_vec3() + 0.5) * lv.h;
-                let d = list.iter().map(|&i| lib.inst_value_mip(i as usize, p, li)).fold(CAP * lv.h, f32::min) / lv.h;
-                let t = (slot + l).as_uvec3();
-                let read = texels[2 * ((t.z * size.height + t.y) * size.width + t.x) as usize];
-                ((read as f32 - 128.0) / 127.0 * CAP - d.clamp(-CAP, CAP)).abs() > 1.0
+        let byte = |s: u32, l: IVec3| {
+            let t = (9 * IVec3::new((s % POOL_XY) as i32, (s / POOL_XY % POOL_XY) as i32, (s / (POOL_XY * POOL_XY)) as i32) + l).as_uvec3();
+            texels[2 * ((t.z * size.height + t.y) * size.width + t.x) as usize]
+        };
+        // in voxels
+        let held = |s: u32, l: IVec3| (byte(s, l) as f32 - 128.0) / 127.0 * CAP;
+        // per resident brick: a voxel off, its voxel past the triangles, a neighbour's that differs; its voxel tried, and
+        // how far that and a read are past them
+        let sum = (0..clip.cap)
+            .into_par_iter()
+            .filter(|&s| clip.owner[s as usize] != NO_OWNER)
+            .map(|s| {
+                let (li, b) = ((clip.owner[s as usize] >> 28) as usize, clip.slot_b[s as usize]);
+                let lv = &clip.levels[li];
+                let list = &lv.want[&(page_index(b) as u32)].list;
+                let mut rd = crate::fields::Reader::new(lib);
+                let mut least = |p: Vec3| {
+                    list.iter().fold(CAP * lv.h, |a, &i| {
+                        let (v, low) = rd.inst_read(i as usize, p, li, 0.0);
+                        a.min(crate::clip_static::clear(v, low, lv.h))
+                    }) / lv.h
+                };
+                let place = |l: Vec3| ((8 * b).as_vec3() + l + 0.5) * lv.h;
+                let off = (0..729).any(|v| {
+                    let l = IVec3::new(v % 9, v / 9 % 9, v / 81);
+                    let (p, d) = (place(l.as_vec3()), held(s, l));
+                    // (beside a jump: the reads a hundredth of a voxel about p)
+                    (d - least(p).max(-CAP)).abs() > 1.0 && !(0..27).any(|k| (least(p + 0.01 * lv.h * (IVec3::new(k % 3, k / 3 % 3, k / 9) - 1).as_vec3()) - d).abs() <= 0.1)
+                });
+                let seam = IVec3::AXES.iter().any(|&a| {
+                    let w = lv.page[page_index(b + a)];
+                    w & NO_SLOT == 0 && lv.holds(b + a) && (0..81).any(|v| {
+                        let (i, j) = (v % 9, v / 9);
+                        let l = if a.x == 1 { IVec3::new(0, i, j) } else if a.y == 1 { IVec3::new(i, 0, j) } else { IVec3::new(i, j, 0) };
+                        byte(s, l + 8 * a) != byte(w & !LIGHT, l)
+                    })
+                });
+                // past the triangles, in voxels: the voxel, and the read halfway to the next along each axis
+                let past = |d: f32, l: Vec3| if d > BAND { d - (tris.nearest(place(l), f32::INFINITY, |_, n| Some(n)).unwrap().0 - place(l)).length() / lv.h } else { f32::NEG_INFINITY };
+                let l = IVec3::new(s as i32 % 8, s as i32 / 8 % 8, s as i32 / 64 % 8);
+                let over = past(held(s, l), l.as_vec3());
+                let mean = (0..8).map(|k| held(s, l + IVec3::new(k & 1, k >> 1 & 1, k >> 2))).sum::<f32>() / 8.0;
+                ([off as usize, (over > 1e-3) as usize, seam as usize], (held(s, l) > BAND) as usize, over, past(mean, l.as_vec3() + 0.5))
             })
-        });
-        [differ(&pages_up, bytemuck::cast_slice(&pages), 4), differ(&dense_up, bytemuck::cast_slice(&dense), 2), bricks.count()]
+            .reduce(|| ([0; 3], 0, f32::NEG_INFINITY, f32::NEG_INFINITY), |a, b| (std::array::from_fn(|k| a.0[k] + b.0[k]), a.1 + b.1, a.2.max(b.2), a.3.max(b.3)));
+        let [off, over, seam] = sum.0;
+        ([differ(&pages_up, bytemuck::cast_slice(&pages), 4), differ(&dense_up, bytemuck::cast_slice(&dense), 2), off, over, seam], format!("{} voxels tried, past the way by {:.3} at most, a read between by {:.3}", sum.1, sum.2, sum.3))
     }
 
     /// The GPU holds what the CPU says (`gpu_faults`) after a first fill larger than the pool, and once the windows have
@@ -1797,7 +1833,8 @@ mod tests {
             let assets = root.join("assets");
             crate::field_asset::bake_missing(&plan.srcs, &assets);
             let builds = crate::field_asset::read(&plan.srcs, &assets).unwrap();
-            let mut init = plan.finish(builds).fields.unwrap();
+            let sdf = plan.finish(builds);
+            let (mut init, tris) = (sdf.fields.unwrap(), sdf.sdf.mesh.unwrap());
             init.clip.as_mut().unwrap().cam0 = on_ground;
             bevy::tasks::block_on(init.fill_first(&[false; 300], None, &async || ()));
             shader_registry::forget();
@@ -1811,7 +1848,7 @@ mod tests {
                 device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             };
             frame(&mut g);
-            let first = gpu_faults(&device, &queue, &g);
+            let first = gpu_faults(&device, &queue, &g, &tris);
             let still = SceneTime { time_ms: 0.0, light_on: true, poses: vec![], joints: vec![] };
             let eye = on_ground + Vec3::new(24.0, 43.0, 34.0);
             let mut quiet = 0;
@@ -1822,10 +1859,10 @@ mod tests {
                 frame(&mut g);
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            let moved = gpu_faults(&device, &queue, &g);
-            println!("{key}, {:?} {compiler}: page words, dense samples, bricks wrong: {first:?} after the first fill, {moved:?} after a move ({})", adapter.get_info().backend, g.last);
-            wrong.push((first, moved));
+            let moved = gpu_faults(&device, &queue, &g, &tris);
+            println!("{key}, {:?} {compiler}: page words, dense samples, bricks wrong, past the triangles, unlike a neighbour: {first:?} after the first fill, {moved:?} after a move ({})", adapter.get_info().backend, g.last);
+            wrong.push((first.0, moved.0));
         }
-        assert!(wrong.iter().all(|w| *w == ([0; 3], [0; 3])), "{wrong:?}");
+        assert!(wrong.iter().all(|w| *w == ([0; 5], [0; 5])), "{wrong:?}");
     }
 }

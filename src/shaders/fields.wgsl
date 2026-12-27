@@ -54,7 +54,14 @@ fn f_bound(d: f32, o: f32, om: f32) -> f32 {
 }
 // field f at local q from level mip -> distance; mc = the nearest texel and palette of the first level stored there
 // (field_mat). Trilinear between samples, and beyond them f_bound.
-fn field_d(f: i32, q: vec3f, mip: i32, mc: ptr<function, vec4i>) -> f32 {
+fn field_d(f: i32, q: vec3f, mip: i32, mc: ptr<function, vec4i>) -> f32 { var sure: f32; return field_ds(f, q, mip, mc, &sure); }
+// What a trilinear read v of level range r, samples hk apart, says for sure at g (in samples): fields.rs `sure`
+fn f_sure(v: f32, r: f32, g: vec3f, hk: f32) -> f32 {
+  let t = fract(g); let u = max(v - r / 255., 0.);
+  return sqrt(max(u * u - dot(t, 1. - t) * hk * hk, 0.));
+}
+// field_d, and in sure a bound from below on the distance's size: a read can exceed it (fields.rs `sample_with`)
+fn field_ds(f: i32, q: vec3f, mip: i32, mc: ptr<function, vec4i>, sure: ptr<function, f32>) -> f32 {
   let fo = su.f_off.y + FH * f;
   let a = f_data[fo]; let b = f_data[fo + 1]; let c = f_data[fo + 2]; let dd = f_data[fo + 3];
   let g = (q - a.xyz) / a.w - .5;
@@ -63,7 +70,7 @@ fn field_d(f: i32, q: vec3f, mip: i32, mc: ptr<function, vec4i>) -> f32 {
   let nb = vec3i(dd.xyz - 1.) / 8;
   let lv = i32(b.w); let nl = i32(c.w);
   let p = (l + .5) * a.w;
-  var s = 0.; var lo = 0.; var bi: vec3i; var got = false;
+  var s = 0.; var lo = 0.; var low = 0.; var bi: vec3i; var got = false;
   for (var k = min(mip, nl - 1); k < nl; k++) {
     let L = f_data[lv + k];
     let hk = a.w * exp2(f32(k));
@@ -76,15 +83,20 @@ fn field_d(f: i32, q: vec3f, mip: i32, mc: ptr<function, vec4i>) -> f32 {
       let v = (f_read(i32(ek), lk - vec3f(bi * 8), dd.w, &mk) * 2. - 1.) * L.y;
       if (s == 0.) { s = select(-1., 1., v >= 0.); }
       if (!got) { *mc = mk; got = true; }
-      lo = max(lo, abs(v) - length(gk - lk) * hk);
+      let off = length(gk - lk) * hk;
+      lo = max(lo, abs(v) - off); low = max(low, f_sure(abs(v), L.y, lk, hk) - off);
       // below the band's edge no sample of the read is clamped: the distance
       if (abs(v) < L.y - 1.7320508 * hk) { break; }
     } else if (ek > -2.5 || ek < -3.5) {
       if (s == 0.) { s = select(-1., 1., ek > -1.5 || ek < -3.5); }
-      lo = max(lo, L.z - select(0., F_SHELL * a.w, ek < -3.5));
+      let d = L.z - select(0., F_SHELL * a.w, ek < -3.5);
+      lo = max(lo, d); low = max(low, d);
     }
   }
-  return f_bound(s * lo, o, om);
+  let d = f_bound(s * lo, o, om);
+  low = select(low, max(o, low - o), o > 0.);
+  *sure = select(low, max(low, om), d > 0.);
+  return d;
 }
 fn field_mat(mc: vec4i) -> f32 { return f_elem(mc.w + i32(round(textureLoad(f_pool, mc.xyz, 0).g * 255.))); }
 // instance i: local point q, returns its field; mover: a dynamic instance (its field read from level 0)

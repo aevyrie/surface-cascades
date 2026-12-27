@@ -234,7 +234,7 @@ impl Statics {
 
 /// An instance's distance as a brick keeps it, from its field's read v and what that says for sure (`inst_read`), voxel
 /// h: beyond the band, where a ray steps by it, no more than is sure; within, where the pool's texels decide, the read.
-fn clear(v: f32, low: f32, h: f32) -> f32 {
+pub fn clear(v: f32, low: f32, h: f32) -> f32 {
     if v > BAND * h { low.max(BAND * h) } else { v }
 }
 
