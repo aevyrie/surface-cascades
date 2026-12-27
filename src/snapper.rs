@@ -67,9 +67,18 @@ pub struct MeshSurface {
 
 impl MeshSurface {
     /// `vn`: per-vertex normals (empty, or zero per vertex, where absent).
+    #[cfg(test)]
     pub fn new(pos: &[Vec3], idx: &[[u32; 3]], vn: &[Vec3]) -> Self {
+        crate::job::now(Self::paced(pos, idx, vn, &crate::job::Pace::free()))
+    }
+
+    /// `new`, with checkpoints.
+    pub async fn paced(pos: &[Vec3], idx: &[[u32; 3]], vn: &[Vec3], pace: &crate::job::Pace) -> Self {
         let (mut tri, mut nrm, mut vns) = (vec![], vec![], vec![]);
-        for t in idx {
+        for (i, t) in idx.iter().enumerate() {
+            if i % 4096 == 0 {
+                pace.tick().await;
+            }
             let [a, b, c] = t.map(|i| pos[i as usize]);
             let n = (b - a).cross(c - a).normalize_or_zero();
             if n != Vec3::ZERO {
@@ -78,7 +87,7 @@ impl MeshSurface {
                 vns.push(t.map(|i| vn.get(i as usize).copied().unwrap_or(Vec3::ZERO)));
             }
         }
-        let bvh = Bvh::new(tri.iter().map(|t| (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]))).collect());
+        let bvh = Bvh::paced(tri.iter().map(|t| (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]))).collect(), pace).await;
         Self { tri, nrm, vn: vns, bvh }
     }
 

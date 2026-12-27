@@ -65,13 +65,13 @@ async fn timeout(ms: i32) {
     let _ = wasm_bindgen_futures::JsFuture::from(p).await;
 }
 
-/// Pauses for a long computation to await as it goes: each yields to the browser if it has run for 50 ms since the
+/// Pauses for a long computation to await as it goes: each yields to the browser if it has run for job.rs SLICE_MS since the
 /// last, so the page takes what arrives meanwhile (the GPU device, which the pipelines' compiles wait for).
 pub fn pauses() -> impl AsyncFn() {
     use bevy::platform::time::Instant;
     let last = std::cell::Cell::new(Instant::now());
     async move || {
-        if last.get().elapsed().as_millis() >= 50 {
+        if last.get().elapsed().as_millis() >= crate::job::SLICE_MS as u128 {
             timeout(0).await;
             last.set(Instant::now());
         }

@@ -12,6 +12,7 @@
 
 use crate::clipmap::{ClipCfg, FieldsInit, MeshMover, CLIP_N};
 use crate::fields::{decompose, CpuInstanceSdf, FieldLib, FieldSrc, MeshSrc};
+use crate::job::Pace;
 use crate::mesh::{load_gltf, MeshMaterial};
 use crate::scenes::{Bounds, Scene};
 use crate::snapper::{Geometry, MeshSurface};
@@ -62,7 +63,7 @@ pub enum SdfPlan {
 
 /// `root` = the repository root (mesh paths, assets/..., are relative to it).
 /// For mesh scenes this also sets `scene.bounds` from the mesh when the scene leaves it empty (size 0).
-pub fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfPlan {
+pub async fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts, pace: &Pace) -> SdfPlan {
     let Some(spec) = scene.mesh.clone() else {
         let past = surfaces_past_bounds(&scene.sdf, &scene.bounds, scene.probes.s0);
         if past > 0.0 {
@@ -81,7 +82,7 @@ pub fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfPlan {
     };
     let path = root.join(spec.path);
     let xf = Mat4::from_translation(spec.offset) * Mat4::from_scale(Vec3::splat(spec.scale));
-    let mut mesh = load_gltf(&path, spec.gltf_scene, xf, spec.emissive_scale).unwrap_or_else(|e| panic!("loading mesh scene: {e}"));
+    let mut mesh = load_gltf(&path, spec.gltf_scene, xf, spec.emissive_scale, pace).await.unwrap_or_else(|e| panic!("loading mesh scene: {e}"));
     let (lo, hi) = mesh.aabb();
     println!("mesh bounds: min {lo:?} max {hi:?}");
     if scene.bounds.size.min_element() <= 0.0 {
@@ -105,12 +106,12 @@ pub fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts) -> SdfPlan {
         }
     }
     let raster_movers: Vec<_> = scene.movers.iter().filter_map(|m| Some(((m.mesh?)(), m.pose))).take(crate::raster::MAX_MV).collect();
-    let raster = Some(crate::raster::RasterData::from_mesh(&mut mesh, &raster_movers, crate::scenes::gltf_scene::skin_raster()));
+    let raster = Some(crate::raster::RasterData::from_mesh(&mut mesh, &raster_movers, crate::scenes::gltf_scene::skin_raster(), pace).await);
     // the triangles the probes snap to (snapper.rs)
-    let surface = Some(MeshSurface::new(&mesh.positions, &mesh.indices, &mesh.normals));
+    let surface = Some(MeshSurface::paced(&mesh.positions, &mesh.indices, &mesh.normals, pace).await);
     // voxel: what the probes resolve, VOXELS_PER_PROBE per level-0 spacing
     let h = scene.probes.s0 / VOXELS_PER_PROBE;
-    SdfPlan::Fields(Box::new(clip_plan(scene, &mesh, &outside, h, o, (mesh_mats, raster, surface))))
+    SdfPlan::Fields(Box::new(clip_plan(scene, &mesh, &outside, h, o, (mesh_mats, raster, surface), pace).await))
 }
 
 /// A mesh mover's instance, to be placed once its field is there: (its field's source, mover index, local bounds,
@@ -254,13 +255,14 @@ pub struct ClipPlan {
     surface: Option<MeshSurface>,
 }
 
-fn clip_plan(
+async fn clip_plan(
     scene: &Scene,
     mesh: &crate::mesh::TriMesh,
     outside: &[Vec3],
     h: f32,
     o: &SdfOpts,
     (mesh_mats, raster, surface): (Vec<[f32; 8]>, Option<crate::raster::RasterData>, Option<MeshSurface>),
+    pace: &Pace,
 ) -> ClipPlan {
     let b = scene.bounds;
     let h0 = o.clip_voxel.or(scene.mesh.as_ref().and_then(|m| m.clip_voxel)).unwrap_or(h);
@@ -272,7 +274,10 @@ fn clip_plan(
     let parts = if mesh.parts.is_empty() { &whole[..] } else { &mesh.parts[..] };
     let mut keys: std::collections::HashMap<(usize, [i64; 3]), usize> = Default::default();
     let mut inst_of: Vec<(usize, bevy::math::Mat3, Vec3)> = vec![];
-    for part in parts {
+    // per vertex of the mesh, the part (its number + 1) that last took it in, and its place there
+    let mut taken = vec![(0u32, 0u32); mesh.positions.len()];
+    for (pi, part) in parts.iter().enumerate() {
+        pace.tick().await;
         let rigid = decompose(part.matrix).filter(|_| part.mesh != usize::MAX);
         let (r, t, sc) = rigid.unwrap_or((bevy::math::Mat3::IDENTITY, Vec3::ZERO, Vec3::ONE));
         let rt = r.transpose();
@@ -282,15 +287,16 @@ fn clip_plan(
         // the part's triangles in its own frame: its glTF mesh's vertices at its scale (R · S p + t is its world
         // matrix's M p), so a mesh's field is the same wherever it is placed; without a rigid placement, its world
         // triangles
-        let mut remap = std::collections::HashMap::new();
         let mut pos = vec![];
         let mut idx = vec![];
         for k in part.tri0..part.tri0 + part.n_tri {
             idx.push(mesh.indices[k].map(|i| {
-                *remap.entry(i).or_insert_with(|| {
+                let t = &mut taken[i as usize];
+                if t.0 != pi as u32 + 1 {
+                    *t = (pi as u32 + 1, pos.len() as u32);
                     pos.push(if rigid.is_some() { sk * mesh.local[i as usize] } else { mesh.positions[i as usize] });
-                    (pos.len() - 1) as u32
-                })
+                }
+                t.1
             }));
         }
         let (lo, hi) = pos.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), p| (a.min(*p), b.max(*p)));

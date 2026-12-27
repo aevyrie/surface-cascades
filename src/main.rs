@@ -450,12 +450,12 @@ fn web_load(query: String) -> u32 {
             web::next_frame().await;
         }
         web::status("building scene (SDF bake, probes)...");
-        // let the status line paint before the (synchronous) bake
+        // let the status line paint first
         web::next_frame().await;
-        let planned = plan_scene(&args);
+        let pause = web::pauses();
+        let planned = job::in_slices(&pause, async |pace| plan_scene(&args, &pace).await).await;
         web_fetch_fields(&planned).await?;
         let Some((scene, mut sdf)) = build_sdf(&args, planned) else { return Ok(()) };
-        let pause = web::pauses();
         fill_clipmap(&scene, &mut sdf, &pause).await;
         let rings = place_probes(&args, &scene, &sdf, &pause).await;
         let mut b = finish_build(&args, scene, sdf, rings);
@@ -502,7 +502,7 @@ async fn web_record(query: &str) -> Result<(), String> {
     shaders::init();
     let args = parse_args(url_args(query));
     web_fetch_glb(&args).await?;
-    let planned = plan_scene(&args);
+    let planned = plan_scene(&args, &job::Pace::free()).await;
     web_fetch_fields(&planned).await?;
     let (scene, mut sdf) = build_sdf(&args, planned).ok_or("no scene")?;
     fill_clipmap(&scene, &mut sdf, &async || ()).await;
@@ -548,7 +548,7 @@ struct Planned {
 /// `--bake-only`. (On the web, web_load takes these steps, with awaits between them.)
 #[cfg(not(target_arch = "wasm32"))]
 fn build_scene(args: &Args) -> Option<loader::SceneBuild> {
-    let (scene, mut sdf) = build_sdf(args, plan_scene(args))?;
+    let (scene, mut sdf) = build_sdf(args, job::now(plan_scene(args, &job::Pace::free())))?;
     let rings = bevy::tasks::block_on(async {
         fill_clipmap(&scene, &mut sdf, &async || ()).await;
         place_probes(args, &scene, &sdf, &async || ()).await
@@ -557,11 +557,12 @@ fn build_scene(args: &Args) -> Option<loader::SceneBuild> {
 }
 
 /// The scene of `args` with its glTF loaded and its SDF planned.
-fn plan_scene(args: &Args) -> Planned {
+async fn plan_scene(args: &Args, pace: &job::Pace) -> Planned {
     let mut scene = scenes::find(&args.scene).unwrap_or_else(|| {
         let keys: Vec<_> = scenes::SCENES.iter().map(|s| s.0).collect();
         panic!("unknown scene '{}', available: {} or a .glb path", args.scene, keys.join(", "))
     });
+    pace.tick().await;
     if let Some(k) = args.world_scale {
         scene = scenes::scaled::scaled(scene, k);
     }
@@ -581,7 +582,7 @@ fn plan_scene(args: &Args) -> Planned {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(); // scene asset paths are relative to the repository root
     #[cfg(target_arch = "wasm32")]
     let root = std::path::PathBuf::new(); // web: asset paths are relative to the served asset root
-    let plan = sdf::plan_sdf(&mut scene, &root, &args.sdf);
+    let plan = sdf::plan_sdf(&mut scene, &root, &args.sdf, pace).await;
     Planned { scene, plan, root }
 }
 

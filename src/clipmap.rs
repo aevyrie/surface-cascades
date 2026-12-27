@@ -1614,7 +1614,7 @@ mod tests {
             let (device, queue) = bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() })).unwrap();
             let mut scene = crate::scenes::find(&key).unwrap();
             let on_ground = scene.camera.target;
-            let crate::sdf::SdfPlan::Fields(plan) = crate::sdf::plan_sdf(&mut scene, root, &Default::default()) else { panic!("{key} is no mesh scene") };
+            let crate::sdf::SdfPlan::Fields(plan) = crate::job::now(crate::sdf::plan_sdf(&mut scene, root, &Default::default(), &crate::job::Pace::free())) else { panic!("{key} is no mesh scene") };
             let assets = root.join("assets");
             crate::field_asset::bake_missing(&plan.srcs, &assets);
             let builds = crate::field_asset::read(&plan.srcs, &assets).unwrap();
