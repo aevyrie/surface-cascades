@@ -596,6 +596,14 @@ to the same surface fades in from nothing. The rest of the smaller share is join
 on the same side it lies behind the larger one and adds nothing, at right angles it covers its share of what the larger
 one leaves open, and on opposite sides it adds in full, as far as anything is open. So one march per light gives the
 shadow of a ball on a box, or of two bars.
+
+The march reads the field, so a shadow has the shape of the field's surfaces, and those lose their sharp edges: a
+distance sampled at voxels and read linearly between them, once in the mesh's field and once more in the clipmap, cuts
+an edge or a corner by up to about a voxel. The light's edge moves out by .4 to .8 of a voxel (3 to 6 cm on the floor of
+the zoo's sun room, whose voxels are 8 cm), and a shadow's corner is rounded by as much. The voxel is that of the level
+the occluder is read at, which grows with its distance from the camera, so far shadows are cut by about as many pixels
+as near ones. Where the penumbra is wider than that it hides the cut.
+
 That is the pixels' march (`dl_cone`, view.wgsl). The shadow factors kept at probes, and the hits that march their own,
 take a coarser one (`soft_shadow_cone`, lookup.wgsl): their light is read a cell away. It takes every light as a round
 disc, and an exit no farther than an open sample's position minus its distance. It bounds what several occluders cover:
