@@ -60,7 +60,9 @@ export function take(n) { taken = n; next(); }
 // The browser's GPU process parses a pipeline's shader (up to 0.1 s) on the thread that draws, so while another scene is on
 // the screen pipelines start one by one, each once the last one's shader is parsed and a few frames have passed.
 const APART = 50;   // ms
-let parsing = false;
+let parsing = false, behind = false;   // whether another scene is on the screen
+/// The other scene is gone (main.rs web_load): nothing is left to hold up.
+globalThis.rcSceneGone = () => { behind = parsing = false; next(); };
 function next() {
   queued = false;
   while (waiting.size && running < Math.max(1, most - taken) && !parsing) {
@@ -68,7 +70,7 @@ function next() {
     waiting.delete(j);
     running++;
     j.start().finally(() => { running--; next(); });
-    if (load > 1 && j.module) {
+    if (behind && j.module) {
       parsing = true;
       const go = () => setTimeout(() => { parsing = false; next(); }, APART);
       j.module.getCompilationInfo().then(go, go);
@@ -235,7 +237,7 @@ window.fetch = async (u, o) => {
 /// fields for the files under `base`, and with `pipelines` the recording's pipelines. `recording`: its URL up to the
 /// extension, and its query.
 export function startScene(glb, base, recording, query, pipelines) {
-  load++;
+  behind = ++load > 1;
   leaving.abort();
   leaving = new AbortController();
   files.clear();

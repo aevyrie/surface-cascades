@@ -450,6 +450,7 @@ fn web_load(query: String) -> u32 {
         while loader::claimed() {
             web::next_frame().await;
         }
+        web::scene_gone();
         web::status("building scene (SDF bake, probes)...");
         // let the status line paint first
         web::next_frame().await;

@@ -78,6 +78,13 @@ pub fn pauses() -> impl AsyncFn() {
     }
 }
 
+/// Tells the page that no scene is on the screen, so the pipelines needn't start one by one (web/early.js).
+pub fn scene_gone() {
+    if let Some(f) = js_sys::Reflect::get(&js_sys::global(), &"rcSceneGone".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok()) {
+        let _ = f.call0(&JsValue::NULL);
+    }
+}
+
 /// How many of the pipelines the page asked for ahead of the renderer (web/early.js) have yet to start compiling.
 pub fn compiles_waiting() -> usize {
     let f = js_sys::Reflect::get(&js_sys::global(), &"rcCompilesWaiting".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok());
