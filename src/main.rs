@@ -37,6 +37,7 @@ mod snapper;
 mod rings;
 mod solver;
 mod state;
+mod stored;
 mod taa;
 mod texture;
 mod viewer;
@@ -453,8 +454,8 @@ fn web_load(query: String) -> u32 {
         // let the status line paint first
         web::next_frame().await;
         let pause = web::pauses();
-        let planned = job::in_slices(&pause, async |pace| plan_scene(&args, &pace).await).await;
-        web_fetch_fields(&planned).await?;
+        let mut planned = job::in_slices(&pause, async |pace| plan_scene(&args, &pace).await).await;
+        web_fetch_fields(&mut planned, &pause).await?;
         let Some((scene, mut sdf)) = build_sdf(&args, planned) else { return Ok(()) };
         fill_clipmap(&scene, &mut sdf, &pause).await;
         let rings = place_probes(&args, &scene, &sdf, &pause).await;
@@ -486,11 +487,14 @@ async fn web_fetch_glb(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// Fetch the clipmap's baked fields (field_asset.rs), which build_sdf reads.
+/// Fetch the clipmap's baked fields (field_asset.rs), which build_sdf reads, and hash the geometry, which names what is
+/// stored with them.
 #[cfg(target_arch = "wasm32")]
-async fn web_fetch_fields(planned: &Planned) -> Result<(), String> {
-    let sdf::SdfPlan::Fields(c) = &planned.plan else { return Ok(()) };
-    let paths: Vec<_> = field_asset::paths(&c.srcs).into_iter().map(|p| std::path::Path::new("assets").join(p)).collect();
+async fn web_fetch_fields(planned: &mut Planned, pause: &impl AsyncFn()) -> Result<(), String> {
+    let sdf::SdfPlan::Fields(c) = &mut planned.plan else { return Ok(()) };
+    let files = field_asset::paths(&c.srcs);
+    job::in_slices(pause, async |pace| c.hash_geometry(&files, &pace).await).await;
+    let paths: Vec<_> = files.into_iter().map(|p| std::path::Path::new("assets").join(p)).collect();
     let r = assets::web::prefetch(&web::asset_base(), &paths, "baked fields", &|s| web::status(s)).await;
     r.map_err(|e| format!("{e} (`cargo run --release -- --bake-fields` bakes them)"))
 }
@@ -502,8 +506,8 @@ async fn web_record(query: &str) -> Result<(), String> {
     shaders::init();
     let args = parse_args(url_args(query));
     web_fetch_glb(&args).await?;
-    let planned = plan_scene(&args, &job::Pace::free()).await;
-    web_fetch_fields(&planned).await?;
+    let mut planned = plan_scene(&args, &job::Pace::free()).await;
+    web_fetch_fields(&mut planned, &async || ()).await?;
     let (scene, mut sdf) = build_sdf(&args, planned).ok_or("no scene")?;
     fill_clipmap(&scene, &mut sdf, &async || ()).await;
     let rings = place_probes(&args, &scene, &sdf, &async || ()).await;
@@ -667,7 +671,15 @@ async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider
     // stack hands over to the next nearer the camera) until they fit
     let max_bind = web_limits().max_storage_buffer_binding_size as f32;
     let over = |r: &rings::RingSet| solver::ring_binding_bytes(r).iter().map(|b| b.1 as f32 / max_bind).fold(0.0, f32::max);
-    let mut rings = rings::RingSet::sized(&sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view), over, pause).await;
+    let name = sdf.geometry.map(|g| rings::RingSet::sizes_name(&g, &scene.bounds, &scene.probes, view.eye, k, &view, max_bind));
+    let mut rings = stored::or(
+        "probe rings' sizes",
+        name,
+        async |b| rings::RingSet::of_sizes(&sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view), over, b, pause).await,
+        async || rings::RingSet::sized(&sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view), over, pause).await,
+        |r| r.sizes(),
+    )
+    .await;
     let sized_ms = t0.elapsed().as_secs_f64() * 1e3;
     // a live app starts with the coarse levels, and with as much of the rest as is there by the time the pipelines are
     let whole = scripted(args);

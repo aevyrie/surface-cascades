@@ -91,6 +91,18 @@ impl MeshSurface {
         Self { tri, nrm, vn: vns, bvh }
     }
 
+    /// Adds what the surface is made of to a hash.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub async fn hash(&self, h: &mut blake3::Hasher, pace: &crate::job::Pace) {
+        h.update(&(self.tri.len() as u64).to_le_bytes());
+        for v in [&self.tri, &self.vn] {
+            for part in v.chunks(4096) {
+                pace.tick().await;
+                h.update(bytemuck::cast_slice(&part.iter().map(|t| t.map(|p| p.to_array())).collect::<Vec<_>>()));
+            }
+        }
+    }
+
     /// The normal of triangle i at its point q: the vertex normals interpolated as the raster interpolates them (the
     /// G-buffer's shading normal), else the face's.
     fn normal_at(&self, i: usize, q: Vec3) -> Vec3 {

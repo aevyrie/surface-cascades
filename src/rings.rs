@@ -115,6 +115,19 @@ impl SnapCells {
         }
     }
 }
+
+/// The slots of the entries `RingSet::build` makes.
+#[derive(Clone, Copy)]
+enum Slots<'a> {
+    /// from an estimate of their probes that snaps this many of an entry's cells near the surface
+    Estimate(usize, &'a SnapMemo),
+    /// these
+    Known(&'a [u32]),
+}
+
+/// `RingSet::sizes` and the version of the search that finds them. Any change to what `RingSet::sized` finds for the same
+/// inputs changes it (the test `sizes_output` holds a hash of one search's, so a change that does not fails).
+const SIZES: &str = "ring sizes 1";
 /// a free slot's position: far outside any window
 pub const FAR: Vec3 = Vec3::splat(1e9);
 /// crossfade band at each selection box face, in base cells of the stack
@@ -649,7 +662,7 @@ impl RingSet {
     #[cfg(test)]
     pub fn new<S: Surface + ?Sized>(sdf: &S, bounds: &Bounds, cfg: &ProbeConfig, cam: Vec3, k: f32, view: Option<View>) -> Self {
         bevy::tasks::block_on(async {
-            let mut rs = Self::build(sdf, bounds, cfg, cam, k, view, usize::MAX, &SnapMemo::default(), &async || ()).await;
+            let mut rs = Self::build(sdf, bounds, cfg, cam, k, view, Slots::Estimate(usize::MAX, &SnapMemo::default()), &async || ()).await;
             rs.place(sdf, cam, view, || false, &async || ()).await;
             rs
         })
@@ -678,7 +691,7 @@ impl RingSet {
         let step = |k1: f32| ((k / k1).log2() * K_STEPS - 1e-3).ceil().max(0.0) as i32;
         let try_n = async |n: i32, cells: usize| {
             let t0 = bevy::platform::time::Instant::now();
-            let rs = Self::build(sdf, bounds, cfg, cam, kn(n), view, cells, &memo, pause).await;
+            let rs = Self::build(sdf, bounds, cfg, cam, kn(n), view, Slots::Estimate(cells, &memo), pause).await;
             let o = over(&rs);
             println!("probe rings: K {:.1} needs {o:.2} storage bindings ({:.0} ms)", kn(n), t0.elapsed().as_secs_f64() * 1e3);
             (rs, o)
@@ -731,6 +744,51 @@ impl RingSet {
         best
     }
 
+    /// What `sized` found, for `of_sizes`: K, and the entries' slots.
+    pub fn sizes(&self) -> Vec<u8> {
+        let slots = self.entries.iter().map(|en| en.cap() as u32);
+        std::iter::once(self.k.to_bits()).chain(slots).flat_map(u32::to_le_bytes).collect()
+    }
+
+    /// The rings `sized` returned for the same inputs, from their `sizes`: without its search. None if they aren't sizes of
+    /// such rings.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn of_sizes<S: Surface + ?Sized>(
+        sdf: &S,
+        bounds: &Bounds,
+        cfg: &ProbeConfig,
+        cam: Vec3,
+        k: f32,
+        view: Option<View>,
+        over: impl Fn(&RingSet) -> f32,
+        sizes: &[u8],
+        pause: &impl AsyncFn(),
+    ) -> Option<Self> {
+        let w: Vec<u32> = sizes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let (&k1, slots) = w.split_first()?;
+        let k1 = f32::from_bits(k1);
+        if !(k1 >= 1.0 && k1 <= k) {
+            return None;
+        }
+        let rs = Self::build(sdf, bounds, cfg, cam, k1, view, Slots::Known(slots), pause).await;
+        (rs.entries.len() == slots.len() && over(&rs) <= 1.0).then_some(rs)
+    }
+
+    /// The name of `sizes` for these inputs of `sized`: `geometry` the hash of what `sdf` is made of, `most` the binding
+    /// size `over` measures against.
+    pub fn sizes_name(geometry: &blake3::Hash, bounds: &Bounds, cfg: &ProbeConfig, cam: Vec3, k: f32, view: &View, most: f32) -> crate::stored::Name {
+        let ProbeConfig { s0, levels, l0, offset, max_ray, volumes } = *cfg;
+        let View { eye, fw, rt, up, tan_h, aspect } = *view;
+        let boxes: Vec<f32> = std::iter::once(bounds).chain(volumes).flat_map(|b| [b.min, b.size]).flat_map(|v| v.to_array()).collect();
+        let opt = |o: Option<f32>| [o.is_some() as u32 as f32, o.unwrap_or(0.0)];
+        crate::stored::Name::new(SIZES)
+            .hash(geometry)
+            .u32s(&[boxes.len() as u32, levels as u32])
+            .f32s(&boxes)
+            .f32s(&[[s0, offset], opt(l0), opt(max_ray), [k, most], [tan_h, aspect]].concat())
+            .f32s(&[cam, eye, fw, rt, up].map(|v| v.to_array()).concat())
+    }
+
     /// Places probes as for a first camera, coarse levels first (`track`): the levels of FIRST_CELLS, then the rest until
     /// `enough`; what is left is the job's (`RingJob`). `pause` is awaited between slices of the work.
     pub async fn place<S: Surface + ?Sized>(&mut self, sdf: &S, cam: Vec3, view: Option<View>, enough: impl Fn() -> bool + Send + 'static, pause: &impl AsyncFn()) {
@@ -761,8 +819,7 @@ impl RingSet {
         self.start_links();
     }
 
-    /// The windows for selection half-extent k, their slots counted from an estimate that snaps `most` of an entry's cells
-    /// near the surface; a single stack over the bounds (RINGS=0) is placed too.
+    /// The windows for selection half-extent k, their slots as `slots` gives them; a single stack over the bounds (RINGS=0) is placed too.
     #[allow(clippy::too_many_arguments)]
     async fn build<S: Surface + ?Sized>(
         sdf: &S,
@@ -771,8 +828,7 @@ impl RingSet {
         cam: Vec3,
         k: f32,
         view: Option<View>,
-        most: usize,
-        memo: &SnapMemo,
+        slots: Slots<'_>,
         pause: &impl AsyncFn(),
     ) -> Self {
         let nls = cfg.levels;
@@ -853,6 +909,13 @@ impl RingSet {
                 let e = rs.entries.len() - 1;
                 let ent = &mut rs.entries[e];
                 ent.limited = limited;
+                let (most, memo) = match slots {
+                    Slots::Estimate(most, memo) => (most, memo),
+                    Slots::Known(caps) => {
+                        ent.set_cap(caps.get(e).map_or(0, |&c| c as usize));
+                        continue;
+                    }
+                };
                 let (lo, hi) = (ent.org.max(IVec3::ZERO), (ent.org + ent.dims).min(ent.grid.dims));
                 let inside = (hi - lo).max(IVec3::ZERO).as_vec3().element_product().max(1.0);
                 let near: Vec<IVec3> = near_chunks(sdf, &ent.grid, ent.org, ent.dims, pause)
@@ -1800,6 +1863,57 @@ mod tests {
             let mut p = fill();
             p.crop(org, d);
             assert_eq!(cells(&mut p), new.into_iter().filter(|&a| within(a, org, d)).collect::<Vec<_>>());
+        }
+    }
+
+    /// Rings from the stored result of a search are the search's; what it finds changes only with SIZES, and with any input
+    /// its name.
+    #[test]
+    fn sizes_output() {
+        let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| (p.y - 0.3).min(Vec3::new(p.x - 5.0, p.y - 0.5, p.z - 5.0).length() - 0.4));
+        let bounds = Bounds { min: Vec3::ZERO, size: Vec3::new(40.0, 4.0, 40.0) };
+        let cfg = ProbeConfig { s0: 0.25, levels: 3, ..Default::default() };
+        let v = View { eye: Vec3::new(5.0, 1.0, 5.0), fw: Vec3::X, rt: Vec3::Z, up: Vec3::Y, tan_h: 0.5, aspect: 1.6 };
+        let most = 4e6;
+        let over = |r: &RingSet| crate::solver::ring_binding_bytes(r).iter().map(|b| b.1 as f32 / most).fold(0.0, f32::max);
+        let none = async || ();
+        let sizes = |b: &[u8]| bevy::tasks::block_on(RingSet::of_sizes(&*sdf, &bounds, &cfg, v.eye, 64.0, Some(v), over, b, &none));
+        let mut found = bevy::tasks::block_on(RingSet::sized(&*sdf, &bounds, &cfg, v.eye, 64.0, Some(v), over, &none));
+        assert!(found.k < 64.0 && found.k > 8.0, "K {}: no search", found.k);
+        let bytes = found.sizes();
+        let mut stored = sizes(&bytes).unwrap();
+        assert_eq!(stored.sizes(), bytes);
+        for rs in [&mut found, &mut stored] {
+            bevy::tasks::block_on(rs.place(&*sdf, v.eye, Some(v), || false, &none));
+        }
+        assert!(Mirror::of(&found) == Mirror::of(&stored));
+        assert!(found.entries.iter().zip(&stored.entries).all(|(a, b)| a.is_view_limited() == b.is_view_limited() && a.dims == b.dims));
+        for bad in [&bytes[..bytes.len() - 4], &bytes[..4], &[], &[bytes.clone(), vec![1, 0, 0, 0]].concat()] {
+            assert!(sizes(bad).is_none());
+        }
+        let got = blake3::hash(&bytes).to_hex()[..16].to_string();
+        assert_eq!(got, "e6077ebfd8e33b43", "the search's result changed: change SIZES and this hash to {got}");
+
+        let g = blake3::hash(b"geometry");
+        let name = |g, b: &Bounds, c: &ProbeConfig, k, v: &View, most| RingSet::sizes_name(g, b, c, v.eye, k, v, most).finish();
+        let base = name(&g, &bounds, &cfg, 64.0, &v, most);
+        assert_eq!(base, name(&g, &bounds, &cfg, 64.0, &v, most));
+        for other in [
+            name(&blake3::hash(b"other"), &bounds, &cfg, 64.0, &v, most),
+            name(&g, &Bounds { size: bounds.size + 0.1, ..bounds }, &cfg, 64.0, &v, most),
+            name(&g, &bounds, &ProbeConfig { s0: 0.26, ..cfg }, 64.0, &v, most),
+            name(&g, &bounds, &ProbeConfig { levels: 4, ..cfg }, 64.0, &v, most),
+            name(&g, &bounds, &ProbeConfig { l0: Some(0.5), ..cfg }, 64.0, &v, most),
+            name(&g, &bounds, &ProbeConfig { max_ray: Some(0.5), ..cfg }, 64.0, &v, most),
+            name(&g, &bounds, &ProbeConfig { offset: 0.03, ..cfg }, 64.0, &v, most),
+            name(&g, &bounds, &ProbeConfig { volumes: &[Bounds { min: Vec3::ZERO, size: Vec3::ONE }], ..cfg }, 64.0, &v, most),
+            name(&g, &bounds, &cfg, 63.0, &v, most),
+            name(&g, &bounds, &cfg, 64.0, &View { eye: v.eye + 0.01, ..v }, most),
+            name(&g, &bounds, &cfg, 64.0, &View { fw: Vec3::NEG_X, ..v }, most),
+            name(&g, &bounds, &cfg, 64.0, &View { tan_h: 0.51, ..v }, most),
+            name(&g, &bounds, &cfg, 64.0, &v, 5e6),
+        ] {
+            assert_ne!(base, other);
         }
     }
 

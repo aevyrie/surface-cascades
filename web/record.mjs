@@ -1,13 +1,14 @@
 // Record what each scene's first frame needs, for the page to ask for as it opens (early.js):
 //   node web/record.mjs <site> [scene ...]      the scenes of <site>/pkg/catalog.json, or those named
 // Writes <site>/pkg/scenes/<scene>.json, the compute pipelines the renderer creates for the scene, and .fields, its
-// baked fields in one file. The wasm builds the scene as in the browser and creates its passes (web.rs rc_record) on a
+// baked fields and what its start computes (src/stored.rs) in one file. The wasm builds the scene as in the browser and creates its passes (web.rs rc_record) on a
 // stand-in for WebGPU that keeps the pipelines' descriptors; no GPU is used. A scene that can't be recorded (its
 // baked fields missing, say) is left out, with a warning: the page then works without its recording.
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { deflateRawSync } from 'node:zlib';
 
 const [site, ...names] = [resolve(process.argv[2]), ...process.argv.slice(3)];
 if (process.env.RECORD_SCENE) await record(process.env.RECORD_SCENE);
@@ -37,6 +38,9 @@ async function record(scene) {
     if (path.startsWith('assets/scenes/fields/')) fields[path] = bytes;
     return new Response(bytes);
   };
+  // what the scene's start computes goes with its fields (src/stored.rs)
+  let stored = 0;
+  globalThis.rcStore = (path, bytes) => { fields[path] = deflateRawSync(bytes, { level: 9, memLevel: 9 }); stored++; };
   const limits = { maxTextureDimension1D: 8192, maxTextureDimension2D: 8192, maxTextureDimension3D: 2048, maxTextureArrayLayers: 256,
     maxBindGroups: 4, maxBindGroupsPlusVertexBuffers: 24, maxBindingsPerBindGroup: 1000, maxDynamicUniformBuffersPerPipelineLayout: 8,
     maxDynamicStorageBuffersPerPipelineLayout: 4, maxSampledTexturesPerShaderStage: 16, maxSamplersPerShaderStage: 16,
@@ -76,6 +80,6 @@ async function record(scene) {
   const head = Buffer.from(JSON.stringify(Object.fromEntries(Object.entries(fields).map(([p, b]) => [p, b.length]))));
   const n = Buffer.alloc(4); n.writeUInt32LE(head.length);
   writeFileSync(`${out}.fields`, Buffer.concat([n, head, ...Object.values(fields)]));
-  console.info(`${scene}: ${list.length} pipelines of ${texts.length} sources, ${Object.keys(fields).length} fields; ${((performance.now() - t0) / 1e3).toFixed(1)} s`);
+  console.info(`${scene}: ${list.length} pipelines of ${texts.length} sources, ${Object.keys(fields).length - stored} fields, ${stored} stored results; ${((performance.now() - t0) / 1e3).toFixed(1)} s`);
   process.exit(0);
 }

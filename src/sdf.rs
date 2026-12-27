@@ -38,6 +38,8 @@ pub struct SdfProvider {
     pub voxel: Option<f32>,
     /// the static distance never changes with the camera (a clipmap's every level holds the whole scene)
     pub fixed: bool,
+    /// the hash of what the static geometry is made of (`ClipPlan::hash_geometry`), if it was asked for
+    pub geometry: Option<blake3::Hash>,
 }
 
 pub type MoverSdf = (usize, Arc<dyn Fn(Vec3) -> f32 + Send + Sync>, Bounds);
@@ -78,6 +80,7 @@ pub async fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts, pace: &Pace) 
             mover_sdfs: vec![],
             voxel: None,
             fixed: true,
+            geometry: None,
         });
     };
     let path = root.join(spec.path);
@@ -253,6 +256,7 @@ pub struct ClipPlan {
     mesh_mats: Vec<[f32; 8]>,
     raster: Option<crate::raster::RasterData>,
     surface: Option<MeshSurface>,
+    geometry: Option<blake3::Hash>,
 }
 
 async fn clip_plan(
@@ -344,10 +348,32 @@ async fn clip_plan(
         mesh_mats,
         raster,
         surface,
+        geometry: None,
     }
 }
 
 impl ClipPlan {
+    /// Hashes what the static geometry is made of, for the names of what is computed from it (stored.rs): the fields'
+    /// `files` (field_asset.rs `paths` of `srcs`, named by their content), where they are placed, and the triangles.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub async fn hash_geometry(&mut self, files: &[String], pace: &Pace) {
+        let mut h = blake3::Hasher::new();
+        let mut file = files.iter();
+        for s in &self.srcs {
+            h.update(if crate::field_asset::has_triangles(s) { file.next().unwrap().as_bytes() } else { b"none" });
+        }
+        h.update(bytemuck::cast_slice(&[self.srcs.len() as u32, self.movers.len() as u32, self.inst_of.len() as u32]));
+        for (si, r, t) in &self.inst_of {
+            h.update(&(*si as u32).to_le_bytes());
+            h.update(bytemuck::cast_slice(&r.to_cols_array()));
+            h.update(bytemuck::cast_slice(&t.to_array()));
+        }
+        if let Some(s) = &self.surface {
+            s.hash(&mut h, pace).await;
+        }
+        self.geometry = Some(h.finalize());
+    }
+
     /// The provider, from the fields of `srcs` (in order; None: no triangles).
     pub fn finish(self, builds: Vec<Option<crate::fields::FieldBuild>>) -> SdfProvider {
         assert_eq!(builds.len(), self.srcs.len(), "one field per source");
@@ -398,6 +424,7 @@ impl ClipPlan {
             mover_sdfs,
             voxel: Some(h0),
             fixed: crate::clipmap::holds_world(h0, world),
+            geometry: self.geometry,
         }
     }
 }

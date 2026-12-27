@@ -202,7 +202,7 @@ function fetchEarly(url) {
   bytes.catch(() => {});   // asked for again by whoever needs it
   files.set(abs(url), bytes);
 }
-let pack = null;   // [the URL its files start with, the promise of {URL: bytes}]
+let pack = null;   // [the URL its files start with, the promise of {URL: bytes}, the base their paths are relative to]
 /// Fetch the files under `base`/`dir` that are packed in the one at `url` (their paths there are relative to `base`).
 function fetchPack(url, base, dir) {
   const files = fetch0(url, { signal: leaving.signal }).then(r => (r.ok ? r.arrayBuffer() : Promise.reject())).then(buf => {
@@ -215,8 +215,14 @@ function fetchPack(url, base, dir) {
     return out;
   });
   files.catch(() => {});   // without it each file is fetched by itself
-  pack = [abs(`${base}/${dir}`), files];
+  pack = [abs(`${base}/${dir}`), files, abs(`${base}/`)];
 }
+/// What the pack holds at `path` (src/stored.rs; deflated), if anything: no request is made for it.
+window.rcStored = async path => {
+  if (window.rcStore || !pack) return undefined;
+  const at = pack[2] + path, b = (await pack[1].catch(() => null))?.get(at);
+  return b && new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+};
 window.fetch = async (u, o) => {
   const s = abs(String(u?.url ?? u)), { signal } = leaving;
   const early = files.get(s) ?? (pack && s.startsWith(pack[0]) ? pack[1].then(m => m.get(s)) : undefined);
