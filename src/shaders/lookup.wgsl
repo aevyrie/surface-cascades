@@ -610,6 +610,9 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   return E;
 }
 
+// a bound on the longer axis of a rectangle's shadow cone for pixels (view.wgsl rect_axes) times the distance to it
+const RECT_AX: f32 = .5641896;
+fn rect_long(e1: vec3f, e2: vec3f) -> f32 { return RECT_AX * max(length(e1), length(e2)); }
 // Screen-tile shadow clearance (view.wgsl tile_main, tile_light_main): for a screen tile's pixels and a light, a proof
 // that every pixel's shadow march toward it returns exactly 1, so the pixels skip those marches, or else a stretch of
 // their rays where it holds, which their marches skip. A pixel's march returns
@@ -642,14 +645,15 @@ const TILE_ALL: f32 = 1e30;
 // D + rho] from pixel j's origin: pixel j's ray point at t = s D_j / D lies on the segment from its origin to X at
 // the fraction s / D, within rho (1 - s / D) of the axis point c + l s at the same fraction, and its cone's radius
 // there is tan_a_j t = (tan_a_j D_j) s / D, with tan_a_j D_j at most Kt. tend: the axis length (s) past which no
-// pixel's ray goes; fend: the fraction of D_j (the sun: the t) every pixel's ray reaches.
-struct TileAxis { l: vec3f, ok: bool, conv: bool, D: f32, Dn: f32, Dp: f32, T: f32, Kt: f32, tend: f32, fend: f32 }
+// pixel's ray goes; fend: the fraction of D_j (the sun: the t) every pixel's ray reaches. Kr: Kt with the longer axis of a
+// rectangle's cone, which its samples around the ray reach and the depth that blocks it must exceed.
+struct TileAxis { l: vec3f, ok: bool, conv: bool, D: f32, Dn: f32, Dp: f32, T: f32, Kt: f32, tend: f32, fend: f32, Kr: f32 }
 fn tile_axis(b: u32, c: vec3f, rho: f32, lift: f32) -> TileAxis {
-  let off = TileAxis(vec3f(0.), false, false, 0., 0., 0., 0., 0., 0., 0.);
+  let off = TileAxis(vec3f(0.), false, false, 0., 0., 0., 0., 0., 0., 0., 0.);
   if (b == 8u) {
     if (dot(frame.sun_col.xyz, frame.sun_col.xyz) <= 0.) { return off; }
     let l = normalize(frame.sun_dir.xyz);
-    return TileAxis(l, true, false, 0., 0., 0., frame.sun_ext.x, 0., sun_end(c, l, rho), sun_end(c, l, -rho));
+    return TileAxis(l, true, false, 0., 0., 0., frame.sun_ext.x, 0., sun_end(c, l, rho), sun_end(c, l, -rho), 0.);
   }
   if (b < 8u) {
     if (b >= min(frame.num_lights, MAX_LIGHTS)) { return off; }
@@ -658,7 +662,7 @@ fn tile_axis(b: u32, c: vec3f, rho: f32, lift: f32) -> TileAxis {
     let L = frame.light_pos_r[b]; let lv = L.xyz - c; let D = length(lv);
     let Dm = D - rho - lift; if (Dm <= L.w) { return off; }
     let sa = min(L.w / Dm, .999); let T = sa / sqrt(1. - sa * sa); let Dn = D - rho; let Dp = D + rho;
-    return TileAxis(lv / D, true, true, D, Dn, Dp, T, T * Dp, D * max(1. - L.w / Dp, .01 / max(Dn, 1e-3)), 1. - L.w / Dn);
+    return TileAxis(lv / D, true, true, D, Dn, Dp, T, T * Dp, D * max(1. - L.w / Dp, .01 / max(Dn, 1e-3)), 1. - L.w / Dn, T * Dp);
   }
   let i = b - 9u; if (i >= n_rects()) { return off; }
   // a pixel's cone slope is re sqrt(cos_j) / D_j (direct_light_m), cos_j = |l_j . a| / |a| within dl = 2 rho / (D - rho)
@@ -670,7 +674,7 @@ fn tile_axis(b: u32, c: vec3f, rho: f32, lift: f32) -> TileAxis {
   let Dn = D - rho; let Dp = D + rho; if (Dn <= re) { return off; }
   let dl = 2. * rho / Dn; let ca = abs(dot(l, a)) / la; let kc = re * sqrt(min(ca + dl, 1.));
   return TileAxis(l, true, true, D, Dn, Dp, kc / Dn, kc, D * (1. - min(re / (Dp * max(ca + dl, .1)), .5)),
-                  1. - min(re / (Dn * max(ca - dl, .1)), .5));
+                  1. - min(re / (Dn * max(ca - dl, .1)), .5), rect_long(e1, e2));
 }
 // The rate at which the radius r(s) = r0 + kap s about the axis point at s that holds every pixel's ray point and a
 // cone of slope m (times its t) about it grows with s: m for parallel rays; for converging ones the offset
@@ -678,16 +682,14 @@ fn tile_axis(b: u32, c: vec3f, rho: f32, lift: f32) -> TileAxis {
 // already scaled for the light's own cones: Kt, or a floor .004 times Dp).
 fn tile_kap(A: TileAxis, rho: f32, m: f32, mK: f32) -> f32 { return select(m, (mK - rho) / A.D, A.conv); }
 // Whether the moving objects that occlude (sdf_movers_solid) stay clear of every cone the tile's pixels march toward
-// light slot b, sub-cones included (each within TILE_MCONE times its pixel's cone slope, plus the slope floor .004, of
-// its ray): the axis is cone-marched on their distance alone, with the radius r(s) = rho + .01 + k s that holds every
+// light slot b (each within its longer axis, plus the slope floor .004, of its ray): the axis is cone-marched on their distance alone, with the radius r(s) = rho + .01 + k s that holds every
 // such cone (tile_kap; 1-Lipschitz: a distance D at an axis point clears it up to (D - r(s)) / (1 + k) further). Then a
 // pixel's march toward b reads the static field only (g_vis_stat), as a probe's does where light_vis proves its cones
 // clear: no moving object can enter its cones or occlude.
-const TILE_MCONE: f32 = 1.2;
 const TILE_MSTEPS: i32 = 12;
 fn tile_movers_clear(b: u32, c: vec3f, rho: f32, lift: f32) -> bool {
   let A = tile_axis(b, c, rho, lift); if (!A.ok) { return false; }
-  let k = tile_kap(A, rho, TILE_MCONE * A.T + .004, TILE_MCONE * A.Kt + .004 * A.Dp);
+  let k = tile_kap(A, rho, A.T + .004, A.Kr + .004 * A.Dp);
   var t = 0.; var clear = false;
   sdf_movers_solid = true;
   for (var s = 0; s < TILE_MSTEPS; s++) {
@@ -747,7 +749,7 @@ fn tile_light(b: u32, c: vec3f, rho: f32, lift: f32, B: array<vec4f, 4>) -> vec2
 }
 // Whether light slot b's march returns 0 for every ray of the tile: some axis point q(s) inside static solid at depth
 // dq has every pixel's ray point at that s (t_j = s D_j / D) at depth d0 >= dq - rho (1 - s / D) (the sun: dq - rho),
-// and its cone radius there is at most r = Kt s / D (the sun: T s), with slopes floored at .004. The march returns 0 at
+// and its cone's longer radius there is at most r = Kr s / D (the sun: T s), with slopes floored at .004. The march returns 0 at
 // the first solid sample deeper than its cone's radius; inside solid it steps less than max(r, .03) (more only from a
 // sample that deep), and outside it never steps past a point that deep. So the samples just before and after the point
 // are less than max(r, .03) apart, one of them within half that of it, at depth > d0 - max(r, .03) / 2, and its
@@ -758,7 +760,7 @@ fn tile_light(b: u32, c: vec3f, rho: f32, lift: f32, B: array<vec4f, 4>) -> vec2
 // starts inside solid skips (start_skip).
 fn tile_blocked(b: u32, c: vec3f, rho: f32, lift: f32, t0: f32) -> bool {
   let A = tile_axis(b, c, rho, lift); if (!A.ok) { return false; }
-  let T = max(A.T, .004); let K = max(A.Kt, .004 * A.Dp);
+  let K = max(A.Kr, .004 * A.Dp); let T = max(A.T, select(.004, K / max(A.Dn, 1e-6), A.conv));
   let ts = max(t0, start_skip(c));
   var t = select(ts, ts * A.D / max(A.Dn, 1e-6), A.conv); var runs = 0; var inside = false;
   for (var i = 0; i < TILE_BSTEPS; i++) {

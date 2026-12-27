@@ -587,7 +587,7 @@ fn px_lift() -> f32 { return g_bias + SH_LIFT; }
 // Direct light at the pixel's surface point, every light marched, recording its shadow factors (g_vis) for direct_spec:
 // where the direct pass doesn't run (DL_PASS). The shadow statistics (--vskip 256) count that pass's marches instead.
 fn direct_px(p: vec3f, n: vec3f) -> vec3f {
-  if (SH_COUNT && PRIMARY == 2u) { let w = u32(frame.res.x); _ = dl_march(vec2u(g_di % w, g_di / w), p, n, ALL_SLOTS, vu.dl.x, true); return vec3f(0.); }
+  if (SH_COUNT && PRIMARY == 2u) { let w = u32(frame.res.x); _ = dl_march(vec2u(g_di % w, g_di / w), p, n, ALL_SLOTS, vu.dl.x); return vec3f(0.); }
   g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false;
   return E;
 }
@@ -927,7 +927,7 @@ fn lit_sphere(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
   let lr = c - ro; let Dr = length(lr);
   return Lit(E, w, lr / Dr, max(Dr - R, .01), sin_a / sqrt(1. - sin_a * sin_a));
 }
-// rectangles: shadowed toward the centre, with the penumbra of a disc of the same solid angle: the rectangle's area seen
+// rectangles: shadowed toward the centre, with a penumbra of the rectangle's solid angle (tan_a; its axes: rect_axes): its area seen
 // at angle cos = |l . a| / |a| (radius re sqrt(cos), re the radius of a disc of its area). A rectangle seen edge-on is a
 // thin sliver in its own plane; a disc of its full area would reach past that plane, where the surface around the
 // rectangle (a ceiling) would read as an occluder. The cone stops where its rim is still re above the rectangle's
@@ -940,15 +940,204 @@ fn lit_rect(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
   let clear = min(re / max(ca, .1), .5 * D);
   return Lit(frame.rects[4u * i + 3u].xyz, f, l, D - clear, re * sqrt(ca) / D);
 }
+// The pixels' shadow cone. Probes and ray hits, whose light is read a cell away, take lookup.wgsl's dl_cone; this one
+// steps along the ray as that one does, and joins a ray's occluders by their sides instead of bounding their sum.
+// The light's half axes over its distance, seen from the ray's start: those of a rectangle, whose penumbra is longer one way than
+// the other (rect_axes; 0: round, tan_a).
+var<private> g_ax: array<vec3f, 2>;
+// the share of the disc that a straight edge at x (in radii) covers
+fn edge_cover(x: f32) -> f32 { return 1. - smoothstep(-1., 1., x); }
+// Several occluders on one ray. C: what covers the disc so far, xy the open side's direction weighted by cover, z the cover.
+// Another one covers c, open toward g; c0: the cover that remained between the two, which they share (they may be one
+// occluder). The lesser one's rest adds nothing on the greater one's side, its share of what is open across it,
+// and as much as fits opposite it.
+fn cover_add(C: vec3f, g: vec2f, c: f32, c0: f32) -> vec3f {
+  let b = g / max(length(g), 1e-6); let cs = dot(C.xy / max(length(C.xy), 1e-6), b);
+  let hi = max(C.z, c); let lo = max(min(C.z, c) - c0, 0.); let ind = lo * (1. - hi);
+  return vec3f(C.xy + b * c, hi + select(mix(ind, min(lo, 1. - hi), -cs), ind * (1. - cs), cs > 0.));
+}
+const DL_SPLIT: f32 = .02;   // the cover that must be given back after a lit-side minimum for it to count as an occluder of its own
+// The disc's visible share past every occluder the ray meets. Each covers a share of the disc on one side of it: a solid run
+// by its silhouette (dl_escape), whose nearest exits also give the open side, and one the ray passes by its closest
+// approach, whose side the distances at the rim give (4 more samples, taken only once a second occluder is met or this one is left behind).
+// cover_add joins them by their sides.
+fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
+  var res = 1.; var vis = 1.; var t = select(.01, sk.y, .01 >= sk.x && .01 < sk.y);
+  var C = vec3f(0.);                                                              // the occluders seen (cover_add)
+  var xc = 1.; var x_p = 1.; var tm = t;                                          // the lit-side minimum tracked, its t
+  var xs = 1.;                                                                    // the widest opening since the last occluder
+  let tan_a = max(tan_a_in, .004);
+  let legacy = (VSKIP & 32u) != 0u;
+  let ax = vec2f(length(g_ax[0]), length(g_ax[1])); let rect = min(ax.x, ax.y) > .004;
+  let deep = select(tan_a, max(ax.x, ax.y), rect);                                // the depth that blocks the whole light, over t
+  var dyn = vec2f(select(-1e9, 1e9, g_sh_static)); var t_e = 0.;                  // 1e9: never read (g_sh_static)
+  var t_p = t; var d_p = 1.;                                                      // previous sample (t, distance)
+  var t_in = -1.;                                                                 // entry crossing of the current solid run
+  var sp = vec3f(1., 0., -1.);                                                    // the field's level stretch (march_level)
+  var d = 0.; var solid = false; var inside = false;                              // the last sample: its distance, an occluder's, inside it
+  var n = 0;                                                                      // samples taken
+  // the run's escape: the next tap (-1: none, the ray's samples), their number, the cross-sections' t, the distance
+  // of the moving objects at the section's centre, the direction's distance at the rim, the exits
+  var tap = -1; var taps = 0; var tc = vec2f(0.); var dyn_m = 1e9; var dr = 0.; var ex = vec4f(0.);
+  var e0 = 0.; var en = vec4f(0.);                                                // the depth at the centre, the exits by it
+  // taps around a lit-side minimum instead (lit): its cover, the distances at the rim; done: it was the ray's last
+  var lit = false; var done = false; var pc = 0.; var ri = vec4f(0.);
+  if (SH_COUNT) { g_sh_stat.w += 1.; }
+  loop {
+    let mt = tap < 0;
+    // a tap: k = -1 the section's centre, then per direction j the rim (k even) and r / 2 (odd), l off the ray
+    let k = tap % 9 - 1; let j = k >> 1u; let tt = select(tc.x, tc.y, tap >= 9);
+    let odd = (j & 1) == 1; let r = tt * select(tan_a, select(ax.x, ax.y, odd), rect);
+    let half = (k & 1) == 1; let l = select(select(r, .5 * r, half), 0., k < 0);
+    var q = ro + rd * select(tt, t, mt);
+    if (!mt) {
+      let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(rd.y) > .9);
+      let e1 = normalize(cross(rd, up)); let e2 = cross(rd, e1);
+      q += select(select(e1, e2, odd), select(g_ax[0] / max(ax.x, 1e-6), g_ax[1] / max(ax.y, 1e-6), odd), rect) * select(l, -l, j >= 2);
+    }
+    let L = march_level(q, ro, rd, t, mt, &sp);
+    var ds = 1e9; if (!g_sh_dyn && (mt || k >= 0 || !lit)) { ds = march_static(q, L); }
+    // the moving objects only where the bound their last distance gives (lb) doesn't keep them farther
+    var lb = select(dyn_m - l, dyn.x - (t - t_e), mt); if (select(k < 0 && !g_sh_static, legacy, mt)) { lb = -1e9; }
+    let near = lb <= ds; var dy = vec2f(1e9, -1e9);
+    if (near) { dy = march_dyn(q, L); if (SH_COUNT) { g_sh_stat.y += 1.; } }
+    if (mt) {
+      if (SH_COUNT) { g_sh_stat.x += 1.; }
+      if (near) { dyn = dy; t_e = t; }
+      var h = vec2f(ds, -1e9);                                                    // id irrelevant (never a light)
+      if (near && dy.x <= ds) { h = dy; }                                         // dynamic is (or may be) nearest
+      else if (legacy || (static_lights() && ds < max(.01, res * tan_a * t))) { h.y = march_static_id(q, L, ds); if (SH_COUNT) { g_sh_stat.z += 1.; } }
+      d = h.x;
+      solid = h.y == -1e9 || !is_direct_light(h.y);
+      inside = solid && d < .001;
+      if (inside) {
+        // inside a solid run: the whole cone is blocked once a point is deeper than its radius
+        if (-d >= deep * t) {
+          let sl = march_skip(L);
+          if (n == 0 && t < sl && sl < tmax) { t = sl; t_p = t; n++; continue; }   // out of the margin it starts in
+          return 0.;
+        }
+        if (t_in < 0.) { t_in = mix(t_p, t, clamp(d_p / max(d_p - d, 1e-6), 0., 1.)); xc = 1.; }
+        t_p = t; d_p = d;
+        t += max(-d, clamp(.25 * tan_a * t, .01, SH_WALL));
+      }
+      // a solid run ends, at this open sample or at the ray's end: its escape
+      if (t_in >= 0. && (!inside || t >= tmax)) {
+        let t_out = select(mix(t_p, t, clamp(-d_p / max(max(d, 0.) - d_p, 1e-6), 0., 1.)), t_p, inside);
+        tc = mix(vec2f(t_in), vec2f(t_out), vec2f(.25, .75)); taps = select(9, 18, tc.y - tc.x > .002);
+        ex = vec4f(0.); en = vec4f(0.); dyn_m = 1e9; tap = 0; lit = false;
+        continue;
+      }
+    } else {
+      let dt = min(ds, dy.x);
+      if (k < 0) { dyn_m = dy.x; e0 = max(-dt, 1e-5); }
+      else {
+        let on = vec4i(j) == vec4i(0, 1, 2, 3);
+        if (lit) { ri = select(ri, vec4f(dt), on); }
+        if (!half) { dr = dt; }
+        if (half || dt < .001) {
+          var e = 2.; var f = 2.;
+          if (half) {
+            let open = dt >= .001;
+            e = max(select(1. - dr / r, .5 - dt / r, open), 1e-4);
+            f = clamp(select(.5 - .5 * dt / (dr - dt), .5 * e0 / (e0 + dt), open), 1e-4, e);
+          }
+          ex = max(ex, select(vec4f(0.), vec4f(e), on)); en = max(en, select(vec4f(0.), vec4f(f), on));
+        }
+      }
+      // the next tap: no r / 2 where the rim is solid or around a minimum
+      tap++;
+      if (tap % 9 > 0 && (tap % 9) % 2 == 0 && (lit || dr < .001)) { tap++; }
+      if (tap % 9 == 0) { dyn_m = 1e9; }
+      if (tap < taps) { continue; }
+      tap = -1;
+      if (lit) { C = cover_add(C, vec2f(ri.x - ri.z, ri.y - ri.w), pc, edge_cover(xs)); xs = x_p; }
+      else {
+        let v = dl_escape(en, ex); vis = min(vis, v); let w = select(1. / en, vec4f(0.), en >= vec4f(1.));
+        C = cover_add(C, vec2f(w.x - w.z, w.y - w.w), 1. - v, edge_cover(xs)); xs = 0.;
+      }
+      if (!inside && !lit) {
+        if (vis <= 0.) { return 0.; }
+        t_in = -1.; xc = -1.; x_p = 0.;
+      }
+    }
+    if (!inside) {
+      if (solid && (mt || !lit)) {
+        let x = d / (tan_a * t); res = min(res, x);
+        // an occluder: a minimum of x below 1 that x then rises from by more than DL_SPLIT of cover
+        if (xc < 0.) { xs = max(xs, x); if (x < x_p) { xc = x; tm = t; } }
+        else if (x < xc) { xc = x; tm = t; }
+        else if (xc < 1. && edge_cover(xc) - edge_cover(x) > DL_SPLIT) {
+          pc = edge_cover(xc); tc = vec2f(tm); xc = -1.; x_p = x;
+          taps = 9; ex = vec4f(0.); dyn_m = 1e9; tap = select(0, 1, g_sh_static); lit = true;
+          continue;
+        }
+        x_p = x;
+      } else { d = max(d, .01); }
+      t_p = t; d_p = d;
+      var st = max(clamp(d, clamp(.5 * tan_a * t, .002, SH_WALL), .5), (SH_LIP * d - tan_a * t) / (1. + tan_a));
+      if (legacy) { st = clamp(d, .002, .5); }
+      t += st;
+      // across sk every sample keeps the cone's radius: none of them could change res, vis or C, unless a
+      // minimum below 1 is being tracked (it may end at one of them)
+      if (t >= sk.x && t < sk.y && (xc >= 1. || xc < 0.)) { t = sk.y; xs = 1.; x_p = 1.; }
+    }
+    if (t >= tmax) {
+      // the last minimum: on its own it is res
+      if (!done && C.z > 0. && t_in < 0. && xc >= 0. && xc < 1.) {
+        pc = edge_cover(xc); tc = vec2f(tm); done = true;
+        taps = 9; ex = vec4f(0.); dyn_m = 1e9; tap = select(0, 1, g_sh_static); lit = true;
+        continue;
+      }
+      return min(min(smoothstep(-1., 1., res), vis), 1. - C.z);
+    }
+    n++; if (n >= 128) { break; }
+  }
+  return 0.;
+}
+// A run's escape: the visible fraction of the cone's disc around a solid run of the ray, the share outside the run's silhouette
+// seen along the ray. Lateral exits from the ray, in units of the cone's radius, are found in 4 directions 90 degrees
+// apart in the cross-sections at both ends of the run, and each direction keeps the farther of the two (the
+// silhouette of a run through a tilted slab spans both ends). Per cross-section a direction first samples the cone's
+// rim (distance r): solid there counts as no exit within r. Otherwise one more sample at r/2 brackets the exit, which
+// lies where the line between the distances at the bracket's ends crosses 0 (n; from the centre's depth, one sample
+// per cross-section) and no farther than an open sample's position minus its distance (x). A straight edge at distance
+// e, at angle a from the nearest direction, is met at e / cos a and e / sin a by that direction and its better
+// neighbour, so e = 1 / sqrt(1/l1^2 + 1/l2^2) from the two; the neighbour counts by 1/l2^2 - 1 instead, which is 0 at
+// the rim, where its exit is lost: the share has no step there. The disc is open beyond e (smoothstep(-1, 1, -e)).
+// The far edge of a bar narrower than the disc adds the share beyond it: from the opposite direction, and as the edge
+// turns toward the neighbour (q: 0 along the nearest direction, 1 halfway between the two), from the one opposite that
+// too, both of which it must then leave open. It takes the exits x: a cross-section through a solid's corner leaves it
+// on the far side as well, where the silhouette goes on, and x puts such an exit farther out than n does.
+// Ids are not read (an emitter in the cross-section counts as occluder). n, x: the largest exit per direction (units
+// of the cone's radius r; 1 or more: none within the disc's rim).
+fn dl_escape(n: vec4f, x: vec4f) -> f32 {
+  // 1 / exit per direction (0: no exit within the rim)
+  let w = select(1. / n, vec4f(0.), n >= vec4f(1.)); let z = select(1. / x, vec4f(0.), x >= vec4f(1.));
+  var jb = 0; for (var j = 1; j < 4; j++) { if (w[j] > w[jb]) { jb = j; } }
+  let a = w[jb]; if (a <= 0.) { return 0.; }
+  let nx = (jb + 1) % 4; let pv = (jb + 3) % 4; let b = max(w[nx], w[pv]);
+  var v = smoothstep(-1., 1., -inverseSqrt(a * a + max(b * b - 1., 0.)));
+  let o = z[(jb + 2) % 4];
+  if (o > 0.) {
+    let q = b * b / (a * a); let m = select(z[nx], z[pv], w[nx] >= w[pv]); let g = max(m * m - 1., 0.);
+    v += smoothstep(-1., 1., -inverseSqrt(o * o + q * g)) * mix(1., min(g, 1.), q);
+  }
+  return min(v, 1.);
+}
+// The shadow cone's axes toward a rectangle (g_ax): its edges seen along l from distance D, halved and scaled by 2 / sqrt(pi) so that
+// the ellipse they span has its area. (lookup.wgsl rect_long bounds the longer one.)
+fn rect_axes(e1: vec3f, e2: vec3f, l: vec3f, D: f32) {
+  g_ax[0] = (e1 - l * dot(e1, l)) * (RECT_AX / D); g_ax[1] = (e2 - l * dot(e2, l)) * (RECT_AX / D);
+}
 // A marched pixel's lights, those of mask (dl_main), into g_dl_f: every light's factor times its plane share, 8 bits each; returns the
 // lights that reach p. A light proved blocked (for the pixel's whole tile, tile_light_main, or by the probes,
 // vis_blocked) keeps factor 0; one proved clear for the whole tile has its plane share. The weak ones of the rest
 // take the probes'. A light is weak whose unshadowed irradiance at the pixel is at most weak_share / N of that of
 // all N lights reaching it (proved blocked or not, so that no proof's edge shows): together at most that share of it, so
 // the probes' coarser shadow can move it by no more than that (the shadow quality setting's DL_WEAK). The rest are
-// marched: one loop over the lights and each one's cones (soft_shadow: the main cone, then the sub-cones of a split),
-// one cone per pass, so all share one call site of the march and a lane that splits marches its sub-cones while the
-// others march their next lights' cones. Proofs are read before the loop, so no lane sits out a cone. A march skips
+// marched in one loop, a light a pass, so all share one call site of the march. Proofs are read before the loop, so no
+// lane sits out a cone. A march skips
 // the stretch the tile's proof covered, and reads the static field only where the tile's cones toward the light are
 // proved clear of moving objects.
 var<private> g_dl_f: Words;
@@ -973,7 +1162,7 @@ fn dl_skip(tk: u32, i: u32) -> vec2f {   // the stretch of light i's rays that t
   return vec2f(dot(hist[tk + TILE_SKIP + i / 4u], c), dot(hist[tk + TILE_SKIP + SLOT_WORDS + i / 4u], c));
 }
 fn dl_clear(sk: vec2f, tmax: f32) -> bool { return sk.x <= .01 && sk.y >= tmax; }
-fn dl_march(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32, split: bool) -> u32 {
+fn dl_march(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32) -> u32 {
   if (frame.direct == 0u) { return 0u; }
   let lift = px_lift(); let ro = p + n * lift;
   // the tile's proofs hold for origins in its ball: all of the grid's, and most of a refined cell's
@@ -1006,41 +1195,17 @@ fn dl_march(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32, split: bo
       dl_put(i, factor(f, i) * plane_share(lift, L.tmax, n, L.l, L.tan_a));
     }
   }
-  // the marches: light i's cone j (-1 main, 0-3 sub-cones; -2: the next light)
-  var i = 0u; var L = Lit(); var hz = 1.; var j = -2; var sk = vec2f(0.); var ssk = vec2f(0.); var t0 = .01; var acc = 0.;
-  var e1 = vec3f(0.); var e2 = vec3f(0.);
-  loop {
-    if (j == -2) {
-      if (todo == 0u) { break; }
-      i = firstTrailingBit(todo); todo &= todo - 1u;
-      L = dl_lit(i, p, n, ro); hz = plane_share(lift, L.tmax, n, L.l, L.tan_a);
-      sk = vec2f(0.); if (proved) { sk = dl_skip(tk, i); }
-      g_sh_static = (tm.y & (1u << i)) != 0u;
-      j = -1; t0 = .01; acc = 0.;
+  // the marches
+  for (; todo != 0u; todo &= todo - 1u) {
+    let i = firstTrailingBit(todo); let L = dl_lit(i, p, n, ro);
+    var sk = vec2f(0.); if (proved) { sk = dl_skip(tk, i); }
+    g_sh_static = (tm.y & (1u << i)) != 0u;
+    g_ax[0] = vec3f(0.); g_ax[1] = vec3f(0.);
+    if (i >= 9u) {
+      let b = 4u * (i - 9u); let e1 = frame.rects[b + 1u].xyz; let e2 = frame.rects[b + 2u].xyz;
+      rect_axes(e1, e2, L.l, length(frame.rects[b].xyz + .5 * (e1 + e2) - ro));
     }
-    var dj = L.l; var tj = L.tan_a;
-    if (j >= 0) {
-      let a = 6.2831853 * f32(j) / 4.;
-      dj = normalize(L.l + (e1 * cos(a) + e2 * sin(a)) * (.49 * L.tan_a)); tj = .675 * L.tan_a;
-    }
-    g_sub_k = select(0., .49 * L.tan_a + max(.675 * L.tan_a, .004), j < 0);
-    let c = soft_shadow_cone(ro, dj, L.tmax, tj, t0, select(ssk, sk, j < 0));
-    g_sub_k = 0.;
-    var sh = -1.;
-    if (j < 0) {
-      // the bounds on the disc's visible share, or the split (lookup.wgsl direct_light_m)
-      ssk = g_sub_sk; let lo = min(max(1. - c.y, 0.), c.x);
-      if (!split || c.x <= 0. || c.x >= 1. || c.x - lo <= SH_GAP) { sh = .5 * (c.x + lo); }
-      else {
-        let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(L.l.y) > .9);
-        e1 = normalize(cross(L.l, up)); e2 = cross(L.l, e1);
-        t0 = max(.01, .8 * c.z); j = 0;
-      }
-    } else {
-      acc += c.x; j++;
-      if (j == 4) { sh = acc / 4.; }
-    }
-    if (sh >= 0.) { dl_put(i, min(sh, hz)); j = -2; }
+    dl_put(i, min(dl_cone(ro, L.l, L.tmax, L.tan_a, sk), plane_share(lift, L.tmax, n, L.l, L.tan_a)));
   }
   g_sh_static = false;
   return known;
@@ -1074,7 +1239,7 @@ fn dl_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) wid
       let i = firstTrailingBit(b); let f = dl_corner_fac(C, i); if (f >= 0.) { dl_put(i, f); known |= 1u << i; }
     }
   }
-  known |= dl_march(px, hit.p, hit.n, mask, select(vu.dl.x, 0., refine), !refine);
+  known |= dl_march(px, hit.p, hit.n, mask, select(vu.dl.x, 0., refine));
   dl_store(k, known);
 }
 fn dl_store(k: vec2u, known: u32) {

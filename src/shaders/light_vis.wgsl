@@ -87,7 +87,7 @@ fn vis_test(P: vec3f, rho: f32, i: u32) -> bool {
     c = frame.rects[j].xyz + .5 * (e1 + e2); D = length(c - P); l = (c - P) / max(D, 1e-6);
     // the largest `clear` of a point in the ball (direct_light: re / max(|cos|, .1), at most half its distance)
     let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
-    tan_c = re / max(D - rho, 1e-6);
+    tan_c = rect_long(e1, e2) / max(D - rho, 1e-6);   // pixels read the proof too
     R = min(re / max(abs(dot(l, a)) / la - rho / max(D, 1e-6), .1), .5 * (D + rho));
   }
   if (D <= rho + R + .05) { return false; }
