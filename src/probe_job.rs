@@ -80,9 +80,8 @@ pub struct Order {
     pub moved: Vec<MovedPose>,
     pub cam: [f32; 3],
     pub r: f32,
-    pub rr: u32,
-    pub rate: f32,
-    pub vis: u32,
+    /// (Lod::schedule)
+    pub marked: bool,
     pub budget: u64,
     /// the stamp of the first frame its lists can run in, and how many frames of them (0: LOD off, only the rings)
     pub stamp: u32,
@@ -109,9 +108,9 @@ pub struct Batch {
     pub cam: [f32; 3],
     pub r: f32,
     pub lists: Vec<LodWork>,
-    /// per entry its active probes: how many, and which (`Order::track`: level-local index, far)
+    /// per entry its active probes: how many, and which (`Order::track`: level-local index)
     pub n_act: Vec<u32>,
-    pub active: Vec<Vec<(u32, bool)>>,
+    pub active: Vec<Vec<u32>>,
     /// when the frame it was made from was
     pub asked: Option<Instant>,
     /// from the job's start to its end (ms; in slices, the time between them included)
@@ -308,7 +307,7 @@ impl State {
             lap(3);
             for i in 0..o.lists {
                 lod.ahead = o.lists - 1 - i;
-                lists.push(lod.schedule(o.rr, o.rate, o.vis, &self.bases, Some(o.budget), pace).await);
+                lists.push(lod.schedule(o.marked, &self.bases, Some(o.budget), pace).await);
             }
             lap(4);
         }
@@ -319,7 +318,7 @@ impl State {
             r: o.r,
             lists,
             n_act: lod.grids.iter().map(|g| g.n_act as u32).collect(),
-            active: if o.track { (0..lod.grids.len()).map(|i| lod.active(i).collect()).collect() } else { vec![] },
+            active: if o.track { (0..lod.grids.len()).map(|i| lod.active(i).to_vec()).collect() } else { vec![] },
             asked: Some(o.asked),
             ms: t0.elapsed().as_secs_f64() * 1e3,
             parts,
@@ -442,9 +441,7 @@ pub mod tests {
             moved: vec![pose(0.0), pose(0.1)],
             cam: [0.0; 3],
             r: 10.0,
-            rr: 1,
-            rate: 2.0,
-            vis: 8,
+            marked: true,
             budget: 200,
             stamp,
             lists,

@@ -5,13 +5,13 @@
 // mover = 1: o_pos is the mover link buffer (8 vec4 per probe, slot 0 = world pos, w = mover), drawn in col.rgb at
 // size col.w, skipping probes of inactive movers (colour: MOVER_PROBE_COLOR in viewer.rs)
 // age = 1: colour by update age instead (o_age, per global probe from `base`: bits 0-9 frames since the last update,
-// 10 active, 11 far; for movers `base` holds that state word itself)
+// 10 active; for movers `base` holds that state word itself)
 struct OvParams { n: u32, mover: u32, base: u32, age: u32, col: vec4f }
 @group(1) @binding(3) var<uniform> ov: OvParams;
 @group(1) @binding(4) var<storage, read> o_age: array<u32>;
 
 // Scheduler view: white on the frame a probe updates, then yellow -> red -> magenta -> blue over 64 frames (log
-// scale); dimmed when far (LOD far rate), dark grey when inactive (outside the LOD range: not updated at all).
+// scale); dark grey when inactive (outside the LOD range: not updated at all).
 fn age_col(s: u32) -> vec3f {
   if ((s & 1024u) == 0u) { return vec3f(.12); }
   let a = f32(s & 1023u);
@@ -22,7 +22,7 @@ fn age_col(s: u32) -> vec3f {
     let x = t * 3.; let i = min(u32(x), 2u);
     c = mix(k[i], k[i + 1u], x - f32(i));
   }
-  return select(c, c * .5, (s & 2048u) != 0u);
+  return c;
 }
 
 @compute @workgroup_size(64)

@@ -304,7 +304,7 @@ struct CascUniform {
 }
 
 /// The frame's cascade updates (cascade.wgsl `Wave`): segments over whole workgroups, by dependency wave, each a level
-/// entry's slices, sub-units or wake list (every probe in a full update).
+/// entry's slices, sub-units, directions or wake list (every probe in a full update).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct WaveUniform {
@@ -312,7 +312,7 @@ struct WaveUniform {
     n: [u32; 4],
     /// the slices' claims' first word in `work`
     m: [u32; 4],
-    seg: [[CascUniform; 3]; MAXLV],
+    seg: [[CascUniform; 4]; MAXLV],
 }
 
 /// Most workgroups of a dispatch of rays (cascades, near field, mover cascade) that may each leave a hit: more run in chunks
@@ -472,16 +472,14 @@ impl WakeLayout {
     }
 }
 
-/// LOD settings for one frame (settings lod/lodR/lodRR/lodRate/lodHit + camera position).
+/// LOD settings for one frame (settings lod/lodPx/lodVis/lodHit + camera position).
 pub struct LodParams {
     pub on: bool,
     pub cam: [f32; 3],
     pub r: f32,
-    pub rr: u32,
-    pub rate: f32,
     pub hit_c0: bool,
-    /// probes reaching no visible pixel update this many times slower (0 = every active probe at full rate)
-    pub vis: u32,
+    /// the shaders mark the probes they read and the slices that changed (lod.rs, contribution and change)
+    pub marks: bool,
     /// record which probes update (probe-age overlay)
     pub track_age: bool,
     /// the probe updates' work this frame, in cascade texels (GI_QUALITY)
@@ -855,11 +853,12 @@ impl Solver {
         let irr = storage_zeroed(device, "probe data", (n_total + n_mv) as u64 * 5 * 16);
         // radiance: rgba16f (common.wgsl rad_pack)
         let rad = storage_zeroed(device, "rad all", rad_base as u64 * 8);
-        // LOD: per-frame work list (slices, then sub-units of slices not due, then irradiance and near-field entries),
+        // LOD: per-frame work list (slices, then sub-units of slices not due, then the sweep's directions, at most
+        // lod.rs SWEEP_DIRS per probe, then irradiance and near-field entries),
         // then the wake lists and counters (cascade.wgsl), then the slices' claims, the cascade
         // dispatches' scratch (a chunk's) and their hit list
         let wake_lay = {
-            let at = (n_units as u64 + rad_base as u64 / crate::lod::SUB_TEXELS as u64 + 2 * n_total as u64 + 16) as u32;
+            let at = (n_units as u64 + rad_base as u64 / crate::lod::SUB_TEXELS as u64 + 10 * n_total as u64 + 16) as u32;
             let hdr = nl as u32 + 2;
             let stride = n_units + 2 * n_total;
             WakeLayout { at, hdr, lists: WAKE_SLOTS * hdr, stride, n_units, n_total, nl: nl as u32 }
@@ -1301,9 +1300,7 @@ impl Solver {
             moved: if lists > 0 { self.trails.take() } else { vec![] },
             cam: lp.cam,
             r: lp.r.max(0.25),
-            rr: lp.rr,
-            rate: lp.rate.max(1.0),
-            vis: lp.vis,
+            marked: lp.marks,
             // (the movers' probes were given their texels first)
             budget: (lp.work as u64).saturating_sub(self.movers.due),
             stamp: self.turns.hand(left, lists),
@@ -1479,18 +1476,18 @@ impl Solver {
         self.at += 1;
         self.cpu_ms.push(("list again", again as u32 as f64));
         uploads.write_buffer(&self.work, 0, bytemuck::cast_slice(&w.list));
-        self.write_waves(uploads, Some((&w.seg, &w.sub, if lp.vis > 0 { &w.wake[..] } else { &[] })));
+        self.write_waves(uploads, Some((&w, lp.marks)));
         let iu = IrrUniform { list: [w.irr.0, w.irr.1, 1, 0], near: [near_base, 0, 0, 0] };
         uploads.write_buffer(&self.irr_u, 0, bytemuck::bytes_of(&iu));
         let iu = IrrUniform { list: [w.near.0, w.near_irr, 1, 0], near: [near_base, 0, 0, 0] };
         uploads.write_buffer(&self.irr_u_near, 0, bytemuck::bytes_of(&iu));
         uploads.write_buffer(&self.near_u, 0, bytemuck::cast_slice(&[w.near.0, w.near.1, near_base, 0]));
         // w: the stamp shaders write into `need` this frame (0 = don't mark)
-        let stamp = if lp.vis > 0 { self.turns.stamp as f32 } else { 0.0 };
+        let stamp = if lp.marks { self.turns.stamp as f32 } else { 0.0 };
         self.lod_u = [[cam[0], cam[1], cam[2], r], [1.0, 0.25, lp.hit_c0 as u32 as f32, stamp]];
         // the wake slot this frame runs (cascade.wgsl: stamp % WAKE_SLOTS), its lists and counters for the passes
         // that read them
-        let wake = (lp.vis > 0).then(|| self.turns.stamp % WAKE_SLOTS);
+        let wake = lp.marks.then(|| self.turns.stamp % WAKE_SLOTS);
         if let Some(slot) = wake {
             let wl = self.wake_lay;
             let (lists, nl) = (wl.list(slot), wl.nl);
@@ -1501,16 +1498,18 @@ impl Solver {
             uploads.write_buffer(&self.irr_u_wake_near, 0, bytemuck::bytes_of(&iu));
             uploads.write_buffer(&self.wake_args_u, 0, bytemuck::cast_slice(&[wl.counter(slot, nl), 0, 0, 0]));
         }
-        self.need_rb.want = lp.vis > 0;
+        self.need_rb.want = lp.marks;
         uploads.write_buffer(&self.need_bits_u, 4, bytemuck::cast_slice(&[self.newest.saturating_sub(crate::lod::HOLD), self.newest]));
         self.lod_stats = (0..nl).map(|i| [self.cascades[i].info.n, self.batch.n_act.get(i).copied().unwrap_or(0), w.seg[i].1]).collect();
         if std::env::var_os("LOD_DEBUG").is_some() {
             eprintln!("LOD texels {} work {} of {} wake {:?} cam {:?} R {r} stats {:?} sub {:?} irr {:?} near {:?}", w.texels, w.work, lp.work, w.wake, cam, self.lod_stats, w.sub.iter().map(|s| s.1).collect::<Vec<_>>(), w.irr, w.near);
         }
         if lp.track_age {
-            for (i, &(o, n)) in w.seg.iter().enumerate() {
-                for &e in &w.list[o as usize..(o + n) as usize] {
-                    self.age_last[(self.bases[i] + (e >> 2) / crate::lod::units_per_probe(self.cascades[i].info.r)) as usize] = self.age_frame;
+            for (i, (&(o, n), &(od, nd, _))) in w.seg.iter().zip(&w.dirs).enumerate() {
+                for (o, n, per) in [(o, n, crate::lod::units_per_probe(self.cascades[i].info.r)), (od, nd, crate::lod::DIRS)] {
+                    for &e in &w.list[o as usize..(o + n) as usize] {
+                        self.age_last[(self.bases[i] + (e >> 2) / per) as usize] = self.age_frame;
+                    }
                 }
             }
         }
@@ -1522,10 +1521,9 @@ impl Solver {
     }
 
     /// The frame's segments and dispatches: per wave its entries, each segment over whole workgroups, as many
-    /// invocations as its texels (`seg`: the LOD work list's per-entry (offset, slices) and (offset, sub-units), and the
-    /// most slices each entry's wake list runs, if they run; None: every probe). A wake list's length is known on the GPU
+    /// invocations as its texels (`work`: the LOD work list, and whether the wake lists run; None: every probe). A wake list's length is known on the GPU
     /// alone: the workgroups past it end at once.
-    fn write_waves(&mut self, uploads: &mut crate::gpu_util::Uploads, seg: Option<(&[(u32, u32)], &[(u32, u32)], &[u32])>) {
+    fn write_waves(&mut self, uploads: &mut crate::gpu_util::Uploads, work: Option<(&crate::lod::LodWork, bool)>) {
         let sub_t = crate::lod::SUB_TEXELS;
         let mut u = WaveUniform::zeroed();
         u.n = [0, self.wake_lay.at, self.wake_lay.stride, self.wake_lay.hdr];
@@ -1537,16 +1535,18 @@ impl Solver {
             for &i in wv {
                 let c = &self.cascades[i];
                 let ut = crate::lod::unit_texels(c.info.r);
-                let parts = match seg {
-                    Some((seg, sub, wake)) => {
+                let parts = match work {
+                    Some((w, wakes)) => {
+                        let (seg, sub, dirs) = (&w.seg, &w.sub, w.dirs[i]);
+                        let wake = if wakes { &w.wake[..] } else { &[] };
                         let grant = wake.get(i).map_or(0, |&w| w.min(c.info.n * crate::lod::units_per_probe(c.info.r)));
-                        [(seg[i].1 * ut, [seg[i].0, seg[i].1, 1, 0]), (sub[i].1 * sub_t, [sub[i].0, sub[i].1, 1, sub_t]), (grant * ut, [0, grant, 2, 0])]
+                        [(seg[i].1 * ut, [seg[i].0, seg[i].1, 1, 0]), (sub[i].1 * sub_t, [sub[i].0, sub[i].1, 1, sub_t]), (dirs.1 * dirs.2, [dirs.0, dirs.1, 1, dirs.2]), (grant * ut, [0, grant, 2, 0])]
                     }
-                    None => [(c.info.n * c.info.r * c.info.r, [0; 4]), (0, [0; 4]), (0, [0; 4])],
+                    None => [(c.info.n * c.info.r * c.info.r, [0; 4]), (0, [0; 4]), (0, [0; 4]), (0, [0; 4])],
                 };
                 for (texels, list) in parts {
                     if texels > 0 {
-                        u.seg[u.n[0] as usize / 3][u.n[0] as usize % 3] = CascUniform { wg0: groups, list, ..c.u };
+                        u.seg[u.n[0] as usize / 4][u.n[0] as usize % 4] = CascUniform { wg0: groups, list, ..c.u };
                         u.n[0] += 1;
                         groups += texels.div_ceil(64);
                     }
@@ -1578,15 +1578,14 @@ impl Solver {
     /// after `prepare`, also while the cascades are frozen).
     pub fn upload_age(&mut self, uploads: &mut crate::gpu_util::Uploads) {
         const ACTIVE: u32 = 1 << 10;
-        const FAR: u32 = 1 << 11;
         let now = self.age_frame;
         let mut st: Vec<u32> = self.age_last.iter().map(|&l| (now - l).min(1023)).collect();
         match self.plan {
             Plan::Full { .. } => st.iter_mut().for_each(|s| *s |= ACTIVE),
             Plan::Lod { .. } => {
                 for (&b, act) in self.bases.iter().zip(&self.batch.active) {
-                    for &(k, far) in act {
-                        st[(b + k) as usize] |= ACTIVE | if far { FAR } else { 0 };
+                    for &k in act {
+                        st[(b + k) as usize] |= ACTIVE;
                     }
                 }
             }

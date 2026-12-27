@@ -24,20 +24,16 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
 - **Merge:** where a ray escapes its interval, each of its 8 trilinear parents is reached through the short seam
   from the ray's end to the parent ray's start. A blocked seam (the parent's ray starts behind an occluder) takes
   the occluder's shaded radiance instead; the blocked seams of a texel share one hit.
-- **Contribution scheduling** (`lodVis` V, 4 by default): shaders stamp the probes they read for visible
-  pixels, and the probes read at those probes' hits (one bounce deep); the stamps are read back a few frames later
-  and spread to linker parents. Probes with no recent stamp update V times slower (at most every 32 frames),
-  bounce-only probes V/4 times slower, and a probe that becomes needed again updates next, ahead of the periodic refresh. Probes are
-  scheduled in slices of directions (at most 64 directions each, at least 2ⁱ slices per level-i probe); each frame refreshes the same slice of every probe of a level, so neighbouring probes never differ
-  in age. A slice whose luminance changed by more than 0.2% of its slice share, or that read probes changed since its
-  last update, queues itself on the GPU for its next frame within 4 (the latency target), with no readback in between;
-  other slices keep their level's rate. The periods count ticks of each level entry's own clock, which ticks when the
-  entry's due slices have run. The probe updates do a fixed amount of work per frame (the GI quality setting
-  `giQuality`: 2^17 cascade texels at high, the default; 3·2^15 at medium; 2^16 at low); under load the periods stretch, a
-  set runs in parts over several frames, spread evenly over space, and the queued slices run as far as the budget goes. Lights, movers, animation and bounce feedback all reach the scheduler this way.
-  The cornell light step reaches 90% in 2 frames (16 with level periods alone). At V = 4
-the gate's 400-frame images match V = 0 (mean relL1 .1889 vs .1885) at about half the cascade cost on the
-gi-showcase rooms; a 90° camera turn still reaches 90% in 2 frames.
+- **Scheduling.** The probe updates do a fixed amount of work per frame (the GI quality setting `giQuality`: 2^17 cascade
+  texels at high, the default; 3·2^15 at medium; 2^16 at low). Every active probe updates at one pace, by a sweep over
+  the 16 directions of a level-0 map: one direction after the other, and for each the texels inside it of every active
+  probe, coarse levels to fine, so light found by a coarse ray reaches the finest level in the same step. At a lower
+  quality a sweep takes more frames. Ahead of the sweep run what changed: texels a moving object reaches, and slices of
+  directions (at most 64 each) whose luminance changed by more than 0.2% of their share or that read probes changed
+  since their last update. Those queue themselves on the GPU for a frame within the next 4, with no readback in between.
+- **Contribution** (`lodVis`): shaders stamp the probes they read for visible pixels, and the probes read at those probes'
+  hits (one bounce deep); the stamps are read back a few frames later and spread to linker parents. A probe that is
+  stamped again after a while without updates next, ahead of the sweep.
 - **Irradiance** is integrated per probe from cascade 0 (cosine irradiance about the probe normal + L1 SH for
   arbitrary normals). Pixels interpolate nearby probes with normal-similarity and plane weights.
 - **Near field.** The pixel is cascade −1 over [0, start_1): level 1's merged radiance as if nothing were nearer
@@ -122,7 +118,7 @@ split, drag the divider / diff). Y: diff relative / absolute. , and .: diff scal
 the reference converge with moving objects). V: GI on/off (off: direct light only). T: temporal reuse on/off. B: bounce. L: moving lights.
 D: direct lights. A: temporal antialiasing (orbit mode; in fly mode A moves). F: freeze GI. R: reflections (high, medium, off). N: near field. M: near-trace rays (1–16). K: primary rays
 exact / sdf. G: debug view (shaded, irradiance, lighting, direct, specular, probe normals, probe count, normals,
-near-field occlusion). P or 1–5: probe overlay (mover probes in magenta). [ ]: exposure. O: LOD. J: LOD rate.
+near-field occlusion). P or 1–5: probe overlay (mover probes in magenta). [ ]: exposure. O: LOD.
 U: mover probes. I: camera preset (rooms). H: HUD. F12: screenshot. Esc: quit.
 
 **Temporal reuse** (T, `history`): off renders every frame from scratch: no cascade blend. Temporal antialiasing (A, `taa`) is separate: it only antialiases the final image. On: `temporal` is the cascade blend factor.
@@ -169,8 +165,8 @@ outside the queue. `gpuq status` shows the holders, the queue and recent kills.
 
 Overrides: `--temporal`, `--history 0|1`, `--probes`, `--debug 0-8`, `--bounce 0|1`,
 `--light 0|1`, `--near 0|1|2`, `--near-rays n`, `--contact-detail high|medium` (the near trace's points per frame: 256,000, the default; 113,800), `--primary exact|sdf`,
-`--clip-voxel m`, `--clip-levels n`, `--clip-mb n` (the clipmap brick cache's memory cap, MB), `--mesh-voxel m`, `--sdf-movers clip|direct`, `--lod 0|1`, `--lod-r m`, `--lod-rr k`, `--lod-rate b`, `--lod-hit c0`,
-`--lod-px px` (6: level i is active out to where its spacing projects to px pixels), `--gi-quality high|medium|low` (the probe updates' GPU ms per frame: 6, 4, 3), `--shadow-quality high|low|reference|1-8` (direct-light shadows traced on a pixel grid of stride 4, the default; 8; or 1, every pixel; or the stride given; the other pixels take their grid cell's corners' on the same surface), `--lod-vis v` (contribution scheduling, 4; 0 = off), `--flare 0|1` (lens glare, on), `--flare-i k` (glare strength, 1), `--flare-blades n` (iris blades, 3), `--taa 0|1` (on),
+`--clip-voxel m`, `--clip-levels n`, `--clip-mb n` (the clipmap brick cache's memory cap, MB), `--mesh-voxel m`, `--sdf-movers clip|direct`, `--lod 0|1`, `--lod-r m`, `--lod-hit c0`,
+`--lod-px px` (6: level i is active out to where its spacing projects to px pixels), `--gi-quality high|medium|low` (the probe updates' GPU ms per frame: 6, 4, 3), `--shadow-quality high|low|reference|1-8` (direct-light shadows traced on a pixel grid of stride 4, the default; 8; or 1, every pixel; or the stride given; the other pixels take their grid cell's corners' on the same surface), `--lod-vis 0|1` (contribution scheduling, on), `--flare 0|1` (lens glare, on), `--flare-i k` (glare strength, 1), `--flare-blades n` (iris blades, 3), `--taa 0|1` (on),
 `--movers 0|1`, `--mover-contact x`, `--textures 0|1` (on: base-colour textures on primary pixels; off: each material's mean albedo, which the GI uses either way), `--target x,y,z` (holds the camera there: a glTF scene's animated camera and presets don't move it), `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
 `--view rc|reference|split|diff`, `--diff rel|abs`, `--diff-scale f`, `--split 0..1`, `--freeze-time ms`,
 `--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-jitter 0|1` (1: sample positions uniform over each pixel, a box

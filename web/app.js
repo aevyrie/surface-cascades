@@ -96,7 +96,7 @@ const init = () => ready ??= (async () => {
   wasm = g;
 })();
 // The parameters that leave the recorded pipelines the ones a scene needs, whatever their value: its own and the panel's settings.
-const SAME = new Set(('scene ui cam room textures gi direct bounce light expo flare flareI flareBlades flareFireflies taa lod lodPx lodRR lodRate '
+const SAME = new Set(('scene ui cam room textures gi direct bounce light expo flare flareI flareBlades flareFireflies taa lod lodPx '
   + 'lodHit shadowQuality contactDetail giQuality history temporal near nearRays movers freezeCascades freeze diff diffScale split '
   + 'probes probeAge hud').split(' '));
 // The others change the view's shaders (the slowest to compile: the recorded ones would only delay them) unless they are as recorded.
@@ -307,8 +307,6 @@ function buildControls(cat, st) {
     toggle('Temporal antialiasing', 'taa');
     toggle('Camera-relative LOD', 'lod');
     range('LOD footprint', 'lodPx', 2, 24, 0.5, v => v.toFixed(1) + ' px');
-    choice('LOD far rate', 'lodRR', [['0', 'Every frame'], ['2', '1/2'], ['4', '1/4'], ['8', '1/8']]);
-    choice('LOD level rate', 'lodRate', [['1', 'Every frame'], ['1.5', '1.5^i'], ['2', '2^i'], ['3', '3^i']]);
     choice('LOD hit bounce', 'lodHit', [['lod', 'Finest active level'], ['c0', 'Cascade 0 (stale far)']]);
     choice('Shadow quality', 'shadowQuality', [['high', 'High'], ['low', 'Low'], ['reference', 'Reference']], 'Direct-light shadows are traced on a pixel grid (high: 1 pixel in 16, low: 1 in 64; reference: every pixel), the other pixels taking their grid neighbours\' on the same surface; along sharp shadow edges every pixel is traced.');
     choice('Contact detail', 'contactDetail', [['high', 'High'], ['medium', 'Medium']], 'Points per frame at which nearby geometry is traced for contact shadows. Medium: fewer, and softer contact shadows.');

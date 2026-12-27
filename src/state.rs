@@ -49,13 +49,11 @@ pub struct FrameState {
     pub near_lv: u32,
     /// primary visibility: 0 exact scene_static ∪ scene_dynamic, 1 SDF provider trace, 2 mesh raster G-buffer
     pub primary: u32,
-    /// camera-relative LOD (settings lod/lodPx/lodRR/lodRate/lodHit)
+    /// camera-relative LOD (settings lod/lodPx/lodVis/lodHit)
     pub lod: bool,
     /// level-0 range (m): where s0 projects to lodPx pixels (level i: R·2^i)
     pub lod_r: f32,
-    pub lod_rr: u32,
-    pub lod_vis: u32,
-    pub lod_rate: f32,
+    pub lod_vis: bool,
     /// the probe updates' work per frame, in cascade texels (setting giQuality, solver.rs GI_QUALITY)
     pub gi_work: u32,
     /// the clipmap brick cache's memory cap, MB (setting clipMB; None: the start's, `--clip-mb`)
