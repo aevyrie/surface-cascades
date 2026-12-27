@@ -402,6 +402,10 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, queue: Res<RenderQueue
         }
         return;
     }
+    // the frame that made the solver prepared nothing for it: its uniforms are still zero
+    if !gi.solver.prepared() {
+        return;
+    }
     let gi = &mut *gi;
     let _entered = gi.gpu.enter();
     let t0 = Instant::now();

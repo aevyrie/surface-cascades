@@ -1661,6 +1661,11 @@ impl Solver {
         u.static_lights[2] = (self.vis_dyn_time || self.vis_untracked) as u32;
     }
 
+    /// Whether a frame has been prepared (its uniforms written: `vis_stamps`).
+    pub fn prepared(&self) -> bool {
+        self.vis_frame > 0
+    }
+
     /// Call after the frame's command buffers were submitted (maps the contribution-mark readback).
     pub fn after_submit(&mut self) {
         self.need_rb.after_submit();
