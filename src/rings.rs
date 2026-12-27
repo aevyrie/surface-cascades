@@ -90,6 +90,8 @@ struct SnapMemo(std::sync::RwLock<SnapCells>);
 struct SnapCells {
     far: bevy::platform::collections::HashMap<(u32, IVec3), [u64; 8]>,
     near: bevy::platform::collections::HashMap<(u32, IVec3), Option<(Vec3, Vec3)>>,
+    /// entries of which every probe is there (`FirstProbes`): their other cells have none
+    whole: Vec<usize>,
 }
 
 impl SnapCells {
@@ -125,6 +127,23 @@ enum Slots<'a> {
     Known(&'a [u32]),
 }
 
+/// The probes of the levels a start places first (`RingSet::snap_first`): per level its entry, and (cell, position, normal)
+/// of each.
+#[derive(Default, PartialEq)]
+pub struct FirstProbes(Vec<(usize, Vec<(IVec3, Vec3, Vec3)>)>);
+
+impl FirstProbes {
+    /// For `RingSet::first_from`: per level its entry and its probes' number, then all levels' probes, number by number.
+    pub fn bytes(&self) -> Vec<u8> {
+        let head = std::iter::once(self.0.len() as u32).chain(self.0.iter().flat_map(|(e, p)| [*e as u32, p.len() as u32]));
+        let words = |(a, p, n): &(IVec3, Vec3, Vec3)| [a.to_array().map(|x| x as u32), p.to_array().map(f32::to_bits), n.to_array().map(f32::to_bits)];
+        let probes = || self.0.iter().flat_map(|(_, p)| p.iter().map(words));
+        head.chain((0..9).flat_map(|i| probes().map(move |w| w[i / 3][i % 3]))).flat_map(u32::to_le_bytes).collect()
+    }
+}
+
+/// `FirstProbes` and the version of what snaps them, as SIZES (the test `first_probes_output`).
+const FIRST: &str = "first probes 1";
 /// `RingSet::sizes` and the version of the search that finds them. Any change to what `RingSet::sized` finds for the same
 /// inputs changes it (the test `sizes_output` holds a hash of one search's, so a change that does not fails).
 const SIZES: &str = "ring sizes 1";
@@ -258,9 +277,18 @@ impl Pending {
             *c != [0; 8]
         });
     }
+    fn all(&self) -> Vec<IVec3> {
+        let mut out = vec![];
+        self.chunks.iter().for_each(|(&k, &c)| Self::cells_of(k, c, &mut out));
+        out
+    }
     /// Takes out chunk k's cells.
     fn take(&mut self, k: [i32; 3], out: &mut Vec<IVec3>) {
-        let Some(c) = self.chunks.remove(&k) else { return };
+        if let Some(c) = self.chunks.remove(&k) {
+            Self::cells_of(k, c, out);
+        }
+    }
+    fn cells_of(k: [i32; 3], c: [u64; 8], out: &mut Vec<IVec3>) {
         let o = IVec3::from_array(k) * CHUNK;
         for (i, mut w) in c.into_iter().enumerate() {
             while w != 0 {
@@ -665,7 +693,8 @@ impl RingSet {
     pub fn new<S: Surface + ?Sized>(sdf: &S, bounds: &Bounds, cfg: &ProbeConfig, cam: Vec3, k: f32, view: Option<View>) -> Self {
         bevy::tasks::block_on(async {
             let mut rs = Self::build(sdf, bounds, cfg, cam, k, view, Slots::Estimate(usize::MAX, &SnapMemo::default()), &async || ()).await;
-            rs.place(sdf, cam, view, || false, &async || ()).await;
+            rs.open(sdf, &async || ()).await;
+            rs.place(sdf, cam, view, FirstProbes::default(), || false, &async || ()).await;
             rs
         })
     }
@@ -792,9 +821,8 @@ impl RingSet {
             .f32s(&[cam, eye, fw, rt, up].map(|v| v.to_array()).concat())
     }
 
-    /// Places probes as for a first camera, coarse levels first (`track`): the levels of FIRST_CELLS, then the rest until
-    /// `enough`; what is left is the job's (`RingJob`). `pause` is awaited between slices of the work.
-    pub async fn place<S: Surface + ?Sized>(&mut self, sdf: &S, cam: Vec3, view: Option<View>, enough: impl Fn() -> bool + Send + 'static, pause: &impl AsyncFn()) {
+    /// Finds the cells a first camera's placement has to snap (`place`).
+    pub async fn open<S: Surface + ?Sized>(&mut self, sdf: &S, pause: &impl AsyncFn()) {
         if self.single {
             return;
         }
@@ -804,13 +832,72 @@ impl RingSet {
             }
         }
         self.start_links();
-        let all = self.order.clone();
+    }
+
+    /// The levels a start places first, of those `open` found the cells of: the coarsest, FIRST_CELLS together.
+    fn first(&self) -> &[usize] {
         let mut n = 0;
-        let first = all.iter().take_while(|&&e| {
+        let first = self.order.iter().take_while(|&&e| {
             n += self.entries[e].pending.cells();
             n <= FIRST_CELLS
         });
-        self.order = all[..first.count().max(1)].to_vec();
+        &self.order[..first.count().max(1).min(self.order.len())]
+    }
+
+    /// The probes of the levels placed first, for `place`.
+    pub async fn snap_first<S: Surface + ?Sized>(&self, sdf: &S, pause: &impl AsyncFn()) -> FirstProbes {
+        crate::job::in_slices(pause, async |pace| {
+            let mut io = Io { pace, ..Io::alone() };
+            let mut levels = vec![];
+            for &e in self.first() {
+                let cells = self.entries[e].pending.all();
+                levels.push((e, self.snap_round(sdf, e, &cells, &mut io).await));
+            }
+            FirstProbes(levels)
+        })
+        .await
+    }
+
+    /// `snap_first`'s result for the same rings, from its bytes. None if they aren't the probes of such levels.
+    pub fn first_from(&self, b: &[u8]) -> Option<FirstProbes> {
+        let w: Vec<u32> = b.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let first = self.first();
+        let head = w.get(1..1 + 2 * first.len()).filter(|_| w[0] as usize == first.len())?;
+        let w = &w[1 + head.len()..];
+        let n = w.len() / 9;
+        let col = |i: usize, k: usize| w[i * n + k];
+        let v = |i: usize, k: usize| Vec3::from_array([0, 1, 2].map(|c| f32::from_bits(col(i + c, k))));
+        let mut at = 0;
+        let mut levels = vec![];
+        for (h, &e) in head.chunks_exact(2).zip(first) {
+            let (from, to) = (at, at + h[1] as usize);
+            if h[0] as usize != e || to > n {
+                return None;
+            }
+            levels.push((e, (from..to).map(|k| (IVec3::from_array([0, 1, 2].map(|c| col(c, k) as i32)), v(3, k), v(6, k))).collect()));
+            at = to;
+        }
+        (at == n && b.len() == 4 * (1 + head.len() + 9 * n)).then_some(FirstProbes(levels))
+    }
+
+    /// The name of `snap_first`'s result for rings of the sizes of this name (`sizes_name`).
+    pub fn first_name(sizes: &crate::stored::Name) -> crate::stored::Name {
+        crate::stored::Name::new(FIRST).hash(&sizes.finish()).u32s(&[FIRST_CELLS as u32])
+    }
+
+    /// Places probes as for a first camera, once `open`, coarse levels first (`track`): those of `first` (`snap_first`),
+    /// then the rest until `enough`; what is left is the job's (`RingJob`). `pause` is awaited between slices of the work.
+    pub async fn place<S: Surface + ?Sized>(&mut self, sdf: &S, cam: Vec3, view: Option<View>, first: FirstProbes, enough: impl Fn() -> bool + Send + 'static, pause: &impl AsyncFn()) {
+        if self.single {
+            return;
+        }
+        let now = self.first().to_vec();
+        for (e, probes) in first.0 {
+            let s = self.entries[e].grid.s.to_bits();
+            self.snapped.near.extend(probes.into_iter().map(|(a, p, n)| ((s, a), Some((p, n)))));
+            self.snapped.whole.push(e);
+        }
+        let all = std::mem::replace(&mut self.order, now);
         crate::job::in_slices(pause, async |pace| {
             let mut io = Io { pace, ..Io::alone() };
             self.track(sdf, cam, view, &mut io).await;
@@ -1362,6 +1449,7 @@ impl RingSet {
         // a cell near a surface: its probe if it was snapped before, else its distance
         let near = |a: IVec3| match self.snapped.get(s, a) {
             Some(r) => r.map(|r| (a, Ok(r))),
+            None if self.snapped.whole.contains(&e) => None,
             None => near_surface(sdf, &g, a).map(|d0| (a, Err(d0))),
         };
         let probe = |(a, c): (IVec3, Result<(Vec3, Vec3), f32>)| c.ok().or_else(|| snap_near(sdf, &g, &cfg, a, c.unwrap_err())).map(|(p, n)| (a, p, n));
@@ -1892,8 +1980,12 @@ mod tests {
         let bytes = found.sizes();
         let mut stored = sizes(&bytes).unwrap();
         assert_eq!(stored.sizes(), bytes);
+        // (`found` has the probes its search snapped)
         for rs in [&mut found, &mut stored] {
-            bevy::tasks::block_on(rs.place(&*sdf, v.eye, Some(v), || false, &none));
+            bevy::tasks::block_on(async {
+                rs.open(&*sdf, &none).await;
+                rs.place(&*sdf, v.eye, Some(v), FirstProbes::default(), || false, &none).await;
+            });
         }
         assert!(Mirror::of(&found) == Mirror::of(&stored));
         assert!(found.entries.iter().zip(&stored.entries).all(|(a, b)| a.is_view_limited() == b.is_view_limited() && a.dims == b.dims));
@@ -1924,6 +2016,40 @@ mod tests {
         ] {
             assert_ne!(base, other);
         }
+    }
+
+    /// Rings placed with stored first probes are those that snap them; the probes change only with FIRST, and with any
+    /// input their name.
+    #[test]
+    fn first_probes_output() {
+        let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| (p.y - 0.3).min(Vec3::new(p.x - 5.0, p.y - 0.5, p.z - 5.0).length() - 0.4));
+        let bounds = Bounds { min: Vec3::ZERO, size: Vec3::new(40.0, 4.0, 40.0) };
+        let cfg = ProbeConfig { s0: 0.25, levels: 3, ..Default::default() };
+        let v = View { eye: Vec3::new(5.0, 1.0, 5.0), fw: Vec3::X, rt: Vec3::Z, up: Vec3::Y, tan_h: 0.5, aspect: 1.6 };
+        let none = async || ();
+        let open = || {
+            bevy::tasks::block_on(async {
+                let mut rs = RingSet::build(&*sdf, &bounds, &cfg, v.eye, 32.0, Some(v), Slots::Estimate(usize::MAX, &SnapMemo::default()), &none).await;
+                rs.open(&*sdf, &none).await;
+                rs
+            })
+        };
+        let place = |mut rs: RingSet, first| {
+            bevy::tasks::block_on(rs.place(&*sdf, v.eye, Some(v), first, || false, &none));
+            rs
+        };
+        let bytes = bevy::tasks::block_on(open().snap_first(&*sdf, &none)).bytes();
+        let stored = open().first_from(&bytes).unwrap();
+        assert!(stored.0.iter().any(|l| !l.1.is_empty()));
+        assert_eq!(stored.bytes(), bytes);
+        assert!(Mirror::of(&place(open(), stored)) == Mirror::of(&place(open(), FirstProbes::default())));
+        for bad in [&bytes[..bytes.len() - 4], &bytes[..4], &[], &[bytes.clone(), vec![0; 36]].concat()] {
+            assert!(open().first_from(bad).is_none());
+        }
+        let got = blake3::hash(&bytes).to_hex()[..16].to_string();
+        assert_eq!(got, "0712526960a75ebc", "the first probes changed: change FIRST and this hash to {got}");
+        let name = |most| RingSet::first_name(&RingSet::sizes_name(&blake3::hash(b"geometry"), &bounds, &cfg, v.eye, 32.0, &v, most)).finish();
+        assert_ne!(name(4e6), name(5e6));
     }
 
     /// A window that moves snaps the cells it takes in as the whole grid does: after a move, the probes match a fresh

@@ -685,7 +685,7 @@ async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider
     let name = sdf.geometry.map(|g| rings::RingSet::sizes_name(&g, &scene.bounds, &scene.probes, view.eye, k, &view, max_bind));
     let mut rings = stored::or(
         "probe rings' sizes",
-        name,
+        name.clone(),
         async |b| rings::RingSet::of_sizes(&sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view), over, b, pause).await,
         async || rings::RingSet::sized(&sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view), over, pause).await,
         |r| r.sizes(),
@@ -698,7 +698,10 @@ async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider
     let ready = move || !whole && web::compiles_waiting() == 0;
     #[cfg(not(target_arch = "wasm32"))]
     let ready = move || !whole;
-    rings.place(&sdf.sdf, view.eye, Some(view), ready, pause).await;
+    rings.open(&sdf.sdf, pause).await;
+    let name = name.as_ref().map(rings::RingSet::first_name);
+    let first = stored::or("first probes", name, async |b| rings.first_from(b), async || rings.snap_first(&sdf.sdf, pause).await, |f| f.bytes()).await;
+    rings.place(&sdf.sdf, view.eye, Some(view), first, ready, pause).await;
     let build_ms = t0.elapsed().as_secs_f64() * 1e3;
     println!(
         "probe build {build_ms:.0} ms ({sized_ms:.0} to size it); {} ring stacks of {} levels (K {:.1} cells); probes per level: {:?}; slots {}",

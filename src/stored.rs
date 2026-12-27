@@ -28,8 +28,6 @@ impl Name {
         self.0.update(h.as_bytes());
         self
     }
-    /// (natively only the tests read it)
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub fn finish(&self) -> blake3::Hash {
         self.0.finalize()
     }
