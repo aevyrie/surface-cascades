@@ -790,8 +790,8 @@ fn dl_refined_at(t: u32) -> u32 {
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u; let g = dl_grid();
   return 2u * npx() + 5u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (g.x * g.y + t) + 1u;
 }
-// how many samples fit: DL_REFINE_MAX, in the room the grid leaves
-fn dl_room() -> u32 { let nq = quads(); let g = dl_grid(); return min(DL_REFINE_MAX, nq.x * nq.y - min(g.x * g.y, nq.x * nq.y)); }
+// how many samples fit after the grid: from stride 4 on, at least 2x2 for every cell (viewer.rs nfac)
+fn dl_room() -> u32 { let nq = quads(); let q4 = (vec2u(frame.res) + 3u) / 4u; let g = dl_grid(); let a = max(nq.x * nq.y, 5u * q4.x * q4.y); return a - min(g.x * g.y, a); }
 fn dl_side(q: u32) -> u32 { return (dl_stride() + q - 1u) / q; }   // a refined cell's samples along a side
 // The entry in the list plus 1 of px's cell if it is refined, else 0
 fn dl_refined(px: vec2u) -> u32 {
@@ -1218,7 +1218,7 @@ fn dl_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) wid
   var px = gid.xy * dl_stride(); var mask = ALL_SLOTS; var k = vec2u(0u);
   if (refine) {
     let t = 64u * wid.x + li; let room = dl_room();
-    var q = 1u; for (; q < (dl_stride() + 1u) / 2u; q++) { let m = dl_side(q); if (cells * m * m <= room) { break; } }
+    var q = 1u; for (; q < (dl_stride() + 1u) / 2u; q++) { let m = dl_side(q); if (cells * m * m <= min(room, DL_REFINE_MAX)) { break; } }
     if (t == 0u) { hist[dl_refined_at(0u) - 1u] = vec4f(f32(q), 0., 0., 0.); }
     let m = dl_side(q); let e = t / (m * m);
     if (e >= cells || (e + 1u) * m * m > room) { return; }
@@ -1253,9 +1253,10 @@ fn dl_store(k: vec2u, known: u32) {
 // whose own corners lie on different surfaces (a contact shadow along the crease can be thinner than a cell), where that
 // can make more than DL_EDGE_LUM of the light there, with those lights; dl_main then marches them at samples q pixels
 // apart in the listed cells (the other lights keep the corners' mean), and the fill takes such a cell's samples for its
-// corners. q is 1, every pixel, unless that takes more than DL_REFINE_MAX samples: then the least that fits, for every
-// listed cell alike, up to 2x2 samples a cell: a softer edge. So the cost is bounded at any resolution. (Cells that don't
-// fit even then, 32,768 in, stay as the grid gives them.)
+// corners. q is 1, every pixel, unless that takes more than DL_REFINE_MAX samples: then the least that doesn't, for every
+// listed cell alike, up to 2x2 samples a cell: a softer edge. Every listed cell gets those, however many there are: the
+// list is in the order the cells arrive, another one each frame, so leaving out its end would leave out other cells each
+// frame, and still shadows would flicker. The cost is bounded by the grid: at most four samples for each of its points.
 const DL_EDGE: f32 = .35;   // less over three cells is a penumbra the grid resolves
 const DL_EDGE_LUM: f32 = .03;
 const DL_REFINE_MAX: u32 = 131072u;
@@ -1308,8 +1309,8 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
   if (todo == 0u) { return; }
   let e = atomicAdd(&edges[0], 1u);
   atomicStore(&edges[4u + 2u * e], gid.y * g.x + gid.x); atomicStore(&edges[5u + 2u * e], todo);
-  // the workgroups for every pixel of the cells, or for all the room
-  atomicMax(&edges[1], (min((e + 1u) * s * s, dl_room()) + 63u) / 64u); atomicStore(&edges[2], 1u); atomicStore(&edges[3], 1u);
+  // the workgroups for every pixel of the cells, or DL_REFINE_MAX samples, or 2x2 samples a cell
+  atomicMax(&edges[1], (min(max(min((e + 1u) * s * s, DL_REFINE_MAX), 4u * (e + 1u)), dl_room()) + 63u) / 64u); atomicStore(&edges[2], 1u); atomicStore(&edges[3], 1u);
   let k = dl_fac_at(c0).y; var h = bitcast<vec4u>(hist[k]); h.z = e + 1u; hist[k] = bitcast<vec4f>(h);
 }
 // the light through them, dispatched over every pixel

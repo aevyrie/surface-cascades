@@ -452,9 +452,10 @@ impl ViewPasses {
         // view scratch (view.wgsl): direct irradiance and highlights (npx each), NEAR (3 per grid point:
         // near_grid, at most a quad each), tiles (TILE_N per 8x8 pixels),
         // quarter-rate reflections (2 per quad: spec_at), the marched pixels' shadow factors (dl_fac_at: 2 per grid
-        // pixel, the grid's stride at least 2) and in the room it leaves the refined samples' (dl_refined_at)
+        // pixel, the grid's stride at least 2) and in the room it leaves the refined samples' (dl_refined_at: 2 each, room
+        // for 2x2 in every cell from stride 4 on)
         let ntile = res.x.div_ceil(8) as u64 * res.y.div_ceil(8) as u64;
-        let nfac = 2 * res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
+        let nfac = 2 * nquad.max(5 * res.x.div_ceil(4) as u64 * res.y.div_ceil(4) as u64);
         let scratch = (2 * npx + 5 * nquad + TILE_N * ntile + nfac + 1) * 16;
         // one buffer and one binding (main.rs device_limits: the adapter's buffer sizes)
         let lim = device.limits();
