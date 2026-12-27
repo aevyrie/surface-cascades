@@ -39,7 +39,8 @@ const PAGES_KEY: &str = "surface-rc.pages";
 /// Layout of the file (its key/value data and texels): not part of the name
 const FORMAT: u32 = 5;
 /// Version of the bake's output: part of the name. Any change to what `build_field` writes for a source changes it
-/// (the test `bake_output` holds a hash of one bake's output, so a change that does not fails).
+/// (the test `bake_output` holds a hash of one bake's output: it fails for a change that shows in that bake). Never 13,
+/// which names files of another output.
 const BAKE: u32 = 12;
 
 /// Whether the source has a triangle (fields.rs build_field bakes nothing otherwise).
