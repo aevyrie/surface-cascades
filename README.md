@@ -303,7 +303,7 @@ step of `./web/dist.sh`; no GPU) writes each scene's pipelines (`pkg/scenes/<sce
 its baked fields in one file (`.fields`) by building the scene in the wasm on a stand-in for WebGPU. The renderer asks
 for its device, pipelines and files as it does without them, and is given those already under way. Behind a scene on the
 screen pipelines start one by one, so their shaders' parsing never holds up its frames for long. A page without
-recordings (`web/build.sh`), or with settings that may change a shader, makes and fetches them then. Picking another scene before
+recordings (`web/build.sh`), or with a setting that changes the view's shaders (reflections, debug views), makes and fetches them then. Picking another scene before
 the last has loaded ends that one's downloads, its CPU work and its compiles that haven't started.
 
 **Textures.** On the web up to three workers decode a scene's texture images and make their mips, where the images are
