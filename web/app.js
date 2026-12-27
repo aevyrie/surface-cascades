@@ -91,11 +91,12 @@ const init = () => ready ??= (async () => {
   textureWasm(js, module, take);
   wasm = g;
 })();
-// The parameters that leave the recorded pipelines the ones a scene needs: its own and the panel's settings, without refl,
-// debug, primary and view, which change the view's shaders (the slowest to compile: the recorded ones would only delay them).
+// The parameters that leave the recorded pipelines the ones a scene needs, whatever their value: its own and the panel's settings.
 const SAME = new Set(('scene ui cam room textures gi direct bounce light expo flare flareI flareBlades flareFireflies taa lod lodPx lodRR lodRate '
   + 'lodHit shadowQuality contactDetail giQuality history temporal near nearRays movers freezeCascades freeze diff diffScale split '
   + 'probes probeAge hud').split(' '));
+// The others change the view's shaders (the slowest to compile: the recorded ones would only delay them) unless they are as recorded.
+const RECORDED = { refl: 'high', debug: '', primary: 'exact', view: 'rc' };
 // the scene's file, its baked fields, and its pipelines unless a parameter may change them (early.js), ahead of load()
 function early() {
   const key = params.get('scene') ?? defaults.get('scene') ?? cat?.default;
@@ -103,7 +104,7 @@ function early() {
   const base = root.dataset.assetBase ?? '';
   if (file.endsWith('.glb')) {
     startScene('glbJson' in root.dataset ? null : `${base}/${file}`, base, `./pkg/scenes/${key}`, `?v=${V}`,
-      [...params.keys(), ...defaults.keys()].every(k => SAME.has(k)));
+      [...params, ...defaults].every(([k, v]) => SAME.has(k) || RECORDED[k] === v));
   }
 }
 // the wasm downloads and compiles while the browser finds the GPU (its first time takes seconds); load() reports a failure
