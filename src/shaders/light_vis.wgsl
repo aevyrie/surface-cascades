@@ -230,7 +230,7 @@ fn vq_add(m: u32, n: u32) -> u32 {
 
 // Probe k's position and normal: a world probe's (0 .. lvl.num.y), then a mover probe's at the mover's pose this frame.
 // ok false: a free ring slot (no normal: it keeps the words of the probe it last held, ring_reset.wgsl), or a mover
-// probe no hit reads (a mover switched off, a level it isn't read at, a buried probe). mv: its mover, -1 for the world's.
+// probe no hit reads (a mover switched off, a level finer than it is read at, a buried probe). mv: its mover, -1 for the world's.
 struct VisProbe { P: vec3f, nrm: vec3f, mv: i32, ok: bool }
 fn vis_point(k: i32) -> VisProbe {
   if (k < lvl.num.y) {
@@ -238,7 +238,7 @@ fn vis_point(k: i32) -> VisProbe {
     return VisProbe(g_pn[k].xyz, nrm, -1, dot(nrm, nrm) > 0.);
   }
   let i = k - lvl.num.y; let p = mv_loc(2 * i); let n = mv_loc(2 * i + 1); let m = i32(p.w + .5);
-  let ok = mu.a.y != 0u && mu.info[m].y != 0 && i32(n.w + .5) == mv_lv(m) && mv_dat(i, 0).w <= .5;
+  let ok = mu.a.y != 0u && mu.info[m].y != 0 && i32(n.w + .5) >= mv_lv(m) && mv_dat(i, 0).w <= .5;
   return VisProbe(mu.pos[m].xyz + mu.rot[m] * p.xyz, normalize(mu.rot[m] * n.xyz), m, ok);
 }
 // What probe k needs this frame:
@@ -283,7 +283,7 @@ fn vis_need(k: i32, q: VisProbe) -> VisNeed {
   let sd = g_need[vis_at(k, 2)];
   r.dyn = sd == F || (sd < max(frame.num_rects.w, 1u) && (turn || sd + VIS_PERIOD <= F)) || (!world && r.due);
   if (r.dyn && frame.num_rects.y != 0u) {
-    let s = select(mu.grid[max(q.mv, 0) * MAXML + mv_lv(max(q.mv, 0))].w, lvx.c[entry_of(min(k, lvl.num.y - 1))].x, world);
+    let s = select(mu.grid[max(q.mv, 0) * MAXML + i32(mv_loc(2 * max(k - lvl.num.y, 0) + 1).w + .5)].w, lvx.c[entry_of(min(k, lvl.num.y - 1))].x, world);
     for (var i = 0u; i < S_SLOTS; i++) { if ((frame.num_rects.y & (1u << i)) != 0u && !vis_unreached(q.P, 2. * s, i)) { r.dm |= 1u << i; } }
   }
   if (!r.due && r.cur && bodies_moved()) {

@@ -393,9 +393,9 @@ over the floor's probes) or inside static solid (snapped where a partition's end
 (every material black, such as a moving sphere light) gets no probes: its radiance is its emission.
 
 A point on a mover finds the mover, and so its probes, by the material id that the distance field gives there. A mover's
-whole field has one id, its first material's, and no other mover's or skinned body's is the same: a mover that shares its first
-material with one before it, or with a body, gets a copy of the material under an id of its own when the scene loads (`gltf_scene.rs`
-`own_materials`), so the lookup needs no test of place.
+whole field has one id, its first material's, and no other mover's or skinned body's is the same: a mover that shares
+its first material with one before it, or with a body, gets a copy of the material under an id of its own when the scene
+loads (`gltf_scene.rs` `own_materials`), so the lookup needs no test of place.
 
 A mover is read, by pixels and by ray hits on it, at one level: L, the world level whose range R·2ᴸ (Scheduling and
 time, for the mover's level-0 spacing) reaches the mover's bounding sphere, at most its top level. That is the
@@ -792,8 +792,9 @@ fallback reads them, so a hit out of view of the view-limited levels reads the c
 faces the hit's way (edges, undersides, small parts), a second pass
 weighs each probe by its trilinear weight alone, among those that see the hit: in front of the hit's surface plane,
 and the hit in front of the probe's, both within a quarter of the stack's base spacing (as the irradiance fallback),
-so never a probe across a wall. A hit on a rigid moving object takes the factors from the object's own probes, with
-the weights of their irradiance: the world's probes sit on the static surfaces, and their shadow says nothing of a
+so never a probe across a wall. A hit on a rigid moving object takes the factors from the object's own probes, the
+same way: the level the object is read at, then its coarser ones for the share that level leaves uncovered, with the weights
+of their irradiance, and where none faces the hit's way the second pass over the same levels: the world's probes sit on the static surfaces, and their shadow says nothing of a
 mover's surface (a sunlit card turning in a dark room lies in the shadow of every probe around it). A mover's probes
 move with it, so while it moves all the factors that hits read there are marched again, each probe's one frame in 4. Only where no probe
 covers it with a current cache does a hit march its lights.
