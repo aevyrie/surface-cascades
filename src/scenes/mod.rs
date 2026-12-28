@@ -220,7 +220,7 @@ pub const SCENES: &[(&str, &str, &str)] = &[
     ("house", "House (two storeys)", "assets/scenes/house.glb"),
     ("city", "City (400 m district)", "assets/scenes/city.glb"),
     ("zoo", "Zoo (test cases)", "assets/scenes/zoo.glb"),
-    ("character", "Character (skinned, walking)", "assets/scenes/character.glb"),
+    ("character", "Character (skinned robot)", "assets/scenes/character.glb"),
     ("street", "Japanese street (diorama by Michał Solarek)", "assets/scenes/street.glb"),
     ("street-night", "Japanese street at night (lanterns, windows)", "assets/scenes/street.glb#night"),
     ("inn", "Fantasy inn (diorama by sirsaugsage)", "assets/scenes/inn.glb"),
