@@ -597,7 +597,7 @@ fn direct_px(p: vec3f, n: vec3f) -> vec3f {
 }
 fn lambert(mat: Material) -> bool { return (mat.metal < .01 && mat.rough > .95 && !coated(mat)) || (VSKIP & 16u) != 0u; }
 // The lobe that a pixel traces: its coat's, else its own. Under a coat the pixel's own takes the probes' merged light untraced
-// (COAT_ONE), so a coated pixel costs one trace as any other, and the lights at any distance give it highlights: only with
+// (COAT_ONE; at quarter rate from its quads, as the coat: spec_half), so a coated pixel costs one trace as any other, and the lights at any distance give it highlights: only with
 // reflections at full are both traced.
 const COAT_ONE: bool = REFL_MED || REFL_HALF;
 fn traced_rough(mat: Material) -> f32 { if (coated(mat)) { return mat.coat_rough; } return mat.rough; }
@@ -635,12 +635,12 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   let V = -rd; let spec = !lambert(mat); var Ls = vec4f(0.);
   if (gi && spec) {
     let R = reflect(rd, n); let r = traced_rough(mat);
-    if (REFL_HALF) { Ls = spec_half(pn, n, R, r); } else { Ls = spec_radiance(pn, n, R, r); }
+    if (REFL_HALF) { Ls = spec_half(pn, n, R, r, mat); } else { Ls = spec_radiance(pn, n, R, r); }
   }
   // under a coat that is the coat's lobe (Lc; ct, cm: its g_lobe_t, g_lobe_m), and the pixel's own follows
   let Lc = Ls; let ct = g_lobe_t; let cm = g_lobe_m;
   if (coated(mat) && gi && spec) {
-    if (COAT_ONE) { Ls = lobe_radiance(pn, n, reflect(rd, n), mat.rough, false); } else { Ls = spec_radiance(pn, n, reflect(rd, n), mat.rough); }
+    if (REFL_HALF) { Ls = g_base; g_lobe_m = g_base_m; } else if (COAT_ONE) { Ls = lobe_radiance(pn, n, reflect(rd, n), mat.rough, false); } else { Ls = spec_radiance(pn, n, reflect(rd, n), mat.rough); }
   }
   let bm = g_lobe_m;
   var E = vec3f(0.);
@@ -672,11 +672,18 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
 // (as near_from_grid: offset from its tangent plane and distance within its pixel footprint, normals within about 25
 // degrees) with its roughness within REFL_HALF_DR; where none does, the lobe's merged light from its own point, untraced.
 const REFL_HALF_DR: f32 = .05;
+// A coated pixel's own lobe (COATS), blurry and untraced, goes with it: in a block of one entry a quad after the others,
+// its radiance and roughness (-1: no coat), interpolated by the same weights over the coated points alone.
+fn spec_base_at(q: u32) -> u32 { let nq = quads(); return spec_at(nq.x * nq.y) + q; }
+fn quad_words() -> u32 { return select(5u, 6u, COATS); }   // entries a quad: NEAR's 3, these 2, the coated ones' 1
+var<private> g_base: vec4f;     // the lobe under the pixel's coat, as lobe_radiance gives it
+var<private> g_base_m: f32;     // and its g_lobe_m
 fn spec_at(q: u32) -> u32 {
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u;
   return 2u * npx() + 3u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * q;
 }
-fn spec_half(pn: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
+fn spec_half(pn: vec3f, n: vec3f, R: vec3f, rough: f32, mat: Material) -> vec4f {
+  let coat = coated(mat); g_base = vec4f(0.); g_base_m = 0.; var base = vec3f(0.);
   let w = u32(frame.res.x); let s = vec2f(f32(g_di % w), f32(g_di / w)) * .5;
   let q0 = vec2i(floor(s)); let f = s - vec2f(q0); let nq = vec2i(quads());
   let fp = 2. * length(pn - frame.eye.xyz) * frame.tan_h / frame.res.y;
@@ -691,10 +698,20 @@ fn spec_half(pn: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
     if (abs(dot(dp, n)) > 1.5 * fp + .01 || length(dp) > 6. * fp + .03 || dot(unpack_n(s1.w), n) < .9) { continue; }
     let s0 = hist[k];
     if (abs(s0.w - rough) > REFL_HALF_DR) { continue; }
+    if (coat) {
+      let b = hist[spec_base_at(u32(q.y * nq.x + q.x))]; if (abs(b.w - mat.rough) > REFL_HALF_DR) { continue; }
+      base += wb * b.rgb;
+    }
     acc += wb * s0.rgb; ws += wb;
   }
-  if (ws > 0.) { return vec4f(acc / ws, 0.); }
-  return spec_radiance(pn, n, R, rough);
+  if (ws > 0.) { g_base = vec4f(base / ws, 0.); return vec4f(acc / ws, 0.); }
+  // (both of a coated pixel's lobes through one call: GPU compilers inline every call)
+  var L = vec4f(0.);
+  for (var j = select(1, 0, coat); j < 2; j++) {
+    if (coat && j == 1) { g_base = L; g_base_m = g_lobe_m; }
+    L = spec_radiance(pn, n, R, select(mat.rough, rough, j == 1));
+  }
+  return L;
 }
 @compute @workgroup_size(8, 8)
 fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
@@ -711,8 +728,10 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
   let mat = surf_mat(hit.p, hit.id); let rough = traced_rough(mat);
   if (lambert(mat)) { return; }
   let pn = hit.p + hit.n * frame.bias;
-  let R = reflect(rd, hit.n); let L = lobe_radiance(pn, hit.n, R, rough, true); var E = vec3f(0.);
-  if (L.a > 0. || g_lobe_m > 0.) {
+  let R = reflect(rd, hit.n); var Lb = vec4f(0.); var bm = 0.;
+  if (coated(mat)) { Lb = lobe_radiance(pn, hit.n, R, mat.rough, false); bm = g_lobe_m; }   // (the lobe under the coat)
+  let L = lobe_radiance(pn, hit.n, R, rough, true); var E = vec3f(0.);
+  if (L.a > 0. || g_lobe_m > 0. || Lb.a > 0. || bm > 0.) {
     E = irr_at(pn, hit.n, false, MV_FIND);
     // (what no probe gives, the near trace's grid point there has, on the same surface: near_trace)
     if (g_pf_miss > 0. && vu.near.x == 1u) {
@@ -721,7 +740,9 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
   hist[k] = vec4f(spec_mix(L, E), rough);
-  let g = gid.y * nq.x + gid.x; let at = 3u * g; var w = vec4f(0.); var i = 0u;
+  let g = gid.y * nq.x + gid.x;
+  if (COATS) { g_lobe_m = bm; hist[spec_base_at(g)] = vec4f(spec_mix(Lb, E), select(-1., mat.rough, coated(mat))); }
+  let at = 3u * g; var w = vec4f(0.); var i = 0u;
   for (var j = 0; j < 2; j++) {
     let h = g_lobe_h[j]; if (h.w <= 0.) { continue; }
     w[2u * i] = h.w * (1. - L.a); w[2u * i + 1u] = h.dq; i++; hits[at + i] = vec4f(h.q, pack_n(R));
@@ -822,7 +843,7 @@ fn dl_fac_at(px: vec2u) -> vec2u {
   let s = dl_stride(); let w = u32(frame.res.x);
   if (s == 1u) { return vec2u(0u, npx()) + px.y * w + px.x; }
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u; let r = px / s;
-  let k = 2u * npx() + 5u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (r.y * ((w + s - 1u) / s) + r.x);
+  let k = 2u * npx() + quad_words() * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (r.y * ((w + s - 1u) / s) + r.x);
   return vec2u(k, k + 1u);
 }
 // The refined samples (dl_main), after the grid's entries: sample t's two entries, laid out as the grid's. The
@@ -830,7 +851,7 @@ fn dl_fac_at(px: vec2u) -> vec2u {
 fn dl_grid() -> vec2u { return (vec2u(frame.res) + dl_stride() - 1u) / dl_stride(); }
 fn dl_refined_at(t: u32) -> u32 {
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u; let g = dl_grid();
-  return 2u * npx() + 5u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (g.x * g.y + t) + 1u;
+  return 2u * npx() + quad_words() * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (g.x * g.y + t) + 1u;
 }
 // how many samples fit after the grid: from stride 4 on, at least 2x2 for every cell (viewer.rs nfac)
 fn dl_room() -> u32 { let nq = quads(); let q4 = (vec2u(frame.res) + 3u) / 4u; let g = dl_grid(); let a = max(nq.x * nq.y, 5u * q4.x * q4.y); return a - min(g.x * g.y, a); }
