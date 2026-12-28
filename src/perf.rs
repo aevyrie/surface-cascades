@@ -199,12 +199,12 @@ impl GpuTimer {
     }
 
     /// The whole frame's timestamp `i` (0 start, 1 end), written by an empty pass: timestamps outside passes are not in
-    /// WebGPU.
+    /// WebGPU. The end is the pass's own: a pass may begin while the ones before it still run.
     fn frame_stamp(&self, enc: &mut wgpu::CommandEncoder, i: u32) {
         let Some(query_set) = self.qs.get(self.cur) else { return };
         enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("frame timestamp"),
-            timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set, beginning_of_pass_write_index: Some(i), end_of_pass_write_index: None }),
+            timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set, beginning_of_pass_write_index: (i == 0).then_some(i), end_of_pass_write_index: (i == 1).then_some(i) }),
         });
     }
 
