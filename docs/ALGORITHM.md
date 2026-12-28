@@ -269,7 +269,8 @@ picture thus starts from the coarse levels and the fine ones fill in. Scripted r
 so they are the same on any machine.
 The first camera is reached the same way (`RingSet::place`). Before the first frame come the coarsest levels, as many as
 have 32768 cells near a surface together, which the web page has stored with the scene's fields for a scene as it opens (src/stored.rs);
-the web build then goes on with the others for as long as pipelines wait to compile, as nothing could be drawn sooner. The job does the rest.
+the web build then goes on with the others for as long as pipelines wait to compile, as nothing could be drawn sooner. The job does the rest,
+also while pipelines still compile, so the first lit frame has the finer probes where the compile leaves time; that frame traces them all.
 Each level's slots are a cache over the cells it has snapped: a cell takes a free slot, and with none free the slot
 of the resident ranked last if that ranks after it, by distance outside the view frustum (0 inside), then from the
 eye. An evicted cell stays known and takes a slot back when the view brings it up the ranking. Each (stack, level) pair thus holds about (2K)² × surface density

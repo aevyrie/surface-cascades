@@ -298,9 +298,9 @@ fn prepare_gi(
     };
     let t_prepare = Instant::now();
     let _entered = gi.gpu.enter();
-    // web: the frame's own view pipelines first (a changed setting may need new ones). While any compile, nothing of
-    // the renderer's is prepared or encoded (run_gi), so no work prepared for a pass is lost: a scene's first frames
-    // show its G-buffer in even light (viewer.rs encode_start), later ones are held by the page (web/pipelines.js).
+    // web: the frame's own view pipelines first (a changed setting may need new ones). While any compile, none
+    // of the renderer's passes is encoded (run_gi): a scene's first frames show its G-buffer in even light (viewer.rs
+    // encode_start) while its probes are placed, later ones are held by the page (web/pipelines.js).
     #[cfg(target_arch = "wasm32")]
     {
         let gi = &mut *gi;
@@ -316,6 +316,11 @@ fn prepare_gi(
                 gi.view.prepare_raster(&mut gi.uploads, f, Vec2::ZERO);
                 gi.uploads.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&frame_uniform(&gi.solver, f)));
                 gi.have_image = true;
+                // the probes go on being placed: the first lit frame traces them all, however many
+                if !f.freeze {
+                    gi.solver.follow_rings(f.eye.to_array(), Some(ring_view(f)), u32::MAX, false);
+                    gi.solver.prepare(wdev, &mut gi.uploads, f.bounce, f.light_on, &lod_params(f, false), false);
+                }
             }
             return;
         }
@@ -353,8 +358,7 @@ fn prepare_gi(
     }
     let cpu_us = budgeted.then(|| crate::solver::FRAME_CPU_MS * 1e3 * rayon::current_num_threads() as f64);
     if !f.freeze {
-        let view = crate::rings::View { eye: f.eye, fw: f.fw, rt: f.rt, up: f.up, tan_h: f.tan_h, aspect: f.res.x as f32 / f.res.y.max(1) as f32 };
-        gi.solver.follow_rings(f.eye.to_array(), Some(view), f.gi_work, !budgeted);
+        gi.solver.follow_rings(f.eye.to_array(), Some(ring_view(&f)), f.gi_work, !budgeted);
     }
     {
         // clipmap scroll to the camera, mesh-mover poses (before the solver: its schedule reads which movers moved);
@@ -372,17 +376,8 @@ fn prepare_gi(
     let lod = f.lod.then_some((f.lod_r, gi.solver.grid.2));
     gi.solver.movers.schedule(&mut gi.uploads, f.eye, lod, crate::solver::MOVER_TEXELS);
     if !f.freeze {
-        let lp = crate::solver::LodParams {
-            on: f.lod,
-            cam: f.eye.to_array(),
-            r: f.lod_r,
-            marks: f.lod_vis,
-            hit_c0: f.lod_hit_c0,
-            track_age: f.probe_age && f.probes >= 0,
-            work: f.gi_work,
-        };
         let t0 = Instant::now();
-        gi.solver.prepare(wdev, &mut gi.uploads, f.bounce, f.light_on, &lp, !budgeted);
+        gi.solver.prepare(wdev, &mut gi.uploads, f.bounce, f.light_on, &lod_params(&f, f.lod), !budgeted);
         for (label, ms) in std::mem::take(&mut gi.solver.cpu_ms) {
             gi.timer.cpu(label, ms);
         }
@@ -396,6 +391,22 @@ fn prepare_gi(
     gi.uploads.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&u));
     gi.frame = f;
     gi.timer.cpu("prepare", t_prepare.elapsed().as_secs_f64() * 1e3);
+}
+
+fn ring_view(f: &FrameState) -> crate::rings::View {
+    crate::rings::View { eye: f.eye, fw: f.fw, rt: f.rt, up: f.up, tan_h: f.tan_h, aspect: f.res.x as f32 / f.res.y.max(1) as f32 }
+}
+
+fn lod_params(f: &FrameState, on: bool) -> crate::solver::LodParams {
+    crate::solver::LodParams {
+        on,
+        cam: f.eye.to_array(),
+        r: f.lod_r,
+        marks: f.lod_vis,
+        hit_c0: f.lod_hit_c0,
+        track_age: f.probe_age && f.probes >= 0,
+        work: f.gi_work,
+    }
 }
 
 /// The frame uniform but for the lights' change stamps (Solver::vis_stamps).
