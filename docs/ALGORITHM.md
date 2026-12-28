@@ -883,6 +883,8 @@ the march x = d / r is the distance over the cone's radius r = 1.25 α t, signed
 of the depth, at least r / 2) until the axis is r deep or leaves the solid; its last sample is at t_c. Between two
 samples outside solid no surface comes nearer the axis than the radius of the circle where their empty balls meet,
 and x takes that radius there, so x stays continuous in R where the samples step past an edge's closest approach.
+Static surfaces count up to the ray's exit from the clipmap's coarsest window, which holds them all: past it the
+field's distance is to the window, whose faces a wide cone would seem to graze.
 A surface covers the share 1 − smoothstep(−1,
 1, x) of the lobe at x's least value, the share of the cone's disc that a straight edge at x leaves: half where the
 axis grazes it, all of it once the axis is r inside, so a reflected silhouette is blurred across r on both sides

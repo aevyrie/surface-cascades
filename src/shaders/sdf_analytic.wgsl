@@ -29,6 +29,8 @@ fn trace_run(ro: vec3f, rd: vec3f, tmax: f32, n: i32, s: ptr<function, Trace>) -
 // Soft-shadow helpers: static distance without its material id, dynamic (d, id), and how
 // far the long open-space steps may trust the distance.
 fn shadow_static_d(p: vec3f) -> f32 { return scene_static(p).x; }
+// how far along a ray static surfaces may lie (sdf_clip.wgsl): anywhere
+fn static_end(o: vec3f, r: vec3f) -> f32 { return 1e9; }
 // the shadow march's reads of a point's parts at its level (sdf_clip.wgsl; the exact field has one)
 fn march_level(p: vec3f, o: vec3f, r: vec3f, t: f32, on_ray: bool, sp: ptr<function, vec3f>) -> i32 { return 0; }
 fn march_static(p: vec3f, L: i32) -> f32 { return scene_static(p).x; }

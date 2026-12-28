@@ -307,10 +307,12 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, cone: bool) -> vec4f 
     // past an edge's closest approach. The last sample is at t_end.
     // Two occluders, front to back: the first dip of x below 1 (until x rises back above 1), then the least x beyond.
     // (xf, tf, df): the front surface's least x, where it was met and its distance there; (xb, tb, db) the back's
+    // Static surfaces count up to t_out: past it the field's distance is to its window, which a wide cone would graze.
+    let t_out = static_end(ro, R);
     var t = 0.; var back = false; var inside = false; var tp = 0.; var dp = -1.;
     var xf = 1.; var tf = 0.; var df = 0.; var xb = 1.; var tb = 0.; var db = 0.;
     for (var i = 0; i < 160; i++) {
-      let q = ro + R * t; var d = shadow_static_d(q);
+      let q = ro + R * t; var d = 1e9; if (t <= t_out) { d = shadow_static_d(q); }
       if (moving) { d = min(d, shadow_dyn(q).x); }
       let r = tc * t + 1e-6;
       let hit = d < max(.002, 5e-4 * t);

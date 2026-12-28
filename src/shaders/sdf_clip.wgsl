@@ -148,6 +148,12 @@ fn clip_span(L: i32, o: vec3f, r: vec3f, t: f32) -> vec2f {
   }
   return s;
 }
+// How far along the ray o + r t static surfaces may lie: to its exit from the coarsest window, which holds them all (0: it
+// misses the window). Beyond, the static distance is the window's own, a bound on nothing solid.
+fn static_end(o: vec3f, r: vec3f) -> f32 {
+  let L = i32(su.clip.x) - 1; let s = clip_box_t(L, o, r, .05 * su.clip_lv[L].x);
+  return select(0., s.y, s.y > max(s.x, 0.));
+}
 // voxel c of level lv: (distance, material id); in an empty brick (its centre's distance, -1)
 fn clip_vox(lv: i32, c: vec3i) -> vec2f {
   let b = c >> vec3u(3u); let e = clip_page(lv, b, 0);
