@@ -459,6 +459,10 @@ update said.
 - **E12b, a body's glow on itself.** Rays meet a bone's glow spread over its shape, and a point on a bone cannot see that
   bone, so a strip does not light the shell beside it. The world's probes stand too far apart to hold a glow a few
   centimetres wide: the brightest third of a robot's teal parts gets .38 (zoo 3.2) and .63 (character) of the reference's light.
+- **E12c, blotches beside small glowing bones.** The near trace's directions are fixed, so a small bright bone, such as a
+  shin with a lamp, is met from some surface points and missed from their neighbours. The floor beside the robot's feet
+  (zoo 3.2) shows faint patches, 2 % of its brightness on average and a tenth at most, that keep their place while the
+  feet stand.
 
 ## Scheduling and time
 
