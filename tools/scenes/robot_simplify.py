@@ -183,7 +183,7 @@ def main(src, out):
     of = {}
     for v in dv.verts:
         of[v] = "hidden" if v[layer][front] < .5 else "eye" if v[layer].get(eye, 0) > .5 else "rim" if tree.find(v.co)[2] < RIM else "rest"
-        # (Decimate leaves the edges of a vertex of weight 0)
+        # (Decimate leaves the edges of a vertex of weight 0, or in no group, if the group's factor is not 0)
         v[layer][regions[of[v]]] = 0.0 if v in seams else 1.0
     faces = {r: sum(of[f.verts[0]] == r for f in dv.faces) for r in regions}
     open0 = sum(len(e.link_faces) == 1 for e in dv.edges)
@@ -194,7 +194,7 @@ def main(src, out):
         count = len(ob.data.polygons)
         d = ob.modifiers.new(r, "DECIMATE")
         d.ratio, d.use_collapse_triangulate = 1 - max(faces[r] - most, 0) / count, True
-        d.vertex_group, d.vertex_group_factor = r, 0.0
+        d.vertex_group, d.vertex_group_factor = r, 1.0
         done = bpy.data.meshes.new_from_object(ob.evaluated_get(bpy.context.evaluated_depsgraph_get()))
         ob.modifiers.clear()
         ob.data = done
