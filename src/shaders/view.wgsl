@@ -1135,7 +1135,8 @@ fn rect_axes(e1: vec3f, e2: vec3f, l: vec3f, D: f32) {
 // A marched pixel's lights, those of mask (dl_main), into g_dl_f: every light's factor times its plane share, 8 bits each; returns the
 // lights that reach p. A light proved blocked (for the pixel's whole tile, tile_light_main, or by the probes,
 // vis_blocked) keeps factor 0; one proved clear for the whole tile has its plane share. The weak ones of the rest
-// take the probes'. A light is weak whose unshadowed irradiance at the pixel is at most weak_share / N of that of
+// take the probes', but on moving objects (px_moves), which march them. A light is weak whose unshadowed irradiance at
+// the pixel is at most weak_share / N of that of
 // all N lights reaching it (proved blocked or not, so that no proof's edge shows): together at most that share of it, so
 // the probes' coarser shadow can move it by no more than that (the shadow quality setting's DL_WEAK). The rest are
 // marched in one loop, a light a pass, so all share one call site of the march. Proofs are read before the loop, so no
@@ -1164,6 +1165,9 @@ fn dl_skip(tk: u32, i: u32) -> vec2f {   // the stretch of light i's rays that t
   return vec2f(dot(hist[tk + TILE_SKIP + i / 4u], c), dot(hist[tk + TILE_SKIP + SLOT_WORDS + i / 4u], c));
 }
 fn dl_clear(sk: vec2f, tmax: f32) -> bool { return sk.x <= .01 && sk.y >= tmax; }
+// whether pixel px (its point p) is a moving object's: the probes around it stand in the room, or in the object itself,
+// and their shadows aren't its surface's
+fn px_moves(px: vec2u, p: vec3f) -> bool { return on_skin(p, gb_normal(vec2i(px)).w - 1.) || on_rigid_mover(field_at(p), p); }
 fn dl_march(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32) -> u32 {
   if (frame.direct == 0u) { return 0u; }
   let lift = px_lift(); let ro = p + n * lift;
@@ -1190,7 +1194,7 @@ fn dl_march(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32) -> u32 {
   }
   if (wk != 0u) {
     var f = Words(); g_pf_ok = false;
-    if (VIS_CACHE && !on_rigid_mover(field_at(p), p)) { f = probe_factors(ro, n); }
+    if (VIS_CACHE && !px_moves(px, p)) { f = probe_factors(ro, n); }
     if (!g_pf_ok) { todo |= wk; wk = 0u; }
     for (var m = wk; m != 0u; m &= m - 1u) {
       let i = firstTrailingBit(m); let L = dl_lit(i, p, n, ro);
@@ -1296,15 +1300,16 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
   }
   sharp &= any_m; if (sharp == 0u) { return; }
   // what each adds, at the first own corner that knows it
-  var tot = 0.; var all = 0.; var lum = array<f32, S_SLOTS>();
+  var tot = 0.; var all = 0.; var lum = array<f32, S_SLOTS>(); var moves = false;
   for (var b = any_m; b != 0u; b &= b - 1u) {
     let i = firstTrailingBit(b); let on = ((m >> vec4u(i)) & vec4u(1u)) != vec4u(0u);
     let j = select(select(select(3u, 2u, on.z), 1u, on.y), 0u, on.x); let q = vec2i(c0 + vec2u(j & 1u, j >> 1u) * s);
     let p = gb_point(q); let n = gb_normal(q).xyz; g_bias = px_bias(p, n);
+    moves = moves || on_skin(p, gb_normal(q).w - 1.);
     lum[i] = dl_lum(dl_lit(i, p, n, p + n * px_lift())); tot += lum[i] * hi[i / 4u][i & 3u]; all += lum[i];
   }
-  // (not the weak ones, whose factors are the probes', as dl_march has it)
-  let cut = DL_EDGE_LUM * tot; let weak = vu.dl.x * all / f32(countOneBits(any_m)); var todo = 0u;
+  // (not the weak ones, whose factors are the probes', as dl_march has it; a skinned mesh's are marched)
+  let cut = DL_EDGE_LUM * tot; let weak = select(vu.dl.x * all / f32(countOneBits(any_m)), 0., moves); var todo = 0u;
   for (var b = sharp; b != 0u; b &= b - 1u) {
     let i = firstTrailingBit(b); if (lum[i] > weak && lum[i] * (hi[i / 4u][i & 3u] - lo[i / 4u][i & 3u]) > cut) { todo |= 1u << i; }
   }
