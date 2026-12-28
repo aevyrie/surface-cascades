@@ -45,7 +45,7 @@ Conventions:
   common; surface-rc and tools/cycles_ref.py load the glTF scene <name> as `<file>.glb#<name>`, and the active scene
   is the glb's default.
 """
-import math
+import math, os, tempfile
 import numpy as np
 import bpy
 import bmesh
@@ -814,10 +814,31 @@ def variant_scene(name):
     return sc
 
 
-def export(path):
+JPEG_QUALITY = 75  # the exporter's own default (export_image_quality), which its JPEGs are written at
+
+
+def _pack_jpeg(im):
+    """im's packed data replaced by the JPEG that the exporter makes of an image"""
+    tmp = im.copy()
+    tmp.update()
+    tmp.scale(*im.size)
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "img")
+        tmp.filepath_raw, tmp.file_format = f, "JPEG"
+        tmp.save(quality=JPEG_QUALITY)
+        data = open(f, "rb").read()
+    bpy.data.images.remove(tmp)
+    im.pack(data=data, data_len=len(data))
+
+
+def export(path, keep=()):
+    """The scene as a glb, its images as JPEG; those named in `keep` (a third-party model's) as their file holds them."""
+    if keep:
+        for im in [im for im in bpy.data.images if im.name not in keep and im.users]:
+            _pack_jpeg(im)
     box_uvs()
     bpy.ops.export_scene.gltf(
         filepath=path, export_format="GLB", export_cameras=True, export_lights=True, export_extras=True,
         export_animations=True, export_force_sampling=True, export_import_convert_lighting_mode="RAW",
-        export_apply=True, export_yup=True, export_image_format="JPEG", export_jpeg_quality=90)
+        export_apply=True, export_yup=True, export_image_format="AUTO" if keep else "JPEG", export_jpeg_quality=90)
     print("EXPORTED", path, "scenes", [s.name for s in bpy.data.scenes])

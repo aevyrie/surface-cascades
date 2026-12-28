@@ -19,7 +19,8 @@
 //! Nodes that an animation targets are movers (mesh movers: their triangles in the node's frame, posed each frame
 //! from the glTF animation that Bevy plays, gltf_anim.rs); a tagged sphere light among them moves with its node.
 //! Skinned meshes (glTF skins, skin.rs) are drawn skinned by the raster pass from the joint matrices of the same
-//! animation, and nowhere else: they are in no distance field and have no probes.
+//! animation, and nowhere else: they are in no distance field and have no probes. Rigid meshes on a skin's
+//! joints (a helmet on the head bone) are drawn with them.
 //! Everything else is static geometry (mesh.rs leaves the animated nodes and the skinned meshes out).
 
 use super::*;
@@ -288,58 +289,110 @@ fn rect_of(tris: &[[Vec3; 3]]) -> (Vec3, Vec3, Vec3) {
     (corner, a * (hi.x - lo.x), b * (hi.y - lo.y))
 }
 
-/// The skinned meshes: their joints (name, inverse bind matrix, rest world transform) and their raster payload.
+/// The rigid meshes that hang below a skin's joint and move with it alone (a helmet on the head bone), with that joint's
+/// node: no mesh of their own skin, no animation of their own or on a node between.
+fn on_joints<'a>(doc: &'a gltf::Document, scene: &gltf::Scene<'a>, animated: &[bool]) -> Vec<(gltf::Node<'a>, gltf::Node<'a>)> {
+    let mut is_joint = vec![false; animated.len()];
+    for j in doc.skins().flat_map(|s| s.joints().collect::<Vec<_>>()) {
+        is_joint[j.index()] = true;
+    }
+    let mut out = vec![];
+    // (node, the joint it moves with, whether an animation moves it)
+    let mut stack: Vec<(gltf::Node, Option<gltf::Node>, bool)> = scene.nodes().map(|n| (n, None, false)).collect();
+    while let Some((node, over, moves)) = stack.pop() {
+        let i = node.index();
+        if let Some(j) = over.clone().filter(|_| moves && !animated[i] && !is_joint[i] && node.mesh().is_some() && node.skin().is_none()) {
+            out.push((node.clone(), j));
+        }
+        let over = if is_joint[i] { Some(node.clone()) } else { over.filter(|_| !animated[i]) };
+        stack.extend(node.children().map(|c| (c, over.clone(), moves || animated[i])));
+    }
+    out
+}
+
+/// The skinned meshes and the rigid ones on a skin's joints (`on_joints`): the joints (node name, inverse bind matrix,
+/// rest world transform), each skin's once for all its meshes, then one for each rigid mesh, which moves with its
+/// joint's node from its own place on it; and the meshes' raster payload.
 fn load_skins(
     bufs: &[gltf::buffer::Data],
     skinned: &[gltf::Node],
+    rigid: &[(gltf::Node, gltf::Node)],
     world: &[Mat4],
 ) -> (Vec<(String, Mat4, Mat4)>, Option<crate::skin::SkinRaster>) {
-    if skinned.is_empty() {
+    if skinned.is_empty() && rigid.is_empty() {
         return (vec![], None);
     }
+    let name = |n: &gltf::Node| n.name().unwrap_or("joint").to_string();
     let mut joints: Vec<(String, Mat4, Mat4)> = vec![];
     let mut sm = crate::skin::SkinMesh::default();
+    // the first joint of each skin listed so far
+    let mut first: std::collections::HashMap<usize, u16> = Default::default();
     for node in skinned {
         let skin = node.skin().unwrap();
-        let base = joints.len() as u16;
-        let ibm: Vec<Mat4> = match skin.reader(|b| Some(&bufs[b.index()])).read_inverse_bind_matrices() {
-            Some(it) => it.map(|m| Mat4::from_cols_array_2d(&m)).collect(),
-            None => vec![Mat4::IDENTITY; skin.joints().count()],
-        };
-        for (j, m) in skin.joints().zip(ibm) {
-            joints.push((j.name().unwrap_or("joint").to_string(), m, world[j.index()]));
-        }
-        for prim in node.mesh().unwrap().primitives() {
-            if prim.mode() != gltf::mesh::Mode::Triangles {
-                continue;
-            }
-            let r = prim.reader(|b| Some(&bufs[b.index()]));
-            let (Some(pos), Some(js), Some(ws)) = (r.read_positions(), r.read_joints(0), r.read_weights(0)) else { continue };
-            let v0 = sm.pos.len() as u32;
-            sm.pos.extend(pos.map(Vec3::from_array));
-            let nv = sm.pos.len() - v0 as usize;
-            match r.read_normals() {
-                Some(n) => sm.nrm.extend(n.map(Vec3::from_array)),
-                None => sm.nrm.extend((0..nv).map(|_| Vec3::ZERO)),
-            }
-            let set = prim.material().pbr_metallic_roughness().base_color_texture().map_or(0, |t| t.tex_coord());
-            match r.read_tex_coords(set) {
-                Some(uv) => sm.uv.extend(uv.into_f32()),
-                None => sm.uv.extend((0..nv).map(|_| [0.0, 0.0])),
-            }
-            sm.joints.extend(js.into_u16().map(|j| j.map(|k| k + base)));
-            sm.weights.extend(ws.into_f32());
-            sm.vmat.extend((0..nv).map(|_| prim.material().index().unwrap_or(0) as u32));
-            let idx: Vec<u32> = match r.read_indices() {
-                Some(i) => i.into_u32().collect(),
-                None => (0..nv as u32).collect(),
+        let base = *first.entry(skin.index()).or_insert_with(|| {
+            let base = joints.len() as u16;
+            let ibm: Vec<Mat4> = match skin.reader(|b| Some(&bufs[b.index()])).read_inverse_bind_matrices() {
+                Some(it) => it.map(|m| Mat4::from_cols_array_2d(&m)).collect(),
+                None => vec![Mat4::IDENTITY; skin.joints().count()],
             };
-            sm.tris.extend(idx.chunks_exact(3).map(|t| [t[0] + v0, t[1] + v0, t[2] + v0]));
-        }
+            joints.extend(skin.joints().zip(ibm).map(|(j, m)| (name(&j), m, world[j.index()])));
+            base
+        });
+        add_mesh(&mut sm, node, bufs, Hold::Skin(base));
+    }
+    for (node, joint) in rigid {
+        let rest = world[joint.index()];
+        joints.push((name(joint), rest.inverse() * world[node.index()], rest));
+        add_mesh(&mut sm, node, bufs, Hold::Joint(joints.len() as u16 - 1));
     }
     println!("skin: {} joints, {} triangles", joints.len(), sm.tris.len());
     let raster = sm.raster(joints.len());
     (joints, Some(raster))
+}
+
+/// What holds a mesh's vertices: their own joints and weights, counted from the skin's first joint; or one joint.
+enum Hold {
+    Skin(u16),
+    Joint(u16),
+}
+
+fn add_mesh(sm: &mut crate::skin::SkinMesh, node: &gltf::Node, bufs: &[gltf::buffer::Data], hold: Hold) {
+    for prim in node.mesh().unwrap().primitives() {
+        if prim.mode() != gltf::mesh::Mode::Triangles {
+            continue;
+        }
+        let r = prim.reader(|b| Some(&bufs[b.index()]));
+        let Some(pos) = r.read_positions() else { continue };
+        let v0 = sm.pos.len() as u32;
+        let nv = pos.len();
+        match hold {
+            Hold::Skin(base) => {
+                let (Some(js), Some(ws)) = (r.read_joints(0), r.read_weights(0)) else { continue };
+                sm.joints.extend(js.into_u16().map(|j| j.map(|k| k + base)));
+                sm.weights.extend(ws.into_f32());
+            }
+            Hold::Joint(j) => {
+                sm.joints.extend((0..nv).map(|_| [j, 0, 0, 0]));
+                sm.weights.extend((0..nv).map(|_| [1.0, 0.0, 0.0, 0.0]));
+            }
+        }
+        sm.pos.extend(pos.map(Vec3::from_array));
+        match r.read_normals() {
+            Some(n) => sm.nrm.extend(n.map(Vec3::from_array)),
+            None => sm.nrm.extend((0..nv).map(|_| Vec3::ZERO)),
+        }
+        let set = prim.material().pbr_metallic_roughness().base_color_texture().map_or(0, |t| t.tex_coord());
+        match r.read_tex_coords(set) {
+            Some(uv) => sm.uv.extend(uv.into_f32()),
+            None => sm.uv.extend((0..nv).map(|_| [0.0, 0.0])),
+        }
+        sm.vmat.extend((0..nv).map(|_| prim.material().index().unwrap_or(0) as u32));
+        let idx: Vec<u32> = match r.read_indices() {
+            Some(i) => i.into_u32().collect(),
+            None => (0..nv as u32).collect(),
+        };
+        sm.tris.extend(idx.chunks_exact(3).map(|t| [t[0] + v0, t[1] + v0, t[2] + v0]));
+    }
 }
 
 /// The scene of a glTF scene spec (`<file>.glb` or `<file>.glb#<scene>`, scenes::split_spec): the nodes, extras and
@@ -464,7 +517,7 @@ pub fn scene(spec: &str) -> Scene {
         }
         stack.extend(node.children().map(|c| (c, xf)));
     }
-    let (joints, skin) = load_skins(&bufs, &skinned, &world);
+    let (joints, skin) = load_skins(&bufs, &skinned, &on_joints(&doc, &the_scene, &animated), &world);
     direct.sort();
     direct.dedup();
     cams.sort_by_key(|c| c.0);
@@ -534,5 +587,142 @@ pub fn scene(spec: &str) -> Scene {
         exposure,
         direct_ids: direct,
         rects,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A glb of one skin (joints "hip" and "head", the head 1 above the hip, the hip scaled by 2) that two meshes wear,
+    /// one triangle each (on the hip, on the head), and a rigid triangle "hat" on the head; and a rigid "sign" on an
+    /// animated node that is no joint. The clip turns the head about z by 90 degrees and moves the hip, over 1 s.
+    fn glb() -> (gltf::Document, Vec<gltf::buffer::Data>) {
+        let mut bin: Vec<u8> = vec![];
+        let (mut views, mut accs) = (vec![], vec![]);
+        let mut acc = |f: &[f32], ty: &str, n: usize| {
+            views.push(serde_json::json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": f.len() * 4}));
+            bin.extend(f.iter().flat_map(|x| x.to_le_bytes()));
+            let (lo, hi) = (f.iter().copied().fold(f32::MAX, f32::min), f.iter().copied().fold(f32::MIN, f32::max));
+            let mut a = serde_json::json!({"bufferView": views.len() - 1, "componentType": 5126, "count": f.len() / n, "type": ty});
+            if ty == "SCALAR" {
+                (a["min"], a["max"]) = (serde_json::json!([lo]), serde_json::json!([hi]));
+            } else if ty == "VEC3" {
+                (a["min"], a["max"]) = (serde_json::json!([lo, lo, lo]), serde_json::json!([hi, hi, hi]));
+            }
+            accs.push(a);
+            accs.len() - 1
+        };
+        let tri = acc(&[0., 0., 0., 1., 0., 0., 0., 1., 0.], "VEC3", 3);
+        let id = Mat4::IDENTITY.to_cols_array();
+        let head = Mat4::from_translation(Vec3::NEG_Y).to_cols_array();
+        let ibm = acc(&[id, head].concat(), "MAT4", 16);
+        let on_hip = acc(&[1., 0., 0., 0.].repeat(3), "VEC4", 4);
+        let time = acc(&[0., 1.], "SCALAR", 1);
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let turn = acc(&[0., 0., 0., 1., 0., 0., h, h], "VEC4", 4);
+        let walk = acc(&[0., 0., 0., 3., 0., 0.], "VEC3", 3);
+        // (joint indices are integers)
+        let mut joints = |j: u8| {
+            views.push(serde_json::json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": 12}));
+            bin.extend([j, 0, 0, 0].repeat(3));
+            accs.push(serde_json::json!({"bufferView": views.len() - 1, "componentType": 5121, "count": 3, "type": "VEC4"}));
+            accs.len() - 1
+        };
+        let (j0, j1) = (joints(0), joints(1));
+        let worn = |j: usize| serde_json::json!({"primitives": [{"attributes": {"POSITION": tri, "JOINTS_0": j, "WEIGHTS_0": on_hip}}]});
+        let json = serde_json::json!({
+            "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0, 5]}],
+            "nodes": [
+                {"name": "rig", "children": [1, 3, 4]},
+                {"name": "hip", "scale": [2, 2, 2], "children": [2]},
+                {"name": "head", "translation": [0, 1, 0], "children": [7]},
+                {"name": "trousers", "mesh": 0, "skin": 0},
+                {"name": "face", "mesh": 1, "skin": 0},
+                {"name": "tram", "children": [6]},
+                {"name": "sign", "mesh": 2},
+                {"name": "hat", "mesh": 2, "translation": [0, 0.5, 0]},
+            ],
+            "meshes": [worn(j0), worn(j1), {"primitives": [{"attributes": {"POSITION": tri}}]}],
+            "skins": [{"joints": [1, 2], "inverseBindMatrices": ibm}],
+            "animations": [{"channels": [
+                {"sampler": 0, "target": {"node": 2, "path": "rotation"}},
+                {"sampler": 1, "target": {"node": 1, "path": "translation"}},
+                {"sampler": 1, "target": {"node": 5, "path": "translation"}},
+            ], "samplers": [{"input": time, "output": turn}, {"input": time, "output": walk}]}],
+            "accessors": accs, "bufferViews": views, "buffers": [{"byteLength": bin.len()}],
+        });
+        let header = gltf::binary::Header { magic: *b"glTF", version: 2, length: 0 };
+        let raw = gltf::binary::Glb { header, json: serde_json::to_vec(&json).unwrap().into(), bin: Some(bin.into()) }.to_vec().unwrap();
+        let gltf::Gltf { document, blob } = gltf::Gltf::from_slice(&raw).unwrap();
+        let bufs = gltf::import_buffers(&document, None, blob).unwrap();
+        (document, bufs)
+    }
+
+    /// The nodes' world transforms with the head turned by `a` and the hip at x.
+    fn posed(doc: &gltf::Document, a: f32, x: f32) -> Vec<Mat4> {
+        let mut world = vec![Mat4::IDENTITY; doc.nodes().len()];
+        let mut stack: Vec<(gltf::Node, Mat4)> = doc.scenes().next().unwrap().nodes().map(|n| (n, Mat4::IDENTITY)).collect();
+        while let Some((n, over)) = stack.pop() {
+            let (mut t, mut r, s) = n.transform().decomposed();
+            match n.name().unwrap() {
+                "head" => r = Quat::from_rotation_z(a).to_array(),
+                "hip" | "tram" => t = [x, 0.0, 0.0],
+                _ => {}
+            }
+            let m = over * Mat4::from_scale_rotation_translation(Vec3::from_array(s), Quat::from_array(r), Vec3::from_array(t));
+            world[n.index()] = m;
+            stack.extend(n.children().map(|c| (c, m)));
+        }
+        world
+    }
+
+    /// Where the raster draws each vertex, given the spawned nodes at a pose (gltf_anim.rs reads the joints by name).
+    fn drawn(joints: &[(String, Mat4, Mat4)], r: &crate::skin::SkinRaster, doc: &gltf::Document, world: &[Mat4]) -> Vec<Vec3> {
+        let names: Vec<String> = joints.iter().map(|j| j.0.clone()).collect();
+        let at = crate::gltf_anim::joint_poses(&names, doc.nodes().map(|n| (n.name().unwrap(), world[n.index()])));
+        assert_eq!(at.len(), joints.len(), "a joint has no pose");
+        let m: Vec<Mat4> = at.iter().zip(joints).map(|(w, j)| *w * j.1).collect();
+        r.vtx.chunks_exact(5).map(|v| (0..4).map(|k| m[v[2][k] as usize].transform_point3(Vec3::new(v[0][0], v[0][1], v[0][2])) * v[3][k]).sum()).collect()
+    }
+
+    const TRI: [Vec3; 3] = [Vec3::ZERO, Vec3::X, Vec3::Y];
+
+    fn close(a: &[Vec3], b: &[Vec3]) {
+        assert!(a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (*a - *b).length() < 1e-5), "{a:?} is not {b:?}");
+    }
+
+    fn loaded_skins(doc: &gltf::Document, bufs: &[gltf::buffer::Data]) -> (Vec<(String, Mat4, Mat4)>, crate::skin::SkinRaster) {
+        let animated: Vec<bool> = doc.nodes().map(|n| matches!(n.name().unwrap(), "hip" | "head" | "tram")).collect();
+        let skinned: Vec<gltf::Node> = doc.nodes().filter(|n| n.skin().is_some()).collect();
+        let rigid = on_joints(doc, &doc.scenes().next().unwrap(), &animated);
+        // the hat alone: what hangs below an animated node that is no joint isn't a skin's
+        assert_eq!(rigid.iter().map(|(n, j)| (n.name().unwrap(), j.name().unwrap())).collect::<Vec<_>>(), [("hat", "head")]);
+        let (j, r) = load_skins(bufs, &skinned, &rigid, &posed(doc, 0.0, 0.0));
+        (j, r.unwrap())
+    }
+
+    #[test]
+    fn meshes_share_their_skins_joints() {
+        let (doc, bufs) = glb();
+        let (joints, r) = loaded_skins(&doc, &bufs);
+        assert_eq!(joints.iter().map(|j| j.0.as_str()).collect::<Vec<_>>(), ["hip", "head", "head"]); // (the last for the hat)
+        for (a, x) in [(0.0, 0.0), (0.7, 1.5)] {
+            let w = posed(&doc, a, x);
+            let v = drawn(&joints, &r, &doc, &w);
+            close(&v[..3], &TRI.map(|p| w[1].transform_point3(p)));
+            // (the face is modelled in the skin's bind pose, the head 1 above the hip)
+            close(&v[3..6], &TRI.map(|p| w[2].transform_point3(p - Vec3::Y)));
+        }
+    }
+
+    #[test]
+    fn a_rigid_mesh_follows_its_joint() {
+        let (doc, bufs) = glb();
+        let (joints, r) = loaded_skins(&doc, &bufs);
+        for (a, x) in [(0.0, 0.0), (0.7, 1.5)] {
+            let w = posed(&doc, a, x);
+            close(&drawn(&joints, &r, &doc, &w)[6..], &TRI.map(|p| w[7].transform_point3(p)));
+        }
     }
 }

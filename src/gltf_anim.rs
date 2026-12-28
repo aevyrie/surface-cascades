@@ -180,25 +180,33 @@ fn drive(a: Res<Anim>, frame: Res<SharedFrame>, clips: Res<Assets<AnimationClip>
 /// pose of a mover or joint whose node isn't spawned yet)
 fn read_poses(a: Res<Anim>, frame: Res<SharedFrame>, nodes: Query<(&Name, &GlobalTransform)>) {
     let mut poses = gltf_scene::rest_poses();
-    let mut joints: Vec<Option<Mat4>> = vec![None; a.joints.len()];
     let mut camera = None;
     for (name, g) in &nodes {
         let (_, rot, pos) = g.to_scale_rotation_translation();
         if let Some(i) = a.movers.iter().position(|m| m.as_str() == name.as_str()) {
             poses[i] = (pos, Mat3::from_quat(rot));
         }
-        if let Some(j) = a.joints.iter().position(|j| j.as_str() == name.as_str()) {
-            joints[j] = Some(g.to_matrix());
-        }
         if a.camera.as_deref() == Some(name.as_str()) {
             camera = Some((pos, Mat3::from_quat(rot)));
         }
     }
+    let joints = joint_poses(&a.joints, nodes.iter().map(|(name, g)| (name.as_str(), g.to_matrix())));
     let mut f = frame.0.lock().unwrap();
     f.poses = poses;
-    // every joint or none: skin_matrices falls back to the rest pose for all of them
-    f.joints = joints.into_iter().collect::<Option<Vec<Mat4>>>().unwrap_or_default();
+    f.joints = joints;
     f.anim_camera = camera;
+}
+
+/// The joints' world transforms, from the spawned nodes' by name (several may follow one node): every joint's or none
+/// (skin_matrices falls back to the rest pose for all of them).
+pub fn joint_poses<'a>(joints: &[String], nodes: impl Iterator<Item = (&'a str, Mat4)>) -> Vec<Mat4> {
+    let mut at: Vec<Option<Mat4>> = vec![None; joints.len()];
+    for (name, m) in nodes {
+        for (j, _) in joints.iter().enumerate().filter(|(_, j)| j.as_str() == name) {
+            at[j] = Some(m);
+        }
+    }
+    at.into_iter().collect::<Option<Vec<Mat4>>>().unwrap_or_default()
 }
 
 #[cfg(test)]

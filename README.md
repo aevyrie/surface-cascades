@@ -247,7 +247,9 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   railing, sign, car) as separate meshes; cameras `street`, `alley`, `courtyard`, `rooftop` (qgate views `city-*`)
   and `fly`, an animated fly-through from the street to the rooftop for benchmarking.
   `assets/scenes/character.glb` (`tools/scenes/character.py`) is the test room with a skinned character walking in
-  place (15-bone rig, 1 s walk cycle).
+  place: the Knight of KayKit's Adventurers pack by Kay Lousberg (<https://kaylousberg.com>, CC0; the file in
+  `assets/third_party/kaykit-adventurers/`), six meshes on one 41-joint skin, with helmet, cape, sword and shield as
+  rigid meshes on its bones.
   `tools/bevy-baseline` (a separate crate: `cargo run --release --manifest-path tools/bevy-baseline/Cargo.toml --
   <glb> <camera> <time_ms> <out.f32>`) renders the same glb as stock Bevy 3D would (StandardMaterial, shadowed
   punctual lights, no ambient or GI): an approximation for comparison. Each sphere light gets a point light of the
@@ -406,7 +408,7 @@ the glTF scene `<name>` (the dioramas' `night`), and the plain path its default 
   - **2.5 Emissive surfaces**: a small bright emissive panel (not a tagged light) in a dark bay.
   - **2.6 Cove**: a 0.9-albedo bay lit only by the ceiling's bounce from a light behind a lip.
   - **3.1 Movers**: a sliding door and a sphere light circling a pillar.
-  - **3.2 Skinned character**: `character.py`'s character walking in place on a plinth, side on to the portal.
+  - **3.2 Skinned character**: `character.py`'s figure of capsules walking in place on a plinth, side on to the portal.
 
 `furnace` (`src/scenes/furnace.rs`, analytic) is the white furnace test for `tools/qgate.py` and `tools/invariants.py`;
 it is not in the menu. Animation: `light` (L) off holds the rest pose; `freeze` / `--freeze-time ms` (Z) pauses or

@@ -412,7 +412,8 @@ one takes the next coarser level.
 
 **Skinned meshes** (glTF skins, `skin.rs`) are drawn and lit, but take no part in the light transport. The raster
 pass skins them in the vertex stage (`raster.wgsl` `vs_skin`): each vertex is Σ wⱼ Mⱼ v with Mⱼ the joint's world
-transform from the animation times its inverse bind matrix, so the G-buffer has the exact skinned surface, and its
+transform from the animation times its inverse bind matrix (a rigid mesh hanging from a joint, such as a helmet, is
+drawn with them, every vertex on that joint with weight 1), so the G-buffer has the exact skinned surface, and its
 pixels are shaded like any surface's: direct light with shadows from the scene, the probes and the near field around
 them. They are in no distance field and have no probes, so the rest of the scene does not see them:
 
