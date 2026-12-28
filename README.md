@@ -249,8 +249,8 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   `assets/scenes/character.glb` (`tools/scenes/character.py`) is the test room with a skinned character who waves,
   crouches and jumps: "Robot RoCKet" by TeKen_art30
   (<https://sketchfab.com/3d-models/robot-rocket-f04d70f5a38943098da45f76e7ebb238>, [CC BY
-  4.0](https://creativecommons.org/licenses/by/4.0/)), changed: the mesh simplified to 60,000 triangles and unused
-  bones removed (`tools/scenes/robot_simplify.py`; the result and its `CREDITS.txt` are in
+  4.0](https://creativecommons.org/licenses/by/4.0/)), changed: the mesh simplified to 68,000 triangles, the
+  glow of his neon 10 times stronger, and unused bones removed (`tools/scenes/robot_simplify.py`; the result and its `CREDITS.txt` are in
   `assets/third_party/robot-rocket/`), scaled and placed in the scene. One mesh of four materials on 72 joints.
   `tools/bevy-baseline` (a separate crate: `cargo run --release --manifest-path tools/bevy-baseline/Cargo.toml --
   <glb> <camera> <time_ms> <out.f32>`) renders the same glb as stock Bevy 3D would (StandardMaterial, shadowed

@@ -234,7 +234,7 @@ function section(title, open, fill) {
 // running app and keeps it in the URL.
 // The third-party model that a scene shows, where its licence asks for the credit (CC BY 4.0): title, author, source, what
 // is changed in it (assets/third_party/*/CREDITS.txt). A scene's night variant shows the same model.
-const ROBOT = ['Robot RoCKet', 'TeKen_art30', 'https://sketchfab.com/3d-models/robot-rocket-f04d70f5a38943098da45f76e7ebb238', 'mesh simplified, unused bones removed, scaled, placed in this scene'];
+const ROBOT = ['Robot RoCKet', 'TeKen_art30', 'https://sketchfab.com/3d-models/robot-rocket-f04d70f5a38943098da45f76e7ebb238', 'mesh simplified, unused bones removed, glow 10 times stronger, scaled, placed in this scene'];
 const CREDITS = {
   street: ['Stylized Little Japanese Town Street', 'Michał Solarek', 'https://sketchfab.com/3d-models/stylized-little-japanese-town-street-200fc33b8a2b4da98e71590feeb255a8', 'rescaled, materials simplified, lights and cameras added'],
   inn: ['Fantasy Game Inn', 'sirsaugsage', 'https://sketchfab.com/3d-models/fantasy-game-inn-192bf30a7e28425ab385aef19769d4b0', 'rescaled, material made lit, lights and cameras added'],

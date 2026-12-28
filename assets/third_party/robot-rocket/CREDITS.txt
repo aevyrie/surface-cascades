@@ -7,7 +7,7 @@ This work is based on "Robot RoCKet" (https://sketchfab.com/3d-models/robot-rock
 by TeKen_art30 (https://sketchfab.com/ken_art30) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
 
 Changes: robot.glb is a modified version of the file downloaded from Sketchfab, made by tools/scenes/robot_simplify.py:
-the mesh simplified from 548,212 to 60,000 triangles, its normals taken from the original surface, unused bones, texture
-coordinates and constant scale keys removed. tools/scenes/character.py scales him, places him in
+the mesh simplified from 548,212 to 67,781 triangles, its normals fitted to the original surface's, the glow of his neon
+10 times stronger, unused bones, texture coordinates and constant scale keys removed. tools/scenes/character.py scales him, places him in
 assets/scenes/character.glb and (by tools/scenes/zoo.py) assets/scenes/zoo.glb, and resamples his animation. The
 original file is not included here.

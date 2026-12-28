@@ -3,11 +3,13 @@ that character.py reads, made from the author's glb, which is not in the reposit
 
 The surface is posed as at the clip's start, where all parts have their true size, and the vertices that lie together are
 joined; faces on the same three corners become one. Edges are then collapsed by quadric error (Blender's Decimate), each
-region to its own number of TRIANGLES: what never shows from outside over the clip, the eye and what lies within RIM of
-an outline of the neon, and the rest. No edge between two materials is collapsed: the strips and the seams keep their
-lines. The normals are the original's at the nearest place, one for the corners of a vertex whose faces meet at less than
-CREASE; the skin weights are Decimate's blend. Bones that move no vertex, nor carry one that does, are left out, as are the texture coordinates (his
-materials have no images). The other bones, the clip's keys and the materials are the original's.
+region to its own number of TRIANGLES: what never shows from outside over the clip, what lies within RIM of an outline of
+the neon, and the rest. The eye (what shows of it) stays as it is, and no edge between two materials is collapsed: the
+strips and the seams keep their lines. The normals are those whose blend over the triangles comes nearest to the
+original's (least squares over SAMPLES of each triangle); the corners of a vertex share one where their own triangles
+want normals less than CREASE apart. The skin weights are Decimate's blend. Bones that move no vertex, nor carry one that
+does, are left out, as are the texture coordinates (his materials have no images). The other bones, the clip's keys and
+the materials are the original's, but for the neon's GLOW.
 
   python tools/scenes/robot_simplify.py <the author's robot_rocket.glb> assets/third_party/robot-rocket/robot.glb   (Blender as a module)
 """
@@ -18,15 +20,18 @@ from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.kdtree import KDTree
 
-TRIANGLES = dict(hidden=5000, rim=14000, rest=49000)
+TRIANGLES = dict(hidden=5000, rim=12000, rest=44000)
 RIM = 0.03             # of the file's units (he is 3.3 tall)
 EYE = "neck_030"       # its joint
 SHOWS = (0, 1.1, 2, 3.5, 4.4)      # seconds of the clip: standing, waving, waving, crouching, jumping
-CREASE = 40.0          # degrees
+GLOW = 10             # times the strength of his neon in the author's file (the credits name it: CREDITS.txt, README.md, web/app.js)
+CREASE = 25.0          # degrees
+SAMPLES = np.array([(a, b, 8 - a - b) for a, b in ((6, 1), (1, 6), (1, 1), (4, 3), (3, 1), (1, 4), (3, 3), (2, 3))]) / 8
 TYPES = {5120: "i1", 5121: "u1", 5122: "i2", 5123: "u2", 5125: "u4", 5126: "f4"}
 WIDTH = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
 COPYRIGHT = ("\"Robot RoCKet\" by TeKen_art30 (https://sketchfab.com/3d-models/robot-rocket-f04d70f5a38943098da45f76e7ebb238), "
-             "licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Changed: mesh simplified, unused bones removed; in scenes also scaled and placed.")
+             "licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). "
+             f"Changed: mesh simplified, unused bones removed, glow {GLOW} times stronger; in scenes also scaled and placed.")
 
 
 class Glb:
@@ -153,7 +158,7 @@ def main(src, out):
     dv.from_mesh(me)
     layer = dv.verts.layers.deform.verify()
     front = ob.vertex_groups.new(name="shown").index
-    regions = {r: ob.vertex_groups.new(name=r).index for r in TRIANGLES}
+    regions = {r: ob.vertex_groups.new(name=r).index for r in (*TRIANGLES, "eye")}
     for v, js, ws, sh in zip(dv.verts, J.tolist(), W.tolist(), shown.tolist()):
         v[layer][front] = float(sh)
         for k, w in zip(js, ws):
@@ -177,11 +182,10 @@ def main(src, out):
     tree.balance()
     of = {}
     for v in dv.verts:
-        rim = v[layer].get(eye, 0) > .5 or tree.find(v.co)[2] < RIM
-        of[v] = "hidden" if v[layer][front] < .5 else "rim" if rim else "rest"
+        of[v] = "hidden" if v[layer][front] < .5 else "eye" if v[layer].get(eye, 0) > .5 else "rim" if tree.find(v.co)[2] < RIM else "rest"
         # (Decimate leaves the edges of a vertex of weight 0)
         v[layer][regions[of[v]]] = 0.0 if v in seams else 1.0
-    faces = {r: sum(of[f.verts[0]] == r for f in dv.faces) for r in TRIANGLES}
+    faces = {r: sum(of[f.verts[0]] == r for f in dv.faces) for r in regions}
     open0 = sum(len(e.link_faces) == 1 for e in dv.edges)
     dv.to_mesh(me)
     print("JOINED", len(me.vertices), "vertices", len(me.polygons), "triangles", faces, len(twice), "twice in the file and left out", open0, "open edges",
@@ -205,15 +209,14 @@ def main(src, out):
     weights = [sorted(((w, k) for k, w in v[layer].items() if k < len(M) and w > 1e-4), reverse=True)[:4] for v in bm.verts]
     print("COLLAPSED", len(V), "vertices", len(F), "triangles", sum(len(e.link_faces) == 1 for e in bm.edges), "open edges")
 
-    # normals: the original's at each corner's nearest place on a surface that faces the same way
+    # normals: the original's at the samples' nearest places on a surface that faces the same way
     tree = BVHTree.FromPolygons(X.tolist(), T.tolist())
     FN = unit(np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]]))
     TN = unit(np.cross(X[T[:, 1]] - X[T[:, 0]], X[T[:, 2]] - X[T[:, 0]]))
-    mid = V[F].mean(1)
-    CN = np.repeat(FN[:, None], 3, 1)
-    for f in range(len(F)):
-        for k in range(3):
-            q = V[F[f, k]] * .98 + mid[f] * .02          # (just inside its face: an edge's two sides stay apart)
+    area = np.linalg.norm(np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]]), axis=1)
+    want, has = np.zeros((len(F), len(SAMPLES), 3)), np.zeros((len(F), len(SAMPLES)))
+    for f, at in enumerate(np.einsum("sk,fkx->fsx", SAMPLES, V[F])):
+        for k, q in enumerate(at):
             hit = tree.find_nearest(Vector(q))
             if TN[hit[2]] @ FN[f] < .5:
                 near = [h for h in tree.find_nearest_range(Vector(q), .004 * size) if TN[h[2]] @ FN[f] >= .5]
@@ -225,16 +228,22 @@ def main(src, out):
             u = np.linalg.lstsq(np.c_[b - a, c - a], np.array(hit[0]) - a, rcond=None)[0].clip(0, 1)
             m = XN[t[0]] * max(1 - u.sum(), 0) + XN[t[1]] * u[0] + XN[t[2]] * u[1]
             if m @ FN[f] > 0:
-                CN[f, k] = unit(m)
+                want[f, k], has[f, k] = unit(m), 1
+    # what each triangle wants at its own corners: its samples' least squares, held a little to their mean
+    mean = unit(want.sum(1) + 1e-3 * FN)
+    A = np.einsum("fs,sj,sk->fjk", has, SAMPLES, SAMPLES)
+    B = np.einsum("fs,sj,fsx->fjx", has, SAMPLES, want)
+    hold = .1 * np.eye(3)
+    CN = unit(np.linalg.solve(A + hold, B + .1 * mean[:, None]))
     at, sides = [[] for _ in V], {}
     for f in range(len(F)):
         for k in range(3):
             at[F[f, k]].append((f, k))
-            sides.setdefault(frozenset((F[f, k], F[f, k - 1])), []).append(f)
-    # a normal for each group of a vertex's corners, the mean by their angles; a vertex for each material of a group
-    pos, nrm, of, idx = [], [], [], np.zeros_like(F)
+            sides.setdefault(frozenset((F[f, k], F[f, k - 1])), []).append((f, k))
+    # the corners of a vertex that share a normal; a vertex for each material of a group
+    pos, of, idx, shared, groups = [], [], np.zeros_like(F), np.zeros_like(F), 0
     for v, corners in enumerate(at):
-        group = {f: f for f, _ in corners}
+        group, corner = {f: f for f, _ in corners}, dict(corners)
 
         def first(f):
             while group[f] != f:
@@ -242,22 +251,48 @@ def main(src, out):
             return f
         for f, k in corners:
             for o in (F[f, k - 1], F[f, k - 2]):
-                for h in sides[frozenset((v, o))]:
-                    if FN[h] @ FN[f] > np.cos(np.radians(CREASE)):
+                for h, _ in sides[frozenset((v, o))]:
+                    if CN[h, corner[h]] @ CN[f, k] > np.cos(np.radians(CREASE)):
                         group[first(h)] = first(f)
-        sums, slots = {}, {}
-        for f, k in corners:
-            a, b = unit(V[F[f, k - 1]] - V[v]), unit(V[F[f, k - 2]] - V[v])
-            sums[first(f)] = sums.get(first(f), 0) + CN[f, k] * np.arccos(np.clip(a @ b, -1, 1))
+        slots, number = {}, {}
         for f, k in corners:
             q = (first(f), FM[f])
+            if q[0] not in number:
+                number[q[0]] = groups
+                groups += 1
             if q not in slots:
                 slots[q] = len(pos)
                 pos.append(V[v])
-                nrm.append(unit(sums[q[0]]))
                 of.append(v)
-            idx[f, k] = slots[q]
-    pos, nrm = np.array(pos), np.array(nrm)
+            idx[f, k], shared[f, k] = slots[q], number[q[0]]
+    # the shared normals: least squares over all triangles by their area (conjugate gradients)
+    w = (area / area.mean())[:, None, None]
+    A, B = w * (A + hold * .1), w * (B + .01 * mean[:, None])
+
+    def gather(c):
+        out = np.zeros((groups, 3))
+        np.add.at(out, shared, c)
+        return out
+    G = gather(w * CN) / np.maximum(gather(np.broadcast_to(w, CN.shape)), 1e-20)
+    r = gather(B - A @ G[shared])
+    p, rr = r.copy(), (r * r).sum()
+    for _ in range(300):
+        q = gather(A @ p[shared])
+        step = rr / max((p * q).sum(), 1e-30)
+        G, r = G + step * p, r - step * q
+        new = (r * r).sum()
+        if new < 1e-12 * len(F):
+            break
+        p, rr = r + new / rr * p, new
+    G = unit(G)
+    nrm = np.zeros((len(pos), 3))
+    nrm[idx] = G[shared]
+    off = np.degrees(np.arccos(np.clip((unit(np.einsum("sk,fkx->fsx", SAMPLES, G[shared])) * want).sum(2), -1, 1)))[has > 0]
+    by = np.broadcast_to(area[:, None], has.shape)[has > 0]
+    o = off.argsort()
+    print("NORMALS", groups, "for", len(V), "vertices; off the original's by degrees, over the surface: half within %.2f, 90 %% within %.2f, 99 %% within %.2f"
+          % tuple(off[o][np.searchsorted(by[o].cumsum(), np.array([.5, .9, .99]) * by.sum())]))
+    pos = np.array(pos)
 
     # the bones that move a vertex, with those they hang from
     skin = g.j["skins"][0]
@@ -330,9 +365,10 @@ def main(src, out):
             samps.append(dict(input=key(s["input"], "SCALAR"), output=key(s["output"], g.j["accessors"][s["output"]]["type"]),
                               interpolation=s.get("interpolation", "LINEAR")))
             chans.append(dict(sampler=len(samps) - 1, target=dict(node=new[i], path=path)))
-    used = [m for m in g.j["materials"]]
+    used = [dict(m, extensions=dict(m.get("extensions", {}), KHR_materials_emissive_strength=dict(emissiveStrength=GLOW)))
+            if any(m.get("emissiveFactor", [0])) else m for m in g.j["materials"]]
     j = dict(asset=dict(version="2.0", generator="tools/scenes/robot_simplify.py", copyright=COPYRIGHT, extras=g.j["asset"].get("extras", {})),
-             extensionsUsed=g.j.get("extensionsUsed", []), scene=0, scenes=[dict(nodes=[new[root]])], nodes=out_nodes, materials=used,
+             extensionsUsed=sorted({*g.j.get("extensionsUsed", []), "KHR_materials_emissive_strength"}), scene=0, scenes=[dict(nodes=[new[root]])], nodes=out_nodes, materials=used,
              meshes=[dict(name="robot", primitives=prims)],
              skins=[dict(joints=[new[i] for i in joints], inverseBindMatrices=put(ibm, "MAT4"))],
              animations=[dict(name=clip.get("name", "clip"), channels=chans, samplers=samps)],
