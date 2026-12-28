@@ -240,6 +240,12 @@ fn on_skin(p: vec3f, id: f32) -> bool {
   }
   return false;
 }
+// The share of its material id's emission that a hit with normal n sends: all of it, but on a skinned body's bone the
+// share of the side it is on, for a bone's glow faces the way its strips do (skin.rs glow)
+fn glow_share(id: f32, n: vec3f) -> f32 {
+  let k = u32(max(id, 0.) + .5); let i = k - su.mv_n.z; if (su.mv_n.z == 0u || k < su.mv_n.z || i >= 192u) { return 1.; }
+  return max(dot(su.glow[i].xyz, n) + su.glow[i].w, 0.);
+}
 // the dynamic part: the movers in the clipmap and scene_dynamic's other objects
 fn clip_dyn(p: vec3f) -> vec2f { return clip_dyn_l(p, clip_level(p)); }
 // clip_dyn given p's window level L: a point whose static and dynamic parts are both read finds its level once

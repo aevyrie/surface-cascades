@@ -92,6 +92,7 @@ pub struct SdfUniform {
     /// mesh movers (at most 8), with the skinned meshes' bodies after them, -, 1 if one is a direct light
     mv_n: [u32; 4],
     mv: [[f32; 4]; 5 * MAXMV],
+    glow: [[f32; 4]; crate::skin::MAX_BODIES * crate::skin::MAX_BONES],
 }
 
 /// Mirrors `CompU` in shaders/clip_composite.wgsl.
@@ -903,10 +904,19 @@ impl FieldGpu {
         let n_mv = self.movers.len();
         self.uni.mv_n[1] = (n_mv + self.bodies.len()) as u32;
         self.body_moved = false;
+        // (the bodies' own materials follow one another: skin.rs materials)
+        self.uni.mv_n[2] = self.bodies.iter().find(|b| b.0.own_mats).map_or(0, |b| b.0.mat);
+        let mut glows = 0;
         let m = if self.bodies.is_empty() { vec![] } else { crate::scenes::gltf_scene::skin_matrices(t) };
         for (k, (body, was, at)) in self.bodies.iter_mut().enumerate() {
             let now: Vec<PosedBone> = body.bones.iter().map(|b| b.at(&m)).collect();
             let step = now.iter().zip(&*was).map(|(b, w)| b.moved(w)).fold(0.0, f32::max);
+            if body.own_mats {
+                for (b, x) in now.iter().zip(&body.bones) {
+                    self.uni.glow[glows] = (b.rot * x.glow.truncate()).extend(x.glow.w).to_array();
+                    glows += 1;
+                }
+            }
             if now != *was {
                 let to = body_pose(&now);
                 self.body_moved = track;

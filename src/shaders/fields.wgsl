@@ -7,8 +7,9 @@ struct SdfU {
   clip_dense: vec4f,          // dense samples (sdf_clip.wgsl): 1 / texels per axis, samples per window axis
   f_off: vec4i,               // data offsets (vec4 units): instances, fields; the brick pool's slots along x, y
   f_pool: vec4f,              // 1 / brick pool dims (texels)
-  mv_n: vec4u,                // mesh movers (at most 8), with the skinned meshes' bodies after them, -, 1 if one is a direct light
+  mv_n: vec4u,                // mesh movers (at most 8), with the skinned meshes' bodies after them, the first of their bones' own materials (0: none), 1 if one is a direct light
   mv: array<vec4f, 160>,      // per mover: local-from-world rows (3), (world centre, bounding-sphere radius of the triangles; < 0 = off), (field, material, 1 if a direct light, a body: how far a point of it moved since the last frame); a body has the last two only: its first material and, in the field's place, how many more follow it
+  glow: array<vec4f, 192>,    // per bone with a material of its own, in their order: where its glow goes (skin.rs glow), in the world's frame
 }
 @group(0) @binding(15) var<uniform> su: SdfU;
 @group(0) @binding(16) var f_pool: texture_3d<f32>;               // field brick pool, RG8Unorm: distance, palette index

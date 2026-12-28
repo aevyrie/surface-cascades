@@ -3,7 +3,7 @@
 //! surface. In the light transport `bodies` of rounded boxes, one per bone, stand for them (docs/ALGORITHM.md, Skinned
 //! meshes).
 
-use bevy::math::{Mat3, Mat4, Vec3};
+use bevy::math::{Mat3, Mat4, Vec3, Vec4};
 
 /// at most this many bodies (the clipmap's movers hold a bit each), and bones a body
 pub const MAX_BODIES: usize = 8;
@@ -56,9 +56,14 @@ pub struct Bone {
     pub h: [f32; 2],
     pub r: f32,
     /// at rest, of the surface it stands for each material's area that shows from outside and that no shape
-    /// hides (a panel's inner side), and of its own shape the area outside the others
-    pub surface: Vec<(u32, f32)>,
+    /// hides (a panel's inner side), with the sum of its normals by area in the bone's frame, and of its own shape the
+    /// area outside the others
+    pub surface: Vec<(u32, f32, Vec3)>,
     pub area: f32,
+    /// over that area, the mean normal n and the mean n nᵀ, in the bone's frame
+    pub facing: (Vec3, Mat3),
+    /// where its glow goes: a point with normal n (in the bone's frame) sends xyz · n + w of the material's emission
+    pub glow: Vec4,
 }
 
 /// The bones of a part of the skinned meshes that hangs together (a mesh may hold several animals).
@@ -88,22 +93,36 @@ pub fn materials(bodies: &mut [Body], mats: &mut Vec<[f32; 8]>) {
     let scene = mats.len();
     for b in bodies {
         for x in b.bones.iter_mut().filter(|x| x.surface.is_empty()) {
-            x.surface.push((b.mat, 1.0));
+            x.surface.push((b.mat, 1.0, Vec3::ZERO));
         }
         let one = b.bones.iter().all(|x| x.surface.iter().all(|s| s.0 == b.mat));
         if one || mats.len() + b.bones.len() > MAX_MATS || b.bones.iter().any(|x| x.surface.iter().any(|s| s.0 as usize >= scene)) {
             continue;
         }
         let first = mats.len() as u32;
-        for x in &b.bones {
+        for x in &mut b.bones {
             let all = x.surface.iter().map(|s| s.1).sum::<f32>().max(1e-12);
             mats.push(std::array::from_fn(|k| {
-                let sum: f32 = x.surface.iter().map(|&(m, a)| mats[m as usize][k] * a).sum();
+                let sum: f32 = x.surface.iter().map(|&(m, a, _)| mats[m as usize][k] * a).sum();
                 sum / if (4..7).contains(&k) { x.area.max(0.05 * all) } else { all }
             }));
+            let sent = |m: u32| mats[m as usize][4..7].iter().sum::<f32>();
+            let (p, n) = x.surface.iter().fold((0.0, Vec3::ZERO), |(p, n), &(m, a, d)| (p + sent(m) * a, n + sent(m) * d));
+            if p > 0.0 {
+                x.glow = glow(n / p, x.facing);
+            }
         }
         (b.mat, b.own_mats) = (first, true);
     }
+}
+
+/// The glow of a shape (`Bone::glow`) whose surface sends its light along the mean normal `p`. The shape's own mean normal
+/// is m, its mean n nᵀ M: a share 1 + g · n at each point has, to first order in g, the mean normal m + M g, so
+/// g = M⁻¹ (p - m), no longer than 1, which leaves no point below 0. Over 1 + g · m, the mean share, the shape sends as
+/// much as an even one. Light sent all round (p = m) stays even.
+fn glow(p: Vec3, (m, sq): (Vec3, Mat3)) -> Vec4 {
+    let g = ((sq + Mat3::from_diagonal(Vec3::splat(1e-3))).inverse() * (p - m)).clamp_length_max(1.0);
+    g.extend(1.0) / (1.0 + g.dot(m)).max(1e-3)
 }
 
 /// A bone at a frame's pose (its scale taken into h and r).
@@ -124,6 +143,11 @@ impl PosedBone {
     fn dist(&self, p: Vec3) -> f32 {
         let q = self.rot.transpose() * (p - self.pos);
         Vec3::new((q.x.abs() - self.h[0]).max(0.0), (q.y.abs() - self.h[1]).max(0.0), q.z).length() - self.r
+    }
+    /// the normal of its surface at p, in its frame
+    fn normal(&self, p: Vec3) -> Vec3 {
+        let q = self.rot.transpose() * (p - self.pos);
+        Vec3::new(q.x - q.x.clamp(-self.h[0], self.h[0]), q.y - q.y.clamp(-self.h[1], self.h[1]), q.z).normalize_or_zero()
     }
     /// points spread over its surface, each with the area it stands for
     fn spread(&self) -> Vec<(Vec3, f32)> {
@@ -427,23 +451,29 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
                 .zip(&own)
                 .filter_map(|(&joint, own)| {
                     let b = own.iter().filter_map(|o| fit(o, &all, all.len() / 1000)).max_by(|a, b| a.size().total_cmp(&b.size()))?;
-                    Some(Bone { joint, frame: rest[joint].inverse() * Mat4::from_translation(b.pos) * Mat4::from_mat3(b.rot), h: b.h, r: b.r, surface: vec![], area: 0.0 })
+                    Some(Bone { joint, frame: rest[joint].inverse() * Mat4::from_translation(b.pos) * Mat4::from_mat3(b.rot), h: b.h, r: b.r, surface: vec![], area: 0.0, facing: (Vec3::ZERO, Mat3::IDENTITY), glow: Vec4::W })
                 })
                 .collect();
             let shapes: Vec<PosedBone> = bones.iter().map(|b| PosedBone { rot: Mat3::from_mat4(rest[b.joint] * b.frame), pos: (rest[b.joint] * b.frame).w_axis.truncate(), h: b.h, r: b.r }).collect();
             for (i, b) in bones.iter_mut().enumerate() {
                 let seen = |p: Vec3| shapes.iter().all(|s| s.dist(p) > 0.0);
-                let mut of = std::collections::BTreeMap::<u32, f32>::new();
+                let mut of = std::collections::BTreeMap::<u32, (f32, Vec3)>::new();
                 for &([p, q, r], m) in &tris[b.joint] {
                     let (c, n) = ((p + q + r) / 3.0, 0.5 * (q - p).cross(r - p));
                     // (the shapes lie `clear` inside the skin: a side that looks at one from there lights nothing else)
                     if outside.shows(c) && seen(c) && seen(c + n.normalize_or_zero() * (0.25 * b.r + 0.004)) {
-                        *of.entry(m).or_default() += n.length();
+                        let o = of.entry(m).or_default();
+                        *o = (o.0 + n.length(), o.1 + shapes[i].rot.transpose() * n);
                     }
                 }
-                b.surface = of.into_iter().collect();
+                b.surface = of.into_iter().map(|(m, (a, n))| (m, a, n)).collect();
                 let out = |p: Vec3| shapes.iter().enumerate().all(|(k, s)| k == i || s.dist(p) > 0.0);
-                b.area = shapes[i].spread().iter().filter(|(p, _)| out(*p)).map(|p| p.1).sum();
+                let open: Vec<(Vec3, f32)> = shapes[i].spread().into_iter().filter(|(p, _)| out(*p)).map(|(p, a)| (shapes[i].normal(p), a)).collect();
+                b.area = open.iter().map(|p| p.1).sum();
+                if b.area > 0.0 {
+                    b.facing.0 = open.iter().map(|&(n, a)| n * (a / b.area)).sum();
+                    b.facing.1 = open.iter().fold(Mat3::ZERO, |m, &(n, a)| m + Mat3::from_cols(n * n.x, n * n.y, n * n.z) * (a / b.area));
+                }
             }
             // (sizes in the joints' own units: `Bone::at` scales them back)
             for b in &mut bones {
@@ -555,6 +585,37 @@ mod tests {
         let (mut b, mut full) = (new(), vec![scene[0]; MAX_MATS - 1]);
         materials(&mut b, &mut full);
         assert!(full.len() == MAX_MATS - 1 && !b[0].own_mats && b[0].bone_mat(1) == b[0].mat);
+    }
+
+    /// A strip along one side of a limb sends its light to that side, twice as much as an even glow at most and none
+    /// behind, and the same in all; strips all round stay an even glow. It turns with the bone.
+    #[test]
+    fn a_bones_glow_faces_its_strips_way() {
+        let scene = vec![[1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.5, 2.0, 4.0, 6.0, 0.0]];
+        let limb = |lit: &dyn Fn(Vec3) -> bool| {
+            let mut sm = SkinMesh::default();
+            tube(&mut sm, Vec3::ZERO, Vec3::Y, 0.07, [0, 0]);
+            for t in sm.tris.clone() {
+                let c = t.iter().map(|&i| sm.pos[i as usize]).sum::<Vec3>() / 3.0;
+                sm.vmat[t[0] as usize] = lit(c) as u32;
+            }
+            let mut b = bodies(&sm, &[Mat4::IDENTITY], &[None]);
+            materials(&mut b, &mut scene.clone());
+            assert!(b[0].own_mats);
+            b.remove(0).bones.remove(0)
+        };
+        for turn in [0.0f32, 1.0] {
+            let to = Mat3::from_rotation_y(turn);
+            let one = limb(&|c| c.x > 0.05);
+            let at = one.at(&[Mat4::from_mat3(to)]);
+            let share = |n: Vec3| one.glow.truncate().dot(at.rot.transpose() * n) + one.glow.w;
+            assert!(share(to * Vec3::X) > 1.8 && share(to * -Vec3::X) < 0.1, "{} {}", share(to * Vec3::X), share(to * -Vec3::X));
+            let all: f32 = at.spread().iter().map(|&(p, a)| share(at.rot * at.normal(p)) * a).sum::<f32>() / at.spread().iter().map(|p| p.1).sum::<f32>();
+            assert!((all - 1.0).abs() < 1e-3, "{all}");
+            assert!(at.spread().iter().all(|&(p, _)| share(at.rot * at.normal(p)) > -1e-4));
+        }
+        let round = limb(&|c| (c.y - 0.5).abs() < 0.2);
+        assert!(round.glow.truncate().length() < 0.1 && (round.glow.w - 1.0).abs() < 0.01, "{}", round.glow);
     }
 
     /// Two limbs of two bones each, neither hanging from the other: two bodies whose shapes lie inside the surface at

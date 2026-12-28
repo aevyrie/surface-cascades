@@ -444,7 +444,10 @@ clipmap: the composite takes the least distance over its bones, at the joints' p
 trace, probe rays and reflections meet it there; a hit has the material of most of its vertices, or, on a body of
 several materials, one of the bone's own (`skin.rs` `materials`): the area mean of its surface's colours, and an
 emission that sends off the bone's shape the power of the surface's glowing parts, so a coloured limb tints what it is
-near and a glowing strip lights it as the whole limb would. A hit reads the world's probes, their irradiance and their
+near and a glowing strip lights it. The glow faces the way the strips do (`glow`): a point of the shape with normal n
+sends a share (1 + g·n) / (1 + g·m) of it, with g = M⁻¹(p − m), at most 1 long, where p is the strips' mean normal by the
+light they send and m and M the means of n and n nᵀ over the shape: never less than nothing, the same in all, and even
+where strips go all round. A hit reads the world's probes, their irradiance and their
 shadow factors. When it moves, the shadow factors it reaches update at once, and probes meet it in their turns: a body's
 many poses would double the search for the rays that reach a moving object (`mark_moved`), and every other mover's light
 would wait for it. A lookup skips a probe that a body holds in this frame (`body_holds`), whatever the probe's last
@@ -453,6 +456,9 @@ update said.
 - **E12, bones for skins.** The rays meet the bones, a little inside the skin and without its detail: a shadow is
   narrower by about a tenth of the limb, and creases, fingers and cloth that no joint moves have no shadow of their
   own. A body has no probes: its pixels read the world's.
+- **E12b, a body's glow on itself.** Rays meet a bone's glow spread over its shape, and a point on a bone cannot see that
+  bone, so a strip does not light the shell beside it. The world's probes stand too far apart to hold a glow a few
+  centimetres wide: the brightest third of a robot's teal parts gets .38 (zoo 3.2) and .63 (character) of the reference's light.
 
 ## Scheduling and time
 
