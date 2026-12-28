@@ -20,8 +20,8 @@ GLB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../assets/thi
 PARTS = None
 CLIP = "metarig|metarigAction"
 IMAGES = []
-HEIGHT = 1.15
-PLACE, YAW = (-0.91, 0.0, 0.32), math.radians(15)
+HEIGHT = 1.1
+PLACE, YAW = (-0.95, 0.0, 0.3), math.radians(15)
 
 
 def credit():

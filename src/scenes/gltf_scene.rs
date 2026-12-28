@@ -758,6 +758,24 @@ mod tests {
         }
     }
 
+    /// The shaders know a skinned mesh's pixels by its materials, from the first to the last of a body's (sdf_clip.wgsl
+    /// on_skin): in the scenes with a figure nothing else may have one of them.
+    #[test]
+    fn a_figures_materials_are_its_own() {
+        for scene in ["character", "zoo"] {
+            let path = format!("{}/assets/scenes/{scene}.glb", env!("CARGO_MANIFEST_DIR"));
+            let doc = gltf::Gltf::open(&path).unwrap().document;
+            let of = |skinned: bool| -> Vec<usize> {
+                let nodes = doc.nodes().filter(|n| n.skin().is_some() == skinned);
+                nodes.filter_map(|n| n.mesh()).flat_map(|m| m.primitives().map(|p| p.material().index().unwrap_or(0)).collect::<Vec<_>>()).collect()
+            };
+            let (his, others) = (of(true), of(false));
+            let (first, last) = (*his.iter().min().unwrap(), *his.iter().max().unwrap());
+            let shared: Vec<_> = others.iter().filter(|m| (first..=last).contains(*m)).collect();
+            assert!(shared.is_empty(), "{scene}: other surfaces have materials {shared:?} of the figure's {first}..={last}");
+        }
+    }
+
     #[test]
     fn a_rigid_mesh_follows_its_joint() {
         let (doc, bufs) = glb();
