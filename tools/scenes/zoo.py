@@ -258,10 +258,11 @@ for b in BAYS:
     text(f"floor_{b.num}", b.num, (b.xc, .005, b.s * .75), .7, .01, letters, S.Matrix.Identity(4) if b.s < 0 else RZ)
 
 # ---- hall: warm pools of light under every other station's ceiling panel, dim between them, where the bays' own colours
-# spill out of the portals (indirect light only)
-hall_em = S.material("hall_panel", (.75, .75, .75), emission=WARM, strength=60.0)
+# spill out of the portals (indirect light only: large and soft, for the probes resolve a small bright lamp poorly; the
+# edges off the level-0 grid)
+hall_em = S.material("hall_panel", (.75, .75, .75), emission=WARM, strength=14.0)
 for i in range(0, N_NORTH, 2):
-    S.box(f"hall_panel_{i}", (X0 + 2.15 + PITCH * i + 1.075, H - .02, 0), (.2, .02, .35), hall_wall, face_mats={"-y": hall_em})
+    S.box(f"hall_panel_{i}", (X0 + 2.15 + PITCH * i + 1.075, H - .02, 0), (.42, .02, .72), hall_wall, face_mats={"-y": hall_em})
 
 # ---- 1.1 concave corners: a white room with a block in its back corner (three-way corners)
 b = B["corners"]
