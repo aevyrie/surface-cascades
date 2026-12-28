@@ -232,15 +232,30 @@ function section(title, open, fill) {
 // ---- settings -----------------------------------------------------------------------------------------------------
 // The scene list, from the catalog: always there, whatever the renderer is doing. Picking a scene loads it in the
 // running app and keeps it in the URL.
+// The third-party model that a scene shows, where its licence asks for the credit (CC BY 4.0): title, author, source, what
+// is changed in it (assets/third_party/*/CREDITS.txt). A scene's night variant shows the same model.
+const CREDITS = {
+  street: ['Stylized Little Japanese Town Street', 'Michał Solarek', 'https://sketchfab.com/3d-models/stylized-little-japanese-town-street-200fc33b8a2b4da98e71590feeb255a8', 'rescaled, materials simplified, lights and cameras added'],
+  inn: ['Fantasy Game Inn', 'sirsaugsage', 'https://sketchfab.com/3d-models/fantasy-game-inn-192bf30a7e28425ab385aef19769d4b0', 'rescaled, material made lit, lights and cameras added'],
+  tokyo: ['Littlest Tokyo', 'Glen Fox', 'https://sketchfab.com/models/94b24a60dc1b48248de50bf087c0f042', 'rescaled, outlines and glow cards removed, animation regrouped, lights and cameras added'],
+};
+function credit(key) {
+  const c = CREDITS[key.replace(/-night$/, '')];
+  if (!c) return $('credit').replaceChildren();
+  const link = (text, href) => { const a = el('a', null, text); a.href = href; a.target = '_blank'; a.rel = 'noopener'; return a; };
+  $('credit').replaceChildren('Model: ', link(`“${c[0]}”`, c[2]), ` by ${c[1]}, `, link('CC BY 4.0', 'https://creativecommons.org/licenses/by/4.0/'), `. Changed: ${c[3]}.`);
+}
 function sceneRow() {
   if (!cat) return;
   const key = params.get('scene') || defaults.get('scene') || cat.default;
   const opts = cat.scenes.map(([k, n]) => [k, n]);
   if (!opts.some(o => o[0] === key)) opts.push([key, key]);   // a .glb path or a hidden scene
   into = $('scene');
+  credit(key);
   row('Scene', null, selectEl(opts, key, v => {
     params.delete('cam'); params.delete('room');
     setParam('scene', v);
+    credit(v);
     leaveScene();
     dropTextures();
     early();

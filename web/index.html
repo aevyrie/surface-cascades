@@ -53,6 +53,7 @@ body:not(.full) #controls,body.full #simple{display:none}
 #simple,#controls{animation:enter .22s ease}
 .hint{margin:6px 12px 8px;color:var(--dim);font-size:11px;line-height:1.45}
 .hint:empty{display:none}
+.hint a{color:inherit}
 
 /* segmented control (mode switch and short choices) */
 .seg{display:inline-flex;gap:2px;padding:2px;border-radius:8px;background:var(--fill);flex:none}
@@ -153,6 +154,7 @@ body.hidden #showbtn:hover{opacity:1;transition-duration:.15s}
   <div id="status">loading…</div>
   <div id="body">
     <div id="scene"></div>
+    <div id="credit" class="hint"></div>
     <div id="simple"></div>
     <div id="controls"></div>
     <div id="hint" class="hint"></div>

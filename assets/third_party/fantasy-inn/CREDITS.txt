@@ -8,5 +8,5 @@ by sirsaugsage (https://sketchfab.com/sirsausage) licensed under CC-BY-4.0 (http
 
 scene.gltf, scene.bin and textures/ are the files as downloaded from Sketchfab. tools/scenes/inn.py adapts them into
 assets/scenes/inn.glb, whose glTF scenes "day" and "night" share the mesh and texture: rescaled to metres, the unlit
-material made a lit one, the candles, lantern and stove grate made emissive (at night, sphere lights), thin sheets
-thickened, lights and cameras added.
+material made a lit one, the candles, lantern and stove grate made emissive (at night, sphere lights), lights and
+cameras added.
