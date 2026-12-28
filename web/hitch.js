@@ -59,26 +59,29 @@ const OFF = { freezeCascades: 1, freeze: 1, direct: 0, near: 0, flare: 0, taa: 0
 const TRIES = [['as it is', {}], ['cascades frozen', { freezeCascades: 1 }], ['nothing moves', { freeze: 1 }], ['no direct light', { direct: 0 }],
   ['no near trace', { near: 0 }], ['no glare', { flare: 0 }], ['no TAA', { taa: 0 }], ['those six off', OFF],
   ['as it is', {}], ['1/2 the probe work', { giQuality: 'low' }], ['probes twice as far apart', { lodPx: 12 }], ['shadow quality low', { shadowQuality: 'low' }],
-  ['1/4 of the pixels', {}, 1], ['as it is', {}]];
+  ['1/4 of the pixels', {}, 1], ['3 frames at once', {}, 0, 3], ['same, no direct light', { direct: 0 }, 0, 3], ['as it is', {}]];
 const WAIT = 3, EACH = 4;   // seconds: until a setting has taken effect, and measured
+// (columns: from one frame to the next; the GPU's part; the page's part; from the page handing a frame over until it hears that it is done)
 async function costs() {
   const wrap = document.getElementById('wrap'), start = JSON.parse(window.rc.state()).controls, rows = [];
-  for (const [n, [name, set, small]] of TRIES.entries()) {
+  for (const [n, [name, set, small, ahead]] of TRIES.entries()) {
     const keys = Object.keys(set);
     for (const k of keys) window.rc.set(k, set[k]);
     if (small) wrap.style.cssText = 'width:50%;height:50%';
+    window.rcAhead = ahead;
     say(`${n + 1} of ${TRIES.length}: ${name}. Please don't touch the screen (${(TRIES.length - n) * (WAIT + EACH)} s left)`);
     await sleep(WAIT * 1000); frames.length = 0;
     const gpu = []; for (let i = 0; i < EACH * 4; i++) { await sleep(250); gpu.push(JSON.parse(window.rc.state()).gpuFrame); }
     while (frames.length < 5) await sleep(250);
     const F = frames.slice(1), st = JSON.parse(window.rc.state());
-    rows.push(`${name.padEnd(26)}${((F.at(-1).t - F[0].t) / (F.length - 1)).toFixed(1).padStart(6)}${med(gpu).toFixed(1).padStart(7)}${med(F.map(f => f.ms)).toFixed(1).padStart(7)}${small ? `  ${st.res.join('x')}` : ''}`);
+    rows.push(`${name.padEnd(26)}${((F.at(-1).t - F[0].t) / (F.length - 1)).toFixed(1).padStart(6)}${med(gpu).toFixed(1).padStart(7)}${med(F.map(f => f.ms)).toFixed(1).padStart(7)}${med(F.filter(f => f.gpu).map(f => f.gpu)).toFixed(0).padStart(7)}${small ? `  ${st.res.join('x')}` : ''}`);
     for (const k of keys) window.rc.set(k, start[k] === true ? 1 : start[k] === false ? 0 : start[k]);
     if (small) wrap.style.cssText = '';
+    window.rcAhead = undefined;
   }
   const st = JSON.parse(window.rc.state());
   return [`${st.scene}, ${st.res.join('x')}, screen ${innerWidth}x${innerHeight} at ${devicePixelRatio.toFixed(2)}`, navigator.userAgent.replace(/^Mozilla\/5.0 /, ''),
-    'ms per frame:'.padEnd(26) + ' shown    GPU   page', ...rows].join('\n');
+    'ms per frame:'.padEnd(26) + ' shown    GPU   page   done', ...rows].join('\n');
 }
 async function hitches() {
   say(`settling ${SETTLE} s, then recording ${SECONDS} s: please don't touch the screen`);

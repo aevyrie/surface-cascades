@@ -18,6 +18,7 @@ export function pipelineProgress(progress, error) { onProgress = progress; onErr
 // A GPU that takes longer than SLOW ms per frame gets at most two at once, one it works on and one waiting: the next
 // waits until one is done. Browsers take many more, then stop the page until most are done: frames come in bursts.
 // A faster GPU isn't held up: browsers report finished frames some 20 ms apart, and waiting on those makes bursts too.
+// (`rcAhead`: how many instead of two, for hitch.js to try)
 const SLOW = 25;
 let ahead = 0, each = 16, last = 0;   // frames not finished; ms from one finished to the next, on average; when the last was
 let queue = null, lastId = 0;
@@ -32,7 +33,7 @@ const hold = () => pending && !leaving && !(window.rcStarting && startReady);
 function request(id, a) {
   a.raw = hold() ? 0 : raf0(t => {
     a.raw = 0;
-    if (each > SLOW && ahead > 1) return;
+    if (each > SLOW && ahead >= (window.rcAhead ?? 2)) return;
     asked.delete(id);
     queue = null;
     try { a.f(t); } finally {
