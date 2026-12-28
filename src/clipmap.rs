@@ -916,6 +916,7 @@ impl FieldGpu {
                 moved.push(false);
             }
             let b = at.unwrap();
+            self.uni.mv[5 * (n_mv + k)] = [body.drawn[0] as f32, body.drawn[1] as f32, 0.0, 0.0];
             self.uni.mv[5 * (n_mv + k) + 3] = [b.c[0], b.c[1], b.c[2], b.r];
             self.uni.mv[5 * (n_mv + k) + 4] = [if body.own_mats { body.bones.len() as f32 - 1.0 } else { 0.0 }, body.mat as f32, 0.0, if track { step } else { 0.0 }];
         }

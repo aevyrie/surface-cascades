@@ -229,12 +229,14 @@ fn clip_mv(p: vec3f, L0: i32) -> vec2f {
   // (inside a sphere too, where the mover's box stays clear of the brick)
   return op_u(vec2f(max(r.x, far), r.y), lamp);
 }
-// whether the moving surface of material id at p is a skinned mesh's: one of its bodies has the material (its first and how many follow: skin.rs), and p in its sphere
+// whether the moving surface of material id at p is a skinned mesh's: one of its bodies has the material (its first and
+// how many follow: skin.rs), or is drawn with it (the G-buffer's: the first and the last), and p in its sphere
 fn on_skin(p: vec3f, id: f32) -> bool {
   for (var i = su.mv_n.x; i < su.mv_n.y; i++) {
     let S = su.mv[5u * i + 3u];
     let M = su.mv[5u * i + 4u];
-    if (id > M.y - .5 && id < M.y + M.x + .5 && length(p - S.xyz) < S.w + .05) { return true; }
+    let drawn = su.mv[5u * i].xy; let own = id > M.y - .5 && id < M.y + M.x + .5;
+    if ((own || id > drawn.x - .5 && id < drawn.y + .5) && length(p - S.xyz) < S.w + .05) { return true; }
   }
   return false;
 }

@@ -68,6 +68,8 @@ pub struct Body {
     /// the material of most of its vertices, or the first of its bones' own (`materials`), one for each in their order
     pub mat: u32,
     pub own_mats: bool,
+    /// the materials its surface is drawn with lie between these
+    pub drawn: [u32; 2],
 }
 
 impl Body {
@@ -315,7 +317,7 @@ fn fit(own: &[Vec3], all: &[Vec3], spare: usize) -> Option<PosedBone> {
     }
     let mut b = best?;
     let (r, clear) = (b.r, clear(b.r));
-    // on into the neighbouring bone, by at most 3/8 r, where the body goes on past the end: the joints close, and no
+    // on into the neighbouring bone, by at most 3/4 r, where the body goes on past the end: the joints close, and no
     // end comes through the skin of a bent one
     let inside = |b: &PosedBone| all.iter().filter(|p| b.dist(**p) < 0.5 * clear).count();
     let most = inside(&b) + spare;
@@ -343,10 +345,12 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
     let step = (sm.pos.len() / 40000).max(1);
     let mut own: Vec<Vec<Vec3>> = vec![vec![]; n];
     let mut mats: Vec<Vec<u32>> = vec![vec![]; n];
-    // the triangles of each joint, with their material
+    // the triangles of each joint (the one that moves the three corners most), with their material
     let mut tris: Vec<Vec<([Vec3; 3], u32)>> = vec![vec![]; n];
     for t in &sm.tris {
-        tris[top(t[0] as usize)].push((t.map(|i| at(i as usize)), sm.vmat[t[0] as usize]));
+        let moves = |j: u16| t.iter().flat_map(|&i| (0..4).map(move |k| (sm.joints[i as usize][k], sm.weights[i as usize][k]))).filter(|w| w.0 == j).map(|w| w.1).sum::<f32>();
+        let most = t.iter().flat_map(|&i| sm.joints[i as usize]).max_by(|&a, &b| moves(a).total_cmp(&moves(b)).then(b.cmp(&a))).unwrap();
+        tris[most as usize].push((t.map(|i| at(i as usize)), sm.vmat[t[0] as usize]));
     }
     for i in (0..sm.pos.len()).step_by(step) {
         own[top(i)].push(at(i));
@@ -451,8 +455,9 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
             bones.truncate(MAX_BONES);
             let mut m: Vec<u32> = g.iter().flat_map(|&j| mats[j].iter().copied()).collect();
             m.sort_unstable();
+            let drawn = g.iter().flat_map(|&j| &tris[j]).fold([u32::MAX, 0], |d, t| [d[0].min(t.1), d[1].max(t.1)]);
             let mat = m.chunk_by(|a, b| a == b).max_by_key(|c| c.len())?[0];
-            (!bones.is_empty()).then_some(Body { bones, mat, own_mats: false })
+            (!bones.is_empty()).then_some(Body { bones, mat, own_mats: false, drawn })
         })
         .collect()
 }
