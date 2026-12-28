@@ -3,9 +3,9 @@
 A 34 m hall (x from 0.3 to 34.4, 3.2 m wide, 3.5 m high) with 15 bays of 4 x 4 x 3.5 m, alternating north (z < 0) and
 south (z > 0) and staggered so no two portals face each other. Each bay is closed apart from a 1.6 x 2.6 m portal
 onto the hall, so cases don't light each other. Above each portal a placard carries the station's number and title
-(text converted to mesh), and the number is set into the hall floor. The architecture is plain grey and white; the
-hall is lit modestly by emissive ceiling panels (not tagged as lights: indirect only), so each bay's own light
-dominates it.
+(text converted to mesh), and the number is set into the hall floor. The bays have saturated walls and floors around
+white objects, so the bounced light shows its colour; the hall lies in warm pools under emissive ceiling panels (not
+tagged as lights: indirect only), and the bays' colours spill into it through the portals.
 
   1 Geometry   1.1 Concave corners, 1.2 Contact, 1.3 Convex edges, 1.4 Thin walls, 1.5 Fine detail
   2 Light      2.1 Colour bleeding, 2.2 Penumbrae, 2.3 Sun and sky, 2.4 Glossy and metal, 2.5 Emissive surfaces, 2.6 Cove
@@ -17,7 +17,7 @@ dominates it.
 
 Lights: the renderer takes at most 4 rect and 8 sphere lights, which the stations share. Rects: 1.1, 1.2, 2.1 and
 2.2 (4). Spheres: 1.3, 1.4, 1.5, 2.2, 2.4, 2.6, 3.2 and 3.3's magenta sphere (8). Untagged emitters, lit through the
-cascades only: 2.5's panel, the hall panels, and 3.3's lime sphere, orange cube and skylight strips. The sun reaches
+cascades only: 2.5's panel, the hall panels, 1.3's cube, the glowing bars (2.4, 2.5, 3.2), and 3.3's lime sphere, orange cube and skylight strips. The sun reaches
 2.3, 3.1 and 3.4 only, through 2.3's and 3.1's windows and 3.4's roof slot; the outer faces of the block are black.
 The level-0 probe spacing is 0.125 m (scene extras "probe_spacing"), so every occluder is at least min_thickness() of
 it, 0.16 m, thick; 1.4's partition and 3.4's card are exactly that thick, and 1.5's slats, steps and railing are
@@ -86,9 +86,9 @@ B = {b.slug: b for b in BAYS}
 black = S.material("exterior", (0, 0, 0))
 # the hall: painted panelling and a chequered stone floor; the bays: a pale tile floor; 2.1's walls with seams
 hall_wall = S.material("hall_wall", tex=S.Tex("hall_panelled", S.wainscot(
-    S.solid((.6, .6, .6)), (.55, .55, .54), (.35, .35, .34), (.62, .62, .6), (.15, .14, .13)), (.5, 3.5)))
-hall_ceiling = S.material("hall_ceiling", (.6, .6, .6))
-hall_floor = S.material("hall_floor", tex=S.Tex("hall_tiles", *S.tiles([(.33, .32, .3), (.26, .26, .25)], (.18, .18, .17), .5, 2)))
+    S.solid((.62, .54, .44)), (.07, .20, .22), (.03, .09, .10), (.50, .34, .18), (.05, .05, .05)), (.5, 3.5)))
+hall_ceiling = S.material("hall_ceiling", (.50, .46, .40))
+hall_floor = S.material("hall_floor", tex=S.Tex("hall_tiles", *S.tiles([(.50, .45, .37), (.10, .11, .12)], (.05, .05, .05), .5, 2)))
 white = S.material("white", (.75, .75, .75))
 grey_floor = S.material("grey_floor", tex=S.Tex("bay_tiles", *S.tiles([(.47, .47, .46), (.43, .43, .42)], (.3, .3, .3), .4, 5)))
 dark = S.material("dark_grey", (.45, .45, .45))
@@ -98,6 +98,18 @@ green = S.material("green", tex=S.Tex("green_seams", S.panel_lines((.08, .6, .1)
 placard = S.material("placard", (.06, .06, .06))
 letters = S.material("letters", (.85, .85, .85))
 stripe = S.material("stripe", (.04, .04, .04))
+# the bays' painted walls and floors: saturated, so that what a lamp strikes tints everything around it. Keyed as
+# gallery_walls: 1 the west wall, -1 the east one, -2 the back wall, 0 the floor; the rest stays white or grey
+paint = lambda n, c: S.material("paint_" + n, c)
+COBALT, TURQUOISE, SUNFLOWER, TANGERINE, CORAL, ROSE, VIOLET, LEAF = (
+    paint("cobalt", (.05, .16, .75)), paint("turquoise", (.03, .55, .55)), paint("sunflower", (.88, .56, .04)),
+    paint("tangerine", (.88, .27, .03)), paint("coral", (.85, .16, .12)), paint("rose", (.80, .08, .32)),
+    paint("violet", (.32, .10, .70)), paint("leaf", (.18, .60, .08)))
+PAINT = {"corners": {1: COBALT, -2: TANGERINE}, "contact": {-1: CORAL, -2: TURQUOISE}, "convex": {1: SUNFLOWER, -1: VIOLET},
+         "detail": {1: TURQUOISE, -2: SUNFLOWER}, "penumbra": {1: TANGERINE, -1: COBALT}, "sun": {0: SUNFLOWER, -1: TURQUOISE},
+         "glossy": {1: COBALT, -1: CORAL}, "cove": {1: ROSE, -1: TURQUOISE}, "character": {1: TURQUOISE, -1: ROSE, -2: COBALT}}
+WARM, AMBER, COOL = (1, .86, .66), (1, .5, .16), (.66, .82, 1)
+BLUE, CYAN, MAGENTA = (.12, .32, 1), (.08, .75, 1), (1, .12, .55)
 # 3.1's sunlit room: a red terracotta tile floor
 red_floor = S.material("red_floor", tex=S.Tex("terracotta_tiles", *S.tiles([(.75, .08, .04), (.6, .06, .035)], (.55, .5, .45), .3, 4)))
 # 3.3: a semi-polished herringbone parquet, painted walls over a dark baseboard (keyed by the wall's facing: 1 the
@@ -117,6 +129,12 @@ def rect_light(name, c, hx, hz, radiance, col=(1, .95, .85)):
 
 def sphere_light(name, c, r, radiance, col=(1, .95, .85)):
     return S.sphere(name, c, r, S.material(name, (0, 0, 0), emission=col, strength=radiance), subdiv=4, extras={"light": "sphere"})
+
+
+def glow_strip(name, b, side, y, col, radiance, half=1.5, depth=2.0):
+    """a glowing bar along a bay's west (side -1) or east (+1) wall at height y: a coloured fill from the side, away
+    from the bay's key light; not tagged as a light (indirect only)"""
+    S.box(name, (b.xc + side * (BW / 2 - .08), y, b.z(depth)), (.08, .08, half), S.material(name, (.02, .02, .02), emission=col, strength=radiance))
 
 
 # ---- the block: hall, bays, portals, the 2.3 window and the partitions inside bays, as one closed mesh
@@ -181,12 +199,13 @@ def face_mat(p, d):
     b = bay_of(p) or next((b for b, o in ((SUN_B, WINDOW), (MOV_B, MOV_WIN), (REF_B, REF_SLOT)) if inside(p, o)), None)
     if b is None:
         return black  # outside the block
+    side = 0 if floor else None if ceiling else d[0] or 2 * d[2] * b.s
+    if side in PAINT.get(b.slug, {}) and not (b.slug == "penumbra" and any(inside(p, w) for w in WALLS)):
+        return PAINT[b.slug][side]
     if b.slug == "corners":
         return white
     if b.slug == "cove":
         return cove_white
-    if b.slug == "emissive":
-        return dark
     if b.slug == "bleed" and d[0] != 0:
         return red if d == (1, 0, 0) else green
     if b.slug == "movers" and floor and b.s * (p[2] - b.zw) > MOV_D + .3:  # the sunlit room's red floor
@@ -237,20 +256,21 @@ for b in BAYS:
     # the number on the hall floor in front of the portal, readable facing the bay
     text(f"floor_{b.num}", b.num, (b.xc, .005, b.s * .75), .7, .01, letters, S.Matrix.Identity(4) if b.s < 0 else RZ)
 
-# ---- hall: emissive ceiling panels between stations (indirect light only)
-hall_em = S.material("hall_panel", (.75, .75, .75), emission=(1, .95, .85), strength=3.0)
-for i in range(N_NORTH):
-    S.box(f"hall_panel_{i}", (X0 + 2.15 + PITCH * i + 1.075, H - .02, 0), (.2, .02, .6), hall_wall, face_mats={"-y": hall_em})
+# ---- hall: warm pools of light under every other station's ceiling panel, dim between them, where the bays' own colours
+# spill out of the portals (indirect light only)
+hall_em = S.material("hall_panel", (.75, .75, .75), emission=WARM, strength=60.0)
+for i in range(0, N_NORTH, 2):
+    S.box(f"hall_panel_{i}", (X0 + 2.15 + PITCH * i + 1.075, H - .02, 0), (.2, .02, .35), hall_wall, face_mats={"-y": hall_em})
 
 # ---- 1.1 concave corners: a white room with a block in its back corner (three-way corners)
 b = B["corners"]
-rect_light("light_1.1", (b.xc, b.zc), .5, .5, 5.0)
+rect_light("light_1.1", (b.xc + 1.2, b.z(1.4)), .4, .4, 30.0, WARM)
 S.box("corner_block", (b.x0 + .6, .45, b.zb - b.s * .6), (.6, .45, .6), white)
 S.box("corner_step", (b.x0 + .3, 1.05, b.zb - b.s * .3), (.3, .15, .3), white)
 
 # ---- 1.2 contact: a sphere resting on the floor, a box, a square pillar floor to ceiling
 b = B["contact"]
-rect_light("light_1.2", (b.xc, b.zc), .5, .5, 5.0)
+rect_light("light_1.2", (b.xc - 1.3, b.z(2.2)), .4, .4, 30.0, WARM)
 S.sphere("contact_sphere", (b.xc - 1.0, .45, b.zc - b.s * .3), .45, white, subdiv=4)
 S.box("contact_box", (b.xc + .9, .3, b.zc - b.s * .4), (.3, .3, .3), white, rot_y=.4)
 S.box("contact_pillar", (b.xc, H / 2, b.z(3.0)), (.2, H / 2, .2), white)
@@ -263,7 +283,8 @@ hole = ((c[0] - .6, c[0] + .6), (.3, 1.1), (c[1] - .6, c[1] + .6))
 win = ((c[0] - .35, c[0] + .35), (.45, 1.0), (c[1] - .9, c[1] - .6) if b.s > 0 else (c[1] + .6, c[1] + .9))
 cut3 = [sorted({*hb[i], *hole[i], *win[i]}) for i in range(3)]
 S.solid_grid("convex_box", *cut3, lambda p: not (inside(p, hole) or inside(p, win)), lambda p, d: white)
-sphere_light("light_1.3", (b.xc - 1.2, 2.9, b.z(.9)), .1, 30.0)
+sphere_light("light_1.3", (b.xc - 1.5, 2.3, b.z(.9)), .1, 110.0, WARM)
+S.box("glow_1.3", (c[0], .5, c[1]), (.2, .2, .2), S.material("glow_1.3", (.02, .02, .02), emission=MAGENTA, strength=9.0))
 
 # ---- 1.4 thin walls: the partition (in the block) and the bright light in the closed room behind it
 b = LEAK_B
@@ -271,7 +292,8 @@ sphere_light("light_1.4", (b.xc, 1.6, b.z((2.6 + T + D) / 2)), .12, 300.0)
 
 # ---- 1.5 fine detail: a slatted bench, steps and a railing (cm-scale parts) beside the bay's walls
 b = B["detail"]
-sphere_light("light_1.5", (b.xc + .8, 3.0, b.z(1.4)), .1, 30.0)
+# low beside the railing: the balusters and the bench throw long shadows across the bay
+sphere_light("light_1.5", (b.xc + 1.78, 1.5, b.z(1.9)), .1, 90.0, WARM)
 wood = S.material("wood", (.55, .4, .28))
 iron = S.material("iron", (.3, .3, .32), rough=.5, metal=1.0)
 bz = b.z(2.9)
@@ -290,7 +312,7 @@ S.box("rail", (rx, 1.02, b.z(1.8 + .72)), (.02, .02, .76), iron)
 
 # ---- 2.1 colour bleeding: red and green walls (in the block) facing a white box and sphere
 b = B["bleed"]
-rect_light("light_2.1", (b.xc, b.zc), .5, .5, 5.0)
+rect_light("light_2.1", (b.xc, b.zc), .5, .5, 20.0)
 S.box("bleed_box", (b.xc + .5, .4, b.zc + b.s * .4), (.4, .4, .4), white, rot_y=.3)
 S.sphere("bleed_sphere", (b.xc - .7, .4, b.zc - b.s * .3), .4, white, subdiv=4)
 
@@ -298,8 +320,8 @@ S.sphere("bleed_sphere", (b.xc - .7, .4, b.zc - b.s * .3), .4, white, subdiv=4)
 b = PEN_B
 xw, xe = (b.x0 + b.xc - .15) / 2, (b.xc + .15 + b.x0 + BW) / 2
 zl = b.z(2.4)
-rect_light("light_2.2_area", (xw, zl), .3, .3, 12.0)
-sphere_light("light_2.2_sphere", (xe, 3.3, zl), .04, 215.0)
+rect_light("light_2.2_area", (xw, zl), .3, .3, 36.0, WARM)
+sphere_light("light_2.2_sphere", (xe, 3.3, zl), .04, 700.0, COOL)
 for x, half in ((xw, "area"), (xe, "sphere")):
     for i, (y, dz) in enumerate(((.25, -1.0), (.9, 0.0), (1.7, 1.0))):
         S.box(f"plate_{half}_{i}", (x, y + T / 2, zl + b.s * dz), (.18, T / 2, .18), white)
@@ -307,12 +329,14 @@ for x, half in ((xw, "area"), (xe, "sphere")):
 # ---- 2.3 sun and sky through a window (in the block): a sunlit patch on the floor, a box in the shade
 b = SUN_B
 assert b.s > 0  # the window faces the sun
-S.sun("sun", SUN_DIR, (30.0, 26.0, 21.0))
+S.sun("sun", SUN_DIR, (90.0, 77.0, 60.0))
 S.box("sun_box", (b.x0 + .5, .35, b.z(1.0)), (.35, .35, .35), white)
 
 # ---- 2.4 glossy and metal: spheres at roughness 0.05-0.6, metal (front) and dielectric (back), dark stripes behind
 b = B["glossy"]
-sphere_light("light_2.4", (b.xc, 3.0, b.z(1.0)), .1, 40.0)
+sphere_light("light_2.4", (b.xc, 3.0, b.z(1.0)), .1, 90.0)
+glow_strip("glow_2.4_west", b, -1, 1.3, CYAN, 5.0)
+glow_strip("glow_2.4_east", b, 1, 1.3, MAGENTA, 5.0)
 for i, r in enumerate((.05, .15, .3, .45, .6)):
     x = b.xc + .7 * (i - 2)
     S.sphere(f"metal_{r:g}", (x, .22, b.z(2.0)), .22, S.material(f"metal_{r:g}", (.9, .9, .92), rough=r, metal=1.0), subdiv=4)
@@ -322,16 +346,17 @@ for i in range(4):
 
 # ---- 2.5 emissive surfaces: a small bright panel (not a tagged light) in a dark bay
 b = B["emissive"]
-em = S.material("emissive_panel", (.75, .75, .75), emission=(1, .9, .7), strength=20.0)
-S.box("emissive_panel", (b.xc, 1.6, b.zb - b.s * .03), (.25, .25, .03), dark, face_mats={"-z" if b.s > 0 else "+z": em})
-S.box("emissive_box", (b.xc + 1.0, .4, b.zc), (.4, .4, .4), dark)
-S.sphere("emissive_sphere", (b.xc - 1.0, .35, b.zc - b.s * .3), .35, dark, subdiv=4)
+em = S.material("emissive_panel", (.75, .75, .75), emission=AMBER, strength=26.0)
+S.box("emissive_panel", (b.xc, 1.6, b.zb - b.s * .03), (.4, .4, .03), dark, face_mats={"-z" if b.s > 0 else "+z": em})
+glow_strip("glow_2.5", b, 1, 2.4, BLUE, 7.0, half=1.4)
+S.box("emissive_box", (b.xc + 1.0, .4, b.zc), (.4, .4, .4), white)
+S.sphere("emissive_sphere", (b.xc - 1.0, .35, b.zc - b.s * .3), .35, white, subdiv=4)
 
 # ---- 2.6 cove: a high-albedo bay lit only by the ceiling's bounce (a light behind a lip on a high shelf)
 b = B["cove"]
 S.box("cove_shelf", (b.xc, 2.9, b.zb - b.s * .25), (BW / 2, .13, .25), cove_white)
 S.box("cove_lip", (b.xc, 3.18, b.zb - b.s * .37), (BW / 2, .15, .13), cove_white)
-sphere_light("light_2.6", (b.xc, 3.12, b.zb - b.s * .14), .07, 260.0)
+sphere_light("light_2.6", (b.xc, 3.12, b.zb - b.s * .14), .07, 600.0, WARM)
 S.sphere("cove_sphere", (b.xc - .9, .45, b.zc), .45, cove_white, subdiv=4)
 S.box("cove_box", (b.xc + .9, .5, b.zc + b.s * .5), (.4, .5, .4), cove_white)
 
@@ -355,7 +380,10 @@ S.sphere("mover_sphere", (b.x0 + .7, .4, b.z(1.2)), .4, white, subdiv=4)
 
 # ---- 3.2 skinned character: on a plinth, facing the portal
 b = B["character"]
-sphere_light("light_3.2", (b.xc + 1.0, 3.0, b.z(1.2)), .1, 30.0)
+# a warm key from high on one side, a cyan and a magenta bar at the back on either side of him
+sphere_light("light_3.2", (b.xc + 1.4, 2.9, b.z(.9)), .1, 120.0, WARM)
+glow_strip("glow_3.2_west", b, -1, 1.2, CYAN, 7.0, half=1.0, depth=2.9)
+glow_strip("glow_3.2_east", b, 1, 1.2, MAGENTA, 7.0, half=1.0, depth=2.9)
 S.cylinder("character_plinth", (b.xc, 0, b.zc), (b.xc, .1, b.zc), .6, grey_floor)
 character.figure((b.xc, .1, b.zc), 0 if b.s < 0 else math.pi)
 
@@ -364,7 +392,7 @@ character.figure((b.xc, .1, b.zc), 0 if b.s < 0 else math.pi)
 # sphere, the same size and radiance, the cube and the strips are emitters seen through the cascades only (the light
 # budget is spent), so the two spheres compare the two paths
 b = B["gallery"]
-sky_em = S.material("skylight", (.75, .75, .75), emission=(1, .93, .8), strength=4.0)
+sky_em = S.material("skylight", (.75, .75, .75), emission=(1, .93, .8), strength=9.0)
 for i, dx in enumerate((-1.0, 1.0)):
     S.box(f"skylight_{i}", (b.xc + dx, H - .01, b.zc), (.25, .01, 1.3), white, face_mats={"-y": sky_em})
 ped = S.material("pedestal", (.82, .82, .82))
