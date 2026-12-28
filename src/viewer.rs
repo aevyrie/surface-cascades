@@ -64,7 +64,7 @@ struct ViewU {
     near_dist: [f32; 4],
     /// xy: primary-ray sample offset in pixels (TAA); z: 1 where TAA makes the image
     jit: [f32; 4],
-    /// shadow quality (SHADOW_QUALITY): x the weak-light share, y the grid stride
+    /// shadow quality (SHADOW_QUALITY): x the weak-light share, y the grid stride, z the tiles' stride, w the most lights marched per point
     dl: [f32; 4],
 }
 
@@ -129,9 +129,10 @@ pub struct ViewPasses {
     /// view pipelines specialized per (debug view, primary mode), compiled on first use, each with its direct pass
     /// (view.wgsl dl_main, run before it where DL_PASS holds); `view_src` composes the full source with the
     /// specialization lines to rewrite
-    /// per (debug, primary, B, reflections: refl_key): the view pass, the direct pass, the quarter-rate reflections
+    /// per (debug, primary, B, reflections: refl_key): the view pass, the direct pass's three (what needs no march, the
+    /// marches, their sum), the quarter-rate reflections
     /// pass where the source reflects at quarter rate (view.wgsl REFL_HALF), and the direct pass's filled pixels
-    view_pipes: std::collections::HashMap<(u32, u32, bool, u8), (Pipe<wgpu::ComputePipeline>, Pipe<wgpu::ComputePipeline>, Option<Pipe<wgpu::ComputePipeline>>, Pipe<wgpu::ComputePipeline>)>,
+    view_pipes: std::collections::HashMap<(u32, u32, bool, u8), (Pipe<wgpu::ComputePipeline>, [Pipe<wgpu::ComputePipeline>; 3], Option<Pipe<wgpu::ComputePipeline>>, Pipe<wgpu::ComputePipeline>)>,
     /// near trace and its filter (view.wgsl near_main, near_filter_main) per (primary mode, B), compiled with its first view pipeline
     near_pipe: std::collections::HashMap<(u32, bool), [Pipe<wgpu::ComputePipeline>; 2]>,
     /// screen-tile shadow clearance (view.wgsl tile_main, tile_light_main, tile_mask_main), compiled with the first view
@@ -275,14 +276,14 @@ impl ViewPasses {
         }
     }
 
-    /// This frame's shadow quality (stride, weak share): the setting's, its stride widened (to 8 at most) until the grid
+    /// This frame's shadow quality (stride, weak share, most lights marched per point): the setting's, its stride widened (to 8 at most) until the grid
     /// has at most the setting's number of points, so the march costs the same at any resolution. In the B frames of an
     /// in-process A/B, the one env VIEW_SHADOW_B names
-    fn shadow_q(&self, f: &FrameState) -> (u32, f32) {
+    fn shadow_q(&self, f: &FrameState) -> (u32, f32, u32) {
         let b = self.view_b.then(|| std::env::var("VIEW_SHADOW_B").ok()).flatten();
-        let (s0, weak, max) = b.and_then(|v| shadow_quality(&v)).unwrap_or(f.shadow_q);
+        let (s0, weak, max, lights) = b.and_then(|v| shadow_quality(&v)).unwrap_or(f.shadow_q);
         let fits = |s: u32| f.res.x.div_ceil(s) as u64 * f.res.y.div_ceil(s) as u64 <= max as u64;
-        ((s0..8).find(|&s| fits(s)).unwrap_or(8), weak)
+        ((s0..8).find(|&s| fits(s)).unwrap_or(8), weak, lights)
     }
     /// The screen tiles' stride (view.wgsl tile_at): where the direct pass runs only its marched pixels read the tiles,
     /// so a tile holds 8x8 of them; elsewhere the view pass marches every pixel.
@@ -320,8 +321,10 @@ impl ViewPasses {
             let s = source.clone();
             let half = source().contains("const REFL_HALF: bool = true;");
             let pipe = compute_pipeline(device, "view", move || if half { s().replace(SPEC_TRACE0, "const SPEC_TRACE: bool = false;") } else { s() }, &[&solver.g0_layout, &self.view_layout]);
-            let s = source.clone();
-            let dl = compute_pipeline_entry(device, "direct light", move || s(), "dl_main", &[&solver.g0_layout, &self.edge_layout]);
+            let dl = [("direct light", "dl_main"), ("shadow marches", "dl_ray_main"), ("direct light sum", "dl_sum_main")].map(|(label, entry)| {
+                let s = source.clone();
+                compute_pipeline_entry(device, label, move || s(), entry, &[&solver.g0_layout, &self.edge_layout])
+            });
             let s = source.clone();
             let sp = half.then(|| compute_pipeline_entry(device, "reflections", move || s(), "spec_main", &[&solver.g0_layout, &self.trace_layout]));
             let s = source.clone();
@@ -370,7 +373,7 @@ impl ViewPasses {
             near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), 0],
             near_dist: { let (s, g) = near_grid(f.res, f.near_points); [f.near_dist, s, g[0] as f32, g[1] as f32] },
             jit: [jit.x, jit.y, taa as u32 as f32, 0.0],
-            dl: { let q = self.shadow_q(f); [q.1, q.0 as f32, self.tile_stride(f) as f32, 0.0] },
+            dl: { let q = self.shadow_q(f); [q.1, q.0 as f32, self.tile_stride(f) as f32, q.2 as f32] },
         };
         uploads.write_buffer(&self.view_u, 0, bytemuck::bytes_of(&u));
         let c = MOVER_PROBE_COLOR;
@@ -493,16 +496,20 @@ impl ViewPasses {
             ],
             &[1, 4],
         );
-        // the refined cells: their number, the workgroups, then two words each (at most the cells of a grid of stride 2)
+        // the direct pass's lists: 8 words, two per refined cell (at most those of a grid of stride 2), and from stride 4 on
+        // a word per march: a grid pixel or refined sample asks for at most DL_MOST, and the cells have DL_REFINE_MAX samples or
+        // four for each of the grid's pixels
+        let ngrid = (res.x.div_ceil(4) as u64 * res.y.div_ceil(4) as u64).min(SHADOW_QUALITY[0].3 as u64);
+        let marches = DL_MOST as u64 * (4 * ngrid).max(131_072);
         let edges = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shadow edges"),
-            size: (4 + 2 * nquad) * 4,
+            size: (8 + (2 * nquad).max(2 * ngrid + marches)) * 4,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let edge_args = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("edge shadows args"),
-            size: 12,
+            size: 24,
             usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -600,7 +607,8 @@ impl ViewPasses {
         {
             let b = self.view_b;
             let Some((pipe, dl, sp, fill)) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b, self.view_key.2)) else { return };
-            let (Some(pipe), Some(dl), Some(fill), Some(shade), Some(sum)) = (pipe.get(), dl.get(), fill.get(), solver.hit.pipe.get(), solver.hit.sum.get()) else { return };
+            let (Some(pipe), Some(fill), Some(shade), Some(sum)) = (pipe.get(), fill.get(), solver.hit.pipe.get(), solver.hit.sum.get()) else { return };
+            let [Some(ask), Some(march), Some(gather)] = dl.each_ref().map(|p| p.get()) else { return };
             // the near trace (view.wgsl near_main) at its grid's pixels of this frame's G-buffer, its hits' light, and the
             // filter of its points (near_filter_main), which the view pass reads
             if f.near == 1 {
@@ -644,31 +652,38 @@ impl ViewPasses {
                 let label = if b { "reflections hits B" } else { "reflections hits" };
                 solver.hit.run(enc, timer, label, &solver.g0, &t.bg_lobe_hits, &t.lists, &[(&shade, 0), (&sum, points)]);
             }
-            // the direct pass (view.wgsl DL_PASS: shaded views on the G-buffer): the marched pixels' shadow factors, then
-            // every pixel's light through them (view.wgsl dl_main, dl_fill_main)
+            // the direct pass (view.wgsl DL_PASS: shaded views on the G-buffer): the marched pixels' shadow factors (dl_main,
+            // dl_ray_main, dl_sum_main), then every pixel's light through them (dl_fill_main)
             if f.primary == 2 && !self.sh_count && (f.debug == 0 || f.debug == 4) && f.skip & 1 == 0 {
                 let s = self.shadow_q(f).0.max(1);
                 let marched = [t.res.x.div_ceil(s).div_ceil(8), t.res.y.div_ceil(s).div_ceil(8), 1];
                 let every = [t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1];
-                // between them, the cells that a shadow edge crosses are refined (dl_edge_main, then dl_main again)
+                // between them, the cells that a shadow edge crosses are refined (dl_edge_main, then the three again)
                 let edge = self.edge_pipe[b as usize].as_ref().and_then(Pipe::get).filter(|_| s > 1 && f.skip & 2 == 0);
-                enc.clear_buffer(&t.edges, 0, Some(16));
-                let mut passes = vec![("direct light", &dl, &t.bg_edge, marched)];
+                enc.clear_buffer(&t.edges, 0, Some(32));
+                // what a pass goes over: n groups, or as many as the lists say from a byte of theirs on (the cells', the marches')
+                const CELLS: [u32; 3] = [0, 4, 0];
+                const RAYS: [u32; 3] = [0, 20, 12];
+                let rays = |over| if s >= 4 { RAYS } else { over };
+                let mut passes = vec![("direct light", &ask, &t.bg_edge, marched), ("shadow marches", &march, &t.bg_edge, rays(marched)), ("direct light sum", &gather, &t.bg_edge, marched)];
                 if let Some(find) = &edge {
                     passes.push(("shadow edges", find, &t.bg_edge, marched));
-                    passes.push(("edge shadows", &dl, &t.bg_edge, [0; 3]));
+                    passes.push(("edge shadows", &ask, &t.bg_edge, CELLS));
+                    passes.push(("edge marches", &march, &t.bg_edge, rays(CELLS)));
+                    passes.push(("edge sum", &gather, &t.bg_edge, CELLS));
                 }
                 passes.push(("direct light fill", &fill, &t.bg_view, every));
                 for (label, pipe, bg, n) in passes {
-                    if n[0] == 0 { enc.copy_buffer_to_buffer(&t.edges, 4, &t.edge_args, 0, 12); }
+                    if label == "edge shadows" { enc.clear_buffer(&t.edges, 16, Some(16)); }
+                    let listed = n[0] == 0;
+                    if listed { enc.copy_buffer_to_buffer(&t.edges, n[1] as u64, &t.edge_args, n[2] as u64, 12); }
                     serial_barrier(enc);
                     let tl = if b { format!("{label} B") } else { label.to_string() };
                     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(&tl) });
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, &solver.g0, &[]);
                     pass.set_bind_group(1, bg, &[]);
-                    // [0; 3]: the listed cells'
-                    if n[0] == 0 { pass.dispatch_workgroups_indirect(&t.edge_args, 0) } else { pass.dispatch_workgroups(n[0], n[1], n[2]) }
+                    if listed { pass.dispatch_workgroups_indirect(&t.edge_args, n[2] as u64) } else { pass.dispatch_workgroups(n[0], n[1], n[2]) }
                 }
             }
             serial_barrier(enc);
@@ -772,8 +787,8 @@ pub struct Controls {
     pub gi_work: u32,
     /// the clipmap brick cache's memory cap, MB (setting clipMB; None: the start's, `--clip-mb`)
     pub clip_mb: Option<f32>,
-    /// direct-light shadow quality (setting shadowQuality: SHADOW_QUALITY's, or a grid stride): (stride, weak share, points)
-    pub shadow_q: (u32, f32, u32),
+    /// direct-light shadow quality (setting shadowQuality: SHADOW_QUALITY's, or a grid stride): (stride, weak share, points, lights)
+    pub shadow_q: (u32, f32, u32, u32),
     /// probes are marked as they are read and as they change, and those run first (lod.rs)
     pub lod_vis: bool,
     pub movers: bool,
@@ -814,17 +829,21 @@ pub struct Controls {
 const SPEC_TRACE0: &str = "const SPEC_TRACE: bool = true;";
 
 /// Direct-light shadow quality (setting shadowQuality; the first is the default): (name, grid stride, weak-light
-/// share, the grid's points at most: above that the stride widens, Viewer::shadow_q; 130,000 is stride 4 at 1920x1080).
+/// share, the grid's points at most: above that the stride widens, Viewer::shadow_q; 130,000 is stride 4 at 1920x1080, the
+/// most lights marched per point: DL_MOST at most where there is a list of marches, strides 4 and up).
 /// The pixels on a grid of that stride march their shadow factors, every pixel takes its grid cell's marched corners'
 /// on the same surface (view.wgsl dl_fill_main), and cells that a shadow edge crosses are marched per pixel
 /// (dl_main); reference marches every pixel. Lights whose unshadowed share of a pixel's direct light is at most
-/// the weak share over the lights' number take the probes' factors (view.wgsl dl_march). The setting also takes a
+/// the weak share over the lights' number take the probes' factors (view.wgsl dl_known). The setting also takes a
 /// stride (1-8), used as it is, for the default share.
-pub const SHADOW_QUALITY: [(&str, u32, f32, u32); 3] = [("high", 4, 0.05, 130_000), ("low", 8, 0.05, 130_000), ("reference", 1, 0.05, u32::MAX)];
-/// The setting's value v: (stride, weak share, points)
-fn shadow_quality(v: &str) -> Option<(u32, f32, u32)> {
-    let named = SHADOW_QUALITY.iter().find(|q| q.0 == v).map(|q| (q.1, q.2, q.3));
-    named.or_else(|| v.parse().ok().filter(|s| (1..=8).contains(s)).map(|s| (s, SHADOW_QUALITY[0].2, u32::MAX)))
+pub const SHADOW_QUALITY: [(&str, u32, f32, u32, u32); 3] =
+    [("high", 4, 0.05, 130_000, DL_MOST), ("low", 8, 0.05, 130_000, DL_MOST), ("reference", 1, 0.05, u32::MAX, 32)];
+/// the most lights a point marches at any setting with a list of marches
+const DL_MOST: u32 = 4;
+/// The setting's value v: (stride, weak share, points, lights)
+fn shadow_quality(v: &str) -> Option<(u32, f32, u32, u32)> {
+    let named = SHADOW_QUALITY.iter().find(|q| q.0 == v).map(|q| (q.1, q.2, q.3, q.4));
+    named.or_else(|| v.parse().ok().filter(|s| (1..=8).contains(s)).map(|s| (s, SHADOW_QUALITY[0].2, u32::MAX, SHADOW_QUALITY[0].4)))
 }
 
 /// Contact detail (setting contactDetail; the first is the default): (name, the near trace's points per frame). Fewer
@@ -883,7 +902,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, lit:
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodVis": c.lod_vis,
             "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "giQuality": crate::solver::GI_QUALITY.iter().find(|q| q.1 == c.gi_work).map_or("high", |q| q.0),
-            "shadowQuality": SHADOW_QUALITY.iter().find(|q| (q.1, q.2, q.3) == c.shadow_q).map_or(c.shadow_q.0.to_string(), |q| q.0.to_string()),
+            "shadowQuality": SHADOW_QUALITY.iter().find(|q| (q.1, q.2, q.3, q.4) == c.shadow_q).map_or(c.shadow_q.0.to_string(), |q| q.0.to_string()),
             "moverContact": c.mover_contact, "freezeCascades": c.freeze, "freeze": c.time_frozen.is_some(),
             "probes": c.probes, "probeAge": c.probe_age, "debug": DEBUG_KEYS[(c.debug as usize).min(DEBUG_KEYS.len() - 1)],
             "view": crate::reference::VIEWS[c.view as usize], "diff": if c.diff_abs { "abs" } else { "rel" },
@@ -1340,7 +1359,7 @@ impl Controls {
             lod_hit_c0: o.lod_hit_c0,
             gi_work: crate::solver::GI_QUALITY[0].1,
             clip_mb: None,
-            shadow_q: (SHADOW_QUALITY[0].1, SHADOW_QUALITY[0].2, SHADOW_QUALITY[0].3),
+            shadow_q: (SHADOW_QUALITY[0].1, SHADOW_QUALITY[0].2, SHADOW_QUALITY[0].3, SHADOW_QUALITY[0].4),
             movers: o.movers.unwrap_or(true),
             mover_contact: o.mover_contact.unwrap_or(0.0),
             freeze: false,

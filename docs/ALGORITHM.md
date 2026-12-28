@@ -776,8 +776,8 @@ runs it meets. Blocked lights take shadow factor 0 without a march; this covers 
 thin for the probes' larger balls (below) to prove.
 
 A pixel's direct light and its highlights are shaded in passes of their own before the view pass, which adds them
-to the pixel's indirect and reflected light. The first (`view.wgsl` `dl_main`) marches the shadows and keeps each
-light's shadow factor and the irradiance they let through; it runs on a grid of pixels (setting `shadowQuality`: stride 4 by default, one pixel in 16; low
+to the pixel's indirect and reflected light. The first (`view.wgsl` `dl_main`, `dl_ray_main`, `dl_sum_main`, below) march the shadows and keep each
+light's shadow factor and the irradiance they let through; they run on a grid of pixels (setting `shadowQuality`: stride 4 by default, one pixel in 16; low
 8; reference 1, every pixel). Above 1920x1080 the stride widens, to 8 at most, so that the grid keeps at most 130,000
 points and the marches cost the same at any resolution (a stride given as a number is used as it is). The last
 (`dl_fill_main`) runs on every pixel without a
@@ -807,22 +807,34 @@ passes the cells such an edge may cross are refined. `dl_edge_main` lists, with 
 corners (its own and those around them: an edge's faint rim reaches into cells whose own corners agree) have factors for a
 light that differ by more than 0.35, and each whose own corners lie on different surfaces (a contact shadow along the crease
 can be thinner than a cell), where that can make more than 3% of the direct light there; not lights weak enough to take
-the probes' factors (below), which both the grid and its cells do (moving objects march every light: the probes around
-them stand in the room or in the object itself). `dl_main`, run again, marches these
-lights at the listed cells' own pixels; the other lights
-keep the corners' mean. The tile's proofs are used where the pixel's ray starts inside the tile's ball. The fill then
+the probes' factors (below), which both the grid and its cells do (not on moving objects: the probes around
+them stand in the room or in the object itself). The marching passes, run again, march these
+lights at the listed cells' own pixels. The tile's proofs are used where the pixel's ray starts inside the tile's ball. The fill then
 takes such a cell's samples in place of its corners. Where every pixel of the listed
 cells would take more than 131,072 samples, they are spaced by the least number of pixels that stays below that, in all
 cells alike and at most half a cell, and the fill interpolates between them, also across the borders of neighbouring
 refined cells, which softens the edges. Every listed cell is refined, with 2x2 samples at least, also where that takes
 more: the list is in the order the cells arrive, which changes from frame to frame, so any that were left out would be
 others each frame, and the shadow edges of a still picture would flicker. The grid bounds the cost: four samples for each
-of its points. A light that no sample near the pixel knows takes the grid corners' factor.
+of its points. The lights that aren't marched there take the grid corners' factor.
 
 A light whose unshadowed irradiance at a grid pixel is at most 5% / N of that of the N lights reaching it takes its
 shadow factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of
 what the N can give, so their coarser shadows can move the pixel's direct light by no more than that. Lights proved
 blocked count too: otherwise the choice, and with it the light's shadow, would change from one tile to the next.
+
+What a point can cost is bounded. It marches at most four lights (`shadowQuality` reference: all), the
+strongest by the irradiance they would give it unshadowed. The others take the probes' factors as well, never a march of their
+own. So that no shadow jumps where two lights change places in that order, as the camera or a light moves, a light's own
+factor counts by how far its strength lies above that of the strongest light left out: not at all at the same strength, alone
+from 1.25 times that on; the probes' factor makes up the rest. Whether a light is proved blocked or clear doesn't enter, for the
+reason above. On a moving object, and where no probe covers the point, its strongest
+lights count whole and the others take the mean factor of those, weighted by strength.
+
+A pixel's marches run side by side. A pass lasts as long as its slowest thread, and a thread that marched all of a pixel's lights
+in turn would take several times the longest march. So `dl_main` finds the factors known without a march and lists the
+marches left, one entry per pixel and light; `dl_ray_main`, dispatched over the list, does one per thread; `dl_sum_main` gathers a
+pixel's factors. As the lights per point are bounded, the list has room for all of them.
 
 The hits of every ray pass (cascades, coarse probes' near fields, mover cascades, near trace, reflections) are shaded
 in one place (`hit_shade.wgsl`): the pass that traces stores each hit's point, direction and weight, and a dispatch right
