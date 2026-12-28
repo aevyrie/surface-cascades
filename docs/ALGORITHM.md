@@ -113,8 +113,10 @@ none with `textures` off).
 F0 = 0.04 over the rest of the material, on static, moving and skinned meshes. All under it, the emission too, loses the coat's
 directional albedo toward the viewer, c · (0.04 A + B) at the coat's roughness (`coat_albedo`), as Cycles layers it. The coat takes
 the pixel's traced reflection; the lobe under it, usually far wider, reads the probes' merged radiance alone
-(Specular lobe), at quarter rate where the reflections are, so a coated pixel traces one cone like any other. Where neighbouring pixels' normals differ by over 3°, as on a thin rim, the
-coat is as rough as that spread, or a lamp's reflection there would sparkle (`coat_rough_px`). A ray hit adds the coat's albedo to the
+(Specular lobe), at quarter rate where the reflections are, so a coated pixel traces one cone like any other. Where neighbouring pixels' normals differ by over 3°, as on a
+thin rim, the coat's lobe is as wide as that spread, or a lamp's reflection there would sparkle (`coat_rough_px`): times N·V twice at
+a graze, where the spread turns the reflection less and a wide cone would meet the surface beside it, and with the strength of the
+coat's own roughness. A ray hit adds the coat's albedo to the
 share it reflects (`hit_albedo`). The table of materials holds the coat in the spare bits of roughness and metal (`mesh.rs`
 `MeshMaterial::row`), and scenes without coats compile none of this.
 

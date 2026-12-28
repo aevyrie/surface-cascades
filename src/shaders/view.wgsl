@@ -600,17 +600,20 @@ fn lambert(mat: Material) -> bool { return (mat.metal < .01 && mat.rough > .95 &
 // (COAT_ONE; at quarter rate from its quads, as the coat: spec_half), so a coated pixel costs one trace as any other, and the lights at any distance give it highlights: only with
 // reflections at full are both traced.
 const COAT_ONE: bool = REFL_MED || REFL_HALF;
-fn traced_rough(mat: Material) -> f32 { if (coated(mat)) { return mat.coat_rough; } return mat.rough; }
+fn traced_rough(mat: Material) -> f32 { if (coated(mat)) { return max(mat.coat_rough, g_coat_r); } return mat.rough; }
+var<private> g_coat_r: f32 = 0.;   // coat_rough_px of the pixel (surf_mat): how wide its coat's lobe is; how much it reflects goes by the material's
 var<private> g_px: vec2i;   // the pixel of the raster primary hit
 fn surf_mat(p: vec3f, id: f32) -> Material {
   var mat = material(p, id); if (g_has_alb) { mat.alb = g_alb; }
-  if (coated(mat) && PRIMARY == 2u) { mat.coat_rough = coat_rough_px(mat.coat_rough); }
+  if (coated(mat) && PRIMARY == 2u) { g_coat_r = coat_rough_px(mat.coat_rough); }
   return mat;
 }
 // The coat's roughness for the pixel. On a rim a pixel or two wide its mirror directions spread over the whole room, and the
 // reflection of a lamp there would come and go with every step of the camera: from 3 degrees between neighbouring pixels'
 // normals on, the coat is as rough as that spread (Tokuyoshi and Kaplanyan 2019, Improved Geometric Specular
-// Antialiasing). Neighbours across a crease (over 45 degrees), on another surface or of another material don't count.
+// Antialiasing). It keeps the strength of the coat's own roughness (coat_albedo): at a graze a rougher coat reflects far
+// less, and the rim's pixels with a neighbour to compare with would part from those without. Neighbours across a crease
+// (over 45 degrees), on another surface or of another material don't count.
 fn coat_rough_px(rough: f32) -> f32 {
   let n = gb_normal(g_px); let r = vec2i(frame.res) - 1; var d = 0.;
   let p = gb_point(g_px); let fp = 2. * length(p - frame.eye.xyz) * frame.tan_h / frame.res.y;
@@ -618,7 +621,9 @@ fn coat_rough_px(rough: f32) -> f32 {
     let q = min(g_px ^ vec2i(1 - i, i), r); let m = gb_normal(q);
     if (m.w == n.w && dot(m.xyz, n.xyz) > .7 && abs(dot(gb_point(q) - p, n.xyz)) < 1.5 * fp) { d = max(d, dot(m.xyz - n.xyz, m.xyz - n.xyz)); }
   }
-  let k = min(.64 * max(d - .0027, 0.), .18);
+  // At a graze the spread turns the reflection sideways by its N.V alone, and a lobe wider than the reflection stands above
+  // the surface (1.25 alpha, lobe_radiance's cone) would meet what lies beside it: both bound it.
+  let nv = max(-dot(px_ray(vec2f(g_px)), n.xyz), 0.); let up = .8 * nv * nv; let k = min(.64 * max(d - .0027, 0.), min(up * up, .18));
   return sqrt(sqrt(rough * rough * rough * rough + k));
 }
 // The direct pass (dl_main) shades the pixel's direct light and its highlights on its own, before the view pass, which
@@ -659,7 +664,7 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   if (coated(mat)) {
     let a = coat_albedo(mat, NoV); g_lobe_m = cm; let S = (1. - a) * spec_w * Li + a * spec_mix(Lc, g_spec_e);
     // (the direct pass has both lobes' highlights in one: dl_fill_px)
-    if (!DL_PASS) { g_lobe_t = ct; Sd = (1. - a) * spec_ms_gain(F0, ab) * Sd + mat.coat * direct_spec(p, n, V, vec3f(.04), mat.coat_rough); }
+    if (!DL_PASS) { g_lobe_t = ct; Sd = (1. - a) * spec_ms_gain(F0, ab) * Sd + mat.coat * direct_spec(p, n, V, vec3f(.04), traced_rough(mat)); }
     *spec_out = S + Sd;
     return (1. - a) * (mat.em + kd / PI * E) + *spec_out;
   }
@@ -697,7 +702,8 @@ fn spec_half(pn: vec3f, n: vec3f, R: vec3f, rough: f32, mat: Material) -> vec4f 
     let dp = s1.xyz - pn;
     if (abs(dot(dp, n)) > 1.5 * fp + .01 || length(dp) > 6. * fp + .03 || dot(unpack_n(s1.w), n) < .9) { continue; }
     let s0 = hist[k];
-    if (abs(s0.w - rough) > REFL_HALF_DR) { continue; }
+    if (!coat && abs(s0.w - rough) > REFL_HALF_DR) { continue; }
+    // (a coat's own differs from pixel to pixel on a rim, coat_rough_px: the roughness under it tells the material)
     if (coat) {
       let b = hist[spec_base_at(u32(q.y * nq.x + q.x))]; if (abs(b.w - mat.rough) > REFL_HALF_DR) { continue; }
       base += wb * b.rgb;
@@ -933,7 +939,7 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
     g_lobe_t = select(0., lobe_t_end(p + n * g_bias, traced_rough(mat)), traced);
     S = spec_surf(n, V, mix(vec3f(.04), mat.alb, mat.metal), mat.rough);
     if (coat) {
-      g_dl_c = spec_surf(n, V, vec3f(.04), mat.coat_rough); g_dl_cs = vec3f(0.); g_dl_t = vec2f(0., g_lobe_t);
+      g_dl_c = spec_surf(n, V, vec3f(.04), traced_rough(mat)); g_dl_cs = vec3f(0.); g_dl_t = vec2f(0., g_lobe_t);
       if (!COAT_ONE && traced) { g_dl_t.x = lobe_t_end(p + n * g_bias, mat.rough); }
       g_lobe_t = g_dl_t.x;
     }
