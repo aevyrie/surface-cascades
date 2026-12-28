@@ -26,7 +26,7 @@ pub struct SdfProvider {
     pub wgsl: &'static str,
     /// CPU static geometry (snapper): the distance, and for mesh scenes the triangles.
     pub sdf: Geometry,
-    /// mesh material table (alb.rgb, rough, em.rgb, metal)
+    /// mesh material table (`MeshMaterial::row`: alb.rgb, rough, em.rgb, metal, and the coat)
     pub mesh_mats: Vec<[f32; 8]>,
     /// mesh scenes: raster data for the viewer's G-buffer
     pub raster: Option<crate::raster::RasterData>,
@@ -99,16 +99,10 @@ pub async fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts, pause: &impl 
     let mut outside: Vec<Vec3> = spec.outside.iter().map(|p| Vec3::from_array(*p)).collect();
     outside.push(scene.camera.target);
     outside.extend(scene.camera.eye);
-    let mesh_mats: Vec<[f32; 8]> = mesh
-        .materials
-        .iter()
-        .map(|m: &MeshMaterial| {
-            [m.albedo.x, m.albedo.y, m.albedo.z, m.rough, m.emission.x, m.emission.y, m.emission.z, m.metal]
-        })
-        .collect();
+    let mesh_mats: Vec<[f32; 8]> = mesh.materials.iter().map(MeshMaterial::row).collect();
     if std::env::var("MESH_MATS").is_ok() {
         for (i, m) in mesh.materials.iter().enumerate() {
-            println!("mat {i:>3} {:<28} alb {:.3?} rough {:.3} metal {:.3}", m.name, m.albedo.to_array(), m.rough, m.metal);
+            println!("mat {i:>3} {:<28} alb {:.3?} rough {:.3} metal {:.3} coat {:.3} rough {:.3}", m.name, m.albedo.to_array(), m.rough, m.metal, m.coat, m.coat_rough);
         }
     }
     let raster_movers: Vec<_> = scene.movers.iter().filter_map(|m| Some(((m.mesh?)(), m.pose))).take(crate::raster::MAX_MV).collect();

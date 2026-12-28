@@ -52,7 +52,7 @@ fn scene_dynamic(p: vec3f) -> vec2f {
 }
 fn material(p: vec3f, id: f32) -> Material {
   let a = frame.params[2].x;
-  var m = Material(vec3f(a), vec3f(2. * (1. - a)), 1., 0.);
+  var m = Material(vec3f(a), vec3f(2. * (1. - a)), 1., 0., 0., 0.);
   if (id > .5) { m.rough = .35; m.metal = 1.; }
   return m;
 }

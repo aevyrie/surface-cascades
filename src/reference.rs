@@ -82,7 +82,10 @@ fn tracer_source(scene_wgsl: &str, direct: bool) -> String {
     let fields = src("fields.wgsl");
     assert!(fields.contains(MV), "sdf_mesh_movers missing from fields.wgsl");
     let fields = fields.replace(MV, "fn sdf_mesh_movers_fields(p: vec3f) -> vec2f {");
-    [&*src("common.wgsl"), &fields, &src("scene_lib.wgsl"), scene_wgsl, &tracer].join("\n")
+    let common = src("common.wgsl");
+    assert!(common.contains(crate::solver::COATS0), "COATS line missing from common.wgsl");
+    let common = common.replace(crate::solver::COATS0, "const COATS: bool = true;");
+    [&*common, &fields, &src("scene_lib.wgsl"), scene_wgsl, &tracer].join("\n")
 }
 
 /// The tracer as naga writes it back after removing everything its entry points don't reach: comments, formatting,

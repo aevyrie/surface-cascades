@@ -24,6 +24,9 @@ pub struct MeshMaterial {
     pub emission: Vec3,
     pub rough: f32,
     pub metal: f32,
+    /// clear coat over the whole (KHR_materials_clearcoat): how much of it there is, and its roughness
+    pub coat: f32,
+    pub coat_rough: f32,
     /// raster data (viewer G-buffer): linear baseColorFactor, base-colour image index, TEXCOORD set,
     /// alpha cutoff (MASK: alphaCutoff, BLEND: 0.5, OPAQUE: -1)
     pub base_color: [f32; 4],
@@ -82,6 +85,20 @@ pub fn srgb_encode(c: f32) -> u8 {
     let c = c.clamp(0.0, 1.0);
     let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
     (s * 255.0 + 0.5) as u8
+}
+
+impl MeshMaterial {
+    /// Its row of the shaders' table (common.wgsl `table_material`): albedo, roughness, emission, metal. The coat and its
+    /// roughness, in 255ths, are added twice over to the roughness and to the metal, which are at most 1.
+    pub fn row(&self) -> [f32; 8] {
+        let coat = |x: f32| if self.coat > 0.0 { 2.0 * (x * 255.0).round() } else { 0.0 };
+        let (a, e) = (self.albedo, self.emission);
+        [a.x, a.y, a.z, self.rough + coat(self.coat.max(1.0 / 255.0)), e.x, e.y, e.z, self.metal + coat(self.coat_rough)]
+    }
+    /// Whether a row is a coated material's.
+    pub fn coated(row: &[f32; 8]) -> bool {
+        row[3] >= 2.0
+    }
 }
 
 /// A material's textures that take a mean: base colour, metallic-roughness, emission.
@@ -361,6 +378,12 @@ async fn flatten(
                 emission *= a;
             }
             let bct = pbr.base_color_texture();
+            let coating = m.extension_value("KHR_materials_clearcoat");
+            let of_coat = |k: &str| coating.and_then(|c| c.get(k)?.as_f64()).unwrap_or(0.0) as f32;
+            let coat = of_coat("clearcoatFactor").clamp(0.0, 1.0);
+            if coat > 0.0 && coating.is_some_and(|c| ["clearcoatTexture", "clearcoatRoughnessTexture", "clearcoatNormalTexture"].iter().any(|t| c.get(t).is_some())) {
+                eprintln!("glTF: material {:?}: its clear coat's textures are left out", m.name());
+            }
             let alpha_cut = match m.alpha_mode() {
                 gltf::material::AlphaMode::Mask => m.alpha_cutoff().unwrap_or(0.5),
                 gltf::material::AlphaMode::Blend => 0.5,
@@ -372,6 +395,8 @@ async fn flatten(
                 emission,
                 rough: rough.clamp(0.02, 1.0),
                 metal,
+                coat,
+                coat_rough: of_coat("clearcoatRoughnessFactor").clamp(0.02, 1.0),
                 base_color: f,
                 base_tex: bct.as_ref().map(|t| t.texture().source().index()),
                 tex_coord: bct.as_ref().map_or(0, |t| t.tex_coord()),
@@ -386,6 +411,8 @@ async fn flatten(
         emission: Vec3::ZERO,
         rough: 1.0,
         metal: 0.0,
+        coat: 0.0,
+        coat_rough: 0.0,
         base_color: [0.8, 0.8, 0.8, 1.0],
         base_tex: None,
         tex_coord: 0,
@@ -504,6 +531,19 @@ pub fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// common.wgsl `table_material` takes a row apart as `row` made it.
+    #[test]
+    fn a_row_holds_the_coat() {
+        for (coat, coat_rough) in [(0.0, 0.5), (1.0, 0.04), (0.35, 1.0)] {
+            let m = MeshMaterial { name: String::new(), albedo: Vec3::ONE, emission: Vec3::ZERO, rough: 0.7029344, metal: 1.0, coat, coat_rough, base_color: [1.0; 4], base_tex: None, tex_coord: 0, alpha_cut: -1.0 };
+            let r = m.row();
+            let c = [r[3], r[7]].map(|x| (x * 0.5).floor());
+            assert_eq!(MeshMaterial::coated(&r), coat > 0.0);
+            assert!((r[3] - 2.0 * c[0] - m.rough).abs() < 4e-5 && r[7] - 2.0 * c[1] == m.metal);
+            assert!(coat == 0.0 && c == [0.0; 2] || (c[0] / 255.0 - coat).abs() < 0.002 && (c[1] / 255.0 - coat_rough).abs() < 0.002);
+        }
+    }
 
     #[test]
     fn facts_come_back() {

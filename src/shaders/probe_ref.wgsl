@@ -121,7 +121,8 @@ fn hl_rc_ray(o: vec3f, d: vec3f) -> vec4f {
   if (is_direct_light(h.id)) { return vec4f(0., 0., 0., 1.); }
   let p = o + d * h.t; var nh = h.n; if (dot(nh, d) > 0.) { nh = -nh; }
   var mat = material(p, h.id); if (h.alb.w > .5) { mat.alb = h.alb.rgb; }
-  return vec4f(mat.em + hit_albedo(mat, nh, d) / RF_PI * (hl_direct(p + nh * h.eps, nh) + hl_irr_hit(HL_HITLV, p + nh * .01, nh)), 0.);
+  let under = select(1., 1. - coat_albedo(mat, max(-dot(nh, d), 1e-3)), coated(mat));
+  return vec4f(mat.em * under + hit_albedo(mat, nh, d) / RF_PI * (hl_direct(p + nh * h.eps, nh) + hl_irr_hit(HL_HITLV, p + nh * .01, nh)), 0.);
 }
 // The primary-point slot's value (see the header).
 fn hl_point_slot(t: u32, is_ref: bool) -> vec3f {

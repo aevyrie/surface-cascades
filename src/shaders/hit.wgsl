@@ -43,7 +43,8 @@ fn hit_radiance(q0: vec3f, rd0: vec3f, dq: f32, kind: u32) -> vec3f {
   let own = op_u(f.s, f.d).y; var id = own; if (kind != HIT_PROBE) { id = hit_id(q, rd, f); }
   let mat = material(q, id);
   var L = select(mat.em, vec3f(0.), !lobe && is_direct_light(own));
-  if (dot(mat.alb, mat.alb) > 0.) {
+  if (coated(mat)) { L *= 1. - coat_albedo(mat, max(-dot(n, rd0), 1e-3)); }
+  if (dot(mat.alb, mat.alb) > 0. || coated(mat)) {
     // direct light and bounce from one read of the probes around the hit (LOD: lodHit 'c0' has probe rays read
     // cascade-0 irradiance everywhere, stale outside its range)
     let c0 = kind == HIT_PROBE && frame.lod2.z != 0.; let bounce = kind != HIT_PROBE || frame.bounce != 0u;

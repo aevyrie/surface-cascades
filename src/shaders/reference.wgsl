@@ -13,6 +13,7 @@
 //    F0 = mix(.04, alb, metal), plus a diffuse lobe kd/π with kd = alb·(1-metal)·(1 - (.04·A + B)) (split-sum fit).
 //    The GGX term carries the energy of multiple scattering between microfacets, as Cycles' multiscatter GGX keeps
 //    it: × 1 + F0 (1 / (A + B) - 1), A + B the single-scattering lobe's directional albedo (rf_ggx_albedo).
+//  - A clear coat adds a GGX lobe of F0 .04; all under it, emission too, loses the coat's directional albedo toward V.
 //  - Everything that defines the image is in this file (or the scene's own WGSL): the cache key is the tracer's
 //    reachable code (reference.rs), so the viewer's shading code (common.wgsl) never re-traces a reference.
 //  - Emissive geometry is hit by rays (at max depth 1, past the first vertex only sampled lights': reference.rs). Sun (delta) and sphere lights use next-event estimation with hard shadow rays;
@@ -65,7 +66,7 @@ fn sdf_baked(p: vec3f) -> vec2f { return vec2f(1e9, -1.); }
 fn sdf_mesh_movers(p: vec3f) -> vec2f { return vec2f(1e9, -1.); }
 fn mesh_material(id: f32) -> Material {
   let m = mesh_mat(u32(id + .5));
-  return Material(m.alb_rough.rgb, m.em_metal.rgb, m.alb_rough.a, m.em_metal.a);
+  return table_material(m.alb_rough, m.em_metal);
 }
 
 // ---- exact analytic geometry ----
@@ -274,12 +275,17 @@ fn rf_d(noh: f32, a: f32) -> f32 { let a2 = a * a; let d = noh * noh * (a2 - 1.)
 fn rf_g1(nox: f32, a: f32) -> f32 { let a2 = a * a; return 2. * nox / (nox + sqrt(a2 + (1. - a2) * nox * nox)); }
 fn rf_lum(c: vec3f) -> f32 { return dot(c, vec3f(.2126, .7152, .0722)); }
 
-struct RfSurf { n: vec3f, V: vec3f, kd: vec3f, F0: vec3f, ms: vec3f, a: f32, p_spec: f32, nov: f32, lam: bool }
+struct RfSurf { n: vec3f, V: vec3f, kd: vec3f, F0: vec3f, ms: vec3f, a: f32, p_spec: f32, nov: f32, lam: bool,
+  coat: f32, ca: f32, p_coat: f32, under: f32 }   // the coat, its alpha, the share of samples it gets, what passes to all under it
 
-fn rf_setup(n: vec3f, V: vec3f, alb: vec3f, rough: f32, metal: f32) -> RfSurf {
-  var s: RfSurf; s.n = n; s.V = V; s.nov = max(dot(n, V), 1e-3);
+fn rf_setup(n: vec3f, V: vec3f, mat: Material) -> RfSurf {
+  let alb = mat.alb; let rough = mat.rough; let metal = mat.metal; var s: RfSurf; s.under = 1.; s.coat = mat.coat; s.n = n; s.V = V; s.nov = max(dot(n, V), 1e-3);
   s.lam = metal < .01 && rough > .95;
   s.a = max(rough * rough, .003); s.F0 = mix(vec3f(.04), alb, metal);
+  if (s.coat > 0.) {
+    let c = rf_ggx_albedo(mat.coat_rough, s.nov); let e = s.coat * (.04 * c.x + c.y);
+    s.under = 1. - e; s.ca = max(mat.coat_rough * mat.coat_rough, .003); s.p_coat = clamp(e / (e + rf_lum(alb)), .1, .9);
+  }
   if (s.lam) { s.kd = alb; s.p_spec = 0.; return s; }
   let ab = rf_env_brdf(rough, s.nov); let spec_w = s.F0 * ab.x + ab.y;
   s.kd = alb * (1. - metal) * (1. - (.04 * ab.x + ab.y));
@@ -292,6 +298,15 @@ fn rf_setup(n: vec3f, V: vec3f, alb: vec3f, rough: f32, metal: f32) -> RfSurf {
 fn rf_eval(s: RfSurf, L: vec3f, fc: ptr<function, vec3f>, pdf: ptr<function, f32>) {
   *fc = vec3f(0.); *pdf = 0.;
   let nol = dot(s.n, L); if (nol <= 0.) { return; }
+  rf_eval_base(s, L, nol, fc, pdf);
+  if (s.coat > 0.) {
+    let h = normalize(s.V + L); let D = rf_d(max(dot(s.n, h), 0.), s.ca); let k = s.ca * .5;
+    let vis = .25 / ((nol * (1. - k) + k) * (s.nov * (1. - k) + k));
+    *fc = *fc * s.under + s.coat * D * vis * nol * (.04 + .96 * pow(1. - max(dot(s.V, h), 0.), 5.));
+    *pdf = mix(*pdf, D * rf_g1(s.nov, s.ca) / (4. * s.nov), s.p_coat);
+  }
+}
+fn rf_eval_base(s: RfSurf, L: vec3f, nol: f32, fc: ptr<function, vec3f>, pdf: ptr<function, f32>) {
   *fc = s.kd / RF_PI * nol; let pd = nol / RF_PI;
   if (s.lam) { *pdf = pd; return; }
   let h = normalize(s.V + L); let noh = max(dot(s.n, h), 0.); let voh = max(dot(s.V, h), 0.);
@@ -304,12 +319,13 @@ fn rf_eval(s: RfSurf, L: vec3f, fc: ptr<function, vec3f>, pdf: ptr<function, f32
 }
 fn rf_sample(s: RfSurf) -> vec3f {
   var t: vec3f; var b: vec3f; rf_onb(s.n, &t, &b);
-  if (s.lam || rf_rnd() >= s.p_spec) {
+  let coat = s.coat > 0. && rf_rnd() < s.p_coat;
+  if (!coat && (s.lam || rf_rnd() >= s.p_spec)) {
     let r1 = rf_rnd(); let r2 = rf_rnd(); let r = sqrt(r1); let ph = 2. * RF_PI * r2;
     return normalize(t * r * cos(ph) + b * r * sin(ph) + s.n * sqrt(max(0., 1. - r1)));
   }
   // GGX visible-normal sampling (Heitz 2018)
-  let a = s.a;
+  let a = select(s.a, s.ca, coat);
   let Ve = normalize(vec3f(dot(s.V, t), dot(s.V, b), max(dot(s.V, s.n), 1e-4)));
   let Vh = normalize(vec3f(a * Ve.x, a * Ve.y, Ve.z));
   let lsq = Vh.x * Vh.x + Vh.y * Vh.y;
@@ -358,12 +374,13 @@ fn rf_path(ro_in: vec3f, rd_in: vec3f) -> vec3f {
         let j = rf_find_light(p);
         if (j >= 0) { let pl = rf_light_pdf(p_prev, j); w = pdf_prev * pdf_prev / max(pdf_prev * pdf_prev + pl * pl, 1e-30); }
       }
+      if (coated(mat)) { w *= 1. - coat_albedo(mat, max(dot(n, -rd), 1e-3)); }
       L += thr * mat.em * w;
     }
     if (d == ru.max_depth) { break; }
     let V = -rd;
-    let s = rf_setup(n, V, mat.alb, mat.rough, mat.metal);
-    if (s.lam && dot(mat.alb, mat.alb) <= 0.) { break; }
+    let s = rf_setup(n, V, mat);
+    if (s.lam && s.coat == 0. && dot(mat.alb, mat.alb) <= 0.) { break; }
     let q = p + hit.ng * hit.eps; var fc: vec3f; var pb: f32;
     // sun (delta light): sun_col is irradiance on a surface facing it
     let sun_col = frame.sun_col.xyz;

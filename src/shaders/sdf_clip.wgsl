@@ -279,7 +279,7 @@ fn hit_id(p: vec3f, rd: vec3f, f: FieldAt) -> f32 {
 }
 fn mesh_material(id: f32) -> Material {
   let m = mesh_mat(u32(id + .5));
-  return Material(m.alb_rough.rgb, m.em_metal.rgb, m.alb_rough.a, m.em_metal.a);
+  return table_material(m.alb_rough, m.em_metal);
 }
 fn map(p: vec3f) -> vec2f { let f = field_at(p); return op_u(f.s, f.d); }
 fn map_d(p: vec3f) -> f32 { let L = clip_level(p); var h: f32; var lv: i32; return min(clip_dh_l(p, L, &h, &lv), clip_dyn_l(p, L).x); }

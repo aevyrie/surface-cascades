@@ -109,6 +109,15 @@ parts, each its own mean; the web page has the means stored with the scene's fie
 budget and its average brightness. The path-traced reference samples the texture at every hit (all of them, or
 none with `textures` off).
 
+**Clear coat** (KHR_materials_clearcoat, factor and roughness per material; its textures are left out). A coat is a GGX lobe of
+F0 = 0.04 over the rest of the material, on static, moving and skinned meshes. All under it, the emission too, loses the coat's
+directional albedo toward the viewer, c · (0.04 A + B) at the coat's roughness (`coat_albedo`), as Cycles layers it. The coat takes
+the pixel's traced reflection; the lobe under it, usually far wider, reads the probes' merged radiance alone
+(Specular lobe), so a coated pixel traces one cone like any other. Where neighbouring pixels' normals differ by over 3°, as on a thin rim, the
+coat is as rough as that spread, or a lamp's reflection there would sparkle (`coat_rough_px`). A ray hit adds the coat's albedo to the
+share it reflects (`hit_albedo`). The table of materials holds the coat in the spare bits of roughness and metal (`mesh.rs`
+`MeshMaterial::row`), and scenes without coats compile none of this.
+
 - **E13, mean albedo at secondary hits.** Light a surface sends into the GI is its mean albedo times the light
   reaching it, where it is the texture times that light: their correlation across the surface (a bright patch on a
   dark part of the texture) is lost. Zero for textures that vary independently of the lighting at the probes'
@@ -855,6 +864,9 @@ shorter rays. Lobes wider than level 0's texel fade to the irradiance E / π. Th
 a light nearer than t_c reflects through the cone (its surface's emission), one beyond it through the analytic GGX
 highlight (`direct_spec`), as the cascades beyond t_c drop `is_direct_light` emission; a band of ±20% of t_c blends
 the two.
+Under a clear coat the pixel's own lobe has no cone (but with `refl` full): it takes level c's merged radiance uncovered, and every analytic
+light as a highlight, near ones too. What it misses is the surfaces nearer than t_c: little for a rough base, whose t_c is about the probes'
+spacing; a base as smooth as its coat shows them in the coat's reflection only.
 The pixel weights the lobe's radiance by the split-sum environment BRDF, F0·A + B, and its irradiance by kd = albedo ·
 (1 − metal) · (1 − (0.04 A + B)). A and B (`env_brdf`) are a least-squares polynomial fit, in roughness and √NoV,
 to the single-scattering GGX integral with the reference's separable Smith G, within 0.03 everywhere; Karis' closed

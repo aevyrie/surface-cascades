@@ -236,7 +236,7 @@ const SPEC_TRACE: bool = true;
 // growing as the lobe widens past level 0's texel. Analytic lights beyond t_end are not included (direct_spec adds
 // their highlights).
 fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
-  var L = lobe_radiance(p, n, R, rough);
+  var L = lobe_radiance(p, n, R, rough, true);
   if (SPEC_TRACE) {
     for (var j = 0; j < 2; j++) { let h = g_lobe_h[j]; if (h.w > 0.) { L += vec4f(h.w * hit_radiance(h.q, R, h.dq, HIT_LOBE), 0.); } }
   }
@@ -250,8 +250,9 @@ var<private> g_lobe_h: array<LobeHit, 2>;
 // distance, where a coarser level's radiance starts beyond the walls nearer than its start.
 var<private> g_lobe_m: f32 = 0.;
 fn spec_mix(L: vec4f, E: vec3f) -> vec3f { return mix(L.rgb + g_lobe_m * E / PI, E / PI, L.a); }
-// spec_radiance without the light of the surfaces the cone meets, which it leaves in g_lobe_h
-fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
+// spec_radiance without the light of the surfaces the cone meets, which it leaves in g_lobe_h; cone false: no cone, the
+// merged light alone
+fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, cone: bool) -> vec4f {
   g_lobe_h[0].w = 0.; g_lobe_h[1].w = 0.; g_lobe_t = 0.; g_lobe_m = 0.;
   let lf = lobe_lf(rough); let wide = clamp(-lf, 0., 1.); if (lf <= -1.) { return vec4f(0., 0., 0., wide); }
   let a = rough * rough;
@@ -272,9 +273,9 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
     Lb += wl * B.rgb; if (B.a == 0.) { g_lobe_m += wl; }
   }
   var L = Lb;
-  var t_end = 0.; if (SPEC_TRACE) { t_end = lobe_t_end(p, rough); }
+  var t_end = 0.; if (SPEC_TRACE && cone) { t_end = lobe_t_end(p, rough); }
   g_lobe_t = t_end;
-  if (SPEC_TRACE && t_end > 0.) {
+  if (SPEC_TRACE && cone && t_end > 0.) {
     let ro = p + n * .01; let tc = 1.25 * a;
     // Moving objects first, alone: they matter only where they come within rho(t) = (tc + 5e-4) t + .002 of the axis,
     // which bounds both the cone's radius and the hit tolerance below. A ball free of them (radius D, the 1-Lipschitz
@@ -568,6 +569,7 @@ fn primary_hit(ro: vec3f, rd: vec3f, px: vec2i) -> Hit {
   }
   let gn = gb_normal(px);
   if (gn.w <= 0.) { return h; }
+  g_px = px;
   h.p = ro + rd * textureLoad(gb_dist, px, 0).x; h.n = gn.xyz; h.id = gn.w - 1.; h.ok = true; g_bias = px_bias(h.p, h.n);
   let ga = textureLoad(gb_alb, px, 0); g_has_alb = ga.w > .5; g_alb = ga.rgb;
   return h;
@@ -593,8 +595,32 @@ fn direct_px(p: vec3f, n: vec3f) -> vec3f {
   g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false;
   return E;
 }
-fn lambert(mat: Material) -> bool { return (mat.metal < .01 && mat.rough > .95) || (VSKIP & 16u) != 0u; }
-fn surf_mat(p: vec3f, id: f32) -> Material { var mat = material(p, id); if (g_has_alb) { mat.alb = g_alb; } return mat; }
+fn lambert(mat: Material) -> bool { return (mat.metal < .01 && mat.rough > .95 && !coated(mat)) || (VSKIP & 16u) != 0u; }
+// The lobe that a pixel traces: its coat's, else its own. Under a coat the pixel's own takes the probes' merged light untraced
+// (COAT_ONE), so a coated pixel costs one trace as any other, and the lights at any distance give it highlights: only with
+// reflections at full are both traced.
+const COAT_ONE: bool = REFL_MED || REFL_HALF;
+fn traced_rough(mat: Material) -> f32 { if (coated(mat)) { return mat.coat_rough; } return mat.rough; }
+var<private> g_px: vec2i;   // the pixel of the raster primary hit
+fn surf_mat(p: vec3f, id: f32) -> Material {
+  var mat = material(p, id); if (g_has_alb) { mat.alb = g_alb; }
+  if (coated(mat) && PRIMARY == 2u) { mat.coat_rough = coat_rough_px(mat.coat_rough); }
+  return mat;
+}
+// The coat's roughness for the pixel. On a rim a pixel or two wide its mirror directions spread over the whole room, and the
+// reflection of a lamp there would come and go with every step of the camera: from 3 degrees between neighbouring pixels'
+// normals on, the coat is as rough as that spread (Tokuyoshi and Kaplanyan 2019, Improved Geometric Specular
+// Antialiasing). Neighbours across a crease (over 45 degrees), on another surface or of another material don't count.
+fn coat_rough_px(rough: f32) -> f32 {
+  let n = gb_normal(g_px); let r = vec2i(frame.res) - 1; var d = 0.;
+  let p = gb_point(g_px); let fp = 2. * length(p - frame.eye.xyz) * frame.tan_h / frame.res.y;
+  for (var i = 0; i < 2; i++) {
+    let q = min(g_px ^ vec2i(1 - i, i), r); let m = gb_normal(q);
+    if (m.w == n.w && dot(m.xyz, n.xyz) > .7 && abs(dot(gb_point(q) - p, n.xyz)) < 1.5 * fp) { d = max(d, dot(m.xyz - n.xyz, m.xyz - n.xyz)); }
+  }
+  let k = min(.64 * max(d - .0027, 0.), .18);
+  return sqrt(sqrt(rough * rough * rough * rough + k));
+}
 // The direct pass (dl_main) shades the pixel's direct light and its highlights on its own, before the view pass, which
 // reads them (g_dl_e, g_dl_s): the shadow marches then run in a kernel of their own, with the occupancy of its smaller
 // register footprint. Shaded views on the raster G-buffer only (the --vskip count statistics stay in the view pass).
@@ -608,10 +634,17 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   // the reflection lobe first: near_indirect reads the irradiance its wide part takes
   let V = -rd; let spec = !lambert(mat); var Ls = vec4f(0.);
   if (gi && spec) {
-    if (REFL_HALF) { Ls = spec_half(pn, n, reflect(rd, n), mat.rough); } else { Ls = spec_radiance(pn, n, reflect(rd, n), mat.rough); }
+    let R = reflect(rd, n); let r = traced_rough(mat);
+    if (REFL_HALF) { Ls = spec_half(pn, n, R, r); } else { Ls = spec_radiance(pn, n, R, r); }
   }
+  // under a coat that is the coat's lobe (Lc; ct, cm: its g_lobe_t, g_lobe_m), and the pixel's own follows
+  let Lc = Ls; let ct = g_lobe_t; let cm = g_lobe_m;
+  if (coated(mat) && gi && spec) {
+    if (COAT_ONE) { Ls = lobe_radiance(pn, n, reflect(rd, n), mat.rough, false); } else { Ls = spec_radiance(pn, n, reflect(rd, n), mat.rough); }
+  }
+  let bm = g_lobe_m;
   var E = vec3f(0.);
-  if (!DIRECT_ONLY) { E = near_indirect(p, pn, n, Ls.a > 0. || g_lobe_m > 0.); }
+  if (!DIRECT_ONLY) { E = near_indirect(p, pn, n, Ls.a > 0. || bm > 0. || (coated(mat) && (Lc.a > 0. || cm > 0.))); }
   if (!gi) { E = vec3f(0.); }
   if (DL_PASS) { E += g_dl_e; } else { E += direct_px(p, n); }
   *spec_out = vec3f(0.);
@@ -623,6 +656,13 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   let Li = spec_mix(Ls, g_spec_e);
   var Sd: vec3f;
   if (DL_PASS) { Sd = g_dl_s; } else { Sd = direct_spec(p, n, V, F0, mat.rough); }
+  if (coated(mat)) {
+    let a = coat_albedo(mat, NoV); g_lobe_m = cm; let S = (1. - a) * spec_w * Li + a * spec_mix(Lc, g_spec_e);
+    // (the direct pass has both lobes' highlights in one: dl_fill_px)
+    if (!DL_PASS) { g_lobe_t = ct; Sd = (1. - a) * spec_ms_gain(F0, ab) * Sd + mat.coat * direct_spec(p, n, V, vec3f(.04), mat.coat_rough); }
+    *spec_out = S + Sd;
+    return (1. - a) * (mat.em + kd / PI * E) + *spec_out;
+  }
   *spec_out = spec_w * Li + spec_ms_gain(F0, ab) * Sd;
   return mat.em + kd / PI * E + *spec_out;
 }
@@ -668,10 +708,10 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
   g_di = u32(px.y) * u32(res.x) + u32(px.x);
   let hit = primary_hit(frame.eye.xyz, rd, px);
   if (!hit.ok) { return; }
-  let mat = surf_mat(hit.p, hit.id);
+  let mat = surf_mat(hit.p, hit.id); let rough = traced_rough(mat);
   if (lambert(mat)) { return; }
   let pn = hit.p + hit.n * frame.bias;
-  let R = reflect(rd, hit.n); let L = lobe_radiance(pn, hit.n, R, mat.rough); var E = vec3f(0.);
+  let R = reflect(rd, hit.n); let L = lobe_radiance(pn, hit.n, R, rough, true); var E = vec3f(0.);
   if (L.a > 0. || g_lobe_m > 0.) {
     E = irr_at(pn, hit.n, false, MV_FIND);
     // (what no probe gives, the near trace's grid point there has, on the same surface: near_trace)
@@ -680,7 +720,7 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
       if (near_match(hist[near_raw(q) + 1u], pn, hit.n, near_fp(pn), 1.) > 0.) { E += g_pf_miss * hist[near_flt(q)].rgb; }
     }
   }
-  hist[k] = vec4f(spec_mix(L, E), mat.rough);
+  hist[k] = vec4f(spec_mix(L, E), rough);
   let g = gid.y * nq.x + gid.x; let at = 3u * g; var w = vec4f(0.); var i = 0u;
   for (var j = 0; j < 2; j++) {
     let h = g_lobe_h[j]; if (h.w <= 0.) { continue; }
@@ -855,17 +895,27 @@ fn dl_corner_fac(C: DlCorners, i: u32) -> f32 {
 struct DlOut { E: vec3f, S: vec3f }
 var<private> g_dl: DlOut;
 var<private> g_dl_sh: f32;   // the shadow factor of dl_add's light
+// the coat's side of the pixel's highlights: its surface, both lobes' traced intervals, the light so far
+var<private> g_dl_c: SpecSurf;
+var<private> g_dl_t: vec2f;
+var<private> g_dl_cs: vec3f;
 fn dl_add(L: Lit, f: f32, n: vec3f) {
   g_dl_sh = min(f / plane_share(px_lift(), L.tmax, n, L.l, L.tan_a), 1.);
   g_dl.E += L.K * (L.s * g_dl_sh);
 }
 fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
   if (frame.direct == 0u) { return; }
-  let ro = p + n * px_lift(); let spec = !lambert(mat);
+  let ro = p + n * px_lift(); let spec = !lambert(mat); let coat = spec && coated(mat);
   var S: SpecSurf;
   if (spec) {
-    g_lobe_t = select(0., lobe_t_end(p + n * g_bias, mat.rough), !DIRECT_ONLY && frame.gi != 0u);
+    let traced = !DIRECT_ONLY && frame.gi != 0u;
+    g_lobe_t = select(0., lobe_t_end(p + n * g_bias, traced_rough(mat)), traced);
     S = spec_surf(n, V, mix(vec3f(.04), mat.alb, mat.metal), mat.rough);
+    if (coat) {
+      g_dl_c = spec_surf(n, V, vec3f(.04), mat.coat_rough); g_dl_cs = vec3f(0.); g_dl_t = vec2f(0., g_lobe_t);
+      if (!COAT_ONE && traced) { g_dl_t.x = lobe_t_end(p + n * g_bias, mat.rough); }
+      g_lobe_t = g_dl_t.x;
+    }
   }
   let at = dl_refined(px); var C = dl_corners(px, p, n, at);
   var miss = 0u; let nl = min(frame.num_lights, MAX_LIGHTS);
@@ -879,13 +929,14 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
       if (f < 0.) { miss |= 1u << i; continue; }
       dl_add(L, f, n);
       if (spec) { g_dl.S += spec_sphere(S, p, i, g_dl_sh); }
+      if (coat) { g_lobe_t = g_dl_t.y; g_dl_cs += spec_sphere(g_dl_c, p, i, g_dl_sh); g_lobe_t = g_dl_t.x; }
     }
     let fs = dl_corner_fac(C, 8u);
     if ((todo & 256u) != 0u && fs != 0.) {
       let L = lit_sun(n, ro);
       if (L.s > 0.) {
         if (fs < 0.) { miss |= 256u; }
-        else { dl_add(L, fs, n); if (spec) { g_dl.S += spec_sun(S, g_dl_sh); } }
+        else { dl_add(L, fs, n); if (spec) { g_dl.S += spec_sun(S, g_dl_sh); } if (coat) { g_dl_cs += spec_sun(g_dl_c, g_dl_sh); } }
       }
     }
     for (var i = 0u; i < n_rects(); i++) {
@@ -899,6 +950,7 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
         }
       }
       if (spec) { g_dl.S += spec_rect(S, p, i, g_dl_sh); }
+      if (coat) { g_lobe_t = g_dl_t.y; g_dl_cs += spec_rect(g_dl_c, p, i, g_dl_sh); g_lobe_t = g_dl_t.x; }
     }
     if (miss == 0u) { break; }
     // what a refined cell's samples don't know, the grid's corners may
@@ -909,6 +961,11 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
     if (VIS_CACHE && !on_rigid_mover(field_at(p), p)) { let pf = probe_factors(ro, n); if (g_pf_ok) { g = pf; } }
     C.w0 = vec4u(g[0].x); C.w1 = vec4u(g[0].y); C.w2 = vec4u(g[0].z); C.w3 = vec4u(g[0].w);
     if (S_VEC == 2u) { C.w4 = vec4u(g[S_VEC - 1u].x); C.w5 = vec4u(g[S_VEC - 1u].y); }
+  }
+  // both lobes' in one, as shade adds them
+  if (coat) {
+    let a = coat_albedo(mat, max(dot(n, V), 1e-3)); let F0 = mix(vec3f(.04), mat.alb, mat.metal);
+    g_dl.S = (1. - a) * spec_ms_gain(F0, env_brdf(mat.rough, max(dot(n, V), 1e-3))) * g_dl.S + mat.coat * g_dl_cs;
   }
 }
 // One light as direct light takes it at p (normal n; shadow rays from ro): irradiance K s unshadowed, the part above the

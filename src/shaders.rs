@@ -240,7 +240,8 @@ pub mod tests {
         let mut bad = vec![];
         // with the fewest rect lights' per-slot arrays (4) and the most
         for ((scene, sdf), rects) in scenes.flat_map(|x| [(x, 0), (x, crate::scenes::MAX_RECTS)]) {
-            let t = crate::solver::Prelude { scene, sdf, fixed: true, rects, movers_in_clip: sdf == "sdf_clip.wgsl" }.text();
+            // (clear coats with the most)
+            let t = crate::solver::Prelude { scene, sdf, fixed: true, rects, movers_in_clip: sdf == "sdf_clip.wgsl", coats: rects > 0 }.text();
             let tv = t.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
             for (name, s) in [
                 ("cascade", format!("{tv}\n{}\n{}\n{}", src("hit.wgsl"), src("hit_put.wgsl"), src("cascade.wgsl"))),
@@ -264,7 +265,7 @@ pub mod tests {
         use super::src;
         init_once();
         let scene = crate::scenes::gltf_scene::WGSL.iter().flatten().next().unwrap();
-        let t = crate::solver::Prelude { scene, sdf: "sdf_clip.wgsl", fixed: true, rects: crate::scenes::MAX_RECTS, movers_in_clip: true }.text();
+        let t = crate::solver::Prelude { scene, sdf: "sdf_clip.wgsl", fixed: true, rects: crate::scenes::MAX_RECTS, movers_in_clip: true, coats: true }.text();
         let s = format!("{}\n{}\n{}\n{}", t.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl")), src("hit.wgsl"), src("camera.wgsl"), src("view.wgsl"));
         let m = naga::front::wgsl::parse_str(&s).map_err(|e| e.emit_to_string(&s)).unwrap();
         let c = |name: &str| -> u64 {
@@ -288,7 +289,7 @@ pub mod tests {
         assert_eq!(span as usize, std::mem::size_of::<crate::gpu_util::FrameUniform>());
         // a scene's per-slot arrays: its rect lights rounded up to 4
         for (rects, tier) in [(0, 4), (4, 4), (5, 8), (MAX_RECTS, MAX_RECTS)] {
-            let t = crate::solver::Prelude { scene, sdf: "sdf_clip.wgsl", fixed: true, rects, movers_in_clip: true }.text();
+            let t = crate::solver::Prelude { scene, sdf: "sdf_clip.wgsl", fixed: true, rects, movers_in_clip: true, coats: false }.text();
             assert!(t.contains(&format!("const SCENE_RECTS: u32 = {tier}u;")), "{rects} rects");
         }
     }
@@ -318,7 +319,7 @@ pub mod tests {
         let scenes = crate::scenes::gltf_scene::WGSL.iter().flatten().map(|w| (*w, "sdf_clip.wgsl")).chain([(furnace.wgsl, "sdf_analytic.wgsl")]);
         let mut srcs: Vec<(String, String)> = vec![];
         for (scene, sdf) in scenes {
-            let t = crate::solver::Prelude { scene, sdf, fixed: true, rects: crate::scenes::MAX_RECTS, movers_in_clip: sdf == "sdf_clip.wgsl" }.text();
+            let t = crate::solver::Prelude { scene, sdf, fixed: true, rects: crate::scenes::MAX_RECTS, movers_in_clip: sdf == "sdf_clip.wgsl", coats: true }.text();
             let tv = t.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
             let (hit, put) = (src("hit.wgsl"), src("hit_put.wgsl"));
             srcs.extend([
