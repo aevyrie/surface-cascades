@@ -25,7 +25,7 @@ fn trace_i(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32, q: ptr<function, vec3f>) 
 //   onto the nearest surface;
 // - HIT_NEAR, the near trace's: the same light, at the hit as it is, whose material hit_id finds;
 // - HIT_LOBE, the reflection cone's: all emission (is_direct_light's too: lights within the traced interval reflect through
-//   the cone), the direct light the probes' stored light (g_hit_stored), the bounce as probe-ray hits take it. A near miss,
+//   the cone), the direct light the probes' stored light (g_hit_stored), the bounce as probe-ray hits take it, a metal's albedo halved. A near miss,
 //   dq off the surface it passed, is first moved onto it.
 // The normal reads the static part alone where the dynamic part provably clears its stencil (hit_normal). The field is read
 // once per point, and the pushes and the hit's shading share the normal's call site (compilers inline every call).
