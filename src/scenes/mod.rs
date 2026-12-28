@@ -140,6 +140,9 @@ pub struct MeshSpec {
     pub emissive_scale: f32,
     /// clipmap SDF mode: finest clip voxel (m)
     pub clip_voxel: Option<f32>,
+    /// materials that follow the file's own and the default one, each a copy of the one named here (scenes/gltf_scene.rs
+    /// `own_materials`)
+    pub copies: &'static [u16],
 }
 
 /// A moving object's pose for one frame.
@@ -162,7 +165,8 @@ impl Pose {
 #[derive(Clone)]
 pub struct MoverDef {
     pub name: &'static str,
-    /// material id of its surface in `scene_dynamic`
+    /// material id of its surface in `scene_dynamic`: no other mover's, since a point on a mover finds it by this id
+    /// (shaders/mover_lookup.wgsl `mover_of`)
     pub mat: f32,
     /// local-frame bounds and distance function (None = no probes, e.g. a direct-light emitter)
     pub bounds: Option<Bounds>,

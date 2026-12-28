@@ -266,6 +266,24 @@ fn node_local_mesh(node: &gltf::Node, bufs: &[gltf::buffer::Data]) -> MeshSrc {
     s
 }
 
+/// Gives every mover a first material that is no other mover's first (the id its surface has in the field, by which its
+/// probes are found) and not in `taken`: one that isn't free gets a copy, numbered from `next` on. The copied materials,
+/// in order.
+fn own_materials(meshes: &mut [&mut MeshSrc], mut taken: Vec<u16>, next: u16) -> Vec<u16> {
+    let mut copies = vec![];
+    for s in meshes {
+        let Some(&first) = s.tri_mat.first() else { continue };
+        if taken.contains(&first) {
+            let own = next + copies.len() as u16;
+            s.tri_mat.iter_mut().filter(|m| **m == first).for_each(|m| *m = own);
+            copies.push(first);
+        } else {
+            taken.push(first);
+        }
+    }
+    copies
+}
+
 /// Rectangle spanned by planar triangles (the emitting ones), emitting along their normal.
 fn rect_of(tris: &[[Vec3; 3]]) -> (Vec3, Vec3, Vec3) {
     let n = tris.iter().map(|t| (t[1] - t[0]).cross(t[2] - t[0])).sum::<Vec3>().normalize();
@@ -535,6 +553,13 @@ pub fn scene(spec: &str) -> Scene {
         stack.extend(node.children().map(|c| (c, xf)));
     }
     let (joints, skin, bodies) = load_skins(&bufs, &skinned, &on_joints(&doc, &the_scene, &animated), &world);
+    // the mesh's materials: the file's, the default one, then the movers' copies (mesh.rs, MeshSpec::copies); a direct
+    // light's copy is one too. The field holds the skinned meshes' bodies under their materials' ids as well
+    let worn = bodies.iter().map(|b| b.mat as u16).collect();
+    let next = doc.materials().len() as u16 + 1;
+    let copies = own_materials(&mut movers.iter_mut().map(|m| &mut m.mesh).collect::<Vec<_>>(), worn, next);
+    let lights: Vec<usize> = copies.iter().enumerate().filter(|(_, m)| direct.contains(&(**m as usize))).map(|(i, _)| next as usize + i).collect();
+    direct.extend(lights);
     direct.sort();
     direct.dedup();
     cams.sort_by_key(|c| c.0);
@@ -597,7 +622,7 @@ pub fn scene(spec: &str) -> Scene {
         probes,
         camera: CameraConfig { bench: bench.leak(), ..orbit_at(eye, fw, yfov0, room0) },
         sdf: |_| 1e9,
-        mesh: Some(MeshSpec { path, gltf_scene, scale: 1.0, offset: Vec3::ZERO, outside: &[], emissive_scale: 1.0, clip_voxel: None }),
+        mesh: Some(MeshSpec { path, gltf_scene, scale: 1.0, offset: Vec3::ZERO, outside: &[], emissive_scale: 1.0, clip_voxel: None, copies: copies.leak() }),
         wgsl: WGSL[!mover_defs.is_empty() as usize][!direct.is_empty() as usize],
         bind,
         movers: mover_defs,
@@ -741,5 +766,15 @@ mod tests {
             let w = posed(&doc, a, x);
             close(&drawn(&joints, &r, &doc, &w)[6..], &TRI.map(|p| w[7].transform_point3(p)));
         }
+    }
+
+    /// Movers that share their first material, with each other or with a body: each keeps its look, under its own id.
+    #[test]
+    fn movers_have_ids_of_their_own() {
+        let mesh = |m: &[u16]| MeshSrc { name: "m".into(), positions: vec![], indices: vec![], tri_mat: m.to_vec(), normals: vec![], uvs: vec![] };
+        let mut m = [mesh(&[0, 1, 0]), mesh(&[4]), mesh(&[4, 0, 4]), mesh(&[0, 0]), mesh(&[1]), mesh(&[7])];
+        let copies = own_materials(&mut m.iter_mut().collect::<Vec<_>>(), vec![7], 10);
+        assert_eq!(copies, [4, 0, 7]);
+        assert_eq!(m.map(|m| m.tri_mat), [vec![0, 1, 0], vec![4], vec![10, 0, 10], vec![11, 11], vec![1], vec![12]]);
     }
 }
