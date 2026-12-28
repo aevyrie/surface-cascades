@@ -8,18 +8,18 @@
 // A scene that goes before its pipelines have compiled (another was picked) takes the ones not started with it
 // (`rcForget`, which the renderer calls once the scene is gone); until then its frames aren't held, so that it can go.
 // Pipelines the page asked for ahead of the renderer (early.js) are taken from there.
-// Frames also wait here for the GPU (SLOW).
+// Frames also wait here for the GPU (LAG).
 import { compile, drop, key, remember, spec } from './early.js';
 
 let pending = 0, done = 0, total = 0, startReady = false, leaving = false, scene = 0;
 let onProgress = () => {}, onError = () => {};
 export function pipelineProgress(progress, error) { onProgress = progress; onError = error; }
 
-// A GPU that takes longer than SLOW ms per frame gets at most two at once, one it works on and one waiting: the next
-// waits until one is done. Browsers take many more, then stop the page until most are done: frames come in bursts.
-// A faster GPU isn't held up: browsers report finished frames some 20 ms apart, and waiting on those makes bursts too.
-// (`rcAhead`: how many instead of two, for hitch.js to try)
-const SLOW = 25;
+// The GPU gets at most LAG ms of frames at once, but always two, one it works on and one waiting: the next waits until
+// one is done. Browsers take many more, so what is shown lags behind, and once they stop the page until most are done,
+// frames come in bursts. Less won't do for a fast GPU: browsers report finished frames some 20 ms apart, several at once.
+// (`rcAhead`: how many frames instead, for hitch.js to try)
+const LAG = 60;
 let ahead = 0, each = 16, last = 0;   // frames not finished; ms from one finished to the next, on average; when the last was
 let queue = null, lastId = 0;
 const asked = new Map();   // callbacks to come: id -> {f, the browser's id, or 0 while it waits here}
@@ -33,7 +33,7 @@ const hold = () => pending && !leaving && !(window.rcStarting && startReady);
 function request(id, a) {
   a.raw = hold() ? 0 : raf0(t => {
     a.raw = 0;
-    if (each > SLOW && ahead >= (window.rcAhead ?? 2)) return;
+    if (ahead >= (window.rcAhead ?? Math.max(LAG / each, 2))) return;
     asked.delete(id);
     queue = null;
     try { a.f(t); } finally {
