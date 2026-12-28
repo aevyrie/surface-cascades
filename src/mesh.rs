@@ -64,6 +64,8 @@ pub struct TriMesh {
     pub images: Images,
     /// per glTF node with triangles (empty for procedural meshes)
     pub parts: Vec<MeshPart>,
+    /// the hash of the glTF file and the version of what finds the textures' means (None: images beside the file)
+    pub file: Option<blake3::Hash>,
 }
 
 impl TriMesh {
@@ -342,7 +344,7 @@ pub async fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissi
 
     let mut images = Images::new(doc, base, buffers);
     // what the facts are found from: the file and the buffers beside it (images beside it have no name)
-    let name = if cfg!(target_arch = "wasm32") && images.embedded() {
+    let name = if images.embedded() {
         let name = in_slices(pause, async |pace| {
             let mut h = blake3::Hasher::new();
             let beside = doc.buffers().filter(|b| matches!(b.source(), gltf::buffer::Source::Uri(_))).map(|b| &images.buffers[b.index()]);
@@ -359,6 +361,7 @@ pub async fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissi
     } else {
         None
     };
+    let file = name.as_ref().map(crate::stored::Name::finish);
     let facts = crate::stored::or(
         "texture facts",
         name,
@@ -385,7 +388,7 @@ pub async fn load_gltf(path: &Path, scene: Option<&str>, transform: Mat4, emissi
         images.start(&facts.textures.iter().map(|t| t.0).collect::<Vec<_>>());
     }
     let means: HashMap<_, _> = facts.means.into_iter().collect();
-    in_slices(pause, async |pace| flatten(doc, path, scene, transform, emissive_scale, &means, textures, images, &pace).await).await
+    in_slices(pause, async |pace| flatten(doc, path, scene, transform, emissive_scale, &means, textures, images, &pace).await).await.map(|m| TriMesh { file, ..m })
 }
 
 /// load_gltf's mesh, from the textures' means and what else TriMesh holds of them.
@@ -481,6 +484,7 @@ async fn flatten(
         textures,
         images,
         parts: vec![],
+        file: None,
     };
     let mut skipped = 0usize;
     let scene = pick_scene(doc, scene)?;
@@ -618,7 +622,7 @@ mod tests {
                 normals: vec![],
                 uvs: vec![],
                 textures: HashMap::new(),
-                images: Images::default(),
+                images: Images::default(), file: None,
             };
             m.find_facing();
             assert_eq!(m.materials[0].facing, Vec3::ZERO);

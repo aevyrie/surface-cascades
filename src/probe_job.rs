@@ -9,6 +9,7 @@
 //! the first frame it could run in, so what changes until it runs is taken up again by a later one.
 
 use crate::job::Pace;
+use crate::light::ProbeData;
 use crate::linker::ParentLink;
 use crate::lod::{Lod, LodWork, MovedPose, mark_words};
 use crate::rings::RingUpdate;
@@ -139,6 +140,8 @@ pub enum Dst {
     /// the cell index (g_need)
     Index,
     Links,
+    /// the probes' irradiance data
+    Irr,
 }
 
 #[derive(Default)]
@@ -350,6 +353,10 @@ impl State {
                 m.links[k as usize] = l;
                 d[2].push(k);
             }
+            for r in runs(&en.light) {
+                let v: Vec<ProbeData> = en.light[r.clone()].iter().map(|l| l.1).collect();
+                w.put(Dst::Irr, (m.base + en.light[r.start].0) as u64 * size_of::<ProbeData>() as u64, &v);
+            }
             w.windows.push((en.e, en.min, en.torus, en.lattice));
             w.resets.extend(en.fresh.iter().map(|&(k, kept)| [m.base + k | if kept { crate::solver::RESET_KEEP } else { 0 }, m.tex + k * m.r * m.r | m.lr << 28]));
         }
@@ -381,6 +388,15 @@ impl State {
         }
         w
     }
+}
+
+/// Ranges of `v`, sorted by slot, whose slots follow one another.
+fn runs(v: &[(u32, ProbeData)]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut at = 0;
+    v.chunk_by(|a, b| a.0 + 1 == b.0).map(move |c| {
+        at += c.len();
+        at - c.len()..at
+    })
 }
 
 /// Ranges covering the sorted values in `v`, those less than `gap` apart as one.
@@ -432,6 +448,7 @@ pub mod tests {
             cells: vec![(9, 3), (40, -1)],
             links: vec![(3, link)],
             fresh: vec![(3, false), (5, true)],
+            light: vec![(3, [[1.0; 4]; 5])],
         };
         Order {
             rings: vec![RingUpdate { cam: Vec3::ZERO, entries: vec![en] }],
@@ -451,7 +468,7 @@ pub mod tests {
     }
 
     /// A job stopped at every checkpoint makes the same batches as one run through, and a batch's writes are the ring
-    /// update's: the changed slots, cells and links where they lie on the GPU, and the resets.
+    /// update's: the light that slots start with, the changed slots, cells and links where they lie on the GPU, and the resets.
     #[test]
     fn slices_do_not_change_a_batch() {
         let work = |stamp| move |pace: Pace, mut s: Box<State>| async move {
@@ -482,7 +499,7 @@ pub mod tests {
             let w = &x.writes;
             assert_eq!(w.resets, [[3, 3 * 16 | 2 << 28], [5 | crate::solver::RESET_KEEP, 5 * 16 | 2 << 28]]);
             let at: Vec<(Dst, u64, usize)> = w.copies.iter().map(|(d, o, r)| (*d, *o, r.len())).collect();
-            assert_eq!(at, [(Dst::Pn, 48, 48), (Dst::Pos(0), 48, 48), (Dst::Pn, 18 * 16, 48), (Dst::Index, 109 * 4, 32 * 4), (Dst::Links, 3 * 64, 64)]);
+            assert_eq!(at, [(Dst::Irr, 3 * 80, 80), (Dst::Pn, 48, 48), (Dst::Pos(0), 48, 48), (Dst::Pn, 18 * 16, 48), (Dst::Index, 109 * 4, 32 * 4), (Dst::Links, 3 * 64, 64)]);
         }
     }
 

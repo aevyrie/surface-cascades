@@ -298,6 +298,14 @@ reads the scene's glb (one file per distinct field, however many instances place
 load with its name; natively the app bakes it before it starts, with a warning. `./web/dist.sh` bakes them and ships
 them with the glbs.
 
+**Start light.** `cargo run --release -- --scene <scene> --bake-light 3000 --freeze-time 2500` writes the settled light of a
+scene's coarsest probes to `assets/scenes/light/` (`src/light.rs`; needs a GPU), which the scene then starts with. The file
+is named by a hash of the glb and all else in the scene that sets its light: after a change the scene starts dark until
+it is baked again (delete the old file). `--check-light 1000` in place of `--bake-light` compares the file with what the
+renderer makes and fails if there is none for the scene as it is, or if it is more than 3 % off: run it for each scene
+that has one before a release, as a change of the renderer's code doesn't rename the file. `web/record.mjs` packs it (`pkg/scenes/<scene>.light`, up to 60 KB); the page
+fetches it beside the scene and uses it if it is there by the time the scene is built.
+
 **Recordings.** The page asks for what a scene's first frame needs as it opens, while the wasm still downloads, and as a
 scene is picked from the list, while the renderer builds it: the GPU device, the renderer's compute pipelines and the scene's files (`web/early.js`). `node web/record.mjs dist` (the last
 step of `./web/dist.sh`; no GPU) writes each scene's pipelines (`pkg/scenes/<scene>.json`, about 110 KB compressed) and

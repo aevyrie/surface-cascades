@@ -225,6 +225,15 @@ window.rcStored = async path => {
   const at = pack[2] + path, b = (await pack[1].catch(() => null))?.get(at);
   return b && new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
 };
+/// The scene's start light (src/light.rs), once it is here: a start doesn't wait for it.
+let light;
+window.rcLight = () => light;
+function fetchLight(url) {
+  const { signal } = leaving;
+  light = undefined;
+  fetch0(url, { signal, priority: 'low' }).then(r => (r.ok ? new Response(r.body.pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer() : null))
+    .then(b => { if (b && !signal.aborted) light = new Uint8Array(b); }).catch(() => {});
+}
 window.fetch = async (u, o) => {
   const s = abs(String(u?.url ?? u)), { signal } = leaving;
   const early = files.get(s) ?? (pack && s.startsWith(pack[0]) ? pack[1].then(m => m.get(s)) : undefined);
@@ -244,5 +253,6 @@ export function startScene(glb, base, recording, query, pipelines) {
   drop(false);
   if (glb) fetchEarly(glb);
   fetchPack(`${recording}.fields${query}`, base, 'assets/scenes/fields/');
+  fetchLight(`${recording}.light${query}`);
   if (pipelines) compileEarly(`${recording}.json${query}`).catch(() => {});
 }

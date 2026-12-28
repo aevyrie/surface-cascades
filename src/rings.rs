@@ -46,6 +46,7 @@
 //! moves, the plain cascade.
 
 use crate::job::{Job, Pace};
+use crate::light::ProbeData;
 use crate::linker::ParentLink;
 use crate::scenes::{Bounds, ProbeConfig};
 use crate::snapper::{near_block, near_surface, place_level, snap_near, Geometry, Grid, Surface};
@@ -535,6 +536,10 @@ impl Entry {
     pub fn cap(&self) -> usize {
         self.pos.len()
     }
+    /// slot k's cell, if it holds one
+    pub fn cell(&self, k: usize) -> Option<IVec3> {
+        self.cell_of[k]
+    }
     pub fn count(&self) -> usize {
         self.cap() - self.n_free
     }
@@ -652,6 +657,8 @@ pub struct EntryUpdate {
     pub links: Vec<(u32, ParentLink)>,
     /// the slots that took in a cell, and whether it is the one they last held, with the same probe
     pub fresh: Vec<(u32, bool)>,
+    /// the light that slots start with
+    pub light: Vec<(u32, ProbeData)>,
 }
 
 /// A part of the rings' way to a camera, consistent once applied whole and after the updates before it.
@@ -681,6 +688,8 @@ pub struct RingSet {
     gathered: Gathered,
     /// what the search for their size snapped (`sized`), until they are placed (`place`)
     snapped: SnapCells,
+    /// the light its probes start with, until they have reached a first camera
+    light: Option<crate::light::Start>,
 }
 
 impl std::ops::Deref for RingSet {
@@ -916,6 +925,26 @@ impl RingSet {
         self.start_links();
     }
 
+    /// Probes start with this light until they have reached a first camera. Returns, per entry, what those placed do.
+    pub fn light(&mut self, l: crate::light::Light) -> Vec<Vec<(u32, ProbeData)>> {
+        self.light = Some(crate::light::Start::new(l, self.entries.iter().map(|e| e.cap())));
+        let mut out: Vec<_> = (0..self.entries.len()).rev().map(|e| self.start_light(e, 0..self.entries[e].cap() as u32)).collect();
+        out.reverse();
+        out
+    }
+
+    /// The light that the probes in these slots of entry e start with, once its parents' have theirs.
+    fn start_light(&mut self, e: usize, slots: impl Iterator<Item = u32>) -> Vec<(u32, ProbeData)> {
+        let Some(l) = &mut self.light else { return vec![] };
+        let en = &self.entries[e];
+        let up = parent_entry(e, self.boxes.nls, self.entries.len());
+        let of = |k: u32| {
+            let i = k as usize;
+            Some((k, l.probe((e, i), en.s, en.cell_of[i]?, en.nrm[i], up.map(|p| (p, &en.links[i])))?))
+        };
+        slots.filter_map(of).collect()
+    }
+
     /// The windows for selection half-extent k, their slots as `slots` gives them; a single stack over the bounds (RINGS=0) is placed too.
     #[allow(clippy::too_many_arguments)]
     async fn build<S: Surface + ?Sized>(
@@ -932,7 +961,7 @@ impl RingSet {
         let cells = (bounds.size / cfg.s0).round();
         let rings_off = std::env::var("RINGS").is_ok_and(|v| v == "0");
         let boxes = Boxes { nls, stacks: 1, s0: cfg.s0, k, anchor: bounds.min, bmax: bounds.min + bounds.size, single: false };
-        let mut rs = Self { boxes, cfg: *cfg, entries: vec![], children: vec![], order: vec![], gathered: Gathered::default(), snapped: SnapCells::default() };
+        let mut rs = Self { boxes, cfg: *cfg, entries: vec![], children: vec![], order: vec![], gathered: Gathered::default(), snapped: SnapCells::default(), light: None };
         if rings_off && (cells.x as f64) * (cells.y as f64) * (cells.z as f64) <= SINGLE_CELLS {
             rs.boxes.single = true;
             rs.boxes.k = f32::INFINITY;
@@ -1183,7 +1212,12 @@ impl RingSet {
                 cells: cells.iter().map(|&t| (t, en.slot_of[t as usize])).collect(),
                 links,
                 fresh,
+                light: vec![],
             });
+        }
+        // (an entry's parents come after it)
+        for u in entries.iter_mut().rev() {
+            u.light = self.start_light(u.e, u.fresh.iter().filter(|f| !f.1).map(|f| f.0));
         }
         if !entries.is_empty() {
             io.send(Message::Update(RingUpdate { cam: io.cam, entries })).await;
@@ -1684,6 +1718,7 @@ impl RingJob {
             while let Some(r) = io.request().await {
                 (io.waits, io.texels) = (r.waits, r.texels);
                 if rings.track(&geo, r.cam, r.view, &mut io).await {
+                    rings.light = None;
                     io.send(Message::Settled(r.n)).await;
                 }
             }

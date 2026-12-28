@@ -179,6 +179,10 @@ pub struct SolverInit {
     /// view-pass profiling switches (`--vskip`): VSKIP bits in lookup.wgsl
     pub vskip: u32,
     pub diag: f32,
+    /// per level entry what slots' irradiance data start with (light.rs; the others: zeros)
+    pub light: Vec<Vec<(u32, crate::light::ProbeData)>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub bake_light: std::sync::Mutex<Option<crate::light::Bake>>,
 }
 
 /// Per level entry (stack j = e / nls, level i = e % nls): stack j is the cascade scaled by 2^j (its base spacing
@@ -239,6 +243,9 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet,
         time_dep: scene.wgsl.contains("frame.time") || !scene.movers.is_empty(),
         vskip: 0,
         diag: scene.bounds.size.length(),
+        light: vec![],
+        #[cfg(not(target_arch = "wasm32"))]
+        bake_light: Default::default(),
     }
 }
 
@@ -659,6 +666,10 @@ pub struct Solver {
     reset_u: wgpu::Buffer,
     /// (global probe | RESET_KEEP, first texel | log2(r) << 28, 0 at a stack's level 0)
     reset_pending: Vec<[u32; 2]>,
+    /// the probes' irradiance data (irradiance.wgsl)
+    irr: wgpu::Buffer,
+    #[cfg(not(target_arch = "wasm32"))]
+    bake_light: Option<crate::light::Bake>,
     n_reset: u32,
     reset_ran: std::sync::atomic::AtomicBool,
     /// probe-age overlay (debug): per probe the frame of its last update, and the state uploaded for the overlay
@@ -872,6 +883,11 @@ impl Solver {
         }
         let pos = storage_init(device, "pos+nrm+mats", &pn_all);
         let irr = storage_zeroed(device, "probe data", (n_total + n_mv) as u64 * 5 * 16);
+        for (e, l) in init.light.iter().enumerate() {
+            let mut data = vec![crate::light::ProbeData::default(); l.last().map_or(0, |l| l.0 as usize + 1)];
+            l.iter().for_each(|&(k, d)| data[k as usize] = d);
+            queue.write_buffer(&irr, lx.a[e][2] as u64 * size_of::<crate::light::ProbeData>() as u64, bytemuck::cast_slice(&data));
+        }
         // radiance: rgba16f (common.wgsl rad_pack)
         let rad = storage_zeroed(device, "rad all", rad_base as u64 * 8);
         // LOD: per-frame work list (slices, then sub-units of slices not due, then the sweep's directions, at most
@@ -1225,6 +1241,9 @@ impl Solver {
             reset_list,
             reset_u,
             reset_pending: vec![],
+            #[cfg(not(target_arch = "wasm32"))]
+            bake_light: init.bake_light.lock().unwrap().take(),
+            irr,
             n_reset: 0,
             reset_ran: std::sync::atomic::AtomicBool::new(false),
             age: storage_zeroed(device, "probe age", (n_total as u64 * 4).max(16)),
@@ -1376,6 +1395,7 @@ impl Solver {
                 Dst::Pos(e) => &self.cascades[e].pos,
                 Dst::Index => &self.need,
                 Dst::Links => &self.par,
+                Dst::Irr => &self.irr,
             };
             uploads.copy(self.stage_buf.as_ref().unwrap(), r.start as u64, buf, *at, r.len() as u64);
         }
@@ -1690,6 +1710,24 @@ impl Solver {
     /// Call after the frame's command buffers were submitted (maps the contribution-mark readback).
     pub fn after_submit(&mut self) {
         self.need_rb.after_submit();
+    }
+
+    /// `--bake-light`, `--check-light`: call after each frame. Writes or checks the light once its frames have run, and ends the app.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn bake_light(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let (Some(bake), irr) = (&mut self.bake_light, &self.irr) else { return };
+        bake.frames -= 1;
+        if bake.frames > 0 {
+            return;
+        }
+        let buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: irr.size(), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(irr, 0, &buf, 0, irr.size());
+        queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let ok = bake.done(bytemuck::cast_slice(&buf.slice(..).get_mapped_range().unwrap()), |e| self.bases[e] as usize);
+        std::process::exit(!ok as i32);
     }
 
     /// Encode one solver update: cascades top-down, then probe integration (and, with LOD, the near field of the

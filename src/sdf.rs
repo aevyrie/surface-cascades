@@ -89,6 +89,7 @@ pub async fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts, pause: &impl 
     let mut mesh = load_gltf(&path, spec.gltf_scene, xf, spec.emissive_scale, pause).await.unwrap_or_else(|e| panic!("loading mesh scene: {e}"));
     let copies: Vec<MeshMaterial> = spec.copies.iter().map(|&m| MeshMaterial { facing: Vec3::ZERO, ..mesh.materials[m as usize].clone() }).collect();   // (movers' turn)
     mesh.materials.extend(copies);
+    scene.file = mesh.file;
     let (lo, hi) = mesh.aabb();
     println!("mesh bounds: min {lo:?} max {hi:?}");
     if scene.bounds.size.min_element() <= 0.0 {

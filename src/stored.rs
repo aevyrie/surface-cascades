@@ -76,6 +76,20 @@ pub async fn or_none<T>(what: &str, name: Option<Name>, read: impl AsyncFnOnce(&
     or(what, name, async |b| read(b).await.map(Some), compute, |r| r.as_ref().map_or(vec![], write)).await
 }
 
+/// The scene's start light (light.rs) of this name, if there is one; on the web, if its file has arrived: nothing waits
+/// for it.
+pub fn light(name: &blake3::Hash) -> Option<Vec<u8>> {
+    let path = crate::light::path(name);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let b = web::light(path.to_str()?);
+        web_sys::console::log_1(&format!("start light: {}", if b.is_some() { "stored" } else { "not stored" }).into());
+        b
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).ok()
+}
+
 #[cfg(target_arch = "wasm32")]
 mod web {
     use wasm_bindgen::{JsCast, JsValue};
@@ -85,6 +99,11 @@ mod web {
         let r = call("rcStored", &[path.into()])?.dyn_into::<js_sys::Promise>().ok()?;
         let r = wasm_bindgen_futures::JsFuture::from(r).await.ok()?;
         r.dyn_into::<js_sys::Uint8Array>().ok().map(|b| b.to_vec())
+    }
+
+    /// What the page has of the scene's light file (web/early.js); a build that records packs the one at `path`.
+    pub fn light(path: &str) -> Option<Vec<u8>> {
+        call("rcLight", &[path.into()])?.dyn_into::<js_sys::Uint8Array>().ok().map(|b| b.to_vec())
     }
 
     /// Hands a result to the build that records, if one does.

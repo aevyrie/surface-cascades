@@ -22,6 +22,7 @@ mod movers;
 mod linker;
 mod job;
 mod loader;
+mod light;
 mod lod;
 mod perf;
 mod probe_job;
@@ -66,6 +67,10 @@ struct Args {
     timing: bool,
     /// --bench all: run every scene's benchmark in turn (child processes)
     bench_all: bool,
+    /// --bake-light frames: write the scene's start light after so many frames (light.rs)
+    bake_light: Option<u32>,
+    /// --check-light frames: as --bake-light, but compared with the stored light, which fails if it is off
+    check_light: bool,
     /// the arguments as given
     raw: Vec<String>,
 }
@@ -124,6 +129,8 @@ fn parse_args(raw: Vec<String>) -> Args {
         vskip: 0,
         timing: false,
         bench_all: false,
+        bake_light: None,
+        check_light: false,
         raw: raw.clone(),
     };
     let mut it = raw.into_iter();
@@ -184,6 +191,8 @@ fn parse_args(raw: Vec<String>) -> Args {
             "--mesh-voxel" => a.sdf.mesh_voxel = Some(num(&mut it, "--mesh-voxel")),
             "--sdf-movers" => a.sdf.movers_direct = it.next().as_deref() == Some("direct"),
             "--bake-only" => {}
+            "--bake-light" => a.bake_light = Some(num(&mut it, "--bake-light")),
+            "--check-light" => (a.bake_light, a.check_light) = (Some(num(&mut it, "--check-light")), true),
             "--cam" => a.opts.cam = it.next(),
             "--view" => {
                 let v = it.next().unwrap_or_default();
@@ -239,6 +248,7 @@ fn parse_args(raw: Vec<String>) -> Args {
                      [--ref-scale f] [--ref-budget ms] [--ref-samples n] [--ref-depth n] [--ref-jitter 0|1]\n  \
                      [--bench secs|all [--bench-sec secs]]   (camera path benchmark: summary + bench/history.jsonl, exit)\n  \
                      [--bake-fields [scene ...]]   (bake the clipmap's per-mesh fields into assets/scenes/fields, exit)\n  \
+                     [--bake-light n]   (write the light the scene starts with, as it is after n frames, to assets/scenes/light, exit; --check-light n: compare it with the one there, exit 1 if that is off)\n  \
                      [--shot out.png [--frames n]]   (screenshot after n frames, print GPU timings, exit; a .shots file: a list of shots in one run;
                      --frames n alone: run n frames, print GPU timings, exit)
                      [--timing]   (scripted runs: paced as the live app, one frame in flight; for frame times, not for image comparisons)\n  \
@@ -543,7 +553,7 @@ fn device_limits() -> bevy::render::settings::WgpuLimits {
 
 /// Scripted runs: shots, benches, ghost tests, fixed frame counts.
 fn scripted(args: &Args) -> bool {
-    args.opts.shot.is_some() || args.opts.bench.is_some() || args.opts.ghost.is_some() || args.raw.iter().any(|a| a == "--frames")
+    args.bake_light.is_some() || args.opts.shot.is_some() || args.opts.bench.is_some() || args.opts.ghost.is_some() || args.raw.iter().any(|a| a == "--frames")
 }
 
 /// A scene with its glTF loaded and its SDF planned (main.rs `plan_scene`), to be built (`build_sdf`, `order_coplanar`, `fill_clipmap`, `place_probes`, `fill_textures`, `finish_build`).
@@ -728,8 +738,22 @@ async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider
 }
 
 /// The scene ready for the app: its GPU setup data and viewer configuration.
-fn finish_build(args: &Args, scene: scenes::Scene, sdf: sdf::SdfProvider, (movers, rings, build_ms): (movers::MoverInit, rings::RingSet, f64)) -> loader::SceneBuild {
+fn finish_build(args: &Args, scene: scenes::Scene, sdf: sdf::SdfProvider, (movers, mut rings, build_ms): (movers::MoverInit, rings::RingSet, f64)) -> loader::SceneBuild {
+    let name = scene.file.zip(scene.mesh.as_ref()).map(|(f, m)| light::Light::name(&f, m, &scene.probes, &scene.bounds));
+    #[cfg(not(target_arch = "wasm32"))]
+    let bake = args.bake_light.map(|frames| {
+        let name = name.expect("a glTF scene");
+        light::Bake::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(light::path(&name)), name, args.check_light, frames, &rings)
+    });
+    // (settings that make another light than the one stored)
+    let dark = [args.opts.light, args.opts.bounce, args.opts.movers].contains(&Some(false)) || args.bake_light.is_some();
+    let light = name.filter(|_| !dark).and_then(|n| light::Light::read(&n, &stored::light(&n)?)).map_or(vec![], |l| rings.light(l));
     let mut init = solver::build_init(&scene, sdf, rings, movers);
+    init.light = light;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        init.bake_light = std::sync::Mutex::new(bake);
+    }
     init.ref_opts = args.ref_opts;
     init.vskip = args.vskip;
     let mut cfg = viewer::ViewerConfig::new(&scene, init.info.clone(), args.scale, build_ms, args.opts.clone());

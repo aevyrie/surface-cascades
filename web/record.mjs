@@ -69,6 +69,9 @@ async function record(scene) {
   console.log = () => {};
   const { default: init, rc_record } = await import(pathToFileURL(join(site, 'pkg/surface-rc.js')));
   await init({ module_or_path: readFileSync(join(site, 'pkg/surface-rc_bg.wasm')) });
+  // its start light (src/light.rs), where one is baked
+  let light = Buffer.alloc(0);
+  globalThis.rcLight = path => { if (existsSync(join(site, path))) light = deflateRawSync(readFileSync(join(site, path)), { level: 9, memLevel: 9 }); };
   await rc_record(`scene=${scene}`);
 
   // each distinct source and bind group layout once
@@ -79,7 +82,8 @@ async function record(scene) {
   writeFileSync(`${out}.json`, JSON.stringify({ pipes: list, groups, ...packTexts(texts) }));
   const head = Buffer.from(JSON.stringify(Object.fromEntries(Object.entries(fields).map(([p, b]) => [p, b.length]))));
   const n = Buffer.alloc(4); n.writeUInt32LE(head.length);
+  writeFileSync(`${out}.light`, light);
   writeFileSync(`${out}.fields`, Buffer.concat([n, head, ...Object.values(fields)]));
-  console.info(`${scene}: ${list.length} pipelines of ${texts.length} sources, ${Object.keys(fields).length - stored} fields, ${stored} stored results; ${((performance.now() - t0) / 1e3).toFixed(1)} s`);
+  console.info(`${scene}: ${list.length} pipelines of ${texts.length} sources, ${Object.keys(fields).length - stored} fields, ${stored} stored results, ${light.length} B of light; ${((performance.now() - t0) / 1e3).toFixed(1)} s`);
   process.exit(0);
 }

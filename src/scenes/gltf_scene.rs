@@ -628,6 +628,7 @@ pub fn scene(spec: &str) -> Scene {
         movers: mover_defs,
         exposure,
         direct_ids: direct,
+        file: None,
         rects,
     }
 }

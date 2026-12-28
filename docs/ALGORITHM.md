@@ -277,6 +277,16 @@ eye. An evicted cell stays known and takes a slot back when the view brings it u
 probes with the same texel count, so probe memory, the probe count the scheduler walks and the cascade passes grow
 with the number of stacks, log₂(scene size / K·s₀), not with the scene's area.
 
+**The light a start has.** A scene may have the settled light of its coarsest probes stored (light.rs): of as many spacings,
+coarsest first, as have at most 12000 cells together around the scene's camera. It is kept by spacing and cell, 7 bytes each: the
+integral of the probe's radiance over directions (rgb9e5), and that integral's first moment over its luminance, one for all
+channels (3 × 8 bits). Where several stacks have a cell, the brightest is kept: a probe that is only a parent, or isn't kept
+up to date, misses light. Until the probes have reached a first camera, each starts with its cell's light, else with its
+parents' by its link weights, in place of none; the first frames' rays read it at their hits. Every probe is traced as
+without it, so the light settles to the same, and a wrong value costs time only. The file is named by a hash of the
+glTF file and the scene's probe settings and starts with that name; one of another name is ignored, and with the lights, the
+bounce or the movers off none is read. On the web nothing waits for it: a start that comes before the file has none.
+
 Memory bounds the LOD range. The radiance, the near-field tiles and the need stamps with the cell index are each one
 storage binding, at most WebGPU's default `max_storage_buffer_binding_size` (128 MB) on every device. (The device
 has the adapter's buffer sizes, which only the buffers sized by the output resolution use: the view scratch of a
