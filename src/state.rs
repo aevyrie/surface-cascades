@@ -20,6 +20,8 @@ pub struct FrameState {
     pub temporal: f32,
     /// direct sun + sphere lights (debug toggle)
     pub direct: bool,
+    /// the parts of direct light left out, to time them (viewer.rs SKIP): bit i is the i-th
+    pub skip: u32,
     /// indirect light in the final shading (false: direct light only; the probes keep updating)
     pub gi: bool,
     /// base-colour textures on primary pixels (false: the material's mean albedo, as everything the GI sees)

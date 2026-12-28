@@ -503,8 +503,9 @@ fn direct_light(p: vec3f, n: vec3f, lift: f32) -> vec3f { return direct_light_m(
 // occluder on the plane's side covers the horizon's part and more (nested: shadow / hz); one on another side covers
 // a part disjoint from it (the march sees hz minus its share; the same quotient). Where the receiver is smaller than
 // its plane (a box's face below its top edge) the march sees less of it than hz and the quotient is capped at 1.
+var<private> g_dark: bool;   // hit_shade.wgsl: no direct light at this hit (the setting `skip`)
 fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
-  if (frame.direct == 0u || mask == 0u) { return vec3f(0.); }
+  if (frame.direct == 0u || g_dark || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * lift;
   if (g_vis_rec) { g_vis = array<f32, S_SLOTS>(); }
   var vw = vec2u(0u); if (g_vis_use != ALL_SLOTS) { vw = vis_word(ro); }
@@ -836,10 +837,10 @@ fn lit_slots(f: Words) -> u32 {
 var<private> g_hit_stored: bool = false;
 fn hit_light(p: vec3f, n: vec3f, mover: bool, on: i32, bounce: bool, base: bool) -> HitLight {
   g_vis_use = 0u;
-  let dir = VIS_CACHE && frame.direct != 0u && !mover;
+  let on_d = VIS_CACHE && frame.direct != 0u && !g_dark; let dir = on_d && !mover;
   // (the factors go straight to g_vis_in: DXC loses them through a local that is assigned again)
   g_vis_in = probe_read(p + n * .01, n, dir, bounce, base, false);
-  if (mover && VIS_CACHE && frame.direct != 0u) { g_vis_in = mover_factors(on, p + n * .01, n); }
+  if (mover && on_d) { g_vis_in = mover_factors(on, p + n * .01, n); }
   if (!mover && g_hit_stored && g_pf_ok) { return HitLight(g_pf_ed, g_pf_irr); }
   var lit = ALL_SLOTS;
   if (g_pf_ok) { g_vis_use = ALL_SLOTS; lit = lit_slots(g_vis_in); }

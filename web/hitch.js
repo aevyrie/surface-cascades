@@ -57,6 +57,9 @@ function report(F, tm, tk) {
 // pipelines (app.js SAME), as no frame is drawn while those compile
 const OFF = { freezeCascades: 1, freeze: 1, direct: 0, near: 0, flare: 0, taa: 0 };
 const TRIES = [['as it is', {}], ['cascades frozen', { freezeCascades: 1 }], ['nothing moves', { freeze: 1 }], ['no direct light', { direct: 0 }],
+  // its parts (viewer.rs SKIP); the light at the probes' hits also asks for the shadow cache's updates
+  ['  no direct passes', { skip: 'passes' }], ['  no edge refinement', { skip: 'edges' }], ['  no shadow cache updates', { skip: 'cache' }],
+  ['  none at probe hits', { skip: 'probehits' }], ['  none at pixel hits', { skip: 'pixelhits' }],
   ['no near trace', { near: 0 }], ['no glare', { flare: 0 }], ['no TAA', { taa: 0 }], ['those six off', OFF],
   ['as it is', {}], ['1/2 the probe work', { giQuality: 'low' }], ['probes twice as far apart', { lodPx: 12 }], ['shadow quality low', { shadowQuality: 'low' }],
   ['1/4 of the pixels', {}, 1], ['3 frames at once', {}, 0, 3], ['same, no direct light', { direct: 0 }, 0, 3], ['as it is', {}]];

@@ -358,7 +358,7 @@ fn frame_uniform(solver: &Solver, f: &FrameState) -> FrameUniform {
         light_on: f.light_on as u32,
         bounce: f.bounce as u32,
         gi: f.gi as u32,
-        direct: f.direct as u32,
+        direct: if f.direct { 1 | f.skip << 1 } else { 0 },
         time: f.time_ms as f32,
         overlay_size: f.overlay_size,
         debug: f.debug,

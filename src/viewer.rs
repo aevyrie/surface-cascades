@@ -577,7 +577,7 @@ impl ViewPasses {
             // the view pass (PRIMARY 2) reads every tile's proof
             // (the B variant's in its frames, timed as "<pass> B")
             let vb = self.view_b;
-            if let Some([pb, pl, pm]) = self.tile_pipe[vb as usize].as_ref().map(|[a, b, c]| [a.get(), b.get(), c.get()]) {
+            if let Some([pb, pl, pm]) = self.tile_pipe[vb as usize].as_ref().filter(|_| f.skip & 1 == 0).map(|[a, b, c]| [a.get(), b.get(), c.get()]) {
                 if let (Some(pb), Some(pl), Some(pm)) = (pb, pl, pm) {
                     let ts = self.tile_stride(f);
                     let nt = [t.res.x.div_ceil(ts).div_ceil(8), t.res.y.div_ceil(ts).div_ceil(8)];
@@ -647,12 +647,12 @@ impl ViewPasses {
             }
             // the direct pass (view.wgsl DL_PASS: shaded views on the G-buffer): the marched pixels' shadow factors, then
             // every pixel's light through them (view.wgsl dl_main, dl_fill_main)
-            if f.primary == 2 && !self.sh_count && (f.debug == 0 || f.debug == 4) {
+            if f.primary == 2 && !self.sh_count && (f.debug == 0 || f.debug == 4) && f.skip & 1 == 0 {
                 let s = self.shadow_q(f).0.max(1);
                 let marched = [t.res.x.div_ceil(s).div_ceil(8), t.res.y.div_ceil(s).div_ceil(8), 1];
                 let every = [t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1];
                 // between them, the cells that a shadow edge crosses are refined (dl_edge_main, then dl_main again)
-                let edge = self.edge_pipe[b as usize].as_ref().and_then(Pipe::get).filter(|_| s > 1);
+                let edge = self.edge_pipe[b as usize].as_ref().and_then(Pipe::get).filter(|_| s > 1 && f.skip & 2 == 0);
                 enc.clear_buffer(&t.edges, 0, Some(16));
                 let mut passes = vec![("direct light", &dl, &t.bg_edge, marched)];
                 if let Some(find) = &edge {
@@ -729,6 +729,8 @@ pub struct Controls {
     pub bounce: bool,
     pub temporal: f32,
     pub direct: bool,
+    /// the parts of direct light left out, to time them (`skip`: names of SKIP, joined by '.'): bit i is the i-th
+    pub skip: u32,
     /// indirect light in the final shading (key V, `gi`): off leaves direct light only, the probes keep updating
     pub gi: bool,
     /// base-colour textures on primary pixels (`textures`): off shades them with the material's mean albedo, as the GI
@@ -852,6 +854,11 @@ fn spec_at(res: UVec2) -> u64 {
     2 * res.x as u64 * res.y as u64 + 3 * n(2) + TILE_N * n(8)
 }
 
+/// The parts of direct light that the setting `skip` leaves out, for timing (the picture is wrong): the tiles' proofs and
+/// the direct passes (the picture keeps their last light), the refinement of shadow edges alone, the updates of the
+/// probes' shadow factors, the light at the hits of the probes' rays, and at those of the pixels' (near trace, reflections).
+/// The shaders read them from frame.direct's bits, from the second on.
+pub const SKIP: [&str; 5] = ["passes", "edges", "cache", "probehits", "pixelhits"];
 pub const DEBUG_KEYS: [&str; 9] = ["", "irr", "light", "direct", "spec", "pnormal", "count", "normal", "nearocc"];
 
 /// Latest UI snapshot (JSON, see ui_snapshot), read by the web page.
@@ -873,7 +880,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, lit:
         "rooms": crate::scenes::camera_presets().iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_points).map_or("", |q| q.0), "history": c.history,
+            "direct": c.direct, "skip": SKIP.iter().enumerate().filter(|(i, _)| c.skip >> i & 1 != 0).map(|(_, n)| *n).collect::<Vec<_>>().join("."), "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_points).map_or("", |q| q.0), "history": c.history,
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodVis": c.lod_vis,
             "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "giQuality": crate::solver::GI_QUALITY.iter().find(|q| q.1 == c.gi_work).map_or("high", |q| q.0),
@@ -900,6 +907,13 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "bounce" => c.bounce = b(),
         "light" => c.light_on = b(),
         "direct" => c.direct = b(),
+        "skip" => {
+            let mut m = 0;
+            for n in v.split('.').filter(|n| !n.is_empty()) {
+                match SKIP.iter().position(|s| *s == n) { Some(i) => m |= 1 << i, None => return false }
+            }
+            c.skip = m;
+        }
         "gi" => c.gi = b(),
         "textures" => c.textures = b(),
         // off / medium / high (1 / 0 and true / false: high / off)
@@ -1301,6 +1315,7 @@ impl Controls {
             bounce: o.bounce.unwrap_or(true),
             temporal: o.temporal.unwrap_or(0.0),
             direct: true,
+            skip: 0,
             gi: true,
             textures: true,
             expo: cfg.exposure,
@@ -1660,6 +1675,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.bounce = c.bounce;
     f.temporal = if c.history { c.temporal } else { 0.0 };
     f.direct = c.direct;
+    f.skip = c.skip;
     f.gi = c.gi;
     f.textures = c.textures;
     f.expo = c.expo;

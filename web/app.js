@@ -96,7 +96,7 @@ const init = () => ready ??= (async () => {
   wasm = g;
 })();
 // The parameters that leave the recorded pipelines the ones a scene needs, whatever their value: its own and the panel's settings.
-const SAME = new Set(('scene ui cam room textures gi direct bounce light expo flare flareI flareBlades flareFireflies taa lod lodPx '
+const SAME = new Set(('scene ui cam room textures gi direct skip bounce light expo flare flareI flareBlades flareFireflies taa lod lodPx '
   + 'lodHit shadowQuality contactDetail giQuality history temporal near nearRays movers freezeCascades freeze diff diffScale split '
   + 'probes probeAge hud').split(' '));
 // The others change the view's shaders (the slowest to compile: the recorded ones would only delay them) unless they are as recorded.
