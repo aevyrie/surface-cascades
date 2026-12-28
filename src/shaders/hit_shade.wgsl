@@ -14,7 +14,7 @@ struct HitU { d: vec4u, h: vec4u }
 @group(1) @binding(1) var<storage, read_write> hits: array<u32>;
 @group(1) @binding(2) var<storage, read_write> hit_out: array<vec4f>;
 @group(1) @binding(3) var<storage, read> view_lists: array<u32>;   // the view's lists (the solver's are in hits)
-const SCR_WORDS: u32 = 12u;   // = solver.rs SCR_WORDS
+const SCR_WORDS: u32 = 13u;   // = solver.rs SCR_WORDS
 const HIT_CHANGED: u32 = 1u << 17u;   // cascade.wgsl
 const HIT_WATCH: u32 = 1u << 18u;     // hit_put.wgsl
 const HIT_MARK: u32 = 19u;

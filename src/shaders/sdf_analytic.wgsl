@@ -8,14 +8,22 @@ fn calc_n(p: vec3f) -> vec3f {
   return grad_dir(vec3f(map(p + e.xyy).x - map(p - e.xyy).x, map(p + e.yxy).x - map(p - e.yxy).x, map(p + e.yyx).x - map(p - e.yyx).x));
 }
 fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
-  var t = tmin;
-  for (var i = 0; i < 128; i++) {
+  var s = trace_start(tmin); return trace_run(ro, rd, tmax, 128, &s);
+}
+// A march that can pause: trace_run takes at most n steps more and gives trace's result, or TRACE_PAUSED.
+struct Trace { t: f32, i: i32 }
+const TRACE_PAUSED: f32 = -2.;
+fn trace_start(tmin: f32) -> Trace { return Trace(tmin, 0); }
+fn trace_run(ro: vec3f, rd: vec3f, tmax: f32, n: i32, s: ptr<function, Trace>) -> f32 {
+  var t = (*s).t; let i1 = min((*s).i + n, 128);
+  for (var i = (*s).i; i < i1; i++) {
     let d = map(ro + rd * t).x;
     if (d < max(.002, g_cone * t)) { return t; }
     t += d;
     if (t > tmax) { return -1.; }
   }
-  return t;   // step budget exhausted (grazing ray): report a hit rather than leak sky
+  if (i1 >= 128) { return t; }   // step budget exhausted (grazing ray): report a hit rather than leak sky
+  *s = Trace(t, i1); return TRACE_PAUSED;
 }
 
 // Soft-shadow helpers: static distance without its material id, dynamic (d, id), and how

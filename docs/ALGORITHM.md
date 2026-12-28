@@ -506,16 +506,23 @@ machine; the live viewer, benchmarks and timing runs do not.
 
 Work left after the sweep raises the wake lists' limits, so queued slices are cut only under load; a cut slice
 waits for its next change or the sweep. All of a frame's updates, of every level entry, run as
-one range of workgroups through three kernels, because a pass lasts until its slowest ray is done: one pass over all levels
+one range of workgroups through five kernels, because a pass lasts until its slowest ray is done: one pass over all levels
 takes little longer than one over the longest rays. Only the sum over a texel's parents needs the levels in order, so
-- the trace runs on the whole range: each texel's interval, and which parent texels its merge reaches (the seams, stored
-  as bits), with its one hit to shade listed;
+- the trace runs on the whole range: each texel's interval, and which of its seams need a march (most end inside the empty
+  balls at their ends), which it lists;
+- the marches run on the listed seams. A texel needs from none to 40, of 1 to 192 steps, so threads that each marched a
+  texel's seams would mostly wait for the longest of their group (in city four fifths of the steps paid for). Instead a
+  thread takes every Tth seam of the list, about 16 of them, and every 4 steps goes on to its next one if its march has
+  ended. The list has room for a million, two per ray traced at once, which only a load or a jump of the camera
+  exceeds; a texel whose seams don't fit marches them in the next kernel, with the same result;
+- the texels with listed seams take the results: which parent texels their merge reaches, stored as bits, and their one
+  hit to shade;
 - the shading runs on all listed hits, one per invocation: direct light from the visibility cache (the lights whose
   cached factor is not 0), bounce from the probes' irradiance of the last frame;
 - the merge runs in dependency waves, top-down, an entry after the entry it merges into: it adds the parents' texels to
   the texel's own, blends into the history and accounts the slices' changes, with no field reads.
 A slice both in the work list and in a wake list runs once, from the work list if its cell is new. A full update runs in chunks of 2^19
-texels, each through the three kernels, parents' texels first. A wake list's length is known on the GPU alone; its
+texels, each through the five kernels, parents' texels first. A wake list's length is known on the GPU alone; its
 workgroups are dispatched for the most it may run, and those past its end stop at once. Bounces arrive one per frame.
 
 - **E7, temporal lag.** After a change, stale probes delay convergence. The step response is

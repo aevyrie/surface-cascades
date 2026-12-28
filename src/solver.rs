@@ -318,7 +318,9 @@ struct WaveUniform {
 /// Most workgroups of a dispatch of rays (cascades, near field, mover cascade) that may each leave a hit: more run in chunks
 /// of them, which share a scratch of SCR_WORDS words per ray and a list of the hits (hit_put.wgsl).
 const CHUNK_GROUPS: u32 = 8192;
-const SCR_WORDS: u32 = 12;
+const SCR_WORDS: u32 = 13;
+/// seams listed per chunk of the cascades (cascade.wgsl find): a texel whose seams find no room marches them itself
+const SEAM_ROOM: u32 = 2 * CHUNK_GROUPS * 64;
 /// a dispatch's uniform (hit_put.wgsl `Disp`): eight words
 pub const DISP_BYTES: u64 = 32;
 
@@ -583,11 +585,13 @@ pub struct Solver {
     g0_casc: wgpu::BindGroup,
     /// irradiance passes (world and mover): probe data is the output, so group 0 gets a dummy there
     g0_irr: wgpu::BindGroup,
-    /// the cascade's kernels: cascade.wgsl main, shade, merge
-    casc_pipe: [Pipe<wgpu::ComputePipeline>; 2],
+    /// the cascade's kernels: cascade.wgsl main, march, resolve, merge
+    casc_pipe: [Pipe<wgpu::ComputePipeline>; 4],
+    /// the indirect dispatches of the listed seams and of the texels that take their results
+    seam_args: wgpu::Buffer,
     /// in-process A/B (env CASC_AB='from=>to', several joined by '&&&', substituted in the composed cascade source):
     /// odd frames run this one, timed as "cascade trace B" and so on
-    casc_pipe_b: Option<[Pipe<wgpu::ComputePipeline>; 2]>,
+    casc_pipe_b: Option<[Pipe<wgpu::ComputePipeline>; 4]>,
     /// every ray pass's hits, and group 1 for the cascades' and the near field's
     pub hit: HitPass,
     hit_bg: wgpu::BindGroup,
@@ -863,10 +867,10 @@ impl Solver {
             let stride = n_units + 2 * n_total;
             WakeLayout { at, hdr, lists: WAKE_SLOTS * hdr, stride, n_units, n_total, nl: nl as u32 }
         };
-        // (the slices' claims lie between the wake lists and the scratch, the hit list after it)
+        // (the slices' claims lie between the wake lists and the scratch; after it the hit list, the seams' and that of their texels)
         let claim0 = wake_lay.at as u64 + wake_lay.len() as u64;
         let scr0 = claim0 + n_units as u64;
-        let work = storage_zeroed(device, "lod work", (scr0 + CHUNK_GROUPS as u64 * 64 * (SCR_WORDS as u64 + 1) + 2) * 4);
+        let work = storage_zeroed(device, "lod work", (scr0 + CHUNK_GROUPS as u64 * 64 * (SCR_WORDS as u64 + 2) + SEAM_ROOM as u64 + 6) * 4);
         let scr0 = u32::try_from(scr0).expect("LOD work list beyond 2^32 words");
         let need = {
             let mut v = vec![0u32; need_len as usize];
@@ -1096,9 +1100,9 @@ impl Solver {
                 }
                 t
             };
-            [("cascade trace B", "main"), ("cascade merge B", "merge")].map(|(l, e)| compute_pipeline_entry(device, l, src.clone(), e, &[&g0_layout, &casc_layout]))
+            [("cascade trace B", "main"), ("cascade march B", "march"), ("cascade resolve B", "resolve"), ("cascade merge B", "merge")].map(|(l, e)| compute_pipeline_entry(device, l, src.clone(), e, &[&g0_layout, &casc_layout]))
         });
-        let casc_pipe = [("cascade trace", "main"), ("cascade merge", "merge")].map(|(l, e)| compute_pipeline_entry(device, l, casc_src.clone(), e, &[&g0_layout, &casc_layout]));
+        let casc_pipe = [("cascade trace", "main"), ("cascade march", "march"), ("cascade resolve", "resolve"), ("cascade merge", "merge")].map(|(l, e)| compute_pipeline_entry(device, l, casc_src.clone(), e, &[&g0_layout, &casc_layout]));
         let p = prelude.clone();
         let vis = prelude.vis_cache().then(|| {
             // the marches and the probes with work, written by the scan (VisArgs: per dispatch [workgroups, 1, 1, count,
@@ -1166,6 +1170,7 @@ impl Solver {
             g0_casc,
             g0_irr,
             casc_pipe,
+            seam_args: storage_init_usage(device, "cascade seams dispatch", &[[0u32, 1, 1], [0, 4, 1]], wgpu::BufferUsages::INDIRECT),
             hit,
             hit_bg,
             hit_bg_near,
@@ -1562,7 +1567,8 @@ impl Solver {
             runs.extend(at.windows(2).map(|w| (w[0].max(g), w[1].min(end))).filter(|r| r.0 < r.1).map(|(a, b)| (a, b - a)));
             for &(a, n) in &runs {
                 let hits = self.scr0 + CHUNK_GROUPS * 64 * SCR_WORDS;
-                recs.extend_from_slice(bytemuck::cast_slice(&[a, n, self.scr0 + (a - g) * 64 * SCR_WORDS, hits, 0, 0, 0, 0]));
+                let seams = hits + 2 + CHUNK_GROUPS * 64;
+                recs.extend_from_slice(bytemuck::cast_slice(&[a, n, self.scr0 + (a - g) * 64 * SCR_WORDS, hits, seams, seams + 2 + SEAM_ROOM, SEAM_ROOM, 0]));
                 recs.resize(recs.len().next_multiple_of(self.disp_stride as usize), 0);
             }
             self.chunks.push(runs);
@@ -1673,9 +1679,9 @@ impl Solver {
     /// Encode one solver update: cascades top-down, then probe integration (and, with LOD, the near field of the
     /// coarse probes).
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
-        let get2 = |[a, b]: &[Pipe<wgpu::ComputePipeline>; 2]| Some([a.get()?, b.get()?]);
+        let get4 = |[a, b, c, d]: &[Pipe<wgpu::ComputePipeline>; 4]| Some([a.get()?, b.get()?, c.get()?, d.get()?]);
         let (Some(casc), Some(shade), Some(irr_pipe), Some(near_pipe), Some(near_irr_pipe), Some(reset_pipe), Some(wake_args_pipe)) =
-            (get2(&self.casc_pipe), self.hit.pipe.get(), self.irr_pipe.get(), self.near_pipe.get(), self.near_irr_pipe.get(), self.reset_pipe.get(), self.wake_args_pipe.get())
+            (get4(&self.casc_pipe), self.hit.pipe.get(), self.irr_pipe.get(), self.near_pipe.get(), self.near_irr_pipe.get(), self.reset_pipe.get(), self.wake_args_pipe.get())
         else {
             return;
         };
@@ -1731,27 +1737,39 @@ impl Solver {
                 pass.dispatch_workgroups_indirect(&v.args, at);
             }
         }
-        // the cascades: each chunk's trace, the shading of its hits, then its merge, wave by wave (top-down: each reads
+        // the cascades: each chunk's trace, its listed seams' marches and their results, the shading of its hits, then its merge, wave by wave (top-down: each reads
         // its parent entries' texels, merged by earlier waves)
-        let casc_b = self.casc_pipe_b.as_ref().filter(|_| self.vis_frame % 2 == 1).and_then(get2);
+        let casc_b = self.casc_pipe_b.as_ref().filter(|_| self.vis_frame % 2 == 1).and_then(get4);
         let b = if casc_b.is_some() { " B" } else { "" };
         let casc = casc_b.unwrap_or(casc);
         let mut d = 0;
         for runs in &self.chunks {
             self.hit.clear(enc);
-            for (pipe, name, range) in [(Some(&casc[0]), "trace", 0..1), (None, "shade", 0..1), (Some(&casc[1]), "merge", 1..runs.len())] {
+            let seams = 4 * (self.scr0 + CHUNK_GROUPS * 64 * (SCR_WORDS + 1) + 2) as u64;
+            let ends = seams + 4 * (SEAM_ROOM as u64 + 2);
+            enc.clear_buffer(&self.work, seams, Some(8));
+            enc.clear_buffer(&self.work, ends, Some(8));
+            for (pipe, name, range) in [(Some(&casc[0]), "trace", 0..1), (Some(&casc[1]), "march", 0..1), (Some(&casc[2]), "resolve", 0..1), (None, "shade", 0..1), (Some(&casc[3]), "merge", 1..runs.len())] {
                 let label = format!("cascade {name}{b}");
                 let Some(pipe) = pipe else {
                     self.hit.shade(enc, timer, &label, &shade, &self.g0_casc, &self.hit_bg);
                     continue;
                 };
                 serial_barrier(enc);
+                if name == "march" {
+                    enc.copy_buffer_to_buffer(&self.work, seams + 4, &self.seam_args, 0, 4);
+                    enc.copy_buffer_to_buffer(&self.work, ends + 4, &self.seam_args, 12, 4);
+                }
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(&label), timestamp_writes: timer.writes(&label) });
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, &self.g0_casc, &[]);
                 for j in range {
                     pass.set_bind_group(1, &self.wave_bg, &[((d + j) as u64 * self.disp_stride) as u32]);
-                    dispatch_1d(&mut pass, runs[j].1 * 64);
+                    match name {
+                        "march" => pass.dispatch_workgroups_indirect(&self.seam_args, 0),
+                        "resolve" => pass.dispatch_workgroups_indirect(&self.seam_args, 12),
+                        _ => dispatch_1d(&mut pass, runs[j].1 * 64),
+                    }
                 }
             }
             d += runs.len();

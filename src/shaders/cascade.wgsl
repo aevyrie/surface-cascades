@@ -12,9 +12,11 @@
 // A frame's updates, of every level entry, are one range of workgroups: the table `wave` splits it into segments, each a
 // level entry over its own whole workgroups (its work list of slices, of sub-units, its wake list; every probe in a full
 // update), parents before their children. Only the sum over the parents' radiance needs that order, so the range runs as
-// - main, all of it at once: the interval trace, and which of the parents' texels the ray's merge reaches (seams). Per
-//   texel it stores in the scratch (in `work` from disp.d.z, SCR_WORDS per texel) those as bits, the seam code, and the
-//   one hit to shade, which it lists (hit_put.wgsl).
+// - main, all of it at once: the interval trace, and which seams the ray's merge needs marched, which it lists.
+// - march: the listed seams.
+// - resolve, a thread per texel with listed seams: which of the parents' texels its merge reaches.
+//   Per texel, main or resolve stores in the scratch (in `work` from disp.d.z, SCR_WORDS per texel) those as bits, the
+//   seam code, and the one hit to shade, which it lists (hit_put.wgsl).
 // - hit_shade.wgsl, all listed hits at once, one per invocation: the hit's radiance (direct light and bounce) times
 //   its weight, in place of its point. It reads the probes' irradiance, last frame's.
 // - merge, a dispatch per dependency wave, top-down: adds the parents' texels, blends into the history and accounts the
@@ -47,7 +49,7 @@ const WAKE_SLOTS: u32 = 5u;   // LATENCY + 1: a slot is never filled while it is
 fn wake_hdr(slot: u32) -> u32 { return wave.n.y + slot * wave.n.w; }
 fn wake_list(slot: u32) -> u32 { return wave.n.y + WAKE_SLOTS * wave.n.w + slot * wave.n.z; }
 // Seam code of a texel of a level entry above a stack's level 0: the seam of length l its children's merge takes to its
-// start (texel()). 0 = not cached, SEAM_CLEAR = clear, c otherwise = blocked at l·(c − 1) / (SEAM_CLEAR − 2). A slot
+// start (find()). 0 = not cached, SEAM_CLEAR = clear, c otherwise = blocked at l·(c − 1) / (SEAM_CLEAR − 2). A slot
 // that takes in a new cell loses its codes (ring_reset.wgsl), so a child that merges it before it stores its own traces.
 const SEAM_CLEAR: u32 = 0xffffu;
 // Seam codes are cached where the static distance never changes and trace() marches it as map_static (solver.rs).
@@ -58,7 +60,7 @@ const SEAM_CACHE: bool = true;
 const SEAM_GAP: f32 = 3.;
 // The m x m parent texels a child texel covers (puv .. puv + m - 1; m = 2, or 1 where a ring stack's top level merges into
 // the next stack's, of the same resolution): their directions, and their weights in the merge, summing to 1: their solid
-// angles, at a stack's level 0 times the cosine about the probe normal qn (see texel(): qn = 0 elsewhere).
+// angles, at a stack's level 0 times the cosine about the probe normal qn (qn = 0 elsewhere).
 struct Quad { d: array<vec3f, 4>, w: array<f32, 4>, n: u32 }
 fn quad_of(ur: u32, puv: vec2u, m: u32, qn: vec3f) -> Quad {
   var Q: Quad; Q.n = m * m; var w = 0.; var wc = 0.; var c: array<f32, 4>;
@@ -75,27 +77,6 @@ fn quad_of(ur: u32, puv: vec2u, m: u32, qn: vec3f) -> Quad {
 fn quad_normal(k: u32) -> vec3f {
   if (casc.lv % lvx.st.x != 0) { return vec3f(0.); }
   return g_pn[lvl.num.y + lvx.a[casc.lv].z + i32(k)].xyz;
-}
-// Which of the parent pk's texels under a child texel (Q, from the parent texel puv) are blocked, as bits, their share of
-// the weight in *a and the first one's seam hit in *bq. qs = Q+d*end, the start the central seam reached; a texel whose
-// start Q+d'*end lies outside the empty ball around qs (radius rq) is reached by a seam from qs, and a blocked one is
-// replaced by the occluder's radiance. gap: the moving distance minus the static one at qs. The parent's update cached
-// each texel's seam where no moving object was near it; the cached result is the trace's while none is near it now
-// either (SEAM_GAP): the static field and the probe's position are those it was traced with.
-fn quad_blocked(pk: i32, puv: vec2u, m: u32, Q: ptr<function, Quad>, qs: vec3f, rq: f32, gap: f32, q0: vec3f, end: f32, a: ptr<function, f32>, bq: ptr<function, vec3f>) -> u32 {
-  let U = lvx.a[casc.ulv]; let ur = u32(U.x); let pb = u32(U.y) + u32(pk) * ur * ur;
-  var bits = 0u;
-  for (var i = 0u; i < 4u; i++) {
-    if (i >= (*Q).n) { break; }
-    var v = q0 + (*Q).d[i] * end - qs; let len = length(v);
-    if (len <= rq) { continue; }
-    v /= len;
-    var c = 0u; if (SEAM_CACHE && m == 2u && gap >= SEAM_GAP * len) { let t = puv + vec2u(i % m, i / m); c = c_rad[pb + t.y * ur + t.x].y >> 16u; }
-    var ts: f32;
-    if (c == 0u) { ts = trace(qs, v, 0., len); } else if (c == SEAM_CLEAR) { ts = -1.; } else { ts = len * f32(c - 1u) / f32(SEAM_CLEAR - 2u); }
-    if (ts >= 0.) { if (bits == 0u) { *bq = qs + v * ts; } bits |= 1u << i; *a += (*Q).w[i]; }
-  }
-  return bits;
 }
 
 const CONE_K: f32 = 0.;
@@ -125,16 +106,9 @@ fn z_dec(j: u32) -> vec2u {
   v = (v | (v >> vec2u(2u))) & vec2u(0x0f0f0f0fu);
   return (v | (v >> vec2u(4u))) & vec2u(0x00ff00ffu);
 }
-// main's results for a texel: the sky it sees, its seam code, the hit to shade (weight 0: none), per parent 2 bits (0: left
-// out, 1: its seam is blocked, 2: merged) and the merged parents' blocked texels (4 bits each)
-var<private> g_out: vec3f;
-var<private> g_sc: u32;
-var<private> g_hq: vec3f;
-var<private> g_hw: f32;
-var<private> g_st: u32;
-var<private> g_bl: u32;
 // Scratch words (hit_put.wgsl): 0-2 the hit's point, then its light, or the radiance without the parents'; 3 the seam code,
-// RAN, HIT_CHANGED (hit_shade.wgsl); 5 g_st; 6 g_bl.
+// RAN, HIT_CHANGED (hit_shade.wgsl); 5 per parent 2 bits (0: left out, 1: its seam is blocked, 2: merged); 6 the merged
+// parents' blocked texels (4 bits each). Before resolve: see LISTED.
 const RAN: u32 = 1u << 16u;
 const HIT_CHANGED: u32 = 1u << 17u;
 
@@ -202,10 +176,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   workgroupBarrier();
   let x = b * 64u + li; let o = disp.d.z + x * SCR_WORDS;
   if (!t.ok || (claim && w_run[li / span] == 0u)) { atomicStore(&work[o + 3u], 0u); return; }
-  texel(t);
-  atomicStore(&work[o + 5u], g_st); atomicStore(&work[o + 6u], g_bl);
-  g_mark = t.mark;
-  if (g_hw > 0.) { hit_put(x, g_hq, tx_dir(t), g_hw, HIT_HERE, g_sc | RAN); } else { put3(o, g_out); atomicStore(&work[o + 3u], g_sc | RAN); }
+  find(t, o, x);
 }
 
 // The merged parents' radiance along texel t's direction: per parent its texels' weighted mean, the blocked ones black
@@ -342,80 +313,238 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
   }
 }
 
-// The texel's trace, and its merge but for the parents' radiance (g_out, g_sc, g_hq, g_hw, g_st, g_bl).
-fn texel(tx: Tx) {
-  let A = lvx.a[casc.lv]; let C = lvx.c[casc.lv];
-  let r = tx.r; let i = tx.i; let k = tx.k; let uv = tx.uv;
-  g_cone = CONE_K * 1.7725 / f32(r);
-  let d = tx_dir(tx);
-  let P = g_pn[A.z + i32(k)].xyz;
-  let start = C.y; let end = C.z;
-  let ubase = lvx.a[casc.ulv].z;
-  var L = vec3f(0.); var q: vec3f; g_st = 0u; g_bl = 0u;
-  var hq = vec3f(0.); var hw = 0.;   // the texel's one shaded hit and its weight
-  let m = max(u32(lvx.a[casc.ulv].x) / r, 1u); let puv = uv * m;
-  // This texel's seam for its children (entry lv - 1 of the stack merges into this one at half the resolution, its
-  // interval ending at this one's start): from Q+d_c*start, d_c the child texel's direction, to Q+d*start, traced
-  // below with the fallback seam's trace (so) where no moving object is near it; its code, g_sc (0: not cached). A
-  // cached code holds until the slot takes in a new cell.
-  var so = vec3f(0.); var sv = vec3f(0.); var sl = -1.; var sf = false;
-  g_sc = 0u;
-  if (SEAM_CACHE && casc.lv % lvx.st.x != 0) { g_sc = c_rad[u32(A.y) + i].y >> 16u; }
-  if (SEAM_CACHE && casc.lv % lvx.st.x != 0 && g_sc == 0u) {
+// The seams a texel needs marched are listed (disp.h.x: how many, the workgroups that march them, then a word each) and
+// marched by threads that go from one to the next without waiting for each other: threads working through one texel's
+// seams wait for the texel with the most. A listed seam's word is its texel's place in the dispatch << 6 | its id | LISTED;
+// its result replaces it: how far along it is blocked, or a negative number. The seams' ids: 5 j the central one to parent j, 5 j + 1 + i
+// that to its texel i, SEAM_OWN the texel's own. A texel's lie one after the other in that order. The texels with listed
+// seams (disp.h.y: how many, their dispatch's size, then their places) take the results in `resolve`.
+// Such a texel's scratch: 0 the list's place of its first seam (NO_LIST: the list was full, resolve marches them), 1 the
+// parents that hold radiance along it (bits 0-7), those whose central seam is listed (8-15) and FALLBACK, 2 the parents'
+// texels whose seam is listed (4 bits each), 6 the place of its own seam, 7-9 its direction, 10 g_since, 12 its level
+// entry << 26 | its place in the entry's radiance; in word 3 LISTED_OWN, LISTED_UP: which it has.
+const LISTED: u32 = 1u << 31u;
+const NO_LIST: u32 = 0xffffffffu;
+const SEAM_OWN: u32 = 40u;
+const FALLBACK: u32 = 1u << 16u;
+const LISTED_OWN: u32 = 1u << 21u;
+const LISTED_UP: u32 = 1u << 22u;
+const PER_THREAD: u32 = 16u;   // seams a thread marches, about, where the list is long enough to fill the GPU with
+const MIN_GROUPS: u32 = 512u;  // this many workgroups; in a shorter list fewer, down to one
+fn march_groups(n: u32) -> u32 { return max(min((n + 63u) / 64u, MIN_GROUPS), (n + 64u * PER_THREAD - 1u) / (64u * PER_THREAD)); }
+const RUN_STEPS: i32 = 4;      // steps between looks for the next seam
+struct Seam { o: vec3f, v: vec3f, len: f32 }
+// A texel by its scratch: its level entry, the one it merges into (rings.rs parent_entry), its probe, its uv in the map of side r
+struct Home { lv: i32, ulv: i32, g: i32, uv: vec2u, r: u32 }
+fn texel_at(o: u32) -> Home {
+  let w = atomicLoad(&work[o + 12u]); let lv = i32(w >> 26u); let i = w & 0x3ffffffu;
+  let A = lvx.a[lv]; let r = u32(A.x); let j = i % (r * r); let nls = lvx.st.x;
+  return Home(lv, select(lv + nls, lv + 1, lv % nls + 1 < nls), A.z + i32(i / (r * r)), vec2u(j % r, j / r), r);
+}
+fn seam(o: vec3f, v: vec3f) -> Seam { let len = length(v); return Seam(o, v / len, len); }
+fn get3(o: u32) -> vec3f { return vec3f(bitcast<f32>(atomicLoad(&work[o])), bitcast<f32>(atomicLoad(&work[o + 1u])), bitcast<f32>(atomicLoad(&work[o + 2u]))); }
+// Seam id of the texel whose scratch starts at o
+fn seam_at(o: u32, id: u32) -> Seam {
+  let h = texel_at(o); let lv = h.lv; let uv = h.uv; let g = h.g; let r = h.r;
+  let d = get3(o + 7u); let P = g_pn[g].xyz;
+  if (id == SEAM_OWN) {
+    let start = lvx.c[lv].y;
     let qs = P + oct_dec((vec2f(uv / 2u) + .5) / f32(r / 2u) * 2. - 1.) * start;
-    let v = P + oct_texel((vec2f(uv) + .5) / f32(r) * 2. - 1.).xyz * start - qs; let len = length(v);
-    let ds = map_static(qs).x;
-    if (shadow_dyn(qs).x - ds >= SEAM_GAP * len) {
-      g_sc = SEAM_CLEAR;
-      if (len > ds && ds >= 0.) { so = qs; sv = v / len; sl = len; }
+    return seam(qs, P + oct_texel((vec2f(uv) + .5) / f32(r) * 2. - 1.).xyz * start - qs);
+  }
+  let end = lvx.c[lv].z; let U = lvx.a[h.ulv]; let ur = u32(U.x);
+  let j = id / 5u; let s = id % 5u;
+  let q0 = g_pn[U.z + c_par[g].idx[j / 4u][j % 4u]].xyz; let qs = q0 + d * end;
+  if (s == 0u) { let e = P + d * end; return seam(e, qs - e); }
+  let m = max(ur / r, 1u); let i = s - 1u;
+  return seam(qs, q0 + oct_texel((vec2f(uv * m + vec2u(i % m, i / m)) + .5) / f32(ur) * 2. - 1.).xyz * end - qs);
+}
+
+// main's work on texel tx (scratch o, place x): its ray, and which seams its merge needs. Without any it is done.
+fn find(tx: Tx, o: u32, x: u32) {
+  let A = lvx.a[casc.lv]; let C = lvx.c[casc.lv]; let r = tx.r; let uv = tx.uv; let g = A.z + i32(tx.k);
+  g_cone = CONE_K * 1.7725 / f32(r);
+  let d = tx_dir(tx); let P = g_pn[g].xyz; let start = C.y; let end = C.z;
+  // This texel's seam for its children (entry lv - 1 of the stack merges into this one at half the resolution, its
+  // interval ending at this one's start): from Q+d_c*start, d_c the child texel's direction, to Q+d*start, where no
+  // moving object is near it; its code, sc (0: not cached). A cached code holds until the slot takes in a new cell.
+  var sc = 0u; var own = false;
+  if (SEAM_CACHE && casc.lv % lvx.st.x != 0) {
+    sc = c_rad[u32(A.y) + tx.i].y >> 16u;
+    if (sc == 0u) {
+      let qs = P + oct_dec((vec2f(uv / 2u) + .5) / f32(r / 2u) * 2. - 1.) * start;
+      let len = length(P + oct_texel((vec2f(uv) + .5) / f32(r) * 2. - 1.).xyz * start - qs);
+      let ds = map_static(qs).x;
+      if (shadow_dyn(qs).x - ds >= SEAM_GAP * len) { sc = SEAM_CLEAR; own = len > ds && ds >= 0.; }
     }
   }
-  let t = trace_i(P, d, start, end, &q);
-  if (t >= 0.) { hq = q; hw = 1.; }
-  else if (casc.has_upper != 0u) {
-    let pl = c_par[A.z + i32(k)];
-    // e (the child ray's end) is in free space, since the child's interval escaped; a seam from e to a parent's
-    // start qs inside the empty balls around both ends (radii map(e), map(qs)) is clear without a trace
-    let e = P + d * end;
-    let de = map(e).x;
-    var bq = vec3f(0.); var bw = 0.;   // blocked seams: total weight, shaded once at the first one's hit
-    // A parent whose ray for d starts inside solid holds no radiance along d: the others share its weight. Only when
-    // every parent's start is inside solid does the texel take the radiance of the occluder its seam meets.
-    var wt = 0.; var qx = vec3f(0.); var nx = false;
-    // level 0 texels are what the probe's irradiance integrates: their merged part is the parent texels' mean weighted
-    // by the cosine about the probe normal, so the 4 x 4 map's cosine integral resolves the parents' 8 x 8 directions
-    var Q = quad_of(u32(lvx.a[casc.ulv].x), puv, m, quad_normal(k));
-    for (var jj = 0; jj < 8; jj++) {
-      let pk = pl.idx[jj / 4][jj % 4]; let w = pl.w[jj / 4][jj % 4];
-      if (pk < 0 || w <= 0.) { continue; }
-      // map(qs) as its static and moving parts
-      let q0 = g_pn[ubase + pk].xyz; let qs = q0 + d * end;
+  var q: vec3f; let t = trace_i(P, d, start, end, &q);
+  // The seams to the parents.
+  // - The central seam runs from e, this ray's end (in free space, since the interval escaped), to qs = q0 + d*end, where
+  //   the parent's ray for d starts. Inside the empty balls around both ends (radii map(e), map(qs)) it is clear.
+  // - A parent texel whose own start q0 + d'*end lies outside the empty ball around qs is reached by a seam from qs. The
+  //   parent's update cached it where no moving object was near; the cached result is the trace's while none is near now
+  //   either (SEAM_GAP): the static field and the probe's position are those it was traced with. A cached blocked one is
+  //   listed with its result.
+  // A parent whose ray for d starts inside solid holds no radiance along d: the others share its weight. Only when every
+  // parent's start is inside solid does the texel take the radiance of the occluder its (fallback) seam meets.
+  var live = 0u; var cen = 0u; var qm = 0u; var kn = 0u; var fb = -1;
+  let U = lvx.a[casc.ulv]; let ur = u32(U.x); let m = max(ur / r, 1u); let puv = uv * m; let up = t < 0. && casc.has_upper != 0u;
+  if (up) {
+    let e = P + d * end; let de = map(e).x;
+    let pl = c_par[g];
+    for (var j = 0u; j < 8u; j++) {
+      let pk = pl.idx[j / 4u][j % 4u]; if (pk < 0 || pl.w[j / 4u][j % 4u] <= 0.) { continue; }
+      let q0 = g_pn[U.z + pk].xyz; let qs = q0 + d * end;
       let ds = map_static(qs).x; let dd = shadow_dyn(qs).x; let dq = min(ds, dd);
-      if (dq < 0.) { qx = qs; nx = true; continue; }
-      wt += w;
-      var v = qs - e; let len = length(v);
-      if (len > de + dq) {
-        v /= len; let ts = trace(e, v, 0., len);
-        if (ts >= 0.) { if (bw == 0.) { bq = e + v * ts; } bw += w; g_st |= 1u << (2u * u32(jj)); continue; }
+      if (dq < 0.) { fb = i32(j); continue; }
+      live |= 1u << j;
+      if (length(qs - e) > de + dq) { cen |= 1u << j; }
+      for (var i = 0u; i < 4u; i++) {
+        if (i >= m * m) { break; }
+        let c2 = puv + vec2u(i % m, i / m);
+        let len = length(q0 + oct_texel((vec2f(c2) + .5) / f32(ur) * 2. - 1.).xyz * end - qs);
+        if (len <= dq) { continue; }
+        let b = 1u << (4u * j + i);
+        if (SEAM_CACHE && m == 2u && dd - ds >= SEAM_GAP * len) {
+          let c = c_rad[u32(U.y) + u32(pk) * ur * ur + c2.y * ur + c2.x].y >> 16u;
+          if (c == SEAM_CLEAR) { continue; }
+          if (c != 0u) { kn |= b; }
+        }
+        qm |= b;
       }
-      g_st |= 2u << (2u * u32(jj));
-      var bt = vec3f(0.); var ba = 0.;
-      g_bl |= quad_blocked(pk, puv, m, &Q, qs, dq, dd - ds, q0, end, &ba, &bt) << (4u * u32(jj));
-      if (ba > 0.) { if (bw == 0.) { bq = bt; } bw += w * ba; }
     }
-    if (wt > 0.) {
-      if (bw > 0.) { hq = bq; hw = bw / wt; }
-    } else if (nx) {
-      // the fallback seam takes the trace; a seam of this texel's that needed it is left uncached
-      let v = qx - e; let len = length(v);
-      if (sl >= 0.) { g_sc = 0u; }
-      so = e; sv = v / len; sl = len; sf = true;
-    }
-  } else { L = sky(d); }
-  if (sl >= 0.) {
-    let ts = trace(so, sv, 0., sl);
-    if (sf) { hq = so + sv * max(ts, 0.); hw = 1.; }
-    else if (ts >= 0.) { g_sc = 1u + u32(round(clamp(ts / sl, 0., 1.) * f32(SEAM_CLEAR - 2u))); }
   }
-  g_out = L; g_hq = hq; g_hw = hw;
+  let fall = live == 0u && fb >= 0;
+  // the fallback seam takes the last march; a seam of this texel's that needed it is left uncached
+  if (fall && own) { own = false; sc = 0u; }
+  var n = countOneBits(cen) + countOneBits(qm); if (fall) { n = 1u; }
+  let nu = n; if (own) { n++; }
+  // a listed own seam's code is resolve's
+  var fl = select(sc, 0u, own) | RAN;
+  if (own) { fl |= LISTED_OWN; } if (nu > 0u) { fl |= LISTED_UP; }
+  g_mark = tx.mark;
+  if (nu == 0u) {
+    // the parents' texels are all reached (none, where the ray hit or meets the sky)
+    var st = 0u; for (var j = 0u; j < 8u; j++) { st |= ((live >> j) & 1u) << (2u * j + 1u); }
+    atomicStore(&work[o + 5u], st); atomicStore(&work[o + 6u], 0u);
+    if (t >= 0.) { hit_put(x, q, d, 1., HIT_HERE, fl); }
+    else { var L = vec3f(0.); if (!up) { L = sky(d); } put3(o, L); atomicStore(&work[o + 3u], fl); }
+    if (n == 0u) { return; }
+  }
+  var at = atomicAdd(&work[disp.h.x], n); let e1 = at + n;
+  let gn = march_groups(e1) - march_groups(at); if (gn > 0u) { atomicAdd(&work[disp.h.x + 1u], gn); }
+  let ok = e1 <= disp.h.z; let l0 = disp.h.x + 2u;
+  if (nu > 0u) {
+    atomicStore(&work[o], select(NO_LIST, at, ok)); atomicStore(&work[o + 1u], select(live | (cen << 8u), (1u << (8u + u32(max(fb, 0)))) | FALLBACK, fall));
+    atomicStore(&work[o + 2u], qm); atomicStore(&work[o + 3u], fl | (g_mark << HIT_MARK)); atomicStore(&work[o + 10u], g_since);
+    put3(o + 7u, d);
+  }
+  if (nu == 0u && t < 0.) { put3(o + 7u, d); }
+  atomicStore(&work[o + 12u], (u32(casc.lv) << 26u) | tx.i);
+  if (!ok) { for (var k = at; k < min(e1, disp.h.z); k++) { atomicStore(&work[l0 + k], 0u); } }
+  else {
+    let w = LISTED | (x << 6u);
+    if (fall) { atomicStore(&work[l0 + at], w | (5u * u32(fb))); at++; }
+    else {
+      for (var j = 0u; j < 8u; j++) {
+        if (((cen >> j) & 1u) != 0u) { atomicStore(&work[l0 + at], w | (5u * j)); at++; }
+        for (var i = 0u; i < 4u; i++) {
+          let b = 1u << (4u * j + i); if ((qm & b) == 0u) { continue; }
+          let id = 5u * j + 1u + i; var v = w | id;
+          if ((kn & b) != 0u) {
+            let c2 = puv + vec2u(i % m, i / m);
+            let c = c_rad[u32(U.y) + u32(c_par[g].idx[j / 4u][j % 4u]) * ur * ur + c2.y * ur + c2.x].y >> 16u;
+            v = bitcast<u32>(seam_len(g, U.z + c_par[g].idx[j / 4u][j % 4u], d, c2, ur, end) * f32(c - 1u) / f32(SEAM_CLEAR - 2u));
+          }
+          atomicStore(&work[l0 + at], v); at++;
+        }
+      }
+    }
+    if (own) { atomicStore(&work[l0 + at], w | SEAM_OWN); }
+  }
+  if (own) { atomicStore(&work[o + 6u], select(NO_LIST, e1 - 1u, ok)); }
+  let p = atomicAdd(&work[disp.h.y], 1u); if (p % 256u == 0u) { atomicAdd(&work[disp.h.y + 1u], 1u); }
+  atomicStore(&work[disp.h.y + 2u + p], x);
+}
+// length of the seam from global probe pp's start along d to its start for its texel c2
+fn seam_len(g: i32, pp: i32, d: vec3f, c2: vec2u, ur: u32, end: f32) -> f32 {
+  let q0 = g_pn[pp].xyz;
+  return length(q0 + oct_texel((vec2f(c2) + .5) / f32(ur) * 2. - 1.).xyz * end - (q0 + d * end));
+}
+
+@compute @workgroup_size(64)
+fn march(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let n = min(atomicLoad(&work[disp.h.x]), disp.h.z); let l0 = disp.h.x + 2u;
+  // neighbours in the list go to neighbouring threads
+  let T = 64u * march_groups(n);
+  var k = 64u * wid.x + li; if (k >= T) { return; }
+  g_cone = 0.;
+  var S = Seam(vec3f(0.), vec3f(0.), 0.); var mt = trace_start(0.); var on = false;
+  loop {
+    if (!on) {
+      if (k >= n) { break; }
+      let w = atomicLoad(&work[l0 + k]);
+      if ((w & LISTED) == 0u) { k += T; continue; }
+      S = seam_at(disp.d.z + ((w & ~LISTED) >> 6u) * SCR_WORDS, w & 63u); mt = trace_start(0.); on = true;
+    }
+    let ts = trace_run(S.o, S.v, S.len, RUN_STEPS, &mt);
+    if (ts == TRACE_PAUSED) { continue; }
+    atomicStore(&work[l0 + k], bitcast<u32>(ts)); k += T; on = false;
+  }
+}
+
+// Seam id's result: listed at place at, or marched here
+fn seam_result(o: u32, id: u32, at: u32, over: bool) -> f32 {
+  if (over) { let S = seam_at(o, id); return trace(S.o, S.v, 0., S.len); }
+  return bitcast<f32>(atomicLoad(&work[disp.h.x + 2u + at]));
+}
+@compute @workgroup_size(64)
+fn resolve(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let n = 64u * (4u * wid.x + wid.y) + li; if (n >= atomicLoad(&work[disp.h.y])) { return; }
+  let x = atomicLoad(&work[disp.h.y + 2u + n]); let o = disp.d.z + x * SCR_WORDS;
+  let fl = atomicLoad(&work[o + 3u]); let up = (fl & LISTED_UP) != 0u; let own = (fl & LISTED_OWN) != 0u;
+  var at = atomicLoad(&work[o]); let ownat = atomicLoad(&work[o + 6u]);
+  let over = select(ownat, at, up) == NO_LIST; g_cone = 0.;
+  let lm = atomicLoad(&work[o + 1u]); let qm = atomicLoad(&work[o + 2u]);
+  let fall = (lm & FALLBACK) != 0u; let cen = select((lm >> 8u) & 0xffu, 0u, !up); let live = select(lm & 0xffu, 0u, !up);
+  let h = texel_at(o); let g = h.g; let ur = u32(lvx.a[h.ulv].x); let m = max(ur / h.r, 1u);
+  casc.lv = h.lv; var Q = quad_of(ur, h.uv * m, m, quad_normal(u32(g - lvx.a[h.lv].z)));
+  // Blocked seams are shaded once, by their total weight bw, at the first one's hit
+  var st = 0u; var bl = 0u; var wt = 0.; var bw = 0.; var bid = 0u; var bts = 0.; var tid = 0u; var tts = 0.;
+  // the seams in their order: s = 0 the central one of parent j, else its texel s - 1's (one call site of the march)
+  for (var id = 0u; id <= SEAM_OWN; id++) {
+    let j = id / 5u; let s = id % 5u;
+    var on = false;
+    if (id == SEAM_OWN) { on = own; }
+    else if (!up) { continue; }
+    else {
+      if (s == 0u) {
+        if (((live >> j) & 1u) != 0u) { wt += c_par[g].w[j / 4u][j % 4u]; st |= 2u << (2u * j); }
+        on = ((cen >> j) & 1u) != 0u;
+      } else { on = ((qm >> (4u * j + s - 1u)) & 1u) != 0u && !fall; }
+    }
+    if (!on) { continue; }
+    let ts = seam_result(o, id, select(at, ownat, id == SEAM_OWN), over); at++;
+    if (id == SEAM_OWN) {
+      var sc = SEAM_CLEAR; if (ts >= 0.) { sc = 1u + u32(round(clamp(ts / seam_at(o, id).len, 0., 1.) * f32(SEAM_CLEAR - 2u))); }
+      atomicOr(&work[o + 3u], sc); if (!up) { atomicStore(&work[o + 6u], 0u); }
+      break;
+    }
+    if (fall) { bid = id; bts = max(ts, 0.); bw = 1.; wt = 1.; continue; }
+    // (the texels of a parent whose central seam is blocked are not read)
+    if (((st >> (2u * j)) & 3u) == 1u || ts < 0.) { continue; }
+    let w = c_par[g].w[j / 4u][j % 4u];
+    // a parent's first blocked texel stands for all of its blocked ones, also where its own weight is 0
+    if (s == 0u || ((bl >> (4u * j)) & 15u) == 0u) { tid = id; tts = ts; }
+    if (bw == 0.) { bid = tid; bts = tts; }
+    if (s == 0u) { bw += w; st = (st & ~(3u << (2u * j))) | (1u << (2u * j)); }
+    else { bw += w * Q.w[s - 1u]; bl |= 1u << (4u * j + s - 1u); }
+  }
+  if (!up) { return; }
+  atomicStore(&work[o + 5u], st); atomicStore(&work[o + 6u], bl);
+  g_watch = frame.lod2.w > 0.; g_since = atomicLoad(&work[o + 10u]); g_mark = (fl >> HIT_MARK) & 3u;
+  let f3 = atomicLoad(&work[o + 3u]) & (0xffffu | RAN);
+  if (bw > 0.) { let S = seam_at(o, bid); hit_put(x, S.o + S.v * bts, get3(o + 7u), bw / wt, HIT_HERE, f3); }
+  else { put3(o, vec3f(0.)); atomicStore(&work[o + 3u], f3); }
 }

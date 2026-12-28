@@ -302,9 +302,17 @@ fn hit_normal(p: vec3f, ds: f32, dd: f32) -> vec3f {
 // distance; above it min(static, dynamic) = static exactly (VSKIP 8192: at every step)
 const TRACE_RELAX: f32 = 1.5;
 fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
-  var t = tmin; var dyn = -1e9; var t_e = tmin;
-  var w = TRACE_RELAX; var sp = 0.; var spp = 0.;   // the relaxation; the last step's length and plain length
-  for (var i = 0; i < 192; i++) {
+  var s = trace_start(tmin); return trace_run(ro, rd, tmax, 192, &s);
+}
+// A march that can pause: trace_run takes at most n steps more and gives trace's result, or TRACE_PAUSED.
+struct Trace { t: f32, dyn: f32, t_e: f32, w: f32, sp: f32, spp: f32, i: i32 }
+const TRACE_PAUSED: f32 = -2.;
+fn trace_start(tmin: f32) -> Trace { return Trace(tmin, -1e9, tmin, TRACE_RELAX, 0., 0., 0); }
+fn trace_run(ro: vec3f, rd: vec3f, tmax: f32, n: i32, s: ptr<function, Trace>) -> f32 {
+  var t = (*s).t; var dyn = (*s).dyn; var t_e = (*s).t_e;
+  var w = (*s).w; var sp = (*s).sp; var spp = (*s).spp;   // the relaxation; the last step's length and plain length
+  let i1 = min((*s).i + n, 192);
+  for (var i = (*s).i; i < i1; i++) {
     let q = ro + rd * t; let L = clip_level(q); var h: f32; var lv: i32; var d = clip_dh_l(q, L, &h, &lv);
     if ((VSKIP & 8192u) != 0u || dyn - abs(t - t_e) <= d) {
       dyn = clip_dyn_l(q, L).x; t_e = t; d = min(d, dyn);
@@ -315,7 +323,8 @@ fn trace(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32) -> f32 {
     if (t + sp > tmax) { sp = spp; }
     t += sp; if (t > tmax) { return -1.; }
   }
-  return t;
+  if (i1 >= 192) { return t; }
+  *s = Trace(t, dyn, t_e, w, sp, spp, i1); return TRACE_PAUSED;
 }
 
 // Soft-shadow helpers: static distance without its material id, dynamic (d, id), and how

@@ -4,7 +4,7 @@
 // hits' list (hit_shade.wgsl): their count, the dispatch's size, then their places in the scratch. Their light, times the weight, replaces words 0-2 (HIT_HERE), or is added to a vec4 of
 // the pass's output.
 struct Disp { d: vec4u, h: vec4u }
-const SCR_WORDS: u32 = 12u;   // = solver.rs SCR_WORDS
+const SCR_WORDS: u32 = 13u;   // = solver.rs SCR_WORDS
 const HIT_WATCH: u32 = 1u << 18u;
 const HIT_MARK: u32 = 19u;
 const HIT_HERE: u32 = 0xffffffffu;
