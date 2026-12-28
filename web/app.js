@@ -258,7 +258,7 @@ function cameraRow() {
 // Quality presets: settings that trade GPU cost for quality. The control shows the preset the current settings match
 // ('Custom' when none does; it is shown, not offered).
 const QUALITY = {
-  low: { lodPx: 6, nearRays: 2, giQuality: 'high', shadowQuality: 'low', contactDetail: 'medium' },
+  low: { lodPx: 6, nearRays: 2, giQuality: 'low', shadowQuality: 'low', contactDetail: 'medium' },
   high: { lodPx: 6, nearRays: 4, giQuality: 'high', shadowQuality: 'high', contactDetail: 'high' },
 };
 const qualityOf = c => Object.keys(QUALITY).find(q => Object.entries(QUALITY[q]).every(([k, v]) => String(c[k]) === String(v))) || 'custom';
