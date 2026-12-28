@@ -326,7 +326,7 @@ Netlify publishes that branch as is.
   picks one of three modes, kept in the URL as `ui`: Minimal (no `ui`: scene, room, camera, GI on/off, quality
   Low/High: presets of `lodPx`, `nearRays`, `contactDetail`, `shadowQuality` and `giQuality`, table `QUALITY` in `web/app.js`), Full (`ui=advanced`: every control
   in collapsible groups, and the timing HUD; click the HUD for its details) and Hidden (`ui=hidden`: canvas only, with
-  a faint button in the top-left corner to come back; `ui=advanced,hidden` comes back to Full). `ui=hitch` records 15 s of frames and shows what the late ones have in common, for phones (`web/hitch.js`). The panel title
+  a faint button in the top-left corner to come back; `ui=advanced,hidden` comes back to Full). `ui=hitch` records 15 s of frames and shows what the late ones have in common, and `ui=cost` shows what a frame takes with one setting changed at a time, for phones (`web/hitch.js`). The panel title
   collapses the panel to a pill, as it starts on small screens. The UI takes no keys: keys fly the camera, and the
   in-canvas HUD is a switch in the Debug group.
 - **GI off** (`gi=0`, key V): final shading without indirect light (probes, near field, reflections), only direct

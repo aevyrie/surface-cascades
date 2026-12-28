@@ -9,7 +9,7 @@
 // parameters override them.
 // The page's own parameter `ui` picks the mode: absent = minimal (scene and the main settings), `advanced` = full
 // (every control and the timing HUD), `hidden` = canvas only. `ui=advanced,hidden` is hidden, returning to full.
-// `hitch` beside them records the late frames (hitch.js).
+// `hitch` beside them records the late frames, `cost` what a frame takes with each setting (hitch.js).
 // The UI has no keys (keys fly the camera), and every UI click hands the keyboard focus back to the canvas.
 // The pkg is loaded with a build id in its URLs (web/build.sh writes pkg/build-id.txt), so a browser can never pair a
 // cached old surface-rc.js with a new wasm (or the reverse), whatever cache headers the server sends.
@@ -17,8 +17,8 @@ import { leaveScene, pipelineProgress } from './pipelines.js';
 import { startScene, take } from './early.js';
 import { dropTextures, textureWasm } from './textures.js';
 
-// `ui=hitch`: a recorder of the scene's late frames, in place before anything asks for a frame (hitch.js)
-if ((new URLSearchParams(location.search).get('ui') ?? '').split(',').includes('hitch')) await import('./hitch.js');
+// `ui=hitch`, `ui=cost`: recorders of the scene's frames, in place before anything asks for one (hitch.js)
+if ((new URLSearchParams(location.search).get('ui') ?? '').split(',').some(u => u === 'hitch' || u === 'cost')) await import('./hitch.js');
 
 const BUILD = await fetch('./pkg/build-id.txt', { cache: 'no-store' }).then(r => r.ok ? r.text() : '').catch(() => '');
 const V = encodeURIComponent(BUILD.trim() || String(Date.now()));

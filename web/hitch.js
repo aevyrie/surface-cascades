@@ -1,6 +1,8 @@
-// `ui=hitch`: records the frames of the running scene for 15 seconds and shows what the late ones have in common, for
-// devices without developer tools. app.js imports it before the renderer starts, so that its frames go through here.
+// For devices without developer tools: `ui=hitch` records the frames of the running scene for 15 seconds and shows what the
+// late ones have in common; `ui=cost` changes one setting at a time and shows what a frame takes with each. app.js imports
+// it before the renderer starts, so that its frames go through here.
 const SECONDS = 15, SETTLE = 8;
+const COST = new URLSearchParams(location.search).get('ui').split(',').includes('cost');   // (read now: app.js rewrites `ui`)
 const med = a => a.length ? [...a].sort((x, y) => x - y)[a.length >> 1] : 0;
 const frames = [];     // {t: the display's time, ms: the page's work, kb: written to the GPU, sub: submits, gpu: ms until the GPU was done}
 let cur = null, timers = [], tasks = [];
@@ -51,6 +53,40 @@ function report(F, tm, tk) {
     `GPU frame ${st.gpuFrame.toFixed(1)} ms: ${top}`, `CPU ms: ${cpu}`].join('\n');
 }
 
+// `ui=cost`: the settings tried, one line of the table each, from the ones the page started with; none that needs other
+// pipelines (app.js SAME), as no frame is drawn while those compile
+const OFF = { freezeCascades: 1, freeze: 1, direct: 0, near: 0, flare: 0, taa: 0 };
+const TRIES = [['as it is', {}], ['cascades frozen', { freezeCascades: 1 }], ['nothing moves', { freeze: 1 }], ['no direct light', { direct: 0 }],
+  ['no near trace', { near: 0 }], ['no glare', { flare: 0 }], ['no TAA', { taa: 0 }], ['those six off', OFF],
+  ['as it is', {}], ['1/2 the probe work', { giQuality: 'low' }], ['probes twice as far apart', { lodPx: 12 }], ['shadow quality low', { shadowQuality: 'low' }],
+  ['1/4 of the pixels', {}, 1], ['as it is', {}]];
+const WAIT = 3, EACH = 4;   // seconds: until a setting has taken effect, and measured
+async function costs() {
+  const wrap = document.getElementById('wrap'), start = JSON.parse(window.rc.state()).controls, rows = [];
+  for (const [n, [name, set, small]] of TRIES.entries()) {
+    const keys = Object.keys(set);
+    for (const k of keys) window.rc.set(k, set[k]);
+    if (small) wrap.style.cssText = 'width:50%;height:50%';
+    say(`${n + 1} of ${TRIES.length}: ${name}. Please don't touch the screen (${(TRIES.length - n) * (WAIT + EACH)} s left)`);
+    await sleep(WAIT * 1000); frames.length = 0;
+    const gpu = []; for (let i = 0; i < EACH * 4; i++) { await sleep(250); gpu.push(JSON.parse(window.rc.state()).gpuFrame); }
+    while (frames.length < 5) await sleep(250);
+    const F = frames.slice(1), st = JSON.parse(window.rc.state());
+    rows.push(`${name.padEnd(26)}${((F.at(-1).t - F[0].t) / (F.length - 1)).toFixed(1).padStart(6)}${med(gpu).toFixed(1).padStart(7)}${med(F.map(f => f.ms)).toFixed(1).padStart(7)}${small ? `  ${st.res.join('x')}` : ''}`);
+    for (const k of keys) window.rc.set(k, start[k] === true ? 1 : start[k] === false ? 0 : start[k]);
+    if (small) wrap.style.cssText = '';
+  }
+  const st = JSON.parse(window.rc.state());
+  return [`${st.scene}, ${st.res.join('x')}, screen ${innerWidth}x${innerHeight} at ${devicePixelRatio.toFixed(2)}`, navigator.userAgent.replace(/^Mozilla\/5.0 /, ''),
+    'ms per frame:'.padEnd(26) + ' shown    GPU   page', ...rows].join('\n');
+}
+async function hitches() {
+  say(`settling ${SETTLE} s, then recording ${SECONDS} s: please don't touch the screen`);
+  await sleep(SETTLE * 1000); frames.length = 0; timers = []; tasks = [];
+  await sleep(SECONDS * 1000);
+  return report(frames.slice(1), timers, tasks);
+}
+
 const box = document.createElement('div');
 box.style.cssText = 'position:fixed;left:8px;right:8px;bottom:8px;z-index:99;max-height:70vh;overflow:auto;background:#111e;color:#eee;font:11px/1.45 ui-monospace,monospace;padding:10px;border-radius:8px;white-space:pre-wrap;user-select:text';
 const say = s => { box.textContent = s; };
@@ -58,10 +94,7 @@ document.body.append(box); say('waiting for the scene...');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 (async () => {
   while (!window.rc?.lit()) await sleep(300);
-  say(`settling ${SETTLE} s, then recording ${SECONDS} s: please don't touch the screen`);
-  await sleep(SETTLE * 1000); frames.length = 0; timers = []; tasks = [];
-  await sleep(SECONDS * 1000);
-  const text = report(frames.slice(1), timers, tasks); say(text);
+  const text = await (COST ? costs : hitches)(); say(text);
   const b = document.createElement('button'); b.textContent = 'Copy'; b.style.cssText = 'display:block;margin-top:8px;padding:8px 16px;font:14px sans-serif';
   b.onclick = () => navigator.clipboard.writeText(text).then(() => { b.textContent = 'Copied'; }, () => { b.textContent = 'Copying failed: take a screenshot'; });
   box.append(b);
