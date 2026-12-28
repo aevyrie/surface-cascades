@@ -236,7 +236,7 @@ fn on_skin(p: vec3f, id: f32) -> bool {
     let S = su.mv[5u * i + 3u];
     let M = su.mv[5u * i + 4u];
     let drawn = su.mv[5u * i].xy; let own = id > M.y - .5 && id < M.y + M.x + .5;
-    if ((own || id > drawn.x - .5 && id < drawn.y + .5) && length(p - S.xyz) < S.w + .05) { return true; }
+    if ((own || (id > drawn.x - .5 && id < drawn.y + .5)) && length(p - S.xyz) < S.w + .05) { return true; }
   }
   return false;
 }
