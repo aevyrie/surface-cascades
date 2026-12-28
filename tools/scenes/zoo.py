@@ -105,8 +105,9 @@ COBALT, TURQUOISE, SUNFLOWER, TANGERINE, CORAL, ROSE, VIOLET, LEAF = (
     paint("cobalt", (.05, .16, .75)), paint("turquoise", (.03, .55, .55)), paint("sunflower", (.88, .56, .04)),
     paint("tangerine", (.88, .27, .03)), paint("coral", (.85, .16, .12)), paint("rose", (.80, .08, .32)),
     paint("violet", (.32, .10, .70)), paint("leaf", (.18, .60, .08)))
+SUN_FLOOR = S.material("sun_floor", tex=S.Tex("sun_tiles", *S.tiles([(.52, .27, .17), (.46, .23, .14)], (.36, .30, .25), .4, 5)))
 PAINT = {"corners": {1: COBALT, -2: TANGERINE}, "contact": {-1: CORAL, -2: TURQUOISE}, "convex": {1: SUNFLOWER, -1: VIOLET},
-         "detail": {1: TURQUOISE, -2: SUNFLOWER}, "penumbra": {1: TANGERINE, -1: COBALT}, "sun": {0: SUNFLOWER, -1: TURQUOISE},
+         "detail": {1: TURQUOISE, -2: SUNFLOWER}, "penumbra": {1: TANGERINE, -1: COBALT}, "sun": {0: SUN_FLOOR, -1: TURQUOISE},
          "glossy": {1: COBALT, -1: CORAL}, "cove": {1: ROSE, -1: TURQUOISE}, "character": {1: TURQUOISE, -1: ROSE, -2: COBALT}}
 WARM, AMBER, COOL = (1, .86, .66), (1, .5, .16), (.66, .82, 1)
 BLUE, CYAN, MAGENTA = (.12, .32, 1), (.08, .75, 1), (1, .12, .55)
@@ -329,7 +330,7 @@ for x, half in ((xw, "area"), (xe, "sphere")):
 # ---- 2.3 sun and sky through a window (in the block): a sunlit patch on the floor, a box in the shade
 b = SUN_B
 assert b.s > 0  # the window faces the sun
-S.sun("sun", SUN_DIR, (90.0, 77.0, 60.0))
+S.sun("sun", SUN_DIR, (60.0, 51.0, 40.0))
 S.box("sun_box", (b.x0 + .5, .35, b.z(1.0)), (.35, .35, .35), white)
 
 # ---- 2.4 glossy and metal: spheres at roughness 0.05-0.6, metal (front) and dielectric (back), dark stripes behind
