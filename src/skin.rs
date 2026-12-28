@@ -114,6 +114,10 @@ pub struct PosedBone {
 }
 
 impl PosedBone {
+    /// an eighth of the box around it
+    fn size(&self) -> f32 {
+        (self.h[0] + self.r) * (self.h[1] + self.r) * self.r
+    }
     /// distance from its surface (negative inside)
     fn dist(&self, p: Vec3) -> f32 {
         let q = self.rot.transpose() * (p - self.pos);
@@ -271,7 +275,7 @@ fn fit(own: &[Vec3], all: &[Vec3]) -> Option<PosedBone> {
     let e: Vec<(f32, f32)> = ax.iter().map(|a| extent(own, *a)).collect();
     let half = |k: usize| 0.5 * (e[k].1 - e[k].0);
     let pos = (0..3).map(|k| ax[k] * 0.5 * (e[k].0 + e[k].1)).sum::<Vec3>();
-    let mut best: Option<(f32, PosedBone)> = None;
+    let mut best: Option<PosedBone> = None;
     let mut d = vec![0.0; own.len()];
     for (l, w, t) in (0..100).map(|k| (k % 5, k / 5 % 5, k / 25)) {
         let (l, w) = (half(0) * (1.0 - 0.15 * l as f32), half(1) * (1.0 - 0.15 * w as f32));
@@ -283,12 +287,11 @@ fn fit(own: &[Vec3], all: &[Vec3]) -> Option<PosedBone> {
         }
         let low = *d.select_nth_unstable_by(own.len() / 20, f32::total_cmp).1;
         b.r += (low - clear(r)).min(0.0);
-        let size = (b.h[0] + b.r) * (b.h[1] + b.r) * b.r;
-        if b.r > 0.0 && best.is_none_or(|(s, _)| size > s) {
-            best = Some((size, b));
+        if b.r > 0.0 && best.is_none_or(|a| b.size() > a.size()) {
+            best = Some(b);
         }
     }
-    let mut b = best?.1;
+    let mut b = best?;
     let (r, clear) = (b.r, clear(b.r));
     // on into the neighbouring bone, by at most 1.5 r, where the body goes on past the end: the joints close, and no
     // end comes through the skin of a bent one
@@ -367,6 +370,7 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
         groups.truncate(MAX_BODIES);
     }
     // more bones than a body holds: the smallest ends join the bone they hang from (fingers the hand)
+    let alone: Vec<usize> = own.iter().map(|p| p.len()).collect();
     for g in &mut groups {
         let over = |g: &[usize], j: usize| std::iter::successors(parent[j], |&p| parent[p]).find(|p| g.contains(p));
         while g.len() > MAX_BONES {
@@ -387,14 +391,16 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
         .iter()
         .filter_map(|g| {
             let outside = Outside::new(&g.iter().flat_map(|&j| tris[j].iter().map(|t| t.0)).collect::<Vec<_>>());
-            let own: Vec<Vec<Vec3>> = g.iter().map(|&j| own[j].iter().copied().filter(|p| outside.shows(*p)).collect()).collect();
-            let all: Vec<Vec3> = own.concat();
+            let seen = |p: &[Vec3]| -> Vec<Vec3> { p.iter().copied().filter(|p| outside.shows(*p)).collect() };
+            // (the joint's own points without those of the ends that joined it, too)
+            let own: Vec<[Vec<Vec3>; 2]> = g.iter().map(|&j| [seen(&own[j]), seen(&own[j][..alone[j]])]).collect();
+            let all: Vec<Vec3> = own.iter().flat_map(|o| o[0].iter().copied()).collect();
             let all: Vec<Vec3> = all.iter().step_by((all.len() / 4000).max(1)).copied().collect();
             let mut bones: Vec<Bone> = g
                 .iter()
                 .zip(&own)
                 .filter_map(|(&joint, own)| {
-                    let b = fit(own, &all)?;
+                    let b = own.iter().filter_map(|o| fit(o, &all)).max_by(|a, b| a.size().total_cmp(&b.size()))?;
                     Some(Bone { joint, frame: rest[joint].inverse() * Mat4::from_translation(b.pos) * Mat4::from_mat3(b.rot), h: b.h, r: b.r, surface: vec![], area: 0.0 })
                 })
                 .collect();
@@ -468,9 +474,9 @@ mod tests {
     #[test]
     fn small_ends_join_their_bone() {
         let mut sm = SkinMesh::default();
-        tube(&mut sm, Vec3::ZERO, Vec3::X * 0.4, 0.05, [0, 0]);
+        tube(&mut sm, Vec3::ZERO, Vec3::X * 3.48, 0.05, [0, 0]);
         for i in 0..30u16 {
-            let (a, l) = (Vec3::X * (0.4 * i as f32 / 29.0), 0.1 + 0.004 * i as f32);
+            let (a, l) = (Vec3::new(0.12 * i as f32, 0.03, 0.0), 0.1 + 0.004 * i as f32);
             tube(&mut sm, a, a + Vec3::Y * l, 0.02, [i + 1, i + 1]);
         }
         let rest = vec![Mat4::IDENTITY; 31];

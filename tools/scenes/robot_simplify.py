@@ -2,9 +2,11 @@
 that character.py reads, made from the author's glb, which is not in the repository (548 000 triangles, 26 MB).
 
 The surface is posed as at the clip's start, where all parts have their true size, and the vertices that lie together are
-joined; faces on the same three corners become one. Edges are then collapsed by quadric error (Blender's Decimate) to TRIANGLES, those between two materials last, so
-the neon strips and the seams keep their lines. The normals are the original's at the nearest place, the skin weights
-Decimate's blend. Bones that move no vertex, nor carry one that does, are left out, as are the texture coordinates (his
+joined; faces on the same three corners become one. Edges are then collapsed by quadric error (Blender's Decimate), each
+region to its own number of TRIANGLES: what never shows from outside over the clip, the eye and what lies within RIM of
+an outline of the neon, and the rest. No edge between two materials is collapsed: the strips and the seams keep their
+lines. The normals are the original's at the nearest place, one for the corners of a vertex whose faces meet at less than
+CREASE; the skin weights are Decimate's blend. Bones that move no vertex, nor carry one that does, are left out, as are the texture coordinates (his
 materials have no images). The other bones, the clip's keys and the materials are the original's.
 
   python tools/scenes/robot_simplify.py <the author's robot_rocket.glb> assets/third_party/robot-rocket/robot.glb   (Blender as a module)
@@ -14,9 +16,13 @@ import bpy, bmesh          # (bpy first: it brings bmesh and mathutils)
 import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+from mathutils.kdtree import KDTree
 
-TRIANGLES = 60000
-CREASE = 25.0          # degrees: corners of a vertex whose normals lie closer share one
+TRIANGLES = dict(hidden=5000, rim=14000, rest=49000)
+RIM = 0.03             # of the file's units (he is 3.3 tall)
+EYE = "neck_030"       # its joint
+SHOWS = (0, 1.1, 2, 3.5, 4.4)      # seconds of the clip: standing, waving, waving, crouching, jumping
+CREASE = 40.0          # degrees
 TYPES = {5120: "i1", 5121: "u1", 5122: "i2", 5123: "u2", 5125: "u4", 5126: "f4"}
 WIDTH = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
 COPYRIGHT = ("\"Robot RoCKet\" by TeKen_art30 (https://sketchfab.com/3d-models/robot-rocket-f04d70f5a38943098da45f76e7ebb238), "
@@ -49,12 +55,19 @@ def local(x):
     return m
 
 
-def skinning(g):
-    """each joint's skinning matrix at the clip's start"""
+def skinning(g, t=0.0):
+    """each joint's skinning matrix at t seconds of the clip"""
     nodes = [dict(x) for x in g.j["nodes"]]
     clip = g.j["animations"][0]
     for c in clip["channels"]:
-        nodes[c["target"]["node"]][c["target"]["path"]] = g.read(clip["samplers"][c["sampler"]]["output"])[0].astype(float).tolist()
+        s = clip["samplers"][c["sampler"]]
+        at, v = g.read(s["input"])[:, 0], g.read(s["output"]).astype(float)
+        i = int(np.searchsorted(at, t, "right")) - 1
+        a, b = v[max(i, 0)], v[min(i + 1, len(v) - 1)]
+        f = (t - at[i]) / (at[i + 1] - at[i]) if 0 <= i < len(at) - 1 else 0.0
+        path = c["target"]["path"]
+        q = a * (1 - f) + (-b if path == "rotation" and a @ b < 0 else b) * f
+        nodes[c["target"]["node"]][path] = (unit(q) if path == "rotation" else q).tolist()
     parent = {c: i for i, x in enumerate(nodes) for c in x.get("children", [])}
 
     def world(i):
@@ -67,6 +80,38 @@ def skinning(g):
 
 def unit(v):
     return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-20)
+
+
+def points(X, T, n, rng):
+    """n random points of a surface"""
+    a, b, c = X[T[:, 0]], X[T[:, 1]], X[T[:, 2]]
+    A = np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    k = rng.choice(len(T), n, p=A / A.sum())
+    u = rng.random((n, 2))
+    u[u.sum(1) > 1] = 1 - u[u.sum(1) > 1]
+    return a[k] + u[:, :1] * (b - a)[k] + u[:, 1:] * (c - a)[k]
+
+
+def shows(X, T):
+    """whether each vertex lies near the front of a depth map along one of the 26 directions of a cube's neighbours"""
+    Q, mid, res = points(X, T, 900000, np.random.default_rng(1)), (X.min(0) + X.max(0)) / 2, 220
+    cell = np.linalg.norm(np.ptp(X, 0)) / (res - 2)
+    out = np.zeros(len(X), bool)
+    for k in range(27):
+        d = np.array([k % 3, k // 3 % 3, k // 9], float) - 1
+        if k == 13:
+            continue
+        d /= np.linalg.norm(d)
+        e = unit(np.cross(d, [.3, .5, .81]))
+        h = np.cross(d, e)
+
+        def at(Y):
+            i, j = (((Y - mid) @ a / cell + res / 2).astype(int).clip(0, res - 1) for a in (e, h))
+            return i * res + j
+        depth = np.full(res * res, -1e9)
+        np.maximum.at(depth, at(Q), Q @ d)
+        out |= X @ d > depth[at(X)] - 1.25 * cell
+    return out
 
 
 def main(src, out):
@@ -89,6 +134,9 @@ def main(src, out):
     X = np.einsum("vij,vj->vi", S, np.c_[P, np.ones(n)])[:, :3]
     XN = unit(np.einsum("vji,vj->vi", np.linalg.inv(S[:, :3, :3]), NR))
     size = np.ptp(X, 0).max()
+    shown = np.zeros(n, bool)
+    for t in SHOWS:
+        shown |= shows(np.einsum("vij,vj->vi", np.einsum("vk,vkij->vij", W, skinning(g, t)[J]), np.c_[P, np.ones(n)])[:, :3], T)
     print("SOURCE", len(T), "triangles", n, "vertices, posed box", X.min(0).round(3), X.max(0).round(3))
 
     # one mesh of it all, joined where vertices lie together
@@ -104,7 +152,10 @@ def main(src, out):
     dv = bmesh.new()
     dv.from_mesh(me)
     layer = dv.verts.layers.deform.verify()
-    for v, js, ws in zip(dv.verts, J.tolist(), W.tolist()):
+    front = ob.vertex_groups.new(name="shown").index
+    regions = {r: ob.vertex_groups.new(name=r).index for r in TRIANGLES}
+    for v, js, ws, sh in zip(dv.verts, J.tolist(), W.tolist(), shown.tolist()):
+        v[layer][front] = float(sh)
         for k, w in zip(js, ws):
             if w > 0:
                 v[layer][k] = v[layer].get(k, 0) + w
@@ -116,25 +167,42 @@ def main(src, out):
         twice += [f] if k in seen else []
         seen.add(k)
     bmesh.ops.delete(dv, geom=twice, context="FACES_ONLY")
-    edge = ob.vertex_groups.new(name="free").index
+    neon = {i for i, m in enumerate(g.j["materials"]) if any(m.get("emissiveFactor", [0]))}
+    eye = [x.get("name") for x in (g.j["nodes"][i] for i in g.j["skins"][0]["joints"])].index(EYE)
+    seams = {v for v in dv.verts if len({f.material_index for f in v.link_faces}) > 1 or any(len(e.link_faces) != 2 for e in v.link_edges)}
+    lines = [v for v in seams if any(f.material_index in neon for f in v.link_faces)]
+    tree = KDTree(len(lines))
+    for i, v in enumerate(lines):
+        tree.insert(v.co, i)
+    tree.balance()
+    of = {}
     for v in dv.verts:
-        seam = len({f.material_index for f in v.link_faces}) > 1 or any(len(e.link_faces) != 2 for e in v.link_edges)
-        v[layer][edge] = 0.0 if seam else 1.0
+        rim = v[layer].get(eye, 0) > .5 or tree.find(v.co)[2] < RIM
+        of[v] = "hidden" if v[layer][front] < .5 else "rim" if rim else "rest"
+        # (Decimate leaves the edges of a vertex of weight 0)
+        v[layer][regions[of[v]]] = 0.0 if v in seams else 1.0
+    faces = {r: sum(of[f.verts[0]] == r for f in dv.faces) for r in TRIANGLES}
     open0 = sum(len(e.link_faces) == 1 for e in dv.edges)
     dv.to_mesh(me)
-    print("JOINED", len(me.vertices), "vertices", len(me.polygons), "triangles", len(twice), "of them twice in the file and left out", open0, "open edges",
-          sum(v[layer][edge] == 0 for v in dv.verts), "on a seam")
-    d = ob.modifiers.new("collapse", "DECIMATE")
-    d.ratio, d.use_collapse_triangulate = TRIANGLES / len(me.polygons), True
-    d.vertex_group, d.vertex_group_factor = "free", 1.0
-    lo = bpy.data.meshes.new_from_object(ob.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+    print("JOINED", len(me.vertices), "vertices", len(me.polygons), "triangles", faces, len(twice), "twice in the file and left out", open0, "open edges",
+          len(seams), "on a seam", len(lines), "of them the neon's")
+    for r, most in TRIANGLES.items():
+        count = len(ob.data.polygons)
+        d = ob.modifiers.new(r, "DECIMATE")
+        d.ratio, d.use_collapse_triangulate = 1 - max(faces[r] - most, 0) / count, True
+        d.vertex_group, d.vertex_group_factor = r, 0.0
+        done = bpy.data.meshes.new_from_object(ob.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+        ob.modifiers.clear()
+        ob.data = done
+        print("COLLAPSED", r, count, "->", len(done.polygons), "triangles")
+    lo = ob.data
     bm = bmesh.new()
     bm.from_mesh(lo)
     layer = bm.verts.layers.deform.verify()
     V = np.array([v.co for v in bm.verts])
     F = np.array([[v.index for v in f.verts] for f in bm.faces])
     FM = np.array([f.material_index for f in bm.faces])
-    weights = [sorted(((w, k) for k, w in v[layer].items() if k != edge and w > 1e-4), reverse=True)[:4] for v in bm.verts]
+    weights = [sorted(((w, k) for k, w in v[layer].items() if k < len(M) and w > 1e-4), reverse=True)[:4] for v in bm.verts]
     print("COLLAPSED", len(V), "vertices", len(F), "triangles", sum(len(e.link_faces) == 1 for e in bm.edges), "open edges")
 
     # normals: the original's at each corner's nearest place on a surface that faces the same way
@@ -158,29 +226,37 @@ def main(src, out):
             m = XN[t[0]] * max(1 - u.sum(), 0) + XN[t[1]] * u[0] + XN[t[2]] * u[1]
             if m @ FN[f] > 0:
                 CN[f, k] = unit(m)
-    at = [[] for _ in V]
+    at, sides = [[] for _ in V], {}
     for f in range(len(F)):
         for k in range(3):
             at[F[f, k]].append((f, k))
-    # a vertex for each group of a corner's normals, and for each material
+            sides.setdefault(frozenset((F[f, k], F[f, k - 1])), []).append(f)
+    # a normal for each group of a vertex's corners, the mean by their angles; a vertex for each material of a group
     pos, nrm, of, idx = [], [], [], np.zeros_like(F)
     for v, corners in enumerate(at):
-        groups = []
+        group = {f: f for f, _ in corners}
+
+        def first(f):
+            while group[f] != f:
+                f = group[f]
+            return f
         for f, k in corners:
-            m = CN[f, k]
-            for q in groups:
-                if q[1] == FM[f] and unit(q[0]) @ m > np.cos(np.radians(CREASE)):
-                    q[0] += m
-                    q[2].append((f, k))
-                    break
-            else:
-                groups.append([m.copy(), FM[f], [(f, k)]])
-        for m, _, cs in groups:
-            for f, k in cs:
-                idx[f, k] = len(pos)
-            pos.append(V[v])
-            nrm.append(unit(m))
-            of.append(v)
+            for o in (F[f, k - 1], F[f, k - 2]):
+                for h in sides[frozenset((v, o))]:
+                    if FN[h] @ FN[f] > np.cos(np.radians(CREASE)):
+                        group[first(h)] = first(f)
+        sums, slots = {}, {}
+        for f, k in corners:
+            a, b = unit(V[F[f, k - 1]] - V[v]), unit(V[F[f, k - 2]] - V[v])
+            sums[first(f)] = sums.get(first(f), 0) + CN[f, k] * np.arccos(np.clip(a @ b, -1, 1))
+        for f, k in corners:
+            q = (first(f), FM[f])
+            if q not in slots:
+                slots[q] = len(pos)
+                pos.append(V[v])
+                nrm.append(unit(sums[q[0]]))
+                of.append(v)
+            idx[f, k] = slots[q]
     pos, nrm = np.array(pos), np.array(nrm)
 
     # the bones that move a vertex, with those they hang from
@@ -273,16 +349,8 @@ def main(src, out):
 
     # how far the two surfaces lie apart, over random points of each
     rng = np.random.default_rng(1)
-
-    def points(X, T, n):
-        a, b, c = X[T[:, 0]], X[T[:, 1]], X[T[:, 2]]
-        A = np.linalg.norm(np.cross(b - a, c - a), axis=1)
-        k = rng.choice(len(T), n, p=A / A.sum())
-        u = rng.random((n, 2))
-        u[u.sum(1) > 1] = 1 - u[u.sum(1) > 1]
-        return a[k] + u[:, :1] * (b - a)[k] + u[:, 1:] * (c - a)[k]
     low = BVHTree.FromPolygons(V.tolist(), F.tolist())
-    for name, t, q in (("original to simplified", low, points(X, T, 60000)), ("simplified to original", tree, points(V, F, 60000))):
+    for name, t, q in (("original to simplified", low, points(X, T, 60000, rng)), ("simplified to original", tree, points(V, F, 60000, rng))):
         e = np.array([t.find_nearest(Vector(p))[3] for p in q]) / np.ptp(X[:, 1])
         print("APART", name, "in thousandths of his height: mean %.2f, 99 %% within %.2f, most %.2f" % tuple(1000 * np.array([e.mean(), np.quantile(e, .99), e.max()])))
 

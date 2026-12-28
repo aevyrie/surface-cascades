@@ -439,7 +439,8 @@ thickness from it): along their principal axes, of a few lengths, widths and thi
 drawn in until it lies inside the skin (a surface point inside its own bone would lie in its shadow) and carried on
 past a joint for as long as it stays there. Joints that
 hang from one another are of one body, so a mesh of several animals is several (the largest eight). A body holds at
-most 24 bones: of more, the smallest at an end join the bone they hang from, as fingers the hand. A body is one more
+most 24 bones: of more, the smallest at an end join the bone they hang from, as fingers the hand (whose shape
+is the larger of the fits with and without them). A body is one more
 mover in the clipmap: the composite takes the least distance over its bones, at the joints' poses of the frame. Shadow
 rays, the near trace, probe rays and reflections meet it there; a hit has the material of most of its vertices, or, on a
 body of several materials, one of the bone's own (`skin.rs` `materials`): the area mean of its surface's colours, and an

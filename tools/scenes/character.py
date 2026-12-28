@@ -14,14 +14,14 @@ import scene_lib as S
 from mathutils import Vector
 
 # the figure: its file, the objects of it that are exported (None: all), its clip, its images (exported as they are), its
-# height in metres at the clip's start, and where it stands and faces in character.glb: 8 cm clear of the walls, boxes
-# and spheres over the whole clip, the wave and the jump within the view of the camera "main"
+# height in metres at the clip's start, and where it stands and faces in character.glb: 4 cm clear of the walls, boxes
+# and spheres over the whole clip, all of him within the view of the camera "main"
 GLB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../assets/third_party/robot-rocket/robot.glb")
 PARTS = None
 CLIP = "metarig|metarigAction"
 IMAGES = []
 HEIGHT = 1.15
-PLACE, YAW = (-0.7, 0.0, 0.35), math.radians(20)
+PLACE, YAW = (-0.91, 0.0, 0.32), math.radians(15)
 
 
 def credit():
