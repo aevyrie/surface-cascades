@@ -408,7 +408,7 @@ the glTF scene `<name>` (the dioramas' `night`), and the plain path its default 
   - **2.5 Emissive surfaces**: a small bright emissive panel (not a tagged light) in a dark bay.
   - **2.6 Cove**: a 0.9-albedo bay lit only by the ceiling's bounce from a light behind a lip.
   - **3.1 Movers**: a sliding door and a sphere light circling a pillar.
-  - **3.2 Skinned character**: `character.py`'s figure of capsules walking in place on a plinth, side on to the portal.
+  - **3.2 Skinned character**: `character.py`'s Knight walking in place on a plinth, side on to the portal.
 
 `furnace` (`src/scenes/furnace.rs`, analytic) is the white furnace test for `tools/qgate.py` and `tools/invariants.py`;
 it is not in the menu. Animation: `light` (L) off holds the rest pose; `freeze` / `--freeze-time ms` (Z) pauses or
