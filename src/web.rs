@@ -106,6 +106,12 @@ pub fn rc_state() -> String {
     crate::viewer::UI_STATE.lock().unwrap().clone()
 }
 
+/// The times of the frames timed since the last call, four numbers each (perf.rs MARKS); the first call starts it.
+#[wasm_bindgen]
+pub fn rc_marks() -> Vec<f64> {
+    crate::perf::MARKS.lock().unwrap().replace(vec![]).unwrap_or_default().concat()
+}
+
 /// Load a scene: `args` are its settings as a URL query (`scene=tunnel&nearRays=2`). The first load starts the app;
 /// later ones replace the scene in the running app (main.rs web_load, loader.rs). Returns the load's number, which the
 /// state (rc_state) carries as `load` once that scene runs.

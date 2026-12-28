@@ -53,38 +53,64 @@ function report(F, tm, tk) {
     `GPU frame ${st.gpuFrame.toFixed(1)} ms: ${top}`, `CPU ms: ${cpu}`].join('\n');
 }
 
-// `ui=cost`: the settings tried, one line of the table each, from the ones the page started with; none that needs other
-// pipelines (app.js SAME), as no frame is drawn while those compile
-const OFF = { freezeCascades: 1, freeze: 1, direct: 0, near: 0, flare: 0, taa: 0 };
-const TRIES = [['as it is', {}], ['cascades frozen', { freezeCascades: 1 }], ['nothing moves', { freeze: 1 }], ['no direct light', { direct: 0 }],
-  // its parts (viewer.rs SKIP); what `no direct light` saves beyond the last of these is the updates of the probes' shadow factors
-  ['  no direct passes', { skip: 'passes' }], ['  no edge refinement', { skip: 'edges' }],
-  ['  none at probe hits', { skip: 'probehits' }], ['  none at pixel hits', { skip: 'pixelhits' }], ['  none of these', { skip: 'passes.probehits.pixelhits' }],
-  ['no near trace', { near: 0 }], ['no glare', { flare: 0 }], ['no TAA', { taa: 0 }], ['those six off', OFF],
-  ['as it is', {}], ['1/2 the probe work', { giQuality: 'low' }], ['probes twice as far apart', { lodPx: 12 }], ['shadow quality low', { shadowQuality: 'low' }],
-  ['1/4 of the pixels', {}, 1], ['3 frames at once', {}, 0, 3], ['same, no direct light', { direct: 0 }, 0, 3], ['as it is', {}]];
-const WAIT = 3, EACH = 4;   // seconds: until a setting has taken effect, and measured
-// (columns: from one frame to the next; the GPU's part; the page's part; from the page handing a frame over until it hears that it is done)
+// `ui=cost`: what is tried, one line of the table each: settings changed from the ones the page started with, none that needs
+// other pipelines (app.js SAME), as no frame is drawn while those compile, and `how`: `aside` draws to a texture instead of the
+// canvas, which keeps its last picture; `area` shows the same canvas at half its width and height; `res` halves the canvas's own
+// size; `ahead` is pipelines.js's rcAhead.
+const OFF = { freezeCascades: 1, freeze: 1, direct: 0, near: 0, flare: 0, taa: 0 }, PLAIN = ['as it is', {}];
+const TRIES = [PLAIN, ['drawn but not shown', {}, { aside: 1 }], ['shown at 1/4 size', {}, { area: 1 }], ['no direct light', { direct: 0 }],
+  // its parts (viewer.rs SKIP); what `no direct light` saves beyond them is the updates of the probes' shadow factors
+  [' no direct passes', { skip: 'passes' }], [' none at probe hits', { skip: 'probehits' }], [' none at pixel hits', { skip: 'pixelhits' }], PLAIN,
+  ['nothing updates', { freeze: 1, freezeCascades: 1 }], ['cascades frozen', { freezeCascades: 1 }], ['nothing moves', { freeze: 1 }],
+  [' none of those 3', { skip: 'passes.probehits.pixelhits' }], [' no edge refining', { skip: 'edges' }], PLAIN,
+  ['no near trace', { near: 0 }], ['1/4 of the pixels', {}, { res: 1 }], ['1/2 the probe work', { giQuality: 'low' }], ['low shadow quality', { shadowQuality: 'low' }],
+  ['3 frames at once', {}, { ahead: 3 }], ['six things off', OFF], PLAIN];
+const FIRST = 6, WAIT = 2, EACH = 4;   // seconds: for the scene to settle, until a change has taken effect, and measured
+let aside = false;
+if (COST && window.GPUCanvasContext) {
+  const C = GPUCanvasContext.prototype, { configure, getCurrentTexture } = C, conf = new WeakMap(), own = new WeakMap();
+  C.configure = function (c) { conf.set(this, c); return configure.call(this, c); };
+  C.getCurrentTexture = function () {
+    const c = conf.get(this); if (!aside || !c) return getCurrentTexture.call(this);
+    const { width, height } = this.canvas; let t = own.get(this);
+    if (t?.width !== width || t.height !== height) {
+      t?.destroy(); own.set(this, t = c.device.createTexture({ size: [width, height], format: c.format, usage: c.usage ?? GPUTextureUsage.RENDER_ATTACHMENT, viewFormats: c.viewFormats ?? [] }));
+    }
+    return t;
+  };
+}
+// means of the GPU's times over the frames whose next one was timed too (perf.rs MARKS): from one start to the next, which is the
+// time between the frame's own marks plus the gap to the next frame's; and how much later than the end mark its last pass ended
+function gpuTimes(m) {
+  const F = []; for (let i = 0; i < m.length; i += 4) F.push(m.slice(i, i + 4));
+  F.sort((a, b) => a[0] - b[0]);
+  const P = F.slice(1).map((g, i) => [F[i], g]).filter(([f, g]) => g[0] === f[0] + 1);
+  const mean = f => P.length ? P.reduce((s, p) => s + f(...p), 0) / P.length : NaN;
+  return [mean((f, g) => g[1] - f[1]), mean(f => f[2] - f[1]), mean((f, g) => g[1] - f[2]), mean(f => f[3] - f[2])];
+}
+// (columns: from one frame to the next on the display's clock, and on the GPU's; its parts, a frame's own and the gap; the last
+// pass's end after the end mark; the page's part; KB written to the GPU)
 async function costs() {
-  const wrap = document.getElementById('wrap'), start = JSON.parse(window.rc.state()).controls, rows = [];
-  for (const [n, [name, set, small, ahead]] of TRIES.entries()) {
+  const wrap = document.getElementById('wrap'), first = JSON.parse(window.rc.state()), start = first.controls;
+  const rows = [`${first.scene}, ${first.res.join('x')}, screen ${innerWidth}x${innerHeight} at ${devicePixelRatio.toFixed(2)}`, navigator.userAgent.replace(/^Mozilla\/5.0 /, ''),
+    'ms per frame'.padEnd(19) + ' shown start   GPU   gap  late  page  KB'];
+  const total = FIRST + TRIES.length * (WAIT + EACH), col = (x, w = 6, d = 1) => x.toFixed(d).padStart(w);
+  for (const [n, [name, set, how = {}]] of TRIES.entries()) {
     const keys = Object.keys(set);
     for (const k of keys) window.rc.set(k, set[k]);
-    if (small) wrap.style.cssText = 'width:50%;height:50%';
-    window.rcAhead = ahead;
-    say(`${n + 1} of ${TRIES.length}: ${name}. Please don't touch the screen (${(TRIES.length - n) * (WAIT + EACH)} s left)`);
-    await sleep(WAIT * 1000); frames.length = 0;
-    const gpu = []; for (let i = 0; i < EACH * 4; i++) { await sleep(250); gpu.push(JSON.parse(window.rc.state()).gpuFrame); }
+    if (how.res) wrap.style.cssText = 'width:50%;height:50%';
+    if (how.area) wrap.style.cssText = 'transform:scale(.5);transform-origin:0 0';
+    aside = !!how.aside; window.rcAhead = how.ahead;
+    say(`${n + 1} of ${TRIES.length}: ${name.trim()}${aside ? ' (the picture stands still)' : ''}. Please don't touch the screen (${total - (n && FIRST) - n * (WAIT + EACH)} s left)\n\n${rows.join('\n')}`, n && rows.join('\n'));
+    await sleep((n ? WAIT : FIRST + WAIT) * 1000); frames.length = 0; window.rc.marks();
+    await sleep(EACH * 1000);
     while (frames.length < 5) await sleep(250);
-    const F = frames.slice(1), st = JSON.parse(window.rc.state());
-    rows.push(`${name.padEnd(26)}${((F.at(-1).t - F[0].t) / (F.length - 1)).toFixed(1).padStart(6)}${med(gpu).toFixed(1).padStart(7)}${med(F.map(f => f.ms)).toFixed(1).padStart(7)}${med(F.filter(f => f.gpu).map(f => f.gpu)).toFixed(0).padStart(7)}${small ? `  ${st.res.join('x')}` : ''}`);
+    const F = frames.slice(), [step, gpu, gap, late] = gpuTimes(Array.from(window.rc.marks()));
+    rows.push(name.padEnd(19) + col((F.at(-1).t - F[0].t) / (F.length - 1)) + col(step) + col(gpu) + col(gap) + col(late) + col(med(F.map(f => f.ms))) + col(med(F.map(f => f.kb)), 4, 0));
     for (const k of keys) window.rc.set(k, start[k] === true ? 1 : start[k] === false ? 0 : start[k]);
-    if (small) wrap.style.cssText = '';
-    window.rcAhead = undefined;
+    wrap.style.cssText = ''; aside = false; window.rcAhead = undefined;
   }
-  const st = JSON.parse(window.rc.state());
-  return [`${st.scene}, ${st.res.join('x')}, screen ${innerWidth}x${innerHeight} at ${devicePixelRatio.toFixed(2)}`, navigator.userAgent.replace(/^Mozilla\/5.0 /, ''),
-    'ms per frame:'.padEnd(26) + ' shown    GPU   page   done', ...rows].join('\n');
+  return rows.join('\n');
 }
 async function hitches() {
   say(`settling ${SETTLE} s, then recording ${SECONDS} s: please don't touch the screen`);
@@ -94,14 +120,17 @@ async function hitches() {
 }
 
 const box = document.createElement('div');
-box.style.cssText = 'position:fixed;left:8px;right:8px;bottom:8px;z-index:99;max-height:70vh;overflow:auto;background:#111e;color:#eee;font:11px/1.45 ui-monospace,monospace;padding:10px;border-radius:8px;white-space:pre-wrap;user-select:text';
-const say = s => { box.textContent = s; };
+box.style.cssText = `position:fixed;left:8px;right:8px;bottom:8px;z-index:99;max-height:70vh;overflow:auto;background:#111e;color:#eee;font:${COST ? 10 : 11}px/1.45 ui-monospace,monospace;padding:10px;border-radius:8px;white-space:pre-wrap;user-select:text`;
+// (`copy`: what the button copies, if there is one)
+const say = (s, copy) => {
+  box.textContent = s; if (!copy) return;
+  const b = document.createElement('button'); b.textContent = 'Copy'; b.style.cssText = 'display:block;margin-top:8px;padding:8px 16px;font:14px sans-serif';
+  b.onclick = () => navigator.clipboard.writeText(copy).then(() => { b.textContent = 'Copied'; }, () => { b.textContent = 'Copying failed: take a screenshot'; });
+  box.append(b);
+};
 document.body.append(box); say('waiting for the scene...');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 (async () => {
   while (!window.rc?.lit()) await sleep(300);
-  const text = await (COST ? costs : hitches)(); say(text);
-  const b = document.createElement('button'); b.textContent = 'Copy'; b.style.cssText = 'display:block;margin-top:8px;padding:8px 16px;font:14px sans-serif';
-  b.onclick = () => navigator.clipboard.writeText(text).then(() => { b.textContent = 'Copied'; }, () => { b.textContent = 'Copying failed: take a screenshot'; });
-  box.append(b);
+  const text = await (COST ? costs : hitches)(); say(text, text);
 })();

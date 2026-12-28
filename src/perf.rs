@@ -115,6 +115,12 @@ impl PerfData {
 
 pub type SharedPerf = Arc<Mutex<PerfData>>;
 
+/// Timed frames' own times, once asked for (web.rs rc_marks takes them): the frame's number, then on the GPU's clock (ms)
+/// its start and end marks (the times `PerfData::frame_ms` lies between) and the end of its last pass.
+pub static MARKS: Mutex<Option<Vec<[f64; 4]>>> = Mutex::new(None);
+/// frames kept while nobody takes them
+const MAX_MARKS: usize = 4096;
+
 struct Slot {
     buf: wgpu::Buffer,
     state: Arc<AtomicU8>,
@@ -123,6 +129,8 @@ struct Slot {
     bench: u8,
     /// the frame's CPU sections (GpuTimer::cpu)
     cpu: Vec<(String, f64)>,
+    /// the frame's number (GpuTimer::frame)
+    frame: u64,
 }
 
 pub struct GpuTimer {
@@ -135,6 +143,8 @@ pub struct GpuTimer {
     labels: Vec<String>,
     /// the previous frame's labels, benchmark phase and CPU sections, resolved this frame
     prev: (Vec<String>, u8, Vec<(String, f64)>),
+    /// frames ended so far
+    frame: u64,
     /// this frame's CPU sections so far
     cpu: Vec<(String, f64)>,
     /// between frame_begin and frame_end
@@ -176,14 +186,14 @@ impl GpuTimer {
                         mapped_at_creation: false,
                     }),
                     state: Arc::new(AtomicU8::new(FREE)),
-                    labels: vec![], bench: 0, cpu: vec![],
+                    labels: vec![], bench: 0, cpu: vec![], frame: 0,
                 })
                 .collect();
             (qs, Some(resolve), slots)
         } else {
             (vec![], None, vec![])
         };
-        Self { qs, cur: 0, resolve, slots, labels: vec![], prev: (vec![], 0, vec![]), cpu: vec![], open: false, period_ns: queue.get_timestamp_period() }
+        Self { qs, cur: 0, resolve, slots, labels: vec![], prev: (vec![], 0, vec![]), frame: 0, cpu: vec![], open: false, period_ns: queue.get_timestamp_period() }
     }
 
     /// A CPU section of this frame (ms), for `PerfData::cpu`, and logged with its passes in a benchmark (as
@@ -255,6 +265,7 @@ impl GpuTimer {
             return;
         }
         self.frame_stamp(enc, 1);
+        self.frame += 1;
         // PERF_SAME_FRAME: resolve in the frame itself (shows the race this avoids)
         let same = std::env::var_os("PERF_SAME_FRAME").is_some();
         let now = (std::mem::take(&mut self.labels), bench, std::mem::take(&mut self.cpu));
@@ -271,6 +282,7 @@ impl GpuTimer {
         slot.labels = labels;
         slot.bench = bench;
         slot.cpu = cpu;
+        slot.frame = self.frame - !same as u64;
         slot.state.store(COPIED, Ordering::Release);
     }
 
@@ -294,6 +306,11 @@ impl GpuTimer {
                     };
                     slot.buf.unmap();
                     slot.state.store(FREE, Ordering::Release);
+                    if let Some(m) = MARKS.lock().unwrap().as_mut().filter(|m| m.len() < MAX_MARKS) {
+                        let last = (0..n).map(|i| ticks[2 * i + 1]).max().unwrap_or(0);
+                        let [start, end, last] = [frame[0], frame[1], last].map(|t| t as f64 * self.period_ns as f64 / 1e6);
+                        m.push([slot.frame as f64, start, end, last]);
+                    }
                     let mut p = perf.lock().unwrap();
                     let a = if p.samples == 0 { 1.0 } else { 0.05 };
                     let mut total = 0.0;
