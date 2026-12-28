@@ -274,7 +274,7 @@ fn vis_need(k: i32, q: VisProbe) -> VisNeed {
       for (var i = 0u; i < S_SLOTS; i++) { if (i < n_slots() && vis_moved(i) > st) { r.stale |= 1u << i; } }
     }
   }
-  if (!((recent && world) || g_need[vis_at(k, 3)] + VIS_HOLD >= F) || frame.direct == 0u || (frame.direct & 8u) != 0u) { return r; }   // (8: the setting `skip`'s cache)
+  if (!((recent && world) || g_need[vis_at(k, 3)] + VIS_HOLD >= F) || frame.direct == 0u) { return r; }
   let turn = (u32(k) + F) % VIS_PERIOD == 0u;
   let sf = g_need[vis_at(k, 1)]; let last = sf != 0u && sf + 1u >= F;
   r.cur = sf >= max(frame.num_rects.z, 1u);

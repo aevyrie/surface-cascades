@@ -855,10 +855,10 @@ fn spec_at(res: UVec2) -> u64 {
 }
 
 /// The parts of direct light that the setting `skip` leaves out, for timing (the picture is wrong): the tiles' proofs and
-/// the direct passes (the picture keeps their last light), the refinement of shadow edges alone, the updates of the
-/// probes' shadow factors, the light at the hits of the probes' rays, and at those of the pixels' (near trace, reflections).
+/// the direct passes (the picture keeps their last light), the refinement of shadow edges alone, the light at the
+/// hits of the probes' rays, and at those of the pixels' (near trace, reflections).
 /// The shaders read them from frame.direct's bits, from the second on.
-pub const SKIP: [&str; 5] = ["passes", "edges", "cache", "probehits", "pixelhits"];
+pub const SKIP: [&str; 4] = ["passes", "edges", "probehits", "pixelhits"];
 pub const DEBUG_KEYS: [&str; 9] = ["", "irr", "light", "direct", "spec", "pnormal", "count", "normal", "nearocc"];
 
 /// Latest UI snapshot (JSON, see ui_snapshot), read by the web page.

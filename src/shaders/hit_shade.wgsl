@@ -39,7 +39,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: 
   // the words of its weight, its point (where its light goes too) and the solver's flags, its direction, how far it lies
   // off its surface
   var w: u32; var q: u32; var fl = 0u; var rd: vec3f; var dq = 0.; var to = HIT_HERE;
-  let kind = hu.h.x; g_dark = (frame.direct & select(32u, 16u, kind == HIT_PROBE)) != 0u;
+  let kind = hu.h.x; g_dark = (frame.direct & select(16u, 8u, kind == HIT_PROBE)) != 0u;
   if (kind == HIT_PROBE) {
     q = hu.d.z + e * SCR_WORDS; w = q + 4u; rd = get3(q + 7u); to = hits[q + 11u];
     fl = hits[q + 3u]; g_watch = (fl & HIT_WATCH) != 0u; g_since = hits[q + 10u]; g_mark = (fl >> HIT_MARK) & 3u;
