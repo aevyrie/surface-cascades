@@ -25,13 +25,15 @@ fn trace_i(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32, q: ptr<function, vec3f>) 
 //   onto the nearest surface;
 // - HIT_NEAR, the near trace's: the same light, at the hit as it is, whose material hit_id finds;
 // - HIT_LOBE, the reflection cone's: all emission (is_direct_light's too: lights within the traced interval reflect through
-//   the cone), the direct light the probes' stored light (g_hit_stored), the bounce as probe-ray hits take it, a metal's albedo halved. A near miss,
-//   dq off the surface it passed, is first moved onto it.
+//   the cone; with g_hit_far the hit lies beyond that interval, and direct lights are left out), the direct light the probes'
+//   stored light (g_hit_stored), the bounce as probe-ray hits take it, a metal's albedo halved. A near miss, dq off the
+//   surface it passed, is first moved onto it.
 // The normal reads the static part alone where the dynamic part provably clears its stencil (hit_normal). The field is read
 // once per point, and the pushes and the hit's shading share the normal's call site (compilers inline every call).
 const HIT_PROBE: u32 = 0u;
 const HIT_NEAR: u32 = 1u;
 const HIT_LOBE: u32 = 2u;
+var<private> g_hit_far: bool = false;
 fn hit_radiance(q0: vec3f, rd0: vec3f, dq: f32, kind: u32) -> vec3f {
   var q = q0; var rd = rd0; var f: FieldAt; var n: vec3f; let lobe = kind == HIT_LOBE;
   for (var i = 0; i < 5; i++) {
@@ -42,7 +44,7 @@ fn hit_radiance(q0: vec3f, rd0: vec3f, dq: f32, kind: u32) -> vec3f {
   }
   let own = op_u(f.s, f.d).y; var id = own; if (kind != HIT_PROBE) { id = hit_id(q, rd, f); }
   let mat = material(q, id);
-  var L = select(mat.em, vec3f(0.), (!lobe && is_direct_light(own)) || !glow_faces(id, rd0)) * glow_share(id, n);
+  var L = select(mat.em, vec3f(0.), ((!lobe || g_hit_far) && is_direct_light(own)) || !glow_faces(id, rd0)) * glow_share(id, n);
   if (coated(mat)) { L *= 1. - coat_albedo(mat, max(-dot(n, rd0), 1e-3)); }
   if (dot(mat.alb, mat.alb) > 0. || coated(mat)) {
     // direct light and bounce from one read of the probes around the hit (LOD: lodHit 'c0' has probe rays read

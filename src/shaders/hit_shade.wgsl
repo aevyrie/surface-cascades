@@ -48,7 +48,8 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: 
     rd = oct_dec(unpack2x16snorm(hits[q + 3u])); if (kind == HIT_LOBE) { dq = word_f(w + 1u); }
     g_mark = select(0u, 1u, frame.lod2.w > 0.);   // the probes the hits read, marked for the LOD as those the view pass reads
   }
-  let L = word_f(w) * hit_radiance(get3(q), rd, dq, kind);
+  var wt = word_f(w); if (kind == HIT_LOBE) { g_hit_far = wt < 0.; wt = abs(wt); }   // (LobeHit)
+  let L = wt * hit_radiance(get3(q), rd, dq, kind);
   if (to != HIT_HERE) { hit_out[to] += vec4f(L, 0.); return; }
   put3(q, L);
   if (g_creads > 0u) { hits[q + 3u] = fl | HIT_CHANGED; }

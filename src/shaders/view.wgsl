@@ -238,18 +238,21 @@ const SPEC_TRACE: bool = true;
 fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
   var L = lobe_radiance(p, n, R, rough, true);
   if (SPEC_TRACE) {
-    for (var j = 0; j < 2; j++) { let h = g_lobe_h[j]; if (h.w > 0.) { L += vec4f(h.w * hit_radiance(h.q, R, h.dq, HIT_LOBE), 0.); } }
+    for (var j = 0; j < 2; j++) { let h = g_lobe_h[j]; if (h.w != 0.) { g_hit_far = h.w < 0.; L += vec4f(abs(h.w) * hit_radiance(h.q, R, h.dq, HIT_LOBE), 0.); } }
   }
   return L;
 }
-// a surface the lobe's cone meets: its weight in the lobe (0: none), a point on it, or as far as dq off it
+// a surface the lobe's cone meets: its weight in the lobe (0: none; negative: beyond g_lobe_t, where direct_spec gives the
+// lights), a point on it, or as far as dq off it
 struct LobeHit { q: vec3f, w: f32, dq: f32 }
 var<private> g_lobe_h: array<LobeHit, 2>;
 // The share of the lobe beyond its cone that no probe of the levels it reads gives (new cells whose probes are on their
 // way, parts no probe faces): it reads the irradiance too, which falls back to coarser levels and covers the whole
 // distance, where a coarser level's radiance starts beyond the walls nearer than its start.
 var<private> g_lobe_m: f32 = 0.;
-fn spec_mix(L: vec4f, E: vec3f) -> vec3f { return mix(L.rgb + g_lobe_m * E / PI, E / PI, L.a); }
+fn spec_mix(L: vec4f, E: vec3f) -> vec3f { return mix(L.rgb + g_lobe_m * E / PI, E / PI, lobe_wide(L, E)); }
+// The lobe's share that the irradiance gives: none where E is 0, as it is where no probe gives any
+fn lobe_wide(L: vec4f, E: vec3f) -> f32 { return select(L.a, 0., all(E <= vec3f(0.))); }
 // spec_radiance without the light of the surfaces the cone meets, which it leaves in g_lobe_h; cone false: no cone, the
 // merged light alone
 fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, cone: bool) -> vec4f {
@@ -274,7 +277,12 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, cone: bool) -> vec4f 
   }
   var L = Lb;
   var t_end = 0.; if (SPEC_TRACE && cone) { t_end = lobe_t_end(p, rough); }
-  g_lobe_t = t_end;
+  g_lobe_t = t_end; let t_near = t_end;
+  // No probe of any level lies on the surface's side (a moving object facing the open): nothing merged and no irradiance.
+  // The cone itself runs on to the scene's end then, with the sky beyond, as for the narrowest lobes.
+  if (SPEC_TRACE && g_lobe_m > 0. && t_end > 0. && side_irr(p, n, n, true).a == 0.) {
+    L += g_lobe_m * sky(R); g_lobe_m = 0.; t_end = frame.t_max;
+  }
   if (SPEC_TRACE && cone && t_end > 0.) {
     let ro = p + n * .01; let tc = 1.25 * a;
     // Moving objects first, alone: they matter only where they come within rho(t) = (tc + 5e-4) t + .002 of the axis,
@@ -328,7 +336,8 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, cone: bool) -> vec4f 
       let x = select(xf, xb, j == 0); if (x >= 1.) { continue; }
       let w = 1. - smoothstep(-1., 1., x);
       L *= 1. - w; g_lobe_m *= 1. - w; g_lobe_h[0].w *= 1. - w;
-      g_lobe_h[j] = LobeHit(ro + R * select(tf, tb, j == 0), w, select(df, db, j == 0));
+      let th = select(tf, tb, j == 0);
+      g_lobe_h[j] = LobeHit(ro + R * th, select(w, -w, th > t_near), select(df, db, j == 0));
     }
   }
   return vec4f(L, wide);
@@ -750,8 +759,8 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
   if (COATS) { g_lobe_m = bm; hist[spec_base_at(g)] = vec4f(spec_mix(Lb, E), select(-1., mat.rough, coated(mat))); }
   let at = 3u * g; var w = vec4f(0.); var i = 0u;
   for (var j = 0; j < 2; j++) {
-    let h = g_lobe_h[j]; if (h.w <= 0.) { continue; }
-    w[2u * i] = h.w * (1. - L.a); w[2u * i + 1u] = h.dq; i++; hits[at + i] = vec4f(h.q, pack_n(R));
+    let h = g_lobe_h[j]; if (h.w == 0.) { continue; }
+    w[2u * i] = h.w * (1. - lobe_wide(L, E)); w[2u * i + 1u] = h.dq; i++; hits[at + i] = vec4f(h.q, pack_n(R));
   }
   if (i > 0u) { hits[at] = w; }
   list_hits(g, i, nq.x * nq.y, 2u);
