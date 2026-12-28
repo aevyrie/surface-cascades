@@ -852,15 +852,18 @@ fn start_main(@builtin(global_invocation_id) gid: vec3u) {
 // unknown to that corner, and a light no corner knows (faint or below the horizon at all four) takes its factor from
 // the probes where it reaches the pixel (dl_fill_px). Its highlights see these factors. dl_fill_main has no march. The
 // grid is the same every frame.
+// Most cells hold one smooth surface under light that hardly changes across them (dl_edge_main finds them): a matte
+// pixel there takes the irradiance itself from the marched corners (dl_smooth) and visits no light.
 fn dl_stride() -> u32 { return u32(vu.dl.y); }
-// a marched pixel's two entries: its factors times their plane shares (S_WORDS words) and in word 7 the lights it
-// evaluated (S_WORDS <= 6). After the quarter-rate reflections' (spec_at), grid columns ceil(res.x / 2) at most
+// a marched pixel's entries: its factors times their plane shares (S_WORDS words) and in word 7 the lights it
+// evaluated (S_WORDS <= 6), and at strides above 1 a third, its irradiance and (w) 1 if the cell whose first corner it is
+// is smooth. After the quarter-rate reflections' (spec_at), grid columns ceil(res.x / 2) at most
 // (viewer.rs nfac); at stride 1, where only the pixel itself reads them, its two slots of the pass's results.
 fn dl_fac_at(px: vec2u) -> vec2u {
   let s = dl_stride(); let w = u32(frame.res.x);
   if (s == 1u) { return vec2u(0u, npx()) + px.y * w + px.x; }
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u; let r = px / s;
-  let k = 2u * npx() + quad_words() * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (r.y * ((w + s - 1u) / s) + r.x);
+  let k = 2u * npx() + quad_words() * nq.x * nq.y + TILE_N * nt.x * nt.y + 3u * (r.y * ((w + s - 1u) / s) + r.x);
   return vec2u(k, k + 1u);
 }
 // The refined samples (dl_main), after the grid's entries: sample t's two entries, laid out as the grid's. The
@@ -868,10 +871,10 @@ fn dl_fac_at(px: vec2u) -> vec2u {
 fn dl_grid() -> vec2u { return (vec2u(frame.res) + dl_stride() - 1u) / dl_stride(); }
 fn dl_refined_at(t: u32) -> u32 {
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u; let g = dl_grid();
-  return 2u * npx() + quad_words() * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * (g.x * g.y + t) + 1u;
+  return 2u * npx() + quad_words() * nq.x * nq.y + TILE_N * nt.x * nt.y + 3u * g.x * g.y + 1u + 2u * t;
 }
 // how many samples fit after the grid: from stride 4 on, at least 2x2 for every cell (viewer.rs nfac)
-fn dl_room() -> u32 { let nq = quads(); let q4 = (vec2u(frame.res) + 3u) / 4u; let g = dl_grid(); let a = max(nq.x * nq.y, 5u * q4.x * q4.y); return a - min(g.x * g.y, a); }
+fn dl_room() -> u32 { let nq = quads(); let q4 = (vec2u(frame.res) + 3u) / 4u; let g = dl_grid(); let a = max(3u * nq.x * nq.y, 11u * q4.x * q4.y); return (a - min(3u * g.x * g.y, a)) / 2u; }
 fn dl_side(q: u32) -> u32 { return (dl_stride() + q - 1u) / q; }   // a refined cell's samples along a side
 // The entry in the list plus 1 of px's cell if it is refined, else 0
 fn dl_refined(px: vec2u) -> u32 {
@@ -943,7 +946,8 @@ fn dl_add(L: Lit, f: f32, n: vec3f) {
 }
 fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
   if (frame.direct == 0u) { return; }
-  let ro = p + n * px_lift(); let spec = !lambert(mat); let coat = spec && coated(mat);
+  let spec = !lambert(mat); if (!spec && dl_smooth(px, p, n)) { return; }
+  let ro = p + n * px_lift(); let coat = spec && coated(mat);
   var S: SpecSurf;
   if (spec) {
     let traced = !DIRECT_ONLY && frame.gi != 0u;
@@ -1005,6 +1009,21 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
     let a = coat_albedo(mat, max(dot(n, V), 1e-3)); let F0 = mix(vec3f(.04), mat.alb, mat.metal);
     g_dl.S = (1. - a) * spec_ms_gain(F0, env_brdf(mat.rough, max(dot(n, V), 1e-3))) * g_dl.S + mat.coat * g_dl_cs;
   }
+}
+// A pixel's irradiance (g_dl.E) from the corners of a smooth cell, where it lies on their surface: within s pixel
+// footprints of its plane, and its normal within 2 degrees of theirs interpolated
+fn dl_smooth(px: vec2u, p: vec3f, n: vec3f) -> bool {
+  let s = dl_stride(); if (s == 1u) { return false; }
+  let c0 = (px / s) * s; let k = dl_fac_at(c0).x + 2u; let e = hist[k];
+  if (e.w == 0.) { return false; }
+  let fr = vec2f(px - c0) / f32(s); let b = vec4f((1. - fr.x) * (1. - fr.y), fr.x * (1. - fr.y), (1. - fr.x) * fr.y, fr.x * fr.y);
+  let c = vec2i(c0); let d = i32(s); let up = 3u * dl_grid().x;
+  let N = b.x * textureLoad(gb_nrm, c, 0).xyz + b.y * textureLoad(gb_nrm, c + vec2i(d, 0), 0).xyz
+    + b.z * textureLoad(gb_nrm, c + vec2i(0, d), 0).xyz + b.w * textureLoad(gb_nrm, c + d, 0).xyz;
+  let fp = 2. * frame.tan_h / frame.res.y * dot(p - frame.eye.xyz, frame.fw.xyz);
+  if (dot(n, N) < .9994 * length(N) || abs(dot(n, gb_point(c) - p)) > f32(s) * fp) { return false; }
+  g_dl.E = b.x * e.rgb + b.y * hist[k + 3u].rgb + b.z * hist[k + up].rgb + b.w * hist[k + up + 3u].rgb;
+  return true;
 }
 // One light as direct light takes it at p (normal n; shadow rays from ro): irradiance K s unshadowed, the part above the
 // receiver's horizon only (sphere_illum, rect_illum clip it; the sun's cosine); its shadow cone: axis l, length tmax,
@@ -1332,7 +1351,7 @@ fn dl_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) wid
   let rd = px_ray(vec2f(px));
   g_di = px.y * u32(res.x) + px.x;
   let hit = primary_hit(frame.eye.xyz, rd, vec2i(px));
-  if (!hit.ok) { if (!refine) { hist[k.y] = vec4f(0.); } return; }
+  if (!hit.ok) { if (!refine) { hist[k.y] = vec4f(0.); if (dl_stride() > 1u) { hist[k.y + 1u] = vec4f(0.); } } return; }
   g_dl_f = Words(); var known = 0u;
   if (refine) {   // the other lights keep the corners' mean
     let C = dl_corners(px, hit.p, hit.n, 0u);
@@ -1342,6 +1361,11 @@ fn dl_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) wid
   }
   known |= dl_march(px, hit.p, hit.n, mask, select(vu.dl.x, 0., refine));
   dl_store(k, known);
+  if (!refine && dl_stride() > 1u) {
+    g_dl = DlOut(vec3f(0.), vec3f(0.)); let ro = hit.p + hit.n * px_lift();
+    for (var b = known; b != 0u; b &= b - 1u) { let i = firstTrailingBit(b); dl_add(dl_lit(i, hit.p, hit.n, ro), factor(g_dl_f, i), hit.n); }
+    hist[k.y + 1u] = vec4f(g_dl.E, 0.);
+  }
 }
 fn dl_store(k: vec2u, known: u32) {
   var hi = vec4u(0u); if (S_VEC == 2u) { hi = g_dl_f[S_VEC - 1u]; }
@@ -1358,6 +1382,9 @@ fn dl_store(k: vec2u, known: u32) {
 // listed cell alike, up to 2x2 samples a cell: a softer edge. Every listed cell gets those, however many there are: the
 // list is in the order the cells arrive, another one each frame, so leaving out its end would leave out other cells each
 // frame, and still shadows would flicker. The cost is bounded by the grid: at most four samples for each of its points.
+// Of the cells it doesn't list it marks the smooth ones (dl_smooth): their corners lie on one surface, with normals within
+// 11 degrees, and their irradiance differs by at most DL_FLAT of the largest.
+const DL_FLAT: f32 = .1;
 const DL_EDGE: f32 = .35;   // less over three cells is a penumbra the grid resolves
 const DL_EDGE_LUM: f32 = .03;
 const DL_REFINE_MAX: u32 = 131072u;
@@ -1379,41 +1406,45 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
       hi[k] = max(hi[k], select(vec4f(0.), x, on)); lo[k] = min(lo[k], select(vec4f(1.), x, on));
     }
   }
-  let any_m = m.x | m.y | m.z | m.w; if (any_m == 0u) { return; }
-  // do the own corners lie on different surfaces?
-  var n0 = vec4f(0.); var p0 = vec3f(0.); var crease = false;
+  let any_m = m.x | m.y | m.z | m.w;
+  // do the own corners lie on different surfaces? is the light the same all over the cell?
+  var n0 = vec4f(0.); var p0 = vec3f(0.); var crease = false; var on = 0u; var bend = 1.; var e0 = 1e9; var e1 = 0.;
   for (var j = 0u; j < 4u; j++) {
     let q = vec2i(c0 + vec2u(j & 1u, j >> 1u) * s); if (any(vec2f(q) >= frame.res)) { continue; }
     let n = gb_normal(q); if (n.w <= 0.) { continue; }
     let p = gb_point(q); if (n0.w <= 0.) { n0 = n; p0 = p; }
     crease = crease || dot(n.xyz, n0.xyz) < .9 || abs(dot(n0.xyz, p - p0)) > f32(s) * 2. * frame.tan_h / frame.res.y * dot(p - frame.eye.xyz, frame.fw.xyz);
+    on++; bend = min(bend, dot(n.xyz, n0.xyz));
+    let e = dot(hist[dl_fac_at(vec2u(q)).y + 1u].rgb, vec3f(.2126, .7152, .0722)); e0 = min(e0, e); e1 = max(e1, e);
   }
+  let k0 = dl_fac_at(c0).y; let even = on == 4u && !crease && bend > .98 && e1 - e0 <= DL_FLAT * e1;
   var sharp = 0u;
   for (var k = 0u; k < S_WORDS; k++) {
     if (crease) { lo[k] = vec4f(0.); }
     sharp |= dot(select(vec4u(0u), vec4u(1u, 2u, 4u, 8u), hi[k] - lo[k] > vec4f(DL_EDGE)), vec4u(1u)) << (4u * k);
   }
-  sharp &= any_m; if (sharp == 0u) { return; }
+  sharp &= any_m; if (sharp == 0u) { if (even) { hist[k0 + 1u].w = 1.; } return; }
   // what each adds, at the first own corner that knows it
   var tot = 0.; var all = 0.; var lum = array<f32, S_SLOTS>(); var moves = false;
   for (var b = any_m; b != 0u; b &= b - 1u) {
     let i = firstTrailingBit(b); let on = ((m >> vec4u(i)) & vec4u(1u)) != vec4u(0u);
     let j = select(select(select(3u, 2u, on.z), 1u, on.y), 0u, on.x); let q = vec2i(c0 + vec2u(j & 1u, j >> 1u) * s);
-    let p = gb_point(q); let n = gb_normal(q).xyz; g_bias = px_bias(p, n);
+    let p = gb_point(q); let n = gb_normal(q).xyz;
     moves = moves || on_skin(p, gb_normal(q).w - 1.);
-    lum[i] = dl_lum(dl_lit(i, p, n, p + n * px_lift())); tot += lum[i] * hi[i / 4u][i & 3u]; all += lum[i];
+    // (where its shadow ray starts makes no difference to its light)
+    lum[i] = dl_lum(dl_lit(i, p, n, p + n * frame.bias)); tot += lum[i] * hi[i / 4u][i & 3u]; all += lum[i];
   }
   // (not the weak ones, whose factors are the probes', as dl_march has it; a skinned mesh's are marched)
   let cut = DL_EDGE_LUM * tot; let weak = select(vu.dl.x * all / f32(countOneBits(any_m)), 0., moves); var todo = 0u;
   for (var b = sharp; b != 0u; b &= b - 1u) {
     let i = firstTrailingBit(b); if (lum[i] > weak && lum[i] * (hi[i / 4u][i & 3u] - lo[i / 4u][i & 3u]) > cut) { todo |= 1u << i; }
   }
-  if (todo == 0u) { return; }
+  if (todo == 0u) { if (even) { hist[k0 + 1u].w = 1.; } return; }
   let e = atomicAdd(&edges[0], 1u);
   atomicStore(&edges[4u + 2u * e], gid.y * g.x + gid.x); atomicStore(&edges[5u + 2u * e], todo);
   // the workgroups for every pixel of the cells, or DL_REFINE_MAX samples, or 2x2 samples a cell
   atomicMax(&edges[1], (min(max(min((e + 1u) * s * s, DL_REFINE_MAX), 4u * (e + 1u)), dl_room()) + 63u) / 64u); atomicStore(&edges[2], 1u); atomicStore(&edges[3], 1u);
-  let k = dl_fac_at(c0).y; var h = bitcast<vec4u>(hist[k]); h.z = e + 1u; hist[k] = bitcast<vec4f>(h);
+  var h = bitcast<vec4u>(hist[k0]); h.z = e + 1u; hist[k0] = bitcast<vec4f>(h);
 }
 // the light through them, dispatched over every pixel
 @compute @workgroup_size(8, 8)

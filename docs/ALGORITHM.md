@@ -776,12 +776,12 @@ runs it meets. Blocked lights take shadow factor 0 without a march; this covers 
 thin for the probes' larger balls (below) to prove.
 
 A pixel's direct light and its highlights are shaded in passes of their own before the view pass, which adds them
-to the pixel's indirect and reflected light. The first (`view.wgsl` `dl_main`) marches the shadows and keeps only each
-light's shadow factor; it runs on a grid of pixels (setting `shadowQuality`: stride 4 by default, one pixel in 16; low
+to the pixel's indirect and reflected light. The first (`view.wgsl` `dl_main`) marches the shadows and keeps each
+light's shadow factor and the irradiance they let through; it runs on a grid of pixels (setting `shadowQuality`: stride 4 by default, one pixel in 16; low
 8; reference 1, every pixel). Above 1920x1080 the stride widens, to 8 at most, so that the grid keeps at most 130,000
 points and the marches cost the same at any resolution (a stride given as a number is used as it is). The last
 (`dl_fill_main`) runs on every pixel without a
-march: it visits each light once, takes its factor, and adds its irradiance and highlight. A light whose factor is 0
+march: a pixel visits each light once, takes its factor, and adds its irradiance and highlight. A light whose factor is 0
 is not evaluated, so a pixel pays for the lights that reach it. Of the specular lobe the highlights need only the end
 of its traced interval, which comes from the cascade's level starts without tracing the lobe. The fill keeps the
 factors in vectors, picks bytes by shifts, and reads the LTC table once per pixel for all rectangles.
@@ -795,6 +795,12 @@ counts, as factor 0); a light below a corner's horizon or too faint there is unk
 reaches a pixel though no corner knows it (a sliver beside an edge, the last rows of the screen, whose cells have
 corners outside it) takes its factor from the probes, as probe-ray hits do (below); on a moving rigid object, or where
 no probe covers the pixel, it is unshadowed. The grid is the same every frame.
+
+Most cells need no visit to any light: where a cell's four corners lie on one surface, with normals within 11°, no shadow edge
+is listed for it (below) and the corners' irradiance differs by at most 10%, a matte pixel takes that irradiance itself,
+interpolated between the corners (`dl_smooth`), if it lies on their plane (within the stride's footprints) and its normal
+within 2° of theirs interpolated. Light that varies smoothly by a tenth across a cell departs from its interpolation by
+far less than that. Every other pixel, and every glossy one, whose highlights need each light's factor, visits the lights.
 
 Interpolated from the grid, a shadow edge narrower than a cell would turn into steps a cell long. So between those two
 passes the cells such an edge may cross are refined. `dl_edge_main` lists, with the lights concerned, each cell whose 4x4

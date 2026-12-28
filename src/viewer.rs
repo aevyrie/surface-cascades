@@ -450,11 +450,11 @@ impl ViewPasses {
         let nquad = res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
         // view scratch (view.wgsl): direct irradiance and highlights (npx each), NEAR (3 per grid point:
         // near_grid, at most a quad each), tiles (TILE_N per 8x8 pixels),
-        // quarter-rate reflections (2 per quad: spec_at; with clear coats 3: spec_base_at), the marched pixels' shadow factors (dl_fac_at: 2 per grid
-        // pixel, the grid's stride at least 2) and in the room it leaves the refined samples' (dl_refined_at: 2 each, room
-        // for 2x2 in every cell from stride 4 on)
+        // quarter-rate reflections (2 per quad: spec_at; with clear coats 3: spec_base_at), the marched pixels' shadow factors
+        // and irradiance (dl_fac_at: 3 per grid pixel, the grid's stride at least 2) and in the room it leaves the refined
+        // samples' (dl_refined_at: 2 each, room for 2x2 in every cell from stride 4 on)
         let ntile = res.x.div_ceil(8) as u64 * res.y.div_ceil(8) as u64;
-        let nfac = 2 * nquad.max(5 * res.x.div_ceil(4) as u64 * res.y.div_ceil(4) as u64);
+        let nfac = (3 * nquad).max(11 * res.x.div_ceil(4) as u64 * res.y.div_ceil(4) as u64);
         let scratch = (2 * npx + (5 + solver.prelude.coats as u64) * nquad + TILE_N * ntile + nfac + 1) * 16;
         // one buffer and one binding (main.rs device_limits: the adapter's buffer sizes)
         let lim = device.limits();
@@ -496,7 +496,7 @@ impl ViewPasses {
         // the refined cells: their number, the workgroups, then two words each (at most the cells of a grid of stride 2)
         let edges = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shadow edges"),
-            size: (4 + nfac) * 4,
+            size: (4 + 2 * nquad) * 4,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
