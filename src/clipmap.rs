@@ -970,7 +970,8 @@ impl FieldGpu {
             }
             mark(&mut ph, 2);
             if let Some(mb) = clip.movers.as_mut() {
-                let mut rigid: Vec<Option<Rigid>> = self.movers.iter().zip(&moved).map(|(m, &moved)| m.at.filter(|_| m.on).map(|at| Rigid { inst: m.inst as i32, n: 1, at, moved })).collect();
+                // (not the lamps: sdf_clip.wgsl clip_mv)
+                let mut rigid: Vec<Option<Rigid>> = self.movers.iter().zip(&moved).map(|(m, &moved)| m.at.filter(|_| m.on && !m.light).map(|at| Rigid { inst: m.inst as i32, n: 1, at, moved })).collect();
                 clip.bones.clear();
                 for ((body, now, at), &moved) in self.bodies.iter().zip(&moved[n_mv..]) {
                     let (inst, n) = bones(clip.bones.len(), now.len());

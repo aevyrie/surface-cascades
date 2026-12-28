@@ -413,7 +413,9 @@ their distance by the cap. When a mover moves, the CPU lists the bricks it is ne
 their distances from the movers' fields straight into the pool (RGBA8, a format WebGPU lets shaders write), so a frame
 costs one command however many bricks change; bricks whose movers all stand still keep theirs. The pool's 8192 slots
 bound that cost: they go in the brick cache's order, and a brick left without
-one takes the next coarser level.
+one takes the next coarser level. A voxel holds one distance, the nearest mover's, so the moving lamps are not in the
+pool: they would hide the distance to a body behind them, and with it that body's shade. Shadow rays leave the lamps
+out, the other rays read them as the spheres they are.
 
 **Skinned meshes** (glTF skins, `skin.rs`) are drawn from their own triangles: the raster pass skins them in the vertex
 stage (`raster.wgsl` `vs_skin`), each vertex Σ wⱼ Mⱼ v with Mⱼ the joint's world transform from the animation times its

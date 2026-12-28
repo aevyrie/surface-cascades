@@ -200,28 +200,34 @@ fn shell_lift(p: vec3f, n: vec3f, b: f32) -> f32 {
   return max(-d, 0.);
 }
 fn clip_d(p: vec3f) -> f32 { var h: f32; var lv: i32; return clip_dh(p, &h, &lv); }
-// the movers' and the skinned meshes' bodies' (distance, material id) at p, whose window level is L0 (movers in the clipmap; else none). sdf_movers_solid leaves out the
-// direct lights' movers: their spheres stand for the others where some mover is one (su.mv_n.w)
+// the movers' and the skinned meshes' bodies' (distance, material id) at p, whose window level is L0 (movers in the
+// clipmap; else none). The pool holds one distance a voxel, the nearest mover's, so the direct lights' movers, all of
+// them spheres, are not in it: beside a lamp it still tells how far the others are. They are read as their spheres;
+// sdf_movers_solid leaves them out.
 fn clip_mv(p: vec3f, L0: i32) -> vec2f {
-  var r = vec2f(1e9, -1.); var far = -1e9;
+  var r = vec2f(1e9, -1.); var far = -1e9; var held = false;
   if (!MOVERS_IN_CLIP) { return r; }
   if (L0 >= 0) {
     var e: u32; let L = clip_fill(p, L0, 1, &e);
     let c = su.clip_lv[L]; let g = p / c.x - .5; let b = vec3i(floor(g)) >> vec3u(3u);
-    if (e < CLIP_NO_SLOT && !(sdf_movers_solid && su.mv_n.w != 0u)) {
+    if (e < CLIP_NO_SLOT) {
       let l = g - vec3f(b * 8); let o = clip_mv_slot(e); let k = 1. / (9. * f32(MV_XY));
       let d = clip_dec(textureSampleLevel(sdf_mv, sdf_samp, (o + l + .5) * vec3f(k, k, su.clip_pool.w / 9.), 0.).r, c.x);
-      return vec2f(d, clip_dec_id(textureLoad(sdf_mv, vec3i(o + round(l)), 0).g));
+      r = vec2f(d, clip_dec_id(textureLoad(sdf_mv, vec3i(o + round(l)), 0).g)); held = true;
+      if (sdf_movers_solid || su.mv_n.w == 0u) { return r; }
     }
     if (e == CLIP_EMPTY) { far = su.clip.w * c.x; }
   }
+  var lamp = vec2f(1e9, -1.);
   for (var i = 0u; i < 16u; i++) {
     if (i >= su.mv_n.y) { break; }
     let S = su.mv[5u * i + 3u]; let M = su.mv[5u * i + 4u]; let ds = length(p - S.xyz) - S.w;
-    if (S.w >= 0. && !(sdf_movers_solid && M.z != 0.) && ds < r.x) { r = vec2f(ds, M.y); }
+    if (S.w < 0.) { continue; }
+    if (M.z != 0.) { if (!sdf_movers_solid && ds < lamp.x) { lamp = vec2f(ds, M.y); } }
+    else if (!held && ds < r.x) { r = vec2f(ds, M.y); }
   }
   // (inside a sphere too, where the mover's box stays clear of the brick)
-  return vec2f(max(r.x, far), r.y);
+  return op_u(vec2f(max(r.x, far), r.y), lamp);
 }
 // whether the moving surface of material id at p is a skinned mesh's: one of its bodies has the material, and p in its sphere
 fn on_skin(p: vec3f, id: f32) -> bool {
@@ -340,7 +346,8 @@ fn march_level(p: vec3f, o: vec3f, r: vec3f, t: f32, on_ray: bool, sp: ptr<funct
   return L;
 }
 fn march_static(p: vec3f, L: i32) -> f32 { var h: f32; var lv: i32; return clip_dh_l(p, L, &h, &lv); }
-fn march_dyn(p: vec3f, L: i32) -> vec2f { return clip_dyn_l(p, L); }
+// a shadow march's: the moving objects that occlude
+fn march_dyn(p: vec3f, L: i32) -> vec2f { sdf_movers_solid = true; let r = clip_dyn_l(p, L); sdf_movers_solid = false; return r; }
 // how far a shadow ray that starts inside solid goes on before it counts as blocked, at window level L: .7 of a voxel. A
 // longer step loses more of the shadow inside recesses, a shorter one leaves more of the field's margin dark.
 fn march_skip(L: i32) -> f32 { return .7 * su.clip_lv[max(L, 0)].x; }
