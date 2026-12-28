@@ -53,8 +53,7 @@ fn hit_radiance(q0: vec3f, rd0: vec3f, dq: f32, kind: u32) -> vec3f {
     g_hit_stored = lobe;
     let hl = hit_light(q, n, on_rigid_mover(f, q), on, bounce && m.w < 1., c0);
     g_hit_stored = false;
-    var alb = mat.alb * (1. - mat.metal * .5); if (!lobe) { alb = hit_albedo(mat, n, rd); }
-    L += alb * (hl.d + mix(hl.b, m.e, m.w)) / PI;
+    L += hit_albedo(mat, n, rd0) * (hl.d + mix(hl.b, m.e, m.w)) / PI;
   }
   return L;
 }
