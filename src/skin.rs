@@ -55,8 +55,8 @@ pub struct Bone {
     pub frame: Mat4,
     pub h: [f32; 2],
     pub r: f32,
-    /// at rest, of the surface it stands for each material's area that no shape hides (a shell inside the body, a
-    /// panel's inner side), and of its own shape the area outside the others
+    /// at rest, of the surface it stands for each material's area that shows from outside and that no shape
+    /// hides (a panel's inner side), and of its own shape the area outside the others
     pub surface: Vec<(u32, f32)>,
     pub area: f32,
 }
@@ -208,28 +208,88 @@ fn extent(p: &[Vec3], a: Vec3) -> (f32, f32) {
     p.iter().fold((f32::MAX, f32::MIN), |(l, h), q| (l.min(q.dot(a)), h.max(q.dot(a))))
 }
 
-/// The shape of a bone inside the surface of its points `own` (world space, at rest), `all` the body's: the surface
-/// must stay outside, or it would shade itself.
+/// how far inside the skin a shape of thickness r lies
+fn clear(r: f32) -> f32 {
+    0.1 * r + 0.002
+}
+
+/// What of a body shows from outside: its depth along the 26 directions of a cube's neighbours.
+struct Outside {
+    /// the directions, with the two axes across, and the nearest surface along each in the map's cells
+    maps: Vec<([Vec3; 3], Vec<f32>)>,
+    mid: Vec3,
+    cell: f32,
+}
+
+impl Outside {
+    const RES: usize = 160;
+
+    fn new(tris: &[[Vec3; 3]]) -> Self {
+        let (lo, hi) = tris.iter().flatten().fold((Vec3::MAX, Vec3::MIN), |(l, h), p| (l.min(*p), h.max(*p)));
+        let mut o = Self { maps: vec![], mid: 0.5 * (lo + hi), cell: ((hi - lo).length() / (Self::RES - 2) as f32).max(1e-6) };
+        for k in (0..27).filter(|&k| k != 13) {
+            let d = Vec3::new((k % 3) as f32 - 1.0, (k / 3 % 3) as f32 - 1.0, (k / 9) as f32 - 1.0).normalize();
+            let e = d.any_orthonormal_vector();
+            let ax = [d, e, d.cross(e)];
+            let mut map = vec![f32::MIN; Self::RES * Self::RES];
+            for &[a, b, c] in tris {
+                // points at most a cell apart
+                let n = ((b - a).length().max((c - a).length()).max((c - b).length()) / o.cell).ceil().max(1.0) as usize;
+                for (i, j) in (0..=n).flat_map(|i| (0..=n - i).map(move |j| (i, j))) {
+                    let p = a + (b - a) * (i as f32 / n as f32) + (c - a) * (j as f32 / n as f32);
+                    let (at, z) = o.on(&ax, p);
+                    map[at] = map[at].max(z);
+                }
+            }
+            o.maps.push((ax, map));
+        }
+        o
+    }
+    /// a point's cell in the map of `ax`, and its depth there
+    fn on(&self, ax: &[Vec3; 3], p: Vec3) -> (usize, f32) {
+        let q = p - self.mid;
+        let i = |a: Vec3| ((q.dot(a) / self.cell + 0.5 * Self::RES as f32) as usize).min(Self::RES - 1);
+        (i(ax[1]) * Self::RES + i(ax[2]), q.dot(ax[0]))
+    }
+    /// whether nothing hides p, a point of the surface, in one of the directions
+    fn shows(&self, p: Vec3) -> bool {
+        self.maps.iter().any(|(ax, map)| {
+            let (at, z) = self.on(ax, p);
+            z > map[at] - 1.25 * self.cell
+        })
+    }
+}
+
+/// The shape of a bone inside the surface of its points `own` (world space, at rest; those that show from outside),
+/// `all` the body's: the surface must stay outside, or it would shade itself. Along the points' axes, of a few lengths,
+/// widths and thicknesses the ones that hold the most.
 fn fit(own: &[Vec3], all: &[Vec3]) -> Option<PosedBone> {
+    if own.len() < 8 {
+        return None;
+    }
     let ax = axes(own);
     let e: Vec<(f32, f32)> = ax.iter().map(|a| extent(own, *a)).collect();
     let half = |k: usize| 0.5 * (e[k].1 - e[k].0);
     let pos = (0..3).map(|k| ax[k] * 0.5 * (e[k].0 + e[k].1)).sum::<Vec3>();
-    let mut r = half(2);
-    if r <= 0.0 {
-        return None;
+    let mut best: Option<(f32, PosedBone)> = None;
+    let mut d = vec![0.0; own.len()];
+    for (l, w, t) in (0..100).map(|k| (k % 5, k / 5 % 5, k / 25)) {
+        let (l, w) = (half(0) * (1.0 - 0.15 * l as f32), half(1) * (1.0 - 0.15 * w as f32));
+        let r = (half(2) * (1.0 - 0.2 * t as f32)).min(l).min(w);
+        let mut b = PosedBone { rot: Mat3::from_cols(ax[0], ax[1], ax[0].cross(ax[1])), pos, h: [l - r, w - r], r };
+        // of the bone's own points at most one in 20 lies closer than `clear`
+        for (d, p) in d.iter_mut().zip(own) {
+            *d = b.dist(*p);
+        }
+        let low = *d.select_nth_unstable_by(own.len() / 20, f32::total_cmp).1;
+        b.r += (low - clear(r)).min(0.0);
+        let size = (b.h[0] + b.r) * (b.h[1] + b.r) * b.r;
+        if b.r > 0.0 && best.is_none_or(|(s, _)| size > s) {
+            best = Some((size, b));
+        }
     }
-    let mut b = PosedBone { rot: Mat3::from_cols(ax[0], ax[1], ax[0].cross(ax[1])), pos, h: [half(0) - r, half(1) - r], r };
-    let clear = 0.1 * r + 0.002;
-    // of the bone's own points at most one in 20 lies closer than `clear`
-    let mut d: Vec<f32> = own.iter().map(|p| b.dist(*p)).collect();
-    let k = d.len() / 20;
-    let low = *d.select_nth_unstable_by(k, f32::total_cmp).1;
-    r += (low - clear).min(0.0);
-    if r <= 0.0 {
-        return None;
-    }
-    b.r = r;
+    let mut b = best?.1;
+    let (r, clear) = (b.r, clear(b.r));
     // on into the neighbouring bone, by at most 1.5 r, where the body goes on past the end: the joints close, and no
     // end comes through the skin of a bent one
     let inside = |b: &PosedBone| all.iter().filter(|p| b.dist(**p) < 0.5 * clear).count();
@@ -258,11 +318,10 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
     let step = (sm.pos.len() / 40000).max(1);
     let mut own: Vec<Vec<Vec3>> = vec![vec![]; n];
     let mut mats: Vec<Vec<u32>> = vec![vec![]; n];
-    // the triangles of each joint: centre, normal × area, material
-    let mut tris: Vec<Vec<(Vec3, Vec3, u32)>> = vec![vec![]; n];
+    // the triangles of each joint, with their material
+    let mut tris: Vec<Vec<([Vec3; 3], u32)>> = vec![vec![]; n];
     for t in &sm.tris {
-        let [a, b, c] = t.map(|i| at(i as usize));
-        tris[top(t[0] as usize)].push(((a + b + c) / 3.0, 0.5 * (b - a).cross(c - a), sm.vmat[t[0] as usize]));
+        tris[top(t[0] as usize)].push((t.map(|i| at(i as usize)), sm.vmat[t[0] as usize]));
     }
     for i in (0..sm.pos.len()).step_by(step) {
         own[top(i)].push(at(i));
@@ -327,12 +386,15 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
     groups
         .iter()
         .filter_map(|g| {
-            let all: Vec<Vec3> = g.iter().flat_map(|&j| own[j].iter().copied()).collect();
+            let outside = Outside::new(&g.iter().flat_map(|&j| tris[j].iter().map(|t| t.0)).collect::<Vec<_>>());
+            let own: Vec<Vec<Vec3>> = g.iter().map(|&j| own[j].iter().copied().filter(|p| outside.shows(*p)).collect()).collect();
+            let all: Vec<Vec3> = own.concat();
             let all: Vec<Vec3> = all.iter().step_by((all.len() / 4000).max(1)).copied().collect();
             let mut bones: Vec<Bone> = g
                 .iter()
-                .filter_map(|&joint| {
-                    let b = fit(&own[joint], &all)?;
+                .zip(&own)
+                .filter_map(|(&joint, own)| {
+                    let b = fit(own, &all)?;
                     Some(Bone { joint, frame: rest[joint].inverse() * Mat4::from_translation(b.pos) * Mat4::from_mat3(b.rot), h: b.h, r: b.r, surface: vec![], area: 0.0 })
                 })
                 .collect();
@@ -340,9 +402,10 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
             for (i, b) in bones.iter_mut().enumerate() {
                 let seen = |p: Vec3| shapes.iter().all(|s| s.dist(p) > 0.0);
                 let mut of = std::collections::BTreeMap::<u32, f32>::new();
-                for &(c, n, m) in &tris[b.joint] {
+                for &([p, q, r], m) in &tris[b.joint] {
+                    let (c, n) = ((p + q + r) / 3.0, 0.5 * (q - p).cross(r - p));
                     // (the shapes lie `clear` inside the skin: a side that looks at one from there lights nothing else)
-                    if seen(c) && seen(c + n.normalize_or_zero() * (0.25 * b.r + 0.004)) {
+                    if outside.shows(c) && seen(c) && seen(c + n.normalize_or_zero() * (0.25 * b.r + 0.004)) {
                         *of.entry(m).or_default() += n.length();
                     }
                 }
@@ -400,8 +463,8 @@ mod tests {
         }
     }
 
-    /// A hand of 30 fingers, more bones than a body holds: the smallest join the hand, whose shape then reaches as far as
-    /// they do, and their surface counts as its own, but for what its shape hides.
+    /// A hand of 30 fingers, more bones than a body holds: the smallest join the hand, which keeps a shape, and
+    /// their surface counts as its own, but for what its shape hides.
     #[test]
     fn small_ends_join_their_bone() {
         let mut sm = SkinMesh::default();
@@ -415,10 +478,23 @@ mod tests {
         let b = bodies(&sm, &rest, &parent);
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].bones.len(), MAX_BONES);
+        assert!(b[0].bones.iter().any(|b| b.joint == 0), "the hand has a shape");
         assert!((1..=7).all(|j| b[0].bones.iter().all(|b| b.joint != j)), "the shortest are the hand's");
         let sum: f32 = b[0].bones.iter().flat_map(|b| &b.surface).map(|s| s.1).sum();
         let all: f32 = sm.tris.iter().map(|t| t.map(|i| sm.pos[i as usize])).map(|[a, b, c]| 0.5 * (b - a).cross(c - a).length()).sum();
         assert!(sum < 1.001 * all && sum > 0.6 * all, "{sum} of {all}");
+    }
+
+    /// What lies inside a limb and shows from nowhere outside takes no thickness from its shape.
+    #[test]
+    fn a_core_inside_leaves_the_shape() {
+        let mut sm = SkinMesh::default();
+        tube(&mut sm, Vec3::ZERO, Vec3::Y * 0.6, 0.07, [0, 0]);
+        let plain = bodies(&sm, &[Mat4::IDENTITY], &[None]);
+        tube(&mut sm, Vec3::Y * 0.1, Vec3::Y * 0.5, 0.02, [0, 0]);
+        let cored = bodies(&sm, &[Mat4::IDENTITY], &[None]);
+        let (a, b) = (&plain[0].bones[0], &cored[0].bones[0]);
+        assert!((a.r - b.r).abs() < 1e-4 && a.r > 0.8 * 0.07, "{a:?} {b:?}");
     }
 
     /// Bones of two materials get one each: the surface's mean colour, and an emission that sends off the bone's shape

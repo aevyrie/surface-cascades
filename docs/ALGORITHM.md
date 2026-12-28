@@ -433,9 +433,11 @@ stage (`raster.wgsl` `vs_skin`), each vertex Σ wⱼ Mⱼ v with Mⱼ the joint'
 inverse bind matrix (a rigid mesh hanging from a joint, such as a helmet, is drawn with them, every vertex on that
 joint with weight 1), so the G-buffer has the exact skinned surface, and its pixels are shaded like any surface's. To
 every ray they are bodies of bones. For each joint that moves some vertices most, a rectangle grown by a radius (a
-capsule for a limb, a plate with round edges for a flat part) is fitted at load to those vertices at rest: along their
-principal axes, as thick as they are along the shortest, drawn in until it lies inside the skin (a surface point
-inside its own bone would lie in its shadow) and carried on past a joint for as long as it stays there. Joints that
+capsule for a limb, a plate with round edges for a flat part) is fitted at load to those vertices at rest that show
+from outside (`Outside`: near the front of a depth map along one of 26 directions; a core inside a shell takes no
+thickness from it): along their principal axes, of a few lengths, widths and thicknesses the ones that hold the most,
+drawn in until it lies inside the skin (a surface point inside its own bone would lie in its shadow) and carried on
+past a joint for as long as it stays there. Joints that
 hang from one another are of one body, so a mesh of several animals is several (the largest eight). A body holds at
 most 24 bones: of more, the smallest at an end join the bone they hang from, as fingers the hand. A body is one more
 mover in the clipmap: the composite takes the least distance over its bones, at the joints' poses of the frame. Shadow
