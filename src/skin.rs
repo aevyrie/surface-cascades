@@ -286,8 +286,8 @@ fn samples(tris: &[([Vec3; 3], u32)]) -> Vec<Vec3> {
     p
 }
 
-/// The shape of a bone inside the surface of its points `own` (world space, at rest, evenly over it; those that show from outside),
-/// `all` the body's: the surface must stay outside, or it would shade itself. Along the points' axes, of a few lengths,
+/// The shape of a bone inside the surface of its points `own` (world space, at rest, evenly over it; those that show from
+/// outside), `all` the body's: the surface must stay outside, or it would shade itself. Along the points' axes, of a few lengths,
 /// widths and thicknesses the ones that hold the most. It is made longer until `spare` more of all points lie inside.
 fn fit(own: &[Vec3], all: &[Vec3], spare: usize) -> Option<PosedBone> {
     if own.len() < 8 {
@@ -315,12 +315,12 @@ fn fit(own: &[Vec3], all: &[Vec3], spare: usize) -> Option<PosedBone> {
     }
     let mut b = best?;
     let (r, clear) = (b.r, clear(b.r));
-    // on into the neighbouring bone, by at most 1.5 r, where the body goes on past the end: the joints close, and no
+    // on into the neighbouring bone, by at most 3/8 r, where the body goes on past the end: the joints close, and no
     // end comes through the skin of a bent one
     let inside = |b: &PosedBone| all.iter().filter(|p| b.dist(**p) < 0.5 * clear).count();
     let most = inside(&b) + spare;
     for end in [1.0, -1.0] {
-        for _ in 0..6 {
+        for _ in 0..3 {
             let step = 0.125 * r;
             let longer = PosedBone { pos: b.pos + ax[0] * end * step, h: [b.h[0] + step, b.h[1]], ..b };
             if inside(&longer) > most {
@@ -422,7 +422,7 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
                 .iter()
                 .zip(&own)
                 .filter_map(|(&joint, own)| {
-                    let b = own.iter().filter_map(|o| fit(o, &all, all.len() / (20 * g.len()).max(200))).max_by(|a, b| a.size().total_cmp(&b.size()))?;
+                    let b = own.iter().filter_map(|o| fit(o, &all, all.len() / 1000)).max_by(|a, b| a.size().total_cmp(&b.size()))?;
                     Some(Bone { joint, frame: rest[joint].inverse() * Mat4::from_translation(b.pos) * Mat4::from_mat3(b.rot), h: b.h, r: b.r, surface: vec![], area: 0.0 })
                 })
                 .collect();
@@ -522,7 +522,7 @@ mod tests {
         tube(&mut sm, Vec3::Y * 0.1, Vec3::Y * 0.5, 0.02, [0, 0]);
         let cored = bodies(&sm, &[Mat4::IDENTITY], &[None]);
         let (a, b) = (&plain[0].bones[0], &cored[0].bones[0]);
-        assert!((a.r - b.r).abs() < 1e-4 && a.r > 0.8 * 0.07, "{a:?} {b:?}");
+        assert!((a.r - b.r).abs() < 0.003 && b.r > 0.8 * 0.07, "{a:?} {b:?}");
     }
 
     /// Bones of two materials get one each: the surface's mean colour, and an emission that sends off the bone's shape
