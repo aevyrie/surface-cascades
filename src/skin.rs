@@ -264,10 +264,32 @@ impl Outside {
     }
 }
 
-/// The shape of a bone inside the surface of its points `own` (world space, at rest; those that show from outside),
+/// Points spread evenly over a surface (its vertices crowd where it bends).
+fn samples(tris: &[([Vec3; 3], u32)]) -> Vec<Vec3> {
+    const N: usize = 1500;
+    let area = |t: &[Vec3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).length();
+    let all: f64 = tris.iter().map(|t| area(&t.0) as f64).sum();
+    let (mut k, mut upto) = (0, tris.first().map_or(0.0, |t| area(&t.0) as f64));
+    let mut p = Vec::with_capacity(N);
+    for i in 0..if all > 0.0 { N } else { 0 } {
+        while upto < (i as f64 + 0.5) / N as f64 * all && k + 1 < tris.len() {
+            k += 1;
+            upto += area(&tris[k].0) as f64;
+        }
+        let (mut u, mut v) = ((i as f64 * 0.754_877_666).fract() as f32, (i as f64 * 0.569_840_291).fract() as f32);
+        if u + v > 1.0 {
+            (u, v) = (1.0 - u, 1.0 - v);
+        }
+        let [a, b, c] = tris[k].0;
+        p.push(a + (b - a) * u + (c - a) * v);
+    }
+    p
+}
+
+/// The shape of a bone inside the surface of its points `own` (world space, at rest, evenly over it; those that show from outside),
 /// `all` the body's: the surface must stay outside, or it would shade itself. Along the points' axes, of a few lengths,
-/// widths and thicknesses the ones that hold the most.
-fn fit(own: &[Vec3], all: &[Vec3]) -> Option<PosedBone> {
+/// widths and thicknesses the ones that hold the most. It is made longer until `spare` more of all points lie inside.
+fn fit(own: &[Vec3], all: &[Vec3], spare: usize) -> Option<PosedBone> {
     if own.len() < 8 {
         return None;
     }
@@ -296,7 +318,7 @@ fn fit(own: &[Vec3], all: &[Vec3]) -> Option<PosedBone> {
     // on into the neighbouring bone, by at most 1.5 r, where the body goes on past the end: the joints close, and no
     // end comes through the skin of a bent one
     let inside = |b: &PosedBone| all.iter().filter(|p| b.dist(**p) < 0.5 * clear).count();
-    let most = inside(&b) + all.len() / 200;
+    let most = inside(&b) + spare;
     for end in [1.0, -1.0] {
         for _ in 0..6 {
             let step = 0.125 * r;
@@ -317,7 +339,7 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
     let n = rest.len();
     let at = |i: usize| (0..4).map(|k| rest[sm.joints[i][k] as usize].transform_point3(sm.pos[i]) * sm.weights[i][k]).sum::<Vec3>();
     let top = |i: usize| sm.joints[i][(0..4).max_by(|&a, &b| sm.weights[i][a].total_cmp(&sm.weights[i][b])).unwrap()] as usize;
-    // the vertices of each joint (a few thousand say enough of a shape)
+    // the vertices of each joint (a few thousand say enough of its size and material)
     let step = (sm.pos.len() / 40000).max(1);
     let mut own: Vec<Vec<Vec3>> = vec![vec![]; n];
     let mut mats: Vec<Vec<u32>> = vec![vec![]; n];
@@ -370,7 +392,7 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
         groups.truncate(MAX_BODIES);
     }
     // more bones than a body holds: the smallest ends join the bone they hang from (fingers the hand)
-    let alone: Vec<usize> = own.iter().map(|p| p.len()).collect();
+    let alone: Vec<usize> = tris.iter().map(|t| t.len()).collect();
     for g in &mut groups {
         let over = |g: &[usize], j: usize| std::iter::successors(parent[j], |&p| parent[p]).find(|p| g.contains(p));
         while g.len() > MAX_BONES {
@@ -391,16 +413,16 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
         .iter()
         .filter_map(|g| {
             let outside = Outside::new(&g.iter().flat_map(|&j| tris[j].iter().map(|t| t.0)).collect::<Vec<_>>());
-            let seen = |p: &[Vec3]| -> Vec<Vec3> { p.iter().copied().filter(|p| outside.shows(*p)).collect() };
-            // (the joint's own points without those of the ends that joined it, too)
-            let own: Vec<[Vec<Vec3>; 2]> = g.iter().map(|&j| [seen(&own[j]), seen(&own[j][..alone[j]])]).collect();
+            let seen = |t: &[([Vec3; 3], u32)]| -> Vec<Vec3> { samples(t).into_iter().filter(|p| outside.shows(*p)).collect() };
+            // (the joint's own surface without that of the ends that joined it, too)
+            let own: Vec<[Vec<Vec3>; 2]> = g.iter().map(|&j| [seen(&tris[j]), seen(&tris[j][..alone[j]])]).collect();
             let all: Vec<Vec3> = own.iter().flat_map(|o| o[0].iter().copied()).collect();
             let all: Vec<Vec3> = all.iter().step_by((all.len() / 4000).max(1)).copied().collect();
             let mut bones: Vec<Bone> = g
                 .iter()
                 .zip(&own)
                 .filter_map(|(&joint, own)| {
-                    let b = own.iter().filter_map(|o| fit(o, &all)).max_by(|a, b| a.size().total_cmp(&b.size()))?;
+                    let b = own.iter().filter_map(|o| fit(o, &all, all.len() / (20 * g.len()).max(200))).max_by(|a, b| a.size().total_cmp(&b.size()))?;
                     Some(Bone { joint, frame: rest[joint].inverse() * Mat4::from_translation(b.pos) * Mat4::from_mat3(b.rot), h: b.h, r: b.r, surface: vec![], area: 0.0 })
                 })
                 .collect();

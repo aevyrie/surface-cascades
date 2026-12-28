@@ -430,20 +430,19 @@ out, the other rays read them as the spheres they are.
 
 **Skinned meshes** (glTF skins, `skin.rs`) are drawn from their own triangles: the raster pass skins them in the vertex
 stage (`raster.wgsl` `vs_skin`), each vertex Σ wⱼ Mⱼ v with Mⱼ the joint's world transform from the animation times its
-inverse bind matrix (a rigid mesh hanging from a joint, such as a helmet, is drawn with them, every vertex on that
-joint with weight 1), so the G-buffer has the exact skinned surface, and its pixels are shaded like any surface's. To
-every ray they are bodies of bones. For each joint that moves some vertices most, a rectangle grown by a radius (a
-capsule for a limb, a plate with round edges for a flat part) is fitted at load to those vertices at rest that show
-from outside (`Outside`: near the front of a depth map along one of 26 directions; a core inside a shell takes no
-thickness from it): along their principal axes, of a few lengths, widths and thicknesses the ones that hold the most,
-drawn in until it lies inside the skin (a surface point inside its own bone would lie in its shadow) and carried on
-past a joint for as long as it stays there. Joints that
-hang from one another are of one body, so a mesh of several animals is several (the largest eight). A body holds at
-most 24 bones: of more, the smallest at an end join the bone they hang from, as fingers the hand (whose shape
-is the larger of the fits with and without them). A body is one more
-mover in the clipmap: the composite takes the least distance over its bones, at the joints' poses of the frame. Shadow
-rays, the near trace, probe rays and reflections meet it there; a hit has the material of most of its vertices, or, on a
-body of several materials, one of the bone's own (`skin.rs` `materials`): the area mean of its surface's colours, and an
+inverse bind matrix (a rigid mesh hanging from a joint, such as a helmet, is drawn with them, every vertex on that joint
+with weight 1), so the G-buffer has the exact skinned surface, and its pixels are shaded like any surface's. To every
+ray they are bodies of bones. For each joint that moves some vertices most, a rectangle grown by a radius (a capsule for
+a limb, a plate with round edges for a flat part) is fitted at load to points spread evenly over their surface at rest
+that show from outside (`Outside`: near the front of a depth map along one of 26 directions; a core inside a shell takes
+no thickness from it): along their principal axes, of a few lengths, widths and thicknesses the ones that hold the most,
+drawn in until it lies inside the skin (a surface point inside its own bone would lie in its shadow) and carried on past
+a joint for as long as it stays there. Joints that hang from one another are of one body, so a mesh of several animals
+is several (the largest eight). A body holds at most 24 bones: of more, the smallest at an end join the bone they hang
+from, as fingers the hand (whose shape is the larger of the fits with and without them). A body is one more mover in the
+clipmap: the composite takes the least distance over its bones, at the joints' poses of the frame. Shadow rays, the near
+trace, probe rays and reflections meet it there; a hit has the material of most of its vertices, or, on a body of
+several materials, one of the bone's own (`skin.rs` `materials`): the area mean of its surface's colours, and an
 emission that sends off the bone's shape the power of the surface's glowing parts, so a coloured limb tints what it is
 near and a glowing strip lights it as the whole limb would. A hit reads the world's probes, their irradiance and their
 shadow factors. When it moves, the shadow factors it reaches update at once, and probes meet it in their turns: a body's
