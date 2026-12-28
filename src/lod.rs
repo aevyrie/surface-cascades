@@ -508,6 +508,13 @@ pub struct LodWork {
     pub list: Vec<u32>,
 }
 
+impl LodWork {
+    /// No updates, for n level entries: what a frame runs before the first list is there.
+    pub fn none(n: usize) -> Self {
+        Self { seg: vec![(0, 0); n], sub: vec![(0, 0); n], dirs: vec![(0, 0, 0); n], wake: vec![0; n], ..Default::default() }
+    }
+}
+
 /// Active-set and list loops pass a checkpoint every this many probes.
 const STEP: usize = 2048;
 /// `mark_moved`'s, whose probes take longer
@@ -1421,6 +1428,22 @@ pub mod tests {
             // (the wake lists take what the sweep can't: at most all their slices)
             assert!(w.work <= b && w.work + 32 > b, "frame {f}: {w:?}");
         }
+    }
+
+    /// The work of a frame without a list has what a list's has per level entry (the solver indexes it by entry), all of it
+    /// empty.
+    #[test]
+    fn no_list_still_covers_every_entry() {
+        let listed = now(two_levels().schedule(true, &[0, 10], None, &Pace::free()));
+        let none = LodWork::none(2);
+        // (every field by name: one added per entry has to be looked at here)
+        let per_entry = |w: &LodWork| {
+            let LodWork { texels: _, work: _, wake, stamp: _, seg, sub, dirs, irr: _, near: _, near_irr: _, list: _ } = w;
+            [wake.len(), seg.len(), sub.len(), dirs.len()]
+        };
+        assert_eq!((per_entry(&listed), per_entry(&none)), ([2; 4], [2; 4]));
+        assert!(none.list.is_empty() && (none.texels, none.work, none.irr, none.near, none.near_irr) == (0, 0, (0, 0), (0, 0), 0));
+        assert!(none.seg.iter().chain(&none.sub).all(|s| s.1 == 0) && none.dirs.iter().all(|d| d.1 == 0) && none.wake.iter().all(|&w| w == 0));
     }
 
     /// Probes in new cells run whatever the budget, marked fresh; probes only newly in range wait for it.

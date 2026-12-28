@@ -1467,7 +1467,7 @@ impl Solver {
         let run = self.at.checked_rem(n);
         let mut w = match run {
             Some(k) => std::mem::take(&mut self.batch.lists[k]),
-            None => crate::lod::LodWork { seg: vec![(0, 0); nl], sub: vec![(0, 0); nl], dirs: vec![(0, 0, 0); nl], wake: vec![0; nl], ..Default::default() },
+            None => crate::lod::LodWork::none(nl),
         };
         if again {
             // (its new cells hold their light by now)
