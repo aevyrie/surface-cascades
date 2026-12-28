@@ -1,8 +1,0 @@
-Knight, from KayKit - Character Pack: Adventurers
-by Kay Lousberg (https://kaylousberg.com)
-source: https://github.com/KayKit-Game-Assets/KayKit-Character-Pack-Adventures-1.0
-licence: Creative Commons Zero (CC0 1.0), https://creativecommons.org/publicdomain/zero/1.0/
-
-Knight.glb is the file as distributed: the figure, its helmet and cape, seven swords and shields, and 76 animation
-clips. tools/scenes/character.py puts the figure into assets/scenes/character.glb with its helmet, cape, one sword, one
-shield and the clip Walking_A; meshes, materials and texture unchanged, scaled as a whole.

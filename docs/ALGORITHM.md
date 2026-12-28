@@ -436,13 +436,17 @@ every ray they are bodies of bones. For each joint that moves some vertices most
 capsule for a limb, a plate with round edges for a flat part) is fitted at load to those vertices at rest: along their
 principal axes, as thick as they are along the shortest, drawn in until it lies inside the skin (a surface point
 inside its own bone would lie in its shadow) and carried on past a joint for as long as it stays there. Joints that
-hang from one another are of one body, so a mesh of several animals is several (the largest eight). A body is one more
+hang from one another are of one body, so a mesh of several animals is several (the largest eight). A body holds at
+most 24 bones: of more, the smallest at an end join the bone they hang from, as fingers the hand. A body is one more
 mover in the clipmap: the composite takes the least distance over its bones, at the joints' poses of the frame. Shadow
-rays, the near trace, probe rays and reflections meet it there; a hit has the material of most of its vertices and reads
-the world's probes, their irradiance and their shadow factors. When it moves, the shadow factors it reaches update at
-once, and probes meet it in their turns: a body's many poses would double the search for the rays that
-reach a moving object (`mark_moved`), and every other mover's light would wait for it. A lookup skips a probe that a
-body holds in this frame (`body_holds`), whatever the probe's last update said.
+rays, the near trace, probe rays and reflections meet it there; a hit has the material of most of its vertices, or, on a
+body of several materials, one of the bone's own (`skin.rs` `materials`): the area mean of its surface's colours, and an
+emission that sends off the bone's shape the power of the surface's glowing parts, so a coloured limb tints what it is
+near and a glowing strip lights it as the whole limb would. A hit reads the world's probes, their irradiance and their
+shadow factors. When it moves, the shadow factors it reaches update at once, and probes meet it in their turns: a body's
+many poses would double the search for the rays that reach a moving object (`mark_moved`), and every other mover's light
+would wait for it. A lookup skips a probe that a body holds in this frame (`body_holds`), whatever the probe's last
+update said.
 
 - **E12, bones for skins.** The rays meet the bones, a little inside the skin and without its detail: a shadow is
   narrower by about a tenth of the limb, and creases, fingers and cloth that no joint moves have no shadow of their

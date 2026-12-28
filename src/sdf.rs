@@ -409,21 +409,29 @@ impl ClipPlan {
             mv.len(),
             t0.elapsed().as_secs_f64() * 1e3
         );
+        let (mut bodies, mut mesh_mats) = (crate::scenes::gltf_scene::skin_bodies(), self.mesh_mats);
+        crate::skin::materials(&mut bodies, &mut mesh_mats);
+        for b in bodies.iter().filter(|b| b.own_mats) {
+            let sum = |f: &dyn Fn(usize, &crate::skin::Bone) -> f32| b.bones.iter().enumerate().map(|(i, x)| f(i, x)).sum::<f32>();
+            let skin = sum(&|_, x| x.surface.iter().map(|s| s.1 * mesh_mats[s.0 as usize][5]).sum());
+            let shape = sum(&|i, x| x.area * mesh_mats[b.bone_mat(i) as usize][5]);
+            println!("skin: a body's {} bones have their own materials; seen surface {:.3} m2, shapes {:.3} m2; green emission x area: surface {skin:.4}, shapes {shape:.4}", b.bones.len(), sum(&|_, x| x.surface.iter().map(|s| s.1).sum()), sum(&|_, x| x.area));
+        }
         // the brick pool holds a material id in 8 bits, 0 for none (clipmap.rs, clip_composite.wgsl)
-        assert!(self.mesh_mats.len() <= 255, "{} materials: the clipmap's slots hold at most 255", self.mesh_mats.len());
+        assert!(mesh_mats.len() <= 255, "{} materials: the clipmap's slots hold at most 255", mesh_mats.len());
         let mover_sdfs = mover_sdfs(&lib, &mv);
         let mut sdf = Geometry::field(Box::new(move |p| cpu.eval(p)));
         sdf.mesh = self.surface;
         SdfProvider {
             wgsl: "sdf_clip.wgsl",
             sdf,
-            mesh_mats: self.mesh_mats,
+            mesh_mats,
             raster: self.raster,
             fields: Some(FieldsInit {
                 lib,
                 clip: Some(ClipCfg { h0, levels: nl, movers_in_clip: self.movers_in_clip, cam0: self.cam0, world, cap_mb: self.clip_mb }),
                 movers: mv.into_iter().map(|m| m.0).collect(),
-                bodies: crate::scenes::gltf_scene::skin_bodies(),
+                bodies,
                 first: None,
             }),
             mover_sdfs,

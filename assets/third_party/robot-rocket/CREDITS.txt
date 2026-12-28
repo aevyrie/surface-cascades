@@ -1,0 +1,13 @@
+Robot RoCKet
+by TeKen_art30 (https://sketchfab.com/ken_art30)
+source: https://sketchfab.com/3d-models/robot-rocket-f04d70f5a38943098da45f76e7ebb238
+licence: Creative Commons Attribution 4.0 International (CC BY 4.0), https://creativecommons.org/licenses/by/4.0/
+
+This work is based on "Robot RoCKet" (https://sketchfab.com/3d-models/robot-rocket-f04d70f5a38943098da45f76e7ebb238)
+by TeKen_art30 (https://sketchfab.com/ken_art30) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
+
+Changes: robot.glb is a modified version of the file downloaded from Sketchfab, made by tools/scenes/robot_simplify.py:
+the mesh simplified from 548,212 to 60,000 triangles, its normals taken from the original surface, unused bones, texture
+coordinates and constant scale keys removed. tools/scenes/character.py scales him, places him in
+assets/scenes/character.glb and (by tools/scenes/zoo.py) assets/scenes/zoo.glb, and resamples his animation. The
+original file is not included here.

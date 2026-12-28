@@ -55,14 +55,53 @@ pub struct Bone {
     pub frame: Mat4,
     pub h: [f32; 2],
     pub r: f32,
+    /// at rest, of the surface it stands for each material's area that no shape hides (a shell inside the body, a
+    /// panel's inner side), and of its own shape the area outside the others
+    pub surface: Vec<(u32, f32)>,
+    pub area: f32,
 }
 
 /// The bones of a part of the skinned meshes that hangs together (a mesh may hold several animals).
 #[derive(Clone, Debug)]
 pub struct Body {
     pub bones: Vec<Bone>,
-    /// the material of most of its vertices
+    /// the material of most of its vertices, or the first of its bones' own (`materials`), one for each in their order
     pub mat: u32,
+    pub own_mats: bool,
+}
+
+impl Body {
+    pub fn bone_mat(&self, bone: usize) -> u32 {
+        self.mat + if self.own_mats { bone as u32 } else { 0 }
+    }
+}
+
+/// The clipmap's slots hold ids below this.
+const MAX_MATS: usize = 255;
+
+/// Gives the bones of a body of several materials one each, added to the scene's `mats` ((albedo, roughness, emission,
+/// metalness) rows): the mean of its surface's, area-weighted, and an emission that sends off its shape what the
+/// surface's glowing parts send. A body for which the table has no room keeps the material of most of its vertices.
+pub fn materials(bodies: &mut [Body], mats: &mut Vec<[f32; 8]>) {
+    let scene = mats.len();
+    for b in bodies {
+        for x in b.bones.iter_mut().filter(|x| x.surface.is_empty()) {
+            x.surface.push((b.mat, 1.0));
+        }
+        let one = b.bones.iter().all(|x| x.surface.iter().all(|s| s.0 == b.mat));
+        if one || mats.len() + b.bones.len() > MAX_MATS || b.bones.iter().any(|x| x.surface.iter().any(|s| s.0 as usize >= scene)) {
+            continue;
+        }
+        let first = mats.len() as u32;
+        for x in &b.bones {
+            let all = x.surface.iter().map(|s| s.1).sum::<f32>().max(1e-12);
+            mats.push(std::array::from_fn(|k| {
+                let sum: f32 = x.surface.iter().map(|&(m, a)| mats[m as usize][k] * a).sum();
+                sum / if (4..7).contains(&k) { x.area.max(0.05 * all) } else { all }
+            }));
+        }
+        (b.mat, b.own_mats) = (first, true);
+    }
 }
 
 /// A bone at a frame's pose (its scale taken into h and r).
@@ -79,6 +118,27 @@ impl PosedBone {
     fn dist(&self, p: Vec3) -> f32 {
         let q = self.rot.transpose() * (p - self.pos);
         Vec3::new((q.x.abs() - self.h[0]).max(0.0), (q.y.abs() - self.h[1]).max(0.0), q.z).length() - self.r
+    }
+    /// points spread over its surface, each with the area it stands for
+    fn spread(&self) -> Vec<(Vec3, f32)> {
+        const N: usize = 12;
+        let ([a, b], r, pi) = (self.h, self.r, std::f32::consts::PI);
+        let mid = |i: usize| (i as f32 + 0.5) / N as f32;
+        let mut p = vec![];
+        for (i, j) in (0..N * N).map(|k| (k / N, k % N)) {
+            let (u, v) = (2.0 * mid(i) - 1.0, 2.0 * mid(j) - 1.0);
+            let (s, c) = (pi * (mid(j) - 0.5)).sin_cos();
+            for side in [1.0, -1.0] {
+                p.push((Vec3::new(u * a, v * b, side * r), 4.0 * a * b / (N * N) as f32));
+                p.push((Vec3::new(u * a, side * (b + c * r), s * r), 2.0 * a * pi * r / (N * N) as f32));
+                p.push((Vec3::new(side * (a + c * r), u * b, s * r), 2.0 * b * pi * r / (N * N) as f32));
+            }
+            // (a sphere's four quarters, one at each corner)
+            let (z, (s, c)) = (u, (2.0 * pi * mid(j)).sin_cos());
+            let w = (1.0 - z * z).sqrt();
+            p.push((Vec3::new(a.copysign(c) + c * w * r, b.copysign(s) + s * w * r, z * r), 4.0 * pi * r * r / (N * N) as f32));
+        }
+        p.iter().map(|&(q, w)| (self.pos + self.rot * q, w)).collect()
     }
     /// its world box
     pub fn bounds(&self) -> (Vec3, Vec3) {
@@ -198,6 +258,12 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
     let step = (sm.pos.len() / 40000).max(1);
     let mut own: Vec<Vec<Vec3>> = vec![vec![]; n];
     let mut mats: Vec<Vec<u32>> = vec![vec![]; n];
+    // the triangles of each joint: centre, normal × area, material
+    let mut tris: Vec<Vec<(Vec3, Vec3, u32)>> = vec![vec![]; n];
+    for t in &sm.tris {
+        let [a, b, c] = t.map(|i| at(i as usize));
+        tris[top(t[0] as usize)].push(((a + b + c) / 3.0, 0.5 * (b - a).cross(c - a), sm.vmat[t[0] as usize]));
+    }
     for i in (0..sm.pos.len()).step_by(step) {
         own[top(i)].push(at(i));
         mats[top(i)].push(sm.vmat[i]);
@@ -241,6 +307,23 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
         groups.sort_by(|a, b| size(b).total_cmp(&size(a)));
         groups.truncate(MAX_BODIES);
     }
+    // more bones than a body holds: the smallest ends join the bone they hang from (fingers the hand)
+    for g in &mut groups {
+        let over = |g: &[usize], j: usize| std::iter::successors(parent[j], |&p| parent[p]).find(|p| g.contains(p));
+        while g.len() > MAX_BONES {
+            let ends = g.iter().filter_map(|&j| Some((j, over(g, j)?))).filter(|&(j, _)| g.iter().all(|&k| over(g, k) != Some(j)));
+            let size = |j: usize| {
+                let (lo, hi) = own[j].iter().fold((Vec3::MAX, Vec3::MIN), |(l, h), p| (l.min(*p), h.max(*p)));
+                (hi - lo).length()
+            };
+            let Some((j, to)) = ends.min_by(|a, b| size(a.0).total_cmp(&size(b.0))) else { break };
+            let (p, m, s) = (std::mem::take(&mut own[j]), std::mem::take(&mut mats[j]), std::mem::take(&mut tris[j]));
+            own[to].extend(p);
+            mats[to].extend(m);
+            tris[to].extend(s);
+            g.retain(|&k| k != j);
+        }
+    }
     groups
         .iter()
         .filter_map(|g| {
@@ -250,9 +333,23 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
                 .iter()
                 .filter_map(|&joint| {
                     let b = fit(&own[joint], &all)?;
-                    Some(Bone { joint, frame: rest[joint].inverse() * Mat4::from_translation(b.pos) * Mat4::from_mat3(b.rot), h: b.h, r: b.r })
+                    Some(Bone { joint, frame: rest[joint].inverse() * Mat4::from_translation(b.pos) * Mat4::from_mat3(b.rot), h: b.h, r: b.r, surface: vec![], area: 0.0 })
                 })
                 .collect();
+            let shapes: Vec<PosedBone> = bones.iter().map(|b| PosedBone { rot: Mat3::from_mat4(rest[b.joint] * b.frame), pos: (rest[b.joint] * b.frame).w_axis.truncate(), h: b.h, r: b.r }).collect();
+            for (i, b) in bones.iter_mut().enumerate() {
+                let seen = |p: Vec3| shapes.iter().all(|s| s.dist(p) > 0.0);
+                let mut of = std::collections::BTreeMap::<u32, f32>::new();
+                for &(c, n, m) in &tris[b.joint] {
+                    // (the shapes lie `clear` inside the skin: a side that looks at one from there lights nothing else)
+                    if seen(c) && seen(c + n.normalize_or_zero() * (0.25 * b.r + 0.004)) {
+                        *of.entry(m).or_default() += n.length();
+                    }
+                }
+                b.surface = of.into_iter().collect();
+                let out = |p: Vec3| shapes.iter().enumerate().all(|(k, s)| k == i || s.dist(p) > 0.0);
+                b.area = shapes[i].spread().iter().filter(|(p, _)| out(*p)).map(|p| p.1).sum();
+            }
             // (sizes in the joints' own units: `Bone::at` scales them back)
             for b in &mut bones {
                 let s = (rest[b.joint] * b.frame).determinant().abs().cbrt();
@@ -264,7 +361,7 @@ pub fn bodies(sm: &SkinMesh, rest: &[Mat4], parent: &[Option<usize>]) -> Vec<Bod
             let mut m: Vec<u32> = g.iter().flat_map(|&j| mats[j].iter().copied()).collect();
             m.sort_unstable();
             let mat = m.chunk_by(|a, b| a == b).max_by_key(|c| c.len())?[0];
-            (!bones.is_empty()).then_some(Body { bones, mat })
+            (!bones.is_empty()).then_some(Body { bones, mat, own_mats: false })
         })
         .collect()
 }
@@ -301,6 +398,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A hand of 30 fingers, more bones than a body holds: the smallest join the hand, whose shape then reaches as far as
+    /// they do, and their surface counts as its own, but for what its shape hides.
+    #[test]
+    fn small_ends_join_their_bone() {
+        let mut sm = SkinMesh::default();
+        tube(&mut sm, Vec3::ZERO, Vec3::X * 0.4, 0.05, [0, 0]);
+        for i in 0..30u16 {
+            let (a, l) = (Vec3::X * (0.4 * i as f32 / 29.0), 0.1 + 0.004 * i as f32);
+            tube(&mut sm, a, a + Vec3::Y * l, 0.02, [i + 1, i + 1]);
+        }
+        let rest = vec![Mat4::IDENTITY; 31];
+        let parent: Vec<Option<usize>> = (0..31).map(|i| (i > 0).then_some(0)).collect();
+        let b = bodies(&sm, &rest, &parent);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].bones.len(), MAX_BONES);
+        assert!((1..=7).all(|j| b[0].bones.iter().all(|b| b.joint != j)), "the shortest are the hand's");
+        let sum: f32 = b[0].bones.iter().flat_map(|b| &b.surface).map(|s| s.1).sum();
+        let all: f32 = sm.tris.iter().map(|t| t.map(|i| sm.pos[i as usize])).map(|[a, b, c]| 0.5 * (b - a).cross(c - a).length()).sum();
+        assert!(sum < 1.001 * all && sum > 0.6 * all, "{sum} of {all}");
+    }
+
+    /// Bones of two materials get one each: the surface's mean colour, and an emission that sends off the bone's shape
+    /// what the glowing part sends. A body of one material keeps it, and so does one that the table has no room for.
+    #[test]
+    fn bones_carry_their_surfaces_colour_and_glow() {
+        let mut sm = SkinMesh::default();
+        tube(&mut sm, Vec3::ZERO, Vec3::Y, 0.07, [0, 1]);
+        for i in 0..sm.pos.len() {
+            sm.vmat[i] = if sm.pos[i].y > 0.6 { 1 } else { 0 };
+        }
+        let rest = [Mat4::IDENTITY; 2];
+        let new = || bodies(&sm, &rest, &[None, Some(0)]);
+        let scene = vec![[1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.5, 2.0, 4.0, 6.0, 0.0]];
+        let (mut b, mut mats) = (new(), scene.clone());
+        materials(&mut b, &mut mats);
+        assert_eq!((b.len(), mats.len()), (1, 2 + b[0].bones.len()));
+        let glow: f32 = sm.tris.iter().filter(|t| sm.vmat[t[0] as usize] == 1).map(|t| t.map(|i| sm.pos[i as usize])).map(|[a, b, c]| 0.5 * (b - a).cross(c - a).length()).sum();
+        let sent: f32 = b[0].bones.iter().enumerate().map(|(i, x)| mats[b[0].bone_mat(i) as usize][5] * x.area).sum();
+        assert!((sent / (4.0 * glow) - 1.0).abs() < 1e-3, "{sent} of {}", 4.0 * glow);
+        for i in 0..b[0].bones.len() {
+            let m = mats[b[0].bone_mat(i) as usize];
+            assert!((m[0] + m[2] - 1.0).abs() < 1e-4 && (m[3] - 0.5).abs() < 1e-4, "{m:?}");
+        }
+        let (mut b, mut full) = (new(), vec![scene[0]; MAX_MATS - 1]);
+        materials(&mut b, &mut full);
+        assert!(full.len() == MAX_MATS - 1 && !b[0].own_mats && b[0].bone_mat(1) == b[0].mat);
     }
 
     /// Two limbs of two bones each, neither hanging from the other: two bodies whose shapes lie inside the surface at

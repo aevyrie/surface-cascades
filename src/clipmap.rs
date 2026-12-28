@@ -917,7 +917,7 @@ impl FieldGpu {
             }
             let b = at.unwrap();
             self.uni.mv[5 * (n_mv + k) + 3] = [b.c[0], b.c[1], b.c[2], b.r];
-            self.uni.mv[5 * (n_mv + k) + 4] = [0.0, body.mat as f32, 0.0, if track { step } else { 0.0 }];
+            self.uni.mv[5 * (n_mv + k) + 4] = [if body.own_mats { body.bones.len() as f32 - 1.0 } else { 0.0 }, body.mat as f32, 0.0, if track { step } else { 0.0 }];
         }
         if moved[..n_mv].contains(&true) {
             queue.write_buffer(&self.data, 0, bytemuck::cast_slice(&self.inst_data));
@@ -975,7 +975,7 @@ impl FieldGpu {
                 clip.bones.clear();
                 for ((body, now, at), &moved) in self.bodies.iter().zip(&moved[n_mv..]) {
                     let (inst, n) = bones(clip.bones.len(), now.len());
-                    clip.bones.extend(now.iter().map(|b| b.rows(body.mat)));
+                    clip.bones.extend(now.iter().enumerate().map(|(i, b)| b.rows(body.bone_mat(i))));
                     rigid.push(at.map(|at| Rigid { inst, n, at, moved }));
                 }
                 let lv: Vec<(f32, IVec3)> = clip.levels.iter().map(|l| (l.h, l.o)).collect();

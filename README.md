@@ -246,10 +246,12 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   sun, built from an instanced kit, with human-scale pieces (bench, steps, door and window recesses, bollards,
   railing, sign, car) as separate meshes; cameras `street`, `alley`, `courtyard`, `rooftop` (qgate views `city-*`)
   and `fly`, an animated fly-through from the street to the rooftop for benchmarking.
-  `assets/scenes/character.glb` (`tools/scenes/character.py`) is the test room with a skinned character walking in
-  place: the Knight of KayKit's Adventurers pack by Kay Lousberg (<https://kaylousberg.com>, CC0; the file in
-  `assets/third_party/kaykit-adventurers/`), six meshes on one 41-joint skin, with helmet, cape, sword and shield as
-  rigid meshes on its bones.
+  `assets/scenes/character.glb` (`tools/scenes/character.py`) is the test room with a skinned character who waves,
+  crouches and jumps: "Robot RoCKet" by TeKen_art30
+  (<https://sketchfab.com/3d-models/robot-rocket-f04d70f5a38943098da45f76e7ebb238>, [CC BY
+  4.0](https://creativecommons.org/licenses/by/4.0/)), changed: the mesh simplified to 60,000 triangles and unused
+  bones removed (`tools/scenes/robot_simplify.py`; the result and its `CREDITS.txt` are in
+  `assets/third_party/robot-rocket/`), scaled and placed in the scene. One mesh of four materials on 72 joints.
   `tools/bevy-baseline` (a separate crate: `cargo run --release --manifest-path tools/bevy-baseline/Cargo.toml --
   <glb> <camera> <time_ms> <out.f32>`) renders the same glb as stock Bevy 3D would (StandardMaterial, shadowed
   punctual lights, no ambient or GI): an approximation for comparison. Each sphere light gets a point light of the
@@ -408,7 +410,8 @@ the glTF scene `<name>` (the dioramas' `night`), and the plain path its default 
   - **2.5 Emissive surfaces**: a small bright emissive panel (not a tagged light) in a dark bay.
   - **2.6 Cove**: a 0.9-albedo bay lit only by the ceiling's bounce from a light behind a lip.
   - **3.1 Movers**: a sliding door and a sphere light circling a pillar.
-  - **3.2 Skinned character**: `character.py`'s Knight walking in place on a plinth, side on to the portal.
+  - **3.2 Skinned character**: `character.py`'s robot ("Robot RoCKet" by TeKen_art30, CC BY 4.0, changed: see
+    `character.glb` above) waving, crouching and jumping on a plinth.
 
 `furnace` (`src/scenes/furnace.rs`, analytic) is the white furnace test for `tools/qgate.py` and `tools/invariants.py`;
 it is not in the menu. Animation: `light` (L) off holds the rest pose; `freeze` / `--freeze-time ms` (Z) pauses or

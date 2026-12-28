@@ -10,7 +10,7 @@ dominates it.
   1 Geometry   1.1 Concave corners, 1.2 Contact, 1.3 Convex edges, 1.4 Thin walls, 1.5 Fine detail
   2 Light      2.1 Colour bleeding, 2.2 Penumbrae, 2.3 Sun and sky, 2.4 Glossy and metal, 2.5 Emissive surfaces, 2.6 Cove
   3 Motion     3.1 Movers (gi-showcase's leak room: a sliding door between a sunlit red-floored room and a dim room lit
-               only by its bounce), 3.2 Skinned character (character.py's Knight, walking on a plinth), 3.3 Gallery (the
+               only by its bounce), 3.2 Skinned character (character.py's robot, on a plinth), 3.3 Gallery (the
                gallery condensed: metal sculptures, coloured sphere lights and an emissive cube moving, skylight
                strips, a semi-polished floor), 3.4 Moving bounce (gi-showcase's reflector room: a sunbeam through a
                roof slot on a turning orange card)
@@ -21,7 +21,7 @@ cascades only: 2.5's panel, the hall panels, and 3.3's lime sphere, orange cube 
 2.3, 3.1 and 3.4 only, through 2.3's and 3.1's windows and 3.4's roof slot; the outer faces of the block are black.
 The level-0 probe spacing is 0.125 m (scene extras "probe_spacing"), so every occluder is at least min_thickness() of
 it, 0.16 m, thick; 1.4's partition and 3.4's card are exactly that thick, and 1.5's slats, steps and railing are
-deliberately finer (the case it tests), as are 3.2's character's limbs and cape (a third-party model;
+deliberately finer (the case it tests), as are 3.2's character's panels and fingers (a third-party model;
 free-standing, they enclose no light). Probe volumes cover the hall, the bays, the portals, 2.3's
 and 3.1's windows and 3.4's slot.
 
@@ -353,11 +353,11 @@ dz = b.z(MOV_D) - b.s * (.13 + .01)
 S.key_path(door, lambda t: (b.xc + 1.2 * (1 - hold_ramp(t / 1000, 3.0, 2.0)), 1.05, dz), FLY_T, step_frames=5)
 S.sphere("mover_sphere", (b.x0 + .7, .4, b.z(1.2)), .4, white, subdiv=4)
 
-# ---- 3.2 skinned character: walking in place on a plinth, side on to the portal
+# ---- 3.2 skinned character: on a plinth, facing the portal
 b = B["character"]
 sphere_light("light_3.2", (b.xc + 1.0, 3.0, b.z(1.2)), .1, 30.0)
 S.cylinder("character_plinth", (b.xc, 0, b.zc), (b.xc, .1, b.zc), .6, grey_floor)
-character.figure((b.xc, .1, b.zc), math.radians(90))
+character.figure((b.xc, .1, b.zc), 0 if b.s < 0 else math.pi)
 
 # ---- 3.3 gallery: metal sculptures on pedestals in a parquet-floored room under two skylight strips; a magenta and a
 # lime sphere sweep the aisles and an orange cube circles overhead. The magenta sphere is a sphere light; the lime
@@ -451,4 +451,4 @@ sc.frame_start, sc.frame_end = 0, n
 for i, bx in enumerate(CAVITIES):
     S.probe_volume(f"probes_{i}", *centre_half(bx, .05))
 print(f"ZOO min thickness {T:.4f} m")
-S.export(os.path.abspath(out), keep=character.IMAGES)
+S.export(os.path.abspath(out), keep=character.IMAGES, copyright=character.credit())

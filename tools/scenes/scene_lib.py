@@ -831,8 +831,9 @@ def _pack_jpeg(im):
     im.pack(data=data, data_len=len(data))
 
 
-def export(path, keep=()):
-    """The scene as a glb, its images as JPEG; those named in `keep` (a third-party model's) as their file holds them."""
+def export(path, keep=(), copyright=""):
+    """The scene as a glb, its images as JPEG; those named in `keep` (a third-party model's) as their file holds them.
+    copyright: the credit of the third-party models in it, the glb's asset.copyright."""
     if keep:
         for im in [im for im in bpy.data.images if im.name not in keep and im.users]:
             _pack_jpeg(im)
@@ -840,5 +841,6 @@ def export(path, keep=()):
     bpy.ops.export_scene.gltf(
         filepath=path, export_format="GLB", export_cameras=True, export_lights=True, export_extras=True,
         export_animations=True, export_force_sampling=True, export_import_convert_lighting_mode="RAW",
-        export_apply=True, export_yup=True, export_image_format="AUTO" if keep else "JPEG", export_jpeg_quality=90)
+        export_apply=True, export_yup=True, export_image_format="AUTO" if keep else "JPEG", export_jpeg_quality=90,
+        export_copyright=copyright)
     print("EXPORTED", path, "scenes", [s.name for s in bpy.data.scenes])
