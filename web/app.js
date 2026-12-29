@@ -116,6 +116,8 @@ if (!missing) {
   init().catch(() => {});
   early();
 }
+// A phone starts at the Low preset: the page's defaults and the URL, where a choice made in the panel goes, override it.
+const PHONE = matchMedia('(pointer:coarse)').matches && Math.min(screen.width, screen.height) <= 500;
 let loadN = -1;       // the latest load's number: its scene's state (`load`) is the one the panel shows
 // the setting goes to the renderer and the URL; the wasm export takes strings only
 const set = (k, v) => { wasm?.rc_set(String(k), String(v)); setParam(k, v); };
@@ -132,7 +134,7 @@ async function load() {
   if (wasm && $('status').classList.contains('err')) { location.search = params.toString(); return; }
   try { await init(); } catch (e) { showStatus('error: ' + e, true); return; }
   const q = new URLSearchParams(params); q.delete('ui');
-  loadN = wasm.rc_load([root.dataset.args || '', q.toString()].filter(Boolean).join('&'));
+  loadN = wasm.rc_load([PHONE ? new URLSearchParams(QUALITY.low).toString() : '', root.dataset.args || '', q.toString()].filter(Boolean).join('&'));
 }
 
 // ---- focus: the camera owns the keyboard --------------------------------------------------------------------------
