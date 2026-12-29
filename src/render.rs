@@ -307,7 +307,7 @@ fn prepare_gi(
         gi.solver.movers.prepare(&mut gi.uploads, &st, f.movers, f.bounce, f.temporal, f.mover_contact);
     }
     let lod = f.lod.then_some((f.lod_r, gi.solver.grid.2));
-    gi.solver.movers.schedule(&mut gi.uploads, f.eye, lod, crate::solver::mover_texels(f.gi_work));
+    gi.solver.movers.schedule(&mut gi.uploads, f.eye, lod, crate::solver::MOVER_TEXELS);
     if !f.freeze {
         let lp = crate::solver::LodParams {
             on: f.lod,

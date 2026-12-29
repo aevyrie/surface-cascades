@@ -252,10 +252,9 @@ pub const MAXLV: usize = 64;
 /// (lod.rs schedule): a fixed count, whatever the scene, the camera or the frame's time. Less work updates fewer probe
 /// slices a frame: light converges and follows changes more slowly, to the same result.
 pub const GI_QUALITY: [(&str, u32); 3] = [("high", 1 << 17), ("medium", 3 << 15), ("low", 1 << 16)];
-/// the most of that work the movers' probes take (movers.rs schedule), in texels
-pub fn mover_texels(work: u32) -> u64 {
-    work as u64 / 16
-}
+/// The most texels of that work that the movers' probes take (movers.rs schedule), at every quality: what shines past a
+/// moving door changes at once, and probes that follow late leave pale patches that jump away.
+pub const MOVER_TEXELS: u64 = GI_QUALITY[0].1 as u64 / 16;
 pub const MAXST: usize = crate::rings::MAX_STACKS;
 
 /// common.wgsl `Levels` (binding 9): counts and bounds. Its layout is part of the reference tracer's cache key, so it

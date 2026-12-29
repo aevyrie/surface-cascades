@@ -417,9 +417,9 @@ spacing the world serves at that distance. Its levels below L are neither traced
 probe, the others' at their interval. Level j ≥ L updates every 2^(max(j, L) + z) frames. z is 0 for a mover whose
 probes a pixel read lately, 1 where only ray hits did, and 3 where nothing did (a mover behind a wall stays near
 current, for when it comes into view): lookups stamp the mover they read, and the stamps come back with the world
-probes'. Then z grows for all movers together until the texels they trace in a frame fit a 16th of the GI budget, of
-which they are part, so their cost has a ceiling however many there are. Levels a mover comes to be read at finer than
-those it kept current are brought in at once.
+probes'. Then z grows for all movers together until the texels they trace in a frame fit a 16th of the high quality's
+GI budget, whatever the quality (`MOVER_TEXELS`), so their cost has a ceiling however many there are. Levels a mover
+comes to be read at finer than those it kept current are brought in at once.
 
 The clipmap holds the rigid movers too, apart from the static instances (`clip_movers.rs`): the bricks within the
 distance cap of a mover's box have slots in a pool of the movers' own, and a brick no mover comes that near bounds
