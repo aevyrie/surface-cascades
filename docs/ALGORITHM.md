@@ -682,6 +682,9 @@ to the rim, and nothing there, where it is lost from sight: the share has no ste
 The disc has the light's solid angle. A rectangle is longer one way than the other: its cross-sections are sampled along its
 own two edges as seen from the point, each to its own length (an ellipse of the rectangle's area), and the disc counts as
 blocked at once only by solid deeper than the longer one. The outer half of its penumbra is that of the round disc.
+Its rays end short of it, where the cone's rim comes to the rectangle's plane (`rect_short`), so that the ceiling a lamp lies in doesn't
+shade the lamp's own light, but at most halfway: a point that sees the rectangle all but edge-on can miss an occluder in the farther half; it gets
+little light from it.
 A ray can meet several occluders: solid runs, and closest approaches after which the edge gives back more than 0.02 of
 the disc. Each covers a share of the disc on one side: a run's nearest exits tell the open side, and for a closest
 approach four samples at the rim do, taken only when it isn't the ray's only occluder or the ray goes on past it. What

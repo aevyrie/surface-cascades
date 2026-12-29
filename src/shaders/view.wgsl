@@ -1101,15 +1101,13 @@ fn lit_sphere(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
 // rectangles: shadowed toward the centre, with a penumbra of the rectangle's solid angle (tan_a; its axes: rect_axes): its area seen
 // at angle cos = |l . a| / |a| (radius re sqrt(cos), re the radius of a disc of its area). A rectangle seen edge-on is a
 // thin sliver in its own plane; a disc of its full area would reach past that plane, where the surface around the
-// rectangle (a ceiling) would read as an occluder. The cone stops where its rim is still re above the rectangle's
-// plane, so the surface the rectangle lies in never touches the rim near it.
+// rectangle (a ceiling) would read as an occluder. The cone stops where its rim comes to that plane (rect_short).
 fn lit_rect(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
   let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
   let f = rect_illum(p, n, c, e1, e2);
   let lv = c + .5 * (e1 + e2) - ro; let D = length(lv); let l = lv / D;
   let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI); let ca = abs(dot(l, a)) / la;
-  let clear = min(re / max(ca, .1), .5 * D);
-  return Lit(frame.rects[4u * i + 3u].xyz, f, l, D - clear, re * sqrt(ca) / D);
+  return Lit(frame.rects[4u * i + 3u].xyz, f, l, D * (1. - rect_short(re, ca, D)), re * sqrt(ca) / D);
 }
 // The pixels' shadow cone. Probes and ray hits, whose light is read a cell away, take lookup.wgsl's dl_cone; this one
 // steps along the ray as that one does, and joins a ray's occluders by their sides instead of bounding their sum.

@@ -563,8 +563,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
           // rectangle's area seen at angle cos = |l . a| / |a| (radius re sqrt(cos), re the radius of a disc of its
           // area). A rectangle seen edge-on is a thin sliver in its own plane; a disc of its full area would reach
           // past that plane, where the surface around the rectangle (a ceiling) would read as an occluder. The cone
-          // stops where its rim is still re above the rectangle's plane, so the surface the rectangle lies in never
-          // touches the rim near it.
+          // stops where its rim comes to that plane (rect_short).
           let i = k - 1u - nl;
           if ((mask & (1u << (9u + i))) == 0u) { continue; }
           let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
@@ -572,7 +571,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
           if (f <= 0.) { continue; }
           let lv = c + .5 * (e1 + e2) - ro; let D = length(lv); l = lv / D;
           let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
-          let clear = min(re / max(abs(dot(l, a)) / la, .1), .5 * D);
+          let clear = D * rect_short(re, abs(dot(l, a)) / la, D);
           if (vis_blocked(vw, 9u + i, frame.rects[4u * i + 3u].w)) { continue; }
           K = frame.rects[4u * i + 3u].xyz; s = f; tmax = D - clear; tan_a = re * sqrt(abs(dot(l, a)) / la) / D; skip = (VSKIP & 2u) != 0u; slot = i32(9u + i);
         }
@@ -629,6 +628,11 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   return E;
 }
 
+// The share of the distance D to a rectangle's centre by which its shadow rays end short of it, x: a ray that meets the
+// rectangle's plane at the cosine ca is x D ca above the plane there, and its cone's radius (re sqrt(ca) at the plane, re
+// that of a disc of the rectangle's area) has grown to re sqrt(ca) (1 - x): x is where the two are the same, so that the
+// surface the rectangle lies in stays outside the cone; at most half. It falls with ca and with D.
+fn rect_short(re: f32, ca: f32, D: f32) -> f32 { let q = re / sqrt(max(ca, 1e-4)); return min(q / (D + q), .5); }
 // a bound on the longer axis of a rectangle's shadow cone for pixels (view.wgsl rect_axes) times the distance to it
 const RECT_AX: f32 = .5641896;
 fn rect_long(e1: vec3f, e2: vec3f) -> f32 { return RECT_AX * max(length(e1), length(e2)); }
@@ -685,15 +689,15 @@ fn tile_axis(b: u32, c: vec3f, rho: f32, lift: f32) -> TileAxis {
   }
   let i = b - 9u; if (i >= n_rects()) { return off; }
   // a pixel's cone slope is re sqrt(cos_j) / D_j (direct_light_m), cos_j = |l_j . a| / |a| within dl = 2 rho / (D - rho)
-  // of the axis's, so tan_a_j D_j <= re sqrt(min(ca + dl, 1)) = kc; its ray ends clear_j = min(re / max(cos_j, .1), .5 D_j)
+  // of the axis's, so tan_a_j D_j <= re sqrt(min(ca + dl, 1)) = kc; its ray ends rect_short(re, cos_j, D_j) D_j
   // short of the centre
   let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
   let lv = frame.rects[4u * i].xyz + .5 * (e1 + e2) - c; let D = length(lv); let l = lv / D;
   let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
   let Dn = D - rho; let Dp = D + rho; if (Dn <= re) { return off; }
   let dl = 2. * rho / Dn; let ca = abs(dot(l, a)) / la; let kc = re * sqrt(min(ca + dl, 1.));
-  return TileAxis(l, true, true, D, Dn, Dp, kc / Dn, kc, D * (1. - min(re / (Dp * max(ca + dl, .1)), .5)),
-                  1. - min(re / (Dn * max(ca - dl, .1)), .5), rect_long(e1, e2));
+  return TileAxis(l, true, true, D, Dn, Dp, kc / Dn, kc, D * (1. - rect_short(re, min(ca + dl, 1.), Dp)),
+                  1. - rect_short(re, ca - dl, Dn), rect_long(e1, e2));
 }
 // The rate at which the radius r(s) = r0 + kap s about the axis point at s that holds every pixel's ray point and a
 // cone of slope m (times its t) about it grows with s: m for parallel rays; for converging ones the offset
