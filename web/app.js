@@ -235,20 +235,21 @@ function section(title, open, fill) {
 // The scene list, from the catalog: always there, whatever the renderer is doing. Picking a scene loads it in the
 // running app and keeps it in the URL.
 // The third-party model that a scene shows, where its licence asks for the credit: title, author, source, what
-// is changed in it, and the licence if it isn't CC BY 4.0 (assets/third_party/*/CREDITS.txt). A scene's night variant shows the same model.
+// is changed in it, and the licence if it isn't CC BY 4.0, with what it forbids (assets/third_party/*/CREDITS.txt). A scene's night variant shows the same model.
 const ROBOT = ['Robot RoCKet', 'TeKen_art30', 'https://sketchfab.com/3d-models/robot-rocket-f04d70f5a38943098da45f76e7ebb238', 'mesh simplified, unused bones removed, glow 10 times stronger, scaled, placed in this scene'];
 const CREDITS = {
   street: ['Stylized Little Japanese Town Street', 'Michał Solarek', 'https://sketchfab.com/3d-models/stylized-little-japanese-town-street-200fc33b8a2b4da98e71590feeb255a8', 'rescaled, materials simplified, lights and cameras added'],
   inn: ['Fantasy Game Inn', 'sirsaugsage', 'https://sketchfab.com/3d-models/fantasy-game-inn-192bf30a7e28425ab385aef19769d4b0', 'rescaled, material made lit, lights and cameras added'],
   tokyo: ['Littlest Tokyo', 'Glen Fox', 'https://sketchfab.com/models/94b24a60dc1b48248de50bf087c0f042', 'rescaled, outlines and glow cards removed, animation regrouped, lights and cameras added'],
-  picapica: ['PICA PICA Assets', 'SEED, Electronic Arts', 'https://github.com/SEED-EA/pica-pica-assets', 'rescaled, clear coat and transparency removed, robot animated, light and cameras added', ['CC BY-NC 4.0', 'https://creativecommons.org/licenses/by-nc/4.0/']],
+  picapica: ['PICA PICA Assets', 'SEED, Electronic Arts', 'https://github.com/SEED-EA/pica-pica-assets', 'rescaled, clear coat and transparency removed, robot animated and its eyes made to glow, light and cameras added', ['CC BY-NC 4.0', 'https://creativecommons.org/licenses/by-nc/4.0/', ' (not for commercial use)']],
   character: ROBOT, zoo: ROBOT,
 };
 function credit(key) {
   const c = CREDITS[key.replace(/-night$/, '')];
   if (!c) return $('credit').replaceChildren();
   const link = (text, href) => { const a = el('a', null, text); a.href = href; a.target = '_blank'; a.rel = 'noopener'; return a; };
-  $('credit').replaceChildren('Model: ', link(`“${c[0]}”`, c[2]), ` by ${c[1]}, `, link(...(c[4] ?? ['CC BY 4.0', 'https://creativecommons.org/licenses/by/4.0/'])), `. Changed: ${c[3]}.`);
+  const [licence, url, note = ''] = c[4] ?? ['CC BY 4.0', 'https://creativecommons.org/licenses/by/4.0/'];
+  $('credit').replaceChildren('Model: ', link(`“${c[0]}”`, c[2]), ` by ${c[1]}, `, link(licence, url), `${note}. Changed: ${c[3]}.`);
 }
 function sceneRow() {
   if (!cat) return;

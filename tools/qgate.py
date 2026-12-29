@@ -81,6 +81,8 @@ GLB["zoo-movers-closed"] = ("zoo", "3.1-movers", 6500)
 DIORAMAS = {f"{s}{n}-{c}": (s + ("#night" if n else ""), c) for s, cams in (("street", ("lane", "bridge", "overview")),
             ("inn", ("hall", "stove", "overview")), ("tokyo", ("street", "corner", "overview")))
             for n in ("", "-night") for c in cams}
+# PICA PICA (tools/scenes/picapica.py) at 11 s, its robot on the desk
+DIORAMAS.update({f"picapica-{c}": ("picapica", c, 11000) for c in ("solari", "eye", "overview")})
 GLB.update(DIORAMAS)
 # animation time of a glb view: its third entry, else the gate's frozen time
 GLB_TIME_MS = 1000
