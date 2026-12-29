@@ -794,7 +794,8 @@ points and the marches cost the same at any resolution (a stride given as a numb
 march: a pixel visits each light once, takes its factor, and adds its irradiance and highlight. A light whose factor is 0
 is not evaluated, so a pixel pays for the lights that reach it. Of the specular lobe the highlights need only the end
 of its traced interval, which comes from the cascade's level starts without tracing the lobe. The fill keeps the
-factors in vectors, picks bytes by shifts, and reads the LTC table once per pixel for all rectangles.
+factors in vectors, picks bytes by shifts, and reads the LTC table once per pixel and lobe for all rectangles. Under a
+clear coat a light's direction and half vector serve both lobes, and both take a rectangle through one call.
 
 A pixel takes each light's factor from the four grid pixels at the corners of its cell, weighted bilinearly, over the
 corners on its own surface (within the stride's pixel footprints of its plane, normals within 25°); with none it takes
