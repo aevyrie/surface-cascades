@@ -726,7 +726,14 @@ is capped at 1. The proved cases keep their meaning: a march that returns 1 or 0
 shadow factors probes record for other points (`light_vis.wgsl`) keep the bare march, since those points' normals differ.
 A flat emitter of another shape (a lamp's round lens) is lit as the smallest rectangle around it, with its radiance
 scaled by the emitter's area over the rectangle's, so the light's power is the emitter's; the shapes differ only
-within about the emitter's own size of it. A scene has up to 12 rectangles; each light has a slot (spheres 0-7, the
+within about the emitter's own size of it.
+Emitters that the scene file tags are such lights, and so are untagged flat ones (`gltf_scene.rs` `Glow`): a glowing primitive that is a
+rectangle, doesn't move, has no emission texture and has something close behind all of it (within a tenth of its shorter side), since
+the light shines one way and a free sheet both. A hit's material tells whether its glow is a light's, so all of a material's glow
+has to qualify. Where there are more than fit, the materials with the brightest rectangle (radiance times area) go first, and one whose
+rectangles don't all fit is left out for the next. Those left out light the scene as every other glowing surface does: by the rays that
+meet them, with the blur and the loss of a small bright source that the cascades have (E2).
+A scene has up to 12 rectangles; each light has a slot (spheres 0-7, the
 sun 8, rectangles 9 on) in the shadow masks and factors. The buffers hold every slot, but a pass's own per-light
 arrays hold only the scene's (its rect lights rounded up to 4, compiled in) and its loops stop at them, so a scene
 pays only for the rectangles it has.

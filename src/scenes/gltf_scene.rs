@@ -11,11 +11,12 @@
 //!   (a rectangle, a disc), give a RectLight: the smallest rectangle around them, emitting along their normal with
 //!   the emissive material's radiance times their area (seen along that normal) over the rectangle's, so its power
 //!   is theirs,
+//! - untagged flat glowing rectangles with something close behind them, while there is room for more RectLights (`Glow`),
 //! - nodes tagged `{"light": "sphere"}`: a sphere (centre and radius from its vertices) with its material's radiance,
 //! - a KHR_lights_punctual directional light: the sun, intensity = irradiance (W/m², exported with lighting mode RAW).
 //! Nodes tagged `{"probe_volume": true}` (empties drawn as a cube, half extent 1 in the node's frame) are probe
 //! volumes: probes sit only on surfaces inside their union (scene_lib.probe_volume); without any, on every surface.
-//! The tagged lights' materials are the scene's `is_direct_light` ids (mesh material index = SDF material id).
+//! These lights' materials are the scene's `is_direct_light` ids (mesh material index = SDF material id).
 //! Nodes that an animation targets are movers (mesh movers: their triangles in the node's frame, posed each frame
 //! from the glTF animation that Bevy plays, gltf_anim.rs); a tagged sphere light among them moves with its node.
 //! Skinned meshes (glTF skins, skin.rs) are drawn skinned by the raster pass from the joint matrices of the same
@@ -284,6 +285,123 @@ fn own_materials(meshes: &mut [&mut MeshSrc], mut taken: Vec<u16>, next: u16) ->
     copies
 }
 
+/// The untagged surfaces that glow, by material: a hit's id tells its material alone, so all of a material's glow is light
+/// of its own (`is_direct_light`) or none.
+#[derive(Default)]
+struct Glow {
+    /// each material's rectangles: the light it would give and its node
+    rects: std::collections::BTreeMap<usize, Vec<(RectLight, usize)>>,
+    /// the materials that also glow otherwise: on another shape, by a texture, or on something that moves
+    other: std::collections::BTreeSet<usize>,
+}
+
+impl Glow {
+    /// Adds a node's glowing primitives; `fixed`: the node never moves.
+    fn add(&mut self, node: &gltf::Node, xf: Mat4, bufs: &[gltf::buffer::Data], fixed: bool) {
+        for prim in node.mesh().iter().flat_map(|m| m.primitives()) {
+            let m = prim.material();
+            let col = Vec3::from_array(m.emissive_factor()) * m.emissive_strength().unwrap_or(1.0);
+            let Some(id) = m.index().filter(|_| col.max_element() > 0.0) else { continue };
+            let flat = fixed && m.emissive_texture().is_none() && prim.mode() == gltf::mesh::Mode::Triangles;
+            match flat.then(|| quad(&prim, xf, bufs)).flatten() {
+                Some((corner, e1, e2)) => self.rects.entry(id).or_default().push((RectLight { corner, e1, e2, col }, node.index())),
+                None => {
+                    self.other.insert(id);
+                }
+            }
+        }
+    }
+
+    /// The materials that become lights, with their rectangles: those with the brightest rectangle first (radiance times
+    /// area), each that still fits in `room`. The ones in `lights` (a tagged light has them) are lights already, so they
+    /// come before the rest.
+    fn lights(mut self, lights: &[usize], room: usize, covered: impl Fn(&RectLight) -> bool) -> Vec<(usize, Vec<RectLight>)> {
+        let power = |l: &RectLight| l.col.dot(Vec3::new(0.2126, 0.7152, 0.0722)) * l.e1.cross(l.e2).length();
+        self.rects.retain(|m, r| !self.other.contains(m) && r.len() <= room && r.iter().all(|(l, _)| covered(l)));
+        let mut all: Vec<_> = self.rects.into_iter().collect();
+        for (_, r) in &mut all {
+            r.sort_by(|a, b| power(&b.0).total_cmp(&power(&a.0)).then(a.1.cmp(&b.1)));
+        }
+        all.sort_by(|a, b| lights.contains(&b.0).cmp(&lights.contains(&a.0)).then(power(&b.1[0].0).total_cmp(&power(&a.1[0].0))));
+        let mut left = room;
+        all.retain(|(_, r)| {
+            let fits = r.len() <= left;
+            left -= if fits { r.len() } else { 0 };
+            fits
+        });
+        all.into_iter().map(|(m, r)| (m, r.into_iter().map(|(l, _)| l).collect())).collect()
+    }
+}
+
+/// The rectangle that a primitive is, if it is one: two triangles that fill the rectangle around them.
+fn quad(prim: &gltf::Primitive, xf: Mat4, bufs: &[gltf::buffer::Data]) -> Option<(Vec3, Vec3, Vec3)> {
+    let r = prim.reader(|b| Some(&bufs[b.index()]));
+    let pos: Vec<Vec3> = r.read_positions()?.map(|p| xf.transform_point3(Vec3::from_array(p))).collect();
+    let idx: Vec<u32> = match r.read_indices() {
+        Some(i) => i.into_u32().collect(),
+        None => (0..pos.len() as u32).collect(),
+    };
+    let tris: Vec<[Vec3; 3]> = idx.chunks_exact(3).map(|t| [pos[t[0] as usize], pos[t[1] as usize], pos[t[2] as usize]]).collect();
+    let areas: Vec<Vec3> = tris.iter().map(|t| 0.5 * (t[1] - t[0]).cross(t[2] - t[0])).collect();
+    let area = areas.iter().sum::<Vec3>().length();
+    if tris.len() != 2 || areas.iter().any(|a| a.length() <= 1e-3 * area) || area.is_nan() || area <= 0.0 {
+        return None;
+    }
+    let (corner, e1, e2) = rect_of(&tris);
+    let n = e1.cross(e2).normalize();
+    let thick = tris.iter().flatten().map(|p| (*p - corner).dot(n).abs()).fold(0.0, f32::max);
+    // (two triangles that lie one on the other fill it too: their corners don't span its four)
+    let fills = (area / e1.cross(e2).length() - 1.0).abs() < 0.01 && thick < 0.01 * e1.length().min(e2.length());
+    let corners = [corner, corner + e1, corner + e2, corner + e1 + e2];
+    let near = 0.02 * (e1 + e2).length();
+    (fills && corners.iter().all(|c| tris.iter().flatten().any(|p| (*p - *c).length() < near))).then_some((corner, e1, e2))
+}
+
+/// Whether something stands close behind the whole of a rectangle, within a tenth of its shorter side: a RectLight shines
+/// one way, and what a free sheet sends the other way would be lost.
+fn covered(l: &RectLight, nodes: &[(gltf::Node, Mat4)], bufs: &[gltf::buffer::Data]) -> bool {
+    let n = l.e1.cross(l.e2).normalize();
+    let reach = 0.1 * l.e1.length().min(l.e2.length());
+    // the middle and four points near the corners, from just behind it
+    let from = [(0.5, 0.5), (0.1, 0.1), (0.9, 0.1), (0.1, 0.9), (0.9, 0.9)].map(|(a, b)| l.corner + l.e1 * a + l.e2 * b - n * (0.01 * reach));
+    let (lo, hi) = from.iter().flat_map(|p| [*p, *p - n * reach]).fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| (lo.min(p), hi.max(p)));
+    let mut met = [false; 5];
+    for (node, xf) in nodes {
+        for prim in node.mesh().iter().flat_map(|m| m.primitives()).filter(|p| p.mode() == gltf::mesh::Mode::Triangles) {
+            let b = prim.bounding_box();
+            let (c, h) = (0.5 * (Vec3::from_array(b.min) + Vec3::from_array(b.max)), 0.5 * (Vec3::from_array(b.max) - Vec3::from_array(b.min)));
+            let (c, m) = (xf.transform_point3(c), Mat3::from_mat4(*xf));
+            let h = m.x_axis.abs() * h.x + m.y_axis.abs() * h.y + m.z_axis.abs() * h.z;
+            if (c - h).cmpgt(hi).any() || (c + h).cmplt(lo).any() {
+                continue;
+            }
+            let r = prim.reader(|b| Some(&bufs[b.index()]));
+            let Some(pos) = r.read_positions() else { continue };
+            let pos: Vec<Vec3> = pos.map(|p| xf.transform_point3(Vec3::from_array(p))).collect();
+            let idx: Vec<u32> = match r.read_indices() {
+                Some(i) => i.into_u32().collect(),
+                None => (0..pos.len() as u32).collect(),
+            };
+            for t in idx.chunks_exact(3) {
+                let [a, b, c] = [pos[t[0] as usize], pos[t[1] as usize], pos[t[2] as usize]];
+                for (p, met) in from.iter().zip(&mut met) {
+                    *met = *met || meets(*p, -n, reach, [a, b, c]);
+                }
+            }
+        }
+    }
+    met.iter().all(|m| *m)
+}
+
+/// Whether a ray from p along d meets the triangle within `reach`.
+fn meets(p: Vec3, d: Vec3, reach: f32, [a, b, c]: [Vec3; 3]) -> bool {
+    let (e1, e2, s) = (b - a, c - a, p - a);
+    let (h, q) = (d.cross(e2), s.cross(e1));
+    let det = e1.dot(h);
+    let (u, v, t) = (s.dot(h) / det, d.dot(q) / det, e2.dot(q) / det);
+    det != 0.0 && u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..=reach).contains(&t)
+}
+
 /// Rectangle spanned by planar triangles (the emitting ones), emitting along their normal.
 fn rect_of(tris: &[[Vec3; 3]]) -> (Vec3, Vec3, Vec3) {
     let n = tris.iter().map(|t| (t[1] - t[0]).cross(t[2] - t[0])).sum::<Vec3>().normalize();
@@ -311,6 +429,19 @@ fn rect_of(tris: &[[Vec3; 3]]) -> (Vec3, Vec3, Vec3) {
     let corner = a * lo.x + b * lo.y + n * (0.5 * (lo.z + hi.z));
     // e1 × e2 = (a × b) |e1||e2| = n |e1||e2|: emitting toward n
     (corner, a * (hi.x - lo.x), b * (hi.y - lo.y))
+}
+
+/// Per node, whether an animation moves it: its own or that of a node above it.
+fn moving(scene: &gltf::Scene, animated: &[bool]) -> Vec<bool> {
+    let mut out = animated.to_vec();
+    let mut stack: Vec<gltf::Node> = scene.nodes().collect();
+    while let Some(node) = stack.pop() {
+        for c in node.children() {
+            out[c.index()] |= out[node.index()];
+            stack.push(c);
+        }
+    }
+    out
 }
 
 /// The rigid meshes that hang below a skin's joint and move with it alone (a helmet on the head bone), with that joint's
@@ -456,13 +587,18 @@ pub fn scene(spec: &str) -> Scene {
     // world transform per node, and the skinned mesh nodes (posed by their joints, after the traversal)
     let mut world = vec![Mat4::IDENTITY; doc.nodes().len()];
     let mut skinned: Vec<gltf::Node> = vec![];
+    // the untagged surfaces that glow, and the nodes that stand still
+    let mut glow = Glow::default();
+    let mut still: Vec<(gltf::Node, Mat4)> = vec![];
     let the_scene = crate::mesh::pick_scene(&doc, gltf_scene).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let moves = moving(&the_scene, &animated);
     let mut stack: Vec<(gltf::Node, Mat4)> = the_scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
     while let Some((node, parent)) = stack.pop() {
         let (t, r, s) = node.transform().decomposed();
         let xf = parent * Mat4::from_scale_rotation_translation(Vec3::from_array(s), Quat::from_array(r), Vec3::from_array(t));
         world[node.index()] = xf;
         if node.skin().is_some() && node.mesh().is_some() {
+            glow.add(&node, xf, &bufs, false);
             skinned.push(node.clone());
             stack.extend(node.children().map(|c| (c, xf)));
             continue;
@@ -501,7 +637,9 @@ pub fn scene(spec: &str) -> Scene {
                 let c = em.iter().sum::<Vec3>() / em.len() as f32;
                 (c, em.iter().map(|p| (*p - c).length()).fold(0.0, f32::max), local.iter().find(|t| t.2.max_element() > 0.0).unwrap().2)
             });
-            if tagged {
+            if !tagged {
+                glow.add(&node, xf, &bufs, false);
+            } else {
                 direct.extend(local.iter().filter(|t| t.2.max_element() > 0.0).map(|t| t.1));
             }
             let (_, rot, pos) = xf.to_scale_rotation_translation();
@@ -549,8 +687,18 @@ pub fn scene(spec: &str) -> Scene {
                 }
                 t => panic!("unknown light tag {t:?} on node {:?}", node.name()),
             }
+        } else {
+            glow.add(&node, xf, &bufs, !moves[node.index()]);
+        }
+        if node.mesh().is_some() && !moves[node.index()] {
+            still.push((node.clone(), xf));
         }
         stack.extend(node.children().map(|c| (c, xf)));
+    }
+    let room = MAX_RECTS - u.lights.rects.len();
+    for (id, rects) in glow.lights(&direct, room, |l| covered(l, &still, &bufs)) {
+        direct.push(id);
+        u.lights.rects.extend(rects);
     }
     let (joints, skin, bodies) = load_skins(&bufs, &skinned, &on_joints(&doc, &the_scene, &animated), &world);
     // the mesh's materials: the file's, the default one, then the movers' copies (mesh.rs, MeshSpec::copies); a direct
@@ -700,6 +848,54 @@ mod tests {
         let gltf::Gltf { document, blob } = gltf::Gltf::from_slice(&raw).unwrap();
         let bufs = gltf::import_buffers(&document, None, blob).unwrap();
         (document, bufs)
+    }
+
+    /// Which of these quads (corner, edges, material) become lights, with `room` for so many: (material, their number), in
+    /// order. Material i glows with radiance glow[i].
+    fn lights(quads: &[([f32; 3], [f32; 3], [f32; 3], usize)], glow: &[f32], tagged: &[usize], room: usize) -> Vec<(usize, usize)> {
+        let mut bin: Vec<u8> = vec![];
+        let (mut views, mut accs, mut meshes, mut nodes) = (vec![], vec![], vec![], vec![]);
+        for (i, (c, a, b, m)) in quads.iter().enumerate() {
+            let (c, a, b) = (Vec3::from_array(*c), Vec3::from_array(*a), Vec3::from_array(*b));
+            let p = [c, c + a, c + a + b, c, c + a + b, c + b];
+            let (lo, hi) = p.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+            views.push(serde_json::json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": 72}));
+            bin.extend(p.iter().flat_map(|p| p.to_array()).flat_map(f32::to_le_bytes));
+            accs.push(serde_json::json!({"bufferView": i, "componentType": 5126, "count": 6, "type": "VEC3", "min": lo.to_array(), "max": hi.to_array()}));
+            meshes.push(serde_json::json!({"primitives": [{"attributes": {"POSITION": i}, "material": m}]}));
+            nodes.push(serde_json::json!({"mesh": i}));
+        }
+        let mats: Vec<_> = glow.iter().map(|g| serde_json::json!({"emissiveFactor": [g, g, g]})).collect();
+        let json = serde_json::json!({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": (0..quads.len()).collect::<Vec<_>>()}],
+            "nodes": nodes, "meshes": meshes, "materials": mats, "accessors": accs, "bufferViews": views, "buffers": [{"byteLength": bin.len()}]});
+        let header = gltf::binary::Header { magic: *b"glTF", version: 2, length: 0 };
+        let raw = gltf::binary::Glb { header, json: serde_json::to_vec(&json).unwrap().into(), bin: Some(bin.into()) }.to_vec().unwrap();
+        let gltf::Gltf { document, blob } = gltf::Gltf::from_slice(&raw).unwrap();
+        let bufs = gltf::import_buffers(&document, None, blob).unwrap();
+        let still: Vec<_> = document.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
+        let mut g = Glow::default();
+        still.iter().for_each(|(n, xf)| g.add(n, *xf, &bufs, true));
+        g.lights(tagged, room, |l| covered(l, &still, &bufs)).iter().map(|(m, r)| (*m, r.len())).collect()
+    }
+
+    /// Untagged glowing rectangles are lights where something covers their back, all of a material's or none, the brightest
+    /// first while there is room.
+    #[test]
+    fn glowing_quads_are_lights() {
+        let (x, z) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]); // (x × z points down)
+        let ceiling = ([-50.0, 3.05, -50.0], [100.0, 0.0, 0.0], [0.0, 0.0, 100.0], 0);
+        let at = |i: usize, m: usize| ([2.0 * i as f32, 3.0, 0.0], x, z, m);
+        let glow = [0.0, 0.2, 0.9, 0.5];
+        let all = [ceiling, at(0, 1), at(1, 2), at(2, 3), at(3, 3)];
+        assert_eq!(lights(&all, &glow, &[], 12), [(2, 1), (3, 2), (1, 1)]);
+        // no room for both of the second: the third still fits; a tagged light's material comes first
+        assert_eq!(lights(&all, &glow, &[], 2), [(2, 1), (1, 1)]);
+        assert_eq!(lights(&all, &glow, &[3], 2), [(3, 2)]);
+        // a free sheet, one that shines at the ceiling, one of a material that also glows on another shape
+        assert_eq!(lights(&all[1..], &glow, &[], 12), []);
+        assert_eq!(lights(&[ceiling, ([0.0, 3.0, 0.0], z, x, 1)], &glow, &[], 12), []);
+        let slanted = ([4.0, 3.0, 0.0], x, [0.5, 0.0, 1.0], 1);
+        assert_eq!(lights(&[ceiling, at(0, 1), slanted, at(1, 2)], &glow, &[], 12), [(2, 1)]);
     }
 
     /// The nodes' world transforms with the head turned by `a` and the hip at x.
