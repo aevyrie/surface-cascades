@@ -206,6 +206,27 @@ fn shell_lift(p: vec3f, n: vec3f, b: f32) -> f32 {
   return max(-d, 0.);
 }
 fn clip_d(p: vec3f) -> f32 { var h: f32; var lv: i32; return clip_dh(p, &h, &lv); }
+// The moving objects' distance for a pixel's shadow march, r being their pool's read at p, near a surface: from the own fields
+// of the thin shells p is beside that have them in finer voxels (clipmap.rs MeshMover `fine`). A shell thinner than a voxel's
+// diagonal can fall between the pool's samples; its field holds it. r stands where it is another mover's.
+// MOVER_FINE: the scene has such a mover (solver.rs Prelude::view_text sets it for the viewer's passes; read by
+// march_dyn_px alone: the probes' shadow factors and the ray hits take the pool's distance).
+const MOVER_FINE: bool = false;
+fn mover_fine(p: vec3f, r: vec2f) -> vec2f {
+  var f = vec2f(1e9, -1.); var own = false;
+  for (var i = 0u; i < 8u; i++) {
+    if (i >= su.mv_n.x) { break; }
+    let S = su.mv[5u * i + 3u]; let M = su.mv[5u * i + 4u];
+    if (S.w < 0. || M.w == 0.) { continue; }
+    own = own || M.y == r.y;
+    if (length(p - S.xyz) > S.w + .25) { continue; }   // fields.rs REACH: the field's box covers the rest
+    let q = vec3f(dot(su.mv[5u * i], vec4f(p, 1.)), dot(su.mv[5u * i + 1u], vec4f(p, 1.)), dot(su.mv[5u * i + 2u], vec4f(p, 1.)));
+    var mc: vec4i; let d = field_d(i32(M.x), q, 0, &mc);
+    if (d < f.x) { f = vec2f(d, M.y); }
+  }
+  if (f.y < 0.) { return r; }
+  return select(op_u(r, f), f, own);
+}
 // the movers' and the skinned meshes' bodies' (distance, material id) at p, whose window level is L0 (movers in the
 // clipmap; else none). The pool holds one distance a voxel, the nearest mover's, so the direct lights' movers, all of
 // them spheres, are not in it: beside a lamp it still tells how far the others are. They are read as their spheres;
@@ -366,6 +387,13 @@ fn march_level(p: vec3f, o: vec3f, r: vec3f, t: f32, on_ray: bool, sp: ptr<funct
 fn march_static(p: vec3f, L: i32) -> f32 { var h: f32; var lv: i32; return clip_dh_l(p, L, &h, &lv); }
 // a shadow march's: the moving objects that occlude
 fn march_dyn(p: vec3f, L: i32) -> vec2f { sdf_movers_solid = true; let r = clip_dyn_l(p, L); sdf_movers_solid = false; return r; }
+// a pixel's shadow march's: within two voxels of a mover from the thin movers' own fields
+fn march_dyn_px(p: vec3f, L: i32) -> vec2f {
+  let r = march_dyn(p, L);
+  if (!MOVER_FINE || r.x >= 2. * su.clip_lv[max(L, 0)].x) { return r; }
+  return mover_fine(p, r);
+}
+fn shadow_dyn_px(p: vec3f) -> vec2f { return march_dyn_px(p, clip_level(p)); }
 // how far a shadow ray that starts inside solid goes on before it counts as blocked, at window level L: .7 of a voxel. A
 // longer step loses more of the shadow inside recesses, a shorter one leaves more of the field's margin dark.
 fn march_skip(L: i32) -> f32 { return .7 * su.clip_lv[max(L, 0)].x; }

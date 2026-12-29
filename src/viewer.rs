@@ -226,12 +226,10 @@ impl ViewPasses {
         // the viewer reads the mover probes (solver passes keep the identity stub)
         let p = prelude.clone();
         let view_prelude = std::sync::Arc::new(move || {
-            const STUB: &str = crate::movers::MOVER_STUB;
             const VSKIP0: &str = "const VSKIP: u32 = 0u;";
-            let s = p.text();
-            assert!(s.contains(STUB), "mover stub missing from lookup.wgsl");
+            let s = p.view_text();
             assert!(s.contains(VSKIP0), "VSKIP line missing from lookup.wgsl");
-            s.replace(STUB, &src("mover_lookup.wgsl")).replace(VSKIP0, &format!("const VSKIP: u32 = {vskip}u;"))
+            s.replace(VSKIP0, &format!("const VSKIP: u32 = {vskip}u;"))
         });
         let vp = view_prelude.clone();
         let view_src: ViewSrc = std::sync::Arc::new(move || {

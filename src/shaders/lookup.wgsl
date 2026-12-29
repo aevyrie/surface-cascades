@@ -684,7 +684,7 @@ fn tile_axis(b: u32, c: vec3f, rho: f32, lift: f32) -> TileAxis {
 // rho (1 - s / D) shrinks while the cone (m D_j) s / D, m D_j <= mK, grows. mK: m times the bound on D_j (the slope
 // already scaled for the light's own cones: Kt, or a floor .004 times Dp).
 fn tile_kap(A: TileAxis, rho: f32, m: f32, mK: f32) -> f32 { return select(m, (mK - rho) / A.D, A.conv); }
-// Whether the moving objects that occlude (sdf_movers_solid) stay clear of every cone the tile's pixels march toward
+// Whether the moving objects that occlude (as the pixels' marches read them) stay clear of every cone the tile's pixels march toward
 // light slot b (each within its longer axis, plus the slope floor .004, of its ray): the axis is cone-marched on their distance alone, with the radius r(s) = rho + .01 + k s that holds every
 // such cone (tile_kap; 1-Lipschitz: a distance D at an axis point clears it up to (D - r(s)) / (1 + k) further). Then a
 // pixel's march toward b reads the static field only (g_vis_stat), as a probe's does where light_vis proves its cones
@@ -694,14 +694,12 @@ fn tile_movers_clear(b: u32, c: vec3f, rho: f32, lift: f32) -> bool {
   let A = tile_axis(b, c, rho, lift); if (!A.ok) { return false; }
   let k = tile_kap(A, rho, A.T + .004, A.Kr + .004 * A.Dp);
   var t = 0.; var clear = false;
-  sdf_movers_solid = true;
   for (var s = 0; s < TILE_MSTEPS; s++) {
-    let D = shadow_dyn(c + A.l * t).x - (rho + .01 + k * t);
+    let D = shadow_dyn_px(c + A.l * t).x - (rho + .01 + k * t);
     if (D <= 0.) { break; }
     t += D / (1. + k);
     if (t >= A.tend) { clear = true; break; }
   }
-  sdf_movers_solid = false;
   return clear;
 }
 // The stretch [ta, tb) of t over which light slot b's march is proved clear for every ray of the tile (origins within

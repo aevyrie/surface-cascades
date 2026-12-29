@@ -385,7 +385,7 @@ impl ClipPlan {
         let h0 = self.h0;
         let mut lib = FieldLib::default();
         let fields = lib.add_built(builds);
-        let mv = add_mover_instances(&mut lib, &fields, &self.movers);
+        let mut mv = add_mover_instances(&mut lib, &fields, &self.movers);
         for (si, r, t) in self.inst_of.iter() {
             if fields[*si] != usize::MAX {
                 lib.add_instance(fields[*si], *r, *t, false);
@@ -396,17 +396,21 @@ impl ClipPlan {
         let world = statics.fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, c), i| (a.min(i.box_min), c.max(i.box_max)));
         let nl = self.nl.unwrap_or_else(|| crate::clipmap::levels_for(h0, world));
         let lib = Arc::new(lib);
+        if self.movers_in_clip {
+            mv.iter_mut().for_each(|m| m.0.set_fine(&lib, h0));
+        }
         let b = self.bounds;
         let cpu = CpuInstanceSdf::new(lib.clone(), b.min, b.size);
         let (gpu_mb, cpu_mb) = lib.mem_mb();
         println!(
-            "SDF clipmap: voxel {h0:.3} m, {nl} levels of {CLIP_N}^3 (window {:.1} m .. {:.1} m), {} parts -> {} fields, {} instances, {} mesh movers; fields {gpu_mb:.1} MB decoded, held as {cpu_mb:.1} MB, {:.0} ms",
+            "SDF clipmap: voxel {h0:.3} m, {nl} levels of {CLIP_N}^3 (window {:.1} m .. {:.1} m), {} parts -> {} fields, {} instances, {} mesh movers ({} read from their own fields by the pixels' shadow marches); fields {gpu_mb:.1} MB decoded, held as {cpu_mb:.1} MB, {:.0} ms",
             h0 * CLIP_N as f32,
             h0 * CLIP_N as f32 * 2f32.powi(nl as i32 - 1),
             self.n_parts,
             self.srcs.len() - self.n_mv,
             lib.instances.len() - mv.len(),
             mv.len(),
+            mv.iter().filter(|m| m.0.fine).count(),
             t0.elapsed().as_secs_f64() * 1e3
         );
         let (mut bodies, mut mesh_mats) = (crate::scenes::gltf_scene::skin_bodies(), self.mesh_mats);

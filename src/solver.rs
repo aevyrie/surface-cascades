@@ -27,9 +27,10 @@ pub const COATS0: &str = "const COATS: bool = false;";
 
 /// The shader prelude every GI pass builds on: common + fields + scene_lib + the scene's WGSL + the SDF provider +
 /// mover_common + lookup (with the VIS_CACHE decision, the rect-light tier and the LIGHT_CUT override). It depends on
-/// the scene only through the scene's WGSL, which every glTF scene shares, its rect lights rounded up to 4 and whether it
-/// has clear coats, so scenes alike in these share their pipelines; what differs between them is data (scene uniforms,
-/// Solver::static_lights in the frame uniform, fields.wgsl's SdfU).
+/// the scene only through the scene's WGSL, which every glTF scene shares, its rect lights rounded up to 4, whether it
+/// has clear coats and, in the viewer's passes, whether the pixels' shadow marches read a mover's own field, so scenes
+/// alike in these share their pipelines; what differs between them is data (scene uniforms, Solver::static_lights in the
+/// frame uniform, fields.wgsl's SdfU).
 #[derive(Clone)]
 pub struct Prelude {
     pub scene: &'static str,
@@ -41,6 +42,8 @@ pub struct Prelude {
     pub rects: usize,
     /// the clipmap holds the mesh movers (sdf_clip.wgsl clip_mv; not with `--sdf-movers direct`)
     pub movers_in_clip: bool,
+    /// the pixels' shadow marches read a mover's own field beside it (`view_text`; clipmap.rs MeshMover `fine`; sdf_clip.wgsl `mover_fine`)
+    pub mover_fine: bool,
     /// a material of the scene has a clear coat (common.wgsl COATS)
     pub coats: bool,
 }
@@ -98,6 +101,15 @@ impl Prelude {
             Some(c) => s.replace("const LIGHT_CUT: f32 = .004;", &format!("const LIGHT_CUT: f32 = {c:?};")),
             None => s,
         }
+    }
+    /// The viewer passes' prelude: `text` with the mover probes' lookup, and the pixels' shadow marches reading the thin
+    /// movers' own fields (sdf_clip.wgsl MOVER_FINE).
+    pub fn view_text(&self) -> String {
+        const FINE0: &str = "const MOVER_FINE: bool = false;";
+        let s = self.text();
+        assert!(s.contains(crate::movers::MOVER_STUB), "mover stub missing from lookup.wgsl");
+        assert!(self.sdf != "sdf_clip.wgsl" || s.contains(FINE0), "MOVER_FINE line missing from sdf_clip.wgsl");
+        s.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl")).replace(FINE0, &format!("const MOVER_FINE: bool = {};", self.mover_fine))
     }
 }
 
@@ -194,7 +206,7 @@ pub fn cascade_info(scene: &Scene, levels: &[Level], nls: usize) -> Vec<CascadeI
 }
 
 pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet, movers: crate::movers::MoverInit) -> SolverInit {
-    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, fixed: sdf.fixed, rects: scene.rects, movers_in_clip: sdf.fields.as_ref().and_then(|f| f.clip.as_ref()).is_some_and(|c| c.movers_in_clip), coats: sdf.mesh_mats.iter().any(crate::mesh::MeshMaterial::coated) };
+    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, fixed: sdf.fixed, rects: scene.rects, movers_in_clip: sdf.fields.as_ref().and_then(|f| f.clip.as_ref()).is_some_and(|c| c.movers_in_clip), mover_fine: sdf.fields.as_ref().is_some_and(|f| f.movers.iter().any(|m| m.fine)), coats: sdf.mesh_mats.iter().any(crate::mesh::MeshMaterial::coated) };
     let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
     let levels: Vec<Level> = (0..rings.entries.len()).map(|e| rings.level(e)).collect();
     let levels = &levels;
@@ -1907,7 +1919,7 @@ mod tests {
     fn vis_cache_unless_the_static_sdf_is_animated() {
         let fixed = "fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
-        let p = |scene, sdf, fixed| Prelude { scene, sdf, fixed, rects: 0, movers_in_clip: false, coats: false }.vis_cache();
+        let p = |scene, sdf, fixed| Prelude { scene, sdf, fixed, rects: 0, movers_in_clip: false, mover_fine: false, coats: false }.vis_cache();
         assert!(p(fixed, "sdf_analytic.wgsl", true));
         assert!(!p(moving, "sdf_analytic.wgsl", true));
         assert!(p(fixed, "sdf_clip.wgsl", true));
@@ -1920,7 +1932,7 @@ mod tests {
     fn dynamic_sdf_reading_the_frame_counts_as_moving() {
         let still = "fn scene_static(p: vec3f) -> vec2f { return vec2f(frame.time, 0.); }\nfn scene_dynamic(p: vec3f) -> vec2f { return vec2f(1e9, -1.); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(1., 0.); }\nfn scene_dynamic(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
-        let p = |scene| Prelude { scene, sdf: "sdf_analytic.wgsl", fixed: true, rects: 0, movers_in_clip: false, coats: false }.dynamic_animated();
+        let p = |scene| Prelude { scene, sdf: "sdf_analytic.wgsl", fixed: true, rects: 0, movers_in_clip: false, mover_fine: false, coats: false }.dynamic_animated();
         assert!(!p(still));
         assert!(p(moving));
     }

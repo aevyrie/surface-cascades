@@ -147,6 +147,9 @@ pub struct MeshMover {
     pub mat: f32,
     /// its surface is a direct light (MoverDef::direct_light)
     pub light: bool,
+    /// the pixels' shadow marches beside it read its own field (sdf_clip.wgsl `mover_fine`): it holds a thin shell, in voxels at most
+    /// half the clipmap's (`set_fine`)
+    pub fine: bool,
     pub pose: fn(&SceneTime) -> Pose,
     on: bool,
     key: Option<(Vec3, [f32; 9], bool)>,
@@ -159,7 +162,11 @@ pub struct MeshMover {
 
 impl MeshMover {
     pub fn new(field: usize, inst: usize, mat: f32, light: bool, pose: fn(&SceneTime) -> Pose) -> Self {
-        Self { field, inst, mat, light, pose, on: false, key: None, inv: [[0.0; 4]; 3], bmin: Vec3::ZERO, bmax: Vec3::ZERO, at: None }
+        Self { field, inst, mat, light, fine: false, pose, on: false, key: None, inv: [[0.0; 4]; 3], bmin: Vec3::ZERO, bmax: Vec3::ZERO, at: None }
+    }
+    /// Decides `fine`, for a clipmap of finest voxel h0 that holds the movers.
+    pub fn set_fine(&mut self, lib: &FieldLib, h0: f32) {
+        self.fine = !self.light && 2.0 * lib.fields[self.field].h <= h0 && lib.has_shell(self.field);
     }
 }
 
@@ -898,7 +905,7 @@ impl FieldGpu {
             self.uni.mv[5 * k + 1] = mv.inv[1];
             self.uni.mv[5 * k + 2] = mv.inv[2];
             self.uni.mv[5 * k + 3] = [wc.x, wc.y, wc.z, if mv.on { r } else { -1.0 }];
-            self.uni.mv[5 * k + 4] = [mv.field as f32, mv.mat, mv.light as u32 as f32, 0.0];
+            self.uni.mv[5 * k + 4] = [mv.field as f32, mv.mat, mv.light as u32 as f32, mv.fine as u32 as f32];
         }
         // the skinned meshes' bodies, after the movers
         let n_mv = self.movers.len();

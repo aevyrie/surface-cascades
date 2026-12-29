@@ -37,6 +37,8 @@ fn march_static(p: vec3f, L: i32) -> f32 { return scene_static(p).x; }
 fn march_skip(L: i32) -> f32 { return 0.; }
 fn start_skip(p: vec3f) -> f32 { return 0.; }
 fn march_dyn(p: vec3f, L: i32) -> vec2f { return scene_dynamic(p); }
+fn march_dyn_px(p: vec3f, L: i32) -> vec2f { return scene_dynamic(p); }
+fn shadow_dyn_px(p: vec3f) -> vec2f { return scene_dynamic(p); }
 fn march_static_id(p: vec3f, L: i32, d: f32) -> f32 { return scene_static(p).y; }
 const SH_LIP: f32 = 1.;
 fn shadow_dyn(p: vec3f) -> vec2f { return scene_dynamic(p); }

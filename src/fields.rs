@@ -559,6 +559,17 @@ impl FieldLib {
         }
     }
 
+    /// Whether field f holds back shell at level 0: an open surface or a solid thinner than the slab (`shell`).
+    pub fn has_shell(&self, f: usize) -> bool {
+        let f = &self.fields[f];
+        let n: usize = level_np(f.dims.map(|d| (d - 1) / B)).iter().product();
+        self.pages[f.levels[0].page..][..n].iter().any(|p| match p.kind {
+            EMPTY_NEAR => true,
+            k if k >= EMPTY_OUT => false,
+            k => self.codes[k as usize].iter().any(|c| (0..4).any(|i| c >> (2 * i) & 3 == 3)),
+        })
+    }
+
     /// Page pi decoded (not wholly empty): its bricks' distinct bricks.
     pub fn decode_page(&self, pi: usize) -> PageData {
         let pg = self.pages[pi];

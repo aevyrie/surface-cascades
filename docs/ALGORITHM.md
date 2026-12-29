@@ -430,6 +430,12 @@ bound that cost: they go in the brick cache's order, and a brick left without
 one takes the next coarser level. A voxel holds one distance, the nearest mover's, so the moving lamps are not in the
 pool: they would hide the distance to a body behind them, and with it that body's shade. Shadow rays leave the lamps
 out, the other rays read them as the spheres they are.
+A shell thinner than a clipmap voxel's diagonal (a robot's 9 mm body, which its own field holds as a slab of 20 mm) can
+fall between the pool's samples, and light through it. So where a pixel's shadow march reads the pool within two voxels
+of a rigid mover, it takes the distance from the own fields of the thin shells the point is beside (`mover_fine`). Those
+are the movers whose field holds a back shell in voxels at most half the clipmap's (`MeshMover` `fine`): a solid mover, or
+one so large that its field is no finer, gains nothing and costs nothing. The probes' shadow factors and the ray hits read
+the pool alone, so the light they gather in a thin mover's shade keeps what the gaps let through.
 
 **Skinned meshes** (glTF skins, `skin.rs`) are drawn from their own triangles: the raster pass skins them in the vertex
 stage (`raster.wgsl` `vs_skin`), each vertex Σ wⱼ Mⱼ v with Mⱼ the joint's world transform from the animation times its

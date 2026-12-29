@@ -1097,7 +1097,7 @@ fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
     // the moving objects only where the bound their last distance gives (lb) doesn't keep them farther
     var lb = select(dyn_m - l, dyn.x - (t - t_e), mt); if (select(k < 0 && !g_sh_static, legacy, mt)) { lb = -1e9; }
     let near = lb <= ds; var dy = vec2f(1e9, -1e9);
-    if (near) { dy = march_dyn(q, L); if (SH_COUNT) { g_sh_stat.y += 1.; } }
+    if (near) { dy = march_dyn_px(q, L); if (SH_COUNT) { g_sh_stat.y += 1.; } }
     if (mt) {
       if (SH_COUNT) { g_sh_stat.x += 1.; }
       if (near) { dyn = dy; t_e = t; }
