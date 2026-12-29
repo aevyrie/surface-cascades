@@ -498,9 +498,10 @@ impl ViewPasses {
         );
         // the direct pass's lists: 8 words, two per refined cell (at most those of a grid of stride 2), and from stride 4 on
         // a word per march: a grid pixel or refined sample asks for at most DL_MOST, and the cells have DL_REFINE_MAX samples or
-        // four for each of the grid's pixels
-        let ngrid = (res.x.div_ceil(4) as u64 * res.y.div_ceil(4) as u64).min(SHADOW_QUALITY[0].3 as u64);
-        let marches = DL_MOST as u64 * (4 * ngrid).max(131_072);
+        // four for each of the grid's pixels, at most view.wgsl dl_room's (where that is more than the clamp's 520,000, the
+        // first term holds them)
+        let ngrid = res.x.div_ceil(4) as u64 * res.y.div_ceil(4) as u64;
+        let marches = DL_MOST as u64 * (4 * ngrid).clamp(131_072, 4 * SHADOW_QUALITY[0].3 as u64);
         let edges = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shadow edges"),
             size: (8 + (2 * nquad).max(2 * ngrid + marches)) * 4,

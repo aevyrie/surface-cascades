@@ -839,7 +839,8 @@ cells alike and at most half a cell, and the fill interpolates between them, als
 refined cells, which softens the edges. Every listed cell is refined, with 2x2 samples at least, also where that takes
 more: the list is in the order the cells arrive, which changes from frame to frame, so any that were left out would be
 others each frame, and the shadow edges of a still picture would flicker. The grid bounds the cost: four samples for each
-of its points. The lights that aren't marched there take the grid corners' factor.
+of its points. (Only past 16.7 million pixels, or at a stride given as a number, can that be more than the lists hold; then
+the cells beyond them keep the grid's corners.) The lights that aren't marched there take the grid corners' factor.
 
 A light whose unshadowed irradiance at a grid pixel is at most 5% / N of that of the N lights reaching it takes its
 shadow factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of

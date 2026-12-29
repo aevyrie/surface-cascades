@@ -942,7 +942,15 @@ fn dl_refined_at(t: u32) -> u32 {
   return 2u * npx() + quad_words() * nq.x * nq.y + TILE_N * nt.x * nt.y + 3u * g.x * g.y + 1u + 2u * t;
 }
 // how many samples fit after the grid: from stride 4 on, at least 2x2 for every cell (viewer.rs nfac)
-fn dl_room() -> u32 { let nq = quads(); let q4 = (vec2u(frame.res) + 3u) / 4u; let g = dl_grid(); let a = max(3u * nq.x * nq.y, 11u * q4.x * q4.y); return (a - min(3u * g.x * g.y, a)) / 2u; }
+fn dl_room() -> u32 {
+  let nq = quads(); let q4 = (vec2u(frame.res) + 3u) / 4u; let g = dl_grid(); let a = max(3u * nq.x * nq.y, 11u * q4.x * q4.y);
+  let r = (a - min(3u * g.x * g.y, a)) / 2u;
+  // the list of marches (viewer.rs set_target marches) takes every sample of the named settings up to 16.7 million pixels; past
+  // DL_ROOM_MAX a pass would need more than 65535 workgroups for them, and dl_ask's word more than 20 bits
+  let q8 = (vec2u(frame.res) + 7u) / 8u; return select(r, min(r, min(max(DL_ROOM_MIN, 4u * q8.x * q8.y), DL_ROOM_MAX)), dl_listed());
+}
+const DL_ROOM_MIN: u32 = 520000u;   // four for each point of viewer.rs SHADOW_QUALITY's grids
+const DL_ROOM_MAX: u32 = 1048560u;  // 65535 * 64 / DL_MOST
 fn dl_side(q: u32) -> u32 { return (dl_stride() + q - 1u) / q; }   // a refined cell's samples along a side
 // The entry in the list plus 1 of px's cell if it is refined, else 0
 fn dl_refined(px: vec2u) -> u32 {
@@ -1457,7 +1465,7 @@ fn dl_hit(px: vec2u) -> Hit {
 // A march asked for: t << 12 | the light's g_dl_w in 63rds << 6 | light << 1 | 1 for the pixel's last. Then its result:
 // light << 9 | last << 8 | what it adds to the factor. A pixel's follow each other. Its word 6 holds the place of the first, plus 1,
 // and DL_MEAN if the lights left out take the marched ones' mean. The list has room for DL_MOST of every pixel (viewer.rs
-// set_target). At strides below 4 there is no list: every light counts whole (viewer.rs SHADOW_QUALITY), word 6 holds them, and dl_ray_main
+// set_target, dl_room). At strides below 4 there is no list: every light counts whole (viewer.rs SHADOW_QUALITY), word 6 holds them, and dl_ray_main
 // marches a pixel's in turn.
 const DL_MEAN: u32 = 0x80000000u;
 fn dl_listed() -> bool { return dl_stride() >= 4u; }
