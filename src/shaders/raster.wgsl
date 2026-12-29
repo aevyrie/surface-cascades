@@ -2,8 +2,13 @@
 // posed by mv, and skinned meshes by linear-blend skinning (vs_skin) (raster.rs).
 // proj: tan_h, aspect, near, coplanar angle (project_ranked); jit.xy: TAA offset (NDC); mv: per mover (raster.rs MAX_MV = 8), world-from-local
 // rows (zero while it is off); opts.x: base-colour textures on (1) or off (0: no textured albedo in the G-buffer, so
-// primary pixels take the material's mean albedo, as the GI does)
-struct RasterU { eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f, proj: vec4f, jit: vec4f, opts: vec4f, mv: array<vec4f, 24> }
+// primary pixels take the material's mean albedo, as the GI does), opts.yz: the image's size in pixels
+// prev_*: the last frame's camera and mover rows, for the motion of what moves; eye.w, prev_eye.w: tan_h
+// Prepended: camera.wgsl.
+struct RasterU {
+  eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f, proj: vec4f, jit: vec4f, opts: vec4f,
+  prev_eye: vec4f, prev_rt: vec4f, prev_up: vec4f, prev_fw: vec4f, mv: array<vec4f, 24>, prev_mv: array<vec4f, 24>,
+}
 @group(0) @binding(0) var<uniform> ru: RasterU;
 @group(0) @binding(1) var<storage, read> vpos: array<vec4f>;   // (pos, u)
 @group(0) @binding(2) var<storage, read> vnrm: array<vec4f>;   // (normal, v)
@@ -11,7 +16,7 @@ struct RasterU { eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f, proj: vec4f, jit: 
 @group(0) @binding(4) var<storage, read> mats: array<vec4f>;   // 2 per material: baseColorFactor, (layer or -1, alpha cutoff or -1, bucket, -)
 @group(0) @binding(5) var base_samp: sampler;
 // skinned meshes (skin.rs): 5 per vertex: (pos, u), (normal, v), joints, weights, (material, -, -, -) in the bind pose;
-// 3 vertex indices per triangle; this frame's skinning matrices (joint world × inverse bind)
+// 3 vertex indices per triangle; this frame's skinning matrices (joint world × inverse bind), then the last one's
 @group(0) @binding(6) var<storage, read> skin_vtx: array<vec4f>;
 @group(0) @binding(7) var<storage, read> skin_idx: array<u32>;
 @group(0) @binding(8) var<storage, read> joints: array<mat4x4f>;
@@ -32,12 +37,23 @@ fn vs(@builtin(vertex_index) k: u32) -> VOut {
   let a = vpos[k]; let b = vnrm[k]; let mw = vmat[k];
   var o: VOut;
   o.p = a.xyz; o.n = b.xyz; o.uv = vec2f(a.w, b.w); o.mat = mw & 0xffffu;
-  let mv = (mw >> 16u) & 15u;
-  if (mv > 0u) {
-    let r0 = ru.mv[3u * mv - 3u]; let r1 = ru.mv[3u * mv - 2u]; let r2 = ru.mv[3u * mv - 1u];
-    o.p = vec3f(dot(r0.xyz, a.xyz) + r0.w, dot(r1.xyz, a.xyz) + r1.w, dot(r2.xyz, a.xyz) + r2.w);
-    o.n = vec3f(dot(r0.xyz, b.xyz), dot(r1.xyz, b.xyz), dot(r2.xyz, b.xyz));
-  }
+  o.pos = project_ranked(o.p, o.n, mw >> 20u);
+  return o;
+}
+// what moves: a VOut and where the point was in the last frame
+struct VMoving {
+  @builtin(position) pos: vec4f, @location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) @interpolate(flat) mat: u32,
+  @location(4) prev: vec3f,
+}
+@vertex
+fn vs_mover(@builtin(vertex_index) k: u32) -> VMoving {
+  let a = vec4f(vpos[k].xyz, 1.); let b = vnrm[k]; let mw = vmat[k]; let i = 3u * ((mw >> 16u) & 15u) - 3u;
+  let r0 = ru.mv[i]; let r1 = ru.mv[i + 1u]; let r2 = ru.mv[i + 2u];
+  var o: VMoving;
+  o.p = vec3f(dot(r0, a), dot(r1, a), dot(r2, a));
+  o.prev = vec3f(dot(ru.prev_mv[i], a), dot(ru.prev_mv[i + 1u], a), dot(ru.prev_mv[i + 2u], a));
+  o.n = vec3f(dot(r0.xyz, b.xyz), dot(r1.xyz, b.xyz), dot(r2.xyz, b.xyz));
+  o.uv = vec2f(vpos[k].w, b.w); o.mat = mw & 0xffffu;
   o.pos = project_ranked(o.p, o.n, mw >> 20u);
   return o;
 }
@@ -62,12 +78,14 @@ fn project(p: vec3f) -> vec4f {
   return vec4f(dot(d, ru.rt.xyz) / (ru.proj.x * ru.proj.y) + ru.jit.x * w, dot(d, ru.up.xyz) / ru.proj.x + ru.jit.y * w, ru.proj.z, w);
 }
 // linear-blend skinning: Σ wⱼ Mⱼ applied to the bind-pose position and normal
+fn skin_matrix(j: vec4u, w: vec4f) -> mat4x4f { return joints[j.x] * w.x + joints[j.y] * w.y + joints[j.z] * w.z + joints[j.w] * w.w; }
 @vertex
-fn vs_skin(@builtin(vertex_index) k: u32) -> VOut {
+fn vs_skin(@builtin(vertex_index) k: u32) -> VMoving {
   let v = 5u * skin_idx[k];
   let a = skin_vtx[v]; let b = skin_vtx[v + 1u]; let j = vec4u(skin_vtx[v + 2u]); let w = skin_vtx[v + 3u];
-  let M = joints[j.x] * w.x + joints[j.y] * w.y + joints[j.z] * w.z + joints[j.w] * w.w;
-  var o: VOut;
+  let M = skin_matrix(j, w); let M0 = skin_matrix(j + arrayLength(&joints) / 2u, w);
+  var o: VMoving;
+  o.prev = (M0 * vec4f(a.xyz, 1.)).xyz;
   o.p = (M * vec4f(a.xyz, 1.)).xyz; o.n = (M * vec4f(b.xyz, 0.)).xyz; o.uv = vec2f(a.w, b.w); o.mat = u32(skin_vtx[v + 4u].x);
   o.pos = project(o.p);
   return o;
@@ -75,6 +93,8 @@ fn vs_skin(@builtin(vertex_index) k: u32) -> VOut {
 
 // distance along the pixel's ray; normal, material id + 1; albedo, textured flag (raster.rs GBUF_FORMATS)
 struct FOut { @location(0) o0: f32, @location(1) o1: vec4f, @location(2) o2: vec4f }
+// and the surface's own motion
+struct FMoving { @location(0) o0: f32, @location(1) o1: vec4f, @location(2) o2: vec4f, @location(3) o3: vec2f }
 
 // the texel of the material's base-colour layer (layer 0 of bucket 0, unused, for untextured materials), with the
 // derivatives of the uv taken first: the bucket varies per pixel, and textureSampleGrad needs no uniform control flow
@@ -95,20 +115,37 @@ fn base(v: VOut) -> vec4f {
 // an opaque surface's texel, sampled only while textures are on
 fn base_opaque(v: VOut) -> vec4f { var tx = vec4f(1.); if (ru.opts.x > .5) { tx = base(v); } return tx; }
 
+fn cut(v: VOut, tx: vec4f) -> bool {                          // alphaMode MASK (and BLEND treated as MASK 0.5)
+  let f = mats[2u * v.mat]; let x = mats[2u * v.mat + 1u];
+  let a = select(f.a, f.a * tx.a, x.x >= 0.);
+  return x.y >= 0. && a < x.y;
+}
 @fragment
 fn fs(v: VOut) -> FOut {
   let tx = base(v);
-  let f = mats[2u * v.mat]; let x = mats[2u * v.mat + 1u];
-  let a = select(f.a, f.a * tx.a, x.x >= 0.);
-  if (x.y >= 0. && a < x.y) { discard; }                     // alphaMode MASK (and BLEND treated as MASK 0.5)
+  if (cut(v, tx)) { discard; }
   return shade(v, tx);
 }
 // opaque triangles (sorted first, see raster.rs): no discard, so early depth / HSR stay on
 @fragment
 fn fs_opaque(v: VOut) -> FOut { return shade(v, base_opaque(v)); }
-// skinned meshes: shaded like any surface
+// movers and skinned meshes: shaded like any surface
 @fragment
-fn fs_skin(v: VOut) -> FOut { return shade(v, base_opaque(v)); }
+fn fs_moving(v: VMoving) -> FMoving {
+  let o = still(v); let tx = base(o);
+  if (cut(o, tx)) { discard; }
+  return moving(shade(o, tx), v);
+}
+@fragment
+fn fs_moving_opaque(v: VMoving) -> FMoving { let o = still(v); return moving(shade(o, base_opaque(o)), v); }
+fn still(v: VMoving) -> VOut { return VOut(v.pos, v.p, v.n, v.uv, v.mat); }
+// In the last frame's image: where the point was, less where it would have been had it not moved. The camera's part of
+// the motion is the rest (taa.wgsl). Of a point behind that camera: off the image.
+fn moving(f: FOut, v: VMoving) -> FMoving {
+  let a = cam_px(v.p, ru.prev_eye.xyz, ru.prev_rt.xyz, ru.prev_up.xyz, ru.prev_fw.xyz, ru.opts.yz, ru.prev_eye.w);
+  let b = cam_px(v.prev, ru.prev_eye.xyz, ru.prev_rt.xyz, ru.prev_up.xyz, ru.prev_fw.xyz, ru.opts.yz, ru.prev_eye.w);
+  return FMoving(f.o0, f.o1, f.o2, select(vec2f(6e4), clamp(b.xy - a.xy, vec2f(-6e4), vec2f(6e4)), b.z > 0.));
+}
 
 fn shade(v: VOut, tx: vec4f) -> FOut {
   let f = mats[2u * v.mat]; let x = mats[2u * v.mat + 1u];

@@ -49,8 +49,9 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
 - **Skinned meshes** (glTF skins, `skin.rs`) are rasterized with linear-blend skinning from the joint matrices of
   Bevy's animation and lit like any surface; rounded boxes fitted to their bones stand for them in the clipmap, so they
   cast shadows and add bounce (`docs/ALGORITHM.md`, Skinned meshes).
-- **Antialiasing.** Primary rays (and the raster G-buffer) are offset within their pixel by a 16-frame Halton
-  sequence; `taa.rs` blends each frame's samples into the reprojected history, clipped to the frame's own 3×3
+- **Antialiasing.** Primary rays (and the raster G-buffer) are offset within their pixel by an 8-frame Halton
+  sequence; `taa.rs`, Bevy's TAA, blends each frame's samples into the history, moved by motion vectors (camera, movers
+  and skinned meshes) and clipped to the frame's own 3×3
   neighbourhood, with the lens glare added to its samples, then tonemaps. It antialiases only: the GI it receives is
   already denoised.
 - **Reference.** A progressive path tracer (`reference.rs`) traces the true scene (exact analytic SDF, or triangle
@@ -67,7 +68,7 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
 | `snapper.rs`, `linker.rs` | probe placement on surfaces; parent links |
 | `solver.rs`, `lod.rs` | cascades (all levels traced in one dispatch and their hits shaded in one, then a merge per dependency wave of level entries; all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
 | `probe_job.rs`, `job.rs` | the probes' CPU work off the frame: ring updates and work lists for the next frames, made on a thread of their own (in slices on the web) |
-| `taa.rs` | temporal antialiasing: jittered primary visibility resolved with reprojection and a neighbourhood clip |
+| `taa.rs` | temporal antialiasing: Bevy's, as a compute pass: jittered primary visibility resolved with motion vectors and a neighbourhood clip |
 | `flare.rs`, `flare/psf.rs` | lens glare: the view's samples convolved by FFT with a lens's point spread function, added before TAA |
 | `movers.rs` | object-space probes for moving objects |
 | `skin.rs` | skinned meshes: raster payload (bind pose, joints, weights), and the bodies of bones rays meet |
@@ -170,7 +171,7 @@ Overrides: `--temporal`, `--history 0|1`, `--probes`, `--debug 0-8`, `--bounce 0
 `--movers 0|1`, `--mover-contact x`, `--textures 0|1` (on: base-colour textures on primary pixels; off: each material's mean albedo, which the GI uses either way), `--target x,y,z` (holds the camera there: a glTF scene's animated camera and presets don't move it), `--yaw/--pitch/--dist`, `--room name`, `--cam orbit|fly`,
 `--view rc|reference|split|diff`, `--diff rel|abs`, `--diff-scale f`, `--split 0..1`, `--freeze-time ms`,
 `--ref-scale f` (0.5), `--ref-budget ms` (8), `--ref-jitter 0|1` (1: sample positions uniform over each pixel, a box
-pixel filter like TAA's converged image; 0: pixel centres), `--ref-samples n` (256), `--ref-depth n` (1024: paths end by Russian
+pixel filter, which TAA approximates; 0: pixel centres), `--ref-samples n` (256), `--ref-depth n` (1024: paths end by Russian
 roulette; n surface vertices, the sky seen from all but the last, as RC gathers it through probes), `--vskip list`, `--scale`, `--novsync`, `--hud 0`. Any runtime setting can be given as `--key value`.
 `--bake-only` exits after the SDF bake.
 

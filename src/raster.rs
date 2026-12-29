@@ -5,6 +5,8 @@
 //! Mesh movers are drawn too, from their triangles in their own frame, posed every frame (RasterU.mv): every
 //! surface the view shades has the mesh's own position and interpolated normal. Skinned meshes (skin.rs) are drawn
 //! last, opaque, by `vs_skin`: linear-blend skinning by the joint matrices of the frame (`set_joints`).
+//! Movers and skinned meshes also write their motion since the last frame, from its poses and joint matrices, into a
+//! fourth target that temporal antialiasing reads (taa.rs); everything else leaves it at 0.
 //! Base-colour textures: kept at their own resolution, in sRGB 2D arrays by size (TEX_BUCKETS buckets: square powers
 //! of two from TEX_MIN to TEX_MAX; an image is scaled up to the next one that holds it, larger than the last or
 //! than the device allows: scaled down), mipmapped on the CPU in linear values, anisotropic filtering. A material
@@ -516,6 +518,7 @@ fn overlap(a: [Vec2; 3], b: [Vec2; 3], e: f32) -> bool {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct RasterU {
+    /// w: tan_h
     pub eye: [f32; 4],
     pub rt: [f32; 4],
     pub up: [f32; 4],
@@ -525,19 +528,25 @@ pub struct RasterU {
     /// xy: TAA sample offset in normalized device coordinates
     pub jit: [f32; 4],
     /// x: base-colour textures on (1) or off (0: the G-buffer holds no textured albedo, primary pixels take the
-    /// material's mean)
+    /// material's mean); yz: the image's size in pixels
     pub opts: [f32; 4],
+    /// the last frame's eye, rt, up, fw
+    pub prev_cam: [[f32; 4]; 4],
     /// per mover: world-from-local rows (rotation | translation); all zero while it is off
     pub mv: [[f32; 4]; 3 * MAX_MV],
+    /// the same in the last frame
+    pub prev_mv: [[f32; 4]; 3 * MAX_MV],
 }
 
 /// distance along the pixel's ray; normal, material id + 1 (0: no surface; half floats hold ids below 2048 exactly);
-/// albedo + textured flag (in sRGB, as the base-colour textures are stored)
-pub const GBUF_FORMATS: [wgpu::TextureFormat; 3] = [wgpu::TextureFormat::R32Float, wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba8UnormSrgb];
+/// albedo + textured flag (in sRGB, as the base-colour textures are stored); the surface's own motion since the last
+/// frame, in pixels of its image
+pub const GBUF_FORMATS: [wgpu::TextureFormat; 4] =
+    [wgpu::TextureFormat::R32Float, wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Rg16Float];
 
 pub struct RasterPass {
-    /// (opaque, alpha-masked)
-    pipes: Pipe<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    /// opaque, alpha-masked, then the movers' of both; None where the scene has no such triangles
+    pipes: Pipe<[Option<wgpu::RenderPipeline>; 4]>,
     bg: wgpu::BindGroup,
     pub u: wgpu::Buffer,
     n_tri: u32,
@@ -552,7 +561,11 @@ pub struct RasterPass {
     pub base_tex: Vec<wgpu::TextureView>,
     /// skinned meshes: vertices drawn (3 per triangle), skinning matrices, pipeline
     skin_n: u32,
+    /// this frame's matrices, then the last one's
     joints: wgpu::Buffer,
+    last_joints: Vec<[f32; 16]>,
+    /// the last frame's uniforms
+    last: Option<RasterU>,
     skin_pipe: Option<Pipe<wgpu::RenderPipeline>>,
 }
 
@@ -623,7 +636,7 @@ fn upload_buckets(device: &wgpu::Device, queue: &wgpu::Queue, buckets: &[Vec<Vec
 
 pub struct GBuffer {
     pub res: UVec2,
-    pub views: [wgpu::TextureView; 3],
+    pub views: [wgpu::TextureView; 4],
     depth: wgpu::TextureView,
 }
 
@@ -645,10 +658,14 @@ impl GBuffer {
         };
         Self {
             res,
-            views: [mk("gbuf dist", GBUF_FORMATS[0]), mk("gbuf nrm", GBUF_FORMATS[1]), mk("gbuf alb", GBUF_FORMATS[2])],
+            views: [mk("gbuf dist", GBUF_FORMATS[0]), mk("gbuf nrm", GBUF_FORMATS[1]), mk("gbuf alb", GBUF_FORMATS[2]), mk("gbuf motion", GBUF_FORMATS[3])],
             depth: mk("gbuf depth", wgpu::TextureFormat::Depth32Float),
         }
     }
+}
+
+fn raster_src() -> String {
+    format!("{}\n{}", src("camera.wgsl"), src("raster.wgsl"))
 }
 
 impl RasterPass {
@@ -690,7 +707,7 @@ impl RasterPass {
         let sk = d.skin.clone().unwrap_or_default();
         let skin_vtx = storage_init(device, "raster skin vtx", if sk.vtx.is_empty() { &[[0f32; 4]][..] } else { &sk.vtx[..] });
         let skin_idx = storage_init(device, "raster skin idx", if sk.idx.is_empty() { &[0u32][..] } else { &sk.idx[..] });
-        let joints = storage_init(device, "raster joints", &vec![bevy::math::Mat4::IDENTITY.to_cols_array(); sk.joints.max(1)][..]);
+        let joints = storage_init(device, "raster joints", &vec![bevy::math::Mat4::IDENTITY.to_cols_array(); 2 * sk.joints.max(1)][..]);
         let tvs = upload_buckets(device, queue, &d.buckets);
         let samp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("base colour"),
@@ -723,7 +740,9 @@ impl RasterPass {
         );
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("raster"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
         let mk_pipe = move |device: &wgpu::Device, module: &wgpu::ShaderModule, label: &str, vs: &str, fs: &str| {
-            let target = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
+            // (static triangles write no motion)
+            let mask = |format| if format == GBUF_FORMATS[3] && vs == "vs" { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL };
+            let target = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: mask(format) });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pl),
@@ -744,10 +763,12 @@ impl RasterPass {
         };
         let skin_pipe = d.skin.is_some().then(|| {
             let mk = mk_pipe.clone();
-            Pipe::new(device, "raster skin", || src("raster.wgsl").to_string(), move |device, module| mk(device, module, "raster skin", "vs_skin", "fs_skin"))
+            Pipe::new(device, "raster skin", raster_src, move |device, module| mk(device, module, "raster skin", "vs_skin", "fs_moving_opaque"))
         });
-        let pipes = Pipe::new(device, "raster", || src("raster.wgsl").to_string(), move |device, module| {
-            (mk_pipe(device, module, "raster opaque", "vs", "fs_opaque"), mk_pipe(device, module, "raster masked", "vs", "fs"))
+        let drawn = [d.n_opaque > 0, d.n_tri > d.n_opaque, d.mv_tri[0] > d.n_tri, d.mv_tri[1] > d.mv_tri[0]];
+        let pipes = Pipe::new(device, "raster", raster_src, move |device, module| {
+            let kinds = [("opaque", "vs", "fs_opaque"), ("masked", "vs", "fs"), ("movers", "vs_mover", "fs_moving_opaque"), ("masked movers", "vs_mover", "fs_moving")];
+            std::array::from_fn(|i| drawn[i].then(|| mk_pipe(device, module, &format!("raster {}", kinds[i].0), kinds[i].1, kinds[i].2)))
         });
         let all = vec![(0, d.n_tri)];
         Self {
@@ -764,15 +785,20 @@ impl RasterPass {
             base_tex: tvs,
             skin_n: sk.idx.len() as u32,
             joints,
+            last_joints: vec![],
+            last: None,
             skin_pipe,
         }
     }
 
     /// The skinning matrices at time t (joint world × inverse bind, gltf_scene::skin_matrices).
-    pub fn set_joints(&self, uploads: &mut crate::gpu_util::Uploads, t: &SceneTime) {
+    pub fn set_joints(&mut self, uploads: &mut crate::gpu_util::Uploads, t: &SceneTime) {
         if self.skin_n > 0 {
             let a: Vec<[f32; 16]> = crate::scenes::gltf_scene::skin_matrices(t).iter().map(|m| m.to_cols_array()).collect();
+            let last = if self.last_joints.len() == a.len() { &self.last_joints } else { &a };
             uploads.write_buffer(&self.joints, 0, bytemuck::cast_slice(&a));
+            uploads.write_buffer(&self.joints, self.joints.size() / 2, bytemuck::cast_slice(last));
+            self.last_joints = a;
         }
     }
 
@@ -790,8 +816,22 @@ impl RasterPass {
         mv
     }
 
+    /// This frame's uniforms, with the last frame's camera and poses (its own in the first frame). A mover that was off
+    /// then has not moved.
+    pub fn set_uniforms(&mut self, uploads: &mut crate::gpu_util::Uploads, mut u: RasterU) {
+        let last = self.last.replace(u).unwrap_or(u);
+        u.prev_cam = [last.eye, last.rt, last.up, last.fw];
+        u.prev_mv = last.mv;
+        for (p, m) in u.prev_mv.chunks_mut(3).zip(u.mv.chunks(3)) {
+            if p.iter().flatten().all(|&x| x == 0.0) {
+                p.copy_from_slice(m);
+            }
+        }
+        uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&u));
+    }
+
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer, g: &GBuffer) {
-        let Some((pipe, pipe_masked)) = self.pipes.get() else { return };
+        let Some(pipes) = self.pipes.get() else { return };
         let att = |v| {
             Some(wgpu::RenderPassColorAttachment {
                 view: v,
@@ -803,7 +843,7 @@ impl RasterPass {
         serial_barrier(enc);
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("gbuffer"),
-            color_attachments: &[att(&g.views[0]), att(&g.views[1]), att(&g.views[2])],
+            color_attachments: &[att(&g.views[0]), att(&g.views[1]), att(&g.views[2]), att(&g.views[3])],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &g.depth,
                 depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
@@ -815,19 +855,19 @@ impl RasterPass {
         });
         pass.set_bind_group(0, &self.bg, &[]);
         pass.set_index_buffer(self.ib.slice(..), wgpu::IndexFormat::Uint32);
-        pass.set_pipeline(&pipe);
         // ranges never straddle n_opaque (clusters don't, and merging stops there)
         let (opaque, masked): (Vec<(u32, u32)>, Vec<(u32, u32)>) = self.draw.iter().partition(|r| r.0 < self.n_opaque);
         let skip = std::env::var("RASTER_SKIP").unwrap_or_default();
-        // movers: drawn whole (a few clusters at most), after the static triangles
-        let mv_opaque = (self.n_tri, self.mv_tri[0]);
-        let mv_masked = (self.mv_tri[0], self.mv_tri[1]);
-        for &(a, b) in opaque.iter().chain([&mv_opaque]) {
-            if skip != "opaque" && b > a { pass.draw_indexed(3 * a..3 * b, 0, 0..1); }
-        }
-        pass.set_pipeline(&pipe_masked);
-        for &(a, b) in masked.iter().chain([&mv_masked]) {
-            if skip != "masked" && b > a { pass.draw_indexed(3 * a..3 * b, 0, 0..1); }
+        // movers: drawn whole (a few clusters at most), after all static triangles, which leave the motion under them as
+        // it is
+        let mv_opaque = vec![(self.n_tri, self.mv_tri[0])];
+        let mv_masked = vec![(self.mv_tri[0], self.mv_tri[1])];
+        for (pipe, (ranges, kind)) in pipes.iter().zip([(opaque, "opaque"), (masked, "masked"), (mv_opaque, "opaque"), (mv_masked, "masked")]) {
+            let Some(pipe) = pipe else { continue };
+            pass.set_pipeline(pipe);
+            for &(a, b) in &ranges {
+                if skip != kind && b > a { pass.draw_indexed(3 * a..3 * b, 0, 0..1); }
+            }
         }
         if let Some(p) = self.skin_pipe.as_ref().and_then(|p| p.get()) {
             pass.set_pipeline(&p);

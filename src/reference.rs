@@ -221,7 +221,7 @@ pub struct RefOpts {
     pub max_samples: u32,
     pub max_depth: i32,
     pub rr_depth: i32,
-    /// sample positions uniform over each reference pixel (a box pixel filter, the image TAA converges to);
+    /// sample positions uniform over each reference pixel (a box pixel filter, what TAA approximates);
     /// off: one position at each pixel centre
     pub jitter: bool,
 }

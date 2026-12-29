@@ -83,7 +83,7 @@ meshes, moving ones drawn from their own triangles at the current pose, skinned 
 (analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A
 pixel's surface point and shading normal are the mesh's: its position and interpolated vertex normal.
 The G-buffer keeps, per pixel, the distance along the pixel's ray (32-bit float; the point is rebuilt from it), the
-normal and material id (half floats) and the albedo (8 bits in sRGB, as the textures store it).
+normal and material id (half floats), the albedo (8 bits in sRGB, as the textures store it) and the motion of what moves (Antialiasing).
 The raster depth is reversed (near over distance, in 32-bit floats), so surfaces separate at the same fraction of their
 distance everywhere, about 1e-7. Surfaces at the same place have no order by depth, so the scene's build gives them
 one: each static triangle is ranked over the earlier ones it overlaps in one plane (`raster.rs` `coplanar_ranks`), and a
@@ -566,30 +566,41 @@ workgroups are dispatched for the most it may run, and those past its end stop a
 
 ## Antialiasing
 
-A pixel's value is the radiance averaged over its area (a box pixel filter). One primary ray per pixel point-samples
+A pixel's value is the radiance averaged over its area. One primary ray per pixel point-samples
 that average, so geometric edges and small highlights alias. Temporal antialiasing (`taa.rs`, `taa.wgsl`) spreads the
-samples over frames: frame n's primary rays pass through the offset Halton(2, 3)ₙ − ½ from their pixel centres (a
-16-frame cycle), in the exact SDF trace and in the raster G-buffer alike, and the shaded samples, with the lens glare
-added, are resolved into the displayed image, then tonemapped:
+samples over frames. It is Bevy's (`bevy_anti_alias`), as a compute pass. Frame n's primary rays pass through one of 8
+offsets from their pixel centres (Halton(2, 3) − ½), in the exact SDF trace and in the raster G-buffer alike, and the
+shaded samples s, with the lens glare added, are resolved into the displayed image:
 
-    C_n(x) = C_{n-1}(x') + (s_n(x) − C_{n-1}(x')) / k,   k = min(frames accumulated + 1, 16)
+    C_n(x) = clip(C_{n-1}(x + m)) · (1 − a) + T(s_n(x)) · a,   T(c) = c·e / (1 + max(c·e)),   a = clamp(1 / k, .015, .1)
 
-x' is x reprojected into the previous frame through the camera, with the camera reprojection of the near field
-(`camera.wgsl`), applied to the nearest surface of x's 3×3 neighbourhood so an edge's history follows the
-foreground; the history is read there with a Catmull-Rom filter (exact at texel centres: a still camera doesn't blur).
-It is clipped to the frame's own 3×3 neighbourhood: the box of mean ± 1 standard deviation,
-within the samples' min and max, in YCoCg of the linear radiance, toward its centre (in an exposure-compressed
-space the clip would darken: compression is concave, so with noisy samples clipped history lands below the mean). So
-history only ever moves toward what the current frame shows nearby; a disocclusion, a change in lighting or a moving
-object replaces it at once instead of ghosting. History is not rejected by depth: at an edge the jittered sample
-alternates between the two surfaces, so a depth test would restart exactly the pixels that need the average. The blend is linear in radiance, so a still view converges to the box-filtered
-image. The history holds half floats, each result rounded to the nearest: a blend that would move a pixel by less than
-half a step leaves it, so it can rest up to 8 steps (0.4%) from the average.
+The blend and the history are in the reversible tonemap T (e: the exposure), so one very bright sample can't outweigh
+the others at an edge; the result goes back through T⁻¹ to the image's own tonemap. An edge between surfaces of very
+different brightness so settles darker than its average radiance. k, the confidence in the history, grows by 10 a frame
+while the pixel's motion is under .01 pixels and is 1 while it moves: a moving pixel averages about 10 frames, a still
+one about 67.
+
+The motion m is that of the nearest surface among the pixel and the four 2 pixels off its corners, so an edge's
+history follows the foreground. It has two parts. The camera's is the surface point, rebuilt from the sample's distance,
+projected into the last frame's image (`camera.wgsl`); it is exactly 0 while the camera rests. The surface's own is a
+target of the raster G-buffer (two half floats, in pixels): movers and skinned bodies write how far each point moved
+in the last camera's image between the last frame's pose or joint matrices and this one's (`raster.wgsl` `moving`).
+Static triangles are drawn first and don't write it, so it costs them only its clear. The exact SDF trace (the furnace)
+has the camera's part alone.
+
+The history is read with a 5-sample Catmull-Rom filter (exact at texel centres: a still camera doesn't blur) and clipped
+to the mean ± 1 standard deviation of the frame's own 3×3 neighbourhood, in YCoCg of T, toward its centre. So history
+only ever moves toward what the current frame shows nearby; a disocclusion or a change in lighting
+replaces it at once instead of ghosting. It is not rejected by depth: at an edge the jittered sample
+alternates between the two surfaces, so a depth test would restart exactly the pixels that need the average. History from
+outside the image is dropped. The history holds half floats, each result rounded to the nearest: a blend that would move
+a pixel by less than half a step leaves it, so a still pixel can rest up to 33 steps (.016 of T's range near white)
+from its average.
 
 TAA is antialiasing only. The GI estimate feeds it already denoised and fixed in time: probes are per-pixel
 noise-free, and the near field is traced in fixed patterns, with its own reprojected
 history and clip (E6). Debug views show the samples without TAA.
-The reference traces each pixel with positions uniform over its area (the same box filter; Cycles references use a
+The reference traces each pixel with positions uniform over its area (a box filter; Cycles references use a
 box filter of width 1), and `tools/qgate.py` compares RC and reference over the same footprint: the RC image
 box-filtered over each reference texel.
 

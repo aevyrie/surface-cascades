@@ -1,4 +1,4 @@
-// Pinhole camera shared by the view pass and the TAA resolve (view.wgsl, taa.wgsl): the ray through a point of
+// Pinhole camera shared by the view pass, the raster and the TAA resolve (view.wgsl, raster.wgsl, taa.wgsl): the ray through a point of
 // the image, and a world point's position in another frame's image (reprojection). Image positions are continuous
 // pixel coordinates, x right and y down, pixel i covering [i, i + 1). tan_h: tangent of the half vertical field of
 // view; rt, up, fw: the camera's basis.

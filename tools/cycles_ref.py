@@ -6,7 +6,7 @@
 Writes <out_dir>/<camera>.exr and <camera>.f32 (the same pixels as rgba f32, rows top-first, a = spp: the layout
 surface-rc's REF_FILE / REF_CACHE read): scene-linear radiance (Rec.709 primaries, Standard view transform, no look, no
 exposure), box-filtered pixels (sample positions uniform over each pixel, like surface-rc's reference: a box pixel filter of
-width 1, the image TAA converges to), no denoising, no clamping, no adaptive sampling, bounce limits far above where paths end (Cycles ends them by
+width 1, what TAA approximates), no denoising, no clamping, no adaptive sampling, bounce limits far above where paths end (Cycles ends them by
 Russian roulette). The scene is imported from the .glb only, so what Cycles renders is exactly the file surface-rc
 loads; `#name` picks a glTF scene of the file other than its default (tools/glb_import.py). Animation is evaluated at --time-ms (default 1000, the gate's frozen time).
 --seeds: one image of --spp samples per seed, in this one session (the scene is loaded and its BVH built once), each

@@ -401,7 +401,7 @@ impl ViewPasses {
             let t = f.scene_time();
             r.set_joints(uploads, &t);
             let ru = RasterU {
-                eye: f.eye.extend(0.0).to_array(),
+                eye: f.eye.extend(f.tan_h).to_array(),
                 rt: f.rt.extend(0.0).to_array(),
                 up: f.up.extend(0.0).to_array(),
                 fw: f.fw.extend(0.0).to_array(),
@@ -409,10 +409,11 @@ impl ViewPasses {
                 // the TAA offset in normalized device coordinates (y up): the image moves by minus the offset, so
                 // each pixel centre samples the point its view ray (through centre + offset) meets
                 jit: [-2.0 * jit.x / f.res.x.max(1) as f32, 2.0 * jit.y / f.res.y.max(1) as f32, 0.0, 0.0],
-                opts: [f.textures as u32 as f32, 0.0, 0.0, 0.0],
+                opts: [f.textures as u32 as f32, f.res.x as f32, f.res.y as f32, 0.0],
                 mv: r.mover_rows(&t),
+                ..Zeroable::zeroed()
             };
-            uploads.write_buffer(&r.u, 0, bytemuck::bytes_of(&ru));
+            r.set_uniforms(uploads, ru);
         }
     }
 
@@ -566,7 +567,7 @@ impl ViewPasses {
             r.set_target(device, view, &hdr, res);
         }
         self.flare.set_target(device, &raw, &hdr, view, res);
-        self.taa.set_target(device, &raw, &hdr, view, self.flare.glare().expect("flare target"), res);
+        self.taa.set_target(device, &raw, &hdr, view, self.flare.glare().expect("flare target"), &gbuf.views[3], res);
         self.target = Some(Target { id, res, bg_view, bg_overlay, bg_ov_mover, bg_edge, edges, edge_args, bg_trace, bg_near_hits, bg_lobe_hits, hits, lists, gbuf, _hdr: hdr });
     }
 

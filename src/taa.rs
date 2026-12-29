@@ -1,52 +1,51 @@
-//! Temporal antialiasing (shaders/taa.wgsl). The view pass traces (or rasterizes) its primary visibility through a
-//! sub-pixel offset that cycles through the Halton (2, 3) sequence; this pass resolves those samples into the `hdr`
-//! buffer that the tonemapped output, the reference comparison and the dumps read. The view pass writes its samples
-//! to `raw`; with TAA off (or in debug views) `raw` is copied to `hdr` unchanged and there is no offset. `hdr` is
-//! written only in frames where something reads it.
+//! Temporal antialiasing (shaders/taa.wgsl): Bevy's (bevy_anti_alias 0.20 `taa`, MIT OR Apache-2.0), as a compute pass
+//! of this renderer. The view pass traces (or rasterizes) its primary visibility through a sub-pixel offset that
+//! changes every frame; this pass resolves those samples into the tonemapped output, and into the `hdr` buffer that the
+//! reference comparison and the dumps read. The view pass writes its samples to `raw`; with TAA off (or in debug views)
+//! `raw` is copied to `hdr` unchanged and there is no offset. `hdr` is written only in frames where something reads it.
+//!
+//! Motion vectors: the camera's come from the samples' depths, those of movers and skinned bodies from the raster
+//! G-buffer (raster.rs).
 //!
 //! The lens glare (flare.rs) is computed from the samples before this pass, which adds it to them
 //! (`1 - k` of a sample's light plus `k` times the glare), so the glare is resolved with the image.
 
 use crate::gpu_util::*;
-use bevy::math::{UVec2, Vec2, Vec3};
+use bevy::math::{UVec2, Vec2};
 use bytemuck::{Pod, Zeroable};
 
-/// Length of the jitter cycle (and the most frames a pixel's history averages, taa.wgsl N_MAX).
-pub const JITTER_N: u32 = 16;
-
-/// The radical inverse of `i` in base `b`: the Halton sequence's coordinate.
-fn halton(mut i: u32, b: u32) -> f32 {
-    let (mut f, mut r) = (1.0, 0.0);
-    while i > 0 {
-        f /= b as f32;
-        r += f * (i % b) as f32;
-        i /= b;
-    }
-    r
-}
-
-/// Sample offset of frame `n` in pixels, in [-0.5, 0.5)² (x right, y down).
-pub fn jitter(n: u32) -> Vec2 {
-    let i = n % JITTER_N + 1;
-    Vec2::new(halton(i, 2), halton(i, 3)) - 0.5
-}
+/// Sample offsets in pixels (x right, y down): the Halton sequence (2, 3) - 0.5, as Bevy's prepare_taa_jitter has it.
+const JITTER: [Vec2; 8] = [
+    Vec2::new(0.0, 0.0),
+    Vec2::new(0.0, -0.16666666),
+    Vec2::new(-0.25, 0.16666669),
+    Vec2::new(0.25, -0.3888889),
+    Vec2::new(-0.375, -0.055555552),
+    Vec2::new(0.125, 0.2777778),
+    Vec2::new(-0.125, -0.2777778),
+    Vec2::new(0.375, 0.055555582),
+];
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct TaaU {
+    /// eye (w: tan_h), rt, up, fw: this frame's and the last one's
     cam: [[f32; 4]; 4],
     prev: [[f32; 4]; 4],
     res: [f32; 2],
-    tan_h: f32,
-    expo: f32,
     jit: [f32; 2],
-    valid: u32,
-    _p0: u32,
+    expo: f32,
     /// the lens glare's share of the light (0: no glare this frame)
     glare: f32,
+    /// 1: there is a history
+    valid: u32,
+    /// 1: the camera hasn't moved since the last frame
+    still: u32,
     /// 1: something reads the resolved radiance this frame
     keep: u32,
-    _p: [f32; 2],
+    /// 1: the raster G-buffer is drawn this frame
+    moves: u32,
+    _p: [u32; 2],
 }
 
 struct Target {
@@ -66,8 +65,8 @@ pub struct Taa {
     active: bool,
     /// something reads hdr this frame
     keep: bool,
-    /// the camera and settings of the last resolved frame: (eye, rt, up, fw), (resolution, primary mode)
-    prev: Option<([Vec3; 4], (UVec2, u32))>,
+    /// the camera (as TaaU::cam) and settings (resolution, primary mode) of the last resolved frame
+    prev: Option<([[f32; 4]; 4], (UVec2, u32))>,
     rd: usize,
 }
 
@@ -95,6 +94,7 @@ impl Taa {
                 tex(5),
                 sampler_entry(6),
                 storage_tex_entry(7, wgpu::TextureFormat::Rgba16Float),
+                tex(8),
             ],
         );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -111,9 +111,9 @@ impl Taa {
     }
 
     /// `raw`: the view pass's samples; `hdr`: the resolved image; `out`: the tonemapped output texture; `glare`: the
-    /// lens glare (flare.rs) over the image.
+    /// lens glare (flare.rs) over the image; `motion`: the G-buffer's motion of moving surfaces (raster.rs).
     #[allow(clippy::too_many_arguments)]
-    pub fn set_target(&mut self, device: &wgpu::Device, raw: &wgpu::TextureView, hdr: &wgpu::Buffer, out: &wgpu::TextureView, glare: &wgpu::TextureView, res: UVec2) {
+    pub fn set_target(&mut self, device: &wgpu::Device, raw: &wgpu::TextureView, hdr: &wgpu::Buffer, out: &wgpu::TextureView, glare: &wgpu::TextureView, motion: &wgpu::TextureView, res: UVec2) {
         let hist = [half_texture(device, "taa history a", res), half_texture(device, "taa history b", res)];
         let bg = [0, 1].map(|rd| {
             bind_group(
@@ -129,6 +129,7 @@ impl Taa {
                     wgpu::BindingResource::TextureView(glare),
                     wgpu::BindingResource::Sampler(&self.sampler),
                     wgpu::BindingResource::TextureView(&hist[1 - rd]),
+                    wgpu::BindingResource::TextureView(motion),
                 ],
             )
         });
@@ -147,26 +148,25 @@ impl Taa {
             uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&TaaU { res: t.res.as_vec2().to_array(), ..Zeroable::zeroed() }));
             return Vec2::ZERO;
         }
-        let cam = [f.eye, f.rt, f.up, f.fw];
+        let cam = [f.eye.extend(f.tan_h), f.rt.extend(0.0), f.up.extend(0.0), f.fw.extend(0.0)].map(|v| v.to_array());
         let key = (t.res, f.primary);
         let (pc, valid) = match &self.prev {
             Some((pc, k)) if *k == key => (*pc, 1),
             _ => (cam, 0),
         };
-        let jit = jitter(frame_no);
-        let v4 = |v: Vec3| v.extend(0.0).to_array();
+        let jit = JITTER[frame_no as usize % JITTER.len()];
         let u = TaaU {
-            cam: cam.map(v4),
-            prev: pc.map(v4),
+            cam,
+            prev: pc,
             res: t.res.as_vec2().to_array(),
-            tan_h: f.tan_h,
-            expo: f.expo,
             jit: jit.to_array(),
-            valid,
-            _p0: 0,
+            expo: f.expo,
             glare,
+            valid,
+            still: (cam == pc) as u32,
             keep: keep as u32,
-            _p: [0.0; 2],
+            moves: (f.primary == 2) as u32,
+            _p: [0; 2],
         };
         uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&u));
         self.rd ^= 1;

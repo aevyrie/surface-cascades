@@ -344,7 +344,7 @@ pub mod tests {
                 ("taa", format!("{}\n{}", src("camera.wgsl"), src("taa.wgsl"))),
                 ("composite", src("composite.wgsl").to_string()),
                 ("flare", src("flare.wgsl").to_string()),
-                ("raster", src("raster.wgsl").to_string()),
+                ("raster", format!("{}\n{}", src("camera.wgsl"), src("raster.wgsl"))),
             ]
             .map(|(n, s)| (n.to_string(), s)),
         );

@@ -1,115 +1,141 @@
-// Temporal antialiasing (taa.rs): resolves the view pass's jittered samples into the displayed image.
-// Each frame the primary rays go through a different sub-pixel position of their pixel (Halton 2,3); this pass
-// blends the frame's sample into the pixel's history, reprojected through the camera (camera.wgsl, the same
-// reprojection as the near-field history), so a static view converges to the pixel's average over its area: a box
-// pixel filter, which the reference uses too. History that doesn't belong to the pixel (disocclusion, lighting
-// changes, moving objects) is clipped to the spread of the frame's own 3x3 neighbourhood. It isn't rejected by depth:
-// at an edge the jittered sample alternates between the two surfaces, and a depth test would keep restarting it.
+// Temporal antialiasing (taa.rs): Bevy's, as a compute pass. Each frame's primary rays go through another sub-pixel
+// position; this pass blends the frame's sample into the pixel's history, moved along the motion vector of the nearest
+// surface around it and clipped to the spread of the frame's own 3x3 neighbourhood.
+// The motion vector is the camera's (reprojection of the pixel's surface point, camera.wgsl) plus the surface's own,
+// which the raster G-buffer holds for movers and skinned bodies (raster.wgsl).
 // The lens glare (flare.wgsl) is added to the samples: `1 - glare` of their light plus `glare` times the glare texture
 // at the pixel (a texel of it spans many pixels), so the glare is resolved with the image.
 // Prepended: camera.wgsl.
+//
+// From bevy_anti_alias 0.20 taa/taa.wesl (MIT OR Apache-2.0); its references:
+// https://www.elopezr.com/temporal-aa-and-the-quest-for-the-holy-trail
+// http://behindthepixels.io/assets/files/TemporalAA.pdf
+// http://leiy.cc/publications/TAA/TAA_EG2020_Talk.pdf
+// https://advances.realtimerendering.com/s2014/index.html#_HIGH-QUALITY_TEMPORAL_SUPERSAMPLING
 struct TaaU {
-  eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f,                   // this frame's camera
-  prev_eye: vec4f, prev_rt: vec4f, prev_up: vec4f, prev_fw: vec4f,
-  res: vec2f, tan_h: f32, expo: f32,
+  eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f,                   // this frame's camera; eye.w = tan_h
+  prev_eye: vec4f, prev_rt: vec4f, prev_up: vec4f, prev_fw: vec4f,   // the last one's
+  res: vec2f,
   jit: vec2f,        // this frame's sample offset (pixels)
-  valid: u32,        // 1: the history half `rd` holds the previous frame's resolve for this camera and view
-  _p0: u32,
+  expo: f32,
   glare: f32,        // the lens glare's share of the light (0: none this frame)
+  valid: u32,        // 1: `hist` holds the previous frame's resolve
+  still: u32,        // 1: the camera is where it was in the last frame
   keep: u32,         // 1: something reads the resolved radiance (`hdr`) this frame
-  _p1: f32, _p2: f32,
+  moves: u32,        // 1: the raster G-buffer was drawn this frame, so `motion` is of it
+  _p0: u32, _p1: u32,
 }
 @group(0) @binding(0) var<uniform> tu: TaaU;
 @group(0) @binding(1) var raw: texture_2d<f32>;                      // view pass output: jittered samples, w = depth
 @group(0) @binding(2) var<storage, read_write> hdr: array<vec4f>;    // resolved linear radiance, w = depth
-// the last frame's result and this one's: (resolved rgb, frames accumulated)
+// the last frame's result and this one's: (resolved colour, tonemapped; confidence)
 @group(0) @binding(3) var hist: texture_2d<f32>;
 @group(0) @binding(7) var hist_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var out_tex: texture_storage_2d<rgba16float, write>;
 // the lens glare over the image (flare.rs), bilinear
 @group(0) @binding(5) var glare_tex: texture_2d<f32>;
 @group(0) @binding(6) var samp: sampler;
+// how far the surface at the pixel moved since the last frame, in pixels of the last image (raster.wgsl)
+@group(0) @binding(8) var motion: texture_2d<f32>;
 
-// frames a pixel's history averages at most: the Halton cycle (taa.rs JITTER_N)
-const N_MAX: f32 = 16.;
+// How much of the current sample is blended in: without confidence in the history, and at least
+const DEFAULT_HISTORY_BLEND_RATE: f32 = .1;
+const MIN_HISTORY_BLEND_RATE: f32 = .015;
 
-fn lum(c: vec3f) -> f32 { return dot(c, vec3f(.2126, .7152, .0722)); }
-fn tonemap(c: vec3f) -> vec3f { return 1. - exp(-max(c, vec3f(0.)) * tu.expo); }
-// Neighbourhood statistics and the clip are taken in YCoCg of the linear radiance. (On an exposure-compressed colour
-// they would bias the result: compression is concave, so with noisy samples the clipped history lands below the
-// neighbourhood's mean radiance.)
-fn ycocg(c: vec3f) -> vec3f { return vec3f(.25 * c.r + .5 * c.g + .25 * c.b, .5 * c.r - .5 * c.b, -.25 * c.r + .5 * c.g - .25 * c.b); }
-fn rgb(q: vec3f) -> vec3f { return max(vec3f(q.x + q.y - q.z, q.x + q.z, q.x - q.y - q.z), vec3f(0.)); }
+fn display(c: vec3f) -> vec3f { return 1. - exp(-c * tu.expo); }   // (view.wgsl tonemap)
+
+// Samples are blended tonemapped, in units of the exposure, and the result is mapped back
+// (https://gpuopen.com/learn/optimized-reversible-tonemapper-for-resolve).
+fn max3(x: vec3f) -> f32 { return max(x.r, max(x.g, x.b)); }
+fn tonemap(c: vec3f) -> vec3f { let e = max(c, vec3f(0.)) * tu.expo; return e / (max3(e) + 1.); }
+// (the floor: a light's history rounds to 1 in half floats)
+fn reverse_tonemap(c: vec3f) -> vec3f { return c / max(1. - max3(c), 1e-5) / tu.expo; }
+
+// The following 3 functions are from Playdead (MIT-licensed)
+// https://github.com/playdeadgames/temporal/blob/master/Assets/Shaders/TemporalReprojection.shader
+fn rgb_to_ycocg(c: vec3f) -> vec3f {
+  return vec3f(c.r / 4. + c.g / 2. + c.b / 4., c.r / 2. - c.b / 2., -c.r / 4. + c.g / 2. - c.b / 4.);
+}
+fn ycocg_to_rgb(c: vec3f) -> vec3f { return saturate(vec3f(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z)); }
+fn clip_towards_aabb_center(c: vec3f, lo: vec3f, hi: vec3f) -> vec3f {
+  let p = .5 * (hi + lo); let e = .5 * (hi - lo) + .00000001;
+  let v = c - p; let m = max3(abs(v / e));
+  if (m > 1.) { return p + v / m; }
+  return c;
+}
+
+// the pixel's light with the glare, tonemapped
+fn sample_at(q: vec2i, glare: vec3f) -> vec3f {
+  return tonemap(textureLoad(raw, clamp(q, vec2i(0), vec2i(tu.res) - 1), 0).rgb * (1. - tu.glare) + glare);
+}
+fn depth_at(q: vec2i) -> f32 { return textureLoad(raw, q, 0).w; }
+
+// The history at image position q: 5-sample Catmull-Rom (https://gist.github.com/TheRealMJP/c83b8c0f46b63f3a88a5986f4fa982b1),
+// without the corners
+// (https://www.activision.com/cdn/research/Dynamic_Temporal_Antialiasing_and_Upsampling_in_Call_of_Duty_v4.pdf#page=68)
+fn hist_uv(x: f32, y: f32) -> vec3f { return textureSampleLevel(hist, samp, vec2f(x, y) / tu.res, 0.).rgb; }
+fn hist_at(q: vec2f) -> vec3f {
+  let b = floor(q - .5) + .5; let f = q - b;
+  let w0 = f * (-.5 + f * (1. - .5 * f));
+  let w1 = 1. + f * f * (-2.5 + 1.5 * f);
+  let w2 = f * (.5 + f * (2. - 1.5 * f));
+  let w3 = f * f * (-.5 + .5 * f);
+  let w12 = w1 + w2;
+  let p0 = b - 1.; let p3 = b + 2.; let p12 = b + w2 / w12;
+  return hist_uv(p12.x, p0.y) * w12.x * w0.y
+       + hist_uv(p0.x, p12.y) * w0.x * w12.y
+       + hist_uv(p12.x, p12.y) * w12.x * w12.y
+       + hist_uv(p3.x, p12.y) * w3.x * w12.y
+       + hist_uv(p12.x, p3.y) * w12.x * w3.y;
+}
 // c as the nearest half float. The history is stored as such, and a store may cut the last bits off instead: each
 // frame's result feeds the next, so that would darken a still image step by step.
 fn to_half(c: vec3f) -> vec3f { return bitcast<vec3f>((bitcast<vec3u>(c) + 0x1000u) & vec3u(0xffffe000u)); }
-// Catmull-Rom weights of the 4 texels around a sample at fraction f past the second one
-fn cr(f: f32) -> vec4f {
-  return vec4f(f * (-.5 + f * (1. - .5 * f)), 1. + f * f * (-2.5 + 1.5 * f), f * (.5 + f * (2. - 1.5 * f)), f * f * (-.5 + .5 * f));
-}
-// The history at image position q: Catmull-Rom over the 4x4 texels around it (sharp under motion; exact at texel
-// centres). The two inner texels' weights are of one sign, so along each axis one bilinear read takes both.
-fn hist_at(q: vec2f) -> vec3f {
-  let hp = q - .5; let b = floor(hp); let wx = cr(hp.x - b.x); let wy = cr(hp.y - b.y);
-  let ix = wx.y + wx.z; let iy = wy.y + wy.z;
-  let ax = vec3f(ix, wx.x, wx.w); let ay = vec3f(iy, wy.x, wy.w);
-  let px = b.x + .5 + vec3f(wx.z / ix, -1., 2.); let py = b.y + .5 + vec3f(wy.z / iy, -1., 2.);
-  var H = vec3f(0.);
-  for (var j = 0; j < 9; j++) {
-    let x = j % 3; let y = j / 3;
-    H += ax[x] * ay[y] * textureSampleLevel(hist, samp, vec2f(px[x], py[y]) / tu.res, 0.).rgb;
-  }
-  return H;
-}
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (f32(gid.x) >= tu.res.x || f32(gid.y) >= tu.res.y) { return; }
   let ip = vec2i(gid.xy); let last = vec2i(tu.res) - 1;
-  // 3x3 neighbourhood: moments and bounds of the samples, and the nearest surface (its motion moves the pixel, so
-  // an edge's history follows the foreground); x: the pixel's own sample
-  var x = vec4f(0.);
-  var m1 = vec3f(0.); var m2 = vec3f(0.); var lo = vec3f(1e9); var hi = vec3f(-1e9);
-  var dmin = 1e30; var omin = vec2i(0);
-  var g = vec3f(0.);
-  if (tu.glare > 0.) { g = tu.glare * textureSampleLevel(glare_tex, samp, (vec2f(ip) + .5) / tu.res, 0.).rgb; }
-  for (var j = 0; j < 9; j++) {
-    let o = vec2i(j % 3, j / 3) - 1;
-    var s = textureLoad(raw, clamp(ip + o, vec2i(0), last), 0);
-    s = vec4f(s.rgb * (1. - tu.glare) + g, s.w);
-    if (j == 4) { x = s; }
-    let y = ycocg(s.rgb);
-    m1 += y; m2 += y * y; lo = min(lo, y); hi = max(hi, y);
-    if (s.w < dmin) { dmin = s.w; omin = o; }
-  }
-  let mu = m1 / 9.; let sd = sqrt(max(m2 / 9. - mu * mu, vec3f(0.)));
-  var c = x.rgb; var cnt = 1.;
+  var glare = vec3f(0.);
+  if (tu.glare > 0.) { glare = tu.glare * textureSampleLevel(glare_tex, samp, (vec2f(ip) + .5) / tu.res, 0.).rgb; }
+  let depth = depth_at(ip);
+  var color = sample_at(ip, glare);
+  var confidence = 1. / MIN_HISTORY_BLEND_RATE;
   if (tu.valid != 0u) {
-    // the nearest surface's point, from its sample's ray and depth, in the previous image
-    let ps = vec2f(ip + omin) + .5 + tu.jit;
-    let p = tu.eye.xyz + cam_dir(ps, tu.res, tu.tan_h, tu.rt.xyz, tu.up.xyz, tu.fw.xyz) * dmin;
-    let pp = cam_px(p, tu.prev_eye.xyz, tu.prev_rt.xyz, tu.prev_up.xyz, tu.prev_fw.xyz, tu.res, tu.tan_h);
-    let pv = vec2f(ip) + .5 + (pp.xy - ps);            // this pixel's centre, moved as that surface moved
-    if (pp.z > 0. && all(pv >= vec2f(0.)) && all(pv < tu.res)) {
-      let n0 = textureLoad(hist, vec2i(floor(pv)), 0).w;   // frames the history there holds (0: none)
-      if (n0 >= 1.) {
-        let H = max(hist_at(pv), vec3f(0.));
-        // clip toward the neighbourhood mean into its variance box (1 standard deviation, within the min/max)
-        let yh = ycocg(H);
-        let bl = max(mu - sd, lo); let bh = min(mu + sd, hi);
-        let ctr = .5 * (bl + bh); let ext = max(.5 * (bh - bl), vec3f(1e-6));
-        let v = yh - ctr; let k = max(abs(v.x) / ext.x, max(abs(v.y) / ext.y, abs(v.z) / ext.z));
-        var Hc = H;
-        if (k > 1.) { Hc = rgb(ctr + v / k); }
-        cnt = min(n0 + 1., N_MAX);
-        c = mix(Hc, x.rgb, 1. / cnt);
-      }
+    // the motion of the nearest of 5 samples (reduces aliasing on the edges of moving objects)
+    var cp = ip; var cd = depth;
+    for (var j = 0; j < 4; j++) {
+      let q = clamp(ip + vec2i(4 * (j & 1) - 2, 4 * (j >> 1) - 2), vec2i(0), last); let d = depth_at(q);
+      if (d < cd) { cp = q; cd = d; }
     }
+    var mv = vec2f(0.); var seen = true;   // (where it was) - (where it is), pixels
+    if (tu.moves != 0u) { mv = textureLoad(motion, cp, 0).xy; }
+    if (tu.still == 0u) {
+      let ps = vec2f(cp) + .5 + tu.jit;
+      let p = tu.eye.xyz + cam_dir(ps, tu.res, tu.eye.w, tu.rt.xyz, tu.up.xyz, tu.fw.xyz) * cd;
+      let pp = cam_px(p, tu.prev_eye.xyz, tu.prev_rt.xyz, tu.prev_up.xyz, tu.prev_fw.xyz, tu.res, tu.prev_eye.w);
+      mv += pp.xy - ps; seen = pp.z > 0.;
+    }
+    let hp = vec2f(ip) + .5 + mv;
+    if (seen && all(hp >= vec2f(0.)) && all(hp <= tu.res)) {
+      // constrain the history with 3x3 YCoCg variance clipping (reduces ghosting)
+      // https://developer.download.nvidia.com/gameworks/events/GDC2016/msalvi_temporal_supersampling.pdf
+      var m1 = vec3f(0.); var m2 = vec3f(0.);
+      for (var j = 0; j < 9; j++) {
+        var s = color; if (j != 4) { s = sample_at(ip + vec2i(j % 3, j / 3) - 1, glare); }
+        let y = rgb_to_ycocg(s); m1 += y; m2 += y * y;
+      }
+      let mean = m1 / 9.; let sd = sqrt(max(m2 / 9. - mean * mean, vec3f(0.)));
+      let h = ycocg_to_rgb(clip_towards_aabb_center(rgb_to_ycocg(hist_at(hp)), mean - sd, mean + sd));
+      // the longer the pixel has not moved, the more of its history it keeps (https://hhoppe.com/supersample.pdf, section 4.1)
+      confidence = select(1., textureLoad(hist, ip, 0).w + 10., all(abs(mv) < vec2f(.01)));
+      color = mix(h, color, clamp(1. / confidence, MIN_HISTORY_BLEND_RATE, DEFAULT_HISTORY_BLEND_RATE));
+    } else { confidence = 1.; }   // it was off the image
   }
-  c = to_half(min(c, vec3f(6e4)));
-  textureStore(hist_out, ip, vec4f(c, cnt));
-  if (tu.keep != 0u) { hdr[gid.y * u32(tu.res.x) + gid.x] = vec4f(c, x.w); }
-  textureStore(out_tex, ip, vec4f(tonemap(c), 1.));
+  textureStore(hist_out, ip, vec4f(to_half(color), min(confidence, 1e4)));
+  let c = reverse_tonemap(color);
+  if (tu.keep != 0u) { hdr[gid.y * u32(tu.res.x) + gid.x] = vec4f(c, depth); }
+  textureStore(out_tex, ip, vec4f(display(c), 1.));
 }
 
 // TAA off: the samples are the image
