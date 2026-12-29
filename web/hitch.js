@@ -1,6 +1,6 @@
 // For devices without developer tools: `ui=hitch` records the frames of the running scene for 15 seconds and shows what the
-// late ones have in common; `ui=cost` changes one setting at a time and shows what a frame takes with each. app.js imports
-// it before the renderer starts, so that its frames go through here.
+// late ones have in common; `ui=cost` shows what a frame takes at Low and at High, and at Low with one thing changed at a time.
+// app.js imports it before the renderer starts, so that its frames go through here.
 const SECONDS = 15, SETTLE = 8;
 const COST = new URLSearchParams(location.search).get('ui').split(',').includes('cost');   // (read now: app.js rewrites `ui`)
 const med = a => a.length ? [...a].sort((x, y) => x - y)[a.length >> 1] : 0;
@@ -53,63 +53,73 @@ function report(F, tm, tk) {
     `GPU frame ${st.gpuFrame.toFixed(1)} ms: ${top}`, `CPU ms: ${cpu}`].join('\n');
 }
 
-// `ui=cost`: what is tried, one line of the table each: settings changed from the ones the page started with, none that needs
-// other pipelines (app.js SAME), as no frame is drawn while those compile, and `how`: `aside` draws to a texture instead of the
-// canvas, which keeps its last picture; `area` shows the same canvas at half its width and height; `res` halves the canvas's own
-// size; `ahead` is pipelines.js's rcAhead.
-const OFF = { freezeCascades: 1, freeze: 1, direct: 0, near: 0, flare: 0, taa: 0 }, PLAIN = ['as it is', {}];
-const TRIES = [PLAIN, ['drawn but not shown', {}, { aside: 1 }], ['shown at 1/4 size', {}, { area: 1 }], ['no direct light', { direct: 0 }],
+// `ui=cost`: what a frame takes at the Low and the High preset, pass by pass, then with one thing changed at a time from Low
+// (TRIES, a line of the table each): settings, none that needs other pipelines (app.js SAME), as no frame is drawn while those
+// compile; or, with `res`, the canvas at half its width and height.
+const TRIES = [['no direct light', { direct: 0 }],
   // its parts (viewer.rs SKIP); what `no direct light` saves beyond them is the updates of the probes' shadow factors
-  [' no direct passes', { skip: 'passes' }], [' none at probe hits', { skip: 'probehits' }], [' none at pixel hits', { skip: 'pixelhits' }], PLAIN,
-  ['nothing updates', { freeze: 1, freezeCascades: 1 }], ['cascades frozen', { freezeCascades: 1 }], ['nothing moves', { freeze: 1 }],
-  [' none of those 3', { skip: 'passes.probehits.pixelhits' }], [' no edge refining', { skip: 'edges' }], PLAIN,
-  ['no near trace', { near: 0 }], ['1/4 of the pixels', {}, { res: 1 }], ['1/2 the probe work', { giQuality: 'low' }], ['low shadow quality', { shadowQuality: 'low' }],
-  ['3 frames at once', {}, { ahead: 3 }], ['six things off', OFF], PLAIN];
-const FIRST = 6, WAIT = 2, EACH = 4;   // seconds: for the scene to settle, until a change has taken effect, and measured
-let aside = false;
-if (COST && window.GPUCanvasContext) {
-  const C = GPUCanvasContext.prototype, { configure, getCurrentTexture } = C, conf = new WeakMap(), own = new WeakMap();
-  C.configure = function (c) { conf.set(this, c); return configure.call(this, c); };
-  C.getCurrentTexture = function () {
-    const c = conf.get(this); if (!aside || !c) return getCurrentTexture.call(this);
-    const { width, height } = this.canvas; let t = own.get(this);
-    if (t?.width !== width || t.height !== height) {
-      t?.destroy(); own.set(this, t = c.device.createTexture({ size: [width, height], format: c.format, usage: c.usage ?? GPUTextureUsage.RENDER_ATTACHMENT, viewFormats: c.viewFormats ?? [] }));
-    }
-    return t;
-  };
+  [' no direct passes', { skip: 'passes' }], [' none at probe hits', { skip: 'probehits' }], [' none at pixel hits', { skip: 'pixelhits' }],
+  [' none of those 3', { skip: 'passes.probehits.pixelhits' }],
+  ['nothing moves', { freeze: 1 }], ['2 near rays', { nearRays: 2 }],
+  ['1/4 of the pixels', {}, true], ['six things off', { freezeCascades: 1, freeze: 1, direct: 0, near: 0, flare: 0, taa: 0 }]];
+// seconds: for the scene to settle; Low at the start and the end, and what goes before the end one; each of the four blocks of
+// Low and High, and of a line (without the change, with it twice, and without it again, so a phone that slows down counts in
+// both alike); and how much of a block passes before its frames count
+const FIRST = 6, PLAIN = 4, LAST = 2, PRESET = 4, BLOCK = 2, DROP = .5;
+const mean = a => a.reduce((s, x) => s + x, 0) / a.length;
+// what `sec` seconds of frames take: on the GPU's clock from a frame's first mark to its last (perf.rs MARKS; without the
+// slowest tenth, as single long frames would decide so short a mean), and shown
+async function frameMs(sec) {
+  window.rc.marks(); frames.length = 0;
+  await sleep(sec * 1000);
+  const g = []; let m; do { m = window.rc.marks(); for (let i = 0; i < m.length; i += 4) g.push(m[i + 2] - m[i + 1]); } while (g.length < 3 && !await sleep(250));
+  g.sort((a, b) => a - b);
+  return { gpu: mean(g.slice(0, Math.ceil(.9 * g.length))), shown: (frames.at(-1).t - frames[0].t) / (frames.length - 1) };
 }
-// means of the GPU's times over the frames whose next one was timed too (perf.rs MARKS): from one start to the next, which is the
-// time between the frame's own marks plus the gap to the next frame's; and how much later than the end mark its last pass ended
-function gpuTimes(m) {
-  const F = []; for (let i = 0; i < m.length; i += 4) F.push(m.slice(i, i + 4));
-  F.sort((a, b) => a[0] - b[0]);
-  const P = F.slice(1).map((g, i) => [F[i], g]).filter(([f, g]) => g[0] === f[0] + 1);
-  const mean = f => P.length ? P.reduce((s, p) => s + f(...p), 0) / P.length : NaN;
-  return [mean((f, g) => g[1] - f[1]), mean(f => f[2] - f[1]), mean((f, g) => g[1] - f[2]), mean(f => f[3] - f[2])];
-}
-// (columns: from one frame to the next on the display's clock, and on the GPU's; its parts, a frame's own and the gap; the last
-// pass's end after the end mark; the page's part; KB written to the GPU)
+// the passes' times by label (perf.rs: running means, over the last second or two)
+const passes = () => { const o = {}; for (const [k, v] of JSON.parse(window.rc.state()).passes) o[k] = (o[k] ?? 0) + v; return o; };
 async function costs() {
-  const wrap = document.getElementById('wrap'), first = JSON.parse(window.rc.state()), start = first.controls;
-  const rows = [`${first.scene}, ${first.res.join('x')}, screen ${innerWidth}x${innerHeight} at ${devicePixelRatio.toFixed(2)}`, navigator.userAgent.replace(/^Mozilla\/5.0 /, ''),
-    'ms per frame'.padEnd(19) + ' shown start   GPU   gap  late  page  KB'];
-  const total = FIRST + TRIES.length * (WAIT + EACH), col = (x, w = 6, d = 1) => x.toFixed(d).padStart(w);
-  for (const [n, [name, set, how = {}]] of TRIES.entries()) {
-    const keys = Object.keys(set);
-    for (const k of keys) window.rc.set(k, set[k]);
-    if (how.res) wrap.style.cssText = 'width:50%;height:50%';
-    if (how.area) wrap.style.cssText = 'transform:scale(.5);transform-origin:0 0';
-    aside = !!how.aside; window.rcAhead = how.ahead;
-    say(`${n + 1} of ${TRIES.length}: ${name.trim()}${aside ? ' (the picture stands still)' : ''}. Please don't touch the screen (${total - (n && FIRST) - n * (WAIT + EACH)} s left)\n\n${rows.join('\n')}`, n && rows.join('\n'));
-    await sleep((n ? WAIT : FIRST + WAIT) * 1000); frames.length = 0; window.rc.marks();
-    await sleep(EACH * 1000);
-    while (frames.length < 5) await sleep(250);
-    const F = frames.slice(), [step, gpu, gap, late] = gpuTimes(Array.from(window.rc.marks()));
-    rows.push(name.padEnd(19) + col((F.at(-1).t - F[0].t) / (F.length - 1)) + col(step) + col(gpu) + col(gap) + col(late) + col(med(F.map(f => f.ms))) + col(med(F.map(f => f.kb)), 4, 0));
-    for (const k of keys) window.rc.set(k, start[k] === true ? 1 : start[k] === false ? 0 : start[k]);
-    wrap.style.cssText = ''; aside = false; window.rcAhead = undefined;
+  const wrap = document.getElementById('wrap'), start = JSON.parse(window.rc.state()).controls, { low, high } = window.rc.quality();
+  const set = o => { for (const [k, v] of Object.entries(o)) window.rc.set(k, v === true ? 1 : v === false ? 0 : v); };
+  const col = (x, w = 7) => x.toFixed(1).padStart(w), pct = (x, w) => ((x > 0 ? '+' : '') + x.toFixed(0) + '%').padStart(w);
+  const build = await fetch('./pkg/build-id.txt').then(r => r.ok ? r.text() : '?', () => '?');
+  // the pairs' mean saving in percent, and how far apart the two are
+  const saves = t => { const [a, b] = [[0, 1], [3, 2]].map(([i, j]) => 100 * (1 - t[j] / t[i])); return pct((a + b) / 2, 7) + Math.abs(a - b).toFixed(0).padStart(8); };
+  set(low); await sleep(200);
+  const st = JSON.parse(window.rc.state()), base = st.controls;
+  const rows = [`${st.scene}, ${st.res.join('x')}, screen ${innerWidth}x${innerHeight} at ${devicePixelRatio.toFixed(2)}, build ${build.trim()}`, navigator.userAgent.replace(/^Mozilla\/5.0 /, '')];
+  const info = rows.length;
+  let left = FIRST + 4 * PRESET + 2 * PLAIN + LAST + TRIES.length * 4 * BLOCK;
+  const tell = what => say(`${what}. Please don't touch the screen (${left} s left)\n\n${rows.join('\n')}`, rows.length > info && rows.join('\n'));
+  tell('settling at Low'); await sleep(FIRST * 1000); left -= FIRST;
+  // High, Low, Low, High: their frames, and their passes at the end of each block
+  const T = [], P = { high: [], low: [] };
+  for (const q of ['high', 'low', 'low', 'high']) {
+    tell(`the ${q === 'low' ? 'Low' : 'High'} preset`); set(q === 'low' ? low : high);
+    await sleep(DROP * 1000); T.push(await frameMs(PRESET - DROP)); P[q].push(passes()); left -= PRESET;
   }
+  set(low);
+  const two = (i, j, k) => (T[i][k] + T[j][k]) / 2, of = (q, k) => mean(P[q].map(p => p[k] ?? 0));
+  rows.push('ms per frame'.padEnd(20) + '   High    Low  saves  pairs differ', 'GPU'.padEnd(20) + col(two(0, 3, 'gpu')) + col(two(1, 2, 'gpu')) + saves(T.map(t => t.gpu)),
+    'shown'.padEnd(20) + col(two(0, 3, 'shown')) + col(two(1, 2, 'shown')) + saves(T.map(t => t.shown)));
+  // (passes may overlap: their times don't add up to the frame's)
+  for (const k of Object.keys({ ...P.low[0], ...P.high[0] }).sort((a, b) => of('low', b) - of('low', a)).slice(0, 14)) rows.push(` ${k}`.padEnd(20) + col(of('high', k)) + col(of('low', k)));
+  tell('Low'); const before = await frameMs(PLAIN); left -= PLAIN;
+  rows.push('GPU ms, one change'.padEnd(20) + '    Low  so set  saves  pairs differ');
+  for (const [n, [name, to, res]] of TRIES.entries()) {
+    tell(`Low, ${n + 1} of ${TRIES.length}: ${name.trim()}`);
+    const back = Object.fromEntries(Object.keys(to).map(k => [k, base[k]])), t = [];
+    for (let i = 0; i < 4; i++) {
+      const on = i === 1 || i === 2; set(on ? to : back); if (res) wrap.style.cssText = on ? 'width:50%;height:50%' : '';
+      await sleep(DROP * 1000); t.push((await frameMs(BLOCK - DROP)).gpu);
+    }
+    set(back); wrap.style.cssText = ''; left -= 4 * BLOCK;
+    rows.push(name.padEnd(20) + col((t[0] + t[3]) / 2) + col((t[1] + t[2]) / 2, 8) + saves(t));
+  }
+  tell('Low again'); await sleep(LAST * 1000);
+  const after = await frameMs(PLAIN);
+  rows.push(`Low, start and end:   GPU ${col(before.gpu, 0)} and ${col(after.gpu, 0)} (${pct(100 * (after.gpu / before.gpu - 1), 0)}), shown ${col(before.shown, 0)} and ${col(after.shown, 0)}`);
+  set(Object.fromEntries(Object.keys(low).map(k => [k, start[k]])));
   return rows.join('\n');
 }
 async function hitches() {
