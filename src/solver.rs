@@ -1037,8 +1037,7 @@ impl Solver {
             &irr_layout,
             &[irr.as_entire_binding(), irr_u_near.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
         );
-        // (mover levels start on whole workgroups: MoverGpu::texels)
-        let hit = HitPass::new(device, &prelude, &g0_layout, &work, scr0, (n_total - near_base).max(movers.texels.div_ceil(64)));
+        let hit = HitPass::new(device, &prelude, &g0_layout, &work, scr0, (n_total - near_base).max(movers.most_groups()));
         // (the cascades' hits take their light in place: nothing writes the output, which can't be `dummy`, read in g0_casc)
         let hit_bg = hit.bind(device, &storage_zeroed(device, "no hit output", 64));
         let hit_bg_near = hit.bind(device, &near_buf);

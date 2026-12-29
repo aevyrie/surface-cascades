@@ -44,6 +44,57 @@ const MAX_LOD: u32 = 5;
 /// log2 of how much slower a mover nothing reads updates
 const UNREAD: i32 = 3;
 
+/// The texels of mover_common.wgsl `mv_due` in blocks of whole workgroups, `count` of them, `wide` workgroups each: `at`
+/// the first block's texel (over all levels), `step` from one block to the next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Run {
+    mover: u32,
+    at: u32,
+    step: u32,
+    wide: u32,
+    count: u32,
+}
+
+/// Those of one mover's probes `of` (numbers in the level `lv`: MoverU.lv) that update every 2^e frames.
+fn due_run(lv: [u32; 4], of: std::ops::Range<u32>, mover: u32, e: u32, frame: u32) -> Option<Run> {
+    let [_, _, first, r] = lv;
+    let block = (r * r).max(64);
+    let (from, to) = (of.start * r * r / block, (of.end * r * r).div_ceil(block));
+    let from = from + (from.wrapping_add(frame).wrapping_neg() & ((1 << e) - 1));
+    (from < to).then(|| Run { mover, at: first + from * block, step: block << e, wide: block / 64, count: (to - from).div_ceil(1 << e) })
+}
+
+impl Run {
+    fn groups(&self) -> u32 {
+        self.wide * self.count
+    }
+    /// It has every texel of its mover's level, `r` among them.
+    fn holds(&self, r: &Run) -> bool {
+        self.mover == r.mover && self.step == self.wide * 64 && (self.at..self.at + self.step * self.count).contains(&r.at)
+    }
+}
+
+/// mover_casc.wgsl `Runs`: this frame's, then last frame's to copy, but for the levels that update whole.
+fn runs_uniform(due: &[Run], last: &[Run]) -> (RunsUniform, u32) {
+    let mut u = RunsUniform::zeroed();
+    let mut groups = 0;
+    let copies = last.iter().filter(|l| !due.iter().any(|r| r.holds(l)));
+    for (i, (r, copy)) in due.iter().map(|r| (r, 0)).chain(copies.map(|r| (r, 1 << 31))).enumerate() {
+        u.h[0] += 1;
+        u.r[i] = [groups, r.at, r.step, r.wide | r.mover << 8 | copy];
+        groups += r.groups();
+    }
+    u.h[1] = groups;
+    (u, groups)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RunsUniform {
+    h: [u32; 4],
+    r: [[u32; 4]; 2 * MAXM * MAXL],
+}
+
 /// Mirrors `MoverU` in shaders/mover_common.wgsl (group 0, binding 11).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -220,8 +271,20 @@ pub struct MoverGpu {
     /// 8 vec4 per probe (slot 0 = world pos, w = mover): also the overlay's position source
     pub link: wgpu::Buffer,
     /// radiance, two halves of `texels`: the cascade writes half `cur` and reads the level above (and history) from the other
+    /// (as they stood after the last frame but for that frame's updates, which the cascade copies: `due`, `last`)
     rad: wgpu::Buffer,
     cur: usize,
+    runs_u: wgpu::Buffer,
+    /// the texels this frame updates, and those that the last frame encoded did; the workgroups of both
+    now: Vec<Run>,
+    last: Vec<Run>,
+    groups: u32,
+    /// this frame's passes are encoded: the next one writes the other half
+    ran: std::sync::atomic::AtomicBool,
+    /// per mover: the level its probes were last integrated at
+    level: Vec<i32>,
+    /// per mover and level: its probes, by number in the level
+    of: Vec<[std::ops::Range<u32>; MAXL]>,
     /// radiance texels, all levels
     pub texels: u32,
     /// level-0 probes (the overlay)
@@ -285,13 +348,17 @@ impl MoverGpu {
         // level j: r = r0 * 2^j directions per side (the world cascade's), radiance texels from rad_base
         let mut rad_n = 0u64;
         let mut tex_n = vec![[0u64; MAXL]; spheres.len()];
+        let mut of = vec![[const { 0..0 }; MAXL]; spheres.len()];
         for (j, &(first, count)) in mi.levels.iter().enumerate() {
             let r = r0 << j;
             uni.lv[j] = [first, count, rad_n as u32, r];
             // (levels start on whole workgroups of mover_casc.wgsl, so one never holds two levels' probes)
             rad_n = (rad_n + count as u64 * (r * r) as u64).next_multiple_of(64);
-            for k in first..first + count {
-                tex_n[mi.loc[2 * k as usize][3] as usize][j] += (r * r) as u64;
+            for k in 0..count {
+                let m = mi.loc[2 * (first + k) as usize][3] as usize;
+                tex_n[m][j] += (r * r) as u64;
+                let o: &mut std::ops::Range<u32> = &mut of[m][j];
+                *o = if o.is_empty() { k } else { o.start }..k + 1;
             }
         }
         uni.a = [mi.grids.len() as u32, 0, 0, 0];
@@ -303,6 +370,13 @@ impl MoverGpu {
             link: storage_zeroed(device, "mover link", n * 8 * 16),
             rad: storage_zeroed(device, "mover rad", 2 * rad_n.max(1) * 16),
             cur: 0,
+            runs_u: uniform_init(device, "mover runs", &RunsUniform::zeroed()),
+            now: vec![],
+            last: vec![],
+            groups: 0,
+            ran: false.into(),
+            level: vec![-1; spheres.len()],
+            of,
             texels: rad_n as u32,
             m,
             m_all,
@@ -330,7 +404,7 @@ impl MoverGpu {
         }
         let l1 = layout(device, "mover link g1", &[storage_entry(0, false)]);
         let l2 = layout(device, "mover irr g1", &[storage_entry(0, true), storage_entry(1, false)]);
-        let l3 = layout(device, "mover casc g1", &[storage_entry(0, true), storage_entry(1, false), storage_entry(2, false), dyn_uniform_entry(3, crate::solver::DISP_BYTES)]);
+        let l3 = layout(device, "mover casc g1", &[storage_entry(0, true), storage_entry(1, false), storage_entry(2, false), dyn_uniform_entry(3, crate::solver::DISP_BYTES), uniform_entry(4)]);
         let mk = |label: &str, file: &'static str, l: &wgpu::BindGroupLayout| {
             let p = prelude.clone();
             compute_pipeline(device, label, move || {
@@ -343,7 +417,7 @@ impl MoverGpu {
             casc_pipe: mk("mover cascade", "mover_casc.wgsl", &l3),
             irr_pipe: mk("mover irradiance", "mover_irr.wgsl", &l2),
             link_bg: bind_group(device, "mover link", &l1, &[self.link.as_entire_binding()]),
-            casc_bg: bind_group(device, "mover casc", &l3, &[self.link.as_entire_binding(), self.rad.as_entire_binding(), hit.work(), hit.chunk_binding()]),
+            casc_bg: bind_group(device, "mover casc", &l3, &[self.link.as_entire_binding(), self.rad.as_entire_binding(), hit.work(), hit.chunk_binding(), self.runs_u.as_entire_binding()]),
             hit_bg: hit.bind(device, &self.rad),
             irr_bg: bind_group(device, "mover irr", &l2, &[self.rad.as_entire_binding(), irr.as_entire_binding()]),
         });
@@ -352,6 +426,12 @@ impl MoverGpu {
     /// probes of all levels
     pub fn probes(&self) -> u32 {
         self.m_all
+    }
+
+    /// the most workgroups that a frame's cascade can take: every texel's update, and as many copies
+    pub fn most_groups(&self) -> u32 {
+        let whole = |(i, j): (usize, usize)| due_run(self.uni.lv[j], self.of[i][j].clone(), i as u32, 0, 0).map_or(0, |r| r.groups());
+        2 * (0..self.of.len()).flat_map(|i| (0..MAXL).map(move |j| (i, j))).map(whole).sum::<u32>()
     }
 
     /// Poses + pass parameters for this frame. `on` = state.moverProbes; contact = moverContact (m, 0 = off).
@@ -380,7 +460,13 @@ impl MoverGpu {
         if fresh {
             self.fine.fill(MAXL as i32);
         }
-        self.cur ^= 1;
+        if std::mem::take(self.ran.get_mut()) {
+            self.cur ^= 1;
+            self.last = std::mem::take(&mut self.now);
+            for (at, info) in self.level.iter_mut().zip(&self.uni.info) {
+                *at = if info[1] != 0 { info[0].min(self.uni.c[2] as i32 - 1) } else { -1 };
+            }
+        }
         self.uni.off[2] = self.cur as u32 * self.texels;
         self.uni.off[3] = (self.cur ^ 1) as u32 * self.texels;
         self.last_key = Some(key);
@@ -418,8 +504,9 @@ impl MoverGpu {
             return;
         }
         let top = self.uni.c[2] as i32 - 1;
-        let mut texels: Vec<(i32, u64, u64)> = vec![]; // (period's log2, texels, those of a group) per mover level traced
-        let mut now = 0u64;
+        let mut texels: Vec<(i32, usize, usize)> = vec![]; // (period's log2, mover, level) per mover level traced
+        let mut now = vec![]; // (mover, level): those traced whole
+        let mut whole = 0u32;
         for (i, &(c, r)) in self.spheres.iter().enumerate() {
             let p = Vec3::from_slice(&self.uni.pos[i][..3]);
             let rot = Mat3::from_cols(Vec3::from_slice(&self.uni.rot[i][0][..3]), Vec3::from_slice(&self.uni.rot[i][1][..3]), Vec3::from_slice(&self.uni.rot[i][2][..3]));
@@ -445,25 +532,29 @@ impl MoverGpu {
             if self.uni.info[i][1] == 0 {
                 continue;
             }
+            whole |= ((read != self.level[i]) as u32) << i;
             for j in read..=top {
-                let n = self.tex_n[i][j as usize];
                 if j < bring {
-                    now += n;
+                    now.push((i, j as usize));
                 } else {
-                    let r = self.uni.lv[j as usize][3] as u64;
-                    texels.push((j.max(l) + z, n, (r * r).max(64)));
+                    texels.push((j.max(l) + z, i, j as usize));
                 }
             }
         }
-        let total = |z: i32| texels.iter().map(|&(e, n, _)| n >> (e + z)).sum::<u64>();
+        let total = |z: i32| texels.iter().map(|&(e, i, j)| self.tex_n[i][j] >> (e + z)).sum::<u64>();
         let z = (0..MAX_LOD as i32).find(|&z| total(z) <= budget).unwrap_or(MAX_LOD as i32);
         for info in &mut self.uni.info[..self.spheres.len()] {
             info[2] += z;
         }
-        self.due = now + total(z);
-        // (mover_common.wgsl mv_due takes whole groups; a level's texels begin and end within one)
-        self.most = now + texels.iter().map(|&(e, n, g)| n.min((n / (g << (e + z)) + 2) * g)).sum::<u64>();
+        self.due = now.iter().map(|&(i, j)| self.tex_n[i][j]).sum::<u64>() + total(z);
         self.uni.c[0] = self.uni.c[0].wrapping_add(1);
+        self.uni.b[3] = whole as f32;
+        let all = now.iter().map(|&(i, j)| (0, i, j)).chain(texels.iter().map(|&(e, i, j)| (e + z, i, j)));
+        self.now = all.filter_map(|(e, i, j)| due_run(self.uni.lv[j], self.of[i][j].clone(), i as u32, e as u32, self.uni.c[0])).collect();
+        self.most = self.now.iter().map(|r| r.groups() as u64 * 64).sum();
+        let runs;
+        (runs, self.groups) = runs_uniform(&self.now, &self.last);
+        uploads.write_buffer(&self.runs_u, 0, bytemuck::bytes_of(&runs));
         uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
     }
 
@@ -471,7 +562,8 @@ impl MoverGpu {
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup, g0_irr: &wgpu::BindGroup, hit: &crate::solver::HitPass) {
         let (Some(p), true) = (&self.passes, self.active) else { return };
         let (Some(link_pipe), Some(casc_pipe), Some(shade), Some(irr_pipe)) = (p.link_pipe.get(), p.casc_pipe.get(), hit.pipe.get(), p.irr_pipe.get()) else { return };
-        for (rays, at) in hit.chunks(self.texels, self.most) {
+        // (one workgroup at least: the first chunk brings the links)
+        for (rays, at) in hit.chunks(self.groups.max(1) * 64, self.most) {
             hit.clear(enc);
             serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("movers"), timestamp_writes: timer.writes("movers") });
@@ -492,6 +584,7 @@ impl MoverGpu {
         pass.set_bind_group(0, g0_irr, &[]);
         pass.set_bind_group(1, &p.irr_bg, &[]);
         dispatch_1d(&mut pass, self.m_all);
+        self.ran.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -510,5 +603,70 @@ mod tests {
             assert!((a.s, a.dims, a.min) == (b.s, b.dims, b.min) && a.index == b.index && a.pos == b.pos && a.nrm == b.nrm);
         }
         assert!(levels_from(&grids, &bytes[4..]).is_none());
+    }
+
+    /// The texels that the cascade's threads visit are those of mv_due, each once, and with the copies each frame's half
+    /// of the radiance has every texel's newest value, also after frames that were not encoded.
+    #[test]
+    fn runs_visit_what_is_due_and_leave_no_stale_half() {
+        // two movers' probes per level, as MoverGpu::new lays them out (r0 = 4)
+        let count = [[37u32, 90], [11, 23], [3, 7], [1, 2]];
+        let (mut lv, mut n) = ([[0u32; 4]; MAXL], 0);
+        for j in 0..MAXL {
+            let r = 4 << j;
+            lv[j] = [0, count[j][0] + count[j][1], n, r];
+            n = (n + (count[j][0] + count[j][1]) * r * r).next_multiple_of(64);
+        }
+        let of = |i: usize, j: usize| if i == 0 { 0..count[j][0] } else { count[j][0]..count[j][0] + count[j][1] };
+        let (mut half, mut truth) = ([vec![0u32; n as usize], vec![0u32; n as usize]], vec![0u32; n as usize]);
+        let (mut cur, mut now, mut last, mut ran) = (0, vec![], vec![], false);
+        for frame in 1..400u32 {
+            if std::mem::take(&mut ran) {
+                cur ^= 1;
+                last = std::mem::take(&mut now);
+            }
+            // the periods change now and then, a mover's finest level is not always read, and it is off for a while
+            let e = |i: usize, j: usize| (j as u32 + (frame / 50 + i as u32) % 4) * (frame % 97 > 2) as u32;
+            let read = |i: usize, j: usize| j >= (frame as usize / 70 + i) % 3 && !(i == 1 && (100..140).contains(&frame));
+            let movers = || (0..2).flat_map(|i| (0..MAXL).map(move |j| (i, j))).filter(|&(i, j)| read(i, j));
+            now = movers().filter_map(|(i, j)| due_run(lv[j], of(i, j), i as u32, e(i, j), frame)).collect::<Vec<_>>();
+            // mover_common.wgsl mv_due
+            let owner = |t: u32| {
+                let j = (0..MAXL).rev().find(|&j| t >= lv[j][2]).unwrap();
+                let k = (t - lv[j][2]) / (lv[j][3] * lv[j][3]);
+                (0..2).find(|&i| of(i, j).contains(&k)).map(|i| (i, j))
+            };
+            let due = |t: u32| owner(t).is_some_and(|(i, j)| read(i, j) && ((t - lv[j][2]) / (lv[j][3] * lv[j][3]).max(64)).wrapping_add(frame) % (1 << e(i, j)) == 0);
+            if frame % 11 == 0 {
+                continue; // not encoded
+            }
+            let (u, groups) = runs_uniform(&now, &last);
+            let whole = |(i, j): (usize, usize)| due_run(lv[j], of(i, j), i as u32, 0, 0).unwrap().groups();
+            assert!(groups <= 2 * (0..2).flat_map(|i| (0..MAXL).map(move |j| (i, j))).map(whole).sum::<u32>());
+            let mut seen = vec![0; n as usize];
+            for wg in 0..groups {
+                let run = u.r[..u.h[0] as usize].iter().rfind(|r| r[0] <= wg).unwrap();
+                let (at, wide) = (wg - run[0], run[3] & 255);
+                for x in 0..64 {
+                    let t = run[1] + at / wide * run[2] + at % wide * 64 + x;
+                    if t >= n || owner(t).is_none_or(|(i, _)| i as u32 != run[3] >> 8 & 255) {
+                        continue;
+                    }
+                    if run[3] >> 31 == 1 {
+                        if !due(t) {
+                            half[cur][t as usize] = half[cur ^ 1][t as usize];
+                        }
+                    } else {
+                        assert!(due(t));
+                        seen[t as usize] += 1;
+                        half[cur][t as usize] = frame;
+                        truth[t as usize] = frame;
+                    }
+                }
+            }
+            assert!((0..n).all(|t| seen[t as usize] == due(t) as u32), "frame {frame}");
+            assert!(half[cur] == truth, "frame {frame}");
+            ran = true;
+        }
     }
 }

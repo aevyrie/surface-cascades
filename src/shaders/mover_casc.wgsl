@@ -13,6 +13,13 @@
 @group(1) @binding(1) var<storage, read_write> mv_rad: array<vec4f>;   // from texel mu.off.z this frame's radiance, from mu.off.w last frame's
 @group(1) @binding(2) var<storage, read_write> work: array<atomic<u32>>;
 @group(1) @binding(3) var<uniform> disp: Disp;   // d.x: the dispatch's first workgroup
+// The texels to visit (movers.rs `due_run`), as runs of blocks of whole workgroups: h: the runs, their workgroups; per
+// run its first workgroup, its first block's texel, the texels from a block to the next, and the workgroups per block
+// + 256 * mover + RUN_COPY. The runs trace the texels due this frame, or with RUN_COPY bring those that updated in the
+// last one over from its half of mv_rad: all others are the same in both halves, so each frame's half is whole.
+struct Runs { h: vec4u, r: array<vec4u, 64> }
+const RUN_COPY: u32 = 1u << 31u;
+@group(1) @binding(4) var<uniform> runs: Runs;
 fn mv_prev(i: u32) -> vec4f { return mv_rad[mu.off.w + i]; }
 
 fn parent_rad(lv: i32, g: i32, ds: array<vec3f, 4>) -> vec3f {
@@ -41,7 +48,12 @@ fn mover_quad(j: i32, k: i32, c: vec2i, nc: vec3f) -> vec3f {
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let J = i32(mu.c.z);
-  let x = flat_id(gid, nwg); let ia = disp.d.x * 64u + x; let to = mu.off.z + ia;
+  let x = disp.d.x * 64u + flat_id(gid, nwg); let wg = x / 64u;
+  if (wg >= runs.h.y) { return; }
+  var lo = 0u; var hi = runs.h.x;   // the last run that starts at or before wg
+  while (hi - lo > 1u) { let c = (lo + hi) / 2u; if (runs.r[c].x <= wg) { lo = c; } else { hi = c; } }
+  let run = runs.r[lo]; let wide = run.w & 255u; let at = wg - run.x;
+  let ia = run.y + at / wide * run.z + at % wide * 64u + x % 64u; let to = mu.off.z + ia;
   // level of radiance texel ia: levels are stored in order from texel lv[j].z
   var j = 0;
   for (var l = 1; l < MAXML; l++) { if (l < J && ia >= mu.lv[l].z) { j = l; } }
@@ -52,9 +64,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let uv = vec2f(f32(t0 % r), f32(t0 / r)) + .5; let rf = f32(r);
   let p0 = link[8 * k];
   let m = i32(p0.w + .5); let R = mu.rot[m]; let P = p0.xyz;
+  if (u32(m) != ((run.w >> 8u) & 255u)) { return; }   // (a block may hold two movers' probes)
+  let due = mv_due(m, j, i);
+  if ((run.w & RUN_COPY) != 0u) { if (!due) { mv_rad[to] = mv_prev(ia); } return; }
+  if (!due) { return; }
   // a buried probe (link pass) has no radiance: its rays would start inside another solid
-  if (j >= mv_lv(m) && link[8 * k + 7].x > .5) { mv_rad[to] = vec4f(0.); return; }
-  if (!mv_due(m, j, i)) { mv_rad[to] = mv_prev(ia); return; }
+  if (link[8 * k + 7].x > .5) { mv_rad[to] = vec4f(0.); return; }
   // the levels finer than those the mover kept current start without history
   let back = j < mu.info[m].w;
   let d = normalize(R * oct_dec(uv / rf * 2. - 1.));

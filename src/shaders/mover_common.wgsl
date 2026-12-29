@@ -8,7 +8,7 @@ struct MoverU {
   dims: array<vec4i, 32>,     // [mover * MAXML + level]: nx, ny, nz, cell offset
   info: array<vec4i, 8>,      // LOD level, active, its period's extra log2, finest level current (movers.rs schedule)
   a: vec4u,                   // number of movers, lookups on, contact on, bits: the movers that moved this frame
-  b: vec4f,                   // contact range, temporal, fresh, -
+  b: vec4f,                   // contact range, temporal, fresh, bits: the movers whose probes all integrate this frame (mover_irr.wgsl)
   c: vec4u,                   // frame, r0, number of mover levels, probes of all levels
   lv: array<vec4u, 4>,        // per level: first probe, probe count, first radiance texel, r (directions per side)
   off: vec4u,                 // first vec4 of the probes' local pos / normal in g_pn, first probe in g_irr; this frame's and last frame's first texel (mover_casc.wgsl mv_rad)
@@ -31,8 +31,9 @@ fn mv_lv(m: i32) -> i32 { return min(mu.info[m].x, i32(mu.c.z) - 1); }
 // whether texel i of mover m's level j (counted over the level's probes, r² each) updates this frame: every
 // 2^(max(j, L) + z) frames (the world cascade's default rate; L: the mover's LOD level, z: what its readers and the
 // texel budget slow it by, movers.rs schedule), round robin over the probes, those of a cascade workgroup together;
-// a level finer than those the mover kept current, every frame. No level below the one it is read at.
+// a level finer than those the mover kept current, every frame. No level below the one it is read at, and none of a
+// mover that is off. (movers.rs `due_run` lists the same texels.)
 fn mv_due(m: i32, j: i32, i: u32) -> bool {
   let rr = mu.lv[j].w * mu.lv[j].w; let e = u32(max(j, mu.info[m].x) + mu.info[m].z);
-  return j >= mv_lv(m) && (j < mu.info[m].w || (i / max(rr, 64u) + mu.c.x) % (1u << e) == 0u);
+  return mu.info[m].y != 0 && j >= mv_lv(m) && (j < mu.info[m].w || (i / max(rr, 64u) + mu.c.x) % (1u << e) == 0u);
 }

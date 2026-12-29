@@ -421,6 +421,11 @@ probes'. Then z grows for all movers together until the texels they trace in a f
 GI budget, whatever the quality (`MOVER_TEXELS`), so their cost has a ceiling however many there are. Levels a mover
 comes to be read at finer than those it kept current are brought in at once.
 
+A frame visits only what is due. The renderer lists the due texels as runs of workgroups (`due_run`), the cascade is
+dispatched for those, and a probe whose texels wait keeps its irradiance. The radiance is in two halves, one read while
+the other is written, so the runs of the frame before come again as copies: after them both halves hold every texel's
+last update. The halves swap only when the passes ran.
+
 The clipmap holds the rigid movers too, apart from the static instances (`clip_movers.rs`): the bricks within the
 distance cap of a mover's box have slots in a pool of the movers' own, and a brick no mover comes that near bounds
 their distance by the cap. When a mover moves, the CPU lists the bricks it is near now, and one compute dispatch writes

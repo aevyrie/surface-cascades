@@ -2,6 +2,7 @@
 // the local normal + L1 SH (local directions), 5 vec4 per probe into g_irr after the world probes (group 0 binds a
 // dummy for g_irr), for the probes of the level their mover is read at (mv_lv); of the coarser ones, whose shadow factors
 // hits read too (mover_lookup.wgsl mover_factors), slot 0's w alone.
+// A probe whose texels don't update this frame keeps its irradiance, unless its mover comes to be read at another level.
 // Slot 0's w: 1 for a buried probe (inside another solid: the link pass's test), which lookups skip
 // (mover_lookup.wgsl), else 0.
 @group(1) @binding(0) var<storage, read> mv_rad_in: array<vec4f>;   // mover_casc.wgsl mv_rad
@@ -17,7 +18,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let o = (i32(mu.off.y) + k) * 5;
   let buried = select(0., 1., map(mu.pos[m].xyz + mu.rot[m] * lp.xyz).x < 0.);
   if (j > mv_lv(m)) { mv_out[o] = vec4f(0., 0., 0., buried); return; }
-  let LV = mu.lv[j]; let r = i32(LV.w); let base = i32(mu.off.z + LV.z) + (k - i32(LV.x)) * r * r;
+  let LV = mu.lv[j]; let r = i32(LV.w);
+  // its radiance is last frame's
+  if (!mv_due(m, j, (u32(k) - LV.x) * LV.w * LV.w) && (u32(mu.b.w) & (1u << u32(m))) == 0u) { mv_out[o].w = buried; return; }
+  let base = i32(mu.off.z + LV.z) + (k - i32(LV.x)) * r * r;
   var E0 = vec3f(0.); var E1 = vec3f(0.); var Ex = vec3f(0.); var Ey = vec3f(0.); var Ez = vec3f(0.);
   var W0 = 0.; var W1 = 0.;
   for (var y = 0; y < r; y++) {
