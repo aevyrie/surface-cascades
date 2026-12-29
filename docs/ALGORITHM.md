@@ -38,7 +38,8 @@ its two distances add up to; a solid thinner than the slab is widened about its 
 well as out, each face moving out by half the difference and its middle reading half the slab (fields.rs `shell`). A narrow band of distances holds a sheet or a solid thinner than a voxel as a dip
 that need not go below zero, so a single-sided sheet, an open shell or a thin board would let light through; with the
 slabs it blocks rays as it does in the scene, whatever its thickness. The slab is deeper than a voxel's diagonal, so
-every cell a flat face cuts reads the face's own plane as its zero. Space behind a closed solid's faces is inside it
+every cell a flat face cuts reads the face's own plane as its zero. Its depth follows the voxel, so
+the voxel also sets how well open sheets and wires block light. Space behind a closed solid's faces is inside it
 already, so solids thicker than the slab keep their shape, and a sheet's front, where light and the camera arrive,
 stays where it is. Only a farther face's own prism counts, and only an opposite face's: the 45° round a face's edge
 would reach its neighbours' fronts (the floor under a box's bottom face), and a box's side faces hold the space just
