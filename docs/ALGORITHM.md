@@ -340,7 +340,9 @@ the surface, by trilinear weight; with none
 there (a face over open space) the radiance beyond t_k is 0. A hit is shaded with the material of the surface the ray
 meets, as a specular hit is (`hit_id`, below): in the gap under a resting object, narrower than a voxel, the field's
 nearest-voxel material switches between the object's and the floor's in voxel-sized blocks, which the hits would
-carry into the contact shadow as tinted patches. Rays start where the distance field is at least twice
+carry into the contact shadow as tinted patches. Along the edge of a face that glows, the voxels hold its
+material beside the plain sides of the same solid too. Where all of a material's glow faces one way and closes a solid off (a lamp's
+underside: `TriMesh::find_facing`), no ray that meets it from behind takes its emission (`glow_faces`). Rays start where the distance field is at least twice
 the hit tolerance: at a concave edge the offset pixel can lie closer than that to the other face. Where it lies inside
 another solid, the gap between the two is narrower than the offset (half a voxel), and neither the field nor the probes
 resolve the light in it: E is scaled by 1 − o·min(d / b, 1), with d the point's depth in the solid, b the offset and o =

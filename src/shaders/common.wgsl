@@ -145,7 +145,7 @@ fn watch_read(k: i32, merge: bool) {
 }
 // All levels concatenated (see solver.rs): cell -> global probe index, probe pos/nrm, probe data (5 per probe).
 fn g_index(i: i32) -> i32 { return bitcast<i32>(g_need[lvl.num.w + i]); }
-// g_pn: probe positions [0, N), probe normals [N, 2N) (N = lvl.num.y), then mesh materials (2 vec4 each) — one
+// g_pn: probe positions [0, N), probe normals [N, 2N) (N = lvl.num.y), then mesh materials (3 vec4 each) — one
 // binding instead of three (WebGPU allows 10 storage buffers per stage).
 @group(0) @binding(2) var<storage, read> g_pn: array<vec4f>;
 @group(0) @binding(4) var<storage, read> g_irr: array<vec4f>;   // probe data (previous frame inside the solver; dummy in the irradiance pass)
@@ -165,7 +165,9 @@ struct Levels {
   bmin: vec4f, bmax: vec4f,
 }
 @group(0) @binding(9) var<uniform> lvl: Levels;
-fn mesh_mat(i: u32) -> MeshMat { let o = 2 * lvl.num.y + 2 * i32(i); return MeshMat(g_pn[o], g_pn[o + 1]); }
+fn mesh_mat(i: u32) -> MeshMat { let o = 2 * lvl.num.y + 3 * i32(i); return MeshMat(g_pn[o], g_pn[o + 1]); }
+// the way all of a material's emission leaves (mesh.rs find_facing), or zero
+fn mesh_facing(i: u32) -> vec3f { return g_pn[2 * lvl.num.y + 3 * i32(i) + 2].xyz; }
 @group(0) @binding(10) var<storage, read> g_rad: array<vec2u>;  // merged radiance, all levels, rgba16f (dummy in the cascade passes)
 // Unit vector along a distance field's gradient g, or zero where the gradient vanishes (the medial surface inside a
 // solid, where opposite faces are equally near): such a point has no normal, and normalize(0) is NaN.

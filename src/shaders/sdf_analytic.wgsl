@@ -47,6 +47,7 @@ struct FieldAt { s: vec2f, d: vec2f }
 fn field_at(p: vec3f) -> FieldAt { return FieldAt(scene_static(p), scene_dynamic(p)); }
 fn on_skin(p: vec3f, id: f32) -> bool { return false; }
 fn glow_share(id: f32, n: vec3f) -> f32 { return 1.; }
+fn glow_faces(id: f32, rd: vec3f) -> bool { return true; }
 // material id at a ray hit (the surface the ray meets), f the field there: the exact field's id near surfaces is that already
 fn hit_id(p: vec3f, rd: vec3f, f: FieldAt) -> f32 { return op_u(f.s, f.d).y; }
 // Near-trace hits: the static part of map() (d, id), and the normal given the static and dynamic distances at p.

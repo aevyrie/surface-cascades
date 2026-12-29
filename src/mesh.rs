@@ -22,6 +22,8 @@ pub struct MeshMaterial {
     pub name: String,
     pub albedo: Vec3,
     pub emission: Vec3,
+    /// the way all of its emission leaves, where it leaves one way alone (`TriMesh::find_facing`); else zero
+    pub facing: Vec3,
     pub rough: f32,
     pub metal: f32,
     /// clear coat over the whole (KHR_materials_clearcoat): how much of it there is, and its roughness
@@ -65,6 +67,38 @@ pub struct TriMesh {
 }
 
 impl TriMesh {
+    /// Sets the materials' `facing`: a glow whose triangles all lie one way up, each of their edges shared with another
+    /// triangle of its part, covers one side of a solid (a lamp's underside), and none of its light leaves the other way.
+    /// A sheet with an open edge glows both ways.
+    fn find_facing(&mut self) {
+        // per material: the sum of its triangles' normals by area, their area, whether every edge is shared
+        let mut sums = vec![(Vec3::ZERO, 0.0f32, true); self.materials.len()];
+        let glows = |t: usize| self.materials[self.tri_mat[t] as usize].emission != Vec3::ZERO;
+        let at = |i: u32| (self.positions[i as usize] * 1e4).round().as_ivec3();
+        for part in &self.parts {
+            let tris = part.tri0..part.tri0 + part.n_tri;
+            if !tris.clone().any(glows) {
+                continue;
+            }
+            let edges = |t: usize| {
+                let c = self.indices[t].map(at);
+                [(c[0], c[1]), (c[1], c[2]), (c[2], c[0])].map(|(a, b)| if a.to_array() <= b.to_array() { (a, b) } else { (b, a) })
+            };
+            let mut shared: HashMap<_, u32> = HashMap::new();
+            for t in tris.clone() {
+                edges(t).into_iter().for_each(|e| *shared.entry(e).or_default() += 1);
+            }
+            for t in tris.filter(|&t| glows(t)) {
+                let [a, b, c] = self.indices[t].map(|i| self.positions[i as usize]);
+                let n = 0.5 * (b - a).cross(c - a);
+                let s = &mut sums[self.tri_mat[t] as usize];
+                *s = (s.0 + n, s.1 + n.length(), s.2 && edges(t).iter().all(|e| shared[e] > 1));
+            }
+        }
+        for (m, (n, area, closed)) in self.materials.iter_mut().zip(sums) {
+            m.facing = if closed && area > 0.0 && n.length() > 0.9999 * area { n.normalize() } else { Vec3::ZERO };
+        }
+    }
     pub fn aabb(&self) -> (Vec3, Vec3) {
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
@@ -87,13 +121,16 @@ pub fn srgb_encode(c: f32) -> u8 {
     (s * 255.0 + 0.5) as u8
 }
 
+/// A material's row of the shaders' table: three vec4.
+pub type MatRow = [f32; 12];
+
 impl MeshMaterial {
-    /// Its row of the shaders' table (common.wgsl `table_material`): albedo, roughness, emission, metal. The coat and its
-    /// roughness are packed into the roughness and the metal (`pack`).
-    pub fn row(&self) -> [f32; 8] {
-        let (a, e) = (self.albedo, self.emission);
+    /// Its row of the shaders' table (common.wgsl `table_material`): albedo, roughness, emission, metal, facing, 0. The
+    /// coat and its roughness are packed into the roughness and the metal (`pack`).
+    pub fn row(&self) -> MatRow {
+        let (a, e, f) = (self.albedo, self.emission, self.facing);
         let [rough, metal] = Self::pack([self.rough, self.metal, self.coat, self.coat_rough]);
-        [a.x, a.y, a.z, rough, e.x, e.y, e.z, metal]
+        [a.x, a.y, a.z, rough, e.x, e.y, e.z, metal, f.x, f.y, f.z, 0.0]
     }
     /// A row's packed roughness and metal, of (roughness, metal, coat, coat roughness): the coat and its roughness, in
     /// 255ths, are added twice over to the roughness and to the metal, which are at most 1. Packed values have no mean:
@@ -103,12 +140,12 @@ impl MeshMaterial {
         [rough + add(coat.max(1.0 / 255.0)), metal + add(coat_rough)]
     }
     /// (roughness, metal, coat, coat roughness) of a row; without a coat its roughness is 0.
-    pub fn unpack(row: &[f32; 8]) -> [f32; 4] {
+    pub fn unpack(row: &MatRow) -> [f32; 4] {
         let [c, cr] = [row[3], row[7]].map(|x| (x * 0.5).floor());
         [row[3] - 2.0 * c, row[7] - 2.0 * cr, c / 255.0, cr / 255.0]
     }
     /// Whether a row is a coated material's.
-    pub fn coated(row: &[f32; 8]) -> bool {
+    pub fn coated(row: &MatRow) -> bool {
         row[3] >= 2.0
     }
 }
@@ -405,6 +442,7 @@ async fn flatten(
                 name: m.name().unwrap_or("mat").to_string(),
                 albedo,
                 emission,
+                facing: Vec3::ZERO,
                 rough: rough.clamp(0.02, 1.0),
                 metal,
                 coat,
@@ -421,6 +459,7 @@ async fn flatten(
         name: "default".into(),
         albedo: Vec3::splat(0.8),
         emission: Vec3::ZERO,
+        facing: Vec3::ZERO,
         rough: 1.0,
         metal: 0.0,
         coat: 0.0,
@@ -519,6 +558,7 @@ async fn flatten(
         skipped,
         t0.elapsed().as_secs_f64() * 1e3
     );
+    out.find_facing();
     Ok(out)
 }
 
@@ -548,13 +588,45 @@ mod tests {
     #[test]
     fn a_row_holds_the_coat() {
         for (coat, coat_rough) in [(0.0, 0.5), (1.0, 0.04), (0.35, 1.0)] {
-            let m = MeshMaterial { name: String::new(), albedo: Vec3::ONE, emission: Vec3::ZERO, rough: 0.7029344, metal: 1.0, coat, coat_rough, base_color: [1.0; 4], base_tex: None, tex_coord: 0, alpha_cut: -1.0 };
+            let m = MeshMaterial { name: String::new(), albedo: Vec3::ONE, emission: Vec3::ZERO, facing: Vec3::ZERO, rough: 0.7029344, metal: 1.0, coat, coat_rough, base_color: [1.0; 4], base_tex: None, tex_coord: 0, alpha_cut: -1.0 };
             let r = m.row();
             let [rough, metal, c, cr] = MeshMaterial::unpack(&r);
             assert_eq!(MeshMaterial::coated(&r), coat > 0.0);
             assert!((rough - m.rough).abs() < 4e-5 && metal == m.metal);
             assert!(coat == 0.0 && [c, cr] == [0.0; 2] || (c - coat).abs() < 0.002 && (cr - coat_rough).abs() < 0.002);
         }
+    }
+
+    /// A box whose underside glows sends its light down; one that glows all over, or a glowing sheet, no one way.
+    #[test]
+    fn a_lamps_light_faces_one_way() {
+        let corner = |i: u32| Vec3::new((i & 1) as f32, (i >> 1 & 1) as f32 * 0.04, (i >> 2) as f32);
+        let faces = [[0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5], [0, 2, 3, 1], [4, 5, 7, 6]];
+        let facing = |n: usize, glows: &dyn Fn(usize) -> bool| {
+            let dull = MeshMaterial { name: String::new(), albedo: Vec3::ONE, emission: Vec3::ZERO, facing: Vec3::ZERO, rough: 1.0, metal: 0.0, coat: 0.0, coat_rough: 0.0, base_color: [1.0; 4], base_tex: None, tex_coord: 0, alpha_cut: -1.0 };
+            let lit = MeshMaterial { emission: Vec3::ONE, ..dull.clone() };
+            // every face with corners of its own, as exporters write them
+            let positions: Vec<Vec3> = faces[..n].iter().flatten().map(|&i| corner(i)).collect();
+            let indices: Vec<[u32; 3]> = (0..n as u32).flat_map(|f| [[4 * f, 4 * f + 1, 4 * f + 2], [4 * f, 4 * f + 2, 4 * f + 3]]).collect();
+            let mut m = TriMesh {
+                local: positions.clone(),
+                positions,
+                tri_mat: (0..2 * n).map(|t| glows(t / 2) as u16).collect(),
+                parts: vec![MeshPart { name: String::new(), mesh: 0, tri0: 0, n_tri: indices.len(), matrix: Mat4::IDENTITY }],
+                indices,
+                materials: vec![dull, lit],
+                normals: vec![],
+                uvs: vec![],
+                textures: HashMap::new(),
+                images: Images::default(),
+            };
+            m.find_facing();
+            assert_eq!(m.materials[0].facing, Vec3::ZERO);
+            m.materials[1].facing
+        };
+        assert!((facing(6, &|f| f == 0) - Vec3::NEG_Y).length() < 1e-5);
+        assert_eq!(facing(6, &|_| true), Vec3::ZERO);
+        assert_eq!(facing(1, &|_| true), Vec3::ZERO);
     }
 
     #[test]

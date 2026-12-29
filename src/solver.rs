@@ -149,7 +149,7 @@ pub struct SolverInit {
     pub grid_min: [f32; 3],
     pub s0: f32,
     /// mesh material table
-    pub mesh_mats: Vec<[f32; 8]>,
+    pub mesh_mats: Vec<crate::mesh::MatRow>,
     /// the material ids that are direct lights (Scene::direct_ids)
     pub direct_ids: Vec<usize>,
     /// mesh scenes: raster G-buffer data for the viewer
@@ -853,7 +853,7 @@ impl Solver {
         // positions, normals, mesh materials in one buffer (common.wgsl g_pn)
         let mut pn_all = pos_all;
         pn_all.extend_from_slice(&nrm_all);
-        pn_all.extend(init.mesh_mats.iter().flat_map(|m| [[m[0], m[1], m[2], m[3]], [m[4], m[5], m[6], m[7]]]));
+        pn_all.extend(init.mesh_mats.iter().flat_map(|m| [0, 4, 8].map(|i| [m[i], m[i + 1], m[i + 2], m[i + 3]])));
         // mover probes follow in g_pn (local pos / normal) and g_irr (irradiance, every level): see movers.rs
         let mover_pn_at = pn_all.len() as u32;
         if let Some(m) = init.movers.as_ref() {

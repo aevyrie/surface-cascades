@@ -3,7 +3,7 @@
 //! surface. In the light transport `bodies` of rounded boxes, one per bone, stand for them (docs/ALGORITHM.md, Skinned
 //! meshes).
 
-use crate::mesh::MeshMaterial;
+use crate::mesh::{MatRow, MeshMaterial};
 use bevy::math::{Mat3, Mat4, Vec3, Vec4};
 
 /// at most this many bodies (the clipmap's movers hold a bit each), and bones a body
@@ -91,7 +91,7 @@ const MAX_MATS: usize = 255;
 /// of its surface's, area-weighted (a coat's roughness by its coat too, 0 where nothing is coated), and an emission that
 /// sends off its shape what the surface's glowing parts send. A body for which the table has no room keeps the material
 /// of most of its vertices.
-pub fn materials(bodies: &mut [Body], mats: &mut Vec<[f32; 8]>) {
+pub fn materials(bodies: &mut [Body], mats: &mut Vec<MatRow>) {
     let scene = mats.len();
     for b in bodies {
         for x in b.bones.iter_mut().filter(|x| x.surface.is_empty()) {
@@ -104,13 +104,14 @@ pub fn materials(bodies: &mut [Body], mats: &mut Vec<[f32; 8]>) {
         let first = mats.len() as u32;
         for x in &mut b.bones {
             let all = x.surface.iter().map(|s| s.1).sum::<f32>().max(1e-12);
-            let sum = |f: &dyn Fn(&[f32; 8]) -> f32| x.surface.iter().map(|&(m, a, _)| f(&mats[m as usize]) * a).sum::<f32>();
-            let mut row = std::array::from_fn(|k| sum(&|m| m[k]) / if (4..7).contains(&k) { x.area.max(0.05 * all) } else { all });
+            let sum = |f: &dyn Fn(&MatRow) -> f32| x.surface.iter().map(|&(m, a, _)| f(&mats[m as usize]) * a).sum::<f32>();
+            let mut row: MatRow = std::array::from_fn(|k| sum(&|m| m[k]) / if (4..7).contains(&k) { x.area.max(0.05 * all) } else { all });
             // (no roughness or metal above 1 by the sums' rounding: the pack has no room for it)
             let [rough, metal, coat] = std::array::from_fn(|k| (sum(&|m| MeshMaterial::unpack(m)[k]) / all).min(1.0));
             let coated = sum(&|m| { let [_, _, c, cr] = MeshMaterial::unpack(m); c * cr });
             let coat_rough = if coat > 0.0 { (coated / (coat * all)).min(1.0) } else { 0.0 };
             [row[3], row[7]] = MeshMaterial::pack([rough, metal, coat, coat_rough]);
+            row[8..].fill(0.0);   // (its glow faces the way `glow` says)
             mats.push(row);
             let sent = |m: u32| mats[m as usize][4..7].iter().sum::<f32>();
             let (p, n) = x.surface.iter().fold((0.0, Vec3::ZERO), |(p, n), &(m, a, d)| (p + sent(m) * a, n + sent(m) * d));
@@ -577,7 +578,7 @@ mod tests {
         }
         let rest = [Mat4::IDENTITY; 2];
         let new = || bodies(&sm, &rest, &[None, Some(0)]);
-        let scene = vec![[1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.5, 2.0, 4.0, 6.0, 0.0]];
+        let scene = vec![[1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.5, 2.0, 4.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
         let (mut b, mut mats) = (new(), scene.clone());
         materials(&mut b, &mut mats);
         assert_eq!((b.len(), mats.len()), (1, 2 + b[0].bones.len()));
@@ -599,7 +600,7 @@ mod tests {
     fn a_bones_values_lie_within_its_materials() {
         let coated = |rough, metal, coat, coat_rough| {
             let [r, m] = MeshMaterial::pack([rough, metal, coat, coat_rough]);
-            [1.0, 0.15, 0.0, r, 0.0, 0.0, 0.0, m]
+            [1.0, 0.15, 0.0, r, 0.0, 0.0, 0.0, m, 0.0, 0.0, 0.0, 0.0]
         };
         let (orange, green, chrome) = (coated(0.703, 0.453, 1.0, 0.04), coated(0.599, 0.465, 0.0, 0.0), coated(1.0, 1.0, 0.0, 0.0));
         for (one, two) in [(orange, green), (orange, chrome), (green, chrome)] {
@@ -632,7 +633,7 @@ mod tests {
     /// behind, and the same in all; strips all round stay an even glow. It turns with the bone.
     #[test]
     fn a_bones_glow_faces_its_strips_way() {
-        let scene = vec![[1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.5, 2.0, 4.0, 6.0, 0.0]];
+        let scene = vec![[1.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.5, 2.0, 4.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
         let limb = |lit: &dyn Fn(Vec3) -> bool| {
             let mut sm = SkinMesh::default();
             tube(&mut sm, Vec3::ZERO, Vec3::Y, 0.07, [0, 0]);

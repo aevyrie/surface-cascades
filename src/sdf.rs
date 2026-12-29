@@ -26,8 +26,8 @@ pub struct SdfProvider {
     pub wgsl: &'static str,
     /// CPU static geometry (snapper): the distance, and for mesh scenes the triangles.
     pub sdf: Geometry,
-    /// mesh material table (`MeshMaterial::row`: alb.rgb, rough, em.rgb, metal, and the coat)
-    pub mesh_mats: Vec<[f32; 8]>,
+    /// mesh material table (`MeshMaterial::row`: alb.rgb, rough, em.rgb, metal, the coat, and the way it faces)
+    pub mesh_mats: Vec<crate::mesh::MatRow>,
     /// mesh scenes: raster data for the viewer's G-buffer
     pub raster: Option<crate::raster::RasterData>,
     /// per-mesh fields (clipmap mode and/or mesh movers)
@@ -87,7 +87,7 @@ pub async fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts, pause: &impl 
     let path = root.join(spec.path);
     let xf = Mat4::from_translation(spec.offset) * Mat4::from_scale(Vec3::splat(spec.scale));
     let mut mesh = load_gltf(&path, spec.gltf_scene, xf, spec.emissive_scale, pause).await.unwrap_or_else(|e| panic!("loading mesh scene: {e}"));
-    let copies: Vec<MeshMaterial> = spec.copies.iter().map(|&m| mesh.materials[m as usize].clone()).collect();
+    let copies: Vec<MeshMaterial> = spec.copies.iter().map(|&m| MeshMaterial { facing: Vec3::ZERO, ..mesh.materials[m as usize].clone() }).collect();   // (movers' turn)
     mesh.materials.extend(copies);
     let (lo, hi) = mesh.aabb();
     println!("mesh bounds: min {lo:?} max {hi:?}");
@@ -99,7 +99,7 @@ pub async fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts, pause: &impl 
     let mut outside: Vec<Vec3> = spec.outside.iter().map(|p| Vec3::from_array(*p)).collect();
     outside.push(scene.camera.target);
     outside.extend(scene.camera.eye);
-    let mesh_mats: Vec<[f32; 8]> = mesh.materials.iter().map(MeshMaterial::row).collect();
+    let mesh_mats: Vec<crate::mesh::MatRow> = mesh.materials.iter().map(MeshMaterial::row).collect();
     if std::env::var("MESH_MATS").is_ok() {
         for (i, m) in mesh.materials.iter().enumerate() {
             println!("mat {i:>3} {:<28} alb {:.3?} rough {:.3} metal {:.3} coat {:.3} rough {:.3}", m.name, m.albedo.to_array(), m.rough, m.metal, m.coat, m.coat_rough);
@@ -253,7 +253,7 @@ pub struct ClipPlan {
     cam0: Vec3,
     movers_in_clip: bool,
     clip_mb: f32,
-    mesh_mats: Vec<[f32; 8]>,
+    mesh_mats: Vec<crate::mesh::MatRow>,
     raster: Option<crate::raster::RasterData>,
     surface: Option<MeshSurface>,
     geometry: Option<blake3::Hash>,
@@ -265,7 +265,7 @@ async fn clip_plan(
     outside: &[Vec3],
     h: f32,
     o: &SdfOpts,
-    (mesh_mats, raster, surface): (Vec<[f32; 8]>, Option<crate::raster::RasterData>, Option<MeshSurface>),
+    (mesh_mats, raster, surface): (Vec<crate::mesh::MatRow>, Option<crate::raster::RasterData>, Option<MeshSurface>),
     pace: &Pace,
 ) -> ClipPlan {
     let b = scene.bounds;
