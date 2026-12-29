@@ -43,7 +43,7 @@ export const key = ({ label, entry, constants, groups, code }) => {
 // Slowest first (seconds each on Direct3D 12), so that none of them is left to compile alone at the end; before them
 // the start view, which the first picture waits for.
 const ORDER = ['start view', 'hit shade', 'view', 'direct light', 'light vis', 'cascade trace', 'direct light fill', 'reflections',
-  'near trace', 'cascade resolve', 'cascade march', 'tile lights', 'mover cascade', 'near irradiance', 'mover link', 'near field', 'tile bounds', 'light vis scan', 'near filter'];
+  'near trace', 'cascade resolve', 'cascade march', 'shadow marches', 'mover cascade', 'tile lights', 'direct light sum', 'near irradiance', 'mover link', 'near field', 'tile bounds', 'light vis scan', 'near filter'];
 const rank = label => { const i = ORDER.indexOf(label); return i < 0 ? ORDER.length : i; };
 const jobs = new Map();   // key -> {key, rank, load, asked, start, pipeline}: every pipeline asked for, kept for later scenes
 const waiting = new Set();   // the jobs not started
