@@ -89,11 +89,23 @@ pub fn srgb_encode(c: f32) -> u8 {
 
 impl MeshMaterial {
     /// Its row of the shaders' table (common.wgsl `table_material`): albedo, roughness, emission, metal. The coat and its
-    /// roughness, in 255ths, are added twice over to the roughness and to the metal, which are at most 1.
+    /// roughness are packed into the roughness and the metal (`pack`).
     pub fn row(&self) -> [f32; 8] {
-        let coat = |x: f32| if self.coat > 0.0 { 2.0 * (x * 255.0).round() } else { 0.0 };
         let (a, e) = (self.albedo, self.emission);
-        [a.x, a.y, a.z, self.rough + coat(self.coat.max(1.0 / 255.0)), e.x, e.y, e.z, self.metal + coat(self.coat_rough)]
+        let [rough, metal] = Self::pack([self.rough, self.metal, self.coat, self.coat_rough]);
+        [a.x, a.y, a.z, rough, e.x, e.y, e.z, metal]
+    }
+    /// A row's packed roughness and metal, of (roughness, metal, coat, coat roughness): the coat and its roughness, in
+    /// 255ths, are added twice over to the roughness and to the metal, which are at most 1. Packed values have no mean:
+    /// take them apart first (`unpack`).
+    pub fn pack([rough, metal, coat, coat_rough]: [f32; 4]) -> [f32; 2] {
+        let add = |x: f32| if coat > 0.0 { 2.0 * (x * 255.0).round() } else { 0.0 };
+        [rough + add(coat.max(1.0 / 255.0)), metal + add(coat_rough)]
+    }
+    /// (roughness, metal, coat, coat roughness) of a row; without a coat its roughness is 0.
+    pub fn unpack(row: &[f32; 8]) -> [f32; 4] {
+        let [c, cr] = [row[3], row[7]].map(|x| (x * 0.5).floor());
+        [row[3] - 2.0 * c, row[7] - 2.0 * cr, c / 255.0, cr / 255.0]
     }
     /// Whether a row is a coated material's.
     pub fn coated(row: &[f32; 8]) -> bool {
@@ -538,10 +550,10 @@ mod tests {
         for (coat, coat_rough) in [(0.0, 0.5), (1.0, 0.04), (0.35, 1.0)] {
             let m = MeshMaterial { name: String::new(), albedo: Vec3::ONE, emission: Vec3::ZERO, rough: 0.7029344, metal: 1.0, coat, coat_rough, base_color: [1.0; 4], base_tex: None, tex_coord: 0, alpha_cut: -1.0 };
             let r = m.row();
-            let c = [r[3], r[7]].map(|x| (x * 0.5).floor());
+            let [rough, metal, c, cr] = MeshMaterial::unpack(&r);
             assert_eq!(MeshMaterial::coated(&r), coat > 0.0);
-            assert!((r[3] - 2.0 * c[0] - m.rough).abs() < 4e-5 && r[7] - 2.0 * c[1] == m.metal);
-            assert!(coat == 0.0 && c == [0.0; 2] || (c[0] / 255.0 - coat).abs() < 0.002 && (c[1] / 255.0 - coat_rough).abs() < 0.002);
+            assert!((rough - m.rough).abs() < 4e-5 && metal == m.metal);
+            assert!(coat == 0.0 && [c, cr] == [0.0; 2] || (c - coat).abs() < 0.002 && (cr - coat_rough).abs() < 0.002);
         }
     }
 

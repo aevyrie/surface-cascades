@@ -443,9 +443,10 @@ is several (the largest eight). A body holds at most 24 bones: of more, the smal
 from, as fingers the hand (whose shape is the larger of the fits with and without them). A body is one more mover in the
 clipmap: the composite takes the least distance over its bones, at the joints' poses of the frame. Shadow rays, the near
 trace, probe rays and reflections meet it there; a hit has the material of most of its vertices, or, on a body of
-several materials, one of the bone's own (`skin.rs` `materials`): the area mean of its surface's colours, and an
-emission that sends off the bone's shape the power of the surface's glowing parts, so a coloured limb tints what it is
-near and a glowing strip lights it. The glow faces the way the strips do (`glow`): a point of the shape with normal n
+several materials, one of the bone's own (`skin.rs` `materials`): the area means of its surface's colours, roughness,
+metal and coat, each on its own (the coat's roughness by its coat too), and an emission that sends off the bone's
+shape the power of the surface's glowing parts, so a coloured limb tints what it is near and a glowing strip lights
+it. The glow faces the way the strips do (`glow`): a point of the shape with normal n
 sends a share (1 + g·n) / (1 + g·m) of it, with g = M⁻¹(p − m), at most 1 long, where p is the strips' mean normal by the
 light they send and m and M the means of n and n nᵀ over the shape: never less than nothing, the same in all, and even
 where strips go all round. A hit reads the world's probes, their irradiance and their

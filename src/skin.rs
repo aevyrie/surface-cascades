@@ -3,6 +3,7 @@
 //! surface. In the light transport `bodies` of rounded boxes, one per bone, stand for them (docs/ALGORITHM.md, Skinned
 //! meshes).
 
+use crate::mesh::MeshMaterial;
 use bevy::math::{Mat3, Mat4, Vec3, Vec4};
 
 /// at most this many bodies (the clipmap's movers hold a bit each), and bones a body
@@ -86,9 +87,10 @@ impl Body {
 /// The clipmap's slots hold ids below this.
 const MAX_MATS: usize = 255;
 
-/// Gives the bones of a body of several materials one each, added to the scene's `mats` ((albedo, roughness, emission,
-/// metalness) rows): the mean of its surface's, area-weighted, and an emission that sends off its shape what the
-/// surface's glowing parts send. A body for which the table has no room keeps the material of most of its vertices.
+/// Gives the bones of a body of several materials one each, added to the scene's `mats` (`MeshMaterial::row`): the mean
+/// of its surface's, area-weighted (a coat's roughness by its coat too, 0 where nothing is coated), and an emission that
+/// sends off its shape what the surface's glowing parts send. A body for which the table has no room keeps the material
+/// of most of its vertices.
 pub fn materials(bodies: &mut [Body], mats: &mut Vec<[f32; 8]>) {
     let scene = mats.len();
     for b in bodies {
@@ -102,10 +104,14 @@ pub fn materials(bodies: &mut [Body], mats: &mut Vec<[f32; 8]>) {
         let first = mats.len() as u32;
         for x in &mut b.bones {
             let all = x.surface.iter().map(|s| s.1).sum::<f32>().max(1e-12);
-            mats.push(std::array::from_fn(|k| {
-                let sum: f32 = x.surface.iter().map(|&(m, a, _)| mats[m as usize][k] * a).sum();
-                sum / if (4..7).contains(&k) { x.area.max(0.05 * all) } else { all }
-            }));
+            let sum = |f: &dyn Fn(&[f32; 8]) -> f32| x.surface.iter().map(|&(m, a, _)| f(&mats[m as usize]) * a).sum::<f32>();
+            let mut row = std::array::from_fn(|k| sum(&|m| m[k]) / if (4..7).contains(&k) { x.area.max(0.05 * all) } else { all });
+            // (no roughness or metal above 1 by the sums' rounding: the pack has no room for it)
+            let [rough, metal, coat] = std::array::from_fn(|k| (sum(&|m| MeshMaterial::unpack(m)[k]) / all).min(1.0));
+            let coated = sum(&|m| { let [_, _, c, cr] = MeshMaterial::unpack(m); c * cr });
+            let coat_rough = if coat > 0.0 { (coated / (coat * all)).min(1.0) } else { 0.0 };
+            [row[3], row[7]] = MeshMaterial::pack([rough, metal, coat, coat_rough]);
+            mats.push(row);
             let sent = |m: u32| mats[m as usize][4..7].iter().sum::<f32>();
             let (p, n) = x.surface.iter().fold((0.0, Vec3::ZERO), |(p, n), &(m, a, d)| (p + sent(m) * a, n + sent(m) * d));
             if p > 0.0 {
@@ -585,6 +591,41 @@ mod tests {
         let (mut b, mut full) = (new(), vec![scene[0]; MAX_MATS - 1]);
         materials(&mut b, &mut full);
         assert!(full.len() == MAX_MATS - 1 && !b[0].own_mats && b[0].bone_mat(1) == b[0].mat);
+    }
+
+    /// A bone over a coated and a bare material has a mean of each value, not of the packed rows: roughness, metal and
+    /// coat within the two's, whatever the shares, the coat's roughness that of the only coat, 0 without one.
+    #[test]
+    fn a_bones_values_lie_within_its_materials() {
+        let coated = |rough, metal, coat, coat_rough| {
+            let [r, m] = MeshMaterial::pack([rough, metal, coat, coat_rough]);
+            [1.0, 0.15, 0.0, r, 0.0, 0.0, 0.0, m]
+        };
+        let (orange, green, chrome) = (coated(0.703, 0.453, 1.0, 0.04), coated(0.599, 0.465, 0.0, 0.0), coated(1.0, 1.0, 0.0, 0.0));
+        for (one, two) in [(orange, green), (orange, chrome), (green, chrome)] {
+            for i in 0..=100 {
+                let t = i as f32 / 100.0;
+                let mut sm = SkinMesh::default();
+                tube(&mut sm, Vec3::ZERO, Vec3::Y, 0.07, [0, 0]);
+                let mut b = bodies(&sm, &[Mat4::IDENTITY], &[None]);
+                for x in &mut b[0].bones {
+                    x.surface = vec![(0, 0.3 * t, Vec3::ZERO), (1, 0.3 * (1.0 - t), Vec3::ZERO)];
+                }
+                let mut mats = vec![one, two];
+                materials(&mut b, &mut mats);
+                assert!(mats.len() > 2);
+                let (p, q) = (MeshMaterial::unpack(&one), MeshMaterial::unpack(&two));
+                for m in &mats[2..] {
+                    let v = MeshMaterial::unpack(m);
+                    for k in 0..3 {
+                        let mean = t * p[k] + (1.0 - t) * q[k];
+                        assert!((v[k] - mean).abs() < 0.0021, "share {t}: value {k} is {}, not {mean}", v[k]);
+                    }
+                    let cr = if p[2].max(q[2]) * t > 0.0 { p[3] } else { 0.0 };
+                    assert!((v[3] - cr).abs() < 1e-4, "share {t}: the coat's roughness is {}, not {cr}", v[3]);
+                }
+            }
+        }
     }
 
     /// A strip along one side of a limb sends its light to that side, twice as much as an even glow at most and none
