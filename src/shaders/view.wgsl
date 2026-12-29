@@ -1295,14 +1295,15 @@ fn dl_clear(sk: vec2f, tmax: f32) -> bool { return sk.x <= .01 && sk.y >= tmax; 
 // whether pixel px (its point p) is a moving object's: the probes around it stand in the room, or in the object itself,
 // and their shadows aren't its surface's
 fn px_moves(px: vec2u, p: vec3f) -> bool { return on_skin(p, gb_normal(vec2i(px)).w - 1.) || on_rigid_mover(field_at(p), p); }
-// The lights that reach p, with g_dl_lum and g_dl_w (sharp: 1 for the strongest, else 0)
-fn dl_rank(p: vec3f, n: vec3f, ro: vec3f, sharp: bool) -> u32 {
-  var known = 0u;
-  for (var m = dl_slots(); m != 0u; m &= m - 1u) {
-    let i = firstTrailingBit(m); let L = dl_lit(i, p, n, ro); g_dl_w[i] = 1.;
-    if (L.s > 0.) { known |= 1u << i; g_dl_lum[i] = dl_lum(L); }
-  }
-  let most = u32(vu.dl.w); if (countOneBits(known) <= most) { return known; }
+// Light i's bit if it reaches the point, with its g_dl_lum. (Its callers loop over the lights with one call site of
+// dl_lit each: GPU compilers inline every call.)
+fn dl_reach(i: u32, L: Lit) -> u32 {
+  g_dl_w[i] = 1.; if (!(L.s > 0.)) { return 0u; }
+  g_dl_lum[i] = dl_lum(L); return 1u << i;
+}
+// g_dl_w of the lights `known` that reach a point, by their g_dl_lum; returns those left out
+fn dl_rank(known: u32) -> u32 {
+  let most = u32(vu.dl.w); if (countOneBits(known) <= most) { return 0u; }
   var out = 0u; var first = 0.;   // the lights left out, and the strongest of those
   for (var m = known; m != 0u; m &= m - 1u) {
     let i = firstTrailingBit(m); let x = g_dl_lum[i]; var above = 0u;
@@ -1311,19 +1312,24 @@ fn dl_rank(p: vec3f, n: vec3f, ro: vec3f, sharp: bool) -> u32 {
   }
   for (var m = known; m != 0u; m &= m - 1u) {
     let i = firstTrailingBit(m);
-    g_dl_w[i] = select(select(round(63. * smoothstep(first, DL_FADE * first, g_dl_lum[i])) / 63., 1., sharp), 0., (out & (1u << i)) != 0u);
+    g_dl_w[i] = select(round(63. * smoothstep(first, DL_FADE * first, g_dl_lum[i])) / 63., 0., (out & (1u << i)) != 0u);
   }
-  return known;
+  return out;
+}
+fn dl_whole(known: u32, out: u32) {   // the strongest count whole instead
+  for (var m = known; m != 0u; m &= m - 1u) { let i = firstTrailingBit(m); g_dl_w[i] = select(1., 0., (out & (1u << i)) != 0u); }
 }
 // The tile's proofs hold for origins in its ball: all of the grid's, and most of a refined cell's
 fn dl_proved(tk: u32, ro: vec3f) -> bool { let tc = hist[tk]; return !NO_TILES && length(ro - tc.xyz) + g_bias - frame.bias <= tc.w; }
-struct DlKnown { known: u32, todo: u32, mean: bool }   // mean: no probe covers p, and lights are left out
+// mean: no probe covers p, and lights are left out; E: the irradiance of the lights that wait for no march (none with mean)
+struct DlKnown { known: u32, todo: u32, mean: bool, E: vec3f }
 fn dl_known(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32) -> DlKnown {
-  if (frame.direct == 0u) { return DlKnown(0u, 0u, false); }
+  if (frame.direct == 0u) { return DlKnown(0u, 0u, false, vec3f(0.)); }
   let lift = px_lift(); let ro = p + n * lift;
   let tk = tile_at(px); let proved = dl_proved(tk, ro);
   let tm = select(vec3u(0u), vec3u(hist[tk + TILE_MASK].xyz), proved);   // clear, clear of movers, blocked
-  let all = dl_rank(p, n, ro, false); let known = all & mask;
+  var all = 0u; for (var m = dl_slots(); m != 0u; m &= m - 1u) { let i = firstTrailingBit(m); all |= dl_reach(i, dl_lit(i, p, n, ro)); }
+  let out = dl_rank(all); let known = all & mask;
   var tot = 0.; for (var m = all; m != 0u; m &= m - 1u) { tot += g_dl_lum[firstTrailingBit(m)]; }
   let weak = weak_share * tot / f32(max(countOneBits(all), 1u));
   // those not proved blocked, those of them that are weak, those that the probes' factors count for
@@ -1337,18 +1343,19 @@ fn dl_known(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32) -> DlKnow
   var f = Words(); g_pf_ok = false;
   if (VIS_CACHE && (wk | part) != 0u && !px_moves(px, p)) { f = probe_factors(ro, n); }
   let pf = g_pf_ok;
-  if (!pf) { wk = 0u; if (part != 0u) { _ = dl_rank(p, n, ro, true); } }
-  var todo = 0u;
+  if (!pf) { wk = 0u; if (part != 0u) { dl_whole(all, out); } }
+  let mean = !pf && part != 0u; var todo = 0u; var E = vec3f(0.);
   for (var m = known; m != 0u; m &= m - 1u) {
     let i = firstTrailingBit(m); let b = 1u << i; let L = dl_lit(i, p, n, ro); let share = plane_share(lift, L.tmax, n, L.l, L.tan_a);
     let w = select(g_dl_w[i], 0., (wk & b) != 0u);
     if (pf && w < 1.) { dl_put(i, (1. - w) * factor(f, i) * share); }
-    if (w == 0. || (open & b) == 0u) { continue; }
     // clear for the tile, or up to the ray's end: a march would take its first sample past it
-    if ((tm.x & b) != 0u || (VSKIP & select(2u, 1u, i == 8u)) != 0u || (proved && dl_clear(dl_skip(tk, i), L.tmax))) { dl_put(i, w * share); }
+    if (w == 0. || (open & b) == 0u) {}
+    else if ((tm.x & b) != 0u || (VSKIP & select(2u, 1u, i == 8u)) != 0u || (proved && dl_clear(dl_skip(tk, i), L.tmax))) { dl_put(i, w * share); }
     else { todo |= b; }
+    if ((todo & b) == 0u && !mean) { E += L.K * (L.s * min(factor(g_dl_f, i) / share, 1.)); }
   }
-  return DlKnown(known, todo, !pf && part != 0u);
+  return DlKnown(known, todo, mean, E);
 }
 fn dl_rays(px: vec2u, p: vec3f, n: vec3f, lights: u32) {
   let lift = px_lift(); let ro = p + n * lift; let tk = tile_at(px); let proved = dl_proved(tk, ro);
@@ -1407,7 +1414,8 @@ fn dl_hit(px: vec2u) -> Hit {
 // A march asked for: t << 12 | the light's g_dl_w in 63rds << 6 | light << 1 | 1 for the pixel's last. Then its result:
 // light << 9 | last << 8 | what it adds to the factor. A pixel's follow each other. Its word 6 holds the place of the first, plus 1,
 // and DL_MEAN if the lights left out take the marched ones' mean. The list has room for DL_MOST of every pixel (viewer.rs
-// set_target). At strides below 4 there is no list: word 6 holds the lights, and dl_ray_main marches a pixel's in turn.
+// set_target). At strides below 4 there is no list: every light counts whole (viewer.rs SHADOW_QUALITY), word 6 holds them, and dl_ray_main
+// marches a pixel's in turn.
 const DL_MEAN: u32 = 0x80000000u;
 fn dl_listed() -> bool { return dl_stride() >= 4u; }
 fn dl_ask(t: u32, r: DlKnown) -> u32 {
@@ -1434,8 +1442,8 @@ fn dl_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) wid
   g_dl_f = Words();
   let r = dl_known(a.px, hit.p, hit.n, a.mask, select(vu.dl.x, 0., refine));
   dl_store(a.k, dl_ask(t, r), r.known);
-  // the irradiance of the lights that wait for no march; dl_sum_main adds the others'
-  if (!refine && dl_stride() > 1u) { hist[a.k.y + 1u] = vec4f(dl_light(hit, r.known & ~select(r.todo, ALL_SLOTS, r.mean)), 0.); }
+  // (dl_sum_main adds the irradiance of the others)
+  if (!refine && dl_stride() > 1u) { hist[a.k.y + 1u] = vec4f(r.E, 0.); }
 }
 @compute @workgroup_size(8, 8)
 fn dl_ray_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
@@ -1450,19 +1458,12 @@ fn dl_ray_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id)
   let cell = dl_cell(t, cells); var c = vec2u(0u); if (cell != 0u) { c = vec2u(lists[cell], lists[cell + 1u]); }
   let a = dl_px(t, cells, c); if (!a.ok) { return; }
   g_dl_f = Words(); var h = vec4u(0u);
-  if (!list) { h = bitcast<vec4u>(hist[a.k.y]); lights = h.z & ~DL_MEAN; if (lights == 0u) { return; } dl_load(a.k); }
+  if (!list) { h = bitcast<vec4u>(hist[a.k.y]); lights = h.z; if (lights == 0u) { return; } dl_load(a.k); }
   let hit = dl_hit(a.px);
-  if (!list) { if (vu.dl.w < f32(S_SLOTS)) { _ = dl_rank(hit.p, hit.n, hit.p + hit.n * px_lift(), (h.z & DL_MEAN) != 0u); } }
   dl_rays(a.px, hit.p, hit.n, lights);
   if (!list) { dl_store(a.k, h.z, h.w); return; }
   let i = firstTrailingBit(lights);
   lists[at] = (i << 9u) | (last << 8u) | u32(factor(g_dl_f, i) * 255. + .5);
-}
-// the irradiance of `lights` at a marched pixel, through their factors in g_dl_f
-fn dl_light(hit: Hit, lights: u32) -> vec3f {
-  g_dl = DlOut(vec3f(0.), vec3f(0.)); let ro = hit.p + hit.n * px_lift();
-  for (var b = lights; b != 0u; b &= b - 1u) { let i = firstTrailingBit(b); dl_add(dl_lit(i, hit.p, hit.n, ro), factor(g_dl_f, i), hit.n); }
-  return g_dl.E;
 }
 // a pixel's factors together, and on the grid the irradiance they leave
 @compute @workgroup_size(8, 8)
@@ -1483,18 +1484,23 @@ fn dl_sum_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id)
   } else { done = first; }
   if (!light && !mean) { dl_store(a.k, 0u, h.w); return; }
   let hit = dl_hit(a.px);
-  if (mean) {
-    let ro = hit.p + hit.n * px_lift(); _ = dl_rank(hit.p, hit.n, ro, true); var s = vec2f(0.); done = ALL_SLOTS;
-    for (var turn = 0u; turn < 2u; turn++) {
-      for (var b = h.w; b != 0u; b &= b - 1u) {
-        let i = firstTrailingBit(b); let L = dl_lit(i, hit.p, hit.n, ro); let share = plane_share(px_lift(), L.tmax, hit.n, L.l, L.tan_a);
-        if (turn == 0u) { s += g_dl_w[i] * g_dl_lum[i] * vec2f(min(factor(g_dl_f, i) / share, 1.), 1.); }
-        else if (g_dl_w[i] == 0. && (a.mask & (1u << i)) != 0u) { dl_put(i, share * s.x / max(s.y, 1e-6)); }
-      }
+  if (mean) { done = ALL_SLOTS; }
+  // one loop over turn and light, for one call site of dl_lit. With mean: 0 ranks the lights, 1 takes the mean factor of the
+  // marched ones, 2 gives it to the others; then, on the grid, 3 the irradiance
+  let ro = hit.p + hit.n * px_lift(); var reach = 0u; var s = vec2f(0.); var E = vec3f(0.);
+  for (var turn = select(3u, 0u, mean); turn < select(3u, 4u, light); turn++) {
+    var m = h.w; if (turn == 0u) { m = dl_slots(); } if (turn == 3u) { m &= done; }
+    for (; m != 0u; m &= m - 1u) {
+      let i = firstTrailingBit(m); let L = dl_lit(i, hit.p, hit.n, ro); if (turn == 0u) { reach |= dl_reach(i, L); continue; }
+      let share = plane_share(px_lift(), L.tmax, hit.n, L.l, L.tan_a); let f = min(factor(g_dl_f, i) / share, 1.);
+      if (turn == 1u) { s += g_dl_w[i] * g_dl_lum[i] * vec2f(f, 1.); }
+      else if (turn == 3u) { E += L.K * (L.s * f); }
+      else if (g_dl_w[i] == 0. && (a.mask & (1u << i)) != 0u) { dl_put(i, share * s.x / max(s.y, 1e-6)); }
     }
+    if (turn == 0u) { dl_whole(reach, dl_rank(reach)); }
   }
   dl_store(a.k, 0u, h.w);
-  if (light) { hist[a.k.y + 1u] = vec4f(hist[a.k.y + 1u].rgb + dl_light(hit, h.w & done), 0.); }
+  if (light) { hist[a.k.y + 1u] = vec4f(hist[a.k.y + 1u].rgb + E, 0.); }
 }
 fn dl_store(k: vec2u, asked: u32, known: u32) {
   var hi = vec4u(0u); if (S_VEC == 2u) { hi = g_dl_f[S_VEC - 1u]; }

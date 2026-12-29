@@ -830,7 +830,7 @@ const SPEC_TRACE0: &str = "const SPEC_TRACE: bool = true;";
 
 /// Direct-light shadow quality (setting shadowQuality; the first is the default): (name, grid stride, weak-light
 /// share, the grid's points at most: above that the stride widens, Viewer::shadow_q; 130,000 is stride 4 at 1920x1080, the
-/// most lights marched per point: DL_MOST at most where there is a list of marches, strides 4 and up).
+/// most lights marched per point: DL_MOST at most from stride 4 on, where there is a list of marches, and all below).
 /// The pixels on a grid of that stride march their shadow factors, every pixel takes its grid cell's marched corners'
 /// on the same surface (view.wgsl dl_fill_main), and cells that a shadow edge crosses are marched per pixel
 /// (dl_main); reference marches every pixel. Lights whose unshadowed share of a pixel's direct light is at most
@@ -843,7 +843,7 @@ const DL_MOST: u32 = 4;
 /// The setting's value v: (stride, weak share, points, lights)
 fn shadow_quality(v: &str) -> Option<(u32, f32, u32, u32)> {
     let named = SHADOW_QUALITY.iter().find(|q| q.0 == v).map(|q| (q.1, q.2, q.3, q.4));
-    named.or_else(|| v.parse().ok().filter(|s| (1..=8).contains(s)).map(|s| (s, SHADOW_QUALITY[0].2, u32::MAX, SHADOW_QUALITY[0].4)))
+    named.or_else(|| v.parse().ok().filter(|s| (1..=8).contains(s)).map(|s| (s, SHADOW_QUALITY[0].2, u32::MAX, if s < 4 { 32 } else { DL_MOST })))
 }
 
 /// Contact detail (setting contactDetail; the first is the default): (name, the near trace's points per frame). Fewer
