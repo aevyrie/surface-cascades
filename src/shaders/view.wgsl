@@ -311,9 +311,9 @@ struct LobeHit { q: vec3f, w: f32, dq: f32 }
 // by twice that; a shadow cone of radius r takes an edge from 10 to 90 % within .8 r. So r is 8/3 a / .8 at distance 1.
 const LOBE_EDGE: f32 = 8. / 3.;
 // How much the reflection shows of a shadow's edge that it blurs over a radius r, where the probes are s apart and the
-// edge between them as wide: all of it while r is less than half that, none from a full s on; and none on surfaces (cone
+// edge between them follows their grid in steps as large: all of it while r is less than s, none from 2 s on; and none on surfaces (cone
 // slope tc) rougher than about .4, which blur it but in their first few centimetres, for a march at most of their hits.
-fn lobe_sharp(tc: f32, r: f32, s: f32) -> f32 { return (1. - smoothstep(.5, 1., r / s)) * (1. - smoothstep(.1, .2, tc)); }
+fn lobe_sharp(tc: f32, r: f32, s: f32) -> f32 { return (1. - smoothstep(1., 2., r / s)) * (1. - smoothstep(.1, .2, tc)); }
 var<private> g_lobe_h: array<LobeHit, 2>;
 // The share of the lobe beyond its cone that no probe of the levels it reads gives (new cells whose probes are on their
 // way, parts no probe faces): it reads the irradiance too, which falls back to coarser levels and covers the whole

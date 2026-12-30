@@ -205,6 +205,10 @@ var<private> g_sub_k: f32 = 0.;
 // hit, all along, but no steeper than g_sh_cap before it is that wide, so that it doesn't meet the receiver's own plane.
 var<private> g_sh_w: f32 = 0.;
 var<private> g_sh_cap: f32 = 0.;
+// The march takes the interpolated factor's place by the light's unshadowed share of the light at the hit (luminance
+// g_sh_ref): not at all below SH_EDGE_CUT, wholly from twice that
+var<private> g_sh_ref: f32 = 0.;
+const SH_EDGE_CUT: f32 = .1;
 fn sh_tan(tan_a: f32, t: f32) -> f32 { return select(tan_a, max(tan_a, min(g_sh_cap, tan_a + g_sh_w / max(t, 1e-6))), g_sh_w > 0.); }
 var<private> g_sub_sk: vec2f;
 // a run of samples whose reaches meet: its start (-1: none), its last sample's t and forward reach, the longest run
@@ -521,7 +525,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var slot = -1;
   var j = -2; var e1 = vec3f(0.); var e2 = vec3f(0.); var t0 = .01; var acc = 0.;
   var ssk = vec2f(0.);   // the stretch the sub-cones skip (soft_shadow_cone g_sub_sk)
-  var kn = 0u;
+  var kn = 0u; var mw = 1.;   // the march's share (g_sh_ref)
   loop {
     if (j == -2) {
       // the next light whose shadow is marched; the others (proved by the tile or the probes, or switched off) add
@@ -571,7 +575,8 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
         }
         var sh = 1.;
         let bt = 1u << u32(slot);
-        if ((g_vis_use & bt) != 0u) { sh = factor(g_vis_in, u32(slot)); }
+        if (g_sh_w > 0.) { mw = smoothstep(SH_EDGE_CUT, 2. * SH_EDGE_CUT, s * dot(K, vec3f(.2126, .7152, .0722)) / max(g_sh_ref, 1e-6)); }
+        if ((g_vis_use & bt) != 0u || mw <= 0.) { sh = factor(g_vis_in, u32(slot)); }
         else if (!skip) {
           g_sh_static = (g_vis_stat & bt) != 0u; g_sh_dyn = (g_vis_dyn & bt) != 0u; found = true; break;
         }
@@ -610,6 +615,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       // factors serve points with other normals)
       let hz = plane_share(lift, tmax, n, l, tan_a);
       if (!g_vis_all) { sh = min(sh / hz, 1.); }
+      if (mw < 1.) { sh = mix(factor(g_vis_in, u32(slot)), sh, mw); }
       E += K * (s * sh);
       if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; }
       j = -2;
@@ -832,7 +838,8 @@ fn vis_level_end(acc: array<vec4f, VIS_ACC>, ws: f32, wt: f32, rest: ptr<functio
 // Lights whose factor is 0 are left out: they add nothing.
 // Between probes a shadow's edge is as wide as their spacing and follows their grid in steps. With g_hit_sharp, for hits
 // that show it (view.wgsl lobe_sharp), every light is evaluated there and those whose factors around the hit are neither
-// all 0 nor all 1 are marched, through a cone as much wider as the reflection blurs over at the hit (g_hit_r: its radius);
+// all 0 nor all 1 are marched, if they matter there (SH_EDGE_CUT), through a cone as much wider as the reflection blurs over at the hit (g_hit_r: its radius),
+// but by no more than half their spacing, so that the edge ends where the factors around the hit are all 0 or all 1;
 // the result takes that share of the stored light's place.
 struct HitLight { d: vec3f, b: vec3f }
 // the slots whose 8-bit factor in f is not 0
@@ -865,7 +872,8 @@ fn hit_light(p: vec3f, n: vec3f, mover: bool, on: i32, bounce: bool, base: bool)
   if (stored) {
     var edge = 0u; if (g_hit_sharp > 0.) { edge = partial_slots(g_vis_in); }
     if (edge == 0u) { return HitLight(g_pf_ed, g_pf_irr); }
-    g_vis_use = ALL_SLOTS & ~edge; lit = lit_slots(g_vis_in); g_sh_w = g_hit_r;
+    g_vis_use = ALL_SLOTS & ~edge; lit = lit_slots(g_vis_in); g_sh_w = min(g_hit_r, .5 * lvx.c[i32(ring_pick(p).x) * nls()].x);
+    g_sh_ref = dot(g_pf_ed + g_pf_irr, vec3f(.2126, .7152, .0722));
   } else if (g_pf_ok) { g_vis_use = ALL_SLOTS; lit = lit_slots(g_vis_in); }
   let R = direct_light_m(p, n, SH_LIFT, lit);
   g_vis_use = 0u; g_sh_w = 0.;
