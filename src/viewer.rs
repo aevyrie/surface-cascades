@@ -760,6 +760,8 @@ pub struct Controls {
     pub flare_fireflies: bool,
     /// temporal antialiasing (key A in orbit mode, `taa`)
     pub taa: bool,
+    /// shows what it did with each pixel's history (`taaShow`)
+    pub taa_show: bool,
     /// scripted camera motion (setting `sway`): the period in s of a turn of ±SWAY_TURN and a slide of ±SWAY_SLIDE about
     /// the camera's own pose (0: still)
     pub sway: f32,
@@ -943,6 +945,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "flareBlades" | "flare-blades" => match u() { Some(x) => c.flare_blades = x.min(16), None => return false },
         "flareFireflies" | "flare-fireflies" => c.flare_fireflies = b(),
         "taa" => c.taa = b(),
+        "taaShow" => c.taa_show = b(),
         "near" => match u() { Some(x) if x <= 2 => c.near = x, _ => return false },
         "nearRays" | "near-rays" => match u() { Some(x) => c.near_rays = x.clamp(1, 16), None => return false },
         "contactDetail" | "contact-detail" => match CONTACT_DETAIL.iter().find(|q| q.0 == v) { Some(q) => c.near_points = q.1, None => return false },
@@ -1344,6 +1347,7 @@ impl Controls {
             flare_blades: 3,
             flare_fireflies: false,
             taa: true,
+            taa_show: false,
             sway: 0.0,
             probes: o.probes.unwrap_or(-1),
             probe_age: false,
@@ -1703,6 +1707,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.flare_blades = c.flare_blades;
     f.flare_fireflies = c.flare_fireflies;
     f.taa = c.taa;
+    f.taa_show = c.taa_show;
     f.probes = c.probes;
     f.probe_age = c.probe_age;
     f.debug = c.debug;

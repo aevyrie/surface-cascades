@@ -45,7 +45,9 @@ struct TaaU {
     keep: u32,
     /// 1: the raster G-buffer is drawn this frame
     moves: u32,
-    _p: [u32; 2],
+    /// 1: the image shows what became of the history
+    show: u32,
+    _p: u32,
 }
 
 struct Target {
@@ -166,7 +168,8 @@ impl Taa {
             still: (cam == pc) as u32,
             keep: keep as u32,
             moves: (f.primary == 2) as u32,
-            _p: [0; 2],
+            show: f.taa_show as u32,
+            _p: 0,
         };
         uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&u));
         self.rd ^= 1;

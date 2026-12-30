@@ -91,10 +91,9 @@ fn vs_skin(@builtin(vertex_index) k: u32) -> VMoving {
   return o;
 }
 
-// distance along the pixel's ray; normal, material id + 1; albedo, textured flag (raster.rs GBUF_FORMATS)
-struct FOut { @location(0) o0: f32, @location(1) o1: vec4f, @location(2) o2: vec4f }
-// and the surface's own motion
-struct FMoving { @location(0) o0: f32, @location(1) o1: vec4f, @location(2) o2: vec4f, @location(3) o3: vec2f }
+// distance along the pixel's ray; normal, material id + 1; albedo, textured flag; the surface's own motion, written by
+// what stands still as well (raster.rs GBUF_FORMATS)
+struct FOut { @location(0) o0: f32, @location(1) o1: vec4f, @location(2) o2: vec4f, @location(3) o3: vec2f }
 
 // the texel of the material's base-colour layer (layer 0 of bucket 0, unused, for untextured materials), with the
 // derivatives of the uv taken first: the bucket varies per pixel, and textureSampleGrad needs no uniform control flow
@@ -131,20 +130,20 @@ fn fs(v: VOut) -> FOut {
 fn fs_opaque(v: VOut) -> FOut { return shade(v, base_opaque(v)); }
 // movers and skinned meshes: shaded like any surface
 @fragment
-fn fs_moving(v: VMoving) -> FMoving {
+fn fs_moving(v: VMoving) -> FOut {
   let o = still(v); let tx = base(o);
   if (cut(o, tx)) { discard; }
   return moving(shade(o, tx), v);
 }
 @fragment
-fn fs_moving_opaque(v: VMoving) -> FMoving { let o = still(v); return moving(shade(o, base_opaque(o)), v); }
+fn fs_moving_opaque(v: VMoving) -> FOut { let o = still(v); return moving(shade(o, base_opaque(o)), v); }
 fn still(v: VMoving) -> VOut { return VOut(v.pos, v.p, v.n, v.uv, v.mat); }
 // In the last frame's image: where the point was, less where it would have been had it not moved. The camera's part of
 // the motion is the rest (taa.wgsl). Of a point behind that camera: off the image.
-fn moving(f: FOut, v: VMoving) -> FMoving {
+fn moving(f: FOut, v: VMoving) -> FOut {
   let a = cam_px(v.p, ru.prev_eye.xyz, ru.prev_rt.xyz, ru.prev_up.xyz, ru.prev_fw.xyz, ru.opts.yz, ru.prev_eye.w);
   let b = cam_px(v.prev, ru.prev_eye.xyz, ru.prev_rt.xyz, ru.prev_up.xyz, ru.prev_fw.xyz, ru.opts.yz, ru.prev_eye.w);
-  return FMoving(f.o0, f.o1, f.o2, select(vec2f(6e4), clamp(b.xy - a.xy, vec2f(-6e4), vec2f(6e4)), b.z > 0.));
+  return FOut(f.o0, f.o1, f.o2, select(vec2f(6e4), clamp(b.xy - a.xy, vec2f(-6e4), vec2f(6e4)), b.z > 0.));
 }
 
 fn shade(v: VOut, tx: vec4f) -> FOut {
@@ -156,6 +155,6 @@ fn shade(v: VOut, tx: vec4f) -> FOut {
   var ns = v.n; let l = length(ns); ns = select(nf, ns / l, l > 0.); if (dot(ns, nf) < 0.) { ns = -ns; }
   let n = select(nf, ns, dot(ns, nf) > .5);                  // vertex normals unless they disagree badly with the face
   var o: FOut;
-  o.o0 = length(v.p - ru.eye.xyz); o.o1 = vec4f(n, f32(v.mat + 1u)); o.o2 = vec4f(alb.rgb, flag);
+  o.o0 = length(v.p - ru.eye.xyz); o.o1 = vec4f(n, f32(v.mat + 1u)); o.o2 = vec4f(alb.rgb, flag); o.o3 = vec2f(0.);
   return o;
 }

@@ -34,6 +34,8 @@ pub struct FrameState {
     pub flare_fireflies: bool,
     /// temporal antialiasing (taa.rs)
     pub taa: bool,
+    /// what it did with each pixel's history, as colours (taa.wgsl)
+    pub taa_show: bool,
     /// -1 = no overlay, else cascade level to draw
     pub probes: i32,
     /// overlay colours probes by frames since their last update (scheduler view) instead of by level

@@ -740,9 +740,7 @@ impl RasterPass {
         );
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("raster"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
         let mk_pipe = move |device: &wgpu::Device, module: &wgpu::ShaderModule, label: &str, vs: &str, fs: &str| {
-            // (static triangles write no motion)
-            let mask = |format| if format == GBUF_FORMATS[3] && vs == "vs" { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL };
-            let target = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: mask(format) });
+            let target = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pl),
@@ -858,8 +856,7 @@ impl RasterPass {
         // ranges never straddle n_opaque (clusters don't, and merging stops there)
         let (opaque, masked): (Vec<(u32, u32)>, Vec<(u32, u32)>) = self.draw.iter().partition(|r| r.0 < self.n_opaque);
         let skip = std::env::var("RASTER_SKIP").unwrap_or_default();
-        // movers: drawn whole (a few clusters at most), after all static triangles, which leave the motion under them as
-        // it is
+        // movers: drawn whole (a few clusters at most), after all static triangles
         let mv_opaque = vec![(self.n_tri, self.mv_tri[0])];
         let mv_masked = vec![(self.mv_tri[0], self.mv_tri[1])];
         for (pipe, (ranges, kind)) in pipes.iter().zip([(opaque, "opaque"), (masked, "masked"), (mv_opaque, "opaque"), (mv_masked, "masked")]) {

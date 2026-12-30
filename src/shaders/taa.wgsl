@@ -23,7 +23,8 @@ struct TaaU {
   still: u32,        // 1: the camera is where it was in the last frame
   keep: u32,         // 1: something reads the resolved radiance (`hdr`) this frame
   moves: u32,        // 1: the raster G-buffer was drawn this frame, so `motion` is of it
-  _p0: u32, _p1: u32,
+  show: u32,         // 1: colour the image by what became of the history: green blended, red none, blue off the image
+  _p1: u32,
 }
 @group(0) @binding(0) var<uniform> tu: TaaU;
 @group(0) @binding(1) var raw: texture_2d<f32>;                      // view pass output: jittered samples, w = depth
@@ -101,6 +102,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let depth = depth_at(ip);
   var color = sample_at(ip, glare);
   var confidence = 1. / MIN_HISTORY_BLEND_RATE;
+  var kind = vec3f(1., .2, .2);
   if (tu.valid != 0u) {
     // the motion of the nearest of 5 samples (reduces aliasing on the edges of moving objects)
     var cp = ip; var cd = depth;
@@ -130,10 +132,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       // the longer the pixel has not moved, the more of its history it keeps (https://hhoppe.com/supersample.pdf, section 4.1)
       confidence = select(1., textureLoad(hist, ip, 0).w + 10., all(abs(mv) < vec2f(.01)));
       color = mix(h, color, clamp(1. / confidence, MIN_HISTORY_BLEND_RATE, DEFAULT_HISTORY_BLEND_RATE));
-    } else { confidence = 1.; }   // it was off the image
+      kind = vec3f(.2, 1., .2);
+    } else { confidence = 1.; kind = vec3f(.2, .2, 1.); }   // it was off the image
   }
   textureStore(hist_out, ip, vec4f(to_half(color), min(confidence, 1e4)));
-  let c = reverse_tonemap(color);
+  var c = reverse_tonemap(color);
+  if (tu.show != 0u) { c *= kind; }
   if (tu.keep != 0u) { hdr[gid.y * u32(tu.res.x) + gid.x] = vec4f(c, depth); }
   textureStore(out_tex, ip, vec4f(display(c), 1.));
 }

@@ -4,8 +4,9 @@
 // baked fields and what its start computes (src/stored.rs) in one file. The wasm builds the scene as in the browser and creates its passes (web.rs rc_record) on a
 // stand-in for WebGPU that keeps the pipelines' descriptors; no GPU is used. A scene that can't be recorded (its
 // baked fields missing, say) is left out, with a warning: the page then works without its recording.
-import { execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deflateRawSync } from 'node:zlib';
@@ -15,11 +16,16 @@ if (process.env.RECORD_SCENE) await record(process.env.RECORD_SCENE);
 else {
   const scenes = names.length ? names : JSON.parse(readFileSync(join(site, 'pkg/catalog.json'))).scenes.map(s => s[0]);
   mkdirSync(join(site, 'pkg/scenes'), { recursive: true });
-  // a process per scene: an instance of the wasm holds one
-  for (const scene of scenes) {
-    try { execFileSync(process.execPath, [fileURLToPath(import.meta.url), site], { env: { ...process.env, RECORD_SCENE: scene }, stdio: 'inherit' }); }
-    catch { console.warn(`WARNING: scene '${scene}' not recorded`); }
-  }
+  // a process per scene, as an instance of the wasm holds one; a few at a time
+  const next = async () => {
+    for (let scene; (scene = scenes.shift());) {
+      const env = { ...process.env, RECORD_SCENE: scene };
+      const code = await new Promise(done => spawn(process.execPath, [fileURLToPath(import.meta.url), site], { env, stdio: 'inherit' })
+        .on('close', done).on('error', done));
+      if (code !== 0) console.warn(`WARNING: scene '${scene}' not recorded`);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, availableParallelism()) }, next));
 }
 
 async function record(scene) {
