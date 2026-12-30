@@ -1105,9 +1105,9 @@ fn lit_sphere(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
 fn lit_rect(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
   let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
   let f = rect_illum(p, n, c, e1, e2);
-  let lv = c + .5 * (e1 + e2) - ro; let D = length(lv); let l = lv / D;
+  let m = c + .5 * (e1 + e2); let lv = m - ro; let D = length(lv); let l = lv / D;
   let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI); let ca = abs(dot(l, a)) / la;
-  return Lit(frame.rects[4u * i + 3u].xyz, f, l, D * (1. - rect_short(re, ca, D)), re * sqrt(ca) / D);
+  return Lit(frame.rects[4u * i + 3u].xyz, f, l, D * (1. - rect_short(re, ca, D, shadow_slack(m))), re * sqrt(ca) / D);
 }
 // The pixels' shadow cone. Probes and ray hits, whose light is read a cell away, take lookup.wgsl's dl_cone; this one
 // steps along the ray as that one does, and joins a ray's occluders by their sides instead of bounding their sum.

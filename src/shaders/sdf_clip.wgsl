@@ -400,6 +400,9 @@ fn shadow_dyn_px(p: vec3f) -> vec2f { return march_dyn_px(p, clip_level(p)); }
 fn march_skip(L: i32) -> f32 { return .7 * su.clip_lv[max(L, 0)].x; }
 // march_skip for rays from around p: what lies nearer may be skipped, so it proves none of them blocked
 fn start_skip(p: vec3f) -> f32 { return march_skip(clip_level(p)); }
+// by how much the field may place a surface at p nearer to a shadow ray: half a slab, for a solid thinner than SHELL voxels is
+// widened to that about its middle (a lamp's flat housing under a ceiling)
+fn shadow_slack(p: vec3f) -> f32 { return .5 * SHELL * su.clip_lv[max(clip_level(p), 0)].x; }
 const SH_LIP: f32 = 1.;   // every read bounds the distance from below
 fn shadow_dyn(p: vec3f) -> vec2f { return clip_dyn(p); }
 // material id of the static surface (soft_shadow: only asked when the dynamic part is provably farther)
