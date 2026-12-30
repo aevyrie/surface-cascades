@@ -288,8 +288,8 @@ impl Part {
     }
 }
 
-/// Fills blocks for the frames to come: natively on a thread of its own, below the frame's threads in priority; on the
-/// web, which has none, within `next`.
+/// Fills blocks for the frames to come: natively on a thread of its own, at normal priority (below it, other programs
+/// that keep every core busy would hold the bricks back for seconds); on the web, which has none, within `next`.
 pub struct Filler {
     #[cfg(not(target_arch = "wasm32"))]
     to: std::sync::mpsc::Sender<Vec<Block>>,
@@ -325,7 +325,6 @@ impl Filler {
         std::thread::Builder::new()
             .name("clipmap fill".into())
             .spawn(move || {
-                low_priority();
                 let mut near = vec![];
                 // until the clipmap is dropped
                 while let Ok(blocks) = todo.recv() {
@@ -360,23 +359,6 @@ impl Filler {
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => vec![],
             Err(e) => panic!("the clipmap's thread: {e}"),
-        }
-    }
-}
-
-/// Lowers the calling thread's priority where the system has thread priorities to set without rights.
-#[cfg(not(target_arch = "wasm32"))]
-fn low_priority() {
-    #[cfg(windows)]
-    {
-        unsafe extern "system" {
-            fn GetCurrentThread() -> *mut std::ffi::c_void;
-            fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
-        }
-        const THREAD_PRIORITY_LOWEST: i32 = -2;
-        // SAFETY: kernel32's functions, on the calling thread's own handle
-        unsafe {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
         }
     }
 }
