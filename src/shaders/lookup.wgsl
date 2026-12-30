@@ -1083,8 +1083,9 @@ fn near_mix(aa: vec3f, wa: f32, ab: vec3f, wb: f32, wt: f32) -> vec3f {
   let a = select(0., min(wa / (.1 * wt), 1.), wt > 0.);
   return select(vec3f(0.), a * aa / wa, wa > 0.) + select(vec3f(0.), (1. - a) * ab / wb, wb > 0.);
 }
-// Sum of level lv's merged radiance at p (normal n) over the view near trace's selected rays (bitmask sel, i < nd <=
-// 16; their octahedral uv by pointer, clamped to the map's texel centres), with the near field's probe weights.
+// What the view near trace's nd <= 16 rays take from near_open: the sum of level lv's merged radiance at p (normal n)
+// over the rays that hit (bitmask sel) where the probe is clear, less that over the rays that miss where it is blocked
+// (probe_blocked), with the near field's probe weights. uv: the rays' octahedral uv, clamped to the map's texel centres.
 fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 16>>, sel: u32, nd: i32) -> vec3f {
   let A = lvx.a[lv]; let r = A.x;
   var aa = vec3f(0.); var wa = 0.; var ab = vec3f(0.); var wb = 0.; var wt = 0.;
@@ -1102,8 +1103,8 @@ fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 
   }
   return near_mix(aa, wa, ab, wb, wt);
 }
-// Irradiance at p (normal n) from level lv's merged radiance alone, as if nothing were nearer than its start: the
-// expectation of the near trace's merged term when every ray misses, with the same probe weights. Each probe gives its
+// Irradiance at p (normal n) from level lv's merged radiance alone, in the directions its probes found clear up to its
+// start (a probe by a wall holds, toward the wall, light from beyond it), with the same probe weights. Each probe gives its
 // merged-only cosine irradiance about its own normal (alpha of slots 1..3), carried to n by the ratio of its L1-SH
 // irradiance at n to that at its normal (exact where the normals agree, never negative). c: the share of the cell's
 // trilinear weight whose probes face the surface; cov: the probes' coverage.

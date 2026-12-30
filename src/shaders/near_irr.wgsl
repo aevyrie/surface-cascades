@@ -1,7 +1,7 @@
 // Integration of a coarse probe (level >= 1), one workgroup per listed probe, into the same 5 vec4 as irradiance.wgsl:
 // its near-field tile (near_field.wgsl, RN x RN directions) where a ray hit, and where none did the mean of the r/RN x
 // r/RN texels of its merged radiance in that direction. The alpha of 1..3 holds the cosine irradiance of the merged
-// radiance alone, at its own resolution. A coarse probe integrates in every frame its merged radiance changes or its
+// radiance alone, at its own resolution and 0 where a ray hit; which rays hit is stored too (lookup.wgsl probe_blocked). A coarse probe integrates in every frame its merged radiance changes or its
 // near field traces: from lod.rs's list, or from this frame's wake list (cascade.wgsl), whose count is in the list
 // buffer itself at near.y - 1.
 // Invocation li reads tile cell li and the merged texels inside it; the first five then sum one output each.
