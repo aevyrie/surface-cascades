@@ -1738,7 +1738,9 @@ impl Solver {
         queue.submit([enc.finish()]);
         buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let ok = bake.done(bytemuck::cast_slice(&buf.slice(..).get_mapped_range().unwrap()), |e| self.bases[e] as usize);
+        // (the world's probes come first in the buffer)
+        let probes = ..self.n_total as u64 * size_of::<crate::light::ProbeData>() as u64;
+        let ok = bake.done(bytemuck::cast_slice(&buf.slice(probes).get_mapped_range().unwrap()), |e| self.bases[e] as usize);
         std::process::exit(!ok as i32);
     }
 
