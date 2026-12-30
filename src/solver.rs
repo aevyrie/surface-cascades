@@ -115,6 +115,10 @@ impl Prelude {
 
 /// ring reset list (ring_reset.wgsl): the slot took back the cell it last held, with the same probe (rings.rs alloc)
 pub const RESET_KEEP: u32 = 1 << 31;
+/// ring_reset.wgsl's mark for a slot that starts with light of its own
+pub const RESET_LIT: u32 = 1 << 30;
+/// the bits of a reset's word that hold the probe
+pub const RESET_PROBE: u32 = RESET_LIT - 1;
 /// words per probe for the light visibility cache (common.wgsl VIS_WORDS): 4 stamps, the light slots' factors, the
 /// static-only bits, the bits of the static-only factors kept and those factors, the direct light from them (2)
 pub(crate) const VIS_WORDS: i32 = 8 + 2 * crate::scenes::SLOT_WORDS as i32;
@@ -668,7 +672,7 @@ pub struct Solver {
     /// LodParams::now of the frame being prepared
     now: f32,
     reset_u: wgpu::Buffer,
-    /// (global probe | RESET_KEEP, first texel | log2(r) << 28, 0 at a stack's level 0)
+    /// (global probe | RESET_KEEP or RESET_LIT, first texel | log2(r) << 28, 0 at a stack's level 0)
     reset_pending: Vec<[u32; 2]>,
     /// the probes' irradiance data (irradiance.wgsl)
     irr: wgpu::Buffer,
@@ -1092,8 +1096,8 @@ impl Solver {
                 .map(|i| init.links.get(i).filter(|l| !l.is_empty()).map(|l| l.iter().flat_map(|p| p.idx).collect()))
                 .collect();
             let mut lod = crate::lod::Lod::new(&lv, &par, &init.mins, &vec![None; nl], nls);
-            for e in nls..nl {
-                lod.grids[e].inner = Some(inner_box(&(lx.ring_lo, lx.ring_hi), lx.c[e][0], e / nls));
+            for e in 0..nl {
+                lod.grids[e].inner = inner_box(&(lx.ring_lo, lx.ring_hi), lx.c[e][0], e, nls);
             }
             lod.set_shells(&init.info.iter().map(|c| (c.start, c.end, c.r)).collect::<Vec<_>>());
             lod
@@ -1340,7 +1344,7 @@ impl Solver {
         let nls = self.boxes.nls;
         let order = Order {
             rings: std::mem::take(&mut self.ring_updates),
-            inner: (0..self.cascades.len()).map(|e| (e >= nls).then(|| inner_box(&edges, self.lx.c[e][0], e / nls))).collect(),
+            inner: (0..self.cascades.len()).map(|e| inner_box(&edges, self.lx.c[e][0], e, nls)).collect(),
             edges,
             marks: self.marks.take_if(|_| lists > 0),
             moved: if lists > 0 { self.trails.take() } else { vec![] },
@@ -1418,8 +1422,8 @@ impl Solver {
             // a slot listed twice (resets not yet run) is reset once, in full if either listing is: the list never
             // outgrows the probes
             if self.reset_pending.len() > self.n_total as usize {
-                self.reset_pending.sort_unstable_by_key(|&[v, _]| (v & !RESET_KEEP, v & RESET_KEEP));
-                self.reset_pending.dedup_by_key(|v| v[0] & !RESET_KEEP);
+                self.reset_pending.sort_unstable_by_key(|&[v, _]| (v & RESET_PROBE, v));
+                self.reset_pending.dedup_by_key(|v| v[0] & RESET_PROBE);
             }
             self.n_reset = self.reset_pending.len() as u32;
             uploads.write_buffer(&self.reset_list, 0, bytemuck::cast_slice(&self.reset_pending));
@@ -1920,12 +1924,17 @@ fn ring_edges(rings: &crate::rings::Boxes, cam: bevy::math::Vec3) -> ([[f32; 4];
     (lo, hi)
 }
 
-/// An entry of stack j > 0 (spacing s): the box deep inside stack j-1's selection box (past its band and two of its cells), whose
-/// probes no lookup reads; they update only as linker parents.
-fn inner_box((lo, hi): &crate::probe_job::Edges, s: f32, j: usize) -> ([f32; 3], [f32; 3]) {
+/// Entry e of a stack j > 0 (spacing s): the box deep inside stack j-1's selection box (past its band and two of its
+/// cells), whose probes no lookup reads; they update only as linker parents. None for a stack's top level: wherever a
+/// finer level has no probe, the fallback reads the coarser stacks' tops (lookup.wgsl `coarser`).
+fn inner_box((lo, hi): &crate::probe_job::Edges, s: f32, e: usize, nls: usize) -> Option<([f32; 3], [f32; 3])> {
+    let j = e / nls;
+    if j == 0 || e % nls == nls - 1 {
+        return None;
+    }
     let (lo, hi) = (lo[j - 1], hi[j - 1]);
     let m = lo[3] + 2.0 * s;
-    ([lo[0] + m, lo[1] + m, lo[2] + m], [hi[0] - m, hi[1] - m, hi[2] - m])
+    Some(([lo[0] + m, lo[1] + m, lo[2] + m], [hi[0] - m, hi[1] - m, hi[2] - m]))
 }
 
 /// Which static ids are direct lights (frame.static_lights, lookup.wgsl static_lights(): can a static surface be
@@ -1957,6 +1966,14 @@ fn tex3d_one(label: &str, format: wgpu::TextureFormat) -> wgpu::TextureDescripto
 #[cfg(test)]
 mod tests {
     use super::Prelude;
+
+    /// Every level the fallback may read keeps its probes up to date everywhere: the first stack's, and each stack's top.
+    #[test]
+    fn a_stacks_top_level_has_no_inner_box() {
+        let edges = ([[-10.0, -10.0, -10.0, 1.0]; super::MAXST], [[10.0, 10.0, 10.0, 1.0]; super::MAXST]);
+        let has: Vec<bool> = (0..9).map(|e| super::inner_box(&edges, 0.5, e, 3).is_some()).collect();
+        assert_eq!(has, [false, false, false, true, true, false, true, true, false]);
+    }
 
     /// The light visibility cache is on wherever the static geometry never changes: not for a static SDF that reads
     /// frame.params; a clipmap whose levels follow the camera keeps it.

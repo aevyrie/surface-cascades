@@ -4,7 +4,7 @@
 // floor's probes), or static solid (a probe snapped where a partition's end runs into a wall). Lookups
 // skip it (probe_w). It is decided whenever the probe integrates, by the distance at which a ray has hit (trace), and
 // a probe a mover reaches updates in the frame the mover moves. Of any other probe it is 0 or minus the time it arrived
-// (ring_reset.wgsl, or probe_mark where it stops being buried), by which what the eye reads fades it in (probe_in).
+// (ring_reset.wgsl, or probe_mark where it stops being buried or first gets light: until then 2), by which what the eye reads fades it in (probe_in).
 // The alpha of 1..3 holds the cosine irradiance of the merged radiance alone ([start, inf): what the pixel's near
 // trace merges with, near_open in lookup.wgsl), here that of slot 0; a coarse probe, whose slot 0 holds its near field
 // too, integrates in near_irr.wgsl.

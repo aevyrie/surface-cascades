@@ -85,7 +85,7 @@ fn probe_side(lv: i32, pp: vec3f, p: vec3f, n: vec3f) -> f32 {
 // probes well behind the surface plane (w); f, the same without the normal factor. k < 0: no probe there. Irradiance
 // and hits' shadow factors both read through it; `rad`: the caller reads the probe's radiance (mark_read marks it for
 // the LOD). A buried probe (inside solid or a moving object, irradiance.wgsl) is no probe,
-// nor is one that a body holds now.
+// nor is one that a body holds now, nor a new one that no update has traced yet (ring_reset.wgsl).
 struct ProbeW { k: i32, w: f32, tri: f32, f: f32, y: f32 }
 // How far a probe has come in, for what the eye reads (g_fade): a new one, or one that was buried, joins its level over
 // FADE_S seconds. Until then it weighs that much less against its neighbours (probe_w: all its weights are scaled by
@@ -95,7 +95,8 @@ struct ProbeW { k: i32, w: f32, tri: f32, f: f32, y: f32 }
 // arrival on the clock frame.static_lights.w (s).
 var<private> g_fade: bool = false;
 // The alpha of a probe's cosine irradiance after an update, from what it was: 1 where the probe is buried (inside
-// something solid: no probe), else minus its arrival; one that was buried arrives now
+// something solid: no probe), else minus its arrival; one that was buried, or had no light yet (2, ring_reset.wgsl),
+// arrives now
 fn probe_mark(was: f32, buried: bool) -> f32 { return select(select(was, -bitcast<f32>(frame.static_lights.w), was > .5), 1., buried); }
 const FADE_S: f32 = .25;
 fn probe_in(a: f32) -> f32 { return select(1., clamp((bitcast<f32>(frame.static_lights.w) + a) / FADE_S, 1. / 256., 1.), g_fade); }
@@ -1049,10 +1050,11 @@ fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec4f {
   for (var j = 0; j < 8; j++) {
     let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
     let gk = cell_probe(lv, b + o); if (gk < 0) { continue; }
+    let a = probe_data(gk, 0).w; if (a > 1.5) { continue; }   // (no light yet)
     let base = A.y + (gk - A.z) * r * r;
     let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
     let nd = max(dot(n, g_pn[lvl.num.y + gk].xyz), 0.);
-    let came = probe_in(probe_data(gk, 0).w);
+    let came = probe_in(a);
     let w = came * (tri * probe_side(lv, g_pn[gk].xyz, p, n) * (nd * nd + 1e-4));
     var s = vec3f(0.);
     for (var k = 0; k < 9; k++) {

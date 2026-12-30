@@ -325,13 +325,15 @@ the same probe, and keeps its light visibility words: they are that probe's, and
 slots alone. Nothing is reordered and no radiance moves.
 
 What the eye sees of a new probe fades in over a quarter of a second of real time (`probe_in`): the pixel's irradiance, its
-near trace's merged light, the reflections, and the light of the surfaces both traces hit. The reset pass writes
-the time of arrival into the probe's data (the alpha of its cosine irradiance, which also marks buried probes; a probe that stops being
-buried arrives then). A probe that is a share r of the way in weighs r times as much as it will against the other
+near trace's merged light, the reflections, and the light of the surfaces both traces hit. A slot that takes in a new
+probe is marked as without light (the alpha of its cosine irradiance, which also marks buried probes), and no lookup
+reads it, the solver's own included, until its first update: that traces the whole probe, all its slices in one frame,
+and writes the time of arrival in the mark's place. A probe that stops being buried arrives then too; one that has light
+already, its own from the cell it takes back or the scene's stored start light, arrives as its slot is reset. A probe that is a share r of the way in weighs r times as much as it will against the other
 probes of its level, and the level covers the weighted mean of those shares of what it will cover, so the picture
 goes over from what the coarser levels, or the neighbours that were there, showed. Where no other probe is there, the
 new one counts in full at once: the fallback divides by what it found. Once in, the factor is exactly 1. The solver's own
-rays and merges read every probe in full from the start, so the light it settles to does not depend on when probes arrived. Not faded: probes that go,
+rays and merges read every probe that has light in full, so the light it settles to does not depend on when probes arrived. Not faded: probes that go,
 the first light of a scene as it opens, shadow factors a new probe gets later than its light, and changes of the
 distance field.
 Cells enter outside every box a lookup reads, and new slots count as newly active probes, which the scheduler
@@ -341,7 +343,7 @@ enough to read them.
 Level entries are numbered stack · levels + level. Every stack's level 0 comes first in the global probe order (they
 carry the light visibility cache, each proving over its own spacing, and the irradiance pass), the others after
 (near-field tiles). Probes of stack j > 0 deep inside box j − 1 (past its band and two cells) update only as linker
-parents. Every level merges into the next level of its stack; a stack's top level merges into the next stack's top
+parents, but for its top level's: where a finer level has no probe, lookups fall back to the coarser stacks' tops. Every level merges into the next level of its stack; a stack's top level merges into the next stack's top
 level (`rings::parent_entry`: the same directions at twice the spacing, so one parent texel per child texel), whose
 window covers it. Only the last stack's top level traces to the scene diagonal. The specular lobe's levels run up to
 its stack's top; a lobe narrower than that traces its cone to the end of the ray. Mover probes merge into stack 0,

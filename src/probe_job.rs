@@ -151,7 +151,7 @@ pub struct Writes {
     pub copies: Vec<(Dst, u64, std::ops::Range<usize>)>,
     /// entries whose window moved: origin, toroidal offset, lattice
     pub windows: Vec<(usize, Vec3, IVec3, (IVec3, IVec3))>,
-    /// ring_reset.wgsl's list: (global probe | RESET_KEEP, first texel | log2(r) << 28)
+    /// ring_reset.wgsl's list: (global probe | RESET_KEEP or RESET_LIT, first texel | log2(r) << 28)
     pub resets: Vec<[u32; 2]>,
 }
 
@@ -358,13 +358,18 @@ impl State {
                 w.put(Dst::Irr, (m.base + en.light[r.start].0) as u64 * size_of::<ProbeData>() as u64, &v);
             }
             w.windows.push((en.e, en.min, en.torus, en.lattice));
-            w.resets.extend(en.fresh.iter().map(|&(k, kept)| [m.base + k | if kept { crate::solver::RESET_KEEP } else { 0 }, m.tex + k * m.r * m.r | m.lr << 28]));
+            let mark = |k: u32, kept: bool| match kept {
+                true => crate::solver::RESET_KEEP,
+                false if en.light.binary_search_by_key(&k, |l| l.0).is_ok() => crate::solver::RESET_LIT,
+                false => 0,
+            };
+            w.resets.extend(en.fresh.iter().map(|&(k, kept)| [m.base + k | mark(k, kept), m.tex + k * m.r * m.r | m.lr << 28]));
         }
         if rings.len() > 1 {
             // (a slot listed by two updates is reset once, in full if either says so)
-            const KEEP: u32 = crate::solver::RESET_KEEP;
-            w.resets.sort_unstable_by_key(|&[v, _]| (v & !KEEP, v & KEEP));
-            w.resets.dedup_by_key(|v| v[0] & !KEEP);
+            const PROBE: u32 = crate::solver::RESET_PROBE;
+            w.resets.sort_unstable_by_key(|&[v, _]| (v & PROBE, v));
+            w.resets.dedup_by_key(|v| v[0] & PROBE);
         }
         for (e, (d, m)) in dirty.iter_mut().zip(&self.rings).enumerate() {
             pace.tick().await;
@@ -497,7 +502,7 @@ pub mod tests {
             // the new cells run in the batch's first list
             assert!([3, 5].iter().all(|&k| x.lists[0].list[..x.lists[0].seg[0].1 as usize].iter().any(|e| e >> 2 == k && e & 1 != 0)));
             let w = &x.writes;
-            assert_eq!(w.resets, [[3, 3 * 16 | 2 << 28], [5 | crate::solver::RESET_KEEP, 5 * 16 | 2 << 28]]);
+            assert_eq!(w.resets, [[3 | crate::solver::RESET_LIT, 3 * 16 | 2 << 28], [5 | crate::solver::RESET_KEEP, 5 * 16 | 2 << 28]]);
             let at: Vec<(Dst, u64, usize)> = w.copies.iter().map(|(d, o, r)| (*d, *o, r.len())).collect();
             assert_eq!(at, [(Dst::Irr, 3 * 80, 80), (Dst::Pn, 48, 48), (Dst::Pos(0), 48, 48), (Dst::Pn, 18 * 16, 48), (Dst::Index, 109 * 4, 32 * 4), (Dst::Links, 3 * 64, 64)]);
         }

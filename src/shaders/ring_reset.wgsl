@@ -1,11 +1,14 @@
 // Probe rings (probe_job.rs follow): slots that took in a new cell start over. Per listed slot (x: global probe
-// index; bit 31: the slot took back the cell it last held, with the same probe. y: its first texel in the radiance, its
+// index; bit 31: the slot took back the cell it last held, with the same probe; bit 30: it starts with light of its own,
+// written with its cell (rings.rs start_light). y: its first texel in the radiance, its
 // map's log2(side) from bit 28, 0 for a map without seam codes) its contribution stamps are zeroed, and, unless it took
 // back its cell, its blocked bits and light visibility words (blocked bits proved at the old cell's position would skip
 // lights at the new one; its shadow factors are the old position's) and its texels' seam codes (cascade.wgsl: traced
 // from the old position). A slot taken back keeps them: they
 // are its probe's, and light_vis.wgsl leaves free slots' words untouched. VIS_WORDS is prepended by solver.rs.
-// Every one arrives now (lookup.wgsl probe_in), but those marked buried: irradiance.wgsl sees whether they still are.
+// A slot with a new probe and no light yet is marked so (alpha 2: no probe to any lookup) until its first update, which
+// traces all of it, lets it arrive (lookup.wgsl probe_mark). One that has light arrives now (probe_in), but those marked
+// buried or without light: their next update sees to it.
 struct ResetU { n: u32, vis0: i32, now: f32, _p1: u32 }
 @group(0) @binding(0) var<storage, read_write> need: array<u32>;
 @group(0) @binding(1) var<storage, read> list: array<vec2u>;
@@ -17,9 +20,10 @@ struct ResetU { n: u32, vis0: i32, now: f32, _p1: u32 }
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: vec3u) {
   let i = gid.x + gid.y * nw.x * 64u;
   if (i >= ru.n) { return; }
-  let g = i32(list[i].x & 0x7fffffffu); let keep = (list[i].x >> 31u) != 0u;
+  let g = i32(list[i].x & 0x3fffffffu); let keep = (list[i].x >> 31u) != 0u;
   for (var j = 0; j < 3; j++) { need[4 * g + j] = 0u; }
-  if (irr[5 * g].w <= .5) { irr[5 * g].w = -ru.now; }
+  let lit = keep || ((list[i].x >> 30u) & 1u) != 0u;
+  if (!lit) { irr[5 * g].w = 2.; } else if (irr[5 * g].w <= .5) { irr[5 * g].w = -ru.now; }
   if (keep) { return; }
   need[4 * g + 3] = 0u;
   for (var j = 0; j < VIS_WORDS; j++) { need[ru.vis0 + VIS_WORDS * g + j] = 0u; }
