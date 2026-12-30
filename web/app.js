@@ -362,8 +362,8 @@ function buildControls(cat, st) {
 }
 
 const HINT = matchMedia('(pointer:coarse)').matches ? {
-  fly: 'Drag to look · hold two fingers and push to fly',
-  orbit: 'Drag to orbit · pinch to zoom',
+  fly: 'Left stick flies · right stick or a drag looks',
+  orbit: 'Drag to orbit · pinch to zoom · left stick flies',
 } : {
   fly: 'Drag to look · WASD to fly · Q/E down/up · Shift ×4 · wheel sets speed',
   orbit: 'Drag to orbit · wheel or pinch to zoom',
@@ -414,6 +414,37 @@ for (const ev of ['pointermove', 'pointerdown']) addEventListener(ev, wake, { pa
 const small = matchMedia('(max-width: 640px)').matches;
 if (small) $('ui').classList.add('collapsed');
 applyUi();
+
+// ---- thumbsticks (touch devices) ----------------------------------------------------------------------------------
+// The left one flies, the right one looks (viewer.rs orbit). Each follows the finger that landed on it until that lifts.
+if (TOUCH) {
+  document.body.classList.add('touch');
+  const at = [0, 0, 0, 0];   // right and down of the left one, then of the right one, -1..1
+  const send = () => { try { wasm?.rc_set('sticks', at.map(v => v.toFixed(3)).join()); } catch { /* the instance has stopped */ } };
+  ['move', 'look'].forEach((name, i) => {
+    const pad = el('div', `pad ui ${name}`), knob = el('i'); pad.append(knob); document.body.append(pad);
+    let id = null;
+    const put = (x, y) => {
+      at[2 * i] = x; at[2 * i + 1] = y; send();
+      knob.style.transform = `translate(${x * 38}px,${y * 38}px)`;
+    };
+    const follow = e => {
+      if (e.pointerId !== id) return;
+      const r = pad.getBoundingClientRect(), x = (e.clientX - r.left - r.width / 2) / 46, y = (e.clientY - r.top - r.height / 2) / 46;
+      const l = Math.max(1, Math.hypot(x, y)); put(x / l, y / l);
+    };
+    const end = e => { if (e.pointerId === id) { id = null; pad.classList.remove('on'); put(0, 0); } };
+    pad.addEventListener('pointerdown', e => {
+      e.preventDefault(); if (id !== null) return;
+      id = e.pointerId; pad.setPointerCapture(id); pad.classList.add('on'); follow(e);
+    });
+    pad.addEventListener('pointermove', follow);
+    for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) pad.addEventListener(ev, end);
+    pad.addEventListener('contextmenu', e => e.preventDefault());
+    // (a page put away mid-push may never hear of the finger lifting)
+    document.addEventListener('visibilitychange', () => { if (document.hidden && id !== null) end({ pointerId: id }); });
+  });
+}
 
 // ---- HUD ----------------------------------------------------------------------------------------------------------
 let hudMore = !small;

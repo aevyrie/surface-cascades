@@ -817,8 +817,8 @@ pub struct Controls {
     centre: Vec3,
     eye: Vec3,
     speed: f32,
-    /// two fingers flying the camera: their ids, and their midpoint when the second one landed (orbit())
-    stick: Option<((u64, u64), Vec2)>,
+    /// the page's thumbsticks, each right and down in -1..1 (setting sticks): the one that moves, the one that looks
+    sticks: [f32; 4],
     yaw: f32,
     pitch: f32,
     dist: f32,
@@ -899,11 +899,11 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, lit:
         "passes": passes.iter().map(|(_, l, ms)| serde_json::json!([l, ms])).collect::<Vec<_>>(),
         "gpuTotal": p.total_ms, "gpuFrame": p.frame_ms, "cpu": &p.cpu, "timer": p.samples > 0,
         "ref": {"spp": p.ref_samples, "res": p.ref_res, "paths": p.ref_paths, "err": p.ref_err},
-        "fly": c.fly, "speed": c.speed,
+        "fly": c.fly, "speed": c.speed, "eye": c.eye.to_array(), "yaw": c.yaw, "pitch": c.pitch,
         "rooms": crate::scenes::camera_presets().iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "skip": SKIP.iter().enumerate().filter(|(i, _)| c.skip >> i & 1 != 0).map(|(_, n)| *n).collect::<Vec<_>>().join("."), "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_points).map_or("", |q| q.0), "history": c.history,
+            "direct": c.direct, "skip": SKIP.iter().enumerate().filter(|(i, _)| c.skip >> i & 1 != 0).map(|(_, n)| *n).collect::<Vec<_>>().join("."), "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "taaShow": c.taa_show, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_points).map_or("", |q| q.0), "history": c.history,
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodVis": c.lod_vis,
             "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "clipMB": c.clip_mb.map_or("auto".into(), |x| x.to_string()),
@@ -973,6 +973,10 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
                 "1" | "on" => Some(c.last_time),
                 ms => Some(ms.parse().unwrap_or(c.last_time)),
             }
+        }
+        "sticks" => {
+            let s: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).filter(|x: &f32| x.is_finite()).collect();
+            match s.try_into() { Ok(s) => c.sticks = s, Err(_) => return false }
         }
         "sway" => match f() { Some(x) => c.sway = x.max(0.0), None => return false },
         "probes" => match v.parse::<i32>() { Ok(x) => c.probes = x.clamp(-1, cfg.levels as i32 - 1), Err(_) => return false },
@@ -1384,7 +1388,7 @@ impl Controls {
             centre: cfg.pivot,
             eye: c.target + dir_of(yaw, pitch) * dist,
             speed: (cfg.diag / 12.0).max(0.5),
-            stick: None,
+            sticks: [0.0; 4],
             yaw,
             pitch,
             dist,
@@ -1560,31 +1564,36 @@ fn orbit(
     } else {
         c.drag = None;
     }
-    // two fingers: orbit zooms by their pinch; fly moves the way they are pushed from where the second one landed,
-    // faster the farther (the set speed at STICK px, 4x at most), until they lift
-    if let [a, b, ..] = fingers[..] {
-        let mid = 0.5 * (a.position() + b.position());
-        let ids = (a.id(), b.id());
-        let from = c.stick.filter(|s| s.0 == ids).map_or(mid, |s| s.1);
-        c.stick = Some((ids, from));
-        if c.fly {
-            const STICK: f32 = 80.0;
-            let d = mid - from;
-            let push = ((d.length() - 6.0) / STICK).clamp(0.0, 4.0);
-            let (_, r, _, f) = c.basis();
-            let v = c.speed * push * time.delta_secs().min(0.1);
-            c.eye += (r * d.x - f * d.y).normalize_or_zero() * v;
-        } else {
-            let (was, now) = (a.previous_position().distance(b.previous_position()), a.position().distance(b.position()));
-            if was > 1.0 && now > 1.0 && was != now {
-                c.refocus();
-                // in proportion to the distance, but near the target (the eye may start there) to the room's size
-                let step = (now / was).ln() * c.dist.max(0.25 * c.max_dist);
-                c.dist = (c.dist - step).clamp(0.2, c.max_dist);
-            }
+    // two fingers zoom the orbit by their pinch
+    if let ([a, b, ..], false) = (&fingers[..], c.fly) {
+        let (was, now) = (a.previous_position().distance(b.previous_position()), a.position().distance(b.position()));
+        if was > 1.0 && now > 1.0 && was != now {
+            c.refocus();
+            // in proportion to the distance, but near the target (the eye may start there) to the room's size
+            let step = (now / was).ln() * c.dist.max(0.25 * c.max_dist);
+            c.dist = (c.dist - step).clamp(0.2, c.max_dist);
         }
-    } else {
-        c.stick = None;
+    }
+    // the page's thumbsticks (setting sticks): the left one flies, from orbit too, the right one turns the view; both
+    // finer near their centre
+    let [mx, my, lx, ly] = c.sticks;
+    let (go, look) = [Vec2::new(mx, my), Vec2::new(lx, ly)].map(|v| v.clamp_length_max(1.0) * v.length().min(1.0)).into();
+    if go != Vec2::ZERO || look != Vec2::ZERO {
+        const MOST: f32 = 2.5; // times the set speed at full push
+        let dt = time.delta_secs().min(0.1);
+        if go != Vec2::ZERO {
+            c.set_fly(true);
+        }
+        let turn = look * Vec2::new(2.4, 1.6) * dt;
+        if c.fly {
+            c.yaw -= turn.x;
+            c.pitch = (c.pitch + turn.y).clamp(-1.5, 1.5);
+        } else {
+            c.turn(-turn.x, turn.y);
+        }
+        let (_, r, _, f) = c.basis();
+        let v = c.speed * MOST * dt;
+        c.eye += (r * go.x - f * go.y) * v;
     }
     // fly: WASD, Q/E (or space) down/up, shift = 4x
     if c.fly {
