@@ -333,7 +333,7 @@ Netlify publishes that branch as is.
 - **Panel and URL.** Every control is a URL parameter (`?scene=gi-showcase&room=leak&view=split&nearRays=8`);
   changes are written back to the URL. CLI flags work as parameters with the `--` dropped. The panel's mode switch
   picks one of three modes, kept in the URL as `ui`: Minimal (no `ui`: scene, room, camera, GI on/off, quality
-  Low/High: presets of `lodPx`, `nearRays`, `contactDetail`, `shadowQuality` and `giQuality`, table `QUALITY` in `web/app.js`; a phone starts at Low), Full (`ui=advanced`: every control
+  Low/High: presets of `lodPx`, `nearRays`, `contactDetail`, `shadowQuality` and `giQuality`, table `QUALITY` in `web/app.js`; a phone starts at Low; `fullRes=1`, switch "Full resolution" on dense screens: draws at the screen's own pixels instead of the page's), Full (`ui=advanced`: every control
   in collapsible groups, and the timing HUD; click the HUD for its details) and Hidden (`ui=hidden`: canvas only, with
   a faint button in the top-left corner to come back; `ui=advanced,hidden` comes back to Full). `ui=hitch` records 15 s of frames and shows what the late ones have in common, and `ui=cost` shows what a frame takes at Low and at High, and at Low with one setting changed at a time, for phones (`web/hitch.js`). The panel title
   collapses the panel to a pill, as it starts on small screens. The UI takes no keys: keys fly the camera, and the

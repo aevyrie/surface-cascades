@@ -96,7 +96,7 @@ const init = () => ready ??= (async () => {
   wasm = g;
 })();
 // The parameters that leave the recorded pipelines the ones a scene needs, whatever their value: its own and the panel's settings.
-const SAME = new Set(('scene ui cam room textures gi direct skip bounce light expo flare flareI flareBlades flareFireflies taa lod lodPx '
+const SAME = new Set(('scene ui cam room textures fullRes gi direct skip bounce light expo flare flareI flareBlades flareFireflies taa lod lodPx '
   + 'lodHit shadowQuality contactDetail giQuality history temporal near nearRays movers freezeCascades freeze diff diffScale split '
   + 'probes probeAge hud clipMB').split(' '));
 // The others change the view's shaders (the slowest to compile: the recorded ones would only delay them) unless they are as recorded.
@@ -295,6 +295,9 @@ function qualityRow() {
   row('Quality', 'Presets of the LOD footprint, near-field rays, contact detail, shadow quality, GI quality and the geometry cache', g);
 }
 
+const RES_HINT = 'Draws every pixel of this screen instead of every page pixel: sharper, and slower by about as much as there are more of them';
+// shown where the screen has more pixels than the page
+function resRow() { if (devicePixelRatio > 1.01) toggle('Full resolution', 'fullRes', RES_HINT); }
 const TEX_HINT = 'Off: flat materials, each its texture\'s mean colour (the albedo the GI uses either way)';
 // Minimal panel: scene, camera, GI and textures on/off and the quality preset.
 function buildSimple(cat, st) {
@@ -304,6 +307,7 @@ function buildSimple(cat, st) {
   toggle('Global illumination', 'gi', 'Off: direct light and emission only');
   toggle('Textures', 'textures', TEX_HINT);
   qualityRow();
+  resRow();
 }
 
 // Full panel: every control, grouped.
@@ -327,6 +331,7 @@ function buildControls(cat, st) {
   });
   section('Quality', true, () => {
     qualityRow();
+    resRow();
     toggle('Temporal antialiasing', 'taa');
     toggle('Camera-relative LOD', 'lod');
     range('LOD footprint', 'lodPx', 2, 24, 0.5, v => v.toFixed(1) + ' px');

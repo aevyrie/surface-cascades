@@ -764,6 +764,8 @@ pub struct Controls {
     pub flare_fireflies: bool,
     /// temporal antialiasing (key A in orbit mode, `taa`)
     pub taa: bool,
+    /// draw at the screen's own pixels (fullRes); off: at the page's (CSS) pixels, which a dense screen shows enlarged
+    pub full_res: bool,
     /// shows what it did with each pixel's history (`taaShow`)
     pub taa_show: bool,
     /// scripted camera motion (setting `sway`): the period in s of a turn of ±SWAY_TURN and a slide of ±SWAY_SLIDE about
@@ -906,7 +908,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, lit:
         "rooms": crate::scenes::camera_presets().iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "skip": SKIP.iter().enumerate().filter(|(i, _)| c.skip >> i & 1 != 0).map(|(_, n)| *n).collect::<Vec<_>>().join("."), "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "taaShow": c.taa_show, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_points).map_or("", |q| q.0), "history": c.history,
+            "direct": c.direct, "skip": SKIP.iter().enumerate().filter(|(i, _)| c.skip >> i & 1 != 0).map(|(_, n)| *n).collect::<Vec<_>>().join("."), "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "taaShow": c.taa_show, "fullRes": c.full_res, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_points).map_or("", |q| q.0), "history": c.history,
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodVis": c.lod_vis,
             "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "clipMB": c.clip_mb.map_or("auto".into(), |x| x.to_string()),
@@ -951,6 +953,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "flareBlades" | "flare-blades" => match u() { Some(x) => c.flare_blades = x.min(16), None => return false },
         "flareFireflies" | "flare-fireflies" => c.flare_fireflies = b(),
         "taa" => c.taa = b(),
+        "fullRes" | "full-res" => c.full_res = b(),
         "taaShow" | "taa-show" => c.taa_show = b(),
         "near" => match u() { Some(x) if x <= 2 => c.near = x, _ => return false },
         "nearRays" | "near-rays" => match u() { Some(x) => c.near_rays = x.clamp(1, 16), None => return false },
@@ -1357,6 +1360,7 @@ impl Controls {
             flare_blades: 3,
             flare_fireflies: false,
             taa: true,
+            full_res: false,
             taa_show: false,
             sway: 0.0,
             probes: o.probes.unwrap_or(-1),
@@ -1650,13 +1654,17 @@ pub fn headless_res() -> UVec2 {
 fn resize_output(
     window: Option<Single<&Window>>,
     cfg: Res<ViewerConfig>,
+    c: Res<Controls>,
     shared: Res<SharedFrame>,
     mut images: ResMut<Assets<Image>>,
     mut node: Single<&mut ImageNode, With<OutputNode>>,
 ) {
+    let dense = window.as_ref().map_or(1.0, |w| w.scale_factor()).max(1.0);
     let size = window.map_or(headless_res().as_vec2(), |w| Vec2::new(w.width(), w.height()));
-    let res = (size * cfg.scale).round().as_uvec2().max(UVec2::ONE);
+    let density = if c.full_res { dense } else { 1.0 };
+    let res = (size * cfg.scale * density).round().as_uvec2().max(UVec2::ONE);
     let mut f = shared.0.lock().unwrap();
+    f.density = density;
     if f.res == res && f.image.is_some() {
         return;
     }
@@ -1755,7 +1763,8 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.fw = fw;
     f.tan_h = (c.yfov * 0.5).tan();
     // a pixel subtends 2·tan_h / height at unit distance
-    f.lod_r = cfg.s0 * f.res.y.max(1) as f32 / (c.lod_px * 2.0 * f.tan_h);
+    // (in the page's pixels: a dense screen's own pixels make the picture sharper, not the probes finer)
+    f.lod_r = cfg.s0 * f.res.y.max(1) as f32 / f.density.max(1.0) / (c.lod_px * 2.0 * f.tan_h);
     let lvl = c.probes.clamp(0, 4) as usize;
     f.overlay_size = PROBE_SIZES[lvl] * cfg.scale;
     f.overlay_col = Vec3::from_array(PROBE_COLORS[lvl]);

@@ -38,6 +38,8 @@ pub struct FrameState {
     pub taa: bool,
     /// what it did with each pixel's history, as colours (taa.wgsl)
     pub taa_show: bool,
+    /// pixels drawn per page (CSS) pixel each way (setting fullRes)
+    pub density: f32,
     /// -1 = no overlay, else cascade level to draw
     pub probes: i32,
     /// overlay colours probes by frames since their last update (scheduler view) instead of by level
