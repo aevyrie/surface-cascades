@@ -457,9 +457,11 @@ impl ViewPasses {
         // near_grid, at most a quad each), tiles (TILE_N per 8x8 pixels),
         // quarter-rate reflections (2 per quad: spec_at; with clear coats 3: spec_base_at), the marched pixels' shadow factors
         // and irradiance (dl_fac_at: 3 per grid pixel, the grid's stride at least 2) and in the room it leaves the refined
-        // samples' (dl_refined_at: 2 each, room for 2x2 in every cell from stride 4 on)
+        // samples' (dl_refined_at: 2 each, room for 2x2 in every cell from stride 4 on, and for every pixel of a small image)
         let ntile = res.x.div_ceil(8) as u64 * res.y.div_ceil(8) as u64;
-        let nfac = (3 * nquad).max(11 * res.x.div_ceil(4) as u64 * res.y.div_ceil(4) as u64);
+        let small = npx <= DL_SMALL;
+        let ngrid = res.x.div_ceil(4) as u64 * res.y.div_ceil(4) as u64;
+        let nfac = (3 * nquad).max(11 * ngrid).max(if small { 3 * ngrid + 128 * ntile } else { 0 });
         let scratch = (2 * npx + (5 + solver.prelude.coats as u64) * nquad + TILE_N * ntile + nfac + 1) * 16;
         // one buffer and one binding (main.rs device_limits: the adapter's buffer sizes)
         let lim = device.limits();
@@ -501,9 +503,8 @@ impl ViewPasses {
         // the direct pass's lists: 8 words, two per refined cell (at most those of a grid of stride 2), and from stride 4 on
         // a word per march: a grid pixel or refined sample asks for at most DL_MOST, and the cells have DL_REFINE_MAX samples or
         // four for each of the grid's pixels, at most view.wgsl dl_room's (where that is more than the clamp's 520,000, the
-        // first term holds them)
-        let ngrid = res.x.div_ceil(4) as u64 * res.y.div_ceil(4) as u64;
-        let marches = DL_MOST as u64 * (4 * ngrid).clamp(131_072, 4 * SHADOW_QUALITY[0].3 as u64);
+        // first term holds them), or every pixel of a small image
+        let marches = DL_MOST as u64 * if small { (64 * ntile).max(131_072) } else { (4 * ngrid).clamp(131_072, 4 * SHADOW_QUALITY[0].3 as u64) };
         let edges = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shadow edges"),
             size: (8 + (2 * nquad).max(2 * ngrid + marches)) * 4,
@@ -843,6 +844,8 @@ const SPEC_TRACE0: &str = "const SPEC_TRACE: bool = true;";
 /// stride (1-8), used as it is, for the default share.
 pub const SHADOW_QUALITY: [(&str, u32, f32, u32, u32); 3] =
     [("high", 4, 0.05, 130_000, DL_MOST), ("low", 8, 0.05, 130_000, DL_MOST), ("reference", 1, 0.05, u32::MAX, 32)];
+/// the most pixels of an image whose shadow edges are marched at every pixel (view.wgsl DL_SMALL)
+const DL_SMALL: u64 = 480_000;
 /// the most lights a point marches at any setting with a list of marches
 const DL_MOST: u32 = 4;
 /// The setting's value v: (stride, weak share, points, lights)
@@ -1579,7 +1582,7 @@ fn orbit(
     let [mx, my, lx, ly] = c.sticks;
     let (go, look) = [Vec2::new(mx, my), Vec2::new(lx, ly)].map(|v| v.clamp_length_max(1.0) * v.length().min(1.0)).into();
     if go != Vec2::ZERO || look != Vec2::ZERO {
-        const MOST: f32 = 2.5; // times the set speed at full push
+        const MOST: f32 = 1.5; // times the set speed at full push
         let dt = time.delta_secs().min(0.1);
         if go != Vec2::ZERO {
             c.set_fly(true);

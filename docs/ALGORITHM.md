@@ -106,7 +106,7 @@ never computes them: geometry other than the recorded draws unranked there.
 
 A glTF material's base colour is its baseColorFactor times its baseColorTexture. Primary pixels take it per pixel:
 the raster G-buffer samples the texture at the surface (each image at its own resolution, in sRGB arrays by
-power-of-two size, mipmapped in linear values, trilinear with anisotropic filtering) and the pixel shades with that albedo. Everything else that needs an
+power-of-two size, mipmapped in linear values, trilinear, with up to 8 samples along the pixel's footprint) and the pixel shades with that albedo. Everything else that needs an
 albedo (the voxel materials, probe-ray, near-trace and reflection hits, light visibility) takes the material's mean
 albedo: the factor times the texture's mean in linear values over the surface that wears it, the texels under the
 UVs of the material's triangles, each triangle weighted by its area (`mesh.rs`; an atlas holds many materials'
@@ -867,7 +867,9 @@ cells would take more than 131,072 samples, they are spaced by the least number 
 cells alike and at most half a cell, and the fill interpolates between them, also across the borders of neighbouring
 refined cells, which softens the edges. Every listed cell is refined, with 2x2 samples at least, also where that takes
 more: the list is in the order the cells arrive, which changes from frame to frame, so any that were left out would be
-others each frame, and the shadow edges of a still picture would flicker. The grid bounds the cost: four samples for each
+others each frame, and the shadow edges of a still picture would flicker. An image of up to 480,000 pixels marches every
+pixel of its listed cells: strips a pixel wide are common in it, and which of them samples farther apart meet would
+change with TAA's offset. The grid bounds the cost: four samples for each
 of its points. (Only past 16.7 million pixels, or at a stride given as a number, can that be more than the lists hold; then
 the cells beyond them keep the grid's corners.) The lights that aren't marched there take the grid corners' factor.
 

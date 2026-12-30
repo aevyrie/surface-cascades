@@ -95,21 +95,32 @@ fn vs_skin(@builtin(vertex_index) k: u32) -> VMoving {
 // what stands still as well (raster.rs GBUF_FORMATS)
 struct FOut { @location(0) o0: f32, @location(1) o1: vec4f, @location(2) o2: vec4f, @location(3) o3: vec2f }
 
-// the texel of the material's base-colour layer (layer 0 of bucket 0, unused, for untextured materials), with the
-// derivatives of the uv taken first: the bucket varies per pixel, and textureSampleGrad needs no uniform control flow
+// The texel of the material's base-colour layer (layer 0 of bucket 0, unused, for untextured materials), filtered over the
+// pixel's footprint in uv: up to ANISO trilinear samples as wide as its short side, along its long side. The samplers'
+// own anisotropic filtering differs between GPUs (some give up on it with explicit derivatives, and a floor or a line
+// along a wall blurs away), so it is off. The derivatives are taken first: the bucket varies per pixel, and
+// textureSampleGrad needs no uniform control flow.
+const ANISO: f32 = 8.;
+fn base_tap(k: i32, l: i32, uv: vec2f, w: f32) -> vec4f {
+  switch (k) {
+    case 1: { return textureSampleGrad(base_t1, base_samp, uv, l, vec2f(w, 0.), vec2f(0., w)); }
+    case 2: { return textureSampleGrad(base_t2, base_samp, uv, l, vec2f(w, 0.), vec2f(0., w)); }
+    case 3: { return textureSampleGrad(base_t3, base_samp, uv, l, vec2f(w, 0.), vec2f(0., w)); }
+    case 4: { return textureSampleGrad(base_t4, base_samp, uv, l, vec2f(w, 0.), vec2f(0., w)); }
+    case 5: { return textureSampleGrad(base_t5, base_samp, uv, l, vec2f(w, 0.), vec2f(0., w)); }
+    case 6: { return textureSampleGrad(base_t6, base_samp, uv, l, vec2f(w, 0.), vec2f(0., w)); }
+    case 7: { return textureSampleGrad(base_t7, base_samp, uv, l, vec2f(w, 0.), vec2f(0., w)); }
+    default: { return textureSampleGrad(base_t0, base_samp, uv, l, vec2f(w, 0.), vec2f(0., w)); }
+  }
+}
 fn base(v: VOut) -> vec4f {
   let x = mats[2u * v.mat + 1u]; let l = max(i32(x.x), 0);
   let gx = dpdx(v.uv); let gy = dpdy(v.uv);
-  switch (i32(x.z)) {
-    case 1: { return textureSampleGrad(base_t1, base_samp, v.uv, l, gx, gy); }
-    case 2: { return textureSampleGrad(base_t2, base_samp, v.uv, l, gx, gy); }
-    case 3: { return textureSampleGrad(base_t3, base_samp, v.uv, l, gx, gy); }
-    case 4: { return textureSampleGrad(base_t4, base_samp, v.uv, l, gx, gy); }
-    case 5: { return textureSampleGrad(base_t5, base_samp, v.uv, l, gx, gy); }
-    case 6: { return textureSampleGrad(base_t6, base_samp, v.uv, l, gx, gy); }
-    case 7: { return textureSampleGrad(base_t7, base_samp, v.uv, l, gx, gy); }
-    default: { return textureSampleGrad(base_t0, base_samp, v.uv, l, gx, gy); }
-  }
+  let lx = length(gx); let ly = length(gy); let long = select(gy, gx, lx > ly); let a = max(max(lx, ly), 1e-12);
+  let w = max(abs(gx.x * gy.y - gx.y * gy.x) / a, a / ANISO); let n = clamp(ceil(a / w - .01), 1., ANISO);
+  var c = vec4f(0.);
+  for (var i = 0.; i < n; i += 1.) { c += base_tap(i32(x.z), l, v.uv + ((i + .5) / n - .5) * long, w); }
+  return c / n;
 }
 // an opaque surface's texel, sampled only while textures are on
 fn base_opaque(v: VOut) -> vec4f { var tx = vec4f(1.); if (ru.opts.x > .5) { tx = base(v); } return tx; }

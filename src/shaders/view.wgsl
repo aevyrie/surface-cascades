@@ -940,14 +940,21 @@ fn dl_refined_at(t: u32) -> u32 {
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u; let g = dl_grid();
   return 2u * npx() + quad_words() * nq.x * nq.y + TILE_N * nt.x * nt.y + 3u * g.x * g.y + 1u + 2u * t;
 }
-// how many samples fit after the grid: from stride 4 on, at least 2x2 for every cell (viewer.rs nfac)
+// how many samples fit after the grid: from stride 4 on, at least 2x2 for every cell, and every pixel of a small image
+// (viewer.rs nfac)
 fn dl_room() -> u32 {
-  let nq = quads(); let q4 = (vec2u(frame.res) + 3u) / 4u; let g = dl_grid(); let a = max(3u * nq.x * nq.y, 11u * q4.x * q4.y);
+  let nq = quads(); let q4 = (vec2u(frame.res) + 3u) / 4u; let g = dl_grid(); var a = max(3u * nq.x * nq.y, 11u * q4.x * q4.y);
+  if (dl_small()) { a = max(a, 3u * q4.x * q4.y + 128u * ((q4.x + 1u) / 2u) * ((q4.y + 1u) / 2u)); }
   let r = (a - min(3u * g.x * g.y, a)) / 2u;
   // the list of marches (viewer.rs set_target marches) takes every sample of the named settings up to 16.7 million pixels; past
   // DL_ROOM_MAX a pass would need more than 65535 workgroups for them, and dl_ask's word more than 20 bits
   let q8 = (vec2u(frame.res) + 7u) / 8u; return select(r, min(r, min(max(DL_ROOM_MIN, 4u * q8.x * q8.y), DL_ROOM_MAX)), dl_listed());
 }
+// an image small enough that every pixel of its shadow edges is marched: there strips a pixel wide are common, and which of them samples
+// farther apart meet changes with TAA's offset, a flicker (viewer.rs DL_SMALL)
+const DL_SMALL: u32 = 480000u;
+fn dl_small() -> bool { return npx() <= DL_SMALL; }
+fn dl_refine_max() -> u32 { return select(DL_REFINE_MAX, DL_ROOM_MIN, dl_small()); }
 const DL_ROOM_MIN: u32 = 520000u;   // four for each point of viewer.rs SHADOW_QUALITY's grids
 const DL_ROOM_MAX: u32 = 1048560u;  // 65535 * 64 / DL_MOST
 fn dl_side(q: u32) -> u32 { return (dl_stride() + q - 1u) / q; }   // a refined cell's samples along a side
@@ -1446,7 +1453,7 @@ fn dl_cell(t: u32, cells: u32) -> u32 {   // where in the list the cell of sampl
   return select(8u + 2u * e, 0u, e >= cells || (e + 1u) * m * m > dl_room());
 }
 fn dl_step(cells: u32) -> u32 {   // how many pixels apart the samples of that many cells are
-  let most = min(dl_room(), DL_REFINE_MAX);
+  let most = min(dl_room(), dl_refine_max());
   var q = 1u; for (; q < (dl_stride() + 1u) / 2u; q++) { let m = dl_side(q); if (cells * m * m <= most) { break; } }
   return q;
 }
@@ -1564,7 +1571,7 @@ fn dl_load(k: vec2u) {
 // whose own corners lie on different surfaces (a contact shadow along the crease can be thinner than a cell), where that
 // can make more than DL_EDGE_LUM of the light there, with those lights; dl_main then marches them at samples q pixels
 // apart in the listed cells (the fill takes the other lights from the grid's corners), and the fill takes such a cell's samples for its
-// corners. q is 1, every pixel, unless that takes more than DL_REFINE_MAX samples: then the least that doesn't, for every
+// corners. q is 1, every pixel, unless that takes more than dl_refine_max samples: then the least that doesn't, for every
 // listed cell alike, up to 2x2 samples a cell: a softer edge. Every listed cell gets those, however many there are: the
 // list is in the order the cells arrive, another one each frame, so leaving out its end would leave out other cells each
 // frame, and still shadows would flicker. The cost is bounded by the grid: at most four samples for each of its points.
@@ -1629,7 +1636,7 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
   let e = atomicAdd(&edges[0], 1u);
   atomicStore(&edges[8u + 2u * e], gid.y * g.x + gid.x); atomicStore(&edges[9u + 2u * e], todo);
   // the workgroups for every pixel of the cells, or DL_REFINE_MAX samples, or 2x2 samples a cell
-  atomicMax(&edges[1], (min(max(min((e + 1u) * s * s, DL_REFINE_MAX), 4u * (e + 1u)), dl_room()) + 63u) / 64u); atomicStore(&edges[2], 1u); atomicStore(&edges[3], 1u);
+  atomicMax(&edges[1], (min(max(min((e + 1u) * s * s, dl_refine_max()), 4u * (e + 1u)), dl_room()) + 63u) / 64u); atomicStore(&edges[2], 1u); atomicStore(&edges[3], 1u);
   var h = bitcast<vec4u>(hist[k0]); h.z = e + 1u; hist[k0] = bitcast<vec4f>(h);
 }
 // the light through them, dispatched over every pixel

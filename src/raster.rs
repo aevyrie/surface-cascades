@@ -9,7 +9,7 @@
 //! fourth target that temporal antialiasing reads (taa.rs); everything else leaves it at 0.
 //! Base-colour textures: kept at their own resolution, in sRGB 2D arrays by size (TEX_BUCKETS buckets: square powers
 //! of two from TEX_MIN to TEX_MAX; an image is scaled up to the next one that holds it, larger than the last or
-//! than the device allows: scaled down), mipmapped on the CPU in linear values, anisotropic filtering. A material
+//! than the device allows: scaled down), mipmapped on the CPU in linear values, filtered anisotropically by the shader (raster.wgsl base). A material
 //! records its image's bucket and layer. The G-buffer's textured flag (RasterU.opts.x, setting
 //! `textures`) says whether primary pixels take the textured base colour or the material's mean albedo.
 
@@ -716,7 +716,6 @@ impl RasterPass {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 8,
             ..Default::default()
         });
         let bg = bind_group(
