@@ -3,7 +3,8 @@
 // The alpha of 0 is 1 for a buried probe, whose rays start inside something: a moving object (a closed door over the
 // floor's probes), or static solid (a probe snapped where a partition's end runs into a wall). Lookups
 // skip it (probe_w). It is decided whenever the probe integrates, by the distance at which a ray has hit (trace), and
-// a probe a mover reaches updates in the frame the mover moves.
+// a probe a mover reaches updates in the frame the mover moves. Of any other probe it is 0 or minus the time it arrived
+// (ring_reset.wgsl, or probe_mark where it stops being buried), by which what the eye reads fades it in (probe_in).
 // The alpha of 1..3 holds the cosine irradiance of the merged radiance alone ([start, inf): what the pixel's near
 // trace merges with, near_open in lookup.wgsl), here that of slot 0; a coarse probe, whose slot 0 holds its near field
 // too, integrates in near_irr.wgsl.
@@ -45,7 +46,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   }
   let Ec = select(vec3f(0.), E0 * PI / W0, W0 > 0.);
   let o = g * 5;
-  irr_out[o] = vec4f(Ec, select(0., 1., map_d(g_pn[g].xyz) < .002));
+  irr_out[o] = vec4f(Ec, probe_mark(irr_out[o].w, map_d(g_pn[g].xyz) < .002));
   let s = 4. * PI / W1;
   irr_out[o + 1] = vec4f(E1 * s, Ec.r);
   irr_out[o + 2] = vec4f(Ex * s, Ec.g);

@@ -111,7 +111,7 @@ fn mover_factors(m: i32, p: vec3f, n: vec3f) -> Words {
       for (var c = 0u; c < S_WORDS; c++) { acc[c] += w * unpack4x8unorm(g_need[vis_at(k, 4 + i32(c))]); }
       ws += w;
     }
-    vis_level_end(acc, ws, 1., &rest, &V);
+    vis_level_end(acc, vec2f(ws, 0.), 1., &rest, &V);
     lv++;
     if (rest > 0. && lv < i32(mu.c.z)) { continue; }
     if (!facing || rest < 1.) { break; }

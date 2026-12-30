@@ -57,7 +57,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   }
   let o = g * 5;
   if (li == 0u) {
-    irr_out[o] = vec4f(select(vec3f(0.), S * PI / W, W > 0.), select(0., 1., map_d(g_pn[g].xyz) < .002));
+    irr_out[o] = vec4f(select(vec3f(0.), S * PI / W, W > 0.), probe_mark(irr_out[o].w, map_d(g_pn[g].xyz) < .002));
     return;
   }
   let Em = select(vec3f(0.), M.rgb * PI / M.w, M.w > 0.);

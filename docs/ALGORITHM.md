@@ -323,6 +323,17 @@ gaps); a short pass zeroes the new slots' contribution stamps and light visibili
 comes back while the slot it left is still free (free slots are reused longest-free first) takes that slot back, with
 the same probe, and keeps its light visibility words: they are that probe's, and the light visibility pass leaves free
 slots alone. Nothing is reordered and no radiance moves.
+
+What the eye sees of a new probe fades in over a quarter of a second of real time (`probe_in`): the pixel's irradiance, its
+near trace's merged light, the reflections, and the light of the surfaces both traces hit. The reset pass writes
+the time of arrival into the probe's data (the alpha of its cosine irradiance, which also marks buried probes; a probe that stops being
+buried arrives then). A probe that is a share r of the way in weighs r times as much as it will against the other
+probes of its level, and the level covers the weighted mean of those shares of what it will cover, so the picture
+goes over from what the coarser levels, or the neighbours that were there, showed. Where no other probe is there, the
+new one counts in full at once: the fallback divides by what it found. Once in, the factor is exactly 1. The solver's own
+rays and merges read every probe in full from the start, so the light it settles to does not depend on when probes arrived. Not faded: probes that go,
+the first light of a scene as it opens, shadow factors a new probe gets later than its light, and changes of the
+distance field.
 Cells enter outside every box a lookup reads, and new slots count as newly active probes, which the scheduler
 always updates: they trace their own interval and merge their parents' radiance before the camera comes close
 enough to read them.

@@ -406,6 +406,7 @@ fn lod_params(f: &FrameState, on: bool) -> crate::solver::LodParams {
         hit_c0: f.lod_hit_c0,
         track_age: f.probe_age && f.probes >= 0,
         work: f.gi_work,
+        now: f.now,
     }
 }
 
@@ -444,7 +445,7 @@ fn frame_uniform(solver: &Solver, f: &FrameState) -> FrameUniform {
         rects: [[0.0; 4]; 4 * MAX_RECTS],
         num_rects: [l.rects.len().min(MAX_RECTS) as u32, 0, 0, 0],
         sun_ext: [(0.5 * l.sun_angle).tan(), 0.0, 0.0, 0.0],
-        static_lights: [solver.static_lights, 0, 0, 0],
+        static_lights: [solver.static_lights, 0, 0, f.now.to_bits()],
     };
     for (i, s) in l.spheres.iter().take(MAX_LIGHTS).enumerate() {
         u.light_pos_r[i] = s.pos.extend(s.r).to_array();

@@ -86,19 +86,36 @@ fn probe_side(lv: i32, pp: vec3f, p: vec3f, n: vec3f) -> f32 {
 // and hits' shadow factors both read through it; `rad`: the caller reads the probe's radiance (mark_read marks it for
 // the LOD). A buried probe (inside solid or a moving object, irradiance.wgsl) is no probe,
 // nor is one that a body holds now.
-struct ProbeW { k: i32, w: f32, tri: f32, f: f32 }
+struct ProbeW { k: i32, w: f32, tri: f32, f: f32, y: f32 }
+// How far a probe has come in, for what the eye reads (g_fade): a new one, or one that was buried, joins its level over
+// FADE_S seconds. Until then it weighs that much less against its neighbours (probe_w: all its weights are scaled by
+// it), and its level as a whole covers that much less (level_in), so the coarser levels go on giving the rest of the
+// light. Never 0: where no other probe is there it counts in full. Exactly 1 once in, so nothing changes from then on.
+// The solver's own reads take every probe in full. a: the alpha of its cosine irradiance (irradiance.wgsl): minus its
+// arrival on the clock frame.static_lights.w (s).
+var<private> g_fade: bool = false;
+// The alpha of a probe's cosine irradiance after an update, from what it was: 1 where the probe is buried (inside
+// something solid: no probe), else minus its arrival; one that was buried arrives now
+fn probe_mark(was: f32, buried: bool) -> f32 { return select(select(was, -bitcast<f32>(frame.static_lights.w), was > .5), 1., buried); }
+const FADE_S: f32 = .25;
+fn probe_in(a: f32) -> f32 { return select(1., clamp((bitcast<f32>(frame.static_lights.w) + a) / FADE_S, 1. / 256., 1.), g_fade); }
+// The share of its coverage a level has, whose probes read weigh ws in all: their mean share, wy the sum of their weights
+// times what each still lacks (ProbeW.y)
+fn level_in(ws: f32, wy: f32) -> f32 { return select(1., 1. - wy / ws, ws > 0.); }
 fn probe_w(lv: i32, p: vec3f, n: vec3f, j: i32, rad: bool) -> ProbeW {
   let s0 = lvx.c[lv].x;
   let g = (p - lvx.d[lv].xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);
   let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
   let k = cell_k(lv, b + o); if (rad) { mark_read(k); }
-  if (k < 0 || probe_data(k, 0).w > .5) { return ProbeW(-1, 0., 0., 0.); }
+  if (k < 0) { return ProbeW(-1, 0., 0., 0., 0.); }
+  let a = probe_data(k, 0).w; if (a > .5) { return ProbeW(-1, 0., 0., 0., 0.); }
   let pp = g_pn[k].xyz; let pn = g_pn[lvl.num.y + k].xyz;
-  if (body_holds(pp)) { return ProbeW(-1, 0., 0., 0.); }
-  let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
+  if (body_holds(pp)) { return ProbeW(-1, 0., 0., 0., 0.); }
+  let came = probe_in(a);
+  let tw = mix(1. - f, f, vec3f(o)); let tri = came * (tw.x * tw.y * tw.z);
   let nd = max(dot(n, pn), 0.);
   let fr = tri * smoothstep(-.75 * s0, -.25 * s0, dot(pp - p, n));
-  return ProbeW(k, fr * nd * nd, tri, fr);
+  return ProbeW(k, fr * nd * nd, tri, fr, 1. - came);
 }
 // Camera-relative LOD: spacing level L (s = s0·2^L) is kept up to date within R·2^L of the camera; lookups read the
 // finest level whose range covers p, blending to the next over the last `band` of the range. 0 when LOD is off.
@@ -130,15 +147,15 @@ fn irr_at(p: vec3f, n: vec3f, vis: bool, on: i32) -> vec3f {
 fn side_irr(p: vec3f, ns: vec3f, n: vec3f, test: bool) -> vec4f {
   var E = vec3f(0.); var rest = 1.;
   for (var lv = i32(ring_pick(p).x) * nls(); lv >= 0 && rest > 0.; lv = coarser(lv)) {
-    var A = vec3f(0.); var ws = 0.;
+    var A = vec3f(0.); var ws = 0.; var wy = 0.;
     for (var j = 0; j < 8; j++) {
       let c = probe_w(lv, p, ns, j, false); if (c.k < 0) { continue; }
       let w = c.tri * probe_side(lv, g_pn[c.k].xyz, p, ns); if (w <= 0.) { continue; }
       if (test) { return vec4f(1.); }
       let v = w * probe_side(lv, p, g_pn[c.k].xyz, g_pn[lvl.num.y + c.k].xyz);
-      if (v > 0.) { A += v * sh_irr(c.k, n); ws += v; }
+      if (v > 0.) { A += v * sh_irr(c.k, n); ws += v; wy += v * c.y; }
     }
-    if (ws > 0.) { let k = rest * min(ws / .15, 1.); E += (k / ws) * A; rest -= k; }
+    if (ws > 0.) { let k = rest * min(ws / .15, 1.) * level_in(ws, wy); E += (k / ws) * A; rest -= k; }
   }
   return select(vec4f(0.), vec4f(E / (1. - rest), 1. - rest), rest < 1.);
 }
@@ -818,7 +835,7 @@ fn on_rigid_mover(f: FieldAt, p: vec3f) -> bool { return f.d.x < f.s.x && !on_sk
 // among the probes that see the hit), into the level's sums
 // the factor sums (S_WORDS vectors of 4) and, after them, the stored direct light's (VIS_EDIR, with g_hit_stored)
 const VIS_ACC: u32 = S_WORDS + 1u;
-fn vis_probe(q: ProbeW, lv: i32, ro: vec3f, n: vec3f, tier: i32, acc: ptr<function, array<vec4f, VIS_ACC>>, ws: ptr<function, f32>) {
+fn vis_probe(q: ProbeW, lv: i32, ro: vec3f, n: vec3f, tier: i32, acc: ptr<function, array<vec4f, VIS_ACC>>, ws: ptr<function, vec2f>) {
   let k = q.k; let F = u32(frame.sun_col.w); let dm = frame.num_rects.y;
   if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
   let sd = g_need[vis_at(k, 2)];
@@ -831,12 +848,13 @@ fn vis_probe(q: ProbeW, lv: i32, ro: vec3f, n: vec3f, tier: i32, acc: ptr<functi
   if (g_hit_stored) {
     (*acc)[S_WORDS] += w * vec4f(unpack2x16float(g_need[vis_at(k, VIS_EDIR)]), unpack2x16float(g_need[vis_at(k, VIS_EDIR + 1)]).x, 0.);
   }
-  *ws += w;
+  *ws += w * vec2f(1., q.y);
 }
-// A level's sums into the factors V: the share of what `rest` leaves of the stack's weight wt that the level covers
-fn vis_level_end(acc: array<vec4f, VIS_ACC>, ws: f32, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, VIS_ACC>>) {
-  if (ws <= 0.) { return; }
-  let a = *rest * min(ws / .15, 1.);
+// A level's sums (sw: of the weights, and of what level_in takes) into the factors V: the share of what `rest` leaves of
+// the stack's weight wt that the level covers
+fn vis_level_end(acc: array<vec4f, VIS_ACC>, sw: vec2f, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, VIS_ACC>>) {
+  let ws = sw.x; if (ws <= 0.) { return; }
+  let a = *rest * min(ws / .15, 1.) * level_in(ws, sw.y);
   for (var i = 0u; i < VIS_ACC; i++) { (*V)[i] += (wt * a / ws) * acc[i]; }
   *rest -= a;
 }
@@ -949,8 +967,8 @@ fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool, see: bool) 
     if (lv >= 0) {
       let i_on = irr && job < PR_VIS;
       let v_on = vis && (job >= PR_VIS || (job == PR_LO && !fb && lv == e0 && wt > 0.));
-      var acc = array<vec4f, VIS_ACC>(); var vs = 0.;
-      var A = vec3f(0.); var ws = 0.; var wr = 0.;
+      var acc = array<vec4f, VIS_ACC>(); var vs = vec2f(0.);
+      var A = vec3f(0.); var ws = 0.; var wr = 0.; var wy = 0.;
       for (var j = 0; j < 8; j++) {
         let q = probe_w(lv, ro, n, j, i_on); if (q.k < 0) { continue; }
         if (v_on) { vis_probe(q, lv, ro, n, select(0, 1, job == PR_TIER2), &acc, &vs); }
@@ -967,18 +985,18 @@ fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool, see: bool) 
             A += wc * probe_data(q.k, 0).rgb;
           }
           if (wu > 0.) { A += wu * sh_irr(q.k, n); }
-          ws += wc + max(wu, 0.);
+          ws += wc + max(wu, 0.); wy += (wc + max(wu, 0.)) * q.y;
         }
       }
       if (v_on) { vis_level_end(acc, vs, wt, &rv, &V); v0 = coarser(lv); }
       if (i_on) {
         if (!fb) {
-          let c = min(wr / .1, 1.);
+          let c = min(wr / .1, 1.) * level_in(ws, wy);
           if (ws > 0.) { Eb += (w * c / ws) * A; }
           if (c < 1.) { fb = true; w *= 1. - c; rf = 1.; Ef = vec3f(0.); continue; }
           lv = -1;
         } else {
-          if (ws > 0.) { let a = rf * min(ws / .15, 1.); Ef += (a / ws) * A; rf -= a; }
+          if (ws > 0.) { let a = rf * min(ws / .15, 1.) * level_in(ws, wy); Ef += (a / ws) * A; rf -= a; }
           lv = select(-1, coarser(lv), rf > 0.);
           if (lv < 0) { fb = false; if (rf < 1.) { Eb += (w / (1. - rf)) * Ef; } else { g_pf_miss += w; } }
         }
@@ -1019,29 +1037,31 @@ fn oct_wrap(c: vec2i, r: i32) -> vec2i {
 // around dir (continued across the map's edges, oct_wrap): smooth (C1) in dir, where bilinear interpolation of texels
 // as wide as the lobe shows the texel grid as star-shaped isolines at every high-contrast edge. In space, trilinear
 // over the 8 probes of p's cell on the surface's side (probe_side) weighted by normal similarity (n: the surface's
-// normal). a: 1, or 0 where the level has no probe on that side.
+// normal). a: the share of it that the level gives (its rgb is of that share): 1, or 0 where it has no probe on that
+// side, or between while they come in (probe_in).
 fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec4f {
   let A = lvx.a[lv]; let r = A.x; let rf = f32(r);
   let u = (oct_enc(dir) * .5 + .5) * rf; let c = vec2i(floor(u)); let x = u - floor(u) - .5;
   let wx = vec3f(.5 * (.5 - x.x) * (.5 - x.x), .75 - x.x * x.x, .5 * (.5 + x.x) * (.5 + x.x));
   let wy = vec3f(.5 * (.5 - x.y) * (.5 - x.y), .75 - x.y * x.y, .5 * (.5 + x.y) * (.5 + x.y));
   let g = (p - lvx.d[lv].xyz) / lvx.c[lv].x - .5; let b = vec3i(floor(g)); let f = g - floor(g);
-  var acc = vec3f(0.); var ws = 0.;
+  var acc = vec3f(0.); var ws = 0.; var yet = 0.;
   for (var j = 0; j < 8; j++) {
     let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
     let gk = cell_probe(lv, b + o); if (gk < 0) { continue; }
     let base = A.y + (gk - A.z) * r * r;
     let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
     let nd = max(dot(n, g_pn[lvl.num.y + gk].xyz), 0.);
-    let w = tri * probe_side(lv, g_pn[gk].xyz, p, n) * (nd * nd + 1e-4);
+    let came = probe_in(probe_data(gk, 0).w);
+    let w = came * (tri * probe_side(lv, g_pn[gk].xyz, p, n) * (nd * nd + 1e-4));
     var s = vec3f(0.);
     for (var k = 0; k < 9; k++) {
       let e = vec2i(k % 3, k / 3);
       s += wx[e.x] * wy[e.y] * rad_texel(base, r, oct_wrap(c + e - 1, r)).rgb;
     }
-    acc += w * s; ws += w;
+    acc += w * s; ws += w; yet += w * (1. - came);
   }
-  return select(vec4f(0.), vec4f(acc / ws, 1.), ws > 0.);
+  return select(vec4f(0.), level_in(ws, yet) * vec4f(acc / ws, 1.), ws > 0.);
 }
 // ---- near trace support ---------------------------------------------------------------------------------------
 // Level whose merged radiance [start_lv, inf) completes the viewer's per-pixel trace over [0, start_lv).
@@ -1070,12 +1090,13 @@ fn rad_bilin(base: i32, r: i32, uv0: vec2f) -> vec3f {
 // fading below that to the trilinear weight of the probes in front of the surface (probe_w's f). Those
 // see what lies beyond the near field from p's side; where there are none (an outward face over open space, the
 // outside of a closed shell) the merged radiance is 0. near_mix combines the two normalised sums (wt: the trilinear sum).
-struct NearW { k: i32, wa: f32, wb: f32, tri: f32 }
+struct NearW { k: i32, wa: f32, wb: f32, tri: f32, y: f32 }
 fn near_w(lv: i32, p: vec3f, n: vec3f, j: i32) -> NearW {
-  let q = probe_w(lv, p, n, j, true); if (q.k < 0) { return NearW(-1, 0., 0., 0.); }
-  return NearW(q.k, q.w, q.f, q.tri);
+  let q = probe_w(lv, p, n, j, true); if (q.k < 0) { return NearW(-1, 0., 0., 0., 0.); }
+  return NearW(q.k, q.w, q.f, q.tri, q.y);
 }
-// Coverage of the near field's probe terms: their weight over a tenth of the cell's trilinear weight (at most 1). Below
+// Coverage of the near field's probe terms: their weight over a tenth of the cell's trilinear weight (at most 1), and
+// less while the probes come in (level_in). Below
 // full coverage (an outward face over open space, few probes on the surface's side) the viewer blends the near
 // estimate toward irr_at, whose irradiance has its own fallback (near_indirect).
 fn near_cov(wa: f32, wb: f32, wt: f32) -> f32 { return select(0., min((wa + wb) / (.1 * wt), 1.), wt > 0.); }
@@ -1110,7 +1131,7 @@ fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 
 // trilinear weight whose probes face the surface; cov: the probes' coverage.
 struct NearOpen { E: vec3f, c: f32, cov: f32 }
 fn near_open(lv: i32, p: vec3f, n: vec3f) -> NearOpen {
-  var aa = vec3f(0.); var wa = 0.; var ab = vec3f(0.); var wb = 0.; var wt = 0.;
+  var aa = vec3f(0.); var wa = 0.; var ab = vec3f(0.); var wb = 0.; var wt = 0.; var wy = 0.;
   for (var j = 0; j < 8; j++) {
     let q = near_w(lv, p, n, j); let gk = q.k; if (gk < 0) { continue; }
     wt += q.tri; if (q.wa + q.wb <= 0.) { continue; }
@@ -1118,9 +1139,9 @@ fn near_open(lv: i32, p: vec3f, n: vec3f) -> NearOpen {
     let s0 = probe_data(gk, 1); let sx = probe_data(gk, 2); let sy = probe_data(gk, 3); let sz = probe_data(gk, 4);
     let Sn = sh_eval(s0.rgb, sx.rgb, sy.rgb, sz.rgb, n); let Sp = sh_eval(s0.rgb, sx.rgb, sy.rgb, sz.rgb, pn);
     let e = vec3f(s0.a, sx.a, sy.a) * (Sn + 1e-6) / (Sp + 1e-6);
-    aa += q.wa * e; wa += q.wa; ab += q.wb * e; wb += q.wb;
+    aa += q.wa * e; wa += q.wa; ab += q.wb * e; wb += q.wb; wy += (q.wa + q.wb) * q.y;
   }
-  return NearOpen(near_mix(aa, wa, ab, wb, wt), select(0., wa / wt, wt > 0.), near_cov(wa, wb, wt));
+  return NearOpen(near_mix(aa, wa, ab, wb, wt), select(0., wa / wt, wt > 0.), near_cov(wa, wb, wt) * level_in(wa + wb, wy));
 }
 
 // MOVER_STUB: no mover's light where the mover probes aren't bound; the viewer and the passes with ray hits swap in

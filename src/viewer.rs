@@ -230,7 +230,9 @@ impl ViewPasses {
             const VSKIP0: &str = "const VSKIP: u32 = 0u;";
             let s = p.view_text();
             assert!(s.contains(VSKIP0), "VSKIP line missing from lookup.wgsl");
-            s.replace(VSKIP0, &format!("const VSKIP: u32 = {vskip}u;"))
+            const FADE0: &str = "var<private> g_fade: bool = false;";
+            assert!(s.contains(FADE0), "g_fade line missing from lookup.wgsl");
+            s.replace(VSKIP0, &format!("const VSKIP: u32 = {vskip}u;")).replace(FADE0, "var<private> g_fade: bool = true;")
         });
         let vp = view_prelude.clone();
         let view_src: ViewSrc = std::sync::Arc::new(move || {
@@ -1672,7 +1674,7 @@ fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<
     }
 }
 
-fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>) {
+fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>, mut frames: Local<u32>) {
     c.last_time = time.elapsed_secs_f64() * 1000.0;
     let mut time_ms = c.time_frozen.unwrap_or(c.last_time);
     if let Some(b) = &bench {
@@ -1695,6 +1697,9 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.bench = match &bench { None => 0, Some(b) if b.measuring => 2, Some(_) => 1 };
     f.budget_off = bench.as_ref().is_some_and(|b| *BUDGET_AB > 0 && (b.laps / 2) % 2 == 1);
     f.time_ms = time_ms;
+    *frames += 1;
+    let scripted = crate::render::HEADLESS.load(std::sync::atomic::Ordering::Relaxed) && !crate::render::TIMING.load(std::sync::atomic::Ordering::Relaxed);
+    f.now = if scripted { *frames as f32 / 60.0 } else { (c.last_time / 1e3) as f32 };
     f.light_on = c.light_on;
     f.bounce = c.bounce;
     f.temporal = if c.history { c.temporal } else { 0.0 };

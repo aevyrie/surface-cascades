@@ -316,7 +316,7 @@ const LOBE_EDGE: f32 = 8. / 3.;
 fn lobe_sharp(tc: f32, r: f32, s: f32) -> f32 { return (1. - smoothstep(1., 2., r / s)) * (1. - smoothstep(.1, .2, tc)); }
 var<private> g_lobe_h: array<LobeHit, 2>;
 // The share of the lobe beyond its cone that no probe of the levels it reads gives (new cells whose probes are on their
-// way, parts no probe faces): it reads the irradiance too, which falls back to coarser levels and covers the whole
+// way or still coming in, parts no probe faces): it reads the irradiance too, which falls back to coarser levels and covers the whole
 // distance, where a coarser level's radiance starts beyond the walls nearer than its start.
 var<private> g_lobe_m: f32 = 0.;
 fn spec_mix(L: vec4f, E: vec3f) -> vec3f { return mix(L.rgb + g_lobe_m * E / PI, E / PI, lobe_wide(L, E)); }
@@ -342,7 +342,7 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, cone: bool) -> vec4f 
     let c0 = i32(select(floor(lc), round(lc), REFL_MED)); let fr = select(lc - f32(c0), 0., REFL_MED); let c1 = min(c0 + 1, nl);
     if (hi && fr <= .001) { continue; }
     let wl = ws * select(select(1. - fr, 1., fr <= .001), fr, hi); let B = lobe_beyond(b, select(c0, c1, hi), p, n, R);
-    Lb += wl * B.rgb; if (B.a == 0.) { g_lobe_m += wl; }
+    Lb += wl * B.rgb; if (B.a < 1.) { g_lobe_m += wl * (1. - B.a); }
   }
   var L = Lb;
   var t_end = 0.; if (SPEC_TRACE && cone) { t_end = lobe_t_end(p, rough); }

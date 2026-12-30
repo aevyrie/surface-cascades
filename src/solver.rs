@@ -510,6 +510,8 @@ pub struct LodParams {
     pub track_age: bool,
     /// the probe updates' work this frame, in cascade texels (GI_QUALITY)
     pub work: u32,
+    /// FrameState::now
+    pub now: f32,
 }
 
 /// The frame's CPU budget for the work a camera move brings in, when the caller budgets it (the viewer, benchmarks):
@@ -663,6 +665,8 @@ pub struct Solver {
     reset_pipe: Pipe<wgpu::ComputePipeline>,
     reset_bg: wgpu::BindGroup,
     reset_list: wgpu::Buffer,
+    /// LodParams::now of the frame being prepared
+    now: f32,
     reset_u: wgpu::Buffer,
     /// (global probe | RESET_KEEP, first texel | log2(r) << 28, 0 at a stack's level 0)
     reset_pending: Vec<[u32; 2]>,
@@ -926,10 +930,10 @@ impl Solver {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let reset_layout = layout(device, "ring reset", &[storage_entry(0, false), storage_entry(1, true), uniform_entry(2), storage_entry(3, false)]);
+        let reset_layout = layout(device, "ring reset", &[storage_entry(0, false), storage_entry(1, true), uniform_entry(2), storage_entry(3, false), storage_entry(4, false)]);
         let reset_list = storage_zeroed(device, "ring reset list", n_total as u64 * 8 + 64);
         let reset_u = uniform_init(device, "ring reset", &[0u32, vis_at as u32, 0, 0]);
-        let reset_bg = bind_group(device, "ring reset", &reset_layout, &[need.as_entire_binding(), reset_list.as_entire_binding(), reset_u.as_entire_binding(), rad.as_entire_binding()]);
+        let reset_bg = bind_group(device, "ring reset", &reset_layout, &[need.as_entire_binding(), reset_list.as_entire_binding(), reset_u.as_entire_binding(), rad.as_entire_binding(), irr.as_entire_binding()]);
         let reset_pipe = compute_pipeline(
             device,
             "ring reset",
@@ -1240,6 +1244,7 @@ impl Solver {
             reset_pipe,
             reset_bg,
             reset_list,
+            now: 0.0,
             reset_u,
             reset_pending: vec![],
             #[cfg(not(target_arch = "wasm32"))]
@@ -1419,6 +1424,7 @@ impl Solver {
             self.n_reset = self.reset_pending.len() as u32;
             uploads.write_buffer(&self.reset_list, 0, bytemuck::cast_slice(&self.reset_pending));
             uploads.write_buffer(&self.reset_u, 0, bytemuck::bytes_of(&self.n_reset));
+            uploads.write_buffer(&self.reset_u, 8, bytemuck::bytes_of(&self.now));
         }
         (self.batch, self.at) = (b, 0);
     }
@@ -1430,6 +1436,7 @@ impl Solver {
     /// and lookups read coarse levels with LOD off too (the irradiance fallback). Uploads the work list and per-pass
     /// uniforms.
     pub fn prepare(&mut self, device: &wgpu::Device, uploads: &mut crate::gpu_util::Uploads, bounce: bool, light_on: bool, lp: &LodParams, sync: bool) {
+        self.now = lp.now;
         let nl = self.cascades.len();
         let want = lp.on && nl > 1;
         let key = (bounce, light_on);

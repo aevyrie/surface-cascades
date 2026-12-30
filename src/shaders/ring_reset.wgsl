@@ -5,11 +5,13 @@
 // lights at the new one; its shadow factors are the old position's) and its texels' seam codes (cascade.wgsl: traced
 // from the old position). A slot taken back keeps them: they
 // are its probe's, and light_vis.wgsl leaves free slots' words untouched. VIS_WORDS is prepended by solver.rs.
-struct ResetU { n: u32, vis0: i32, _p0: u32, _p1: u32 }
+// Every one arrives now (lookup.wgsl probe_in), but those marked buried: irradiance.wgsl sees whether they still are.
+struct ResetU { n: u32, vis0: i32, now: f32, _p1: u32 }
 @group(0) @binding(0) var<storage, read_write> need: array<u32>;
 @group(0) @binding(1) var<storage, read> list: array<vec2u>;
 @group(0) @binding(2) var<uniform> ru: ResetU;
 @group(0) @binding(3) var<storage, read_write> rad: array<vec2u>;
+@group(0) @binding(4) var<storage, read_write> irr: array<vec4f>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: vec3u) {
@@ -17,6 +19,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: 
   if (i >= ru.n) { return; }
   let g = i32(list[i].x & 0x7fffffffu); let keep = (list[i].x >> 31u) != 0u;
   for (var j = 0; j < 3; j++) { need[4 * g + j] = 0u; }
+  if (irr[5 * g].w <= .5) { irr[5 * g].w = -ru.now; }
   if (keep) { return; }
   need[4 * g + 3] = 0u;
   for (var j = 0; j < VIS_WORDS; j++) { need[ru.vis0 + VIS_WORDS * g + j] = 0u; }

@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Default)]
 pub struct FrameState {
     pub time_ms: f64,
+    /// seconds the app has run (scripted runs: 60 frames each), which new probes come in by (lookup.wgsl probe_in)
+    pub now: f32,
     pub light_on: bool,
     /// glTF scenes: the animated movers' poses at time_ms (scenes::SceneTime::poses), written with the frame
     pub poses: Vec<(Vec3, Mat3)>,
