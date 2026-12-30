@@ -61,6 +61,9 @@ fn mark_read(k: i32) {
 }
 fn cell_probe(lv: i32, c0: vec3i) -> i32 { let k = cell_k(lv, c0); mark_read(k); return k; }
 fn probe_data(g: i32, i: i32) -> vec4f { return g_irr[g * 5 + i]; }
+// Directions coarse probe g's near rays found blocked, 8 x 8 octahedral cells: 16 whole bits per component (row
+// pairs), the last vec4s of g_irr, one per probe of level >= 1 (near_irr.wgsl writes them).
+fn probe_blocked(g: i32) -> vec4u { return vec4u(g_irr[i32(arrayLength(&g_irr)) - lvl.num.y + g]); }
 // Irradiance about normal n from a probe's band 0 (ΣL dω) and band 1 (ΣL d dω): ∫L (1 + n·d)/4 dω. The kernel
 // (1 + n·d)/4 is the sharpest of a + b n·d that is never negative (b <= a) and integrates to π like max(n·d, 0), so the
 // result never exceeds π × the brightest radiance the probe saw: a bounce through it cannot gain energy. (The
@@ -1088,9 +1091,13 @@ fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 
   for (var j = 0; j < 8; j++) {
     let q = near_w(lv, p, n, j); let gk = q.k; if (gk < 0) { continue; }
     wt += q.tri; if (q.wa + q.wb <= 0.) { continue; }
-    let base = A.y + (gk - A.z) * r * r;
+    let base = A.y + (gk - A.z) * r * r; let blocked = probe_blocked(gk);
     var s = vec3f(0.);
-    for (var i = 0; i < nd; i++) { if ((sel & (1u << u32(i))) != 0u) { s += rad_bilin(base, r, (*uv)[i]); } }
+    for (var i = 0; i < nd; i++) {
+      let c = min(vec2u((*uv)[i] * 8. / f32(r)), vec2u(7u)); let bit = c.y * 8u + c.x;
+      let clear = ((blocked[bit >> 4u] >> (bit & 15u)) & 1u) == 0u; let hit = (sel & (1u << u32(i))) != 0u;
+      if (hit == clear) { s += select(-1., 1., hit) * rad_bilin(base, r, (*uv)[i]); }
+    }
     aa += q.wa * s; wa += q.wa; ab += q.wb * s; wb += q.wb;
   }
   return near_mix(aa, wa, ab, wb, wt);

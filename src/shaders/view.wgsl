@@ -538,7 +538,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
       alone = F.a <= 0.;
     }
     if (i < 0) { if (h >= 0.) { orun = h; } continue; }
-    let ina = h >= 0. && h < da; let inb = h >= 0. && nl.w > 0. && h < db;
+    huv[i] = oct_enc(d) * .5 + .5; let ina = h >= 0. && h < da; let inb = h >= 0. && nl.w > 0. && h < db;
     let wh = select(0., 1. - nl.w, ina) + select(0., nl.w, inb);
     if (wh > 0.) {
       g_near_h[nq] = vec4f(ro + d * h, pack_n(d)); g_near_w[nq >> 2u][nq & 3] = open * wh * PI / f32(nr); nq++;
@@ -560,7 +560,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
       if (wt <= 0.) { continue; }
       let q = pn + od * min(orun, ol * lvx.c[lv].x);
       let U = near_open(lv, q, n); var Lf = vec3f(0.);
-      if (sel != 0u) {
+      {
         let rf = f32(lvx.a[lv].x);
         for (var i = 0; i < 16; i++) { if (i >= nr) { break; } uv[i] = clamp(huv[i] * rf, vec2f(.5), vec2f(rf - .5)); }
         Lf = min(PI * rad_level_sum_uv(lv, q, n, &uv, sel, nr) / f32(nr), U.E);
