@@ -29,13 +29,14 @@
 //! place's slots are still being freed. A newer camera takes over between two rounds of snapping; a cell that leaves its
 //! window before its turn is never snapped.
 //!
-//! View-limited entries: a level whose intervals end inside its stack's selection box (l0·(2^(k+1) − 1) ≤ K·sb)
-//! only gathers light from within the ring, which in-view probes trace in every direction themselves. Its window keeps
+//! View-limited entries: a level below ROUND whose intervals end inside its stack's selection box
+//! (l0·(2^(k+1) − 1) ≤ K·sb) only gathers light from within the ring, which in-view probes trace in every direction themselves. Its window keeps
 //! every snapped cell on the CPU but gives slots only to those inside the view frustum dilated by VIEW_MARGIN of its
 //! cells; lookups outside fall back to the coarser levels (lookup.wgsl irr_fallback, as at the scene bounds). The
 //! frustum is refitted when the view has turned or moved by REFIT_CELLS of its cells at the window's edge, which leaves
 //! VIEW_MARGIN − REFIT_CELLS cells of margin for the time an update takes to reach the frame. Coarser levels stay
-//! omnidirectional: hits of in-view probes' rays out of view read them. Env RING_VIEW=0 keeps every level omnidirectional (A/B checks).
+//! omnidirectional: hits of in-view probes' rays out of view read them, and a place a turning camera brings into view is
+//! lit from them until its finer probes arrive. Env RING_VIEW=0 keeps every level omnidirectional (A/B checks).
 //!
 //! A stack's top level merges into the next stack's top level (`parent_entry`): the far field keeps the top level's
 //! angular resolution, as in the plain cascade, at twice the spacing per stack. The last stack's top traces to the
@@ -144,10 +145,10 @@ impl FirstProbes {
 }
 
 /// `FirstProbes` and the version of what snaps them, as SIZES (the test `first_probes_output`).
-const FIRST: &str = "first probes 1";
+const FIRST: &str = "first probes 2";
 /// `RingSet::sizes` and the version of the search that finds them. Any change to what `RingSet::sized` finds for the same
 /// inputs changes it (the test `sizes_output` holds a hash of one search's, so a change that does not fails).
-const SIZES: &str = "ring sizes 1";
+const SIZES: &str = "ring sizes 2";
 /// a free slot's position: far outside any window
 pub const FAR: Vec3 = Vec3::splat(1e9);
 /// crossfade band at each selection box face, in base cells of the stack
@@ -159,6 +160,8 @@ const VIEW_MARGIN: f32 = 3.0;
 /// view-limited entries: refit when the view has turned or moved by this many of the level's cells at the window's
 /// edge (VIEW_MARGIN − REFIT_CELLS cells of margin remain: trilinear support and the parents' support)
 const REFIT_CELLS: f32 = 1.0;
+/// the first level of a stack that is never view-limited
+const ROUND: usize = 2;
 /// The camera's view frustum (view-limited entries).
 #[derive(Clone, Copy, PartialEq)]
 pub struct View {
@@ -994,8 +997,9 @@ impl RingSet {
                     ..Entry::empty(s, grid)
                 };
                 ent.org = rs.want_org(&ent, cam);
-                // view-limited: its intervals end inside the selection box (the last stack's top at the scene diagonal)
-                let limited = view_on && (kk + 1 < nls || j + 1 < n_stacks) && l0 * (2f32.powi(kk as i32 + 1) - 1.0) <= k;
+                // view-limited: a fine level whose intervals end inside the selection box (the last stack's top at the
+                // scene diagonal)
+                let limited = view_on && kk < ROUND && (kk + 1 < nls || j + 1 < n_stacks) && l0 * (2f32.powi(kk as i32 + 1) - 1.0) <= k;
                 rs.entries.push(ent);
                 // slots: CAP_FACTOR × the probes of the window, over the part of it inside the scene bounds (a window
                 // starting at the bounds' edge covers more later), and for a view-limited entry the share of those

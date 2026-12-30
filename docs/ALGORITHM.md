@@ -292,10 +292,10 @@ percent costs slots of the 25% spare, not memory. For a scene as it opens the we
 page has K and the slots stored with the scene's fields (src/stored.rs), named by a hash of what the search reads; any
 other camera or setting searches.
 
-A level whose intervals end inside the box, l₀/s₀·(2ᵏ⁺¹ − 1) ≤ K, is view-limited: its window stores only the
-cells inside the camera's frustum dilated by 3 of its cells (freed a cell beyond that): only lookups near visible
-surfaces read it, and light from beyond the box reaches it through the first level whose intervals do, which is
-stored all round. The window refits when the view has turned or moved by a cell at its edge, so 2 cells of margin
+A stack's levels 0 and 1, where their intervals end inside the box, l₀/s₀·(2ᵏ⁺¹ − 1) ≤ K, are view-limited: their
+windows store only the cells inside the camera's frustum dilated by 3 of their cells (freed a cell beyond that): only
+lookups near visible surfaces read them. Levels 2 and up are stored all round: rays that leave the view read them, and
+a place that a turning camera brings into view is lit from them until its finer probes arrive. The window refits when the view has turned or moved by a cell at its edge, so 2 cells of margin
 (trilinear support and the parents' support) remain for the time an update takes to arrive. A refit relinks only the slots it changed. A lookup or a
 merge that finds no probe of a level at a point takes the next level of the stack up, the same fallback as at a
 window's edge. Cells that enter are new slots like any
