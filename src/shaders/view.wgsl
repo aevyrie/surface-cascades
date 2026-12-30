@@ -304,7 +304,7 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
   return L;
 }
 // a surface the lobe's cone meets: its weight in the lobe (0: none; negative: beyond g_lobe_t, where direct_spec gives the
-// lights), a point on it, or as far as dq off it; negative: -(16 k + dq), k / 7 the hit's lobe_sharp, k 1-7
+// lights), a point on it, or as far as dq off it; negative: hit.wgsl lobe_pack's
 struct LobeHit { q: vec3f, w: f32, dq: f32 }
 // How much the reflection shows of a shadow's edge at distance t along a cone of slope tc, where the probes are s apart and
 // the edge between them as wide: all of it while the cone is narrower than half that, none from a full s on; and none
@@ -404,8 +404,8 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, cone: bool) -> vec4f 
       let w = 1. - smoothstep(-1., 1., x);
       L *= 1. - w; g_lobe_m *= 1. - w; g_lobe_h[0].w *= 1. - w;
       let th = select(tf, tb, j == 0);
-      let dq = select(df, db, j == 0); let k = round(7. * lobe_sharp(tc, th, lvx.c[i32(rp.x) * nls()].x));
-      g_lobe_h[j] = LobeHit(ro + R * th, select(w, -w, th > t_near), select(dq, -16. * k - dq, k > 0. && dq < 16.));
+      let dq = select(df, db, j == 0); let k = lobe_sharp(tc, th, lvx.c[i32(rp.x) * nls()].x);
+      g_lobe_h[j] = LobeHit(ro + R * th, select(w, -w, th > t_near), select(dq, lobe_pack(dq, tc * th, k), k > .04));
     }
   }
   return vec4f(L, wide);

@@ -889,8 +889,9 @@ covers it with a current cache does a hit march its lights.
   against it the sun's penumbra (angular radius 0.02) reads as error in the sun-lit `*-direct` views. At probe-ray
   hits and the specular cone's hits, direct light is interpolated from cascade-0 probes, so shadow edges and light
   falloff within a cell are smoothed over its probes. Where a reflection would show the probes' grid in a shadow's edge,
-  its hits march the lights whose factors around them are neither all 0 nor all 1 (`hit_light`), and the stored light
-  takes the difference to the interpolated factor: on surfaces up to a roughness of about 0.3, less up to 0.4, while the cone is
+  its hits evaluate the lights themselves and march those whose factors around them are neither all 0 nor all 1 (`hit_light`), once
+  each, through a cone wider by the radius the reflection blurs over there, so the edge is as soft as the reflection. This is
+  done on surfaces up to a roughness of about 0.3, less up to 0.4, while the cone is
   narrower than half the probe spacing, less up to a full one (`lobe_sharp`). Falloff stays smoothed, and so do the edges in rougher
   reflections and on moving objects. E1 adds to this.
 

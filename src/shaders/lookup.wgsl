@@ -201,6 +201,11 @@ fn static_lights() -> bool { return frame.static_lights.x != 0u; }
 // consecutive solid samples whose reaches meet extend the stretch. Inside solid, at a light's surface and across a
 // skipped stretch it ends.
 var<private> g_sub_k: f32 = 0.;
+// A shadow seen in a blurred reflection (hit_light): the cone is wider by g_sh_w, the radius the reflection blurs over at the
+// hit, all along, but no steeper than g_sh_cap before it is that wide, so that it doesn't meet the receiver's own plane.
+var<private> g_sh_w: f32 = 0.;
+var<private> g_sh_cap: f32 = 0.;
+fn sh_tan(tan_a: f32, t: f32) -> f32 { return select(tan_a, max(tan_a, min(g_sh_cap, tan_a + g_sh_w / max(t, 1e-6))), g_sh_w > 0.); }
 var<private> g_sub_sk: vec2f;
 // a run of samples whose reaches meet: its start (-1: none), its last sample's t and forward reach, the longest run
 struct ShRun { s: f32, t: f32, f: f32, b: vec2f }
@@ -220,7 +225,7 @@ fn run_add(r: ptr<function, ShRun>, ok: bool, t: f32, m: f32, k: f32) {
 fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk: vec2f) -> vec3f {
   var res = 1.; var vis = 1.; var t = select(t0, sk.y, t0 >= sk.x && t0 < sk.y);
   var oc = 0.; var t_f = -1.; var xc = 1.; var x_p = 1.;                         // summed shares of the occluders seen, t of the first close approach, lit-side minimum tracking
-  let tan_a = max(tan_a_in, .004);
+  let tan_l = max(tan_a_in, .004); var tan_a = tan_l;   // the light's, the cone's at the last sample (radius over t)
   let legacy = (VSKIP & 32u) != 0u;
   var dyn = vec2f(select(-1e9, 1e9, g_sh_static)); var t_e = 0.;                  // 1e9: never read (g_sh_static)
   var t_p = t; var d_p = 1.;                                                      // previous sample (t, distance)
@@ -236,7 +241,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
   loop {
     let mt = tap < 0;
     // a tap: k = -1 the section's centre, then per direction j the rim (k even) and r / 2 (odd), l off the ray
-    let k = tap % 9 - 1; let j = k >> 1u; let tt = select(tc.x, tc.y, tap >= 9); let r = tan_a * tt;
+    let k = tap % 9 - 1; let j = k >> 1u; let tt = select(tc.x, tc.y, tap >= 9); let r = sh_tan(tan_l, tt) * tt; if (mt) { tan_a = sh_tan(tan_l, t); }
     let half = (k & 1) == 1; let l = select(select(r, .5 * r, half), 0., k < 0);
     var q = ro + rd * select(tt, t, mt);
     if (!mt) {
@@ -439,8 +444,6 @@ var<private> g_vis_rec: bool = false;
 var<private> g_vis_all: bool = false;
 var<private> g_vis_use: u32 = 0u;
 var<private> g_vis_in: Words;
-// each light's shadow less its factor in g_vis_in: what marching it changes (hit_light)
-var<private> g_vis_less: bool = false;
 // the share of a light's cone (axis l, half-angle tangent tan_a, length tmax) above the receiver's plane (normal n)
 fn plane_share(lift: f32, tmax: f32, n: vec3f, l: vec3f, tan_a: f32) -> f32 {
   return max(smoothstep(-1., 1., (lift / tmax + dot(n, l)) / max(tan_a, .004)), 1e-3);
@@ -512,7 +515,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   if (frame.direct == 0u || g_dark || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * lift;
   if (g_vis_rec) { g_vis = array<f32, S_SLOTS>(); }
-  var vw = vec2u(0u); if (g_vis_use != ALL_SLOTS && !g_vis_less) { vw = vis_word(ro); }
+  var vw = vec2u(0u); if (g_vis_use != ALL_SLOTS && g_sh_w == 0.) { vw = vis_word(ro); }
   let nl = min(frame.num_lights, MAX_LIGHTS); let nk = 1u + nl + n_rects();
   // the light being marched, and its march: cone j (-1 main, 0-3 sub-cones; -2 none: find the next light)
   var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var slot = -1;
@@ -583,7 +586,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       let a = 6.2831853 * f32(j) / 4.;
       dj = normalize(l + (e1 * cos(a) + e2 * sin(a)) * (.49 * tan_a)); tj = .675 * tan_a;
     }
-    g_sub_k = select(0., .49 * tan_a + max(.675 * tan_a, .004), j < 0);
+    g_sub_k = select(0., .49 * tan_a + max(.675 * tan_a, .004), j < 0 && g_sh_w == 0.); g_sh_cap = .5 * max(dot(n, l), 0.);
     let c = soft_shadow_cone(ro, dj, tmax, tj, t0, select(ssk, vec2f(0.), j < 0));
     if (j < 0) { ssk = g_sub_sk; }
     g_sub_k = 0.;
@@ -592,7 +595,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       // the disc's visible share given its occluders' own shares V_k lies in [1 - sum(1 - V_k), min V_k] (they cover
       // disjoint parts of it, or nested ones); where those bounds are within SH_GAP, their middle
       let lo = min(max(1. - c.y, 0.), c.x);
-      if (c.x <= 0. || c.x >= 1. || c.x - lo <= SH_GAP) { sh = .5 * (c.x + lo); }
+      if (c.x <= 0. || c.x >= 1. || c.x - lo <= SH_GAP || g_sh_w > 0.) { sh = .5 * (c.x + lo); }
       else {
         let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(l.y) > .9);
         e1 = normalize(cross(l, up)); e2 = cross(l, e1);
@@ -607,7 +610,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       // factors serve points with other normals)
       let hz = plane_share(lift, tmax, n, l, tan_a);
       if (!g_vis_all) { sh = min(sh / hz, 1.); }
-      E += K * (s * (sh - select(0., factor(g_vis_in, u32(slot)), g_vis_less)));
+      E += K * (s * sh);
       if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; }
       j = -2;
     }
@@ -828,8 +831,9 @@ fn vis_level_end(acc: array<vec4f, VIS_ACC>, ws: f32, wt: f32, rest: ptr<functio
 // position and normal, through its factors), interpolated as the factors are, where the probes cover the hit.
 // Lights whose factor is 0 are left out: they add nothing.
 // Between probes a shadow's edge is as wide as their spacing and follows their grid in steps. With g_hit_sharp, for hits
-// that show it (view.wgsl lobe_sharp), the lights whose factors around the hit are neither all 0 nor all 1 are marched
-// there, and the stored light takes that share of what this changes.
+// that show it (view.wgsl lobe_sharp), every light is evaluated there and those whose factors around the hit are neither
+// all 0 nor all 1 are marched, through a cone as much wider as the reflection blurs over at the hit (g_hit_r: its radius);
+// the result takes that share of the stored light's place.
 struct HitLight { d: vec3f, b: vec3f }
 // the slots whose 8-bit factor in f is not 0
 fn lit_slots(f: Words) -> u32 {
@@ -842,11 +846,12 @@ fn lit_slots(f: Words) -> u32 {
 }
 var<private> g_hit_stored: bool = false;
 var<private> g_hit_sharp: f32 = 0.;
-// the slots whose factor in f is neither 0 nor 1 (within .03)
+var<private> g_hit_r: f32 = 0.;
+// the slots whose 8-bit factor in f is neither 0 nor 1
 fn partial_slots(f: Words) -> u32 {
   var m = 0u;
   for (var w = 0u; w < S_WORDS; w++) {
-    let v = unpack4x8unorm(word(f, w)); m |= dot(select(vec4u(0u), vec4u(1u, 2u, 4u, 8u), abs(v - .5) < vec4f(.47)), vec4u(1u)) << (4u * w);
+    let v = unpack4x8unorm(word(f, w)); m |= dot(select(vec4u(0u), vec4u(1u, 2u, 4u, 8u), abs(v - .5) < vec4f(.498)), vec4u(1u)) << (4u * w);
   }
   return m;
 }
@@ -858,13 +863,13 @@ fn hit_light(p: vec3f, n: vec3f, mover: bool, on: i32, bounce: bool, base: bool)
   if (mover && on_d) { g_vis_in = mover_factors(on, p + n * .01, n); }
   var lit = ALL_SLOTS; let stored = !mover && g_hit_stored && g_pf_ok;
   if (stored) {
-    lit = 0u; if (g_hit_sharp > 0.) { lit = partial_slots(g_vis_in); }
-    if (lit == 0u) { return HitLight(g_pf_ed, g_pf_irr); }
-    g_vis_less = true;
+    var edge = 0u; if (g_hit_sharp > 0.) { edge = partial_slots(g_vis_in); }
+    if (edge == 0u) { return HitLight(g_pf_ed, g_pf_irr); }
+    g_vis_use = ALL_SLOTS & ~edge; lit = lit_slots(g_vis_in); g_sh_w = g_hit_r;
   } else if (g_pf_ok) { g_vis_use = ALL_SLOTS; lit = lit_slots(g_vis_in); }
   let R = direct_light_m(p, n, SH_LIFT, lit);
-  g_vis_use = 0u; g_vis_less = false;
-  if (stored) { return HitLight(max(g_pf_ed + g_hit_sharp * R, vec3f(0.)), g_pf_irr); }
+  g_vis_use = 0u; g_sh_w = 0.;
+  if (stored) { return HitLight(mix(g_pf_ed, R, g_hit_sharp), g_pf_irr); }
   return HitLight(R, g_pf_irr);
 }
 // every light's shadow factor at ro (normal n) interpolated from the probes, packed as g_vis_in (hit_light);

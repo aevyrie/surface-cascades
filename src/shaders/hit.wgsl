@@ -34,8 +34,15 @@ const HIT_PROBE: u32 = 0u;
 const HIT_NEAR: u32 = 1u;
 const HIT_LOBE: u32 = 2u;
 var<private> g_hit_far: bool = false;
+// dq (0 to r), the reflection cone's radius r at the hit and the share view.wgsl lobe_sharp gives, in a float below 0
+fn lobe_pack(dq: f32, r: f32, share: f32) -> f32 {
+  let R = clamp(r, .001, 6e4);   // (never a subnormal, an infinity or a NaN)
+  return bitcast<f32>((pack2x16float(vec2f(0., -R)) & 0xffff0000u) | (u32(saturate(dq / R) * 4095. + .5) << 4u) | u32(share * 15. + .5));
+}
 fn hit_radiance(q0: vec3f, rd0: vec3f, dq0: f32, kind: u32) -> vec3f {
-  let sharp = select(0., floor(-dq0 / 16.), dq0 < 0.); let dq = abs(dq0) - 16. * sharp;   // (view.wgsl LobeHit)
+  // (a hit that shows shadow edges: lobe_pack)
+  let pk = bitcast<u32>(dq0); var dq = dq0; var blur = 0.; var sharp = 0.;
+  if (dq0 < 0.) { blur = -unpack2x16float(pk).y; dq = blur * f32((pk >> 4u) & 4095u) / 4095.; sharp = f32(pk & 15u) / 15.; }
   var q = q0; var rd = rd0; var f: FieldAt; var n: vec3f; let lobe = kind == HIT_LOBE;
   for (var i = 0; i < 5; i++) {
     f = field_at(q); n = hit_normal(q, f.s.x, f.d.x);
@@ -53,7 +60,8 @@ fn hit_radiance(q0: vec3f, rd0: vec3f, dq0: f32, kind: u32) -> vec3f {
     let c0 = kind == HIT_PROBE && frame.lod2.z != 0.; let bounce = kind != HIT_PROBE || frame.bounce != 0u;
     let on = hit_mover(f, q);
     var m = MoverE(vec3f(0.), 0.); if (bounce && !c0) { m = mover_light(q + n * .01, n, on, true); }
-    g_hit_stored = lobe; g_hit_sharp = sharp / 7.;
+    g_hit_stored = lobe; g_hit_sharp = sharp;
+    g_hit_r = blur / sqrt(max(-dot(n, rd0), .1));   // (of the disc as large as the ellipse the cone cuts out of the surface)
     let hl = hit_light(q, n, on_rigid_mover(f, q), on, bounce && m.w < 1., c0);
     g_hit_stored = false;
     var alb = mat.alb * (1. - mat.metal * .5); if (!lobe) { alb = hit_albedo(mat, n, rd); }
