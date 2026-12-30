@@ -439,6 +439,8 @@ var<private> g_vis_rec: bool = false;
 var<private> g_vis_all: bool = false;
 var<private> g_vis_use: u32 = 0u;
 var<private> g_vis_in: Words;
+// each light's shadow less its factor in g_vis_in: what marching it changes (hit_light)
+var<private> g_vis_less: bool = false;
 // the share of a light's cone (axis l, half-angle tangent tan_a, length tmax) above the receiver's plane (normal n)
 fn plane_share(lift: f32, tmax: f32, n: vec3f, l: vec3f, tan_a: f32) -> f32 {
   return max(smoothstep(-1., 1., (lift / tmax + dot(n, l)) / max(tan_a, .004)), 1e-3);
@@ -510,7 +512,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   if (frame.direct == 0u || g_dark || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * lift;
   if (g_vis_rec) { g_vis = array<f32, S_SLOTS>(); }
-  var vw = vec2u(0u); if (g_vis_use != ALL_SLOTS) { vw = vis_word(ro); }
+  var vw = vec2u(0u); if (g_vis_use != ALL_SLOTS && !g_vis_less) { vw = vis_word(ro); }
   let nl = min(frame.num_lights, MAX_LIGHTS); let nk = 1u + nl + n_rects();
   // the light being marched, and its march: cone j (-1 main, 0-3 sub-cones; -2 none: find the next light)
   var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var slot = -1;
@@ -605,7 +607,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       // factors serve points with other normals)
       let hz = plane_share(lift, tmax, n, l, tan_a);
       if (!g_vis_all) { sh = min(sh / hz, 1.); }
-      E += K * (s * sh);
+      E += K * (s * (sh - select(0., factor(g_vis_in, u32(slot)), g_vis_less)));
       if (g_vis_rec && slot >= 0) { g_vis[slot] = sh; }
       j = -2;
     }
@@ -825,6 +827,9 @@ fn vis_level_end(acc: array<vec4f, VIS_ACC>, ws: f32, wt: f32, rest: ptr<functio
 // With g_hit_stored the direct light is the probes' stored light (light_vis.wgsl: each probe's lights at its own
 // position and normal, through its factors), interpolated as the factors are, where the probes cover the hit.
 // Lights whose factor is 0 are left out: they add nothing.
+// Between probes a shadow's edge is as wide as their spacing and follows their grid in steps. With g_hit_sharp, for hits
+// that show it (view.wgsl lobe_sharp), the lights whose factors around the hit are neither all 0 nor all 1 are marched
+// there, and the stored light takes that share of what this changes.
 struct HitLight { d: vec3f, b: vec3f }
 // the slots whose 8-bit factor in f is not 0
 fn lit_slots(f: Words) -> u32 {
@@ -836,17 +841,30 @@ fn lit_slots(f: Words) -> u32 {
   return m;
 }
 var<private> g_hit_stored: bool = false;
+var<private> g_hit_sharp: f32 = 0.;
+// the slots whose factor in f is neither 0 nor 1 (within .03)
+fn partial_slots(f: Words) -> u32 {
+  var m = 0u;
+  for (var w = 0u; w < S_WORDS; w++) {
+    let v = unpack4x8unorm(word(f, w)); m |= dot(select(vec4u(0u), vec4u(1u, 2u, 4u, 8u), abs(v - .5) < vec4f(.47)), vec4u(1u)) << (4u * w);
+  }
+  return m;
+}
 fn hit_light(p: vec3f, n: vec3f, mover: bool, on: i32, bounce: bool, base: bool) -> HitLight {
   g_vis_use = 0u;
   let on_d = VIS_CACHE && frame.direct != 0u && !g_dark; let dir = on_d && !mover;
   // (the factors go straight to g_vis_in: DXC loses them through a local that is assigned again)
   g_vis_in = probe_read(p + n * .01, n, dir, bounce, base, false);
   if (mover && on_d) { g_vis_in = mover_factors(on, p + n * .01, n); }
-  if (!mover && g_hit_stored && g_pf_ok) { return HitLight(g_pf_ed, g_pf_irr); }
-  var lit = ALL_SLOTS;
-  if (g_pf_ok) { g_vis_use = ALL_SLOTS; lit = lit_slots(g_vis_in); }
+  var lit = ALL_SLOTS; let stored = !mover && g_hit_stored && g_pf_ok;
+  if (stored) {
+    lit = 0u; if (g_hit_sharp > 0.) { lit = partial_slots(g_vis_in); }
+    if (lit == 0u) { return HitLight(g_pf_ed, g_pf_irr); }
+    g_vis_less = true;
+  } else if (g_pf_ok) { g_vis_use = ALL_SLOTS; lit = lit_slots(g_vis_in); }
   let R = direct_light_m(p, n, SH_LIFT, lit);
-  g_vis_use = 0u;
+  g_vis_use = 0u; g_vis_less = false;
+  if (stored) { return HitLight(max(g_pf_ed + g_hit_sharp * R, vec3f(0.)), g_pf_irr); }
   return HitLight(R, g_pf_irr);
 }
 // every light's shadow factor at ro (normal n) interpolated from the probes, packed as g_vis_in (hit_light);

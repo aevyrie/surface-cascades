@@ -304,8 +304,12 @@ fn spec_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32) -> vec4f {
   return L;
 }
 // a surface the lobe's cone meets: its weight in the lobe (0: none; negative: beyond g_lobe_t, where direct_spec gives the
-// lights), a point on it, or as far as dq off it
+// lights), a point on it, or as far as dq off it; negative: -(16 k + dq), k / 7 the hit's lobe_sharp, k 1-7
 struct LobeHit { q: vec3f, w: f32, dq: f32 }
+// How much the reflection shows of a shadow's edge at distance t along a cone of slope tc, where the probes are s apart and
+// the edge between them as wide: all of it while the cone is narrower than half that, none from a full s on; and none
+// on rough surfaces (over about .4), which blur it but in their first few centimetres, for a march at most of their hits.
+fn lobe_sharp(tc: f32, t: f32, s: f32) -> f32 { return (1. - smoothstep(.5, 1., tc * t / s)) * (1. - smoothstep(.1, .2, tc)); }
 var<private> g_lobe_h: array<LobeHit, 2>;
 // The share of the lobe beyond its cone that no probe of the levels it reads gives (new cells whose probes are on their
 // way, parts no probe faces): it reads the irradiance too, which falls back to coarser levels and covers the whole
@@ -400,7 +404,8 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, cone: bool) -> vec4f 
       let w = 1. - smoothstep(-1., 1., x);
       L *= 1. - w; g_lobe_m *= 1. - w; g_lobe_h[0].w *= 1. - w;
       let th = select(tf, tb, j == 0);
-      g_lobe_h[j] = LobeHit(ro + R * th, select(w, -w, th > t_near), select(df, db, j == 0));
+      let dq = select(df, db, j == 0); let k = round(7. * lobe_sharp(tc, th, lvx.c[i32(rp.x) * nls()].x));
+      g_lobe_h[j] = LobeHit(ro + R * th, select(w, -w, th > t_near), select(dq, -16. * k - dq, k > 0. && dq < 16.));
     }
   }
   return vec4f(L, wide);

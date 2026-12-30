@@ -26,7 +26,7 @@ fn trace_i(ro: vec3f, rd: vec3f, tmin: f32, tmax: f32, q: ptr<function, vec3f>) 
 // - HIT_NEAR, the near trace's: the same light, at the hit as it is, whose material hit_id finds;
 // - HIT_LOBE, the reflection cone's: all emission (is_direct_light's too: lights within the traced interval reflect through
 //   the cone; with g_hit_far the hit lies beyond that interval, and direct lights are left out), the direct light the probes'
-//   stored light (g_hit_stored), the bounce as probe-ray hits take it, a metal's albedo halved. A near miss, dq off the
+//   stored light (g_hit_stored, g_hit_sharp), the bounce as probe-ray hits take it, a metal's albedo halved. A near miss, dq off the
 //   surface it passed, is first moved onto it.
 // The normal reads the static part alone where the dynamic part provably clears its stencil (hit_normal). The field is read
 // once per point, and the pushes and the hit's shading share the normal's call site (compilers inline every call).
@@ -34,7 +34,8 @@ const HIT_PROBE: u32 = 0u;
 const HIT_NEAR: u32 = 1u;
 const HIT_LOBE: u32 = 2u;
 var<private> g_hit_far: bool = false;
-fn hit_radiance(q0: vec3f, rd0: vec3f, dq: f32, kind: u32) -> vec3f {
+fn hit_radiance(q0: vec3f, rd0: vec3f, dq0: f32, kind: u32) -> vec3f {
+  let sharp = select(0., floor(-dq0 / 16.), dq0 < 0.); let dq = abs(dq0) - 16. * sharp;   // (view.wgsl LobeHit)
   var q = q0; var rd = rd0; var f: FieldAt; var n: vec3f; let lobe = kind == HIT_LOBE;
   for (var i = 0; i < 5; i++) {
     f = field_at(q); n = hit_normal(q, f.s.x, f.d.x);
@@ -52,7 +53,7 @@ fn hit_radiance(q0: vec3f, rd0: vec3f, dq: f32, kind: u32) -> vec3f {
     let c0 = kind == HIT_PROBE && frame.lod2.z != 0.; let bounce = kind != HIT_PROBE || frame.bounce != 0u;
     let on = hit_mover(f, q);
     var m = MoverE(vec3f(0.), 0.); if (bounce && !c0) { m = mover_light(q + n * .01, n, on, true); }
-    g_hit_stored = lobe;
+    g_hit_stored = lobe; g_hit_sharp = sharp / 7.;
     let hl = hit_light(q, n, on_rigid_mover(f, q), on, bounce && m.w < 1., c0);
     g_hit_stored = false;
     var alb = mat.alb * (1. - mat.metal * .5); if (!lobe) { alb = hit_albedo(mat, n, rd); }
