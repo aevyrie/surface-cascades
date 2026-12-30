@@ -319,6 +319,9 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
       } else { d = max(d, .01); }
       t_p = t; d_p = d;
       var st = max(clamp(d, clamp(.5 * tan_a * t, .002, SH_WALL), .5), (SH_LIP * d - tan_a * t) / (1. + tan_a));
+      // near surfaces that a blurred reflection's cone (g_sh_w) meets, metres wide in a large scene, steps of half a metre
+      // at most would run out, which counts as occluded
+      if (g_sh_w > 0.) { st = max(st, SH_LIP * d); }
       if (legacy) { st = clamp(d, .002, .5); }
       if (g_sub_k > 0.) { let m = SH_LIP * d - (g_sub_k * t + .001); run_add(&rs, solid && m >= 0., t, m, g_sub_k); }
       t += st;
@@ -600,7 +603,9 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       // the disc's visible share given its occluders' own shares V_k lies in [1 - sum(1 - V_k), min V_k] (they cover
       // disjoint parts of it, or nested ones); where those bounds are within SH_GAP, their middle
       let lo = min(max(1. - c.y, 0.), c.x);
-      if (c.x <= 0. || c.x >= 1. || c.x - lo <= SH_GAP || g_sh_w > 0.) { sh = .5 * (c.x + lo); }
+      // (in a blurred reflection the most covering occluder's alone: at a corner one occluder can count as two)
+      if (g_sh_w > 0.) { sh = c.x; }
+      else if (c.x <= 0. || c.x >= 1. || c.x - lo <= SH_GAP) { sh = .5 * (c.x + lo); }
       else {
         let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(l.y) > .9);
         e1 = normalize(cross(l, up)); e2 = cross(l, e1);

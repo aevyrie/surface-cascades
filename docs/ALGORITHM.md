@@ -891,7 +891,8 @@ covers it with a current cache does a hit march its lights.
   falloff within a cell are smoothed over its probes. Where a reflection would show the probes' grid in a shadow's edge,
   its hits evaluate the lights themselves and march those whose factors around them are neither all 0 nor all 1 and that
   give a tenth or more of the light there (`hit_light`), once each, through a cone wider by the radius the reflection blurs over there, at most
-  half the probe spacing, so the edge is as soft as the reflection up to that. This is
+  half the probe spacing, so the edge is as soft as the reflection up to that; of several
+  occluders the most covering one counts. This is
   done on surfaces up to a roughness of about 0.3, less up to 0.4, while that radius is
   less than the probe spacing, less up to twice it (`lobe_sharp`). Falloff stays smoothed, and so do the edges in rougher
   reflections and on moving objects. E1 adds to this.
