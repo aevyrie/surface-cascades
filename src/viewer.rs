@@ -951,7 +951,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "flareBlades" | "flare-blades" => match u() { Some(x) => c.flare_blades = x.min(16), None => return false },
         "flareFireflies" | "flare-fireflies" => c.flare_fireflies = b(),
         "taa" => c.taa = b(),
-        "taaShow" => c.taa_show = b(),
+        "taaShow" | "taa-show" => c.taa_show = b(),
         "near" => match u() { Some(x) if x <= 2 => c.near = x, _ => return false },
         "nearRays" | "near-rays" => match u() { Some(x) => c.near_rays = x.clamp(1, 16), None => return false },
         "contactDetail" | "contact-detail" => match CONTACT_DETAIL.iter().find(|q| q.0 == v) { Some(q) => c.near_points = q.1, None => return false },
