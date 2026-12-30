@@ -29,7 +29,10 @@ export function dropTextures() {
 function next(entry) {
   entry[1] = waiting.shift();
   if (entry[1]) { const { bytes, mips } = entry[1]; entry[0].postMessage({ bytes, mips }, [bytes.buffer]); return; }
-  // no more to do: the worker goes, and its memory with it
+  retire(entry);   // no more to do
+}
+/// The worker goes, and its memory with it.
+function retire(entry) {
   entry[0].terminate();
   workers = workers.filter(e => e !== entry);
   cores(workers.length);
@@ -45,7 +48,12 @@ if (typeof window !== 'undefined') window.rcTexture = (bytes, mips) => new Promi
   workers.push(entry);
   cores(workers.length);
   w.onmessage = ({ data }) => { entry[1].done(data); next(entry); };
-  w.onerror = () => { entry[1]?.done(null); next(entry); };
+  // its script didn't load (an image that fails answers null): it goes, and with the last one the images that wait
+  w.onerror = () => {
+    entry[1]?.done(null);
+    retire(entry);
+    if (!workers.length) for (const j of waiting.splice(0)) j.done(null);
+  };
   w.postMessage(source);
   next(entry);
 });

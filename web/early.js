@@ -84,9 +84,11 @@ export function compile(device, k, label, desc, asked) {
   if (!j) {
     j = { key: k, rank: rank(label), asked: false };
     j.pipeline = new Promise((done, failed) => { j.start = async () => {
-      const d = desc();
-      j.module = d.compute.module;
-      return device.createComputePipelineAsync(d).then(done, failed);
+      try {
+        const d = desc();
+        j.module = d.compute.module;
+        done(await device.createComputePipelineAsync(d));
+      } catch (e) { failed(e); }
     }; });
     jobs.set(k, j);
     waiting.add(j);
