@@ -253,20 +253,20 @@ fn prepare_gi(
             f.clip.as_mut().unwrap().cap_mb.get_or_insert_with(|| crate::clipmap::default_cap_mb(crate::gpu_util::gpu_memory(&adapter)));
             #[cfg(target_arch = "wasm32")]
             {
-                use crate::clipmap::{CLIP_MB, CLIP_MB_LOW};
-                let w = wait.take().filter(|w| w.scene == scene).unwrap_or_else(|| PoolWait::new(wdev, scene, f, f.clip.as_ref().unwrap().cap_mb.unwrap_or(CLIP_MB)));
-                match w.failed.get().copied() {
+                use crate::clipmap::{fallback_mb, web_cap_mb};
+                let w = wait.take().filter(|w| w.scene == scene).unwrap_or_else(|| PoolWait::new(wdev, scene, f, f.clip.as_ref().unwrap().cap_mb.unwrap_or_else(|| web_cap_mb(&wdev.limits()))));
+                match w.failed.get().map(|&f| fallback_mb(w.mb).filter(|_| f)) {
                     None => {
                         *wait = Some(w);
                         return;
                     }
-                    Some(true) if w.mb > CLIP_MB_LOW => {
-                        warn!("clipmap: no memory for a brick cache of {} MB, {CLIP_MB_LOW} MB instead", w.mb);
+                    Some(Some(less)) => {
+                        warn!("clipmap: no memory for a brick cache of {} MB, {less} MB instead", w.mb);
                         drop(w);
-                        *wait = Some(PoolWait::new(wdev, scene, f, CLIP_MB_LOW));
+                        *wait = Some(PoolWait::new(wdev, scene, f, less));
                         return;
                     }
-                    Some(_) => {
+                    Some(None) => {
                         f.clip.as_mut().unwrap().pool = Some((w.tex, w.mb));
                         ahead = Some(w.gpu);
                     }
@@ -360,9 +360,7 @@ fn prepare_gi(
         // clipmap scroll to the camera, mesh-mover poses (before the solver: its schedule reads which movers moved);
         // the bricks its scrolls took in within the budget
         let t0 = Instant::now();
-        if let Some(mb) = f.clip_mb {
-            gi.solver.fields.set_cap_mb(mb);
-        }
+        gi.solver.fields.set_cap_mb(f.clip_mb);
         let view = crate::clipmap::ClipView::frustum(f.eye, f.fw, f.rt, f.up, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32);
         gi.solver.fields.prepare(wdev, &queue, &st, view, cpu_us);
         gi.timer.cpu("clipmap", t0.elapsed().as_secs_f64() * 1e3);

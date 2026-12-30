@@ -67,34 +67,35 @@ next frames, natively on a thread of low priority, on the web, which has no thre
 at most a quarter of it). Scripted runs other than benchmarks fill them on the frame of the move.
 
 The bricks that need a slot (those within the band of a surface) share a brick cache of fixed memory, a plain cap
-(`--clip-mb`, setting clipMB at run time; by default 1/32 of the GPU's memory, from 128 to 512 MB, and 128 MB on the
-web and wherever that is unknown; 64 MB if the GPU has no room for it). It is allocated as the scene loads, no larger than the
-scene can need: a level whose window holds the scene never moves and needs the bricks it has, any other at most a
-window's. A slot holds the brick's distances over its cap and its
-material ids at 8 bits each (RG8, filtered in hardware). A brick that a window takes in drops the one it replaces at
-once, slots included; until it is filled and given a slot its page reads unfilled, and every lookup there takes
-the next coarser level, whose window holds the point too, so a lookup always meets a filled brick (the coarsest
-level's are filled on the frame they enter). Slots go to the waiting bricks in an order (`rank`): the coarsest
-level's first, which every place falls back on, then all others by their distance from the eye, counted in voxels of
-their own level. A cache too small for all of them thus ends each level's detail at the same number of its voxels
-from the eye, where a voxel has about the same size on the screen, and a brick always comes after the coarser one
-around it. The view's direction plays no part: what casts a shadow or bounces light into the view is as often
-outside it. With none free, a brick takes the slot of the resident brick that comes last in that order, if that
-comes after it. Interactive frames spread that search over 16 frames and the exchange it finds over the next ones,
-256 slots a frame at most, and move one level's window a frame; other runs do it whole each frame. Lowering the cap
-evicts the same way: a place gives up its finest detail first. Primary visibility is exact: the raster G-buffer for
-meshes, moving ones drawn from their own triangles at the current pose, skinned ones skinned in the vertex stage
-(analytic SDF tracing for the furnace), through a sub-pixel offset that changes every frame (Antialiasing). A
-pixel's surface point and shading normal are the mesh's: its position and interpolated vertex normal.
-The G-buffer keeps, per pixel, the distance along the pixel's ray (32-bit float; the point is rebuilt from it), the
-normal and material id (half floats), the albedo (8 bits in sRGB, as the textures store it) and the motion of what moves (Antialiasing).
-The raster depth is reversed (near over distance, in 32-bit floats), so surfaces separate at the same fraction of their
-distance everywhere, about 1e-7. Surfaces at the same place have no order by depth, so the scene's build gives them
-one: each static triangle is ranked over the earlier ones it overlaps in one plane (`raster.rs` `coplanar_ranks`), and a
-ranked surface takes the depth of a plane 1/128 of a pixel, plus the rounding of positions, nearer along its normal per
-rank (`raster.wgsl` `project_ranked`): more than rounding can tilt two triangles of a plane apart, and too little to
-bring a hidden surface into view. All other triangles keep their exact depth. The web page has the ranks stored with the
-scene's fields (src/stored.rs) and never computes them: geometry other than the recorded draws unranked there.
+(`--clip-mb`, setting clipMB at run time; by default 1/32 of the GPU's memory, from 128 to 512 MB, and 128 MB where
+that is unknown; on the web, which doesn't tell it, 256 MB, less where the GPU's largest buffer is smaller, and 128 MB
+on touch devices and with the Low preset; 128 MB, then 64, if the GPU has no room for it). It is allocated as the
+scene loads, no larger than the scene can need: a level whose window holds the scene never moves and needs the bricks
+it has, any other at most a window's. A slot holds the brick's distances over its cap and its material ids at 8 bits
+each (RG8, filtered in hardware). A brick that a window takes in drops the one it replaces at once, slots included;
+until it is filled and given a slot its page reads unfilled, and every lookup there takes the next coarser level,
+whose window holds the point too, so a lookup always meets a filled brick (the coarsest level's are filled on the
+frame they enter). Slots go to the waiting bricks in an order (`rank`): the coarsest level's first, which every place
+falls back on, then all others by their distance from the eye, counted in voxels of their own level. A cache too small
+for all of them thus ends each level's detail at the same number of its voxels from the eye, where a voxel has about
+the same size on the screen, and a brick always comes after the coarser one around it. The view's direction plays no
+part: what casts a shadow or bounces light into the view is as often outside it. With none free, a brick takes the
+slot of the resident brick that comes last in that order, if that comes after it. Interactive frames spread that
+search over 16 frames and the exchange it finds over the next ones, 256 slots a frame at most, and move one level's
+window a frame; other runs do it whole each frame. Lowering the cap evicts the same way: a place gives up its finest
+detail first. Primary visibility is exact: the raster G-buffer for meshes, moving ones drawn from their own triangles
+at the current pose, skinned ones skinned in the vertex stage (analytic SDF tracing for the furnace), through a
+sub-pixel offset that changes every frame (Antialiasing). A pixel's surface point and shading normal are the mesh's:
+its position and interpolated vertex normal. The G-buffer keeps, per pixel, the distance along the pixel's ray (32-bit
+float; the point is rebuilt from it), the normal and material id (half floats), the albedo (8 bits in sRGB, as the
+textures store it) and the motion of what moves (Antialiasing). The raster depth is reversed (near over distance, in
+32-bit floats), so surfaces separate at the same fraction of their distance everywhere, about 1e-7. Surfaces at the
+same place have no order by depth, so the scene's build gives them one: each static triangle is ranked over the
+earlier ones it overlaps in one plane (`raster.rs` `coplanar_ranks`), and a ranked surface takes the depth of a plane
+1/128 of a pixel, plus the rounding of positions, nearer along its normal per rank (`raster.wgsl` `project_ranked`):
+more than rounding can tilt two triangles of a plane apart, and too little to bring a hidden surface into view. All
+other triangles keep their exact depth. The web page has the ranks stored with the scene's fields (src/stored.rs) and
+never computes them: geometry other than the recorded draws unranked there.
 
 - **E1, SDF approximation.** Hits and normals are off by O(h). Gaps narrower than about 2h close. An open
   surface's back side is 1.75 voxels thicker than it is: its occlusion reaches that far behind it and, behind its

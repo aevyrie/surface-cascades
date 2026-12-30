@@ -98,7 +98,7 @@ const init = () => ready ??= (async () => {
 // The parameters that leave the recorded pipelines the ones a scene needs, whatever their value: its own and the panel's settings.
 const SAME = new Set(('scene ui cam room textures gi direct skip bounce light expo flare flareI flareBlades flareFireflies taa lod lodPx '
   + 'lodHit shadowQuality contactDetail giQuality history temporal near nearRays movers freezeCascades freeze diff diffScale split '
-  + 'probes probeAge hud').split(' '));
+  + 'probes probeAge hud clipMB').split(' '));
 // The others change the view's shaders (the slowest to compile: the recorded ones would only delay them) unless they are as recorded.
 const RECORDED = { refl: 'high', debug: '', primary: 'exact', view: 'rc' };
 // the scene's file, its baked fields, and its pipelines unless a parameter may change them (early.js), ahead of load()
@@ -117,7 +117,9 @@ if (!missing) {
   early();
 }
 // A phone starts at the Low preset: the page's defaults and the URL, where a choice made in the panel goes, override it.
-const PHONE = matchMedia('(pointer:coarse)').matches && Math.min(screen.width, screen.height) <= 500;
+// The brick cache keeps to 128 MB (clipMB) on it and on any other touch device, whose memory the page shares.
+const TOUCH = matchMedia('(pointer:coarse)').matches;
+const PHONE = TOUCH && Math.min(screen.width, screen.height) <= 500;
 let loadN = -1;       // the latest load's number: its scene's state (`load`) is the one the panel shows
 // the setting goes to the renderer and the URL; the wasm export takes strings only
 const set = (k, v) => { wasm?.rc_set(String(k), String(v)); setParam(k, v); };
@@ -134,7 +136,7 @@ async function load() {
   if (wasm && $('status').classList.contains('err')) { location.search = params.toString(); return; }
   try { await init(); } catch (e) { showStatus('error: ' + e, true); return; }
   const q = new URLSearchParams(params); q.delete('ui');
-  loadN = wasm.rc_load([PHONE ? new URLSearchParams(QUALITY.low).toString() : '', root.dataset.args || '', q.toString()].filter(Boolean).join('&'));
+  loadN = wasm.rc_load([PHONE ? new URLSearchParams(QUALITY.low).toString() : TOUCH ? 'clipMB=128' : '', root.dataset.args || '', q.toString()].filter(Boolean).join('&'));
 }
 
 // ---- focus: the camera owns the keyboard --------------------------------------------------------------------------
@@ -279,8 +281,8 @@ function cameraRow() {
 // Quality presets: settings that trade GPU cost for quality. The control shows the preset the current settings match
 // ('Custom' when none does; it is shown, not offered).
 const QUALITY = {
-  low: { lodPx: 6, nearRays: 4, giQuality: 'low', shadowQuality: 'low', contactDetail: 'medium' },
-  high: { lodPx: 6, nearRays: 4, giQuality: 'high', shadowQuality: 'high', contactDetail: 'high' },
+  low: { lodPx: 6, nearRays: 4, giQuality: 'low', shadowQuality: 'low', contactDetail: 'medium', clipMB: 128 },
+  high: { lodPx: 6, nearRays: 4, giQuality: 'high', shadowQuality: 'high', contactDetail: 'high', clipMB: TOUCH ? 128 : 'auto' },
 };
 const qualityOf = c => Object.keys(QUALITY).find(q => Object.entries(QUALITY[q]).every(([k, v]) => String(c[k]) === String(v))) || 'custom';
 function qualityRow() {
@@ -290,7 +292,7 @@ function qualityRow() {
   const custom = g.lastChild; custom.classList.add('ghost');
   const showCustom = c => { custom.hidden = qualityOf(c) !== 'custom'; };
   showCustom(cur); syncs.push(showCustom);
-  row('Quality', 'Presets of the LOD footprint, near-field rays, contact detail, shadow quality and GI quality', g);
+  row('Quality', 'Presets of the LOD footprint, near-field rays, contact detail, shadow quality, GI quality and the geometry cache', g);
 }
 
 const TEX_HINT = 'Off: flat materials, each its texture\'s mean colour (the albedo the GI uses either way)';

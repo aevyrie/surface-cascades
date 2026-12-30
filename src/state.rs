@@ -58,7 +58,7 @@ pub struct FrameState {
     pub lod_vis: bool,
     /// the probe updates' work per frame, in cascade texels (setting giQuality, solver.rs GI_QUALITY)
     pub gi_work: u32,
-    /// the clipmap brick cache's memory cap, MB (setting clipMB; None: the start's, `--clip-mb`)
+    /// the clipmap brick cache's memory cap, MB (setting clipMB; None: the scene's at its start)
     pub clip_mb: Option<f32>,
     /// direct-light shadow quality (setting shadowQuality, viewer.rs SHADOW_QUALITY): (grid stride, weak share, grid points, most lights marched per point)
     pub shadow_q: (u32, f32, u32, u32),

@@ -112,7 +112,7 @@ pub struct ClipCfg {
     pub cam0: Vec3,
     /// the static instances' world box
     pub world: (Vec3, Vec3),
-    /// the brick cache's memory cap, MB (None: CLIP_MB; natively render.rs puts the GPU's `default_cap_mb` here)
+    /// the brick cache's memory cap, MB (None: render.rs puts the GPU's `default_cap_mb` or `web_cap_mb` here)
     pub cap_mb: Option<f32>,
     /// the web: the cache's texture, created ahead (render.rs PoolWait), and the cap it is for
     pub pool: Option<(wgpu::Texture, f32)>,
@@ -600,8 +600,9 @@ struct Clip {
     pool: (wgpu::Texture, wgpu::TextureView),
     /// slots allocated: the pool's size, the cap's at the start or what the scene can need if that is less
     slots: u32,
-    /// slots in use at most: the cap
+    /// slots in use at most: the cap; and the start's
     cap: u32,
+    cap0: u32,
     /// per slot, its brick (owner_word) or NO_OWNER, and that brick's world brick
     owner: Vec<u32>,
     slot_b: Vec<IVec3>,
@@ -811,6 +812,7 @@ impl FieldGpu {
                 pool: (pool_tex.clone(), pool_tex.create_view(&Default::default())),
                 slots,
                 cap,
+                cap0: cap,
                 owner: vec![NO_OWNER; slots as usize],
                 slot_b: vec![IVec3::ZERO; slots as usize],
                 fill_eye: None,
@@ -1183,11 +1185,11 @@ impl FieldGpu {
         Some((fixed as f32 * mb, ((c.cap as usize - c.free.len()) * BRICK_BYTES) as f32 * mb, (c.cap as usize * BRICK_BYTES) as f32 * mb))
     }
 
-    /// The brick cache's memory cap, MB: at most the pool allocated at the start (ClipCfg::cap_mb, or all the scene
-    /// can need). Lowering it evicts bricks (Clip::fill's order); raising it lets more fill.
-    pub fn set_cap_mb(&mut self, mb: f32) {
+    /// The brick cache's memory cap, MB (None: the start's): at most the pool allocated then (ClipCfg::cap_mb, or all
+    /// the scene can need). Lowering it evicts bricks (Clip::fill's order); raising it lets more fill.
+    pub fn set_cap_mb(&mut self, mb: Option<f32>) {
         let Some(c) = self.clip.as_mut() else { return };
-        let cap = cap_slots(mb).min(c.slots);
+        let cap = mb.map_or(c.cap0, |mb| cap_slots(mb).min(c.slots));
         if cap != c.cap {
             c.set_cap(cap);
         }
@@ -1210,8 +1212,17 @@ const READ_BACK: wgpu::TextureUsages = if cfg!(test) { wgpu::TextureUsages::COPY
 const BRICK_BYTES: usize = 9 * 9 * 9 * 2;
 /// the brick cache's memory cap, MB, where the GPU's memory is unknown (`--clip-mb`, setting clipMB)
 pub const CLIP_MB: f32 = 128.0;
-/// ... and where the GPU has no room for the cap's
-pub const CLIP_MB_LOW: f32 = 64.0;
+/// The cap to try where the GPU has no room for one of mb MB (None: nothing less is worth trying).
+pub fn fallback_mb(mb: f32) -> Option<f32> {
+    [CLIP_MB, CLIP_MB / 2.0].into_iter().find(|&l| l < mb)
+}
+/// The cap by default on the web, which doesn't tell the GPU's memory: 256 MB, or CLIP_MB at least where the largest
+/// buffer the GPU offers is smaller. (The page asks for CLIP_MB on touch devices and with the Low preset.)
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn web_cap_mb(l: &wgpu::Limits) -> f32 {
+    let most = l.max_buffer_size.min(l.max_storage_buffer_binding_size as u64);
+    (most as f64 / 1048576.0).clamp(CLIP_MB as f64, 256.0) as f32
+}
 /// The cap by default on a GPU with `memory` bytes: 1/32 of it, from CLIP_MB to 512 MB.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn default_cap_mb(memory: Option<u64>) -> f32 {
@@ -1245,20 +1256,20 @@ fn try_pool(device: &wgpu::Device, slots: u32) -> (wgpu::Texture, impl Future<Ou
     let err = scope.pop();
     (tex, async move { err.await.is_some() })
 }
-/// The pool for a cap of mb MB and a scene that can need `need` slots, or for CLIP_MB_LOW if the GPU has no room for it;
-/// and that cap. (The web can't wait for the answer here: render.rs PoolWait.)
-fn new_pool(device: &wgpu::Device, mb: f32, need: u32) -> (wgpu::Texture, f32) {
+/// The pool for a cap of mb MB and a scene that can need `need` slots, or for the next smaller (`fallback_mb`) while the
+/// GPU has no room for it; and that cap. (The web can't wait for the answer here: render.rs PoolWait.)
+#[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+fn new_pool(device: &wgpu::Device, mut mb: f32, need: u32) -> (wgpu::Texture, f32) {
     let lim = device.limits().max_texture_dimension_3d;
     #[cfg(not(target_arch = "wasm32"))]
-    {
+    while let Some(less) = fallback_mb(mb) {
         let (tex, failed) = try_pool(device, pool_slots(mb, need, lim));
-        if !bevy::tasks::block_on(failed) || mb <= CLIP_MB_LOW {
+        if !bevy::tasks::block_on(failed) {
             return (tex, mb);
         }
-        println!("clipmap: no memory for a brick cache of {mb} MB, {CLIP_MB_LOW} MB instead");
-        (pool_texture(device, pool_slots(CLIP_MB_LOW, need, lim)), CLIP_MB_LOW)
+        println!("clipmap: no memory for a brick cache of {mb} MB, {less} MB instead");
+        mb = less;
     }
-    #[cfg(target_arch = "wasm32")]
     (pool_texture(device, pool_slots(mb, need, lim)), mb)
 }
 /// The most slots a scene can need: per level, the bricks it stores if its window holds the scene and so never moves,
@@ -1760,12 +1771,15 @@ mod tests {
         assert_eq!(pool_slots(1e6, u32::MAX, 2048), 2048 / 9 * layer);
     }
 
-    /// 1/32 of the GPU's memory within the limits; the web's size where it is unknown.
+    /// 1/32 of the GPU's memory within the limits; the web's by the largest buffer; and what is tried if there is no room.
     #[test]
     fn default_cap_is_a_part_of_the_gpus_memory() {
         let gb = |n: u64| Some(n << 30);
         let caps = [None, gb(1), gb(4), gb(8), gb(12), gb(16), gb(24)].map(default_cap_mb);
         assert_eq!(caps, [128.0, 128.0, 128.0, 256.0, 384.0, 512.0, 512.0]);
+        let web = |mb: u64| web_cap_mb(&wgpu::Limits { max_buffer_size: 4 << 30, max_storage_buffer_binding_size: mb << 20, ..Default::default() });
+        assert_eq!([64, 128, 200, 256, 2048].map(web), [128.0, 128.0, 200.0, 256.0, 256.0]);
+        assert_eq!([512.0, 256.0, 128.0, 64.0].map(fallback_mb), [Some(128.0), Some(128.0), Some(64.0), None]);
     }
 
     /// The coarsest level's bricks come first in the cache's order, and every other brick comes after the one a level up
@@ -1797,7 +1811,7 @@ mod tests {
             lib.add_instance(f, Mat3::from_rotation_y(a), t, false);
         }
         let world = lib.instances.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), i| (a.min(i.box_min), b.max(i.box_max)));
-        let cfg = || ClipCfg { h0: 0.1, levels: 2, movers_in_clip: true, cam0: Vec3::new(1.0, 2.0, 3.0), world, cap_mb: 1.0 };
+        let cfg = || ClipCfg { h0: 0.1, levels: 2, movers_in_clip: true, cam0: Vec3::new(1.0, 2.0, 3.0), world, cap_mb: Some(1.0), pool: None };
         let mut init = FieldsInit { lib: Arc::new(lib), clip: Some(cfg()), movers: vec![], bodies: vec![], first: None };
         bevy::tasks::block_on(init.fill_first(&[true], None, &async || ()));
         let levels = init.first.unwrap().1;

@@ -175,7 +175,12 @@ fn parse_args(raw: Vec<String>) -> Args {
             "--timing" => a.timing = true,
             "--clip-voxel" => a.sdf.clip_voxel = Some(num(&mut it, "--clip-voxel")),
             "--clip-levels" => a.sdf.clip_levels = Some(num(&mut it, "--clip-levels")),
-            "--clip-mb" => a.sdf.clip_mb = Some(num(&mut it, "--clip-mb")),
+            // (`clipMB` in a URL; the setting too, which the page's quality presets change while running)
+            "--clip-mb" | "--clip-m-b" => {
+                let v = it.next().unwrap_or_default();
+                a.sdf.clip_mb = v.parse().ok();
+                a.opts.settings.push(("clipMB".into(), v));
+            }
             "--mesh-voxel" => a.sdf.mesh_voxel = Some(num(&mut it, "--mesh-voxel")),
             "--sdf-movers" => a.sdf.movers_direct = it.next().as_deref() == Some("direct"),
             "--bake-only" => {}

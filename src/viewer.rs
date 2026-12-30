@@ -785,7 +785,7 @@ pub struct Controls {
     pub lod_hit_c0: bool,
     /// the probe updates' work per frame, in cascade texels (setting giQuality: solver.rs GI_QUALITY)
     pub gi_work: u32,
-    /// the clipmap brick cache's memory cap, MB (setting clipMB; None: the start's, `--clip-mb`)
+    /// the clipmap brick cache's memory cap, MB (setting clipMB; None, "auto": the scene's at its start)
     pub clip_mb: Option<f32>,
     /// direct-light shadow quality (setting shadowQuality: SHADOW_QUALITY's, or a grid stride): (stride, weak share, points, lights)
     pub shadow_q: (u32, f32, u32, u32),
@@ -901,6 +901,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, lit:
             "direct": c.direct, "skip": SKIP.iter().enumerate().filter(|(i, _)| c.skip >> i & 1 != 0).map(|(_, n)| *n).collect::<Vec<_>>().join("."), "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_points).map_or("", |q| q.0), "history": c.history,
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodVis": c.lod_vis,
             "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
+            "clipMB": c.clip_mb.map_or("auto".into(), |x| x.to_string()),
             "giQuality": crate::solver::GI_QUALITY.iter().find(|q| q.1 == c.gi_work).map_or("high", |q| q.0),
             "shadowQuality": SHADOW_QUALITY.iter().find(|q| (q.1, q.2, q.3, q.4) == c.shadow_q).map_or(c.shadow_q.0.to_string(), |q| q.0.to_string()),
             "moverContact": c.mover_contact, "freezeCascades": c.freeze, "freeze": c.time_frozen.is_some(),
@@ -953,7 +954,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "lodPx" | "lod-px" => match f() { Some(x) => c.lod_px = x.max(0.5), None => return false },
         "lodVis" | "lod-vis" => c.lod_vis = b(),
         "lodHit" | "lod-hit" => c.lod_hit_c0 = v == "c0",
-        "clipMB" => match f() { Some(x) => c.clip_mb = Some(x.max(0.0)), None => return false },
+        "clipMB" => match f() { Some(x) => c.clip_mb = Some(x.max(0.0)), None if v == "auto" => c.clip_mb = None, None => return false },
         "giQuality" | "gi-quality" => match crate::solver::GI_QUALITY.iter().find(|q| q.0 == v) { Some(q) => c.gi_work = q.1, None => return false },
         "shadowQuality" | "shadow-quality" => match shadow_quality(v) { Some(q) => c.shadow_q = q, None => return false },
         "movers" => c.movers = b(),
