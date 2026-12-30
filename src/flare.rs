@@ -144,7 +144,8 @@ impl Flare {
             rows_forward: mk("rows_forward"),
             columns_glare: mk("columns_glare"),
             rows_inverse: mk("rows_inverse"),
-            composite: mk("composite"),
+            // (only with TAA off)
+            composite: lazy_compute_pipeline(device, "flare composite", source, "composite", &[&layout]),
             layout,
             sampler,
             target: None,

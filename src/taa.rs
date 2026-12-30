@@ -107,7 +107,8 @@ impl Taa {
         });
         let source = || format!("{}\n{}", src("camera.wgsl"), src("taa.wgsl"));
         let pipe = compute_pipeline(device, "taa", source, &[&layout]);
-        let copy = compute_pipeline_entry(device, "taa copy", source, "copy_main", &[&layout]);
+        // (only with TAA off)
+        let copy = lazy_compute_pipeline(device, "taa copy", source, "copy_main", &[&layout]);
         let u = uniform_init(device, "taa u", &TaaU::zeroed());
         Self { layout, pipe, copy, u, sampler, target: None, active: false, keep: false, prev: None, rd: 0 }
     }
@@ -184,8 +185,9 @@ impl Taa {
 
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer) {
         let Some(t) = &self.target else { return };
+        if !self.active && !self.keep { return }
         let (pipe, label) = if self.active { (&self.pipe, "taa") } else { (&self.copy, "taa copy") };
-        let Some(pipe) = pipe.get().filter(|_| self.active || self.keep) else { return };
+        let Some(pipe) = pipe.get() else { return };
         serial_barrier(enc);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(label) });
         pass.set_pipeline(&pipe);
