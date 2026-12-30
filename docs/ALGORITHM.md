@@ -794,8 +794,9 @@ points and the marches cost the same at any resolution (a stride given as a numb
 march: a pixel visits each light once, takes its factor, and adds its irradiance and highlight. A light whose factor is 0
 is not evaluated, so a pixel pays for the lights that reach it. Of the specular lobe the highlights need only the end
 of its traced interval, which comes from the cascade's level starts without tracing the lobe. The fill keeps the
-factors in vectors, picks bytes by shifts, and reads the LTC table once per pixel and lobe for all rectangles. Under a
-clear coat a light's direction and half vector serve both lobes, and both take a rectangle through one call.
+factors in vectors, picks bytes by shifts, and reads the LTC table once per pixel and lobe for all rectangles. The sun
+and the spheres go through one call (GPU compilers inline each); under a clear coat a light's direction and half vector
+serve both lobes, and both take a rectangle through one call.
 
 A pixel takes each light's factor from the four grid pixels at the corners of its cell, weighted bilinearly, over the
 corners on its own surface (within the stride's pixel footprints of its plane, normals within 25°); with none it takes
@@ -952,9 +953,17 @@ reflect by the same weights, `hit_albedo`).
   s_c ≈ 0.7 t_c from the pixel (no seam rays), so a coarse level's probes around an object smaller than their spacing
   see it from their own positions.
   Beyond t_c, a rectangle light's highlight is GGX integrated over its polygon with linearly transformed cosines
-  (Heitz et al. 2016; the fitted tables bevy_pbr ships); a sphere light's is GGX widened by its angular radius
-  (roughness α + r / 2d). Both take the pixel's own soft shadow toward the light's centre, the one its diffuse term
-  uses.
+  (Heitz et al. 2016; the fitted tables bevy_pbr ships); a sphere light's and the sun's are GGX widened by their
+  angular radius (roughness α + r / 2d, α + tan θ / 2). All take the pixel's own soft shadow toward the light's
+  centre, the one its diffuse term uses.
+  Where the normal turns within the pixel, the sun's and the spheres' highlights are the mean of the material's own
+  lobe over the pixel's normals (`ggx_px`, `ggx_mean`; for lobes narrower than α = .25, within 45° of the half
+  vector). The four neighbours of the same surface in the G-buffer give the rectangle of slopes the pixel covers, and
+  GGX integrates over it exactly: over slopes it is the form factor of a rectangle at distance α. On a small or
+  strongly curved smooth part a single normal would otherwise meet a light by chance, in single frames and at many
+  times the pixel's mean, and the lens glare would spread that flash. The light over the whole part stays the same.
+  The traced reflection and the rectangles' highlights take the one normal; a clear coat's lobe is widened
+  (`coat_rough_px`).
   A ray hit reflects the mean radiance of its hemisphere (E / π) through its specular weight, not the radiance about
   its mirror direction: a glossy hit's view-dependent reflection is lost, its energy kept.
 

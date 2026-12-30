@@ -61,7 +61,8 @@ fn tonemap(c: vec3f) -> vec3f { return 1. - exp(-max(c, vec3f(0.)) * frame.expo)
 // shade's direct_light call records in g_vis), for
 // lights beyond the specular lobe's traced interval (spec_radiance's cone sees nearer ones). Sphere lights
 // widen the lobe by their size (roughness a + r / 2d; the widened GGX stays normalized, so the highlight keeps the
-// light's full energy). Rectangles integrate GGX over their polygon with linearly transformed cosines (spec_rect, bevy_pbr's).
+// light's full energy), and the sun by its own (tan / 2). Where the normal turns within the pixel, the sun's and the
+// spheres' highlights are the mean over the pixel's normals (ggx_mean). Rectangles integrate GGX over their polygon with linearly transformed cosines (spec_rect, bevy_pbr's).
 var<private> g_lobe_t: f32 = 0.;
 // share of a light at distance d outside the traced interval, which ends at t_end (a band of ±20% about it)
 fn lobe_far(d: f32, t_end: f32) -> f32 { return clamp((d / max(t_end, 1e-4) - .8) / .4, 0., 1.); }
@@ -163,32 +164,57 @@ fn spec_far(S: SpecSurf, d: f32) -> vec2f {   // each lobe's share of a light at
   var f = vec2f(lobe_far(d, S.own.t_end), 0.); if (COATS && S.two) { f.y = lobe_far(d, S.coat.t_end); }
   return f;
 }
-// GGX reflectance of the lobe widened to alpha aa, times N.L (f5: the Fresnel term's power)
-fn spec_ggx(L: SpecLobe, NoL: f32, NoV: f32, NoH: f32, f5: f32, aa: f32) -> vec3f {
-  let k = L.a * .5;
-  let dd = NoH * NoH * (aa * aa - 1.) + 1.; let D = aa * aa / (PI * dd * dd);
-  let vis = .25 / ((NoL * (1. - k) + k) * (NoV * (1. - k) + k));
+// The mean of the GGX distribution over a pixel whose normals cover a rectangle of slopes: e, its centre from the half
+// vector's slope, w its sides. GGX over slopes is a^2 / (pi (x^2 + y^2 + a^2)^2), what a unit patch receives from a plane at
+// distance a, so its integral over a rectangle is that rectangle's form factor. A single normal a pixel would meet a
+// light in its narrow lobe by chance, in single frames and at many times the pixel's mean, and the lens glare would
+// spread the flash. Each difference of arctangents is taken as one: apart they cancel far from the lobe.
+fn atan_between(c: vec2f, lo: f32, hi: f32) -> vec2f { return atan2(c * (hi - lo), c * c + lo * hi); }
+fn ggx_mean(e: vec2f, w: vec2f, a: f32) -> f32 {
+  let lo = e - .5 * w; let hi = e + .5 * w; let x = vec2f(lo.x, hi.x); let y = vec2f(lo.y, hi.y);
+  let p = sqrt(x * x + a * a); let q = sqrt(y * y + a * a);
+  let f = x / p * atan_between(p, lo.y, hi.y) + y / q * atan_between(q, lo.x, hi.x);
+  return max(f.y - f.x, 0.) / (2. * PI * w.x * w.y);
+}
+// The mean about the half vector h: the pixel's normal n turns by half the difference between the neighbours on either
+// side, or by the whole one to the side that lies on the same surface (as for the coat). Of two directions that aren't
+// perpendicular the longer one also covers the other's share along it. D: the lobe at n, for a pixel that is flat to it.
+fn ggx_px(n: vec3f, h: vec3f, NoH: f32, a: f32, D: f32) -> f32 {
+  let id = gb_normal(g_px).w; let r = vec2i(frame.res) - 1; var d: array<vec3f, 2>; var c: vec2f;
+  for (var i = 0; i < 4; i++) {
+    let s = 2 * (i & 1) - 1; let k = i >> 1u; let m = gb_normal(clamp(g_px + s * vec2i(1 - k, k), vec2i(0), r));
+    if (m.w == id && dot(m.xyz, n) > .7) { d[k] += f32(s) * (m.xyz - n); c[k] += 1.; }
+  }
+  var u = d[0] / max(c.x, 1.); var v = d[1] / max(c.y, 1.); u -= n * dot(u, n); v -= n * dot(v, n);
+  if (dot(v, v) > dot(u, u)) { let t = u; u = v; v = t; }
+  let l = length(u); if (l < .25 * a) { return D; }
+  let x = u / l; let b = dot(v, x); let y = cross(n, x); let q = NoH * NoH;
+  return ggx_mean(vec2f(dot(h, x), dot(h, y)) / NoH, max(vec2f(sqrt(l * l + b * b), abs(dot(v, y))), vec2f(.1 * a)), a) / (q * q);
+}
+// GGX reflectance of a lobe times N.L, D its distribution's value for the light (f5: the Fresnel term's power)
+fn ggx_d(NoH: f32, aa: f32) -> f32 { let dd = NoH * NoH * (aa * aa - 1.) + 1.; return aa * aa / (PI * dd * dd); }
+fn spec_ggx(L: SpecLobe, NoL: f32, NoV: f32, f5: f32, D: f32) -> vec3f {
+  let k = L.a * .5; let vis = .25 / ((NoL * (1. - k) + k) * (NoV * (1. - k) + k));
   return D * vis * NoL * (L.F0 + (1. - L.F0) * f5);
 }
-// The highlight of irradiance E (on a surface facing it) from l, in both lobes, each widened by da and taking the share
-// far of it
-fn spec_light(S: SpecSurf, l: vec3f, NoL: f32, da: f32, E: vec3f, far: vec2f) -> vec3f {
+// The highlight of the sun (slot 8) or sphere light i at p given its shadow factor sh, in both lobes, each widened by
+// the light's size (da) and taking its share (far) of it. One place for all: GPU compilers inline every call. The
+// pixel's own lobe takes the mean over its normals; a coat's is as wide as they spread (coat_rough_px). Lobes wider
+// than .25 differ little over a pixel, and normals over 45 degrees from h are beyond what a pixel covers.
+fn spec_point(S: SpecSurf, p: vec3f, i: u32, sh: f32) -> vec3f {
+  var l: vec3f; var da: f32; var E: vec3f; var far = vec2f(1.);
+  if (i == 8u) { l = normalize(frame.sun_dir.xyz); da = .5 * frame.sun_ext.x; E = frame.sun_col.xyz; }
+  else {
+    let L4 = frame.light_pos_r[i]; let dl = L4.xyz - p; let d = length(dl); l = dl / d; da = L4.w / (2. * d);
+    E = frame.light_col[i].xyz * (PI * L4.w * L4.w / (d * d)); far = spec_far(S, d);
+  }
+  let NoL = dot(S.n, l); if (NoL <= 0. || sh <= 0. || max(far.x, far.y) <= 0.) { return vec3f(0.); }
   let h = normalize(l + S.V); let NoH = max(dot(S.n, h), 0.); let f5 = pow(1. - max(dot(S.V, h), 0.), 5.);
-  var r = spec_ggx(S.own, NoL, S.NoV, NoH, f5, min(1., S.own.a + da)) * far.x;
-  if (COATS && S.two) { r = r * S.own.w + spec_ggx(S.coat, NoL, S.NoV, NoH, f5, min(1., S.coat.a + da)) * S.coat.w * far.y; }
-  return r * E;
-}
-// Each light's highlight at p given its shadow factor sh
-fn spec_sun(S: SpecSurf, sh: f32) -> vec3f {
-  let l = normalize(frame.sun_dir.xyz); let NoL = dot(S.n, l);
-  if (NoL <= 0. || sh <= 0.) { return vec3f(0.); }
-  return spec_light(S, l, NoL, 0., frame.sun_col.xyz * sh, vec2f(1.));
-}
-fn spec_sphere(S: SpecSurf, p: vec3f, i: u32, sh: f32) -> vec3f {
-  let L4 = frame.light_pos_r[i]; let dl = L4.xyz - p; let d = length(dl); let l = dl / d; let NoL = dot(S.n, l);
-  let far = spec_far(S, d);
-  if (NoL <= 0. || sh <= 0. || max(far.x, far.y) <= 0.) { return vec3f(0.); }
-  return spec_light(S, l, NoL, L4.w / (2. * d), frame.light_col[i].xyz * (PI * L4.w * L4.w / (d * d) * sh), far);
+  let a = min(1., S.own.a + da); var D = ggx_d(NoH, a);
+  if (PRIMARY == 2u && a < .25 && NoH > .7) { D = ggx_px(S.n, h, NoH, a, D); }
+  var r = spec_ggx(S.own, NoL, S.NoV, f5, D) * far.x;
+  if (COATS && S.two) { r = r * S.own.w + spec_ggx(S.coat, NoL, S.NoV, f5, ggx_d(NoH, min(1., S.coat.a + da))) * S.coat.w * far.y; }
+  return r * E * sh;
 }
 // (|sum|: either winding.) Shadowed like its diffuse term (the pixel's soft shadow toward the centre) while the centre
 // is above the horizon.
@@ -211,9 +237,9 @@ fn spec_rect(S: SpecSurf, p: vec3f, i: u32, sh: f32) -> vec3f {
 }
 fn direct_spec(p: vec3f, S: SpecSurf) -> vec3f {
   var acc = vec3f(0.); if (frame.direct == 0u) { return acc; }
-  for (var i = 0u; i < min(frame.num_lights, MAX_LIGHTS); i++) { acc += spec_sphere(S, p, i, g_vis[i]); }
+  let nl = min(frame.num_lights, MAX_LIGHTS);
+  for (var j = 0u; j <= nl; j++) { let i = select(j, 8u, j == nl); acc += spec_point(S, p, i, g_vis[i]); }
   for (var i = 0u; i < n_rects(); i++) { acc += spec_rect(S, p, i, g_vis[9u + i]); }
-  if (dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.) { acc += spec_sun(S, g_vis[8]); }
   return acc;
 }
 // ---- specular lobe ---------------------------------------------------------------------------------------------
@@ -990,22 +1016,14 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
   var miss = 0u; let nl = min(frame.num_lights, MAX_LIGHTS);
   for (var t = 0u; t < 3u; t++) {
     let todo = select(miss, ALL_SLOTS, t == 0u); miss = 0u;
-    for (var i = 0u; i < nl; i++) {
-      let f = dl_corner_fac(C, i);
+    for (var j = 0u; j <= nl; j++) {   // the spheres, then the sun
+      let sun = j == nl; let i = select(j, 8u, sun); let f = dl_corner_fac(C, i);
       if ((todo & (1u << i)) == 0u || f == 0.) { continue; }
-      let L = lit_sphere(i, p, n, ro);
+      var L: Lit; if (sun) { L = lit_sun(n, ro); } else { L = lit_sphere(i, p, n, ro); }
       if (L.s <= 0.) { continue; }
       if (f < 0.) { miss |= 1u << i; continue; }
       dl_add(L, f, n);
-      if (spec) { g_dl.S += spec_sphere(S, p, i, g_dl_sh); }
-    }
-    let fs = dl_corner_fac(C, 8u);
-    if ((todo & 256u) != 0u && fs != 0.) {
-      let L = lit_sun(n, ro);
-      if (L.s > 0.) {
-        if (fs < 0.) { miss |= 256u; }
-        else { dl_add(L, fs, n); if (spec) { g_dl.S += spec_sun(S, g_dl_sh); } }
-      }
+      if (spec) { g_dl.S += spec_point(S, p, i, g_dl_sh); }
     }
     for (var i = 0u; i < n_rects(); i++) {
       let b = 1u << (9u + i); if ((todo & b) == 0u) { continue; }
