@@ -1337,7 +1337,7 @@ fn dl_skip(tk: u32, i: u32) -> vec2f {   // the stretch of light i's rays that t
 fn dl_clear(sk: vec2f, tmax: f32) -> bool { return sk.x <= .01 && sk.y >= tmax; }
 // whether pixel px (its point p) is a moving object's: the probes around it stand in the room, or in the object itself,
 // and their shadows aren't its surface's
-fn px_moves(px: vec2u, p: vec3f) -> bool { return on_rigid_mover(field_at(p), p) || on_skin(p, gb_normal(vec2i(px)).w - 1.); }
+fn px_moves(px: vec2u, p: vec3f) -> bool { return on_skin(p, gb_normal(vec2i(px)).w - 1.) || on_rigid_mover(field_at(p), p); }
 // Light i's bit if it reaches the point, with its g_dl_lum. (Its callers loop over the lights with one call site of
 // dl_lit each: GPU compilers inline every call.)
 fn dl_reach(i: u32, L: Lit) -> u32 {
