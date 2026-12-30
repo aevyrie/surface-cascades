@@ -1,7 +1,7 @@
 """PICA PICA: the mini diorama and a robot from "PICA PICA Assets" by SEED, Electronic Arts
 (https://github.com/SEED-EA/pica-pica-assets, CC BY-NC 4.0; the files are assets/third_party/pica-pica/), put together
 as Bevy's Solari example has them: the diorama ten times and the robot twice its file's size, a robot that drives a
-square lap at 1 m/s with glowing eyes, one sun, and a black sky.
+square lap at 1 m/s with glowing eyes, one sun, and a soft, slightly cool sky.
 
 The models' meshes are as they are. Changed for surface-rc: the robot is one rigid mover, whose quarter turns take
 TURN s; its eye covers glow and are opaque, its status lights don't glow and the dark glass is opaque (all three as in
@@ -20,6 +20,7 @@ import scene_lib as S
 
 SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "assets", "third_party", "pica-pica")
 SUN = 12.0                                  # W/m^2
+SKY = (.085, .095, .11)                     # radiance
 EYES = ((.871, .468, .0033), 60.0)          # colour, radiance
 TURN = .4                                   # s
 KEY_STEP = 2                                # frames
@@ -136,7 +137,7 @@ for f in list(range(0, n, KEY_STEP)) + [n]:
 sc.frame_start, sc.frame_end = 0, n
 
 S.sun("sun", tuple(SUN_Q @ Vector((0, 0, 1))), (SUN, SUN, SUN))
-sc["sky"] = [0.0, 0.0, 0.0]
+sc["sky"] = list(SKY)
 sc["exposure"] = 1.0
 ROOM = ((0.0, 1.2, 0.0), (3.4, 1.4, 3.2))
 S.camera("solari", tuple(CAM_P), tuple(CAM_P + CAM_Q @ Vector((0, 0, -1))), vfov_deg=45.0, room=ROOM)

@@ -241,7 +241,7 @@ const CREDITS = {
   street: ['Stylized Little Japanese Town Street', 'Michał Solarek', 'https://sketchfab.com/3d-models/stylized-little-japanese-town-street-200fc33b8a2b4da98e71590feeb255a8', 'rescaled, materials simplified, lights and cameras added'],
   inn: ['Fantasy Game Inn', 'sirsaugsage', 'https://sketchfab.com/3d-models/fantasy-game-inn-192bf30a7e28425ab385aef19769d4b0', 'rescaled, material made lit, lights and cameras added'],
   tokyo: ['Littlest Tokyo', 'Glen Fox', 'https://sketchfab.com/models/94b24a60dc1b48248de50bf087c0f042', 'rescaled, outlines and glow cards removed, animation regrouped, lights and cameras added'],
-  picapica: ['PICA PICA Assets', 'SEED, Electronic Arts', 'https://github.com/SEED-EA/pica-pica-assets', 'rescaled, clear coat and transparency removed, robot animated and its eyes made to glow, light and cameras added', ['CC BY-NC 4.0', 'https://creativecommons.org/licenses/by-nc/4.0/', ' (not for commercial use)']],
+  picapica: ['PICA PICA Assets', 'SEED, Electronic Arts', 'https://github.com/SEED-EA/pica-pica-assets', 'rescaled, clear coat and transparency removed, robot animated and its eyes made to glow, a sun, a sky and cameras added', ['CC BY-NC 4.0', 'https://creativecommons.org/licenses/by-nc/4.0/', ' (not for commercial use)']],
   character: ROBOT, zoo: ROBOT,
 };
 function credit(key) {

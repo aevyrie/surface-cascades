@@ -387,7 +387,7 @@ the glTF scene `<name>` (the dioramas' `night`), and the plain path its default 
   street's).
 - **picapica**: the mini diorama and a robot of "PICA PICA Assets" by SEED, Electronic Arts
   (<https://github.com/SEED-EA/pica-pica-assets>, **CC BY-NC 4.0: not for commercial use**; source files in
-  `assets/third_party/pica-pica/`), put together as in Bevy's Solari example: one sun, a black sky, and a robot with
+  `assets/third_party/pica-pica/`), put together as in Bevy's Solari example: a sun, a soft sky light, and a robot with
   glowing eyes that drives laps. Camera presets `solari` (that example's view), `eye` and `overview`; qgate views
   `picapica-<camera>` (named only).
 - **bevy-city**: a procedural city after Bevy's `bevy_city` example (`examples/large_scenes/bevy_city`), static and

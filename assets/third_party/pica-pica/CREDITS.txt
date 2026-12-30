@@ -3,4 +3,5 @@ https://github.com/SEED-EA/pica-pica-assets
 Licence: CC BY-NC 4.0, https://creativecommons.org/licenses/by-nc/4.0/ (not for commercial use)
 Files: mini_diorama_01.glb and robot_01.glb as in https://github.com/bevyengine/bevy_asset_files (pica_pica), unchanged.
 Changed in assets/scenes/picapica.glb (tools/scenes/picapica.py): both rescaled, clear coat and transparency removed,
-the robot joined into one mesh and animated, its eyes made to glow and its status lights not, light and cameras added.
+the robot joined into one mesh and animated, its eyes made to glow and its status lights not; a sun, a sky and
+cameras added.
