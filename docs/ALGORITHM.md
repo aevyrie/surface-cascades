@@ -264,15 +264,14 @@ cells that are still in their window. The page's part is the windows, slots and 
 browser gives none, or for a job that gets no answer.
 The job follows the newest camera through
 the levels, the coarsest first: it moves the level's window and gives slots to the cells it knows. The others it snaps in
-8³-cell chunks, in the order in which they are missed: those in view, then those out of it, then those that no lookup reads
-(a coarser stack's lower levels well inside the finer stack's box, there for when the camera moves on), and last those of
-a view-limited level (below) out of the dilated frustum's reach, which get no slots. Among these the chunk whose spacing is the most
+8³-cell chunks, in the order in which they are missed: those in view, then those out of it, of a stack's two finest levels after the others, and last those
+that no lookup reads (a coarser stack's lower levels well inside the finer stack's box, there for when the camera moves on). Among these the chunk whose spacing is the most
 times the one wanted at its distance (max(s₀, d/K), the footprint lodPx) comes first, then the nearest: coarse before fine
 at one distance, near before far within a level. A finer level
 keeps its old window until its turn, so after a jump the coarse light returns while the old place's slots are still being
 freed. A newer camera takes over after each round of chunks (4; with workers, at every look at their answers); a cell that leaves its window before its turn is
 never snapped. What changed goes to the frame in updates of at most 4096 slots, whose new probes have at most half the
-frame's probe work in texels, so what a frame applies is bounded whatever the camera does. An update holds the slots,
+frame's probe work in texels (an eighth, for the two finest levels' cells out of view), so what a frame applies is bounded whatever the camera does. An update holds the slots,
 the cell index and the links that go with them, so the probes a frame reads are always consistent. Under fast motion or after a jump the
 picture thus starts from the coarse levels and the fine ones fill in. Scripted runs wait for the job at every camera,
 so they are the same on any machine.
@@ -282,7 +281,8 @@ the web build then goes on with the others for as long as pipelines wait to comp
 also while pipelines still compile, so the first lit frame has the finer probes where the compile leaves time; that frame traces them all.
 Each level's slots are a cache over the cells it has snapped: a cell takes a free slot, and with none free the slot
 of the resident ranked last if that ranks after it, by distance outside the view frustum (0 inside), then from the
-eye. An evicted cell stays known and takes a slot back when the view brings it up the ranking. Each (stack, level) pair thus holds about (2K)² × surface density
+eye. An evicted cell stays known and takes a slot back when the view brings it up the ranking, looked at again whenever the view has turned
+or moved by a cell at the window's edge. Each (stack, level) pair thus holds about (2K)² × surface density
 probes with the same texel count, so probe memory, the probe count the scheduler walks and the cascade passes grow
 with the number of stacks, log₂(scene size / K·s₀), not with the scene's area.
 
@@ -312,18 +312,15 @@ percent costs slots of the 25% spare, not memory. For a scene as it opens the we
 page has K and the slots stored with the scene's fields (src/stored.rs), named by a hash of what the search reads; any
 other camera or setting searches.
 
-A stack's levels 0 and 1, where their intervals end inside the box, l₀/s₀·(2ᵏ⁺¹ − 1) ≤ K, are view-limited: their
-windows store only the cells inside the camera's frustum dilated by 3 of their cells (freed a cell beyond that): only
-lookups near visible surfaces read them. Levels 2 and up are stored all round: rays that leave the view read them, and
-a place that a turning camera brings into view is lit from them until its finer probes arrive. The window refits when the view has turned or moved by a cell at its edge, so 2 cells of margin
-(trilinear support and the parents' support) remain for the time an update takes to arrive. A refit relinks only the slots it changed. A lookup or a
+Every level is stored all round the camera, in view or not: what a turn or a step back brings into view has its fine light
+already, and rays that leave the view read the same levels there as in view. Out of view a stack's levels 0 and 1, the ones
+that mostly pixels read, cost less: their cells there are placed last, and the probes of them that nothing visible reads
+update a quarter as often (Scheduling, below). A lookup or a
 merge that finds no probe of a level at a point takes the next level of the stack up, the same fallback as at a
 window's edge. Cells that enter are new slots like any
 other (below): every slice is due, so they trace and merge their parents in the frame they enter.
 
-Each window keeps a fixed pool of probe slots (1.25× its first fill, 16 spare at least; for a view-limited level,
-of the most of that fill any view holds: every view direction, from anywhere the camera can be before the window
-moves, with the refit's margin) and a toroidal cell index
+Each window keeps a fixed pool of probe slots (1.25× its first fill, 16 spare at least) and a toroidal cell index
 (world cell a at a mod dims, offset per level in the shaders), so a move frees the slots of the cells that left,
 snaps the cells that entered against the CPU geometry by the same per-cell rule as above (a cell's probe
 depends only on the geometry at it and at its neighbour along the normal), relinks that level and the levels that
@@ -527,12 +524,14 @@ A level of spacing s₀·2ᴸ (in any ring stack) is active within camera range 
 spacing s₀ projects to `lodPx` pixels (6): R = s₀·H / (lodPx · 2·tan(fov/2)), so each level covers the same
 screen footprint at any scene scale or resolution.
 
-Every active probe, whether a visible pixel reads it or not, updates at one pace, by a sweep over directions: the 16
+The active probes update by a sweep over directions, all at one pace but the probes of a stack's two finest levels that
+nothing visible reads (mostly those out of view), which take part in one sweep of four, two cells of every 2³ in each: the 16
 directions of a level-0 map one after the other, and for each the texels inside it of every active probe, an entry after
 the entry it merges into (4ⁱ texels of a level-i probe: the maps are taken along a Z curve, so a level-0 direction is a
 block of every map). A texel then merges parents of the same step: what a coarse ray finds reaches level 0 within one
 sixteenth of a sweep, and a bounce passes in about half a sweep, whatever the number of levels. Probes next to each other
-are refreshed in the same directions within a few frames, so they hardly differ in age. A frame runs at most 4
+are refreshed in the same directions within a few frames, so they hardly differ in age. A probe that comes to be read
+updates whole, ahead of the sweep. A frame runs at most 4
 directions; where its work holds less, it stops at a probe, and the next frame goes on from there.
 
 What changed runs ahead of the sweep, in slices of a probe's directions: at most 64 each, at least 2ⁱ slices per
@@ -545,7 +544,7 @@ decides this as the slice runs: it queues the slice in the wake list of the fram
 that frame runs the list with the slice's level (indirect dispatches sized on the GPU), so a change is taken up
 without a readback, and a still scene queues nothing. A moving object updates what it reaches in
 the frame it moves: per mover that moved, a sphere holding it at both poses (its bounding sphere grown by how far
-any of its points moved) marks the texels of every active probe whose thin ray passes through it within the ray's
+any of its points moved) marks the texels of every active probe (but the finest levels' unread ones) whose thin ray passes through it within the ray's
 interval (tested exactly, after cone tests per slice and per run of 8 texels), and makes the near field of a probe
 whose interval start encloses part of it out of date. The seams a texel traces at its interval's ends are a probe spacing long; an
 object there reaches the texel through the change rule, as a parent's change does. Where their slice is not due, the marked texels update in runs of 8 (a list of their own,
@@ -919,7 +918,7 @@ comes within reach of the cones (then the march reads both fields). A hit evalua
 every light itself, unshadowed in closed form, and takes each one's shadow factor interpolated from the probes: from
 the levels of its ring stack finest first, each taking the share its irradiance weight covers (trilinear × normal
 similarity: a probe's factor of a light below its own surface's horizon is that surface's shadow), as the irradiance
-fallback reads them, so a hit out of view of the view-limited levels reads the coarser ones. Where no probe there
+fallback reads them. Where no probe there
 faces the hit's way (edges, undersides, small parts), a second pass
 weighs each probe by its trilinear weight alone, among those that see the hit: in front of the hit's surface plane,
 and the hit in front of the probe's, both within a quarter of the stack's base spacing (as the irradiance fallback),

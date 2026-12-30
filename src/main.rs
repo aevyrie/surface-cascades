@@ -708,12 +708,12 @@ async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider
     // stack hands over to the next nearer the camera) until they fit
     let max_bind = web_limits().max_storage_buffer_binding_size as f32;
     let over = |r: &rings::RingSet| solver::ring_binding_bytes(r).iter().map(|b| b.1 as f32 / max_bind).fold(0.0, f32::max);
-    let name = sdf.geometry.map(|g| rings::RingSet::sizes_name(&g, &scene.bounds, &scene.probes, view.eye, k, &view, max_bind));
+    let name = sdf.geometry.map(|g| rings::RingSet::sizes_name(&g, &scene.bounds, &scene.probes, view.eye, k, max_bind));
     let mut rings = stored::or(
         "probe rings' sizes",
         name.clone(),
-        async |b| rings::RingSet::of_sizes(&sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view), over, b, pause).await,
-        async || rings::RingSet::sized(&sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, Some(view), over, pause).await,
+        async |b| rings::RingSet::of_sizes(&sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, over, b, pause).await,
+        async || rings::RingSet::sized(&sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, over, pause).await,
         |r| r.sizes(),
     )
     .await;

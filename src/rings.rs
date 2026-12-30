@@ -26,19 +26,17 @@
 //! first: it moves the level's window and gives slots to cells it already knows. The rest it snaps in the order in which they
 //! are missed (`RingSet::turn`): in view before out of view, and the cells that look biggest beside what the resolution
 //! wants there first, so a coarse level comes before a finer one at the same distance and a near level before the same one far
-//! off; last what no lookup reads there, and what a view-limited level (below) has out of its slots' reach. A finer
+//! off; then what a fine level (below) has out of view, and last what no lookup reads there. A finer
 //! level keeps its old window until its turn, so after a jump the light comes back from the coarse levels on while the old
 //! place's slots are still being freed. A newer camera takes over between two rounds of snapping; a cell that leaves its
 //! window before its turn is never snapped.
 //!
-//! View-limited entries: a level below ROUND whose intervals end inside its stack's selection box
-//! (l0·(2^(k+1) − 1) ≤ K·sb) only gathers light from within the ring, which in-view probes trace in every direction themselves. Its window keeps
-//! every snapped cell on the CPU but gives slots only to those inside the view frustum dilated by VIEW_MARGIN of its
-//! cells; lookups outside fall back to the coarser levels (lookup.wgsl irr_fallback, as at the scene bounds). The
-//! frustum is refitted when the view has turned or moved by REFIT_CELLS of its cells at the window's edge, which leaves
-//! VIEW_MARGIN − REFIT_CELLS cells of margin for the time an update takes to reach the frame. Coarser levels stay
-//! omnidirectional: hits of in-view probes' rays out of view read them, and a place a turning camera brings into view is
-//! lit from them until its finer probes arrive. Env RING_VIEW=0 keeps every level omnidirectional (A/B checks).
+//! Out of view: every level keeps the probes all round the camera, so what a turn or a step back brings into view has its
+//! fine light already. The levels below ROUND are mostly read by the pixels themselves, so out of view they come last: their
+//! cells there are snapped after every level's others, an update holds fewer of their probes (FAR_SHARE), and the scheduler
+//! updates those that nothing visible reads less often (lod.rs IDLE_SWEEPS). Where an entry has fewer slots than cells, the
+//! view decides which have one (`fit`), again each time it has turned or moved by REFIT_CELLS of its cells at the window's
+//! edge.
 //!
 //! A stack's top level merges into the next stack's top level (`parent_entry`): the far field keeps the top level's
 //! angular resolution, as in the plain cascade, at twice the spacing per stack. The last stack's top traces to the
@@ -157,21 +155,23 @@ impl FirstProbes {
 const FIRST: &str = "first probes 2";
 /// `RingSet::sizes` and the version of the search that finds them. Any change to what `RingSet::sized` finds for the same
 /// inputs changes it (the test `sizes_output` holds a hash of one search's, so a change that does not fails).
-const SIZES: &str = "ring sizes 2";
+const SIZES: &str = "ring sizes 3";
 /// a free slot's position: far outside any window
 pub const FAR: Vec3 = Vec3::splat(1e9);
 /// crossfade band at each selection box face, in base cells of the stack
 pub const BAND_CELLS: f32 = 2.0;
 /// most stacks (entries.wgsl ring_lo / ring_hi)
 pub const MAX_STACKS: usize = 16;
-/// view-limited entries: frustum dilation in the level's cells (trilinear support, the parents' support and slack)
+/// how far outside the view frustum a cell counts as in view, in the level's cells (trilinear support, the parents'
+/// support and slack)
 const VIEW_MARGIN: f32 = 3.0;
-/// view-limited entries: refit when the view has turned or moved by this many of the level's cells at the window's
-/// edge (VIEW_MARGIN − REFIT_CELLS cells of margin remain: trilinear support and the parents' support)
+/// an entry short of slots refits them when the view has turned or moved by this many of its cells at the window's edge
 const REFIT_CELLS: f32 = 1.0;
-/// the first level of a stack that is never view-limited
+/// the levels of a stack below this one place their cells out of view last
 const ROUND: usize = 2;
-/// The camera's view frustum (view-limited entries).
+/// then an update's new probes trace this part (1/) of the texels they may otherwise
+const FAR_SHARE: u64 = 4;
+/// The camera's view frustum.
 #[derive(Clone, Copy, PartialEq)]
 pub struct View {
     pub eye: Vec3,
@@ -203,6 +203,9 @@ fn rank_cmp(a: (f32, f32), b: (f32, f32)) -> std::cmp::Ordering {
     a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
 }
 
+/// `Turn::class` of what a stack's levels below ROUND have out of view
+const FINE_OUT: u8 = 2;
+
 /// When a chunk of cells is snapped (`RingSet::turn`), the first the least.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Turn {
@@ -231,7 +234,7 @@ impl PartialOrd for Turn {
 const CHUNK: i32 = 8;
 
 /// An entry's snapped cells with their probes, by chunk of CHUNK³ cells: a refit passes by the chunks whose cells all
-/// keep their slots, or all go on without one, so it costs what the view's edge crosses and not the whole window.
+/// have their slots.
 #[derive(Default)]
 struct Known {
     chunks: std::collections::BTreeMap<[i32; 3], Chunk>,
@@ -243,9 +246,6 @@ struct Chunk {
     cells: Vec<(IVec3, Vec3, Vec3)>,
     /// how many of them have a slot
     held: usize,
-    /// a box holding their probes
-    lo: Vec3,
-    hi: Vec3,
 }
 
 impl Known {
@@ -254,9 +254,7 @@ impl Known {
     }
     fn extend(&mut self, cells: impl IntoIterator<Item = (IVec3, Vec3, Vec3)>) {
         for c in cells {
-            let ch = self.chunks.entry(Self::key(c.0)).or_insert_with(|| Chunk { lo: c.1, hi: c.1, ..Default::default() });
-            (ch.lo, ch.hi) = (ch.lo.min(c.1), ch.hi.max(c.1));
-            ch.cells.push(c);
+            self.chunks.entry(Self::key(c.0)).or_default().cells.push(c);
             self.n += 1;
         }
     }
@@ -422,8 +420,6 @@ pub struct Entry {
     lag: f32,
     /// every snapped cell of the window with its probe: slots hold as many as fit, ranked by the view (`fit`)
     known: Known,
-    /// view-limited: slots only for known cells in the dilated frustum
-    limited: bool,
     /// the view of the last fit (None: none yet, or fitted without a view)
     last: Option<View>,
     /// cells that entered the window and are still to be snapped
@@ -517,7 +513,6 @@ impl Entry {
             moving: [false; 3],
             lag: f32::INFINITY,
             known: Known::default(),
-            limited: false,
             last: None,
             pending: Default::default(),
             owed: false,
@@ -549,10 +544,6 @@ impl Entry {
             self.dirty_links.push(k as u32);
         }
         new
-    }
-    #[cfg(test)]
-    fn is_view_limited(&self) -> bool {
-        self.limited
     }
     fn tc(&self, a: IVec3) -> usize {
         let t = a.rem_euclid(self.dims);
@@ -737,7 +728,7 @@ impl RingSet {
     #[cfg(test)]
     pub fn new<S: Surface + ?Sized>(sdf: &S, bounds: &Bounds, cfg: &ProbeConfig, cam: Vec3, k: f32, view: Option<View>) -> Self {
         bevy::tasks::block_on(async {
-            let mut rs = Self::build(sdf, bounds, cfg, cam, k, view, Slots::Estimate(usize::MAX, &SnapMemo::default()), &async || ()).await;
+            let mut rs = Self::build(sdf, bounds, cfg, cam, k, Slots::Estimate(usize::MAX, &SnapMemo::default()), &async || ()).await;
             rs.open(sdf, &async || ()).await;
             rs.place(sdf, cam, view, FirstProbes::default(), || false, &async || ()).await;
             rs
@@ -757,7 +748,6 @@ impl RingSet {
         cfg: &ProbeConfig,
         cam: Vec3,
         k: f32,
-        view: Option<View>,
         over: impl Fn(&RingSet) -> f32,
         pause: &impl AsyncFn(),
     ) -> Self {
@@ -767,7 +757,7 @@ impl RingSet {
         let step = |k1: f32| ((k / k1).log2() * K_STEPS - 1e-3).ceil().max(0.0) as i32;
         let try_n = async |n: i32, cells: usize| {
             let t0 = bevy::platform::time::Instant::now();
-            let rs = Self::build(sdf, bounds, cfg, cam, kn(n), view, Slots::Estimate(cells, &memo), pause).await;
+            let rs = Self::build(sdf, bounds, cfg, cam, kn(n), Slots::Estimate(cells, &memo), pause).await;
             let o = over(&rs);
             println!("probe rings: K {:.1} needs {o:.2} storage bindings ({:.0} ms)", kn(n), t0.elapsed().as_secs_f64() * 1e3);
             (rs, o)
@@ -836,7 +826,6 @@ impl RingSet {
         cfg: &ProbeConfig,
         cam: Vec3,
         k: f32,
-        view: Option<View>,
         over: impl Fn(&RingSet) -> f32,
         sizes: &[u8],
         pause: &impl AsyncFn(),
@@ -847,23 +836,22 @@ impl RingSet {
         if !(k1 >= 1.0 && k1 <= k) {
             return None;
         }
-        let rs = Self::build(sdf, bounds, cfg, cam, k1, view, Slots::Known(slots), pause).await;
+        let rs = Self::build(sdf, bounds, cfg, cam, k1, Slots::Known(slots), pause).await;
         (rs.entries.len() == slots.len() && over(&rs) <= 1.0).then_some(rs)
     }
 
     /// The name of `sizes` for these inputs of `sized`: `geometry` the hash of what `sdf` is made of, `most` the binding
     /// size `over` measures against.
-    pub fn sizes_name(geometry: &blake3::Hash, bounds: &Bounds, cfg: &ProbeConfig, cam: Vec3, k: f32, view: &View, most: f32) -> crate::stored::Name {
+    pub fn sizes_name(geometry: &blake3::Hash, bounds: &Bounds, cfg: &ProbeConfig, cam: Vec3, k: f32, most: f32) -> crate::stored::Name {
         let ProbeConfig { s0, levels, l0, offset, max_ray, volumes } = *cfg;
-        let View { eye, fw, rt, up, tan_h, aspect } = *view;
         let boxes: Vec<f32> = std::iter::once(bounds).chain(volumes).flat_map(|b| [b.min, b.size]).flat_map(|v| v.to_array()).collect();
         let opt = |o: Option<f32>| [o.is_some() as u32 as f32, o.unwrap_or(0.0)];
         crate::stored::Name::new(SIZES)
             .hash(geometry)
             .u32s(&[boxes.len() as u32, levels as u32])
             .f32s(&boxes)
-            .f32s(&[[s0, offset], opt(l0), opt(max_ray), [k, most], [tan_h, aspect]].concat())
-            .f32s(&[cam, eye, fw, rt, up].map(|v| v.to_array()).concat())
+            .f32s(&[[s0, offset], opt(l0), opt(max_ray), [k, most]].concat())
+            .f32s(&cam.to_array())
     }
 
     /// Finds the cells a first camera's placement has to snap (`place`).
@@ -981,7 +969,6 @@ impl RingSet {
         cfg: &ProbeConfig,
         cam: Vec3,
         k: f32,
-        view: Option<View>,
         slots: Slots<'_>,
         pause: &impl AsyncFn(),
     ) -> Self {
@@ -1029,8 +1016,6 @@ impl RingSet {
         let ext = bounds.size.max_element();
         let n_stacks = (0..MAX_STACKS).find(|&j| k * rs.sb(j) >= ext).unwrap_or(MAX_STACKS - 1) + 1;
         rs.boxes.stacks = n_stacks;
-        let view_on = !std::env::var("RING_VIEW").is_ok_and(|v| v == "0");
-        let l0 = cfg.l0.unwrap_or(1.92 * cfg.s0) / cfg.s0;
         for j in 0..n_stacks {
             let sb = rs.sb(j);
             // coverage radius around the camera: the box, its band and a cell of support (level 0); one of its own
@@ -1054,16 +1039,11 @@ impl RingSet {
                     ..Entry::empty(s, grid)
                 };
                 ent.org = rs.want_org(&ent, cam);
-                // view-limited: a fine level whose intervals end inside the selection box (the last stack's top at the
-                // scene diagonal)
-                let limited = view_on && kk < ROUND && (kk + 1 < nls || j + 1 < n_stacks) && l0 * (2f32.powi(kk as i32 + 1) - 1.0) <= k;
                 rs.entries.push(ent);
                 // slots: CAP_FACTOR × the probes of the window, over the part of it inside the scene bounds (a window
-                // starting at the bounds' edge covers more later), and for a view-limited entry the share of those
-                // probes that any view can hold (view_bound); CAP_MIN spare
+                // starting at the bounds' edge covers more later); CAP_MIN spare
                 let e = rs.entries.len() - 1;
                 let ent = &mut rs.entries[e];
-                ent.limited = limited;
                 let (most, memo) = match slots {
                     Slots::Estimate(most, memo) => (most, memo),
                     Slots::Known(caps) => {
@@ -1086,18 +1066,7 @@ impl RingSet {
                 let cells: Vec<IVec3> = near.iter().copied().filter(|&a| picked(a, share)).collect();
                 let found = rs.snap(sdf, e, &cells, memo, pause).await;
                 let ent = &rs.entries[e];
-                let mut fill = found.len() as f32 * near.len() as f32 / cells.len().max(1) as f32 * ent.slot_of.len() as f32 / inside;
-                if let (true, Some(v)) = (limited, view) {
-                    // the eye stays within the lag of the window's centre along its moving axes (then the window
-                    // moves), and goes anywhere along an axis the window spans whole
-                    let c = rs.anchor + (ent.org.as_vec3() + 0.5 * ent.dims.as_vec3()) * s;
-                    let shift = Vec3::from_array(std::array::from_fn(|a| {
-                        if ent.moving[a] { (lag + 0.5) * s } else { 0.5 * ent.dims[a] as f32 * s }
-                    }));
-                    let pts: Vec<Vec3> = found.iter().map(|f| f.1).collect();
-                    let most = view_bound(&v, c, shift.length(), &pts, (VIEW_MARGIN + 1.0) * s);
-                    fill *= most as f32 / found.len().max(1) as f32;
-                }
+                let fill = found.len() as f32 * near.len() as f32 / cells.len().max(1) as f32 * ent.slot_of.len() as f32 / inside;
                 rs.entries[e].set_cap(((fill * CAP_FACTOR) as usize).max(CAP_MIN));
             }
         }
@@ -1253,45 +1222,21 @@ impl RingSet {
         }
     }
 
-    /// Entry e's slots for its known cells, under view `view`. A view-limited entry wants those in the frustum dilated by
-    /// VIEW_MARGIN cells and frees the slots of those more than a cell beyond it; any other entry wants them all. Wanted
-    /// cells take free slots, those ranked first (`rank`) first; with none free, a cell takes the slot of the resident
-    /// ranked last, if that ranks after it. An evicted cell stays known, so it takes a slot back once it ranks high
-    /// enough again; a point whose cell has no probe reads the coarser levels (lookup.wgsl `coarser`).
+    /// Entry e's slots for its known cells, under view `view`: the cells without one take free slots, those ranked first
+    /// (`rank`) first; with none free, a cell takes the slot of the resident ranked last, if that ranks after it. An
+    /// evicted cell stays known, so it takes a slot back once it ranks high enough again; a point whose cell has no
+    /// probe reads the coarser levels (lookup.wgsl `coarser`).
     async fn fit(&mut self, e: usize, view: Option<View>, io: &mut Io) {
         let px = io.probe_texels(e);
         let en = &mut self.entries[e];
-        let s = en.s;
-        let (add, keep) = (VIEW_MARGIN * s, (VIEW_MARGIN + 1.0) * s);
         en.last = view;
         en.owed = false;
-        let v = view.filter(|_| en.limited);
-        // the wanted cells without a slot, by chunk (each chunk's in the order they were snapped), ranked first to last
-        // when they don't all fit (a stable sort)
+        // the cells without a slot, by chunk (each chunk's in the order they were snapped), ranked first to last when
+        // they don't all fit (a stable sort)
         let mut want: Vec<(IVec3, Vec3, Vec3)> = vec![];
-        let mut leave: Vec<usize> = vec![];
-        let keys: Vec<[i32; 3]> = en.known.chunks.keys().copied().collect();
-        for key in keys {
+        for c in self.entries[e].known.chunks.values().filter(|c| c.held < c.cells.len()) {
             io.pace.tick().await;
-            let en = &self.entries[e];
-            let c = &en.known.chunks[&key];
-            // the chunk's probes lie within r of the middle of their box, and so do their distances outside the view
-            let (d, r) = v.map_or((f32::NEG_INFINITY, 0.0), |v| (v.outside(0.5 * (c.lo + c.hi)), 0.5 * c.lo.distance(c.hi) + 1e-3 * s));
-            if (c.held == c.cells.len() && d + r <= keep) || (c.held == 0 && d - r > add) {
-                continue;
-            }
-            for &w in &c.cells {
-                let (k, d) = (en.slot_at(w.0), v.map_or(f32::NEG_INFINITY, |v| v.outside(w.1)));
-                if k >= 0 && d > keep {
-                    leave.push(k as usize);
-                } else if k < 0 && d <= add {
-                    want.push(w);
-                }
-            }
-            for k in leave.drain(..) {
-                self.room(0, io).await;
-                self.free_slot(e, k);
-            }
+            want.extend(c.cells.iter().filter(|w| self.entries[e].slot_at(w.0) < 0));
         }
         if want.len() > self.entries[e].n_free {
             want.sort_by(|a, b| rank_cmp(rank(view, a.1), rank(view, b.1)));
@@ -1338,11 +1283,10 @@ impl RingSet {
     }
 
     /// How far entry e's slots are behind view v, in cells: how much the view turned or moved at the window's edge since
-    /// their last fit. 0 for an entry whose slots don't depend on it: not view-limited, and with a slot for every cell
-    /// it holds (short of slots, their ranks pick which cells have one).
+    /// their last fit. 0 for an entry whose slots don't depend on it: with one for every cell it holds.
     fn behind(&self, e: usize, v: View) -> f32 {
         let en = &self.entries[e];
-        if !en.limited && en.known.n <= en.cap() {
+        if en.known.n <= en.cap() {
             return 0.0;
         }
         let Some(last) = en.last.filter(|l| v.tan_h == l.tan_h && v.aspect == l.aspect) else { return f32::INFINITY };
@@ -1457,7 +1401,7 @@ impl RingSet {
     }
 
     /// A chunk's turn to be snapped (lower first), for a camera and view: first what the view reads, then what lies out of
-    /// it, then what no lookup reads there, last what gets no slots there; among those the cells that look biggest beside
+    /// it, there a stack's levels below ROUND after the others, last what no lookup reads there; among those the cells that look biggest beside
     /// what the resolution there wants, then the nearest. A point reads the finest stack whose box holds it, and past that
     /// only the stacks' tops (lookup.wgsl `ring_pick`, `coarser`), and wants spacing `Boxes::k` lets it (viewer::PROBE_PX).
     fn turn(&self, e: usize, key: [i32; 3], cam: Vec3, view: Option<View>) -> Turn {
@@ -1473,7 +1417,7 @@ impl RingSet {
             let m = band + half + 2.0 * en.s;
             (c - lo).min(hi - c).min_element() > m
         };
-        let class = if en.limited && out { 3 } else if unread { 2 } else { out as u8 };
+        let class = if unread { 3 } else if out && k < ROUND { FINE_OUT } else { out as u8 };
         let d = (c.distance(cam) - r).max(0.0);
         Turn { class, size: en.s / b.s0.max(d / b.k), d }
     }
@@ -1490,6 +1434,7 @@ impl RingSet {
         let mut opened = 0;
         let mut todo = std::collections::BinaryHeap::new();
         let mut class = 0;
+        let texels = io.texels;
         loop {
             while let Some(&e) = order.get(opened) {
                 let biggest = Turn { class: 0, size: self.entries[e].s / self.s0, d: 0.0 };
@@ -1521,6 +1466,8 @@ impl RingSet {
                 break;
             }
             class = next.unwrap_or(class);
+            // (out of view, the finest levels' new probes leave the frame's work to what is in view)
+            io.texels = if class < FINE_OUT { texels } else { texels / FAR_SHARE };
             let mut take = |entries: &mut [Entry], most: usize| {
                 let mut work: std::collections::BTreeMap<usize, Vec<IVec3>> = Default::default();
                 for _ in 0..most {
@@ -1647,16 +1594,11 @@ impl RingSet {
         found
     }
 
-    /// Entry e takes in snapped cells: a slot for each that its last fit's view wants, while there are free ones.
+    /// Entry e takes in snapped cells: a slot for each, while there are free ones.
     async fn take_in(&mut self, e: usize, found: Vec<(IVec3, Vec3, Vec3)>, io: &mut Io) {
         let px = io.probe_texels(e);
-        let en = &mut self.entries[e];
-        let (v, add) = (en.last.filter(|_| en.limited), VIEW_MARGIN * en.s);
-        en.known.extend(found.iter().copied());
+        self.entries[e].known.extend(found.iter().copied());
         for w in found {
-            if v.is_some_and(|v| v.outside(w.1) > add) {
-                continue;
-            }
             if self.entries[e].n_free == 0 {
                 self.entries[e].owed = true;
                 continue;
@@ -1975,41 +1917,6 @@ pub fn parent_entry(e: usize, nls: usize, n: usize) -> Option<usize> {
     (p < n).then_some(p)
 }
 
-/// The most of the probes at `pts` that a view-limited entry holds at once, for any view direction and any eye within
-/// `shift` of `eye`: refit keeps the probes within `keep` of the view frustum (View::outside, the distance past its
-/// planes). Pushing the planes out by `keep` gives the frustum with its apex moved back along the axis by
-/// keep · max(√(1+τ²)/τ) over the half-angle tangents τ, which lies inside the circular cone with the half-angle of
-/// the frustum's diagonal from that apex; moving the eye adds `shift`. So a view holds at most the probes within that
-/// distance of such a cone from `eye`. The cones of N directions spread over the sphere (a Fibonacci lattice),
-/// widened by more than the angle from any direction to the nearest of them, contain the cone of every direction.
-fn view_bound(v: &View, eye: Vec3, shift: f32, pts: &[Vec3], keep: f32) -> usize {
-    const N: usize = 256;
-    let (tx, ty) = (v.tan_h * v.aspect, v.tan_h);
-    let m = keep * ((1.0 + tx * tx).sqrt() / tx).max((1.0 + ty * ty).sqrt() / ty) + shift;
-    // the farthest any direction lies from its nearest lattice direction is about 0.76 √(4π/N)
-    let alpha = tx.hypot(ty).atan() + (4.0 * std::f32::consts::PI / N as f32).sqrt();
-    // a probe at distance l and angle β off the axis lies within m of the cone when l ≤ m or β ≤ alpha + asin(m / l)
-    let probes: Vec<(Vec3, f32)> = pts
-        .iter()
-        .map(|&p| {
-            let l = p.distance(eye);
-            let a = if l <= m { std::f32::consts::PI } else { alpha + (m / l).asin() };
-            ((p - eye).normalize_or_zero(), if a >= std::f32::consts::PI { -2.0 } else { a.cos() })
-        })
-        .collect();
-    let golden = std::f32::consts::PI * (3.0 - 5f32.sqrt());
-    (0..N)
-        .into_par_iter()
-        .map(|i| {
-            let y = 1.0 - 2.0 * (i as f32 + 0.5) / N as f32;
-            let r = (1.0 - y * y).sqrt();
-            let d = Vec3::new(r * (golden * i as f32).cos(), y, r * (golden * i as f32).sin());
-            probes.iter().filter(|(u, c)| u.dot(d) >= *c).count()
-        })
-        .max()
-        .unwrap_or(0)
-}
-
 /// RingSet::sized: the K whose bytes would be 0.97 of the most allowed, from K k1 with bytes `o` over it, the bytes
 /// growing as K^p (p measured from the `last` such pair)
 fn shrink(last: &mut Option<(f32, f32)>, p: &mut f32, k1: f32, o: f32) -> f32 {
@@ -2078,6 +1985,29 @@ mod tests {
 
     fn track<S: Surface + ?Sized>(rs: &mut RingSet, sdf: &S, cam: Vec3, view: Option<View>) {
         assert!(bevy::tasks::block_on(rs.track(sdf, cam, view, &mut Io::alone())));
+    }
+
+    /// A camera at `eye` looking along `fw`.
+    fn looking(eye: Vec3, fw: Vec3) -> View {
+        let fw = fw.normalize();
+        let rt = fw.cross(Vec3::Y).normalize();
+        View { eye, fw, rt, up: rt.cross(fw), tan_h: 0.5, aspect: 1.6 }
+    }
+
+    /// The cells that have a slot.
+    fn cells(e: &Entry) -> Vec<[i32; 3]> {
+        let mut v: Vec<[i32; 3]> = e.cell_of.iter().flatten().map(|c| c.to_array()).collect();
+        v.sort();
+        v
+    }
+
+    /// Each chunk's count of cells with a slot, and the cells' count, are what they count.
+    fn check_counts(rs: &RingSet) {
+        for en in &rs.entries {
+            assert_eq!(en.known.n, en.known.chunks.values().map(|c| c.cells.len()).sum::<usize>());
+            assert!(en.known.chunks.values().all(|c| c.held == c.cells.iter().filter(|w| en.slot_at(w.0) >= 0).count()));
+            assert_eq!(en.count(), en.known.chunks.values().map(|c| c.held).sum::<usize>());
+        }
     }
 
     /// What the frame holds of the rings: per entry its window's origin, its slots (position, normal), index and links.
@@ -2185,8 +2115,8 @@ mod tests {
         let most = 4e6;
         let over = |r: &RingSet| crate::solver::ring_binding_bytes(r).iter().map(|b| b.1 as f32 / most).fold(0.0, f32::max);
         let none = async || ();
-        let sizes = |b: &[u8]| bevy::tasks::block_on(RingSet::of_sizes(&*sdf, &bounds, &cfg, v.eye, 64.0, Some(v), over, b, &none));
-        let mut found = bevy::tasks::block_on(RingSet::sized(&*sdf, &bounds, &cfg, v.eye, 64.0, Some(v), over, &none));
+        let sizes = |b: &[u8]| bevy::tasks::block_on(RingSet::of_sizes(&*sdf, &bounds, &cfg, v.eye, 64.0, over, b, &none));
+        let mut found = bevy::tasks::block_on(RingSet::sized(&*sdf, &bounds, &cfg, v.eye, 64.0, over, &none));
         assert!(found.k < 64.0 && found.k > 8.0, "K {}: no search", found.k);
         let bytes = found.sizes();
         let mut stored = sizes(&bytes).unwrap();
@@ -2199,7 +2129,7 @@ mod tests {
             });
         }
         assert!(Mirror::of(&found) == Mirror::of(&stored));
-        assert!(found.entries.iter().zip(&stored.entries).all(|(a, b)| a.is_view_limited() == b.is_view_limited() && a.dims == b.dims));
+        assert!(found.entries.iter().zip(&stored.entries).all(|(a, b)| a.dims == b.dims));
         for bad in [&bytes[..bytes.len() - 4], &bytes[..4], &[], &[bytes.clone(), vec![1, 0, 0, 0]].concat()] {
             assert!(sizes(bad).is_none());
         }
@@ -2207,23 +2137,21 @@ mod tests {
         assert_eq!(got, "e6077ebfd8e33b43", "the search's result changed: change SIZES and this hash to {got}");
 
         let g = blake3::hash(b"geometry");
-        let name = |g, b: &Bounds, c: &ProbeConfig, k, v: &View, most| RingSet::sizes_name(g, b, c, v.eye, k, v, most).finish();
-        let base = name(&g, &bounds, &cfg, 64.0, &v, most);
-        assert_eq!(base, name(&g, &bounds, &cfg, 64.0, &v, most));
+        let name = |g, b: &Bounds, c: &ProbeConfig, k, cam, most| RingSet::sizes_name(g, b, c, cam, k, most).finish();
+        let base = name(&g, &bounds, &cfg, 64.0, v.eye, most);
+        assert_eq!(base, name(&g, &bounds, &cfg, 64.0, v.eye, most));
         for other in [
-            name(&blake3::hash(b"other"), &bounds, &cfg, 64.0, &v, most),
-            name(&g, &Bounds { size: bounds.size + 0.1, ..bounds }, &cfg, 64.0, &v, most),
-            name(&g, &bounds, &ProbeConfig { s0: 0.26, ..cfg }, 64.0, &v, most),
-            name(&g, &bounds, &ProbeConfig { levels: 4, ..cfg }, 64.0, &v, most),
-            name(&g, &bounds, &ProbeConfig { l0: Some(0.5), ..cfg }, 64.0, &v, most),
-            name(&g, &bounds, &ProbeConfig { max_ray: Some(0.5), ..cfg }, 64.0, &v, most),
-            name(&g, &bounds, &ProbeConfig { offset: 0.03, ..cfg }, 64.0, &v, most),
-            name(&g, &bounds, &ProbeConfig { volumes: &[Bounds { min: Vec3::ZERO, size: Vec3::ONE }], ..cfg }, 64.0, &v, most),
-            name(&g, &bounds, &cfg, 63.0, &v, most),
-            name(&g, &bounds, &cfg, 64.0, &View { eye: v.eye + 0.01, ..v }, most),
-            name(&g, &bounds, &cfg, 64.0, &View { fw: Vec3::NEG_X, ..v }, most),
-            name(&g, &bounds, &cfg, 64.0, &View { tan_h: 0.51, ..v }, most),
-            name(&g, &bounds, &cfg, 64.0, &v, 5e6),
+            name(&blake3::hash(b"other"), &bounds, &cfg, 64.0, v.eye, most),
+            name(&g, &Bounds { size: bounds.size + 0.1, ..bounds }, &cfg, 64.0, v.eye, most),
+            name(&g, &bounds, &ProbeConfig { s0: 0.26, ..cfg }, 64.0, v.eye, most),
+            name(&g, &bounds, &ProbeConfig { levels: 4, ..cfg }, 64.0, v.eye, most),
+            name(&g, &bounds, &ProbeConfig { l0: Some(0.5), ..cfg }, 64.0, v.eye, most),
+            name(&g, &bounds, &ProbeConfig { max_ray: Some(0.5), ..cfg }, 64.0, v.eye, most),
+            name(&g, &bounds, &ProbeConfig { offset: 0.03, ..cfg }, 64.0, v.eye, most),
+            name(&g, &bounds, &ProbeConfig { volumes: &[Bounds { min: Vec3::ZERO, size: Vec3::ONE }], ..cfg }, 64.0, v.eye, most),
+            name(&g, &bounds, &cfg, 63.0, v.eye, most),
+            name(&g, &bounds, &cfg, 64.0, v.eye + 0.01, most),
+            name(&g, &bounds, &cfg, 64.0, v.eye, 5e6),
         ] {
             assert_ne!(base, other);
         }
@@ -2240,7 +2168,7 @@ mod tests {
         let none = async || ();
         let open = || {
             bevy::tasks::block_on(async {
-                let mut rs = RingSet::build(&*sdf, &bounds, &cfg, v.eye, 32.0, Some(v), Slots::Estimate(usize::MAX, &SnapMemo::default()), &none).await;
+                let mut rs = RingSet::build(&*sdf, &bounds, &cfg, v.eye, 32.0, Slots::Estimate(usize::MAX, &SnapMemo::default()), &none).await;
                 rs.open(&*sdf, &none).await;
                 rs
             })
@@ -2259,7 +2187,7 @@ mod tests {
         }
         let got = blake3::hash(&bytes).to_hex()[..16].to_string();
         assert_eq!(got, "0712526960a75ebc", "the first probes changed: change FIRST and this hash to {got}");
-        let name = |most| RingSet::first_name(&RingSet::sizes_name(&blake3::hash(b"geometry"), &bounds, &cfg, v.eye, 32.0, &v, most)).finish();
+        let name = |most| RingSet::first_name(&RingSet::sizes_name(&blake3::hash(b"geometry"), &bounds, &cfg, v.eye, 32.0, most)).finish();
         assert_ne!(name(4e6), name(5e6));
     }
 
@@ -2286,31 +2214,23 @@ mod tests {
         }
     }
 
-    /// A view-limited entry holds the snapped cells in its dilated frustum: after turning and moving, every cell of a
-    /// fresh placement for that view (and no probe more than a cell past its margin: the hysteresis), so every in-view
-    /// cell of a fresh omnidirectional placement.
+    /// Turning changes nothing while there are slots for all: every entry holds the probes all round the camera, those of
+    /// a fresh placement, whatever the views on the way.
     #[test]
-    fn view_limited_entries_follow_the_frustum() {
+    fn a_turn_keeps_every_probe() {
         let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| (p.y - 0.3).min(Vec3::new(p.x - 5.0, p.y - 0.5, p.z - 5.0).length() - 0.4));
         let bounds = Bounds { min: Vec3::ZERO, size: Vec3::new(40.0, 4.0, 40.0) };
         let cfg = ProbeConfig { s0: 0.25, levels: 3, ..Default::default() };
-        let view = |eye: Vec3, fw: Vec3| {
-            let rt = fw.cross(Vec3::Y).normalize();
-            View { eye, fw, rt, up: rt.cross(fw), tan_h: 0.5, aspect: 1.6 }
-        };
-        let v0 = view(Vec3::new(5.0, 1.0, 5.0), Vec3::X);
-        let v1 = view(Vec3::new(9.0, 1.0, 13.0), Vec3::new(-0.6, -0.2, -0.77).normalize());
+        let v0 = looking(Vec3::new(5.0, 1.0, 5.0), Vec3::X);
+        let v1 = looking(Vec3::new(9.0, 1.0, 13.0), Vec3::new(-0.6, -0.2, -0.77));
         let mut rs = RingSet::new(&*sdf, &bounds, &cfg, v0.eye, 32.0, Some(v0));
-        assert!(rs.entries.iter().any(|e| e.is_view_limited()));
-        for v in [view(v0.eye, Vec3::Z), view(v0.eye, Vec3::NEG_X), v1] {
-            track(&mut rs, &*sdf, v.eye, Some(v));
+        let at = Mirror::of(&rs);
+        for fw in [Vec3::Z, Vec3::NEG_X] {
+            track(&mut rs, &*sdf, v0.eye, Some(looking(v0.eye, fw)));
+            assert!(at == Mirror::of(&rs));
         }
-        // each chunk's count of cells with a slot, and the cells' count, are what they count
-        for en in &rs.entries {
-            assert_eq!(en.known.n, en.known.chunks.values().map(|c| c.cells.len()).sum::<usize>());
-            assert!(en.known.chunks.values().all(|c| c.held == c.cells.iter().filter(|w| en.slot_at(w.0) >= 0).count()));
-            assert_eq!(en.count(), en.known.chunks.values().map(|c| c.held).sum::<usize>());
-        }
+        track(&mut rs, &*sdf, v1.eye, Some(v1));
+        check_counts(&rs);
         // the links kept up slot by slot match a full relink
         let kept: Vec<Vec<ParentLink>> = rs.entries.iter().map(|e| e.links.clone()).collect();
         for e in 0..rs.entries.len() {
@@ -2319,49 +2239,58 @@ mod tests {
                 && kept[e] == rs.entries[e].links;
             assert!(same, "entry {e}: incremental links differ from a full relink");
         }
-        let fresh = RingSet::new(&*sdf, &bounds, &cfg, v1.eye, 32.0, Some(v1));
-        let omni = RingSet::new(&*sdf, &bounds, &cfg, v1.eye, 32.0, None);
-        let set = |e: &Entry| {
-            let mut v: Vec<[i32; 3]> = e.cell_of.iter().flatten().map(|c| c.to_array()).collect();
-            v.sort();
-            v
-        };
-        for ((a, b), o) in rs.entries.iter().zip(&fresh.entries).zip(&omni.entries) {
-            let (sa, so) = (set(a), set(o));
-            assert!(set(b).iter().all(|c| sa.binary_search(c).is_ok()));
-            if a.is_view_limited() {
-                let keep = (VIEW_MARGIN + 1.0) * a.s;
-                assert!(a.cell_of.iter().zip(&a.pos).all(|(c, &p)| c.is_none() || v1.outside(p) <= keep));
-            }
-            if a.is_view_limited() {
-                let s = a.s;
-                let inview = |c: &[i32; 3]| v1.outside(rs.anchor + (IVec3::from_array(*c).as_vec3() + 0.5) * s) <= 0.0;
-                assert!(so.iter().filter(|c| inview(c)).all(|c| sa.binary_search(c).is_ok()));
-                assert!(sa.len() < so.len());
-            } else {
-                assert_eq!(sa, so);
-            }
+        let fresh = RingSet::new(&*sdf, &bounds, &cfg, v1.eye, 32.0, None);
+        for (a, b) in rs.entries.iter().zip(&fresh.entries) {
+            assert_eq!(cells(a), cells(b));
         }
     }
 
-    /// A view that turns away and back gives the cells it takes back the slots they held, with the same probes (their
+    /// An entry with fewer slots than cells gives them to the cells in view, and as it turns takes them from those
+    /// farthest outside the view: a cell in view waits only where every slot is held in view.
+    #[test]
+    fn a_full_entry_serves_the_view_first() {
+        let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| p.y - 0.3);
+        let bounds = Bounds { min: Vec3::ZERO, size: Vec3::new(40.0, 4.0, 40.0) };
+        let cfg = ProbeConfig { s0: 0.25, levels: 3, ..Default::default() };
+        let v0 = looking(Vec3::new(20.0, 1.0, 20.0), Vec3::X);
+        let whole = RingSet::new(&*sdf, &bounds, &cfg, v0.eye, 32.0, None);
+        let n = whole.entries[0].count();
+        let caps: Vec<u32> = whole.entries.iter().enumerate().map(|(e, en)| if e == 0 { n / 2 } else { en.cap() } as u32).collect();
+        let none = async || ();
+        let mut rs = bevy::tasks::block_on(async {
+            let mut rs = RingSet::build(&*sdf, &bounds, &cfg, v0.eye, 32.0, Slots::Known(&caps), &none).await;
+            rs.open(&*sdf, &none).await;
+            rs.place(&*sdf, v0.eye, Some(v0), FirstProbes::default(), || false, &none).await;
+            rs
+        });
+        for fw in [Vec3::X, Vec3::Z, Vec3::new(-1.0, 0.0, 0.2), Vec3::X] {
+            let v = looking(v0.eye, fw);
+            track(&mut rs, &*sdf, v.eye, Some(v));
+            check_counts(&rs);
+            let en = &rs.entries[0];
+            assert_eq!(en.count(), n / 2, "the slots stay in use");
+            type Cell = (IVec3, Vec3, Vec3);
+            let (held, out): (Vec<&Cell>, Vec<&Cell>) = en.known.chunks.values().flat_map(|c| &c.cells).partition(|w| en.slot_at(w.0) >= 0);
+            let last = held.iter().map(|w| rank(Some(v), w.1)).max_by(|a, b| rank_cmp(*a, *b)).unwrap();
+            assert!(out.iter().all(|w| rank_cmp(rank(Some(v), w.1), last) != std::cmp::Ordering::Less));
+            assert!(last.0 > 0.0 && out.iter().all(|w| v.outside(w.1) > 0.0), "every cell in view has a slot");
+        }
+    }
+
+    /// A window that moves away and back gives the cells it takes back the slots they held, with the same probes (their
     /// light visibility words on the GPU are that probe's: ring_reset.wgsl keeps them).
     #[test]
     fn cells_taken_back_keep_their_slots() {
         let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| (p.y - 0.3).min(Vec3::new(p.x - 5.0, p.y - 0.5, p.z - 5.0).length() - 0.4));
         let bounds = Bounds { min: Vec3::ZERO, size: Vec3::new(40.0, 4.0, 40.0) };
         let cfg = ProbeConfig { s0: 0.25, levels: 3, ..Default::default() };
-        let view = |eye: Vec3, fw: Vec3| {
-            let rt = fw.cross(Vec3::Y).normalize();
-            View { eye, fw, rt, up: rt.cross(fw), tan_h: 0.5, aspect: 1.6 }
-        };
-        let v0 = view(Vec3::new(5.0, 1.0, 5.0), Vec3::X);
+        let v0 = looking(Vec3::new(20.0, 1.0, 20.0), Vec3::X);
         let rs = RingSet::new(&*sdf, &bounds, &cfg, v0.eye, 32.0, Some(v0));
         // per slot the probe the GPU's data is for: the last one an update put there
         let mut held = Mirror::of(&rs);
         let mut job = RingJob::on(Job::sliced(), rs, Geometry::field(sdf), vec![], None);
         let mut back = 0;
-        for v in [view(v0.eye, Vec3::NEG_X), v0] {
+        for v in [looking(v0.eye + 1.5 * Vec3::X, Vec3::X), v0] {
             for en in job.settle(v.eye, Some(v), 1 << 20).iter().flat_map(|u| &u.entries) {
                 for &(k, p, n) in en.slots.iter().filter(|s| s.1 != FAR) {
                     let was = std::mem::replace(&mut held.0[en.e].1[k as usize], (p, n));
@@ -2466,8 +2395,8 @@ mod tests {
         assert!(turn(2, near) < turn(1, near) && turn(1, near) < turn(0, near) && turn(0, near) < turn(0, far));
         // (the second stack is read from 8 m on)
         assert!(turn(3, eye + 14.0 * Vec3::X) < turn(2, behind) && turn(2, behind) < turn(3, near));
-        // level 0 has no slots behind the eye
-        assert!(turn(3, near) < turn(0, behind));
+        // a stack's finest levels behind the eye come between
+        assert!(turn(2, behind) < turn(0, behind) && turn(0, behind) < turn(3, near));
         // a stack's top level is read past it, wherever it is
         assert_eq!(turn(5, near).class, 0);
     }
@@ -2579,12 +2508,7 @@ mod tests {
             assert!(done >= 5);
             assert!(helped == alone, "with every {lost}th job lost and {until} answered");
             let (live, _) = run(Some((lost, until)), true);
-            // (of the cells up to one farther out than a view takes in, those stay whose slots an earlier view gave them: `fit`)
-            let kept = |at: &[Vec<Vec<([u32; 3], Vec<([u32; 3], u32)>)>>]| -> Vec<Vec<Vec<[u32; 3]>>> {
-                let near = |v: View, e: usize, p: [u32; 3]| v.outside(Vec3::from_array(p.map(f32::from_bits))) <= VIEW_MARGIN * cfg.s0 * 2f32.powi((e / 3 + e % 3) as i32);
-                at.iter().zip(path).map(|(c, v)| c.iter().enumerate().map(|(e, l)| l.iter().map(|p| p.0).filter(|&p| near(v, e, p)).collect()).collect()).collect()
-            };
-            assert!(kept(&live) == kept(&alone), "with cameras on the way, every {lost}th job lost and {until} answered");
+            assert!(live == alone, "with cameras on the way, every {lost}th job lost and {until} answered");
         }
     }
 

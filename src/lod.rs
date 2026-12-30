@@ -3,7 +3,8 @@
 //! level-(i-1) probe (merging always reads fresh parents). Probes are bucketed into 8³-cell chunks per level so an
 //! active set costs ~ the active probes, and it is recomputed only when the camera moved > s0/4.
 //! Scheduling: every active probe updates at one pace, by the sweep (`Sweep`): the 16 directions of the level-0 map one
-//! after the other, and for each the texels inside it of every active probe, coarse levels to fine. Probes newly active
+//! after the other, and for each the texels inside it of every active probe, coarse levels to fine; the probes of a stack's
+//! two finest levels that nothing visible reads take part in one sweep of four (IDLE_SWEEPS). Probes newly active
 //! wait for the budget like probes needed again.
 //! Contribution (`lodVis`): shaders stamp every probe they read for a visible pixel ("direct"), and every probe
 //! read at the hits of a direct probe ("bounce": one bounce deep, so the marks don't spread through all connected
@@ -75,6 +76,10 @@ const NEAR_IDLE: u32 = 8;
 /// The most of a frame's work the texels moving objects reach take (num, den); the least of the rest the sweep keeps
 const MOVED_SHARE: (u64, u64) = (3, 8);
 const SWEEP_SHARE: (u64, u64) = (3, 4);
+/// A level below IDLE_LEVELS updates the probes that nothing visible reads in one sweep of this many: a pixel or a hit that
+/// comes to read one has it updated whole (`LodGrid::pend`), so what they hold only bridges the frames until then.
+const IDLE_SWEEPS: u8 = 4;
+const IDLE_LEVELS: usize = 2;
 /// Slices per probe of an r × r map (level i: r = 4·2^i): at most SLICE texels each, and at least r/4 = 2^i, so a slice is no
 /// more than 4 of the sweep's directions wide at any level.
 pub fn units_per_probe(r: u32) -> u32 {
@@ -143,6 +148,8 @@ pub struct LodGrid {
     /// frames of the newest (apply_marks); and whether the probe counted as needed last frame
     seen: Vec<u8>,
     was_need: Vec<bool>,
+    /// how many active probes have no stamp in `seen`
+    n_unseen: usize,
     /// slices per probe
     upl: u32,
     /// per probe the newest stamp read back when its light was last found changed, and the LOD frame + 1 its near field
@@ -394,6 +401,10 @@ impl LodGrid {
         x + self.cd[0] * (y + self.cd[1] * z)
     }
 
+    fn count_unseen(&mut self) {
+        self.n_unseen = self.act[..self.n_act].iter().filter(|&&k| self.seen[k as usize] == 0).count();
+    }
+
     /// Moves probe k to the chunk of its position, or out of the chunks if its slot is free (at rings::FAR).
     fn place(&mut self, k: usize) {
         let [c, i] = std::mem::replace(&mut self.at[k], NO_CHUNK);
@@ -427,7 +438,8 @@ pub const DIRS: u32 = 16;
 const SWEEP_DIRS: usize = (DIRS / LATENCY) as usize;
 
 /// The updates every active probe gets, in one sweep after another: one direction of the level-0 map after the other, and
-/// for each the texels inside it of every active probe, the entries in the order they merge, coarse to fine. So the light a
+/// for each the texels inside it of every active probe (of the fine ones that nothing visible reads, a part: IDLE_SWEEPS), the entries in
+/// the order they merge, coarse to fine. So the light a
 /// coarse ray finds reaches the finest level with the same step, and a bounce takes about half a sweep, however many levels
 /// it passes. A frame goes on from here as far as its work reaches.
 #[derive(Clone, Copy, Default)]
@@ -436,6 +448,13 @@ struct Sweep {
     dir: u32,
     at: usize,
     k: usize,
+    /// sweeps so far
+    n: u8,
+}
+
+/// Whether a probe that nothing visible reads runs in sweep `n`, by its phase: of every 2³ cells two in each.
+fn idle_turn(phase: u8, n: u8) -> bool {
+    (phase >> 4) % IDLE_SWEEPS == n % IDLE_SWEEPS
 }
 
 pub struct Lod {
@@ -549,6 +568,7 @@ impl Lod {
                     refs: vec![0; n],
                     seen: vec![0; n],
                     was_need: vec![true; n],
+                    n_unseen: 0,
                     upl,
                     chg: vec![0; n],
                     near_at: vec![0; n],
@@ -675,8 +695,11 @@ impl Lod {
         let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let mut near: Vec<&MovedPose> = vec![];
-        for g in &mut self.grids {
+        let (nls, marked) = (self.nls, self.ref_stamp > 0 && !self.all_need);
+        for (i, g) in self.grids.iter_mut().enumerate() {
             let Some(sh) = &g.shell else { continue };
+            // (a fine probe that nothing visible reads waits for the sweep, or until something does)
+            let idle = i % nls < IDLE_LEVELS && marked;
             let words = g.owed.words;
             let all = u64::MAX >> (words as u32 * 64 - g.sub_pp);
             // chunks within reach of any sphere from the rays' ends (probes lie within their cells), each scanned once
@@ -714,7 +737,7 @@ impl Lod {
                                 pace.tick().await;
                             }
                             let k = k as usize;
-                            if g.act_stamp[k] != epoch {
+                            if g.act_stamp[k] != epoch || idle && g.seen[k] == 0 {
                                 continue;
                             }
                             // A sub-unit still waiting from an earlier move traces with the objects where they are then:
@@ -828,6 +851,7 @@ impl Lod {
                 }
             }
             g.n_act = n;
+            g.count_unseen();
         }
     }
 
@@ -899,6 +923,7 @@ impl Lod {
                     heat(&mut g.hot, &mut g.is_hot, k as u32);
                 }
             }
+            g.count_unseen();
         }
     }
 
@@ -1109,7 +1134,9 @@ impl Lod {
         }
         // the sweep keeps SWEEP_SHARE of what is left here from the kinds after this one, as far as it can use it: it
         // takes LATENCY frames at least
-        let whole: u64 = self.grids.iter().map(|g| g.n_act as u64 * (g.upl * g.ut) as u64).sum();
+        let idle = |i: usize| i % nls < IDLE_LEVELS && !all_need;
+        let skipped = |i: usize, g: &LodGrid| if idle(i) { g.n_unseen - g.n_unseen / IDLE_SWEEPS as usize } else { 0 };
+        let whole: u64 = self.grids.iter().enumerate().map(|(i, g)| (g.n_act - skipped(i, g)) as u64 * (g.upl * g.ut) as u64).sum();
         let kept = whole.div_ceil(LATENCY as u64).min(share(cap.saturating_sub(used), SWEEP_SHARE.0, SWEEP_SHARE.1));
         let dem: Vec<u64> = (0..n).map(|i| (self.wake_dem[i] as u64).min(self.grids[i].pos.len() as u64 * self.grids[i].upl as u64)).collect();
         let want: u64 = (0..n).map(|i| dem[i] * self.grids[i].ut as u64).sum();
@@ -1157,7 +1184,7 @@ impl Lod {
                 if passed % STEP == 0 {
                     pace.tick().await;
                 }
-                if g.act_stamp[k] != epoch {
+                if g.act_stamp[k] != epoch || idle(i) && g.seen[k] == 0 && !idle_turn(g.phase[k], sw.n) {
                     continue;
                 }
                 let flags = (need_of(g.seen[k]).0 as u32) << 1;
@@ -1178,6 +1205,7 @@ impl Lod {
             if sw.at == n {
                 sw.at = 0;
                 sw.dir = (sw.dir + 1) % DIRS;
+                sw.n = sw.n.wrapping_add((sw.dir == 0) as u8);
             }
         }
         used += spent;
@@ -1794,6 +1822,45 @@ pub mod tests {
         for (g, ran) in lod.grids.iter().zip(&ran) {
             assert!(g.act[..g.n_act].iter().flat_map(|&k| k * DIRS..(k + 1) * DIRS).all(|u| ran[u as usize] > 1), "{ran:?}");
         }
+    }
+
+    /// Of a fine level, a sweep passes a quarter of the probes that nothing visible reads, another each time, and moving
+    /// objects don't list them; those read, and the coarser levels, run in every one.
+    #[test]
+    fn unread_fine_probes_run_in_one_sweep_of_four() {
+        let p: Vec<[f32; 4]> = (0..64).map(|k| [(k % 4) as f32 + 0.5, (k / 4 % 4) as f32 + 0.5, (k / 16) as f32 + 0.5, 1.0].map(|v| v * 0.1)).collect();
+        let level = |s| (s, p.as_slice(), [4usize; 3], units_per_probe(4));
+        let mut lod = Lod::new(&[level(0.1), level(0.1), level(0.1)], &[None, None, None], &[[0.0; 3]; 3], &[None; 3], 3);
+        lod.set_shells(&[(0.0, 0.2, 4); 3]);
+        now(lod.update_active([0.0; 3], 10.0, &Pace::free()));
+        let bases = [0, 64, 128];
+        now(lod.schedule(true, &bases, None, &Pace::free()));
+        // every eighth probe of the finest level is read
+        let mut marks = vec![0u32; mark_words(192) as usize + 3];
+        (0..64).step_by(8).for_each(|k| marks[k / 16] |= 1 << (2 * (k % 16)));
+        marks[mark_words(192) as usize - 1] = 1;
+        now(lod.apply_marks(&marks, &bases, 192, &Pace::free()));
+        now(lod.schedule(true, &bases, None, &Pace::free()));
+        assert_eq!(lod.grids.iter().map(|g| g.n_unseen).collect::<Vec<_>>(), [56, 64, 64]);
+        lod.sweep = Sweep::default();
+        let mut ran = vec![vec![0; 64]; 3];
+        while lod.sweep.n < IDLE_SWEEPS {
+            let w = now(lod.schedule(true, &bases, None, &Pace::free()));
+            for (i, ran) in ran.iter_mut().enumerate() {
+                let (o, c, _) = w.dirs[i];
+                w.list[o as usize..(o + c) as usize].iter().for_each(|e| ran[((e >> 2) / DIRS) as usize] += 1);
+            }
+        }
+        for (i, ran) in ran.iter().enumerate() {
+            for (k, &n) in ran.iter().enumerate() {
+                let all = i == 2 || i == 0 && k % 8 == 0;
+                assert_eq!(n, DIRS * if all { IDLE_SWEEPS as u32 } else { 1 }, "level {i}, probe {k}");
+            }
+        }
+        let at = MovedPose { c: [0.2; 3], r: 0.1, bc: [0.2; 3], ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: [0.1; 3] };
+        now(lod.mark_moved(&[at], &Pace::free()));
+        let owe = |i: usize| (0..64).filter(|&k| lod.grids[i].owed.free(k) < lod.grids[i].sub_pp as usize).collect::<Vec<_>>();
+        assert!(!owe(0).is_empty() && owe(0).iter().all(|k| k % 8 == 0) && owe(1).is_empty() && owe(2).len() > owe(0).len());
     }
 
     /// A sweep runs every direction of every active probe once, direction by direction and for each the parents'
