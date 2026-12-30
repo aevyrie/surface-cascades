@@ -100,9 +100,10 @@ var<private> g_fade: bool = false;
 fn probe_mark(was: f32, buried: bool) -> f32 { return select(select(was, -bitcast<f32>(frame.static_lights.w), was > .5), 1., buried); }
 const FADE_S: f32 = .25;
 fn probe_in(a: f32) -> f32 { return select(1., clamp((bitcast<f32>(frame.static_lights.w) + a) / FADE_S, 1. / 256., 1.), g_fade); }
-// The share of its coverage a level has, whose probes read weigh ws in all: their mean share, wy the sum of their weights
-// times what each still lacks (ProbeW.y)
-fn level_in(ws: f32, wy: f32) -> f32 { return select(1., 1. - wy / ws, ws > 0.); }
+// The share of its coverage a level has, whose probes read weigh ws in all: all of it from where they are half in on
+// average (so a cell with old probes among the new needs no coarser level), below that in proportion; wy the sum of their
+// weights times what each still lacks (ProbeW.y)
+fn level_in(ws: f32, wy: f32) -> f32 { return select(1., min(2. - 2. * wy / ws, 1.), ws > 0.); }
 fn probe_w(lv: i32, p: vec3f, n: vec3f, j: i32, rad: bool) -> ProbeW {
   let s0 = lvx.c[lv].x;
   let g = (p - lvx.d[lv].xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);

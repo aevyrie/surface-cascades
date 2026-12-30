@@ -330,7 +330,8 @@ probe is marked as without light (the alpha of its cosine irradiance, which also
 reads it, the solver's own included, until its first update: that traces the whole probe, all its slices in one frame,
 and writes the time of arrival in the mark's place. A probe that stops being buried arrives then too; one that has light
 already, its own from the cell it takes back or the scene's stored start light, arrives as its slot is reset. A probe that is a share r of the way in weighs r times as much as it will against the other
-probes of its level, and the level covers the weighted mean of those shares of what it will cover, so the picture
+probes of its level, and the level covers twice the weighted mean of those shares of what it will cover, at most all of it (so a
+cell with old probes among the new needs no coarser level, and reads none), so the picture
 goes over from what the coarser levels, or the neighbours that were there, showed. Where no other probe is there, the
 new one counts in full at once: the fallback divides by what it found. Once in, the factor is exactly 1. The solver's own
 rays and merges read every probe that has light in full, so the light it settles to does not depend on when probes arrived. Not faded: probes that go,
