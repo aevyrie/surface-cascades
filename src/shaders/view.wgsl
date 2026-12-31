@@ -588,7 +588,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
       let lv = select(nl.a, nl.b, s == 1); let sel = select(hit, hitb, s == 1); let wt = select(1. - nl.w, nl.w, s == 1);
       if (wt <= 0.) { continue; }
       let q = pn + od * min(orun, ol * lvx.c[lv].x);
-      let U = near_open(lv, q, n); var Lf = vec3f(0.);
+      let U = near_open(lv, q, n, saturate(4. * nh / f32(nr))); var Lf = vec3f(0.);
       if (sel != 0u) {
         let rf = f32(lvx.a[lv].x);
         for (var i = 0; i < 16; i++) { if (i >= nr) { break; } uv[i] = clamp(huv[i] * rf, vec2f(.5), vec2f(rf - .5)); }

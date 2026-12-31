@@ -1129,6 +1129,7 @@ fn rad_bilin(base: i32, r: i32, uv0: vec2f) -> vec3f {
 // see what lies beyond the near field from p's side; where there are none (an outward face over open space, the
 // outside of a closed shell) the merged radiance is 0. near_mix combines the two normalised sums (wt: the trilinear sum).
 struct NearW { k: i32, wa: f32, wb: f32, tri: f32, y: f32 }
+var<private> g_near_side: array<f32, 8>;   // near_open: how far each probe of the cell is on p's side of the walls
 fn near_w(lv: i32, p: vec3f, n: vec3f, j: i32) -> NearW {
   let q = probe_w(lv, p, n, j, true); if (q.k < 0) { return NearW(-1, 0., 0., 0., 0.); }
   return NearW(q.k, q.w, q.f, q.tri, q.y);
@@ -1149,7 +1150,8 @@ fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 
   let A = lvx.a[lv]; let r = A.x;
   var aa = vec3f(0.); var wa = 0.; var ab = vec3f(0.); var wb = 0.; var wt = 0.;
   for (var j = 0; j < 8; j++) {
-    let q = near_w(lv, p, n, j); let gk = q.k; if (gk < 0) { continue; }
+    var q = near_w(lv, p, n, j); let gk = q.k; if (gk < 0) { continue; }
+    q.wa *= g_near_side[j]; q.wb *= g_near_side[j];
     wt += q.tri; if (q.wa + q.wb <= 0.) { continue; }
     let base = A.y + (gk - A.z) * r * r;
     var s = vec3f(0.);
@@ -1163,11 +1165,25 @@ fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 
 // merged-only cosine irradiance about its own normal (pd_w), carried to n by the ratio of its L1-SH
 // irradiance at n to that at its normal (exact where the normals agree, never negative). c: the share of the cell's
 // trilinear weight whose probes face the surface; cov: the probes' coverage.
+// walls: how much stands near p (0 to 1). By as much a probe counts by the field at three points on the way to it, so not
+// where one lies inside a wall, deeper than the field's cells at p can misplace a surface (g_near_side, which
+// rad_level_sum_uv at the same p takes over): a cell can reach the next room.
 struct NearOpen { E: vec3f, c: f32, cov: f32 }
-fn near_open(lv: i32, p: vec3f, n: vec3f) -> NearOpen {
+fn near_open(lv: i32, p: vec3f, n: vec3f, walls: f32) -> NearOpen {
   var aa = vec3f(0.); var wa = 0.; var ab = vec3f(0.); var wb = 0.; var wt = 0.; var wy = 0.;
+  var b = frame.bias; if (walls > 0.) { var sp = vec3f(0.); b = max(b, march_skip(march_level(p, p, n, 0., false, &sp)) / 1.4); }
   for (var j = 0; j < 8; j++) {
-    let q = near_w(lv, p, n, j); let gk = q.k; if (gk < 0) { continue; }
+    var q = near_w(lv, p, n, j); let gk = q.k; if (gk < 0) { continue; }
+    g_near_side[j] = 1.;
+    if (walls > 0. && q.wa + q.wb > 0.) {
+      let v = g_pn[gk].xyz - p; var e = 1e9;
+      for (var i = 0; i < 3; i++) {   // the middle first: as far from everything as from the other two, it answers for them
+        e = min(e, map_d(p + v * array<f32, 3>(.5, .25, .75)[i]));
+        if (e < -1.5 * b || e > .25 * length(v)) { break; }
+      }
+      g_near_side[j] = mix(1., smoothstep(-1.5 * b, -.5 * b, e), walls);
+    }
+    q.wa *= g_near_side[j]; q.wb *= g_near_side[j];
     wt += q.tri; if (q.wa + q.wb <= 0.) { continue; }
     let pn = g_pn[lvl.num.y + gk].xyz;
     let qx = g_irr[gk * 5 + 2]; let qy = g_irr[gk * 5 + 3]; let qz = g_irr[gk * 5 + 4]; let t = probe_ease(gk);

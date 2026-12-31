@@ -387,7 +387,11 @@ pixel's (a corner) U's L1-SH transfer can read below the hits' texels. Where the
 under a tenth of the trilinear weight of the cell's probes (an outward face whose cell's probes all face elsewhere,
 a contact cell whose probes sit under an object), U and the hits' merged radiance fade to the probes in front of
 the surface, by trilinear weight; with none
-there (a face over open space) the radiance beyond t_k is 0. A hit is shaded with the material of the surface the ray
+there (a face over open space) the radiance beyond t_k is 0. A cell can reach through a wall into the next room. So where
+a point's rays hit something, a level-k probe loses its weight if the distance field at any of three points on
+the straight way to it (a quarter, half and three quarters) lies inside a solid, deeper than half the size of the field's
+cells at the point; in full where a quarter of the rays' light is covered, and in proportion below that. A wall thinner than the
+gaps between these points, or than about a cell of the field, can still be missed. A hit is shaded with the material of the surface the ray
 meets, as a specular hit is (`hit_id`, below): in the gap under a resting object, narrower than a voxel, the field's
 nearest-voxel material switches between the object's and the floor's in voxel-sized blocks, which the hits would
 carry into the contact shadow as tinted patches. Along the edge of a face that glows, the voxels hold its
