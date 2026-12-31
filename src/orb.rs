@@ -22,8 +22,11 @@ const GRAVITY: f32 = 9.8;
 /// the shares of the speed that a bounce keeps, away from the surface and along it
 const BOUNCE: f32 = 0.65;
 const SLIDE: f32 = 0.92;
-/// Its radiance in units of the scene's exposure: at 1 m, a surface of albedo 0.5 is about half as bright as white.
-const GLOW: Vec3 = Vec3::new(220.0, 130.0, 55.0);
+/// A ball's luminance in units of the scene's exposure: at 1 m, a surface of albedo 0.5 is about half as bright as white.
+const GLOW: f32 = 144.0;
+/// The shots' colours, in turn, each far from the one before; scaled to the same luminance.
+const COLS: [Vec3; 5] = [Vec3::new(1.0, 0.59, 0.25), Vec3::new(0.12, 0.4, 1.0), Vec3::new(1.0, 0.12, 0.3), Vec3::new(0.15, 1.0, 0.35), Vec3::new(0.7, 0.2, 1.0)];
+const LUMA: Vec3 = Vec3::new(0.2126, 0.7152, 0.0722);
 
 /// A ball in flight.
 #[derive(Clone, Copy)]
@@ -49,7 +52,8 @@ pub struct Shown {
 impl Orb {
     /// Shot from the eye along `fw`; `expo`: the scene's exposure.
     pub fn shoot(id: u32, eye: Vec3, fw: Vec3, up: Vec3, expo: f32) -> Self {
-        Self { id, pos: eye + 0.3 * fw - 0.1 * up, v: SPEED * fw + up, age: 0.0, col: GLOW / expo.max(1e-3) }
+        let c = COLS[id.wrapping_sub(1) as usize % COLS.len()];
+        Self { id, pos: eye + 0.3 * fw - 0.1 * up, v: SPEED * fw + up, age: 0.0, col: c * (GLOW / (c.dot(LUMA) * expo.max(1e-3))) }
     }
 
     /// `dt` seconds on; None: it is gone. `field`: the static scene's distance field, while there is one.
@@ -100,7 +104,7 @@ impl Slots {
             } else if spheres.len() < MAX_LIGHTS {
                 spheres.push(o.light);
             } else {
-                let at_eye = |l: &SphereLight| l.col.dot(Vec3::new(0.2126, 0.7152, 0.0722)) * l.r * l.r / l.pos.distance_squared(eye).max(l.r * l.r).max(1e-6);
+                let at_eye = |l: &SphereLight| l.col.dot(LUMA) * l.r * l.r / l.pos.distance_squared(eye).max(l.r * l.r).max(1e-6);
                 let free = (0..own).filter(|i| self.0.iter().all(|t| t.1 != *i));
                 if let Some(i) = free.min_by(|&a, &b| at_eye(&spheres[a]).total_cmp(&at_eye(&spheres[b]))) {
                     self.0.push((o.id, i));
