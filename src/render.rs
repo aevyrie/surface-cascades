@@ -79,7 +79,7 @@ struct Gi {
     view: ViewPasses,
     timer: GpuTimer,
     /// the material painted anew (FrameState::paint)
-    painted: Option<(usize, [f32; 3])>,
+    painted: Option<(usize, [f32; 3], [f32; 3])>,
     /// the frame's buffer writes: gathered by prepare_gi, encoded first by run_gi
     uploads: crate::gpu_util::Uploads,
     frame: FrameState,
@@ -389,12 +389,12 @@ fn prepare_gi(
         gi.solver.upload_age(&mut gi.uploads);
     }
     if gi.painted != f.paint {
-        if let Some((id, _)) = gi.painted {
+        if let Some((id, ..)) = gi.painted {
             gi.solver.paint(&mut gi.uploads, id, None);
             gi.view.paint(&mut gi.uploads, id, None);
         }
-        if let Some((id, c)) = f.paint {
-            gi.solver.paint(&mut gi.uploads, id, Some(c));
+        if let Some((id, c, e)) = f.paint {
+            gi.solver.paint(&mut gi.uploads, id, Some((c, e)));
             gi.view.paint(&mut gi.uploads, id, Some(c));
         }
         gi.painted = f.paint;

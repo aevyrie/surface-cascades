@@ -299,7 +299,7 @@ const RES_HINT = 'Draws every pixel of this screen instead of every page pixel: 
 // shown where the screen has more pixels than the page
 function resRow() { if (devicePixelRatio > 1.01) toggle('Full resolution', 'fullRes', RES_HINT); }
 // the zoo has the wall
-function rainbowRow(st) { if ((st.rooms ?? []).some(r => /^2\.1/.test(r))) toggle('Rainbow wall (room 2.1)', 'rainbow', 'A wall whose colour keeps changing: how fast the bounced light follows it'); }
+function rainbowRow(st) { if ((st.rooms ?? []).some(r => /^2\.1/.test(r))) toggle('LED wall (room 2.1)', 'rainbow', 'A wall of light whose colour keeps changing: how fast the bounced light follows it'); }
 const TEX_HINT = 'Off: flat materials, each its texture\'s mean colour (the albedo the GI uses either way)';
 // Minimal panel: scene, camera, GI and textures on/off and the quality preset.
 function buildSimple(cat, st) {

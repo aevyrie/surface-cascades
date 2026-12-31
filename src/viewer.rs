@@ -776,7 +776,7 @@ pub struct Controls {
     pub full_res: bool,
     /// shows what it did with each pixel's history (`taaShow`)
     pub taa_show: bool,
-    /// the zoo's room 2.1: the wall whose colour goes round the hues, once in RAINBOW_S, to show how fast the bounced
+    /// the zoo's room 2.1: the LED wall that shows every hue in turn, once in RAINBOW_S, to show how fast the bounced
     /// light follows (`rainbow`; None: on, but in scripted runs off)
     pub rainbow: Option<bool>,
     /// scripted camera motion (setting `sway`): the period in s of a turn of ±SWAY_TURN and a slide of ±SWAY_SLIDE about
@@ -1750,14 +1750,15 @@ fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<
 
 /// Seconds the rainbow wall takes for all the hues.
 const RAINBOW_S: f64 = 12.0;
-/// The brightest channel of its albedo.
-const RAINBOW_ALB: f32 = 0.9;
+/// An LED wall: its dark panel's albedo, and the brightest channel of its light in units of the scene's exposure.
+const RAINBOW_ALB: f32 = 0.03;
+const RAINBOW_GLOW: f32 = 3.0;
 
-/// The fully saturated albedo of hue `t` (in turns, from red).
+/// The fully saturated colour of hue `t` (in turns, from red).
 fn rainbow(t: f64) -> [f32; 3] {
     let h = t.rem_euclid(1.0) as f32 * 6.0;
     // the hue circle in sRGB, where its steps look even
-    [0.0, 4.0, 2.0].map(|k| RAINBOW_ALB * (((h + k) % 6.0 - 3.0).abs() - 1.0).clamp(0.0, 1.0).powf(2.2))
+    [0.0, 4.0, 2.0].map(|k| (((h + k) % 6.0 - 3.0).abs() - 1.0).clamp(0.0, 1.0).powf(2.2))
 }
 
 fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>, mut frames: Local<u32>) {
@@ -1800,7 +1801,10 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.flare_fireflies = c.flare_fireflies;
     f.taa = c.taa;
     f.taa_show = c.taa_show;
-    f.paint = crate::scenes::gltf_scene::rainbow_wall().filter(|_| c.rainbow()).map(|id| (id, rainbow(time_ms / 1e3 / RAINBOW_S)));
+    f.paint = crate::scenes::gltf_scene::rainbow_wall().filter(|_| c.rainbow()).map(|id| {
+        let hue = rainbow(time_ms / 1e3 / RAINBOW_S);
+        (id, [RAINBOW_ALB; 3], hue.map(|x| RAINBOW_GLOW / cfg.exposure * x))
+    });
     f.probes = c.probes;
     f.probe_age = c.probe_age;
     f.debug = c.debug;

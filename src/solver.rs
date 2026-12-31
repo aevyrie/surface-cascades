@@ -1653,11 +1653,14 @@ impl Solver {
         self.age_frame += 1;
     }
 
-    /// Gives material `id` the albedo `rgb` where light is reflected (None: its own again).
-    pub fn paint(&self, uploads: &mut crate::gpu_util::Uploads, id: usize, rgb: Option<[f32; 3]>) {
-        let Some(m) = self.mats.get(id) else { return };
-        let c = rgb.unwrap_or([m[0], m[1], m[2]]);
-        uploads.write_buffer(&self.pn_buf, (self.mats_at + 3 * id as u64) * 16, bytemuck::cast_slice(&c));
+    /// Gives material `id` another albedo and emission (None: its own again).
+    pub fn paint(&self, uploads: &mut crate::gpu_util::Uploads, id: usize, new: Option<([f32; 3], [f32; 3])>) {
+        let Some(&(mut m)) = self.mats.get(id) else { return };
+        if let Some((albedo, emission)) = new {
+            m[..3].copy_from_slice(&albedo);
+            m[4..7].copy_from_slice(&emission);
+        }
+        uploads.write_buffer(&self.pn_buf, (self.mats_at + 3 * id as u64) * 16, bytemuck::cast_slice(&m));
     }
 
     /// Frame number and light-move stamps for the light visibility cache (common.wgsl Frame: sun_col.w = this frame,
