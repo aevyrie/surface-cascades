@@ -120,6 +120,10 @@ const fits = (device, { requiredFeatures = [], requiredLimits = {} }) => [...req
 let adapter = Promise.resolve(null);
 let device = Promise.resolve(null);
 let dropped = false;   // the renderer took another device
+/// Whether the browser gives the page a GPU. After crashes of its GPU process it has WebGPU but refuses every page one.
+export const hasGpu = () => adapter.then(a => !!a);
+/// Runs `f` when the browser takes the GPU away (its GPU process stopped, say).
+export const onGpuLost = f => { device.then(d => d?.lost).then(i => { if (i && i.reason !== 'destroyed') f(i); }); };
 if (navigator.gpu) {
   const requestAdapter = GPU.prototype.requestAdapter;
   adapter = requestAdapter.call(navigator.gpu, OPTIONS).catch(() => null);

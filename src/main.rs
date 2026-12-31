@@ -448,7 +448,7 @@ fn web_load(query: String) -> u32 {
             let msg = info.to_string();
             web_sys::console::error_1(&msg.clone().into());
             if msg.contains("Unable to find a GPU") {
-                web::status("error: WebGPU found no GPU it can use, so the scene can't be shown.");
+                web::status("error: the browser gives this page no GPU, so the scene can't be shown. Quit the browser completely and open it again.");
             } else {
                 web::status(&format!("error: {msg}"));
             }
@@ -810,6 +810,11 @@ fn run(args: Args, scene: loader::SceneBuild) {
     if headless {
         plugins = plugins.disable::<bevy::winit::WinitPlugin>();
         app.add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(std::time::Duration::ZERO));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // the page's own handler stays, which shows the error on it (web_load)
+        plugins = plugins.disable::<bevy::app::PanicHandlerPlugin>();
     }
     app.add_plugins(
         plugins

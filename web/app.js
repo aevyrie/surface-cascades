@@ -14,7 +14,7 @@
 // The pkg is loaded with a build id in its URLs (web/build.sh writes pkg/build-id.txt), so a browser can never pair a
 // cached old surface-rc.js with a new wasm (or the reverse), whatever cache headers the server sends.
 import { leaveScene, pipelineProgress } from './pipelines.js';
-import { startScene, take } from './early.js';
+import { hasGpu, onGpuLost, startScene, take } from './early.js';
 import { dropTextures, textureWasm } from './textures.js';
 
 // `ui=hitch`, `ui=cost`: recorders of the scene's frames, in place before anything asks for one (hitch.js)
@@ -45,7 +45,7 @@ pipelineProgress((done, total) => showStatus(done < total ? `compiling shaders (
 const cat = await fetch(`./pkg/catalog.json?v=${V}`).then(r => r.json()).catch(() => null);
 if (!cat) showStatus('error: no scene list (pkg/catalog.json); is the build complete?', true);
 
-// Why the renderer can't run here ('' when it can, as far as the page can tell: a missing GPU is the renderer's to report)
+// Why the renderer can't run here ('' when it can, as far as the page can tell: but for the GPU: load() asks for it)
 const missing = !isSecureContext ? 'error: WebGPU needs a secure page (https or localhost), so the scene can\'t be shown.'
   : !navigator.gpu ? 'error: this browser has no WebGPU, so the scene can\'t be shown. A recent Chrome, Edge or Safari has it.'
   // (the smallest module with a vector instruction)
@@ -128,6 +128,10 @@ window.rc = { set: (k, v) => wasm?.rc_set(String(k), String(v)), state: () => wa
   // whether the scene picked last is on the screen, lit: not the one before it, nor its own G-buffer while pipelines compile
   lit: () => { const s = wasm?.rc_state(); if (!s) return false; const { load, lit } = JSON.parse(s); return load === loadN && lit; } };
 
+const NO_GPU = 'error: the browser gives this page no GPU. Browsers turn it off after their graphics process has crashed: quit the browser completely (Cmd+Q on a Mac) and open it again.';
+// (after what the renderer says of it as it stops)
+onGpuLost(() => setTimeout(showStatus, 500, 'error: the browser\'s graphics process stopped. Reload the page; if that doesn\'t help, quit the browser completely and open it again.', true));
+
 // Load the scene of the current parameters: the page's defaults, then the URL's (but `ui`, which is the page's).
 async function load() {
   resetPanel();
@@ -135,6 +139,8 @@ async function load() {
   // after an error the renderer may have stopped (a panic ends the instance): a fresh page loads the scene
   if (wasm && $('status').classList.contains('err')) { location.search = params.toString(); return; }
   try { await init(); } catch (e) { showStatus('error: ' + e, true); return; }
+  // (finding the GPU can take seconds the first time, which the scene's start needn't wait for)
+  if (!await Promise.race([hasGpu(), new Promise(f => setTimeout(f, 1000, true))])) { showStatus(NO_GPU, true); return; }
   const q = new URLSearchParams(params); q.delete('ui');
   loadN = wasm.rc_load([PHONE ? new URLSearchParams(QUALITY.low).toString() : TOUCH ? 'clipMB=128' : '', root.dataset.args || '', q.toString()].filter(Boolean).join('&'));
 }
