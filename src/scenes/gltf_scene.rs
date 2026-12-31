@@ -146,9 +146,8 @@ pub fn presets() -> &'static [(&'static str, CameraConfig)] {
     *PRESETS.lock().unwrap()
 }
 
-/// A camera at eye looking along fw; its target 1 m ahead is a known-empty point for the bake's sign and the centre
-/// of the bench sweep (the interactive orbit turns about the centre of `room`, else of the scene, viewer.rs
-/// `Controls::turn`).
+/// A camera at eye looking along fw; its target 1 m ahead is the centre of the bench sweep (the interactive orbit
+/// turns about the centre of `room`, else of the scene, viewer.rs `Controls::turn`).
 fn orbit_at(eye: Vec3, fw: Vec3, yfov: f32, room: Option<Bounds>) -> CameraConfig {
     CameraConfig { target: eye + fw, yaw: 0.0, pitch: 0.0, dist: 1.0, max_dist: None, eye: Some(eye), bench: &[], yfov, room }
 }
@@ -821,7 +820,7 @@ pub fn scene(spec: &str) -> Scene {
         probes,
         camera: CameraConfig { bench: bench.leak(), ..orbit_at(eye, fw, yfov0, room0) },
         sdf: |_| 1e9,
-        mesh: Some(MeshSpec { path, gltf_scene, scale: 1.0, offset: Vec3::ZERO, outside: &[], emissive_scale: 1.0, clip_voxel: None, copies: copies.leak() }),
+        mesh: Some(MeshSpec { path, gltf_scene, scale: 1.0, offset: Vec3::ZERO, emissive_scale: 1.0, clip_voxel: None, copies: copies.leak() }),
         wgsl: WGSL[!mover_defs.is_empty() as usize][!direct.is_empty() as usize],
         bind,
         movers: mover_defs,

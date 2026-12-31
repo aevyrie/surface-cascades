@@ -145,8 +145,6 @@ pub struct FieldSrc {
     pub mesh: MeshSrc,
     /// voxel size
     pub h: f32,
-    /// points in empty space, in the mesh's frame
-    pub outside: Vec<Vec3>,
     /// a mover: its box reaches REACH past the mesh
     pub single: bool,
     /// the scene's probe volumes (world boxes) and the instance's world-from-local rotation and translation: the
@@ -840,7 +838,7 @@ pub fn build_field(fs: &FieldSrc) -> Option<FieldBuild> {
     };
     let q8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     // level 0: signed, with the bake's sealing
-    let opts = BakeOpts { outside: &fs.outside, seen: &fs.seen, seen_xf: Some(fs.xf), ..Default::default() };
+    let opts = BakeOpts { seen: &fs.seen, seen_xf: Some(fs.xf), ..Default::default() };
     let band = BAND * h;
     let fine = bake_sparse(&src.positions, &src.indices, &src.tri_mat, min, h, nb, BAND, &opts, true);
     // level 0's sign at a local point: its nearest sample's (beyond its samples, outside, as its reads there)

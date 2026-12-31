@@ -100,9 +100,6 @@ pub async fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts, pause: &impl 
         let pad = Vec3::splat(0.05);
         scene.bounds = Bounds { min: lo - pad, size: hi - lo + 2.0 * pad };
     }
-    let mut outside: Vec<Vec3> = spec.outside.iter().map(|p| Vec3::from_array(*p)).collect();
-    outside.push(scene.camera.target);
-    outside.extend(scene.camera.eye);
     let mesh_mats: Vec<crate::mesh::MatRow> = mesh.materials.iter().map(MeshMaterial::row).collect();
     if std::env::var("MESH_MATS").is_ok() {
         for (i, m) in mesh.materials.iter().enumerate() {
@@ -115,7 +112,7 @@ pub async fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts, pause: &impl 
         // the triangles the probes snap to (snapper.rs)
         let surface = Some(MeshSurface::paced(&mesh.positions, &mesh.indices, &mesh.normals, &pace).await);
         let h = probe_voxel(scene.probes.s0);
-        SdfPlan::Fields(Box::new(clip_plan(scene, &mesh, &outside, h, o, (mesh_mats, raster, surface), &pace).await))
+        SdfPlan::Fields(Box::new(clip_plan(scene, &mesh, h, o, (mesh_mats, raster, surface), &pace).await))
     })
     .await
 }
@@ -155,7 +152,7 @@ fn mesh_mover_srcs(scene: &Scene, ht: f32) -> (Vec<FieldSrc>, Vec<MoverPlan>) {
             // field material = first mover's id (direct eval uses each mover's own id; clip ids use the field's)
             s.tri_mat.iter_mut().for_each(|m| *m = scene.movers[i].mat as u16);
             let h = ht.min((ht / 4.0).max((hi - lo).max_element() / 24.0));
-            FieldSrc { mesh: s, h, outside: vec![], single: true, seen: vec![], xf: (bevy::math::Mat3::IDENTITY, Vec3::ZERO) }
+            FieldSrc { mesh: s, h, single: true, seen: vec![], xf: (bevy::math::Mat3::IDENTITY, Vec3::ZERO) }
         })
         .collect();
     let mv = idx
@@ -332,7 +329,6 @@ async fn solids(local: &[Vec3], indices: &[[u32; 3]], parts: &[crate::mesh::Mesh
 async fn clip_plan(
     scene: &Scene,
     mesh: &crate::mesh::TriMesh,
-    outside: &[Vec3],
     h: f32,
     o: &SdfOpts,
     (mesh_mats, raster, surface): (Vec<crate::mesh::MatRow>, Option<crate::raster::RasterData>, Option<MeshSurface>),
@@ -356,7 +352,6 @@ async fn clip_plan(
         let part = &parts[solid[0]];
         let rigid = decompose(part.matrix).filter(|_| part.mesh != usize::MAX);
         let (r, t, sc) = rigid.unwrap_or((bevy::math::Mat3::IDENTITY, Vec3::ZERO, Vec3::ONE));
-        let rt = r.transpose();
         // the scale to the key's precision: the parts of a key bake one field
         let sq = sc.to_array().map(|v| (v * 1e5).round() as i64);
         let sk = Vec3::from_array(sq.map(|v| v as f32 / 1e5));
@@ -392,7 +387,6 @@ async fn clip_plan(
                 srcs.push(FieldSrc {
                     mesh: src,
                     h,
-                    outside: outside.iter().map(|p| rt * (*p - t)).collect(),
                     single: false,
                     seen: if open { vec![] } else { seen.clone() },
                     xf: (r, t),

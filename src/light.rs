@@ -301,7 +301,7 @@ mod tests {
     /// Whatever changes in the scene, its light has another name.
     #[test]
     fn names() {
-        let m = MeshSpec { path: "a.glb", gltf_scene: None, scale: 1.0, offset: Vec3::ZERO, outside: &[], emissive_scale: 1.0, clip_voxel: None, copies: &[] };
+        let m = MeshSpec { path: "a.glb", gltf_scene: None, scale: 1.0, offset: Vec3::ZERO, emissive_scale: 1.0, clip_voxel: None, copies: &[] };
         let (f, p, b) = (blake3::hash(b"a glb"), ProbeConfig::default(), Bounds { min: Vec3::ZERO, size: Vec3::ONE });
         let names = [
             Light::name(&f, &m, &p, &b),

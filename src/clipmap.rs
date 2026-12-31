@@ -1867,7 +1867,7 @@ mod tests {
         use crate::fields::{build_field, FieldSrc, MeshBuilder};
         let mut m = MeshBuilder::default();
         m.cube(Vec3::ZERO, Vec3::new(2.6, 2.4, 2.5), 0);
-        let src = FieldSrc { mesh: m.build("solid"), h: 0.1, outside: vec![], single: false, seen: vec![], xf: (Mat3::IDENTITY, Vec3::ZERO) };
+        let src = FieldSrc { mesh: m.build("solid"), h: 0.1, single: false, seen: vec![], xf: (Mat3::IDENTITY, Vec3::ZERO) };
         let mut lib = FieldLib::default();
         let f = lib.add_built(vec![build_field(&src)])[0];
         for (a, t) in [(0.0, Vec3::ZERO), (0.6, Vec3::new(3.1, 0.7, 0.4)), (1.1, Vec3::new(-9.0, 1.0, 40.0))] {

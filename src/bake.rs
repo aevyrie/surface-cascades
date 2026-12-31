@@ -3,8 +3,8 @@
 //! stored as wholly outside or inside.
 //! Signs: samples with |d| < 0.55h are surface samples and keep the side of their nearest triangle's plane ("local
 //! side"); all others are split into 6-connected components, and each component gets one sign by majority vote of
-//! local sides (components containing an `outside` point are forced positive; with `seen` boxes, empty components
-//! that reach none of them are solid: no probe or camera looks into them, and rays that start there stop at once).
+//! local sides (with `seen` boxes, empty components that reach none of them are solid: no probe or camera looks
+//! into them, and rays that start there stop at once). Nothing but the mesh and the boxes decides them.
 
 use bevy::math::{DVec3, Vec3};
 use rayon::prelude::*;
@@ -68,8 +68,6 @@ struct Tri {
 /// Options of `bake_sparse`.
 #[derive(Default)]
 pub struct BakeOpts<'a> {
-    /// points known to be in empty space (their components are forced positive)
-    pub outside: &'a [Vec3],
     /// boxes (min, max) where the space is seen (the scene's probe volumes); empty = all of it
     pub seen: &'a [(Vec3, Vec3)],
     /// the frame `seen` is given in, from the grid's: world-from-local rotation and translation (None: the same)
@@ -481,7 +479,6 @@ fn union(p: &mut [u32], a: usize, b: usize) {
 /// every empty brick EMPTY_OUT.
 #[allow(clippy::too_many_arguments)]
 pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], min: Vec3, h: f32, nb: [usize; 3], band_vox: f32, opts: &BakeOpts, signed: bool) -> SparseVolume {
-    let n = nb.map(|b| B * b + 1);
     let nbt = nb[0] * nb[1] * nb[2];
     let band = band_vox * h;
     let surf = (SURF * h).max(opts.surf_min);
@@ -601,11 +598,10 @@ pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], mi
     }
     let nc = nc as usize;
 
-    // 4. per component: votes, an `outside` point, a seen point, the samples' boundary
+    // 4. per component: votes, a seen point, the samples' boundary
     let mut votes = vec![(0u64, 0u64); nc];
     let mut edge = vec![false; nc];
     let mut seen = vec![opts.seen.is_empty(); nc];
-    let mut forced = vec![false; nc];
     let in_seen = |p: Vec3| {
         let p = match opts.seen_xf { Some((r, t)) => r * p + t, None => p };
         opts.seen.iter().any(|(a, b)| p.cmpge(*a).all() && p.cmple(*b).all())
@@ -672,25 +668,7 @@ pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], mi
             }
         }
     }
-    for q in opts.outside {
-        let v = ((*q - min) / h).floor();
-        if (0..3).any(|a| v[a] < 0.0 || v[a] >= n[a] as f32) {
-            continue;
-        }
-        let v = [v.x as usize, v.y as usize, v.z as usize];
-        let bb = [0, 1, 2].map(|a| (v[a] / B).min(nb[a] - 1));
-        let k = bb[0] + nb[0] * (bb[1] + nb[1] * bb[2]);
-        if shape[k] == NONE {
-            forced[comp[empty_node(k)] as usize] = true;
-        } else {
-            let t = (v[0] - B * bb[0]) + S * ((v[1] - B * bb[1]) + S * (v[2] - B * bb[2]));
-            let l = ci(shape[k]).lab[t];
-            if l != SURFACE {
-                forced[comp[base[k] as usize + l as usize] as usize] = true;
-            }
-        }
-    }
-    let outside = |r: usize| forced[r] || (seen[r] && (edge[r] || votes[r].0 >= votes[r].1));
+    let outside = |r: usize| seen[r] && (edge[r] || votes[r].0 >= votes[r].1);
 
     // 5. signed bricks, shared where the shape and its labels' signs are; empty bricks inside
     let mut table = vec![EMPTY_OUT; nbt];

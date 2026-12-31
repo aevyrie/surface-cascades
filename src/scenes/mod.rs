@@ -135,8 +135,6 @@ pub struct MeshSpec {
     /// optional uniform scale + offset applied after the glTF scene graph
     pub scale: f32,
     pub offset: Vec3,
-    /// points known to be in empty space (sign hints for the bake; the camera target is added)
-    pub outside: &'static [[f32; 3]],
     /// multiplies the glTF emission
     pub emissive_scale: f32,
     /// clipmap SDF mode: finest clip voxel (m)

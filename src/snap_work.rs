@@ -119,7 +119,7 @@ pub mod tests {
         m.cube(Vec3::ZERO, Vec3::new(0.8, 0.6, 0.7), 0);
         let mut floor = MeshBuilder::default();
         floor.cube(Vec3::ZERO, Vec3::new(4.0, 0.3, 4.0), 0);
-        let src = |m: MeshBuilder| FieldSrc { mesh: m.build("solid"), h: 0.1, outside: vec![], single: false, seen: vec![], xf: (Mat3::IDENTITY, Vec3::ZERO) };
+        let src = |m: MeshBuilder| FieldSrc { mesh: m.build("solid"), h: 0.1, single: false, seen: vec![], xf: (Mat3::IDENTITY, Vec3::ZERO) };
         let (a, f) = (src(m), src(floor));
         let mut lib = FieldLib::default();
         let ids = lib.add_built(vec![build_field(&a), build_field(&f)]);

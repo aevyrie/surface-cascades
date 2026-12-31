@@ -84,11 +84,7 @@ fn key_with(src: &FieldSrc, tri_mat: &[u16]) -> String {
     h.update(&(tri_mat.len() as u64).to_le_bytes());
     h.update(bytemuck::cast_slice(tri_mat));
     f32s(&mut h, &[src.h]);
-    // bake.rs: a point counts in voxel floor((q - min) / h) when that is in the grid
-    let (min, vh, nb) = field_grid(src).unwrap_or((Vec3::ZERO, 1.0, [0; 3]));
-    let n = Vec3::new(nb[0] as f32, nb[1] as f32, nb[2] as f32) * 8.0 + 1.0;
-    let inside: Vec<Vec3> = src.outside.iter().copied().filter(|q| ((*q - min) / vh).floor().cmpge(Vec3::ZERO).all() && ((*q - min) / vh).floor().cmplt(n).all()).collect();
-    vecs(&mut h, &inside);
+    vecs(&mut h, &[]);   // (part of the names' form)
     h.update(&[src.single as u8]);
     vecs(&mut h, &src.seen.iter().flat_map(|(a, b)| [*a, *b]).collect::<Vec<_>>());
     // the placement is read only to seal (bake.rs seen_xf): a field with nothing sealed is the same wherever it is
@@ -379,7 +375,7 @@ mod tests {
     fn round_trip() {
         let mut b = MeshBuilder::default();
         b.cube(Vec3::ZERO, Vec3::new(0.5, 0.25, 0.4), 3).sphere(Vec3::new(0.0, 0.6, 0.0), 0.3, 5, 16);
-        let src = FieldSrc { mesh: b.build("test"), h: 0.02, outside: vec![Vec3::splat(2.0)], single: false, seen: vec![], xf: (bevy::math::Mat3::IDENTITY, Vec3::ZERO) };
+        let src = FieldSrc { mesh: b.build("test"), h: 0.02, single: false, seen: vec![], xf: (bevy::math::Mat3::IDENTITY, Vec3::ZERO) };
         let s = build_field(&src).unwrap();
         let d = decode(&encode(&s)).unwrap();
         let (a, b) = (&d.f, &s.f);
@@ -421,7 +417,7 @@ mod tests {
     fn bake_output() {
         let mut b = MeshBuilder::default();
         b.cube(Vec3::ZERO, Vec3::new(0.5, 0.25, 0.4), 3).sphere(Vec3::new(0.0, 0.6, 0.0), 0.3, 5, 16);
-        let src = FieldSrc { mesh: b.build("test"), h: 0.02, outside: vec![Vec3::splat(2.0)], single: false, seen: vec![], xf: (bevy::math::Mat3::IDENTITY, Vec3::ZERO) };
+        let src = FieldSrc { mesh: b.build("test"), h: 0.02, single: false, seen: vec![], xf: (bevy::math::Mat3::IDENTITY, Vec3::ZERO) };
         let s = build_field(&src).unwrap();
         let mut h = blake3::Hasher::new();
         let f = &s.f;
