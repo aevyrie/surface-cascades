@@ -22,7 +22,8 @@ pub const MAX_LISTS: usize = 8;
 /// The jobs' time per frame on the web, whose build has no thread for them (ms): half of what the frame's other work leaves
 /// of the display's period; or SLICE_SHARE of the frame where that is more, and twice that as far as it costs no refresh:
 /// up to what is left of the period, or where the other work alone is longer than it. At least SLICE_LEAST, at most
-/// SLICE_MOST.
+/// SLICE_MOST. In a frame that waits for the GPU for more than a refresh the thread is idle most of the time: IDLE_SHARE of that,
+/// at most IDLE_MOST, or the frames would run their lists again and again before the next ones are made.
 pub struct Slice {
     /// the display's period, as far as frames have shown it, and the other work of a frame
     period: f64,
@@ -33,6 +34,8 @@ pub struct Slice {
 const SLICE_LEAST: f64 = 1.0;
 const SLICE_SHARE: f64 = 0.1;
 const SLICE_MOST: f64 = 4.0;
+const IDLE_SHARE: f64 = 0.25;
+const IDLE_MOST: f64 = 12.0;
 /// What the rings' first way to the camera leaves of a frame (ms; `Slice::fill`): for the browser, and a frame longer than
 /// the last.
 const FILL_SPARE: f64 = 3.0;
@@ -56,6 +59,9 @@ impl Slice {
         let (left, share) = (self.period - self.busy, SLICE_SHARE * interval);
         let free = if left > 0.0 { left.min(2.0 * share) } else { 2.0 * share };
         self.ms = (0.5 * left).max(share).max(free).clamp(SLICE_LEAST, SLICE_MOST);
+        if interval > 2.2 * self.period && self.busy < 0.5 * interval {
+            self.ms = self.ms.max((IDLE_SHARE * (interval - self.busy)).min(IDLE_MOST));
+        }
     }
 
     /// The rings' time in this frame after `sliced` ms of the job's. `first`: they have yet to reach a camera, the light
@@ -537,6 +543,10 @@ pub mod tests {
         assert!((settle(18.0, 17.0) - 3.6).abs() < 0.01);
         assert!((settle(33.3, 15.0) - 3.33).abs() < 0.01);
         assert_eq!(settle(200.0, 200.0), SLICE_MOST);
+        // one that waits for the GPU, and one that only seems to
+        assert!((settle(55.0, 15.0) - 10.0).abs() < 0.01);
+        assert_eq!(settle(150.0, 15.0), IDLE_MOST);
+        assert_eq!(settle(55.0, 30.0), SLICE_MOST);
     }
 
     /// Until the rings first reach a camera they take what a frame leaves, and never more.

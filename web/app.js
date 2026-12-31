@@ -515,6 +515,8 @@ const poll = setInterval(() => {
   if (!built) { built = true; cur = st.controls; buildSimple(cat, st); buildControls(cat, st); toCanvas(); }
   for (const f of syncs) f(st.controls);   // scripted changes show in the panel
   if (full && !hidden) $('hud').innerHTML = hudHtml(st);
+  // the minimal mode's counter (the full one's is the HUD's headline)
+  $('fps').innerHTML = st.fps > 0 ? `<b>${st.fps.toFixed(0)}</b> fps · ${(1000 / st.fps).toFixed(1)} ms` : '';
 }, 250);
 
 sceneRow();

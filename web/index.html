@@ -112,6 +112,9 @@ input[type=range]::-moz-range-thumb{width:13px;height:13px;border:0;border-radiu
 .stats b{font-size:17px;font-weight:600;letter-spacing:-.01em}
 .stats small{display:block;color:var(--dim);font-size:9.5px;letter-spacing:.07em;text-transform:uppercase;margin-top:-2px}
 .stats .res{margin-left:auto;color:var(--dim);align-self:flex-start}
+#fps{right:var(--right);top:var(--top);padding:7px 11px;color:var(--mut);font-size:11.5px;font-variant-numeric:tabular-nums;white-space:nowrap;pointer-events:none}
+#fps b{color:var(--fg);font-weight:600;font-size:12.5px}
+#fps:empty,body.full #fps{display:none}
 #hud .more{margin-top:8px;padding-top:6px;border-top:1px solid var(--line)}
 #hud h4{margin:8px 0 3px;color:var(--dim);font-size:9.5px;font-weight:600;letter-spacing:.08em;text-transform:uppercase}
 #hud h4:first-child{margin-top:0}
@@ -170,6 +173,7 @@ body.hidden .pad:not(.on){opacity:.2}
     <div id="hint" class="hint"></div>
   </div>
 </div>
+<div id="fps" class="glass ui" title="Frames per second, and the time each takes"></div>
 <div id="hud" class="glass ui" title="Show or hide the details"></div>
 <button id="showbtn" class="ui" type="button" title="Show the UI"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12S6 5 12 5s9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7z"/><circle cx="12" cy="12" r="3"/></svg></button>
 <script type="module" src="app.js"></script>
