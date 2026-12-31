@@ -285,7 +285,7 @@ function cameraRow() {
   const reset = el('button', 'icon-btn'); reset.type = 'button'; reset.title = 'Reset the camera';
   reset.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>';
   reset.onclick = () => { wasm?.rc_set('camReset', '1'); setParam('cam', null); };
-  row('Camera', null, segmented([['walk', 'Walk'], ['fly', 'Fly'], ['orbit', 'Orbit']], c => c.cam, v => set('cam', v)), reset);
+  row('Camera', null, segmented([['walk', 'Walk'], ['fly', 'Fly'], ['orbit', 'Orbit']], c => c.cam, v => { set('cam', v); if (v === 'walk') lookAround(); }), reset);
 }
 
 // Quality presets: settings that trade GPU cost for quality. The control shows the preset the current settings match
@@ -385,7 +385,7 @@ const HINT = matchMedia('(pointer:coarse)').matches ? {
   fly: 'Left stick flies · right stick or a drag looks',
   orbit: 'Drag to orbit · pinch to zoom · left stick moves',
 } : {
-  walk: 'Drag to look · WASD to walk · Shift runs · Space jumps',
+  walk: 'Click, then the mouse looks · Esc frees it · WASD to walk · Shift runs · Space jumps',
   fly: 'Drag to look · WASD to fly · Q/E down/up · Shift ×4 · wheel sets speed',
   orbit: 'Drag to orbit · wheel or pinch to zoom',
 };
@@ -400,7 +400,7 @@ function resetPanel() {
   $('hud').replaceChildren();
   $('hint').textContent = '';
   syncs.length = 0;
-  syncs.push(hint);
+  syncs.push(hint, followCamera);
 }
 
 // ---- modes --------------------------------------------------------------------------------------------------------
@@ -435,6 +435,26 @@ for (const ev of ['pointermove', 'pointerdown']) addEventListener(ev, wake, { pa
 const small = matchMedia('(max-width: 640px)').matches;
 if (small) $('ui').classList.add('collapsed');
 applyUi();
+
+// ---- mouse look ---------------------------------------------------------------------------------------------------
+// On foot the mouse turns the view with no button held (viewer.rs orbit). Browsers capture it only on a click or a key:
+// a click on the view, the Walk button, or the first step. Once freed (Esc), only a click or the button captures it again.
+let onFoot = false, freed = false;
+const captured = () => document.pointerLockElement === canvas;
+async function lookAround() {
+  if (TOUCH || captured()) return;
+  try { await canvas.requestPointerLock(); } catch { /* the browser refused: dragging still looks */ }
+}
+canvas.addEventListener('click', e => { if (onFoot && e.pointerType !== 'touch') lookAround(); });
+addEventListener('keydown', e => {
+  if (onFoot && !freed && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && /^Key[WASD]$/.test(e.code)) lookAround();
+});
+document.addEventListener('pointerlockchange', () => {
+  if (!captured()) freed = true;
+  try { wasm?.rc_set('mouseLook', captured() ? '1' : '0'); } catch { /* the instance has stopped */ }
+});
+// (split view: the mouse drags the divider)
+const followCamera = c => { onFoot = c.cam === 'walk' && c.view !== 'split'; if (!onFoot && captured()) document.exitPointerLock(); };
 
 // ---- thumbsticks (touch devices) ----------------------------------------------------------------------------------
 // The left one flies, the right one looks (viewer.rs orbit). Each follows the finger that landed on it until that lifts.

@@ -11,8 +11,9 @@ use crate::solver::{CascadeInfo, Solver};
 use crate::state::{FrameState, SharedFrame};
 use bevy::asset::RenderAssetUsages;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
-use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorOptions};
 use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured};
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
 use bytemuck::{Pod, Zeroable};
@@ -836,6 +837,9 @@ pub struct Controls {
     speed: f32,
     /// the page's thumbsticks, each right and down in -1..1 (setting sticks): the one that moves, the one that looks
     sticks: [f32; 4],
+    /// the mouse is captured and its movement turns the walking camera, no button held: on the web the page captures it
+    /// (setting mouseLook), natively `orbit` does
+    mouse_look: bool,
     yaw: f32,
     pitch: f32,
     dist: f32,
@@ -999,6 +1003,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
                 ms => Some(ms.parse().unwrap_or(c.last_time)),
             }
         }
+        "mouseLook" => c.mouse_look = v == "1",
         "sticks" => {
             let s: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).filter(|x: &f32| x.is_finite()).collect();
             match s.try_into() { Ok(s) => c.sticks = s, Err(_) => return false }
@@ -1446,6 +1451,7 @@ impl Controls {
             eye: c.target + dir_of(yaw, pitch) * dist,
             speed: (cfg.diag / 12.0).max(0.5),
             sticks: [0.0; 4],
+            mouse_look: false,
             yaw,
             pitch,
             dist,
@@ -1570,7 +1576,10 @@ fn keys(
         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
     }
     if kb.just_pressed(KeyCode::Escape) {
-        exit.write(AppExit::Success);
+        // the first one frees a captured mouse
+        if !std::mem::take(&mut c.mouse_look) {
+            exit.write(AppExit::Success);
+        }
     }
 }
 
@@ -1607,6 +1616,8 @@ impl Controls {
 
 /// The walking camera's speed (m/s), 2.5 times that with shift.
 const WALK_SPEED: f32 = 1.8;
+/// The captured mouse's turn (radians per pixel moved).
+const MOUSE_TURN: f32 = 0.0025;
 
 fn orbit(
     mut c: ResMut<Controls>,
@@ -1614,21 +1625,40 @@ fn orbit(
     buttons: Res<ButtonInput<MouseButton>>,
     kb: Res<ButtonInput<KeyCode>>,
     scroll: Res<AccumulatedMouseScroll>,
+    motion: Res<AccumulatedMouseMotion>,
     touches: Res<Touches>,
     time: Res<Time>,
-    window: Option<Single<&Window>>,
+    mut window: Option<Single<(&Window, &mut CursorOptions)>>,
+    mut could_look: Local<bool>,
 ) {
     if cfg.opts.shot.is_some() || cfg.opts.bench.is_some() {
         return;
     }
-    let (cursor, win_w) = window.map_or((None, headless_res().x as f32), |w| (w.cursor_position(), w.width()));
+    // Natively the mouse is captured on starting to walk or coming back to the window, and again by a click once Escape
+    // has freed it.
+    if let (Some(w), false) = (&mut window, cfg!(target_arch = "wasm32")) {
+        let (w, cursor) = &mut **w;
+        let can = c.fly && c.walk && w.focused;
+        c.mouse_look = can && (c.mouse_look || !*could_look || buttons.just_pressed(MouseButton::Left));
+        *could_look = can;
+        let grab = if c.mouse_look { CursorGrabMode::Locked } else { CursorGrabMode::None };
+        if cursor.grab_mode != grab {
+            cursor.grab_mode = grab;
+            cursor.visible = !c.mouse_look;
+        }
+    }
+    let looking = c.mouse_look && c.fly && c.walk;
+    if looking {
+        c.turning += Vec2::new(-motion.delta.x, motion.delta.y) * MOUSE_TURN;
+    }
+    let (cursor, win_w) = window.map_or((None, headless_res().x as f32), |w| (w.0.cursor_position(), w.0.width()));
     let mut fingers: Vec<_> = touches.iter().collect();
     fingers.sort_unstable_by_key(|t| t.id());
     // one finger drags as the mouse does
     let finger = if let [t] = fingers[..] { Some(t) } else { None };
     let (at, held, down, reach) = match finger {
         Some(t) => (Some(t.position()), true, touches.just_pressed(t.id()), 24.0),
-        None => (cursor, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left), 8.0),
+        None => (cursor, !looking && buttons.pressed(MouseButton::Left), !looking && buttons.just_pressed(MouseButton::Left), 8.0),
     };
     // split view: drag the divider (within `reach` px of it)
     if down && c.view == 2 && at.is_some_and(|p| (p.x - c.split * win_w).abs() < reach) {
