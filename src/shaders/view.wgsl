@@ -781,11 +781,21 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
 // then the offset point and normal). A pixel takes the bilinear mean of the quads around it that lie on its surface
 // (as near_from_grid: offset from its tangent plane and distance within its pixel footprint, normals within about 25
 // degrees) with its roughness within REFL_HALF_DR; where none does, the lobe's merged light from its own point, untraced.
+// Where the four pixels around don't stand for it (own_lobe: a wire, a bolt's head, the rim of a mirror), a pixel's lobe is
+// traced on its own, in the same pass: a quad with such pixels takes three more points, after the quads', and leaves their
+// number (from 1; 0: none) beside its roughness (spec_tag). One quad in OWN_QUADS can; what they are short of is interpolated.
 const REFL_HALF_DR: f32 = .05;
+const OWN_QUADS: u32 = 8u;   // = viewer.rs
+fn own_quads() -> u32 { let nq = quads(); return nq.x * nq.y / OWN_QUADS; }
+fn spec_points() -> u32 { let nq = quads(); return nq.x * nq.y + 3u * own_quads(); }
+// the roughness (in 63rds) and the number, exact in a float up to 2^18 of them
+fn spec_tag(rough: f32, own: u32) -> f32 { return f32(64u * own + u32(saturate(rough) * 63. + .5)); }
+fn tag_rough(w: f32) -> f32 { return f32(u32(w) & 63u) / 63.; }
 // A coated pixel's own lobe (COATS), blurry and untraced, goes with it: in a block of one entry a quad after the others,
 // its radiance and roughness (-1: no coat), interpolated by the same weights over the coated points alone.
-fn spec_base_at(q: u32) -> u32 { let nq = quads(); return spec_at(nq.x * nq.y) + q; }
-fn quad_words() -> u32 { return select(5u, 6u, COATS); }   // entries a quad: NEAR's 3, these 2, the coated ones' 1
+fn spec_base_at(q: u32) -> u32 { return spec_at(spec_points()) + q; }
+// the entries of all of them: NEAR's 3 a quad, these 2 a point, the coated ones' 1 a quad
+fn quads_n() -> u32 { let nq = quads(); return select(3u, 4u, COATS) * nq.x * nq.y + 2u * spec_points(); }
 var<private> g_base: vec4f;     // the lobe under the pixel's coat, as lobe_radiance gives it
 var<private> g_base_m: f32;     // and its g_lobe_m
 fn spec_at(q: u32) -> u32 {
@@ -797,49 +807,97 @@ fn spec_half(pn: vec3f, n: vec3f, R: vec3f, rough: f32, mat: Material) -> vec4f 
   let w = u32(frame.res.x); let s = vec2f(f32(g_di % w), f32(g_di / w)) * .5;
   let q0 = vec2i(floor(s)); let f = s - vec2f(q0); let nq = vec2i(quads());
   let fp = 2. * length(pn - frame.eye.xyz) * frame.tan_h / frame.res.y;
-  var acc = vec3f(0.); var ws = 0.;
+  var acc = vec3f(0.); var ws = 0.; var wb0 = 0.;
+  // the pixel's own point
+  let px = vec2u(g_di % w, g_di / w); let i = (px.x & 1u) + 2u * (px.y & 1u); var own = false;
+  if (i > 0u) {
+    let t = u32(hist[spec_at(u32(q0.y * nq.x + q0.x))].w) / 64u;
+    if (t > 0u) {
+      let k = spec_at(u32(nq.x * nq.y) + 3u * (t - 1u) + i - 1u);
+      own = hist[k + 1u].x < 1e29; if (own) { acc = hist[k].rgb; ws = 1.; }
+    }
+  }
   for (var j = 0; j < 4; j++) {
+    if (own && !coat) { break; }
     let o = vec2i(j & 1, j >> 1); let q = q0 + o;
     let wb = mix(1. - f.x, f.x, f32(o.x)) * mix(1. - f.y, f.y, f32(o.y));
     if (wb <= 0. || any(q >= nq)) { continue; }
     let k = spec_at(u32(q.y * nq.x + q.x)); let s1 = hist[k + 1u];
     if (s1.x > 1e29) { continue; }
-    let dp = s1.xyz - pn;
-    if (abs(dot(dp, n)) > 1.5 * fp + .01 || length(dp) > 6. * fp + .03 || dot(unpack_n(s1.w), n) < .9) { continue; }
+    if (!spec_near(pn, n, s1.xyz, unpack_n(s1.w), fp)) { continue; }
     let s0 = hist[k];
-    if (abs(s0.w - mat.rough) > REFL_HALF_DR) { continue; }   // (the material's: the traced lobe's differs from pixel to pixel on a rim, rough_px)
+    if (abs(tag_rough(s0.w) - mat.rough) > REFL_HALF_DR) { continue; }   // (the material's: the traced lobe's differs from pixel to pixel on a rim, rough_px)
     if (coat) {
       let b = hist[spec_base_at(u32(q.y * nq.x + q.x))]; if (b.w < 0.) { continue; }
-      base += wb * b.rgb;
+      base += wb * b.rgb; wb0 += wb;
     }
-    acc += wb * s0.rgb; ws += wb;
+    if (!own) { acc += wb * s0.rgb; ws += wb; }
   }
-  if (ws > 0.) { g_base = vec4f(base / ws, 0.); return vec4f(acc / ws, 0.); }
+  if (ws > 0. && (!coat || wb0 > 0.)) { g_base = vec4f(base / max(wb0, 1e-6), 0.); return vec4f(acc / ws, 0.); }
   // (both of a coated pixel's lobes through one call: GPU compilers inline every call)
   var L = vec4f(0.);
   for (var j = select(1, 0, coat); j < 2; j++) {
     if (coat && j == 1) { g_base = L; g_base_m = g_lobe_m; }
+    if (own && j == 1) { g_lobe_m = 0.; return vec4f(acc, 0.); }
     L = spec_radiance(pn, n, R, select(mat.rough, rough, j == 1));
   }
   return L;
 }
+// whether the lobe at q (normal m) can stand for that at p (normal n), fp the pixel's footprint there
+fn spec_near(p: vec3f, n: vec3f, q: vec3f, m: vec3f, fp: f32) -> bool {
+  let d = q - p; return abs(dot(d, n)) <= 1.5 * fp + .01 && length(d) <= 6. * fp + .03 && dot(m, n) >= .9;
+}
+// Whether pixel px (its quad's i-th, i > 0) needs its lobe traced on its own: it is a sharp one, and of the pixels it would
+// be interpolated from (the quads' first) one on its surface is turned so far that the turn is most of the lobe's width
+// (rough_px's measure), or none is on its surface.
+fn own_lobe(px: vec2i, i: u32) -> bool {
+  let r = vec2i(frame.res); if (any(px >= r)) { return false; }
+  let g = gb_normal(px); if (g.w <= 0.) { return false; }
+  let p = gb_point(px); let mat = material(p, g.w - 1.); if (lambert(mat)) { return false; }
+  let rough = select(mat.rough, mat.coat_rough, coated(mat)); if (rough > OWN_ROUGH) { return false; }
+  let a2 = max(rough * rough * rough * rough, 1e-5);
+  let fp = 2. * length(p - frame.eye.xyz) * frame.tan_h / frame.res.y; let o = vec2i(vec2u(i & 1u, i >> 1u)); var any_near = false;
+  for (var j = 0; j < 4; j++) {
+    let c = vec2i(j & 1, j >> 1); if (any(c > o)) { continue; }
+    let q = px - o + 2 * c; if (any(q >= r)) { continue; }
+    let m = gb_normal(q); if (m.w <= 0. || !spec_near(p, g.xyz, gb_point(q), m.xyz, fp)) { continue; }
+    any_near = true; let d = m.xyz - g.xyz; if (.64 * (dot(d, d) - .0027) > a2) { return true; }
+  }
+  return !any_near;
+}
+const OWN_ROUGH: f32 = .5;   // rougher lobes differ little from their merged light
 @compute @workgroup_size(8, 8)
 fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
   let nq = quads(); if (gid.x >= nq.x || gid.y >= nq.y) { return; }
-  let k = spec_at(gid.y * nq.x + gid.x);
-  hist[k + 1u] = vec4f(1e30);
+  let g = gid.y * nq.x + gid.x; let k = spec_at(g);
+  hist[k] = vec4f(0.); hist[k + 1u] = vec4f(1e30);
+  if (COATS) { hist[spec_base_at(g)] = vec4f(-1.); }
   if (DIRECT_ONLY || frame.gi == 0u) { return; }
-  let res = frame.res; let px = vec2i(gid.xy) * 2;
+  let px = vec2i(gid.xy) * 2;
   g_mark = select(0u, 1u, frame.lod2.w > 0.);   // the probes the lobe reads, marked for the LOD as main marks them
-  let rd = px_ray(vec2f(px));
-  g_di = u32(px.y) * u32(res.x) + u32(px.x);
+  var own = 0u; for (var i = 1u; i < 4u; i++) { if (own_lobe(px + vec2i(vec2u(i & 1u, i >> 1u)), i)) { own |= 1u << i; } }
+  var t = 0u;
+  if (own != 0u) { t = atomicAdd(&hit_lists[4u + 3u * spec_points()], 1u) + 1u; if (t > own_quads()) { t = 0u; own = 0u; } }
+  hist[k] = vec4f(0., 0., 0., spec_tag(0., t));
+  // (one call site for the four: GPU compilers inline every call)
+  for (var i = 0u; i < 4u; i++) {
+    if (i > 0u && t == 0u) { break; }
+    let e = select(nq.x * nq.y + 3u * (t - 1u) + i - 1u, g, i == 0u);
+    if (i > 0u && ((own >> i) & 1u) == 0u) { hist[spec_at(e) + 1u] = vec4f(1e30); continue; }
+    spec_point_at(px + vec2i(vec2u(i & 1u, i >> 1u)), e, i == 0u, t);
+  }
+}
+// the lobe of pixel px, as point e; first: a quad's, which has the lobe under a coat as well
+fn spec_point_at(px: vec2i, e: u32, first: bool, own: u32) {
+  let rd = px_ray(vec2f(px)); let k = spec_at(e);
+  g_di = u32(px.y) * u32(frame.res.x) + u32(px.x);
   let hit = primary_hit(frame.eye.xyz, rd, px);
   if (!hit.ok) { return; }
   let mat = surf_mat(hit.p, hit.id); let rough = traced_rough(mat);
   if (lambert(mat)) { return; }
   let pn = hit.p + hit.n * frame.bias;
   let R = reflect(rd, hit.n); var Lb = vec4f(0.); var bm = 0.;
-  if (coated(mat)) { Lb = lobe_radiance(pn, hit.n, R, mat.rough, false); bm = g_lobe_m; }   // (the lobe under the coat)
+  if (first && coated(mat)) { Lb = lobe_radiance(pn, hit.n, R, mat.rough, false); bm = g_lobe_m; }   // (the lobe under the coat)
   let L = lobe_radiance(pn, hit.n, R, rough, true); var E = vec3f(0.);
   if (L.a > 0. || g_lobe_m > 0. || Lb.a > 0. || bm > 0.) {
     E = irr_at(pn, hit.n, false, MV_FIND);
@@ -849,16 +907,15 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
       if (near_match(hist[near_raw(q) + 1u], pn, hit.n, near_fp(pn), 1.) > 0.) { E += g_pf_miss * hist[near_flt(q)].rgb; }
     }
   }
-  hist[k] = vec4f(spec_mix(L, E), mat.rough);
-  let g = gid.y * nq.x + gid.x;
-  if (COATS) { g_lobe_m = bm; hist[spec_base_at(g)] = vec4f(spec_mix(Lb, E), select(-1., mat.rough, coated(mat))); }
-  let at = 3u * g; var w = vec4f(0.); var i = 0u;
+  hist[k] = vec4f(spec_mix(L, E), spec_tag(mat.rough, own));
+  if (COATS && first) { g_lobe_m = bm; hist[spec_base_at(e)] = vec4f(spec_mix(Lb, E), select(-1., mat.rough, coated(mat))); }
+  let at = 3u * e; var w = vec4f(0.); var i = 0u;
   for (var j = 0; j < 2; j++) {
     let h = g_lobe_h[j]; if (h.w == 0.) { continue; }
     w[2u * i] = h.w * (1. - lobe_wide(L, E)); w[2u * i + 1u] = h.dq; i++; hits[at + i] = vec4f(h.q, pack_n(R));
   }
   if (i > 0u) { hits[at] = w; }
-  list_hits(g, i, nq.x * nq.y, 2u);
+  list_hits(e, i, spec_points(), 2u);
   hist[k + 1u] = vec4f(pn, pack_n(hit.n));
 }
 fn hue(h: f32) -> vec3f { return clamp(abs(fract(h + vec3f(0., 2. / 3., 1. / 3.)) * 6. - 3.) - 1., vec3f(0.), vec3f(1.)); }
@@ -981,16 +1038,16 @@ fn dl_stride() -> u32 { return u32(vu.dl.y); }
 fn dl_fac_at(px: vec2u) -> vec2u {
   let s = dl_stride(); let w = u32(frame.res.x);
   if (s == 1u) { return vec2u(0u, npx()) + px.y * w + px.x; }
-  let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u; let r = px / s;
-  let k = 2u * npx() + quad_words() * nq.x * nq.y + TILE_N * nt.x * nt.y + 3u * (r.y * ((w + s - 1u) / s) + r.x);
+  let nt = (vec2u(frame.res) + 7u) / 8u; let r = px / s;
+  let k = 2u * npx() + quads_n() + TILE_N * nt.x * nt.y + 3u * (r.y * ((w + s - 1u) / s) + r.x);
   return vec2u(k, k + 1u);
 }
 // The refined samples (dl_main), after the grid's entries: sample t's two entries, laid out as the grid's. The
 // entry before them holds the samples' step q.
 fn dl_grid() -> vec2u { return (vec2u(frame.res) + dl_stride() - 1u) / dl_stride(); }
 fn dl_refined_at(t: u32) -> u32 {
-  let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u; let g = dl_grid();
-  return 2u * npx() + quad_words() * nq.x * nq.y + TILE_N * nt.x * nt.y + 3u * g.x * g.y + 1u + 2u * t;
+  let nt = (vec2u(frame.res) + 7u) / 8u; let g = dl_grid();
+  return 2u * npx() + quads_n() + TILE_N * nt.x * nt.y + 3u * g.x * g.y + 1u + 2u * t;
 }
 // how many samples fit after the grid: from stride 4 on, at least 2x2 for every cell, and every pixel of a small image
 // (viewer.rs nfac)

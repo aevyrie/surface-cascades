@@ -401,7 +401,7 @@ impl ViewPasses {
         let (_, g) = near_grid(f.res, f.near_points);
         let near = [2 + g[0] * g[1] * u.near[1], 0, 0, 0, 1, 2 * f.res.x * f.res.y, near_hits(u.near[1]), 0];
         uploads.write_buffer(&self.near_hit_u, 0, bytemuck::cast_slice(&near));
-        let lobe = [2 + 2 * f.res.x.div_ceil(2) * f.res.y.div_ceil(2), 0, 0, 0, 2, spec_at(f.res) as u32, LOBE_HITS, 0];
+        let lobe = [2 + 2 * lobe_points(f.res), 0, 0, 0, 2, spec_at(f.res) as u32, LOBE_HITS, 0];
         uploads.write_buffer(&self.lobe_hit_u, 0, bytemuck::cast_slice(&lobe));
         self.prepare_raster(uploads, f, jit);
         self.frame_no = self.frame_no.wrapping_add(1);
@@ -459,9 +459,9 @@ impl ViewPasses {
         let res = f.res;
         self.select_reference(device, solver, f);
         let (_, g) = near_grid(res, f.near_points);
-        let quads = res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
+        let lobes = lobe_points(res) as u64;
         let (rays, pts) = (f.near_rays.clamp(1, 16), g[0] as u64 * g[1] as u64);
-        let hits = ((pts * near_hits(rays) as u64).max(quads * LOBE_HITS as u64), (pts * (rays as u64 + 1)).max(quads * 3) + 4);
+        let hits = ((pts * near_hits(rays) as u64).max(lobes * LOBE_HITS as u64), (pts * (rays as u64 + 1)).max(lobes * 3) + 5);
         if self.target.as_ref().is_some_and(|t| t.id == id && t.res == res && t.hits.0 >= hits.0 && t.hits.1 >= hits.1) {
             if let (Some(t), Some(r)) = (&self.target, &mut self.reference) {
                 r.set_target(device, view, &t._hdr, res);
@@ -472,14 +472,14 @@ impl ViewPasses {
         let nquad = res.x.div_ceil(2) as u64 * res.y.div_ceil(2) as u64;
         // view scratch (view.wgsl): direct irradiance and highlights (npx each), NEAR (3 per grid point:
         // near_grid, at most a quad each), tiles (TILE_N per 8x8 pixels),
-        // quarter-rate reflections (2 per quad: spec_at; with clear coats 3: spec_base_at), the marched pixels' shadow factors
+        // quarter-rate reflections (2 per point: spec_at; with clear coats one more per quad: spec_base_at), the marched pixels' shadow factors
         // and irradiance (dl_fac_at: 3 per grid pixel, the grid's stride at least 2) and in the room it leaves the refined
         // samples' (dl_refined_at: 2 each, room for 2x2 in every cell from stride 4 on, and for every pixel of a small image)
         let ntile = res.x.div_ceil(8) as u64 * res.y.div_ceil(8) as u64;
         let small = npx <= DL_SMALL;
         let ngrid = res.x.div_ceil(4) as u64 * res.y.div_ceil(4) as u64;
         let nfac = (3 * nquad).max(11 * ngrid).max(if small { 3 * ngrid + 128 * ntile } else { 0 });
-        let scratch = (2 * npx + (5 + solver.prelude.coats as u64) * nquad + TILE_N * ntile + nfac + 1) * 16;
+        let scratch = (2 * npx + (3 + solver.prelude.coats as u64) * nquad + 2 * lobes + TILE_N * ntile + nfac + 1) * 16;
         // one buffer and one binding (main.rs device_limits: the adapter's buffer sizes)
         let lim = device.limits();
         let cap = lim.max_buffer_size.min(lim.max_storage_buffer_binding_size);
@@ -660,9 +660,10 @@ impl ViewPasses {
             }
             // the quarter-rate reflections (view.wgsl spec_main) on the G-buffer, before the view pass reads them
             if let (2, Some(sp)) = (f.primary, sp.as_ref().and_then(Pipe::get)) {
-                let points = points_list(t.res.x.div_ceil(2) * t.res.y.div_ceil(2) * 2);
-                for at in [0, points] {
-                    enc.clear_buffer(&t.lists, at, Some(8));
+                let n = lobe_points(t.res);
+                let points = points_list(n * 2);
+                for (at, len) in [(0, 8), (points, 8), (points_list(n * 3) + 8, 4)] {
+                    enc.clear_buffer(&t.lists, at, Some(len));
                 }
                 serial_barrier(enc);
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("reflections"), timestamp_writes: timer.writes(if b { "reflections B" } else { "reflections" }) });
@@ -914,6 +915,12 @@ fn points_list(n: u32) -> u64 {
 }
 /// vec4s per quarter-rate reflection point for its hits (view.wgsl spec_main)
 const LOBE_HITS: u32 = 3;
+/// view.wgsl spec_points: the reflections' points, one of each 2x2 pixels and three more for one quad in OWN_QUADS
+fn lobe_points(res: UVec2) -> u32 {
+    const OWN_QUADS: u32 = 8;
+    let quads = res.x.div_ceil(2) * res.y.div_ceil(2);
+    quads + 3 * (quads / OWN_QUADS)
+}
 /// view.wgsl spec_at's first element in the view scratch
 fn spec_at(res: UVec2) -> u64 {
     let n = |d: u32| res.x.div_ceil(d) as u64 * res.y.div_ceil(d) as u64;
