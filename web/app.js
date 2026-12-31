@@ -275,7 +275,7 @@ function cameraRow() {
   const reset = el('button', 'icon-btn'); reset.type = 'button'; reset.title = 'Reset the camera';
   reset.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>';
   reset.onclick = () => { wasm?.rc_set('camReset', '1'); setParam('cam', null); };
-  row('Camera', null, segmented([['fly', 'Fly'], ['orbit', 'Orbit']], c => c.cam, v => set('cam', v)), reset);
+  row('Camera', null, segmented([['walk', 'Walk'], ['fly', 'Fly'], ['orbit', 'Orbit']], c => c.cam, v => set('cam', v)), reset);
 }
 
 // Quality presets: settings that trade GPU cost for quality. The control shows the preset the current settings match
@@ -371,9 +371,11 @@ function buildControls(cat, st) {
 }
 
 const HINT = matchMedia('(pointer:coarse)').matches ? {
+  walk: 'Left stick walks · right stick or a drag looks',
   fly: 'Left stick flies · right stick or a drag looks',
-  orbit: 'Drag to orbit · pinch to zoom · left stick flies',
+  orbit: 'Drag to orbit · pinch to zoom · left stick moves',
 } : {
+  walk: 'Drag to look · WASD to walk · Shift runs · Space jumps',
   fly: 'Drag to look · WASD to fly · Q/E down/up · Shift ×4 · wheel sets speed',
   orbit: 'Drag to orbit · wheel or pinch to zoom',
 };

@@ -110,7 +110,7 @@ shader hot reload.
 
 ## Controls
 The web page has no setting keys (its panel holds every setting); there keys only move the fly camera. Natively:
-the camera starts in fly mode (`--cam orbit` starts in orbit). Drag to look/orbit, scroll to change speed (fly) or zoom
+the camera starts in fly mode, in the zoo on foot (`--cam walk|fly|orbit`; walking: eye height, walls stop it, WASD, shift runs, space jumps). Drag to look/orbit, scroll to change speed (fly) or zoom
 (orbit). Touch: one finger drags, two pinch to zoom (orbit); the web page shows two thumbsticks, the left one flies (from
 orbit too) and the right one looks, faster the farther they are pushed. The orbit turns about the centre of the camera preset's room (a glb camera's `room` box), else of the scene;
 switching to orbit picks the room the eye is in. C: fly / orbit camera (fly: WASD, Q/E or space

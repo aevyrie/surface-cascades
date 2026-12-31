@@ -79,6 +79,7 @@ pub fn unload() {
     *LOADED.lock().unwrap() = None;
     *CAMERA_NODE.lock().unwrap() = None;
     *PRESETS.lock().unwrap() = &[];
+    *crate::walk::FIELD.lock().unwrap() = None;
 }
 
 /// The WGSL of the glTF scenes: their geometry and materials are the mesh's (the SDF provider's sdf_baked and

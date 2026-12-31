@@ -425,7 +425,9 @@ impl ClipPlan {
         // the brick pool holds a material id in 8 bits, 0 for none (clipmap.rs, clip_composite.wgsl)
         assert!(mesh_mats.len() <= 255, "{} materials: the clipmap's slots hold at most 255", mesh_mats.len());
         let mover_sdfs = mover_sdfs(&lib, &mv);
-        let mut sdf = Geometry::field(Box::new(move |p| cpu.eval(p)));
+        let cpu: std::sync::Arc<crate::snapper::SdfFn> = std::sync::Arc::new(move |p| cpu.eval(p));
+        *crate::walk::FIELD.lock().unwrap() = Some(cpu.clone());
+        let mut sdf = Geometry::field(Box::new(move |p| cpu(p)));
         sdf.mesh = self.surface;
         SdfProvider {
             wgsl: "sdf_clip.wgsl",

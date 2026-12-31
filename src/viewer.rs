@@ -826,6 +826,9 @@ pub struct Controls {
     // target toward the eye (the fly camera looks along its negation). Dragging in orbit mode turns the camera about
     // `pivot` (the centre of the camera preset's room, else `centre`, the scene's), see `turn`.
     fly: bool,
+    /// the fly camera goes on foot (walk.rs; cam=walk): at eye height, stopped by walls
+    walk: bool,
+    walker: crate::walk::Walker,
     target: Vec3,
     pivot: Vec3,
     centre: Vec3,
@@ -928,7 +931,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, lit:
             "moverContact": c.mover_contact, "freezeCascades": c.freeze, "freeze": c.time_frozen.is_some(),
             "probes": c.probes, "probeAge": c.probe_age, "debug": DEBUG_KEYS[(c.debug as usize).min(DEBUG_KEYS.len() - 1)],
             "view": crate::reference::VIEWS[c.view as usize], "diff": if c.diff_abs { "abs" } else { "rel" },
-            "diffScale": c.diff_scale, "split": c.split, "cam": if c.fly { "fly" } else { "orbit" }, "hud": c.hud,
+            "diffScale": c.diff_scale, "split": c.split, "cam": if !c.fly { "orbit" } else if c.walk { "walk" } else { "fly" }, "hud": c.hud,
             "room": crate::scenes::camera_presets().get(ROOM.load(std::sync::atomic::Ordering::Relaxed)).map_or("", |r| r.0),
         },
     })
@@ -1007,7 +1010,13 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "diff" => c.diff_abs = v == "abs",
         "diffScale" | "diff-scale" => match f() { Some(x) => c.diff_scale = x.max(0.01), None => return false },
         "split" => match f() { Some(x) => c.split = x.clamp(0.0, 1.0), None => return false },
-        "cam" => c.set_fly(v == "fly"),
+        "cam" => {
+            if v != "orbit" {
+                c.walk = v == "walk";
+                c.walker = crate::walk::Walker::placed();
+            }
+            c.set_fly(v != "orbit");
+        }
         // orbit=<yaw°>,<pitch°>,<scale>: turn the orbit camera about its target by these angles and scale its distance
         "orbit" => {
             let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -1030,7 +1039,11 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "room" => {
             let ps = crate::scenes::camera_presets();
             let i = ps.iter().position(|r| r.0 == v).or_else(|| v.parse().ok()).unwrap_or(usize::MAX);
-            return apply_room(c, i);
+            // (on foot, the walk goes on from there)
+            let on_foot = c.fly && c.walk;
+            let ok = apply_room(c, i);
+            c.set_fly(on_foot);
+            return ok;
         }
         _ => return false,
     }
@@ -1144,6 +1157,7 @@ impl Controls {
             return;
         }
         self.sync_eye();
+        self.walker = crate::walk::Walker::placed();
         if !fly {
             self.pivot = room_centre_at(self.eye).unwrap_or(self.pivot);
             self.dist = self.dist.clamp(0.2, self.max_dist);
@@ -1238,7 +1252,7 @@ pub struct CliOpts {
     pub lod_hit_c0: bool,
     pub movers: Option<bool>,
     pub mover_contact: Option<f32>,
-    /// cam=orbit|fly
+    /// cam=walk|fly|orbit
     pub cam: Option<String>,
     pub view: Option<u32>,
     pub diff_abs: bool,
@@ -1406,6 +1420,8 @@ impl Controls {
             split_drag: false,
             time_frozen: o.freeze_time,
             fly,
+            walk: o.cam.as_deref() == Some("walk") || (o.cam.is_none() && cfg.scene_key == "zoo"),
+            walker: crate::walk::Walker::placed(),
             target: c.target,
             pivot: cfg.pivot,
             centre: cfg.pivot,
@@ -1538,6 +1554,9 @@ fn keys(
     }
 }
 
+/// The walking camera's speed (m/s), 2.5 times that with shift.
+const WALK_SPEED: f32 = 1.8;
+
 fn orbit(
     mut c: ResMut<Controls>,
     cfg: Res<ViewerConfig>,
@@ -1614,9 +1633,28 @@ fn orbit(
         } else {
             c.turn(-turn.x, turn.y);
         }
-        let (_, r, _, f) = c.basis();
-        let v = c.speed * MOST * dt;
-        c.eye += (r * go.x - f * go.y) * v;
+        if !c.walk {
+            let (_, r, _, f) = c.basis();
+            let v = c.speed * MOST * dt;
+            c.eye += (r * go.x - f * go.y) * v;
+        }
+    }
+    if c.fly && c.walk {
+        let dt = time.delta_secs().min(0.1);
+        let on = |k: KeyCode| kb.pressed(k) as i32 as f32;
+        let keys = Vec2::new(on(KeyCode::KeyD) - on(KeyCode::KeyA), on(KeyCode::KeyW) - on(KeyCode::KeyS)).normalize_or_zero();
+        let run = if kb.pressed(KeyCode::ShiftLeft) || kb.pressed(KeyCode::ShiftRight) { 2.5 } else { 1.0 };
+        let v = (keys * run + Vec2::new(go.x, -go.y) * 1.5).clamp_length_max(2.5) * WALK_SPEED;
+        // ahead and to the right, level
+        let (s, k) = c.yaw.sin_cos();
+        let v = Vec2::new(-s, -k) * v.y + Vec2::new(k, -s) * v.x;
+        let (eye, jump) = (c.eye, kb.just_pressed(KeyCode::Space));
+        let field = crate::walk::FIELD.lock().unwrap().clone();
+        c.eye = match field {
+            Some(f) => c.walker.step(&*f, eye, v, jump, dt),
+            None => eye + Vec3::new(v.x, 0.0, v.y) * dt,
+        };
+        return;
     }
     // fly: WASD, Q/E (or space) down/up, shift = 4x
     if c.fly {
@@ -1853,7 +1891,7 @@ fn hud(
         c.lod_px,
         on(c.movers),
         DEBUG_VIEWS.get(c.debug as usize).copied().unwrap_or("raw"),
-        if c.fly { "fly (WASD QE, wheel speed)" } else { "orbit" },
+        if c.fly && c.walk { "walk (WASD, space jumps, shift runs)" } else if c.fly { "fly (WASD QE, wheel speed)" } else { "orbit" },
         if c.time_frozen.is_some() { "frozen" } else { "running" },
         crate::reference::VIEWS[c.view as usize],
         if c.diff_abs { "abs" } else { "rel" },
