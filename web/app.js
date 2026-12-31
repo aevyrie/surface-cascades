@@ -386,7 +386,7 @@ const HINT = matchMedia('(pointer:coarse)').matches ? {
   fly: 'Left stick flies · right stick or a drag looks',
   orbit: 'Drag to orbit · pinch to zoom · left stick moves',
 } : {
-  walk: 'Click, then the mouse looks · Esc frees it · WASD to walk · Shift runs · Space jumps',
+  walk: 'Click, then the mouse looks, a click shoots a light · Esc frees it · WASD to walk · Shift runs · Space jumps',
   fly: 'Drag to look · WASD to fly · Q/E down/up · Shift ×4 · wheel sets speed',
   orbit: 'Drag to orbit · wheel or pinch to zoom',
 };
@@ -446,7 +446,11 @@ async function lookAround() {
   if (TOUCH || captured()) return;
   try { await canvas.requestPointerLock(); } catch { /* the browser refused: dragging still looks */ }
 }
-canvas.addEventListener('click', e => { if (onFoot && e.pointerType !== 'touch') lookAround(); });
+// (once captured, a click shoots a glowing ball: orb.rs)
+canvas.addEventListener('click', e => {
+  if (!onFoot || e.pointerType === 'touch') return;
+  if (captured()) { try { wasm?.rc_set('shoot', '1'); } catch { /* the instance has stopped */ } } else lookAround();
+});
 addEventListener('keydown', e => {
   if (onFoot && !freed && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && /^Key[WASD]$/.test(e.code)) lookAround();
 });

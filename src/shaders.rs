@@ -39,6 +39,7 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "near_field.wgsl",
     "near_irr.wgsl",
     "need_bits.wgsl",
+    "orb.wgsl",
     "overlay.wgsl",
     "probe_ref.wgsl",
     "ring_reset.wgsl",
@@ -347,6 +348,7 @@ pub mod tests {
                 ("taa", format!("{}\n{}", src("camera.wgsl"), src("taa.wgsl"))),
                 ("motion blur", format!("{}\n{}", src("camera.wgsl"), src("motion_blur.wgsl"))),
                 ("composite", src("composite.wgsl").to_string()),
+                ("orb", format!("{}\n{}", src("camera.wgsl"), src("orb.wgsl"))),
                 ("flare", src("flare.wgsl").to_string()),
                 ("raster", format!("{}\n{}", src("camera.wgsl"), src("raster.wgsl"))),
             ]

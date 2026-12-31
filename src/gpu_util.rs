@@ -95,6 +95,11 @@ pub fn tex3d_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::
 
 /// A texture of half floats that compute passes write and sample.
 pub fn half_texture(device: &wgpu::Device, label: &str, size: bevy::math::UVec2) -> wgpu::TextureView {
+    half_texture_for(device, label, size, wgpu::TextureUsages::empty())
+}
+
+/// The same, for `more` as well.
+pub fn half_texture_for(device: &wgpu::Device, label: &str, size: bevy::math::UVec2, more: wgpu::TextureUsages) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -103,7 +108,7 @@ pub fn half_texture(device: &wgpu::Device, label: &str, size: bevy::math::UVec2)
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | more,
             view_formats: &[],
         })
         .create_view(&Default::default())

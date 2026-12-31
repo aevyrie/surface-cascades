@@ -173,6 +173,8 @@ pub struct ViewPasses {
     /// temporal antialiasing of the view pass's samples
     taa: crate::taa::Taa,
     motion_blur: crate::motion_blur::MotionBlur,
+    /// the glowing ball
+    orb: crate::orb::OrbPass,
     /// `--vskip count`: the output holds raw shadow-march counters, which the glare pass would overwrite
     sh_count: bool,
     time_dep: bool,
@@ -268,7 +270,7 @@ impl ViewPasses {
             let sub = std::env::var("VIEW_AB").ok().map(|s| s.split("&&&").map(|p| { let (a, b) = p.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) }).collect::<Vec<_>>());
             let wb = wg("VIEW_WG_B");
             (sub.is_some() || wb.is_some() || std::env::var("VIEW_SHADOW_B").is_ok()).then(|| (sub.unwrap_or_default(), wb.or(wg("VIEW_WG")).unwrap_or((8, 8))))
-        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, frame_no: 0, raster, reference: None, ref_init, time_dep, flare: crate::flare::Flare::new(device), taa: crate::taa::Taa::new(device), motion_blur: crate::motion_blur::MotionBlur::new(device), sh_count: vskip & 256 != 0 }
+        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, frame_no: 0, raster, reference: None, ref_init, time_dep, flare: crate::flare::Flare::new(device), taa: crate::taa::Taa::new(device), motion_blur: crate::motion_blur::MotionBlur::new(device), orb: crate::orb::OrbPass::new(device), sh_count: vskip & 256 != 0 }
     }
 
     /// Build the reference (its BVH over every triangle, its buffers) if this frame is the first to show one of its views.
@@ -302,6 +304,8 @@ impl ViewPasses {
         if f.taa && f.motion_blur {
             self.motion_blur.ready();
         }
+        // (compiled with the rest: a shot shouldn't wait for it)
+        self.orb.ready();
         self.view_b = self.view_ab.is_some() && self.frame_no % 2 == 1;
         for b in [false, true] {
             if b && self.view_ab.is_none() {
@@ -378,9 +382,10 @@ impl ViewPasses {
         // motion blur: of the image TAA resolves, in frames where something moves (the reference views stay as they are)
         let blur = taa && f.motion_blur && f.view == 0 && self.motion_blur.ready();
         self.taa.set_blur(device, self.motion_blur.fit(device, blur));
-        let moves = f.primary == 2 && self.raster.as_ref().is_some_and(|r| r.moves(&f.scene_time()));
+        let moves = f.primary == 2 && (f.orb.is_some() || self.raster.as_ref().is_some_and(|r| r.moves(&f.scene_time())));
         let jit = self.taa.prepare(uploads, f, self.frame_no, taa, glare, keep, blur && self.motion_blur.blurs(f, moves));
         self.motion_blur.prepare(uploads, f, blur, moves, jit);
+        self.orb.prepare(uploads, f, jit);
         let u = ViewU {
             near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), 0],
             near_dist: { let (s, g) = near_grid(f.res, f.near_points); [f.near_dist, s, g[0] as f32, g[1] as f32] },
@@ -495,8 +500,8 @@ impl ViewPasses {
         let hist = storage_zeroed(device, "view scratch", scratch);
         let gbuf = GBuffer::new(device, if self.raster.is_some() { res } else { UVec2::ONE });
         let hdr = storage_zeroed(device, "view hdr", npx * 16);
-        // the view pass's samples (TAA input)
-        let raw = half_texture(device, "view samples", res);
+        // the view pass's samples, with the ball drawn over them
+        let raw = half_texture_for(device, "view samples", res, wgpu::TextureUsages::RENDER_ATTACHMENT);
         // LTC LUTs for rectangle-light highlights (view.wgsl ltc_lut)
         let ltc = storage_init(device, "ltc luts", &ltc_luts());
         let bg_view = bind_group_skip(
@@ -595,6 +600,7 @@ impl ViewPasses {
         self.flare.set_target(device, &raw, &hdr, view, res);
         self.taa.set_target(device, &raw, &hdr, view, self.flare.glare().expect("flare target"), &gbuf.views[3], res);
         self.motion_blur.set_target(&raw, &gbuf.views[3], view, res);
+        self.orb.set_target(device, &raw, &gbuf.views[0], &gbuf.views[3]);
         self.target = Some(Target { id, res, bg_view, bg_overlay, bg_ov_mover, bg_edge, edges, edge_args, bg_trace, bg_near_hits, bg_lobe_hits, hits, lists, gbuf, _hdr: hdr });
     }
 
@@ -717,6 +723,7 @@ impl ViewPasses {
             let wg = if b { self.view_ab.as_ref().unwrap().1 } else { self.view_wg };
             pass.dispatch_workgroups(t.res.x.div_ceil(wg.0), t.res.y.div_ceil(wg.1), 1);
         }
+        self.orb.encode(enc, timer);
         // lens glare from the samples, before TAA, which adds it (with TAA off, the glare's composite does)
         self.flare.encode(enc, timer);
         self.taa.encode(enc, timer);
@@ -864,6 +871,9 @@ pub struct Controls {
     /// the moving eye's velocity (`ease_move`)
     moving: Vec3,
     drag: Option<Vec2>,
+    /// the glowing ball in flight, and how many were shot
+    orb: Option<crate::orb::Orb>,
+    shots: u32,
     /// how often the camera was put elsewhere at once (FrameState::cuts)
     cuts: u32,
     last_time: f64,
@@ -1028,6 +1038,8 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
             }
         }
         "mouseLook" => c.mouse_look = v == "1",
+        // shoots a glowing ball along the view (orb.rs)
+        "shoot" => c.shoot(cfg),
         "sticks" => {
             let s: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).filter(|x: &f32| x.is_finite()).collect();
             match s.try_into() { Ok(s) => c.sticks = s, Err(_) => return false }
@@ -1364,7 +1376,7 @@ impl Plugin for ViewerPlugin {
             // while a scene is loaded (loader.rs installs and removes its ViewerConfig and Controls)
             .add_systems(
                 Update,
-                (apply_queued, keys, orbit, bench_frame, (resize_output, publish_state, ghost_test).chain(), hud, auto_shot)
+                (apply_queued, keys, orbit, fly_orb, bench_frame, (resize_output, publish_state, ghost_test).chain(), hud, auto_shot)
                     .chain()
                     .run_if(resource_exists::<ViewerConfig>),
             )
@@ -1486,6 +1498,8 @@ impl Controls {
             turning: Vec2::ZERO,
             moving: Vec3::ZERO,
             drag: None,
+            orb: None,
+            shots: 0,
             cuts: 0,
             last_time: 0.0,
             start: true,
@@ -1634,6 +1648,13 @@ impl Controls {
         }
     }
 
+    /// Shoots a glowing ball along the view, in place of the one in flight.
+    fn shoot(&mut self, cfg: &ViewerConfig) {
+        let (eye, _, up, fw) = self.basis();
+        self.shots = self.shots.wrapping_add(1);
+        self.orb = Some(crate::orb::Orb::shoot(self.shots, eye, fw, up, cfg.exposure));
+    }
+
     /// The eye's velocity this frame, on its way to `v`; at rest once it is a thousandth of `full`.
     fn ease_move(&mut self, v: Vec3, full: f32, dt: f32) -> Vec3 {
         let m = v + (self.moving - v) * (-dt / MOVE_EASE).exp();
@@ -1646,6 +1667,15 @@ impl Controls {
 const WALK_SPEED: f32 = 1.8;
 /// The captured mouse's turn (radians per pixel moved).
 const MOUSE_TURN: f32 = 0.0025;
+
+/// The glowing ball's next stretch.
+fn fly_orb(mut c: ResMut<Controls>, time: Res<Time>) {
+    let Some(o) = c.orb else { return };
+    // (scripted runs: a fixed frame rate)
+    let dt = if crate::render::HEADLESS.load(std::sync::atomic::Ordering::Relaxed) { 1.0 / 60.0 } else { time.delta_secs().min(0.1) };
+    let field = crate::walk::FIELD.lock().unwrap().clone();
+    c.orb = o.step(field.as_deref(), dt);
+}
 
 fn orbit(
     mut c: ResMut<Controls>,
@@ -1667,6 +1697,10 @@ fn orbit(
     if let (Some(w), false) = (&mut window, cfg!(target_arch = "wasm32")) {
         let (w, cursor) = &mut **w;
         let can = c.fly && c.walk && w.focused;
+        // (the click that captures it doesn't shoot; on the page, web/app.js tells them apart)
+        if can && c.mouse_look && buttons.just_pressed(MouseButton::Left) {
+            c.shoot(&cfg);
+        }
         c.mouse_look = can && (c.mouse_look || !*could_look || buttons.just_pressed(MouseButton::Left));
         *could_look = can;
         let grab = if c.mouse_look { CursorGrabMode::Locked } else { CursorGrabMode::None };
@@ -1830,7 +1864,7 @@ fn resize_output(
 /// Once the animation has posed this update's frame (gltf_anim.rs): the scene's uniforms (lights on movers included)
 /// from the frame's time and mover poses, and an animated glTF camera's view when its preset is the current one
 /// (unless the benchmark path drives the camera).
-fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>) {
+fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>, mut slot: Local<Option<(u32, usize)>>) {
     let mut f = shared.0.lock().unwrap();
     f.scene = (cfg.scene_bind)(&f.scene_time());
     // the animated camera's preset is the current one
@@ -1839,6 +1873,10 @@ fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<
         if !bench.is_some_and(|b| b.run_ms > -WARM_MS) {
             (f.eye, f.rt, f.up, f.fw) = (p, r * Vec3::X, r * Vec3::Y, r * -Vec3::Z);
         }
+    }
+    if let Some(o) = f.orb {
+        let eye = f.eye;
+        crate::orb::light(&mut f.scene.lights.spheres, &o, eye, &mut slot);
     }
 }
 
@@ -1896,6 +1934,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.taa = c.taa;
     f.motion_blur = c.motion_blur;
     f.cuts = c.cuts;
+    f.orb = c.orb.map(|o| o.shown());
     f.taa_show = c.taa_show;
     f.paint = crate::scenes::gltf_scene::rainbow_wall().filter(|_| c.rainbow()).map(|id| {
         let hue = rainbow(time_ms / 1e3 / RAINBOW_S);
