@@ -527,6 +527,7 @@ pub struct Lod {
     nls: usize,
     emitters: Vec<[f32; 4]>,
     s0: f32,
+    /// the shaders' frame number (lod2.w): 0 is never, 1 marks a probe that ran without a change (cascade.wgsl)
     epoch: i32,
     pub frame: u32,
     pub last_cam: Option<[f32; 3]>,
@@ -690,7 +691,7 @@ impl Lod {
             .collect();
         let s0 = entries.first().map_or(1.0, |e| e.s);
         let n = grids.len();
-        Self { read: Sweep::default(), sweep: Sweep::default(), order: (0..n).rev().collect(), grids, nls, emitters: vec![], s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], moved_at: vec![0; n], moved_from: vec![(0, 0); n], wake_dem: vec![0; n], due: vec![], all_need: false, ahead: 0, near_next: None }
+        Self { read: Sweep::default(), sweep: Sweep::default(), order: (0..n).rev().collect(), grids, nls, emitters: vec![], s0, epoch: 1, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], moved_at: vec![0; n], moved_from: vec![(0, 0); n], wake_dem: vec![0; n], due: vec![], all_need: false, ahead: 0, near_next: None }
     }
 
     /// Probe rings: entry e's window moved to `min`.

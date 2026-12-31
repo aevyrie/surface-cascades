@@ -294,6 +294,7 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
       changed = true; w_c[slot] = select(0u, g + 1u, g_need[gk + 2u] != st); g_need[gk + 2u] = st;
       if (!part) { g_need[gu + 3u] = lu; }
     }
+    if (g_need[gk + 2u] == 0u) { g_need[gk + 2u] = 1u; }   // (it has run, though it found what it held: has_light; frames count from 2, lod.rs)
     let cr = atomicLoad(&w_acc[slot * 3u + 2u]);
     let T = st + LATENCY - (gs + st) % LATENCY;
     if ((changed || cr > 0u) && g_need[gu + 1u] != T) { w_q[slot] = gs + 1u; }
