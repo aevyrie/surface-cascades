@@ -305,21 +305,9 @@ pub mod tests {
         ONCE.call_once(super::init);
     }
 
-    /// WebGPU's default (and wgpu's downlevel) limit of storage buffers per shader stage.
-    const MAX_STORAGE_BUFFERS: usize = 8;
-
-    /// Every compute and render pipeline's entry point, its source composed as its pass composes it, uses at most
-    /// MAX_STORAGE_BUFFERS storage buffers.
-    #[test]
-    fn storage_buffers_per_stage_within_limit() {
+    /// Every pass's source (name, text), composed as the pass composes it, for each scene variant.
+    fn pass_sources() -> Vec<(String, String)> {
         use super::src;
-        init_once();
-        let count = |name: &str, s: &str| -> Result<usize, String> {
-            let m = naga::front::wgsl::parse_str(s).map_err(|e| format!("{name}: {}", e.emit_to_string(s)))?;
-            let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&m).map_err(|e| format!("{name}: {e:?}"))?;
-            let storage = |i: usize| m.global_variables.iter().filter(|(h, g)| matches!(g.space, naga::AddressSpace::Storage { .. }) && !info.get_entry_point(i)[*h].is_empty()).count();
-            Ok((0..m.entry_points.len()).map(storage).max().unwrap_or(0))
-        };
         let furnace = crate::scenes::find("furnace").unwrap();
         let scenes = crate::scenes::gltf_scene::WGSL.iter().flatten().map(|w| (*w, "sdf_clip.wgsl")).chain([(furnace.wgsl, "sdf_analytic.wgsl")]);
         let mut srcs: Vec<(String, String)> = vec![];
@@ -357,6 +345,52 @@ pub mod tests {
             ]
             .map(|(n, s)| (n.to_string(), s)),
         );
+        srcs
+    }
+
+    /// Each entry point's own part of its source (shader_registry::prune) is a valid module with that entry point alone.
+    #[test]
+    fn pruned_sources_validate() {
+        init_once();
+        let mut bad = vec![];
+        for (name, s) in pass_sources() {
+            let entries: Vec<String> = naga::front::wgsl::parse_str(&s).map_err(|e| e.emit_to_string(&s)).unwrap().entry_points.iter().map(|e| e.name.clone()).collect();
+            for e in &entries {
+                let p = shader_registry::prune(s.clone(), e);
+                if p == s {
+                    bad.push(format!("{name}, {e}: not taken apart"));
+                }
+                match naga::front::wgsl::parse_str(&p) {
+                    Ok(m) => {
+                        if m.entry_points.len() != 1 || m.entry_points[0].name != *e {
+                            bad.push(format!("{name}, {e}: {} entry points", m.entry_points.len()));
+                        }
+                        let mut v = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
+                        bad.extend(v.validate(&m).err().map(|x| format!("{name}, {e}: {}", x.emit_to_string(&p))));
+                    }
+                    Err(x) => bad.push(format!("{name}, {e}: {}", x.emit_to_string(&p))),
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// WebGPU's default (and wgpu's downlevel) limit of storage buffers per shader stage.
+    const MAX_STORAGE_BUFFERS: usize = 8;
+
+    /// Every compute and render pipeline's entry point, its source composed as its pass composes it, uses at most
+    /// MAX_STORAGE_BUFFERS storage buffers.
+    #[test]
+    fn storage_buffers_per_stage_within_limit() {
+        use super::src;
+        init_once();
+        let count = |name: &str, s: &str| -> Result<usize, String> {
+            let m = naga::front::wgsl::parse_str(s).map_err(|e| format!("{name}: {}", e.emit_to_string(s)))?;
+            let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&m).map_err(|e| format!("{name}: {e:?}"))?;
+            let storage = |i: usize| m.global_variables.iter().filter(|(h, g)| matches!(g.space, naga::AddressSpace::Storage { .. }) && !info.get_entry_point(i)[*h].is_empty()).count();
+            Ok((0..m.entry_points.len()).map(storage).max().unwrap_or(0))
+        };
+        let srcs = pass_sources();
         let mut bad = vec![];
         for (name, s) in &srcs {
             match count(name, s) {

@@ -226,7 +226,8 @@ pub fn serial_barrier(enc: &mut wgpu::CommandEncoder) {
     }
 }
 
-/// Compute pipeline with entry point `main` from a composed source (see `shaders::Pipe`).
+/// Compute pipeline with entry point `main` from a composed source (see `shaders::Pipe`), of which the module holds what the
+/// entry point reaches (`shader_registry::prune`).
 pub fn compute_pipeline(
     device: &wgpu::Device,
     label: &str,
@@ -278,6 +279,9 @@ fn compute_pipe(
         immediate_size: 0,
     });
     let (label_s, entry) = (label.to_string(), entry.to_string());
+    // only what this entry point reaches, so that scenes that differ elsewhere share the pipeline
+    let of = entry.clone();
+    let source = move || shader_registry::prune(source(), &of);
     let build = move |device: &wgpu::Device, module: &wgpu::ShaderModule| {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(&label_s),

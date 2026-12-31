@@ -26,6 +26,9 @@
 //! This is a crate of its own so that its state outlives Rust hot patches of the application: a patch gets fresh
 //! copies of the statics of the crate being patched, while statics of its dependencies stay shared.
 
+mod prune;
+pub use prune::prune;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
