@@ -205,9 +205,9 @@ pub async fn place(scene: &Scene, extra: &[crate::sdf::MoverSdf], geometry: Opti
             let s = m.s0.unwrap_or(scene.probes.s0);
             let sj = s * (1 << j) as f32;
             // grid padded by one level-0 cell, aligned to the level's spacing
-            let min = ((b.min - s) / sj + 1e-6).floor() * sj;
-            let max = ((b.min + b.size + s) / sj - 1e-6).ceil() * sj;
-            grids.push(Grid::new(&Bounds { min, size: max - min }, sj));
+            let lo = ((b.min - s) / sj + 1e-6).floor();
+            let hi = ((b.min + b.size + s) / sj - 1e-6).ceil();
+            grids.push(Grid { min: lo * sj, dims: (hi - lo).as_ivec3(), s: sj });
         }
     }
     let offset = |m: &MoverDef| m.offset.unwrap_or(0.02);

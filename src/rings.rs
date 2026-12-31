@@ -152,10 +152,10 @@ impl FirstProbes {
 }
 
 /// `FirstProbes` and the version of what snaps them, as SIZES (the test `first_probes_output`).
-const FIRST: &str = "first probes 2";
+const FIRST: &str = "first probes 3";
 /// `RingSet::sizes` and the version of the search that finds them. Any change to what `RingSet::sized` finds for the same
 /// inputs changes it (the test `sizes_output` holds a hash of one search's, so a change that does not fails).
-const SIZES: &str = "ring sizes 3";
+const SIZES: &str = "ring sizes 4";
 /// a free slot's position: far outside any window
 pub const FAR: Vec3 = Vec3::splat(1e9);
 /// crossfade band inside each selection box face, as a share of the box's half-extent: two stacks' light differs a little,
@@ -2176,7 +2176,7 @@ mod tests {
             assert!(sizes(bad).is_none());
         }
         let got = blake3::hash(&bytes).to_hex()[..16].to_string();
-        assert_eq!(got, "e6077ebfd8e33b43", "the search's result changed: change SIZES and this hash to {got}");
+        assert_eq!(got, "960b008606d5bd7e", "the search's result changed: change SIZES and this hash to {got}");
 
         let g = blake3::hash(b"geometry");
         let name = |g, b: &Bounds, c: &ProbeConfig, k, cam, most| RingSet::sizes_name(g, b, c, cam, k, most).finish();
@@ -2228,7 +2228,7 @@ mod tests {
             assert!(open().first_from(bad).is_none());
         }
         let got = blake3::hash(&bytes).to_hex()[..16].to_string();
-        assert_eq!(got, "0712526960a75ebc", "the first probes changed: change FIRST and this hash to {got}");
+        assert_eq!(got, "299af99005790a8c", "the first probes changed: change FIRST and this hash to {got}");
         let name = |most| RingSet::first_name(&RingSet::sizes_name(&blake3::hash(b"geometry"), &bounds, &cfg, v.eye, 32.0, most)).finish();
         assert_ne!(name(4e6), name(5e6));
     }

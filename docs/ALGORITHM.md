@@ -257,6 +257,11 @@ A stack's top level merges into the next stack's top level (the same r, twice th
 the top level's angular resolution, as in the plain cascade; the last stack's top traces to the scene's diagonal.
 Stacks are added until a box reaches across the scene; a scene within K·s₀ is one stack, the plain cascade.
 
+Every level's cells go on past the far sides of the scene bounds until a centre lies beyond them (`snapper.rs` Grid::new).
+A cell's probe goes to the surface nearest its centre, so a thin solid that ends at the bounds, such as a table top, has
+probes on its end only where a centre lies in front of it. Without them its fine probes' parents lie on its other faces,
+and the links to those, through the solid, are blocked.
+
 Each level of a stack stores probes in a window of its cells around the camera: the box, its band and a cell of
 trilinear support at level 0, a parent cell wider per level up (every probe's parents are stored), plus two cells of
 slack. The window moves by whole cells when the camera is more than two base cells (at least ¾ of its own cell) off

@@ -236,8 +236,11 @@ pub struct Grid {
 }
 
 impl Grid {
+    /// The cells of size s from the bounds' lowest corner on, along each axis until a cell's centre lies beyond the bounds: a
+    /// surface on the far side has cells centred in front of it, whose nearest surface it is. A thin solid that no centre
+    /// lies in front of gets its probes on its other faces.
     pub fn new(bounds: &Bounds, s: f32) -> Self {
-        Self { min: bounds.min, dims: (bounds.size / s).round().as_ivec3().max(IVec3::ONE), s }
+        Self { min: bounds.min, dims: (bounds.size / s + 0.5).floor().as_ivec3() + 1, s }
     }
     pub fn contains(&self, a: IVec3) -> bool {
         a.cmpge(IVec3::ZERO).all() && a.cmplt(self.dims).all()
@@ -429,6 +432,30 @@ pub async fn place_level<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConf
 mod tests {
     use super::*;
     use crate::job::{now, Pace};
+
+    /// A thin slab that ends on the bounds, or a little short of them, has probes on its end at every level it is wide enough
+    /// for, wherever the levels' cells fall.
+    #[test]
+    fn a_slab_at_the_bounds_has_probes_on_its_end() {
+        for size in [4.0f32, 4.01, 4.05, 4.06, 4.12, 4.2, 4.3, 4.45] {
+            for gap in [0.0, 0.05] {
+                let end = size - gap;
+                // a slab 0.15 thick about y = 0.125, with cell centres in it at each of the levels, its end facing +z
+                let field = move |p: Vec3| {
+                    let q = Vec3::new((p.x - 2.0).abs() - 9.0, (p.y - 0.125).abs() - 0.075, (p.z - end).max(-9.0 - p.z));
+                    q.max(Vec3::ZERO).length() + q.max_element().min(0.0)
+                };
+                let geo = Geometry::field(Box::new(field));
+                let bounds = Bounds { min: Vec3::ZERO, size: Vec3::new(4.0, 2.0, size) };
+                for lv in 0..3 {
+                    let g = Grid::new(&bounds, 0.0625 * (1 << lv) as f32);
+                    let cfg = ProbeConfig { s0: 0.0625, ..Default::default() };
+                    let row = |x: i32| (0..g.dims.z).any(|z| (0..g.dims.y).any(|y| snap_cell(&geo, &g, &cfg, IVec3::new(x, y, z)).is_some_and(|(_, n)| n.z > 0.9)));
+                    assert!((0..g.dims.x).all(row), "size {size}, gap {gap}, level {lv}");
+                }
+            }
+        }
+    }
 
     /// place_level gives the probes of every cell in turn, in cell order, whatever blocks it passes by.
     #[test]
