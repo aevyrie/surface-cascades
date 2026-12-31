@@ -98,7 +98,7 @@ const init = () => ready ??= (async () => {
 // The parameters that leave the recorded pipelines the ones a scene needs, whatever their value: its own and the panel's settings.
 const SAME = new Set(('scene ui cam room textures fullRes gi direct skip bounce light expo flare flareI flareBlades flareFireflies taa lod lodPx '
   + 'lodHit shadowQuality contactDetail giQuality history temporal near nearRays movers freezeCascades freeze diff diffScale split '
-  + 'probes probeAge hud clipMB').split(' '));
+  + 'probes probeAge hud clipMB rainbow').split(' '));
 // The others change the view's shaders (the slowest to compile: the recorded ones would only delay them) unless they are as recorded.
 const RECORDED = { refl: 'high', debug: '', primary: 'exact', view: 'rc' };
 // the scene's file, its baked fields, and its pipelines unless a parameter may change them (early.js), ahead of load()
@@ -298,6 +298,8 @@ function qualityRow() {
 const RES_HINT = 'Draws every pixel of this screen instead of every page pixel: sharper, and slower by about as much as there are more of them';
 // shown where the screen has more pixels than the page
 function resRow() { if (devicePixelRatio > 1.01) toggle('Full resolution', 'fullRes', RES_HINT); }
+// the zoo has the wall
+function rainbowRow(st) { if ((st.rooms ?? []).some(r => /^2\.1/.test(r))) toggle('Rainbow wall (room 2.1)', 'rainbow', 'A wall whose colour keeps changing: how fast the bounced light follows it'); }
 const TEX_HINT = 'Off: flat materials, each its texture\'s mean colour (the albedo the GI uses either way)';
 // Minimal panel: scene, camera, GI and textures on/off and the quality preset.
 function buildSimple(cat, st) {
@@ -308,6 +310,7 @@ function buildSimple(cat, st) {
   toggle('Textures', 'textures', TEX_HINT);
   qualityRow();
   resRow();
+  rainbowRow(st);
 }
 
 // Full panel: every control, grouped.
@@ -322,6 +325,7 @@ function buildControls(cat, st) {
     toggle('Direct light', 'direct');
     toggle('Bounce lighting', 'bounce');
     toggle('Moving objects and lights', 'light');
+    rainbowRow(st);
     choice('Reflections', 'refl', [['high', 'High'], ['medium', 'Medium'], ['off', 'Off']], 'Traced reflections on low-roughness surfaces. Medium: cheaper; glossy reflections a little sharper or blurrier than their roughness');
     range('Exposure', 'expo', 0.1, 6, 0.05, v => v.toFixed(2));
     toggle('Lens glare', 'flare', 'Starburst and halo of a camera lens around bright lights');

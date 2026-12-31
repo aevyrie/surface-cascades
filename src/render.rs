@@ -78,6 +78,8 @@ struct Gi {
     solver: Solver,
     view: ViewPasses,
     timer: GpuTimer,
+    /// the material painted anew (FrameState::paint)
+    painted: Option<(usize, [f32; 3])>,
     /// the frame's buffer writes: gathered by prepare_gi, encoded first by run_gi
     uploads: crate::gpu_util::Uploads,
     frame: FrameState,
@@ -286,7 +288,7 @@ fn prepare_gi(
         drop(entered);
         #[cfg(target_arch = "wasm32")]
         let start = view.can_start(&snap.0);
-        commands.insert_resource(Gi { scene: slot.scene, gpu, solver, view, timer, uploads: Default::default(), frame: FrameState::default(), #[cfg(target_arch = "wasm32")] starting: true, have_image: false, capture: None, capture_tex: None, captured: vec![], raw_caps: vec![], in_flight: None });
+        commands.insert_resource(Gi { scene: slot.scene, gpu, solver, view, timer, painted: None, uploads: Default::default(), frame: FrameState::default(), #[cfg(target_arch = "wasm32")] starting: true, have_image: false, capture: None, capture_tex: None, captured: vec![], raw_caps: vec![], in_flight: None });
         // no pipeline left to compile (all of them were compiled before): nothing clears the status line
         #[cfg(target_arch = "wasm32")]
         if !crate::web::compiling() {
@@ -385,6 +387,17 @@ fn prepare_gi(
     }
     if f.probe_age && f.probes >= 0 {
         gi.solver.upload_age(&mut gi.uploads);
+    }
+    if gi.painted != f.paint {
+        if let Some((id, _)) = gi.painted {
+            gi.solver.paint(&mut gi.uploads, id, None);
+            gi.view.paint(&mut gi.uploads, id, None);
+        }
+        if let Some((id, c)) = f.paint {
+            gi.solver.paint(&mut gi.uploads, id, Some(c));
+            gi.view.paint(&mut gi.uploads, id, Some(c));
+        }
+        gi.painted = f.paint;
     }
     let mut u = frame_uniform(&gi.solver, &f);
     gi.solver.vis_stamps(&mut u);

@@ -426,6 +426,13 @@ impl ViewPasses {
         self.raster.is_some() && f.primary == 2 && f.view == 0 && f.debug == 0
     }
 
+    /// Draws material `id` in the albedo `rgb` (None: as the scene has it).
+    pub fn paint(&self, uploads: &mut crate::gpu_util::Uploads, id: usize, rgb: Option<[f32; 3]>) {
+        if let Some(r) = &self.raster {
+            r.paint(uploads, id, rgb);
+        }
+    }
+
     /// The G-buffer and the picture made from it alone (view.wgsl start_main), while the other pipelines compile.
     #[cfg(target_arch = "wasm32")]
     pub fn encode_start(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer, solver: &Solver) {
@@ -769,6 +776,9 @@ pub struct Controls {
     pub full_res: bool,
     /// shows what it did with each pixel's history (`taaShow`)
     pub taa_show: bool,
+    /// the zoo's room 2.1: the wall whose colour goes round the hues, once in RAINBOW_S, to show how fast the bounced
+    /// light follows (`rainbow`; None: on, but in scripted runs off)
+    pub rainbow: Option<bool>,
     /// scripted camera motion (setting `sway`): the period in s of a turn of ±SWAY_TURN and a slide of ±SWAY_SLIDE about
     /// the camera's own pose (0: still)
     pub sway: f32,
@@ -909,7 +919,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, lit:
         "rooms": crate::scenes::camera_presets().iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "skip": SKIP.iter().enumerate().filter(|(i, _)| c.skip >> i & 1 != 0).map(|(_, n)| *n).collect::<Vec<_>>().join("."), "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "taaShow": c.taa_show, "fullRes": c.full_res, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_points).map_or("", |q| q.0), "history": c.history,
+            "direct": c.direct, "skip": SKIP.iter().enumerate().filter(|(i, _)| c.skip >> i & 1 != 0).map(|(_, n)| *n).collect::<Vec<_>>().join("."), "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "taaShow": c.taa_show, "rainbow": c.rainbow(), "fullRes": c.full_res, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_points).map_or("", |q| q.0), "history": c.history,
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodVis": c.lod_vis,
             "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "clipMB": c.clip_mb.map_or("auto".into(), |x| x.to_string()),
@@ -956,6 +966,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "taa" => c.taa = b(),
         "fullRes" | "full-res" => c.full_res = b(),
         "taaShow" | "taa-show" => c.taa_show = b(),
+        "rainbow" => c.rainbow = Some(b()),
         "near" => match u() { Some(x) if x <= 2 => c.near = x, _ => return false },
         "nearRays" | "near-rays" => match u() { Some(x) => c.near_rays = x.clamp(1, 16), None => return false },
         "contactDetail" | "contact-detail" => match CONTACT_DETAIL.iter().find(|q| q.0 == v) { Some(q) => c.near_points = q.1, None => return false },
@@ -1325,6 +1336,9 @@ impl Controls {
     fn primary(&self, cfg: &ViewerConfig) -> u32 {
         if self.primary_sdf { 1 } else if cfg.raster { 2 } else { 0 }
     }
+    fn rainbow(&self) -> bool {
+        self.rainbow.unwrap_or_else(|| !crate::render::HEADLESS.load(std::sync::atomic::Ordering::Relaxed))
+    }
 
     /// A frame's settings that choose the view's pipelines (ViewPasses::select_pipeline).
     #[cfg(target_arch = "wasm32")]
@@ -1363,6 +1377,7 @@ impl Controls {
             taa: true,
             full_res: false,
             taa_show: false,
+            rainbow: None,
             sway: 0.0,
             probes: o.probes.unwrap_or(-1),
             probe_age: false,
@@ -1695,6 +1710,18 @@ fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<
     }
 }
 
+/// Seconds the rainbow wall takes for all the hues.
+const RAINBOW_S: f64 = 12.0;
+/// The brightest channel of its albedo.
+const RAINBOW_ALB: f32 = 0.9;
+
+/// The fully saturated albedo of hue `t` (in turns, from red).
+fn rainbow(t: f64) -> [f32; 3] {
+    let h = t.rem_euclid(1.0) as f32 * 6.0;
+    // the hue circle in sRGB, where its steps look even
+    [0.0, 4.0, 2.0].map(|k| RAINBOW_ALB * (((h + k) % 6.0 - 3.0).abs() - 1.0).clamp(0.0, 1.0).powf(2.2))
+}
+
 fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>, mut frames: Local<u32>) {
     c.last_time = time.elapsed_secs_f64() * 1000.0;
     let mut time_ms = c.time_frozen.unwrap_or(c.last_time);
@@ -1735,6 +1762,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.flare_fireflies = c.flare_fireflies;
     f.taa = c.taa;
     f.taa_show = c.taa_show;
+    f.paint = crate::scenes::gltf_scene::rainbow_wall().filter(|_| c.rainbow()).map(|id| (id, rainbow(time_ms / 1e3 / RAINBOW_S)));
     f.probes = c.probes;
     f.probe_age = c.probe_age;
     f.debug = c.debug;

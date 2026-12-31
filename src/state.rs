@@ -38,6 +38,8 @@ pub struct FrameState {
     pub taa: bool,
     /// what it did with each pixel's history, as colours (taa.wgsl)
     pub taa_show: bool,
+    /// a material painted anew: its row in the scene's table and its albedo (setting `rainbow`)
+    pub paint: Option<(usize, [f32; 3])>,
     /// pixels drawn per page (CSS) pixel each way (setting fullRes)
     pub density: f32,
     /// -1 = no overlay, else cascade level to draw

@@ -55,6 +55,13 @@ struct Loaded {
     bodies: Vec<crate::skin::Body>,
     /// the file has animations (Bevy plays them: gltf_anim.rs)
     animated: bool,
+    /// the material of the wall that setting `rainbow` paints
+    rainbow: Option<usize>,
+}
+
+/// The material (its row in the scene's table) of the wall that setting `rainbow` paints: the zoo's red one, in 2.1.
+pub fn rainbow_wall() -> Option<usize> {
+    loaded()?.rainbow
 }
 
 // The loaded scene (the last `scene` call), until `unload`: what its movers, lights and cameras read each frame.
@@ -761,7 +768,8 @@ pub fn scene(spec: &str) -> Scene {
         .collect();
     let rects = u.lights.rects.len();
     let animated = doc.animations().next().is_some();
-    *LOADED.lock().unwrap() = Some(Arc::new(Loaded { uniforms: u, movers, rest: poses, joints, skin, bodies, animated }));
+    let rainbow = if path.ends_with("zoo.glb") { doc.materials().position(|m| m.name() == Some("red")) } else { None };
+    *LOADED.lock().unwrap() = Some(Arc::new(Loaded { uniforms: u, movers, rest: poses, joints, skin, bodies, animated, rainbow }));
     let (path, gltf_scene, spec) = (leak(path.to_string()), gltf_scene.map(|s| leak(s.to_string())), leak(spec.to_string()));
     Scene {
         key: spec,

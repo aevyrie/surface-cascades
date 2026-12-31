@@ -567,6 +567,9 @@ pub struct RasterPass {
     /// the last frame's uniforms
     last: Option<RasterU>,
     skin_pipe: Option<Pipe<wgpu::RenderPipeline>>,
+    /// the materials (RasterData::mats) and their buffer
+    mats: Vec<[f32; 8]>,
+    mats_buf: wgpu::Buffer,
 }
 
 /// Layout entry of a base-colour bucket (a filterable 2D array).
@@ -669,6 +672,16 @@ fn raster_src() -> String {
 }
 
 impl RasterPass {
+    /// Draws material `id` in the plain albedo `rgb`, without its texture (None: as the scene has it).
+    pub fn paint(&self, uploads: &mut crate::gpu_util::Uploads, id: usize, rgb: Option<[f32; 3]>) {
+        let Some(&(mut m)) = self.mats.get(id) else { return };
+        if let Some(c) = rgb {
+            m[..3].copy_from_slice(&c);
+            m[4] = -1.0;
+        }
+        uploads.write_buffer(&self.mats_buf, id as u64 * 32, bytemuck::cast_slice(&m));
+    }
+
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, d: &RasterData) -> Self {
         assert!(d.mats.len() < 2048, "the G-buffer holds material ids below 2048 (GBUF_FORMATS)");
         let vs = wgpu::ShaderStages::VERTEX;
@@ -771,6 +784,8 @@ impl RasterPass {
         Self {
             pipes,
             bg,
+            mats: d.mats.clone(),
+            mats_buf: mats,
             u,
             ib,
             n_tri: d.n_tri,

@@ -733,6 +733,9 @@ pub struct Solver {
     lx: EntriesUniform,
     entries_u: wgpu::Buffer,
     pn_buf: wgpu::Buffer,
+    /// the scene's materials, which start at vec4 `mats_at` of `pn_buf`
+    mats: Vec<crate::mesh::MatRow>,
+    mats_at: u64,
     /// first global probe above the base levels (every stack's level 0 comes first)
     near_base: u32,
 }
@@ -883,6 +886,7 @@ impl Solver {
         // positions, normals, mesh materials in one buffer (common.wgsl g_pn)
         let mut pn_all = pos_all;
         pn_all.extend_from_slice(&nrm_all);
+        let mats_at = pn_all.len() as u64;
         pn_all.extend(init.mesh_mats.iter().flat_map(|m| [0, 4, 8].map(|i| [m[i], m[i + 1], m[i + 2], m[i + 3]])));
         // mover probes follow in g_pn (local pos / normal) and g_irr (irradiance, every level): see movers.rs
         let mover_pn_at = pn_all.len() as u32;
@@ -1291,6 +1295,8 @@ impl Solver {
             lx,
             entries_u,
             pn_buf: pos,
+            mats: init.mesh_mats.clone(),
+            mats_at,
             near_base,
         }
     }
@@ -1645,6 +1651,13 @@ impl Solver {
         }
         uploads.write_buffer(&self.age, 0, bytemuck::cast_slice(&st));
         self.age_frame += 1;
+    }
+
+    /// Gives material `id` the albedo `rgb` where light is reflected (None: its own again).
+    pub fn paint(&self, uploads: &mut crate::gpu_util::Uploads, id: usize, rgb: Option<[f32; 3]>) {
+        let Some(m) = self.mats.get(id) else { return };
+        let c = rgb.unwrap_or([m[0], m[1], m[2]]);
+        uploads.write_buffer(&self.pn_buf, (self.mats_at + 3 * id as u64) * 16, bytemuck::cast_slice(&c));
     }
 
     /// Frame number and light-move stamps for the light visibility cache (common.wgsl Frame: sun_col.w = this frame,
