@@ -431,6 +431,21 @@ for (const b of $('modes').children) b.onclick = () => {
 };
 $('showbtn').onclick = () => { hidden = false; applyUi(); };
 $('title').onclick = () => $('ui').classList.toggle('collapsed');
+// full screen, the page with its controls; no button where the browser has none for pages (iPhones)
+if (document.fullscreenEnabled) {
+  const b = $('fullscreen'), icon = b.querySelector('path');
+  const show = () => {
+    const on = !!document.fullscreenElement;
+    icon.setAttribute('d', on ? 'M9 3v6H3M15 3v6h6M9 21v-6H3M15 21v-6h6' : 'M3 9V3h6M21 9V3h-6M3 15v6h6M21 15v6h-6');
+    b.title = on ? 'Leave full screen' : 'Full screen'; b.setAttribute('aria-label', b.title);
+  };
+  b.onclick = async () => {
+    try { await (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen({ navigationUI: 'hide' })); } catch { /* the browser refused */ }
+    canvas.focus();   // (or Space would press the button again)
+  };
+  document.addEventListener('fullscreenchange', show);
+  show(); b.hidden = false;
+}
 for (const ev of ['pointermove', 'pointerdown']) addEventListener(ev, wake, { passive: true });
 // small screens start with the panel as a pill and the HUD as its headline
 const small = matchMedia('(max-width: 640px)').matches;
@@ -475,11 +490,12 @@ if (TOUCH) {
     let id = null;
     const put = (x, y) => {
       at[2 * i] = x; at[2 * i + 1] = y; send();
-      knob.style.transform = `translate(${x * 38}px,${y * 38}px)`;
+      const w = pad.offsetWidth; knob.style.transform = `translate(${x * .264 * w}px,${y * .264 * w}px)`;
     };
     const follow = e => {
       if (e.pointerId !== id) return;
-      const r = pad.getBoundingClientRect(), x = (e.clientX - r.left - r.width / 2) / 46, y = (e.clientY - r.top - r.height / 2) / 46;
+      const r = pad.getBoundingClientRect(), reach = .32 * r.width;
+      const x = (e.clientX - r.left - r.width / 2) / reach, y = (e.clientY - r.top - r.height / 2) / reach;
       const l = Math.max(1, Math.hypot(x, y)); put(x / l, y / l);
     };
     const end = e => { if (e.pointerId === id) { id = null; pad.classList.remove('on'); put(0, 0); } };
