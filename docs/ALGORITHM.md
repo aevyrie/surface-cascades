@@ -1,7 +1,7 @@
 # Algorithm
 
 What each part computes, the approximation it makes, and the error that approximation introduces. A change to the
-renderer names the error term it reduces (E1–E13 below) and shows it against the path-traced reference:
+renderer names the error term it reduces (E1–E14 below) and shows it against the path-traced reference:
 `tools/qgate.py` (relL1, gradL1 and the brightness ratio per view of the scene set) and `tools/invariants.py`.
 
 ## Quantity estimated
@@ -442,6 +442,35 @@ or because a moving object reached it: each is due 4 frames after its last trace
 times their level's period (2ⁱ frames, at least 4). When more are due than fit, those overdue by the most of their own
 periods go first and the others wait.
 
+## Small glowing solids
+
+A probe's rays land .3 to .6 m apart (for a level-0 spacing of .2 m) whatever the level: a texel is as wide as its interval is
+far. A glowing thing smaller than that is met by one ray of one probe, which then takes the whole texel for it, and by none of the
+next probe's. So the light of small glowing solids is found from their shape (`scenes/emitters.rs`, `hit.wgsl`): closed surfaces,
+still or on a moving object, that glow all over with one material without a texture, each described by the box around it and cut into at most 8
+patches of 1.5 level-0 spacings. A larger one is met by enough rays. A hit's material tells whether its glow is theirs, so
+all of a material's glow has to qualify; a scene has up to 64, the materials that give off the most light first. No ray of
+a probe or of the near trace takes their emission; the reflection cone's do, for it shows their shape.
+
+- **A probe's texel** (`emit_texel`) gets a patch's solid angle over its own, times the patch's radiance. The solid angle is
+  that of the outline of the patch's box as seen from the probe, times the share of it the solid fills: all for a
+  box, an ellipsoid's outline for a ball, and between the two by the solid's surface over its box's (`emit_fill`). It goes to the four texels around the patch's
+  direction by bilinear weights, so as the probe's place changes the light moves smoothly between them and none is lost. One ray to the patch
+  finds whether it is seen.
+- **A near-field point** (`emit_near`) adds the irradiance of the boxes' faces in closed form (Lambert's, as for the
+  rectangle lights), each patch in soft shadow.
+
+A patch belongs to the interval its distance lies in. The intervals share it across half the distance of each boundary, by weights that
+sum to 1, so neither a probe nor a pixel drops it at once.
+
+When something moves, the probes update the texels whose rays can meet it (Moving objects). An emitter's light also goes to texels whose
+rays miss it: where an object that holds one moves, the texels within one of its directions update as well, and where any object
+moves between a probe and an emitter that stands still, those around the emitter's direction (`lod.rs` `mark_moved`).
+
+- **E14, small glowing solids.** Their light at the probes is as blurred in direction as the texels, and a shadow of theirs beyond the
+  near field as wide as the probes' spacing. A reflection beyond the cone's interval shows them two texels wide. Behind an emitter on a moving object that itself
+  stands still, the shadow of another moving object follows at the sweep's pace.
+
 ## Moving objects
 
 Movers carry their own level-0 probes in the object's frame (`movers.rs`; the web page has them stored with the scene's
@@ -795,8 +824,8 @@ Emitters that the scene file tags are such lights, and so are untagged flat ones
 rectangle, doesn't move, has no emission texture and has something close behind all of it (within a tenth of its shorter side), since
 the light shines one way and a free sheet both. A hit's material tells whether its glow is a light's, so all of a material's glow
 has to qualify. Where there are more than fit, the materials with the brightest rectangle (radiance times area) go first, and one whose
-rectangles don't all fit is left out for the next. Those left out light the scene as every other glowing surface does: by the rays that
-meet them, with the blur and the loss of a small bright source that the cascades have (E2).
+rectangles don't all fit is left out for the next. Those left out light the scene as every other glowing surface does (Small
+glowing solids, below, or by the rays that meet them, with the blur and the loss of a small bright source that the cascades have, E2).
 A scene has up to 12 rectangles; each light has a slot (spheres 0-7, the
 sun 8, rectangles 9 on) in the shadow masks and factors. The buffers hold every slot, but a pass's own per-light
 arrays hold only the scene's (its rect lights rounded up to 4, compiled in) and its loops stop at them, so a scene

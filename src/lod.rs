@@ -261,6 +261,12 @@ const CHUNK: usize = 8;
 /// the field's reach past the triangles, with margin.
 const MOVED_TOL: f32 = 0.01;
 
+/// An emitter's light goes to the texels around its direction (hit.wgsl emit_texel): those whose centres are within this over
+/// the map's side of it, in radians (one texel along each axis of the map, which stretches lengths by less than 3).
+const SPLAT: f32 = 2.0 * std::f32::consts::SQRT_2 * 3.0;
+/// The part of an interval's start and end by which its emitters may lie outside it (hit.wgsl emit_past).
+const SPLAT_PAST: f32 = 0.25;
+
 /// The directions within `half` of `ax`.
 #[derive(Clone, Copy)]
 struct Cone {
@@ -285,6 +291,7 @@ impl Cone {
 struct Shell {
     start: f32,
     end: f32,
+    r: u32,
     dirs: Arc<Dirs>,
 }
 
@@ -471,6 +478,7 @@ pub struct Lod {
     /// levels per stack (level entry e = stack · nls + level); per entry its parent entry (rings::parent_entry)
     nls: usize,
     parent: Vec<Option<usize>>,
+    emitters: Vec<[f32; 4]>,
     s0: f32,
     epoch: i32,
     pub frame: u32,
@@ -506,6 +514,8 @@ pub struct MovedPose {
     pub bc: [f32; 3],
     pub ax: [[f32; 3]; 3],
     pub h: [f32; 3],
+    /// 1: it holds emitters (scenes/emitters.rs), whose light reaches texels whose rays miss it
+    pub glows: u32,
 }
 
 /// Per-frame work: per level a segment (offset, count) of (slice << 2 | needed << 1 | fresh) entries in `list` (slice
@@ -602,7 +612,7 @@ impl Lod {
         let depth = |e: usize| std::iter::successors(Some(e), |&e| parent[e]).count();
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|&e| (depth(e), e));
-        Self { read: Sweep::default(), sweep: Sweep::default(), order, grids, nls, parent, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], moved_at: vec![0; n], moved_from: vec![(0, 0); n], wake_dem: vec![0; n], due: vec![], all_need: false, ahead: 0, near_next: None }
+        Self { read: Sweep::default(), sweep: Sweep::default(), order, grids, nls, parent, emitters: vec![], s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], moved_at: vec![0; n], moved_from: vec![(0, 0); n], wake_dem: vec![0; n], due: vec![], all_need: false, ahead: 0, near_next: None }
     }
 
     /// Probe rings: the parent links of some of entry e's slots changed.
@@ -682,13 +692,18 @@ impl Lod {
             g.sub_pp = r * r / SUB_TEXELS;
             g.ut = r * r / g.upl;
             g.owed = Owed::new(g.pos.len(), g.sub_pp as usize);
-            g.shell = Some(Shell { start, end, dirs });
+            g.shell = Some(Shell { start, end, r, dirs });
         }
+    }
+
+    /// The emitters that stand still (centre, radius): an object that moves in front of one changes the texels its light goes to.
+    pub fn set_emitters(&mut self, e: Vec<[f32; 4]>) {
+        self.emitters = e;
     }
 
     /// Moving objects this frame: per object its bounds at the last frame's pose and at this frame's (MovedPose). Every
     /// sub-unit of every active probe with a texel whose ray over its interval [start, end) can meet one (within
-    /// MOVED_TOL: its sphere and its box) updates this frame (`schedule`), and so does the near field (inside its
+    /// MOVED_TOL: its sphere and its box), or that an emitter's light goes to which it holds or may hide, updates this frame (`schedule`), and so does the near field (inside its
     /// interval's start) of a probe it reaches. The seams a texel traces at its interval's
     /// ends (to its parents' starts, for its children) are a probe spacing long: a moving object there reaches the
     /// texel through the change rule, as a parent's change does. Call after `update_active`, before `schedule`.
@@ -702,6 +717,10 @@ impl Lod {
         let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let mut near: Vec<&MovedPose> = vec![];
+        // the directions about which a probe's texels update: an axis, the angle about it, whether only rays that meet the object count
+        let mut cones: Vec<([f32; 3], f32, bool)> = vec![];
+        let emitters = &self.emitters;
+        let lit = !emitters.is_empty() || poses.iter().any(|m| m.glows != 0);
         let (nls, marked) = (self.nls, self.ref_stamp > 0 && !self.all_need);
         for (i, g) in self.grids.iter_mut().enumerate() {
             let Some(sh) = &g.shell else { continue };
@@ -710,7 +729,11 @@ impl Lod {
             let words = g.owed.words;
             let all = u64::MAX >> (words as u32 * 64 - g.sub_pp);
             // chunks within reach of any sphere from the rays' ends (probes lie within their cells), each scanned once
-            let reach = sh.end + MOVED_TOL + g.s;
+            // (an interval's emitters: a little past its ends)
+            let past = if lit { SPLAT_PAST } else { 0.0 };
+            let (first, last) = (sh.start * (1.0 - past), sh.end * (1.0 + past));
+            let splat = SPLAT / sh.r as f32;
+            let reach = last + MOVED_TOL + g.s;
             let base: [i64; 3] = std::array::from_fn(|a| chunk_at(g.min[a], g.org[a], g.cs) - 1);
             let lo: [i64; 3] =
                 std::array::from_fn(|a| poses.iter().map(|m| chunk_at(m.c[a] - m.r - reach, g.org[a], g.cs)).min().unwrap().max(base[a]));
@@ -733,7 +756,7 @@ impl Lod {
                                 let lo = g.org[a] + c[a] as f32 * g.cs;
                                 (lo - m.c[a]).max(m.c[a] - lo - g.cs).max(0.0)
                             });
-                            dot(out, out).sqrt() - m.r - MOVED_TOL < sh.end + 0.01 * g.cs
+                            dot(out, out).sqrt() - m.r - MOVED_TOL < last + 0.01 * g.cs
                         }));
                         if near.is_empty() {
                             continue;
@@ -755,7 +778,7 @@ impl Lod {
                                 // the sphere's centre from the probe
                                 let v = sub(m.c, g.pos[k]);
                                 let d = dot(v, v).sqrt();
-                                if d - rr >= sh.end {
+                                if d - rr >= last {
                                     continue;
                                 }
                                 // the probe in the box's frame, and the box grown by the tolerance
@@ -763,13 +786,13 @@ impl Lod {
                                 let he: [f32; 3] = std::array::from_fn(|a| m.h[a] + MOVED_TOL);
                                 let out: [f32; 3] = std::array::from_fn(|a| (o[a].abs() - he[a]).max(0.0));
                                 let box_d = dot(out, out).sqrt();
-                                if box_d >= sh.end {
+                                if box_d >= last {
                                     continue;
                                 }
-                                if (d - rr).max(box_d) < sh.start {
+                                if (d - rr).max(box_d) < sh.start * (1.0 + past) {
                                     // within the probe's near field (cascade -1 of a coarse probe, near_field.wgsl)
                                     g.near_forced[k] = stamp;
-                                    if d + rr < sh.start {
+                                    if d + rr < first {
                                         continue;
                                     }
                                 }
@@ -778,11 +801,26 @@ impl Lod {
                                 }
                                 // the angle about the centre's direction within which a ray can pass within rr of it
                                 let lim = if d > rr { (rr / d).asin() } else { pi };
-                                let (sl, cl) = lim.sin_cos();
                                 let un = if d > 0.0 { [v[0] / d, v[1] / d, v[2] / d] } else { [0.0, 0.0, 1.0] };
                                 let b = Bounds { v, rr2: rr * rr, o, he, ax: m.ax, start: sh.start, end: sh.end };
-                                let may = sh.dirs.near(un, lim);
-                                for i in 0..words {
+                                cones.clear();
+                                cones.push(if m.glows != 0 { (un, (lim + splat).min(pi), false) } else { (un, lim, true) });
+                                // the emitters it may hide from the probe
+                                for e in emitters {
+                                    let to = sub([e[0], e[1], e[2]], g.pos[k]);
+                                    let far = dot(to, to).sqrt().max(1e-6);
+                                    if far - e[3] >= last || far + e[3] < first || d - rr >= far + e[3] {
+                                        continue;
+                                    }
+                                    let ue = to.map(|x| x / far);
+                                    let wide = if far > e[3] { (e[3] / far).asin() } else { pi };
+                                    if lim + wide >= pi || dot(ue, un) >= (lim + wide).cos() {
+                                        cones.push((ue, (wide + splat).min(pi), false));
+                                    }
+                                }
+                                for (&(un, lim, exact), i) in cones.iter().flat_map(|c| (0..words).map(move |i| (c, i))) {
+                                    let (sl, cl) = lim.sin_cos();
+                                    let may = sh.dirs.near(un, lim);
                                     // (sub_pp is a power of two: only an entry's single word is not whole)
                                     let rest = !g.owed.bits[k * words + i] & all & may.map_or(u64::MAX, |m| m[i]);
                                     let mut ahead = 0;
@@ -791,7 +829,8 @@ impl Lod {
                                         continue;
                                     }
                                     // those with a ray that meets the sphere and the box over [start, end]
-                                    ones(ray8::meeting(ahead, &sh.dirs.runs[64 * i..], &b), |j| {
+                                    let hit = if exact { ray8::meeting(ahead, &sh.dirs.runs[64 * i..], &b) } else { ahead };
+                                    ones(hit, |j| {
                                         g.owed.add(k, 64 * i + j as usize);
                                         open -= 1;
                                         heat(&mut g.hot, &mut g.is_hot, k as u32);
@@ -1662,7 +1701,25 @@ pub mod tests {
 
     fn mover(x: f32) -> MovedPose {
         let c = [0.1 + x, 0.1, 0.05];
-        MovedPose { c, r: 0.08, bc: c, ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: [0.04; 3] }
+        MovedPose { c, r: 0.08, bc: c, ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: [0.04; 3], glows: 0 }
+    }
+
+    /// An object that holds an emitter, or passes in front of one, reaches the sub-units its rays alone would, and more.
+    #[test]
+    fn emitters_widen_a_move() {
+        let reach = |glows: u32, still: Vec<[f32; 4]>| {
+            let mut l = two_levels();
+            l.set_emitters(still);
+            now(l.mark_moved(&[MovedPose { glows, ..mover(0.1) }], &Pace::free()));
+            l.grids.iter().flat_map(owes).collect::<Vec<_>>()
+        };
+        let rays = reach(0, vec![]);
+        let count = |v: &[bool]| v.iter().filter(|&&b| b).count();
+        for (what, wide) in [("holds one", reach(1, vec![])), ("in front of one", reach(0, vec![[0.6, 0.1, 0.05, 0.02]]))] {
+            assert!(rays.iter().zip(&wide).all(|(r, w)| !r || *w), "{what}: all that the rays reach");
+            assert!(count(&wide) > count(&rays), "{what}: {} of {}", count(&wide), count(&rays));
+        }
+        assert_eq!(reach(0, vec![[9.0, 9.0, 9.0, 0.02]]), rays, "one out of every interval's reach");
     }
 
     fn owes(g: &LodGrid) -> Vec<bool> {
@@ -1879,7 +1936,7 @@ pub mod tests {
                 assert_eq!(n, DIRS * if all { IDLE_SWEEPS as u32 } else { 1 }, "level {i}, probe {k}");
             }
         }
-        let at = MovedPose { c: [0.2; 3], r: 0.1, bc: [0.2; 3], ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: [0.1; 3] };
+        let at = MovedPose { c: [0.2; 3], r: 0.1, bc: [0.2; 3], ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: [0.1; 3], glows: 0 };
         now(lod.mark_moved(&[at], &Pace::free()));
         let owe = |i: usize| (0..64).filter(|&k| lod.grids[i].owed.free(k) < lod.grids[i].sub_pp as usize).collect::<Vec<_>>();
         assert!(!owe(0).is_empty() && owe(0).iter().all(|k| k % 8 == 0) && owe(1).is_empty() && owe(2).len() > owe(0).len());

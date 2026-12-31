@@ -200,7 +200,7 @@ impl MovedPose {
             ((at - h).min(-o.h[i]), (at + h).max(o.h[i]))
         });
         let bc = (0..3).fold(Vec3::from(o.bc), |p, i| p + ax[i] * (0.5 * (ext[i].0 + ext[i].1)));
-        MovedPose { c: c.to_array(), r, bc: bc.to_array(), ax: o.ax, h: ext.map(|(l, u)| 0.5 * (u - l)) }
+        MovedPose { c: c.to_array(), r, bc: bc.to_array(), ax: o.ax, h: ext.map(|(l, u)| 0.5 * (u - l)), glows: self.glows | o.glows }
     }
 }
 
@@ -286,6 +286,8 @@ pub struct Init {
     pub nls: usize,
     pub n_total: u32,
     pub bases: Vec<u32>,
+    /// the emitters that stand still (Lod::set_emitters)
+    pub emitters: Vec<[f32; 4]>,
     pub entries: Vec<InitEntry>,
 }
 
@@ -317,6 +319,7 @@ impl State {
         let (mins, inner): (Vec<_>, Vec<_>) = en.iter().map(|e| (e.min, e.inner)).unzip();
         let mut lod = Lod::new(&levels, &par, &mins, &inner, i.nls);
         lod.set_shells(&en.iter().map(|e| (e.start, e.end, e.ring.r)).collect::<Vec<_>>());
+        lod.set_emitters(i.emitters);
         Self { lod, rings: i.entries.into_iter().map(|e| e.ring).collect(), bases: i.bases, n_total: i.n_total }
     }
 
@@ -562,7 +565,7 @@ pub mod tests {
     use super::*;
 
     fn pose(x: f32) -> MovedPose {
-        MovedPose { c: [x, 0.0, 0.0], r: 0.5, bc: [x, 0.0, 0.0], ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: [0.4, 0.3, 0.2] }
+        MovedPose { c: [x, 0.0, 0.0], r: 0.5, bc: [x, 0.0, 0.0], ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: [0.4, 0.3, 0.2], glows: 0 }
     }
 
     pub fn state() -> Box<State> {
@@ -669,7 +672,7 @@ pub mod tests {
                 lr: r.ilog2(),
             },
         };
-        Init { nls: 2, n_total: 15, bases: vec![0, 10], entries: vec![entry(0.1, 10, 64, 0, 100, 4), entry(0.2, 5, 8, 10, 164, 8)] }
+        Init { nls: 2, n_total: 15, bases: vec![0, 10], emitters: vec![[1.0, 2.0, 3.0, 0.5]], entries: vec![entry(0.1, 10, 64, 0, 100, 4), entry(0.2, 5, 8, 10, 164, 8)] }
     }
 
     /// `order` with everything in it that one can have.

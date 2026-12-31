@@ -31,6 +31,7 @@ impl Init {
         let mut w = Writer::default();
         w.slice(&[self.nls as u32, self.n_total, self.entries.len() as u32]);
         w.slice(&self.bases);
+        w.slice(&self.emitters);
         for e in &self.entries {
             let (l, d) = (&e.ring, e.dims.map(|d| d as u32));
             w.slice(&[d[0], d[1], d[2], l.base, l.index_at, l.tex, l.r, l.lr]);
@@ -48,6 +49,7 @@ impl Init {
         let mut r = Reader(b);
         let [nls, n_total, n] = r.get::<u32>()?.try_into().ok()?;
         let bases = r.get()?;
+        let emitters = r.get()?;
         let mut entry = || {
             let [dx, dy, dz, base, index_at, tex, res, lr] = r.get::<u32>()?.try_into().ok()?;
             let [s, start, end, x, y, z] = r.get::<f32>()?.try_into().ok()?;
@@ -56,7 +58,7 @@ impl Init {
             Some(InitEntry { s, dims: [dx, dy, dz].map(|d| d as usize), start, end, min: [x, y, z], inner, ring })
         };
         let entries = (0..n).map(|_| entry()).collect::<Option<_>>()?;
-        Some(Self { nls: nls as usize, n_total, bases, entries })
+        Some(Self { nls: nls as usize, n_total, bases, emitters, entries })
     }
 }
 

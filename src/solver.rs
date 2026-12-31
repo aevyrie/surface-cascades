@@ -48,6 +48,8 @@ pub struct Prelude {
     pub mover_fine: bool,
     /// a material of the scene has a clear coat (common.wgsl COATS)
     pub coats: bool,
+    /// it has emitters (common.wgsl EMITTERS)
+    pub emitters: bool,
     /// the scene's sky map (common.wgsl SKY_MAP, SKY_BACK)
     pub sky: Option<crate::sky::SkyMap>,
 }
@@ -97,6 +99,7 @@ impl Prelude {
         let s = s.replace("const MOVERS_IN_CLIP: bool = false;", &format!("const MOVERS_IN_CLIP: bool = {};", self.movers_in_clip));
         let s = s.replace("const SHARP: bool = false;", &format!("const SHARP: bool = {};", self.sharp));
         let s = s.replace(COATS0, &format!("const COATS: bool = {};", self.coats));
+        let s = s.replace("const EMITTERS: bool = false;", &format!("const EMITTERS: bool = {};", self.emitters));
         let s = sky_consts(s, self.sky.as_ref());
         let s = s.replace("const VIS_CACHE: bool = true;", &format!("const VIS_CACHE: bool = {};", self.vis_cache()));
         // the passes' per-slot arrays hold the scene's slots only (common.wgsl SCENE_RECTS): its rect lights rounded up to 4
@@ -185,6 +188,10 @@ pub struct SolverInit {
     pub s0: f32,
     /// mesh material table
     pub mesh_mats: Vec<crate::mesh::MatRow>,
+    /// the emitters' table (hit.wgsl)
+    pub emitters: Vec<[f32; 4]>,
+    /// those that stand still: centre and radius
+    pub still_emitters: Vec<[f32; 4]>,
     /// the material ids that are direct lights (Scene::direct_ids)
     pub direct_ids: Vec<usize>,
     /// mesh scenes: raster G-buffer data for the viewer
@@ -235,7 +242,7 @@ pub fn cascade_info(scene: &Scene, levels: &[Level], nls: usize) -> Vec<CascadeI
 }
 
 pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet, movers: crate::movers::MoverInit) -> SolverInit {
-    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, fixed: sdf.fixed, rects: scene.rects, movers_in_clip: sdf.fields.as_ref().and_then(|f| f.clip.as_ref()).is_some_and(|c| c.movers_in_clip), mover_fine: sdf.fields.as_ref().is_some_and(|f| f.movers.iter().any(|m| m.fine)), coats: sdf.mesh_mats.iter().any(crate::mesh::MeshMaterial::coated), sharp: sdf.fields.as_ref().and_then(|f| f.clip.as_ref()).is_some_and(|c| c.sharp), sky: scene.sky };
+    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, fixed: sdf.fixed, rects: scene.rects, movers_in_clip: sdf.fields.as_ref().and_then(|f| f.clip.as_ref()).is_some_and(|c| c.movers_in_clip), mover_fine: sdf.fields.as_ref().is_some_and(|f| f.movers.iter().any(|m| m.fine)), coats: sdf.mesh_mats.iter().any(crate::mesh::MeshMaterial::coated), emitters: !scene.emitters.is_empty(), sharp: sdf.fields.as_ref().and_then(|f| f.clip.as_ref()).is_some_and(|c| c.sharp), sky: scene.sky };
     let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
     let levels: Vec<Level> = (0..rings.entries.len()).map(|e| rings.level(e)).collect();
     let levels = &levels;
@@ -255,7 +262,14 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet,
         bounds: (scene.bounds.min.to_array(), (scene.bounds.min + scene.bounds.size).to_array()),
         grid_min: scene.bounds.min.to_array(),
         s0: levels[0].s,
-        mesh_mats: sdf.mesh_mats,
+        mesh_mats: {
+            // (a row's last number: whether the material's glow is the emitters')
+            let mut m = sdf.mesh_mats;
+            scene.emitters.iter().for_each(|e| m[e.mat][11] = 1.0);
+            m
+        },
+        emitters: scene.emitters.iter().flat_map(|e| e.rows()).collect(),
+        still_emitters: scene.emitters.iter().filter(|e| e.mover.is_none()).map(|e| e.c.extend(e.radius()).to_array()).collect(),
         direct_ids: scene.direct_ids.clone(),
         raster: sdf.raster,
         movers: Some(movers).filter(|m| m.probes() > 0),
@@ -368,7 +382,7 @@ struct WaveUniform {
 /// Most workgroups of a dispatch of rays (cascades, near field, mover cascade) that may each leave a hit: more run in chunks
 /// of them, which share a scratch of SCR_WORDS words per ray and a list of the hits (hit_put.wgsl).
 const CHUNK_GROUPS: u32 = 8192;
-const SCR_WORDS: u32 = 13;
+const SCR_WORDS: u32 = 15;
 /// seams listed per chunk of the cascades (cascade.wgsl find): a texel whose seams find no room marches them itself
 const SEAM_ROOM: u32 = 2 * CHUNK_GROUPS * 64;
 /// a dispatch's uniform (hit_put.wgsl `Disp`): eight words
@@ -908,6 +922,9 @@ impl Solver {
         lu.num = [nl as i32, base, mover_cells_at, need_len];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
         lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];
+        // the emitters' table in g_pn, after the materials: where it starts, and how many
+        lu.bmin[3] = (pos_all.len() + nrm_all.len() + 3 * init.mesh_mats.len()) as f32;
+        lu.bmax[3] = (init.emitters.len() / 4) as f32;
         let levels_u = uniform_init(device, "levels", &lu);
         let entries_u = uniform_init(device, "level entries", &lx);
         // positions, normals, mesh materials in one buffer (common.wgsl g_pn)
@@ -915,6 +932,7 @@ impl Solver {
         pn_all.extend_from_slice(&nrm_all);
         let mats_at = pn_all.len() as u64;
         pn_all.extend(init.mesh_mats.iter().flat_map(|m| [0, 4, 8].map(|i| [m[i], m[i + 1], m[i + 2], m[i + 3]])));
+        pn_all.extend_from_slice(&init.emitters);
         // mover probes follow in g_pn (local pos / normal) and g_irr (irradiance, every level): see movers.rs
         let mover_pn_at = pn_all.len() as u32;
         if let Some(m) = init.movers.as_ref() {
@@ -1278,7 +1296,7 @@ impl Solver {
             age: storage_zeroed(device, "probe age", (n_total as u64 * 4).max(16)),
             age_last: vec![0; n_total as usize],
             age_frame: 1,
-            job: Runner::new(Init { nls, n_total, bases: bases.clone(), entries }),
+            job: Runner::new(Init { nls, n_total, bases: bases.clone(), emitters: init.still_emitters.clone(), entries }),
             job_frames: 0,
             lists: 1,
             start: false,
@@ -2005,7 +2023,7 @@ mod tests {
     fn vis_cache_unless_the_static_sdf_is_animated() {
         let fixed = "fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
-        let p = |scene, sdf, fixed| Prelude { scene, sdf, fixed, rects: 0, movers_in_clip: false, mover_fine: false, coats: false, sharp: false, sky: None }.vis_cache();
+        let p = |scene, sdf, fixed| Prelude { scene, sdf, fixed, rects: 0, movers_in_clip: false, mover_fine: false, coats: false, emitters: false, sharp: false, sky: None }.vis_cache();
         assert!(p(fixed, "sdf_analytic.wgsl", true));
         assert!(!p(moving, "sdf_analytic.wgsl", true));
         assert!(p(fixed, "sdf_clip.wgsl", true));
@@ -2018,7 +2036,7 @@ mod tests {
     fn dynamic_sdf_reading_the_frame_counts_as_moving() {
         let still = "fn scene_static(p: vec3f) -> vec2f { return vec2f(frame.time, 0.); }\nfn scene_dynamic(p: vec3f) -> vec2f { return vec2f(1e9, -1.); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(1., 0.); }\nfn scene_dynamic(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
-        let p = |scene| Prelude { scene, sdf: "sdf_analytic.wgsl", fixed: true, rects: 0, movers_in_clip: false, mover_fine: false, coats: false, sharp: false, sky: None }.dynamic_animated();
+        let p = |scene| Prelude { scene, sdf: "sdf_analytic.wgsl", fixed: true, rects: 0, movers_in_clip: false, mover_fine: false, coats: false, emitters: false, sharp: false, sky: None }.dynamic_animated();
         assert!(!p(still));
         assert!(p(moving));
     }

@@ -303,6 +303,8 @@ fn glow_share(id: f32, n: vec3f) -> f32 {
 // Whether a ray along rd that meets a surface of material id can meet its glow: not from behind where all of it faces one
 // way (a lamp's underside). Along the edge of such a face the voxels hold its id beside the plain sides too.
 fn glow_faces(id: f32, rd: vec3f) -> bool { return dot(mesh_facing(u32(max(id, 0.) + .5)), rd) <= 0.; }
+// Whether a material's emission is all emitters' (hit.wgsl)
+fn glow_listed(id: f32) -> bool { return EMITTERS && g_pn[2 * lvl.num.y + 3 * i32(max(id, 0.) + .5) + 2].w > .5; }
 // the dynamic part: the movers in the clipmap and scene_dynamic's other objects
 fn clip_dyn(p: vec3f) -> vec2f { return clip_dyn_l(p, clip_level(p)); }
 // clip_dyn given p's window level L: a point whose static and dynamic parts are both read finds its level once

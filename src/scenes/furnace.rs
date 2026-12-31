@@ -83,6 +83,7 @@ pub fn scene() -> Scene {
         movers: vec![],
         exposure: 1.2,
         direct_ids: vec![],
+        emitters: vec![],
         file: None,
         rects: 0,
         sky: None,

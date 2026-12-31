@@ -603,6 +603,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
       }
     }
   }
+  M += emit_near(pn, n, ro, mix(da, db, nl.w));
   return NearT(open * M, cv.x, cv.y, nh / f32(nr));
 }
 fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {

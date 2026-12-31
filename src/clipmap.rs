@@ -155,6 +155,8 @@ pub struct MeshMover {
     /// the pixels' shadow marches beside it read its own field (sdf_clip.wgsl `mover_fine`): it holds a thin shell, in voxels at most
     /// half the clipmap's (`set_fine`)
     pub fine: bool,
+    /// it holds emitters (scenes/emitters.rs)
+    pub glows: bool,
     pub pose: fn(&SceneTime) -> Pose,
     on: bool,
     key: Option<(Vec3, [f32; 9], bool)>,
@@ -166,8 +168,8 @@ pub struct MeshMover {
 }
 
 impl MeshMover {
-    pub fn new(field: usize, inst: usize, mat: f32, light: bool, pose: fn(&SceneTime) -> Pose) -> Self {
-        Self { field, inst, mat, light, fine: false, pose, on: false, key: None, inv: [[0.0; 4]; 3], bmin: Vec3::ZERO, bmax: Vec3::ZERO, at: None }
+    pub fn new(field: usize, inst: usize, mat: f32, light: bool, glows: bool, pose: fn(&SceneTime) -> Pose) -> Self {
+        Self { field, inst, mat, light, fine: false, glows, pose, on: false, key: None, inv: [[0.0; 4]; 3], bmin: Vec3::ZERO, bmax: Vec3::ZERO, at: None }
     }
     /// Decides `fine`, for a clipmap of finest voxel h0 that holds the movers.
     pub fn set_fine(&mut self, lib: &FieldLib, h0: f32) {
@@ -691,13 +693,14 @@ pub struct FieldGpu {
 }
 
 /// A mover's bounds at a pose (rigid: rotation `rot`, then translation `pos`): its bounding sphere and its box.
-fn moved_pose(f: &crate::fields::Field, rot: Mat3, pos: Vec3) -> MovedPose {
+fn moved_pose(f: &crate::fields::Field, rot: Mat3, pos: Vec3, glows: bool) -> MovedPose {
     MovedPose {
         c: (rot * f.ctr + pos).to_array(),
         r: f.rad,
         bc: (rot * (0.5 * (f.lo + f.hi)) + pos).to_array(),
         ax: [rot.x_axis.to_array(), rot.y_axis.to_array(), rot.z_axis.to_array()],
         h: (0.5 * (f.hi - f.lo)).to_array(),
+        glows: glows as u32,
     }
 }
 
@@ -705,7 +708,7 @@ fn moved_pose(f: &crate::fields::Field, rot: Mat3, pos: Vec3) -> MovedPose {
 fn body_pose(b: &[PosedBone]) -> MovedPose {
     let (lo, hi) = b.iter().map(|b| b.bounds()).fold((Vec3::MAX, Vec3::MIN), |(l, h), b| (l.min(b.0), h.max(b.1)));
     let (c, h) = ((0.5 * (lo + hi)).to_array(), 0.5 * (hi - lo));
-    MovedPose { c, r: h.length(), bc: c, ax: Mat3::IDENTITY.to_cols_array_2d(), h: h.to_array() }
+    MovedPose { c, r: h.length(), bc: c, ax: Mat3::IDENTITY.to_cols_array_2d(), h: h.to_array(), glows: 0 }
 }
 
 fn rot_key(r: Mat3) -> [f32; 9] {
@@ -932,16 +935,16 @@ impl FieldGpu {
                     Some((pos0, rot0, on0)) if on0 || p.on => {
                         let rot0 = Mat3::from_cols_array(&rot0);
                         if on0 {
-                            self.moved.push(moved_pose(f, rot0, pos0));
+                            self.moved.push(moved_pose(f, rot0, pos0, mv.glows));
                         }
                         if p.on {
-                            self.moved.push(moved_pose(f, p.rot, p.pos));
+                            self.moved.push(moved_pose(f, p.rot, p.pos, mv.glows));
                         }
                     }
-                    _ if p.on => self.moved.push(moved_pose(f, p.rot, p.pos)),
+                    _ if p.on => self.moved.push(moved_pose(f, p.rot, p.pos, mv.glows)),
                     _ => {}
                 }
-                mv.at = Some(moved_pose(f, p.rot, p.pos));
+                mv.at = Some(moved_pose(f, p.rot, p.pos, mv.glows));
                 mv.inv = inv_rigid(p.rot, p.pos);
                 (mv.bmin, mv.bmax) = world_box(p.rot, p.pos, f.lo, f.hi);
                 mv.on = p.on;

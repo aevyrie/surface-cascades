@@ -226,7 +226,7 @@ mod tests {
     use std::collections::HashMap;
 
     fn at(c: Vec3, h: Vec3) -> MovedPose {
-        MovedPose { c: c.to_array(), r: h.length(), bc: c.to_array(), ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: h.to_array() }
+        MovedPose { c: c.to_array(), r: h.length(), bc: c.to_array(), ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: h.to_array(), glows: 0 }
     }
 
     /// Movers that move, stand, meet, turn off and on while the windows scroll, with frames whose jobs are not run: after

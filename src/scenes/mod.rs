@@ -9,6 +9,7 @@
 
 pub mod scaled;
 pub mod common;
+pub mod emitters;
 pub mod furnace;
 pub mod gltf_scene;
 pub mod kit_city;
@@ -202,6 +203,8 @@ pub struct Scene {
     pub exposure: f32,
     /// the material ids for which the WGSL's `is_direct_light` holds
     pub direct_ids: Vec<usize>,
+    /// the small glowing solids whose light is found from their shape (emitters.rs)
+    pub emitters: Vec<emitters::Emitter>,
     /// the glTF file it is made of (mesh.rs TriMesh::file), once loaded
     pub file: Option<blake3::Hash>,
     /// the rect lights its uniforms carry (at most MAX_RECTS): the passes keep per-light arrays for that many

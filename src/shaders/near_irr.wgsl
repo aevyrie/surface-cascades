@@ -1,6 +1,6 @@
 // Integration of a coarse probe (level >= 1), one workgroup per listed probe, into the same 5 vec4 as irradiance.wgsl:
 // its near-field tile (near_field.wgsl, RN x RN directions) where a ray hit, and where none did the mean of the r/RN x
-// r/RN texels of its merged radiance in that direction. The words w of 2..4 hold the cosine irradiance of the
+// r/RN texels of its merged radiance in that direction, plus the emitters' (hit.wgsl emit_texel). The words w of 2..4 hold the cosine irradiance of the
 // merged radiance alone, at its own resolution. A coarse probe integrates in every frame its merged radiance changes or its
 // near field traces: from lod.rs's list, or from this frame's wake list (cascade.wgsl), whose count is in the list
 // buffer itself at near.y - 1.
@@ -35,7 +35,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
       s += L; m += max(dot(n, tx.xyz), 0.) * tx.w * vec4f(L, 1.);
     }
     let h = near_in[(g - i32(iu.near.x)) * RN * RN + i32(li)];
-    w_l[li] = select(s / f32(b * b), h.rgb, h.a > 0.);
+    w_l[li] = h.rgb + select(s / f32(b * b), vec3f(0.), h.a > 0.);
     w_d[li] = oct_texel((vec2f(uv) + .5) / f32(RN) * 2. - 1.);
     w_m[li] = m;
   }

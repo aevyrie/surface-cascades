@@ -120,15 +120,15 @@ pub async fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts, pause: &impl 
 }
 
 /// A mesh mover's instance, to be placed once its field is there: (its field's source, mover index, local bounds,
-/// material, direct light, pose).
-pub struct MoverPlan(usize, usize, Bounds, f32, bool, fn(&crate::scenes::SceneTime) -> crate::scenes::Pose);
+/// material, direct light, holds emitters, pose).
+pub struct MoverPlan(usize, usize, Bounds, f32, bool, bool, fn(&crate::scenes::SceneTime) -> crate::scenes::Pose);
 
 fn add_mover_instances(lib: &mut FieldLib, fields: &[usize], mv: &[MoverPlan]) -> Vec<(MeshMover, usize, Bounds)> {
     mv.iter()
-        .map(|&MoverPlan(u, i, b, mat, light, pose)| {
+        .map(|&MoverPlan(u, i, b, mat, light, glows, pose)| {
             let f = fields[u];
             let inst = lib.add_instance(f, bevy::math::Mat3::IDENTITY, Vec3::ZERO, true);
-            (MeshMover::new(f, inst, mat, light, pose), i, b)
+            (MeshMover::new(f, inst, mat, light, glows, pose), i, b)
         })
         .collect()
 }
@@ -163,7 +163,7 @@ fn mesh_mover_srcs(scene: &Scene, ht: f32) -> (Vec<FieldSrc>, Vec<MoverPlan>) {
             let m = &scene.movers[i];
             let u = uniq.iter().position(|u| u.0 == m.mesh.unwrap() as usize).unwrap();
             let (lo, hi) = ext[u];
-            MoverPlan(u, i, Bounds { min: lo, size: hi - lo }, m.mat, m.direct_light, m.pose)
+            MoverPlan(u, i, Bounds { min: lo, size: hi - lo }, m.mat, m.direct_light, scene.emitters.iter().any(|e| e.mover == Some(i)), m.pose)
         })
         .collect();
     (srcs, mv)

@@ -108,7 +108,7 @@ fn z_dec(j: u32) -> vec2u {
 }
 // Scratch words (hit_put.wgsl): 0-2 the hit's point, then its light, or the radiance without the parents'; 3 the seam code,
 // RAN, HIT_CHANGED (hit_shade.wgsl); 5 per parent 2 bits (0: left out, 1: its seam is blocked, 2: merged); 6 the merged
-// parents' blocked texels (4 bits each). Before resolve: see LISTED.
+// parents' blocked texels (4 bits each); 13-14 the emitters' radiance (hit.wgsl emit_texel). Before resolve: see LISTED.
 const RAN: u32 = 1u << 16u;
 const HIT_CHANGED: u32 = 1u << 17u;
 
@@ -223,6 +223,7 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
   let A = lvx.a[casc.lv]; let C = lvx.c[casc.lv];
   if (t.ok) {
     var L = vec3f(bitcast<f32>(atomicLoad(&work[o])), bitcast<f32>(atomicLoad(&work[o + 1u])), bitcast<f32>(atomicLoad(&work[o + 2u])));
+    L += rad_unpack(vec2u(atomicLoad(&work[o + 13u]), atomicLoad(&work[o + 14u]))).rgb;
     let ps = atomicLoad(&work[o + 5u]);
     if (ps != 0u) { L += parents(t, ps, atomicLoad(&work[o + 6u])); }
     let gi = u32(A.y) + t.i;
@@ -378,6 +379,8 @@ fn find(tx: Tx, o: u32, x: u32) {
       if (shadow_dyn(qs).x - ds >= SEAM_GAP * len) { sc = SEAM_CLEAR; own = len > ds && ds >= 0.; }
     }
   }
+  let em = rad_pack(vec4f(emit_texel(P, vec2f(uv) + .5, i32(r), start, end, quad_normal(tx.k), EMIT_WORLD), 0.));
+  atomicStore(&work[o + 13u], em.x); atomicStore(&work[o + 14u], em.y);
   var q: vec3f; let t = trace_i(P, d, start, end, &q);
   // The seams to the parents.
   // - The central seam runs from e, this ray's end (in free space, since the interval escaped), to qs = q0 + d*end, where

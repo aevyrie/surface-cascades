@@ -301,16 +301,24 @@ struct Glow {
     rects: std::collections::BTreeMap<usize, Vec<(RectLight, usize)>>,
     /// the materials that also glow otherwise: on another shape, by a texture, or on something that moves
     other: std::collections::BTreeSet<usize>,
+    /// each material's glowing triangles that stand still, and the materials that also glow by a texture or on something that moves and is no moving object
+    solid: std::collections::BTreeMap<usize, Vec<[Vec3; 3]>>,
+    loose: std::collections::BTreeSet<usize>,
 }
 
 impl Glow {
-    /// Adds a node's glowing primitives; `fixed`: the node never moves.
-    fn add(&mut self, node: &gltf::Node, xf: Mat4, bufs: &[gltf::buffer::Data], fixed: bool) {
+    /// Adds a node's glowing primitives; `fixed`: the node never moves, `mover`: it is a moving object (its mesh is added later).
+    fn add(&mut self, node: &gltf::Node, xf: Mat4, bufs: &[gltf::buffer::Data], fixed: bool, mover: bool) {
         for prim in node.mesh().iter().flat_map(|m| m.primitives()) {
             let m = prim.material();
             let col = Vec3::from_array(m.emissive_factor()) * m.emissive_strength().unwrap_or(1.0);
             let Some(id) = m.index().filter(|_| col.max_element() > 0.0) else { continue };
             let flat = fixed && m.emissive_texture().is_none() && prim.mode() == gltf::mesh::Mode::Triangles;
+            if m.emissive_texture().is_some() || !fixed && !mover {
+                self.loose.insert(id);
+            } else if flat {
+                self.solid.entry(id).or_default().extend(triangles(&prim, xf, bufs));
+            }
             match flat.then(|| quad(&prim, xf, bufs)).flatten() {
                 Some((corner, e1, e2)) => self.rects.entry(id).or_default().push((RectLight { corner, e1, e2, col }, node.index())),
                 None => {
@@ -339,6 +347,18 @@ impl Glow {
         });
         all.into_iter().map(|(m, r)| (m, r.into_iter().map(|(l, _)| l).collect())).collect()
     }
+}
+
+/// A primitive's triangles in the world.
+fn triangles(prim: &gltf::Primitive, xf: Mat4, bufs: &[gltf::buffer::Data]) -> Vec<[Vec3; 3]> {
+    let r = prim.reader(|b| Some(&bufs[b.index()]));
+    let Some(pos) = r.read_positions() else { return vec![] };
+    let pos: Vec<Vec3> = pos.map(|p| xf.transform_point3(Vec3::from_array(p))).collect();
+    let idx: Vec<u32> = match r.read_indices() {
+        Some(i) => i.into_u32().collect(),
+        None => (0..pos.len() as u32).collect(),
+    };
+    idx.chunks_exact(3).map(|t| [pos[t[0] as usize], pos[t[1] as usize], pos[t[2] as usize]]).collect()
 }
 
 /// The rectangle that a primitive is, if it is one: two triangles that fill the rectangle around them.
@@ -606,7 +626,7 @@ pub fn scene(spec: &str) -> Scene {
         let xf = parent * Mat4::from_scale_rotation_translation(Vec3::from_array(s), Quat::from_array(r), Vec3::from_array(t));
         world[node.index()] = xf;
         if node.skin().is_some() && node.mesh().is_some() {
-            glow.add(&node, xf, &bufs, false);
+            glow.add(&node, xf, &bufs, false, false);
             skinned.push(node.clone());
             stack.extend(node.children().map(|c| (c, xf)));
             continue;
@@ -646,7 +666,7 @@ pub fn scene(spec: &str) -> Scene {
                 (c, em.iter().map(|p| (*p - c).length()).fold(0.0, f32::max), local.iter().find(|t| t.2.max_element() > 0.0).unwrap().2)
             });
             if !tagged {
-                glow.add(&node, xf, &bufs, false);
+                glow.add(&node, xf, &bufs, false, true);
             } else {
                 direct.extend(local.iter().filter(|t| t.2.max_element() > 0.0).map(|t| t.1));
             }
@@ -696,13 +716,14 @@ pub fn scene(spec: &str) -> Scene {
                 t => panic!("unknown light tag {t:?} on node {:?}", node.name()),
             }
         } else {
-            glow.add(&node, xf, &bufs, !moves[node.index()]);
+            glow.add(&node, xf, &bufs, !moves[node.index()], false);
         }
         if node.mesh().is_some() && !moves[node.index()] {
             still.push((node.clone(), xf));
         }
         stack.extend(node.children().map(|c| (c, xf)));
     }
+    let (still_glow, loose) = (std::mem::take(&mut glow.solid), std::mem::take(&mut glow.loose));
     let room = MAX_RECTS - u.lights.rects.len();
     for (id, rects) in glow.lights(&direct, room, |l| covered(l, &still, &bufs)) {
         direct.push(id);
@@ -711,9 +732,9 @@ pub fn scene(spec: &str) -> Scene {
     let (joints, skin, bodies) = load_skins(&bufs, &skinned, &on_joints(&doc, &the_scene, &animated), &world);
     // the mesh's materials: the file's, the default one, then the movers' copies (mesh.rs, MeshSpec::copies); a direct
     // light's copy is one too. The field holds the skinned meshes' bodies under their materials' ids as well
-    let worn = bodies.iter().map(|b| b.mat as u16).collect();
+    let worn: Vec<u16> = bodies.iter().map(|b| b.mat as u16).collect();
     let next = doc.materials().len() as u16 + 1;
-    let copies = own_materials(&mut movers.iter_mut().map(|m| &mut m.mesh).collect::<Vec<_>>(), worn, next);
+    let copies = own_materials(&mut movers.iter_mut().map(|m| &mut m.mesh).collect::<Vec<_>>(), worn.clone(), next);
     let lights: Vec<usize> = copies.iter().enumerate().filter(|(_, m)| direct.contains(&(**m as usize))).map(|(i, _)| next as usize + i).collect();
     direct.extend(lights);
     direct.sort();
@@ -726,6 +747,21 @@ pub fn scene(spec: &str) -> Scene {
     // level-0 probe spacing: the scene's extras {"probe_spacing": m} (a per-scene renderer parameter, kept from the
     // analytic scenes until the spacing follows from the scene; tools/invariants.py knobs lists the scenes setting it)
     let probes = ProbeConfig { s0: num(&extras["probe_spacing"]).unwrap_or(ProbeConfig::default().s0), volumes: volumes.leak(), ..Default::default() };
+    // what glows and is no light: its small solids
+    let file_mat = |id: usize| id.checked_sub(next as usize).map_or(id, |c| copies[c] as usize);
+    let lum = |id: usize| {
+        let col = |m: gltf::Material| Vec3::from_array(m.emissive_factor()) * m.emissive_strength().unwrap_or(1.0);
+        doc.materials().nth(file_mat(id)).map_or(0.0, |m| col(m).dot(Vec3::new(0.2126, 0.7152, 0.0722)))
+    };
+    let mut solid: std::collections::BTreeMap<usize, super::emitters::Glowing> = still_glow.into_iter().map(|(m, t)| (m, [(None, t)].into())).collect();
+    for (i, m) in movers.iter().enumerate() {
+        for (t, &id) in m.mesh.indices.iter().zip(&m.mesh.tri_mat).filter(|(_, id)| lum(**id as usize) > 0.0) {
+            solid.entry(id as usize).or_default().entry(Some(i)).or_default().push(t.map(|v| m.mesh.positions[v as usize]));
+        }
+    }
+    solid.retain(|m, _| !direct.contains(m) && !loose.contains(&file_mat(*m)) && !worn.contains(&(*m as u16)));
+    let emitters = super::emitters::pick(solid, lum, probes.s0);
+    println!("glTF scene {path}: {} emitters", emitters.len());
     // default exposure: the scene's extras {"exposure": k}
     let exposure = num(&extras["exposure"]).unwrap_or(1.2);
     // benchmark camera path: the scene's extras {"bench": [[eye x, y, z, target x, y, z], ...]}
@@ -791,6 +827,7 @@ pub fn scene(spec: &str) -> Scene {
         movers: mover_defs,
         exposure,
         direct_ids: direct,
+        emitters,
         file: None,
         rects,
         sky: sky_map,
@@ -890,7 +927,7 @@ mod tests {
         let bufs = gltf::import_buffers(&document, None, blob).unwrap();
         let still: Vec<_> = document.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
         let mut g = Glow::default();
-        still.iter().for_each(|(n, xf)| g.add(n, *xf, &bufs, true));
+        still.iter().for_each(|(n, xf)| g.add(n, *xf, &bufs, true, false));
         g.lights(tagged, room, |l| covered(l, &still, &bufs)).iter().map(|(m, r)| (*m, r.len())).collect()
     }
 

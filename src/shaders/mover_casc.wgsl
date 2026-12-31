@@ -133,6 +133,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     if (ws <= 0.) { L3 = sky(d, sky_cone(u32(r))); }
   }
   if (ws > 0.) { L3 /= ws; hw /= ws; }
+  L3 += emit_texel(P, uv, i32(r), tmin, tmax, select(vec3f(0.), R * mv_loc(2 * k + 1).xyz, j == 0), R);
   // the history's share; the hit's light joins the rest (hit_shade.wgsl)
   let h = mu.b.y * (1. - max(mu.b.z, f32(back)));
   mv_rad[to] = mix(vec4f(L3, a), mv_prev(ia), h);
