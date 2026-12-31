@@ -64,6 +64,8 @@ struct Args {
     /// uniform scale of the whole scene (scale-invariance test; analytic scenes)
     world_scale: Option<f32>,
     s0: Option<f32>,
+    /// light cells this many times finer than the scene's (or `s0`'s), the field's voxels as they would be without it
+    cells: Option<f32>,
     target: Option<[f32; 3]>,
     levels: Option<usize>,
     scale: f32,
@@ -127,6 +129,7 @@ fn parse_args(raw: Vec<String>) -> Args {
     let mut a = Args {
         scene: scenes::DEFAULT_SCENE.into(),
         s0: None,
+        cells: None,
         world_scale: None,
         target: None,
         levels: None,
@@ -152,6 +155,7 @@ fn parse_args(raw: Vec<String>) -> Args {
             "--scene" => a.scene = it.next().expect("--scene needs a value"),
             "--scale" => a.scale = num(&mut it, "--scale"),
             "--s0" => a.s0 = Some(num(&mut it, "--s0")),
+            "--cells" => a.cells = Some(num(&mut it, "--cells")).filter(|n: &f32| (1.0..=8.0).contains(n)),
             "--world-scale" => a.world_scale = Some(num(&mut it, "--world-scale")),
             "--target" => {
                 let v: Vec<f32> = it.next().unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect();
@@ -252,7 +256,7 @@ fn parse_args(raw: Vec<String>) -> Args {
             "--help" | "-h" => {
                 let keys: Vec<_> = scenes::SCENES.iter().map(|s| s.0).collect();
                 println!(
-                    "usage: surface-rc [--scene <{}>] [--s0 m] [--levels n] [--scale f] [--novsync] [--clip-voxel m] [--clip-levels n] [--clip-mb n] [--mesh-voxel m] [--sdf-movers clip|direct] [--sharp 0|1] [--temporal f]\n  \
+                    "usage: surface-rc [--scene <{}>] [--s0 m] [--cells n] [--levels n] [--scale f] [--novsync] [--clip-voxel m] [--clip-levels n] [--clip-mb n] [--mesh-voxel m] [--sdf-movers clip|direct] [--sharp 0|1] [--temporal f]\n  \
                      [--probes level] [--debug 0-8] [--near 0|1|2] [--near-rays n] [--primary exact|sdf]\n  [--lod 0|1] [--lod-px px] [--lod-hit lod|c0] [--movers 0|1] [--mover-contact m] [--bounce 0|1] [--light 0|1] [--target x,y,z] [--yaw f] [--pitch f] [--dist f]\n  \
                      [--cam walk|fly|orbit] [--view rc|reference|split|diff] [--diff rel|abs] [--diff-scale f] [--split 0..1] [--freeze-time ms]\n  \
                      [--ref-scale f] [--ref-budget ms] [--ref-samples n] [--ref-depth n] [--ref-jitter 0|1]\n  \
@@ -613,6 +617,11 @@ async fn plan_scene(args: &Args, pause: &impl AsyncFn()) -> Planned {
     if let Some(s0) = args.s0 {
         scene.probes.s0 = s0;
     }
+    let mut sdf_opts = args.sdf.clone();
+    if let Some(n) = args.cells {
+        sdf_opts.clip_voxel = sdf_opts.clip_voxel.or(scene.mesh.as_ref().and_then(|m| m.clip_voxel)).or(Some(sdf::probe_voxel(scene.probes.s0)));
+        scene.probes.s0 /= n;
+    }
     if let Some(l) = args.levels {
         scene.probes.levels = l;
     }
@@ -621,7 +630,7 @@ async fn plan_scene(args: &Args, pause: &impl AsyncFn()) -> Planned {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(); // scene asset paths are relative to the repository root
     #[cfg(target_arch = "wasm32")]
     let root = std::path::PathBuf::new(); // web: asset paths are relative to the served asset root
-    let plan = sdf::plan_sdf(&mut scene, &root, &args.sdf, pause).await;
+    let plan = sdf::plan_sdf(&mut scene, &root, &sdf_opts, pause).await;
     Planned { scene, plan, root }
 }
 

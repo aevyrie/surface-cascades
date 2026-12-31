@@ -113,8 +113,7 @@ pub async fn plan_sdf(scene: &mut Scene, root: &Path, o: &SdfOpts, pause: &impl 
         let raster = Some(crate::raster::RasterData::from_mesh(&mut mesh, &raster_movers, crate::scenes::gltf_scene::skin_raster(), &pace).await);
         // the triangles the probes snap to (snapper.rs)
         let surface = Some(MeshSurface::paced(&mesh.positions, &mesh.indices, &mesh.normals, &pace).await);
-        // voxel: what the probes resolve, VOXELS_PER_PROBE per level-0 spacing
-        let h = scene.probes.s0 / VOXELS_PER_PROBE;
+        let h = probe_voxel(scene.probes.s0);
         SdfPlan::Fields(Box::new(clip_plan(scene, &mesh, &outside, h, o, (mesh_mats, raster, surface), &pace).await))
     })
     .await
@@ -232,6 +231,10 @@ pub fn surfaces_past_bounds(sdf: &dyn Fn(Vec3) -> f32, bounds: &Bounds, s0: f32)
 
 /// Field voxels per level-0 probe spacing: a voxel of 0.64 spacings.
 const VOXELS_PER_PROBE: f32 = 1.5625;
+/// the clipmap's voxel: what the probes resolve, VOXELS_PER_PROBE per level-0 spacing
+pub fn probe_voxel(s0: f32) -> f32 {
+    s0 / VOXELS_PER_PROBE
+}
 
 /// Mesh scenes: the instances' union, composited into a sparse clipmap (clipmap.rs). Level 0's voxel is `h`; levels are added until one holds every static instance (clipmap::levels_for).
 /// The instances' fields: one per glTF part, baked in the part's own frame (its glTF mesh's vertices at its scale) at
