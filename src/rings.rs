@@ -85,10 +85,11 @@ const GROUP: usize = if cfg!(target_arch = "wasm32") { 256 } else { usize::MAX }
 /// chunks snapped between two looks for a newer camera, or on the web's one thread for whether a start has `enough`, and
 /// in a start with threads (`RingSet::place`)
 const ROUND_CHUNKS: [usize; 2] = [4, 64];
-/// with helpers (crew.rs): chunks snapped in a round for each of them, about a frame's work; cells to a job of theirs
-/// (cells near surfaces, which cost the most, lie unevenly); slices that go by without an answer before the job does without them
-const CREW_CHUNKS: usize = 8;
-const CREW_CELLS: usize = 2 * (CHUNK * CHUNK * CHUNK) as usize;
+/// with helpers (crew.rs): chunks to a job of theirs (cells near surfaces, which cost the most, lie unevenly); jobs each of
+/// them has at once, a few frames' work, so that none runs dry between two looks at the answers; looks in a row that find
+/// no answer before the job goes on without them
+const CREW_CHUNKS: usize = 2;
+const CREW_AHEAD: usize = 8;
 const CREW_PATIENCE: usize = 600;
 
 /// The cells the estimates of `RingSet::sized` have snapped, which its first placement takes, by spacing (bits) and cell: those far from the surface
@@ -1437,6 +1438,12 @@ impl RingSet {
         }
         let en = &mut self.entries[e];
         en.pending.crop(want, dims);
+        for f in io.flight.iter_mut().filter(|f| f.e == e) {
+            let n = f.cells.len();
+            f.cells.retain(|&a| within(a, want, dims));
+            f.cut |= f.cells.len() < n;
+        }
+        let en = &mut self.entries[e];
         en.org = want;
         en.moved = true;
         en.owed |= en.short;
@@ -1501,7 +1508,7 @@ impl RingSet {
             }
             // cells that had no free slot take those of worse ones, once the class they were snapped in is done
             let next = todo.peek().map(|Reverse((t, ..))| t.class);
-            if next != Some(class) {
+            if next.map_or(io.flight.is_empty(), |n| n != class) {
                 for &e in &order[..opened] {
                     if self.entries[e].owed {
                         self.fit(e, view.or(self.entries[e].last), io).await;
@@ -1509,58 +1516,81 @@ impl RingSet {
                 }
                 self.flush(io).await;
             }
-            let Some(next) = next else { break };
-            class = next;
-            let mut work: std::collections::BTreeMap<usize, Vec<IVec3>> = Default::default();
-            for _ in 0..(io.helpers() * CREW_CHUNKS).max(alone) {
-                let Some(Reverse((_, o, key))) = todo.pop() else { break };
-                self.entries[order[o]].pending.take(key, work.entry(o).or_default());
+            if next.is_none() && io.flight.is_empty() {
+                break;
             }
-            let work: Vec<_> = work.into_iter().map(|(o, cells)| (order[o], cells)).collect();
-            for (e, found) in self.snap_round(sdf, &work, io).await {
+            class = next.unwrap_or(class);
+            let mut take = |entries: &mut [Entry], most: usize| {
+                let mut work: std::collections::BTreeMap<usize, Vec<IVec3>> = Default::default();
+                for _ in 0..most {
+                    let Some(Reverse((_, o, key))) = todo.pop() else { break };
+                    entries[order[o]].pending.take(key, work.entry(o).or_default());
+                }
+                work.into_iter().map(|(o, cells)| (order[o], cells)).collect::<Vec<_>>()
+            };
+            let helpers = io.helpers();
+            let found = if helpers > 0 || !io.flight.is_empty() {
+                while io.flight.len() < helpers * CREW_AHEAD {
+                    let work = take(&mut self.entries, CREW_CHUNKS);
+                    if work.is_empty() {
+                        break;
+                    }
+                    for (e, cells) in work {
+                        io.send_off(&self.entries[e].grid, e, cells);
+                    }
+                }
+                self.landed(sdf, io).await
+            } else {
+                let work = take(&mut self.entries, alone);
+                self.snap_round(sdf, &work, io).await
+            };
+            let none = found.is_empty();
+            for (e, found) in found {
                 self.take_in(e, found, io).await;
             }
             // (a frame that waits takes all there is: it gets fewer, fuller updates)
             let over = io.overtaken();
-            if over || !io.waits {
+            if over || !(io.waits || none) {
                 self.flush(io).await;
             }
             if over {
                 return false;
+            }
+            if none && !io.flight.is_empty() {
+                io.pace.pause().await;
             }
         }
         self.publish(io).await;
         true
     }
 
-    /// `snap_round` by the helpers; here what they don't answer.
-    async fn snap_shared<S: Surface + ?Sized>(&self, sdf: &S, work: &[(usize, Vec<IVec3>)], io: &mut Io) -> Vec<(usize, Vec<(IVec3, Vec3, Vec3)>)> {
-        let Some(crew) = &mut io.crew else { return vec![] };
-        let jobs: Vec<Vec<_>> = work.iter().map(|(e, cells)| cells.chunks(CREW_CELLS).map(|c| (c, crew.ask(&crate::snap_work::job(&self.entries[*e].grid, c)))).collect()).collect();
-        let (mut all, mut waited) = (vec![], 0);
-        for (&(e, _), jobs) in work.iter().zip(jobs) {
-            let mut found = vec![];
-            for (cells, ticket) in jobs {
-                let got = loop {
-                    match crew.take(ticket) {
-                        crate::crew::Answer::Done(b) => break Some(crate::snap_work::found(&b)),
-                        crate::crew::Answer::Later if waited < CREW_PATIENCE => {
-                            waited += 1;
-                            io.pace.pause().await;
-                        }
-                        _ => break None,
+    /// What the helpers have answered since the last look, but for cells that have left their window since; snapped here
+    /// where no answer will come.
+    async fn landed<S: Surface + ?Sized>(&self, sdf: &S, io: &mut Io) -> Vec<(usize, Vec<(IVec3, Vec3, Vec3)>)> {
+        use crate::crew::Answer;
+        let mut all = vec![];
+        for f in std::mem::take(&mut io.flight) {
+            let answer = match &mut io.crew {
+                Some(c) if !io.waits && io.dry < CREW_PATIENCE => c.take(f.ticket),
+                _ => Answer::Lost,
+            };
+            match answer {
+                Answer::Later => io.flight.push(f),
+                Answer::Lost => all.push((f.e, self.snap_here(sdf, f.e, &f.cells, &io.pace).await)),
+                Answer::Done(b) => {
+                    let mut found = crate::snap_work::found(&b);
+                    if f.cut {
+                        let still: bevy::platform::collections::HashSet<IVec3> = f.cells.iter().copied().collect();
+                        found.retain(|w| still.contains(&w.0));
                     }
-                };
-                match got {
-                    Some(f) => found.extend(f),
-                    None => found.extend(self.snap_here(sdf, e, cells, &io.pace).await),
+                    all.push((f.e, found));
                 }
             }
-            all.push((e, found));
         }
-        if waited == CREW_PATIENCE {
+        if io.dry >= CREW_PATIENCE {
             io.crew = None;
         }
+        io.dry = if all.is_empty() { io.dry + 1 } else { 0 };
         all
     }
 
@@ -1574,9 +1604,6 @@ impl RingSet {
             };
             let all = || work.par_iter().map(one).collect();
             return io.pool.as_ref().map_or_else(all, |p| p.install(all));
-        }
-        if io.helpers() > 0 {
-            return self.snap_shared(sdf, work, io).await;
         }
         let mut all = vec![];
         for (e, cells) in work {
@@ -1682,6 +1709,15 @@ struct Request {
     waits: bool,
 }
 
+/// A job the helpers have: entry e's cells that are neither pending nor known until its answer comes, without those that have
+/// left the window since (`cut`: some have).
+struct Flight {
+    ticket: u32,
+    e: usize,
+    cells: Vec<IVec3>,
+    cut: bool,
+}
+
 /// What `RingSet::track` works with: where its cameras come from and its updates go (`link`; None: nowhere, the rings
 /// just change), and its bounds.
 struct Io {
@@ -1700,8 +1736,10 @@ struct Io {
     enough: Option<Box<dyn Fn() -> bool + Send>>,
     /// texels of a probe's map, per entry
     probe_texels: Vec<u64>,
-    /// helpers that snap where the job runs in slices
+    /// helpers that snap where the job runs in slices, the jobs they have, and how many looks in a row found no answer
     crew: Option<Box<dyn crate::crew::Crew>>,
+    flight: Vec<Flight>,
+    dry: usize,
     /// threads that snap (none: all; in slices, this one)
     #[cfg(not(target_arch = "wasm32"))]
     pool: Option<rayon::ThreadPool>,
@@ -1722,6 +1760,8 @@ impl Io {
             enough: None,
             probe_texels: vec![],
             crew: None,
+            flight: vec![],
+            dry: 0,
             #[cfg(not(target_arch = "wasm32"))]
             pool: None,
         }
@@ -1729,6 +1769,11 @@ impl Io {
     /// How many helpers can snap now: none while a frame waits, which keeps their answers from coming in.
     fn helpers(&self) -> usize {
         if self.waits { 0 } else { self.crew.as_ref().map_or(0, |c| c.ready()) }
+    }
+    fn send_off(&mut self, g: &Grid, e: usize, cells: Vec<IVec3>) {
+        if let Some(c) = &mut self.crew {
+            self.flight.push(Flight { ticket: c.ask(&crate::snap_work::job(g, &cells)), e, cells, cut: false });
+        }
     }
     fn publishes(&self) -> bool {
         self.link.is_some()
@@ -2427,7 +2472,7 @@ mod tests {
     }
 
     /// Helpers that answer late and out of order, lose some jobs or stop answering change nothing about what the rings come
-    /// to at a camera: the probes, their slots and links are those the job finds alone.
+    /// to at a camera: the probes and links are those the job finds alone. Nor do cameras that come while they work.
     #[test]
     fn helpers_change_nothing() {
         use crate::crew::{Answer, Crew};
@@ -2472,7 +2517,21 @@ mod tests {
         };
         let v0 = view(Vec3::new(-2.0, 0.8, -2.0), Vec3::X);
         let path = [view(v0.eye, Vec3::Z), view(Vec3::new(1.8, 0.9, 1.0), Vec3::NEG_X), view(Vec3::new(-0.2, 0.5, 1.9), Vec3::NEG_Z)];
-        let run = |fake: Option<(usize, usize)>| {
+        // per entry each probe with its parents', whatever their slots
+        let probes = |c: &Mirror| -> Vec<Vec<([u32; 3], Vec<([u32; 3], u32)>)>> {
+            let at = |p: Vec3| p.to_array().map(f32::to_bits);
+            (0..c.0.len())
+                .map(|e| {
+                    let mut v: Vec<_> = c.0[e].1.iter().enumerate().filter(|s| s.1.0 != FAR).map(|(k, s)| {
+                        let l = parent_entry(e, 3, c.0.len()).map(|_| c.0[e].3[k]).into_iter().flat_map(|l| l.idx.into_iter().zip(l.w)).filter(|l| l.0 >= 0);
+                        (at(s.0), l.map(|(i, w)| (at(c.0[parent_entry(e, 3, c.0.len()).unwrap()].1[i as usize].0), w.to_bits())).collect())
+                    }).collect();
+                    v.sort();
+                    v
+                })
+                .collect()
+        };
+        let run = |fake: Option<(usize, usize)>, live: bool| {
             let geo = crate::snap_work::tests::geometry(bounds);
             let rs = RingSet::new(&geo, &bounds, &cfg, v0.eye, 12.0, Some(v0));
             let done = Arc::new(AtomicUsize::new(0));
@@ -2483,24 +2542,48 @@ mod tests {
             let mut c = Mirror::of(&rs);
             let mut job = RingJob::on(Job::sliced(), rs, geo, vec![], crew);
             let mut at = vec![];
-            for v in path {
-                job.follow(v.eye, Some(v), u64::MAX);
-                while !job.settled() {
-                    job.poll(1.0);
-                    while let Some(u) = job.take() {
+            for (i, v) in path.into_iter().enumerate() {
+                // on the way there a new camera at every look, turning and stepping back too
+                for n in (0..60).filter(|_| live) {
+                    let t = if n % 7 == 6 { 0.0 } else { n as f32 / 60.0 };
+                    let from = if i == 0 { v0 } else { path[i - 1] };
+                    let w = view(from.eye.lerp(v.eye, t), Vec3::new((5.0 * t).cos(), 0.0, (5.0 * t).sin()));
+                    job.follow(w.eye, Some(w), u64::MAX);
+                    job.poll(0.2);
+                    if let Some(u) = job.take() {
                         c.apply(&u);
                     }
                 }
-                at.push(c.clone());
+                // there; then by way of the far corner, so that every window centres on the camera whatever the way
+                // here
+                let far = view(Vec3::new(2.9 * -v.eye.x.signum(), 0.9, 2.9 * -v.eye.z.signum()), v.fw);
+                for w in [v, far, v] {
+                    job.follow(w.eye, Some(w), u64::MAX);
+                    while !job.settled() {
+                        job.poll(1.0);
+                        while let Some(u) = job.take() {
+                            c.apply(&u);
+                        }
+                    }
+                    assert!(probes(&c).iter().all(|e| e.windows(2).all(|w| w[0].0 != w[1].0)), "a cell has two probes");
+                }
+                at.push(probes(&c));
             }
             (at, done.load(SeqCst))
         };
-        let (alone, _) = run(None);
+        let (alone, _) = run(None, false);
         assert!(alone[0] != alone[1] && alone[1] != alone[2]);
         for (lost, until) in [(usize::MAX, usize::MAX), (3, usize::MAX), (usize::MAX, 5)] {
-            let (helped, done) = run(Some((lost, until)));
+            let (helped, done) = run(Some((lost, until)), false);
             assert!(done >= 5);
             assert!(helped == alone, "with every {lost}th job lost and {until} answered");
+            let (live, _) = run(Some((lost, until)), true);
+            // (of the cells up to one farther out than a view takes in, those stay whose slots an earlier view gave them: `fit`)
+            let kept = |at: &[Vec<Vec<([u32; 3], Vec<([u32; 3], u32)>)>>]| -> Vec<Vec<Vec<[u32; 3]>>> {
+                let near = |v: View, e: usize, p: [u32; 3]| v.outside(Vec3::from_array(p.map(f32::from_bits))) <= VIEW_MARGIN * cfg.s0 * 2f32.powi((e / 3 + e % 3) as i32);
+                at.iter().zip(path).map(|(c, v)| c.iter().enumerate().map(|(e, l)| l.iter().map(|p| p.0).filter(|&p| near(v, e, p)).collect()).collect()).collect()
+            };
+            assert!(kept(&live) == kept(&alone), "with cameras on the way, every {lost}th job lost and {until} answered");
         }
     }
 

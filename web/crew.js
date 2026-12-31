@@ -20,8 +20,12 @@ if (typeof window === 'undefined') {
   };
 }
 
-// workers of a crew: a third of the cores, as natively (rings.rs)
-const MOST = Math.min(4, Math.max(1, Math.floor((globalThis.navigator?.hardwareConcurrency || 1) / 3)));
+// workers of a crew: all cores but two, for the page and the browser's GPU process; on a touch device, whose memory they
+// share with the page, half the cores and four at most. A third of the cores while pipelines have yet to start compiling
+// (early.js): the first frame waits for those.
+const CORES = globalThis.navigator?.hardwareConcurrency || 1;
+const MOST = Math.max(1, globalThis.matchMedia?.('(pointer:coarse)').matches ? Math.min(4, CORES >> 1) : Math.min(8, CORES - 2));
+const FIRST = Math.max(1, Math.floor(CORES / 3));
 const AHEAD = 2;   // jobs a worker is given at once, so that it has the next when it ends one
 let source = null;           // {js, module}: the wasm's bindings (their URL) and its compiled module
 export function crewWasm(js, module) { source = { js, module }; }
@@ -51,6 +55,7 @@ function lose(c, h) {
 // One starts after another: each reads its copy of the data while the scene still starts.
 function hire(c) {
   if (c.workers.length >= MOST || !c.data) { c.data = null; return; }
+  if (c.workers.length >= FIRST && globalThis.rcCompilesWaiting?.()) { setTimeout(hire, 200, c); return; }
   let w;
   try { w = new Worker(new URL('./crew.js', import.meta.url), { type: 'module' }); } catch { c.data = null; return; }
   const h = { w, ready: false, has: new Set() };
@@ -88,7 +93,10 @@ if (typeof window !== 'undefined') window.rcCrew = {
     return a;
   },
   stop(id) {
-    for (const h of crews.get(id)?.workers ?? []) h.w.terminate();
+    const c = crews.get(id);
+    if (!c) return;
+    c.data = null;
+    for (const h of c.workers) h.w.terminate();
     crews.delete(id);
   },
 };
