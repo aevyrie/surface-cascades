@@ -261,9 +261,12 @@ wasm and its own copy of the fields and triangles, starts after the one before, 
 code and data. The page's part is the windows, slots and links, and the snapping only while no worker is ready, where a
 browser gives none, or for a job that gets no answer.
 The job follows the newest camera through
-the levels, the coarsest first: it moves the level's window, gives slots to the cells it knows, then snaps the
-others, the 8³-cell chunks nearest the view first. Of a view-limited level (below) it leaves the chunks out of the dilated
-frustum's reach, which get no slots, until every level has the rest. A finer level
+the levels, the coarsest first: it moves the level's window and gives slots to the cells it knows. The others it snaps in
+8³-cell chunks, in the order in which they are missed: those in view, then those out of it, then those that no lookup reads
+(a coarser stack's lower levels well inside the finer stack's box, there for when the camera moves on), and last those of
+a view-limited level (below) out of the dilated frustum's reach, which get no slots. Among these the chunk whose spacing is the most
+times the one wanted at its distance (max(s₀, d/K), the footprint lodPx) comes first, then the nearest: coarse before fine
+at one distance, near before far within a level. A finer level
 keeps its old window until its turn, so after a jump the coarse light returns while the old place's slots are still being
 freed. A newer camera takes over after each round of chunks (4, or 8 for each worker); a cell that leaves its window before its turn is
 never snapped. What changed goes to the frame in updates of at most 4096 slots, whose new probes have at most half the

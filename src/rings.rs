@@ -23,8 +23,10 @@
 //! (`RingSet::track`) and publishes what it changed in bounded parts (`RingUpdate`): each is complete in itself, its cell
 //! index, probes and links agreeing once it is applied whole, so the frame draws with the probes it has and the coarser
 //! levels answer where finer ones are still to come. For a camera the job goes through the levels, the coarsest
-//! first: it moves the level's window, gives slots to cells it already knows, then snaps the rest, the chunks nearest the
-//! view first; what a view-limited level (below) has out of its slots' reach waits for every level's other cells. A finer
+//! first: it moves the level's window and gives slots to cells it already knows. The rest it snaps in the order in which they
+//! are missed (`RingSet::turn`): in view before out of view, and the cells that look biggest beside what the resolution
+//! wants there first, so a coarse level comes before a finer one at the same distance and a near level before the same one far
+//! off; last what no lookup reads there, and what a view-limited level (below) has out of its slots' reach. A finer
 //! level keeps its old window until its turn, so after a jump the light comes back from the coarse levels on while the old
 //! place's slots are still being freed. A newer camera takes over between two rounds of snapping; a cell that leaves its
 //! window before its turn is never snapped.
@@ -198,6 +200,30 @@ fn rank(view: Option<View>, p: Vec3) -> (f32, f32) {
 }
 fn rank_cmp(a: (f32, f32), b: (f32, f32)) -> std::cmp::Ordering {
     a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+}
+
+/// When a chunk of cells is snapped (`RingSet::turn`), the first the least.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Turn {
+    class: u8,
+    /// its spacing beside the one wanted there
+    size: f32,
+    /// from the camera (m)
+    d: f32,
+}
+
+impl Eq for Turn {}
+
+impl Ord for Turn {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.class.cmp(&o.class).then(o.size.total_cmp(&self.size)).then(self.d.total_cmp(&o.d))
+    }
+}
+
+impl PartialOrd for Turn {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
 }
 
 /// cells along a side of the chunks an entry keeps its snapped cells in
@@ -866,12 +892,8 @@ impl RingSet {
     pub async fn snap_first<S: Surface + ?Sized>(&self, sdf: &S, pause: &impl AsyncFn()) -> FirstProbes {
         crate::job::in_slices(pause, async |pace| {
             let mut io = Io { pace, ..Io::alone() };
-            let mut levels = vec![];
-            for &e in self.first() {
-                let cells = self.entries[e].pending.all();
-                levels.push((e, self.snap_round(sdf, e, &cells, &mut io).await));
-            }
-            FirstProbes(levels)
+            let cells: Vec<_> = self.first().iter().map(|&e| (e, self.entries[e].pending.all())).collect();
+            FirstProbes(self.snap_round(sdf, &cells, &mut io).await)
         })
         .await
     }
@@ -1426,64 +1448,85 @@ impl RingSet {
         }
     }
 
-    /// Entry e's pending chunks to snap next, at most `most`: those the view reads first, then the nearest. With
-    /// `seen`, only those within reach of a view-limited entry's slots.
-    fn next_chunks(&self, e: usize, cam: Vec3, view: Option<View>, seen: bool, most: usize) -> Vec<[i32; 3]> {
-        let en = &self.entries[e];
-        let r = 0.5 * 3f32.sqrt() * CHUNK as f32 * en.s;
-        let mut best: Vec<((f32, f32), [i32; 3])> = Vec::with_capacity(most + 1);
-        for &k in en.pending.chunks.keys() {
-            let c = self.anchor + (IVec3::from_array(k).as_vec3() + 0.5) * CHUNK as f32 * en.s;
-            let out = view.map_or(0.0, |v| (v.outside(c) - r - VIEW_MARGIN * en.s).max(0.0));
-            if seen && en.limited && out > 0.0 {
-                continue;
-            }
-            let at = (out, c.distance(cam));
-            let i = best.partition_point(|b| rank_cmp(b.0, at) != std::cmp::Ordering::Greater);
-            if i < most {
-                best.insert(i, (at, k));
-                best.truncate(most);
-            }
-        }
-        best.into_iter().map(|b| b.1).collect()
+    /// A chunk's turn to be snapped (lower first), for a camera and view: first what the view reads, then what lies out of
+    /// it, then what no lookup reads there, last what gets no slots there; among those the cells that look biggest beside
+    /// what the resolution there wants, then the nearest. A point reads the finest stack whose box holds it, and past that
+    /// only the stacks' tops (lookup.wgsl `ring_pick`, `coarser`), and wants spacing `Boxes::k` lets it (viewer::PROBE_PX).
+    fn turn(&self, e: usize, key: [i32; 3], cam: Vec3, view: Option<View>) -> Turn {
+        let (en, b) = (&self.entries[e], &self.boxes);
+        let half = 0.5 * CHUNK as f32 * en.s;
+        let c = self.anchor + (IVec3::from_array(key).as_vec3() + 0.5) * CHUNK as f32 * en.s;
+        let r = 3f32.sqrt() * half;
+        let out = view.is_some_and(|v| v.outside(c) - r - VIEW_MARGIN * en.s > 0.0);
+        let (j, k) = (e / b.nls, e % b.nls);
+        let unread = j > 0 && k + 1 < b.nls && {
+            let (lo, hi, band) = b.sel_box(j - 1, cam);
+            // (the outermost cells read there have parents in it)
+            let m = band + half + 2.0 * en.s;
+            (c - lo).min(hi - c).min_element() > m
+        };
+        let class = if en.limited && out { 3 } else if unread { 2 } else { out as u8 };
+        let d = (c.distance(cam) - r).max(0.0);
+        Turn { class, size: en.s / b.s0.max(d / b.k), d }
     }
 
-    /// Brings the rings to camera `cam` with view `view`, coarse levels first: each level's window, the slots of the
-    /// cells it knows, then its cells still to be snapped. False if a newer camera arrived first: the rings are
-    /// consistent, and what is left is found again from there.
+    /// Brings the rings to camera `cam` with view `view`: each level's window and the slots of the cells it knows, coarse
+    /// levels first, and the cells still to be snapped in their `turn`. A level's window moves once none of its cells
+    /// would be behind what is still to be snapped. False if a newer camera arrived first: the rings are consistent, and
+    /// what is left is found again from there.
     async fn track<S: Surface + ?Sized>(&mut self, sdf: &S, cam: Vec3, view: Option<View>, io: &mut Io) -> bool {
+        use std::cmp::Reverse;
         io.cam = cam;
         let order = self.order.clone();
         let alone = ROUND_CHUNKS[!(io.publishes() || io.pace.sliced()) as usize];
-        for seen in [true, false] {
-            for &e in &order {
-                if seen {
-                    self.move_window(sdf, e, cam, io).await;
-                    if self.entries[e].owed || view.is_some_and(|v| self.behind(e, v) >= REFIT_CELLS) {
-                        self.fit(e, view.or(self.entries[e].last), io).await;
-                    }
+        let mut opened = 0;
+        let mut todo = std::collections::BinaryHeap::new();
+        let mut class = 0;
+        loop {
+            while let Some(&e) = order.get(opened) {
+                let biggest = Turn { class: 0, size: self.entries[e].s / self.s0, d: 0.0 };
+                if todo.peek().is_some_and(|Reverse((t, ..)): &Reverse<(Turn, usize, [i32; 3])>| *t < biggest) {
+                    break;
                 }
-                loop {
-                    let round = io.helpers() * CREW_CHUNKS;
-                    let chunks = self.next_chunks(e, cam, view, seen, round.max(alone));
-                    if chunks.is_empty() {
-                        break;
-                    }
-                    let mut cells = vec![];
-                    for k in chunks {
-                        self.entries[e].pending.take(k, &mut cells);
-                    }
-                    let found = self.snap_round(sdf, e, &cells, io).await;
-                    self.take_in(e, found, io).await;
-                    if io.overtaken() {
-                        self.flush(io).await;
-                        return false;
-                    }
-                }
-                if self.entries[e].owed {
+                self.move_window(sdf, e, cam, io).await;
+                if self.entries[e].owed || view.is_some_and(|v| self.behind(e, v) >= REFIT_CELLS) {
                     self.fit(e, view.or(self.entries[e].last), io).await;
                 }
                 self.flush(io).await;
+                for &key in self.entries[e].pending.chunks.keys() {
+                    todo.push(Reverse((self.turn(e, key, cam, view), opened, key)));
+                }
+                io.pace.tick().await;
+                opened += 1;
+            }
+            // cells that had no free slot take those of worse ones, once the class they were snapped in is done
+            let next = todo.peek().map(|Reverse((t, ..))| t.class);
+            if next != Some(class) {
+                for &e in &order[..opened] {
+                    if self.entries[e].owed {
+                        self.fit(e, view.or(self.entries[e].last), io).await;
+                    }
+                }
+                self.flush(io).await;
+            }
+            let Some(next) = next else { break };
+            class = next;
+            let mut work: std::collections::BTreeMap<usize, Vec<IVec3>> = Default::default();
+            for _ in 0..(io.helpers() * CREW_CHUNKS).max(alone) {
+                let Some(Reverse((_, o, key))) = todo.pop() else { break };
+                self.entries[order[o]].pending.take(key, work.entry(o).or_default());
+            }
+            let work: Vec<_> = work.into_iter().map(|(o, cells)| (order[o], cells)).collect();
+            for (e, found) in self.snap_round(sdf, &work, io).await {
+                self.take_in(e, found, io).await;
+            }
+            // (a frame that waits takes all there is: it gets fewer, fuller updates)
+            let over = io.overtaken();
+            if over || !io.waits {
+                self.flush(io).await;
+            }
+            if over {
+                return false;
             }
         }
         self.publish(io).await;
@@ -1491,44 +1534,55 @@ impl RingSet {
     }
 
     /// `snap_round` by the helpers; here what they don't answer.
-    async fn snap_shared<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3], io: &mut Io) -> Vec<(IVec3, Vec3, Vec3)> {
+    async fn snap_shared<S: Surface + ?Sized>(&self, sdf: &S, work: &[(usize, Vec<IVec3>)], io: &mut Io) -> Vec<(usize, Vec<(IVec3, Vec3, Vec3)>)> {
         let Some(crew) = &mut io.crew else { return vec![] };
-        let jobs: Vec<_> = cells.chunks(CREW_CELLS).map(|c| (c, crew.ask(&crate::snap_work::job(&self.entries[e].grid, c)))).collect();
-        let (mut found, mut waited) = (vec![], 0);
-        for (cells, ticket) in jobs {
-            let got = loop {
-                match crew.take(ticket) {
-                    crate::crew::Answer::Done(b) => break Some(crate::snap_work::found(&b)),
-                    crate::crew::Answer::Later if waited < CREW_PATIENCE => {
-                        waited += 1;
-                        io.pace.pause().await;
+        let jobs: Vec<Vec<_>> = work.iter().map(|(e, cells)| cells.chunks(CREW_CELLS).map(|c| (c, crew.ask(&crate::snap_work::job(&self.entries[*e].grid, c)))).collect()).collect();
+        let (mut all, mut waited) = (vec![], 0);
+        for (&(e, _), jobs) in work.iter().zip(jobs) {
+            let mut found = vec![];
+            for (cells, ticket) in jobs {
+                let got = loop {
+                    match crew.take(ticket) {
+                        crate::crew::Answer::Done(b) => break Some(crate::snap_work::found(&b)),
+                        crate::crew::Answer::Later if waited < CREW_PATIENCE => {
+                            waited += 1;
+                            io.pace.pause().await;
+                        }
+                        _ => break None,
                     }
-                    _ => break None,
+                };
+                match got {
+                    Some(f) => found.extend(f),
+                    None => found.extend(self.snap_here(sdf, e, cells, &io.pace).await),
                 }
-            };
-            match got {
-                Some(f) => found.extend(f),
-                None => found.extend(self.snap_here(sdf, e, cells, &io.pace).await),
             }
+            all.push((e, found));
         }
         if waited == CREW_PATIENCE {
             io.crew = None;
         }
-        found
+        all
     }
 
-    /// The probes of these cells of entry e: (cell, position, normal), in the cells' order.
-    async fn snap_round<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3], io: &mut Io) -> Vec<(IVec3, Vec3, Vec3)> {
+    /// The probes of these cells of these entries: per entry (cell, position, normal), in the cells' order.
+    async fn snap_round<S: Surface + ?Sized>(&self, sdf: &S, work: &[(usize, Vec<IVec3>)], io: &mut Io) -> Vec<(usize, Vec<(IVec3, Vec3, Vec3)>)> {
         #[cfg(not(target_arch = "wasm32"))]
         if !io.pace.sliced() {
-            let (near, probe) = self.snaps(sdf, e);
-            let all = || cells.par_iter().filter_map(|&a| near(a)).collect::<Vec<_>>().into_par_iter().filter_map(&probe).collect();
+            let one = |(e, cells): &(usize, Vec<IVec3>)| {
+                let (near, probe) = self.snaps(sdf, *e);
+                (*e, cells.par_iter().filter_map(|&a| near(a)).collect::<Vec<_>>().into_par_iter().filter_map(&probe).collect())
+            };
+            let all = || work.par_iter().map(one).collect();
             return io.pool.as_ref().map_or_else(all, |p| p.install(all));
         }
         if io.helpers() > 0 {
-            return self.snap_shared(sdf, e, cells, io).await;
+            return self.snap_shared(sdf, work, io).await;
         }
-        self.snap_here(sdf, e, cells, &io.pace).await
+        let mut all = vec![];
+        for (e, cells) in work {
+            all.push((*e, self.snap_here(sdf, *e, cells, &io.pace).await));
+        }
+        all
     }
 
     /// Snapping's two parts, for entry e: a cell near a surface, with its probe if it was snapped before, else its
@@ -2347,6 +2401,29 @@ mod tests {
         for (e, (have, want)) in probes(&c).iter().zip(probes(&fresh)).enumerate() {
             assert!(want.iter().all(|p| have.binary_search(p).is_ok()), "entry {e}");
         }
+    }
+
+    /// Chunks are snapped as they are missed: what the view reads first, there coarse before fine and near before far,
+    /// and a coarser stack's lower levels inside the finer one's box after all that is read.
+    #[test]
+    fn missed_cells_come_first() {
+        let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| p.y);
+        let bounds = Bounds { min: Vec3::ZERO, size: Vec3::new(64.0, 8.0, 64.0) };
+        let cfg = ProbeConfig { s0: 0.125, levels: 3, ..Default::default() };
+        let eye = Vec3::new(32.0, 1.0, 32.0);
+        let v = View { eye, fw: Vec3::X, rt: Vec3::Z, up: Vec3::Y, tan_h: 0.5, aspect: 1.6 };
+        let rs = RingSet::new(&*sdf, &bounds, &cfg, eye, 64.0, Some(v));
+        assert!(rs.stacks() > 2);
+        // the turn of entry e's chunk at p
+        let turn = |e: usize, p: Vec3| rs.turn(e, ((p - rs.anchor) / (CHUNK as f32 * rs.entries[e].s)).floor().as_ivec3().to_array(), eye, Some(v));
+        let (near, far, behind) = (eye + 3.0 * Vec3::X, eye + 7.0 * Vec3::X, eye - 6.0 * Vec3::X);
+        assert!(turn(2, near) < turn(1, near) && turn(1, near) < turn(0, near) && turn(0, near) < turn(0, far));
+        // (the second stack is read from 8 m on)
+        assert!(turn(3, eye + 14.0 * Vec3::X) < turn(2, behind) && turn(2, behind) < turn(3, near));
+        // level 0 has no slots behind the eye
+        assert!(turn(3, near) < turn(0, behind));
+        // a stack's top level is read past it, wherever it is
+        assert_eq!(turn(5, near).class, 0);
     }
 
     /// Helpers that answer late and out of order, lose some jobs or stop answering change nothing about what the rings come
