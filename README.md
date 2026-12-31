@@ -301,9 +301,10 @@ them with the glbs.
 **Start light.** `cargo run --release -- --scene <scene> --bake-light 3000 --freeze-time 2500` writes the settled light of a
 scene's coarsest probes to `assets/scenes/light/` (`src/light.rs`; needs a GPU), which the scene then starts with. The file
 is named by a hash of the glb and all else in the scene that sets its light: after a change the scene starts dark until
-it is baked again (delete the old file). `--check-light 1000` in place of `--bake-light` compares the file with what the
+it is baked again (delete the old file). `--check-light 3000` in place of `--bake-light` compares the file with what the
 renderer makes and fails if there is none for the scene as it is, or if it is more than 3 % off: run it for each scene
-that has one before a release, as a change of the renderer's code doesn't rename the file. `web/record.mjs` packs it (`pkg/scenes/<scene>.light`, up to 60 KB); the page
+that has one before a release, as a change of the renderer's code doesn't rename the file. Both run at the default output
+size: the probes the light is stored for depend on the picture's height. `web/record.mjs` packs it (`pkg/scenes/<scene>.light`, up to 60 KB); the page
 fetches it beside the scene and uses it if it is there by the time the scene is built.
 
 **Recordings.** The page asks for what a scene's first frame needs as it opens, while the wasm still downloads, and as a
