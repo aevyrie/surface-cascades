@@ -136,15 +136,16 @@ fn ltc_integrate_quad(
 // A lobe as the highlights read it: F0, GGX alpha, the end of its traced interval (lobe_far) and, for the rectangles,
 // the inverse LTC matrix's four entries and the term's magnitude (bevy_pbr's rect_light: LUT lookup, F0 · magnitude +
 // (1 - F0) · Fresnel weight), the same for every rectangle. w: its weight in the sum of a coated pixel's two lobes
-struct SpecLobe { F0: vec3f, a: f32, w: vec3f, t_end: f32, t: vec4f, F: vec3f }
+struct SpecLobe { F0: vec3f, a: f32, w: vec3f, t_end: f32, t: vec4f, F: vec3f, wide: f32 }
 // A surface as its highlights read it: normal, view direction, the tangent toward the view (the LTC's local x), its own
 // lobe and, under a coat, the coat's. Both lobes share a light's geometry, so each light is visited once for the two
 struct SpecSurf { n: vec3f, V: vec3f, NoV: f32, T1: vec3f, own: SpecLobe, coat: SpecLobe, two: bool }
-fn spec_lobe(NoV: f32, F0: vec3f, rough: f32, w: vec3f, t_end: f32) -> SpecLobe {
-  var L: SpecLobe; L.F0 = F0; L.a = max(rough * rough, .003); L.w = w; L.t_end = t_end;
+// (rough: the material's; wide: the pixel's, traced_rough)
+fn spec_lobe(NoV: f32, F0: vec3f, rough: f32, wide: f32, w: vec3f, t_end: f32) -> SpecLobe {
+  var L: SpecLobe; L.F0 = F0; L.a = max(rough * rough, .003); L.wide = max(wide * wide, .003); L.w = w; L.t_end = t_end;
   if (n_rects() > 0u) {
-    let uv = vec2f(rough, sqrt(1. - clamp(NoV, 1e-4, 1.)));
-    let t2 = ltc_lut(1u, uv); L.t = ltc_lut(0u, uv); L.F = F0 * t2.x + (1. - F0) * t2.y;
+    let v = sqrt(1. - clamp(NoV, 1e-4, 1.));
+    let t2 = ltc_lut(1u, vec2f(rough, v)); L.t = ltc_lut(0u, vec2f(wide, v)); L.F = F0 * t2.x + (1. - F0) * t2.y;
   }
   return L;
 }
@@ -155,9 +156,9 @@ fn spec_surf(n: vec3f, V: vec3f, mat: Material, ends: vec2f) -> SpecSurf {
   var w = vec3f(1.);
   if (coated(mat)) {
     w = (1. - coat_albedo(mat, S.NoV)) * spec_ms_gain(F0, env_brdf(mat.rough, S.NoV));
-    S.coat = spec_lobe(NoV, vec3f(.04), traced_rough(mat), vec3f(mat.coat), ends.y);
+    S.coat = spec_lobe(NoV, vec3f(.04), mat.coat_rough, traced_rough(mat), vec3f(mat.coat), ends.y);
   }
-  S.own = spec_lobe(NoV, F0, mat.rough, w, ends.x);
+  S.own = spec_lobe(NoV, F0, mat.rough, select(traced_rough(mat), mat.rough, coated(mat)), w, ends.x);
   return S;
 }
 fn spec_far(S: SpecSurf, d: f32) -> vec2f {   // each lobe's share of a light at distance d
@@ -199,7 +200,7 @@ fn spec_ggx(L: SpecLobe, NoL: f32, NoV: f32, f5: f32, D: f32) -> vec3f {
 }
 // The highlight of the sun (slot 8) or sphere light i at p given its shadow factor sh, in both lobes, each widened by
 // the light's size (da) and taking its share (far) of it. One place for all: GPU compilers inline every call. The
-// pixel's own lobe takes the mean over its normals; a coat's is as wide as they spread (coat_rough_px). Lobes wider
+// pixel's own lobe takes the mean over its normals; a coat's, and that of a part no wider than the pixel, is as wide as they spread (rough_px). Lobes wider
 // than .25 differ little over a pixel, and normals over 45 degrees from h are beyond what a pixel covers.
 fn spec_point(S: SpecSurf, p: vec3f, i: u32, sh: f32) -> vec3f {
   var l: vec3f; var da: f32; var E: vec3f; var far = vec2f(1.);
@@ -210,10 +211,10 @@ fn spec_point(S: SpecSurf, p: vec3f, i: u32, sh: f32) -> vec3f {
   }
   let NoL = dot(S.n, l); if (NoL <= 0. || sh <= 0. || max(far.x, far.y) <= 0.) { return vec3f(0.); }
   let h = normalize(l + S.V); let NoH = max(dot(S.n, h), 0.); let f5 = pow(1. - max(dot(S.V, h), 0.), 5.);
-  let a = min(1., S.own.a + da); var D = ggx_d(NoH, a);
+  let a = min(1., S.own.a + da); var D = ggx_d(NoH, min(1., S.own.wide + da));
   if (PRIMARY == 2u && a < .25 && NoH > .7) { D = ggx_px(S.n, h, NoH, a, D); }
   var r = spec_ggx(S.own, NoL, S.NoV, f5, D) * far.x;
-  if (COATS && S.two) { r = r * S.own.w + spec_ggx(S.coat, NoL, S.NoV, f5, ggx_d(NoH, min(1., S.coat.a + da))) * S.coat.w * far.y; }
+  if (COATS && S.two) { r = r * S.own.w + spec_ggx(S.coat, NoL, S.NoV, f5, ggx_d(NoH, min(1., S.coat.wide + da))) * S.coat.w * far.y; }
   return r * E * sh;
 }
 // (|sum|: either winding.) Shadowed like its diffuse term (the pixel's soft shadow toward the centre) while the centre
@@ -703,26 +704,29 @@ fn lambert(mat: Material) -> bool { return (mat.metal < .01 && mat.rough > .95 &
 // (COAT_ONE; at quarter rate from its quads, as the coat: spec_half), so a coated pixel costs one trace as any other, and the lights at any distance give it highlights: only with
 // reflections at full are both traced.
 const COAT_ONE: bool = REFL_MED || REFL_HALF;
-fn traced_rough(mat: Material) -> f32 { if (coated(mat)) { return max(mat.coat_rough, g_coat_r); } return mat.rough; }
-var<private> g_coat_r: f32 = 0.;   // coat_rough_px of the pixel (surf_mat): how wide its coat's lobe is; how much it reflects goes by the material's
+fn traced_rough(mat: Material) -> f32 { return max(select(mat.rough, mat.coat_rough, coated(mat)), g_px_r); }
+var<private> g_px_r: f32 = 0.;   // rough_px of the pixel (surf_mat): how wide the lobe it traces is; how much it reflects goes by the material's
 var<private> g_px: vec2i;   // the pixel of the raster primary hit
 fn surf_mat(p: vec3f, id: f32) -> Material {
   var mat = material(p, id); if (g_has_alb) { mat.alb = g_alb; }
-  if (coated(mat) && PRIMARY == 2u) { g_coat_r = coat_rough_px(mat.coat_rough); }
+  if (PRIMARY == 2u && !lambert(mat)) { g_px_r = rough_px(select(mat.rough, mat.coat_rough, coated(mat))); }
   return mat;
 }
-// The coat's roughness for the pixel. On a rim a pixel or two wide its mirror directions spread over the whole room, and the
-// reflection of a lamp there would come and go with every step of the camera: from 3 degrees between neighbouring pixels'
-// normals on, the coat is as rough as that spread (Tokuyoshi and Kaplanyan 2019, Improved Geometric Specular
-// Antialiasing). It keeps the strength of the coat's own roughness (coat_albedo): at a graze a rougher coat reflects far
-// less, and the rim's pixels with a neighbour to compare with would part from those without. Neighbours across a crease
-// (over 45 degrees), on another surface or of another material don't count.
-fn coat_rough_px(rough: f32) -> f32 {
+// The roughness of the lobe a pixel traces. On a curved mirror, or an edge a pixel wide, the pixel's mirror directions
+// spread over much of the room, and one ray would meet a lamp there by chance, with every step of the camera another: from
+// 3 degrees between neighbouring pixels' normals on, the lobe is as rough as that spread (Tokuyoshi and Kaplanyan 2019,
+// Improved Geometric Specular Antialiasing). It keeps the strength of the material's own roughness: at a graze a rougher
+// lobe reflects far less. Along each axis the neighbour that turned less counts: beside a crease that is the one on the
+// pixel's own face, and where both sides turn away the part is no wider than the pixel, whatever it borders on.
+fn rough_px(rough: f32) -> f32 {
   let n = gb_normal(g_px); let r = vec2i(frame.res) - 1; var d = 0.;
-  let p = gb_point(g_px); let fp = 2. * length(p - frame.eye.xyz) * frame.tan_h / frame.res.y;
   for (var i = 0; i < 2; i++) {
-    let q = min(g_px ^ vec2i(1 - i, i), r); let m = gb_normal(q);
-    if (m.w == n.w && dot(m.xyz, n.xyz) > .7 && abs(dot(gb_point(q) - p, n.xyz)) < 1.5 * fp) { d = max(d, dot(m.xyz - n.xyz, m.xyz - n.xyz)); }
+    let e = vec2i(1 - i, i); var t = 1.;   // (nothing there: as a neighbour turned 60 degrees)
+    for (var s = -1; s < 2; s += 2) {
+      let q = g_px + s * e; if (any(q < vec2i(0)) || any(q > r)) { continue; }
+      let m = gb_normal(q); if (m.w > 0.) { t = min(t, dot(m.xyz - n.xyz, m.xyz - n.xyz)); }
+    }
+    d = max(d, t);
   }
   // At a graze the spread turns the reflection sideways by its N.V alone, and a lobe wider than the reflection stands above
   // the surface (1.25 alpha, lobe_radiance's cone) would meet what lies beside it: both bound it.
@@ -803,10 +807,9 @@ fn spec_half(pn: vec3f, n: vec3f, R: vec3f, rough: f32, mat: Material) -> vec4f 
     let dp = s1.xyz - pn;
     if (abs(dot(dp, n)) > 1.5 * fp + .01 || length(dp) > 6. * fp + .03 || dot(unpack_n(s1.w), n) < .9) { continue; }
     let s0 = hist[k];
-    if (!coat && abs(s0.w - rough) > REFL_HALF_DR) { continue; }
-    // (a coat's own differs from pixel to pixel on a rim, coat_rough_px: the roughness under it tells the material)
+    if (abs(s0.w - mat.rough) > REFL_HALF_DR) { continue; }   // (the material's: the traced lobe's differs from pixel to pixel on a rim, rough_px)
     if (coat) {
-      let b = hist[spec_base_at(u32(q.y * nq.x + q.x))]; if (abs(b.w - mat.rough) > REFL_HALF_DR) { continue; }
+      let b = hist[spec_base_at(u32(q.y * nq.x + q.x))]; if (b.w < 0.) { continue; }
       base += wb * b.rgb;
     }
     acc += wb * s0.rgb; ws += wb;
@@ -846,7 +849,7 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
       if (near_match(hist[near_raw(q) + 1u], pn, hit.n, near_fp(pn), 1.) > 0.) { E += g_pf_miss * hist[near_flt(q)].rgb; }
     }
   }
-  hist[k] = vec4f(spec_mix(L, E), rough);
+  hist[k] = vec4f(spec_mix(L, E), mat.rough);
   let g = gid.y * nq.x + gid.x;
   if (COATS) { g_lobe_m = bm; hist[spec_base_at(g)] = vec4f(spec_mix(Lb, E), select(-1., mat.rough, coated(mat))); }
   let at = 3u * g; var w = vec4f(0.); var i = 0u;

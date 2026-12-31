@@ -120,7 +120,7 @@ F0 = 0.04 over the rest of the material, on static, moving and skinned meshes. A
 directional albedo toward the viewer, c · (0.04 A + B) at the coat's roughness (`coat_albedo`), as Cycles layers it. The coat takes
 the pixel's traced reflection; the lobe under it, usually far wider, reads the probes' merged radiance alone
 (Specular lobe), at quarter rate where the reflections are, so a coated pixel traces one cone like any other. Where neighbouring pixels' normals differ by over 3°, as on a
-thin rim, the coat's lobe is as wide as that spread, or a lamp's reflection there would sparkle (`coat_rough_px`): times N·V twice at
+thin rim, the coat's lobe is as wide as that spread, or a lamp's reflection there would sparkle (`rough_px`): times N·V twice at
 a graze, where the spread turns the reflection less and a wide cone would meet the surface beside it, and with the strength of the
 coat's own roughness. A ray hit adds the coat's albedo to the
 share it reflects (`hit_albedo`). The table of materials holds the coat in the spare bits of roughness and metal (`mesh.rs`
@@ -1036,8 +1036,9 @@ reflect by the same weights, `hit_albedo`).
   GGX integrates over it exactly: over slopes it is the form factor of a rectangle at distance α. On a small or
   strongly curved smooth part a single normal would otherwise meet a light by chance, in single frames and at many
   times the pixel's mean, and the lens glare would spread that flash. The light over the whole part stays the same.
-  The traced reflection and the rectangles' highlights take the one normal; a clear coat's lobe is widened
-  (`coat_rough_px`).
+  The traced reflection, the rectangles' highlights and a clear coat's lobe are widened by the turn instead (`rough_px`:
+  the less turned neighbour along each axis, so a flat face beside a crease keeps its lobe), and so is every highlight
+  on a part no wider than a pixel, such as a bevel seen from afar.
   A ray hit reflects the mean radiance of its hemisphere (E / π) through its specular weight, not the radiance about
   its mirror direction: a glossy hit's view-dependent reflection is lost, its energy kept.
 
