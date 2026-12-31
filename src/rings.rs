@@ -2,22 +2,23 @@
 //!
 //! Stack j is the cascade of `nls` levels with base spacing sb = s0·2^j; level entry e = j·nls + k has spacing
 //! s = sb·2^k on the plain cascade's lattice (cells counted from the scene bounds' corner, the anchor). Lookups read
-//! stack j inside its selection box, the camera ± K·sb, crossfading to stack j+1 across the outer share
+//! stack j inside its selection box, the camera ± K·sb at most, crossfading to stack j+1 across the outer share
 //! BAND of it. Entry e stores probes in a window of cells around the camera covering that box, its band and
 //! a cell of trilinear support (level 0), widened by one of its own cells above (level 0's parents), plus its lag: the
 //! window moves by whole cells when the camera is more than LAG base cells (at least 3/4 of a cell) off its centre. An
 //! axis the window spans whole stays put.
 //!
-//! Each entry keeps a fixed pool of probe slots and a toroidal cell index (world cell a at (a mod dims)): a move frees
-//! the slots of the cells that left, and the cells that entered are snapped (`snapper::snap_cell`, the rule that places
-//! the whole grid). A cell that comes back while the slot it left is still free takes that slot back (free slots are
-//! reused longest-free first), with the same probe, so the slot's light visibility words on the GPU stay valid
-//! (`SlotState::Kept`, ring_reset.wgsl). The GPU sees slots as probes; a free slot sits far away, unindexed and unlinked. An
-//! entry keeps every snapped cell of its window (`known`) and gives its slots to them by rank (`fit`): free slots
-//! first, then, with none free, a cell takes the slot of the resident ranked last if that ranks after it (distance
-//! outside the view frustum, then from the eye). An evicted cell stays known and takes a slot back when it ranks high
-//! enough again; a point whose cell has no probe reads the coarser levels, up the stack and on through the next stacks'
-//! tops (lookup.wgsl `coarser`).
+//! Each level keeps a fixed pool of probe slots (`Pool`), which its entries share, one per stack, and each entry a toroidal
+//! cell index (world cell a at (a mod dims)): a move frees the slots of the cells that left, and the cells that entered are
+//! snapped (`snapper::snap_cell`, the rule that places the whole grid). A cell that comes back while the slot it left is
+//! still free takes that slot back (free slots are reused longest-free first), with the same probe, so the slot's light
+//! visibility words on the GPU stay valid (`SlotState::Kept`, ring_reset.wgsl). The GPU sees slots as probes; a free slot
+//! sits far away, unindexed and unlinked. An entry keeps every snapped cell of its window (`known`), and a level's pool goes
+//! to its entries' cells by rank (`fit`, `rank`): free slots first, then, with none free, a cell takes the slot of the
+//! one ranked last if that ranks after it. An evicted cell stays known and takes a slot back when it ranks high enough
+//! again. A stack's selection box reaches only as far as its cells in view have their probes (`filled`), so a point goes
+//! over to a finer stack once that is there, and stays with the coarser one until then; a point whose cell has no probe
+//! reads the coarser levels, up the stack and on through the next stacks' tops (lookup.wgsl `coarser`).
 //!
 //! No frame waits for any of this. The rings belong to a job (`RingJob`, job.rs) that follows the newest camera
 //! (`RingSet::track`) and publishes what it changed in bounded parts (`RingUpdate`): each is complete in itself, its cell
@@ -34,9 +35,9 @@
 //! Out of view: every level keeps the probes all round the camera, so what a turn or a step back brings into view has its
 //! fine light already. The levels below ROUND are mostly read by the pixels themselves, so out of view they come last: their
 //! cells there are snapped after every level's others, an update holds fewer of their probes (FAR_SHARE), and the scheduler
-//! updates those that nothing visible reads less often (lod.rs IDLE_SWEEPS). Where an entry has fewer slots than cells, the
-//! view decides which have one (`fit`), again each time it has turned or moved by REFIT_CELLS of its cells at the window's
-//! edge.
+//! updates those that nothing visible reads less often (lod.rs IDLE_SWEEPS). Where a level has fewer slots than cells, the
+//! view decides which have one (`fit`), again each time it has turned or moved by REFIT_CELLS of the finest cells at the
+//! window's edge.
 //!
 //! A stack's top level merges into the next stack's top level (`parent_entry`): the far field keeps the top level's
 //! angular resolution, as in the plain cascade, at twice the spacing per stack. The last stack's top traces to the
@@ -127,7 +128,7 @@ impl SnapCells {
     }
 }
 
-/// The slots of the entries `RingSet::build` makes.
+/// The slots of the levels `RingSet::build` makes.
 #[derive(Clone, Copy)]
 enum Slots<'a> {
     /// from an estimate of their probes that snaps this many of an entry's cells near the surface
@@ -155,7 +156,7 @@ impl FirstProbes {
 const FIRST: &str = "first probes 2";
 /// `RingSet::sizes` and the version of the search that finds them. Any change to what `RingSet::sized` finds for the same
 /// inputs changes it (the test `sizes_output` holds a hash of one search's, so a change that does not fails).
-const SIZES: &str = "ring sizes 3";
+const SIZES: &str = "ring sizes 4";
 /// a free slot's position: far outside any window
 pub const FAR: Vec3 = Vec3::splat(1e9);
 /// crossfade band inside each selection box face, as a share of the box's half-extent: two stacks' light differs a little,
@@ -168,7 +169,7 @@ pub const MAX_STACKS: usize = 16;
 /// how far outside the view frustum a cell counts as in view, in the level's cells (trilinear support, the parents'
 /// support and slack)
 const VIEW_MARGIN: f32 = 3.0;
-/// an entry short of slots refits them when the view has turned or moved by this many of its cells at the window's edge
+/// a level short of slots gives them out anew when the view has turned or moved by this many of its cells at the window's edge
 const REFIT_CELLS: f32 = 1.0;
 /// the levels of a stack below this one place their cells out of view last
 const ROUND: usize = 2;
@@ -197,14 +198,37 @@ impl View {
     }
 }
 
-/// A probe's rank for a slot (lower first): its distance outside the view frustum (0 inside), then from the eye; all
-/// equal without a view
-fn rank(view: Option<View>, p: Vec3) -> (f32, f32) {
-    view.map_or((0.0, 0.0), |v| (v.outside(p).max(0.0), p.distance(v.eye)))
+/// A cell's place in the order in which a level's cells have its slots (`RingSet::rank`): lower first.
+#[derive(Clone, Copy, Debug)]
+struct Rank {
+    /// distance outside the view (m); -1: the last stack
+    out: f32,
+    /// stacks above its own
+    up: u32,
+    /// from the camera (m)
+    d: f32,
+    a: [i32; 3],
 }
-fn rank_cmp(a: (f32, f32), b: (f32, f32)) -> std::cmp::Ordering {
-    a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+
+impl Ord for Rank {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.out.total_cmp(&o.out).then(self.up.cmp(&o.up)).then(self.d.total_cmp(&o.d)).then(self.a.cmp(&o.a))
+    }
 }
+
+impl PartialOrd for Rank {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl PartialEq for Rank {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o).is_eq()
+    }
+}
+
+impl Eq for Rank {}
 
 /// `Turn::class` of what a stack's levels below ROUND have out of view
 const FINE_OUT: u8 = 2;
@@ -401,43 +425,48 @@ pub struct Entry {
     /// window size (cells) and origin (cells from the anchor)
     pub dims: IVec3,
     pub org: IVec3,
-    /// toroidal cell -> slot (-1: no probe)
+    /// toroidal cell -> slot of the level's pool (-1: no probe)
     pub slot_of: Vec<i32>,
-    /// slot -> its cell (from the anchor); None: free
-    cell_of: Vec<Option<IVec3>>,
-    /// free slots, the longest free first (lazily: a slot taken back by its cell stays listed until popped)
-    free: std::collections::VecDeque<u32>,
-    n_free: usize,
-    /// per free slot: the cell it last held, with that cell's probe (position, normal); `held` maps such cells back
-    left: Vec<Option<(IVec3, Vec3, Vec3)>>,
-    held: bevy::platform::collections::HashMap<IVec3, u32>,
-    pub pos: Vec<Vec3>,
-    pub nrm: Vec<Vec3>,
-    /// per slot: parents in the parent entry (empty for an entry without one)
-    pub links: Vec<ParentLink>,
-    /// cells that found no free slot (since the start)
-    pub overflow: usize,
     /// axes along which the window follows the camera
     moving: [bool; 3],
     /// camera offset from the window's centre (cells) that moves it
     lag: f32,
-    /// every snapped cell of the window with its probe: slots hold as many as fit, ranked by the view (`fit`)
+    /// every snapped cell of the window with its probe, whether it has a slot or not
     known: Known,
-    /// the view of the last fit (None: none yet, or fitted without a view)
-    last: Option<View>,
     /// cells that entered the window and are still to be snapped
     pending: Pending,
-    /// known cells wait for a slot: some found none free, and slots were freed or cells taken in since
-    owed: bool,
-    /// the last fit left cells it wanted without a slot
-    short: bool,
-    /// its slots by the parent cell their links start from (empty without a parent entry)
-    kids: Kids,
-    /// changed since the last update: the window's place, slots (position, normal), toroidal index cells, and slots
-    /// whose links may have (each listed once: `marked`)
+    /// per cell of the parent entry's toroidal index the first of this entry's slots whose links start there (Chain; empty
+    /// without a parent entry)
+    kids: Vec<i32>,
+    /// changed since the last update: the window's place, and toroidal index cells
     moved: bool,
-    dirty_slots: Vec<u32>,
     dirty_cells: Vec<u32>,
+}
+
+/// A level's probe slots, shared by its entries, one per stack.
+#[derive(Default)]
+pub struct Pool {
+    pub pos: Vec<Vec3>,
+    pub nrm: Vec<Vec3>,
+    /// per slot: its parents, slots of the parent entry's pool (empty where no entry of the level has a parent)
+    pub links: Vec<ParentLink>,
+    /// slot -> its entry and cell (from the anchor); None: free
+    cell_of: Vec<Option<(u32, IVec3)>>,
+    /// free slots, the longest free first (lazily: a slot taken back by its cell stays listed until popped)
+    free: std::collections::VecDeque<u32>,
+    n_free: usize,
+    /// per free slot: the cell it last held, with that cell's probe (position, normal); `held` maps such cells back
+    left: Vec<Option<(u32, IVec3, Vec3, Vec3)>>,
+    held: bevy::platform::collections::HashMap<(u32, IVec3), u32>,
+    chain: Chain,
+    /// the view of the last fit (None: none yet, or fitted without a view)
+    last: Option<View>,
+    /// known cells wait for a slot
+    owed: bool,
+    /// the last fit found more cells than slots
+    short: bool,
+    /// changed since the last update: slots (position, normal), and slots whose links may have (each listed once: `marked`)
+    dirty_slots: Vec<u32>,
     dirty_links: Vec<u32>,
     marked: Vec<bool>,
     /// per slot what it took in since the last update
@@ -453,41 +482,40 @@ enum SlotState {
     Kept,
 }
 
-/// An entry's slots listed by the lowest of the 8 parent cells their links lead to (link_base; at its place in the parent
-/// entry's toroidal index), so that a parent cell that changes finds the probes that merge it.
+/// A pool's slots in lists, one per entry and lowest of the 8 parent cells their links lead to (link_base; `Entry::kids`,
+/// at its place in the parent entry's toroidal index), so that a parent cell that changes finds the probes that merge it.
 #[derive(Default)]
-struct Kids {
-    first: Vec<i32>,
+struct Chain {
     next: Vec<i32>,
     prev: Vec<i32>,
     /// slot -> the list it is in (u32::MAX: none)
     at: Vec<u32>,
 }
 
-impl Kids {
-    fn new(cells: usize, slots: usize) -> Self {
-        Self { first: vec![-1; cells], next: vec![-1; slots], prev: vec![-1; slots], at: vec![u32::MAX; slots] }
+impl Chain {
+    fn new(slots: usize) -> Self {
+        Self { next: vec![-1; slots], prev: vec![-1; slots], at: vec![u32::MAX; slots] }
     }
-    fn add(&mut self, k: usize, t: usize) {
-        let f = std::mem::replace(&mut self.first[t], k as i32);
+    fn add(&mut self, first: &mut [i32], k: usize, t: usize) {
+        let f = std::mem::replace(&mut first[t], k as i32);
         (self.at[k], self.next[k], self.prev[k]) = (t as u32, f, -1);
         if f >= 0 {
             self.prev[f as usize] = k as i32;
         }
     }
-    fn remove(&mut self, k: usize) {
+    fn remove(&mut self, first: &mut [i32], k: usize) {
         let t = std::mem::replace(&mut self.at[k], u32::MAX);
         if t == u32::MAX {
             return;
         }
         let (p, n) = (self.prev[k], self.next[k]);
-        if p >= 0 { self.next[p as usize] = n } else { self.first[t as usize] = n }
+        if p >= 0 { self.next[p as usize] = n } else { first[t as usize] = n }
         if n >= 0 {
             self.prev[n as usize] = p;
         }
     }
-    fn list(&self, t: usize) -> impl Iterator<Item = usize> {
-        let mut k = self.first[t];
+    fn list(&self, first: i32) -> impl Iterator<Item = usize> {
+        let mut k = first;
         std::iter::from_fn(move || {
             let i = usize::try_from(k).ok()?;
             k = self.next[i];
@@ -504,49 +532,14 @@ impl Entry {
             dims: IVec3::ONE,
             org: IVec3::ZERO,
             slot_of: vec![-1],
-            cell_of: vec![],
-            free: Default::default(),
-            n_free: 0,
-            left: vec![],
-            held: Default::default(),
-            pos: vec![],
-            nrm: vec![],
-            links: vec![],
-            overflow: 0,
             moving: [false; 3],
             lag: f32::INFINITY,
             known: Known::default(),
-            last: None,
             pending: Default::default(),
-            owed: false,
-            short: false,
-            kids: Kids::default(),
+            kids: vec![],
             moved: false,
-            dirty_slots: vec![],
             dirty_cells: vec![],
-            dirty_links: vec![],
-            marked: vec![],
-            state: vec![],
         }
-    }
-    /// Makes room for `cap` slots, all free.
-    fn set_cap(&mut self, cap: usize) {
-        self.pos = vec![FAR; cap];
-        self.nrm = vec![Vec3::ZERO; cap];
-        self.cell_of = vec![None; cap];
-        self.free = (0..cap as u32).collect();
-        self.n_free = cap;
-        self.left = vec![None; cap];
-        self.state = vec![SlotState::Same; cap];
-        self.marked = vec![false; cap];
-    }
-    /// Slot k's links may have changed (once there are any). Whether it was not listed yet.
-    fn mark(&mut self, k: usize) -> bool {
-        let new = !self.links.is_empty() && !std::mem::replace(&mut self.marked[k], true);
-        if new {
-            self.dirty_links.push(k as u32);
-        }
-        new
     }
     fn tc(&self, a: IVec3) -> usize {
         let t = a.rem_euclid(self.dims);
@@ -559,35 +552,58 @@ impl Entry {
     fn slot_at(&self, a: IVec3) -> i32 {
         if self.inside(a) { self.slot_of[self.tc(a)] } else { -1 }
     }
-    pub fn cap(&self) -> usize {
-        self.pos.len()
-    }
-    /// slot k's cell, if it holds one
-    pub fn cell(&self, k: usize) -> Option<IVec3> {
-        self.cell_of[k]
-    }
-    pub fn count(&self) -> usize {
-        self.cap() - self.n_free
-    }
     /// window origin offset into the toroidal index (org mod dims), as the shaders apply it
     pub fn torus(&self) -> IVec3 {
         self.org.rem_euclid(self.dims)
     }
-    /// A slot for cell a (probe p, n): the slot that last held it with the same probe if it is still free (its data on
-    /// the GPU is that probe's), else the slot free the longest.
-    fn alloc(&mut self, a: IVec3, p: Vec3, n: Vec3) -> Option<u32> {
-        let back = self.held.remove(&a).filter(|&k| self.left[k as usize] == Some((a, p, n)));
+}
+
+impl Pool {
+    /// `cap` slots, all free.
+    fn new(cap: usize) -> Self {
+        Self {
+            pos: vec![FAR; cap],
+            nrm: vec![Vec3::ZERO; cap],
+            cell_of: vec![None; cap],
+            free: (0..cap as u32).collect(),
+            n_free: cap,
+            left: vec![None; cap],
+            state: vec![SlotState::Same; cap],
+            marked: vec![false; cap],
+            ..Default::default()
+        }
+    }
+    pub fn cap(&self) -> usize {
+        self.pos.len()
+    }
+    pub fn count(&self) -> usize {
+        self.cap() - self.n_free
+    }
+    /// slot k's entry and cell, if it holds one
+    pub fn cell(&self, k: usize) -> Option<(usize, IVec3)> {
+        self.cell_of[k].map(|(e, a)| (e as usize, a))
+    }
+    /// Slot k's links may have changed (once there are any). Whether it was not listed yet.
+    fn mark(&mut self, k: usize) -> bool {
+        let new = !self.links.is_empty() && !std::mem::replace(&mut self.marked[k], true);
+        if new {
+            self.dirty_links.push(k as u32);
+        }
+        new
+    }
+    /// A slot for cell a of entry e, `en` (probe p, n): the slot that last held it with the same probe if it is still free
+    /// (its data on the GPU is that probe's), else the slot free the longest.
+    fn alloc(&mut self, e: usize, en: &mut Entry, (a, p, n): (IVec3, Vec3, Vec3)) -> Option<u32> {
+        let e = e as u32;
+        let back = self.held.remove(&(e, a)).filter(|&k| self.left[k as usize] == Some((e, a, p, n)));
         let state = if back.is_some() { SlotState::Kept } else { SlotState::Fresh };
         let k = match back {
             Some(k) => k,
             None => {
-                let Some(k) = std::iter::from_fn(|| self.free.pop_front()).find(|&k| self.cell_of[k as usize].is_none()) else {
-                    self.overflow += 1;
-                    return None;
-                };
-                if let Some((b, _, _)) = self.left[k as usize] {
-                    if self.held.get(&b) == Some(&k) {
-                        self.held.remove(&b);
+                let k = std::iter::from_fn(|| self.free.pop_front()).find(|&k| self.cell_of[k as usize].is_none())?;
+                if let Some((f, b, _, _)) = self.left[k as usize] {
+                    if self.held.get(&(f, b)) == Some(&k) {
+                        self.held.remove(&(f, b));
                     }
                 }
                 k
@@ -595,41 +611,47 @@ impl Entry {
         };
         self.left[k as usize] = None;
         self.n_free -= 1;
-        let t = self.tc(a);
-        self.slot_of[t] = k as i32;
-        self.cell_of[k as usize] = Some(a);
+        let t = en.tc(a);
+        en.slot_of[t] = k as i32;
+        en.dirty_cells.push(t as u32);
+        en.known.hold(a, 1);
+        self.cell_of[k as usize] = Some((e, a));
         self.pos[k as usize] = p;
         self.nrm[k as usize] = n;
         self.state[k as usize] = state;
-        self.known.hold(a, 1);
         self.dirty_slots.push(k);
-        self.dirty_cells.push(t as u32);
         Some(k)
     }
-    /// Frees slot k: the cell it held.
-    fn release(&mut self, k: usize) -> Option<IVec3> {
-        self.cell_of[k].take().inspect(|&a| {
-            let t = self.tc(a);
-            self.slot_of[t] = -1;
-            // a probe no update has published never reached the GPU: the slot's data there is not its
-            if self.state[k] != SlotState::Fresh {
-                self.left[k] = Some((a, self.pos[k], self.nrm[k]));
-                self.held.insert(a, k as u32);
-            }
-            self.pos[k] = FAR;
-            self.nrm[k] = Vec3::ZERO;
-            self.free.push_back(k as u32);
-            self.n_free += 1;
-            if self.free.len() > 2 * self.cap() {
-                // drop the listings of slots taken back (and repeats), keeping the order
-                let mut listed = vec![false; self.cap()];
-                let cell_of = &self.cell_of;
-                self.free.retain(|&j| cell_of[j as usize].is_none() && !std::mem::replace(&mut listed[j as usize], true));
-            }
-            self.known.hold(a, -1);
-            self.dirty_slots.push(k as u32);
-            self.dirty_cells.push(t as u32);
-        })
+    /// Frees slot k: the entry and cell it held.
+    fn release(&mut self, entries: &mut [Entry], k: usize) -> Option<(usize, IVec3)> {
+        let (e, a) = self.cell_of[k].take()?;
+        let en = &mut entries[e as usize];
+        let t = en.tc(a);
+        en.slot_of[t] = -1;
+        en.dirty_cells.push(t as u32);
+        en.known.hold(a, -1);
+        // a probe no update has published never reached the GPU: the slot's data there is not its
+        if self.state[k] != SlotState::Fresh {
+            self.left[k] = Some((e, a, self.pos[k], self.nrm[k]));
+            self.held.insert((e, a), k as u32);
+        }
+        self.pos[k] = FAR;
+        self.nrm[k] = Vec3::ZERO;
+        self.free.push_back(k as u32);
+        self.n_free += 1;
+        if self.free.len() > 2 * self.cap() {
+            // drop the listings of slots taken back (and repeats), keeping the order
+            let mut listed = vec![false; self.cap()];
+            let cell_of = &self.cell_of;
+            self.free.retain(|&j| cell_of[j as usize].is_none() && !std::mem::replace(&mut listed[j as usize], true));
+        }
+        self.dirty_slots.push(k as u32);
+        Some((e as usize, a))
+    }
+    /// Slot k's links to its parents.
+    fn link(&self, k: usize, anchor: Vec3, entries: &[Entry], nls: usize) -> ParentLink {
+        let up = self.cell(k).and_then(|(e, _)| parent_entry(e, nls, entries.len()));
+        up.map_or(NO_LINK, |pe| link(anchor, self.pos[k], &entries[pe]))
     }
 }
 
@@ -639,8 +661,10 @@ pub struct Boxes {
     pub nls: usize,
     pub stacks: usize,
     pub s0: f32,
-    /// selection half-extent in base cells
+    /// selection half-extent in base cells that the resolution asks for and the windows cover
     pub k: f32,
+    /// ... and per stack how much of it its probes fill in view (`RingSet::filled`)
+    pub reach: [f32; MAX_STACKS],
     anchor: Vec3,
     bmax: Vec3,
     /// one stack over the bounds that never moves
@@ -655,11 +679,11 @@ impl Boxes {
     /// stack j's selection box at camera cam (the last stack: everything), and its band; faces beyond the bounds are
     /// open (±1e9)
     pub fn sel_box(&self, j: usize, cam: Vec3) -> (Vec3, Vec3, f32) {
-        let band = BAND * self.k * self.sb(j);
+        let band = BAND * self.reach[j] * self.sb(j);
         if self.single || j + 1 == self.stacks {
             return (Vec3::splat(-1e9), Vec3::splat(1e9), band);
         }
-        let h = self.k * self.sb(j);
+        let h = self.reach[j] * self.sb(j);
         let lo = Vec3::from_array(std::array::from_fn(|a| if cam[a] - h <= self.anchor[a] { -1e9 } else { cam[a] - h }));
         let hi = Vec3::from_array(std::array::from_fn(|a| if cam[a] + h >= self.bmax[a] { 1e9 } else { cam[a] + h }));
         (lo, hi, band)
@@ -675,10 +699,16 @@ pub struct EntryUpdate {
     pub min: Vec3,
     pub torus: IVec3,
     pub lattice: (IVec3, IVec3),
-    /// slots: position (FAR: free) and normal
-    pub slots: Vec<(u32, Vec3, Vec3)>,
     /// toroidal index cells: the slot, or -1
     pub cells: Vec<(u32, i32)>,
+}
+
+/// What changed in a level's pool since the last update; each list sorted by its slot, without repeats.
+#[derive(Debug, PartialEq)]
+pub struct PoolUpdate {
+    pub l: usize,
+    /// slots: entry, position (FAR: free) and normal
+    pub slots: Vec<(u32, u32, Vec3, Vec3)>,
     /// slots' parent links, a change of their parents' included
     pub links: Vec<(u32, ParentLink)>,
     /// the slots that took in a cell, and whether it is the one they last held, with the same probe
@@ -692,7 +722,10 @@ pub struct EntryUpdate {
 pub struct RingUpdate {
     /// the camera it was made for
     pub cam: Vec3,
+    /// `Boxes::reach`
+    pub reach: [f32; MAX_STACKS],
     pub entries: Vec<EntryUpdate>,
+    pub pools: Vec<PoolUpdate>,
 }
 
 /// what the next update holds so far
@@ -707,6 +740,8 @@ pub struct RingSet {
     pub boxes: Boxes,
     cfg: ProbeConfig,
     pub entries: Vec<Entry>,
+    /// per level its slots
+    pub pools: Vec<Pool>,
     /// per entry the entries that merge into it
     children: Vec<Vec<usize>>,
     /// the entries, coarsest spacing first
@@ -814,9 +849,9 @@ impl RingSet {
         best
     }
 
-    /// What `sized` found, for `of_sizes`: K, and the entries' slots.
+    /// What `sized` found, for `of_sizes`: K, and the levels' slots.
     pub fn sizes(&self) -> Vec<u8> {
-        let slots = self.entries.iter().map(|en| en.cap() as u32);
+        let slots = self.pools.iter().map(|p| p.cap() as u32);
         std::iter::once(self.k.to_bits()).chain(slots).flat_map(u32::to_le_bytes).collect()
     }
 
@@ -836,11 +871,11 @@ impl RingSet {
         let w: Vec<u32> = sizes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
         let (&k1, slots) = w.split_first()?;
         let k1 = f32::from_bits(k1);
-        if !(k1 >= 1.0 && k1 <= k) {
+        if !(k1 >= 1.0 && k1 <= k) || slots.len() != cfg.levels {
             return None;
         }
         let rs = Self::build(sdf, bounds, cfg, cam, k1, Slots::Known(slots), pause).await;
-        (rs.entries.len() == slots.len() && over(&rs) <= 1.0).then_some(rs)
+        (over(&rs) <= 1.0).then_some(rs)
     }
 
     /// The name of `sizes` for these inputs of `sized`: `geometry` the hash of what `sdf` is made of, `most` the binding
@@ -938,30 +973,36 @@ impl RingSet {
                 io.enough = Some(Box::new(enough));
                 self.track(sdf, cam, view, &mut io).await;
             }
+            self.boxes.reach = self.filled(&io);
         })
         .await;
         self.snapped = SnapCells::default();
         self.start_links();
     }
 
-    /// Probes start with this light until they have reached a first camera. Returns, per entry, what those placed do.
+    /// Probes start with this light until they have reached a first camera. Returns, per level, what those placed do.
     pub fn light(&mut self, l: crate::light::Light) -> Vec<Vec<(u32, ProbeData)>> {
-        self.light = Some(crate::light::Start::new(l, self.entries.iter().map(|e| e.cap())));
-        let mut out: Vec<_> = (0..self.entries.len()).rev().map(|e| self.start_light(e, 0..self.entries[e].cap() as u32)).collect();
+        self.light = Some(crate::light::Start::new(l, self.pools.iter().map(|p| p.cap())));
+        let mut out: Vec<_> = (0..self.pools.len()).rev().map(|l| self.start_light(l, (0..self.pools[l].cap() as u32).collect())).collect();
         out.reverse();
         out
     }
 
-    /// The light that the probes in these slots of entry e start with, once its parents' have theirs.
-    fn start_light(&mut self, e: usize, slots: impl Iterator<Item = u32>) -> Vec<(u32, ProbeData)> {
-        let Some(l) = &mut self.light else { return vec![] };
-        let en = &self.entries[e];
-        let up = parent_entry(e, self.boxes.nls, self.entries.len());
+    /// The light that the probes in these slots of level l start with, once its parents' have theirs.
+    fn start_light(&mut self, l: usize, mut slots: Vec<u32>) -> Vec<(u32, ProbeData)> {
+        let Some(light) = &mut self.light else { return vec![] };
+        let (po, n, nls) = (&self.pools[l], self.entries.len(), self.boxes.nls);
+        // (a stack's top level merges into the next stack's)
+        slots.sort_by_key(|&k| std::cmp::Reverse(po.cell_of[k as usize].map(|c| c.0)));
         let of = |k: u32| {
             let i = k as usize;
-            Some((k, l.probe((e, i), en.s, en.cell_of[i]?, en.nrm[i], up.map(|p| (p, &en.links[i])))?))
+            let (e, a) = po.cell(i)?;
+            let up = parent_entry(e, nls, n).map(|p| (p % nls, &po.links[i]));
+            Some((k, light.probe((l, i), self.entries[e].s, a, po.nrm[i], up)?))
         };
-        slots.filter_map(of).collect()
+        let mut out: Vec<_> = slots.into_iter().filter_map(of).collect();
+        out.sort_unstable_by_key(|p| p.0);
+        out
     }
 
     /// The windows for selection half-extent k, their slots as `slots` gives them; a single stack over the bounds (RINGS=0) is placed too.
@@ -978,12 +1019,12 @@ impl RingSet {
         let nls = cfg.levels;
         let cells = (bounds.size / cfg.s0).round();
         let rings_off = std::env::var("RINGS").is_ok_and(|v| v == "0");
-        let boxes = Boxes { nls, stacks: 1, s0: cfg.s0, k, anchor: bounds.min, bmax: bounds.min + bounds.size, single: false };
-        let mut rs = Self { boxes, cfg: *cfg, entries: vec![], children: vec![], order: vec![], gathered: Gathered::default(), snapped: SnapCells::default(), light: None };
+        let boxes = Boxes { nls, stacks: 1, s0: cfg.s0, k, reach: [k; MAX_STACKS], anchor: bounds.min, bmax: bounds.min + bounds.size, single: false };
+        let mut rs = Self { boxes, cfg: *cfg, entries: vec![], pools: vec![], children: vec![], order: vec![], gathered: Gathered::default(), snapped: SnapCells::default(), light: None };
         if rings_off && (cells.x as f64) * (cells.y as f64) * (cells.z as f64) <= SINGLE_CELLS {
             rs.boxes.single = true;
             rs.boxes.k = f32::INFINITY;
-            rs.entries = (0..nls)
+            (rs.entries, rs.pools) = (0..nls)
                 .map(|kk| {
                     let s = cfg.s0 * 2f32.powi(kk as i32);
                     let grid = Grid::new(bounds, s);
@@ -992,26 +1033,15 @@ impl RingSet {
                     let d = l.dims;
                     for (c, &k) in l.index.iter().enumerate() {
                         if k >= 0 {
-                            cell_of[k as usize] = Some(IVec3::new((c % d[0]) as i32, ((c / d[0]) % d[1]) as i32, (c / (d[0] * d[1])) as i32));
+                            cell_of[k as usize] = Some((kk as u32, IVec3::new((c % d[0]) as i32, ((c / d[0]) % d[1]) as i32, (c / (d[0] * d[1])) as i32)));
                         }
                     }
-                    Entry {
-                        s,
-                        grid,
-                        dims: grid.dims,
-                        org: IVec3::ZERO,
-                        slot_of: if l.index.is_empty() { vec![-1] } else { l.index },
-                        cell_of,
-                        pos: l.pos,
-                        nrm: l.nrm,
-                        links: vec![],
-                        overflow: 0,
-                        ..Entry::empty(s, grid)
-                    }
+                    let slot_of = if l.index.is_empty() { vec![-1] } else { l.index };
+                    (Entry { dims: grid.dims, slot_of, ..Entry::empty(s, grid) }, Pool { cell_of, pos: l.pos, nrm: l.nrm, ..Default::default() })
                 })
-                .collect();
-            for e in 0..nls {
-                rs.link(e);
+                .unzip();
+            for l in 0..nls {
+                rs.link(l);
             }
             return rs;
         }
@@ -1019,6 +1049,8 @@ impl RingSet {
         let ext = bounds.size.max_element();
         let n_stacks = (0..MAX_STACKS).find(|&j| k * rs.sb(j) >= ext).unwrap_or(MAX_STACKS - 1) + 1;
         rs.boxes.stacks = n_stacks;
+        // per level its slots: together the entries'
+        let mut caps = vec![0; nls];
         for j in 0..n_stacks {
             let sb = rs.sb(j);
             // coverage radius around the camera: the box and PAST_CELLS (level 0's cell of trilinear support, the rest
@@ -1046,14 +1078,8 @@ impl RingSet {
                 // slots: CAP_FACTOR × the probes of the window, over the part of it inside the scene bounds (a window
                 // starting at the bounds' edge covers more later); CAP_MIN spare
                 let e = rs.entries.len() - 1;
-                let ent = &mut rs.entries[e];
-                let (most, memo) = match slots {
-                    Slots::Estimate(most, memo) => (most, memo),
-                    Slots::Known(caps) => {
-                        ent.set_cap(caps.get(e).map_or(0, |&c| c as usize));
-                        continue;
-                    }
-                };
+                let ent = &rs.entries[e];
+                let Slots::Estimate(most, memo) = slots else { continue };
                 let (lo, hi) = (ent.org.max(IVec3::ZERO), (ent.org + ent.dims).min(ent.grid.dims));
                 let inside = (hi - lo).max(IVec3::ZERO).as_vec3().element_product().max(1.0);
                 let near: Vec<IVec3> = near_chunks(sdf, &ent.grid, ent.org, ent.dims, pause)
@@ -1070,9 +1096,13 @@ impl RingSet {
                 let found = rs.snap(sdf, e, &cells, memo, pause).await;
                 let ent = &rs.entries[e];
                 let fill = found.len() as f32 * near.len() as f32 / cells.len().max(1) as f32 * ent.slot_of.len() as f32 / inside;
-                rs.entries[e].set_cap(((fill * CAP_FACTOR) as usize).max(CAP_MIN));
+                caps[kk] += ((fill * CAP_FACTOR) as usize).max(CAP_MIN);
             }
         }
+        if let Slots::Known(known) = slots {
+            caps = known.iter().map(|&c| c as usize).collect();
+        }
+        rs.pools = caps.into_iter().map(Pool::new).collect();
         rs
     }
 
@@ -1080,31 +1110,45 @@ impl RingSet {
     fn start_links(&mut self) {
         let n = self.entries.len();
         self.children = vec![vec![]; n];
+        for l in 0..self.pools.len() {
+            self.link(l);
+            self.pools[l].chain = Chain::new(self.pools[l].cap());
+        }
         for e in 0..n {
-            self.link(e);
             let Some(pe) = parent_entry(e, self.nls, n) else { continue };
             self.children[pe].push(e);
-            let mut kids = Kids::new(self.entries[pe].slot_of.len(), self.entries[e].cap());
-            for k in 0..self.entries[e].cap() {
-                if self.entries[e].cell_of[k].is_some() {
-                    kids.add(k, self.kid_list(self.entries[e].pos[k], pe));
-                }
+            self.entries[e].kids = vec![-1; self.entries[pe].slot_of.len()];
+        }
+        for l in 0..self.pools.len() {
+            for k in 0..self.pools[l].cap() {
+                self.chain(l, k);
             }
-            self.entries[e].kids = kids;
         }
         self.order = (0..n).collect();
         self.order.sort_by(|&a, &b| self.entries[b].s.total_cmp(&self.entries[a].s).then(a.cmp(&b)));
         for en in &mut self.entries {
-            en.dirty_slots.clear();
+            en.moved = false;
             en.dirty_cells.clear();
-            en.dirty_links.clear();
-            en.marked.fill(false);
-            en.state.fill(SlotState::Same);
+        }
+        for po in &mut self.pools {
+            po.dirty_slots.clear();
+            po.dirty_links.clear();
+            po.marked.fill(false);
+            po.state.fill(SlotState::Same);
         }
         self.gathered = Gathered::default();
     }
 
-    /// The list (Kids) of entry pe's children whose links start where those of a probe at p do.
+    /// Lists slot k of level l, if it holds a probe that merges into others, by the parent cell its links start from.
+    fn chain(&mut self, l: usize, k: usize) {
+        let Some((e, _)) = self.pools[l].cell(k) else { return };
+        if let Some(pe) = parent_entry(e, self.nls, self.entries.len()).filter(|_| !self.children.is_empty()) {
+            let t = self.kid_list(self.pools[l].pos[k], pe);
+            self.pools[l].chain.add(&mut self.entries[e].kids, k, t);
+        }
+    }
+
+    /// The list (Entry::kids) of entry pe's children whose links start where those of a probe at p do.
     fn kid_list(&self, p: Vec3, pe: usize) -> usize {
         let en = &self.entries[pe];
         en.tc(link_base(self.anchor, p, en).0)
@@ -1115,39 +1159,35 @@ impl RingSet {
         let Some(children) = self.children.get(e) else { return };
         for &c in children {
             for j in 0..8 {
-                let t = self.entries[e].tc(a - corner(j));
-                let en = &mut self.entries[c];
-                let kids = std::mem::take(&mut en.kids);
-                self.gathered.links += kids.list(t).filter(|&k| en.mark(k)).count();
-                en.kids = kids;
+                let first = self.entries[c].kids[self.entries[e].tc(a - corner(j))];
+                let po = &mut self.pools[c % self.boxes.nls];
+                let chain = std::mem::take(&mut po.chain);
+                self.gathered.links += chain.list(first).filter(|&k| po.mark(k)).count();
+                po.chain = chain;
             }
         }
     }
 
-    /// Gives cell a of entry e (probe p, n) a slot; false if none is free.
-    fn take_slot(&mut self, e: usize, (a, p, n): (IVec3, Vec3, Vec3), io: &Io) -> bool {
-        let Some(k) = self.entries[e].alloc(a, p, n) else { return false };
-        if !self.children.is_empty() {
-            if let Some(pe) = parent_entry(e, self.nls, self.entries.len()) {
-                let t = self.kid_list(p, pe);
-                self.entries[e].kids.add(k as usize, t);
-            }
-        }
-        self.gathered.links += self.entries[e].mark(k as usize) as usize;
+    /// Gives a cell of entry e a slot of its level's; false if none is free.
+    fn take_slot(&mut self, e: usize, w: (IVec3, Vec3, Vec3), io: &Io) -> bool {
+        let l = e % self.nls;
+        let Some(k) = self.pools[l].alloc(e, &mut self.entries[e], w) else { return false };
+        self.chain(l, k as usize);
+        self.gathered.links += self.pools[l].mark(k as usize) as usize;
         self.gathered.slots += 1;
         self.gathered.texels += io.probe_texels(e);
-        self.mark_kids(e, a);
+        self.mark_kids(e, w.0);
         true
     }
 
-    /// Frees slot k of entry e.
-    fn free_slot(&mut self, e: usize, k: usize) {
-        let en = &mut self.entries[e];
-        let Some(a) = en.release(k) else { return };
-        if !en.kids.at.is_empty() {
-            en.kids.remove(k);
+    /// Frees slot k of level l.
+    fn free_slot(&mut self, l: usize, k: usize) {
+        let po = &mut self.pools[l];
+        let Some((e, a)) = po.release(&mut self.entries, k) else { return };
+        if !po.chain.at.is_empty() {
+            po.chain.remove(&mut self.entries[e].kids, k);
         }
-        self.gathered.links += en.mark(k) as usize;
+        self.gathered.links += po.mark(k) as usize;
         self.gathered.slots += 1;
         self.mark_kids(e, a);
     }
@@ -1171,131 +1211,173 @@ impl RingSet {
     /// Publishes what changed since the last update, if anything did.
     async fn publish(&mut self, io: &mut Io) {
         self.gathered = Gathered::default();
+        let (n, nls, anchor) = (self.entries.len(), self.boxes.nls, self.boxes.anchor);
         let mut entries = vec![];
-        for e in 0..self.entries.len() {
-            let en = &self.entries[e];
-            if !en.moved && en.dirty_slots.is_empty() && en.dirty_links.is_empty() {
+        for e in 0..n {
+            let en = &mut self.entries[e];
+            if !std::mem::take(&mut en.moved) && en.dirty_cells.is_empty() {
                 continue;
             }
             io.pace.tick().await;
-            let en = &mut self.entries[e];
-            let (slots, cells, marked) = (sorted(&mut en.dirty_slots), sorted(&mut en.dirty_cells), sorted(&mut en.dirty_links));
-            en.moved = false;
+            let cells = sorted(&mut self.entries[e].dirty_cells);
+            let en = &self.entries[e];
+            entries.push(EntryUpdate { e, min: self.min(e), torus: en.torus(), lattice: self.lattice(e), cells: cells.iter().map(|&t| (t, en.slot_of[t as usize])).collect() });
+        }
+        let mut pools = vec![];
+        for (l, po) in self.pools.iter_mut().enumerate() {
+            if po.dirty_slots.is_empty() && po.dirty_links.is_empty() {
+                continue;
+            }
+            io.pace.tick().await;
+            let (slots, marked) = (sorted(&mut po.dirty_slots), sorted(&mut po.dirty_links));
             let mut fresh = vec![];
             for &k in &slots {
-                let st = std::mem::take(&mut en.state[k as usize]);
-                if st != SlotState::Same && en.cell_of[k as usize].is_some() {
+                let st = std::mem::take(&mut po.state[k as usize]);
+                if st != SlotState::Same && po.cell_of[k as usize].is_some() {
                     fresh.push((k, st == SlotState::Kept));
                 }
             }
             let mut links = vec![];
-            if let Some(pe) = parent_entry(e, self.nls, self.entries.len()) {
-                let anchor = self.anchor;
-                let (lo, hi) = self.entries.split_at_mut(pe);
-                let (c, p) = (&mut lo[e], &hi[0]);
-                for k in marked {
-                    let i = k as usize;
-                    c.marked[i] = false;
-                    let l = if c.cell_of[i].is_some() { link(anchor, c.pos[i], p) } else { NO_LINK };
-                    if l != c.links[i] {
-                        c.links[i] = l;
-                        links.push((k, l));
-                    }
+            for k in marked {
+                let i = k as usize;
+                po.marked[i] = false;
+                let new = po.link(i, anchor, &self.entries, nls);
+                if new != po.links[i] {
+                    po.links[i] = new;
+                    links.push((k, new));
                 }
             }
-            let en = &self.entries[e];
-            entries.push(EntryUpdate {
-                e,
-                min: self.min(e),
-                torus: en.torus(),
-                lattice: self.lattice(e),
-                slots: slots.iter().map(|&k| (k, en.pos[k as usize], en.nrm[k as usize])).collect(),
-                cells: cells.iter().map(|&t| (t, en.slot_of[t as usize])).collect(),
-                links,
-                fresh,
-                light: vec![],
-            });
+            let slots = slots.iter().map(|&k| (k, po.cell_of[k as usize].map_or(l as u32, |c| c.0), po.pos[k as usize], po.nrm[k as usize])).collect();
+            pools.push(PoolUpdate { l, slots, links, fresh, light: vec![] });
         }
-        // (an entry's parents come after it)
-        for u in entries.iter_mut().rev() {
-            u.light = self.start_light(u.e, u.fresh.iter().filter(|f| !f.1).map(|f| f.0));
+        // (a level's parents come after it)
+        for u in pools.iter_mut().rev() {
+            u.light = self.start_light(u.l, u.fresh.iter().filter(|f| !f.1).map(|f| f.0).collect());
         }
-        if !entries.is_empty() {
-            io.send(Message::Update(RingUpdate { cam: io.cam, entries })).await;
+        let reach = self.filled(io);
+        let changed = std::mem::replace(&mut self.boxes.reach, reach) != reach;
+        if changed || !entries.is_empty() || !pools.is_empty() {
+            io.send(Message::Update(RingUpdate { cam: io.cam, reach, entries, pools })).await;
         }
     }
 
-    /// Entry e's slots for its known cells, under view `view`: the cells without one take free slots, those ranked first
-    /// (`rank`) first; with none free, a cell takes the slot of the resident ranked last, if that ranks after it. An
-    /// evicted cell stays known, so it takes a slot back once it ranks high enough again; a point whose cell has no
-    /// probe reads the coarser levels (lookup.wgsl `coarser`).
-    async fn fit(&mut self, e: usize, view: Option<View>, io: &mut Io) {
-        let px = io.probe_texels(e);
-        let en = &mut self.entries[e];
-        en.last = view;
-        en.owed = false;
-        // the cells without a slot, by chunk (each chunk's in the order they were snapped), ranked first to last when
-        // they don't all fit (a stable sort)
-        let mut want: Vec<(IVec3, Vec3, Vec3)> = vec![];
-        for c in self.entries[e].known.chunks.values().filter(|c| c.held < c.cells.len()) {
-            io.pace.tick().await;
-            want.extend(c.cells.iter().filter(|w| self.entries[e].slot_at(w.0) < 0));
-        }
-        if want.len() > self.entries[e].n_free {
-            want.sort_by(|a, b| rank_cmp(rank(view, a.1), rank(view, b.1)));
-        }
-        let mut over = vec![];
-        for w in want {
-            io.pace.tick().await;
-            self.room(px, io).await;
-            if !self.take_slot(e, w, io) {
-                over.push(w);
+    /// Cell a of entry e, for a slot of its level's: the lower, the earlier it takes one and the later it gives it up. First
+    /// the coarsest stack, which every point can fall back to; then by the distance outside the view (0 in it), so that what
+    /// is near the camera and just out of view goes last of what is out of it; then the coarser stacks; then by the
+    /// distance from the camera.
+    fn rank(&self, e: usize, a: IVec3, cam: Vec3, view: Option<View>) -> Rank {
+        let (s, up) = (self.entries[e].s, self.stacks - 1 - e / self.nls);
+        let c = self.anchor + (a.as_vec3() + 0.5) * s;
+        let out = view.map_or(0.0, |v| (v.outside(c) - VIEW_MARGIN * s).max(0.0));
+        Rank { out: if up == 0 { -1.0 } else { out }, up: up as u32, d: c.distance(cam), a: a.to_array() }
+    }
+
+    /// Gives level l's slots to the known cells of its entries: with fewer slots than cells, to those ranked first (`rank`),
+    /// so which have one depends on the camera and its view alone. A cell gives its slot up only to another. One without
+    /// stays known, and points there read the coarser levels (`filled`; lookup.wgsl `coarser`).
+    async fn fit(&mut self, l: usize, view: Option<View>, io: &mut Io) {
+        let (n, cap, cam) = (self.nls, self.pools[l].cap(), io.cam);
+        let of = (l..self.entries.len()).step_by(n);
+        let known: usize = of.clone().map(|e| self.entries[e].known.n).sum();
+        // the first cell without a slot
+        let mut end = None;
+        if known > cap {
+            let mut all = Vec::with_capacity(known);
+            for e in of.clone() {
+                for c in self.entries[e].known.chunks.values() {
+                    io.pace.tick().await;
+                    all.extend(c.cells.iter().map(|w| self.rank(e, w.0, cam, view)));
+                }
             }
+            end = Some(*all.select_nth_unstable(cap).1);
         }
-        self.entries[e].short = !over.is_empty();
-        if over.is_empty() {
-            return;
-        }
-        // full: the residents ranked last give their slots to the waiting cells ranked before them (both in order)
-        let en = &self.entries[e];
-        let mut res: Vec<((f32, f32), usize)> = Vec::with_capacity(en.count());
-        for k in 0..en.cap() {
-            if k % 256 == 0 {
+        let po = &mut self.pools[l];
+        (po.last, po.owed, po.short) = (view, false, end.is_some());
+        let mut want: Vec<(Rank, usize, (IVec3, Vec3, Vec3))> = vec![];
+        for e in of {
+            let en = &self.entries[e];
+            for c in en.known.chunks.values().filter(|c| c.held < c.cells.len()) {
                 io.pace.tick().await;
-            }
-            if en.cell_of[k].is_some() {
-                res.push((rank(view, en.pos[k]), k));
+                let free = c.cells.iter().filter(|w| en.slot_at(w.0) < 0).map(|&w| (self.rank(e, w.0, cam, view), e, w));
+                want.extend(free.filter(|w| end.is_none_or(|r| w.0 < r)));
             }
         }
-        let last = |a: &((f32, f32), usize), b: &((f32, f32), usize)| rank_cmp(b.0, a.0).then(a.1.cmp(&b.1));
-        if over.len() < res.len() {
-            res.select_nth_unstable_by(over.len(), last);
-            res.truncate(over.len());
-        }
-        res.sort_by(last);
-        for (w, (r, k)) in over.into_iter().zip(res) {
-            if rank_cmp(rank(view, w.1), r) != std::cmp::Ordering::Less {
-                break;
+        want.sort_unstable_by_key(|w| w.0);
+        // the slots of the cells ranked after the end, those ranked last at the back
+        let mut out: Vec<(Rank, usize)> = vec![];
+        if let Some(end) = end.filter(|_| want.len() > self.pools[l].n_free) {
+            for k in 0..cap {
+                if k % 256 == 0 {
+                    io.pace.tick().await;
+                }
+                if let Some((e, a)) = self.pools[l].cell(k) {
+                    out.extend(Some((self.rank(e, a, cam, view), k)).filter(|r| r.0 >= end));
+                }
             }
+            out.sort_unstable();
+        }
+        let px = io.probe_texels(l);
+        for (_, e, w) in want {
             io.pace.tick().await;
             self.room(px, io).await;
-            self.free_slot(e, k);
-            self.room(px, io).await;
+            if self.pools[l].n_free == 0 {
+                let Some((_, k)) = out.pop() else { break };
+                self.free_slot(l, k);
+                self.room(px, io).await;
+            }
             self.take_slot(e, w, io);
         }
     }
 
-    /// How far entry e's slots are behind view v, in cells: how much the view turned or moved at the window's edge since
-    /// their last fit. 0 for an entry whose slots don't depend on it: with one for every cell it holds.
-    fn behind(&self, e: usize, v: View) -> f32 {
-        let en = &self.entries[e];
-        if en.known.n <= en.cap() {
+    /// How far level l's slots are behind view v, in cells of its finest entry: how much the view turned or moved at the
+    /// window's edge since they were given out. 0 where every cell has one.
+    fn behind(&self, l: usize, v: View) -> f32 {
+        let (po, en) = (&self.pools[l], &self.entries[l]);
+        if !po.short {
             return 0.0;
         }
-        let Some(last) = en.last.filter(|l| v.tan_h == l.tan_h && v.aspect == l.aspect) else { return f32::INFINITY };
+        let Some(last) = po.last.filter(|l| v.tan_h == l.tan_h && v.aspect == l.aspect) else { return f32::INFINITY };
         let r = 0.5 * en.dims.max_element() as f32;
         let turn = (1.0 - v.fw.dot(last.fw)).max(0.0).sqrt() * std::f32::consts::SQRT_2 * r;
         turn.max(v.eye.distance(last.eye) / en.s)
+    }
+
+    /// Per stack the selection half-extent within which every cell in view has its probe, at most `Boxes::k`: beyond it a
+    /// point reads the next stack, which has light there. (The last stack has no box.)
+    fn filled(&self, io: &Io) -> [f32; MAX_STACKS] {
+        let mut reach = [self.k; MAX_STACKS];
+        for (e, en) in self.entries.iter().enumerate().filter(|(e, _)| e / self.nls + 1 < self.stacks) {
+            let (j, mut least) = (e / self.nls, reach[e / self.nls]);
+            // the half-extent from which on a lookup reads a cube of cells, `side` of them from a on
+            let read = |a: IVec3, side: i32| {
+                let h = 0.5 * side as f32 * en.s;
+                let c = self.anchor + a.as_vec3() * en.s + h;
+                (((c - io.cam).abs().max_element() - h) / self.sb(j) - PAST_CELLS).max(0.0)
+            };
+            let in_view = |a: IVec3| io.view.is_none_or(|v| v.outside(self.anchor + (a.as_vec3() + 0.5) * en.s) <= VIEW_MARGIN * en.s);
+            let missing = |a: IVec3, least: &mut f32| {
+                let r = read(a, 1);
+                if r < *least && in_view(a) {
+                    *least = r;
+                }
+            };
+            for (&key, c) in en.known.chunks.iter().filter(|(_, c)| c.held < c.cells.len()) {
+                if read(IVec3::from_array(key) * CHUNK, CHUNK) < least {
+                    c.cells.iter().filter(|w| en.slot_at(w.0) < 0).for_each(|w| missing(w.0, &mut least));
+                }
+            }
+            let mut cells = vec![];
+            for (&key, &c) in &en.pending.chunks {
+                if read(IVec3::from_array(key) * CHUNK, CHUNK) < least {
+                    cells.clear();
+                    Pending::cells_of(key, c, &mut cells);
+                    cells.iter().for_each(|&a| missing(a, &mut least));
+                }
+            }
+            io.flight.iter().filter(|f| f.e == e).flat_map(|f| &f.cells).for_each(|&a| missing(a, &mut least));
+            reach[j] = least;
+        }
+        reach
     }
 
     pub fn stacks(&self) -> usize {
@@ -1347,22 +1429,13 @@ impl RingSet {
         cells.iter().zip(known).filter_map(|(&a, k)| k.unwrap_or_else(|| got.next().unwrap().1).map(|(p, n)| (a, p, n))).collect()
     }
 
-    /// Links of every probe of entry e to its parents (trilinear corners in its parent entry, parent_entry).
-    fn link(&mut self, e: usize) {
-        let Some(pe) = parent_entry(e, self.nls, self.entries.len()) else {
-            self.entries[e].links.clear();
-            return;
-        };
-        let (lo, hi) = self.entries.split_at_mut(pe);
-        let (c, p) = (&mut lo[e], &hi[0]);
-        let anchor = self.boxes.anchor;
-        let links: Vec<ParentLink> = c
-            .pos
-            .par_iter()
-            .zip(&c.cell_of)
-            .map(|(&q, a)| if a.is_some() { link(anchor, q, p) } else { NO_LINK })
-            .collect();
-        c.links = links;
+    /// Links of every probe of level l to its parents (trilinear corners in its parent entry, parent_entry).
+    fn link(&mut self, l: usize) {
+        let (nls, anchor) = (self.boxes.nls, self.boxes.anchor);
+        let po = &self.pools[l];
+        let any = (l..self.entries.len()).step_by(nls).any(|e| parent_entry(e, nls, self.entries.len()).is_some());
+        let links = if any { (0..po.cap()).into_par_iter().map(|k| po.link(k, anchor, &self.entries, nls)).collect() } else { vec![] };
+        self.pools[l].links = links;
     }
 
     /// Moves entry e's window to the camera if it is more than its lag off centre: frees the slots of the cells that leave
@@ -1380,7 +1453,7 @@ impl RingSet {
             let slots: Vec<usize> = en.known.chunks[&key].cells.iter().filter(|w| !within(w.0, want, dims)).filter_map(|w| usize::try_from(en.slot_at(w.0)).ok()).collect();
             for k in slots {
                 self.room(0, io).await;
-                self.free_slot(e, k);
+                self.free_slot(e % self.boxes.nls, k);
             }
             self.entries[e].known.crop(key, want, dims);
         }
@@ -1394,7 +1467,8 @@ impl RingSet {
         let en = &mut self.entries[e];
         en.org = want;
         en.moved = true;
-        en.owed |= en.short;
+        let po = &mut self.pools[e % self.boxes.nls];
+        po.owed |= po.short;
         for key in window_chunks(want, dims) {
             io.pace.tick().await;
             if !chunk_within(key, old, dims) && near_block(sdf, &grid, IVec3::from_array(key) * CHUNK, CHUNK) {
@@ -1431,7 +1505,7 @@ impl RingSet {
     /// what is left is found again from there.
     async fn track<S: Surface + ?Sized>(&mut self, sdf: &S, cam: Vec3, view: Option<View>, io: &mut Io) -> bool {
         use std::cmp::Reverse;
-        io.cam = cam;
+        (io.cam, io.view) = (cam, view);
         let order = self.order.clone();
         let alone = ROUND_CHUNKS[!(io.publishes() || io.pace.sliced()) as usize];
         let mut opened = 0;
@@ -1445,8 +1519,9 @@ impl RingSet {
                     break;
                 }
                 self.move_window(sdf, e, cam, io).await;
-                if self.entries[e].owed || view.is_some_and(|v| self.behind(e, v) >= REFIT_CELLS) {
-                    self.fit(e, view.or(self.entries[e].last), io).await;
+                // (once all of its level's windows have moved)
+                if e < self.nls && (self.pools[e].owed || view.is_some_and(|v| self.behind(e, v) >= REFIT_CELLS)) {
+                    self.fit(e, view.or(self.pools[e].last), io).await;
                 }
                 self.flush(io).await;
                 for &key in self.entries[e].pending.chunks.keys() {
@@ -1458,9 +1533,9 @@ impl RingSet {
             // cells that had no free slot take those of worse ones, once the class they were snapped in is done
             let next = todo.peek().map(|Reverse((t, ..))| t.class);
             if next.map_or(io.flight.is_empty(), |n| n != class) {
-                for &e in &order[..opened] {
-                    if self.entries[e].owed {
-                        self.fit(e, view.or(self.entries[e].last), io).await;
+                for l in (0..self.pools.len()).rev() {
+                    if self.pools[l].owed {
+                        self.fit(l, view.or(self.pools[l].last), io).await;
                     }
                 }
                 self.flush(io).await;
@@ -1599,11 +1674,13 @@ impl RingSet {
 
     /// Entry e takes in snapped cells: a slot for each, while there are free ones.
     async fn take_in(&mut self, e: usize, found: Vec<(IVec3, Vec3, Vec3)>, io: &mut Io) {
-        let px = io.probe_texels(e);
+        let (l, px) = (e % self.nls, io.probe_texels(e));
         self.entries[e].known.extend(found.iter().copied());
         for w in found {
-            if self.entries[e].n_free == 0 {
-                self.entries[e].owed = true;
+            let po = &mut self.pools[l];
+            // (with more cells than slots, a free one may be another's)
+            po.owed |= po.short || po.n_free == 0;
+            if po.n_free == 0 {
                 continue;
             }
             io.pace.tick().await;
@@ -1615,26 +1692,25 @@ impl RingSet {
     /// The bytes this state takes, about: what the job holds beside the geometry.
     fn bytes(&self) -> usize {
         use std::mem::size_of;
+        let slot = 2 * size_of::<Vec3>() + size_of::<Option<(u32, IVec3)>>() + 4 + size_of::<Option<(u32, IVec3, Vec3, Vec3)>>() + 2 + 12;
+        let pool = |po: &Pool| po.cap() * slot + po.links.len() * size_of::<ParentLink>();
         let entry = |en: &Entry| {
-            let slot = 2 * size_of::<Vec3>() + size_of::<Option<IVec3>>() + 4 + size_of::<Option<(IVec3, Vec3, Vec3)>>() + 2 + 12;
             en.slot_of.len() * 4
-                + en.kids.first.len() * 4
-                + en.cap() * slot
-                + en.links.len() * size_of::<ParentLink>()
+                + en.kids.len() * 4
                 + en.known.chunks.values().map(|c| size_of::<Chunk>() + c.cells.capacity() * size_of::<(IVec3, Vec3, Vec3)>()).sum::<usize>()
         };
-        self.entries.iter().map(entry).sum()
+        self.entries.iter().map(entry).sum::<usize>() + self.pools.iter().map(pool).sum::<usize>()
     }
 
-    /// Entry e as a snapper level (slots as probes, the toroidal index as the grid index).
+    /// Entry e as a snapper level: the toroidal index as the grid index, its probes in its level's pool.
     pub fn level(&self, e: usize) -> crate::snapper::Level {
         let en = &self.entries[e];
         crate::snapper::Level {
             s: en.s,
             dims: en.dims.to_array().map(|d| d as usize),
             index: en.slot_of.clone(),
-            pos: en.pos.clone(),
-            nrm: en.nrm.clone(),
+            pos: vec![],
+            nrm: vec![],
             min: self.min(e),
         }
     }
@@ -1676,6 +1752,7 @@ struct Io {
     closed: bool,
     /// the request being served: its camera, whether a frame waits for it, and the most texels its updates' probes have
     cam: Vec3,
+    view: Option<View>,
     waits: bool,
     texels: u64,
     /// whether the rings are to stay as they stand (`RingSet::place`)
@@ -1701,6 +1778,7 @@ impl Io {
             newer: None,
             closed: false,
             cam: Vec3::ZERO,
+            view: None,
             waits: false,
             texels: u64::MAX,
             enough: None,
@@ -1920,6 +1998,17 @@ pub fn parent_entry(e: usize, nls: usize, n: usize) -> Option<usize> {
     (p < n).then_some(p)
 }
 
+/// The runs a frame's cascade updates come in (cascade.wgsl), each by an entry of its: a level's entries together, but the
+/// stacks' tops, each of which merges into the next, one by one. A run's parents are in a later one.
+pub fn runs(nls: usize, stacks: usize) -> Vec<usize> {
+    (0..nls - 1).chain((0..stacks).map(|j| (j + 1) * nls - 1)).collect()
+}
+
+/// Entry e's place in `runs`.
+pub fn run_of(e: usize, nls: usize) -> usize {
+    if e % nls + 1 < nls { e % nls } else { nls - 1 + e / nls }
+}
+
 /// RingSet::sized: the K whose bytes would be 0.97 of the most allowed, from K k1 with bytes `o` over it, the bytes
 /// growing as K^p (p measured from the `last` such pair)
 fn shrink(last: &mut Option<(f32, f32)>, p: &mut f32, k1: f32, o: f32) -> f32 {
@@ -1997,49 +2086,79 @@ mod tests {
         View { eye, fw, rt, up: rt.cross(fw), tan_h: 0.5, aspect: 1.6 }
     }
 
-    /// The cells that have a slot.
-    fn cells(e: &Entry) -> Vec<[i32; 3]> {
-        let mut v: Vec<[i32; 3]> = e.cell_of.iter().flatten().map(|c| c.to_array()).collect();
+    /// Entry e's cells that have a slot.
+    fn cells(rs: &RingSet, e: usize) -> Vec<[i32; 3]> {
+        let mut v: Vec<[i32; 3]> = rs.pools[e % rs.nls].cell_of.iter().flatten().filter(|c| c.0 as usize == e).map(|c| c.1.to_array()).collect();
         v.sort();
         v
     }
 
     /// Each chunk's count of cells with a slot, and the cells' count, are what they count.
     fn check_counts(rs: &RingSet) {
-        for en in &rs.entries {
+        for (e, en) in rs.entries.iter().enumerate() {
             assert_eq!(en.known.n, en.known.chunks.values().map(|c| c.cells.len()).sum::<usize>());
             assert!(en.known.chunks.values().all(|c| c.held == c.cells.iter().filter(|w| en.slot_at(w.0) >= 0).count()));
-            assert_eq!(en.count(), en.known.chunks.values().map(|c| c.held).sum::<usize>());
+            assert_eq!(cells(rs, e).len(), en.known.chunks.values().map(|c| c.held).sum::<usize>());
         }
+        assert!(rs.pools.iter().all(|p| p.count() == p.cell_of.iter().flatten().count()));
     }
 
-    /// What the frame holds of the rings: per entry its window's origin, its slots (position, normal), index and links.
+    /// What the frame holds of the rings: per entry its window's origin and index, per level its slots (position, normal) and
+    /// links.
     #[derive(PartialEq, Clone)]
-    struct Mirror(Vec<(Vec3, Vec<(Vec3, Vec3)>, Vec<i32>, Vec<ParentLink>)>);
+    struct Mirror {
+        entries: Vec<(Vec3, Vec<i32>)>,
+        pools: Vec<(Vec<(Vec3, Vec3)>, Vec<ParentLink>)>,
+    }
 
     impl Mirror {
         fn of(rs: &RingSet) -> Self {
-            Mirror((0..rs.entries.len()).map(|e| (rs.min(e), rs.entries[e].pos.iter().copied().zip(rs.entries[e].nrm.iter().copied()).collect(), rs.entries[e].slot_of.clone(), rs.entries[e].links.clone())).collect())
+            Mirror {
+                entries: rs.entries.iter().enumerate().map(|(e, en)| (rs.min(e), en.slot_of.clone())).collect(),
+                pools: rs.pools.iter().map(|p| (p.pos.iter().copied().zip(p.nrm.iter().copied()).collect(), p.links.clone())).collect(),
+            }
         }
         fn apply(&mut self, u: &RingUpdate) {
             for en in &u.entries {
-                let c = &mut self.0[en.e];
+                let c = &mut self.entries[en.e];
                 c.0 = en.min;
-                en.slots.iter().for_each(|&(k, p, n)| c.1[k as usize] = (p, n));
-                en.cells.iter().for_each(|&(t, k)| c.2[t as usize] = k);
-                en.links.iter().for_each(|&(k, l)| c.3[k as usize] = l);
+                en.cells.iter().for_each(|&(t, k)| c.1[t as usize] = k);
+            }
+            for p in &u.pools {
+                let c = &mut self.pools[p.l];
+                p.slots.iter().for_each(|&(k, _, p, n)| c.0[k as usize] = (p, n));
+                p.links.iter().for_each(|&(k, l)| c.1[k as usize] = l);
             }
             self.check();
         }
-        /// Every slot with a probe is indexed once, no other is, and links lead only to slots with probes.
+        /// Entry e's slots.
+        fn slots(&self, e: usize) -> impl Iterator<Item = usize> {
+            self.entries[e].1.iter().filter_map(|&k| usize::try_from(k).ok())
+        }
+        /// Every slot with a probe is indexed once, no other is, and links lead only to the parent entry's slots.
         fn check(&self) {
-            for (e, (_, slots, index, links)) in self.0.iter().enumerate() {
-                let mut seen = vec![0; slots.len()];
-                index.iter().filter(|&&k| k >= 0).for_each(|&k| seen[k as usize] += 1);
-                assert!(slots.iter().zip(&seen).all(|(s, &n)| n == (s.0 != FAR) as i32), "entry {e}: index and slots disagree");
-                let Some(p) = parent_entry(e, 3, self.0.len()) else { continue };
-                assert!(links.iter().flat_map(|l| l.idx).all(|i| i < 0 || self.0[p].1[i as usize].0 != FAR), "entry {e}: a link to a free slot");
+            let (n, nls) = (self.entries.len(), self.pools.len());
+            let mut of: Vec<Vec<Option<usize>>> = self.pools.iter().map(|p| vec![None; p.0.len()]).collect();
+            for e in 0..n {
+                self.slots(e).for_each(|k| assert_eq!(of[e % nls][k].replace(e), None, "entry {e}: slot {k} is indexed twice"));
             }
+            for (l, (slots, links)) in self.pools.iter().enumerate() {
+                for (k, s) in slots.iter().enumerate() {
+                    assert_eq!(s.0 != FAR, of[l][k].is_some(), "level {l}: index and slot {k} disagree");
+                    let up = of[l][k].and_then(|e| parent_entry(e, nls, n));
+                    assert!(links.get(k).is_none_or(|l| l.idx.iter().all(|&i| i < 0 || up.is_some_and(|p| of[p % nls][i as usize] == Some(p)))), "level {l} slot {k}: a link to another's slot");
+                }
+            }
+        }
+        /// Per entry the positions of its probes, whatever their slots.
+        fn probes(&self) -> Vec<Vec<[u32; 3]>> {
+            (0..self.entries.len())
+                .map(|e| {
+                    let mut v: Vec<_> = self.slots(e).map(|k| self.pools[e % self.pools.len()].0[k].0.to_array().map(f32::to_bits)).collect();
+                    v.sort();
+                    v
+                })
+                .collect()
         }
     }
 
@@ -2069,11 +2188,26 @@ mod tests {
         let n = rs.entries.len();
         assert!(rs.entries[n - 1].s > 4.0 * bounds.size.y);
         for (e, en) in rs.entries.iter().enumerate() {
-            assert!(en.count() > 0, "entry {e} (spacing {}) has no probe", en.s);
+            assert!(!cells(&rs, e).is_empty(), "entry {e} (spacing {}) has no probe", en.s);
             if parent_entry(e, rs.nls, n).is_some() {
-                let lone = en.cell_of.iter().zip(&en.links).filter(|(a, l)| a.is_some() && l.idx.iter().all(|&i| i < 0)).count();
+                let po = &rs.pools[e % rs.nls];
+                let lone = po.cell_of.iter().zip(&po.links).filter(|(a, l)| a.is_some_and(|a| a.0 as usize == e) && l.idx.iter().all(|&i| i < 0)).count();
                 assert_eq!(lone, 0, "entry {e} (spacing {}): probes without a parent", en.s);
             }
+        }
+    }
+
+    /// Every entry is in one run, its parents in a later one, and no two entries of a run merge.
+    #[test]
+    fn runs_come_after_their_parents() {
+        let (nls, stacks) = (5, 3);
+        let runs = runs(nls, stacks);
+        assert_eq!(runs.len(), nls - 1 + stacks);
+        for e in 0..nls * stacks {
+            let i = run_of(e, nls);
+            assert_eq!(runs[i] % nls, e % nls);
+            assert!(e % nls + 1 < nls || runs[i] == e);
+            assert!(parent_entry(e, nls, nls * stacks).is_none_or(|p| run_of(p, nls) > i));
         }
     }
 
@@ -2137,7 +2271,7 @@ mod tests {
             assert!(sizes(bad).is_none());
         }
         let got = blake3::hash(&bytes).to_hex()[..16].to_string();
-        assert_eq!(got, "e6077ebfd8e33b43", "the search's result changed: change SIZES and this hash to {got}");
+        assert_eq!(got, "309caabb5b0fe0dd", "the search's result changed: change SIZES and this hash to {got}");
 
         let g = blake3::hash(b"geometry");
         let name = |g, b: &Bounds, c: &ProbeConfig, k, cam, most| RingSet::sizes_name(g, b, c, cam, k, most).finish();
@@ -2206,14 +2340,9 @@ mod tests {
         track(&mut rs, &*sdf, to, None);
         let fresh = RingSet::new(&*sdf, &bounds, &cfg, to, 32.0, None);
         assert!(rs.stacks() > 1);
-        for (a, b) in rs.entries.iter().zip(&fresh.entries) {
-            assert_eq!(a.org, b.org);
-            let set = |e: &Entry| {
-                let mut v: Vec<[i32; 3]> = e.cell_of.iter().flatten().map(|c| c.to_array()).collect();
-                v.sort();
-                v
-            };
-            assert_eq!(set(a), set(b));
+        for e in 0..rs.entries.len() {
+            assert_eq!(rs.entries[e].org, fresh.entries[e].org);
+            assert_eq!(cells(&rs, e), cells(&fresh, e));
         }
     }
 
@@ -2235,48 +2364,103 @@ mod tests {
         track(&mut rs, &*sdf, v1.eye, Some(v1));
         check_counts(&rs);
         // the links kept up slot by slot match a full relink
-        let kept: Vec<Vec<ParentLink>> = rs.entries.iter().map(|e| e.links.clone()).collect();
-        for e in 0..rs.entries.len() {
-            rs.link(e);
-            let same = kept[e].len() == rs.entries[e].links.len()
-                && kept[e] == rs.entries[e].links;
-            assert!(same, "entry {e}: incremental links differ from a full relink");
+        for l in 0..rs.pools.len() {
+            let kept = rs.pools[l].links.clone();
+            rs.link(l);
+            assert!(kept == rs.pools[l].links, "level {l}: incremental links differ from a full relink");
         }
         let fresh = RingSet::new(&*sdf, &bounds, &cfg, v1.eye, 32.0, None);
-        for (a, b) in rs.entries.iter().zip(&fresh.entries) {
-            assert_eq!(cells(a), cells(b));
+        for e in 0..rs.entries.len() {
+            assert_eq!(cells(&rs, e), cells(&fresh, e));
         }
     }
 
-    /// An entry with fewer slots than cells gives them to the cells in view, and as it turns takes them from those
-    /// farthest outside the view: a cell in view waits only where every slot is held in view.
-    #[test]
-    fn a_full_entry_serves_the_view_first() {
-        let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| p.y - 0.3);
+    /// Rings on a floor whose finest level has slots for this part of its cells around `v`.
+    fn short_rings(sdf: &crate::snapper::SdfFn, v: View, part: f32) -> RingSet {
         let bounds = Bounds { min: Vec3::ZERO, size: Vec3::new(40.0, 4.0, 40.0) };
         let cfg = ProbeConfig { s0: 0.25, levels: 3, ..Default::default() };
-        let v0 = looking(Vec3::new(20.0, 1.0, 20.0), Vec3::X);
-        let whole = RingSet::new(&*sdf, &bounds, &cfg, v0.eye, 32.0, None);
-        let n = whole.entries[0].count();
-        let caps: Vec<u32> = whole.entries.iter().enumerate().map(|(e, en)| if e == 0 { n / 2 } else { en.cap() } as u32).collect();
         let none = async || ();
-        let mut rs = bevy::tasks::block_on(async {
-            let mut rs = RingSet::build(&*sdf, &bounds, &cfg, v0.eye, 32.0, Slots::Known(&caps), &none).await;
-            rs.open(&*sdf, &none).await;
-            rs.place(&*sdf, v0.eye, Some(v0), FirstProbes::default(), || false, &none).await;
+        let whole = RingSet::new(sdf, &bounds, &cfg, v.eye, 32.0, None);
+        let caps: Vec<u32> = whole.pools.iter().enumerate().map(|(l, p)| if l == 0 { (p.count() as f32 * part) as u32 } else { p.cap() as u32 }).collect();
+        bevy::tasks::block_on(async {
+            let mut rs = RingSet::build(sdf, &bounds, &cfg, v.eye, 32.0, Slots::Known(&caps), &none).await;
+            rs.open(sdf, &none).await;
+            rs.place(sdf, v.eye, Some(v), FirstProbes::default(), || false, &none).await;
             rs
-        });
+        })
+    }
+
+    /// A level with fewer slots than cells keeps them in use and gives them to the cells ranked first: every one of the last
+    /// stack, then what is in view, and of the rest what is closest to it. A cell in view takes its slot from one out of it.
+    #[test]
+    fn a_full_level_serves_the_view_first() {
+        let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| p.y - 0.3);
+        let v0 = looking(Vec3::new(20.0, 1.0, 20.0), Vec3::X);
+        let mut rs = short_rings(&*sdf, v0, 0.7);
+        assert!(rs.stacks() > 1);
         for fw in [Vec3::X, Vec3::Z, Vec3::new(-1.0, 0.0, 0.2), Vec3::X] {
             let v = looking(v0.eye, fw);
             track(&mut rs, &*sdf, v.eye, Some(v));
             check_counts(&rs);
-            let en = &rs.entries[0];
-            assert_eq!(en.count(), n / 2, "the slots stay in use");
-            type Cell = (IVec3, Vec3, Vec3);
-            let (held, out): (Vec<&Cell>, Vec<&Cell>) = en.known.chunks.values().flat_map(|c| &c.cells).partition(|w| en.slot_at(w.0) >= 0);
-            let last = held.iter().map(|w| rank(Some(v), w.1)).max_by(|a, b| rank_cmp(*a, *b)).unwrap();
-            assert!(out.iter().all(|w| rank_cmp(rank(Some(v), w.1), last) != std::cmp::Ordering::Less));
-            assert!(last.0 > 0.0 && out.iter().all(|w| v.outside(w.1) > 0.0), "every cell in view has a slot");
+            assert_eq!(rs.pools[0].n_free, 0, "the slots stay in use");
+            let all = || (0..rs.stacks()).map(|j| j * rs.nls).flat_map(|e| rs.entries[e].known.chunks.values().flat_map(|c| &c.cells).map(move |w| (e, w.0)));
+            let (held, out): (Vec<_>, Vec<_>) = all().partition(|w| rs.entries[w.0].slot_at(w.1) >= 0);
+            let rank = |w: &(usize, IVec3)| rs.rank(w.0, w.1, v.eye, Some(v));
+            let last = held.iter().map(rank).max().unwrap();
+            assert!(!out.is_empty() && out.iter().all(|w| rank(w) > last));
+            assert!(last.out > 0.0, "every cell in view has a slot");
+            assert!(out.iter().all(|w| w.0 / rs.nls + 1 < rs.stacks()), "the last stack keeps its probes");
+        }
+    }
+
+    /// Which cells have a slot depends on the camera and its view alone, not on the way there.
+    #[test]
+    fn every_way_there_ends_with_the_same_probes() {
+        let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| p.y - 0.3);
+        let end = looking(Vec3::new(20.0, 0.8, 20.0), Vec3::new(1.0, 0.0, 0.3));
+        let (high, corner) = (looking(Vec3::new(20.0, 30.0, 20.0), Vec3::new(0.1, -1.0, 0.0)), looking(Vec3::new(3.0, 1.0, 36.0), Vec3::NEG_Z));
+        // (each way's last step is a jump, so that every window centres on the camera)
+        let ways = [vec![high, end], vec![corner, looking(end.eye, Vec3::NEG_X), high, end], vec![looking(end.eye, Vec3::Z), corner, end]];
+        for part in [0.3, 0.7] {
+            let ends = ways.clone().map(|way| {
+                let mut rs = short_rings(&*sdf, end, part);
+                way.into_iter().for_each(|v| track(&mut rs, &*sdf, v.eye, Some(v)));
+                assert!(rs.pools[0].short, "a level short of slots");
+                (Mirror::of(&rs).probes(), rs.reach)
+            });
+            assert!(ends[0] == ends[1] && ends[0] == ends[2], "with slots for {part}");
+        }
+    }
+
+    /// However few the slots, what is in view is read from a stack whose every level has its probe there.
+    #[test]
+    fn a_point_in_view_reads_a_stack_with_probes() {
+        let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| p.y - 0.3);
+        let v0 = looking(Vec3::new(20.0, 1.0, 20.0), Vec3::X);
+        for part in [0.1, 0.3, 0.7] {
+            let mut rs = short_rings(&*sdf, v0, part);
+            for v in [v0, looking(Vec3::new(20.5, 1.0, 20.0), Vec3::Z), looking(Vec3::new(9.0, 3.0, 30.0), Vec3::new(0.5, -0.6, -1.0))] {
+                track(&mut rs, &*sdf, v.eye, Some(v));
+                let mut used = vec![0; rs.stacks()];
+                for i in 0..80 * 80 {
+                    let p = Vec3::new(0.25 + (i % 80) as f32 * 0.5, 0.3, 0.25 + (i / 80) as f32 * 0.5);
+                    if v.outside(p) > 0.0 {
+                        continue;
+                    }
+                    let inside = |j: &usize| {
+                        let (lo, hi, _) = rs.sel_box(*j, v.eye);
+                        (p - lo).min(hi - p).min_element() > 0.0
+                    };
+                    let j = (0..rs.stacks()).find(inside).unwrap();
+                    used[j] += 1;
+                    for e in j * rs.nls..(j + 1) * rs.nls {
+                        let a = ((p - rs.anchor) / rs.entries[e].s).floor().as_ivec3();
+                        let known = rs.entries[e].known.chunks.get(&Known::key(a)).is_some_and(|c| c.cells.iter().any(|w| w.0 == a));
+                        assert!(!known || rs.entries[e].slot_at(a) >= 0, "with slots for {part}: {p} reads entry {e}, which has no probe there");
+                    }
+                }
+                assert!(used.iter().sum::<usize>() > 0);
+            }
         }
     }
 
@@ -2294,14 +2478,14 @@ mod tests {
         let mut job = RingJob::on(Job::sliced(), rs, Geometry::field(sdf), vec![], None);
         let mut back = 0;
         for v in [looking(v0.eye + 1.5 * Vec3::X, Vec3::X), v0] {
-            for en in job.settle(v.eye, Some(v), 1 << 20).iter().flat_map(|u| &u.entries) {
-                for &(k, p, n) in en.slots.iter().filter(|s| s.1 != FAR) {
-                    let was = std::mem::replace(&mut held.0[en.e].1[k as usize], (p, n));
-                    if en.fresh.contains(&(k, true)) {
-                        assert_eq!(was, (p, n), "entry {} slot {k}", en.e);
+            for po in job.settle(v.eye, Some(v), 1 << 20).iter().flat_map(|u| &u.pools) {
+                for &(k, _, p, n) in po.slots.iter().filter(|s| s.2 != FAR) {
+                    let was = std::mem::replace(&mut held.pools[po.l].0[k as usize], (p, n));
+                    if po.fresh.contains(&(k, true)) {
+                        assert_eq!(was, (p, n), "level {} slot {k}", po.l);
                         back += 1;
                     } else {
-                        assert!(en.fresh.contains(&(k, false)), "entry {} slot {k}: a new probe not listed", en.e);
+                        assert!(po.fresh.contains(&(k, false)), "level {} slot {k}: a new probe not listed", po.l);
                     }
                 }
             }
@@ -2333,8 +2517,8 @@ mod tests {
             let mut all = vec![];
             for v in path {
                 for u in job.settle(v.eye, Some(v), limit) {
-                    assert!(u.entries.iter().map(|e| e.slots.len()).sum::<usize>() <= UPDATE_SLOTS);
-                    assert!(u.entries.iter().map(|e| e.fresh.len() as u64 * px[e.e]).sum::<u64>() <= limit);
+                    assert!(u.pools.iter().map(|p| p.slots.len()).sum::<usize>() <= UPDATE_SLOTS);
+                    assert!(u.pools.iter().map(|p| p.fresh.len() as u64 * px[p.l]).sum::<u64>() <= limit);
                     c.apply(&u);
                     all.push(u);
                 }
@@ -2349,10 +2533,7 @@ mod tests {
             track(&mut rs, &*sdf(), v.eye, Some(v));
         }
         // the same probes, whatever their slots
-        let probes = |c: &Mirror| -> Vec<Vec<[u32; 3]>> {
-            c.0.iter().map(|e| { let mut v: Vec<_> = e.1.iter().filter(|s| s.0 != FAR).map(|s| s.0.to_array().map(f32::to_bits)).collect(); v.sort(); v }).collect()
-        };
-        assert!(probes(&ca) == probes(&Mirror::of(&rs)));
+        assert!(ca.probes() == Mirror::of(&rs).probes());
 
         // live: a camera every slice, never waiting for the last one, in slices of no time
         let rs = new();
@@ -2376,7 +2557,7 @@ mod tests {
         assert!(job.settled() && job.take().is_none());
         // every probe the view needs is there, as in place
         let fresh = Mirror::of(&RingSet::new(&*sdf(), &bounds, &cfg, path[3].eye, 32.0, Some(path[3])));
-        for (e, (have, want)) in probes(&c).iter().zip(probes(&fresh)).enumerate() {
+        for (e, (have, want)) in c.probes().iter().zip(fresh.probes()).enumerate() {
             assert!(want.iter().all(|p| have.binary_search(p).is_ok()), "entry {e}");
         }
     }
@@ -2453,12 +2634,12 @@ mod tests {
         // per entry each probe with its parents', whatever their slots
         let probes = |c: &Mirror| -> Vec<Vec<([u32; 3], Vec<([u32; 3], u32)>)>> {
             let at = |p: Vec3| p.to_array().map(f32::to_bits);
-            (0..c.0.len())
+            (0..c.entries.len())
                 .map(|e| {
-                    let mut v: Vec<_> = c.0[e].1.iter().enumerate().filter(|s| s.1.0 != FAR).map(|(k, s)| {
-                        let l = parent_entry(e, 3, c.0.len()).map(|_| c.0[e].3[k]).into_iter().flat_map(|l| l.idx.into_iter().zip(l.w)).filter(|l| l.0 >= 0);
-                        (at(s.0), l.map(|(i, w)| (at(c.0[parent_entry(e, 3, c.0.len()).unwrap()].1[i as usize].0), w.to_bits())).collect())
-                    }).collect();
+                    let (slots, links) = &c.pools[e % 3];
+                    let up = parent_entry(e, 3, c.entries.len()).map(|p| &c.pools[p % 3].0);
+                    let of = |k: usize| up.into_iter().flat_map(move |up| links[k].idx.into_iter().zip(links[k].w).filter(|l| l.0 >= 0).map(move |(i, w)| (at(up[i as usize].0), w.to_bits())));
+                    let mut v: Vec<_> = c.slots(e).map(|k| (at(slots[k].0), of(k).collect())).collect();
                     v.sort();
                     v
                 })

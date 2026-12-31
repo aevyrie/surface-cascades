@@ -3,9 +3,9 @@
 // (the compacted tracer module) doesn't depend on the probe layout. common.wgsl's lvl.a[0] describes the probes with
 // light visibility words (vis_at): every probe.
 struct Entries {
-  a: array<vec4i, 64>,  // (r, radiance address of the first texel, global probe base, probe count)
+  a: array<vec4i, 64>,  // (r, radiance address of the first texel, global probe base, probe count) of its level's probes, which the stacks share
   b: array<vec4i, 64>,  // (window nx, ny, nz, index offset)
-  c: array<vec4f, 64>,  // (spacing, start, end, first slice)
+  c: array<vec4f, 64>,  // (spacing, start, end, its level's first slice)
   d: array<vec4f, 64>,  // window origin
   o: array<vec4i, 64>,  // window offset into the toroidal cell index
   lo: array<vec4i, 64>, hi: array<vec4i, 64>,   // the level's lattice over the scene bounds, in window cells (cell_probe)
@@ -19,8 +19,5 @@ fn cell_off(lv: i32, c: vec3i) -> i32 {
   let w = c + lvx.o[lv].xyz; let t = select(w, w - B.xyz, w >= B.xyz);
   return B.w + t.x + B.x * (t.y + B.y * t.z);
 }
-// Level entry of global probe g.
-fn entry_of(g: i32) -> i32 {
-  for (var e = 0; e < lvl.num.x; e++) { let A = lvx.a[e]; if (g >= A.z && g < A.z + A.w) { return e; } }
-  return 0;
-}
+// Level entry of global probe g: beside its position (g_pn).
+fn entry_of(g: i32) -> i32 { return i32(g_pn[g].w); }
