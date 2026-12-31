@@ -11,7 +11,7 @@
 //! - probe data: 5 `vec4f` per global probe (cosine irradiance, ΣL dω, ΣL d dω = L1 SH); read (previous frame)
 //!   by the cascade passes for bounce light.
 
-use crate::probe_job::{Batch, Dst, Init, InitEntry, Order, Polled, RingEntry, Runner, Trails, merge_marks};
+use crate::probe_job::{Batch, CellIndex, Dst, Init, InitEntry, Order, Polled, PoolData, Runner, Trails, merge_marks};
 use bevy::math::Vec3;
 use crate::gpu_util::*;
 use crate::linker::ParentLink;
@@ -150,7 +150,9 @@ const DYN_HOLD: u32 = 8;
 /// Description of one cascade, also shown in the HUD table.
 #[derive(Clone, Debug)]
 pub struct CascadeInfo {
+    /// its level's probe slots, and whether it counts for them: the stacks share them
     pub n: u32,
+    pub level: bool,
     pub s: f32,
     /// octahedral map resolution (r*r directions)
     pub r: u32,
@@ -162,7 +164,9 @@ pub struct CascadeInfo {
 #[derive(Resource)]
 pub struct SolverInit {
     pub prelude: Prelude,
+    /// per level entry
     pub info: Vec<CascadeInfo>,
+    /// per level its slots: position (w: level entry), normal, parent links
     pub pos: Vec<Vec<[f32; 4]>>,
     pub nrm: Vec<Vec<[f32; 4]>>,
     pub links: Vec<Vec<ParentLink>>,
@@ -203,7 +207,7 @@ pub struct SolverInit {
     /// view-pass profiling switches (`--vskip`): VSKIP bits in lookup.wgsl
     pub vskip: u32,
     pub diag: f32,
-    /// per level entry what slots' irradiance data start with (light.rs; the others: zeros)
+    /// per level what slots' irradiance data start with (light.rs; the others: zeros)
     pub light: Vec<Vec<(u32, crate::light::ProbeData)>>,
     /// the sky map (Scene::sky)
     pub sky: Option<crate::sky::Cube>,
@@ -214,9 +218,9 @@ pub struct SolverInit {
 /// Per level entry (stack j = e / nls, level i = e % nls): stack j is the cascade scaled by 2^j (its base spacing
 /// and interval lengths), so every stack has the angular resolutions of the plain cascade (r = 4·2^i). A stack's top
 /// level merges into the next stack's top (rings::parent_entry); the last stack's top traces to the scene diagonal.
-pub fn cascade_info(scene: &Scene, levels: &[Level], nls: usize) -> Vec<CascadeInfo> {
+pub fn cascade_info(scene: &Scene, levels: &[Level], slots: &[usize]) -> Vec<CascadeInfo> {
     let max_ray = scene.probes.max_ray.unwrap_or(scene.bounds.size.length());
-    let nl = levels.len();
+    let (nl, nls) = (levels.len(), slots.len());
     levels
         .iter()
         .enumerate()
@@ -225,7 +229,8 @@ pub fn cascade_info(scene: &Scene, levels: &[Level], nls: usize) -> Vec<CascadeI
             let l0 = scene.probes.l0.unwrap_or(levels[0].s * 1.92) * 2f32.powi(j as i32);
             let p = 2f32.powi(i as i32);
             CascadeInfo {
-                n: lv.n() as u32,
+                n: slots[i] as u32,
+                level: j == 0,
                 s: lv.s,
                 r: 4 * (1 << i),
                 start: l0 * (p - 1.0),
@@ -241,16 +246,18 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet,
     let levels: Vec<Level> = (0..rings.entries.len()).map(|e| rings.level(e)).collect();
     let levels = &levels;
     let nls = rings.nls;
+    // (a free slot: the level's entry of the first stack)
+    let entry = |l: usize, k: usize| rings.pools[l].cell(k).map_or(l, |c| c.0) as f32;
     SolverInit {
         prelude,
-        info: cascade_info(scene, levels, nls),
+        info: cascade_info(scene, levels, &rings.pools.iter().map(|p| p.cap()).collect::<Vec<_>>()),
         nls,
         cam: scene.camera.eye.unwrap_or(scene.camera.target).to_array(),
         mins: levels.iter().map(|l| l.min.to_array()).collect(),
         torus: rings.entries.iter().map(|e| e.torus().to_array()).collect(),
-        links: rings.entries.iter().map(|e| e.links.clone()).collect(),
-        pos: levels.iter().map(|l| l.pos.iter().map(|p| v4(p, 1.0)).collect()).collect(),
-        nrm: levels.iter().map(|l| l.nrm.iter().map(|n| v4(n, 0.0)).collect()).collect(),
+        links: rings.pools.iter().map(|p| p.links.clone()).collect(),
+        pos: rings.pools.iter().enumerate().map(|(l, po)| po.pos.iter().enumerate().map(|(k, p)| v4(p, entry(l, k))).collect()).collect(),
+        nrm: rings.pools.iter().map(|l| l.nrm.iter().map(|n| v4(n, 0.0)).collect()).collect(),
         index: levels.iter().map(|l| l.index.clone()).collect(),
         dims: levels.iter().map(|l| l.dims.map(|d| d as i32)).collect(),
         bounds: (scene.bounds.min.to_array(), (scene.bounds.min + scene.bounds.size).to_array()),
@@ -287,14 +294,15 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet,
 /// (common.wgsl g_need). Each must fit one storage binding of the device (main.rs sizes the rings to it).
 pub fn ring_binding_bytes(rings: &crate::rings::RingSet) -> [(&'static str, u64); 3] {
     let (mut rad, mut near, mut need) = (0u64, 0u64, MV_MARK_WORDS as u64);
-    for (e, en) in rings.entries.iter().enumerate() {
-        let (n, r) = (en.cap() as u64, 4u32 << (e % rings.nls));
+    for (l, po) in rings.pools.iter().enumerate() {
+        let (n, r) = (po.cap() as u64, 4u32 << l);
         rad += n * (r * r) as u64 * 8;
-        if e % rings.nls != 0 {
+        if l != 0 {
             near += n * 64 * 16;
         }
-        need += (4 + VIS_WORDS as u64) * n + 4 * n * crate::lod::units_per_probe(r) as u64 + en.slot_of.len() as u64;
+        need += (4 + VIS_WORDS as u64) * n + 4 * n * crate::lod::units_per_probe(r) as u64;
     }
+    need += rings.entries.iter().map(|e| e.slot_of.len() as u64).sum::<u64>();
     [("probe radiance", rad), ("near field", near), ("probe need + cell index", 4 * need)]
 }
 
@@ -328,11 +336,11 @@ struct LevelsUniform {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct EntriesUniform {
-    /// (r, radiance base texel, global probe base, slots)
+    /// (r, radiance base texel, global probe base, slots): its level's, which the stacks share
     a: [[i32; 4]; MAXLV],
     /// (window nx, ny, nz, index offset)
     b: [[i32; 4]; MAXLV],
-    /// (spacing, start, end, first slice)
+    /// (spacing, start, end, its level's first slice)
     c: [[f32; 4]; MAXLV],
     /// window origin
     d: [[f32; 4]; MAXLV],
@@ -360,8 +368,8 @@ struct CascUniform {
     list: [u32; 4],
 }
 
-/// The frame's cascade updates (cascade.wgsl `Wave`): segments over whole workgroups, by dependency wave, each a level
-/// entry's slices, sub-units, directions or wake list (every probe in a full update).
+/// The frame's cascade updates (cascade.wgsl `Wave`): segments over whole workgroups, parents first, each a run's
+/// slices, sub-units, directions or wake list (every probe in a full update).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct WaveUniform {
@@ -504,16 +512,16 @@ enum Plan {
 const WAKE_SLOTS: u32 = crate::lod::LATENCY + 1;
 
 /// The wake lists' layout in words, in the LOD work buffer after the work list (from `at`; one buffer, as the cascade
-/// pass's storage bindings are at the limit): per slot `hdr` counters (one per level entry, the irradiance and
-/// near-field probes), then from `at + lists` per slot `stride` words of lists (the slices from each entry's first
-/// slice, `n_units` in all, then the irradiance and the near-field probes, `n_total` each).
+/// pass's storage bindings are at the limit): per slot `hdr` counters (one per run (rings.rs `runs`; at most the level entries), the irradiance and
+/// near-field probes), then from `at + lists` per slot `stride` words of lists (the runs' slices, `slices` in
+/// all, cascade.wgsl run_list, then the irradiance and the near-field probes, `n_total` each).
 #[derive(Clone, Copy)]
 struct WakeLayout {
     at: u32,
     hdr: u32,
     lists: u32,
     stride: u32,
-    n_units: u32,
+    slices: u32,
     n_total: u32,
     nl: u32,
 }
@@ -612,9 +620,9 @@ pub struct Solver {
     /// it has small glowing solids (scenes/emitters.rs): the near trace adds their light (view.wgsl near_emit_main)
     pub emitters: bool,
     pub cascades: Vec<CascadeGpu>,
-    /// dependency waves (their level entries), top-down, and this frame's chunks of workgroups: the dispatches (first
-    /// workgroup, workgroups) of each, all of it and then its part of each wave
-    waves: Vec<Vec<usize>>,
+    /// the runs (rings.rs `runs`), and this frame's chunks of workgroups: the dispatches (first workgroup, workgroups) of
+    /// each, all of it and then its part of each run, the last run first
+    runs: Vec<usize>,
     chunks: Vec<Vec<(u32, u32)>>,
     /// the segments (cascade.wgsl `Wave`), and the dispatches (`Disp`, in the order of `chunks`), `disp_stride` bytes
     /// apart, a dynamic offset of `wave_bg`, at most `disp_max` of them
@@ -743,14 +751,14 @@ pub struct Solver {
     turns: Turns,
     /// the newest of the LOD frames' numbers read back
     newest: u32,
-    /// global index of each level's first probe
+    /// per level entry its level's first global probe
     pub bases: Vec<u32>,
     plan: Plan,
     /// the last `prepare`'s CPU sections (ms)
     pub cpu_ms: Vec<(&'static str, f64)>,
     /// frame-uniform LOD fields for this frame: (camera, R), (on, band, hit c0, -)
     pub lod_u: [[f32; 4]; 2],
-    /// per level (total, active, updated) of the last update (HUD)
+    /// per run (total, active, updated) of the last update (HUD)
     pub lod_stats: Vec<[u32; 3]>,
     n_total: u32,
     pub grid: ([i32; 3], [f32; 3], f32),
@@ -843,38 +851,36 @@ impl Solver {
         let near_layout = layout(device, "near group1", &[uniform_entry(0), storage_entry(1, false), storage_entry(2, false), dyn_uniform_entry(3, DISP_BYTES)]);
         let dummy = storage_zeroed(device, "dummy", 64);
 
-        // All level entries concatenated: global probe index = base[e] + slot, every stack's level 0 first (the base
-        // probes: light visibility, irradiance), then the other entries; radiance texel = rad_base[e] + k*r*r + y*r + x.
+        // The levels' slots, one level after the other: global probe index = the level's base + slot, level 0 first (the
+        // base probes: light visibility, irradiance); radiance texel = the level's base + k*r*r + y*r + x.
         let nl = init.info.len();
         let nls = init.nls;
         assert!(nl <= MAXLV, "at most {MAXLV} level entries");
         let rings: crate::rings::RingSet = init.ring_set.lock().unwrap().take().expect("solver built once per init");
         let mut lu = LevelsUniform::zeroed();
         let mut lx = EntriesUniform::zeroed();
-        let order: Vec<usize> = (0..nl).filter(|e| e % nls == 0).chain((0..nl).filter(|e| e % nls != 0)).collect();
         let (mut base, mut rad_base, mut idx_off, mut ubase) = (0i32, 0i64, 0i32, 0u32);
-        let mut n_base = 0i32;
+        let n_base = init.info[0].n as i32;
         let mut index_all: Vec<i32> = Vec::new();
         let mut pos_all: Vec<[f32; 4]> = Vec::new();
         let mut nrm_all: Vec<[f32; 4]> = Vec::new();
-        for &i in &order {
-            let c = &init.info[i];
-            lx.a[i] = [c.r as i32, rad_base as i32, base, c.n as i32];
+        for (i, c) in init.info[..nls].iter().enumerate() {
+            for e in (i..nl).step_by(nls) {
+                lx.a[e] = [c.r as i32, rad_base as i32, base, c.n as i32];
+                lx.c[e][3] = ubase as f32;
+            }
             pos_all.extend_from_slice(&init.pos[i]);
             nrm_all.extend_from_slice(&init.nrm[i]);
             base += c.n as i32;
             rad_base += c.n as i64 * (c.r * c.r) as i64;
-            if i % nls == 0 {
-                n_base = base;
-            }
+            ubase += c.n * crate::lod::units_per_probe(c.r);
         }
         for (i, c) in init.info.iter().enumerate() {
             let d = init.dims[i];
             lx.b[i] = [d[0], d[1], d[2], idx_off];
-            lx.c[i] = [c.s, c.start, c.end, ubase as f32];
+            lx.c[i][..3].copy_from_slice(&[c.s, c.start, c.end]);
             lx.d[i] = [init.mins[i][0], init.mins[i][1], init.mins[i][2], 0.0];
             lx.o[i] = [init.torus[i][0], init.torus[i][1], init.torus[i][2], 0];
-            ubase += c.n * crate::lod::units_per_probe(c.r);
             index_all.extend(init.index[i].iter().map(|&k| if k < 0 { -1 } else { k + lx.a[i][2] }));
             idx_off += init.index[i].len() as i32;
         }
@@ -891,11 +897,11 @@ impl Solver {
         let mb = |t: i64| (t as f64 * 8.0 / 1048576.0 * 10.0).round() / 10.0;
         let ring_bytes = ring_binding_bytes(&rings);
         println!(
-            "probe memory: radiance {} MB, near field {} MB, need + cell index {} MB; radiance per level entry (MB): {:?}",
+            "probe memory: radiance {} MB, near field {} MB, need + cell index {} MB; radiance per level (MB): {:?}",
             mb(rad_base),
             mb((base - n_base) as i64 * 64 * 2),
             mb(ring_bytes[2].1 as i64 / 8),
-            init.info.iter().map(|c| mb(c.n as i64 * (c.r * c.r) as i64)).collect::<Vec<_>>()
+            init.info[..nls].iter().map(|c| mb(c.n as i64 * (c.r * c.r) as i64)).collect::<Vec<_>>()
         );
         for (name, b) in ring_bytes {
             assert!(b <= max_bind, "{name} {} MB over one storage binding ({} MB)", mb(b as i64 / 8), mb(max_bind as i64 / 8));
@@ -951,8 +957,11 @@ impl Solver {
         let wake_lay = {
             let at = (n_units as u64 + rad_base as u64 / crate::lod::SUB_TEXELS as u64 + 10 * n_total as u64 + 16) as u32;
             let hdr = nl as u32 + 2;
-            let stride = n_units + 2 * n_total;
-            WakeLayout { at, hdr, lists: WAKE_SLOTS * hdr, stride, n_units, n_total, nl: nl as u32 }
+            // (the first stack's top level has its list among the levels', the others' follow)
+            let top = &init.info[nls - 1];
+            let slices = n_units + (nl / nls - 1) as u32 * top.n * crate::lod::units_per_probe(top.r);
+            let stride = slices + 2 * n_total;
+            WakeLayout { at, hdr, lists: WAKE_SLOTS * hdr, stride, slices, n_total, nl: nl as u32 }
         };
         // (the slices' claims lie between the wake lists and the scratch; after it the hit list, the seams' and that of their texels)
         let claim0 = wake_lay.at as u64 + wake_lay.len() as u64;
@@ -993,44 +1002,29 @@ impl Solver {
         let near_base = n_base as u32;
         let near_buf = storage_zeroed(device, "near field", ((n_total - near_base) as u64 * 64 * 16).max(64));
 
-        // parent links per global probe (an entry without a parent entry leaves its own zeroed)
+        // parent links per global probe (a level without parents leaves its own zeroed)
         let mut links_all = vec![ParentLink { idx: [-1; 8], w: [0.0; 8] }; n_total as usize];
-        for i in 0..nl {
+        for i in 0..nls {
             if let Some(l) = init.links.get(i).filter(|l| !l.is_empty()) {
-                assert!(l.len() <= init.info[i].n as usize, "entry {i}: more parent links than probe slots");
+                assert!(l.len() <= init.info[i].n as usize, "level {i}: more parent links than probe slots");
                 let b = lx.a[i][2] as usize;
                 links_all[b..b + l.len()].copy_from_slice(l);
             }
         }
         let par = storage_init(device, "parent links", &links_all);
+        let pos_of: Vec<wgpu::Buffer> = init.pos.iter().map(|p| storage_init(device, "level positions", p)).collect();
         let cascades: Vec<CascadeGpu> = (0..nl)
             .map(|i| {
                 let upper = crate::rings::parent_entry(i, nls, nl);
                 let u = CascUniform { lv: i as i32, ulv: upper.unwrap_or(i) as i32, has_upper: upper.is_some() as u32, wg0: 0, list: [0; 4] };
-                CascadeGpu { info: init.info[i].clone(), pos: storage_init(device, &format!("pos{i}"), &init.pos[i]), u }
+                CascadeGpu { info: init.info[i].clone(), pos: pos_of[i % nls].clone(), u }
             })
             .collect();
-        // dependency waves: an entry's wave is the length of its chain of parent entries, so its parent merges
-        // in an earlier wave; the entries of a wave (at most one per stack) merge in one dispatch
-        let depth = |mut e: usize| {
-            let mut d = 0;
-            while let Some(u) = crate::rings::parent_entry(e, nls, nl) {
-                d += 1;
-                e = u;
-            }
-            d
-        };
-        let n_waves = (0..nl).map(depth).max().unwrap_or(0) + 1;
-        let waves: Vec<Vec<usize>> = (0..n_waves)
-            .map(|w| {
-                let entries: Vec<usize> = (0..nl).filter(|&i| depth(i) == w).collect();
-                assert!(entries.len() <= MAXST, "wave {w}: more than {MAXST} level entries");
-                entries
-            })
-            .collect();
-        // the dispatches of a full update, the most a frame has: each chunk's, then its part of each wave
-        let full_groups: u64 = init.info.iter().map(|c| (c.n as u64 * (c.r * c.r) as u64).div_ceil(64) + 3).sum();
-        let disp_max = (full_groups.div_ceil(CHUNK_GROUPS as u64) as usize + 1) * (1 + n_waves);
+        // a run's parents merge before it, in a dispatch of their own: the last run first
+        let runs = crate::rings::runs(nls, nl / nls);
+        // the dispatches of a full update, the most a frame has: each chunk's, then its part of each run
+        let full_groups: u64 = runs.iter().map(|&e| (init.info[e].n as u64 * (init.info[e].r * init.info[e].r) as u64).div_ceil(64) + 3).sum();
+        let disp_max = (full_groups.div_ceil(CHUNK_GROUPS as u64) as usize + 1) * (1 + runs.len());
         let align = device.limits().min_uniform_buffer_offset_alignment as u64;
         let disp_stride = DISP_BYTES.div_ceil(align) * align;
         let uniform = |label, size| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -1136,20 +1130,24 @@ impl Solver {
         );
         let entries = (0..nl)
             .map(|e| {
-                let (base, c) = (lx.a[e][2] as u32, &init.info[e]);
-                let (r, inner) = (c.r, inner_box(&(lx.ring_lo, lx.ring_hi), lx.c[e][0], e, nls));
-                let ring = RingEntry {
-                    pos: init.pos[e].clone(),
-                    nrm: init.nrm[e].clone(),
-                    links: init.links.get(e).cloned().unwrap_or_default(),
-                    index: init.index[e].iter().map(|&k| if k < 0 { -1 } else { k + base as i32 }).collect(),
-                    base,
-                    index_at: need_len as u32 + lx.b[e][3] as u32,
-                    tex: lx.a[e][1] as u32,
+                let (base, c) = (lx.a[e][2], &init.info[e]);
+                let index = CellIndex { cells: init.index[e].iter().map(|&k| if k < 0 { -1 } else { k + base }).collect(), at: need_len as u32 + lx.b[e][3] as u32 };
+                let inner = inner_box(&(lx.ring_lo, lx.ring_hi), lx.c[e][0], e, nls);
+                InitEntry { s: c.s, dims: init.dims[e].map(|d| d.max(1) as usize), start: c.start, end: c.end, min: init.mins[e], inner, index }
+            })
+            .collect();
+        let pools = (0..nls)
+            .map(|l| {
+                let r = init.info[l].r;
+                PoolData {
+                    pos: init.pos[l].clone(),
+                    nrm: init.nrm[l].clone(),
+                    links: init.links[l].clone(),
+                    base: lx.a[l][2] as u32,
+                    tex: lx.a[l][1] as u32,
                     r,
-                    lr: if e % nls == 0 { 0 } else { r.ilog2() },
-                };
-                InitEntry { s: c.s, dims: init.dims[e].map(|d| d.max(1) as usize), start: c.start, end: c.end, min: init.mins[e], inner, ring }
+                    lr: if l == 0 { 0 } else { r.ilog2() },
+                }
             })
             .collect();
 
@@ -1220,7 +1218,7 @@ impl Solver {
         Self {
             prelude,
             cascades,
-            waves,
+            runs,
             chunks: Vec::new(),
             wave_ub,
             wave_bg,
@@ -1293,7 +1291,7 @@ impl Solver {
             age: storage_zeroed(device, "probe age", (n_total as u64 * 4).max(16)),
             age_last: vec![0; n_total as usize],
             age_frame: 1,
-            job: Runner::new(Init { nls, n_total, bases: bases.clone(), emitters: init.lights.still(), entries }),
+            job: Runner::new(Init { n_total, emitters: init.lights.still(), pools, entries }),
             job_frames: 0,
             lists: 1,
             start: false,
@@ -1382,6 +1380,9 @@ impl Solver {
 
     /// Starts the next job, whose lists are for `lists` frames, after `left` more.
     fn start_job(&mut self, lp: &LodParams, left: u32, lists: usize) {
+        if let Some(u) = self.ring_updates.last() {
+            self.boxes.reach = u.reach;
+        }
         let edges = ring_edges(&self.boxes, Vec3::from_array(lp.cam));
         let nls = self.boxes.nls;
         let order = Order {
@@ -1439,7 +1440,7 @@ impl Solver {
         for (dst, at, r) in &b.writes.copies {
             let buf = match *dst {
                 Dst::Pn => &self.pn_buf,
-                Dst::Pos(e) => &self.cascades[e].pos,
+                Dst::Pos(l) => &self.cascades[l].pos,
                 Dst::Index => &self.need,
                 Dst::Links => &self.par,
                 Dst::Irr => &self.irr,
@@ -1482,7 +1483,7 @@ impl Solver {
         let want = lp.on && nl > 1;
         let key = (bounce, light_on);
         let near_base = self.near_base;
-        let full = |s: &Self| s.cascades.iter().map(|c| [c.info.n, c.info.n, c.info.n]).collect::<Vec<_>>();
+        let full = |s: &Self| s.runs.iter().map(|&e| [s.cascades[e].info.n; 3]).collect::<Vec<_>>();
         let is_full = self.turns.is_full(want, key);
         let mut t = bevy::platform::time::Instant::now();
         let mut lap = || (std::mem::replace(&mut t, bevy::platform::time::Instant::now())).elapsed().as_secs_f64() * 1e3;
@@ -1557,7 +1558,7 @@ impl Solver {
         let run = self.at.checked_rem(n);
         let mut w = match run {
             Some(k) => std::mem::take(&mut self.batch.lists[k]),
-            None => crate::lod::LodWork::none(nl),
+            None => crate::lod::LodWork::none(self.runs.len()),
         };
         if again {
             // (its new cells hold their light by now)
@@ -1581,21 +1582,22 @@ impl Solver {
         if let Some(slot) = wake {
             let wl = self.wake_lay;
             let (lists, nl) = (wl.list(slot), wl.nl);
-            let iu = IrrUniform { list: [lists + wl.n_units, wl.n_total, 1, 0], near: [near_base, wl.counter(slot, nl) + 1, 0, 0] };
+            let iu = IrrUniform { list: [lists + wl.slices, wl.n_total, 1, 0], near: [near_base, wl.counter(slot, nl) + 1, 0, 0] };
             uploads.write_buffer(&self.irr_u_wake, 0, bytemuck::bytes_of(&iu));
-            let near_at = lists + wl.n_units + wl.n_total;
+            let near_at = lists + wl.slices + wl.n_total;
             let iu = IrrUniform { list: [near_at, wl.n_total, 1, 0], near: [near_base, wl.counter(slot, nl + 1) + 1, 0, 0] };
             uploads.write_buffer(&self.irr_u_wake_near, 0, bytemuck::bytes_of(&iu));
             uploads.write_buffer(&self.wake_args_u, 0, bytemuck::cast_slice(&[wl.counter(slot, nl), 0, 0, 0]));
         }
         self.need_rb.want = lp.marks;
         uploads.write_buffer(&self.need_bits_u, 4, bytemuck::cast_slice(&[self.newest.saturating_sub(crate::lod::HOLD), self.newest]));
-        self.lod_stats = (0..nl).map(|i| [self.cascades[i].info.n, self.batch.n_act.get(i).copied().unwrap_or(0), w.seg[i].1]).collect();
+        self.lod_stats = self.runs.iter().enumerate().map(|(i, &e)| [self.cascades[e].info.n, self.batch.n_act.get(i).copied().unwrap_or(0), w.seg[i].1]).collect();
         if std::env::var_os("LOD_DEBUG").is_some() {
             eprintln!("LOD texels {} work {} of {} wake {:?} cam {:?} R {r} stats {:?} sub {:?} irr {:?} near {:?}", w.texels, w.work, lp.work, w.wake, cam, self.lod_stats, w.sub.iter().map(|s| s.1).collect::<Vec<_>>(), w.irr, w.near);
         }
         if lp.track_age {
             for (i, (&(o, n), &(od, nd, _))) in w.seg.iter().zip(&w.dirs).enumerate() {
+                let i = self.runs[i];
                 for (o, n, per) in [(o, n, crate::lod::units_per_probe(self.cascades[i].info.r)), (od, nd, crate::lod::DIRS)] {
                     for &e in &w.list[o as usize..(o + n) as usize] {
                         self.age_last[(self.bases[i] + (e >> 2) / per) as usize] = self.age_frame;
@@ -1610,7 +1612,7 @@ impl Solver {
         self.cpu_ms.push(("list", lap()));
     }
 
-    /// The frame's segments and dispatches: per wave its entries, each segment over whole workgroups, as many
+    /// The frame's segments and dispatches: the runs, parents first, each segment over whole workgroups, as many
     /// invocations as its texels (`work`: the LOD work list, and whether the wake lists run; None: every probe). A wake list's length is known on the GPU
     /// alone: the workgroups past it end at once.
     fn write_waves(&mut self, uploads: &mut crate::gpu_util::Uploads, work: Option<(&crate::lod::LodWork, bool)>) {
@@ -1619,27 +1621,25 @@ impl Solver {
         u.n = [0, self.wake_lay.at, self.wake_lay.stride, self.wake_lay.hdr];
         u.m = [self.claim0, 0, 0, 0];
         let mut groups = 0u32;
-        // each wave's first workgroup, and the end
+        // each run's first workgroup, and the end
         let mut at = vec![0u32];
-        for wv in &self.waves {
-            for &i in wv {
-                let c = &self.cascades[i];
-                let ut = crate::lod::unit_texels(c.info.r);
-                let parts = match work {
-                    Some((w, wakes)) => {
-                        let (seg, sub, dirs) = (&w.seg, &w.sub, w.dirs[i]);
-                        let wake = if wakes { &w.wake[..] } else { &[] };
-                        let grant = wake.get(i).map_or(0, |&w| w.min(c.info.n * crate::lod::units_per_probe(c.info.r)));
-                        [(seg[i].1 * ut, [seg[i].0, seg[i].1, 1, 0]), (sub[i].1 * sub_t, [sub[i].0, sub[i].1, 1, sub_t]), (dirs.1 * dirs.2, [dirs.0, dirs.1, 1, dirs.2]), (grant * ut, [0, grant, 2, 0])]
-                    }
-                    None => [(c.info.n * c.info.r * c.info.r, [0; 4]), (0, [0; 4]), (0, [0; 4]), (0, [0; 4])],
-                };
-                for (texels, list) in parts {
-                    if texels > 0 {
-                        u.seg[u.n[0] as usize / 4][u.n[0] as usize % 4] = CascUniform { wg0: groups, list, ..c.u };
-                        u.n[0] += 1;
-                        groups += texels.div_ceil(64);
-                    }
+        for (i, &e) in self.runs.iter().enumerate().rev() {
+            let c = &self.cascades[e];
+            let ut = crate::lod::unit_texels(c.info.r);
+            let parts = match work {
+                Some((w, wakes)) => {
+                    let (seg, sub, dirs) = (&w.seg, &w.sub, w.dirs[i]);
+                    let wake = if wakes { &w.wake[..] } else { &[] };
+                    let grant = wake.get(i).map_or(0, |&w| w.min(c.info.n * crate::lod::units_per_probe(c.info.r)));
+                    [(seg[i].1 * ut, [seg[i].0, seg[i].1, 1, 0]), (sub[i].1 * sub_t, [sub[i].0, sub[i].1, 1, sub_t]), (dirs.1 * dirs.2, [dirs.0, dirs.1, 1, dirs.2]), (grant * ut, [0, grant, 2, 0])]
+                }
+                None => [(c.info.n * c.info.r * c.info.r, [0; 4]), (0, [0; 4]), (0, [0; 4]), (0, [0; 4])],
+            };
+            for (texels, list) in parts {
+                if texels > 0 {
+                    u.seg[u.n[0] as usize / 4][u.n[0] as usize % 4] = CascUniform { wg0: groups, list, ..c.u };
+                    u.n[0] += 1;
+                    groups += texels.div_ceil(64);
                 }
             }
             at.push(groups);
@@ -1674,7 +1674,8 @@ impl Solver {
         match self.plan {
             Plan::Full { .. } => st.iter_mut().for_each(|s| *s |= ACTIVE),
             Plan::Lod { .. } => {
-                for (&b, act) in self.bases.iter().zip(&self.batch.active) {
+                for (&e, act) in self.runs.iter().zip(&self.batch.active) {
+                    let b = self.bases[e];
                     for &k in act {
                         st[(b + k) as usize] |= ACTIVE;
                     }
@@ -1787,7 +1788,7 @@ impl Solver {
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         // (the world's probes come first in the buffer)
         let probes = ..self.n_total as u64 * size_of::<crate::light::ProbeData>() as u64;
-        let ok = bake.done(bytemuck::cast_slice(&buf.slice(probes).get_mapped_range().unwrap()), |e| self.bases[e] as usize);
+        let ok = bake.done(bytemuck::cast_slice(&buf.slice(probes).get_mapped_range().unwrap()), |l| self.bases[l] as usize);
         std::process::exit(!ok as i32);
     }
 
@@ -1853,7 +1854,7 @@ impl Solver {
             }
         }
         // the cascades: each chunk's trace, its listed seams' marches and their results, the shading of its hits, then its merge, wave by wave (top-down: each reads
-        // its parent entries' texels, merged by earlier waves)
+        // its parent entries' texels, merged by earlier runs)
         let casc_b = self.casc_pipe_b.as_ref().filter(|_| self.vis_frame % 2 == 1).and_then(get4);
         let b = if casc_b.is_some() { " B" } else { "" };
         let casc = casc_b.unwrap_or(casc);

@@ -263,7 +263,8 @@ impl ViewPasses {
             .cascades
             .iter()
             .zip(&solver.bases)
-            .map(|(c, &b)| uniform_init(device, "overlay params", &OvUniform { n: c.info.n, mover: 0, _p: [b, 0], col: [0.0; 4] }))
+            .enumerate()
+            .map(|(e, (c, &b))| uniform_init(device, "overlay params", &OvUniform { n: c.info.n, mover: 0, _p: [b, 0], col: [e as f32, 0.0, 0.0, 0.0] }))
             .collect();
         let view_u = uniform_init(device, "view params", &ViewU::zeroed());
         let ov_mover_u = uniform_init(device, "overlay movers", &OvUniform::zeroed());
@@ -2087,7 +2088,8 @@ fn hud(
     let mut total_rays = 0u64;
     for (i, ci) in cfg.cascades.iter().enumerate() {
         let rays = ci.n as u64 * (ci.r * ci.r) as u64;
-        total_rays += rays;
+        // (a level's slots are every stack's)
+        total_rays += if ci.level { rays } else { 0 };
         s += &format!("{i:>4}  {:>7.4}  {:>4}  {:>8}  {:>9}\n", ci.s, ci.r * ci.r, ci.n, rays);
     }
     s += &format!("total rays/update {total_rays}   probe build {:.0} ms\n", cfg.build_ms);

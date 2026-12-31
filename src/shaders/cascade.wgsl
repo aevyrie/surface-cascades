@@ -9,8 +9,8 @@
 // the child direction, not on the child: each parent texel's is traced in the parent's own pass and stored with it.
 // Output per texel: rgb = merged radiance (16-bit floats), and in the fourth 16 bits the seam code (below). Temporal
 // blend is in place (each invocation owns its texel).
-// A frame's updates, of every level entry, are one range of workgroups: the table `wave` splits it into segments, each a
-// level entry over its own whole workgroups (its work list of slices, of sub-units, its wake list; every probe in a full
+// A frame's updates are one range of workgroups: the table `wave` splits it into segments, each a run (rings.rs `runs`: a
+// level's entries of every stack together, but the stacks' tops one by one) over its own whole workgroups (its work list of slices, of sub-units, its wake list; every probe in a full
 // update), parents before their children. Only the sum over the parents' radiance needs that order, so the range runs as
 // - main, all of it at once: the interval trace, and which seams the ray's merge needs marched, which it lists.
 // - march: the listed seams.
@@ -23,7 +23,7 @@
 //   slices' changes. It reads no field and no light.
 // A pass runs until its slowest ray is done, so one pass over every level costs little more than one over the longest.
 // A range over solver.rs CHUNK_GROUPS workgroups (a full update) runs in chunks of them, one after the other.
-// list: offset, count, mode (0: every probe, 1: the work list, 2: this frame's wake list of the entry, count at most
+// list: offset, count, mode (0: every probe, 1: the work list, 2: this frame's wake list of the run, count at most
 // list.y), texels per entry (0: a slice's; else a sub-unit's, lod.rs SUB_TEXELS)
 struct Casc { lv: i32, ulv: i32, has_upper: u32, wg0: u32, list: vec4u }
 // n.x = segments (four per level entry); y, z, w: where the wake lists start in `work`, words per slot of
@@ -33,21 +33,29 @@ struct Wave { n: vec4u, m: vec4u, seg: array<Casc, 256> }
 struct ParentLink { idx: array<vec4i, 2>, w: array<vec4f, 2> }
 @group(1) @binding(0) var<uniform> disp: Disp;   // d: its first workgroup of the range, its workgroups, then hit_put.wgsl's
 @group(1) @binding(4) var<uniform> wave: Wave;
-var<private> casc: Casc;   // this workgroup's level entry
+var<private> casc: Casc;   // this workgroup's run (texel_id: with its texel's level entry)
 @group(1) @binding(1) var<storage, read> c_par: array<ParentLink>;   // per global probe index
 @group(1) @binding(2) var<storage, read_write> c_rad: array<vec2u>;   // all levels, rgba16f with the seam code as alpha
 // LOD work list (per level a segment of (probe << 2) | needed << 1 | fresh; unused when casc.list.z == 0), then from
 // wave.n.y the wake lists, then per slice its last claim (claim_at), then the dispatches' scratch
 // and hit list. Wake lists (solver.rs): WAKE_SLOTS slots, slot
 // T % WAKE_SLOTS run in frame T. First the slots' counters (wake_hdr): one per
-// level entry, then the level-0 probes and the coarse probes that integrate (irradiance.wgsl, near_irr.wgsl); its
-// lists (wake_list): per entry from its first slice (lvx.c[lv].w) the slice entries ((slice << 2) | needed << 1),
+// run (at most the level entries), then the level-0 probes and the coarse probes that integrate (irradiance.wgsl, near_irr.wgsl); its
+// lists (wake_list): per run (run_list) the slice entries ((slice << 2) | needed << 1),
 // then the level-0 probes, then the coarse ones (global probe << 1).
 @group(1) @binding(3) var<storage, read_write> work: array<atomic<u32>>;
 const LATENCY: u32 = 4u;   // = lod.rs LATENCY
 const WAKE_SLOTS: u32 = 5u;   // LATENCY + 1: a slot is never filled while it is run
 fn wake_hdr(slot: u32) -> u32 { return wave.n.y + slot * wave.n.w; }
 fn wake_list(slot: u32) -> u32 { return wave.n.y + WAKE_SLOTS * wave.n.w + slot * wave.n.z; }
+// The run of level entry lv, and where its list starts in a slot's: the levels' first, each from its first slice, the
+// top level's for the first stack, then the other stacks' tops, each with room for every slice of the level.
+fn is_top(lv: i32) -> bool { return lv % lvx.st.x + 1 == lvx.st.x; }
+fn run_of(lv: i32) -> u32 { return u32(lv % lvx.st.x + select(0, lv / lvx.st.x, is_top(lv))); }
+fn run_list(lv: i32) -> u32 {
+  let A = lvx.a[lv]; let r = u32(A.x);
+  return u32(lvx.c[lv].w) + select(0u, u32(lv / lvx.st.x) * u32(A.w) * slices(r), is_top(lv));
+}
 // Seam code of a texel of a level entry above a stack's level 0: the seam of length l its children's merge takes to its
 // start (find()). 0 = not cached, SEAM_CLEAR = clear, c otherwise = blocked at l·(c − 1) / (SEAM_CLEAR − 2). A slot
 // that takes in a new cell loses its codes (ring_reset.wgsl), so a child that merges it before it stores its own traces.
@@ -112,14 +120,14 @@ fn z_dec(j: u32) -> vec2u {
 const RAN: u32 = 1u << 16u;
 const HIT_CHANGED: u32 = 1u << 17u;
 
-// This workgroup's level entry (the last segment starting at or before workgroup wg of the range), in casc.
+// This workgroup's run (the last segment starting at or before workgroup wg of the range), in casc.
 fn pick(wg: u32) {
   var lo = 0u; var hi = wave.n.x;
   while (hi - lo > 1u) { let c = (lo + hi) / 2u; if (wg >= wave.seg[c].wg0) { lo = c; } else { hi = c; } }
   casc = wave.seg[lo];
 }
 
-// A texel of the workgroup's level entry: ok, its index i in the entry's radiance (probe k = i / r², direction uv), its index s in the order of slices (z_dec), the
+// A texel of the workgroup's run, whose level entry casc takes: ok, its index i in the level's radiance (probe k = i / r², direction uv), its index s in the order of slices (z_dec), the
 // map's side r, fresh (the probe is in a new cell: its history is stale), its work entry with the fresh bit cleared
 // (what a wake queues), and the mark its hit's reads stamp. Sets g_since, the stamp of its slice's last update
 // (watch_read).
@@ -136,8 +144,8 @@ fn texel_id(i0: u32) -> Tx {
     var at = casc.list.x;
     if (casc.list.z == 2u) {
       let ws = u32(frame.lod2.w) % WAKE_SLOTS;
-      if (n >= atomicLoad(&work[wake_hdr(ws) + u32(casc.lv)])) { return t; }
-      at = wake_list(ws) + u32(C.w);
+      if (n >= atomicLoad(&work[wake_hdr(ws) + run_of(casc.lv)])) { return t; }
+      at = wake_list(ws) + run_list(casc.lv);
     }
     let e = atomicLoad(&work[at + n]);
     t.fresh = (e & 1u) != 0u; t.ent = e & ~1u;
@@ -147,6 +155,8 @@ fn texel_id(i0: u32) -> Tx {
   } else if (i >= u32(A.w) * rr) { return t; }
   if (g_watch) { g_since = g_need[4u * u32(lvl.num.y) + 4u * (u32(C.w) + i / (rr / slices(r)))]; }
   t.ok = true; t.s = i; t.k = i / rr;
+  let e = entry_of(A.z + i32(t.k));
+  if (is_top(casc.lv)) { t.ok = e == casc.lv; } else { casc.lv = e; casc.ulv = e + 1; }
   t.uv = z_dec(i % rr); t.i = t.k * rr + t.uv.y * r + t.uv.x;
   return t;
 }
@@ -175,22 +185,33 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   }
   workgroupBarrier();
   let x = b * 64u + li; let o = disp.d.z + x * SCR_WORDS;
-  if (!t.ok || (claim && w_run[li / span] == 0u)) { atomicStore(&work[o + 3u], 0u); return; }
+  if (!t.ok || (claim && w_run[li / span] == 0u) || (g_watch && no_parents(t))) { atomicStore(&work[o + 3u], 0u); return; }
   find(t, o, x);
 }
 
+// Whether texel t's probe merges into others but none of them has a slot now: what it holds stays (lod.rs update_active
+// lists no such probe, but the wake lists are the GPU's).
+fn no_parents(t: Tx) -> bool {
+  if (casc.has_upper == 0u) { return false; }
+  let g = lvx.a[casc.lv].z + i32(t.k);
+  return all(c_par[g].w[0] <= vec4f(0.)) && all(c_par[g].w[1] <= vec4f(0.));
+}
+// Whether probe g has light: from an update since its slot took it in, or with its cell (ring_reset.wgsl).
+fn has_light(g: i32) -> bool { return !g_watch || g_need[4 * g + 2] != 0u || probe_state(g) <= 1.5; }
+
 // The merged parents' radiance along texel t's direction: per parent its texels' weighted mean, the blocked ones black
-// (their occluder is in the texel's hit), over the parents that hold radiance along it.
-fn parents(t: Tx, st: u32, bl: u32) -> vec3f {
+// (their occluder is in the texel's hit), over the parents that have light and hold radiance along it. w: 0 where there are none.
+fn parents(t: Tx, st: u32, bl: u32) -> vec4f {
   let U = lvx.a[casc.ulv]; let ur = u32(U.x); let m = max(ur / t.r, 1u); let puv = t.uv * m;
   var Q = quad_of(ur, puv, m, quad_normal(t.k));
   let pl = c_par[lvx.a[casc.lv].z + i32(t.k)];
   var L = vec3f(0.); var wt = 0.;
   for (var j = 0u; j < 8u; j++) {
     let s = (st >> (2u * j)) & 3u; if (s == 0u) { continue; }
+    let pk = pl.idx[j / 4u][j % 4u]; if (!has_light(U.z + pk)) { continue; }
     let w = pl.w[j / 4u][j % 4u]; wt += w;
     if (s == 1u) { continue; }
-    let pk = pl.idx[j / 4u][j % 4u]; let pb = u32(U.y) + u32(pk) * ur * ur;
+    let pb = u32(U.y) + u32(pk) * ur * ur;
     watch_read(U.z + pk, true);
     for (var i = 0u; i < 4u; i++) {
       if (i >= Q.n) { break; }
@@ -199,7 +220,7 @@ fn parents(t: Tx, st: u32, bl: u32) -> vec3f {
       L += w * Q.w[i] * vec3f(unpack2x16float(v.x), unpack2x16float(v.y).x);
     }
   }
-  return L / wt;
+  return select(vec4f(0.), vec4f(L / wt, 1.), wt > 0.);
 }
 
 @compute @workgroup_size(64)
@@ -225,10 +246,11 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
     var L = vec3f(bitcast<f32>(atomicLoad(&work[o])), bitcast<f32>(atomicLoad(&work[o + 1u])), bitcast<f32>(atomicLoad(&work[o + 2u])));
     L += rad_unpack(vec2u(atomicLoad(&work[o + 13u]), atomicLoad(&work[o + 14u]))).rgb;
     let ps = atomicLoad(&work[o + 5u]);
-    if (ps != 0u) { L += parents(t, ps, atomicLoad(&work[o + 6u])); }
     let gi = u32(A.y) + t.i;
     let ow = c_rad[gi];
     let old = vec3f(unpack2x16float(ow.x), unpack2x16float(ow.y).x);
+    // (with no parent to read, the texel keeps what it holds)
+    if (ps != 0u) { let P = parents(t, ps, atomicLoad(&work[o + 6u])); L = select(old, L + P.rgb, P.w > 0.); }
     let nw = mix(L, old, select(frame.temporal, 0., t.fresh));
     let pw = rad_pack(vec4f(nw, 0.));
     c_rad[gi] = vec2u(pw.x, (pw.y & 0xffffu) | ((pk & 0xffffu) << 16u));
@@ -294,9 +316,9 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
       let T = st + LATENCY - (gs + st) % LATENCY;
       g_need[gu + 1u] = T;
       let ws = T % WAKE_SLOTS;
-      let n = atomicAdd(&work[wake_hdr(ws) + u32(casc.lv)], 1u);
+      let n = atomicAdd(&work[wake_hdr(ws) + run_of(casc.lv)], 1u);
       // the slice's entry (a sub-unit's entry names the sub-unit)
-      if (n < u32(A.w) * upl) { atomicStore(&work[wake_list(ws) + s0 + n], ((gs - s0) << 2u) | (t.ent & 2u)); }
+      if (n < u32(A.w) * upl) { atomicStore(&work[wake_list(ws) + run_list(casc.lv) + n], ((gs - s0) << 2u) | (t.ent & 2u)); }
     }
     // (a slice the sweep updates by its directions counts from the first of them)
     if (unit == span || (casc.list.w != SUB_TEXELS && t.s % span == 0u)) { g_need[gu] = st; }

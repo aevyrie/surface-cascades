@@ -126,20 +126,34 @@ fn spread(l: &mut Vec<u32>, phase: impl Fn(u32) -> u8) {
     *l = out;
 }
 
-pub struct LodGrid {
+/// A level entry's part of its grid.
+struct Space {
     s: f32,
-    /// grid origin, and the box whose probes only serve as linker parents (stacks above the first)
+    /// its window's origin, and the box whose probes only serve as linker parents (stacks above the first)
     min: [f32; 3],
-    pub inner: Option<([f32; 3], [f32; 3])>,
+    inner: Option<([f32; 3], [f32; 3])>,
+    /// its probes by chunk of CHUNK³ cells (cs a side), counted from `org` and wrapped around cd per axis: the
+    /// window with one chunk to spare on either side, wherever it moved
     cs: f32,
     cd: [usize; 3],
-    pos: Vec<[f32; 3]>,
-    /// the grid's probes by chunk of CHUNK³ cells (cs a side), counted from `org` and wrapped around cd per axis: the
-    /// grid with one chunk to spare on either side, wherever its window moved; per probe its chunk and place in it
     org: [f32; 3],
     chunks: Vec<Vec<u32>>,
+    /// the grid its probes' parents are in
+    up: Option<usize>,
+    /// its rays (set_shells), for mark_moved
+    shell: Option<Shell>,
+}
+
+/// The probes of a run (rings.rs `runs`), by the slots of their level: those of every stack, but of a stack's top level
+/// that stack's alone (the others' slots are free here).
+pub struct LodGrid {
+    /// its entries (rings.rs: a level's by stack, or the one top)
+    spaces: Vec<Space>,
+    /// per probe its space (NO_SPACE: free), and its chunk there and place in it
+    of: Vec<u8>,
     at: Vec<[u32; 2]>,
-    /// 8 parent indices per probe (level i+1), from the linker
+    pos: Vec<[f32; 3]>,
+    /// 8 parent indices per probe (slots of the next level), from the linker
     par: Option<Vec<i32>>,
     act: Vec<u32>,
     pub n_act: usize,
@@ -176,9 +190,10 @@ pub struct LodGrid {
     /// since the last frame, `pend` or `owed`; and per probe whether it is among them
     hot: Vec<u32>,
     is_hot: Vec<bool>,
-    /// the level's rays (set_shells), for mark_moved
-    shell: Option<Shell>,
 }
+
+/// `LodGrid::of` of a slot without a probe of the grid's
+const NO_SPACE: u8 = u8::MAX;
 
 /// The sub-units an entry's probes owe, a bit each, and how many probes owe each (a direction range, the same of every
 /// probe): of the probes `counted`, which are the active ones once `schedule` has passed its `hot` probes.
@@ -397,6 +412,17 @@ fn chunk_at(x: f32, org: f32, cs: f32) -> i64 {
     ((x - org) / cs).floor() as i64
 }
 
+/// Run i's level.
+fn level(i: usize, nls: usize) -> usize {
+    i.min(nls - 1)
+}
+
+/// The space of a probe of entry e at p in run i's grid; None: it isn't there, or the slot is free (at rings::FAR).
+fn space_of(e: usize, p: [f32; 3], i: usize, nls: usize) -> Option<usize> {
+    let here = p[0] < 0.5 * crate::rings::FAR.x && crate::rings::run_of(e, nls) == i;
+    here.then_some(if i + 1 < nls { e / nls } else { 0 })
+}
+
 /// Adds `by` to the count of each probe the 8 links `par` lead to.
 fn add_refs(par: &[i32], refs: &mut [u32], by: i32) {
     for &p in par {
@@ -406,36 +432,55 @@ fn add_refs(par: &[i32], refs: &mut [u32], by: i32) {
     }
 }
 
-impl LodGrid {
+impl Space {
     fn chunk(&self, c: [i64; 3]) -> usize {
         let [x, y, z]: [usize; 3] = std::array::from_fn(|a| c[a].rem_euclid(self.cd[a] as i64) as usize);
         x + self.cd[0] * (y + self.cd[1] * z)
     }
+}
 
+impl LodGrid {
     fn count_unseen(&mut self) {
         self.n_unseen = self.act[..self.n_act].iter().filter(|&&k| self.seen[k as usize] == 0).count();
     }
 
-    /// Moves probe k to the chunk of its position, or out of the chunks if its slot is free (at rings::FAR).
-    fn place(&mut self, k: usize) {
+    /// Puts probe k at p in space `of`, or out of the grid (None).
+    fn place(&mut self, k: usize, p: [f32; 3], of: Option<usize>) {
         let [c, i] = std::mem::replace(&mut self.at[k], NO_CHUNK);
         if c != u32::MAX {
-            let l = &mut self.chunks[c as usize];
+            let l = &mut self.spaces[self.of[k] as usize].chunks[c as usize];
             l.swap_remove(i as usize);
             if let Some(&m) = l.get(i as usize) {
                 self.at[m as usize][1] = i;
             }
         }
-        let p = self.pos[k];
-        if p[0] < 0.5 * crate::rings::FAR.x {
-            let c = self.chunk(std::array::from_fn(|a| chunk_at(p[a], self.org[a], self.cs)));
-            self.at[k] = [c as u32, self.chunks[c].len() as u32];
-            self.chunks[c].push(k as u32);
+        self.pos[k] = p;
+        self.of[k] = of.map_or(NO_SPACE, |j| j as u8);
+        if let Some(j) = of {
+            let sp = &mut self.spaces[j];
+            let c = sp.chunk(std::array::from_fn(|a| chunk_at(p[a], sp.org[a], sp.cs)));
+            self.at[k] = [c as u32, sp.chunks[c].len() as u32];
+            sp.chunks[c].push(k as u32);
         }
+    }
+
+    /// Probe k gets these parents; it counts for them (`refs`) once it is found active again. `hi`: the grids after this one,
+    /// grid i.
+    fn relink(&mut self, i: usize, hi: &mut [LodGrid], k: usize, idx: Option<[i32; 8]>) {
+        let (on, of) = (std::mem::take(&mut self.counted[k]), self.of[k]);
+        if self.par.is_none() && idx.is_some() {
+            self.par = Some(vec![-1; 8 * self.pos.len()]);
+        }
+        let Some(par) = &mut self.par else { return };
+        let p = &mut par[8 * k..8 * k + 8];
+        if let Some(up) = self.spaces.get(of as usize).and_then(|s| s.up).filter(|_| on) {
+            add_refs(p, &mut hi[up - i - 1].refs, -1);
+        }
+        p.copy_from_slice(&idx.unwrap_or([-1; 8]));
     }
 }
 
-/// What an entry has due this frame, as list entries (`Lod::schedule`): the slices of probes in new cells and of probes
+/// What a run has due this frame, as list entries (`Lod::schedule`): the slices of probes in new cells and of probes
 /// needed again.
 #[derive(Default)]
 struct Due {
@@ -449,13 +494,13 @@ pub const DIRS: u32 = 16;
 const SWEEP_DIRS: usize = (DIRS / LATENCY) as usize;
 
 /// The updates every active probe gets, in one sweep after another: one direction of the level-0 map after the other, and
-/// for each the texels inside it of every probe of the sweep (of the fine ones that nothing visible reads, a part: IDLE_SWEEPS), the entries in
+/// for each the texels inside it of every probe of the sweep (of the fine ones that nothing visible reads, a part: IDLE_SWEEPS), the runs in
 /// the order they merge, coarse to fine. So the light a
 /// coarse ray finds reaches the finest level with the same step, and a bounce takes about half a sweep, however many levels
 /// it passes. A frame goes on from here as far as its work reaches.
 #[derive(Clone, Copy, Default)]
 struct Sweep {
-    /// the direction, the entry (its place in `Lod::order`) and its next probe
+    /// the direction, the run (its place in `Lod::order`) and its next probe
     dir: u32,
     at: usize,
     k: usize,
@@ -470,14 +515,14 @@ fn idle_turn(phase: u8, n: u8) -> bool {
 
 pub struct Lod {
     /// where the sweeps are, that of the probes something visible reads and that of the others (every probe while no marks are known); the
-    /// entries in their order, parents before their children
+    /// runs in their order, parents before their children
     read: Sweep,
     sweep: Sweep,
     order: Vec<usize>,
+    /// per run (rings.rs `runs`)
     pub grids: Vec<LodGrid>,
-    /// levels per stack (level entry e = stack · nls + level); per entry its parent entry (rings::parent_entry)
+    /// levels per stack
     nls: usize,
-    parent: Vec<Option<usize>>,
     emitters: Vec<[f32; 4]>,
     s0: f32,
     epoch: i32,
@@ -488,7 +533,7 @@ pub struct Lod {
     pub ref_stamp: u32,
     /// the marks `seen` was built from (empty: build it from the next)
     marks: Vec<u32>,
-    /// per entry: the sub-unit (index within a probe) the moved texels go on from
+    /// per run: the sub-unit (index within a probe) the moved texels go on from
     moved_at: Vec<u32>,
     /// ... and the place in that range its next part starts from ((phase, probe)), when it is larger than its share.
     moved_from: Vec<(u8, u32)>,
@@ -500,7 +545,7 @@ pub struct Lod {
     /// list is the first of its kind).
     pub ahead: usize,
     near_next: Option<std::collections::VecDeque<(f32, u32, u32)>>,
-    /// per entry: the slices queued in its wake list in the slot last read back (one frame's demand)
+    /// per run: the slices queued in its wake list in the slot last read back (one frame's demand)
     wake_dem: Vec<u32>,
 }
 
@@ -518,14 +563,14 @@ pub struct MovedPose {
     pub glows: u32,
 }
 
-/// Per-frame work: per level a segment (offset, count) of (slice << 2 | needed << 1 | fresh) entries in `list` (slice
-/// = probe · slices per probe + slice; level 0 has one per probe), then per level a segment of sub-unit entries
+/// Per-frame work: per run (rings.rs `runs`) a segment (offset, count) of (slice << 2 | needed << 1 | fresh) entries in `list` (slice
+/// = probe · slices per probe + slice; level 0 has one per probe), then per run a segment of sub-unit entries
 /// (sub-unit << 2 | needed << 1 | fresh; sub-unit = probe · sub-units per probe + sub-unit, of SUB_TEXELS texels),
-/// then `dirs`, per level a segment of the sweep's entries and the texels of each (probe · (r² / texels) + direction, with the
+/// then `dirs`, per run a segment of the sweep's entries and the texels of each (probe · (r² / texels) + direction, with the
 /// same bits), then the level-0 irradiance entries (global index << 1), then the coarse probes (levels >= 1, global index << 1):
 /// `near` those whose near field traces, and of the `near_irr` from the same offset on, all integrate.
 /// `texels`: the cascade texels listed, and the wake lists' expected (their demand within the grants). `wake`: per
-/// entry the most slices its wake list runs this frame.
+/// run the most slices its wake list runs this frame.
 #[derive(Default, Debug, PartialEq)]
 pub struct LodWork {
     pub texels: u64,
@@ -545,7 +590,7 @@ pub struct LodWork {
 }
 
 impl LodWork {
-    /// No updates, for n level entries: what a frame runs before the first list is there.
+    /// No updates, for n runs: what a frame runs before the first list is there.
     pub fn none(n: usize) -> Self {
         Self { seg: vec![(0, 0); n], sub: vec![(0, 0); n], dirs: vec![(0, 0, 0); n], wake: vec![0; n], ..Default::default() }
     }
@@ -556,28 +601,57 @@ const STEP: usize = 2048;
 /// `mark_moved`'s, whose probes take longer
 const MOVED_STEP: usize = 64;
 
+/// What a level entry's space starts from.
+pub struct SpaceInit {
+    pub s: f32,
+    pub dims: [usize; 3],
+    pub min: [f32; 3],
+    pub inner: Option<([f32; 3], [f32; 3])>,
+}
+
+/// A level's slots at the start.
+pub struct SlotsInit<'a> {
+    /// position, level entry; free ones at rings::FAR
+    pub pos: &'a [[f32; 4]],
+    /// 8 parent slots each (None: no parents)
+    pub par: Option<Vec<i32>>,
+    /// slices per probe
+    pub upl: u32,
+}
+
 impl Lod {
-    /// `levels`: per level (spacing, probe positions, grid dims); `parents[i]` = 8 parent indices per level-i probe.
-    pub fn new(levels: &[(f32, &[[f32; 4]], [usize; 3], u32)], parents: &[Option<Vec<i32>>], mins: &[[f32; 3]], inner: &[Option<([f32; 3], [f32; 3])>], nls: usize) -> Self {
-        let grids: Vec<LodGrid> = levels
+    /// `entries` by level entry, `levels` by level.
+    pub fn new(entries: &[SpaceInit], levels: &[SlotsInit]) -> Self {
+        let nls = levels.len();
+        let runs = crate::rings::runs(nls, entries.len() / nls);
+        let space = |e: usize| {
+            let en = &entries[e];
+            let cd = en.dims.map(|d| d.div_ceil(CHUNK).max(1) + 2);
+            Space {
+                s: en.s,
+                min: en.min,
+                inner: en.inner,
+                cs: en.s * CHUNK as f32,
+                cd,
+                org: en.min,
+                chunks: vec![vec![]; cd[0] * cd[1] * cd[2]],
+                up: crate::rings::parent_entry(e, nls, entries.len()).map(|p| crate::rings::run_of(p, nls)),
+                shell: None,
+            }
+        };
+        let grids: Vec<LodGrid> = runs
             .iter()
             .enumerate()
-            .map(|(i, &(s, pos, dims, upl))| {
-                let bmin = mins[i];
-                let cs = s * CHUNK as f32;
-                let cd = dims.map(|d| d.div_ceil(CHUNK).max(1) + 2);
-                let n = pos.len();
+            .map(|(i, &first)| {
+                let of = if first % nls + 1 < nls { (first..entries.len()).step_by(nls).collect() } else { vec![first] };
+                let l = &levels[first % nls];
+                let n = l.pos.len();
                 let mut g = LodGrid {
-                    s,
-                    min: bmin,
-                    inner: inner[i],
-                    cs,
-                    cd,
-                    pos: pos.iter().map(|p| [p[0], p[1], p[2]]).collect(),
-                    org: bmin,
-                    chunks: vec![vec![]; cd[0] * cd[1] * cd[2]],
+                    spaces: of.into_iter().map(space).collect(),
+                    of: vec![NO_SPACE; n],
                     at: vec![NO_CHUNK; n],
-                    par: parents.get(i).cloned().flatten(),
+                    pos: vec![crate::rings::FAR.to_array(); n],
+                    par: l.par.clone(),
                     act: vec![0; n],
                     n_act: 0,
                     act_stamp: vec![-9; n],
@@ -586,7 +660,7 @@ impl Lod {
                     seen: vec![0; n],
                     was_need: vec![true; n],
                     n_unseen: 0,
-                    upl,
+                    upl: l.upl,
                     chg: vec![0; n],
                     near_at: vec![0; n],
                     near_forced: vec![0; n],
@@ -594,84 +668,78 @@ impl Lod {
                     ut: SLICE,
                     pend: vec![false; n],
                     new_cell: vec![false; n],
-                    phase: pos.iter().map(|p| cell_phase([p[0], p[1], p[2]], bmin, s)).collect(),
+                    phase: vec![0; n],
                     sub_pp: 0,
                     hot: vec![],
                     is_hot: vec![false; n],
-                    shell: None,
                 };
-                for k in 0..n {
-                    g.place(k);
+                for (k, p) in l.pos.iter().enumerate() {
+                    let at = [p[0], p[1], p[2]];
+                    if let Some(j) = space_of(p[3] as usize, at, i, nls) {
+                        g.place(k, at, Some(j));
+                        g.phase[k] = cell_phase(at, g.spaces[j].min, g.spaces[j].s);
+                    } else if let Some(par) = &mut g.par {
+                        par[8 * k..8 * k + 8].fill(-1);
+                    }
                 }
                 g
             })
             .collect();
-        let s0 = levels.first().map_or(1.0, |l| l.0);
+        let s0 = entries.first().map_or(1.0, |e| e.s);
         let n = grids.len();
-        let parent: Vec<Option<usize>> = (0..n).map(|e| crate::rings::parent_entry(e, nls, n)).collect();
-        let depth = |e: usize| std::iter::successors(Some(e), |&e| parent[e]).count();
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by_key(|&e| (depth(e), e));
-        Self { read: Sweep::default(), sweep: Sweep::default(), order, grids, nls, parent, emitters: vec![], s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], moved_at: vec![0; n], moved_from: vec![(0, 0); n], wake_dem: vec![0; n], due: vec![], all_need: false, ahead: 0, near_next: None }
+        Self { read: Sweep::default(), sweep: Sweep::default(), order: (0..n).rev().collect(), grids, nls, emitters: vec![], s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], moved_at: vec![0; n], moved_from: vec![(0, 0); n], wake_dem: vec![0; n], due: vec![], all_need: false, ahead: 0, near_next: None }
     }
 
-    /// Probe rings: the parent links of some of entry e's slots changed.
-    pub fn update_parents(&mut self, e: usize, links: &[(u32, crate::linker::ParentLink)]) {
-        if links.is_empty() {
-            return;
-        }
-        let mut none = vec![];
-        let (lo, hi) = self.grids.split_at_mut(e + 1);
-        let g = &mut lo[e];
-        let refs = match self.parent[e] {
-            Some(p) => &mut hi[p - e - 1].refs,
-            None => &mut none,
-        };
-        let n = g.pos.len();
-        let par = g.par.get_or_insert_with(|| vec![-1; 8 * n]);
-        for (k, l) in links {
-            let k = *k as usize;
-            let p = &mut par[8 * k..8 * k + 8];
-            if g.counted[k] {
-                add_refs(p, refs, -1);
-                add_refs(&l.idx, refs, 1);
-            }
-            p.copy_from_slice(&l.idx);
-        }
+    /// Probe rings: entry e's window moved to `min`.
+    pub fn move_window(&mut self, e: usize, min: [f32; 3]) {
+        self.space(e).min = min;
         self.last_cam = None;
         self.marks.clear();
     }
 
-    /// Probe rings: entry e's window moved (rings.rs). The grid's origin, and the slots whose probes changed (position,
-    /// normal); the slots in `fresh` hold new probes, which start over (no stamps, never updated: they update as newly
-    /// active).
-    pub fn reset_entry(&mut self, e: usize, min: [f32; 3], slots: &[(u32, Vec3, Vec3)], fresh: &[(u32, bool)]) {
-        let (lo, hi) = self.grids.split_at_mut(e + 1);
-        let g = &mut lo[e];
-        g.min = min;
-        for &(k, p, _) in slots {
-            let k = k as usize;
-            g.pos[k] = p.to_array();
-            g.place(k);
-            // a slot left free is no longer active
-            if g.at[k] == NO_CHUNK && std::mem::take(&mut g.counted[k]) {
-                if let (Some(par), Some(p)) = (&g.par, self.parent[e]) {
-                    add_refs(&par[8 * k..8 * k + 8], &mut hi[p - e - 1].refs, -1);
+    /// Entry e's box whose probes only serve as linker parents (solver.rs inner_box).
+    pub fn set_inner(&mut self, e: usize, inner: Option<([f32; 3], [f32; 3])>) {
+        self.space(e).inner = inner;
+    }
+
+    fn space(&mut self, e: usize) -> &mut Space {
+        let i = crate::rings::run_of(e, self.nls);
+        &mut self.grids[i].spaces[if i + 1 < self.nls { e / self.nls } else { 0 }]
+    }
+
+    /// Probe rings: what changed of level l's slots (rings.rs PoolUpdate). The slots whose probes did (entry, position, normal),
+    /// those whose parents did (`linked`), and of all of these the parents (`links`); the slots in `fresh` hold new probes,
+    /// which start over (no stamps, never updated: they update as newly active).
+    pub fn change(&mut self, l: usize, slots: &[(u32, u32, Vec3, Vec3)], fresh: &[(u32, bool)], linked: impl Iterator<Item = u32> + Clone, links: impl Fn(usize) -> Option<[i32; 8]>) {
+        let nls = self.nls;
+        let runs = if l + 1 < nls { l..l + 1 } else { l..self.grids.len() };
+        for i in runs {
+            let (lo, hi) = self.grids.split_at_mut(i + 1);
+            let g = &mut lo[i];
+            for &(k, e, p, _) in slots {
+                let k = k as usize;
+                let of = space_of(e as usize, p.to_array(), i, nls);
+                g.relink(i, hi, k, links(k).filter(|_| of.is_some()));
+                g.place(k, p.to_array(), of);
+            }
+            for k in linked.clone().map(|k| k as usize) {
+                if g.of[k] != NO_SPACE {
+                    g.relink(i, hi, k, links(k));
                 }
             }
-        }
-        for &(k, _) in fresh {
-            let k = k as usize;
-            g.act_stamp[k] = -9;
-            g.seen[k] = 0;
-            g.was_need[k] = true;
-            g.chg[k] = 0;
-            g.near_at[k] = 0;
-            g.near_forced[k] = 0;
-            g.owed.clear_all(k);
-            g.pend[k] = false;
-            g.new_cell[k] = true;
-            g.phase[k] = cell_phase(g.pos[k], min, g.s);
+            for k in fresh.iter().map(|f| f.0 as usize) {
+                let Some(sp) = g.spaces.get(g.of[k] as usize) else { continue };
+                g.phase[k] = cell_phase(g.pos[k], sp.min, sp.s);
+                g.act_stamp[k] = -9;
+                g.seen[k] = 0;
+                g.was_need[k] = true;
+                g.chg[k] = 0;
+                g.near_at[k] = 0;
+                g.near_forced[k] = 0;
+                g.owed.clear_all(k);
+                g.pend[k] = false;
+                g.new_cell[k] = true;
+            }
         }
         self.last_cam = None;
         self.marks.clear();
@@ -680,7 +748,8 @@ impl Lod {
     /// Per entry its interval [start, end) and octahedral resolution r (solver.rs CascadeInfo), for `mark_moved`.
     pub fn set_shells(&mut self, sh: &[(f32, f32, u32)]) {
         let mut maps: Vec<(u32, Arc<Dirs>)> = vec![];
-        for (g, &(start, end, r)) in self.grids.iter_mut().zip(sh) {
+        for (e, &(start, end, r)) in sh.iter().enumerate() {
+            let g = &mut self.grids[crate::rings::run_of(e, self.nls)];
             assert!(r * r / g.upl % SUB_TEXELS == 0, "r = {r}: a slice holds whole sub-units");
             let dirs = match maps.iter().find(|m| m.0 == r) {
                 Some(m) => m.1.clone(),
@@ -692,7 +761,7 @@ impl Lod {
             g.sub_pp = r * r / SUB_TEXELS;
             g.ut = r * r / g.upl;
             g.owed = Owed::new(g.pos.len(), g.sub_pp as usize);
-            g.shell = Some(Shell { start, end, r, dirs });
+            self.space(e).shell = Some(Shell { start, end, r, dirs });
         }
     }
 
@@ -722,10 +791,13 @@ impl Lod {
         let emitters = &self.emitters;
         let lit = !emitters.is_empty() || poses.iter().any(|m| m.glows != 0);
         let (nls, marked) = (self.nls, self.ref_stamp > 0 && !self.all_need);
-        for (i, g) in self.grids.iter_mut().enumerate() {
-            let Some(sh) = &g.shell else { continue };
+        let spaces: Vec<(usize, usize)> = self.grids.iter().enumerate().flat_map(|(i, g)| (0..g.spaces.len()).map(move |j| (i, j))).collect();
+        for (i, j) in spaces {
+            let g = &mut self.grids[i];
+            let sp = &g.spaces[j];
+            let Some(sh) = &sp.shell else { continue };
             // (a fine probe that nothing visible reads waits for the sweep, or until something does)
-            let idle = i % nls < IDLE_LEVELS && marked;
+            let idle = level(i, nls) < IDLE_LEVELS && marked;
             let words = g.owed.words;
             let all = u64::MAX >> (words as u32 * 64 - g.sub_pp);
             // chunks within reach of any sphere from the rays' ends (probes lie within their cells), each scanned once
@@ -733,18 +805,18 @@ impl Lod {
             let past = if lit { SPLAT_PAST } else { 0.0 };
             let (first, last) = (sh.start * (1.0 - past), sh.end * (1.0 + past));
             let splat = SPLAT / sh.r as f32;
-            let reach = last + MOVED_TOL + g.s;
-            let base: [i64; 3] = std::array::from_fn(|a| chunk_at(g.min[a], g.org[a], g.cs) - 1);
+            let reach = last + MOVED_TOL + sp.s;
+            let base: [i64; 3] = std::array::from_fn(|a| chunk_at(sp.min[a], sp.org[a], sp.cs) - 1);
             let lo: [i64; 3] =
-                std::array::from_fn(|a| poses.iter().map(|m| chunk_at(m.c[a] - m.r - reach, g.org[a], g.cs)).min().unwrap().max(base[a]));
+                std::array::from_fn(|a| poses.iter().map(|m| chunk_at(m.c[a] - m.r - reach, sp.org[a], sp.cs)).min().unwrap().max(base[a]));
             let hi: [i64; 3] = std::array::from_fn(|a| {
-                poses.iter().map(|m| chunk_at(m.c[a] + m.r + reach, g.org[a], g.cs)).max().unwrap().min(base[a] + g.cd[a] as i64 - 1)
+                poses.iter().map(|m| chunk_at(m.c[a] + m.r + reach, sp.org[a], sp.cs)).max().unwrap().min(base[a] + sp.cd[a] as i64 - 1)
             });
             for cz in lo[2]..=hi[2] {
                 for cy in lo[1]..=hi[1] {
                     for cx in lo[0]..=hi[0] {
-                        let ch = g.chunk([cx, cy, cz]);
-                        if g.chunks[ch].is_empty() {
+                        let ch = sp.chunk([cx, cy, cz]);
+                        if sp.chunks[ch].is_empty() {
                             continue;
                         }
                         // the objects whose spheres come within reach of the chunk's box (its probes' positions round
@@ -753,16 +825,16 @@ impl Lod {
                         near.clear();
                         near.extend(poses.iter().filter(|m| {
                             let out: [f32; 3] = std::array::from_fn(|a| {
-                                let lo = g.org[a] + c[a] as f32 * g.cs;
-                                (lo - m.c[a]).max(m.c[a] - lo - g.cs).max(0.0)
+                                let lo = sp.org[a] + c[a] as f32 * sp.cs;
+                                (lo - m.c[a]).max(m.c[a] - lo - sp.cs).max(0.0)
                             });
-                            dot(out, out).sqrt() - m.r - MOVED_TOL < last + 0.01 * g.cs
+                            dot(out, out).sqrt() - m.r - MOVED_TOL < last + 0.01 * sp.cs
                         }));
                         if near.is_empty() {
                             continue;
                         }
                         pace.tick().await;
-                        for (j, &k) in g.chunks[ch].iter().enumerate() {
+                        for (j, &k) in sp.chunks[ch].iter().enumerate() {
                             if j % MOVED_STEP == MOVED_STEP - 1 {
                                 pace.tick().await;
                             }
@@ -847,7 +919,7 @@ impl Lod {
     /// Recompute the active sets if the camera moved more than s0/4 (or R changed).
     pub async fn update_active(&mut self, cam: [f32; 3], r: f32, pace: &Pace) {
         let moved = self.last_cam.is_none_or(|c| {
-            ((cam[0] - c[0]).powi(2) + (cam[1] - c[1]).powi(2) + (cam[2] - c[2]).powi(2)).sqrt() > 0.25 * self.grids[0].s
+            ((cam[0] - c[0]).powi(2) + (cam[1] - c[1]).powi(2) + (cam[2] - c[2]).powi(2)).sqrt() > 0.25 * self.s0
         });
         if !moved && r == self.last_r {
             return;
@@ -856,44 +928,68 @@ impl Lod {
         self.last_r = r;
         self.epoch += 1;
         let e = self.epoch;
-        // finer entries first: a probe is active within its level's range, and as a parent of an active one
+        // finer runs first: a probe is active within its level's range, and as a parent of an active one
         for i in 0..self.grids.len() {
             let (lo_g, hi_g) = self.grids.split_at_mut(i + 1);
             let g = &mut lo_g[i];
-            let mut up = match self.parent[i] {
-                Some(p) => Some(&mut hi_g[p - i - 1].refs),
-                None => None,
-            };
-            // level i's range: R·2^L for its spacing level L (s = s0·2^L)
-            let ri = r * g.s / self.s0;
-            let ra = ri + 3.0 * g.s;
-            let ra2 = ra * ra;
             let mut n = 0usize;
-            for (j, &k) in g.chunks.iter().flatten().enumerate() {
-                if j % STEP == STEP - 1 {
-                    pace.tick().await;
-                }
-                let ku = k as usize;
-                let p = g.pos[ku];
-                let d2 = (p[0] - cam[0]).powi(2) + (p[1] - cam[1]).powi(2) + (p[2] - cam[2]).powi(2);
-                let linked = g.refs[ku] > 0;
-                let parent_only = |(lo, hi): ([f32; 3], [f32; 3])| (0..3).all(|a| p[a] > lo[a] && p[a] < hi[a]);
-                let active = linked || (d2 <= ra2 && !g.inner.is_some_and(parent_only));
-                if active != g.counted[ku] {
-                    g.counted[ku] = active;
-                    if let (Some(par), Some(refs)) = (&g.par, &mut up) {
-                        add_refs(&par[8 * ku..8 * ku + 8], refs, if active { 1 } else { -1 });
+            for sp in &g.spaces {
+                let mut up = sp.up.map(|p| &mut hi_g[p - i - 1].refs);
+                // the level's range: R·2^L for its spacing level L (s = s0·2^L)
+                let ri = r * sp.s / self.s0;
+                let ra = ri + 3.0 * sp.s;
+                let ra2 = ra * ra;
+                for (j, &k) in sp.chunks.iter().flatten().enumerate() {
+                    if j % STEP == STEP - 1 {
+                        pace.tick().await;
+                    }
+                    let ku = k as usize;
+                    let p = g.pos[ku];
+                    let d2 = (p[0] - cam[0]).powi(2) + (p[1] - cam[1]).powi(2) + (p[2] - cam[2]).powi(2);
+                    let linked = g.refs[ku] > 0;
+                    let parent_only = |(lo, hi): ([f32; 3], [f32; 3])| (0..3).all(|a| p[a] > lo[a] && p[a] < hi[a]);
+                    let active = linked || (d2 <= ra2 && !sp.inner.is_some_and(parent_only));
+                    if active != g.counted[ku] {
+                        g.counted[ku] = active;
+                        if let (Some(par), Some(refs)) = (&g.par, &mut up) {
+                            add_refs(&par[8 * ku..8 * ku + 8], refs, if active { 1 } else { -1 });
+                        }
+                    }
+                    if active {
+                        g.act[n] = k;
+                        if g.act_stamp[ku] != e - 1 {
+                            // newly active: it waits for the budget
+                            g.pend[ku] = true;
+                            heat(&mut g.hot, &mut g.is_hot, k);
+                        }
+                        g.act_stamp[ku] = e;
+                        n += 1;
                     }
                 }
-                if active {
-                    g.act[n] = k;
-                    if g.act_stamp[ku] != e - 1 {
-                        // newly active: it waits for the budget
-                        g.pend[ku] = true;
-                        heat(&mut g.hot, &mut g.is_hot, k);
-                    }
-                    g.act_stamp[ku] = e;
+            }
+            g.n_act = n;
+        }
+        // Coarser runs first: a probe that merges into others runs only where one of them has light, or gets it this frame;
+        // until then it keeps what light it has, and one that has none is no probe to any lookup (ring_reset.wgsl), so
+        // points there read the coarser levels.
+        for i in (0..self.grids.len()).rev() {
+            pace.tick().await;
+            let (lo, hi) = self.grids.split_at_mut(i + 1);
+            let g = &mut lo[i];
+            let mut n = 0;
+            for j in 0..g.n_act {
+                let k = g.act[j] as usize;
+                let up = g.par.as_ref().zip(g.spaces.get(g.of[k] as usize).and_then(|s| s.up));
+                let lit = up.is_none_or(|(par, up)| {
+                    let u = &hi[up - i - 1];
+                    par[8 * k..8 * k + 8].iter().any(|&p| usize::try_from(p).is_ok_and(|p| !u.new_cell[p] || u.act_stamp[p] == e))
+                });
+                if lit {
+                    g.act[n] = k as u32;
                     n += 1;
+                } else {
+                    // (newly active when it has one)
+                    g.act_stamp[k] = -9;
                 }
             }
             g.n_act = n;
@@ -902,8 +998,8 @@ impl Lod {
     }
 
     /// Take the read-back marks (need_bits.wgsl, by global probe index: 2 need bits per probe, spread to linker parents;
-    /// a changed bit per probe; the newest stamp). After them the wake slot's counters: per level entry the slices it
-    /// queued (wake_dem).
+    /// a changed bit per probe; the newest stamp). After them the wake slot's counters: per run the slices it
+    /// queued (wake_dem). `bases`: per run its level's first probe.
     pub async fn apply_marks(&mut self, words: &[u32], bases: &[u32], n_probes: u32, pace: &Pace) {
         let (bits, rest) = words.split_at(mark_words(n_probes) as usize - 1);
         let (bits, changed) = bits.split_at(n_probes.div_ceil(16) as usize);
@@ -945,19 +1041,16 @@ impl Lod {
                 }
             }
         }
-        for i in 0..self.grids.len().saturating_sub(1) {
-            let Some(pi) = self.parent[i] else { continue };
-            let (lo, hi) = self.grids.split_at_mut(pi);
-            let (c, p) = (&lo[i], &mut hi[0]);
+        for i in 0..self.grids.len() {
+            let (lo, hi) = self.grids.split_at_mut(i + 1);
+            let c = &lo[i];
             let Some(par) = &c.par else { continue };
             pace.tick().await;
-            for (k, &s) in c.seen.iter().enumerate() {
-                if s == 0 {
-                    continue;
-                }
+            for (k, (&s, &of)) in c.seen.iter().zip(&c.of).enumerate() {
+                let Some(up) = c.spaces.get(of as usize).and_then(|sp| sp.up).filter(|_| s != 0) else { continue };
                 for &pk in &par[k * 8..k * 8 + 8] {
                     if pk >= 0 {
-                        p.seen[pk as usize] |= s;
+                        hi[up - i - 1].seen[pk as usize] |= s;
                     }
                 }
             }
@@ -982,10 +1075,10 @@ impl Lod {
         // (what an earlier list picked stands: no new cells, marks or moves since)
         let next = self.near_next.take();
         let picked = next.is_some();
-        // the candidates beside those in new cells: their age in periods, entry, probe
+        // the candidates beside those in new cells: their age in periods, run, probe
         let mut due: Vec<(f32, u32, u32)> = vec![];
-        for (i, g) in self.grids.iter_mut().enumerate().filter(|(i, _)| !picked && i % nls != 0) {
-            let p = near_period(i % nls);
+        for (i, g) in self.grids.iter_mut().enumerate().filter(|(i, _)| !picked && level(*i, nls) != 0) {
+            let p = near_period(level(i, nls));
             for j in 0..g.n_act {
                 if j % STEP == STEP - 1 {
                     pace.tick().await;
@@ -1030,7 +1123,7 @@ impl Lod {
         }
         self.near_next = (self.ahead > 0).then_some(next);
         let traced = list.len() as u32;
-        for (i, g) in self.grids.iter().enumerate().filter(|(i, _)| (!picked || !marked) && i % nls != 0) {
+        for (i, g) in self.grids.iter().enumerate().filter(|(i, _)| (!picked || !marked) && level(*i, nls) != 0) {
             for &k in &g.act[..g.n_act] {
                 if (!marked || g.near_forced[k as usize] == stamp) && g.near_at[k as usize] != stamp {
                     list.push((bases[i] + k) << 1);
@@ -1040,7 +1133,7 @@ impl Lod {
         (list, traced)
     }
 
-    /// This frame's work list. `bases[i]` = global index of level i's first probe; `near_base` = bases[1].
+    /// This frame's work list. `bases[i]` = global index of the first probe of run i's level.
     /// `marked`: the shaders mark what is read and what changed (settings lodVis), without which every probe counts as
     /// needed. `budget`: the frame's work, in cascade texels (a near-field probe counts as NEAR_COST of them), new cells,
     /// moved texels and the wake lists included (None: SWEEP_DIRS of the sweep's directions, everything else uncut).
@@ -1116,8 +1209,6 @@ impl Lod {
             g.hot = hot;
         }
         pace.tick().await;
-        let mut by_level: Vec<usize> = (0..n).collect();
-        by_level.sort_by_key(|&i| (i % nls, i));
         let mut slices: Vec<Vec<u32>> = vec![vec![]; n];
         let mut subs: Vec<Vec<u32>> = vec![vec![]; n];
         // new cells
@@ -1128,7 +1219,7 @@ impl Lod {
         }
         // The moved sub-units, by their index within the probe (a direction range, the same of every probe), from the
         // entry's cursor on: at most a lag's part of a probe's, and of the entries' MOVED_SHARE of the frame.
-        let lag: Vec<u64> = (0..n).map(|i| ((1u32 << (i % nls).min(5)) / 4).clamp(1, MOVED_LAG) as u64).collect();
+        let lag: Vec<u64> = (0..n).map(|i| ((1u32 << level(i, nls).min(5)) / 4).clamp(1, MOVED_LAG) as u64).collect();
         let owed: Vec<u64> = self.grids.iter().map(|g| g.owed.count.iter().map(|&c| c as u64).sum()).collect();
         let want: Vec<u64> = (0..n).map(|i| (owed[i] * SUB_TEXELS as u64).div_ceil(lag[i])).collect();
         let all: u64 = want.iter().sum();
@@ -1181,7 +1272,7 @@ impl Lod {
         }
         // the sweeps keep SWEEP_SHARE of what is left here from the kinds after this one, as far as they can use it: each
         // takes LATENCY frames at least
-        let idle = |i: usize| i % nls < IDLE_LEVELS && !all_need;
+        let idle = |i: usize| level(i, nls) < IDLE_LEVELS && !all_need;
         let (mut read, mut rest) = (0u64, 0u64);
         for (i, g) in self.grids.iter().enumerate() {
             let c = (g.upl * g.ut) as u64;
@@ -1201,7 +1292,7 @@ impl Lod {
         // (the sweep runs those that wait as well)
         let left = cap.saturating_sub(used + kept);
         let mut room = left - want.min(left / 2);
-        for &i in &by_level {
+        for i in 0..n {
             let g = &mut self.grids[i];
             let c = g.upl as u64 * g.ut as u64;
             let upl = g.upl as usize;
@@ -1281,7 +1372,7 @@ impl Lod {
         }
         // what budget is left goes to the wake grants (a slot can hold more than the last one read back), up to every
         // slice of the entry
-        for &i in &by_level {
+        for i in 0..n {
             let g = &self.grids[i];
             let all = g.pos.len() as u64 * g.upl as u64;
             let more = (cap.saturating_sub(used) / g.ut.max(1) as u64).min(all.saturating_sub(wake[i]));
@@ -1315,7 +1406,7 @@ impl Lod {
             texels += l.len() as u64 * *t as u64;
         }
         let irr0 = list.len() as u32;
-        for i in (0..n).step_by(nls) {
+        for i in (0..n).filter(|&i| level(i, nls) == 0) {
             for &e in &slices[i] {
                 list.push((bases[i] + (e >> 2)) << 1);
             }
@@ -1348,7 +1439,7 @@ impl Lod {
         self.last_cam = None;
     }
 
-    /// Level i's active probes, by level-local index (probe-age overlay).
+    /// Run i's active probes, by their slots (probe-age overlay).
     pub fn active(&self, i: usize) -> &[u32] {
         let g = &self.grids[i];
         &g.act[..g.n_act]
@@ -1477,10 +1568,25 @@ pub mod tests {
         let p0: Vec<[f32; 4]> = (0..10).map(|k| [0.05 + 0.1 * (k % 4) as f32, 0.05, 0.05, 1.0]).collect();
         let p1: Vec<[f32; 4]> = (0..5).map(|k| [0.1 + 0.2 * (k % 2) as f32, 0.1, 0.1, 1.0]).collect();
         let levels = [(0.1, p0.as_slice(), [4, 4, 4], units_per_probe(4)), (0.2, p1.as_slice(), [2, 2, 2], units_per_probe(8))];
-        let mut lod = Lod::new(&levels, &[None, None], &[[0.0; 3], [0.0; 3]], &[None, None], 2);
+        let mut lod = one_stack(&levels);
         lod.set_shells(&[(0.0, 0.2, 4), (0.2, 0.6, 8)]);
         now(lod.update_active([0.0; 3], 10.0, &Pace::free()));
         lod
+    }
+
+    /// A stack of these levels (spacing, positions, window, slices per probe) about the origin, without links.
+    fn one_stack(levels: &[(f32, &[[f32; 4]], [usize; 3], u32)]) -> Lod {
+        let entries: Vec<SpaceInit> = levels.iter().map(|&(s, _, dims, _)| SpaceInit { s, dims, min: [0.0; 3], inner: None }).collect();
+        let pos: Vec<Vec<[f32; 4]>> = levels.iter().enumerate().map(|(e, l)| l.1.iter().map(|p| [p[0], p[1], p[2], e as f32]).collect()).collect();
+        Lod::new(&entries, &pos.iter().zip(levels).map(|(pos, l)| SlotsInit { pos, par: None, upl: l.3 }).collect::<Vec<_>>())
+    }
+
+    /// Level e's window of that stack moves to `min`, and these of its slots (position, normal) change.
+    fn reset_entry(lod: &mut Lod, e: usize, min: [f32; 3], slots: &[(u32, Vec3, Vec3)], fresh: &[(u32, bool)]) {
+        let slots: Vec<_> = slots.iter().map(|&(k, p, n)| (k, e as u32, p, n)).collect();
+        let par = lod.grids[e].par.clone();
+        lod.move_window(e, min);
+        lod.change(e, &slots, fresh, std::iter::empty(), |k| Some(par.as_ref()?[8 * k..8 * k + 8].try_into().unwrap()));
     }
 
     /// `schedule` looks at every probe
@@ -1540,13 +1646,41 @@ pub mod tests {
     fn new_cells_run_over_the_budget() {
         let mut lod = two_levels();
         let slots = [1, 3].map(|k| (k, Vec3::from(lod.grids[1].pos[k as usize]), Vec3::Y));
-        lod.reset_entry(1, [0.0; 3], &slots, &[(1, false), (3, false)]);
+        reset_entry(&mut lod, 1, [0.0; 3], &slots, &[(1, false), (3, false)]);
         now(lod.update_active([0.0; 3], 10.0, &Pace::free()));
         let w = now(lod.schedule(false, &[0, 10], Some(0), &Pace::free()));
         let (o, n) = w.seg[1];
         assert_eq!(w.list[o as usize..(o + n) as usize].iter().map(|e| (e >> 2, e & 1)).collect::<Vec<_>>(), vec![(2, 1), (3, 1), (6, 1), (7, 1)]);
         assert_eq!(w.seg[0].1, 0);
         assert_eq!(now(lod.schedule(false, &[0, 10], Some(0), &Pace::free())).texels, 0);
+    }
+
+    /// A probe that merges into others runs only once one of them has light or gets it in the same frame.
+    #[test]
+    fn a_probe_waits_for_a_parent_with_light() {
+        let pos = [vec![[0.05, 0.05, 0.05, 0.0], [0.15, 0.05, 0.05, 0.0]], vec![[0.1, 0.1, 0.1, 1.0], [0.3, 0.1, 0.1, 1.0]]];
+        let link = |p: i32| [p, -1, -1, -1, -1, -1, -1, -1];
+        let entries = [(0.1, [4; 3]), (0.2, [2; 3])].map(|(s, dims)| SpaceInit { s, dims, min: [0.0; 3], inner: None });
+        let par = Some([link(0), link(-1)].concat());
+        let mut lod = Lod::new(&entries, &[SlotsInit { pos: &pos[0], par, upl: units_per_probe(4) }, SlotsInit { pos: &pos[1], par: None, upl: units_per_probe(8) }]);
+        lod.set_shells(&[(0.0, 0.2, 4), (0.2, 0.6, 8)]);
+        // the level-0 probes a frame runs, over the sweep's whole round
+        let ran = |lod: &mut Lod, frames: u32| {
+            now(lod.update_active([0.0; 3], 10.0, &Pace::free()));
+            let mut all = std::collections::BTreeSet::new();
+            for _ in 0..frames {
+                let w = now(lod.schedule(true, &[0, 2], None, &Pace::free()));
+                let of = |(o, n): (u32, u32), per: u32| w.list[o as usize..(o + n) as usize].iter().map(move |e| (e >> 2) / per).collect::<Vec<_>>();
+                all.extend(of(w.seg[0], 1));
+                all.extend(of((w.dirs[0].0, w.dirs[0].1), DIRS));
+            }
+            all.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(ran(&mut lod, 2 * LATENCY), [0], "probe 1 has no parent");
+        let new = |e: u32, k: u32| [(k, e, Vec3::from_slice(&pos[e as usize][k as usize][..3]), Vec3::Y)];
+        lod.change(1, &new(1, 1), &[(1, false)], std::iter::empty(), |_| None);
+        lod.change(0, &new(0, 1), &[(1, false)], std::iter::empty(), |_| Some(link(1)));
+        assert!(ran(&mut lod, 1).contains(&1), "in the frame its new parent runs");
     }
 
     /// Near fields: a new cell's traces in its first frame, a changed one's LATENCY frames after its last trace, an
@@ -1611,7 +1745,7 @@ pub mod tests {
     }
 
     /// The active sets kept up as slots change hands, links change and the camera moves are those worked out afresh: a
-    /// probe within its level's range, or a parent of an active one.
+    /// probe within its level's range, or a parent of one, that has a parent itself where it merges into others.
     #[test]
     fn active_sets_follow_changed_slots() {
         let mut lod = two_levels();
@@ -1628,7 +1762,7 @@ pub mod tests {
             for e in 0..2 {
                 let k = rnd(pos[e].len() as u32);
                 pos[e][k as usize] = if rnd(4) == 0 { crate::rings::FAR } else { Vec3::new(min + 0.1 * rnd(8) as f32, 0.1 * rnd(4) as f32, 0.05) };
-                lod.reset_entry(e, [min, 0.0, 0.0], &[(k, pos[e][k as usize], Vec3::Y)], &[(k, false)]);
+                reset_entry(&mut lod, e, [min, 0.0, 0.0], &[(k, pos[e][k as usize], Vec3::Y)], &[(k, false)]);
             }
             let k = rnd(10) as usize;
             links[k].idx = std::array::from_fn(|_| rnd(6) as i32 - 1);
@@ -1636,19 +1770,91 @@ pub mod tests {
             for (l, p) in links.iter_mut().zip(&pos[0]) {
                 l.idx = l.idx.map(|i| if *p == crate::rings::FAR || i >= 0 && pos[1][i as usize] == crate::rings::FAR { -1 } else { i });
             }
-            lod.update_parents(0, &(0..).zip(links.iter().copied()).collect::<Vec<_>>());
+            lod.change(0, &[], &[], 0..10, |k| Some(links[k].idx));
             let cam = [min + 0.1 * rnd(6) as f32, 0.0, 0.0];
             let r = [0.1, 0.3][rnd(2) as usize];
             now(lod.update_active(cam, r, &Pace::free()));
             let near = |p: Vec3, s: f32| p.distance(cam.into()) <= r * s / 0.1 + 3.0 * s;
             let a0: Vec<bool> = pos[0].iter().map(|&p| near(p, 0.1)).collect();
             let a1: Vec<bool> = (0..5).map(|k| near(pos[1][k], 0.2) || (0..10).any(|c| a0[c] && links[c].idx.contains(&(k as i32)))).collect();
+            // (and a parent to read, which is active with it)
+            let a0 = a0.iter().zip(&links).map(|(&a, l)| a && l.idx.iter().any(|&i| i >= 0)).collect();
             for (i, want) in [a0, a1].into_iter().enumerate() {
                 let mut got = vec![false; want.len()];
                 lod.active(i).iter().for_each(|&k| assert!(!std::mem::replace(&mut got[k as usize], true)));
                 assert_eq!(got, want, "step {step} level {i}");
             }
         }
+    }
+
+    /// Two stacks of two levels share the levels' slots: as slots go from one stack's probe to the other's, the active sets and
+    /// what the marks reach are those of a schedule that starts with them, through both tops.
+    #[test]
+    fn stacks_share_a_levels_slots() {
+        // entry e = stack · 2 + level, spacing 0.1 · 2^(stack + level): slots 0..12 of level 0 and 0..8 of level 1
+        let spacing = |e: usize| 0.1 * (1 << (e / 2 + e % 2)) as f32;
+        let entries = || (0..4).map(|e| SpaceInit { s: spacing(e), dims: [8; 3], min: [0.0; 3], inner: None }).collect::<Vec<_>>();
+        let mut seed = 3u32;
+        let mut rnd = |n: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) % n
+        };
+        let mut pos: [Vec<[f32; 4]>; 2] = [12, 8].map(|n| vec![[crate::rings::FAR.x; 4]; n]);
+        for (l, p) in pos.iter_mut().enumerate() {
+            p.iter_mut().for_each(|p| p[3] = l as f32);
+        }
+        let mut idx: [Vec<[i32; 8]>; 2] = [vec![[-1; 8]; 12], vec![[-1; 8]; 8]];
+        let make = |pos: &[Vec<[f32; 4]>; 2], idx: &[Vec<[i32; 8]>; 2]| {
+            let mut lod = Lod::new(&entries(), &[0, 1].map(|l| SlotsInit { pos: &pos[l], par: Some(idx[l].concat()), upl: units_per_probe(4 << l) }));
+            lod.set_shells(&[(0.0, 0.2, 4), (0.2, 0.6, 8), (0.0, 0.4, 4), (0.4, 1.2, 8)]);
+            lod
+        };
+        let mut lod = make(&pos, &idx);
+        assert_eq!(lod.grids.len(), 3);
+        let bases = [0, 12, 12];
+        let mut spread = 0;
+        for step in 0..300u32 {
+            let l = rnd(2) as usize;
+            let k = rnd(pos[l].len() as u32) as usize;
+            let e = 2 * rnd(2) as usize + l;
+            let p = if rnd(4) == 0 { crate::rings::FAR } else { Vec3::from([0; 3].map(|_| spacing(e) * (rnd(8) as f32 + 0.5))) };
+            pos[l][k] = p.extend(e as f32).to_array();
+            // each probe's parents: some of its parent entry's
+            let was = idx.clone();
+            for (i, l) in (0..2).flat_map(|l| (0..pos[l].len()).map(move |i| (i, l))) {
+                let up = crate::rings::parent_entry(pos[l][i][3] as usize, 2, 4).filter(|_| pos[l][i][0] < 1e8);
+                let of: Vec<i32> = (0..8).filter(|&q: &usize| up.is_some_and(|u| pos[1][q][0] < 1e8 && pos[1][q][3] as usize == u) && (q + i) % 3 != 0).map(|q| q as i32).collect();
+                idx[l][i] = std::array::from_fn(|j| of.get(j).copied().unwrap_or(-1));
+            }
+            for m in 0..2 {
+                let slots: Vec<_> = (m == l).then_some((k as u32, e as u32, p, Vec3::Y)).into_iter().collect();
+                let linked: Vec<u32> = (0..idx[m].len()).filter(|&i| idx[m][i] != was[m][i]).map(|i| i as u32).collect();
+                lod.change(m, &slots, &slots.iter().map(|s| (s.0, false)).collect::<Vec<_>>(), linked.into_iter(), |i| Some(idx[m][i]));
+            }
+            let (cam, r) = ([0.1 * rnd(12) as f32, 0.0, 0.0], [0.1, 0.4][rnd(2) as usize]);
+            let mut fresh = make(&pos, &idx);
+            fresh.grids.iter_mut().zip(&lod.grids).for_each(|(f, g)| f.new_cell.clone_from(&g.new_cell));
+            // a readable probe of level 0, and none that no slot holds
+            let m = rnd(12);
+            let marks = [if pos[0][m as usize][0] < 1e8 { 1 << (2 * m) } else { 0 }, 0, 0, step + 1, 0, 0, 0];
+            for l in [&mut lod, &mut fresh] {
+                now(l.update_active(cam, r, &Pace::free()));
+                now(l.apply_marks(&marks, &bases, 20, &Pace::free()));
+            }
+            for (i, (a, b)) in lod.grids.iter().zip(&fresh.grids).enumerate() {
+                let sorted = |g: &LodGrid| {
+                    let mut v = g.act[..g.n_act].to_vec();
+                    v.sort_unstable();
+                    v
+                };
+                assert_eq!(sorted(a), sorted(b), "step {step}, run {i}: active");
+                assert_eq!((&a.refs, &a.of), (&b.refs, &b.of), "step {step}, run {i}");
+                let seen = |g: &LodGrid| (0..g.of.len()).map(|k| if g.of[k] == NO_SPACE { 0 } else { g.seen[k] }).collect::<Vec<_>>();
+                assert_eq!(seen(a), seen(b), "step {step}, run {i}: marked");
+                spread += (i == 2 && seen(a).iter().any(|&s| s != 0)) as usize;
+            }
+        }
+        assert!(spread > 0, "no mark reached the last top");
     }
 
     /// The marks read back (need_bits.wgsl) reach the probes and their linker parents, and go when they do.
@@ -1737,7 +1943,8 @@ pub mod tests {
                 if f % 11 == 10 {
                     let k = f % 5;
                     let p = l.grids[1].pos[k as usize].into();
-                    l.reset_entry(1, l.grids[1].min, &[(k, p, Vec3::Y)], &[(k, false)]);
+                    let min = l.space(1).min;
+                    reset_entry(l, 1, min, &[(k, p, Vec3::Y)], &[(k, false)]);
                     now(l.update_active([0.0; 3], 10.0, &Pace::free()));
                 }
                 if f % 7 < 3 {
@@ -1865,7 +2072,7 @@ pub mod tests {
         let grid = |s: f32, w: usize, n: usize| -> Vec<[f32; 4]> { (0..n).map(|k| [s * ((k % w) as f32 + 0.5), s * ((k / w) as f32 + 0.5), 0.05, 1.0]).collect() };
         let (p0, p1) = (grid(0.1, 16, 160), grid(0.2, 8, 80));
         let levels = [(0.1, p0.as_slice(), [16, 10, 1], units_per_probe(4)), (0.2, p1.as_slice(), [8, 10, 1], units_per_probe(8))];
-        let mut lod = Lod::new(&levels, &[None, None], &[[0.0; 3], [0.0; 3]], &[None, None], 2);
+        let mut lod = one_stack(&levels);
         lod.set_shells(&[(0.0, 0.2, 4), (0.2, 0.6, 8)]);
         now(lod.update_active([0.0; 3], 10.0, &Pace::free()));
         now(lod.schedule(false, &[0, 160], None, &Pace::free()));
@@ -1909,7 +2116,7 @@ pub mod tests {
     fn unread_fine_probes_run_in_one_sweep_of_four() {
         let p: Vec<[f32; 4]> = (0..64).map(|k| [(k % 4) as f32 + 0.5, (k / 4 % 4) as f32 + 0.5, (k / 16) as f32 + 0.5, 1.0].map(|v| v * 0.1)).collect();
         let level = |s| (s, p.as_slice(), [4usize; 3], units_per_probe(4));
-        let mut lod = Lod::new(&[level(0.1), level(0.1), level(0.1)], &[None, None, None], &[[0.0; 3]; 3], &[None; 3], 3);
+        let mut lod = one_stack(&[level(0.1), level(0.1), level(0.1)]);
         lod.set_shells(&[(0.0, 0.2, 4); 3]);
         now(lod.update_active([0.0; 3], 10.0, &Pace::free()));
         let bases = [0, 64, 128];
@@ -1985,7 +2192,7 @@ pub mod tests {
         let p: Vec<[f32; 4]> = (0..4096).map(|k| [(k % 16) as f32 + 0.5, (k / 16 % 16) as f32 + 0.5, (k / 256) as f32 + 0.5, 1.0].map(|v| v * 0.1)).collect();
         // (stacks of one level that is not a fine one: none is skipped)
         let level = |r| (0.1, p.as_slice(), [16usize; 3], units_per_probe(r));
-        let mut lod = Lod::new(&[level(4), level(4), level(8)], &[None, None, None], &[[0.0; 3]; 3], &[None; 3], 3);
+        let mut lod = one_stack(&[level(4), level(4), level(8)]);
         lod.set_shells(&[(0.0, 0.2, 4), (0.0, 0.2, 4), (0.2, 0.6, 8)]);
         now(lod.update_active([0.0; 3], 10.0, &Pace::free()));
         let bases = [0, 4096, 8192];

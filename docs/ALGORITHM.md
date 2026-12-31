@@ -295,10 +295,15 @@ The first camera is reached the same way (`RingSet::place`). Before the first fr
 have 32768 cells near a surface together, which the web page has stored with the scene's fields for a scene as it opens (src/stored.rs);
 the web build then goes on with the others for as long as pipelines wait to compile, as nothing could be drawn sooner. The job does the rest,
 also while pipelines still compile, so the first lit frame has the finer probes where the compile leaves time; that frame traces them all.
-Each level's slots are a cache over the cells it has snapped: a cell takes a free slot, and with none free the slot
-of the resident ranked last if that ranks after it, by distance outside the view frustum (0 inside), then from the
-eye. An evicted cell stays known and takes a slot back when the view brings it up the ranking, looked at again whenever the view has turned
-or moved by a cell at the window's edge. Each (stack, level) pair thus holds about (2K)² × surface density
+Each level's slots are one pool shared by all stacks, a cache over the cells they have snapped: a cell takes a free slot, and with none free the slot
+of the resident ranked last if that ranks after it (rings.rs `rank`): the coarsest stack's come first, whatever the view; then by the distance outside
+the view frustum (0 inside), then coarser stacks before finer ones, then from the eye. So what lies farthest out of view gives way first, then
+the finest stack's, and the last stack always has all its probes. Nothing is taken from a cell while a slot is free. An evicted cell stays known and
+takes a slot back when the view brings it up the ranking, looked at again whenever the view has turned
+or moved by a cell at the window's edge. The rank depends on the view alone, so every way to a view ends with the same probes there.
+A stack's selection box reaches only as far as all its cells in view have a probe (`Boxes::reach`): what a coarser stack lights
+goes over to a finer one only once that one is there.
+Each (stack, level) pair thus holds about (2K)² × surface density
 probes with the same texel count, so probe memory, the probe count the scheduler walks and the cascade passes grow
 with the number of stacks, log₂(scene size / K·s₀), not with the scene's area.
 
@@ -336,7 +341,7 @@ merge that finds no probe of a level at a point takes the next level of the stac
 window's edge. Cells that enter are new slots like any
 other (below): every slice is due, so they trace and merge their parents in the frame they enter.
 
-Each window keeps a fixed pool of probe slots (1.25× its first fill, 16 spare at least) and a toroidal cell index
+Each level keeps a fixed pool of probe slots (1.25× its first fill, 16 spare at least for each stack), and each window a toroidal cell index
 (world cell a at a mod dims, offset per level in the shaders), so a move frees the slots of the cells that left,
 snaps the cells that entered against the CPU geometry by the same per-cell rule as above (a cell's probe
 depends only on the geometry at it and at its neighbour along the normal), relinks that level and the levels that
@@ -366,9 +371,9 @@ Cells enter outside every box a lookup reads, and new slots count as newly activ
 always updates: they trace their own interval and merge their parents' radiance before the camera comes close
 enough to read them.
 
-Level entries are numbered stack · levels + level. Every stack's level 0 comes first in the global probe order (they
+Level entries are numbered stack · levels + level. Global probes are the levels' slots, one level after the other, level 0 first (its probes
 carry the light visibility cache, and the irradiance pass), the others after
-(near-field tiles). Probes of stack j > 0 deep inside box j − 1 (past its band and two cells) update only as linker
+(near-field tiles). A probe's position holds its entry (g_pn w). Probes of stack j > 0 deep inside box j − 1 (past its band and two cells) update only as linker
 parents, but for its top level's: where a finer level has no probe, lookups fall back to the coarser stacks' tops. Every level merges into the next level of its stack; a stack's top level merges into the next stack's top
 level (`rings::parent_entry`: the same directions at twice the spacing, so one parent texel per child texel), whose
 window covers it. Only the last stack's top level traces to the scene diagonal. The specular lobe's levels run up to
@@ -673,7 +678,8 @@ takes little longer than one over the longest rays. Only the sum over a texel's 
   hit to shade;
 - the shading runs on all listed hits, one per invocation: direct light from the visibility cache (the lights whose
   cached factor is not 0), bounce from the probes' irradiance of the last frame;
-- the merge runs in dependency waves, top-down, an entry after the entry it merges into: it adds the parents' texels to
+- the merge runs in dependency waves, top-down, a run after those it merges into (rings.rs `runs`: each level of all stacks together, but
+  the stacks' tops, which merge into each other, one by one): it adds the parents' texels to
   the texel's own, blends into the history and accounts the slices' changes, with no field reads.
 A slice both in the work list and in a wake list runs once, from the work list if its cell is new. A full update runs in chunks of 2^19
 texels, each through the five kernels, parents' texels first. A wake list's length is known on the GPU alone; its
