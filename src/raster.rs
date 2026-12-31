@@ -562,8 +562,8 @@ pub struct RasterPass {
     clusters: Vec<Cluster>,
     /// visible triangle ranges this frame (merged), from cull()
     draw: Vec<(u32, u32)>,
-    /// cull()'s visible clusters: (alpha-masked, distance band, index)
-    seen: Vec<(bool, u32, u32)>,
+    /// cull()'s visible clusters, in one number each to sort by: alpha-masked, distance band, index
+    seen: Vec<u64>,
     /// base-colour texture arrays per bucket (shared with the path-traced reference)
     pub base_tex: Vec<wgpu::TextureView>,
     /// skinned meshes: vertices drawn (3 per triangle), skinning matrices, pipeline
@@ -912,8 +912,9 @@ impl RasterPass {
     }
 
     /// Frustum-cull the clusters for this camera (proj = tan_h, aspect) and merge the visible ones into draw ranges, the
-    /// nearest first, so that the depth test drops what lies behind them before it is shaded. Distances sort in bands an
-    /// eighth wider each: clusters next to each other in the index buffer and in one band draw as one range.
+    /// nearest first, so that the depth test drops what lies behind them before it is shaded. Distances sort in eight
+    /// bands a doubling: clusters next to each other in the index buffer and in one band draw as one range, and every
+    /// range costs the CPU.
     pub fn cull(&mut self, eye: Vec3, rt: Vec3, up: Vec3, fw: Vec3, tan_h: f32, aspect: f32) {
         if std::env::var_os("RASTER_NOCULL").is_some() {
             self.draw = vec![(0, self.n_opaque), (self.n_opaque, self.n_tri)];
@@ -935,11 +936,12 @@ impl RasterPass {
                 }
             }
             let near = (d.length() - c.radius).max(0.1);
-            self.seen.push((c.start >= self.n_opaque, ((near / 0.1).ln() / 1.125f32.ln()) as u32, i as u32));
+            // (the band: a float's exponent and the first three bits of its fraction)
+            self.seen.push(((c.start >= self.n_opaque) as u64) << 63 | ((near.to_bits() >> 20) as u64) << 32 | i as u64);
         }
         self.seen.sort_unstable();
-        for &(_, _, i) in &self.seen {
-            let c = &self.clusters[i as usize];
+        for &key in &self.seen {
+            let c = &self.clusters[key as u32 as usize];
             match self.draw.last_mut() {
                 Some(last) if last.1 == c.start && c.start != self.n_opaque => last.1 = c.end,
                 _ => self.draw.push((c.start, c.end)),
