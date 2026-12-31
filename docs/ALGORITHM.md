@@ -895,23 +895,26 @@ within 2° of theirs interpolated. Light that varies smoothly by a tenth across 
 far less than that. Every other pixel, and every glossy one, whose highlights need each light's factor, visits the lights.
 
 Interpolated from the grid, a shadow edge narrower than a cell would turn into steps a cell long. So between those two
-passes the cells such an edge may cross are refined. `dl_edge_main` lists, with the lights concerned, each cell whose 4x4
-corners (its own and those around them: an edge's faint rim reaches into cells whose own corners agree) have factors for a
-light that differ by more than 0.35, and each whose own corners lie on different surfaces (a contact shadow along the crease
-can be thinner than a cell), where that can make more than 3% of the direct light there; not lights weak enough to take
-the probes' factors (below), which both the grid and its cells do (not on moving objects: the probes around
-them stand in the room or in the object itself). The marching passes, run again, march these
-lights at the listed cells' own pixels. The tile's proofs are used where the pixel's ray starts inside the tile's ball. The fill then
-takes such a cell's samples in place of its corners. Where every pixel of the listed
-cells would take more than 131,072 samples, they are spaced by the least number of pixels that stays below that, in all
-cells alike and at most half a cell, and the fill interpolates between them, also across the borders of neighbouring
-refined cells, which softens the edges. Every listed cell is refined, with 2x2 samples at least, also where that takes
-more: the list is in the order the cells arrive, which changes from frame to frame, so any that were left out would be
-others each frame, and the shadow edges of a still picture would flicker. An image of up to 480,000 pixels marches every
-pixel of its listed cells: strips a pixel wide are common in it, and which of them samples farther apart meet would
-change with TAA's offset. The grid bounds the cost: four samples for each
-of its points. (Only past 16.7 million pixels, or at a stride given as a number, can that be more than the lists hold; then
-the cells beyond them keep the grid's corners.) The lights that aren't marched there take the grid corners' factor.
+passes the cells such an edge may cross are refined. `dl_edge_main` lists, with the lights concerned, each cell whose
+4x4 corners (its own and those around them: an edge's faint rim reaches into cells whose own corners agree) have factors
+for a light that differ by more than 0.35, and each whose own corners lie on different surfaces (a contact shadow along
+the crease can be thinner than a cell), where that can make more than 3% of the direct light there; not lights weak
+enough to take the probes' factors (below), which both the grid and its cells do (not on moving objects: the probes
+around them stand in the room or in the object itself). The marching passes, run again, march these lights at the listed
+cells' own pixels. The tile's proofs are used where the pixel's ray starts inside the tile's ball. The fill then takes
+such a cell's samples in place of its corners. Where every pixel of the listed cells would take more than 131,072
+samples, they are spaced by the least number of pixels that stays below that, in all cells alike and at most half a
+cell, and the fill interpolates between them, also across the borders of neighbouring refined cells. Where the samples
+around a pixel, on its own surface, differ for a light by more than 0.35, a shadow's edge runs between them, and where
+it does can't be told from them: interpolated, it would be a blur or a step that moves with TAA's offset from frame to
+frame. So `dl_part_main` lists those pixels, and `dl_part_ray_main` marches those lights for each of them. Every listed
+cell is refined, with 2x2 samples at least, also where that takes more: the list is in the order the cells arrive, which
+changes from frame to frame, so any that were left out would be others each frame, and the shadow edges of a still
+picture would flicker. An image of up to 480,000 pixels marches every pixel of its listed cells: strips a pixel wide are
+common in it, and which of them samples farther apart meet would change with TAA's offset. The grid bounds the cost:
+four samples for each of its points. (Only past 16.7 million pixels, or at a stride given as a number, can that be more
+than the lists hold; then the cells beyond them keep the grid's corners.) The lights that aren't marched there take the
+grid corners' factor.
 
 A light whose unshadowed irradiance at a grid pixel is at most 5% / N of that of the N lights reaching it takes its
 shadow factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of

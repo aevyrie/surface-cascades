@@ -1083,6 +1083,7 @@ fn dl_refined(px: vec2u) -> u32 {
 // The marched corners' packed factors, transposed: word w of the four corners in w[w] (S_WORDS <= 6), so a light's four
 // factors are one byte of each component; m: the lights each corner evaluated; b: the corners' weights
 struct DlCorners { w0: vec4u, w1: vec4u, w2: vec4u, w3: vec4u, w4: vec4u, w5: vec4u, m: vec4u, b: vec4f }
+var<private> g_dl_between: bool = false;   // dl_corners' pixel lies between a refined cell's samples
 // from the grid (at: the cell's entry in the list plus 1, 0: none), or in a refined cell from the samples around px, the
 // next cell's first ones past its last
 fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
@@ -1091,6 +1092,7 @@ fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
     let q = u32(hist[dl_refined_at(0u) - 1u].x); m = dl_side(q); c0 = cell + ((px - cell) / q) * q;
     st = min(vec2u(q), cell + s - c0); s = q;
   }
+  g_dl_between = at != 0u && any(px != c0);
   let fr = vec2f(px - c0) / vec2f(st);
   let fp = 2. * frame.tan_h / frame.res.y * dot(p - frame.eye.xyz, frame.fw.xyz);   // a pixel's footprint at p
   var C = DlCorners(); var dn = 1e30; var near = vec4f(0.);   // the corner nearest p's plane
@@ -1176,11 +1178,13 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
     S = spec_surf(n, V, mat, ends);
   }
   let at = dl_refined(px); var C = dl_corners(px, p, n, at);
+  // the lights marched for the pixel itself (dl_part_main): g_dl_f holds their factors
+  var own = 0u; if (g_dl_between) { let k = dl_part_at(px); own = bitcast<vec4u>(hist[k.y]).w; if (own != 0u) { dl_load(k); } }
   var miss = 0u; let nl = min(frame.num_lights, MAX_LIGHTS);
   for (var t = 0u; t < 3u; t++) {
     let todo = select(miss, ALL_SLOTS, t == 0u); miss = 0u;
     for (var j = 0u; j <= nl; j++) {   // the spheres, then the sun
-      let sun = j == nl; let i = select(j, 8u, sun); let f = dl_corner_fac(C, i);
+      let sun = j == nl; let i = select(j, 8u, sun); let f = select(dl_corner_fac(C, i), factor(g_dl_f, i), (own & (1u << i)) != 0u);
       if ((todo & (1u << i)) == 0u || f == 0.) { continue; }
       var L: Lit; if (sun) { L = lit_sun(n, ro); } else { L = lit_sphere(i, p, n, ro); }
       if (L.s <= 0.) { continue; }
@@ -1190,7 +1194,7 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
     }
     for (var i = 0u; i < n_rects(); i++) {
       let b = 1u << (9u + i); if ((todo & b) == 0u) { continue; }
-      let f = dl_corner_fac(C, 9u + i); g_dl_sh = 0.;
+      let f = select(dl_corner_fac(C, 9u + i), factor(g_dl_f, 9u + i), (own & b) != 0u); g_dl_sh = 0.;
       if (f != 0.) {
         let L = lit_rect(i, p, n, ro);
         if (L.s > 0.) {
@@ -1774,6 +1778,60 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
   // the workgroups for every pixel of the cells, or DL_REFINE_MAX samples, or 2x2 samples a cell
   atomicMax(&edges[1], (min(max(min((e + 1u) * s * s, dl_refine_max()), 4u * (e + 1u)), dl_room()) + 63u) / 64u); atomicStore(&edges[2], 1u); atomicStore(&edges[3], 1u);
   var h = bitcast<vec4u>(hist[k0]); h.z = e + 1u; hist[k0] = bitcast<vec4f>(h);
+}
+// The pixels between a refined cell's samples whose own surface's samples disagree about a light: a shadow's edge runs
+// between them, and where it does can't be told from them. dl_part_main (over the samples, each for the pixels up to the next ones)
+// lists them, dl_part_ray_main marches those lights, and dl_fill_px takes these factors in place of the samples'.
+// A pixel's factors and the lights they are for (.w of the second) stand where the fill then writes its light.
+fn dl_part_at(px: vec2u) -> vec2u { let di = px.y * u32(frame.res.x) + px.x; return vec2u(di, npx() + di); }
+// the lights whose factors differ by more than DL_APART between the samples of C in `among`
+const DL_APART: f32 = .35;
+fn dl_split(C: DlCorners, among: vec4<bool>) -> u32 {
+  let w = array<vec4u, 6>(C.w0, C.w1, C.w2, C.w3, C.w4, C.w5); var m = 0u;
+  for (var k = 0u; k < S_WORDS; k++) {
+    var hi = vec4f(0.); var lo = vec4f(1.);
+    for (var j = 0u; j < 4u; j++) {
+      if (!among[j]) { continue; }
+      let on = ((vec4u(C.m[j] >> (4u * k)) >> vec4u(0u, 1u, 2u, 3u)) & vec4u(1u)) != vec4u(0u); let x = unpack4x8unorm(w[k][j]);
+      hi = max(hi, select(vec4f(0.), x, on)); lo = min(lo, select(vec4f(1.), x, on));
+    }
+    m |= dot(select(vec4u(0u), vec4u(1u, 2u, 4u, 8u), hi - lo > vec4f(DL_APART)), vec4u(1u)) << (4u * k);
+  }
+  return m;
+}
+@compute @workgroup_size(8, 8)
+fn dl_part_main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let cells = atomicLoad(&edges[0]); let t = 64u * wid.x + li; let cell = dl_cell(t, cells); if (cell == 0u) { return; }
+  let a = dl_px(t, cells, vec2u(atomicLoad(&edges[cell]), atomicLoad(&edges[cell + 1u]))); if (!a.ok) { return; }
+  let q = dl_step(cells); let s = dl_stride(); let g = dl_grid(); let list = 8u + 2u * g.x * g.y;
+  let to = min(min(a.px + q, (a.px / s) * s + s), vec2u(frame.res)) - a.px;
+  // (where the four samples agree, whatever their surfaces, so do those of every pixel between them)
+  let at = (cell - 8u) / 2u + 1u; let S = dl_corners(a.px, vec3f(0.), vec3f(0.), at); let apart = dl_split(S, S.m != vec4u(0u)) != 0u;
+  for (var i = 1u; i < to.x * to.y; i++) {
+    let px = a.px + vec2u(i % to.x, i / to.x); let k = dl_part_at(px); var own = 0u; if (!apart) { hist[k.y] = vec4f(0.); continue; }
+    let hit = dl_hit(px);
+    if (hit.ok) {
+      let C = dl_corners(px, hit.p, hit.n, at); own = dl_split(C, C.b > vec4f(0.)); let ro = hit.p + hit.n * px_lift();
+      for (var b = own; b != 0u; b &= b - 1u) { let l = firstTrailingBit(b); if (!(dl_lit(l, hit.p, hit.n, ro).s > 0.)) { own ^= 1u << l; } }
+    }
+    if (own != 0u) {
+      let e = atomicAdd(&edges[4], 1u);
+      if (list + e < arrayLength(&edges)) {
+        atomicStore(&edges[list + e], k.x); atomicMax(&edges[5], e / 64u + 1u); atomicStore(&edges[6], 1u); atomicStore(&edges[7], 1u);
+      } else { own = 0u; }
+    }
+    hist[k.y] = bitcast<vec4f>(vec4u(0u, 0u, 0u, own));
+  }
+}
+@compute @workgroup_size(8, 8)
+fn dl_part_ray_main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let g = dl_grid(); let e = 64u * wid.x + li; let at = 8u + 2u * g.x * g.y + e;
+  if (e >= lists[4] || at >= arrayLength(&lists)) { return; }
+  let w = u32(frame.res.x); let px = vec2u(lists[at] % w, lists[at] / w); let k = dl_part_at(px);
+  let own = bitcast<vec4u>(hist[k.y]).w; let hit = dl_hit(px);
+  for (var i = 0u; i < S_SLOTS; i++) { g_dl_w[i] = 1.; }
+  g_dl_f = Words(); dl_rays(px, hit.p, hit.n, own);
+  dl_store(k, 0u, own);
 }
 // the light through them, dispatched over every pixel
 @compute @workgroup_size(8, 8)
