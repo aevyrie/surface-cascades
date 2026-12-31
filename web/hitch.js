@@ -60,7 +60,7 @@ const TRIES = [['no direct light', { direct: 0 }],
   // its parts (viewer.rs SKIP); what `no direct light` saves beyond them is the updates of the probes' shadow factors
   [' no direct passes', { skip: 'passes' }], [' none at probe hits', { skip: 'probehits' }], [' none at pixel hits', { skip: 'pixelhits' }],
   [' none of those 3', { skip: 'passes.probehits.pixelhits' }],
-  ['nothing moves', { freeze: 1 }], ['2 near rays', { nearRays: 2 }],
+  ['nothing moves', { freeze: 1 }], ['no motion blur', { motionBlur: 0 }], ['2 near rays', { nearRays: 2 }],
   ['1/4 of the pixels', {}, true], ['six things off', { freezeCascades: 1, freeze: 1, direct: 0, near: 0, flare: 0, taa: 0 }]];
 // seconds: for the scene to settle; Low at the start and the end, and what goes before the end one; each of the four blocks of
 // Low and High, and of a line (without the change, with it twice, and without it again, so a phone that slows down counts in
