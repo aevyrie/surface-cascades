@@ -922,8 +922,8 @@ and the spheres go through one call (GPU compilers inline each); under a clear c
 serve both lobes, and both take a rectangle through one call.
 
 A pixel takes each light's factor from the four grid pixels at the corners of its cell, weighted bilinearly, over the
-corners on its own surface (within the stride's pixel footprints of its plane, normals within 25°); with none it takes
-the corner nearest its plane. A marched factor is divided by the share of the cone above the receiver's plane, which
+corners on its own surface (within the stride's pixel footprints of its plane, normals within 25°); a pixel
+with none is marched itself (below). A marched factor is divided by the share of the cone above the receiver's plane, which
 differs from pixel to pixel on a curved surface, so the corners hand over each factor times their own plane's share and
 the pixel divides by its own. Only the corners that evaluated a light count for it (a proof that it is blocked counts,
 as factor 0); a light below a corner's horizon or too faint there is unknown to that corner. A light that reaches a
@@ -952,15 +952,21 @@ samples, they are spaced by the least number of pixels that stays below that, in
 cell, and the fill interpolates between them, also across the borders of neighbouring refined cells. Where the samples
 around a pixel, on its own surface, differ for a light by more than 0.35, a shadow's edge runs between them, and where
 it does can't be told from them: interpolated, it would be a blur or a step that moves with TAA's offset from frame to
-frame. So `dl_part_main` lists those pixels, and `dl_part_ray_main` marches those lights for each of them. These rays
-graze what throws the shadow and would creep along it, so they step by at least two pixels' width at the receiver, and
-after 32 samples answer by what they have met. Every listed cell is refined, with 2x2 samples at least, also where that
+frame. Such pixels march those lights themselves (below). Every listed cell is refined, with 2x2 samples at least, also where that
 takes more: the list is in the order the cells arrive, which changes from frame to frame, so any that were left out
 would be others each frame, and the shadow edges of a still picture would flicker. An image of up to 480,000 pixels
 marches every pixel of its listed cells: strips a pixel wide are common in it, and which of them samples farther apart
 meet would change with TAA's offset. The grid bounds the cost: four samples for each of its points. (Only past 16.7
 million pixels, or at a stride given as a number, can that be more than the lists hold; then the cells beyond them keep
 the grid's corners.) The lights that aren't marched there take the grid corners' factor.
+
+The samples can't tell a pixel its light in two cases: where those on its surface disagree (above), and where none of its
+corners lies on its surface. The latter is so on strips narrower than the samples are apart (a window's frame, a kerb,
+everything far down a street): their corners lie on other surfaces, and on others in the next frame, as TAA's offset has it. So
+`dl_fill_main`, which goes over every pixel, lists those of both kinds that such a light reaches. The three marching passes run
+once more, over these pixels, as over the grid's, and then `dl_fill_main` over them, which gives them their light. Their rays graze what
+throws the shadow and would creep along it, so they step by at least two pixels' width at the receiver, and after 32
+samples answer by what they have met.
 
 A light whose unshadowed irradiance at a grid pixel is at most 5% / N of that of the N lights reaching it takes its
 shadow factor from the probes, as probe-ray hits do (below), instead of a march. Together such lights make at most 5% of

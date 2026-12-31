@@ -82,7 +82,7 @@ struct Target {
     /// room for hits, vec4s and list entries (hit_shade.wgsl)
     hits: (u64, u64),
     lists: wgpu::Buffer,
-    /// the shadow marches' and edges' bindings, their list of cells, and the workgroups that march it
+    /// the direct pass's bindings, its lists, and the workgroups that march them
     /// copied from it, then those of the reflections (view.wgsl spec_list_main)
     bg_edge: wgpu::BindGroup,
     edges: wgpu::Buffer,
@@ -148,9 +148,9 @@ pub struct ViewPasses {
     /// hit_shade.wgsl `HitU` of the near trace's and the reflections' hits
     near_hit_u: wgpu::Buffer,
     lobe_hit_u: wgpu::Buffer,
-    /// shadow edges (view.wgsl dl_edge_main) and the pixels between their samples (dl_part_main, dl_part_ray_main) per B,
+    /// shadow edges (view.wgsl dl_edge_main) per B,
     /// compiled with its first G-buffer view pipeline
-    edge_pipe: [Option<[Pipe<wgpu::ComputePipeline>; 3]>; 2],
+    edge_pipe: [Option<Pipe<wgpu::ComputePipeline>>; 2],
     edge_layout: wgpu::BindGroupLayout,
     view_src: ViewSrc,
     view_key: (u32, u32, u8),
@@ -223,8 +223,8 @@ impl ViewPasses {
             ],
         );
         let trace_layout = layout(device, "view trace group1", &[uniform_entry(2), storage_entry(3, false), gtex(5), gtex(6), gtex(7), storage_entry(11, false), storage_entry(12, false)]);
-        // the marches' and the shadow edges' passes: the view's bindings they use, and the list of cells
-        let edge_layout = layout(device, "shadow edges group1", &[uniform_entry(2), storage_entry(3, false), gtex(5), gtex(6), gtex(7), storage_entry(10, false)]);
+        // the direct pass: the view's bindings it uses, and its lists
+        let edge_layout = layout(device, "shadow edges group1", &[uniform_entry(2), storage_entry(3, false), gtex(5), gtex(6), gtex(7), storage_entry(9, true), storage_entry(10, false)]);
         let ov_layout = layout(
             device,
             "overlay group1",
@@ -345,7 +345,7 @@ impl ViewPasses {
                 [compute_pipeline_entry(device, "reflections list", move || s2(), "spec_list_main", &layouts), compute_pipeline_entry(device, "reflections", move || s(), "spec_main", &layouts)]
             });
             let s = source.clone();
-            let fill = compute_pipeline_entry(device, "direct light fill", move || s(), "dl_fill_main", &[&solver.g0_layout, &self.view_layout]);
+            let fill = compute_pipeline_entry(device, "direct light fill", move || s(), "dl_fill_main", &[&solver.g0_layout, &self.edge_layout]);
             if self.tile_pipe[b as usize].is_none() {
                 let (s, s2, s3) = (source.clone(), source.clone(), source.clone());
                 self.tile_pipe[b as usize] = Some([
@@ -355,10 +355,8 @@ impl ViewPasses {
                 ]);
             }
             if key.1 == 2 && self.edge_pipe[b as usize].is_none() {
-                self.edge_pipe[b as usize] = Some([("shadow edges", "dl_edge_main"), ("split pixels", "dl_part_main"), ("split marches", "dl_part_ray_main")].map(|(label, entry)| {
-                    let s = source.clone();
-                    compute_pipeline_entry(device, label, move || s(), entry, &[&solver.g0_layout, &self.edge_layout])
-                }));
+                let s = source.clone();
+                self.edge_pipe[b as usize] = Some(compute_pipeline_entry(device, "shadow edges", move || s(), "dl_edge_main", &[&solver.g0_layout, &self.edge_layout]));
             }
             let layouts = [&solver.g0_layout, &self.trace_layout];
             self.near_pipe.entry((key.1, b)).or_insert_with(|| {
@@ -557,6 +555,7 @@ impl ViewPasses {
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&gbuf.views[0]) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&gbuf.views[1]) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&gbuf.views[2]) },
+                wgpu::BindGroupEntry { binding: 9, resource: ltc.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: edges.as_entire_binding() },
             ],
         });
@@ -709,32 +708,35 @@ impl ViewPasses {
                 solver.hit.run(enc, timer, label, &solver.g0, &t.bg_lobe_hits, &t.lists, &[(&shade, 0), (&sum, points)]);
             }
             // the direct pass (view.wgsl DL_PASS: shaded views on the G-buffer): the marched pixels' shadow factors (dl_main,
-            // dl_ray_main, dl_sum_main), then every pixel's light through them (dl_fill_main)
+            // dl_ray_main, dl_sum_main), then every pixel's light through them (dl_fill_main). The pixels whose
+            // marched ones can't tell it are then marched themselves, by the same passes
             if f.primary == 2 && !self.sh_count && (f.debug == 0 || f.debug == 4) && f.skip & 1 == 0 {
                 let s = self.shadow_q(f).0.max(1);
                 let marched = [t.res.x.div_ceil(s).div_ceil(8), t.res.y.div_ceil(s).div_ceil(8), 1];
                 let every = [t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1];
-                // between them, the cells that a shadow edge crosses are refined (dl_edge_main, then the three again, then the
-                // pixels between their samples that an edge runs through)
-                let edge = self.edge_pipe[b as usize].as_ref().and_then(|[find, part, part_ray]| Some((find.get()?, part.get()?, part_ray.get()?)));
-                let edge = edge.filter(|_| s > 1 && f.skip & 2 == 0);
+                // between them, the cells that a shadow edge crosses are refined (dl_edge_main, then the three again)
+                let edge = self.edge_pipe[b as usize].as_ref().and_then(|p| p.get()).filter(|_| s > 1 && f.skip & 2 == 0);
                 enc.clear_buffer(&t.edges, 0, Some(32));
                 // what a pass goes over: n groups, or as many as the lists say from a byte of theirs on (the cells', the marches')
                 const CELLS: [u32; 3] = [0, 4, 0];
                 const RAYS: [u32; 3] = [0, 20, 12];
                 let rays = |over| if s >= 4 { RAYS } else { over };
                 let mut passes = vec![("direct light", &ask, &t.bg_edge, marched), ("shadow marches", &march, &t.bg_edge, rays(marched)), ("direct light sum", &gather, &t.bg_edge, marched)];
-                if let Some((find, part, part_ray)) = &edge {
+                if let Some(find) = &edge {
                     passes.push(("shadow edges", find, &t.bg_edge, marched));
                     passes.push(("edge shadows", &ask, &t.bg_edge, CELLS));
                     passes.push(("edge marches", &march, &t.bg_edge, rays(CELLS)));
                     passes.push(("edge sum", &gather, &t.bg_edge, CELLS));
-                    passes.push(("split pixels", part, &t.bg_edge, CELLS));
-                    passes.push(("split marches", part_ray, &t.bg_edge, RAYS));
                 }
-                passes.push(("direct light fill", &fill, &t.bg_view, every));
+                passes.push(("direct light fill", &fill, &t.bg_edge, every));
+                // the pixels it lists
+                passes.push(("own shadows", &ask, &t.bg_edge, CELLS));
+                passes.push(("own marches", &march, &t.bg_edge, rays(CELLS)));
+                passes.push(("own sum", &gather, &t.bg_edge, CELLS));
+                passes.push(("own light", &fill, &t.bg_edge, CELLS));
                 for (label, pipe, bg, n) in passes {
-                    if label == "edge shadows" || label == "split pixels" { enc.clear_buffer(&t.edges, 16, Some(16)); }
+                    if matches!(label, "edge shadows" | "own shadows") { enc.clear_buffer(&t.edges, 16, Some(16)); }
+                    if label == "direct light fill" { enc.clear_buffer(&t.edges, 0, Some(32)); }
                     let listed = n[0] == 0;
                     if listed { enc.copy_buffer_to_buffer(&t.edges, n[1] as u64, &t.edge_args, n[2] as u64, 12); }
                     serial_barrier(enc);
