@@ -26,7 +26,6 @@ if (typeof window === 'undefined') {
 const CORES = globalThis.navigator?.hardwareConcurrency || 1;
 const MOST = Math.max(1, globalThis.matchMedia?.('(pointer:coarse)').matches ? Math.min(4, CORES >> 1) : Math.min(8, CORES - 2));
 const FIRST = Math.max(1, Math.floor(CORES / 3));
-const AHEAD = 2;   // jobs a worker is given at once, so that it has the next when it ends one
 let source = null;           // {js, module}: the wasm's bindings (their URL) and its compiled module
 export function crewWasm(js, module) { source = { js, module }; }
 
@@ -35,13 +34,13 @@ export function crewWasm(js, module) { source = { js, module }; }
 const crews = new Map();
 let last = 0;
 
+// Every job goes to a worker at once, the one with the fewest: it has the next when it ends one, however busy the page is.
 function give(c) {
-  for (const h of c.workers) {
-    while (h.ready && h.has.size < AHEAD && c.waiting.length) {
-      const j = c.waiting.shift();
-      h.has.add(j.ticket);
-      h.w.postMessage(j, [j.job.buffer]);
-    }
+  const ready = c.workers.filter(h => h.ready);
+  while (ready.length && c.waiting.length) {
+    const j = c.waiting.shift(), h = ready.reduce((a, b) => b.has.size < a.has.size ? b : a);
+    h.has.add(j.ticket);
+    h.w.postMessage(j, [j.job.buffer]);
   }
   if (!c.workers.length) for (const j of c.waiting.splice(0)) c.answers.set(j.ticket, null);
 }

@@ -78,7 +78,7 @@ const K_STEPS: f32 = 64.0;
 /// texels of its fresh probes are bounded too (`RingJob::follow`): each traces its whole map on the frame it arrives.
 const UPDATE_SLOTS: usize = 4096;
 const UPDATE_LINKS: usize = 8192;
-/// updates published and not yet taken; with these waiting, the job gathers more into the next one
+/// updates published and not yet taken at most; the job waits to publish more
 const QUEUED: usize = 2;
 /// cells or blocks looked up between two pauses of the sizing (natively, where nothing waits, all)
 const GROUP: usize = if cfg!(target_arch = "wasm32") { 256 } else { usize::MAX };
@@ -1188,9 +1188,10 @@ impl RingSet {
         }
     }
 
-    /// Publishes what is gathered, unless as many updates wait as may (it then goes with what comes next).
+    /// Publishes what is gathered, unless an update waits: it then goes with what comes next, so that a frame that takes
+    /// updates slowly gets full ones.
     async fn flush(&mut self, io: &mut Io) {
-        if io.publishes() && !io.queue_full() {
+        if io.publishes() && !io.update_waits() {
             self.publish(io).await;
         }
     }
@@ -1781,10 +1782,10 @@ impl Io {
     fn probe_texels(&self, e: usize) -> u64 {
         self.probe_texels.get(e).copied().unwrap_or(0)
     }
-    /// Whether as many messages wait as may. Never while a frame waits: what an update holds then depends on nothing but
-    /// the cameras.
-    fn queue_full(&self) -> bool {
-        !self.waits && self.queued.load(std::sync::atomic::Ordering::Acquire) >= QUEUED
+    /// Whether a message waits to be taken. Never while a frame waits: what an update holds then depends on nothing but the
+    /// cameras.
+    fn update_waits(&self) -> bool {
+        !self.waits && self.queued.load(std::sync::atomic::Ordering::Acquire) > 0
     }
     /// Whether a newer request arrived (or none will: the other side is gone), or this one's rings are done `enough`.
     fn overtaken(&mut self) -> bool {
