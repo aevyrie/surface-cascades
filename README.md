@@ -400,7 +400,8 @@ the glTF scene `<name>` (the dioramas' `night`), and the plain path its default 
   `picapica-<camera>` (named only).
 - The sky of **picapica** and **bevy-city** (`"environment"` in a scene's extras, `src/sky.rs`): "Kloofendal 48d Partly
   Cloudy (Pure Sky)" by Greg Zaal, sky edits by Jarod Guest (Poly Haven, CC0; `assets/third_party/poly-haven/`), its sun
-  taken out: `tools/sky_map.py`.
+  taken out: `tools/sky_map.py`. The one of **bevy-city-dusk**, made the same way: "Belfast Sunset (Pure Sky)" by Dimitrios
+  Savva and Greg Zaal, sky edits by Jarod Guest (Poly Haven, CC0).
 - **bevy-city**: a procedural city after Bevy's `bevy_city` example (`examples/large_scenes/bevy_city`), static and
   without its cars, kitbashed from Kenney's City Kit Commercial, Roads and Suburban (<https://kenney.nl>, CC0; the
   pieces in `assets/third_party/kenney-city/`). Generated at load from a seed and a size (`--scene bevy-city`, 12 × 12
@@ -409,7 +410,8 @@ the glTF scene `<name>` (the dioramas' `night`), and the plain path its default 
   gathers the pieces, unchanged, into `assets/scenes/kenney-city-kit.glb` (a mesh per piece and texture); the
   generator (`src/scenes/kit_city.rs`) places them as glTF nodes, and each piece's field, baked once by
   `--bake-fields`, serves every seed and size. Camera presets `overview` (Bevy's starting view), `street` and
-  `avenue`. `bevy-city-dusk` is the same city at dusk: the last sun on the upper floors, the streets lit by large signs.
+  `avenue`. `bevy-city-dusk` is the same city at dusk: the last sun on the upper floors under an evening
+  sky, the streets lit by large signs.
 - **zoo**: a hall of numbered test stations, one lighting case each, after Unreal's Content Examples maps. Thirteen
   4 × 4 × 3.5 m bays open onto a 30 m hall through door-sized portals, alternating sides and staggered, so their
   lights stay apart; each has a placard and a floor number. Camera presets: `0-hall`, one per station named by its

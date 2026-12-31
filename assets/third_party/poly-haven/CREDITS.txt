@@ -6,3 +6,10 @@ licence: Creative Commons Zero (CC0), https://creativecommons.org/publicdomain/z
 assets/scenes/sky/kloofendal-partly-cloudy.jpg is made from it by tools/sky_map.py: the sun taken out, haze
 below the horizon, its brightness set to 1 and stored in 8 bits. kloofendal-haze.jpg is the same with a light band of
 haze along the horizon. src/sky.rs reads it.
+
+Belfast Sunset (Pure Sky)
+by Dimitrios Savva (photography) and Greg Zaal (processing), sky edits by Jarod Guest
+source: https://polyhaven.com/a/belfast_sunset_puresky (2048 x 1024 .hdr)
+licence: Creative Commons Zero (CC0), https://creativecommons.org/publicdomain/zero/1.0/
+
+assets/scenes/sky/belfast-sunset.jpg is made from it by tools/sky_map.py in the same way.

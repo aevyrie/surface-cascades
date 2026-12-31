@@ -81,9 +81,12 @@ struct Look {
     sun: Vec3,
     sun_col: [f32; 3],
     sun_power: f32,
-    /// the sky's radiance; with `clouds`, how much of the photograph's (SKY_MAP)
+    /// the sky (sky.rs): how much of the light of the photograph `sky_map`
     sky: [f32; 3],
-    clouds: bool,
+    sky_map: &'static str,
+    /// where the photograph has its sun, in degrees about the vertical axis (from +x toward +z): it is turned so that
+    /// this stands over the city's
+    sky_sun: f32,
     exposure: f32,
     /// the radiances of the lit signs over the pavements, in turn (none: no signs)
     signs: &'static [[f32; 3]],
@@ -92,16 +95,18 @@ struct Look {
 const LOOKS: &[Look] = &[
     // The sun stands over the streets along x, a little to one side: it lights one row of fronts and a strip of the street,
     // and these the row in the shade. The sky is dim beside it, so the shade takes its colour from the walls around it.
-    Look { name: "", sun: Vec3::new(-0.5, 0.95, 0.5), sun_col: [1.0, 0.9, 0.76], sun_power: 15.0, sky: [0.4, 0.4, 0.4], clouds: true, exposure: 0.9, signs: &[] },
-    // The last sun on the upper floors, and streets lit by their signs. A sign's weakest channel is weak enough to keep its
+    Look { name: "", sun: Vec3::new(-0.5, 0.95, 0.5), sun_col: [1.0, 0.9, 0.76], sun_power: 15.0, sky: [0.4, 0.4, 0.4], sky_map: "assets/scenes/sky/kloofendal-haze.jpg", sky_sun: 214.2, exposure: 0.9, signs: &[] },
+    // The last sun on the upper floors under an evening sky, and streets lit by their signs. The sky is dim enough that the
+    // signs' colour shows on the streets from above too. A sign's weakest channel is weak enough to keep its
     // colour in the picture.
     Look {
         name: "-dusk",
         sun: Vec3::new(-0.9, 0.3, 0.3),
         sun_col: [1.0, 0.42, 0.24],
         sun_power: 1.6,
-        sky: [0.035, 0.05, 0.12],
-        clouds: false,
+        sky: [0.07, 0.07, 0.08],
+        sky_map: "assets/scenes/sky/belfast-sunset.jpg",
+        sky_sun: 217.7,
         exposure: 2.2,
         signs: &[[5.0, 0.12, 1.1], [0.08, 1.6, 2.6], [5.0, 0.8, 0.05], [1.1, 0.14, 4.0]],
     },
@@ -351,11 +356,6 @@ fn cameras() -> [(&'static str, Vec3, Vec3); 3] {
     ]
 }
 
-/// the sky (sky.rs): a photograph of a partly cloudy one over a light haze, which the city's edge shows, turned so that its sun, at SKY_SUN degrees about the vertical
-/// axis (from +x toward +z), stands over the city's
-const SKY_MAP: &str = "assets/scenes/sky/kloofendal-haze.jpg";
-const SKY_SUN: f32 = 214.2;
-
 /// Write the city's glb (the kit's, with its nodes, cameras, sun and sky) where `read` finds it (assets.rs
 /// `provide`), and return its glTF scene spec.
 pub fn generate(key: &str) -> &'static str {
@@ -390,7 +390,7 @@ pub fn generate(key: &str) -> &'static str {
         nodes.push(serde_json::json!({"name": name, "camera": 0, "translation": v3(eye), "rotation": q4(aim(target - eye))}));
     }
     let (sun, colour, power) = (look.sun.normalize(), look.sun_col, look.sun_power);
-    let sky_map = look.clouds.then(|| serde_json::json!({"map": SKY_MAP, "turn": sun.z.atan2(sun.x).to_degrees() - SKY_SUN}));
+    let sky_map = serde_json::json!({"map": look.sky_map, "turn": sun.z.atan2(sun.x).to_degrees() - look.sky_sun});
     nodes.push(serde_json::json!({"name": "sun", "rotation": q4(Quat::from_rotation_arc(Vec3::Z, sun)), "extensions": {"KHR_lights_punctual": {"light": 0}}}));
     let pieces = layout(seed, size);
     for p in &pieces {
