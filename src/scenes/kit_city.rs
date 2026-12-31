@@ -1,7 +1,8 @@
 //! Bevy city: a procedural city after Bevy's bevy_city example (examples/large_scenes/bevy_city: its block layout,
 //! pieces and densities), static and without its cars. A grid of blocks, each with a crossroad at its corner, a road
 //! along two of its sides and, by a smooth noise of its position, a forest, houses, mid-rise or high-rise buildings,
-//! kitbashed from Kenney's city kits (CC0, assets/third_party/kenney-city), at UNIT metres per kit unit.
+//! kitbashed from Kenney's city kits (CC0, assets/third_party/kenney-city), at UNIT metres per kit unit, in colours of
+//! our own (PAINT).
 //!
 //! It is generated at load from a seed and a size (blocks per side): scene `bevy-city` (SEED, SIZE),
 //! `bevy-city:<seed>` or `bevy-city:<seed>:<size>`. The generator writes a glb: the kit's
@@ -41,6 +42,43 @@ const LOW: &[&str] = &[
     "building-type-b", "building-type-c", "building-type-d", "building-type-e", "building-type-f", "building-type-g", "building-type-h", "building-type-i",
     "building-type-k", "building-type-l", "building-type-o", "building-type-u",
 ];
+
+/// A swatch of the kits' colour maps, which are 4 x 8 cells (row, column), each a flat colour on its left half and that
+/// colour's gradient on its right.
+type Swatch = (u32, u32, [u8; 3]);
+/// The cells by what they colour. Buildings: the window frames, ledges and gutters; the walls; the ground floors and flat
+/// roofs; the houses' roofs. Roads: the roadway, the pavement and the kerb.
+const FRAMES: (u32, u32) = (2, 0);
+const WALLS: (u32, u32) = (2, 3);
+const BASE: (u32, u32) = (2, 1);
+const ROOF: (u32, u32) = (1, 0);
+const ROADWAY: (u32, u32) = (3, 7);
+const PAVEMENT: (u32, u32) = (3, 1);
+const KERB: (u32, u32) = (3, 0);
+
+const fn on(at: (u32, u32), c: [u8; 3]) -> Swatch {
+    (at.0, at.1, c)
+}
+
+/// The colours (sRGB) that replace the kit's, per texture (`<kit>/<texture>`): bold walls over pale stone streets, which pass
+/// the sun's light on to what stands in the shade. What a texture colours has one hue, so that its bounce has it too.
+const PAINT: &[(&str, &[Swatch])] = &[
+    ("roads/colormap", &[on(ROADWAY, [176, 164, 150]), on(PAVEMENT, [206, 192, 172]), on(KERB, [226, 214, 196])]),
+    ("commercial/colormap", &[on(FRAMES, [226, 92, 58]), on(WALLS, [246, 196, 160]), on(BASE, [120, 52, 44])]),
+    ("commercial/variation-a", &[on(FRAMES, [244, 236, 220]), on(WALLS, [250, 222, 176]), on(BASE, [70, 120, 128])]),
+    ("commercial/variation-b", &[on(FRAMES, [244, 176, 44]), on(WALLS, [252, 226, 160]), on(BASE, [140, 78, 40])]),
+    ("suburban/colormap", &[on(FRAMES, [246, 240, 224]), on(WALLS, [250, 236, 210]), on(ROOF, [206, 82, 50])]),
+    ("suburban/variation-a", &[on(FRAMES, [232, 108, 104]), on(WALLS, [250, 206, 190]), on(ROOF, [150, 60, 60])]),
+    ("suburban/variation-b", &[on(FRAMES, [246, 190, 72]), on(WALLS, [252, 230, 176]), on(ROOF, [190, 86, 44])]),
+    ("suburban/variation-c", &[on(FRAMES, [64, 164, 176]), on(WALLS, [198, 232, 226]), on(ROOF, [206, 104, 62])]),
+];
+
+/// The sun: the direction towards it, its colour and its irradiance (W/m²). It stands over the streets along x, a little to one side:
+/// it lights one row of fronts and a strip of the street, and these the row in the shade.
+const SUN: (Vec3, [f32; 3], f32) = (Vec3::new(-0.5, 0.95, 0.5), [1.0, 0.9, 0.76], 15.0);
+/// The sky's radiance: dim beside the sun, so the shade takes its colour from the walls around it.
+const SKY: [f32; 3] = [0.2, 0.3, 0.48];
+const EXPOSURE: f32 = 0.9;
 
 /// The city of a scene key: (seed, size) for `bevy-city`, `bevy-city:<seed>`, `bevy-city:<seed>:<size>`.
 pub fn params(key: &str) -> Option<(u64, u32)> {
@@ -196,6 +234,26 @@ pub fn layout(seed: u64, size: u32) -> Vec<Placed> {
     out
 }
 
+/// A colour map with some of its swatches painted anew; a gradient keeps its shape.
+fn repaint(png: &[u8], paint: &[Swatch]) -> Vec<u8> {
+    let mut img = image::load_from_memory_with_format(png, image::ImageFormat::Png).unwrap_or_else(|e| panic!("{KIT}: {e}")).to_rgba8();
+    let (w, h) = (img.width() / 8, img.height() / 4);
+    for &(row, col, c) in paint {
+        let was = *img.get_pixel(col * w + w / 4, row * h + h / 2);
+        for y in row * h..(row + 1) * h {
+            for x in col * w..(col + 1) * w {
+                let p = img.get_pixel_mut(x, y);
+                for k in 0..3 {
+                    p.0[k] = (c[k] as f32 * p.0[k] as f32 / was.0[k].max(1) as f32).min(255.0) as u8;
+                }
+            }
+        }
+    }
+    let mut out = std::io::Cursor::new(vec![]);
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap_or_else(|e| panic!("{KEY}: {e}"));
+    out.into_inner()
+}
+
 /// A camera's node rotation: its -z along `fw`, its +y up.
 fn look(fw: Vec3) -> Quat {
     let f = fw.normalize();
@@ -226,6 +284,22 @@ pub fn generate(seed: u64, size: u32) -> &'static str {
     let mut doc: serde_json::Value = serde_json::from_slice(&glb.json).unwrap_or_else(|e| panic!("{KIT}: {e}"));
     let meshes: std::collections::HashMap<String, usize> =
         doc["meshes"].as_array().into_iter().flatten().enumerate().filter_map(|(i, m)| Some((m["name"].as_str()?.to_string(), i))).collect();
+    // the kit's buffer, and after it the painted colour maps
+    let mut bin = glb.bin.clone().unwrap_or_default().into_owned();
+    let mut view = |doc: &mut serde_json::Value, bytes: &[u8]| {
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        let views = doc["bufferViews"].as_array_mut().unwrap();
+        views.push(serde_json::json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": bytes.len()}));
+        bin.extend(bytes);
+        views.len() - 1
+    };
+    for i in 0..doc["images"].as_array().map_or(0, |a| a.len()) {
+        let Some((_, paint)) = PAINT.iter().find(|p| doc["images"][i]["name"] == p.0) else { continue };
+        let v = &doc["bufferViews"][doc["images"][i]["bufferView"].as_u64().unwrap() as usize];
+        let (at, len) = (v["byteOffset"].as_u64().unwrap_or(0) as usize, v["byteLength"].as_u64().unwrap() as usize);
+        let png = repaint(&glb.bin.as_ref().unwrap()[at..at + len], paint);
+        doc["images"][i]["bufferView"] = view(&mut doc, &png).into();
+    }
     let v3 = |v: Vec3| serde_json::json!([v.x, v.y, v.z]);
     let q4 = |q: Quat| serde_json::json!([q.x, q.y, q.z, q.w]);
     let mut nodes = vec![];
@@ -233,8 +307,7 @@ pub fn generate(seed: u64, size: u32) -> &'static str {
     for (name, eye, target) in cams {
         nodes.push(serde_json::json!({"name": name, "camera": 0, "translation": v3(eye), "rotation": q4(look(target - eye))}));
     }
-    // the sun: from Bevy's direction (1, 0.15, 1), higher, so the streets have sunlit patches; a clear sky
-    let sun = Vec3::new(1.0, 0.8, 1.0).normalize();
+    let (sun, colour, power) = (SUN.0.normalize(), SUN.1, SUN.2);
     nodes.push(serde_json::json!({"name": "sun", "rotation": q4(Quat::from_rotation_arc(Vec3::Z, sun)), "extensions": {"KHR_lights_punctual": {"light": 0}}}));
     let pieces = layout(seed, size);
     for p in &pieces {
@@ -246,7 +319,7 @@ pub fn generate(seed: u64, size: u32) -> &'static str {
     // the benchmark flies from the street up the avenue to the overview
     let bench: Vec<serde_json::Value> = [1, 2, 0].map(|i| cams[i]).iter().map(|(_, e, t)| serde_json::json!([e.x, e.y, e.z, t.x, t.y, t.z])).collect();
     doc["cameras"] = serde_json::json!([{"type": "perspective", "perspective": {"yfov": 60f32.to_radians(), "znear": 0.05, "zfar": 3000.0, "aspectRatio": 1.6}}]);
-    doc["extensions"]["KHR_lights_punctual"] = serde_json::json!({"lights": [{"type": "directional", "color": [1.0, 0.885, 0.73], "intensity": 13.0}]});
+    doc["extensions"]["KHR_lights_punctual"] = serde_json::json!({"lights": [{"type": "directional", "color": colour, "intensity": power}]});
     let used = doc["extensionsUsed"].as_array().cloned().unwrap_or_default();
     if !used.iter().any(|e| e == "KHR_lights_punctual") {
         doc["extensionsUsed"] = serde_json::Value::Array([used, vec!["KHR_lights_punctual".into()]].concat());
@@ -257,10 +330,12 @@ pub fn generate(seed: u64, size: u32) -> &'static str {
     doc["scenes"] = serde_json::json!([{
         "name": format!("{KEY} {seed} {size}"),
         "nodes": (0..n).collect::<Vec<_>>(),
-        "extras": {"sky": [0.36, 0.45, 0.63], "exposure": 1.0, "probe_spacing": PROBE_SPACING, "bench": bench},
+        "extras": {"sky": SKY, "exposure": EXPOSURE, "probe_spacing": PROBE_SPACING, "bench": bench},
     }]);
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    doc["buffers"][0]["byteLength"] = bin.len().into();
     let json = serde_json::to_vec(&doc).unwrap();
-    let bytes = gltf::binary::Glb { header: glb.header, json: json.into(), bin: glb.bin.clone() }.to_vec().unwrap_or_else(|e| panic!("{KEY}: {e}"));
+    let bytes = gltf::binary::Glb { header: glb.header, json: json.into(), bin: Some(bin.into()) }.to_vec().unwrap_or_else(|e| panic!("{KEY}: {e}"));
     let spec = format!("assets/scenes/{KEY}-{seed}-{size}.glb");
     crate::assets::provide(&crate::assets::file(&spec), bytes);
     println!("{KEY}: seed {seed}, size {size}: {} pieces, {:.0} ms", pieces.len(), t0.elapsed().as_secs_f64() * 1e3);
@@ -304,6 +379,23 @@ mod tests {
             (l.len(), b)
         };
         println!("default city: {:?} pieces, buildings", counts(SEED, SIZE));
+    }
+
+    /// Every texture and swatch PAINT names is the kit's, and a painted cell's flat half has the new colour.
+    #[test]
+    fn paint_covers_the_kits_swatches() {
+        let raw = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(KIT)).unwrap();
+        let gltf::Gltf { document, blob } = gltf::Gltf::from_slice(&raw).unwrap();
+        for (tex, paint) in PAINT {
+            let img = document.images().find(|i| i.name() == Some(tex)).unwrap_or_else(|| panic!("the kit has no {tex}"));
+            let gltf::image::Source::View { view, .. } = img.source() else { panic!("{tex} is outside the kit") };
+            let png = repaint(&blob.as_ref().unwrap()[view.offset()..view.offset() + view.length()], paint);
+            let out = image::load_from_memory(&png).unwrap().to_rgba8();
+            for &(row, col, c) in *paint {
+                let p = out.get_pixel(col * 64 + 16, row * 128 + 64);
+                assert!((0..3).all(|k| p.0[k].abs_diff(c[k]) <= 1), "{tex} {row} {col}: {p:?}, not {c:?}");
+            }
+        }
     }
 
     #[test]

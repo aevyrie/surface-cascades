@@ -402,7 +402,7 @@ the glTF scene `<name>` (the dioramas' `night`), and the plain path its default 
   without its cars, kitbashed from Kenney's City Kit Commercial, Roads and Suburban (<https://kenney.nl>, CC0; the
   pieces in `assets/third_party/kenney-city/`). Generated at load from a seed and a size (`--scene bevy-city`, 12 × 12
   blocks of seed 5; `bevy-city:<seed>` or `bevy-city:<seed>:<size>` for others): blocks of forest, houses, mid-rise
-  or high-rise buildings by a noise of their position, under a clear-day sun and sky. `tools/scenes/kenney_city_kit.py`
+  or high-rise buildings by a noise of their position, painted in bold colours over pale streets, under a daytime sun. `tools/scenes/kenney_city_kit.py`
   gathers the pieces, unchanged, into `assets/scenes/kenney-city-kit.glb` (a mesh per piece and texture); the
   generator (`src/scenes/kit_city.rs`) places them as glTF nodes, and each piece's field, baked once by
   `--bake-fields`, serves every seed and size. Camera presets `overview` (Bevy's starting view), `street` and
