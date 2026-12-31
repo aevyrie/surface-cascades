@@ -74,11 +74,11 @@ const NEAR_COST: u64 = 64;
 const NEAR_SHARE: (u64, u64) = (1, 4);
 /// A near field whose probe's light did not change is out of date after this many times the period of one that did.
 const NEAR_IDLE: u32 = 8;
-/// The most of a frame's work the first updates of probes in new cells take (num, den)
-pub const NEW_SHARE: (u64, u64) = (3, 4);
 /// The most of a frame's work the texels moving objects reach take (num, den); the least of the rest the sweep keeps
 const MOVED_SHARE: (u64, u64) = (3, 8);
 const SWEEP_SHARE: (u64, u64) = (3, 4);
+/// The most the first updates of probes in new cells take (num, den): what the moving objects leave
+pub const NEW_SHARE: (u64, u64) = (MOVED_SHARE.1 - MOVED_SHARE.0, MOVED_SHARE.1);
 /// The least of the sweeps' part that goes to the probes something visible reads (num, den), as far as they can use it; more where they are
 /// more than that of all.
 const READ_SHARE: (u64, u64) = (2, 3);

@@ -627,7 +627,7 @@ trace is deterministic, so refreshing unchanged inputs would repeat its last res
 The probe updates do a fixed amount of work per frame, counted in cascade texels (`giQuality`: 2^17 at high, 3·2^15 at medium, 2^16 at low), whatever the scene, the
 camera or the time a frame takes; a near field counts as its 64 rays. Every kind of update is taken from it, in
 this order, and every kind can be cut to what is left:
-- Probes in cells that entered a window, up to three quarters of the frame with their near fields, whole probes, coarse levels first: a finer level's
+- Probes in cells that entered a window, up to the 5/8 of the frame that moving objects leave, their near fields included, whole probes, coarse levels first: a finer level's
   run once no coarser one waits, since they merge what those find. Until its first update a probe is none to the lookups (or shows the
   start light it came with) and to the merges (cascade.wgsl `has_light`), and nothing else updates it or reruns the probes that merge it.
 - The other coarse probes' near fields, up to a quarter of the frame (Coarse probes' near fields); the shares below are of
