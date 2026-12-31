@@ -1167,6 +1167,16 @@ impl Bvh {
         }
         Self { items: mids.iter().map(|m| m.item as usize).collect(), boxes, nodes }
     }
+    /// The tree as one list, each node before its children and the left one's subtree before the right one: bounds, the
+    /// node past its subtree, and a leaf's items (first, count; an inner node: none) in `items`.
+    pub fn flat(&self) -> (Vec<(Vec3, Vec3, usize, usize, usize)>, &[usize]) {
+        let mut out: Vec<_> = self.nodes.iter().map(|n| (n.0, n.1, 0, n.4, if n.2 < 0 { n.5 } else { 0 })).collect();
+        for i in (0..out.len()).rev() {
+            let r = self.nodes[i].3;
+            out[i].2 = if r < 0 { i + 1 } else { out[r as usize].2 };
+        }
+        (out, &self.items)
+    }
     pub fn overlap(&self, mn: Vec3, mx: Vec3, mut cb: impl FnMut(usize)) {
         if self.nodes.is_empty() {
             return;

@@ -27,11 +27,12 @@ use rayon::prelude::*;
 use std::sync::Arc;
 
 use crate::bake::FxMap;
-use crate::clip_movers::{bones, MoverBricks, Rigid, MV_LAYERS, MV_XY};
+use crate::clip_movers::{bones, MoverBricks, Rigid, MV_LAYERS, MV_SLOTS, MV_XY};
 use crate::skin::{Body, PosedBone};
 use crate::clip_static::{brick_bit, Block, Brick, Filled, Filler, Statics, BLOCK};
 use crate::field_pool::FieldPool;
-use crate::fields::{inv_rigid, world_box, FieldLib};
+use crate::fields::{inv_rigid, world_box, FieldLib, MeshSrc};
+use crate::sharp::Faces;
 use crate::lod::MovedPose;
 use crate::gpu_util::*;
 use crate::perf::GpuTimer;
@@ -179,6 +180,10 @@ pub struct FieldsInit {
     pub movers: Vec<MeshMover>,
     /// the skinned meshes' bodies
     pub bodies: Vec<Body>,
+    /// per field of the library, its triangles (None: it has none), taken by `fill_first` for
+    pub meshes: Vec<Option<MeshSrc>>,
+    /// what the composite makes the slots' corners from
+    pub faces: Faces,
     /// the clipmap's levels round the start camera (`fill_first`), and the static instances they were filled from
     pub first: Option<(Arc<Statics>, Vec<Level>)>,
 }
@@ -198,6 +203,10 @@ impl FieldsInit {
     /// `ClipPlan::hash_geometry`), which names the fill stored ahead (stored.rs).
     pub async fn fill_first(&mut self, lights: &[bool], geometry: Option<blake3::Hash>, pause: &impl AsyncFn()) {
         let Some(cfg) = &self.clip else { return };
+        for m in std::mem::take(&mut self.meshes) {
+            self.faces.add(m.as_ref());
+            pause().await;
+        }
         let lib = &self.lib;
         let light: Vec<bool> = lib.instances.iter().map(|i| lights.first() != Some(&false) || lib.mats(i.field).iter().any(|&m| lights.get(m as usize) != Some(&false))).collect();
         let name = geometry.map(|g| cfg.fill_name(&g, &light));
@@ -627,6 +636,12 @@ struct Clip {
     movers: Option<MoverBricks>,
     mv_view: wgpu::TextureView,
     mv_pipe: Pipe<wgpu::ComputePipeline>,
+    /// the slots' corners (sharp.rs): REC_TEXELS texels a slot, REC_ROW slots a row, the pool's, then the movers' pool's; and
+    /// the triangles the composite makes them from
+    rec_view: wgpu::TextureView,
+    #[cfg(test)]
+    recs: wgpu::Texture,
+    geo: wgpu::Buffer,
     /// the skinned meshes' bones at this frame's pose (PosedBone::rows)
     bones: Vec<[[f32; 4]; 4]>,
     /// this frame's composite jobs of static bricks: (world brick, level), (slot, list offset, count, 0)
@@ -777,6 +792,13 @@ impl FieldGpu {
                         ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: MV_FORMAT, view_dimension: wgpu::TextureViewDimension::D3 },
                         count: None,
                     },
+                    storage_entry(5, true),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: REC_FORMAT, view_dimension: wgpu::TextureViewDimension::D2 },
+                        count: None,
+                    },
                 ],
             );
             let pipe = compute_pipeline(device, "clip composite", || format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl")), &[&l0, &l1]);
@@ -800,6 +822,8 @@ impl FieldGpu {
             let (pool_tex, cap_mb) = cfg.pool.unwrap_or_else(|| new_pool(device, cfg.cap_mb.unwrap_or(CLIP_MB), need(&levels)));
             let slots = pool_tex.depth_or_array_layers() / 9 * POOL_XY * POOL_XY;
             s.uni.clip_pool = pool_scale(slots);
+            s.uni.clip[2] = slots as f32;
+            let recs = device.create_texture(&rec_desc(REC_ROW, (slots + if movers.is_some() { MV_SLOTS as u32 } else { 0 }).div_ceil(REC_ROW), wgpu::TextureUsages::STORAGE_BINDING | READ_BACK));
             let cap = cap_slots(cap_mb).min(slots);
             s.clip = Some(Clip {
                 levels,
@@ -835,6 +859,10 @@ impl FieldGpu {
                 g1: None,
                 movers,
                 mv_view,
+                rec_view: recs.create_view(&Default::default()),
+                #[cfg(test)]
+                recs,
+                geo: storage_init(device, "clip faces", &init.faces.data()),
                 mv_pipe,
                 bones: vec![],
                 jobs: vec![],
@@ -1170,11 +1198,11 @@ impl FieldGpu {
         clip.lists.clear();
     }
 
-    /// group 0 bindings 5, 6, 12 and 13 in clipmap mode: the brick pool, the page table, the dense samples and the
-    /// movers' brick pool
-    pub fn clip_views(&self) -> Option<[wgpu::TextureView; 4]> {
+    /// group 0 bindings 5, 6 and 12 to 14 in clipmap mode: the brick pool, the page table, the dense samples, the
+    /// movers' brick pool and the slots' corners
+    pub fn clip_views(&self) -> Option<[wgpu::TextureView; 5]> {
         let c = self.clip.as_ref()?;
-        Some([c.pool.1.clone(), c.page_view.clone(), c.dense_view.clone(), c.mv_view.clone()])
+        Some([c.pool.1.clone(), c.page_view.clone(), c.dense_view.clone(), c.mv_view.clone(), c.rec_view.clone()])
     }
 
     /// (page table and dense samples, brick pool in use, the cap) MB
@@ -1208,8 +1236,8 @@ const MAX_WG: u32 = 65535;
 const POOL_XY: u32 = 64;
 /// what the tests read back
 const READ_BACK: wgpu::TextureUsages = if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() };
-/// a slot's bytes (9³ RG8Unorm texels)
-const BRICK_BYTES: usize = 9 * 9 * 9 * 2;
+/// a slot's bytes (9³ RG8Unorm texels, and its corners)
+const BRICK_BYTES: usize = 9 * 9 * 9 * 2 + 16 * REC_TEXELS as usize;
 /// the brick cache's memory cap, MB, where the GPU's memory is unknown (`--clip-mb`, setting clipMB)
 pub const CLIP_MB: f32 = 128.0;
 /// The cap to try where the GPU has no room for one of mb MB (None: nothing less is worth trying).
@@ -1280,6 +1308,19 @@ fn need(levels: &[Level]) -> u32 {
 /// the movers' brick pool: the distance and the material id of a slot in its first two channels (a format that
 /// WebGPU lets a shader write)
 const MV_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// the slots' corners: four words a texel, the texels a slot takes, the slots a row (fields.wgsl REC_ROW)
+const REC_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Uint;
+const REC_TEXELS: u32 = 24;
+const REC_ROW: u32 = 128;
+/// Their texture, of `rows` rows of `row` slots.
+pub fn rec_desc(row: u32, rows: u32, extra: wgpu::TextureUsages) -> wgpu::TextureDescriptor<'static> {
+    wgpu::TextureDescriptor {
+        label: Some("clip corners"),
+        size: wgpu::Extent3d { width: REC_TEXELS * row, height: rows, depth_or_array_layers: 1 },
+        dimension: wgpu::TextureDimension::D2,
+        ..tex3d_desc("", [1; 3], REC_FORMAT, extra)
+    }
+}
 /// a slot's owner word: level << 28 | page; none
 const NO_OWNER: u32 = u32::MAX;
 fn owner_word(li: usize, e: u32) -> u32 {
@@ -1702,7 +1743,7 @@ impl Clip {
         }
         if rebind {
             let u = wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.comp_u, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<CompU>() as u64) });
-            self.g1 = Some(bind_group(device, "clip composite g1", &self.l1, &[u, self.jobs_buf.as_entire_binding(), self.list_buf.as_entire_binding(), self.stage.as_entire_binding(), wgpu::BindingResource::TextureView(&self.mv_view)]));
+            self.g1 = Some(bind_group(device, "clip composite g1", &self.l1, &[u, self.jobs_buf.as_entire_binding(), self.list_buf.as_entire_binding(), self.stage.as_entire_binding(), wgpu::BindingResource::TextureView(&self.mv_view), self.geo.as_entire_binding(), wgpu::BindingResource::TextureView(&self.rec_view)]));
         }
         queue.write_buffer(&self.jobs_buf, 0, bytemuck::cast_slice(&jobs));
         if !lists.is_empty() {
@@ -1812,7 +1853,7 @@ mod tests {
         }
         let world = lib.instances.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), i| (a.min(i.box_min), b.max(i.box_max)));
         let cfg = || ClipCfg { h0: 0.1, levels: 2, movers_in_clip: true, cam0: Vec3::new(1.0, 2.0, 3.0), world, cap_mb: Some(1.0), pool: None };
-        let mut init = FieldsInit { lib: Arc::new(lib), clip: Some(cfg()), movers: vec![], bodies: vec![], first: None };
+        let mut init = FieldsInit { lib: Arc::new(lib), clip: Some(cfg()), movers: vec![], bodies: vec![], meshes: vec![], faces: Default::default(), first: None };
         bevy::tasks::block_on(init.fill_first(&[true], None, &async || ()));
         let levels = init.first.unwrap().1;
         let bytes: Vec<u8> = levels.iter().flat_map(Level::bytes).collect();
@@ -2035,5 +2076,140 @@ mod tests {
             wrong.push((first.0, moved.0));
         }
         assert!(wrong.iter().all(|w| *w == ([0; 5], [0; 5])), "{wrong:?}");
+    }
+
+    /// The corners' records the GPU makes are those the CPU makes from the same triangles (sharp.rs `record`), and how many
+    /// blocks beside a surface have one, by level. Needs a GPU: run with --ignored; env CLIP_SCENE: the scenes.
+    #[test]
+    #[ignore]
+    fn the_gpu_holds_the_corners() {
+        use crate::sharp::{record, Tri, REACH};
+        crate::shaders::tests::init_once();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for key in std::env::var("CLIP_SCENE").ok().filter(|k| !k.is_empty()).unwrap_or("zoo".into()).split(',') {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY), backend_options: wgpu::BackendOptions::from_env_or_default(), ..wgpu::InstanceDescriptor::new_without_display_handle() });
+            let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() };
+            let adapter = bevy::tasks::block_on(instance.request_adapter(&options)).unwrap();
+            let most = adapter.limits();
+            let limits = wgpu::Limits { max_buffer_size: most.max_buffer_size, max_storage_buffer_binding_size: most.max_storage_buffer_binding_size, ..Default::default() };
+            let (device, queue) = bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() })).unwrap();
+            let mut scene = crate::scenes::find(key).unwrap();
+            let eye = scene.camera.target;
+            let crate::sdf::SdfPlan::Fields(plan) = crate::job::now(crate::sdf::plan_sdf(&mut scene, root, &Default::default(), &async || ())) else { panic!("{key} is no mesh scene") };
+            let assets = root.join("assets");
+            crate::field_asset::bake_missing(&plan.srcs, &assets);
+            let builds = crate::field_asset::read(&plan.srcs, &assets).unwrap();
+            let mut init = plan.finish(builds).fields.unwrap();
+            let tris: Vec<Vec<[Vec3; 3]>> = init.meshes.iter().map(|m| m.as_ref().map_or(vec![], |m| m.indices.iter().map(|t| t.map(|i| m.positions[i as usize])).filter(|[a, b, c]| (*b - *a).cross(*c - *a).length_squared() > 1e-16).collect())).collect();
+            init.clip.as_mut().unwrap().cam0 = eye;
+            bevy::tasks::block_on(init.fill_first(&[false; 300], None, &async || ()));
+            shader_registry::forget();
+            let linear = wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() };
+            let mut g = FieldGpu::new(&device, &queue, Some(init), &device.create_sampler(&linear));
+            let mut timer = GpuTimer::new(&device, &queue, &Default::default());
+            let mut enc = device.create_command_encoder(&Default::default());
+            g.encode(&mut enc, &mut timer);
+            queue.submit([enc.finish()]);
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let (clip, lib) = (g.clip.as_ref().unwrap(), g.lib.as_ref().unwrap());
+            let (size, texels) = (clip.pool.0.size(), read_back(&device, &queue, &clip.pool.0));
+            let recs: Vec<u32> = bytemuck::cast_slice(&read_back(&device, &queue, &clip.recs)).to_vec();
+            let word = |s: u32, t: u32, c: u32| recs[4 * ((s / REC_ROW * REC_ROW + s % REC_ROW) * REC_TEXELS + t) as usize + c as usize];
+            let n_res = (0..clip.cap).filter(|&s| clip.owner[s as usize] != NO_OWNER).count();
+            // per level: blocks beside a surface, those with a record on the GPU, on the CPU, those that differ; the CPU's reasons for none
+            type Sum = (Vec<[usize; 4]>, std::collections::BTreeMap<String, usize>, Vec<String>);
+            let none = || -> Sum { (vec![[0; 4]; clip.levels.len()], Default::default(), vec![]) };
+            let sum = (0..clip.cap)
+                .into_par_iter()
+                .filter(|&s| clip.owner[s as usize] != NO_OWNER && s as usize % (n_res / 6000 + 1) == 0)
+                .map(|s| {
+                    let mut out = none();
+                    let (li, b) = ((clip.owner[s as usize] >> 28) as usize, clip.slot_b[s as usize]);
+                    let lv = &clip.levels[li];
+                    let h = lv.h;
+                    let list = &lv.want[&(page_index(b) as u32)].list;
+                    let (blo, bhi) = brick_box(b, h);
+                    let c = brick_centre(b, h);
+                    let near: Vec<Tri> = list
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(k, &i)| {
+                            let inst = &lib.instances[i as usize];
+                            tris[inst.field].iter().map(move |t| (t, inst, k)).filter_map(|([p, q, r], inst, k)| {
+                                let w = |p: Vec3| inst.r * p + inst.t;
+                                let (a, b, c) = (w(*p), w(*q), w(*r));
+                                let n = (inst.r * (*q - *p).cross(*r - *p)).normalize();
+                                (a.min(b).min(c).cmple(bhi + REACH * h).all() && a.max(b).max(c).cmpge(blo - REACH * h).all()).then_some(Tri { p: [a, b, c], n, inst: k as u32 })
+                            }).collect::<Vec<_>>()
+                        })
+                        .collect();
+                    let insts: Vec<u32> = (0..list.len() as u32).collect();
+                    let voxel = |l: IVec3| {
+                        let t = (9 * IVec3::new((s % POOL_XY) as i32, (s / POOL_XY % POOL_XY) as i32, (s / (POOL_XY * POOL_XY)) as i32) + l).as_uvec3();
+                        (((b * 8 + l).as_vec3() + 0.5) * h, (texels[2 * ((t.z * size.height + t.y) * size.width + t.x) as usize] as f32 - 128.0) / 127.0 * CAP * h)
+                    };
+                    for k in 0..64 {
+                        let bl = IVec3::new(k & 3, k >> 2 & 3, k >> 4);
+                        let vox: Vec<(Vec3, f32)> = (0..27).map(|v| voxel(2 * bl + IVec3::new(v % 3, v / 3 % 3, v / 9))).collect();
+                        if !vox.iter().any(|v| v.1.abs() < 1.5 * h) {
+                            continue;
+                        }
+                        let (lo, hi) = (vox[0].0, vox[26].0);
+                        let mid = vox[13].0;
+                        let cpu = record(&near, &insts, lo, hi, h, |k| lib.inst_value(list[k as usize] as usize, mid) < 0.0, &vox);
+                        let w = word(s, k as u32 / 4, k as u32 % 4);
+                        let gpu = (w == 1 || w > 8).then_some(w);
+                        if gpu.is_none() {
+                            *out.1.entry(format!("level {li} GPU {w}")).or_default() += 1;
+                        }
+                        let sm = &mut out.0[li];
+                        sm[0] += 1;
+                        sm[1] += gpu.is_some() as usize;
+                        sm[2] += cpu.is_ok() as usize;
+                        if let Err(e) = &cpu {
+                            *out.1.entry(format!("level {li} {e:?}")).or_default() += 1;
+                        }
+                        // the two at points of the block, near the surface
+                        let mut off = gpu.is_some() != cpu.is_ok();
+                        let mut worst = 0f32;
+                        if let (Some(w), Ok(r)) = (gpu, &cpu) {
+                            let planes: Vec<(Vec3, f32)> = (0..4)
+                                .map(|i| {
+                                    let k = w >> (4 * i) & 15;
+                                    let (n, o) = (word(s, 16 + k / 2, k % 2 * 2), word(s, 16 + k / 2, k % 2 * 2 + 1));
+                                    let f = |v: u32| (v as u16 as i16 as f32 / 32767.0).max(-1.0);
+                                    let (x, y) = (f(n), f(n >> 16));
+                                    let z = 1.0 - x.abs() - y.abs();
+                                    let g = |a: f32, b: f32| if z < 0.0 { (1.0 - b.abs()) * if a >= 0.0 { 1.0 } else { -1.0 } } else { a };
+                                    let n = Vec3::new(g(x, y), g(y, x), z).normalize();
+                                    (n, f32::from_bits(o) + n.dot(c))
+                                })
+                                .collect();
+                            let gr = crate::sharp::Record { planes: std::array::from_fn(|i| planes[i]), solid: (w >> 16) as u16 };
+                            for q in 0..64 {
+                                let p = lo + (IVec3::new(q & 3, q >> 2 & 3, q >> 4).as_vec3() * 0.6 + 0.07) * h;
+                                let (x, y) = (gr.eval(p).clamp(-h, h), r.eval(p).clamp(-h, h));
+                                worst = worst.max((x - y).abs() / h);
+                            }
+                            off = worst > 0.05;
+                        }
+                        if off {
+                            sm[3] += 1;
+                            if out.2.len() < 2 {
+                                out.2.push(format!("level {li} block {lo:?}: GPU {:?}, CPU {cpu:?}, {} triangles, off by {worst:.2}", format!("{w:08x}"), near.len()));
+                            }
+                        }
+                    }
+                    out
+                })
+                .reduce(none, |mut a, b| {
+                    a.0.iter_mut().zip(b.0).for_each(|(a, b)| (0..4).for_each(|i| a[i] += b[i]));
+                    b.1.into_iter().for_each(|(k, n)| *a.1.entry(k).or_default() += n);
+                    a.2.extend(b.2);
+                    a
+                });
+            println!("{key}: per level, blocks beside a surface, with a record on the GPU, on the CPU, unlike: {:?}; none for {:?}; {} words of triangles", sum.0, sum.1, clip.geo.size() / 16);
+            sum.2.iter().step_by(sum.2.len() / 30 + 1).for_each(|l| println!("  {l}"));
+        }
     }
 }

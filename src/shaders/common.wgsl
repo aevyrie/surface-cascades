@@ -149,7 +149,7 @@ fn g_index(i: i32) -> i32 { return bitcast<i32>(g_need[lvl.num.w + i]); }
 // binding instead of three (WebGPU allows 10 storage buffers per stage).
 @group(0) @binding(2) var<storage, read> g_pn: array<vec4f>;
 @group(0) @binding(4) var<storage, read> g_irr: array<vec4u>;   // probe data (previous frame inside the solver; dummy in the irradiance pass)
-// The clipmap's brick pool, page table, dense samples and movers' brick pool (mesh scenes; 1x1x1 dummies otherwise), see sdf_clip.wgsl.
+// The clipmap's brick pool, page table, dense samples, movers' brick pool and corners' records (mesh scenes; 1x1x1 dummies otherwise), see sdf_clip.wgsl.
 struct MeshMat { alb_rough: vec4f, em_metal: vec4f }
 @group(0) @binding(5) var sdf_vol: texture_3d<f32>;
 @group(0) @binding(6) var sdf_mat: texture_3d<u32>;
@@ -170,6 +170,7 @@ fn sky_light(d: vec3f, w: f32) -> vec3f {
 }
 // the width of the directions that a texel of a probe's map of r x r stands for
 fn sky_cone(r: u32) -> f32 { return 3.5449 / f32(r); }
+@group(0) @binding(14) var sdf_rec: texture_2d<u32>;   // the slots' corners (sharp.rs)
 const MAXLV: i32 = 8;
 struct Levels {
   a: array<vec4i, 8>,   // (r, radiance base texel, global probe base, probe count)

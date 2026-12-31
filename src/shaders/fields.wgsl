@@ -2,7 +2,7 @@
 // (sdf_mesh_movers). Group-0 bindings 15-17 (1×1 dummies when the scene has no fields).
 struct SdfU {
   clip_lv: array<vec4f, 8>,   // clipmap level: voxel h, window origin (world voxels, a multiple of the brick)
-  clip: vec4f,                // levels, bricks per window axis, -, cap (voxels)
+  clip: vec4f,                // levels, bricks per window axis, the pool's slots (the movers' records follow theirs), cap (voxels)
   clip_pool: vec4f,           // brick pool (sdf_clip.wgsl): 1 / texels per axis; the movers' pool: 1 / its layers
   clip_dense: vec4f,          // dense samples (sdf_clip.wgsl): 1 / texels per axis, samples per window axis
   f_off: vec4i,               // data offsets (vec4 units): instances, fields; the brick pool's slots along x, y
@@ -108,6 +108,23 @@ fn inst_local(i: i32, p: vec3f, q: ptr<function, vec3f>, mover: ptr<function, bo
   *mover = e.y != 0.;
   return i32(e.x);
 }
+
+// ---- the corners' records of the clipmap's slots (sharp.rs), written by clip_composite.wgsl, read by sdf_clip.wgsl ----
+const REC_ROW: u32 = 128u;    // slots a row of their texture
+const REC_REACH: f32 = 1.;    // sharp.rs REACH
+// a record's distance at p (sharp.rs Record::eval), given its planes' heights s there and its regions
+fn rec_d(s: vec4f, solid: u32) -> f32 {
+  let b = select(vec4u(0u), vec4u(1u, 2u, 4u, 8u), s > vec4f(0.)); let r = b.x | b.y | b.z | b.w; let here = (solid >> r) & 1u;
+  let a = abs(s); var best = 1e9;
+  for (var f = 1u; f < 16u; f++) {
+    if (((solid >> (r ^ f)) & 1u) != here) {
+      let m = select(vec4f(0.), a, (vec4u(f) & vec4u(1u, 2u, 4u, 8u)) != vec4u(0u));
+      best = min(best, max(max(m.x, m.y), max(m.z, m.w)));
+    }
+  }
+  return select(best, -best, here == 1u);
+}
+
 
 // Mesh movers, evaluated directly from their fields (scene WGSL calls this in scene_dynamic). With the
 // movers in the clipmap, the clipmap provider (sdf_clip.wgsl clip_dyn) sets sdf_in_map: it reads them there.

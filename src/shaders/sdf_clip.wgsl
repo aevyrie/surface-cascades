@@ -21,6 +21,8 @@
 // a read takes the page and the dense sample together (neither address depends on the other): an empty page gives
 // the larger of its bound and the dense one where both have the same sign; a slot gives its stored distance, unless
 // the dense bound reaches the pool's cap (su.clip.w voxels), where the slot's clamped distances can tell no more.
+// Within 1.5 voxels of a surface a slot's distance is corrected by its corners' record (clip_rec; sharp.rs): voxels read
+// linearly are exact beside a flat face, and round where faces meet.
 // The static instances alone are the static part (sdf_baked, map_static, shadow_static_d); the movers join the
 // dynamic part (clip_dyn), so a mover moving leaves the static part as it was.
 const CLIP_NO_SLOT: u32 = 0x80000000u;
@@ -47,6 +49,29 @@ fn clip_slot(e: u32) -> vec3f {
 const MV_XY: u32 = 32u;
 fn clip_mv_slot(slot: u32) -> vec3f {
   return vec3f(f32(slot % MV_XY), f32((slot / MV_XY) % MV_XY), f32(slot / (MV_XY * MV_XY))) * 9.;
+}
+// The distance d read from slot's voxels at l (in voxels from its first), voxel h, corrected by the slot's record
+// (clip_composite.wgsl put_record; the movers' follow the static slots'): there the surface lies in up to 4 planes, and
+// a bit per region between them tells which are solid. Near the surface the record's distance, from half a voxel on
+// going over to d, which may fall short of the record's by no more than REC_REACH voxels (sharp.rs join).
+fn clip_rec(d: f32, slot: u32, l: vec3f, h: f32) -> f32 {
+  if (abs(d) >= 1.5 * h) { return d; }
+  let b = min(vec3u(l * .5), vec3u(3u)); let at = vec2u((slot % REC_ROW) * 24u, slot / REC_ROW);
+  let w = textureLoad(sdf_rec, at + vec2u(b.y + 4u * b.z, 0u), 0)[b.x];
+  if (w > 1u && w < 9u) { return d; }
+  let solid = w >> 16u; var v = select(1e9, -1e9, solid == 0xffffu);
+  if (solid != 0u && solid != 0xffffu) {
+    var s: vec4f; let q = (l - 4.) * h;
+    for (var i = 0u; i < 4u; i++) {
+      let k = (w >> (4u * i)) & 15u; let t = textureLoad(sdf_rec, at + vec2u(16u + (k >> 1u), 0u), 0);
+      let c = select(t.xy, t.zw, (k & 1u) == 1u); let o = unpack2x16snorm(c.x); var n = vec3f(o, 1. - abs(o.x) - abs(o.y));
+      if (n.z < 0.) { n = vec3f((1. - abs(o.yx)) * select(vec2f(-1.), vec2f(1.), o >= vec2f(0.)), n.z); }
+      s[i] = dot(normalize(n), q) - bitcast<f32>(c.y);
+    }
+    v = rec_d(s, solid);
+  }
+  let sg = select(1., -1., v < 0.); let a = min(abs(v), REC_REACH * h);
+  return sg * mix(a, max(sg * d, a), clamp(2. * a / h - 1., 0., 1.));
 }
 // level L's window holds p's voxel cell
 fn clip_holds(L: i32, p: vec3f) -> bool {
@@ -123,7 +148,7 @@ fn clip_dh_e(p: vec3f, L: i32, e: u32, h: ptr<function, f32>) -> f32 {
   }
   if (dn >= su.clip.w * c.x) { return sg * dn; }
   let l = g - vec3f(b * 8);
-  return clip_dec(textureSampleLevel(sdf_vol, sdf_samp, (clip_slot(e) + l + .5) * su.clip_pool.xyz, 0.).r, c.x);
+  return clip_rec(clip_dec(textureSampleLevel(sdf_vol, sdf_samp, (clip_slot(e) + l + .5) * su.clip_pool.xyz, 0.).r, c.x), e & ~CLIP_LIGHT, l, c.x);
 }
 // The stretch (t0, t1) of the ray o + r t over which level L (clip_level at t, -1: none) stays the finest window
 // holding the points: inside L's window shrunk by e and outside L - 1's grown by e (e: .05 of that level's voxel, far
@@ -240,7 +265,7 @@ fn clip_mv(p: vec3f, L0: i32) -> vec2f {
     if (e < CLIP_NO_SLOT) {
       let l = g - vec3f(b * 8); let o = clip_mv_slot(e); let k = 1. / (9. * f32(MV_XY));
       let d = clip_dec(textureSampleLevel(sdf_mv, sdf_samp, (o + l + .5) * vec3f(k, k, su.clip_pool.w / 9.), 0.).r, c.x);
-      r = vec2f(d, clip_dec_id(textureLoad(sdf_mv, vec3i(o + round(l)), 0).g)); held = true;
+      r = vec2f(clip_rec(d, u32(su.clip.z) + e, l, c.x), clip_dec_id(textureLoad(sdf_mv, vec3i(o + round(l)), 0).g)); held = true;
       if (sdf_movers_solid || su.mv_n.w == 0u) { return r; }
     }
     if (e == CLIP_EMPTY) { far = su.clip.w * c.x; }

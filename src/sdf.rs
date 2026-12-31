@@ -386,6 +386,9 @@ impl ClipPlan {
         let h0 = self.h0;
         let mut lib = FieldLib::default();
         let fields = lib.add_built(builds);
+        // per field its triangles
+        let meshes: Vec<Option<MeshSrc>> = self.srcs.into_iter().zip(&fields).filter(|(_, f)| **f != usize::MAX).map(|(s, _)| Some(s.mesh)).collect();
+        let n_srcs = fields.len();
         let mut mv = add_mover_instances(&mut lib, &fields, &self.movers);
         for (si, r, t) in self.inst_of.iter() {
             if fields[*si] != usize::MAX {
@@ -408,7 +411,7 @@ impl ClipPlan {
             h0 * CLIP_N as f32,
             h0 * CLIP_N as f32 * 2f32.powi(nl as i32 - 1),
             self.n_parts,
-            self.srcs.len() - self.n_mv,
+            n_srcs - self.n_mv,
             lib.instances.len() - mv.len(),
             mv.len(),
             mv.iter().filter(|m| m.0.fine).count(),
@@ -439,6 +442,8 @@ impl ClipPlan {
                 clip: Some(ClipCfg { h0, levels: nl, movers_in_clip: self.movers_in_clip, cam0: self.cam0, world, cap_mb: self.clip_mb, pool: None }),
                 movers: mv.into_iter().map(|m| m.0).collect(),
                 bodies,
+                meshes,
+                faces: Default::default(),
                 first: None,
             }),
             mover_sdfs,

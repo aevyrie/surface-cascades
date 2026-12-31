@@ -35,6 +35,8 @@ mod render;
 mod scenes;
 mod sdf;
 mod shaders;
+#[allow(dead_code)]
+mod sharp;
 mod skin;
 mod sky;
 mod snapper;
