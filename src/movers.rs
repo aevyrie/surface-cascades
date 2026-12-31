@@ -399,9 +399,6 @@ impl MoverGpu {
     /// Pipelines (need the solver prelude and group-0 layout).
     /// `irr`: the probe irradiance buffer (g_irr), which the mover irradiance pass writes from `off[1]`
     pub fn build_passes(&mut self, device: &wgpu::Device, prelude: &crate::solver::Prelude, g0_layout: &wgpu::BindGroupLayout, irr: &wgpu::Buffer, hit: &crate::solver::HitPass) {
-        if self.m == 0 {
-            return;
-        }
         let l1 = layout(device, "mover link g1", &[storage_entry(0, false)]);
         let l2 = layout(device, "mover irr g1", &[storage_entry(0, true), storage_entry(1, false)]);
         let l3 = layout(device, "mover casc g1", &[storage_entry(0, true), storage_entry(1, false), storage_entry(2, false), dyn_uniform_entry(3, crate::solver::DISP_BYTES), uniform_entry(4)]);
@@ -412,10 +409,15 @@ impl MoverGpu {
                 format!("{}\n{}\n{put}\n{}", p.text().replace(MOVER_STUB, &src("mover_lookup.wgsl")), src("hit.wgsl"), src(file))
             }, &[g0_layout, l])
         };
+        // (made in a scene without movers too: they are the same in every scene, so the next one finds them there)
+        let (link_pipe, casc_pipe, irr_pipe) = (mk("mover link", "mover_link.wgsl", &l1), mk("mover cascade", "mover_casc.wgsl", &l3), mk("mover irradiance", "mover_irr.wgsl", &l2));
+        if self.m == 0 {
+            return;
+        }
         self.passes = Some(Passes {
-            link_pipe: mk("mover link", "mover_link.wgsl", &l1),
-            casc_pipe: mk("mover cascade", "mover_casc.wgsl", &l3),
-            irr_pipe: mk("mover irradiance", "mover_irr.wgsl", &l2),
+            link_pipe,
+            casc_pipe,
+            irr_pipe,
             link_bg: bind_group(device, "mover link", &l1, &[self.link.as_entire_binding()]),
             casc_bg: bind_group(device, "mover casc", &l3, &[self.link.as_entire_binding(), self.rad.as_entire_binding(), hit.work(), hit.chunk_binding(), self.runs_u.as_entire_binding()]),
             hit_bg: hit.bind(device, &self.rad),
