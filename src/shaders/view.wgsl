@@ -505,6 +505,8 @@ var<private> g_near_n: u32;
 // Each ray is a cone as wide as its share of the hemisphere among the 9 patterns' rays, and counts by the share of it that is
 // covered (soft_shadow_cone): a ray that only hits or misses would draw the edge of whatever it meets as a step, plain to
 // see where that is bright. A cone stays clear of the surface it leaves.
+// The cones' steps grow with their reach d0 (g_sh_u), from a reach of 1 / NEAR_UNIT metres on.
+const NEAR_UNIT: f32 = 4.;
 struct NearT { T: vec3f, c: f32, cov: f32, occ: f32 }
 fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
   // across a ring band the trace serves both stacks' near levels: a hit counts for level a within its d0 and for b
@@ -529,7 +531,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
   // ray -1 runs along the surface to where the probes are read, which so stays on this side of any wall
   let off = t * (rot.y - .5) + b * (rot.x - .5); let ol = length(off); let od = off / max(ol, 1e-6);
   let omax = ol * max(lvx.c[nl.a].x, lvx.c[nl.b].x); var orun = omax;
-  var alone = false;
+  var alone = false; g_sh_u = max(NEAR_UNIT * d0, 1.);
   for (var i = -1; i < 16; i++) {
     if (i >= nr) { break; }
     let u = (f32(max(i, 0)) + rot.x) / f32(nr); let ph = 6.2831853 * fract(f32(i) * .618034 + rot.y); let r = sqrt(u);
@@ -544,7 +546,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
         c = 1. - soft_shadow_cone(ro, d, reach, min(wide, .8 * dot(d, n)), 0., vec2f(0.)).x;
         if (c > .004) {
           // where the ray passes beside what covers its cone, the nearest point of that
-          h = min(g_sh_at, reach); q = ro + d * h; let e = map_d(q); if (e > .002) { q -= calc_n(q) * e; }
+          h = min(g_sh_at, reach); q = ro + d * h; let e = map_d(q); if (e > .002 * g_sh_u) { q -= calc_n(q) * e; }
         }
       }
     }
@@ -566,7 +568,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
       if (inb) { hitb |= 1u << u32(i); }
     }
   }
-  g_near_n = u32(nq);
+  g_near_n = u32(nq); g_sh_u = 1.;
   // the merged radiance the hits occlude (near_open counted it). The hits sample a part of the hemisphere near_open
   // integrates, so their estimate cannot exceed it; where the two disagree (probes whose normals differ from the
   // pixel's, as in a corner, carry near_open's L1-SH ratio but give the hits their own texels) it is capped there.

@@ -237,6 +237,9 @@ var<private> g_sh_ref: f32 = 0.;
 const SH_EDGE_CUT: f32 = .1;
 fn sh_tan(tan_a: f32, t: f32) -> f32 { return select(tan_a, max(tan_a, min(g_sh_cap, tan_a + g_sh_w / max(t, 1e-6))), g_sh_w > 0.); }
 var<private> g_sub_sk: vec2f;
+// The march's step limits, in metres, are times this. The near trace's cones grow with the light cells, and their limits
+// with them, so that a far point's cone takes about as many samples as a near one's.
+var<private> g_sh_u: f32 = 1.;
 // a run of samples whose reaches meet: its start (-1: none), its last sample's t and forward reach, the longest run
 struct ShRun { s: f32, t: f32, f: f32, b: vec2f }
 fn run_close(r: ptr<function, ShRun>) {
@@ -308,7 +311,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
         run_close(&rs);
         if (t_in < 0.) { t_in = mix(t_p, t, clamp(d_p / max(d_p - d, 1e-6), 0., 1.)); xc = 1.; if (t_f < 0.) { t_f = t_p; } if (!met) { met = true; g_sh_at = t_in; } }
         t_p = t; d_p = d;
-        t += max(-d, clamp(.25 * tan_a * t, .01, SH_WALL));
+        t += max(-d, clamp(.25 * tan_a * t, .01 * g_sh_u, SH_WALL * g_sh_u));
       }
       // a solid run ends, at this open sample or at the ray's end: its escape
       if (t_in >= 0. && (!inside || t >= tmax)) {
@@ -348,7 +351,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
         x_p = x;
       } else { d = max(d, .01); }
       t_p = t; d_p = d;
-      var st = max(clamp(d, clamp(.5 * tan_a * t, .002, SH_WALL), .5), (SH_LIP * d - tan_a * t) / (1. + tan_a));
+      var st = max(clamp(d, clamp(.5 * tan_a * t, .002 * g_sh_u, SH_WALL * g_sh_u), .5 * g_sh_u), (SH_LIP * d - tan_a * t) / (1. + tan_a));
       // near surfaces that a blurred reflection's cone (g_sh_w) meets, metres wide in a large scene, steps of half a metre
       // at most would run out, which counts as occluded
       if (g_sh_w > 0.) { st = max(st, SH_LIP * d); }

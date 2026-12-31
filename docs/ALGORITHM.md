@@ -377,7 +377,8 @@ its own normal, scaled to the pixel normal by the ratio of its L1-SH irradiance 
 the probe weights of the irradiance lookup. Each of the N cosine rays that hits within t_k replaces the merged
 radiance in its direction with the hit's, so one interval partition is counted once. A ray is a cone as wide as its share of
 the hemisphere and counts by the share of it that is covered, found as a light's soft shadow is: what it meets fades in and
-out, where a ray that only hits or misses would draw the edge of a small bright thing as steps. The merged radiance the hits
+out, where a ray that only hits or misses would draw the edge of a small bright thing as steps. The limits of its
+march's steps grow with t_k (`g_sh_u`), so it takes about as many samples at a far point, whose t_k is metres, as at a near one. The merged radiance the hits
 remove is capped at U: they sample part of the hemisphere U integrates, and where the probes' normals differ from the
 pixel's (a corner) U's L1-SH transfer can read below the hits' texels. Where the level-k probes facing the pixel carry
 under a tenth of the trilinear weight of the cell's probes (an outward face whose cell's probes all face elsewhere,
