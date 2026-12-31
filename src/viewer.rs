@@ -1090,6 +1090,15 @@ fn orbit_of(mut k: CameraConfig) -> CameraConfig {
     k
 }
 
+/// Does the scene start with the walking camera? The zoo does, but in scripted runs.
+fn starts_on_foot(cfg: &ViewerConfig) -> bool {
+    let o = &cfg.opts;
+    match o.cam.as_deref() {
+        Some(c) => c == "walk",
+        None => cfg.scene_key == "zoo" && o.shot.is_none() && o.bench.is_none() && !crate::render::HEADLESS.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
 /// Camera back to the scene's initial pose.
 fn reset_camera(c: &mut Controls, cfg: &ViewerConfig) {
     let k = orbit_of(cfg.camera);
@@ -1110,7 +1119,9 @@ fn reset_camera(c: &mut Controls, cfg: &ViewerConfig) {
 fn apply_queued(mut c: ResMut<Controls>, cfg: Res<ViewerConfig>) {
     if c.start {
         c.start = false;
-        apply_room(&mut c, 0); // scenes with camera presets start orbiting the first
+        apply_room(&mut c, 0); // scenes with camera presets start at the first, orbiting it or on foot
+        let fly = c.fly || c.walk;
+        c.set_fly(fly);
         for (k, v) in &cfg.opts.settings {
             if !apply_setting(&mut c, &cfg, k, v) {
                 // a command line that doesn't apply as written is fatal: scripted runs would measure the wrong thing
@@ -1420,7 +1431,7 @@ impl Controls {
             split_drag: false,
             time_frozen: o.freeze_time,
             fly,
-            walk: o.cam.as_deref() == Some("walk") || (o.cam.is_none() && cfg.scene_key == "zoo"),
+            walk: starts_on_foot(cfg),
             walker: crate::walk::Walker::placed(),
             target: c.target,
             pivot: cfg.pivot,
