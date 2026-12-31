@@ -55,7 +55,6 @@ struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32, coat: f32, coat
 // whether any of the scene's materials has a coat: the passes' sources are rewritten for a scene with one (solver.rs Prelude)
 const COATS: bool = false;
 fn coated(mat: Material) -> bool { return COATS && mat.coat > 0.; }
-const EMITTERS: bool = false;   // and for one with small glowing solids (hit.wgsl emitter)
 // a material from its row of the scene's table (mesh.rs MeshMaterial::row)
 fn table_material(a: vec4f, e: vec4f) -> Material {
   if (!COATS) { return Material(a.rgb, e.rgb, a.a, e.a, 0., 0.); }

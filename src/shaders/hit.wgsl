@@ -77,7 +77,7 @@ fn hit_radiance(q0: vec3f, rd0: vec3f, dq0: f32, kind: u32) -> vec3f {
 // A patch at distance D belongs to the interval [a, b) by emit_in: the shares of intervals that follow on one another sum
 // to 1, and pass from one to the next over half the distance of their boundary, so no probe or pixel drops a patch at once.
 struct Emitter { c: vec3f, mat: f32, u: vec3f, nu: f32, v: vec3f, nv: f32, w: vec3f, fill: f32 }
-fn n_emitters() -> i32 { if (!EMITTERS) { return 0; } return i32(lvl.bmax.w); }
+fn n_emitters() -> i32 { return i32(lvl.bmax.w); }
 const EMIT_MOVER: f32 = 1024.;   // a moving object m's emitters: (m + 1) of it added to the material
 fn emitter(i: i32) -> Emitter {
   let o = i32(lvl.bmin.w) + 4 * i; let a = g_pn[o]; let b = g_pn[o + 1]; let c = g_pn[o + 2]; let d = g_pn[o + 3];

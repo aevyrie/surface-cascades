@@ -466,7 +466,8 @@ a probe or of the near trace takes their emission; the reflection cone's do, for
   direction by bilinear weights, so as the probe's place changes the light moves smoothly between them and none is lost. One ray to the patch
   finds whether it is seen.
 - **A near-field point** (`emit_near`) adds the irradiance of the boxes' faces in closed form (Lambert's, as for the
-  rectangle lights), each patch in soft shadow.
+  rectangle lights), each patch in soft shadow. A pass of its own does it (`near_emit_main`), which runs only in scenes that have such
+  solids; all scenes share one set of shaders.
 
 A patch belongs to the interval its distance lies in. The intervals share it across half the distance of each boundary, by weights that
 sum to 1, so neither a probe nor a pixel drops it at once.

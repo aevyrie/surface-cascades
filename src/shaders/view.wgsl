@@ -507,6 +507,16 @@ var<private> g_near_n: u32;
 // see where that is bright. A cone stays clear of the surface it leaves.
 // The cones' steps grow with their reach d0 (g_sh_u), from a reach of 1 / NEAR_UNIT metres on.
 const NEAR_UNIT: f32 = 4.;
+// Where a point's rays start (xyz): where the field clears trace()'s hit tolerance (.002) twice over. Near a concave edge the offset
+// pixel pn can lie within it of the other face (the bias exceeds its height above it, or the trilinear field reads
+// short of the true distance there), and every ray would hit at t = 0 and return the radiance of the pixel's own spot.
+// A point inside another solid lies in a gap narrower than its offset, which the field and the probes do not resolve.
+// w: as the gap closes on it, by the solid's depth there where its surface faces this one, light gets in no more.
+fn near_start(pn: vec3f, n: vec3f) -> vec4f {
+  let d = map_d(pn); if (d >= NEAR_CLEAR) { return vec4f(pn, 1.); }
+  let g = calc_n(pn);
+  return vec4f(pn + g * (NEAR_CLEAR - d), 1. - saturate(-dot(g, n)) * saturate(-d / frame.bias));
+}
 struct NearT { T: vec3f, c: f32, cov: f32, occ: f32 }
 fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
   // across a ring band (near_levels) the grid's points go over to the next stack one after another: of the 9 patterns,
@@ -524,16 +534,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
   // small per-thread state (register pressure): the hits' octahedral uv in [0, 1] and masks, their number
   var nh = 0.; var hit = 0u; var hitb = 0u; var nq = 0;
   var huv: array<vec2f, 16>; g_near_w = array<vec4f, 4>(); g_near_c = array<vec4f, 4>(); let wide = 1. / (3. * sqrt(f32(nr)));
-  // The rays start where the field clears trace()'s hit tolerance (.002) twice over. Near a concave edge the offset
-  // pixel pn can lie within it of the other face (the bias exceeds its height above it, or the trilinear field reads
-  // short of the true distance there), and every ray would hit at t = 0 and return the radiance of the pixel's own spot.
-  // A point inside another solid lies in a gap narrower than its offset, which the field and the probes do not resolve.
-  // `open`: as the gap closes on it, by the solid's depth there where its surface faces this one, light gets in no more.
-  var ro = pn; let dro = map_d(pn); var open = 1.;
-  if (dro < NEAR_CLEAR) {
-    let g = calc_n(pn); ro += g * (NEAR_CLEAR - dro);
-    open = 1. - saturate(-dot(g, n)) * saturate(-dro / frame.bias);
-  }
+  let st = near_start(pn, n); let ro = st.xyz; let open = st.w;
   // ray -1 runs along the surface to where the probes are read, which so stays on this side of any wall
   let off = t * (rot.y - .5) + b * (rot.x - .5); let ol = length(off); let od = off / max(ol, 1e-6);
   let omax = ol * max(lvx.c[nl.a].x, lvx.c[nl.b].x); var orun = omax;
@@ -603,7 +604,6 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
       }
     }
   }
-  M += emit_near(pn, n, ro, mix(da, db, nl.w));
   return NearT(open * M, cv.x, cv.y, nh / f32(nr));
 }
 fn sdf_ao(pn: vec3f, n: vec3f) -> f32 {
@@ -2030,6 +2030,19 @@ fn near_main(@builtin(global_invocation_id) gid: vec3u) {
     hits[at + 5u * (i / 4u) + 1u + i % 4u] = g_near_h[i];
   }
   list_hits(g, g_near_n, nq.x * nq.y, clamp(vu.near.y, 1u, 16u));
+}
+// The light of the small glowing solids in the near field (hit.wgsl emit_near), added to near_main's: a pass of its own, run in
+// scenes that have some. A point that took one ray's light in place of the probes' (near_trace `alone`) has theirs in it.
+@compute @workgroup_size(8, 8)
+fn near_emit_main(@builtin(global_invocation_id) gid: vec3u) {
+  let nq = near_grid();
+  if (gid.x >= nq.x || gid.y >= nq.y) { return; }
+  let k = near_raw(gid.xy); let t = hist[k + 1u]; let v = hist[k];
+  if (t.x > 1e29) { return; }
+  let c = near_dec(v.a); if (c.x == 0. && c.y == 1.) { return; }
+  let n = unpack_n(t.w); let nl = near_levels(t.xyz, i32(vu.near.z)); let st = near_start(t.xyz, n);
+  let end = vu.near_dist.x * mix(near_level_start(nl.a), near_level_start(nl.b), nl.w);
+  hist[k] = vec4f(v.rgb + st.w * emit_near(t.xyz, n, st.xyz, end), v.a);
 }
 // Each grid point's irradiance averaged with its neighbours' on its surface, by a tent 3 cells wide each way. The
 // points repeat 9 patterns, one per place in a 3x3 tile (near_rot): under a tent of the tile's width each pattern is
