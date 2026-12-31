@@ -570,7 +570,10 @@ this order, and every kind can be cut to what is left:
 - The slices queued in the wake lists: each entry as many as its last wake list read
   back held; when they don't all fit, the entries share what is left in proportion to that, so a bounce building up
   moves through the coarse levels' far field as fast as through the fine levels.
-- The sweep, which keeps three quarters of what the moving objects leave from the two kinds before it, and passes the
+- The sweeps, which keep three quarters of what the moving objects leave from the two kinds before them: one over the probes that
+  something visible reads (a pixel, or a hit of a probe a pixel reads, and their merge parents), and one over the others. Of that part the read ones get two
+  thirds as far as they can use it (all their directions in 4 frames), or their part of all the probes' texels if that is more: they are few beside what the rings hold all round the
+  camera, so what is on the screen follows the light within about a second even at `giQuality` low and 15 frames a second. They pass the
   waiting probes too, so waiting never stops a probe's light: while light builds up everywhere, a sweep over all of them
   brings it further per texel than running the slices that changed last again and again. The less of the frame it gets,
   the more frames it takes, for every level alike.

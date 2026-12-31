@@ -2,9 +2,10 @@
 //! Level i is updated only for probes within R·2^i + 3·s_i of the camera, plus every linker parent of an active
 //! level-(i-1) probe (merging always reads fresh parents). Probes are bucketed into 8³-cell chunks per level so an
 //! active set costs ~ the active probes, and it is recomputed only when the camera moved > s0/4.
-//! Scheduling: every active probe updates at one pace, by the sweep (`Sweep`): the 16 directions of the level-0 map one
-//! after the other, and for each the texels inside it of every active probe, coarse levels to fine; the probes of a stack's
-//! two finest levels that nothing visible reads take part in one sweep of four (IDLE_SWEEPS). Probes newly active
+//! Scheduling: every active probe updates by a sweep (`Sweep`): the 16 directions of the level-0 map one
+//! after the other, and for each the texels inside it of its probes, coarse levels to fine. There are two, each at its own pace: one over the probes
+//! that something visible reads, so that what is on the screen follows the light whatever else the rings hold, and one over the others, of
+//! which a stack's two finest levels take part in one sweep of four (IDLE_SWEEPS). Probes newly active and needed
 //! wait for the budget like probes needed again.
 //! Contribution (`lodVis`): shaders stamp every probe they read for a visible pixel ("direct"), and every probe
 //! read at the hits of a direct probe ("bounce": one bounce deep, so the marks don't spread through all connected
@@ -37,9 +38,9 @@
 //! direction range by direction range, and a range larger than that in parts. Probes needed again or newly in range
 //! come next (whole probes, finer levels first), then the slices queued in the wake lists (an entry's demand is as many
 //! slices as its slot held when last read back, `wake_dem`; over the budget the entries share what is left in
-//! proportion to their demand). The sweep keeps SWEEP_SHARE of what the moving objects leave from those, and goes on from
-//! where it stopped as far as the rest of the frame's work reaches, at most SWEEP_DIRS directions; probes that wait to be
-//! admitted are in it, so waiting never stops their light. Work left over after it extends the wake grants, so when
+//! proportion to their demand). The sweeps keep SWEEP_SHARE of what the moving objects leave from those, READ_SHARE of it the read probes', and go on from
+//! where they stopped as far as the rest of the frame's work reaches, at most SWEEP_DIRS directions each; probes that wait to be
+//! admitted are in them, so waiting never stops their light. Work left over after it extends the wake grants, so when
 //! everything fits nothing queued is cut. A wake list runs its first `LodWork::wake` slices; the rest wait for their next
 //! change or the sweep.
 //! All of it runs off the frame, for the next frames at once (probe_job.rs), with a checkpoint (`Pace::tick`) every STEP
@@ -76,6 +77,9 @@ const NEAR_IDLE: u32 = 8;
 /// The most of a frame's work the texels moving objects reach take (num, den); the least of the rest the sweep keeps
 const MOVED_SHARE: (u64, u64) = (3, 8);
 const SWEEP_SHARE: (u64, u64) = (3, 4);
+/// The least of the sweeps' part that goes to the probes something visible reads (num, den), as far as they can use it; more where they are
+/// more than that of all.
+const READ_SHARE: (u64, u64) = (2, 3);
 /// A level below IDLE_LEVELS updates the probes that nothing visible reads in one sweep of this many: a pixel or a hit that
 /// comes to read one has it updated whole (`LodGrid::pend`), so what they hold only bridges the frames until then.
 const IDLE_SWEEPS: u8 = 4;
@@ -438,7 +442,7 @@ pub const DIRS: u32 = 16;
 const SWEEP_DIRS: usize = (DIRS / LATENCY) as usize;
 
 /// The updates every active probe gets, in one sweep after another: one direction of the level-0 map after the other, and
-/// for each the texels inside it of every active probe (of the fine ones that nothing visible reads, a part: IDLE_SWEEPS), the entries in
+/// for each the texels inside it of every probe of the sweep (of the fine ones that nothing visible reads, a part: IDLE_SWEEPS), the entries in
 /// the order they merge, coarse to fine. So the light a
 /// coarse ray finds reaches the finest level with the same step, and a bounce takes about half a sweep, however many levels
 /// it passes. A frame goes on from here as far as its work reaches.
@@ -458,7 +462,9 @@ fn idle_turn(phase: u8, n: u8) -> bool {
 }
 
 pub struct Lod {
-    /// where the sweep is; the entries in its order, parents before their children
+    /// where the sweeps are, that of the probes something visible reads and that of the others (every probe while no marks are known); the
+    /// entries in their order, parents before their children
+    read: Sweep,
     sweep: Sweep,
     order: Vec<usize>,
     pub grids: Vec<LodGrid>,
@@ -596,7 +602,7 @@ impl Lod {
         let depth = |e: usize| std::iter::successors(Some(e), |&e| parent[e]).count();
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|&e| (depth(e), e));
-        Self { sweep: Sweep::default(), order, grids, nls, parent, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], moved_at: vec![0; n], moved_from: vec![(0, 0); n], wake_dem: vec![0; n], due: vec![], all_need: false, ahead: 0, near_next: None }
+        Self { read: Sweep::default(), sweep: Sweep::default(), order, grids, nls, parent, s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], moved_at: vec![0; n], moved_from: vec![(0, 0); n], wake_dem: vec![0; n], due: vec![], all_need: false, ahead: 0, near_next: None }
     }
 
     /// Probe rings: the parent links of some of entry e's slots changed.
@@ -1044,7 +1050,8 @@ impl Lod {
                     continue;
                 }
                 let (direct, need) = need_of(g.seen[k]);
-                g.pend[k] |= need && !g.was_need[k];
+                // (one that nothing reads any more waits for the sweep instead)
+                g.pend[k] = need && (g.pend[k] || !g.was_need[k]);
                 g.was_need[k] = need;
                 let flags = (direct as u32) << 1;
                 let units = ku * g.upl..(ku + 1) * g.upl;
@@ -1133,12 +1140,22 @@ impl Lod {
             (self.moved_at[i], self.moved_from[i]) = ((c0 + m) % spp, (0, 0));
             used += t;
         }
-        // the sweep keeps SWEEP_SHARE of what is left here from the kinds after this one, as far as it can use it: it
+        // the sweeps keep SWEEP_SHARE of what is left here from the kinds after this one, as far as they can use it: each
         // takes LATENCY frames at least
         let idle = |i: usize| i % nls < IDLE_LEVELS && !all_need;
-        let skipped = |i: usize, g: &LodGrid| if idle(i) { g.n_unseen - g.n_unseen / IDLE_SWEEPS as usize } else { 0 };
-        let whole: u64 = self.grids.iter().enumerate().map(|(i, g)| (g.n_act - skipped(i, g)) as u64 * (g.upl * g.ut) as u64).sum();
-        let kept = whole.div_ceil(LATENCY as u64).min(share(cap.saturating_sub(used), SWEEP_SHARE.0, SWEEP_SHARE.1));
+        let (mut read, mut rest) = (0u64, 0u64);
+        for (i, g) in self.grids.iter().enumerate() {
+            let c = (g.upl * g.ut) as u64;
+            let unseen = if all_need { g.n_act } else { g.n_unseen };
+            read += (g.n_act - unseen) as u64 * c;
+            rest += (if idle(i) { unseen / IDLE_SWEEPS as usize } else { unseen }) as u64 * c;
+        }
+        let part = share(cap.saturating_sub(used), SWEEP_SHARE.0, SWEEP_SHARE.1);
+        let (most_read, most_rest) = (read.div_ceil(LATENCY as u64), rest.div_ceil(LATENCY as u64));
+        let first = most_read.min(share(part, READ_SHARE.0, READ_SHARE.1).max(share(part, read, read + rest)));
+        let kept_rest = most_rest.min(part - first);
+        let kept_read = most_read.min(part - kept_rest);
+        let kept = kept_read + kept_rest;
         let dem: Vec<u64> = (0..n).map(|i| (self.wake_dem[i] as u64).min(self.grids[i].pos.len() as u64 * self.grids[i].upl as u64)).collect();
         let want: u64 = (0..n).map(|i| dem[i] * self.grids[i].ut as u64).sum();
         // probes needed again: as many whole probes as fit beside the wake lists' demand, in half of the rest at least
@@ -1167,50 +1184,54 @@ impl Lod {
         let mut wake: Vec<u64> = dem.iter().map(|&d| if want <= left { d } else { share(d, left, want) }).collect();
         let mut texels: u64 = self.grids.iter().zip(&wake).map(|(g, &w)| w * g.ut as u64).sum();
         used += texels;
-        // the sweep: from where it is, as far as what is left goes
-        let left = cap.saturating_sub(used);
+        // the sweeps: each from where it is, as far as what is left goes, the read probes' with what the other leaves of it
         let mut dirs: Vec<(u32, Vec<u32>)> = vec![(0, vec![]); n];
-        let mut sw = self.sweep;
-        let (mut spent, mut passed) = (0u64, 0usize);
-        for _ in 0..SWEEP_DIRS * n {
-            let i = self.order[sw.at];
-            let g = &self.grids[i];
-            let rr = g.upl * g.ut;
-            let t = rr / DIRS;
-            let end = g.pos.len();
-            while sw.k < end && spent + t as u64 <= left {
-                let k = sw.k;
-                sw.k += 1;
-                passed += 1;
-                if passed % STEP == 0 {
-                    pace.tick().await;
-                }
-                if g.act_stamp[k] != epoch || idle(i) && g.seen[k] == 0 && !idle_turn(g.phase[k], sw.n) {
-                    continue;
-                }
-                let flags = (need_of(g.seen[k]).0 as u32) << 1;
-                if t < g.ut {
-                    dirs[i].1.push((k as u32 * DIRS + sw.dir) << 2 | flags);
-                } else {
-                    let u = k as u32 * g.upl + sw.dir * (t / g.ut);
-                    slices[i].extend((u..u + t / g.ut).map(|u| u << 2 | flags));
-                }
-                spent += t as u64;
-            }
-            dirs[i].0 = t;
-            if sw.k < end {
+        let mut passed = 0usize;
+        for (sw, reads) in [(&mut self.sweep, false), (&mut self.read, true)] {
+            if reads && read == 0 {
                 break;
             }
-            sw.k = 0;
-            sw.at += 1;
-            if sw.at == n {
-                sw.at = 0;
-                sw.dir = (sw.dir + 1) % DIRS;
-                sw.n = sw.n.wrapping_add((sw.dir == 0) as u8);
+            let left = cap.saturating_sub(used + if reads { 0 } else { kept_read });
+            let mut spent = 0u64;
+            for _ in 0..SWEEP_DIRS * n {
+                let i = self.order[sw.at];
+                let g = &self.grids[i];
+                let rr = g.upl * g.ut;
+                let t = rr / DIRS;
+                let end = g.pos.len();
+                while sw.k < end && spent + t as u64 <= left {
+                    let k = sw.k;
+                    sw.k += 1;
+                    passed += 1;
+                    if passed % STEP == 0 {
+                        pace.tick().await;
+                    }
+                    if g.act_stamp[k] != epoch || (!all_need && g.seen[k] != 0) != reads || !reads && idle(i) && !idle_turn(g.phase[k], sw.n) {
+                        continue;
+                    }
+                    let flags = (need_of(g.seen[k]).0 as u32) << 1;
+                    if t < g.ut {
+                        dirs[i].1.push((k as u32 * DIRS + sw.dir) << 2 | flags);
+                    } else {
+                        let u = k as u32 * g.upl + sw.dir * (t / g.ut);
+                        slices[i].extend((u..u + t / g.ut).map(|u| u << 2 | flags));
+                    }
+                    spent += t as u64;
+                }
+                dirs[i].0 = t;
+                if sw.k < end {
+                    break;
+                }
+                sw.k = 0;
+                sw.at += 1;
+                if sw.at == n {
+                    sw.at = 0;
+                    sw.dir = (sw.dir + 1) % DIRS;
+                    sw.n = sw.n.wrapping_add((sw.dir == 0) as u8);
+                }
             }
+            used += spent;
         }
-        used += spent;
-        self.sweep = sw;
         // a slice that runs covers its sub-units
         for (g, l) in self.grids.iter_mut().zip(&slices) {
             pace.tick().await;
@@ -1843,7 +1864,7 @@ pub mod tests {
         now(lod.apply_marks(&marks, &bases, 192, &Pace::free()));
         now(lod.schedule(true, &bases, None, &Pace::free()));
         assert_eq!(lod.grids.iter().map(|g| g.n_unseen).collect::<Vec<_>>(), [56, 64, 64]);
-        lod.sweep = Sweep::default();
+        (lod.sweep, lod.read) = Default::default();
         let mut ran = vec![vec![0; 64]; 3];
         while lod.sweep.n < IDLE_SWEEPS {
             let w = now(lod.schedule(true, &bases, None, &Pace::free()));
@@ -1898,6 +1919,39 @@ pub mod tests {
             // (in this order, each once; what follows is the next sweep's)
             assert!(ran[..one].windows(2).all(|p| p[0] < p[1]), "{ran:?}");
         }
+    }
+
+    /// What is read follows the light at its own pace, however many probes nothing reads are held beside it; those still get their sweeps, and
+    /// a probe that nothing reads any more doesn't wait with the needed ones.
+    #[test]
+    fn read_probes_sweep_ahead_of_the_rest() {
+        let p: Vec<[f32; 4]> = (0..4096).map(|k| [(k % 16) as f32 + 0.5, (k / 16 % 16) as f32 + 0.5, (k / 256) as f32 + 0.5, 1.0].map(|v| v * 0.1)).collect();
+        // (stacks of one level that is not a fine one: none is skipped)
+        let level = |r| (0.1, p.as_slice(), [16usize; 3], units_per_probe(r));
+        let mut lod = Lod::new(&[level(4), level(4), level(8)], &[None, None, None], &[[0.0; 3]; 3], &[None; 3], 3);
+        lod.set_shells(&[(0.0, 0.2, 4), (0.0, 0.2, 4), (0.2, 0.6, 8)]);
+        now(lod.update_active([0.0; 3], 10.0, &Pace::free()));
+        let bases = [0, 4096, 8192];
+        now(lod.schedule(true, &bases, None, &Pace::free()));
+        lod.grids.iter_mut().for_each(|g| g.pend.fill(true));
+        heat_all(&mut lod);
+        let mut marks = vec![0u32; mark_words(12288) as usize + 3];
+        let read = |k: usize| k >= 8192 && k % 32 == 0;
+        (0..12288).filter(|&k| read(k)).for_each(|k| marks[k / 16] |= 1 << (2 * (k % 16)));
+        marks[mark_words(12288) as usize - 1] = 1;
+        now(lod.apply_marks(&marks, &bases, 12288, &Pace::free()));
+        // 128 read probes of 64 texels: at most 16 frames for a sweep of theirs, in which the others don't get through once
+        let budget = 2 * 1024;
+        let mut ran = vec![0u32; 4096];
+        for _ in 0..24 {
+            let w = now(lod.schedule(true, &bases, Some(budget), &Pace::free()));
+            assert!(w.work <= budget, "{w:?}");
+            let (o, c, _) = w.dirs[2];
+            w.list[o as usize..(o + c) as usize].iter().for_each(|e| ran[((e >> 2) / DIRS) as usize] += 1);
+        }
+        assert!((0..4096).filter(|&k| read(8192 + k)).all(|k| ran[k] >= DIRS), "{ran:?}");
+        assert!((0..4096).filter(|&k| !read(8192 + k)).any(|k| ran[k] > 0) && lod.sweep.n == 0);
+        assert!(lod.grids.iter().all(|g| g.pend.iter().enumerate().all(|(k, &p)| !p || g.seen[k] != 0)));
     }
 
     /// The first eighth of the phases is one cell of every 2³ block.
