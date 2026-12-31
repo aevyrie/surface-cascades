@@ -39,6 +39,10 @@ zstd = { version = "0.13", default-features = false, features = ["zstdmt"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice"] }
 
+[dev-dependencies]
+# a device without a GPU, for the tests that make pipelines (raster.rs)
+wgpu = { version = "30", default-features = false, features = ["noop"] }
+
 [features]
 # Rust hot patching of systems (dev builds under the Dioxus CLI: `dx serve --hot-patch`, see README "Development")
 hotpatch = ["bevy/hotpatching"]

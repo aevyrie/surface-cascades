@@ -172,13 +172,20 @@ struct Slot<T> {
     building: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
-/// A pipeline (or several built from one module) that is rebuilt when a shader file it reads changes.
+/// What a [`Pipe`] holds: one pipeline. Not several, or an optional one: which of them there are would be the choice of
+/// whoever made the pipe first, and the cache would hand it to everyone after.
+pub trait Pipeline: Clone + Send + 'static {}
+impl Pipeline for wgpu::ComputePipeline {}
+impl Pipeline for wgpu::RenderPipeline {}
+
+/// A pipeline that is rebuilt when a shader file it reads changes.
 pub struct Pipe<T>(Arc<Slot<T>>);
 
 /// Every pipe by its label and composed source, for the life of the process: a pipe created with the label and
 /// source of one before it is that pipe, so a scene loaded later reuses the pipelines of the scenes before it
 /// instead of compiling them again. A label therefore names one way of building a pipeline from its module (entry
-/// points, layouts, targets): pipes built differently from the same source need labels of their own. Layouts are
+/// points, layouts, targets), whatever scene asks for it: pipes built differently from the same source need labels of
+/// their own, and what differs from scene to scene must not reach the build closure. Layouts are
 /// matched by content (equal bind group layouts are compatible), so a pipe's later users create their own.
 /// One device per process: the pipelines belong to the device of the pipe's first creation.
 static CACHE: Mutex<Option<HashMap<(String, String), Arc<dyn std::any::Any + Send + Sync>>>> = Mutex::new(None);
@@ -189,7 +196,7 @@ pub fn forget() {
     CACHE.lock().unwrap().take();
 }
 
-impl<T: Clone + Send + 'static> Pipe<T> {
+impl<T: Pipeline> Pipe<T> {
     /// The last pipeline that built successfully (None if no build has succeeded yet). A lazy pipe builds here
     /// the first time.
     pub fn get(&self) -> Option<T> {

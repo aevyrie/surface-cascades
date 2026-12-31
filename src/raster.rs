@@ -544,9 +544,14 @@ pub struct RasterU {
 pub const GBUF_FORMATS: [wgpu::TextureFormat; 4] =
     [wgpu::TextureFormat::R32Float, wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Rg16Float];
 
+/// The kinds of triangles in the index buffer, each drawn by a pipeline of its own: label, vertex and fragment entry
+/// points. The pipelines outlive the scene (shaders.rs `Pipe`), so which of them a scene has is not part of any.
+const KINDS: [(&str, &str, &str); 4] =
+    [("raster opaque", "vs", "fs_opaque"), ("raster masked", "vs", "fs"), ("raster movers", "vs_mover", "fs_moving_opaque"), ("raster masked movers", "vs_mover", "fs_moving")];
+
 pub struct RasterPass {
-    /// opaque, alpha-masked, then the movers' of both; None where the scene has no such triangles
-    pipes: Pipe<[Option<wgpu::RenderPipeline>; 4]>,
+    /// by `KINDS`; None where the scene has no such triangles
+    pipes: [Option<Pipe<wgpu::RenderPipeline>>; 4],
     bg: wgpu::BindGroup,
     pub u: wgpu::Buffer,
     n_tri: u32,
@@ -777,15 +782,13 @@ impl RasterPass {
                 cache: None,
             })
         };
-        let skin_pipe = d.skin.is_some().then(|| {
+        let pipe = |label: &'static str, vs: &'static str, fs: &'static str| {
             let mk = mk_pipe.clone();
-            Pipe::new(device, "raster skin", raster_src, move |device, module| mk(device, module, "raster skin", "vs_skin", "fs_moving_opaque"))
-        });
+            Pipe::new(device, label, raster_src, move |device, module| mk(device, module, label, vs, fs))
+        };
+        let skin_pipe = d.skin.is_some().then(|| pipe("raster skin", "vs_skin", "fs_moving_opaque"));
         let drawn = [d.n_opaque > 0, d.n_tri > d.n_opaque, d.mv_tri[0] > d.n_tri, d.mv_tri[1] > d.mv_tri[0]];
-        let pipes = Pipe::new(device, "raster", raster_src, move |device, module| {
-            let kinds = [("opaque", "vs", "fs_opaque"), ("masked", "vs", "fs"), ("movers", "vs_mover", "fs_moving_opaque"), ("masked movers", "vs_mover", "fs_moving")];
-            std::array::from_fn(|i| drawn[i].then(|| mk_pipe(device, module, &format!("raster {}", kinds[i].0), kinds[i].1, kinds[i].2)))
-        });
+        let pipes = std::array::from_fn(|i| drawn[i].then(|| pipe(KINDS[i].0, KINDS[i].1, KINDS[i].2)));
         let all = vec![(0, d.n_tri)];
         Self {
             pipes,
@@ -859,7 +862,11 @@ impl RasterPass {
     }
 
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer, g: &GBuffer) {
-        let Some(pipes) = self.pipes.get() else { return };
+        // (a pipeline that doesn't build is reported, and nothing is drawn until it does: shaders.rs)
+        let pipes = self.pipes.each_ref().map(|p| p.as_ref().map(|p| p.get()));
+        if pipes.iter().flatten().any(|p| p.is_none()) {
+            return;
+        }
         let att = |v| {
             Some(wgpu::RenderPassColorAttachment {
                 view: v,
@@ -890,10 +897,12 @@ impl RasterPass {
         let mv_opaque = vec![(self.n_tri, self.mv_tri[0])];
         let mv_masked = vec![(self.mv_tri[0], self.mv_tri[1])];
         for (pipe, (ranges, kind)) in pipes.iter().zip([(opaque, "opaque"), (masked, "masked"), (mv_opaque, "opaque"), (mv_masked, "masked")]) {
-            let Some(pipe) = pipe else { continue };
-            pass.set_pipeline(pipe);
+            if skip == kind || ranges.iter().all(|&(a, b)| b <= a) {
+                continue;
+            }
+            pass.set_pipeline(pipe.as_ref().and_then(|p| p.as_ref()).expect("a pipeline for each kind of triangle the scene has"));
             for &(a, b) in &ranges {
-                if skip != kind && b > a { pass.draw_indexed(3 * a..3 * b, 0, 0..1); }
+                if b > a { pass.draw_indexed(3 * a..3 * b, 0, 0..1); }
             }
         }
         if let Some(p) = self.skin_pipe.as_ref().and_then(|p| p.get()) {
@@ -942,6 +951,49 @@ impl RasterPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Scenes loaded one after another in one process, with every set of kinds of triangles after every other: each has
+    /// a pipeline for just the kinds it draws, that kind's own, compiled once. (wgpu's no-op device: no GPU.)
+    #[test]
+    fn every_scene_has_the_pipelines_it_draws_with() {
+        crate::shaders::tests::init_once();
+        let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+        // one triangle of each kind in `set`, by its bits
+        let scene = |set: u32| {
+            let n = |k: u32| -> u32 { (0..=k).map(|k| set >> k & 1).sum() };
+            let index = vec![0; 3 * n(3).max(1) as usize];
+            RasterData {
+                vp: vec![[0.0; 4]],
+                vn: vec![[0.0; 4]],
+                vmat: vec![0],
+                index,
+                order: vec![],
+                n_opaque: n(0),
+                n_tri: n(1),
+                mv_tri: [n(2), n(3)],
+                mv_poses: vec![],
+                clusters: vec![],
+                mats: vec![[0.0; 8]],
+                buckets: vec![vec![]; TEX_BUCKETS],
+                images: None,
+                skin: None,
+            }
+        };
+        for before in 0..16 {
+            shader_registry::forget();
+            let mut made: [Option<wgpu::RenderPipeline>; 4] = Default::default();
+            for set in [before, 15 - before, before] {
+                let pass = RasterPass::new(&device, &queue, &scene(set));
+                for (k, p) in pass.pipes.iter().enumerate() {
+                    let (p, what) = (p.as_ref().and_then(|p| p.get()), format!("{} of scene {set:04b} after {before:04b}", KINDS[k].0));
+                    assert_eq!(p.is_some(), set >> k & 1 == 1, "{what}");
+                    let Some(p) = p else { continue };
+                    assert_eq!(made[k].get_or_insert_with(|| p.clone()), &p, "{what}");
+                    assert_eq!(made.iter().flatten().filter(|&m| *m == p).count(), 1, "{what}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn bits_sort_as_a_stable_sort() {
