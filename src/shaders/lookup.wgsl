@@ -822,6 +822,13 @@ fn on_rigid_mover(f: FieldAt, p: vec3f) -> bool { return f.d.x < f.s.x && !on_sk
 // among the probes that see the hit), into the level's sums
 // the factor sums (S_WORDS vectors of 4) and, after them, the stored direct light's (VIS_EDIR, with g_hit_stored)
 const VIS_ACC: u32 = S_WORDS + 1u;
+// How a read of the probes ends (probe_read). x, y: the weight, of the probes facing the surface and of those on its side, from
+// which a level answers alone; below it the coarser levels fill in. z: at least 0, across a ring band the read takes one of the two
+// stacks, the next one where z is below its weight, instead of both. A near trace's hit is one of many that a pixel averages
+// (view.wgsl near_filter_main), so what these smooth from point to point the average smooths: its hits read fewer levels (READ_NEAR).
+const READ_ALL: vec3f = vec3f(.1, .15, -1.);
+const READ_NEAR: vec2f = vec2f(.01, .015);
+var<private> g_read: vec3f = READ_ALL;
 fn vis_probe(q: ProbeW, lv: i32, ro: vec3f, n: vec3f, tier: i32, acc: ptr<function, array<vec4f, VIS_ACC>>, ws: ptr<function, vec2f>) {
   let k = q.k; let F = u32(frame.sun_col.w); let dm = frame.num_rects.y;
   if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
@@ -841,7 +848,7 @@ fn vis_probe(q: ProbeW, lv: i32, ro: vec3f, n: vec3f, tier: i32, acc: ptr<functi
 // the stack's weight wt that the level covers
 fn vis_level_end(acc: array<vec4f, VIS_ACC>, sw: vec2f, wt: f32, rest: ptr<function, f32>, V: ptr<function, array<vec4f, VIS_ACC>>) {
   let ws = sw.x; if (ws <= 0.) { return; }
-  let a = *rest * min(ws / .15, 1.) * level_in(ws, sw.y);
+  let a = *rest * min(ws / g_read.y, 1.) * level_in(ws, sw.y);
   for (var i = 0u; i < VIS_ACC; i++) { (*V)[i] += (wt * a / ws) * acc[i]; }
   *rest -= a;
 }
@@ -975,7 +982,7 @@ var<private> g_pf_ed: vec3f;
 const PR_LO: i32 = 0; const PR_HI: i32 = 1; const PR_VIS: i32 = 2; const PR_TIER2: i32 = 3;
 fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool, see: bool) -> Words {
   g_pf_ok = false; g_pf_irr = vec3f(0.); g_pf_miss = 0.;
-  let rp = ring_pick(ro);
+  var rp = ring_pick(ro); if (g_read.z >= 0.) { rp = vec2f(rp.x + select(0., 1., g_read.z < rp.y), 0.); }
   var Lq = 0.; if (irr && !base) { Lq = lod_level(ro); }
   var V = array<vec4f, VIS_ACC>(); var cov = 0.; var Eb = vec3f(0.);
   var t = 0; var job = select(PR_VIS, PR_LO, irr);
@@ -1020,12 +1027,12 @@ fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool, see: bool) 
       if (v_on) { vis_level_end(acc, vs, wt, &rv, &V); v0 = coarser(lv); }
       if (i_on) {
         if (!fb) {
-          let c = min(wr / .1, 1.) * level_in(ws, wy);
+          let c = min(wr / g_read.x, 1.) * level_in(ws, wy);
           if (ws > 0.) { Eb += (w * c / ws) * A; }
           if (c < 1.) { fb = true; w *= 1. - c; rf = 1.; Ef = vec3f(0.); continue; }
           lv = -1;
         } else {
-          if (ws > 0.) { let a = rf * min(ws / .15, 1.) * level_in(ws, wy); Ef += (a / ws) * A; rf -= a; }
+          if (ws > 0.) { let a = rf * min(ws / g_read.y, 1.) * level_in(ws, wy); Ef += (a / ws) * A; rf -= a; }
           lv = select(-1, coarser(lv), rf > 0.);
           if (lv < 0) { fb = false; if (rf < 1.) { Eb += (w / (1. - rf)) * Ef; } else { g_pf_miss += w; } }
         }

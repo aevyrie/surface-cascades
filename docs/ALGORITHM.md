@@ -247,6 +247,9 @@ the cached direct light at probe-ray hits, and the viewer's near trace (it trace
 near distances, counts each hit for each stack whose distance it falls within, and mixes the two stacks' merged
 radiance with the band weight). No lookup switches stacks at a box face; the box moves with the camera, so a fixed
 point fades between stacks as the camera moves. Within a stack the camera-distance LOD (below) picks the level.
+The hits of the viewer's near trace read fewer levels (`READ_NEAR` in lookup.wgsl): in the band each hit reads one of the two
+stacks, as many the next one as its weight says, and a level whose probes weigh a hundredth there answers without the
+coarser ones, where other reads take a tenth. A pixel averages many hits, which smooths the steps this leaves.
 A stack's top level merges into the next stack's top level (the same r, twice the spacing), so the far field keeps
 the top level's angular resolution, as in the plain cascade; the last stack's top traces to the scene's diagonal.
 Stacks are added until a box reaches across the scene; a scene within K·s₀ is one stack, the plain cascade.

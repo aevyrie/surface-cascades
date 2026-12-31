@@ -45,6 +45,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: 
     fl = hits[q + 3u]; g_watch = (fl & HIT_WATCH) != 0u; g_since = hits[q + 10u]; g_mark = (fl >> HIT_MARK) & 3u;
   } else {
     let a = hit_words(e >> 4u, e & 15u); w = a.x; q = a.y;
+    if (kind == HIT_NEAR) { g_read = vec3f(READ_NEAR, (f32(e & 3u) + .5) / 4.); }
     rd = oct_dec(unpack2x16snorm(hits[q + 3u])); if (kind == HIT_LOBE) { dq = word_f(w + 1u); }
     g_mark = select(0u, 1u, frame.lod2.w > 0.);   // the probes the hits read, marked for the LOD as those the view pass reads
   }
