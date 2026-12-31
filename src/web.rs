@@ -85,6 +85,13 @@ pub fn scene_gone() {
     }
 }
 
+/// The scene can't go on as it is (probe_job.rs `Polled::Lost`): the page loads it again (web/app.js).
+pub fn scene_lost() {
+    if let Some(f) = js_sys::Reflect::get(&js_sys::global(), &"rcSceneLost".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok()) {
+        let _ = f.call0(&JsValue::NULL);
+    }
+}
+
 /// How many of the pipelines the page asked for ahead of the renderer (web/early.js) have yet to start compiling.
 pub fn compiles_waiting() -> usize {
     let f = js_sys::Reflect::get(&js_sys::global(), &"rcCompilesWaiting".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok());
@@ -128,17 +135,30 @@ pub fn rc_texture(bytes: &[u8], mips: bool) -> Option<js_sys::Array> {
 
 /// A worker's side of crew.rs (web/crew.js): its copy of what jobs read, and the jobs.
 #[wasm_bindgen]
-pub struct RcHelper(crate::snap_work::Snapper);
+pub struct RcHelper(Helper);
+
+/// (crew.rs `Kind`)
+enum Helper {
+    Snap(crate::snap_work::Snapper),
+    Probes(Box<crate::probe_job::State>),
+}
 
 #[wasm_bindgen]
 impl RcHelper {
     #[wasm_bindgen(constructor)]
-    pub fn new(data: &[u8]) -> Result<RcHelper, JsValue> {
-        crate::snap_work::Snapper::from_bytes(data).map(Self).ok_or_else(|| "not a helper's data".into())
+    pub fn new(kind: u32, data: &[u8]) -> Result<RcHelper, JsValue> {
+        let helper = match kind {
+            0 => crate::snap_work::Snapper::from_bytes(data).map(Helper::Snap),
+            _ => crate::probe_job::Init::from_bytes(data).map(|i| Helper::Probes(Box::new(crate::probe_job::State::new(i)))),
+        };
+        helper.map(Self).ok_or_else(|| "not a helper's data".into())
     }
     /// A job's answer.
-    pub fn run(&self, job: &[u8]) -> Option<Vec<u8>> {
-        self.0.run(job)
+    pub fn run(&mut self, job: &[u8]) -> Option<Vec<u8>> {
+        match &mut self.0 {
+            Helper::Snap(s) => s.run(job),
+            Helper::Probes(s) => s.answer(job),
+        }
     }
 }
 

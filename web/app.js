@@ -16,7 +16,7 @@
 import { leaveScene, pipelineProgress } from './pipelines.js';
 import { hasGpu, onGpuLost, startScene, take } from './early.js';
 import { dropTextures, textureWasm } from './textures.js';
-import { crewWasm } from './crew.js';
+import { crewWasm, crewOff } from './crew.js';
 
 // `ui=hitch`, `ui=cost`: recorders of the scene's frames, in place before anything asks for one (hitch.js)
 if ((new URLSearchParams(location.search).get('ui') ?? '').split(',').some(u => u === 'hitch' || u === 'cost')) await import('./hitch.js');
@@ -122,6 +122,8 @@ if (!missing) {
 // The brick cache keeps to 128 MB (clipMB) on it and on any other touch device, whose memory the page shares.
 const TOUCH = matchMedia('(pointer:coarse)').matches;
 const PHONE = TOUCH && Math.min(screen.width, screen.height) <= 500;
+// the renderer lost what only a worker had: the scene starts again, without workers
+window.rcSceneLost = () => { crewOff(); load(); };
 let loadN = -1;       // the latest load's number: its scene's state (`load`) is the one the panel shows
 // the setting goes to the renderer and the URL; the wasm export takes strings only
 const set = (k, v) => { wasm?.rc_set(String(k), String(v)); setParam(k, v); };

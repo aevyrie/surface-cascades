@@ -575,12 +575,15 @@ this order, and every kind can be cut to what is left:
   brings it further per texel than running the slices that changed last again and again. The less of the frame it gets,
   the more frames it takes, for every level alike.
 
-The lists are made off the frame, by one job at a time on a thread of its own (`probe_job.rs`; on the web in slices:
+The lists are made off the frame, by one job at a time on a thread of its own (`probe_job.rs`). On the web that is a worker
+(`Runner`, crew.rs, `probe_wire.rs`), which holds the schedule and the entries' data from the scene's start on: orders go to it and
+batches come back as bytes. If it is lost before its first batch the page does the jobs itself; later, when only it had the state,
+the page loads the scene again and goes on without workers. The page does its own part of the jobs, the rings' and without a worker these too, in slices:
 half of what a frame's other work leaves of the display's period, or if more a tenth of the frame, and a fifth where that
 costs no refresh, always 1 to 4 ms; until the rings first reach a camera they take all a frame leaves but 3 ms, up to
 half the period). A job takes in what happened since the last: probes the rings placed, contribution marks read back, every
 pose the moving objects went through, the camera. It gives back a batch: the rings' buffer writes, and the lists of the
-next frames, as many as the last job took frames, but no more than take it as long as its other work (and at most 8). A frame runs the next list and never waits for a job; when
+next frames, as many as the last job took frames, but no more than take it as long as its other work, a worker's way there and back included (and at most 8). A frame runs the next list and never waits for a job; when
 the lists run out before the next batch is there, they run again, so light goes on settling and probes near a moving
 object go on following it, and the wake lists, which the GPU fills, run every frame either way. Being late is safe:
 - On the web a batch's buffer writes upload over the frames before it is applied, in each at most 28 KB per ms of the

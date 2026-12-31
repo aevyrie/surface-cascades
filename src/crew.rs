@@ -9,7 +9,17 @@ pub enum Answer {
     Done(Vec<u8>),
 }
 
-pub trait Crew: Send {
+/// What a crew's jobs are, by its number in web/crew.js.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy)]
+pub enum Kind {
+    /// snapping cells (snap_work.rs), by as many as the machine has room for
+    Snap = 0,
+    /// the probes' lists (probe_job.rs), each job on what the one before left: by one
+    Probes = 1,
+}
+
+pub trait Crew: Send + Sync {
     /// How many can take jobs.
     fn ready(&self) -> usize;
     /// Hands them a job; its ticket.
@@ -19,14 +29,14 @@ pub trait Crew: Send {
 
 #[cfg(target_arch = "wasm32")]
 pub mod web {
-    use super::{Answer, Crew};
+    use super::{Answer, Crew, Kind};
     use wasm_bindgen::prelude::*;
 
     // (each throws where the page has no crew.js: `Workers::start` then has none)
     #[wasm_bindgen(js_namespace = rcCrew)]
     extern "C" {
         #[wasm_bindgen(catch)]
-        fn start(data: &[u8]) -> Result<u32, JsValue>;
+        fn start(kind: u32, data: &[u8], most: u32) -> Result<u32, JsValue>;
         fn ready(id: u32) -> u32;
         fn ask(id: u32, ticket: u32, job: &[u8]);
         fn take(id: u32, ticket: u32) -> JsValue;
@@ -40,9 +50,9 @@ pub mod web {
     }
 
     impl Workers {
-        /// Workers whose jobs read `data` (web.rs `RcHelper`).
-        pub fn start(data: &[u8]) -> Option<Self> {
-            start(data).ok().filter(|&id| id > 0).map(|id| Self { id, asked: 0 })
+        /// Workers whose jobs read `data` (web.rs `RcHelper`), at most `most` (0: as many as the machine has room for).
+        pub fn start(kind: Kind, data: &[u8], most: u32) -> Option<Self> {
+            start(kind as u32, data, most).ok().filter(|&id| id > 0).map(|id| Self { id, asked: 0 })
         }
     }
 

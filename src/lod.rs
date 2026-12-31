@@ -492,7 +492,8 @@ pub struct Lod {
 
 /// A moving object at one pose (ClipFields::moved): its bounding sphere (centre, radius) and its box (centre, unit
 /// axes, half extents), both holding it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct MovedPose {
     pub c: [f32; 3],
     pub r: f32,

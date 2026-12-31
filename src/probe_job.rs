@@ -2,13 +2,14 @@
 //! read-back marks, the ways of moving objects, the camera) and makes a batch: the buffer writes of the ring updates and
 //! the work lists of the next frames (lod.rs). The frame runs the batch's lists one a frame while the next job works
 //! (solver.rs `prepare`) and never waits for it: a job that takes longer than its lists last makes the light follow
-//! later, not the frame.
+//! later, not the frame. On the web the jobs run in a worker (`Runner`, probe_wire.rs).
 //!
 //! What makes a late list safe: a batch is applied whole, once the lists before it have run, so no list meets slots it
 //! was not made for; a cell new in the index is traced in the frame the index takes it in; and a list counts as run in
 //! the first frame it could run in, so what changes until it runs is taken up again by a later one.
 
-use crate::job::Pace;
+use crate::crew::{Answer, Crew};
+use crate::job::{Job, Pace};
 use crate::light::ProbeData;
 use crate::linker::ParentLink;
 use crate::lod::{Lod, LodWork, MovedPose, mark_words};
@@ -19,11 +20,10 @@ use bevy::platform::time::Instant;
 /// The most frames of work lists in one batch.
 pub const MAX_LISTS: usize = 8;
 
-/// The jobs' time per frame on the web, whose build has no thread for them (ms): half of what the frame's other work leaves
+/// The time per frame that the jobs take on the page's thread, the rings' and, without a worker, the probes' (ms): half of what the frame's other work leaves
 /// of the display's period; or SLICE_SHARE of the frame where that is more, and twice that as far as it costs no refresh:
 /// up to what is left of the period, or where the other work alone is longer than it. At least SLICE_LEAST, at most
-/// SLICE_MOST. In a frame that waits for the GPU for more than a refresh the thread is idle most of the time: IDLE_SHARE of that,
-/// at most IDLE_MOST, or the frames would run their lists again and again before the next ones are made.
+/// SLICE_MOST.
 pub struct Slice {
     /// the display's period, as far as frames have shown it, and the other work of a frame
     period: f64,
@@ -34,8 +34,6 @@ pub struct Slice {
 const SLICE_LEAST: f64 = 1.0;
 const SLICE_SHARE: f64 = 0.1;
 const SLICE_MOST: f64 = 4.0;
-const IDLE_SHARE: f64 = 0.25;
-const IDLE_MOST: f64 = 12.0;
 /// What the rings' first way to the camera leaves of a frame (ms; `Slice::fill`): for the browser, and a frame longer than
 /// the last.
 const FILL_SPARE: f64 = 3.0;
@@ -59,9 +57,6 @@ impl Slice {
         let (left, share) = (self.period - self.busy, SLICE_SHARE * interval);
         let free = if left > 0.0 { left.min(2.0 * share) } else { 2.0 * share };
         self.ms = (0.5 * left).max(share).max(free).clamp(SLICE_LEAST, SLICE_MOST);
-        if interval > 2.2 * self.period && self.busy < 0.5 * interval {
-            self.ms = self.ms.max((IDLE_SHARE * (interval - self.busy)).min(IDLE_MOST));
-        }
     }
 
     /// The rings' time in this frame after `sliced` ms of the job's. `first`: they have yet to reach a camera, the light
@@ -129,9 +124,12 @@ pub struct Batch {
 impl Batch {
     /// How many lists the next job makes, when this one took `frames`: one for each of them, but no more than take it as
     /// long as its other parts, so a slow job isn't made slower still by lists for the frames it lasts.
-    pub fn next_lists(&self, frames: usize) -> usize {
+    /// `took`: for a job away from the frame's thread, from its order to its batch (ms): its way there and back counts
+    /// with the other parts.
+    pub fn next_lists(&self, frames: usize, took: Option<f64>) -> usize {
         let [rest @ .., lists] = self.parts;
-        let most = rest.iter().sum::<f64>() * self.lists.len() as f64 / lists.max(1e-6);
+        let rest = took.map_or(rest.iter().sum(), |t| t - lists);
+        let most = rest * self.lists.len() as f64 / lists.max(1e-6);
         frames.min(most as usize).clamp(1, MAX_LISTS)
     }
 }
@@ -282,6 +280,27 @@ pub struct RingEntry {
     pub lr: u32,
 }
 
+/// What a scene's `State` starts from.
+pub struct Init {
+    /// levels per stack
+    pub nls: usize,
+    pub n_total: u32,
+    pub bases: Vec<u32>,
+    pub entries: Vec<InitEntry>,
+}
+
+pub struct InitEntry {
+    /// spacing, grid dims, its interval [start, end) and its window's origin
+    pub s: f32,
+    pub dims: [usize; 3],
+    pub start: f32,
+    pub end: f32,
+    pub min: [f32; 3],
+    /// (`Order::inner`)
+    pub inner: Option<([f32; 3], [f32; 3])>,
+    pub ring: RingEntry,
+}
+
 /// What the jobs work on: it moves into each and comes back with its batch.
 pub struct State {
     pub lod: Lod,
@@ -291,6 +310,22 @@ pub struct State {
 }
 
 impl State {
+    pub fn new(i: Init) -> Self {
+        let en = &i.entries;
+        let levels: Vec<_> = en.iter().map(|e| (e.s, e.ring.pos.as_slice(), e.dims, crate::lod::units_per_probe(e.ring.r))).collect();
+        let par: Vec<_> = en.iter().map(|e| (!e.ring.links.is_empty()).then(|| e.ring.links.iter().flat_map(|p| p.idx).collect())).collect();
+        let (mins, inner): (Vec<_>, Vec<_>) = en.iter().map(|e| (e.min, e.inner)).unzip();
+        let mut lod = Lod::new(&levels, &par, &mins, &inner, i.nls);
+        lod.set_shells(&en.iter().map(|e| (e.start, e.end, e.ring.r)).collect::<Vec<_>>());
+        Self { lod, rings: i.entries.into_iter().map(|e| e.ring).collect(), bases: i.bases, n_total: i.n_total }
+    }
+
+    /// A worker's side: an order's batch, both as bytes (probe_wire.rs).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn answer(&mut self, order: &[u8]) -> Option<Vec<u8>> {
+        Some(crate::job::now(self.run(Order::from_bytes(order)?, &Pace::free())).into_bytes())
+    }
+
     pub async fn run(&mut self, o: Order, pace: &Pace) -> Batch {
         let t0 = Instant::now();
         let (mut parts, mut t) = ([0.0; 5], t0);
@@ -398,6 +433,105 @@ impl State {
             }
         }
         w
+    }
+}
+
+/// Runs the jobs one at a time, each on what the one before left: natively on a thread, on the web in a worker of its own,
+/// which holds the state from the scene's start on, or in slices of the frames' time where there is none.
+pub struct Runner {
+    job: Job<(Box<State>, Batch)>,
+    /// the state between two jobs, while it is here
+    state: Option<Box<State>>,
+    away: Option<Away>,
+}
+
+struct Away {
+    crew: Box<dyn Crew>,
+    /// what the worker's state started from and the first order, until its first batch: without one, they run here
+    first: Option<(Init, Vec<u8>)>,
+    /// the running job's ticket, and when it was asked for
+    asked: Option<(u32, Instant)>,
+}
+
+/// What `Runner::poll` found.
+pub enum Polled {
+    Nothing,
+    /// a batch, and for one from away how long it took (ms; `Batch::next_lists`)
+    Done(Batch, Option<f64>),
+    /// The state is gone with its worker: the scene has to start again.
+    Lost,
+}
+
+impl Runner {
+    pub fn new(init: Init) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let crew = crate::crew::web::Workers::start(crate::crew::Kind::Probes, &init.bytes(), 1).map(|c| Box::new(c) as Box<dyn Crew>);
+        #[cfg(not(target_arch = "wasm32"))]
+        let crew = None;
+        Self::on(Job::new("probe lists"), init, crew)
+    }
+
+    fn on(job: Job<(Box<State>, Batch)>, init: Init, crew: Option<Box<dyn Crew>>) -> Self {
+        match crew {
+            Some(crew) => Self { job, state: None, away: Some(Away { crew, first: Some((init, vec![])), asked: None }) },
+            None => Self { job, state: Some(Box::new(State::new(init))), away: None },
+        }
+    }
+
+    /// Whether a job can start.
+    pub fn idle(&self) -> bool {
+        self.away.as_ref().map_or(self.state.is_some(), |a| a.asked.is_none())
+    }
+
+    /// Only when `idle`.
+    pub fn start(&mut self, order: Order) {
+        if let Some(a) = &mut self.away {
+            let bytes = order.bytes();
+            a.asked = Some((a.crew.ask(&bytes), order.asked));
+            if let Some(f) = &mut a.first {
+                f.1 = bytes;
+            }
+            return;
+        }
+        let mut state = self.state.take().expect("one job at a time");
+        self.job.start(|pace| async move {
+            let batch = state.run(order, &pace).await;
+            (state, batch)
+        });
+    }
+
+    /// Looks whether the job is done, in slices first running it for `ms`.
+    pub fn poll(&mut self, ms: f64) -> Polled {
+        if let Some(a) = &mut self.away {
+            let Some((ticket, asked)) = a.asked else { return Polled::Nothing };
+            let batch = match a.crew.take(ticket) {
+                Answer::Later => return Polled::Nothing,
+                Answer::Done(b) => Batch::from_bytes(b),
+                Answer::Lost => None,
+            };
+            if let Some(b) = batch {
+                (a.first, a.asked) = (None, None);
+                return Polled::Done(Batch { asked: Some(asked), ..b }, Some(asked.elapsed().as_secs_f64() * 1e3));
+            }
+            let Some((init, order)) = a.first.take() else { return Polled::Lost };
+            (self.away, self.state) = (None, Some(Box::new(State::new(init))));
+            self.start(Order { asked, ..Order::from_bytes(&order).expect("an order's bytes") });
+        }
+        self.job.poll(ms).map_or(Polled::Nothing, |r| self.back(r))
+    }
+
+    /// Waits for the job's batch; None if none runs. (Nothing waits for a worker: scripted runs, which do, have none.)
+    pub fn finish(&mut self) -> Option<Batch> {
+        assert!(self.away.is_none(), "a frame can't wait for a worker");
+        self.job.finish().map(|(s, b)| {
+            self.state = Some(s);
+            b
+        })
+    }
+
+    fn back(&mut self, (state, batch): (Box<State>, Batch)) -> Polled {
+        self.state = Some(state);
+        Polled::Done(batch, None)
     }
 }
 
@@ -514,16 +648,126 @@ pub mod tests {
         }
     }
 
+    /// What `state` starts from, as a scene gives it.
+    fn init() -> Init {
+        let entry = |s: f32, n: usize, cells: usize, base: u32, index_at: u32, r: u32| InitEntry {
+            s,
+            dims: [if r == 4 { 4 } else { 2 }; 3],
+            start: if r == 4 { 0.0 } else { 0.2 },
+            end: 0.2 * (r - 3) as f32,
+            min: [0.0; 3],
+            inner: (r == 8).then_some(([-1.0; 3], [0.05; 3])),
+            ring: RingEntry {
+                pos: (0..n).map(|k| [s * (0.5 + (k % 4) as f32), 0.5 * s, 0.5 * s, 1.0]).collect(),
+                nrm: vec![[0.0, 1.0, 0.0, 0.0]; n],
+                links: vec![ParentLink::default(); if r == 4 { n } else { 0 }],
+                index: vec![-1; cells],
+                base,
+                index_at,
+                tex: base * 16,
+                r,
+                lr: r.ilog2(),
+            },
+        };
+        Init { nls: 2, n_total: 15, bases: vec![0, 10], entries: vec![entry(0.1, 10, 64, 0, 100, 4), entry(0.2, 5, 8, 10, 164, 8)] }
+    }
+
+    /// `order` with everything in it that one can have.
+    fn full_order(stamp: u32) -> Order {
+        let mut o = order(stamp, 3);
+        let e = crate::rings::EntryUpdate { e: 1, min: Vec3::X, torus: IVec3::new(-1, 2, 3), lattice: (IVec3::NEG_ONE, IVec3::new(4, 5, 6)), slots: vec![(1, Vec3::splat(0.3), Vec3::Z)], cells: vec![(7, 1)], links: vec![], fresh: vec![(1, false)], light: vec![] };
+        o.rings.push(RingUpdate { cam: Vec3::Y, entries: vec![e] });
+        o.edges.1[3] = [1.0, 2.0, 3.0, 4.0];
+        o.inner = vec![None, Some(([0.0; 3], [0.1; 3]))];
+        o.marks = Some((0..mark_words(15)).map(|k| k * 7 + stamp).collect());
+        o.moved = vec![pose(0.1), pose(0.4)];
+        o
+    }
+
+    fn same(x: &Batch, y: &Batch) {
+        assert_eq!(x.lists, y.lists);
+        assert_eq!((&x.writes.data, &x.writes.copies, &x.writes.resets, &x.writes.windows), (&y.writes.data, &y.writes.copies, &y.writes.resets, &y.writes.windows));
+        assert_eq!((x.edges, x.cam, x.r, &x.n_act, &x.active), (y.edges, y.cam, y.r, &y.n_act, &y.active));
+    }
+
+    /// A worker that answers a few looks later, until it is lost with its `until`th job.
+    struct Fake {
+        state: State,
+        jobs: Vec<Option<Vec<u8>>>,
+        until: usize,
+        looks: usize,
+    }
+
+    impl Crew for Fake {
+        fn ready(&self) -> usize {
+            1
+        }
+        fn ask(&mut self, job: &[u8]) -> u32 {
+            self.jobs.push(Some(job.to_vec()));
+            self.jobs.len() as u32 - 1
+        }
+        fn take(&mut self, ticket: u32) -> Answer {
+            self.looks += 1;
+            if self.looks % 3 != 0 {
+                return Answer::Later;
+            }
+            if ticket as usize >= self.until {
+                return Answer::Lost;
+            }
+            Answer::Done(self.state.answer(&self.jobs[ticket as usize].take().unwrap()).unwrap())
+        }
+    }
+
+    /// Batches made away are those made here, whatever an order holds; a worker lost before its first batch costs
+    /// nothing, and one lost later is reported.
+    #[test]
+    fn a_worker_makes_the_same_batches() {
+        for until in [9, 0, 2] {
+            let mut here = Runner::on(Job::sliced(), init(), None);
+            let worker = Fake { state: State::new(Init::from_bytes(&init().bytes()).unwrap()), jobs: vec![], until, looks: 0 };
+            let mut away = Runner::on(Job::sliced(), init(), Some(Box::new(worker)));
+            for (i, stamp) in [1, 4, 9, 12].into_iter().enumerate() {
+                assert!(here.idle() && away.idle());
+                here.start(full_order(stamp));
+                let x = here.finish().unwrap();
+                away.start(full_order(stamp));
+                assert!(!away.idle());
+                let mut n = 0;
+                let y = loop {
+                    n += 1;
+                    match away.poll(1e3) {
+                        Polled::Nothing => assert!(n < 9),
+                        Polled::Done(b, took) => break Some((b, took)),
+                        Polled::Lost => break None,
+                    }
+                };
+                if until == 2 && i == 2 {
+                    assert!(y.is_none());
+                    break;
+                }
+                let (y, took) = y.unwrap();
+                same(&x, &y);
+                assert!(x.lists.iter().any(|l| !l.list.is_empty()) && !x.writes.data.is_empty() && y.asked.is_some());
+                assert_eq!(took.is_some(), until > 0);
+            }
+        }
+        // nothing but whole messages is read
+        let (o, i) = (full_order(1).bytes(), init().bytes());
+        assert!(Order::from_bytes(&o[..o.len() - 3]).is_none() && Init::from_bytes(&i[..i.len() - 3]).is_none() && Batch::from_bytes(vec![1, 2]).is_none());
+    }
+
     #[test]
     fn lists_take_at_most_half_a_job() {
         let b = |n: usize, rest: f64, lists: f64| Batch { lists: (0..n).map(|_| LodWork::default()).collect(), parts: [0.0, 0.5 * rest, 0.0, 0.5 * rest, lists], ..Default::default() };
         // 2 ms a list
-        assert_eq!(b(4, 9.0, 8.0).next_lists(20), 4);
-        assert_eq!(b(4, 9.0, 8.0).next_lists(3), 3);
-        assert_eq!(b(1, 0.0, 2.0).next_lists(5), 1);
-        assert_eq!(b(1, 100.0, 2.0).next_lists(50), MAX_LISTS);
+        assert_eq!(b(4, 9.0, 8.0).next_lists(20, None), 4);
+        assert_eq!(b(4, 9.0, 8.0).next_lists(3, None), 3);
+        assert_eq!(b(1, 0.0, 2.0).next_lists(5, None), 1);
+        // (the frames an order and its batch take to come and go need lists too)
+        assert_eq!(b(1, 0.0, 2.0).next_lists(5, Some(12.0)), 5);
+        assert_eq!(b(1, 100.0, 2.0).next_lists(50, None), MAX_LISTS);
         // (a batch made with LOD off has none)
-        assert_eq!(b(0, 1.0, 0.0).next_lists(1), 1);
+        assert_eq!(b(0, 1.0, 0.0).next_lists(1, None), 1);
     }
 
     /// The slices take part of the time a frame has left, and of one with little left a share.
@@ -543,10 +787,6 @@ pub mod tests {
         assert!((settle(18.0, 17.0) - 3.6).abs() < 0.01);
         assert!((settle(33.3, 15.0) - 3.33).abs() < 0.01);
         assert_eq!(settle(200.0, 200.0), SLICE_MOST);
-        // one that waits for the GPU, and one that only seems to
-        assert!((settle(55.0, 15.0) - 10.0).abs() < 0.01);
-        assert_eq!(settle(150.0, 15.0), IDLE_MOST);
-        assert_eq!(settle(55.0, 30.0), SLICE_MOST);
     }
 
     /// Until the rings first reach a camera they take what a frame leaves, and never more.

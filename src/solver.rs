@@ -11,7 +11,7 @@
 //! - probe data: 5 `vec4f` per global probe (cosine irradiance, ΣL dω, ΣL d dω = L1 SH); read (previous frame)
 //!   by the cascade passes for bounce light.
 
-use crate::probe_job::{Batch, Dst, Order, RingEntry, State, Trails, merge_marks};
+use crate::probe_job::{Batch, Dst, Init, InitEntry, Order, Polled, RingEntry, Runner, Trails, merge_marks};
 use bevy::math::Vec3;
 use crate::gpu_util::*;
 use crate::linker::ParentLink;
@@ -685,9 +685,8 @@ pub struct Solver {
     pub age: wgpu::Buffer,
     age_last: Vec<u32>,
     age_frame: u32,
-    /// the probes' CPU work (probe_job.rs): its thread, and its state between two jobs
-    job: crate::job::Job<(Box<State>, Batch)>,
-    state: Option<Box<State>>,
+    /// the probes' CPU work (probe_job.rs)
+    job: Runner,
     /// frames the running job has taken so far, and how many lists the next one makes
     job_frames: usize,
     lists: usize,
@@ -1091,24 +1090,11 @@ impl Solver {
             &irr_layout,
             &[irr.as_entire_binding(), irr_u_wake_near.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
         );
-        let lod = {
-            let lv: Vec<(f32, &[[f32; 4]], [usize; 3], u32)> = (0..nl)
-                .map(|i| (init.info[i].s, init.pos[i].as_slice(), init.dims[i].map(|d| d.max(1) as usize), crate::lod::units_per_probe(init.info[i].r)))
-                .collect();
-            let par: Vec<Option<Vec<i32>>> = (0..nl)
-                .map(|i| init.links.get(i).filter(|l| !l.is_empty()).map(|l| l.iter().flat_map(|p| p.idx).collect()))
-                .collect();
-            let mut lod = crate::lod::Lod::new(&lv, &par, &init.mins, &vec![None; nl], nls);
-            for e in 0..nl {
-                lod.grids[e].inner = inner_box(&(lx.ring_lo, lx.ring_hi), lx.c[e][0], e, nls);
-            }
-            lod.set_shells(&init.info.iter().map(|c| (c.start, c.end, c.r)).collect::<Vec<_>>());
-            lod
-        };
-        let ring_data = (0..nl)
+        let entries = (0..nl)
             .map(|e| {
-                let (base, r) = (lx.a[e][2] as u32, init.info[e].r);
-                RingEntry {
+                let (base, c) = (lx.a[e][2] as u32, &init.info[e]);
+                let (r, inner) = (c.r, inner_box(&(lx.ring_lo, lx.ring_hi), lx.c[e][0], e, nls));
+                let ring = RingEntry {
                     pos: init.pos[e].clone(),
                     nrm: init.nrm[e].clone(),
                     links: init.links.get(e).cloned().unwrap_or_default(),
@@ -1118,7 +1104,8 @@ impl Solver {
                     tex: lx.a[e][1] as u32,
                     r,
                     lr: if e % nls == 0 { 0 } else { r.ilog2() },
-                }
+                };
+                InitEntry { s: c.s, dims: init.dims[e].map(|d| d.max(1) as usize), start: c.start, end: c.end, min: init.mins[e], inner, ring }
             })
             .collect();
 
@@ -1262,8 +1249,7 @@ impl Solver {
             age: storage_zeroed(device, "probe age", (n_total as u64 * 4).max(16)),
             age_last: vec![0; n_total as usize],
             age_frame: 1,
-            job: crate::job::Job::new("probe lists"),
-            state: Some(Box::new(State { lod, rings: ring_data, bases: bases.clone(), n_total })),
+            job: Runner::new(Init { nls, n_total, bases: bases.clone(), entries }),
             job_frames: 0,
             lists: 1,
             start: false,
@@ -1314,17 +1300,22 @@ impl Solver {
         self.n_reset = self.reset_pending.len() as u32;
         self.job_frames += 1;
         let t0 = bevy::platform::time::Instant::now();
-        if let Some((state, batch)) = if sync { self.job.finish() } else { self.job.poll(self.slice.ms) } {
+        let polled = if sync { self.job.finish().map_or(Polled::Nothing, |b| Polled::Done(b, None)) } else { self.job.poll(self.slice.ms) };
+        #[cfg(target_arch = "wasm32")]
+        if let Polled::Lost = polled {
+            crate::web::scene_lost();
+        }
+        if let Polled::Done(batch, took) = polled {
             // (or the frames its writes take to upload: the next job runs meanwhile)
-            self.lists = batch.next_lists(self.job_frames.max(batch.writes.data.len().div_ceil(self.slice.upload())));
+            self.lists = batch.next_lists(self.job_frames.max(batch.writes.data.len().div_ceil(self.slice.upload())), took);
             self.cpu_ms.extend([("job time", batch.ms), ("job frames", self.job_frames as f64), ("job n lists", batch.lists.len() as f64), ("batch KB", batch.writes.data.len() as f64 / 1024.0), ("batch copies", batch.writes.copies.len() as f64)]);
             self.cpu_ms.extend(["job rings", "job active", "job marks", "job moved", "job lists"].into_iter().zip(batch.parts));
-            self.finished(state, batch);
+            self.finished(batch);
         }
         self.sliced = t0.elapsed().as_secs_f64() * 1e3;
         self.cpu_ms.push(("job slice", self.sliced));
         let spent = self.at >= self.batch.lists.len();
-        self.start = self.state.is_some() && self.next.is_none() && if sync { spent && self.ready.is_none() } else { spent || self.ready.is_none() };
+        self.start = self.job.idle() && self.next.is_none() && if sync { spent && self.ready.is_none() } else { spent || self.ready.is_none() };
         let (cam, texels) = (Vec3::from_array(cam), work as u64 / 2);
         let t0 = bevy::platform::time::Instant::now();
         if sync {
@@ -1363,17 +1354,12 @@ impl Solver {
             track: lp.track_age,
             asked: bevy::platform::time::Instant::now(),
         };
-        let mut state = self.state.take().unwrap();
         self.job_frames = 0;
-        self.job.start(|pace| async move {
-            let batch = state.run(order, &pace).await;
-            (state, batch)
-        });
+        self.job.start(order);
     }
 
     /// A job's result: its batch is applied after those before it.
-    fn finished(&mut self, state: Box<State>, batch: Batch) {
-        self.state = Some(state);
+    fn finished(&mut self, batch: Batch) {
         if self.ready.is_none() {
             (self.ready, self.staged) = (Some(batch), 0);
         } else {
@@ -1468,8 +1454,8 @@ impl Solver {
         self.cpu_ms.push(("marks", lap()));
         if sync && self.start {
             self.start_job(lp, 0, !is_full as usize);
-            let (state, batch) = self.job.finish().unwrap();
-            self.finished(state, batch);
+            let batch = self.job.finish().unwrap();
+            self.finished(batch);
         }
         if self.stage(device, uploads, sync) && self.at >= self.batch.lists.len() {
             if let Some(b) = self.ready.take() {

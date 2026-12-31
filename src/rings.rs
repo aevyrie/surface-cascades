@@ -1802,7 +1802,7 @@ impl RingJob {
         let crew = (!rings.single)
             .then(|| crate::snap_work::Snapper::bytes(&geo, &rings.cfg))
             .flatten()
-            .and_then(|b| crate::crew::web::Workers::start(&b))
+            .and_then(|b| crate::crew::web::Workers::start(crate::crew::Kind::Snap, &b, 0))
             .map(|c| Box::new(c) as Box<dyn crate::crew::Crew>);
         #[cfg(not(target_arch = "wasm32"))]
         let crew = None;
