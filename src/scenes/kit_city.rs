@@ -342,6 +342,15 @@ fn aim(fw: Vec3) -> Quat {
     Quat::from_mat3(&Mat3::from_cols(r, r.cross(f), -f))
 }
 
+/// The sun's node rotation: its +z towards the sun (a unit vector). Written out: glam's own sums the squares in another order
+/// on each platform, whose last bits then differ, and the start light is found by a hash of the generated file (light.rs), the
+/// same on the web as where it is recorded.
+fn sun_rotation(sun: Vec3) -> Quat {
+    let (x, y, w) = (-sun.y, sun.x, 1.0 + sun.z);
+    let l = (x * x + (y * y + w * w)).sqrt();
+    Quat::from_xyzw(x / l, y / l, 0.0, w / l)
+}
+
 /// The cameras (metres): (name, eye, target). The first is the scene's camera: high above the roofs, so it lies in
 /// no piece's field (the bake's empty-space hints, sdf.rs) and the fields are the same for every city.
 fn cameras() -> [(&'static str, Vec3, Vec3); 3] {
@@ -391,7 +400,7 @@ pub fn generate(key: &str) -> &'static str {
     }
     let (sun, colour, power) = (look.sun.normalize(), look.sun_col, look.sun_power);
     let sky_map = serde_json::json!({"map": look.sky_map, "turn": sun.z.atan2(sun.x).to_degrees() - look.sky_sun});
-    nodes.push(serde_json::json!({"name": "sun", "rotation": q4(Quat::from_rotation_arc(Vec3::Z, sun)), "extensions": {"KHR_lights_punctual": {"light": 0}}}));
+    nodes.push(serde_json::json!({"name": "sun", "rotation": q4(sun_rotation(sun)), "extensions": {"KHR_lights_punctual": {"light": 0}}}));
     let pieces = layout(seed, size);
     for p in &pieces {
         let m = *meshes.get(&p.mesh).unwrap_or_else(|| panic!("{KIT} has no mesh {:?}", p.mesh));
@@ -501,6 +510,17 @@ mod tests {
                 let p = out.get_pixel(col * 64 + 16, row * 128 + 64);
                 assert!((0..3).all(|k| p.0[k].abs_diff(c[k]) <= 1), "{tex} {row} {col}: {p:?}, not {c:?}");
             }
+        }
+    }
+
+    /// The sun's rotation is the same to the last bit on every platform, and turns +z towards the sun.
+    #[test]
+    fn sun_rotation_is_exact() {
+        for (name, bits) in [("", [0xbef386dbu32, 0xbe802c08, 0, 0x3f57e062]), ("-dusk", [0xbe3f5daf, 0xbf0f8643, 0, 0x3f4e8385])] {
+            let sun = LOOKS.iter().find(|l| l.name == name).unwrap().sun.normalize();
+            let q = sun_rotation(sun);
+            assert_eq!(q.to_array().map(f32::to_bits), bits, "{name}: {q:?}");
+            assert!((q * Vec3::Z).distance(sun) < 1e-6);
         }
     }
 
