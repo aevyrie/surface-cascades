@@ -1725,11 +1725,12 @@ pub mod tests {
         };
         assert_eq!(whole(&mut lod, None), [vec![0, 1], vec![0, 1], vec![0, 1]], "all start");
         lod.grids.iter_mut().for_each(|g| g.seen.fill(1));
-        assert_eq!(whole(&mut lod, Some(0)), [vec![], vec![], vec![]], "none is due");
+        let none: [Vec<u32>; 3] = Default::default();
+        assert_eq!(whole(&mut lod, Some(0)), none, "none is due");
         // probe 1 of the middle level gets a second parent
         lod.change(1, &[], &[], std::iter::once(1), |_| Some(link([0, 1])));
-        assert_eq!(whole(&mut lod, None), [vec![1], vec![1], vec![]], "it and what merges it");
-        assert_eq!(whole(&mut lod, Some(0)), [vec![], vec![], vec![]], "once");
+        assert_eq!(whole(&mut lod, None), [vec![1], vec![1], Vec::<u32>::new()], "it and what merges it");
+        assert_eq!(whole(&mut lod, None), none, "once");
     }
 
     /// Near fields: a new cell's traces in its first frame, a changed one's LATENCY frames after its last trace, an

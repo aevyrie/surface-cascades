@@ -350,6 +350,9 @@ gaps); a short pass zeroes the new slots' contribution stamps and light visibili
 comes back while the slot it left is still free (free slots are reused longest-free first) takes that slot back, with
 the same probe, and keeps its light visibility words: they are that probe's, and the light visibility pass leaves free
 slots alone. Nothing is reordered and no radiance moves.
+A probe whose parents change, because one took a slot or gave it up, or got its first light, runs whole again, and so do the
+probes that merge it: a neighbour with other parents would else differ from it until the sweep has passed both. A merge takes only
+parents that have run in their slot: the light a scene starts with is irradiance, and their radiance is not theirs until then.
 
 What the eye sees of a new probe fades in over a quarter of a second of real time (`probe_in`): the pixel's irradiance, its
 near trace's merged light, the reflections, and the light of the surfaces both traces hit. A slot that takes in a new
@@ -628,7 +631,8 @@ this order, and every kind can be cut to what is left:
 - The texels a moving object reaches, up to 3/8 of the frame. They run by direction range, the same 8 directions of
   every probe on the same frame, in turn (a range larger than the share in parts, its probes in the order of their
   cells' phases): over their share, the time until an object's texels follow it grows.
-- Probes needed again and probes newly in LOD range (they hold older light), finer levels first, as many whole probes
+- Probes needed again, probes newly in LOD range (they hold older light) and probes whose parents changed, coarse levels
+  first, since the finer merge what these find, as many whole probes
   as fit beside the wake lists, which leave them half of their common share; the rest wait for the next frames.
 - The slices queued in the wake lists: each entry as many as its last wake list read
   back held; when they don't all fit, the entries share what is left in proportion to that, so a bounce building up

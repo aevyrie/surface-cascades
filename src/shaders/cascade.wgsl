@@ -196,8 +196,9 @@ fn no_parents(t: Tx) -> bool {
   let g = lvx.a[casc.lv].z + i32(t.k);
   return all(c_par[g].w[0] <= vec4f(0.)) && all(c_par[g].w[1] <= vec4f(0.));
 }
-// Whether probe g has light: from an update since its slot took it in, or with its cell (ring_reset.wgsl).
-fn has_light(g: i32) -> bool { return !g_watch || g_need[4 * g + 2] != 0u || probe_state(g) <= 1.5; }
+// Whether probe g holds radiance of its own: an update since its slot took it in stamped it (a slot that takes its probe back keeps
+// the stamp). The light a probe starts with (light.rs) is irradiance alone, for hits to read, and nothing to merge.
+fn has_light(g: i32) -> bool { return !g_watch || g_need[4 * g + 2] != 0u; }
 
 // The merged parents' radiance along texel t's direction: per parent its texels' weighted mean, the blocked ones black
 // (their occluder is in the texel's hit), over the parents that have light and hold radiance along it. w: 0 where there are none.
