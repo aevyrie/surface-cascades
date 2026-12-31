@@ -410,7 +410,8 @@ along each axis), and a pixel interpolates the 4 filtered points around it. A pa
 under a tent of that width it is interpolated linearly and all patterns weigh alike everywhere: neither a pattern nor
 its places show. A narrower box that also weighs them alike holds each pattern's value over two points of every three
 and shows a contact shadow's edge as steps. Only the points on the same surface count (within its tangent
-plane and a pixel footprint scaled by s, fading out to nothing at normals 37° apart), and each by the share of its trilinear weight whose probes
+plane, however far along it: seen at a flat angle neighbouring points lie far apart; fading out to nothing at normals
+37° apart), and each by the share of its trilinear weight whose probes
 face the surface plus 0.05, so that a contact shadow whose points have no such probes blends into the light beside it; a point without probes on the surface's side adds nothing to E and lowers its coverage (E9). Where no point is on the pixel's surface, a part narrower than the grid, it takes the nearest within
 t_k that faces its way (normals within 60°), and where there is none the probes' irradiance.
 

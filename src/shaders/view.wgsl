@@ -440,12 +440,13 @@ fn near_flt(q: vec2u) -> u32 { let nq = quads(); return 2u * npx() + 2u * nq.x *
 fn near_enc(a: f32, b: f32) -> f32 { return floor(saturate(a) * 1023. + .5) * 1024. + floor(saturate(b) * 1023. + .5); }
 fn near_dec(w: f32) -> vec2f { let a = floor(w / 1024.); return vec2f(a, w - a * 1024.) / 1023.; }
 // How far grid point t (its traced pixel's pn, packed normal) counts for the surface at p with normal n: 0 off its
-// tangent plane, farther than its footprint fp (half a grid cell's; r: the reach in cells) allows, or facing elsewhere (over 37
-// degrees), up to 1 for the same normal.
+// tangent plane (fp: half a grid cell's footprint; r: the reach in cells) or facing elsewhere (over 37 degrees), up to 1
+// for the same normal. The distance along the plane is no test: seen at a flat angle a cell covers a long stretch of it
+// (fp over the cosine), and without the points before and behind, the filter would lack patterns and show the others.
 fn near_match(t: vec4f, p: vec3f, n: vec3f, fp: f32, r: f32) -> f32 {
   if (t.x > 1e29) { return 0.; }
   let dp = t.xyz - p;
-  if (abs(dot(dp, n)) > r * 1.5 * fp + .01 || length(dp) > r * 6. * fp + .03) { return 0.; }
+  if (abs(dot(dp, n)) > r * 1.5 * fp + .01) { return 0.; }
   return saturate((dot(unpack_n(t.w), n) - .8) * 5.);
 }
 fn near_fp(p: vec3f) -> f32 { return vu.near_dist.y * length(p - frame.eye.xyz) * frame.tan_h / frame.res.y; }
