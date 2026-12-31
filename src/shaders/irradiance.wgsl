@@ -5,13 +5,13 @@
 // skip it (probe_w). It is decided whenever the probe integrates, by the distance at which a ray has hit (trace), and
 // a probe a mover reaches updates in the frame the mover moves. Of any other probe it is 0 or minus the time it arrived
 // (ring_reset.wgsl, or probe_mark where it stops being buried or first gets light: until then 2), by which what the eye reads fades it in (probe_in).
-// The alpha of 1..3 holds the cosine irradiance of the merged radiance alone ([start, inf): what the pixel's near
-// trace merges with, near_open in lookup.wgsl), here that of slot 0; a coarse probe, whose slot 0 holds its near field
+// Each goes with what was shown of it when this update came (common.wgsl pd_pack), and 2..4 with the cosine irradiance
+// of the merged radiance alone ([start, inf): what the pixel's near trace merges with, near_open in lookup.wgsl), here that of slot 0; a coarse probe, whose slot 0 holds its near field
 // too, integrates in near_irr.wgsl.
 // LOD: integrate only the listed probes (list.z = 1). A wake list (cascade.wgsl) has its count in the list buffer
 // itself, at near.y - 1 (at most list.y).
 struct IrrU { list: vec4u, near: vec4u }   // list: offset, count, use list
-@group(1) @binding(0) var<storage, read_write> irr_out: array<vec4f>;
+@group(1) @binding(0) var<storage, read_write> irr_out: array<vec4u>;
 @group(1) @binding(1) var<uniform> iu: IrrU;
 @group(1) @binding(2) var<storage, read> work: array<u32>;
 
@@ -46,10 +46,17 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   }
   let Ec = select(vec3f(0.), E0 * PI / W0, W0 > 0.);
   let o = g * 5;
-  irr_out[o] = vec4f(Ec, probe_mark(irr_out[o].w, map_d(g_pn[g].xyz) < .002));
+  // (what was no probe, or had no light, starts with this one's: probe_in brings it in)
+  let was = bitcast<f32>(irr_out[o].w); let t = irr_out[o + 1].w; let k = ease_at(t); let first = was > .5;
   let s = 4. * PI / W1;
-  irr_out[o + 1] = vec4f(E1 * s, Ec.r);
-  irr_out[o + 2] = vec4f(Ex * s, Ec.g);
-  irr_out[o + 3] = vec4f(Ey * s, Ec.b);
-  irr_out[o + 4] = vec4f(Ez * s, 1.);
+  var V = array<vec3f, 5>(Ec, E1 * s, Ex * s, Ey * s, Ez * s);
+  let em = clamp(Ec, vec3f(0.), vec3f(65504.));
+  for (var i = 0; i < 5; i++) {
+    let q = irr_out[o + i];
+    var w = 0u;
+    if (i == 0) { w = bitcast<u32>(probe_mark(was, map_d(g_pn[g].xyz) < .002)); }
+    else if (i == 1) { w = ease_stamp(t); }
+    else { w = pack2x16float(vec2f(em[i - 2], select(pd_w(q, k), em[i - 2], first))); }
+    irr_out[o + i] = pd_pack(V[i], select(pd_at(q, k), V[i], first), w);
+  }
 }

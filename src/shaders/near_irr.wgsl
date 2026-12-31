@@ -1,18 +1,19 @@
 // Integration of a coarse probe (level >= 1), one workgroup per listed probe, into the same 5 vec4 as irradiance.wgsl:
 // its near-field tile (near_field.wgsl, RN x RN directions) where a ray hit, and where none did the mean of the r/RN x
-// r/RN texels of its merged radiance in that direction. The alpha of 1..3 holds the cosine irradiance of the merged
-// radiance alone, at its own resolution. A coarse probe integrates in every frame its merged radiance changes or its
+// r/RN texels of its merged radiance in that direction. The words w of 2..4 hold the cosine irradiance of the
+// merged radiance alone, at its own resolution. A coarse probe integrates in every frame its merged radiance changes or its
 // near field traces: from lod.rs's list, or from this frame's wake list (cascade.wgsl), whose count is in the list
 // buffer itself at near.y - 1.
 // Invocation li reads tile cell li and the merged texels inside it; the first five then sum one output each.
 const RN: i32 = 8;
 struct IrrU { list: vec4u, near: vec4u }   // list: offset, count; near.x = near base
-@group(1) @binding(0) var<storage, read_write> irr_out: array<vec4f>;
+@group(1) @binding(0) var<storage, read_write> irr_out: array<vec4u>;
 @group(1) @binding(1) var<uniform> iu: IrrU;
 @group(1) @binding(2) var<storage, read> work: array<u32>;
 @group(1) @binding(3) var<storage, read> near_in: array<vec4f>;
 var<workgroup> w_l: array<vec3f, 64>;   // per cell: radiance
 var<workgroup> w_d: array<vec4f, 64>;   // direction, solid angle
+var<workgroup> w_t: vec2u;              // the probe's mark and its last update's time, before this one
 var<workgroup> w_m: array<vec4f, 64>;   // cosine-weighted sum of its merged texels, and their weight
 
 @compute @workgroup_size(64)
@@ -38,7 +39,8 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
     w_d[li] = oct_texel((vec2f(uv) + .5) / f32(RN) * 2. - 1.);
     w_m[li] = m;
   }
-  workgroupBarrier();
+  if (on && li == 0u) { w_t = vec2u(irr_out[g * 5].w, irr_out[g * 5 + 1].w); }
+  workgroupBarrier(); storageBarrier();
   if (!on || li > 4u) { return; }
   // solid-angle weights, normalised as in irradiance.wgsl
   var S = vec3f(0.); var W = 0.; var M = vec4f(0.);
@@ -49,12 +51,15 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
     if (li > 1u) { c = d[li - 2u]; }
     S += c * d.w * w_l[i]; M += w_m[i];
   }
-  let o = g * 5;
-  if (li == 0u) {
-    irr_out[o] = vec4f(select(vec3f(0.), S * PI / W, W > 0.), probe_mark(irr_out[o].w, map_d(g_pn[g].xyz) < .002));
-    return;
+  let o = g * 5 + i32(li); let q = irr_out[o];
+  let was = bitcast<f32>(w_t.x); let k = ease_at(w_t.y); let first = was > .5;   // as in irradiance.wgsl
+  let V = select(S * 4. * PI / W, select(vec3f(0.), S * PI / W, W > 0.), li == 0u);
+  var w = 0u;
+  if (li == 0u) { w = bitcast<u32>(probe_mark(was, map_d(g_pn[g].xyz) < .002)); }
+  else if (li == 1u) { w = ease_stamp(w_t.y); }
+  else {
+    let em = clamp(select(vec3f(0.), M.rgb * PI / M.w, M.w > 0.), vec3f(0.), vec3f(65504.))[li - 2u];
+    w = pack2x16float(vec2f(em, select(pd_w(q, k), em, first)));
   }
-  let Em = select(vec3f(0.), M.rgb * PI / M.w, M.w > 0.);
-  var a = 1.; if (li < 4u) { a = Em[li - 1u]; }
-  irr_out[o + i32(li)] = vec4f(S * 4. * PI / W, a);
+  irr_out[o] = pd_pack(V, select(pd_at(q, k), V, first), w);
 }

@@ -341,6 +341,9 @@ new one counts in full at once: the fallback divides by what it found. Once in, 
 rays and merges read every probe that has light in full, so the light it settles to does not depend on when probes arrived. Not faded: probes that go,
 the first light of a scene as it opens, shadow factors a new probe gets later than its light, and changes of the
 distance field.
+A probe that has light goes over to each update's light in the time that update took to come (common.wgsl `ease_at`): beside
+its new sums it keeps what was shown when they came, and the eye reads between the two, so light that changes moves
+instead of stepping at the updates' pace. The solver's reads take the new sums.
 Cells enter outside every box a lookup reads, and new slots count as newly active probes, which the scheduler
 always updates: they trace their own interval and merge their parents' radiance before the camera comes close
 enough to read them.

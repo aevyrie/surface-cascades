@@ -18,8 +18,31 @@ pub fn path(name: &blake3::Hash) -> std::path::PathBuf {
     std::path::Path::new("assets").join(DIR).join(format!("{}.light", &name.to_hex()[..32]))
 }
 
-/// The irradiance data of a probe (irradiance.wgsl).
+/// The irradiance data of a probe: the cosine irradiance and the L1 radiance (irradiance.wgsl), with the alphas the mark
+/// (0), 0, and the merged radiance's cosine irradiance (2..4).
 pub type ProbeData = [[f32; 4]; 5];
+/// The same as the shaders keep it (common.wgsl pd_pack): with what was last shown beside each value.
+pub type ProbeWords = [[u32; 4]; 5];
+
+/// Shown as it is from the start.
+pub fn words(d: &ProbeData) -> ProbeWords {
+    let half = |v: f32| half::f16::from_f32(v.clamp(-65504.0, 65504.0)).to_bits() as u32;
+    let two = |a: f32, b: f32| half(a) | half(b) << 16;
+    std::array::from_fn(|i| {
+        let [r, g, b, a] = d[i];
+        [two(r, g), two(b, r), two(g, b), match i { 0 => a.to_bits(), 1 => 0, _ => two(a, a) }]
+    })
+}
+
+/// The new values of the shaders' words.
+#[cfg(not(target_arch = "wasm32"))]
+fn values(w: &ProbeWords) -> ProbeData {
+    let half = |v: u32| half::f16::from_bits(v as u16).to_f32();
+    std::array::from_fn(|i| {
+        let [a, b, _, c] = w[i];
+        [half(a), half(a >> 16), half(b), match i { 0 => f32::from_bits(c), 1 => 0.0, _ => half(c) }]
+    })
+}
 /// the version of the file's layout and of the light the solver makes: a new one where the settled light changes
 const LIGHT: &str = "start light 1";
 /// where the files are, relative to the asset root (assets/)
@@ -132,7 +155,7 @@ impl Start {
         };
         self.data[e][k][..7].copy_from_slice(&v);
         self.data[e][k][7] = 1;
-        Some(unpack(&v).map_or([[0.0, 0.0, 0.0, 1.0], [0.0; 4], [0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0]], |sh| data(sh, n)))
+        Some(unpack(&v).map_or([[0.0, 0.0, 0.0, 1.0], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]], |sh| data(sh, n)))
     }
 }
 
@@ -140,7 +163,7 @@ impl Start {
 fn data(sh: [Vec3; 4], n: Vec3) -> ProbeData {
     // (lookup.wgsl sh_eval)
     let e = (0.25 * (sh[0] + sh[1] * n.x + sh[2] * n.y + sh[3] * n.z)).max(Vec3::ZERO);
-    [e.extend(0.0), sh[0].extend(e.x), sh[1].extend(e.y), sh[2].extend(e.z), sh[3].extend(1.0)].map(|v| v.to_array())
+    [e.extend(0.0), sh[0].extend(0.0), sh[1].extend(e.x), sh[2].extend(e.y), sh[3].extend(e.z)].map(|v| v.to_array())
 }
 
 /// The L1 radiance (its integral, and that times the direction in x, y and z) of 7 bytes; None: a buried probe.
@@ -207,10 +230,10 @@ impl Bake {
 
     /// Writes the file, or compares with it: `data` holds every probe's, entry e's from `base(e)`. False: the file is
     /// not of this light.
-    pub fn done(&self, data: &[ProbeData], base: impl Fn(usize) -> usize) -> bool {
+    pub fn done(&self, data: &[ProbeWords], base: impl Fn(usize) -> usize) -> bool {
         let mut l = Light::default();
         for &(e, k, s, a) in &self.probes {
-            let p = &data[base(e) + k];
+            let p = values(&data[base(e) + k]);
             let v = pack([1, 2, 3, 4].map(|i| Vec3::from_slice(&p[i])), p[0][3] > 0.5);
             // of the stacks that have the cell, some don't keep its probe up to date, or without the light from nearby (a
             // parent only): what is missing makes it darker
@@ -265,6 +288,16 @@ mod tests {
         assert_eq!(Light::read(&name, &[]), None);
     }
 
+    #[test]
+    fn shader_words() {
+        let d = data([Vec3::new(3.0, 2.0, 1.0), Vec3::X, -0.5 * Vec3::Y, 0.25 * Vec3::Z], Vec3::Y);
+        for (a, b) in d.iter().flatten().zip(values(&words(&d)).iter().flatten()) {
+            assert!((a - b).abs() <= 1e-3 * a.abs(), "{a} {b}");
+        }
+        // (the old value beside the new is the same)
+        assert_eq!(words(&d)[1][1] >> 16, words(&d)[1][0] & 0xffff);
+    }
+
     /// Whatever changes in the scene, its light has another name.
     #[test]
     fn names() {
@@ -298,7 +331,7 @@ mod tests {
         let up = s.probe((1, 0), 2.0, IVec3::X, n, None).unwrap();
         assert_eq!(s.probe((1, 1), 2.0, IVec3::Y, n, None).unwrap()[0], [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(s.probe((1, 2), 2.0, IVec3::Z, n, None), None);
-        for (x, y) in up[1].iter().zip([4.0, 2.0, 0.4, 0.25 * 4.0 * 1.9]) {
+        for (x, y) in [up[1][0], up[1][1], up[1][2], up[2][3]].iter().zip([4.0, 2.0, 0.4, 0.25 * 4.0 * 1.9]) {
             assert!((x - y).abs() < 0.03, "{up:?}");
         }
         let link = |idx: [i32; 3]| ParentLink { idx: std::array::from_fn(|i| idx.get(i).copied().unwrap_or(-1)), w: [0.25; 8] };

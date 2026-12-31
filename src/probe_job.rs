@@ -354,7 +354,7 @@ impl State {
                 d[2].push(k);
             }
             for r in runs(&en.light) {
-                let v: Vec<ProbeData> = en.light[r.clone()].iter().map(|l| l.1).collect();
+                let v: Vec<_> = en.light[r.clone()].iter().map(|l| crate::light::words(&l.1)).collect();
                 w.put(Dst::Irr, (m.base + en.light[r.start].0) as u64 * size_of::<ProbeData>() as u64, &v);
             }
             w.windows.push((en.e, en.min, en.torus, en.lattice));

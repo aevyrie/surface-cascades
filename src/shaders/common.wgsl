@@ -148,7 +148,7 @@ fn g_index(i: i32) -> i32 { return bitcast<i32>(g_need[lvl.num.w + i]); }
 // g_pn: probe positions [0, N), probe normals [N, 2N) (N = lvl.num.y), then mesh materials (3 vec4 each) — one
 // binding instead of three (WebGPU allows 10 storage buffers per stage).
 @group(0) @binding(2) var<storage, read> g_pn: array<vec4f>;
-@group(0) @binding(4) var<storage, read> g_irr: array<vec4f>;   // probe data (previous frame inside the solver; dummy in the irradiance pass)
+@group(0) @binding(4) var<storage, read> g_irr: array<vec4u>;   // probe data (previous frame inside the solver; dummy in the irradiance pass)
 // The clipmap's brick pool, page table, dense samples and movers' brick pool (mesh scenes; 1x1x1 dummies otherwise), see sdf_clip.wgsl.
 struct MeshMat { alb_rough: vec4f, em_metal: vec4f }
 @group(0) @binding(5) var sdf_vol: texture_3d<f32>;
@@ -173,6 +173,29 @@ fn mesh_facing(i: u32) -> vec3f { return g_pn[2 * lvl.num.y + 3 * i32(i) + 2].xy
 // solid, where opposite faces are equally near): such a point has no normal, and normalize(0) is NaN.
 fn grad_dir(g: vec3f) -> vec3f { return g * inverseSqrt(max(dot(g, g), 1e-30)); }
 fn rad_pack(v: vec4f) -> vec2u { return vec2u(pack2x16float(v.xy), pack2x16float(v.zw)); }
+// A probe's light (irradiance.wgsl), 5 words of 4 per probe. Each holds one sum as it stands since the last update and as
+// it was shown when that came, between which what the eye reads moves (probe_ease): xyz = the new rgb, then the old, as
+// halves. w: of 0 the mark (probe_mark, a float), of 1 the update's time (ease_stamp), of 2..4 the r, g, b of the merged
+// radiance's cosine irradiance, new and old.
+fn pd_new(q: vec4u) -> vec3f { return vec3f(unpack2x16float(q.x), unpack2x16float(q.y).x); }
+fn pd_old(q: vec4u) -> vec3f { return vec3f(unpack2x16float(q.y).y, unpack2x16float(q.z)); }
+fn pd_at(q: vec4u, e: f32) -> vec3f { return mix(pd_old(q), pd_new(q), e); }
+fn pd_w(q: vec4u, e: f32) -> f32 { let v = unpack2x16float(q.w); return mix(v.y, v.x, e); }
+fn pd_pack(now: vec3f, was: vec3f, w: u32) -> vec4u {
+  let a = clamp(now, vec3f(-65504.), vec3f(65504.)); let b = clamp(was, vec3f(-65504.), vec3f(65504.));
+  return vec4u(pack2x16float(a.rg), pack2x16float(vec2f(a.b, b.r)), pack2x16float(b.gb), w);
+}
+// The time of an update: ms on the clock frame.static_lights.w (22 bits), and the ms over which its light comes in (10
+// bits): as long as the update took to come, so the light has just arrived when the next one does. An update after
+// a rest (nothing had changed) takes EASE_REST. Updates come in bursts with pauses between: a burst hardly shortens it.
+const EASE_REST: u32 = 120u;
+fn ease_now() -> u32 { return u32(max(bitcast<f32>(frame.static_lights.w), 0.) * 1000.) & 0x3fffffu; }
+fn ease_at(t: u32) -> f32 { return min(f32((ease_now() - (t >> 10u)) & 0x3fffffu) / f32(max(t & 1023u, 1u)), 1.); }
+fn ease_stamp(t: u32) -> u32 {
+  let d = (ease_now() - (t >> 10u)) & 0x3fffffu;
+  let ms = select(clamp(max(d, (t & 1023u) * 15u / 16u), 16u, 500u), EASE_REST, d > 600u);
+  return (ease_now() << 10u) | ms;
+}
 fn rad_unpack(p: vec2u) -> vec4f { return vec4f(unpack2x16float(p.x), unpack2x16float(p.y)); }
 // Octahedral map: e in [-1, 1]² -> the point on the octahedron |x| + |y| + |z| = 1 (the lower half folded out).
 fn oct_pt(e: vec2f) -> vec3f {

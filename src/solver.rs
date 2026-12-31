@@ -896,8 +896,8 @@ impl Solver {
         let pos = storage_init(device, "pos+nrm+mats", &pn_all);
         let irr = storage_zeroed(device, "probe data", (n_total + n_mv) as u64 * 5 * 16);
         for (e, l) in init.light.iter().enumerate() {
-            let mut data = vec![crate::light::ProbeData::default(); l.last().map_or(0, |l| l.0 as usize + 1)];
-            l.iter().for_each(|&(k, d)| data[k as usize] = d);
+            let mut data = vec![crate::light::ProbeWords::default(); l.last().map_or(0, |l| l.0 as usize + 1)];
+            l.iter().for_each(|&(k, d)| data[k as usize] = crate::light::words(&d));
             queue.write_buffer(&irr, lx.a[e][2] as u64 * size_of::<crate::light::ProbeData>() as u64, bytemuck::cast_slice(&data));
         }
         // radiance: rgba16f (common.wgsl rad_pack)

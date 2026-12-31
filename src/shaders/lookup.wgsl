@@ -60,14 +60,21 @@ fn mark_read(k: i32) {
   watch_read(k, false);
 }
 fn cell_probe(lv: i32, c0: vec3i) -> i32 { let k = cell_k(lv, c0); mark_read(k); return k; }
-fn probe_data(g: i32, i: i32) -> vec4f { return g_irr[g * 5 + i]; }
+// a probe's mark (probe_mark), and how far its light has moved from what the last update found to what it gave: the
+// solver's own reads take the new light, the eye's what has come in
+fn probe_state(g: i32) -> f32 { return bitcast<f32>(g_irr[g * 5].w); }
+fn probe_ease(g: i32) -> f32 { return select(1., ease_at(g_irr[g * 5 + 1].w), g_fade); }
+fn probe_cos(g: i32) -> vec3f { return pd_at(g_irr[g * 5], probe_ease(g)); }
 // Irradiance about normal n from a probe's band 0 (ΣL dω) and band 1 (ΣL d dω): ∫L (1 + n·d)/4 dω. The kernel
 // (1 + n·d)/4 is the sharpest of a + b n·d that is never negative (b <= a) and integrates to π like max(n·d, 0), so the
 // result never exceeds π × the brightest radiance the probe saw: a bounce through it cannot gain energy. (The
 // clamped-cosine L1 kernel 1/4 + n·d/2 reaches 1.125 π, and 1.2 π on the 4×4 cascade-0 maps, which with albedo .9
 // is a loop gain above 1.)
 fn sh_eval(b0: vec3f, bx: vec3f, by: vec3f, bz: vec3f, n: vec3f) -> vec3f { return .25 * (b0 + bx * n.x + by * n.y + bz * n.z); }
-fn sh_irr(g: i32, n: vec3f) -> vec3f { return sh_eval(probe_data(g, 1).rgb, probe_data(g, 2).rgb, probe_data(g, 3).rgb, probe_data(g, 4).rgb, n); }
+fn sh_irr(g: i32, n: vec3f) -> vec3f {
+  let e = probe_ease(g); let o = g * 5;
+  return sh_eval(pd_at(g_irr[o + 1], e), pd_at(g_irr[o + 2], e), pd_at(g_irr[o + 3], e), pd_at(g_irr[o + 4], e), n);
+}
 // Share of a probe at pp on the side of the surface at p (normal n), for the reads that must not cross a wall (the
 // irradiance fallback, the specular lobe's radiance): 1 up to a quarter of the stack's base spacing s_b behind the
 // surface plane, 0 from three quarters (probes sit 2 cm off their own surface, and on a curved surface or across a
@@ -107,7 +114,7 @@ fn probe_w(lv: i32, p: vec3f, n: vec3f, j: i32, rad: bool) -> ProbeW {
   let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
   let k = cell_k(lv, b + o); if (rad) { mark_read(k); }
   if (k < 0) { return ProbeW(-1, 0., 0., 0., 0.); }
-  let a = probe_data(k, 0).w; if (a > .5) { return ProbeW(-1, 0., 0., 0., 0.); }
+  let a = probe_state(k); if (a > .5) { return ProbeW(-1, 0., 0., 0., 0.); }
   let pp = g_pn[k].xyz; let pn = g_pn[lvl.num.y + k].xyz;
   if (body_holds(pp)) { return ProbeW(-1, 0., 0., 0., 0.); }
   let came = probe_in(a);
@@ -981,7 +988,7 @@ fn probe_read(ro: vec3f, n: vec3f, vis: bool, irr: bool, base: bool, see: bool) 
               if (l > .02 && trace(a, dv / l, 0., l - .01) >= 0.) { wc = 0.; wu = 0.; }
             }
             wr += wc + wu; wc += 1e-4 * q.f;
-            A += wc * probe_data(q.k, 0).rgb;
+            A += wc * probe_cos(q.k);
           }
           if (wu > 0.) { A += wu * sh_irr(q.k, n); }
           ws += wc + max(wu, 0.); wy += (wc + max(wu, 0.)) * q.y;
@@ -1048,7 +1055,7 @@ fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec4f {
   for (var j = 0; j < 8; j++) {
     let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
     let gk = cell_probe(lv, b + o); if (gk < 0) { continue; }
-    let a = probe_data(gk, 0).w; if (a > 1.5) { continue; }   // (no light yet)
+    let a = probe_state(gk); if (a > 1.5) { continue; }   // (no light yet)
     let base = A.y + (gk - A.z) * r * r;
     let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
     let nd = max(dot(n, g_pn[lvl.num.y + gk].xyz), 0.);
@@ -1121,7 +1128,7 @@ fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 
 }
 // Irradiance at p (normal n) from level lv's merged radiance alone, as if nothing were nearer than its start: the
 // expectation of the near trace's merged term when every ray misses, with the same probe weights. Each probe gives its
-// merged-only cosine irradiance about its own normal (alpha of slots 1..3), carried to n by the ratio of its L1-SH
+// merged-only cosine irradiance about its own normal (pd_w), carried to n by the ratio of its L1-SH
 // irradiance at n to that at its normal (exact where the normals agree, never negative). c: the share of the cell's
 // trilinear weight whose probes face the surface; cov: the probes' coverage.
 struct NearOpen { E: vec3f, c: f32, cov: f32 }
@@ -1131,9 +1138,10 @@ fn near_open(lv: i32, p: vec3f, n: vec3f) -> NearOpen {
     let q = near_w(lv, p, n, j); let gk = q.k; if (gk < 0) { continue; }
     wt += q.tri; if (q.wa + q.wb <= 0.) { continue; }
     let pn = g_pn[lvl.num.y + gk].xyz;
-    let s0 = probe_data(gk, 1); let sx = probe_data(gk, 2); let sy = probe_data(gk, 3); let sz = probe_data(gk, 4);
-    let Sn = sh_eval(s0.rgb, sx.rgb, sy.rgb, sz.rgb, n); let Sp = sh_eval(s0.rgb, sx.rgb, sy.rgb, sz.rgb, pn);
-    let e = vec3f(s0.a, sx.a, sy.a) * (Sn + 1e-6) / (Sp + 1e-6);
+    let qx = g_irr[gk * 5 + 2]; let qy = g_irr[gk * 5 + 3]; let qz = g_irr[gk * 5 + 4]; let t = probe_ease(gk);
+    let s0 = pd_at(g_irr[gk * 5 + 1], t); let sx = pd_at(qx, t); let sy = pd_at(qy, t); let sz = pd_at(qz, t);
+    let Sn = sh_eval(s0, sx, sy, sz, n); let Sp = sh_eval(s0, sx, sy, sz, pn);
+    let e = vec3f(pd_w(qx, t), pd_w(qy, t), pd_w(qz, t)) * (Sn + 1e-6) / (Sp + 1e-6);
     aa += q.wa * e; wa += q.wa; ab += q.wb * e; wb += q.wb; wy += (q.wa + q.wb) * q.y;
   }
   return NearOpen(near_mix(aa, wa, ab, wb, wt), select(0., wa / wt, wt > 0.), near_cov(wa, wb, wt) * level_in(wa + wb, wy));

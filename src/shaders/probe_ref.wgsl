@@ -160,7 +160,7 @@ fn hl_point_slot(t: u32, is_ref: bool) -> vec3f {
     o = g_pn[kp].xyz; no = g_pn[lvl.num.y + kp].xyz;
   }
   var A = hl_irr_lv(HL_LEVEL, q + n * .01, n);
-  if (HL_PROBE) { A = hl_pd(kp, 0).rgb; }
+  if (HL_PROBE) { A = hl_pd(kp, 0); }
   // both halves draw the same ray (same seed): the fixed-point test drops slots whose ray sees a direct light
   rf_s = rf_pcg(t + rf_pcg(ru.seed));
   if (!HL_FIX) { return select(A, hl_finite(hl_ref_irr(o, no)), is_ref); }
@@ -179,8 +179,8 @@ fn hl_cell(lv: i32, c: vec3i) -> i32 {
   if (any(c < vec3i(0)) || any(c >= B.xyz)) { return -1; }
   return bitcast<i32>(g_need[lvl.num.w + cell_off(lv, c)]);
 }
-fn hl_pd(g: i32, i: i32) -> vec4f { return g_irr[g * 5 + i]; }
-fn hl_sh(g: i32, n: vec3f) -> vec3f { return .25 * (hl_pd(g, 1).rgb + hl_pd(g, 2).rgb * n.x + hl_pd(g, 3).rgb * n.y + hl_pd(g, 4).rgb * n.z); }
+fn hl_pd(g: i32, i: i32) -> vec3f { return pd_new(g_irr[g * 5 + i]); }
+fn hl_sh(g: i32, n: vec3f) -> vec3f { return .25 * (hl_pd(g, 1) + hl_pd(g, 2) * n.x + hl_pd(g, 3) * n.y + hl_pd(g, 4) * n.z); }
 // lookup.wgsl's probe_side (this pass reads stack 0, base spacing lvx.c[0].x)
 fn hl_side(pp: vec3f, p: vec3f, n: vec3f) -> f32 { let sb = lvx.c[0].x; return smoothstep(-.75 * sb, -.25 * sb, dot(pp - p, n)); }
 fn hl_fallback(p: vec3f, n: vec3f, lv0: i32) -> vec3f {
@@ -256,7 +256,7 @@ fn hl_irr_lv(lv: i32, p: vec3f, n: vec3f) -> vec3f {
     let fr = tri * smoothstep(-.75 * s0, -.25 * s0, dot(pp - p, n));
     var w = fr * nd * nd; let u = fr - w;
     wr += w + u; w += 1e-4 * fr;
-    acc += w * hl_pd(k, 0).rgb; ws += w + u;
+    acc += w * hl_pd(k, 0); ws += w + u;
     if (u > 0.) { acc += u * hl_sh(k, n); }
   }
   var E = select(vec3f(0.), acc / ws, ws > 0.);

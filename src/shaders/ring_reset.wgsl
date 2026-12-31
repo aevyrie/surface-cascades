@@ -14,7 +14,7 @@ struct ResetU { n: u32, vis0: i32, now: f32, _p1: u32 }
 @group(0) @binding(1) var<storage, read> list: array<vec2u>;
 @group(0) @binding(2) var<uniform> ru: ResetU;
 @group(0) @binding(3) var<storage, read_write> rad: array<vec2u>;
-@group(0) @binding(4) var<storage, read_write> irr: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> irr: array<vec4u>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: vec3u) {
@@ -23,7 +23,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: 
   let g = i32(list[i].x & 0x3fffffffu); let keep = (list[i].x >> 31u) != 0u;
   for (var j = 0; j < 3; j++) { need[4 * g + j] = 0u; }
   let lit = keep || ((list[i].x >> 30u) & 1u) != 0u;
-  if (!lit) { irr[5 * g].w = 2.; } else if (irr[5 * g].w <= .5) { irr[5 * g].w = -ru.now; }
+  if (!lit) { irr[5 * g].w = bitcast<u32>(2.); } else if (bitcast<f32>(irr[5 * g].w) <= .5) { irr[5 * g].w = bitcast<u32>(-ru.now); }
   if (keep) { return; }
   need[4 * g + 3] = 0u;
   for (var j = 0; j < VIS_WORDS; j++) { need[ru.vis0 + VIS_WORDS * g + j] = 0u; }
