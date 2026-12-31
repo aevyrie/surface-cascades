@@ -20,7 +20,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let g = i32(atomicLoad(&work[nu.list.x + t]) >> 1u);
   let d = oct_dec((vec2f(vec2u(j % RN, j / RN)) + .5) / f32(RN) * 2. - 1.);
   var q: vec3f; let to = u32(g - i32(nu.list.z)) * RN * RN + j;
-  let hit = trace_i(g_pn[g].xyz, d, 0., lvx.c[entry_of(g)].y, &q) >= 0.;
+  let P = g_pn[g].xyz; let hit = trace_i(P, d, 0., lvx.c[entry_of(g)].y, &q) >= 0.;
   near_out[to] = vec4f(0., 0., 0., select(0., 1., hit));
-  if (hit) { hit_put(HIT_NEXT, q, d, 1., to, 0u); }
+  if (hit) { hit_put(HIT_NEXT, q, d, 1., ray_gap(P, q, RN), to, 0u); }
 }

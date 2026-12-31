@@ -428,7 +428,7 @@ fn find(tx: Tx, o: u32, x: u32) {
     // the parents' texels are all reached (none, where the ray hit or meets the sky)
     var st = 0u; for (var j = 0u; j < 8u; j++) { st |= ((live >> j) & 1u) << (2u * j + 1u); }
     atomicStore(&work[o + 5u], st); atomicStore(&work[o + 6u], 0u);
-    if (t >= 0.) { hit_put(x, q, d, 1., HIT_HERE, fl); }
+    if (t >= 0.) { hit_put(x, q, d, 1., ray_gap(P, q, r), HIT_HERE, fl); }
     else { var L = vec3f(0.); if (!up) { L = sky(d, sky_cone(tx.r)); } put3(o, L); atomicStore(&work[o + 3u], fl); }
     if (n == 0u) { return; }
   }
@@ -545,6 +545,6 @@ fn resolve(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) l
   atomicStore(&work[o + 5u], st); atomicStore(&work[o + 6u], bl);
   g_watch = frame.lod2.w > 0.; g_since = atomicLoad(&work[o + 10u]); g_mark = (fl >> HIT_MARK) & 3u;
   let f3 = atomicLoad(&work[o + 3u]) & (0xffffu | RAN);
-  if (bw > 0.) { let S = seam_at(o, bid); hit_put(x, S.o + S.v * bts, get3(o + 7u), bw / wt, HIT_HERE, f3); }
+  if (bw > 0.) { let S = seam_at(o, bid); let q = S.o + S.v * bts; hit_put(x, q, get3(o + 7u), bw / wt, ray_gap(g_pn[g].xyz, q, h.r), HIT_HERE, f3); }
   else { put3(o, vec3f(0.)); atomicStore(&work[o + 3u], f3); }
 }

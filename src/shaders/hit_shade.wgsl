@@ -41,7 +41,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: 
   var w: u32; var q: u32; var fl = 0u; var rd: vec3f; var dq = 0.; var to = HIT_HERE;
   let kind = hu.h.x; g_fade = kind != HIT_PROBE; g_dark = (frame.direct & select(16u, 8u, kind == HIT_PROBE)) != 0u;
   if (kind == HIT_PROBE) {
-    q = hu.d.z + e * SCR_WORDS; w = q + 4u; rd = get3(q + 7u); to = hits[q + 11u];
+    q = hu.d.z + e * SCR_WORDS; w = q + 4u; rd = get3(q + 7u); let l = length(rd); rd /= l; g_hit_gap = l - 1.; g_hit_dir = rd; to = hits[q + 11u];
     fl = hits[q + 3u]; g_watch = (fl & HIT_WATCH) != 0u; g_since = hits[q + 10u]; g_mark = (fl >> HIT_MARK) & 3u;
   } else {
     let a = hit_words(e >> 4u, e & 15u); w = a.x; q = a.y;

@@ -136,5 +136,5 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   // the history's share; the hit's light joins the rest (hit_shade.wgsl)
   let h = mu.b.y * (1. - max(mu.b.z, f32(back)));
   mv_rad[to] = mix(vec4f(L3, a), mv_prev(ia), h);
-  if (hw > 0.) { hit_put(HIT_NEXT, q, d, hw * (1. - h), to, 0u); }
+  if (hw > 0.) { hit_put(HIT_NEXT, q, d, hw * (1. - h), ray_gap(P, q, r), to, 0u); }
 }

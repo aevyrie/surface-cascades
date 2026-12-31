@@ -2139,7 +2139,8 @@ fn print_perf(cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &
 
 /// A shot script (`--shot <file>.shots`): one scene load, then a list of shots taken in order. Each line is
 /// `<frames | seconds, as in 30s> <out.png | -> [key=value ...]`: apply the settings (runtime settings, as URL parameters; `REF_FILE=path`
-/// loads another reference image), run that many frames, save the output (`-`: none), and print `SHOT <out>` and the
+/// loads another reference image, `STEP_MS=t` advances a frozen animation time by t in every frame the shots run from there on, so
+/// that two runs show the same moments), run that many frames, save the output (`-`: none), and print `SHOT <out>` and the
 /// perf table. Frames count from the previous shot, so a shot that changes only what is displayed (a debug view,
 /// the reference) needs a few frames, and one that changes the solution (probes, bounce) needs it to reconverge.
 #[derive(Default)]
@@ -2152,9 +2153,11 @@ pub struct ShotScript {
     t0: Option<bevy::platform::time::Instant>,
     /// 0 = apply the step's settings, 1 = running its frames, 2 = waiting for its capture
     phase: u8,
+    /// what each of a shot's frames adds to a frozen animation time, ms
+    step_ms: f64,
 }
 
-fn shot_script(s: &mut ShotScript, file: &str, cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &DiagnosticsStore, exit: &mut MessageWriter<AppExit>) {
+fn shot_script(s: &mut ShotScript, file: &str, c: &mut Controls, cfg: &ViewerConfig, perf: &PerfRes, shared: &SharedFrame, diags: &DiagnosticsStore, exit: &mut MessageWriter<AppExit>) {
     if s.steps.is_empty() {
         let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("--shot {file}: {e}"));
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
@@ -2181,6 +2184,8 @@ fn shot_script(s: &mut ShotScript, file: &str, cfg: &ViewerConfig, perf: &PerfRe
                     // SAFETY: scripted run; the reference pass reads it on the render thread only after REF_RELOAD
                     unsafe { std::env::set_var("REF_FILE", v) };
                     crate::reference::REF_RELOAD.store(true, std::sync::atomic::Ordering::SeqCst);
+                } else if k == "STEP_MS" {
+                    s.step_ms = v.parse().unwrap_or_else(|_| panic!("{file}: STEP_MS={v}"));
                 } else {
                     SETTINGS_QUEUE.lock().unwrap().push((k.clone(), v.clone()));
                 }
@@ -2193,6 +2198,9 @@ fn shot_script(s: &mut ShotScript, file: &str, cfg: &ViewerConfig, perf: &PerfRe
         }
         1 => {
             s.n += 1;
+            if let (Some(t), true) = (&mut c.time_frozen, s.step_ms != 0.0) {
+                *t += s.step_ms;
+            }
             if s.n >= (*frames).max(1) && s.t0.is_none_or(|t| t.elapsed().as_secs_f64() >= *secs) {
                 if out != "-" {
                     shared.0.lock().unwrap().capture = Some(out.clone());
@@ -2227,6 +2235,7 @@ fn auto_shot(
     diags: Res<DiagnosticsStore>,
     mut exit: MessageWriter<AppExit>,
     mut script: Local<ShotScript>,
+    mut c: ResMut<Controls>,
 ) {
     use std::sync::atomic::Ordering::SeqCst;
     let Some(path) = &cfg.opts.shot else {
@@ -2241,7 +2250,7 @@ fn auto_shot(
         return;
     };
     if path.ends_with(".shots") {
-        return shot_script(&mut script, path, &cfg, &perf, &shared, &diags, &mut exit);
+        return shot_script(&mut script, path, &mut c, &cfg, &perf, &shared, &diags, &mut exit);
     }
     *n += 1;
     if *n == cfg.opts.frames {

@@ -877,12 +877,54 @@ fn partial_slots(f: Words) -> u32 {
   }
   return m;
 }
+// The probe of the level-0 cell that ro is in, if it is on ro's surface (normal n) and its factors are current (vis_probe); else -1
+fn vis_cell(ro: vec3f, n: vec3f) -> i32 {
+  let e = i32(ring_pick(ro).x) * nls(); let s = lvx.c[e].x;
+  let k = cell_k(e, vec3i(floor((ro - lvx.d[e].xyz) / s))); if (k < 0) { return -1; }
+  if (dot(n, g_pn[lvl.num.y + k].xyz) < .7 || abs(dot(g_pn[k].xyz - ro, n)) > .25 * s) { return -1; }
+  let F = u32(frame.sun_col.w); let dm = frame.num_rects.y; let sd = g_need[vis_at(k, 2)];
+  if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
+  return select(-1, k, g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && (dm == 0u || sd >= max(frame.num_rects.w, 1u) || (sd != 0u && sd + VIS_PERIOD > F)));
+}
+// The distance to the hits of the neighbouring probe rays (hit_put.wgsl ray_gap; 0: none). A ray's hit stands for the light
+// on the surface up to where theirs take over, so the shadow factors are the mean of those at the hit and at four points
+// of its footprint: a sunlit patch narrower than the gap would else be seen whole or not at all.
+var<private> g_hit_gap: f32 = 0.;
+var<private> g_hit_dir: vec3f;   // the ray's direction
+// the five points, in gaps: x along the ray's direction in the surface, where the gap is 1 / cos as wide (at most GAP_LONG
+// times), y across it; no two at the same x, so that they stay close together where it is
+const GAP_LONG: f32 = 5.;
+const GAP_AT = array<vec2f, 5>(vec2f(0.), vec2f(-.4, -.2), vec2f(-.2, .3), vec2f(.2, -.3), vec2f(.4, .2));
 fn hit_light(p: vec3f, n: vec3f, mover: bool, on: i32, bounce: bool, base: bool) -> HitLight {
   g_vis_use = 0u;
   let on_d = VIS_CACHE && frame.direct != 0u && !g_dark; let dir = on_d && !mover;
-  // (the factors go straight to g_vis_in: DXC loses them through a local that is assigned again)
-  g_vis_in = probe_read(p + n * .01, n, dir, bounce, base, false);
-  if (mover && on_d) { g_vis_in = mover_factors(on, p + n * .01, n); }
+  let ca = abs(dot(g_hit_dir, n)); let al = g_hit_dir - n * dot(g_hit_dir, n);
+  let ax = normalize(select(select(cross(n, vec3f(1., 0., 0.)), cross(n, vec3f(0., 1., 0.)), abs(n.y) < .999), al, dot(al, al) > 1e-4));
+  let ay = cross(n, ax); let el = g_hit_gap * vec2f(min(1. / max(ca, 1e-3), GAP_LONG), 1.); var at = GAP_AT;
+  // (a gap within the probes' own interpolation, two spacings wide, is averaged by it already)
+  let wide = on_d && g_hit_gap > 0. && el.x > 2. * lvx.c[i32(ring_pick(p).x) * nls()].x;
+  // the point itself reads as the irradiance does, the others the probe of their cell alone
+  let q0 = p + n * .01;
+  g_vis_in = probe_read(q0, n, dir, bounce, base, false);
+  if (mover && on_d) { g_vis_in = mover_factors(on, q0, n); }
+  if (wide) {
+    var V = array<vec4f, S_WORDS>(); var got = select(0., 1., g_pf_ok);
+    for (var w = 0u; w < S_WORDS; w++) { V[w] = got * unpack4x8unorm(word(g_vis_in, w)); }
+    for (var i = 1; i < 5; i++) {
+      let q = q0 + ax * (at[i].x * el.x) + ay * (at[i].y * el.y);
+      if (mover) {
+        let f = mover_factors(on, q, n); if (!g_pf_ok) { continue; }
+        for (var w = 0u; w < S_WORDS; w++) { V[w] += unpack4x8unorm(word(f, w)); }
+      } else {
+        let k = vis_cell(q, n); if (k < 0) { continue; }
+        for (var w = 0u; w < S_WORDS; w++) { V[w] += unpack4x8unorm(g_need[vis_at(k, 4 + i32(w))]); }
+      }
+      got += 1.;
+    }
+    g_pf_ok = got > 0.;
+    var F = Words(); for (var w = 0u; w < S_WORDS; w++) { set_word(&F, w, pack4x8unorm(V[w] / max(got, 1.))); }
+    g_vis_in = F;
+  }
   var lit = ALL_SLOTS; let stored = !mover && g_hit_stored && g_pf_ok;
   if (stored) {
     var edge = 0u; if (g_hit_sharp > 0.) { edge = partial_slots(g_vis_in); }

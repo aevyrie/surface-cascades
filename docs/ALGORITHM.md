@@ -951,7 +951,12 @@ comes within reach of the cones (then the march reads both fields). A hit evalua
 every light itself, unshadowed in closed form, and takes each one's shadow factor interpolated from the probes: from
 the levels of its ring stack finest first, each taking the share its irradiance weight covers (trilinear × normal
 similarity: a probe's factor of a light below its own surface's horizon is that surface's shadow), as the irradiance
-fallback reads them. Where no probe there
+fallback reads them. A probe ray's hit stands for the surface up to where its
+neighbours' hits take over: 3.5 t / r across for a ray of length t out of r × r, and 1 / cos times that (at most 5) along
+the ray's direction in the surface, cos the surface's slant to the ray. Where that is wider than the probes' own interpolation (two
+base spacings), the hit takes the mean of the factors at the hit and at four points spread over that footprint (each the one of the probe in its cell, or on a moving object interpolated as at the hit), so a sunlit patch narrower than it
+adds its share to the rays near it instead of all to the one that meets it. Whether the ray meets the surface at all, and what
+the surface gives off, is still decided at one point (E2). Where no probe there
 faces the hit's way (edges, undersides, small parts), a second pass
 weighs each probe by its trilinear weight alone, among those that see the hit: in front of the hit's surface plane,
 and the hit in front of the probe's, both within a quarter of the stack's base spacing (as the irradiance fallback),
