@@ -77,7 +77,7 @@ const PAINT: &[(&str, &[Swatch])] = &[
 /// it lights one row of fronts and a strip of the street, and these the row in the shade.
 const SUN: (Vec3, [f32; 3], f32) = (Vec3::new(-0.5, 0.95, 0.5), [1.0, 0.9, 0.76], 15.0);
 /// The sky's radiance: dim beside the sun, so the shade takes its colour from the walls around it.
-const SKY: [f32; 3] = [0.2, 0.3, 0.48];
+const SKY: [f32; 3] = [0.4, 0.4, 0.4];
 const EXPOSURE: f32 = 0.9;
 
 /// The city of a scene key: (seed, size) for `bevy-city`, `bevy-city:<seed>`, `bevy-city:<seed>:<size>`.
@@ -275,6 +275,11 @@ fn cameras() -> [(&'static str, Vec3, Vec3); 3] {
     ]
 }
 
+/// the sky (sky.rs): a photograph of a partly cloudy one, turned so that its sun, at SKY_SUN degrees about the vertical
+/// axis (from +x toward +z), stands over the city's
+const SKY_MAP: &str = "assets/scenes/sky/kloofendal-partly-cloudy.jpg";
+const SKY_SUN: f32 = 214.2;
+
 /// Write the city's glb (the kit's, with its nodes, cameras, sun and sky) where `read` finds it (assets.rs
 /// `provide`), and return its glTF scene spec.
 pub fn generate(seed: u64, size: u32) -> &'static str {
@@ -308,6 +313,7 @@ pub fn generate(seed: u64, size: u32) -> &'static str {
         nodes.push(serde_json::json!({"name": name, "camera": 0, "translation": v3(eye), "rotation": q4(look(target - eye))}));
     }
     let (sun, colour, power) = (SUN.0.normalize(), SUN.1, SUN.2);
+    let sky_turn = sun.z.atan2(sun.x).to_degrees() - SKY_SUN;
     nodes.push(serde_json::json!({"name": "sun", "rotation": q4(Quat::from_rotation_arc(Vec3::Z, sun)), "extensions": {"KHR_lights_punctual": {"light": 0}}}));
     let pieces = layout(seed, size);
     for p in &pieces {
@@ -330,7 +336,7 @@ pub fn generate(seed: u64, size: u32) -> &'static str {
     doc["scenes"] = serde_json::json!([{
         "name": format!("{KEY} {seed} {size}"),
         "nodes": (0..n).collect::<Vec<_>>(),
-        "extras": {"sky": SKY, "exposure": EXPOSURE, "probe_spacing": PROBE_SPACING, "bench": bench},
+        "extras": {"sky": SKY, "environment": {"map": SKY_MAP, "turn": sky_turn}, "exposure": EXPOSURE, "probe_spacing": PROBE_SPACING, "bench": bench},
     }]);
     bin.resize(bin.len().next_multiple_of(4), 0);
     doc["buffers"][0]["byteLength"] = bin.len().into();
