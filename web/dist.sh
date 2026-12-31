@@ -14,7 +14,7 @@ if [[ "${1:-}" != "--prebuilt" ]]; then
 fi
 ls assets/scenes/fields/*.sdf.ktx2 > /dev/null || { echo "no baked fields in assets/scenes/fields"; exit 1; }
 rm -rf dist && mkdir -p dist
-cp web/index.html web/app.js web/early.js web/pipelines.js web/textures.js web/hitch.js web/netlify.toml dist/
+cp web/index.html web/app.js web/early.js web/pipelines.js web/textures.js web/crew.js web/hitch.js web/netlify.toml dist/
 cp -r web/pkg dist/pkg
 mkdir -p dist/assets/scenes/fields
 cp assets/scenes/*.glb dist/assets/scenes/

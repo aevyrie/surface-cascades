@@ -126,6 +126,22 @@ pub fn rc_texture(bytes: &[u8], mips: bool) -> Option<js_sys::Array> {
     crate::texture::web::decoded(bytes, mips)
 }
 
+/// A worker's side of crew.rs (web/crew.js): its copy of what jobs read, and the jobs.
+#[wasm_bindgen]
+pub struct RcHelper(crate::snap_work::Snapper);
+
+#[wasm_bindgen]
+impl RcHelper {
+    #[wasm_bindgen(constructor)]
+    pub fn new(data: &[u8]) -> Result<RcHelper, JsValue> {
+        crate::snap_work::Snapper::from_bytes(data).map(Self).ok_or_else(|| "not a helper's data".into())
+    }
+    /// A job's answer.
+    pub fn run(&self, job: &[u8]) -> Option<Vec<u8>> {
+        self.0.run(job)
+    }
+}
+
 /// Build a scene (`args` as rc_load's) and create the renderer's passes for it on whatever `navigator.gpu` is, without
 /// starting the app: web/record.mjs records the pipelines they make.
 #[wasm_bindgen]

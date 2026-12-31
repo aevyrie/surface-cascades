@@ -83,6 +83,11 @@ const GROUP: usize = if cfg!(target_arch = "wasm32") { 256 } else { usize::MAX }
 /// chunks snapped between two looks for a newer camera, or on the web's one thread for whether a start has `enough`, and
 /// in a start with threads (`RingSet::place`)
 const ROUND_CHUNKS: [usize; 2] = [4, 64];
+/// with helpers (crew.rs): chunks snapped in a round for each of them, about a frame's work; cells to a job of theirs
+/// (cells near surfaces, which cost the most, lie unevenly); slices that go by without an answer before the job does without them
+const CREW_CHUNKS: usize = 8;
+const CREW_CELLS: usize = 2 * (CHUNK * CHUNK * CHUNK) as usize;
+const CREW_PATIENCE: usize = 600;
 
 /// The cells the estimates of `RingSet::sized` have snapped, which its first placement takes, by spacing (bits) and cell: those far from the surface
 /// (snapper::near_surface) as bits of 8³ blocks, and those near it with their probe (snapper::snap_near)
@@ -1449,7 +1454,7 @@ impl RingSet {
     async fn track<S: Surface + ?Sized>(&mut self, sdf: &S, cam: Vec3, view: Option<View>, io: &mut Io) -> bool {
         io.cam = cam;
         let order = self.order.clone();
-        let round = ROUND_CHUNKS[!(io.publishes() || io.pace.sliced()) as usize];
+        let alone = ROUND_CHUNKS[!(io.publishes() || io.pace.sliced()) as usize];
         for seen in [true, false] {
             for &e in &order {
                 if seen {
@@ -1459,7 +1464,8 @@ impl RingSet {
                     }
                 }
                 loop {
-                    let chunks = self.next_chunks(e, cam, view, seen, round);
+                    let round = io.helpers() * CREW_CHUNKS;
+                    let chunks = self.next_chunks(e, cam, view, seen, round.max(alone));
                     if chunks.is_empty() {
                         break;
                     }
@@ -1484,29 +1490,76 @@ impl RingSet {
         true
     }
 
+    /// `snap_round` by the helpers; here what they don't answer.
+    async fn snap_shared<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3], io: &mut Io) -> Vec<(IVec3, Vec3, Vec3)> {
+        let Some(crew) = &mut io.crew else { return vec![] };
+        let jobs: Vec<_> = cells.chunks(CREW_CELLS).map(|c| (c, crew.ask(&crate::snap_work::job(&self.entries[e].grid, c)))).collect();
+        let (mut found, mut waited) = (vec![], 0);
+        for (cells, ticket) in jobs {
+            let got = loop {
+                match crew.take(ticket) {
+                    crate::crew::Answer::Done(b) => break Some(crate::snap_work::found(&b)),
+                    crate::crew::Answer::Later if waited < CREW_PATIENCE => {
+                        waited += 1;
+                        io.pace.pause().await;
+                    }
+                    _ => break None,
+                }
+            };
+            match got {
+                Some(f) => found.extend(f),
+                None => found.extend(self.snap_here(sdf, e, cells, &io.pace).await),
+            }
+        }
+        if waited == CREW_PATIENCE {
+            io.crew = None;
+        }
+        found
+    }
+
     /// The probes of these cells of entry e: (cell, position, normal), in the cells' order.
     async fn snap_round<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3], io: &mut Io) -> Vec<(IVec3, Vec3, Vec3)> {
-        let (g, cfg) = (self.entries[e].grid, self.cfg);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !io.pace.sliced() {
+            let (near, probe) = self.snaps(sdf, e);
+            let all = || cells.par_iter().filter_map(|&a| near(a)).collect::<Vec<_>>().into_par_iter().filter_map(&probe).collect();
+            return io.pool.as_ref().map_or_else(all, |p| p.install(all));
+        }
+        if io.helpers() > 0 {
+            return self.snap_shared(sdf, e, cells, io).await;
+        }
+        self.snap_here(sdf, e, cells, &io.pace).await
+    }
+
+    /// Snapping's two parts, for entry e: a cell near a surface, with its probe if it was snapped before, else its
+    /// distance; and its probe from that.
+    #[allow(clippy::type_complexity)]
+    fn snaps<'a, S: Surface + ?Sized>(
+        &'a self,
+        sdf: &'a S,
+        e: usize,
+    ) -> (impl Fn(IVec3) -> Option<(IVec3, Result<(Vec3, Vec3), f32>)> + Sync + 'a, impl Fn((IVec3, Result<(Vec3, Vec3), f32>)) -> Option<(IVec3, Vec3, Vec3)> + Sync + 'a) {
+        let g = self.entries[e].grid;
         let s = g.s.to_bits();
-        // a cell near a surface: its probe if it was snapped before, else its distance
-        let near = |a: IVec3| match self.snapped.get(s, a) {
+        let near = move |a: IVec3| match self.snapped.get(s, a) {
             Some(r) => r.map(|r| (a, Ok(r))),
             None if self.snapped.whole.contains(&e) => None,
             None => near_surface(sdf, &g, a).map(|d0| (a, Err(d0))),
         };
-        let probe = |(a, c): (IVec3, Result<(Vec3, Vec3), f32>)| c.ok().or_else(|| snap_near(sdf, &g, &cfg, a, c.unwrap_err())).map(|(p, n)| (a, p, n));
-        #[cfg(not(target_arch = "wasm32"))]
-        if !io.pace.sliced() {
-            let all = || cells.par_iter().filter_map(|&a| near(a)).collect::<Vec<_>>().into_par_iter().filter_map(probe).collect();
-            return io.pool.as_ref().map_or_else(all, |p| p.install(all));
-        }
+        let probe = move |(a, c): (IVec3, Result<(Vec3, Vec3), f32>)| c.ok().or_else(|| snap_near(sdf, &g, &self.cfg, a, c.unwrap_err())).map(|(p, n)| (a, p, n));
+        (near, probe)
+    }
+
+    /// `snap_round` on this thread, in slices.
+    async fn snap_here<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3], pace: &Pace) -> Vec<(IVec3, Vec3, Vec3)> {
+        let (near, probe) = self.snaps(sdf, e);
         let mut found = vec![];
         for (i, &a) in cells.iter().enumerate() {
             if let Some(c) = near(a) {
                 found.extend(probe(c));
-                io.pace.tick().await;
+                pace.tick().await;
             } else if i % 8 == 0 {
-                io.pace.tick().await;
+                pace.tick().await;
             }
         }
         found
@@ -1593,6 +1646,8 @@ struct Io {
     enough: Option<Box<dyn Fn() -> bool + Send>>,
     /// texels of a probe's map, per entry
     probe_texels: Vec<u64>,
+    /// helpers that snap where the job runs in slices
+    crew: Option<Box<dyn crate::crew::Crew>>,
     /// threads that snap (none: all; in slices, this one)
     #[cfg(not(target_arch = "wasm32"))]
     pool: Option<rayon::ThreadPool>,
@@ -1612,9 +1667,14 @@ impl Io {
             texels: u64::MAX,
             enough: None,
             probe_texels: vec![],
+            crew: None,
             #[cfg(not(target_arch = "wasm32"))]
             pool: None,
         }
+    }
+    /// How many helpers can snap now: none while a frame waits, which keeps their answers from coming in.
+    fn helpers(&self) -> usize {
+        if self.waits { 0 } else { self.crew.as_ref().map_or(0, |c| c.ready()) }
     }
     fn publishes(&self) -> bool {
         self.link.is_some()
@@ -1680,7 +1740,7 @@ impl Io {
 }
 
 /// The rings, following the newest camera off the frame: on a thread of their own (with a few more that
-/// snap), or on the web in slices of the frame's (`poll`).
+/// snap), or on the web in slices of the frame's (`poll`), where workers snap (crew.rs) once they are ready.
 pub struct RingJob {
     /// None: a single stack, which never moves
     job: Option<Job<()>>,
@@ -1696,13 +1756,21 @@ pub struct RingJob {
 impl RingJob {
     /// `probe_texels`: texels of a probe's map, per entry.
     pub fn new(rings: RingSet, geo: Geometry, probe_texels: Vec<u64>) -> Self {
-        Self::on(Job::new("probe rings"), rings, geo, probe_texels)
+        #[cfg(target_arch = "wasm32")]
+        let crew = (!rings.single)
+            .then(|| crate::snap_work::Snapper::bytes(&geo, &rings.cfg))
+            .flatten()
+            .and_then(|b| crate::crew::web::Workers::start(&b))
+            .map(|c| Box::new(c) as Box<dyn crate::crew::Crew>);
+        #[cfg(not(target_arch = "wasm32"))]
+        let crew = None;
+        Self::on(Job::new("probe rings"), rings, geo, probe_texels, crew)
     }
 
-    fn on(mut job: Job<()>, mut rings: RingSet, geo: Geometry, probe_texels: Vec<u64>) -> Self {
+    fn on(mut job: Job<()>, mut rings: RingSet, geo: Geometry, probe_texels: Vec<u64>, crew: Option<Box<dyn crate::crew::Crew>>) -> Self {
         let (requests, todo) = std::sync::mpsc::channel();
         let (out, messages) = std::sync::mpsc::sync_channel(QUEUED);
-        let mut io = Io { link: Some((todo, out)), probe_texels, ..Io::alone() };
+        let mut io = Io { link: Some((todo, out)), probe_texels, crew, ..Io::alone() };
         let queued = io.queued.clone();
         println!("probe ring job: {:.1} MB of state", rings.bytes() as f64 / 1048576.0);
         if rings.single {
@@ -2191,7 +2259,7 @@ mod tests {
         let rs = RingSet::new(&*sdf, &bounds, &cfg, v0.eye, 32.0, Some(v0));
         // per slot the probe the GPU's data is for: the last one an update put there
         let mut held = Mirror::of(&rs);
-        let mut job = RingJob::on(Job::sliced(), rs, Geometry::field(sdf), vec![]);
+        let mut job = RingJob::on(Job::sliced(), rs, Geometry::field(sdf), vec![], None);
         let mut back = 0;
         for v in [view(v0.eye, Vec3::NEG_X), v0] {
             for en in job.settle(v.eye, Some(v), 1 << 20).iter().flat_map(|u| &u.entries) {
@@ -2229,7 +2297,7 @@ mod tests {
         let run = |job: Job<()>| {
             let rs = new();
             let mut c = Mirror::of(&rs);
-            let mut job = RingJob::on(job, rs, Geometry::field(sdf()), px.clone());
+            let mut job = RingJob::on(job, rs, Geometry::field(sdf()), px.clone(), None);
             let mut all = vec![];
             for v in path {
                 for u in job.settle(v.eye, Some(v), limit) {
@@ -2257,7 +2325,7 @@ mod tests {
         // live: a camera every slice, never waiting for the last one, in slices of no time
         let rs = new();
         let mut c = Mirror::of(&rs);
-        let mut job = RingJob::on(Job::sliced(), rs, Geometry::field(sdf()), px.clone());
+        let mut job = RingJob::on(Job::sliced(), rs, Geometry::field(sdf()), px.clone(), None);
         for i in 0..400 {
             let t = i as f32 / 400.0;
             let v = view(path[0].eye.lerp(path[3].eye, t), Vec3::new((6.0 * t).cos(), 0.0, (6.0 * t).sin()));
@@ -2278,6 +2346,84 @@ mod tests {
         let fresh = Mirror::of(&RingSet::new(&*sdf(), &bounds, &cfg, path[3].eye, 32.0, Some(path[3])));
         for (e, (have, want)) in probes(&c).iter().zip(probes(&fresh)).enumerate() {
             assert!(want.iter().all(|p| have.binary_search(p).is_ok()), "entry {e}");
+        }
+    }
+
+    /// Helpers that answer late and out of order, lose some jobs or stop answering change nothing about what the rings come
+    /// to at a camera: the probes, their slots and links are those the job finds alone.
+    #[test]
+    fn helpers_change_nothing() {
+        use crate::crew::{Answer, Crew};
+        use crate::snap_work::Snapper;
+        use std::sync::{atomic::{AtomicUsize, Ordering::SeqCst}, Arc};
+        struct Fake {
+            helper: Snapper,
+            jobs: Vec<Option<Vec<u8>>>,
+            looks: usize,
+            /// each job of this number is lost
+            lost: usize,
+            /// jobs answered before they answer no more
+            until: usize,
+            done: Arc<AtomicUsize>,
+        }
+        impl Crew for Fake {
+            fn ready(&self) -> usize {
+                2
+            }
+            fn ask(&mut self, job: &[u8]) -> u32 {
+                self.jobs.push(Some(job.to_vec()));
+                self.jobs.len() as u32 - 1
+            }
+            fn take(&mut self, ticket: u32) -> Answer {
+                self.looks += 1;
+                let i = ticket as usize;
+                if i % self.lost == self.lost - 1 {
+                    return Answer::Lost;
+                }
+                if i >= self.until || self.looks % 3 != 0 {
+                    return Answer::Later;
+                }
+                self.done.fetch_add(1, SeqCst);
+                Answer::Done(self.helper.run(&self.jobs[i].take().unwrap()).unwrap())
+            }
+        }
+        let bounds = Bounds { min: Vec3::new(-3.0, -1.0, -3.0), size: Vec3::new(6.0, 3.0, 6.0) };
+        let cfg = ProbeConfig { s0: 0.0625, levels: 3, ..Default::default() };
+        let view = |eye: Vec3, fw: Vec3| {
+            let rt = fw.cross(Vec3::Y).normalize();
+            View { eye, fw, rt, up: rt.cross(fw), tan_h: 0.5, aspect: 1.6 }
+        };
+        let v0 = view(Vec3::new(-2.0, 0.8, -2.0), Vec3::X);
+        let path = [view(v0.eye, Vec3::Z), view(Vec3::new(1.8, 0.9, 1.0), Vec3::NEG_X), view(Vec3::new(-0.2, 0.5, 1.9), Vec3::NEG_Z)];
+        let run = |fake: Option<(usize, usize)>| {
+            let geo = crate::snap_work::tests::geometry(bounds);
+            let rs = RingSet::new(&geo, &bounds, &cfg, v0.eye, 12.0, Some(v0));
+            let done = Arc::new(AtomicUsize::new(0));
+            let crew = fake.map(|(lost, until)| {
+                let helper = Snapper::from_bytes(&Snapper::bytes(&geo, &cfg).unwrap()).unwrap();
+                Box::new(Fake { helper, jobs: vec![], looks: 0, lost, until, done: done.clone() }) as Box<dyn Crew>
+            });
+            let mut c = Mirror::of(&rs);
+            let mut job = RingJob::on(Job::sliced(), rs, geo, vec![], crew);
+            let mut at = vec![];
+            for v in path {
+                job.follow(v.eye, Some(v), u64::MAX);
+                while !job.settled() {
+                    job.poll(1.0);
+                    while let Some(u) = job.take() {
+                        c.apply(&u);
+                    }
+                }
+                at.push(c.clone());
+            }
+            (at, done.load(SeqCst))
+        };
+        let (alone, _) = run(None);
+        assert!(alone[0] != alone[1] && alone[1] != alone[2]);
+        for (lost, until) in [(usize::MAX, usize::MAX), (3, usize::MAX), (usize::MAX, 5)] {
+            let (helped, done) = run(Some((lost, until)));
+            assert!(done >= 5);
+            assert!(helped == alone, "with every {lost}th job lost and {until} answered");
         }
     }
 
@@ -2308,7 +2454,7 @@ mod tests {
                 0.1
             }
         };
-        let mut job = RingJob::on(Job::new("test rings"), new(), Geometry::field(Box::new(sdf)), vec![]);
+        let mut job = RingJob::on(Job::new("test rings"), new(), Geometry::field(Box::new(sdf)), vec![], None);
         job.follow(to, None, 1 << 20);
         // (the updates that free the old place's slots are taken as they come)
         while !reached.load(SeqCst) {

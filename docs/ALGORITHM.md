@@ -256,12 +256,16 @@ stacks' top levels, whose last holds the scene.
 No frame waits for this work. The rings belong to a job (`RingJob`, job.rs) on a thread of its own, at normal
 priority (lower, other programs that keep every core busy would hold back the light for seconds), with a third of the cores' number of threads (4 at most) to snap on; the web build, which has one thread, runs
 the same function for part of the time a frame has left (probe_job.rs `Slice`), and it can stop between any two cells.
+There up to four workers snap the cells for it, a third of the cores (`crew.rs`, `web/crew.js`): each has an instance of the
+wasm and its own copy of the fields and triangles, starts after the one before, and finds the same probes from the same
+code and data. The page's part is the windows, slots and links, and the snapping only while no worker is ready, where a
+browser gives none, or for a job that gets no answer.
 The job follows the newest camera through
 the levels, the coarsest first: it moves the level's window, gives slots to the cells it knows, then snaps the
 others, the 8³-cell chunks nearest the view first. Of a view-limited level (below) it leaves the chunks out of the dilated
 frustum's reach, which get no slots, until every level has the rest. A finer level
 keeps its old window until its turn, so after a jump the coarse light returns while the old place's slots are still being
-freed. A newer camera takes over after each few chunks; a cell that leaves its window before its turn is
+freed. A newer camera takes over after each round of chunks (4, or 8 for each worker); a cell that leaves its window before its turn is
 never snapped. What changed goes to the frame in updates of at most 4096 slots, whose new probes have at most half the
 frame's probe work in texels, so what a frame applies is bounded whatever the camera does. An update holds the slots,
 the cell index and the links that go with them, so the probes a frame reads are always consistent. Under fast motion or after a jump the

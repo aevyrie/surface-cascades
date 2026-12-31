@@ -2,7 +2,7 @@
 //! cell's probe depends only on the geometry around that cell and its neighbour (`snap_cell`), so the probe rings
 //! (rings.rs) snap any window of cells the same way the whole grid is snapped here.
 
-use crate::fields::Bvh;
+use crate::fields::{Bvh, CpuInstanceSdf, FieldLib};
 use crate::scenes::{Bounds, ProbeConfig};
 use bevy::math::{IVec3, Vec3};
 
@@ -33,11 +33,17 @@ impl Surface for SdfFn {
 pub struct Geometry {
     pub sdf: Box<SdfFn>,
     pub mesh: Option<MeshSurface>,
+    /// what `sdf` reads where that is a library's static instances (`fields`): the library, and the scene's bounds
+    pub fields: Option<(std::sync::Arc<FieldLib>, Bounds)>,
 }
 
 impl Geometry {
     pub fn field(sdf: Box<SdfFn>) -> Self {
-        Self { sdf, mesh: None }
+        Self { sdf, mesh: None, fields: None }
+    }
+    /// The static instances' distances within bounds `b`, and the triangles.
+    pub fn fields(cpu: std::sync::Arc<CpuInstanceSdf>, b: Bounds, mesh: Option<MeshSurface>) -> Self {
+        Self { fields: Some((cpu.lib.clone(), b)), sdf: Box::new(move |p| cpu.eval(p)), mesh }
     }
 }
 
@@ -65,6 +71,14 @@ pub struct MeshSurface {
     bvh: Bvh,
 }
 
+fn face_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    (b - a).cross(c - a).normalize_or_zero()
+}
+
+fn tri_box(t: &[Vec3; 3]) -> (Vec3, Vec3) {
+    (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]))
+}
+
 impl MeshSurface {
     /// `vn`: per-vertex normals (empty, or zero per vertex, where absent).
     #[cfg(test)]
@@ -80,15 +94,30 @@ impl MeshSurface {
                 pace.tick().await;
             }
             let [a, b, c] = t.map(|i| pos[i as usize]);
-            let n = (b - a).cross(c - a).normalize_or_zero();
+            let n = face_normal(a, b, c);
             if n != Vec3::ZERO {
                 tri.push([a, b, c]);
                 nrm.push(n);
                 vns.push(t.map(|i| vn.get(i as usize).copied().unwrap_or(Vec3::ZERO)));
             }
         }
-        let bvh = Bvh::paced(tri.iter().map(|t| (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]))).collect(), pace).await;
+        let bvh = Bvh::paced(tri.iter().map(tri_box).collect(), pace).await;
         Self { tri, nrm, vn: vns, bvh }
+    }
+
+    /// The triangles for a copy (`read`), which makes the rest again from them.
+    pub fn write(&self, w: &mut crate::snap_work::Writer) {
+        for v in [&self.tri, &self.vn] {
+            w.put(v.len(), v.iter().map(|t| t.map(|p| p.to_array())));
+        }
+    }
+
+    pub fn read(r: &mut crate::snap_work::Reader) -> Option<Self> {
+        let mut next = || Some(r.get::<[[f32; 3]; 3]>()?.into_iter().map(|t| t.map(Vec3::from_array)).collect::<Vec<_>>());
+        let (tri, vn) = (next()?, next()?);
+        let nrm = tri.iter().map(|&[a, b, c]| face_normal(a, b, c)).collect();
+        let bvh = Bvh::new(tri.iter().map(tri_box).collect());
+        (tri.len() == vn.len()).then_some(Self { tri, nrm, vn, bvh })
     }
 
     /// Adds what the surface is made of to a hash.
@@ -422,7 +451,7 @@ mod tests {
         let off_axis = |l: &Level| l.nrm.iter().filter(|n| n.y.abs().max(n.z.abs()) < 0.999).count();
         let field = now(place_level(&*sdf, &g, &cfg, &Pace::free()));
         assert!(off_axis(&field) > 0, "the fillet's gradient turns between the faces");
-        let geo = Geometry { sdf, mesh: Some(MeshSurface::new(&pos, &idx, &[])) };
+        let geo = Geometry { sdf, mesh: Some(MeshSurface::new(&pos, &idx, &[])), fields: None };
         let mesh = now(place_level(&geo, &g, &cfg, &Pace::free()));
         assert_eq!(off_axis(&mesh), 0);
         assert!(mesh.nrm.iter().any(|n| n.y > 0.999) && mesh.nrm.iter().any(|n| n.z > 0.999));
@@ -462,7 +491,7 @@ mod tests {
                 idx.extend([[k, k + 1, k + 2], [k, k + 2, k + 3]]);
             }
         }
-        let geo = Geometry { sdf, mesh: Some(MeshSurface::new(&pos, &idx, &[])) };
+        let geo = Geometry { sdf, mesh: Some(MeshSurface::new(&pos, &idx, &[])), fields: None };
         let bounds = Bounds { min: Vec3::new(-0.9, -0.3, -0.9), size: Vec3::splat(1.8) };
         let cfg = ProbeConfig { s0: 0.1, levels: 1, ..Default::default() };
         let lv = now(place_level(&geo, &Grid::new(&bounds, cfg.s0), &cfg, &Pace::free()));

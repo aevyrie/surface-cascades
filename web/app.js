@@ -16,6 +16,7 @@
 import { leaveScene, pipelineProgress } from './pipelines.js';
 import { hasGpu, onGpuLost, startScene, take } from './early.js';
 import { dropTextures, textureWasm } from './textures.js';
+import { crewWasm } from './crew.js';
 
 // `ui=hitch`, `ui=cost`: recorders of the scene's frames, in place before anything asks for one (hitch.js)
 if ((new URLSearchParams(location.search).get('ui') ?? '').split(',').some(u => u === 'hitch' || u === 'cost')) await import('./hitch.js');
@@ -93,6 +94,7 @@ const init = () => ready ??= (async () => {
   const [g, module] = await Promise.all([import(js), WebAssembly.compileStreaming(fetch(url)).catch(async () => WebAssembly.compile(await (await fetch(url)).arrayBuffer()))]);
   await g.default({ module_or_path: module });
   textureWasm(js, module, take);
+  crewWasm(js, module);
   wasm = g;
 })();
 // The parameters that leave the recorded pipelines the ones a scene needs, whatever their value: its own and the panel's settings.

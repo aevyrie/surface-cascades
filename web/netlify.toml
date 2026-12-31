@@ -27,6 +27,10 @@
   [headers.values]
     Cache-Control = "no-cache"
 [[headers]]
+  for = "/crew.js"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
   for = "/pipelines.js"
   [headers.values]
     Cache-Control = "no-cache"
