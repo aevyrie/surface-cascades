@@ -5,7 +5,7 @@
 //! our own (PAINT).
 //!
 //! It is generated at load from a seed and a size (blocks per side): scene `bevy-city` (SEED, SIZE),
-//! `bevy-city:<seed>` or `bevy-city:<seed>:<size>`. The generator writes a glb: the kit's
+//! `bevy-city:<seed>` or `bevy-city:<seed>:<size>`; `bevy-city-dusk` is the same city at dusk, with lit signs (LOOKS). The generator writes a glb: the kit's
 //! (assets/scenes/kenney-city-kit.glb, one mesh per piece and texture: tools/scenes/kenney_city_kit.py) with a node per
 //! placed piece, the cameras, a sun and a sky, served from memory (assets.rs `provide`); the scene loads from it as
 //! any glTF scene does (gltf_scene.rs, mesh.rs). Every placement of a piece is an instance of the piece's field, baked
@@ -73,19 +73,54 @@ const PAINT: &[(&str, &[Swatch])] = &[
     ("suburban/variation-c", &[on(FRAMES, [64, 164, 176]), on(WALLS, [198, 232, 226]), on(ROOF, [206, 104, 62])]),
 ];
 
-/// The sun: the direction towards it, its colour and its irradiance (W/m²). It stands over the streets along x, a little to one side:
-/// it lights one row of fronts and a strip of the street, and these the row in the shade.
-const SUN: (Vec3, [f32; 3], f32) = (Vec3::new(-0.5, 0.95, 0.5), [1.0, 0.9, 0.76], 15.0);
-/// The sky's radiance: dim beside the sun, so the shade takes its colour from the walls around it.
-const SKY: [f32; 3] = [0.4, 0.4, 0.4];
-const EXPOSURE: f32 = 0.9;
+/// How the city is lit.
+struct Look {
+    /// the end of its scene key: `bevy-city<name>`
+    name: &'static str,
+    /// towards the sun, its colour and its irradiance (W/m²)
+    sun: Vec3,
+    sun_col: [f32; 3],
+    sun_power: f32,
+    /// the sky's radiance; with `clouds`, how much of the photograph's (SKY_MAP)
+    sky: [f32; 3],
+    clouds: bool,
+    exposure: f32,
+    /// the radiances of the lit signs over the pavements, in turn (none: no signs)
+    signs: &'static [[f32; 3]],
+}
 
-/// The city of a scene key: (seed, size) for `bevy-city`, `bevy-city:<seed>`, `bevy-city:<seed>:<size>`.
+const LOOKS: &[Look] = &[
+    // The sun stands over the streets along x, a little to one side: it lights one row of fronts and a strip of the street,
+    // and these the row in the shade. The sky is dim beside it, so the shade takes its colour from the walls around it.
+    Look { name: "", sun: Vec3::new(-0.5, 0.95, 0.5), sun_col: [1.0, 0.9, 0.76], sun_power: 15.0, sky: [0.4, 0.4, 0.4], clouds: true, exposure: 0.9, signs: &[] },
+    // The last sun on the upper floors, and streets lit by their signs. A sign's weakest channel is weak enough to keep its
+    // colour in the picture.
+    Look {
+        name: "-dusk",
+        sun: Vec3::new(-0.9, 0.3, 0.3),
+        sun_col: [1.0, 0.42, 0.24],
+        sun_power: 1.6,
+        sky: [0.035, 0.05, 0.12],
+        clouds: false,
+        exposure: 2.2,
+        signs: &[[5.0, 0.12, 1.1], [0.08, 1.6, 2.6], [5.0, 0.8, 0.05], [1.1, 0.14, 4.0]],
+    },
+];
+
+/// The look of a scene key and what follows it: `bevy-city<name>`, `bevy-city<name>:...`.
+fn look_of(key: &str) -> Option<(&'static Look, Option<&str>)> {
+    let (name, rest) = match key.split_once(':') {
+        Some((name, rest)) => (name, Some(rest)),
+        None => (key, None),
+    };
+    let look = LOOKS.iter().find(|l| name.strip_prefix(KEY) == Some(l.name))?;
+    Some((look, rest))
+}
+
+/// The city of a scene key: (seed, size) for `bevy-city`, `bevy-city:<seed>`, `bevy-city:<seed>:<size>`, and the same after
+/// `bevy-city-dusk`.
 pub fn params(key: &str) -> Option<(u64, u32)> {
-    let mut it = key.split(':');
-    if it.next()? != KEY {
-        return None;
-    }
+    let mut it = look_of(key)?.1.into_iter().flat_map(|r| r.split(':'));
     let seed = it.next().map_or(Some(SEED), |s| s.parse().ok())?;
     let size = it.next().map_or(Some(SIZE), |s| s.parse().ok())?;
     (it.next().is_none() && size >= 1).then_some((seed, size))
@@ -234,6 +269,47 @@ pub fn layout(seed: u64, size: u32) -> Vec<Placed> {
     out
 }
 
+/// A sign's board (kit units): it stands out over the pavement from a building's front, its faces along the street.
+const SIGN: Vec3 = Vec3::new(0.05, 0.7, 0.26);
+
+/// The lit signs of a city's pieces, one to every third commercial building: (centre, which colour).
+fn signs(pieces: &[Placed], colours: usize) -> Vec<(Vec3, usize)> {
+    let of = |p: &Placed, set: &[&str]| p.mesh.split_once('/').is_some_and(|(m, _)| set.contains(&m));
+    let fronts = pieces.iter().filter(|p| of(p, HIGH) || of(p, MEDIUM));
+    // (the layout goes from one row to the other and back, so a step of three takes both in turn)
+    // (every `colours` signs the order moves on by one, so a side of a street gets all the colours)
+    fronts
+        .step_by(3)
+        .enumerate()
+        .map(|(i, p)| {
+            // the row's fronts stand half a unit from the middle of the road before them
+            let road = (p.pos.z / PITCH_Z).round() * PITCH_Z;
+            let side = (p.pos.z - road).signum();
+            let up = 1.05 + 0.1 * (i % 3) as f32;
+            (Vec3::new(p.pos.x + 0.36, up, road + side * (0.54 - 0.5 * SIGN.z)), (i + i / colours) % colours)
+        })
+        .collect()
+}
+
+/// A closed box of size `s` about the origin: positions, normals, indices.
+fn board(s: Vec3) -> (Vec<Vec3>, Vec<Vec3>, Vec<u16>) {
+    let (mut pos, mut nrm, mut idx) = (vec![], vec![], vec![]);
+    for a in 0..3 {
+        for side in [-1.0f32, 1.0] {
+            let mut e = [Vec3::ZERO; 3];
+            for (k, e) in e.iter_mut().enumerate() {
+                e[(a + k) % 3] = 0.5 * s[(a + k) % 3];
+            }
+            let (n, u, v) = (e[0] * side, e[1] * side, e[2]);
+            let k = pos.len() as u16;
+            pos.extend([n - u - v, n + u - v, n + u + v, n - u + v]);
+            nrm.extend([n.normalize(); 4]);
+            idx.extend([k, k + 1, k + 2, k, k + 2, k + 3]);
+        }
+    }
+    (pos, nrm, idx)
+}
+
 /// A colour map with some of its swatches painted anew; a gradient keeps its shape.
 fn repaint(png: &[u8], paint: &[Swatch]) -> Vec<u8> {
     let mut img = image::load_from_memory_with_format(png, image::ImageFormat::Png).unwrap_or_else(|e| panic!("{KIT}: {e}")).to_rgba8();
@@ -255,7 +331,7 @@ fn repaint(png: &[u8], paint: &[Swatch]) -> Vec<u8> {
 }
 
 /// A camera's node rotation: its -z along `fw`, its +y up.
-fn look(fw: Vec3) -> Quat {
+fn aim(fw: Vec3) -> Quat {
     let f = fw.normalize();
     let r = f.cross(Vec3::Y).normalize();
     Quat::from_mat3(&Mat3::from_cols(r, r.cross(f), -f))
@@ -282,14 +358,15 @@ const SKY_SUN: f32 = 214.2;
 
 /// Write the city's glb (the kit's, with its nodes, cameras, sun and sky) where `read` finds it (assets.rs
 /// `provide`), and return its glTF scene spec.
-pub fn generate(seed: u64, size: u32) -> &'static str {
+pub fn generate(key: &str) -> &'static str {
+    let ((look, _), (seed, size)) = (look_of(key).unwrap(), params(key).unwrap());
     let t0 = bevy::platform::time::Instant::now();
     let kit = crate::assets::read(&crate::assets::file(KIT)).unwrap_or_else(|e| panic!("{e}"));
     let glb = gltf::binary::Glb::from_slice(&kit).unwrap_or_else(|e| panic!("{KIT}: {e}"));
     let mut doc: serde_json::Value = serde_json::from_slice(&glb.json).unwrap_or_else(|e| panic!("{KIT}: {e}"));
     let meshes: std::collections::HashMap<String, usize> =
         doc["meshes"].as_array().into_iter().flatten().enumerate().filter_map(|(i, m)| Some((m["name"].as_str()?.to_string(), i))).collect();
-    // the kit's buffer, and after it the painted colour maps
+    // the kit's buffer, and after it the painted colour maps and the signs' board
     let mut bin = glb.bin.clone().unwrap_or_default().into_owned();
     let mut view = |doc: &mut serde_json::Value, bytes: &[u8]| {
         bin.resize(bin.len().next_multiple_of(4), 0);
@@ -310,10 +387,10 @@ pub fn generate(seed: u64, size: u32) -> &'static str {
     let mut nodes = vec![];
     let cams = cameras();
     for (name, eye, target) in cams {
-        nodes.push(serde_json::json!({"name": name, "camera": 0, "translation": v3(eye), "rotation": q4(look(target - eye))}));
+        nodes.push(serde_json::json!({"name": name, "camera": 0, "translation": v3(eye), "rotation": q4(aim(target - eye))}));
     }
-    let (sun, colour, power) = (SUN.0.normalize(), SUN.1, SUN.2);
-    let sky_turn = sun.z.atan2(sun.x).to_degrees() - SKY_SUN;
+    let (sun, colour, power) = (look.sun.normalize(), look.sun_col, look.sun_power);
+    let sky_map = look.clouds.then(|| serde_json::json!({"map": SKY_MAP, "turn": sun.z.atan2(sun.x).to_degrees() - SKY_SUN}));
     nodes.push(serde_json::json!({"name": "sun", "rotation": q4(Quat::from_rotation_arc(Vec3::Z, sun)), "extensions": {"KHR_lights_punctual": {"light": 0}}}));
     let pieces = layout(seed, size);
     for p in &pieces {
@@ -322,27 +399,50 @@ pub fn generate(seed: u64, size: u32) -> &'static str {
             "name": p.mesh, "mesh": m, "translation": v3(p.pos * UNIT), "rotation": q4(Quat::from_rotation_y(p.turn)), "scale": v3(p.scale * UNIT),
         }));
     }
+    if !look.signs.is_empty() {
+        let (pos, nrm, idx) = board(SIGN);
+        let bytes = |v: &[Vec3]| v.iter().flat_map(|p| p.to_array()).flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+        let views = [bytes(&pos), bytes(&nrm), idx.iter().flat_map(|i| i.to_le_bytes()).collect()].map(|b| view(&mut doc, &b));
+        let accs = doc["accessors"].as_array_mut().unwrap();
+        let a = accs.len();
+        accs.push(serde_json::json!({"bufferView": views[0], "componentType": 5126, "count": pos.len(), "type": "VEC3", "min": v3(-0.5 * SIGN), "max": v3(0.5 * SIGN)}));
+        accs.push(serde_json::json!({"bufferView": views[1], "componentType": 5126, "count": nrm.len(), "type": "VEC3"}));
+        accs.push(serde_json::json!({"bufferView": views[2], "componentType": 5123, "count": idx.len(), "type": "SCALAR"}));
+        let first = doc["meshes"].as_array().unwrap().len();
+        for (i, c) in look.signs.iter().enumerate() {
+            let mats = doc["materials"].as_array_mut().unwrap();
+            let most = c.iter().fold(0.0f32, |a, b| a.max(*b));
+            mats.push(serde_json::json!({
+                "name": format!("sign-{i}"), "pbrMetallicRoughness": {"baseColorFactor": [0.05, 0.05, 0.05, 1.0], "metallicFactor": 0.0},
+                "emissiveFactor": c.map(|x| x / most), "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": most}},
+            }));
+            let m = mats.len() - 1;
+            doc["meshes"].as_array_mut().unwrap().push(serde_json::json!({"name": format!("sign/{i}"), "primitives": [{"attributes": {"POSITION": a, "NORMAL": a + 1}, "indices": a + 2, "material": m}]}));
+        }
+        for (at, c) in signs(&pieces, look.signs.len()) {
+            nodes.push(serde_json::json!({"name": "sign", "mesh": first + c, "translation": v3(at * UNIT), "scale": v3(Vec3::splat(UNIT))}));
+        }
+    }
     // the benchmark flies from the street up the avenue to the overview
     let bench: Vec<serde_json::Value> = [1, 2, 0].map(|i| cams[i]).iter().map(|(_, e, t)| serde_json::json!([e.x, e.y, e.z, t.x, t.y, t.z])).collect();
     doc["cameras"] = serde_json::json!([{"type": "perspective", "perspective": {"yfov": 60f32.to_radians(), "znear": 0.05, "zfar": 3000.0, "aspectRatio": 1.6}}]);
     doc["extensions"]["KHR_lights_punctual"] = serde_json::json!({"lights": [{"type": "directional", "color": colour, "intensity": power}]});
     let used = doc["extensionsUsed"].as_array().cloned().unwrap_or_default();
-    if !used.iter().any(|e| e == "KHR_lights_punctual") {
-        doc["extensionsUsed"] = serde_json::Value::Array([used, vec!["KHR_lights_punctual".into()]].concat());
-    }
+    let ours = ["KHR_lights_punctual", "KHR_materials_emissive_strength"].map(serde_json::Value::from);
+    doc["extensionsUsed"] = serde_json::Value::Array([ours.iter().filter(|e| !used.contains(e)).cloned().collect(), used.clone()].concat());
     let n = nodes.len();
     doc["nodes"] = serde_json::Value::Array(nodes);
     doc["scene"] = 0.into();
     doc["scenes"] = serde_json::json!([{
         "name": format!("{KEY} {seed} {size}"),
         "nodes": (0..n).collect::<Vec<_>>(),
-        "extras": {"sky": SKY, "environment": {"map": SKY_MAP, "turn": sky_turn}, "exposure": EXPOSURE, "probe_spacing": PROBE_SPACING, "bench": bench},
+        "extras": {"sky": look.sky, "environment": sky_map, "exposure": look.exposure, "probe_spacing": PROBE_SPACING, "bench": bench},
     }]);
     bin.resize(bin.len().next_multiple_of(4), 0);
     doc["buffers"][0]["byteLength"] = bin.len().into();
     let json = serde_json::to_vec(&doc).unwrap();
     let bytes = gltf::binary::Glb { header: glb.header, json: json.into(), bin: Some(bin.into()) }.to_vec().unwrap_or_else(|e| panic!("{KEY}: {e}"));
-    let spec = format!("assets/scenes/{KEY}-{seed}-{size}.glb");
+    let spec = format!("assets/scenes/{KEY}{}-{seed}-{size}.glb", look.name);
     crate::assets::provide(&crate::assets::file(&spec), bytes);
     println!("{KEY}: seed {seed}, size {size}: {} pieces, {:.0} ms", pieces.len(), t0.elapsed().as_secs_f64() * 1e3);
     Box::leak(spec.into_boxed_str())
@@ -404,6 +504,16 @@ mod tests {
         }
     }
 
+    /// The signs' board faces outwards.
+    #[test]
+    fn board_faces_out() {
+        let (pos, nrm, idx) = board(SIGN);
+        for t in idx.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| pos[t[k] as usize]);
+            assert!((b - a).cross(c - a).dot(nrm[t[0] as usize]) > 0.0 && a.dot(nrm[t[0] as usize]) > 0.0);
+        }
+    }
+
     #[test]
     fn params_of_keys() {
         assert_eq!(params("bevy-city"), Some((SEED, SIZE)));
@@ -412,5 +522,8 @@ mod tests {
         assert_eq!(params("bevy-city:x"), None);
         assert_eq!(params("bevy-city:1:0"), None);
         assert_eq!(params("city"), None);
+        assert_eq!(params("bevy-city-dusk"), Some((SEED, SIZE)));
+        assert_eq!(params("bevy-city-dusk:7:4"), Some((7, 4)));
+        assert_eq!(params("bevy-city-dawn"), None);
     }
 }

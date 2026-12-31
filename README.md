@@ -409,7 +409,7 @@ the glTF scene `<name>` (the dioramas' `night`), and the plain path its default 
   gathers the pieces, unchanged, into `assets/scenes/kenney-city-kit.glb` (a mesh per piece and texture); the
   generator (`src/scenes/kit_city.rs`) places them as glTF nodes, and each piece's field, baked once by
   `--bake-fields`, serves every seed and size. Camera presets `overview` (Bevy's starting view), `street` and
-  `avenue`.
+  `avenue`. `bevy-city-dusk` is the same city at dusk: the last sun on the upper floors, the streets lit by large signs.
 - **zoo**: a hall of numbered test stations, one lighting case each, after Unreal's Content Examples maps. Thirteen
   4 × 4 × 3.5 m bays open onto a 30 m hall through door-sized portals, alternating sides and staggered, so their
   lights stay apart; each has a placard and a floor number. Camera presets: `0-hall`, one per station named by its

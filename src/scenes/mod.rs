@@ -233,6 +233,7 @@ pub const SCENES: &[(&str, &str, &str)] = &[
     ("tokyo-night", "Littlest Tokyo at night (lamps, shop lights, lanterns)", "assets/scenes/tokyo.glb#night"),
     ("picapica", "PICA PICA (diorama by SEED)", "assets/scenes/picapica.glb"),
     (kit_city::KEY, "Bevy city (procedural, Kenney kits)", kit_city::KIT),
+    ("bevy-city-dusk", "Bevy city at dusk (lit signs)", kit_city::KIT),
 ];
 
 /// A glTF scene spec, `<file>.glb` or `<file>.glb#<name>`: the file, and the name of the glTF scene in it (None: the
@@ -266,7 +267,7 @@ pub fn find(key: &str) -> Option<Scene> {
     }
     let mut s = match kit_city::params(key) {
         Some((seed, size)) => {
-            let mut s = gltf_scene::scene(kit_city::generate(seed, size));
+            let mut s = gltf_scene::scene(kit_city::generate(key));
             s.key = Box::leak(key.to_string().into_boxed_str());
             s.name = Box::leak(format!("Bevy city (seed {seed}, {size} x {size} blocks)").into_boxed_str());
             s
