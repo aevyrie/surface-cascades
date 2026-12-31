@@ -1,6 +1,6 @@
 //! A scene's sky map: the light that comes from beyond the scene, by direction (common.wgsl `sky_light`). A photograph of
 //! a sky, equirectangular with straight up in its first row, whose 8 bits hold light in even steps (tools/sky_map.py makes
-//! it: the sun taken out, a plain ground below the horizon, its strength 1). A glTF scene names one in its extras:
+//! it: the sun taken out, haze below the horizon, its strength 1). A glTF scene names one in its extras:
 //! `{"sky": [r, g, b], "environment": {"map": "assets/...jpg", "turn": degrees, "background": [r, g, b]}}`
 //! (gltf_scene.rs). The map's light is multiplied by `sky`: the radiance of the uniform sky that would light an upward face
 //! as much. `turn` turns the map about the vertical axis, toward a scene's sun (from +x toward +z).
@@ -161,7 +161,7 @@ mod tests {
         }
     }
 
-    /// The map lights an upward face with 1, a downward one with little, and holds no sun.
+    /// The map lights an upward face with 1, a downward one with less, and holds no sun.
     #[test]
     fn map_lights_an_upward_face_with_one() {
         let jpg = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/scenes/sky/kloofendal-partly-cloudy.jpg")).unwrap();
@@ -182,6 +182,6 @@ mod tests {
             }
         }
         let (up, down) = (up / std::f32::consts::PI, down / std::f32::consts::PI);
-        assert!((up - 1.0).abs() < 0.03 && down < 0.25, "up {up}, down {down}");
+        assert!((up - 1.0).abs() < 0.03 && down < 0.8, "up {up}, down {down}");
     }
 }

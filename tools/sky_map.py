@@ -5,8 +5,8 @@ middle of the picture's rows, RLE), as src/sky.rs reads it.
 
 - The sun is left out, since a scene's own sun gives its light: brighter than SUN times the light of a uniform sky that
   lights an upward face as much, a pixel is dimmed to that.
-- Below the horizon lies a plain ground, GROUND times the light of that uniform sky, faded in over FADE degrees: a photograph's
-  lower half would light surfaces from below and show under a scene's edge.
+- Below the horizon lies haze: the horizon's own colours, softer the lower, which over FADE degrees become an even HAZE
+  times their mean. What a scene's edge shows there has no ground's detail and no line at the horizon.
 - The light is divided by that uniform sky's (its luminance), so a map's strength is the scene's `sky`.
 - 8 bits hold the light L (0 to RANGE) as v = log(1 + (K - 1) L / RANGE) / log K, whose steps are even fractions of it.
 
@@ -19,8 +19,8 @@ from PIL import Image
 
 RANGE, K = 16.0, 256.0     # = src/sky.rs
 SUN = 12.0
-GROUND = (.2, .19, .18)
-FADE = 6.0
+HAZE = .7
+FADE = 30.0
 
 
 def read_hdr(path):
@@ -71,11 +71,17 @@ for _ in range(8):   # (the limit is a share of the light that is left)
     y = lum(a)
     a = a * np.minimum(1, SUN * lum(up_light(a)) / np.maximum(y, 1e-9))[..., None]
 a /= lum(up_light(a))
-t = np.clip(-np.degrees(el) / FADE, 0, 1)
-t = (t * t * (3 - 2 * t))[:, None, None]
-edge = a[(el > 0).sum() - 1].mean(0)      # the horizon's mean, so that nothing of the mirrored clouds shows
-low = (el < 0)[:, None, None]
-a = np.where(low, edge * (1 - t) + np.array(GROUND) * t, a)
+# below the horizon: its own colour, smoothed along it the wider the lower, and on to an even haze
+rim = a[(el > 0).sum() - 3:(el > 0).sum()].mean(0)
+F = np.fft.rfft(rim, axis=0)
+k = np.arange(len(F))[:, None]
+haze = rim.mean(0) * HAZE
+for y in np.flatnonzero(el < 0):
+    d = -np.degrees(el[y])
+    soft = np.fft.irfft(F * np.exp(-.5 * (k * np.radians(d * 2)) ** 2), w, axis=0)
+    t = min(d / FADE, 1)
+    t = t * t * (3 - 2 * t)
+    a[y] = np.maximum(soft * (1 - t) + haze * t, 0)
 report("float", a)
 v = np.log1p((K - 1) * np.minimum(a, RANGE) / RANGE) / np.log(K)
 Image.fromarray((v * 255 + .5).astype(np.uint8)).save(sys.argv[2], quality=92, subsampling=0, optimize=True)
