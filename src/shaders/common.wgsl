@@ -44,10 +44,8 @@ struct Frame {
   num_rects: vec4u,                     // x = rectangle lights; y-w: dynamic lights (solver.rs vis_stamps)
   sun_ext: vec4f,                       // x = tan of the sun's angular radius (its soft-shadow cone)
   static_lights: vec4u,                 // x = 1 if a static surface can be a direct light (solver.rs static_lights), y = the frame the moving geometry last changed (vis_stamps), z = 1 if it moves other than as the mesh movers su.mv lists
-  // rectangle lights: per light corner, e1, e2 (emitting toward e1 × e2), radiance (its w = frame the rectangle last
-  // moved). Last, and only the scene's tier of them (SCENE_RECTS): the uniform holds MAX_RECTS, and a scene with
-  // fewer rect lights reads a smaller uniform.
-  rects: array<vec4f, 4u * SCENE_RECTS>,
+  // rectangle lights: per light corner, e1, e2 (emitting toward e1 × e2), radiance (its w = frame the rectangle last moved)
+  rects: array<vec4f, 4u * MAX_RECTS>,
 }
 
 // coat: how much clear coat lies over the rest (glTF KHR_materials_clearcoat), coat_rough its roughness

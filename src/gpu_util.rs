@@ -45,7 +45,7 @@ pub struct FrameUniform {
     /// x = Solver::static_lights, y = the frame the moving geometry last changed, z = whether it moves other than
     /// as the mesh movers (Solver::vis_stamps), w = FrameState::now (f32 bits)
     pub static_lights: [u32; 4],
-    /// rectangle lights: per light (corner, e1, e2, radiance); last (the shaders declare the scene's tier of them)
+    /// rectangle lights: per light (corner, e1, e2, radiance)
     pub rects: [[f32; 4]; 4 * crate::scenes::MAX_RECTS],
 }
 
