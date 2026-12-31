@@ -405,9 +405,9 @@ another solid, the gap between the two is narrower than the offset (half a voxel
 resolve the light in it: E is scaled by 1 − o·min(d / b, 1), with d the point's depth in the solid, b the offset and o =
 max(−∇d·n, 0) how squarely the solid faces the surface. So it falls to 0 where the two touch, and a wall beside the
 surface (o = 0) leaves it as it is. The solver traces [0, start) for coarse probes too (Coarse probes' near fields, below). The rays run
-before the view pass, from this frame's G-buffer, at a fixed number of points per frame whatever the resolution and
-whatever moves (setting `contactDetail`; high, the default: 256,000; medium: 113,800): the pixels of a grid of stride
-s = max(2, √(pixels / points)), and nothing in it changes from frame to
+before the view pass, from this frame's G-buffer, whatever moves, at the pixels of a grid of stride
+s = c·max(2, √(pixels / 256,000)) (c, setting `contactDetail`: high, the default, 1; medium 1.5), so at no more than a
+fixed number of points per frame whatever the resolution. Nothing in it changes from frame to
 frame, so a still view's contact term is the same every frame. The points repeat 9 ray patterns over 3×3 tiles, together a
 stratified set of 9 times the rays. Each point reads the level-k probes (U and the L_k its hits remove) not at its own
 place but up to half a cell away along the surface, each pattern at its own offset, or as far as a ray along the surface

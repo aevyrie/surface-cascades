@@ -397,7 +397,7 @@ impl ViewPasses {
         self.orb.prepare(uploads, f, jit);
         let u = ViewU {
             near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), 0],
-            near_dist: { let (s, g) = near_grid(f.res, f.near_points); [f.near_dist, s, g[0] as f32, g[1] as f32] },
+            near_dist: { let (s, g) = near_grid(f.res, f.near_detail); [f.near_dist, s, g[0] as f32, g[1] as f32] },
             jit: [jit.x, jit.y, taa as u32 as f32, 0.0],
             dl: { let q = self.shadow_q(f); [q.1, q.0 as f32, self.tile_stride(f) as f32, q.2 as f32] },
         };
@@ -412,7 +412,7 @@ impl ViewPasses {
             uploads.write_buffer(u, 12, bytemuck::bytes_of(&heat)); // OvUniform._p[1]
         }
         // the hits' shading (hit_shade.wgsl HitU, its kinds as hit.wgsl's)
-        let (_, g) = near_grid(f.res, f.near_points);
+        let (_, g) = near_grid(f.res, f.near_detail);
         let near = [2 + g[0] * g[1] * u.near[1], 0, 0, 0, 1, 2 * f.res.x * f.res.y, near_hits(u.near[1]), 0];
         uploads.write_buffer(&self.near_hit_u, 0, bytemuck::cast_slice(&near));
         let lobe = [2 + 2 * lobe_points(f.res), 0, 0, 0, 2, spec_at(f.res) as u32, LOBE_HITS, 0];
@@ -472,7 +472,7 @@ impl ViewPasses {
     pub fn set_target(&mut self, device: &wgpu::Device, solver: &Solver, id: AssetId<Image>, view: &wgpu::TextureView, f: &FrameState) {
         let res = f.res;
         self.select_reference(device, solver, f);
-        let (_, g) = near_grid(res, f.near_points);
+        let (_, g) = near_grid(res, f.near_detail);
         let lobes = lobe_points(res) as u64;
         let (rays, pts) = (f.near_rays.clamp(1, 16), g[0] as u64 * g[1] as u64);
         let hits = ((pts * near_hits(rays) as u64).max(lobes * LOBE_HITS as u64), (pts * (rays as u64 + 1)).max(lobes * 4) + 9);
@@ -651,7 +651,7 @@ impl ViewPasses {
             if f.near == 1 {
                 let Some([near, glow, filter]) = self.near_pipe.get(&(f.primary, b)) else { return };
                 let (Some(near), Some(glow), Some(filter)) = (near.get(), glow.get(), filter.get()) else { return };
-                let (_, g) = near_grid(t.res, f.near_points);
+                let (_, g) = near_grid(t.res, f.near_detail);
                 let points = points_list(g[0] * g[1] * f.near_rays.clamp(1, 16));
                 for at in [0, points] {
                     enc.clear_buffer(&t.lists, at, Some(8));
@@ -845,8 +845,8 @@ pub struct Controls {
     /// near-field mode (0 probes, 1 pixel trace, 2 SDF AO) and rays per pixel
     pub near: u32,
     pub near_rays: u32,
-    /// the near trace's points per frame (setting contactDetail: CONTACT_DETAIL)
-    pub near_points: u32,
+    /// how far the near trace's points lie apart (setting contactDetail: CONTACT_DETAIL)
+    pub near_detail: f32,
     /// master temporal switch (UI: Temporal reuse, key T): off = no cascade blend, every frame from scratch
     pub history: bool,
     /// primary visibility: 0 exact (or raster for mesh scenes), 1 sdf
@@ -936,13 +936,16 @@ fn shadow_quality(v: &str) -> Option<(u32, f32, u32, u32)> {
     named.or_else(|| v.parse().ok().filter(|s| (1..=8).contains(s)).map(|s| (s, SHADOW_QUALITY[0].2, u32::MAX, if s < 4 { 32 } else { DL_MOST })))
 }
 
-/// Contact detail (setting contactDetail; the first is the default): (name, the near trace's points per frame). Fewer
-/// points widen the filter that spreads them over the pixels: softer contact shadows, at the same rays per pixel.
-pub const CONTACT_DETAIL: [(&str, u32); 2] = [("high", 256_000), ("medium", 113_800)];
-/// The near trace's grid (view.wgsl near_main) at a resolution for a budget of points: its stride in pixels, at least 2
-/// (a sixteenth's multiple), and its columns and rows.
-fn near_grid(res: UVec2, points: u32) -> (f32, [u32; 2]) {
-    let s = ((res.x as f32 * res.y as f32 / points as f32).sqrt() * 16.0).ceil().max(32.0) / 16.0;
+/// Most points per frame of the near trace at contact detail 1.
+const NEAR_POINTS: f32 = 256_000.0;
+/// Contact detail (setting contactDetail; the first is the default): (name, how much wider than at the first the near trace's
+/// points lie apart). Fewer points widen the filter that spreads them over the pixels: softer contact shadows, at the same rays
+/// per point.
+pub const CONTACT_DETAIL: [(&str, f32); 2] = [("high", 1.0), ("medium", 1.5)];
+/// The near trace's grid (view.wgsl near_main) at a resolution and contact detail: its stride in pixels (a sixteenth's
+/// multiple), at contact detail 1 at least 2, and its columns and rows.
+fn near_grid(res: UVec2, detail: f32) -> (f32, [u32; 2]) {
+    let s = (((res.x as f32 * res.y as f32 / NEAR_POINTS).sqrt().max(2.0) * detail) * 16.0).ceil() / 16.0;
     (s, [(res.x as f32 / s).ceil() as u32, (res.y as f32 / s).ceil() as u32])
 }
 
@@ -994,7 +997,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, lit:
         "rooms": crate::scenes::camera_presets().iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "skip": SKIP.iter().enumerate().filter(|(i, _)| c.skip >> i & 1 != 0).map(|(_, n)| *n).collect::<Vec<_>>().join("."), "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "taaShow": c.taa_show, "rainbow": c.rainbow(), "fullRes": c.full_res, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "motionBlur": c.motion_blur, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_points).map_or("", |q| q.0), "history": c.history,
+            "direct": c.direct, "skip": SKIP.iter().enumerate().filter(|(i, _)| c.skip >> i & 1 != 0).map(|(_, n)| *n).collect::<Vec<_>>().join("."), "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "taaShow": c.taa_show, "rainbow": c.rainbow(), "fullRes": c.full_res, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "motionBlur": c.motion_blur, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_detail).map_or("", |q| q.0), "history": c.history,
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodVis": c.lod_vis,
             "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "clipMB": c.clip_mb.map_or("auto".into(), |x| x.to_string()),
@@ -1045,7 +1048,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "rainbow" => c.rainbow = Some(b()),
         "near" => match u() { Some(x) if x <= 2 => c.near = x, _ => return false },
         "nearRays" | "near-rays" => match u() { Some(x) => c.near_rays = x.clamp(1, 16), None => return false },
-        "contactDetail" | "contact-detail" => match CONTACT_DETAIL.iter().find(|q| q.0 == v) { Some(q) => c.near_points = q.1, None => return false },
+        "contactDetail" | "contact-detail" => match CONTACT_DETAIL.iter().find(|q| q.0 == v) { Some(q) => c.near_detail = q.1, None => return false },
         "history" => c.history = b(),
         // furnace (scenes/furnace.rs): surface albedo (emission follows, so the exact radiance stays 2)
         "furnaceAlbedo" | "furnace-albedo" => match f() { Some(x) => crate::scenes::furnace::set_albedo(x), None => return false },
@@ -1492,7 +1495,7 @@ impl Controls {
             refl: if o.no_refl { 0 } else { 2 },
             near: o.near.unwrap_or(1),
             near_rays: o.near_rays.unwrap_or(4),
-            near_points: CONTACT_DETAIL[0].1,
+            near_detail: CONTACT_DETAIL[0].1,
             history: true,
             primary_sdf: o.primary_sdf,
             lod: o.lod.unwrap_or(true),
@@ -1982,7 +1985,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.refl = c.refl;
     f.near = c.near;
     f.near_rays = c.near_rays;
-    f.near_points = c.near_points;
+    f.near_detail = c.near_detail;
     f.near_dist = 1.0;
     f.near_lv = 1;
     f.primary = c.primary(&cfg);

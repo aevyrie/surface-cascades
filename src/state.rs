@@ -62,8 +62,8 @@ pub struct FrameState {
     /// near-field diffuse ("cascade -1"): 0 probes only, 1 per-pixel trace, 2 SDF AO × probes
     pub near: u32,
     pub near_rays: u32,
-    /// the near trace's points per frame (setting contactDetail, viewer.rs CONTACT_DETAIL)
-    pub near_points: u32,
+    /// how far the near trace's points lie apart (setting contactDetail, viewer.rs CONTACT_DETAIL)
+    pub near_detail: f32,
     pub near_dist: f32,
     pub near_lv: u32,
     /// primary visibility: 0 exact scene_static ∪ scene_dynamic, 1 SDF provider trace, 2 mesh raster G-buffer
