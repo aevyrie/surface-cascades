@@ -139,8 +139,12 @@ const say = (s, copy) => {
   box.append(b);
 };
 document.body.append(box); say('waiting for the scene...');
+// the screen stays on while this runs; the browser lets go of the lock when the page is hidden, and may refuse it (battery saver)
+let running = true;
+const awake = () => running && document.visibilityState === 'visible' && navigator.wakeLock?.request('screen').then(l => { if (running) lock = l; else l.release(); }, () => {});
+let lock; document.addEventListener('visibilitychange', awake); awake();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 (async () => {
   while (!window.rc?.lit()) await sleep(300);
-  const text = await (COST ? costs : hitches)(); say(text, text);
+  const text = await (COST ? costs : hitches)(); say(text, text); running = false; lock?.release();
 })();
