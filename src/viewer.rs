@@ -173,7 +173,7 @@ pub struct ViewPasses {
     /// temporal antialiasing of the view pass's samples
     taa: crate::taa::Taa,
     motion_blur: crate::motion_blur::MotionBlur,
-    /// the glowing ball
+    /// the glowing balls
     orb: crate::orb::OrbPass,
     /// `--vskip count`: the output holds raw shadow-march counters, which the glare pass would overwrite
     sh_count: bool,
@@ -382,7 +382,7 @@ impl ViewPasses {
         // motion blur: of the image TAA resolves, in frames where something moves (the reference views stay as they are)
         let blur = taa && f.motion_blur && f.view == 0 && self.motion_blur.ready();
         self.taa.set_blur(device, self.motion_blur.fit(device, blur));
-        let moves = f.primary == 2 && (f.orb.is_some() || self.raster.as_ref().is_some_and(|r| r.moves(&f.scene_time())));
+        let moves = f.primary == 2 && (f.orbs[0].is_some() || self.raster.as_ref().is_some_and(|r| r.moves(&f.scene_time())));
         let jit = self.taa.prepare(uploads, f, self.frame_no, taa, glare, keep, blur && self.motion_blur.blurs(f, moves));
         self.motion_blur.prepare(uploads, f, blur, moves, jit);
         self.orb.prepare(uploads, f, jit);
@@ -871,8 +871,8 @@ pub struct Controls {
     /// the moving eye's velocity (`ease_move`)
     moving: Vec3,
     drag: Option<Vec2>,
-    /// the glowing ball in flight, and how many were shot
-    orb: Option<crate::orb::Orb>,
+    /// the glowing balls in flight, oldest first, and how many were shot
+    orbs: Vec<crate::orb::Orb>,
     shots: u32,
     /// how often the camera was put elsewhere at once (FrameState::cuts)
     cuts: u32,
@@ -1498,7 +1498,7 @@ impl Controls {
             turning: Vec2::ZERO,
             moving: Vec3::ZERO,
             drag: None,
-            orb: None,
+            orbs: vec![],
             shots: 0,
             cuts: 0,
             last_time: 0.0,
@@ -1648,11 +1648,14 @@ impl Controls {
         }
     }
 
-    /// Shoots a glowing ball along the view, in place of the one in flight.
+    /// Shoots a glowing ball along the view, in place of the oldest if there are MAX_ORBS.
     fn shoot(&mut self, cfg: &ViewerConfig) {
         let (eye, _, up, fw) = self.basis();
         self.shots = self.shots.wrapping_add(1);
-        self.orb = Some(crate::orb::Orb::shoot(self.shots, eye, fw, up, cfg.exposure));
+        if self.orbs.len() >= crate::orb::MAX_ORBS {
+            self.orbs.remove(0);
+        }
+        self.orbs.push(crate::orb::Orb::shoot(self.shots, eye, fw, up, cfg.exposure));
     }
 
     /// The eye's velocity this frame, on its way to `v`; at rest once it is a thousandth of `full`.
@@ -1668,13 +1671,15 @@ const WALK_SPEED: f32 = 1.8;
 /// The captured mouse's turn (radians per pixel moved).
 const MOUSE_TURN: f32 = 0.0025;
 
-/// The glowing ball's next stretch.
+/// The glowing balls' next stretch.
 fn fly_orb(mut c: ResMut<Controls>, time: Res<Time>) {
-    let Some(o) = c.orb else { return };
+    if c.orbs.is_empty() {
+        return;
+    }
     // (scripted runs: a fixed frame rate)
     let dt = if crate::render::HEADLESS.load(std::sync::atomic::Ordering::Relaxed) { 1.0 / 60.0 } else { time.delta_secs().min(0.1) };
     let field = crate::walk::FIELD.lock().unwrap().clone();
-    c.orb = o.step(field.as_deref(), dt);
+    c.orbs = c.orbs.iter().filter_map(|o| o.step(field.as_deref(), dt)).collect();
 }
 
 fn orbit(
@@ -1864,7 +1869,7 @@ fn resize_output(
 /// Once the animation has posed this update's frame (gltf_anim.rs): the scene's uniforms (lights on movers included)
 /// from the frame's time and mover poses, and an animated glTF camera's view when its preset is the current one
 /// (unless the benchmark path drives the camera).
-fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>, mut slot: Local<Option<(u32, usize)>>, mut steps: Local<crate::state::Steps>, mut jumps: Local<u32>) {
+fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>, mut slots: Local<crate::orb::Slots>, mut steps: Local<crate::state::Steps>, mut jumps: Local<u32>) {
     let mut f = shared.0.lock().unwrap();
     f.scene = (cfg.scene_bind)(&f.scene_time());
     // the animated camera's preset is the current one
@@ -1876,10 +1881,8 @@ fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<
         }
     }
     f.cuts = f.cuts.wrapping_add(*jumps);
-    if let Some(o) = f.orb {
-        let eye = f.eye;
-        crate::orb::light(&mut f.scene.lights.spheres, &o, eye, &mut slot);
-    }
+    let (orbs, eye) = (f.orbs, f.eye);
+    slots.light(&mut f.scene.lights.spheres, &orbs, eye);
 }
 
 /// Seconds the rainbow wall takes for all the hues.
@@ -1936,7 +1939,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.taa = c.taa;
     f.motion_blur = c.motion_blur;
     f.cuts = c.cuts;
-    f.orb = c.orb.map(|o| o.shown());
+    f.orbs = std::array::from_fn(|i| c.orbs.get(i).map(|o| o.shown()));
     f.taa_show = c.taa_show;
     f.paint = crate::scenes::gltf_scene::rainbow_wall().filter(|_| c.rainbow()).map(|id| {
         let hue = rainbow(time_ms / 1e3 / RAINBOW_S);

@@ -43,8 +43,8 @@ pub struct FrameState {
     /// counts the camera's jumps (to a preset, back to its start, where its clip starts over): the frames on both sides
     /// of one share no motion
     pub cuts: u32,
-    /// the glowing ball in flight (orb.rs)
-    pub orb: Option<crate::orb::Shown>,
+    /// the glowing balls in flight (orb.rs)
+    pub orbs: crate::orb::Shot,
     /// what it did with each pixel's history, as colours (taa.wgsl)
     pub taa_show: bool,
     /// a material painted anew: its row in the scene's table, its albedo and the light it gives off (setting `rainbow`)

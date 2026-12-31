@@ -677,12 +677,12 @@ the fastest motion nearby and along its own, weighting each sample by whether it
 the two is in front; the result is averaged along the blur and laid over the full image, whose still pixels keep their
 detail. The sample pattern is the same in every frame.
 
-**Shot ball** (`orb.rs`, `orb.wgsl`): a glowing ball shot from the camera falls, bounces off the scene's static
-distance field and is gone after 5 s. It is one more sphere light of the frame, lit and shadowed as the others: in a
-free slot, or, where all are taken, for its whole flight in that of the light that gives least at the eye when it is
-shot (which gives no direct light meanwhile). A pass draws the ball over the view pass's samples where the G-buffer has
-nothing in front of it, and writes its motion. Reflections don't show it, it throws no shadow and it passes through
-moving objects.
+**Shot balls** (`orb.rs`, `orb.wgsl`): a glowing ball shot from the camera falls, bounces off the scene's static
+distance field and is gone after 5 s; up to four fly at once, and another shot takes the place of the oldest. Each is
+one more sphere light of the frame, lit and shadowed as the others: in a free slot, or, where all are taken, for its
+whole flight in that of the light that gives least at the eye when it is shot (which gives no direct light meanwhile). A
+pass draws the balls over the view pass's samples where the G-buffer has nothing in front of them, and writes their
+motion. Reflections don't show them, they throw no shadow and they pass through each other and through moving objects.
 
 TAA is antialiasing only. The GI estimate feeds it already denoised and fixed in time: probes are per-pixel
 noise-free, and the near field is traced in fixed patterns, with its own reprojected

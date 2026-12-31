@@ -1,8 +1,8 @@
-//! A glowing ball shot from the camera (viewer.rs `Controls::shoot`). It falls, bounces off the scene's static distance
-//! field and is gone after LIFE seconds. In the frame it is one more sphere light (`light`), so what it lights and what
-//! throws shadows from it is as with the scene's own; `OrbPass` draws the ball itself (shaders/orb.wgsl) into the view
-//! pass's samples, with its motion for TAA and the motion blur. Reflections don't show it, and it passes through moving
-//! objects.
+//! Glowing balls shot from the camera (viewer.rs `Controls::shoot`), up to MAX_ORBS at a time. They fall, bounce off the
+//! scene's static distance field and are gone after LIFE seconds. In the frame each is one more sphere light (`Slots`), so
+//! what it lights and what throws shadows from it is as with the scene's own; `OrbPass` draws the balls themselves
+//! (shaders/orb.wgsl) into the view pass's samples, with their motion for TAA and the motion blur. Reflections don't show
+//! them, and they pass through each other and through moving objects.
 
 use crate::gpu_util::*;
 use crate::scenes::{SphereLight, MAX_LIGHTS};
@@ -10,6 +10,8 @@ use crate::snapper::SdfFn;
 use bevy::math::{UVec2, Vec2, Vec3};
 use bytemuck::{Pod, Zeroable};
 
+/// in flight at once: another shot takes the place of the oldest
+pub const MAX_ORBS: usize = 4;
 /// meters, seconds
 const RADIUS: f32 = 0.08;
 const LIFE: f32 = 5.0;
@@ -23,7 +25,7 @@ const SLIDE: f32 = 0.92;
 /// Its radiance in units of the scene's exposure: at 1 m, a surface of albedo 0.5 is about half as bright as white.
 const GLOW: Vec3 = Vec3::new(220.0, 130.0, 55.0);
 
-/// The ball in flight.
+/// A ball in flight.
 #[derive(Clone, Copy)]
 pub struct Orb {
     /// which shot it is
@@ -34,8 +36,11 @@ pub struct Orb {
     col: Vec3,
 }
 
-/// The ball as a frame shows it.
-#[derive(Clone, Copy)]
+/// The balls that a frame shows, oldest first.
+pub type Shot = [Option<Shown>; MAX_ORBS];
+
+/// A ball as a frame shows it.
+#[derive(Clone, Copy, Debug)]
 pub struct Shown {
     id: u32,
     pub light: SphereLight,
@@ -79,20 +84,30 @@ impl Orb {
     }
 }
 
-/// The ball among the frame's lights: in a slot of its own while one is free, else in that of the light that gives least
-/// at the eye when it is shot (`slot`: the shot, and the light's).
-pub fn light(spheres: &mut Vec<SphereLight>, orb: &Shown, eye: Vec3, slot: &mut Option<(u32, usize)>) {
-    if spheres.len() < MAX_LIGHTS {
-        spheres.push(orb.light);
-        return;
-    }
-    if slot.is_none_or(|s| s.0 != orb.id) {
-        let at_eye = |l: &SphereLight| l.col.dot(Vec3::new(0.2126, 0.7152, 0.0722)) * l.r * l.r / l.pos.distance_squared(eye).max(l.r * l.r).max(1e-6);
-        let least = (0..MAX_LIGHTS).min_by(|&a, &b| at_eye(&spheres[a]).total_cmp(&at_eye(&spheres[b])));
-        *slot = least.map(|i| (orb.id, i));
-    }
-    if let Some((_, i)) = *slot {
-        spheres[i] = orb.light;
+/// The balls among the frame's lights: each in a slot of its own while one is free, else for its whole flight in that of
+/// the light that gives least at the eye when it is shot.
+#[derive(Default)]
+pub struct Slots(Vec<(u32, usize)>);
+
+impl Slots {
+    pub fn light(&mut self, spheres: &mut Vec<SphereLight>, orbs: &Shot, eye: Vec3) {
+        let own = spheres.len().min(MAX_LIGHTS);
+        self.0.retain(|t| orbs.iter().flatten().any(|o| o.id == t.0));
+        // (a ball keeps the slot it took even once one is free: the light it stands for comes back when it is gone)
+        for o in orbs.iter().flatten() {
+            if let Some(t) = self.0.iter().find(|t| t.0 == o.id && t.1 < own) {
+                spheres[t.1] = o.light;
+            } else if spheres.len() < MAX_LIGHTS {
+                spheres.push(o.light);
+            } else {
+                let at_eye = |l: &SphereLight| l.col.dot(Vec3::new(0.2126, 0.7152, 0.0722)) * l.r * l.r / l.pos.distance_squared(eye).max(l.r * l.r).max(1e-6);
+                let free = (0..own).filter(|i| self.0.iter().all(|t| t.1 != *i));
+                if let Some(i) = free.min_by(|&a, &b| at_eye(&spheres[a]).total_cmp(&at_eye(&spheres[b]))) {
+                    self.0.push((o.id, i));
+                    spheres[i] = o.light;
+                }
+            }
+        }
     }
 }
 
@@ -111,16 +126,19 @@ struct OrbU {
     jit: [f32; 2],
 }
 
+/// between two balls' uniforms (WebGPU's least alignment of a dynamic offset)
+const STRIDE: usize = 256;
+
 pub struct OrbPass {
     l: wgpu::BindGroupLayout,
     pipe: Pipe<wgpu::RenderPipeline>,
     u: wgpu::Buffer,
     /// (the samples, the G-buffer's motion, its distances bound)
     target: Option<(wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>,
-    /// the last frame's camera, shot and place
-    last: Option<([[f32; 4]; 4], u32, Vec3)>,
-    /// the part of the image to draw this frame
-    at: Option<[u32; 4]>,
+    /// the last frame's camera, and the balls in it and where they were
+    last: Option<([[f32; 4]; 4], Vec<(u32, Vec3)>)>,
+    /// the parts of the image to draw this frame, farthest ball first
+    at: Vec<Option<[u32; 4]>>,
 }
 
 impl OrbPass {
@@ -130,7 +148,7 @@ impl OrbPass {
             device,
             "orb",
             &[
-                wgpu::BindGroupLayoutEntry { binding: 0, visibility, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(size_of::<OrbU>() as u64) }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 1, visibility, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
             ],
         );
@@ -148,7 +166,7 @@ impl OrbPass {
                 cache: None,
             })
         });
-        Self { l, pipe, u: uniform_init(device, "orb u", &OrbU::zeroed()), target: None, last: None, at: None }
+        Self { l, pipe, u: uniform_init(device, "orb u", &[[0u8; STRIDE]; MAX_ORBS]), target: None, last: None, at: vec![] }
     }
 
     /// Whether its pipeline has compiled; starts it if nothing has.
@@ -158,36 +176,43 @@ impl OrbPass {
 
     /// `raw`: the view pass's samples; `dist`, `motion`: the G-buffer's.
     pub fn set_target(&mut self, device: &wgpu::Device, raw: &wgpu::TextureView, dist: &wgpu::TextureView, motion: &wgpu::TextureView) {
-        let bg = bind_group(device, "orb", &self.l, &[self.u.as_entire_binding(), wgpu::BindingResource::TextureView(dist)]);
+        let bg = bind_group(device, "orb", &self.l, &[wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.u, offset: 0, size: wgpu::BufferSize::new(size_of::<OrbU>() as u64) }), wgpu::BindingResource::TextureView(dist)]);
         self.target = Some((raw.clone(), motion.clone(), bg));
     }
 
-    /// `jit`: the samples' offset from the pixel centres (taa.rs). Whether the ball is in this frame.
-    pub fn prepare(&mut self, uploads: &mut Uploads, f: &crate::state::FrameState, jit: Vec2) -> bool {
-        self.at = None;
-        // (the G-buffer tells what is in front of it)
-        let Some(o) = f.orb.filter(|_| f.primary == 2 && f.debug == 0 && f.view == 0) else {
+    /// `jit`: the samples' offset from the pixel centres (taa.rs).
+    pub fn prepare(&mut self, uploads: &mut Uploads, f: &crate::state::FrameState, jit: Vec2) {
+        self.at.clear();
+        // (the G-buffer tells what is in front of them)
+        let mut orbs: Vec<Shown> = f.orbs.iter().flatten().copied().filter(|_| f.primary == 2 && f.debug == 0 && f.view == 0).collect();
+        if orbs.is_empty() {
             self.last = None;
-            return false;
-        };
+            return;
+        }
+        orbs.sort_by(|a, b| b.light.pos.distance_squared(f.eye).total_cmp(&a.light.pos.distance_squared(f.eye)));
         let cam = [f.eye.extend(f.tan_h), f.rt.extend(0.0), f.up.extend(0.0), f.fw.extend(0.0)].map(|v| v.to_array());
-        let (prev, last) = self.last.replace((cam, o.id, o.light.pos)).filter(|l| l.1 == o.id).map_or((cam, o.light.pos), |l| (l.0, l.2));
-        self.at = bounds(o.light.pos, o.light.r, f);
-        let u = OrbU {
-            cam,
-            prev,
-            pos: o.light.pos.extend(o.light.r).to_array(),
-            last: last.extend(0.0).to_array(),
-            col: o.light.col.extend(0.0).to_array(),
-            res: f.res.as_vec2().to_array(),
-            jit: jit.to_array(),
-        };
-        uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&u));
-        true
+        let (prev, were) = self.last.replace((cam, orbs.iter().map(|o| (o.id, o.light.pos)).collect())).unwrap_or((cam, vec![]));
+        for (i, o) in orbs.iter().enumerate() {
+            let last = were.iter().find(|w| w.0 == o.id).map_or(o.light.pos, |w| w.1);
+            let u = OrbU {
+                cam,
+                prev,
+                pos: o.light.pos.extend(o.light.r).to_array(),
+                last: last.extend(0.0).to_array(),
+                col: o.light.col.extend(0.0).to_array(),
+                res: f.res.as_vec2().to_array(),
+                jit: jit.to_array(),
+            };
+            uploads.write_buffer(&self.u, (i * STRIDE) as u64, bytemuck::bytes_of(&u));
+            self.at.push(bounds(o.light.pos, o.light.r, f));
+        }
     }
 
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer) {
-        let (Some((raw, motion, bg)), Some([x, y, w, h])) = (&self.target, self.at) else { return };
+        let Some((raw, motion, bg)) = &self.target else { return };
+        if self.at.iter().all(|a| a.is_none()) {
+            return;
+        }
         let Some(pipe) = self.pipe.get() else { return };
         let to = |view| Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } });
         serial_barrier(enc);
@@ -199,10 +224,13 @@ impl OrbPass {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_scissor_rect(x, y, w, h);
         pass.set_pipeline(&pipe);
-        pass.set_bind_group(0, bg, &[]);
-        pass.draw(0..3, 0..1);
+        for (i, at) in self.at.iter().enumerate() {
+            let Some([x, y, w, h]) = *at else { continue };
+            pass.set_scissor_rect(x, y, w, h);
+            pass.set_bind_group(0, bg, &[(i * STRIDE) as u32]);
+            pass.draw(0..3, 0..1);
+        }
     }
 }
 
@@ -248,20 +276,25 @@ mod tests {
         assert!(late < 0.8, "still {late} m high");
     }
 
-    /// It takes a free slot, or for its whole flight that of the light that gives least where it was shot.
+    /// Each takes a free slot, or for its whole flight that of the light that gives least where it was shot; the lights
+    /// come back when it is gone.
     #[test]
-    fn it_takes_the_weakest_slot() {
+    fn they_take_the_weakest_slots() {
         let lamp = |x: f32| SphereLight { pos: Vec3::X * x, r: 0.1, col: Vec3::ONE };
-        let o = Orb::shoot(7, Vec3::ZERO, Vec3::Z, Vec3::Y, 1.0).shown();
-        let mut slot = None;
-        let mut few = vec![lamp(1.0)];
-        light(&mut few, &o, Vec3::ZERO, &mut slot);
-        assert_eq!((few.len(), few[1].pos), (2, o.light.pos));
+        let shot = |ids: &[u32]| -> Shot { std::array::from_fn(|i| ids.get(i).map(|&id| Orb::shoot(id, Vec3::Y * id as f32, Vec3::Z, Vec3::Y, 1.0).shown())) };
+        let with = |slots: &mut Slots, lamps: &[SphereLight], ids: &[u32], eye: Vec3| {
+            let mut l = lamps.to_vec();
+            slots.light(&mut l, &shot(ids), eye);
+            l.iter().map(|l| if l.pos.z > 0.0 { l.pos.y.round() as i32 } else { -1 }).collect::<Vec<_>>()
+        };
+        let mut s = Slots::default();
+        assert_eq!(with(&mut s, &[lamp(1.0)], &[5, 6], Vec3::ZERO), [-1, 5, 6]);
+        // (the farthest from the start is number 2, then number 1)
         let all: Vec<_> = (0..MAX_LIGHTS).map(|i| lamp(1.0 + ((i + 5) % MAX_LIGHTS) as f32)).collect();
-        for eye in [Vec3::ZERO, Vec3::X * 20.0] {
-            let mut l = all.clone();
-            light(&mut l, &o, eye, &mut slot);
-            assert_eq!((l.len(), l[2].pos), (MAX_LIGHTS, o.light.pos), "from {eye}");
-        }
+        assert_eq!(with(&mut s, &all, &[7], Vec3::ZERO), [-1, -1, 7, -1, -1, -1, -1, -1]);
+        assert_eq!(with(&mut s, &all, &[7, 8], Vec3::ZERO), [-1, 8, 7, -1, -1, -1, -1, -1]);
+        assert_eq!(with(&mut s, &all, &[7, 8], Vec3::X * 20.0), [-1, 8, 7, -1, -1, -1, -1, -1]);
+        assert_eq!(with(&mut s, &all, &[8], Vec3::ZERO), [-1, 8, -1, -1, -1, -1, -1, -1]);
+        assert_eq!(with(&mut s, &all, &[], Vec3::ZERO), [-1; MAX_LIGHTS]);
     }
 }
