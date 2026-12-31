@@ -557,6 +557,8 @@ pub struct RasterPass {
     clusters: Vec<Cluster>,
     /// visible triangle ranges this frame (merged), from cull()
     draw: Vec<(u32, u32)>,
+    /// cull()'s visible clusters: (alpha-masked, distance band, index)
+    seen: Vec<(bool, u32, u32)>,
     /// base-colour texture arrays per bucket (shared with the path-traced reference)
     pub base_tex: Vec<wgpu::TextureView>,
     /// skinned meshes: vertices drawn (3 per triangle), skinning matrices, pipeline
@@ -798,6 +800,7 @@ impl RasterPass {
             mv_poses: d.mv_poses.clone(),
             clusters: d.clusters.clone(),
             draw: all,
+            seen: vec![],
             base_tex: tvs,
             skin_n: sk.idx.len() as u32,
             joints,
@@ -899,7 +902,9 @@ impl RasterPass {
         }
     }
 
-    /// Frustum-cull the clusters for this camera (proj = tan_h, aspect) and merge the visible ones into draw ranges.
+    /// Frustum-cull the clusters for this camera (proj = tan_h, aspect) and merge the visible ones into draw ranges, the
+    /// nearest first, so that the depth test drops what lies behind them before it is shaded. Distances sort in bands an
+    /// eighth wider each: clusters next to each other in the index buffer and in one band draw as one range.
     pub fn cull(&mut self, eye: Vec3, rt: Vec3, up: Vec3, fw: Vec3, tan_h: f32, aspect: f32) {
         if std::env::var_os("RASTER_NOCULL").is_some() {
             self.draw = vec![(0, self.n_opaque), (self.n_opaque, self.n_tri)];
@@ -908,7 +913,8 @@ impl RasterPass {
         let (tx, ty) = (tan_h * aspect, tan_h);
         let planes = [(fw * tx - rt).normalize(), (fw * tx + rt).normalize(), (fw * ty - up).normalize(), (fw * ty + up).normalize(), fw];
         self.draw.clear();
-        for c in &self.clusters {
+        self.seen.clear();
+        for (i, c) in self.clusters.iter().enumerate() {
             let d = c.center - eye;
             if planes.iter().any(|n| n.dot(d) < -c.radius) {
                 continue;
@@ -919,6 +925,12 @@ impl RasterPass {
                     continue;
                 }
             }
+            let near = (d.length() - c.radius).max(0.1);
+            self.seen.push((c.start >= self.n_opaque, ((near / 0.1).ln() / 1.125f32.ln()) as u32, i as u32));
+        }
+        self.seen.sort_unstable();
+        for &(_, _, i) in &self.seen {
+            let c = &self.clusters[i as usize];
             match self.draw.last_mut() {
                 Some(last) if last.1 == c.start && c.start != self.n_opaque => last.1 = c.end,
                 _ => self.draw.push((c.start, c.end)),
