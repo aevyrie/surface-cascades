@@ -1,12 +1,15 @@
 """Makes a sky map (assets/scenes/sky/) from a photographed sky in Radiance .hdr (equirectangular, z up the
 middle of the picture's rows, RLE), as src/sky.rs reads it.
 
-  python3 tools/sky_map.py IN.hdr OUT.jpg
+  python3 tools/sky_map.py IN.hdr OUT.jpg [BAND]
 
 - The sun is left out, since a scene's own sun gives its light: brighter than SUN times the light of a uniform sky that
   lights an upward face as much, a pixel is dimmed to that.
 - Below the horizon lies haze: the horizon's own colours, softer the lower, which over FADE degrees become an even HAZE
   times their mean. What a scene's edge shows there has no ground's detail and no line at the horizon.
+- BAND, for a scene whose edge is in view: a light band of haze along the horizon, of that brightness (in the light of the
+  uniform sky below), from 13 degrees above it to 10 below; from 32 below on it is darker than without, so that undersides get no more
+  light than without the band.
 - The light is divided by that uniform sky's (its luminance), so a map's strength is the scene's `sky`.
 - 8 bits hold the light L (0 to RANGE) as v = log(1 + (K - 1) L / RANGE) / log K, whose steps are even fractions of it.
 
@@ -21,6 +24,7 @@ RANGE, K = 16.0, 256.0     # = src/sky.rs
 SUN = 12.0
 HAZE = .7
 FADE = 30.0
+BAND = (.87, 1., 1.26)
 
 
 def read_hdr(path):
@@ -82,6 +86,12 @@ for y in np.flatnonzero(el < 0):
     t = min(d / FADE, 1)
     t = t * t * (3 - 2 * t)
     a[y] = np.maximum(soft * (1 - t) + haze * t, 0)
+if len(sys.argv) > 3:
+    s = lambda x: np.clip(x, 0, 1) ** 2 * (3 - 2 * np.clip(x, 0, 1))
+    d = np.degrees(el)
+    t = np.where(d > 0, s(1 - d / 13), s((d + 32) / 22))[:, None, None]
+    a = a * np.where(d > 0, 1, .5)[:, None, None] * (1 - t) + float(sys.argv[3]) * np.array(BAND) * t
+    a /= lum(up_light(a))
 report("float", a)
 v = np.log1p((K - 1) * np.minimum(a, RANGE) / RANGE) / np.log(K)
 Image.fromarray((v * 255 + .5).astype(np.uint8)).save(sys.argv[2], quality=92, subsampling=0, optimize=True)

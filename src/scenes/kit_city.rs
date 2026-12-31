@@ -275,9 +275,9 @@ fn cameras() -> [(&'static str, Vec3, Vec3); 3] {
     ]
 }
 
-/// the sky (sky.rs): a photograph of a partly cloudy one, turned so that its sun, at SKY_SUN degrees about the vertical
+/// the sky (sky.rs): a photograph of a partly cloudy one over a light haze, which the city's edge shows, turned so that its sun, at SKY_SUN degrees about the vertical
 /// axis (from +x toward +z), stands over the city's
-const SKY_MAP: &str = "assets/scenes/sky/kloofendal-partly-cloudy.jpg";
+const SKY_MAP: &str = "assets/scenes/sky/kloofendal-haze.jpg";
 const SKY_SUN: f32 = 214.2;
 
 /// Write the city's glb (the kit's, with its nodes, cameras, sun and sky) where `read` finds it (assets.rs

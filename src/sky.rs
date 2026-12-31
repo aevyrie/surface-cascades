@@ -61,6 +61,30 @@ fn rgb9e5(c: Vec3) -> u32 {
     q.x as u32 | (q.y as u32) << 9 | (q.z as u32) << 18 | ((e + 15) as u32) << 27
 }
 
+/// The haze below the horizon, without the steps of its 8 bits: means over squares, up to 49 pixels wide, that reach no
+/// higher than the horizon.
+fn smooth_haze(px: &mut [Vec3], w: usize, h: usize) {
+    let r = |y: usize| (y - h / 2).min(h - 1 - y).min(24);
+    let mut sums = vec![Vec3::ZERO; w];
+    let mut rows = vec![sums.clone()];   // sums down the columns
+    for y in h / 2..h {
+        let row = &px[y * w..(y + 1) * w];
+        let n = 2 * r(y) + 1;
+        let mut run = (0..n).map(|i| row[(w + i - r(y)) % w]).sum::<Vec3>();
+        for (x, s) in sums.iter_mut().enumerate() {
+            *s += run / n as f32;
+            run += row[(x + 1 + r(y)) % w] - row[(x + w - r(y)) % w];
+        }
+        rows.push(sums.clone());
+    }
+    for y in h / 2..h {
+        let (a, b) = (y - r(y) - h / 2, y + r(y) + 1 - h / 2);
+        for x in 0..w {
+            px[y * w + x] = (rows[b][x] - rows[a][x]) / (b - a) as f32;
+        }
+    }
+}
+
 impl Cube {
     /// Decode the picture `jpg` and lay it on the cube, with breaks between the faces (web).
     pub async fn new(jpg: &[u8], pause: &impl AsyncFn()) -> Result<Self, String> {
@@ -68,10 +92,10 @@ impl Cube {
         pause().await;
         let (w, h) = (im.width() as usize, im.height() as usize);
         let light: [f32; 256] = std::array::from_fn(|i| (K.powf(i as f32 / 255.0) - 1.0) / (K - 1.0) * RANGE);
-        let at = |x: usize, y: usize| {
-            let i = (y * w + x) * 3;
-            Vec3::from_array(std::array::from_fn(|c| light[im.as_raw()[i + c] as usize]))
-        };
+        let mut px: Vec<Vec3> = im.as_raw().chunks_exact(3).map(|c| Vec3::from_array(std::array::from_fn(|k| light[c[k] as usize]))).collect();
+        smooth_haze(&mut px, w, h);
+        pause().await;
+        let at = |x: usize, y: usize| px[y * w + x];
         let of = |d: Vec3| {
             let u = (d.z.atan2(d.x) / std::f32::consts::TAU).rem_euclid(1.0) * w as f32 - 0.5;
             let v = (d.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
