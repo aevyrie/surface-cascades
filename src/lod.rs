@@ -36,7 +36,7 @@
 //! order: probes in new cells always run (their seam codes and history are invalid until they trace, and
 //! their readers merge them; rings.rs `follow` bounds them). The texels a moving object reaches take up to MOVED_SHARE,
 //! direction range by direction range, and a range larger than that in parts. Probes needed again or newly in range
-//! come next (whole probes, finer levels first), then the slices queued in the wake lists (an entry's demand is as many
+//! come next (whole probes, coarse levels first, as the finer merge them), then the slices queued in the wake lists (an entry's demand is as many
 //! slices as its slot held when last read back, `wake_dem`; over the budget the entries share what is left in
 //! proportion to their demand). The sweeps keep SWEEP_SHARE of what the moving objects leave from those, READ_SHARE of it the read probes', and go on from
 //! where they stopped as far as the rest of the frame's work reaches, at most SWEEP_DIRS directions each; probes that wait to be
@@ -183,6 +183,8 @@ pub struct LodGrid {
     /// texels per slice (set_shells), and per probe whether it became needed again and waits for the budget
     ut: u32,
     pend: Vec<bool>,
+    /// per probe the epoch in which it is due again because of its parents: they changed, or one of them starts or is due again
+    again: Vec<i32>,
     /// per probe: its slot took in a new cell and it has not updated since; its phase (cell_phase)
     new_cell: Vec<bool>,
     phase: Vec<u8>,
@@ -668,6 +670,7 @@ impl Lod {
                     ut: SLICE,
                     pend: vec![false; n],
                     new_cell: vec![false; n],
+                    again: vec![-9; n],
                     phase: vec![0; n],
                     sub_pp: 0,
                     hot: vec![],
@@ -725,6 +728,7 @@ impl Lod {
             for k in linked.clone().map(|k| k as usize) {
                 if g.of[k] != NO_SPACE {
                     g.relink(i, hi, k, links(k));
+                    g.again[k] = self.epoch + 1; // (the next update_active's)
                 }
             }
             for k in fresh.iter().map(|f| f.0 as usize) {
@@ -739,6 +743,7 @@ impl Lod {
                 g.owed.clear_all(k);
                 g.pend[k] = false;
                 g.new_cell[k] = true;
+                g.again[k] = -9;
             }
         }
         self.last_cam = None;
@@ -971,7 +976,8 @@ impl Lod {
         }
         // Coarser runs first: a probe that merges into others runs only where one of them has light, or gets it this frame;
         // until then it keeps what light it has, and one that has none is no probe to any lookup (ring_reset.wgsl), so
-        // points there read the coarser levels.
+        // points there read the coarser levels. One whose light is from other parents than it has now, or from before one
+        // of them started or was due again, is due again too: its light would else be of a part of them until the sweep comes by.
         for i in (0..self.grids.len()).rev() {
             pace.tick().await;
             let (lo, hi) = self.grids.split_at_mut(i + 1);
@@ -987,6 +993,14 @@ impl Lod {
                 if lit {
                     g.act[n] = k as u32;
                     n += 1;
+                    let turns = |(par, up): (&Vec<i32>, usize)| {
+                        let u = &hi[up - i - 1];
+                        par[8 * k..8 * k + 8].iter().filter_map(|&p| usize::try_from(p).ok()).any(|p| u.act_stamp[p] == e && (u.new_cell[p] && !g.new_cell[k] || u.again[p] == e))
+                    };
+                    if g.again[k] == e || up.is_some_and(turns) {
+                        (g.again[k], g.pend[k]) = (e, true);
+                        heat(&mut g.hot, &mut g.is_hot, k as u32);
+                    }
                 } else {
                     // (newly active when it has one)
                     g.act_stamp[k] = -9;
@@ -1189,7 +1203,7 @@ impl Lod {
                 let units = ku * g.upl..(ku + 1) * g.upl;
                 let mut owes = false;
                 if std::mem::take(&mut g.new_cell[k]) {
-                    g.pend[k] = false;
+                    g.pend[k] &= g.again[k] == epoch; // (it runs now, and once more after a parent that waits)
                     g.owed.clear_all(k);
                     d.new.extend(units.map(|u| u << 2 | flags | 1));
                 } else {
@@ -1289,10 +1303,10 @@ impl Lod {
         let dem: Vec<u64> = (0..n).map(|i| (self.wake_dem[i] as u64).min(self.grids[i].pos.len() as u64 * self.grids[i].upl as u64)).collect();
         let want: u64 = (0..n).map(|i| dem[i] * self.grids[i].ut as u64).sum();
         // probes needed again: as many whole probes as fit beside the wake lists' demand, in half of the rest at least
-        // (the sweep runs those that wait as well)
+        // (the sweep runs those that wait as well), coarse levels first: the finer merge what these find
         let left = cap.saturating_sub(used + kept);
         let mut room = left - want.min(left / 2);
-        for i in 0..n {
+        for i in (0..n).rev() {
             let g = &mut self.grids[i];
             let c = g.upl as u64 * g.ut as u64;
             let upl = g.upl as usize;
@@ -1681,6 +1695,41 @@ pub mod tests {
         lod.change(1, &new(1, 1), &[(1, false)], std::iter::empty(), |_| None);
         lod.change(0, &new(0, 1), &[(1, false)], std::iter::empty(), |_| Some(link(1)));
         assert!(ran(&mut lod, 1).contains(&1), "in the frame its new parent runs");
+    }
+
+    /// A probe whose parents change runs whole again, and after it those that merge it, before the sweep comes by.
+    #[test]
+    fn new_parents_run_their_children_again() {
+        let at = |s: f32, l: f32| vec![[0.5 * s, 0.5 * s, 0.5 * s, l], [1.5 * s, 0.5 * s, 0.5 * s, l]];
+        let pos = [at(0.1, 0.0), at(0.2, 1.0), at(0.4, 2.0)];
+        let link = |p: [i32; 2]| [p[0], p[1], -1, -1, -1, -1, -1, -1];
+        let entries = [(0.1, [4; 3]), (0.2, [2; 3]), (0.4, [2; 3])].map(|(s, dims)| SpaceInit { s, dims, min: [0.0; 3], inner: None });
+        let par = |a, b| Some([link(a), link(b)].concat());
+        let upl = [4, 8, 16].map(units_per_probe);
+        let slots = [
+            SlotsInit { pos: &pos[0], par: par([0, -1], [1, -1]), upl: upl[0] },
+            SlotsInit { pos: &pos[1], par: par([0, -1], [0, -1]), upl: upl[1] },
+            SlotsInit { pos: &pos[2], par: None, upl: upl[2] },
+        ];
+        let mut lod = Lod::new(&entries, &slots);
+        lod.set_shells(&[(0.0, 0.2, 4), (0.2, 0.6, 8), (0.6, 1.4, 16)]);
+        let whole = |lod: &mut Lod, budget| {
+            now(lod.update_active([0.0; 3], 10.0, &Pace::free()));
+            let w = now(lod.schedule(true, &[0, 2, 4], budget, &Pace::free()));
+            let mut of = [vec![], vec![], vec![]];
+            for i in 0..3 {
+                let (o, n) = (w.seg[i].0 as usize, w.seg[i].1 as usize);
+                of[i] = (0..2).filter(|&k| (0..upl[i]).all(|u| w.list[o..o + n].iter().any(|e| e >> 2 == k * upl[i] + u))).collect::<Vec<u32>>();
+            }
+            of
+        };
+        assert_eq!(whole(&mut lod, None), [vec![0, 1], vec![0, 1], vec![0, 1]], "all start");
+        lod.grids.iter_mut().for_each(|g| g.seen.fill(1));
+        assert_eq!(whole(&mut lod, Some(0)), [vec![], vec![], vec![]], "none is due");
+        // probe 1 of the middle level gets a second parent
+        lod.change(1, &[], &[], std::iter::once(1), |_| Some(link([0, 1])));
+        assert_eq!(whole(&mut lod, None), [vec![1], vec![1], vec![]], "it and what merges it");
+        assert_eq!(whole(&mut lod, Some(0)), [vec![], vec![], vec![]], "once");
     }
 
     /// Near fields: a new cell's traces in its first frame, a changed one's LATENCY frames after its last trace, an
