@@ -840,6 +840,10 @@ pub struct Controls {
     pitch: f32,
     dist: f32,
     max_dist: f32,
+    /// the part of the input's turn the view has still to make, about the vertical and up (`ease_turn`)
+    turning: Vec2,
+    /// the moving eye's velocity (`ease_move`)
+    moving: Vec3,
     drag: Option<Vec2>,
     last_time: f64,
     /// the command line's settings and the first camera preset are still to be applied (apply_queued)
@@ -1059,6 +1063,7 @@ fn apply_room(c: &mut Controls, i: usize) -> bool {
     let k = orbit_of(*k);
     ROOM.store(i, std::sync::atomic::Ordering::Relaxed);
     c.fly = false;
+    (c.turning, c.moving) = (Vec2::ZERO, Vec3::ZERO);
     c.yfov = k.yfov;
     (c.target, c.yaw, c.pitch, c.dist) = (k.target, k.yaw, k.pitch, k.dist);
     c.pivot = k.room.map_or(c.centre, |r| r.min + 0.5 * r.size);
@@ -1103,6 +1108,7 @@ fn starts_on_foot(cfg: &ViewerConfig) -> bool {
 fn reset_camera(c: &mut Controls, cfg: &ViewerConfig) {
     let k = orbit_of(cfg.camera);
     c.fly = false;
+    (c.turning, c.moving) = (Vec2::ZERO, Vec3::ZERO);
     c.yfov = k.yfov;
     c.pivot = k.room.map_or(c.centre, |r| r.min + 0.5 * r.size);
     c.target = k.target;
@@ -1169,6 +1175,7 @@ impl Controls {
         }
         self.sync_eye();
         self.walker = crate::walk::Walker::placed();
+        self.moving = Vec3::ZERO;
         if !fly {
             self.pivot = room_centre_at(self.eye).unwrap_or(self.pivot);
             self.dist = self.dist.clamp(0.2, self.max_dist);
@@ -1443,6 +1450,8 @@ impl Controls {
             pitch,
             dist,
             max_dist: c.max_dist.unwrap_or((dist * 1.05).max(0.5)),
+            turning: Vec2::ZERO,
+            moving: Vec3::ZERO,
             drag: None,
             last_time: 0.0,
             start: true,
@@ -1565,6 +1574,37 @@ fn keys(
     }
 }
 
+/// The camera follows its input within a few of these times (s): the view its turns, the eye its velocity.
+const TURN_EASE: f32 = 0.035;
+const MOVE_EASE: f32 = 0.07;
+
+impl Controls {
+    /// Turns the view by this frame's part of what the input asked for; the last
+    /// thousandth of a degree at once, so that it comes to rest.
+    fn ease_turn(&mut self, dt: f32) {
+        let left = self.turning * (-dt / TURN_EASE).exp();
+        let left = if left.length_squared() < 4e-10 { Vec2::ZERO } else { left };
+        let d = self.turning - left;
+        self.turning = left;
+        if d == Vec2::ZERO {
+            return;
+        }
+        if self.fly {
+            self.yaw += d.x;
+            self.pitch = (self.pitch + d.y).clamp(-1.5, 1.5);
+        } else {
+            self.turn(d.x, d.y);
+        }
+    }
+
+    /// The eye's velocity this frame, on its way to `v`; at rest once it is a thousandth of `full`.
+    fn ease_move(&mut self, v: Vec3, full: f32, dt: f32) -> Vec3 {
+        let m = v + (self.moving - v) * (-dt / MOVE_EASE).exp();
+        self.moving = if (m - v).length() < 1e-3 * full { v } else { m };
+        self.moving
+    }
+}
+
 /// The walking camera's speed (m/s), 2.5 times that with shift.
 const WALK_SPEED: f32 = 1.8;
 
@@ -1606,12 +1646,7 @@ fn orbit(
         // a finger's own movement: another one may have dragged before it
         let d = finger.map(|t| t.delta()).or_else(|| Some(at? - c.drag?));
         if let Some(d) = d.filter(|d| *d != Vec2::ZERO) {
-            if c.fly {
-                c.yaw -= d.x * 0.005;
-                c.pitch = (c.pitch + d.y * 0.005).clamp(-1.5, 1.5);
-            } else {
-                c.turn(-d.x * 0.005, d.y * 0.005);
-            }
+            c.turning += Vec2::new(-d.x, d.y) * 0.005;
         }
         c.drag = if finger.is_some() { None } else { at };
     } else {
@@ -1630,28 +1665,16 @@ fn orbit(
     // the page's thumbsticks (setting sticks): the left one flies, from orbit too, the right one turns the view; both
     // finer near their centre
     let [mx, my, lx, ly] = c.sticks;
+    let dt = time.delta_secs().min(0.1);
     let (go, look) = [Vec2::new(mx, my), Vec2::new(lx, ly)].map(|v| v.clamp_length_max(1.0) * v.length().min(1.0)).into();
     if go != Vec2::ZERO || look != Vec2::ZERO {
-        const MOST: f32 = 1.5; // times the set speed at full push
-        let dt = time.delta_secs().min(0.1);
         if go != Vec2::ZERO {
             c.set_fly(true);
         }
-        let turn = look * Vec2::new(2.4, 1.6) * dt;
-        if c.fly {
-            c.yaw -= turn.x;
-            c.pitch = (c.pitch + turn.y).clamp(-1.5, 1.5);
-        } else {
-            c.turn(-turn.x, turn.y);
-        }
-        if !c.walk {
-            let (_, r, _, f) = c.basis();
-            let v = c.speed * MOST * dt;
-            c.eye += (r * go.x - f * go.y) * v;
-        }
+        c.turning += look * Vec2::new(-2.4, 1.6) * dt;
     }
+    c.ease_turn(dt);
     if c.fly && c.walk {
-        let dt = time.delta_secs().min(0.1);
         let on = |k: KeyCode| kb.pressed(k) as i32 as f32;
         let keys = Vec2::new(on(KeyCode::KeyD) - on(KeyCode::KeyA), on(KeyCode::KeyW) - on(KeyCode::KeyS)).normalize_or_zero();
         let run = if kb.pressed(KeyCode::ShiftLeft) || kb.pressed(KeyCode::ShiftRight) { 2.5 } else { 1.0 };
@@ -1659,6 +1682,8 @@ fn orbit(
         // ahead and to the right, level
         let (s, k) = c.yaw.sin_cos();
         let v = Vec2::new(-s, -k) * v.y + Vec2::new(k, -s) * v.x;
+        let v = c.ease_move(Vec3::new(v.x, 0.0, v.y), WALK_SPEED, dt);
+        let v = Vec2::new(v.x, v.z);
         let (eye, jump) = (c.eye, kb.just_pressed(KeyCode::Space));
         let field = crate::walk::FIELD.lock().unwrap().clone();
         c.eye = match field {
@@ -1669,7 +1694,7 @@ fn orbit(
     }
     // fly: WASD, Q/E (or space) down/up, shift = 4x
     if c.fly {
-        let dt = time.delta_secs().min(0.1);
+        const STICK: f32 = 1.5; // times the set speed at full push
         let (_, r, _, f) = c.basis();
         let mut m = Vec3::ZERO;
         if kb.pressed(KeyCode::KeyW) { m += f; }
@@ -1678,11 +1703,11 @@ fn orbit(
         if kb.pressed(KeyCode::KeyA) { m -= r; }
         if kb.pressed(KeyCode::KeyE) || kb.pressed(KeyCode::Space) { m.y += 1.0; }
         if kb.pressed(KeyCode::KeyQ) { m.y -= 1.0; }
-        if m != Vec3::ZERO {
-            let boost = if kb.pressed(KeyCode::ShiftLeft) || kb.pressed(KeyCode::ShiftRight) { 4.0 } else { 1.0 };
-            let v = c.speed * boost * dt;
-            c.eye += m.normalize() * v;
-        }
+        let boost = if kb.pressed(KeyCode::ShiftLeft) || kb.pressed(KeyCode::ShiftRight) { 4.0 } else { 1.0 };
+        let v = (m.normalize_or_zero() * boost + (r * go.x - f * go.y) * STICK) * c.speed;
+        let full = c.speed;
+        let step = c.ease_move(v, full, dt) * dt;
+        c.eye += step;
     }
     // zoom: dist += deltaY * 0.001 with ~100 px per wheel notch; deltaY > 0 = scroll down = move out.
     let dy = match scroll.unit {
