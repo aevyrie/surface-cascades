@@ -660,7 +660,7 @@ pub mod tests {
             assert_eq!(x.lists, y.lists);
             assert_eq!((&x.writes.data, &x.writes.copies, &x.writes.resets), (&y.writes.data, &y.writes.copies, &y.writes.resets));
             assert_eq!(x.lists.iter().map(|l| l.stamp).collect::<Vec<_>>(), [stamp, stamp + 1, stamp + 2]);
-            // the new cells run in the batch's first list
+            // the new cells run in the batch's first list, whose work has room for them
             assert!([3, 5].iter().all(|&k| x.lists[0].list[..x.lists[0].seg[0].1 as usize].iter().any(|e| e >> 2 == k && e & 1 != 0)));
             let w = &x.writes;
             assert_eq!(w.resets, [[3 | crate::solver::RESET_LIT, 3 * 16 | 2 << 28], [5 | crate::solver::RESET_KEEP, 5 * 16 | 2 << 28]]);

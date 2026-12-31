@@ -74,11 +74,11 @@ const FIRST_CELLS: usize = 1 << 15;
 /// steps of RingSet::sized's K grid per halving
 const K_STEPS: f32 = 64.0;
 /// The most an update changes (`RingUpdate`): slots, and links (but for the children of its last changed parent). The
-/// texels of its fresh probes are bounded too (`RingJob::follow`): each traces its whole map on the frame it arrives.
+/// texels of its fresh probes are bounded too (`RingJob::follow`): each traces its whole map in one frame.
 const UPDATE_SLOTS: usize = 4096;
 const UPDATE_LINKS: usize = 8192;
-/// updates published and not yet taken at most; the job waits to publish more
-const QUEUED: usize = 2;
+/// updates published and not yet taken at most, as many as a probe job takes (solver.rs follow_rings); the job waits to publish more
+const QUEUED: usize = 12;
 /// cells or blocks looked up between two pauses of the sizing (natively, where nothing waits, all)
 const GROUP: usize = if cfg!(target_arch = "wasm32") { 256 } else { usize::MAX };
 /// chunks snapped between two looks for a newer camera, or on the web's one thread for whether a start has `enough`, and
@@ -1222,12 +1222,14 @@ impl RingSet {
         self.mark_kids(e, a);
     }
 
-    /// Publishes what is gathered if a slot more, with a new probe of `texels`, would pass an update's bounds.
-    async fn room(&mut self, texels: u64, io: &mut Io) {
+    /// Publishes what is gathered if a slot more, with a new probe of `texels`, would pass an update's bounds; whether it did.
+    async fn room(&mut self, texels: u64, io: &mut Io) -> bool {
         let g = self.gathered;
         if io.publishes() && (g.slots >= UPDATE_SLOTS || g.links >= UPDATE_LINKS || (g.texels > 0 && g.texels + texels > io.texels)) {
             self.publish(io).await;
+            return true;
         }
+        false
     }
 
     /// Publishes what is gathered, unless an update waits: it then goes with what comes next, so that a frame that takes
@@ -1287,7 +1289,7 @@ impl RingSet {
         let reach = self.filled(io);
         let changed = std::mem::replace(&mut self.boxes.reach, reach) != reach;
         if changed || !entries.is_empty() || !pools.is_empty() {
-            io.send(Message::Update(RingUpdate { cam: io.cam, reach, entries, pools })).await;
+            io.send(Message::Update(RingUpdate { cam: io.cam, reach, entries, pools }, io.far)).await;
         }
     }
 
@@ -1349,7 +1351,11 @@ impl RingSet {
         let px = io.probe_texels(l);
         for (_, e, w) in want {
             io.pace.tick().await;
-            self.room(px, io).await;
+            if self.room(px, io).await && io.overtaken() {
+                // (a newer view has its own order)
+                self.pools[l].owed = true;
+                break;
+            }
             if self.pools[l].n_free == 0 {
                 let Some((_, k)) = out.pop() else { break };
                 self.free_slot(l, k);
@@ -1530,7 +1536,7 @@ impl RingSet {
     /// what is left is found again from there.
     async fn track<S: Surface + ?Sized>(&mut self, sdf: &S, cam: Vec3, view: Option<View>, io: &mut Io) -> bool {
         use std::cmp::Reverse;
-        (io.cam, io.view) = (cam, view);
+        (io.cam, io.view, io.far) = (cam, view, false);
         let order = self.order.clone();
         let alone = ROUND_CHUNKS[!(io.publishes() || io.pace.sliced()) as usize];
         let mut opened = 0;
@@ -1570,7 +1576,8 @@ impl RingSet {
             }
             class = next.unwrap_or(class);
             // (out of view, the finest levels' new probes leave the frame's work to what is in view)
-            io.texels = if class < FINE_OUT { texels } else { texels / FAR_SHARE };
+            io.far = class == FINE_OUT;
+            io.texels = if io.far { texels / FAR_SHARE } else { texels };
             let mut take = |entries: &mut [Entry], most: usize| {
                 let mut work: std::collections::BTreeMap<usize, Vec<IVec3>> = Default::default();
                 for _ in 0..most {
@@ -1750,7 +1757,8 @@ impl RingSet {
 }
 
 enum Message {
-    Update(RingUpdate),
+    /// what changed; whether it was made while the finest levels' cells out of view had their turn
+    Update(RingUpdate, bool),
     /// the rings are at the camera of the request with this number
     Settled(u64),
 }
@@ -1788,6 +1796,8 @@ struct Io {
     view: Option<View>,
     waits: bool,
     texels: u64,
+    /// it is the turn of the finest levels' cells out of view
+    far: bool,
     /// whether the rings are to stay as they stand (`RingSet::place`)
     enough: Option<Box<dyn Fn() -> bool + Send>>,
     /// texels of a probe's map, per entry
@@ -1814,6 +1824,7 @@ impl Io {
             view: None,
             waits: false,
             texels: u64::MAX,
+            far: false,
             enough: None,
             probe_texels: vec![],
             crew: None,
@@ -1972,20 +1983,22 @@ impl RingJob {
         }
     }
 
-    /// The next update, if one is ready. Never waits.
-    pub fn take(&mut self) -> Option<RingUpdate> {
-        while let Ok(m) = self.messages.get_mut().unwrap().try_recv() {
-            if let Some(u) = self.taken(m) {
-                return Some(u);
-            }
+    /// The next updates, `most` of those that are ready, and none after one for the finest levels' cells out of view,
+    /// which leave the frame's work to what is read. Never waits.
+    pub fn take(&mut self, most: usize) -> Vec<RingUpdate> {
+        let (mut out, mut far) = (vec![], false);
+        while out.len() < most && !far {
+            let Ok(m) = self.messages.get_mut().unwrap().try_recv() else { break };
+            far = matches!(m, Message::Update(_, true));
+            out.extend(self.taken(m));
         }
-        None
+        out
     }
 
     fn taken(&mut self, m: Message) -> Option<RingUpdate> {
         self.queued.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         match m {
-            Message::Update(u) => Some(u),
+            Message::Update(u, _) => Some(u),
             Message::Settled(n) => {
                 self.settled = n;
                 None
@@ -2578,7 +2591,7 @@ mod tests {
             job.follow(v.eye, Some(v), limit);
             job.poll(0.0);
             if i % 3 == 0 {
-                if let Some(u) = job.take() {
+                if let Some(u) = job.take(1).pop() {
                     c.apply(&u);
                 }
             }
@@ -2587,7 +2600,7 @@ mod tests {
         for v in [path[2], path[3]] {
             job.settle(v.eye, Some(v), limit).iter().for_each(|u| c.apply(u));
         }
-        assert!(job.settled() && job.take().is_none());
+        assert!(job.settled() && job.take(1).is_empty());
         // every probe the view needs is there, as in place
         let fresh = Mirror::of(&RingSet::new(&*sdf(), &bounds, &cfg, path[3].eye, 32.0, Some(path[3])));
         for (e, (have, want)) in c.probes().iter().zip(fresh.probes()).enumerate() {
@@ -2695,7 +2708,7 @@ mod tests {
                     let w = view(from.eye.lerp(v.eye, t), Vec3::new((5.0 * t).cos(), 0.0, (5.0 * t).sin()));
                     job.follow(w.eye, Some(w), u64::MAX);
                     job.poll(0.2);
-                    if let Some(u) = job.take() {
+                    if let Some(u) = job.take(1).pop() {
                         c.apply(&u);
                     }
                 }
@@ -2706,7 +2719,7 @@ mod tests {
                     job.follow(w.eye, Some(w), u64::MAX);
                     while !job.settled() {
                         job.poll(1.0);
-                        while let Some(u) = job.take() {
+                        while let Some(u) = job.take(1).pop() {
                             c.apply(&u);
                         }
                     }
@@ -2758,7 +2771,7 @@ mod tests {
         job.follow(to, None, 1 << 20);
         // (the updates that free the old place's slots are taken as they come)
         while !reached.load(SeqCst) {
-            job.take();
+            job.take(1);
             std::thread::yield_now();
         }
         drop(job);

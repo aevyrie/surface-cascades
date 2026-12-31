@@ -15,6 +15,7 @@ use crate::probe_job::{Batch, CellIndex, Dst, Init, InitEntry, Order, Polled, Po
 use bevy::math::Vec3;
 use crate::gpu_util::*;
 use crate::linker::ParentLink;
+use crate::lod::NEW_SHARE;
 use crate::perf::GpuTimer;
 use crate::scenes::{Scene, MAX_LIGHTS, MAX_RECTS, N_SLOTS};
 use crate::sdf::SdfProvider;
@@ -1332,9 +1333,9 @@ impl Solver {
     }
 
     /// A frame's first step for the probes: looks whether the running job is done (on the web, runs it for a slice;
-    /// `sync`: waits), sends the rings after the camera, and if this frame's `prepare` can start the next job, takes an
-    /// update of theirs for it (`sync`: all, until they are there). `work`: the frame's probe work in texels; an
-    /// update's new probes, which all trace in the frame that applies it, take at most half.
+    /// `sync`: waits), sends the rings after the camera, and if this frame's `prepare` can start the next job, takes as
+    /// many updates of theirs as its lists' new probes can trace (`sync`: all, until they are there). `work`: the frame's probe work in texels; an
+    /// update's new probes take at most half, those of a list NEW_SHARE of it.
     pub fn follow_rings(&mut self, cam: [f32; 3], view: Option<crate::rings::View>, work: u32, sync: bool) {
         self.cpu_ms.clear();
         // the resets encode ran are done; ones it did not run (pipelines not ready) stay listed
@@ -1370,7 +1371,8 @@ impl Solver {
             self.rings.follow(cam, view, texels);
             self.rings.poll(self.slice.rings(self.sliced, self.rings.first()));
             if self.start {
-                self.ring_updates.extend(self.rings.take());
+                let most = (2 * self.lists.max(1) * NEW_SHARE.0 as usize / NEW_SHARE.1 as usize).max(1);
+                self.ring_updates.extend(self.rings.take(most));
             }
         }
         let ms = t0.elapsed().as_secs_f64() * 1e3;

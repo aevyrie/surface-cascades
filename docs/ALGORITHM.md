@@ -285,9 +285,12 @@ cells inside the finer stack's box have their turn like all others, before the f
 times the one wanted at its distance (max(s₀, d/K), the footprint lodPx) comes first, then the nearest: coarse before fine
 at one distance, near before far within a level. A finer level
 keeps its old window until its turn, so after a jump the coarse light returns while the old place's slots are still being
-freed. A newer camera takes over after each round of chunks (4; with workers, at every look at their answers); a cell that leaves its window before its turn is
-never snapped. What changed goes to the frame in updates of at most 4096 slots, whose new probes have at most half the
-frame's probe work in texels (an eighth, for the two finest levels' cells out of view), so what a frame applies is bounded whatever the camera does. An update holds the slots,
+freed. A newer camera takes over after each round of chunks (4; with workers, at every look at their answers), and after each update while
+slots are given out anew; a cell that leaves its window before its turn is
+never snapped. What changed goes to the frame in updates of at most 4096 slots, whose new probes have at most half a
+frame's probe work in texels (an eighth, for the two finest levels' cells out of view). A probe job takes as many of those that are ready as the
+new probes' share of its lists' work covers, and none after one for the two finest levels' cells out of view; its lists spread the first updates of their probes.
+So what a frame traces is bounded whatever the camera does, and after a jump the light comes back as fast as the frames' work allows. An update holds the slots,
 the cell index and the links that go with them, so the probes a frame reads are always consistent. Under fast motion or after a jump the
 picture thus starts from the coarse levels and the fine ones fill in. Scripted runs wait for the job at every camera,
 so they are the same on any machine.
@@ -624,10 +627,11 @@ trace is deterministic, so refreshing unchanged inputs would repeat its last res
 The probe updates do a fixed amount of work per frame, counted in cascade texels (`giQuality`: 2^17 at high, 3·2^15 at medium, 2^16 at low), whatever the scene, the
 camera or the time a frame takes; a near field counts as its 64 rays. Every kind of update is taken from it, in
 this order, and every kind can be cut to what is left:
-- The coarse probes' near fields, up to a quarter of the frame (Coarse probes' near fields); the shares below are of
+- Probes in cells that entered a window, up to three quarters of the frame with their near fields, whole probes, coarse levels first: a finer level's
+  run once no coarser one waits, since they merge what those find. Until its first update a probe is none to the lookups (or shows the
+  start light it came with) and to the merges (cascade.wgsl `has_light`), and nothing else updates it or reruns the probes that merge it.
+- The other coarse probes' near fields, up to a quarter of the frame (Coarse probes' near fields); the shares below are of
   what they leave.
-- Probes in cells that entered a window. Their seam codes and history are invalid until they trace, and other probes
-  merge them, so they always run; the ring updates that bring them (Probe rings) hold at most half the frame's work.
 - The texels a moving object reaches, up to 3/8 of the frame. They run by direction range, the same 8 directions of
   every probe on the same frame, in turn (a range larger than the share in parts, its probes in the order of their
   cells' phases): over their share, the time until an object's texels follow it grows.
@@ -659,7 +663,8 @@ object go on following it, and the wake lists, which the GPU fills, run every fr
 - On the web a batch's buffer writes upload over the frames before it is applied, in each at most 28 KB per ms of the
   display's period (470 KB at 60 Hz). Once the lists before it have run, the next job starts while it uploads.
 - A batch is applied whole, once the lists before it have run, so no list names a slot that has since changed hands.
-- A cell new in the index is traced in the frame the index takes it in, so no lookup reads the light its slot held before.
+- A cell new in the index holds no light, or its start light, from the frame the index takes it in until its probe's first update, so no lookup reads
+  the light its slot held before (ring_reset.wgsl).
 - A list counts as run in the first frame it could run in. What changes between then and its real frame is newer than
   it and is taken up again.
 - The selection boxes, the active sets' camera and the windows change with the batch, so lookups read only probes that
