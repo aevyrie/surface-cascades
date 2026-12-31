@@ -2,8 +2,8 @@
 //!
 //! Stack j is the cascade of `nls` levels with base spacing sb = s0·2^j; level entry e = j·nls + k has spacing
 //! s = sb·2^k on the plain cascade's lattice (cells counted from the scene bounds' corner, the anchor). Lookups read
-//! stack j inside its selection box, the camera ± K·sb, crossfading to stack j+1 across a band of BAND_CELLS·sb
-//! inside its faces. Entry e stores probes in a window of cells around the camera covering that box, its band and
+//! stack j inside its selection box, the camera ± K·sb, crossfading to stack j+1 across the outer share
+//! BAND of it. Entry e stores probes in a window of cells around the camera covering that box, its band and
 //! a cell of trilinear support (level 0), widened by one of its own cells above (level 0's parents), plus its lag: the
 //! window moves by whole cells when the camera is more than LAG base cells (at least 3/4 of a cell) off its centre. An
 //! axis the window spans whole stays put.
@@ -158,8 +158,11 @@ const FIRST: &str = "first probes 2";
 const SIZES: &str = "ring sizes 3";
 /// a free slot's position: far outside any window
 pub const FAR: Vec3 = Vec3::splat(1e9);
-/// crossfade band at each selection box face, in base cells of the stack
-pub const BAND_CELLS: f32 = 2.0;
+/// crossfade band inside each selection box face, as a share of the box's half-extent: two stacks' light differs a little,
+/// and over a band of a few cells the difference shows as an edge that follows the camera
+pub const BAND: f32 = 0.25;
+/// cells a window reaches past its selection box, in base cells of the stack
+const PAST_CELLS: f32 = 3.0;
 /// most stacks (entries.wgsl ring_lo / ring_hi)
 pub const MAX_STACKS: usize = 16;
 /// how far outside the view frustum a cell counts as in view, in the level's cells (trilinear support, the parents'
@@ -652,7 +655,7 @@ impl Boxes {
     /// stack j's selection box at camera cam (the last stack: everything), and its band; faces beyond the bounds are
     /// open (±1e9)
     pub fn sel_box(&self, j: usize, cam: Vec3) -> (Vec3, Vec3, f32) {
-        let band = BAND_CELLS * self.sb(j);
+        let band = BAND * self.k * self.sb(j);
         if self.single || j + 1 == self.stacks {
             return (Vec3::splat(-1e9), Vec3::splat(1e9), band);
         }
@@ -1018,10 +1021,10 @@ impl RingSet {
         rs.boxes.stacks = n_stacks;
         for j in 0..n_stacks {
             let sb = rs.sb(j);
-            // coverage radius around the camera: the box, its band and a cell of support (level 0); one of its own
-            // cells more above (the parents of level 0's outermost probes; further up, parents missing at the window
-            // edge drop out of the link weights, as at the scene bounds)
-            let r0 = (k + BAND_CELLS + 1.0) * sb;
+            // coverage radius around the camera: the box and PAST_CELLS (level 0's cell of trilinear support, the rest
+            // spare); one of its own cells more above (the parents of level 0's outermost probes; further up, parents
+            // missing at the window edge drop out of the link weights, as at the scene bounds)
+            let r0 = (k + PAST_CELLS) * sb;
             for kk in 0..nls {
                 pause().await;
                 let s = sb * 2f32.powi(kk as i32);

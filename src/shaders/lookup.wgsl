@@ -33,17 +33,21 @@ fn coarser(lv: i32) -> i32 {
   if (t + 1 >= lvl.num.x) { return -1; }
   return stack_top(t + 1);
 }
-// (stack, weight of the next stack) at p
-fn ring_pick(p: vec3f) -> vec2f {
+// (stack, weight of the next stack) at p, the crossfade across `cells` base cells inside the box, or (0) across the
+// stack's whole band (rings.rs BAND)
+fn ring_fade(p: vec3f, cells: f32) -> vec2f {
   let ns = lvx.st.y;
   for (var j = 0; j < ns; j++) {
     let lo = lvx.ring_lo[j]; let hi = lvx.ring_hi[j];
     let m3 = min(p - lo.xyz, hi.xyz - p); let m = min(m3.x, min(m3.y, m3.z));
-    if (m >= lo.w || j == ns - 1) { return vec2f(f32(j), 0.); }
-    if (m > 0.) { return vec2f(f32(j), 1. - m / lo.w); }
+    let w = select(lo.w, min(lo.w, cells * lvx.c[j * nls()].x), cells > 0.);
+    if (m >= w || j == ns - 1) { return vec2f(f32(j), 0.); }
+    if (m > 0.) { return vec2f(f32(j), smoothstep(0., 1., 1. - m / w)); }
   }
   return vec2f(f32(ns - 1), 0.);
 }
+// The crossfade of all lookups but the near trace's (near_levels): every point in it reads two stacks, so it is narrow
+fn ring_pick(p: vec3f) -> vec2f { return ring_fade(p, 2.); }
 // Global probe index of window cell c of level entry lv, or -1. Cells past the level's lattice over the scene bounds
 // clamp to its edge, so surfaces just outside the probe bounds use the outermost probes; cells outside the window have
 // none.
@@ -1097,10 +1101,11 @@ fn near_level_j(j: i32, p: vec3f, lmin: i32) -> i32 {
   return b + clamp(max(i32(lod_level(p)) - j, lmin), 1, max(stack_top(b) - b, 1));
 }
 // Near levels at p: (stack ring_pick's level, the next stack's level, the next stack's weight); across the band both
-// are traced and crossfaded like irr_at.
+// are traced and crossfaded, over the whole band: this is the diffuse light the eye sees, where two stacks' light differs a
+// little and a narrow crossfade shows as an edge.
 struct NearLv { a: i32, b: i32, w: f32 }
 fn near_levels(p: vec3f, lmin: i32) -> NearLv {
-  let rp = ring_pick(p); let j = i32(rp.x);
+  let rp = ring_fade(p, 0.); let j = i32(rp.x);
   let a = near_level_j(j, p, lmin);
   if (rp.y <= .001) { return NearLv(a, a, 0.); }
   return NearLv(a, near_level_j(j + 1, p, lmin), rp.y);

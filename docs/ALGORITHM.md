@@ -241,8 +241,8 @@ base spacing s_b = s₀·2ʲ, intervals from l₀·2ʲ, r = 4·2ᵏ at its level
 Lookups read stack j inside its selection box, the camera ± K·s_b. K is the distance, in base cells, at which a
 base cell projects to the probe footprint lodPx (`viewer::PROBE_PX`, 6 pixels; the LOD below uses the same
 constant): K = H / (lodPx · 2·tan(fov/2)) at view height H, so a stack covers the distances where its base spacing
-is the finest the screen can resolve, and the next stack takes over where the screen shrinks it below lodPx. Across a band of 2 s_b inside each
-face of box j (faces beyond the scene bounds are open), every lookup crossfades to stack j+1: irradiance, radiance,
+is the finest the screen can resolve, and the next stack takes over where the screen shrinks it below lodPx. Across the outer quarter of
+box j (`rings.rs` BAND; faces beyond the scene bounds are open) every lookup crossfades to stack j+1: irradiance, radiance,
 the cached direct light at probe-ray hits, and the viewer's near trace (it traces to the farther of the two stacks'
 near distances, counts each hit for each stack whose distance it falls within, and mixes the two stacks' merged
 radiance with the band weight). No lookup switches stacks at a box face; the box moves with the camera, so a fixed

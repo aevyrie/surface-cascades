@@ -509,9 +509,15 @@ var<private> g_near_n: u32;
 const NEAR_UNIT: f32 = 4.;
 struct NearT { T: vec3f, c: f32, cov: f32, occ: f32 }
 fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
-  // across a ring band the trace serves both stacks' near levels: a hit counts for level a within its d0 and for b
-  // within its own, crossfaded by the band weight (near_levels)
-  let nl = near_levels(pn, i32(vu.near.z));
+  // across a ring band (near_levels) the grid's points go over to the next stack one after another: of the 9 patterns,
+  // which weigh alike in near_filter_main, as many trace for the next stack as its weight says, and one, in between,
+  // for both. That one's hits count for level a within its d0 and for b within its own, crossfaded by its weight. The
+  // patterns go over in an order that spreads those gone over the strata of the polar angle.
+  var nl = near_levels(pn, i32(vu.near.z));
+  if (nl.w > 0.) {
+    nl.w = saturate(9. * nl.w - f32((4u * u32(9. * rot.x)) % 9u));
+    if (nl.w >= 1.) { nl.a = nl.b; nl.w = 0.; }
+  }
   let da = vu.near_dist.x * near_level_start(nl.a); let db = vu.near_dist.x * near_level_start(nl.b);
   let d0 = select(da, max(da, db), nl.w > 0.);
   let t = normalize(select(cross(n, vec3f(1., 0., 0.)), cross(n, vec3f(0., 1., 0.)), abs(n.y) < .999)); let b = cross(n, t);
