@@ -565,8 +565,9 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
   // the merged radiance the hits occlude (near_open counted it). The hits sample a part of the hemisphere near_open
   // integrates, so their estimate cannot exceed it; where the two disagree (probes whose normals differ from the
   // pixel's, as in a corner, carry near_open's L1-SH ratio but give the hits their own texels) it is capped there.
-  // Across a ring band, each stack's part is capped by its own near_open and the two are crossfaded.
-  var M = vec3f(0.); var cv = vec2f(0.);
+  // Across a ring band, each stack's part is capped by its own near_open and the two are crossfaded, by the band's weight
+  // times the stack's coverage: where one has no probes the other gives all of T, whose lack of coverage near_indirect fills.
+  var M = vec3f(0.); var cv = vec2f(0.); var part = vec2f(0.);
   if ((VSKIP & 2048u) == 0u) {
     var uv: array<vec2f, 16>;
     for (var s = 0; s < 2; s++) {
@@ -579,7 +580,14 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
         for (var i = 0; i < 16; i++) { if (i >= nr) { break; } uv[i] = clamp(huv[i] * rf, vec2f(.5), vec2f(rf - .5)); }
         Lf = min(PI * rad_level_sum_uv(lv, q, n, &uv, sel, nr) / f32(nr), U.E);
       }
-      M += wt * (U.E - Lf); cv += wt * vec2f(U.c, U.cov);
+      let k = wt * U.cov; M += k * (U.E - Lf); cv += vec2f(wt * U.c, k); part[s] = k;
+    }
+    if (cv.y > 0.) {
+      M /= cv.y; part /= cv.y; var q = 0;
+      for (var i = 0; i < 16; i++) {
+        let a = (hit >> u32(i)) & 1u; let b = (hitb >> u32(i)) & 1u; if ((a | b) == 0u) { continue; }
+        g_near_w[q >> 2u][q & 3] = open * g_near_c[i >> 2u][i & 3] * dot(part, vec2f(f32(a), f32(b))) * PI / f32(nr); q++;
+      }
     }
   }
   return NearT(open * M, cv.x, cv.y, nh / f32(nr));
