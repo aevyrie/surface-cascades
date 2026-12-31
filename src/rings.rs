@@ -1397,18 +1397,29 @@ impl RingSet {
                     *least = r;
                 }
             };
-            for (&key, c) in en.known.chunks.iter().filter(|(_, c)| c.held < c.cells.len()) {
-                if read(IVec3::from_array(key) * CHUNK, CHUNK) < least {
-                    c.cells.iter().filter(|w| en.slot_at(w.0) < 0).for_each(|w| missing(w.0, &mut least));
-                }
-            }
+            // chunks with cells without a probe, some of them maybe in view: the nearest first, until none can bring the reach down
+            let r = 0.5 * 3f32.sqrt() * CHUNK as f32 * en.s;
+            let may = |key: [i32; 3]| {
+                let at = read(IVec3::from_array(key) * CHUNK, CHUNK);
+                let c = self.anchor + (IVec3::from_array(key).as_vec3() + 0.5) * CHUNK as f32 * en.s;
+                (at < least && io.view.is_none_or(|v| v.outside(c) - r <= VIEW_MARGIN * en.s)).then_some((at, key))
+            };
+            let known = en.known.chunks.iter().filter(|(_, c)| c.held < c.cells.len()).map(|(&key, _)| key);
+            let mut chunks: Vec<(f32, [i32; 3])> = known.chain(en.pending.chunks.keys().copied()).filter_map(may).collect();
+            chunks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             let mut cells = vec![];
-            for (&key, &c) in &en.pending.chunks {
-                if read(IVec3::from_array(key) * CHUNK, CHUNK) < least {
-                    cells.clear();
-                    Pending::cells_of(key, c, &mut cells);
-                    cells.iter().for_each(|&a| missing(a, &mut least));
+            for (at, key) in chunks {
+                if at >= least {
+                    break;
                 }
+                cells.clear();
+                if let Some(&c) = en.pending.chunks.get(&key) {
+                    Pending::cells_of(key, c, &mut cells);
+                }
+                if let Some(c) = en.known.chunks.get(&key) {
+                    cells.extend(c.cells.iter().map(|w| w.0).filter(|&a| en.slot_at(a) < 0));
+                }
+                cells.iter().for_each(|&a| missing(a, &mut least));
             }
             io.flight.iter().filter(|f| f.e == e).flat_map(|f| &f.cells).for_each(|&a| missing(a, &mut least));
             reach[j] = least;
