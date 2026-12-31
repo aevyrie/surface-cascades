@@ -1328,10 +1328,6 @@ const DL_SPLIT: f32 = .02;   // the cover that must be given back after a lit-si
 // by its silhouette (dl_escape), whose nearest exits also give the open side, and one the ray passes by its closest
 // approach, whose side the distances at the rim give (4 more samples, taken only once a second occluder is met or this one is left behind).
 // cover_add joins them by their sides.
-// The least step of dl_cone, and the samples after which it answers by what it has met: set for the pixels marched themselves (dl_own).
-// Their rays graze what throws the shadow, and would creep along it by steps no pixel can show.
-var<private> g_dl_least: f32 = 0.;
-var<private> g_dl_most: i32 = 1000;
 fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
   var res = 1.; var vis = 1.; var t = select(.01, sk.y, .01 >= sk.x && .01 < sk.y);
   var C = vec3f(0.);                                                              // the occluders seen (cover_add)
@@ -1390,7 +1386,7 @@ fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
         }
         if (t_in < 0.) { t_in = mix(t_p, t, clamp(d_p / max(d_p - d, 1e-6), 0., 1.)); xc = 1.; }
         t_p = t; d_p = d;
-        t += max(-d, max(clamp(.25 * tan_a * t, .01, SH_WALL), .5 * g_dl_least));
+        t += max(-d, clamp(.25 * tan_a * t, .01, SH_WALL));
       }
       // a solid run ends, at this open sample or at the ray's end: its escape
       if (t_in >= 0. && (!inside || t >= tmax)) {
@@ -1446,15 +1442,14 @@ fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
         x_p = x;
       } else { d = max(d, .01); }
       t_p = t; d_p = d;
-      var st = max(clamp(d, max(clamp(.5 * tan_a * t, .002, SH_WALL), g_dl_least), max(.5, g_dl_least)), (SH_LIP * d - tan_a * t) / (1. + tan_a));
+      var st = max(clamp(d, clamp(.5 * tan_a * t, .002, SH_WALL), .5), (SH_LIP * d - tan_a * t) / (1. + tan_a));
       if (legacy) { st = clamp(d, .002, .5); }
       t += st;
       // across sk every sample keeps the cone's radius: none of them could change res, vis or C, unless a
       // minimum below 1 is being tracked (it may end at one of them)
       if (t >= sk.x && t < sk.y && (xc >= 1. || xc < 0.)) { t = sk.y; xs = 1.; x_p = 1.; }
     }
-    if (t >= tmax || n >= g_dl_most) {
-      if (inside && t < tmax) { return 0.; }
+    if (t >= tmax) {
       // the last minimum: on its own it is res
       if (!done && C.z > 0. && t_in < 0. && xc >= 0. && xc < 1.) {
         pc = edge_cover(xc); tc = vec2f(tm); done = true;
@@ -1700,8 +1695,6 @@ fn dl_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) wid
   // (dl_sum_main adds the irradiance of the others)
   if (!refine && dl_stride() > 1u) { hist[a.k.y + 1u] = vec4f(r.E, 0.); }
 }
-const DL_OWN_STEP: f32 = 2.;   // a listed pixel's rays' least step, in pixels at the receiver
-const DL_OWN_MOST: i32 = 32;   // and the samples they take at most
 @compute @workgroup_size(8, 8)
 fn dl_ray_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
   let cells = lists[0]; let list = dl_listed(); let g = dl_grid(); let at = 8u + 2u * g.x * g.y + 64u * wid.x + li;
@@ -1717,7 +1710,6 @@ fn dl_ray_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id)
   g_dl_f = Words(); var h = vec4u(0u);
   if (!list) { h = bitcast<vec4u>(hist[a.k.y]); lights = h.z; if (lights == 0u) { return; } dl_load(a.k); }
   let hit = dl_hit(a.px);
-  if ((cells & DL_OWN) != 0u) { g_dl_least = DL_OWN_STEP * 2. * frame.tan_h / frame.res.y * dot(hit.p - frame.eye.xyz, frame.fw.xyz); g_dl_most = DL_OWN_MOST; }
   dl_rays(a.px, hit.p, hit.n, lights);
   if (!list) { dl_store(a.k, h.z, h.w); return; }
   let i = firstTrailingBit(lights);
