@@ -1,23 +1,3 @@
-// Light visibility cache (lookup.wgsl vis_word): one thread per level-0 probe with work (scan, main) proves, from the static distance
-// field, which lights no point x within rho = VIS_RHO spacings of the probe can see. soft_shadow returns 0 when its
-// segment from x toward the light's centre has a sample deeper inside solid (not a direct light) than the cone's
-// radius tan_a t there. The march never steps past a zero of the distance, and inside solid steps by the depth (at
-// most .03), so a point of the segment at depth >= 2 tan_a t (+ .06) puts a sample at depth >= tan_a t: its run's
-// samples straddle the point within half that depth, or one of them, before it, is that deep. The march stops short
-// of the centre: by the sphere's radius, or for a rectangle by direct_light's `clear`, at most REACH below. (It
-// starts .01 off the surface along the normal, aiming from the surface point: VIS_OFF absorbs that.) So a light is
-// blocked for the whole ball when every such segment crosses a region that deep:
-// - find a solid run along the axis from the probe toward the light (between the ball and the light's sphere),
-//   with the surface normal where the axis enters it, and its deepest point;
-// - every segment from the ball crosses the plane through that point (normal: the entry normal) inside the image
-//   of the disk of radius rho' (the ball's shadow along the segments) on that plane;
-// - sample the disk on a grid of spacing h: every point of the plane image lies within e = h/√2 · stretch of a
-//   sample's image, so samples at least e + 2.5 tan_c (s + 2 rho + .05) + .06 deep in solid cover it, where tan_c
-//   bounds the cone's tan_a over the ball and s + 2 rho + .05 the march's t at the crossing.
-// A probe is tested once, then again after a light moves if a visible pixel read it within VIS_HOLD frames (lod.rs
-// HOLD); without LOD stamps every probe is. A light only moves in a test's favour by being retested, never by a
-// stale bit: lookup.wgsl drops bits tested before the light last moved. A light out of the ball's reach (below
-// LIGHT_CUT everywhere in it, vis_unreached) gets its bit without the test, so a moving light's retests stay near it.
 // Shadow factors (probe-ray hits, lookup.wgsl hit_light): every probe's soft shadow toward each light, from its
 // position, below its surface's horizon too (direct_light_m with g_vis_all), movers included, for probes read at
 // hits within VIS_HOLD frames, the static and the dynamic lights apart (solver.rs vis_stamps): a moving light costs a
@@ -30,90 +10,6 @@
 // frame of the last change, at most its stamp) and its static lights are current, every static light's factor still
 // holds, static-only or marched with the moving objects: the refresh keeps them all and only advances its stamp. A
 // factor marched with the moving objects is marched in two parts, the static field's kept (see the march below).
-const VIS_N: i32 = 7;             // grid samples per side of the disk
-const VIS_FILL: u32 = 8u;         // probes never tested are first tested over this many frames
-const VIS_OFF: f32 = .015;
-
-fn vis_dist(q: vec3f) -> f32 { return shadow_static_d(q); }
-fn vis_normal(q: vec3f) -> vec3f {
-  var g = vec3f(0.);
-  for (var i = 0; i < 6; i++) {   // (one call site: compilers inline every call)
-    let ax = select(vec3f(0.), vec3f(1.), vec3i(i >> 1u) == vec3i(0, 1, 2)); let s = select(1., -1., (i & 1) == 1);
-    g += ax * (s * vis_dist(q + ax * (s * .01)));
-  }
-  return normalize(g + vec3f(1e-9));
-}
-// every segment from the ball (P, rho) toward the light (centre c and radius R, or direction l for the sun) crosses
-// solid at the plane through m with normal nrm
-fn vis_plane(P: vec3f, rho: f32, rp: f32, l: vec3f, sun: bool, c: vec3f, R: f32, m: vec3f, nrm: vec3f, tan_c: f32) -> bool {
-  let ca = abs(dot(nrm, l)) - select(rho / length(c - P), 0., sun);   // lowest cosine over the segments
-  if (ca < .25) { return false; }
-  let h = 2. * rp / f32(VIS_N - 1);
-  let e = 1.25 * h * .7072 / ca + VIS_OFF;
-  let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(l.y) > .9);
-  let e1 = normalize(cross(l, up)); let e2 = cross(l, e1);
-  let sl = max(start_skip(P), .02);
-  // one loop without returns inside it, each condition stated as what the proof needs (a NaN proves nothing)
-  var ok = true;
-  for (var i = 0; i < VIS_N * VIS_N; i++) {
-    if (!ok) { break; }
-    let u = vec2f(f32(i / VIS_N), f32(i % VIS_N)) * h - rp;
-    if (length(u) > rp + h * .7072) { continue; }
-    let x = P + e1 * u.x + e2 * u.y;
-    let dir = select(normalize(c - x), l, sun);
-    let den = dot(nrm, dir);
-    let s = dot(nrm, m - x) / den; let q = x + dir * s;
-    // the crossing lies ahead of every point of the ball, past the stretch its ray may skip (start_skip), and short of the
-    // light's sphere (the sun: of the rays' end, R from P)
-    ok = abs(den) >= .2 && s * dot(dir, l) >= rho + e + sl;
-    ok = ok && select(length(c - q) >= R + e + .02, s <= R - 2. * rho - e, sun);
-    if (ok) { ok = vis_dist(q) <= -(e + 2.5 * tan_c * (s + 2. * rho + .05) + .06); }
-    if (ok && static_lights()) { ok = !is_direct_light(shadow_static_id(q)); }
-  }
-  return ok;
-}
-// light slot i (common.wgsl N_SLOTS) blocked for every point within rho of P
-fn vis_test(P: vec3f, rho: f32, i: u32) -> bool {
-  let sun = i == 8u;
-  var l: vec3f; var D = 0.; var R = 0.; var c = vec3f(0.); var tan_c = .02;
-  if (sun) {
-    if (dot(frame.sun_col.xyz, frame.sun_col.xyz) <= 0.) { return false; }
-    l = normalize(frame.sun_dir.xyz); D = sun_end(P, l, -rho);
-  } else if (i < 8u) {
-    c = frame.light_pos_r[i].xyz; R = frame.light_pos_r[i].w; D = length(c - P); l = (c - P) / max(D, 1e-6);
-    tan_c = R / sqrt(max((D - rho) * (D - rho) - R * R, 1e-6));
-  } else {
-    let j = 4u * (i - 9u); let e1 = frame.rects[j + 1u].xyz; let e2 = frame.rects[j + 2u].xyz;
-    c = frame.rects[j].xyz + .5 * (e1 + e2); D = length(c - P); l = (c - P) / max(D, 1e-6);
-    // the most by which the ray of a point in the ball ends short of the light (rect_short; it grows with the distance)
-    let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
-    tan_c = rect_long(e1, e2) / max(D - rho, 1e-6);   // pixels read the proof too
-    R = (D + rho) * rect_short(re, abs(dot(l, a)) / la - 2. * rho / max(D - rho, 1e-6), D + rho, shadow_slack(c));
-  }
-  if (D <= rho + R + .05) { return false; }
-  tan_c = max(tan_c, .004);
-  let rp = select(rho * D / sqrt(D * D - rho * rho), rho, sun);
-  var t = rho + .02; var inside = false; var nrm = vec3f(0.); var m = vec3f(0.); var deep = 0.; var runs = 0;
-  var blocked = false;
-  for (var k = 0; k <= 128; k++) {
-    let end = k == 128 || t >= D - R - .02;
-    let q = P + l * t; var d = 0.; if (!end) { d = vis_dist(q); }
-    if (d < 0.) {
-      if (!inside) { inside = true; nrm = vis_normal(q); deep = 0.; }
-      if (d < deep) { deep = d; m = q; }
-      t += max(-d, .01);
-      continue;
-    }
-    // a run ended, or the march did inside one
-    if (inside) {
-      inside = false; runs++;
-      blocked = vis_plane(P, rho, rp, l, sun, c, select(R, D, sun), m, nrm, tan_c);
-    }
-    if (blocked || end || runs >= 3) { break; }
-    t += max(d, .01);
-  }
-  return blocked;
-}
 
 // light slot i (sphere lights and rectangles) gives every point within rho of P less than LIGHT_CUT irradiance, so
 // direct_light drops it there anyway: an upper bound, the light's whole area facing a point at its nearest distance
@@ -189,12 +85,6 @@ fn bodies_moved() -> bool {
   for (var j = su.mv_n.x; j < su.mv_n.y; j++) { if (su.mv[5u * j + 4u].w > 0.) { return true; } }
   return false;
 }
-// frame light i last moved
-fn vis_moved(i: u32) -> u32 {
-  if (i < 8u) { return u32(frame.light_col[i].w); }
-  if (i == 8u) { return u32(frame.sun_dir.w); }
-  return u32(frame.rects[4u * (i - 9u) + 3u].w);
-}
 
 // The frame's work, listed by `scan`: marches, one per light whose factor a probe has marched, and the probes with work.
 // `main` runs over both, one thread each: over the marches, then over the probes, which take in their marches' factors
@@ -209,15 +99,14 @@ struct VisCount { x: atomic<u32>, y: u32, z: u32, n: atomic<u32>, mode: u32, at:
 // A march: its probe (VJ_K), its light, and of its probe's need whether the light is dynamic, whether the probe's
 // kept factors are current and whether this is a full refresh; its thread writes the result over it: the light's
 // factor and its static-only one (8 bits each), which of them it marched, and whether the light was proved clear of the
-// moving objects. A probe: VQ_P words, itself with its need's bits, its first march, its marches' lights (in order) and
-// the lights whose blocked bits to test.
+// moving objects. A probe: VQ_P words, itself with its need's bits, its first march and its marches' lights (in order).
 const VJ_K: u32 = 0xffffffu;
 const VJ_DYN: u32 = 1u << 29u;
 const VJ_CUR: u32 = 1u << 30u;
 const VJ_DUE: u32 = 1u << 31u;
 const VP_TRACKED: u32 = 1u << 28u;
 const VP_HELD: u32 = 1u << 29u;
-const VQ_P: u32 = 4u;
+const VQ_P: u32 = 3u;
 const VR_FAC: u32 = 1u << 16u;
 const VR_STAT: u32 = 1u << 17u;
 const VR_CLEAR: u32 = 1u << 18u;
@@ -242,8 +131,6 @@ fn vis_point(k: i32) -> VisProbe {
   return VisProbe(mu.pos[m].xyz + mu.rot[m] * p.xyz, normalize(mu.rot[m] * n.xyz), m, ok);
 }
 // What probe k needs this frame:
-// - stale: the lights whose blocked bits to test (base probes). Tested once, then again after a light moves if a visible
-//   pixel read the probe recently.
 // - m: the lights whose shadow factors to march, for probes read at probe-ray hits recently (hits don't read them without
 //   direct light: read). The dynamic lights' (frame.num_rects.y) on the probe's turn (dyn), one frame in VIS_PERIOD, if
 //   one moved since it last did, or at once where they are older than that; of those that reach a hit reading the
@@ -254,23 +141,15 @@ fn vis_point(k: i32) -> VisProbe {
 //   VIS_PERIOD frames, hits reading coarser levels meanwhile. The factors kept from before (cur) hold for the static
 //   field at the probe's position, so a mover's probes keep none across a move or a gap: while it moves they are
 //   refreshed in full, on their turn as the dynamic lights' factors.
-struct VisNeed { stale: u32, dyn: bool, dm: u32, m: u32, sw: u32, due: bool, cur: bool, tracked: bool }
+struct VisNeed { dyn: bool, dm: u32, m: u32, sw: u32, due: bool, cur: bool, tracked: bool }
 fn vis_static_light(i: u32) -> bool {
   return !((frame.num_rects.y & (1u << i)) != 0u || (i >= min(frame.num_lights, MAX_LIGHTS) && i < 8u) || i >= n_slots()
            || (i == 8u && !(dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.)));
 }
 fn vis_need(k: i32, q: VisProbe) -> VisNeed {
-  var r = VisNeed(0u, false, 0u, 0u, 0u, false, false, false);
+  var r = VisNeed(false, 0u, 0u, 0u, false, false, false);
   let F = u32(frame.sun_col.w); let world = q.mv < 0;
   let recent = !(frame.lod2.x > 0.) || u32(frame.lod2.w) <= VIS_HOLD;
-  if (k < lvx.st.z) {
-    let st = g_need[vis_at(k, 0)];
-    if (st == 0u) {
-      if ((u32(k) + F) % VIS_FILL == 0u) { r.stale = ALL_SLOTS; }
-    } else if (recent || g_need[4 * k] + VIS_HOLD >= u32(frame.lod2.w)) {
-      for (var i = 0u; i < S_SLOTS; i++) { if (i < n_slots() && vis_moved(i) > st) { r.stale |= 1u << i; } }
-    }
-  }
   if (!((recent && world) || g_need[vis_at(k, 3)] + VIS_HOLD >= F) || frame.direct == 0u) { return r; }
   let turn = (u32(k) + F) % VIS_PERIOD == 0u;
   let sf = g_need[vis_at(k, 1)]; let last = sf != 0u && sf + 1u >= F;
@@ -293,22 +172,6 @@ fn vis_need(k: i32, q: VisProbe) -> VisNeed {
   return r;
 }
 
-// Base probe k's blocked bits of the lights `stale`, at the probe's own stack's spacing
-fn vis_bits(k: i32, P: vec3f, stale: u32) {
-  let n = min(frame.num_lights, MAX_LIGHTS); let ns = n_slots();   // (loops: S_SLOTS, unrolled)
-  let w = g_need[4 * k + 3];
-  let rho = VIS_RHO * lvx.c[entry_of(k)].x;
-  var bits = 0u;
-  for (var i = 0u; i < S_SLOTS; i++) {
-    if ((i >= n && i < 8u) || i >= ns) { continue; }
-    // keep a bit that is still current (its light didn't move since the last test)
-    if ((stale & (1u << i)) == 0u) { bits |= w & (1u << i); continue; }
-    if (vis_unreached(P, rho, i) || vis_test(P, rho, i)) { bits |= 1u << i; }
-  }
-  g_need[4 * k + 3] = bits;
-  g_need[vis_at(k, 0)] = u32(frame.sun_col.w);
-}
-
 @compute @workgroup_size(64)
 fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let k = i32(flat_id(gid, nwg));
@@ -322,7 +185,7 @@ fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let held = r.due && r.cur && frame.static_lights.y <= g_need[vis_at(k, 1)];
   var m = r.m;
   if (r.due && !held) { for (var i = 0u; i < S_SLOTS; i++) { if (vis_static_light(i)) { m |= 1u << i; } } }
-  if (r.stale == 0u && m == 0u && !r.due) {
+  if (m == 0u && !r.due) {
     if (r.tracked) { g_need[vis_at(k, 1)] = F; }
     return;
   }
@@ -335,7 +198,7 @@ fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   }
   let p = vq_n[1].at + VQ_P * vq_add(1u, 1u);
   vq[p] = u32(k) | need | select(0u, VP_TRACKED, r.tracked) | select(0u, VP_HELD, held);
-  vq[p + 1u] = j0; vq[p + 2u] = m; vq[p + 3u] = r.stale;
+  vq[p + 1u] = j0; vq[p + 2u] = m;
 }
 
 @compute @workgroup_size(64)
@@ -348,7 +211,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   // the lights marched on both fields or the static one (st), then on the moving objects alone (sp)
   var st = 0u; var sp = 0u; var out = 0u; var vs = 0.;
   if (store) {
-    if (vq[at + 3u] != 0u) { vis_bits(k, P, vq[at + 3u]); }
     if ((e & VP_TRACKED) != 0u) { g_need[vis_at(k, 1)] = F; }
     let m = vq[at + 2u]; if (m == 0u && !due) { return; }
     // the marches' factors into the probe's words (a refresh's static lights marched on the static field only: ex) and

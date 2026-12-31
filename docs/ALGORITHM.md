@@ -356,7 +356,7 @@ always updates: they trace their own interval and merge their parents' radiance 
 enough to read them.
 
 Level entries are numbered stack · levels + level. Every stack's level 0 comes first in the global probe order (they
-carry the light visibility cache, each proving over its own spacing, and the irradiance pass), the others after
+carry the light visibility cache, and the irradiance pass), the others after
 (near-field tiles). Probes of stack j > 0 deep inside box j − 1 (past its band and two cells) update only as linker
 parents, but for its top level's: where a finer level has no probe, lookups fall back to the coarser stacks' tops. Every level merges into the next level of its stack; a stack's top level merges into the next stack's top
 level (`rings::parent_entry`: the same directions at twice the spacing, so one parent texel per child texel), whose
@@ -777,7 +777,7 @@ a run through either keeps a sample inside it. A point deeper inside solid than 
 The receiver lies on a surface, so outside every solid: a ray that starts inside one starts in the margin by which the
 field there is wider than the scene (a thin solid's slab, or a coarse level's error, as beside a window's bar far away),
 and the march goes on 0.7 of that level's voxel along the ray. A solid that reaches so far covers the point still; the
-proofs below that a tile's or a probe's rays are all blocked count only solid beyond that stretch. A recess whose shaded
+proofs below that a tile's rays are all blocked count only solid beyond that stretch. A recess whose shaded
 part is narrower than about a voxel of the level it is read at loses that shadow.
 A light's unoccluded irradiance counts only its part above the receiver's horizon, so its shadow is the visible share
 of that part. A cone toward a light near the horizon reaches below the receiver's own plane, which the march reads as
@@ -815,19 +815,15 @@ a sample there is known to be no light from the page read alone. Other
 emissive geometry is light the cascades gather like any other radiance.
 
 A sun ray runs to where it leaves the scene's bounds, past which nothing casts a shadow (`lookup.wgsl` `sun_end`): the
-march, the probes' tests and the tiles' proofs below all take that end.
+march and the tiles' proofs below all take that end.
 
 A light's shadow march returns 0 when its segment from the shading point toward the light's centre passes a point
-deeper inside solid than the cone's radius there. Each cascade-0 probe proves, from the static distance field, which
-lights are blocked in that sense for every point within one cascade-0 spacing of it: some plane crossing all those
-segments is solid, deeper than 2.5 times the cone's radius plus margin, at a grid of samples dense enough that the
-samples' solid balls cover it (`light_vis.wgsl`). Shading points skip the march for a
-light their nearest such probe proved blocked, so the skip returns what the march would. A light that moved since a
-probe's test doesn't use its bit; movers never prove one. Probes that visible pixels read are retested when a light
-moves. A probe's bits and shadow factors are facts about the static geometry, so they stay valid while it stays the
-same: a clipmap window moving with the camera changes which level answers a point, not what is there, and a bit
-proved on a finer level stays as true as a fresh one on a coarser level. The cache is off where the static SDF is
-animated.
+deeper inside solid than the cone's radius there. That is proved per screen tile and light (`lookup.wgsl`
+`tile_blocked`): some point of the tile's axis lies so deep in static solid that every pixel's ray passes one that
+deep. Those pixels skip the march, and the skip returns what the march would.
+Probes' shadow factors are facts about the static geometry, so they stay valid while it stays the
+same: a clipmap window moving with the camera changes which level answers a point, not what is there. The cache is off
+where the static SDF is animated.
 
 The opposite case, a march that returns exactly 1, is proved per screen tile and light before the view pass (from the
 G-buffer), so those pixels skip the march; the skip, too, returns what the march would. A tile holds 8×8 of the pixels

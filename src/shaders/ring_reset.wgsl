@@ -2,8 +2,7 @@
 // index; bit 31: the slot took back the cell it last held, with the same probe; bit 30: it starts with light of its own,
 // written with its cell (rings.rs start_light). y: its first texel in the radiance, its
 // map's log2(side) from bit 28, 0 for a map without seam codes) its contribution stamps are zeroed, and, unless it took
-// back its cell, its blocked bits and light visibility words (blocked bits proved at the old cell's position would skip
-// lights at the new one; its shadow factors are the old position's) and its texels' seam codes (cascade.wgsl: traced
+// back its cell, its light visibility words (its shadow factors are the old position's) and its texels' seam codes (cascade.wgsl: traced
 // from the old position). A slot taken back keeps them: they
 // are its probe's, and light_vis.wgsl leaves free slots' words untouched. VIS_WORDS is prepended by solver.rs.
 // A slot with a new probe and no light yet is marked so (alpha 2: no probe to any lookup) until its first update, which
@@ -25,7 +24,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: 
   let lit = keep || ((list[i].x >> 30u) & 1u) != 0u;
   if (!lit) { irr[5 * g].w = bitcast<u32>(2.); } else if (bitcast<f32>(irr[5 * g].w) <= .5) { irr[5 * g].w = bitcast<u32>(-ru.now); }
   if (keep) { return; }
-  need[4 * g + 3] = 0u;
   for (var j = 0; j < VIS_WORDS; j++) { need[ru.vis0 + VIS_WORDS * g + j] = 0u; }
   let t0 = list[i].y & 0x0fffffffu; let lr = list[i].y >> 28u;
   if (lr > 0u) { for (var t = t0; t < t0 + (1u << (2u * lr)); t++) { rad[t].y &= 0xffffu; } }

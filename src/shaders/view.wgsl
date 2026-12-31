@@ -1426,7 +1426,7 @@ fn rect_axes(e1: vec3f, e2: vec3f, l: vec3f, D: f32) {
 // change from one tile to the next. On moving objects (px_moves), and where no probe covers the pixel, the strongest count whole, and the others take the mean factor of
 // those (dl_sum_main).
 // dl_known gives the lights that reach p, those to march, and the factors known without a march: a light proved blocked
-// (for the pixel's whole tile, tile_light_main, or by the probes, vis_blocked) has factor 0, one proved clear for the whole
+// (for the pixel's whole tile, tile_light_main) has factor 0, one proved clear for the whole
 // tile its plane share. A light is weak whose unshadowed irradiance at the pixel is at most weak_share / N of that of
 // all N lights reaching it (proved blocked or not, as above): together at most that share of it, so the probes' coarser
 // shadow, which they take, can move it by no more than that (the shadow quality setting's DL_WEAK).
@@ -1447,11 +1447,6 @@ fn dl_lit(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
   if (i == 8u) { return lit_sun(n, ro); }
   if (i < 8u) { return lit_sphere(i, p, n, ro); }
   return lit_rect(i - 9u, p, n, ro);
-}
-fn dl_moved(i: u32) -> f32 {   // the frame light i last moved
-  if (i == 8u) { return frame.sun_dir.w; }
-  if (i < 8u) { return frame.light_col[i].w; }
-  return frame.rects[4u * (i - 9u) + 3u].w;
 }
 fn dl_slots() -> u32 { return ((1u << min(frame.num_lights, MAX_LIGHTS)) - 1u) | 256u | (((1u << n_rects()) - 1u) << 9u); }
 fn dl_lum(L: Lit) -> f32 { return dot(L.K, vec3f(.2126, .7152, .0722)) * L.s; }
@@ -1501,11 +1496,11 @@ fn dl_known(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32) -> DlKnow
   var tot = 0.; for (var m = all; m != 0u; m &= m - 1u) { tot += g_dl_lum[firstTrailingBit(m)]; }
   let weak = weak_share * tot / f32(max(countOneBits(all), 1u));
   // those not proved blocked, those of them that are weak, those that the probes' factors count for
-  let vw = vis_word(ro); var open = 0u; var wk = 0u; var part = 0u;
+  var open = 0u; var wk = 0u; var part = 0u;
   for (var m = known; m != 0u; m &= m - 1u) {
     let i = firstTrailingBit(m); let b = 1u << i;
     if (g_dl_w[i] < 1.) { part |= b; }
-    if ((tm.z & b) != 0u || vis_blocked(vw, i, dl_moved(i))) { continue; }
+    if ((tm.z & b) != 0u) { continue; }
     open |= b; if ((tm.x & b) == 0u && g_dl_lum[i] <= weak) { wk |= b; }
   }
   var f = Words(); g_pf_ok = false;

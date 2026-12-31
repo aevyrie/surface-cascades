@@ -82,7 +82,7 @@ impl Prelude {
     }
     /// The light visibility cache (lookup.wgsl, light_vis.wgsl) holds where the static geometry never changes: every
     /// scene but one whose static SDF is animated. A clipmap's windows following the camera change which level answers
-    /// a point, not the geometry, so an entry proved on any level stays true.
+    /// a point, not the geometry, so a factor marched on any level holds.
     pub fn vis_cache(&self) -> bool {
         // VIS_CACHE=0 turns it off (A/B)
         !self.static_animated() && std::env::var("VIS_CACHE").map_or(true, |v| v != "0")
@@ -1166,13 +1166,13 @@ impl Solver {
         let p = prelude.clone();
         let vis = prelude.vis_cache().then(|| {
             // the marches and the probes with work, written by the scan (VisArgs: per dispatch [workgroups, 1, 1, count,
-            // mode, first word]), and the lists: 4 words per probe, then a march per probe and light
+            // mode, first word]), and the lists: 3 words per probe, then a march per probe and light
             let n = n_total + n_mv;
             let mut v = [0u32; 128];
-            v[..6].copy_from_slice(&[0, 1, 1, 0, 0, 4 * n]);
+            v[..6].copy_from_slice(&[0, 1, 1, 0, 0, 3 * n]);
             v[64..70].copy_from_slice(&[0, 1, 1, 0, 1, 0]);
             let args = storage_init_usage(device, "light vis sizes", &v, wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::UNIFORM);
-            let list = storage_zeroed(device, "light vis list", 4 * n as u64 * (4 + N_SLOTS as u64));
+            let list = storage_zeroed(device, "light vis list", 4 * n as u64 * (3 + N_SLOTS as u64));
             let src = std::sync::Arc::new(move || format!("{}\n{}", p.text(), src("light_vis.wgsl")));
             let part = |at: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &args, offset: at, size: wgpu::BufferSize::new(256) });
             let ls = layout(device, "light vis scan", &[storage_entry(0, false), storage_entry(1, false)]);
@@ -1678,8 +1678,7 @@ impl Solver {
         uploads.write_buffer(&self.pn_buf, (self.mats_at + 3 * id as u64) * 16, bytemuck::cast_slice(&m));
     }
 
-    /// Frame number and light-move stamps for the light visibility cache (common.wgsl Frame: sun_col.w = this frame,
-    /// the frame each light last moved in light_col[i].w, sun_dir.w and rects[4i + 3].w), and the split of the lights
+    /// Frame number for the light visibility cache (common.wgsl Frame: sun_col.w = this frame), and the split of the lights
     /// into static and dynamic (num_rects.y: the dynamic lights' bits; z, w: the frame since which a cached static or
     /// dynamic shadow factor is current), and the frame the moving geometry last changed (static_lights.y),
     /// and whether it changes other than as the mesh movers list (z).
@@ -1725,13 +1724,6 @@ impl Solver {
         u.num_rects[1] = mask;
         u.num_rects[2] = since_s;
         u.num_rects[3] = since_d;
-        for i in 0..MAX_LIGHTS {
-            u.light_col[i][3] = self.vis_moved[i] as f32;
-        }
-        u.sun_dir[3] = self.vis_moved[8] as f32;
-        for i in 0..MAX_RECTS {
-            u.rects[4 * i + 3][3] = self.vis_moved[9 + i] as f32;
-        }
         u.sun_col[3] = self.vis_frame as f32;
         // a mover moved, turned on or off (the fields' list, posed earlier this frame), or the time changed where
         // scene_dynamic reads it
@@ -1824,7 +1816,7 @@ impl Solver {
             serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light vis"), timestamp_writes: timer.writes("light vis") });
             // which of the world and mover probes have work, then their marches, then those probes (light_vis.wgsl:
-            // blocked bits for the base probes, shadow factors for all)
+            // shadow factors)
             pass.set_pipeline(&scan);
             pass.set_bind_group(0, &self.g0, &[]);
             pass.set_bind_group(1, &v.scan.1, &[]);

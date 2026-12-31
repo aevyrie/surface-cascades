@@ -25,10 +25,10 @@ fn set_word(a: ptr<function, Words>, w: u32, v: u32) { if (S_VEC == 1u) { (*a)[0
 fn factor(a: Words, i: u32) -> f32 { return unpack4x8unorm(word(a, i / 4u))[i % 4u]; }
 
 struct Frame {
-  sun_dir: vec4f,                       // xyz toward the sun, w = frame its direction last changed (light visibility)
+  sun_dir: vec4f,                       // xyz toward the sun
   sun_col: vec4f,                       // irradiance on a surface facing the sun (0 = no sun), w = this frame's number
   light_pos_r: array<vec4f, 8>,         // sphere lights: center, radius
-  light_col: array<vec4f, 8>,           // emitted radiance, w = frame its center or radius last changed
+  light_col: array<vec4f, 8>,           // emitted radiance
   params: array<vec4f, 8>,              // scene-defined
   eye: vec4f, rt: vec4f, up: vec4f, fw: vec4f,
   grid_min: vec4f,                      // cascade-0 grid origin, w = s0
@@ -111,8 +111,8 @@ fn hit_albedo(mat: Material, n: vec3f, rd: vec3f) -> vec3f {
 // run at from the wake lists (0: none), [4N + 4u + 2] its total luminance (fixed point), [4N + 4u + 3] its total
 // when it last counted as changed.
 // Only own changes wake readers, so a wake doesn't feed back on itself.
-// [4k + 3] of a level-0 probe: which lights it proved blocked; then, after the slices, VIS_WORDS per probe (vis_at(k, j);
-// light_vis.wgsl): 0 the frame its blocked bits were tested (level 0), 1 and 2 the frames its shadow factors of the
+// [4k + 3] is free. Then, after the slices, VIS_WORDS per probe (vis_at(k, j);
+// light_vis.wgsl): 0 is free, 1 and 2 the frames its shadow factors of the
 // static and of the dynamic lights (frame.num_rects.y) were computed, 3 the frame a probe-ray hit last read them,
 // 4 to 4 + SLOT_WORDS - 1 the shadow factor of each light (8 bits; slot i in byte i % 4 of word 4 + i / 4; lookup.wgsl
 // hit_light), VIS_STATIC which static lights' factors were marched on the static field only, VIS_SMASK which static

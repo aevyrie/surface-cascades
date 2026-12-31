@@ -494,13 +494,7 @@ var<private> g_sh_static: bool = false;
 var<private> g_vis_dyn: u32 = 0u;
 var<private> g_sh_dyn: bool = false;
 const LIGHT_CUT: f32 = .004;
-// Light visibility cache (light_vis.wgsl): for level-0 probe k, g_need[4k + 3] has bit i set if light slot i
-// (common.wgsl N_SLOTS) is blocked from every point within VIS_RHO cascade-0 spacings of the probe, and
-// g_need[vis_at(k, 0)] holds the frame it was tested. A shadow march from such a point returns 0, so direct_light
-// skips it. A bit counts only if tested no earlier than the light last moved; only static geometry proves a bit, so
-// movers never leave one stale. VIS_CACHE is false where the static geometry changes (Prelude::vis_cache); a clipmap's
-// windows following the camera change only which level answers a point, so a bit proved on any level stays true.
-// Every probe also caches each light's shadow factor at its position (vis_at(k, 4 ..); light_vis.wgsl), which
+// Light visibility cache (light_vis.wgsl): every probe caches each light's shadow factor at its position (vis_at(k, 4 ..); light_vis.wgsl), which
 // probe-ray hits read instead of marching (hit_light): the light reaching a hit feeds indirect light, a
 // probe-resolution quantity.
 const VIS_CACHE: bool = true;
@@ -509,26 +503,6 @@ const VIS_HOLD: u32 = 16u;
 // the factors that a moving light or a moving object's motion changes are marched again every so many frames, and read
 // until then (the change-response target); full refreshes of the factors spread over as many
 const VIS_PERIOD: u32 = 4u;
-const VIS_RHO: f32 = 1.;
-// (blocked bits, frame tested) of the nearest level-0 probe within VIS_RHO spacings of ro ((0, 0): none)
-fn vis_word(ro: vec3f) -> vec2u {
-  if (!VIS_CACHE) { return vec2u(0u); }
-  // stack ring_pick's: the proof holds for any probe within VIS_RHO of its spacing, so no blend is needed
-  let e = i32(ring_pick(ro).x) * nls(); let s = lvx.c[e].x; let B = lvx.b[e];
-  let b = vec3i(floor((ro - lvx.d[e].xyz) / s - .5));
-  var best = VIS_RHO * VIS_RHO * s * s; var kb = -1;
-  for (var j = 0; j < 8; j++) {
-    let c = b + vec3i(j & 1, (j >> 1) & 1, j >> 2);
-    if (any(c < vec3i(0)) || any(c >= B.xyz)) { continue; }
-    let k = g_index(cell_off(e, c)); if (k < 0) { continue; }
-    let d = g_pn[k].xyz - ro; let d2 = dot(d, d);
-    if (d2 <= best) { best = d2; kb = k; }
-  }
-  if (kb < 0) { return vec2u(0u); }
-  return vec2u(g_need[4 * kb + 3], g_need[vis_at(kb, 0)]);
-}
-// light i is proved blocked at w's probe, tested no earlier than the light last moved (frame `moved`)
-fn vis_blocked(w: vec2u, i: u32, moved: f32) -> bool { return (w.x & (1u << i)) != 0u && w.y >= u32(moved); }
 // Shadow rays start `lift` above the shading point along its normal: SH_LIFT for points on the distance field's own
 // surface (ray hits, probes), the field's hit tolerance and then some; a primary hit lies on the exact surface, which
 // the field may place up to half a voxel off (frame.bias), so its rays start that much higher (view.wgsl px_lift).
@@ -552,7 +526,6 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   if (frame.direct == 0u || g_dark || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * lift;
   if (g_vis_rec) { g_vis = array<f32, S_SLOTS>(); }
-  var vw = vec2u(0u); if (g_vis_use != ALL_SLOTS && g_sh_w == 0.) { vw = vis_word(ro); }
   let nl = min(frame.num_lights, MAX_LIGHTS); let nk = 1u + nl + n_rects();
   // the light being marched, and its march: cone j (-1 main, 0-3 sub-cones; -2 none: find the next light)
   var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var slot = -1;
@@ -561,7 +534,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   var kn = 0u; var mw = 1.;   // the march's share (g_sh_ref)
   loop {
     if (j == -2) {
-      // the next light whose shadow is marched; the others (proved by the tile or the probes, or switched off) add
+      // the next light whose shadow is marched; the others (by factor, or switched off) add
       // their light here
       var found = false;
       loop {
@@ -570,7 +543,6 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
         var skip: bool; s = 1.;
         if (k == 0u) {
           if (!((mask & 256u) != 0u && dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.)) { continue; }
-          if (vis_blocked(vw, 8u, frame.sun_dir.w)) { continue; }
           l = normalize(frame.sun_dir.xyz); let c = dot(n, l);
           if (!(c > 0.) && !g_vis_all) { continue; }
           K = frame.sun_col.xyz * c; tmax = sun_end(ro, l, 0.); tan_a = frame.sun_ext.x; skip = (VSKIP & 1u) != 0u; slot = 8;
@@ -585,7 +557,6 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
           let Ei = frame.light_col[i].xyz * f;
           let w = select(smoothstep(LIGHT_CUT, 2. * LIGHT_CUT, dot(Ei, vec3f(.2126, .7152, .0722))), 1., g_vis_all);
           if (w <= 0.) { continue; }
-          if (vis_blocked(vw, i, frame.light_col[i].w)) { continue; }
           let lr = frame.light_pos_r[i].xyz - ro; let Dr = length(lr); l = lr / Dr;
           K = Ei; s = w; tmax = max(Dr - R, .01); tan_a = sin_a / sqrt(1. - sin_a * sin_a); skip = (VSKIP & 2u) != 0u; slot = i32(i);
         } else {
@@ -602,7 +573,6 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
           let lv = c + .5 * (e1 + e2) - ro; let D = length(lv); l = lv / D;
           let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
           let clear = D * rect_short(re, abs(dot(l, a)) / la, D, shadow_slack(c + .5 * (e1 + e2)) + g_sh_w);
-          if (vis_blocked(vw, 9u + i, frame.rects[4u * i + 3u].w)) { continue; }
           K = frame.rects[4u * i + 3u].xyz; s = f; tmax = D - clear; tan_a = re * sqrt(abs(dot(l, a)) / la) / D; skip = (VSKIP & 2u) != 0u; slot = i32(9u + i);
         }
         var sh = 1.;
@@ -808,7 +778,7 @@ fn tile_light(b: u32, c: vec3f, rho: f32, lift: f32, B: array<vec4f, 4>) -> vec2
 // are less than max(r, .03) apart, one of them within half that of it, at depth > d0 - max(r, .03) / 2, and its
 // radius is below r + T max(r, .03): d0 >= r + (.5 + T) max(r, .03) makes it return there, if the later sample lies
 // short of the ray's end (fend) and within the march. The point is static solid, not a light's (its id), with no
-// moving object within the samples' reach (they read the static field there, as light_vis's blocked proof does).
+// moving object within the samples' reach (they read the static field there).
 // The walk starts at pixel t t0 (where tile_light's clear proof ended: no solid before it), past the stretch a ray that
 // starts inside solid skips (start_skip).
 fn tile_blocked(b: u32, c: vec3f, rho: f32, lift: f32, t0: f32) -> bool {
