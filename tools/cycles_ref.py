@@ -27,6 +27,7 @@ import bpy
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glb_import
+import sky_world
 
 a = sys.argv[sys.argv.index("--") + 1:]
 GLB, OUT = os.path.abspath(a[0]), os.path.abspath(a[1])
@@ -44,15 +45,7 @@ for o in sc.objects:
     if o.type == "LIGHT" and o.data.type == "SUN":
         o.data.angle = float(o.get("sun_angle", 0.00925))
 
-# environment: the glTF scene's extras {"sky": [r, g, b]} (uniform radiance), black without it
-sky = [float(x) for x in extras.get("sky", (0, 0, 0))]
-world = bpy.data.worlds.new("sky")
-world.use_nodes = True
-bg = world.node_tree.nodes["Background"]
-bg.inputs["Color"].default_value = (*sky, 1)
-bg.inputs["Strength"].default_value = 1.0 if max(sky) > 0 else 0.0
-sc.world = world
-print("SKY", sky)
+sc.world = sky_world.world(extras)      # the scene's sky
 
 sc.render.engine = "CYCLES"
 cy = sc.cycles

@@ -398,6 +398,9 @@ the glTF scene `<name>` (the dioramas' `night`), and the plain path its default 
   `assets/third_party/pica-pica/`), put together as in Bevy's Solari example: a sun, a soft sky light, and a robot with
   glowing eyes that drives laps. Camera presets `solari` (that example's view), `eye` and `overview`; qgate views
   `picapica-<camera>` (named only).
+- The sky of **picapica** and **bevy-city** (`"environment"` in a scene's extras, `src/sky.rs`): "Kloofendal 48d Partly
+  Cloudy (Pure Sky)" by Greg Zaal, sky edits by Jarod Guest (Poly Haven, CC0; `assets/third_party/poly-haven/`), its sun
+  taken out: `tools/sky_map.py`.
 - **bevy-city**: a procedural city after Bevy's `bevy_city` example (`examples/large_scenes/bevy_city`), static and
   without its cars, kitbashed from Kenney's City Kit Commercial, Roads and Suburban (<https://kenney.nl>, CC0; the
   pieces in `assets/third_party/kenney-city/`). Generated at load from a seed and a size (`--scene bevy-city`, 12 × 12

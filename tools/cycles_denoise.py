@@ -13,6 +13,7 @@ import bpy
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glb_import
+import sky_world
 
 a = sys.argv[sys.argv.index("--") + 1:]
 GLB, IN, OUT = (os.path.abspath(x) for x in a[:3])
@@ -23,11 +24,7 @@ W, H = (int(x) for x in opt("--res", "640x400").split("x"))
 
 # the scene as tools/cycles_ref.py loads it: the .glb, every animation at TIME_MS, the sky
 sc, extras = glb_import.load(GLB, TIME_MS)
-sky = [float(x) for x in extras.get("sky", (0, 0, 0))]
-world = bpy.data.worlds.new("sky")
-world.use_nodes = True
-world.node_tree.nodes["Background"].inputs["Color"].default_value = (*sky, 1)
-sc.world = world
+sc.world = sky_world.world(extras)
 
 sc.render.engine = "CYCLES"
 prefs = bpy.context.preferences.addons["cycles"].preferences
