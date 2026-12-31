@@ -1307,6 +1307,14 @@ impl Solver {
         }
         if let Polled::Done(batch, took) = polled {
             // (or the frames its writes take to upload: the next job runs meanwhile)
+            #[cfg(target_arch = "wasm32")]
+            if let [c] = batch.active.as_slice() {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 40 == 0 {
+                    let l = batch.lists.last();
+                    web_sys::console::log_1(&format!("CENSUS {c:?} work {:?} wake {:?} sweep {:?}", l.map(|l| l.work), l.map(|l| l.wake.clone()), l.map(|l| l.dirs.clone())).into());
+                }
+            }
             self.lists = batch.next_lists(self.job_frames.max(batch.writes.data.len().div_ceil(self.slice.upload())), took);
             self.cpu_ms.extend([("job time", batch.ms), ("job frames", self.job_frames as f64), ("job n lists", batch.lists.len() as f64), ("batch KB", batch.writes.data.len() as f64 / 1024.0), ("batch copies", batch.writes.copies.len() as f64)]);
             self.cpu_ms.extend(["job rings", "job active", "job marks", "job moved", "job lists"].into_iter().zip(batch.parts));
