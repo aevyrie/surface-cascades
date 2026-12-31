@@ -382,13 +382,13 @@ function buildControls(cat, st) {
 }
 
 const HINT = matchMedia('(pointer:coarse)').matches ? {
-  walk: 'Left stick walks · right stick or a drag looks',
-  fly: 'Left stick flies · right stick or a drag looks',
-  orbit: 'Drag to orbit · pinch to zoom · left stick moves',
+  walk: 'Left stick walks · right stick or a drag looks · the ball shoots a light',
+  fly: 'Left stick flies · right stick or a drag looks · the ball shoots a light',
+  orbit: 'Drag to orbit · pinch to zoom · left stick moves · the ball shoots a light',
 } : {
-  walk: 'Click, then the mouse looks, a click shoots a light · Esc frees it · WASD to walk · Shift runs · Space jumps',
-  fly: 'Drag to look · WASD to fly · Q/E down/up · Shift ×4 · wheel sets speed',
-  orbit: 'Drag to orbit · wheel or pinch to zoom',
+  walk: 'Click, then the mouse looks · a click or F shoots a light · Esc frees it · WASD to walk · Shift runs · Space jumps',
+  fly: 'Drag to look · WASD to fly · Q/E down/up · Shift ×4 · wheel sets speed · F shoots a light',
+  orbit: 'Drag to orbit · wheel or pinch to zoom · F shoots a light',
 };
 const hint = c => { $('hint').textContent = HINT[c.cam] || ''; };
 // The per-scene controls are built from the scene's first state snapshot (so URL-given and scene-default values show
@@ -446,13 +446,16 @@ async function lookAround() {
   if (TOUCH || captured()) return;
   try { await canvas.requestPointerLock(); } catch { /* the browser refused: dragging still looks */ }
 }
-// (once captured, a click shoots a glowing ball: orb.rs)
+// A glowing ball along the view (orb.rs): a click once the mouse is captured, F with any camera, a button on touch devices.
+const shoot = () => { try { wasm?.rc_set('shoot', '1'); } catch { /* the instance has stopped */ } };
 canvas.addEventListener('click', e => {
   if (!onFoot || e.pointerType === 'touch') return;
-  if (captured()) { try { wasm?.rc_set('shoot', '1'); } catch { /* the instance has stopped */ } } else lookAround();
+  if (captured()) shoot(); else lookAround();
 });
 addEventListener('keydown', e => {
-  if (onFoot && !freed && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && /^Key[WASD]$/.test(e.code)) lookAround();
+  if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.code === 'KeyF') shoot();
+  if (onFoot && !freed && /^Key[WASD]$/.test(e.code)) lookAround();
 });
 document.addEventListener('pointerlockchange', () => {
   if (!captured()) freed = true;
@@ -490,6 +493,12 @@ if (TOUCH) {
     // (a page put away mid-push may never hear of the finger lifting)
     document.addEventListener('visibilitychange', () => { if (document.hidden && id !== null) end({ pointerId: id }); });
   });
+  // the glowing ball: on pointerdown, so that it also works with both thumbs on the sticks
+  const ball = el('button', 'shoot ui'); ball.type = 'button'; ball.setAttribute('aria-label', 'Shoot a light');
+  ball.addEventListener('pointerdown', e => { e.preventDefault(); shoot(); });
+  ball.addEventListener('click', e => { if (e.detail === 0) shoot(); });   // (a screen reader's)
+  ball.addEventListener('contextmenu', e => e.preventDefault());
+  document.body.append(ball);
 }
 
 // ---- HUD ----------------------------------------------------------------------------------------------------------

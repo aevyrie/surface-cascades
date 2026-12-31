@@ -143,6 +143,11 @@ body.hidden #showbtn:hover{opacity:1;transition-duration:.15s}
 .pad::before{content:"";position:absolute;inset:14px;border-radius:50%;background:rgba(17,18,22,.35);border:1.5px solid rgba(255,255,255,.35)}
 .pad i{position:relative;width:52px;height:52px;border-radius:50%;background:rgba(255,255,255,.5);box-shadow:0 2px 10px rgba(0,0,0,.4);pointer-events:none}
 body.hidden .pad:not(.on){opacity:.2}
+/* shoots a glowing ball: beside the right thumbstick */
+.shoot{position:absolute;right:calc(var(--right) + 142px);bottom:calc(var(--bottom) + 14px);width:48px;height:48px;padding:0;border:0;border-radius:50%;
+  touch-action:none;opacity:.8;background:radial-gradient(circle,#fff 15%,#ffd08a 45%,#e8862e);box-shadow:0 0 16px rgba(255,170,80,.6)}
+.shoot:active{opacity:1;transform:scale(.92)}
+body.hidden .shoot{opacity:.2}
 
 /* small screens: the panel starts as a pill, the HUD sits at the bottom showing only its headline */
 @media (max-width:640px){
