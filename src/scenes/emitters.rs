@@ -1,4 +1,4 @@
-//! Small glowing solids: the emissive geometry whose light the ray passes compute from its shape (emitters.wgsl) instead of
+//! Small glowing solids: the emissive geometry whose light the ray passes compute from its shape (hit.wgsl) instead of
 //! by the rays that happen to meet it, whether it stands still or moves. A probe's rays land .3 to .6 m apart whatever the level, so a glowing thing smaller
 //! than that is met by one ray of one probe and missed by all of the next one's.
 //!
@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 
 /// most emitters a scene has: every texel that is traced goes through them all
 pub const MAX_EMITTERS: usize = 64;
-/// most patches an emitter is cut into (emitters.wgsl); a larger one is met by enough rays
+/// most patches an emitter is cut into (hit.wgsl); a larger one is met by enough rays
 const MAX_PATCHES: f32 = 8.0;
 /// what a table row's material is numbered in: rows of mover m have (m + 1) of it added (hit.wgsl EMIT_MOVER)
 const MOVER_STEP: usize = 1024;
@@ -38,7 +38,7 @@ impl Emitter {
         self.axes.iter().map(|a| a.length_squared()).sum::<f32>().sqrt()
     }
 
-    /// Its vec4s of the shaders' table (emitters.wgsl `emitter`).
+    /// Its vec4s of the shaders' table (hit.wgsl `emitter`).
     pub fn rows(&self) -> [[f32; 4]; 4] {
         let [u, v, w] = self.axes;
         let id = self.mat + MOVER_STEP * self.mover.map_or(0, |m| m + 1);
