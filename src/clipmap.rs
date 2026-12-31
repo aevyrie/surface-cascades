@@ -110,6 +110,8 @@ pub struct ClipCfg {
     pub levels: usize,
     /// mesh movers composited into the clipmap (default) or only evaluated directly
     pub movers_in_clip: bool,
+    /// the slots hold their corners' records (sharp.rs)
+    pub sharp: bool,
     pub cam0: Vec3,
     /// the static instances' world box
     pub world: (Vec3, Vec3),
@@ -637,11 +639,11 @@ struct Clip {
     mv_view: wgpu::TextureView,
     mv_pipe: Pipe<wgpu::ComputePipeline>,
     /// the slots' corners (sharp.rs): REC_TEXELS texels a slot, REC_ROW slots a row, the pool's, then the movers' pool's; and
-    /// the triangles the composite makes them from
+    /// the triangles the composite makes them from (None: without the setting `sharp`)
     rec_view: wgpu::TextureView,
     #[cfg(test)]
     recs: wgpu::Texture,
-    geo: wgpu::Buffer,
+    faces: Option<wgpu::Buffer>,
     /// the skinned meshes' bones at this frame's pose (PosedBone::rows)
     bones: Vec<[[f32; 4]; 4]>,
     /// this frame's composite jobs of static bricks: (world brick, level), (slot, list offset, count, 0)
@@ -778,31 +780,36 @@ impl FieldGpu {
                 "clip composite g0",
                 &[sampler_entry(7), uniform_entry(15), tex3d_entry(16, wgpu::TextureSampleType::Float { filterable: true }), storage_entry(17, true)],
             );
-            let l1 = layout(
-                device,
-                "clip composite g1",
-                &[
-                    dyn_uniform_entry(0, std::mem::size_of::<CompU>() as u64),
-                    storage_entry(1, true),
-                    storage_entry(2, true),
-                    storage_entry(3, false),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: MV_FORMAT, view_dimension: wgpu::TextureViewDimension::D3 },
-                        count: None,
-                    },
-                    storage_entry(5, true),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 6,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: REC_FORMAT, view_dimension: wgpu::TextureViewDimension::D2 },
-                        count: None,
-                    },
-                ],
-            );
-            let pipe = compute_pipeline(device, "clip composite", || format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl")), &[&l0, &l1]);
-            let mv_pipe = compute_pipeline_entry(device, "clip movers", || format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl")), "movers", &[&l0, &l1]);
+            // (with their corners' records the slots need the fields' triangles and the records' texture)
+            let rec_out = wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: REC_FORMAT, view_dimension: wgpu::TextureViewDimension::D2 },
+                count: None,
+            };
+            let mut e1 = vec![
+                dyn_uniform_entry(0, std::mem::size_of::<CompU>() as u64),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: MV_FORMAT, view_dimension: wgpu::TextureViewDimension::D3 },
+                    count: None,
+                },
+            ];
+            if cfg.sharp {
+                e1.extend([storage_entry(5, true), rec_out]);
+            }
+            let l1 = layout(device, "clip composite g1", &e1);
+            let sharp = cfg.sharp;
+            let code = move || match sharp {
+                true => format!("{}\n{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"), src("clip_sharp.wgsl")),
+                false => format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl")),
+            };
+            let pipe = compute_pipeline_entry(device, "clip composite", code, if sharp { "sharp" } else { "main" }, &[&l0, &l1]);
+            let mv_pipe = compute_pipeline_entry(device, "clip movers", code, if sharp { "sharp_movers" } else { "movers" }, &[&l0, &l1]);
             let movers = (cfg.movers_in_clip && !(s.movers.is_empty() && s.bodies.is_empty())).then(|| MoverBricks::new(nl));
             let mv_dims = if movers.is_some() { [9 * MV_XY, 9 * MV_XY, 9 * MV_LAYERS] } else { [1; 3] };
             let mv_view = device.create_texture(&tex3d_desc("clip mover bricks", mv_dims, MV_FORMAT, wgpu::TextureUsages::STORAGE_BINDING)).create_view(&Default::default());
@@ -823,7 +830,15 @@ impl FieldGpu {
             let slots = pool_tex.depth_or_array_layers() / 9 * POOL_XY * POOL_XY;
             s.uni.clip_pool = pool_scale(slots);
             s.uni.clip[2] = slots as f32;
-            let recs = device.create_texture(&rec_desc(REC_ROW, (slots + if movers.is_some() { MV_SLOTS as u32 } else { 0 }).div_ceil(REC_ROW), wgpu::TextureUsages::STORAGE_BINDING | READ_BACK));
+            let rows = (slots + if movers.is_some() { MV_SLOTS as u32 } else { 0 }).div_ceil(REC_ROW);
+            let recs = device.create_texture(&match sharp {
+                true => rec_desc(REC_ROW, rows, wgpu::TextureUsages::STORAGE_BINDING | READ_BACK),
+                false => rec_desc(1, 1, wgpu::TextureUsages::empty()),
+            });
+            let faces = sharp.then(|| storage_init(device, "clip faces", &init.faces.data()));
+            if let Some(f) = &faces {
+                println!("SDF clipmap corners: records {:.1} MB, triangles {:.1} MB", (REC_ROW * REC_TEXELS * 16 * rows) as f32 / 1048576.0, f.size() as f32 / 1048576.0);
+            }
             let cap = cap_slots(cap_mb).min(slots);
             s.clip = Some(Clip {
                 levels,
@@ -862,7 +877,7 @@ impl FieldGpu {
                 rec_view: recs.create_view(&Default::default()),
                 #[cfg(test)]
                 recs,
-                geo: storage_init(device, "clip faces", &init.faces.data()),
+                faces,
                 mv_pipe,
                 bones: vec![],
                 jobs: vec![],
@@ -1236,8 +1251,8 @@ const MAX_WG: u32 = 65535;
 const POOL_XY: u32 = 64;
 /// what the tests read back
 const READ_BACK: wgpu::TextureUsages = if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() };
-/// a slot's bytes (9³ RG8Unorm texels, and its corners)
-const BRICK_BYTES: usize = 9 * 9 * 9 * 2 + 16 * REC_TEXELS as usize;
+/// a slot's bytes (9³ RG8Unorm texels; its corners' record, with the setting `sharp`, comes on top)
+const BRICK_BYTES: usize = 9 * 9 * 9 * 2;
 /// the brick cache's memory cap, MB, where the GPU's memory is unknown (`--clip-mb`, setting clipMB)
 pub const CLIP_MB: f32 = 128.0;
 /// The cap to try where the GPU has no room for one of mb MB (None: nothing less is worth trying).
@@ -1743,7 +1758,11 @@ impl Clip {
         }
         if rebind {
             let u = wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.comp_u, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<CompU>() as u64) });
-            self.g1 = Some(bind_group(device, "clip composite g1", &self.l1, &[u, self.jobs_buf.as_entire_binding(), self.list_buf.as_entire_binding(), self.stage.as_entire_binding(), wgpu::BindingResource::TextureView(&self.mv_view), self.geo.as_entire_binding(), wgpu::BindingResource::TextureView(&self.rec_view)]));
+            let mut to = vec![u, self.jobs_buf.as_entire_binding(), self.list_buf.as_entire_binding(), self.stage.as_entire_binding(), wgpu::BindingResource::TextureView(&self.mv_view)];
+            if let Some(f) = &self.faces {
+                to.extend([f.as_entire_binding(), wgpu::BindingResource::TextureView(&self.rec_view)]);
+            }
+            self.g1 = Some(bind_group(device, "clip composite g1", &self.l1, &to));
         }
         queue.write_buffer(&self.jobs_buf, 0, bytemuck::cast_slice(&jobs));
         if !lists.is_empty() {
@@ -1796,7 +1815,7 @@ mod tests {
     fn pool_holds_the_cap_or_the_need() {
         let layer = POOL_XY * POOL_XY;
         let window = (NB * NB * NB) as u32;
-        let cfg = ClipCfg { h0: 0.1, levels: 3, movers_in_clip: true, cam0: Vec3::ZERO, world: (Vec3::splat(-80.0), Vec3::splat(80.0)), cap_mb: None, pool: None };
+        let cfg = ClipCfg { h0: 0.1, levels: 3, movers_in_clip: true, sharp: false, cam0: Vec3::ZERO, world: (Vec3::splat(-80.0), Vec3::splat(80.0)), cap_mb: None, pool: None };
         let mut levels: Vec<Level> = (0..3).map(|li| Level::new(&cfg, li)).collect();
         assert!(levels[1].pinned.is_none() && levels[2].pinned.is_some());
         levels[2].want.insert(7, Want { b: IVec3::ZERO, list: vec![], light: false });
@@ -1852,7 +1871,7 @@ mod tests {
             lib.add_instance(f, Mat3::from_rotation_y(a), t, false);
         }
         let world = lib.instances.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), i| (a.min(i.box_min), b.max(i.box_max)));
-        let cfg = || ClipCfg { h0: 0.1, levels: 2, movers_in_clip: true, cam0: Vec3::new(1.0, 2.0, 3.0), world, cap_mb: Some(1.0), pool: None };
+        let cfg = || ClipCfg { h0: 0.1, levels: 2, movers_in_clip: true, sharp: false, cam0: Vec3::new(1.0, 2.0, 3.0), world, cap_mb: Some(1.0), pool: None };
         let mut init = FieldsInit { lib: Arc::new(lib), clip: Some(cfg()), movers: vec![], bodies: vec![], meshes: vec![], faces: Default::default(), first: None };
         bevy::tasks::block_on(init.fill_first(&[true], None, &async || ()));
         let levels = init.first.unwrap().1;
@@ -2095,7 +2114,7 @@ mod tests {
             let (device, queue) = bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() })).unwrap();
             let mut scene = crate::scenes::find(key).unwrap();
             let eye = scene.camera.target;
-            let crate::sdf::SdfPlan::Fields(plan) = crate::job::now(crate::sdf::plan_sdf(&mut scene, root, &Default::default(), &async || ())) else { panic!("{key} is no mesh scene") };
+            let crate::sdf::SdfPlan::Fields(plan) = crate::job::now(crate::sdf::plan_sdf(&mut scene, root, &crate::sdf::SdfOpts { sharp: true, ..Default::default() }, &async || ())) else { panic!("{key} is no mesh scene") };
             let assets = root.join("assets");
             crate::field_asset::bake_missing(&plan.srcs, &assets);
             let builds = crate::field_asset::read(&plan.srcs, &assets).unwrap();
@@ -2208,7 +2227,7 @@ mod tests {
                     a.2.extend(b.2);
                     a
                 });
-            println!("{key}: per level, blocks beside a surface, with a record on the GPU, on the CPU, unlike: {:?}; none for {:?}; {} words of triangles", sum.0, sum.1, clip.geo.size() / 16);
+            println!("{key}: per level, blocks beside a surface, with a record on the GPU, on the CPU, unlike: {:?}; none for {:?}; {} words of triangles", sum.0, sum.1, clip.faces.as_ref().unwrap().size() / 16);
             sum.2.iter().step_by(sum.2.len() / 30 + 1).for_each(|l| println!("  {l}"));
         }
     }

@@ -44,7 +44,7 @@ pub struct SdfProvider {
 
 pub type MoverSdf = (usize, Arc<dyn Fn(Vec3) -> f32 + Send + Sync>, Bounds);
 
-/// Command-line overrides (`--clip-voxel`, `--clip-levels`, `--clip-mb`, `--mesh-voxel`, `--sdf-movers`).
+/// Command-line overrides (`--clip-voxel`, `--clip-levels`, `--clip-mb`, `--mesh-voxel`, `--sdf-movers`, `--sharp`).
 #[derive(Default, Clone)]
 pub struct SdfOpts {
     pub clip_voxel: Option<f32>,
@@ -54,6 +54,8 @@ pub struct SdfOpts {
     pub mesh_voxel: Option<f32>,
     /// mesh movers only evaluated directly (`--sdf-movers direct`)
     pub movers_direct: bool,
+    /// the clipmap keeps corners sharp (sharp.rs; `--sharp 1`, setting sharp)
+    pub sharp: bool,
 }
 
 /// The SDF provider of a scene: ready (analytic scenes), or (mesh scenes) its per-mesh fields still to be loaded
@@ -253,6 +255,7 @@ pub struct ClipPlan {
     bounds: Bounds,
     cam0: Vec3,
     movers_in_clip: bool,
+    sharp: bool,
     clip_mb: Option<f32>,
     mesh_mats: Vec<crate::mesh::MatRow>,
     raster: Option<crate::raster::RasterData>,
@@ -345,6 +348,7 @@ async fn clip_plan(
         bounds: b,
         cam0,
         movers_in_clip: !o.movers_direct,
+        sharp: o.sharp,
         clip_mb: o.clip_mb,
         mesh_mats,
         raster,
@@ -386,8 +390,8 @@ impl ClipPlan {
         let h0 = self.h0;
         let mut lib = FieldLib::default();
         let fields = lib.add_built(builds);
-        // per field its triangles
-        let meshes: Vec<Option<MeshSrc>> = self.srcs.into_iter().zip(&fields).filter(|(_, f)| **f != usize::MAX).map(|(s, _)| Some(s.mesh)).collect();
+        // per field its triangles, where the corners are made from them
+        let meshes: Vec<Option<MeshSrc>> = self.srcs.into_iter().zip(&fields).filter(|(_, f)| self.sharp && **f != usize::MAX).map(|(s, _)| Some(s.mesh)).collect();
         let n_srcs = fields.len();
         let mut mv = add_mover_instances(&mut lib, &fields, &self.movers);
         for (si, r, t) in self.inst_of.iter() {
@@ -439,7 +443,7 @@ impl ClipPlan {
             raster: self.raster,
             fields: Some(FieldsInit {
                 lib,
-                clip: Some(ClipCfg { h0, levels: nl, movers_in_clip: self.movers_in_clip, cam0: self.cam0, world, cap_mb: self.clip_mb, pool: None }),
+                clip: Some(ClipCfg { h0, levels: nl, movers_in_clip: self.movers_in_clip, sharp: self.sharp, cam0: self.cam0, world, cap_mb: self.clip_mb, pool: None }),
                 movers: mv.into_iter().map(|m| m.0).collect(),
                 bodies,
                 meshes,

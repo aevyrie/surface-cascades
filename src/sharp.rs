@@ -5,7 +5,7 @@
 //! and the least way over planes into a region of the other kind is a bound on its distance, exact beside the faces and
 //! at every edge and corner the planes make, inside or outside ones or both at once.
 //!
-//! The clipmap's composite (shaders/clip_composite.wgsl) makes the records from the triangles; this is the same on the
+//! The clipmap's composite (shaders/clip_sharp.wgsl) makes the records from the triangles; this is the same on the
 //! CPU, which the tests check against the true distance.
 
 use bevy::math::Vec3;
@@ -27,7 +27,7 @@ const SLACK: f32 = 0.12;
 /// most planes met near a block before it is crowded
 const CANDS: usize = 12;
 
-/// The fields' triangles for the composite (clip_composite.wgsl `gather`), vec4 words: per field (its tree's first word, its
+/// The fields' triangles for the composite (clip_sharp.wgsl `gather`), vec4 words: per field (its tree's first word, its
 /// nodes, its triangles' first word, -); per tree node two (least corner, the node past its subtree) and (greatest
 /// corner, a leaf's first triangle << 3 | their number; 0: an inner node); per triangle its corners, in the trees' order.
 #[derive(Default)]

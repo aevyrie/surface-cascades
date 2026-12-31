@@ -109,7 +109,7 @@ fn inst_local(i: i32, p: vec3f, q: ptr<function, vec3f>, mover: ptr<function, bo
   return i32(e.x);
 }
 
-// ---- the corners' records of the clipmap's slots (sharp.rs), written by clip_composite.wgsl, read by sdf_clip.wgsl ----
+// ---- the corners' records of the clipmap's slots (sharp.rs), written by clip_sharp.wgsl, read by sdf_clip.wgsl ----
 const REC_ROW: u32 = 128u;    // slots a row of their texture
 const REC_REACH: f32 = 1.;    // sharp.rs REACH
 // a record's distance at p (sharp.rs Record::eval), given its planes' heights s there and its regions

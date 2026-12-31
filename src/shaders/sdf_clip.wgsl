@@ -21,7 +21,7 @@
 // a read takes the page and the dense sample together (neither address depends on the other): an empty page gives
 // the larger of its bound and the dense one where both have the same sign; a slot gives its stored distance, unless
 // the dense bound reaches the pool's cap (su.clip.w voxels), where the slot's clamped distances can tell no more.
-// Within 1.5 voxels of a surface a slot's distance is corrected by its corners' record (clip_rec; sharp.rs): voxels read
+// With the setting `sharp`, within 1.5 voxels of a surface a slot's distance is corrected by its corners' record (clip_rec; sharp.rs): voxels read
 // linearly are exact beside a flat face, and round where faces meet.
 // The static instances alone are the static part (sdf_baked, map_static, shadow_static_d); the movers join the
 // dynamic part (clip_dyn), so a mover moving leaves the static part as it was.
@@ -51,11 +51,12 @@ fn clip_mv_slot(slot: u32) -> vec3f {
   return vec3f(f32(slot % MV_XY), f32((slot / MV_XY) % MV_XY), f32(slot / (MV_XY * MV_XY))) * 9.;
 }
 // The distance d read from slot's voxels at l (in voxels from its first), voxel h, corrected by the slot's record
-// (clip_composite.wgsl put_record; the movers' follow the static slots'): there the surface lies in up to 4 planes, and
+// (clip_sharp.wgsl put_record; the movers' follow the static slots'): there the surface lies in up to 4 planes, and
 // a bit per region between them tells which are solid. Near the surface the record's distance, from half a voxel on
 // going over to d, which may fall short of the record's by no more than REC_REACH voxels (sharp.rs join).
+const SHARP: bool = false;   // solver.rs Prelude: the slots have records (setting `sharp`)
 fn clip_rec(d: f32, slot: u32, l: vec3f, h: f32) -> f32 {
-  if (abs(d) >= 1.5 * h) { return d; }
+  if (!SHARP || abs(d) >= 1.5 * h) { return d; }
   let b = min(vec3u(l * .5), vec3u(3u)); let at = vec2u((slot % REC_ROW) * 24u, slot / REC_ROW);
   let w = textureLoad(sdf_rec, at + vec2u(b.y + 4u * b.z, 0u), 0)[b.x];
   if (w > 1u && w < 9u) { return d; }
