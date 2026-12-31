@@ -370,7 +370,9 @@ lowest level active at the pixel (at least 1), and merges with level k beyond. I
 U is the cosine irradiance of level k's merged radiance as if every ray missed: each level-k probe stores it about
 its own normal, scaled to the pixel normal by the ratio of its L1-SH irradiance there and at its own normal, with
 the probe weights of the irradiance lookup. Each of the N cosine rays that hits within t_k replaces the merged
-radiance in its direction with the hit's, so one interval partition is counted once. The merged radiance the hits
+radiance in its direction with the hit's, so one interval partition is counted once. A ray is a cone as wide as its share of
+the hemisphere and counts by the share of it that is covered, found as a light's soft shadow is: what it meets fades in and
+out, where a ray that only hits or misses would draw the edge of a small bright thing as steps. The merged radiance the hits
 remove is capped at U: they sample part of the hemisphere U integrates, and where the probes' normals differ from the
 pixel's (a corner) U's L1-SH transfer can read below the hits' texels. Where the level-k probes facing the pixel carry
 under a tenth of the trilinear weight of the cell's probes (an outward face whose cell's probes all face elsewhere,

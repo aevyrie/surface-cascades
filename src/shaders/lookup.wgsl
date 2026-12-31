@@ -252,6 +252,8 @@ fn run_add(r: ptr<function, ShRun>, ok: bool, t: f32, m: f32, k: f32) {
 // The samples of the ray and the taps of its solid runs' cross-sections (a run's escape, below) share one loop and one
 // call site of each part of the field: compilers inline every call, and the field reads of this march are much of the
 // compile time of every shader that shades hits. A lane whose run ended takes its taps while the others march on.
+// where the last cone met what covers most of it: where the ray entered the first solid, or its closest approach
+var<private> g_sh_at: f32 = 0.;
 fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk: vec2f) -> vec3f {
   var res = 1.; var vis = 1.; var t = select(t0, sk.y, t0 >= sk.x && t0 < sk.y);
   var oc = 0.; var t_f = -1.; var xc = 1.; var x_p = 1.;                         // summed shares of the occluders seen, t of the first close approach, lit-side minimum tracking
@@ -264,6 +266,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
   var sp = vec3f(1., 0., -1.);                                                    // the field's level stretch (march_level)
   var d = 0.; var solid = false; var inside = false;                              // the last sample: its distance, an occluder's, inside it
   var n = 0;                                                                      // samples taken
+  var met = false; g_sh_at = t;
   // the run's escape: the next tap (-1: none, the ray's samples), their number, the cross-sections' t, the distance
   // of the moving objects at the section's centre, the direction's distance at the rim, the exits
   var tap = -1; var taps = 0; var tc = vec2f(0.); var dyn_m = 1e9; var dr = 0.; var ex = vec4f(0.);
@@ -299,10 +302,11 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
         if (-d >= tan_a * t) {
           let sl = march_skip(L);
           if (n == 0 && t < sl && sl < tmax) { t = sl; t_p = t; n++; continue; }   // out of the margin it starts in
+          if (!met) { g_sh_at = t; }
           return vec3f(0.);
         }
         run_close(&rs);
-        if (t_in < 0.) { t_in = mix(t_p, t, clamp(d_p / max(d_p - d, 1e-6), 0., 1.)); xc = 1.; if (t_f < 0.) { t_f = t_p; } }
+        if (t_in < 0.) { t_in = mix(t_p, t, clamp(d_p / max(d_p - d, 1e-6), 0., 1.)); xc = 1.; if (t_f < 0.) { t_f = t_p; } if (!met) { met = true; g_sh_at = t_in; } }
         t_p = t; d_p = d;
         t += max(-d, clamp(.25 * tan_a * t, .01, SH_WALL));
       }
@@ -335,7 +339,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
     }
     if (!inside) {
       if (solid) {
-        let x = d / (tan_a * t); res = min(res, x);
+        let x = d / (tan_a * t); if (x < res && !met) { g_sh_at = t; } res = min(res, x);
         if (x < 1. && t_f < 0.) { t_f = t_p; }
         // a separate occluder: a minimum of x below 1 that x then rises SH_SPLIT above
         if (xc < 0.) { if (x < x_p) { xc = x; } }
@@ -1113,6 +1117,7 @@ fn near_mix(aa: vec3f, wa: f32, ab: vec3f, wb: f32, wt: f32) -> vec3f {
 }
 // Sum of level lv's merged radiance at p (normal n) over the view near trace's selected rays (bitmask sel, i < nd <=
 // 16; their octahedral uv by pointer, clamped to the map's texel centres), with the near field's probe weights.
+var<private> g_near_c: array<vec4f, 4>;   // the shares of the near trace's rays that are covered
 fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 16>>, sel: u32, nd: i32) -> vec3f {
   let A = lvx.a[lv]; let r = A.x;
   var aa = vec3f(0.); var wa = 0.; var ab = vec3f(0.); var wb = 0.; var wt = 0.;
@@ -1121,7 +1126,7 @@ fn rad_level_sum_uv(lv: i32, p: vec3f, n: vec3f, uv: ptr<function, array<vec2f, 
     wt += q.tri; if (q.wa + q.wb <= 0.) { continue; }
     let base = A.y + (gk - A.z) * r * r;
     var s = vec3f(0.);
-    for (var i = 0; i < nd; i++) { if ((sel & (1u << u32(i))) != 0u) { s += rad_bilin(base, r, (*uv)[i]); } }
+    for (var i = 0; i < nd; i++) { if ((sel & (1u << u32(i))) != 0u) { s += g_near_c[i >> 2u][i & 3] * rad_bilin(base, r, (*uv)[i]); } }
     aa += q.wa * s; wa += q.wa; ab += q.wb * s; wb += q.wb;
   }
   return near_mix(aa, wa, ab, wb, wt);

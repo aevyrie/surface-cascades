@@ -497,6 +497,9 @@ var<private> g_near_n: u32;
 // A point with no probe on its side at any level (one whose probes are still on the way, an inside corner between them)
 // traces one ray instead, straight ahead over two spacings of its stack's top level, and takes the light of the probes
 // where that lands (side_irr): nothing solid lies between. Nothing there, no light.
+// Each ray is a cone as wide as its share of the hemisphere among the 9 patterns' rays, and counts by the share of it that is
+// covered (soft_shadow_cone): a ray that only hits or misses would draw the edge of whatever it meets as a step, plain to
+// see where that is bright. A cone stays clear of the surface it leaves.
 struct NearT { T: vec3f, c: f32, cov: f32, occ: f32 }
 fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
   // across a ring band the trace serves both stacks' near levels: a hit counts for level a within its d0 and for b
@@ -507,7 +510,7 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
   let t = normalize(select(cross(n, vec3f(1., 0., 0.)), cross(n, vec3f(0., 1., 0.)), abs(n.y) < .999)); let b = cross(n, t);
   // small per-thread state (register pressure): the hits' octahedral uv in [0, 1] and masks, their number
   var nh = 0.; var hit = 0u; var hitb = 0u; var nq = 0;
-  var huv: array<vec2f, 16>; g_near_w = array<vec4f, 4>();
+  var huv: array<vec2f, 16>; g_near_w = array<vec4f, 4>(); g_near_c = array<vec4f, 4>(); let wide = 1. / (3. * sqrt(f32(nr)));
   // The rays start where the field clears trace()'s hit tolerance (.002) twice over. Near a concave edge the offset
   // pixel pn can lie within it of the other face (the bias exceeds its height above it, or the trilinear field reads
   // short of the true distance there), and every ray would hit at t = 0 and return the radiance of the pixel's own spot.
@@ -529,7 +532,17 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
     var reach = select(d0, omax, i < 0);
     if (alone) { d = n; reach = 2. * lvx.c[stack_top(nl.a)].x; }
     var h = -1.;
-    if ((VSKIP & 512u) == 0u) { h = trace(ro, d, 0., reach); }
+    var c = 0.; var q = ro;
+    if ((VSKIP & 512u) == 0u) {
+      if (i < 0 || alone) { h = trace(ro, d, 0., reach); }
+      else {
+        c = 1. - soft_shadow_cone(ro, d, reach, min(wide, .8 * dot(d, n)), 0., vec2f(0.)).x;
+        if (c > .004) {
+          // where the ray passes beside what covers its cone, the nearest point of that
+          h = min(g_sh_at, reach); q = ro + d * h; let e = map_d(q); if (e > .002) { q -= calc_n(q) * e; }
+        }
+      }
+    }
     if (i < 0 || alone) {
       // (alone: the surface landed on is taken to face straight back)
       var F = vec4f(0.);
@@ -541,8 +554,9 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
     let ina = h >= 0. && h < da; let inb = h >= 0. && nl.w > 0. && h < db;
     let wh = select(0., 1. - nl.w, ina) + select(0., nl.w, inb);
     if (wh > 0.) {
-      g_near_h[nq] = vec4f(ro + d * h, pack_n(d)); g_near_w[nq >> 2u][nq & 3] = open * wh * PI / f32(nr); nq++;
-      nh += wh; huv[i] = oct_enc(d) * .5 + .5;
+      g_near_c[i >> 2u][i & 3] = c;
+      g_near_h[nq] = vec4f(q, pack_n(d)); g_near_w[nq >> 2u][nq & 3] = open * c * wh * PI / f32(nr); nq++;
+      nh += c * wh; huv[i] = oct_enc(d) * .5 + .5;
       if (ina) { hit |= 1u << u32(i); }
       if (inb) { hitb |= 1u << u32(i); }
     }
