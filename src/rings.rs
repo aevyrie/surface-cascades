@@ -27,7 +27,7 @@
 //! first: it moves the level's window and gives slots to cells it already knows. The rest it snaps in the order in which they
 //! are missed (`RingSet::turn`): in view before out of view, and the cells that look biggest beside what the resolution
 //! wants there first, so a coarse level comes before a finer one at the same distance and a near level before the same one far
-//! off; then what a fine level (below) has out of view, and last what no lookup reads there. A finer
+//! off, whatever finer stack's box it lies in; last what a fine level (below) has out of view. A finer
 //! level keeps its old window until its turn, so after a jump the light comes back from the coarse levels on while the old
 //! place's slots are still being freed. A newer camera takes over between two rounds of snapping; a cell that leaves its
 //! window before its turn is never snapped.
@@ -1508,24 +1508,18 @@ impl RingSet {
         }
     }
 
-    /// A chunk's turn to be snapped (lower first), for a camera and view: first what the view reads, then what lies out of
-    /// it, there a stack's levels below ROUND after the others, last what no lookup reads there; among those the cells that look biggest beside
-    /// what the resolution there wants, then the nearest. A point reads the finest stack whose box holds it, and past that
-    /// only the stacks' tops (lookup.wgsl `ring_pick`, `coarser`), and wants spacing `Boxes::k` lets it (viewer::PROBE_PX).
+    /// A chunk's turn to be snapped (lower first), for a camera and view: first what the view holds, then what lies out of
+    /// it, there a stack's levels below ROUND after the others; among those the cells that look biggest beside
+    /// what the resolution there wants, then the nearest: so a stack's cells come before a finer stack's in its box, which
+    /// points read wherever the finer has no probes yet (`filled`). A point wants the spacing `Boxes::k` lets it (viewer::PROBE_PX).
     fn turn(&self, e: usize, key: [i32; 3], cam: Vec3, view: Option<View>) -> Turn {
         let (en, b) = (&self.entries[e], &self.boxes);
         let half = 0.5 * CHUNK as f32 * en.s;
         let c = self.anchor + (IVec3::from_array(key).as_vec3() + 0.5) * CHUNK as f32 * en.s;
         let r = 3f32.sqrt() * half;
         let out = view.is_some_and(|v| v.outside(c) - r - VIEW_MARGIN * en.s > 0.0);
-        let (j, k) = (e / b.nls, e % b.nls);
-        let unread = j > 0 && k + 1 < b.nls && {
-            let (lo, hi, band) = b.sel_box(j - 1, cam);
-            // (the outermost cells read there have parents in it)
-            let m = band + half + 2.0 * en.s;
-            (c - lo).min(hi - c).min_element() > m
-        };
-        let class = if unread { 3 } else if out && k < ROUND { FINE_OUT } else { out as u8 };
+        let k = e % b.nls;
+        let class = if out && k < ROUND { FINE_OUT } else { out as u8 };
         let d = (c.distance(cam) - r).max(0.0);
         Turn { class, size: en.s / b.s0.max(d / b.k), d }
     }
@@ -2601,8 +2595,8 @@ mod tests {
         }
     }
 
-    /// Chunks are snapped as they are missed: what the view reads first, there coarse before fine and near before far,
-    /// and a coarser stack's lower levels inside the finer one's box after all that is read.
+    /// Chunks are snapped as they are missed: what the view holds first, there coarse before fine and near before far,
+    /// a coarser stack's levels inside the finer one's box before the finer one's own.
     #[test]
     fn missed_cells_come_first() {
         let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| p.y);
@@ -2616,12 +2610,10 @@ mod tests {
         let turn = |e: usize, p: Vec3| rs.turn(e, ((p - rs.anchor) / (CHUNK as f32 * rs.entries[e].s)).floor().as_ivec3().to_array(), eye, Some(v));
         let (near, far, behind) = (eye + 3.0 * Vec3::X, eye + 7.0 * Vec3::X, eye - 6.0 * Vec3::X);
         assert!(turn(2, near) < turn(1, near) && turn(1, near) < turn(0, near) && turn(0, near) < turn(0, far));
-        // (the second stack is read from 8 m on)
-        assert!(turn(3, eye + 14.0 * Vec3::X) < turn(2, behind) && turn(2, behind) < turn(3, near));
-        // a stack's finest levels behind the eye come between
-        assert!(turn(2, behind) < turn(0, behind) && turn(0, behind) < turn(3, near));
-        // a stack's top level is read past it, wherever it is
-        assert_eq!(turn(5, near).class, 0);
+        // the second stack inside the first one's box
+        assert!((3..6).all(|e| turn(e, near) < turn(e - 3, near)) && turn(3, near) < turn(2, behind));
+        // a stack's finest levels behind the eye come last
+        assert!(turn(2, behind) < turn(0, behind) && turn(5, behind) < turn(3, behind));
     }
 
     /// Helpers that answer late and out of order, lose some jobs or stop answering change nothing about what the rings come

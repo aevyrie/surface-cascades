@@ -280,8 +280,8 @@ cells that are still in their window. The page's part is the windows, slots and 
 browser gives none, or for a job that gets no answer.
 The job follows the newest camera through
 the levels, the coarsest first: it moves the level's window and gives slots to the cells it knows. The others it snaps in
-8³-cell chunks, in the order in which they are missed: those in view, then those out of it, of a stack's two finest levels after the others, and last those
-that no lookup reads (a coarser stack's lower levels well inside the finer stack's box, there for when the camera moves on). Among these the chunk whose spacing is the most
+8³-cell chunks, in the order in which they are missed: those in view, then those out of it, of a stack's two finest levels after the others. A coarser stack's
+cells inside the finer stack's box have their turn like all others, before the finer ones: they are the light there while the finer have none. Among these the chunk whose spacing is the most
 times the one wanted at its distance (max(s₀, d/K), the footprint lodPx) comes first, then the nearest: coarse before fine
 at one distance, near before far within a level. A finer level
 keeps its old window until its turn, so after a jump the coarse light returns while the old place's slots are still being
