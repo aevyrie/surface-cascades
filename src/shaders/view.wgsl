@@ -417,9 +417,9 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, cone: bool) -> vec4f 
 
 // ---- near-field indirect diffuse ("cascade -1", vu.near.x) ------------------------------------------------------
 // 1: the pixel is cascade level -1 over [0, d0), d0 = near_dist x start of level k = near_levels(p), merged with
-// level k beyond d0. Its irradiance T is near_open (level k's merged radiance in the directions its probes found clear)
-// plus vu.near.y cosine rays' corrections: a hit adds its shaded radiance, less the merged radiance near_open counted
-// in that direction; a miss adds the merged radiance of the probes that were blocked there. It is found at the points of a grid (near_main), filtered there (near_filter_main) and
+// level k beyond d0. Its irradiance T is near_open (level k's merged radiance as if every ray missed) plus the contact
+// term: vu.near.y cosine rays, each hit adding its shaded radiance minus the merged radiance in that direction, which
+// near_open counted. It is found at the points of a grid (near_main), filtered there (near_filter_main) and
 // interpolated at the pixel (near_from_grid), each frame from that frame's points alone.
 // 2: irr_at x SDF ambient occlusion.
 var<private> g_di: u32;               // this pixel's index (main)
@@ -487,8 +487,8 @@ const NEAR_CLEAR: f32 = .004;
 var<private> g_near_h: array<vec4f, 16>;
 var<private> g_near_w: array<vec4f, 4>;
 var<private> g_near_n: u32;
-// The irradiance T at pn (normal n) from nr rays, whose merged part (near_open, and the rays' corrections of it)
-// reads the probes up to half a cell away along the surface, each way by `rot`: the 9 patterns' offsets
+// The irradiance T at pn (normal n) from nr rays, whose merged part (near_open, and the merged radiance the hits
+// occlude) reads the probes up to half a cell away along the surface, each way by `rot`: the 9 patterns' offsets
 // stratify the cell's extent, so their mean (near_filter_main) reads the probes through the trilinear weights spread
 // over a cell. The trilinear weights alone, normalised over the probes that face the surface, leave the face between
 // two cells to whichever probes lie on it, however little they face it, and jump there where one probe faces it in
@@ -538,20 +538,18 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
       alone = F.a <= 0.;
     }
     if (i < 0) { if (h >= 0.) { orun = h; } continue; }
-    huv[i] = oct_enc(d) * .5 + .5;
     let ina = h >= 0. && h < da; let inb = h >= 0. && nl.w > 0. && h < db;
     let wh = select(0., 1. - nl.w, ina) + select(0., nl.w, inb);
     if (wh > 0.) {
       g_near_h[nq] = vec4f(ro + d * h, pack_n(d)); g_near_w[nq >> 2u][nq & 3] = open * wh * PI / f32(nr); nq++;
-      nh += wh;
+      nh += wh; huv[i] = oct_enc(d) * .5 + .5;
       if (ina) { hit |= 1u << u32(i); }
       if (inb) { hitb |= 1u << u32(i); }
     }
   }
   g_near_n = u32(nq);
-  // what the rays take from near_open (Lf, less than 0 where they add): each differs from it only in the directions where
-  // the ray and the probe disagree (rad_level_sum_uv). The hits sample a part of the hemisphere near_open integrates,
-  // so their estimate cannot exceed it; where the two disagree (probes whose normals differ from the
+  // the merged radiance the hits occlude (near_open counted it). The hits sample a part of the hemisphere near_open
+  // integrates, so their estimate cannot exceed it; where the two disagree (probes whose normals differ from the
   // pixel's, as in a corner, carry near_open's L1-SH ratio but give the hits their own texels) it is capped there.
   // Across a ring band, each stack's part is capped by its own near_open and the two are crossfaded.
   var M = vec3f(0.); var cv = vec2f(0.);
@@ -561,9 +559,12 @@ fn near_trace(pn: vec3f, n: vec3f, nr: i32, rot: vec2f) -> NearT {
       let lv = select(nl.a, nl.b, s == 1); let sel = select(hit, hitb, s == 1); let wt = select(1. - nl.w, nl.w, s == 1);
       if (wt <= 0.) { continue; }
       let q = pn + od * min(orun, ol * lvx.c[lv].x);
-      let U = near_open(lv, q, n); let rf = f32(lvx.a[lv].x);
-      for (var i = 0; i < 16; i++) { if (i >= nr) { break; } uv[i] = clamp(huv[i] * rf, vec2f(.5), vec2f(rf - .5)); }
-      let Lf = min(PI * rad_level_sum_uv(lv, q, n, &uv, sel, nr) / f32(nr), U.E);
+      let U = near_open(lv, q, n); var Lf = vec3f(0.);
+      if (sel != 0u) {
+        let rf = f32(lvx.a[lv].x);
+        for (var i = 0; i < 16; i++) { if (i >= nr) { break; } uv[i] = clamp(huv[i] * rf, vec2f(.5), vec2f(rf - .5)); }
+        Lf = min(PI * rad_level_sum_uv(lv, q, n, &uv, sel, nr) / f32(nr), U.E);
+      }
       M += wt * (U.E - Lf); cv += wt * vec2f(U.c, U.cov);
     }
   }

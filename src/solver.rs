@@ -890,8 +890,7 @@ impl Solver {
             pn_all.extend_from_slice(&m.loc);
         }
         let pos = storage_init(device, "pos+nrm+mats", &pn_all);
-        // 5 vec4 per probe, then the blocked directions of each coarse probe (lookup.wgsl probe_blocked)
-        let irr = storage_zeroed(device, "probe data", ((n_total + n_mv) as u64 * 5 + (n_total - n_base as u32) as u64) * 16);
+        let irr = storage_zeroed(device, "probe data", (n_total + n_mv) as u64 * 5 * 16);
         for (e, l) in init.light.iter().enumerate() {
             let mut data = vec![crate::light::ProbeData::default(); l.last().map_or(0, |l| l.0 as usize + 1)];
             l.iter().for_each(|&(k, d)| data[k as usize] = d);

@@ -356,17 +356,12 @@ With RINGS=0 a scene whose level-0 grid fits 2²⁴ cells is one fixed stack ove
 Probes are too coarse for contact lighting. The pixel is cascade level −1: it covers [0, t_k), where k is the
 lowest level active at the pixel (at least 1), and merges with level k beyond. Its irradiance is
 
-    E = U + (π/N) [ Σ_hits (L_hit − c_k(d) L_k(d)) + Σ_misses (1 − c_k(d)) L_k(d) ]
+    E = U + (π/N) Σ_hits (L_hit − L_k(d))
 
-U is the cosine irradiance of level k's merged radiance in the directions its probes found clear: c_k(d) is 0 where a
-probe's own near ray hit within t_k, else 1, one bit for each of the 64 directions of its near-field tile, kept beside
-its data (16 bytes per probe of level 1 and up). Merged radiance starts at t_k, so a probe beside a wall holds, toward
-the wall, light from the wall's other side; summed whole, it would light the wall's foot wherever the N rays, too few to
-find every blocked direction, missed the wall. A direction below the probe's horizon has no part in its sum and counts
-as clear. Each level-k probe stores U about its own normal, scaled to the pixel normal by the ratio of its L1-SH irradiance there and at its own normal, with
+U is the cosine irradiance of level k's merged radiance as if every ray missed: each level-k probe stores it about
+its own normal, scaled to the pixel normal by the ratio of its L1-SH irradiance there and at its own normal, with
 the probe weights of the irradiance lookup. Each of the N cosine rays that hits within t_k replaces the merged
-radiance in its direction with the hit's, and each that misses adds what a blocked probe left out, so one interval
-partition is counted once and the rays correct U only where they disagree with its probes. The merged radiance the rays
+radiance in its direction with the hit's, so one interval partition is counted once. The merged radiance the hits
 remove is capped at U: they sample part of the hemisphere U integrates, and where the probes' normals differ from the
 pixel's (a corner) U's L1-SH transfer can read below the hits' texels. Where the level-k probes facing the pixel carry
 under a tenth of the trilinear weight of the cell's probes (an outward face whose cell's probes all face elsewhere,
@@ -1029,7 +1024,7 @@ energy than it emitted.
   clamped-cosine L1 kernel 1/4 + n·d/2 reaches 1.125 π). The level-0 cosine weighting (E2) keeps this: the merged
   radiance is a weighted mean of parent texels, and each texel's cosine weight is its true mean cosine.
   Probes stand in only for surfaces they face. Where the near trace's probe terms (the open merged irradiance and
-  its rays' corrections of it) have little weight from probes on the surface's side (a wall thinner than a
+  the merged radiance its hits occlude) have little weight from probes on the surface's side (a wall thinner than a
   cell, a face no probe snapped to; their coverage, `near_cov`, is under a tenth of the cell's trilinear weight), the
   near estimate blends toward the probes' irradiance with its own fallback. Probes cover the scene
   bounds only, so the bounds enclose every surface that faces the scene's open air (an open shell's rim, a floor

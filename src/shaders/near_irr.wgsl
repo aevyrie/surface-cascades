@@ -1,7 +1,7 @@
 // Integration of a coarse probe (level >= 1), one workgroup per listed probe, into the same 5 vec4 as irradiance.wgsl:
 // its near-field tile (near_field.wgsl, RN x RN directions) where a ray hit, and where none did the mean of the r/RN x
 // r/RN texels of its merged radiance in that direction. The alpha of 1..3 holds the cosine irradiance of the merged
-// radiance alone, at its own resolution and 0 where a ray hit; which rays hit is stored too (lookup.wgsl probe_blocked). A coarse probe integrates in every frame its merged radiance changes or its
+// radiance alone, at its own resolution. A coarse probe integrates in every frame its merged radiance changes or its
 // near field traces: from lod.rs's list, or from this frame's wake list (cascade.wgsl), whose count is in the list
 // buffer itself at near.y - 1.
 // Invocation li reads tile cell li and the merged texels inside it; the first five then sum one output each.
@@ -13,7 +13,6 @@ struct IrrU { list: vec4u, near: vec4u }   // list: offset, count; near.x = near
 @group(1) @binding(3) var<storage, read> near_in: array<vec4f>;
 var<workgroup> w_l: array<vec3f, 64>;   // per cell: radiance
 var<workgroup> w_d: array<vec4f, 64>;   // direction, solid angle
-var<workgroup> w_b: array<u32, 64>;     // 1 where its near ray hit, above the probe's horizon
 var<workgroup> w_m: array<vec4f, 64>;   // cosine-weighted sum of its merged texels, and their weight
 
 @compute @workgroup_size(64)
@@ -37,8 +36,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
     let h = near_in[(g - i32(iu.near.x)) * RN * RN + i32(li)];
     w_l[li] = select(s / f32(b * b), h.rgb, h.a > 0.);
     w_d[li] = oct_texel((vec2f(uv) + .5) / f32(RN) * 2. - 1.);
-    w_b[li] = select(0u, 1u, h.a > 0. && dot(n, w_d[li].xyz) > 0.);
-    w_m[li] = select(m, vec4f(0., 0., 0., m.w), h.a > 0.);
+    w_m[li] = m;
   }
   workgroupBarrier();
   if (!on || li > 4u) { return; }
@@ -50,10 +48,6 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
     W += c * d.w;
     if (li > 1u) { c = d[li - 2u]; }
     S += c * d.w * w_l[i]; M += w_m[i];
-  }
-  if (li == 0u) {   // lookup.wgsl probe_blocked
-    var b = vec4u(0u); for (var i = 0u; i < 64u; i++) { b[i >> 4u] |= w_b[i] << (i & 15u); }
-    irr_out[i32(arrayLength(&irr_out)) - lvl.num.y + g] = vec4f(b);
   }
   let o = g * 5;
   if (li == 0u) {
