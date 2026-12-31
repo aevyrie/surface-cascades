@@ -82,6 +82,14 @@ impl PerfData {
         if self.run.is_some() {
             self.log_run(format!("cpu {label}"), 0, ms);
         }
+        if let Some(f) = CPU_FRAMES.lock().unwrap().as_mut().filter(|f| f.len() < MAX_MARKS) {
+            if label == "main" {
+                f.push(vec![]);
+            }
+            if let Some(f) = f.last_mut() {
+                f.push((label.into(), ms));
+            }
+        }
     }
 
     pub fn log_run(&mut self, label: String, nth: usize, ms: f64) {
@@ -118,6 +126,9 @@ pub type SharedPerf = Arc<Mutex<PerfData>>;
 /// Timed frames' own times, once asked for (web.rs rc_marks takes them): the frame's number, then on the GPU's clock (ms)
 /// its start and end marks (the times `PerfData::frame_ms` lies between) and the end of its last pass.
 pub static MARKS: Mutex<Option<Vec<[f64; 4]>>> = Mutex::new(None);
+/// Every frame's CPU sections, once asked for (web.rs rc_cpu takes them): a frame starts at its `main`, and what the frame
+/// before it did after its timing had closed (`sync` to `render`) stands in it.
+pub static CPU_FRAMES: Mutex<Option<Vec<Vec<(String, f64)>>>> = Mutex::new(None);
 /// frames kept while nobody takes them
 const MAX_MARKS: usize = 4096;
 

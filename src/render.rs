@@ -371,6 +371,11 @@ fn prepare_gi(
         let view = crate::clipmap::ClipView::frustum(f.eye, f.fw, f.rt, f.up, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32);
         gi.solver.fields.prepare(wdev, &queue, &st, view, cpu_us);
         gi.timer.cpu("clipmap", t0.elapsed().as_secs_f64() * 1e3);
+        if crate::perf::CPU_FRAMES.lock().unwrap().is_some() {
+            for (p, ms) in crate::clipmap::PHASES.iter().zip(gi.solver.fields.parts) {
+                gi.timer.cpu(&format!("clipmap {p}"), ms);
+            }
+        }
     }
     // the movers' probes, before the solver, whose texel budget they take their share of
     if !f.freeze {

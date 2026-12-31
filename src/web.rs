@@ -119,6 +119,13 @@ pub fn rc_marks() -> Vec<f64> {
     crate::perf::MARKS.lock().unwrap().replace(vec![]).unwrap_or_default().concat()
 }
 
+/// The CPU sections of the frames since the last call (perf.rs CPU_FRAMES) as JSON, a list of [name, ms] for
+/// each; the first call starts it.
+#[wasm_bindgen]
+pub fn rc_cpu() -> String {
+    serde_json::json!(crate::perf::CPU_FRAMES.lock().unwrap().replace(vec![]).unwrap_or_default()).to_string()
+}
+
 /// Load a scene: `args` are its settings as a URL query (`scene=tunnel&nearRays=2`). The first load starts the app;
 /// later ones replace the scene in the running app (main.rs web_load, loader.rs). Returns the load's number, which the
 /// state (rc_state) carries as `load` once that scene runs.
