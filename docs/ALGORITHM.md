@@ -1042,6 +1042,12 @@ to the single-scattering GGX integral with the reference's separable Smith G, wi
 form reads 15-20% low at roughness 0.3-0.5, which darkens metals both in view and in the light they bounce (ray hits
 reflect by the same weights, `hit_albedo`).
 
+On the raster G-buffer the traced lobe is evaluated at one pixel of every 2 × 2 (`spec_main`); a pixel takes the bilinear
+mean of those around it on its own surface. On a sharp mirror that turns by more than its lobe's width between them (a
+wire, a bolt's head), or where none lies on its surface, that mean is dashed, so such a pixel traces its own lobe:
+`spec_list_main` lists them, up to three pixels in one quad of eight, and `spec_main` goes over the quads and the list
+in one dispatch. Past that share a pixel takes the mean.
+
 - **E11, specular prefiltering.** The traced part blurs only occluder silhouettes (cone coverage across the
   silhouette, a disc of the lobe's half maximum rather than GGX's long tails); detail on a hit surface, such as a
   shadow edge, stays sharp over a footprint up to about 1.7 s₀. Beyond t_c the blur is level c's texel convolved with

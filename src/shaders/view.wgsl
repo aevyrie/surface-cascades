@@ -788,8 +788,8 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
 // (as near_from_grid: offset from its tangent plane and distance within its pixel footprint, normals within about 25
 // degrees) with its roughness within REFL_HALF_DR; where none does, the lobe's merged light from its own point, untraced.
 // Where the four pixels around don't stand for it (own_lobe: a wire, a bolt's head, the rim of a mirror), a pixel's lobe is
-// traced on its own, in the same pass: a quad with such pixels takes three more points, after the quads', and leaves their
-// number (from 1; 0: none) beside its roughness (spec_tag). One quad in OWN_QUADS can; what they are short of is interpolated.
+// traced on its own, in the same pass: a quad with such pixels takes three more points, after the quads' (spec_list_main),
+// and leaves their number (from 1; 0: none) beside its roughness (spec_tag). One quad in OWN_QUADS can; what they are short of is interpolated.
 const REFL_HALF_DR: f32 = .05;
 const OWN_QUADS: u32 = 8u;   // = viewer.rs
 fn own_quads() -> u32 { let nq = quads(); return nq.x * nq.y / OWN_QUADS; }
@@ -872,26 +872,47 @@ fn own_lobe(px: vec2i, i: u32) -> bool {
   return !any_near;
 }
 const OWN_ROUGH: f32 = .5;   // rougher lobes differ little from their merged light
+// What spec_main goes over: the quads and, side by side after them, the pixels that need a lobe of their own. After the
+// lists of the hits: the quads with such pixels, the pixels, spec_main's dispatch (3), then the pixels' points.
+fn own_list() -> u32 { return 4u + 3u * spec_points(); }
+fn spec_groups() -> vec2u { return (quads() + 7u) / 8u; }
 @compute @workgroup_size(8, 8)
-fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
-  let nq = quads(); if (gid.x >= nq.x || gid.y >= nq.y) { return; }
-  let g = gid.y * nq.x + gid.x; let k = spec_at(g);
-  hist[k] = vec4f(0.); hist[k + 1u] = vec4f(1e30);
-  if (COATS) { hist[spec_base_at(g)] = vec4f(-1.); }
+fn spec_list_main(@builtin(global_invocation_id) gid: vec3u) {
+  let nq = quads(); let a = own_list(); let n = spec_groups();
+  if (all(gid.xy == vec2u(0u))) { atomicStore(&hit_lists[a + 2u], n.x); atomicMax(&hit_lists[a + 3u], n.y); atomicStore(&hit_lists[a + 4u], 1u); }
+  if (gid.x >= nq.x || gid.y >= nq.y) { return; }
+  let k = spec_at(gid.y * nq.x + gid.x); hist[k] = vec4f(0.);
   if (DIRECT_ONLY || frame.gi == 0u) { return; }
-  let px = vec2i(gid.xy) * 2;
-  g_mark = select(0u, 1u, frame.lod2.w > 0.);   // the probes the lobe reads, marked for the LOD as main marks them
-  var own = 0u; for (var i = 1u; i < 4u; i++) { if (own_lobe(px + vec2i(vec2u(i & 1u, i >> 1u)), i)) { own |= 1u << i; } }
-  var t = 0u;
-  if (own != 0u) { t = atomicAdd(&hit_lists[4u + 3u * spec_points()], 1u) + 1u; if (t > own_quads()) { t = 0u; own = 0u; } }
+  let px = vec2i(gid.xy) * 2; var own = 0u;
+  for (var i = 1u; i < 4u; i++) { if (own_lobe(px + vec2i(vec2u(i & 1u, i >> 1u)), i)) { own |= 1u << i; } }
+  if (own == 0u) { return; }
+  let t = atomicAdd(&hit_lists[a], 1u) + 1u; if (t > own_quads()) { return; }
   hist[k] = vec4f(0., 0., 0., spec_tag(0., t));
-  // (one call site for the four: GPU compilers inline every call)
-  for (var i = 0u; i < 4u; i++) {
-    if (i > 0u && t == 0u) { break; }
-    let e = select(nq.x * nq.y + 3u * (t - 1u) + i - 1u, g, i == 0u);
-    if (i > 0u && ((own >> i) & 1u) == 0u) { hist[spec_at(e) + 1u] = vec4f(1e30); continue; }
-    spec_point_at(px + vec2i(vec2u(i & 1u, i >> 1u)), e, i == 0u, t);
+  var at = atomicAdd(&hit_lists[a + 1u], countOneBits(own));
+  for (var i = 1u; i < 4u; i++) {
+    let e = nq.x * nq.y + 3u * (t - 1u) + i - 1u; let o = spec_at(e);
+    hist[o] = vec4f(vec2f(px + vec2i(vec2u(i & 1u, i >> 1u))), 0., 0.); hist[o + 1u] = vec4f(1e30);
+    if (((own >> i) & 1u) != 0u) { atomicStore(&hit_lists[a + 5u + at], e); at++; }
   }
+  atomicMax(&hit_lists[a + 3u], n.y + (at + 64u * n.x - 1u) / (64u * n.x));
+}
+@compute @workgroup_size(8, 8)
+fn spec_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
+  let nq = quads(); let n = spec_groups(); let first = wg.y < n.y;
+  var e = gid.y * nq.x + gid.x; var px = vec2i(gid.xy) * 2; var t = 0u;
+  if (first) {
+    if (gid.x >= nq.x || gid.y >= nq.y) { return; }
+    let k = spec_at(e); t = u32(hist[k].w) / 64u;
+    hist[k] = vec4f(0., 0., 0., spec_tag(0., t)); hist[k + 1u] = vec4f(1e30);
+    if (COATS) { hist[spec_base_at(e)] = vec4f(-1.); }
+  } else {
+    let i = ((wg.y - n.y) * n.x + wg.x) * 64u + li; let a = own_list();
+    if (i >= atomicLoad(&hit_lists[a + 1u])) { return; }
+    e = atomicLoad(&hit_lists[a + 5u + i]); px = vec2i(hist[spec_at(e)].xy);
+  }
+  if (DIRECT_ONLY || frame.gi == 0u) { return; }
+  g_mark = select(0u, 1u, frame.lod2.w > 0.);   // the probes the lobe reads, marked for the LOD as main marks them
+  spec_point_at(px, e, first, t);
 }
 // the lobe of pixel px, as point e; first: a quad's, which has the lobe under a coat as well
 fn spec_point_at(px: vec2i, e: u32, first: bool, own: u32) {

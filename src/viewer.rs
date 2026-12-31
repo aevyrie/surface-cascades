@@ -82,7 +82,8 @@ struct Target {
     /// room for hits, vec4s and list entries (hit_shade.wgsl)
     hits: (u64, u64),
     lists: wgpu::Buffer,
-    /// the shadow marches' and edges' bindings, their list of cells, and the workgroups that march it copied from it
+    /// the shadow marches' and edges' bindings, their list of cells, and the workgroups that march it
+    /// copied from it, then those of the reflections (view.wgsl spec_list_main)
     bg_edge: wgpu::BindGroup,
     edges: wgpu::Buffer,
     edge_args: wgpu::Buffer,
@@ -131,9 +132,9 @@ pub struct ViewPasses {
     /// (view.wgsl dl_main, run before it where DL_PASS holds); `view_src` composes the full source with the
     /// specialization lines to rewrite
     /// per (debug, primary, B, reflections: refl_key): the view pass, the direct pass's three (what needs no march, the
-    /// marches, their sum), the quarter-rate reflections
-    /// pass where the source reflects at quarter rate (view.wgsl REFL_HALF), and the direct pass's filled pixels
-    view_pipes: std::collections::HashMap<(u32, u32, bool, u8), (Pipe<wgpu::ComputePipeline>, [Pipe<wgpu::ComputePipeline>; 3], Option<Pipe<wgpu::ComputePipeline>>, Pipe<wgpu::ComputePipeline>)>,
+    /// marches, their sum), the quarter-rate reflections'
+    /// passes (their list, their rays) where the source reflects at quarter rate (view.wgsl REFL_HALF), and the direct pass's filled pixels
+    view_pipes: std::collections::HashMap<(u32, u32, bool, u8), (Pipe<wgpu::ComputePipeline>, [Pipe<wgpu::ComputePipeline>; 3], Option<[Pipe<wgpu::ComputePipeline>; 2]>, Pipe<wgpu::ComputePipeline>)>,
     /// near trace and its filter (view.wgsl near_main, near_filter_main) per (primary mode, B), compiled with its first view pipeline
     near_pipe: std::collections::HashMap<(u32, bool), [Pipe<wgpu::ComputePipeline>; 2]>,
     /// screen-tile shadow clearance (view.wgsl tile_main, tile_light_main, tile_mask_main), compiled with the first view
@@ -338,7 +339,11 @@ impl ViewPasses {
                 compute_pipeline_entry(device, label, move || s(), entry, &[&solver.g0_layout, &self.edge_layout])
             });
             let s = source.clone();
-            let sp = half.then(|| compute_pipeline_entry(device, "reflections", move || s(), "spec_main", &[&solver.g0_layout, &self.trace_layout]));
+            let s2 = source.clone();
+            let sp = half.then(|| {
+                let layouts = [&solver.g0_layout, &self.trace_layout];
+                [compute_pipeline_entry(device, "reflections list", move || s2(), "spec_list_main", &layouts), compute_pipeline_entry(device, "reflections", move || s(), "spec_main", &layouts)]
+            });
             let s = source.clone();
             let fill = compute_pipeline_entry(device, "direct light fill", move || s(), "dl_fill_main", &[&solver.g0_layout, &self.view_layout]);
             if self.tile_pipe[b as usize].is_none() {
@@ -469,7 +474,7 @@ impl ViewPasses {
         let (_, g) = near_grid(res, f.near_points);
         let lobes = lobe_points(res) as u64;
         let (rays, pts) = (f.near_rays.clamp(1, 16), g[0] as u64 * g[1] as u64);
-        let hits = ((pts * near_hits(rays) as u64).max(lobes * LOBE_HITS as u64), (pts * (rays as u64 + 1)).max(lobes * 3) + 5);
+        let hits = ((pts * near_hits(rays) as u64).max(lobes * LOBE_HITS as u64), (pts * (rays as u64 + 1)).max(lobes * 4) + 9);
         if self.target.as_ref().is_some_and(|t| t.id == id && t.res == res && t.hits.0 >= hits.0 && t.hits.1 >= hits.1) {
             if let (Some(t), Some(r)) = (&self.target, &mut self.reference) {
                 r.set_target(device, view, &t._hdr, res);
@@ -537,8 +542,8 @@ impl ViewPasses {
             mapped_at_creation: false,
         });
         let edge_args = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("edge shadows args"),
-            size: 24,
+            label: Some("view dispatch args"),
+            size: 36,
             usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -668,18 +673,28 @@ impl ViewPasses {
                 drop(pass);
             }
             // the quarter-rate reflections (view.wgsl spec_main) on the G-buffer, before the view pass reads them
-            if let (2, Some(sp)) = (f.primary, sp.as_ref().and_then(Pipe::get)) {
+            if let (2, Some((list, sp))) = (f.primary, sp.as_ref().and_then(|[l, s]| Some((l.get()?, s.get()?)))) {
                 let n = lobe_points(t.res);
                 let points = points_list(n * 2);
-                for (at, len) in [(0, 8), (points, 8), (points_list(n * 3) + 8, 4)] {
+                // (view.wgsl own_list: two counters, then spec_main's dispatch)
+                let own = points_list(n * 3) + 8;
+                for (at, len) in [(0, 8), (points, 8), (own, 20)] {
                     enc.clear_buffer(&t.lists, at, Some(len));
                 }
+                serial_barrier(enc);
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("reflections list"), timestamp_writes: timer.writes(if b { "reflections list B" } else { "reflections list" }) });
+                pass.set_pipeline(&list);
+                pass.set_bind_group(0, &solver.g0, &[]);
+                pass.set_bind_group(1, &t.bg_trace, &[]);
+                pass.dispatch_workgroups(t.res.x.div_ceil(2).div_ceil(8), t.res.y.div_ceil(2).div_ceil(8), 1);
+                drop(pass);
+                enc.copy_buffer_to_buffer(&t.lists, own + 8, &t.edge_args, 24, 12);
                 serial_barrier(enc);
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("reflections"), timestamp_writes: timer.writes(if b { "reflections B" } else { "reflections" }) });
                 pass.set_pipeline(&sp);
                 pass.set_bind_group(0, &solver.g0, &[]);
                 pass.set_bind_group(1, &t.bg_trace, &[]);
-                pass.dispatch_workgroups(t.res.x.div_ceil(2).div_ceil(8), t.res.y.div_ceil(2).div_ceil(8), 1);
+                pass.dispatch_workgroups_indirect(&t.edge_args, 24);
                 drop(pass);
                 let label = if b { "reflections hits B" } else { "reflections hits" };
                 solver.hit.run(enc, timer, label, &solver.g0, &t.bg_lobe_hits, &t.lists, &[(&shade, 0), (&sum, points)]);
