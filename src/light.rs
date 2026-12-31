@@ -208,7 +208,7 @@ pub struct Bake {
     pub check: bool,
     /// after this many frames
     pub frames: u32,
-    /// (level, slot, spacing, cell) of each probe
+    /// (entry, slot, spacing, cell) of each probe
     pub probes: Vec<(usize, usize, u32, IVec3)>,
 }
 
@@ -216,11 +216,9 @@ pub struct Bake {
 impl Bake {
     pub fn new(path: std::path::PathBuf, name: blake3::Hash, check: bool, frames: u32, rings: &RingSet) -> Self {
         let mut spacings = std::collections::BTreeMap::<std::cmp::Reverse<u32>, Vec<_>>::new();
-        for (l, po) in rings.pools.iter().enumerate() {
-            for (k, (e, a)) in (0..po.cap()).filter_map(|k| Some((k, po.cell(k)?))) {
-                let s = rings.entries[e].s.to_bits();
-                spacings.entry(std::cmp::Reverse(s)).or_default().push((l, k, s, a));
-            }
+        for (e, en) in rings.entries.iter().enumerate() {
+            let s = en.s.to_bits();
+            spacings.entry(std::cmp::Reverse(s)).or_default().extend((0..en.cap()).filter_map(|k| Some((e, k, s, en.cell(k)?))));
         }
         let mut n = 0;
         let some = spacings.into_values().take_while(|v| {
@@ -230,12 +228,12 @@ impl Bake {
         Self { path, name, check, frames, probes: some.flatten().collect() }
     }
 
-    /// Writes the file, or compares with it: `data` holds every probe's, level l's from `base(l)`. False: the file is
+    /// Writes the file, or compares with it: `data` holds every probe's, entry e's from `base(e)`. False: the file is
     /// not of this light.
     pub fn done(&self, data: &[ProbeWords], base: impl Fn(usize) -> usize) -> bool {
         let mut l = Light::default();
-        for &(level, k, s, a) in &self.probes {
-            let p = values(&data[base(level) + k]);
+        for &(e, k, s, a) in &self.probes {
+            let p = values(&data[base(e) + k]);
             let v = pack([1, 2, 3, 4].map(|i| Vec3::from_slice(&p[i])), p[0][3] > 0.5);
             // of the stacks that have the cell, some don't keep its probe up to date, or without the light from nearby (a
             // parent only): what is missing makes it darker

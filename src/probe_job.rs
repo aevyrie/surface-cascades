@@ -110,7 +110,7 @@ pub struct Batch {
     pub cam: [f32; 3],
     pub r: f32,
     pub lists: Vec<LodWork>,
-    /// per run (rings.rs `runs`) its active probes: how many, and which (`Order::track`: their slots)
+    /// per entry its active probes: how many, and which (`Order::track`: level-local index)
     pub n_act: Vec<u32>,
     pub active: Vec<Vec<u32>>,
     /// when the frame it was made from was
@@ -139,7 +139,7 @@ impl Batch {
 pub enum Dst {
     /// positions, then normals of all probes (g_pn)
     Pn,
-    /// a level's positions
+    /// an entry's positions
     Pos(usize),
     /// the cell index (g_need)
     Index,
@@ -265,32 +265,29 @@ impl Trails {
     }
 }
 
-/// One level's slots as the GPU holds them, and where they lie there.
-pub struct PoolData {
-    /// position, level entry
+/// One entry's ring data as the GPU holds it, and where it lies there.
+pub struct RingEntry {
     pub pos: Vec<[f32; 4]>,
     pub nrm: Vec<[f32; 4]>,
     pub links: Vec<ParentLink>,
-    /// first global probe, first texel, r, log2(r) for the resets (0: no seam codes)
+    /// per cell its global probe, or -1
+    pub index: Vec<i32>,
+    /// first global probe, first word of the index in g_need, first texel, r, log2(r) for the resets (0: no seam codes)
     pub base: u32,
+    pub index_at: u32,
     pub tex: u32,
     pub r: u32,
     pub lr: u32,
 }
 
-/// One entry's cell index: per cell its global probe, or -1, and its first word in g_need.
-pub struct CellIndex {
-    pub cells: Vec<i32>,
-    pub at: u32,
-}
-
 /// What a scene's `State` starts from.
 pub struct Init {
+    /// levels per stack
+    pub nls: usize,
     pub n_total: u32,
+    pub bases: Vec<u32>,
     /// the emitters that stand still (Lod::set_emitters)
     pub emitters: Vec<[f32; 4]>,
-    /// per level
-    pub pools: Vec<PoolData>,
     pub entries: Vec<InitEntry>,
 }
 
@@ -303,30 +300,27 @@ pub struct InitEntry {
     pub min: [f32; 3],
     /// (`Order::inner`)
     pub inner: Option<([f32; 3], [f32; 3])>,
-    pub index: CellIndex,
+    pub ring: RingEntry,
 }
 
 /// What the jobs work on: it moves into each and comes back with its batch.
 pub struct State {
     pub lod: Lod,
-    pub pools: Vec<PoolData>,
-    pub index: Vec<CellIndex>,
-    /// per run (rings.rs `runs`) its level's first global probe
+    pub rings: Vec<RingEntry>,
     pub bases: Vec<u32>,
     pub n_total: u32,
 }
 
 impl State {
     pub fn new(i: Init) -> Self {
-        let spaces: Vec<_> = i.entries.iter().map(|e| crate::lod::SpaceInit { s: e.s, dims: e.dims, min: e.min, inner: e.inner }).collect();
-        let par = |p: &PoolData| (!p.links.is_empty()).then(|| p.links.iter().flat_map(|p| p.idx).collect());
-        let slots: Vec<_> = i.pools.iter().map(|p| crate::lod::SlotsInit { pos: &p.pos, par: par(p), upl: crate::lod::units_per_probe(p.r) }).collect();
-        let mut lod = Lod::new(&spaces, &slots);
-        let nls = i.pools.len();
-        lod.set_shells(&i.entries.iter().enumerate().map(|(e, en)| (en.start, en.end, i.pools[e % nls].r)).collect::<Vec<_>>());
+        let en = &i.entries;
+        let levels: Vec<_> = en.iter().map(|e| (e.s, e.ring.pos.as_slice(), e.dims, crate::lod::units_per_probe(e.ring.r))).collect();
+        let par: Vec<_> = en.iter().map(|e| (!e.ring.links.is_empty()).then(|| e.ring.links.iter().flat_map(|p| p.idx).collect())).collect();
+        let (mins, inner): (Vec<_>, Vec<_>) = en.iter().map(|e| (e.min, e.inner)).unzip();
+        let mut lod = Lod::new(&levels, &par, &mins, &inner, i.nls);
+        lod.set_shells(&en.iter().map(|e| (e.start, e.end, e.ring.r)).collect::<Vec<_>>());
         lod.set_emitters(i.emitters);
-        let bases = crate::rings::runs(nls, spaces.len() / nls).iter().map(|e| i.pools[e % nls].base).collect();
-        Self { lod, pools: i.pools, index: i.entries.into_iter().map(|e| e.index).collect(), bases, n_total: i.n_total }
+        Self { lod, rings: i.entries.into_iter().map(|e| e.ring).collect(), bases: i.bases, n_total: i.n_total }
     }
 
     /// A worker's side: an order's batch, both as bytes (probe_wire.rs).
@@ -342,8 +336,8 @@ impl State {
         let writes = self.follow(&o.rings, pace).await;
         lap(0);
         let lod = &mut self.lod;
-        for (e, &inner) in o.inner.iter().enumerate() {
-            lod.set_inner(e, inner);
+        for (g, &inner) in lod.grids.iter_mut().zip(&o.inner) {
+            g.inner = inner;
         }
         let mut lists = Vec::with_capacity(o.lists);
         if o.lists == 0 {
@@ -382,45 +376,38 @@ impl State {
     /// runs of what changed, merged across small gaps (which rewrite what the GPU holds: fewer, larger writes).
     async fn follow(&mut self, rings: &[RingUpdate], pace: &Pace) -> Writes {
         let mut w = Writes::default();
-        // per level its changed slots and links, per entry its changed cells
-        let mut dirty: Vec<[Vec<u32>; 2]> = vec![Default::default(); self.pools.len()];
-        let mut cells: Vec<Vec<u32>> = vec![vec![]; self.index.len()];
-        let nls = self.pools.len();
-        for u in rings {
-            for en in &u.entries {
-                pace.tick().await;
-                self.lod.move_window(en.e, en.min.to_array());
-                let base = self.pools[en.e % nls].base as i32;
-                for &(c, k) in &en.cells {
-                    self.index[en.e].cells[c as usize] = if k < 0 { -1 } else { k + base };
-                    cells[en.e].push(c);
-                }
-                w.windows.push((en.e, en.min, en.torus, en.lattice));
+        let n = self.rings.len();
+        // per entry: changed slots, cells, links
+        let mut dirty: Vec<[Vec<u32>; 3]> = vec![Default::default(); n];
+        for en in rings.iter().flat_map(|u| &u.entries) {
+            pace.tick().await;
+            self.lod.reset_entry(en.e, en.min.to_array(), &en.slots, &en.fresh);
+            self.lod.update_parents(en.e, &en.links);
+            let (d, m) = (&mut dirty[en.e], &mut self.rings[en.e]);
+            for &(k, p, nrm) in &en.slots {
+                m.pos[k as usize] = p.extend(1.0).to_array();
+                m.nrm[k as usize] = nrm.extend(0.0).to_array();
+                d[0].push(k);
             }
-            for po in &u.pools {
-                pace.tick().await;
-                let (d, m) = (&mut dirty[po.l], &mut self.pools[po.l]);
-                for &(k, e, p, nrm) in &po.slots {
-                    m.pos[k as usize] = p.extend(e as f32).to_array();
-                    m.nrm[k as usize] = nrm.extend(0.0).to_array();
-                    d[0].push(k);
-                }
-                for &(k, l) in &po.links {
-                    m.links[k as usize] = l;
-                    d[1].push(k);
-                }
-                self.lod.change(po.l, &po.slots, &po.fresh, po.links.iter().map(|l| l.0), |k| m.links.get(k).map(|l| l.idx));
-                for r in runs(&po.light) {
-                    let v: Vec<_> = po.light[r.clone()].iter().map(|l| crate::light::words(&l.1)).collect();
-                    w.put(Dst::Irr, (m.base + po.light[r.start].0) as u64 * size_of::<ProbeData>() as u64, &v);
-                }
-                let mark = |k: u32, kept: bool| match kept {
-                    true => crate::solver::RESET_KEEP,
-                    false if po.light.binary_search_by_key(&k, |l| l.0).is_ok() => crate::solver::RESET_LIT,
-                    false => 0,
-                };
-                w.resets.extend(po.fresh.iter().map(|&(k, kept)| [m.base + k | mark(k, kept), m.tex + k * m.r * m.r | m.lr << 28]));
+            for &(c, k) in &en.cells {
+                m.index[c as usize] = if k < 0 { -1 } else { k + m.base as i32 };
+                d[1].push(c);
             }
+            for &(k, l) in &en.links {
+                m.links[k as usize] = l;
+                d[2].push(k);
+            }
+            for r in runs(&en.light) {
+                let v: Vec<_> = en.light[r.clone()].iter().map(|l| crate::light::words(&l.1)).collect();
+                w.put(Dst::Irr, (m.base + en.light[r.start].0) as u64 * size_of::<ProbeData>() as u64, &v);
+            }
+            w.windows.push((en.e, en.min, en.torus, en.lattice));
+            let mark = |k: u32, kept: bool| match kept {
+                true => crate::solver::RESET_KEEP,
+                false if en.light.binary_search_by_key(&k, |l| l.0).is_ok() => crate::solver::RESET_LIT,
+                false => 0,
+            };
+            w.resets.extend(en.fresh.iter().map(|&(k, kept)| [m.base + k | mark(k, kept), m.tex + k * m.r * m.r | m.lr << 28]));
         }
         if rings.len() > 1 {
             // (a slot listed by two updates is reset once, in full if either says so)
@@ -428,27 +415,24 @@ impl State {
             w.resets.sort_unstable_by_key(|&[v, _]| (v & PROBE, v));
             w.resets.dedup_by_key(|v| v[0] & PROBE);
         }
-        for l in dirty.iter_mut().flatten().chain(&mut cells) {
-            l.sort_unstable();
-            l.dedup();
-        }
-        for (l, (d, m)) in dirty.iter().zip(&self.pools).enumerate() {
+        for (e, (d, m)) in dirty.iter_mut().zip(&self.rings).enumerate() {
             pace.tick().await;
+            for l in &mut *d {
+                l.sort_unstable();
+                l.dedup();
+            }
             for r in runs_gap(&d[0], 256) {
                 let at = m.base as u64 + r.start as u64;
                 let pos = w.put(Dst::Pn, at * 16, &m.pos[r.clone()]);
-                w.copies.push((Dst::Pos(l), r.start as u64 * 16, pos));
+                w.copies.push((Dst::Pos(e), r.start as u64 * 16, pos));
                 w.put(Dst::Pn, (self.n_total as u64 + at) * 16, &m.nrm[r]);
             }
-            for r in runs_gap(&d[1], LINK_GAP) {
-                // (parent indices are their level's slots: cascade.wgsl adds its base)
-                w.put(Dst::Links, (m.base as u64 + r.start as u64) * std::mem::size_of::<ParentLink>() as u64, &m.links[r]);
+            for r in runs_gap(&d[1], CELL_GAP) {
+                w.put(Dst::Index, (m.index_at as u64 + r.start as u64) * 4, &m.index[r]);
             }
-        }
-        for (c, m) in cells.iter().zip(&self.index) {
-            pace.tick().await;
-            for r in runs_gap(c, CELL_GAP) {
-                w.put(Dst::Index, (m.at as u64 + r.start as u64) * 4, &m.cells[r]);
+            for r in runs_gap(&d[2], LINK_GAP) {
+                // (parent indices are the parent entry's slots: cascade.wgsl adds its base)
+                w.put(Dst::Links, (m.base as u64 + r.start as u64) * std::mem::size_of::<ParentLink>() as u64, &m.links[r]);
             }
         }
         w
@@ -586,17 +570,18 @@ pub mod tests {
 
     pub fn state() -> Box<State> {
         let lod = crate::lod::tests::two_levels();
-        let pool = |l: usize, n: usize, base: u32, r: u32| PoolData {
-            pos: vec![[0.0, 0.0, 0.0, l as f32]; n],
+        let entry = |n: usize, cells: usize, base: u32, index_at: u32, r: u32| RingEntry {
+            pos: vec![[0.0; 4]; n],
             nrm: vec![[0.0; 4]; n],
             links: vec![ParentLink::default(); n],
+            index: vec![-1; cells],
             base,
+            index_at,
             tex: base * 16,
             r,
             lr: r.ilog2(),
         };
-        let index = |cells: usize, at: u32| CellIndex { cells: vec![-1; cells], at };
-        Box::new(State { lod, pools: vec![pool(0, 10, 0, 4), pool(1, 5, 10, 8)], index: vec![index(64, 100), index(8, 164)], bases: vec![0, 10], n_total: 15 })
+        Box::new(State { lod, rings: vec![entry(10, 64, 0, 100, 4), entry(5, 8, 10, 164, 8)], bases: vec![0, 10], n_total: 15 })
     }
 
     pub fn order(stamp: u32, lists: usize) -> Order {
@@ -607,17 +592,14 @@ pub mod tests {
             min: Vec3::ZERO,
             torus: IVec3::X,
             lattice: (IVec3::ZERO, IVec3::ONE),
+            slots: vec![(3, p, Vec3::Y), (5, p, Vec3::Z)],
             cells: vec![(9, 3), (40, -1)],
-        };
-        let po = crate::rings::PoolUpdate {
-            l: 0,
-            slots: vec![(3, 0, p, Vec3::Y), (5, 0, p, Vec3::Z)],
             links: vec![(3, link)],
             fresh: vec![(3, false), (5, true)],
             light: vec![(3, [[1.0; 4]; 5])],
         };
         Order {
-            rings: vec![RingUpdate { cam: Vec3::ZERO, reach: [2.0; crate::rings::MAX_STACKS], entries: vec![en], pools: vec![po] }],
+            rings: vec![RingUpdate { cam: Vec3::ZERO, entries: vec![en] }],
             edges: Default::default(),
             inner: vec![None, None],
             marks: Some(vec![0x5555_5555, 0, 5, 2, 1]),
@@ -665,39 +647,39 @@ pub mod tests {
             let w = &x.writes;
             assert_eq!(w.resets, [[3 | crate::solver::RESET_LIT, 3 * 16 | 2 << 28], [5 | crate::solver::RESET_KEEP, 5 * 16 | 2 << 28]]);
             let at: Vec<(Dst, u64, usize)> = w.copies.iter().map(|(d, o, r)| (*d, *o, r.len())).collect();
-            assert_eq!(at, [(Dst::Irr, 3 * 80, 80), (Dst::Pn, 48, 48), (Dst::Pos(0), 48, 48), (Dst::Pn, 18 * 16, 48), (Dst::Links, 3 * 64, 64), (Dst::Index, 109 * 4, 32 * 4)]);
+            assert_eq!(at, [(Dst::Irr, 3 * 80, 80), (Dst::Pn, 48, 48), (Dst::Pos(0), 48, 48), (Dst::Pn, 18 * 16, 48), (Dst::Index, 109 * 4, 32 * 4), (Dst::Links, 3 * 64, 64)]);
         }
     }
 
     /// What `state` starts from, as a scene gives it.
     fn init() -> Init {
-        let entry = |s: f32, cells: usize, at: u32, r: u32| InitEntry {
+        let entry = |s: f32, n: usize, cells: usize, base: u32, index_at: u32, r: u32| InitEntry {
             s,
             dims: [if r == 4 { 4 } else { 2 }; 3],
             start: if r == 4 { 0.0 } else { 0.2 },
             end: 0.2 * (r - 3) as f32,
             min: [0.0; 3],
             inner: (r == 8).then_some(([-1.0; 3], [0.05; 3])),
-            index: CellIndex { cells: vec![-1; cells], at },
+            ring: RingEntry {
+                pos: (0..n).map(|k| [s * (0.5 + (k % 4) as f32), 0.5 * s, 0.5 * s, 1.0]).collect(),
+                nrm: vec![[0.0, 1.0, 0.0, 0.0]; n],
+                links: vec![ParentLink::default(); if r == 4 { n } else { 0 }],
+                index: vec![-1; cells],
+                base,
+                index_at,
+                tex: base * 16,
+                r,
+                lr: r.ilog2(),
+            },
         };
-        let pool = |e: usize, s: f32, n: usize, base: u32, r: u32| PoolData {
-            pos: (0..n).map(|k| [s * (0.5 + (k % 4) as f32), 0.5 * s, 0.5 * s, e as f32]).collect(),
-            nrm: vec![[0.0, 1.0, 0.0, 0.0]; n],
-            links: vec![ParentLink::default(); if r == 4 { n } else { 0 }],
-            base,
-            tex: base * 16,
-            r,
-            lr: r.ilog2(),
-        };
-        Init { n_total: 15, emitters: vec![[1.0, 2.0, 3.0, 0.5]], pools: vec![pool(0, 0.1, 10, 0, 4), pool(1, 0.2, 5, 10, 8)], entries: vec![entry(0.1, 64, 100, 4), entry(0.2, 8, 164, 8)] }
+        Init { nls: 2, n_total: 15, bases: vec![0, 10], emitters: vec![[1.0, 2.0, 3.0, 0.5]], entries: vec![entry(0.1, 10, 64, 0, 100, 4), entry(0.2, 5, 8, 10, 164, 8)] }
     }
 
     /// `order` with everything in it that one can have.
     fn full_order(stamp: u32) -> Order {
         let mut o = order(stamp, 3);
-        let e = crate::rings::EntryUpdate { e: 1, min: Vec3::X, torus: IVec3::new(-1, 2, 3), lattice: (IVec3::NEG_ONE, IVec3::new(4, 5, 6)), cells: vec![(7, 1)] };
-        let po = crate::rings::PoolUpdate { l: 1, slots: vec![(1, 1, Vec3::splat(0.3), Vec3::Z)], links: vec![], fresh: vec![(1, false)], light: vec![] };
-        o.rings.push(RingUpdate { cam: Vec3::Y, reach: std::array::from_fn(|j| j as f32), entries: vec![e], pools: vec![po] });
+        let e = crate::rings::EntryUpdate { e: 1, min: Vec3::X, torus: IVec3::new(-1, 2, 3), lattice: (IVec3::NEG_ONE, IVec3::new(4, 5, 6)), slots: vec![(1, Vec3::splat(0.3), Vec3::Z)], cells: vec![(7, 1)], links: vec![], fresh: vec![(1, false)], light: vec![] };
+        o.rings.push(RingUpdate { cam: Vec3::Y, entries: vec![e] });
         o.edges.1[3] = [1.0, 2.0, 3.0, 4.0];
         o.inner = vec![None, Some(([0.0; 3], [0.1; 3]))];
         o.marks = Some((0..mark_words(15)).map(|k| k * 7 + stamp).collect());

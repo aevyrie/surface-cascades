@@ -756,8 +756,8 @@ async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider
         rings.stacks(),
         rings.nls,
         rings.k,
-        rings.pools.iter().map(|p| p.count()).collect::<Vec<_>>(),
-        rings.pools.iter().map(|p| p.cap()).sum::<usize>()
+        rings.entries.iter().map(|e| e.count()).collect::<Vec<_>>(),
+        rings.entries.iter().map(|e| e.cap()).sum::<usize>()
     );
     (movers, rings, build_ms)
 }

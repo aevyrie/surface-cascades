@@ -3,8 +3,8 @@
 
 use crate::linker::ParentLink;
 use crate::lod::{LodWork, MovedPose};
-use crate::probe_job::{Batch, Dst, CellIndex, Init, InitEntry, Order, PoolData, Writes};
-use crate::rings::{EntryUpdate, PoolUpdate, RingUpdate};
+use crate::probe_job::{Batch, Dst, Init, InitEntry, Order, RingEntry, Writes};
+use crate::rings::{EntryUpdate, RingUpdate};
 use crate::snap_work::{Reader, Writer};
 use bevy::math::{IVec3, Vec3};
 use bevy::platform::time::Instant;
@@ -20,50 +20,45 @@ fn boxes(r: &mut Reader) -> Option<Vec<Box3>> {
     Some(r.get::<[f32; 7]>()?.into_iter().map(|b| (b[0] != 0.0).then_some(([b[1], b[2], b[3]], [b[4], b[5], b[6]]))).collect())
 }
 
-/// (slot, entry, position, normal) as words
-fn slot(&(k, e, p, n): &(u32, u32, Vec3, Vec3)) -> [u32; 8] {
+/// (slot, position, normal) as words
+fn slot(&(k, p, n): &(u32, Vec3, Vec3)) -> [u32; 7] {
     let (p, n) = (p.to_array().map(f32::to_bits), n.to_array().map(f32::to_bits));
-    [k, e, p[0], p[1], p[2], n[0], n[1], n[2]]
+    [k, p[0], p[1], p[2], n[0], n[1], n[2]]
 }
 
 impl Init {
     pub fn bytes(&self) -> Vec<u8> {
         let mut w = Writer::default();
-        w.slice(&[self.n_total, self.pools.len() as u32, self.entries.len() as u32]);
+        w.slice(&[self.nls as u32, self.n_total, self.entries.len() as u32]);
+        w.slice(&self.bases);
         w.slice(&self.emitters);
-        for p in &self.pools {
-            w.slice(&[p.base, p.tex, p.r, p.lr]);
-            w.slice(&p.pos);
-            w.slice(&p.nrm);
-            w.slice(&p.links);
-        }
         for e in &self.entries {
-            let d = e.dims.map(|d| d as u32);
-            w.slice(&[d[0], d[1], d[2], e.index.at]);
+            let (l, d) = (&e.ring, e.dims.map(|d| d as u32));
+            w.slice(&[d[0], d[1], d[2], l.base, l.index_at, l.tex, l.r, l.lr]);
             w.slice(&[e.s, e.start, e.end, e.min[0], e.min[1], e.min[2]]);
             put_boxes(&mut w, &[e.inner]);
-            w.slice(&e.index.cells);
+            w.slice(&l.pos);
+            w.slice(&l.nrm);
+            w.slice(&l.links);
+            w.slice(&l.index);
         }
         w.0
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         let mut r = Reader(b);
-        let [n_total, levels, n] = r.get::<u32>()?.try_into().ok()?;
+        let [nls, n_total, n] = r.get::<u32>()?.try_into().ok()?;
+        let bases = r.get()?;
         let emitters = r.get()?;
-        let mut pool = || {
-            let [base, tex, res, lr] = r.get::<u32>()?.try_into().ok()?;
-            Some(PoolData { pos: r.get()?, nrm: r.get()?, links: r.get()?, base, tex, r: res, lr })
-        };
-        let pools = (0..levels).map(|_| pool()).collect::<Option<_>>()?;
         let mut entry = || {
-            let [dx, dy, dz, at] = r.get::<u32>()?.try_into().ok()?;
+            let [dx, dy, dz, base, index_at, tex, res, lr] = r.get::<u32>()?.try_into().ok()?;
             let [s, start, end, x, y, z] = r.get::<f32>()?.try_into().ok()?;
             let inner = *boxes(&mut r)?.first()?;
-            Some(InitEntry { s, dims: [dx, dy, dz].map(|d| d as usize), start, end, min: [x, y, z], inner, index: CellIndex { cells: r.get()?, at } })
+            let ring = RingEntry { pos: r.get()?, nrm: r.get()?, links: r.get()?, index: r.get()?, base, index_at, tex, r: res, lr };
+            Some(InitEntry { s, dims: [dx, dy, dz].map(|d| d as usize), start, end, min: [x, y, z], inner, ring })
         };
         let entries = (0..n).map(|_| entry()).collect::<Option<_>>()?;
-        Some(Self { n_total, emitters, pools, entries })
+        Some(Self { nls: nls as usize, n_total, bases, emitters, entries })
     }
 }
 
@@ -80,22 +75,18 @@ impl Order {
         w.slice(&self.moved);
         for u in &self.rings {
             w.slice(&[u.cam.to_array()]);
-            w.slice(&u.reach);
-            w.slice(&[u.entries.len() as u32, u.pools.len() as u32]);
+            w.slice(&[u.entries.len() as u32]);
             for e in &u.entries {
                 w.slice(&[e.e as u32]);
                 w.slice(&[e.min.to_array()]);
                 w.slice(&[e.torus, e.lattice.0, e.lattice.1].map(|v| v.to_array()));
+                w.put(e.slots.len(), e.slots.iter().map(slot));
                 w.put(e.cells.len(), e.cells.iter().map(|c| [c.0, c.1 as u32]));
-            }
-            for p in &u.pools {
-                w.slice(&[p.l as u32]);
-                w.put(p.slots.len(), p.slots.iter().map(slot));
-                w.put(p.links.len(), p.links.iter().map(|l| l.0));
-                w.put(p.links.len(), p.links.iter().map(|l| l.1));
-                w.put(p.fresh.len(), p.fresh.iter().map(|f| [f.0, f.1 as u32]));
-                w.put(p.light.len(), p.light.iter().map(|l| l.0));
-                w.put(p.light.len(), p.light.iter().map(|l| l.1));
+                w.put(e.links.len(), e.links.iter().map(|l| l.0));
+                w.put(e.links.len(), e.links.iter().map(|l| l.1));
+                w.put(e.fresh.len(), e.fresh.iter().map(|f| [f.0, f.1 as u32]));
+                w.put(e.light.len(), e.light.iter().map(|l| l.0));
+                w.put(e.light.len(), e.light.iter().map(|l| l.1));
             }
         }
         w.0
@@ -113,27 +104,21 @@ impl Order {
         let mut rings = vec![];
         for _ in 0..updates {
             let cam = Vec3::from_array(*r.get()?.first()?);
-            let reach = r.get()?.try_into().ok()?;
-            let [n, levels] = r.get::<u32>()?.try_into().ok()?;
+            let n = *r.get::<u32>()?.first()?;
             let mut entry = || {
                 let e = *r.get::<u32>()?.first()? as usize;
                 let min = Vec3::from_array(*r.get()?.first()?);
                 let [torus, lo, hi] = <[[i32; 3]; 3]>::try_from(r.get()?).ok()?.map(IVec3::from_array);
-                let cells = r.get::<[u32; 2]>()?.into_iter().map(|c| (c[0], c[1] as i32)).collect();
-                Some(EntryUpdate { e, min, torus, lattice: (lo, hi), cells })
-            };
-            let entries = (0..n).map(|_| entry()).collect::<Option<_>>()?;
-            let mut pool = || {
-                let l = *r.get::<u32>()?.first()? as usize;
                 let v = |w: &[u32]| Vec3::from_array([w[0], w[1], w[2]].map(f32::from_bits));
-                let slots = r.get::<[u32; 8]>()?.into_iter().map(|w| (w[0], w[1], v(&w[2..5]), v(&w[5..]))).collect();
+                let slots = r.get::<[u32; 7]>()?.into_iter().map(|w| (w[0], v(&w[1..4]), v(&w[4..]))).collect();
+                let cells = r.get::<[u32; 2]>()?.into_iter().map(|c| (c[0], c[1] as i32)).collect();
                 let links = r.get::<u32>()?.into_iter().zip(r.get::<ParentLink>()?).collect();
                 let fresh = r.get::<[u32; 2]>()?.into_iter().map(|f| (f[0], f[1] != 0)).collect();
                 let light = r.get::<u32>()?.into_iter().zip(r.get()?).collect();
-                Some(PoolUpdate { l, slots, links, fresh, light })
+                Some(EntryUpdate { e, min, torus, lattice: (lo, hi), slots, cells, links, fresh, light })
             };
-            let pools = (0..levels).map(|_| pool()).collect::<Option<_>>()?;
-            rings.push(RingUpdate { cam, reach, entries, pools });
+            let entries = (0..n).map(|_| entry()).collect::<Option<_>>()?;
+            rings.push(RingUpdate { cam, entries });
         }
         Some(Self {
             rings,
@@ -153,21 +138,21 @@ impl Order {
     }
 }
 
-/// A buffer as (kind, level).
+/// A buffer as (kind, entry).
 fn dst_words(d: Dst) -> [u32; 2] {
     match d {
         Dst::Pn => [0, 0],
-        Dst::Pos(l) => [1, l as u32],
+        Dst::Pos(e) => [1, e as u32],
         Dst::Index => [2, 0],
         Dst::Links => [3, 0],
         Dst::Irr => [4, 0],
     }
 }
 
-fn dst([kind, l]: [u32; 2]) -> Option<Dst> {
+fn dst([kind, e]: [u32; 2]) -> Option<Dst> {
     Some(match kind {
         0 => Dst::Pn,
-        1 => Dst::Pos(l as usize),
+        1 => Dst::Pos(e as usize),
         2 => Dst::Index,
         3 => Dst::Links,
         4 => Dst::Irr,

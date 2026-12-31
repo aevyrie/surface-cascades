@@ -3,7 +3,7 @@
 @group(1) @binding(1) var<storage, read> depth: array<vec4f>;   // the view's hdr buffer: w = view depth
 @group(1) @binding(2) var<storage, read> o_pos: array<vec4f>;
 // mover = 1: o_pos is the mover link buffer (8 vec4 per probe, slot 0 = world pos, w = mover), drawn in col.rgb at
-// size col.w, skipping probes of inactive movers (colour: MOVER_PROBE_COLOR in viewer.rs); else col.x: the level entry whose probes are drawn
+// size col.w, skipping probes of inactive movers (colour: MOVER_PROBE_COLOR in viewer.rs)
 // age = 1: colour by update age instead (o_age, per global probe from `base`: bits 0-9 frames since the last update,
 // 10 active; for movers `base` holds that state word itself)
 struct OvParams { n: u32, mover: u32, base: u32, age: u32, col: vec4f }
@@ -33,7 +33,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let mover = ov.mover != 0u;
   let pk = o_pos[select(k, 8u * k, mover)];
   if (mover && mu.info[i32(pk.w + .5)].y == 0) { return; }
-  if (!mover && pk.w != ov.col.x) { return; }   // (another stack's: o_pos holds the level's)
   var col = select(frame.overlay_col.rgb, ov.col.rgb, mover);
   if (ov.age != 0u) { if (mover) { col = age_col(ov.base); } else { col = age_col(o_age[ov.base + k]); } }
   let v = pk.xyz - frame.eye.xyz;
