@@ -17,6 +17,8 @@ pub struct FrameState {
     /// glTF scenes whose camera node is animated: its pose at time_ms (eye, world-from-camera rotation), written with
     /// the frame (gltf_anim.rs; none until the animation has posed it)
     pub anim_camera: Option<(Vec3, Mat3)>,
+    /// how often the glTF scene's clips have started over, all together (gltf_anim.rs)
+    pub loops: u32,
     pub bounce: bool,
     /// 0..0.98 blend toward the previous frame (0 = off)
     pub temporal: f32,
@@ -38,7 +40,8 @@ pub struct FrameState {
     pub taa: bool,
     /// motion blur (motion_blur.rs), of the image that TAA resolves
     pub motion_blur: bool,
-    /// counts the camera's jumps (to a preset, back to its start): the frames on both sides of one share no motion
+    /// counts the camera's jumps (to a preset, back to its start, where its clip starts over): the frames on both sides
+    /// of one share no motion
     pub cuts: u32,
     /// the glowing ball in flight (orb.rs)
     pub orb: Option<crate::orb::Shown>,
@@ -120,3 +123,37 @@ impl FrameState {
 
 #[derive(Resource, Clone, Default)]
 pub struct SharedFrame(pub Arc<Mutex<FrameState>>);
+
+/// Where an animation puts a thing, from frame to frame: a clip that doesn't end where it began puts it elsewhere at once.
+#[derive(Clone, Copy, Default)]
+pub struct Steps {
+    at: Vec3,
+    step: f32,
+    loops: u32,
+}
+
+impl Steps {
+    /// Takes the frame's position; whether it got there by a clip starting over (FrameState::loops) and not by moving:
+    /// in a frame where one did, over several times the distance of the frame before.
+    pub fn jumps(&mut self, at: Vec3, loops: u32) -> bool {
+        let step = at.distance(self.at);
+        let jumps = loops != self.loops && step > 4.0 * self.step + 1e-3;
+        *self = Steps { at, step: if jumps { self.step } else { step }, loops };
+        jumps
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A loop that closes, even with a late frame, is motion; one that ends elsewhere is a jump, for one frame.
+    #[test]
+    fn a_clip_that_ends_elsewhere_jumps() {
+        let mut s = Steps::default();
+        s.jumps(Vec3::ZERO, 0);
+        for (x, loops, jumps) in [(0.01, 0, false), (0.02, 1, false), (0.05, 2, false), (0.06, 2, false), (1.4, 3, true), (1.41, 3, false), (3.0, 3, false)] {
+            assert_eq!(s.jumps(Vec3::X * x, loops), jumps, "at {x}");
+        }
+    }
+}

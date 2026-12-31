@@ -668,13 +668,14 @@ from its average.
 **Motion blur** (`motion_blur.rs`, `motion_blur.wgsl`; the reconstruction filter of Bevy's branch
 `motion-blur-reconstruction-filter`, after McGuire et al. 2012 and Guertin et al. 2014) runs on the resolved image,
 before its tonemap, in frames where the camera or an object moved; in the others, and in the first one after the camera
-jumps to a preset, TAA writes the output itself. Each pixel's motion is TAA's, both parts, of the pixel's own surface;
-the shutter is open for half a frame, centred on it, and a blur reaches at most 5% of the image's width to each side.
-The motion of the last frames bends the path of what turns. The fastest motion of each 16×16 tile is spread over the
-tiles its blur reaches, twice: the second time for motions across the first. At half resolution each pixel then gathers
-along the fastest motion nearby and along its own, weighting each sample by whether its path crosses the pixel and by
-which of the two is in front; the result is averaged along the blur and laid over the full image, whose still pixels
-keep their detail. The sample pattern is the same in every frame.
+jumps (to a preset, or where its clip starts over), TAA writes the output itself. Each pixel's motion is TAA's, both
+parts, of the pixel's own surface; the shutter is open for half a frame, centred on it, and a blur reaches at most 5% of
+the image's width to each side. A mover that a clip puts elsewhere by starting over has no motion in that frame. The
+motion of the last frames bends the path of what turns. The fastest motion of each 16×16 tile is spread over the tiles
+its blur reaches, twice: the second time for motions across the first. At half resolution each pixel then gathers along
+the fastest motion nearby and along its own, weighting each sample by whether its path crosses the pixel and by which of
+the two is in front; the result is averaged along the blur and laid over the full image, whose still pixels keep their
+detail. The sample pattern is the same in every frame.
 
 **Shot ball** (`orb.rs`, `orb.wgsl`): a glowing ball shot from the walking camera falls, bounces off the scene's static
 distance field and is gone after 5 s. It is one more sphere light of the frame, lit and shadowed as the others: in a

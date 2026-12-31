@@ -566,6 +566,8 @@ pub struct RasterPass {
     last_joints: Vec<[f32; 16]>,
     /// the joints' world transforms they are of (SceneTime::joints)
     last_pose: Vec<bevy::math::Mat4>,
+    /// where each mover is
+    steps: [crate::state::Steps; MAX_MV],
     /// the last frame's uniforms
     last: Option<RasterU>,
     skin_pipe: Option<Pipe<wgpu::RenderPipeline>>,
@@ -801,6 +803,7 @@ impl RasterPass {
             joints,
             last_joints: vec![],
             last_pose: vec![],
+            steps: Default::default(),
             last: None,
             skin_pipe,
         }
@@ -838,13 +841,14 @@ impl RasterPass {
     }
 
     /// This frame's uniforms, with the last frame's camera and poses (its own in the first frame). A mover that was off
-    /// then has not moved.
-    pub fn set_uniforms(&mut self, uploads: &mut crate::gpu_util::Uploads, mut u: RasterU) {
+    /// then, or that its clip put elsewhere by starting over (`loops`: FrameState::loops), has not moved.
+    pub fn set_uniforms(&mut self, uploads: &mut crate::gpu_util::Uploads, mut u: RasterU, loops: u32) {
         let last = self.last.replace(u).unwrap_or(u);
         u.prev_cam = [last.eye, last.rt, last.up, last.fw];
         u.prev_mv = last.mv;
-        for (p, m) in u.prev_mv.chunks_mut(3).zip(u.mv.chunks(3)) {
-            if p.iter().flatten().all(|&x| x == 0.0) {
+        for ((p, m), s) in u.prev_mv.chunks_mut(3).zip(u.mv.chunks(3)).zip(&mut self.steps) {
+            let jumps = s.jumps(bevy::math::Vec3::new(m[0][3], m[1][3], m[2][3]), loops);
+            if jumps || p.iter().flatten().all(|&x| x == 0.0) {
                 p.copy_from_slice(m);
             }
         }

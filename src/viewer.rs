@@ -431,7 +431,7 @@ impl ViewPasses {
                 mv: r.mover_rows(&t),
                 ..Zeroable::zeroed()
             };
-            r.set_uniforms(uploads, ru);
+            r.set_uniforms(uploads, ru, f.loops);
         }
     }
 
@@ -1864,7 +1864,7 @@ fn resize_output(
 /// Once the animation has posed this update's frame (gltf_anim.rs): the scene's uniforms (lights on movers included)
 /// from the frame's time and mover poses, and an animated glTF camera's view when its preset is the current one
 /// (unless the benchmark path drives the camera).
-fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>, mut slot: Local<Option<(u32, usize)>>) {
+fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>, mut slot: Local<Option<(u32, usize)>>, mut steps: Local<crate::state::Steps>, mut jumps: Local<u32>) {
     let mut f = shared.0.lock().unwrap();
     f.scene = (cfg.scene_bind)(&f.scene_time());
     // the animated camera's preset is the current one
@@ -1872,8 +1872,10 @@ fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<
     if let Some((p, r)) = f.anim_camera.filter(|_| current.is_some() && current == crate::scenes::gltf_scene::animated_camera().as_deref()) {
         if !bench.is_some_and(|b| b.run_ms > -WARM_MS) {
             (f.eye, f.rt, f.up, f.fw) = (p, r * Vec3::X, r * Vec3::Y, r * -Vec3::Z);
+            *jumps = jumps.wrapping_add(steps.jumps(p, f.loops) as u32);
         }
     }
+    f.cuts = f.cuts.wrapping_add(*jumps);
     if let Some(o) = f.orb {
         let eye = f.eye;
         crate::orb::light(&mut f.scene.lights.spheres, &o, eye, &mut slot);

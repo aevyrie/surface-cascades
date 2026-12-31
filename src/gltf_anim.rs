@@ -164,13 +164,17 @@ fn load(mut a: ResMut<Anim>, server: Res<AssetServer>, gltfs: Res<Assets<Gltf>>,
 /// every clip playing, paused at the frame time (wrapped into each clip's duration)
 fn drive(a: Res<Anim>, frame: Res<SharedFrame>, clips: Res<Assets<AnimationClip>>, mut players: Query<(Entity, &mut AnimationPlayer, Option<&AnimationGraphHandle>)>, mut commands: Commands) {
     let Some((graph, nodes)) = &a.graph else { return };
-    let t = (frame.0.lock().unwrap().time_ms / 1000.0) as f32;
+    let mut f = frame.0.lock().unwrap();
+    let t = (f.time_ms / 1000.0) as f32;
+    let length = |clip: &Handle<AnimationClip>| clips.get(clip).map_or(0.0, |c| c.duration());
+    f.loops = nodes.iter().map(|(_, clip)| length(clip)).filter(|d| *d > 0.0).map(|d| t.div_euclid(d) as i32 as u32).fold(0, u32::wrapping_add);
+    drop(f);
     for (e, mut p, h) in &mut players {
         if h.is_none() {
             commands.entity(e).insert(AnimationGraphHandle(graph.clone()));
         }
         for (n, clip) in nodes {
-            let d = clips.get(clip).map_or(0.0, |c| c.duration());
+            let d = length(clip);
             p.play(*n).seek_to(if d > 0.0 { t.rem_euclid(d) } else { 0.0 }).pause();
         }
     }
