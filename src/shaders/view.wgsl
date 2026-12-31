@@ -1123,11 +1123,36 @@ fn dl_corner_fac(C: DlCorners, i: u32) -> f32 {
   let b = C.b * vec4f((C.m >> vec4u(i)) & vec4u(1u)); let s = dot(b, vec4f(1.));
   return select(-1., dot(b, vec4f((w >> vec4u(8u * (i & 3u))) & vec4u(255u))) / (255. * s), s > 0.);
 }
+// Which of the lights m, none of which a corner knows, are blocked by the surface of a corner that faces away from them: a ledge
+// or a reveal narrower than the grid, on a wall in its own shade. The ray toward the light meets that corner's plane, and the
+// G-buffer shows the surface there. (Over the edge of a roof the ray leaves the wall's plane, or meets it above the wall.)
+fn dl_behind(px: vec2u, p: vec3f, n: vec3f, ro: vec3f, m: u32) -> u32 {
+  let s = dl_stride(); if (s == 1u) { return 0u; }
+  let c0 = (px / s) * s; let fp = 2. * frame.tan_h / frame.res.y * dot(p - frame.eye.xyz, frame.fw.xyz); let at = vec2f(px) + .5 + vu.jit.xy;
+  var r = 0u;
+  for (var b = m; b != 0u; b &= b - 1u) {
+    let i = firstTrailingBit(b); let L = dl_lit(i, p, n, ro);
+    for (var j = 0u; j < 4u; j++) {
+      let q = c0 + vec2u(j & 1u, j >> 1u) * s; if (any(vec2f(q) >= frame.res)) { continue; }
+      let c = gb_normal(vec2i(q)); if (c.w <= 0.) { continue; }
+      let pc = gb_point(vec2i(q)); let h = dot(p - pc, c.xyz); let away = -dot(L.l, c.xyz);
+      if (h <= 0. || h >= away * L.tmax) { continue; }
+      let hit = cam_px(p + L.l * (h / away), frame.eye.xyz, frame.rt.xyz, frame.up.xyz, frame.fw.xyz, frame.res, frame.tan_h);
+      if (hit.z <= 0.) { continue; }
+      // (at least two pixels on: past the ledge itself)
+      let d = hit.xy - at; let e = vec2i(floor(vec2f(px) + .5 + d * max(1., 2. / max(length(d), 1e-3))));
+      if (any(e < vec2i(0)) || any(vec2f(e) >= frame.res)) { continue; }
+      let g = gb_normal(e);
+      if (g.w > 0. && dot(g.xyz, c.xyz) > .9 && abs(dot(gb_point(e) - pc, c.xyz)) < 2. * fp) { r |= 1u << i; break; }
+    }
+  }
+  return r;
+}
 // A pixel's direct light (dl_fill_main): each light's irradiance and highlight in one visit, through the
 // factor of the pixel's corners. A light whose factor is 0 adds nothing and isn't evaluated, but for the highlight of
 // a rectangle whose centre is below the horizon (spec_rect). Lights no corner (nor the grid's, in a refined cell) knows that reach the pixel (the corners
-// lie on surfaces facing away from them: a sliver beside an edge, the last rows of the screen) are visited again with
-// the probes' factors, as weak lights take them; unshadowed on a rigid mover or where no probe covers p.
+// lie on surfaces facing away from them: a sliver beside an edge, the last rows of the screen) are visited again, unless
+// that surface blocks them (dl_behind), with the probes' factors, as weak lights take them; unshadowed on a rigid mover or where no probe covers p.
 struct DlOut { E: vec3f, S: vec3f }
 var<private> g_dl: DlOut;
 var<private> g_dl_sh: f32;   // the shadow factor of dl_add's light
@@ -1176,6 +1201,7 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
     if (miss == 0u) { break; }
     // what a refined cell's samples don't know, the grid's corners may
     if (t == 0u && at != 0u) { C = dl_corners(px, p, n, 0u); continue; }
+    miss &= ~dl_behind(px, p, n, ro, miss); if (miss == 0u) { break; }
     // one corner that knows every light, with the probes' factors
     C.b = vec4f(1., 0., 0., 0.); C.m = vec4u(ALL_SLOTS);
     var g = Words(); for (var v = 0u; v < S_VEC; v++) { g[v] = vec4u(0xffffffffu); }

@@ -878,12 +878,14 @@ serve both lobes, and both take a rectangle through one call.
 A pixel takes each light's factor from the four grid pixels at the corners of its cell, weighted bilinearly, over the
 corners on its own surface (within the stride's pixel footprints of its plane, normals within 25°); with none it takes
 the corner nearest its plane. A marched factor is divided by the share of the cone above the receiver's plane, which
-differs from pixel to pixel on a curved surface, so the corners hand over each factor times their own plane's share
-and the pixel divides by its own. Only the corners that evaluated a light count for it (a proof that it is blocked
-counts, as factor 0); a light below a corner's horizon or too faint there is unknown to that corner. A light that
-reaches a pixel though no corner knows it (a sliver beside an edge, the last rows of the screen, whose cells have
-corners outside it) takes its factor from the probes, as probe-ray hits do (below); on a moving rigid object, or where
-no probe covers the pixel, it is unshadowed. The grid is the same every frame.
+differs from pixel to pixel on a curved surface, so the corners hand over each factor times their own plane's share and
+the pixel divides by its own. Only the corners that evaluated a light count for it (a proof that it is blocked counts,
+as factor 0); a light below a corner's horizon or too faint there is unknown to that corner. A light that reaches a
+pixel though no corner knows it (a sliver beside an edge, the last rows of the screen, whose cells have corners outside
+it) is dark if a corner's surface blocks it: a ledge or a window reveal narrower than the grid, on a wall that faces
+away from the light. The ray toward the light meets that corner's plane, and the G-buffer shows the surface there
+(`dl_behind`). Else it takes its factor from the probes, as probe-ray hits do (below); on a moving rigid object, or
+where no probe covers the pixel, it is unshadowed. The grid is the same every frame.
 
 Most cells need no visit to any light: where a cell's four corners lie on one surface, with normals within 11°, no shadow edge
 is listed for it (below) and the corners' irradiance differs by at most 10%, a matte pixel takes that irradiance itself,
