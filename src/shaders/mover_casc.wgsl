@@ -81,7 +81,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   // the hit to shade and its weight in L3, whose terms sum to ws
   var hw = 0.; var ws = 0.;
   if (tt >= 0.) { hw = 1.; ws = 1.; a = 1.; }
-  else if (orphan) { L3 = sky(d); }
+  else if (orphan) { L3 = sky(d, sky_cone(u32(r))); }
   else {
     // parents: mover level j + 1 around the probe (trilinear in the local frame x facing the same way), or for the
     // top mover level the world probes of level J (link pass)
@@ -130,7 +130,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
       if (top) { L3 += w * parent_rad(i32(link[8 * k + 6].x), pk[c], ds); } else { L3 += w * mover_quad(j + 1, pk[c], c2, select(vec3f(0.), mv_loc(2 * k + 1).xyz, j == 0)); }
     }
     if (bw > 0.) { q = bq; hw = bw; a = bw / ws; }
-    if (ws <= 0.) { L3 = sky(d); }
+    if (ws <= 0.) { L3 = sky(d, sky_cone(u32(r))); }
   }
   if (ws > 0.) { L3 /= ws; hw /= ws; }
   // the history's share; the hit's light joins the rest (hit_shade.wgsl)

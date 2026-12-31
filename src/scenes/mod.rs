@@ -207,6 +207,8 @@ pub struct Scene {
     /// the rect lights its uniforms carry (at most MAX_RECTS): the passes keep per-light arrays for that many
     /// (solver.rs Prelude)
     pub rects: usize,
+    /// what lights it from beyond (sky.rs), if not the one colour its WGSL's `sky` gives
+    pub sky: Option<crate::sky::SkyMap>,
 }
 
 /// The scene menu (web panel, `--scene <key>`, `--bench all`): key, name, and the glTF scene spec that defines the scene

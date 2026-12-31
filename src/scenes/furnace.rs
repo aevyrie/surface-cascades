@@ -57,7 +57,7 @@ fn material(p: vec3f, id: f32) -> Material {
   return m;
 }
 fn is_direct_light(id: f32) -> bool { return false; }
-fn sky(d: vec3f) -> vec3f { return vec3f(0.); }
+fn sky(d: vec3f, w: f32) -> vec3f { return vec3f(0.); }
 "#;
 
 fn bind(t: &SceneTime) -> SceneUniforms {
@@ -85,5 +85,6 @@ pub fn scene() -> Scene {
         direct_ids: vec![],
         file: None,
         rects: 0,
+        sky: None,
     }
 }

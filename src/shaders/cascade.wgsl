@@ -429,7 +429,7 @@ fn find(tx: Tx, o: u32, x: u32) {
     var st = 0u; for (var j = 0u; j < 8u; j++) { st |= ((live >> j) & 1u) << (2u * j + 1u); }
     atomicStore(&work[o + 5u], st); atomicStore(&work[o + 6u], 0u);
     if (t >= 0.) { hit_put(x, q, d, 1., HIT_HERE, fl); }
-    else { var L = vec3f(0.); if (!up) { L = sky(d); } put3(o, L); atomicStore(&work[o + 3u], fl); }
+    else { var L = vec3f(0.); if (!up) { L = sky(d, sky_cone(tx.r)); } put3(o, L); atomicStore(&work[o + 3u], fl); }
     if (n == 0u) { return; }
   }
   var at = atomicAdd(&work[disp.h.x], n); let e1 = at + n;

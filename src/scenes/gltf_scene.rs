@@ -84,7 +84,7 @@ pub fn unload() {
 
 /// The WGSL of the glTF scenes: their geometry and materials are the mesh's (the SDF provider's sdf_baked and
 /// mesh_material, fields.wgsl's mesh movers), their sky and lights the scene uniforms' (`bind`): frame.params[0].xyz
-/// = the sky's radiance, frame.params[1..8] = a bit per material id (bit i % 32 of word i / 32) that is a direct
+/// = the sky's radiance and .w the turn of its map (common.wgsl sky_light), frame.params[1..8] = a bit per material id (bit i % 32 of word i / 32) that is a direct
 /// light. One source per combination of two features, `WGSL[movers][lights]`: whether the scene has movers and
 /// whether any of its surfaces is a direct light. A source without a feature leaves its code out of every pass
 /// (evaluating no movers at run time costs about a tenth of the cascades', direct light's and view's time; shadow
@@ -103,7 +103,7 @@ fn is_direct_light(id: f32) -> bool {
             $light,
             "
 }
-fn sky(d: vec3f) -> vec3f { return frame.params[0].xyz; }
+fn sky(d: vec3f, w: f32) -> vec3f { return sky_light(d, w); }
 const MAX_LIGHT_ID: u32 = 896u;
 "
         )
@@ -744,7 +744,13 @@ pub fn scene(spec: &str) -> Scene {
         let presets: Vec<(&'static str, CameraConfig)> = cams.iter().map(|(_, n, e, f, _, y, r)| (&*leak(n.clone()), orbit_at(*e, *f, *y, *r))).collect();
         *PRESETS.lock().unwrap() = presets.leak();
     }
-    u.params[0] = sky.extend(0.0);
+    // its map, by direction (sky.rs): {"environment": {"map": path, "turn": degrees, "background": [r, g, b]}}
+    let env = &extras["environment"];
+    let sky_map = env["map"].as_str().map(|p| crate::sky::SkyMap {
+        path: leak(p.to_string()),
+        background: (|| Some([num(&env["background"][0])?, num(&env["background"][1])?, num(&env["background"][2])?]))(),
+    });
+    u.params[0] = sky.extend(num(&env["turn"]).unwrap_or(0.0).to_radians());
     for &i in &direct {
         assert!(i < MAX_LIGHT_ID, "{path}: direct light material {i}: the light ids are limited to {MAX_LIGHT_ID}");
         let w = &mut u.params[1 + i / 128][(i / 32) % 4];
@@ -787,6 +793,7 @@ pub fn scene(spec: &str) -> Scene {
         direct_ids: direct,
         file: None,
         rects,
+        sky: sky_map,
     }
 }
 

@@ -117,7 +117,7 @@ fn hl_ref_irr(o: vec3f, n: vec3f) -> vec3f {
 // (rgb 0, as the cascades never see their emission).
 fn hl_rc_ray(o: vec3f, d: vec3f) -> vec4f {
   let h = rf_trace(o, d, ru.t_max, 0.);
-  if (h.t < 0.) { return vec4f(sky(d), 0.); }
+  if (h.t < 0.) { return vec4f(sky(d, 0.), 0.); }
   if (is_direct_light(h.id)) { return vec4f(0., 0., 0., 1.); }
   let p = o + d * h.t; var nh = h.n; if (dot(nh, d) > 0.) { nh = -nh; }
   var mat = material(p, h.id); if (h.alb.w > .5) { mat.alb = h.alb.rgb; }

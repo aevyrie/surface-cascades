@@ -46,6 +46,8 @@ pub struct Prelude {
     pub mover_fine: bool,
     /// a material of the scene has a clear coat (common.wgsl COATS)
     pub coats: bool,
+    /// the scene's sky map (common.wgsl SKY_MAP, SKY_BACK)
+    pub sky: Option<crate::sky::SkyMap>,
 }
 
 impl Prelude {
@@ -92,6 +94,7 @@ impl Prelude {
         let s = [&*src("common.wgsl"), &src("entries.wgsl"), &src("fields.wgsl"), &src("scene_lib.wgsl"), self.scene, &src(self.sdf), &src("mover_common.wgsl"), &src("lookup.wgsl")].join("\n");
         let s = s.replace("const MOVERS_IN_CLIP: bool = false;", &format!("const MOVERS_IN_CLIP: bool = {};", self.movers_in_clip));
         let s = s.replace(COATS0, &format!("const COATS: bool = {};", self.coats));
+        let s = sky_consts(s, self.sky.as_ref());
         let s = s.replace("const VIS_CACHE: bool = true;", &format!("const VIS_CACHE: bool = {};", self.vis_cache()));
         // the passes' per-slot arrays hold the scene's slots only (common.wgsl SCENE_RECTS): its rect lights rounded up to 4
         let tier = (self.rects.div_ceil(4) * 4).clamp(4, MAX_RECTS);
@@ -110,6 +113,19 @@ impl Prelude {
         assert!(s.contains(crate::movers::MOVER_STUB), "mover stub missing from lookup.wgsl");
         assert!(self.sdf != "sdf_clip.wgsl" || s.contains(FINE0), "MOVER_FINE line missing from sdf_clip.wgsl");
         s.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl")).replace(FINE0, &format!("const MOVER_FINE: bool = {};", self.mover_fine))
+    }
+}
+
+/// common.wgsl's lines for a scene's sky map
+pub fn sky_consts(s: String, sky: Option<&crate::sky::SkyMap>) -> String {
+    const MAP0: &str = "const SKY_MAP: bool = false;";
+    const BACK0: &str = "const SKY_BACK: vec4f = vec4f(0.);";
+    let Some(m) = sky else { return s };
+    assert!(s.contains(MAP0) && s.contains(BACK0), "SKY_MAP, SKY_BACK lines missing from common.wgsl");
+    let s = s.replace(MAP0, "const SKY_MAP: bool = true;");
+    match m.background {
+        Some([r, g, b]) => s.replace(BACK0, &format!("const SKY_BACK: vec4f = vec4f({r:?}, {g:?}, {b:?}, 1.);")),
+        None => s,
     }
 }
 
@@ -185,6 +201,8 @@ pub struct SolverInit {
     pub diag: f32,
     /// per level entry what slots' irradiance data start with (light.rs; the others: zeros)
     pub light: Vec<Vec<(u32, crate::light::ProbeData)>>,
+    /// the sky map (Scene::sky)
+    pub sky: Option<crate::sky::Cube>,
     #[cfg(not(target_arch = "wasm32"))]
     pub bake_light: std::sync::Mutex<Option<crate::light::Bake>>,
 }
@@ -214,7 +232,7 @@ pub fn cascade_info(scene: &Scene, levels: &[Level], nls: usize) -> Vec<CascadeI
 }
 
 pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet, movers: crate::movers::MoverInit) -> SolverInit {
-    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, fixed: sdf.fixed, rects: scene.rects, movers_in_clip: sdf.fields.as_ref().and_then(|f| f.clip.as_ref()).is_some_and(|c| c.movers_in_clip), mover_fine: sdf.fields.as_ref().is_some_and(|f| f.movers.iter().any(|m| m.fine)), coats: sdf.mesh_mats.iter().any(crate::mesh::MeshMaterial::coated) };
+    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, fixed: sdf.fixed, rects: scene.rects, movers_in_clip: sdf.fields.as_ref().and_then(|f| f.clip.as_ref()).is_some_and(|c| c.movers_in_clip), mover_fine: sdf.fields.as_ref().is_some_and(|f| f.movers.iter().any(|m| m.fine)), coats: sdf.mesh_mats.iter().any(crate::mesh::MeshMaterial::coated), sky: scene.sky };
     let v4 = |v: &bevy::math::Vec3, w: f32| [v.x, v.y, v.z, w];
     let levels: Vec<Level> = (0..rings.entries.len()).map(|e| rings.level(e)).collect();
     let levels = &levels;
@@ -765,6 +783,7 @@ impl Solver {
                 tex3d_entry(16, wgpu::TextureSampleType::Float { filterable: true }),
                 storage_entry(17, true),
                 storage_entry(18, false),
+                cube_entry(19),
             ],
         );
         let sdf_samp = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -774,8 +793,11 @@ impl Solver {
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            // (the sky map's levels: the other textures have one)
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let sky_view = crate::sky::texture(device, queue, init.sky.as_ref());
         let fields = crate::clipmap::FieldGpu::new(device, queue, init.fields.lock().unwrap().take(), &sdf_samp);
         // the clipmap's brick pool, page table, dense samples and movers' brick pool (1×1×1 dummies without one: analytic scenes)
         let [sdf_vol_view, sdf_mat_view, sdf_dense_view, sdf_mv_view] = fields.clip_views().unwrap_or_else(|| {
@@ -1043,6 +1065,7 @@ impl Solver {
                     wgpu::BindingResource::TextureView(&fields.pool_view),
                     fields.data.as_entire_binding(),
                     need.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(&sky_view),
                 ],
                 &[1, 3, 14],
             )
@@ -1984,7 +2007,7 @@ mod tests {
     fn vis_cache_unless_the_static_sdf_is_animated() {
         let fixed = "fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
-        let p = |scene, sdf, fixed| Prelude { scene, sdf, fixed, rects: 0, movers_in_clip: false, mover_fine: false, coats: false }.vis_cache();
+        let p = |scene, sdf, fixed| Prelude { scene, sdf, fixed, rects: 0, movers_in_clip: false, mover_fine: false, coats: false, sky: None }.vis_cache();
         assert!(p(fixed, "sdf_analytic.wgsl", true));
         assert!(!p(moving, "sdf_analytic.wgsl", true));
         assert!(p(fixed, "sdf_clip.wgsl", true));
@@ -1997,7 +2020,7 @@ mod tests {
     fn dynamic_sdf_reading_the_frame_counts_as_moving() {
         let still = "fn scene_static(p: vec3f) -> vec2f { return vec2f(frame.time, 0.); }\nfn scene_dynamic(p: vec3f) -> vec2f { return vec2f(1e9, -1.); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(1., 0.); }\nfn scene_dynamic(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
-        let p = |scene| Prelude { scene, sdf: "sdf_analytic.wgsl", fixed: true, rects: 0, movers_in_clip: false, mover_fine: false, coats: false }.dynamic_animated();
+        let p = |scene| Prelude { scene, sdf: "sdf_analytic.wgsl", fixed: true, rects: 0, movers_in_clip: false, mover_fine: false, coats: false, sky: None }.dynamic_animated();
         assert!(!p(still));
         assert!(p(moving));
     }

@@ -156,6 +156,20 @@ struct MeshMat { alb_rough: vec4f, em_metal: vec4f }
 @group(0) @binding(7) var sdf_samp: sampler;
 @group(0) @binding(12) var sdf_dense: texture_3d<f32>;
 @group(0) @binding(13) var sdf_mv: texture_3d<f32>;
+// The light from beyond the scene, for a scene's `sky(d, w)`: frame.params[0].xyz in every direction or, with a sky map
+// (sky.rs), that times the map's light, turned about the vertical axis by frame.params[0].w; w: the width of the cone of
+// directions around d that is asked for, in radians (0: the finest there is).
+const SKY_MAP: bool = false;    // solver.rs Prelude::text: the scene has a map
+const SKY_BACK: vec4f = vec4f(0.);   // and (w 1) the colour the camera sees in its place
+@group(0) @binding(19) var sky_tex: texture_cube<f32>;
+const SKY_TEXEL: f32 = 1.5707963 / 512.;   // the map's finest texels (sky.rs FACE)
+fn sky_light(d: vec3f, w: f32) -> vec3f {
+  let L = frame.params[0].xyz; if (!SKY_MAP) { return L; }
+  let a = frame.params[0].w; let c = cos(a); let s = sin(a);
+  return L * textureSampleLevel(sky_tex, sdf_samp, vec3f(c * d.x + s * d.z, d.y, c * d.z - s * d.x), max(log2(max(w, 1e-6) / SKY_TEXEL), 0.)).rgb;
+}
+// the width of the directions that a texel of a probe's map of r x r stands for
+fn sky_cone(r: u32) -> f32 { return 3.5449 / f32(r); }
 const MAXLV: i32 = 8;
 struct Levels {
   a: array<vec4i, 8>,   // (r, radiance base texel, global probe base, probe count)

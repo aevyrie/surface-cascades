@@ -19,7 +19,7 @@ cp -r web/pkg dist/pkg
 mkdir -p dist/assets/scenes/fields
 cp assets/scenes/*.glb dist/assets/scenes/
 cp assets/scenes/fields/*.sdf.ktx2 dist/assets/scenes/fields/
-# the scenes' start light (src/light.rs, committed), packed below
-cp -r assets/scenes/light dist/assets/scenes/
+# the scenes' start light (src/light.rs, committed), packed below, and sky maps (src/sky.rs, committed)
+cp -r assets/scenes/light assets/scenes/sky dist/assets/scenes/
 # what each scene's first frame needs, for the page to ask for as it opens (web/early.js)
 node web/record.mjs dist

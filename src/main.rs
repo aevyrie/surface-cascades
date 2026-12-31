@@ -36,6 +36,7 @@ mod scenes;
 mod sdf;
 mod shaders;
 mod skin;
+mod sky;
 mod snapper;
 mod snap_work;
 mod rings;
@@ -481,7 +482,8 @@ fn web_load(query: String) -> u32 {
         fill_clipmap(&scene, &mut sdf, &pause).await;
         let probes = place_probes(&args, &scene, &sdf, &pause).await;
         fill_textures(&mut sdf, &pause).await;
-        let mut b = finish_build(&args, scene, sdf, probes);
+        let sky = sky::Cube::of(scene.sky.as_ref(), &pause).await;
+        let mut b = finish_build(&args, scene, sdf, probes, sky);
         assets::web::clear();
         b.cfg.load = n;
         if RUNNING.swap(true, Ordering::Relaxed) {
@@ -508,9 +510,12 @@ async fn web_fetch_glb(args: &Args) -> Result<(), String> {
 }
 
 /// Fetch the clipmap's baked fields (field_asset.rs), which build_sdf reads, and hash the geometry, which names what is
-/// stored with them.
+/// stored with them; and the sky map.
 #[cfg(target_arch = "wasm32")]
 async fn web_fetch_fields(planned: &mut Planned, pause: &impl AsyncFn()) -> Result<(), String> {
+    if let Some(s) = &planned.scene.sky {
+        assets::web::prefetch(&web::asset_base(), &[s.path.into()], "sky map", &|s| web::status(s)).await?;
+    }
     let sdf::SdfPlan::Fields(c) = &mut planned.plan else { return Ok(()) };
     let files = field_asset::paths(&c.srcs);
     job::in_slices(pause, async |pace| c.hash_geometry(&files, &pace).await).await;
@@ -533,7 +538,8 @@ async fn web_record(query: &str) -> Result<(), String> {
     fill_clipmap(&scene, &mut sdf, &async || ()).await;
     let probes = place_probes(&args, &scene, &sdf, &async || ()).await;
     fill_textures(&mut sdf, &async || ()).await;
-    let b = finish_build(&args, scene, sdf, probes);
+    let sky = sky::Cube::of(scene.sky.as_ref(), &async || ()).await;
+    let b = finish_build(&args, scene, sdf, probes, sky);
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::BROWSER_WEBGPU, ..wgpu::InstanceDescriptor::new_without_display_handle() });
     let adapter = instance.request_adapter(&Default::default()).await.map_err(|e| e.to_string())?;
     let limits = adapter.limits().or_worse_values_from(&device_limits());
@@ -582,7 +588,8 @@ fn build_scene(args: &Args) -> Option<loader::SceneBuild> {
         fill_textures(&mut sdf, &async || ()).await;
         probes
     });
-    Some(finish_build(args, scene, sdf, probes))
+    let sky = job::now(sky::Cube::of(scene.sky.as_ref(), &async || ()));
+    Some(finish_build(args, scene, sdf, probes, sky))
 }
 
 /// The scene of `args` with its glTF loaded and its SDF planned.
@@ -744,7 +751,7 @@ async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider
 }
 
 /// The scene ready for the app: its GPU setup data and viewer configuration.
-fn finish_build(args: &Args, scene: scenes::Scene, sdf: sdf::SdfProvider, (movers, mut rings, build_ms): (movers::MoverInit, rings::RingSet, f64)) -> loader::SceneBuild {
+fn finish_build(args: &Args, scene: scenes::Scene, sdf: sdf::SdfProvider, (movers, mut rings, build_ms): (movers::MoverInit, rings::RingSet, f64), sky: Option<sky::Cube>) -> loader::SceneBuild {
     let name = scene.file.zip(scene.mesh.as_ref()).map(|(f, m)| light::Light::name(&f, m, &scene.probes, &scene.bounds));
     #[cfg(not(target_arch = "wasm32"))]
     let bake = args.bake_light.map(|frames| {
@@ -756,6 +763,7 @@ fn finish_build(args: &Args, scene: scenes::Scene, sdf: sdf::SdfProvider, (mover
     let light = name.filter(|_| !dark).and_then(|n| light::Light::read(&n, &stored::light(&n)?)).map_or(vec![], |l| rings.light(l));
     let mut init = solver::build_init(&scene, sdf, rings, movers);
     init.light = light;
+    init.sky = sky;
     #[cfg(not(target_arch = "wasm32"))]
     {
         init.bake_light = std::sync::Mutex::new(bake);

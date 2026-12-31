@@ -51,6 +51,7 @@ const MAX_MV: usize = 32;
 pub struct RefScene {
     pub wgsl: &'static str,
     pub movers: Vec<RefMover>,
+    pub sky: Option<crate::sky::SkyMap>,
 }
 
 #[derive(Clone, Copy)]
@@ -63,7 +64,7 @@ pub struct RefMover {
 impl RefScene {
     pub fn new(scene: &Scene) -> Self {
         let movers = scene.movers.iter().filter_map(|m| Some(RefMover { mesh: m.mesh?, pose: m.pose, mat: m.mat })).take(MAX_MV).collect();
-        Self { wgsl: scene.wgsl, movers }
+        Self { wgsl: scene.wgsl, movers, sky: scene.sky }
     }
 }
 
@@ -71,7 +72,7 @@ impl RefScene {
 /// defines the mesh-scene hooks (sdf_baked, mesh_material, sdf_mesh_movers) itself, with no fields behind them.
 /// `direct`: first-vertex references (max depth 1) are RC's direct term, so past the first vertex they count the
 /// emission of sampled lights (is_direct_light) only; other emitters reach RC through the cascades.
-fn tracer_source(scene_wgsl: &str, direct: bool) -> String {
+fn tracer_source(scene_wgsl: &str, sky: Option<&crate::sky::SkyMap>, direct: bool) -> String {
     const EM: &str = "    if (dot(mat.em, mat.em) > 0.) {";
     let mut tracer = src("reference.wgsl").to_string();
     assert!(tracer.contains(EM), "emission test missing from reference.wgsl");
@@ -84,7 +85,7 @@ fn tracer_source(scene_wgsl: &str, direct: bool) -> String {
     let fields = fields.replace(MV, "fn sdf_mesh_movers_fields(p: vec3f) -> vec2f {");
     let common = src("common.wgsl");
     assert!(common.contains(crate::solver::COATS0), "COATS line missing from common.wgsl");
-    let common = common.replace(crate::solver::COATS0, "const COATS: bool = true;");
+    let common = crate::solver::sky_consts(common.replace(crate::solver::COATS0, "const COATS: bool = true;"), sky);
     [&*common, &fields, &src("scene_lib.wgsl"), scene_wgsl, &tracer].join("\n")
 }
 
@@ -275,6 +276,7 @@ pub struct Reference {
     movers: Vec<RefMover>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     scene_wgsl: &'static str,
+    sky: Option<crate::sky::SkyMap>,
     /// FNV-1a of the traced geometry, materials and textures (cache key; native only)
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     geo_hash: u64,
@@ -319,9 +321,9 @@ impl Reference {
         scene: &RefScene,
         raster: Option<(&RasterData, &Vec<wgpu::TextureView>)>,
     ) -> Self {
-        let scene_wgsl = scene.wgsl;
+        let (scene_wgsl, sky) = (scene.wgsl, scene.sky);
         let direct = opts.max_depth == 1;
-        let trace_src = move || tracer_source(scene_wgsl, direct);
+        let trace_src = move || tracer_source(scene_wgsl, sky.as_ref(), direct);
 
         // Geometry: static mesh BVH + one BVH per mesh mover (local frame), materials, all in one storage buffer.
         let t0 = bevy::platform::time::Instant::now();
@@ -450,7 +452,7 @@ impl Reference {
         let probe_ref = cfg!(not(target_arch = "wasm32")) && std::env::var("PROBE_REF").is_ok();
         let warmup = if probe_ref { std::env::var("PROBE_REF").ok().and_then(|v| v.parse().ok()).unwrap_or(0) } else { 0 };
         let trace_pipe = if probe_ref {
-            let probe_src = move || tracer_source(scene_wgsl, false) + "\n" + &src("entries.wgsl") + "\n" + &src("probe_ref.wgsl");
+            let probe_src = move || tracer_source(scene_wgsl, sky.as_ref(), false) + "\n" + &src("entries.wgsl") + "\n" + &src("probe_ref.wgsl");
             lazy_compute_pipeline(device, "probe reference", probe_src, "probe_main", &[g0_layout, &trace_layout])
         } else {
             lazy_compute_pipeline(device, "reference", trace_src, "main", &[g0_layout, &trace_layout])
@@ -487,6 +489,7 @@ impl Reference {
             refg,
             movers,
             scene_wgsl: scene.wgsl,
+            sky,
             geo_hash,
             dump: None,
             rc_dump: None,
@@ -599,7 +602,10 @@ impl Reference {
     fn image_key(&self) -> String {
         let n = self.key.len() - 1;
         let mut h = fnv(FNV0, bytemuck::cast_slice(&self.key[..n]));
-        h = fnv(h, tracer_module(&tracer_source(self.scene_wgsl, self.opts.max_depth == 1)).as_bytes());
+        h = fnv(h, tracer_module(&tracer_source(self.scene_wgsl, self.sky.as_ref(), self.opts.max_depth == 1)).as_bytes());
+        if let Some(m) = &self.sky {
+            h = fnv(h, m.path.as_bytes());
+        }
         h = fnv(h, &self.geo_hash.to_le_bytes());
         h = fnv(h, &self.t_max.to_bits().to_le_bytes());
         h = fnv(h, &self.opts.max_samples.to_le_bytes());

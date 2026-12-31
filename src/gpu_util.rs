@@ -93,6 +93,15 @@ pub fn tex3d_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::
     }
 }
 
+pub fn cube_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::Cube, multisampled: false },
+        count: None,
+    }
+}
+
 /// A texture of half floats that compute passes write and sample.
 pub fn half_texture(device: &wgpu::Device, label: &str, size: bevy::math::UVec2) -> wgpu::TextureView {
     half_texture_for(device, label, size, wgpu::TextureUsages::empty())

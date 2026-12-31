@@ -54,6 +54,8 @@ fn near_hits() -> u32 { return 5u * ((clamp(vu.near.y, 1u, 16u) + 3u) / 4u); }
 // atomic by an atomic operation, so a pass whose every thread reads the numbers at the front waits on that one word
 @group(1) @binding(10) var<storage, read_write> lists: array<u32>;
 
+// the sky as the camera sees it along rd
+fn sky_seen(rd: vec3f) -> vec3f { if (SKY_BACK.w > 0.) { return SKY_BACK.rgb; } return sky(rd, 2. * frame.tan_h / frame.res.y); }
 // Exponential tonemap; gamma is applied by the sRGB swapchain (no pow(1/2.2) here).
 fn tonemap(c: vec3f) -> vec3f { return 1. - exp(-max(c, vec3f(0.)) * frame.expo); }
 
@@ -256,8 +258,9 @@ fn direct_spec(p: vec3f, S: SpecSurf) -> vec3f {
 // Level k of the ring stack whose base entry is b (k past the stack's top: the sky beyond the traced cone, which then
 // runs to t_max).
 fn lobe_start(b: i32, k: i32) -> f32 { return select(frame.t_max, lvx.c[b + k].y, b + k <= stack_top(b)); }
+var<private> g_lobe_w: f32;   // the lobe's width (lobe_lf's), at least a pixel's
 fn lobe_beyond(b: i32, k: i32, p: vec3f, n: vec3f, R: vec3f) -> vec4f {   // a: rad_level's
-  if (b + k > stack_top(b)) { return vec4f(sky(R), 1.); }
+  if (b + k > stack_top(b)) { return vec4f(sky(R, g_lobe_w), 1.); }
   return rad_level(b + k, p, n, R);
 }
 // The lobe's fractional level lf (lobes wider than level 0's texel: lf <= -1, irradiance only)
@@ -328,7 +331,7 @@ fn lobe_wide(L: vec4f, E: vec3f) -> f32 { return select(L.a, 0., all(E <= vec3f(
 fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, cone: bool) -> vec4f {
   g_lobe_h[0].w = 0.; g_lobe_h[1].w = 0.; g_lobe_t = 0.; g_lobe_m = 0.;
   let lf = lobe_lf(rough); let wide = clamp(-lf, 0., 1.); if (lf <= -1.) { return vec4f(0., 0., 0., wide); }
-  let a = rough * rough;
+  let a = rough * rough; g_lobe_w = max(2.5 * a, 2. * frame.tan_h / frame.res.y);
   // the ring stack at p and, across its band, the next (weight rp.y); in each the lobe's fractional level, its
   // merged radiance beyond blended between the two levels. Up to four (stack, level) terms through one lobe_beyond
   // call site (GPU compilers inline every call); one cone, to the blended end (lobe_t_end).
@@ -351,7 +354,7 @@ fn lobe_radiance(p: vec3f, n: vec3f, R: vec3f, rough: f32, cone: bool) -> vec4f 
   // No probe of any level lies on the surface's side (a moving object facing the open): nothing merged and no irradiance.
   // The cone itself runs on to the scene's end then, with the sky beyond, as for the narrowest lobes.
   if (SPEC_TRACE && g_lobe_m > 0. && t_end > 0. && side_irr(p, n, n, true).a == 0.) {
-    L += g_lobe_m * sky(R); g_lobe_m = 0.; t_end = frame.t_max;
+    L += g_lobe_m * sky(R, g_lobe_w); g_lobe_m = 0.; t_end = frame.t_max;
   }
   if (SPEC_TRACE && cone && t_end > 0.) {
     let ro = p + n * .01; let tc = 1.25 * a;
@@ -960,7 +963,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   // the direct pass's results
   if (DL_PASS && hit.ok) { g_dl_e = hist[di].rgb; g_dl_s = hist[npx() + di].rgb; }
   if (!hit.ok) {
-    let cs = select(vec3f(.05, 0., .05), sky(rd), DBG == 0u);
+    let cs = select(vec3f(.05, 0., .05), sky_seen(rd), DBG == 0u);
     if (vu.jit.z == 0.) { textureStore(out_tex, pix, vec4f(tonemap(cs), 1.)); }
     textureStore(samples, pix, vec4f(min(cs, vec3f(SAMPLE_MAX)), SAMPLE_MAX));
     return;
@@ -1004,7 +1007,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 fn start_main(@builtin(global_invocation_id) gid: vec3u) {
   let res = vec2u(frame.res); if (any(gid.xy >= res)) { return; }
   let px = vec2i(gid.xy); let gn = gb_normal(px);
-  var c = sky(cam_dir(vec2f(gid.xy) + .5, frame.res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz));
+  var c = sky_seen(cam_dir(vec2f(gid.xy) + .5, frame.res, frame.tan_h, frame.rt.xyz, frame.up.xyz, frame.fw.xyz));
   if (gn.w > 0.) {
     let ga = textureLoad(gb_alb, px, 0); let mat = material(gb_point(px), gn.w - 1.);
     c = mat.em + select(mat.alb, ga.rgb, ga.w > .5) * (.6 + .25 * gn.y + .1 * gn.x) / frame.expo;
