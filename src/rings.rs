@@ -305,10 +305,10 @@ impl Pending {
             (0..8).for_each(|i| c[i] |= bits[i]);
         }
     }
-    /// Forgets the cells outside the window (org, dims).
-    fn crop(&mut self, org: IVec3, dims: IVec3) {
+    /// Forgets the cells that the window (org, dims) doesn't hold: they are of the window (old, dims).
+    fn crop(&mut self, org: IVec3, old: IVec3, dims: IVec3) {
         self.chunks.retain(|&k, c| {
-            if !chunk_within(k, org, dims) {
+            if chunk_loses(k, org, old, dims) {
                 let bits = chunk_bits(k, |a| within(a, org, dims));
                 (0..8).for_each(|i| c[i] &= bits[i]);
             }
@@ -357,6 +357,27 @@ fn window_chunks(org: IVec3, dims: IVec3) -> impl Iterator<Item = [i32; 3]> {
     window_cells(lo, hi - lo + 1).map(|a| a.to_array())
 }
 
+/// The chunks that hold a cell of the window (org, dims) inside grid g which the window (old, dims) doesn't.
+fn gained_chunks(org: IVec3, old: IVec3, dims: IVec3, g: &Grid) -> Vec<[i32; 3]> {
+    let (lo, hi) = (org.max(IVec3::ZERO), (org + dims).min(g.dims));
+    let mut keys = vec![];
+    // along each axis the slab beyond the old window
+    for i in 0..3 {
+        let (mut a, mut b) = (lo, hi);
+        if org[i] > old[i] {
+            a[i] = a[i].max(old[i] + dims[i]);
+        } else {
+            b[i] = b[i].min(old[i]);
+        }
+        if a.cmplt(b).all() {
+            keys.extend(window_chunks(a, b - a));
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 /// The chunks with a cell of the window (org, dims) inside grid g that may hold a probe: found from blocks of 2^i chunks
 /// down, passing by those the field shows far from every surface. `pause` is awaited between groups of lookups.
 async fn near_chunks<S: Surface + ?Sized>(sdf: &S, g: &Grid, org: IVec3, dims: IVec3, pause: &impl AsyncFn()) -> Vec<[i32; 3]> {
@@ -387,6 +408,12 @@ async fn near_chunks<S: Surface + ?Sized>(sdf: &S, g: &Grid, org: IVec3, dims: I
 
 fn within(a: IVec3, org: IVec3, dims: IVec3) -> bool {
     (a - org).cmpge(IVec3::ZERO).all() && (a - org).cmplt(dims).all()
+}
+/// whether chunk k has a cell in the window (old, dims) that the window (org, dims) doesn't hold
+fn chunk_loses(k: [i32; 3], org: IVec3, old: IVec3, dims: IVec3) -> bool {
+    let a = IVec3::from_array(k) * CHUNK;
+    let (a, b) = (a.max(old), (a + CHUNK).min(old + dims));
+    a.cmplt(b).all() && !(a.cmpge(org).all() && b.cmple(org + dims).all())
 }
 /// whether the window holds every cell of chunk k
 fn chunk_within(k: [i32; 3], org: IVec3, dims: IVec3) -> bool {
@@ -1373,7 +1400,7 @@ impl RingSet {
             return;
         }
         let (want, old, dims, grid) = (self.want_org(en, cam), en.org, en.dims, en.grid);
-        let leaving: Vec<[i32; 3]> = en.known.chunks.keys().copied().filter(|&k| !chunk_within(k, want, dims)).collect();
+        let leaving: Vec<[i32; 3]> = en.known.chunks.keys().copied().filter(|&k| chunk_loses(k, want, old, dims)).collect();
         for key in leaving {
             io.pace.tick().await;
             let en = &self.entries[e];
@@ -1385,7 +1412,7 @@ impl RingSet {
             self.entries[e].known.crop(key, want, dims);
         }
         let en = &mut self.entries[e];
-        en.pending.crop(want, dims);
+        en.pending.crop(want, old, dims);
         for f in io.flight.iter_mut().filter(|f| f.e == e) {
             let n = f.cells.len();
             f.cells.retain(|&a| within(a, want, dims));
@@ -1395,9 +1422,9 @@ impl RingSet {
         en.org = want;
         en.moved = true;
         en.owed |= en.short;
-        for key in window_chunks(want, dims) {
+        for key in gained_chunks(want, old, dims, &grid) {
             io.pace.tick().await;
-            if !chunk_within(key, old, dims) && near_block(sdf, &grid, IVec3::from_array(key) * CHUNK, CHUNK) {
+            if near_block(sdf, &grid, IVec3::from_array(key) * CHUNK, CHUNK) {
                 self.entries[e].pending.add(key, want, Some(old), dims, &grid);
             }
         }
@@ -2095,14 +2122,14 @@ mod tests {
             let new: Vec<IVec3> = window_cells(old + by, d).filter(|&a| !within(a, old, d) && g.contains(a)).collect();
             let fill = || {
                 let mut p = Pending::default();
-                window_chunks(old + by, d).for_each(|k| p.add(k, old + by, Some(old), d, &g));
+                gained_chunks(old + by, old, d, &g).into_iter().for_each(|k| p.add(k, old + by, Some(old), d, &g));
                 p
             };
             assert_eq!(cells(&mut fill()), new, "moved by {by}");
             // what a further move leaves of them
             let org = old + by + IVec3::new(2, 1, -1);
             let mut p = fill();
-            p.crop(org, d);
+            p.crop(org, old + by, d);
             assert_eq!(cells(&mut p), new.into_iter().filter(|&a| within(a, org, d)).collect::<Vec<_>>());
         }
     }
