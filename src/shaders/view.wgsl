@@ -1104,7 +1104,12 @@ fn dl_refined(px: vec2u) -> u32 {
 // The marched corners' packed factors, transposed: word w of the four corners in w[w] (S_WORDS <= 6), so a light's four
 // factors are one byte of each component; m: the lights each corner evaluated; b: the corners' weights
 struct DlCorners { w0: vec4u, w1: vec4u, w2: vec4u, w3: vec4u, w4: vec4u, w5: vec4u, m: vec4u, b: vec4f }
-var<private> g_dl_between: bool = false;   // dl_corners' pixel lies between a refined cell's samples
+struct DlCorner { n: vec4f, p: vec3f }   // a corner's normal (w 0: none) and point
+var<private> g_dl_c: array<DlCorner, 4>;   // dl_corners' (dl_part_main)
+fn dl_near(c: DlCorner, p: vec3f, n: vec3f, s: u32, fp: f32) -> bool {   // is it on the surface of p?
+  return c.n.w > 0. && dot(c.n.xyz, n) >= .9 && abs(dot(n, c.p - p)) <= max(f32(s), 2.) * fp;
+}
+var<private> g_dl_marked: bool = false;   // dl_corners' pixel has factors of its own (dl_part_at)
 // from the grid (at: the cell's entry in the list plus 1, 0: none), or in a refined cell from the samples around px, the
 // next cell's first ones past its last
 fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
@@ -1112,13 +1117,15 @@ fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
   if (at != 0u) {
     let q = u32(hist[dl_refined_at(0u) - 1u].x); m = dl_side(q); c0 = cell + ((px - cell) / q) * q;
     st = min(vec2u(q), cell + s - c0); s = q;
+    // (a refined sample's word 6 has a bit for each pixel up to the next ones, 4x4 at most)
+    let c = (c0 - cell) / q; let o = px - c0; g_dl_marked = false;
+    if (any(o != vec2u(0u))) { g_dl_marked = ((bitcast<u32>(hist[dl_refined_at((at - 1u) * m * m + c.y * m + c.x) + 1u].z) >> (4u * o.y + o.x)) & 1u) != 0u; }
   }
-  g_dl_between = at != 0u && any(px != c0);
   let fr = vec2f(px - c0) / vec2f(st);
   let fp = 2. * frame.tan_h / frame.res.y * dot(p - frame.eye.xyz, frame.fw.xyz);   // a pixel's footprint at p
   var C = DlCorners(); var dn = 1e30; var near = vec4f(0.);   // the corner nearest p's plane
   for (var j = 0u; j < 4u; j++) {
-    let o = vec2u(j & 1u, j >> 1u); let q = c0 + o * st;
+    let o = vec2u(j & 1u, j >> 1u); let q = c0 + o * st; g_dl_c[j].n = vec4f(0.);
     if (any(vec2f(q) >= frame.res) || (s == 1u && j > 0u)) { continue; }
     let gn = gb_normal(vec2i(q));
     if (gn.w <= 0.) { continue; }
@@ -1132,9 +1139,9 @@ fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
     C.w0 = select(C.w0, vec4u(f.x), e); C.w1 = select(C.w1, vec4u(f.y), e); C.w2 = select(C.w2, vec4u(f.z), e);
     C.w3 = select(C.w3, vec4u(f.w), e); C.w4 = select(C.w4, vec4u(g.x), e); C.w5 = select(C.w5, vec4u(g.y), e);
     C.m = select(C.m, vec4u(g.w), e);
-    let d = abs(dot(n, gb_point(vec2i(q)) - p));
+    let c = DlCorner(gn, gb_point(vec2i(q))); g_dl_c[j] = c; let d = abs(dot(n, c.p - p));
     if (d < dn) { dn = d; near = select(vec4f(0.), vec4f(1.), e); }
-    if (dot(gn.xyz, n) < .9 || d > max(f32(s), 2.) * fp) { continue; }
+    if (!dl_near(c, p, n, s, fp)) { continue; }
     let b = select(1. - fr, fr, o == vec2u(1u));
     C.b = select(C.b, vec4f(max(b.x * b.y, 1e-4)), e);
   }
@@ -1200,7 +1207,7 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, V: vec3f, mat: Material) {
   }
   let at = dl_refined(px); var C = dl_corners(px, p, n, at);
   // the lights marched for the pixel itself (dl_part_main): g_dl_f holds their factors
-  var own = 0u; if (g_dl_between) { let k = dl_part_at(px); own = bitcast<vec4u>(hist[k.y]).w; if (own != 0u) { dl_load(k); } }
+  var own = 0u; if (g_dl_marked) { let k = dl_part_at(px); own = bitcast<vec4u>(hist[k.y]).w; dl_load(k); }
   var miss = 0u; let nl = min(frame.num_lights, MAX_LIGHTS);
   for (var t = 0u; t < 3u; t++) {
     let todo = select(miss, ALL_SLOTS, t == 0u); miss = 0u;
@@ -1302,6 +1309,10 @@ const DL_SPLIT: f32 = .02;   // the cover that must be given back after a lit-si
 // by its silhouette (dl_escape), whose nearest exits also give the open side, and one the ray passes by its closest
 // approach, whose side the distances at the rim give (4 more samples, taken only once a second occluder is met or this one is left behind).
 // cover_add joins them by their sides.
+// The least step of dl_cone, and the samples after which it answers by what it has met: set for the pixels between samples (dl_part_ray_main).
+// Their rays graze what throws the shadow, and would creep along it by steps no pixel can show.
+var<private> g_dl_least: f32 = 0.;
+var<private> g_dl_most: i32 = 1000;
 fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
   var res = 1.; var vis = 1.; var t = select(.01, sk.y, .01 >= sk.x && .01 < sk.y);
   var C = vec3f(0.);                                                              // the occluders seen (cover_add)
@@ -1360,7 +1371,7 @@ fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
         }
         if (t_in < 0.) { t_in = mix(t_p, t, clamp(d_p / max(d_p - d, 1e-6), 0., 1.)); xc = 1.; }
         t_p = t; d_p = d;
-        t += max(-d, clamp(.25 * tan_a * t, .01, SH_WALL));
+        t += max(-d, max(clamp(.25 * tan_a * t, .01, SH_WALL), .5 * g_dl_least));
       }
       // a solid run ends, at this open sample or at the ray's end: its escape
       if (t_in >= 0. && (!inside || t >= tmax)) {
@@ -1416,14 +1427,15 @@ fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
         x_p = x;
       } else { d = max(d, .01); }
       t_p = t; d_p = d;
-      var st = max(clamp(d, clamp(.5 * tan_a * t, .002, SH_WALL), .5), (SH_LIP * d - tan_a * t) / (1. + tan_a));
+      var st = max(clamp(d, max(clamp(.5 * tan_a * t, .002, SH_WALL), g_dl_least), max(.5, g_dl_least)), (SH_LIP * d - tan_a * t) / (1. + tan_a));
       if (legacy) { st = clamp(d, .002, .5); }
       t += st;
       // across sk every sample keeps the cone's radius: none of them could change res, vis or C, unless a
       // minimum below 1 is being tracked (it may end at one of them)
       if (t >= sk.x && t < sk.y && (xc >= 1. || xc < 0.)) { t = sk.y; xs = 1.; x_p = 1.; }
     }
-    if (t >= tmax) {
+    if (t >= tmax || n >= g_dl_most) {
+      if (inside && t < tmax) { return 0.; }
       // the last minimum: on its own it is res
       if (!done && C.z > 0. && t_in < 0. && xc >= 0. && xc < 1.) {
         pc = edge_cover(xc); tc = vec2f(tm); done = true;
@@ -1805,20 +1817,29 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
 // lists them, dl_part_ray_main marches those lights, and dl_fill_px takes these factors in place of the samples'.
 // A pixel's factors and the lights they are for (.w of the second) stand where the fill then writes its light.
 fn dl_part_at(px: vec2u) -> vec2u { let di = px.y * u32(frame.res.x) + px.x; return vec2u(di, npx() + di); }
-// the lights whose factors differ by more than DL_APART between the samples of C in `among`
 const DL_APART: f32 = .35;
-fn dl_split(C: DlCorners, among: vec4<bool>) -> u32 {
-  let w = array<vec4u, 6>(C.w0, C.w1, C.w2, C.w3, C.w4, C.w5); var m = 0u;
-  for (var k = 0u; k < S_WORDS; k++) {
-    var hi = vec4f(0.); var lo = vec4f(1.);
-    for (var j = 0u; j < 4u; j++) {
-      if (!among[j]) { continue; }
-      let on = ((vec4u(C.m[j] >> (4u * k)) >> vec4u(0u, 1u, 2u, 3u)) & vec4u(1u)) != vec4u(0u); let x = unpack4x8unorm(w[k][j]);
-      hi = max(hi, select(vec4f(0.), x, on)); lo = min(lo, select(vec4f(1.), x, on));
-    }
-    m |= dot(select(vec4u(0u), vec4u(1u, 2u, 4u, 8u), hi - lo > vec4f(DL_APART)), vec4u(1u)) << (4u * k);
-  }
-  return m;
+const DL_PART_STEP: f32 = 2.;   // their rays' least step, in pixels at the receiver
+const DL_PART_MOST: i32 = 32;   // and the samples they take at most
+// which of the four lights of a word differ between two corners
+fn dl_differ(a: vec4f, b: vec4f) -> u32 { return dot(select(vec4u(0u), vec4u(1u, 2u, 4u, 8u), abs(a - b) > vec4f(DL_APART)), vec4u(1u)); }
+// The lights whose factors differ by more than DL_APART, for each pair of corners: 0 and 1, 2, 3; then 1 and 2, 1 and 3, 2 and 3
+struct DlPairs { a: vec3u, b: vec3u }
+fn dl_pairs_of(w: vec4u) -> DlPairs {
+  let x = unpack4x8unorm(w.x); let y = unpack4x8unorm(w.y); let z = unpack4x8unorm(w.z); let o = unpack4x8unorm(w.w);
+  return DlPairs(vec3u(dl_differ(x, y), dl_differ(x, z), dl_differ(x, o)), vec3u(dl_differ(y, z), dl_differ(y, o), dl_differ(z, o)));
+}
+fn dl_pairs(C: DlCorners) -> DlPairs {
+  var r = dl_pairs_of(C.w0);
+  if (S_WORDS > 1u) { let k = dl_pairs_of(C.w1); r.a |= k.a << vec3u(4u); r.b |= k.b << vec3u(4u); }
+  if (S_WORDS > 2u) { let k = dl_pairs_of(C.w2); r.a |= k.a << vec3u(8u); r.b |= k.b << vec3u(8u); }
+  if (S_WORDS > 3u) { let k = dl_pairs_of(C.w3); r.a |= k.a << vec3u(12u); r.b |= k.b << vec3u(12u); }
+  if (S_WORDS > 4u) { let k = dl_pairs_of(C.w4); r.a |= k.a << vec3u(16u); r.b |= k.b << vec3u(16u); }
+  if (S_WORDS > 5u) { let k = dl_pairs_of(C.w5); r.a |= k.a << vec3u(20u); r.b |= k.b << vec3u(20u); }
+  r.a &= C.m.xxx & C.m.yzw; r.b &= C.m.yyz & C.m.zww; return r;
+}
+// could a pixel lie on the surfaces of both corners? (looser than its own test, dl_near)
+fn dl_joint(a: DlCorner, b: DlCorner, s: u32, pix: f32) -> bool {
+  return a.n.w > 0. && b.n.w > 0. && dot(a.n.xyz, b.n.xyz) > .62 && abs(dot(a.n.xyz, b.p - a.p)) <= 3. * max(f32(s), 2.) * pix * dot(a.p - frame.eye.xyz, frame.fw.xyz);
 }
 @compute @workgroup_size(8, 8)
 fn dl_part_main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
@@ -1826,23 +1847,27 @@ fn dl_part_main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_ind
   let a = dl_px(t, cells, vec2u(atomicLoad(&edges[cell]), atomicLoad(&edges[cell + 1u]))); if (!a.ok) { return; }
   let q = dl_step(cells); let s = dl_stride(); let g = dl_grid(); let list = 8u + 2u * g.x * g.y;
   let to = min(min(a.px + q, (a.px / s) * s + s), vec2u(frame.res)) - a.px;
-  // (where the four samples agree, whatever their surfaces, so do those of every pixel between them)
-  let at = (cell - 8u) / 2u + 1u; let S = dl_corners(a.px, vec3f(0.), vec3f(0.), at); let apart = dl_split(S, S.m != vec4u(0u)) != 0u;
-  for (var i = 1u; i < to.x * to.y; i++) {
-    let px = a.px + vec2u(i % to.x, i / to.x); let k = dl_part_at(px); var own = 0u; if (!apart) { hist[k.y] = vec4f(0.); continue; }
-    let hit = dl_hit(px);
-    if (hit.ok) {
-      let C = dl_corners(px, hit.p, hit.n, at); own = dl_split(C, C.b > vec4f(0.)); let ro = hit.p + hit.n * px_lift();
-      for (var b = own; b != 0u; b &= b - 1u) { let l = firstTrailingBit(b); if (!(dl_lit(l, hit.p, hit.n, ro).s > 0.)) { own ^= 1u << l; } }
-    }
-    if (own != 0u) {
-      let e = atomicAdd(&edges[4], 1u);
-      if (list + e < arrayLength(&edges)) {
-        atomicStore(&edges[list + e], k.x); atomicMax(&edges[5], e / 64u + 1u); atomicStore(&edges[6], 1u); atomicStore(&edges[7], 1u);
-      } else { own = 0u; }
-    }
-    hist[k.y] = bitcast<vec4f>(vec4u(0u, 0u, 0u, own));
+  let S = dl_corners(a.px, vec3f(0.), vec3f(0.), (cell - 8u) / 2u + 1u); let pix = 2. * frame.tan_h / frame.res.y;
+  // (where no two samples on one surface differ, none do for a pixel between them)
+  var D = dl_pairs(S); if (all((D.a | D.b) == vec3u(0u))) { return; }
+  let c0 = g_dl_c[0]; let c1 = g_dl_c[1]; let c2 = g_dl_c[2]; let c3 = g_dl_c[3];
+  D.a = select(vec3u(0u), D.a, vec3<bool>(dl_joint(c0, c1, q, pix), dl_joint(c0, c2, q, pix), dl_joint(c0, c3, q, pix)));
+  D.b = select(vec3u(0u), D.b, vec3<bool>(dl_joint(c1, c2, q, pix), dl_joint(c1, c3, q, pix), dl_joint(c2, c3, q, pix)));
+  if (all((D.a | D.b) == vec3u(0u))) { return; }
+  var marks = 0u;
+  for (var i = 1u; i < 4u * to.y; i++) {
+    let o = vec2u(i & 3u, i >> 2u); if (o.x >= to.x) { continue; }
+    let px = a.px + o; let gn = gb_normal(vec2i(px)); if (gn.w <= 0.) { continue; }
+    let p = gb_point(vec2i(px)); let n = gn.xyz; let fp = pix * dot(p - frame.eye.xyz, frame.fw.xyz);
+    let near = vec4<bool>(dl_near(c0, p, n, q, fp), dl_near(c1, p, n, q, fp), dl_near(c2, p, n, q, fp), dl_near(c3, p, n, q, fp));
+    let u = select(vec3u(0u), D.a, near.xxx & near.yzw); let v = select(vec3u(0u), D.b, near.yyz & near.zww); var own = u.x | u.y | u.z | v.x | v.y | v.z;
+    for (var m = own; m != 0u; m &= m - 1u) { let l = firstTrailingBit(m); if (!(dl_lit(l, p, n, p + n * px_lift()).s > 0.)) { own ^= 1u << l; } }
+    if (own == 0u) { continue; }
+    let e = atomicAdd(&edges[4], 1u); if (list + e >= arrayLength(&edges)) { continue; }
+    let k = dl_part_at(px); atomicStore(&edges[list + e], k.x); atomicMax(&edges[5], e / 64u + 1u); atomicStore(&edges[6], 1u); atomicStore(&edges[7], 1u);
+    hist[k.y] = bitcast<vec4f>(vec4u(0u, 0u, 0u, own)); marks |= 1u << (4u * o.y + o.x);
   }
+  if (marks != 0u) { hist[a.k.y].z = bitcast<f32>(marks); }
 }
 @compute @workgroup_size(8, 8)
 fn dl_part_ray_main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
@@ -1851,6 +1876,7 @@ fn dl_part_ray_main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation
   let w = u32(frame.res.x); let px = vec2u(lists[at] % w, lists[at] / w); let k = dl_part_at(px);
   let own = bitcast<vec4u>(hist[k.y]).w; let hit = dl_hit(px);
   for (var i = 0u; i < S_SLOTS; i++) { g_dl_w[i] = 1.; }
+  g_dl_least = DL_PART_STEP * 2. * frame.tan_h / frame.res.y * dot(hit.p - frame.eye.xyz, frame.fw.xyz); g_dl_most = DL_PART_MOST;
   g_dl_f = Words(); dl_rays(px, hit.p, hit.n, own);
   dl_store(k, 0u, own);
 }
