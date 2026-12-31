@@ -41,7 +41,7 @@ const FORMAT: u32 = 5;
 /// Version of the bake's output: part of the name. Any change to what `build_field` writes for a source changes it
 /// (the test `bake_output` holds a hash of one bake's output: it fails for a change that shows in that bake). Never 13,
 /// which names files of another output.
-const BAKE: u32 = 12;
+const BAKE: u32 = 14;
 
 /// Whether the source has a triangle (fields.rs build_field bakes nothing otherwise).
 pub fn has_triangles(src: &FieldSrc) -> bool {
@@ -442,7 +442,7 @@ mod tests {
         }
         h.update(bytemuck::cast_slice(&bricks));
         let got = h.finalize().to_hex()[..16].to_string();
-        assert_eq!(got, "028fee9f4e2f2b82", "the bake's output changed: change BAKE (field_asset.rs) and this hash to {got}");
+        assert_eq!(got, "8f4fa9433410c01b", "the bake's output changed: change BAKE (field_asset.rs) and this hash to {got}");
     }
 }
 

@@ -12,8 +12,15 @@ use rayon::prelude::*;
 const B: usize = 8;
 const SURF: f32 = 0.55;
 
-/// Closest point on triangle abc to p (Ericson, Real-Time Collision Detection 5.1.5).
+/// Closest point on triangle abc to p (Ericson, Real-Time Collision Detection 5.1.5). In f64: the terms are fourth
+/// powers of the triangle's length, whose differences are its area's square, so in f32 the point on a long thin
+/// triangle is off by many voxels.
 pub(crate) fn closest_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let [p, a, b, c] = [p, a, b, c].map(|v| v.as_dvec3());
+    closest(p, a, b, c).as_vec3()
+}
+
+fn closest(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> DVec3 {
     let ab = b - a;
     let ac = c - a;
     let ap = p - a;
@@ -717,4 +724,43 @@ pub fn bake_sparse(positions: &[Vec3], indices: &[[u32; 3]], tri_mat: &[u16], mi
     let back = todo.iter().flat_map(|(s, _)| evals[*s as usize].as_ref().unwrap().2.iter().copied()).collect();
     let opp = todo.iter().flat_map(|(s, _)| evals[*s as usize].as_ref().unwrap().3.iter().copied()).collect();
     SparseVolume { table, dist, mat, back, opp }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A slab 4000 voxels long and 16 deep, its faces two triangles each.
+    fn slab(h: f32) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec3) {
+        let hi = Vec3::new(4000.0, 16.0, 400.0) * h;
+        let pos = (0..8).map(|i| Vec3::new((i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2) as f32) * hi).collect();
+        let quads = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]];
+        (pos, quads.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect(), hi)
+    }
+
+    /// A point on a long thin face is its own nearest point.
+    #[test]
+    fn nearest_on_long_faces() {
+        let h = 0.04;
+        let (pos, tris, hi) = slab(h);
+        for i in 0..1000 {
+            let p = Vec3::new((i as f32 + 0.5) / 1000.0 * hi.x, ((i * 7 % 16) as f32 + 0.5) * h, 0.0);
+            let d = tris.iter().map(|t| (p - closest_on_tri(p, pos[t[0] as usize], pos[t[1] as usize], pos[t[2] as usize])).length()).fold(f32::INFINITY, f32::min);
+            assert!(d < 0.01 * h, "{p}: {d}");
+        }
+    }
+
+    /// The inside of a long thin closed box is inside.
+    #[test]
+    fn long_slab_is_solid() {
+        let h = 0.04;
+        let (pos, tris, _) = slab(h);
+        let nb = [502, 4, 52];
+        let v = bake_sparse(&pos, &tris, &[0; 12], Vec3::splat(-4.5 * h), h, nb, 4.0, &BakeOpts::default(), true);
+        for bx in (2..499).step_by(7) {
+            // sample 4 + 8 = 12 along y, 8 h deep: the slab's middle
+            let (id, at) = (v.table[bx + nb[0] * (1 + nb[1] * 25)], 4 + S * (4 + S * 4));
+            assert!(id == EMPTY_IN || (id != EMPTY_OUT && v.dist[id as usize * S3 + at] < 0.0), "hollow at voxel {}", bx * 8);
+        }
+    }
 }
