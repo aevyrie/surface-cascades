@@ -28,7 +28,9 @@ reaches none of the scene's probe volumes, such as the outside of a closed shell
 between coincident faces of touching solids). A field is baked in its mesh's own frame, from the glTF mesh's
 vertices at its node's scale, and placed by the node's rotation and translation: nodes that place one mesh at one
 scale, with nothing of theirs sealed, are instances of one field, the same in any scene or layout (a procedural
-city's pieces are baked once for every seed). Every face stands in the fields as at least a slab behind it, 1.75
+city's pieces are baked once for every seed). A model that splits a solid by material stores its pieces as open meshes;
+those in one placement whose open edges meet, run opposite ways, are baked as the one solid they make up (sdf.rs
+`solids`). Every face stands in the fields as at least a slab behind it, 1.75
 voxels of the level deep (fields.rs `SHELL`). A sample the bake leaves outside though it lies behind its nearest face,
 within 45° of the face's normal, takes the signed distance of the slab from that face, so a single-sided sheet or an
 open shell is a slab behind its faces that wraps round its edges. A sample in front of its nearest face and in the
@@ -51,10 +53,11 @@ face. A slab lies within its depth of the triangles, so only an empty brick besi
 to it than the level's empty-space floor: such bricks are marked (a page code of their own) and read the floor less
 the slab's depth, still going on to coarser levels. Every other empty brick keeps the exact floor, and the field's
 bounds are the mesh's grown by the slab's depth.
-A pixel whose offset point reads inside the field lies on a sheet's back (more than a quarter voxel deep) or on a
-widened thin solid's face, so its field lookups start the slab's depth, or that depth, farther out (`sdf_clip.wgsl`
-`shell_lift`, `view.wgsl` `px_bias`). If the point the slab's depth farther out is inside as well, the solid is another
-one resting on the surface, not a slab, and the lookups stay at the offset point. Each ray sample reads a dense grid of the static distance at every fourth
+A pixel whose offset point reads inside the field lies on a sheet's back (half a voxel deep there) or on a widened thin
+solid's face (at most 0.375), told apart halfway between. On a back its field lookups start the slab's depth farther
+out; on a widened face in proportion to its depth, so that the farthest widened is cleared by half a voxel as any other
+face is (`sdf_clip.wgsl` `shell_lift`, `view.wgsl` `px_bias`). If the point farther out is inside as well, the solid is
+another one resting on the surface, not a slab, and the lookups stay at the offset point. Each ray sample reads a dense grid of the static distance at every fourth
 voxel (less its interpolation error, a bound) together with its brick's page, and steps on the larger bound: the
 dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. A brick's static part
 (the union's distance at its centre and its dense samples) is filled whole (clip_static.rs), in blocks of 4³ bricks: a

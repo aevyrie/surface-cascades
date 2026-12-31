@@ -1,7 +1,8 @@
 //! SDF provider: how the scene's distance field is represented and traced.
 //! - Analytic scenes: map() evaluates the scene WGSL's exact `scene_static ∪ scene_dynamic` (sdf_analytic.wgsl);
 //!   the snapper/linker evaluate the CPU scene function.
-//! - Mesh scenes (`scene.mesh`): the glTF is loaded (mesh.rs); each glTF part gets its own field (fields.rs; parts
+//! - Mesh scenes (`scene.mesh`): the glTF is loaded (mesh.rs); each glTF part gets its own field (fields.rs; pieces of
+//!   one solid share it, `solids`; parts
 //!   sharing a glTF mesh and scale share one where nothing of theirs is sealed), baked ahead of time
 //!   (field_asset.rs), and placed as an instance. The GPU composites the instances' union into a sparse
 //!   camera-centred clipmap (clipmap.rs, shaders/sdf_clip.wgsl), which rays march. CPU sdf() evaluates the fields
@@ -237,7 +238,8 @@ pub fn probe_voxel(s0: f32) -> f32 {
 }
 
 /// Mesh scenes: the instances' union, composited into a sparse clipmap (clipmap.rs). Level 0's voxel is `h`; levels are added until one holds every static instance (clipmap::levels_for).
-/// The instances' fields: one per glTF part, baked in the part's own frame (its glTF mesh's vertices at its scale) at
+/// The instances' fields: one per glTF part (pieces of one solid count as one part: `solids`), baked in the part's own
+/// frame (its glTF mesh's vertices at its scale) at
 /// voxel `ht` (finer for small parts), its empty space that reaches no probe volume (in the part's placement) sealed
 /// as solid; parts sharing a glTF mesh and scale share a field where nothing of theirs is sealed (they lie wholly
 /// inside one probe volume). Such a field is the mesh's whatever its placement, so scenes and layouts that place a mesh
@@ -266,6 +268,67 @@ pub struct ClipPlan {
     geometry: Option<blake3::Hash>,
 }
 
+/// The parts that make up each solid, in the order of their first parts. A model that splits a solid by material
+/// stores its pieces as open meshes, and an open mesh stands in its field as a slab behind its faces: a thin solid's
+/// back, taken alone, would fill the space in front of its front. Two parts are pieces of one solid where an open edge
+/// of one is an open edge of the other, run the other way round, in the same placement.
+async fn solids(local: &[Vec3], indices: &[[u32; 3]], parts: &[crate::mesh::MeshPart], pace: &Pace) -> Vec<Vec<usize>> {
+    type Edge = [[u32; 3]; 2];
+    let mut placed: std::collections::BTreeMap<[u32; 16], Vec<usize>> = Default::default();
+    for (i, p) in parts.iter().enumerate().filter(|(_, p)| p.mesh != usize::MAX) {
+        placed.entry(p.matrix.to_cols_array().map(f32::to_bits)).or_default().push(i);
+    }
+    // for a list of glTF meshes placed alike, each one's solid (its first piece's place in the list)
+    let mut known: std::collections::HashMap<Vec<usize>, Vec<usize>> = Default::default();
+    let mut first: Vec<usize> = (0..parts.len()).collect();
+    for of in placed.values().filter(|of| of.len() > 1) {
+        let key: Vec<usize> = of.iter().map(|&i| parts[i].mesh).collect();
+        if !known.contains_key(&key) {
+            let mut root: Vec<usize> = (0..of.len()).collect();
+            let find = |root: &[usize], mut i: usize| {
+                while root[i] != i {
+                    i = root[i];
+                }
+                i
+            };
+            let mut open: std::collections::HashMap<Edge, Vec<usize>> = Default::default();
+            for (k, &i) in of.iter().enumerate() {
+                pace.tick().await;
+                let mut n: std::collections::HashMap<Edge, u32> = Default::default();
+                for t in &indices[parts[i].tri0..parts[i].tri0 + parts[i].n_tri] {
+                    // + 0: one zero, whatever its sign
+                    let p = t.map(|v| (local[v as usize] + 0.0).to_array().map(f32::to_bits));
+                    for (a, b) in [(p[0], p[1]), (p[1], p[2]), (p[2], p[0])] {
+                        match n.get_mut(&[b, a]) {
+                            _ if a == b => {}
+                            Some(c) if *c > 0 => *c -= 1,
+                            _ => *n.entry([a, b]).or_default() += 1,
+                        }
+                    }
+                }
+                for (e, _) in n.into_iter().filter(|(_, c)| *c > 0) {
+                    for &m in open.get(&[e[1], e[0]]).into_iter().flatten() {
+                        let (a, b) = (find(&root, k), find(&root, m));
+                        root[a.max(b)] = a.min(b);
+                    }
+                    open.entry(e).or_default().push(k);
+                }
+            }
+            let of_first = (0..of.len()).map(|k| find(&root, k)).collect();
+            known.insert(key.clone(), of_first);
+        }
+        for (k, &f) in known[&key].iter().enumerate() {
+            first[of[k]] = of[f];
+        }
+    }
+    let mut out: Vec<Vec<usize>> = vec![vec![]; parts.len()];
+    for (i, &f) in first.iter().enumerate() {
+        out[f].push(i);
+    }
+    out.retain(|s| !s.is_empty());
+    out
+}
+
 async fn clip_plan(
     scene: &Scene,
     mesh: &crate::mesh::TriMesh,
@@ -283,12 +346,14 @@ async fn clip_plan(
     let seen: Vec<(Vec3, Vec3)> = scene.probes.volumes.iter().map(|v| (v.min, v.min + v.size)).collect();
     let whole = [crate::mesh::MeshPart { name: "mesh".into(), mesh: usize::MAX, tri0: 0, n_tri: mesh.indices.len(), matrix: Mat4::IDENTITY }];
     let parts = if mesh.parts.is_empty() { &whole[..] } else { &mesh.parts[..] };
-    let mut keys: std::collections::HashMap<(usize, [i64; 3]), usize> = Default::default();
+    let mut keys: std::collections::HashMap<(Vec<usize>, [i64; 3]), usize> = Default::default();
     let mut inst_of: Vec<(usize, bevy::math::Mat3, Vec3)> = vec![];
-    // per vertex of the mesh, the part (its number + 1) that last took it in, and its place there
+    // per vertex of the mesh, the solid (its number + 1) that last took it in, and its place there
     let mut taken = vec![(0u32, 0u32); mesh.positions.len()];
-    for (pi, part) in parts.iter().enumerate() {
+    let solids = solids(&mesh.local, &mesh.indices, parts, pace).await;
+    for (pi, solid) in solids.iter().enumerate() {
         pace.tick().await;
+        let part = &parts[solid[0]];
         let rigid = decompose(part.matrix).filter(|_| part.mesh != usize::MAX);
         let (r, t, sc) = rigid.unwrap_or((bevy::math::Mat3::IDENTITY, Vec3::ZERO, Vec3::ONE));
         let rt = r.transpose();
@@ -300,7 +365,8 @@ async fn clip_plan(
         // triangles
         let mut pos = vec![];
         let mut idx = vec![];
-        for k in part.tri0..part.tri0 + part.n_tri {
+        let tris = || solid.iter().flat_map(|&i| parts[i].tri0..parts[i].tri0 + parts[i].n_tri);
+        for k in tris() {
             idx.push(mesh.indices[k].map(|i| {
                 let t = &mut taken[i as usize];
                 if t.0 != pi as u32 + 1 {
@@ -317,12 +383,12 @@ async fn clip_plan(
         // nothing is sealed where the part's box (with the field's margin) lies inside one probe volume
         let (wlo, whi) = crate::fields::world_box(r, t, lo - 0.5, hi + 0.5);
         let open = seen.is_empty() || seen.iter().any(|(a, b)| wlo.cmpge(*a).all() && whi.cmple(*b).all());
-        let key = (rigid.is_some() && open).then_some((part.mesh, sq));
-        let si = match key.and_then(|k| keys.get(&k).copied()) {
+        let key = (rigid.is_some() && open).then(|| (solid.iter().map(|&i| parts[i].mesh).collect::<Vec<_>>(), sq));
+        let si = match key.as_ref().and_then(|k| keys.get(k).copied()) {
             Some(si) => si,
             None => {
                 let h = ht.min((ht / 4.0).max((hi - lo).max_element() / 24.0));
-                let src = MeshSrc { name: part.name.clone(), positions: pos, indices: idx, tri_mat: mesh.tri_mat[part.tri0..part.tri0 + part.n_tri].to_vec(), normals: vec![], uvs: vec![] };
+                let src = MeshSrc { name: part.name.clone(), positions: pos, indices: idx, tri_mat: tris().map(|k| mesh.tri_mat[k]).collect(), normals: vec![], uvs: vec![] };
                 srcs.push(FieldSrc {
                     mesh: src,
                     h,
@@ -345,7 +411,7 @@ async fn clip_plan(
         n_mv,
         movers,
         inst_of,
-        n_parts: parts.len(),
+        n_parts: solids.len(),
         h0,
         nl: o.clip_levels,
         bounds: b,
@@ -458,5 +524,31 @@ impl ClipPlan {
             fixed: crate::clipmap::holds_world(h0, world),
             geometry: self.geometry,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pieces of a solid that meet along open edges are one, wherever else its meshes stand; a closed solid, a
+    /// copy of a piece and a piece placed elsewhere stay on their own.
+    #[test]
+    fn pieces_of_a_solid_are_one() {
+        let c: Vec<Vec3> = (0..8).map(|i| Vec3::new((i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2) as f32)).collect();
+        let quad = |a, b, c, d| [[a, b, c], [a, c, d]];
+        let front = quad(4, 5, 7, 6);
+        let rest = [quad(0, 2, 3, 1), quad(0, 1, 5, 4), quad(2, 6, 7, 3), quad(0, 4, 6, 2), quad(1, 3, 7, 5)].concat();
+        let (mut idx, mut at) = (vec![], vec![]);
+        for m in [&front[..], &rest[..], &[&front[..], &rest[..]].concat(), &front[..]] {
+            at.push((idx.len(), m.len()));
+            idx.extend_from_slice(m);
+        }
+        let part = |mesh: usize, x: f32| crate::mesh::MeshPart { name: String::new(), mesh, tri0: at[mesh].0, n_tri: at[mesh].1, matrix: Mat4::from_translation(Vec3::X * x) };
+        let of = |parts: &[crate::mesh::MeshPart]| crate::job::now(crate::job::in_slices(&async || (), async |pace| solids(&c, &idx, parts, &pace).await));
+        assert_eq!(of(&[part(0, 0.0), part(2, 0.0), part(1, 0.0)]), [vec![0, 2], vec![1]]);
+        assert_eq!(of(&[part(0, 0.0), part(1, 0.0), part(0, 9.0), part(1, 9.0)]), [[0, 1], [2, 3]]);
+        assert_eq!(of(&[part(0, 0.0), part(1, 1.0)]), [[0], [1]]);
+        assert_eq!(of(&[part(0, 0.0), part(3, 0.0)]), [[0], [1]]);
     }
 }

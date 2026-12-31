@@ -216,20 +216,22 @@ fn clip_static(p: vec3f, L: i32, lv: ptr<function, i32>) -> vec2f {
 }
 // The per-mesh fields hold every face with a slab SHELL voxels deep behind it, and widen solids thinner than that about
 // their middle (fields.rs shell). A surface point's offset point p + n b (b: the half voxel the field may place the
-// surface off) that reads inside lies in one: deeper than a quarter voxel, on a sheet's back, where the field falls
-// further along n before it rises past the slab, so the lookups start the slab's depth farther out; less deep, on a
-// widened thin solid's face, where the field rises along n, so they start that much farther out. Where the slab's depth
-// farther out is still inside, the solid is another one, resting on the surface: lookups stay at p + n b.
+// surface off) that reads inside lies in one. On a sheet's back it reads b deep, and the field falls further along n
+// before it rises past the slab: the lookups start the slab's depth farther out. On a widened thin solid's face, which
+// moves out by half the slab at most, it reads up to (SHELL - 1) b deep, and the field rises along n: they start in
+// proportion farther out, at that depth by SHELL b, which clears the face by b as any other's. The two part halfway
+// between those depths. Where the point farther out is still inside, the solid is another one, resting on the surface:
+// lookups stay at p + n b.
 const SHELL: f32 = 1.75;
 fn shell_lift(p: vec3f, n: vec3f, b: f32) -> f32 {
-  var h: f32; var lv: i32; var d = 0.; var l = 0.;
+  var h: f32; var lv: i32; var l = 0.;
   for (var i = 0; i < 2; i++) {   // (one call site of the field)
-    d = clip_dh(p + n * (b + l), &h, &lv);
+    let d = clip_dh(p + n * (b + l), &h, &lv);
     if (i == 1) { return select(l, 0., d < 0.); }
-    if (d >= -.25 * h) { break; }
-    l = SHELL * h;
+    if (d >= 0.) { break; }
+    l = select(-d * SHELL / (SHELL - 1.), SHELL * h, d < -.5 * SHELL * b);
   }
-  return max(-d, 0.);
+  return 0.;
 }
 fn clip_d(p: vec3f) -> f32 { var h: f32; var lv: i32; return clip_dh(p, &h, &lv); }
 // The moving objects' distance for a pixel's shadow march, r being their pool's read at p, near a surface: from the own fields
