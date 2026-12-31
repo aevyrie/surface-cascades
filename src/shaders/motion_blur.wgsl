@@ -19,6 +19,7 @@ struct BlurU {
     max_blur: f32,          // the longest blur to each side, as a share of the image's width
     samples: u32,           // the most samples per direction
     moves: u32,             // 1: the raster G-buffer was drawn this frame, so `object_motion` is of it
+    history: u32,           // 1: `history` is of the frame before this one
 }
 @group(0) @binding(0) var<uniform> bu: BlurU;
 @group(0) @binding(1) var raw: texture_2d<f32>;             // view pass output: w = distance along the pixel's ray
@@ -388,7 +389,7 @@ fn last_history(coords: vec2<i32>, motion: vec2<f32>, linear_depth: f32) -> Poin
     let last_pixel = vec2<i32>(floor(vec2<f32>(coords) + 0.5 - motion));
     let speed = length(motion);
     let unknown = PointHistory(vec2(0.0), 0.0, 0.0);
-    if speed < MIN_MOTION || !in_viewport(last_pixel) {
+    if bu.history == 0u || speed < MIN_MOTION || !in_viewport(last_pixel) {
         return unknown;
     }
     let pixel_height = 2.0 * linear_depth * bu.eye.w / bu.res.y;

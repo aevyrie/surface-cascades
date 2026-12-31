@@ -36,7 +36,9 @@ struct BlurU {
     max_blur: f32,
     samples: u32,
     moves: u32,
-    _p: [u32; 3],
+    /// 1: the history is of the frame before this one
+    history: u32,
+    _p: [u32; 2],
 }
 
 /// What the passes read of the frame and write to.
@@ -236,7 +238,8 @@ impl MotionBlur {
     /// Whether this frame's image is blurred (`fit` came before). `resolved`: TAA resolves it, with its samples off the pixel
     /// centres by `jit`; `moves`: something other than the camera moved since the last frame.
     pub fn prepare(&mut self, uploads: &mut Uploads, f: &crate::state::FrameState, resolved: bool, moves: bool, jit: bevy::math::Vec2) {
-        self.active = false;
+        // (after frames without blur the history holds older motion)
+        let ran = std::mem::take(&mut self.active);
         let Some(i) = self.inputs.as_ref().filter(|_| self.target.is_some() && resolved) else {
             self.prev = None;
             return;
@@ -257,7 +260,8 @@ impl MotionBlur {
             max_blur: MAX_BLUR,
             samples: SAMPLES,
             moves: (f.primary == 2) as u32,
-            _p: [0; 3],
+            history: ran as u32,
+            _p: [0; 2],
         };
         uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&u));
         self.rd ^= 1;
