@@ -724,7 +724,7 @@ impl ViewPasses {
 // ---------------------------------------------------------------- main world
 
 /// Debug views, indexed by frame.debug.
-pub const DEBUG_VIEWS: [&str; 9] = [
+pub const DEBUG_VIEWS: [&str; 10] = [
     "shaded",
     "irradiance (cascades only)",
     "lighting (white albedo)",
@@ -734,6 +734,7 @@ pub const DEBUG_VIEWS: [&str; 9] = [
     "valid probe count",
     "surface normals",
     "near-field occlusion (hits within d0)",
+    "probe levels and cells",
 ];
 
 /// Controls::sway: radians, metres
@@ -887,7 +888,7 @@ fn spec_at(res: UVec2) -> u64 {
 /// hits of the probes' rays, and at those of the pixels' (near trace, reflections).
 /// The shaders read them from frame.direct's bits, from the second on.
 pub const SKIP: [&str; 4] = ["passes", "edges", "probehits", "pixelhits"];
-pub const DEBUG_KEYS: [&str; 9] = ["", "irr", "light", "direct", "spec", "pnormal", "count", "normal", "nearocc"];
+pub const DEBUG_KEYS: [&str; 10] = ["", "irr", "light", "direct", "spec", "pnormal", "count", "normal", "nearocc", "lod"];
 
 /// Latest UI snapshot (JSON, see ui_snapshot), read by the web page.
 pub static UI_STATE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());

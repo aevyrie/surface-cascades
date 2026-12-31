@@ -1,6 +1,6 @@
 // Final shading: primary visibility + cascade lookups.
 // frame.debug: 0 shaded, 1 irradiance, 2 lighting (white albedo), 3 direct only, 4 specular only,
-// 5 cascade-0 probe normals, 6 valid probe count, 7 surface normals, 8 near-field occlusion.
+// 5 cascade-0 probe normals, 6 valid probe count, 7 surface normals, 8 near-field occlusion, 9 probe levels and cells.
 @group(1) @binding(0) var out_tex: texture_storage_2d<rgba16float, write>;
 struct ViewU {
   near: vec4u,       // mode (0 off, 1 trace, 2 SDF AO), rays, level, -
@@ -838,6 +838,31 @@ fn spec_main(@builtin(global_invocation_id) gid: vec3u) {
 }
 fn hue(h: f32) -> vec3f { return clamp(abs(fract(h + vec3f(0., 2. / 3., 1. / 3.)) * 6. - 3.) - 1., vec3f(0.), vec3f(1.)); }
 
+// The probe levels the irradiance at p reads (debug view 9), from the one its place asks for up the coarser ones, each by
+// the share it gives (as probe_read: its probes' weight, and how far they have faded in). The hue is the level's spacing
+// (red for the finest, then yellow, green, cyan, blue and purple as it doubles), the brightness a hash of the
+// level's cell that holds p, the same wherever its window is. Striped where a coarser level stands in; grey: no probe.
+fn lod_cells(p: vec3f, n: vec3f, pix: vec2i) -> vec3f {
+  let e0 = i32(ring_pick(p).x) * nls(); let top = stack_top(e0);
+  let want = min(e0 + i32(max(lod_level(p) - f32(e0 / nls()), 0.)), top);
+  var c = vec3f(0.); var rest = 1.;
+  for (var lv = want; lv >= 0 && rest > .004; lv = coarser(lv)) {
+    var ws = 0.; var wy = 0.;
+    for (var j = 0; j < 8; j++) {
+      let q = probe_w(lv, p, n, j, true); if (q.k < 0) { continue; }
+      let w = q.tri * probe_side(lv, g_pn[q.k].xyz, p, n); ws += w; wy += w * q.y;
+    }
+    if (ws <= 0.) { continue; }
+    let a = rest * min(ws / .1, 1.) * level_in(ws, wy); rest -= a;
+    let s = lvx.c[lv].x; let cell = clamp(vec3i(floor((p - lvx.d[lv].xyz) / s)), vec3i(0), lvx.b[lv].xyz - 1);
+    var h = u32(cell_off(lv, cell)) * 0x9E3779B9u + u32(lv) * 0x85EBCA6Bu; h = (h ^ (h >> 15u)) * 0x2C1B3C6Du; h ^= h >> 13u;
+    let own = hue(.13 * round(log2(s / lvx.c[0].x))) * .8 + .15;
+    let lit = .35 + .6 * f32(h & 0xFFu) / 255.;
+    c += a * lit * select(1., .45, lv != want && ((pix.x + pix.y) & 7) < 3) * own;
+  }
+  return c + rest * .5;
+}
+
 @compute @workgroup_size(8, 8)   // the viewer rewrites this line (VIEW_WG)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let res = frame.res;
@@ -882,6 +907,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
     case 7u: { c = n * .5 + .5; c = -log(max(1. - c * c, vec3f(1e-4))) / frame.expo; }
     case 8u: { let occ = near_trace(pb, n, 16, vec2f(.5)).occ; c = -log(max(1. - vec3f(occ), vec3f(1e-4))) / frame.expo; }
+    case 9u: { c = -log(max(1. - lod_cells(pb, n, pix), vec3f(1e-4))) / frame.expo; }
     default: { c = shade(p, rd, n, m.y, &sp); }
   }
   if (SH_COUNT) { c = g_sh_stat.xyz; c.z += 1e4 * g_sh_stat.w; textureStore(out_tex, pix, vec4f(g_sh_stat)); }

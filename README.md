@@ -119,7 +119,7 @@ split, drag the divider / diff). Y: diff relative / absolute. , and .: diff scal
 the reference converge with moving objects). V: GI on/off (off: direct light only). T: temporal reuse on/off. B: bounce. L: moving lights.
 D: direct lights. A: temporal antialiasing (orbit mode; in fly mode A moves). F: freeze GI. R: reflections (high, medium, off). N: near field. M: near-trace rays (1–16). K: primary rays
 exact / sdf. G: debug view (shaded, irradiance, lighting, direct, specular, probe normals, probe count, normals,
-near-field occlusion). P or 1–5: probe overlay (mover probes in magenta). [ ]: exposure. O: LOD.
+near-field occlusion, probe levels and cells). P or 1–5: probe overlay (mover probes in magenta). [ ]: exposure. O: LOD.
 U: mover probes. I: camera preset (rooms). H: HUD. F12: screenshot. Esc: quit.
 
 **Temporal reuse** (T, `history`): off renders every frame from scratch: no cascade blend. Temporal antialiasing (A, `taa`) is separate: it only antialiases the final image. On: `temporal` is the cascade blend factor.
