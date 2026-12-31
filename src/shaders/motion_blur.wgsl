@@ -175,7 +175,6 @@ fn velocity_at(velocity: vec2<f32>, curvature: f32, offset: vec2<f32>) -> Curved
     // At least a pixel from the center, where the curvature is infinite.
     let radius_ratio = max(max(length(direction), abs(curvature)), 1e-6);
     return CurvedVelocity(direction * (speed / radius_ratio), curvature / radius_ratio);
-    return CurvedVelocity(velocity, 0.0);
 }
 
 // One direction for the whole tile would miss things that spin next to it.
@@ -320,8 +319,8 @@ fn sinc(x: f32) -> f32 {
     return select(sin(x) / x, 1.0 - x * x / 6.0, abs(x) < 1e-3);
 }
 
-// Fitting every pixel in `prepare` instead takes longer without looking any better. Always using `path_from_neighbors` doubled the error on a fast spinning
-// disc.
+// Fitting every pixel in `prepare` instead takes longer without looking any better. Always using `path_from_neighbors`
+// doubles the error on a fast spinning disc.
 @compute @workgroup_size(TILE_SIZE, TILE_SIZE, 1)
 fn history_fit(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if any(2u * global_id.xy >= textureDimensions(raw)) {
@@ -664,12 +663,9 @@ var<workgroup> tile_slowest: atomic<u32>;
 
 fn prepared_texel(coords: vec2<i32>) -> vec4<f32> {
     let motion = pixel_motion(coords);
-    var velocity = motion.on_screen * half_exposure();
-    var curvature = 0.0;
     let turn = nearest_turn_on_surface(coords, motion);
-    velocity = complex_mul(turn.xy, velocity);
-    curvature = turn.z;
-    return pack_motion(velocity, motion.linear_depth, curvature);
+    let velocity = complex_mul(turn.xy, motion.on_screen * half_exposure());
+    return pack_motion(velocity, motion.linear_depth, turn.z);
 }
 
 // Along a silhouette, the corner pixel of a block is often on something else. Without also looking
@@ -937,9 +933,7 @@ struct Arc {
 }
 
 fn arc_from_prepared(data: vec4<f32>) -> Arc {
-    var curvature = 0.0;
-    curvature = data.w;
-    return Arc(data.xy / max(length(data.xy), 1e-6), curvature);
+    return Arc(data.xy / max(length(data.xy), 1e-6), data.w);
 }
 
 // Negative on the side of `perpendicular(direction)`. The arc is on a circle of radius `r = 1 /
@@ -1137,7 +1131,6 @@ fn foreground_reach(
 // `foreground_reach` on a moving one.
 fn gathered(color: vec4<f32>, smoothing_data: f32) -> vec4<f32> {
     return vec4(color.rgb, smoothing_data);
-    return color;
 }
 
 struct Sampling {

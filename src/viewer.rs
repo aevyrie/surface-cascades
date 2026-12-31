@@ -379,7 +379,7 @@ impl ViewPasses {
         let blur = taa && f.motion_blur && f.view == 0 && self.motion_blur.ready();
         self.taa.set_blur(device, self.motion_blur.fit(device, blur));
         let moves = f.primary == 2 && self.raster.as_ref().is_some_and(|r| r.moves(&f.scene_time()));
-        let jit = self.taa.prepare(uploads, f, self.frame_no, taa, glare, keep, blur && (moves || self.motion_blur.turned(f)));
+        let jit = self.taa.prepare(uploads, f, self.frame_no, taa, glare, keep, blur && self.motion_blur.blurs(f, moves));
         self.motion_blur.prepare(uploads, f, blur, moves, jit);
         let u = ViewU {
             near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), 0],
@@ -863,6 +863,8 @@ pub struct Controls {
     /// the moving eye's velocity (`ease_move`)
     moving: Vec3,
     drag: Option<Vec2>,
+    /// how often the camera was put elsewhere at once (FrameState::cuts)
+    cuts: u32,
     last_time: f64,
     /// the command line's settings and the first camera preset are still to be applied (apply_queued)
     start: bool,
@@ -1084,6 +1086,7 @@ fn apply_room(c: &mut Controls, i: usize) -> bool {
     ROOM.store(i, std::sync::atomic::Ordering::Relaxed);
     c.fly = false;
     (c.turning, c.moving) = (Vec2::ZERO, Vec3::ZERO);
+    c.cuts = c.cuts.wrapping_add(1);
     c.yfov = k.yfov;
     (c.target, c.yaw, c.pitch, c.dist) = (k.target, k.yaw, k.pitch, k.dist);
     c.pivot = k.room.map_or(c.centre, |r| r.min + 0.5 * r.size);
@@ -1129,6 +1132,7 @@ fn reset_camera(c: &mut Controls, cfg: &ViewerConfig) {
     let k = orbit_of(cfg.camera);
     c.fly = false;
     (c.turning, c.moving) = (Vec2::ZERO, Vec3::ZERO);
+    c.cuts = c.cuts.wrapping_add(1);
     c.yfov = k.yfov;
     c.pivot = k.room.map_or(c.centre, |r| r.min + 0.5 * r.size);
     c.target = k.target;
@@ -1475,6 +1479,7 @@ impl Controls {
             turning: Vec2::ZERO,
             moving: Vec3::ZERO,
             drag: None,
+            cuts: 0,
             last_time: 0.0,
             start: true,
         }
@@ -1883,6 +1888,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.flare_fireflies = c.flare_fireflies;
     f.taa = c.taa;
     f.motion_blur = c.motion_blur;
+    f.cuts = c.cuts;
     f.taa_show = c.taa_show;
     f.paint = crate::scenes::gltf_scene::rainbow_wall().filter(|_| c.rainbow()).map(|id| {
         let hue = rainbow(time_ms / 1e3 / RAINBOW_S);

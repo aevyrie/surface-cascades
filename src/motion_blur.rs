@@ -5,8 +5,8 @@
 //!
 //! It runs on the resolved image: TAA (taa.rs) then writes that untonemapped to `scene`, and the last pass here writes
 //! the output texture. Its motion is TAA's: the camera's from the samples' distances, movers' and skinned bodies' from
-//! the raster G-buffer. In a frame where neither the camera nor anything else moves it doesn't run, and TAA writes the
-//! output itself.
+//! the raster G-buffer. In a frame where neither the camera nor anything else moves, and in the first one after a camera
+//! cut (`FrameState::cuts`), it doesn't run, and TAA writes the output itself.
 
 use crate::gpu_util::*;
 use bevy::math::UVec2;
@@ -90,8 +90,8 @@ pub struct MotionBlur {
     sampler: wgpu::Sampler,
     inputs: Option<Inputs>,
     target: Option<Target>,
-    /// the last frame's camera (BlurU::cam)
-    prev: Option<[[f32; 4]; 4]>,
+    /// the last frame's camera (BlurU::cam) and its FrameState::cuts
+    prev: Option<([[f32; 4]; 4], u32)>,
     /// blur this frame
     active: bool,
     rd: usize,
@@ -245,8 +245,8 @@ impl MotionBlur {
             return;
         };
         let cam = camera(f);
-        let prev = self.prev.replace(cam).unwrap_or(cam);
-        self.active = prev != cam || moves;
+        let (prev, cuts) = self.prev.replace((cam, f.cuts)).unwrap_or((cam, f.cuts));
+        self.active = cuts == f.cuts && (prev != cam || moves);
         if !self.active {
             return;
         }
@@ -267,9 +267,9 @@ impl MotionBlur {
         self.rd ^= 1;
     }
 
-    /// Whether the camera moved since the last frame that `prepare` saw.
-    pub fn turned(&self, f: &crate::state::FrameState) -> bool {
-        self.prev.is_some_and(|p| p != camera(f))
+    /// Whether `prepare` will blur this frame's image, given `moves`: nothing moved across a camera cut.
+    pub fn blurs(&self, f: &crate::state::FrameState, moves: bool) -> bool {
+        self.prev.map_or(moves, |(p, cuts)| cuts == f.cuts && (moves || p != camera(f)))
     }
 
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut crate::perf::GpuTimer) {
