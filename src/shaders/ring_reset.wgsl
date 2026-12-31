@@ -3,7 +3,7 @@
 // written with its cell (rings.rs start_light). y: its first texel in the radiance, its
 // map's log2(side) from bit 28, 0 for a map without seam codes) its contribution stamps are zeroed, and, unless it took
 // back its cell, its light visibility words (its shadow factors are the old position's) and its texels' seam codes (cascade.wgsl: traced
-// from the old position) and the stamp of its light's last change (cascade.wgsl has_light). A slot taken back keeps them: they
+// from the old position) and the stamp of its light's last change, and it waits for its first update (cascade.wgsl has_light). A slot taken back keeps them: they
 // are its probe's, and light_vis.wgsl leaves free slots' words untouched. VIS_WORDS is prepended by solver.rs.
 // A slot with a new probe and no light yet is marked so (alpha 2: no probe to any lookup) until its first update, which
 // traces all of it, lets it arrive (lookup.wgsl probe_mark). One that has light arrives now (probe_in), but those marked
@@ -21,7 +21,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: 
   if (i >= ru.n) { return; }
   let g = i32(list[i].x & 0x3fffffffu); let keep = (list[i].x >> 31u) != 0u;
   for (var j = 0; j < 2; j++) { need[4 * g + j] = 0u; }
-  if (!keep) { need[4 * g + 2] = 0u; }   // (its light's last change: cascade.wgsl has_light)
+  if (!keep) { need[4 * g + 2] = 0u; need[4 * g + 3] = 1u; }   // (it has no light of its own yet: cascade.wgsl has_light)
   let lit = keep || ((list[i].x >> 30u) & 1u) != 0u;
   if (!lit) { irr[5 * g].w = bitcast<u32>(2.); } else if (bitcast<f32>(irr[5 * g].w) <= .5) { irr[5 * g].w = bitcast<u32>(-ru.now); }
   if (keep) { return; }

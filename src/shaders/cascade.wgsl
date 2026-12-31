@@ -185,7 +185,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   }
   workgroupBarrier();
   let x = b * 64u + li; let o = disp.d.z + x * SCR_WORDS;
-  if (!t.ok || (claim && w_run[li / span] == 0u) || (g_watch && no_parents(t))) { atomicStore(&work[o + 3u], 0u); return; }
+  if (!t.ok || (claim && w_run[li / span] == 0u) || (g_watch && (no_parents(t) || (!t.fresh && !has_light(lvx.a[casc.lv].z + i32(t.k)))))) { atomicStore(&work[o + 3u], 0u); return; }
   find(t, o, x);
 }
 
@@ -196,9 +196,9 @@ fn no_parents(t: Tx) -> bool {
   let g = lvx.a[casc.lv].z + i32(t.k);
   return all(c_par[g].w[0] <= vec4f(0.)) && all(c_par[g].w[1] <= vec4f(0.));
 }
-// Whether probe g holds radiance of its own: an update since its slot took it in stamped it (a slot that takes its probe back keeps
-// the stamp). The light a probe starts with (light.rs) is irradiance alone, for hits to read, and nothing to merge.
-fn has_light(g: i32) -> bool { return !g_watch || g_need[4 * g + 2] != 0u; }
+// Whether probe g holds radiance of its own: it has run since its slot took it in (ring_reset.wgsl; a slot that takes its probe back
+// keeps its light). The light a probe starts with (light.rs) is irradiance alone, for hits to read, and nothing to merge.
+fn has_light(g: i32) -> bool { return g_need[4 * g + 3] == 0u; }
 
 // The merged parents' radiance along texel t's direction: per parent its texels' weighted mean, the blocked ones black
 // (their occluder is in the texel's hit), over the parents that have light and hold radiance along it. w: 0 where there are none.
@@ -273,6 +273,7 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
   // stamp (its other texels were not traced); changed, or reading changed probes, it queues its slice the same way, so
   // the texels a moving object reached trace again within the deadline, their hits shaded by the irradiance the move
   // fed since (the moving object's light in their second bounce).
+  if (t.ok && li % unit == 0u && !has_light(i32(u32(A.z) + t.k))) { g_need[4u * (u32(A.z) + t.k) + 3u] = 0u; }
   if (t.ok && li % unit == 0u && frame.lod2.w > 0.) {
     let g = u32(A.z) + t.k;   // global probe index
     let gk = 4u * g;
@@ -294,7 +295,6 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
       changed = true; w_c[slot] = select(0u, g + 1u, g_need[gk + 2u] != st); g_need[gk + 2u] = st;
       if (!part) { g_need[gu + 3u] = lu; }
     }
-    if (g_need[gk + 2u] == 0u) { g_need[gk + 2u] = 1u; }   // (it has run, though it found what it held: has_light; frames count from 2, lod.rs)
     let cr = atomicLoad(&w_acc[slot * 3u + 2u]);
     let T = st + LATENCY - (gs + st) % LATENCY;
     if ((changed || cr > 0u) && g_need[gu + 1u] != T) { w_q[slot] = gs + 1u; }
