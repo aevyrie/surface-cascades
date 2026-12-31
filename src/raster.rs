@@ -564,6 +564,8 @@ pub struct RasterPass {
     /// this frame's matrices, then the last one's
     joints: wgpu::Buffer,
     last_joints: Vec<[f32; 16]>,
+    /// the joints' world transforms they are of (SceneTime::joints)
+    last_pose: Vec<bevy::math::Mat4>,
     /// the last frame's uniforms
     last: Option<RasterU>,
     skin_pipe: Option<Pipe<wgpu::RenderPipeline>>,
@@ -798,6 +800,7 @@ impl RasterPass {
             skin_n: sk.idx.len() as u32,
             joints,
             last_joints: vec![],
+            last_pose: vec![],
             last: None,
             skin_pipe,
         }
@@ -811,6 +814,7 @@ impl RasterPass {
             uploads.write_buffer(&self.joints, 0, bytemuck::cast_slice(&a));
             uploads.write_buffer(&self.joints, self.joints.size() / 2, bytemuck::cast_slice(last));
             self.last_joints = a;
+            self.last_pose.clone_from(&t.joints);
         }
     }
 
@@ -826,6 +830,11 @@ impl RasterPass {
             }
         }
         mv
+    }
+
+    /// Whether a mover or a skinned mesh moves between the last frame drawn and time t.
+    pub fn moves(&self, t: &SceneTime) -> bool {
+        self.last.is_some_and(|l| l.mv != self.mover_rows(t)) || self.skin_n > 0 && self.last_pose != t.joints
     }
 
     /// This frame's uniforms, with the last frame's camera and poses (its own in the first frame). A mover that was off

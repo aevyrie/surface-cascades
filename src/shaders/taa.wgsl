@@ -24,7 +24,7 @@ struct TaaU {
   keep: u32,         // 1: something reads the resolved radiance (`hdr`) this frame
   moves: u32,        // 1: the raster G-buffer was drawn this frame, so `motion` is of it
   show: u32,         // 1: colour the image by what became of the history: green blended, red none, blue off the image
-  _p1: u32,
+  linear: u32,       // 1: `out_tex` is the motion blur's input (motion_blur.wgsl), which tonemaps the image
 }
 @group(0) @binding(0) var<uniform> tu: TaaU;
 @group(0) @binding(1) var raw: texture_2d<f32>;                      // view pass output: jittered samples, w = depth
@@ -139,7 +139,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var c = reverse_tonemap(color);
   if (tu.show != 0u) { c *= kind; }
   if (tu.keep != 0u) { hdr[gid.y * u32(tu.res.x) + gid.x] = vec4f(c, depth); }
-  textureStore(out_tex, ip, vec4f(display(c), 1.));
+  if (tu.linear == 0u) { c = display(c); }
+  textureStore(out_tex, ip, vec4f(c, 1.));
 }
 
 // TAA off: the samples are the image

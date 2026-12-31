@@ -7,6 +7,8 @@
 //! Motion vectors: the camera's come from the samples' depths, those of movers and skinned bodies from the raster
 //! G-buffer (raster.rs).
 //!
+//! With motion blur in the frame (motion_blur.rs), the resolved image goes to that untonemapped, instead of to the output.
+//!
 //! The lens glare (flare.rs) is computed from the samples before this pass, which adds it to them
 //! (`1 - k` of a sample's light plus `k` times the glare), so the glare is resolved with the image.
 
@@ -47,13 +49,21 @@ struct TaaU {
     moves: u32,
     /// 1: the image shows what became of the history
     show: u32,
-    _p: u32,
+    /// 1: the image is written untonemapped, for the motion blur
+    linear: u32,
 }
 
 struct Target {
     res: UVec2,
-    /// by which of the two history textures is read (the other is written)
+    raw: wgpu::TextureView,
+    hdr: wgpu::Buffer,
+    glare: wgpu::TextureView,
+    motion: wgpu::TextureView,
+    hist: [wgpu::TextureView; 2],
+    /// writing the output, by which of the two history textures is read (the other is written)
     bg: [wgpu::BindGroup; 2],
+    /// writing the motion blur's input
+    bg_blur: Option<[wgpu::BindGroup; 2]>,
 }
 
 pub struct Taa {
@@ -67,6 +77,8 @@ pub struct Taa {
     active: bool,
     /// something reads hdr this frame
     keep: bool,
+    /// the image goes to the motion blur this frame
+    blur: bool,
     /// the camera (as TaaU::cam) and settings (resolution, primary mode) of the last resolved frame
     prev: Option<([[f32; 4]; 4], (UVec2, u32))>,
     rd: usize,
@@ -110,7 +122,7 @@ impl Taa {
         // (only with TAA off)
         let copy = lazy_compute_pipeline(device, "taa copy", source, "copy_main", &[&layout]);
         let u = uniform_init(device, "taa u", &TaaU::zeroed());
-        Self { layout, pipe, copy, u, sampler, target: None, active: false, keep: false, prev: None, rd: 0 }
+        Self { layout, pipe, copy, u, sampler, target: None, active: false, keep: false, blur: false, prev: None, rd: 0 }
     }
 
     /// `raw`: the view pass's samples; `hdr`: the resolved image; `out`: the tonemapped output texture; `glare`: the
@@ -118,7 +130,16 @@ impl Taa {
     #[allow(clippy::too_many_arguments)]
     pub fn set_target(&mut self, device: &wgpu::Device, raw: &wgpu::TextureView, hdr: &wgpu::Buffer, out: &wgpu::TextureView, glare: &wgpu::TextureView, motion: &wgpu::TextureView, res: UVec2) {
         let hist = [half_texture(device, "taa history a", res), half_texture(device, "taa history b", res)];
-        let bg = [0, 1].map(|rd| {
+        let (raw, hdr, glare, motion) = (raw.clone(), hdr.clone(), glare.clone(), motion.clone());
+        let bg = self.bind(device, &raw, &hdr, &glare, &motion, &hist, out);
+        self.prev = None;
+        self.target = Some(Target { res, raw, hdr, glare, motion, hist, bg, bg_blur: None });
+    }
+
+    /// `out` is where the image goes: the output, or the motion blur's input.
+    #[allow(clippy::too_many_arguments)]
+    fn bind(&self, device: &wgpu::Device, raw: &wgpu::TextureView, hdr: &wgpu::Buffer, glare: &wgpu::TextureView, motion: &wgpu::TextureView, hist: &[wgpu::TextureView; 2], out: &wgpu::TextureView) -> [wgpu::BindGroup; 2] {
+        [0, 1].map(|rd| {
             bind_group(
                 device,
                 "taa",
@@ -135,16 +156,26 @@ impl Taa {
                     wgpu::BindingResource::TextureView(motion),
                 ],
             )
-        });
-        self.prev = None;
-        self.target = Some(Target { res, bg });
+        })
+    }
+
+    /// The motion blur's input (motion_blur.rs `fit`), None while it is off.
+    pub fn set_blur(&mut self, device: &wgpu::Device, scene: Option<&wgpu::TextureView>) {
+        let Some(t) = &self.target else { return };
+        if scene.is_some() == t.bg_blur.is_some() {
+            return;
+        }
+        let bg = scene.map(|s| self.bind(device, &t.raw, &t.hdr, &t.glare, &t.motion, &t.hist, s));
+        self.target.as_mut().unwrap().bg_blur = bg;
     }
 
     /// This frame's sample offset (zero when TAA doesn't resolve it) after writing the resolve's uniform.
     /// `active`: TAA on for this frame's image (the shaded view, not a debug view). `glare`: the lens glare's share of
-    /// the light this frame (flare.rs prepare). `keep`: something reads the resolved radiance (hdr) this frame.
-    pub fn prepare(&mut self, uploads: &mut crate::gpu_util::Uploads, f: &crate::state::FrameState, frame_no: u32, active: bool, glare: f32, keep: bool) -> Vec2 {
-        (self.active, self.keep) = (active, keep);
+    /// the light this frame (flare.rs prepare). `keep`: something reads the resolved radiance (hdr) this frame. `blur`:
+    /// the image goes to the motion blur (`set_blur`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(&mut self, uploads: &mut crate::gpu_util::Uploads, f: &crate::state::FrameState, frame_no: u32, active: bool, glare: f32, keep: bool, blur: bool) -> Vec2 {
+        (self.active, self.keep, self.blur) = (active, keep, active && blur);
         let Some(t) = &self.target else { return Vec2::ZERO };
         if !active {
             self.prev = None;
@@ -170,7 +201,7 @@ impl Taa {
             keep: keep as u32,
             moves: (f.primary == 2) as u32,
             show: f.taa_show as u32,
-            _p: 0,
+            linear: self.blur as u32,
         };
         uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&u));
         self.rd ^= 1;
@@ -192,7 +223,7 @@ impl Taa {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(label) });
         pass.set_pipeline(&pipe);
         // (prepare has flipped rd for the next frame)
-        pass.set_bind_group(0, &t.bg[self.rd ^ 1], &[]);
+        pass.set_bind_group(0, &t.bg_blur.as_ref().filter(|_| self.blur).unwrap_or(&t.bg)[self.rd ^ 1], &[]);
         pass.dispatch_workgroups(t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1);
     }
 }

@@ -172,6 +172,7 @@ pub struct ViewPasses {
     flare: crate::flare::Flare,
     /// temporal antialiasing of the view pass's samples
     taa: crate::taa::Taa,
+    motion_blur: crate::motion_blur::MotionBlur,
     /// `--vskip count`: the output holds raw shadow-march counters, which the glare pass would overwrite
     sh_count: bool,
     time_dep: bool,
@@ -267,7 +268,7 @@ impl ViewPasses {
             let sub = std::env::var("VIEW_AB").ok().map(|s| s.split("&&&").map(|p| { let (a, b) = p.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) }).collect::<Vec<_>>());
             let wb = wg("VIEW_WG_B");
             (sub.is_some() || wb.is_some() || std::env::var("VIEW_SHADOW_B").is_ok()).then(|| (sub.unwrap_or_default(), wb.or(wg("VIEW_WG")).unwrap_or((8, 8))))
-        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, frame_no: 0, raster, reference: None, ref_init, time_dep, flare: crate::flare::Flare::new(device), taa: crate::taa::Taa::new(device), sh_count: vskip & 256 != 0 }
+        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, frame_no: 0, raster, reference: None, ref_init, time_dep, flare: crate::flare::Flare::new(device), taa: crate::taa::Taa::new(device), motion_blur: crate::motion_blur::MotionBlur::new(device), sh_count: vskip & 256 != 0 }
     }
 
     /// Build the reference (its BVH over every triangle, its buffers) if this frame is the first to show one of its views.
@@ -298,6 +299,9 @@ impl ViewPasses {
     /// Compile (once) and select the view pipeline for this frame's debug view and primary mode.
     pub fn select_pipeline(&mut self, device: &wgpu::Device, solver: &Solver, f: &FrameState) {
         self.view_key = (f.debug, f.primary, refl_key(f.refl));
+        if f.taa && f.motion_blur {
+            self.motion_blur.ready();
+        }
         self.view_b = self.view_ab.is_some() && self.frame_no % 2 == 1;
         for b in [false, true] {
             if b && self.view_ab.is_none() {
@@ -357,7 +361,7 @@ impl ViewPasses {
         }
     }
 
-    pub fn prepare(&mut self, queue: &wgpu::Queue, uploads: &mut crate::gpu_util::Uploads, f: &FrameState, perf: &crate::perf::SharedPerf) {
+    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, uploads: &mut crate::gpu_util::Uploads, f: &FrameState, perf: &crate::perf::SharedPerf) {
         if let Some(r) = &mut self.reference {
             r.prepare(queue, f, self.time_dep, perf);
         }
@@ -371,7 +375,12 @@ impl ViewPasses {
         // who reads the resolved radiance: the reference views, the probe overlay's depth test, the glare's composite
         let keep = crate::reference::shown(f) || f.probes >= 0 || !taa && glare_on;
         let glare = self.flare.prepare(uploads, glare_on, f.flare_i, f.flare_blades, f.flare_fireflies, f.expo, !taa);
-        let jit = self.taa.prepare(uploads, f, self.frame_no, taa, glare, keep);
+        // motion blur: of the image TAA resolves, in frames where something moves (the reference views stay as they are)
+        let blur = taa && f.motion_blur && f.view == 0 && self.motion_blur.ready();
+        self.taa.set_blur(device, self.motion_blur.fit(device, blur));
+        let moves = f.primary == 2 && self.raster.as_ref().is_some_and(|r| r.moves(&f.scene_time()));
+        let jit = self.taa.prepare(uploads, f, self.frame_no, taa, glare, keep, blur && (moves || self.motion_blur.turned(f)));
+        self.motion_blur.prepare(uploads, f, blur, moves, jit);
         let u = ViewU {
             near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), 0],
             near_dist: { let (s, g) = near_grid(f.res, f.near_points); [f.near_dist, s, g[0] as f32, g[1] as f32] },
@@ -585,6 +594,7 @@ impl ViewPasses {
         }
         self.flare.set_target(device, &raw, &hdr, view, res);
         self.taa.set_target(device, &raw, &hdr, view, self.flare.glare().expect("flare target"), &gbuf.views[3], res);
+        self.motion_blur.set_target(&raw, &gbuf.views[3], view, res);
         self.target = Some(Target { id, res, bg_view, bg_overlay, bg_ov_mover, bg_edge, edges, edge_args, bg_trace, bg_near_hits, bg_lobe_hits, hits, lists, gbuf, _hdr: hdr });
     }
 
@@ -709,6 +719,7 @@ impl ViewPasses {
         // lens glare from the samples, before TAA, which adds it (with TAA off, the glare's composite does)
         self.flare.encode(enc, timer);
         self.taa.encode(enc, timer);
+        self.motion_blur.encode(enc, timer);
         self.flare.encode_composite(enc, timer);
         if let Some(r) = &mut self.reference {
             r.encode(enc, timer, &solver.g0);
@@ -775,6 +786,9 @@ pub struct Controls {
     pub taa: bool,
     /// draw at the screen's own pixels (fullRes); off: at the page's (CSS) pixels, which a dense screen shows enlarged
     pub full_res: bool,
+    /// motion blur, of the image that TAA resolves (`motionBlur`); off by default in scripted runs: the references
+    /// they are compared with have none
+    pub motion_blur: bool,
     /// shows what it did with each pixel's history (`taaShow`)
     pub taa_show: bool,
     /// the zoo's room 2.1: the LED wall that shows every hue in turn, once in RAINBOW_S, to show how fast the bounced
@@ -930,7 +944,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, lit:
         "rooms": crate::scenes::camera_presets().iter().map(|r| r.0).collect::<Vec<_>>(),
         "controls": {
             "temporal": c.temporal, "bounce": c.bounce, "light": c.light_on,
-            "direct": c.direct, "skip": SKIP.iter().enumerate().filter(|(i, _)| c.skip >> i & 1 != 0).map(|(_, n)| *n).collect::<Vec<_>>().join("."), "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "taaShow": c.taa_show, "rainbow": c.rainbow(), "fullRes": c.full_res, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_points).map_or("", |q| q.0), "history": c.history,
+            "direct": c.direct, "skip": SKIP.iter().enumerate().filter(|(i, _)| c.skip >> i & 1 != 0).map(|(_, n)| *n).collect::<Vec<_>>().join("."), "gi": c.gi, "textures": c.textures, "refl": REFL_STEPS[c.refl as usize], "expo": c.expo, "taaShow": c.taa_show, "rainbow": c.rainbow(), "fullRes": c.full_res, "flare": c.flare, "flareI": c.flare_i, "flareBlades": c.flare_blades, "flareFireflies": c.flare_fireflies, "taa": c.taa, "motionBlur": c.motion_blur, "near": c.near, "nearRays": c.near_rays, "contactDetail": CONTACT_DETAIL.iter().find(|q| q.1 == c.near_points).map_or("", |q| q.0), "history": c.history,
             "primary": if c.primary_sdf { "sdf" } else { "exact" }, "lod": c.lod, "lodPx": c.lod_px, "lodVis": c.lod_vis,
             "lodHit": if c.lod_hit_c0 { "c0" } else { "lod" }, "movers": c.movers,
             "clipMB": c.clip_mb.map_or("auto".into(), |x| x.to_string()),
@@ -975,6 +989,7 @@ pub fn apply_setting(c: &mut Controls, cfg: &ViewerConfig, key: &str, v: &str) -
         "flareBlades" | "flare-blades" => match u() { Some(x) => c.flare_blades = x.min(16), None => return false },
         "flareFireflies" | "flare-fireflies" => c.flare_fireflies = b(),
         "taa" => c.taa = b(),
+        "motionBlur" | "motion-blur" => c.motion_blur = b(),
         "fullRes" | "full-res" => c.full_res = b(),
         "taaShow" | "taa-show" => c.taa_show = b(),
         "rainbow" => c.rainbow = Some(b()),
@@ -1380,7 +1395,7 @@ impl Controls {
     /// A frame's settings that choose the view's pipelines (ViewPasses::select_pipeline).
     #[cfg(target_arch = "wasm32")]
     pub fn frame_key(&self, cfg: &ViewerConfig) -> FrameState {
-        FrameState { debug: self.debug, refl: self.refl, primary: self.primary(cfg), ..Default::default() }
+        FrameState { debug: self.debug, refl: self.refl, primary: self.primary(cfg), taa: self.taa, motion_blur: self.motion_blur, ..Default::default() }
     }
 
     /// A scene's initial controls: its camera and exposure, with the command line's overrides.
@@ -1412,6 +1427,7 @@ impl Controls {
             flare_blades: 3,
             flare_fireflies: false,
             taa: true,
+            motion_blur: !crate::render::HEADLESS.load(std::sync::atomic::Ordering::Relaxed),
             full_res: false,
             taa_show: false,
             rainbow: None,
@@ -1866,6 +1882,7 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.flare_blades = c.flare_blades;
     f.flare_fireflies = c.flare_fireflies;
     f.taa = c.taa;
+    f.motion_blur = c.motion_blur;
     f.taa_show = c.taa_show;
     f.paint = crate::scenes::gltf_scene::rainbow_wall().filter(|_| c.rainbow()).map(|id| {
         let hue = rainbow(time_ms / 1e3 / RAINBOW_S);

@@ -36,6 +36,8 @@ pub struct FrameState {
     pub flare_fireflies: bool,
     /// temporal antialiasing (taa.rs)
     pub taa: bool,
+    /// motion blur (motion_blur.rs), of the image that TAA resolves
+    pub motion_blur: bool,
     /// what it did with each pixel's history, as colours (taa.wgsl)
     pub taa_show: bool,
     /// a material painted anew: its row in the scene's table, its albedo and the light it gives off (setting `rainbow`)

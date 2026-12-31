@@ -659,6 +659,16 @@ outside the image is dropped. The history holds half floats, each result rounded
 a pixel by less than half a step leaves it, so a still pixel can rest up to 33 steps (.016 of T's range near white)
 from its average.
 
+**Motion blur** (`motion_blur.rs`, `motion_blur.wgsl`; the reconstruction filter of Bevy's branch
+`motion-blur-reconstruction-filter`, after McGuire et al. 2012 and Guertin et al. 2014) runs on the resolved image, before
+its tonemap, in frames where the camera or an object moved; in the others TAA writes the output itself. Each pixel's
+motion is TAA's, both parts, of the pixel's own surface; the shutter is open for half a frame, centred on it, and a blur
+reaches at most 5% of the image's width to each side. The motion of the last frames bends the path of what turns. The
+fastest motion of each 16×16 tile is spread over the tiles its blur reaches, twice: the second time for motions across
+the first. At half resolution each pixel then gathers along the fastest motion nearby and along its own, weighting each
+sample by whether its path crosses the pixel and by which of the two is in front; the result is averaged along the blur
+and laid over the full image, whose still pixels keep their detail. The sample pattern is the same in every frame.
+
 TAA is antialiasing only. The GI estimate feeds it already denoised and fixed in time: probes are per-pixel
 noise-free, and the near field is traced in fixed patterns, with its own reprojected
 history and clip (E6). Debug views show the samples without TAA.

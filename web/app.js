@@ -98,7 +98,7 @@ const init = () => ready ??= (async () => {
   wasm = g;
 })();
 // The parameters that leave the recorded pipelines the ones a scene needs, whatever their value: its own and the panel's settings.
-const SAME = new Set(('scene ui cam room textures fullRes gi direct skip bounce light expo flare flareI flareBlades flareFireflies taa lod lodPx '
+const SAME = new Set(('scene ui cam room textures fullRes gi direct skip bounce light expo flare flareI flareBlades flareFireflies taa motionBlur lod lodPx '
   + 'lodHit shadowQuality contactDetail giQuality history temporal near nearRays movers freezeCascades freeze diff diffScale split '
   + 'probes probeAge hud clipMB rainbow').split(' '));
 // The others change the view's shaders (the slowest to compile: the recorded ones would only delay them) unless they are as recorded.
@@ -347,6 +347,7 @@ function buildControls(cat, st) {
     qualityRow();
     resRow();
     toggle('Temporal antialiasing', 'taa');
+    toggle('Motion blur', 'motionBlur', 'Moving things and camera turns blur along their path, as in a photo. Needs temporal antialiasing');
     toggle('Camera-relative LOD', 'lod');
     range('LOD footprint', 'lodPx', 2, 24, 0.5, v => v.toFixed(1) + ' px');
     choice('LOD hit bounce', 'lodHit', [['lod', 'Finest active level'], ['c0', 'Cascade 0 (stale far)']]);

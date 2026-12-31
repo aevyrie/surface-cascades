@@ -344,7 +344,7 @@ fn prepare_gi(
     if gi.have_image {
         let gi = &mut *gi;
         gi.view.select_pipeline(wdev, &gi.solver, &f);
-        gi.view.prepare(&queue, &mut gi.uploads, &f, &perf.0);
+        gi.view.prepare(wdev, &queue, &mut gi.uploads, &f, &perf.0);
         gi.timer.cpu("view uniforms", t_prepare.elapsed().as_secs_f64() * 1e3);
     }
 
