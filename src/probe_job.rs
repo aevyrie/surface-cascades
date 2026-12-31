@@ -362,7 +362,7 @@ impl State {
             r: o.r,
             lists,
             n_act: lod.grids.iter().map(|g| g.n_act as u32).collect(),
-            active: if o.track { (0..lod.grids.len()).map(|i| lod.active(i).to_vec()).collect() } else { vec![lod.census()] },
+            active: if o.track { (0..lod.grids.len()).map(|i| lod.active(i).to_vec()).collect() } else { vec![] },
             asked: Some(o.asked),
             ms: t0.elapsed().as_secs_f64() * 1e3,
             parts,

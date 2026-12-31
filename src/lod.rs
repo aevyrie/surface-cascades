@@ -1284,21 +1284,6 @@ impl Lod {
         LodWork { texels, work: used + near_work, wake, stamp, seg, sub, dirs: dir_seg, irr, near, near_irr, list }
     }
 
-    /// (diagnostic) per entry: active probes a pixel reads, only a hit reads, nothing reads; and texels per probe; then the sweep's turn
-    pub fn census(&self) -> Vec<u32> {
-        let mut v = vec![];
-        for g in &self.grids {
-            let mut c = [0u32; 3];
-            for &k in &g.act[..g.n_act] {
-                let s = g.seen[k as usize];
-                c[if s & 1 != 0 { 0 } else if s != 0 { 1 } else { 2 }] += 1;
-            }
-            v.extend([c[0], c[1], c[2], g.upl * g.ut]);
-        }
-        v.extend([self.sweep.n as u32 * DIRS + self.sweep.dir, self.frame, 0, 0]);
-        v
-    }
-
     pub fn reset(&mut self) {
         self.last_cam = None;
     }
