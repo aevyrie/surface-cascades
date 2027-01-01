@@ -15,7 +15,7 @@ use crate::probe_job::{Batch, Dst, Init, InitEntry, Order, Polled, PoolData, Run
 use bevy::math::Vec3;
 use crate::gpu_util::*;
 use crate::perf::GpuTimer;
-use crate::scenes::{Scene, MAX_LIGHTS, MAX_RECTS, N_SLOTS};
+use crate::scenes::Scene;
 use crate::sdf::SdfProvider;
 use crate::words::{Moves, WordMoves, Words};
 use bevy::prelude::Resource;
@@ -25,8 +25,8 @@ use bytemuck::{Pod, Zeroable};
 pub const COATS0: &str = "const COATS: bool = false;";
 
 /// The shader prelude every GI pass builds on: common + fields + scene_lib + the scene's WGSL + the SDF provider +
-/// mover_common + lookup (with the VIS_CACHE decision, the rect-light tier and the LIGHT_CUT override). It depends on
-/// the scene only through the scene's WGSL, which every glTF scene shares, its rect lights rounded up to 4, whether it
+/// mover_common + light_map + lookup (with the VIS_CACHE decision and the light slots). It depends on
+/// the scene only through the scene's WGSL, which every glTF scene shares, how many light slots it has, whether it
 /// has clear coats and, in the viewer's passes, whether the pixels' shadow marches read a mover's own field, so scenes
 /// alike in these share their pipelines; what differs between them is data (scene uniforms, Solver::static_lights in the
 /// frame uniform, fields.wgsl's SdfU).
@@ -37,8 +37,8 @@ pub struct Prelude {
     pub sdf: &'static str,
     /// the SDF provider's static distance never changes with the camera (SdfProvider::fixed)
     pub fixed: bool,
-    /// the scene's rect lights (Scene::rects)
-    pub rects: usize,
+    /// the lights' table's size (lights.rs Lamps::room), which sets the slots (scenes/mod.rs `slots`)
+    pub lights: usize,
     /// the clipmap holds the mesh movers (sdf_clip.wgsl clip_mv; not with `--sdf-movers direct`)
     pub movers_in_clip: bool,
     /// the clipmap's slots have their corners' records (sharp.rs)
@@ -92,20 +92,14 @@ impl Prelude {
         self.static_fixed() && std::env::var("SEAM_CACHE").map_or(true, |v| v != "0")
     }
     pub fn text(&self) -> String {
-        let s = [&*src("common.wgsl"), &src("entries.wgsl"), &src("fields.wgsl"), &src("scene_lib.wgsl"), self.scene, &src(self.sdf), &src("mover_common.wgsl"), &src("lookup.wgsl")].join("\n");
+        let s = [&*src("common.wgsl"), &src("entries.wgsl"), &src("fields.wgsl"), &src("scene_lib.wgsl"), self.scene, &src(self.sdf), &src("mover_common.wgsl"), &src("light_map.wgsl"), &src("lookup.wgsl")].join("\n");
         let s = s.replace("const MOVERS_IN_CLIP: bool = false;", &format!("const MOVERS_IN_CLIP: bool = {};", self.movers_in_clip));
         let s = s.replace("const SHARP: bool = false;", &format!("const SHARP: bool = {};", self.sharp));
         let s = s.replace(COATS0, &format!("const COATS: bool = {};", self.coats));
         let s = sky_consts(s, self.sky.as_ref());
         let s = s.replace("const VIS_CACHE: bool = true;", &format!("const VIS_CACHE: bool = {};", self.vis_cache()));
-        // the passes' per-slot arrays hold the scene's slots only (common.wgsl SCENE_RECTS): its rect lights rounded up to 4
-        let tier = (self.rects.div_ceil(4) * 4).clamp(4, MAX_RECTS);
-        let s = s.replace("const SCENE_RECTS: u32 = MAX_RECTS;", &format!("const SCENE_RECTS: u32 = {tier}u;"));
-        // LIGHT_CUT=x overrides the negligible-light cutoff (lookup.wgsl; 0 = every light, A/B)
-        match std::env::var("LIGHT_CUT").ok().and_then(|v| v.parse::<f32>().ok()) {
-            Some(c) => s.replace("const LIGHT_CUT: f32 = .004;", &format!("const LIGHT_CUT: f32 = {c:?};")),
-            None => s,
-        }
+        // the passes' per-slot arrays hold the scene's slots only (common.wgsl S_SLOTS)
+        s.replace("const S_SLOTS: u32 = N_SLOTS;", &format!("const S_SLOTS: u32 = {}u;", crate::scenes::slots(self.lights)))
     }
     /// The viewer passes' prelude: `text` with the mover probes' lookup, and the pixels' shadow marches reading the thin
     /// movers' own fields (sdf_clip.wgsl MOVER_FINE).
@@ -131,14 +125,14 @@ pub fn sky_consts(s: String, sky: Option<&crate::sky::SkyMap>) -> String {
     }
 }
 
-/// words per probe for the light visibility cache (common.wgsl VIS_WORDS): 4 stamps, the light slots' factors, the
-/// static-only bits, the bits of the static-only factors kept and those factors, the direct light from them (2)
-pub(crate) const VIS_WORDS: i32 = 8 + 2 * crate::scenes::SLOT_WORDS as i32;
+/// words per probe for the light visibility cache (common.wgsl VIS_WORDS) with that many light slots: 4 stamps, their
+/// factors, the static-only bits, the bits of the static-only factors kept and those factors, the direct light from them (2),
+/// and which lights the slots stand for (light_map.wgsl)
+pub(crate) const fn vis_words(slots: usize) -> i32 {
+    (4 + (slots + 1) / 4 + 2 + (slots + 1) / 4 + 2 + 1 + (slots + 1) / 2) as i32
+}
 /// words for the movers' read stamps (common.wgsl mv_mark_at): 2 per mover
 pub(crate) const MV_MARK_WORDS: i32 = 2 * crate::movers::MAXM as i32;
-/// a light is dynamic while it moved within this many frames: probes cache its direct light apart from the static
-/// lights', refreshed every frame (light_vis.wgsl)
-const DYN_HOLD: u32 = 8;
 
 /// Description of one cascade, also shown in the HUD table.
 #[derive(Clone, Debug)]
@@ -226,7 +220,7 @@ pub fn cascade_info(scene: &Scene, rings: &crate::rings::RingSet) -> Vec<Cascade
 }
 
 pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet, movers: crate::movers::MoverInit) -> SolverInit {
-    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, fixed: sdf.fixed, rects: scene.rects, movers_in_clip: sdf.fields.as_ref().and_then(|f| f.clip.as_ref()).is_some_and(|c| c.movers_in_clip), mover_fine: sdf.fields.as_ref().is_some_and(|f| f.movers.iter().any(|m| m.fine)), coats: sdf.mesh_mats.iter().any(crate::mesh::MeshMaterial::coated), sharp: sdf.fields.as_ref().and_then(|f| f.clip.as_ref()).is_some_and(|c| c.sharp), sky: scene.sky };
+    let prelude = Prelude { scene: scene.wgsl, sdf: sdf.wgsl, fixed: sdf.fixed, lights: crate::lights::Lamps::room(scene), movers_in_clip: sdf.fields.as_ref().and_then(|f| f.clip.as_ref()).is_some_and(|c| c.movers_in_clip), mover_fine: sdf.fields.as_ref().is_some_and(|f| f.movers.iter().any(|m| m.fine)), coats: sdf.mesh_mats.iter().any(crate::mesh::MeshMaterial::coated), sharp: sdf.fields.as_ref().and_then(|f| f.clip.as_ref()).is_some_and(|c| c.sharp), sky: scene.sky };
     SolverInit {
         prelude,
         info: cascade_info(scene, &rings),
@@ -263,8 +257,10 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet,
 
 /// Bytes of the storage bindings whose size follows the probe rings' slots and windows (Solver::new): radiance (rgba16f,
 /// r² texels per slot), the near-field tiles (every slot above level 0) and the need stamps with the cell index
-/// (common.wgsl g_need). Each must fit one storage binding of the device (main.rs sizes the rings to it).
-pub fn ring_binding_bytes(rings: &crate::rings::RingSet) -> [(&'static str, u64); 3] {
+/// and the lights' lists (common.wgsl g_need). Each must fit one storage binding of the device (main.rs sizes the rings to it).
+/// The last holds the lists of that many lights too (lights.rs Blocks).
+pub fn ring_binding_bytes(rings: &crate::rings::RingSet, lights: usize) -> [(&'static str, u64); 3] {
+    let slots = crate::scenes::slots(lights);
     let (mut rad, mut near, mut need) = (0u64, 0u64, MV_MARK_WORDS as u64);
     for (l, &n) in rings.slots.iter().enumerate() {
         let (n, r) = (n as u64, 4u32 << l);
@@ -272,9 +268,10 @@ pub fn ring_binding_bytes(rings: &crate::rings::RingSet) -> [(&'static str, u64)
         if l != 0 {
             near += n * 64 * 16;
         }
-        need += (4 + VIS_WORDS as u64) * n + 4 * n * crate::lod::units_per_probe(r) as u64;
+        need += (4 + vis_words(slots) as u64) * n + 4 * n * crate::lod::units_per_probe(r) as u64;
     }
     need += rings.entries.iter().map(|e| e.cells() as u64).sum::<u64>();
+    need += crate::lights::Blocks::new(&rings.entries.iter().map(|e| e.dims.to_array()).collect::<Vec<_>>(), rings.nls, lights, 0).words() as u64;
     [("probe radiance", rad), ("near field", near), ("probe need + cell index", 4 * need)]
 }
 
@@ -290,8 +287,8 @@ pub const MOVER_TEXELS: u64 = GI_QUALITY[0].1 as u64 / 16;
 pub const MAXST: usize = crate::rings::MAX_STACKS;
 
 /// common.wgsl `Levels` (binding 9): counts and bounds. Its layout is part of the reference tracer's cache key, so it
-/// keeps 8 level rows; only a[0] is read, as the probes with light visibility words (vis_at): (r, every mover probe, 0, every
-/// world probe).
+/// keeps 8 level rows; only a[0] is read, as the probes with light visibility words (vis_at): (r, every mover probe, the lights' table's
+/// size (light_map.wgsl), every world probe).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LevelsUniform {
@@ -671,19 +668,17 @@ pub struct Solver {
     irr_pipe: Pipe<wgpu::ComputePipeline>,
     /// light visibility cache (light_vis.wgsl), when the prelude has one
     vis: Option<VisPasses>,
-    /// frame number, and per light slot its last centre/radius (direction) and the frame that changed
+    /// frame number
     vis_frame: u32,
-    vis_last: [[f32; 12]; N_SLOTS],
-    vis_moved: [u32; N_SLOTS],
-    vis_dyn_since: [u32; N_SLOTS],
+    /// the lights as the GPU has them, and the pass that lists them for each block of the world
+    pub lamps: crate::lights::Lamps,
+    lists: crate::lights::ListPass,
     /// the frame the moving geometry last changed (light_vis.wgsl), the frame time it was last checked against, whether
     /// scene_dynamic reads the time, and whether motion goes untracked (MOVED_NOW=0: every frame counts as a change)
     vis_geo: u32,
     vis_time: f32,
     vis_dyn_time: bool,
     vis_untracked: bool,
-    /// the light slots the scene uses this frame (common.wgsl n_slots)
-    pub n_slots: u32,
     irr_bg: wgpu::BindGroup,
     pub movers: crate::movers::MoverGpu,
     /// per-mesh fields, mesh movers and clipmaps (group 0, bindings 15-17; binding 5 = clipmap in clipmap mode)
@@ -751,6 +746,7 @@ impl Solver {
         let ids = static_lights(&init.direct_ids, init.mesh_mats.len());
         let static_lights = ids.iter().any(|&l| l) as u32;
         let prelude = init.prelude.clone();
+        let slots = crate::scenes::slots(prelude.lights);
         let frame = uniform_init(device, "frame", &FrameUniform::zeroed());
         let g0_entries = [
             uniform_entry(0),
@@ -843,7 +839,7 @@ impl Solver {
         lx.st = [nls as i32, rings.stacks() as i32, n_base, 0];
         let max_bind = device.limits().max_storage_buffer_binding_size as u64;
         let mb = |t: i64| (t as f64 * 8.0 / 1048576.0 * 10.0).round() / 10.0;
-        let ring_bytes = ring_binding_bytes(&rings);
+        let ring_bytes = ring_binding_bytes(&rings, prelude.lights);
         println!(
             "probe memory: radiance {} MB, near field {} MB, need + cell index {} MB; radiance per level (MB): {:?}",
             mb(rad_base),
@@ -854,7 +850,7 @@ impl Solver {
         for (name, b) in ring_bytes {
             assert!(b <= max_bind, "{name} {} MB over one storage binding ({} MB)", mb(b as i64 / 8), mb(max_bind as i64 / 8));
         }
-        lu.a[0] = [init.info[0].r as i32, 0, 0, base];
+        lu.a[0] = [init.info[0].r as i32, 0, prelude.lights as i32, base];
         let n_total = base as u32;
         // mover cells (mover_lookup.wgsl) follow the level index in g_index, from lvl.num.z: one storage binding fewer
         let mover_cells_at = idx_off;
@@ -871,13 +867,19 @@ impl Solver {
         let n_mv = init.movers.as_ref().map_or(0, |m| m.probes());
         lu.a[0][1] = n_mv as i32;
         let vis_at = 4 * base + 4 * n_units as i32;
-        let need_len = vis_at + VIS_WORDS * (base + n_mv as i32) + MV_MARK_WORDS;
+        let need_len = vis_at + vis_words(slots) * (base + n_mv as i32) + MV_MARK_WORDS;
         lu.num = [nl as i32, base, mover_cells_at, need_len];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
         lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];
         // the lights' table in g_pn, after the materials: where it starts, and how many
         lu.bmin[3] = (2 * n_total as usize + 3 * init.mesh_mats.len()) as f32;
         lu.bmax[3] = init.lights.len() as f32;
+        // behind the cell index the lights' lists (light_map.wgsl): each entry's first record, and the world's
+        let blocks = crate::lights::Blocks::new(&rings.entries.iter().map(|e| e.dims.to_array()).collect::<Vec<_>>(), nls, prelude.lights, need_len as u32 + index_all.len() as u32);
+        lx.st[3] = blocks.at as i32;
+        for (e, &b) in blocks.first.iter().enumerate() {
+            lx.o[e][3] = b as i32;
+        }
         let levels_u = uniform_init(device, "levels", &lu);
         let entries_u = uniform_init(device, "level entries", &lx);
         // positions, normals, mesh materials in one buffer (common.wgsl g_pn)
@@ -887,6 +889,7 @@ impl Solver {
         let mats_at = pn_all.len() as u64;
         pn_all.extend(init.mesh_mats.iter().flat_map(|m| [0, 4, 8].map(|i| [m[i], m[i + 1], m[i + 2], m[i + 3]])));
         pn_all.extend_from_slice(init.lights.sent());
+        pn_all.resize(pn_all.len() + 4 * prelude.lights, [0.0; 4]);
         // mover probes follow in g_pn (local pos / normal) and g_irr (irradiance, every level): see movers.rs
         let mover_pn_at = pn_all.len() as u32;
         if let Some(m) = init.movers.as_ref() {
@@ -920,6 +923,7 @@ impl Solver {
             let mut v = vec![0u32; need_len as usize];
             v[..4 * n_total as usize].iter_mut().skip(3).step_by(4).for_each(|w| *w = 1);   // (cascade.wgsl has_light)
             v.extend(index_all.iter().map(|&k| k as u32));
+            v.resize(v.len() + blocks.words() as usize, 0);
             storage_init_usage(device, "probe need + cell index", &v, wgpu::BufferUsages::COPY_SRC)
         };
         // the marks, then the wake counters of the slot run in the frame copied (lod.rs apply_marks: wake demand), then
@@ -1110,12 +1114,14 @@ impl Solver {
         });
         let casc_pipe = [("cascade trace", "main"), ("cascade march", "march"), ("cascade resolve", "resolve"), ("cascade merge", "merge")].map(|(l, e)| compute_pipeline_entry(device, l, casc_src.clone(), e, &[&g0_layout, &casc_layout]));
         let p = prelude.clone();
+        let lists = crate::lights::ListPass::new(device, &blocks, &g0_layout, move || format!("{}\n{}", p.text(), src("light_lists.wgsl")));
+        let p = prelude.clone();
         let vis = prelude.vis_cache().then(|| {
             // the marches and the probes with work, written by the scan (VisArgs: per dispatch [workgroups, 1, 1, count,
             // mode, first word]), and the lists: 3 words per probe, then a march per probe and light
             let n = n_total + n_mv;
             let args = storage_init_usage(device, "light vis sizes", &vis_sizes(n), wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::UNIFORM);
-            let list = storage_zeroed(device, "light vis list", 4 * n as u64 * (3 + N_SLOTS as u64));
+            let list = storage_zeroed(device, "light vis list", 4 * n as u64 * (3 + slots as u64));
             let src = std::sync::Arc::new(move || format!("{}\n{}", p.text(), src("light_vis.wgsl")));
             let part = |at: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &args, offset: at, size: wgpu::BufferSize::new(256) });
             let ls = layout(device, "light vis scan", &[storage_entry(0, false), storage_entry(1, false)]);
@@ -1180,14 +1186,12 @@ impl Solver {
             irr_pipe,
             vis,
             vis_frame: 0,
-            vis_last: [[0.0; 12]; N_SLOTS],
-            vis_moved: [0; N_SLOTS],
-            vis_dyn_since: [0; N_SLOTS],
+            lamps: crate::lights::Lamps::new(init.prelude.lights),
+            lists,
             vis_geo: 0,
             vis_time: f32::NAN,
             vis_dyn_time: init.prelude.dynamic_animated(),
             vis_untracked: std::env::var("MOVED_NOW").is_ok_and(|v| v == "0"),
-            n_slots: 9,
             irr_bg,
             movers,
             fields,
@@ -1245,6 +1249,12 @@ impl Solver {
         self.lx.windows(&self.rings, self.place.eye().unwrap_or(view.eye));
         uploads.write_buffer(&self.entries_u, 0, bytemuck::bytes_of(&self.lx));
         self.cpu_ms.push(("rings", t0.elapsed().as_secs_f64() * 1e3));
+    }
+
+    /// The lists of the lights that reach each block of the world, as its windows and the lights are this frame: after
+    /// the passes that fill the field, before every pass that looks a light up.
+    pub fn encode_lights(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
+        self.lists.encode(enc, timer, &self.g0);
     }
 
     /// The probes' placement of this frame: after the passes that fill the field, before every pass that reads a probe.
@@ -1487,52 +1497,19 @@ impl Solver {
         }
     }
 
-    /// Frame number for the light visibility cache (common.wgsl Frame: sun_col.w = this frame), and the split of the lights
-    /// into static and dynamic (num_rects.y: the dynamic lights' bits; z, w: the frame since which a cached static or
-    /// dynamic shadow factor is current), and the frame the moving geometry last changed (static_lights.y),
-    /// and whether it changes other than as the mesh movers list (z).
-    pub fn vis_stamps(&mut self, u: &mut crate::gpu_util::FrameUniform) {
+    /// Brings the lamps' records to this frame's lights. Frame number for the light visibility cache (common.wgsl Frame:
+    /// sun_col.w = this frame), whether a light moves (num_rects.y), the frame since which a cached static or dynamic
+    /// shadow factor is current (z, w), the frame the moving geometry last changed (static_lights.y), and whether it
+    /// changes other than as the mesh movers list (z).
+    pub fn vis_stamps(&mut self, uploads: &mut crate::gpu_util::Uploads, u: &mut crate::gpu_util::FrameUniform, lights: &crate::scenes::Lights) {
         self.vis_frame += 1;
-        let mut cur = [[0.0f32; 12]; N_SLOTS];
-        for i in 0..(u.num_lights as usize).min(MAX_LIGHTS) {
-            cur[i][..4].copy_from_slice(&u.light_pos_r[i]);
-        }
-        let on = (u.sun_col[0] + u.sun_col[1] + u.sun_col[2] > 0.0) as u32 as f32;
-        cur[8][..5].copy_from_slice(&[u.sun_dir[0], u.sun_dir[1], u.sun_dir[2], on, u.sun_ext[0]]);
-        let nr = (u.num_rects[0] as usize).min(MAX_RECTS);
-        self.n_slots = 9 + nr as u32;
-        for i in 0..nr {
-            for j in 0..3 {
-                cur[9 + i][4 * j..4 * j + 3].copy_from_slice(&u.rects[4 * i + j][..3]);
-            }
-        }
         let f = self.vis_frame;
-        for i in 0..N_SLOTS {
-            if cur[i] != self.vis_last[i] {
-                if f - self.vis_moved[i] >= DYN_HOLD {
-                    self.vis_dyn_since[i] = f;
-                }
-                self.vis_last[i] = cur[i];
-                self.vis_moved[i] = f;
-            }
+        let at = self.mats_at + 3 * self.mats.len() as u64 + 4 * self.lights.len() as u64;
+        let (changed, stamps) = self.lamps.step(lights, f);
+        for (i, r) in changed {
+            uploads.write_buffer(&self.pn_buf, (at + 4 * i as u64) * 16, bytemuck::cast_slice(&r));
         }
-        // A cached sum is current once it postdates every change of its set of lights (a light turns dynamic when it
-        // moves, static DYN_HOLD frames after its last move) and every move of a light in it.
-        let (mut mask, mut since_s, mut since_d) = (0u32, 1u32, 1u32);
-        for i in 0..N_SLOTS {
-            let m = self.vis_moved[i];
-            if f - m < DYN_HOLD {
-                mask |= 1 << i;
-                since_s = since_s.max(self.vis_dyn_since[i]);
-                since_d = since_d.max(m);
-            } else {
-                since_s = since_s.max(m + DYN_HOLD);
-                since_d = since_d.max(m + DYN_HOLD);
-            }
-        }
-        u.num_rects[1] = mask;
-        u.num_rects[2] = since_s;
-        u.num_rects[3] = since_d;
+        u.num_rects[1..].copy_from_slice(&stamps);
         u.sun_col[3] = self.vis_frame as f32;
         // a mover moved, turned on or off (the fields' list, posed earlier this frame), or the time changed where
         // scene_dynamic reads it
@@ -1593,6 +1570,9 @@ impl Solver {
         else {
             return;
         };
+        if !self.lists.ready() {
+            return;
+        }
         let lod = match &self.plan {
             Plan::Lod { irr, .. } => Some(irr.1),
             Plan::Full { .. } => None,
@@ -1821,7 +1801,7 @@ mod tests {
     fn vis_cache_unless_the_static_sdf_is_animated() {
         let fixed = "fn scene_static(p: vec3f) -> vec2f { return sdf_baked(p); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
-        let p = |scene, sdf, fixed| Prelude { scene, sdf, fixed, rects: 0, movers_in_clip: false, mover_fine: false, coats: false, sharp: false, sky: None }.vis_cache();
+        let p = |scene, sdf, fixed| Prelude { scene, sdf, fixed, lights: 0, movers_in_clip: false, mover_fine: false, coats: false, sharp: false, sky: None }.vis_cache();
         assert!(p(fixed, "sdf_analytic.wgsl", true));
         assert!(!p(moving, "sdf_analytic.wgsl", true));
         assert!(p(fixed, "sdf_clip.wgsl", true));
@@ -1834,7 +1814,7 @@ mod tests {
     fn dynamic_sdf_reading_the_frame_counts_as_moving() {
         let still = "fn scene_static(p: vec3f) -> vec2f { return vec2f(frame.time, 0.); }\nfn scene_dynamic(p: vec3f) -> vec2f { return vec2f(1e9, -1.); }";
         let moving = "fn scene_static(p: vec3f) -> vec2f { return vec2f(1., 0.); }\nfn scene_dynamic(p: vec3f) -> vec2f { return vec2f(length(p - frame.params[0].xyz) - 1., 0.); }";
-        let p = |scene| Prelude { scene, sdf: "sdf_analytic.wgsl", fixed: true, rects: 0, movers_in_clip: false, mover_fine: false, coats: false, sharp: false, sky: None }.dynamic_animated();
+        let p = |scene| Prelude { scene, sdf: "sdf_analytic.wgsl", fixed: true, lights: 0, movers_in_clip: false, mover_fine: false, coats: false, sharp: false, sky: None }.dynamic_animated();
         assert!(!p(still));
         assert!(p(moving));
     }

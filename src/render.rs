@@ -411,7 +411,7 @@ fn prepare_gi(
         gi.painted = f.paint;
     }
     let mut u = frame_uniform(&gi.solver, &f);
-    gi.solver.vis_stamps(&mut u);
+    gi.solver.vis_stamps(&mut gi.uploads, &mut u, &f.scene.lights);
     gi.uploads.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&u));
     gi.frame = f;
     gi.timer.cpu("prepare", t_prepare.elapsed().as_secs_f64() * 1e3);
@@ -510,6 +510,7 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, queue: Res<RenderQueue
     gi.timer.frame_begin(enc, gi.frame.timed);
     gi.uploads.flush(device.wgpu_device(), &queue, enc);
     gi.solver.fields.encode(enc, &mut gi.timer);
+    gi.solver.encode_lights(enc, &mut gi.timer);
     if !gi.frame.freeze {
         gi.solver.encode_place(enc, &mut gi.timer);
         gi.solver.encode(enc, &mut gi.timer);

@@ -1,11 +1,11 @@
 //! Glowing balls shot from the camera (viewer.rs `Controls::shoot`), up to MAX_ORBS at a time. They fall, bounce off the
-//! scene's static distance field and are gone after LIFE seconds. In the frame each is one more sphere light (`Slots`), so
+//! scene's static distance field and are gone after LIFE seconds. In the frame each is one more sphere light (`light`), so
 //! what it lights and what throws shadows from it is as with the scene's own; `OrbPass` draws the balls themselves
 //! (shaders/orb.wgsl) into the view pass's samples, with their motion for TAA and the motion blur. Reflections don't show
 //! them, and they pass through each other and through moving objects.
 
 use crate::gpu_util::*;
-use crate::scenes::{SphereLight, MAX_LIGHTS};
+use crate::scenes::SphereLight;
 use crate::snapper::SdfFn;
 use bevy::math::{UVec2, Vec2, Vec3};
 use bytemuck::{Pod, Zeroable};
@@ -84,34 +84,14 @@ impl Orb {
 
     pub fn shown(&self) -> Shown {
         let r = RADIUS * ((LIFE - self.age) / FADE).clamp(0.0, 1.0);
-        Shown { id: self.id, light: SphereLight { pos: self.pos, r, col: self.col } }
+        Shown { id: self.id, light: SphereLight { r, ..SphereLight::new(self.pos, RADIUS, self.col) } }
     }
 }
 
-/// The balls among the frame's lights: each in a slot of its own while one is free, else for its whole flight in that of
-/// the light that gives least at the eye when it is shot.
-#[derive(Default)]
-pub struct Slots(Vec<(u32, usize)>);
-
-impl Slots {
-    pub fn light(&mut self, spheres: &mut Vec<SphereLight>, orbs: &Shot, eye: Vec3) {
-        let own = spheres.len().min(MAX_LIGHTS);
-        self.0.retain(|t| orbs.iter().flatten().any(|o| o.id == t.0));
-        // (a ball keeps the slot it took even once one is free: the light it stands for comes back when it is gone)
-        for o in orbs.iter().flatten() {
-            if let Some(t) = self.0.iter().find(|t| t.0 == o.id && t.1 < own) {
-                spheres[t.1] = o.light;
-            } else if spheres.len() < MAX_LIGHTS {
-                spheres.push(o.light);
-            } else {
-                let at_eye = |l: &SphereLight| l.col.dot(LUMA) * l.r * l.r / l.pos.distance_squared(eye).max(l.r * l.r).max(1e-6);
-                let free = (0..own).filter(|i| self.0.iter().all(|t| t.1 != *i));
-                if let Some(i) = free.min_by(|&a, &b| at_eye(&spheres[a]).total_cmp(&at_eye(&spheres[b]))) {
-                    self.0.push((o.id, i));
-                    spheres[i] = o.light;
-                }
-            }
-        }
+/// The balls among the frame's lights, each in the same place for its whole flight (the last MAX_ORBS shots at most fly).
+pub fn light(lights: &mut crate::scenes::Lights, orbs: &Shot) {
+    for o in orbs.iter().flatten() {
+        lights.shot[o.id as usize % MAX_ORBS] = Some(o.light);
     }
 }
 
@@ -282,23 +262,19 @@ mod tests {
 
     /// Each takes a free slot, or for its whole flight that of the light that gives least where it was shot; the lights
     /// come back when it is gone.
+    /// A ball keeps its place among the lights while others come and go, and its range as it shrinks.
     #[test]
-    fn they_take_the_weakest_slots() {
-        let lamp = |x: f32| SphereLight { pos: Vec3::X * x, r: 0.1, col: Vec3::ONE };
-        let shot = |ids: &[u32]| -> Shot { std::array::from_fn(|i| ids.get(i).map(|&id| Orb::shoot(id, Vec3::Y * id as f32, Vec3::Z, Vec3::Y, 1.0).shown())) };
-        let with = |slots: &mut Slots, lamps: &[SphereLight], ids: &[u32], eye: Vec3| {
-            let mut l = lamps.to_vec();
-            slots.light(&mut l, &shot(ids), eye);
-            l.iter().map(|l| if l.pos.z > 0.0 { l.pos.y.round() as i32 } else { -1 }).collect::<Vec<_>>()
+    fn they_keep_their_places() {
+        let shot = |ids: &[u32], age: f32| -> Shot { std::array::from_fn(|i| ids.get(i).map(|&id| Orb { age, ..Orb::shoot(id, Vec3::Y * id as f32, Vec3::Z, Vec3::Y, 1.0) }.shown())) };
+        let with = |ids: &[u32], age: f32| {
+            let mut l = crate::scenes::Lights::default();
+            light(&mut l, &shot(ids, age));
+            l.shot
         };
-        let mut s = Slots::default();
-        assert_eq!(with(&mut s, &[lamp(1.0)], &[5, 6], Vec3::ZERO), [-1, 5, 6]);
-        // (the farthest from the start is number 2, then number 1)
-        let all: Vec<_> = (0..MAX_LIGHTS).map(|i| lamp(1.0 + ((i + 5) % MAX_LIGHTS) as f32)).collect();
-        assert_eq!(with(&mut s, &all, &[7], Vec3::ZERO), [-1, -1, 7, -1, -1, -1, -1, -1]);
-        assert_eq!(with(&mut s, &all, &[7, 8], Vec3::ZERO), [-1, 8, 7, -1, -1, -1, -1, -1]);
-        assert_eq!(with(&mut s, &all, &[7, 8], Vec3::X * 20.0), [-1, 8, 7, -1, -1, -1, -1, -1]);
-        assert_eq!(with(&mut s, &all, &[8], Vec3::ZERO), [-1, 8, -1, -1, -1, -1, -1, -1]);
-        assert_eq!(with(&mut s, &all, &[], Vec3::ZERO), [-1; MAX_LIGHTS]);
+        let at = |ids: &[u32]| with(ids, 0.0).map(|l| l.map_or(-1, |l| l.pos.y.round() as i32));
+        assert_eq!(at(&[5, 6]), [-1, 5, 6, -1]);
+        assert_eq!(at(&[6, 7, 8, 9]), [8, 9, 6, 7]);
+        let (new, old) = (with(&[1], 0.0)[1].unwrap(), with(&[1], LIFE - 0.1 * FADE)[1].unwrap());
+        assert!(old.r < 0.2 * new.r && old.range == new.range);
     }
 }

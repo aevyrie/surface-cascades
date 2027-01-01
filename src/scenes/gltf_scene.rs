@@ -7,7 +7,7 @@
 //! the benchmark's camera keyframes, as six numbers each; `{"exposure": k}`: the default exposure, 1.2 without it;
 //! `{"probe_spacing": m}`: the level-0 probe spacing, 0.0625 m without it)
 //! and the lights:
-//! - nodes tagged `{"light": "rect"}` in their extras (at most MAX_RECTS): their emissive triangles, a flat emitter
+//! - nodes tagged `{"light": "rect"}` in their extras: their emissive triangles, a flat emitter
 //!   (a rectangle, a disc), give a RectLight: the smallest rectangle around them, emitting along their normal with
 //!   the emissive material's radiance times their area (seen along that normal) over the rectangle's, so its power
 //!   is theirs,
@@ -203,7 +203,7 @@ fn bind(t: &SceneTime) -> SceneUniforms {
     for (i, m) in l.movers.iter().enumerate() {
         if let Some((c, r, col)) = m.light {
             let p = pose(i, t);
-            u.lights.spheres.push(SphereLight { pos: p.pos + p.rot * c, r, col });
+            u.lights.spheres.push(SphereLight::new(p.pos + p.rot * c, r, col));
         }
     }
     u
@@ -313,7 +313,7 @@ impl Glow {
                 self.solid.entry(id).or_default().extend(triangles(&prim, xf, bufs));
             }
             match flat.then(|| quad(&prim, xf, bufs)).flatten() {
-                Some((corner, e1, e2)) => self.rects.entry(id).or_default().push((RectLight { corner, e1, e2, col }, node.index())),
+                Some((corner, e1, e2)) => self.rects.entry(id).or_default().push((RectLight::new(corner, e1, e2, col), node.index())),
                 None => {
                     self.other.insert(id);
                 }
@@ -683,6 +683,7 @@ pub fn scene(spec: &str) -> Scene {
             volumes.push(Bounds { min: lo, size: hi - lo });
             continue;
         }
+        let range = ex.as_ref().and_then(|v| v.get("range")?.as_f64()).map(|r| r as f32);
         let tag = ex.and_then(|v| v.get("light")?.as_str().map(String::from));
         if let Some(tag) = tag {
             let tris = node_tris(&node, xf, &bufs);
@@ -697,14 +698,15 @@ pub fn scene(spec: &str) -> Scene {
                     // the emitter's area seen along the normal (a disc fills pi / 4 of its square)
                     let area = 0.5 * tris.iter().map(|t| (t[1] - t[0]).cross(t[2] - t[0])).sum::<Vec3>().length();
                     let col = col * (area / e1.cross(e2).length()).min(1.0);
-                    u.lights.rects.push(RectLight { corner, e1, e2, col });
-                    assert!(u.lights.rects.len() <= MAX_RECTS, "more than {MAX_RECTS} rect lights (node {:?})", node.name());
+                    let l = RectLight::new(corner, e1, e2, col);
+                    u.lights.rects.push(RectLight { range: range.unwrap_or(l.range), ..l });
                 }
                 "sphere" => {
                     let pts: Vec<Vec3> = em.iter().flat_map(|t| t.0).collect();
                     let c = pts.iter().sum::<Vec3>() / pts.len() as f32;
                     let r = pts.iter().map(|p| (*p - c).length()).fold(0.0, f32::max);
-                    u.lights.spheres.push(SphereLight { pos: c, r, col });
+                    let l = SphereLight::new(c, r, col);
+                    u.lights.spheres.push(SphereLight { range: range.unwrap_or(l.range), ..l });
                 }
                 t => panic!("unknown light tag {t:?} on node {:?}", node.name()),
             }
@@ -717,7 +719,7 @@ pub fn scene(spec: &str) -> Scene {
         stack.extend(node.children().map(|c| (c, xf)));
     }
     let (still_glow, loose) = (std::mem::take(&mut glow.solid), std::mem::take(&mut glow.loose));
-    let room = MAX_RECTS - u.lights.rects.len();
+    let room = MAX_RECTS.saturating_sub(u.lights.rects.len());
     for (id, rects) in glow.lights(&direct, room, |l| covered(l, &still, &bufs)) {
         direct.push(id);
         u.lights.rects.extend(rects);
@@ -797,7 +799,7 @@ pub fn scene(spec: &str) -> Scene {
             direct_light: m.all_light,
         })
         .collect();
-    let rects = u.lights.rects.len();
+    let lights = u.lights.spheres.len() + movers.iter().filter(|m| m.light.is_some()).count() + u.lights.rects.len();
     let animated = doc.animations().next().is_some();
     let rainbow = if path.ends_with("zoo.glb") { doc.materials().position(|m| m.name() == Some("red")) } else { None };
     *LOADED.lock().unwrap() = Some(Arc::new(Loaded { uniforms: u, movers, rest: poses, joints, skin, bodies, animated, rainbow }));
@@ -817,7 +819,7 @@ pub fn scene(spec: &str) -> Scene {
         direct_ids: direct,
         emitters,
         file: None,
-        rects,
+        lights,
         sky: sky_map,
     }
 }

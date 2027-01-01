@@ -3,20 +3,20 @@
 const PI: f32 = 3.14159265;
 const MAX_LIGHTS: u32 = 8u;
 const MAX_RECTS: u32 = 12u;
-// Light slots, the bit or byte of each light in the shadow masks and factors: sphere lights 0-7, the sun 8, rectangles
-// 9 on. Masks are u32, factors 8 bits, four to a word. The buffers hold every slot (N_SLOTS, SLOT_WORDS); a pass's own
-// per-slot arrays hold the scene's (S_SLOTS, S_WORDS: SCENE_RECTS, its rect lights rounded up to 4, specialized by
-// solver.rs Prelude::text), with loops of constant length over them (unrolled, so the arrays stay in registers), so a
-// scene pays only for the rectangles it has. Packed factors are vectors (Words: word w in component w % 4 of vector
-// w / 4), indexed as one vector where the scene's fit in one.
-const N_SLOTS: u32 = 9u + MAX_RECTS;
-const SLOT_WORDS: u32 = (N_SLOTS + 3u) / 4u;
-const ALL_SLOTS: u32 = (1u << N_SLOTS) - 1u;
-const SCENE_RECTS: u32 = MAX_RECTS;
-const S_SLOTS: u32 = 9u + SCENE_RECTS;
-const S_WORDS: u32 = (S_SLOTS + 3u) / 4u;
-fn n_rects() -> u32 { return min(frame.num_rects.x, SCENE_RECTS); }
-fn n_slots() -> u32 { return 9u + n_rects(); }
+// Light slots, the bit or byte of each light in the shadow masks and factors: which light each one is for, a block of the
+// world says (light_map.wgsl). Masks are u32, factors 8 bits, four to a word, the last byte the one factor of the lights
+// past the slots (REST). The screen tiles hold N_SLOTS; everything else the scene's S_SLOTS (solver.rs Prelude::text: a slot
+// for each of its lights, up to N_SLOTS, and the words filled up), with loops of constant length over them (unrolled, so the
+// arrays stay in registers). Packed factors are vectors (Words: word w in component w % 4 of vector w / 4), indexed as one
+// vector where the scene's fit in one.
+const N_SLOTS: u32 = 23u;
+const SLOT_WORDS: u32 = (N_SLOTS + 1u) / 4u;
+const S_SLOTS: u32 = N_SLOTS;
+const S_WORDS: u32 = (S_SLOTS + 1u) / 4u;
+const REST: u32 = S_SLOTS;
+const REST_BIT: u32 = 1u << REST;
+const ALL_SLOTS: u32 = REST_BIT - 1u;
+const ALL_LIGHTS: u32 = ALL_SLOTS | REST_BIT;
 const S_VEC: u32 = (S_WORDS + 3u) / 4u;
 alias Words = array<vec4u, S_VEC>;
 fn word(a: Words, w: u32) -> u32 { if (S_VEC == 1u) { return a[0][w]; } return a[w / 4u][w % 4u]; }
@@ -41,7 +41,7 @@ struct Frame {
   bias: f32, t_max: f32, refl: f32,     // viewer: primary-hit offset into the GI field, primary ray length, reflection rays on/off
   lod: vec4f,                           // camera-relative LOD: camera xyz, level-0 range R
   lod2: vec4f,                          // x = LOD on, y = blend band, z = bounce at hits reads cascade 0 (lodHit c0)
-  num_rects: vec4u,                     // x = rectangle lights; y-w: dynamic lights (solver.rs vis_stamps)
+  num_rects: vec4u,                     // x = rectangle lights; y = 1 if a light moves; z, w: lights.rs Lamps::step
   sun_ext: vec4f,                       // x = tan of the sun's angular radius (its soft-shadow cone)
   static_lights: vec4u,                 // x = 1 if a static surface can be a direct light (solver.rs static_lights), y = the frame the moving geometry last changed (vis_stamps), z = 1 if it moves other than as the mesh movers su.mv lists
   // rectangle lights: per light corner, e1, e2 (emitting toward e1 × e2), radiance (its w = frame the rectangle last moved)
@@ -111,16 +111,19 @@ fn hit_albedo(mat: Material, n: vec3f, rd: vec3f) -> vec3f {
 // Only own changes wake readers, so a wake doesn't feed back on itself.
 // [4k + 3] is 1 while the probe waits for its first update (place.wgsl). Then, after the slices, VIS_WORDS per probe (vis_at(k, j);
 // light_vis.wgsl): 0 is free, 1 and 2 the frames its shadow factors of the
-// static and of the dynamic lights (frame.num_rects.y) were computed, 3 the frame a probe-ray hit last read them,
-// 4 to 4 + SLOT_WORDS - 1 the shadow factor of each light (8 bits; slot i in byte i % 4 of word 4 + i / 4; lookup.wgsl
+// static and of the dynamic lights (Light.moving) were computed, 3 the frame a probe-ray hit last read them,
+// 4 to 4 + S_WORDS - 1 the shadow factor of each light (8 bits; slot i in byte i % 4 of word 4 + i / 4; lookup.wgsl
 // hit_light), VIS_STATIC which static lights' factors were marched on the static field only, VIS_SMASK which static
-// lights' static-only factors are kept, from VIS_SFAC those factors (packed as the factors), and at VIS_EDIR the
+// lights' static-only factors are kept (and in its top bit whether the factor of the lights past the slots is known), from VIS_SFAC those factors (packed as the factors), and at VIS_EDIR the
 // direct light at the probe from those factors (rgb as two pack2x16float words; lookup.wgsl hit_light's stored light).
-const VIS_STATIC: i32 = 4 + i32(SLOT_WORDS);
+// At VIS_SIG and from VIS_IDS which lights the slots stood for then, as in the record of a block (light_map.wgsl).
+const VIS_STATIC: i32 = 4 + i32(S_WORDS);
 const VIS_SMASK: i32 = VIS_STATIC + 1;
 const VIS_SFAC: i32 = VIS_SMASK + 1;
-const VIS_EDIR: i32 = VIS_SFAC + i32(SLOT_WORDS);
-const VIS_WORDS: i32 = VIS_EDIR + 2;
+const VIS_EDIR: i32 = VIS_SFAC + i32(S_WORDS);
+const VIS_SIG: i32 = VIS_EDIR + 2;
+const VIS_IDS: i32 = VIS_SIG + 1;
+const VIS_WORDS: i32 = VIS_IDS + i32((S_SLOTS + 1u) / 2u);
 // The mover probes' words follow the world probes': mover probe i (mover_common.wgsl) is k = lvl.num.y + i, lvl.a[0].y of
 // them. Then, up to lvl.num.w, two words per mover (mv_mark_at): the LOD frames its probes were last read for a visible
 // pixel (g_mark 1) and at a hit of a probe such a pixel read (g_mark 2; movers.rs schedule).

@@ -32,6 +32,7 @@ fn bind(t: &SceneTime) -> SceneUniforms {
     for s in &mut u.lights.spheres {
         s.pos *= o.k;
         s.r *= o.k;
+        s.range *= o.k;
     }
     u
 }

@@ -63,20 +63,44 @@ pub struct CameraConfig {
     pub room: Option<Bounds>,
 }
 
+/// A light's `range` (metres) is a property of its own, as bevy's: its light fades to nothing there (shaders/light_map.wgsl
+/// `light_window`), and dimming it, switching it or colouring it leaves the range as it is. A scene may give it (glTF
+/// extras {"range": m}); else it is set once, when the light is made, from the light at full power: [`default_range`].
 #[derive(Clone, Copy, Debug)]
 pub struct SphereLight {
     pub pos: Vec3,
     pub r: f32,
     pub col: Vec3,
+    pub range: f32,
 }
 
-/// At most this many sphere lights and rectangle lights (common.wgsl MAX_LIGHTS, MAX_RECTS).
+/// Where a light of radiance `col` and projected area `area` gives a surface facing it an irradiance of 0.004: a light's
+/// range unless the scene gives it one.
+pub fn default_range(col: Vec3, area: f32) -> f32 {
+    (col.dot(Vec3::new(0.2126, 0.7152, 0.0722)) * area / 0.004).sqrt()
+}
+
+impl SphereLight {
+    pub fn new(pos: Vec3, r: f32, col: Vec3) -> Self {
+        Self { pos, r, col, range: default_range(col, std::f32::consts::PI * r * r) }
+    }
+}
+
+/// What the frame uniform holds for the reference tracer (common.wgsl MAX_LIGHTS, MAX_RECTS): the first of the sphere
+/// lights and of the rectangles. Everything else reads the table of lights (lights.rs), which has them all. MAX_RECTS is
+/// also how many rectangles a scene's glowing surfaces may become lights with (gltf_scene.rs `Glow::lights`).
 pub const MAX_LIGHTS: usize = 8;
 pub const MAX_RECTS: usize = 12;
-/// Light slots (common.wgsl N_SLOTS): sphere lights 0-7, the sun 8, rectangles 9 on; their shadow factors take 8 bits
-/// each, four to a word (SLOT_WORDS).
-pub const N_SLOTS: usize = 9 + MAX_RECTS;
-pub const SLOT_WORDS: usize = N_SLOTS.div_ceil(4);
+/// The most light slots a block of the world has (common.wgsl N_SLOTS); their shadow factors take 8 bits each, four to a word
+/// (SLOT_WORDS), the last byte for the lights past the slots.
+pub const N_SLOTS: usize = 23;
+pub const SLOT_WORDS: usize = (N_SLOTS + 1) / 4;
+
+/// The slots a scene of n lights gets: one each, up to N_SLOTS, and the last word of their factors filled up.
+pub const fn slots(n: usize) -> usize {
+    let s = (n + 1).div_ceil(4) * 4 - 1;
+    if s > N_SLOTS { N_SLOTS } else { s }
+}
 
 /// A scene's lights for one frame.
 #[derive(Clone, Debug, Default)]
@@ -88,8 +112,10 @@ pub struct Lights {
     /// the sun's angular diameter (radians)
     pub sun_angle: f32,
     pub spheres: Vec<SphereLight>,
-    /// at most MAX_RECTS one-sided rectangular emitters, lit by next-event estimation like the spheres
+    /// one-sided rectangular emitters, lit by next-event estimation like the spheres
     pub rects: Vec<RectLight>,
+    /// the glowing balls in flight (orb.rs), each in the place of its number % MAX_ORBS
+    pub shot: [Option<SphereLight>; crate::orb::MAX_ORBS],
 }
 
 /// A one-sided rectangular emitter: corner, two edges, emitting toward e1 × e2. Its surface's material id must be
@@ -101,6 +127,14 @@ pub struct RectLight {
     pub e1: Vec3,
     pub e2: Vec3,
     pub col: Vec3,
+    /// `SphereLight`
+    pub range: f32,
+}
+
+impl RectLight {
+    pub fn new(corner: Vec3, e1: Vec3, e2: Vec3, col: Vec3) -> Self {
+        Self { corner, e1, e2, col, range: default_range(col, e1.cross(e2).length()) }
+    }
 }
 
 /// Inputs the scene can animate from (subset of the frame state).
@@ -205,9 +239,8 @@ pub struct Scene {
     pub emitters: Vec<emitters::Emitter>,
     /// the glTF file it is made of (mesh.rs TriMesh::file), once loaded
     pub file: Option<blake3::Hash>,
-    /// the rect lights its uniforms carry (at most MAX_RECTS): the passes keep per-light arrays for that many
-    /// (solver.rs Prelude)
-    pub rects: usize,
+    /// how many sphere lights and rectangles `bind` gives, every frame as many
+    pub lights: usize,
     /// what lights it from beyond (sky.rs), if not the one colour its WGSL's `sky` gives
     pub sky: Option<crate::sky::SkyMap>,
 }

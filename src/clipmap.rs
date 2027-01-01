@@ -1843,7 +1843,7 @@ mod tests {
     fn the_gpu_reads_brick_borders() {
         crate::shaders::tests::init_once();
         let scene = crate::scenes::gltf_scene::WGSL.iter().flatten().next().unwrap();
-        let text = crate::solver::Prelude { scene, sdf: "sdf_clip.wgsl", fixed: true, rects: 0, movers_in_clip: false, mover_fine: false, coats: false, sharp: false, sky: None }.text();
+        let text = crate::solver::Prelude { scene, sdf: "sdf_clip.wgsl", fixed: true, lights: 0, movers_in_clip: false, mover_fine: false, coats: false, sharp: false, sky: None }.text();
         let src = format!("{text}\n@group(1) @binding(0) var<storage, read> t_p: array<vec4f>;\n@group(1) @binding(1) var<storage, read_write> t_d: array<f32>;
 @compute @workgroup_size(64) fn read_points(@builtin(global_invocation_id) i: vec3u) {{ var h: f32; var l: i32; t_d[i.x] = clip_dh_l(t_p[i.x].xyz, 0, &h, &l) / h; }}");
         let steps = |v: Vec3| 80.0 + v.element_sum();

@@ -728,7 +728,7 @@ async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider
     // memory bounds the LOD range: where the rings' buffers would exceed one storage binding, the boxes shrink (each
     // stack hands over to the next nearer the camera) until they fit
     let max_bind = web_limits().max_storage_buffer_binding_size as f32;
-    let over = |r: &rings::RingSet| solver::ring_binding_bytes(r).iter().map(|b| b.1 as f32 / max_bind).fold(0.0, f32::max);
+    let over = |r: &rings::RingSet| solver::ring_binding_bytes(r, lights::Lamps::room(scene)).iter().map(|b| b.1 as f32 / max_bind).fold(0.0, f32::max);
     let name = sdf.geometry.map(|g| rings::RingSet::sizes_name(&g, &scene.bounds, &scene.probes, view.eye, k, max_bind));
     let rings = stored::or(
         "probe rings' sizes",
