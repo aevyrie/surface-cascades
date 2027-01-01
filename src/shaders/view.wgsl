@@ -240,12 +240,11 @@ fn spec_rect(S: SpecSurf, p: vec3f, Q: Light, sh: f32) -> vec3f {
 }
 fn direct_spec(p: vec3f, S: SpecSurf) -> vec3f {
   var acc = vec3f(0.); if (frame.direct == 0u) { return acc; }
-  g_lm = light_map(p); var todo = g_lm.on; var ri = 0u;
+  g_lm = light_map(p); var todo = g_lm.on; rest_begin(true);
   loop {
     var i = REST; var Q: Light;
     if (todo != 0u) { i = firstTrailingBit(todo); todo &= todo - 1u; Q = slot_light(i); }
-    else if (ri < g_lm.n) { Q = rest_light(ri); ri++; }
-    else { break; }
+    else { let l = rest_next(); if (l == NO_LIGHT) { break; } Q = light_at(l); }
     acc += spec_light(S, p, Q, g_vis[i]);
   }
   return acc;
@@ -1268,7 +1267,7 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, mat: Material, at: u32, C0: DlCorne
   // the first turn: the lights the corners know, and the lights past the slots; then those left
   var miss = 0u; var fr = 0.; var probes = false;
   for (var t = 0u; t < 3u; t++) {
-    var todo = g_lm.on & select(miss, ALL_SLOTS, t == 0u) & (dl_may(C) | own); miss = 0u; var ri = select(g_lm.n, 0u, t == 0u);
+    var todo = g_lm.on & select(miss, ALL_SLOTS, t == 0u) & (dl_may(C) | own); miss = 0u;
     if (probes || (t == 0u && g_lm.n > 0u)) {
       let g = dl_probes(p, n, ro);
       if (t == 0u) { fr = dl_rest(g); }
@@ -1280,14 +1279,14 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, mat: Material, at: u32, C0: DlCorne
         if (S_VEC == 2u) { C.w4 = vec4u(u[S_VEC - 1u].x); C.w5 = vec4u(u[S_VEC - 1u].y); }
       }
     }
+    rest_begin(t == 0u);
     loop {
       var i = REST; var f = fr; var Q: Light;
       if (todo != 0u) {
         i = firstTrailingBit(todo); todo &= todo - 1u;
         f = select(dl_corner_fac(C, i), factor(g_dl_f, i), (own & (1u << i)) != 0u); if (f == 0.) { continue; }
         Q = slot_light(i);
-      } else if (ri < g_lm.n) { Q = rest_light(ri); ri++; }
-      else { break; }
+      } else { let l = rest_next(); if (l == NO_LIGHT) { break; } Q = light_at(l); }
       g_dl_sh = 0.; if (f == 0.) { continue; }
       let L = lit_light(Q, p, n, ro);
       if (L.s > 0.) {
@@ -1642,10 +1641,11 @@ fn dl_known(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32) -> DlKnow
   // those are changes from a block to the next, and no shadow may jump there: a light's own factors count by fade(its strength), which
   // falls to 0 there, and the shared one makes up the rest
   var rest = vec3f(0.); var first = 0.;
-  for (var i = 0u; i < g_lm.n; i++) {
-    if (fr < 0.) { break; }
-    let id = rest_id(i); let L = lit_light(light_at(id & 0xffffu), p, n, ro); if (L.s <= 0.) { continue; }
-    rest += L.K * (L.s * fr); if (id < REST_UNSEEN) { first = max(first, dl_lum(L)); }
+  rest_begin(fr >= 0.);
+  loop {
+    let id = rest_next(); if (id == NO_LIGHT) { break; }
+    let L = lit_light(light_at(id), p, n, ro); if (L.s <= 0.) { continue; }
+    rest += L.K * (L.s * fr); first = max(first, dl_lum(L));
   }
   let mean = !pf && part != 0u; var todo = 0u; var E = rest;
   for (var m = known; m != 0u; m &= m - 1u) {

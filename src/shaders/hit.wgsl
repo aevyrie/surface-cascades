@@ -52,7 +52,7 @@ fn hit_radiance(q0: vec3f, rd0: vec3f, dq0: f32, kind: u32) -> vec3f {
   }
   let own = op_u(f.s, f.d).y; var id = own; if (kind != HIT_PROBE) { id = hit_id(q, rd, f); }
   let mat = material(q, id);
-  var L = select(mat.em, vec3f(0.), ((!lobe || g_hit_far) && is_direct_light(select(own, id, lobe))) || !glow_faces(id, rd0) || (!lobe && glow_listed(id))) * glow_share(id, n);
+  var L = select(mat.em, vec3f(0.), ((!lobe || g_hit_far) && is_direct_light(id)) || !glow_faces(id, rd0) || (!lobe && glow_listed(id))) * glow_share(id, n);
   if (coated(mat)) { L *= 1. - coat_albedo(mat, max(-dot(n, rd0), 1e-3)); }
   if (dot(mat.alb, mat.alb) > 0. || coated(mat)) {
     // direct light and bounce from one read of the probes around the hit (LOD: lodHit 'c0' has probe rays read

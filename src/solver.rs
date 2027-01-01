@@ -269,7 +269,7 @@ pub fn ring_binding_bytes(rings: &crate::rings::RingSet, lights: usize) -> [(&'s
         need += (4 + vis_words(slots) as u64) * n + 4 * n * crate::schedule::units_per_probe(r) as u64;
     }
     need += rings.entries.iter().map(|e| e.cells() as u64).sum::<u64>();
-    need += crate::lights::Blocks::new(&rings.entries.iter().map(|e| e.dims.to_array()).collect::<Vec<_>>(), rings.nls, lights, 0).words() as u64;
+    need += crate::lights::Blocks::new(&rings.entries.iter().map(|e| e.dims.to_array()).collect::<Vec<_>>(), lights, 0).words() as u64;
     [("probe radiance", rad), ("near field", near), ("probe need + cell index", 4 * need)]
 }
 
@@ -776,7 +776,7 @@ impl Solver {
         lu.bmin[3] = (2 * n_total as usize + 3 * init.mesh_mats.len()) as f32;
         lu.bmax[3] = init.lights.len() as f32;
         // behind the cell index the lights' lists (light_map.wgsl): each entry's first record, and the world's
-        let blocks = crate::lights::Blocks::new(&rings.entries.iter().map(|e| e.dims.to_array()).collect::<Vec<_>>(), nls, prelude.lights, need_len as u32 + index_all.len() as u32);
+        let blocks = crate::lights::Blocks::new(&rings.entries.iter().map(|e| e.dims.to_array()).collect::<Vec<_>>(), prelude.lights, need_len as u32 + index_all.len() as u32);
         lx.st[3] = blocks.at as i32;
         for (e, &b) in blocks.first.iter().enumerate() {
             lx.o[e][3] = b as i32;
@@ -1203,6 +1203,7 @@ impl Solver {
         let f = self.vis_frame;
         let at = self.mats_at + 3 * self.mats.len() as u64 + 4 * self.lights.len() as u64;
         let (changed, stamps) = self.lamps.step(lights, f);
+        self.lists.changed(uploads, changed.iter().map(|c| c.0 as u32));
         for (i, r) in changed {
             uploads.write_buffer(&self.pn_buf, (at + 4 * i as u64) * 16, bytemuck::cast_slice(&r));
         }
@@ -1385,6 +1386,7 @@ impl EntriesUniform {
             self.o[e][..3].copy_from_slice(&en.torus().to_array());
             self.lo[e][..3].copy_from_slice(&lo.to_array());
             self.hi[e][..3].copy_from_slice(&hi.to_array());
+            [self.lo[e][3], self.hi[e][3]] = crate::lights::window(en.org.to_array(), en.dims.to_array());
         }
         (self.ring_lo, self.ring_hi) = ring_edges(&rings.boxes, cam);
     }

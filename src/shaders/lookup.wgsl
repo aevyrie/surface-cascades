@@ -532,15 +532,15 @@ var<private> g_dark: bool;   // hit_shade.wgsl: no direct light at this hit (the
 // block sees, and with them
 var<private> g_rest: vec3f;
 fn rest_add(id: u32, x: f32, sh: f32) {
-  g_rest += x * vec3f(sh, select(1., 0., id >= REST_UNSEEN && sh <= 0.), 1.); if (sh > 0.) { rest_seen(id & 0xffffu); }
+  g_rest += x * vec3f(sh, select(1., 0., sh <= 0. && rest_unseen(id)), 1.); if (sh > 0.) { rest_seen(id); }
 }
 fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   g_rest = vec3f(0.);
   if (frame.direct == 0u || g_dark || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * lift;
   if (g_vis_rec) { g_vis = array<f32, S_SLOTS + 1u>(); }
-  // the lights to visit: the slots left, then the list's from ri on
-  var todo = mask & g_lm.on; var ri = 0u; let rn = select(0u, g_lm.n, (mask & REST_BIT) != 0u);
+  // the lights to visit: the slots left, then those past them
+  var todo = mask & g_lm.on; rest_begin((mask & REST_BIT) != 0u);
   // the light being marched, and its march: cone j (-1 main, 0-3 sub-cones; -2 none: find the next light)
   var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var slot = 0u; var id = 0u;
   var j = -2; var e1 = vec3f(0.); var e2 = vec3f(0.); var t0 = .01; var acc = 0.;
@@ -553,9 +553,8 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       var found = false;
       loop {
         if (todo != 0u) { slot = firstTrailingBit(todo); todo &= todo - 1u; id = slot_id(slot); }
-        else if (ri < rn) { slot = REST; id = rest_id(ri); ri++; }
-        else { break; }
-        let Q = light_at(id & 0xffffu);
+        else { slot = REST; id = rest_next(); if (id == NO_LIGHT) { break; } }
+        let Q = light_at(id);
         // (past its range a light gives nothing)
         s = select(light_window(Q, length(light_mid(Q) - p)), 1., g_vis_all); if (s <= 0.) { continue; }
         if (Q.kind == LIGHT_SUN) {

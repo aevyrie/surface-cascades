@@ -83,8 +83,12 @@ struct VisCount { x: atomic<u32>, y: u32, z: u32, n: atomic<u32>, mode: u32, at:
 @group(1) @binding(2) var<uniform> va: VisArgs;
 @group(1) @binding(3) var<storage, read_write> used: array<atomic<u32>>;   // the lights that each block's probes see (light_lists.wgsl)
 fn rest_seen(id: u32) {
-  let L = g_need[g_lm.at + 5]; if (L == 0u) { return; }
-  let b = 1u << (id & 31u); if ((atomicLoad(&used[L + 1u + id / 32u]) & b) == 0u) { atomicOr(&used[L + 1u + id / 32u], b); }
+  if (n_lights() <= S_SLOTS) { return; }
+  let U = g_need[g_lm.at + 5]; let w = U + 2u + mask_words() + id / 32u; let b = 1u << (id & 31u);
+  if ((atomicLoad(&used[w]) & b) == 0u) { atomicOr(&used[w], b); atomicOr(&used[U + 1u], SIGHT_NEW); }
+}
+fn rest_unseen(id: u32) -> bool {
+  return ((atomicLoad(&used[g_need[g_lm.at + 5] + 2u + mask_words() + id / 32u]) >> (id & 31u)) & 1u) == 0u;
 }
 // A march: its probe (VJ_K), its light, and of its probe's need whether the light is dynamic, whether the probe's
 // kept factors are current and whether this is a full refresh; its thread writes the result over it: the light's
@@ -146,7 +150,7 @@ fn vis_spacing(k: i32, q: VisProbe) -> f32 {
 }
 fn vis_map(k: i32, q: VisProbe) -> LightMap {
   var e: i32; if (q.mv < 0) { e = entry_of(k); } else { e = i32(ring_pick(q.P).x) * nls(); }
-  return map_at(block_from(e, q.P, select(vis_spacing(k, q), 0., q.mv < 0)));
+  return map_full(block_from(e, q.P, select(vis_spacing(k, q), 0., q.mv < 0)));
 }
 // Probe k's factors now go by the slots of its block: of a slot that stood for another light it forgets all. Returns those
 fn vis_take(k: i32) -> u32 {

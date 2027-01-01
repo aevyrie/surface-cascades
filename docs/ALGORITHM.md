@@ -813,24 +813,27 @@ property of the light, past which it gives nothing, and toward which its light f
 The scene file may give it (extras {"range": metres}); a light without one gets, once, when it is made, the distance at
 which its full power gives a surface facing it an irradiance of 0.004. Dimming, switching or colouring a light leaves its range as
 it is, and nothing about the camera or its exposure enters.
-Every frame, before the probes are placed, a compute pass lists the lights that reach each block of the world: 4³ cells of each level entry's
-window, aligned to the world. A light reaches a block whose box, half a cell wider each way for the probes that a hit in it reads, lies within its range and, for a
-rectangle, in front of its plane. The coarsest blocks go first and test every light; a finer one tests only those of the coarser block around it. Which lights
-reach a block never depends on the frame before. Hits, probes and visible pixels all read the record of the finest block they lie in.
+Each level entry's window is cut into blocks of 4³ cells, aligned to the world, and each block keeps a record of the lights that reach it. A
+light reaches a block whose box, half a cell wider each way for the probes that a hit in it reads, lies within its range and, for a
+rectangle, in front of its plane. The records stay in place as the window moves and are kept from frame to frame: every frame, before the probes are placed, a compute
+pass has a thread per block find whether the block came into the window, whether a light that changed reaches it or did, and whether its probes
+found a light in sight for the first time. Only then the block ranks its lights anew, from a mask it keeps with a bit per light. So while
+the lights stand still a block costs a look at its words, whatever the number of lights, and a moving light costs the blocks it reaches. Hits, probes and visible pixels all read the record of the finest block they lie in.
 A block's record gives the lights slots, the bit or byte by which the shadow masks and factors know them: as many as the
 scene has lights, at most 23 (compiled in, so the passes' per-light arrays hold no more). Where more lights reach a
-block, the strongest of those in sight take the slots and the rest go in a list. A light is in sight of a block once a march from one of its
+block, the strongest of those in sight take the slots and the rest stand past them. A light is in sight of a block once a march from one of its
 probes has found it so, since the block came into its window, and always while it moves; the marches note it, a bit per block and
 light. It only orders the lights: one behind a wall, which would fill a slot with zeros, leaves it to a fainter one that shines there. Each of those is evaluated on its own, and they share one shadow
 factor, which every probe keeps beside the slots': the share of their light that comes through at the probe, each marched. So none of them shines
 through a wall, but one that is blocked where another isn't is dimmed with it instead of shadowed alone. At a visible pixel a light's own factor
 fades into the shared one as its strength there falls to that of the strongest listed light in sight (full from 1.25 times it), so no shadow
-jumps where the next block picks other lights. The lists' memory is fixed; a
-block that finds none left takes the record of the coarser one around it, which has a light too many, never one too few.
-After the probes' shadow factors, and before anything else reads a light, a block's record loses the lights that none of its probes sees
+jumps where the next block picks other lights. What reads them gets those in sight alone, as a short list of up to 16 in the record, or past that by
+walking the block's mask of them (a word per 32 lights of the scene, little beside the more than 16 lights found in it). So a hit or a pixel
+pays for the lights that shine where it is. A coarse block that many lights shine in still has them all evaluated.
+After the probes' shadow factors, and before anything else reads a light, a block's record gives no more the lights that none of its probes sees
 (`light_sight.wgsl`): hits and pixels there don't evaluate them, and the shadow grid keeps their factor as 0. A probe sees a light where its march through the
-static field alone leaves some of it. What moves only adds shadow, so the word holds whatever moves, and nothing is carried over: each frame
-builds the records whole and asks the probes' current factors again. The lights past the slots go by whether a march ever found them in sight. In doubt a light stays: one that
+static field alone leaves some of it. What moves only adds shadow, so the word holds whatever moves, and each frame
+asks the probes' current factors again. The lights past the slots go by whether a march ever found them in sight. In doubt a light stays: one that
 moves, one that a probe of the block hasn't tested since the lights last changed (every probe of a block that is read gets tested, read itself or not), all of a block
 without probes, and all of one that a moving object touches, whose surfaces the block's probes don't stand for. The probes of the cells next to the block count
 too, as its edge reads them.
