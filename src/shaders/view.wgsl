@@ -1003,7 +1003,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   g_di = di;
   let hit = primary_hit(eye, rd, pix);
   // the direct pass's results
-  if (DL_PASS && hit.ok) { g_dl_e = hist[di].rgb; g_dl_s = hist[npx() + di].rgb; }
+  if (DL_PASS && hit.ok) { let D = dl_unpack(hist[di]); g_dl_e = D.E; g_dl_s = D.S; }
   if (!hit.ok) {
     let cs = select(vec3f(.05, 0., .05), sky_seen(rd), DBG == 0u);
     if (vu.jit.z == 0.) { textureStore(out_tex, pix, vec4f(tonemap(cs), 1.)); }
@@ -1123,7 +1123,8 @@ fn dl_refined(px: vec2u) -> u32 {
 // factors are one byte of each component; m: the lights each corner evaluated; b: the corners' weights
 // alone: none of them lies on the pixel's surface, b is that of the one nearest its plane
 // odd: the lights here (g_lm) whose slot is another light's at a corner
-struct DlCorners { w0: vec4u, w1: vec4u, w2: vec4u, w3: vec4u, w4: vec4u, w5: vec4u, m: vec4u, b: vec4f, alone: bool, odd: u32 }
+// even: all four lie on the pixel's own plane
+struct DlCorners { w0: vec4u, w1: vec4u, w2: vec4u, w3: vec4u, w4: vec4u, w5: vec4u, m: vec4u, b: vec4f, alone: bool, odd: u32, even: bool }
 // from the grid (at: the cell's entry in the list plus 1, 0: none), or in a refined cell from the samples around px, the
 // next cell's first ones past its last
 fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
@@ -1135,6 +1136,7 @@ fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
   let fr = vec2f(px - c0) / vec2f(st);
   let fp = 2. * frame.tan_h / frame.res.y * dot(p - frame.eye.xyz, frame.fw.xyz);   // a pixel's footprint at p
   var C = DlCorners(); var dn = 1e30; var near = vec4f(0.);   // the corner nearest p's plane
+  var same = 0u;
   for (var j = 0u; j < 4u; j++) {
     let o = vec2u(j & 1u, j >> 1u); let q = c0 + o * st;
     if (any(vec2f(q) >= frame.res) || (s == 1u && j > 0u)) { continue; }
@@ -1155,8 +1157,9 @@ fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
     if (d < dn) { dn = d; near = select(vec4f(0.), vec4f(1.), e); }
     if (dot(gn.xyz, n) < .9 || d > max(f32(s), 2.) * fp) { continue; }
     let b = select(1. - fr, fr, o == vec2u(1u));
-    C.b = select(C.b, vec4f(max(b.x * b.y, 1e-4)), e);
+    C.b = select(C.b, vec4f(max(b.x * b.y, 1e-4)), e); if (dot(gn.xyz, n) > .9999 && d < fp) { same++; }
   }
+  C.even = same == 4u;
   if (all(C.b == vec4f(0.))) { C.b = near; C.alone = true; }
   return C;
 }
@@ -1170,6 +1173,16 @@ fn dl_corner_facs(C: DlCorners, i: u32) -> vec4f {
 fn dl_corner_fac(C: DlCorners, i: u32) -> f32 {
   let b = C.b * vec4f((C.m >> vec4u(i)) & vec4u(1u)); let s = dot(b, vec4f(1.));
   return select(-1., dot(b, dl_corner_facs(C, i)) / s, s > 0.);
+}
+// The slots that may light the pixel: one whose factor is 0 at every corner that knows it doesn't. Nor does one that reaches
+// none of the corners, if they lie around the pixel on its own plane (even): above that plane at the pixel, a light is above it at a corner.
+fn dl_may(C: DlCorners) -> u32 {
+  let on = select(vec4u(0u), vec4u(0xffffffffu), C.b > vec4f(0.)); let k = C.m & on; let known = k.x | k.y | k.z | k.w;
+  var f = Words(); for (var i = 0u; i < S_WORDS; i++) {
+    var w = select(select(C.w0, C.w1, (i & 1u) != 0u), select(C.w2, C.w3, (i & 1u) != 0u), i >= 2u); if (i >= 4u) { w = select(C.w4, C.w5, i == 5u); }
+    w &= on; set_word(&f, i, w.x | w.y | w.z | w.w);
+  }
+  return (lit_slots(f) & known) | select(~known, 0u, C.even);
 }
 // The lights that reach a pixel and whose factors its corners can't tell: all, if none of them lies on its surface (a strip narrower
 // than they are apart: they are on other surfaces, and on others in the next frame, as TAA's offset has it); in a
@@ -1219,12 +1232,20 @@ fn dl_behind(px: vec2u, p: vec3f, n: vec3f, ro: vec3f, m: u32) -> u32 {
   return r;
 }
 // A pixel's direct light (dl_fill_main): each light's irradiance and highlight in one visit, through the
-// factor of the pixel's corners. A light whose factor is 0 adds nothing and isn't evaluated, but for the highlight of
-// a rectangle whose centre is below the horizon (spec_rect). Lights no corner (nor the grid's, in a refined cell) knows that reach the pixel (the corners
+// factor of the pixel's corners. A light whose factor is 0 adds nothing and isn't evaluated (dl_may). Lights no corner (nor the grid's, in a refined cell) knows that reach the pixel (the corners
 // lie on surfaces facing away from them: a sliver beside an edge, the last rows of the screen) are visited again, unless
 // that surface blocks them (dl_behind), with the probes' factors, as weak lights take them; unshadowed where no probe covers p. The lights past
 // the slots come one by one, all with the one factor that the probes keep for them (dl_probes).
 struct DlOut { E: vec3f, S: vec3f }
+// as the view pass reads it, in half floats: one entry a pixel
+fn dl_pack(D: DlOut) -> vec4f {
+  let E = min(D.E, vec3f(65000.)); let S = min(D.S, vec3f(65000.));
+  return bitcast<vec4f>(vec4u(pack2x16float(E.rg), pack2x16float(vec2f(E.b, S.r)), pack2x16float(S.gb), 0u));
+}
+fn dl_unpack(h: vec4f) -> DlOut {
+  let w = bitcast<vec4u>(h); let m = unpack2x16float(w.y);
+  return DlOut(vec3f(unpack2x16float(w.x), m.x), vec3f(m.y, unpack2x16float(w.z)));
+}
 var<private> g_dl: DlOut;
 var<private> g_dl_sh: f32;   // the shadow factor of dl_add's light
 fn dl_add(L: Lit, f: f32, n: vec3f) {
@@ -1247,7 +1268,7 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, mat: Material, at: u32, C0: DlCorne
   // the first turn: the lights the corners know, and the lights past the slots; then those left
   var miss = 0u; var fr = 0.; var probes = false;
   for (var t = 0u; t < 3u; t++) {
-    var todo = g_lm.on & select(miss, ALL_SLOTS, t == 0u); miss = 0u; var ri = select(g_lm.n, 0u, t == 0u);
+    var todo = g_lm.on & select(miss, ALL_SLOTS, t == 0u) & (dl_may(C) | own); miss = 0u; var ri = select(g_lm.n, 0u, t == 0u);
     if (probes || (t == 0u && g_lm.n > 0u)) {
       let g = dl_probes(p, n, ro);
       if (t == 0u) { fr = dl_rest(g); }
@@ -1906,7 +1927,7 @@ fn dl_fill_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id
     if (!listed) { let u = dl_unsure(hit.p, hit.n, at, C); if (u != 0u && dl_own(u)) { return; } }
     dl_fill_px(px, hit.p, hit.n, mat, at, C, own);
   }
-  hist[g_di] = vec4f(g_dl.E, 0.); hist[npx() + g_di] = vec4f(g_dl.S, 0.);
+  hist[g_di] = dl_pack(g_dl);
 }
 
 // Screen tiles of 8x8 pixels (lookup.wgsl tile_light): per tile, after the near-trace quads in the view scratch,
