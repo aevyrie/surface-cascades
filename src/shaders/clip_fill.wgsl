@@ -89,9 +89,9 @@ fn bin_of(a: Brick) -> u32 {
 
 fn box_d(p: vec3f, lo: vec3f, hi: vec3f) -> f32 { return length(p - clamp(p, lo, hi)); }
 // The static instances' least distance at p, at most `cap`, read from level li, voxel h, beyond the band no more than the
-// reads say for sure: a ray steps by it. mc: the nearest's material (field_mat), x = -2 where none is within the cap
-fn nearest(p: vec3f, li: i32, h: f32, cap: f32, mc: ptr<function, vec4i>) -> f32 {
-  var best = cap; *mc = vec4i(-2);
+// reads say for sure: a ray steps by it. up: the least read itself, which the distance doesn't exceed. mc: the nearest's material (field_mat), x = -2 where none is within the cap
+fn nearest(p: vec3f, li: i32, h: f32, cap: f32, up: ptr<function, f32>, mc: ptr<function, vec4i>) -> f32 {
+  var best = cap; *up = cap; *mc = vec4i(-2);
   var todo: array<i32, 32>; var way: array<f32, 32>; var n = 0; let k = exp2(f32(li));
   var i = 0; if (bitcast<i32>(tree[0].w) == 0) { return best; }
   loop {
@@ -103,6 +103,7 @@ fn nearest(p: vec3f, li: i32, h: f32, cap: f32, mc: ptr<function, vec4i>) -> f32
         if (box_d(p, A.xyz, B.xyz) >= max(best, B.w * k)) { continue; }
         var q: vec3f; var mover: bool; let f = inst_local(bitcast<i32>(A.w), p, &q, &mover);
         var m: vec4i; var sure: f32; var d = field_ds(f, q, li, &m, &sure);
+        *up = min(*up, d);
         if (d > BAND * h) { d = max(sure, BAND * h); }
         if (d < best) { best = d; *mc = m; }
       }
@@ -126,6 +127,7 @@ fn nearest(p: vec3f, li: i32, h: f32, cap: f32, mc: ptr<function, vec4i>) -> f32
 fn free_slot(s: u32) { atomicStore(&st[cu.at.y + s], 0u); }
 fn box_row(i: u32) -> vec4i { return bitcast<vec4i>(tree[cu.at2.w + i]); }
 var<workgroup> w_far: f32;
+var<workgroup> w_up: f32;
 @compute @workgroup_size(4, 4, 4)
 fn enter(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) ix: u32) {
   let i = i32(wid.x + wid.y * nw.x); var lo = 0u; var hi = cu.n.w;   // the last box that starts at i or before
@@ -135,8 +137,8 @@ fn enter(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, 
   let here = cu.n.w > 0u && k < ng.x * ng.y * ng.z; let b0 = cu.o[li].xyz + A.xyz + g;
   // the group's bricks at once, where nothing is near
   let p0 = dense_at(b0, vec3i(0), h); let p1 = dense_at(b0 + 3, vec3i(1), h); let c = .5 * (p0 + p1); let r = .5 * length(p1 - p0);
-  var mc: vec4i;
-  if (ix == 0u && here) { w_far = nearest(c, li, h, 1e9, &mc); }
+  var mc: vec4i; var up: f32;
+  if (ix == 0u && here) { w_far = nearest(c, li, h, 1e9, &up, &mc); w_up = up; }
   workgroupBarrier();
   let q = g + vec3i(lid); if (!here || any(q >= N.xyz)) { return; }
   let b = b0 + vec3i(lid); let m = centre(b, h); let e = page_of(li, b);
@@ -144,12 +146,13 @@ fn enter(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, 
   if (old == CF_UNFILLED) { atomicSub(&st[grp], 1u); } else if (old < CF_NO_SLOT) { free_slot(old & ~CF_LIGHT); }
   // bounds from the distance `d` at `at`, if it is far enough; else the samples
   var d = w_far; var at = c; var far = d >= FAR * SLOPE * r;
-  if (!far) { d = nearest(m, li, h, 1e9, &mc); at = m; far = d >= FAR * SLOPE * DENSE_REACH * h; }
+  // (what is known at one point caps the search at the next: the tree drops all that lies farther)
+  if (!far) { d = nearest(m, li, h, w_up + SLOPE * length(m - c), &up, &mc); at = m; far = d >= FAR * SLOPE * DENSE_REACH * h; }
   let dc = d - SLOPE * length(m - at);
-  var ds: array<f32, 8>; var band = !far; var clear = true;
+  let um = up; var ds: array<f32, 8>; var band = !far; var clear = true;
   for (var j = 0; j < 8; j++) {
     let s = dense_at(b, vec3i(j & 1, (j >> 1u) & 1, j >> 2u), h);
-    if (far) { ds[j] = d - SLOPE * length(s - at); } else { ds[j] = nearest(s, li, h, 1e9, &mc); }
+    if (far) { ds[j] = d - SLOPE * length(s - at); } else { ds[j] = nearest(s, li, h, um + SLOPE * length(s - m), &up, &mc); }
     clear = clear && abs(ds[j]) >= (DENSE_REACH + BAND) * h;
   }
   band = band && !clear;
@@ -270,7 +273,7 @@ fn bone_d(i: i32, p: vec3f, m: ptr<function, f32>) -> f32 { *m = 0.; return 1e9;
 
 // voxel l of the job's brick: two texel channels' bytes (distance over the cap, 0 at 128; material id + 1, 0 for none)
 fn voxel(job: Job, l: vec3i, h: f32, cap: f32) -> u32 {
-  var mc: vec4i; let d = nearest((vec3f(job.a.xyz * 8 + l) + .5) * h, job.a.w, h, cap, &mc);
+  var mc: vec4i; var up: f32; let d = nearest((vec3f(job.a.xyz * 8 + l) + .5) * h, job.a.w, h, cap, &up, &mc);
   var id = 0u; if (mc.x != -2) { id = u32(clamp(field_mat(mc) + 1., 0., 255.)); }
   // (beyond the band rounded down, to stay a bound)
   let s = 128. + 127. * clamp(d / cap, -1., 1.); let r = u32(select(round(s), floor(s), d > BAND * h));
