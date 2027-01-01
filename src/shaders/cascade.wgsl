@@ -219,8 +219,9 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
     let gi = u32(A.y) + t.i;
     let ow = c_rad[gi];
     let old = vec3f(unpack2x16float(ow.x), unpack2x16float(ow.y).x);
-    // (with no parent to read, the texel keeps what it holds)
-    if (ps != 0u) { let P = parents(t, ps, atomicLoad(&work[o + 6u])); L = select(old, L + P.rgb, P.w > 0.); }
+    // (with no parent to read, the texel keeps what it holds; a new probe's holds the light of the slot's former one and takes
+    // its own rays' alone until a parent has light, upon which the schedule runs it again)
+    if (ps != 0u) { let P = parents(t, ps, atomicLoad(&work[o + 6u])); L = select(old, L + P.rgb, P.w > 0. || t.fresh || casc.list.z == 0u); }
     let nw = mix(L, old, select(frame.temporal, 0., t.fresh));
     let pw = rad_pack(vec4f(nw, 0.));
     c_rad[gi] = vec2u(pw.x, (pw.y & 0xffffu) | ((pk & 0xffffu) << 16u));
