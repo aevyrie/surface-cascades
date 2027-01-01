@@ -280,10 +280,12 @@ fn voxel(job: Job, l: vec3i, h: f32, cap: f32) -> u32 {
   return r | (id << 8u);
 }
 
+var<workgroup> w_go: u32;
 @compute @workgroup_size(64)
 fn composite(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_index) li: u32) {
-  // (job_args: the groups' last row may go past the jobs)
-  let j = wid.x + wid.y * nw.x; if (j >= atomicLoad(&st[W_JOBS])) { return; }
+  // (job_args: the groups' last row may go past the jobs; all threads of a group know it alike)
+  let j = wid.x + wid.y * nw.x; if (li == 0u) { w_go = u32(j < atomicLoad(&st[W_JOBS])); }
+  if (workgroupUniformLoad(&w_go) == 0u) { return; }
   let job = jobs[j]; let s = u32(job.b.x);
   brick(job, li, s);
   // layer z of the slot: the voxels' layers z and z + 4 (sdf_clip.wgsl clip_vol)

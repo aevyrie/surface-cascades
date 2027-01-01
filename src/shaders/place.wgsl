@@ -10,14 +10,15 @@
 //   give        gives them to the waiting cells before it, and snaps their probes
 //   link_slots  every probe's links to its parents, where a cell entered or a slot changed hands
 //   reset_slots a slot that took in a probe starts over
-// One run settles: with the same windows, view and field a second changes nothing, so it runs only when they change.
+// Which cells have no probe is found as they get their slots, so a run that met some is followed by another, which gives
+// those slots to cells that wait. Once none is met, the next changes nothing, and it rests until the windows or the view change.
 // A cell of the index is a global probe, -1 (no probe there) or WAITS.
 struct PlaceU {
   at: vec4u,    // st: the counts by rank, the pages' waiting cells, the slots' cells, the free slots
   at2: vec4u,   // st: the fresh slots, the listed pages; then the pages, the boxes
   n: vec4u,     // cells of the index, the first probe volume in pl_boxes, volumes, slots
-  f: vec4f,     // level 0's spacing, the probes' offset
-  work: vec4u,  // schedule.rs: the word that says a slot's links changed (+ slot), a slot's own words: first, how many
+  f: vec4f,     // level 0's spacing, the probes' offset, 1 if the windows or the view changed
+  work: vec4u,  // schedule.rs: the word that says a slot's links changed (+ slot), a slot's own words: first, how many; st: the word that says the last run met cells without a probe
   cap: array<vec4u, 16>,     // per level: slots that may be used
   spans: array<vec4u, 32>,   // per spacing (s0 2^i): the start light's first row in pl_boxes, rows, cells along x and y
 }
@@ -157,7 +158,10 @@ fn pages(@builtin(global_invocation_id) gid: vec3u) {
 }
 fn put_args(at: u32, n: u32) { pl_args[at] = min(n, MAX_GROUPS); pl_args[at + 1u] = (n + MAX_GROUPS - 1u) / MAX_GROUPS; pl_args[at + 2u] = 1u; }
 // (the slots are ranked, and given up, only for cells that wait)
-@compute @workgroup_size(1) fn page_args() { let n = atomicLoad(&st[0]); put_args(0u, n); put_args(8u, select(0u, (pu.n.w + 63u) / 64u, n > 0u)); }
+@compute @workgroup_size(1) fn page_args() {
+  let met = atomicExchange(&st[pu.work.w], 0u) > 0u; let n = select(0u, atomicLoad(&st[0]), met || pu.f.z > 0.);
+  put_args(0u, n); put_args(8u, select(0u, (pu.n.w + 63u) / 64u, n > 0u));
+}
 @compute @workgroup_size(1) fn fresh_args() {
   let n = atomicLoad(&st[1]); put_args(4u, (n + 63u) / 64u);
   put_args(8u, select(0u, (pu.n.w + 63u) / 64u, n > 0u || atomicLoad(&st[lv_at(0, L_MOVED)]) > 0u));
@@ -223,7 +227,7 @@ fn give(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @
   let free = atomicLoad(&st[lv_at(l, L_FREE)]);
   if (b == cut && atomicLoad(&st[lv_at(l, L_BELOW)]) + atomicLoad(&st[lv_at(l, L_TOOK + 1u)]) >= free) { return; }
   let page = pu.at.y + u32(w) / PAGE; let q = probe_of(a.e, a.c);
-  if (!q.ok) { g_need[lvl.num.w + w] = bitcast<u32>(-1); atomicSub(&st[page], 1u); return; }
+  if (!q.ok) { g_need[lvl.num.w + w] = bitcast<u32>(-1); atomicSub(&st[page], 1u); atomicStore(&st[pu.work.w], 1u); return; }
   var t = 0u;
   if (b < cut) { t = atomicAdd(&st[lv_at(l, L_TOOK)], 1u); } else { t = atomicLoad(&st[lv_at(l, L_BELOW)]) + atomicAdd(&st[lv_at(l, L_TOOK + 1u)], 1u); }
   if (t >= free) { return; }

@@ -76,11 +76,10 @@ pub struct Place {
     entered: Vec<Entered>,
     ran: AtomicBool,
     groups: u32,
-    /// whether this frame runs; the view of the last run, whose eye the windows follow
+    /// whether this frame runs (the GPU decides how much there is to do: place.wgsl); the view of the last run, whose eye
+    /// the windows follow
     active: bool,
     view: Option<View>,
-    /// whether the next run is to follow: cells that found no probe leave slots to those that wait
-    again: bool,
     levels: u32,
 }
 
@@ -152,11 +151,11 @@ impl Place {
         uni.at2 = [fresh, list, pages, 0];
         uni.n = [cells, 2 * n_boxes, cfg.volumes.len() as u32, slots];
         uni.f = [cfg.s0, cfg.offset, 0.0, 0.0];
-        uni.work = [words.links, words.first, words.words, 0];
+        uni.work = [words.links, words.first, words.words, list + pages];
         rings.slots.iter().enumerate().for_each(|(l, &n)| uni.cap[l][0] = n as u32);
         uni.spans = spans;
         let u = uniform_init(device, "place", &uni);
-        let st = storage_zeroed(device, "probe slots", (list + pages) as u64 * 4);
+        let st = storage_zeroed(device, "probe slots", (list + pages + 1) as u64 * 4);
         let boxes = storage_init(device, "entered cells", &boxes);
         let args = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("place dispatch sizes"),
@@ -215,7 +214,6 @@ impl Place {
             groups: 0,
             active: false,
             view: None,
-            again: false,
             levels,
         }
     }
@@ -261,10 +259,10 @@ impl Place {
         }
         // (the order changes with the cells that enter and with the way the camera looks)
         let moved = !self.entered.is_empty() || self.view.map(|v| View { eye: view.eye, ..v }) != Some(view);
-        self.active = moved || self.again;
-        self.again = moved;
+        self.active = true;
         self.view = Some(view);
-        if self.active {
+        if moved || self.uni.f[2] > 0.0 {
+            self.uni.f[2] = moved as u32 as f32;
             let (rows, groups) = tiles(&self.entered);
             self.groups = groups;
             uploads.write_buffer(&self.boxes, 0, bytemuck::cast_slice(&rows));
