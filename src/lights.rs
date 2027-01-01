@@ -241,7 +241,7 @@ impl ListPass {
     pub fn new(device: &wgpu::Device, blocks: &Blocks, dims: &[[i32; 3]], g0: &wgpu::BindGroupLayout, source: impl Fn(&'static str) -> String + Clone + Send + Sync + 'static) -> Self {
         let l = layout(device, "light lists", &[storage_entry(0, false)]);
         let lw = layout(device, "light walk", &[storage_entry(0, false), storage_entry(1, false)]);
-        let nodes: u32 = dims.iter().map(|d| crate::blocks::block_dims(*d).map(|b| b.div_ceil(4)).iter().product::<i32>() as u32).sum();
+        let nodes: u32 = dims.iter().map(|d| crate::blocks::block_dims(*d).map(|b| (b + 3) / 4).iter().product::<i32>() as u32).sum();
         let at = blocks.used(nodes);
         let used = storage_zeroed(device, "light lists used", 4 * at[3] as u64);
         let sizes = storage_init_usage(device, "light walk sizes", &SIZES, wgpu::BufferUsages::INDIRECT);
