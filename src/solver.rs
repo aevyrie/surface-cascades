@@ -547,15 +547,16 @@ enum Plan {
 
 /// wake lists (cascade.wgsl): slots, one run per frame (lod.rs LATENCY + 1: a slot is never filled while it runs)
 const WAKE_SLOTS: u32 = crate::lod::LATENCY + 1;
+const WAKE_HDR: u32 = 3;
 
 /// The wake lists' layout in words, in the LOD work buffer after the work list (from `at`; one buffer, as the cascade
-/// pass's storage bindings are at the limit): per slot `hdr` counters (one per run (rings.rs `runs`; at most the level entries), the irradiance and
-/// near-field probes), then from `at + lists` per slot `stride` words of lists (the runs' slices, `slices` in
-/// all, cascade.wgsl run_list, then the irradiance and the near-field probes, `n_total` each).
+/// pass's storage bindings are at the limit): per slot WAKE_HDR counters (the slices, the irradiance and the
+/// near-field probes), then the frame's words (cascade.wgsl), then from `at + lists` per slot `stride`
+/// words of lists (the slices, room for `slices`, then the irradiance and the near-field probes, `n_total` each), then
+/// the runs' lists of the frame, `slices` in all (cascade.wgsl run_list).
 #[derive(Clone, Copy)]
 struct WakeLayout {
     at: u32,
-    hdr: u32,
     lists: u32,
     stride: u32,
     slices: u32,
@@ -565,15 +566,39 @@ struct WakeLayout {
 
 impl WakeLayout {
     fn counter(&self, slot: u32, i: u32) -> u32 {
-        self.at + slot * self.hdr + i
+        self.at + slot * WAKE_HDR + i
     }
     fn list(&self, slot: u32) -> u32 {
         self.at + self.lists + slot * self.stride
     }
+    /// the frame's words; of them per run and key the slices that waited, and what the sweeps found, for lod.rs `apply_marks`
+    fn frame(&self) -> u32 {
+        self.at + WAKE_SLOTS * WAKE_HDR
+    }
+    fn waited(&self) -> [u32; 2] {
+        [self.frame() + self.nl, self.nl * crate::lod::KEYS as u32]
+    }
+    fn found(&self) -> u32 {
+        self.frame() + self.nl * (1 + 2 * crate::lod::KEYS as u32)
+    }
+    /// the runs' lists of the frame
+    fn runs(&self) -> u32 {
+        self.list(WAKE_SLOTS)
+    }
     /// words in all, from `at`
     fn len(&self) -> u32 {
-        self.lists + WAKE_SLOTS * self.stride
+        self.lists + WAKE_SLOTS * self.stride + self.slices
     }
+}
+
+/// wake_order.wgsl's uniform
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OrderUniform {
+    h: [u32; 4],
+    f: [u32; 4],
+    n: [u32; 4],
+    run: [[u32; 4]; MAXLV],
 }
 
 /// LOD settings for one frame (settings lod/lodPx/lodVis/lodHit + camera position).
@@ -677,6 +702,9 @@ pub struct Solver {
     wake_args_pipe: Pipe<wgpu::ComputePipeline>,
     wake_args_bg: wgpu::BindGroup,
     wake_args_u: wgpu::Buffer,
+    wake_order_pipe: [Pipe<wgpu::ComputePipeline>; 2],
+    wake_order_bg: wgpu::BindGroup,
+    wake_order_u: wgpu::Buffer,
     irr_bg_wake: wgpu::BindGroup,
     irr_u_wake: wgpu::Buffer,
     irr_bg_wake_near: wgpu::BindGroup,
@@ -994,12 +1022,11 @@ impl Solver {
         // dispatches' scratch (a chunk's) and their hit list
         let wake_lay = {
             let at = (n_units as u64 + rad_base as u64 / crate::lod::SUB_TEXELS as u64 + 10 * n_total as u64 + 16) as u32;
-            let hdr = nl as u32 + 2;
             // (the first stack's top level has its list among the levels', the others' follow)
             let top = &init.info[nls - 1];
             let slices = n_units + (nl / nls - 1) as u32 * top.n * crate::lod::units_per_probe(top.r);
             let stride = slices + 2 * n_total;
-            WakeLayout { at, hdr, lists: WAKE_SLOTS * hdr, stride, slices, n_total, nl: nl as u32 }
+            WakeLayout { at, lists: WAKE_SLOTS * WAKE_HDR + nl as u32 * (1 + 2 * crate::lod::KEYS as u32) + 1, stride, slices, n_total, nl: nl as u32 }
         };
         // (the slices' claims lie between the wake lists and the scratch; after it the hit list, the seams' and that of their texels)
         let claim0 = wake_lay.at as u64 + wake_lay.len() as u64;
@@ -1014,16 +1041,17 @@ impl Solver {
         };
         // the marks, then the wake counters of the slot run in the frame copied (lod.rs apply_marks: wake demand), then
         // the movers' read stamps (movers.rs apply_marks)
-        let need_rb = crate::lod::NeedReadback::new(device, crate::lod::mark_words(n_total), nl as u32 + MV_MARK_WORDS as u32);
+        let need_rb = crate::lod::NeedReadback::new(device, crate::lod::mark_words(n_total), wake_lay.waited()[1] + 1 + MV_MARK_WORDS as u32);
+        assert!(n_units < 1 << 24 && nl <= MAXLV, "a waiting slice's entry holds 24 bits of slice");
         let need_bits = storage_zeroed(device, "probe need bits", crate::lod::mark_words(n_total) as u64 * 4);
         let need_bits_u = uniform_init(device, "need bits", &[n_total, 0, 0, 0]);
         let nb_layout = layout(device, "need bits", &[storage_entry(0, true), storage_entry(1, false), uniform_entry(2)]);
         let need_bits_bg = bind_group(device, "need bits", &nb_layout, &[need.as_entire_binding(), need_bits.as_entire_binding(), need_bits_u.as_entire_binding()]);
         let need_bits_pipe = compute_pipeline(device, "need bits", || src("need_bits.wgsl").to_string(), &[&nb_layout]);
-        // the indirect dispatch sizes of the wake slot run each frame
+        // the indirect dispatch sizes of the wake slot run each frame, and of the next one's order
         let wake_args = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wake dispatch sizes"),
-            size: 24,
+            size: 36,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1069,7 +1097,7 @@ impl Solver {
         let uniform = |label, size| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let disp_ub = uniform("cascade dispatches", disp_stride * disp_max as u64);
         let wave_ub = uniform("cascade segments", std::mem::size_of::<WaveUniform>() as u64);
-        queue.write_buffer(&wave_ub, 0, bytemuck::cast_slice(&[0, wake_lay.at, wake_lay.stride, wake_lay.hdr, claim0 as u32, 0, 0, 0]));
+        queue.write_buffer(&wave_ub, 0, bytemuck::cast_slice(&[0, wake_lay.at, wake_lay.stride, WAKE_HDR, claim0 as u32, wake_lay.frame(), wake_lay.list(0), wake_lay.runs()]));
         let wave_bg = bind_group(
             device,
             "cascade",
@@ -1091,6 +1119,10 @@ impl Solver {
             &[work.as_entire_binding(), wake_args.as_entire_binding(), wake_args_u.as_entire_binding()],
         );
         let wake_args_pipe = compute_pipeline(device, "wake args", || src("wake_args.wgsl").to_string(), &[&wake_args_layout]);
+        let order_layout = layout(device, "wake order", &[storage_entry(0, false), storage_entry(1, false), uniform_entry(2)]);
+        let wake_order_u = uniform("wake order", std::mem::size_of::<OrderUniform>() as u64);
+        let wake_order_bg = bind_group(device, "wake order", &order_layout, &[work.as_entire_binding(), need.as_entire_binding(), wake_order_u.as_entire_binding()]);
+        let wake_order_pipe = [("wake count", "count"), ("wake order", "place")].map(|(l, e)| compute_pipeline_entry(device, l, || src("wake_order.wgsl").to_string(), e, &[&order_layout]));
 
         let r0 = init.info[0].r;
         let mut movers = crate::movers::MoverGpu::new(device, init.movers.as_ref(), r0, mover_pn_at, n_total);
@@ -1268,6 +1300,9 @@ impl Solver {
             wake_args_pipe,
             wake_args_bg,
             wake_args_u,
+            wake_order_pipe,
+            wake_order_bg,
+            wake_order_u,
             irr_bg_wake,
             irr_u_wake,
             irr_bg_wake_near,
@@ -1537,7 +1572,7 @@ impl Solver {
                 eprintln!("NEED max {} recent direct {} bounce {}", st[words - 1], rec(0x5555_5555), rec(0xaaaa_aaaa));
             }
             self.newest = self.newest.max(st[words - 1]);
-            self.movers.apply_marks(&st[words + self.wake_lay.nl as usize..], self.newest);
+            self.movers.apply_marks(&st[words + self.wake_lay.waited()[1] as usize + 1..], self.newest);
             self.marks = Some(merge_marks(self.marks.take(), st, self.n_total));
         }
         self.trails.add(&self.fields.moved);
@@ -1624,19 +1659,35 @@ impl Solver {
         let wake = lp.marks.then(|| self.turns.stamp % WAKE_SLOTS);
         if let Some(slot) = wake {
             let wl = self.wake_lay;
-            let (lists, nl) = (wl.list(slot), wl.nl);
-            let iu = IrrUniform { list: [lists + wl.slices, wl.n_total, 1, 0], near: [near_base, wl.counter(slot, nl) + 1, 0, 0] };
+            let lists = wl.list(slot);
+            let iu = IrrUniform { list: [lists + wl.slices, wl.n_total, 1, 0], near: [near_base, wl.counter(slot, 1) + 1, 0, 0] };
             uploads.write_buffer(&self.irr_u_wake, 0, bytemuck::bytes_of(&iu));
             let near_at = lists + wl.slices + wl.n_total;
-            let iu = IrrUniform { list: [near_at, wl.n_total, 1, 0], near: [near_base, wl.counter(slot, nl + 1) + 1, 0, 0] };
+            let iu = IrrUniform { list: [near_at, wl.n_total, 1, 0], near: [near_base, wl.counter(slot, 2) + 1, 0, 0] };
             uploads.write_buffer(&self.irr_u_wake_near, 0, bytemuck::bytes_of(&iu));
-            uploads.write_buffer(&self.wake_args_u, 0, bytemuck::cast_slice(&[wl.counter(slot, nl), 0, 0, 0]));
+            uploads.write_buffer(&self.wake_args_u, 0, bytemuck::cast_slice(&[wl.counter(slot, 1), wl.counter((slot + 1) % WAKE_SLOTS, 0), 0, 0]));
+            let to = (slot + crate::lod::LATENCY) % WAKE_SLOTS;
+            let mut o = OrderUniform {
+                h: [wl.counter(slot, 0), lists, wl.counter(to, 0), wl.list(to)],
+                f: [wl.frame(), wl.runs(), 4 * self.n_total, self.turns.stamp],
+                n: [wl.nl, crate::lod::LATENCY, crate::lod::KEYS as u32, wl.slices],
+                run: [[0; 4]; MAXLV],
+            };
+            for (i, &e) in self.runs.iter().enumerate() {
+                let c = &self.cascades[e].info;
+                let all = c.n * crate::lod::units_per_probe(c.r);
+                let (first, nls) = (self.lx.c[e][3] as u32, self.boxes.nls);
+                // (cascade.wgsl run_list)
+                let list = first + if e % nls + 1 == nls { (e / nls) as u32 * all } else { 0 };
+                o.run[i] = [w.wake.get(i).map_or(0, |&w| w.min(all)), list, first, 0];
+            }
+            uploads.write_buffer(&self.wake_order_u, 0, bytemuck::bytes_of(&o));
         }
         self.need_rb.want = lp.marks;
         uploads.write_buffer(&self.need_bits_u, 4, bytemuck::cast_slice(&[self.newest.saturating_sub(crate::lod::HOLD), self.newest]));
         self.lod_stats = self.runs.iter().enumerate().map(|(i, &e)| [self.cascades[e].info.n, self.batch.n_act.get(i).copied().unwrap_or(0), w.seg[i].1]).collect();
         if std::env::var_os("LOD_DEBUG").is_some() {
-            eprintln!("LOD texels {} work {} of {} wake {:?} cam {:?} R {r} stats {:?} sub {:?} irr {:?} near {:?}", w.texels, w.work, lp.work, w.wake, cam, self.lod_stats, w.sub.iter().map(|s| s.1).collect::<Vec<_>>(), w.irr, w.near);
+            eprintln!("LOD texels {} work {} of {} wake {:?} cam {:?} R {r} stats {:?} sub {:?} sweep {} irr {:?} near {:?}", w.texels, w.work, lp.work, w.wake, cam, self.lod_stats, w.sub.iter().map(|s| s.1).collect::<Vec<_>>(), w.dirs.iter().map(|d| d.1 * d.2).sum::<u32>(), w.irr, w.near);
         }
         if lp.track_age {
             for (i, (&(o, n), &(od, nd, _))) in w.seg.iter().zip(&w.dirs).enumerate() {
@@ -1661,8 +1712,8 @@ impl Solver {
     fn write_waves(&mut self, uploads: &mut crate::gpu_util::Uploads, work: Option<(&crate::lod::LodWork, bool)>) {
         let sub_t = crate::lod::SUB_TEXELS;
         let mut u = WaveUniform::zeroed();
-        u.n = [0, self.wake_lay.at, self.wake_lay.stride, self.wake_lay.hdr];
-        u.m = [self.claim0, 0, 0, 0];
+        u.n = [0, self.wake_lay.at, self.wake_lay.stride, WAKE_HDR];
+        u.m = [self.claim0, self.wake_lay.frame(), self.wake_lay.list(0), self.wake_lay.runs()];
         let mut groups = 0u32;
         // each run's first workgroup, and the end
         let mut at = vec![0u32];
@@ -1838,8 +1889,8 @@ impl Solver {
     /// coarse probes).
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         let get4 = |[a, b, c, d]: &[Pipe<wgpu::ComputePipeline>; 4]| Some([a.get()?, b.get()?, c.get()?, d.get()?]);
-        let (Some(words), Some(casc), Some(shade), Some(irr_pipe), Some(near_pipe), Some(near_irr_pipe), Some(reset_pipe), Some(wake_args_pipe)) =
-            (self.hit.words.pipe(), get4(&self.casc_pipe), self.hit.pipe.get(), self.irr_pipe.get(), self.near_pipe.get(), self.near_irr_pipe.get(), self.reset_pipe.get(), self.wake_args_pipe.get())
+        let (Some(words), Some(casc), Some(shade), Some(irr_pipe), Some(near_pipe), Some(near_irr_pipe), Some(reset_pipe), Some(wake_args_pipe), Some(wake_count), Some(wake_place)) =
+            (self.hit.words.pipe(), get4(&self.casc_pipe), self.hit.pipe.get(), self.irr_pipe.get(), self.near_pipe.get(), self.near_irr_pipe.get(), self.reset_pipe.get(), self.wake_args_pipe.get(), self.wake_order_pipe[0].get(), self.wake_order_pipe[1].get())
         else {
             return;
         };
@@ -1870,7 +1921,7 @@ impl Solver {
             }
             self.need_rb.copy(enc, slot, &self.need_bits);
             let n = 4 * MV_MARK_WORDS as u64;
-            self.need_rb.copy_extra(enc, slot, &self.need, 4 * self.need_len as u64 - n, 4 * self.wake_lay.nl as u64, n);
+            self.need_rb.copy_extra(enc, slot, &self.need, 4 * self.need_len as u64 - n, 4 * self.wake_lay.waited()[1] as u64 + 4, n);
             slot
         });
         let irr_count = match lod {
@@ -1890,6 +1941,16 @@ impl Solver {
             for (bg, at) in v.march.1.iter().zip([0, 256]) {
                 pass.set_bind_group(1, bg, &[]);
                 pass.dispatch_workgroups_indirect(&v.args, at);
+            }
+        }
+        // which of the slices that wait in the slot run now
+        if wake.is_some() {
+            serial_barrier(enc);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("wake order"), timestamp_writes: timer.writes("wake order") });
+            pass.set_bind_group(0, &self.wake_order_bg, &[]);
+            for pipe in [&wake_count, &wake_place] {
+                pass.set_pipeline(pipe);
+                pass.dispatch_workgroups_indirect(&self.wake_args, 24);
             }
         }
         // the cascades: each chunk's trace, its listed seams' marches and their results, the shading of its hits, then its merge, wave by wave (top-down: each reads
@@ -1990,7 +2051,15 @@ impl Solver {
             pass.set_bind_group(0, &self.g0_irr, &[]);
             pass.set_bind_group(1, &self.irr_bg_wake, &[]);
             pass.dispatch_workgroups_indirect(&self.wake_args, 0);
-            self.hit.moves.run(&mut pass, &words, WAKE + slot as usize);
+            drop(pass);
+            let wl = &self.wake_lay;
+            let [at, n] = wl.waited().map(|w| 4 * w as u64);
+            if let Some(rb) = rb {
+                self.need_rb.copy_extra(enc, rb, &self.work, at, 0, n);
+                self.need_rb.copy_extra(enc, rb, &self.work, 4 * wl.found() as u64, n, 4);
+            }
+            enc.clear_buffer(&self.work, 4 * wl.counter(slot, 0) as u64, Some(4 * WAKE_HDR as u64));
+            enc.clear_buffer(&self.work, 4 * wl.frame() as u64, Some(4 * (wl.found() + 1 - wl.frame()) as u64));
         }
         self.movers.encode(enc, timer, &self.g0, &self.g0_irr, &self.hit);
     }

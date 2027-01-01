@@ -53,6 +53,7 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "view.wgsl",
     "wake_args.wgsl",
     "words.wgsl",
+    "wake_order.wgsl",
 );
 
 #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
@@ -336,6 +337,7 @@ pub mod tests {
                 ("clip sharp", format!("{}\n{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"), src("clip_sharp.wgsl"))),
                 ("wake args", src("wake_args.wgsl").to_string()),
                 ("words", src("words.wgsl").to_string()),
+                ("wake order", src("wake_order.wgsl").to_string()),
                 ("need bits", src("need_bits.wgsl").to_string()),
                 ("ring reset", format!("const VIS_WORDS: i32 = {};\n{}", crate::solver::VIS_WORDS, src("ring_reset.wgsl"))),
                 ("taa", format!("{}\n{}", src("camera.wgsl"), src("taa.wgsl"))),

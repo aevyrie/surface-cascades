@@ -26,9 +26,10 @@
 // list: offset, count, mode (0: every probe, 1: the work list, 2: this frame's wake list of the run, count at most
 // list.y), texels per entry (0: a slice's; else a sub-unit's, lod.rs SUB_TEXELS)
 struct Casc { lv: i32, ulv: i32, has_upper: u32, wg0: u32, list: vec4u }
-// n.x = segments (four per level entry); y, z, w: where the wake lists start in `work`, words per slot of
-// lists, words per slot of counters (wake_hdr, wake_list). m.x: where the slices' claims start in `work`.
-// (list.w: 0 a slice's texels; SUB_TEXELS a sub-unit's; else those of one of the sweep's DIRS directions, lod.rs Sweep)
+// n.x = segments (four per level entry); y, z, w: where the wake slots' counters start in `work`, words per slot of
+// lists, words per slot of counters (wake_hdr, wake_list). m: where in `work` start the slices' claims, the words of
+// this frame, the slots' lists, and the runs' lists of this frame (wake_order.wgsl).
+// (list.w: 0 a slice's texels; SUB_TEXELS a sub-unit's; else those of a step of the sweep, 1 of every DIRS, lod.rs Sweep)
 struct Wave { n: vec4u, m: vec4u, seg: array<Casc, 256> }
 struct ParentLink { idx: array<vec4i, 2>, w: array<vec4f, 2> }
 @group(1) @binding(0) var<uniform> disp: Disp;   // d: its first workgroup of the range, its workgroups, then hit_put.wgsl's
@@ -36,19 +37,32 @@ struct ParentLink { idx: array<vec4i, 2>, w: array<vec4f, 2> }
 var<private> casc: Casc;   // this workgroup's run (texel_id: with its texel's level entry)
 @group(1) @binding(1) var<storage, read> c_par: array<ParentLink>;   // per global probe index
 @group(1) @binding(2) var<storage, read_write> c_rad: array<vec2u>;   // all levels, rgba16f with the seam code as alpha
-// LOD work list (per level a segment of (probe << 2) | needed << 1 | fresh; unused when casc.list.z == 0), then from
-// wave.n.y the wake lists, then per slice its last claim (claim_at), then the dispatches' scratch
-// and hit list. Wake lists (solver.rs): WAKE_SLOTS slots, slot
-// T % WAKE_SLOTS run in frame T. First the slots' counters (wake_hdr): one per
-// run (at most the level entries), then the level-0 probes and the coarse probes that integrate (irradiance.wgsl, near_irr.wgsl); its
-// lists (wake_list): per run (run_list) the slice entries ((slice << 2) | needed << 1),
-// then the level-0 probes, then the coarse ones (global probe << 1).
+// LOD work list (per level a segment of (probe << 2) | needed << 1 | fresh; unused when casc.list.z == 0), then the
+// wake lists, then per slice its last claim (claim_at), then the dispatches' scratch and hit list.
+// Wake lists (solver.rs): WAKE_SLOTS slots, slot T % WAKE_SLOTS run in frame T. First the slots' counters (wake_hdr): the
+// slices, the level-0 probes and the coarse probes that integrate (irradiance.wgsl, near_irr.wgsl). Then this frame's
+// words: per run (run_of) the slices in its list, then per run and key the slices waiting, then as many
+// for wake_order.wgsl, then what the sweep found (WAKE_FOUND). Then the slots' lists (wake_list): the slices ((run << 25) |
+// (slice among all levels' << 1) | needed), the level-0 probes, the coarse ones (global probe << 1). Last the runs' lists
+// of this frame (run_list), entries as in the work list.
 @group(1) @binding(3) var<storage, read_write> work: array<atomic<u32>>;
 const LATENCY: u32 = 4u;   // = lod.rs LATENCY
 const WAKE_SLOTS: u32 = 5u;   // LATENCY + 1: a slot is never filled while it is run
 fn wake_hdr(slot: u32) -> u32 { return wave.n.y + slot * wave.n.w; }
-fn wake_list(slot: u32) -> u32 { return wave.n.y + WAKE_SLOTS * wave.n.w + slot * wave.n.z; }
-// The run of level entry lv, and where its list starts in a slot's: the levels' first, each from its first slice, the
+fn wake_list(slot: u32) -> u32 { return wave.m.z + slot * wave.n.z; }
+fn wake_room() -> u32 { return wave.n.z - 2u * u32(lvl.num.y); }   // slices a slot's list holds
+// A waiting slice's key: the size of its change (relative to the slice's light, CHANGE_REL) by doublings from CHANGE_REL
+// up to all of it, and among equals those of probes a pixel reads first.
+const SIZES: u32 = 9u;   // = lod.rs SIZES
+const KEYS: u32 = 2u * SIZES;
+fn wake_key(rel: f32, needed: bool) -> u32 {
+  return 2u * u32(clamp(floor(log2(max(rel, CHANGE_REL) / CHANGE_REL)), 0., f32(SIZES - 1u))) + u32(needed);
+}
+// The word of this frame that sums what the sweep's steps found: change · texels, of the texels it traced and of the
+// slices it queued by them
+fn wake_found() -> u32 { return wave.m.y + u32(lvl.num.x) * (1u + 2u * KEYS); }
+const FOUND_Q: f32 = 1024.;   // = lod.rs FOUND_Q
+// The run of level entry lv, and where its list starts among the runs': the levels' first, each from its first slice, the
 // top level's for the first stack, then the other stacks' tops, each with room for every slice of the level.
 fn is_top(lv: i32) -> bool { return lv % lvx.st.x + 1 == lvx.st.x; }
 fn run_of(lv: i32) -> u32 { return u32(lv % lvx.st.x + select(0, lv / lvx.st.x, is_top(lv))); }
@@ -94,7 +108,7 @@ const CONE_K: f32 = 0.;
 const CHANGE_REL: f32 = .002;
 // highest level whose hits mark bounce sources (coarse levels' long rays would mark most of the scene)
 const BOUNCE_MARK_LV: i32 = 0;
-// merge: per run of a slice, a sub-unit or a direction in the workgroup (at most 64) Σ|Δ luminance|, Σ luminance (fixed point), changed
+// merge: per run of a slice, a sub-unit or a slice's texels of a sweep step in the workgroup (at most 64) Σ|Δ luminance|, Σ luminance (fixed point), changed
 // reads
 var<workgroup> w_acc: array<atomic<u32>, 192>;
 var<workgroup> w_q: array<u32, 64>;   // per run: its global slice + 1 if it queues the slice (0: not)
@@ -105,9 +119,10 @@ const SLICE: u32 = 64u;   // = lod.rs SLICE
 // slices per probe of an r x r map (= lod.rs units_per_probe): at most SLICE texels each, at least r / 4
 fn slices(r: u32) -> u32 { return max(max(r * r / SLICE, r / 4u), 1u); }
 const SUB_TEXELS: u32 = 8u;   // = lod.rs SUB_TEXELS
-// The texel j of an r x r map (r a power of two) in the order slices, sub-units and the sweep's directions count them in:
-// along a Z curve (= lod.rs z_dec), so each is a block of the map, and a level's block holds the finer directions of the
-// coarser map's texel at the same place in the order. The radiance is stored by rows.
+const DIRS: u32 = 16u;   // = lod.rs DIRS
+// The texel j of an r x r map (r a power of two) in the order slices and sub-units count them in: along a Z curve (=
+// lod.rs z_dec), so each is a block of the map. A step of the sweep takes the same one of every DIRS texels of it: one of
+// each block of 4 x 4, which is a direction of the map two levels finer. The radiance is stored by rows.
 fn z_dec(j: u32) -> vec2u {
   var v = vec2u(j, j >> 1u) & vec2u(0x55555555u);
   v = (v | (v >> vec2u(1u))) & vec2u(0x33333333u);
@@ -143,15 +158,15 @@ fn texel_id(i0: u32) -> Tx {
     if (n >= casc.list.y) { return t; }
     var at = casc.list.x;
     if (casc.list.z == 2u) {
-      let ws = u32(frame.lod2.w) % WAKE_SLOTS;
-      if (n >= atomicLoad(&work[wake_hdr(ws) + run_of(casc.lv)])) { return t; }
-      at = wake_list(ws) + run_list(casc.lv);
+      if (n >= atomicLoad(&work[wave.m.y + run_of(casc.lv)])) { return t; }
+      at = wave.m.w + run_list(casc.lv);
     }
     let e = atomicLoad(&work[at + n]);
     t.fresh = (e & 1u) != 0u; t.ent = e & ~1u;
     // a probe read for visible pixels: its hits' reads mark the probes they read
     t.mark = select(0u, 2u, (e & 2u) != 0u && casc.lv % lvx.st.x <= BOUNCE_MARK_LV);
-    i = (e >> 2u) * span + i % span;   // slices are consecutive within a probe
+    if (is_step()) { i = (e >> 2u) / DIRS * rr + (i % span) * DIRS + (e >> 2u) % DIRS; }
+    else { i = (e >> 2u) * span + i % span; }   // slices are consecutive within a probe
   } else if (i >= u32(A.w) * rr) { return t; }
   if (g_watch) { g_since = g_need[4u * u32(lvl.num.y) + 4u * (u32(C.w) + i / (rr / slices(r)))]; }
   t.ok = true; t.s = i; t.k = i / rr;
@@ -160,6 +175,8 @@ fn texel_id(i0: u32) -> Tx {
   t.uv = z_dec(i % rr); t.i = t.k * rr + t.uv.y * r + t.uv.x;
   return t;
 }
+// Whether the workgroup runs a step of the sweep: entries probe · DIRS + step
+fn is_step() -> bool { return casc.list.w != 0u && casc.list.w != SUB_TEXELS; }
 fn tx_dir(t: Tx) -> vec3f { return oct_dec((vec2f(t.uv) + .5) / f32(t.r) * 2. - 1.); }
 
 // The claim of a texel's slice in `work`: (stamp << 1) | claimed fresh
@@ -239,10 +256,12 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
   let pk = atomicLoad(&work[o + 3u]);
   t.ok = t.ok && (pk & RAN) != 0u;
   let rr = t.r * t.r;
-  // a slice, or a sub-unit of one (a moving object's texels, lod.rs mark_moved): its run of texels in the workgroup
+  // a slice, a sub-unit of one (a moving object's texels, lod.rs mark_moved) or the texels of one a sweep step takes: its
+  // run of texels in the workgroup
   let span = rr / slices(t.r);
   if (t.ok && casc.list.z == 2u) { t.ok = (atomicLoad(&work[claim_at(t, span)]) & 1u) == 0u; }
-  let unit = select(span, casc.list.w, casc.list.w != 0u);
+  let swp = is_step();
+  let unit = select(select(span, casc.list.w, casc.list.w != 0u), span / DIRS, swp);
   let slot = li / unit;
   let A = lvx.a[casc.lv]; let C = lvx.c[casc.lv];
   if (t.ok) {
@@ -269,9 +288,12 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
   // this update or since it last counted as changed (so slow drift, bounce light converging in small steps, adds up).
   // A changed slice stamps its probe, which wakes the probe's readers. A changed slice, or one that read probes
   // changed since its previous update, queues itself in the wake list of the next frame of its LATENCY round-robin
-  // slot (once per slot). A fresh slice's history was stale: its first update sets the reference; it stamps its probe
+  // slot (once per slot), by the size of the change it still has to follow (wake_key): of a part of its texels what
+  // they moved by; of a slice updated whole what it may be expected to move by within LATENCY frames more, at the pace of this
+  // change since its last update. A fresh slice's history was stale: its first update sets the reference; it stamps its probe
   // (new light for its readers), and queues itself when it read probes changed or fresh themselves (on load, the
-  // bounce that its first update could not see yet). A sub-unit counts its own change against the same limit and leaves the slice's stored luminance and update
+  // bounce that its first update could not see yet). A sub-unit counts its own change against the same limit, a sweep step's
+  // texels theirs as the slice's, and both leave the slice's stored luminance and update
   // stamp (its other texels were not traced); changed, or reading changed probes, it queues its slice the same way, so
   // the texels a moving object reached trace again within the deadline, their hits shaded by the irradiance the move
   // fed since (the moving object's light in their second bounce).
@@ -285,21 +307,31 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
     let gu = su + 4u * gs;
     let st = u32(frame.lod2.w);
     let part = unit != span;
-    let dl = f32(atomicLoad(&w_acc[slot * 3u])); var lu = atomicLoad(&w_acc[slot * 3u + 1u]);
+    let dl = f32(atomicLoad(&w_acc[slot * 3u])) * select(1., f32(DIRS), swp); var lu = atomicLoad(&w_acc[slot * 3u + 1u]);
     if (part) { lu = g_need[gu + 2u]; } else { g_need[gu + 2u] = lu; }
     let upl = rr / span; let u0 = gs - (gs - s0) % upl;
     var tot = 0.;
     for (var s = 0u; s < upl; s++) { tot += f32(g_need[su + 4u * (u0 + s) + 2u]); }
-    let lim = CHANGE_REL * max(f32(lu), tot / f32(upl));
-    var changed = false;
+    let base = max(f32(lu), tot / f32(upl)); let lim = CHANGE_REL * base;
+    let moved = select(max(dl, abs(f32(lu) - f32(g_need[gu + 3u]))), dl, part);
+    var changed = false; var rel = 0.;
     if (t.fresh) { g_need[gu + 3u] = lu; g_need[gk + 2u] = st; }
-    else if (dl > lim || abs(f32(lu) - f32(g_need[gu + 3u])) > lim) {
-      changed = true; w_c[slot] = select(0u, g + 1u, g_need[gk + 2u] != st); g_need[gk + 2u] = st;
+    else if (moved > lim) {
+      changed = true; rel = min(moved / max(base, 1.), 1.); w_c[slot] = select(0u, g + 1u, g_need[gk + 2u] != st); g_need[gk + 2u] = st;
       if (!part) { g_need[gu + 3u] = lu; }
     }
     let cr = atomicLoad(&w_acc[slot * 3u + 2u]);
     let T = st + LATENCY - (gs + st) % LATENCY;
-    if ((changed || cr > 0u) && g_need[gu + 1u] != T) { w_q[slot] = gs + 1u; }
+    let now = rel;
+    if (!part) { rel *= min(f32(LATENCY) / f32(max(st - min(g_need[gu], st), 1u)), 1.); changed = rel >= CHANGE_REL; }
+    if (changed || cr > 0u) {
+      // (a slice that waits takes the larger key)
+      let w = g_need[gu + 1u]; if ((w >> 5u) != T) { w_q[slot] = gs + 1u; }
+      g_need[gu + 1u] = max(w, (T << 5u) | wake_key(rel, (t.ent & 2u) != 0u));
+    }
+    if (swp && now > 0.) {
+      atomicAdd(&work[wake_found()], u32(now * FOUND_Q * f32(select(unit, span, w_q[slot] != 0u))));
+    }
   }
   workgroupBarrier();
   // queue: the slot's slice, unless an earlier run in the workgroup queues it (a slice's sub-units are consecutive in
@@ -312,29 +344,25 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
     let gu = su + 4u * gs;
     let st = u32(frame.lod2.w);
     let upl = rr / span;
-    // (runs shorter than a sub-unit are each another probe's)
-    let alone = unit < SUB_TEXELS;
     var first = w_q[slot] != 0u;
-    if (!alone) { for (var s = 0u; s < slot; s++) { first = first && w_q[s] != w_q[slot]; } }
+    if (casc.list.w == SUB_TEXELS) { for (var s = 0u; s < slot; s++) { first = first && w_q[s] != w_q[slot]; } }
     if (first) {
       let T = st + LATENCY - (gs + st) % LATENCY;
-      g_need[gu + 1u] = T;
       let ws = T % WAKE_SLOTS;
-      let n = atomicAdd(&work[wake_hdr(ws) + run_of(casc.lv)], 1u);
-      // the slice's entry (a sub-unit's entry names the sub-unit)
-      if (n < u32(A.w) * upl) { atomicStore(&work[wake_list(ws) + run_list(casc.lv) + n], ((gs - s0) << 2u) | (t.ent & 2u)); }
+      let n = atomicAdd(&work[wake_hdr(ws)], 1u);
+      if (n < wake_room()) { atomicStore(&work[wake_list(ws) + n], (run_of(casc.lv) << 25u) | (gs << 1u) | ((t.ent >> 1u) & 1u)); }
     }
-    // (a slice the sweep updates by its directions counts from the first of them)
-    if (unit == span || (casc.list.w != SUB_TEXELS && t.s % span == 0u)) { g_need[gu] = st; }
+    // (a slice the sweep updates by its steps counts from the first of them)
+    if (unit == span || (swp && t.s % span == 0u)) { g_need[gu] = st; }
     // the probe's integration follows: at level 0 for a slice run from the wake list (lod.rs lists the others'), for a
     // coarser probe on its first change this frame, whichever run it is
     let lv0 = casc.lv % lvx.st.x == 0;
     var integ = w_c[slot] != 0u;
     if (lv0) { integ = casc.list.z == 2u; }
-    else if (!alone) { for (var s = 0u; s < slot; s++) { integ = integ && w_c[s] != w_c[slot]; } }
+    else { for (var s = 0u; s < slot; s++) { integ = integ && w_c[s] != w_c[slot]; } }
     if (integ) {
-      let ws = st % WAKE_SLOTS; let N = u32(lvl.num.y); let U = wave.n.z - 2u * N; let c = select(1u, 0u, lv0);
-      let n = atomicAdd(&work[wake_hdr(ws) + u32(lvl.num.x) + c], 1u);
+      let ws = st % WAKE_SLOTS; let N = u32(lvl.num.y); let U = wake_room(); let c = select(1u, 0u, lv0);
+      let n = atomicAdd(&work[wake_hdr(ws) + 1u + c], 1u);
       if (n < N) { atomicStore(&work[wake_list(ws) + U + c * N + n], g << 1u); }
     }
   }
