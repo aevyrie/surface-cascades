@@ -69,10 +69,6 @@ fn mover_light(p: vec3f, n: vec3f, on: i32, known: bool) -> MoverE {
       sh = true; w = 1. - smoothstep(0., range, dy.x);
     }
   }
-  if (g_mark != 0u) {
-    let a = mv_mark_at(m, i32(g_mark) - 1); let st = u32(frame.lod2.w);
-    if (g_need[a] != st) { g_need[a] = st; }
-  }
   let Rt = transpose(mu.rot[m]);
   let e = mv_irr(m, Rt * (p - mu.pos[m].xyz), Rt * n, sh, &wr);
   return MoverE(e, clamp(wr / .1, 0., 1.) * w);
