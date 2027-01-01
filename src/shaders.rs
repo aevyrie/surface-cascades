@@ -19,6 +19,8 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "camera.wgsl",
     "cascade.wgsl",
     "clip_composite.wgsl",
+    "clip_fill.wgsl",
+    "clip_plain.wgsl",
     "clip_sharp.wgsl",
     "common.wgsl",
     "entries.wgsl",
@@ -333,8 +335,10 @@ pub mod tests {
         }
         srcs.extend(
             [
-                ("clip composite", format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"))),
-                ("clip sharp", format!("{}\n{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"), src("clip_sharp.wgsl"))),
+                ("clip movers", format!("{}\n{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"), src("clip_plain.wgsl"))),
+                ("clip movers sharp", format!("{}\n{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"), src("clip_sharp.wgsl"))),
+                ("clip fill", format!("{}\n{}\n{}", src("fields.wgsl"), src("clip_fill.wgsl"), src("clip_plain.wgsl"))),
+                ("clip fill sharp", format!("{}\n{}\n{}", src("fields.wgsl"), src("clip_fill.wgsl"), src("clip_sharp.wgsl"))),
                 ("wake args", src("wake_args.wgsl").to_string()),
                 ("words", src("words.wgsl").to_string()),
                 ("need bits", src("need_bits.wgsl").to_string()),

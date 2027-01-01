@@ -1,22 +1,16 @@
-// Clipmap composite (clipmap.rs): one workgroup per brick job. A job computes its brick's 9³ voxels (the brick and
-// its neighbours' first layer): per voxel the least distance over the instances listed for the brick (those that come
-// within the cap of it), beyond the band no more than the fields' reads say for sure, since a ray steps by it, clamped
-// to the cap, and the material id at the nearest instance's voxel. They go to the staging buffer as RG8 texels
-// (sdf_clip.wgsl clip_dec: the distance over the cap, 0 at 128; the id + 1, 0 for none), from which the CPU's copies put each brick in its pool slot: jobs in groups of STAGE_LANES, a group's 81 rows (y,
-// then z) STAGE_ROW bytes apart, a job's 9 texels of a row at 20 bytes per lane (5 words, the last half used), so a
-// copy's rows are a multiple of 256 bytes apart, as buffer-to-texture copies need. The rigid movers' bricks (entry
-// point movers, clip_movers.rs) go straight to their own pool, whose format shaders can write.
+// The movers' bricks (clip_movers.rs, clipmap.rs): one workgroup per brick job. A job computes its brick's 9³ voxels (the
+// brick and its neighbours' first layer): per voxel the least distance over the movers and bones listed for the brick,
+// beyond the band no more than the fields' reads say for sure, since a ray steps by it, clamped to the cap, and the
+// material id at the nearest one's voxel. They go to the brick's slot in the movers' pool as sdf_clip.wgsl clip_dec reads
+// them: the distance over the cap, 0 at 128; the id + 1, 0 for none. clip_plain.wgsl or clip_sharp.wgsl follows (`brick`).
 @group(0) @binding(7) var sdf_samp: sampler;
-struct CompU { lv: array<vec4f, 8>, pool: vec4u }   // per level (voxel h, cap); -, first bone's job, jobs, first job
+struct CompU { lv: array<vec4f, 8>, pool: vec4u }   // per level (voxel h, cap); -, first bone's job
 struct Job { a: vec4i, b: vec4i }                    // a: world brick, level; b: pool slot, list offset, count
 @group(1) @binding(0) var<uniform> cu: CompU;
 @group(1) @binding(1) var<storage, read> jobs: array<Job>;
 @group(1) @binding(2) var<storage, read> c_list: array<i32>;
-@group(1) @binding(3) var<storage, read_write> stage: array<u32>;
 @group(1) @binding(4) var mv_pool: texture_storage_3d<rgba8unorm, write>;
 const MV_XY: i32 = 32;          // clip_movers.rs MV_XY
-const STAGE_LANES: u32 = 12u;   // clipmap.rs STAGE_LANES
-const STAGE_ROW: u32 = 64u;     // words: 256 bytes
 const BAND: f32 = 2.;           // clipmap.rs BAND
 
 // Distance from bone i of the skinned meshes' bodies (skin.rs PosedBone rows, four vec4f in place of two jobs): a
@@ -27,6 +21,10 @@ fn bone_d(i: i32, p: vec3f, m: ptr<function, f32>) -> f32 {
   let q = vec3f(dot(bitcast<vec4f>(A.a), w), dot(bitcast<vec4f>(A.b), w), dot(bitcast<vec4f>(B.a), w));
   return length(vec3f(max(abs(q.xy) - s.xy, vec2f(0.)), q.z)) - s.z;
 }
+
+fn list_n(job: Job) -> i32 { return job.b.z; }
+fn list_at(job: Job, k: i32) -> i32 { return c_list[job.b.y + k]; }
+fn list_make(job: Job, h: f32, cap: f32) -> bool { return true; }
 
 // voxel l of the job's brick: two RG8 texels' bytes (distance, id)
 fn voxel(job: Job, l: vec3i, h: f32, cap: f32) -> u32 {
@@ -50,29 +48,13 @@ fn voxel(job: Job, l: vec3i, h: f32, cap: f32) -> u32 {
 }
 
 @compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
-  let j = wid.x + 65535u * wid.y;
-  if (j >= cu.pool.z) { return; }
-  let job = jobs[cu.pool.w + j];
-  let L = cu.lv[job.a.w]; let h = L.x; let cap = L.y;
-  let base = (j / STAGE_LANES) * 81u * STAGE_ROW + (j % STAGE_LANES) * 5u;
-  // 81 rows of 5 words: texels 2w, 2w + 1 (w < 4), texel 8 alone
-  for (var i = li; i < 405u; i += 64u) {
-    let row = i / 5u; let w = i % 5u;
-    let y = i32(row % 9u); let z = i32(row / 9u);
-    var v = voxel(job, vec3i(i32(2u * w), y, z), h, cap);
-    if (w < 4u) { v |= voxel(job, vec3i(i32(2u * w) + 1, y, z), h, cap) << 16u; }
-    stage[base + row * STAGE_ROW + w] = v;
-  }
-}
-
-@compute @workgroup_size(64)
 fn movers(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
-  let job = jobs[cu.pool.w + wid.x]; let L = cu.lv[job.a.w];
-  let s = job.b.x; let o = 9 * vec3i(s % MV_XY, (s / MV_XY) % MV_XY, s / (MV_XY * MV_XY));
+  let job = jobs[wid.x]; let s = job.b.x;
+  // (their records follow the static slots')
+  brick(job, li, u32(su.clip.z) + u32(s));
+  let o = 9 * vec3i(s % MV_XY, (s / MV_XY) % MV_XY, s / (MV_XY * MV_XY));
   for (var i = i32(li); i < 729; i += 64) {
-    let l = vec3i(i % 9, (i / 9) % 9, i / 81);
-    let v = voxel(job, l, L.x, L.y);
-    textureStore(mv_pool, o + l, vec4f(f32(v & 255u), f32(v >> 8u), 0., 0.) / 255.);
+    let v = w_vox[i];
+    textureStore(mv_pool, o + vec3i(i % 9, (i / 9) % 9, i / 81), vec4f(f32(v & 255u), f32(v >> 8u), 0., 0.) / 255.);
   }
 }
