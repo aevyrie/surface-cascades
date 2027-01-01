@@ -96,11 +96,26 @@ BLENDER = os.environ.get("BLENDER", "blender")
 # reference contains changes (the light paths or settings Cycles renders with); edits to the scripts that don't change
 # the image keep every cached reference.
 CYCLES_REF_VERSION = 1
+# A scene with a sky map adds the map's bytes to its key (its turn and strength are in the glb) and this, which changes
+# only when tools/sky_world.py lays a map on the sky in another way. Keys of scenes without a map hold neither.
+CYCLES_SKY_VERSION = 1
+
+
+def sky_key(glb, name):
+    """what the sky map of the glb's glTF scene `name` (none: its default one) adds to its references' key"""
+    data = open(glb, "rb").read()
+    g = json.loads(data[20:20 + int.from_bytes(data[12:16], "little")])
+    scenes = g.get("scenes") or [{}]
+    scene = next((s for s in scenes if s.get("name") == name), None) if name else scenes[g.get("scene", 0)]
+    path = ((scene or {}).get("extras") or {}).get("environment", {}).get("map")
+    if not path:
+        return ""
+    return f" sky{CYCLES_SKY_VERSION} {hashlib.sha256(open(os.path.join(ROOT, path), 'rb').read()).hexdigest()}"
 
 
 def cycles_key(glb, t_ms, cam, direct, name):
     h = hashlib.sha256(open(glb, "rb").read())
-    h.update(f"v{CYCLES_REF_VERSION} {CYCLES_NOISE} 640x400 {t_ms} {cam} {direct} {name}".encode())
+    h.update(f"v{CYCLES_REF_VERSION} {CYCLES_NOISE} 640x400 {t_ms} {cam} {direct} {name}{sky_key(glb, name)}".encode())
     return h.hexdigest()[:16]
 
 
