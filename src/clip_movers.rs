@@ -72,6 +72,11 @@ impl MoverBricks {
         }
     }
 
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        MV_SLOTS - self.free.len()
+    }
+
     /// The movers' bricks at this frame's poses, `levels` being each level's voxel and window origin: `set` takes the
     /// page words that may have changed (level, page, word), and `jobs` the bricks to composite: those with a mover
     /// that moved, came near or left, and those new to their slot (all of them where the last jobs were not run).
