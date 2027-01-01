@@ -488,7 +488,7 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, queue: Res<RenderQueue
         if gi.starting && gi.have_image {
             let _entered = gi.gpu.enter();
             let enc = ctx.command_encoder();
-            gi.timer.frame_begin(enc);
+            gi.timer.frame_begin(enc, gi.frame.timed);
             gi.uploads.flush(device.wgpu_device(), &queue, enc);
             gi.view.encode_start(enc, &mut gi.timer, &gi.solver);
         }
@@ -502,7 +502,7 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, queue: Res<RenderQueue
     let _entered = gi.gpu.enter();
     let t0 = Instant::now();
     let enc = ctx.command_encoder();
-    gi.timer.frame_begin(enc);
+    gi.timer.frame_begin(enc, gi.frame.timed);
     gi.uploads.flush(device.wgpu_device(), &queue, enc);
     gi.solver.fields.encode(enc, &mut gi.timer);
     if !gi.frame.freeze {

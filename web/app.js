@@ -127,8 +127,10 @@ window.rcSceneLost = () => { crewOff(); load(); };
 let loadN = -1;       // the latest load's number: its scene's state (`load`) is the one the panel shows
 // the setting goes to the renderer and the URL; the wasm export takes strings only
 const set = (k, v) => { wasm?.rc_set(String(k), String(v)); setParam(k, v); };
-// scripting / web/shot.mjs: the wasm exports
-window.rc = { set: (k, v) => wasm?.rc_set(String(k), String(v)), state: () => wasm?.rc_state() ?? '', catalog: () => JSON.stringify(cat), marks: () => wasm?.rc_marks() ?? [], cpu: () => wasm?.rc_cpu() ?? '[]', quality: () => QUALITY,
+// scripting / web/shot.mjs: the wasm exports. Frames are timed on the GPU while the timing HUD shows, or as a script says (rc.timed: true or
+// false, until null); rc.state() has no GPU times and rc.marks() no frames of others
+let timed = null;
+window.rc = { set: (k, v) => wasm?.rc_set(String(k), String(v)), state: () => wasm?.rc_state() ?? '', catalog: () => JSON.stringify(cat), timed: on => { timed = on; }, marks: () => wasm?.rc_marks() ?? [], cpu: () => wasm?.rc_cpu() ?? '[]', quality: () => QUALITY,
   // whether the scene picked last is on the screen, lit: not the one before it, nor its own G-buffer while pipelines compile
   lit: () => { const s = wasm?.rc_state(); if (!s) return false; const { load, lit } = JSON.parse(s); return load === loadN && lit; } };
 
@@ -535,7 +537,7 @@ function hudHtml(st) {
     for (const [l, ms] of st.passes) h += `<tr><td>${esc(l)}</td><td class="bar"><i style="width:${(100 * ms / max).toFixed(0)}%"></i></td><td>${ms.toFixed(3)}</td></tr>`;
     h += `<tr class="tot"><td>total</td><td></td><td>${st.gpuTotal.toFixed(3)}</td></tr>`
       + `<tr class="tot"><td>whole frame</td><td></td><td>${st.gpuFrame.toFixed(3)}</td></tr></table>`;
-  } else h += `<div class="note">GPU timestamps unavailable (WebGPU 'timestamp-query' not exposed)</div>`;
+  } else if (!st.timer) h += `<div class="note">GPU timestamps unavailable (WebGPU 'timestamp-query' not exposed)</div>`;
   h += `<h4>CPU</h4><table>`;
   for (const [l, ms] of st.cpu) h += `<tr><td>${esc(l)}</td><td class="bar"><i style="width:${Math.min(100, 100 * ms / Math.max(cpuMs, 1e-3)).toFixed(0)}%"></i></td><td>${ms.toFixed(3)}</td></tr>`;
   h += `</table>`;
@@ -560,7 +562,7 @@ function hudHtml(st) {
 const poll = setInterval(() => {
   if (!wasm) return;
   let s;
-  try { s = wasm.rc_state(); } catch { clearInterval(poll); return; }   // the instance has stopped (a panic)
+  try { wasm.rc_timed(timed ?? (full && !hidden)); s = wasm.rc_state(); } catch { clearInterval(poll); return; }   // the instance has stopped (a panic)
   if (!s) return;
   const st = JSON.parse(s);
   if (st.load !== loadN) return;   // the previous scene, still running while the next one's files are fetched

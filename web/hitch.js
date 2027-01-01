@@ -16,13 +16,10 @@ window.requestAnimationFrame = f => raf(t => {
 });
 const every = window.setInterval.bind(window);
 window.setInterval = (f, ms, ...a) => every(() => { const t = performance.now(); f(...a); timers.push([t, performance.now() - t]); }, ms);
-let device = null, untimed = false;   // the device that draws (early.js may make it before this file runs); untimed: its passes carry no timestamps but the frame's first and last (perf.rs)
+let device = null;   // the device that draws (early.js may make it before this file runs)
 if (window.GPUQueue) {
-  const { createCommandEncoder } = GPUDevice.prototype, C = GPUCommandEncoder.prototype;
+  const { createCommandEncoder } = GPUDevice.prototype;
   GPUDevice.prototype.createCommandEncoder = function (d) { device = this; return createCommandEncoder.call(this, d); };
-  for (const k of ['beginComputePass', 'beginRenderPass']) {
-    const begin = C[k]; C[k] = function (d) { return begin.call(this, untimed && d?.timestampWrites && d.label !== 'frame timestamp' ? { ...d, timestampWrites: undefined } : d); };
-  }
   const Q = GPUQueue.prototype, { submit, writeBuffer, writeTexture } = Q;
   Q.submit = function (b) {
     const r = submit.call(this, b), c = cur, a = performance.now();
@@ -58,30 +55,31 @@ function report(F, tm, tk) {
     `KB to the GPU    ${of(late, 'kb')} | ${of(fine, 'kb')}`,
     `submits          ${of(late, 'sub')} | ${of(fine, 'sub')}`,
     `timers: ${tm.length}, longest ${Math.max(0, ...tm.map(x => x[1])).toFixed(1)} ms; long tasks: ${tk.length}, longest ${Math.max(0, ...tk.map(x => x[1])).toFixed(0)} ms`,
-    `GPU frame ${st.gpuFrame.toFixed(1)} ms: ${top}`, `CPU ms: ${cpu}`].join('\n');
+    st.passes.length ? `GPU frame ${st.gpuFrame.toFixed(1)} ms: ${top}` : 'GPU frame: not timed', `CPU ms: ${cpu}`].join('\n');
 }
 
 // `ui=cost`: what a frame takes at the Low and the High preset, pass by pass, then with one thing changed at a time from Low
 // (TRIES, a line of the table each): settings, none that needs other pipelines (app.js SAME), as no frame is drawn while those
-// compile; or a function that is told whether the change is on. Last, what commands cost that do no work (commands).
+// compile; or a function that is told whether the change is on, and the time to compare if it isn't the GPU's. Last, what commands cost that do no work (commands).
 const TRIES = [['no direct light', { direct: 0 }],
   // its parts (viewer.rs SKIP); what `no direct light` saves beyond them is the updates of the probes' shadow factors
   [' no direct passes', { skip: 'passes' }], [' none at probe hits', { skip: 'probehits' }],
   ['nothing moves', { freeze: 1 }], ['no motion blur', { motionBlur: 0 }], ['2 near rays', { nearRays: 2 }],
   ['1/4 of the pixels', {}, on => { document.getElementById('wrap').style.cssText = on ? 'width:50%;height:50%' : ''; }],
-  ['no pass timers', {}, on => { untimed = on; }], ['six things off', { freezeCascades: 1, freeze: 1, direct: 0, near: 0, flare: 0, taa: 0 }]];
+  // (without them only the frames shown tell, which wait for the display)
+  ['no timers: shown', {}, on => { window.rc.timed(!on); }, 'shown'], ['six things off', { freezeCascades: 1, freeze: 1, direct: 0, near: 0, flare: 0, taa: 0 }]];
 // seconds: COMMANDS for commands; for the scene to settle; Low at the start and the end, and what goes before the end one; each of the four blocks of
 // Low and High, and of a line (without the change, with it twice, and without it again, so a phone that slows down counts in
 // both alike); and how much of a block passes before its frames count
 const FIRST = 6, PLAIN = 4, LAST = 2, PRESET = 4, BLOCK = 2, DROP = .5, COMMANDS = 3;
 const mean = a => a.reduce((s, x) => s + x, 0) / a.length, fast = a => mean(a.sort((x, y) => x - y).slice(0, Math.ceil(.9 * a.length)));   // fast: without the slowest tenth
 // what `sec` seconds of frames take: on the GPU's clock from a frame's first mark to its last (perf.rs MARKS; without the
-// slowest tenth, as single long frames would decide so short a mean), and shown
-async function frameMs(sec) {
+// slowest tenth, as single long frames would decide so short a mean), and shown (`only`: what of the two is asked for)
+async function frameMs(sec, only) {
   window.rc.marks(); frames.length = 0;
   await sleep(sec * 1000);
-  const g = []; let m; do { m = window.rc.marks(); for (let i = 0; i < m.length; i += 4) g.push(m[i + 2] - m[i + 1]); } while (g.length < 3 && !await sleep(250));
-  return { gpu: fast(g), shown: (frames.at(-1).t - frames[0].t) / (frames.length - 1) };
+  const g = []; let m; if (only !== 'shown') do { m = window.rc.marks(); for (let i = 0; i < m.length; i += 4) g.push(m[i + 2] - m[i + 1]); } while (g.length < 3 && !await sleep(250));
+  return { gpu: g.length ? fast(g) : NaN, shown: (frames.at(-1).t - frames[0].t) / (frames.length - 1) };
 }
 // the passes' times by label (perf.rs: running means, over the last second or two)
 const passes = () => { const o = {}; for (const [k, v] of JSON.parse(window.rc.state()).passes) o[k] = (o[k] ?? 0) + v; return o; };
@@ -175,12 +173,12 @@ async function costs() {
   for (const k of Object.keys({ ...P.low[0], ...P.high[0] }).sort((a, b) => of('low', b) - of('low', a)).slice(0, 14)) rows.push(` ${k}`.padEnd(20) + col(of('high', k)) + col(of('low', k)));
   tell('Low'); const before = await frameMs(PLAIN); left -= PLAIN;
   rows.push('GPU ms, one change'.padEnd(20) + '    Low  so set  saves  pairs differ');
-  for (const [n, [name, to, turn]] of TRIES.entries()) {
+  for (const [n, [name, to, turn, time = 'gpu']] of TRIES.entries()) {
     tell(`Low, ${n + 1} of ${TRIES.length}: ${name.trim()}`);
     const back = Object.fromEntries(Object.keys(to).map(k => [k, base[k]])), t = [];
     for (let i = 0; i < 4; i++) {
       const on = i === 1 || i === 2; set(on ? to : back); turn?.(on);
-      await sleep(DROP * 1000); t.push((await frameMs(BLOCK - DROP)).gpu);
+      await sleep(DROP * 1000); t.push((await frameMs(BLOCK - DROP, time))[time]);
     }
     set(back); turn?.(false); left -= 4 * BLOCK;
     rows.push(name.padEnd(20) + col((t[0] + t[3]) / 2) + col((t[1] + t[2]) / 2, 8) + saves(t));
@@ -217,5 +215,6 @@ let lock; document.addEventListener('visibilitychange', awake); awake();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 (async () => {
   while (!window.rc?.lit()) await sleep(300);
-  const text = await (COST ? costs : hitches)(); say(text, text); running = false; lock?.release();
+  window.rc.timed(true);
+  const text = await (COST ? costs : hitches)(); window.rc.timed(null); say(text, text); running = false; lock?.release();
 })();

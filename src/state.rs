@@ -91,6 +91,8 @@ pub struct FrameState {
     pub diff_abs: bool,
     pub diff_scale: f32,
     pub split: f32,
+    /// something reads the frame's GPU times (perf.rs TIMED): its passes are timed
+    pub timed: bool,
     /// benchmark phase of this frame: 0 none, 1 warm-up, 2 measured (GPU timings logged only for 2)
     pub bench: u8,
     /// in-process A/B of the move budget (BUDGET_AB, viewer.rs Bench): this benchmark frame does the work a move

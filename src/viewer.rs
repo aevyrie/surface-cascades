@@ -1038,7 +1038,7 @@ fn ui_snapshot(c: &Controls, cfg: &ViewerConfig, p: &crate::perf::PerfData, lit:
         "cascades": cfg.cascades.iter().map(|ci| serde_json::json!({"s": ci.s, "dirs": ci.r * ci.r, "probes": ci.n,
             "rays": ci.n as u64 * (ci.r * ci.r) as u64})).collect::<Vec<_>>(),
         "passes": passes.iter().map(|(_, l, ms)| serde_json::json!([l, ms])).collect::<Vec<_>>(),
-        "gpuTotal": p.total_ms, "gpuFrame": p.frame_ms, "cpu": &p.cpu, "timer": p.samples > 0,
+        "gpuTotal": (p.samples > 0).then_some(p.total_ms), "gpuFrame": (p.samples > 0).then_some(p.frame_ms), "cpu": &p.cpu, "timer": p.supported,
         "ref": {"spp": p.ref_samples, "res": p.ref_res, "paths": p.ref_paths, "err": p.ref_err},
         "fly": c.fly, "speed": c.speed, "eye": c.eye.to_array(), "yaw": c.yaw, "pitch": c.pitch,
         "rooms": crate::scenes::camera_presets().iter().map(|r| r.0).collect::<Vec<_>>(),
@@ -2002,6 +2002,8 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     f.bench = match &bench { None => 0, Some(b) if b.measuring => 2, Some(_) => 1 };
     f.budget_off = bench.as_ref().is_some_and(|b| *BUDGET_AB > 0 && (b.laps / 2) % 2 == 1);
     f.time_ms = time_ms;
+    // (the reference paces itself by its own)
+    f.timed = c.hud || cfg.headless || c.view != 0 || crate::perf::TIMED.load(std::sync::atomic::Ordering::Relaxed);
     *frames += 1;
     let scripted = crate::render::HEADLESS.load(std::sync::atomic::Ordering::Relaxed) && !crate::render::TIMING.load(std::sync::atomic::Ordering::Relaxed);
     f.now = if scripted { *frames as f32 / 60.0 } else { (c.last_time / 1e3) as f32 };

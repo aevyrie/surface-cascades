@@ -113,6 +113,12 @@ pub fn rc_state() -> String {
     crate::viewer::UI_STATE.lock().unwrap().clone()
 }
 
+/// Whether frames are timed on the GPU, for rc_state's passes and rc_marks (perf.rs TIMED).
+#[wasm_bindgen]
+pub fn rc_timed(on: bool) {
+    crate::perf::TIMED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The times of the frames timed since the last call, four numbers each (perf.rs MARKS); the first call starts it.
 #[wasm_bindgen]
 pub fn rc_marks() -> Vec<f64> {

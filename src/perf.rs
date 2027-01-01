@@ -17,7 +17,7 @@
 
 use bevy::platform::time::Instant;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAX_PASSES: u32 = 64;
@@ -123,6 +123,10 @@ impl PerfData {
 
 pub type SharedPerf = Arc<Mutex<PerfData>>;
 
+/// The web page reads the frames' GPU times (web.rs rc_timed). Frames are timed for it, for the HUD, in scripted runs and for the
+/// reference (viewer.rs publish_state); others have no timestamps, as each costs the GPU time.
+pub static TIMED: AtomicBool = AtomicBool::new(false);
+
 /// Timed frames' own times, once asked for (web.rs rc_marks takes them): the frame's number, then on the GPU's clock (ms)
 /// its start and end marks (the times `PerfData::frame_ms` lies between) and the end of its last pass.
 pub static MARKS: Mutex<Option<Vec<[f64; 4]>>> = Mutex::new(None);
@@ -160,6 +164,8 @@ pub struct GpuTimer {
     cpu: Vec<(String, f64)>,
     /// between frame_begin and frame_end
     open: bool,
+    /// this frame is timed
+    timed: bool,
     period_ns: f32,
 }
 
@@ -204,7 +210,7 @@ impl GpuTimer {
         } else {
             (vec![], None, vec![])
         };
-        Self { qs, cur: 0, resolve, slots, labels: vec![], prev: (vec![], 0, vec![]), frame: 0, cpu: vec![], open: false, period_ns: queue.get_timestamp_period() }
+        Self { qs, cur: 0, resolve, slots, labels: vec![], prev: (vec![], 0, vec![]), frame: 0, cpu: vec![], open: false, timed: false, period_ns: queue.get_timestamp_period() }
     }
 
     /// A CPU section of this frame (ms), for `PerfData::cpu`, and logged with its passes in a benchmark (as
@@ -213,25 +219,25 @@ impl GpuTimer {
         self.cpu.push((label.into(), ms));
     }
 
-    pub fn frame_begin(&mut self, enc: &mut wgpu::CommandEncoder) {
+    pub fn frame_begin(&mut self, enc: &mut wgpu::CommandEncoder, timed: bool) {
         self.labels.clear();
-        self.open = true;
+        (self.open, self.timed) = (true, timed && !self.qs.is_empty());
         self.frame_stamp(enc, 0);
     }
 
     /// The whole frame's timestamp `i` (0 start, 1 end), written by an empty pass: timestamps outside passes are not in
     /// WebGPU. The end is the pass's own: a pass may begin while the ones before it still run.
     fn frame_stamp(&self, enc: &mut wgpu::CommandEncoder, i: u32) {
-        let Some(query_set) = self.qs.get(self.cur) else { return };
+        let Some(query_set) = self.qs.get(self.cur).filter(|_| self.timed) else { return };
         enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("frame timestamp"),
             timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set, beginning_of_pass_write_index: (i == 0).then_some(i), end_of_pass_write_index: (i == 1).then_some(i) }),
         });
     }
 
-    /// Timestamp writes for the next compute pass, labelled `label` (None if unsupported/full).
+    /// Timestamp writes for the next compute pass, labelled `label` (None if the frame isn't timed, or has too many).
     pub fn writes(&mut self, label: &str) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
-        let qs = self.qs.get(self.cur)?;
+        let qs = self.qs.get(self.cur).filter(|_| self.timed)?;
         let i = self.labels.len() as u32;
         if i >= MAX_PASSES {
             return None;
@@ -245,7 +251,7 @@ impl GpuTimer {
     }
 
     pub fn render_writes(&mut self, label: &str) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
-        let qs = self.qs.get(self.cur)?;
+        let qs = self.qs.get(self.cur).filter(|_| self.timed)?;
         let i = self.labels.len() as u32;
         if i >= MAX_PASSES {
             return None;
@@ -271,8 +277,14 @@ impl GpuTimer {
                 p.cpu(l, *ms);
             }
         }
-        if self.qs.is_empty() {
+        if !self.timed {
+            // (what was timed before is not a later frame's)
             self.cpu.clear();
+            self.prev = Default::default();
+            let mut p = perf.lock().unwrap();
+            p.passes.clear();
+            p.ema.clear();
+            p.samples = 0;
             return;
         }
         self.frame_stamp(enc, 1);
