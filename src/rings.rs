@@ -291,10 +291,11 @@ impl Known {
             c.held = c.held.wrapping_add_signed(by);
         }
     }
-    /// Forgets chunk k's cells outside the window (org, dims): they gave up their slots first.
-    fn crop(&mut self, k: [i32; 3], org: IVec3, dims: IVec3) {
+    /// Forgets chunk k's cells outside the window (org, dims), and lists them in `gone`: they gave up their slots first.
+    fn crop(&mut self, k: [i32; 3], org: IVec3, dims: IVec3, gone: &mut Vec<IVec3>) {
         let Some(c) = self.chunks.get_mut(&k) else { return };
         let was = c.cells.len();
+        gone.extend(c.cells.iter().map(|w| w.0).filter(|&a| !within(a, org, dims)));
         c.cells.retain(|w| within(w.0, org, dims));
         self.n -= was - c.cells.len();
         if c.cells.is_empty() {
@@ -321,22 +322,27 @@ impl Pending {
     fn cells(&self) -> usize {
         self.chunks.values().flatten().map(|w| w.count_ones() as usize).sum()
     }
-    /// Adds the cells of chunk k that the window (org, dims) holds and the window (old, dims), if any, doesn't, inside grid g.
-    fn add(&mut self, k: [i32; 3], org: IVec3, old: Option<IVec3>, dims: IVec3, g: &Grid) {
+    /// Adds the cells of chunk k that the window (org, dims) holds and the window (old, dims), if any, doesn't, inside grid g:
+    /// which they are.
+    fn add(&mut self, k: [i32; 3], org: IVec3, old: Option<IVec3>, dims: IVec3, g: &Grid) -> Vec<IVec3> {
+        let mut new = vec![];
         if old.is_some_and(|o| chunk_within(k, o, dims)) {
-            return;
+            return new;
         }
         let bits = chunk_bits(k, |a| within(a, org, dims) && !old.is_some_and(|o| within(a, o, dims)) && g.contains(a));
         if bits != [0; 8] {
             let c = self.chunks.entry(k).or_default();
             (0..8).for_each(|i| c[i] |= bits[i]);
+            Self::cells_of(k, bits, &mut new);
         }
+        new
     }
-    /// Forgets the cells that the window (org, dims) doesn't hold: they are of the window (old, dims).
-    fn crop(&mut self, org: IVec3, old: IVec3, dims: IVec3) {
+    /// Forgets the cells that the window (org, dims) doesn't hold, and lists them in `gone`: they are of the window (old, dims).
+    fn crop(&mut self, org: IVec3, old: IVec3, dims: IVec3, gone: &mut Vec<IVec3>) {
         self.chunks.retain(|&k, c| {
             if chunk_loses(k, org, old, dims) {
                 let bits = chunk_bits(k, |a| within(a, org, dims));
+                Self::cells_of(k, std::array::from_fn(|i| c[i] & !bits[i]), gone);
                 (0..8).for_each(|i| c[i] &= bits[i]);
             }
             *c != [0; 8]
@@ -455,7 +461,7 @@ pub struct Entry {
     /// window size (cells) and origin (cells from the anchor)
     pub dims: IVec3,
     pub org: IVec3,
-    /// toroidal cell -> slot of the level's pool (-1: no probe)
+    /// toroidal cell -> slot of the level's pool, or -1 (no probe there), or WAITS
     pub slot_of: Vec<i32>,
     /// axes along which the window follows the camera
     moving: [bool; 3],
@@ -554,6 +560,9 @@ impl Chain {
     }
 }
 
+/// A cell of the index whose probe is missing: it is still to be snapped, or has no slot.
+const WAITS: i32 = -2;
+
 impl Entry {
     fn empty(s: f32, grid: Grid) -> Self {
         Entry {
@@ -578,7 +587,14 @@ impl Entry {
     fn inside(&self, a: IVec3) -> bool {
         within(a, self.org, self.dims)
     }
-    /// slot of cell a (from the anchor), or -1
+    /// (the shaders' index names no cell without a slot)
+    fn set(&mut self, a: IVec3, v: i32) {
+        let t = self.tc(a);
+        if std::mem::replace(&mut self.slot_of[t], v).max(-1) != v.max(-1) {
+            self.dirty_cells.push(t as u32);
+        }
+    }
+    /// slot of cell a (from the anchor), or -1 (no probe there), or WAITS
     fn slot_at(&self, a: IVec3) -> i32 {
         if self.inside(a) { self.slot_of[self.tc(a)] } else { -1 }
     }
@@ -641,9 +657,7 @@ impl Pool {
         };
         self.left[k as usize] = None;
         self.n_free -= 1;
-        let t = en.tc(a);
-        en.slot_of[t] = k as i32;
-        en.dirty_cells.push(t as u32);
+        en.set(a, k as i32);
         en.known.hold(a, 1);
         self.cell_of[k as usize] = Some((e, a));
         self.pos[k as usize] = p;
@@ -656,9 +670,7 @@ impl Pool {
     fn release(&mut self, entries: &mut [Entry], k: usize) -> Option<(usize, IVec3)> {
         let (e, a) = self.cell_of[k].take()?;
         let en = &mut entries[e as usize];
-        let t = en.tc(a);
-        en.slot_of[t] = -1;
-        en.dirty_cells.push(t as u32);
+        en.set(a, WAITS);
         en.known.hold(a, -1);
         // a probe no update has published never reached the GPU: the slot's data there is not its
         if self.state[k] != SlotState::Fresh {
@@ -929,7 +941,8 @@ impl RingSet {
         }
         for en in &mut self.entries {
             for k in near_chunks(sdf, &en.grid, en.org, en.dims, pause).await {
-                en.pending.add(k, en.org, None, en.dims, &en.grid);
+                let new = en.pending.add(k, en.org, None, en.dims, &en.grid);
+                new.into_iter().for_each(|a| en.set(a, WAITS));
             }
         }
         self.start_links();
@@ -1184,7 +1197,7 @@ impl RingSet {
         en.tc(link_base(self.anchor, p, en).0)
     }
 
-    /// Cell a of entry e took a slot or lost it: the links of the probes that merge it may change.
+    /// Cell a of entry e took a slot or lost it, or turned out to have a probe to come or none: the links of the probes that merge it may change.
     fn mark_kids(&mut self, e: usize, a: IVec3) {
         let Some(children) = self.children.get(e) else { return };
         for &c in children {
@@ -1253,7 +1266,7 @@ impl RingSet {
             io.pace.tick().await;
             let cells = sorted(&mut self.entries[e].dirty_cells);
             let en = &self.entries[e];
-            entries.push(EntryUpdate { e, min: self.min(e), torus: en.torus(), lattice: self.lattice(e), cells: cells.iter().map(|&t| (t, en.slot_of[t as usize])).collect() });
+            entries.push(EntryUpdate { e, min: self.min(e), torus: en.torus(), lattice: self.lattice(e), cells: cells.iter().map(|&t| (t, en.slot_of[t as usize].max(-1))).collect() });
         }
         let mut pools = vec![];
         for (l, po) in self.pools.iter_mut().enumerate() {
@@ -1486,6 +1499,17 @@ impl RingSet {
         self.pools[l].links = links;
     }
 
+    /// Sets these cells of entry e, none of which has a slot, to -1 or WAITS in its index.
+    async fn index(&mut self, e: usize, cells: &[IVec3], v: i32, io: &mut Io) {
+        for (i, &a) in cells.iter().enumerate() {
+            if i % 64 == 0 {
+                io.pace.tick().await;
+            }
+            self.entries[e].set(a, v);
+            self.mark_kids(e, a);
+        }
+    }
+
     /// Moves entry e's window to the camera if it is more than its lag off centre: frees the slots of the cells that leave
     /// it, then lists those it takes in to be snapped.
     async fn move_window<S: Surface + ?Sized>(&mut self, sdf: &S, e: usize, cam: Vec3, io: &mut Io) {
@@ -1495,6 +1519,7 @@ impl RingSet {
         }
         let (want, old, dims, grid) = (self.want_org(en, cam), en.org, en.dims, en.grid);
         let leaving: Vec<[i32; 3]> = en.known.chunks.keys().copied().filter(|&k| chunk_loses(k, want, old, dims)).collect();
+        let mut gone = vec![];
         for key in leaving {
             io.pace.tick().await;
             let en = &self.entries[e];
@@ -1503,24 +1528,30 @@ impl RingSet {
                 self.room(0, io).await;
                 self.free_slot(e % self.boxes.nls, k);
             }
-            self.entries[e].known.crop(key, want, dims);
+            self.entries[e].known.crop(key, want, dims, &mut gone);
         }
         let en = &mut self.entries[e];
-        en.pending.crop(want, old, dims);
+        en.pending.crop(want, old, dims, &mut gone);
         for f in io.flight.iter_mut().filter(|f| f.e == e) {
             let n = f.cells.len();
-            f.cells.retain(|&a| within(a, want, dims));
+            f.cells.retain(|&a| {
+                let stays = within(a, want, dims);
+                gone.extend((!stays).then_some(a));
+                stays
+            });
             f.cut |= f.cells.len() < n;
         }
         let en = &mut self.entries[e];
         en.org = want;
         en.moved = true;
+        self.index(e, &gone, -1, io).await;
         let po = &mut self.pools[e % self.boxes.nls];
         po.owed |= po.short;
         for key in gained_chunks(want, old, dims, &grid) {
             io.pace.tick().await;
             if near_block(sdf, &grid, IVec3::from_array(key) * CHUNK, CHUNK) {
-                self.entries[e].pending.add(key, want, Some(old), dims, &grid);
+                let new = self.entries[e].pending.add(key, want, Some(old), dims, &grid);
+                self.index(e, &new, WAITS, io).await;
             }
         }
     }
@@ -1611,11 +1642,12 @@ impl RingSet {
                 self.landed(sdf, io).await
             } else {
                 let work = take(&mut self.entries, alone);
-                self.snap_round(sdf, &work, io).await
+                let found = self.snap_round(sdf, &work, io).await;
+                work.into_iter().zip(found).map(|((e, cells), (_, found))| (e, cells, found)).collect()
             };
             let none = found.is_empty();
-            for (e, found) in found {
-                self.take_in(e, found, io).await;
+            for (e, cells, found) in found {
+                self.take_in(e, &cells, found, io).await;
             }
             // (a frame that waits takes all there is: it gets fewer, fuller updates)
             let over = io.overtaken();
@@ -1634,8 +1666,8 @@ impl RingSet {
     }
 
     /// What the helpers have answered since the last look, but for cells that have left their window since; snapped here
-    /// where no answer will come.
-    async fn landed<S: Surface + ?Sized>(&self, sdf: &S, io: &mut Io) -> Vec<(usize, Vec<(IVec3, Vec3, Vec3)>)> {
+    /// where no answer will come. Per piece its entry, its cells and their probes.
+    async fn landed<S: Surface + ?Sized>(&self, sdf: &S, io: &mut Io) -> Vec<(usize, Vec<IVec3>, Vec<(IVec3, Vec3, Vec3)>)> {
         use crate::crew::Answer;
         let mut all = vec![];
         for f in std::mem::take(&mut io.flight) {
@@ -1645,14 +1677,17 @@ impl RingSet {
             };
             match answer {
                 Answer::Later => io.flight.push(f),
-                Answer::Lost => all.push((f.e, self.snap_here(sdf, f.e, &f.cells, &io.pace).await)),
+                Answer::Lost => {
+                    let found = self.snap_here(sdf, f.e, &f.cells, &io.pace).await;
+                    all.push((f.e, f.cells, found));
+                }
                 Answer::Done(b) => {
                     let mut found = crate::snap_work::found(&b);
                     if f.cut {
                         let still: bevy::platform::collections::HashSet<IVec3> = f.cells.iter().copied().collect();
                         found.retain(|w| still.contains(&w.0));
                     }
-                    all.push((f.e, found));
+                    all.push((f.e, f.cells, found));
                 }
             }
         }
@@ -1723,8 +1758,11 @@ impl RingSet {
         near.iter().zip(found).filter_map(|(c, f)| f.map(|(p, n)| (c.0, p, n))).collect()
     }
 
-    /// Entry e takes in snapped cells: a slot for each, while there are free ones.
-    async fn take_in(&mut self, e: usize, found: Vec<(IVec3, Vec3, Vec3)>, io: &mut Io) {
+    /// Entry e takes in the probes found in `cells`: a slot for each, while there are free ones. The other cells have none.
+    async fn take_in(&mut self, e: usize, cells: &[IVec3], found: Vec<(IVec3, Vec3, Vec3)>, io: &mut Io) {
+        let has: bevy::platform::collections::HashSet<IVec3> = found.iter().map(|w| w.0).collect();
+        let none: Vec<IVec3> = cells.iter().copied().filter(|a| !has.contains(a)).collect();
+        self.index(e, &none, -1, io).await;
         let (l, px) = (e % self.nls, io.probe_texels(e));
         self.entries[e].known.extend(found.iter().copied());
         for w in found {
@@ -2110,16 +2148,22 @@ fn corner(j: i32) -> IVec3 {
     IVec3::new(j & 1, (j >> 1) & 1, j >> 2)
 }
 
-/// trilinear parents of a probe at q in entry p (local slot indices, weights normalised over the present ones)
+/// trilinear parents of a probe at q in entry p (local slot indices, weights normalised over the present ones; the index
+/// of one still to come says so: WAITS). NO_LINK where there are none, nor any to come.
 fn link(anchor: Vec3, q: Vec3, p: &Entry) -> ParentLink {
     let (bi, f) = link_base(anchor, q, p);
     let mut l = ParentLink::default();
+    let mut any = false;
     for j in 0..8 {
         let o = corner(j);
         let pi = p.slot_at(bi + o);
         let tw = (if o.x == 1 { f.x } else { 1.0 - f.x }) * (if o.y == 1 { f.y } else { 1.0 - f.y }) * (if o.z == 1 { f.z } else { 1.0 - f.z });
         l.idx[j as usize] = pi;
         l.w[j as usize] = if pi >= 0 { tw } else { 0.0 };
+        any |= pi != -1 && tw > 0.0;
+    }
+    if !any {
+        return NO_LINK;
     }
     let sw: f32 = l.w.iter().sum();
     if sw > 0.0 {
@@ -2171,7 +2215,7 @@ mod tests {
     impl Mirror {
         fn of(rs: &RingSet) -> Self {
             Mirror {
-                entries: rs.entries.iter().enumerate().map(|(e, en)| (rs.min(e), en.slot_of.clone())).collect(),
+                entries: rs.entries.iter().enumerate().map(|(e, en)| (rs.min(e), en.slot_of.iter().map(|&k| k.max(-1)).collect())).collect(),
                 pools: rs.pools.iter().map(|p| (p.pos.iter().copied().zip(p.nrm.iter().copied()).collect(), p.links.clone())).collect(),
             }
         }
@@ -2286,14 +2330,14 @@ mod tests {
             let new: Vec<IVec3> = window_cells(old + by, d).filter(|&a| !within(a, old, d) && g.contains(a)).collect();
             let fill = || {
                 let mut p = Pending::default();
-                gained_chunks(old + by, old, d, &g).into_iter().for_each(|k| p.add(k, old + by, Some(old), d, &g));
+                gained_chunks(old + by, old, d, &g).into_iter().for_each(|k| drop(p.add(k, old + by, Some(old), d, &g)));
                 p
             };
             assert_eq!(cells(&mut fill()), new, "moved by {by}");
             // what a further move leaves of them
             let org = old + by + IVec3::new(2, 1, -1);
             let mut p = fill();
-            p.crop(org, old + by, d);
+            p.crop(org, old + by, d, &mut vec![]);
             assert_eq!(cells(&mut p), new.into_iter().filter(|&a| within(a, org, d)).collect::<Vec<_>>());
         }
     }
@@ -2486,6 +2530,38 @@ mod tests {
                 (Mirror::of(&rs).probes(), rs.reach)
             });
             assert!(ends[0] == ends[1] && ends[0] == ends[2], "with slots for {part}");
+        }
+    }
+
+    /// The index names every cell of the window: with its slot, without a surface, or waiting for its probe; and a probe has no
+    /// link only where no parent is there or to come.
+    #[test]
+    fn missing_probes_are_marked() {
+        let sdf: Box<crate::snapper::SdfFn> = Box::new(|p: Vec3| p.y - 0.3);
+        let v0 = looking(Vec3::new(20.0, 1.0, 20.0), Vec3::X);
+        let mut rs = short_rings(&*sdf, v0, 0.3);
+        for v in [v0, looking(Vec3::new(20.5, 1.0, 20.0), Vec3::Z), looking(Vec3::new(9.0, 3.0, 30.0), Vec3::new(0.5, -0.6, -1.0))] {
+            track(&mut rs, &*sdf, v.eye, Some(v));
+            let mut waits = 0;
+            for en in &rs.entries {
+                let known: std::collections::HashSet<IVec3> = en.known.chunks.values().flat_map(|c| &c.cells).map(|w| w.0).collect();
+                for a in window_cells(en.org, en.dims) {
+                    let k = en.slot_at(a);
+                    assert_eq!(k != -1, known.contains(&a), "cell {a} reads {k}");
+                    waits += (k == WAITS) as usize;
+                }
+            }
+            assert!(waits > 0);
+            for (l, po) in rs.pools.iter().enumerate() {
+                for k in 0..po.cap() {
+                    let Some(pe) = po.cell(k).and_then(|(e, _)| parent_entry(e, rs.nls, rs.entries.len())) else { continue };
+                    let (en, (b, f)) = (&rs.entries[pe], link_base(rs.anchor, po.pos[k], &rs.entries[pe]));
+                    let any = |on: &dyn Fn(i32) -> bool| (0..8).map(corner).any(|o| on(en.slot_at(b + o)) && (Vec3::ONE - f + o.as_vec3() * (2.0 * f - 1.0)).element_product() > 0.0);
+                    assert_eq!(po.links[k] == NO_LINK, !any(&|k| k != -1), "level {l} slot {k}");
+                    let w: f32 = po.links[k].w.iter().sum();
+                    assert!((w - any(&|k| k >= 0) as u32 as f32).abs() < 1e-4, "level {l} slot {k}: {w}");
+                }
+            }
         }
     }
 

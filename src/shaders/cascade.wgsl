@@ -189,12 +189,14 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   find(t, o, x);
 }
 
-// Whether texel t's probe merges into others but none of them has a slot now: what it holds stays (lod.rs update_active
+// Whether probe g has no parents and none to come (rings.rs NO_LINK): past its own reach it has no light.
+fn lone(g: i32) -> bool { return all(c_par[g].idx[0] == vec4i(-1)) && all(c_par[g].idx[1] == vec4i(-1)); }
+// Whether texel t's probe merges into others that are still to come, none of which has a slot now: what it holds stays (lod.rs update_active
 // lists no such probe, but the wake lists are the GPU's).
 fn no_parents(t: Tx) -> bool {
   if (casc.has_upper == 0u) { return false; }
   let g = lvx.a[casc.lv].z + i32(t.k);
-  return all(c_par[g].w[0] <= vec4f(0.)) && all(c_par[g].w[1] <= vec4f(0.));
+  return all(c_par[g].w[0] <= vec4f(0.)) && all(c_par[g].w[1] <= vec4f(0.)) && !lone(g);
 }
 // Whether probe g holds radiance of its own: it has run since its slot took it in (ring_reset.wgsl; a slot that takes its probe back
 // keeps its light). The light a probe starts with (light.rs) is irradiance alone, for hits to read, and nothing to merge.

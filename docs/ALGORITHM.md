@@ -357,6 +357,8 @@ slots alone. Nothing is reordered and no radiance moves.
 A probe whose parents change, because one took a slot or gave it up, or got its first light, runs whole again, and so do the
 probes that merge it: a neighbour with other parents would else differ from it until the sweep has passed both. A merge takes only
 parents that have run in their slot: the light a scene starts with is irradiance, and their radiance is not theirs until then.
+Where a probe's parents are all still to come (not snapped yet, or without a slot: the links say so), it waits for one. Where there are none and none will
+come (no surface in the parent level's cells around it, or outside that level's window), it runs on its own, without light from past its reach.
 
 What the eye sees of a new probe fades in over a quarter of a second of real time (`probe_in`): the pixel's irradiance, its
 near trace's merged light, the reflections, and the light of the surfaces both traces hit. A slot that takes in a new

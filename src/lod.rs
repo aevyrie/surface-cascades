@@ -976,7 +976,8 @@ impl Lod {
             }
             g.n_act = n;
         }
-        // Coarser runs first: a probe that merges into others runs only where one of them has light, or gets it this frame;
+        // Coarser runs first: a probe that merges into others runs only where one of them has light, or gets it this frame, or
+        // where none are to be had (all -1);
         // until then it keeps what light it has, and one that has none is no probe to any lookup (ring_reset.wgsl), so
         // points there read the coarser levels. One whose light is from other parents than it has now, or from before one
         // of them started or was due again, is due again too: its light would else be of a part of them until the sweep comes by.
@@ -989,8 +990,8 @@ impl Lod {
                 let k = g.act[j] as usize;
                 let up = g.par.as_ref().zip(g.spaces.get(g.of[k] as usize).and_then(|s| s.up));
                 let lit = up.is_none_or(|(par, up)| {
-                    let u = &hi[up - i - 1];
-                    par[8 * k..8 * k + 8].iter().any(|&p| usize::try_from(p).is_ok_and(|p| !u.new_cell[p] || u.act_stamp[p] == e))
+                    let (u, par) = (&hi[up - i - 1], &par[8 * k..8 * k + 8]);
+                    par.iter().any(|&p| usize::try_from(p).is_ok_and(|p| !u.new_cell[p] || u.act_stamp[p] == e)) || par.iter().all(|&p| p == -1)
                 });
                 if lit {
                     g.act[n] = k as u32;
@@ -1717,13 +1718,14 @@ pub mod tests {
         assert!(!all(&w[0]).iter().any(|&(i, u)| i == 0 && u == 2) && !w[0].list[w[0].dirs[0].0 as usize..(w[0].dirs[0].0 + w[0].dirs[0].1) as usize].iter().any(|e| (e >> 2) / DIRS == 2), "probe 2 waits");
     }
 
-    /// A probe that merges into others runs only once one of them has light or gets it in the same frame.
+    /// A probe that merges into others runs only once one of them has light or gets it in the same frame, or where none are
+    /// to be had.
     #[test]
     fn a_probe_waits_for_a_parent_with_light() {
         let pos = [vec![[0.05, 0.05, 0.05, 0.0], [0.15, 0.05, 0.05, 0.0]], vec![[0.1, 0.1, 0.1, 1.0], [0.3, 0.1, 0.1, 1.0]]];
         let link = |p: i32| [p, -1, -1, -1, -1, -1, -1, -1];
         let entries = [(0.1, [4; 3]), (0.2, [2; 3])].map(|(s, dims)| SpaceInit { s, dims, min: [0.0; 3], inner: None });
-        let par = Some([link(0), link(-1)].concat());
+        let par = Some([link(0), link(-2)].concat());
         let mut lod = Lod::new(&entries, &[SlotsInit { pos: &pos[0], par, upl: units_per_probe(4) }, SlotsInit { pos: &pos[1], par: None, upl: units_per_probe(8) }]);
         lod.set_shells(&[(0.0, 0.2, 4), (0.2, 0.6, 8)]);
         // the level-0 probes a frame runs, over the sweep's whole round
@@ -1738,11 +1740,13 @@ pub mod tests {
             }
             all.into_iter().collect::<Vec<_>>()
         };
-        assert_eq!(ran(&mut lod, 2 * LATENCY), [0], "probe 1 has no parent");
+        assert_eq!(ran(&mut lod, 2 * LATENCY), [0], "probe 1's parent is still to come");
         let new = |e: u32, k: u32| [(k, e, Vec3::from_slice(&pos[e as usize][k as usize][..3]), Vec3::Y)];
         lod.change(1, &new(1, 1), &[(1, false)], std::iter::empty(), |_| None);
         lod.change(0, &new(0, 1), &[(1, false)], std::iter::empty(), |_| Some(link(1)));
         assert!(ran(&mut lod, 1).contains(&1), "in the frame its new parent runs");
+        lod.change(0, &new(0, 1), &[(1, false)], std::iter::empty(), |_| Some([-1; 8]));
+        assert!(ran(&mut lod, 2 * LATENCY).contains(&1), "no parent is to be had");
     }
 
     /// A probe whose parents change runs whole again, and after it those that merge it, before the sweep comes by.
@@ -1863,7 +1867,7 @@ pub mod tests {
                 reset_entry(&mut lod, e, [min, 0.0, 0.0], &[(k, pos[e][k as usize], Vec3::Y)], &[(k, false)]);
             }
             let k = rnd(10) as usize;
-            links[k].idx = std::array::from_fn(|_| rnd(6) as i32 - 1);
+            links[k].idx = std::array::from_fn(|_| rnd(7) as i32 - 2);
             // a free slot has no links, and none lead to one
             for (l, p) in links.iter_mut().zip(&pos[0]) {
                 l.idx = l.idx.map(|i| if *p == crate::rings::FAR || i >= 0 && pos[1][i as usize] == crate::rings::FAR { -1 } else { i });
@@ -1875,8 +1879,8 @@ pub mod tests {
             let near = |p: Vec3, s: f32| p.distance(cam.into()) <= r * s / 0.1 + 3.0 * s;
             let a0: Vec<bool> = pos[0].iter().map(|&p| near(p, 0.1)).collect();
             let a1: Vec<bool> = (0..5).map(|k| near(pos[1][k], 0.2) || (0..10).any(|c| a0[c] && links[c].idx.contains(&(k as i32)))).collect();
-            // (and a parent to read, which is active with it)
-            let a0 = a0.iter().zip(&links).map(|(&a, l)| a && l.idx.iter().any(|&i| i >= 0)).collect();
+            // (and a parent to read, which is active with it, or none to be had)
+            let a0 = a0.iter().zip(&links).map(|(&a, l)| a && (l.idx.iter().any(|&i| i >= 0) || l.idx == [-1; 8])).collect();
             for (i, want) in [a0, a1].into_iter().enumerate() {
                 let mut got = vec![false; want.len()];
                 lod.active(i).iter().for_each(|&k| assert!(!std::mem::replace(&mut got[k as usize], true)));

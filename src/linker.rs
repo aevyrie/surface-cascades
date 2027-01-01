@@ -2,7 +2,8 @@
 //! (built by rings.rs). Occlusion between a probe and its parents is resolved on the GPU by the merge (cascade.wgsl:
 //! seams).
 //!
-//! GPU layout (`ParentLink`, 64 bytes per probe): 8 parent indices (-1 = none) + 8 weights (sum to 1, or all 0).
+//! GPU layout (`ParentLink`, 64 bytes per probe): 8 parent indices (-1: none, -2: still to come, rings.rs WAITS) + 8
+//! weights (sum to 1, or all 0).
 
 use bytemuck::{Pod, Zeroable};
 
