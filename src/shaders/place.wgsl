@@ -19,20 +19,19 @@ struct PlaceU {
   f: vec4f,     // level 0's spacing, the probes' offset
   work: vec4u,  // schedule.rs: the word that says a slot's links changed (+ slot), a slot's own words: first, how many
   cap: array<vec4u, 16>,     // per level: slots that may be used
-  spans: array<vec4u, 32>,   // per spacing (s0 2^i): the start light's first row, rows, cells along x and y
+  spans: array<vec4u, 32>,   // per spacing (s0 2^i): the start light's first row in pl_boxes, rows, cells along x and y
 }
 @group(1) @binding(0) var<uniform> pu: PlaceU;
 // pages listed, fresh slots; per level LV words; the counts by rank; then as PlaceU says
 @group(1) @binding(1) var<storage, read_write> st: array<atomic<u32>>;
 @group(1) @binding(2) var<storage, read_write> pl_pn: array<vec4f>;   // g_pn
-@group(1) @binding(3) var<storage, read> pl_boxes: array<vec4i>;      // per box: lowest window cell, entry; size, first group. The volumes: lowest and highest corner (f32)
+@group(1) @binding(3) var<storage, read> pl_boxes: array<vec4i>;      // per box: lowest window cell, entry; size, first group. The volumes: lowest and highest corner (f32). The start light (light.rs rows): cell, its 7 bytes
 @group(2) @binding(0) var<storage, read_write> pl_args: array<u32>;   // sizes of the dispatches over the listed pages, and over the fresh slots
 struct Links { idx: array<vec4i, 2>, w: array<vec4f, 2> }             // cascade.wgsl ParentLink
 @group(2) @binding(1) var<storage, read_write> pl_par: array<Links>;
 @group(2) @binding(2) var<storage, read_write> pl_work: array<u32>;
 @group(2) @binding(3) var<storage, read_write> pl_irr: array<vec4u>;
 @group(2) @binding(4) var<storage, read_write> pl_rad: array<vec2u>;
-@group(2) @binding(5) var<storage, read> pl_light: array<vec4u>;      // the start light (light.rs rows): cell, its 7 bytes
 const WAITS: i32 = -2;
 const PAGE: u32 = 256u;
 const BINS: u32 = 256u;
@@ -254,14 +253,14 @@ fn link_slots(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
   pl_par[g] = K;
 }
 
-// The start light of cell c of entry e: its row in pl_light, or -1
+// The start light of cell c of entry e: its row in pl_boxes, or -1
 fn light_row(e: i32, c: vec3i) -> i32 {
   let S = pu.spans[e / nls() + e % nls()]; let a = vec3u(c - lvx.lo[e].xyz);
   if (S.y == 0u || a.x >= S.z || a.y >= S.w) { return -1; }
   let key = a.x + S.z * (a.y + S.w * a.z);
   var lo = S.x; var hi = S.x + S.y;
-  while (lo < hi) { let m = (lo + hi) / 2u; if (pl_light[m].x < key) { lo = m + 1u; } else { hi = m; } }
-  if (lo >= S.x + S.y || pl_light[lo].x != key) { return -1; }
+  while (lo < hi) { let m = (lo + hi) / 2u; if (bitcast<u32>(pl_boxes[m].x) < key) { lo = m + 1u; } else { hi = m; } }
+  if (lo >= S.x + S.y || bitcast<u32>(pl_boxes[lo].x) != key) { return -1; }
   return i32(lo);
 }
 
@@ -282,7 +281,7 @@ fn reset_slots(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroup
   let row = light_row(a.e, a.c);
   for (var j = 0; j < 5; j++) { pl_irr[5 * g + j] = vec4u(0u); }
   if (row < 0) { pl_irr[5 * g].w = bitcast<u32>(2.); return; }
-  let L = pl_light[row];
+  let L = bitcast<vec4u>(pl_boxes[row]);
   if ((L.z >> 24u) != 0u) { pl_irr[5 * g].w = bitcast<u32>(1.); return; }   // buried
   let sum = vec3f(vec3u(L.y, L.y >> 9u, L.y >> 18u) & vec3u(511u)) * exp2(f32(L.y >> 27u) - 24.);
   let z = bitcast<vec3i>(vec3u(L.z << 24u, L.z << 16u, L.z << 8u)); let d = vec3f(z >> vec3u(24u)) / 127.;

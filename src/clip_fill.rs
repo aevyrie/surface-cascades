@@ -99,7 +99,8 @@ pub struct ClipFill {
     uni: FillU,
     st: wgpu::Buffer,
     args: wgpu::Buffer,
-    boxes: wgpu::Buffer,
+    /// the static instances' tree, and the boxes of bricks that entered behind it
+    tree: wgpu::Buffer,
     /// the dense samples, as their texture has them (without its repeated layers)
     dense: wgpu::Buffer,
     g0: wgpu::BindGroup,
@@ -122,7 +123,7 @@ pub struct ClipFill {
 }
 
 impl ClipFill {
-    pub fn new(device: &wgpu::Device, levels: usize, slots: u32, (tree, items): (Vec<[f32; 4]>, u32), t: Targets) -> Self {
+    pub fn new(device: &wgpu::Device, levels: usize, slots: u32, (mut tree, items): (Vec<[f32; 4]>, u32), t: Targets) -> Self {
         let pages = levels as u32 * (NB * NB * NB) as u32;
         let groups = pages.div_ceil(PAGE);
         let (owner, free) = (HEAD + groups, HEAD + groups + slots);
@@ -130,14 +131,14 @@ impl ClipFill {
         let mut uni = FillU::zeroed();
         uni.n = [levels as u32, slots, slots, 0];
         uni.at = [HEAD, owner, free, list];
-        uni.at2 = [groups, RUN_JOBS, items, 0];
+        uni.at2 = [groups, RUN_JOBS, items, tree.len() as u32];
         let u = uniform_init(device, "clip fill", &uni);
         let st = storage_zeroed(device, "clip slots", (list + groups) as u64 * 4);
+        // (a move takes at most three boxes in a level's window)
+        tree.resize(tree.len() + 2 * 3 * levels, [0.0; 4]);
         let tree = storage_init(device, "static instances", &tree);
         // (no page has a slot, and none waits)
         let pg = storage_init(device, "clip page words", &vec![crate::clipmap::NO_SLOT; pages as usize]);
-        // (a move takes at most three boxes in a level's window)
-        let boxes = storage_zeroed(device, "entered bricks", 3 * levels as u64 * 32);
         let jobs = storage_zeroed(device, "clip jobs", RUN_JOBS as u64 * 32);
         let dense = storage_init_usage(device, "clip dense samples", &vec![0u32; levels * (DENSE * DENSE * DENSE) as usize / 2], wgpu::BufferUsages::COPY_SRC);
         let args = device.create_buffer(&wgpu::BufferDescriptor {
@@ -153,7 +154,7 @@ impl ClipFill {
             count: None,
         };
         let l0 = layout(device, "clip fill g0", &[sampler_entry(7), uniform_entry(15), tex3d_entry(16, wgpu::TextureSampleType::Float { filterable: true }), storage_entry(17, true)]);
-        let mut e1 = vec![uniform_entry(0), storage_entry(1, false), storage_entry(2, true), storage_entry(3, false), storage_entry(4, true)];
+        let mut e1 = vec![uniform_entry(0), storage_entry(1, false), storage_entry(2, true), storage_entry(3, false)];
         if t.corners.is_some() {
             e1.extend([storage_entry(5, true), out(6, crate::clipmap::REC_FORMAT, wgpu::TextureViewDimension::D2)]);
         }
@@ -167,7 +168,7 @@ impl ClipFill {
         };
         let view = wgpu::BindingResource::TextureView;
         let g0 = bind("clip fill g0", &l0, vec![(7, wgpu::BindingResource::Sampler(t.samp)), (15, t.fields_u.as_entire_binding()), (16, view(t.field_pool)), (17, t.field_data.as_entire_binding())]);
-        let mut r1 = vec![(0, u.as_entire_binding()), (1, st.as_entire_binding()), (2, tree.as_entire_binding()), (3, pg.as_entire_binding()), (4, boxes.as_entire_binding())];
+        let mut r1 = vec![(0, u.as_entire_binding()), (1, st.as_entire_binding()), (2, tree.as_entire_binding()), (3, pg.as_entire_binding())];
         if let Some((faces, recs)) = t.corners {
             r1.extend([(5, faces.as_entire_binding()), (6, view(recs))]);
         }
@@ -185,7 +186,7 @@ impl ClipFill {
             })
             .collect();
         let start: Vec<_> = (0..levels).map(|li| Entered { li, lo: IVec3::ZERO, n: IVec3::splat(NB) }).collect();
-        Self { u, uni, st, args, boxes, dense, g0, g1, g2, pipes, slots, start, entered: vec![], groups: 0, ran: AtomicBool::new(false), left: slots.div_ceil(RUN_JOBS) as usize + 1, runs: 0, settled: false, eye: None }
+        Self { u, uni, st, args, tree, dense, g0, g1, g2, pipes, slots, start, entered: vec![], groups: 0, ran: AtomicBool::new(false), left: slots.div_ceil(RUN_JOBS) as usize + 1, runs: 0, settled: false, eye: None }
     }
 
     /// Whether the windows may move: what entered before is filled, and the passes that fill are there.
@@ -246,7 +247,7 @@ impl ClipFill {
         self.uni.n[3] = self.entered.len() as u32;
         queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
         if !rows.is_empty() {
-            queue.write_buffer(&self.boxes, 0, bytemuck::cast_slice(&rows));
+            queue.write_buffer(&self.tree, 16 * self.uni.at2[3] as u64, bytemuck::cast_slice(&rows));
         }
     }
 

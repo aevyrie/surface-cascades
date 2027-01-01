@@ -19,7 +19,7 @@ struct FillU {
   eye: vec4f,
   n: vec4u,             // levels, slots, slots that may be used, boxes
   at: vec4u,            // st: the groups' waiting bricks, the slots' pages, the free slots, the listed groups
-  at2: vec4u,           // groups, composites a run does at most, the tree's items' first vec4f
+  at2: vec4u,           // groups, composites a run does at most, the tree's items' first vec4f, the boxes'
 }
 struct Job { a: vec4i, b: vec4i }   // a: world brick, level; b: slot
 @group(1) @binding(0) var<uniform> cu: FillU;
@@ -28,10 +28,10 @@ struct Job { a: vec4i, b: vec4i }   // a: world brick, level; b: slot
 // the static instances' tree, each node before its children: three vec4f: lowest corner, the node past its subtree;
 // highest corner, a leaf's first item * 8 + items (0: an inner node); its instances' largest edge, 1 if one may be a
 // direct light. Then the items: lowest corner, instance; highest corner, its edge; an edge: two voxels of an
-// instance's field, by which its reads can lie below the way to its box
+// instance's field, by which its reads can lie below the way to its box. Then the boxes of bricks that entered (i32):
+// lowest brick from the window's corner, level; size, first group
 @group(1) @binding(2) var<storage, read> tree: array<vec4f>;
 @group(1) @binding(3) var<storage, read_write> pg: array<u32>;     // the page words, level after level
-@group(1) @binding(4) var<storage, read> boxes: array<vec4i>;      // per box: lowest brick from the window's corner, level; size, first group
 @group(1) @binding(7) var<storage, read_write> jobs: array<Job>;
 @group(1) @binding(8) var<storage, read_write> dense: array<u32>;  // the dense samples as their texture has them, two to a word
 @group(1) @binding(9) var page_out: texture_storage_3d<r32uint, write>;
@@ -125,12 +125,13 @@ fn nearest(p: vec3f, li: i32, h: f32, cap: f32, mc: ptr<function, vec4i>) -> f32
 }
 
 fn free_slot(s: u32) { atomicStore(&st[cu.at.y + s], 0u); }
+fn box_row(i: u32) -> vec4i { return bitcast<vec4i>(tree[cu.at2.w + i]); }
 var<workgroup> w_far: f32;
 @compute @workgroup_size(4, 4, 4)
 fn enter(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) ix: u32) {
   let i = i32(wid.x + wid.y * nw.x); var lo = 0u; var hi = cu.n.w;   // the last box that starts at i or before
-  while (hi - lo > 1u) { let m = (lo + hi) / 2u; if (boxes[2u * m + 1u].w <= i) { lo = m; } else { hi = m; } }
-  let A = boxes[2u * lo]; let N = boxes[2u * lo + 1u]; let ng = (N.xyz + 3) / 4; let k = i - N.w;
+  while (hi - lo > 1u) { let m = (lo + hi) / 2u; if (box_row(2u * m + 1u).w <= i) { lo = m; } else { hi = m; } }
+  let A = box_row(2u * lo); let N = box_row(2u * lo + 1u); let ng = (N.xyz + 3) / 4; let k = i - N.w;
   let g = vec3i(k % ng.x, (k / ng.x) % ng.y, k / (ng.x * ng.y)) * 4; let li = A.w; let h = level_h(li);
   let here = cu.n.w > 0u && k < ng.x * ng.y * ng.z; let b0 = cu.o[li].xyz + A.xyz + g;
   // the group's bricks at once, where nothing is near
