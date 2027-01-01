@@ -943,7 +943,7 @@ fn hit_light(p: vec3f, n: vec3f, mover: bool, on: i32, bounce: bool, base: bool)
         for (var w = 0u; w < S_WORDS; w++) { V[w] += unpack4x8unorm(word(f, w)); }
       } else {
         let k = vis_cell(q, n); if (k < 0) { continue; }
-        if (g_lm.n > 0u && g_need[vis_at(k, VIS_SMASK)] >> 31u == 0u) { continue; }
+        if (g_lm.n > 0u && (g_need[vis_at(k, VIS_SMASK)] >> 31u) == 0u) { continue; }
         odd |= odd_probe(k) & g_lm.on;
         for (var w = 0u; w < S_WORDS; w++) { V[w] += unpack4x8unorm(g_need[vis_at(k, 4 + i32(w))]); }
       }

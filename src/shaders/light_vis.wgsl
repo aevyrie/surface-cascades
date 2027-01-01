@@ -201,7 +201,7 @@ fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   if (r.due && !held) { for (var o = vis_still(); o != 0u; o &= o - 1u) { let i = firstTrailingBit(o); if (!vis_unreached(q.P, r.rho, slot_light(i))) { m |= 1u << i; } } }
   // The lights past the slots: their factor anew, all of them in turn, with a refresh, as the moving lights' factors, on the
   // probe's turn while something moves or it isn't known, and where the slots' lights changed, as then theirs did
-  var rest = false; let turn = (u32(k) + F) % VIS_PERIOD == 0u; let known = g_need[vis_at(k, VIS_SMASK)] >> 31u != 0u;
+  var rest = false; let turn = (u32(k) + F) % VIS_PERIOD == 0u; let known = (g_need[vis_at(k, VIS_SMASK)] >> 31u) != 0u;
   if (g_lm.n > 0u) {
     rest = odd != 0u || (r.due && !held) || (r.dyn && frame.num_rects.y != 0u) || (turn && (!known || frame.static_lights.y + VIS_PERIOD > F));
   } else if (known) { g_need[vis_at(k, VIS_SMASK)] &= ALL_SLOTS; g_need[vis_at(k, 4 + i32(S_WORDS) - 1)] &= 0xffffffu; }
