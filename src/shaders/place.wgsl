@@ -219,11 +219,14 @@ fn give(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @
   let w = waiting(wid, nw, li); if (w < 0) { return; }
   let a = cell_of(w); let l = a.e % nls(); let b = bin_of(a.e, a.c); let cut = atomicLoad(&st[lv_at(l, L_CUT)]);
   if (b > cut) { return; }
+  // (no slot left: not worth finding its probe)
+  let free = atomicLoad(&st[lv_at(l, L_FREE)]);
+  if (b == cut && atomicLoad(&st[lv_at(l, L_BELOW)]) + atomicLoad(&st[lv_at(l, L_TOOK + 1u)]) >= free) { return; }
   let page = pu.at.y + u32(w) / PAGE; let q = probe_of(a.e, a.c);
   if (!q.ok) { g_need[lvl.num.w + w] = bitcast<u32>(-1); atomicSub(&st[page], 1u); return; }
   var t = 0u;
   if (b < cut) { t = atomicAdd(&st[lv_at(l, L_TOOK)], 1u); } else { t = atomicLoad(&st[lv_at(l, L_BELOW)]) + atomicAdd(&st[lv_at(l, L_TOOK + 1u)], 1u); }
-  if (t >= atomicLoad(&st[lv_at(l, L_FREE)])) { return; }
+  if (t >= free) { return; }
   let g = atomicLoad(&st[pu.at.w + u32(lvx.a[l].z) + t]);
   pl_pn[g] = vec4f(q.p, f32(a.e)); pl_pn[pu.n.w + g] = vec4f(q.n, 0.);
   atomicStore(&st[pu.at.z + g], u32(w) + 1u); g_need[lvl.num.w + w] = g; atomicSub(&st[page], 1u);
