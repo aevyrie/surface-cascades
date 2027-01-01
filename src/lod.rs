@@ -569,8 +569,9 @@ pub struct Lod {
     /// list is the first of its kind).
     pub ahead: usize,
     near_next: Option<std::collections::VecDeque<(f32, u32, u32)>>,
-    /// per run: the slices that waited in the wake slot last read back (one frame's demand), by key
-    wake_dem: Vec<[u32; KEYS]>,
+    /// The slices that waited in a frame's wake slot when last read back, per run and key: of each of the LATENCY frames a
+    /// slice may wait for, apart, as a slice stays with its own until it runs.
+    wake_dem: [Vec<[u32; KEYS]>; LATENCY as usize],
     /// What the sweeps find: the change per texel traced (cascade.wgsl wake_found), and the age (`Sweep::age`) of what they
     /// traced then; and for the lists not read back yet, their stamp, the sweeps' texels and that age.
     found: (f32, f32),
@@ -716,7 +717,7 @@ impl Lod {
             .collect();
         let s0 = entries.first().map_or(1.0, |e| e.s);
         let n = grids.len();
-        Self { read: Sweep::default(), sweep: Sweep::default(), order: (0..n).rev().collect(), grids, nls, emitters: vec![], s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], moved_at: vec![0; n], moved_from: vec![(0, 0); n], wake_dem: vec![[0; KEYS]; n], found: (0.0, 1.0), swept: Default::default(), due: vec![], all_need: false, ahead: 0, near_next: None }
+        Self { read: Sweep::default(), sweep: Sweep::default(), order: (0..n).rev().collect(), grids, nls, emitters: vec![], s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], moved_at: vec![0; n], moved_from: vec![(0, 0); n], wake_dem: std::array::from_fn(|_| vec![[0; KEYS]; n]), found: (0.0, 1.0), swept: Default::default(), due: vec![], all_need: false, ahead: 0, near_next: None }
     }
 
     /// Every probe is in a new cell, as when a scene starts.
@@ -1052,12 +1053,12 @@ impl Lod {
         let (bits, rest) = words.split_at(mark_words(n_probes) as usize - 1);
         let (bits, changed) = bits.split_at(n_probes.div_ceil(16) as usize);
         self.ref_stamp = self.ref_stamp.max(rest[0]);
-        let n = self.wake_dem.len();
-        for (d, c) in self.wake_dem.iter_mut().zip(rest[1..].chunks_exact(KEYS)) {
+        // (the marks are those of the frame before the one that read them back with its counters)
+        let (at, n) = (rest[0] + 1, self.grids.len());
+        for (d, c) in self.wake_dem[(at % LATENCY) as usize].iter_mut().zip(rest[1..].chunks_exact(KEYS)) {
             d.copy_from_slice(c);
         }
-        // (the marks are those of the frame before the one that read them back with its counters)
-        if let (Some(&f), at) = (rest.get(1 + n * KEYS), rest[0] + 1) {
+        if let Some(&f) = rest.get(1 + n * KEYS) {
             while let Some(&(stamp, texels, age)) = self.swept.front().filter(|s| s.0 <= at) {
                 if stamp == at && texels > 0 {
                     self.found = (f as f32 / FOUND_Q / texels as f32, age);
@@ -1359,7 +1360,7 @@ impl Lod {
         // (a sweep takes LATENCY frames at least)
         let (most_read, most_rest) = (read.div_ceil(LATENCY as u64), rest.div_ceil(LATENCY as u64));
         // what waits in the wake lists, by key, in texels
-        let dem: Vec<[u64; KEYS]> = self.wake_dem.iter().zip(&self.grids).map(|(d, g)| d.map(|d| d as u64 * g.ut as u64)).collect();
+        let dem: Vec<[u64; KEYS]> = self.wake_dem[(stamp % LATENCY) as usize].iter().zip(&self.grids).map(|(d, g)| d.map(|d| d as u64 * g.ut as u64)).collect();
         let keys: [u64; KEYS] = std::array::from_fn(|k| dem.iter().map(|d| d[k]).sum());
         let want = keys.iter().sum::<u64>() + most_read + most_rest;
         // probes needed again: as many whole probes as fit beside what the wake lists and the sweeps want, in half of the rest at least
@@ -1399,10 +1400,10 @@ impl Lod {
         }
         // What is left goes to where a texel brings the most change: the slices that wait, by the size of theirs, and the
         // sweeps among them, by what they find per texel. That was found after some frames in which the light could
-        // change; it grows with the frames since (a sweep that found nothing knows that nothing changed by CHANGE_REL).
+        // change; it grows with the frames since, and among equals the sweeps go first, as they find as well (a sweep that found nothing knows that nothing changed by CHANGE_REL).
         let age = if read < rest { self.sweep.age(frame) } else { self.read.age(frame) };
         let bid = self.found.0.max(CHANGE_REL) * age / self.found.1;
-        let ahead = (0..KEYS).find(|&k| CHANGE_REL * (1 << (k / 2)) as f32 >= bid).unwrap_or(KEYS);
+        let ahead = (0..KEYS).find(|&k| CHANGE_REL * (1 << (k / 2)) as f32 > bid).unwrap_or(KEYS);
         let mut wake = vec![0u64; n];
         let mut left = cap.saturating_sub(used);
         // (the key only part of fits is shared in proportion to the runs' demand)
@@ -1415,15 +1416,19 @@ impl Lod {
                 *left -= give;
             }
         };
+        // TEST: SHARE eighths kept for the sweeps; BID=1: more by their bid
+        let ev = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (kept, ahead) = ((most_read + most_rest).min(share(left, ev("SHARE", 4), 8)), if ev("BID", 0) == 1 { ahead } else { 0 });
+        left -= kept;
         grant(ahead..KEYS, &mut left);
-        let part = left.min(most_read + most_rest);
-        left -= part;
+        let part = (left + kept).min(most_read + most_rest);
+        left = left + kept - part;
         grant(0..ahead, &mut left);
         let mut wake: Vec<u64> = wake.iter().zip(&self.grids).map(|(&w, g)| w / g.ut as u64).collect();
         let mut texels: u64 = self.grids.iter().zip(&wake).map(|(g, &w)| w * g.ut as u64).sum();
         used += texels;
         // the sweeps: each from where it is, as far as what is left goes, the read probes' with what the other leaves of it
-        let first = most_read.min(share(part, READ_SHARE.0, READ_SHARE.1).max(share(part, read, read + rest)));
+        let first = most_read.min(share(part, ev("RS", READ_SHARE.0), READ_SHARE.1).max(share(part, read, read + rest)));
         let kept_read = most_read.min(part - most_rest.min(part - first));
         let mut dirs: Vec<(u32, Vec<u32>)> = vec![(0, vec![]); n];
         let (mut passed, mut swept) = (0usize, 0u64);
@@ -1737,7 +1742,7 @@ pub mod tests {
         assert_eq!(w.seg.iter().map(|s| s.1).collect::<Vec<_>>(), [10, 10], "every probe is newly active");
         let b = 260;
         for f in 1..200u32 {
-            lod.wake_dem = vec![dem(4, f % 7), dem(4, f % 5)];
+            lod.wake_dem.fill(vec![dem(4, f % 7), dem(4, f % 5)]);
             let w = now(lod.schedule(false, &[0, 10], Some(b), &Pace::free()));
             // (the wake lists take what the sweep can't: at most all their slices)
             assert!(w.work <= b && w.work + 32 > b, "frame {f}: {w:?}");
@@ -2043,7 +2048,7 @@ pub mod tests {
         assert_eq!((lod.grids[1].chg.as_slice(), lod.grids[0].chg.iter().max()), (&[0, 0, 40, 0, 0][..], Some(&0)));
         assert_eq!(lod.grids[0].seen, [0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
         assert_eq!(lod.grids[1].seen, [0, 1, 0, 0, 2]);
-        assert_eq!((lod.ref_stamp, lod.wake_dem.as_slice()), (40, &[dem(5, 7), dem(0, 8)][..]));
+        assert_eq!((lod.ref_stamp, lod.wake_dem[41 % LATENCY as usize].as_slice()), (40, &[dem(5, 7), dem(0, 8)][..]));
         now(lod.apply_marks(&[0, 0, 41, 0, 0], &[0, 10], 15, &Pace::free()));
         assert!(lod.grids.iter().all(|g| g.seen.iter().all(|&s| s == 0)));
     }
@@ -2230,7 +2235,7 @@ pub mod tests {
         let mut lod = two_levels();
         now(lod.schedule(false, &[0, 10], None, &Pace::free()));
         now(lod.schedule(false, &[0, 10], None, &Pace::free()));
-        lod.wake_dem = vec![dem(4, 4), dem(4, 3)];
+        lod.wake_dem.fill(vec![dem(4, 4), dem(4, 3)]);
         for _ in 0..40 {
             let w = now(lod.schedule(false, &[0, 10], Some((4 * 16 + 3 * 32) * 4), &Pace::free()));
             assert!(w.wake[0] >= 4 && w.wake[1] >= 3, "{:?}", w.wake);
@@ -2248,7 +2253,7 @@ pub mod tests {
         now(lod.schedule(true, &[0, 10], None, &Pace::free()));
         lod.ref_stamp = 1;
         let run = |lod: &mut Lod, key: usize| {
-            lod.wake_dem = vec![dem(key, 10); 2];
+            lod.wake_dem.fill(vec![dem(key, 10); 2]);
             let w = now(lod.schedule(true, &[0, 10], Some(800), &Pace::free()));
             assert!(w.work <= 800);
             (w.wake[0] + w.wake[1], w.dirs.iter().map(|d| d.1 * d.2).sum::<u32>())
@@ -2282,7 +2287,7 @@ pub mod tests {
         let (budget, mut woken) = (1024, [0; 2]);
         for _ in 0..200 {
             // everything moves, every slice changed, and every probe is needed again
-            lod.wake_dem = vec![dem(4, 1000); 2];
+            lod.wake_dem.fill(vec![dem(4, 1000); 2]);
             for (g, &n) in lod.grids.iter_mut().zip(&n) {
                 g.pend.fill(true);
                 (0..n * g.sub_pp as usize).for_each(|b| g.owed.add(b / g.sub_pp as usize, b % g.sub_pp as usize));

@@ -1570,6 +1570,8 @@ impl Solver {
             if std::env::var_os("LOD_DEBUG").is_some() {
                 let rec = |m: u32| st[..self.n_total.div_ceil(16) as usize].iter().map(|w| (w & m).count_ones()).sum::<u32>();
                 eprintln!("NEED max {} recent direct {} bounce {}", st[words - 1], rec(0x5555_5555), rec(0xaaaa_aaaa));
+                let n = self.wake_lay.waited()[1] as usize;
+                eprintln!("WAIT found {} by run and key {:?}", st[words + n], st[words..words + n].chunks(crate::lod::KEYS).take(self.runs.len()).collect::<Vec<_>>());
             }
             self.newest = self.newest.max(st[words - 1]);
             self.movers.apply_marks(&st[words + self.wake_lay.waited()[1] as usize + 1..], self.newest);

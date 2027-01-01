@@ -25,12 +25,11 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
   from the ray's end to the parent ray's start. A blocked seam (the parent's ray starts behind an occluder) takes
   the occluder's shaded radiance instead; the blocked seams of a texel share one hit.
 - **Scheduling.** The probe updates do a fixed amount of work per frame (the GI quality setting `giQuality`: 2^17 cascade
-  texels at high, the default; 3·2^15 at medium; 2^16 at low). Every active probe updates at one pace, by a sweep over
-  the 16 directions of a level-0 map: one direction after the other, and for each the texels inside it of every active
-  probe, coarse levels to fine, so light found by a coarse ray reaches the finest level in the same step. At a lower
-  quality a sweep takes more frames. Ahead of the sweep run what changed: texels a moving object reaches, and slices of
+  texels at high, the default; 3·2^15 at medium; 2^16 at low). Every active probe updates at one pace, by a sweep of 16
+  steps, each tracing one texel of every 4 × 4 block of its map (at level 0 one direction). At a lower
+  quality a sweep takes more frames. What changed runs besides: texels a moving object reaches, and slices of
   directions (at most 64 each) whose luminance changed by more than 0.2% of their share or that read probes changed
-  since their last update. Those queue themselves on the GPU for a frame within the next 4, with no readback in between.
+  since their last update. Those queue themselves on the GPU, with no readback in between, and run by the size of their change.
 - **Contribution** (`lodVis`): shaders stamp the probes they read for visible pixels, and the probes read at those probes'
   hits (one bounce deep); the stamps are read back a few frames later and spread to linker parents. A probe that is
   stamped again after a while without updates next, ahead of the sweep.

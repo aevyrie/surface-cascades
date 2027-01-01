@@ -280,7 +280,7 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
     // are deterministic, so any change beyond the rgba16f rounding is a change of the probe's inputs.
     let lo = dot(old, vec3f(.2126, .7152, .0722)); let ln = dot(nw, vec3f(.2126, .7152, .0722));
     atomicAdd(&w_acc[slot * 3u], u32(min(abs(ln - lo) * ACC_Q, 1e6)));
-    atomicAdd(&w_acc[slot * 3u + 1u], u32(min(max(lo, ln) * ACC_Q, 1e6)));
+    atomicAdd(&w_acc[slot * 3u + 1u], u32(min(ln * ACC_Q, 1e6)));
     if (g_creads > 0u || (pk & HIT_CHANGED) != 0u) { atomicAdd(&w_acc[slot * 3u + 2u], 1u); }
   }
   workgroupBarrier();
@@ -308,11 +308,11 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
     let st = u32(frame.lod2.w);
     let part = unit != span;
     let dl = f32(atomicLoad(&w_acc[slot * 3u])) * select(1., f32(DIRS), swp); var lu = atomicLoad(&w_acc[slot * 3u + 1u]);
-    if (part) { lu = g_need[gu + 2u]; } else { g_need[gu + 2u] = lu; }
+    let had = g_need[gu + 2u]; if (part) { lu = had; } else { g_need[gu + 2u] = lu; }
     let upl = rr / span; let u0 = gs - (gs - s0) % upl;
     var tot = 0.;
     for (var s = 0u; s < upl; s++) { tot += f32(g_need[su + 4u * (u0 + s) + 2u]); }
-    let base = max(f32(lu), tot / f32(upl)); let lim = CHANGE_REL * base;
+    let base = max(f32(max(lu, had)), tot / f32(upl)); let lim = CHANGE_REL * base;
     let moved = select(max(dl, abs(f32(lu) - f32(g_need[gu + 3u]))), dl, part);
     var changed = false; var rel = 0.;
     if (t.fresh) { g_need[gu + 3u] = lu; g_need[gk + 2u] = st; }
