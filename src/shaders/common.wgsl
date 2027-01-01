@@ -104,12 +104,14 @@ fn hit_albedo(mat: Material, n: vec3f, rd: vec3f) -> vec3f {
 // Probe contribution marks (solver.rs, lod.rs): a pass with g_mark set stamps every probe it reads with this frame's
 // LOD frame number (frame.lod2.w); the CPU reads the stamps back to tell which probes reach the image.
 // Per probe k: [4k] read for a visible pixel (g_mark 1), [4k+1] read at a hit of such a probe (g_mark 2), [4k+2]
-// its merged radiance changed. Then per slice u (64 directions of a probe, lvl.c[lv].w = the level's first slice),
+// its merged radiance changed or, of a coarse probe, its light with its near field (near_irr.wgsl), [4k+3] that light's
+// luminance when it last counted as changed (f32 bits), or 1 while the probe waits for its first update
+// (ring_reset.wgsl). Then per slice u (64 directions of a probe, lvl.c[lv].w = the level's first slice),
 // on the GPU only (cascade.wgsl): [4N + 4u] the stamp of its last update, [4N + 4u + 1] the stamp it is queued to
 // run at from the wake lists (0: none), [4N + 4u + 2] its total luminance (fixed point), [4N + 4u + 3] its total
 // when it last counted as changed.
 // Only own changes wake readers, so a wake doesn't feed back on itself.
-// [4k + 3] is 1 while the probe waits for its first update (ring_reset.wgsl). Then, after the slices, VIS_WORDS per probe (vis_at(k, j);
+// Then, after the slices, VIS_WORDS per probe (vis_at(k, j);
 // light_vis.wgsl): 0 is free, 1 and 2 the frames its shadow factors of the
 // static and of the dynamic lights (frame.num_rects.y) were computed, 3 the frame a probe-ray hit last read them,
 // 4 to 4 + SLOT_WORDS - 1 the shadow factor of each light (8 bits; slot i in byte i % 4 of word 4 + i / 4; lookup.wgsl
@@ -129,6 +131,10 @@ fn mv_mark_at(m: i32, c: i32) -> i32 { return lvl.num.w - MV_MARK_WORDS + 2 * m 
 fn vis_at(k: i32, j: i32) -> i32 { return lvl.num.w - MV_MARK_WORDS - VIS_WORDS * (lvl.a[0].w + lvl.a[0].y - k) + j; }
 @group(0) @binding(18) var<storage, read_write> g_need: array<u32>;   // [0, lvl.num.w): need stamps; then the cell index (g_index)
 var<private> g_mark: u32 = 0u;
+// A slice's luminance change that marks it as changed, relative to its own luminance or to the mean slice of its
+// probe, whichever is more (a dim slice's change matters by what its readers receive): half a step of an 8-bit display,
+// four times rgba16f's 0.05% rounding (the rays are deterministic: below it nothing of the inputs changed)
+const CHANGE_REL: f32 = .002;
 // cascade pass: count reads, and reads of probes that changed since the reader's slice last updated (g_since, the
 // stamp of that update). A merge parent changed in that frame had run before it (dependency waves) and was merged
 // then (merge = true: only later changes count); a probe read at a hit is read through last frame's irradiance, so its

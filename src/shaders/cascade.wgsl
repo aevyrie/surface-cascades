@@ -102,10 +102,6 @@ fn quad_normal(k: u32) -> vec3f {
 }
 
 const CONE_K: f32 = 0.;
-// a slice's luminance change that marks it as changed, relative to its own luminance or to the mean slice of its
-// probe, whichever is more (a dim slice's change matters by what its readers receive): half a step of an 8-bit display,
-// four times rgba16f's 0.05% rounding (the rays are deterministic: below it nothing of the inputs changed)
-const CHANGE_REL: f32 = .002;
 // highest level whose hits mark bounce sources (coarse levels' long rays would mark most of the scene)
 const BOUNCE_MARK_LV: i32 = 0;
 // merge: per run of a slice, a sub-unit or a slice's texels of a sweep step in the workgroup (at most 64) Σ|Δ luminance|, Σ luminance (fixed point), changed
@@ -217,7 +213,7 @@ fn no_parents(t: Tx) -> bool {
 }
 // Whether probe g holds radiance of its own: it has run since its slot took it in (ring_reset.wgsl; a slot that takes its probe back
 // keeps its light). The light a probe starts with (light.rs) is irradiance alone, for hits to read, and nothing to merge.
-fn has_light(g: i32) -> bool { return g_need[4 * g + 3] == 0u; }
+fn has_light(g: i32) -> bool { return g_need[4 * g + 3] != 1u; }
 
 // The merged parents' radiance along texel t's direction: per parent its texels' weighted mean, the blocked ones black
 // (their occluder is in the texel's hit), over the parents that have light and hold radiance along it. w: 0 where there are none.

@@ -468,9 +468,11 @@ The two run on different terms. A probe integrates in the frame any of its slice
 slice runs), so light from beyond start is never late. Its rays are traced only to keep the hits current: near fields
 take at most a quarter of the frame's fixed work (`lod.rs` NEAR_SHARE; at high 512 of them), whatever the scene. New probes come first, in the frame they
 enter, and are the only ones traced beyond that number. Then come the probes whose near field is out of date, because
-their radiance changed since its last trace (known to the CPU from the change marks it reads back, a few frames late)
-or because a moving object reached it: each is due 4 frames after its last trace at the earliest. The rest refresh at 8
-times their level's period (2ⁱ frames, at least 4). When more are due than fit, those overdue by the most of their own
+their light or that around them changed since its last trace or because a moving object reached it: each is due 4 frames
+after its last trace at the earliest, and the rest do not trace. A probe's light changed when one of its slices did, or
+when its near field's hits changed what it integrates to (by the same limit). The CPU reads these marks back a few frames
+late and passes each on to the changed probe's linker parents, level by level, and to every coarse probe that shares one
+with it: the probes whose near fields read it. When more are due than fit, those overdue by the most of their own
 periods go first and the others wait.
 
 ## Small glowing solids

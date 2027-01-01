@@ -30,8 +30,8 @@
 //! run that changed queues its slice in the wake list like a changed slice, so those texels trace again within LATENCY
 //! with the irradiance the move fed (the moving object's light in their second bounce), and its change reaches the
 //! probes that merge them through the rule above.
-//! Near fields (`near_fields`): a coarse probe's traces when its light changed or a moving object reached it, at most
-//! NEAR_SHARE of the frame's work.
+//! Near fields (`near_fields`): a coarse probe's traces when its light or that around it changed or a moving object
+//! reached it, at most NEAR_SHARE of the frame's work.
 //! Budget: a frame's updates do a fixed amount of work (`schedule`), in cascade texels, near fields included. In
 //! order: probes in new cells, coarse levels first, up to NEW_SHARE (each runs whole; until then it is no probe to any
 //! reader: ring_reset.wgsl, cascade.wgsl has_light). The texels a moving object reaches take up to MOVED_SHARE,
@@ -74,11 +74,9 @@ const MOVED_LAG: u32 = 4;
 const NEAR_COST: u64 = 64;
 /// The most of a frame's work the near fields of probes not in new cells take (num, den)
 const NEAR_SHARE: (u64, u64) = (1, 4);
-/// A near field whose probe's light did not change is out of date after this many times the period of one that did.
-const NEAR_IDLE: u32 = 8;
 /// The most of a frame's work the texels moving objects reach take (num, den)
 const MOVED_SHARE: (u64, u64) = (3, 8);
-/// The change a slice counts as changed from, relative to its light (cascade.wgsl CHANGE_REL)
+/// The change a slice counts as changed from, relative to its light (common.wgsl CHANGE_REL)
 const CHANGE_REL: f32 = 0.002;
 /// The sizes of change the waiting slices are told apart by, doublings of CHANGE_REL up to all of the light (cascade.wgsl
 /// SIZES), and the keys they run in the order of (wake_key): of each size those of probes a pixel reads before the others.
@@ -181,8 +179,8 @@ pub struct LodGrid {
     n_unseen: usize,
     /// slices per probe
     upl: u32,
-    /// per probe the newest stamp read back when its light was last found changed, and the LOD frame + 1 its near field
-    /// last traced
+    /// per probe the newest stamp read back when its light or that around it was last found changed (apply_marks), and
+    /// the LOD frame + 1 its near field last traced
     chg: Vec<u32>,
     near_at: Vec<u32>,
     /// the LOD frame + 1 a moving object last came within reach of the probe's near field (mark_moved)
@@ -1080,6 +1078,34 @@ impl Lod {
                 }
             }
         }
+        // The hits of a probe's near field read the probes around it: finer ones, whose parent it is, and its neighbours,
+        // which share parents with it. So a change goes up to the parents, finer levels first, and from there to all
+        // coarse probes that merge them.
+        let now = self.ref_stamp;
+        for up in [true, false].into_iter().filter(|_| changed.iter().any(|&m| m != 0)) {
+            for i in (0..self.grids.len()).filter(|&i| up || level(i, self.nls) != 0) {
+                let (lo, hi) = self.grids.split_at_mut(i + 1);
+                let c = &mut lo[i];
+                let Some(par) = &c.par else { continue };
+                for k in 0..c.chg.len() {
+                    if k % STEP == STEP - 1 {
+                        pace.tick().await;
+                    }
+                    // (up: from those that changed; down: to those that did not)
+                    if (c.chg[k] == now) != up {
+                        continue;
+                    }
+                    let Some(p) = c.spaces.get(c.of[k] as usize).and_then(|sp| sp.up) else { continue };
+                    let p = &mut hi[p - i - 1].chg;
+                    let mut par = par[k * 8..k * 8 + 8].iter().filter(|&&pk| pk >= 0).map(|&pk| pk as usize);
+                    if up {
+                        par.for_each(|pk| p[pk] = now);
+                    } else if par.any(|pk| p[pk] == now) {
+                        c.chg[k] = now;
+                    }
+                }
+            }
+        }
         if self.marks == bits {
             return;
         }
@@ -1150,17 +1176,19 @@ impl Lod {
                 if g.new_cell[k] || g.near_at[k] == stamp {
                     continue;
                 }
-                // out of date once its light changed or a moving object reached it: due LATENCY frames after its last
-                // trace. Its period, by which it is overdue, is its level's, longer where no visible pixel reads it
+                // out of date once its light or that around it changed (its hits read the light as the frame before left
+                // it) or a moving object reached it: due LATENCY frames after its last trace. Its period, by which it is
+                // overdue, is its level's, longer where no visible pixel reads it
                 let sn = g.seen[k];
                 let slow = if !known || sn & 1 != 0 { 1 } else if sn != 0 { 2 } else { 4 };
-                let stale = !marked || g.chg[k].max(g.near_forced[k]) > g.near_at[k];
                 let wait = stamp - g.near_at[k];
-                let age = wait as f32 / (p * slow * if stale { 1 } else { NEAR_IDLE }) as f32;
-                if age >= 1.0 || stale && wait >= LATENCY {
-                    due.push((age, i as u32, k as u32));
+                if wait >= LATENCY && (!marked || g.chg[k] >= g.near_at[k] || g.near_forced[k] > g.near_at[k]) {
+                    due.push((wait as f32 / (p * slow) as f32, i as u32, k as u32));
                 }
             }
+        }
+        if !picked && std::env::var_os("LOD_DEBUG").is_some() {
+            eprintln!("NEARDUE {}", due.len()); // TEST
         }
         // the longest overdue first
         let room = most.saturating_sub(list.len());
@@ -1289,7 +1317,7 @@ impl Lod {
             }
         }
         let waiting = due.iter().any(|d| !d.new.is_empty());
-        let (near_list, near_n) = self.near_fields(stamp, marked, &now, bases, (share(cap, NEAR_SHARE.0, NEAR_SHARE.1) / NEAR_COST) as usize, pace).await;
+        let (near_list, near_n) = self.near_fields(stamp, marked, &now, bases, (share(cap, std::env::var("NF").ok().and_then(|v| v.parse().ok()).unwrap_or(1), NEAR_SHARE.1) / NEAR_COST) as usize, pace).await;
         // (the others' shares are of what the near fields leave, so together they can't take all of it)
         let near_work = near_n as u64 * NEAR_COST;
         let cap = cap.saturating_sub(near_work);
@@ -1664,7 +1692,7 @@ pub mod tests {
     /// change test is one workgroup's reduction).
     #[test]
     fn slices_tile_probes_and_match_the_shader() {
-        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/cascade.wgsl")).unwrap();
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/cascade.wgsl")).unwrap() + &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/common.wgsl")).unwrap();
         for l in [format!("const SIZES: u32 = {SIZES}u;"), format!("const DIRS: u32 = {DIRS}u;"), format!("const FOUND_Q: f32 = {FOUND_Q:.0}.;"), format!("const CHANGE_REL: f32 = {};", CHANGE_REL.to_string().trim_start_matches('0'))] {
             assert!(src.contains(&l), "{l}");
         }
@@ -1861,7 +1889,7 @@ pub mod tests {
     }
 
     /// Near fields: a new cell's traces in its first frame, a changed one's LATENCY frames after its last trace, an
-    /// unchanged one's NEAR_IDLE times later.
+    /// unchanged one's not at all.
     #[test]
     fn near_fields_trace_after_changes() {
         let mut lod = two_levels();
@@ -1869,12 +1897,29 @@ pub mod tests {
         let w = now(lod.schedule(true, &[0, 10], None, &Pace::free()));
         assert_eq!((w.near.1, w.near_irr), (5, 5), "every coarse probe is in a new cell");
         lod.grids[1].chg[2] = 2;
-        for f in 1..LATENCY * NEAR_IDLE {
+        for f in 1..100 {
             let w = now(lod.schedule(true, &[0, 10], None, &Pace::free()));
             let want: &[u32] = if f == LATENCY { &[12 << 1] } else { &[] };
             assert_eq!(&w.list[w.near.0 as usize..], want, "frame {f}");
         }
-        assert_eq!(now(lod.schedule(true, &[0, 10], None, &Pace::free())).near.1, 4, "all but the one traced since");
+        // a change in the frame it traced: its hits read the light from before it
+        lod.grids[1].chg[2] = lod.grids[1].near_at[2];
+        assert_eq!(now(lod.schedule(true, &[0, 10], None, &Pace::free())).near.1, 1);
+    }
+
+    /// A change reaches the coarse probes whose near fields can hold it: the changed probe's parents, and the coarse
+    /// probes that share one with it.
+    #[test]
+    fn changes_spread_to_the_probes_around() {
+        let slots = [8, 4, 2].map(|n| (0..n).map(|k| [k as f32, 0.0, 0.0, (8 / n as i32).ilog2() as f32]).collect::<Vec<_>>());
+        let par = |n: i32| Some((0..n).flat_map(|k| [k / 2; 8]).collect());
+        let entries = [1.0, 2.0, 4.0].map(|s| SpaceInit { s, dims: [8; 3], min: [0.0; 3], inner: None });
+        let levels = [0, 1, 2].map(|i| SlotsInit { pos: &slots[i], par: if i < 2 { par(8 >> i) } else { None }, upl: units_per_probe(4 << i) });
+        let mut lod = Lod::new(&entries, &levels);
+        // probe 5 of level 0, whose parent is probe 2 of level 1, and that one's probe 1 of level 2
+        now(lod.apply_marks(&[0, 1 << 5, 40, 0, 0, 0], &[0, 8, 12], 14, &Pace::free()));
+        let chg: Vec<_> = lod.grids.iter().map(|g| g.chg.clone()).collect();
+        assert_eq!(chg, [vec![0, 0, 0, 0, 0, 40, 0, 0], vec![0, 0, 40, 40], vec![0, 40]]);
     }
 
     /// Probes needed again are admitted as far as the budget goes, whole probes each frame, until none waits.
@@ -2212,7 +2257,7 @@ pub mod tests {
         let run = |lists: usize| {
             let mut lod = two_levels();
             now(lod.apply_marks(&[0x5555_5555, 0, 200, 0, 0], &[0, 10], 15, &Pace::free()));
-            (lod.frame, lod.grids[1].near_at) = (300, vec![205, 201, 203, 202, 204]);
+            (lod.frame, lod.grids[1].near_at, lod.grids[1].chg) = (300, vec![205, 201, 203, 202, 204], vec![205; 5]);
             lod.grids[1].new_cell.fill(false);
             (0..lists)
                 .map(|i| {

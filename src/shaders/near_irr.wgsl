@@ -61,5 +61,11 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
     let em = clamp(select(vec3f(0.), M.rgb * PI / M.w, M.w > 0.), vec3f(0.), vec3f(65504.))[li - 2u];
     w = pack2x16float(vec2f(em, select(pd_w(q, k), em, first)));
   }
+  // light that what its near field holds changed is a change its readers have to see (cascade.wgsl marks the slices')
+  if (li == 1u && frame.lod2.w > 0.) {
+    let at = 4 * g + 3; let a = bitcast<f32>(g_need[at]); let b = dot(V, vec3f(.2126, .7152, .0722));
+    // (a probe that waits for its first update stays marked so)
+    if (g_need[at] != 1u && abs(a - b) > CHANGE_REL * max(a, b)) { g_need[at] = bitcast<u32>(b); g_need[at - 1] = u32(frame.lod2.w); }
+  }
   irr_out[o] = pd_pack(V, select(pd_at(q, k), V, first), w);
 }
