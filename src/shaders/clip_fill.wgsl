@@ -16,10 +16,10 @@
 struct FillU {
   lv: array<vec4f, 8>,  // per level: voxel h, cap
   o: array<vec4i, 8>,   // its window's origin (world bricks)
-  eye: vec4f,
+  eye: vec4f,           // w: 1 if the cap changed
   n: vec4u,             // levels, slots, slots that may be used, boxes
   at: vec4u,            // st: the groups' waiting bricks, the slots' pages, the free slots, the listed groups
-  at2: vec4u,           // groups, composites a run does at most, the tree's items' first vec4f
+  at2: vec4u,           // groups, composites a run does at most, the tree's items' first vec4f, the boxes'
 }
 struct Job { a: vec4i, b: vec4i }   // a: world brick, level; b: slot
 @group(1) @binding(0) var<uniform> cu: FillU;
@@ -28,22 +28,22 @@ struct Job { a: vec4i, b: vec4i }   // a: world brick, level; b: slot
 // the static instances' tree, each node before its children: three vec4f: lowest corner, the node past its subtree;
 // highest corner, a leaf's first item * 8 + items (0: an inner node); its instances' largest edge, 1 if one may be a
 // direct light. Then the items: lowest corner, instance; highest corner, its edge; an edge: two voxels of an
-// instance's field, by which its reads can lie below the way to its box
+// instance's field, by which its reads can lie below the way to its box. Then the boxes of bricks that entered (i32):
+// lowest brick from the window's corner, level; size, first group
 @group(1) @binding(2) var<storage, read> tree: array<vec4f>;
 @group(1) @binding(3) var<storage, read_write> pg: array<u32>;     // the page words, level after level
-@group(1) @binding(4) var<storage, read> boxes: array<vec4i>;      // per box: lowest brick from the window's corner, level; size, first group
 @group(1) @binding(7) var<storage, read_write> jobs: array<Job>;
 @group(1) @binding(8) var<storage, read_write> dense: array<u32>;  // the dense samples as their texture has them, two to a word
 @group(1) @binding(9) var page_out: texture_storage_3d<r32uint, write>;
 @group(1) @binding(10) var pool_out: texture_storage_3d<rgba8unorm, write>;
-@group(2) @binding(0) var<storage, read_write> args: array<u32>;   // sizes of the dispatches over the listed groups, and over the jobs
+@group(2) @binding(0) var<storage, read_write> args: array<u32>;   // sizes of the dispatches over the listed groups, the jobs, and all slots
 const CF_NO_SLOT: u32 = 0x80000000u;
 const CF_LIGHT: u32 = 0x40000000u;
 const CF_UNFILLED: u32 = 0x80007fffu;
 const NB: i32 = 64;           // clipmap.rs NB
 const DENSE: i32 = 128;       // clipmap.rs DENSE
 const POOL_XY: u32 = 64u;     // clipmap.rs POOL_XY
-const BAND: f32 = 2.;         // clipmap.rs BAND
+const BAND: f32 = 2.;         // a brick is stored where a point of it may come within this many voxels of a surface
 const DENSE_REACH: f32 = 4.3302;   // from a brick's centre to its corner's sample, and from a sample to the farthest voxel nearest it
 const SLOPE: f32 = 1.05;      // the distances' slope at most, with what the fields' reads add
 const FAR: f32 = 7.;          // a ball this many of its radii from every surface holds bounds from its centre only
@@ -125,12 +125,13 @@ fn nearest(p: vec3f, li: i32, h: f32, cap: f32, mc: ptr<function, vec4i>) -> f32
 }
 
 fn free_slot(s: u32) { atomicStore(&st[cu.at.y + s], 0u); }
+fn box_row(i: u32) -> vec4i { return bitcast<vec4i>(tree[cu.at2.w + i]); }
 var<workgroup> w_far: f32;
 @compute @workgroup_size(4, 4, 4)
 fn enter(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) ix: u32) {
   let i = i32(wid.x + wid.y * nw.x); var lo = 0u; var hi = cu.n.w;   // the last box that starts at i or before
-  while (hi - lo > 1u) { let m = (lo + hi) / 2u; if (boxes[2u * m + 1u].w <= i) { lo = m; } else { hi = m; } }
-  let A = boxes[2u * lo]; let N = boxes[2u * lo + 1u]; let ng = (N.xyz + 3) / 4; let k = i - N.w;
+  while (hi - lo > 1u) { let m = (lo + hi) / 2u; if (box_row(2u * m + 1u).w <= i) { lo = m; } else { hi = m; } }
+  let A = box_row(2u * lo); let N = box_row(2u * lo + 1u); let ng = (N.xyz + 3) / 4; let k = i - N.w;
   let g = vec3i(k % ng.x, (k / ng.x) % ng.y, k / (ng.x * ng.y)) * 4; let li = A.w; let h = level_h(li);
   let here = cu.n.w > 0u && k < ng.x * ng.y * ng.z; let b0 = cu.o[li].xyz + A.xyz + g;
   // the group's bricks at once, where nothing is near
@@ -165,7 +166,8 @@ fn pages(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x < cu.at2.x && atomicLoad(&st[cu.at.x + gid.x]) > 0u) { atomicStore(&st[cu.at.w + atomicAdd(&st[W_PAGES], 1u)], gid.x); }
 }
 fn put_args(at: u32, n: u32) { args[at] = min(n, MAX_GROUPS); args[at + 1u] = (n + MAX_GROUPS - 1u) / MAX_GROUPS; args[at + 2u] = 1u; }
-@compute @workgroup_size(1) fn page_args() { put_args(0u, atomicLoad(&st[W_PAGES])); }
+// (the slots are ranked, and given up, only for bricks that wait, or for a new cap)
+@compute @workgroup_size(1) fn page_args() { let n = atomicLoad(&st[W_PAGES]); put_args(0u, n); put_args(8u, select(0u, (cu.n.y + 63u) / 64u, n > 0u || cu.eye.w > 0.)); }
 @compute @workgroup_size(1) fn job_args() { put_args(4u, min(atomicLoad(&st[W_JOBS]), cu.at2.y)); }
 
 // this thread's page in a listed group, if its brick waits; else -1

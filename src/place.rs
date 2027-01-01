@@ -140,11 +140,14 @@ impl Place {
         let free = owner + slots;
         let fresh = free + slots;
         let list = fresh + slots;
-        // room for every window's first placement and for a move's boxes, then the volumes
+        // room for every window's first placement and for a move's boxes, then the volumes and the start light
         let n_boxes = 3 * rings.entries.len() as u32;
         let mut boxes = vec![[0i32; 4]; 2 * n_boxes as usize];
         let corner = |v: Vec3| v.extend(0.0).to_array().map(|x| x.to_bits() as i32);
         boxes.extend(cfg.volumes.iter().flat_map(|v: &Bounds| [corner(v.min), corner(v.min + v.size)]));
+        let (rows, mut spans) = light;
+        spans.iter_mut().for_each(|s| s[0] += boxes.len() as u32);
+        boxes.extend(rows.iter().map(|r| r.map(|w| w as i32)));
         let mut uni = PlaceU::zeroed();
         uni.at = [hist, wait, owner, free];
         uni.at2 = [fresh, list, pages, 0];
@@ -152,22 +155,21 @@ impl Place {
         uni.f = [cfg.s0, cfg.offset, 0.0, 0.0];
         uni.work = [words.links, words.first, words.words, 0];
         rings.slots.iter().enumerate().for_each(|(l, &n)| uni.cap[l][0] = n as u32);
-        uni.spans = light.1;
+        uni.spans = spans;
         let u = uniform_init(device, "place", &uni);
         let st = storage_zeroed(device, "probe slots", (list + pages) as u64 * 4);
         let boxes = storage_init(device, "entered cells", &boxes);
         let args = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("place dispatch sizes"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
             mapped_at_creation: false,
         });
-        let light = storage_init(device, "start light", &light.0);
         let l1 = layout(device, "place", &[uniform_entry(0), storage_entry(1, false), storage_entry(2, false), storage_entry(3, true)]);
         let l2 = [
             layout(device, "place sizes", &[storage_entry(0, false)]),
             layout(device, "place links", &[storage_entry(1, false), storage_entry(2, false)]),
-            layout(device, "place reset", &[storage_entry(2, false), storage_entry(3, false), storage_entry(4, false), storage_entry(5, true)]),
+            layout(device, "place reset", &[storage_entry(2, false), storage_entry(3, false), storage_entry(4, false)]),
         ];
         let bind = |label: &str, l: &wgpu::BindGroupLayout, r: &[(u32, &wgpu::Buffer)]| {
             let entries: Vec<_> = r.iter().map(|&(binding, b)| wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }).collect();
@@ -177,7 +179,7 @@ impl Place {
         let g2 = [
             bind("place sizes", &l2[0], &[(0, &args)]),
             bind("place links", &l2[1], &[(1, b.par), (2, b.work)]),
-            bind("place reset", &l2[2], &[(2, b.work), (3, b.irr), (4, b.rad), (5, &light)]),
+            bind("place reset", &l2[2], &[(2, b.work), (3, b.irr), (4, b.rad)]),
         ];
         let pipe = |entry: &str, third: Option<usize>| {
             let p = prelude.clone();
@@ -306,13 +308,13 @@ impl Place {
         pass.set_bind_group(1, &self.g1, &[]);
         let (sx, sy) = over(self.slots.div_ceil(64));
         set(&mut pass, &p.rank_slots, None);
-        pass.dispatch_workgroups(sx, sy, 1);
+        pass.dispatch_workgroups_indirect(&self.args, 32);
         set(&mut pass, &p.rank_cells, None);
         pass.dispatch_workgroups_indirect(&self.args, 0);
         set(&mut pass, &p.cut, None);
         pass.dispatch_workgroups(self.levels, 1, 1);
         set(&mut pass, &p.evict, None);
-        pass.dispatch_workgroups(sx, sy, 1);
+        pass.dispatch_workgroups_indirect(&self.args, 32);
         set(&mut pass, &p.give, None);
         pass.dispatch_workgroups_indirect(&self.args, 0);
         set(&mut pass, &p.fresh_args, Some(0));

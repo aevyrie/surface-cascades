@@ -178,10 +178,6 @@ impl Entry {
     pub fn torus(&self) -> IVec3 {
         self.org.rem_euclid(self.dims)
     }
-    /// The cells of the lattice along x and y (the start light's rows: light.rs).
-    pub fn lattice_dims(&self) -> IVec3 {
-        self.grid.dims
-    }
 }
 
 /// Cells that entered a window: its entry, the lowest one (counted from the window's corner), and how many along each axis.

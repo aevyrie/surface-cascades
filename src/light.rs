@@ -26,16 +26,6 @@ pub type ProbeWords = [[u32; 4]; 5];
 /// Of a probe that waits for its first update (place.wgsl).
 pub const WAITS: ProbeWords = [[0, 0, 0, 2f32.to_bits()], [0; 4], [0; 4], [0; 4], [0; 4]];
 
-/// Shown as it is from the start.
-pub fn words(d: &ProbeData) -> ProbeWords {
-    let half = |v: f32| half::f16::from_f32(v.clamp(-65504.0, 65504.0)).to_bits() as u32;
-    let two = |a: f32, b: f32| half(a) | half(b) << 16;
-    std::array::from_fn(|i| {
-        let [r, g, b, a] = d[i];
-        [two(r, g), two(b, r), two(g, b), match i { 0 => a.to_bits(), 1 => 0, _ => two(a, a) }]
-    })
-}
-
 /// The new values of the shaders' words.
 #[cfg(not(target_arch = "wasm32"))]
 fn values(w: &ProbeWords) -> ProbeData {

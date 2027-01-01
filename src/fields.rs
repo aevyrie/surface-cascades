@@ -320,7 +320,7 @@ pub struct FieldLib {
     chunk_cache: Cache<Vec<[u8; 2]>>,
 }
 
-/// Where a read finds the decoded pages and chunks: the library's caches (`FieldLib`), or a `Reader` over them.
+/// Where a read finds the decoded pages and chunks: the library's caches (`FieldLib`).
 trait Decoded {
     /// brick i of page pi (PageData::table)
     fn entry(&mut self, pi: usize, i: usize) -> u32;
@@ -334,53 +334,6 @@ impl Decoded for &FieldLib {
     }
     fn texel(&mut self, id: usize, t: Vec3) -> f32 {
         slot_read(&self.chunk(id / CHUNK), id % CHUNK, t)
-    }
-}
-
-/// Pages, and chunks, a `Reader` holds on to.
-const HELD: usize = 16;
-
-/// Reads many points near each other: it holds the pages and chunks it read last (each at its index mod HELD), so most
-/// reads take no lock and count no reference.
-pub struct Reader<'a> {
-    lib: &'a FieldLib,
-    pages: [Option<(usize, Arc<PageData>)>; HELD],
-    chunks: [Option<(usize, Arc<Vec<[u8; 2]>>)>; HELD],
-}
-
-impl<'a> Reader<'a> {
-    pub fn new(lib: &'a FieldLib) -> Self {
-        Self { lib, pages: std::array::from_fn(|_| None), chunks: std::array::from_fn(|_| None) }
-    }
-
-    /// Instance i at world p, read from level k0 (fields.wgsl field_d's mip), where its distance is known to be at least `least` (inside or out).
-    pub fn inst_value(&mut self, i: usize, p: Vec3, k0: usize, least: f32) -> f32 {
-        self.inst_read(i, p, k0, least).0
-    }
-
-    /// `inst_value`, and the most that is sure of its size: the distance (inside: the depth) is at least that.
-    pub fn inst_read(&mut self, i: usize, p: Vec3, k0: usize, least: f32) -> (f32, f32) {
-        let lib = self.lib;
-        let inst = &lib.instances[i];
-        lib.sample_with(self, inst.field, local(&inst.inv, p), k0, least)
-    }
-}
-
-impl Decoded for Reader<'_> {
-    fn entry(&mut self, pi: usize, i: usize) -> u32 {
-        let h = &mut self.pages[pi % HELD];
-        if h.as_ref().is_none_or(|h| h.0 != pi) {
-            *h = Some((pi, self.lib.page(pi)));
-        }
-        h.as_ref().unwrap().1.table[i]
-    }
-    fn texel(&mut self, id: usize, t: Vec3) -> f32 {
-        let c = id / CHUNK;
-        let h = &mut self.chunks[c % HELD];
-        if h.as_ref().is_none_or(|h| h.0 != c) {
-            *h = Some((c, self.lib.chunk(c)));
-        }
-        slot_read(&h.as_ref().unwrap().1, id % CHUNK, t)
     }
 }
 
@@ -1144,33 +1097,6 @@ impl Bvh {
     }
     fn box_d2(a: Vec3, b: Vec3, p: Vec3) -> f32 {
         (a - p).max(p - b).max(Vec3::ZERO).length_squared()
-    }
-    /// The items (with their boxes) whose boxes come within r of p.
-    pub fn within(&self, p: Vec3, r: f32, mut cb: impl FnMut(usize, (Vec3, Vec3))) {
-        if self.nodes.is_empty() {
-            return;
-        }
-        // (depth as in nearest_item)
-        let (mut stack, mut n) = ([0usize; 128], 1);
-        while n > 0 {
-            n -= 1;
-            let nd = self.nodes[stack[n]];
-            if Self::box_d2(nd.0, nd.1, p) >= r * r {
-                continue;
-            }
-            if nd.2 < 0 {
-                for &i in &self.items[nd.4..nd.4 + nd.5] {
-                    let bx = self.boxes[i];
-                    if Self::box_d2(bx.0, bx.1, p) < r * r {
-                        cb(i, bx);
-                    }
-                }
-            } else {
-                stack[n] = nd.2 as usize;
-                stack[n + 1] = nd.3 as usize;
-                n += 2;
-            }
-        }
     }
     /// min over items of value(i), pruning boxes farther than the current best (values must be ≥ box distance)
     pub fn nearest(&self, p: Vec3, value: impl FnMut(usize) -> f32, best: f32) -> f32 {

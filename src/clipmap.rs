@@ -5,7 +5,7 @@
 //! at page b mod NB). A level whose window can hold every static instance stays on them; the finer ones follow the
 //! camera, re-centred (by whole bricks) when it is more than two bricks off centre. The coarsest level holds them
 //! (sdf.rs, `levels_for`), so beyond its window there is nothing. A brick is
-//! stored only when some point of it may lie within the band (BAND voxels) of a surface: its page names a slot of
+//! stored only when some point of it may lie within the band (two voxels) of a surface: its page names a slot of
 //! the brick pool (9³ voxels: the brick and its neighbours' first layer, so a trilinear read stays in the slot, at 8
 //! bits each: the distance over its cap and the material id). Every other page holds the union's distance at the
 //! brick's centre, a bound for the whole brick (1-Lipschitz). The pool is a cache of fixed memory: slots go to the coarsest
@@ -39,8 +39,6 @@ pub const CLIP_N: i32 = 512;
 pub const NB: i32 = CLIP_N / 8;
 /// most levels
 pub const MAXL: usize = 8;
-/// a brick is stored where a point of it may come within BAND voxels of a surface
-pub const BAND: f32 = 2.0;
 /// a movers' page word where none comes within the cap of the brick (sdf_clip.wgsl CLIP_EMPTY)
 pub const EMPTY: u32 = u32::MAX;
 /// set in a page word without a slot (bit 30, in a static one with a slot: it may hold a direct light's id)
@@ -296,7 +294,6 @@ pub struct FieldGpu {
     /// the skinned meshes' bodies (skin.rs), their bones at this frame's pose and their bounds there
     bodies: Vec<(Body, Vec<PosedBone>, Option<MovedPose>)>,
     clip: Option<Clip>,
-    pub last: String,
     /// the last update's ms per step (PHASES)
     pub parts: [f64; PHASES.len()],
     /// the movers that moved this frame (prepare): per mover its bounds at the last frame's pose and at this frame's
@@ -352,7 +349,6 @@ impl FieldGpu {
                 movers: vec![],
                 bodies: vec![],
                 clip: None,
-                last: String::new(),
                 parts: Default::default(),
                 moved: vec![],
                 body_moved: false,
@@ -382,7 +378,6 @@ impl FieldGpu {
             // (they are in the clipmap or nowhere)
             bodies: init.bodies.into_iter().filter(|_| init.clip.as_ref().is_some_and(|c| c.movers_in_clip)).map(|b| (b, vec![], None)).collect(),
             clip: None,
-            last: String::new(),
             parts: Default::default(),
             moved: vec![],
             body_moved: false,
@@ -499,10 +494,6 @@ impl FieldGpu {
             s.lib = Some(lib);
         }
         s
-    }
-
-    pub fn has_clip(&self) -> bool {
-        self.clip.is_some()
     }
 
     /// Whether the field is whole around the start camera (probes are placed by it).

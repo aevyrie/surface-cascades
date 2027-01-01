@@ -1,7 +1,7 @@
 """PICA PICA: the mini diorama and a robot from "PICA PICA Assets" by SEED, Electronic Arts
 (https://github.com/SEED-EA/pica-pica-assets, CC BY-NC 4.0; the files are assets/third_party/pica-pica/), put together
 as Bevy's Solari example has them: the diorama ten times and the robot twice its file's size, a robot that drives a
-square lap at 1 m/s with glowing eyes, one sun, and a partly cloudy sky that lights it behind a plain grey background.
+square lap at 1 m/s with glowing eyes, one sun, and a partly cloudy sky.
 
 The models' meshes are as they are. Changed for surface-rc: the robot is one rigid mover, whose quarter turns take
 TURN s; its eye covers glow and are opaque, its status lights don't glow and the dark glass is opaque (all three as in
@@ -20,8 +20,7 @@ import scene_lib as S
 
 SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "assets", "third_party", "pica-pica")
 SUN = 12.0                                  # W/m^2
-GREY = (.085, .095, .11)                    # radiance: the plain background, and the light of the sky on an upward face
-SKY = (.0997, .0953, .075)                  # the sky map's strength for that light (the map is bluish: src/sky.rs)
+SKY = (.32, .32, .32)                       # the sky map's strength (src/sky.rs): as much for its sun as in bevy-city
 MAP = "assets/scenes/sky/kloofendal-partly-cloudy.jpg"
 MAP_TURN = 15.0                             # degrees: the photograph's sun toward the scene's
 EYES = ((.871, .468, .0033), 60.0)          # colour, radiance
@@ -141,7 +140,7 @@ sc.frame_start, sc.frame_end = 0, n
 
 S.sun("sun", tuple(SUN_Q @ Vector((0, 0, 1))), (SUN, SUN, SUN))
 sc["sky"] = list(SKY)
-sc["environment"] = {"map": MAP, "turn": MAP_TURN, "background": list(GREY)}
+sc["environment"] = {"map": MAP, "turn": MAP_TURN}
 sc["exposure"] = 1.0
 ROOM = ((0.0, 1.2, 0.0), (3.4, 1.4, 3.2))
 S.camera("solari", tuple(CAM_P), tuple(CAM_P + CAM_Q @ Vector((0, 0, -1))), vfov_deg=45.0, room=ROOM)
