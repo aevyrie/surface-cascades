@@ -1,17 +1,20 @@
 //! Words the GPU hands from pass to pass: what one counted is the size of a later one's indirect dispatch, and lies in the
 //! buffer of its lists, which the later one writes too, so it can't dispatch from there. A dispatch of one thread
-//! (words.wgsl), the first of the later pass, brings them over: a copy between two passes would end the GPU's work on
+//! (words.wgsl), the first of the later pass, brings them over, and one sets a list's counters to 0 in the pass that fills
+//! it: a copy or a clear between two passes would end the GPU's work on
 //! passes and begin it again (on Metal 16 µs or more each time).
 
 use crate::gpu_util::{bind_group, compute_pipeline, dyn_uniform_entry, layout, storage_entry, storage_init_usage, Pipe, Uploads};
 use crate::shaders::src;
 use bytemuck::{Pod, Zeroable};
 
-/// What one dispatch does: per copy the first word of `src`, the first of `dst` and how many; the rest 0.
+/// What one dispatch does: per copy the first word of `src`, the first of `dst` and how many; then which words of `src` it sets to
+/// 0, from one on and how many; the rest 0.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
 pub struct Moves {
     pub copy: [[u32; 4]; 2],
+    pub zero: [[u32; 4]; 3],
 }
 
 pub struct Words {

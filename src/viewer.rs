@@ -107,22 +107,32 @@ const MARCHES: u64 = 12;
 const LOBES: u64 = 24;
 const HITS: u64 = 36;
 const HIT_POINTS: u64 = 48;
-/// The sizes that `edge_moves` brings there (CELLS and MARCHES), from the front of `edges` (view.wgsl)
+/// The sizes that `edge_moves` brings there (CELLS and MARCHES), from the front of `edges` (view.wgsl): the cells' counters,
+/// then their marches', which start over once the cells' sizes are out, for those cells' own; all start over for new cells.
 const TO_CELLS: usize = 0;
 const TO_MARCHES: usize = 1;
-fn edge_moves() -> [Moves; 2] {
-    [(1, CELLS), (5, MARCHES)].map(|(from, to)| Moves { copy: [[from, to as u32 / 4, 3, 0], [0; 4]] })
+const NEW_CELLS: usize = 2;
+fn edge_moves() -> [Moves; 3] {
+    let none = [0; 4];
+    let size = |from, to: u64| [[from, to as u32 / 4, 3, 0], none];
+    [Moves { copy: size(1, CELLS), zero: [[4, 4, 0, 0], none, none] }, Moves { copy: size(5, MARCHES), ..Default::default() }, Moves { zero: [[0, 8, 0, 0], none, none], ..Default::default() }]
 }
-/// and `list_moves`, from `lists`: the near trace's hits, the reflections' points, their hits
+/// and `list_moves`, from `lists`: the near trace's hits, the reflections' points, their hits; and the lists started over,
+/// for the near trace and for the reflections
 const TO_NEAR_HITS: usize = 0;
 const TO_LOBES: usize = 1;
 const TO_LOBE_HITS: usize = 2;
-fn list_moves(f: &FrameState) -> [Moves; 3] {
+const NEW_NEAR: usize = 3;
+const NEW_LOBES: usize = 4;
+fn list_moves(f: &FrameState) -> [Moves; 5] {
     let (_, g) = near_grid(f.res, f.near_detail);
     let lobes = lobe_points(f.res);
-    let size = |list: u64, to: u64| [list as u32 / 4 + 1, to as u32 / 4, 1, 0];
-    let hits = |n: u32| Moves { copy: [size(0, HITS), size(points_list(n), HIT_POINTS)] };
-    [hits(g[0] * g[1] * f.near_rays.clamp(1, 16)), Moves { copy: [[own_list(lobes) as u32 / 4 + 2, LOBES as u32 / 4, 3, 0], [0; 4]] }, hits(2 * lobes)]
+    let (near, lobe_hits) = (points_list(g[0] * g[1] * f.near_rays.clamp(1, 16)) as u32 / 4, points_list(2 * lobes) as u32 / 4);
+    let (own, none) = (own_list(lobes) as u32 / 4, [0; 4]);
+    let size = |list: u32, to: u64| [list + 1, to as u32 / 4, 1, 0];
+    let hits = |points| Moves { copy: [size(0, HITS), size(points, HIT_POINTS)], ..Default::default() };
+    let new = |points, own| Moves { zero: [[0, 2, 0, 0], [points, 2, 0, 0], own], ..Default::default() };
+    [hits(near), Moves { copy: [[own + 2, LOBES as u32 / 4, 3, 0], none], ..Default::default() }, hits(lobe_hits), new(near, none), new(lobe_hits, [own, 5, 0, 0])]
 }
 const DBG0: &str = "const DBG: u32 = 0u;";
 const PRIM0: &str = "const PRIMARY: u32 = 0u;";
@@ -681,12 +691,9 @@ impl ViewPasses {
                 let Some([near, glow, filter]) = self.near_pipe.get(&(f.primary, b)) else { return };
                 let (Some(near), Some(glow), Some(filter)) = (near.get(), glow.get(), filter.get()) else { return };
                 let (_, g) = near_grid(t.res, f.near_detail);
-                let points = points_list(g[0] * g[1] * f.near_rays.clamp(1, 16));
-                for at in [0, points] {
-                    enc.clear_buffer(&t.lists, at, Some(8));
-                }
                 serial_barrier(enc);
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace"), timestamp_writes: timer.writes(if b { "near trace B" } else { "near trace" }) });
+                t.list_moves.run(&mut pass, &words, NEW_NEAR);
                 pass.set_pipeline(&near);
                 pass.set_bind_group(0, &solver.g0, &[]);
                 pass.set_bind_group(1, &t.bg_trace, &[]);
@@ -712,13 +719,9 @@ impl ViewPasses {
             }
             // the quarter-rate reflections (view.wgsl spec_main) on the G-buffer, before the view pass reads them
             if let (2, Some((list, sp))) = (f.primary, sp.as_ref().and_then(|[l, s]| Some((l.get()?, s.get()?)))) {
-                let n = lobe_points(t.res);
-                let points = points_list(n * 2);
-                for (at, len) in [(0, 8), (points, 8), (own_list(n), 20)] {
-                    enc.clear_buffer(&t.lists, at, Some(len));
-                }
                 serial_barrier(enc);
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("reflections list"), timestamp_writes: timer.writes(if b { "reflections list B" } else { "reflections list" }) });
+                t.list_moves.run(&mut pass, &words, NEW_LOBES);
                 pass.set_pipeline(&list);
                 pass.set_bind_group(0, &solver.g0, &[]);
                 pass.set_bind_group(1, &t.bg_trace, &[]);
@@ -744,34 +747,36 @@ impl ViewPasses {
                 let every = [t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1];
                 // between them, the cells that a shadow edge crosses are refined (dl_edge_main, then the three again)
                 let edge = self.edge_pipe[b as usize].as_ref().and_then(|p| p.get()).filter(|_| s > 1 && f.skip & 2 == 0);
-                enc.clear_buffer(&t.edges, 0, Some(32));
                 // what a pass goes over: n groups, or what is listed
                 #[derive(Clone, Copy)]
                 enum Over {
                     All([u32; 3]),
+                    /// n groups, which list cells anew
+                    New([u32; 3]),
                     /// the dispatch at a byte of `args`, which one of the edge_moves brings there first
                     Listed(u64, Option<usize>),
                 }
-                use Over::{All, Listed};
+                use Over::{All, Listed, New};
                 let cells = Listed(CELLS, None);
                 // (at strides below 4 the marches are not listed: view.wgsl dl_listed)
                 let marches = |over| if s >= 4 { Listed(MARCHES, Some(TO_MARCHES)) } else { over };
                 let of_listed = |[a, m, g]: [&'static str; 3]| [(a, &ask, Listed(CELLS, Some(TO_CELLS))), (m, &march, marches(cells)), (g, &gather, cells)];
-                let mut passes = vec![("direct light", &ask, All(marched)), ("shadow marches", &march, marches(All(marched))), ("direct light sum", &gather, All(marched))];
+                let mut passes = vec![("direct light", &ask, New(marched)), ("shadow marches", &march, marches(All(marched))), ("direct light sum", &gather, All(marched))];
                 if let Some(find) = &edge {
                     passes.push(("shadow edges", find, All(marched)));
                     passes.extend(of_listed(["edge shadows", "edge marches", "edge sum"]));
                 }
-                passes.push(("direct light fill", &fill, All(every)));
+                passes.push(("direct light fill", &fill, New(every)));
                 // the pixels it lists
                 passes.extend(of_listed(["own shadows", "own marches", "own sum"]));
                 passes.push(("own light", &fill, cells));
                 for (label, pipe, over) in passes {
-                    if matches!(label, "edge shadows" | "own shadows") { enc.clear_buffer(&t.edges, 16, Some(16)); }
-                    if label == "direct light fill" { enc.clear_buffer(&t.edges, 0, Some(32)); }
                     serial_barrier(enc);
                     let tl = if b { format!("{label} B") } else { label.to_string() };
                     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(&tl) });
+                    if let New(_) = over {
+                        t.edge_moves.run(&mut pass, &words, NEW_CELLS);
+                    }
                     if let Listed(_, Some(sizes)) = over {
                         t.edge_moves.run(&mut pass, &words, sizes);
                     }
@@ -779,7 +784,7 @@ impl ViewPasses {
                     pass.set_bind_group(0, &solver.g0, &[]);
                     pass.set_bind_group(1, &t.bg_edge, &[]);
                     match over {
-                        All(n) => pass.dispatch_workgroups(n[0], n[1], n[2]),
+                        All(n) | New(n) => pass.dispatch_workgroups(n[0], n[1], n[2]),
                         Listed(at, _) => pass.dispatch_workgroups_indirect(&t.args, at),
                     }
                 }

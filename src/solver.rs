@@ -400,14 +400,13 @@ pub struct HitPass {
     /// hit_shade.wgsl `HitU` of the solver's hits: they all use one scratch and one list, in turn
     u: wgpu::Buffer,
     work: wgpu::Buffer,
-    /// the hits' list in `work` (byte)
-    list: u64,
     /// the indirect dispatches: the hits' (their 256s of threads, 4, 1: hit_shade.wgsl), from byte SEAMS the cascades' listed
     /// seams', from byte ENDS that of the texels that take their results
     args: wgpu::Buffer,
     /// (words.rs)
     pub words: Words,
-    /// the lists' sizes from `work` to `args` (TO_SHADE, TO_MARCH)
+    /// the lists' sizes from `work` to `args` (TO_SHADE, TO_MARCH), the lists started over (START), and from WAKE on a wake
+    /// slot's counters set to 0
     moves: WordMoves,
     /// per chunk of the near field's or the mover cascade's rays the dispatch's uniform (hit_put.wgsl `Disp`), at a
     /// dynamic offset (chunk_layout, chunk_binding)
@@ -421,6 +420,8 @@ const SEAMS: u64 = 12;
 const ENDS: u64 = 24;
 const TO_SHADE: usize = 0;
 const TO_MARCH: usize = 1;
+const START: usize = 2;
+const WAKE: usize = 3;
 
 /// The cascades' lists in `work` (word): the listed seams', and that of their texels
 fn seam_lists(scr0: u32) -> [u32; 2] {
@@ -430,7 +431,7 @@ fn seam_lists(scr0: u32) -> [u32; 2] {
 
 impl HitPass {
     /// `groups`: the most workgroups the chunked passes have
-    fn new(device: &wgpu::Device, prelude: &Prelude, g0_layout: &wgpu::BindGroupLayout, work: &wgpu::Buffer, scr0: u32, groups: u32) -> Self {
+    fn new(device: &wgpu::Device, prelude: &Prelude, g0_layout: &wgpu::BindGroupLayout, work: &wgpu::Buffer, scr0: u32, groups: u32, wake: &WakeLayout) -> Self {
         let list = scr0 + CHUNK_GROUPS * 64 * SCR_WORDS;
         let align = device.limits().min_uniform_buffer_offset_alignment as u64;
         let stride = DISP_BYTES.div_ceil(align) * align;
@@ -447,7 +448,13 @@ impl HitPass {
         let words = Words::new(device);
         let [seams, ends] = seam_lists(scr0);
         let size = |list: u32, to: u64| [list + 1, to as u32 / 4, 1, 0];
-        let moves = words.moves(device, work, &args, &[Moves { copy: [size(list, 0), [0; 4]] }, Moves { copy: [size(seams, SEAMS), size(ends, ENDS)] }]);
+        let mut moves = vec![
+            Moves { copy: [size(list, 0), [0; 4]], ..Default::default() },
+            Moves { copy: [size(seams, SEAMS), size(ends, ENDS)], ..Default::default() },
+            Moves { zero: [list, seams, ends].map(|l| [l, 2, 0, 0]), ..Default::default() },
+        ];
+        moves.extend((0..WAKE_SLOTS).map(|s| Moves { zero: [[wake.counter(s, 0), wake.hdr, 0, 0], [0; 4], [0; 4]], ..Default::default() }));
+        let moves = words.moves(device, work, &args, &moves);
         let pipe = compute_pipeline(device, "hit shade", move || text(), &[g0_layout, &layout]);
         let sum = compute_pipeline_entry(device, "hit sum", move || text2(), "sum", &[g0_layout, &layout]);
         Self {
@@ -456,7 +463,6 @@ impl HitPass {
             layout,
             u: uniform_init(device, "hit shade", &[0, 0, scr0, list, 0, 0, 0, 0]),
             work: work.clone(),
-            list: 4 * list as u64,
             args,
             words,
             moves,
@@ -482,9 +488,9 @@ impl HitPass {
         let most = if hits <= room as u64 { rays.max(1) } else { room };
         (0..rays.div_ceil(most)).map(move |i| ((rays - i * most).min(most), i * stride))
     }
-    /// Start the list of hits over, before the pass that finds them.
-    pub fn clear(&self, enc: &mut wgpu::CommandEncoder) {
-        enc.clear_buffer(&self.work, self.list, Some(8));
+    /// Start the lists over, in the pass that fills them.
+    pub fn start(&self, pass: &mut wgpu::ComputePass, words: &wgpu::ComputePipeline) {
+        self.moves.run(pass, words, START);
     }
     /// Shade the hits the solver's pass just listed, timed as `label`.
     pub fn shade(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, label: &str, pipe: &wgpu::ComputePipeline, g0: &wgpu::BindGroup, bg: &wgpu::BindGroup) {
@@ -520,6 +526,14 @@ struct VisPasses {
     args: wgpu::Buffer,
     scan: (Pipe<wgpu::ComputePipeline>, wgpu::BindGroup),
     march: (Pipe<wgpu::ComputePipeline>, [wgpu::BindGroup; 2]),
+}
+
+/// `VisPasses::args` as a frame starts, for n probes
+fn vis_sizes(n: u32) -> [u32; 128] {
+    let mut v = [0; 128];
+    v[..6].copy_from_slice(&[0, 1, 1, 0, 0, 3 * n]);
+    v[64..70].copy_from_slice(&[0, 1, 1, 0, 1, 0]);
+    v
 }
 
 /// What this frame's update does (decided in `prepare`).
@@ -1123,7 +1137,7 @@ impl Solver {
             &irr_layout,
             &[irr.as_entire_binding(), irr_u_near.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()],
         );
-        let hit = HitPass::new(device, &prelude, &g0_layout, &work, scr0, (n_total - near_base).max(movers.most_groups()));
+        let hit = HitPass::new(device, &prelude, &g0_layout, &work, scr0, (n_total - near_base).max(movers.most_groups()), &wake_lay);
         // (the cascades' hits take their light in place: nothing writes the output, which can't be `dummy`, read in g0_casc)
         let hit_bg = hit.bind(device, &storage_zeroed(device, "no hit output", 64));
         let hit_bg_near = hit.bind(device, &near_buf);
@@ -1202,10 +1216,7 @@ impl Solver {
             // the marches and the probes with work, written by the scan (VisArgs: per dispatch [workgroups, 1, 1, count,
             // mode, first word]), and the lists: 3 words per probe, then a march per probe and light
             let n = n_total + n_mv;
-            let mut v = [0u32; 128];
-            v[..6].copy_from_slice(&[0, 1, 1, 0, 0, 3 * n]);
-            v[64..70].copy_from_slice(&[0, 1, 1, 0, 1, 0]);
-            let args = storage_init_usage(device, "light vis sizes", &v, wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::UNIFORM);
+            let args = storage_init_usage(device, "light vis sizes", &vis_sizes(n), wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::UNIFORM);
             let list = storage_zeroed(device, "light vis list", 4 * n as u64 * (3 + N_SLOTS as u64));
             let src = std::sync::Arc::new(move || format!("{}\n{}", p.text(), src("light_vis.wgsl")));
             let part = |at: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &args, offset: at, size: wgpu::BufferSize::new(256) });
@@ -1500,6 +1511,9 @@ impl Solver {
     /// uniforms.
     pub fn prepare(&mut self, device: &wgpu::Device, uploads: &mut crate::gpu_util::Uploads, bounce: bool, light_on: bool, lp: &LodParams, sync: bool) {
         self.now = lp.now;
+        if let Some(v) = &self.vis {
+            uploads.write_buffer(&v.args, 0, bytemuck::cast_slice(&vis_sizes(self.n_total + self.movers.probes())));
+        }
         let nl = self.cascades.len();
         let want = lp.on && nl > 1;
         let key = (bounce, light_on);
@@ -1856,9 +1870,6 @@ impl Solver {
             None => self.n_total,
         };
         if let Some((v, scan, march)) = self.vis.as_ref().and_then(|v| Some((v, v.scan.0.get()?, v.march.0.get()?))) {
-            for at in [0, 12, 256, 268] {
-                enc.clear_buffer(&v.args, at, Some(4));
-            }
             serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light vis"), timestamp_writes: timer.writes("light vis") });
             // which of the world and mover probes have work, then their marches, then those probes (light_vis.wgsl:
@@ -1880,10 +1891,6 @@ impl Solver {
         let casc = casc_b.unwrap_or(casc);
         let mut d = 0;
         for runs in &self.chunks {
-            self.hit.clear(enc);
-            for list in seam_lists(self.scr0) {
-                enc.clear_buffer(&self.work, 4 * list as u64, Some(8));
-            }
             for (pipe, name, range) in [(Some(&casc[0]), "trace", 0..1), (Some(&casc[1]), "march", 0..1), (Some(&casc[2]), "resolve", 0..1), (None, "shade", 0..1), (Some(&casc[3]), "merge", 1..runs.len())] {
                 let label = format!("cascade {name}{b}");
                 let Some(pipe) = pipe else {
@@ -1892,8 +1899,10 @@ impl Solver {
                 };
                 serial_barrier(enc);
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(&label), timestamp_writes: timer.writes(&label) });
-                if name == "march" {
-                    self.hit.moves.run(&mut pass, &words, TO_MARCH);
+                match name {
+                    "trace" => self.hit.start(&mut pass, &words),
+                    "march" => self.hit.moves.run(&mut pass, &words, TO_MARCH),
+                    _ => {}
                 }
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, &self.g0_casc, &[]);
@@ -1924,12 +1933,12 @@ impl Solver {
             Plan::Full { near_all } => (near_all, near_all),
         };
         for (rays, at) in self.hit.chunks(near * 64, near as u64 * 64) {
-            self.hit.clear(enc);
             serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("near field"),
                 timestamp_writes: timer.writes("near field"),
             });
+            self.hit.start(&mut pass, &words);
             pass.set_pipeline(&near_pipe);
             pass.set_bind_group(0, &self.g0, &[]);
             pass.set_bind_group(1, &self.near_bg, &[at]);
@@ -1964,18 +1973,16 @@ impl Solver {
         }
         // the wake lists' level-0 probes; then the slot's counters start over for its next turn
         if let Some(slot) = wake {
+            if let Some(rb) = rb {
+                self.need_rb.copy_extra(enc, rb, &self.work, 4 * self.wake_lay.counter(slot, 0) as u64, 0, 4 * self.wake_lay.nl as u64);
+            }
             serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("wake irradiance"), timestamp_writes: timer.writes("wake irradiance") });
             pass.set_pipeline(&irr_pipe);
             pass.set_bind_group(0, &self.g0_irr, &[]);
             pass.set_bind_group(1, &self.irr_bg_wake, &[]);
             pass.dispatch_workgroups_indirect(&self.wake_args, 0);
-            drop(pass);
-            let (h, c0) = (self.wake_lay.hdr as u64, self.wake_lay.counter(slot, 0) as u64);
-            if let Some(rb) = rb {
-                self.need_rb.copy_extra(enc, rb, &self.work, 4 * c0, 0, 4 * self.wake_lay.nl as u64);
-            }
-            enc.clear_buffer(&self.work, 4 * c0, Some(4 * h));
+            self.hit.moves.run(&mut pass, &words, WAKE + slot as usize);
         }
         self.movers.encode(enc, timer, &self.g0, &self.g0_irr, &self.hit);
     }

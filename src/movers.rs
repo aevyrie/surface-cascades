@@ -563,12 +563,12 @@ impl MoverGpu {
     /// `g0` = group 0 with everything real; `g0_irr` = the same with a dummy in place of the irradiance (written here).
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup, g0_irr: &wgpu::BindGroup, hit: &crate::solver::HitPass) {
         let (Some(p), true) = (&self.passes, self.active) else { return };
-        let (Some(link_pipe), Some(casc_pipe), Some(shade), Some(irr_pipe)) = (p.link_pipe.get(), p.casc_pipe.get(), hit.pipe.get(), p.irr_pipe.get()) else { return };
+        let (Some(words), Some(link_pipe), Some(casc_pipe), Some(shade), Some(irr_pipe)) = (hit.words.pipe(), p.link_pipe.get(), p.casc_pipe.get(), hit.pipe.get(), p.irr_pipe.get()) else { return };
         // (one workgroup at least: the first chunk brings the links)
         for (rays, at) in hit.chunks(self.groups.max(1) * 64, self.most) {
-            hit.clear(enc);
             serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("movers"), timestamp_writes: timer.writes("movers") });
+            hit.start(&mut pass, &words);
             pass.set_bind_group(0, g0, &[]);
             if at == 0 {
                 pass.set_pipeline(&link_pipe);
