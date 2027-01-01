@@ -269,7 +269,7 @@ pub fn ring_binding_bytes(rings: &crate::rings::RingSet, lights: usize) -> [(&'s
         need += (4 + vis_words(slots) as u64) * n + (crate::schedule::SLICE_WORDS * crate::schedule::run_units(n as u32, r)) as u64;
     }
     need += rings.entries.iter().map(|e| e.cells() as u64).sum::<u64>();
-    need += crate::lights::Blocks::new(&rings.entries.iter().map(|e| e.dims.to_array()).collect::<Vec<_>>(), rings.nls, lights, 0).words() as u64;
+    need += crate::lights::Blocks::new(&rings.entries.iter().map(|e| e.dims.to_array()).collect::<Vec<_>>(), lights, 0).words() as u64;
     [("probe radiance", rad), ("near field", near), ("probe need + cell index", 4 * need)]
 }
 
@@ -776,7 +776,7 @@ impl Solver {
         lu.bmin[3] = (2 * n_total as usize + 3 * init.mesh_mats.len()) as f32;
         lu.bmax[3] = init.lights.len() as f32;
         // behind the cell index the lights' lists (light_map.wgsl): each entry's first record, and the world's
-        let blocks = crate::lights::Blocks::new(&rings.entries.iter().map(|e| e.dims.to_array()).collect::<Vec<_>>(), nls, prelude.lights, need_len as u32 + index_all.len() as u32);
+        let blocks = crate::lights::Blocks::new(&rings.entries.iter().map(|e| e.dims.to_array()).collect::<Vec<_>>(), prelude.lights, need_len as u32 + index_all.len() as u32);
         lx.st[3] = blocks.at as i32;
         for (e, &b) in blocks.first.iter().enumerate() {
             lx.o[e][3] = b as i32;
@@ -973,7 +973,7 @@ impl Solver {
         });
         let casc_pipe = [("cascade trace", "main"), ("cascade march", "march"), ("cascade resolve", "resolve"), ("cascade merge", "merge")].map(|(l, e)| compute_pipeline_entry(device, l, casc_src.clone(), e, &[&g0_layout, &casc_layout]));
         let p = prelude.clone();
-        let lists = crate::lights::ListPass::new(device, &blocks, &g0_layout, move || format!("{}\n{}", p.text(), src("light_lists.wgsl")));
+        let lists = crate::lights::ListPass::new(device, &blocks, &g0_layout, move |file| format!("{}\n{}", p.text(), src(file)));
         let p = prelude.clone();
         let vis = prelude.vis_cache().then(|| {
             // the marches and the probes with work, written by the scan (VisArgs: per dispatch [workgroups, 1, 1, count,
@@ -981,12 +981,12 @@ impl Solver {
             let n = n_total + n_mv;
             let args = storage_init_usage(device, "light vis sizes", &vis_sizes(n), wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::UNIFORM);
             let list = storage_zeroed(device, "light vis list", 4 * n as u64 * (3 + slots as u64));
-            let src = std::sync::Arc::new(move || format!("{}\n{}", p.text(), src("light_vis.wgsl")));
+            let src = std::sync::Arc::new(move || format!("{}\n{}", p.text().replace(crate::lights::SEEN_STUB, ""), src("light_vis.wgsl")));
             let part = |at: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &args, offset: at, size: wgpu::BufferSize::new(256) });
             let ls = layout(device, "light vis scan", &[storage_entry(0, false), storage_entry(1, false)]);
-            let lm = layout(device, "light vis", &[storage_entry(1, false), uniform_entry(2)]);
+            let lm = layout(device, "light vis", &[storage_entry(1, false), uniform_entry(2), storage_entry(3, false)]);
             let scan_bg = bind_group(device, "light vis scan", &ls, &[args.as_entire_binding(), list.as_entire_binding()]);
-            let main_bg = [0, 256].map(|at| bind_group_skip(device, "light vis", &lm, &[list.as_entire_binding(), list.as_entire_binding(), part(at)], &[0]));
+            let main_bg = [0, 256].map(|at| bind_group_skip(device, "light vis", &lm, &[list.as_entire_binding(), list.as_entire_binding(), part(at), lists.used.as_entire_binding()], &[0]));
             let s = src.clone();
             let scan = (compute_pipeline_entry(device, "light vis scan", move || s(), "scan", &[&g0_layout, &ls]), scan_bg);
             let march = (compute_pipeline_entry(device, "light vis", move || src(), "main", &[&g0_layout, &lm]), main_bg);
@@ -1203,6 +1203,7 @@ impl Solver {
         let f = self.vis_frame;
         let at = self.mats_at + 3 * self.mats.len() as u64 + 4 * self.lights.len() as u64;
         let (changed, stamps) = self.lamps.step(lights, f);
+        self.lists.changed(uploads, changed.iter().map(|c| c.0 as u32));
         for (i, r) in changed {
             uploads.write_buffer(&self.pn_buf, (at + 4 * i as u64) * 16, bytemuck::cast_slice(&r));
         }
@@ -1281,6 +1282,8 @@ impl Solver {
                 pass.set_bind_group(1, bg, &[]);
                 pass.dispatch_workgroups_indirect(&v.args, at);
             }
+            drop(pass);
+            self.lists.drop_dark(enc, timer, &self.g0, self.n_total);
         }
         if lod {
             self.schedule.encode(enc, timer);
@@ -1383,6 +1386,7 @@ impl EntriesUniform {
             self.o[e][..3].copy_from_slice(&en.torus().to_array());
             self.lo[e][..3].copy_from_slice(&lo.to_array());
             self.hi[e][..3].copy_from_slice(&hi.to_array());
+            [self.lo[e][3], self.hi[e][3]] = crate::lights::window(en.org.to_array(), en.dims.to_array());
         }
         (self.ring_lo, self.ring_hi) = ring_edges(&rings.boxes, cam);
     }

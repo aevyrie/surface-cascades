@@ -156,109 +156,120 @@ impl Lamps {
     }
 }
 
+/// light_map.wgsl's note of a listed light in sight, which does nothing; the probes' marches swap in their own (light_vis.wgsl).
+pub const SEEN_STUB: &str = "fn rest_seen(id: u32) {}\nfn rest_unseen(id: u32) -> bool { return false; }\n";
+
 /// light_map.wgsl BLOCK, and its REC_WORDS with that many light slots
 const BLOCK: i32 = 4;
 const fn rec_words(slots: usize) -> u32 {
-    5 + (slots as u32 + 1) / 2
+    10 + (slots as u32 + 1) / 2 + 8
 }
 
-/// Where the lists lie in g_need (words).
+/// Where the blocks' records lie in g_need (words).
 pub struct Blocks {
     /// the world's record
     pub at: u32,
-    /// each level entry's first record, and its blocks
+    /// each level entry's first record
     pub first: Vec<u32>,
-    count: Vec<u32>,
-    /// the memory of the lists: for every light the world's own list, then that of the blocks
-    pool: [u32; 2],
-    /// the entries in the order their blocks are filled: those of a step have their coarser one in an earlier step
-    steps: Vec<Vec<u32>>,
+    /// the records, the world's among them, and the words of each, and of the masks behind them
+    count: u32,
+    rec: u32,
+    mask: u32,
+    lamps: u32,
+}
+
+/// The blocks that a window of these sizes (cells) touches along each axis, wherever it starts.
+fn block_dims(d: [i32; 3]) -> [i32; 3] {
+    d.map(|d| (d + 2 * BLOCK - 2) / BLOCK)
+}
+
+/// For light_map.wgsl `block_org` and `block_first`: how far a window of `dims` cells starting at cell `o` of the world lies into its
+/// first block, and where among its records that block's is, as they are packed.
+pub fn window(o: [i32; 3], dims: [i32; 3]) -> [i32; 2] {
+    let b = block_dims(dims);
+    let org = o.map(|o| o.rem_euclid(BLOCK));
+    let at = [0, 1, 2].map(|i| o[i].div_euclid(BLOCK).rem_euclid(b[i]));
+    [org[0] | org[1] << 2 | org[2] << 4, at[0] | at[1] << 10 | at[2] << 20]
 }
 
 impl Blocks {
-    /// For entries with windows of these sizes (cells), stacks of `nls` levels, and this many lamps, from word `at` on.
-    pub fn new(dims: &[[i32; 3]], nls: usize, lamps: usize, at: u32) -> Self {
-        let slots = crate::scenes::slots(lamps);
-        let count: Vec<u32> = dims.iter().map(|d| d.iter().map(|d| ((d + 2 * BLOCK - 2) / BLOCK) as u32).product()).collect();
-        let mut end = at + rec_words(slots);
-        let mut first = vec![];
-        for n in &count {
-            first.push(end);
-            end += n * rec_words(slots);
+    /// For entries with windows of these sizes (cells) and this many lamps, from word `at` on.
+    pub fn new(dims: &[[i32; 3]], lamps: usize, at: u32) -> Self {
+        let rec = rec_words(crate::scenes::slots(lamps));
+        let (mut count, mut first) = (1, vec![]);
+        for d in dims {
+            first.push(at + rec * count);
+            count += block_dims(*d).iter().product::<i32>() as u32;
         }
-        // (a list holds what no slot does; a block that finds no room takes the coarser one's)
-        let room = if lamps > slots { lamps as u32 + LIST_WORDS * count.iter().sum::<u32>() } else { 0 };
-        let mut depth = vec![0; dims.len()];
-        for e in (0..dims.len()).rev() {
-            depth[e] = crate::rings::parent_entry(e, nls, dims.len()).map_or(0, |p| depth[p] + 1);
-        }
-        let steps = (0..=depth.iter().copied().max().unwrap_or(0)).map(|d| (0..dims.len() as u32).filter(|&e| depth[e as usize] == d).collect()).collect();
-        Self { at, first, count, pool: [end, room], steps }
+        Self { at, first, count, rec, mask: (lamps as u32).div_ceil(32), lamps: lamps as u32 }
     }
 
     /// The words of it all.
     pub fn words(&self) -> u32 {
-        self.pool[0] + self.pool[1] - self.at
+        self.count * (self.rec + 2 * self.mask)
     }
 
-    /// Per dispatch its threads and what light_lists.wgsl `BlockU` says of it: the world's record, then each step's.
-    fn dispatches(&self) -> Vec<(u32, [[u32; 4]; 16])> {
-        let of = |entries: &[u32]| {
-            let mut u = [[0; 4]; 16];
-            let mut n = 0;
-            for (i, &e) in entries.iter().enumerate() {
-                u[1 + i] = [e, n, 0, 0];
-                n += self.count[e as usize];
-            }
-            let n = n.max(1);
-            u[0] = [entries.len() as u32, n, self.pool[0], self.pool[1]];
-            (n, u)
-        };
-        std::iter::once(of(&[])).chain(self.steps.iter().map(|s| of(s))).collect()
+    /// Those of light_lists.wgsl `used`.
+    fn used(&self) -> u32 {
+        1 + self.lamps + self.count * (2 + 2 * self.mask)
     }
 }
 
-/// The lists' memory per block, on average (words).
-const LIST_WORDS: u32 = 16;
-
-/// Lists the lamps that reach each block of the world, every frame (light_lists.wgsl).
+/// Keeps what lamps reach each block of the world (light_lists.wgsl), and which of them its probes see (light_sight.wgsl).
 pub struct ListPass {
     pipe: Pipe<wgpu::ComputePipeline>,
+    sight: [Pipe<wgpu::ComputePipeline>; 2],
     bg: wgpu::BindGroup,
-    used: wgpu::Buffer,
-    /// threads per dispatch
-    runs: Vec<u32>,
+    pub used: wgpu::Buffer,
+    blocks: u32,
 }
 
-/// The stride of the dispatches' uniforms: BlockU's size, and the offsets' alignment.
-const STRIDE: u64 = 256;
-
 impl ListPass {
-    pub fn new(device: &wgpu::Device, blocks: &Blocks, g0: &wgpu::BindGroupLayout, source: impl Fn() -> String + Send + Sync + 'static) -> Self {
-        let (runs, us): (Vec<u32>, Vec<[[u32; 4]; 16]>) = blocks.dispatches().into_iter().unzip();
-        let l = layout(device, "light lists", &[storage_entry(0, false), dyn_uniform_entry(1, STRIDE)]);
-        let used = storage_zeroed(device, "light lists used", 16);
-        let u = storage_init_usage(device, "light lists u", &us, wgpu::BufferUsages::UNIFORM);
-        let part = wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &u, offset: 0, size: wgpu::BufferSize::new(STRIDE) });
-        let bg = bind_group(device, "light lists", &l, &[used.as_entire_binding(), part]);
-        Self { pipe: compute_pipeline(device, "light lists", source, &[g0, &l]), bg, used, runs }
+    pub fn new(device: &wgpu::Device, blocks: &Blocks, g0: &wgpu::BindGroupLayout, source: impl Fn(&'static str) -> String + Clone + Send + Sync + 'static) -> Self {
+        let l = layout(device, "light lists", &[storage_entry(0, false)]);
+        let used = storage_zeroed(device, "light lists used", 4 * blocks.used() as u64);
+        let bg = bind_group(device, "light lists", &l, &[used.as_entire_binding()]);
+        let sight = [("light sight", "look"), ("light drop", "drop")].map(|(label, entry)| {
+            let s = source.clone();
+            compute_pipeline_entry(device, label, move || s("light_sight.wgsl"), entry, &[g0, &l])
+        });
+        Self { pipe: compute_pipeline(device, "light lists", move || source("light_lists.wgsl"), &[g0, &l]), sight, bg, used, blocks: blocks.count }
     }
 
     pub fn ready(&self) -> bool {
-        self.pipe.get().is_some()
+        self.pipe.get().is_some() && self.sight.iter().all(|p| p.get().is_some())
+    }
+
+    /// The lamps that changed this frame. (A frame that no pass follows, as the pipelines compile, loses nothing: the first pass starts
+    /// every block anew.)
+    pub fn changed(&self, uploads: &mut Uploads, ids: impl Iterator<Item = u32>) {
+        let mut w = vec![0];
+        w.extend(ids);
+        w[0] = w.len() as u32 - 1;
+        uploads.write_buffer(&self.used, 0, bytemuck::cast_slice(&w));
     }
 
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup) {
         let Some(pipe) = self.pipe.get() else { return };
-        enc.clear_buffer(&self.used, 0, None);
         serial_barrier(enc);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light lists"), timestamp_writes: timer.writes("light lists") });
         pass.set_pipeline(&pipe);
         pass.set_bind_group(0, g0, &[]);
-        for (i, &n) in self.runs.iter().enumerate() {
-            pass.set_bind_group(1, &self.bg, &[i as u32 * STRIDE as u32]);
-            dispatch_1d(&mut pass, n);
-        }
+        pass.set_bind_group(1, &self.bg, &[]);
+        dispatch_1d(&mut pass, self.blocks);
+    }
+
+    /// Takes the lights that none of a block's probes sees out of its record, after the shadow factors of these `probes`.
+    pub fn drop_dark(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup, probes: u32) {
+        let [Some(look), Some(drop)] = self.sight.each_ref().map(|p| p.get()) else { return };
+        serial_barrier(enc);
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light sight"), timestamp_writes: timer.writes("light sight") });
+        pass.set_bind_group(0, g0, &[]);
+        pass.set_bind_group(1, &self.bg, &[]);
+        pass.set_pipeline(&look);
+        dispatch_1d(&mut pass, probes);
+        pass.set_pipeline(&drop);
+        dispatch_1d(&mut pass, self.blocks);
     }
 }
 
@@ -302,19 +313,24 @@ mod tests {
         assert_eq!((s.sent[1][1][3], s.sent[1][2][3], s.sent[5][2][3]), (range, 0.0, 1.0));
     }
 
-    /// Every block has its own record, every dispatch's blocks are counted, and an entry comes after its coarser one.
+    /// Every block has its own record, and keeps it as the window moves.
     #[test]
-    fn blocks_follow_the_coarser_ones() {
-        let dims = [[16, 8, 16], [9, 5, 9], [5, 3, 5], [16, 8, 16], [9, 5, 9], [5, 3, 5]];
-        let b = Blocks::new(&dims, 3, 40, 1000);
-        assert_eq!(b.steps, [vec![5], vec![2, 4], vec![1, 3], vec![0]]);
+    fn blocks_keep_their_records() {
+        let dims = [[16, 8, 16], [9, 5, 9], [5, 3, 5]];
+        let b = Blocks::new(&dims, 40, 1000);
         // (a window of 16 cells touches 5 blocks wherever it starts, one of 5 two)
-        assert_eq!((b.count[0], b.count[2]), (5 * 3 * 5, 2 * 2 * 2));
-        assert_eq!((b.first[0] - b.at, b.first[1] - b.first[0]), (17, 75 * 17));
-        let d = b.dispatches();
-        assert_eq!((d[0].0, d[0].1[0][0]), (1, 0));
-        assert_eq!((d[2].0, d[2].1[2]), (b.count[2] + b.count[4], [4, b.count[2], 0, 0]));
-        assert_eq!(b.words(), b.pool[0] - 1000 + 40 + LIST_WORDS * b.count.iter().sum::<u32>());
-        assert!(Blocks::new(&dims, 3, 23, 0).pool[1] == 0);
+        assert_eq!((b.first[0] - b.at, b.first[1] - b.first[0], b.first[2] - b.first[1]), (30, 75 * 30, 3 * 2 * 3 * 30));
+        assert_eq!(b.count, 1 + 75 + 18 + 8);
+        assert_eq!(b.words(), b.count * (30 + 2 * 2));
+        let rec = |o: i32, cell: i32| {
+            let [org, at] = window([o; 3], [16; 3]).map(|v| v & 3 | v & 1020);
+            ((cell - o + (org & 3)) / BLOCK + (at & 1023)) % 5
+        };
+        for o in -40..40 {
+            for cell in o + 1..o + 16 {
+                assert_eq!(rec(o, cell), rec(o + 1, cell), "window at {o}, cell {cell}");
+                assert_eq!(rec(o, cell), cell.div_euclid(BLOCK).rem_euclid(5));
+            }
+        }
     }
 }

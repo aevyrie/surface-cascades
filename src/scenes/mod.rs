@@ -267,7 +267,7 @@ pub const SCENES: &[(&str, &str, &str)] = &[
     ("tokyo-night", "Littlest Tokyo at night (lamps, shop lights, lanterns)", "assets/scenes/tokyo.glb#night"),
     ("picapica", "PICA PICA (diorama by SEED)", "assets/scenes/picapica.glb"),
     (kit_city::KEY, "Bevy city (procedural, Kenney kits)", kit_city::KIT),
-    ("bevy-city-dusk", "Bevy city at dusk (lit signs)", kit_city::KIT),
+    ("bevy-city-dusk", "Bevy city at dusk (street lamps, lit signs)", kit_city::KIT),
 ];
 
 /// A glTF scene spec, `<file>.glb` or `<file>.glb#<name>`: the file, and the name of the glTF scene in it (None: the

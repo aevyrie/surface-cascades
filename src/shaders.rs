@@ -32,6 +32,7 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "hit_shade.wgsl",
     "irradiance.wgsl",
     "light_lists.wgsl",
+    "light_sight.wgsl",
     "light_map.wgsl",
     "light_vis.wgsl",
     "lookup.wgsl",
@@ -255,8 +256,9 @@ pub mod tests {
             for (name, s) in [
                 ("cascade", format!("{tv}\n{}\n{}\n{}\n{}", src("hit.wgsl"), src("hit_put.wgsl"), src("waits.wgsl"), src("cascade.wgsl"))),
                 ("hit shade", format!("{tv}\n{}\n{}", src("hit.wgsl"), src("hit_shade.wgsl"))),
-                ("light_vis", format!("{t}\n{}", src("light_vis.wgsl"))),
+                ("light_vis", format!("{}\n{}", t.replace(crate::lights::SEEN_STUB, ""), src("light_vis.wgsl"))),
                 ("light lists", format!("{t}\n{}", src("light_lists.wgsl"))),
+                ("light sight", format!("{t}\n{}", src("light_sight.wgsl"))),
                 ("irradiance", format!("{t}\n{}", src("irradiance.wgsl"))),
                 ("view", format!("{view}\n{}\n{}\n{}", src("hit.wgsl"), src("camera.wgsl"), src("view.wgsl"))),
             ] {
@@ -327,8 +329,9 @@ pub mod tests {
             srcs.extend([
                 ("cascade", format!("{tv}\n{hit}\n{put}\n{}\n{}", src("waits.wgsl"), src("cascade.wgsl"))),
                 ("hit shade", format!("{tv}\n{hit}\n{}", src("hit_shade.wgsl"))),
-                ("light_vis", format!("{t}\n{}", src("light_vis.wgsl"))),
+                ("light_vis", format!("{}\n{}", t.replace(crate::lights::SEEN_STUB, ""), src("light_vis.wgsl"))),
                 ("light lists", format!("{t}\n{}", src("light_lists.wgsl"))),
+                ("light sight", format!("{t}\n{}", src("light_sight.wgsl"))),
                 ("irradiance", format!("{t}\n{}", src("irradiance.wgsl"))),
                 ("near irradiance", format!("{t}\n{}", src("near_irr.wgsl"))),
                 ("near field", format!("{tv}\n{hit}\n{put}\n{}", src("near_field.wgsl"))),
@@ -394,7 +397,6 @@ pub mod tests {
     /// MAX_STORAGE_BUFFERS storage buffers.
     #[test]
     fn storage_buffers_per_stage_within_limit() {
-        use super::src;
         init_once();
         let count = |name: &str, s: &str| -> Result<usize, String> {
             let m = naga::front::wgsl::parse_str(s).map_err(|e| format!("{name}: {}", e.emit_to_string(s)))?;

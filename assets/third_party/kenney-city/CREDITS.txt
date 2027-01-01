@@ -10,3 +10,6 @@ mesh per piece and texture), from which surface-rc generates the scene bevy-city
 
 The scene is shown in other colours than the kits': the generator paints some cells of the colour maps anew at load.
 The files here and in the glb keep the originals.
+
+city-kit-roads-2.2: the street lamp of City Kit Roads 2.2 (light-square.glb, from https://kenney.nl/assets/city-kit-roads, CC0),
+unchanged. The generator puts it along the streets of bevy-city-dusk, its post and its panel in colours of our own.

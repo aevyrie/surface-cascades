@@ -1,13 +1,12 @@
-// Builds the lights' lists (light_map.wgsl), every frame and from nothing: one thread per block writes its record. The
-// world's record comes first, then the entries whose coarser one has its records already, a dispatch for each step of that
-// chain (lights.rs ListPass), so a block tests only the lights that reach the coarser block around it. Where the lists'
-// memory runs out a block takes that one's record: a light too many, never one too few.
-struct BlockU {
-  n: vec4u,                 // entries in this dispatch (0: the world's record), their blocks, first word of the lists' memory, its words
-  e: array<vec4u, 15>,      // per entry: itself, its first block in the dispatch
-}
-@group(1) @binding(0) var<storage, read_write> used: atomic<u32>;   // words of the lists' memory taken, past the world's own n_lights()
-@group(1) @binding(1) var<uniform> bu: BlockU;
+// The lights that reach each block of the world (light_map.wgsl), kept from frame to frame: a thread per record looks whether
+// its block came into the window, whether a light that changed reaches it or did, and whether its probes found one in
+// sight for the first time; only then it ranks its lights anew. Record 0 is the world's, which every light reaches.
+//
+// used: [0] how many lights changed this frame, then their numbers (lights.rs); then, per record (used_at), which place of
+// the world it is for, a word for light_sight.wgsl, and two masks with a bit per light: those that reach the block, and those of
+// them that its probes have seen since it came into the window (light_vis.wgsl rest_seen). A light unseen so far comes after
+// all others in the order for the slots.
+@group(1) @binding(0) var<storage, read_write> used: array<atomic<u32>>;
 
 // Whether light Q reaches the box about c with half side h: within its range, and in front of a rectangle's plane
 fn reaches(Q: Light, c: vec3f, h: f32) -> bool {
@@ -27,63 +26,64 @@ fn strength(Q: Light, c: vec3f, h: f32) -> f32 {
   return light_lum(Q.col) * area / select(1., max(dot(v, v), h * h), h > 0.);
 }
 fn sig_mix(x: u32) -> u32 { var h = x * 0x9E3779B1u; h = (h ^ (h >> 15u)) * 0x85EBCA77u; return h ^ (h >> 13u); }
-// The i-th of the lights to test: g_lm's slots, then its list; for the world's record every light. NO_LIGHT: an empty slot
-const NO_LIGHT: u32 = 0xffffffffu;
-fn nth(i: u32, world: bool) -> u32 {
-  if (world) { return i; }
-  if (i >= S_SLOTS) { return g_need[g_lm.list + i - S_SLOTS]; }
-  return select(NO_LIGHT, slot_id(i), (g_lm.on & (1u << i)) != 0u);
-}
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
-  let t = flat_id(gid, nwg); if (t >= bu.n.y) { return; }
-  let world = bu.n.x == 0u;
-  // the block, its record, and the coarser block's, which has the lights to test
-  var at = lvx.st.w; var c = vec3f(0.); var h = 0.;
+  let t = flat_id(gid, nwg); if (t > n_blocks()) { return; }
+  let world = t == 0u; let at = lvx.st.w + REC_WORDS * i32(t); let U = used_at(t); let mw = mask_words();
+  // the block: its entry, its place in the world (key), its box
+  var c = vec3f(0.); var h = 0.; var key = 1u;
   if (!world) {
-    var j = 0u; for (var i = 1u; i < bu.n.x; i++) { if (t >= bu.e[i].y) { j = i; } }
-    let e = i32(bu.e[j].x); let i = i32(t - bu.e[j].y); let B = block_dims(e); let s = lvx.c[e].x;
-    let b = vec3i(i % B.x, (i / B.x) % B.y, i / (B.x * B.y));
-    at = lvx.o[e].w + REC_WORDS * i;
+    var e = 0; for (var i = 1; i < lvl.num.x; i++) { if (at >= lvx.o[i].w) { e = i; } }
+    let i = (at - lvx.o[e].w) / REC_WORDS; let B = block_dims(e); let s = lvx.c[e].x;
+    let m = vec3i(i % B.x, (i / B.x) % B.y, i / (B.x * B.y)); let m0 = block_first(e); let b = select(m - m0, m - m0 + B, m < m0);
+    let w = (vec3i(round((lvx.d[e].xyz - lvl.bmin.xyz) / s)) - block_org(e)) / BLOCK + b;
+    let u = vec3u(w & vec3i(1023)); key = u.x | (u.y << 10u) | (u.z << 20u) | 0x40000000u;
     c = lvx.d[e].xyz + s * (vec3f(b * BLOCK - block_org(e)) + .5 * f32(BLOCK));
     // (half a cell more: a hit reads the probes of the cells beside its own)
     h = s * (.5 * f32(BLOCK) + .5);
-    // (the world's, if this one lies in no coarser block whole)
-    let up = coarser(e); var par = lvx.st.w;
-    if (up >= 0) { let r = .49 * f32(BLOCK) * s; let a = block_of(up, c - r); if (a >= 0 && a == block_of(up, c + r)) { par = a; } }
-    g_lm = map_at(par);
   }
-  let n_from = select(S_SLOTS + g_lm.n, n_lights(), world);
-
-  // the strongest, at most S_SLOTS: each its number, and 1 << 16 if it moves
-  var id = array<u32, S_SLOTS>(); var w = array<f32, S_SLOTS>(); var n = 0u; var got = 0u;
-  for (var i = 0u; i < n_from; i++) {
-    let l = nth(i, world); if (l == NO_LIGHT) { continue; }
-    let Q = light_at(l); if (Q.kind == LIGHT_NONE || (!world && !reaches(Q, c, h))) { continue; }
-    let x = strength(Q, c, h); let v = l | select(0u, 0x10000u, Q.moving); got++;
-    if (n < S_SLOTS) { id[n] = v; w[n] = x; n++; continue; }
-    var k = 0u; for (var j = 1u; j < S_SLOTS; j++) { if (w[j] < w[k] || (w[j] == w[k] && (id[j] & 0xffffu) > (id[k] & 0xffffu))) { k = j; } }
-    if (x > w[k] || (x == w[k] && l < (id[k] & 0xffffu))) { id[k] = v; w[k] = x; }
-  }
-  // the others' list
-  let more = got - n; var list = bu.n.z;
-  if (more > 0u) {
-    if (!world) {
-      let o = n_lights() + atomicAdd(&used, more);
-      if (o + more > bu.n.w) {
-        for (var i = 0; i < REC_WORDS; i++) { g_need[at + i] = g_need[g_lm.at + i]; }
-        return;
-      }
-      list += o;
+  let sight = atomicLoad(&used[U + 1u]); if (sight != 0u) { atomicStore(&used[U + 1u], 0u); }
+  var dirty = (sight & SIGHT_NEW) != 0u;
+  if (atomicLoad(&used[U]) != key) {
+    atomicStore(&used[U], key); dirty = true;
+    for (var w = 0u; w < mw; w++) {
+      var m = 0u;
+      for (var b = 0u; b < 32u; b++) { let l = 32u * w + b; if (l >= n_lights()) { break; } if (world || reaches(light_at(l), c, h)) { m |= 1u << b; } }
+      atomicStore(&used[U + 2u + w], m); atomicStore(&used[U + 2u + mw + w], 0u);
     }
-    var o = list;
-    for (var i = 0u; i < n_from; i++) {
-      let l = nth(i, world); if (l == NO_LIGHT) { continue; }
-      var has = false; for (var j = 0u; j < n; j++) { if ((id[j] & 0xffffu) == l) { has = true; } }
-      if (has || o >= list + more) { continue; }
-      let Q = light_at(l); if (Q.kind == LIGHT_NONE || (!world && !reaches(Q, c, h))) { continue; }
-      g_need[o] = l; o++;
+  } else {
+    for (var j = 0u; j < min(atomicLoad(&used[0]), n_lights()); j++) {
+      let l = atomicLoad(&used[1u + j]); let w = U + 2u + l / 32u; let b = 1u << (l & 31u);
+      let was = (atomicLoad(&used[w]) & b) != 0u; let now = world || reaches(light_at(l), c, h); if (!was && !now) { continue; }
+      dirty = true; if (now) { atomicOr(&used[w], b); } else { atomicAnd(&used[w], ~b); }
+    }
+  }
+  if (!dirty) { return; }
+
+  // the strongest, at most S_SLOTS: each its number, and 1 << 16 if it moves; k: the weakest of them, once all are taken
+  var id = array<u32, S_SLOTS>(); var str = array<f32, S_SLOTS>(); var n = 0u; var got = 0u; var k = 0u;
+  for (var w = 0u; w < mw; w++) {
+    let seen = select(atomicLoad(&used[U + 2u + mw + w]), 0xffffffffu, world || n_lights() <= S_SLOTS);
+    for (var m = atomicLoad(&used[U + 2u + w]); m != 0u; m &= m - 1u) {
+      let b = firstTrailingBit(m); let l = 32u * w + b; let Q = light_at(l); if (Q.kind == LIGHT_NONE) { continue; }
+      var x = strength(Q, c, h); if (!Q.moving && ((seen >> b) & 1u) == 0u) { x = min(x, 1e10) * 1e-20; }
+      let v = l | select(0u, 0x10000u, Q.moving); got++;
+      if (n < S_SLOTS) { id[n] = v; str[n] = x; n++; if (n < S_SLOTS) { continue; } }
+      else if (x > str[k] || (x == str[k] && l < (id[k] & 0xffffu))) { id[k] = v; str[k] = x; }
+      else { continue; }
+      k = 0u; for (var j = 1u; j < S_SLOTS; j++) { if (str[j] < str[k] || (str[j] == str[k] && (id[j] & 0xffffu) > (id[k] & 0xffffu))) { k = j; } }
+    }
+  }
+  // the others' mask, from its first word with one to its last
+  let more = got - n; let list = rest_at(at); var lo = mw; var hi = 0u;
+  if (more > 0u) {
+    for (var w = 0u; w < mw; w++) {
+      var m = atomicLoad(&used[U + 2u + w]);
+      for (var j = 0u; j < n; j++) { let l = id[j] & 0xffffu; if (l / 32u == w) { m &= ~(1u << (l & 31u)); } }
+      // (a light that is off has its bit in the world's)
+      if (world) { for (var o = m; o != 0u; o &= o - 1u) { let b = firstTrailingBit(o); if (light_at(32u * w + b).kind == LIGHT_NONE) { m &= ~(1u << b); } } }
+      g_need[list + w] = m; if (m != 0u) { lo = min(lo, w); hi = w + 1u; }
     }
   }
   // the slots: each light's own (its number % S_SLOTS), the stronger of those that share it; then the others take free ones
@@ -92,8 +92,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   for (var i = 0u; i < n; i++) {
     let s = (id[i] & 0xffffu) % S_SLOTS; let o = own[s];
     if (o == 0u) { own[s] = i + 1u; continue; }
-    let k = o - 1u;
-    if (w[i] > w[k] || (w[i] == w[k] && (id[i] & 0xffffu) < (id[k] & 0xffffu))) { own[s] = i + 1u; wait |= 1u << k; } else { wait |= 1u << i; }
+    let q = o - 1u;
+    if (str[i] > str[q] || (str[i] == str[q] && (id[i] & 0xffffu) < (id[q] & 0xffffu))) { own[s] = i + 1u; wait |= 1u << q; } else { wait |= 1u << i; }
   }
   for (var i = 0u; i < n; i++) {
     if ((wait & (1u << i)) == 0u) { continue; }
@@ -102,17 +102,18 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     own[s] = i + 1u;
   }
   var on = 0u; var moving = 0u; var sig = 0u; var odd = false;
-  for (var k = 0u; k < ID_WORDS; k++) {
+  for (var q = 0u; q < ID_WORDS; q++) {
     var ids = 0u;
     for (var j = 0u; j < 2u; j++) {
-      let s = 2u * k + j; if (s >= S_SLOTS) { break; }
+      let s = 2u * q + j; if (s >= S_SLOTS) { break; }
       let o = own[s]; if (o == 0u) { continue; }
       let v = id[o - 1u]; on |= 1u << s; if (v >= 0x10000u) { moving |= 1u << s; }
       let x = (v & 0xffffu) ^ s; if (x == 0u) { continue; }
       ids |= x << (16u * j); sig += sig_mix((x << 8u) | s); odd = true;
     }
-    g_need[at + REC_IDS + i32(k)] = ids;
+    g_need[at + REC_IDS + i32(q)] = ids;
   }
   if (odd && sig == 0u) { sig = 1u; }
-  g_need[at] = on; g_need[at + 1] = sig; g_need[at + 2] = list; g_need[at + 3] = more; g_need[at + 4] = moving;
+  g_need[at] = on; g_need[at + 1] = sig; g_need[at + 2] = list; g_need[at + 3] = more; g_need[at + 4] = moving; g_need[at + 5] = U;
+  g_need[at + REC_FULL] = on; g_need[at + REC_MORE] = more; g_need[at + REC_SPAN] = lo | (hi << 16u);
 }

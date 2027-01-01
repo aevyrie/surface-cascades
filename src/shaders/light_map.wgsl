@@ -24,38 +24,98 @@ fn light_window(Q: Light, d: f32) -> f32 {
   if (Q.range <= 0.) { return 1.; }
   let x = d / Q.range; let w = saturate(1. - x * x * x * x); return w * w;
 }
+// light Q ends before every point within rho of P (its range)
+fn light_ends(P: vec3f, rho: f32, Q: Light) -> bool {
+  return Q.range > 0. && length(light_mid(Q) - P) - rho >= Q.range;
+}
 fn light_lum(c: vec3f) -> f32 { return dot(c, vec3f(.2126, .7152, .0722)); }
 
-// The lists: each level entry's window is cut into blocks of 4^3 cells, aligned to the world (to lvl.bmin, as the cells
-// are), and each block has a record of the lights that reach it, in g_need behind the cell index. A light there has one of
+// The blocks: each level entry's window is cut into blocks of 4^3 cells, aligned to the world (to lvl.bmin, as the cells
+// are), and each block has a record of the lights that reach it, in g_need behind the cell index, in place as the window moves (modulo
+// its blocks) and kept from frame to frame (light_lists.wgsl). A light there has one of
 // S_SLOTS slots, the bit or byte by which masks and factors know it, or, where more reach the block than there are slots,
-// the faintest of them stand in a list and share one factor (slot REST). A record's words: [0] the slots in use, [1] sig, a
-// number that stands for which light each slot is for, [2] where its list starts in g_need, [3] the list's length, [4]
-// the slots whose lights move, then the slots' lights, 16 bits each. Light i takes slot i % S_SLOTS unless a stronger one
+// the others stand in a mask, a bit per light, and share one factor (slot REST): those that no probe of the block sees, then the
+// faintest. A record's words: [0] the slots in use, [1] sig, a number that stands for which light each slot is for, [2]
+// where its mask of the others is in g_need, [3] how many they are; these for what reads lights, without those that no probe of the
+// block sees (light_sight.wgsl). [4] the slots whose lights move, [5] where the block's words in light_lists.wgsl `used` are, [6]
+// and [7] as [0] and [3], but with all that reach it, for the probes' marches, [8] the last frame that a probe in it or next to
+// it was read, [9] the first word of the mask that isn't 0, and the one past the last (16 bits each),
+// then the slots' lights, 16 bits each, and the numbers of the others in sight, if they are no more than REST_NEAR: [2] is REST_LIST
+// then, and no mask is read. Light i takes slot i % S_SLOTS unless a stronger one
 // has it, and a slot without a light counts as that of the light of its number, so that most blocks agree; the lights are
-// stored as what they differ by from that (xor), and sig is 0 where none does.
+// stored as what they differ by from that (xor), and sig is 0 where none does. Behind the records come the masks, two per record: of all
+// the others, and of those in sight.
 const BLOCK: i32 = 4;
-const REC_IDS: i32 = 5;
+const REC_IDS: i32 = 10;
+const REC_FULL: i32 = 6;
+const REC_MORE: i32 = 7;
+const REC_READ: i32 = 8;
+const REC_SPAN: i32 = 9;
 const ID_WORDS: u32 = (S_SLOTS + 1u) / 2u;
-const REC_WORDS: i32 = REC_IDS + i32(ID_WORDS);
+const REST_NEAR: u32 = 16u;
+const REST_LIST: u32 = 0xffffffffu;
+const REC_NEAR: i32 = REC_IDS + i32(ID_WORDS);
+const REC_WORDS: i32 = REC_NEAR + i32(REST_NEAR / 2u);
 struct LightMap { at: i32, on: u32, sig: u32, list: u32, n: u32, moving: u32 }
 var<private> g_lm: LightMap;   // the record that the slots of the lights at hand refer to
 fn map_at(at: i32) -> LightMap { return LightMap(at, g_need[at], g_need[at + 1], g_need[at + 2], g_need[at + 3], g_need[at + 4]); }
+// with the lights that no probe sees
+fn map_full(at: i32) -> LightMap { return LightMap(at, g_need[at + REC_FULL], g_need[at + 1], rest_at(at), g_need[at + REC_MORE], g_need[at + 4]); }
 fn slot_id(s: u32) -> u32 {
   if (g_lm.sig == 0u) { return s; }
   return s ^ ((g_need[g_lm.at + REC_IDS + i32(s >> 1u)] >> (16u * (s & 1u))) & 0xffffu);
 }
 fn slot_light(s: u32) -> Light { return light_at(slot_id(s)); }
-fn rest_light(i: u32) -> Light { return light_at(g_need[g_lm.list + i]); }
-// how many blocks entry e's window touches along each axis, and how far its first cell lies into its first block
+// how many blocks entry e's window touches along each axis; how far its first cell lies into its first block; and where in its
+// records that block's is (solver.rs EntriesUniform)
 fn block_dims(e: i32) -> vec3i { return (lvx.b[e].xyz + 2 * BLOCK - 2) / BLOCK; }
-fn block_org(e: i32) -> vec3i { return vec3i(round((lvx.d[e].xyz - lvl.bmin.xyz) / lvx.c[e].x)) & vec3i(BLOCK - 1); }
+fn block_org(e: i32) -> vec3i { return (lvx.lo[e].www >> vec3u(0u, 2u, 4u)) & vec3i(BLOCK - 1); }
+fn block_first(e: i32) -> vec3i { return (lvx.hi[e].www >> vec3u(0u, 10u, 20u)) & vec3i(1023); }
+// the record of block b of entry e's window
+fn block_rec(e: i32, b: vec3i) -> i32 {
+  let B = block_dims(e); let w = b + block_first(e); let m = select(w, w - B, w >= B);
+  return lvx.o[e].w + REC_WORDS * (m.x + B.x * (m.y + B.y * m.z));
+}
+// the blocks of all entries, and the records' masks: their words, one record's, and its words in `used`
+fn n_blocks() -> u32 {
+  let e = lvl.num.x - 1; let B = block_dims(e); return u32((lvx.o[e].w - lvx.st.w) / REC_WORDS - 1 + B.x * B.y * B.z);
+}
+fn mask_words() -> u32 { return (n_lights() + 31u) / 32u; }
+fn rest_at(at: i32) -> u32 {
+  let i = u32((at - lvx.st.w) / REC_WORDS); return u32(lvx.st.w) + u32(REC_WORDS) * (1u + n_blocks()) + 2u * mask_words() * i;
+}
+fn used_at(i: u32) -> u32 { return 1u + n_lights() + (2u + 2u * mask_words()) * i; }
+// The lights past the slots (g_lm.n of them), one after the other: NO_LIGHT after the last
+const NO_LIGHT: u32 = 0xffffffffu;
+var<private> g_rest_w: u32; var<private> g_rest_end: u32; var<private> g_rest_m: u32;
+fn rest_begin(on: bool) {
+  g_rest_w = 0u; g_rest_end = 0u; g_rest_m = 0u; if (!on || g_lm.n == 0u) { return; }
+  if (g_lm.list == REST_LIST) { g_rest_end = g_lm.n; return; }
+  let s = g_need[g_lm.at + REC_SPAN]; g_rest_w = s & 0xffffu; g_rest_end = s >> 16u; g_rest_m = g_need[g_lm.list + g_rest_w];
+}
+fn rest_next() -> u32 {
+  if (g_lm.list == REST_LIST) {
+    if (g_rest_w >= g_rest_end) { return NO_LIGHT; }
+    let i = g_rest_w; g_rest_w++; return (g_need[g_lm.at + REC_NEAR + i32(i >> 1u)] >> (16u * (i & 1u))) & 0xffffu;
+  }
+  while (g_rest_m == 0u) {
+    g_rest_w++; if (g_rest_w >= g_rest_end) { g_rest_w = g_rest_end; return NO_LIGHT; }
+    g_rest_m = g_need[g_lm.list + g_rest_w];
+  }
+  let b = firstTrailingBit(g_rest_m); g_rest_m &= g_rest_m - 1u; return 32u * g_rest_w + b;
+}
+// a march to light id found it in sight; whether none of the block's has (light_vis.wgsl has its own; to the others these say nothing)
+fn rest_seen(id: u32) {}
+fn rest_unseen(id: u32) -> bool { return false; }
+// light_lists.wgsl `used`, a record's second word: the slots that a probe sees or hasn't tested, and
+const SIGHT_ANY: u32 = 1u << 30u;    // a probe is in the block
+const SIGHT_REST: u32 = 1u << 29u;   // one hasn't tested the lights past the slots
+const SIGHT_NEW: u32 = 1u << 28u;    // a light came in sight of the block for the first time
 // the record of the block of entry e that holds p; -1: p is outside its window
 fn block_of(e: i32, p: vec3f) -> i32 {
   let c = vec3i(floor((p - lvx.d[e].xyz) / lvx.c[e].x));
   if (any(c < vec3i(0)) || any(c >= lvx.b[e].xyz)) { return -1; }
-  let b = (c + block_org(e)) / BLOCK; let B = block_dims(e);
-  return lvx.o[e].w + REC_WORDS * (b.x + B.x * (b.y + B.y * b.z));
+  return block_rec(e, (c + block_org(e)) / BLOCK);
 }
 // The record at p from entry e0 on, the first that holds it with cells of at least s; that of the whole world past the last
 fn block_from(e0: i32, p: vec3f, s: f32) -> i32 {
@@ -84,4 +144,7 @@ fn odd_at(p: vec3f) -> u32 {
   if (n_lights() <= S_SLOTS) { return 0u; }   // (each has its own slot everywhere)
   let at = light_block(p, 0.); return odd_slots(g_need[at + 1], at + REC_IDS);
 }
-fn odd_probe(k: i32) -> u32 { return odd_slots(g_need[vis_at(k, VIS_SIG)], vis_at(k, VIS_IDS)); }
+fn odd_probe(k: i32) -> u32 {
+  if (n_lights() <= S_SLOTS) { return 0u; }
+  return odd_slots(g_need[vis_at(k, VIS_SIG)], vis_at(k, VIS_IDS));
+}

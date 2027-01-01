@@ -114,11 +114,12 @@ fn hit_albedo(mat: Material, n: vec3f, rd: vec3f) -> vec3f {
 // static and of the dynamic lights (Light.moving) were computed, 3 the frame a probe-ray hit last read them,
 // 4 to 4 + S_WORDS - 1 the shadow factor of each light (8 bits; slot i in byte i % 4 of word 4 + i / 4; lookup.wgsl
 // hit_light), VIS_STATIC which static lights' factors were marched on the static field only, VIS_SMASK which static
-// lights' static-only factors are kept (and in its top bit whether the factor of the lights past the slots is known), from VIS_SFAC those factors (packed as the factors), and at VIS_EDIR the
+// lights' static-only factors are kept (and in its top bit whether the factor of the lights past the slots is known, in VIS_ASKED whether they were marched), from VIS_SFAC those factors (packed as the factors), and at VIS_EDIR the
 // direct light at the probe from those factors (rgb as two pack2x16float words; lookup.wgsl hit_light's stored light).
 // At VIS_SIG and from VIS_IDS which lights the slots stood for then, as in the record of a block (light_map.wgsl).
 const VIS_STATIC: i32 = 4 + i32(S_WORDS);
 const VIS_SMASK: i32 = VIS_STATIC + 1;
+const VIS_ASKED: u32 = 0x40000000u;
 const VIS_SFAC: i32 = VIS_SMASK + 1;
 const VIS_EDIR: i32 = VIS_SFAC + i32(S_WORDS);
 const VIS_SIG: i32 = VIS_EDIR + 2;

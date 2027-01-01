@@ -527,17 +527,21 @@ fn direct_light(p: vec3f, n: vec3f, lift: f32) -> vec3f { g_lm = light_map(p); r
 // a part disjoint from it (the march sees hz minus its share; the same quotient). Where the receiver is smaller than
 // its plane (a box's face below its top edge) the march sees less of it than hz and the quotient is capped at 1.
 var<private> g_dark: bool;   // hit_shade.wgsl: no direct light at this hit (the setting `skip`)
-// of the lights past the slots: what came through, and what would come unshadowed (luminance)
-var<private> g_rest: vec2f;
+// of the lights past the slots (luminance): what came through, what would come unshadowed but for those that no probe of the
+// block sees, and with them
+var<private> g_rest: vec3f;
+fn rest_add(id: u32, x: f32, sh: f32) {
+  g_rest += x * vec3f(sh, select(1., 0., sh <= 0. && rest_unseen(id)), 1.); if (sh > 0.) { rest_seen(id); }
+}
 fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
-  g_rest = vec2f(0.);
+  g_rest = vec3f(0.);
   if (frame.direct == 0u || g_dark || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * lift;
   if (g_vis_rec) { g_vis = array<f32, S_SLOTS + 1u>(); }
-  // the lights to visit: the slots left, then the list's from ri on
-  var todo = mask & g_lm.on; var ri = 0u; let rn = select(0u, g_lm.n, (mask & REST_BIT) != 0u);
+  // the lights to visit: the slots left, then those past them
+  var todo = mask & g_lm.on; rest_begin((mask & REST_BIT) != 0u);
   // the light being marched, and its march: cone j (-1 main, 0-3 sub-cones; -2 none: find the next light)
-  var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var slot = 0u;
+  var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var slot = 0u; var id = 0u;
   var j = -2; var e1 = vec3f(0.); var e2 = vec3f(0.); var t0 = .01; var acc = 0.;
   var ssk = vec2f(0.);   // the stretch the sub-cones skip (soft_shadow_cone g_sub_sk)
   var mw = 1.;   // the march's share (g_sh_ref)
@@ -547,10 +551,8 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       // their light here
       var found = false;
       loop {
-        var id: u32;
         if (todo != 0u) { slot = firstTrailingBit(todo); todo &= todo - 1u; id = slot_id(slot); }
-        else if (ri < rn) { slot = REST; id = g_need[g_lm.list + ri]; ri++; }
-        else { break; }
+        else { slot = REST; id = rest_next(); if (id == NO_LIGHT) { break; } }
         let Q = light_at(id);
         // (past its range a light gives nothing)
         s = select(light_window(Q, length(light_mid(Q) - p)), 1., g_vis_all); if (s <= 0.) { continue; }
@@ -587,7 +589,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
           g_sh_static = (g_vis_stat & bt) != 0u; g_sh_dyn = (g_vis_dyn & bt) != 0u; found = true; break;
         }
         E += K * (s * sh);
-        if (slot == REST) { g_rest += s * light_lum(K) * vec2f(sh, 1.); }
+        if (slot == REST) { rest_add(id, s * light_lum(K), sh); }
         else if (g_vis_rec) { g_vis[slot] = sh; }
       }
       if (!found) { break; }
@@ -626,7 +628,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       if (!g_vis_all) { sh = min(sh / hz, 1.); }
       if (mw < 1.) { sh = mix(factor(g_vis_in, slot), sh, mw); }
       E += K * (s * sh);
-      if (slot == REST) { g_rest += s * light_lum(K) * vec2f(sh, 1.); }
+      if (slot == REST) { rest_add(id, s * light_lum(K), sh); }
       else if (g_vis_rec) { g_vis[slot] = sh; }
       j = -2;
     }
