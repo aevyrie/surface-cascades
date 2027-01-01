@@ -6,7 +6,7 @@
 //   pages       lists the groups of pages (PAGE) with bricks that wait
 //   rank_slots  counts the slots, and
 //   rank_bricks the waiting bricks, by rank (bin_of)
-//   cut_ranks   finds the rank at which the slots run out, and the one at which a run's composites do
+//   cut_ranks   finds the rank at which the slots run out
 //   evict       frees the slots past the first, and lists the free ones
 //   give        gives them to the waiting bricks, the lowest ranks first, a job each
 //   composite   a job: the brick's 9³ voxels (it and its neighbours' first layer) into its slot, and its corners' record
@@ -19,7 +19,7 @@ struct FillU {
   eye: vec4f,           // w: 1 if the cap changed
   n: vec4u,             // levels, slots, slots that may be used, boxes
   at: vec4u,            // st: the groups' waiting bricks, the slots' pages, the free slots, the listed groups
-  at2: vec4u,           // groups, composites a run does at most, the tree's items' first vec4f, the boxes'
+  at2: vec4u,           // groups, -, the tree's items' first vec4f, the boxes'
 }
 struct Job { a: vec4i, b: vec4i }   // a: world brick, level; b: slot
 @group(1) @binding(0) var<uniform> cu: FillU;
@@ -55,7 +55,6 @@ const W_JOBS: u32 = 1u;
 const W_CUT: u32 = 2u;        // the first bin that the slots don't hold whole (BINS: they hold all)
 const W_OUT: u32 = 3u;        // slots it has to give up
 const W_GONE: u32 = 4u;       // it gave up
-const W_LAST: u32 = 5u;       // the last bin that gets slots in this run
 const W_BELOW: u32 = 6u;      // bricks waiting in the bins before it
 const W_FREE: u32 = 7u;       // free slots listed
 const W_TOOK: u32 = 8u;       // taken by the bins before the last, and by the last
@@ -168,7 +167,7 @@ fn pages(@builtin(global_invocation_id) gid: vec3u) {
 fn put_args(at: u32, n: u32) { args[at] = min(n, MAX_GROUPS); args[at + 1u] = (n + MAX_GROUPS - 1u) / MAX_GROUPS; args[at + 2u] = 1u; }
 // (the slots are ranked, and given up, only for bricks that wait, or for a new cap)
 @compute @workgroup_size(1) fn page_args() { let n = atomicLoad(&st[W_PAGES]); put_args(0u, n); put_args(8u, select(0u, (cu.n.y + 63u) / 64u, n > 0u || cu.eye.w > 0.)); }
-@compute @workgroup_size(1) fn job_args() { put_args(4u, min(atomicLoad(&st[W_JOBS]), cu.at2.y)); }
+@compute @workgroup_size(1) fn job_args() { put_args(4u, atomicLoad(&st[W_JOBS])); }
 
 // this thread's page in a listed group, if its brick waits; else -1
 fn waiting(wid: vec3u, nw: vec3u, li: u32) -> i32 {
@@ -193,17 +192,14 @@ fn rank_bricks(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: v
 
 @compute @workgroup_size(1)
 fn cut_ranks() {
-  var sum = 0u; var held = 0u; var b = 0u;
+  var sum = 0u; var held = 0u; var wait = 0u; var b = 0u;
   for (; b < BINS; b++) {
     let h = atomicLoad(&st[W_COUNTS + b]); let w = atomicLoad(&st[W_COUNTS + BINS + b]);
     if (sum + h + w > cu.n.z) { held = h; break; }
-    sum += h + w;
+    sum += h + w; wait += w;
   }
-  atomicStore(&st[W_CUT], b);
+  atomicStore(&st[W_CUT], b); atomicStore(&st[W_BELOW], wait);
   atomicStore(&st[W_OUT], select(0u, sum + held - cu.n.z, b < BINS && sum + held > cu.n.z));
-  var wait = 0u; var l = 0u;
-  for (; l < b; l++) { let w = atomicLoad(&st[W_COUNTS + BINS + l]); if (wait + w > cu.at2.y) { break; } wait += w; }
-  atomicStore(&st[W_LAST], l); atomicStore(&st[W_BELOW], wait);
 }
 
 @compute @workgroup_size(64)
@@ -233,11 +229,11 @@ fn light_near(lo: vec3f, hi: vec3f) -> bool {
 @compute @workgroup_size(256)
 fn give(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_index) li: u32) {
   let i = waiting(wid, nw, li); if (i < 0) { return; }
-  let e = u32(i); let a = brick_of(e); let b = bin_of(a); let last = atomicLoad(&st[W_LAST]);
-  if (b > last) { return; }
+  let e = u32(i); let a = brick_of(e); let b = bin_of(a); let cut = atomicLoad(&st[W_CUT]);
+  if (b > cut) { return; }
   var t = 0u;
-  if (b < last) { t = atomicAdd(&st[W_TOOK], 1u); } else { t = atomicLoad(&st[W_BELOW]) + atomicAdd(&st[W_TOOK + 1u], 1u); }
-  if (t >= min(atomicLoad(&st[W_FREE]), cu.at2.y)) { return; }
+  if (b < cut) { t = atomicAdd(&st[W_TOOK], 1u); } else { t = atomicLoad(&st[W_BELOW]) + atomicAdd(&st[W_TOOK + 1u], 1u); }
+  if (t >= atomicLoad(&st[W_FREE])) { return; }
   let s = atomicLoad(&st[cu.at.z + t]); let L = cu.lv[a.li];
   let lo = (vec3f(a.b * 8) + .5) * L.x - L.y; let hi = (vec3f(a.b * 8) + 8.5) * L.x + L.y;
   atomicStore(&st[cu.at.y + s], e + 1u); set_page(e, s | select(0u, CF_LIGHT, light_near(lo, hi)));
@@ -282,9 +278,10 @@ fn voxel(job: Job, l: vec3i, h: f32, cap: f32) -> u32 {
 }
 
 @compute @workgroup_size(64)
-fn composite(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
-  // (as many groups as jobs: job_args)
-  let job = jobs[wid.x]; let s = u32(job.b.x);
+fn composite(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_index) li: u32) {
+  // (job_args: the groups' last row may go past the jobs)
+  let j = wid.x + wid.y * nw.x; if (j >= atomicLoad(&st[W_JOBS])) { return; }
+  let job = jobs[j]; let s = u32(job.b.x);
   brick(job, li, s);
   // layer z of the slot: the voxels' layers z and z + 4 (sdf_clip.wgsl clip_vol)
   let o = vec3i(vec3u(s % POOL_XY, (s / POOL_XY) % POOL_XY, s / (POOL_XY * POOL_XY)) * vec3u(9u, 9u, 5u));
