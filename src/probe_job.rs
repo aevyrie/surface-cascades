@@ -317,6 +317,7 @@ impl State {
         let par = |p: &PoolData| (!p.links.is_empty()).then(|| p.links.iter().flat_map(|p| p.idx).collect());
         let slots: Vec<_> = i.pools.iter().map(|p| crate::lod::SlotsInit { pos: &p.pos, par: par(p), upl: crate::lod::units_per_probe(p.r) }).collect();
         let mut lod = Lod::new(&spaces, &slots);
+        lod.all_new();
         let nls = i.pools.len();
         lod.set_shells(&i.entries.iter().enumerate().map(|(e, en)| (en.start, en.end, i.pools[e % nls].r)).collect::<Vec<_>>());
         lod.set_emitters(i.emitters);

@@ -980,11 +980,12 @@ impl Solver {
         }
         let pos = storage_init(device, "pos+nrm+mats", &pn_all);
         let irr = storage_zeroed(device, "probe data", (n_total + n_mv) as u64 * 5 * 16);
+        // (the first probes are new ones: each waits for its first update (ring_reset.wgsl), but lookups read those that come with light)
+        let mut first = vec![crate::light::WAITS; n_total as usize];
         for (e, l) in init.light.iter().enumerate() {
-            let mut data = vec![crate::light::ProbeWords::default(); l.last().map_or(0, |l| l.0 as usize + 1)];
-            l.iter().for_each(|&(k, d)| data[k as usize] = crate::light::words(&d));
-            queue.write_buffer(&irr, lx.a[e][2] as u64 * size_of::<crate::light::ProbeData>() as u64, bytemuck::cast_slice(&data));
+            l.iter().for_each(|(k, d)| first[(lx.a[e][2] as u32 + k) as usize] = crate::light::words(d));
         }
+        queue.write_buffer(&irr, 0, bytemuck::cast_slice(&first));
         // radiance: rgba16f (common.wgsl rad_pack)
         let rad = storage_zeroed(device, "rad all", rad_base as u64 * 8);
         // LOD: per-frame work list (slices, then sub-units of slices not due, then the sweep's directions, at most
@@ -1007,6 +1008,7 @@ impl Solver {
         let scr0 = u32::try_from(scr0).expect("LOD work list beyond 2^32 words");
         let need = {
             let mut v = vec![0u32; need_len as usize];
+            v[..4 * n_total as usize].iter_mut().skip(3).step_by(4).for_each(|w| *w = 1);   // (cascade.wgsl has_light)
             v.extend(index_all.iter().map(|&k| k as u32));
             storage_init_usage(device, "probe need + cell index", &v, wgpu::BufferUsages::COPY_SRC)
         };

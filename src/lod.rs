@@ -695,6 +695,13 @@ impl Lod {
         Self { read: Sweep::default(), sweep: Sweep::default(), order: (0..n).rev().collect(), grids, nls, emitters: vec![], s0, epoch: 0, frame: 0, last_cam: None, last_r: 0.0, ref_stamp: 0, marks: vec![], moved_at: vec![0; n], moved_from: vec![(0, 0); n], wake_dem: vec![0; n], due: vec![], all_need: false, ahead: 0, near_next: None }
     }
 
+    /// Every probe is in a new cell, as when a scene starts.
+    pub fn all_new(&mut self) {
+        for g in &mut self.grids {
+            g.new_cell.iter_mut().zip(&g.of).for_each(|(new, &of)| *new = of != NO_SPACE);
+        }
+    }
+
     /// Probe rings: entry e's window moved to `min`.
     pub fn move_window(&mut self, e: usize, min: [f32; 3]) {
         self.space(e).min = min;

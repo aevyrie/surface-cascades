@@ -3,12 +3,12 @@
 //! none; every probe is traced in that frame and from then on, so whatever was stored, the light settles to the same.
 //!
 //! It is kept per grid cell (spacing and cell, so any camera finds the cells it has), 7 bytes a probe: the integral of its radiance over directions (rgb9e5) and that integral's first
-//! moment over its luminance, one for all channels (3 × i8). Finer probes start with what their parents have.
+//! moment over its luminance, one for all channels (3 × i8). A probe of a cell that has none waits for its first update, and lookups
+//! read the coarser ones for it, by their side and normal as ever.
 
 use bevy::math::{IVec3, Vec3};
 use bevy::platform::collections::HashMap;
 
-use crate::linker::ParentLink;
 use crate::scenes::{Bounds, MeshSpec, ProbeConfig};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::rings::RingSet;
@@ -23,6 +23,9 @@ pub fn path(name: &blake3::Hash) -> std::path::PathBuf {
 pub type ProbeData = [[f32; 4]; 5];
 /// The same as the shaders keep it (common.wgsl pd_pack): with what was last shown beside each value.
 pub type ProbeWords = [[u32; 4]; 5];
+
+/// Of a probe that waits for its first update (ring_reset.wgsl).
+pub const WAITS: ProbeWords = [[0, 0, 0, 2f32.to_bits()], [0; 4], [0; 4], [0; 4], [0; 4]];
 
 /// Shown as it is from the start.
 pub fn words(d: &ProbeData) -> ProbeWords {
@@ -121,41 +124,11 @@ impl Light {
     }
 }
 
-/// A scene's stored light while its first probes are placed: what each starts with.
-pub struct Start {
-    light: Light,
-    /// per entry and slot what its probe started with, as stored; then 1 (0: nothing)
-    data: Vec<Vec<[u8; 8]>>,
-}
-
-impl Start {
-    /// `caps`: the slots of each entry.
-    pub fn new(light: Light, caps: impl Iterator<Item = usize>) -> Self {
-        Self { light, data: caps.map(|n| vec![[0; 8]; n]).collect() }
-    }
-
-    /// What the probe of normal n that slot k of entry e took in starts with: the light stored for its cell a at spacing
-    /// s, else its parents' (`up`: their entry, whose probes have theirs). None: nothing.
-    pub fn probe(&mut self, (e, k): (usize, usize), s: f32, a: IVec3, n: Vec3, up: Option<(usize, &ParentLink)>) -> Option<ProbeData> {
-        let v = self.light.0.get(&(s.to_bits(), a)).copied().or_else(|| {
-            let (up, l) = up?;
-            let (mut sh, mut sum) = ([Vec3::ZERO; 4], 0.0);
-            for (&i, &w) in l.idx.iter().zip(&l.w) {
-                let Some([v @ .., 1]) = usize::try_from(i).ok().map(|i| self.data[up][i]) else { continue };
-                if let Some(p) = unpack(&v) {
-                    (0..4).for_each(|c| sh[c] += w * p[c]);
-                    sum += w;
-                }
-            }
-            (sum > 0.0).then(|| pack(sh.map(|v| v / sum), false))
-        });
-        let Some(v) = v else {
-            self.data[e][k] = [0; 8];
-            return None;
-        };
-        self.data[e][k][..7].copy_from_slice(&v);
-        self.data[e][k][7] = 1;
-        Some(unpack(&v).map_or([[0.0, 0.0, 0.0, 1.0], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]], |sh| data(sh, n)))
+impl Light {
+    /// What the probe of normal n in cell a at spacing s starts with. None: nothing.
+    pub fn probe(&self, s: f32, a: IVec3, n: Vec3) -> Option<ProbeData> {
+        let v = self.0.get(&(s.to_bits(), a))?;
+        Some(unpack(v).map_or([[0.0, 0.0, 0.0, 1.0], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]], |sh| data(sh, n)))
     }
 }
 
@@ -323,21 +296,18 @@ mod tests {
         assert_eq!(names[0], Light::name(&f, &MeshSpec { path: "moved.glb", ..m }, &p, &b));
     }
 
-    /// A probe starts with its cell's light, else with its parents' that have any and are not buried.
+    /// A probe starts with its cell's light at its spacing, or none.
     #[test]
     fn starts() {
         let (a, b) = (probe(4.0, Vec3::new(0.5, -0.25, 0.75)), pack([Vec3::ONE; 4], true));
-        let light = Light([((2f32.to_bits(), IVec3::X), a), ((2f32.to_bits(), IVec3::Y), b)].into_iter().collect());
-        let mut s = Start::new(light, [1, 3].into_iter());
+        let l = Light([((2f32.to_bits(), IVec3::X), a), ((2f32.to_bits(), IVec3::Y), b)].into_iter().collect());
         let n = Vec3::new(0.6, 0.0, 0.8);
-        let up = s.probe((1, 0), 2.0, IVec3::X, n, None).unwrap();
-        assert_eq!(s.probe((1, 1), 2.0, IVec3::Y, n, None).unwrap()[0], [0.0, 0.0, 0.0, 1.0]);
-        assert_eq!(s.probe((1, 2), 2.0, IVec3::Z, n, None), None);
-        for (x, y) in [up[1][0], up[1][1], up[1][2], up[2][3]].iter().zip([4.0, 2.0, 0.4, 0.25 * 4.0 * 1.9]) {
-            assert!((x - y).abs() < 0.03, "{up:?}");
+        let p = l.probe(2.0, IVec3::X, n).unwrap();
+        for (x, y) in [p[1][0], p[1][1], p[1][2], p[2][3]].iter().zip([4.0, 2.0, 0.4, 0.25 * 4.0 * 1.9]) {
+            assert!((x - y).abs() < 0.03, "{p:?}");
         }
-        let link = |idx: [i32; 3]| ParentLink { idx: std::array::from_fn(|i| idx.get(i).copied().unwrap_or(-1)), w: [0.25; 8] };
-        assert_eq!(s.probe((0, 0), 1.0, IVec3::X, n, Some((1, &link([0, 1, 2])))), Some(up));
-        assert_eq!(s.probe((0, 0), 1.0, IVec3::X, n, Some((1, &link([-1, 1, 2])))), None);
+        assert_eq!(l.probe(2.0, IVec3::Y, n).unwrap()[0], [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(l.probe(2.0, IVec3::Z, n), None);
+        assert_eq!(l.probe(1.0, IVec3::X, n), None);
     }
 }

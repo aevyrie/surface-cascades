@@ -359,6 +359,8 @@ probes that merge it: a neighbour with other parents would else differ from it u
 parents that have run in their slot: the light a scene starts with is irradiance, and their radiance is not theirs until then.
 Where a probe's parents are all still to come (not snapped yet, or without a slot: the links say so), it waits for one. Where there are none and none will
 come (no surface in the parent level's cells around it, or outside that level's window), it runs on its own, without light from past its reach.
+The start light is stored for the cells of the coarsest spacings only. A finer probe is not given any from them: it waits for its first update like any other, and lookups
+read the coarser probes in its place, by the side and the normal of the surface they light. The first probes of a scene are new ones too.
 
 What the eye sees of a new probe fades in over a quarter of a second of real time (`probe_in`): the pixel's irradiance, its
 near trace's merged light, the reflections, and the light of the surfaces both traces hit. A slot that takes in a new
@@ -371,7 +373,7 @@ cell with old probes among the new needs no coarser level, and reads none), so t
 goes over from what the coarser levels, or the neighbours that were there, showed. Where no other probe is there, the
 new one counts in full at once: the fallback divides by what it found. Once in, the factor is exactly 1. The solver's own
 rays and merges read every probe that has light in full, so the light it settles to does not depend on when probes arrived. Not faded: probes that go,
-the first light of a scene as it opens, shadow factors a new probe gets later than its light, and changes of the
+shadow factors a new probe gets later than its light, and changes of the
 distance field.
 A probe that has light goes over to each update's light in the time that update took to come (common.wgsl `ease_at`): beside
 its new sums it keeps what was shown when they came, and the eye reads between the two, so light that changes moves

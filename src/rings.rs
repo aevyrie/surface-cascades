@@ -792,7 +792,7 @@ pub struct RingSet {
     /// what the search for their size snapped (`sized`), until they are placed (`place`)
     snapped: SnapCells,
     /// the light its probes start with, until they have reached a first camera
-    light: Option<crate::light::Start>,
+    light: Option<crate::light::Light>,
 }
 
 impl std::ops::Deref for RingSet {
@@ -1023,29 +1023,20 @@ impl RingSet {
         self.start_links();
     }
 
-    /// Probes start with this light until they have reached a first camera. Returns, per level, what those placed do.
+    /// Probes of the cells it has start with this light until they have reached a first camera. Returns, per level, what those placed do.
     pub fn light(&mut self, l: crate::light::Light) -> Vec<Vec<(u32, ProbeData)>> {
-        self.light = Some(crate::light::Start::new(l, self.pools.iter().map(|p| p.cap())));
-        let mut out: Vec<_> = (0..self.pools.len()).rev().map(|l| self.start_light(l, (0..self.pools[l].cap() as u32).collect())).collect();
-        out.reverse();
-        out
+        self.light = Some(l);
+        (0..self.pools.len()).map(|l| self.start_light(l, 0..self.pools[l].cap() as u32)).collect()
     }
 
-    /// The light that the probes in these slots of level l start with, once its parents' have theirs.
-    fn start_light(&mut self, l: usize, mut slots: Vec<u32>) -> Vec<(u32, ProbeData)> {
-        let Some(light) = &mut self.light else { return vec![] };
-        let (po, n, nls) = (&self.pools[l], self.entries.len(), self.boxes.nls);
-        // (a stack's top level merges into the next stack's)
-        slots.sort_by_key(|&k| std::cmp::Reverse(po.cell_of[k as usize].map(|c| c.0)));
+    /// The light that the probes in these slots of level l start with.
+    fn start_light(&self, l: usize, slots: impl Iterator<Item = u32>) -> Vec<(u32, ProbeData)> {
+        let (Some(light), po) = (&self.light, &self.pools[l]) else { return vec![] };
         let of = |k: u32| {
-            let i = k as usize;
-            let (e, a) = po.cell(i)?;
-            let up = parent_entry(e, nls, n).map(|p| (p % nls, &po.links[i]));
-            Some((k, light.probe((l, i), self.entries[e].s, a, po.nrm[i], up)?))
+            let (e, a) = po.cell(k as usize)?;
+            Some((k, light.probe(self.entries[e].s, a, po.nrm[k as usize])?))
         };
-        let mut out: Vec<_> = slots.into_iter().filter_map(of).collect();
-        out.sort_unstable_by_key(|p| p.0);
-        out
+        slots.filter_map(of).collect()
     }
 
     /// The windows for selection half-extent k, their slots as `slots` gives them; a single stack over the bounds (RINGS=0) is placed too.
@@ -1295,9 +1286,8 @@ impl RingSet {
             let slots = slots.iter().map(|&k| (k, po.cell_of[k as usize].map_or(l as u32, |c| c.0), po.pos[k as usize], po.nrm[k as usize])).collect();
             pools.push(PoolUpdate { l, slots, links, fresh, light: vec![] });
         }
-        // (a level's parents come after it)
-        for u in pools.iter_mut().rev() {
-            u.light = self.start_light(u.l, u.fresh.iter().filter(|f| !f.1).map(|f| f.0).collect());
+        for u in &mut pools {
+            u.light = self.start_light(u.l, u.fresh.iter().filter(|f| !f.1).map(|f| f.0));
         }
         let reach = self.filled(io);
         let changed = std::mem::replace(&mut self.boxes.reach, reach) != reach;
