@@ -172,7 +172,7 @@ pub struct Entry {
 impl Entry {
     /// Cells of the window.
     pub fn cells(&self) -> usize {
-        self.dims.as_usizevec3().element_product()
+        self.dims.element_product() as usize
     }
     /// window origin offset into the toroidal index (org mod dims), as the shaders apply it
     pub fn torus(&self) -> IVec3 {

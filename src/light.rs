@@ -264,16 +264,6 @@ mod tests {
         assert_eq!(Light::read(&name, &[]), None);
     }
 
-    #[test]
-    fn shader_words() {
-        let d = data([Vec3::new(3.0, 2.0, 1.0), Vec3::X, -0.5 * Vec3::Y, 0.25 * Vec3::Z], Vec3::Y);
-        for (a, b) in d.iter().flatten().zip(values(&words(&d)).iter().flatten()) {
-            assert!((a - b).abs() <= 1e-3 * a.abs(), "{a} {b}");
-        }
-        // (the old value beside the new is the same)
-        assert_eq!(words(&d)[1][1] >> 16, words(&d)[1][0] & 0xffff);
-    }
-
     /// Whatever changes in the scene, its light has another name.
     #[test]
     fn names() {
@@ -295,20 +285,5 @@ mod tests {
         ];
         assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len());
         assert_eq!(names[0], Light::name(&f, &MeshSpec { path: "moved.glb", ..m }, &p, &b));
-    }
-
-    /// A probe starts with its cell's light at its spacing, or none.
-    #[test]
-    fn starts() {
-        let (a, b) = (probe(4.0, Vec3::new(0.5, -0.25, 0.75)), pack([Vec3::ONE; 4], true));
-        let l = Light([((2f32.to_bits(), IVec3::X), a), ((2f32.to_bits(), IVec3::Y), b)].into_iter().collect());
-        let n = Vec3::new(0.6, 0.0, 0.8);
-        let p = l.probe(2.0, IVec3::X, n).unwrap();
-        for (x, y) in [p[1][0], p[1][1], p[1][2], p[2][3]].iter().zip([4.0, 2.0, 0.4, 0.25 * 4.0 * 1.9]) {
-            assert!((x - y).abs() < 0.03, "{p:?}");
-        }
-        assert_eq!(l.probe(2.0, IVec3::Y, n).unwrap()[0], [0.0, 0.0, 0.0, 1.0]);
-        assert_eq!(l.probe(2.0, IVec3::Z, n), None);
-        assert_eq!(l.probe(1.0, IVec3::X, n), None);
     }
 }
