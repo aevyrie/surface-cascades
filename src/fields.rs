@@ -468,63 +468,6 @@ impl FieldLib {
         self.instances.len() - 1
     }
 
-    /// What the static instances' distances read (`CpuInstanceSdf`), for a copy (`read_statics`).
-    pub fn write_statics(&self, w: &mut crate::snap_work::Writer) {
-        let v = |v: Vec3| v.to_array().map(f32::to_bits);
-        let field = |f: &Field| {
-            let ([a, b, c], [d, e, g], [h, i, j], [k, l, m]) = (v(f.min), v(f.lo), v(f.hi), v(f.ctr));
-            let n = f.dims.map(|d| d as u32);
-            [a, b, c, f.h.to_bits(), n[0], n[1], n[2], d, e, g, h, i, j, k, l, m, f.rad.to_bits(), f.levels.len() as u32]
-        };
-        w.put(self.fields.len(), self.fields.iter().map(field));
-        let levels: Vec<[u32; 3]> = self.fields.iter().flat_map(|f| &f.levels).map(|l| [l.page as u32, l.range.to_bits(), l.floor.to_bits()]).collect();
-        w.slice(&levels);
-        w.put(self.pages.len(), self.pages.iter().map(|p| [p.kind, p.n, p.at as u32]));
-        w.slice(&self.codes);
-        w.slice(&self.ids);
-        w.put(self.chunks.len(), self.chunks.iter().map(|c| [c.0 as u32, c.1, c.2]));
-        w.slice(&self.frames);
-        let statics: Vec<&Instance> = self.instances.iter().filter(|i| !i.dynamic).collect();
-        w.put(statics.len(), statics.iter().map(|i| i.field as u32));
-        w.put(statics.len(), statics.iter().map(|i| (i.r.to_cols_array(), i.t.to_array())).map(|(r, t)| -> [f32; 12] { std::array::from_fn(|k| if k < 9 { r[k] } else { t[k - 9] }) }));
-    }
-
-    /// A library with the static instances of `write_statics`, that holds at most `held` bytes of pages, and of chunks,
-    /// decoded. Without materials.
-    pub fn read_statics(r: &mut crate::snap_work::Reader, held: usize) -> Option<Self> {
-        let fields = r.get::<[u32; 18]>()?;
-        let mut levels = r.get::<[u32; 3]>()?.into_iter().map(|l| Level { page: l[0] as usize, range: f32::from_bits(l[1]), floor: f32::from_bits(l[2]) });
-        let mut lib = Self::default();
-        for f in fields {
-            let v = |i: usize| Vec3::from_array([0, 1, 2].map(|k| f32::from_bits(f[i + k])));
-            lib.fields.push(Field {
-                name: String::new(),
-                min: v(0),
-                h: f32::from_bits(f[3]),
-                dims: [4, 5, 6].map(|k| f[k] as usize),
-                lo: v(7),
-                hi: v(10),
-                ctr: v(13),
-                rad: f32::from_bits(f[16]),
-                levels: levels.by_ref().take(f[17] as usize).collect(),
-                pal: 0,
-            });
-        }
-        lib.pages = r.get::<[u32; 3]>()?.into_iter().map(|p| Page { kind: p[0], n: p[1], at: p[2] as usize }).collect();
-        lib.codes = r.get()?;
-        lib.ids = r.get()?;
-        lib.chunks = r.get::<[u32; 3]>()?.into_iter().map(|c| (c[0] as usize, c[1], c[2])).collect();
-        lib.frames = r.get()?;
-        lib.page_cache.resize(lib.pages.len());
-        lib.chunk_cache.resize(lib.chunks.len());
-        (lib.page_cache.most, lib.chunk_cache.most) = (held, held);
-        let of = r.get::<u32>()?;
-        for (f, m) in of.into_iter().zip(r.get::<[f32; 12]>()?) {
-            lib.add_instance(f as usize, Mat3::from_cols_slice(&m[..9]), Vec3::from_slice(&m[9..]), false);
-        }
-        Some(lib)
-    }
-
     /// CPU sample of field f at local q, as fields.wgsl field_d from level 0.
     pub fn sample(&self, fi: usize, q: Vec3) -> f32 {
         self.sample_mip(fi, q, 0)

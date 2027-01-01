@@ -76,9 +76,11 @@ pub struct Place {
     entered: Vec<Entered>,
     ran: AtomicBool,
     groups: u32,
-    /// whether this frame runs; the view of the last run
+    /// whether this frame runs; the view of the last run, whose eye the windows follow
     active: bool,
     view: Option<View>,
+    /// whether the next run is to follow: cells that found no probe leave slots to those that wait
+    again: bool,
     slots: u32,
     levels: u32,
 }
@@ -212,6 +214,7 @@ impl Place {
             groups: 0,
             active: false,
             view: None,
+            again: false,
             slots,
             levels,
         }
@@ -232,34 +235,41 @@ impl Place {
         self.pipes.all().iter().all(|p| p.get().is_some())
     }
 
-    /// A frame's step before its passes: moves the windows to the camera and hands over what entered. Whether the windows
-    /// moved: their uniforms are to be written again.
-    pub fn follow(&mut self, rings: &mut RingSet, view: View, uploads: &mut Uploads) -> bool {
+    /// Where the camera was when the windows last followed it.
+    pub fn eye(&self) -> Option<Vec3> {
+        self.view.map(|v| v.eye)
+    }
+
+    /// A frame's step before its passes: moves the windows to the camera and hands over what entered.
+    pub fn follow(&mut self, rings: &mut RingSet, view: View, uploads: &mut Uploads) {
         self.active = false;
         if !self.ready() {
-            return false;
+            return;
         }
         if self.ran.swap(false, Ordering::Relaxed) {
             self.entered.clear();
         }
-        let mut moved = false;
-        if self.entered.is_empty() {
-            self.entered = rings.follow(view.eye);
-            moved = !self.entered.is_empty();
-        } else if self.view.is_none() {
-            // nothing is placed yet: the windows go to the camera first
-            moved = !rings.follow(view.eye).is_empty();
+        let first = self.view.is_none();
+        if !first && !self.entered.is_empty() {
+            // (the last frame was not encoded: its step is still to be taken, where the windows are)
+            self.active = true;
+            return;
         }
-        self.active = !self.entered.is_empty() || self.view != Some(view);
+        let entered = rings.follow(view.eye);
+        if !first {
+            self.entered = entered;
+        }
+        let moved = !self.entered.is_empty() || self.view != Some(view);
+        self.active = moved || self.again;
+        self.again = moved;
+        self.view = Some(view);
         if self.active {
             let (rows, groups) = tiles(&self.entered);
             self.groups = groups;
             uploads.write_buffer(&self.boxes, 0, bytemuck::cast_slice(&rows));
             self.uni.at2[3] = self.entered.len() as u32;
             uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
-            self.view = Some(view);
         }
-        moved
     }
 
     /// Before every pass that reads a probe.

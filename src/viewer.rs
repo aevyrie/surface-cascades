@@ -620,12 +620,12 @@ impl ViewPasses {
             .cascades
             .iter()
             .zip(&self.ov_uniforms)
-            .map(|(c, u)| {
+            .map(|(_, u)| {
                 bind_group(
                     device,
                     "overlay",
                     &self.ov_layout,
-                    &[wgpu::BindingResource::TextureView(view), hdr.as_entire_binding(), c.pos.as_entire_binding(), u.as_entire_binding(), solver.age.as_entire_binding()],
+                    &[wgpu::BindingResource::TextureView(view), hdr.as_entire_binding(), solver.pn_buf.as_entire_binding(), u.as_entire_binding(), solver.age.as_entire_binding()],
                 )
             })
             .collect();
