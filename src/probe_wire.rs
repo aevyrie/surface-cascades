@@ -3,7 +3,7 @@
 
 use crate::linker::ParentLink;
 use crate::lod::{LodWork, MovedPose};
-use crate::probe_job::{Batch, Dst, CellIndex, Init, InitEntry, Order, PoolData, Writes};
+use crate::probe_job::{Batch, Dst, Init, InitEntry, Order, PoolData, Writes};
 use crate::rings::{EntryUpdate, PoolUpdate, RingUpdate};
 use crate::snap_work::{Reader, Writer};
 use bevy::math::{IVec3, Vec3};
@@ -39,10 +39,9 @@ impl Init {
         }
         for e in &self.entries {
             let d = e.dims.map(|d| d as u32);
-            w.slice(&[d[0], d[1], d[2], e.index.at]);
+            w.slice(&[d[0], d[1], d[2], e.index]);
             w.slice(&[e.s, e.start, e.end, e.min[0], e.min[1], e.min[2]]);
             put_boxes(&mut w, &[e.inner]);
-            w.slice(&e.index.cells);
         }
         w.0
     }
@@ -57,10 +56,10 @@ impl Init {
         };
         let pools = (0..levels).map(|_| pool()).collect::<Option<_>>()?;
         let mut entry = || {
-            let [dx, dy, dz, at] = r.get::<u32>()?.try_into().ok()?;
+            let [dx, dy, dz, index] = r.get::<u32>()?.try_into().ok()?;
             let [s, start, end, x, y, z] = r.get::<f32>()?.try_into().ok()?;
             let inner = *boxes(&mut r)?.first()?;
-            Some(InitEntry { s, dims: [dx, dy, dz].map(|d| d as usize), start, end, min: [x, y, z], inner, index: CellIndex { cells: r.get()?, at } })
+            Some(InitEntry { s, dims: [dx, dy, dz].map(|d| d as usize), start, end, min: [x, y, z], inner, index })
         };
         let entries = (0..n).map(|_| entry()).collect::<Option<_>>()?;
         Some(Self { n_total, emitters, pools, entries })
@@ -158,9 +157,8 @@ fn dst_words(d: Dst) -> [u32; 2] {
     match d {
         Dst::Pn => [0, 0],
         Dst::Pos(l) => [1, l as u32],
-        Dst::Index => [2, 0],
-        Dst::Links => [3, 0],
-        Dst::Irr => [4, 0],
+        Dst::Links => [2, 0],
+        Dst::Irr => [3, 0],
     }
 }
 
@@ -168,9 +166,8 @@ fn dst([kind, l]: [u32; 2]) -> Option<Dst> {
     Some(match kind {
         0 => Dst::Pn,
         1 => Dst::Pos(l as usize),
-        2 => Dst::Index,
-        3 => Dst::Links,
-        4 => Dst::Irr,
+        2 => Dst::Links,
+        3 => Dst::Irr,
         _ => return None,
     })
 }
@@ -188,6 +185,7 @@ impl Batch {
         w.put(v.len(), v.iter().map(|v| v.0 as u32));
         w.put(v.len(), v.iter().map(|v| v.1.to_array()));
         w.put(v.len(), v.iter().map(|v| [v.2, v.3.0, v.3.1].map(|i| i.to_array())));
+        w.slice(&self.writes.cells);
         w.slice(&self.writes.resets);
         w.slice(&[self.edges.0, self.edges.1]);
         w.slice(&[self.cam[0], self.cam[1], self.cam[2], self.r]);
@@ -221,6 +219,7 @@ impl Batch {
             (e as usize, Vec3::from_array(m), t, (lo, hi))
         });
         let windows = windows.collect();
+        let cells = r.get()?;
         let resets = r.get()?;
         let edges: [_; 2] = r.get()?.try_into().ok()?;
         let [x, y, z, range] = r.get::<f32>()?.try_into().ok()?;
@@ -240,6 +239,6 @@ impl Batch {
         };
         let lists = (0..n_lists).map(|_| list()).collect::<Option<_>>()?;
         b.truncate(n);
-        Some(Self { writes: Writes { data: b, copies, windows, resets }, edges: (edges[0], edges[1]), cam: [x, y, z], r: range, lists, n_act, active, asked: None, ms, parts })
+        Some(Self { writes: Writes { data: b, copies, windows, cells, resets }, edges: (edges[0], edges[1]), cam: [x, y, z], r: range, lists, n_act, active, asked: None, ms, parts })
     }
 }

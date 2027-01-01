@@ -8,7 +8,8 @@
 // A slot with a new probe and no light yet is marked so (alpha 2: no probe to any lookup) until its first update, which
 // traces all of it, lets it arrive (lookup.wgsl probe_mark). One that has light arrives now (probe_in), but those marked
 // buried or without light: their next update sees to it.
-struct ResetU { n: u32, vis0: i32, now: f32, _p1: u32 }
+// After the n slots the list has the changes of the cell index: x the word of g_need, y its value.
+struct ResetU { n: u32, vis0: i32, now: f32, cells: u32 }
 @group(0) @binding(0) var<storage, read_write> need: array<u32>;
 @group(0) @binding(1) var<storage, read> list: array<vec2u>;
 @group(0) @binding(2) var<uniform> ru: ResetU;
@@ -18,7 +19,7 @@ struct ResetU { n: u32, vis0: i32, now: f32, _p1: u32 }
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: vec3u) {
   let i = gid.x + gid.y * nw.x * 64u;
-  if (i >= ru.n) { return; }
+  if (i >= ru.n) { if (i < ru.n + ru.cells) { need[list[i].x] = list[i].y; } return; }
   let g = i32(list[i].x & 0x3fffffffu); let keep = (list[i].x >> 31u) != 0u;
   for (var j = 0; j < 2; j++) { need[4 * g + j] = 0u; }
   if (!keep) { need[4 * g + 2] = 0u; need[4 * g + 3] = 1u; }   // (it has no light of its own yet: cascade.wgsl has_light)

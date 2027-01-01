@@ -11,7 +11,7 @@
 //! - probe data: 5 `vec4f` per global probe (cosine irradiance, ΣL dω, ΣL d dω = L1 SH); read (previous frame)
 //!   by the cascade passes for bounce light.
 
-use crate::probe_job::{Batch, CellIndex, Dst, Init, InitEntry, Order, Polled, PoolData, Runner, Trails, merge_marks};
+use crate::probe_job::{Batch, Dst, Init, InitEntry, Order, Polled, PoolData, Runner, Trails, last_values, merge_marks};
 use bevy::math::Vec3;
 use crate::gpu_util::*;
 use crate::linker::ParentLink;
@@ -738,8 +738,8 @@ pub struct Solver {
     need_bits_u: wgpu::Buffer,
     need_bits_bg: wgpu::BindGroup,
     need_bits_pipe: Pipe<wgpu::ComputePipeline>,
-    /// probe rings: slots that took in a new cell, reset on the GPU before the frame's passes (ring_reset.wgsl):
-    /// the list (global index << 1 | base probe) not yet run, its upload, and whether encode ran it
+    /// probe rings: slots that took in a new cell, reset on the GPU before the frame's passes, and the cell index's changes
+    /// (ring_reset.wgsl): the lists not yet run, their upload, how many entries, and whether encode ran them
     reset_pipe: Pipe<wgpu::ComputePipeline>,
     reset_bg: wgpu::BindGroup,
     reset_list: wgpu::Buffer,
@@ -748,6 +748,8 @@ pub struct Solver {
     reset_u: wgpu::Buffer,
     /// (global probe | RESET_KEEP or RESET_LIT, first texel | log2(r) << 28, 0 at a stack's level 0)
     reset_pending: Vec<[u32; 2]>,
+    /// (`Writes::cells`)
+    cells_pending: Vec<[u32; 2]>,
     /// the probes' irradiance data (irradiance.wgsl)
     irr: wgpu::Buffer,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1024,7 +1026,7 @@ impl Solver {
             mapped_at_creation: false,
         });
         let reset_layout = layout(device, "ring reset", &[storage_entry(0, false), storage_entry(1, true), uniform_entry(2), storage_entry(3, false), storage_entry(4, false)]);
-        let reset_list = storage_zeroed(device, "ring reset list", n_total as u64 * 8 + 64);
+        let reset_list = storage_zeroed(device, "ring reset list", (n_total as u64 + mover_cells_at as u64) * 8 + 64);
         let reset_u = uniform_init(device, "ring reset", &[0u32, vis_at as u32, 0, 0]);
         let reset_bg = bind_group(device, "ring reset", &reset_layout, &[need.as_entire_binding(), reset_list.as_entire_binding(), reset_u.as_entire_binding(), rad.as_entire_binding(), irr.as_entire_binding()]);
         let reset_pipe = compute_pipeline(
@@ -1165,8 +1167,8 @@ impl Solver {
         );
         let entries = (0..nl)
             .map(|e| {
-                let (base, c) = (lx.a[e][2], &init.info[e]);
-                let index = CellIndex { cells: init.index[e].iter().map(|&k| if k < 0 { -1 } else { k + base }).collect(), at: need_len as u32 + lx.b[e][3] as u32 };
+                let c = &init.info[e];
+                let index = need_len as u32 + lx.b[e][3] as u32;
                 let inner = inner_box(&(lx.ring_lo, lx.ring_hi), lx.c[e][0], e, nls);
                 InitEntry { s: c.s, dims: init.dims[e].map(|d| d.max(1) as usize), start: c.start, end: c.end, min: init.mins[e], inner, index }
             })
@@ -1314,6 +1316,7 @@ impl Solver {
             now: 0.0,
             reset_u,
             reset_pending: vec![],
+            cells_pending: vec![],
             #[cfg(not(target_arch = "wasm32"))]
             bake_light: init.bake_light.lock().unwrap().take(),
             irr,
@@ -1371,8 +1374,9 @@ impl Solver {
         // the resets encode ran are done; ones it did not run (pipelines not ready) stay listed
         if self.reset_ran.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.reset_pending.clear();
+            self.cells_pending.clear();
         }
-        self.n_reset = self.reset_pending.len() as u32;
+        self.n_reset = (self.reset_pending.len() + self.cells_pending.len()) as u32;
         self.job_frames += 1;
         let t0 = bevy::platform::time::Instant::now();
         let polled = if sync { self.job.finish().map_or(Polled::Nothing, |b| Polled::Done(b, None)) } else { self.job.poll(self.slice.ms) };
@@ -1473,7 +1477,6 @@ impl Solver {
             let buf = match *dst {
                 Dst::Pn => &self.pn_buf,
                 Dst::Pos(l) => &self.cascades[l].pos,
-                Dst::Index => &self.need,
                 Dst::Links => &self.par,
                 Dst::Irr => &self.irr,
             };
@@ -1487,7 +1490,7 @@ impl Solver {
         }
         (self.lx.ring_lo, self.lx.ring_hi) = b.edges;
         uploads.write_buffer(&self.entries_u, 0, bytemuck::bytes_of(&self.lx));
-        if !b.writes.resets.is_empty() {
+        if !b.writes.resets.is_empty() || !b.writes.cells.is_empty() {
             self.reset_pending.extend_from_slice(&b.writes.resets);
             // a slot listed twice (resets not yet run) is reset once, in full if either listing is: the list never
             // outgrows the probes
@@ -1495,10 +1498,13 @@ impl Solver {
                 self.reset_pending.sort_unstable_by_key(|&[v, _]| (v & RESET_PROBE, v));
                 self.reset_pending.dedup_by_key(|v| v[0] & RESET_PROBE);
             }
-            self.n_reset = self.reset_pending.len() as u32;
-            uploads.write_buffer(&self.reset_list, 0, bytemuck::cast_slice(&self.reset_pending));
-            uploads.write_buffer(&self.reset_u, 0, bytemuck::bytes_of(&self.n_reset));
-            uploads.write_buffer(&self.reset_u, 8, bytemuck::bytes_of(&self.now));
+            self.cells_pending.extend_from_slice(&b.writes.cells);
+            last_values(&mut self.cells_pending);
+            let list = [&self.reset_pending[..], &self.cells_pending].concat();
+            self.n_reset = list.len() as u32;
+            uploads.write_buffer(&self.reset_list, 0, bytemuck::cast_slice(&list));
+            uploads.write_buffer(&self.reset_u, 0, bytemuck::bytes_of(&(self.reset_pending.len() as u32)));
+            uploads.write_buffer(&self.reset_u, 8, bytemuck::cast_slice(&[self.now.to_bits(), self.cells_pending.len() as u32]));
         }
         (self.batch, self.at) = (b, 0);
     }

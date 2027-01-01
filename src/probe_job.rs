@@ -96,9 +96,8 @@ pub struct Order {
 
 pub type Edges = ([[f32; 4]; crate::solver::MAXST], [[f32; 4]; crate::solver::MAXST]);
 
-/// Changed cells of the index, and links, less than this apart are written as one run. A smaller gap uploads less in more copies, which
+/// Changed links less than this apart are written as one run. A smaller gap uploads less in more copies, which
 /// are cheap on the web and not in D3D12.
-const CELL_GAP: usize = if cfg!(target_arch = "wasm32") { 64 } else { 1024 };
 const LINK_GAP: usize = if cfg!(target_arch = "wasm32") { 4 } else { 64 };
 
 /// What a job made: the ring updates' buffer writes, applied in the frame its first list runs, and the lists.
@@ -141,8 +140,6 @@ pub enum Dst {
     Pn,
     /// a level's positions
     Pos(usize),
-    /// the cell index (g_need)
-    Index,
     Links,
     /// the probes' irradiance data
     Irr,
@@ -155,6 +152,8 @@ pub struct Writes {
     pub copies: Vec<(Dst, u64, std::ops::Range<usize>)>,
     /// entries whose window moved: origin, toroidal offset, lattice
     pub windows: Vec<(usize, Vec3, IVec3, (IVec3, IVec3))>,
+    /// the cell index's changes, each word once: (word of g_need, global probe or -1)
+    pub cells: Vec<[u32; 2]>,
     /// ring_reset.wgsl's list: (global probe | RESET_KEEP or RESET_LIT, first texel | log2(r) << 28)
     pub resets: Vec<[u32; 2]>,
 }
@@ -278,12 +277,6 @@ pub struct PoolData {
     pub lr: u32,
 }
 
-/// One entry's cell index: per cell its global probe, or -1, and its first word in g_need.
-pub struct CellIndex {
-    pub cells: Vec<i32>,
-    pub at: u32,
-}
-
 /// What a scene's `State` starts from.
 pub struct Init {
     pub n_total: u32,
@@ -303,14 +296,16 @@ pub struct InitEntry {
     pub min: [f32; 3],
     /// (`Order::inner`)
     pub inner: Option<([f32; 3], [f32; 3])>,
-    pub index: CellIndex,
+    /// its cells' first word in g_need
+    pub index: u32,
 }
 
 /// What the jobs work on: it moves into each and comes back with its batch.
 pub struct State {
     pub lod: Lod,
     pub pools: Vec<PoolData>,
-    pub index: Vec<CellIndex>,
+    /// per entry its cells' first word in g_need
+    pub index: Vec<u32>,
     /// per run (rings.rs `runs`) its level's first global probe
     pub bases: Vec<u32>,
     pub n_total: u32,
@@ -382,19 +377,15 @@ impl State {
     /// runs of what changed, merged across small gaps (which rewrite what the GPU holds: fewer, larger writes).
     async fn follow(&mut self, rings: &[RingUpdate], pace: &Pace) -> Writes {
         let mut w = Writes::default();
-        // per level its changed slots and links, per entry its changed cells
+        // per level its changed slots and links
         let mut dirty: Vec<[Vec<u32>; 2]> = vec![Default::default(); self.pools.len()];
-        let mut cells: Vec<Vec<u32>> = vec![vec![]; self.index.len()];
         let nls = self.pools.len();
         for u in rings {
             for en in &u.entries {
                 pace.tick().await;
                 self.lod.move_window(en.e, en.min.to_array());
                 let base = self.pools[en.e % nls].base as i32;
-                for &(c, k) in &en.cells {
-                    self.index[en.e].cells[c as usize] = if k < 0 { -1 } else { k + base };
-                    cells[en.e].push(c);
-                }
+                w.cells.extend(en.cells.iter().map(|&(c, k)| [self.index[en.e] + c, if k < 0 { -1 } else { k + base } as u32]));
                 w.windows.push((en.e, en.min, en.torus, en.lattice));
             }
             for po in &u.pools {
@@ -428,7 +419,8 @@ impl State {
             w.resets.sort_unstable_by_key(|&[v, _]| (v & PROBE, v));
             w.resets.dedup_by_key(|v| v[0] & PROBE);
         }
-        for l in dirty.iter_mut().flatten().chain(&mut cells) {
+        last_values(&mut w.cells);
+        for l in dirty.iter_mut().flatten() {
             l.sort_unstable();
             l.dedup();
         }
@@ -443,12 +435,6 @@ impl State {
             for r in runs_gap(&d[1], LINK_GAP) {
                 // (parent indices are their level's slots: cascade.wgsl adds its base)
                 w.put(Dst::Links, (m.base as u64 + r.start as u64) * std::mem::size_of::<ParentLink>() as u64, &m.links[r]);
-            }
-        }
-        for (c, m) in cells.iter().zip(&self.index) {
-            pace.tick().await;
-            for r in runs_gap(c, CELL_GAP) {
-                w.put(Dst::Index, (m.at as u64 + r.start as u64) * 4, &m.cells[r]);
             }
         }
         w
@@ -563,6 +549,18 @@ fn runs(v: &[(u32, ProbeData)]) -> impl Iterator<Item = std::ops::Range<usize>> 
     })
 }
 
+/// Sorts words' new values by word, and keeps the last of each.
+pub fn last_values(v: &mut Vec<[u32; 2]>) {
+    v.sort_by_key(|c| c[0]);
+    v.dedup_by(|later, kept| {
+        let same = later[0] == kept[0];
+        if same {
+            *kept = *later;
+        }
+        same
+    });
+}
+
 /// Ranges covering the sorted values in `v`, those less than `gap` apart as one.
 fn runs_gap(v: &[u32], gap: usize) -> Vec<std::ops::Range<usize>> {
     let mut out: Vec<std::ops::Range<usize>> = vec![];
@@ -595,8 +593,7 @@ pub mod tests {
             r,
             lr: r.ilog2(),
         };
-        let index = |cells: usize, at: u32| CellIndex { cells: vec![-1; cells], at };
-        Box::new(State { lod, pools: vec![pool(0, 10, 0, 4), pool(1, 5, 10, 8)], index: vec![index(64, 100), index(8, 164)], bases: vec![0, 10], n_total: 15 })
+        Box::new(State { lod, pools: vec![pool(0, 10, 0, 4), pool(1, 5, 10, 8)], index: vec![100, 164], bases: vec![0, 10], n_total: 15 })
     }
 
     pub fn order(stamp: u32, lists: usize) -> Order {
@@ -665,20 +662,21 @@ pub mod tests {
             let w = &x.writes;
             assert_eq!(w.resets, [[3 | crate::solver::RESET_LIT, 3 * 16 | 2 << 28], [5 | crate::solver::RESET_KEEP, 5 * 16 | 2 << 28]]);
             let at: Vec<(Dst, u64, usize)> = w.copies.iter().map(|(d, o, r)| (*d, *o, r.len())).collect();
-            assert_eq!(at, [(Dst::Irr, 3 * 80, 80), (Dst::Pn, 48, 48), (Dst::Pos(0), 48, 48), (Dst::Pn, 18 * 16, 48), (Dst::Links, 3 * 64, 64), (Dst::Index, 109 * 4, 32 * 4)]);
+            assert_eq!(at, [(Dst::Irr, 3 * 80, 80), (Dst::Pn, 48, 48), (Dst::Pos(0), 48, 48), (Dst::Pn, 18 * 16, 48), (Dst::Links, 3 * 64, 64)]);
+            assert_eq!(w.cells, [[109, 3], [140, u32::MAX]]);
         }
     }
 
     /// What `state` starts from, as a scene gives it.
     fn init() -> Init {
-        let entry = |s: f32, cells: usize, at: u32, r: u32| InitEntry {
+        let entry = |s: f32, index: u32, r: u32| InitEntry {
             s,
             dims: [if r == 4 { 4 } else { 2 }; 3],
             start: if r == 4 { 0.0 } else { 0.2 },
             end: 0.2 * (r - 3) as f32,
             min: [0.0; 3],
             inner: (r == 8).then_some(([-1.0; 3], [0.05; 3])),
-            index: CellIndex { cells: vec![-1; cells], at },
+            index,
         };
         let pool = |e: usize, s: f32, n: usize, base: u32, r: u32| PoolData {
             pos: (0..n).map(|k| [s * (0.5 + (k % 4) as f32), 0.5 * s, 0.5 * s, e as f32]).collect(),
@@ -689,7 +687,7 @@ pub mod tests {
             r,
             lr: r.ilog2(),
         };
-        Init { n_total: 15, emitters: vec![[1.0, 2.0, 3.0, 0.5]], pools: vec![pool(0, 0.1, 10, 0, 4), pool(1, 0.2, 5, 10, 8)], entries: vec![entry(0.1, 64, 100, 4), entry(0.2, 8, 164, 8)] }
+        Init { n_total: 15, emitters: vec![[1.0, 2.0, 3.0, 0.5]], pools: vec![pool(0, 0.1, 10, 0, 4), pool(1, 0.2, 5, 10, 8)], entries: vec![entry(0.1, 100, 4), entry(0.2, 164, 8)] }
     }
 
     /// `order` with everything in it that one can have.
@@ -707,7 +705,7 @@ pub mod tests {
 
     fn same(x: &Batch, y: &Batch) {
         assert_eq!(x.lists, y.lists);
-        assert_eq!((&x.writes.data, &x.writes.copies, &x.writes.resets, &x.writes.windows), (&y.writes.data, &y.writes.copies, &y.writes.resets, &y.writes.windows));
+        assert_eq!((&x.writes.data, &x.writes.copies, &x.writes.cells, &x.writes.resets, &x.writes.windows), (&y.writes.data, &y.writes.copies, &y.writes.cells, &y.writes.resets, &y.writes.windows));
         assert_eq!((x.edges, x.cam, x.r, &x.n_act, &x.active), (y.edges, y.cam, y.r, &y.n_act, &y.active));
     }
 
@@ -877,5 +875,8 @@ pub mod tests {
     #[test]
     fn runs_merge_across_small_gaps() {
         assert_eq!(runs_gap(&[1, 2, 5, 20], 4), [1..6, 20..21]);
+        let mut v = vec![[7, 1], [3, 2], [7, 3], [3, 4], [5, 5]];
+        last_values(&mut v);
+        assert_eq!(v, [[3, 4], [5, 5], [7, 3]]);
     }
 }
