@@ -71,7 +71,6 @@ impl PoolWait {
 #[derive(Resource)]
 struct Gi {
     /// web: this scene's pipelines haven't all compiled yet
-    #[cfg(target_arch = "wasm32")]
     starting: bool,
     /// the scene (SceneSlot generation) this was built for
     scene: u32,
@@ -85,6 +84,8 @@ struct Gi {
     /// the frame's buffer writes: gathered by prepare_gi, encoded first by run_gi
     uploads: crate::gpu_util::Uploads,
     frame: FrameState,
+    /// this frame is not lit: the scene starts, or (on the web) a pipeline compiles
+    waiting: bool,
     have_image: bool,
     /// offscreen capture: (path, readback buffer, size, padded row bytes, mapped flag)
     capture: Option<(String, wgpu::Buffer, UVec2, u32, std::sync::Arc<std::sync::atomic::AtomicU8>)>,

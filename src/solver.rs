@@ -1086,12 +1086,12 @@ impl Solver {
         self.cpu_ms.push(("rings", t0.elapsed().as_secs_f64() * 1e3));
     }
 
-    /// The probes' placement of this frame: after the passes that fill the field, before every pass that reads a probe.
     /// Whether the field around the start camera is whole and the probes can be placed by it: the first lit frame may come.
     pub fn can_light(&self) -> bool {
         self.fields.settled() && self.place.ready()
     }
 
+    /// The probes' placement of this frame: after the passes that fill the field, before every pass that reads a probe.
     pub fn encode_place(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         self.place.encode(enc, timer);
     }

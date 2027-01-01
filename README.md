@@ -260,8 +260,6 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
 - `./reftest.sh` checks the reference is bit-identical across field resolutions.
 - `./ab.sh` interleaves whole runs for timing A/Bs; `VIEW_AB='from=>to'` compiles a B view pipeline from a text
   substitution (several joined by `&&&`) and alternates it frame by frame (same clocks and contention).
-  `BUDGET_AB=<laps>` with `--bench` alternates the path's laps in pairs between the per-frame move budget and doing
-  a move's work all at once; each frame logs its side as the CPU section `ab budget off`.
 
 ## Web build (wasm32 + WebGPU)
 
@@ -309,7 +307,7 @@ fetches it beside the scene and uses it if it is there by the time the scene is 
 scene is picked from the list, while the renderer builds it: the GPU device, the renderer's compute pipelines and the scene's files (`web/early.js`). `node web/record.mjs dist` (the last
 step of `./web/dist.sh`; no GPU) writes each scene's pipelines (`pkg/scenes/<scene>.json`, about 110 KB compressed) and
 its baked fields in one file (`.fields`) by building the scene in the wasm on a stand-in for WebGPU. With the fields go
-the slowest results of the scene's start (`src/stored.rs`: the probe rings' sizes, their first probes, the movers' probes, the clipmap's first fill, the draw order of coplanar surfaces, the
+the slowest results of the scene's start (`src/stored.rs`: the probe rings' sizes, the movers' probes, the draw order of coplanar surfaces, the
 textures' mean colours), each named by a hash of
 all it is computed from and its code's version: a load with another camera or setting finds none and computes them. The draw order
 depends on the geometry alone and is too slow for the page: other geometry than the recorded (another city seed) draws without it.
