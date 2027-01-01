@@ -262,7 +262,7 @@ pub mod tests {
                 bad.extend(check(&format!("{name} ({sdf}, {lights} lights)"), &s));
             }
         }
-        bad.extend(check("clip composite", &format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"))));
+        bad.extend(check("clip composite", &format!("{}\n{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"), src("clip_plain.wgsl"))));
         bad.extend(check("clip sharp", &format!("{}\n{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"), src("clip_sharp.wgsl"))));
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
