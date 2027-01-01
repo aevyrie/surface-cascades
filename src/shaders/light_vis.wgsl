@@ -260,6 +260,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   // (one call site: compilers inline every call)
   for (var ps = 0u; ps < 2u; ps++) {
     let m = select(st, sp, ps == 1u); if (m == 0u) { continue; }
+    // (what stands still blocks all of it: no moving object lights it up)
+    if (ps == 1u && vs <= 0.) { out |= VR_FAC; continue; }
     if (ps == 1u) { g_vis_stat = 0u; g_vis_dyn = sp; }
     // a probe's: the direct light at its position and normal from its factors, for hits that take the stored light
     // (lookup.wgsl hit_light)
