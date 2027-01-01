@@ -109,7 +109,7 @@ fn hit_albedo(mat: Material, n: vec3f, rd: vec3f) -> vec3f {
 // run at from the wake lists (0: none), [4N + 4u + 2] its total luminance (fixed point), [4N + 4u + 3] its total
 // when it last counted as changed.
 // Only own changes wake readers, so a wake doesn't feed back on itself.
-// [4k + 3] is 1 while the probe waits for its first update (ring_reset.wgsl). Then, after the slices, VIS_WORDS per probe (vis_at(k, j);
+// [4k + 3] is 1 while the probe waits for its first update (place.wgsl). Then, after the slices, VIS_WORDS per probe (vis_at(k, j);
 // light_vis.wgsl): 0 is free, 1 and 2 the frames its shadow factors of the
 // static and of the dynamic lights (frame.num_rects.y) were computed, 3 the frame a probe-ray hit last read them,
 // 4 to 4 + SLOT_WORDS - 1 the shadow factor of each light (8 bits; slot i in byte i % 4 of word 4 + i / 4; lookup.wgsl

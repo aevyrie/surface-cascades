@@ -23,7 +23,7 @@ pub type ProbeData = [[f32; 4]; 5];
 /// The same as the shaders keep it (common.wgsl pd_pack): with what was last shown beside each value.
 pub type ProbeWords = [[u32; 4]; 5];
 
-/// Of a probe that waits for its first update (ring_reset.wgsl).
+/// Of a probe that waits for its first update (place.wgsl).
 pub const WAITS: ProbeWords = [[0, 0, 0, 2f32.to_bits()], [0; 4], [0; 4], [0; 4], [0; 4]];
 
 /// Shown as it is from the start.
