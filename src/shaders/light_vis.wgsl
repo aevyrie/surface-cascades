@@ -118,7 +118,7 @@ fn vq_add(m: u32, n: u32) -> u32 {
 }
 
 // Probe k's position and normal: a world probe's (0 .. lvl.num.y), then a mover probe's at the mover's pose this frame.
-// ok false: a free ring slot (no normal: it keeps the words of the probe it last held, ring_reset.wgsl), or a mover
+// ok false: a free ring slot (no normal: it keeps the words of the probe it last held, place.wgsl), or a mover
 // probe no hit reads (a mover switched off, a level finer than it is read at, a buried probe). mv: its mover, -1 for the world's.
 struct VisProbe { P: vec3f, nrm: vec3f, mv: i32, ok: bool }
 fn vis_point(k: i32) -> VisProbe {

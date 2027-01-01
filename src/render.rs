@@ -325,7 +325,7 @@ fn prepare_gi(
                 gi.have_image = true;
                 // the probes go on being placed: the first lit frame traces them all, however many
                 if !f.freeze {
-                    gi.solver.follow_rings(f.eye.to_array(), Some(ring_view(f)), u32::MAX, false);
+                    gi.solver.follow_rings(ring_view(f), &mut gi.uploads);
                     gi.solver.prepare(wdev, &mut gi.uploads, f.bounce, f.light_on, &lod_params(f, false), false);
                 }
             }
@@ -366,7 +366,7 @@ fn prepare_gi(
     }
     let cpu_us = budgeted.then(|| crate::solver::FRAME_CPU_MS * 1e3 * rayon::current_num_threads() as f64);
     if !f.freeze {
-        gi.solver.follow_rings(f.eye.to_array(), Some(ring_view(&f)), f.gi_work, !budgeted);
+        gi.solver.follow_rings(ring_view(&f), &mut gi.uploads);
     }
     {
         // clipmap scroll to the camera, mesh-mover poses (before the solver: its schedule reads which movers moved);
@@ -511,6 +511,7 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, queue: Res<RenderQueue
     gi.uploads.flush(device.wgpu_device(), &queue, enc);
     gi.solver.fields.encode(enc, &mut gi.timer);
     if !gi.frame.freeze {
+        gi.solver.encode_place(enc, &mut gi.timer);
         gi.solver.encode(enc, &mut gi.timer);
     }
     if gi.have_image {
@@ -631,9 +632,6 @@ fn readback_timings(gi: Option<ResMut<Gi>>, mut clock: ResMut<RenderClock>, perf
     for (label, ms) in [("sync", clock.sync), ("acquire", clock.acquire), ("submit", clock.submit), ("present", present), ("gpu wait", wait), ("render", render)] {
         gi.timer.cpu(label, ms);
     }
-    let (interval, main) = crate::perf::last_frame();
-    let sliced = gi.solver.sliced;
-    gi.solver.slice.follow(interval, main + render - sliced);
     #[cfg(not(target_arch = "wasm32"))]
     slot_frame_end(device.wgpu_device(), false);
 }
