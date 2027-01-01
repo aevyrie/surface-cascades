@@ -10,8 +10,7 @@ use bevy::math::{IVec3, Vec3};
 use bevy::platform::collections::HashMap;
 
 use crate::scenes::{Bounds, MeshSpec, ProbeConfig};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::rings::RingSet;
+use crate::place::SPACINGS;
 
 /// The file of the light of this name, relative to the repository root.
 pub fn path(name: &blake3::Hash) -> std::path::PathBuf {
@@ -125,18 +124,25 @@ impl Light {
 }
 
 impl Light {
-    /// What the probe of normal n in cell a at spacing s starts with. None: nothing.
-    pub fn probe(&self, s: f32, a: IVec3, n: Vec3) -> Option<ProbeData> {
-        let v = self.0.get(&(s.to_bits(), a))?;
-        Some(unpack(v).map_or([[0.0, 0.0, 0.0, 1.0], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]], |sh| data(sh, n)))
+    /// For place.wgsl light_row: rows (the cell's index, its first four bytes, its last three and 1 << 24 for a buried probe, 0) in
+    /// the order of their spacings s0·2^i and cells, and per spacing its first row, its rows, and the extent of the index in x and y.
+    pub fn rows(&self, s0: f32) -> (Vec<[u32; 4]>, [[u32; 4]; SPACINGS]) {
+        let (mut rows, mut spans) = (vec![], [[0; 4]; SPACINGS]);
+        for (i, span) in spans.iter_mut().enumerate() {
+            let s = (s0 * 2f32.powi(i as i32)).to_bits();
+            let of = || self.0.iter().filter(move |(k, _)| k.0 == s);
+            let d = of().fold(IVec3::ZERO, |d, (k, _)| d.max(k.1 + 1)).as_uvec3();
+            let first = rows.len();
+            rows.extend(of().map(|(&(_, a), v)| {
+                let a = a.as_uvec3();
+                let m = [v[4], v[5], v[6], (v[4] == 0x80) as u8];
+                [a.x + d.x * (a.y + d.y * a.z), u32::from_le_bytes([v[0], v[1], v[2], v[3]]), u32::from_le_bytes(m), 0]
+            }));
+            rows[first..].sort_unstable();
+            *span = [first as u32, (rows.len() - first) as u32, d.x, d.y];
+        }
+        (rows, spans)
     }
-}
-
-/// A probe's data from its L1 radiance about normal n.
-fn data(sh: [Vec3; 4], n: Vec3) -> ProbeData {
-    // (lookup.wgsl sh_eval)
-    let e = (0.25 * (sh[0] + sh[1] * n.x + sh[2] * n.y + sh[3] * n.z)).max(Vec3::ZERO);
-    [e.extend(0.0), sh[0].extend(0.0), sh[1].extend(e.x), sh[2].extend(e.y), sh[3].extend(e.z)].map(|v| v.to_array())
 }
 
 /// The L1 radiance (its integral, and that times the direction in x, y and z) of 7 bytes; None: a buried probe.
@@ -181,34 +187,29 @@ pub struct Bake {
     pub check: bool,
     /// after this many frames
     pub frames: u32,
-    /// (level, slot, spacing, cell) of each probe
-    pub probes: Vec<(usize, usize, u32, IVec3)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Bake {
-    pub fn new(path: std::path::PathBuf, name: blake3::Hash, check: bool, frames: u32, rings: &RingSet) -> Self {
+    /// Of these probes (global index, spacing, cell) those of the spacings stored.
+    fn stored(probes: impl Iterator<Item = (usize, u32, IVec3)>) -> Vec<(usize, u32, IVec3)> {
         let mut spacings = std::collections::BTreeMap::<std::cmp::Reverse<u32>, Vec<_>>::new();
-        for (l, po) in rings.pools.iter().enumerate() {
-            for (k, (e, a)) in (0..po.cap()).filter_map(|k| Some((k, po.cell(k)?))) {
-                let s = rings.entries[e].s.to_bits();
-                spacings.entry(std::cmp::Reverse(s)).or_default().push((l, k, s, a));
-            }
-        }
+        probes.for_each(|p| spacings.entry(std::cmp::Reverse(p.1)).or_default().push(p));
         let mut n = 0;
         let some = spacings.into_values().take_while(|v| {
-            n += v.iter().map(|p| p.3).collect::<std::collections::HashSet<_>>().len();
+            n += v.iter().map(|p| p.2).collect::<std::collections::HashSet<_>>().len();
             n <= STORED
         });
-        Self { path, name, check, frames, probes: some.flatten().collect() }
+        some.flatten().collect()
     }
 
-    /// Writes the file, or compares with it: `data` holds every probe's, level l's from `base(l)`. False: the file is
-    /// not of this light.
-    pub fn done(&self, data: &[ProbeWords], base: impl Fn(usize) -> usize) -> bool {
+    /// Writes the file, or compares with it: `data` holds every probe's, `probes` says which
+    /// there are: global index, spacing (bits) and cell. False: the file is not of this light.
+    pub fn done(&self, data: &[ProbeWords], probes: impl Iterator<Item = (usize, u32, IVec3)>) -> bool {
+        let probes = Self::stored(probes);
         let mut l = Light::default();
-        for &(level, k, s, a) in &self.probes {
-            let p = values(&data[base(level) + k]);
+        for &(g, s, a) in &probes {
+            let p = values(&data[g]);
             let v = pack([1, 2, 3, 4].map(|i| Vec3::from_slice(&p[i])), p[0][3] > 0.5);
             // of the stacks that have the cell, some don't keep its probe up to date, or without the light from nearby (a
             // parent only): what is missing makes it darker
@@ -230,7 +231,7 @@ impl Bake {
         let b = l.write(&self.name);
         std::fs::create_dir_all(self.path.parent().unwrap()).unwrap();
         std::fs::write(&self.path, &b).unwrap_or_else(|e| panic!("{path}: {e}"));
-        println!("BAKE-LIGHT {path}: {} probes of {} cells, {} bytes", self.probes.len(), l.0.len(), b.len());
+        println!("BAKE-LIGHT {path}: {} probes of {} cells, {} bytes", probes.len(), l.0.len(), b.len());
         true
     }
 }
