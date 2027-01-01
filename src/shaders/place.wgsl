@@ -8,7 +8,7 @@
 //   cut_levels  finds the rank at which the level's slots run out
 //   evict       frees the slots past it, and lists the free ones
 //   give        gives them to the waiting cells before it, and snaps their probes
-//   link_slots  every probe's links to its parents
+//   link_slots  every probe's links to its parents, where a cell entered or a slot changed hands
 //   reset_slots a slot that took in a probe starts over
 // One run settles: with the same windows, view and field a second changes nothing, so it runs only when they change.
 // A cell of the index is a global probe, -1 (no probe there) or WAITS.
@@ -45,6 +45,7 @@ const L_OUT: u32 = 2u;     // slots that the cut bin has to give up
 const L_GONE: u32 = 3u;    // it gave up
 const L_FREE: u32 = 4u;    // free slots listed
 const L_TOOK: u32 = 5u;    // taken by the bins before the cut, and by the cut bin
+const L_MOVED: u32 = 7u;   // (level 0's) a cell entered, or a slot was freed
 fn lv_at(l: i32, k: u32) -> u32 { return 2u + LV * u32(l) + k; }
 fn count_at(l: i32, waits: u32, b: u32) -> u32 { return pu.at.x + (2u * u32(l) + waits) * BINS + b; }
 
@@ -130,7 +131,7 @@ fn probe_of(e: i32, c: vec3i) -> Snap {
   return r;
 }
 
-fn free_slot(g: i32) { atomicStore(&st[pu.at.z + u32(g)], 0u); pl_pn[g] = vec4f(FAR, 0.); }
+fn free_slot(g: i32) { atomicStore(&st[lv_at(0, L_MOVED)], 1u); atomicStore(&st[pu.at.z + u32(g)], 0u); pl_pn[g] = vec4f(FAR, 0.); }
 
 @compute @workgroup_size(4, 4, 4)
 fn enter(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_id) lid: vec3u) {
@@ -142,7 +143,7 @@ fn enter(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, 
   let q = vec3i(k % ng.x, (k / ng.x) % ng.y, k / (ng.x * ng.y)) * 4 + vec3i(lid);
   if (any(q >= N.xyz)) { return; }
   let e = A.w; let c = A.xyz + q; let w = cell_off(e, c); let page = pu.at.y + u32(w) / PAGE;
-  let old = g_index(w);
+  let old = g_index(w); atomicStore(&st[lv_at(0, L_MOVED)], 1u);
   if (old >= 0) { free_slot(old); } else if (old == WAITS) { atomicSub(&st[page], 1u); }
   var now = -1;
   if (in_lattice(e, c)) { let s = lvx.c[e].x; let d = pl_d(centre(e, c)); if (d > -s && d <= s) { now = WAITS; } }
@@ -157,7 +158,10 @@ fn pages(@builtin(global_invocation_id) gid: vec3u) {
 fn put_args(at: u32, n: u32) { pl_args[at] = min(n, MAX_GROUPS); pl_args[at + 1u] = (n + MAX_GROUPS - 1u) / MAX_GROUPS; pl_args[at + 2u] = 1u; }
 // (the slots are ranked, and given up, only for cells that wait)
 @compute @workgroup_size(1) fn page_args() { let n = atomicLoad(&st[0]); put_args(0u, n); put_args(8u, select(0u, (pu.n.w + 63u) / 64u, n > 0u)); }
-@compute @workgroup_size(1) fn fresh_args() { put_args(4u, (atomicLoad(&st[1]) + 63u) / 64u); }
+@compute @workgroup_size(1) fn fresh_args() {
+  let n = atomicLoad(&st[1]); put_args(4u, (n + 63u) / 64u);
+  put_args(8u, select(0u, (pu.n.w + 63u) / 64u, n > 0u || atomicLoad(&st[lv_at(0, L_MOVED)]) > 0u));
+}
 
 // the word in the index of this thread's cell in a listed page, if it waits; else -1
 fn waiting(wid: vec3u, nw: vec3u, li: u32) -> i32 {
