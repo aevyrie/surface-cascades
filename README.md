@@ -25,12 +25,11 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
   from the ray's end to the parent ray's start. A blocked seam (the parent's ray starts behind an occluder) takes
   the occluder's shaded radiance instead; the blocked seams of a texel share one hit.
 - **Scheduling.** The probe updates do a fixed amount of work per frame (the GI quality setting `giQuality`: 2^17 cascade
-  texels at high, the default; 3·2^15 at medium; 2^16 at low). Every active probe updates at one pace, by a sweep over
-  the 16 directions of a level-0 map: one direction after the other, and for each the texels inside it of every active
-  probe, coarse levels to fine, so light found by a coarse ray reaches the finest level in the same step. At a lower
-  quality a sweep takes more frames. Ahead of the sweep run what changed: texels a moving object reaches, and slices of
+  texels at high, the default; 3·2^15 at medium; 2^16 at low). Every active probe updates at one pace, by a sweep of 16
+  steps, each tracing one texel of every 4 × 4 block of its map (at level 0 one direction). At a lower
+  quality a sweep takes more frames. What changed runs besides: texels a moving object reaches, and slices of
   directions (at most 64 each) whose luminance changed by more than 0.2% of their share or that read probes changed
-  since their last update. Those queue themselves on the GPU for a frame within the next 4, with no readback in between.
+  since their last update. Those queue themselves on the GPU, with no readback in between, and run by the size of their change.
 - **Contribution** (`lodVis`): shaders stamp the probes they read for visible pixels, and the probes read at those probes'
   hits (one bounce deep); the stamps are read back a few frames later and spread to linker parents. A probe that is
   stamped again after a while without updates next, ahead of the sweep.
@@ -66,15 +65,13 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
 | `field_asset.rs` | per-mesh fields baked ahead of time (KTX2 files), read as the scene's glb is |
 | `field_pool.rs` | the fields' pages resident on the GPU: those the clipmap's composite reads, in a pool of fixed size |
 | `snapper.rs`, `linker.rs` | probe placement on surfaces; parent links |
-| `solver.rs`, `lod.rs` | cascades (all levels traced in one dispatch and their hits shaded in one, then a merge per dependency wave of level entries; all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
-| `probe_job.rs`, `job.rs` | the probes' CPU work off the frame: ring updates and work lists for the next frames, made on a thread of their own (in slices on the web) |
+| `solver.rs`, `schedule.rs` | cascades (all levels traced in one dispatch and their hits shaded in one, then a merge per dependency wave of level entries; all levels in shared storage buffers), irradiance, and which probe updates run each frame, chosen on the GPU (`schedule.wgsl`) |
 | `taa.rs` | temporal antialiasing: Bevy's, as a compute pass: jittered primary visibility resolved with motion vectors and a neighbourhood clip |
 | `flare.rs`, `flare/psf.rs` | lens glare: the view's samples convolved by FFT with a lens's point spread function, added before TAA |
 | `movers.rs` | object-space probes for moving objects |
 | `skin.rs` | skinned meshes: raster payload (bind pose, joints, weights), and the bodies of bones rays meet |
 | `viewer.rs`, `render.rs`, `main.rs` | view pass (shading, near trace, reflections), controls, render-graph glue, CLI |
 | `raster.rs` | raster G-buffer for mesh scenes |
-| `ray8.rs` | eight rays at a time against a moving object's bounds: vector instructions on the web (`tools/ray8_check.sh` compares them with the scalar code) |
 | `reference.rs`, `ref_bvh.rs` | path-traced reference, error stats |
 | `perf.rs` | per-pass GPU timestamps |
 | `words.rs` | one-thread dispatches between passes: lists' sizes into indirect dispatches, counters back to 0 |
@@ -263,8 +260,6 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
 - `./reftest.sh` checks the reference is bit-identical across field resolutions.
 - `./ab.sh` interleaves whole runs for timing A/Bs; `VIEW_AB='from=>to'` compiles a B view pipeline from a text
   substitution (several joined by `&&&`) and alternates it frame by frame (same clocks and contention).
-  `BUDGET_AB=<laps>` with `--bench` alternates the path's laps in pairs between the per-frame move budget and doing
-  a move's work all at once; each frame logs its side as the CPU section `ab budget off`.
 
 ## Web build (wasm32 + WebGPU)
 
@@ -312,7 +307,7 @@ fetches it beside the scene and uses it if it is there by the time the scene is 
 scene is picked from the list, while the renderer builds it: the GPU device, the renderer's compute pipelines and the scene's files (`web/early.js`). `node web/record.mjs dist` (the last
 step of `./web/dist.sh`; no GPU) writes each scene's pipelines (`pkg/scenes/<scene>.json`, about 110 KB compressed) and
 its baked fields in one file (`.fields`) by building the scene in the wasm on a stand-in for WebGPU. With the fields go
-the slowest results of the scene's start (`src/stored.rs`: the probe rings' sizes, their first probes, the movers' probes, the clipmap's first fill, the draw order of coplanar surfaces, the
+the slowest results of the scene's start (`src/stored.rs`: the probe rings' sizes, the movers' probes, the draw order of coplanar surfaces, the
 textures' mean colours), each named by a hash of
 all it is computed from and its code's version: a load with another camera or setting finds none and computes them. The draw order
 depends on the geometry alone and is too slow for the page: other geometry than the recorded (another city seed) draws without it.

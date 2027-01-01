@@ -230,8 +230,8 @@ impl Place {
         matches!(binding, 0 | 5..=9 | 12..=18)
     }
 
-    /// Whether the windows may move: what entered before is placed, and the passes that place are there.
-    fn ready(&self) -> bool {
+    /// Whether the passes that place are there.
+    pub fn ready(&self) -> bool {
         self.pipes.all().iter().all(|p| p.get().is_some())
     }
 

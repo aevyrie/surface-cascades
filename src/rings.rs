@@ -192,8 +192,9 @@ pub struct Entered {
     pub n: IVec3,
 }
 
-/// The cells of the window (org, dims) that the window (old, dims) doesn't hold, in boxes that don't overlap.
-fn entered(e: usize, org: IVec3, old: IVec3, dims: IVec3) -> Vec<Entered> {
+/// The cells of the window (org, dims) that the window (old, dims) doesn't hold, in boxes
+/// (the lowest cell, counted from the window's corner; the size) that don't overlap.
+pub fn entered(org: IVec3, old: IVec3, dims: IVec3) -> Vec<(IVec3, IVec3)> {
     let (mut lo, mut hi) = (IVec3::ZERO, dims);
     let mut out = vec![];
     for i in 0..3 {
@@ -208,7 +209,7 @@ fn entered(e: usize, org: IVec3, old: IVec3, dims: IVec3) -> Vec<Entered> {
             lo[i] = b[i];
         }
         if a.cmplt(b).all() {
-            out.push(Entered { e, lo: a, n: b - a });
+            out.push((a, b - a));
         }
         if lo[i] >= hi[i] {
             break;
@@ -534,7 +535,7 @@ impl RingSet {
             let en = &self.entries[e];
             if self.lag(en, cam).abs().max_element() > en.lag {
                 let (want, old, dims) = (self.want_org(en, cam), en.org, en.dims);
-                out.extend(entered(e, want, old, dims));
+                out.extend(entered(want, old, dims).into_iter().map(|(lo, n)| Entered { e, lo, n }));
                 self.entries[e].org = want;
             }
         }
@@ -555,7 +556,8 @@ pub fn runs(nls: usize, stacks: usize) -> Vec<usize> {
     (0..nls - 1).chain((0..stacks).map(|j| (j + 1) * nls - 1)).collect()
 }
 
-/// Entry e's place in `runs`.
+/// Entry e's place in `runs` (the shaders' run_of).
+#[cfg(test)]
 pub fn run_of(e: usize, nls: usize) -> usize {
     if e % nls + 1 < nls { e % nls } else { nls - 1 + e / nls }
 }
@@ -632,7 +634,7 @@ mod tests {
             let org = old + by;
             let order = |v: &mut Vec<IVec3>| v.sort_by_key(|a| (a.z, a.y, a.x));
             let mut new: Vec<IVec3> = window_cells(org, d).filter(|&a| !held(a, old)).collect();
-            let mut got: Vec<IVec3> = entered(0, org, old, d).iter().flat_map(|b| window_cells(org + b.lo, b.n)).collect();
+            let mut got: Vec<IVec3> = entered(org, old, d).iter().flat_map(|b| window_cells(org + b.0, b.1)).collect();
             (order(&mut new), order(&mut got));
             assert_eq!(got, new, "moved by {by}");
         }

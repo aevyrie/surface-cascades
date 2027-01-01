@@ -7,7 +7,7 @@
 mod assets;
 mod bake;
 mod clip_movers;
-mod clip_static;
+mod clip_fill;
 mod clipmap;
 mod field_asset;
 mod field_pool;
@@ -24,14 +24,13 @@ mod job;
 mod loader;
 mod light;
 mod lights;
-mod lod;
 mod perf;
 mod place;
 mod raster;
-mod ray8;
 mod reference;
 mod render;
 mod scenes;
+mod schedule;
 mod sdf;
 mod shaders;
 #[allow(dead_code)]
@@ -700,13 +699,11 @@ async fn fill_textures(sdf: &mut sdf::SdfProvider, pause: &impl AsyncFn()) {
     }
 }
 
-/// The clipmap's bricks around the initial camera (clipmap.rs FieldsInit::fill_first).
+/// What the GPU fills the clipmap's bricks from (clipmap.rs FieldsInit::prepare).
 async fn fill_clipmap(scene: &scenes::Scene, sdf: &mut sdf::SdfProvider, pause: &impl AsyncFn()) {
-    let t0 = bevy::platform::time::Instant::now();
     let lights = solver::static_lights(&scene.direct_ids, sdf.mesh_mats.len());
     if let Some(f) = &mut sdf.fields {
-        f.fill_first(&lights, sdf.geometry, pause).await;
-        println!("clipmap: first fill {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+        f.prepare(&lights, pause).await;
     }
 }
 

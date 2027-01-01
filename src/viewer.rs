@@ -266,7 +266,7 @@ impl ViewPasses {
         let ov_layout = layout(
             device,
             "overlay group1",
-            &[storage_tex_entry(0, OUT_FORMAT), storage_entry(1, true), storage_entry(2, true), uniform_entry(3), storage_entry(4, true)],
+            &[storage_tex_entry(0, OUT_FORMAT), storage_entry(1, true), storage_entry(2, true), uniform_entry(3)],
         );
         // the viewer reads the mover probes (solver passes keep the identity stub)
         let p = prelude.clone();
@@ -443,7 +443,7 @@ impl ViewPasses {
         // probe-age overlay: mover probes update every frame while movers are on and the cascades aren't frozen
         self.mover_age = if f.freeze || !f.movers { (self.mover_age + 1).min(1023) } else { 0 };
         let heat = f.probe_age as u32;
-        let ou = OvUniform { n: self.mover_n, mover: 1, _p: [self.mover_age | 1 << 10, heat], col: [c[0], c[1], c[2], f.overlay_size + 1.0] };
+        let ou = OvUniform { n: self.mover_n, mover: 1, _p: [self.mover_age, heat], col: [c[0], c[1], c[2], f.overlay_size + 1.0] };
         uploads.write_buffer(&self.ov_mover_u, 0, bytemuck::bytes_of(&ou));
         for u in &self.ov_uniforms {
             uploads.write_buffer(u, 12, bytemuck::bytes_of(&heat)); // OvUniform._p[1]
@@ -625,7 +625,7 @@ impl ViewPasses {
                     device,
                     "overlay",
                     &self.ov_layout,
-                    &[wgpu::BindingResource::TextureView(view), hdr.as_entire_binding(), solver.pn_buf.as_entire_binding(), u.as_entire_binding(), solver.age.as_entire_binding()],
+                    &[wgpu::BindingResource::TextureView(view), hdr.as_entire_binding(), solver.pn_buf.as_entire_binding(), u.as_entire_binding()],
                 )
             })
             .collect();
@@ -638,7 +638,6 @@ impl ViewPasses {
                 hdr.as_entire_binding(),
                 solver.movers.link.as_entire_binding(),
                 self.ov_mover_u.as_entire_binding(),
-                solver.age.as_entire_binding(),
             ],
         );
         if let Some(r) = &mut self.reference {
@@ -905,7 +904,7 @@ pub struct Controls {
     pub clip_mb: Option<f32>,
     /// direct-light shadow quality (setting shadowQuality: SHADOW_QUALITY's, or a grid stride): (stride, weak share, points, lights)
     pub shadow_q: (u32, f32, u32, u32),
-    /// probes are marked as they are read and as they change, and those run first (lod.rs)
+    /// probes are marked as they are read and as they change, and those run first (schedule.rs)
     pub lod_vis: bool,
     pub movers: bool,
     pub mover_contact: f32,
@@ -2000,7 +1999,6 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     };
     let mut f = shared.0.lock().unwrap();
     f.bench = match &bench { None => 0, Some(b) if b.measuring => 2, Some(_) => 1 };
-    f.budget_off = bench.as_ref().is_some_and(|b| *BUDGET_AB > 0 && (b.laps / 2) % 2 == 1);
     f.time_ms = time_ms;
     // (the reference paces itself by its own)
     f.timed = c.hud || cfg.headless || c.view != 0 || crate::perf::TIMED.load(std::sync::atomic::Ordering::Relaxed);
@@ -2487,10 +2485,6 @@ const WARM_MS: f64 = 1000.0;
 /// warm-up also waits for this many timed GPU frames; the measured run repeats the path until MIN_FRAMES
 const WARM_FRAMES: u32 = 10;
 const MIN_FRAMES: usize = 60;
-/// BUDGET_AB=<laps>: an in-process A/B of the move budget (render.rs): the path's laps alternate in pairs (there and
-/// back) between budgeted and all-at-once, for at least that many laps; each frame logs its side as the CPU section
-/// "ab budget off" (1: all at once)
-pub static BUDGET_AB: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| std::env::var("BUDGET_AB").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
 /// updates after the path before the summary
 const DRAIN_UPDATES: u32 = 8;
 
@@ -2626,7 +2620,7 @@ fn bench_frame(
     drop(p);
     if run >= total * (b.laps + 1) as f64 {
         b.laps += 1;
-        if measured >= MIN_FRAMES && b.laps >= *BUDGET_AB {
+        if measured >= MIN_FRAMES {
             b.measuring = false;
             b.drain = Some(0);
             return;

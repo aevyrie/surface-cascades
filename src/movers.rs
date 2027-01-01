@@ -39,10 +39,8 @@ use crate::snapper::{place_level, Grid, Level};
 pub const MAXM: usize = 8;
 /// mover cascade levels (the top one merges into the world level above it)
 pub const MAXL: usize = 4;
-/// slowest LOD update period of a mover level: every 2^MAX_LOD frames (the world's longest period, lod.rs)
+/// slowest LOD update period of a mover level: every 2^MAX_LOD frames (the world's longest period, schedule.rs)
 const MAX_LOD: u32 = 5;
-/// log2 of how much slower a mover nothing reads updates
-const UNREAD: i32 = 3;
 
 /// The texels of mover_common.wgsl `mv_due` in blocks of whole workgroups, `count` of them, `wide` workgroups each: `at`
 /// the first block's texel (over all levels), `step` from one block to the next.
@@ -295,9 +293,6 @@ pub struct MoverGpu {
     poses: Vec<fn(&SceneTime) -> Pose>,
     /// per mover: local bounding sphere (centre, radius) of its probes
     spheres: Vec<(Vec3, f32)>,
-    /// per mover: the LOD frames its probes were last read for a pixel and at a hit (apply_marks), and the newest stamp
-    read: Vec<[u32; 2]>,
-    newest: u32,
     /// per mover: the finest level whose radiance is current (the levels below it are not traced)
     fine: Vec<i32>,
     /// per mover: the levels below this one are being brought in, for so many frames more
@@ -382,8 +377,6 @@ impl MoverGpu {
             m_all,
             uni,
             poses: mi.poses.clone(),
-            read: vec![[0; 2]; spheres.len()],
-            newest: 0,
             tex_n,
             due: 0,
             most: 0,
@@ -479,17 +472,8 @@ impl MoverGpu {
         uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
     }
 
-    /// Fold in the read-back stamps (common.wgsl mv_mark_at: per mover the last LOD frames its probes were read for a
-    /// pixel and at a hit); `newest`: the newest stamp read back.
-    pub fn apply_marks(&mut self, marks: &[u32], newest: u32) {
-        self.newest = newest;
-        for (r, m) in self.read.iter_mut().zip(marks.chunks(2)) {
-            *r = [r[0].max(m[0]), r[1].max(m[1])];
-        }
-    }
-
     /// How often each mover's probes update (call every frame, after `prepare`).
-    /// Camera-relative LOD as the world's (lod.rs): `lod_r` is the distance where the world's level-0 spacing `s0`
+    /// Camera-relative LOD as the world's (schedule.rs): `lod_r` is the distance where the world's level-0 spacing `s0`
     /// projects to lodPx pixels (None: LOD off), so a mover's level-0 spacing s does at R = lod_r · s / s0. At a
     /// distance d from its bounding sphere the world serves a pixel from level L = ceil(log2(d / R)) (info.x = L, at
     /// most MAX_LOD). The mover is read at its level min(L, top) (mover_common.wgsl mv_lv): the levels below it are
@@ -497,9 +481,7 @@ impl MoverGpu {
     /// whose read level drops below the finest level it kept current (none on its first frame, or after a switch of the
     /// lights) updates the levels in between at once, without history, for as many frames as levels, each reading the one
     /// above of the frame before (info.w: the finest level current; 0: none to bring in).
-    /// z: 0 where pixels read the mover's probes within HOLD frames, 1 where only ray hits did, UNREAD where nothing
-    /// did (a mover behind a wall stays near current, for when it comes into view); then as much more for all of them
-    /// as keeps the texels traced per frame within `budget`, however many movers there are.
+    /// z, the same for all: as much as keeps the texels traced per frame within `budget`, however many movers there are.
     pub fn schedule(&mut self, uploads: &mut crate::gpu_util::Uploads, eye: Vec3, lod: Option<(f32, f32)>, budget: u64) {
         (self.due, self.most) = (0, 0);
         if !self.active {
@@ -518,19 +500,13 @@ impl MoverGpu {
                 ((d.length() - r).max(0.0) / range).log2().ceil().clamp(0.0, MAX_LOD as f32) as i32
             });
             let read = l.min(top);
-            let is_read = |s: u32| self.newest == 0 || s + crate::lod::HOLD > self.newest;
-            let z = match self.read[i] {
-                [px, _] if is_read(px) => 0,
-                [_, hit] if is_read(hit) => 1,
-                _ => UNREAD,
-            };
             if read < self.fine[i] {
                 self.bring[i] = (self.fine[i], self.fine[i].min(top + 1) - read);
             }
             self.fine[i] = read;
             let bring = if self.bring[i].1 > 0 { self.bring[i].0 } else { 0 };
             self.bring[i].1 -= (self.bring[i].1 > 0) as i32;
-            self.uni.info[i] = [l, self.uni.info[i][1], z, bring];
+            self.uni.info[i] = [l, self.uni.info[i][1], 0, bring];
             if self.uni.info[i][1] == 0 {
                 continue;
             }
@@ -539,14 +515,14 @@ impl MoverGpu {
                 if j < bring {
                     now.push((i, j as usize));
                 } else {
-                    texels.push((j.max(l) + z, i, j as usize));
+                    texels.push((j.max(l), i, j as usize));
                 }
             }
         }
         let total = |z: i32| texels.iter().map(|&(e, i, j)| self.tex_n[i][j] >> (e + z)).sum::<u64>();
         let z = (0..MAX_LOD as i32).find(|&z| total(z) <= budget).unwrap_or(MAX_LOD as i32);
         for info in &mut self.uni.info[..self.spheres.len()] {
-            info[2] += z;
+            info[2] = z;
         }
         self.due = now.iter().map(|&(i, j)| self.tex_n[i][j]).sum::<u64>() + total(z);
         self.uni.c[0] = self.uni.c[0].wrapping_add(1);

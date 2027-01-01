@@ -1,8 +1,8 @@
-// The composite with the corners' records (setting `sharp`), after fields.wgsl and clip_composite.wgsl: entry points sharp
-// and sharp_movers do what main and movers do there. Beside its voxels a slot then holds its corners' record (sharp.rs has
-// the same on the CPU, and why): per block of 2^3 voxel cells, which planes the surface near it lies in and which of the
-// regions they cut it into are solid. They come from the listed instances' triangles: one lane finds those near the brick,
-// then each lane makes one block's record.
+// The corners' records (setting `sharp`) of the clipmap's bricks, after clip_fill.wgsl (the static ones) or clip_composite.wgsl
+// (the movers'), whose jobs, lists of instances and voxels it reads. Beside its voxels a slot then holds its corners' record
+// (sharp.rs has the same on the CPU, and why): per block of 2^3 voxel cells, which planes the surface near it lies in and
+// which of the regions they cut it into are solid. They come from the listed instances' triangles: one lane finds those
+// near the brick, then each lane makes one block's record.
 @group(1) @binding(5) var<storage, read> geo: array<vec4u>;   // the fields' triangles: sharp.rs Faces
 @group(1) @binding(6) var recs: texture_storage_2d<rgba32uint, write>;   // sdf_clip.wgsl sdf_rec
 const SH_THIN: f32 = .0625;     // sharp.rs THIN, SAME, SLACK
@@ -24,8 +24,8 @@ var<workgroup> w_ids: array<u32, 64>;
 // the triangles of the job's instances near its brick, whose centre is ctr
 fn gather(job: Job, ctr: vec3f, h: f32) {
   var nt = 0u; var np = 0u; let half = (4. + REC_REACH) * h;
-  for (var k = 0; k < job.b.z; k++) {
-    let c = c_list[job.b.y + k]; if (c < 0) { continue; }
+  for (var k = 0; k < list_n(job); k++) {
+    let c = list_at(job, k); if (c < 0) { continue; }
     let o = su.f_off.x + 4 * c; let r0 = f_data[o]; let r1 = f_data[o + 1]; let r2 = f_data[o + 2];
     let qc = vec3f(dot(r0.xyz, ctr) + r0.w, dot(r1.xyz, ctr) + r1.w, dot(r2.xyz, ctr) + r2.w);
     let e = vec3f(dot(abs(r0.xyz), vec3f(half)), dot(abs(r1.xyz), vec3f(half)), dot(abs(r2.xyz), vec3f(half)));
@@ -132,8 +132,8 @@ fn record(job: Job, bl: vec3i, ctr: vec3f, h: f32, cap: f32) -> u32 {
   // farther from everything than a lookup asks for it
   if (abs(dm) > 5. * h) { return 3u; }
   let near = (REC_REACH + 1.8) * h;
-  for (var k = 0; k < job.b.z; k++) {
-    let c = c_list[job.b.y + k];
+  for (var k = 0; k < list_n(job); k++) {
+    let c = list_at(job, k);
     if (c < 0) { var m: f32; if (bone_d(-1 - c, ctr + mid, &m) < near) { return 4u; } }
   }
   for (var i = 0u; i < w_np; i++) { area[i] = 0.; }
@@ -186,8 +186,8 @@ fn record(job: Job, bl: vec3i, ctr: vec3f, h: f32, cap: f32) -> u32 {
   if (solid > 0xffffu) { return 5u; }
   // deep inside an instance whose faces are all farther
   if (dm < -h) {
-    for (var k = 0; k < job.b.z; k++) {
-      let c = c_list[job.b.y + k]; if (c < 0) { continue; }
+    for (var k = 0; k < list_n(job); k++) {
+      let c = list_at(job, k); if (c < 0) { continue; }
       var here = false;
       for (var t = 0u; t < w_nt; t++) {
         if (w_tri[3u * t + 1u].w != f32(k)) { continue; }
@@ -270,7 +270,7 @@ fn put_record(s: u32, li: u32) {
 fn brick(job: Job, li: u32, s: u32) {
   let L = cu.lv[job.a.w]; let h = L.x; let cap = L.y; let ctr = (vec3f(job.a.xyz * 8) + 4.5) * h;
   for (var i = i32(li); i < 729; i += 64) { w_vox[i] = voxel(job, vec3i(i % 9, (i / 9) % 9, i / 81), h, cap); }
-  if (li == 0u) { gather(job, ctr, h); }
+  if (li == 0u) { if (list_make(job, h, cap)) { gather(job, ctr, h); } else { w_full = 1u; } }
   workgroupBarrier();
   let code = record(job, vec3i(vec3u(li & 3u, (li >> 2u) & 3u, li >> 4u)), ctr, h, cap);
   w_code[li] = code;
@@ -279,31 +279,4 @@ fn brick(job: Job, li: u32, s: u32) {
   if (li == 0u) { palette(h); }
   workgroupBarrier();
   put_record(s, li);
-}
-
-@compute @workgroup_size(64)
-fn sharp(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
-  let j = wid.x + 65535u * wid.y;
-  if (j >= cu.pool.z) { return; }
-  let job = jobs[cu.pool.w + j];
-  brick(job, li, u32(job.b.x));
-  let base = (j / STAGE_LANES) * 81u * STAGE_ROW + (j % STAGE_LANES) * 5u;
-  // 81 rows of 5 words: texels 2w, 2w + 1 (w < 4), texel 8 alone
-  for (var i = li; i < 405u; i += 64u) {
-    let row = i / 5u; let w = i % 5u; let t = 9u * row + 2u * w;
-    var v = w_vox[t];
-    if (w < 4u) { v |= w_vox[t + 1u] << 16u; }
-    stage[base + row * STAGE_ROW + w] = v;
-  }
-}
-
-@compute @workgroup_size(64)
-fn sharp_movers(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
-  let job = jobs[cu.pool.w + wid.x];
-  brick(job, li, u32(su.clip.z) + u32(job.b.x));
-  let s = job.b.x; let o = 9 * vec3i(s % MV_XY, (s / MV_XY) % MV_XY, s / (MV_XY * MV_XY));
-  for (var i = i32(li); i < 729; i += 64) {
-    let v = w_vox[i];
-    textureStore(mv_pool, o + vec3i(i % 9, (i / 9) % 9, i / 81), vec4f(f32(v & 255u), f32(v >> 8u), 0., 0.) / 255.);
-  }
 }

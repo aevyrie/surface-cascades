@@ -466,11 +466,13 @@ takes a hit's radiance from that tile and a miss's from the probe's merged radia
 
 The two run on different terms. A probe integrates in the frame any of its slices changes (the GPU queues it as the
 slice runs), so light from beyond start is never late. Its rays are traced only to keep the hits current: near fields
-take at most a quarter of the frame's fixed work (`lod.rs` NEAR_SHARE; at high 512 of them), whatever the scene. New probes come first, in the frame they
-enter, and are the only ones traced beyond that number. Then come the probes whose near field is out of date, because
-their radiance changed since its last trace (known to the CPU from the change marks it reads back, a few frames late)
-or because a moving object reached it: each is due 4 frames after its last trace at the earliest. The rest refresh at 8
-times their level's period (2ⁱ frames, at least 4). When more are due than fit, those overdue by the most of their own
+take at most a quarter of the frame's fixed work (`schedule.wgsl` NEAR_SHARE; at high 512 of them), whatever the scene. A new probe's traces with its first update,
+as part of that update's work. The quarter is for the probes whose near field is out of date, because
+their light or that around them changed since its last trace or because a moving object reached it: each is due 4 frames
+after its last trace at the earliest, and the rest do not trace. A probe's light changed when one of its slices did, or
+when its near field's hits changed what it integrates to (by the same limit). Each such mark goes
+on to the changed probe's parents, a level a frame, and to every coarse probe that shares one
+with it: the probes whose near fields read it. When more are due than fit, those overdue by the most of their own
 periods go first and the others wait.
 
 ## Small glowing solids
@@ -501,7 +503,7 @@ sum to 1, so neither a probe nor a pixel drops it at once.
 
 When something moves, the probes update the texels whose rays can meet it (Moving objects). An emitter's light also goes to texels whose
 rays miss it: where an object that holds one moves, the texels within one of its directions update as well, and where any object
-moves between a probe and an emitter that stands still, those around the emitter's direction (`lod.rs` `mark_moved`).
+moves between a probe and an emitter that stands still, those around the emitter's direction (`schedule.wgsl` `reach`).
 
 - **E14, small glowing solids.** Their light at the probes is as blurred in direction as the texels, and a shadow of theirs beyond the
   near field as wide as the probes' spacing. A reflection beyond the cone's interval shows them two texels wide. Behind an emitter on a moving object that itself
@@ -594,91 +596,65 @@ update said.
 
 ## Scheduling and time
 
-A level of spacing s₀·2ᴸ (in any ring stack) is active within camera range R·2ᴸ (`lod.rs`). R is where the level-0
+A level of spacing s₀·2ᴸ (in any ring stack) is active within camera range R·2ᴸ (`schedule.wgsl`). R is where the level-0
 spacing s₀ projects to `lodPx` pixels (6): R = s₀·H / (lodPx · 2·tan(fov/2)), so each level covers the same
 screen footprint at any scene scale or resolution.
 
-The active probes update by a sweep over directions, all at one pace but the probes of a stack's two finest levels that
-nothing visible reads (mostly those out of view), which take part in one sweep of four, two cells of every 2³ in each: the 16
-directions of a level-0 map one after the other, and for each the texels inside it of every active probe, an entry after
-the entry it merges into (4ⁱ texels of a level-i probe: the maps are taken along a Z curve, so a level-0 direction is a
-block of every map). A texel then merges parents of the same step: what a coarse ray finds reaches level 0 within one
-sixteenth of a sweep, and a bounce passes in about half a sweep, whatever the number of levels. Probes next to each other
+The active probes update by a sweep of 16 steps, all at one pace but the probes of a stack's two finest levels that
+nothing visible reads (mostly those out of view), which take part in one sweep of four, two cells of every 2³ in each. A
+step traces one texel of every 4 × 4 block of every active probe's map (4ⁱ texels of a level-i probe), an entry after
+the entry it merges into. The maps are taken along a Z curve, so a block is one direction of the map two levels finer, and the 1 in 16
+is that, not a setting: at every level a step looks once into each part of what the probe sees that the level two below tells apart. At
+level 0 a step is one of its 16 directions. So a step finds most of what changed, and what it finds runs next, whole. Probes next to each other
 are refreshed in the same directions within a few frames, so they hardly differ in age. A probe that comes to be read
 updates whole, ahead of the sweep. A frame runs at most 4
-directions; where its work holds less, it stops at a probe, and the next frame goes on from there.
+steps; where its work holds less, it stops at a probe, and the next frame goes on from there.
 
-What changed runs ahead of the sweep, in slices of a probe's directions: at most 64 each, at least 2ⁱ slices per
+What was found to have changed runs in slices of a probe's directions: at most 64 each, at least 2ⁱ slices per
 level-i probe.
 A slice whose luminance changed (by more than 0.2% of its own or of
 its probe's mean slice, in one update or by drift since it last changed), or that read probes changed since its
-previous update (a fresh probe counts as changed for its readers), is refreshed within a 4-frame deadline, whether or not a visible pixel reads it (bounce light
-building through probes no pixel reads reaches the ones that are read), the rest by the sweep. The GPU
-decides this as the slice runs: it queues the slice in the wake list of the frame its deadline slot comes up, and
-that frame runs the list with the slice's level (indirect dispatches sized on the GPU), so a change is taken up
-without a readback, and a still scene queues nothing. A moving object updates what it reaches in
-the frame it moves: per mover that moved, a sphere holding it at both poses (its bounding sphere grown by how far
-any of its points moved) marks the texels of every active probe (but the finest levels' unread ones) whose thin ray passes through it within the ray's
-interval (tested exactly, after cone tests per slice and per run of 8 texels), and makes the near field of a probe
-whose interval start encloses part of it out of date. The seams a texel traces at its interval's ends are a probe spacing long; an
-object there reaches the texel through the change rule, as a parent's change does. Where their slice is not due, the marked texels update in runs of 8 (a list of their own,
-dispatched with their level), and a run counts as changed against the same limit as a slice. A changed run queues
-its slice in the wake list as a changed slice does, so the texels the object reached trace again within the 4-frame
+previous update (a fresh probe counts as changed for its readers), is refreshed again, whether or not a visible pixel reads it (bounce light
+building through probes no pixel reads reaches the ones that are read). Of a slice the sweep traced some texels of, their change counts as the slice's. The GPU
+decides this as the slice runs: it queues the slice in the list of the frame its deadline slot comes up, and a still scene queues nothing. A waiting slice has a size: the change it still has to follow, relative to
+its light, by doublings from the 0.2 % on. For a slice traced in part that is the change found; for one traced whole, what
+it may move by in the next 4 frames at the pace it changed since its last update. A list runs the largest first and of one size those of probes a pixel
+reads; of the last size that fits only in part each run (rings.rs `runs`) gets the same part; what the frame has no room for goes on to the list 4 frames ahead, where it waits with what is found until then. A moving object updates what it reaches in
+the frame it moves: its bounds at the last frame's pose and at this one's mark the runs of 8 texels of every active probe (but the finest levels' unread ones) with a
+ray that passes through them within its interval (tested exactly, after a cone test per run), and make the near field of a probe
+whose interval start encloses part of them out of date. The cells around each pose are looked up in blocks of 4³, so the cost follows what the object reaches. The seams a texel traces at its interval's ends are a probe spacing long; an
+object there reaches the texel through the change rule, as a parent's change does. The marked runs wait in their slice's place in this frame's list, before every found change, and
+update without the rest of the slice; a run counts as changed against the same limit as a slice. A changed run queues
+its slice as a changed slice does, so the texels the object reached trace again within the 4-frame
 deadline, their hits shaded by the irradiance the move has fed since: the object's light arrives in their second
 bounce with no pass of its own. The probes that merge those, and read them at their hits, follow by the change rule. A
 slice updates at its deadline and by the sweep only: its
 trace is deterministic, so refreshing unchanged inputs would repeat its last result.
 
 The probe updates do a fixed amount of work per frame, counted in cascade texels (`giQuality`: 2^17 at high, 3·2^15 at medium, 2^16 at low), whatever the scene, the
-camera or the time a frame takes; a near field counts as its 64 rays. Every kind of update is taken from it, in
-this order, and every kind can be cut to what is left:
-- Probes in cells that entered a window, up to the 5/8 of the frame that moving objects leave, their near fields included, whole probes, coarse levels first: a finer level's
-  run once no coarser one waits, since they merge what those find. Until its first update a probe is none to the lookups (or shows the
-  start light it came with) and to the merges (cascade.wgsl `has_light`), and nothing else updates it or reruns the probes that merge it.
-- The other coarse probes' near fields, up to a quarter of the frame (Coarse probes' near fields); the shares below are of
-  what they leave.
-- The texels a moving object reaches, up to 3/8 of the frame. They run by direction range, the same 8 directions of
-  every probe on the same frame, in turn (a range larger than the share in parts, its probes in the order of their
-  cells' phases): over their share, the time until an object's texels follow it grows.
-- Probes needed again, probes newly in LOD range (they hold older light) and probes whose parents changed, coarse levels
-  first, since the finer merge what these find, as many whole probes
-  as fit beside the wake lists, which leave them half of their common share; the rest wait for the next frames.
-- The slices queued in the wake lists: each entry as many as its last wake list read
-  back held; when they don't all fit, the entries share what is left in proportion to that, so a bounce building up
-  moves through the coarse levels' far field as fast as through the fine levels.
-- The sweeps, which keep three quarters of what the moving objects leave from the two kinds before them: one over the probes that
-  something visible reads (a pixel, or a hit of a probe a pixel reads, and their merge parents), and one over the others. Of that part the read ones get two
-  thirds as far as they can use it (all their directions in 4 frames), or their part of all the probes' texels if that is more: they are few beside what the rings hold all round the
-  camera, so what is on the screen follows the light within about a second even at `giQuality` low and 15 frames a second. They pass the
-  waiting probes too, so waiting never stops a probe's light: while light builds up everywhere, a sweep over all of them
-  brings it further per texel than running the slices that changed last again and again. The less of the frame it gets,
-  the more frames it takes, for every level alike.
+camera or the time a frame takes; a near field counts as its 64 rays. Every kind of update is taken from it, and every kind can be cut to what is left:
+- The coarse probes' near fields that are due, up to a quarter of the frame (Coarse probes' near fields). The halves below are of what they leave.
+- The sweeps get half, as far as they can use it (all their directions in 4 frames): they find what changed.
+- What follows changes gets the other half: the probes of new cells, and the slices that wait. Whatever one half doesn't use goes to the other.
+- New cells' probes run whole, their near fields included, and have half of that half, or what the waiting slices leave. Those that something visible
+  reads go before the others, and of each the coarse levels first: a finer level's run once no coarser one waits, since they merge what those find
+  (a probe's read mark goes on to its parents, so those are among the read ones). One runs at least. Until its first update a probe is none to the lookups (or shows the
+  start light it came with) and to the merges (cascade.wgsl `has_light`), and nothing else updates it.
+- The waiting slices are those found changed, those a moving object reaches, which come before all others, and all slices of a probe whose links changed, whose
+  parent started after it, or that something reads again after the sweeps passed it by.
+- Of the sweeps' work two
+  thirds go to the one over the probes that
+  something visible reads (a pixel, or a hit of a probe a pixel reads, and their merge parents), as far as it can use them, or those probes' part of all the texels if that is more, and the rest to the one over the others: the read ones are few beside what the rings hold all round the
+  camera, so what is on the screen follows the light soon even at `giQuality` low. They pass the
+  waiting probes too, so waiting never stops a probe's light.
 
-The lists are made off the frame, by one job at a time on a thread of its own (`probe_job.rs`). On the web that is a worker
-(`Runner`, crew.rs, `probe_wire.rs`), which holds the schedule and the entries' data from the scene's start on: orders go to it and
-batches come back as bytes. If it is lost before its first batch the page does the jobs itself; later, when only it had the state,
-the page loads the scene again and goes on without workers. The page does its own part of the jobs, the rings' and without a worker these too, in slices:
-half of what a frame's other work leaves of the display's period, or if more a tenth of the frame, and a fifth where that
-costs no refresh, always 1 to 4 ms; until the rings first reach a camera they take all a frame leaves but 3 ms, up to
-half the period). A job takes in what happened since the last: probes the rings placed, contribution marks read back, every
-pose the moving objects went through, the camera. It gives back a batch: the rings' buffer writes, and the lists of the
-next frames, as many as the last job took frames, but no more than take it as long as its other work, a worker's way there and back included (and at most 8). A frame runs the next list and never waits for a job; when
-the lists run out before the next batch is there, they run again, so light goes on settling and probes near a moving
-object go on following it, and the wake lists, which the GPU fills, run every frame either way. Being late is safe:
-- On the web a batch's buffer writes upload over the frames before it is applied, in each at most 28 KB per ms of the
-  display's period (470 KB at 60 Hz). Once the lists before it have run, the next job starts while it uploads.
-- A batch is applied whole, once the lists before it have run, so no list names a slot that has since changed hands.
-- A cell new in the index holds no light, or its start light, from the frame the index takes it in until its probe's first update, so no lookup reads
-  the light its slot held before (ring_reset.wgsl).
-- A list counts as run in the first frame it could run in. What changes between then and its real frame is newer than
-  it and is taken up again.
-- The selection boxes, the active sets' camera and the windows change with the batch, so lookups read only probes that
-  its lists keep current; a far jump of the camera shows the coarser levels until then.
-Scripted captures and tests wait for a batch each frame, made of what that frame sees, so they are the same on any
-machine; the live viewer, benchmarks and timing runs do not.
+The GPU chooses them itself, each frame, from the slots, links, marks and changes as it has them (`schedule.wgsl`, `schedule.rs`); nothing is read
+back, and the CPU gives it only the camera, the poses of what moved and the frame's work. Per level it keeps a bit per probe for each
+kind of update and the number of bits per node of 1024 probes; one thread shares the work out from those numbers and finds by them
+the probes where a sweep starts and ends; then a thread per 32 probes writes the lists. The dispatches of the cascades, the near fields and
+the irradiance take their sizes from those lists. The frame that is the first, or in which the bounce or the lights are switched, updates every probe instead.
 
-Work left after the sweep raises the wake lists' limits, so queued slices are cut only under load; a cut slice
-waits for its next change or the sweep. All of a frame's updates, of every level entry, run as
+All of a frame's updates, of every level entry, run as
 one range of workgroups through five kernels, because a pass lasts until its slowest ray is done: one pass over all levels
 takes little longer than one over the longest rays. Only the sum over a texel's parents needs the levels in order, so
 - the trace runs on the whole range: each texel's interval, and which of its seams need a march (most end inside the empty
@@ -695,9 +671,8 @@ takes little longer than one over the longest rays. Only the sum over a texel's 
 - the merge runs in dependency waves, top-down, a run after those it merges into (rings.rs `runs`: each level of all stacks together, but
   the stacks' tops, which merge into each other, one by one): it adds the parents' texels to
   the texel's own, blends into the history and accounts the slices' changes, with no field reads.
-A slice both in the work list and in a wake list runs once, from the work list if its cell is new. A full update runs in chunks of 2^19
-texels, each through the five kernels, parents' texels first. A wake list's length is known on the GPU alone; its
-workgroups are dispatched for the most it may run, and those past its end stop at once. Bounces arrive one per frame.
+A full update runs in chunks of 2^19
+texels, each through the five kernels, parents' texels first. Bounces arrive one per frame.
 
 - **E7, temporal lag.** After a change, stale probes delay convergence. The step response is
   measured with `--ghost` and `tools/converge.py`.

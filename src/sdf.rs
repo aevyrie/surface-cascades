@@ -511,7 +511,7 @@ impl ClipPlan {
                 bodies,
                 meshes,
                 faces: Default::default(),
-                first: None,
+                light: vec![],
             }),
             mover_sdfs,
             voxel: Some(h0),

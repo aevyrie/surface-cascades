@@ -8,8 +8,8 @@
 // mover comes within the cap. Either word is CLIP_UNFILLED where the brick has no slot yet (not filled since it
 // entered the window, or evicted: the brick cache, clipmap.rs): every reader then takes the next coarser level at
 // that point (clip_fill), whose window holds it too. Slots hold 9³ voxels (the brick and its neighbours' first layer)
-// in the brick pool (binding 5, RG8Unorm: r the distance clamped to ±su.clip.w voxels, 0 at 128/255; g the material
-// id + 1, 0 for none), so a point's trilinear read stays in its slot: one page read and one filtered read per sample.
+// in the brick pool (binding 5, RGBA8Unorm, 9 × 9 × 5 texels: r the distance clamped to ±su.clip.w voxels, 0 at 128/255,
+// and g the material id + 1, 0 for none, of layers 0 to 4; b and a the same of layers 4 to 8: clip_vol), so a point's trilinear read stays in its slot: one page read and one filtered read per sample.
 // The movers' pool (binding 13, RGBA8Unorm, of which r and g are used) holds the same per slot.
 // Empty static bricks: the distance is 1-Lipschitz, so at p it is at least |d_c| - |p - c| with d_c's sign, and no
 // voxel of theirs comes within the band, so no point within the band less half a voxel diagonal. Without a mover
@@ -43,7 +43,16 @@ fn clip_dc(e: u32) -> f32 { return unpack2x16float(e & 0xffffu).x; }
 // the pool texel of slot's voxel (0..8)³ corner: 64 × 64 slots per layer (clipmap.rs POOL_XY)
 fn clip_slot(e: u32) -> vec3f {
   let slot = e & ~CLIP_LIGHT;
-  return vec3f(f32(slot & 63u), f32((slot >> 6u) & 63u), f32(slot >> 12u)) * 9.;
+  return vec3f(f32(slot & 63u), f32((slot >> 6u) & 63u), f32(slot >> 12u)) * vec3f(9., 9., 5.);
+}
+// the filtered distance channel of slot e at l (0 ..= 8 per axis), and its voxel v's channels (distance, id)
+fn clip_vol(e: u32, l: vec3f) -> f32 {
+  let up = l.z > 4.; let t = textureSampleLevel(sdf_vol, sdf_samp, (clip_slot(e) + vec3f(l.xy, select(l.z, l.z - 4., up)) + .5) * su.clip_pool.xyz, 0.);
+  return select(t.r, t.b, up);
+}
+fn clip_tex(e: u32, v: vec3i) -> vec2f {
+  let up = v.z > 4; let t = textureLoad(sdf_vol, vec3i(clip_slot(e)) + vec3i(v.xy, select(v.z, v.z - 4, up)), 0);
+  return select(t.rg, t.ba, up);
 }
 // the same in the movers' pool (clip_movers.rs)
 const MV_XY: u32 = 32u;
@@ -155,7 +164,7 @@ fn clip_dh_a(p: vec3f, a: ClipAt, h: ptr<function, f32>) -> f32 {
     return select(-r, r, dc > 0.);
   }
   if (dn >= su.clip.w * c.x) { return sg * dn; }
-  return clip_rec(clip_dec(textureSampleLevel(sdf_vol, sdf_samp, (clip_slot(e) + a.l + .5) * su.clip_pool.xyz, 0.).r, c.x), e & ~CLIP_LIGHT, a.l, c.x);
+  return clip_rec(clip_dec(clip_vol(e, a.l), c.x), e & ~CLIP_LIGHT, a.l, c.x);
 }
 // The stretch (t0, t1) of the ray o + r t over which level L (clip_level at t, -1: none) stays the finest window
 // holding the points: inside L's window shrunk by e and outside L - 1's grown by e (e: .05 of that level's voxel, far
@@ -191,7 +200,7 @@ fn clip_vox(lv: i32, c: vec3i) -> vec2f {
   let b = c >> vec3u(3u); let e = clip_page(lv, b, 0);
   if (e == CLIP_UNFILLED) { return vec2f(1e9, -1.); }
   if (e >= CLIP_NO_SLOT) { return vec2f(clip_dc(e), -1.); }
-  let v = textureLoad(sdf_vol, vec3i(clip_slot(e)) + c - b * 8, 0).rg;
+  let v = clip_tex(e, c - b * 8);
   return vec2f(clip_dec(v.x, su.clip_lv[lv].x), clip_dec_id(v.y));
 }
 // material id: of the 8 voxels around p (level lv), the one closest to a surface. They all lie in the slot of the
@@ -203,10 +212,10 @@ fn clip_id(p: vec3f, lv: i32) -> f32 {
 // clip_id given where p is read
 fn clip_id_a(a: ClipAt) -> f32 {
   if (a.e >= CLIP_NO_SLOT) { return 0.; }
-  let o = vec3i(clip_slot(a.e)) + (a.c & vec3i(7));
+  let o = a.c & vec3i(7);
   var best = 1e9; var id = 0.;
   for (var j = 0; j < 8; j++) {
-    let v = textureLoad(sdf_vol, o + vec3i(j & 1, (j >> 1) & 1, j >> 2), 0).rg;
+    let v = clip_tex(a.e, o + vec3i(j & 1, (j >> 1) & 1, j >> 2));
     let r = vec2f(abs(v.x * 255. - 128.), clip_dec_id(v.y));
     if (r.y >= 0. && r.x < best) { best = r.x; id = r.y; }
   }

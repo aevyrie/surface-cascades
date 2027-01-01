@@ -2,7 +2,7 @@
 // when pixels read level i directly (outside level i-1's range) the missing [0, start_i) matters. For every listed
 // probe of level >= 1: trace [0, start) in RN x RN octahedral directions and store alpha 1 for a hit, whose radiance
 // hit_shade.wgsl adds; a miss stores alpha 0. The radiance starts as the emitters' (hit.wgsl emit_texel). The probe's integration (near_irr.wgsl) takes a miss from its merged radiance as that stands
-// then, so light from beyond start needs no rays when it changes. Which probes trace: lod.rs NEAR_TRACES.
+// then, so light from beyond start needs no rays when it changes. Which probes trace: schedule.wgsl.
 const RN: u32 = 8u;
 // offset, count, near base (first global probe of level 1)
 struct NearU { list: vec4u }
