@@ -24,14 +24,13 @@ mod job;
 mod loader;
 mod light;
 mod lights;
-mod lod;
 mod perf;
 mod place;
 mod raster;
-mod ray8;
 mod reference;
 mod render;
 mod scenes;
+mod schedule;
 mod sdf;
 mod shaders;
 #[allow(dead_code)]

@@ -2,7 +2,7 @@
 // its near-field tile (near_field.wgsl, RN x RN directions) where a ray hit, and where none did the mean of the r/RN x
 // r/RN texels of its merged radiance in that direction, plus the emitters' (hit.wgsl emit_texel). The words w of 2..4 hold the cosine irradiance of the
 // merged radiance alone, at its own resolution. A coarse probe integrates in every frame its merged radiance changes or its
-// near field traces: from lod.rs's list, or from this frame's wake list (cascade.wgsl), whose count is in the list
+// near field traces: the schedule lists it (schedule.wgsl, cascade.wgsl integrate), with the count in the list's
 // buffer itself at near.y - 1.
 // Invocation li reads tile cell li and the merged texels inside it; the first five then sum one output each.
 const RN: i32 = 8;
@@ -60,6 +60,12 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   else {
     let em = clamp(select(vec3f(0.), M.rgb * PI / M.w, M.w > 0.), vec3f(0.), vec3f(65504.))[li - 2u];
     w = pack2x16float(vec2f(em, select(pd_w(q, k), em, first)));
+  }
+  // light that what its near field holds changed is a change its readers have to see (cascade.wgsl marks the slices')
+  if (li == 1u && frame.lod2.w > 0.) {
+    let at = 4 * g + 3; let a = bitcast<f32>(g_need[at]); let b = dot(V, vec3f(.2126, .7152, .0722));
+    // (a probe that waits for its first update stays marked so)
+    if (g_need[at] != 1u && abs(a - b) > CHANGE_REL * max(a, b)) { g_need[at] = bitcast<u32>(b); g_need[at - 1] = u32(frame.lod2.w); }
   }
   irr_out[o] = pd_pack(V, select(pd_at(q, k), V, first), w);
 }

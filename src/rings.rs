@@ -556,7 +556,8 @@ pub fn runs(nls: usize, stacks: usize) -> Vec<usize> {
     (0..nls - 1).chain((0..stacks).map(|j| (j + 1) * nls - 1)).collect()
 }
 
-/// Entry e's place in `runs`.
+/// Entry e's place in `runs` (the shaders' run_of).
+#[cfg(test)]
 pub fn run_of(e: usize, nls: usize) -> usize {
     if e % nls + 1 < nls { e % nls } else { nls - 1 + e / nls }
 }

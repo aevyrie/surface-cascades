@@ -36,7 +36,7 @@ fn voxel(job: Job, l: vec3i, h: f32, cap: f32) -> u32 {
     // a static instance's field from the job's level (fields read at their voxel times 2^level), a mover's from 0
     var q: vec3f; var mover: bool; let f = inst_local(c, p, &q, &mover);
     var mc: vec4i; var sure: f32; var d = field_ds(f, q, select(job.a.w, 0, mover), &mc, &sure);
-    if (d > BAND * h) { d = max(sure, BAND * h); }   // clip_static.rs `clear`
+    if (d > BAND * h) { d = max(sure, BAND * h); }
     if (d < best) { best = d; bmc = mc; bm = -1.; }
   }
   var id = 0u;

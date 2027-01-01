@@ -8,8 +8,7 @@ set -e
 cd "$(dirname "$0")/.."
 cargo build --profile web --target wasm32-unknown-unknown
 wasm-bindgen --target web --no-typescript --out-dir web/pkg target/wasm32-unknown-unknown/web/surface-rc.wasm
-# size pass over the bindgen output (binaryen's wasm-opt; the features rustc's wasm32 target emits, and
-# the vector instructions of src/ray8.rs)
+# size pass over the bindgen output (binaryen's wasm-opt; the features rustc's wasm32 target emits)
 wasm-opt -Os --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-simd \
   --enable-reference-types --enable-multivalue -o web/pkg/surface-rc_bg.wasm web/pkg/surface-rc_bg.wasm
 # the scene list for the page, from the wasm itself (no GPU, the app isn't started)

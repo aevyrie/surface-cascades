@@ -108,6 +108,8 @@ pub struct ClipFill {
     /// in the order of PASSES
     pipes: Vec<Pipe<wgpu::ComputePipeline>>,
     slots: u32,
+    /// the windows still to fill at the start, one a frame: the coarsest (the last) first
+    start: Vec<Entered>,
     /// what entered and was not handed over yet, in groups of 4³ bricks; whether `encode` ran since it was
     entered: Vec<Entered>,
     groups: u32,
@@ -182,8 +184,8 @@ impl ClipFill {
                 compute_pipeline_entry(device, &format!("clip fill {entry}"), code, entry, &l)
             })
             .collect();
-        let entered: Vec<_> = (0..levels).map(|li| Entered { li, lo: IVec3::ZERO, n: IVec3::splat(NB) }).collect();
-        Self { u, uni, st, args, boxes, dense, g0, g1, g2, pipes, slots, entered, groups: 0, ran: AtomicBool::new(false), left: slots.div_ceil(RUN_JOBS) as usize + 1, runs: 0, settled: false, eye: None }
+        let start: Vec<_> = (0..levels).map(|li| Entered { li, lo: IVec3::ZERO, n: IVec3::splat(NB) }).collect();
+        Self { u, uni, st, args, boxes, dense, g0, g1, g2, pipes, slots, start, entered: vec![], groups: 0, ran: AtomicBool::new(false), left: slots.div_ceil(RUN_JOBS) as usize + 1, runs: 0, settled: false, eye: None }
     }
 
     /// Whether the windows may move: what entered before is filled, and the passes that fill are there.
@@ -191,10 +193,10 @@ impl ClipFill {
         if self.ran.swap(false, Ordering::Relaxed) {
             self.entered.clear();
             self.left -= self.runs;
-            self.settled |= self.left == 0;
+            self.settled |= self.left == 0 && self.start.is_empty();
         }
         self.runs = 0;
-        self.pipes.iter().all(|p| p.get().is_some()) && (self.entered.is_empty() || self.eye.is_none())
+        self.pipes.iter().all(|p| p.get().is_some()) && self.entered.is_empty() && self.start.is_empty()
     }
 
     /// Whether the bricks around the start camera are all there.
@@ -207,9 +209,10 @@ impl ClipFill {
         if !self.pipes.iter().all(|p| p.get().is_some()) {
             return;
         }
-        // (until the first run, every window's bricks are new, wherever it lies)
-        if !new.is_empty() && self.eye.is_some() {
+        if !new.is_empty() {
             self.entered = new;
+        } else if self.entered.is_empty() {
+            self.entered.extend(self.start.pop());
         }
         let cap = cap.min(self.slots);
         // (a brick that waited gets a slot when the eye, and with it the order, changes: one run a frame then; more where
