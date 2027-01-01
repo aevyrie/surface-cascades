@@ -45,6 +45,7 @@ for o in sc.objects:
     if o.type == "LIGHT" and o.data.type == "SUN":
         o.data.angle = float(o.get("sun_angle", 0.00925))
 
+sky_world.check(extras)
 sc.world = sky_world.world(extras)      # the scene's sky
 
 sc.render.engine = "CYCLES"

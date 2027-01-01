@@ -208,4 +208,27 @@ mod tests {
         let (up, down) = (up / std::f32::consts::PI, down / std::f32::consts::PI);
         assert!((up - 1.0).abs() < 0.03 && down < 0.8, "up {up}, down {down}");
     }
+
+    /// The cube, turned as common.wgsl `sky_light` turns it, holds the light of tools/sky_directions.json. The Cycles
+    /// tools hold their sky to the same values (tools/sky_world.py `check`).
+    #[test]
+    fn the_sky_stands_where_the_cycles_tools_have_it() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/");
+        let table: serde_json::Value = serde_json::from_slice(&std::fs::read(format!("{root}tools/sky_directions.json")).unwrap()).unwrap();
+        let v3 = |v: &serde_json::Value| Vec3::from_array(std::array::from_fn(|k| v[k].as_f64().unwrap() as f32));
+        for t in table.as_array().unwrap() {
+            let jpg = std::fs::read(format!("{root}{}", t["environment"]["map"].as_str().unwrap())).unwrap();
+            let cube = crate::job::now(Cube::new(&jpg, &async || ())).unwrap();
+            let (s, c) = (t["environment"]["turn"].as_f64().unwrap() as f32).to_radians().sin_cos();
+            for (d, light) in t["dirs"].as_array().unwrap().iter().zip(t["light"].as_array().unwrap()) {
+                let d = v3(d).normalize();
+                let d = Vec3::new(c * d.x + s * d.z, d.y, c * d.z - s * d.x);
+                // the texel whose direction is nearest
+                let near = |f: usize| (0..FACE * FACE).map(move |i| (f * FACE * FACE + i, direction(f, (Vec2::new((i % FACE) as f32, (i / FACE) as f32) + 0.5) / FACE as f32).dot(d)));
+                let at = (0..6).flat_map(near).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0 * 4;
+                let (got, want) = (unpack(u32::from_le_bytes(cube.data[at..at + 4].try_into().unwrap())), v3(light));
+                assert!((got - want).abs().max_element() < 0.1 * want.max_element(), "{} toward {d}: {got}, not {want}", t["environment"]);
+            }
+        }
+    }
 }
