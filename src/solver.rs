@@ -979,12 +979,12 @@ impl Solver {
             let n = n_total + n_mv;
             let args = storage_init_usage(device, "light vis sizes", &vis_sizes(n), wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::UNIFORM);
             let list = storage_zeroed(device, "light vis list", 4 * n as u64 * (3 + slots as u64));
-            let src = std::sync::Arc::new(move || format!("{}\n{}", p.text(), src("light_vis.wgsl")));
+            let src = std::sync::Arc::new(move || format!("{}\n{}", p.text().replace(crate::lights::SEEN_STUB, ""), src("light_vis.wgsl")));
             let part = |at: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &args, offset: at, size: wgpu::BufferSize::new(256) });
             let ls = layout(device, "light vis scan", &[storage_entry(0, false), storage_entry(1, false)]);
-            let lm = layout(device, "light vis", &[storage_entry(1, false), uniform_entry(2)]);
+            let lm = layout(device, "light vis", &[storage_entry(1, false), uniform_entry(2), storage_entry(3, false)]);
             let scan_bg = bind_group(device, "light vis scan", &ls, &[args.as_entire_binding(), list.as_entire_binding()]);
-            let main_bg = [0, 256].map(|at| bind_group_skip(device, "light vis", &lm, &[list.as_entire_binding(), list.as_entire_binding(), part(at)], &[0]));
+            let main_bg = [0, 256].map(|at| bind_group_skip(device, "light vis", &lm, &[list.as_entire_binding(), list.as_entire_binding(), part(at), lists.used.as_entire_binding()], &[0]));
             let s = src.clone();
             let scan = (compute_pipeline_entry(device, "light vis scan", move || s(), "scan", &[&g0_layout, &ls]), scan_bg);
             let march = (compute_pipeline_entry(device, "light vis", move || src(), "main", &[&g0_layout, &lm]), main_bg);

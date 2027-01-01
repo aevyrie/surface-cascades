@@ -815,13 +815,17 @@ which its full power gives a surface facing it an irradiance of 0.004. Dimming, 
 it is, and nothing about the camera or its exposure enters.
 Every frame, before the probes are placed, a compute pass lists the lights that reach each block of the world: 4³ cells of each level entry's
 window, aligned to the world. A light reaches a block whose box, half a cell wider each way for the probes that a hit in it reads, lies within its range and, for a
-rectangle, in front of its plane. The coarsest blocks go first and test every light; a finer one tests only those of the coarser block around it. Nothing is kept from the frame
-before. Hits, probes and visible pixels all read the record of the finest block they lie in.
+rectangle, in front of its plane. The coarsest blocks go first and test every light; a finer one tests only those of the coarser block around it. Which lights
+reach a block never depends on the frame before. Hits, probes and visible pixels all read the record of the finest block they lie in.
 A block's record gives the lights slots, the bit or byte by which the shadow masks and factors know them: as many as the
 scene has lights, at most 23 (compiled in, so the passes' per-light arrays hold no more). Where more lights reach a
-block, the strongest take the slots and the rest go in a list. Each of those is evaluated on its own, and they share one shadow
+block, the strongest of those in sight take the slots and the rest go in a list. A light is in sight of a block once a march from one of its
+probes has found it so, since the block came into its window, and always while it moves; the marches note it, a bit per block and
+light. It only orders the lights: one behind a wall, which would fill a slot with zeros, leaves it to a fainter one that shines there. Each of those is evaluated on its own, and they share one shadow
 factor, which every probe keeps beside the slots': the share of their light that comes through at the probe, each marched. So none of them shines
-through a wall, but one that is blocked where another isn't is dimmed with it instead of shadowed alone. The lists' memory is fixed; a
+through a wall, but one that is blocked where another isn't is dimmed with it instead of shadowed alone. At a visible pixel a light's own factor
+fades into the shared one as its strength there falls to that of the strongest listed light in sight (full from 1.25 times it), so no shadow
+jumps where the next block picks other lights. The lists' memory is fixed; a
 block that finds none left takes the record of the coarser one around it, which has a light too many, never one too few.
 A light takes the slot of its number modulo their count unless a stronger one has it, so neighbouring blocks mostly agree. Where they don't, a
 record's signature differs, and a reader takes from a probe, a corner of the shadow grid or a tile's proof only the slots

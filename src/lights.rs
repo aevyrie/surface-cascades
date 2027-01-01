@@ -156,10 +156,13 @@ impl Lamps {
     }
 }
 
+/// light_map.wgsl's note of a listed light in sight, which does nothing; the probes' marches swap in their own (light_vis.wgsl).
+pub const SEEN_STUB: &str = "fn rest_seen(id: u32) {}\n";
+
 /// light_map.wgsl BLOCK, and its REC_WORDS with that many light slots
 const BLOCK: i32 = 4;
 const fn rec_words(slots: usize) -> u32 {
-    5 + (slots as u32 + 1) / 2
+    6 + (slots as u32 + 1) / 2
 }
 
 /// Where the lists lie in g_need (words).
@@ -171,6 +174,8 @@ pub struct Blocks {
     count: Vec<u32>,
     /// the memory of the lists: for every light the world's own list, then that of the blocks
     pool: [u32; 2],
+    /// light_lists.wgsl `used`: its words
+    used: u32,
     /// the entries in the order their blocks are filled: those of a step have their coarser one in an earlier step
     steps: Vec<Vec<u32>>,
 }
@@ -188,12 +193,13 @@ impl Blocks {
         }
         // (a list holds what no slot does; a block that finds no room takes the coarser one's)
         let room = if lamps > slots { lamps as u32 + LIST_WORDS * count.iter().sum::<u32>() } else { 0 };
+        let used = 4 + if lamps > slots { (1 + (lamps as u32).div_ceil(32)) * count.iter().sum::<u32>() } else { 0 };
         let mut depth = vec![0; dims.len()];
         for e in (0..dims.len()).rev() {
             depth[e] = crate::rings::parent_entry(e, nls, dims.len()).map_or(0, |p| depth[p] + 1);
         }
         let steps = (0..=depth.iter().copied().max().unwrap_or(0)).map(|d| (0..dims.len() as u32).filter(|&e| depth[e as usize] == d).collect()).collect();
-        Self { at, first, count, pool: [end, room], steps }
+        Self { at, first, count, pool: [end, room], used, steps }
     }
 
     /// The words of it all.
@@ -225,7 +231,7 @@ const LIST_WORDS: u32 = 16;
 pub struct ListPass {
     pipe: Pipe<wgpu::ComputePipeline>,
     bg: wgpu::BindGroup,
-    used: wgpu::Buffer,
+    pub used: wgpu::Buffer,
     /// threads per dispatch
     runs: Vec<u32>,
 }
@@ -237,7 +243,7 @@ impl ListPass {
     pub fn new(device: &wgpu::Device, blocks: &Blocks, g0: &wgpu::BindGroupLayout, source: impl Fn() -> String + Send + Sync + 'static) -> Self {
         let (runs, us): (Vec<u32>, Vec<[[u32; 4]; 16]>) = blocks.dispatches().into_iter().unzip();
         let l = layout(device, "light lists", &[storage_entry(0, false), dyn_uniform_entry(1, STRIDE)]);
-        let used = storage_zeroed(device, "light lists used", 16);
+        let used = storage_zeroed(device, "light lists used", 4 * blocks.used as u64);
         let u = storage_init_usage(device, "light lists u", &us, wgpu::BufferUsages::UNIFORM);
         let part = wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &u, offset: 0, size: wgpu::BufferSize::new(STRIDE) });
         let bg = bind_group(device, "light lists", &l, &[used.as_entire_binding(), part]);
@@ -250,7 +256,7 @@ impl ListPass {
 
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup) {
         let Some(pipe) = self.pipe.get() else { return };
-        enc.clear_buffer(&self.used, 0, None);
+        enc.clear_buffer(&self.used, 0, Some(16));
         serial_barrier(enc);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light lists"), timestamp_writes: timer.writes("light lists") });
         pass.set_pipeline(&pipe);
@@ -310,7 +316,7 @@ mod tests {
         assert_eq!(b.steps, [vec![5], vec![2, 4], vec![1, 3], vec![0]]);
         // (a window of 16 cells touches 5 blocks wherever it starts, one of 5 two)
         assert_eq!((b.count[0], b.count[2]), (5 * 3 * 5, 2 * 2 * 2));
-        assert_eq!((b.first[0] - b.at, b.first[1] - b.first[0]), (17, 75 * 17));
+        assert_eq!((b.first[0] - b.at, b.first[1] - b.first[0]), (18, 75 * 18));
         let d = b.dispatches();
         assert_eq!((d[0].0, d[0].1[0][0]), (1, 0));
         assert_eq!((d[2].0, d[2].1[2]), (b.count[2] + b.count[4], [4, b.count[2], 0, 0]));

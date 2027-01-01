@@ -254,7 +254,7 @@ pub mod tests {
             for (name, s) in [
                 ("cascade", format!("{tv}\n{}\n{}\n{}", src("hit.wgsl"), src("hit_put.wgsl"), src("cascade.wgsl"))),
                 ("hit shade", format!("{tv}\n{}\n{}", src("hit.wgsl"), src("hit_shade.wgsl"))),
-                ("light_vis", format!("{t}\n{}", src("light_vis.wgsl"))),
+                ("light_vis", format!("{}\n{}", t.replace(crate::lights::SEEN_STUB, ""), src("light_vis.wgsl"))),
                 ("light lists", format!("{t}\n{}", src("light_lists.wgsl"))),
                 ("irradiance", format!("{t}\n{}", src("irradiance.wgsl"))),
                 ("view", format!("{view}\n{}\n{}\n{}", src("hit.wgsl"), src("camera.wgsl"), src("view.wgsl"))),
@@ -326,7 +326,7 @@ pub mod tests {
             srcs.extend([
                 ("cascade", format!("{tv}\n{hit}\n{put}\n{}", src("cascade.wgsl"))),
                 ("hit shade", format!("{tv}\n{hit}\n{}", src("hit_shade.wgsl"))),
-                ("light_vis", format!("{t}\n{}", src("light_vis.wgsl"))),
+                ("light_vis", format!("{}\n{}", t.replace(crate::lights::SEEN_STUB, ""), src("light_vis.wgsl"))),
                 ("light lists", format!("{t}\n{}", src("light_lists.wgsl"))),
                 ("irradiance", format!("{t}\n{}", src("irradiance.wgsl"))),
                 ("near irradiance", format!("{t}\n{}", src("near_irr.wgsl"))),

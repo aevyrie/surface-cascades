@@ -85,6 +85,11 @@ struct VisCount { x: atomic<u32>, y: u32, z: u32, n: atomic<u32>, mode: u32, at:
 @group(1) @binding(0) var<storage, read_write> vq_n: array<VisCount, 2>;
 @group(1) @binding(1) var<storage, read_write> vq: array<u32>;
 @group(1) @binding(2) var<uniform> va: VisArgs;
+@group(1) @binding(3) var<storage, read_write> used: array<atomic<u32>>;   // the lights that each block's probes see (light_lists.wgsl)
+fn rest_seen(id: u32) {
+  let L = g_need[g_lm.at + 5]; if (L == 0u) { return; }
+  let b = 1u << (id & 31u); if ((atomicLoad(&used[L + 1u + id / 32u]) & b) == 0u) { atomicOr(&used[L + 1u + id / 32u], b); }
+}
 // A march: its probe (VJ_K), its light, and of its probe's need whether the light is dynamic, whether the probe's
 // kept factors are current and whether this is a full refresh; its thread writes the result over it: the light's
 // factor and its static-only one (8 bits each), which of them it marched, and whether the light was proved clear of the
@@ -297,7 +302,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       }
       return;
     }
-    let V = g_vis[(e >> 24u) & 31u];
+    let V = g_vis[(e >> 24u) & 31u]; if (V > 0.) { rest_seen(slot_id((e >> 24u) & 31u)); }
     if (ps == 1u) { out |= VR_FAC | u32(round(min(vs, V) * 255.)); }
     else {
       vs = V; if ((e & VJ_DYN) == 0u) { out |= VR_STAT | (u32(round(V * 255.)) << 8u); }

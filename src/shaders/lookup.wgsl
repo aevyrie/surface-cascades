@@ -538,7 +538,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   // the lights to visit: the slots left, then the list's from ri on
   var todo = mask & g_lm.on; var ri = 0u; let rn = select(0u, g_lm.n, (mask & REST_BIT) != 0u);
   // the light being marched, and its march: cone j (-1 main, 0-3 sub-cones; -2 none: find the next light)
-  var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var slot = 0u;
+  var K: vec3f; var s = 1.; var l: vec3f; var tmax: f32; var tan_a: f32; var slot = 0u; var id = 0u;
   var j = -2; var e1 = vec3f(0.); var e2 = vec3f(0.); var t0 = .01; var acc = 0.;
   var ssk = vec2f(0.);   // the stretch the sub-cones skip (soft_shadow_cone g_sub_sk)
   var mw = 1.;   // the march's share (g_sh_ref)
@@ -548,9 +548,8 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       // their light here
       var found = false;
       loop {
-        var id: u32;
         if (todo != 0u) { slot = firstTrailingBit(todo); todo &= todo - 1u; id = slot_id(slot); }
-        else if (ri < rn) { slot = REST; id = g_need[g_lm.list + ri]; ri++; }
+        else if (ri < rn) { slot = REST; id = rest_id(ri) & 0xffffu; ri++; }
         else { break; }
         let Q = light_at(id);
         // (past its range a light gives nothing)
@@ -588,7 +587,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
           g_sh_static = (g_vis_stat & bt) != 0u; g_sh_dyn = (g_vis_dyn & bt) != 0u; found = true; break;
         }
         E += K * (s * sh);
-        if (slot == REST) { g_rest += s * light_lum(K) * vec2f(sh, 1.); }
+        if (slot == REST) { g_rest += s * light_lum(K) * vec2f(sh, 1.); if (sh > 0.) { rest_seen(id); } }
         else if (g_vis_rec) { g_vis[slot] = sh; }
       }
       if (!found) { break; }
@@ -627,7 +626,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       if (!g_vis_all) { sh = min(sh / hz, 1.); }
       if (mw < 1.) { sh = mix(factor(g_vis_in, slot), sh, mw); }
       E += K * (s * sh);
-      if (slot == REST) { g_rest += s * light_lum(K) * vec2f(sh, 1.); }
+      if (slot == REST) { g_rest += s * light_lum(K) * vec2f(sh, 1.); if (sh > 0.) { rest_seen(id); } }
       else if (g_vis_rec) { g_vis[slot] = sh; }
       j = -2;
     }

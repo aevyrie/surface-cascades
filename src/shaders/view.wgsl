@@ -1619,13 +1619,14 @@ fn dl_known(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32) -> DlKnow
   // (one whose slot is another light's at a probe is marched whole)
   if (pf) { wk &= ~g_pf_odd; for (var m = part & g_pf_odd; m != 0u; m &= m - 1u) { g_dl_w[firstTrailingBit(m)] = 1.; } }
   if (!pf) { wk = 0u; if (part != 0u) { dl_whole(all, out); } }
-  // the lights past the slots, with their shared factor; first: what the strongest of them would give unshadowed. Which lights
+  // the lights past the slots, with their shared factor; first: what the strongest of those in sight would give unshadowed. Which lights
   // those are changes from a block to the next, and no shadow may jump there: a light's own factors count by fade(its strength), which
   // falls to 0 there, and the shared one makes up the rest
   var rest = vec3f(0.); var first = 0.;
   for (var i = 0u; i < g_lm.n; i++) {
     if (fr < 0.) { break; }
-    let L = lit_light(rest_light(i), p, n, ro); if (L.s > 0.) { rest += L.K * (L.s * fr); first = max(first, dl_lum(L)); }
+    let id = rest_id(i); let L = lit_light(light_at(id & 0xffffu), p, n, ro); if (L.s <= 0.) { continue; }
+    rest += L.K * (L.s * fr); if (id < REST_UNSEEN) { first = max(first, dl_lum(L)); }
   }
   let mean = !pf && part != 0u; var todo = 0u; var E = rest;
   for (var m = known; m != 0u; m &= m - 1u) {

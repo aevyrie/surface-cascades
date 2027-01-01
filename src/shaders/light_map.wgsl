@@ -29,13 +29,14 @@ fn light_lum(c: vec3f) -> f32 { return dot(c, vec3f(.2126, .7152, .0722)); }
 // The lists: each level entry's window is cut into blocks of 4^3 cells, aligned to the world (to lvl.bmin, as the cells
 // are), and each block has a record of the lights that reach it, in g_need behind the cell index. A light there has one of
 // S_SLOTS slots, the bit or byte by which masks and factors know it, or, where more reach the block than there are slots,
-// the faintest of them stand in a list and share one factor (slot REST). A record's words: [0] the slots in use, [1] sig, a
-// number that stands for which light each slot is for, [2] where its list starts in g_need, [3] the list's length, [4]
-// the slots whose lights move, then the slots' lights, 16 bits each. Light i takes slot i % S_SLOTS unless a stronger one
+// the others stand in a list and share one factor (slot REST): those that no probe of the block sees, then the
+// faintest. A record's words: [0] the slots in use, [1] sig, a number that stands for which light each slot is for, [2]
+// where its list starts in g_need, [3] the list's length, [4] the slots whose lights move, [5] where the block's seen lights
+// are (light_lists.wgsl; 0: nowhere), then the slots' lights, 16 bits each. Light i takes slot i % S_SLOTS unless a stronger one
 // has it, and a slot without a light counts as that of the light of its number, so that most blocks agree; the lights are
 // stored as what they differ by from that (xor), and sig is 0 where none does.
 const BLOCK: i32 = 4;
-const REC_IDS: i32 = 5;
+const REC_IDS: i32 = 6;
 const ID_WORDS: u32 = (S_SLOTS + 1u) / 2u;
 const REC_WORDS: i32 = REC_IDS + i32(ID_WORDS);
 struct LightMap { at: i32, on: u32, sig: u32, list: u32, n: u32, moving: u32 }
@@ -46,7 +47,12 @@ fn slot_id(s: u32) -> u32 {
   return s ^ ((g_need[g_lm.at + REC_IDS + i32(s >> 1u)] >> (16u * (s & 1u))) & 0xffffu);
 }
 fn slot_light(s: u32) -> Light { return light_at(slot_id(s)); }
-fn rest_light(i: u32) -> Light { return light_at(g_need[g_lm.list + i]); }
+// the i-th light of the list: its number, and REST_UNSEEN where no probe of the block sees it
+const REST_UNSEEN: u32 = 0x10000u;
+fn rest_id(i: u32) -> u32 { return g_need[g_lm.list + i]; }
+fn rest_light(i: u32) -> Light { return light_at(rest_id(i) & 0xffffu); }
+// a march to a light of the list found it in sight (light_vis.wgsl has its own; to the others it is nothing)
+fn rest_seen(id: u32) {}
 // how many blocks entry e's window touches along each axis, and how far its first cell lies into its first block
 fn block_dims(e: i32) -> vec3i { return (lvx.b[e].xyz + 2 * BLOCK - 2) / BLOCK; }
 fn block_org(e: i32) -> vec3i { return vec3i(round((lvx.d[e].xyz - lvl.bmin.xyz) / lvx.c[e].x)) & vec3i(BLOCK - 1); }
