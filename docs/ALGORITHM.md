@@ -303,7 +303,7 @@ probes with the same texel count, so probe memory, the probe count the scheduler
 with the number of stacks, log₂(scene size / K·s₀), not with the scene's area.
 
 **The light a start has.** A scene may have the settled light of its coarsest probes stored (light.rs): of as many spacings,
-coarsest first, as have at most 12000 cells together around the scene's camera. It is kept by spacing and cell, 7 bytes each: the
+coarsest first, as have at most 16000 cells together around the scene's camera. It is kept by spacing and cell, 7 bytes each: the
 integral of the probe's radiance over directions (rgb9e5), and that integral's first moment over its luminance, one for all
 channels (3 × 8 bits). Where several stacks have a cell, the brightest is kept: a probe that is only a parent, or isn't kept
 up to date, misses light. Until the probes have reached a first camera, each starts with its cell's light, else with its

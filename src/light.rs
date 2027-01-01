@@ -192,7 +192,7 @@ fn pack(sh: [Vec3; 4], buried: bool) -> [u8; 7] {
 
 /// The spacings stored, coarsest first: as many as have together this many probes around the camera.
 #[cfg(not(target_arch = "wasm32"))]
-const STORED: usize = 12_000;
+const STORED: usize = 16_000;
 
 /// `--check-light` fails where the stored light is further than this from what the renderer makes: the sum of the cells'
 /// differences in luminance over the sum of their luminance.
