@@ -15,7 +15,9 @@ irradiance E(x, n), estimated from radiance cascades. Indirect specular is the r
 reflected GGX lobe: a cone trace near the surface, cascade radiance beyond (Specular lobe). Li at a ray hit q is the hit's emission plus ρ/π times
 the light reaching it, direct and bounce irradiance E(q, n_q). ρ is the pixel's BRDF reflecting light taken as uniform
 about n_q back along the ray: the diffuse lobe's kd plus the split-sum specular weight F0·A + B (`hit_albedo`), so a
-metal reflects by its Fresnel colour and has no diffuse lobe; rough dielectrics are Lambert, as in the reference.
+metal reflects by its Fresnel colour and has no diffuse lobe; a dielectric's specular lobe is scaled by its
+`KHR_materials_specular` factor (1 where the file names none; 0: its diffuse lobe alone; `gloss`).
+A pixel whose dielectric lobe is too wide for the cascades' directions (`lobe_lf`) takes this ρ too, of direct and indirect light (`lambert`).
 What the reflection cone meets is simpler: albedo · (1 − metal / 2), one flat tone darker than the metal it stands for.
 E(q) is read from the previous frame's probes, so each frame adds one bounce.
 

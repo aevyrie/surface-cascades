@@ -123,9 +123,9 @@ pub fn materials(bodies: &mut [Body], mats: &mut Vec<MatRow>) {
             let mut row: MatRow = std::array::from_fn(|k| sum(&|m| m[k]) / if (4..7).contains(&k) { x.area.max(0.05 * all) } else { all });
             // (no roughness or metal above 1 by the sums' rounding: the pack has no room for it)
             let [rough, metal, coat] = std::array::from_fn(|k| (sum(&|m| MeshMaterial::unpack(m)[k]) / all).min(1.0));
-            let coated = sum(&|m| { let [_, _, c, cr] = MeshMaterial::unpack(m); c * cr });
+            let coated = sum(&|m| { let [_, _, c, cr, _] = MeshMaterial::unpack(m); c * cr });
             let coat_rough = if coat > 0.0 { (coated / (coat * all)).min(1.0) } else { 0.0 };
-            [row[3], row[7]] = MeshMaterial::pack([rough, metal, coat, coat_rough]);
+            [row[3], row[7]] = MeshMaterial::pack([rough, metal, coat, coat_rough, (sum(&|m| MeshMaterial::unpack(m)[4]) / all).min(1.0)]);
             row[8..].fill(0.0);   // (its glow faces the way `glow` says)
             mats.push(row);
             let sent = |m: u32| mats[m as usize][4..7].iter().sum::<f32>();
@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn a_bones_values_lie_within_its_materials() {
         let coated = |rough, metal, coat, coat_rough| {
-            let [r, m] = MeshMaterial::pack([rough, metal, coat, coat_rough]);
+            let [r, m] = MeshMaterial::pack([rough, metal, coat, coat_rough, 1.0]);
             [1.0, 0.15, 0.0, r, 0.0, 0.0, 0.0, m, 0.0, 0.0, 0.0, 0.0]
         };
         let (orange, green, chrome) = (coated(0.703, 0.453, 1.0, 0.04), coated(0.599, 0.465, 0.0, 0.0), coated(1.0, 1.0, 0.0, 0.0));

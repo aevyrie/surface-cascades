@@ -157,7 +157,7 @@ fn spec_surf(n: vec3f, V: vec3f, mat: Material, ends: vec2f) -> SpecSurf {
   S.n = n; S.V = V; S.NoV = max(NoV, 1e-3); S.T1 = normalize(V - n * NoV); S.two = coated(mat);
   var w = vec3f(1.);
   if (coated(mat)) {
-    w = (1. - coat_albedo(mat, S.NoV)) * spec_ms_gain(F0, env_brdf(mat.rough, S.NoV));
+    w = (1. - coat_albedo(mat, S.NoV)) * gloss(mat) * spec_ms_gain(F0, env_brdf(mat.rough, S.NoV));
     S.coat = spec_lobe(NoV, vec3f(.04), mat.coat_rough, traced_rough(mat), vec3f(mat.coat), ends.y);
   }
   S.own = spec_lobe(NoV, F0, mat.rough, select(traced_rough(mat), mat.rough, coated(mat)), w, ends.x);
@@ -712,7 +712,9 @@ fn direct_px(p: vec3f, n: vec3f) -> vec3f {
   g_vis_rec = true; let E = direct_light(p, n, px_lift()); g_vis_rec = false;
   return E;
 }
-fn lambert(mat: Material) -> bool { return (mat.metal < .01 && mat.rough > .95 && !coated(mat)) || (VSKIP & 16u) != 0u; }
+// Whether a surface's light is its irradiance times its albedo (hit_albedo), as at a ray's hit: it has no specular lobe, or that of a
+// dielectric so wide that it reads the irradiance for the probes' light (lobe_lf), and then for the lights' too
+fn lambert(mat: Material) -> bool { return (!coated(mat) && (gloss(mat) == 0. || (mat.metal < .01 && lobe_lf(mat.rough) <= -1.))) || (VSKIP & 16u) != 0u; }
 // The lobe that a pixel traces: its coat's, else its own. Under a coat the pixel's own takes the probes' merged light untraced
 // (COAT_ONE; at quarter rate from its quads, as the coat: spec_half), so a coated pixel costs one trace as any other, and the lights at any distance give it highlights: only with
 // reflections at full are both traced.
@@ -773,11 +775,11 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   if (!gi) { E = vec3f(0.); }
   if (DL_PASS) { E += g_dl_e; } else { E += direct_px(p, n); }
   *spec_out = vec3f(0.);
-  if (!spec) { return mat.em + mat.alb / PI * E; }   // plain Lambert
+  if (!spec) { return mat.em + hit_albedo(mat, n, rd) / PI * E; }
   let NoV = max(dot(n, V), 1e-3);
   let F0 = mix(vec3f(.04), mat.alb, mat.metal);
-  let ab = env_brdf(mat.rough, NoV); let spec_w = spec_albedo(F0, ab);
-  let kd = mat.alb * (1. - mat.metal) * (1. - (.04 * ab.x + ab.y));               // energy left for the diffuse lobe
+  let ab = env_brdf(mat.rough, NoV); let spec_w = gloss(mat) * spec_albedo(F0, ab);
+  let kd = mat.alb * (1. - mat.metal) * (1. - mat.spec * (.04 * ab.x + ab.y));    // energy left for the diffuse lobe
   let Li = spec_mix(Ls, g_spec_e);
   var Sd: vec3f;   // (under a coat both lobes' highlights in one: spec_surf)
   if (DL_PASS) { Sd = g_dl_s; } else { Sd = direct_spec(p, spec_surf(n, V, mat, vec2f(bt, ct))); }
@@ -786,7 +788,7 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
     *spec_out = S + Sd;
     return (1. - a) * (mat.em + kd / PI * E) + *spec_out;
   }
-  *spec_out = spec_w * Li + spec_ms_gain(F0, ab) * Sd;
+  *spec_out = spec_w * Li + gloss(mat) * spec_ms_gain(F0, ab) * Sd;
   return mat.em + kd / PI * E + *spec_out;
 }
 // Reflections at quarter rate (REFL_HALF): spec_main evaluates the lobe (spec_radiance) at one pixel of every 2x2 quad,

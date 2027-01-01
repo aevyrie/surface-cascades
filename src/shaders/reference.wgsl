@@ -8,9 +8,9 @@
 //    base-colour texture on every ray; textured base colour replaces material()'s average albedo at every hit
 //    (with textures on, ru.tex; off: material()'s average everywhere, as the viewer's primary pixels).
 // Conventions match the viewer:
-//  - Lambert (metal < .01 && rough > .95): f = alb/π.
-//  - Otherwise GGX (alpha = rough², min .003), Schlick-GGX visibility (k = alpha/2), Schlick F with
-//    F0 = mix(.04, alb, metal), plus a diffuse lobe kd/π with kd = alb·(1-metal)·(1 - (.04·A + B)) (split-sum fit).
+//  - Lambert where the material has no specular lobe (rf_gloss 0): f = alb/π.
+//  - Otherwise rf_gloss times GGX (alpha = rough², min .003), Schlick-GGX visibility (k = alpha/2), Schlick F with
+//    F0 = mix(.04, alb, metal), plus a diffuse lobe kd/π with kd = alb·(1-metal)·(1 - spec·(.04·A + B)) (split-sum fit).
 //    The GGX term carries the energy of multiple scattering between microfacets, as Cycles' multiscatter GGX keeps
 //    it: × 1 + F0 (1 / (A + B) - 1), A + B the single-scattering lobe's directional albedo (rf_ggx_albedo).
 //  - A clear coat adds a GGX lobe of F0 .04; all under it, emission too, loses the coat's directional albedo toward V.
@@ -275,20 +275,21 @@ fn rf_d(noh: f32, a: f32) -> f32 { let a2 = a * a; let d = noh * noh * (a2 - 1.)
 fn rf_g1(nox: f32, a: f32) -> f32 { let a2 = a * a; return 2. * nox / (nox + sqrt(a2 + (1. - a2) * nox * nox)); }
 fn rf_lum(c: vec3f) -> f32 { return dot(c, vec3f(.2126, .7152, .0722)); }
 
-struct RfSurf { n: vec3f, V: vec3f, kd: vec3f, F0: vec3f, ms: vec3f, a: f32, p_spec: f32, nov: f32, lam: bool,
+struct RfSurf { n: vec3f, V: vec3f, kd: vec3f, F0: vec3f, ms: vec3f, a: f32, gloss: f32, p_spec: f32, nov: f32, lam: bool,
   coat: f32, ca: f32, p_coat: f32, under: f32 }   // the coat, its alpha, the share of samples it gets, what passes to all under it
 
+fn rf_gloss(mat: Material) -> f32 { return mix(mat.spec, 1., mat.metal); }   // the share of the specular lobe a surface has
 fn rf_setup(n: vec3f, V: vec3f, mat: Material) -> RfSurf {
   let alb = mat.alb; let rough = mat.rough; let metal = mat.metal; var s: RfSurf; s.under = 1.; s.coat = mat.coat; s.n = n; s.V = V; s.nov = max(dot(n, V), 1e-3);
-  s.lam = metal < .01 && rough > .95;
+  s.gloss = rf_gloss(mat); s.lam = s.gloss == 0.;
   s.a = max(rough * rough, .003); s.F0 = mix(vec3f(.04), alb, metal);
   if (s.coat > 0.) {
     let c = rf_ggx_albedo(mat.coat_rough, s.nov); let e = s.coat * (.04 * c.x + c.y);
     s.under = 1. - e; s.ca = max(mat.coat_rough * mat.coat_rough, .003); s.p_coat = clamp(e / (e + rf_lum(alb)), .1, .9);
   }
   if (s.lam) { s.kd = alb; s.p_spec = 0.; return s; }
-  let ab = rf_env_brdf(rough, s.nov); let spec_w = s.F0 * ab.x + ab.y;
-  s.kd = alb * (1. - metal) * (1. - (.04 * ab.x + ab.y));
+  let ab = rf_env_brdf(rough, s.nov); let spec_w = s.gloss * (s.F0 * ab.x + ab.y);
+  s.kd = alb * (1. - metal) * (1. - mat.spec * (.04 * ab.x + ab.y));
   let ms = rf_ggx_albedo(rough, s.nov); s.ms = 1. + s.F0 * (1. / max(ms.x + ms.y, 1e-3) - 1.);
   let ls = rf_lum(spec_w); let ld = rf_lum(s.kd);
   s.p_spec = select(clamp(ls / (ls + ld), .05, .95), 1., ld <= 1e-6);
@@ -313,7 +314,7 @@ fn rf_eval_base(s: RfSurf, L: vec3f, nol: f32, fc: ptr<function, vec3f>, pdf: pt
   let D = rf_d(noh, s.a); let k = s.a * .5;
   let vis = .25 / ((nol * (1. - k) + k) * (s.nov * (1. - k) + k));
   let F = s.F0 + (1. - s.F0) * pow(1. - voh, 5.);
-  *fc += D * vis * F * nol * s.ms;
+  *fc += D * vis * F * nol * s.gloss * s.ms;
   let ps = D * rf_g1(s.nov, s.a) / (4. * s.nov);          // VNDF pdf of the reflected direction
   *pdf = (1. - s.p_spec) * pd + s.p_spec * ps;
 }
