@@ -131,7 +131,7 @@ fn probe_of(e: i32, c: vec3i) -> Snap {
   return r;
 }
 
-fn free_slot(g: i32) { atomicStore(&st[lv_at(0, L_MOVED)], 1u); atomicStore(&st[pu.at.z + u32(g)], 0u); pl_pn[g] = vec4f(FAR, 0.); }
+fn free_slot(g: i32) { atomicStore(&st[lv_at(0, L_MOVED)], 1u); atomicStore(&st[pu.at.z + u32(g)], 0u); pl_pn[g] = vec4f(FAR, f32(level_of(g))); }
 
 @compute @workgroup_size(4, 4, 4)
 fn enter(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_id) lid: vec3u) {
