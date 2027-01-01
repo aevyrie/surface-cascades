@@ -80,9 +80,10 @@ struct Snap { p: vec3f, n: vec3f, ok: bool }
 // The point c moved to its nearest surface, at most s away, and out along that surface's normal to where the field's
 // free space begins (at most s0 on) and the offset further, or half the free space there where that is less.
 fn snap(c: vec3f, s: f32) -> Snap {
+  let s0 = pu.f.x; let off = pu.f.y; let tol = off / 40.;   // tol: a distance that counts as none
   var q = c;
-  for (var i = 0; i < 8; i++) { let d = shadow_static_d(q); if (abs(d) < 1e-4) { break; } q -= d * pl_normal(q); }
-  let n = pl_normal(q); let s0 = pu.f.x; let off = pu.f.y;
+  for (var i = 0; i < 8; i++) { let d = shadow_static_d(q); if (abs(d) < tol) { break; } q -= d * pl_normal(q); }
+  let n = pl_normal(q);
   var r = Snap(q, n, false);
   if (dot(n, n) < .5 || distance(c, q) > 1.001 * s) { return r; }
   // t0: where free space begins; t: along it from there
@@ -90,11 +91,11 @@ fn snap(c: vec3f, s: f32) -> Snap {
   for (var i = 0; i < 128; i++) {
     let d = shadow_static_d(q + n * (t0 + t));
     if (!open) {
-      if (d > 1e-4) { open = true; t = off / 32.; continue; }
+      if (d > tol) { open = true; t = off / 32.; continue; }
       t0 += max(-d, s0 / 64.); if (t0 > s0) { return r; }
       continue;
     }
-    if (d < 1e-4) { break; }
+    if (d < tol) { break; }
     t += max(d, off / 32.); if (t >= 2. * off) { break; }
   }
   if (!open) { return r; }
