@@ -11,8 +11,8 @@ RANGE, K = 16, 256      # tools/sky_map.py
 
 
 def map_image(path, turn, scale):
-    """the map's light times scale, turned: a float image as Blender's Environment Texture reads it (its first column
-    looks along +x, and u grows toward glTF's +z, as in the map)"""
+    """the map's light times scale, turned: a float image as Blender's Environment Texture reads it: its middle column looks
+    along +x, where the map's first does, and u grows toward glTF's +z in both"""
     im = bpy.data.images.load(path)
     im.colorspace_settings.name = "Non-Color"
     w, h = im.size
@@ -20,7 +20,7 @@ def map_image(path, turn, scale):
     im.pixels.foreach_get(px)
     px = px.reshape(h, w, 4)
     px[..., :3] = (np.power(K, px[..., :3]) - 1) / (K - 1) * RANGE * np.array(scale)
-    s = turn / 360 * w
+    s = (turn / 360 + 0.5) * w
     n, f = math.floor(s), s - math.floor(s)
     px = np.roll(px, n, 1) * (1 - f) + np.roll(px, n + 1, 1) * f
     out = bpy.data.images.new("sky map", w, h, float_buffer=True, is_data=True)
