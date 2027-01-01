@@ -10,8 +10,8 @@
 //   those the slices, which wait from now on, with the part of their texels that was reached.
 // - classify: per probe what it is due for, as a bit in its run's masks; its marks go on to its parents.
 // - sums: how many bits the masks have, per NODE of their words and per run.
-// - sizes: the next passes' dispatches, as also after `movers` and `cells`.
-// - count: the texels that wait, per run and key.
+// - sizes: the next passes' dispatches, after `movers` and `cells`.
+// - count: the texels that wait and whose turn it is, per run and key.
 // - choose: one thread shares the work out.
 // - place: the waiting slices that run go to the lists, the others wait on.
 // - emit: the new cells, the sweeps' steps and the near fields go to the lists.
@@ -25,10 +25,10 @@ struct Sched {
   cam: vec4f,    // the eye, and how far from it level 0 is active; a coarser level by its spacing as much farther
   n: vec4u,      // runs, this frame's stamp, its work, probes
   at: vec4u,     // where in `work` start: the probes' state, what `choose` decides, the words `clear` zeroes, and how many
-  slot: vec4u,   // the slots' counters, their lists, a list's room, the slices' `owed` words
+  slot: vec4u,   // the waiting slices' words, their nodes (waits.wgsl), how many nodes, per run and turn the node to go on from
   lists: vec4u,  // the frame's lists, -, the irradiance passes' counters, their lists
   more: vec4u,   // the sweeps' state, the lists of `cells`, of `reach`, their room
-  need: vec4u,   // in `need`: the slices' stamps, the cell index; then the first coarse probe; the cascades' scratch in `work`
+  need: vec4u,   // -, the cell index in `need`, the first coarse probe, the cascades' scratch in `work`
   tab: vec4u,    // in `tab`: the emitters, how many, the poses, how many
   hits: vec4u,   // the cascades' lists in `work`: the hits', the seams', that of the texels with seams; the seams' room
   disp: vec4u,   // words between two dispatches' uniforms; 1: every probe counts as read; level entries; levels per stack
@@ -51,12 +51,9 @@ struct Link { idx: array<vec4i, 2>, w: array<vec4f, 2> }
 @group(1) @binding(2) var<storage, read_write> args: array<u32>;
 
 const LATENCY: u32 = 4u;      // = cascade.wgsl LATENCY
-const WAKE_SLOTS: u32 = 5u;   // = cascade.wgsl WAKE_SLOTS
-const SIZES: u32 = 9u;        // = cascade.wgsl SIZES
-const KEYS: u32 = 2u * SIZES;
 const DIRS: u32 = 16u;        // = cascade.wgsl DIRS
 const SUB_TEXELS: u32 = 8u;   // = cascade.wgsl SUB_TEXELS
-const SCR_WORDS: u32 = 15u;   // = hit_put.wgsl SCR_WORDS
+const SCR_WORDS: u32 = 14u;   // = hit_put.wgsl SCR_WORDS
 const HOLD: u32 = 16u;        // frames for which a mark counts
 const NEAR_COST: u32 = 64u;
 const NEAR_SHARE: u32 = 4u;   // the near fields' most: one in this many texels of the frame's work
@@ -81,24 +78,24 @@ fn mask_at(i: u32, c: u32, w: u32) -> u32 { return su.run[i].b.y + c * su.run[i]
 fn node_at(i: u32, c: u32, n: u32) -> u32 { return su.run[i].b.z + c * ((su.run[i].b.x + NODE - 1u) / NODE) + n; }
 
 // The words `clear` zeroes (schedule.rs zeroed): per run and class the bits; the near fields due, by how overdue; per run and key
-// the texels that wait, and those placed; per run the entries in each of its lists; single counters, last the two of the
+// the texels that wait; per run the entries in each of its lists; single counters, last the two of the
 // probes that integrate (su.lists.z)
 const NEAR_KEYS: u32 = 32u;
 fn tot_at(i: u32, c: u32) -> u32 { return su.at.z + i * CLASSES + c; }
 fn near_hist(k: u32) -> u32 { return su.at.z + su.n.x * CLASSES + k; }
 fn hist(i: u32, k: u32) -> u32 { return su.at.z + su.n.x * CLASSES + NEAR_KEYS + i * KEYS + k; }
-fn placed(i: u32, k: u32) -> u32 { return hist(i, k) + su.n.x * KEYS; }
 const L_NEW: u32 = 0u; const L_SUB: u32 = 1u; const L_STEP: u32 = 2u; const L_SLICE: u32 = 3u; const LISTS: u32 = 4u;
-fn cnt_at(i: u32, l: u32) -> u32 { return su.at.z + su.n.x * (CLASSES + 2u * KEYS) + NEAR_KEYS + i * LISTS + l; }
+fn cnt_at(i: u32, l: u32) -> u32 { return su.at.z + su.n.x * (CLASSES + KEYS) + NEAR_KEYS + i * LISTS + l; }
 const C_NEAR: u32 = 0u; const C_NEAR_PART: u32 = 1u; const C_CELLS: u32 = 2u; const C_REACH: u32 = 3u;
-fn one_at(c: u32) -> u32 { return su.at.z + su.n.x * (CLASSES + 2u * KEYS + LISTS) + NEAR_KEYS + c; }
+fn one_at(c: u32) -> u32 { return su.at.z + su.n.x * (CLASSES + KEYS + LISTS) + NEAR_KEYS + c; }
 
-// What `choose` decides, per run: where its lists start, the texels of waiting slices it runs, the ends of its new cells'
+// What `choose` decides, per run: where its lists start, the ends of its new cells'
 // probes that run (NEW, LATER); then per sweep the steps and probes it goes through, from (step, probe) up to (step, probe). Then, once, the
-// near fields: the least overdue that run, and how many of those.
-const G_TEXELS: u32 = 4u; const G_NEW: u32 = 5u; const G_LATER: u32 = 6u; const G_SWEEP: u32 = 7u; const GRANT: u32 = 15u;   // = schedule.rs GRANT
+// near fields: the least overdue that run, and how many of those; and the smallest key whose waiting slices all run.
+const G_NEW: u32 = 4u; const G_LATER: u32 = 5u; const G_SWEEP: u32 = 6u; const GRANT: u32 = 14u;   // = schedule.rs GRANT
 fn grant_at(i: u32, w: u32) -> u32 { return su.at.y + i * GRANT + w; }
 fn near_grant(w: u32) -> u32 { return su.at.y + su.n.x * GRANT + w; }
+const G_KEY: u32 = 2u;
 
 fn is_lit(g: u32) -> bool { return atomicLoad(&need[4u * g + 3u]) != 1u; }   // cascade.wgsl has_light
 fn wl(i: u32) -> u32 { return atomicLoad(&work[i]); }
@@ -108,73 +105,83 @@ fn put(i: u32, n: u32) {
   let x = min(n, 65535u);
   args[3u * i] = x; args[3u * i + 1u] = select(0u, (n + x - 1u) / max(x, 1u), n > 0u); args[3u * i + 2u] = 1u;
 }
-const A_WAIT: u32 = 0u; const A_CELLS: u32 = 1u; const A_REACH: u32 = 2u; const A_CASC: u32 = 3u; const A_NEAR: u32 = 4u; const A_IRR: u32 = 5u; const A_MERGE: u32 = 7u;   // = schedule.rs
+const A_CELLS: u32 = 0u; const A_REACH: u32 = 1u; const A_CASC: u32 = 2u; const A_NEAR: u32 = 3u; const A_IRR: u32 = 4u; const A_MERGE: u32 = 6u;   // = schedule.rs
 
 @compute @workgroup_size(64)
 fn clear(@builtin(global_invocation_id) gid: vec3u) { if (gid.x < su.at.w) { ws(su.at.z + gid.x, 0u); } }
 
-// ---- waiting slices. A slice waits in one of WAKE_SLOTS lists, that of the frame it may run in, as (run << 25 | slice << 1 | read for a
-// pixel); its stamp word holds that frame and its key (cascade.wgsl wake_key), and `owed` the part of its texels it waits for: a
-// bit per SUB_TEXELS of them, 0: all.
-fn slot_at(T: u32) -> u32 { return su.slot.x + T % WAKE_SLOTS; }
-fn append(T: u32, e: u32) {
-  let n = atomicAdd(&work[slot_at(T)], 1u);
-  if (n < su.slot.z) { ws(su.slot.y + (T % WAKE_SLOTS) * su.slot.z + n, e); }
+// ---- waiting slices (waits.wgsl)
+// The stacks' top levels are runs of their own but share their slots, and so the nodes: those count as the first one's
+fn owner(i: u32) -> u32 { return min(i, su.disp.w - 1u); }
+fn node_run(node: u32) -> u32 {
+  let gs = wait_slice(node, 0u); var i = 0u;
+  while (i + 1u < su.disp.w && su.run[i + 1u].a.w <= gs) { i++; }
+  return i;
 }
-// Slice gs of run i waits from this frame on, for the sub-units in `subs` (0: all).
-fn wait_now(i: u32, gs: u32, rd: u32, subs: u32) {
-  let at = su.need.x + 4u * gs + 1u; let st = su.n.y; let key = 2u * (SIZES - 1u) + rd;
-  let old = atomicLoad(&need[at]);
-  let on = (old >> 5u) >= st;   // it waits already
-  if (subs == 0u) { ws(su.slot.w + gs, 0u); }
-  else if (!on || wl(su.slot.w + gs) != 0u) { atomicOr(&work[su.slot.w + gs], subs); }
-  if (on) { atomicMax(&need[at], (old & 0xffffffe0u) | key); return; }
-  if ((atomicMax(&need[at], (st << 5u) | key) >> 5u) < st) { append(st, (i << 25u) | (gs << 1u) | rd); }
-}
-struct Wait { ok: bool, run: u32, gs: u32, rd: u32, key: u32, subs: u32, texels: u32 }
-fn waiting(i: u32) -> Wait {
-  var w = Wait(false, 0u, 0u, 0u, 0u, 0u, 0u);
-  if (i >= min(wl(slot_at(su.n.y)), su.slot.z)) { return w; }
-  let e = wl(su.slot.y + (su.n.y % WAKE_SLOTS) * su.slot.z + i);
-  w.run = e >> 25u; w.gs = (e >> 1u) & 0xffffffu; w.rd = e & 1u;
-  let s = atomicLoad(&need[su.need.x + 4u * w.gs + 1u]);
-  // (not that of a probe that has gone, or that waits for its first update, which traces all of it)
-  let R = su.run[w.run]; let g = R.a.x + (w.gs - R.a.w) / R.d.z;
-  w.ok = (s >> 5u) == su.n.y && is_lit(g) && pn[g].x < 5e8; w.key = min(s & 31u, KEYS - 1u);
-  let whole = R.d.y; w.subs = wl(su.slot.w + w.gs);
-  w.texels = select(SUB_TEXELS * countOneBits(w.subs), whole, w.subs == 0u);
-  if (w.texels >= whole) { w.subs = 0u; w.texels = whole; }
-  return w;
+// the least key of a node that may run this frame
+fn first_key(node: u32) -> u32 { return select(NOW, 0u, wait_turn(node, su.n.y)); }
+fn all_subs(i: u32) -> u32 { return (1u << (su.run[i].d.y / SUB_TEXELS)) - 1u; }
+
+// A thread per node
+@compute @workgroup_size(64)
+fn count(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= su.slot.z) { return; }
+  let at = wait_node(su.slot.xy, gid.x); let i = node_run(gid.x); ws(wait_part(at), 0u);
+  for (var k = first_key(gid.x); k < KEYS; k++) { let n = wl(wait_count(at, k)); if (n > 0u) { atomicAdd(&work[hist(i, k)], n * SUB_TEXELS); } }
 }
 
-@compute @workgroup_size(64)
-fn count(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
-  let w = waiting(flat_wg(wid, nwg) * 64u + li);
-  if (w.ok) { atomicAdd(&work[hist(w.run, w.key)], w.texels); }
-}
-
-@compute @workgroup_size(64)
-fn place(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
-  let w = waiting(flat_wg(wid, nwg) * 64u + li); if (!w.ok) { return; }
-  let i = w.run; var end = atomicAdd(&work[placed(i, w.key)], w.texels) + w.texels;
-  for (var k = w.key + 1u; k < KEYS; k++) { end += wl(hist(i, k)); }
-  let first = su.run[i].a.w;
-  if (end <= wl(grant_at(i, G_TEXELS))) {
-    ws(su.slot.w + w.gs, 0u);
-    if (w.subs == 0u) {
-      let n = atomicAdd(&work[cnt_at(i, L_SLICE)], 1u);
-      ws(wl(grant_at(i, L_SLICE)) + n, ((w.gs - first) << 2u) | (w.rd << 1u));
-      return;
-    }
-    var n = wl(grant_at(i, L_SUB)) + atomicAdd(&work[cnt_at(i, L_SUB)], countOneBits(w.subs));
-    for (var b = w.subs; b != 0u; b &= b - 1u) {
-      ws(n, (((w.gs - first) * (su.run[i].d.y / SUB_TEXELS) + firstTrailingBit(b)) << 2u) | (w.rd << 1u)); n++;
-    }
-    return;
+// Of key k, of which run i has more than it can run, the nodes whose turn it is take up to `texels`, from where the last time ended:
+// each node all of it, the last one a part
+fn part_out(i: u32, k: u32, texels: u32) {
+  let R = su.run[i]; let all = k >= NOW; let turn = (WAIT_TURNS - su.n.y % WAIT_TURNS) % WAIT_TURNS;
+  let base = R.a.w / WAIT_NODE; let m = (R.a.y * R.d.z + WAIT_TURNS * WAIT_NODE - 1u) / (WAIT_TURNS * WAIT_NODE) * select(1u, WAIT_TURNS, all);
+  let cur = su.slot.w + i * WAIT_TURNS + turn; let first = wl(cur) % m; var left = texels / SUB_TEXELS; var x = 0u;
+  for (; x < m && left > 0u; x++) {
+    let j = (first + x) % m; let at = wait_node(su.slot.xy, base + select(j * WAIT_TURNS + turn, j, all));
+    let n = min(wl(wait_count(at, k)), left); if (n > 0u) { ws(wait_part(at), n); left -= n; }
   }
-  let T = su.n.y + LATENCY;
-  atomicStore(&need[su.need.x + 4u * w.gs + 1u], (T << 5u) | w.key);
-  append(T, (i << 25u) | (w.gs << 1u) | w.rd);
+  ws(cur, (first + x) % m);
+}
+
+// Slice gs of the runs that i owns runs now: to its run's lists, if its probe is there still (and doesn't wait for its first update,
+// which traces all of it)
+fn start(i: u32, gs: u32) {
+  let w = wait_end(su.slot.xy, gs); let R = su.run[i]; let s = gs - R.a.w; let g = R.a.x + s / R.d.z; let q = pn[g];
+  if (w == 0u || q.x > 5e8 || !is_lit(g)) { return; }
+  let r = select(i, run_of(u32(q.w)), R.c.w != 0); let rd = (firstLeadingBit(w >> WAIT_KEY) & 1u) << 1u; let subs = w & all_subs(i);
+  if (subs == all_subs(i)) { ws(wl(grant_at(r, L_SLICE)) + atomicAdd(&work[cnt_at(r, L_SLICE)], 1u), (s << 2u) | rd); return; }
+  var n = wl(grant_at(r, L_SUB)) + atomicAdd(&work[cnt_at(r, L_SUB)], countOneBits(subs));
+  for (var b = subs; b != 0u; b &= b - 1u) { ws(n, ((s * (R.d.y / SUB_TEXELS) + firstTrailingBit(b)) << 2u) | rd); n++; }
+}
+
+var<workgroup> w_part: array<u32, 32>;   // per mask: the sub-units that wait under the key only part of which runs
+
+// A workgroup per node, a thread per mask of its
+@compute @workgroup_size(32)
+fn place(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let node = wid.x; let at = wait_node(su.slot.xy, node); let i = node_run(node); let least = wl(near_grant(G_KEY));
+  for (var k = max(first_key(node), least); k < KEYS; k++) {
+    if (wl(wait_count(at, k)) == 0u) { continue; }
+    for (var b = wl(wait_mask(at, li, k)); b != 0u; b &= b - 1u) { start(i, wait_slice(node, 32u * li + firstTrailingBit(b))); }
+  }
+  // the next key's: as many as it was given, from where the node left off
+  let part = wl(wait_part(at)); let x0 = wl(wait_from(at)); let w0 = x0 / 32u; var b = 0u; var n = 0u;
+  if (part > 0u) {
+    b = wl(wait_mask(at, li, least - 1u)); if (li == w0) { b &= 0xffffffffu << (x0 % 32u); }
+    for (var x = b; x != 0u; x &= x - 1u) { n += wait_subs(wl(su.slot.x + wait_slice(node, 32u * li + firstTrailingBit(x)))); }
+  }
+  w_part[li] = n;
+  workgroupBarrier();
+  if (part == 0u) { return; }
+  var end = 0u; var all = 0u;
+  for (var x = 0u; x < 32u; x++) { let m = w_part[x]; all += m; if ((x + 32u - w0) % 32u < (li + 32u - w0) % 32u) { end += m; } }
+  if (li == w0 && all <= part) { ws(wait_from(at), 32u * w0); }
+  if (end > part) { return; }
+  for (; b != 0u; b &= b - 1u) {
+    let x = 32u * li + firstTrailingBit(b); let gs = wait_slice(node, x);
+    end += wait_subs(wl(su.slot.x + gs)); if (end > part) { ws(wait_from(at), x); return; }
+    start(i, gs);
+  }
 }
 
 // ---- moving objects. A pose (schedule.rs MovedPose), POSE words: its bounding sphere, and its box's centre, axes and half
@@ -300,7 +307,7 @@ fn reach(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
   }
   if (subs != 0u) {
     let k = g - R.a.x;
-    wait_now(i, R.a.w + k * R.d.z + s, u32(bit(i, DIRECT, k)), select(subs, 0u, subs == (1u << n_subs) - 1u));
+    wait_for(su.slot.xy, R.a.w + k * R.d.z + s, NOW + u32(bit(i, DIRECT, k)), subs);
   }
 }
 
@@ -381,7 +388,7 @@ fn probe(i: u32, k: u32) -> u32 {
   let idle = (R.b.w & FINE) != 0u;
   if (due || (idle && rd && !bit(i, READ, k) && started + LATENCY < st)) {
     ws(relinked(g), 0u); ws(state(g, STARTED), st);
-    for (var x = 0u; x < R.d.z; x++) { wait_now(i, R.a.w + k * R.d.z + x, u32(px), 0u); }
+    for (var x = 0u; x < R.d.z; x++) { wait_for(su.slot.xy, R.a.w + k * R.d.z + x, NOW + u32(px), all_subs(i)); }
   }
   if ((R.b.w & COARSE) != 0u) {
     let was = wl(state(g, NEAR_AT)); let wait = st - was;
@@ -409,7 +416,6 @@ fn sums(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
 @compute @workgroup_size(1)
 fn sizes() {
   put(A_CELLS, min(wl(one_at(C_CELLS)), su.more.w)); put(A_REACH, min(wl(one_at(C_REACH)), su.more.w));
-  put(A_WAIT, (min(wl(slot_at(su.n.y)), su.slot.z) + 63u) / 64u);
 }
 
 // ---- sharing out the work
@@ -466,7 +472,7 @@ fn choose() {
   let left = cap - near * NEAR_COST;
   // what the sweeps can use, what waits
   let turn = REST + (wl(su.more.x) / DIRS) % IDLE_SWEEPS;
-  var read = 0u; var idle = 0u; var wait = 0u; var keys: array<u32, 18>;
+  var read = 0u; var idle = 0u; var wait = 0u; var keys: array<u32, KEYS>;
   for (var i = 0u; i < n; i++) {
     let rr = su.run[i].a.z * su.run[i].a.z; read += wl(tot_at(i, READ)) * rr; idle += wl(tot_at(i, turn)) * rr;
     for (var k = 0u; k < KEYS; k++) { let h = wl(hist(i, k)); keys[k] += h; wait += h; }
@@ -489,26 +495,26 @@ fn choose() {
   let swept = min(left - min(used + run_wait, left), want_read + want_rest);
   run_wait = min(wait, left - min(used + swept, left));
   // the waiting slices, the largest changes first; the key only part of which fits is shared in proportion
-  var cut = KEYS; var spare = 0u; var sum = 0u;
-  while (cut > 0u) { cut--; if (sum + keys[cut] > run_wait) { break; } sum += keys[cut]; }
-  spare = run_wait - sum;
+  var least = KEYS; var sum = 0u;
+  while (least > 0u && sum + keys[least - 1u] <= run_wait) { least--; sum += keys[least]; }
+  let spare = run_wait - sum; ws(near_grant(G_KEY), least);
   // the sweeps: what something visible reads gets two thirds, or its part of the texels where that is more; each what the other leaves
   let first = min(want_read, max(swept / 3u * 2u, portion(swept, read, read + idle)));
   let kept = min(want_read, swept - min(want_rest, swept - first));
   let over = sweep(0u, swept - kept);
   _ = sweep(1u, kept + over);
   // the lists, one after the other: per run its slices of new cells, sub-units, steps, slices
-  var at = su.lists.x;
+  var at = su.lists.x; var texels = 0u;
   for (var i = 0u; i < n; i++) {
-    var texels = 0u;
-    for (var k = cut; k < KEYS; k++) {
-      let h = wl(hist(i, k)); if (k == cut && sum < wait) { texels += portion(h, spare, keys[k]); } else { texels += h; }
+    if (owner(i) == i) {
+      texels = 0u; for (var k = least; k < KEYS; k++) { texels += wl(hist(i, k)); }
+      if (least > 0u && spare > 0u) { let p = portion(wl(hist(i, least - 1u)), spare, keys[least - 1u]); if (p > 0u) { part_out(i, least - 1u, p); texels += p; } }
     }
     ws(grant_at(i, L_NEW), at); at += fresh[i];
     ws(grant_at(i, L_SUB), at); at += texels / SUB_TEXELS;
     ws(grant_at(i, L_STEP), at); at += steps[i];
     ws(grant_at(i, L_SLICE), at); at += texels / su.run[i].d.y;
-    ws(grant_at(i, G_TEXELS), texels); ws(grant_at(i, G_NEW), ends[i].x); ws(grant_at(i, G_LATER), ends[i].y);
+    ws(grant_at(i, G_NEW), ends[i].x); ws(grant_at(i, G_LATER), ends[i].y);
   }
 }
 
@@ -591,7 +597,6 @@ fn waves() {
   }
   waves_out[0] = n_seg;
   dispatch_words(0u, 0u, n_wg); put(A_CASC, n_wg); put(A_NEAR, wl(one_at(C_NEAR)));
-  ws(slot_at(su.n.y), 0u);
 }
 
 @compute @workgroup_size(1)

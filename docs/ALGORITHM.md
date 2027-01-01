@@ -578,22 +578,24 @@ steps; where its work holds less, it stops at a probe, and the next frame goes o
 What was found to have changed runs in slices of a probe's directions: at most 64 each, at least 2ⁱ slices per
 level-i probe.
 A slice whose luminance changed (by more than 0.2% of its own or of
-its probe's mean slice, in one update or by drift since it last changed), or that read probes changed since its
-previous update (a fresh probe counts as changed for its readers), is refreshed again, whether or not a visible pixel reads it (bounce light
-building through probes no pixel reads reaches the ones that are read). Of a slice the sweep traced some texels of, their change counts as the slice's. The GPU
-decides this as the slice runs: it queues the slice in the list of the frame its deadline slot comes up, and a still scene queues nothing. A waiting slice has a size: the change it still has to follow, relative to
+its probe's mean slice, in one update or by drift since it last changed) is refreshed again, whether or not a visible pixel reads it (bounce light
+building through probes no pixel reads reaches the ones that are read). What the probes it reads changed by counts by what it did to the slice's own light:
+each bounce keeps a part of the last, so a change ends where nobody could see it. A new probe's slices run a second time, as what they read may have been new too. Of a slice the sweep traced some texels of, their change counts as the slice's. The GPU
+decides this as the slice runs, and a still scene queues nothing. A waiting slice has a size: the change it still has to follow, relative to
 its light, by doublings from the 0.2 % on. For a slice traced in part that is the change found; for one traced whole, what
-it may move by in the next 4 frames at the pace it changed since its last update. A list runs the largest first and of one size those of probes a pixel
-reads; of the last size that fits only in part each run (rings.rs `runs`) gets the same part; what the frame has no room for goes on to the list 4 frames ahead, where it waits with what is found until then. A moving object updates what it reaches in
+it may move by in the next 4 frames at the pace it changed since its last update. The largest run first and of one size those of probes a pixel
+reads; of the last size that fits only in part each run (rings.rs `runs`) gets the same part; the others wait on. The waiting slices are bits, one mask per size (`waits.wgsl`): a node holds 1024 slices of one level with the
+number that wait under each size, so choosing looks at the nodes alone, and only the masks of sizes that run are read. Every fourth slice shares a node, and a node has its turn
+every 4 frames. A moving object updates what it reaches in
 the frame it moves: its bounds at the last frame's pose and at this one's mark the runs of 8 texels of every active probe (but the finest levels' unread ones) with a
 ray that passes through them within its interval (tested exactly, after a cone test per run), and make the near field of a probe
 whose interval start encloses part of them out of date. The cells around each pose are looked up in blocks of 4³, so the cost follows what the object reaches. The seams a texel traces at its interval's ends are a probe spacing long; an
-object there reaches the texel through the change rule, as a parent's change does. The marked runs wait in their slice's place in this frame's list, before every found change, and
+object there reaches the texel through the change rule, as a parent's change does. The marked runs wait before every found change, out of turn, and
 update without the rest of the slice; a run counts as changed against the same limit as a slice. A changed run queues
 its slice as a changed slice does, so the texels the object reached trace again within the 4-frame
 deadline, their hits shaded by the irradiance the move has fed since: the object's light arrives in their second
 bounce with no pass of its own. The probes that merge those, and read them at their hits, follow by the change rule. A
-slice updates at its deadline and by the sweep only: its
+slice updates on its turn and by the sweep only: its
 trace is deterministic, so refreshing unchanged inputs would repeat its last result.
 
 The probe updates do a fixed amount of work per frame, counted in cascade texels (`giQuality`: 2^17 at high, 3·2^15 at medium, 2^16 at low), whatever the scene, the

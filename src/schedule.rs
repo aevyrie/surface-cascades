@@ -10,11 +10,14 @@ use bytemuck::{Pod, Zeroable};
 
 /// Frames over which changed slices spread (cascade.wgsl): one runs at most so many later, where there is work for it.
 pub const LATENCY: u32 = 4;
-/// Lists of waiting slices, one run per frame: one is never filled while it runs.
-const WAKE_SLOTS: u32 = LATENCY + 1;
 /// Texels per slice, at most, and per sub-unit, the least of a slice that runs by itself
 const SLICE: u32 = 64;
 pub const SUB_TEXELS: u32 = 8;
+/// Words per slice in `need` (cascade.wgsl)
+pub const SLICE_WORDS: u32 = 3;
+/// The waiting slices (waits.wgsl): in a node, and a node's words
+const WAIT_NODE: u32 = 1024;
+const WAIT_WORDS: u32 = (WAIT_NODE / 32 + 1) * KEYS + 2;
 /// The finest levels, whose probes that nothing visible reads run less often (schedule.wgsl IDLE_SWEEPS)
 const IDLE_LEVELS: usize = 2;
 /// Words per probe of the schedule's state (schedule.wgsl)
@@ -22,8 +25,8 @@ pub const STATE: u32 = 6;
 /// Words of schedule.wgsl per run: its masks, the classes counted in them, what `choose` decides, the keys, the lists
 const MASKS: u32 = 8;
 const CLASSES: u32 = 7;
-const GRANT: u32 = 15;
-const KEYS: u32 = 18;
+const GRANT: u32 = 14;
+const KEYS: u32 = 20;
 const LISTS: u32 = 4;
 /// Words of a mask in a node, keys of the near fields, single counters (the last two: the irradiance passes')
 const NODE: u32 = 32;
@@ -33,15 +36,14 @@ const COUNTERS: u32 = 6;
 const FINE: u32 = 1;
 const COARSE: u32 = 2;
 const MERGES: u32 = 4;
-/// The dispatches in `args`: the waiting slices', the moving objects' two, the cascades', the near fields', the irradiance
+/// The dispatches in `args`: the moving objects' two, the cascades', the near fields', the irradiance
 /// passes' two, then each run's merge
-const A_WAIT: u64 = 0;
-const A_CELLS: u64 = 1;
-const A_REACH: u64 = 2;
-pub const A_CASC: u64 = 3;
-pub const A_NEAR: u64 = 4;
-pub const A_IRR: u64 = 5;
-pub const A_MERGE: u64 = 7;
+const A_CELLS: u64 = 0;
+const A_REACH: u64 = 1;
+pub const A_CASC: u64 = 2;
+pub const A_NEAR: u64 = 3;
+pub const A_IRR: u64 = 4;
+pub const A_MERGE: u64 = 6;
 /// Bytes of a dispatch's size
 pub const ARGS: u64 = 12;
 
@@ -49,6 +51,10 @@ pub const ARGS: u64 = 12;
 /// more than 4 of a sweep step's texels wide at any level.
 pub fn units_per_probe(r: u32) -> u32 {
     (r * r / SLICE).max(r / 4).max(1)
+}
+/// The slices a run of n such probes takes among all levels' (the waiting ones' nodes are one run's each)
+pub fn run_units(n: u32, r: u32) -> u32 {
+    (n * units_per_probe(r)).next_multiple_of(WAIT_NODE * LATENCY)
 }
 pub fn unit_texels(r: u32) -> u32 {
     r * r / units_per_probe(r)
@@ -85,8 +91,8 @@ pub struct Layout {
     sweeps: u32,
     zeroed: u32,
     zeroes: u32,
-    slots: u32,
-    owed: u32,
+    waits: u32,
+    nodes: u32,
     irr: u32,
     cells: u32,
     room: u32,
@@ -105,21 +111,24 @@ impl Layout {
             u32::try_from(at - words).expect("the schedule's words beyond 2^32")
         };
         let sched_at = take(n_total as u64 * (1 + STATE as u64));
-        let grants = take((n * GRANT + 2) as u64);
+        let grants = take((n * GRANT + 3) as u64);
         let masks = take(runs.iter().map(|&(p, _)| mask_words(p) as u64).sum());
-        let sweeps = take(8);
-        let zeroes = n * (CLASSES + 2 * KEYS + LISTS) + NEAR_KEYS + COUNTERS;
+        // (and behind the sweeps' state the waiting slices', per run and turn)
+        let sweeps = take((8 + LATENCY * n) as u64);
+        let zeroes = n * (CLASSES + KEYS + LISTS) + NEAR_KEYS + COUNTERS;
         let zeroed = take(zeroes as u64);
-        let slots = take(WAKE_SLOTS as u64 * (1 + units as u64));
-        let owed = take(units as u64);
+        let waits = take(units as u64);
+        let nodes = take((units / WAIT_NODE) as u64 * WAIT_WORDS as u64);
         let irr = take(2 * n_total as u64);
         // (what moving objects reach beyond it waits for the sweeps)
         let room = units.max(cells / 64);
         let cells = take(4 * room as u64);
-        // (an entry has one texel at least; a probe of a new cell runs whatever the work)
-        let lists = take(GI_QUALITY[0].1 as u64 + runs.iter().map(|r| units_per_probe(r.1)).max().unwrap_or(0) as u64);
+        // (an entry has one texel at least; a probe of a new cell runs whatever the work; the stacks' top levels have room for the
+        // slices of all of them each)
+        let (most, tops) = (GI_QUALITY[0].1 as u64, crate::rings::MAX_STACKS as u64);
+        let lists = take(most + (tops - 1) * most.div_ceil(SUB_TEXELS as u64) * 2 + runs.iter().map(|r| units_per_probe(r.1)).max().unwrap_or(0) as u64);
         let end = take(0);
-        Self { n_total, units, runs: n, sched_at, grants, masks, sweeps, zeroed, zeroes, slots, owed, irr, cells, room, lists, end }
+        Self { n_total, units, runs: n, sched_at, grants, masks, sweeps, zeroed, zeroes, waits, nodes, irr, cells, room, lists, end }
     }
     /// A probe's state words, all 0 for a slot with a new probe (place.wgsl): `first + slot * words` on
     pub fn state(&self) -> (u32, u32) {
@@ -132,7 +141,7 @@ impl Layout {
     /// cascade.wgsl `Wave` n and m, without the segments' number
     pub fn wave(&self) -> [[u32; 4]; 2] {
         // (the state's last word: schedule.wgsl INTEGRATES)
-        [[0, self.slots, self.slots + WAKE_SLOTS, self.units], [self.owed, self.state().0 + STATE - 1, self.irr(0).0, self.irr]]
+        [[0, self.waits, self.nodes, 0], [self.state().0 + STATE - 1, self.irr(0).0, self.irr, 0]]
     }
 }
 
@@ -219,10 +228,10 @@ impl Schedule {
         let mut u = SchedUniform::zeroed();
         u.n = [runs.len() as u32, 0, 0, at.n_total];
         u.at = [at.sched_at, at.grants, at.zeroed, at.zeroes];
-        u.slot = [at.slots, at.slots + WAKE_SLOTS, at.units, at.owed];
+        u.slot = [at.waits, at.nodes, at.units / WAIT_NODE, at.sweeps + 8];
         u.lists = [at.lists, 0, at.irr(0).0, at.irr];
         u.more = [at.sweeps, at.cells, at.cells + 2 * at.room, at.room];
-        u.need = [4 * at.n_total, index, lx.st[2] as u32, scr.at];
+        u.need = [0, index, lx.st[2] as u32, scr.at];
         u.hits = [scr.hits, scr.seams[0], scr.seams[1], scr.room];
         u.disp = [scr.stride as u32 / 4, 0, ne as u32, nls as u32];
         let mut table: Vec<[f32; 4]> = vec![];
@@ -261,7 +270,7 @@ impl Schedule {
         let out = bind_group(device, "schedule sizes", &out_layout, &[b.waves.as_entire_binding(), b.disp.as_entire_binding(), args.as_entire_binding()]);
         let pipes = std::array::from_fn(|i| {
             let both = [&layout, &out_layout];
-            compute_pipeline_entry(device, &format!("schedule {}", PASSES[i]), || src("schedule.wgsl").to_string(), PASSES[i], &both[..1 + (i >= SIZERS) as usize])
+            compute_pipeline_entry(device, &format!("schedule {}", PASSES[i]), || format!("{}\n{}", src("schedule.wgsl"), src("waits.wgsl")), PASSES[i], &both[..1 + (i >= SIZERS) as usize])
         });
         let over = |probes: u32| u.run[..runs.len()].iter().map(|r| r.a[1].div_ceil(probes)).sum();
         let groups = [over(64), over(64 * 32 * NODE), over(64 * 32)];
@@ -308,10 +317,9 @@ impl Schedule {
         }
         self.run(&mut pass, "classify", classify, 0);
         self.run(&mut pass, "sums", sums, 0);
-        self.run(&mut pass, "sizes", n(1), 0);
-        self.run(&mut pass, "count", None, A_WAIT);
+        self.run(&mut pass, "count", n(self.u.slot[2].div_ceil(64)), 0);
         self.run(&mut pass, "choose", n(1), 0);
-        self.run(&mut pass, "place", None, A_WAIT);
+        self.run(&mut pass, "place", n(self.u.slot[2]), 0);
         self.run(&mut pass, "emit", emit, 0);
         self.run(&mut pass, "waves", n(1), 0);
     }
@@ -397,15 +405,18 @@ mod tests {
     #[test]
     fn constants_match_the_shaders() {
         let read = |f: &str| std::fs::read_to_string(format!("{}/src/shaders/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap();
-        let (s, c) = (read("schedule.wgsl"), read("cascade.wgsl"));
-        let all = [("LATENCY", LATENCY), ("WAKE_SLOTS", WAKE_SLOTS), ("SUB_TEXELS", SUB_TEXELS), ("STATE", STATE), ("SIZES", KEYS / 2), ("DIRS", 16)];
+        let (s, c, w) = (read("schedule.wgsl"), read("cascade.wgsl"), read("waits.wgsl"));
+        for (n, v) in [("SIZES", KEYS / 2 - 1), ("WAIT_TURNS", LATENCY), ("WAIT_NODE", WAIT_NODE)] {
+            assert!(w.contains(&format!("const {n}: u32 = {v}u;")), "waits.wgsl {n}");
+        }
+        let all = [("LATENCY", LATENCY), ("SUB_TEXELS", SUB_TEXELS), ("STATE", STATE), ("DIRS", 16)];
         for (n, v) in all.into_iter().chain([("MASKS", MASKS), ("CLASSES", CLASSES), ("GRANT", GRANT), ("LISTS", LISTS), ("NODE", NODE), ("NEAR_KEYS", NEAR_KEYS)]) {
             assert!(s.contains(&format!("const {n}: u32 = {v}u;")), "schedule.wgsl {n}");
         }
-        for (n, v) in all.into_iter().chain([("SLICE", SLICE)]) {
+        for (n, v) in all.into_iter().chain([("SLICE", SLICE), ("SLICE_WORDS", SLICE_WORDS)]) {
             assert!(c.contains(&format!("const {n}: u32 = {v}u;")), "cascade.wgsl {n}");
         }
-        for (n, v) in [("A_WAIT", A_WAIT), ("A_CELLS", A_CELLS), ("A_REACH", A_REACH), ("A_CASC", A_CASC), ("A_NEAR", A_NEAR), ("A_IRR", A_IRR), ("A_MERGE", A_MERGE)] {
+        for (n, v) in [("A_CELLS", A_CELLS), ("A_REACH", A_REACH), ("A_CASC", A_CASC), ("A_NEAR", A_NEAR), ("A_IRR", A_IRR), ("A_MERGE", A_MERGE)] {
             assert!(s.contains(&format!("const {n}: u32 = {v}u;")), "schedule.wgsl {n}");
         }
         assert!(s.contains(&format!("const SCR_WORDS: u32 = {}u;", crate::solver::SCR_WORDS)));

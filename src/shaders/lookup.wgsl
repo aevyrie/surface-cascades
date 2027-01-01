@@ -57,11 +57,10 @@ fn cell_k(lv: i32, c0: vec3i) -> i32 {
   if (any(c < vec3i(0)) || any(c >= B.xyz)) { return -1; }
   return g_index(cell_off(lv, c));
 }
-// a probe (-1: none) whose radiance the caller reads: marked for the LOD (g_mark, watch_read)
+// a probe (-1: none) whose radiance the caller reads: marked for the LOD (g_mark)
 fn mark_read(k: i32) {
   if (k < 0) { return; }
   if (g_mark != 0u) { g_need[4 * k + i32(g_mark) - 1] = u32(frame.lod2.w); }
-  watch_read(k, false);
 }
 fn cell_probe(lv: i32, c0: vec3i) -> i32 { let k = cell_k(lv, c0); mark_read(k); return k; }
 // a probe's mark (probe_mark), and how far its light has moved from what the last update found to what it gave: the
