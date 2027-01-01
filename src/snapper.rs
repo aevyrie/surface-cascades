@@ -156,17 +156,22 @@ impl MeshSurface {
     /// line from that point to p: the face p is in front of (or behind), not one it is only beside.
     pub fn nearest(&self, p: Vec3, r: f32, side: impl Fn(Vec3, Vec3) -> Option<Vec3>) -> Option<(Vec3, Vec3)> {
         let at = |i: usize| crate::bake::closest_on_tri(p, self.tri[i][0], self.tri[i][1], self.tri[i][2]);
-        // the least distance so far: `side`, which costs the most, is asked only of a nearer face
+        // the least distance so far: `side`, which costs the most, is asked only of a nearer face, and once of each
         let least = std::cell::Cell::new(r);
+        let mut asked: Vec<(usize, Option<Vec3>)> = vec![];
         let d = self.bvh.nearest(p, |i| {
             let q = at(i);
             let d = (q - p).length();
-            if d < least.get() && side(q, self.nrm[i]).is_some() {
-                least.set(d);
-                d
-            } else {
-                f32::INFINITY
+            if d >= least.get() {
+                return f32::INFINITY;
             }
+            let f = side(q, self.nrm[i]);
+            asked.push((i, f));
+            if f.is_none() {
+                return f32::INFINITY;
+            }
+            least.set(d);
+            d
         }, r);
         if d >= r {
             return None;
@@ -178,7 +183,7 @@ impl MeshSurface {
             let v = p - q;
             let along = v.dot(self.nrm[i]).abs();
             if v.length() <= tie && best.is_none_or(|b| along > b.0) {
-                if let Some(f) = side(q, self.nrm[i]) {
+                if let Some(f) = asked.iter().find(|a| a.0 == i).map_or_else(|| side(q, self.nrm[i]), |a| a.1) {
                     best = Some((along, q, i, f));
                 }
             }
@@ -324,7 +329,21 @@ fn snap_empty<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig, a: IVec
 /// solid cell nearest the surface does: one whose next cell along the normal lies no farther out than its probe (a
 /// centre on the surface, or behind it) leaves the probe to that cell.
 pub fn snap_cell<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig, a: IVec3) -> Option<(Vec3, Vec3)> {
-    snap_near(geo, g, cfg, a, near_surface(geo, g, a)?)
+    snap_near(geo, g, cfg, a, near_surface(geo, g, a)?, &Empties::default())
+}
+
+/// A cell's probe: position, normal.
+pub type Probe = (Vec3, Vec3);
+
+/// The probes found for empty-side cells (`snap_empty`) of one grid: a solid cell asks for the one across its surface.
+pub type Empties = bevy::platform::collections::HashMap<IVec3, Option<Probe>>;
+
+/// The probes of these cells near a surface, each given with its centre's distance (near_surface), in their order.
+pub fn snap_all<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig, near: &[(IVec3, f32)]) -> Vec<Option<Probe>> {
+    use rayon::prelude::*;
+    let none = Empties::default();
+    let empties: Empties = near.par_iter().filter(|c| c.1 > 0.0).map(|&(a, d0)| (a, snap_near(geo, g, cfg, a, d0, &none))).collect::<Vec<_>>().into_iter().collect();
+    near.par_iter().map(|&(a, d0)| if d0 > 0.0 { empties[&a] } else { snap_near(geo, g, cfg, a, d0, &empties) }).collect()
 }
 
 /// Cell a's centre distance d0 where the cell may hold a probe (-s < d0 ≤ s: the surface passes within a spacing
@@ -344,8 +363,8 @@ pub fn near_block<S: Surface + ?Sized>(geo: &S, g: &Grid, o: IVec3, n: i32) -> b
     geo.dist(c).abs() <= g.s * (1.0 + 1.1 * 0.5 * 3f32.sqrt() * (n - 1) as f32)
 }
 
-/// snap_cell of cell a whose centre distance is d0 (near_surface).
-pub fn snap_near<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig, a: IVec3, d0: f32) -> Option<(Vec3, Vec3)> {
+/// snap_cell of cell a whose centre distance is d0 (near_surface), with the empty-side cells' probes found so far.
+pub fn snap_near<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig, a: IVec3, d0: f32, empties: &Empties) -> Option<Probe> {
     let c = g.centre(a);
     if d0 > 0.0 {
         return snap(geo, cfg, c, d0, g.s);
@@ -363,7 +382,9 @@ pub fn snap_near<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig, a: I
     if (g.centre(a + step) - p).dot(n) <= 0.0 {
         return None;
     }
-    let faced = g.contains(a + step) && snap_empty(geo, g, cfg, a + step).is_some_and(|(_, n2)| n2.dot(n) > 0.5);
+    let across = a + step;
+    let faced = g.contains(across)
+        && empties.get(&across).copied().unwrap_or_else(|| snap_empty(geo, g, cfg, across)).is_some_and(|(_, n2)| n2.dot(n) > 0.5);
     if faced || geo.dist(p) <= 0.0 {
         return None;
     }

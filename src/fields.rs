@@ -1308,16 +1308,18 @@ impl CpuInstanceSdf {
                 self.bvh.overlap(mn, mn + self.c + 2.0 * r, |k| a.push(k as u32));
                 a.into_boxed_slice()
             });
-            let mut best = r;
-            for &k in list.iter() {
-                // more than two voxels outside its box, an instance reads at least its distance to the box
-                // (`sample_mip`): one whose box lies as far as the least distance so far cannot lower it
+            // more than two voxels outside its box, an instance reads at least its distance to the box (`sample_mip`): one
+            // whose box lies as far as the least distance so far cannot lower it. First those whose boxes hold p
+            let out = |k: u32| {
                 let i = &self.lib.instances[self.statics[k as usize]];
-                let b = (p - p.clamp(i.box_min, i.box_max)).length();
-                if b >= best && b > 2.0 * self.lib.fields[i.field].h {
-                    continue;
+                (p - p.clamp(i.box_min, i.box_max)).length()
+            };
+            let mut best = list.iter().filter(|&&k| out(k) == 0.0).fold(r, |best, &k| best.min(val(k as usize)));
+            for &k in list.iter() {
+                let b = out(k);
+                if b > 0.0 && (b < best || b <= 2.0 * self.lib.fields[self.lib.instances[self.statics[k as usize]].field].h) {
+                    best = best.min(val(k as usize));
                 }
-                best = best.min(val(k as usize));
             }
             if best < r {
                 return best;

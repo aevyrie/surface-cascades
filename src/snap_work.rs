@@ -4,7 +4,7 @@
 
 use crate::fields::{CpuInstanceSdf, FieldLib};
 use crate::scenes::{Bounds, ProbeConfig};
-use crate::snapper::{snap_cell, Geometry, Grid, MeshSurface};
+use crate::snapper::{near_surface, snap_all, Geometry, Grid, MeshSurface};
 use bevy::math::{IVec3, Vec3};
 use std::sync::Arc;
 
@@ -80,10 +80,11 @@ impl Snapper {
         let [x, y, z, s] = r.get::<f32>()?.try_into().ok()?;
         let dims = *r.get::<[i32; 3]>()?.first()?;
         let g = Grid { min: Vec3::new(x, y, z), dims: dims.into(), s };
+        let near: Vec<(IVec3, f32)> = r.get::<[i32; 3]>()?.into_iter().filter_map(|a| near_surface(&self.geo, &g, a.into()).map(|d0| (a.into(), d0))).collect();
         let mut out = vec![];
-        for a in r.get::<[i32; 3]>()? {
-            if let Some((p, n)) = snap_cell(&self.geo, &g, &self.cfg, a.into()) {
-                out.extend_from_slice(bytemuck::bytes_of(&a));
+        for ((a, _), probe) in near.iter().zip(snap_all(&self.geo, &g, &self.cfg, &near)) {
+            if let Some((p, n)) = probe {
+                out.extend_from_slice(bytemuck::bytes_of(&a.to_array()));
                 out.extend_from_slice(bytemuck::bytes_of(&[p.to_array(), n.to_array()]));
             }
         }
@@ -110,6 +111,7 @@ pub fn found(answer: &[u8]) -> Vec<(IVec3, Vec3, Vec3)> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::snapper::snap_cell;
     use bevy::math::Mat3;
 
     /// Two boxes, one of them turned, on a floor: fields and triangles.

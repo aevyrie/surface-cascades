@@ -49,7 +49,7 @@ use crate::job::{Job, Pace};
 use crate::light::ProbeData;
 use crate::linker::ParentLink;
 use crate::scenes::{Bounds, ProbeConfig};
-use crate::snapper::{near_block, near_surface, place_level, snap_near, Geometry, Grid, Surface};
+use crate::snapper::{near_block, near_surface, place_level, snap_all, snap_near, Empties, Geometry, Grid, Surface};
 use bevy::math::{IVec3, Vec3};
 use rayon::prelude::*;
 
@@ -278,6 +278,9 @@ impl Known {
         }
     }
 }
+
+/// A cell near a surface: its probe if it was snapped before, else its centre's distance.
+type Near = (IVec3, Result<(Vec3, Vec3), f32>);
 
 /// Cells still to be snapped: per chunk the bits of its cells (x fastest).
 #[derive(Default)]
@@ -1352,8 +1355,9 @@ impl RingSet {
     /// added to it): (cell, position, normal). `pause` is awaited between groups of them.
     async fn snap<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3], memo: &SnapMemo, pause: &impl AsyncFn()) -> Vec<(IVec3, Vec3, Vec3)> {
         let (g, cfg) = (self.entries[e].grid, &self.cfg);
+        let none = Empties::default();
         // (near the surface, its probe)
-        let snap = |a: IVec3| near_surface(sdf, &g, a).map_or((false, None), |d0| (true, snap_near(sdf, &g, cfg, a, d0)));
+        let snap = |a: IVec3| near_surface(sdf, &g, a).map_or((false, None), |d0| (true, snap_near(sdf, &g, cfg, a, d0, &none)));
         let s = g.s.to_bits();
         let known: Vec<Option<Option<(Vec3, Vec3)>>> = {
             let m = memo.0.read().unwrap();
@@ -1577,8 +1581,10 @@ impl RingSet {
         #[cfg(not(target_arch = "wasm32"))]
         if !io.pace.sliced() {
             let one = |(e, cells): &(usize, Vec<IVec3>)| {
-                let (near, probe) = self.snaps(sdf, *e);
-                (*e, cells.par_iter().filter_map(|&a| near(a)).collect::<Vec<_>>().into_par_iter().filter_map(&probe).collect())
+                let c: Vec<Near> = cells.par_iter().filter_map(|&a| self.near(sdf, *e, a)).collect();
+                let new: Vec<(IVec3, f32)> = c.iter().filter_map(|c| c.1.err().map(|d0| (c.0, d0))).collect();
+                let mut new = snap_all(sdf, &self.entries[*e].grid, &self.cfg, &new).into_iter();
+                (*e, c.into_iter().filter_map(|(a, k)| k.ok().or_else(|| new.next().unwrap()).map(|(p, n)| (a, p, n))).collect())
             };
             let all = || work.par_iter().map(one).collect();
             return io.pool.as_ref().map_or_else(all, |p| p.install(all));
@@ -1590,38 +1596,44 @@ impl RingSet {
         all
     }
 
-    /// Snapping's two parts, for entry e: a cell near a surface, with its probe if it was snapped before, else its
-    /// distance; and its probe from that.
-    #[allow(clippy::type_complexity)]
-    fn snaps<'a, S: Surface + ?Sized>(
-        &'a self,
-        sdf: &'a S,
-        e: usize,
-    ) -> (impl Fn(IVec3) -> Option<(IVec3, Result<(Vec3, Vec3), f32>)> + Sync + 'a, impl Fn((IVec3, Result<(Vec3, Vec3), f32>)) -> Option<(IVec3, Vec3, Vec3)> + Sync + 'a) {
-        let g = self.entries[e].grid;
-        let s = g.s.to_bits();
-        let near = move |a: IVec3| match self.snapped.get(s, a) {
+    /// Cell a of entry e, if it is near a surface.
+    fn near<S: Surface + ?Sized>(&self, sdf: &S, e: usize, a: IVec3) -> Option<Near> {
+        let g = &self.entries[e].grid;
+        match self.snapped.get(g.s.to_bits(), a) {
             Some(r) => r.map(|r| (a, Ok(r))),
             None if self.snapped.whole.contains(&e) => None,
-            None => near_surface(sdf, &g, a).map(|d0| (a, Err(d0))),
-        };
-        let probe = move |(a, c): (IVec3, Result<(Vec3, Vec3), f32>)| c.ok().or_else(|| snap_near(sdf, &g, &self.cfg, a, c.unwrap_err())).map(|(p, n)| (a, p, n));
-        (near, probe)
+            None => near_surface(sdf, g, a).map(|d0| (a, Err(d0))),
+        }
     }
 
     /// `snap_round` on this thread, in slices.
     async fn snap_here<S: Surface + ?Sized>(&self, sdf: &S, e: usize, cells: &[IVec3], pace: &Pace) -> Vec<(IVec3, Vec3, Vec3)> {
-        let (near, probe) = self.snaps(sdf, e);
-        let mut found = vec![];
+        let mut near: Vec<Near> = vec![];
         for (i, &a) in cells.iter().enumerate() {
-            if let Some(c) = near(a) {
-                found.extend(probe(c));
-                pace.tick().await;
-            } else if i % 8 == 0 {
+            near.extend(self.near(sdf, e, a));
+            if i % 8 == 0 {
                 pace.tick().await;
             }
         }
-        found
+        // empty-side cells first: the solid ones ask for theirs (snapper::snap_all)
+        let mut empties = Empties::default();
+        let mut found = vec![None; near.len()];
+        for empty in [true, false] {
+            for (f, &(a, k)) in found.iter_mut().zip(&near) {
+                match k {
+                    Ok(r) => *f = Some(r),
+                    Err(d0) if (d0 > 0.0) == empty => {
+                        *f = snap_near(sdf, &self.entries[e].grid, &self.cfg, a, d0, &empties);
+                        if empty {
+                            empties.insert(a, *f);
+                        }
+                        pace.tick().await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        near.iter().zip(found).filter_map(|(c, f)| f.map(|(p, n)| (c.0, p, n))).collect()
     }
 
     /// Entry e takes in snapped cells: a slot for each, while there are free ones.
