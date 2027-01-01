@@ -1812,6 +1812,93 @@ fn tex3d_desc(label: &str, dims: [u32; 3], format: wgpu::TextureFormat, extra: w
 mod tests {
     use super::*;
 
+    /// The static distance on the borders between bricks (sdf_clip.wgsl clip_at), on every backend and shader compiler there
+    /// is: a ramp in 4^3 bricks, each in a slot of its own, read where a border runs and a rounding beside it. A read from
+    /// one brick's slot at the other's place is 8 of the ramp's steps off. Needs a GPU: run with --ignored.
+    #[test]
+    #[ignore]
+    fn the_gpu_reads_brick_borders() {
+        crate::shaders::tests::init_once();
+        let scene = crate::scenes::gltf_scene::WGSL.iter().flatten().next().unwrap();
+        let text = crate::solver::Prelude { scene, sdf: "sdf_clip.wgsl", fixed: true, rects: 0, movers_in_clip: false, mover_fine: false, coats: false, sharp: false, sky: None }.text();
+        let src = format!("{text}\n@group(1) @binding(0) var<storage, read> t_p: array<vec4f>;\n@group(1) @binding(1) var<storage, read_write> t_d: array<f32>;
+@compute @workgroup_size(64) fn read_points(@builtin(global_invocation_id) i: vec3u) {{ var h: f32; var l: i32; t_d[i.x] = clip_dh_l(t_p[i.x].xyz, 0, &h, &l) / h; }}");
+        let steps = |v: Vec3| 80.0 + v.element_sum();
+        let mut wrong = vec![];
+        for (backend, compiler) in [(wgpu::Backends::VULKAN, "fxc"), (wgpu::Backends::METAL, "fxc"), (wgpu::Backends::DX12, "fxc"), (wgpu::Backends::DX12, "dxc")] {
+            unsafe { std::env::set_var("WGPU_DX12_COMPILER", compiler) };
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: backend, backend_options: wgpu::BackendOptions::from_env_or_default(), ..wgpu::InstanceDescriptor::new_without_display_handle() });
+            let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() };
+            let Ok(adapter) = bevy::tasks::block_on(instance.request_adapter(&options)) else { continue };
+            let (device, queue) = bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() })).unwrap();
+            let texture = |dims: [u32; 3], format: wgpu::TextureFormat, texel: u32, data: &[u8]| {
+                let t = device.create_texture(&tex3d_desc("border test", dims, format, wgpu::TextureUsages::empty()));
+                let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(dims[0] * texel), rows_per_image: Some(dims[1]) };
+                if !data.is_empty() { queue.write_texture(t.as_image_copy(), data, layout, t.size()); }
+                t.create_view(&Default::default())
+            };
+            let nb = NB as u32;
+            let mut pages = vec![CLIP_UNFILLED; (nb * nb * 2 * nb) as usize];
+            let (w, mut pool) = (9 * POOL_XY, vec![0u8; (2 * 81 * POOL_XY * POOL_XY * 9) as usize]);
+            for s in 0..64i32 {
+                let b = IVec3::new(s & 3, s >> 2 & 3, s >> 4);
+                pages[page_index(b)] = s as u32;
+                for v in 0..729 {
+                    let l = IVec3::new(v % 9, v / 9 % 9, v / 81);
+                    pool[2 * ((l.z as u32 * w + l.y as u32) * w + 9 * s as u32 + l.x as u32) as usize] = steps((8 * b + l).as_vec3()) as u8;
+                }
+            }
+            let (pages, pool) = (texture([nb, nb, 2 * nb], wgpu::TextureFormat::R32Uint, 4, bytemuck::cast_slice(&pages)), texture([w, w, 9], wgpu::TextureFormat::Rg8Unorm, 2, &pool));
+            let n = DENSE as u32;
+            let dense = texture([n, n, n + 1], wgpu::TextureFormat::R16Float, 2, &[]);
+            // (the shader names the corners' records, which it reads with the setting `sharp` only)
+            let rec = device.create_texture(&wgpu::TextureDescriptor { dimension: wgpu::TextureDimension::D2, ..tex3d_desc("border test", [1; 3], REC_FORMAT, wgpu::TextureUsages::empty()) }).create_view(&Default::default());
+            let samp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, ..Default::default() });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(src.as_str().into()) });
+            let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: Some("read_points"), compilation_options: Default::default(), cache: None });
+            let (mut bad, mut all) = (0, 0);
+            for h in [0.04f32, 0.08, 0.128, 0.32] {
+                let mut u = SdfUniform::zeroed();
+                u.clip_lv[0] = [h, 0.0, 0.0, 0.0];
+                u.clip = [1.0, NB as f32, 0.0, CAP];
+                u.clip_pool = [1.0 / w as f32, 1.0 / w as f32, 1.0 / 9.0, 1.0 / 9.0];
+                u.clip_dense = [1.0 / n as f32, 1.0 / n as f32, 1.0 / (n + 1) as f32, n as f32];
+                let pts: Vec<[f32; 4]> = (0..64 * 9 * 3).map(|i| {
+                    let x = |k: f32| 1.0 + 30.0 * (i as f32 * k).fract();
+                    let mut p = (Vec3::new(x(0.754_877_7), x(0.569_840_3), x(0.438_579_4)) + 0.5) * h;
+                    let on = (8 * (1 + i / 3 % 3)) as f32 + 0.5;
+                    p[i % 3] = match i / 9 % 3 { 0 => (on * h).next_down(), 1 => on * h, _ => (on * h).next_up() };
+                    [p.x, p.y, p.z, 0.0]
+                }).collect();
+                let (pb, out) = (storage_init(&device, "points", &pts), storage_zeroed(&device, "read", 4 * pts.len() as u64));
+                let res = |layout: u32, of: &[(u32, wgpu::BindingResource)]| device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipe.get_bind_group_layout(layout), entries: &of.iter().map(|(b, r)| wgpu::BindGroupEntry { binding: *b, resource: r.clone() }).collect::<Vec<_>>() });
+                let u = uniform_init(&device, "sdf u", &u);
+                let g0 = res(0, &[(5, wgpu::BindingResource::TextureView(&pool)), (6, wgpu::BindingResource::TextureView(&pages)), (7, wgpu::BindingResource::Sampler(&samp)), (12, wgpu::BindingResource::TextureView(&dense)), (14, wgpu::BindingResource::TextureView(&rec)), (15, u.as_entire_binding())]);
+                let g1 = res(1, &[(0, pb.as_entire_binding()), (1, out.as_entire_binding())]);
+                let back = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: out.size(), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+                let mut enc = device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&pipe);
+                    pass.set_bind_group(0, &g0, &[]);
+                    pass.set_bind_group(1, &g1, &[]);
+                    pass.dispatch_workgroups(pts.len().div_ceil(64) as u32, 1, 1);
+                }
+                enc.copy_buffer_to_buffer(&out, 0, &back, 0, out.size());
+                queue.submit([enc.finish()]);
+                back.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                let got: Vec<f32> = bytemuck::pod_collect_to_vec(&back.slice(..).get_mapped_range().unwrap());
+                let off = |p: &[f32; 4], d: f32| (d - (steps(Vec3::new(p[0], p[1], p[2]) / h - 0.5) - 128.0) / 127.0 * CAP).abs();
+                bad += pts.iter().zip(&got).filter(|(p, d)| !(off(p, **d) < 0.1)).count();
+                all += pts.len();
+            }
+            println!("BORDERS {:?} {compiler}: {bad} of {all} reads wrong", adapter.get_info().backend);
+            wrong.push(bad);
+        }
+        assert!(wrong.iter().all(|w| *w == 0), "{wrong:?}");
+    }
+
     /// The pool holds the cap's slots, or all a scene can need if that is less: the bricks of the levels that stay, and
     /// a whole window of each that moves.
     #[test]

@@ -109,16 +109,24 @@ fn clip_dense(L: i32, p: vec3f, s: ptr<function, f32>) -> f32 {
   *s = select(-1., 1., v > 0.);
   return abs(v) - hd * (sqrt(dot(t, 1. - t)) + length(g - gc));
 }
-// From window level L0 (clip_level, >= 0) up: the finest level whose brick at p is filled (its page word k in *e;
-// the coarsest level's, filled or not)
-fn clip_fill(p: vec3f, L0: i32, k: i32, e: ptr<function, u32>) -> i32 {
-  var L = L0;
+// Where p is read: the level, the brick's page word there, p's voxel cell, and p from the brick's first voxel, in voxels. The
+// cell is found once for all of them: on a border between bricks two roundings of it could name one brick's slot and the
+// other's place, 8 voxels away.
+struct ClipAt { L: i32, e: u32, c: vec3i, l: vec3f }
+fn clip_at(L: i32, p: vec3f, k: i32) -> ClipAt {
+  let g = p / su.clip_lv[L].x - .5; let c = vec3i(floor(g)); let b = c >> vec3u(3u);
+  return ClipAt(L, clip_page(L, b, k), c, g - vec3f(b * 8));
+}
+// From window level L0 (clip_level, >= 0) up: at the finest level whose brick at p is filled (k: the static page or the
+// movers'; the coarsest level's, filled or not)
+fn clip_fill(p: vec3f, L0: i32, k: i32) -> ClipAt {
+  var L = L0; var a: ClipAt;
   loop {
-    *e = clip_page(L, vec3i(floor(p / su.clip_lv[L].x - .5)) >> vec3u(3u), k);
-    if (*e != CLIP_UNFILLED || L >= i32(su.clip.x) - 1) { break; }
+    a = clip_at(L, p, k);
+    if (a.e != CLIP_UNFILLED || L >= i32(su.clip.x) - 1) { break; }
     L++;
   }
-  return L;
+  return a;
 }
 // static distance at p (a lower bound off the band), the level read (-1: outside every window) and its voxel size
 fn clip_dh(p: vec3f, h: ptr<function, f32>, lv: ptr<function, i32>) -> f32 { return clip_dh_l(p, clip_level(p), h, lv); }
@@ -131,25 +139,23 @@ fn clip_dh_l(p: vec3f, L: i32, h: ptr<function, f32>, lv: ptr<function, i32>) ->
     let lo = c.yzw * c.x; let hi = lo + 8. * su.clip.y * c.x;
     return max(length(p - clamp(p, lo, hi)), c.x);
   }
-  var e: u32; let F = clip_fill(p, L, 0, &e); *lv = F;
-  return clip_dh_e(p, F, e, h);
+  let a = clip_fill(p, L, 0); *lv = a.L;
+  return clip_dh_a(p, a, h);
 }
-// clip_dh given p's filled level L and its static page word e there
-fn clip_dh_e(p: vec3f, L: i32, e: u32, h: ptr<function, f32>) -> f32 {
-  let c = su.clip_lv[L]; *h = c.x;
-  let g = p / c.x - .5; let b = vec3i(floor(g)) >> vec3u(3u);
+// clip_dh given where p is read
+fn clip_dh_a(p: vec3f, a: ClipAt, h: ptr<function, f32>) -> f32 {
+  let L = a.L; let e = a.e; let c = su.clip_lv[L]; *h = c.x;
   var sg: f32; let dn = clip_dense(L, p, &sg);
   // the coarsest level's brick without a slot (a cache too small for it): its dense bound, at least a quarter voxel
   if (e == CLIP_UNFILLED) { return sg * max(dn, .25 * c.x); }
   if (e >= CLIP_NO_SLOT) {
-    let dc = clip_dc(e); let ctr = (vec3f(b * 8) + 4.5) * c.x;
+    let dc = clip_dc(e); let ctr = (vec3f((a.c >> vec3u(3u)) * 8) + 4.5) * c.x;
     var r = max(abs(dc) - length(p - ctr), (CLIP_BAND - .8660254) * c.x);
     if ((sg > 0.) == (dc > 0.)) { r = max(r, dn); }
     return select(-r, r, dc > 0.);
   }
   if (dn >= su.clip.w * c.x) { return sg * dn; }
-  let l = g - vec3f(b * 8);
-  return clip_rec(clip_dec(textureSampleLevel(sdf_vol, sdf_samp, (clip_slot(e) + l + .5) * su.clip_pool.xyz, 0.).r, c.x), e & ~CLIP_LIGHT, l, c.x);
+  return clip_rec(clip_dec(textureSampleLevel(sdf_vol, sdf_samp, (clip_slot(e) + a.l + .5) * su.clip_pool.xyz, 0.).r, c.x), e & ~CLIP_LIGHT, a.l, c.x);
 }
 // The stretch (t0, t1) of the ray o + r t over which level L (clip_level at t, -1: none) stays the finest window
 // holding the points: inside L's window shrunk by e and outside L - 1's grown by e (e: .05 of that level's voxel, far
@@ -192,13 +198,12 @@ fn clip_vox(lv: i32, c: vec3i) -> vec2f {
 // brick holding p's cell (its apron holds the upper neighbours' first layer): one page read; none without a slot
 fn clip_id(p: vec3f, lv: i32) -> f32 {
   if (lv < 0) { return 0.; }
-  return clip_id_e(p, lv, clip_page(lv, vec3i(floor(p / su.clip_lv[lv].x - .5)) >> vec3u(3u), 0));
+  return clip_id_a(clip_at(lv, p, 0));
 }
-// clip_id given that brick's static page word e
-fn clip_id_e(p: vec3f, lv: i32, e: u32) -> f32 {
-  if (e >= CLIP_NO_SLOT) { return 0.; }
-  let b = vec3i(floor(p / su.clip_lv[lv].x - .5)); let k = b >> vec3u(3u);
-  let o = vec3i(clip_slot(e)) + b - k * 8;
+// clip_id given where p is read
+fn clip_id_a(a: ClipAt) -> f32 {
+  if (a.e >= CLIP_NO_SLOT) { return 0.; }
+  let o = vec3i(clip_slot(a.e)) + (a.c & vec3i(7));
   var best = 1e9; var id = 0.;
   for (var j = 0; j < 8; j++) {
     let v = textureLoad(sdf_vol, o + vec3i(j & 1, (j >> 1) & 1, j >> 2), 0).rg;
@@ -263,10 +268,9 @@ fn clip_mv(p: vec3f, L0: i32) -> vec2f {
   var r = vec2f(1e9, -1.); var far = -1e9; var held = false;
   if (!MOVERS_IN_CLIP) { return r; }
   if (L0 >= 0) {
-    var e: u32; let L = clip_fill(p, L0, 1, &e);
-    let c = su.clip_lv[L]; let g = p / c.x - .5; let b = vec3i(floor(g)) >> vec3u(3u);
+    let a = clip_fill(p, L0, 1); let e = a.e; let c = su.clip_lv[a.L];
     if (e < CLIP_NO_SLOT) {
-      let l = g - vec3f(b * 8); let o = clip_mv_slot(e); let k = 1. / (9. * f32(MV_XY));
+      let l = a.l; let o = clip_mv_slot(e); let k = 1. / (9. * f32(MV_XY));
       let d = clip_dec(textureSampleLevel(sdf_mv, sdf_samp, (o + l + .5) * vec3f(k, k, su.clip_pool.w / 9.), 0.).r, c.x);
       r = vec2f(clip_rec(d, u32(su.clip.z) + e, l, c.x), clip_dec_id(textureLoad(sdf_mv, vec3i(o + round(l)), 0).g)); held = true;
       if (sdf_movers_solid || su.mv_n.w == 0u) { return r; }
@@ -445,11 +449,10 @@ fn shadow_static_id(p: vec3f) -> f32 { return shadow_static_id_d(p, clip_d(p)); 
 fn shadow_static_id_d(p: vec3f, d: f32) -> f32 { return march_static_id(p, clip_level(p), d); }
 fn march_static_id(p: vec3f, L: i32, d: f32) -> f32 {
   if (L < 0) { return 0.; }
-  var e: u32; let lv = clip_fill(p, L, 0, &e);
-  let h = su.clip_lv[lv].x;
-  if (d > 2. * h) { return 0.; }
-  if (e >= CLIP_NO_SLOT || (e & CLIP_LIGHT) == 0u) { return 0.; }
-  return clip_id_e(p, lv, e);
+  let a = clip_fill(p, L, 0);
+  if (d > 2. * su.clip_lv[a.L].x) { return 0.; }
+  if (a.e >= CLIP_NO_SLOT || (a.e & CLIP_LIGHT) == 0u) { return 0.; }
+  return clip_id_a(a);
 }
 
 // The static part of map() (d, id).
