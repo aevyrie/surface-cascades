@@ -5,7 +5,7 @@
 //! our own (PAINT).
 //!
 //! It is generated at load from a seed and a size (blocks per side): scene `bevy-city` (SEED, SIZE),
-//! `bevy-city:<seed>` or `bevy-city:<seed>:<size>`; `bevy-city-dusk` is the same city at dusk, with lit signs (LOOKS). The generator writes a glb: the kit's
+//! `bevy-city:<seed>` or `bevy-city:<seed>:<size>`; `bevy-city-dusk` is the same city at dusk, with street lamps and lit signs (LOOKS). The generator writes a glb: the kit's
 //! (assets/scenes/kenney-city-kit.glb, one mesh per piece and texture: tools/scenes/kenney_city_kit.py) with a node per
 //! placed piece, the cameras, a sun and a sky, served from memory (assets.rs `provide`); the scene loads from it as
 //! any glTF scene does (gltf_scene.rs, mesh.rs). Every placement of a piece is an instance of the piece's field, baked
@@ -20,6 +20,15 @@ use std::f32::consts::{FRAC_PI_2, PI};
 pub const KEY: &str = "bevy-city";
 /// The kit the city is built from.
 pub const KIT: &str = "assets/scenes/kenney-city-kit.glb";
+/// Kenney's street lamp (City Kit Roads, CC0), in kit units: a post on a square foot, and an arm along -z whose underside ends
+/// in a panel.
+const LAMP: &[u8] = include_bytes!("../../assets/third_party/kenney-city/city-kit-roads-2.2/light-square.glb");
+/// The swatch of its panel in its own kit's colour map.
+const LAMP_PANEL: (u32, u32) = (2, 4);
+/// Its post's colour (linear): dark iron.
+const LAMP_POST: [f32; 4] = [0.05, 0.055, 0.06, 1.0];
+/// How far its light reaches (m): bevy's default for a point light.
+const LAMP_RANGE: f32 = 20.0;
 /// The default city: SIZE × SIZE blocks.
 pub const SEED: u64 = 5;
 pub const SIZE: u32 = 12;
@@ -90,13 +99,15 @@ struct Look {
     exposure: f32,
     /// the radiances of the lit signs over the pavements, in turn (none: no signs)
     signs: &'static [[f32; 3]],
+    /// the radiance of the street lamps' panels (none: no lamps)
+    lamps: Option<[f32; 3]>,
 }
 
 const LOOKS: &[Look] = &[
     // The sun stands over the streets along x, a little to one side: it lights one row of fronts and a strip of the street,
     // and these the row in the shade. The sky is dim beside it, so the shade takes its colour from the walls around it.
-    Look { name: "", sun: Vec3::new(-0.5, 0.95, 0.5), sun_col: [1.0, 0.9, 0.76], sun_power: 15.0, sky: [0.4, 0.4, 0.4], sky_map: "assets/scenes/sky/kloofendal-haze.jpg", sky_sun: 214.2, exposure: 0.9, signs: &[] },
-    // The last sun on the upper floors under an evening sky, and streets lit by their signs. The sky is dim enough that the
+    Look { name: "", sun: Vec3::new(-0.5, 0.95, 0.5), sun_col: [1.0, 0.9, 0.76], sun_power: 15.0, sky: [0.4, 0.4, 0.4], sky_map: "assets/scenes/sky/kloofendal-haze.jpg", sky_sun: 214.2, exposure: 0.9, signs: &[], lamps: None },
+    // The last sun on the upper floors under an evening sky, and streets lit by their lamps and signs. The sky is dim enough that the
     // signs' colour shows on the streets from above too. A sign's weakest channel is weak enough to keep its
     // colour in the picture.
     Look {
@@ -109,6 +120,7 @@ const LOOKS: &[Look] = &[
         sky_sun: 217.7,
         exposure: 2.2,
         signs: &[[5.0, 0.12, 1.1], [0.08, 1.6, 2.6], [5.0, 0.8, 0.05], [1.1, 0.14, 4.0]],
+        lamps: Some([110.0, 62.0, 26.0]),
     },
 ];
 
@@ -296,6 +308,40 @@ fn signs(pieces: &[Placed], colours: usize) -> Vec<(Vec3, usize)> {
         .collect()
 }
 
+/// The street lamps of a city of size × size blocks, whatever stands on them: (foot, turn about +y). They stand on the
+/// pavements of every road between its crossroads, 1.5 units (12 m) apart, on one side and the other in turn, their arms over
+/// the roadway.
+fn lamps(size: u32) -> Vec<(Vec3, f32)> {
+    let half = size as i32 / 2;
+    let blocks = (-half..size as i32 - half).flat_map(|x| (-half..size as i32 - half).map(move |z| Vec3::new(x as f32 * PITCH_X, 0.0, z as f32 * PITCH_Z)));
+    let side = |i: i32| if i % 2 == 0 { -1.0f32 } else { 1.0 };
+    let (out, up) = (0.45, 0.02); // the middle of the pavement, and its height
+    blocks
+        .flat_map(|o| {
+            let along_x = (0..3).map(move |i| (o + Vec3::new(1.25 + 1.5 * i as f32, up, out * side(i)), if side(i) > 0.0 { 0.0 } else { PI }));
+            let along_z = (0..2).map(move |i| (o + Vec3::new(out * side(i), up, 1.25 + 1.5 * i as f32), FRAC_PI_2 * side(i)));
+            along_x.chain(along_z)
+        })
+        .collect()
+}
+
+/// The lamp's corners and normals, and the triangles of its post and arm and of its panel.
+fn lamp() -> (Vec<Vec3>, Vec<Vec3>, [Vec<u16>; 2]) {
+    let gltf::Gltf { document, blob } = gltf::Gltf::from_slice(LAMP).expect("the lamp's glb");
+    let prim = document.meshes().next().and_then(|m| m.primitives().next()).expect("the lamp's mesh");
+    let r = prim.reader(|_| blob.as_deref());
+    let pos = r.read_positions().expect("the lamp's corners").map(Vec3::from_array).collect();
+    let nrm = r.read_normals().expect("the lamp's normals").map(Vec3::from_array).collect();
+    let uv: Vec<[f32; 2]> = r.read_tex_coords(0).expect("the lamp's texture coordinates").into_f32().collect();
+    let idx: Vec<u16> = r.read_indices().expect("the lamp's triangles").into_u32().map(|i| i as u16).collect();
+    let mut parts = [vec![], vec![]];
+    for t in idx.chunks_exact(3) {
+        let [u, v] = [0, 1].map(|k| t.iter().map(|&i| uv[i as usize][k]).sum::<f32>() / 3.0);
+        parts[usize::from(((v * 4.0) as u32, (u * 8.0) as u32) == LAMP_PANEL)].extend(t);
+    }
+    (pos, nrm, parts)
+}
+
 /// A closed box of size `s` about the origin: positions, normals, indices.
 fn board(s: Vec3) -> (Vec<Vec3>, Vec<Vec3>, Vec<u16>) {
     let (mut pos, mut nrm, mut idx) = (vec![], vec![], vec![]);
@@ -408,28 +454,57 @@ pub fn generate(key: &str) -> &'static str {
             "name": p.mesh, "mesh": m, "translation": v3(p.pos * UNIT), "rotation": q4(Quat::from_rotation_y(p.turn)), "scale": v3(p.scale * UNIT),
         }));
     }
-    if !look.signs.is_empty() {
-        let (pos, nrm, idx) = board(SIGN);
+    let n_lamps = if look.lamps.is_some() { lamps(size).len() } else { 0 };
+    // corners, normals and lists of triangles in the file: the first one's accessor, the others after it
+    let mut shape = |doc: &mut serde_json::Value, pos: &[Vec3], nrm: &[Vec3], parts: &[Vec<u16>]| {
         let bytes = |v: &[Vec3]| v.iter().flat_map(|p| p.to_array()).flat_map(f32::to_le_bytes).collect::<Vec<_>>();
-        let views = [bytes(&pos), bytes(&nrm), idx.iter().flat_map(|i| i.to_le_bytes()).collect()].map(|b| view(&mut doc, &b));
+        let (lo, hi) = pos.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        let (p, n) = (view(doc, &bytes(pos)), view(doc, &bytes(nrm)));
+        let idx: Vec<_> = parts.iter().map(|i| (view(doc, &i.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>()), i.len())).collect();
         let accs = doc["accessors"].as_array_mut().unwrap();
         let a = accs.len();
-        accs.push(serde_json::json!({"bufferView": views[0], "componentType": 5126, "count": pos.len(), "type": "VEC3", "min": v3(-0.5 * SIGN), "max": v3(0.5 * SIGN)}));
-        accs.push(serde_json::json!({"bufferView": views[1], "componentType": 5126, "count": nrm.len(), "type": "VEC3"}));
-        accs.push(serde_json::json!({"bufferView": views[2], "componentType": 5123, "count": idx.len(), "type": "SCALAR"}));
+        accs.push(serde_json::json!({"bufferView": p, "componentType": 5126, "count": pos.len(), "type": "VEC3", "min": v3(lo), "max": v3(hi)}));
+        accs.push(serde_json::json!({"bufferView": n, "componentType": 5126, "count": nrm.len(), "type": "VEC3"}));
+        accs.extend(idx.iter().map(|(v, n)| serde_json::json!({"bufferView": v, "componentType": 5123, "count": n, "type": "SCALAR"})));
+        a
+    };
+    let glowing = |name: String, c: &[f32; 3]| {
+        let most = c.iter().fold(0.0f32, |a, b| a.max(*b));
+        serde_json::json!({
+            "name": name, "pbrMetallicRoughness": {"baseColorFactor": [0.05, 0.05, 0.05, 1.0], "metallicFactor": 0.0},
+            "emissiveFactor": c.map(|x| x / most), "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": most}},
+        })
+    };
+    if !look.signs.is_empty() {
+        let (pos, nrm, idx) = board(SIGN);
+        let a = shape(&mut doc, &pos, &nrm, &[idx]);
         let first = doc["meshes"].as_array().unwrap().len();
         for (i, c) in look.signs.iter().enumerate() {
             let mats = doc["materials"].as_array_mut().unwrap();
-            let most = c.iter().fold(0.0f32, |a, b| a.max(*b));
-            mats.push(serde_json::json!({
-                "name": format!("sign-{i}"), "pbrMetallicRoughness": {"baseColorFactor": [0.05, 0.05, 0.05, 1.0], "metallicFactor": 0.0},
-                "emissiveFactor": c.map(|x| x / most), "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": most}},
-            }));
+            mats.push(glowing(format!("sign-{i}"), c));
             let m = mats.len() - 1;
             doc["meshes"].as_array_mut().unwrap().push(serde_json::json!({"name": format!("sign/{i}"), "primitives": [{"attributes": {"POSITION": a, "NORMAL": a + 1}, "indices": a + 2, "material": m}]}));
         }
         for (at, c) in signs(&pieces, look.signs.len()) {
             nodes.push(serde_json::json!({"name": "sign", "mesh": first + c, "translation": v3(at * UNIT), "scale": v3(Vec3::splat(UNIT))}));
+        }
+    }
+    if let Some(c) = &look.lamps {
+        let (pos, nrm, parts) = lamp();
+        let a = shape(&mut doc, &pos, &nrm, &parts);
+        let mats = doc["materials"].as_array_mut().unwrap();
+        let m = mats.len();
+        mats.push(serde_json::json!({"name": "lamp-post", "pbrMetallicRoughness": {"baseColorFactor": LAMP_POST, "metallicFactor": 0.0, "roughnessFactor": 0.5}}));
+        mats.push(glowing("lamp-panel".into(), c));
+        let of = |k: usize| serde_json::json!({"attributes": {"POSITION": a, "NORMAL": a + 1}, "indices": a + 2 + k, "material": m + k});
+        let meshes = doc["meshes"].as_array_mut().unwrap();
+        meshes.push(serde_json::json!({"name": "street-lamp", "primitives": [of(0), of(1)]}));
+        let mesh = meshes.len() - 1;
+        for (at, turn) in lamps(size) {
+            nodes.push(serde_json::json!({
+                "name": "lamp", "mesh": mesh, "translation": v3(at * UNIT), "rotation": q4(Quat::from_rotation_y(turn)), "scale": v3(Vec3::splat(UNIT)),
+                "extras": {"light": "rect", "range": LAMP_RANGE},
+            }));
         }
     }
     // the benchmark flies from the street up the avenue to the overview
@@ -453,7 +528,7 @@ pub fn generate(key: &str) -> &'static str {
     let bytes = gltf::binary::Glb { header: glb.header, json: json.into(), bin: Some(bin.into()) }.to_vec().unwrap_or_else(|e| panic!("{KEY}: {e}"));
     let spec = format!("assets/scenes/{KEY}{}-{seed}-{size}.glb", look.name);
     crate::assets::provide(&crate::assets::file(&spec), bytes);
-    println!("{KEY}: seed {seed}, size {size}: {} pieces, {:.0} ms", pieces.len(), t0.elapsed().as_secs_f64() * 1e3);
+    println!("{KEY}: seed {seed}, size {size}: {} pieces, {n_lamps} lamps, {:.0} ms", pieces.len(), t0.elapsed().as_secs_f64() * 1e3);
     Box::leak(spec.into_boxed_str())
 }
 
@@ -531,6 +606,28 @@ mod tests {
         for t in idx.chunks_exact(3) {
             let [a, b, c] = [0, 1, 2].map(|k| pos[t[k] as usize]);
             assert!((b - a).cross(c - a).dot(nrm[t[0] as usize]) > 0.0 && a.dot(nrm[t[0] as usize]) > 0.0);
+        }
+    }
+
+    /// The lamp's panel faces down and is a part of its arm's end; the lamps stand on the pavements, their panels over the roadway.
+    #[test]
+    fn lamps_light_the_roads() {
+        let (pos, _, [post, panel]) = lamp();
+        assert!(post.len() > panel.len() && !panel.is_empty());
+        let mut mid = Vec3::ZERO;
+        for t in panel.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| pos[t[k] as usize]);
+            assert!((b - a).cross(c - a).normalize().y < -0.99);
+            mid += (a + b + c) / panel.len() as f32;
+        }
+        let all = lamps(SIZE);
+        println!("default city: {} lamps", all.len());
+        assert_eq!(all.len(), 5 * (SIZE * SIZE) as usize);
+        // from the middle of the nearest road
+        let off = |p: Vec3| [(p.x, PITCH_X), (p.z, PITCH_Z)].map(|(v, pitch)| (v - (v / pitch).round() * pitch).abs()).into_iter().fold(f32::MAX, f32::min);
+        for (foot, turn) in all {
+            let light = foot + Quat::from_rotation_y(turn) * mid;
+            assert!((off(foot) - 0.45).abs() < 1e-3 && off(light) < 0.3, "{foot} {light}");
         }
     }
 
