@@ -14,9 +14,7 @@ struct HitU { d: vec4u, h: vec4u }
 @group(1) @binding(1) var<storage, read_write> hits: array<u32>;
 @group(1) @binding(2) var<storage, read_write> hit_out: array<vec4f>;
 @group(1) @binding(3) var<storage, read> view_lists: array<u32>;   // the view's lists (the solver's are in hits)
-const SCR_WORDS: u32 = 15u;   // = solver.rs SCR_WORDS
-const HIT_CHANGED: u32 = 1u << 17u;   // cascade.wgsl
-const HIT_WATCH: u32 = 1u << 18u;     // hit_put.wgsl
+const SCR_WORDS: u32 = 14u;   // = solver.rs SCR_WORDS
 const HIT_MARK: u32 = 19u;
 const HIT_HERE: u32 = 0xffffffffu;
 fn word_f(o: u32) -> f32 { return bitcast<f32>(hits[o]); }
@@ -36,13 +34,13 @@ fn put3(o: u32, v: vec3f) { hits[o] = bitcast<u32>(v.x); hits[o + 1u] = bitcast<
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
   let i = list_at(wid, li); if (i >= list(hu.d.w)) { return; }
   let e = list(hu.d.w + 2u + i);
-  // the words of its weight, its point (where its light goes too) and the solver's flags, its direction, how far it lies
+  // the words of its weight, its point (where its light goes too), its direction, how far it lies
   // off its surface
-  var w: u32; var q: u32; var fl = 0u; var rd: vec3f; var dq = 0.; var to = HIT_HERE;
+  var w: u32; var q: u32; var rd: vec3f; var dq = 0.; var to = HIT_HERE;
   let kind = hu.h.x; g_fade = kind != HIT_PROBE; g_dark = (frame.direct & select(16u, 8u, kind == HIT_PROBE)) != 0u;
   if (kind == HIT_PROBE) {
     q = hu.d.z + e * SCR_WORDS; w = q + 4u; rd = get3(q + 7u); let l = length(rd); rd /= l; g_hit_gap = l - 1.; g_hit_dir = rd; to = hits[q + 11u];
-    fl = hits[q + 3u]; g_watch = (fl & HIT_WATCH) != 0u; g_since = hits[q + 10u]; g_mark = (fl >> HIT_MARK) & 3u;
+    g_mark = (hits[q + 3u] >> HIT_MARK) & 3u;
   } else {
     let a = hit_words(e >> 4u, e & 15u); w = a.x; q = a.y;
     if (kind == HIT_NEAR) { g_read = vec3f(READ_NEAR, (f32(e & 3u) + .5) / 4.); }
@@ -53,7 +51,6 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: 
   let L = wt * hit_radiance(get3(q), rd, dq, kind);
   if (to != HIT_HERE) { hit_out[to] += vec4f(L, 0.); return; }
   put3(q, L);
-  if (g_creads > 0u) { hits[q + 3u] = fl | HIT_CHANGED; }
 }
 
 @compute @workgroup_size(64)

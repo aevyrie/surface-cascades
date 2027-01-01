@@ -107,10 +107,8 @@ fn hit_albedo(mat: Material, n: vec3f, rd: vec3f) -> vec3f {
 // its merged radiance changed or, of a coarse probe, its light with its near field (near_irr.wgsl), [4k+3] that light's
 // luminance when it last counted as changed (f32 bits), or 1 while the probe waits for its first update
 // (place.wgsl). Then per slice u (64 directions of a probe, lvl.c[lv].w = the level's first slice),
-// (cascade.wgsl): [4N + 4u] the stamp of its last update, [4N + 4u + 1] the stamp it is queued to
-// run at from the lists of waiting slices (0: none), [4N + 4u + 2] its total luminance (fixed point), [4N + 4u + 3] its total
-// when it last counted as changed.
-// Only own changes wake readers, so a wake doesn't feed back on itself.
+// (cascade.wgsl): [4N + 3u] the stamp of its last update, [4N + 3u + 1] its total luminance (fixed point), [4N + 3u + 2] its
+// total when it last counted as changed.
 // Then, after the slices, VIS_WORDS per probe (vis_at(k, j);
 // light_vis.wgsl): 0 is free, 1 and 2 the frames its shadow factors of the
 // static and of the dynamic lights (Light.moving) were computed, 3 the frame a probe-ray hit last read them,
@@ -135,18 +133,6 @@ var<private> g_mark: u32 = 0u;
 // probe, whichever is more (a dim slice's change matters by what its readers receive): half a step of an 8-bit display,
 // four times rgba16f's 0.05% rounding (the rays are deterministic: below it nothing of the inputs changed)
 const CHANGE_REL: f32 = .002;
-// cascade pass: count reads, and reads of probes that changed since the reader's slice last updated (g_since, the
-// stamp of that update). A merge parent changed in that frame had run before it (dependency waves) and was merged
-// then (merge = true: only later changes count); a probe read at a hit is read through last frame's irradiance, so its
-// change in that frame was not seen yet and counts.
-var<private> g_watch: bool = false;
-var<private> g_since: u32 = 0u;
-var<private> g_reads: u32 = 0u;
-var<private> g_creads: u32 = 0u;
-fn watch_read(k: i32, merge: bool) {
-  let s = g_need[4 * k + 2];
-  if (g_watch) { g_reads += 1u; if (s != 0u && (s > g_since || (s == g_since && !merge))) { g_creads += 1u; } }
-}
 // All levels concatenated (see solver.rs): cell -> global probe index, probe pos/nrm, probe data (5 per probe).
 fn g_index(i: i32) -> i32 { return bitcast<i32>(g_need[lvl.num.w + i]); }
 // g_pn: probe positions [0, N), probe normals [N, 2N) (N = lvl.num.y), then mesh materials (3 vec4 each) — one

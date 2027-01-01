@@ -266,7 +266,7 @@ pub fn ring_binding_bytes(rings: &crate::rings::RingSet, lights: usize) -> [(&'s
         if l != 0 {
             near += n * 64 * 16;
         }
-        need += (4 + vis_words(slots) as u64) * n + 4 * n * crate::schedule::units_per_probe(r) as u64;
+        need += (4 + vis_words(slots) as u64) * n + (crate::schedule::SLICE_WORDS * crate::schedule::run_units(n as u32, r)) as u64;
     }
     need += rings.entries.iter().map(|e| e.cells() as u64).sum::<u64>();
     need += crate::lights::Blocks::new(&rings.entries.iter().map(|e| e.dims.to_array()).collect::<Vec<_>>(), rings.nls, lights, 0).words() as u64;
@@ -349,7 +349,7 @@ struct WaveUniform {
 /// Most workgroups of a dispatch of rays (cascades, near field, mover cascade) that may each leave a hit: more run in chunks
 /// of them, which share a scratch of SCR_WORDS words per ray and a list of the hits (hit_put.wgsl).
 const CHUNK_GROUPS: u32 = 8192;
-pub const SCR_WORDS: u32 = 15;
+pub const SCR_WORDS: u32 = 14;
 /// seams listed per chunk of the cascades (cascade.wgsl find): a texel whose seams find no room marches them itself
 const SEAM_ROOM: u32 = 2 * CHUNK_GROUPS * 64;
 /// a dispatch's uniform (hit_put.wgsl `Disp`): eight words
@@ -728,7 +728,7 @@ impl Solver {
             }
             base += c.n as i32;
             rad_base += c.n as i64 * (c.r * c.r) as i64;
-            ubase += c.n * crate::schedule::units_per_probe(c.r);
+            ubase += crate::schedule::run_units(c.n, c.r);
         }
         for (i, c) in init.info.iter().enumerate() {
             let d = rings.entries[i].dims;
@@ -760,14 +760,14 @@ impl Solver {
         if let Some(m) = init.movers.as_ref() {
             index_all.extend_from_slice(&m.cells);
         }
-        // need stamps (4 per probe, then 4 per probe slice, cascade.wgsl), the light visibility cache's words
+        // need stamps (4 per probe, then 3 per probe slice, cascade.wgsl), the light visibility cache's words
         // per world and mover probe (common.wgsl vis_at) and the cell index in one buffer
         // (common.wgsl g_need): one storage binding fewer, so the cascade pass stays within WebGPU's 10 storage
         // buffers per stage
         let n_units = ubase;
         let n_mv = init.movers.as_ref().map_or(0, |m| m.probes());
         lu.a[0][1] = n_mv as i32;
-        let vis_at = 4 * base + 4 * n_units as i32;
+        let vis_at = 4 * base + (crate::schedule::SLICE_WORDS * n_units) as i32;
         let need_len = vis_at + vis_words(slots) * (base + n_mv as i32);
         lu.num = [nl as i32, base, mover_cells_at, need_len];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
@@ -818,7 +818,7 @@ impl Solver {
             v.resize(v.len() + blocks.words() as usize, 0);
             storage_init_usage(device, "probe need + cell index", &v, wgpu::BufferUsages::COPY_SRC)
         };
-        assert!(n_units < 1 << 24 && nl <= MAXLV, "a waiting slice's entry holds 24 bits of slice");
+        assert!(n_units < 1 << 24 && nl <= MAXLV, "an update's entry holds 24 bits of slice");
         let bases: Vec<u32> = (0..nl).map(|i| lx.a[i][2] as u32).collect();
         let near_base = n_base as u32;
         let near_buf = storage_zeroed(device, "near field", ((n_total - near_base) as u64 * 64 * 16).max(64));
@@ -953,7 +953,7 @@ impl Solver {
             let p = prelude.clone();
             move || {
                 let text = p.text().replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
-                format!("{}\n{}\n{}\n{}", text, src("hit.wgsl"), src("hit_put.wgsl"), src("cascade.wgsl"))
+                format!("{}\n{}\n{}\n{}\n{}", text, src("hit.wgsl"), src("hit_put.wgsl"), src("waits.wgsl"), src("cascade.wgsl"))
                     .replace("const CONE_K: f32 = 0.;", &format!("const CONE_K: f32 = {:?};", std::env::var("CASC_CONE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0)))
                     .replace("const SEAM_CACHE: bool = true;", &format!("const SEAM_CACHE: bool = {};", p.seam_cache()))
             }

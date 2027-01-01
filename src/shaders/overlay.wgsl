@@ -28,7 +28,7 @@ fn first_slice(e: i32, g: i32) -> i32 {
 }
 // the frames since probe g's first slice ran
 fn age_of(g: i32) -> u32 {
-  let at = g_need[4 * (lvl.num.y + first_slice(i32(ov.col.x + .5), g))];
+  let at = g_need[4 * lvl.num.y + 3 * first_slice(i32(ov.col.x + .5), g)];
   return select(u32(frame.lod2.w) - at, 1024u, at == 0u);
 }
 

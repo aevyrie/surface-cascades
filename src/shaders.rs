@@ -55,6 +55,7 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "sdf_clip.wgsl",
     "taa.wgsl",
     "view.wgsl",
+    "waits.wgsl",
     "words.wgsl",
 );
 
@@ -252,7 +253,7 @@ pub mod tests {
             let (t, view) = (t.text(), t.view_text());
             let tv = t.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
             for (name, s) in [
-                ("cascade", format!("{tv}\n{}\n{}\n{}", src("hit.wgsl"), src("hit_put.wgsl"), src("cascade.wgsl"))),
+                ("cascade", format!("{tv}\n{}\n{}\n{}\n{}", src("hit.wgsl"), src("hit_put.wgsl"), src("waits.wgsl"), src("cascade.wgsl"))),
                 ("hit shade", format!("{tv}\n{}\n{}", src("hit.wgsl"), src("hit_shade.wgsl"))),
                 ("light_vis", format!("{t}\n{}", src("light_vis.wgsl"))),
                 ("light lists", format!("{t}\n{}", src("light_lists.wgsl"))),
@@ -324,7 +325,7 @@ pub mod tests {
             let tv = t.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
             let (hit, put) = (src("hit.wgsl"), src("hit_put.wgsl"));
             srcs.extend([
-                ("cascade", format!("{tv}\n{hit}\n{put}\n{}", src("cascade.wgsl"))),
+                ("cascade", format!("{tv}\n{hit}\n{put}\n{}\n{}", src("waits.wgsl"), src("cascade.wgsl"))),
                 ("hit shade", format!("{tv}\n{hit}\n{}", src("hit_shade.wgsl"))),
                 ("light_vis", format!("{t}\n{}", src("light_vis.wgsl"))),
                 ("light lists", format!("{t}\n{}", src("light_lists.wgsl"))),
@@ -346,7 +347,7 @@ pub mod tests {
                 ("clip fill", format!("{}\n{}\n{}", src("fields.wgsl"), src("clip_fill.wgsl"), src("clip_plain.wgsl"))),
                 ("clip fill sharp", format!("{}\n{}\n{}", src("fields.wgsl"), src("clip_fill.wgsl"), src("clip_sharp.wgsl"))),
                 ("words", src("words.wgsl").to_string()),
-                ("schedule", src("schedule.wgsl").to_string()),
+                ("schedule", format!("{}\n{}", src("schedule.wgsl"), src("waits.wgsl"))),
                 ("taa", format!("{}\n{}", src("camera.wgsl"), src("taa.wgsl"))),
                 ("motion blur", format!("{}\n{}", src("camera.wgsl"), src("motion_blur.wgsl"))),
                 ("composite", src("composite.wgsl").to_string()),
