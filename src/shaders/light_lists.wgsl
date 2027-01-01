@@ -1,12 +1,12 @@
-// The lights that reach each block of the world (light_map.wgsl), kept from frame to frame: a thread per record looks whether
-// its block came into the window, whether a light that changed reaches it or did, and whether its probes found one in
-// sight for the first time; only then it ranks its lights anew. Record 0 is the world's, which every light reaches.
+// The lights that reach each block of the world (light_map.wgsl), kept from frame to frame: a thread per block of the nodes
+// that light_walk.wgsl listed looks whether its block came into the window, whether a light that changed reaches it or did, and
+// whether its probes found one in sight for the first time; only then it ranks its lights anew, and marks the block (M_LAMPS).
+// Record 0 is the world's, which every light reaches.
 //
-// used: [0] how many lights changed this frame, then their numbers (lights.rs); then, per record (used_at), which place of
-// the world it is for, a word for light_sight.wgsl, and two masks with a bit per light: those that reach the block, and those of
+// Per record it keeps in `used` (light_used.wgsl used_at) which place of the world it is for, whether its probes found a light in
+// sight since it was made (SIGHT_NEW), and two masks with a bit per light: those that reach the block, and those of
 // them that its probes have seen since it came into the window (light_vis.wgsl rest_seen). A light unseen so far comes after
 // all others in the order for the slots.
-@group(1) @binding(0) var<storage, read_write> used: array<atomic<u32>>;
 
 // Whether light Q reaches the box about c with half side h: within its range, and in front of a rectangle's plane
 fn reaches(Q: Light, c: vec3f, h: f32) -> bool {
@@ -28,38 +28,38 @@ fn strength(Q: Light, c: vec3f, h: f32) -> f32 {
 fn sig_mix(x: u32) -> u32 { var h = x * 0x9E3779B1u; h = (h ^ (h >> 15u)) * 0x85EBCA77u; return h ^ (h >> 13u); }
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
-  let t = flat_id(gid, nwg); if (t > n_blocks()) { return; }
-  let world = t == 0u; let at = lvx.st.w + REC_WORDS * i32(t); let U = used_at(t); let mw = mask_words();
-  // the block: its entry, its place in the world (key), its box
-  var c = vec3f(0.); var h = 0.; var key = 1u;
+fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let node = atomicLoad(&used[node_list(0u) + wid.x]); let world = node == THE_WORLD; if (world && li != 0u) { return; }
+  // the block: its entry, its place among that one's, its place in the world (key), its box
+  var at = lvx.st.w; var c = vec3f(0.); var h = 0.; var key = 1u; var e = 0; var m0 = vec3i(0);
   if (!world) {
-    var e = 0; for (var i = 1; i < lvl.num.x; i++) { if (at >= lvx.o[i].w) { e = i; } }
-    let i = (at - lvx.o[e].w) / REC_WORDS; let B = block_dims(e); let s = lvx.c[e].x;
-    let m = vec3i(i % B.x, (i / B.x) % B.y, i / (B.x * B.y)); let m0 = block_first(e); let b = select(m - m0, m - m0 + B, m < m0);
+    let T = node_unpack(node); e = T.w; m0 = node_block(T.xyz, li); if (any(m0 >= block_dims(e))) { return; }
+    at = rec_at(e, m0); let b = block_here(e, m0); let s = lvx.c[e].x;
     let w = (vec3i(round((lvx.d[e].xyz - lvl.bmin.xyz) / s)) - block_org(e)) / BLOCK + b;
     let u = vec3u(w & vec3i(1023)); key = u.x | (u.y << 10u) | (u.z << 20u) | 0x40000000u;
     c = lvx.d[e].xyz + s * (vec3f(b * BLOCK - block_org(e)) + .5 * f32(BLOCK));
     // (half a cell more: a hit reads the probes of the cells beside its own)
     h = s * (.5 * f32(BLOCK) + .5);
   }
-  let sight = atomicLoad(&used[U + 1u]); if (sight != 0u) { atomicStore(&used[U + 1u], 0u); }
-  var dirty = (sight & SIGHT_NEW) != 0u;
-  if (atomicLoad(&used[U]) != key) {
+  let U = used_at(at); let mw = mask_words();
+  var dirty = atomicLoad(&used[U + 1u]) != 0u; if (dirty) { atomicStore(&used[U + 1u], 0u); }
+  let other = atomicLoad(&used[U]) != key;
+  if (other || every()) {
     atomicStore(&used[U], key); dirty = true;
     for (var w = 0u; w < mw; w++) {
       var m = 0u;
       for (var b = 0u; b < 32u; b++) { let l = 32u * w + b; if (l >= n_lights()) { break; } if (world || reaches(light_at(l), c, h)) { m |= 1u << b; } }
-      atomicStore(&used[U + 2u + w], m); atomicStore(&used[U + 2u + mw + w], 0u);
+      atomicStore(&used[U + 2u + w], m); if (other) { atomicStore(&used[U + 2u + mw + w], 0u); }
     }
   } else {
-    for (var j = 0u; j < min(atomicLoad(&used[0]), n_lights()); j++) {
-      let l = atomicLoad(&used[1u + j]); let w = U + 2u + l / 32u; let b = 1u << (l & 31u);
+    for (var j = 0u; j < n_changed(); j++) {
+      let l = atomicLoad(&used[WAS_AT + WAS * j]); let w = U + 2u + l / 32u; let b = 1u << (l & 31u);
       let was = (atomicLoad(&used[w]) & b) != 0u; let now = world || reaches(light_at(l), c, h); if (!was && !now) { continue; }
       dirty = true; if (now) { atomicOr(&used[w], b); } else { atomicAnd(&used[w], ~b); }
     }
   }
   if (!dirty) { return; }
+  if (!world) { mark_block(e, m0, M_LAMPS, u32(frame.lod2.w)); }
 
   // the strongest, at most S_SLOTS: each its number, and 1 << 16 if it moves; k: the weakest of them, once all are taken
   var id = array<u32, S_SLOTS>(); var str = array<f32, S_SLOTS>(); var n = 0u; var got = 0u; var k = 0u;

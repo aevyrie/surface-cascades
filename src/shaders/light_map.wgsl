@@ -66,10 +66,15 @@ fn slot_id(s: u32) -> u32 {
 fn slot_light(s: u32) -> Light { return light_at(slot_id(s)); }
 // the record of block b of entry e's window
 fn block_rec(e: i32, b: vec3i) -> i32 {
-  let B = block_dims(e); let w = b + block_first(e); let m = select(w, w - B, w >= B);
-  return lvx.o[e].w + REC_WORDS * (m.x + B.x * (m.y + B.y * m.z));
+  let w = b + block_first(e); return rec_at(e, select(w, w - block_dims(e), w >= block_dims(e)));
 }
-// the blocks of all entries, and the records' masks: their words, one record's, and its words in `used`
+// of the block at place m (blocks.wgsl) of entry e; and the block whose record is at `at`: its place, its entry
+fn rec_at(e: i32, m: vec3i) -> i32 { let B = block_dims(e); return lvx.o[e].w + REC_WORDS * (m.x + B.x * (m.y + B.y * m.z)); }
+fn rec_block(at: i32) -> vec4i {
+  var e = 0; for (var j = 1; j < lvl.num.x; j++) { if (at >= lvx.o[j].w) { e = j; } }
+  let i = (at - lvx.o[e].w) / REC_WORDS; let B = block_dims(e); return vec4i(i % B.x, (i / B.x) % B.y, i / (B.x * B.y), e);
+}
+// the blocks of all entries, and the records' masks: their words, and one record's
 fn n_blocks() -> u32 {
   let e = lvl.num.x - 1; let B = block_dims(e); return u32((lvx.o[e].w - lvx.st.w) / REC_WORDS - 1 + B.x * B.y * B.z);
 }
@@ -77,7 +82,6 @@ fn mask_words() -> u32 { return (n_lights() + 31u) / 32u; }
 fn rest_at(at: i32) -> u32 {
   let i = u32((at - lvx.st.w) / REC_WORDS); return u32(lvx.st.w) + u32(REC_WORDS) * (1u + n_blocks()) + 2u * mask_words() * i;
 }
-fn used_at(i: u32) -> u32 { return 1u + n_lights() + (2u + 2u * mask_words()) * i; }
 // The lights past the slots (g_lm.n of them), one after the other: NO_LIGHT after the last
 const NO_LIGHT: u32 = 0xffffffffu;
 var<private> g_rest_w: u32; var<private> g_rest_end: u32; var<private> g_rest_m: u32;
@@ -100,10 +104,8 @@ fn rest_next() -> u32 {
 // a march to light id found it in sight; whether none of the block's has (light_vis.wgsl has its own; to the others these say nothing)
 fn rest_seen(id: u32) {}
 fn rest_unseen(id: u32) -> bool { return false; }
-// light_lists.wgsl `used`, a record's second word: the slots that a probe sees or hasn't tested, and
-const SIGHT_ANY: u32 = 1u << 30u;    // a probe is in the block
-const SIGHT_REST: u32 = 1u << 29u;   // one hasn't tested the lights past the slots
-const SIGHT_NEW: u32 = 1u << 28u;    // a light came in sight of the block for the first time
+// light_lists.wgsl `used`, a record's second word: a light came in sight of the block for the first time
+const SIGHT_NEW: u32 = 1u;
 // the record of the block of entry e that holds p; -1: p is outside its window
 fn block_of(e: i32, p: vec3f) -> i32 {
   let c = vec3i(floor((p - lvx.d[e].xyz) / lvx.c[e].x));

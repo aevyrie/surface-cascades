@@ -809,12 +809,14 @@ property of the light, past which it gives nothing, and toward which its light f
 The scene file may give it (extras {"range": metres}); a light without one gets, once, when it is made, the distance at
 which its full power gives a surface facing it an irradiance of 0.004. Dimming, switching or colouring a light leaves its range as
 it is, and nothing about the camera or its exposure enters.
-Each level entry's window is cut into blocks of 4³ cells, aligned to the world, and each block keeps a record of the lights that reach it. A
+Each level entry's window is cut into blocks of 4³ cells, aligned to the world (`blocks.wgsl`), and each block keeps a record of the lights that reach it. A
 light reaches a block whose box, half a cell wider each way for the probes that a hit in it reads, lies within its range and, for a
-rectangle, in front of its plane. The records stay in place as the window moves and are kept from frame to frame: every frame, before the probes are placed, a compute
-pass has a thread per block find whether the block came into the window, whether a light that changed reaches it or did, and whether its probes
-found a light in sight for the first time. Only then the block ranks its lights anew, from a mask it keeps with a bit per light. So while
-the lights stand still a block costs a look at its words, whatever the number of lights, and a moving light costs the blocks it reaches. Hits, probes and visible pixels all read the record of the finest block they lie in.
+rectangle, in front of its plane. The records stay in place as the window moves and are kept from frame to frame. Every frame, before the probes are placed, a thread per node
+of the tree of blocks (4³ blocks) finds whether one of its blocks may have work (`light_walk.wgsl`): its entry's window moved, a light that changed reaches it or
+did, or its marks say that a probe's march told something new. Only the blocks of those nodes are looked at, a thread each: whether the block came into the window, whether
+a changed light reaches it or did, and whether its probes
+found a light in sight for the first time. Only then the block ranks its lights anew, from a mask it keeps with a bit per light, and is marked. So while
+the lights and the camera stand still no block is looked at, whatever the number of lights, and a moving light costs the blocks it reaches. Hits, probes and visible pixels all read the record of the finest block they lie in.
 A block's record gives the lights slots, the bit or byte by which the shadow masks and factors know them: as many as the
 scene has lights, at most 23 (compiled in, so the passes' per-light arrays hold no more). Where more lights reach a
 block, the strongest of those in sight take the slots and the rest stand past them. A light is in sight of a block once a march from one of its
@@ -828,8 +830,9 @@ walking the block's mask of them (a word per 32 lights of the scene, little besi
 pays for the lights that shine where it is. A coarse block that many lights shine in still has them all evaluated.
 After the probes' shadow factors, and before anything else reads a light, a block's record gives no more the lights that none of its probes sees
 (`light_sight.wgsl`): hits and pixels there don't evaluate them, and the shadow grid keeps their factor as 0. A probe sees a light where its march through the
-static field alone leaves some of it. What moves only adds shadow, so the word holds whatever moves, and each frame
-asks the probes' current factors again. The lights past the slots go by whether a march ever found them in sight. In doubt a light stays: one that
+static field alone leaves some of it. What moves only adds shadow, so the word holds whatever moves. The same walk picks the blocks for
+this, by the marks: a record made anew, a cell that got a probe, a probe in or next to the block that saw or lost a light or tested one for the first time,
+and, as long as it is there, a moving object. The lights past the slots go by whether a march ever found them in sight. In doubt a light stays: one that
 moves, one that a probe of the block hasn't tested since the lights last changed (every probe of a block that is read gets tested, read itself or not), all of a block
 without probes, and all of one that a moving object touches, whose surfaces the block's probes don't stand for. The probes of the cells next to the block count
 too, as its edge reads them.

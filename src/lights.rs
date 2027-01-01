@@ -91,6 +91,17 @@ pub struct Lamps {
     shape: Vec<[f32; 11]>,
     moved: Vec<u32>,
     since: Vec<u32>,
+    /// of those that the last `step` found changed, in its order: each one's ball before
+    was: Vec<[f32; 4]>,
+}
+
+/// A lamp's middle and its range, as light_used.wgsl has them: a range of 0 has no end, below 0 it is off.
+fn ball([a, b, c, _]: &Record) -> [f32; 4] {
+    if a[3] == 0.0 {
+        return [0.0, 0.0, 0.0, -1.0];
+    }
+    let mid = [0, 1, 2].map(|i| a[i] + 0.5 * (b[i] + c[i]));
+    [mid[0], mid[1], mid[2], b[3]]
 }
 
 impl Lamps {
@@ -100,7 +111,7 @@ impl Lamps {
     }
 
     pub fn new(room: usize) -> Self {
-        Self { sent: vec![NONE; room], shape: vec![[0.0; 11]; room], moved: vec![0; room], since: vec![0; room] }
+        Self { sent: vec![NONE; room], shape: vec![[0.0; 11]; room], moved: vec![0; room], since: vec![0; room], was: vec![] }
     }
 
     /// The light slots of the scene (common.wgsl S_SLOTS).
@@ -127,6 +138,7 @@ impl Lamps {
         // moves, static DYN_HOLD frames after its last move) and every move of a light in it.
         let (mut any, mut still, mut moving) = (0, 1, 1);
         let mut changed = vec![];
+        self.was.clear();
         for (i, mut r) in now.into_iter().enumerate() {
             let [a, b, c, d] = r;
             let shape = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], c[0], c[1], c[2], d[3]];
@@ -148,6 +160,7 @@ impl Lamps {
                 moving = moving.max(m + DYN_HOLD);
             }
             if r != self.sent[i] {
+                self.was.push(ball(&self.sent[i]));
                 self.sent[i] = r;
                 changed.push((i, r));
             }
@@ -194,69 +207,105 @@ impl Blocks {
         self.count * (self.rec + 2 * self.mask)
     }
 
-    /// Those of light_lists.wgsl `used`.
-    fn used(&self) -> u32 {
-        1 + self.lamps + self.count * (2 + 2 * self.mask)
+    /// Where light_used.wgsl `used` has the records' words, its two lists of nodes (`nodes` of them, and the world), and its end.
+    fn used(&self, nodes: u32) -> [u32; 4] {
+        let recs = WAS_AT + WAS * self.lamps;
+        let first = recs + self.count * (2 + 2 * self.mask);
+        [recs, first, first + 1 + nodes, first + 2 * (1 + nodes)]
     }
 }
 
-/// Keeps what lamps reach each block of the world (light_lists.wgsl), and which of them its probes see (light_sight.wgsl).
+/// light_used.wgsl: the words per light that changed, and where the first's are
+const WAS: u32 = 5;
+const WAS_AT: u32 = 7;
+
+/// Keeps what lamps reach each block of the world (light_lists.wgsl), and which of them its probes see (light_sight.wgsl), each
+/// for the nodes of blocks where something changed (light_walk.wgsl).
 pub struct ListPass {
-    pipe: Pipe<wgpu::ComputePipeline>,
-    sight: [Pipe<wgpu::ComputePipeline>; 2],
+    /// for the lists, for the sight: the walk over the nodes, and the pass over those it found
+    pipes: [[Pipe<wgpu::ComputePipeline>; 2]; 2],
+    walk_bg: wgpu::BindGroup,
     bg: wgpu::BindGroup,
     pub used: wgpu::Buffer,
-    blocks: u32,
+    sizes: wgpu::Buffer,
+    nodes: u32,
+    at: [u32; 4],
+    /// the last frame whose changes both passes took in, by the number that marks go by, and each entry's window then
+    done: std::sync::atomic::AtomicU32,
+    frame: u32,
+    windows: Vec<[i32; 3]>,
 }
 
 impl ListPass {
-    pub fn new(device: &wgpu::Device, blocks: &Blocks, g0: &wgpu::BindGroupLayout, source: impl Fn(&'static str) -> String + Clone + Send + Sync + 'static) -> Self {
+    /// `dims`: the entries' windows (cells).
+    pub fn new(device: &wgpu::Device, blocks: &Blocks, dims: &[[i32; 3]], g0: &wgpu::BindGroupLayout, source: impl Fn(&'static str) -> String + Clone + Send + Sync + 'static) -> Self {
         let l = layout(device, "light lists", &[storage_entry(0, false)]);
-        let used = storage_zeroed(device, "light lists used", 4 * blocks.used() as u64);
+        let lw = layout(device, "light walk", &[storage_entry(0, false), storage_entry(1, false)]);
+        let nodes: u32 = dims.iter().map(|d| crate::blocks::block_dims(*d).map(|b| b.div_ceil(4)).iter().product::<i32>() as u32).sum();
+        let at = blocks.used(nodes);
+        let used = storage_zeroed(device, "light lists used", 4 * at[3] as u64);
+        let sizes = storage_init_usage(device, "light walk sizes", &SIZES, wgpu::BufferUsages::INDIRECT);
+        let walk_bg = bind_group(device, "light walk", &lw, &[used.as_entire_binding(), sizes.as_entire_binding()]);
         let bg = bind_group(device, "light lists", &l, &[used.as_entire_binding()]);
-        let sight = [("light sight", "look"), ("light drop", "drop")].map(|(label, entry)| {
-            let s = source.clone();
-            compute_pipeline_entry(device, label, move || s("light_sight.wgsl"), entry, &[g0, &l])
+        let pipes = [("light walk", "lists", "light lists", "light_lists.wgsl"), ("light sight walk", "sight", "light sight", "light_sight.wgsl")].map(|(walk, entry, label, file)| {
+            let (w, s) = (source.clone(), source.clone());
+            [compute_pipeline_entry(device, walk, move || w("light_walk.wgsl"), entry, &[g0, &lw]), compute_pipeline(device, label, move || s(file), &[g0, &l])]
         });
-        Self { pipe: compute_pipeline(device, "light lists", move || source("light_lists.wgsl"), &[g0, &l]), sight, bg, used, blocks: blocks.count }
+        Self { pipes, walk_bg, bg, used, sizes, nodes, at, done: Default::default(), frame: 0, windows: vec![[i32::MIN; 3]; dims.len()] }
     }
 
     pub fn ready(&self) -> bool {
-        self.pipe.get().is_some() && self.sight.iter().all(|p| p.get().is_some())
+        self.pipes.iter().flatten().all(|p| p.get().is_some())
     }
 
-    /// The lamps that changed this frame. (A frame that no pass follows, as the pipelines compile, loses nothing: the first pass starts
-    /// every block anew.)
-    pub fn changed(&self, uploads: &mut Uploads, ids: impl Iterator<Item = u32>) {
-        let mut w = vec![0];
-        w.extend(ids);
-        w[0] = w.len() as u32 - 1;
+    /// This frame's: its number for the marks (0: it has none), where each entry's window starts (cells), and the numbers of the lamps
+    /// that changed, with the lamps. After a frame that the passes missed, or that left no marks, every block is due, and finds the lamps that reach it anew.
+    pub fn changed(&mut self, uploads: &mut Uploads, frame: u32, windows: impl Iterator<Item = [i32; 3]>, ids: impl Iterator<Item = u32>, lamps: &Lamps) {
+        let every = frame == 0 || *self.done.get_mut() == 0 || *self.done.get_mut() + 1 != frame;
+        self.frame = frame;
+        let mut w = vec![lamps.was.len() as u32, every as u32, self.at[0], self.at[1], self.at[2], 0, 0];
+        for (e, (o, was)) in windows.zip(&mut self.windows).enumerate() {
+            if o != *was {
+                *was = o;
+                w[5 + e / 32] |= 1 << (e % 32);
+            }
+        }
+        for (i, b) in ids.zip(&lamps.was) {
+            w.push(i);
+            w.extend(b.map(f32::to_bits));
+        }
         uploads.write_buffer(&self.used, 0, bytemuck::cast_slice(&w));
+        uploads.write_buffer(&self.sizes, 0, bytemuck::cast_slice(&SIZES));
     }
 
+    /// Before every pass that looks a light up.
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup) {
-        let Some(pipe) = self.pipe.get() else { return };
-        serial_barrier(enc);
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light lists"), timestamp_writes: timer.writes("light lists") });
-        pass.set_pipeline(&pipe);
-        pass.set_bind_group(0, g0, &[]);
-        pass.set_bind_group(1, &self.bg, &[]);
-        dispatch_1d(&mut pass, self.blocks);
+        // (the nodes, and the world)
+        self.run(enc, timer, g0, 0, "light lists", 1 + self.nodes);
     }
 
-    /// Takes the lights that none of a block's probes sees out of its record, after the shadow factors of these `probes`.
-    pub fn drop_dark(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup, probes: u32) {
-        let [Some(look), Some(drop)] = self.sight.each_ref().map(|p| p.get()) else { return };
+    /// Takes the lights that none of a block's probes sees out of its record, after the probes' shadow factors.
+    pub fn drop_dark(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup) {
+        self.run(enc, timer, g0, 1, "light sight", self.nodes);
+        self.done.store(self.frame, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn run(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup, i: usize, label: &'static str, threads: u32) {
+        let [Some(walk), Some(pipe)] = self.pipes[i].each_ref().map(|p| p.get()) else { return };
         serial_barrier(enc);
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light sight"), timestamp_writes: timer.writes("light sight") });
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(label) });
         pass.set_bind_group(0, g0, &[]);
+        pass.set_bind_group(1, &self.walk_bg, &[]);
+        pass.set_pipeline(&walk);
+        dispatch_1d(&mut pass, threads);
         pass.set_bind_group(1, &self.bg, &[]);
-        pass.set_pipeline(&look);
-        dispatch_1d(&mut pass, probes);
-        pass.set_pipeline(&drop);
-        dispatch_1d(&mut pass, self.blocks);
+        pass.set_pipeline(&pipe);
+        pass.dispatch_workgroups_indirect(&self.sizes, 12 * i as u64);
     }
 }
+
+/// The two passes' dispatches before the walks have counted their nodes
+const SIZES: [u32; 6] = [0, 1, 1, 0, 1, 1];
 
 #[cfg(test)]
 mod tests {

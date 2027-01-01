@@ -85,7 +85,9 @@ struct VisCount { x: atomic<u32>, y: u32, z: u32, n: atomic<u32>, mode: u32, at:
 fn rest_seen(id: u32) {
   if (n_lights() <= S_SLOTS) { return; }
   let U = g_need[g_lm.at + 5]; let w = U + 2u + mask_words() + id / 32u; let b = 1u << (id & 31u);
-  if ((atomicLoad(&used[w]) & b) == 0u) { atomicOr(&used[w], b); atomicOr(&used[U + 1u], SIGHT_NEW); }
+  if ((atomicLoad(&used[w]) & b) == 0u) { atomicOr(&used[w], b); atomicOr(&used[U + 1u], SIGHT_NEW);
+    let B = rec_block(g_lm.at); mark_block(B.w, B.xyz, M_FACTORS, u32(frame.lod2.w));
+  }
 }
 fn rest_unseen(id: u32) -> bool {
   return ((atomicLoad(&used[g_need[g_lm.at + 5] + 2u + mask_words() + id / 32u]) >> (id & 31u)) & 1u) == 0u;
@@ -125,6 +127,19 @@ fn vis_point(k: i32) -> VisProbe {
   let i = k - lvl.num.y; let p = mv_loc(2 * i); let n = mv_loc(2 * i + 1); let m = i32(p.w + .5);
   let ok = mu.a.y != 0u && mu.info[m].y != 0 && i32(n.w + .5) >= mv_lv(m) && mv_dat(i, 0).w <= .5;
   return VisProbe(mu.pos[m].xyz + mu.rot[m] * p.xyz, normalize(mu.rot[m] * n.xyz), m, ok);
+}
+// Tells the blocks that hold world probe k's cell or one around it, whose lights its factors speak for (light_sight.wgsl): that a hit read the
+// probe lately, or (told) that its factors say something new
+fn tell_blocks(k: i32, told: bool) {
+  let e = entry_of(k); let F = u32(frame.sun_col.w);
+  let c = index_cell(e, i32(g_pn[lvl.num.y + k].w)); let lo = max(c - 1, vec3i(0)); let hi = min(c + 1, lvx.b[e].xyz - 1);
+  let n = (hi + block_org(e)) / BLOCK - (lo + block_org(e)) / BLOCK;
+  for (var j = 0; j < 8; j++) {
+    let a = vec3i(j & 1, (j >> 1u) & 1, j >> 2u); if (any(a > n)) { continue; }
+    let m = cell_block(e, select(lo, hi, a == vec3i(1)));
+    if (told) { mark_block(e, m, M_FACTORS, u32(frame.lod2.w)); continue; }
+    let at = rec_at(e, m) + REC_READ; if (g_need[at] != F) { g_need[at] = F; }
+  }
 }
 // What probe k needs this frame:
 // - m: the lights whose shadow factors to march, for probes read at probe-ray hits recently (hits don't read them without
@@ -172,6 +187,7 @@ fn vis_need(k: i32, q: VisProbe) -> VisNeed {
   let recent = !(frame.lod2.x > 0.) || u32(frame.lod2.w) <= VIS_HOLD;
   let asked = (recent && world) || g_need[vis_at(k, 3)] + VIS_HOLD >= F;
   if ((!asked && !world) || frame.direct == 0u) { return r; }
+  if (asked && world) { tell_blocks(k, false); }
   g_lm = vis_map(k, q);
   if (!asked && (g_need[g_lm.at + REC_READ] + VIS_HOLD < F || (g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && g_need[vis_at(k, VIS_SIG)] == g_lm.sig))) { return r; }
   r.read = true; r.rho = 2. * vis_spacing(k, q);
@@ -206,6 +222,7 @@ fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   // a full refresh takes every static light present, unless nothing moving changed since the last one: then every
   // factor holds as it is
   let held = r.due && r.cur && frame.static_lights.y <= g_need[vis_at(k, 1)];
+  if (q.mv < 0 && g_need[vis_at(k, VIS_SIG)] != g_lm.sig) { tell_blocks(k, true); }
   let odd = vis_take(k);
   var m = r.m | odd;
   if (r.due && !held) { for (var o = vis_still(); o != 0u; o &= o - 1u) { let i = firstTrailingBit(o); if (!light_ends(q.P, r.rho, slot_light(i))) { m |= 1u << i; } } }
@@ -247,7 +264,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     // straight into g_vis_in (DXC loses them through a local array copied there: the stored light would lack the sun)
     let E = select(0u, g_need[vis_at(k, VIS_STATIC)], cur);
     var ex = 0u; if ((e & VP_HELD) != 0u) { ex = E & vis_still(); }
-    let sm = g_need[vis_at(k, VIS_SMASK)]; var SM = select(sm & ~ALL_SLOTS, sm, cur);
+    let sm = g_need[vis_at(k, VIS_SMASK)]; var SM = select(sm & ~ALL_SLOTS, sm, cur); var told = !cur && due;
     var j = vq[at + 1u];
     for (var w = 0u; w < S_WORDS; w++) {
       var v = g_need[vis_at(k, 4 + i32(w))]; var s = g_need[vis_at(k, VIS_SFAC + i32(w))];
@@ -255,13 +272,17 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         let b = (1u << (4u * w)) << c; if ((m & b) == 0u) { continue; }
         let r = vq[j]; j++; let sh = 8u * c;
         if ((r & VR_FAC) != 0u) { v = insertBits(v, r & 255u, sh, 8u); }
-        if ((r & VR_STAT) != 0u) { s = insertBits(s, (r >> 8u) & 255u, sh, 8u); SM |= b; }
+        if ((r & VR_STAT) != 0u) {
+          let f = (r >> 8u) & 255u; told |= (SM & b) == 0u || (((s >> sh) & 255u) != 0u) != (f != 0u);
+          s = insertBits(s, f, sh, 8u); SM |= b;
+        }
         if ((r & VR_CLEAR) != 0u) { ex |= b; }
       }
       g_need[vis_at(k, 4 + i32(w))] = v; g_need[vis_at(k, VIS_SFAC + i32(w))] = s;
       if (S_VEC == 1u) { g_vis_in[0][w] = v; } else { g_vis_in[w / 4u][w % 4u] = v; }
     }
     g_need[vis_at(k, VIS_SMASK)] = SM;
+    if (q.mv < 0 && (told || ((e & VP_REST) != 0u && (sm & VIS_ASKED) == 0u))) { tell_blocks(k, true); }
     if (due) { g_need[vis_at(k, 1)] = F; g_need[vis_at(k, VIS_STATIC)] = ex; }
     // a factor marched again with the moving objects is no longer a kept static-only one
     else { g_need[vis_at(k, VIS_STATIC)] &= ~m; }

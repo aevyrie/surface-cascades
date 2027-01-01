@@ -983,7 +983,7 @@ impl Solver {
         });
         let casc_pipe = [("cascade trace", "main"), ("cascade march", "march"), ("cascade resolve", "resolve"), ("cascade merge", "merge")].map(|(l, e)| compute_pipeline_entry(device, l, casc_src.clone(), e, &[&g0_layout, &casc_layout]));
         let p = prelude.clone();
-        let lists = crate::lights::ListPass::new(device, &blocks, &g0_layout, move |file| format!("{}\n{}", p.text(), src(file)));
+        let lists = crate::lights::ListPass::new(device, &blocks, &dims, &g0_layout, move |file| format!("{}\n{}\n{}", p.text(), src("light_used.wgsl"), src(file)));
         let p = prelude.clone();
         let vis = prelude.vis_cache().then(|| {
             // the marches and the probes with work, written by the scan (VisArgs: per dispatch [workgroups, 1, 1, count,
@@ -1213,7 +1213,8 @@ impl Solver {
         let f = self.vis_frame;
         let at = self.mats_at + 3 * self.mats.len() as u64 + 4 * self.lights.len() as u64;
         let (changed, stamps) = self.lamps.step(lights, f);
-        self.lists.changed(uploads, changed.iter().map(|c| c.0 as u32));
+        let windows = self.rings.entries.iter().map(|e| e.org.to_array());
+        self.lists.changed(uploads, self.lod_u[1][3] as u32, windows, changed.iter().map(|c| c.0 as u32), &self.lamps);
         for (i, r) in changed {
             uploads.write_buffer(&self.pn_buf, (at + 4 * i as u64) * 16, bytemuck::cast_slice(&r));
         }
@@ -1293,7 +1294,7 @@ impl Solver {
                 pass.dispatch_workgroups_indirect(&v.args, at);
             }
             drop(pass);
-            self.lists.drop_dark(enc, timer, &self.g0, self.n_total);
+            self.lists.drop_dark(enc, timer, &self.g0);
         }
         if lod {
             self.schedule.encode(enc, timer);
