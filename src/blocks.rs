@@ -24,29 +24,25 @@ pub fn window(o: [i32; 3], dims: [i32; 3]) -> [i32; 2] {
 pub struct Marks {
     /// per entry its blocks', its nodes', its tops' first word
     pub first: Vec<[i32; TREE]>,
-    /// the words of it all
+    /// the words of it all, and the blocks, nodes and tops of all entries
     pub words: u32,
+    pub count: [u32; TREE],
 }
 
 impl Marks {
     pub fn new(dims: &[[i32; 3]], at: u32) -> Self {
         let mut first = vec![[0; TREE]; dims.len()];
-        let mut words = 0;
+        let (mut words, mut count) = (0, [0; TREE]);
         // (all entries' tops one after the other, so a pass over them goes by one number)
         for t in 0..TREE {
             for (f, d) in first.iter_mut().zip(dims) {
                 f[t] = (at + words) as i32;
                 let n = block_dims(*d).map(|b| (b as u32).div_ceil(1 << (2 * t)));
+                count[t] += n.iter().product::<u32>();
                 words += n.iter().product::<u32>() * MARK_WORDS;
             }
         }
-        Self { first, words }
-    }
-
-    /// The tops' first word, and how many there are.
-    pub fn tops(&self, at: u32) -> [u32; 2] {
-        let first = self.first.first().map_or(at, |f| f[TREE - 1] as u32);
-        [first, (at + self.words - first) / MARK_WORDS]
+        Self { first, words, count }
     }
 }
 
@@ -82,6 +78,6 @@ mod tests {
     fn marks_lie_one_after_the_other() {
         let m = Marks::new(&[[16; 3], [9, 5, 9]], 100);
         assert_eq!(m.first, [[100, 1530, 1620], [1350, 1610, 1630]]);
-        assert_eq!((m.words, m.tops(100)), (1540, [1620, 2]));
+        assert_eq!((m.words, m.count), (1540, [143, 9, 2]));
     }
 }
