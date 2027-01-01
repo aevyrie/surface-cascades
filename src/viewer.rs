@@ -664,7 +664,7 @@ impl ViewPasses {
                     let ntile = nt[0] * nt[1];
                     for (label, pipe, n) in [
                         ("tile bounds", pb, nt),
-                        ("tile lights", pl, [(ntile * solver.n_slots).div_ceil(64), 1]),
+                        ("tile lights", pl, [(ntile * solver.lamps.slots()).div_ceil(64), 1]),
                         ("tile masks", pm, [ntile.div_ceil(64), 1]),
                     ] {
                         let tl = if vb { format!("{label} B") } else { label.to_string() };
@@ -1949,7 +1949,7 @@ fn resize_output(
 /// Once the animation has posed this update's frame (gltf_anim.rs): the scene's uniforms (lights on movers included)
 /// from the frame's time and mover poses, and an animated glTF camera's view when its preset is the current one
 /// (unless the benchmark path drives the camera).
-fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>, mut slots: Local<crate::orb::Slots>, mut steps: Local<crate::state::Steps>, mut jumps: Local<u32>) {
+fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<Res<Bench>>, mut steps: Local<crate::state::Steps>, mut jumps: Local<u32>) {
     let mut f = shared.0.lock().unwrap();
     f.scene = (cfg.scene_bind)(&f.scene_time());
     // the animated camera's preset is the current one
@@ -1961,8 +1961,8 @@ fn finish_frame(cfg: Res<ViewerConfig>, shared: Res<SharedFrame>, bench: Option<
         }
     }
     f.cuts = f.cuts.wrapping_add(*jumps);
-    let (orbs, eye) = (f.orbs, f.eye);
-    slots.light(&mut f.scene.lights.spheres, &orbs, eye);
+    let orbs = f.orbs;
+    crate::orb::light(&mut f.scene.lights, &orbs);
 }
 
 /// Seconds the rainbow wall takes for all the hues.

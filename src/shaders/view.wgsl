@@ -145,7 +145,7 @@ struct SpecSurf { n: vec3f, V: vec3f, NoV: f32, T1: vec3f, own: SpecLobe, coat: 
 // (rough: the material's; wide: the pixel's, traced_rough)
 fn spec_lobe(NoV: f32, F0: vec3f, rough: f32, wide: f32, w: vec3f, t_end: f32) -> SpecLobe {
   var L: SpecLobe; L.F0 = F0; L.a = max(rough * rough, .003); L.wide = max(wide * wide, .003); L.w = w; L.t_end = t_end;
-  if (n_rects() > 0u) {
+  if (frame.num_rects.x > 0u) {
     let v = sqrt(1. - clamp(NoV, 1e-4, 1.));
     let t2 = ltc_lut(1u, vec2f(rough, v)); L.t = ltc_lut(0u, vec2f(wide, v)); L.F = F0 * t2.x + (1. - F0) * t2.y;
   }
@@ -200,16 +200,16 @@ fn spec_ggx(L: SpecLobe, NoL: f32, NoV: f32, f5: f32, D: f32) -> vec3f {
   let k = L.a * .5; let vis = .25 / ((NoL * (1. - k) + k) * (NoV * (1. - k) + k));
   return D * vis * NoL * (L.F0 + (1. - L.F0) * f5);
 }
-// The highlight of the sun (slot 8) or sphere light i at p given its shadow factor sh, in both lobes, each widened by
+// The highlight of the sun or sphere light Q at p given its shadow factor sh, in both lobes, each widened by
 // the light's size (da) and taking its share (far) of it. One place for all: GPU compilers inline every call. The
 // pixel's own lobe takes the mean over its normals; a coat's, and that of a part no wider than the pixel, is as wide as they spread (rough_px). Lobes wider
 // than .25 differ little over a pixel, and normals over 45 degrees from h are beyond what a pixel covers.
-fn spec_point(S: SpecSurf, p: vec3f, i: u32, sh: f32) -> vec3f {
+fn spec_point(S: SpecSurf, p: vec3f, Q: Light, sh: f32) -> vec3f {
   var l: vec3f; var da: f32; var E: vec3f; var far = vec2f(1.);
-  if (i == 8u) { l = normalize(frame.sun_dir.xyz); da = .5 * frame.sun_ext.x; E = frame.sun_col.xyz; }
+  if (Q.kind == LIGHT_SUN) { l = normalize(Q.p); da = .5 * Q.r; E = Q.col; }
   else {
-    let L4 = frame.light_pos_r[i]; let dl = L4.xyz - p; let d = length(dl); l = dl / d; da = L4.w / (2. * d);
-    E = frame.light_col[i].xyz * (PI * L4.w * L4.w / (d * d)); far = spec_far(S, d);
+    let dl = Q.p - p; let d = length(dl); l = dl / d; da = Q.r / (2. * d);
+    E = Q.col * (PI * Q.r * Q.r / (d * d)); far = spec_far(S, d);
   }
   let NoL = dot(S.n, l); if (NoL <= 0. || sh <= 0. || max(far.x, far.y) <= 0.) { return vec3f(0.); }
   let h = normalize(l + S.V); let NoH = max(dot(S.n, h), 0.); let f5 = pow(1. - max(dot(S.V, h), 0.), 5.);
@@ -221,8 +221,8 @@ fn spec_point(S: SpecSurf, p: vec3f, i: u32, sh: f32) -> vec3f {
 }
 // (|sum|: either winding.) Shadowed like its diffuse term (the pixel's soft shadow toward the centre) while the centre
 // is above the horizon.
-fn spec_rect(S: SpecSurf, p: vec3f, i: u32, sh: f32) -> vec3f {
-  let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
+fn spec_rect(S: SpecSurf, p: vec3f, Q: Light, sh: f32) -> vec3f {
+  let c = Q.p; let e1 = Q.e1; let e2 = Q.e2;
   let dl = c + .5 * (e1 + e2) - p;
   let w = select(1., sh, dot(S.n, dl) > 0.); let far = spec_far(S, length(dl)) * w;
   if (max(far.x, far.y) <= 0. || dot(dl, cross(e1, e2)) >= 0.) { return vec3f(0.); }   // one-sided: emits toward -e1 x e2
@@ -236,14 +236,25 @@ fn spec_rect(S: SpecSurf, p: vec3f, i: u32, sh: f32) -> vec3f {
     let m = abs(ltc_integrate_quad(vec3f(0.), M, array<vec3f, 4>(q, q + u, q + u + v, q + v))) * f;
     r += select(S.own.F * S.own.w, S.coat.F * S.coat.w, j == 1) * m;
   }
-  return frame.rects[4u * i + 3u].xyz * r;
+  return Q.col * r;
 }
 fn direct_spec(p: vec3f, S: SpecSurf) -> vec3f {
   var acc = vec3f(0.); if (frame.direct == 0u) { return acc; }
-  let nl = min(frame.num_lights, MAX_LIGHTS);
-  for (var j = 0u; j <= nl; j++) { let i = select(j, 8u, j == nl); acc += spec_point(S, p, i, g_vis[i]); }
-  for (var i = 0u; i < n_rects(); i++) { acc += spec_rect(S, p, i, g_vis[9u + i]); }
+  g_lm = light_map(p); var todo = g_lm.on; var ri = 0u;
+  loop {
+    var i = REST; var Q: Light;
+    if (todo != 0u) { i = firstTrailingBit(todo); todo &= todo - 1u; Q = slot_light(i); }
+    else if (ri < g_lm.n) { Q = rest_light(ri); ri++; }
+    else { break; }
+    acc += spec_light(S, p, Q, g_vis[i]);
+  }
   return acc;
+}
+// light Q's highlight, by its kind, up to its range
+fn spec_light(S: SpecSurf, p: vec3f, Q: Light, sh: f32) -> vec3f {
+  let w = light_window(Q, length(light_mid(Q) - p)); if (w <= 0.) { return vec3f(0.); }
+  if (Q.kind == LIGHT_RECT) { return w * spec_rect(S, p, Q, sh); }
+  return w * spec_point(S, p, Q, sh);
 }
 // ---- specular lobe ---------------------------------------------------------------------------------------------
 // Incoming radiance prefiltered over the GGX reflection lobe around R, split like the near field splits irradiance:
@@ -1111,7 +1122,8 @@ fn dl_refined(px: vec2u) -> u32 {
 // The marched corners' packed factors, transposed: word w of the four corners in w[w] (S_WORDS <= 6), so a light's four
 // factors are one byte of each component; m: the lights each corner evaluated; b: the corners' weights
 // alone: none of them lies on the pixel's surface, b is that of the one nearest its plane
-struct DlCorners { w0: vec4u, w1: vec4u, w2: vec4u, w3: vec4u, w4: vec4u, w5: vec4u, m: vec4u, b: vec4f, alone: bool }
+// odd: the lights here (g_lm) whose slot is another light's at a corner
+struct DlCorners { w0: vec4u, w1: vec4u, w2: vec4u, w3: vec4u, w4: vec4u, w5: vec4u, m: vec4u, b: vec4f, alone: bool, odd: u32 }
 // from the grid (at: the cell's entry in the list plus 1, 0: none), or in a refined cell from the samples around px, the
 // next cell's first ones past its last
 fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
@@ -1137,8 +1149,9 @@ fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
     let f = bitcast<vec4u>(hist[k.x]); let g = bitcast<vec4u>(hist[k.y]);
     C.w0 = select(C.w0, vec4u(f.x), e); C.w1 = select(C.w1, vec4u(f.y), e); C.w2 = select(C.w2, vec4u(f.z), e);
     C.w3 = select(C.w3, vec4u(f.w), e); C.w4 = select(C.w4, vec4u(g.x), e); C.w5 = select(C.w5, vec4u(g.y), e);
-    C.m = select(C.m, vec4u(g.w), e);
-    let d = abs(dot(n, gb_point(vec2i(q)) - p));
+    let pq = gb_point(vec2i(q)); let odd = odd_at(pq) & g_lm.on; C.odd |= odd;
+    C.m = select(C.m, vec4u(g.w & ~odd), e);
+    let d = abs(dot(n, pq - p));
     if (d < dn) { dn = d; near = select(vec4f(0.), vec4f(1.), e); }
     if (dot(gn.xyz, n) < .9 || d > max(f32(s), 2.) * fp) { continue; }
     let b = select(1. - fr, fr, o == vec2u(1u));
@@ -1164,11 +1177,14 @@ fn dl_corner_fac(C: DlCorners, i: u32) -> f32 {
 // from them.
 const DL_APART: f32 = .35;
 fn dl_unsure(p: vec3f, n: vec3f, at: u32, C: DlCorners) -> u32 {
-  if (!C.alone && (at == 0u || C.b.x == 1.)) { return 0u; }   // (a sample is sure of its own)
+  // (of a light whose slot is another one's at the corners: those that none of them knows)
+  var ask = ALL_SLOTS;
+  if (!C.alone && (at == 0u || C.b.x == 1.)) { ask = C.odd; }   // (a sample is sure of its own)
   let ro = p + n * px_lift(); var r = 0u;
-  for (var m = dl_slots(); m != 0u; m &= m - 1u) {
+  for (var m = dl_slots() & ask; m != 0u; m &= m - 1u) {
     let i = firstTrailingBit(m);
-    if (!C.alone) {
+    if (!C.alone && ((C.odd >> i) & 1u) != 0u) { if (dl_corner_fac(C, i) >= 0.) { continue; } }
+    else if (!C.alone) {
       let on = (C.b > vec4f(0.)) & (((C.m >> vec4u(i)) & vec4u(1u)) != vec4u(0u)); let f = dl_corner_facs(C, i);
       let a = select(vec4f(1.), f, on); let b = select(vec4f(0.), f, on);
       if (max(max(b.x, b.y), max(b.z, b.w)) - min(min(a.x, a.y), min(a.z, a.w)) <= DL_APART) { continue; }
@@ -1206,7 +1222,8 @@ fn dl_behind(px: vec2u, p: vec3f, n: vec3f, ro: vec3f, m: u32) -> u32 {
 // factor of the pixel's corners. A light whose factor is 0 adds nothing and isn't evaluated, but for the highlight of
 // a rectangle whose centre is below the horizon (spec_rect). Lights no corner (nor the grid's, in a refined cell) knows that reach the pixel (the corners
 // lie on surfaces facing away from them: a sliver beside an edge, the last rows of the screen) are visited again, unless
-// that surface blocks them (dl_behind), with the probes' factors, as weak lights take them; unshadowed on a rigid mover or where no probe covers p.
+// that surface blocks them (dl_behind), with the probes' factors, as weak lights take them; unshadowed where no probe covers p. The lights past
+// the slots come one by one, all with the one factor that the probes keep for them (dl_probes).
 struct DlOut { E: vec3f, S: vec3f }
 var<private> g_dl: DlOut;
 var<private> g_dl_sh: f32;   // the shadow factor of dl_add's light
@@ -1227,42 +1244,55 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, mat: Material, at: u32, C0: DlCorne
     }
     S = spec_surf(n, V, mat, ends);
   }
-  var miss = 0u; let nl = min(frame.num_lights, MAX_LIGHTS);
+  // the first turn: the lights the corners know, and the lights past the slots; then those left
+  var miss = 0u; var fr = 0.; var probes = false;
   for (var t = 0u; t < 3u; t++) {
-    let todo = select(miss, ALL_SLOTS, t == 0u); miss = 0u;
-    for (var j = 0u; j <= nl; j++) {   // the spheres, then the sun
-      let sun = j == nl; let i = select(j, 8u, sun); let f = select(dl_corner_fac(C, i), factor(g_dl_f, i), (own & (1u << i)) != 0u);
-      if ((todo & (1u << i)) == 0u || f == 0.) { continue; }
-      var L: Lit; if (sun) { L = lit_sun(n, ro); } else { L = lit_sphere(i, p, n, ro); }
-      if (L.s <= 0.) { continue; }
-      if (f < 0.) { miss |= 1u << i; continue; }
-      dl_add(L, f, n);
-      if (spec) { g_dl.S += spec_point(S, p, i, g_dl_sh); }
-    }
-    for (var i = 0u; i < n_rects(); i++) {
-      let b = 1u << (9u + i); if ((todo & b) == 0u) { continue; }
-      let f = select(dl_corner_fac(C, 9u + i), factor(g_dl_f, 9u + i), (own & b) != 0u); g_dl_sh = 0.;
-      if (f != 0.) {
-        let L = lit_rect(i, p, n, ro);
-        if (L.s > 0.) {
-          if (f < 0.) { miss |= b; continue; }
-          dl_add(L, f, n);
-        }
+    var todo = g_lm.on & select(miss, ALL_SLOTS, t == 0u); miss = 0u; var ri = select(g_lm.n, 0u, t == 0u);
+    if (probes || (t == 0u && g_lm.n > 0u)) {
+      let g = dl_probes(p, n, ro);
+      if (t == 0u) { fr = dl_rest(g); }
+      else {
+        // one corner that knows every light, with the probes' factors
+        C.b = vec4f(1., 0., 0., 0.); C.m = vec4u(ALL_SLOTS);
+        var u = Words(); for (var v = 0u; v < S_VEC; v++) { u[v] = select(vec4u(0xffffffffu), g[v], g_pf_ok); }
+        C.w0 = vec4u(u[0].x); C.w1 = vec4u(u[0].y); C.w2 = vec4u(u[0].z); C.w3 = vec4u(u[0].w);
+        if (S_VEC == 2u) { C.w4 = vec4u(u[S_VEC - 1u].x); C.w5 = vec4u(u[S_VEC - 1u].y); }
       }
-      if (spec) { g_dl.S += spec_rect(S, p, i, g_dl_sh); }
+    }
+    loop {
+      var i = REST; var f = fr; var Q: Light;
+      if (todo != 0u) {
+        i = firstTrailingBit(todo); todo &= todo - 1u;
+        f = select(dl_corner_fac(C, i), factor(g_dl_f, i), (own & (1u << i)) != 0u);
+        Q = slot_light(i);
+      } else if (ri < g_lm.n) { Q = rest_light(ri); ri++; }
+      else { break; }
+      let rect = Q.kind == LIGHT_RECT; g_dl_sh = 0.; if (f == 0. && !rect) { continue; }
+      if (f != 0.) {
+        let L = lit_light(Q, p, n, ro);
+        if (L.s > 0.) {
+          if (f < 0.) { miss |= 1u << i; continue; }
+          // (the probes' factor of the lights past the slots is a share already)
+          dl_add(L, select(f, f * plane_share(px_lift(), L.tmax, n, L.l, L.tan_a), i == REST), n);
+        } else if (!rect) { continue; }
+      }
+      if (spec) { g_dl.S += spec_light(S, p, Q, g_dl_sh); }
     }
     if (miss == 0u) { break; }
     // what a refined cell's samples don't know, the grid's corners may
     if (t == 0u && at != 0u) { C = dl_corners(px, p, n, 0u); continue; }
     miss &= ~dl_behind(px, p, n, ro, miss); if (miss == 0u) { break; }
-    // one corner that knows every light, with the probes' factors
-    C.b = vec4f(1., 0., 0., 0.); C.m = vec4u(ALL_SLOTS);
-    var g = Words(); for (var v = 0u; v < S_VEC; v++) { g[v] = vec4u(0xffffffffu); }
-    if (VIS_CACHE && !on_rigid_mover(field_at(p), p)) { let pf = probe_factors(ro, n); if (g_pf_ok) { g = pf; } }
-    C.w0 = vec4u(g[0].x); C.w1 = vec4u(g[0].y); C.w2 = vec4u(g[0].z); C.w3 = vec4u(g[0].w);
-    if (S_VEC == 2u) { C.w4 = vec4u(g[S_VEC - 1u].x); C.w5 = vec4u(g[S_VEC - 1u].y); }
+    probes = true;
   }
 }
+// The lights' factors at p from the probes: on a rigid mover from its own. g_pf_ok false: none covers p
+fn dl_probes(p: vec3f, n: vec3f, ro: vec3f) -> Words {
+  g_pf_ok = false; if (!VIS_CACHE) { return Words(); }
+  let f = field_at(p); if (on_rigid_mover(f, p)) { return mover_factors(hit_mover(f, p), ro, n); }
+  return probe_factors(ro, n);
+}
+// of these the one that the lights past the slots share (0 where no probe knows it: they are the faintest here)
+fn dl_rest(f: Words) -> f32 { return select(0., factor(f, REST), g_pf_ok && (g_pf_odd & REST_BIT) == 0u); }
 // A pixel's irradiance (g_dl.E) from the corners of a smooth cell, where it lies on their surface: within s pixel
 // footprints of its plane, and its normal within 2 degrees of theirs interpolated
 fn dl_smooth(px: vec2u, p: vec3f, n: vec3f) -> bool {
@@ -1282,30 +1312,25 @@ fn dl_smooth(px: vec2u, p: vec3f, n: vec3f) -> bool {
 // receiver's horizon only (sphere_illum, rect_illum clip it; the sun's cosine); its shadow cone: axis l, length tmax,
 // half-angle tangent tan_a. s <= 0: it doesn't reach p. The same light as lookup.wgsl direct_light_m gives a hit.
 struct Lit { K: vec3f, s: f32, l: vec3f, tmax: f32, tan_a: f32 }
-fn lit_sun(n: vec3f, ro: vec3f) -> Lit {
-  let l = normalize(frame.sun_dir.xyz); let c = dot(n, l);
-  let on = dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0. && c > 0.;
-  return Lit(frame.sun_col.xyz * c, select(0., 1., on), l, sun_end(ro, l, 0.), frame.sun_ext.x);
+fn lit_sun(Q: Light, n: vec3f, ro: vec3f) -> Lit {
+  let l = normalize(Q.p); let c = dot(n, l);
+  return Lit(Q.col * c, select(0., 1., c > 0.), l, sun_end(ro, l, 0.), Q.r);
 }
-fn lit_sphere(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
-  let c = frame.light_pos_r[i].xyz; let R = frame.light_pos_r[i].w;
-  let lv = c - p; let D = length(lv); let sin_a = min(R / max(D, 1e-3), .999);
-  let E = frame.light_col[i].xyz * sphere_illum(dot(n, lv / D), sin_a);
-  // negligible lights (far away; below LIGHT_CUT irradiance, faded in up to 2x) are dropped before their shadow ray
-  let w = smoothstep(LIGHT_CUT, 2. * LIGHT_CUT, dot(E, vec3f(.2126, .7152, .0722)));
-  let lr = c - ro; let Dr = length(lr);
-  return Lit(E, w, lr / Dr, max(Dr - R, .01), sin_a / sqrt(1. - sin_a * sin_a));
+fn lit_sphere(Q: Light, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
+  let lv = Q.p - p; let D = length(lv); let sin_a = min(Q.r / max(D, 1e-3), .999);
+  let f = sphere_illum(dot(n, lv / D), sin_a);
+  let lr = Q.p - ro; let Dr = length(lr);
+  return Lit(Q.col * f, select(0., light_window(Q, D), f > 0.), lr / Dr, max(Dr - Q.r, .01), sin_a / sqrt(1. - sin_a * sin_a));
 }
 // rectangles: shadowed toward the centre, with a penumbra of the rectangle's solid angle (tan_a; its axes: rect_axes): its area seen
 // at angle cos = |l . a| / |a| (radius re sqrt(cos), re the radius of a disc of its area). A rectangle seen edge-on is a
 // thin sliver in its own plane; a disc of its full area would reach past that plane, where the surface around the
 // rectangle (a ceiling) would read as an occluder. The cone stops where its rim comes to that plane (rect_short).
-fn lit_rect(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
-  let c = frame.rects[4u * i].xyz; let e1 = frame.rects[4u * i + 1u].xyz; let e2 = frame.rects[4u * i + 2u].xyz;
-  let f = rect_illum(p, n, c, e1, e2);
-  let m = c + .5 * (e1 + e2); let lv = m - ro; let D = length(lv); let l = lv / D;
-  let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI); let ca = abs(dot(l, a)) / la;
-  return Lit(frame.rects[4u * i + 3u].xyz, f, l, D * (1. - rect_short(re, ca, D, shadow_slack(m))), re * sqrt(ca) / D);
+fn lit_rect(Q: Light, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
+  let m = light_mid(Q); let f = rect_illum(p, n, Q.p, Q.e1, Q.e2) * light_window(Q, length(m - p));
+  let lv = m - ro; let D = length(lv); let l = lv / D;
+  let a = cross(Q.e1, Q.e2); let la = length(a); let re = sqrt(la / PI); let ca = abs(dot(l, a)) / la;
+  return Lit(Q.col, f, l, D * (1. - rect_short(re, ca, D, shadow_slack(m))), re * sqrt(ca) / D);
 }
 // The pixels' shadow cone. Probes and ray hits, whose light is read a cell away, take lookup.wgsl's dl_cone; this one
 // steps along the ray as that one does, and joins a ray's occluders by their sides instead of bounding their sum.
@@ -1522,12 +1547,14 @@ fn dl_put8(i: u32, x: u32) {   // adds to light i's factor
   g_dl_f[v] += select(vec4u(0u), a << sh, on);
 }
 fn dl_put(i: u32, f: f32) { dl_put8(i, u32(clamp(f, 0., 1.) * 255. + .5)); }
-fn dl_lit(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
-  if (i == 8u) { return lit_sun(n, ro); }
-  if (i < 8u) { return lit_sphere(i, p, n, ro); }
-  return lit_rect(i - 9u, p, n, ro);
+fn lit_light(Q: Light, p: vec3f, n: vec3f, ro: vec3f) -> Lit {
+  if (Q.kind == LIGHT_SUN) { return lit_sun(Q, n, ro); }
+  if (Q.kind == LIGHT_SPHERE) { return lit_sphere(Q, p, n, ro); }
+  return lit_rect(Q, p, n, ro);
 }
-fn dl_slots() -> u32 { return ((1u << min(frame.num_lights, MAX_LIGHTS)) - 1u) | 256u | (((1u << n_rects()) - 1u) << 9u); }
+// the light of slot i, by the block that its callers took (g_lm)
+fn dl_lit(i: u32, p: vec3f, n: vec3f, ro: vec3f) -> Lit { return lit_light(slot_light(i), p, n, ro); }
+fn dl_slots() -> u32 { return g_lm.on; }
 fn dl_lum(L: Lit) -> f32 { return dot(L.K, vec3f(.2126, .7152, .0722)) * L.s; }
 fn dl_skip(tk: u32, i: u32) -> vec2f {   // the stretch of light i's rays that tile tk's proof covers
   let c = select(vec4f(0.), vec4f(1.), vec4u(0u, 1u, 2u, 3u) == vec4u(i & 3u));
@@ -1563,13 +1590,17 @@ fn dl_whole(known: u32, out: u32) {   // the strongest count whole instead
 }
 // The tile's proofs hold for origins in its ball: all of the grid's, and most of a refined cell's
 fn dl_proved(tk: u32, ro: vec3f) -> bool { let tc = hist[tk]; return !NO_TILES && length(ro - tc.xyz) + g_bias - frame.bias <= tc.w; }
-// mean: no probe covers p, and lights are left out; E: the irradiance of the lights that wait for no march (none with mean)
+// the slots that tile tk's proofs, which go by the block at its middle, tell of
+fn dl_same(tk: u32, proved: bool) -> u32 { if (!proved) { return 0u; } return ALL_SLOTS & ~odd_at(hist[tk].xyz); }
+// mean: no probe covers p, and lights are left out; E: the irradiance of the lights that wait for no march (with mean only of
+// those past the slots)
 struct DlKnown { known: u32, todo: u32, mean: bool, E: vec3f }
 fn dl_known(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32) -> DlKnown {
   if (frame.direct == 0u) { return DlKnown(0u, 0u, false, vec3f(0.)); }
   let lift = px_lift(); let ro = p + n * lift;
   let tk = tile_at(px); let proved = dl_proved(tk, ro);
-  let tm = select(vec3u(0u), vec3u(hist[tk + TILE_MASK].xyz), proved);   // clear, clear of movers, blocked
+  g_lm = light_map(p); let same = dl_same(tk, proved);
+  let tm = select(vec3u(0u), vec3u(hist[tk + TILE_MASK].xyz), proved) & vec3u(same);   // clear, clear of movers, blocked
   var all = 0u; for (var m = dl_slots(); m != 0u; m &= m - 1u) { let i = firstTrailingBit(m); all |= dl_reach(i, dl_lit(i, p, n, ro)); }
   let out = dl_rank(all); let known = all & mask;
   var tot = 0.; for (var m = all; m != 0u; m &= m - 1u) { tot += g_dl_lum[firstTrailingBit(m)]; }
@@ -1582,35 +1613,39 @@ fn dl_known(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32) -> DlKnow
     if ((tm.z & b) != 0u) { continue; }
     open |= b; if ((tm.x & b) == 0u && g_dl_lum[i] <= weak) { wk |= b; }
   }
-  var f = Words(); g_pf_ok = false;
-  if (VIS_CACHE && (wk | part) != 0u && !px_moves(px, p)) { f = probe_factors(ro, n); }
-  let pf = g_pf_ok;
+  var f = Words(); g_pf_ok = false; var moves = false;
+  if ((wk | part) != 0u || g_lm.n > 0u) { moves = px_moves(px, p); if (!moves || g_lm.n > 0u) { f = dl_probes(p, n, ro); } }
+  let pf = g_pf_ok && !moves; let fr = dl_rest(f);
+  // (one whose slot is another light's at a probe is marched whole)
+  if (pf) { wk &= ~g_pf_odd; for (var m = part & g_pf_odd; m != 0u; m &= m - 1u) { g_dl_w[firstTrailingBit(m)] = 1.; } }
   if (!pf) { wk = 0u; if (part != 0u) { dl_whole(all, out); } }
   let mean = !pf && part != 0u; var todo = 0u; var E = vec3f(0.);
   for (var m = known; m != 0u; m &= m - 1u) {
-    let i = firstTrailingBit(m); let b = 1u << i; let L = dl_lit(i, p, n, ro); let share = plane_share(lift, L.tmax, n, L.l, L.tan_a);
+    let i = firstTrailingBit(m); let b = 1u << i; let Q = slot_light(i); let L = lit_light(Q, p, n, ro); let share = plane_share(lift, L.tmax, n, L.l, L.tan_a);
     let w = select(g_dl_w[i], 0., (wk & b) != 0u);
     if (pf && w < 1.) { dl_put(i, (1. - w) * factor(f, i) * share); }
     // clear for the tile, or up to the ray's end: a march would take its first sample past it
     if (w == 0. || (open & b) == 0u) {}
-    else if ((tm.x & b) != 0u || (VSKIP & select(2u, 1u, i == 8u)) != 0u || (proved && dl_clear(dl_skip(tk, i), L.tmax))) { dl_put(i, w * share); }
+    else if ((tm.x & b) != 0u || (VSKIP & select(2u, 1u, Q.kind == LIGHT_SUN)) != 0u || ((same & b) != 0u && dl_clear(dl_skip(tk, i), L.tmax))) { dl_put(i, w * share); }
     else { todo |= b; }
     if ((todo & b) == 0u && !mean) { E += L.K * (L.s * min(factor(g_dl_f, i) / share, 1.)); }
+  }
+  for (var i = 0u; i < g_lm.n; i++) {
+    if (fr <= 0.) { break; }
+    let L = lit_light(rest_light(i), p, n, ro); if (L.s > 0.) { E += L.K * (L.s * fr); }
   }
   return DlKnown(known, todo, mean, E);
 }
 fn dl_rays(px: vec2u, p: vec3f, n: vec3f, lights: u32) {
   let lift = px_lift(); let ro = p + n * lift; let tk = tile_at(px); let proved = dl_proved(tk, ro);
-  let still = select(0u, vec3u(hist[tk + TILE_MASK].xyz).y, proved);
+  g_lm = light_map(p); let same = dl_same(tk, proved);
+  let still = vec3u(hist[tk + TILE_MASK].xyz).y & same;
   for (var todo = lights; todo != 0u; todo &= todo - 1u) {
-    let i = firstTrailingBit(todo); let L = dl_lit(i, p, n, ro);
-    var sk = vec2f(0.); if (proved) { sk = dl_skip(tk, i); }
+    let i = firstTrailingBit(todo); let Q = slot_light(i); let L = lit_light(Q, p, n, ro);
+    var sk = vec2f(0.); if ((same & (1u << i)) != 0u) { sk = dl_skip(tk, i); }
     g_sh_static = (still & (1u << i)) != 0u;
     g_ax[0] = vec3f(0.); g_ax[1] = vec3f(0.);
-    if (i >= 9u) {
-      let b = 4u * (i - 9u); let e1 = frame.rects[b + 1u].xyz; let e2 = frame.rects[b + 2u].xyz;
-      rect_axes(e1, e2, L.l, length(frame.rects[b].xyz + .5 * (e1 + e2) - ro));
-    }
+    if (Q.kind == LIGHT_RECT) { rect_axes(Q.e1, Q.e2, L.l, length(light_mid(Q) - ro)); }
     dl_put(i, g_dl_w[i] * min(dl_cone(ro, L.l, L.tmax, L.tan_a, sk), plane_share(lift, L.tmax, n, L.l, L.tan_a)));
   }
   g_sh_static = false;
@@ -1737,7 +1772,7 @@ fn dl_sum_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id)
   if (mean) { done = ALL_SLOTS; }
   // one loop over turn and light, for one call site of dl_lit. With mean: 0 ranks the lights, 1 takes the mean factor of the
   // marched ones, 2 gives it to the others; then, on the grid, 3 the irradiance
-  let ro = hit.p + hit.n * px_lift(); var reach = 0u; var s = vec2f(0.); var E = vec3f(0.);
+  g_lm = light_map(hit.p); let ro = hit.p + hit.n * px_lift(); var reach = 0u; var s = vec2f(0.); var E = vec3f(0.);
   for (var turn = select(3u, 0u, mean); turn < select(3u, 4u, light); turn++) {
     var m = h.w; if (turn == 0u) { m = dl_slots(); } if (turn == 3u) { m &= done; }
     for (; m != 0u; m &= m - 1u) {
@@ -1783,10 +1818,16 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
   // the range of each light's factors over the corners that know it, four lights a vector; m: the lights each own corner knows
   var hi = array<vec4f, 6>(); var lo = array<vec4f, 6>(); for (var k = 0u; k < 6u; k++) { lo[k] = vec4f(1.); }
   var m = vec4u(0u);
+  // (the slots as the cell's first corner on a surface has them)
+  for (var j = 0u; j < 4u; j++) {
+    let q = vec2i(c0 + vec2u(j & 1u, j >> 1u) * s); if (any(vec2f(q) >= frame.res)) { continue; }
+    if (gb_normal(q).w > 0.) { g_lm = light_map(gb_point(q)); break; }
+  }
   for (var j = 0; j < 16; j++) {
     let o = vec2i(j & 3, j >> 2u) - 1; let q = vec2i(c0) + o * i32(s);
     if (any(q < vec2i(0)) || any(vec2f(q) >= frame.res)) { continue; }
-    let at = dl_fac_at(vec2u(q)); let h = bitcast<vec4u>(hist[at.y]); if (h.w == 0u) { continue; }
+    let at = dl_fac_at(vec2u(q)); var h = bitcast<vec4u>(hist[at.y]); if (h.w == 0u) { continue; }
+    h.w &= ~odd_at(gb_point(q));
     let f = bitcast<vec4u>(hist[at.x]); let words = array<u32, 6>(f.x, f.y, f.z, f.w, h.x, h.y);
     if (all(o >= vec2i(0)) && all(o < vec2i(2))) { m[o.y * 2 + o.x] = h.w; }
     for (var k = 0u; k < S_WORDS; k++) {
@@ -1856,7 +1897,7 @@ fn dl_fill_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id
   g_dl = DlOut(vec3f(0.), vec3f(0.)); let mat = surf_mat(hit.p, hit.id); var own = 0u;
   if (listed) { let k = dl_own_at(g_di); own = bitcast<vec4u>(hist[k.y]).w; dl_load(k); }
   if (frame.direct != 0u && (listed || !(lambert(mat) && dl_smooth(px, hit.p, hit.n)))) {
-    let at = dl_refined(px); let C = dl_corners(px, hit.p, hit.n, at);
+    g_lm = light_map(hit.p); let at = dl_refined(px); let C = dl_corners(px, hit.p, hit.n, at);
     if (!listed) { let u = dl_unsure(hit.p, hit.n, at, C); if (u != 0u && dl_own(u)) { return; } }
     dl_fill_px(px, hit.p, hit.n, mat, at, C, own);
   }
@@ -1927,14 +1968,13 @@ fn tile_main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocatio
 }
 @compute @workgroup_size(64)
 fn tile_light_main(@builtin(global_invocation_id) gid: vec3u) {
-  // thread = tile * (lights in use) + light: sphere lights 0..nl-1, the sun (8), rectangles (9..)
-  let nl = min(frame.num_lights, MAX_LIGHTS); let ns = select(0u, 1u, dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.);
-  let na = nl + ns + n_rects(); if (na == 0u) { return; }
+  // thread = tile * (slots in use) + slot, of the block that the tile's middle lies in
+  let na = min(n_lights(), S_SLOTS); if (na == 0u) { return; }
   let nt = tiles(); let tile = gid.x / na; if (tile >= nt.x * nt.y) { return; }
-  let a = gid.x % na;
-  let b = select(select(9u + a - nl - ns, 8u, a == nl && ns == 1u), a, a < nl);
+  let b = gid.x % na;
   let k = tile_k(vec2u(tile % nt.x, tile / nt.x));
   let C = hist[k]; if (C.w < 0.) { return; }
+  g_lm = light_map(C.xyz); if ((g_lm.on & (1u << b)) == 0u) { return; }
   g_bias = frame.bias;   // the tile's ball (tile_main) holds the slabs' larger lifts
   let J = tile_light(b, C.xyz, C.w, px_lift(), array<vec4f, 4>(hist[k + 1u], hist[k + 2u], hist[k + 3u], hist[k + 4u]));
   // flags: 1 the cones are clear of moving objects, 2 the march returns 0 (tile_blocked)

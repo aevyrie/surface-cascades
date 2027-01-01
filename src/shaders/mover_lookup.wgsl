@@ -82,7 +82,7 @@ fn mover_light(p: vec3f, n: vec3f, on: i32, known: bool) -> MoverE {
 // recently that fresh). g_pf_ok false: no such probe sees p (or the mover has no probes). Every probe read is stamped,
 // as vis_probe stamps the world's.
 fn mover_factors(m: i32, p: vec3f, n: vec3f) -> Words {
-  g_pf_ok = false; var f = Words();
+  g_pf_ok = false; g_pf_odd = 0u; var f = Words();
   if (m < 0) { return f; }
   let Rt = transpose(mu.rot[m]); let pl = Rt * (p - mu.pos[m].xyz); let nl = Rt * n;
   let F = u32(frame.sun_col.w); let sb = mu.grid[m * MAXML].w;
@@ -105,6 +105,7 @@ fn mover_factors(m: i32, p: vec3f, n: vec3f) -> Words {
         * select(smoothstep(-.75 * sb, -.25 * sb, -dot(pd, pn)), nd * nd, facing);
       if (w <= 0.) { continue; }
       for (var c = 0u; c < S_WORDS; c++) { acc[c] += w * unpack4x8unorm(g_need[vis_at(k, 4 + i32(c))]); }
+      vis_lights(k, w, &acc);
       ws += w;
     }
     vis_level_end(acc, vec2f(ws, 0.), 1., &rest, &V);
@@ -114,7 +115,7 @@ fn mover_factors(m: i32, p: vec3f, n: vec3f) -> Words {
     facing = false; lv = mv_lv(m);
   }
   if (rest >= 1.) { return f; }
-  g_pf_ok = true;
+  g_pf_ok = true; vis_rest(&V, 1. - rest);
   for (var c = 0u; c < S_WORDS; c++) { set_word(&f, c, pack4x8unorm(V[c] / (1. - rest))); }
   return f;
 }

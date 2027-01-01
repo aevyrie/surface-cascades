@@ -172,7 +172,7 @@ pub struct Entry {
 impl Entry {
     /// Cells of the window.
     pub fn cells(&self) -> usize {
-        self.dims.as_usizevec3().element_product()
+        self.dims.element_product() as usize
     }
     /// window origin offset into the toroidal index (org mod dims), as the shaders apply it
     pub fn torus(&self) -> IVec3 {
@@ -671,7 +671,7 @@ mod tests {
         let cfg = ProbeConfig { s0: 0.25, levels: 3, ..Default::default() };
         let v = View { eye: Vec3::new(5.0, 1.0, 5.0), fw: Vec3::X, rt: Vec3::Z, up: Vec3::Y, tan_h: 0.5, aspect: 1.6 };
         let most = 4e6;
-        let over = |r: &RingSet| crate::solver::ring_binding_bytes(r).iter().map(|b| b.1 as f32 / most).fold(0.0, f32::max);
+        let over = |r: &RingSet| crate::solver::ring_binding_bytes(r, 5).iter().map(|b| b.1 as f32 / most).fold(0.0, f32::max);
         let none = async || ();
         let sizes = |b: &[u8]| bevy::tasks::block_on(RingSet::of_sizes(&*sdf, &bounds, &cfg, v.eye, 64.0, over, b, &none));
         let found = bevy::tasks::block_on(RingSet::sized(&*sdf, &bounds, &cfg, v.eye, 64.0, over, &none));

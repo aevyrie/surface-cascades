@@ -31,6 +31,8 @@ const EMBEDDED: &[(&str, &str)] = embedded!(
     "hit_put.wgsl",
     "hit_shade.wgsl",
     "irradiance.wgsl",
+    "light_lists.wgsl",
+    "light_map.wgsl",
     "light_vis.wgsl",
     "lookup.wgsl",
     "motion_blur.wgsl",
@@ -243,20 +245,21 @@ pub mod tests {
         let furnace = crate::scenes::find("furnace").unwrap();
         let scenes = crate::scenes::gltf_scene::WGSL.iter().flatten().map(|w| (*w, "sdf_clip.wgsl")).chain([(furnace.wgsl, "sdf_analytic.wgsl")]);
         let mut bad = vec![];
-        // with the fewest rect lights' per-slot arrays (4) and the most
-        for ((scene, sdf), rects) in scenes.flat_map(|x| [(x, 0), (x, crate::scenes::MAX_RECTS)]) {
+        // with the fewest lights' per-slot arrays and the most
+        for ((scene, sdf), lights) in scenes.flat_map(|x| [(x, 0), (x, 1000)]) {
             // (clear coats, movers read from their own fields and a sky map with the most)
-            let t = crate::solver::Prelude { scene, sdf, fixed: true, rects, movers_in_clip: sdf == "sdf_clip.wgsl", mover_fine: rects > 0, coats: rects > 0, sharp: rects > 0, sky: (rects > 0).then_some(crate::sky::SkyMap { path: "", background: Some([0.1; 3]) }) };
+            let t = crate::solver::Prelude { scene, sdf, fixed: true, lights, movers_in_clip: sdf == "sdf_clip.wgsl", mover_fine: lights > 0, coats: lights > 0, sharp: lights > 0, sky: (lights > 0).then_some(crate::sky::SkyMap { path: "", background: Some([0.1; 3]) }) };
             let (t, view) = (t.text(), t.view_text());
             let tv = t.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
             for (name, s) in [
                 ("cascade", format!("{tv}\n{}\n{}\n{}", src("hit.wgsl"), src("hit_put.wgsl"), src("cascade.wgsl"))),
                 ("hit shade", format!("{tv}\n{}\n{}", src("hit.wgsl"), src("hit_shade.wgsl"))),
                 ("light_vis", format!("{t}\n{}", src("light_vis.wgsl"))),
+                ("light lists", format!("{t}\n{}", src("light_lists.wgsl"))),
                 ("irradiance", format!("{t}\n{}", src("irradiance.wgsl"))),
                 ("view", format!("{view}\n{}\n{}\n{}", src("hit.wgsl"), src("camera.wgsl"), src("view.wgsl"))),
             ] {
-                bad.extend(check(&format!("{name} ({sdf}, {rects} rects)"), &s));
+                bad.extend(check(&format!("{name} ({sdf}, {lights} lights)"), &s));
             }
         }
         bad.extend(check("clip composite", &format!("{}\n{}", src("fields.wgsl"), src("clip_composite.wgsl"))));
@@ -272,7 +275,7 @@ pub mod tests {
         use super::src;
         init_once();
         let scene = crate::scenes::gltf_scene::WGSL.iter().flatten().next().unwrap();
-        let t = crate::solver::Prelude { scene, sdf: "sdf_clip.wgsl", fixed: true, rects: crate::scenes::MAX_RECTS, movers_in_clip: true, mover_fine: false, coats: true, sharp: true, sky: None }.text();
+        let t = crate::solver::Prelude { scene, sdf: "sdf_clip.wgsl", fixed: true, lights: 1000, movers_in_clip: true, mover_fine: false, coats: true, sharp: true, sky: None }.text();
         let s = format!("{}\n{}\n{}\n{}", t.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl")), src("hit.wgsl"), src("camera.wgsl"), src("view.wgsl"));
         let m = naga::front::wgsl::parse_str(&s).map_err(|e| e.emit_to_string(&s)).unwrap();
         let c = |name: &str| -> u64 {
@@ -288,16 +291,18 @@ pub mod tests {
         assert_eq!(c("MAX_RECTS"), MAX_RECTS as u64);
         assert_eq!(c("N_SLOTS"), N_SLOTS as u64);
         assert_eq!(c("SLOT_WORDS"), SLOT_WORDS as u64);
-        assert!(N_SLOTS <= 32 && MAX_LIGHTS == 8, "slots: spheres 0-7, the sun 8, rectangles 9 on, in a u32");
-        assert_eq!(c("VIS_WORDS"), crate::solver::VIS_WORDS as u64);
+        assert!(N_SLOTS < 31, "a bit each in a u32, past them the one for the lights past the slots, and in VIS_SMASK the top bit");
         assert_eq!(c("TILE_N"), crate::viewer::TILE_N);
         let frame = m.types.iter().find(|(_, t)| t.name.as_deref() == Some("Frame")).unwrap().1;
         let naga::TypeInner::Struct { span, .. } = frame.inner else { panic!("Frame is not a struct") };
         assert_eq!(span as usize, std::mem::size_of::<crate::gpu_util::FrameUniform>());
-        // a scene's per-slot arrays: its rect lights rounded up to 4
-        for (rects, tier) in [(0, 4), (4, 4), (5, 8), (MAX_RECTS, MAX_RECTS)] {
-            let t = crate::solver::Prelude { scene, sdf: "sdf_clip.wgsl", fixed: true, rects, movers_in_clip: true, mover_fine: false, coats: false, sharp: false, sky: None }.text();
-            assert!(t.contains(&format!("const SCENE_RECTS: u32 = {tier}u;")), "{rects} rects");
+        // a scene's per-slot arrays: a slot for each of its lights, the words filled up
+        for (lights, slots) in [(5, 7), (7, 7), (8, 11), (23, 23), (1000, 23)] {
+            let t = crate::solver::Prelude { scene, sdf: "sdf_clip.wgsl", fixed: true, lights, movers_in_clip: true, mover_fine: false, coats: false, sharp: false, sky: None }.text();
+            assert!(t.contains(&format!("const S_SLOTS: u32 = {slots}u;")), "{lights} lights");
+            let t = format!("{t}\n@compute @workgroup_size(VIS_WORDS) fn words() {{}}");
+            let m = naga::front::wgsl::parse_str(&t).unwrap();
+            assert_eq!(m.entry_points.iter().find(|e| e.name == "words").unwrap().workgroup_size[0], crate::solver::vis_words(slots) as u32);
         }
     }
 
@@ -314,7 +319,7 @@ pub mod tests {
         let scenes = crate::scenes::gltf_scene::WGSL.iter().flatten().map(|w| (*w, "sdf_clip.wgsl")).chain([(furnace.wgsl, "sdf_analytic.wgsl")]);
         let mut srcs: Vec<(String, String)> = vec![];
         for (scene, sdf) in scenes {
-            let t = crate::solver::Prelude { scene, sdf, fixed: true, rects: crate::scenes::MAX_RECTS, movers_in_clip: sdf == "sdf_clip.wgsl", mover_fine: true, coats: true, sharp: true, sky: None };
+            let t = crate::solver::Prelude { scene, sdf, fixed: true, lights: 1000, movers_in_clip: sdf == "sdf_clip.wgsl", mover_fine: true, coats: true, sharp: true, sky: None };
             let (t, view) = (t.text(), t.view_text());
             let tv = t.replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl"));
             let (hit, put) = (src("hit.wgsl"), src("hit_put.wgsl"));
@@ -322,6 +327,7 @@ pub mod tests {
                 ("cascade", format!("{tv}\n{hit}\n{put}\n{}", src("cascade.wgsl"))),
                 ("hit shade", format!("{tv}\n{hit}\n{}", src("hit_shade.wgsl"))),
                 ("light_vis", format!("{t}\n{}", src("light_vis.wgsl"))),
+                ("light lists", format!("{t}\n{}", src("light_lists.wgsl"))),
                 ("irradiance", format!("{t}\n{}", src("irradiance.wgsl"))),
                 ("near irradiance", format!("{t}\n{}", src("near_irr.wgsl"))),
                 ("near field", format!("{tv}\n{hit}\n{put}\n{}", src("near_field.wgsl"))),

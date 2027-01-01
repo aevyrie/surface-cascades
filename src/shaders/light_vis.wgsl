@@ -11,18 +11,9 @@
 // holds, static-only or marched with the moving objects: the refresh keeps them all and only advances its stamp. A
 // factor marched with the moving objects is marched in two parts, the static field's kept (see the march below).
 
-// light slot i (sphere lights and rectangles) gives every point within rho of P less than LIGHT_CUT irradiance, so
-// direct_light drops it there anyway: an upper bound, the light's whole area facing a point at its nearest distance
-fn vis_unreached(P: vec3f, rho: f32, i: u32) -> bool {
-  let Y = vec3f(.2126, .7152, .0722);
-  if (i < 8u) {
-    let R = frame.light_pos_r[i].w; let d = length(frame.light_pos_r[i].xyz - P) - rho;
-    return d > R && dot(frame.light_col[i].xyz, Y) * PI * R * R / (d * d) < LIGHT_CUT;
-  }
-  if (i < 9u) { return false; }
-  let j = 4u * (i - 9u); let e1 = frame.rects[j + 1u].xyz; let e2 = frame.rects[j + 2u].xyz;
-  let d = length(frame.rects[j].xyz + .5 * (e1 + e2) - P) - rho - .5 * length(e1 + e2);
-  return d > 0. && dot(frame.rects[j + 3u].xyz, Y) * length(cross(e1, e2)) / (d * d) < LIGHT_CUT;
+// light Q ends before every point within rho of P (its range)
+fn vis_unreached(P: vec3f, rho: f32, Q: Light) -> bool {
+  return Q.range > 0. && length(light_mid(Q) - P) - rho >= Q.range;
 }
 // No moving object that occludes (scene_dynamic without the moving direct lights, which the march steps through:
 // sdf_movers_solid) comes within kt + .01 of the axis of light i's shadow march from probe P (normal nrm), t in
@@ -35,26 +26,24 @@ const VIS_CLEAR_STEPS: i32 = 12;
 // the axis of light i's shadow march from probe P (normal nrm): start, direction, length, and the slope k of the
 // radius k t + .01 that holds the march's cones
 struct VisCone { ro: vec3f, l: vec3f, tmax: f32, k: f32 }
-fn vis_cone(P: vec3f, nrm: vec3f, i: u32) -> VisCone {
+fn vis_cone(P: vec3f, nrm: vec3f, Q: Light) -> VisCone {
   let ro = P + nrm * SH_LIFT;
   var l: vec3f; var tmax: f32; var tan_a: f32;
-  if (i == 8u) {
-    l = normalize(frame.sun_dir.xyz); tmax = sun_end(ro, l, 0.); tan_a = frame.sun_ext.x;
-  } else if (i < 8u) {
-    let c = frame.light_pos_r[i].xyz; let R = frame.light_pos_r[i].w;
-    let sin_a = min(R / max(length(c - P), 1e-3), .999);
-    let lr = c - ro; let Dr = length(lr); l = lr / Dr;
-    tmax = max(Dr - R, .01); tan_a = sin_a / sqrt(1. - sin_a * sin_a);
+  if (Q.kind == LIGHT_SUN) {
+    l = normalize(Q.p); tmax = sun_end(ro, l, 0.); tan_a = Q.r;
+  } else if (Q.kind == LIGHT_SPHERE) {
+    let sin_a = min(Q.r / max(length(Q.p - P), 1e-3), .999);
+    let lr = Q.p - ro; let Dr = length(lr); l = lr / Dr;
+    tmax = max(Dr - Q.r, .01); tan_a = sin_a / sqrt(1. - sin_a * sin_a);
   } else {
-    let j = 4u * (i - 9u); let e1 = frame.rects[j + 1u].xyz; let e2 = frame.rects[j + 2u].xyz;
-    let c = frame.rects[j].xyz + .5 * (e1 + e2); let lv = c - ro; let D = length(lv); l = lv / D;
-    let a = cross(e1, e2); let la = length(a); let re = sqrt(la / PI);
+    let c = light_mid(Q); let lv = c - ro; let D = length(lv); l = lv / D;
+    let a = cross(Q.e1, Q.e2); let la = length(a); let re = sqrt(la / PI);
     tmax = D * (1. - rect_short(re, abs(dot(l, a)) / la, D, shadow_slack(c))); tan_a = re / D;
   }
   return VisCone(ro, l, tmax, VIS_CONE * tan_a + .004);
 }
-fn vis_clear(P: vec3f, nrm: vec3f, i: u32) -> bool {
-  let cn = vis_cone(P, nrm, i);
+fn vis_clear(P: vec3f, nrm: vec3f, Q: Light) -> bool {
+  let cn = vis_cone(P, nrm, Q);
   var t = 0.; var clear = false;
   sdf_movers_solid = true;
   for (var s = 0; s < VIS_CLEAR_STEPS; s++) {
@@ -70,8 +59,8 @@ fn vis_clear(P: vec3f, nrm: vec3f, i: u32) -> bool {
 // now, whatever the last refresh found. Each body that moved carries a bound on how far any of its points moved
 // (su.mv[5j + 4].w, clipmap.rs): its bounding sphere grown by it holds it at both poses, and the march's cones lie within
 // k tmax + .01 of the axis. A rigid mover carries none: the factors keep it at its pose of their last march.
-fn vis_moved_reach(P: vec3f, nrm: vec3f, i: u32) -> bool {
-  let cn = vis_cone(P, nrm, i);
+fn vis_moved_reach(P: vec3f, nrm: vec3f, Q: Light) -> bool {
+  let cn = vis_cone(P, nrm, Q);
   for (var j = su.mv_n.x; j < su.mv_n.y; j++) {
     let step = su.mv[5u * j + 4u].w; if (step <= 0.) { continue; }
     let S = su.mv[5u * j + 3u];
@@ -104,6 +93,8 @@ const VJ_K: u32 = 0xffffffu;
 const VJ_DYN: u32 = 1u << 29u;
 const VJ_CUR: u32 = 1u << 30u;
 const VJ_DUE: u32 = 1u << 31u;
+// (the factor of the lights past the slots too)
+const VP_REST: u32 = 1u << 24u;
 const VP_TRACKED: u32 = 1u << 28u;
 const VP_HELD: u32 = 1u << 29u;
 const VQ_P: u32 = 3u;
@@ -132,25 +123,48 @@ fn vis_point(k: i32) -> VisProbe {
 }
 // What probe k needs this frame:
 // - m: the lights whose shadow factors to march, for probes read at probe-ray hits recently (hits don't read them without
-//   direct light: read). The dynamic lights' (frame.num_rects.y) on the probe's turn (dyn), one frame in VIS_PERIOD, if
+//   direct light: read). The dynamic lights' (Light.moving) on the probe's turn (dyn), one frame in VIS_PERIOD, if
 //   one moved since it last did, or at once where they are older than that; of those that reach a hit reading the
-//   probe (dm; within two spacings: elsewhere hits drop the light before its factor). The static lights' when a
+//   probe (dm; within two spacings: past its range a hit takes nothing from it). The static lights' when a
 //   skinned mesh's body moved within reach of their cones (sw).
 // - due: a full refresh, for a probe not checked last frame (new, or read again), or whose lights changed set (cur
 //   false), or where geometry moves other than as su.mv lists (frame.static_lights.z). New probes spread it over
 //   VIS_PERIOD frames, hits reading coarser levels meanwhile. The factors kept from before (cur) hold for the static
 //   field at the probe's position, so a mover's probes keep none across a move or a gap: while it moves they are
 //   refreshed in full, on their turn as the dynamic lights' factors.
-struct VisNeed { dyn: bool, dm: u32, m: u32, sw: u32, due: bool, cur: bool, tracked: bool }
-fn vis_static_light(i: u32) -> bool {
-  return !((frame.num_rects.y & (1u << i)) != 0u || (i >= min(frame.num_lights, MAX_LIGHTS) && i < 8u) || i >= n_slots()
-           || (i == 8u && !(dot(frame.sun_col.xyz, frame.sun_col.xyz) > 0.)));
+// read: a hit read it. Its lights are its block's, which this sets (g_lm; a mover's probe: the block of the world where it is,
+// with cells no finer than its own), and rho, two spacings.
+struct VisNeed { dyn: bool, dm: u32, m: u32, sw: u32, due: bool, cur: bool, tracked: bool, read: bool, rho: f32 }
+// the slots at hand (g_lm) whose lights stand still
+fn vis_still() -> u32 { return g_lm.on & ~g_lm.moving; }
+fn vis_spacing(k: i32, q: VisProbe) -> f32 {
+  if (q.mv < 0) { return lvx.c[entry_of(k)].x; }
+  return mu.grid[q.mv * MAXML + i32(mv_loc(2 * (k - lvl.num.y) + 1).w + .5)].w;
+}
+fn vis_map(k: i32, q: VisProbe) -> LightMap {
+  var e: i32; if (q.mv < 0) { e = entry_of(k); } else { e = i32(ring_pick(q.P).x) * nls(); }
+  return map_at(block_from(e, q.P, select(vis_spacing(k, q), 0., q.mv < 0)));
+}
+// Probe k's factors now go by the slots of its block: of a slot that stood for another light it forgets all. Returns those
+fn vis_take(k: i32) -> u32 {
+  let sg = g_need[vis_at(k, VIS_SIG)]; if (sg == g_lm.sig) { return 0u; }
+  let odd = odd_slots(sg, vis_at(k, VIS_IDS));
+  for (var w = 0u; w < ID_WORDS; w++) { g_need[vis_at(k, VIS_IDS + i32(w))] = select(0u, g_need[g_lm.at + REC_IDS + i32(w)], g_lm.sig != 0u); }
+  g_need[vis_at(k, VIS_SIG)] = g_lm.sig;
+  g_need[vis_at(k, VIS_STATIC)] &= ~odd; g_need[vis_at(k, VIS_SMASK)] &= ~odd;
+  for (var w = 0u; w < S_WORDS; w++) {
+    let b = (odd >> (4u * w)) & 15u; if (b == 0u) { continue; }
+    let keep = select(vec4u(0u, 0u, 0u, 0u), vec4u(0xffu, 0xff00u, 0xff0000u, 0xff000000u), (vec4u(b) & vec4u(1u, 2u, 4u, 8u)) == vec4u(0u));
+    g_need[vis_at(k, 4 + i32(w))] &= keep.x | keep.y | keep.z | keep.w;
+  }
+  return odd & g_lm.on;
 }
 fn vis_need(k: i32, q: VisProbe) -> VisNeed {
-  var r = VisNeed(false, 0u, 0u, 0u, false, false, false);
+  var r = VisNeed(false, 0u, 0u, 0u, false, false, false, false, 0.);
   let F = u32(frame.sun_col.w); let world = q.mv < 0;
   let recent = !(frame.lod2.x > 0.) || u32(frame.lod2.w) <= VIS_HOLD;
   if (!((recent && world) || g_need[vis_at(k, 3)] + VIS_HOLD >= F) || frame.direct == 0u) { return r; }
+  r.read = true; r.rho = 2. * vis_spacing(k, q); g_lm = vis_map(k, q);
   let turn = (u32(k) + F) % VIS_PERIOD == 0u;
   let sf = g_need[vis_at(k, 1)]; let last = sf != 0u && sf + 1u >= F;
   r.cur = sf >= max(frame.num_rects.z, 1u);
@@ -162,11 +176,10 @@ fn vis_need(k: i32, q: VisProbe) -> VisNeed {
   let sd = g_need[vis_at(k, 2)];
   r.dyn = sd == F || (sd < max(frame.num_rects.w, 1u) && (turn || sd + VIS_PERIOD <= F)) || (!world && r.due);
   if (r.dyn && frame.num_rects.y != 0u) {
-    let s = select(mu.grid[max(q.mv, 0) * MAXML + i32(mv_loc(2 * max(k - lvl.num.y, 0) + 1).w + .5)].w, lvx.c[entry_of(min(k, lvl.num.y - 1))].x, world);
-    for (var i = 0u; i < S_SLOTS; i++) { if ((frame.num_rects.y & (1u << i)) != 0u && !vis_unreached(q.P, 2. * s, i)) { r.dm |= 1u << i; } }
+    for (var m = g_lm.moving; m != 0u; m &= m - 1u) { let i = firstTrailingBit(m); if (!vis_unreached(q.P, r.rho, slot_light(i))) { r.dm |= 1u << i; } }
   }
   if (!r.due && r.cur && bodies_moved()) {
-    for (var i = 0u; i < S_SLOTS; i++) { if (vis_static_light(i) && vis_moved_reach(q.P, q.nrm, i)) { r.sw |= 1u << i; } }
+    for (var m = vis_still(); m != 0u; m &= m - 1u) { let i = firstTrailingBit(m); if (vis_moved_reach(q.P, q.nrm, slot_light(i))) { r.sw |= 1u << i; } }
   }
   r.m = r.dm | r.sw;
   return r;
@@ -177,15 +190,22 @@ fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let k = i32(flat_id(gid, nwg));
   if (k >= lvl.num.y + lvl.a[0].y) { return; }
   let q = vis_point(k); if (!q.ok) { return; }
-  let r = vis_need(k, q);
+  let r = vis_need(k, q); if (!r.read) { return; }
   let F = u32(frame.sun_col.w);
   if (r.dyn && frame.num_rects.y != 0u) { g_need[vis_at(k, 2)] = F; }
   // a full refresh takes every static light present, unless nothing moving changed since the last one: then every
   // factor holds as it is
   let held = r.due && r.cur && frame.static_lights.y <= g_need[vis_at(k, 1)];
-  var m = r.m;
-  if (r.due && !held) { for (var i = 0u; i < S_SLOTS; i++) { if (vis_static_light(i)) { m |= 1u << i; } } }
-  if (m == 0u && !r.due) {
+  let odd = vis_take(k);
+  var m = r.m | odd;
+  if (r.due && !held) { for (var o = vis_still(); o != 0u; o &= o - 1u) { let i = firstTrailingBit(o); if (!vis_unreached(q.P, r.rho, slot_light(i))) { m |= 1u << i; } } }
+  // The lights past the slots: their factor anew, all of them in turn, with a refresh, as the moving lights' factors, on the
+  // probe's turn while something moves or it isn't known, and where the slots' lights changed, as then theirs did
+  var rest = false; let turn = (u32(k) + F) % VIS_PERIOD == 0u; let known = g_need[vis_at(k, VIS_SMASK)] >> 31u != 0u;
+  if (g_lm.n > 0u) {
+    rest = odd != 0u || (r.due && !held) || (r.dyn && frame.num_rects.y != 0u) || (turn && (!known || frame.static_lights.y + VIS_PERIOD > F));
+  } else if (known) { g_need[vis_at(k, VIS_SMASK)] &= ALL_SLOTS; g_need[vis_at(k, 4 + i32(S_WORDS) - 1)] &= 0xffffffu; }
+  if (m == 0u && !r.due && !rest) {
     if (r.tracked) { g_need[vis_at(k, 1)] = F; }
     return;
   }
@@ -194,10 +214,10 @@ fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   var j = j0;
   for (var i = 0u; i < S_SLOTS; i++) {
     if ((m & (1u << i)) == 0u) { continue; }
-    vq[j] = u32(k) | (i << 24u) | need | select(0u, VJ_DYN, (r.dm & (1u << i)) != 0u); j++;
+    vq[j] = u32(k) | (i << 24u) | need | select(0u, VJ_DYN, (g_lm.moving & (1u << i)) != 0u); j++;
   }
   let p = vq_n[1].at + VQ_P * vq_add(1u, 1u);
-  vq[p] = u32(k) | need | select(0u, VP_TRACKED, r.tracked) | select(0u, VP_HELD, held);
+  vq[p] = u32(k) | need | select(0u, VP_TRACKED, r.tracked) | select(0u, VP_HELD, held) | select(0u, VP_REST, rest);
   vq[p + 1u] = j0; vq[p + 2u] = m;
 }
 
@@ -206,18 +226,18 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= va.n) { return; }
   let store = va.mode == 1u;
   let at = va.at + select(1u, VQ_P, store) * gid.x;
-  let e = vq[at]; let k = i32(e & VJ_K); let q = vis_point(k); let P = q.P; let nrm = q.nrm;
+  let e = vq[at]; let k = i32(e & VJ_K); let q = vis_point(k); let P = q.P; let nrm = q.nrm; g_lm = vis_map(k, q);
   let cur = (e & VJ_CUR) != 0u; let due = (e & VJ_DUE) != 0u; let F = u32(frame.sun_col.w);
   // the lights marched on both fields or the static one (st), then on the moving objects alone (sp)
   var st = 0u; var sp = 0u; var out = 0u; var vs = 0.;
   if (store) {
     if ((e & VP_TRACKED) != 0u) { g_need[vis_at(k, 1)] = F; }
-    let m = vq[at + 2u]; if (m == 0u && !due) { return; }
+    let m = vq[at + 2u]; if (m == 0u && !due && (e & VP_REST) == 0u) { return; }
     // the marches' factors into the probe's words (a refresh's static lights marched on the static field only: ex) and
     // straight into g_vis_in (DXC loses them through a local array copied there: the stored light would lack the sun)
     let E = select(0u, g_need[vis_at(k, VIS_STATIC)], cur);
-    var ex = 0u; if ((e & VP_HELD) != 0u) { for (var i = 0u; i < S_SLOTS; i++) { if (vis_static_light(i)) { ex |= E & (1u << i); } } }
-    var SM = select(0u, g_need[vis_at(k, VIS_SMASK)], cur);
+    var ex = 0u; if ((e & VP_HELD) != 0u) { ex = E & vis_still(); }
+    let sm = g_need[vis_at(k, VIS_SMASK)]; var SM = select(sm & ~ALL_SLOTS, sm, cur);
     var j = vq[at + 1u];
     for (var w = 0u; w < S_WORDS; w++) {
       var v = g_need[vis_at(k, 4 + i32(w))]; var s = g_need[vis_at(k, VIS_SFAC + i32(w))];
@@ -235,7 +255,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     if (due) { g_need[vis_at(k, 1)] = F; g_need[vis_at(k, VIS_STATIC)] = ex; }
     // a factor marched again with the moving objects is no longer a kept static-only one
     else { g_need[vis_at(k, VIS_STATIC)] &= ~m; }
-    g_vis_use = ALL_SLOTS; st = ALL_SLOTS;
+    // (the lights past the slots are marched here, one after the other, when their factor is due)
+    g_vis_use = select(ALL_LIGHTS, ALL_SLOTS, (e & VP_REST) != 0u); st = ALL_LIGHTS;
   } else {
     // A static light marched with the moving objects is marched in two parts: on the static field alone (kept in
     // VIS_SFAC while the cache is current; marched now where not kept) and on the moving objects alone along the same
@@ -246,7 +267,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let i = (e >> 24u) & 31u; let b = 1u << i;
     if ((e & VJ_DYN) != 0u) { st = b; }
     else {
-      let clear = due && vis_clear(P, nrm, i);
+      let clear = due && vis_clear(P, nrm, slot_light(i));
       if (clear) {
         out = VR_CLEAR;
         // marched on the static field only since the cache is current: the factor holds
@@ -260,11 +281,22 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   // (one call site: compilers inline every call)
   for (var ps = 0u; ps < 2u; ps++) {
     let m = select(st, sp, ps == 1u); if (m == 0u) { continue; }
+    // (what stands still blocks all of it: no moving object lights it up)
+    if (ps == 1u && vs <= 0.) { out |= VR_FAC; continue; }
     if (ps == 1u) { g_vis_stat = 0u; g_vis_dyn = sp; }
     // a probe's: the direct light at its position and normal from its factors, for hits that take the stored light
     // (lookup.wgsl hit_light)
     let Ed = direct_light_m(P, nrm, SH_LIFT, m);
-    if (store) { g_need[vis_at(k, VIS_EDIR)] = pack2x16float(Ed.rg); g_need[vis_at(k, VIS_EDIR + 1)] = pack2x16float(vec2f(Ed.b, 0.)); return; }
+    if (store) {
+      g_need[vis_at(k, VIS_EDIR)] = pack2x16float(Ed.rg); g_need[vis_at(k, VIS_EDIR + 1)] = pack2x16float(vec2f(Ed.b, 0.));
+      if ((e & VP_REST) != 0u) {
+        // (not known where all of them are below the probe's horizon)
+        let ok = g_rest.y > 0.; let f = select(0u, u32(round(saturate(g_rest.x / max(g_rest.y, 1e-30)) * 255.)), ok);
+        let w = vis_at(k, 4 + i32(S_WORDS) - 1); g_need[w] = insertBits(g_need[w], f, 24u, 8u);
+        g_need[vis_at(k, VIS_SMASK)] = insertBits(g_need[vis_at(k, VIS_SMASK)], select(0u, 1u, ok), 31u, 1u);
+      }
+      return;
+    }
     let V = g_vis[(e >> 24u) & 31u];
     if (ps == 1u) { out |= VR_FAC | u32(round(min(vs, V) * 255.)); }
     else {
