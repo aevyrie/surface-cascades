@@ -75,23 +75,45 @@ fn bin_of(e: i32, c: vec3i) -> u32 {
   return 128u + min(u32(8. * log2(1. + out / pu.f.x)), 127u);
 }
 
-// The static field's distance, and its normal
+// The static field's distance, and its normal: from points far less than a voxel apart, as across a corner they would mix
+// the slopes of its two faces
 fn pl_d(p: vec3f) -> f32 { var h: f32; return near_static_d(p, &h); }
 fn pl_normal(p: vec3f) -> vec3f {
-  var h: f32; _ = near_static_d(p, &h); let e = max(.002, .35 * h); var g = vec3f(0.);   // (hit_normal's stencil)
+  let e = pu.f.y / 10.; var g = vec3f(0.);
   for (var i = 0; i < 3; i++) { let ax = vec3f(vec3i(i) == vec3i(0, 1, 2)); g += ax * (pl_d(p + e * ax) - pl_d(p - e * ax)); }
   return grad_dir(g);
 }
 struct Snap { p: vec3f, n: vec3f, ok: bool }
+// The surface point nearest c, at most s away. ok: there is one. The way down the distance leads there, except where it ends
+// where the distance has no slope: in the middle of a slab, or between the bars of a railing finer than the field's voxels,
+// which it holds as a dip that reaches no surface. Then it is the nearest along the axes from c.
+struct Near { q: vec3f, n: vec3f, ok: bool }
+fn near_surface(c: vec3f, s: f32, tol: f32) -> Near {
+  var q = c;
+  for (var i = 0; i < 8; i++) {
+    let d = pl_d(q); if (abs(d) < tol) { break; }
+    q -= d * pl_normal(q);
+  }
+  let n = pl_normal(q); let far = 1.001 * s;
+  if (dot(n, n) > .5 && distance(c, q) <= far) { return Near(q, n, true); }
+  let side = sign(pl_d(c)); var best = far; var to = vec3f(0.);
+  for (var k = 0; k < 6; k++) {
+    let ax = vec3f(vec3i(k >> 1u) == vec3i(0, 1, 2)) * select(1., -1., (k & 1) == 1); var t = 0.;
+    for (var i = 0; i < 64; i++) {
+      let d = side * pl_d(c + ax * t);
+      if (d < tol) { if (t < best) { best = t; to = ax; } break; }
+      t += d; if (t >= best) { break; }
+    }
+  }
+  if (best >= far) { return Near(c, n, false); }
+  let a = c + to * best; let na = pl_normal(a); return Near(a, na, dot(na, na) > .5);
+}
 // The point c moved to its nearest surface, at most s away, and out along that surface's normal to where the field's
 // free space begins (at most s0 on) and the offset further, or half the free space there where that is less.
 fn snap(c: vec3f, s: f32) -> Snap {
   let s0 = pu.f.x; let off = pu.f.y; let tol = off / 40.;   // tol: a distance that counts as none
-  var q = c;
-  for (var i = 0; i < 8; i++) { let d = pl_d(q); if (abs(d) < tol) { break; } q -= d * pl_normal(q); }
-  let n = pl_normal(q);
-  var r = Snap(q, n, false);
-  if (dot(n, n) < .5 || distance(c, q) > 1.001 * s) { return r; }
+  let at = near_surface(c, s, tol); let q = at.q; let n = at.n;
+  var r = Snap(q, n, false); if (!at.ok) { return r; }
   // t0: where free space begins; t: along it from there
   var t0 = 0.; var t = 0.; var open = false;
   for (var i = 0; i < 128; i++) {
