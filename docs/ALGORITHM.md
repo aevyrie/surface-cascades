@@ -81,7 +81,7 @@ for all of them thus ends each level's detail at the same number of its voxels f
 the same size on the screen, and a brick always comes after the coarser one around it. The view's direction plays no
 part: what casts a shadow or bounces light into the view is as often outside it. With none free, a brick takes the
 slot of the resident brick that comes last in that order, if that comes after it. Counts by rank find
-the place in the order where the slots run out, each frame the eye moves. Lowering the cap evicts the same way: a place gives up its finest
+the place in the order where the slots run out, in each frame a window moves. Lowering the cap evicts the same way: a place gives up its finest
 detail first. Primary visibility is exact: the raster G-buffer for meshes, moving ones drawn from their own triangles
 at the current pose, skinned ones skinned in the vertex stage, unless every joint's box around the vertices it moves lies
 outside one plane of the view (analytic SDF tracing for the furnace), through a
@@ -274,7 +274,7 @@ Each level's slots are one pool shared by all stacks, a cache over those cells. 
 stack's come first, whatever the view; then those in view, the larger the cell looks; then the others, the nearer to the
 view. Counts by rank give the rank at which the slots run out. Slots past it are freed, and the
 waiting cells before it get the free ones, the lowest ranks first. So what lies farthest out of view gives way first, and the last stack always has
-all its probes. The ranks follow the camera every frame it moves. A cell without a slot is marked, and lookups there fall
+all its probes. The ranks are taken anew when cells enter a window and when the camera turns. A cell without a slot is marked, and lookups there fall
 back to the coarser levels. Slots that changed, and the probes whose parents did, then get their links anew, and a new
 slot's light starts empty; the schedule (below) updates those first.
 Each (stack, level) pair thus holds about (2K)² × surface density

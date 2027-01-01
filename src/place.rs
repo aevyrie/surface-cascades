@@ -259,7 +259,8 @@ impl Place {
         if !first {
             self.entered = entered;
         }
-        let moved = !self.entered.is_empty() || self.view != Some(view);
+        // (the order changes with the cells that enter and with the way the camera looks)
+        let moved = !self.entered.is_empty() || self.view.map(|v| View { eye: view.eye, ..v }) != Some(view);
         self.active = moved || self.again;
         self.again = moved;
         self.view = Some(view);

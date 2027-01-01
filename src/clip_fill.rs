@@ -114,7 +114,6 @@ pub struct ClipFill {
     /// whether this frame runs, and whether every window is filled
     runs: bool,
     settled: bool,
-    eye: Option<Vec3>,
 }
 
 impl ClipFill {
@@ -181,7 +180,7 @@ impl ClipFill {
             })
             .collect();
         let start: Vec<_> = (0..levels).map(|li| Entered { li, lo: IVec3::ZERO, n: IVec3::splat(NB) }).collect();
-        Self { u, uni, st, args, tree, dense, g0, g1, g2, pipes, slots, start, entered: vec![], groups: 0, ran: AtomicBool::new(false), runs: false, settled: false, eye: None }
+        Self { u, uni, st, args, tree, dense, g0, g1, g2, pipes, slots, start, entered: vec![], groups: 0, ran: AtomicBool::new(false), runs: false, settled: false }
     }
 
     /// Whether the windows may move: what entered before is filled, and the passes that fill are there.
@@ -211,13 +210,12 @@ impl ClipFill {
             self.entered.extend(self.start.pop());
         }
         let cap = cap.min(self.slots);
-        // (a brick that waits gets a slot when the eye, and with it the order, changes)
+        // (a brick that waits gets a slot when a window moves, and with it the order changes)
         let recap = cap != self.uni.n[2] || self.uni.eye[3] > 0.0;
-        self.runs = !self.entered.is_empty() || recap || self.eye != Some(eye);
+        self.runs = !self.entered.is_empty() || recap;
         if !self.runs {
             return;
         }
-        self.eye = Some(eye);
         let mut at = 0;
         let rows: Vec<[i32; 4]> = self
             .entered
