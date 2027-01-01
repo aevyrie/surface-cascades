@@ -87,7 +87,8 @@ slot of the resident brick that comes last in that order, if that comes after it
 search over 16 frames and the exchange it finds over the next ones, 256 slots a frame at most, and move one level's
 window a frame; other runs do it whole each frame. Lowering the cap evicts the same way: a place gives up its finest
 detail first. Primary visibility is exact: the raster G-buffer for meshes, moving ones drawn from their own triangles
-at the current pose, skinned ones skinned in the vertex stage (analytic SDF tracing for the furnace), through a
+at the current pose, skinned ones skinned in the vertex stage, unless every joint's box around the vertices it moves lies
+outside one plane of the view (analytic SDF tracing for the furnace), through a
 sub-pixel offset that changes every frame (Antialiasing). A pixel's surface point and shading normal are the mesh's:
 its position and interpolated vertex normal. The G-buffer keeps, per pixel, the distance along the pixel's ray (32-bit
 float; the point is rebuilt from it), the normal and material id (half floats), the albedo (8 bits in sRGB, as the

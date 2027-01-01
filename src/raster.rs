@@ -566,8 +566,11 @@ pub struct RasterPass {
     seen: Vec<u64>,
     /// base-colour texture arrays per bucket (shared with the path-traced reference)
     pub base_tex: Vec<wgpu::TextureView>,
-    /// skinned meshes: vertices drawn (3 per triangle), skinning matrices, pipeline
+    /// skinned meshes: vertices drawn (3 per triangle), the joints' boxes (SkinRaster::boxes), whether the camera may see
+    /// one (cull()); skinning matrices, pipeline
     skin_n: u32,
+    skin_boxes: Vec<(usize, Vec3, Vec3)>,
+    skin_seen: bool,
     /// this frame's matrices, then the last one's
     joints: wgpu::Buffer,
     last_joints: Vec<[f32; 16]>,
@@ -806,6 +809,8 @@ impl RasterPass {
             seen: vec![],
             base_tex: tvs,
             skin_n: sk.idx.len() as u32,
+            skin_boxes: sk.boxes(),
+            skin_seen: true,
             joints,
             last_joints: vec![],
             last_pose: vec![],
@@ -905,7 +910,7 @@ impl RasterPass {
                 if b > a { pass.draw_indexed(3 * a..3 * b, 0, 0..1); }
             }
         }
-        if let Some(p) = self.skin_pipe.as_ref().and_then(|p| p.get()) {
+        if let Some(p) = self.skin_pipe.as_ref().filter(|_| self.skin_seen).and_then(|p| p.get()) {
             pass.set_pipeline(&p);
             pass.draw(0..self.skin_n, 0..1);
         }
@@ -914,14 +919,17 @@ impl RasterPass {
     /// Frustum-cull the clusters for this camera (proj = tan_h, aspect) and merge the visible ones into draw ranges, the
     /// nearest first, so that the depth test drops what lies behind them before it is shaded. Distances sort in eight
     /// bands a doubling: clusters next to each other in the index buffer and in one band draw as one range, and every
-    /// range costs the CPU.
+    /// range costs the CPU. The skinned meshes, at the pose of `set_joints`, are drawn unless all lie outside one plane: a
+    /// vertex lies between the places its joints would each put it, so where every joint's box is outside, it is.
     pub fn cull(&mut self, eye: Vec3, rt: Vec3, up: Vec3, fw: Vec3, tan_h: f32, aspect: f32) {
         if std::env::var_os("RASTER_NOCULL").is_some() {
             self.draw = vec![(0, self.n_opaque), (self.n_opaque, self.n_tri)];
+            self.skin_seen = true;
             return;
         }
         let (tx, ty) = (tan_h * aspect, tan_h);
         let planes = [(fw * tx - rt).normalize(), (fw * tx + rt).normalize(), (fw * ty - up).normalize(), (fw * ty + up).normalize(), fw];
+        self.skin_seen = !outside(&self.skin_boxes, &self.last_joints, eye, &planes);
         self.draw.clear();
         self.seen.clear();
         for (i, c) in self.clusters.iter().enumerate() {
@@ -950,9 +958,40 @@ impl RasterPass {
     }
 }
 
+/// Whether the boxes (joint, centre, half size), each at its joint's matrix, all lie outside one of the planes through the eye.
+fn outside(boxes: &[(usize, Vec3, Vec3)], joints: &[[f32; 16]], eye: Vec3, planes: &[Vec3]) -> bool {
+    planes.iter().any(|n| {
+        boxes.iter().all(|&(j, c, h)| {
+            let m = bevy::math::Mat4::from_cols_array(&joints[j]);
+            let reach = (bevy::math::Mat3::from_mat4(m).transpose() * *n).abs().dot(h);
+            n.dot(m.transform_point3(c) - eye) < -reach
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A limb of two joints is outside only where no blend of the places its joints put it is inside.
+    #[test]
+    fn a_skinned_mesh_is_outside_where_all_its_joints_put_it_outside() {
+        use bevy::math::{Mat4, Quat};
+        let vertex = |x: f32, w: f32| [[x, 0.0, 0.0, 0.0], [0.0; 4], [0.0, 1.0, 0.0, 0.0], [w, 1.0 - w, 0.0, 0.0], [0.0; 4]];
+        let skin = crate::skin::SkinRaster { vtx: [vertex(0.0, 1.0), vertex(1.0, 0.5), vertex(2.0, 0.0)].concat(), idx: vec![0, 1, 2], joints: 2 };
+        let boxes = skin.boxes();
+        assert_eq!(boxes, [(0, Vec3::new(0.5, 0.0, 0.0), Vec3::new(0.5, 0.0, 0.0)), (1, Vec3::new(1.5, 0.0, 0.0), Vec3::new(0.5, 0.0, 0.0))]);
+        let at = |a: Mat4, b: Mat4| [a.to_cols_array(), b.to_cols_array()];
+        let turned = Mat4::from_scale_rotation_translation(Vec3::new(1.0, 3.0, 1.0), Quat::from_rotation_z(1.0), Vec3::new(-5.0, 0.0, 0.0));
+        let left = Mat4::from_translation(Vec3::new(-5.0, 0.0, 0.0));
+        // (the inside is x > 0)
+        for (joints, out) in [(at(left, left), true), (at(left, turned), true), (at(left, Mat4::IDENTITY), false), (at(Mat4::IDENTITY, Mat4::IDENTITY), false)] {
+            assert_eq!(outside(&boxes, &joints, Vec3::ZERO, &[Vec3::Y, Vec3::X]), out);
+        }
+        // a box that reaches across the plane is not outside, and boxes outside different planes are not either
+        assert!(!outside(&boxes, &at(Mat4::from_translation(Vec3::new(-0.5, 0.0, 0.0)), left), Vec3::ZERO, &[Vec3::X]));
+        assert!(!outside(&boxes, &at(left, Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0))), Vec3::ZERO, &[Vec3::X, -Vec3::X]));
+    }
 
     /// Scenes loaded one after another in one process, with every set of kinds of triangles after every other: each has
     /// a pipeline for just the kinds it draws, that kind's own, compiled once. (wgpu's no-op device: no GPU.)

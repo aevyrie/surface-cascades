@@ -423,9 +423,9 @@ impl ViewPasses {
     /// The G-buffer pass's uniforms, visible draws and joints; `jit`: the TAA offset in pixels.
     pub fn prepare_raster(&mut self, uploads: &mut crate::gpu_util::Uploads, f: &FrameState, jit: Vec2) {
         if let Some(r) = &mut self.raster {
-            r.cull(f.eye, f.rt, f.up, f.fw, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32);
             let t = f.scene_time();
             r.set_joints(uploads, &t);
+            r.cull(f.eye, f.rt, f.up, f.fw, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32);
             let ru = RasterU {
                 eye: f.eye.extend(f.tan_h).to_array(),
                 rt: f.rt.extend(0.0).to_array(),

@@ -31,6 +31,21 @@ pub struct SkinRaster {
     pub joints: usize,
 }
 
+impl SkinRaster {
+    /// Per joint that moves vertices, the box around these in the bind pose: its centre and half size.
+    pub fn boxes(&self) -> Vec<(usize, Vec3, Vec3)> {
+        let mut b = vec![(Vec3::INFINITY, Vec3::NEG_INFINITY); self.joints];
+        for v in self.vtx.chunks_exact(5) {
+            let p = Vec3::from_slice(&v[0]);
+            for (&j, _) in v[2].iter().zip(&v[3]).filter(|(_, w)| **w != 0.0) {
+                let (lo, hi) = &mut b[j as usize];
+                (*lo, *hi) = (lo.min(p), hi.max(p));
+            }
+        }
+        b.iter().enumerate().filter(|(_, (lo, hi))| lo.x <= hi.x).map(|(j, &(lo, hi))| (j, 0.5 * (lo + hi), 0.5 * (hi - lo))).collect()
+    }
+}
+
 impl SkinMesh {
     /// The raster payload; `joints`: the scene's joint count.
     pub fn raster(&self, joints: usize) -> SkinRaster {
