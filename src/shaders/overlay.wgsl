@@ -3,18 +3,16 @@
 @group(1) @binding(1) var<storage, read> depth: array<vec4f>;   // the view's hdr buffer: w = view depth
 @group(1) @binding(2) var<storage, read> o_pos: array<vec4f>;
 // mover = 1: o_pos is the mover link buffer (8 vec4 per probe, slot 0 = world pos, w = mover), drawn in col.rgb at
-// size col.w, skipping probes of inactive movers (colour: MOVER_PROBE_COLOR in viewer.rs); else col.x: the level entry whose probes are drawn
-// age = 1: colour by update age instead (o_age, per global probe from `base`: bits 0-9 frames since the last update,
-// 10 active; for movers `base` holds that state word itself)
+// size col.w, skipping probes of inactive movers (colour: MOVER_PROBE_COLOR in viewer.rs); else it is g_pn, and col.x the level entry whose probes are drawn, its level's from `base` on
+// age = 1: colour by the frames since the last update instead (of the probe's first slice; for movers `base` holds them)
 struct OvParams { n: u32, mover: u32, base: u32, age: u32, col: vec4f }
 @group(1) @binding(3) var<uniform> ov: OvParams;
-@group(1) @binding(4) var<storage, read> o_age: array<u32>;
 
 // Scheduler view: white on the frame a probe updates, then yellow -> red -> magenta -> blue over 64 frames (log
-// scale); dark grey when inactive (outside the LOD range: not updated at all).
+// scale); dark grey: not updated since the last full update, or longer ago.
 fn age_col(s: u32) -> vec3f {
-  if ((s & 1024u) == 0u) { return vec3f(.12); }
-  let a = f32(s & 1023u);
+  if (s > 1023u) { return vec3f(.12); }
+  let a = f32(s);
   var c = vec3f(1.);
   if (a > 0.) {
     let t = clamp(log2(a) / 6., 0., 1.);
@@ -24,6 +22,15 @@ fn age_col(s: u32) -> vec3f {
   }
   return c;
 }
+// the first slice of probe g of level entry e (cascade.wgsl slices)
+fn first_slice(e: i32, g: i32) -> i32 {
+  let r = lvx.a[e].x; return i32(lvx.c[e].w) + (g - lvx.a[e].z) * max(max(r * r / 64, r / 4), 1);
+}
+// the frames since probe g's first slice ran
+fn age_of(g: i32) -> u32 {
+  let at = g_need[4 * (lvl.num.y + first_slice(i32(ov.col.x + .5), g))];
+  return select(u32(frame.lod2.w) - at, 1024u, at == 0u);
+}
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
@@ -31,11 +38,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   if (k >= ov.n) { return; }
   let res = frame.res;
   let mover = ov.mover != 0u;
-  let pk = o_pos[select(k, 8u * k, mover)];
+  let pk = o_pos[select(ov.base + k, 8u * k, mover)];
   if (mover && mu.info[i32(pk.w + .5)].y == 0) { return; }
-  if (!mover && pk.w != ov.col.x) { return; }   // (another stack's: o_pos holds the level's)
+  if (!mover && (pk.w != ov.col.x || pk.x > 1e8)) { return; }   // (another stack's, or a free slot)
   var col = select(frame.overlay_col.rgb, ov.col.rgb, mover);
-  if (ov.age != 0u) { if (mover) { col = age_col(ov.base); } else { col = age_col(o_age[ov.base + k]); } }
+  if (ov.age != 0u) { if (mover) { col = age_col(ov.base); } else { col = age_col(age_of(i32(ov.base + k))); } }
   let v = pk.xyz - frame.eye.xyz;
   let z = dot(v, frame.fw.xyz);
   if (z < .02) { return; }

@@ -9,7 +9,6 @@ mod bake;
 mod clip_movers;
 mod clip_static;
 mod clipmap;
-mod crew;
 mod field_asset;
 mod field_pool;
 mod fields;
@@ -25,16 +24,13 @@ mod job;
 mod loader;
 mod light;
 mod lights;
-mod lod;
 mod perf;
 mod place;
-mod probe_job;
-mod probe_wire;
 mod raster;
-mod ray8;
 mod reference;
 mod render;
 mod scenes;
+mod schedule;
 mod sdf;
 mod shaders;
 #[allow(dead_code)]
@@ -42,7 +38,6 @@ mod sharp;
 mod skin;
 mod sky;
 mod snapper;
-mod snap_work;
 mod rings;
 mod solver;
 mod state;
@@ -714,8 +709,8 @@ async fn fill_clipmap(scene: &scenes::Scene, sdf: &mut sdf::SdfProvider, pause: 
     }
 }
 
-/// The movers' probes (movers.rs), and the scene's probe rings around its initial camera (rings.rs), placed in full
-/// (scripted runs) or as far as a first frame needs, with the ms the rings took.
+/// The movers' probes (movers.rs), and the scene's probe rings around its initial camera (rings.rs), with the ms they took
+/// to size.
 async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider, pause: &impl AsyncFn()) -> (movers::MoverInit, rings::RingSet, f64) {
     let movers = movers::place(scene, &sdf.mover_sdfs, sdf.geometry, scene.probes.levels, pause).await;
     let t0 = bevy::platform::time::Instant::now();
@@ -734,7 +729,7 @@ async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider
     let max_bind = web_limits().max_storage_buffer_binding_size as f32;
     let over = |r: &rings::RingSet| solver::ring_binding_bytes(r).iter().map(|b| b.1 as f32 / max_bind).fold(0.0, f32::max);
     let name = sdf.geometry.map(|g| rings::RingSet::sizes_name(&g, &scene.bounds, &scene.probes, view.eye, k, max_bind));
-    let mut rings = stored::or(
+    let rings = stored::or(
         "probe rings' sizes",
         name.clone(),
         async |b| rings::RingSet::of_sizes(&sdf.sdf, &scene.bounds, &scene.probes, view.eye, k, over, b, pause).await,
@@ -742,40 +737,28 @@ async fn place_probes(args: &Args, scene: &scenes::Scene, sdf: &sdf::SdfProvider
         |r| r.sizes(),
     )
     .await;
-    let sized_ms = t0.elapsed().as_secs_f64() * 1e3;
-    // a live app starts with the coarse levels, and with as much of the rest as is there by the time the pipelines are
-    let whole = scripted(args);
-    #[cfg(target_arch = "wasm32")]
-    let ready = move || !whole && web::compiles_waiting() == 0;
-    #[cfg(not(target_arch = "wasm32"))]
-    let ready = move || !whole;
-    rings.open(&sdf.sdf, pause).await;
-    let name = name.as_ref().map(rings::RingSet::first_name);
-    let first = stored::or("first probes", name, async |b| rings.first_from(b), async || rings.snap_first(&sdf.sdf, pause).await, |f| f.bytes()).await;
-    rings.place(&sdf.sdf, view.eye, Some(view), first, ready, pause).await;
     let build_ms = t0.elapsed().as_secs_f64() * 1e3;
     println!(
-        "probe build {build_ms:.0} ms ({sized_ms:.0} to size it); {} ring stacks of {} levels (K {:.1} cells); probes per level: {:?}; slots {}",
+        "probe rings sized in {build_ms:.0} ms; {} ring stacks of {} levels (K {:.1} cells); slots per level: {:?}",
         rings.stacks(),
         rings.nls,
         rings.k,
-        rings.pools.iter().map(|p| p.count()).collect::<Vec<_>>(),
-        rings.pools.iter().map(|p| p.cap()).sum::<usize>()
+        rings.slots
     );
     (movers, rings, build_ms)
 }
 
 /// The scene ready for the app: its GPU setup data and viewer configuration.
-fn finish_build(args: &Args, scene: scenes::Scene, sdf: sdf::SdfProvider, (movers, mut rings, build_ms): (movers::MoverInit, rings::RingSet, f64), sky: Option<sky::Cube>) -> loader::SceneBuild {
+fn finish_build(args: &Args, scene: scenes::Scene, sdf: sdf::SdfProvider, (movers, rings, build_ms): (movers::MoverInit, rings::RingSet, f64), sky: Option<sky::Cube>) -> loader::SceneBuild {
     let name = scene.file.zip(scene.mesh.as_ref()).map(|(f, m)| light::Light::name(&f, m, &scene.probes, &scene.bounds));
     #[cfg(not(target_arch = "wasm32"))]
     let bake = args.bake_light.map(|frames| {
         let name = name.expect("a glTF scene");
-        light::Bake::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(light::path(&name)), name, args.check_light, frames, &rings)
+        light::Bake { path: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(light::path(&name)), name, check: args.check_light, frames }
     });
     // (settings that make another light than the one stored)
     let dark = [args.opts.light, args.opts.bounce, args.opts.movers].contains(&Some(false)) || args.bake_light.is_some();
-    let light = name.filter(|_| !dark).and_then(|n| light::Light::read(&n, &stored::light(&n)?)).map_or(vec![], |l| rings.light(l));
+    let light = name.filter(|_| !dark).and_then(|n| light::Light::read(&n, &stored::light(&n)?)).unwrap_or_default();
     let mut init = solver::build_init(&scene, sdf, rings, movers);
     init.light = light;
     init.sky = sky;

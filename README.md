@@ -65,15 +65,13 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
 | `field_asset.rs` | per-mesh fields baked ahead of time (KTX2 files), read as the scene's glb is |
 | `field_pool.rs` | the fields' pages resident on the GPU: those the clipmap's composite reads, in a pool of fixed size |
 | `snapper.rs`, `linker.rs` | probe placement on surfaces; parent links |
-| `solver.rs`, `lod.rs` | cascades (all levels traced in one dispatch and their hits shaded in one, then a merge per dependency wave of level entries; all levels in shared storage buffers), irradiance, camera-relative LOD, contribution scheduling |
-| `probe_job.rs`, `job.rs` | the probes' CPU work off the frame: ring updates and work lists for the next frames, made on a thread of their own (in slices on the web) |
+| `solver.rs`, `schedule.rs` | cascades (all levels traced in one dispatch and their hits shaded in one, then a merge per dependency wave of level entries; all levels in shared storage buffers), irradiance, and which probe updates run each frame, chosen on the GPU (`schedule.wgsl`) |
 | `taa.rs` | temporal antialiasing: Bevy's, as a compute pass: jittered primary visibility resolved with motion vectors and a neighbourhood clip |
 | `flare.rs`, `flare/psf.rs` | lens glare: the view's samples convolved by FFT with a lens's point spread function, added before TAA |
 | `movers.rs` | object-space probes for moving objects |
 | `skin.rs` | skinned meshes: raster payload (bind pose, joints, weights), and the bodies of bones rays meet |
 | `viewer.rs`, `render.rs`, `main.rs` | view pass (shading, near trace, reflections), controls, render-graph glue, CLI |
 | `raster.rs` | raster G-buffer for mesh scenes |
-| `ray8.rs` | eight rays at a time against a moving object's bounds: vector instructions on the web (`tools/ray8_check.sh` compares them with the scalar code) |
 | `reference.rs`, `ref_bvh.rs` | path-traced reference, error stats |
 | `perf.rs` | per-pass GPU timestamps |
 | `words.rs` | one-thread dispatches between passes: lists' sizes into indirect dispatches, counters back to 0 |

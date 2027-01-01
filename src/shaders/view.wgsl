@@ -984,7 +984,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let res = frame.res;
   if (f32(gid.x) >= res.x || f32(gid.y) >= res.y) { return; }
   let pix = vec2i(gid.xy);
-  // contribution marks from one pixel per 2×2 block per frame, rotating (lod.rs holds marks over several frames)
+  // contribution marks from one pixel per 2×2 block per frame, rotating (schedule.wgsl holds marks over several frames)
   g_mark = select(0u, 1u, frame.lod2.w > 0. && ((gid.x & 1u) | ((gid.y & 1u) << 1u)) == (u32(frame.lod2.w) & 3u));
   let rd = px_ray(vec2f(gid.xy));
   let eye = frame.eye.xyz;

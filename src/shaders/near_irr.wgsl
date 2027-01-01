@@ -2,7 +2,7 @@
 // its near-field tile (near_field.wgsl, RN x RN directions) where a ray hit, and where none did the mean of the r/RN x
 // r/RN texels of its merged radiance in that direction, plus the emitters' (hit.wgsl emit_texel). The words w of 2..4 hold the cosine irradiance of the
 // merged radiance alone, at its own resolution. A coarse probe integrates in every frame its merged radiance changes or its
-// near field traces: from lod.rs's list, or from this frame's wake list (cascade.wgsl), whose count is in the list
+// near field traces: the schedule lists it (schedule.wgsl, cascade.wgsl integrate), with the count in the list's
 // buffer itself at near.y - 1.
 // Invocation li reads tile cell li and the merged texels inside it; the first five then sum one output each.
 const RN: i32 = 8;

@@ -4,12 +4,12 @@
 // floor's probes), or static solid (a probe snapped where a partition's end runs into a wall). Lookups
 // skip it (probe_w). It is decided whenever the probe integrates, by the distance at which a ray has hit (trace), and
 // a probe a mover reaches updates in the frame the mover moves. Of any other probe it is 0 or minus the time it arrived
-// (ring_reset.wgsl, or probe_mark where it stops being buried or first gets light: until then 2), by which what the eye reads fades it in (probe_in).
+// (place.wgsl, or probe_mark where it stops being buried or first gets light: until then 2), by which what the eye reads fades it in (probe_in).
 // Each goes with what was shown of it when this update came (common.wgsl pd_pack), and 2..4 with the cosine irradiance
 // of the merged radiance alone ([start, inf): what the pixel's near trace merges with, near_open in lookup.wgsl), here that of slot 0; a coarse probe, whose slot 0 holds its near field
 // too, integrates in near_irr.wgsl.
-// LOD: integrate only the listed probes (list.z = 1). A wake list (cascade.wgsl) has its count in the list buffer
-// itself, at near.y - 1 (at most list.y).
+// LOD: integrate only the listed probes (list.z = 1). The schedule's list (cascade.wgsl integrate) has its count in
+// its buffer itself, at near.y - 1 (at most list.y).
 struct IrrU { list: vec4u, near: vec4u }   // list: offset, count, use list
 @group(1) @binding(0) var<storage, read_write> irr_out: array<vec4u>;
 @group(1) @binding(1) var<uniform> iu: IrrU;

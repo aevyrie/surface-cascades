@@ -9,7 +9,7 @@ use bevy::math::{IVec3, Vec3};
 use rayon::prelude::*;
 
 use crate::clipmap::{brick_box, brick_centre, page_index, rank, CAP, CLIP_UNFILLED, EMPTY, NB, NO_SLOT};
-use crate::lod::MovedPose;
+use crate::schedule::MovedPose;
 
 /// slots along the pool's x and y (sdf_clip.wgsl MV_XY), and its layers of them
 pub const MV_XY: u32 = 32;
@@ -226,7 +226,7 @@ mod tests {
     use std::collections::HashMap;
 
     fn at(c: Vec3, h: Vec3) -> MovedPose {
-        MovedPose { c: c.to_array(), r: h.length(), bc: c.to_array(), ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: h.to_array(), glows: 0 }
+        MovedPose { c: c.to_array(), r: h.length(), bc: c.to_array(), ax: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], h: h.to_array(), glows: 0.0 }
     }
 
     /// Movers that move, stand, meet, turn off and on while the windows scroll, with frames whose jobs are not run: after

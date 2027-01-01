@@ -93,7 +93,7 @@ fn probe_side(lv: i32, pp: vec3f, p: vec3f, n: vec3f) -> f32 {
 // probes well behind the surface plane (w); f, the same without the normal factor. k < 0: no probe there. Irradiance
 // and hits' shadow factors both read through it; `rad`: the caller reads the probe's radiance (mark_read marks it for
 // the LOD). A buried probe (inside solid or a moving object, irradiance.wgsl) is no probe,
-// nor is one that a body holds now, nor a new one that no update has traced yet (ring_reset.wgsl).
+// nor is one that a body holds now, nor a new one that no update has traced yet (place.wgsl).
 struct ProbeW { k: i32, w: f32, tri: f32, f: f32, y: f32 }
 // How far a probe has come in, for what the eye reads (g_fade): a new one, or one that was buried, joins its level over
 // FADE_S seconds. Until then it weighs that much less against its neighbours (probe_w: all its weights are scaled by
@@ -103,7 +103,7 @@ struct ProbeW { k: i32, w: f32, tri: f32, f: f32, y: f32 }
 // arrival on the clock frame.static_lights.w (s).
 var<private> g_fade: bool = false;
 // The alpha of a probe's cosine irradiance after an update, from what it was: 1 where the probe is buried (inside
-// something solid: no probe), else minus its arrival; one that was buried, or had no light yet (2, ring_reset.wgsl),
+// something solid: no probe), else minus its arrival; one that was buried, or had no light yet (2, place.wgsl),
 // arrives now
 fn probe_mark(was: f32, buried: bool) -> f32 { return select(select(was, -bitcast<f32>(frame.static_lights.w), was > .5), 1., buried); }
 const FADE_S: f32 = .25;

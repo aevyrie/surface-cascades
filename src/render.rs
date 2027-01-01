@@ -325,8 +325,8 @@ fn prepare_gi(
                 gi.have_image = true;
                 // the probes go on being placed: the first lit frame traces them all, however many
                 if !f.freeze {
-                    gi.solver.follow_rings(f.eye.to_array(), Some(ring_view(f)), u32::MAX, false);
-                    gi.solver.prepare(wdev, &mut gi.uploads, f.bounce, f.light_on, &lod_params(f, false), false);
+                    gi.solver.follow_rings(ring_view(f), &mut gi.uploads);
+                    gi.solver.prepare(wdev, &mut gi.uploads, f.bounce, f.light_on, &lod_params(f, false));
                 }
             }
             return;
@@ -356,8 +356,7 @@ fn prepare_gi(
     let gi = &mut *gi;
     let st = f.scene_time();
     gi.solver.place_lights(&mut gi.uploads, &st);
-    // The work a move brings in spread over frames: the probes' in jobs the frame never waits for (rings.rs,
-    // probe_job.rs), the clipmap's in a CPU budget (solver::FRAME_CPU_MS). Scripted runs other than benchmarks and timing
+    // The work a move brings in spread over frames: the clipmap's in a CPU budget (solver::FRAME_CPU_MS). Scripted runs other than benchmarks and timing
     // runs do it all on the frame that needs it (the same frames on any machine).
     let live = !HEADLESS.load(std::sync::atomic::Ordering::Relaxed) || TIMING.load(std::sync::atomic::Ordering::Relaxed);
     let budgeted = (live || f.bench != 0) && !f.budget_off;
@@ -366,7 +365,7 @@ fn prepare_gi(
     }
     let cpu_us = budgeted.then(|| crate::solver::FRAME_CPU_MS * 1e3 * rayon::current_num_threads() as f64);
     if !f.freeze {
-        gi.solver.follow_rings(f.eye.to_array(), Some(ring_view(&f)), f.gi_work, !budgeted);
+        gi.solver.follow_rings(ring_view(&f), &mut gi.uploads);
     }
     {
         // clipmap scroll to the camera, mesh-mover poses (before the solver: its schedule reads which movers moved);
@@ -390,14 +389,11 @@ fn prepare_gi(
     gi.solver.movers.schedule(&mut gi.uploads, f.eye, lod, crate::solver::MOVER_TEXELS);
     if !f.freeze {
         let t0 = Instant::now();
-        gi.solver.prepare(wdev, &mut gi.uploads, f.bounce, f.light_on, &lod_params(&f, f.lod), !budgeted);
+        gi.solver.prepare(wdev, &mut gi.uploads, f.bounce, f.light_on, &lod_params(&f, f.lod));
         for (label, ms) in std::mem::take(&mut gi.solver.cpu_ms) {
             gi.timer.cpu(label, ms);
         }
         gi.timer.cpu("probes", t0.elapsed().as_secs_f64() * 1e3);
-    }
-    if f.probe_age && f.probes >= 0 {
-        gi.solver.upload_age(&mut gi.uploads);
     }
     if gi.painted != f.paint {
         if let Some((id, ..)) = gi.painted {
@@ -428,9 +424,7 @@ fn lod_params(f: &FrameState, on: bool) -> crate::solver::LodParams {
         r: f.lod_r,
         marks: f.lod_vis,
         hit_c0: f.lod_hit_c0,
-        track_age: f.probe_age && f.probes >= 0,
         work: f.gi_work,
-        now: f.now,
     }
 }
 
@@ -511,6 +505,7 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, queue: Res<RenderQueue
     gi.uploads.flush(device.wgpu_device(), &queue, enc);
     gi.solver.fields.encode(enc, &mut gi.timer);
     if !gi.frame.freeze {
+        gi.solver.encode_place(enc, &mut gi.timer);
         gi.solver.encode(enc, &mut gi.timer);
     }
     if gi.have_image {
@@ -596,7 +591,6 @@ fn readback_timings(gi: Option<ResMut<Gi>>, mut clock: ResMut<RenderClock>, perf
     if let Some(r) = &mut gi.view.reference {
         r.after_submit(&perf.0);
     }
-    gi.solver.after_submit();
     #[cfg(not(target_arch = "wasm32"))]
     gi.solver.bake_light(device.wgpu_device(), &queue);
     save_raw_captures(&mut gi);
@@ -631,9 +625,6 @@ fn readback_timings(gi: Option<ResMut<Gi>>, mut clock: ResMut<RenderClock>, perf
     for (label, ms) in [("sync", clock.sync), ("acquire", clock.acquire), ("submit", clock.submit), ("present", present), ("gpu wait", wait), ("render", render)] {
         gi.timer.cpu(label, ms);
     }
-    let (interval, main) = crate::perf::last_frame();
-    let sliced = gi.solver.sliced;
-    gi.solver.slice.follow(interval, main + render - sliced);
     #[cfg(not(target_arch = "wasm32"))]
     slot_frame_end(device.wgpu_device(), false);
 }

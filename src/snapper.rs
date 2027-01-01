@@ -105,21 +105,6 @@ impl MeshSurface {
         Self { tri, nrm, vn: vns, bvh }
     }
 
-    /// The triangles for a copy (`read`), which makes the rest again from them.
-    pub fn write(&self, w: &mut crate::snap_work::Writer) {
-        for v in [&self.tri, &self.vn] {
-            w.put(v.len(), v.iter().map(|t| t.map(|p| p.to_array())));
-        }
-    }
-
-    pub fn read(r: &mut crate::snap_work::Reader) -> Option<Self> {
-        let mut next = || Some(r.get::<[[f32; 3]; 3]>()?.into_iter().map(|t| t.map(Vec3::from_array)).collect::<Vec<_>>());
-        let (tri, vn) = (next()?, next()?);
-        let nrm = tri.iter().map(|&[a, b, c]| face_normal(a, b, c)).collect();
-        let bvh = Bvh::new(tri.iter().map(tri_box).collect());
-        (tri.len() == vn.len()).then_some(Self { tri, nrm, vn, bvh })
-    }
-
     /// Adds what the surface is made of to a hash.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub async fn hash(&self, h: &mut blake3::Hasher, pace: &crate::job::Pace) {

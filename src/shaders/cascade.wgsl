@@ -59,7 +59,7 @@ fn is_top(lv: i32) -> bool { return lv % lvx.st.x + 1 == lvx.st.x; }
 fn run_of(lv: i32) -> u32 { return u32(lv % lvx.st.x + select(0, lv / lvx.st.x, is_top(lv))); }
 // Seam code of a texel of a level entry above a stack's level 0: the seam of length l its children's merge takes to its
 // start (find()). 0 = not cached, SEAM_CLEAR = clear, c otherwise = blocked at l·(c − 1) / (SEAM_CLEAR − 2). A slot
-// that takes in a new cell loses its codes (ring_reset.wgsl), so a child that merges it before it stores its own traces.
+// that takes in a new cell loses its codes (place.wgsl), so a child that merges it before it stores its own traces.
 const SEAM_CLEAR: u32 = 0xffffu;
 // Seam codes are cached where the static distance never changes and trace() marches it as map_static (solver.rs).
 const SEAM_CACHE: bool = true;
@@ -175,7 +175,7 @@ fn no_parents(t: Tx) -> bool {
   let g = lvx.a[casc.lv].z + i32(t.k);
   return all(c_par[g].w[0] <= vec4f(0.)) && all(c_par[g].w[1] <= vec4f(0.)) && !lone(g);
 }
-// Whether probe g holds radiance of its own: it has run since its slot took it in (ring_reset.wgsl; a slot that takes its probe back
+// Whether probe g holds radiance of its own: it has run since its slot took it in (place.wgsl; a slot that takes its probe back
 // keeps its light). The light a probe starts with (light.rs) is irradiance alone, for hits to read, and nothing to merge.
 fn has_light(g: i32) -> bool { return g_need[4 * g + 3] != 1u; }
 

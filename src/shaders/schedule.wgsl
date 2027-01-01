@@ -73,9 +73,9 @@ const LINKED: u32 = 0u; const AROUND: u32 = 1u; const NEAR_AT: u32 = 2u; const S
 fn relinked(g: u32) -> u32 { return su.at.x + g; }
 fn state(g: u32, w: u32) -> u32 { return su.at.x + su.n.w + STATE * g + w; }
 
-// A run's masks, one bit per probe: in a new cell; swept with what something visible reads; swept with the rest, in each of
-// IDLE_SWEEPS sweeps; and, not counted, read for a pixel
-const NEW: u32 = 0u; const READ: u32 = 1u; const REST: u32 = 2u; const CLASSES: u32 = 6u; const DIRECT: u32 = 6u; const MASKS: u32 = 7u;   // = schedule.rs
+// A run's masks, one bit per probe: in a new cell, which something visible reads, or nothing yet (LATER); swept with what something
+// visible reads; swept with the rest, in each of IDLE_SWEEPS sweeps; and, not counted, read for a pixel
+const NEW: u32 = 0u; const READ: u32 = 1u; const REST: u32 = 2u; const LATER: u32 = 6u; const CLASSES: u32 = 7u; const DIRECT: u32 = 7u; const MASKS: u32 = 8u;   // = schedule.rs
 const NODE: u32 = 32u;        // words of a mask in a node
 fn mask_at(i: u32, c: u32, w: u32) -> u32 { return su.run[i].b.y + c * su.run[i].b.x + w; }
 fn node_at(i: u32, c: u32, n: u32) -> u32 { return su.run[i].b.z + c * ((su.run[i].b.x + NODE - 1u) / NODE) + n; }
@@ -93,10 +93,10 @@ fn cnt_at(i: u32, l: u32) -> u32 { return su.at.z + su.n.x * (CLASSES + 2u * KEY
 const C_NEAR: u32 = 0u; const C_NEAR_PART: u32 = 1u; const C_CELLS: u32 = 2u; const C_REACH: u32 = 3u;
 fn one_at(c: u32) -> u32 { return su.at.z + su.n.x * (CLASSES + 2u * KEYS + LISTS) + NEAR_KEYS + c; }
 
-// What `choose` decides, per run: where its lists start, the texels of waiting slices it runs, the end of its new cells'
-// probes that run; then per sweep the steps and probes it goes through, from (step, probe) up to (step, probe). Then, once, the
+// What `choose` decides, per run: where its lists start, the texels of waiting slices it runs, the ends of its new cells'
+// probes that run (NEW, LATER); then per sweep the steps and probes it goes through, from (step, probe) up to (step, probe). Then, once, the
 // near fields: the least overdue that run, and how many of those.
-const G_TEXELS: u32 = 4u; const G_NEW: u32 = 5u; const G_SWEEP: u32 = 6u; const GRANT: u32 = 14u;   // = schedule.rs GRANT
+const G_TEXELS: u32 = 4u; const G_NEW: u32 = 5u; const G_LATER: u32 = 6u; const G_SWEEP: u32 = 7u; const GRANT: u32 = 15u;   // = schedule.rs GRANT
 fn grant_at(i: u32, w: u32) -> u32 { return su.at.y + i * GRANT + w; }
 fn near_grant(w: u32) -> u32 { return su.at.y + su.n.x * GRANT + w; }
 
@@ -329,7 +329,7 @@ fn idle_turn(e: i32, p: vec3f) -> u32 {
 // How many quarters of a doubling a near field's wait is past its period, from a 16th of it on
 fn near_key(wait: u32, period: u32) -> u32 { return u32(clamp(floor(4. * log2(f32(wait) / f32(period))) + 16., 0., f32(NEAR_KEYS - 1u))); }
 
-var<workgroup> w_mask: array<atomic<u32>, 14>;   // MASKS of two words each
+var<workgroup> w_mask: array<atomic<u32>, 16>;   // MASKS of two words each
 
 @compute @workgroup_size(64)
 fn classify(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
@@ -377,7 +377,7 @@ fn probe(i: u32, k: u32) -> u32 {
   }
   if (!ready && !lone) { return 0u; }   // (its parents are still to come, or to get light)
   let direct = u32(px) << DIRECT;
-  if (!is_lit(g)) { return direct | (1u << NEW); }
+  if (!is_lit(g)) { return direct | (1u << select(LATER, NEW, rd)); }
   let idle = (R.b.w & FINE) != 0u;
   if (due || (idle && rd && !bit(i, READ, k) && started + LATENCY < st)) {
     ws(relinked(g), 0u); ws(state(g, STARTED), st);
@@ -385,7 +385,7 @@ fn probe(i: u32, k: u32) -> u32 {
   }
   if ((R.b.w & COARSE) != 0u) {
     let was = wl(state(g, NEAR_AT)); let wait = st - was;
-    if (wait >= LATENCY && around >= was) {
+    if (wait >= LATENCY && around != 0u && around >= was) {
       let key = near_key(wait, R.d.w * select(select(4u, 2u, rd), 1u, px));
       ws(state(g, NEAR_DUE), key + 1u); atomicAdd(&work[near_hist(key)], 1u);
     }
@@ -474,14 +474,15 @@ fn choose() {
   }
   let want_read = (read + LATENCY - 1u) / LATENCY; let want_rest = (idle + LATENCY - 1u) / LATENCY;
   let follow = left - min(want_read + want_rest, left / 2u);
-  // the new cells' probes, coarse levels first: a finer one runs once no coarser one waits, which it merges. They get half of what
+  // the new cells' probes: those that something visible reads before the others, and of each coarse levels first: a finer one runs
+  // once no coarser one waits, which it merges (the marks of what is read go on to the parents). They get half of what
   // follows changes, or what the waiting slices leave, and one probe runs at least.
-  var room = max(follow / 2u, follow - min(wait, follow)); var used = 0u; var ends: array<u32, 64>; var fresh: array<u32, 64>;
-  for (var x = 0u; x < n; x++) {
-    let i = n - 1u - x; let R = su.run[i]; let m = wl(tot_at(i, NEW)); if (m == 0u) { continue; }
+  var room = max(follow / 2u, follow - min(wait, follow)); var used = 0u; var ends: array<vec2u, 64>; var fresh: array<u32, 64>;
+  for (var x = 0u; x < 2u * n; x++) {
+    let i = n - 1u - x % n; let R = su.run[i]; let c = x / n; let m = wl(tot_at(i, select(NEW, LATER, c == 1u))); if (m == 0u) { continue; }
     let cost = R.a.z * R.a.z + select(0u, NEAR_COST, (R.b.w & COARSE) != 0u);
     let fit = min(max(room / cost, u32(used == 0u)), m);
-    if (fit > 0u) { ends[i] = after_bit(i, NEW, fit); fresh[i] = fit * R.d.z; used += fit * cost; room -= min(fit * cost, room); }
+    if (fit > 0u) { ends[i][c] = after_bit(i, select(NEW, LATER, c == 1u), fit); fresh[i] += fit * R.d.z; used += fit * cost; room -= min(fit * cost, room); }
     if (fit < m) { break; }
   }
   var run_wait = min(wait, follow - min(used, follow));
@@ -507,7 +508,7 @@ fn choose() {
     ws(grant_at(i, L_SUB), at); at += texels / SUB_TEXELS;
     ws(grant_at(i, L_STEP), at); at += steps[i];
     ws(grant_at(i, L_SLICE), at); at += texels / su.run[i].d.y;
-    ws(grant_at(i, G_TEXELS), texels); ws(grant_at(i, G_NEW), ends[i]);
+    ws(grant_at(i, G_TEXELS), texels); ws(grant_at(i, G_NEW), ends[i].x); ws(grant_at(i, G_LATER), ends[i].y);
   }
 }
 
@@ -529,7 +530,7 @@ fn emit(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   let R = su.run[i]; let w = at.y / 32u + li; if (w >= R.b.x) { return; }
   let px = wl(mask_at(i, DIRECT, w)); let coarse = (R.b.w & COARSE) != 0u; let g0 = R.a.x + 32u * w; let st = su.n.y;
   // new cells' probes, all their slices
-  let nw = wl(mask_at(i, NEW, w)) & below(w, wl(grant_at(i, G_NEW)));
+  let nw = (wl(mask_at(i, NEW, w)) & below(w, wl(grant_at(i, G_NEW)))) | (wl(mask_at(i, LATER, w)) & below(w, wl(grant_at(i, G_LATER))));
   if (nw != 0u) {
     var n = wl(grant_at(i, L_NEW)) + atomicAdd(&work[cnt_at(i, L_NEW)], countOneBits(nw) * R.d.z);
     for (var b = nw; b != 0u; b &= b - 1u) {

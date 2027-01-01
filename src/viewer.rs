@@ -266,7 +266,7 @@ impl ViewPasses {
         let ov_layout = layout(
             device,
             "overlay group1",
-            &[storage_tex_entry(0, OUT_FORMAT), storage_entry(1, true), storage_entry(2, true), uniform_entry(3), storage_entry(4, true)],
+            &[storage_tex_entry(0, OUT_FORMAT), storage_entry(1, true), storage_entry(2, true), uniform_entry(3)],
         );
         // the viewer reads the mover probes (solver passes keep the identity stub)
         let p = prelude.clone();
@@ -443,7 +443,7 @@ impl ViewPasses {
         // probe-age overlay: mover probes update every frame while movers are on and the cascades aren't frozen
         self.mover_age = if f.freeze || !f.movers { (self.mover_age + 1).min(1023) } else { 0 };
         let heat = f.probe_age as u32;
-        let ou = OvUniform { n: self.mover_n, mover: 1, _p: [self.mover_age | 1 << 10, heat], col: [c[0], c[1], c[2], f.overlay_size + 1.0] };
+        let ou = OvUniform { n: self.mover_n, mover: 1, _p: [self.mover_age, heat], col: [c[0], c[1], c[2], f.overlay_size + 1.0] };
         uploads.write_buffer(&self.ov_mover_u, 0, bytemuck::bytes_of(&ou));
         for u in &self.ov_uniforms {
             uploads.write_buffer(u, 12, bytemuck::bytes_of(&heat)); // OvUniform._p[1]
@@ -620,12 +620,12 @@ impl ViewPasses {
             .cascades
             .iter()
             .zip(&self.ov_uniforms)
-            .map(|(c, u)| {
+            .map(|(_, u)| {
                 bind_group(
                     device,
                     "overlay",
                     &self.ov_layout,
-                    &[wgpu::BindingResource::TextureView(view), hdr.as_entire_binding(), c.pos.as_entire_binding(), u.as_entire_binding(), solver.age.as_entire_binding()],
+                    &[wgpu::BindingResource::TextureView(view), hdr.as_entire_binding(), solver.pn_buf.as_entire_binding(), u.as_entire_binding()],
                 )
             })
             .collect();
@@ -638,7 +638,6 @@ impl ViewPasses {
                 hdr.as_entire_binding(),
                 solver.movers.link.as_entire_binding(),
                 self.ov_mover_u.as_entire_binding(),
-                solver.age.as_entire_binding(),
             ],
         );
         if let Some(r) = &mut self.reference {
@@ -905,7 +904,7 @@ pub struct Controls {
     pub clip_mb: Option<f32>,
     /// direct-light shadow quality (setting shadowQuality: SHADOW_QUALITY's, or a grid stride): (stride, weak share, points, lights)
     pub shadow_q: (u32, f32, u32, u32),
-    /// probes are marked as they are read and as they change, and those run first (lod.rs)
+    /// probes are marked as they are read and as they change, and those run first (schedule.rs)
     pub lod_vis: bool,
     pub movers: bool,
     pub mover_contact: f32,

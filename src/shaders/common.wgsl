@@ -101,14 +101,14 @@ fn hit_albedo(mat: Material, n: vec3f, rd: vec3f) -> vec3f {
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
-// Probe contribution marks (solver.rs, lod.rs): a pass with g_mark set stamps every probe it reads with this frame's
-// LOD frame number (frame.lod2.w); the CPU reads the stamps back to tell which probes reach the image.
+// Probe contribution marks (schedule.wgsl): a pass with g_mark set stamps every probe it reads with this frame's
+// LOD frame number (frame.lod2.w), by which the schedule tells which probes reach the image.
 // Per probe k: [4k] read for a visible pixel (g_mark 1), [4k+1] read at a hit of such a probe (g_mark 2), [4k+2]
 // its merged radiance changed or, of a coarse probe, its light with its near field (near_irr.wgsl), [4k+3] that light's
 // luminance when it last counted as changed (f32 bits), or 1 while the probe waits for its first update
-// (ring_reset.wgsl). Then per slice u (64 directions of a probe, lvl.c[lv].w = the level's first slice),
-// on the GPU only (cascade.wgsl): [4N + 4u] the stamp of its last update, [4N + 4u + 1] the stamp it is queued to
-// run at from the wake lists (0: none), [4N + 4u + 2] its total luminance (fixed point), [4N + 4u + 3] its total
+// (place.wgsl). Then per slice u (64 directions of a probe, lvl.c[lv].w = the level's first slice),
+// (cascade.wgsl): [4N + 4u] the stamp of its last update, [4N + 4u + 1] the stamp it is queued to
+// run at from the lists of waiting slices (0: none), [4N + 4u + 2] its total luminance (fixed point), [4N + 4u + 3] its total
 // when it last counted as changed.
 // Only own changes wake readers, so a wake doesn't feed back on itself.
 // Then, after the slices, VIS_WORDS per probe (vis_at(k, j);

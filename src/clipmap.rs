@@ -33,7 +33,7 @@ use crate::clip_static::{brick_bit, Block, Brick, Filled, Filler, Statics, BLOCK
 use crate::field_pool::FieldPool;
 use crate::fields::{inv_rigid, world_box, FieldLib, MeshSrc};
 use crate::sharp::Faces;
-use crate::lod::MovedPose;
+use crate::schedule::MovedPose;
 use crate::gpu_util::*;
 use crate::perf::GpuTimer;
 use crate::scenes::{Pose, SceneTime};
@@ -745,7 +745,7 @@ fn moved_pose(f: &crate::fields::Field, rot: Mat3, pos: Vec3, glows: bool) -> Mo
         bc: (rot * (0.5 * (f.lo + f.hi)) + pos).to_array(),
         ax: [rot.x_axis.to_array(), rot.y_axis.to_array(), rot.z_axis.to_array()],
         h: (0.5 * (f.hi - f.lo)).to_array(),
-        glows: glows as u32,
+        glows: glows as u32 as f32,
     }
 }
 
@@ -753,7 +753,7 @@ fn moved_pose(f: &crate::fields::Field, rot: Mat3, pos: Vec3, glows: bool) -> Mo
 fn body_pose(b: &[PosedBone]) -> MovedPose {
     let (lo, hi) = b.iter().map(|b| b.bounds()).fold((Vec3::MAX, Vec3::MIN), |(l, h), b| (l.min(b.0), h.max(b.1)));
     let (c, h) = ((0.5 * (lo + hi)).to_array(), 0.5 * (hi - lo));
-    MovedPose { c, r: h.length(), bc: c, ax: Mat3::IDENTITY.to_cols_array_2d(), h: h.to_array(), glows: 0 }
+    MovedPose { c, r: h.length(), bc: c, ax: Mat3::IDENTITY.to_cols_array_2d(), h: h.to_array(), glows: 0.0 }
 }
 
 fn rot_key(r: Mat3) -> [f32; 9] {
