@@ -10,7 +10,9 @@ use crate::loader::SceneSlot;
 use crate::solver::Solver;
 use crate::state::{FrameState, SharedFrame};
 use crate::viewer::{RefInit, ViewPasses};
-use bevy::core_pipeline::schedule::camera_driver;
+use bevy::core_pipeline::core_2d::main_opaque_pass_2d;
+use bevy::core_pipeline::schedule::{camera_driver, Core2d};
+use bevy::ecs::schedule::ScheduleCleanupPolicy;
 use bevy::platform::time::Instant;
 use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssets;
@@ -123,6 +125,9 @@ impl Plugin for GiRenderPlugin {
             // the frame's CPU sections (RenderClock)
             .add_systems(Render, (clock_start.before(RenderSystems::ExtractCommands), clock_mark.before(prepare_windows), clock_acquired.after(prepare_windows).before(RenderSystems::Prepare)))
             .add_systems(RenderGraph, clock_submitted.in_set(RenderGraphSystems::Finish));
+        // the 2D camera draws only UI (the picture is a node of it), whose pass clears the target if it is the first; this one would
+        // clear it and a depth buffer, and draw nothing
+        render_app.remove_systems_in_set(Core2d, main_opaque_pass_2d, ScheduleCleanupPolicy::RemoveSystemsOnly).expect("Bevy's 2D graph");
         // Bevy's hot patch plugin only marks the main world; the render world's executors refresh their systems'
         // function pointers when its own HotPatchChanges changes
         #[cfg(feature = "hotpatch")]
