@@ -603,7 +603,7 @@ impl FieldGpu {
             clip.fill.follow(queue, &lv, new, cam, clip.cap);
             mark(&mut ph, 0);
             // the field pages that the bricks which entered may read: all are there where they fit
-            if let Some(fp) = self.fpool.as_mut().filter(|f| !f.all) {
+            if let Some(fp) = self.fpool.as_mut() {
                 for b in clip.fill.entered() {
                     let (h, o) = lv[b.li];
                     let reach = Vec3::splat(CAP * h);

@@ -519,11 +519,6 @@ pub struct LodParams {
     pub work: u32,
 }
 
-/// The frame's CPU budget for the work a camera move brings in, when the caller budgets it (the viewer, benchmarks):
-/// nominal ms on one thread, times the worker threads, for the clipmap's bricks. Counted in work (bricks) at nominal
-/// costs, so the same camera path does the same work on a machine whatever its timing.
-pub const FRAME_CPU_MS: f64 = 4.0;
-
 pub struct CascadeGpu {
     pub info: CascadeInfo,
     u: CascUniform,
@@ -1092,6 +1087,11 @@ impl Solver {
     }
 
     /// The probes' placement of this frame: after the passes that fill the field, before every pass that reads a probe.
+    /// Whether the field around the start camera is whole and the probes can be placed by it: the first lit frame may come.
+    pub fn can_light(&self) -> bool {
+        self.fields.settled() && self.place.ready()
+    }
+
     pub fn encode_place(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         self.place.encode(enc, timer);
     }

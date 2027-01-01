@@ -85,12 +85,6 @@ pub fn scene_gone() {
     }
 }
 
-/// How many of the pipelines the page asked for ahead of the renderer (web/early.js) have yet to start compiling.
-pub fn compiles_waiting() -> usize {
-    let f = js_sys::Reflect::get(&js_sys::global(), &"rcCompilesWaiting".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok());
-    f.and_then(|f| f.call0(&JsValue::NULL).ok()?.as_f64()).map_or(0, |n| n as usize)
-}
-
 // ---- bridge for the page's control panel (web/index.html) -------------------------------------------------------
 use wasm_bindgen::prelude::*;
 

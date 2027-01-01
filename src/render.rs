@@ -293,7 +293,7 @@ fn prepare_gi(
         drop(entered);
         #[cfg(target_arch = "wasm32")]
         let start = view.can_start(&snap.0);
-        commands.insert_resource(Gi { scene: slot.scene, gpu, solver, view, timer, painted: None, uploads: Default::default(), frame: FrameState::default(), #[cfg(target_arch = "wasm32")] starting: true, have_image: false, capture: None, capture_tex: None, captured: vec![], raw_caps: vec![], in_flight: None });
+        commands.insert_resource(Gi { scene: slot.scene, gpu, solver, view, timer, painted: None, uploads: Default::default(), frame: FrameState::default(), starting: true, waiting: true, have_image: false, capture: None, capture_tex: None, captured: vec![], raw_caps: vec![], in_flight: None });
         // no pipeline left to compile (all of them were compiled before): nothing clears the status line
         #[cfg(target_arch = "wasm32")]
         if !crate::web::compiling() {
@@ -305,28 +305,37 @@ fn prepare_gi(
     };
     let t_prepare = Instant::now();
     let _entered = gi.gpu.enter();
-    // web: the frame's own view pipelines first (a changed setting may need new ones). While any compile, none
-    // of the renderer's passes is encoded (run_gi): a scene's first frames show its G-buffer in even light (viewer.rs
-    // encode_start) while its probes are placed, later ones are held by the page (web/pipelines.js).
+    // web: the frame's own view pipelines first (a changed setting may need new ones); while any compile, no frame is lit
     #[cfg(target_arch = "wasm32")]
     {
         let gi = &mut *gi;
+        gi.view.select_pipeline(wdev, &gi.solver, &snap.0);
+    }
+    // A scene starts with its field: the GPU fills it around the camera (clipmap.rs), then places the probes by it, in the
+    // first lit frame, which traces them all. Until then the web shows the scene's G-buffer in even light (viewer.rs
+    // encode_start); later frames that wait for a pipeline are held by the page (web/pipelines.js).
+    {
+        let gi = &mut *gi;
         let f = &snap.0;
-        gi.view.select_pipeline(wdev, &gi.solver, f);
-        gi.starting &= crate::web::compiling();
-        let start = gi.starting && gi.view.can_start(f);
-        crate::web::set_starting(start);
-        if crate::web::compiling() {
+        #[cfg(target_arch = "wasm32")]
+        let compiling = crate::web::compiling();
+        #[cfg(not(target_arch = "wasm32"))]
+        let compiling = false;
+        gi.starting &= compiling || !gi.solver.can_light();
+        gi.waiting = gi.starting || compiling;
+        #[cfg(target_arch = "wasm32")]
+        crate::web::set_starting(gi.starting && gi.view.can_start(f));
+        if gi.waiting {
             gi.have_image = false;
-            if let Some((h, img)) = f.image.as_ref().filter(|_| start).and_then(|h| Some((h, images.get(h)?))) {
-                gi.view.set_target(wdev, &gi.solver, h.id(), &img.texture_view, f);
-                gi.view.prepare_raster(&mut gi.uploads, f, Vec2::ZERO);
-                gi.uploads.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&frame_uniform(&gi.solver, f)));
-                gi.have_image = true;
-                // the probes go on being placed: the first lit frame traces them all, however many
-                if !f.freeze {
-                    gi.solver.follow_rings(ring_view(f), &mut gi.uploads);
-                    gi.solver.prepare(wdev, &mut gi.uploads, f.bounce, f.light_on, &lod_params(f, false));
+            if gi.starting {
+                gi.solver.fields.set_cap_mb(f.clip_mb);
+                gi.solver.fields.prepare(wdev, &queue, &f.scene_time(), f.eye);
+                #[cfg(target_arch = "wasm32")]
+                if let Some((h, img)) = f.image.as_ref().filter(|_| gi.view.can_start(f)).and_then(|h| Some((h, images.get(h)?))) {
+                    gi.view.set_target(wdev, &gi.solver, h.id(), &img.texture_view, f);
+                    gi.view.prepare_raster(&mut gi.uploads, f, Vec2::ZERO);
+                    gi.uploads.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&frame_uniform(&gi.solver, f)));
+                    gi.have_image = true;
                 }
             }
             return;
@@ -356,20 +365,11 @@ fn prepare_gi(
     let gi = &mut *gi;
     let st = f.scene_time();
     gi.solver.place_lights(&mut gi.uploads, &st);
-    // The work a move brings in spread over frames: the clipmap's in a CPU budget (solver::FRAME_CPU_MS). Scripted runs other than benchmarks and timing
-    // runs do it all on the frame that needs it (the same frames on any machine).
-    let live = !HEADLESS.load(std::sync::atomic::Ordering::Relaxed) || TIMING.load(std::sync::atomic::Ordering::Relaxed);
-    let budgeted = (live || f.bench != 0) && !f.budget_off;
-    if *crate::viewer::BUDGET_AB > 0 {
-        gi.timer.cpu("ab budget off", f.budget_off as u32 as f64);
-    }
-    let cpu_us = budgeted.then(|| crate::solver::FRAME_CPU_MS * 1e3 * rayon::current_num_threads() as f64);
     if !f.freeze {
         gi.solver.follow_rings(ring_view(&f), &mut gi.uploads);
     }
     {
-        // clipmap scroll to the camera, mesh-mover poses (before the solver: its schedule reads which movers moved);
-        // the bricks its scrolls took in within the budget
+        // the clipmap's windows follow the camera, mesh-mover poses (before the solver: its schedule reads which movers moved)
         let t0 = Instant::now();
         gi.solver.fields.set_cap_mb(f.clip_mb);
         gi.solver.fields.prepare(wdev, &queue, &st, f.eye);
@@ -480,15 +480,18 @@ fn frame_uniform(solver: &Solver, f: &FrameState) -> FrameUniform {
 fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, queue: Res<RenderQueue>) {
     let Some(mut gi) = gi else { return };
     let device = ctx.render_device().clone();
-    #[cfg(target_arch = "wasm32")]
-    if crate::web::compiling() {
+    if gi.waiting {
         let gi = &mut *gi;
-        if gi.starting && gi.have_image {
+        if gi.starting {
             let _entered = gi.gpu.enter();
             let enc = ctx.command_encoder();
-            gi.timer.frame_begin(enc, gi.frame.timed);
+            gi.timer.frame_begin(enc, false);
             gi.uploads.flush(device.wgpu_device(), &queue, enc);
-            gi.view.encode_start(enc, &mut gi.timer, &gi.solver);
+            gi.solver.fields.encode(enc, &mut gi.timer);
+            #[cfg(target_arch = "wasm32")]
+            if gi.have_image {
+                gi.view.encode_start(enc, &mut gi.timer, &gi.solver);
+            }
         }
         return;
     }

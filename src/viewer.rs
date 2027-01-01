@@ -1999,7 +1999,6 @@ fn publish_state(time: Res<Time>, mut c: ResMut<Controls>, cfg: Res<ViewerConfig
     };
     let mut f = shared.0.lock().unwrap();
     f.bench = match &bench { None => 0, Some(b) if b.measuring => 2, Some(_) => 1 };
-    f.budget_off = bench.as_ref().is_some_and(|b| *BUDGET_AB > 0 && (b.laps / 2) % 2 == 1);
     f.time_ms = time_ms;
     // (the reference paces itself by its own)
     f.timed = c.hud || cfg.headless || c.view != 0 || crate::perf::TIMED.load(std::sync::atomic::Ordering::Relaxed);
@@ -2486,10 +2485,6 @@ const WARM_MS: f64 = 1000.0;
 /// warm-up also waits for this many timed GPU frames; the measured run repeats the path until MIN_FRAMES
 const WARM_FRAMES: u32 = 10;
 const MIN_FRAMES: usize = 60;
-/// BUDGET_AB=<laps>: an in-process A/B of the move budget (render.rs): the path's laps alternate in pairs (there and
-/// back) between budgeted and all-at-once, for at least that many laps; each frame logs its side as the CPU section
-/// "ab budget off" (1: all at once)
-pub static BUDGET_AB: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| std::env::var("BUDGET_AB").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
 /// updates after the path before the summary
 const DRAIN_UPDATES: u32 = 8;
 
@@ -2625,7 +2620,7 @@ fn bench_frame(
     drop(p);
     if run >= total * (b.laps + 1) as f64 {
         b.laps += 1;
-        if measured >= MIN_FRAMES && b.laps >= *BUDGET_AB {
+        if measured >= MIN_FRAMES {
             b.measuring = false;
             b.drain = Some(0);
             return;
