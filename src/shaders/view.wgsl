@@ -1263,19 +1263,17 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, mat: Material, at: u32, C0: DlCorne
       var i = REST; var f = fr; var Q: Light;
       if (todo != 0u) {
         i = firstTrailingBit(todo); todo &= todo - 1u;
-        f = select(dl_corner_fac(C, i), factor(g_dl_f, i), (own & (1u << i)) != 0u);
+        f = select(dl_corner_fac(C, i), factor(g_dl_f, i), (own & (1u << i)) != 0u); if (f == 0.) { continue; }
         Q = slot_light(i);
       } else if (ri < g_lm.n) { Q = rest_light(ri); ri++; }
       else { break; }
-      let rect = Q.kind == LIGHT_RECT; g_dl_sh = 0.; if (f == 0. && !rect) { continue; }
-      if (f != 0.) {
-        let L = lit_light(Q, p, n, ro);
-        if (L.s > 0.) {
-          if (f < 0.) { miss |= 1u << i; continue; }
-          // (the probes' factor of the lights past the slots is a share already)
-          dl_add(L, select(f, f * plane_share(px_lift(), L.tmax, n, L.l, L.tan_a), i == REST), n);
-        } else if (!rect) { continue; }
-      }
+      g_dl_sh = 0.; if (f == 0.) { continue; }
+      let L = lit_light(Q, p, n, ro);
+      if (L.s > 0.) {
+        if (f < 0.) { miss |= 1u << i; continue; }
+        // (the probes' factor of the lights past the slots is a share already)
+        dl_add(L, select(f, f * plane_share(px_lift(), L.tmax, n, L.l, L.tan_a), i == REST), n);
+      } else if (Q.kind != LIGHT_RECT) { continue; }
       if (spec) { g_dl.S += spec_light(S, p, Q, g_dl_sh); }
     }
     if (miss == 0u) { break; }
