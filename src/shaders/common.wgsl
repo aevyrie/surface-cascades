@@ -180,6 +180,10 @@ struct Levels {
 @group(0) @binding(9) var<uniform> lvl: Levels;
 fn mesh_mat(i: u32) -> MeshMat { let o = 2 * lvl.num.y + 3 * i32(i); return MeshMat(g_pn[o], g_pn[o + 1]); }
 // the way all of a material's emission leaves (mesh.rs find_facing), or zero
+// whose the material's glow is: 0 the surface's own, the small glowing solids', or the direct lights' (mesh.rs GLOW_*)
+const GLOW_SOLIDS: f32 = 1.;
+const GLOW_DIRECT: f32 = 2.;
+fn mesh_glow(id: f32) -> f32 { return g_pn[2 * lvl.num.y + 3 * i32(max(id, 0.) + .5) + 2].w; }
 fn mesh_facing(i: u32) -> vec3f { return g_pn[2 * lvl.num.y + 3 * i32(i) + 2].xyz; }
 @group(0) @binding(10) var<storage, read> g_rad: array<vec2u>;  // merged radiance, all levels, rgba16f (dummy in the cascade passes)
 // Unit vector along a distance field's gradient g, or zero where the gradient vanishes (the medial surface inside a

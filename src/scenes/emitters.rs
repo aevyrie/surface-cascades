@@ -8,12 +8,8 @@
 use bevy::math::Vec3;
 use std::collections::{BTreeMap, HashMap};
 
-/// most emitters a scene has: every texel that is traced goes through them all
-pub const MAX_EMITTERS: usize = 64;
 /// most patches an emitter is cut into (hit.wgsl); a larger one is met by enough rays
 const MAX_PATCHES: f32 = 8.0;
-/// what a table row's material is numbered in: rows of mover m have (m + 1) of it added (hit.wgsl EMIT_MOVER)
-const MOVER_STEP: usize = 1024;
 /// size of a patch, in level-0 probe spacings: about the distance between the points where a probe's rays land
 const PATCH: f32 = 1.5;
 
@@ -36,13 +32,6 @@ impl Emitter {
     /// Of the sphere around its box.
     pub fn radius(&self) -> f32 {
         self.axes.iter().map(|a| a.length_squared()).sum::<f32>().sqrt()
-    }
-
-    /// Its vec4s of the shaders' table (hit.wgsl `emitter`).
-    pub fn rows(&self) -> [[f32; 4]; 4] {
-        let [u, v, w] = self.axes;
-        let id = self.mat + MOVER_STEP * self.mover.map_or(0, |m| m + 1);
-        [self.c.extend(id as f32), u.extend(self.cuts[0]), v.extend(self.cuts[1]), w.extend(self.fill)].map(|r| r.to_array())
     }
 }
 
@@ -81,9 +70,6 @@ fn emitters(mat: usize, tris: &[[Vec3; 3]], s0: f32) -> Option<Vec<Emitter>> {
     let mut parts: BTreeMap<usize, Vec<[Vec3; 3]>> = BTreeMap::new();
     for (t, k) in tris.iter().zip(corner) {
         parts.entry(top(&mut root, k)).or_default().push(*t);
-    }
-    if parts.len() > MAX_EMITTERS {
-        return None;
     }
     parts.into_values().map(|t| solid(mat, &t, s0)).collect()
 }
@@ -128,23 +114,13 @@ fn solid(mat: usize, tris: &[[Vec3; 3]], s0: f32) -> Option<Emitter> {
 /// A material's glowing triangles: those that stand still, in the world, and those of each moving object, in its frame.
 pub type Glowing = BTreeMap<Option<usize>, Vec<[Vec3; 3]>>;
 
-/// The scene's emitters, of its materials' glowing triangles: the materials that give off the most light first (`lum`: a
-/// material's emission as luminance), each whole or not at all.
-pub fn pick(tris: BTreeMap<usize, Glowing>, lum: impl Fn(usize) -> f32, s0: f32) -> Vec<Emitter> {
+/// The scene's emitters, of its materials' glowing triangles: each material whole or not at all.
+pub fn pick(tris: BTreeMap<usize, Glowing>, s0: f32) -> Vec<Emitter> {
     let of = |(m, by): (&usize, &Glowing)| -> Option<Vec<Emitter>> {
         let on = |(&mover, t): (&Option<usize>, &Vec<_>)| Some(emitters(*m, t, s0)?.into_iter().map(|e| Emitter { mover, ..e }).collect::<Vec<_>>());
         Some(by.iter().map(on).collect::<Option<Vec<_>>>()?.concat())
     };
-    let mut all: Vec<Vec<Emitter>> = tris.iter().filter_map(of).filter(|e| !e.is_empty()).collect();
-    let power = |e: &Vec<Emitter>| lum(e[0].mat) * e.iter().map(|e| e.fill * (e.axes[0].length() * (e.axes[1].length() + e.axes[2].length()) + e.axes[1].length() * e.axes[2].length())).sum::<f32>();
-    all.sort_by(|a, b| power(b).total_cmp(&power(a)));
-    let mut out = vec![];
-    for e in all {
-        if out.len() + e.len() <= MAX_EMITTERS {
-            out.extend(e);
-        }
-    }
-    out
+    tris.iter().filter_map(of).flatten().collect()
 }
 
 #[cfg(test)]
@@ -172,8 +148,8 @@ mod tests {
         assert!(emitters(3, &large, 0.2).is_none());
         // a material on a still strip and on a moving one: both, or neither
         let glowing = |moving: &[[Vec3; 3]]| BTreeMap::from([(3, BTreeMap::from([(None, a.clone()), (Some(1), moving.to_vec())]))]);
-        let e = pick(glowing(&b), |_| 1.0, 0.2);
-        assert_eq!(e.iter().map(|e| (e.mover, e.rows()[0][3])).collect::<Vec<_>>(), [(None, 3.0), (Some(1), 2051.0)]);
-        assert!(pick(glowing(&b[1..]), |_| 1.0, 0.2).is_empty());
+        let e = pick(glowing(&b), 0.2);
+        assert_eq!(e.iter().map(|e| (e.mover, e.mat)).collect::<Vec<_>>(), [(None, 3), (Some(1), 3)]);
+        assert!(pick(glowing(&b[1..]), 0.2).is_empty());
     }
 }

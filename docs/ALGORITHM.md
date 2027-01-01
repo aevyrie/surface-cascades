@@ -464,8 +464,12 @@ far. A glowing thing smaller than that is met by one ray of one probe, which the
 next probe's. So the light of small glowing solids is found from their shape (`scenes/emitters.rs`, `hit.wgsl`): closed surfaces,
 still or on a moving object, that glow all over with one material without a texture, each described by the box around it and cut into at most 8
 patches of 1.5 level-0 spacings. A larger one is met by enough rays. A hit's material tells whether its glow is theirs, so
-all of a material's glow has to qualify; a scene has up to 64, the materials that give off the most light first. No ray of
+all of a material's glow has to qualify. No ray of
 a probe or of the near trace takes their emission; the reflection cone's do, for it shows their shape.
+
+They are records in the table of lights (`lights.rs`), which the shaders read behind the materials: centre, half axes, material.
+Each keeps its number, and the CPU writes a record again when it changes, so one on a moving object is in the world's frame like
+the rest. A material's row tells whose its glow is: its own, the glowing solids' or the direct lights'.
 
 - **A probe's texel** (`emit_texel`) gets a patch's solid angle over its own, times the patch's radiance. The solid angle is
   that of the outline of the patch's box as seen from the probe, times the share of it the solid fills: all for a

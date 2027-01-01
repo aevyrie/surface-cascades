@@ -11,7 +11,8 @@ struct NearU { list: vec4u }
 @group(1) @binding(2) var<storage, read_write> near_out: array<vec4f>;
 @group(1) @binding(3) var<uniform> disp: Disp;   // d.x: the list's first probe of the dispatch
 
-// the emitters in the probe's near field, a bit each: a workgroup is one probe's texels, and each looks at one emitter
+// the emitters in the probe's near field, a bit for those whose numbers are the same modulo 64: a workgroup is one probe's
+// texels, and each looks at the emitters of one bit
 var<workgroup> w_on: array<atomic<u32>, 2>;
 
 @compute @workgroup_size(64)
@@ -21,7 +22,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let ok = t < nu.list.y;
   let j = i % (RN * RN);
   var g = 0; if (ok) { g = i32(atomicLoad(&work[nu.list.x + t]) >> 1u); }
-  if (ok && i32(li) < n_emitters() && emit_near_by(emitter(i32(li)), g_pn[g].xyz, 0., lvx.c[entry_of(g)].y)) { atomicOr(&w_on[li / 32u], 1u << (li % 32u)); }
+  for (var k = i32(li); ok && k < n_emitters(); k += 64) {
+    if (emit_near_by(emitter(k), g_pn[g].xyz, 0., lvx.c[entry_of(g)].y)) { atomicOr(&w_on[li / 32u], 1u << (li % 32u)); break; }
+  }
   workgroupBarrier();
   if (!ok) { return; }
   emit_on = vec2u(atomicLoad(&w_on[0]), atomicLoad(&w_on[1]));

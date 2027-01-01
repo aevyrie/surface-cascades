@@ -71,23 +71,17 @@ fn hit_radiance(q0: vec3f, rd0: vec3f, dq0: f32, kind: u32) -> vec3f {
 }
 
 // Small glowing solids (scenes/emitters.rs), whose light is found from their shape: a ray that meets one takes no emission
-// from it (glow_listed), and each pass adds what its interval holds of them instead. Their table follows the materials in g_pn,
-// from lvl.bmin.w on, lvl.bmax.w of them. Each is cut into patches the size of the gaps between rays.
+// from it (glow_listed), and each pass adds what its interval holds of them instead. Their table (lights.rs) follows the
+// materials in g_pn, from lvl.bmin.w on, lvl.bmax.w of them. Each is cut into patches the size of the gaps between rays.
 //
 // A patch at distance D belongs to the interval [a, b) by emit_in: the shares of intervals that follow on one another sum
 // to 1, and pass from one to the next over half the distance of their boundary, so no probe or pixel drops a patch at once.
 struct Emitter { c: vec3f, mat: f32, u: vec3f, nu: f32, v: vec3f, nv: f32, w: vec3f, fill: f32 }
 fn n_emitters() -> i32 { return i32(lvl.bmax.w); }
-const EMIT_MOVER: f32 = 1024.;   // a moving object m's emitters: (m + 1) of it added to the material
+// (in the world, moving ones too; one on an object that is off has the fill 0)
 fn emitter(i: i32) -> Emitter {
   let o = i32(lvl.bmin.w) + 4 * i; let a = g_pn[o]; let b = g_pn[o + 1]; let c = g_pn[o + 2]; let d = g_pn[o + 3];
-  let m = i32(a.w / EMIT_MOVER) - 1;
-  if (m < 0) { return Emitter(a.xyz, a.w, b.xyz, b.w, c.xyz, c.w, d.xyz, d.w); }
-  // in the object's frame: from there to the world (su.mv: from the world to there); none of it where the object is off
-  let r0 = su.mv[5 * m]; let r1 = su.mv[5 * m + 1]; let r2 = su.mv[5 * m + 2];
-  let R = mat3x3f(r0.xyz, r1.xyz, r2.xyz);
-  return Emitter(R * (a.xyz - vec3f(r0.w, r1.w, r2.w)), a.w - EMIT_MOVER * f32(m + 1), R * b.xyz, b.w, R * c.xyz, c.w, R * d.xyz,
-    select(d.w, 0., su.mv[5 * m + 3].w < 0.));
+  return Emitter(a.xyz, a.w, b.xyz, b.w, c.xyz, c.w, d.xyz, d.w);
 }
 fn emit_past(D: f32, x: f32) -> f32 { if (x <= 0.) { return 1.; } return smoothstep(.75 * x, 1.25 * x, D); }
 fn emit_in(D: f32, a: f32, b: f32) -> f32 { return emit_past(D, a) * (1. - emit_past(D, b)); }
@@ -121,13 +115,13 @@ fn emit_near_by(e: Emitter, P: vec3f, a: f32, b: f32) -> bool {
 // A patch's light goes to the four texels around its direction by bilinear weights, so it moves smoothly from one to
 // the next and none is lost between them: per texel, its solid angle over the texel's. n: a level-0 probe's normal,
 // whose texels hold radiance that their mean cosine about it weighs (irradiance.wgsl); 0 on the others. Only the emitters whose bits
-// are set in emit_on count.
+// (their numbers modulo 64) are set in emit_on count.
 var<private> emit_on: vec2u = vec2u(0xffffffffu);
 fn emit_texel(P: vec3f, tx: vec2f, r: i32, a: f32, b: f32, n: vec3f, R: mat3x3f) -> vec3f {
   var L = vec3f(0.); let N = n_emitters(); let rf = f32(r);
   let e2 = tx / rf * 2. - 1.; let om = oct_texel(e2).w * 4. / (rf * rf);
   for (var i = 0; i < N; i++) {
-    if (((emit_on[i >> 5u] >> (u32(i) & 31u)) & 1u) == 0u) { continue; }
+    if (((emit_on[(i >> 5u) & 1] >> (u32(i) & 31u)) & 1u) == 0u) { continue; }
     let e = emitter(i); if (!emit_near_by(e, P, a, b)) { continue; }
     let hu = e.u / e.nu; let hv = e.v / e.nv; let np = i32(e.nu * e.nv);
     let area = 4. * vec3f(length(hv) * length(e.w), length(hu) * length(e.w), length(hu) * length(hv));

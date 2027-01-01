@@ -185,10 +185,7 @@ pub struct SolverInit {
     pub s0: f32,
     /// mesh material table
     pub mesh_mats: Vec<crate::mesh::MatRow>,
-    /// the emitters' table (hit.wgsl)
-    pub emitters: Vec<[f32; 4]>,
-    /// those that stand still: centre and radius
-    pub still_emitters: Vec<[f32; 4]>,
+    pub lights: crate::lights::Table,
     /// the material ids that are direct lights (Scene::direct_ids)
     pub direct_ids: Vec<usize>,
     /// mesh scenes: raster G-buffer data for the viewer
@@ -260,13 +257,12 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet,
         grid_min: scene.bounds.min.to_array(),
         s0: levels[0].s,
         mesh_mats: {
-            // (a row's last number: whether the material's glow is the emitters')
             let mut m = sdf.mesh_mats;
-            scene.emitters.iter().for_each(|e| m[e.mat][11] = 1.0);
+            scene.emitters.iter().for_each(|e| m[e.mat][11] = crate::mesh::GLOW_SOLIDS);
+            scene.direct_ids.iter().for_each(|&i| m[i][11] = crate::mesh::GLOW_DIRECT);
             m
         },
-        emitters: scene.emitters.iter().flat_map(|e| e.rows()).collect(),
-        still_emitters: scene.emitters.iter().filter(|e| e.mover.is_none()).map(|e| e.c.extend(e.radius()).to_array()).collect(),
+        lights: crate::lights::Table::new(scene),
         direct_ids: scene.direct_ids.clone(),
         raster: sdf.raster,
         movers: Some(movers).filter(|m| m.probes() > 0),
@@ -770,6 +766,8 @@ pub struct Solver {
     /// the scene's materials, which start at vec4 `mats_at` of `pn_buf`
     mats: Vec<crate::mesh::MatRow>,
     mats_at: u64,
+    /// the table of the lights, behind the materials
+    lights: crate::lights::Table,
     /// first global probe above the base levels (every stack's level 0 comes first)
     near_base: u32,
 }
@@ -921,9 +919,9 @@ impl Solver {
         lu.num = [nl as i32, base, mover_cells_at, need_len];
         lu.bmin = [init.bounds.0[0], init.bounds.0[1], init.bounds.0[2], 0.0];
         lu.bmax = [init.bounds.1[0], init.bounds.1[1], init.bounds.1[2], 0.0];
-        // the emitters' table in g_pn, after the materials: where it starts, and how many
+        // the lights' table in g_pn, after the materials: where it starts, and how many
         lu.bmin[3] = (pos_all.len() + nrm_all.len() + 3 * init.mesh_mats.len()) as f32;
-        lu.bmax[3] = (init.emitters.len() / 4) as f32;
+        lu.bmax[3] = init.lights.len() as f32;
         let levels_u = uniform_init(device, "levels", &lu);
         let entries_u = uniform_init(device, "level entries", &lx);
         // positions, normals, mesh materials in one buffer (common.wgsl g_pn)
@@ -931,7 +929,7 @@ impl Solver {
         pn_all.extend_from_slice(&nrm_all);
         let mats_at = pn_all.len() as u64;
         pn_all.extend(init.mesh_mats.iter().flat_map(|m| [0, 4, 8].map(|i| [m[i], m[i + 1], m[i + 2], m[i + 3]])));
-        pn_all.extend_from_slice(&init.emitters);
+        pn_all.extend_from_slice(init.lights.sent());
         // mover probes follow in g_pn (local pos / normal) and g_irr (irradiance, every level): see movers.rs
         let mover_pn_at = pn_all.len() as u32;
         if let Some(m) = init.movers.as_ref() {
@@ -1295,7 +1293,7 @@ impl Solver {
             age: storage_zeroed(device, "probe age", (n_total as u64 * 4).max(16)),
             age_last: vec![0; n_total as usize],
             age_frame: 1,
-            job: Runner::new(Init { nls, n_total, bases: bases.clone(), emitters: init.still_emitters.clone(), entries }),
+            job: Runner::new(Init { nls, n_total, bases: bases.clone(), emitters: init.lights.still(), entries }),
             job_frames: 0,
             lists: 1,
             start: false,
@@ -1320,7 +1318,7 @@ impl Solver {
             n_total,
             grid: (init.dims[0], init.grid_min, init.s0),
             static_lights,
-            emitters: !init.emitters.is_empty(),
+            emitters: init.lights.len() > 0,
             bias,
             t_max: (diag * 1.5).max(30.0),
             boxes: rings.boxes,
@@ -1329,6 +1327,7 @@ impl Solver {
             entries_u,
             pn_buf: pos,
             mats: init.mesh_mats.clone(),
+            lights: init.lights.clone(),
             mats_at,
             near_base,
         }
@@ -1694,6 +1693,14 @@ impl Solver {
             m[4..7].copy_from_slice(&emission);
         }
         uploads.write_buffer(&self.pn_buf, (self.mats_at + 3 * id as u64) * 16, bytemuck::cast_slice(&m));
+    }
+
+    /// Brings the lights' table to time t.
+    pub fn place_lights(&mut self, uploads: &mut crate::gpu_util::Uploads, t: &crate::scenes::SceneTime) {
+        let at = self.mats_at + 3 * self.mats.len() as u64;
+        for (i, r) in self.lights.update(t) {
+            uploads.write_buffer(&self.pn_buf, (at + 4 * i as u64) * 16, bytemuck::cast_slice(&r));
+        }
     }
 
     /// Frame number for the light visibility cache (common.wgsl Frame: sun_col.w = this frame), and the split of the lights

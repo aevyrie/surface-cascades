@@ -350,6 +350,7 @@ fn prepare_gi(
 
     let gi = &mut *gi;
     let st = f.scene_time();
+    gi.solver.place_lights(&mut gi.uploads, &st);
     // The work a move brings in spread over frames: the probes' in jobs the frame never waits for (rings.rs,
     // probe_job.rs), the clipmap's in a CPU budget (solver::FRAME_CPU_MS). Scripted runs other than benchmarks and timing
     // runs do it all on the frame that needs it (the same frames on any machine).

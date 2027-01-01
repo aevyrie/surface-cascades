@@ -84,8 +84,7 @@ pub fn unload() {
 
 /// The WGSL of the glTF scenes: their geometry and materials are the mesh's (the SDF provider's sdf_baked and
 /// mesh_material, fields.wgsl's mesh movers), their sky and lights the scene uniforms' (`bind`): frame.params[0].xyz
-/// = the sky's radiance and .w the turn of its map (common.wgsl sky_light), frame.params[1..8] = a bit per material id (bit i % 32 of word i / 32) that is a direct
-/// light. One source per combination of two features, `WGSL[movers][lights]`: whether the scene has movers and
+/// = the sky's radiance and .w the turn of its map (common.wgsl sky_light). One source per combination of two features, `WGSL[movers][lights]`: whether the scene has movers and
 /// whether any of its surfaces is a direct light. A source without a feature leaves its code out of every pass
 /// (evaluating no movers at run time costs about a tenth of the cascades', direct light's and view's time; shadow
 /// marches that can meet a light's surface about a sixth of direct light's), and each pipeline is compiled at most
@@ -104,7 +103,6 @@ fn is_direct_light(id: f32) -> bool {
             "
 }
 fn sky(d: vec3f, w: f32) -> vec3f { return sky_light(d, w); }
-const MAX_LIGHT_ID: u32 = 896u;
 "
         )
     };
@@ -113,16 +111,12 @@ const MAX_LIGHT_ID: u32 = 896u;
             gltf_wgsl!($dynamic, "  return false;"),
             gltf_wgsl!(
                 $dynamic,
-                "  if (id < -.5 || id >= f32(MAX_LIGHT_ID) - .5) { return false; }
-  let i = u32(id + .5);
-  return ((bitcast<u32>(frame.params[1u + i / 128u][(i / 32u) % 4u]) >> (i % 32u)) & 1u) != 0u;"
+                "  return id > -.5 && mesh_glow(id) == GLOW_DIRECT;"
             ),
         ]
     };
 }
 pub const WGSL: [[&str; 2]; 2] = [gltf_wgsl!("vec2f(1e9, -1.)"), gltf_wgsl!("sdf_mesh_movers(p)")];
-/// material ids that can be direct lights: the bits of frame.params[1..8] (WGSL)
-const MAX_LIGHT_ID: usize = 896;
 
 /// Whether the loaded glTF has animations, which Bevy plays (main.rs, gltf_anim.rs).
 pub fn animated() -> bool {
@@ -759,7 +753,7 @@ pub fn scene(spec: &str) -> Scene {
         }
     }
     solid.retain(|m, _| !direct.contains(m) && !loose.contains(&file_mat(*m)) && !worn.contains(&(*m as u16)));
-    let emitters = super::emitters::pick(solid, lum, probes.s0);
+    let emitters = super::emitters::pick(solid, probes.s0);
     println!("glTF scene {path}: {} emitters", emitters.len());
     // default exposure: the scene's extras {"exposure": k}
     let exposure = num(&extras["exposure"]).unwrap_or(1.2);
@@ -786,11 +780,6 @@ pub fn scene(spec: &str) -> Scene {
         background: (|| Some([num(&env["background"][0])?, num(&env["background"][1])?, num(&env["background"][2])?]))(),
     });
     u.params[0] = sky.extend(num(&env["turn"]).unwrap_or(0.0).to_radians());
-    for &i in &direct {
-        assert!(i < MAX_LIGHT_ID, "{path}: direct light material {i}: the light ids are limited to {MAX_LIGHT_ID}");
-        let w = &mut u.params[1 + i / 128][(i / 32) % 4];
-        *w = f32::from_bits(w.to_bits() | 1 << (i % 32));
-    }
     println!("glTF scene {path}: camera {eye:?} -> {fw:?}, {} rect / {} sphere lights, direct ids {direct:?}, rects {:?}, spheres {:?}", u.lights.rects.len(), u.lights.spheres.len(), u.lights.rects, u.lights.spheres);
     let mover_defs: Vec<MoverDef> = movers
         .iter()

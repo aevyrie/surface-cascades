@@ -125,11 +125,14 @@ pub fn srgb_encode(c: f32) -> u8 {
 
 /// A material's row of the shaders' table: three vec4.
 pub type MatRow = [f32; 12];
+/// Whose a material's glow is, a row's last number (common.wgsl `mesh_glow`): 0 the surface's own, which rays take, or
+/// that of the small glowing solids (lights.rs) or of the direct lights.
+pub const GLOW_SOLIDS: f32 = 1.0;
+pub const GLOW_DIRECT: f32 = 2.0;
 
 impl MeshMaterial {
-    /// Its row of the shaders' table (common.wgsl `table_material`): albedo, roughness, emission, metal, facing, 1 where its
-    /// glow is the emitters' (scenes/emitters.rs; set by solver.rs build_init). The
-    /// coat and its roughness are packed into the roughness and the metal (`pack`).
+    /// Its row of the shaders' table (common.wgsl `table_material`): albedo, roughness, emission, metal, facing, whose its
+    /// glow is (GLOW_*; set by solver.rs build_init). The coat and its roughness are packed into the roughness and the metal (`pack`).
     pub fn row(&self) -> MatRow {
         let (a, e, f) = (self.albedo, self.emission, self.facing);
         let [rough, metal] = Self::pack([self.rough, self.metal, self.coat, self.coat_rough]);

@@ -308,7 +308,7 @@ fn glow_faces(id: f32, rd: vec3f) -> bool { return dot(mesh_facing(u32(max(id, 0
 // Whether a material's emission is all emitters' (hit.wgsl)
 fn glow_listed(id: f32) -> bool {
   if (lvl.bmax.w <= 0.) { return false; }
-  return g_pn[2 * lvl.num.y + 3 * i32(max(id, 0.) + .5) + 2].w > .5;
+  return mesh_glow(id) == GLOW_SOLIDS;
 }
 // the dynamic part: the movers in the clipmap and scene_dynamic's other objects
 fn clip_dyn(p: vec3f) -> vec2f { return clip_dyn_l(p, clip_level(p)); }

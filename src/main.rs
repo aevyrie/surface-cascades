@@ -24,6 +24,7 @@ mod linker;
 mod job;
 mod loader;
 mod light;
+mod lights;
 mod lod;
 mod perf;
 mod probe_job;
