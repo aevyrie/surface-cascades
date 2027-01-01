@@ -373,8 +373,7 @@ fn prepare_gi(
         // the bricks its scrolls took in within the budget
         let t0 = Instant::now();
         gi.solver.fields.set_cap_mb(f.clip_mb);
-        let view = crate::clipmap::ClipView::frustum(f.eye, f.fw, f.rt, f.up, f.tan_h, f.res.x as f32 / f.res.y.max(1) as f32);
-        gi.solver.fields.prepare(wdev, &queue, &st, view, cpu_us);
+        gi.solver.fields.prepare(wdev, &queue, &st, f.eye);
         gi.timer.cpu("clipmap", t0.elapsed().as_secs_f64() * 1e3);
         if crate::perf::CPU_FRAMES.lock().unwrap().is_some() {
             for (p, ms) in crate::clipmap::PHASES.iter().zip(gi.solver.fields.parts) {

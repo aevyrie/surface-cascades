@@ -6,7 +6,7 @@
 //   pages       lists the groups of pages (PAGE) with bricks that wait
 //   rank_slots  counts the slots, and
 //   rank_bricks the waiting bricks, by rank (bin_of)
-//   cut         finds the rank at which the slots run out, and the one at which a run's composites do
+//   cut_ranks   finds the rank at which the slots run out, and the one at which a run's composites do
 //   evict       frees the slots past the first, and lists the free ones
 //   give        gives them to the waiting bricks, the lowest ranks first, a job each
 //   composite   a job: the brick's 9³ voxels (it and its neighbours' first layer) into its slot, and its corners' record
@@ -190,7 +190,7 @@ fn rank_bricks(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: v
 }
 
 @compute @workgroup_size(1)
-fn cut() {
+fn cut_ranks() {
   var sum = 0u; var held = 0u; var b = 0u;
   for (; b < BINS; b++) {
     let h = atomicLoad(&st[W_COUNTS + b]); let w = atomicLoad(&st[W_COUNTS + BINS + b]);
@@ -280,9 +280,9 @@ fn voxel(job: Job, l: vec3i, h: f32, cap: f32) -> u32 {
 }
 
 @compute @workgroup_size(64)
-fn composite(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_index) li: u32) {
-  let j = wid.x + wid.y * nw.x; if (j >= min(atomicLoad(&st[W_JOBS]), cu.at2.y)) { return; }
-  let job = jobs[j]; let s = u32(job.b.x);
+fn composite(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  // (as many groups as jobs: job_args)
+  let job = jobs[wid.x]; let s = u32(job.b.x);
   brick(job, li, s);
   // layer z of the slot: the voxels' layers z and z + 4 (sdf_clip.wgsl clip_vol)
   let o = vec3i(vec3u(s % POOL_XY, (s / POOL_XY) % POOL_XY, s / (POOL_XY * POOL_XY)) * vec3u(9u, 9u, 5u));
