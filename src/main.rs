@@ -27,6 +27,7 @@ mod light;
 mod lights;
 mod lod;
 mod perf;
+mod place;
 mod probe_job;
 mod probe_wire;
 mod raster;
