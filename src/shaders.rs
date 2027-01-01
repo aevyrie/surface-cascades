@@ -17,7 +17,6 @@ macro_rules! embedded {
 #[cfg(any(not(debug_assertions), target_arch = "wasm32"))]
 const EMBEDDED: &[(&str, &str)] = embedded!(
     "camera.wgsl",
-    "cameras.wgsl",
     "cascade.wgsl",
     "clip_composite.wgsl",
     "clip_sharp.wgsl",
