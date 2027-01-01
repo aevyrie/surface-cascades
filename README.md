@@ -258,6 +258,8 @@ roulette; n surface vertices, the sky seen from all but the last, as RC gathers 
   65 deg cone carrying the rect's flux (pi L A), with no cosine falloff and point shadow maps instead of area
   shadows.
 - `./reftest.sh` checks the reference is bit-identical across field resolutions.
+- `LAMPS=n` lets only every nth of a scene's rectangular lamps give light, counted from the one nearest the origin (0: none), in the
+  same geometry: the cost of lights by their number, in **bevy-city-dusk**.
 - `./ab.sh` interleaves whole runs for timing A/Bs; `VIEW_AB='from=>to'` compiles a B view pipeline from a text
   substitution (several joined by `&&&`) and alternates it frame by frame (same clocks and contention).
 

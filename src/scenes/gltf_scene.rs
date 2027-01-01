@@ -718,6 +718,16 @@ pub fn scene(spec: &str) -> Scene {
         }
         stack.extend(node.children().map(|c| (c, xf)));
     }
+    // LAMPS=n (measuring runs): of the tagged rectangles only every nth is a light, counted from the one nearest the origin; 0: none.
+    // Their surfaces stay as they are
+    if let Some(n) = std::env::var("LAMPS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        let all = &mut u.lights.rects;
+        let first = all.iter().enumerate().min_by(|a, b| a.1.corner.length().total_cmp(&b.1.corner.length())).map_or(0, |(i, _)| i);
+        all.rotate_left(first);
+        let mut i = 0;
+        all.retain(|_| (n > 0 && i % n == 0, i += 1).0);
+        println!("LAMPS={n}: {} rectangles light the scene", all.len());
+    }
     let (still_glow, loose) = (std::mem::take(&mut glow.solid), std::mem::take(&mut glow.loose));
     let room = MAX_RECTS.saturating_sub(u.lights.rects.len());
     for (id, rects) in glow.lights(&direct, room, |l| covered(l, &still, &bufs)) {
