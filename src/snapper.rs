@@ -326,14 +326,6 @@ pub type Probe = (Vec3, Vec3);
 /// The probes found for empty-side cells (`snap_empty`) of one grid: a solid cell asks for the one across its surface.
 pub type Empties = bevy::platform::collections::HashMap<IVec3, Option<Probe>>;
 
-/// The probes of these cells near a surface, each given with its centre's distance (near_surface), in their order.
-pub fn snap_all<S: Surface + ?Sized>(geo: &S, g: &Grid, cfg: &ProbeConfig, near: &[(IVec3, f32)]) -> Vec<Option<Probe>> {
-    use rayon::prelude::*;
-    let none = Empties::default();
-    let empties: Empties = near.par_iter().filter(|c| c.1 > 0.0).map(|&(a, d0)| (a, snap_near(geo, g, cfg, a, d0, &none))).collect::<Vec<_>>().into_iter().collect();
-    near.par_iter().map(|&(a, d0)| if d0 > 0.0 { empties[&a] } else { snap_near(geo, g, cfg, a, d0, &empties) }).collect()
-}
-
 /// Cell a's centre distance d0 where the cell may hold a probe (-s < d0 ≤ s: the surface passes within a spacing
 /// of its centre); the rest of snap_cell, which costs the most, is `snap_near`.
 pub fn near_surface<S: Surface + ?Sized>(geo: &S, g: &Grid, a: IVec3) -> Option<f32> {

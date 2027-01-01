@@ -8,7 +8,7 @@
 use bevy::math::{IVec3, Vec3};
 use rayon::prelude::*;
 
-use crate::clipmap::{brick_box, brick_centre, page_index, rank, CAP, CLIP_UNFILLED, EMPTY, NB, NO_SLOT};
+use crate::clipmap::{brick_box, page_index, rank, CAP, CLIP_UNFILLED, EMPTY, NB, NO_SLOT};
 use crate::schedule::MovedPose;
 
 /// slots along the pool's x and y (sdf_clip.wgsl MV_XY), and its layers of them
@@ -70,10 +70,6 @@ impl MoverBricks {
             jobs: vec![],
             lists: vec![],
         }
-    }
-
-    pub fn used(&self) -> usize {
-        MV_SLOTS - self.free.len()
     }
 
     /// The movers' bricks at this frame's poses, `levels` being each level's voxel and window origin: `set` takes the
@@ -223,6 +219,7 @@ fn pose_dist(m: &MovedPose, (lo, hi): (Vec3, Vec3)) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipmap::brick_centre;
     use std::collections::HashMap;
 
     fn at(c: Vec3, h: Vec3) -> MovedPose {

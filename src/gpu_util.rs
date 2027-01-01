@@ -367,11 +367,6 @@ impl Uploads {
         }
     }
 
-    /// Copy `n` bytes of `src` from `at` on to `dst`, in order with the writes.
-    pub fn copy(&mut self, src: &wgpu::Buffer, at: u64, dst: &wgpu::Buffer, offset: u64, n: u64) {
-        self.copies.push((Some(src.clone()), at, dst.clone(), offset, n));
-    }
-
     /// Encode what was written since the last flush (before any pass that reads it).
     pub fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder) {
         if self.copies.is_empty() {

@@ -11,7 +11,7 @@ struct Job { a: vec4i, b: vec4i }                    // a: world brick, level; b
 @group(1) @binding(2) var<storage, read> c_list: array<i32>;
 @group(1) @binding(4) var mv_pool: texture_storage_3d<rgba8unorm, write>;
 const MV_XY: i32 = 32;          // clip_movers.rs MV_XY
-const BAND: f32 = 2.;           // clipmap.rs BAND
+const BAND: f32 = 2.;           // a brick is stored where a point of it may come within this many voxels of a surface
 
 // Distance from bone i of the skinned meshes' bodies (skin.rs PosedBone rows, four vec4f in place of two jobs): a
 // rectangle in its frame's xy plane, grown by its radius; m: its material
