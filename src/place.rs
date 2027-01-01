@@ -81,7 +81,6 @@ pub struct Place {
     view: Option<View>,
     /// whether the next run is to follow: cells that found no probe leave slots to those that wait
     again: bool,
-    slots: u32,
     levels: u32,
 }
 
@@ -161,7 +160,7 @@ impl Place {
         let boxes = storage_init(device, "entered cells", &boxes);
         let args = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("place dispatch sizes"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
             mapped_at_creation: false,
         });
@@ -217,7 +216,6 @@ impl Place {
             active: false,
             view: None,
             again: false,
-            slots,
             levels,
         }
     }
@@ -303,24 +301,23 @@ impl Place {
         pass.dispatch_workgroups(1, 1, 1);
         drop(pass);
         // (the sizes are read from here on: no group that writes them stays bound)
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("place probes"), timestamp_writes: None });
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("give probes"), timestamp_writes: timer.writes("give probes") });
         pass.set_bind_group(0, &self.g0, &[]);
         pass.set_bind_group(1, &self.g1, &[]);
-        let (sx, sy) = over(self.slots.div_ceil(64));
         set(&mut pass, &p.rank_slots, None);
-        pass.dispatch_workgroups(sx, sy, 1);
+        pass.dispatch_workgroups_indirect(&self.args, 32);
         set(&mut pass, &p.rank_cells, None);
         pass.dispatch_workgroups_indirect(&self.args, 0);
         set(&mut pass, &p.cut, None);
         pass.dispatch_workgroups(self.levels, 1, 1);
         set(&mut pass, &p.evict, None);
-        pass.dispatch_workgroups(sx, sy, 1);
+        pass.dispatch_workgroups_indirect(&self.args, 32);
         set(&mut pass, &p.give, None);
         pass.dispatch_workgroups_indirect(&self.args, 0);
         set(&mut pass, &p.fresh_args, Some(0));
         pass.dispatch_workgroups(1, 1, 1);
         set(&mut pass, &p.links, Some(1));
-        pass.dispatch_workgroups(sx, sy, 1);
+        pass.dispatch_workgroups_indirect(&self.args, 32);
         set(&mut pass, &p.reset, Some(2));
         pass.dispatch_workgroups_indirect(&self.args, 16);
         drop(pass);

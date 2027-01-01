@@ -6,7 +6,7 @@
 //   pages       lists the groups of pages (PAGE) with bricks that wait
 //   rank_slots  counts the slots, and
 //   rank_bricks the waiting bricks, by rank (bin_of)
-//   cut_ranks   finds the rank at which the slots run out, and the one at which a run's composites do
+//   cut_ranks   finds the rank at which the slots run out
 //   evict       frees the slots past the first, and lists the free ones
 //   give        gives them to the waiting bricks, the lowest ranks first, a job each
 //   composite   a job: the brick's 9³ voxels (it and its neighbours' first layer) into its slot, and its corners' record
@@ -16,10 +16,10 @@
 struct FillU {
   lv: array<vec4f, 8>,  // per level: voxel h, cap
   o: array<vec4i, 8>,   // its window's origin (world bricks)
-  eye: vec4f,
+  eye: vec4f,           // w: 1 if the cap changed
   n: vec4u,             // levels, slots, slots that may be used, boxes
   at: vec4u,            // st: the groups' waiting bricks, the slots' pages, the free slots, the listed groups
-  at2: vec4u,           // groups, composites a run does at most, the tree's items' first vec4f, the boxes'
+  at2: vec4u,           // groups, -, the tree's items' first vec4f, the boxes'
 }
 struct Job { a: vec4i, b: vec4i }   // a: world brick, level; b: slot
 @group(1) @binding(0) var<uniform> cu: FillU;
@@ -36,7 +36,7 @@ struct Job { a: vec4i, b: vec4i }   // a: world brick, level; b: slot
 @group(1) @binding(8) var<storage, read_write> dense: array<u32>;  // the dense samples as their texture has them, two to a word
 @group(1) @binding(9) var page_out: texture_storage_3d<r32uint, write>;
 @group(1) @binding(10) var pool_out: texture_storage_3d<rgba8unorm, write>;
-@group(2) @binding(0) var<storage, read_write> args: array<u32>;   // sizes of the dispatches over the listed groups, and over the jobs
+@group(2) @binding(0) var<storage, read_write> args: array<u32>;   // sizes of the dispatches over the listed groups, the jobs, and all slots
 const CF_NO_SLOT: u32 = 0x80000000u;
 const CF_LIGHT: u32 = 0x40000000u;
 const CF_UNFILLED: u32 = 0x80007fffu;
@@ -55,7 +55,6 @@ const W_JOBS: u32 = 1u;
 const W_CUT: u32 = 2u;        // the first bin that the slots don't hold whole (BINS: they hold all)
 const W_OUT: u32 = 3u;        // slots it has to give up
 const W_GONE: u32 = 4u;       // it gave up
-const W_LAST: u32 = 5u;       // the last bin that gets slots in this run
 const W_BELOW: u32 = 6u;      // bricks waiting in the bins before it
 const W_FREE: u32 = 7u;       // free slots listed
 const W_TOOK: u32 = 8u;       // taken by the bins before the last, and by the last
@@ -90,9 +89,9 @@ fn bin_of(a: Brick) -> u32 {
 
 fn box_d(p: vec3f, lo: vec3f, hi: vec3f) -> f32 { return length(p - clamp(p, lo, hi)); }
 // The static instances' least distance at p, at most `cap`, read from level li, voxel h, beyond the band no more than the
-// reads say for sure: a ray steps by it. mc: the nearest's material (field_mat), x = -2 where none is within the cap
-fn nearest(p: vec3f, li: i32, h: f32, cap: f32, mc: ptr<function, vec4i>) -> f32 {
-  var best = cap; *mc = vec4i(-2);
+// reads say for sure: a ray steps by it. up: the least read itself, which the distance doesn't exceed. mc: the nearest's material (field_mat), x = -2 where none is within the cap
+fn nearest(p: vec3f, li: i32, h: f32, cap: f32, up: ptr<function, f32>, mc: ptr<function, vec4i>) -> f32 {
+  var best = cap; *up = cap; *mc = vec4i(-2);
   var todo: array<i32, 32>; var way: array<f32, 32>; var n = 0; let k = exp2(f32(li));
   var i = 0; if (bitcast<i32>(tree[0].w) == 0) { return best; }
   loop {
@@ -104,6 +103,7 @@ fn nearest(p: vec3f, li: i32, h: f32, cap: f32, mc: ptr<function, vec4i>) -> f32
         if (box_d(p, A.xyz, B.xyz) >= max(best, B.w * k)) { continue; }
         var q: vec3f; var mover: bool; let f = inst_local(bitcast<i32>(A.w), p, &q, &mover);
         var m: vec4i; var sure: f32; var d = field_ds(f, q, li, &m, &sure);
+        *up = min(*up, d);
         if (d > BAND * h) { d = max(sure, BAND * h); }
         if (d < best) { best = d; *mc = m; }
       }
@@ -127,6 +127,7 @@ fn nearest(p: vec3f, li: i32, h: f32, cap: f32, mc: ptr<function, vec4i>) -> f32
 fn free_slot(s: u32) { atomicStore(&st[cu.at.y + s], 0u); }
 fn box_row(i: u32) -> vec4i { return bitcast<vec4i>(tree[cu.at2.w + i]); }
 var<workgroup> w_far: f32;
+var<workgroup> w_up: f32;
 @compute @workgroup_size(4, 4, 4)
 fn enter(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) ix: u32) {
   let i = i32(wid.x + wid.y * nw.x); var lo = 0u; var hi = cu.n.w;   // the last box that starts at i or before
@@ -136,8 +137,8 @@ fn enter(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, 
   let here = cu.n.w > 0u && k < ng.x * ng.y * ng.z; let b0 = cu.o[li].xyz + A.xyz + g;
   // the group's bricks at once, where nothing is near
   let p0 = dense_at(b0, vec3i(0), h); let p1 = dense_at(b0 + 3, vec3i(1), h); let c = .5 * (p0 + p1); let r = .5 * length(p1 - p0);
-  var mc: vec4i;
-  if (ix == 0u && here) { w_far = nearest(c, li, h, 1e9, &mc); }
+  var mc: vec4i; var up: f32;
+  if (ix == 0u && here) { w_far = nearest(c, li, h, 1e9, &up, &mc); w_up = up; }
   workgroupBarrier();
   let q = g + vec3i(lid); if (!here || any(q >= N.xyz)) { return; }
   let b = b0 + vec3i(lid); let m = centre(b, h); let e = page_of(li, b);
@@ -145,12 +146,13 @@ fn enter(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, 
   if (old == CF_UNFILLED) { atomicSub(&st[grp], 1u); } else if (old < CF_NO_SLOT) { free_slot(old & ~CF_LIGHT); }
   // bounds from the distance `d` at `at`, if it is far enough; else the samples
   var d = w_far; var at = c; var far = d >= FAR * SLOPE * r;
-  if (!far) { d = nearest(m, li, h, 1e9, &mc); at = m; far = d >= FAR * SLOPE * DENSE_REACH * h; }
+  // (what is known at one point caps the search at the next: the tree drops all that lies farther)
+  if (!far) { d = nearest(m, li, h, w_up + SLOPE * length(m - c), &up, &mc); at = m; far = d >= FAR * SLOPE * DENSE_REACH * h; }
   let dc = d - SLOPE * length(m - at);
-  var ds: array<f32, 8>; var band = !far; var clear = true;
+  let um = up; var ds: array<f32, 8>; var band = !far; var clear = true;
   for (var j = 0; j < 8; j++) {
     let s = dense_at(b, vec3i(j & 1, (j >> 1u) & 1, j >> 2u), h);
-    if (far) { ds[j] = d - SLOPE * length(s - at); } else { ds[j] = nearest(s, li, h, 1e9, &mc); }
+    if (far) { ds[j] = d - SLOPE * length(s - at); } else { ds[j] = nearest(s, li, h, um + SLOPE * length(s - m), &up, &mc); }
     clear = clear && abs(ds[j]) >= (DENSE_REACH + BAND) * h;
   }
   band = band && !clear;
@@ -166,8 +168,9 @@ fn pages(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x < cu.at2.x && atomicLoad(&st[cu.at.x + gid.x]) > 0u) { atomicStore(&st[cu.at.w + atomicAdd(&st[W_PAGES], 1u)], gid.x); }
 }
 fn put_args(at: u32, n: u32) { args[at] = min(n, MAX_GROUPS); args[at + 1u] = (n + MAX_GROUPS - 1u) / MAX_GROUPS; args[at + 2u] = 1u; }
-@compute @workgroup_size(1) fn page_args() { put_args(0u, atomicLoad(&st[W_PAGES])); }
-@compute @workgroup_size(1) fn job_args() { put_args(4u, min(atomicLoad(&st[W_JOBS]), cu.at2.y)); }
+// (the slots are ranked, and given up, only for bricks that wait, or for a new cap)
+@compute @workgroup_size(1) fn page_args() { let n = atomicLoad(&st[W_PAGES]); put_args(0u, n); put_args(8u, select(0u, (cu.n.y + 63u) / 64u, n > 0u || cu.eye.w > 0.)); }
+@compute @workgroup_size(1) fn job_args() { put_args(4u, atomicLoad(&st[W_JOBS])); }
 
 // this thread's page in a listed group, if its brick waits; else -1
 fn waiting(wid: vec3u, nw: vec3u, li: u32) -> i32 {
@@ -192,17 +195,14 @@ fn rank_bricks(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: v
 
 @compute @workgroup_size(1)
 fn cut_ranks() {
-  var sum = 0u; var held = 0u; var b = 0u;
+  var sum = 0u; var held = 0u; var wait = 0u; var b = 0u;
   for (; b < BINS; b++) {
     let h = atomicLoad(&st[W_COUNTS + b]); let w = atomicLoad(&st[W_COUNTS + BINS + b]);
     if (sum + h + w > cu.n.z) { held = h; break; }
-    sum += h + w;
+    sum += h + w; wait += w;
   }
-  atomicStore(&st[W_CUT], b);
+  atomicStore(&st[W_CUT], b); atomicStore(&st[W_BELOW], wait);
   atomicStore(&st[W_OUT], select(0u, sum + held - cu.n.z, b < BINS && sum + held > cu.n.z));
-  var wait = 0u; var l = 0u;
-  for (; l < b; l++) { let w = atomicLoad(&st[W_COUNTS + BINS + l]); if (wait + w > cu.at2.y) { break; } wait += w; }
-  atomicStore(&st[W_LAST], l); atomicStore(&st[W_BELOW], wait);
 }
 
 @compute @workgroup_size(64)
@@ -232,11 +232,11 @@ fn light_near(lo: vec3f, hi: vec3f) -> bool {
 @compute @workgroup_size(256)
 fn give(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_index) li: u32) {
   let i = waiting(wid, nw, li); if (i < 0) { return; }
-  let e = u32(i); let a = brick_of(e); let b = bin_of(a); let last = atomicLoad(&st[W_LAST]);
-  if (b > last) { return; }
+  let e = u32(i); let a = brick_of(e); let b = bin_of(a); let cut = atomicLoad(&st[W_CUT]);
+  if (b > cut) { return; }
   var t = 0u;
-  if (b < last) { t = atomicAdd(&st[W_TOOK], 1u); } else { t = atomicLoad(&st[W_BELOW]) + atomicAdd(&st[W_TOOK + 1u], 1u); }
-  if (t >= min(atomicLoad(&st[W_FREE]), cu.at2.y)) { return; }
+  if (b < cut) { t = atomicAdd(&st[W_TOOK], 1u); } else { t = atomicLoad(&st[W_BELOW]) + atomicAdd(&st[W_TOOK + 1u], 1u); }
+  if (t >= atomicLoad(&st[W_FREE])) { return; }
   let s = atomicLoad(&st[cu.at.z + t]); let L = cu.lv[a.li];
   let lo = (vec3f(a.b * 8) + .5) * L.x - L.y; let hi = (vec3f(a.b * 8) + 8.5) * L.x + L.y;
   atomicStore(&st[cu.at.y + s], e + 1u); set_page(e, s | select(0u, CF_LIGHT, light_near(lo, hi)));
@@ -273,7 +273,7 @@ fn bone_d(i: i32, p: vec3f, m: ptr<function, f32>) -> f32 { *m = 0.; return 1e9;
 
 // voxel l of the job's brick: two texel channels' bytes (distance over the cap, 0 at 128; material id + 1, 0 for none)
 fn voxel(job: Job, l: vec3i, h: f32, cap: f32) -> u32 {
-  var mc: vec4i; let d = nearest((vec3f(job.a.xyz * 8 + l) + .5) * h, job.a.w, h, cap, &mc);
+  var mc: vec4i; var up: f32; let d = nearest((vec3f(job.a.xyz * 8 + l) + .5) * h, job.a.w, h, cap, &up, &mc);
   var id = 0u; if (mc.x != -2) { id = u32(clamp(field_mat(mc) + 1., 0., 255.)); }
   // (beyond the band rounded down, to stay a bound)
   let s = 128. + 127. * clamp(d / cap, -1., 1.); let r = u32(select(round(s), floor(s), d > BAND * h));
@@ -281,9 +281,10 @@ fn voxel(job: Job, l: vec3i, h: f32, cap: f32) -> u32 {
 }
 
 @compute @workgroup_size(64)
-fn composite(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
-  // (as many groups as jobs: job_args)
-  let job = jobs[wid.x]; let s = u32(job.b.x);
+fn composite(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_index) li: u32) {
+  // (job_args: the groups' last row may go past the jobs)
+  let j = wid.x + wid.y * nw.x; if (j >= atomicLoad(&st[W_JOBS])) { return; }
+  let job = jobs[j]; let s = u32(job.b.x);
   brick(job, li, s);
   // layer z of the slot: the voxels' layers z and z + 4 (sdf_clip.wgsl clip_vol)
   let o = vec3i(vec3u(s % POOL_XY, (s / POOL_XY) % POOL_XY, s / (POOL_XY * POOL_XY)) * vec3u(9u, 9u, 5u));

@@ -107,16 +107,20 @@ fn clip_level(p: vec3f) -> i32 {
   return L;
 }
 const CLIP_BAND: f32 = 2.;   // clipmap.rs BAND
-// level L's dense read at p: the bound |v| - m (may be negative: no bound) and v's sign
-fn clip_dense(L: i32, p: vec3f, s: ptr<function, f32>) -> f32 {
+// level L's dense read at p: v, and m
+fn clip_dense_vm(L: i32, p: vec3f) -> vec2f {
   let c = su.clip_lv[L]; let hd = 4. * c.x; let n = su.clip_dense.w;
   let g = p / hd - .5 - .25 * c.yzw; let gc = clamp(g, vec3f(0.), vec3f(n - 1.));
   let t = fract(gc);
   // texels: j mod n, the two a read lies between always neighbours
   let w = .25 * c.yzw; var q = gc + w - n * floor(w / n); if (q.z >= n) { q.z -= n; }
   let v = textureSampleLevel(sdf_dense, sdf_samp, (q + vec3f(0., 0., f32(L) * (n + 1.)) + .5) * su.clip_dense.xyz, 0.).r;
-  *s = select(-1., 1., v > 0.);
-  return abs(v) - hd * (sqrt(dot(t, 1. - t)) + length(g - gc));
+  return vec2f(v, hd * (sqrt(dot(t, 1. - t)) + length(g - gc)));
+}
+// the bound |v| - m (may be negative: no bound) and v's sign
+fn clip_dense(L: i32, p: vec3f, s: ptr<function, f32>) -> f32 {
+  let d = clip_dense_vm(L, p); *s = select(-1., 1., d.x > 0.);
+  return abs(d.x) - d.y;
 }
 // Where p is read: the level, the brick's page word there, p's voxel cell, and p from the brick's first voxel, in voxels. The
 // cell is found once for all of them: on a border between bricks two roundings of it could name one brick's slot and the
@@ -165,6 +169,17 @@ fn clip_dh_a(p: vec3f, a: ClipAt, h: ptr<function, f32>) -> f32 {
   }
   if (dn >= su.clip.w * c.x) { return sg * dn; }
   return clip_rec(clip_dec(clip_vol(e, a.l), c.x), e & ~CLIP_LIGHT, a.l, c.x);
+}
+// The static distance at p as sampled, whose gradient leads to the surface from anywhere, where clip_d bounds it: a slot's where no
+// voxel about p is clamped, the dense samples' elsewhere. h: the voxel read
+fn near_static_d(p: vec3f, h: ptr<function, f32>) -> f32 {
+  let L = clip_level(p); if (L < 0) { var lv: i32; return clip_dh_l(p, L, h, &lv); }
+  let a = clip_fill(p, L, 0); *h = su.clip_lv[a.L].x;
+  if (a.e < CLIP_NO_SLOT) {
+    let d = clip_dec(clip_vol(a.e, a.l), *h);
+    if (abs(d) < (su.clip.w - 1.7320508) * *h) { return clip_rec(d, a.e & ~CLIP_LIGHT, a.l, *h); }
+  }
+  return clip_dense_vm(a.L, p).x;
 }
 // The stretch (t0, t1) of the ray o + r t over which level L (clip_level at t, -1: none) stays the finest window
 // holding the points: inside L's window shrunk by e and outside L - 1's grown by e (e: .05 of that level's voxel, far

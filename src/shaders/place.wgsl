@@ -8,7 +8,7 @@
 //   cut_levels  finds the rank at which the level's slots run out
 //   evict       frees the slots past it, and lists the free ones
 //   give        gives them to the waiting cells before it, and snaps their probes
-//   link_slots  every probe's links to its parents
+//   link_slots  every probe's links to its parents, where a cell entered or a slot changed hands
 //   reset_slots a slot that took in a probe starts over
 // One run settles: with the same windows, view and field a second changes nothing, so it runs only when they change.
 // A cell of the index is a global probe, -1 (no probe there) or WAITS.
@@ -26,7 +26,7 @@ struct PlaceU {
 @group(1) @binding(1) var<storage, read_write> st: array<atomic<u32>>;
 @group(1) @binding(2) var<storage, read_write> pl_pn: array<vec4f>;   // g_pn
 @group(1) @binding(3) var<storage, read> pl_boxes: array<vec4i>;      // per box: lowest window cell, entry; size, first group. The volumes: lowest and highest corner (f32). The start light (light.rs rows): cell, its 7 bytes
-@group(2) @binding(0) var<storage, read_write> pl_args: array<u32>;   // sizes of the dispatches over the listed pages, and over the fresh slots
+@group(2) @binding(0) var<storage, read_write> pl_args: array<u32>;   // sizes of the dispatches over the listed pages, the fresh slots, and all slots
 struct Links { idx: array<vec4i, 2>, w: array<vec4f, 2> }             // cascade.wgsl ParentLink
 @group(2) @binding(1) var<storage, read_write> pl_par: array<Links>;
 @group(2) @binding(2) var<storage, read_write> pl_work: array<u32>;
@@ -45,6 +45,7 @@ const L_OUT: u32 = 2u;     // slots that the cut bin has to give up
 const L_GONE: u32 = 3u;    // it gave up
 const L_FREE: u32 = 4u;    // free slots listed
 const L_TOOK: u32 = 5u;    // taken by the bins before the cut, and by the cut bin
+const L_MOVED: u32 = 7u;   // (level 0's) a cell entered, or a slot was freed
 fn lv_at(l: i32, k: u32) -> u32 { return 2u + LV * u32(l) + k; }
 fn count_at(l: i32, waits: u32, b: u32) -> u32 { return pu.at.x + (2u * u32(l) + waits) * BINS + b; }
 
@@ -73,24 +74,29 @@ fn bin_of(e: i32, c: vec3i) -> u32 {
   return 128u + min(u32(8. * log2(1. + out / pu.f.x)), 127u);
 }
 
-// The static field's normal (its distance: shadow_static_d)
-fn pl_normal(p: vec3f) -> vec3f { return hit_normal(p, 0., 1e9); }
+// The static field's distance, and its normal
+fn pl_d(p: vec3f) -> f32 { var h: f32; return near_static_d(p, &h); }
+fn pl_normal(p: vec3f) -> vec3f {
+  var h: f32; _ = near_static_d(p, &h); let e = max(.002, .35 * h); var g = vec3f(0.);   // (hit_normal's stencil)
+  for (var i = 0; i < 3; i++) { let ax = vec3f(vec3i(i) == vec3i(0, 1, 2)); g += ax * (pl_d(p + e * ax) - pl_d(p - e * ax)); }
+  return grad_dir(g);
+}
 struct Snap { p: vec3f, n: vec3f, ok: bool }
 // The point c moved to its nearest surface, at most s away, and out along that surface's normal to where the field's
 // free space begins (at most s0 on) and the offset further, or half the free space there where that is less.
 fn snap(c: vec3f, s: f32) -> Snap {
   let s0 = pu.f.x; let off = pu.f.y; let tol = off / 40.;   // tol: a distance that counts as none
   var q = c;
-  for (var i = 0; i < 8; i++) { let d = shadow_static_d(q); if (abs(d) < tol) { break; } q -= d * pl_normal(q); }
+  for (var i = 0; i < 8; i++) { let d = pl_d(q); if (abs(d) < tol) { break; } q -= d * pl_normal(q); }
   let n = pl_normal(q);
   var r = Snap(q, n, false);
   if (dot(n, n) < .5 || distance(c, q) > 1.001 * s) { return r; }
   // t0: where free space begins; t: along it from there
   var t0 = 0.; var t = 0.; var open = false;
   for (var i = 0; i < 128; i++) {
-    let d = shadow_static_d(q + n * (t0 + t));
+    let d = pl_d(q + n * (t0 + t));
     if (!open) {
-      if (d > tol) { open = true; t = off / 32.; continue; }
+      if (d > tol) { open = true; t = d; continue; }   // (free that far, and no nearer to this surface beyond)
       t0 += max(-d, s0 / 64.); if (t0 > s0) { return r; }
       continue;
     }
@@ -111,7 +117,7 @@ fn snap(c: vec3f, s: f32) -> Snap {
 fn probe_of(e: i32, c: vec3i) -> Snap {
   let s = lvx.c[e].x; var r = Snap(vec3f(0.), vec3f(0.), false); var at = c;
   for (var k = 0; k < 2; k++) {
-    let m = centre(e, at); let d0 = shadow_static_d(m);
+    let m = centre(e, at); let d0 = pl_d(m);
     if (k == 1 && (d0 <= 0. || d0 > s)) { break; }
     let q = snap(m, s);
     if (k == 1) { if (q.ok && dot(q.n, r.n) > .5) { r.ok = false; } break; }
@@ -119,13 +125,13 @@ fn probe_of(e: i32, c: vec3i) -> Snap {
     let a = abs(r.n); var ax = vec3f(0., 0., 1.);
     if (a.x >= a.y && a.x >= a.z) { ax = vec3f(1., 0., 0.); } else if (a.y >= a.z) { ax = vec3f(0., 1., 0.); }
     at = c + vec3i(ax * sign(r.n));
-    if (dot(centre(e, at) - r.p, r.n) <= 0. || shadow_static_d(r.p) <= 0.) { r.ok = false; break; }
+    if (dot(centre(e, at) - r.p, r.n) <= 0. || pl_d(r.p) <= 0.) { r.ok = false; break; }
     if (!in_lattice(e, at)) { break; }
   }
   return r;
 }
 
-fn free_slot(g: i32) { atomicStore(&st[pu.at.z + u32(g)], 0u); pl_pn[g] = vec4f(FAR, 0.); }
+fn free_slot(g: i32) { atomicStore(&st[lv_at(0, L_MOVED)], 1u); atomicStore(&st[pu.at.z + u32(g)], 0u); pl_pn[g] = vec4f(FAR, f32(level_of(g))); }
 
 @compute @workgroup_size(4, 4, 4)
 fn enter(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_id) lid: vec3u) {
@@ -137,10 +143,10 @@ fn enter(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, 
   let q = vec3i(k % ng.x, (k / ng.x) % ng.y, k / (ng.x * ng.y)) * 4 + vec3i(lid);
   if (any(q >= N.xyz)) { return; }
   let e = A.w; let c = A.xyz + q; let w = cell_off(e, c); let page = pu.at.y + u32(w) / PAGE;
-  let old = g_index(w);
+  let old = g_index(w); atomicStore(&st[lv_at(0, L_MOVED)], 1u);
   if (old >= 0) { free_slot(old); } else if (old == WAITS) { atomicSub(&st[page], 1u); }
   var now = -1;
-  if (in_lattice(e, c)) { let s = lvx.c[e].x; let d = shadow_static_d(centre(e, c)); if (d > -s && d <= s) { now = WAITS; } }
+  if (in_lattice(e, c)) { let s = lvx.c[e].x; let d = pl_d(centre(e, c)); if (d > -s && d <= s) { now = WAITS; } }
   if (now == WAITS) { atomicAdd(&st[page], 1u); }
   g_need[lvl.num.w + w] = bitcast<u32>(now);
 }
@@ -150,8 +156,12 @@ fn pages(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x < pu.at2.z && atomicLoad(&st[pu.at.y + gid.x]) > 0u) { atomicStore(&st[pu.at2.y + atomicAdd(&st[0], 1u)], gid.x); }
 }
 fn put_args(at: u32, n: u32) { pl_args[at] = min(n, MAX_GROUPS); pl_args[at + 1u] = (n + MAX_GROUPS - 1u) / MAX_GROUPS; pl_args[at + 2u] = 1u; }
-@compute @workgroup_size(1) fn page_args() { put_args(0u, atomicLoad(&st[0])); }
-@compute @workgroup_size(1) fn fresh_args() { put_args(4u, (atomicLoad(&st[1]) + 63u) / 64u); }
+// (the slots are ranked, and given up, only for cells that wait)
+@compute @workgroup_size(1) fn page_args() { let n = atomicLoad(&st[0]); put_args(0u, n); put_args(8u, select(0u, (pu.n.w + 63u) / 64u, n > 0u)); }
+@compute @workgroup_size(1) fn fresh_args() {
+  let n = atomicLoad(&st[1]); put_args(4u, (n + 63u) / 64u);
+  put_args(8u, select(0u, (pu.n.w + 63u) / 64u, n > 0u || atomicLoad(&st[lv_at(0, L_MOVED)]) > 0u));
+}
 
 // the word in the index of this thread's cell in a listed page, if it waits; else -1
 fn waiting(wid: vec3u, nw: vec3u, li: u32) -> i32 {
@@ -209,11 +219,14 @@ fn give(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @
   let w = waiting(wid, nw, li); if (w < 0) { return; }
   let a = cell_of(w); let l = a.e % nls(); let b = bin_of(a.e, a.c); let cut = atomicLoad(&st[lv_at(l, L_CUT)]);
   if (b > cut) { return; }
+  // (no slot left: not worth finding its probe)
+  let free = atomicLoad(&st[lv_at(l, L_FREE)]);
+  if (b == cut && atomicLoad(&st[lv_at(l, L_BELOW)]) + atomicLoad(&st[lv_at(l, L_TOOK + 1u)]) >= free) { return; }
   let page = pu.at.y + u32(w) / PAGE; let q = probe_of(a.e, a.c);
   if (!q.ok) { g_need[lvl.num.w + w] = bitcast<u32>(-1); atomicSub(&st[page], 1u); return; }
   var t = 0u;
   if (b < cut) { t = atomicAdd(&st[lv_at(l, L_TOOK)], 1u); } else { t = atomicLoad(&st[lv_at(l, L_BELOW)]) + atomicAdd(&st[lv_at(l, L_TOOK + 1u)], 1u); }
-  if (t >= atomicLoad(&st[lv_at(l, L_FREE)])) { return; }
+  if (t >= free) { return; }
   let g = atomicLoad(&st[pu.at.w + u32(lvx.a[l].z) + t]);
   pl_pn[g] = vec4f(q.p, f32(a.e)); pl_pn[pu.n.w + g] = vec4f(q.n, 0.);
   atomicStore(&st[pu.at.z + g], u32(w) + 1u); g_need[lvl.num.w + w] = g; atomicSub(&st[page], 1u);
