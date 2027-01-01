@@ -351,8 +351,8 @@ fn classify(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec
 // left it) or a moving object came near, LATENCY frames after its last trace.
 fn probe(i: u32, k: u32) -> u32 {
   let R = su.run[i]; let g = R.a.x + k; let st = su.n.y; let q = pn[g]; let e = i32(q.w);
-  ws(state(g, NEAR_DUE), 0u);
-  if (q.x > 5e8 || (R.c.w != 0 && e != R.c.x)) { return 0u; }
+  if (R.c.w != 0 && e != R.c.x) { return 0u; }   // (another run's: the stacks' top levels share their slots)
+  ws(state(g, NEAR_DUE), 0u); if (q.x > 5e8) { return 0u; }
   // active: near enough to the eye, or merged by an active one
   let s = lvx.c[e].x; let linked = wl(state(g, LINKED));
   let here = distance(q.xyz, su.cam.xyz) <= su.cam.w * s / lvx.c[0].x + 3. * s && !inside_finer(e, q.xyz);
@@ -557,7 +557,7 @@ fn emit(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   // the near fields
   let least = wl(near_grant(0u)); let some = wl(near_grant(1u));
   for (var k = 0u; k < 32u && 32u * w + k < R.a.y; k++) {
-    let key = wl(state(g0 + k, NEAR_DUE)); if (key == 0u || key < least) { continue; }
+    let key = wl(state(g0 + k, NEAR_DUE)); if (key == 0u || key < least || (R.c.w != 0 && i32(pn[g0 + k].w) != R.c.x)) { continue; }
     if (key == least && atomicAdd(&work[one_at(C_NEAR_PART)], 1u) >= some) { continue; }
     near_put(g0 + k);
   }
