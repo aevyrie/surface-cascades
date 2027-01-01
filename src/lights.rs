@@ -162,7 +162,7 @@ pub const SEEN_STUB: &str = "fn rest_seen(id: u32) {}\n";
 /// light_map.wgsl BLOCK, and its REC_WORDS with that many light slots
 const BLOCK: i32 = 4;
 const fn rec_words(slots: usize) -> u32 {
-    6 + (slots as u32 + 1) / 2
+    9 + (slots as u32 + 1) / 2
 }
 
 /// Where the lists lie in g_need (words).
@@ -193,7 +193,7 @@ impl Blocks {
         }
         // (a list holds what no slot does; a block that finds no room takes the coarser one's)
         let room = if lamps > slots { lamps as u32 + LIST_WORDS * count.iter().sum::<u32>() } else { 0 };
-        let used = 4 + if lamps > slots { (1 + (lamps as u32).div_ceil(32)) * count.iter().sum::<u32>() } else { 0 };
+        let used = 4 + 1 + count.iter().sum::<u32>() + if lamps > slots { (1 + (lamps as u32).div_ceil(32)) * count.iter().sum::<u32>() } else { 0 };
         let mut depth = vec![0; dims.len()];
         for e in (0..dims.len()).rev() {
             depth[e] = crate::rings::parent_entry(e, nls, dims.len()).map_or(0, |p| depth[p] + 1);
@@ -234,24 +234,34 @@ pub struct ListPass {
     pub used: wgpu::Buffer,
     /// threads per dispatch
     runs: Vec<u32>,
+    blocks: u32,
+    /// light_sight.wgsl: the probes' word, and the blocks' records by it
+    sight: [Pipe<wgpu::ComputePipeline>; 2],
+    sight_bg: wgpu::BindGroup,
 }
 
 /// The stride of the dispatches' uniforms: BlockU's size, and the offsets' alignment.
 const STRIDE: u64 = 256;
 
 impl ListPass {
-    pub fn new(device: &wgpu::Device, blocks: &Blocks, g0: &wgpu::BindGroupLayout, source: impl Fn() -> String + Send + Sync + 'static) -> Self {
+    pub fn new(device: &wgpu::Device, blocks: &Blocks, g0: &wgpu::BindGroupLayout, source: impl Fn(&'static str) -> String + Clone + Send + Sync + 'static) -> Self {
         let (runs, us): (Vec<u32>, Vec<[[u32; 4]; 16]>) = blocks.dispatches().into_iter().unzip();
         let l = layout(device, "light lists", &[storage_entry(0, false), dyn_uniform_entry(1, STRIDE)]);
         let used = storage_zeroed(device, "light lists used", 4 * blocks.used as u64);
         let u = storage_init_usage(device, "light lists u", &us, wgpu::BufferUsages::UNIFORM);
         let part = wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &u, offset: 0, size: wgpu::BufferSize::new(STRIDE) });
         let bg = bind_group(device, "light lists", &l, &[used.as_entire_binding(), part]);
-        Self { pipe: compute_pipeline(device, "light lists", source, &[g0, &l]), bg, used, runs }
+        let ls = layout(device, "light sight", &[storage_entry(0, false)]);
+        let sight_bg = bind_group(device, "light sight", &ls, &[used.as_entire_binding()]);
+        let sight = [("light sight", "look"), ("light drop", "drop")].map(|(label, entry)| {
+            let s = source.clone();
+            compute_pipeline_entry(device, label, move || s("light_sight.wgsl"), entry, &[g0, &ls])
+        });
+        Self { pipe: compute_pipeline(device, "light lists", move || source("light_lists.wgsl"), &[g0, &l]), bg, used, runs, blocks: blocks.count.iter().sum(), sight, sight_bg }
     }
 
     pub fn ready(&self) -> bool {
-        self.pipe.get().is_some()
+        self.pipe.get().is_some() && self.sight.iter().all(|p| p.get().is_some())
     }
 
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup) {
@@ -265,6 +275,19 @@ impl ListPass {
             pass.set_bind_group(1, &self.bg, &[i as u32 * STRIDE as u32]);
             dispatch_1d(&mut pass, n);
         }
+    }
+
+    /// Takes the lights that none of a block's probes sees out of its record, after the shadow factors of these `probes`.
+    pub fn drop_dark(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup, probes: u32) {
+        let [Some(look), Some(drop)] = self.sight.each_ref().map(|p| p.get()) else { return };
+        serial_barrier(enc);
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light sight"), timestamp_writes: timer.writes("light sight") });
+        pass.set_bind_group(0, g0, &[]);
+        pass.set_bind_group(1, &self.sight_bg, &[]);
+        pass.set_pipeline(&look);
+        dispatch_1d(&mut pass, probes);
+        pass.set_pipeline(&drop);
+        dispatch_1d(&mut pass, self.blocks);
     }
 }
 
@@ -316,7 +339,7 @@ mod tests {
         assert_eq!(b.steps, [vec![5], vec![2, 4], vec![1, 3], vec![0]]);
         // (a window of 16 cells touches 5 blocks wherever it starts, one of 5 two)
         assert_eq!((b.count[0], b.count[2]), (5 * 3 * 5, 2 * 2 * 2));
-        assert_eq!((b.first[0] - b.at, b.first[1] - b.first[0]), (18, 75 * 18));
+        assert_eq!((b.first[0] - b.at, b.first[1] - b.first[0]), (21, 75 * 21));
         let d = b.dispatches();
         assert_eq!((d[0].0, d[0].1[0][0]), (1, 0));
         assert_eq!((d[2].0, d[2].1[2]), (b.count[2] + b.count[4], [4, b.count[2], 0, 0]));

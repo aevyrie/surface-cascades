@@ -11,10 +11,6 @@
 // holds, static-only or marched with the moving objects: the refresh keeps them all and only advances its stamp. A
 // factor marched with the moving objects is marched in two parts, the static field's kept (see the march below).
 
-// light Q ends before every point within rho of P (its range)
-fn vis_unreached(P: vec3f, rho: f32, Q: Light) -> bool {
-  return Q.range > 0. && length(light_mid(Q) - P) - rho >= Q.range;
-}
 // No moving object that occludes (scene_dynamic without the moving direct lights, which the march steps through:
 // sdf_movers_solid) comes within kt + .01 of the axis of light i's shadow march from probe P (normal nrm), t in
 // [0, tmax], with the axis, tmax and tan_a of direct_light_m: k = VIS_CONE tan_a + .004 covers the cone
@@ -139,6 +135,8 @@ fn vis_point(k: i32) -> VisProbe {
 //   refreshed in full, on their turn as the dynamic lights' factors.
 // read: a hit read it. Its lights are its block's, which this sets (g_lm; a mover's probe: the block of the world where it is,
 // with cells no finer than its own), and rho, two spacings.
+// Or its block was read lately, as its neighbours were, and it has no current factors: a block's lights in the dark are left out
+// only by the word of all of its probes (light_sight.wgsl).
 struct VisNeed { dyn: bool, dm: u32, m: u32, sw: u32, due: bool, cur: bool, tracked: bool, read: bool, rho: f32 }
 // the slots at hand (g_lm) whose lights stand still
 fn vis_still() -> u32 { return g_lm.on & ~g_lm.moving; }
@@ -168,8 +166,11 @@ fn vis_need(k: i32, q: VisProbe) -> VisNeed {
   var r = VisNeed(false, 0u, 0u, 0u, false, false, false, false, 0.);
   let F = u32(frame.sun_col.w); let world = q.mv < 0;
   let recent = !(frame.lod2.x > 0.) || u32(frame.lod2.w) <= VIS_HOLD;
-  if (!((recent && world) || g_need[vis_at(k, 3)] + VIS_HOLD >= F) || frame.direct == 0u) { return r; }
-  r.read = true; r.rho = 2. * vis_spacing(k, q); g_lm = vis_map(k, q);
+  let asked = (recent && world) || g_need[vis_at(k, 3)] + VIS_HOLD >= F;
+  if ((!asked && !world) || frame.direct == 0u) { return r; }
+  g_lm = vis_map(k, q);
+  if (!asked && (g_need[g_lm.at + REC_READ] + VIS_HOLD < F || (g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && g_need[vis_at(k, VIS_SIG)] == g_lm.sig))) { return r; }
+  r.read = true; r.rho = 2. * vis_spacing(k, q);
   let turn = (u32(k) + F) % VIS_PERIOD == 0u;
   let sf = g_need[vis_at(k, 1)]; let last = sf != 0u && sf + 1u >= F;
   r.cur = sf >= max(frame.num_rects.z, 1u);
@@ -179,9 +180,9 @@ fn vis_need(k: i32, q: VisProbe) -> VisNeed {
   r.due = !r.tracked && (turn || select(old, sf != 0u && !r.cur, world));
   // (sd = F: the scan listed it for them this frame)
   let sd = g_need[vis_at(k, 2)];
-  r.dyn = sd == F || (sd < max(frame.num_rects.w, 1u) && (turn || sd + VIS_PERIOD <= F)) || (!world && r.due);
+  r.dyn = asked && (sd == F || (sd < max(frame.num_rects.w, 1u) && (turn || sd + VIS_PERIOD <= F)) || (!world && r.due));
   if (r.dyn && frame.num_rects.y != 0u) {
-    for (var m = g_lm.moving; m != 0u; m &= m - 1u) { let i = firstTrailingBit(m); if (!vis_unreached(q.P, r.rho, slot_light(i))) { r.dm |= 1u << i; } }
+    for (var m = g_lm.moving; m != 0u; m &= m - 1u) { let i = firstTrailingBit(m); if (!light_ends(q.P, r.rho, slot_light(i))) { r.dm |= 1u << i; } }
   }
   if (!r.due && r.cur && bodies_moved()) {
     for (var m = vis_still(); m != 0u; m &= m - 1u) { let i = firstTrailingBit(m); if (vis_moved_reach(q.P, q.nrm, slot_light(i))) { r.sw |= 1u << i; } }
@@ -203,10 +204,10 @@ fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let held = r.due && r.cur && frame.static_lights.y <= g_need[vis_at(k, 1)];
   let odd = vis_take(k);
   var m = r.m | odd;
-  if (r.due && !held) { for (var o = vis_still(); o != 0u; o &= o - 1u) { let i = firstTrailingBit(o); if (!vis_unreached(q.P, r.rho, slot_light(i))) { m |= 1u << i; } } }
+  if (r.due && !held) { for (var o = vis_still(); o != 0u; o &= o - 1u) { let i = firstTrailingBit(o); if (!light_ends(q.P, r.rho, slot_light(i))) { m |= 1u << i; } } }
   // The lights past the slots: their factor anew, all of them in turn, with a refresh, as the moving lights' factors, on the
   // probe's turn while something moves or it isn't known, and where the slots' lights changed, as then theirs did
-  var rest = false; let turn = (u32(k) + F) % VIS_PERIOD == 0u; let known = (g_need[vis_at(k, VIS_SMASK)] >> 31u) != 0u;
+  var rest = false; let turn = (u32(k) + F) % VIS_PERIOD == 0u; let known = (g_need[vis_at(k, VIS_SMASK)] & VIS_ASKED) != 0u;
   if (g_lm.n > 0u) {
     rest = odd != 0u || (r.due && !held) || (r.dyn && frame.num_rects.y != 0u) || (turn && (!known || frame.static_lights.y + VIS_PERIOD > F));
   } else if (known) { g_need[vis_at(k, VIS_SMASK)] &= ALL_SLOTS; g_need[vis_at(k, 4 + i32(S_WORDS) - 1)] &= 0xffffffu; }
@@ -296,13 +297,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       g_need[vis_at(k, VIS_EDIR)] = pack2x16float(Ed.rg); g_need[vis_at(k, VIS_EDIR + 1)] = pack2x16float(vec2f(Ed.b, 0.));
       if ((e & VP_REST) != 0u) {
         // (not known where all of them are below the probe's horizon)
-        let ok = g_rest.y > 0.; let f = select(0u, u32(round(saturate(g_rest.x / max(g_rest.y, 1e-30)) * 255.)), ok);
+        let ok = g_rest.z > 0.; let f = select(0u, u32(round(saturate(g_rest.x / max(g_rest.y, 1e-30)) * 255.)), ok);
         let w = vis_at(k, 4 + i32(S_WORDS) - 1); g_need[w] = insertBits(g_need[w], f, 24u, 8u);
-        g_need[vis_at(k, VIS_SMASK)] = insertBits(g_need[vis_at(k, VIS_SMASK)], select(0u, 1u, ok), 31u, 1u);
+        g_need[vis_at(k, VIS_SMASK)] = (g_need[vis_at(k, VIS_SMASK)] & 0x7fffffffu) | VIS_ASKED | select(0u, 0x80000000u, ok);
       }
       return;
     }
-    let V = g_vis[(e >> 24u) & 31u]; if (V > 0.) { rest_seen(slot_id((e >> 24u) & 31u)); }
+    let V = g_vis[(e >> 24u) & 31u]; if (V > 0. || ps == 1u) { rest_seen(slot_id((e >> 24u) & 31u)); }
     if (ps == 1u) { out |= VR_FAC | u32(round(min(vs, V) * 255.)); }
     else {
       vs = V; if ((e & VJ_DYN) == 0u) { out |= VR_STAT | (u32(round(V * 255.)) << 8u); }

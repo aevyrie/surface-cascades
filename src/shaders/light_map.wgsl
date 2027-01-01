@@ -24,6 +24,10 @@ fn light_window(Q: Light, d: f32) -> f32 {
   if (Q.range <= 0.) { return 1.; }
   let x = d / Q.range; let w = saturate(1. - x * x * x * x); return w * w;
 }
+// light Q ends before every point within rho of P (its range)
+fn light_ends(P: vec3f, rho: f32, Q: Light) -> bool {
+  return Q.range > 0. && length(light_mid(Q) - P) - rho >= Q.range;
+}
 fn light_lum(c: vec3f) -> f32 { return dot(c, vec3f(.2126, .7152, .0722)); }
 
 // The lists: each level entry's window is cut into blocks of 4^3 cells, aligned to the world (to lvl.bmin, as the cells
@@ -32,11 +36,15 @@ fn light_lum(c: vec3f) -> f32 { return dot(c, vec3f(.2126, .7152, .0722)); }
 // the others stand in a list and share one factor (slot REST): those that no probe of the block sees, then the
 // faintest. A record's words: [0] the slots in use, [1] sig, a number that stands for which light each slot is for, [2]
 // where its list starts in g_need, [3] the list's length, [4] the slots whose lights move, [5] where the block's seen lights
-// are (light_lists.wgsl; 0: nowhere), then the slots' lights, 16 bits each. Light i takes slot i % S_SLOTS unless a stronger one
+// are (light_lists.wgsl; 0: nowhere), [6] the slots that hold a light, those in the dark here too (light_sight.wgsl takes them out
+// of [0]), [7] how many of the list, its first, a probe of the block sees, [8] the last frame that a probe in it or next to it was read, then the slots' lights, 16 bits each. Light i takes slot i % S_SLOTS unless a stronger one
 // has it, and a slot without a light counts as that of the light of its number, so that most blocks agree; the lights are
 // stored as what they differ by from that (xor), and sig is 0 where none does.
 const BLOCK: i32 = 4;
-const REC_IDS: i32 = 6;
+const REC_IDS: i32 = 9;
+const REC_FULL: i32 = 6;
+const REC_SEEN: i32 = 7;
+const REC_READ: i32 = 8;
 const ID_WORDS: u32 = (S_SLOTS + 1u) / 2u;
 const REC_WORDS: i32 = REC_IDS + i32(ID_WORDS);
 struct LightMap { at: i32, on: u32, sig: u32, list: u32, n: u32, moving: u32 }
@@ -56,6 +64,11 @@ fn rest_seen(id: u32) {}
 // how many blocks entry e's window touches along each axis, and how far its first cell lies into its first block
 fn block_dims(e: i32) -> vec3i { return (lvx.b[e].xyz + 2 * BLOCK - 2) / BLOCK; }
 fn block_org(e: i32) -> vec3i { return vec3i(round((lvx.d[e].xyz - lvl.bmin.xyz) / lvx.c[e].x)) & vec3i(BLOCK - 1); }
+// the blocks of all entries
+fn n_blocks() -> u32 {
+  let e = lvl.num.x - 1; let B = block_dims(e); return u32((lvx.o[e].w - lvx.st.w) / REC_WORDS - 1 + B.x * B.y * B.z);
+}
+const SIGHT_KEEP: u32 = 0x80000000u;   // light_lists.wgsl `used`
 // the record of the block of entry e that holds p; -1: p is outside its window
 fn block_of(e: i32, p: vec3f) -> i32 {
   let c = vec3i(floor((p - lvx.d[e].xyz) / lvx.c[e].x));

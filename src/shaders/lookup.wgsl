@@ -528,10 +528,14 @@ fn direct_light(p: vec3f, n: vec3f, lift: f32) -> vec3f { g_lm = light_map(p); r
 // a part disjoint from it (the march sees hz minus its share; the same quotient). Where the receiver is smaller than
 // its plane (a box's face below its top edge) the march sees less of it than hz and the quotient is capped at 1.
 var<private> g_dark: bool;   // hit_shade.wgsl: no direct light at this hit (the setting `skip`)
-// of the lights past the slots: what came through, and what would come unshadowed (luminance)
-var<private> g_rest: vec2f;
+// of the lights past the slots (luminance): what came through, what would come unshadowed but for those that no probe of the
+// block sees, and with them
+var<private> g_rest: vec3f;
+fn rest_add(id: u32, x: f32, sh: f32) {
+  g_rest += x * vec3f(sh, select(1., 0., id >= REST_UNSEEN && sh <= 0.), 1.); if (sh > 0.) { rest_seen(id & 0xffffu); }
+}
 fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
-  g_rest = vec2f(0.);
+  g_rest = vec3f(0.);
   if (frame.direct == 0u || g_dark || mask == 0u) { return vec3f(0.); }
   var E = vec3f(0.); let ro = p + n * lift;
   if (g_vis_rec) { g_vis = array<f32, S_SLOTS + 1u>(); }
@@ -549,9 +553,9 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       var found = false;
       loop {
         if (todo != 0u) { slot = firstTrailingBit(todo); todo &= todo - 1u; id = slot_id(slot); }
-        else if (ri < rn) { slot = REST; id = rest_id(ri) & 0xffffu; ri++; }
+        else if (ri < rn) { slot = REST; id = rest_id(ri); ri++; }
         else { break; }
-        let Q = light_at(id);
+        let Q = light_at(id & 0xffffu);
         // (past its range a light gives nothing)
         s = select(light_window(Q, length(light_mid(Q) - p)), 1., g_vis_all); if (s <= 0.) { continue; }
         if (Q.kind == LIGHT_SUN) {
@@ -587,7 +591,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
           g_sh_static = (g_vis_stat & bt) != 0u; g_sh_dyn = (g_vis_dyn & bt) != 0u; found = true; break;
         }
         E += K * (s * sh);
-        if (slot == REST) { g_rest += s * light_lum(K) * vec2f(sh, 1.); if (sh > 0.) { rest_seen(id); } }
+        if (slot == REST) { rest_add(id, s * light_lum(K), sh); }
         else if (g_vis_rec) { g_vis[slot] = sh; }
       }
       if (!found) { break; }
@@ -626,7 +630,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       if (!g_vis_all) { sh = min(sh / hz, 1.); }
       if (mw < 1.) { sh = mix(factor(g_vis_in, slot), sh, mw); }
       E += K * (s * sh);
-      if (slot == REST) { g_rest += s * light_lum(K) * vec2f(sh, 1.); if (sh > 0.) { rest_seen(id); } }
+      if (slot == REST) { rest_add(id, s * light_lum(K), sh); }
       else if (g_vis_rec) { g_vis[slot] = sh; }
       j = -2;
     }

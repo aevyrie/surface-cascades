@@ -1660,7 +1660,8 @@ fn dl_known(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32) -> DlKnow
     else { todo |= b; }
     if ((todo & b) == 0u && !mean) { E += L.K * (L.s * min(factor(g_dl_f, i) / share, 1.)); }
   }
-  return DlKnown(known, todo, mean, E);
+  // (and of those in the dark all over the block, that they are)
+  return DlKnown(known | (g_need[g_lm.at + REC_FULL] & ~g_lm.on), todo, mean, E);
 }
 fn dl_rays(px: vec2u, p: vec3f, n: vec3f, lights: u32) {
   let lift = px_lift(); let ro = p + n * lift; let tk = tile_at(px); let proved = dl_proved(tk, ro);
@@ -1800,7 +1801,7 @@ fn dl_sum_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id)
   // marched ones, 2 gives it to the others; then, on the grid, 3 the irradiance
   g_lm = light_map(hit.p); let ro = hit.p + hit.n * px_lift(); var reach = 0u; var s = vec2f(0.); var E = vec3f(0.);
   for (var turn = select(3u, 0u, mean); turn < select(3u, 4u, light); turn++) {
-    var m = h.w; if (turn == 0u) { m = dl_slots(); } if (turn == 3u) { m &= done; }
+    var m = dl_slots(); if (turn > 0u) { m &= h.w; } if (turn == 3u) { m &= done; }
     for (; m != 0u; m &= m - 1u) {
       let i = firstTrailingBit(m); let L = dl_lit(i, hit.p, hit.n, ro); if (turn == 0u) { reach |= dl_reach(i, L); continue; }
       let share = plane_share(px_lift(), L.tmax, hit.n, L.l, L.tan_a); let f = min(factor(g_dl_f, i) / share, 1.);
@@ -1861,7 +1862,9 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
       hi[k] = max(hi[k], select(vec4f(0.), x, on)); lo[k] = min(lo[k], select(vec4f(1.), x, on));
     }
   }
-  let any_m = m.x | m.y | m.z | m.w;
+  var any_m = m.x | m.y | m.z | m.w; var seen = 0u;   // (but those in the dark here)
+  for (var k = 0u; k < S_WORDS; k++) { seen |= dot(select(vec4u(0u), vec4u(1u, 2u, 4u, 8u), hi[k] > vec4f(0.)), vec4u(1u)) << (4u * k); }
+  any_m &= seen | g_lm.on;
   // do the own corners lie on different surfaces? is the light the same all over the cell?
   var n0 = vec4f(0.); var p0 = vec3f(0.); var crease = false; var on = 0u; var bend = 1.; var e0 = 1e9; var e1 = 0.;
   for (var j = 0u; j < 4u; j++) {

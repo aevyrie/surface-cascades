@@ -6,7 +6,9 @@ struct BlockU {
   n: vec4u,                 // entries in this dispatch (0: the world's record), their blocks, first word of the lists' memory, its words
   e: array<vec4u, 15>,      // per entry: itself, its first block in the dispatch
 }
-// [0] words of the lists' memory taken, past the world's own n_lights(). From word 4 on, where the scene has more lights
+// [0] words of the lists' memory taken, past the world's own n_lights(). From word 4 on a word per record, for light_sight.wgsl:
+// SIGHT_KEEP where its lights all stay (the world's, one with a coarser block's record, one that a moving object
+// touches: its surfaces are no probe's), else 0. Then, where the scene has more lights
 // than slots, which lights each block's probes have seen since it came into its window (light_vis.wgsl rest_seen): per
 // block a word for which place of the world it is, then a bit per light, kept in place as the window moves (modulo its
 // blocks). A light unseen so far comes after all others in the order for the slots. That says nothing for sure (no
@@ -37,12 +39,21 @@ fn seen_at(e: i32, b: vec3i) -> u32 {
   let B = block_dims(e); let n = 1u + (n_lights() + 31u) / 32u;
   let w = (vec3i(round((lvx.d[e].xyz - lvl.bmin.xyz) / lvx.c[e].x)) - block_org(e)) / BLOCK + b; let m = ((w % B) + B) % B;
   let g = u32((lvx.o[e].w - lvx.st.w) / REC_WORDS - 1 + m.x + B.x * (m.y + B.y * m.z));
-  let L = 4u + g * n; let u = vec3u(w & vec3i(1023)); let key = u.x | (u.y << 10u) | (u.z << 20u) | 0x40000000u;
+  let L = 5u + n_blocks() + g * n; let u = vec3u(w & vec3i(1023)); let key = u.x | (u.y << 10u) | (u.z << 20u) | 0x40000000u;
   if (atomicLoad(&used[L]) != key) { atomicStore(&used[L], key); for (var i = 1u; i < n; i++) { atomicStore(&used[L + i], 0u); } }
   return L;
 }
 fn unseen(L: u32, l: u32, Q: Light) -> bool {
   return L != 0u && !Q.moving && ((atomicLoad(&used[L + 1u + l / 32u]) >> (l & 31u)) & 1u) == 0u;
+}
+// whether a moving object's bounding sphere reaches the box about c with half side h
+fn mover_near(c: vec3f, h: f32) -> bool {
+  if (frame.static_lights.z != 0u) { return true; }   // (something moves that su.mv doesn't list)
+  for (var i = 0u; i < min(su.mv_n.y, 32u); i++) {
+    let S = su.mv[5u * i + 3u]; if (S.w < 0.) { continue; }
+    let d = max(abs(S.xyz - c) - h, vec3f(0.)); let r = S.w + .05; if (dot(d, d) < r * r) { return true; }
+  }
+  return false;
 }
 fn sig_mix(x: u32) -> u32 { var h = x * 0x9E3779B1u; h = (h ^ (h >> 15u)) * 0x85EBCA77u; return h ^ (h >> 13u); }
 // The i-th of the lights to test: g_lm's slots, then its list; for the world's record every light. NO_LIGHT: an empty slot
@@ -72,6 +83,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     if (up >= 0) { let r = .49 * f32(BLOCK) * s; let a = block_of(up, c - r); if (a >= 0 && a == block_of(up, c + r)) { par = a; } }
     g_lm = map_at(par);
   }
+  let sight = 4u + u32((at - lvx.st.w) / REC_WORDS);
+  atomicStore(&used[sight], select(0u, SIGHT_KEEP, world || mover_near(c, h)));
   let n_from = select(S_SLOTS + g_lm.n, n_lights(), world);
 
   // the strongest, at most S_SLOTS: each its number, and 1 << 16 if it moves
@@ -86,24 +99,25 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     if (x > w[k] || (x == w[k] && l < (id[k] & 0xffffu))) { id[k] = v; w[k] = x; }
   }
   // the others' list
-  let more = got - n; var list = bu.n.z;
+  let more = got - n; var list = bu.n.z; var n_seen = 0u;   // (those in sight first)
   if (more > 0u) {
     if (!world) {
       let o = n_lights() + atomicAdd(&used[0], more);
       if (o + more > bu.n.w) {
-        for (var i = 0; i < REC_WORDS; i++) { g_need[at + i] = g_need[g_lm.at + i]; }
-        return;
+        for (var i = 0; i < REC_WORDS; i++) { if (i != REC_READ) { g_need[at + i] = g_need[g_lm.at + i]; } }
+        atomicStore(&used[sight], SIGHT_KEEP); return;
       }
       list += o;
     }
-    var o = list;
+    var o = list; var z = list + more;
     for (var i = 0u; i < n_from; i++) {
       let l = nth(i, world); if (l == NO_LIGHT) { continue; }
       var has = false; for (var j = 0u; j < n; j++) { if ((id[j] & 0xffffu) == l) { has = true; } }
-      if (has || o >= list + more) { continue; }
+      if (has || o >= z) { continue; }
       let Q = light_at(l); if (Q.kind == LIGHT_NONE || (!world && !reaches(Q, c, h))) { continue; }
-      g_need[o] = l | select(0u, REST_UNSEEN, unseen(L, l, Q)); o++;
+      if (unseen(L, l, Q)) { z--; g_need[z] = l | REST_UNSEEN; } else { g_need[o] = l; o++; }
     }
+    n_seen = o - list;
   }
   // the slots: each light's own (its number % S_SLOTS), the stronger of those that share it; then the others take free ones
   var own = array<u32, S_SLOTS>();   // the light in it: its place in id, plus 1
@@ -134,4 +148,5 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   }
   if (odd && sig == 0u) { sig = 1u; }
   g_need[at] = on; g_need[at + 1] = sig; g_need[at + 2] = list; g_need[at + 3] = more; g_need[at + 4] = moving; g_need[at + 5] = L;
+  g_need[at + REC_FULL] = on; g_need[at + REC_SEEN] = n_seen;
 }

@@ -827,6 +827,13 @@ through a wall, but one that is blocked where another isn't is dimmed with it in
 fades into the shared one as its strength there falls to that of the strongest listed light in sight (full from 1.25 times it), so no shadow
 jumps where the next block picks other lights. The lists' memory is fixed; a
 block that finds none left takes the record of the coarser one around it, which has a light too many, never one too few.
+After the probes' shadow factors, and before anything else reads a light, a block's record loses the lights that none of its probes sees
+(`light_sight.wgsl`): hits and pixels there don't evaluate them, and the shadow grid keeps their factor as 0. A probe sees a light where its march through the
+static field alone leaves some of it. What moves only adds shadow, so the word holds whatever moves, and nothing is carried over: each frame
+builds the records whole and asks the probes' current factors again. The lights past the slots go by whether a march ever found them in sight. In doubt a light stays: one that
+moves, one that a probe of the block hasn't tested since the lights last changed (every probe of a block that is read gets tested, read itself or not), all of a block
+without probes, and all of one that a moving object touches, whose surfaces the block's probes don't stand for. The probes of the cells next to the block count
+too, as its edge reads them.
 A light takes the slot of its number modulo their count unless a stronger one has it, so neighbouring blocks mostly agree. Where they don't, a
 record's signature differs, and a reader takes from a probe, a corner of the shadow grid or a tile's proof only the slots
 that stand for the same light there; a light whose factor it can't get that way is marched. A probe whose block gives a slot to
