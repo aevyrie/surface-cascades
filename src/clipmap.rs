@@ -651,9 +651,9 @@ impl FieldGpu {
     }
 
     /// This frame's static bricks and the movers' (before the solver).
-    pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
+    pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         let Some(clip) = self.clip.as_mut() else { return };
-        clip.fill.encode(enc, timer, &clip.dense_tex);
+        clip.fill.encode(device, queue, enc, timer, &clip.dense_tex);
         let Some(g1) = clip.g1.as_ref() else { return };
         if let (Some(mb), Some(pipe)) = (clip.movers.as_mut().filter(|m| !m.jobs.is_empty()), clip.mv_pipe.get()) {
             serial_barrier(enc);

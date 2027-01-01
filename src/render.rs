@@ -488,7 +488,7 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, queue: Res<RenderQueue
             let enc = ctx.command_encoder();
             gi.timer.frame_begin(enc, false);
             gi.uploads.flush(device.wgpu_device(), &queue, enc);
-            gi.solver.fields.encode(enc, &mut gi.timer);
+            gi.solver.fields.encode(device.wgpu_device(), &queue, enc, &mut gi.timer);
             #[cfg(target_arch = "wasm32")]
             if gi.have_image {
                 gi.view.encode_start(enc, &mut gi.timer, &gi.solver);
@@ -506,7 +506,7 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, queue: Res<RenderQueue
     let enc = ctx.command_encoder();
     gi.timer.frame_begin(enc, gi.frame.timed);
     gi.uploads.flush(device.wgpu_device(), &queue, enc);
-    gi.solver.fields.encode(enc, &mut gi.timer);
+    gi.solver.fields.encode(device.wgpu_device(), &queue, enc, &mut gi.timer);
     gi.solver.encode_lights(enc, &mut gi.timer);
     if !gi.frame.freeze {
         gi.solver.encode_place(enc, &mut gi.timer);

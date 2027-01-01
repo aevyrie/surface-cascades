@@ -294,14 +294,22 @@ fn reset_slots(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroup
   for (var j = 0u; j < pu.work.z; j++) { pl_work[pu.work.y + u32(g) * pu.work.z + j] = 0u; }
   pl_work[pu.work.x + u32(g)] = 0u;
   let A = lvx.a[a.e]; let r2 = A.x * A.x; let t0 = A.y + (g - A.z) * r2;
-  for (var t = t0; t < t0 + r2; t++) { pl_rad[t].y &= 0xffffu; }
-  let row = light_row(a.e, a.c);
+  let row = light_row(a.e, a.c); var sum = vec3f(0.); var d = vec3f(0.); var buried = false;
+  if (row >= 0) {
+    let L = bitcast<vec4u>(pl_boxes[row]); buried = (L.z >> 24u) != 0u;
+    if (!buried) {
+      sum = vec3f(vec3u(L.y, L.y >> 9u, L.y >> 18u) & vec3u(511u)) * exp2(f32(L.y >> 27u) - 24.);
+      let z = bitcast<vec3i>(vec3u(L.z << 24u, L.z << 16u, L.z << 8u)); d = vec3f(z >> vec3u(24u)) / 127.;
+    }
+  }
+  // the radiance whose cosine irradiance is E below (none without start light), no seam codes: nothing of the slot's former probe
+  for (var t = 0; t < r2; t++) {
+    let w = oct_texel((vec2f(vec2i(t % A.x, t / A.x)) + .5) / f32(A.x) * 2. - 1.).xyz;
+    pl_rad[t0 + t] = rad_pack(vec4f(sum * max(1. + 1.5 * dot(d, w), 0.) / (4. * PI), 0.));
+  }
   for (var j = 0; j < 5; j++) { pl_irr[5 * g + j] = vec4u(0u); }
   if (row < 0) { pl_irr[5 * g].w = bitcast<u32>(2.); return; }
-  let L = bitcast<vec4u>(pl_boxes[row]);
-  if ((L.z >> 24u) != 0u) { pl_irr[5 * g].w = bitcast<u32>(1.); return; }   // buried
-  let sum = vec3f(vec3u(L.y, L.y >> 9u, L.y >> 18u) & vec3u(511u)) * exp2(f32(L.y >> 27u) - 24.);
-  let z = bitcast<vec3i>(vec3u(L.z << 24u, L.z << 16u, L.z << 8u)); let d = vec3f(z >> vec3u(24u)) / 127.;
+  if (buried) { pl_irr[5 * g].w = bitcast<u32>(1.); return; }
   let E = max(.25 * sum * (1. + dot(d, pl_pn[pu.n.w + u32(g)].xyz)), vec3f(0.));
   pl_irr[5 * g] = pd_pack(E, E, 0u); pl_irr[5 * g + 1] = pd_pack(sum, sum, 0u);
   for (var j = 0; j < 3; j++) { let m = sum * d[j]; pl_irr[5 * g + 2 + j] = pd_pack(m, m, pack2x16float(vec2f(E[j]))); }

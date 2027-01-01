@@ -2,7 +2,9 @@
 //! camera (clipmap.rs) and hands over the boxes of bricks that entered; the GPU measures the static instances' distance
 //! there (a tree over their boxes, uploaded once), gives the brick pool's slots to the bricks near a surface by rank,
 //! and composites those that got one. It happens in the frame the windows move, before any pass that reads the field, so
-//! what enters is there at once. Where the slots don't
+//! what enters is there at once. Each level's window is a run of its own, the coarsest first, and where several levels
+//! have bricks to fill each run is a submission of its own: a slow GPU's driver takes back a GPU that one piece of work
+//! holds too long, and what one level's window holds bounds a piece. Where the slots don't
 //! hold every brick, the coarsest level's and the nearest have them, and the coarser levels answer for the others.
 
 use crate::clipmap::{pool_format, CAP, DENSE, MAXL, NB};
@@ -91,7 +93,9 @@ pub struct Targets<'a> {
 const PASSES: [&str; 10] = ["enter", "pages", "page_args", "rank_slots", "rank_bricks", "cut_ranks", "evict", "give", "job_args", "composite"];
 
 pub struct ClipFill {
+    /// a `FillU` per run, `stride` bytes apart
     u: wgpu::Buffer,
+    stride: u64,
     uni: FillU,
     st: wgpu::Buffer,
     args: wgpu::Buffer,
@@ -109,7 +113,8 @@ pub struct ClipFill {
     start: Vec<Entered>,
     /// what entered and was not handed over yet, in groups of 4³ bricks; whether `encode` ran since it was
     entered: Vec<Entered>,
-    groups: u32,
+    /// per run its workgroups over the bricks that entered
+    runs_of: Vec<u32>,
     ran: AtomicBool,
     /// whether this frame runs, and whether every window is filled
     runs: bool,
@@ -126,7 +131,14 @@ impl ClipFill {
         uni.n = [levels as u32, slots, slots, 0];
         uni.at = [HEAD, owner, free, list];
         uni.at2 = [groups, 0, items, tree.len() as u32];
-        let u = uniform_init(device, "clip fill", &uni);
+        let size = std::mem::size_of::<FillU>() as u64;
+        let stride = size.next_multiple_of(device.limits().min_uniform_buffer_offset_alignment as u64);
+        let u = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("clip fill"),
+            size: stride * levels as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let st = storage_zeroed(device, "clip slots", (list + groups) as u64 * 4);
         // (a move takes at most three boxes in a level's window)
         tree.resize(tree.len() + 2 * 3 * levels, [0.0; 4]);
@@ -148,7 +160,9 @@ impl ClipFill {
             count: None,
         };
         let l0 = layout(device, "clip fill g0", &[sampler_entry(7), uniform_entry(15), tex3d_entry(16, wgpu::TextureSampleType::Float { filterable: true }), storage_entry(17, true)]);
-        let mut e1 = vec![uniform_entry(0), storage_entry(1, false), storage_entry(2, true), storage_entry(3, false)];
+        let mut own = uniform_entry(0);
+        own.ty = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: None };
+        let mut e1 = vec![own, storage_entry(1, false), storage_entry(2, true), storage_entry(3, false)];
         if t.corners.is_some() {
             e1.extend([storage_entry(5, true), out(6, crate::clipmap::REC_FORMAT, wgpu::TextureViewDimension::D2)]);
         }
@@ -162,7 +176,7 @@ impl ClipFill {
         };
         let view = wgpu::BindingResource::TextureView;
         let g0 = bind("clip fill g0", &l0, vec![(7, wgpu::BindingResource::Sampler(t.samp)), (15, t.fields_u.as_entire_binding()), (16, view(t.field_pool)), (17, t.field_data.as_entire_binding())]);
-        let mut r1 = vec![(0, u.as_entire_binding()), (1, st.as_entire_binding()), (2, tree.as_entire_binding()), (3, pg.as_entire_binding())];
+        let mut r1 = vec![(0, wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &u, offset: 0, size: std::num::NonZeroU64::new(size) })), (1, st.as_entire_binding()), (2, tree.as_entire_binding()), (3, pg.as_entire_binding())];
         if let Some((faces, recs)) = t.corners {
             r1.extend([(5, faces.as_entire_binding()), (6, view(recs))]);
         }
@@ -180,7 +194,7 @@ impl ClipFill {
             })
             .collect();
         let start: Vec<_> = (0..levels).map(|li| Entered { li, lo: IVec3::ZERO, n: IVec3::splat(NB) }).collect();
-        Self { u, uni, st, args, tree, dense, g0, g1, g2, pipes, slots, start, entered: vec![], groups: 0, ran: AtomicBool::new(false), runs: false, settled: false }
+        Self { u, stride, uni, st, args, tree, dense, g0, g1, g2, pipes, slots, start, entered: vec![], runs_of: vec![], ran: AtomicBool::new(false), runs: false, settled: false }
     }
 
     /// Whether the windows may move: what entered before is filled, and the passes that fill are there.
@@ -216,68 +230,78 @@ impl ClipFill {
         if !self.runs {
             return;
         }
-        let mut at = 0;
-        let rows: Vec<[i32; 4]> = self
-            .entered
-            .iter()
-            .flat_map(|b| {
-                let first = at;
-                at += ((b.n + 3) / 4).element_product();
-                [b.lo.extend(b.li as i32).to_array(), b.n.extend(first).to_array()]
-            })
-            .collect();
-        self.groups = at as u32;
+        // (the coarsest first; a run's boxes lie together, and count their workgroups from its first)
+        self.entered.sort_by_key(|b| std::cmp::Reverse(b.li));
         for (l, &(h, o)) in lv.iter().enumerate() {
             self.uni.lv[l] = [h, CAP * h, 0.0, 0.0];
             self.uni.o[l] = o.extend(0).to_array();
         }
         self.uni.eye = eye.extend(recap as u32 as f32).to_array();
         self.uni.n[2] = cap;
-        self.uni.n[3] = self.entered.len() as u32;
-        queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
+        let base = self.uni.at2[3];
+        let (mut rows, mut data) = (Vec::<[i32; 4]>::new(), vec![]);
+        self.runs_of.clear();
+        let runs: Vec<&[Entered]> = if self.entered.is_empty() { vec![&[]] } else { self.entered.chunk_by(|a, b| a.li == b.li).collect() };
+        for run in runs {
+            let mut uni = self.uni;
+            uni.n[3] = run.len() as u32;
+            uni.at2[3] = base + rows.len() as u32;
+            let mut at = 0;
+            for b in run {
+                rows.extend([b.lo.extend(b.li as i32).to_array(), b.n.extend(at).to_array()]);
+                at += ((b.n + 3) / 4).element_product();
+            }
+            data.resize(self.runs_of.len() * self.stride as usize, 0u8);
+            data.extend_from_slice(bytemuck::bytes_of(&uni));
+            self.runs_of.push(at as u32);
+        }
+        queue.write_buffer(&self.u, 0, &data);
         if !rows.is_empty() {
-            queue.write_buffer(&self.tree, 16 * self.uni.at2[3] as u64, bytemuck::cast_slice(&rows));
+            queue.write_buffer(&self.tree, 16 * base as u64, bytemuck::cast_slice(&rows));
         }
     }
 
     /// Before every pass that reads the field. `tex`: the dense samples' texture.
-    pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, tex: &wgpu::Texture) {
+    pub fn encode(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, tex: &wgpu::Texture) {
         let Some(pipes) = self.pipes.iter().map(|p| p.get()).collect::<Option<Vec<_>>>().filter(|_| self.runs) else { return };
-        enc.clear_buffer(&self.st, 0, Some(HEAD as u64 * 4));
-        serial_barrier(enc);
-        let enter = !self.entered.is_empty();
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sdf bricks"), timestamp_writes: timer.writes("sdf bricks") });
-            pass.set_bind_group(0, &self.g0, &[]);
-            pass.set_bind_group(1, &self.g1, &[]);
-            let over = |n: u32| (n.min(MAX_GROUPS), n.div_ceil(MAX_GROUPS));
-            for (k, name) in PASSES.iter().enumerate() {
-                if *name == "enter" && !enter {
-                    continue;
-                }
-                pass.set_pipeline(&pipes[k]);
-                match *name {
-                    "enter" => {
-                        let (x, y) = over(self.groups);
-                        pass.dispatch_workgroups(x, y, 1);
+        for (k, &groups) in self.runs_of.iter().enumerate() {
+            enc.clear_buffer(&self.st, 0, Some(HEAD as u64 * 4));
+            serial_barrier(enc);
+            let enter = groups > 0;
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sdf bricks"), timestamp_writes: timer.writes("sdf bricks") });
+                pass.set_bind_group(0, &self.g0, &[]);
+                pass.set_bind_group(1, &self.g1, &[(k as u64 * self.stride) as u32]);
+                let over = |n: u32| (n.min(MAX_GROUPS), n.div_ceil(MAX_GROUPS));
+                for (pipe, name) in pipes.iter().zip(PASSES) {
+                    if name == "enter" && !enter {
+                        continue;
                     }
-                    "pages" => pass.dispatch_workgroups(self.uni.at2[0].div_ceil(64), 1, 1),
-                    "page_args" | "job_args" => {
-                        pass.set_bind_group(2, &self.g2, &[]);
-                        pass.dispatch_workgroups(1, 1, 1);
-                        pass.set_bind_group(2, None, &[]);
+                    pass.set_pipeline(pipe);
+                    match name {
+                        "enter" => {
+                            let (x, y) = over(groups);
+                            pass.dispatch_workgroups(x, y, 1);
+                        }
+                        "pages" => pass.dispatch_workgroups(self.uni.at2[0].div_ceil(64), 1, 1),
+                        "page_args" | "job_args" => {
+                            pass.set_bind_group(2, &self.g2, &[]);
+                            pass.dispatch_workgroups(1, 1, 1);
+                            pass.set_bind_group(2, None, &[]);
+                        }
+                        "rank_slots" | "evict" => pass.dispatch_workgroups_indirect(&self.args, 32),
+                        "rank_bricks" | "give" => pass.dispatch_workgroups_indirect(&self.args, 0),
+                        "cut_ranks" => pass.dispatch_workgroups(1, 1, 1),
+                        _ => pass.dispatch_workgroups_indirect(&self.args, 16),
                     }
-                    "rank_slots" | "evict" => pass.dispatch_workgroups_indirect(&self.args, 32),
-                    "rank_bricks" | "give" => pass.dispatch_workgroups_indirect(&self.args, 0),
-                    "cut_ranks" => pass.dispatch_workgroups(1, 1, 1),
-                    _ => pass.dispatch_workgroups_indirect(&self.args, 16),
                 }
+            }
+            if self.runs_of.len() > 1 {
+                queue.submit([std::mem::replace(enc, device.create_command_encoder(&Default::default())).finish()]);
             }
         }
-        if enter {
-            for b in &self.entered {
-                self.copy_dense(enc, tex, b);
-            }
+        for b in &self.entered {
+            self.copy_dense(enc, tex, b);
         }
         self.ran.store(true, Ordering::Relaxed);
     }
