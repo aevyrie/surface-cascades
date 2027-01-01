@@ -133,23 +133,17 @@ share it reflects (`hit_albedo`). The table of materials holds the coat in the s
 
 ## Probes and cascades
 
-Level i has probes snapped to surfaces on a grid of spacing sᵢ = s₀·2ⁱ (`snapper.rs`), offset along the normal (2 cm,
+Level i has probes snapped to surfaces on a grid of spacing sᵢ = s₀·2ⁱ (`place.wgsl`), offset along the normal (2 cm,
 or half the free space along the normal where less: in the crevice where an object touches a surface the probe sits
 between the two): one
 per grid cell whose centre lies in empty space at most sᵢ from a surface (every column of cells along the axis
-nearest the surface normal has one). A cell's surface point is the scene's mesh point nearest its centre among
-faces that bound the field's free space (the field clears 2 mm, the traces' hit tolerance, somewhere within half a
-level-0 spacing in front: not a face between touching solids, such as a floor running under a wall, but a face in
-the crevice where an object rests on it, from where the crevice is a few millimetres wide) and no farther from the centre than the field's distance to its surface plus
-that half spacing; of faces equally near, as at an edge they share, the one the centre lies in front of or behind. Its
-normal is the mesh's there, as the G-buffer has it (vertex normals interpolated, else the face's), toward that free
-space, and the probe sits where the field's free space begins in front of the point, plus the offset. The field's
-own gradient is not used for them: at voxel size h the field rounds a concave edge (a wall meeting the floor) into a
-fillet about a voxel wide, whose gradient turns between the two faces, and projecting onto it slides centres near the
-edge into the corner, so probes along every such edge, at every level, would face partly into the other surface.
-Scenes without triangles (analytic, whose field is exact) project the centre onto the field along its gradient, as
-does a cell whose face point has no free space of the field in front of it (a centre nearest a concave edge itself);
-its normal is the mesh's at the point nearest the probe. Where a surface meets another in a concave corner (an object
+nearest the surface normal has one). A cell's surface point is found in the static field as sampled
+(`place.wgsl` `near_surface`): down its slope from the centre. That ends on no surface where the distance has no slope: in the
+middle of a slab, or between the bars of a railing finer than the field's voxels, which the field holds as a dip that reaches no
+surface. Then it is the nearest surface along the axes from the centre, so that a floor beside a railing has its probes. The
+normal is the field's slope there, from points far less than a voxel apart: wider ones would span a concave edge (a wall
+meeting the floor) and mix its two faces. The probe sits where the field's free space begins in front of the point, plus the
+offset. Where a surface meets another in a concave corner (an object
 resting on a floor), that column's empty cell is nearer the other surface; the column's cell on the solid side, within sᵢ of the
 surface, then takes the probe, when the empty cell one step along its normal holds none facing the same way (within
 60°). Only the column's solid cell nearest the surface does: one whose next cell along the normal lies no farther
