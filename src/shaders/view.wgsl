@@ -1615,24 +1615,30 @@ fn dl_known(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32) -> DlKnow
   }
   var f = Words(); g_pf_ok = false; var moves = false;
   if ((wk | part) != 0u || g_lm.n > 0u) { moves = px_moves(px, p); if (!moves || g_lm.n > 0u) { f = dl_probes(p, n, ro); } }
-  let pf = g_pf_ok && !moves; let fr = dl_rest(f);
+  let pf = g_pf_ok && !moves; let fr = select(-1., dl_rest(f), g_pf_ok && (g_pf_odd & REST_BIT) == 0u);   // (-1: not known)
   // (one whose slot is another light's at a probe is marched whole)
   if (pf) { wk &= ~g_pf_odd; for (var m = part & g_pf_odd; m != 0u; m &= m - 1u) { g_dl_w[firstTrailingBit(m)] = 1.; } }
   if (!pf) { wk = 0u; if (part != 0u) { dl_whole(all, out); } }
-  let mean = !pf && part != 0u; var todo = 0u; var E = vec3f(0.);
+  // the lights past the slots, with their shared factor; first: what the strongest of them would give unshadowed. Which lights
+  // those are changes from a block to the next, and no shadow may jump there: a light's own factors count by fade(its strength), which
+  // falls to 0 there, and the shared one makes up the rest
+  var rest = vec3f(0.); var first = 0.;
+  for (var i = 0u; i < g_lm.n; i++) {
+    if (fr < 0.) { break; }
+    let L = lit_light(rest_light(i), p, n, ro); if (L.s > 0.) { rest += L.K * (L.s * fr); first = max(first, dl_lum(L)); }
+  }
+  let mean = !pf && part != 0u; var todo = 0u; var E = rest;
   for (var m = known; m != 0u; m &= m - 1u) {
     let i = firstTrailingBit(m); let b = 1u << i; let Q = slot_light(i); let L = lit_light(Q, p, n, ro); let share = plane_share(lift, L.tmax, n, L.l, L.tan_a);
-    let w = select(g_dl_w[i], 0., (wk & b) != 0u);
-    if (pf && w < 1.) { dl_put(i, (1. - w) * factor(f, i) * share); }
+    var w = select(g_dl_w[i], 0., (wk & b) != 0u); var o = 0.;   // o: the probes' share of its factor
+    if (pf && w < 1.) { o = (1. - w) * factor(f, i); }
+    if (first > 0. && !mean) { let s = smoothstep(first, DL_FADE * first, g_dl_lum[i]); w = round(63. * w * s) / 63.; o = mix(fr, o, s); g_dl_w[i] = w; }
+    if (o > 0.) { dl_put(i, o * share); }
     // clear for the tile, or up to the ray's end: a march would take its first sample past it
     if (w == 0. || (open & b) == 0u) {}
     else if ((tm.x & b) != 0u || (VSKIP & select(2u, 1u, Q.kind == LIGHT_SUN)) != 0u || ((same & b) != 0u && dl_clear(dl_skip(tk, i), L.tmax))) { dl_put(i, w * share); }
     else { todo |= b; }
     if ((todo & b) == 0u && !mean) { E += L.K * (L.s * min(factor(g_dl_f, i) / share, 1.)); }
-  }
-  for (var i = 0u; i < g_lm.n; i++) {
-    if (fr <= 0.) { break; }
-    let L = lit_light(rest_light(i), p, n, ro); if (L.s > 0.) { E += L.K * (L.s * fr); }
   }
   return DlKnown(known, todo, mean, E);
 }
