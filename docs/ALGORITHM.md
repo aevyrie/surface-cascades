@@ -750,8 +750,7 @@ detail. The sample pattern is the same in every frame.
 **Shot balls** (`orb.rs`, `orb.wgsl`): a glowing ball shot from the camera falls, bounces off the scene's static
 distance field and is gone after 5 s; up to four fly at once, and another shot takes the place of the oldest. Their
 colours take turns, all of the same luminance. Each is one more sphere light of the frame, lit and shadowed as the
-others: in a free slot, or, where all are taken, for its whole flight in that of the light that gives least at the eye
-when it is shot (which gives no direct light meanwhile). A pass draws the balls over the view pass's samples where the
+others, in the place the table of lights keeps for it its whole flight. A pass draws the balls over the view pass's samples where the
 G-buffer has nothing in front of them, and writes their motion. Reflections don't show them, they throw no shadow and
 they pass through each other and through moving objects.
 
@@ -866,10 +865,28 @@ the light shines one way and a free sheet both. A hit's material tells whether i
 has to qualify. Where there are more than fit, the materials with the brightest rectangle (radiance times area) go first, and one whose
 rectangles don't all fit is left out for the next. Those left out light the scene as every other glowing surface does (Small
 glowing solids, below, or by the rays that meet them, with the blur and the loss of a small bright source that the cascades have, E2).
-A scene has up to 12 rectangles; each light has a slot (spheres 0-7, the
-sun 8, rectangles 9 on) in the shadow masks and factors. The buffers hold every slot, but a pass's own per-light
-arrays hold only the scene's (its rect lights rounded up to 4, compiled in) and its loops stop at them, so a scene
-pays only for the rectangles it has.
+Untagged rectangles make at most 12 lights; tagged ones and spheres as many as the scene has.
+
+**Which lights reach a place** (`light_map.wgsl`, `light_lists.wgsl`, `lights.rs`). All lights lie in one table: the sun,
+the spheres, the rectangles, then four places for shot balls. A light keeps its number in it. Each has a range, as in Bevy: a
+property of the light, past which it gives nothing, and toward which its light fades by Bevy's window (1 - (d / range)⁴)².
+The scene file may give it (extras {"range": metres}); a light without one gets, once, when it is made, the distance at
+which its full power gives a surface facing it an irradiance of 0.004. Dimming, switching or colouring a light leaves its range as
+it is, and nothing about the camera or its exposure enters.
+Every frame, before the probes are placed, a compute pass lists the lights that reach each block of the world: 4³ cells of each level entry's
+window, aligned to the world. A light reaches a block whose box, half a cell wider each way for the probes that a hit in it reads, lies within its range and, for a
+rectangle, in front of its plane. The coarsest blocks go first and test every light; a finer one tests only those of the coarser block around it. Nothing is kept from the frame
+before. Hits, probes and visible pixels all read the record of the finest block they lie in.
+A block's record gives the lights slots, the bit or byte by which the shadow masks and factors know them: as many as the
+scene has lights, at most 23 (compiled in, so the passes' per-light arrays hold no more). Where more lights reach a
+block, the strongest take the slots and the rest go in a list. Each of those is evaluated on its own, and they share one shadow
+factor, which every probe keeps beside the slots': the share of their light that comes through at the probe, each marched. So none of them shines
+through a wall, but one that is blocked where another isn't is dimmed with it instead of shadowed alone. The lists' memory is fixed; a
+block that finds none left takes the record of the coarser one around it, which has a light too many, never one too few.
+A light takes the slot of its number modulo their count unless a stronger one has it, so neighbouring blocks mostly agree. Where they don't, a
+record's signature differs, and a reader takes from a probe, a corner of the shadow grid or a tile's proof only the slots
+that stand for the same light there; a light whose factor it can't get that way is marched. A probe whose block gives a slot to
+another light forgets the old one's factor and marches the new one's.
 A rectangle's unoccluded irradiance is Lambert's closed form for a polygon clipped to the receiver's hemisphere (each
 edge's θ/sin θ from Hill and Heitz's fit, as the highlights' LTC integral takes it, within 1e-4 of the exact form; a
 rectangle wholly above the horizon, the common case, needs no clip); its
@@ -1039,7 +1056,8 @@ the surface gives off, is still decided at one point (E2). Where no probe there
 faces the hit's way (edges, undersides, small parts), a second pass
 weighs each probe by its trilinear weight alone, among those that see the hit: in front of the hit's surface plane,
 and the hit in front of the probe's, both within a quarter of the stack's base spacing (as the irradiance fallback),
-so never a probe across a wall. A hit on a rigid moving object takes the factors from the object's own probes, the
+so never a probe across a wall. The lights past a block's slots take their shared factor from those of these probes that know it, and where none does the
+hit marches them. A hit on a rigid moving object takes the factors from the object's own probes, the
 same way: the level the object is read at, then its coarser ones for the share that level leaves uncovered, with the weights
 of their irradiance, and where none faces the hit's way the second pass over the same levels: the world's probes sit on the static surfaces, and their shadow says nothing of a
 mover's surface (a sunlit card turning in a dark room lies in the shadow of every probe around it). A mover's probes
