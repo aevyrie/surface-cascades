@@ -1854,7 +1854,7 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
     let o = vec2i(j & 3, j >> 2u) - 1; let q = vec2i(c0) + o * i32(s);
     if (any(q < vec2i(0)) || any(vec2f(q) >= frame.res)) { continue; }
     let at = dl_fac_at(vec2u(q)); var h = bitcast<vec4u>(hist[at.y]); if (h.w == 0u) { continue; }
-    h.w &= ~odd_at(gb_point(q));
+    if (n_lights() > S_SLOTS) { h.w &= ~odd_at(gb_point(q)); }
     let f = bitcast<vec4u>(hist[at.x]); let words = array<u32, 6>(f.x, f.y, f.z, f.w, h.x, h.y);
     if (all(o >= vec2i(0)) && all(o < vec2i(2))) { m[o.y * 2 + o.x] = h.w; }
     for (var k = 0u; k < S_WORDS; k++) {

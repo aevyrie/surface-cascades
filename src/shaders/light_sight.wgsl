@@ -8,21 +8,14 @@
 const SIGHT_ANY: u32 = 1u << 30u;    // a probe is in the block
 const SIGHT_REST: u32 = 1u << 29u;   // one hasn't tested the lights past the slots
 
-// whether probe k has light i of g_lm in the dark, or beyond its range; where its slot had another light there, by the one
-// that had this
-fn in_dark(k: i32, i: u32, odd: u32, P: vec3f, rho: f32) -> bool {
-  var s = i;
-  if ((odd & (1u << i)) != 0u) {
-    let id = slot_id(i); let same = g_need[vis_at(k, VIS_SIG)] == 0u; s = REST;
-    for (var j = 0u; j < S_SLOTS; j++) {
-      let x = select((g_need[vis_at(k, VIS_IDS + i32(j >> 1u))] >> (16u * (j & 1u))) & 0xffffu, 0u, same);
-      if ((j ^ x) == id) { s = j; }
-    }
+// the slot that light id had at probe k; REST: none
+fn slot_at(k: i32, id: u32) -> u32 {
+  let same = g_need[vis_at(k, VIS_SIG)] == 0u; var s = REST;
+  for (var j = 0u; j < S_SLOTS; j++) {
+    let x = select((g_need[vis_at(k, VIS_IDS + i32(j >> 1u))] >> (16u * (j & 1u))) & 0xffffu, 0u, same);
+    if ((j ^ x) == id) { s = j; }
   }
-  if (s < S_SLOTS && (g_need[vis_at(k, VIS_SMASK)] & (1u << s)) != 0u) {
-    return ((g_need[vis_at(k, VIS_SFAC + i32(s >> 2u))] >> (8u * (s & 3u))) & 255u) == 0u;
-  }
-  return light_ends(P, rho, slot_light(i));
+  return s;
 }
 // each probe's word, for its block and for those that the cells around its own lie in
 @compute @workgroup_size(64)
@@ -33,6 +26,9 @@ fn look(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let c = clamp(vec3i(floor((P - lvx.d[e].xyz) / s)), vec3i(0), lvx.b[e].xyz - 1); let o = block_org(e); let B = block_dims(e);
   let own = (c + o) / BLOCK; let lo = (max(c - 1, vec3i(0)) + o) / BLOCK; let hi = (min(c + 1, lvx.b[e].xyz - 1) + o) / BLOCK;
   let cur = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u);
+  // the lights by its slots: those it has tested, those of them that it sees
+  var known = 0u; var lit = 0u;
+  if (cur) { var f = Words(); for (var w = 0u; w < S_WORDS; w++) { set_word(&f, w, g_need[vis_at(k, VIS_SFAC + i32(w))]); } known = g_need[vis_at(k, VIS_SMASK)]; lit = lit_slots(f); }
   let read = (!(frame.lod2.x > 0.) || u32(frame.lod2.w) <= VIS_HOLD) || g_need[vis_at(k, 3)] + VIS_HOLD >= F;
   for (var j = 0; j < 8; j++) {
     let a = vec3i(j & 1, (j >> 1u) & 1, j >> 2u); if (any(a > hi - lo)) { continue; }
@@ -43,9 +39,14 @@ fn look(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     g_lm = map_at(at); var v = select(0u, SIGHT_ANY, mine);
     if (!cur) { v |= ALL_SLOTS | SIGHT_REST; }
     else {
-      let odd = odd_probe(k);
-      for (var m = g_lm.on & ~g_lm.moving & ~was; m != 0u; m &= m - 1u) { let i = firstTrailingBit(m); if (!in_dark(k, i, odd, P, 2. * s)) { v |= 1u << i; } }
-      if (mine && g_lm.n > 0u && (g_need[vis_at(k, VIS_SMASK)] & VIS_ASKED) == 0u) { v |= SIGHT_REST; }
+      let ask = g_lm.on & ~g_lm.moving & ~was; let odd = odd_probe(k); v |= ask & known & lit & ~odd;
+      // one without a factor here is past its range, or not tested
+      for (var m = ask & (~known | odd); m != 0u; m &= m - 1u) {
+        let i = firstTrailingBit(m); var j = i; if ((odd & (1u << i)) != 0u) { j = slot_at(k, slot_id(i)); }
+        if (j < S_SLOTS && (known & (1u << j)) != 0u) { v |= ((lit >> j) & 1u) << i; }
+        else if (!light_ends(P, 2. * s, slot_light(i))) { v |= 1u << i; }
+      }
+      if (mine && g_lm.n > 0u && (known & VIS_ASKED) == 0u) { v |= SIGHT_REST; }
     }
     if ((v & ~was) != 0u) { atomicOr(&used[u], v); }
   }

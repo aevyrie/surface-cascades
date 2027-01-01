@@ -103,4 +103,7 @@ fn odd_at(p: vec3f) -> u32 {
   if (n_lights() <= S_SLOTS) { return 0u; }   // (each has its own slot everywhere)
   let at = light_block(p, 0.); return odd_slots(g_need[at + 1], at + REC_IDS);
 }
-fn odd_probe(k: i32) -> u32 { return odd_slots(g_need[vis_at(k, VIS_SIG)], vis_at(k, VIS_IDS)); }
+fn odd_probe(k: i32) -> u32 {
+  if (n_lights() <= S_SLOTS) { return 0u; }
+  return odd_slots(g_need[vis_at(k, VIS_SIG)], vis_at(k, VIS_IDS));
+}
