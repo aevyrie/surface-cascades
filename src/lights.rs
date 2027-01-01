@@ -181,7 +181,11 @@ impl Blocks {
         let slots = crate::scenes::slots(lamps);
         let count: Vec<u32> = dims.iter().map(|d| d.iter().map(|d| ((d + 2 * BLOCK - 2) / BLOCK) as u32).product()).collect();
         let mut end = at + rec_words(slots);
-        let first = count.iter().map(|n| std::mem::replace(&mut end, end + n * rec_words(slots))).collect();
+        let mut first = vec![];
+        for n in &count {
+            first.push(end);
+            end += n * rec_words(slots);
+        }
         // (a list holds what no slot does; a block that finds no room takes the coarser one's)
         let room = if lamps > slots { lamps as u32 + LIST_WORDS * count.iter().sum::<u32>() } else { 0 };
         let mut depth = vec![0; dims.len()];
