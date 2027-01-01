@@ -25,7 +25,7 @@ use bytemuck::{Pod, Zeroable};
 pub const COATS0: &str = "const COATS: bool = false;";
 
 /// The shader prelude every GI pass builds on: common + fields + scene_lib + the scene's WGSL + the SDF provider +
-/// mover_common + light_map + lookup (with the VIS_CACHE decision and the light slots). It depends on
+/// mover_common + blocks + light_map + lookup (with the VIS_CACHE decision and the light slots). It depends on
 /// the scene only through the scene's WGSL, which every glTF scene shares, how many light slots it has, whether it
 /// has clear coats and, in the viewer's passes, whether the pixels' shadow marches read a mover's own field, so scenes
 /// alike in these share their pipelines; what differs between them is data (scene uniforms, Solver::static_lights in the
@@ -92,7 +92,7 @@ impl Prelude {
         self.static_fixed() && std::env::var("SEAM_CACHE").map_or(true, |v| v != "0")
     }
     pub fn text(&self) -> String {
-        let s = [&*src("common.wgsl"), &src("entries.wgsl"), &src("fields.wgsl"), &src("scene_lib.wgsl"), self.scene, &src(self.sdf), &src("mover_common.wgsl"), &src("light_map.wgsl"), &src("lookup.wgsl")].join("\n");
+        let s = [&*src("common.wgsl"), &src("entries.wgsl"), &src("fields.wgsl"), &src("scene_lib.wgsl"), self.scene, &src(self.sdf), &src("mover_common.wgsl"), &src("blocks.wgsl"), &src("light_map.wgsl"), &src("lookup.wgsl")].join("\n");
         let s = s.replace("const MOVERS_IN_CLIP: bool = false;", &format!("const MOVERS_IN_CLIP: bool = {};", self.movers_in_clip));
         let s = s.replace("const SHARP: bool = false;", &format!("const SHARP: bool = {};", self.sharp));
         let s = s.replace(COATS0, &format!("const COATS: bool = {};", self.coats));
@@ -255,7 +255,7 @@ pub fn build_init(scene: &Scene, sdf: SdfProvider, rings: crate::rings::RingSet,
 
 /// Bytes of the storage bindings whose size follows the probe rings' slots and windows (Solver::new): radiance (rgba16f,
 /// r² texels per slot), the near-field tiles (every slot above level 0) and the need stamps with the cell index
-/// and the lights' lists (common.wgsl g_need). Each must fit one storage binding of the device (main.rs sizes the rings to it).
+/// and the lights' lists and the blocks' marks (common.wgsl g_need). Each must fit one storage binding of the device (main.rs sizes the rings to it).
 /// The last holds the lists of that many lights too (lights.rs Blocks).
 pub fn ring_binding_bytes(rings: &crate::rings::RingSet, lights: usize) -> [(&'static str, u64); 3] {
     let slots = crate::scenes::slots(lights);
@@ -269,7 +269,8 @@ pub fn ring_binding_bytes(rings: &crate::rings::RingSet, lights: usize) -> [(&'s
         need += (4 + vis_words(slots) as u64) * n + (crate::schedule::SLICE_WORDS * crate::schedule::run_units(n as u32, r)) as u64;
     }
     need += rings.entries.iter().map(|e| e.cells() as u64).sum::<u64>();
-    need += crate::lights::Blocks::new(&rings.entries.iter().map(|e| e.dims.to_array()).collect::<Vec<_>>(), lights, 0).words() as u64;
+    let dims: Vec<_> = rings.entries.iter().map(|e| e.dims.to_array()).collect();
+    need += crate::lights::Blocks::new(&dims, lights, 0).words() as u64 + crate::blocks::Marks::new(&dims, 0).words as u64;
     [("probe radiance", rad), ("near field", near), ("probe need + cell index", 4 * need)]
 }
 
@@ -321,6 +322,8 @@ pub struct EntriesUniform {
     /// per stack: selection box faces (open faces ±1e9), w = crossfade band
     pub ring_lo: [[f32; 4]; MAXST],
     pub ring_hi: [[f32; 4]; MAXST],
+    /// its blocks', nodes' and tops' first words in `need` (blocks.rs Marks)
+    pub marks: [[i32; 4]; MAXLV],
 }
 
 #[repr(C)]
@@ -776,10 +779,17 @@ impl Solver {
         lu.bmin[3] = (2 * n_total as usize + 3 * init.mesh_mats.len()) as f32;
         lu.bmax[3] = init.lights.len() as f32;
         // behind the cell index the lights' lists (light_map.wgsl): each entry's first record, and the world's
-        let blocks = crate::lights::Blocks::new(&rings.entries.iter().map(|e| e.dims.to_array()).collect::<Vec<_>>(), prelude.lights, need_len as u32 + index_all.len() as u32);
+        let dims: Vec<_> = rings.entries.iter().map(|e| e.dims.to_array()).collect();
+        let blocks = crate::lights::Blocks::new(&dims, prelude.lights, need_len as u32 + index_all.len() as u32);
         lx.st[3] = blocks.at as i32;
         for (e, &b) in blocks.first.iter().enumerate() {
             lx.o[e][3] = b as i32;
+        }
+        // and behind those the blocks' marks (blocks.wgsl)
+        let marks_at = blocks.at + blocks.words();
+        let marks = crate::blocks::Marks::new(&dims, marks_at);
+        for (m, f) in lx.marks.iter_mut().zip(&marks.first) {
+            m[..3].copy_from_slice(f);
         }
         let levels_u = uniform_init(device, "levels", &lu);
         let entries_u = uniform_init(device, "level entries", &lx);
@@ -815,7 +825,7 @@ impl Solver {
             let mut v = vec![0u32; need_len as usize];
             v[..4 * n_total as usize].iter_mut().skip(3).step_by(4).for_each(|w| *w = 1);   // (cascade.wgsl has_light)
             v.extend(index_all.iter().map(|&k| k as u32));
-            v.resize(v.len() + blocks.words() as usize, 0);
+            v.resize((marks_at + marks.words) as usize, 0);
             storage_init_usage(device, "probe need + cell index", &v, wgpu::BufferUsages::COPY_SRC)
         };
         assert!(n_units < 1 << 24 && nl <= MAXLV, "an update's entry holds 24 bits of slice");
@@ -1386,7 +1396,7 @@ impl EntriesUniform {
             self.o[e][..3].copy_from_slice(&en.torus().to_array());
             self.lo[e][..3].copy_from_slice(&lo.to_array());
             self.hi[e][..3].copy_from_slice(&hi.to_array());
-            [self.lo[e][3], self.hi[e][3]] = crate::lights::window(en.org.to_array(), en.dims.to_array());
+            [self.lo[e][3], self.hi[e][3]] = crate::blocks::window(en.org.to_array(), en.dims.to_array());
         }
         (self.ring_lo, self.ring_hi) = ring_edges(&rings.boxes, cam);
     }

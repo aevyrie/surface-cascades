@@ -30,9 +30,8 @@ fn light_ends(P: vec3f, rho: f32, Q: Light) -> bool {
 }
 fn light_lum(c: vec3f) -> f32 { return dot(c, vec3f(.2126, .7152, .0722)); }
 
-// The blocks: each level entry's window is cut into blocks of 4^3 cells, aligned to the world (to lvl.bmin, as the cells
-// are), and each block has a record of the lights that reach it, in g_need behind the cell index, in place as the window moves (modulo
-// its blocks) and kept from frame to frame (light_lists.wgsl). A light there has one of
+// Each block of a level entry's window (blocks.wgsl) has a record of the lights that reach it, in g_need behind the cell index, in
+// place as the window moves and kept from frame to frame (light_lists.wgsl). A light there has one of
 // S_SLOTS slots, the bit or byte by which masks and factors know it, or, where more reach the block than there are slots,
 // the others stand in a mask, a bit per light, and share one factor (slot REST): those that no probe of the block sees, then the
 // faintest. A record's words: [0] the slots in use, [1] sig, a number that stands for which light each slot is for, [2]
@@ -45,7 +44,6 @@ fn light_lum(c: vec3f) -> f32 { return dot(c, vec3f(.2126, .7152, .0722)); }
 // has it, and a slot without a light counts as that of the light of its number, so that most blocks agree; the lights are
 // stored as what they differ by from that (xor), and sig is 0 where none does. Behind the records come the masks, two per record: of all
 // the others, and of those in sight.
-const BLOCK: i32 = 4;
 const REC_IDS: i32 = 10;
 const REC_FULL: i32 = 6;
 const REC_MORE: i32 = 7;
@@ -66,11 +64,6 @@ fn slot_id(s: u32) -> u32 {
   return s ^ ((g_need[g_lm.at + REC_IDS + i32(s >> 1u)] >> (16u * (s & 1u))) & 0xffffu);
 }
 fn slot_light(s: u32) -> Light { return light_at(slot_id(s)); }
-// how many blocks entry e's window touches along each axis; how far its first cell lies into its first block; and where in its
-// records that block's is (solver.rs EntriesUniform)
-fn block_dims(e: i32) -> vec3i { return (lvx.b[e].xyz + 2 * BLOCK - 2) / BLOCK; }
-fn block_org(e: i32) -> vec3i { return (lvx.lo[e].www >> vec3u(0u, 2u, 4u)) & vec3i(BLOCK - 1); }
-fn block_first(e: i32) -> vec3i { return (lvx.hi[e].www >> vec3u(0u, 10u, 20u)) & vec3i(1023); }
 // the record of block b of entry e's window
 fn block_rec(e: i32, b: vec3i) -> i32 {
   let B = block_dims(e); let w = b + block_first(e); let m = select(w, w - B, w >= B);

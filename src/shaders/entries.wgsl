@@ -11,6 +11,7 @@ struct Entries {
   lo: array<vec4i, 64>, hi: array<vec4i, 64>,   // the level's lattice over the scene bounds, in window cells (cell_probe)
   st: vec4i,            // x = levels per stack, y = stacks, z = base probes
   ring_lo: array<vec4f, 16>, ring_hi: array<vec4f, 16>,   // per stack: selection box faces (open: ±1e9), w = band
+  marks: array<vec4i, 64>,   // where the words of its blocks, nodes and tops start in g_need (blocks.wgsl)
 }
 @group(0) @binding(8) var<uniform> lvx: Entries;
 // g_index position of window cell c (inside [0, dims)) of level entry lv: the window's cells wrap around the index.
@@ -19,5 +20,8 @@ fn cell_off(lv: i32, c: vec3i) -> i32 {
   let w = c + lvx.o[lv].xyz; let t = select(w, w - B.xyz, w >= B.xyz);
   return B.w + t.x + B.x * (t.y + B.y * t.z);
 }
+// (blocks.wgsl)
+fn need_at(i: i32) -> u32 { return g_need[i]; }
+fn need_put(i: i32, v: u32) { g_need[i] = v; }
 // Level entry of global probe g: beside its position (g_pn).
 fn entry_of(g: i32) -> i32 { return i32(g_pn[g].w); }

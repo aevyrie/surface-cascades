@@ -159,8 +159,7 @@ impl Lamps {
 /// light_map.wgsl's note of a listed light in sight, which does nothing; the probes' marches swap in their own (light_vis.wgsl).
 pub const SEEN_STUB: &str = "fn rest_seen(id: u32) {}\nfn rest_unseen(id: u32) -> bool { return false; }\n";
 
-/// light_map.wgsl BLOCK, and its REC_WORDS with that many light slots
-const BLOCK: i32 = 4;
+/// light_map.wgsl REC_WORDS with that many light slots
 const fn rec_words(slots: usize) -> u32 {
     10 + (slots as u32 + 1) / 2 + 8
 }
@@ -178,20 +177,6 @@ pub struct Blocks {
     lamps: u32,
 }
 
-/// The blocks that a window of these sizes (cells) touches along each axis, wherever it starts.
-fn block_dims(d: [i32; 3]) -> [i32; 3] {
-    d.map(|d| (d + 2 * BLOCK - 2) / BLOCK)
-}
-
-/// For light_map.wgsl `block_org` and `block_first`: how far a window of `dims` cells starting at cell `o` of the world lies into its
-/// first block, and where among its records that block's is, as they are packed.
-pub fn window(o: [i32; 3], dims: [i32; 3]) -> [i32; 2] {
-    let b = block_dims(dims);
-    let org = o.map(|o| o.rem_euclid(BLOCK));
-    let at = [0, 1, 2].map(|i| o[i].div_euclid(BLOCK).rem_euclid(b[i]));
-    [org[0] | org[1] << 2 | org[2] << 4, at[0] | at[1] << 10 | at[2] << 20]
-}
-
 impl Blocks {
     /// For entries with windows of these sizes (cells) and this many lamps, from word `at` on.
     pub fn new(dims: &[[i32; 3]], lamps: usize, at: u32) -> Self {
@@ -199,7 +184,7 @@ impl Blocks {
         let (mut count, mut first) = (1, vec![]);
         for d in dims {
             first.push(at + rec * count);
-            count += block_dims(*d).iter().product::<i32>() as u32;
+            count += crate::blocks::block_dims(*d).iter().product::<i32>() as u32;
         }
         Self { at, first, count, rec, mask: (lamps as u32).div_ceil(32), lamps: lamps as u32 }
     }
@@ -313,24 +298,14 @@ mod tests {
         assert_eq!((s.sent[1][1][3], s.sent[1][2][3], s.sent[5][2][3]), (range, 0.0, 1.0));
     }
 
-    /// Every block has its own record, and keeps it as the window moves.
+    /// Every block has its own record.
     #[test]
-    fn blocks_keep_their_records() {
+    fn blocks_have_their_records() {
         let dims = [[16, 8, 16], [9, 5, 9], [5, 3, 5]];
         let b = Blocks::new(&dims, 40, 1000);
         // (a window of 16 cells touches 5 blocks wherever it starts, one of 5 two)
         assert_eq!((b.first[0] - b.at, b.first[1] - b.first[0], b.first[2] - b.first[1]), (30, 75 * 30, 3 * 2 * 3 * 30));
         assert_eq!(b.count, 1 + 75 + 18 + 8);
         assert_eq!(b.words(), b.count * (30 + 2 * 2));
-        let rec = |o: i32, cell: i32| {
-            let [org, at] = window([o; 3], [16; 3]).map(|v| v & 3 | v & 1020);
-            ((cell - o + (org & 3)) / BLOCK + (at & 1023)) % 5
-        };
-        for o in -40..40 {
-            for cell in o + 1..o + 16 {
-                assert_eq!(rec(o, cell), rec(o + 1, cell), "window at {o}, cell {cell}");
-                assert_eq!(rec(o, cell), cell.div_euclid(BLOCK).rem_euclid(5));
-            }
-        }
     }
 }

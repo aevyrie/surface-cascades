@@ -60,7 +60,14 @@ fn cell_k(lv: i32, c0: vec3i) -> i32 {
 // a probe (-1: none) whose radiance the caller reads: marked for the LOD (g_mark)
 fn mark_read(k: i32) {
   if (k < 0) { return; }
-  if (g_mark != 0u) { g_need[4 * k + i32(g_mark) - 1] = u32(frame.lod2.w); }
+  if (g_mark == 0u) { return; }
+  let at = 4 * k + i32(g_mark) - 1; let F = u32(frame.lod2.w); let was = g_need[at]; if (was == F) { return; }
+  g_need[at] = F; if (was == 0u || was + HOLD <= F) { mark_probe(k, M_READ); }
+}
+// something of this kind happened to world probe k (blocks.wgsl)
+fn mark_probe(k: i32, kind: i32) {
+  let F = u32(frame.lod2.w); if (F == 0u) { return; }
+  let e = entry_of(k); mark_block(e, cell_block(e, index_cell(e, i32(g_pn[lvl.num.y + k].w))), kind, F);
 }
 fn cell_probe(lv: i32, c0: vec3i) -> i32 { let k = cell_k(lv, c0); mark_read(k); return k; }
 // a probe's mark (probe_mark), and how far its light has moved from what the last update found to what it gave: the

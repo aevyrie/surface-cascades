@@ -136,7 +136,8 @@ var<private> g_mark: u32 = 0u;
 const CHANGE_REL: f32 = .002;
 // All levels concatenated (see solver.rs): cell -> global probe index, probe pos/nrm, probe data (5 per probe).
 fn g_index(i: i32) -> i32 { return bitcast<i32>(g_need[lvl.num.w + i]); }
-// g_pn: probe positions [0, N), probe normals [N, 2N) (N = lvl.num.y), then mesh materials (3 vec4 each) — one
+// g_pn: probe positions [0, N), w its level entry; probe normals [N, 2N) (N = lvl.num.y), w its cell's place among the entry's in the
+// cell index; then mesh materials (3 vec4 each) — one
 // binding instead of three (WebGPU allows 10 storage buffers per stage).
 @group(0) @binding(2) var<storage, read> g_pn: array<vec4f>;
 @group(0) @binding(4) var<storage, read> g_irr: array<vec4u>;   // probe data (previous frame inside the solver; dummy in the irradiance pass)

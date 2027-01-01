@@ -54,10 +54,11 @@ fn count_at(l: i32, waits: u32, b: u32) -> u32 { return pu.at.x + (2u * u32(l) +
 struct Cell { e: i32, c: vec3i }
 fn cell_of(w: i32) -> Cell {
   var e = 0; while (e + 1 < lvl.num.x && lvx.b[e + 1].w <= w) { e++; }
-  let B = lvx.b[e]; let i = w - B.w;
-  let c = vec3i(i % B.x, (i / B.x) % B.y, i / (B.x * B.y)) - lvx.o[e].xyz;
-  return Cell(e, select(c, c + B.xyz, c < vec3i(0)));
+  let i = w - lvx.b[e].w;
+  return Cell(e, index_cell(e, i));
 }
+// (blocks.wgsl; a frame without a number updates every probe)
+fn mark_cell(a: Cell, kind: i32) { let F = u32(frame.lod2.w); if (F != 0u) { mark_block(a.e, cell_block(a.e, a.c), kind, F); } }
 fn centre(e: i32, c: vec3i) -> vec3f { return lvx.d[e].xyz + (vec3f(c) + .5) * lvx.c[e].x; }
 fn in_lattice(e: i32, c: vec3i) -> bool { return all(c >= lvx.lo[e].xyz) && all(c <= lvx.hi[e].xyz); }
 fn level_of(g: i32) -> i32 { var l = 0; while (l + 1 < nls() && lvx.a[l + 1].z <= g) { l++; } return l; }
@@ -254,7 +255,8 @@ fn give(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @
   if (b < cut) { t = atomicAdd(&st[lv_at(l, L_TOOK)], 1u); } else { t = atomicLoad(&st[lv_at(l, L_BELOW)]) + atomicAdd(&st[lv_at(l, L_TOOK + 1u)], 1u); }
   if (t >= free) { return; }
   let g = atomicLoad(&st[pu.at.w + u32(lvx.a[l].z) + t]);
-  pl_pn[g] = vec4f(q.p, f32(a.e)); pl_pn[pu.n.w + g] = vec4f(q.n, 0.);
+  pl_pn[g] = vec4f(q.p, f32(a.e)); pl_pn[pu.n.w + g] = vec4f(q.n, f32(w - lvx.b[a.e].w));
+  mark_cell(a, M_PLACED);
   atomicStore(&st[pu.at.z + g], u32(w) + 1u); g_need[lvl.num.w + w] = g; atomicSub(&st[page], 1u);
   atomicStore(&st[pu.at2.x + atomicAdd(&st[1], 1u)], g);
 }
@@ -288,7 +290,7 @@ fn link_slots(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
   K.w[0] = vec4f(ws[0], ws[1], ws[2], ws[3]) * sc; K.w[1] = vec4f(ws[4], ws[5], ws[6], ws[7]) * sc;
   // (the weights follow from the probe's place and which parents are there)
   let same = all(pl_par[g].idx[0] == K.idx[0]) && all(pl_par[g].idx[1] == K.idx[1]);
-  if (own != 0u && !same) { pl_work[pu.work.x + g] = 1u; }
+  if (own != 0u && !same) { pl_work[pu.work.x + g] = 1u; mark_cell(cell_of(i32(own) - 1), M_LINKS); }
   pl_par[g] = K;
 }
 
