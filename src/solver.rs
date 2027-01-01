@@ -785,7 +785,9 @@ impl Solver {
         let entries_u = uniform_init(device, "level entries", &lx);
         // positions, normals, mesh materials in one buffer (common.wgsl g_pn)
         let far = crate::rings::FAR;
-        let mut pn_all = vec![[far.x, far.y, far.z, 0.0]; n_total as usize];
+        // (a slot without a probe names the entry of its own level: placement hands them out)
+        let mut pn_all: Vec<_> = rings.slots.iter().enumerate().flat_map(|(l, &n)| std::iter::repeat_n([far.x, far.y, far.z, l as f32], n)).collect();
+        assert_eq!(pn_all.len(), n_total as usize);
         pn_all.resize(2 * n_total as usize, [0.0; 4]);
         let mats_at = pn_all.len() as u64;
         pn_all.extend(init.mesh_mats.iter().flat_map(|m| [0, 4, 8].map(|i| [m[i], m[i + 1], m[i + 2], m[i + 3]])));

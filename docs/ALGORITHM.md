@@ -64,9 +64,9 @@ bricks (clip_fill.wgsl): the CPU only moves the windows with the camera and hand
 For each, in the frame it enters and before any pass reads the field, a walk of the static instances' tree, nearest child
 first, finds the union's distance at its centre and at its dense samples. Where a group of 4³ bricks, or one brick, is 7 of
 its radii from every surface, the distance at its centre bounds all of it. A brick with no point in the band holds that
-bound; any other waits for a slot, and until it has one lookups take the next coarser level. A frame composites at
-most 8192 of them, the coarsest level's and the nearest first, and the following frames the rest. At the start the
-windows fill one a frame, the coarsest first, and the first lit frame comes when none waits.
+bound; any other waits for a slot, and until it has one lookups take the next coarser level. Every brick that gets a
+slot is composited in the same frame, so the field is whole again in the frame the camera moves or jumps in. At the start the
+windows fill one a frame, the coarsest first, and the first lit frame comes when all are filled.
 
 The bricks that need a slot (those within the band of a surface) share a brick cache of fixed memory, a plain cap
 (`--clip-mb`, setting clipMB at run time; by default 1/32 of the GPU's memory, from 128 to 512 MB, and 128 MB where
