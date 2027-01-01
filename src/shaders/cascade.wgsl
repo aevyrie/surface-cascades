@@ -45,7 +45,7 @@ fn wake_key(rel: f32, needed: bool) -> u32 {
   return 2u * u32(clamp(floor(log2(max(rel, CHANGE_REL) / CHANGE_REL)), 0., f32(SIZES - 1u))) + u32(needed);
 }
 // Lists probe g for the irradiance passes, c 0: irradiance.wgsl, 1: near_irr.wgsl; once a frame.
-const STATE: u32 = 6u;   // = schedule.wgsl STATE
+const STATE: u32 = 5u;   // = schedule.wgsl STATE
 fn integrate(c: u32, g: u32) {
   let st = u32(frame.lod2.w); if (atomicMax(&work[wave.m.x + STATE * g], st) >= st) { return; }
   atomicStore(&work[wave.m.z + c * u32(lvl.num.y) + atomicAdd(&work[wave.m.y + c], 1u)], g << 1u);

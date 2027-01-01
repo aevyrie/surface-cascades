@@ -355,7 +355,7 @@ pub mod tests {
                 ("clip fill", format!("{}\n{}\n{}", src("fields.wgsl"), src("clip_fill.wgsl"), src("clip_plain.wgsl"))),
                 ("clip fill sharp", format!("{}\n{}\n{}", src("fields.wgsl"), src("clip_fill.wgsl"), src("clip_sharp.wgsl"))),
                 ("words", src("words.wgsl").to_string()),
-                ("schedule", format!("{}\n{}", src("schedule.wgsl"), src("waits.wgsl"))),
+                ("schedule", format!("{}\n{}\n{}", src("schedule.wgsl"), src("blocks.wgsl"), src("waits.wgsl"))),
                 ("taa", format!("{}\n{}", src("camera.wgsl"), src("taa.wgsl"))),
                 ("motion blur", format!("{}\n{}", src("camera.wgsl"), src("motion_blur.wgsl"))),
                 ("composite", src("composite.wgsl").to_string()),

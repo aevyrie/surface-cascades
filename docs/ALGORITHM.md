@@ -583,7 +583,7 @@ number that wait under each size, so choosing looks at the nodes alone, and only
 every 4 frames. A moving object updates what it reaches in
 the frame it moves: its bounds at the last frame's pose and at this one's mark the runs of 8 texels of every active probe (but the finest levels' unread ones) with a
 ray that passes through them within its interval (tested exactly, after a cone test per run), and make the near field of a probe
-whose interval start encloses part of them out of date. The cells around each pose are looked up in blocks of 4³, so the cost follows what the object reaches. The seams a texel traces at its interval's ends are a probe spacing long; an
+whose interval start encloses part of them out of date. The probes around each pose are found down the tree of blocks (below), so the cost follows what the object reaches. The seams a texel traces at its interval's ends are a probe spacing long; an
 object there reaches the texel through the change rule, as a parent's change does. The marked runs wait before every found change, out of turn, and
 update without the rest of the slice; a run counts as changed against the same limit as a slice. A changed run queues
 its slice as a changed slice does, so the texels the object reached trace again within the 4-frame
@@ -610,8 +610,18 @@ camera or the time a frame takes; a near field counts as its 64 rays. Every kind
   waiting probes too, so waiting never stops a probe's light.
 
 The GPU chooses them itself, each frame, from the slots, links, marks and changes as it has them (`schedule.wgsl`, `schedule.rs`); nothing is read
-back, and the CPU gives it only the camera, the poses of what moved and the frame's work. Per level it keeps a bit per probe for each
-kind of update and the number of bits per node of 1024 probes; one thread shares the work out from those numbers and finds by them
+back, and the CPU gives it only the camera, the poses of what moved and the frame's work.
+
+What a probe is due for is worked out only where it may have changed. Each level entry's window is cut into blocks of 4³ cells, aligned to
+the world; 4³ blocks make a node, 4³ nodes a top (`blocks.wgsl`). Each block, node and top keeps, per kind of change, the newest frame in
+which one happened in it: a cell got a probe, a probe's light changed, a probe is read again, its parents are others, started or saw light change. Whoever makes
+the change marks the block and what is above it, and the changes a probe passes on mark the blocks of its parents, or of the
+probes that merge it. The schedule starts at the tops and goes down only into what has a mark newer than its last look, or what a
+moving object came near. What changes with time alone (marks run out after 16 frames and more, the camera moves away) is
+found by turns: every node that holds a probe is looked at once in 8 frames. A mark made after the look of a frame counts in the next.
+
+Per level it keeps a bit per probe for each
+kind of update, from frame to frame, and the number of bits per node of 1024 probes; one thread shares the work out from those numbers and finds by them
 the probes where a sweep starts and ends; then a thread per 32 probes writes the lists. The dispatches of the cascades, the near fields and
 the irradiance take their sizes from those lists. The frame that is the first, or in which the bounce or the lights are switched, updates every probe instead.
 
@@ -809,7 +819,7 @@ property of the light, past which it gives nothing, and toward which its light f
 The scene file may give it (extras {"range": metres}); a light without one gets, once, when it is made, the distance at
 which its full power gives a surface facing it an irradiance of 0.004. Dimming, switching or colouring a light leaves its range as
 it is, and nothing about the camera or its exposure enters.
-Each level entry's window is cut into blocks of 4³ cells, aligned to the world (`blocks.wgsl`), and each block keeps a record of the lights that reach it. A
+Each block of 4³ cells of a level entry's window (Scheduling and time) keeps a record of the lights that reach it. A
 light reaches a block whose box, half a cell wider each way for the probes that a hit in it reads, lies within its range and, for a
 rectangle, in front of its plane. The records stay in place as the window moves and are kept from frame to frame. Every frame, before the probes are placed, a thread per node
 of the tree of blocks (4³ blocks) finds whether one of its blocks may have work (`light_walk.wgsl`): its entry's window moved, a light that changed reaches it or

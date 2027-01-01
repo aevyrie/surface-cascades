@@ -818,7 +818,7 @@ impl Solver {
         // of their texels
         let runs = crate::rings::runs(nls, nl / nls);
         let cells_at = need_len as u32;
-        let sched_at = crate::schedule::Layout::new(n_total, n_units, mover_cells_at as u32, &runs.iter().map(|&e| (init.info[e].n, init.info[e].r)).collect::<Vec<_>>());
+        let sched_at = crate::schedule::Layout::new(n_total, n_units, mover_cells_at as u32, &marks, &runs.iter().map(|&e| (init.info[e].n, init.info[e].r)).collect::<Vec<_>>());
         let scr0 = sched_at.end;
         let work = storage_zeroed(device, "probe work", (scr0 as u64 + CHUNK_GROUPS as u64 * 64 * (SCR_WORDS as u64 + 2) + SEAM_ROOM as u64 + 6) * 4);
         let need = {
@@ -869,7 +869,7 @@ impl Solver {
         );
         let scr = crate::schedule::Scratch { at: scr0, hits: scr0 + CHUNK_GROUPS * 64 * SCR_WORDS, seams: seam_lists(scr0), room: SEAM_ROOM, stride: disp_stride };
         let bufs = crate::schedule::Buffers { work: &work, need: &need, pn: &pos, par: &par, entries: &entries_u, waves: &wave_ub, disp: &disp_ub };
-        let schedule = Schedule::new(device, &sched_at, &init.info, &lx, &runs, &init.lights.still(), cells_at, &bufs, &scr);
+        let schedule = Schedule::new(device, &sched_at, &init.info, &lx, &runs, &init.lights.still(), cells_at, &marks, &bufs, &scr);
 
         let r0 = init.info[0].r;
         let mut movers = crate::movers::MoverGpu::new(device, init.movers.as_ref(), r0, mover_pn_at, n_total);
@@ -1128,6 +1128,7 @@ impl Solver {
         let want = lp.on && self.cascades.len() > 1;
         let key = (bounce, light_on);
         if self.turns.is_full(want, key) {
+            self.schedule.passed_over();
             let near_all = self.n_total - self.near_base;
             // with LOD off every frame is full: the list and the segments stay from the last one
             if !matches!(self.plan, Plan::Full { near_all: n } if n == near_all) {

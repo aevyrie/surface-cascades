@@ -64,6 +64,7 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
 | `field_asset.rs` | per-mesh fields baked ahead of time (KTX2 files), read as the scene's glb is |
 | `field_pool.rs` | the fields' pages resident on the GPU: those the clipmap's composite reads, in a pool of fixed size |
 | `snapper.rs`, `linker.rs` | probe placement on surfaces; parent links |
+| `blocks.rs` | the level entries' windows in blocks of 4³ cells, and the tree of marks over them that says where something changed (`blocks.wgsl`) |
 | `solver.rs`, `schedule.rs` | cascades (all levels traced in one dispatch and their hits shaded in one, then a merge per dependency wave of level entries; all levels in shared storage buffers), irradiance, and which probe updates run each frame, chosen on the GPU (`schedule.wgsl`) |
 | `taa.rs` | temporal antialiasing: Bevy's, as a compute pass: jittered primary visibility resolved with motion vectors and a neighbourhood clip |
 | `flare.rs`, `flare/psf.rs` | lens glare: the view's samples convolved by FFT with a lens's point spread function, added before TAA |
@@ -77,7 +78,7 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
 | `shaders.rs`, `crates/shader-registry` | shader files, pipelines rebuilt when a file they read changes |
 | `web.rs`, `web/` | wasm entry, page, control panel |
 
-Shaders are assembled from `common + fields + scene_lib + scene WGSL + sdf provider + mover_common + lookup +
+Shaders are assembled from `common + fields + scene_lib + scene WGSL + sdf provider + mover_common + blocks + light_map + lookup +
 <pass>`. Every pipeline reads its files through `shaders.rs` and the `crates/shader-registry` crate: natively from
 `src/shaders`; release and web builds also embed them (used without the source tree, and when a file on disk
 doesn't build at startup). Interactive native runs watch the files: saving a `.wgsl` file rebuilds the pipelines
