@@ -16,7 +16,7 @@
 struct FillU {
   lv: array<vec4f, 8>,  // per level: voxel h, cap
   o: array<vec4i, 8>,   // its window's origin (world bricks)
-  eye: vec4f,
+  eye: vec4f,           // w: 1 if the cap changed
   n: vec4u,             // levels, slots, slots that may be used, boxes
   at: vec4u,            // st: the groups' waiting bricks, the slots' pages, the free slots, the listed groups
   at2: vec4u,           // groups, composites a run does at most, the tree's items' first vec4f, the boxes'
@@ -36,7 +36,7 @@ struct Job { a: vec4i, b: vec4i }   // a: world brick, level; b: slot
 @group(1) @binding(8) var<storage, read_write> dense: array<u32>;  // the dense samples as their texture has them, two to a word
 @group(1) @binding(9) var page_out: texture_storage_3d<r32uint, write>;
 @group(1) @binding(10) var pool_out: texture_storage_3d<rgba8unorm, write>;
-@group(2) @binding(0) var<storage, read_write> args: array<u32>;   // sizes of the dispatches over the listed groups, and over the jobs
+@group(2) @binding(0) var<storage, read_write> args: array<u32>;   // sizes of the dispatches over the listed groups, the jobs, and all slots
 const CF_NO_SLOT: u32 = 0x80000000u;
 const CF_LIGHT: u32 = 0x40000000u;
 const CF_UNFILLED: u32 = 0x80007fffu;
@@ -166,7 +166,8 @@ fn pages(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x < cu.at2.x && atomicLoad(&st[cu.at.x + gid.x]) > 0u) { atomicStore(&st[cu.at.w + atomicAdd(&st[W_PAGES], 1u)], gid.x); }
 }
 fn put_args(at: u32, n: u32) { args[at] = min(n, MAX_GROUPS); args[at + 1u] = (n + MAX_GROUPS - 1u) / MAX_GROUPS; args[at + 2u] = 1u; }
-@compute @workgroup_size(1) fn page_args() { put_args(0u, atomicLoad(&st[W_PAGES])); }
+// (the slots are ranked, and given up, only for bricks that wait, or for a new cap)
+@compute @workgroup_size(1) fn page_args() { let n = atomicLoad(&st[W_PAGES]); put_args(0u, n); put_args(8u, select(0u, (cu.n.y + 63u) / 64u, n > 0u || cu.eye.w > 0.)); }
 @compute @workgroup_size(1) fn job_args() { put_args(4u, min(atomicLoad(&st[W_JOBS]), cu.at2.y)); }
 
 // this thread's page in a listed group, if its brick waits; else -1

@@ -25,7 +25,7 @@ use std::path::Path;
 use crate::bake::{EMPTY_IN, EMPTY_OUT};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::fields::build_field;
-use crate::fields::{field_grid, level_nb, level_np, Codes, Field, FieldBuild, FieldSrc, Level, Page, CHUNK, PB3, S3};
+use crate::fields::{field_grid, level_nb, level_np, Codes, Field, FieldBuild, FieldSrc, Level, Page, CHUNK, PB3};
 
 /// Directory of the baked fields, relative to the asset root (assets/).
 pub const FIELD_DIR: &str = "scenes/fields";

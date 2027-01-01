@@ -143,7 +143,7 @@ impl ClipFill {
         let dense = storage_init_usage(device, "clip dense samples", &vec![0u32; levels * (DENSE * DENSE * DENSE) as usize / 2], wgpu::BufferUsages::COPY_SRC);
         let args = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("clip fill dispatch sizes"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
             mapped_at_creation: false,
         });
@@ -193,6 +193,7 @@ impl ClipFill {
     pub fn ready(&mut self) -> bool {
         if self.ran.swap(false, Ordering::Relaxed) {
             self.entered.clear();
+            self.uni.eye[3] = 0.0;
             self.left -= self.runs;
             self.settled |= self.left == 0 && self.start.is_empty();
         }
@@ -242,7 +243,8 @@ impl ClipFill {
             self.uni.lv[l] = [h, CAP * h, 0.0, 0.0];
             self.uni.o[l] = o.extend(0).to_array();
         }
-        self.uni.eye = eye.extend(0.0).to_array();
+        let recap = cap != self.uni.n[2] || self.uni.eye[3] > 0.0;
+        self.uni.eye = eye.extend(recap as u32 as f32).to_array();
         self.uni.n[2] = cap;
         self.uni.n[3] = self.entered.len() as u32;
         queue.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
@@ -263,7 +265,6 @@ impl ClipFill {
                 pass.set_bind_group(0, &self.g0, &[]);
                 pass.set_bind_group(1, &self.g1, &[]);
                 let over = |n: u32| (n.min(MAX_GROUPS), n.div_ceil(MAX_GROUPS));
-                let (sx, sy) = over(self.slots.div_ceil(64));
                 for (k, name) in PASSES.iter().enumerate() {
                     if *name == "enter" && !enter {
                         continue;
@@ -280,7 +281,7 @@ impl ClipFill {
                             pass.dispatch_workgroups(1, 1, 1);
                             pass.set_bind_group(2, None, &[]);
                         }
-                        "rank_slots" | "evict" => pass.dispatch_workgroups(sx, sy, 1),
+                        "rank_slots" | "evict" => pass.dispatch_workgroups_indirect(&self.args, 32),
                         "rank_bricks" | "give" => pass.dispatch_workgroups_indirect(&self.args, 0),
                         "cut_ranks" => pass.dispatch_workgroups(1, 1, 1),
                         _ => pass.dispatch_workgroups_indirect(&self.args, 16),
