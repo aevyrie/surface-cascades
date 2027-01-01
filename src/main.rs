@@ -52,6 +52,7 @@ mod orb;
 mod texture;
 mod viewer;
 mod walk;
+mod words;
 #[cfg(target_arch = "wasm32")]
 mod web;
 

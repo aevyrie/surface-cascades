@@ -20,6 +20,7 @@ use crate::perf::GpuTimer;
 use crate::scenes::{Scene, MAX_LIGHTS, MAX_RECTS, N_SLOTS};
 use crate::sdf::SdfProvider;
 use crate::snapper::Level;
+use crate::words::{Moves, WordMoves, Words};
 use bevy::prelude::Resource;
 use bytemuck::{Pod, Zeroable};
 
@@ -390,7 +391,6 @@ const SEAM_ROOM: u32 = 2 * CHUNK_GROUPS * 64;
 /// a dispatch's uniform (hit_put.wgsl `Disp`): eight words
 pub const DISP_BYTES: u64 = 32;
 
-const HIT_RUNS: usize = 2;
 /// The one pipeline that shades every ray pass's hits (hit_shade.wgsl), and where the solver's passes leave them.
 pub struct HitPass {
     pub pipe: Pipe<wgpu::ComputePipeline>,
@@ -402,14 +402,30 @@ pub struct HitPass {
     work: wgpu::Buffer,
     /// the hits' list in `work` (byte)
     list: u64,
-    /// the indirect dispatches of the lists being run: each one's 256s of threads, 4, 1 (hit_shade.wgsl)
+    /// the indirect dispatches: the hits' (their 256s of threads, 4, 1: hit_shade.wgsl), from byte SEAMS the cascades' listed
+    /// seams', from byte ENDS that of the texels that take their results
     args: wgpu::Buffer,
+    /// (words.rs)
+    pub words: Words,
+    /// the lists' sizes from `work` to `args` (TO_SHADE, TO_MARCH)
+    moves: WordMoves,
     /// per chunk of the near field's or the mover cascade's rays the dispatch's uniform (hit_put.wgsl `Disp`), at a
     /// dynamic offset (chunk_layout, chunk_binding)
     chunk_ub: wgpu::Buffer,
     /// in place of the view's lists
     no_list: wgpu::Buffer,
     stride: u64,
+}
+
+const SEAMS: u64 = 12;
+const ENDS: u64 = 24;
+const TO_SHADE: usize = 0;
+const TO_MARCH: usize = 1;
+
+/// The cascades' lists in `work` (word): the listed seams', and that of their texels
+fn seam_lists(scr0: u32) -> [u32; 2] {
+    let seams = scr0 + CHUNK_GROUPS * 64 * (SCR_WORDS + 1) + 2;
+    [seams, seams + SEAM_ROOM + 2]
 }
 
 impl HitPass {
@@ -427,6 +443,11 @@ impl HitPass {
         let p = prelude.clone();
         let text = std::sync::Arc::new(move || format!("{}\n{}\n{}", p.text().replace(crate::movers::MOVER_STUB, &src("mover_lookup.wgsl")), src("hit.wgsl"), src("hit_shade.wgsl")));
         let text2 = text.clone();
+        let args = storage_init_usage(device, "hit dispatch", &[[0u32, 4, 1], [0, 1, 1], [0, 4, 1]], wgpu::BufferUsages::INDIRECT);
+        let words = Words::new(device);
+        let [seams, ends] = seam_lists(scr0);
+        let size = |list: u32, to: u64| [list + 1, to as u32 / 4, 1, 0];
+        let moves = words.moves(device, work, &args, &[Moves { copy: [size(list, 0), [0; 4]] }, Moves { copy: [size(seams, SEAMS), size(ends, ENDS)] }]);
         let pipe = compute_pipeline(device, "hit shade", move || text(), &[g0_layout, &layout]);
         let sum = compute_pipeline_entry(device, "hit sum", move || text2(), "sum", &[g0_layout, &layout]);
         Self {
@@ -436,7 +457,9 @@ impl HitPass {
             u: uniform_init(device, "hit shade", &[0, 0, scr0, list, 0, 0, 0, 0]),
             work: work.clone(),
             list: 4 * list as u64,
-            args: storage_init_usage(device, "hit dispatch", &[[0u32, 4, 1]; HIT_RUNS], wgpu::BufferUsages::INDIRECT),
+            args,
+            words,
+            moves,
             no_list: storage_zeroed(device, "no view hits", 16),
             chunk_ub: storage_init_usage(device, "ray chunks", &chunks, wgpu::BufferUsages::UNIFORM),
             stride,
@@ -465,21 +488,20 @@ impl HitPass {
     }
     /// Shade the hits the solver's pass just listed, timed as `label`.
     pub fn shade(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, label: &str, pipe: &wgpu::ComputePipeline, g0: &wgpu::BindGroup, bg: &wgpu::BindGroup) {
-        self.run(enc, timer, label, g0, bg, &self.work, &[(pipe, self.list)]);
+        self.run(enc, timer, label, g0, bg, &self.args, (&self.moves, TO_SHADE), &[(pipe, 0)]);
     }
-    /// Run each pipeline over its list (hit_shade.wgsl), which starts at a byte of `lists`, in one pass; at most HIT_RUNS.
+    /// Run each pipeline over its list (hit_shade.wgsl), whose dispatch is at a byte of `args`, in one pass, once `sizes` brought them there.
     #[allow(clippy::too_many_arguments)]
-    pub fn run(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, label: &str, g0: &wgpu::BindGroup, bg: &wgpu::BindGroup, lists: &wgpu::Buffer, runs: &[(&wgpu::ComputePipeline, u64)]) {
+    pub fn run(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, label: &str, g0: &wgpu::BindGroup, bg: &wgpu::BindGroup, args: &wgpu::Buffer, sizes: (&WordMoves, usize), runs: &[(&wgpu::ComputePipeline, u64)]) {
+        let Some(words) = self.words.pipe() else { return };
         serial_barrier(enc);
-        for (i, (_, at)) in runs.iter().enumerate() {
-            enc.copy_buffer_to_buffer(lists, at + 4, &self.args, 12 * i as u64, 4);
-        }
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(label) });
+        sizes.0.run(&mut pass, &words, sizes.1);
         pass.set_bind_group(0, g0, &[]);
         pass.set_bind_group(1, bg, &[]);
-        for (i, (pipe, _)) in runs.iter().enumerate() {
+        for (pipe, at) in runs {
             pass.set_pipeline(pipe);
-            pass.dispatch_workgroups_indirect(&self.args, 12 * i as u64);
+            pass.dispatch_workgroups_indirect(args, *at);
         }
     }
 }
@@ -657,8 +679,6 @@ pub struct Solver {
     g0_irr: wgpu::BindGroup,
     /// the cascade's kernels: cascade.wgsl main, march, resolve, merge
     casc_pipe: [Pipe<wgpu::ComputePipeline>; 4],
-    /// the indirect dispatches of the listed seams and of the texels that take their results
-    seam_args: wgpu::Buffer,
     /// in-process A/B (env CASC_AB='from=>to', several joined by '&&&', substituted in the composed cascade source):
     /// odd frames run this one, timed as "cascade trace B" and so on
     casc_pipe_b: Option<[Pipe<wgpu::ComputePipeline>; 4]>,
@@ -1244,7 +1264,6 @@ impl Solver {
             g0_casc,
             g0_irr,
             casc_pipe,
-            seam_args: storage_init_usage(device, "cascade seams dispatch", &[[0u32, 1, 1], [0, 4, 1]], wgpu::BufferUsages::INDIRECT),
             hit,
             hit_bg,
             hit_bg_near,
@@ -1653,9 +1672,8 @@ impl Solver {
             let mut runs = vec![(g, end - g)];
             runs.extend(at.windows(2).map(|w| (w[0].max(g), w[1].min(end))).filter(|r| r.0 < r.1).map(|(a, b)| (a, b - a)));
             for &(a, n) in &runs {
-                let hits = self.scr0 + CHUNK_GROUPS * 64 * SCR_WORDS;
-                let seams = hits + 2 + CHUNK_GROUPS * 64;
-                recs.extend_from_slice(bytemuck::cast_slice(&[a, n, self.scr0 + (a - g) * 64 * SCR_WORDS, hits, seams, seams + 2 + SEAM_ROOM, SEAM_ROOM, 0]));
+                let (hits, [seams, ends]) = (self.scr0 + CHUNK_GROUPS * 64 * SCR_WORDS, seam_lists(self.scr0));
+                recs.extend_from_slice(bytemuck::cast_slice(&[a, n, self.scr0 + (a - g) * 64 * SCR_WORDS, hits, seams, ends, SEAM_ROOM, 0]));
                 recs.resize(recs.len().next_multiple_of(self.disp_stride as usize), 0);
             }
             self.chunks.push(runs);
@@ -1798,8 +1816,8 @@ impl Solver {
     /// coarse probes).
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         let get4 = |[a, b, c, d]: &[Pipe<wgpu::ComputePipeline>; 4]| Some([a.get()?, b.get()?, c.get()?, d.get()?]);
-        let (Some(casc), Some(shade), Some(irr_pipe), Some(near_pipe), Some(near_irr_pipe), Some(reset_pipe), Some(wake_args_pipe)) =
-            (get4(&self.casc_pipe), self.hit.pipe.get(), self.irr_pipe.get(), self.near_pipe.get(), self.near_irr_pipe.get(), self.reset_pipe.get(), self.wake_args_pipe.get())
+        let (Some(words), Some(casc), Some(shade), Some(irr_pipe), Some(near_pipe), Some(near_irr_pipe), Some(reset_pipe), Some(wake_args_pipe)) =
+            (self.hit.words.pipe(), get4(&self.casc_pipe), self.hit.pipe.get(), self.irr_pipe.get(), self.near_pipe.get(), self.near_irr_pipe.get(), self.reset_pipe.get(), self.wake_args_pipe.get())
         else {
             return;
         };
@@ -1863,10 +1881,9 @@ impl Solver {
         let mut d = 0;
         for runs in &self.chunks {
             self.hit.clear(enc);
-            let seams = 4 * (self.scr0 + CHUNK_GROUPS * 64 * (SCR_WORDS + 1) + 2) as u64;
-            let ends = seams + 4 * (SEAM_ROOM as u64 + 2);
-            enc.clear_buffer(&self.work, seams, Some(8));
-            enc.clear_buffer(&self.work, ends, Some(8));
+            for list in seam_lists(self.scr0) {
+                enc.clear_buffer(&self.work, 4 * list as u64, Some(8));
+            }
             for (pipe, name, range) in [(Some(&casc[0]), "trace", 0..1), (Some(&casc[1]), "march", 0..1), (Some(&casc[2]), "resolve", 0..1), (None, "shade", 0..1), (Some(&casc[3]), "merge", 1..runs.len())] {
                 let label = format!("cascade {name}{b}");
                 let Some(pipe) = pipe else {
@@ -1874,18 +1891,17 @@ impl Solver {
                     continue;
                 };
                 serial_barrier(enc);
-                if name == "march" {
-                    enc.copy_buffer_to_buffer(&self.work, seams + 4, &self.seam_args, 0, 4);
-                    enc.copy_buffer_to_buffer(&self.work, ends + 4, &self.seam_args, 12, 4);
-                }
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(&label), timestamp_writes: timer.writes(&label) });
+                if name == "march" {
+                    self.hit.moves.run(&mut pass, &words, TO_MARCH);
+                }
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, &self.g0_casc, &[]);
                 for j in range {
                     pass.set_bind_group(1, &self.wave_bg, &[((d + j) as u64 * self.disp_stride) as u32]);
                     match name {
-                        "march" => pass.dispatch_workgroups_indirect(&self.seam_args, 0),
-                        "resolve" => pass.dispatch_workgroups_indirect(&self.seam_args, 12),
+                        "march" => pass.dispatch_workgroups_indirect(&self.hit.args, SEAMS),
+                        "resolve" => pass.dispatch_workgroups_indirect(&self.hit.args, ENDS),
                         _ => dispatch_1d(&mut pass, runs[j].1 * 64),
                     }
                 }

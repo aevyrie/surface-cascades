@@ -77,6 +77,7 @@ the error they reduce and are measured with `tools/qgate.py` against the path-tr
 | `ray8.rs` | eight rays at a time against a moving object's bounds: vector instructions on the web (`tools/ray8_check.sh` compares them with the scalar code) |
 | `reference.rs`, `ref_bvh.rs` | path-traced reference, error stats |
 | `perf.rs` | per-pass GPU timestamps |
+| `words.rs` | one-thread dispatches between passes: lists' sizes into indirect dispatches, counters back to 0 |
 | `shaders.rs`, `crates/shader-registry` | shader files, pipelines rebuilt when a file they read changes |
 | `web.rs`, `web/` | wasm entry, page, control panel |
 
