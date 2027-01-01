@@ -59,33 +59,29 @@ out; on a widened face in proportion to its depth, so that the farthest widened 
 face is (`sdf_clip.wgsl` `shell_lift`, `view.wgsl` `px_bias`). If the point farther out is inside as well, the solid is
 another one resting on the surface, not a slab, and the lookups stay at the offset point. Each ray sample reads a dense grid of the static distance at every fourth
 voxel (less its interpolation error, a bound) together with its brick's page, and steps on the larger bound: the
-dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. A brick's static part
-(the union's distance at its centre and its dense samples) is filled whole (clip_static.rs), in blocks of 4³ bricks: a
-search finds the instances that can be the nearest to some point of the block, its eighths keep those that can be
-there, and each sample is the least of the distances of the few left at its brick, the same as over all instances. A
-brick 64 voxels or more from every surface takes them as bounds from its centre's distance: its page bounds a step
-there as well, and the exact samples would add a few hundredths to it at most. The first fill is done as the scene loads; the bricks a scrolling window takes in are filled over the
-next frames, natively on a thread of low priority, on the web, which has no threads, within the frame's CPU budget
-(4 ms a frame at nominal costs, counted in bricks, so a camera path does the same work on a machine whatever its timing;
-at most a quarter of it). Scripted runs other than benchmarks fill them on the frame of the move.
+dense one beats a stored brick's distance only past the bricks' distance cap; their steps are 1.5 times the distance, back to plain steps where the longer step's empty ball leaves a gap. The GPU fills the
+bricks (clip_fill.wgsl): the CPU only moves the windows with the camera and hands over the boxes of bricks that entered.
+For each, in the frame it enters and before any pass reads the field, a walk of the static instances' tree, nearest child
+first, finds the union's distance at its centre and at its dense samples. Where a group of 4³ bricks, or one brick, is 7 of
+its radii from every surface, the distance at its centre bounds all of it. A brick with no point in the band holds that
+bound; any other waits for a slot, and until it has one lookups take the next coarser level. A frame composites at
+most 8192 of them, the coarsest level's and the nearest first, and the following frames the rest. At the start the
+windows fill one a frame, the coarsest first, and the first lit frame comes when none waits.
 
 The bricks that need a slot (those within the band of a surface) share a brick cache of fixed memory, a plain cap
 (`--clip-mb`, setting clipMB at run time; by default 1/32 of the GPU's memory, from 128 to 512 MB, and 128 MB where
 that is unknown; on the web, which doesn't tell it, 256 MB, less where the GPU's largest buffer is smaller, and 128 MB
 on touch devices and with the Low preset; 128 MB, then 64, if the GPU has no room for it). It is allocated as the
-scene loads, no larger than the scene can need: a level whose window holds the scene never moves and needs the bricks
-it has, any other at most a window's. A slot holds the brick's distances over its cap and its material ids at 8 bits
-each (RG8, filtered in hardware). A brick that a window takes in drops the one it replaces at once, slots included;
+scene loads, no larger than the levels' windows. A slot holds the brick's distances over its cap and its material ids at 8 bits
+each (RGBA8, two of its nine layers in a texel, filtered in hardware). A brick that a window takes in drops the one it replaces at once, slots included;
 until it is filled and given a slot its page reads unfilled, and every lookup there takes the next coarser level,
-whose window holds the point too, so a lookup always meets a filled brick (the coarsest level's are filled on the
-frame they enter). Slots go to the waiting bricks in an order (`rank`): the coarsest level's first, which every place
+whose window holds the point too, and the coarsest level's are filled first. Slots go to the waiting bricks in an order (`rank`): the coarsest level's first, which every place
 falls back on, then all others by their distance from the eye, counted in voxels of their own level. A cache too small
 for all of them thus ends each level's detail at the same number of its voxels from the eye, where a voxel has about
 the same size on the screen, and a brick always comes after the coarser one around it. The view's direction plays no
 part: what casts a shadow or bounces light into the view is as often outside it. With none free, a brick takes the
-slot of the resident brick that comes last in that order, if that comes after it. Interactive frames spread that
-search over 16 frames and the exchange it finds over the next ones, 256 slots a frame at most, and move one level's
-window a frame; other runs do it whole each frame. Lowering the cap evicts the same way: a place gives up its finest
+slot of the resident brick that comes last in that order, if that comes after it. Counts by rank find
+the place in the order where the slots run out, each frame the eye moves. Lowering the cap evicts the same way: a place gives up its finest
 detail first. Primary visibility is exact: the raster G-buffer for meshes, moving ones drawn from their own triangles
 at the current pose, skinned ones skinned in the vertex stage, unless every joint's box around the vertices it moves lies
 outside one plane of the view (analytic SDF tracing for the furnace), through a
@@ -270,43 +266,17 @@ its centre; an axis it spans whole stays put. The cells a move takes in are then
 are: a lookup where a level has no probe falls back to the coarser levels, up its stack and on through the next
 stacks' top levels, whose last holds the scene.
 
-No frame waits for this work. The rings belong to a job (`RingJob`, job.rs) on a thread of its own, at normal
-priority (lower, other programs that keep every core busy would hold back the light for seconds), with a third of the cores' number of threads (4 at most) to snap on; the web build, which has one thread, runs
-the same function for part of the time a frame has left (probe_job.rs `Slice`), and it can stop between any two cells.
-There workers snap the cells for it (`crew.rs`, `web/crew.js`), one for each core but two, eight at most, and on a touch device
-one for each second core, four at most: each has an instance of the
-wasm and its own copy of the fields and triangles, starts after the one before, and finds the same probes from the same
-code and data. Each always has a few frames' work ahead, which goes on when a newer camera takes over: an answer counts for the
-cells that are still in their window. The page's part is the windows, slots and links, and the snapping only while no worker is ready, where a
-browser gives none, or for a job that gets no answer.
-The job follows the newest camera through
-the levels, the coarsest first: it moves the level's window and gives slots to the cells it knows. The others it snaps in
-8³-cell chunks, in the order in which they are missed: those in view, then those out of it, of a stack's two finest levels after the others. A coarser stack's
-cells inside the finer stack's box have their turn like all others, before the finer ones: they are the light there while the finer have none. Among these the chunk whose spacing is the most
-times the one wanted at its distance (max(s₀, d/K), the footprint lodPx) comes first, then the nearest: coarse before fine
-at one distance, near before far within a level. A finer level
-keeps its old window until its turn, so after a jump the coarse light returns while the old place's slots are still being
-freed. A newer camera takes over after each round of chunks (4; with workers, at every look at their answers), and after each update while
-slots are given out anew; a cell that leaves its window before its turn is
-never snapped. What changed goes to the frame in updates of at most 4096 slots, whose new probes have at most half a
-frame's probe work in texels (an eighth, for the two finest levels' cells out of view). A probe job takes as many of those that are ready as the
-new probes' share of its lists' work covers, and none after one for the two finest levels' cells out of view; its lists spread the first updates of their probes.
-So what a frame traces is bounded whatever the camera does, and after a jump the light comes back as fast as the frames' work allows. An update holds the slots,
-the cell index and the links that go with them, so the probes a frame reads are always consistent. Under fast motion or after a jump the
-picture thus starts from the coarse levels and the fine ones fill in. Scripted runs wait for the job at every camera,
-so they are the same on any machine.
-The first camera is reached the same way (`RingSet::place`). Before the first frame come the coarsest levels, as many as
-have 32768 cells near a surface together, which the web page has stored with the scene's fields for a scene as it opens (src/stored.rs);
-the web build then goes on with the others for as long as pipelines wait to compile, as nothing could be drawn sooner. The job does the rest,
-also while pipelines still compile, so the first lit frame has the finer probes where the compile leaves time; that frame traces them all.
-Each level's slots are one pool shared by all stacks, a cache over the cells they have snapped: a cell takes a free slot, and with none free the slot
-of the resident ranked last if that ranks after it (rings.rs `rank`): the coarsest stack's come first, whatever the view; then by the distance outside
-the view frustum (0 inside), then coarser stacks before finer ones, then from the eye. So what lies farthest out of view gives way first, then
-the finest stack's, and the last stack always has all its probes. Nothing is taken from a cell while a slot is free. An evicted cell stays known and
-takes a slot back when the view brings it up the ranking, looked at again whenever the view has turned
-or moved by a cell at the window's edge. The rank depends on the view alone, so every way to a view ends with the same probes there.
-A stack's selection box reaches only as far as all its cells in view have a probe (`Boxes::reach`): what a coarser stack lights
-goes over to a finer one only once that one is there.
+The GPU places the probes (place.wgsl), in the frame the windows move: after the clipmap's bricks and before any pass reads
+a probe. The CPU moves the windows (rings.rs) and hands over the boxes of cells that entered. A cell that entered gives
+up what its page held before, then walks the field from its centre to the nearest surface; one with a surface within
+reach waits for a slot.
+Each level's slots are one pool shared by all stacks, a cache over those cells. Cells and slots are ranked: the coarsest
+stack's come first, whatever the view; then those in view, the larger the cell looks; then the others, the nearer to the
+view. Counts by rank give the rank at which the slots run out. Slots past it are freed, and the
+waiting cells before it get the free ones, the lowest ranks first. So what lies farthest out of view gives way first, and the last stack always has
+all its probes. The ranks follow the camera every frame it moves. A cell without a slot is marked, and lookups there fall
+back to the coarser levels. Slots that changed, and the probes whose parents did, then get their links anew, and a new
+slot's light starts empty; the schedule (below) updates those first.
 Each (stack, level) pair thus holds about (2K)² × surface density
 probes with the same texel count, so probe memory, the probe count the scheduler walks and the cascade passes grow
 with the number of stacks, log₂(scene size / K·s₀), not with the scene's area.
@@ -346,18 +316,13 @@ window's edge. Cells that enter are new slots like any
 other (below): every slice is due, so they trace and merge their parents in the frame they enter.
 
 Each level keeps a fixed pool of probe slots (1.25× its first fill, 16 spare at least for each stack), and each window a toroidal cell index
-(world cell a at a mod dims, offset per level in the shaders), so a move frees the slots of the cells that left,
-snaps the cells that entered against the CPU geometry by the same per-cell rule as above (a cell's probe
-depends only on the geometry at it and at its neighbour along the normal), relinks that level and the levels that
-merge into it, and uploads only their slots, index, links and origin (runs of changed entries, merged across small
-gaps); a short pass zeroes the new slots' contribution stamps and light visibility words on the GPU. A cell that
-comes back while the slot it left is still free (free slots are reused longest-free first) takes that slot back, with
-the same probe, and keeps its light visibility words: they are that probe's, and the light visibility pass leaves free
-slots alone. Nothing is reordered and no radiance moves.
+(world cell a at a mod dims, offset per level in the shaders), so a move frees the slots of the cells that left and
+snaps the cells that entered (a cell's probe
+depends only on the geometry at it and at its neighbour along the normal). Nothing is reordered and no radiance moves.
 A probe whose parents change, because one took a slot or gave it up, or got its first light, runs whole again, and so do the
 probes that merge it: a neighbour with other parents would else differ from it until the sweep has passed both. A merge takes only
 parents that have run in their slot: the light a scene starts with is irradiance, and their radiance is not theirs until then.
-Where a probe's parents are all still to come (not snapped yet, or without a slot: the links say so), it waits for one. Where there are none and none will
+Where a probe's parents are all still to come (without a slot: the links say so), it waits for one. Where there are none and none will
 come (no surface in the parent level's cells around it, or outside that level's window), it runs on its own, without light from past its reach.
 The start light is stored for the cells of the coarsest spacings only. A finer probe is not given any from them: it waits for its first update like any other, and lookups
 read the coarser probes in its place, by the side and the normal of the surface they light. The first probes of a scene are new ones too.
@@ -367,7 +332,7 @@ near trace's merged light, the reflections, and the light of the surfaces both t
 probe is marked as without light (the alpha of its cosine irradiance, which also marks buried probes), and no lookup
 reads it, the solver's own included, until its first update: that traces the whole probe, all its slices in one frame,
 and writes the time of arrival in the mark's place. A probe that stops being buried arrives then too; one that has light
-already, its own from the cell it takes back or the scene's stored start light, arrives as its slot is reset. A probe that is a share r of the way in weighs r times as much as it will against the other
+already, the scene's stored start light, arrives as its slot is reset. A probe that is a share r of the way in weighs r times as much as it will against the other
 probes of its level, and the level covers twice the weighted mean of those shares of what it will cover, at most all of it (so a
 cell with old probes among the new needs no coarser level, and reads none), so the picture
 goes over from what the coarser levels, or the neighbours that were there, showed. Where no other probe is there, the
