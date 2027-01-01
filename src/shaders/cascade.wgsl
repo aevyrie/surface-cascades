@@ -144,8 +144,10 @@ fn texel_id(i0: u32) -> Tx {
     else { i = (e >> 2u) * span + i % span; }   // slices are consecutive within a probe
   } else if (i >= u32(A.w) * rr) { return t; }
   if (g_watch) { g_since = g_need[4u * u32(lvl.num.y) + 4u * (u32(C.w) + i / (rr / slices(r)))]; }
-  t.ok = true; t.s = i; t.k = i / rr;
-  let e = entry_of(A.z + i32(t.k));
+  t.s = i; t.k = i / rr;
+  // (a slot without a probe has nothing to trace, nor an entry)
+  let g = A.z + i32(t.k); if (g_pn[g].x > 5e8) { return t; }
+  t.ok = true; let e = entry_of(g);
   if (is_top(casc.lv)) { t.ok = e == casc.lv; } else { casc.lv = e; casc.ulv = e + 1; }
   t.uv = z_dec(i % rr); t.i = t.k * rr + t.uv.y * r + t.uv.x;
   return t;
