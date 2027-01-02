@@ -65,7 +65,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   if (li == 1u && frame.lod2.w > 0.) {
     let at = 4 * g + 3; let a = bitcast<f32>(g_need[at]); let b = dot(V, vec3f(.2126, .7152, .0722));
     // (a probe that waits for its first update stays marked so)
-    if (g_need[at] != 1u && abs(a - b) > CHANGE_REL * max(a, b)) { g_need[at] = bitcast<u32>(b); g_need[at - 1] = u32(frame.lod2.w); mark_probe(g, M_LIGHT); }
+    if (g_need[at] != 1u && abs(a - b) > CHANGE_REL * max(a, b)) { g_need[at] = bitcast<u32>(b); g_need[at - 1] = u32(frame.lod2.w); }
   }
   irr_out[o] = pd_pack(V, select(pd_at(q, k), V, first), w);
 }
