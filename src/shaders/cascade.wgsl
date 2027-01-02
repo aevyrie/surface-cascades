@@ -269,9 +269,11 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
     if (changed) { wait_for(wave.n.yz, gs, wake_key(rel, (t.ent & 2u) != 0u), (1u << (span / SUB_TEXELS)) - 1u); }
     // (a slice the sweep updates by its steps counts from the first of them)
     if (!part || (swp && t.s % span == 0u)) { g_need[gu] = st; }
-    if (g_need[gk + 2u] == st) { mark_probe(i32(g), M_LIGHT); }
     // the probe's integration follows: at level 0 always, a coarser one's where its light changed
-    if (casc.lv % lvx.st.x == 0) { integrate(0u, g); } else if (g_need[gk + 2u] == st) { integrate(1u, g); }
+    if (casc.lv % lvx.st.x == 0) { integrate(0u, g); } else if (g_need[gk + 2u] == st) {
+      integrate(1u, g);
+      let w = wave.m.w + g / 32u; let b = 1u << (g % 32u); if ((atomicLoad(&work[w]) & b) == 0u) { atomicOr(&work[w], b); }   // its near field's hits read such light (schedule.wgsl near_late)
+    }
   }
 }
 

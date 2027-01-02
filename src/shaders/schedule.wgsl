@@ -6,15 +6,13 @@
 // changed, by the size of the change. What one half doesn't use goes to the other.
 // In the order they run:
 // - clear: the frame's counters.
-// - tops, nodes: down the tree of the level entries' blocks (blocks.wgsl), to the blocks in which something happened since `look`
-//   last went through them, those that a moving object came near, and the rest by turns.
-// - cells, reach: of the blocks that a moving object reaches the probes it does, and of those the slices, which wait from now on,
-//   with the part of their texels that was reached.
+// - movers, meet, cells, reach: what the moving objects reach: of the tree of the level entries' blocks (blocks.wgsl) the nodes, of those
+//   the blocks, those blocks' probes, and of those the slices, which wait from now on, with the part of their texels that was reached.
+// - tops, nodes: down the tree to the blocks in which something happened since `look` last went through them, and the rest by turns.
 // - look: per probe of the listed blocks what it is due for, as a bit in its run's masks, which keep the others'; its marks go on to
 //   its parents.
 // - nears: how overdue the near fields are.
-// - sums: how many bits the masks have, per NODE of their words and per run.
-// - sizes: the next passes' dispatches, after `tops`, `nodes` and `cells`.
+// - sizes: the next passes' dispatches, after `movers`, `meet`, `cells`, `tops` and `nodes`.
 // - count: the texels that wait and whose turn it is, per run and key.
 // - choose: one thread shares the work out.
 // - place: the waiting slices that run go to the lists, the others wait on.
@@ -30,10 +28,10 @@ struct Sched {
   n: vec4u,      // runs, this frame's stamp, its work, probes
   at: vec4u,     // where in `work` start: the probes' state, what `choose` decides, the words `clear` zeroes, and how many
   slot: vec4u,   // the waiting slices' words, their nodes (waits.wgsl), how many nodes, per run and turn the node to go on from
-  lists: vec4u,  // the frame's lists, -, the irradiance passes' counters, their lists
+  lists: vec4u,  // the frame's lists, the list of `meet`, the irradiance passes' counters, their lists
   more: vec4u,   // the sweeps' state, the lists of `cells`, of `reach`, their room
   tree: vec4u,   // the lists of `nodes`, of `look`; in `need` the tops' words, how many tops
-  need: vec4u,   // 1: every block is looked at; the cell index in `need`, the first coarse probe, the cascades' scratch in `work`
+  need: vec4u,   // 1: every block is looked at; the cell index in `need`, the near fields' mask, the cascades' scratch in `work`
   tab: vec4u,    // in `tab`: the emitters, how many, the poses, how many
   hits: vec4u,   // the cascades' lists in `work`: the hits', the seams', that of the texels with seams; the seams' room
   disp: vec4u,   // words between two dispatches' uniforms; 1: every probe counts as read; level entries; levels per stack
@@ -76,24 +74,37 @@ fn relinked(g: u32) -> u32 { return su.at.x + g; }
 fn state(g: u32, w: u32) -> u32 { return su.at.x + su.n.w + STATE * g + w; }
 
 // A run's masks, one bit per probe: in a new cell, which something visible reads, or nothing yet (LATER); swept with what something
-// visible reads; swept with the rest, in each of IDLE_SWEEPS sweeps; and, not counted, read for a pixel, and with a near field that
-// is out of date. They stay from frame to frame: `look` writes those of the probes it goes through
-const NEW: u32 = 0u; const READ: u32 = 1u; const REST: u32 = 2u; const LATER: u32 = 6u; const CLASSES: u32 = 7u; const DIRECT: u32 = 7u; const NEAR: u32 = 8u; const MASKS: u32 = 9u;   // = schedule.rs
+// visible reads; swept with the rest, in each of IDLE_SWEEPS sweeps; and, not counted, read for a pixel. They and the numbers of
+// their bits, per NODE of their words and per run, stay from frame to frame, in step: `look` changes those of the probes it goes through
+const NEW: u32 = 0u; const READ: u32 = 1u; const REST: u32 = 2u; const LATER: u32 = 6u; const CLASSES: u32 = 7u; const DIRECT: u32 = 7u; const MASKS: u32 = 8u;   // = schedule.rs
 const NODE: u32 = 32u;        // words of a mask in a node
 fn mask_at(i: u32, c: u32, w: u32) -> u32 { return su.run[i].b.y + c * su.run[i].b.x + w; }
-fn node_at(i: u32, c: u32, n: u32) -> u32 { return su.run[i].b.z + c * ((su.run[i].b.x + NODE - 1u) / NODE) + n; }
+fn node_at(i: u32, c: u32, n: u32) -> u32 { return su.run[i].b.z + CLASSES + c * ((su.run[i].b.x + NODE - 1u) / NODE) + n; }
+fn tot_at(i: u32, c: u32) -> u32 { return su.run[i].b.z + c; }
+fn counted(i: u32, c: u32, w: u32, n: u32) { if (c < CLASSES && n != 0u) { atomicAdd(&work[node_at(i, c, w / NODE)], n); atomicAdd(&work[tot_at(i, c)], n); } }
+// of class c the bits `b` of word w, set or not
+fn set_bits(i: u32, c: u32, w: u32, b: u32) { let old = atomicOr(&work[mask_at(i, c, w)], b); counted(i, c, w, countOneBits(b & ~old)); }
+fn drop_bits(i: u32, c: u32, w: u32, b: u32) { let old = atomicAnd(&work[mask_at(i, c, w)], ~b); counted(i, c, w, 0u - countOneBits(b & old)); }
+// The coarse probes whose near field is out of date, a bit per probe of all levels (also cascade.wgsl, where its light changes); of a
+// slot without an active probe it says nothing
+fn near_word(g: u32) -> u32 { return su.need.z + g / 32u; }
+fn near_late(g: u32) { let b = 1u << (g % 32u); if ((wl(near_word(g)) & b) == 0u) { atomicOr(&work[near_word(g)], b); } }
+// those of the 32 probes from g on
+fn near_bits(g: u32) -> u32 {
+  let s = g % 32u; let lo = wl(near_word(g)) >> s; if (s == 0u) { return lo; }
+  return lo | (wl(near_word(g) + 1u) << (32u - s));
+}
 
-// The words `clear` zeroes (schedule.rs zeroed): per run and class the bits; the near fields due, by how overdue; per run and key
+// The words `clear` zeroes (schedule.rs zeroed): the near fields due, by how overdue; per run and key
 // the texels that wait; per run the entries in each of its lists; single counters, last the two of the
 // probes that integrate (su.lists.z)
 const NEAR_KEYS: u32 = 32u;
-fn tot_at(i: u32, c: u32) -> u32 { return su.at.z + i * CLASSES + c; }
-fn near_hist(k: u32) -> u32 { return su.at.z + su.n.x * CLASSES + k; }
-fn hist(i: u32, k: u32) -> u32 { return su.at.z + su.n.x * CLASSES + NEAR_KEYS + i * KEYS + k; }
+fn near_hist(k: u32) -> u32 { return su.at.z + k; }
+fn hist(i: u32, k: u32) -> u32 { return su.at.z + NEAR_KEYS + i * KEYS + k; }
 const L_NEW: u32 = 0u; const L_SUB: u32 = 1u; const L_STEP: u32 = 2u; const L_SLICE: u32 = 3u; const LISTS: u32 = 4u;
-fn cnt_at(i: u32, l: u32) -> u32 { return su.at.z + su.n.x * (CLASSES + KEYS) + NEAR_KEYS + i * LISTS + l; }
-const C_NEAR: u32 = 0u; const C_NEAR_PART: u32 = 1u; const C_CELLS: u32 = 2u; const C_REACH: u32 = 3u; const C_NODES: u32 = 4u; const C_LOOK: u32 = 5u;
-fn one_at(c: u32) -> u32 { return su.at.z + su.n.x * (CLASSES + KEYS + LISTS) + NEAR_KEYS + c; }
+fn cnt_at(i: u32, l: u32) -> u32 { return su.at.z + su.n.x * KEYS + NEAR_KEYS + i * LISTS + l; }
+const C_NEAR: u32 = 0u; const C_NEAR_PART: u32 = 1u; const C_CELLS: u32 = 2u; const C_REACH: u32 = 3u; const C_NODES: u32 = 4u; const C_LOOK: u32 = 5u; const C_MEET: u32 = 6u;
+fn one_at(c: u32) -> u32 { return su.at.z + su.n.x * (KEYS + LISTS) + NEAR_KEYS + c; }
 
 // What `choose` decides, per run: where its lists start, the ends of its new cells'
 // probes that run (NEW, LATER); then per sweep the steps and probes it goes through, from (step, probe) up to (step, probe). Then, once, the
@@ -113,7 +124,7 @@ fn put(i: u32, n: u32) {
   let x = min(n, 65535u);
   args[3u * i] = x; args[3u * i + 1u] = select(0u, (n + x - 1u) / max(x, 1u), n > 0u); args[3u * i + 2u] = 1u;
 }
-const A_CELLS: u32 = 0u; const A_REACH: u32 = 1u; const A_NODES: u32 = 2u; const A_LOOK: u32 = 3u; const A_CASC: u32 = 4u; const A_NEAR: u32 = 5u; const A_IRR: u32 = 6u; const A_MERGE: u32 = 8u;   // = schedule.rs
+const A_CELLS: u32 = 0u; const A_REACH: u32 = 1u; const A_NODES: u32 = 2u; const A_LOOK: u32 = 3u; const A_MEET: u32 = 4u; const A_CASC: u32 = 5u; const A_NEAR: u32 = 6u; const A_IRR: u32 = 7u; const A_MERGE: u32 = 9u;   // = schedule.rs
 
 @compute @workgroup_size(64)
 fn clear(@builtin(global_invocation_id) gid: vec3u) { if (gid.x < su.at.w) { ws(su.at.z + gid.x, 0u); } }
@@ -233,7 +244,7 @@ fn place_at(w: u32) -> vec3i { return vec3i((vec3u(w) >> vec3u(6u, 14u, 22u)) & 
 fn of_four(li: u32) -> vec3i { return vec3i(vec3u(li, li >> 2u, li >> 4u) & vec3u(3u)); }
 fn holds(at: i32) -> bool { return need_at(at + M_HAS) != 0u; }
 fn news(at: i32) -> bool {
-  let n = newest(at, (1u << u32(M_PLACED)) | (1u << u32(M_LIGHT)) | (1u << u32(M_READ)) | (1u << u32(M_LINKS)));
+  let n = newest(at, (1u << u32(M_PLACED)) | (1u << u32(M_READ)) | (1u << u32(M_LINKS)));
   return n != 0u && n >= need_at(at + M_SEEN);
 }
 fn node_turn(e: i32, q: vec3i) -> bool { return (u32(e + q.x + 3 * q.y + 5 * q.z) + su.n.y) % TURNS == 0u; }
@@ -248,35 +259,22 @@ fn tops(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   let q = 4 * vec3i(x % D.x, (x / D.x) % D.y, x / (D.x * D.y)) + of_four(li);
   let on = i < su.tree.w && (every || holds(at) || news(at));
   if (on && all(q < tree_dims(e, 1))) {
-    let n = tree_at(e, 1, q); let has = holds(n); var go = every || news(n) || (has && node_turn(e, q));
-    if (has) {
-      atomicStore(&w_has, 1u); let b = tree_box(e, 1, q);
-      for (var p = 0u; p < su.tab.w && !go; p++) { go = pose_gap(p, e, b) < reach_ends(u32(e), emits(p)).y; }
-    }
+    let n = tree_at(e, 1, q); let has = holds(n); if (has) { atomicStore(&w_has, 1u); }
+    let go = every || news(n) || (has && node_turn(e, q));
     if (go) { ws(su.tree.x + atomicAdd(&work[one_at(C_NODES)], 1u), pack_place(e, q)); }
   }
   workgroupBarrier();
   if (on && li == 0u) { need_put(at + M_SEEN, su.n.y); need_put(at + M_HAS, atomicLoad(&w_has)); }
 }
 
-// A workgroup per listed node, a thread per block of it. One that a pose reaches goes to the list of `cells` too, two words: the
-// pose and the entry, and its place.
+// A workgroup per listed node, a thread per block of it
 @compute @workgroup_size(64)
 fn nodes(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
   let j = flat_wg(wid, nwg); let on = j < wl(one_at(C_NODES)); var w = 0u; if (on) { w = wl(su.tree.x + j); }
   let e = place_entry(w); let q = place_at(w); let m = 4 * q + of_four(li);
   if (on && all(m < block_dims(e))) {
-    let at = tree_at(e, 0, m); let has = holds(at); var go = su.need.x != 0u || news(at) || (has && node_turn(e, q));
-    if (has) {
-      atomicStore(&w_has, 1u); let b = tree_box(e, 0, m);
-      for (var p = 0u; p < su.tab.w; p++) {
-        let d = pose_gap(p, e, b); let lit = emits(p); if (d >= reach_ends(u32(e), lit).y) { continue; }
-        if (d < near_end(u32(e), lit)) { go = true; }
-        if (d < 0.) { mark_block(e, m, M_MOVER, su.n.y); }
-        let n = atomicAdd(&work[one_at(C_CELLS)], 1u);
-        if (n < su.more.w) { ws(su.more.y + 2u * n, (p << 6u) | u32(e)); ws(su.more.y + 2u * n + 1u, pack_place(e, m)); }
-      }
-    }
+    let at = tree_at(e, 0, m); let has = holds(at); if (has) { atomicStore(&w_has, 1u); }
+    let go = su.need.x != 0u || news(at) || (has && node_turn(e, q));
     if (go) { ws(su.tree.y + atomicAdd(&work[one_at(C_LOOK)], 1u), pack_place(e, m)); }
   }
   workgroupBarrier();
@@ -290,15 +288,51 @@ fn block_probe(e: i32, m: vec3i, li: u32) -> i32 {
   return bitcast<i32>(need_at(i32(su.need.y) + D.w + t.x + D.x * (t.y + D.y * t.z)));
 }
 
+// ---- what the poses reach. A thread per pose and level entry: the nodes that hold probes it reaches go to the list of `meet`, two words
+// each: the pose and the entry, and the place. Along an axis the window's blocks b0 to b1 that its box touches lie at places from
+// b0 + block_first on, past the last from 0 on again.
+fn next_node(p: i32, n: i32) -> i32 { let m = p % n; return p + min(BLOCK - m % 4, n - m); }
+@compute @workgroup_size(64)
+fn movers(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
+  let i = flat_wg(wid, nwg) * 64u + li; let ne = su.disp.z; if (i >= su.tab.w * ne) { return; }
+  let p = i / ne; let e = i32(i % ne); let o = pose_at(p); let s = lvx.c[e].x; let far = reach_ends(u32(e), emits(p)).y; let D = vec3f(lvx.b[e].xyz);
+  let c = (t3(o) - lvx.d[e].xyz) / s; let r = (tab[o + 3u] + moved_tol(u32(e)) + far) / s + 1.;
+  if (any(c + r < vec3f(0.)) || any(c - r >= D)) { return; }
+  let B = block_dims(e); let g = block_org(e); let f = block_first(e);
+  let p0 = (vec3i(clamp(floor(c - r), vec3f(0.), D - 1.)) + g) / BLOCK + f; let p1 = (vec3i(clamp(floor(c + r), vec3f(0.), D - 1.)) + g) / BLOCK + f;
+  let q0 = (p0 % B) / 4;
+  for (var z = p0.z; z <= p1.z; z = next_node(z, B.z)) {
+    let qz = (z % B.z) / 4; if (z != p0.z && qz == q0.z) { break; }   // (the last is the first, whose blocks come from both ends of the window)
+    for (var y = p0.y; y <= p1.y; y = next_node(y, B.y)) {
+      let qy = (y % B.y) / 4; if (y != p0.y && qy == q0.y) { break; }
+      for (var x = p0.x; x <= p1.x; x = next_node(x, B.x)) {
+        let qx = (x % B.x) / 4; if (x != p0.x && qx == q0.x) { break; }
+        let q = vec3i(qx, qy, qz); if (!holds(tree_at(e, 1, q)) || pose_gap(p, e, tree_box(e, 1, q)) >= far) { continue; }
+        let n = atomicAdd(&work[one_at(C_MEET)], 1u); if (n < su.more.w) { let at = su.lists.y + 2u * n; ws(at, (p << 6u) | u32(e)); ws(at + 1u, pack_place(e, q)); }
+      }
+    }
+  }
+}
+// A workgroup per pose and node, a thread per block of it: those that hold probes it reaches go to the list of `cells`, as above
+@compute @workgroup_size(64)
+fn meet(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
+  let j = flat_wg(wid, nwg); if (j >= min(wl(one_at(C_MEET)), su.more.w)) { return; }
+  let w = wl(su.lists.y + 2u * j); let p = w >> 6u; let e = i32(w & 63u); let m = 4 * place_at(wl(su.lists.y + 2u * j + 1u)) + of_four(li);
+  if (any(m >= block_dims(e)) || !holds(tree_at(e, 0, m))) { return; }
+  let d = pose_gap(p, e, tree_box(e, 0, m)); if (d >= reach_ends(u32(e), emits(p)).y) { return; }
+  if (d < 0.) { mark_block(e, m, M_MOVER, su.n.y); }
+  let n = atomicAdd(&work[one_at(C_CELLS)], 1u); if (n < su.more.w) { let at = su.more.y + 2u * n; ws(at, w); ws(at + 1u, pack_place(e, m)); }
+}
+
 // Marks the block of probe g; and those of the probes that merge it: in the entries below its own those within a cell of its cell's
-// middle, which may lie a cell of theirs outside their own. fine: level 0's too
+// middle, which may lie a cell of theirs outside their own
 fn cell_at(g: u32) -> vec3i { return index_cell(i32(pn[g].w), i32(pn[su.n.w + g].w)); }
 fn mark_slot(g: u32, kind: i32) { let e = i32(pn[g].w); mark_block(e, cell_block(e, cell_at(g)), kind, su.n.y); }
-fn mark_below(g: u32, fine: bool) {
+fn mark_below(g: u32) {
   let e = i32(pn[g].w); let n = i32(su.disp.w); let r = lvx.c[e].x; let mid = lvx.d[e].xyz + (vec3f(cell_at(g)) + .5) * r;
   for (var j = 0; j < 2; j++) {   // the next finer level's; for a stack's top also the stack before's (rings.rs parent_entry)
     let d = e - select(1, n, j == 1); let there = select(e % n != 0, e % n + 1 == n && d >= 0, j == 1);
-    if (!there || (!fine && d % n == 0)) { continue; }
+    if (!there) { continue; }
     let s = lvx.c[d].x; let a = floor((mid - r - lvx.d[d].xyz) / s - 1.); let z = floor((mid + r - lvx.d[d].xyz) / s + 1.); let D = vec3f(lvx.b[d].xyz);
     if (any(z < vec3f(0.)) || any(a >= D)) { continue; }
     let o = block_org(d); let f = block_first(d); let B = block_dims(d);
@@ -312,7 +346,7 @@ fn mark_below(g: u32, fine: bool) {
 fn bit(i: u32, c: u32, k: u32) -> bool { return ((wl(mask_at(i, c, k / 32u)) >> (k % 32u)) & 1u) != 0u; }
 
 // A workgroup per pose and block: the probes the pose reaches. One within whose near field it comes integrates again, as it may be
-// buried now, and its near field is due; one whose interval it reaches goes to the list of `reach`, two words per 64 slices. (A
+// buried now, and its near field is due; one whose interval it reaches goes to the list of `reach`, three words per 64 slices. (A
 // fine probe that nothing visible reads waits for the sweep, or until something does.)
 @compute @workgroup_size(64)
 fn cells(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
@@ -327,11 +361,11 @@ fn cells(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
   let far = max(d - rr, length(max(abs(l) - t3(o + 16u) - moved_tol(e), vec3f(0.))));
   if (far >= ends.y) { return; }
   if (far < near_end(e, emits(p))) {
-    if ((R.b.w & COARSE) != 0u) { if (atomicMax(&work[state(g, AROUND)], st) < st) { mark_below(g, false); } integrate(g); }
+    if ((R.b.w & COARSE) != 0u) { ws(state(g, AROUND), st); near_late(g); integrate(g); }
     if (d + rr < ends.x) { return; }
   }
   let m = (R.d.z + 63u) / 64u; let n = atomicAdd(&work[one_at(C_REACH)], m);
-  for (var x = 0u; x < m && n + x < su.more.w; x++) { let at = su.more.z + 2u * (n + x); ws(at, g); ws(at + 1u, (p << 16u) | (x << 6u) | e); }
+  for (var x = 0u; x < m && n + x < su.more.w; x++) { let at = su.more.z + 3u * (n + x); ws(at, g); ws(at + 1u, p); ws(at + 2u, (x << 6u) | e); }
 }
 
 fn oct_dec(e: vec2f) -> vec3f {
@@ -353,8 +387,8 @@ fn cone_near(C: vec4f, u: vec3f, lim: f32) -> bool { return C.w + lim >= PI || d
 @compute @workgroup_size(64)
 fn reach(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
   let j = flat_wg(wid, nwg); if (j >= min(wl(one_at(C_REACH)), su.more.w)) { return; }
-  let g = wl(su.more.z + 2u * j); let w = wl(su.more.z + 2u * j + 1u); let e = w & 63u; let p = w >> 16u;
-  let i = run_of(e); let R = su.run[i]; let s = ((w >> 6u) & 1023u) * 64u + li;
+  let g = wl(su.more.z + 3u * j); let p = wl(su.more.z + 3u * j + 1u); let w = wl(su.more.z + 3u * j + 2u); let e = w & 63u;
+  let i = run_of(e); let R = su.run[i]; let s = (w >> 6u) * 64u + li;
   if (s >= R.d.z) { return; }
   let o = pose_at(p); let P = pn[g].xyz; let v = t3(o) - P; let d = length(v); let rr = tab[o + 3u] + moved_tol(e);
   let lim = select(PI, asin(min(rr / max(d, 1e-30), 1.)), d > rr); let un = select(vec3f(0., 0., 1.), v / max(d, 1e-30), d > 0.);
@@ -426,7 +460,7 @@ fn look(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
     let i = run_of(u32(e)); let k = u32(g) - su.run[i].a.x; let bits = probe(i, k); let b = 1u << (k % 32u);
     for (var c = 0u; c < MASKS; c++) {
       let now = ((bits >> c) & 1u) != 0u; if (bit(i, c, k) == now) { continue; }
-      let at = mask_at(i, c, k / 32u); if (now) { atomicOr(&work[at], b); } else { atomicAnd(&work[at], ~b); }
+      if (now) { set_bits(i, c, k / 32u, b); } else { drop_bits(i, c, k / 32u, b); }
     }
   }
   workgroupBarrier();
@@ -441,7 +475,7 @@ fn alive(i: u32, w: u32, m: u32) -> u32 {
   for (var b = m; b != 0u; b &= b - 1u) {
     let k = firstTrailingBit(b); let q = pn[R.a.x + 32u * w + k]; if (q.x > 5e8 || (R.c.w != 0 && i32(q.w) != R.c.x)) { gone |= 1u << k; }
   }
-  if (gone != 0u) { for (var c = 0u; c < MASKS; c++) { atomicAnd(&work[mask_at(i, c, w)], ~gone); } }
+  if (gone != 0u) { for (var c = 0u; c < MASKS; c++) { drop_bits(i, c, w, gone); } }
   return m & ~gone;
 }
 
@@ -466,11 +500,12 @@ fn probe(i: u32, k: u32) -> u32 {
       let x = par[g].idx[j / 4u][j % 4u]; lone = lone && x == -1; if (x < 0) { continue; }
       let p = u32(R.c.z + x);
       if (is_lit(p)) { ready = true; due = due || wl(state(p, STARTED)) > started; }
-      // (`look` goes through a parent next that was not merged, or read, before, or sees light change)
+      // (`look` goes through a parent next that was not merged, or read, before. That light changed around it, it and the other probes that
+      // merge it find on their turns)
       let pl = wl(state(p, LINKED)); if (pl + LATENCY <= st) { atomicMax(&work[state(p, LINKED)], st); if (pl == 0u || pl + HOLD <= st) { mark_slot(p, M_LINKS); } }
       let p0 = atomicLoad(&need[4u * p]); if (px && p0 + LATENCY <= m0) { atomicMax(&need[4u * p], m0); if (p0 == 0u || p0 + HOLD <= m0) { mark_slot(p, M_READ); } }
       let p1 = atomicLoad(&need[4u * p + 1u]); if (rd && p1 + LATENCY <= m1) { atomicMax(&need[4u * p + 1u], m1); if (p1 == 0u || p1 + HOLD <= m1) { mark_slot(p, M_READ); } }
-      let pa = wl(state(p, AROUND)); if (own > pa && atomicMax(&work[state(p, AROUND)], own) < own) { mark_slot(p, M_LINKS); mark_below(p, false); }
+      let pa = wl(state(p, AROUND)); if (own > pa) { atomicMax(&work[state(p, AROUND)], own); }
       around = max(around, pa);
     }
   }
@@ -479,13 +514,13 @@ fn probe(i: u32, k: u32) -> u32 {
   if (!is_lit(g)) { return direct | (1u << select(LATER, NEW, rd)); }
   let idle = (R.b.w & FINE) != 0u;
   if (due || (idle && rd && !bit(i, READ, k) && started + LATENCY < st)) {
-    ws(relinked(g), 0u); ws(state(g, STARTED), st); mark_below(g, true);
+    ws(relinked(g), 0u); ws(state(g, STARTED), st); mark_below(g);
     for (var x = 0u; x < R.d.z; x++) { wait_for(su.slot.xy, R.a.w + k * R.d.z + x, NOW + u32(px), all_subs(i)); }
   }
-  let near = u32((R.b.w & COARSE) != 0u && around != 0u && around >= wl(state(g, NEAR_AT))) << NEAR;
-  if (rd) { return near | direct | (1u << READ); }
-  if (!idle) { return near | (15u << REST); }
-  return near | (1u << (REST + idle_turn(e, q.xyz)));
+  if ((R.b.w & COARSE) != 0u && around != 0u && around >= wl(state(g, NEAR_AT))) { near_late(g); }
+  if (rd) { return direct | (1u << READ); }
+  if (!idle) { return 15u << REST; }
+  return 1u << (REST + idle_turn(e, q.xyz));
 }
 
 // How overdue probe g's near field is, if it is out of date, from 1 on; 0: it traced less than LATENCY frames ago. px, rd: the probe is read
@@ -493,26 +528,20 @@ fn near_due(i: u32, g: u32, px: bool, rd: bool) -> u32 {
   let wait = su.n.y - wl(state(g, NEAR_AT)); if (wait < LATENCY) { return 0u; }
   return 1u + near_key(wait, su.run[i].d.w * select(select(4u, 2u, rd), 1u, px));
 }
+// Of the active probes of word w of run i's masks (not among them: those that wait for their first update) those whose near field is out of date
+fn nears_of(i: u32, w: u32) -> u32 {
+  let m = near_bits(su.run[i].a.x + 32u * w); if (m == 0u) { return 0u; }
+  return m & (wl(mask_at(i, READ, w)) | wl(mask_at(i, REST, w)) | wl(mask_at(i, REST + 1u, w)) | wl(mask_at(i, REST + 2u, w)) | wl(mask_at(i, REST + 3u, w)));
+}
 // A thread per word of a run's masks
 @compute @workgroup_size(64)
 fn nears(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
   let at = share_of(flat_wg(wid, nwg), 64u * 32u); let i = at.x; if (i >= su.n.x) { return; }
   let w = at.y / 32u + li; if (w >= su.run[i].b.x || (su.run[i].b.w & COARSE) == 0u) { return; }
   let px = wl(mask_at(i, DIRECT, w)); let rd = wl(mask_at(i, READ, w));
-  for (var b = alive(i, w, wl(mask_at(i, NEAR, w))); b != 0u; b &= b - 1u) {
+  for (var b = alive(i, w, nears_of(i, w)); b != 0u; b &= b - 1u) {
     let k = firstTrailingBit(b); let due = near_due(i, su.run[i].a.x + 32u * w + k, ((px >> k) & 1u) != 0u, ((rd >> k) & 1u) != 0u);
     if (due > 0u) { atomicAdd(&work[near_hist(due - 1u)], 1u); }
-  }
-}
-
-// A thread per node
-@compute @workgroup_size(64)
-fn sums(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
-  let at = share_of(flat_wg(wid, nwg), 64u * 32u * NODE); let i = at.x; if (i >= su.n.x) { return; }
-  let n = at.y / (32u * NODE) + li; let W = su.run[i].b.x; if (n * NODE >= W) { return; }
-  for (var c = 0u; c < CLASSES; c++) {
-    var s = 0u; for (var w = n * NODE; w < min((n + 1u) * NODE, W); w++) { s += countOneBits(wl(mask_at(i, c, w))); }
-    ws(node_at(i, c, n), s); atomicAdd(&work[tot_at(i, c)], s);
   }
 }
 
@@ -520,6 +549,7 @@ fn sums(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
 fn sizes() {
   put(A_CELLS, min(wl(one_at(C_CELLS)), su.more.w)); put(A_REACH, min(wl(one_at(C_REACH)), su.more.w));
   put(A_NODES, wl(one_at(C_NODES))); put(A_LOOK, wl(one_at(C_LOOK)));
+  put(A_MEET, min(wl(one_at(C_MEET)), su.more.w));
 }
 
 // ---- sharing out the work
@@ -631,7 +661,7 @@ fn integrate(g: u32) {
   if (atomicMax(&work[state(g, INTEGRATES)], su.n.y) >= su.n.y) { return; }
   ws(su.lists.w + su.n.w + atomicAdd(&work[su.lists.z + 1u], 1u), g << 1u);
 }
-fn near_put(g: u32) { ws(atomicAdd(&work[one_at(C_NEAR)], 1u), g << 1u); ws(state(g, NEAR_AT), su.n.y); integrate(g); }
+fn near_put(g: u32) { atomicAnd(&work[near_word(g)], ~(1u << (g % 32u))); ws(atomicAdd(&work[one_at(C_NEAR)], 1u), g << 1u); ws(state(g, NEAR_AT), su.n.y); integrate(g); }
 
 // A thread per word of a run's masks
 @compute @workgroup_size(64)
@@ -646,7 +676,7 @@ fn emit(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
     for (var b = nw; b != 0u; b &= b - 1u) {
       let k = firstTrailingBit(b); let rd = (px >> k) & 1u;
       for (var s = 0u; s < R.d.z; s++) { ws(n, (((32u * w + k) * R.d.z + s) << 2u) | (rd << 1u) | 1u); n++; }
-      ws(state(g0 + k, STARTED), st); ws(relinked(g0 + k), 0u); mark_below(g0 + k, true);
+      ws(state(g0 + k, STARTED), st); ws(relinked(g0 + k), 0u); mark_below(g0 + k); mark_slot(g0 + k, M_LINKS);
       if (coarse) { near_put(g0 + k); }
     }
   }
@@ -667,10 +697,9 @@ fn emit(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   // the near fields
   let least = wl(near_grant(0u)); let some = wl(near_grant(1u));
   let rd = wl(mask_at(i, READ, w));
-  for (var b = wl(mask_at(i, NEAR, w)); b != 0u; b &= b - 1u) {
+  for (var b = nears_of(i, w); b != 0u; b &= b - 1u) {
     let k = firstTrailingBit(b); let key = near_due(i, g0 + k, ((px >> k) & 1u) != 0u, ((rd >> k) & 1u) != 0u); if (key == 0u || key < least) { continue; }
     if (key == least && atomicAdd(&work[one_at(C_NEAR_PART)], 1u) >= some) { continue; }
-    atomicAnd(&work[mask_at(i, NEAR, w)], ~(1u << k));
     near_put(g0 + k);
   }
 }

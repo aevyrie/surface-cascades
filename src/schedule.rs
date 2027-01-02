@@ -24,7 +24,7 @@ const IDLE_LEVELS: usize = 2;
 /// Words per probe of the schedule's state (schedule.wgsl)
 pub const STATE: u32 = 5;
 /// Words of schedule.wgsl per run: its masks, the classes counted in them, what `choose` decides, the keys, the lists
-const MASKS: u32 = 9;
+const MASKS: u32 = 8;
 const CLASSES: u32 = 7;
 const GRANT: u32 = 14;
 const KEYS: u32 = 20;
@@ -32,21 +32,22 @@ const LISTS: u32 = 4;
 /// Words of a mask in a node, keys of the near fields, single counters (the last two: the irradiance passes')
 const NODE: u32 = 32;
 const NEAR_KEYS: u32 = 32;
-const COUNTERS: u32 = 8;
+const COUNTERS: u32 = 9;
 /// A run's flags
 const FINE: u32 = 1;
 const COARSE: u32 = 2;
 const MERGES: u32 = 4;
-/// The dispatches in `args`: the moving objects' two, the tree's two, the cascades', the near fields', the irradiance
+/// The dispatches in `args`: the moving objects' two, the tree's two, the moving objects' first, the cascades', the near fields', the irradiance
 /// passes' two, then each run's merge
 const A_CELLS: u64 = 0;
 const A_REACH: u64 = 1;
 const A_NODES: u64 = 2;
 const A_LOOK: u64 = 3;
-pub const A_CASC: u64 = 4;
-pub const A_NEAR: u64 = 5;
-pub const A_IRR: u64 = 6;
-pub const A_MERGE: u64 = 8;
+const A_MEET: u64 = 4;
+pub const A_CASC: u64 = 5;
+pub const A_NEAR: u64 = 6;
+pub const A_IRR: u64 = 7;
+pub const A_MERGE: u64 = 9;
 /// Bytes of a dispatch's size
 pub const ARGS: u64 = 12;
 
@@ -91,6 +92,7 @@ pub struct Layout {
     pub sched_at: u32,
     grants: u32,
     masks: u32,
+    near: u32,
     sweeps: u32,
     zeroed: u32,
     zeroes: u32,
@@ -117,23 +119,25 @@ impl Layout {
         let sched_at = take(n_total as u64 * (1 + STATE as u64));
         let grants = take((n * GRANT + 3) as u64);
         let masks = take(runs.iter().map(|&(p, _)| mask_words(p) as u64).sum());
+        // the near fields out of date, a bit per probe (schedule.wgsl near_bits reads a word past the last)
+        let near = take(n_total as u64 / 32 + 2);
         // (and behind the sweeps' state the waiting slices', per run and turn)
         let sweeps = take((8 + LATENCY * n) as u64);
-        let zeroes = n * (CLASSES + KEYS + LISTS) + NEAR_KEYS + COUNTERS;
+        let zeroes = n * (KEYS + LISTS) + NEAR_KEYS + COUNTERS;
         let zeroed = take(zeroes as u64);
         let waits = take(units as u64);
         let nodes = take((units / WAIT_NODE) as u64 * WAIT_WORDS as u64);
         let irr = take(2 * n_total as u64);
         // (what moving objects reach beyond it waits for the sweeps)
         let room = units.max(cells / 64);
-        let cells = take(4 * room as u64);
+        let cells = take(7 * room as u64);
         let tree = [marks.count[1], marks.count[0]].map(|n| take(n as u64));
         // (an entry has one texel at least; a probe of a new cell runs whatever the work; the stacks' top levels have room for the
         // slices of all of them each)
         let (most, tops) = (GI_QUALITY[0].1 as u64, crate::rings::MAX_STACKS as u64);
         let lists = take(most + (tops - 1) * most.div_ceil(SUB_TEXELS as u64) * 2 + runs.iter().map(|r| units_per_probe(r.1)).max().unwrap_or(0) as u64);
         let end = take(0);
-        Self { n_total, units, runs: n, sched_at, grants, masks, sweeps, zeroed, zeroes, waits, nodes, irr, cells, tree, room, lists, end }
+        Self { n_total, units, runs: n, sched_at, grants, masks, near, sweeps, zeroed, zeroes, waits, nodes, irr, cells, tree, room, lists, end }
     }
     /// A probe's state words, all 0 for a slot with a new probe (place.wgsl): `first + slot * words` on
     pub fn state(&self) -> (u32, u32) {
@@ -146,14 +150,14 @@ impl Layout {
     /// cascade.wgsl `Wave` n and m, without the segments' number
     pub fn wave(&self) -> [[u32; 4]; 2] {
         // (the state's last word: schedule.wgsl INTEGRATES)
-        [[0, self.waits, self.nodes, 0], [self.state().0 + STATE - 1, self.irr(0).0, self.irr, 0]]
+        [[0, self.waits, self.nodes, 0], [self.state().0 + STATE - 1, self.irr(0).0, self.irr, self.near]]
     }
 }
 
-/// Words of a run's masks and of their nodes, for p probes
+/// Words of a run's masks, of the numbers of their bits and of those per node, for p probes
 fn mask_words(p: u32) -> u32 {
     let w = p.div_ceil(32);
-    MASKS * w + CLASSES * w.div_ceil(NODE)
+    MASKS * w + CLASSES * (1 + w.div_ceil(NODE))
 }
 
 /// schedule.wgsl `Run`
@@ -206,9 +210,9 @@ pub struct Scratch {
     pub stride: u64,
 }
 
-const PASSES: [&str; 15] = ["clear", "tops", "nodes", "cells", "reach", "look", "nears", "sums", "count", "choose", "place", "emit", "sizes", "waves", "after"];
+const PASSES: [&str; 16] = ["clear", "movers", "meet", "cells", "reach", "tops", "nodes", "look", "nears", "count", "choose", "place", "emit", "sizes", "waves", "after"];
 /// those of them that write the sizes of others' dispatches (group 1)
-const SIZERS: usize = 12;
+const SIZERS: usize = 13;
 
 pub struct Schedule {
     u: SchedUniform,
@@ -222,8 +226,8 @@ pub struct Schedule {
     out: wgpu::BindGroup,
     pub args: wgpu::Buffer,
     pipes: [Pipe<wgpu::ComputePipeline>; PASSES.len()],
-    /// workgroups of `sums`, and of `nears` and `emit`
-    groups: [u32; 2],
+    /// workgroups of `nears` and of `emit`
+    groups: u32,
     /// the next frame looks at every block: what the masks say isn't of the frame before
     afresh: bool,
 }
@@ -238,9 +242,10 @@ impl Schedule {
         u.at = [at.sched_at, at.grants, at.zeroed, at.zeroes];
         u.slot = [at.waits, at.nodes, at.units / WAIT_NODE, at.sweeps + 8];
         u.lists = [at.lists, 0, at.irr(0).0, at.irr];
+        u.lists[1] = at.cells + 5 * at.room;
         u.more = [at.sweeps, at.cells, at.cells + 2 * at.room, at.room];
         u.tree = [at.tree[0], at.tree[1], marks.first[0][2] as u32, marks.count[2]];
-        u.need = [1, index, lx.st[2] as u32, scr.at];
+        u.need = [1, index, at.near, scr.at];
         u.hits = [scr.hits, scr.seams[0], scr.seams[1], scr.room];
         u.disp = [scr.stride as u32 / 4, 0, ne as u32, nls as u32];
         let mut table: Vec<[f32; 4]> = vec![];
@@ -281,8 +286,7 @@ impl Schedule {
             let both = [&layout, &out_layout];
             compute_pipeline_entry(device, &format!("schedule {}", PASSES[i]), || format!("{}\n{}\n{}", src("schedule.wgsl"), src("blocks.wgsl"), src("waits.wgsl")), PASSES[i], &both[..1 + (i >= SIZERS) as usize])
         });
-        let over = |probes: u32| u.run[..runs.len()].iter().map(|r| r.a[1].div_ceil(probes)).sum();
-        let groups = [over(64 * 32 * NODE), over(64 * 32)];
+        let groups = u.run[..runs.len()].iter().map(|r| r.a[1].div_ceil(64 * 32)).sum();
         Self { u, ub, table, tab, poses, layout, bg, out, args, pipes, groups, afresh: true }
     }
 
@@ -321,25 +325,28 @@ impl Schedule {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("schedule"), timestamp_writes: timer.writes("schedule") });
         pass.set_bind_group(0, &self.bg, &[]);
         let n = |x: u32| Some([x, 1, 1]);
-        let [sums, emit] = self.groups.map(|g| Some(groups(g)));
-        let moving = self.u.tab[3] > 0;
+        let words = Some(groups(self.groups));
+        let reached = self.u.tab[3] * self.u.disp[2];
         self.run(&mut pass, "clear", n(self.u.at[3].div_ceil(64)), 0);
-        self.run(&mut pass, "tops", Some(groups(self.u.tree[3])), 0);
-        self.run(&mut pass, "sizes", n(1), 0);
-        self.run(&mut pass, "nodes", None, A_NODES);
-        self.run(&mut pass, "sizes", n(1), 0);
-        if moving {
+        if reached > 0 {
+            self.run(&mut pass, "movers", Some(groups(reached.div_ceil(64))), 0);
+            self.run(&mut pass, "sizes", n(1), 0);
+            self.run(&mut pass, "meet", None, A_MEET);
+            self.run(&mut pass, "sizes", n(1), 0);
             self.run(&mut pass, "cells", None, A_CELLS);
             self.run(&mut pass, "sizes", n(1), 0);
             self.run(&mut pass, "reach", None, A_REACH);
         }
+        self.run(&mut pass, "tops", Some(groups(self.u.tree[3])), 0);
+        self.run(&mut pass, "sizes", n(1), 0);
+        self.run(&mut pass, "nodes", None, A_NODES);
+        self.run(&mut pass, "sizes", n(1), 0);
         self.run(&mut pass, "look", None, A_LOOK);
-        self.run(&mut pass, "nears", emit, 0);
-        self.run(&mut pass, "sums", sums, 0);
+        self.run(&mut pass, "nears", words, 0);
         self.run(&mut pass, "count", n(self.u.slot[2].div_ceil(64)), 0);
         self.run(&mut pass, "choose", n(1), 0);
         self.run(&mut pass, "place", n(self.u.slot[2]), 0);
-        self.run(&mut pass, "emit", emit, 0);
+        self.run(&mut pass, "emit", words, 0);
         self.run(&mut pass, "waves", n(1), 0);
     }
 
@@ -435,7 +442,7 @@ mod tests {
         for (n, v) in all.into_iter().chain([("SLICE", SLICE), ("SLICE_WORDS", SLICE_WORDS)]) {
             assert!(c.contains(&format!("const {n}: u32 = {v}u;")), "cascade.wgsl {n}");
         }
-        for (n, v) in [("A_CELLS", A_CELLS), ("A_REACH", A_REACH), ("A_NODES", A_NODES), ("A_LOOK", A_LOOK), ("A_CASC", A_CASC), ("A_NEAR", A_NEAR), ("A_IRR", A_IRR), ("A_MERGE", A_MERGE)] {
+        for (n, v) in [("A_CELLS", A_CELLS), ("A_REACH", A_REACH), ("A_NODES", A_NODES), ("A_LOOK", A_LOOK), ("A_MEET", A_MEET), ("A_CASC", A_CASC), ("A_NEAR", A_NEAR), ("A_IRR", A_IRR), ("A_MERGE", A_MERGE)] {
             assert!(s.contains(&format!("const {n}: u32 = {v}u;")), "schedule.wgsl {n}");
         }
         assert!(s.contains(&format!("const SCR_WORDS: u32 = {}u;", crate::solver::SCR_WORDS)));
