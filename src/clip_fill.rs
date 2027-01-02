@@ -27,6 +27,8 @@ const HEAD: u32 = 16 + 2 * 256;
 const MAX_GROUPS: u32 = 65535;
 /// bricks a run fills at most: a layer of a window one group thick, more than a moving window takes in along an axis
 const RUN: i32 = 4 * NB * NB;
+/// bricks that one submission composites: of a run with more, each part is a submission of its own
+const PART: u32 = 256;
 /// most runs of a level: its window's, in up to three boxes
 const LEVEL_RUNS: usize = 3 * (NB / 4) as usize;
 /// ms of work the GPU gets at once at the start (web/pipelines.js LAG)
@@ -98,12 +100,14 @@ pub struct Pace {
     sent: Option<Option<usize>>,
     /// ms the GPU took for them, as f32 bits; NONE: it isn't done
     took: Arc<AtomicU32>,
+    /// when the GPU was done with what went before them (`after`)
+    from: Arc<std::sync::Mutex<Option<Instant>>>,
 }
 const NONE: u32 = u32::MAX;
 
 impl Pace {
     pub fn new() -> Self {
-        Self { runs: 1, sent: None, took: Arc::new(AtomicU32::new(NONE)) }
+        Self { runs: 1, sent: None, took: Arc::new(AtomicU32::new(NONE)), from: Default::default() }
     }
 
     /// The runs that may go now.
@@ -122,12 +126,25 @@ impl Pace {
         self.runs
     }
 
+    /// The next are of another kind, whose time may be several times as long.
+    pub fn other(&mut self) -> usize {
+        self.runs = (self.runs / 8).max(1);
+        self.runs
+    }
+
+    /// What was submitted so far is not theirs: their time counts from its end.
+    pub fn after(&self, queue: &wgpu::Queue) {
+        *self.from.lock().unwrap() = None;
+        let from = self.from.clone();
+        queue.on_submitted_work_done(move || *from.lock().unwrap() = Some(Instant::now()));
+    }
+
     /// They were submitted. `learn`: how many, at the start.
     pub fn sent(&mut self, queue: &wgpu::Queue, learn: Option<usize>) {
-        let (t, took) = (Instant::now(), self.took.clone());
+        let (t, took, from) = (Instant::now(), self.took.clone(), self.from.clone());
         took.store(NONE, Ordering::Release);
         self.sent = Some(learn);
-        queue.on_submitted_work_done(move || took.store((t.elapsed().as_secs_f32() * 1e3).to_bits(), Ordering::Release));
+        queue.on_submitted_work_done(move || took.store((from.lock().unwrap().unwrap_or(t).elapsed().as_secs_f32() * 1e3).to_bits(), Ordering::Release));
     }
 }
 
@@ -375,6 +392,8 @@ impl ClipFill {
     pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, tex: &wgpu::Texture) {
         let Some(pipes) = self.pipes.iter().map(|p| p.get()).collect::<Option<Vec<_>>>().filter(|_| self.runs) else { return };
         for (k, &(groups, mark)) in self.runs_of.iter().enumerate() {
+            // (the bricks it takes in, 64 a group, in parts; the last one takes what is left, those that waited before too)
+            let parts = if mark { 1 } else { (64 * groups).div_ceil(PART).max(1) };
             enc.clear_buffer(&self.st, 0, Some(HEAD as u64 * 4));
             serial_barrier(enc);
             let enter = groups > 0;
@@ -402,8 +421,21 @@ impl ClipFill {
                         "rank_slots" | "evict" => pass.dispatch_workgroups_indirect(&self.args, 32),
                         "rank_bricks" | "give" => pass.dispatch_workgroups_indirect(&self.args, 0),
                         "cut_ranks" => pass.dispatch_workgroups(1, 1, 1),
+                        _ if parts > 1 => {}
                         _ => pass.dispatch_workgroups_indirect(&self.args, 16),
                     }
+                }
+            }
+            for i in 0..if parts > 1 { parts } else { 0 } {
+                submit_so_far(device, queue, enc);
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sdf bricks"), timestamp_writes: timer.writes("sdf bricks") });
+                pass.set_bind_group(0, &self.g0, &[]);
+                pass.set_bind_group(1, &self.g1, &[(k as u64 * self.stride) as u32]);
+                pass.set_pipeline(&pipes[PASSES.len() - 1]);
+                if i + 1 < parts {
+                    pass.dispatch_workgroups(PART, 1, 1);
+                } else {
+                    pass.dispatch_workgroups_indirect(&self.args, 16);
                 }
             }
             if self.runs_of.len() > 1 || self.paced {

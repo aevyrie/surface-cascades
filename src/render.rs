@@ -313,7 +313,7 @@ fn prepare_gi(
         gi.view.select_pipeline(wdev, &gi.solver, &snap.0);
     }
     // A scene starts with its field: once all has compiled, the GPU fills it around the camera (clipmap.rs), then places the
-    // probes by it (place.rs). The first lit frame traces them all. Until then the web shows the scene's G-buffer in even light (viewer.rs
+    // probes by it (place.rs) and traces them all, over as many frames as it takes. Until then the web shows the scene's G-buffer in even light (viewer.rs
     // encode_start); later frames that wait for a pipeline are held by the page (web/pipelines.js).
     {
         let gi = &mut *gi;
@@ -322,10 +322,18 @@ fn prepare_gi(
         let compiling = crate::web::compiling();
         #[cfg(not(target_arch = "wasm32"))]
         let compiling = false;
-        gi.starting &= compiling || !gi.solver.can_light();
-        gi.waiting = gi.starting || compiling;
         #[cfg(target_arch = "wasm32")]
-        crate::web::set_starting(gi.starting && gi.view.can_start(f));
+        let was = gi.starting;
+        gi.starting &= compiling || !gi.solver.can_light() || !gi.solver.lit() && !f.freeze;
+        // (the probes' first update takes the frames' usual course, but for the view)
+        gi.waiting = compiling || gi.starting && !gi.solver.can_light();
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::web::set_starting(gi.starting && gi.view.can_start(f));
+            if was && !compiling {
+                crate::web::set_status(&if gi.starting { format!("lighting the scene ({:.0}%)...", 100.0 * gi.solver.progress()) } else { String::new() });
+            }
+        }
         if gi.waiting {
             gi.have_image = false;
             if gi.starting {
@@ -358,12 +366,20 @@ fn prepare_gi(
     if let Some(h) = &f.image {
         if let Some(img) = images.get(h) {
             let gi = &mut *gi;
-            gi.view.set_target(wdev, &gi.solver, h.id(), &img.texture_view, &f);
-            gi.have_image = true;
+            if !gi.starting {
+                gi.view.set_target(wdev, &gi.solver, h.id(), &img.texture_view, &f);
+                gi.have_image = true;
+            }
+            #[cfg(target_arch = "wasm32")]
+            if gi.starting && gi.view.can_start(&f) {
+                gi.view.set_target(wdev, &gi.solver, h.id(), &img.texture_view, &f);
+                gi.view.prepare_raster(&mut gi.uploads, &f, Vec2::ZERO);
+                gi.have_image = true;
+            }
             gi.capture_tex = Some((*img.texture).clone());
         }
     }
-    if gi.have_image {
+    if gi.have_image && !gi.starting {
         let gi = &mut *gi;
         gi.view.select_pipeline(wdev, &gi.solver, &f);
         gi.view.prepare(wdev, &queue, &mut gi.uploads, &f, &perf.0);
@@ -393,7 +409,11 @@ fn prepare_gi(
         gi.solver.movers.prepare(&mut gi.uploads, &st, f.movers, f.bounce, f.temporal, f.mover_contact);
     }
     let lod = f.lod.then_some((f.lod_r, gi.solver.grid.2));
-    gi.solver.movers.schedule(&mut gi.uploads, f.eye, lod, crate::solver::MOVER_TEXELS);
+    if gi.solver.lit() || f.freeze {
+        gi.solver.movers.schedule(&mut gi.uploads, f.eye, lod, crate::solver::MOVER_TEXELS);
+    } else {
+        gi.solver.movers.wait();
+    }
     if !f.freeze {
         let t0 = Instant::now();
         gi.solver.prepare(wdev, &mut gi.uploads, f.bounce, f.light_on, &lod_params(&f, f.lod));
@@ -517,13 +537,17 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, queue: Res<RenderQueue
     gi.solver.fields.encode(device.wgpu_device(), &queue, enc, &mut gi.timer);
     if !gi.frame.freeze {
         gi.solver.encode_place(device.wgpu_device(), &queue, enc, &mut gi.timer);
-        gi.solver.cut(device.wgpu_device(), &queue, enc);
     }
     gi.solver.encode_lights(enc, &mut gi.timer);
     if !gi.frame.freeze {
         gi.solver.encode(device.wgpu_device(), &queue, enc, &mut gi.timer);
+        gi.solver.cut(device.wgpu_device(), &queue, enc);
     }
-    if gi.have_image {
+    #[cfg(target_arch = "wasm32")]
+    if gi.have_image && gi.starting {
+        gi.view.encode_start(enc, &mut gi.timer, &gi.solver);
+    }
+    if gi.have_image && !gi.starting {
         gi.view.encode(enc, &mut gi.timer, &gi.solver, &gi.frame);
         for path in std::mem::take(&mut gi.frame.capture_now) {
             let Some(tex) = gi.capture_tex.clone() else { break };

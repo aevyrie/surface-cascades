@@ -660,8 +660,14 @@ takes little longer than one over the longest rays. Only the sum over a texel's 
 - the merge runs in dependency waves, top-down, a run after those it merges into (rings.rs `runs`: each level of all stacks together, but
   the stacks' tops, which merge into each other, one by one): it adds the parents' texels to
   the texel's own, blends into the history and accounts the slices' changes, with no field reads.
-A full update runs in chunks of 2^19
-texels, each through the five kernels, parents' texels first. Bounces arrive one per frame.
+Bounces arrive one per frame.
+
+A full update, which lights a scene at its start, is cut into steps, and each step is a submission of its own, so that no
+job holds the GPU for long on any device: first the probes' shadow factors, 2^16 marches a step, then the cascades, 2^14
+texels a step, each through the five kernels, parents' texels first, then the near fields and the irradiance. A frame takes as
+many steps as the measured time of the last ones lets it, from one on (`Pace`, clip_fill.rs), and none while the GPU is
+still at the last frame's. Until the last step is done the view shows the start light. The field's bricks are composited in parts
+the same way.
 
 - **E7, temporal lag.** After a change, stale probes delay convergence. The step response is
   measured with `--ghost` and `tools/converge.py`.

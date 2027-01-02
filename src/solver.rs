@@ -351,9 +351,15 @@ struct WaveUniform {
     seg: [[CascUniform; 4]; MAXLV],
 }
 
-/// Most workgroups of a dispatch of rays (cascades, near field, mover cascade) that may each leave a hit: more run in chunks
-/// of them, which share a scratch of SCR_WORDS words per ray and a list of the hits (hit_put.wgsl).
-const CHUNK_GROUPS: u32 = 8192;
+/// Most workgroups of a dispatch of rays (cascades, near field, mover cascade) that may each leave a hit: they share a scratch of
+/// SCR_WORDS words per ray and a list of the hits (hit_put.wgsl). Twice what a frame updates.
+const CHUNK_GROUPS: u32 = 2 * GI_QUALITY[0].1 / 64;
+/// Workgroups of a step of a full update, and of a chunk of the movers' rays where they don't fit a dispatch: a quarter of what
+/// a frame updates at the lowest quality, so that no device gets as long a job at the start as later on.
+const STEP_GROUPS: u32 = GI_QUALITY[GI_QUALITY.len() - 1].1 / 256;
+/// Shadow marches of such a step, and how many of these steps a frame takes at most (their list's room).
+const STEP_MARCHES: u32 = GI_QUALITY[GI_QUALITY.len() - 1].1;
+const VIS_STEPS: u32 = 16;
 pub const SCR_WORDS: u32 = 14;
 /// seams listed per chunk of the cascades (cascade.wgsl find): a texel whose seams find no room marches them itself
 const SEAM_ROOM: u32 = 2 * CHUNK_GROUPS * 64;
@@ -403,7 +409,7 @@ impl HitPass {
         let align = device.limits().min_uniform_buffer_offset_alignment as u64;
         let stride = DISP_BYTES.div_ceil(align) * align;
         let mut chunks: Vec<u8> = vec![];
-        for g in (0..groups.max(1)).step_by(CHUNK_GROUPS as usize) {
+        for g in (0..groups.max(1)).step_by(STEP_GROUPS as usize) {
             chunks.extend_from_slice(bytemuck::cast_slice(&[g, 0, scr0, list, 0, 0, 0, 0]));
             chunks.resize(chunks.len().next_multiple_of(stride as usize), 0);
         }
@@ -450,8 +456,11 @@ impl HitPass {
     /// A pass's rays, of which at most `hits` leave a hit, in chunks whose hits the scratch holds: each one's rays and its
     /// uniform's dynamic offset.
     pub fn chunks(&self, rays: u32, hits: u64) -> impl Iterator<Item = (u32, u32)> {
-        let (room, stride) = (CHUNK_GROUPS * 64, self.stride as u32);
-        let most = if hits <= room as u64 { rays.max(1) } else { room };
+        let most = if hits <= CHUNK_GROUPS as u64 * 64 { rays.max(1) } else { STEP_GROUPS * 64 };
+        self.cut(rays, most)
+    }
+    fn cut(&self, rays: u32, most: u32) -> impl Iterator<Item = (u32, u32)> {
+        let stride = self.stride as u32;
         (0..rays.div_ceil(most)).map(move |i| ((rays - i * most).min(most), i * stride))
     }
     /// Start the lists over, in the pass that fills them.
@@ -489,24 +498,42 @@ struct IrrUniform {
 /// The light visibility cache's passes (light_vis.wgsl): the sizes of this frame's work, and per entry point its pipeline
 /// and list binding (`march`: for the marches, then for the probes).
 struct VisPasses {
-    slots: u32,
     args: wgpu::Buffer,
+    /// the marches in steps, of a full update: each step's uniform (`args` with the step's first march), 256 bytes apart, and its group
+    parts: wgpu::Buffer,
+    part_bg: Vec<wgpu::BindGroup>,
     scan: (Pipe<wgpu::ComputePipeline>, wgpu::BindGroup),
     march: (Pipe<wgpu::ComputePipeline>, [wgpu::BindGroup; 2]),
 }
 
-/// `VisPasses::args` as a frame starts, for n probes and that many light slots
-fn vis_sizes(n: u32, slots: u32) -> [u32; 128] {
+/// `VisPasses::args` as a frame starts, for n probes, whose lights get at most `marches` this frame (a probe that gets none asks
+/// again, and a hit that reads it marches itself meanwhile)
+fn vis_sizes(n: u32, marches: u32) -> [u32; 128] {
     let mut v = [0; 128];
-    v[..7].copy_from_slice(&[0, 1, 1, 0, 0, 3 * n, n * (slots + 1) / 2]);
+    v[..7].copy_from_slice(&[0, 1, 1, 0, 0, 3 * n, marches]);
     v[64..70].copy_from_slice(&[0, 1, 1, 0, 1, 0]);
     v
 }
 
+/// A step of a full update, each a submission of its own: in order, as later ones read what earlier ones wrote.
+enum Step {
+    /// the probes' shadow factors, which every hit reads (light_vis.wgsl): STEP_MARCHES marches
+    Factors,
+    /// the cascades: the dispatches (first workgroup, workgroups) of a chunk, all of it, then its part of each run, and the
+    /// place of the first in `disp_ub`
+    Cascades(Vec<(u32, u32)>, usize),
+    /// coarse probes' near fields: rays, and their chunk's offset (HitPass::cut)
+    Near(u32, u32),
+    /// irradiance of a part of the probes (`irr_parts`), and how many
+    Irradiance(usize, u32),
+    /// as it, of the coarse probes (`irr_near_parts`)
+    NearIrradiance(usize, u32),
+}
+
 /// What this frame's update does (decided in `prepare`).
 enum Plan {
-    /// every probe of every level, then the near field of every coarse probe (`near_all` of them)
-    Full { near_all: u32 },
+    /// every probe of every level, then the near field of every coarse probe: this frame these of its steps (`Solver::steps`)
+    Full(std::ops::Range<usize>),
     Lod,
 }
 
@@ -528,15 +555,26 @@ pub struct CascadeGpu {
 }
 
 /// The frames' numbers, and which frames update in full instead.
-#[derive(Default)]
 struct Turns {
     /// the last LOD frame's number, which the shaders stamp into `need` and the schedule's state
     stamp: u32,
     /// (bounce, light_on) of the last full update with LOD wanted; None: the next LOD frame is a full one
     full_key: Option<(bool, bool)>,
+    /// the full update under way: its (bounce, light_on) and the steps done
+    under_way: Option<((bool, bool), usize)>,
+    /// how many steps the GPU gets through in a frame, and whether this frame's were encoded
+    pace: crate::clip_fill::Pace,
+    ran: std::sync::atomic::AtomicBool,
+    /// the next frame's steps are of another kind than this one's
+    other: bool,
+    /// whether a full update ended, the first light of the scene
+    lit: bool,
 }
 
 impl Turns {
+    fn new() -> Self {
+        Self { stamp: 0, full_key: None, under_way: None, pace: crate::clip_fill::Pace::new(), ran: Default::default(), other: false, lit: false }
+    }
     /// Whether a frame updates everything: with LOD off, on the first LOD frame, and whenever bounce or lightOn change.
     fn is_full(&self, want: bool, key: (bool, bool)) -> bool {
         !want || self.full_key != Some(key)
@@ -554,8 +592,8 @@ pub struct Solver {
     /// the runs (rings.rs `runs`), and a full update's chunks of workgroups: the dispatches (first workgroup, workgroups) of
     /// each, all of it and then its part of each run, the last run first
     runs: Vec<usize>,
-    chunks: Vec<Vec<(u32, u32)>>,
-    /// the segments (cascade.wgsl `Wave`), and the dispatches (`Disp`, in the order of `chunks`), `disp_stride` bytes
+    steps: Vec<Step>,
+    /// the segments (cascade.wgsl `Wave`), and the dispatches (`Disp`, in the order of `steps`), `disp_stride` bytes
     /// apart, a dynamic offset of `wave_bg`, at most `disp_max` of them
     wave_ub: wgpu::Buffer,
     disp_ub: wgpu::Buffer,
@@ -602,11 +640,12 @@ pub struct Solver {
     vis_time: f32,
     vis_dyn_time: bool,
     vis_untracked: bool,
-    irr_bg: wgpu::BindGroup,
+    /// a full update's parts of STEP_GROUPS workgroups: the finest probes, one thread each, and the coarse, one workgroup each
+    irr_parts: Vec<wgpu::BindGroup>,
     pub movers: crate::movers::MoverGpu,
     /// per-mesh fields, mesh movers and clipmaps (group 0, bindings 15-17; binding 5 = clipmap in clipmap mode)
     pub fields: crate::clipmap::FieldGpu,
-    irr_bg_near: wgpu::BindGroup,
+    irr_near_parts: Vec<wgpu::BindGroup>,
     /// coarse probes: near field (near_field.wgsl) and integration (near_irr.wgsl)
     near_pipe: Pipe<wgpu::ComputePipeline>,
     near_irr_pipe: Pipe<wgpu::ComputePipeline>,
@@ -624,6 +663,8 @@ pub struct Solver {
     /// per level entry its level's first global probe
     pub bases: Vec<u32>,
     plan: Plan,
+    /// whether LOD is on: a full update then goes over several frames
+    lod_wanted: bool,
     /// the last `prepare`'s CPU sections (ms)
     pub cpu_ms: Vec<(&'static str, f64)>,
     /// frame-uniform LOD fields for this frame: (camera, R), (on, band, hit c0, -)
@@ -848,7 +889,7 @@ impl Solver {
         // (a run's parents merge before it, in a dispatch of their own: the last run first)
         // the dispatches of a full update, the most a frame has: each chunk's, then its part of each run
         let full_groups: u64 = runs.iter().map(|&e| (init.info[e].n as u64 * (init.info[e].r * init.info[e].r) as u64).div_ceil(64) + 3).sum();
-        let disp_max = (full_groups.div_ceil(CHUNK_GROUPS as u64) as usize + 1) * (1 + runs.len());
+        let disp_max = (2 * (full_groups.div_ceil(STEP_GROUPS as u64) as usize + 1) + runs.len()).max(1 + runs.len());
         let align = device.limits().min_uniform_buffer_offset_alignment as u64;
         let disp_stride = DISP_BYTES.div_ceil(align) * align;
         let uniform = |label, size| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -916,8 +957,11 @@ impl Solver {
             let u = uniform_init(device, label, &u);
             bind_group(device, label, &irr_layout, &[irr.as_entire_binding(), u.as_entire_binding(), work.as_entire_binding(), near_buf.as_entire_binding()])
         };
-        let irr_bg = irr_bind("irr", IrrUniform::zeroed());
-        let irr_bg_near = irr_bind("irr near", IrrUniform { list: [0, near_all, 1, 0], near: [near_base, 0, 0, 0] });
+        let irr_parts = (0..n_total).step_by(STEP_GROUPS as usize * 64).map(|at| irr_bind("irr", IrrUniform { list: [at, 0, 0, 0], near: [0; 4] })).collect();
+        let irr_near_parts = (0..near_all)
+            .step_by(STEP_GROUPS as usize)
+            .map(|at| irr_bind("irr near", IrrUniform { list: [at, (near_all - at).min(STEP_GROUPS), 1, 0], near: [near_base, 0, 0, 0] }))
+            .collect();
         let [irr_bg_lod, irr_bg_near_lod] = [0, 1].map(|c| {
             let (count, list) = sched_at.irr(c);
             irr_bind("irr listed", IrrUniform { list: [list, n_total, 1, 0], near: [near_base, count + 1, 0, 0] })
@@ -990,21 +1034,24 @@ impl Solver {
         let p = prelude.clone();
         let vis = prelude.vis_cache().then(|| {
             // the marches and the probes with work, written by the scan (VisArgs: per dispatch [workgroups, 1, 1, count,
-            // mode, first word, marches it holds]), and the lists: 3 words per probe, then 2 per march, with room for one march
-            // per two of the probes' factors
+            // mode, first word, marches it holds]), and the lists: 3 words per probe, then 2 per march of a frame
             let n = n_total + n_mv;
-            let args = storage_init_usage(device, "light vis sizes", &vis_sizes(n, slots as u32), wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::UNIFORM);
-            let list = storage_zeroed(device, "light vis list", 4 * n as u64 * (4 + slots as u64));
+            let args = storage_init_usage(device, "light vis sizes", &vis_sizes(n, 0), wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_SRC);
+            let firsts: Vec<[u32; 64]> = (0..VIS_STEPS).map(|i| std::array::from_fn(|w| if w == 8 { i * STEP_MARCHES } else { 0 })).collect();
+            let parts = storage_init_usage(device, "light vis parts", &firsts, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+            let list = storage_zeroed(device, "light vis list", 4 * (3 * n as u64 + 2 * (VIS_STEPS * STEP_MARCHES) as u64));
             let src = std::sync::Arc::new(move || format!("{}\n{}", p.text().replace(crate::lights::SEEN_STUB, ""), src("light_vis.wgsl")));
-            let part = |at: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &args, offset: at, size: wgpu::BufferSize::new(256) });
+            let part = |buffer, at: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: at, size: wgpu::BufferSize::new(256) });
             let ls = layout(device, "light vis scan", &[storage_entry(0, false), storage_entry(1, false)]);
             let lm = layout(device, "light vis", &[storage_entry(1, false), uniform_entry(2), storage_entry(3, false)]);
             let scan_bg = bind_group(device, "light vis scan", &ls, &[args.as_entire_binding(), list.as_entire_binding()]);
-            let main_bg = [0, 256].map(|at| bind_group_skip(device, "light vis", &lm, &[list.as_entire_binding(), list.as_entire_binding(), part(at), lists.used.as_entire_binding()], &[0]));
+            let main = |buffer, at| bind_group_skip(device, "light vis", &lm, &[list.as_entire_binding(), list.as_entire_binding(), part(buffer, at), lists.used.as_entire_binding()], &[0]);
+            let main_bg = [0, 256].map(|at| main(&args, at));
+            let part_bg = (0..VIS_STEPS as u64).map(|i| main(&parts, 256 * i)).collect();
             let s = src.clone();
             let scan = (compute_pipeline_entry(device, "light vis scan", move || s(), "scan", &[&g0_layout, &ls]), scan_bg);
             let march = (compute_pipeline_entry(device, "light vis", move || src(), "main", &[&g0_layout, &lm]), main_bg);
-            VisPasses { slots: slots as u32, args, scan, march }
+            VisPasses { args, parts, part_bg, scan, march }
         });
         let p = prelude.clone();
         let irr_pipe = compute_pipeline(device, "irradiance", move || format!("{}\n{}", p.text(), src("irradiance.wgsl")), &[&g0_layout, &irr_layout]);
@@ -1028,7 +1075,7 @@ impl Solver {
             prelude,
             cascades,
             runs,
-            chunks: Vec::new(),
+            steps: Vec::new(),
             wave_ub,
             wave_bg,
             disp_ub,
@@ -1059,10 +1106,10 @@ impl Solver {
             vis_time: f32::NAN,
             vis_dyn_time: init.prelude.dynamic_animated(),
             vis_untracked: std::env::var("MOVED_NOW").is_ok_and(|v| v == "0"),
-            irr_bg,
+            irr_parts,
             movers,
             fields,
-            irr_bg_near,
+            irr_near_parts,
             near_pipe,
             near_irr_pipe,
             near_bg,
@@ -1072,9 +1119,10 @@ impl Solver {
             #[cfg(not(target_arch = "wasm32"))]
             bake_light: init.bake_light.lock().unwrap().take(),
             irr,
-            turns: Turns::default(),
+            turns: Turns::new(),
             bases,
             plan: Plan::Lod,
+            lod_wanted: false,
             cpu_ms: vec![],
             lod_u: [[0.0; 4]; 2],
             n_total,
@@ -1121,11 +1169,20 @@ impl Solver {
         self.fields.settled() && self.place.placed() && self.lists.ready()
     }
 
-    /// Between the parts of a full update, which are submissions of their own (clip_fill.rs says why).
+    /// How far the full update under way is, 0..1.
+    #[cfg(target_arch = "wasm32")]
+    pub fn progress(&self) -> f32 {
+        self.turns.under_way.map_or(0.0, |u| u.1 as f32 / self.steps.len().max(1) as f32)
+    }
+
+    /// Whether the scene has its first light: a full update ended.
+    pub fn lit(&self) -> bool {
+        self.turns.lit
+    }
+
+    /// Between the parts of an update, which are submissions of their own (clip_fill.rs says why).
     pub fn cut(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder) {
-        if !matches!(self.plan, Plan::Lod) {
-            crate::gpu_util::submit_so_far(device, queue, enc);
-        }
+        crate::gpu_util::submit_so_far(device, queue, enc);
     }
 
     /// The probes' placement of this frame: after the passes that fill the field, before every pass that reads a probe.
@@ -1133,29 +1190,70 @@ impl Solver {
         self.place.encode(device, queue, enc, timer);
     }
 
+    /// How many of these steps are shadow factors', as many as a frame takes.
+    fn factors(&self, now: &std::ops::Range<usize>) -> u32 {
+        let n = self.steps[now.clone()].iter().take_while(|s| matches!(s, Step::Factors)).count();
+        (n as u32).min(VIS_STEPS)
+    }
+
+    /// The light visibility cache's work of this frame: at most that many marches.
+    fn size_vis(&self, uploads: &mut crate::gpu_util::Uploads, marches: u32) {
+        if let Some(v) = &self.vis {
+            uploads.write_buffer(&v.args, 0, bytemuck::cast_slice(&vis_sizes(self.n_total + self.movers.probes(), marches)));
+        }
+    }
+
     /// Decide this frame's update: everything where `Turns::is_full` says so, else what the schedule chooses on the GPU
-    /// (schedule.rs). A full update ends with the near field of every coarse probe: a coarse probe's irradiance covers
+    /// (schedule.rs). A full update goes on over as many frames as the GPU takes for it (clip_fill.rs `Pace`), with LOD off over one.
+    /// It ends with the near field of every coarse probe: a coarse probe's irradiance covers
     /// [0, start) only through it (near_field.wgsl), and lookups read coarse levels with LOD off too (the irradiance fallback).
     pub fn prepare(&mut self, device: &wgpu::Device, uploads: &mut crate::gpu_util::Uploads, bounce: bool, light_on: bool, lp: &LodParams) {
-        if let Some(v) = &self.vis {
-            uploads.write_buffer(&v.args, 0, bytemuck::cast_slice(&vis_sizes(self.n_total + self.movers.probes(), v.slots)));
-        }
         let want = lp.on && self.cascades.len() > 1;
+        self.lod_wanted = want;
         let key = (bounce, light_on);
+        if std::mem::take(self.turns.ran.get_mut()) {
+            if let (Plan::Full(now), Some((of, at))) = (&self.plan, &mut self.turns.under_way) {
+                *at = now.end;
+                if *at == self.steps.len() {
+                    self.turns.full_key = want.then_some(*of);
+                    self.turns.under_way = None;
+                    self.turns.lit = true;
+                }
+            }
+        }
         if self.turns.is_full(want, key) {
             self.schedule.passed_over();
-            let near_all = self.n_total - self.near_base;
-            // with LOD off every frame is full: the list and the segments stay from the last one
-            if !matches!(self.plan, Plan::Full { near_all: n } if n == near_all) {
+            // (the list and the segments stay from the last full frame)
+            if !matches!(self.plan, Plan::Full(_)) {
                 let list: Vec<u32> = (self.near_base..self.n_total).map(|g| g << 1).collect();
                 uploads.write_buffer(&self.work, 0, bytemuck::cast_slice(&list));
                 self.write_waves(uploads);
-                self.plan = Plan::Full { near_all };
             }
-            self.turns.full_key = want.then_some(key);
+            let at = self.turns.under_way.filter(|u| u.0 == key).map_or(0, |u| u.1);
+            self.turns.under_way = Some((key, at));
+            let mut n = if want { self.turns.pace.next() } else { usize::MAX };
+            if n > 0 && std::mem::take(&mut self.turns.other) {
+                n = self.turns.pace.other();
+            }
+            let mut now = at..at.saturating_add(n).min(self.steps.len());
+            // (a frame of several has steps of one kind, by which the next one's number is told)
+            if want && !now.is_empty() {
+                let kind = |i: usize| std::mem::discriminant(&self.steps[i]);
+                let same = now.clone().take_while(|&i| kind(i) == kind(at)).count();
+                now.end = at + if matches!(self.steps[at], Step::Factors) { same.min(VIS_STEPS as usize) } else { same };
+                if now.end < self.steps.len() && kind(now.end) != kind(at) {
+                    self.turns.other = true;
+                }
+            }
+            let factors = self.factors(&now);
+            if factors > 0 {
+                self.size_vis(uploads, factors * STEP_MARCHES);
+            }
+            self.plan = Plan::Full(now);
             self.lod_u = [[0.0; 4]; 2];
             return;
         }
+        self.size_vis(uploads, lp.work.min(GI_QUALITY[0].1));
         self.turns.stamp += 1;
         let cam = [lp.cam[0], lp.cam[1], lp.cam[2], lp.r];
         // w: the stamp shaders write into `need` this frame (0 = don't mark)
@@ -1182,10 +1280,15 @@ impl Solver {
             groups += (c.info.n * c.info.r * c.info.r).div_ceil(64);
             at.push(groups);
         }
-        self.chunks.clear();
+        self.steps.clear();
+        // (as many marches as the probes can ask for)
+        let most = self.vis.as_ref().map_or(0, |_| self.n_total as u64 * crate::scenes::slots(self.prelude.lights) as u64);
+        self.steps.extend((0..most.div_ceil(STEP_MARCHES as u64)).map(|_| Step::Factors));
+        let mut d = 0;
         let mut recs: Vec<u8> = Vec::new();
-        for g in (0..groups).step_by(CHUNK_GROUPS as usize) {
-            let end = (g + CHUNK_GROUPS).min(groups);
+        for g in (0..groups).step_by(STEP_GROUPS as usize) {
+            let end = (g + STEP_GROUPS).min(groups);
+            let at0 = d;
             let mut runs = vec![(g, end - g)];
             runs.extend(at.windows(2).map(|w| (w[0].max(g), w[1].min(end))).filter(|r| r.0 < r.1).map(|(a, b)| (a, b - a)));
             for &(a, n) in &runs {
@@ -1193,8 +1296,14 @@ impl Solver {
                 recs.extend_from_slice(bytemuck::cast_slice(&[a, n, self.scr0 + (a - g) * 64 * SCR_WORDS, hits, seams, ends, SEAM_ROOM, 0]));
                 recs.resize(recs.len().next_multiple_of(self.disp_stride as usize), 0);
             }
-            self.chunks.push(runs);
+            d += runs.len();
+            self.steps.push(Step::Cascades(runs, at0));
         }
+        let near_all = self.n_total - self.near_base;
+        self.steps.extend(self.hit.cut(near_all * 64, STEP_GROUPS * 64).map(|(rays, at)| Step::Near(rays, at)));
+        let part = |i: usize, n: u32, most: u32| (n - i as u32 * most).min(most);
+        self.steps.extend((0..self.irr_parts.len()).map(|i| Step::Irradiance(i, part(i, self.n_total, STEP_GROUPS * 64))));
+        self.steps.extend((0..self.irr_near_parts.len()).map(|i| Step::NearIrradiance(i, part(i, near_all, STEP_GROUPS))));
         assert!(recs.len() <= self.disp_max * self.disp_stride as usize, "cascade dispatches beyond {}", self.disp_max);
         if groups > 0 {
             uploads.write_buffer(&self.wave_ub, 0, bytemuck::bytes_of(&u));
@@ -1281,7 +1390,7 @@ impl Solver {
 
     /// Encode one solver update: cascades top-down, then probe integration (and, with LOD, the near field of the
     /// coarse probes).
-    pub fn encode(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
+    pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         let get4 = |[a, b, c, d]: &[Pipe<wgpu::ComputePipeline>; 4]| Some([a.get()?, b.get()?, c.get()?, d.get()?]);
         let (Some(words), Some(casc), Some(shade), Some(irr_pipe), Some(near_pipe), Some(near_irr_pipe), true) =
             (self.hit.words.pipe(), get4(&self.casc_pipe), self.hit.pipe.get(), self.irr_pipe.get(), self.near_pipe.get(), self.near_irr_pipe.get(), self.schedule.ready())
@@ -1292,36 +1401,58 @@ impl Solver {
             return;
         }
         let lod = matches!(self.plan, Plan::Lod);
-        self.cut(device, queue, enc);
-        let args = &self.schedule.args;
-        if let Some((v, scan, march)) = self.vis.as_ref().and_then(|v| Some((v, v.scan.0.get()?, v.march.0.get()?))) {
+        // (the GPU is still at the last frame's steps)
+        if matches!(&self.plan, Plan::Full(now) if now.is_empty()) {
+            return;
+        }
+        if !lod {
+            self.cut(device, queue, enc);
+            self.turns.pace.after(queue);
+        }
+        let factors = if let Plan::Full(now) = &self.plan { self.factors(now) } else { 0 };
+        if let Some((v, scan, march)) = self.vis.as_ref().filter(|_| lod || factors > 0).and_then(|v| Some((v, v.scan.0.get()?, v.march.0.get()?))) {
             serial_barrier(enc);
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light vis"), timestamp_writes: timer.writes("light vis") });
+            let begin = |enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer| {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light vis"), timestamp_writes: timer.writes("light vis") }).forget_lifetime();
+                pass.set_bind_group(0, &self.g0, &[]);
+                pass
+            };
             // which of the world and mover probes have work, then their marches, then those probes (light_vis.wgsl:
             // shadow factors)
+            let mut pass = begin(enc, timer);
             pass.set_pipeline(&scan);
-            pass.set_bind_group(0, &self.g0, &[]);
             pass.set_bind_group(1, &v.scan.1, &[]);
             dispatch_1d(&mut pass, self.n_total + self.movers.probes());
+            if factors > 0 {
+                drop(pass);
+                for i in 0..factors {
+                    enc.copy_buffer_to_buffer(&v.args, 0, &v.parts, 256 * i as u64, 32);
+                }
+                for bg in &v.part_bg[..factors as usize] {
+                    self.cut(device, queue, enc);
+                    let mut pass = begin(enc, timer);
+                    pass.set_pipeline(&march);
+                    pass.set_bind_group(1, bg, &[]);
+                    dispatch_1d(&mut pass, STEP_MARCHES);
+                }
+                self.cut(device, queue, enc);
+                pass = begin(enc, timer);
+            }
             pass.set_pipeline(&march);
-            for (bg, at) in v.march.1.iter().zip([0, 256]) {
+            for (bg, at) in v.march.1.iter().zip([0, 256]).skip((factors > 0) as usize) {
                 pass.set_bind_group(1, bg, &[]);
                 pass.dispatch_workgroups_indirect(&v.args, at);
             }
         }
         self.cut(device, queue, enc);
-        if lod {
-            self.schedule.encode(enc, timer);
-        }
-        // the cascades: each chunk's trace, its listed seams' marches and their results, the shading of its hits, then its merge, wave by wave (top-down: each reads
-        // its parent entries' texels, merged by earlier runs)
         let casc_b = self.casc_pipe_b.as_ref().filter(|_| self.vis_frame % 2 == 1).and_then(get4);
         let b = if casc_b.is_some() { " B" } else { "" };
         let casc = casc_b.unwrap_or(casc);
-        // (a LOD frame is one chunk, whose dispatches the schedule sized: all of it, then every run)
-        let whole = [vec![(0, 0); 1 + self.runs.len()]];
-        let mut d = 0;
-        for runs in if lod { &whole[..] } else { &self.chunks } {
+        let args = &self.schedule.args;
+        // A chunk of the cascades: its trace, its listed seams' marches and their results, the shading of its hits, then its
+        // merge, wave by wave (top-down: each reads its parent entries' texels, merged by earlier runs). Its dispatches lie from
+        // `first` on: all of it, then its part of each run. (A LOD frame is one chunk, whose dispatches the schedule sized.)
+        let cascades = |enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, runs: &[(u32, u32)], first: usize| {
             for (pipe, name, range) in [(Some(&casc[0]), "trace", 0..1), (Some(&casc[1]), "march", 0..1), (Some(&casc[2]), "resolve", 0..1), (None, "shade", 0..1), (Some(&casc[3]), "merge", 1..runs.len())] {
                 let label = format!("cascade {name}{b}");
                 let Some(pipe) = pipe else {
@@ -1338,7 +1469,7 @@ impl Solver {
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, &self.g0_casc, &[]);
                 for j in range {
-                    pass.set_bind_group(1, &self.wave_bg, &[((d + j) as u64 * self.disp_stride) as u32]);
+                    pass.set_bind_group(1, &self.wave_bg, &[((first + j) as u64 * self.disp_stride) as u32]);
                     match name {
                         "march" => pass.dispatch_workgroups_indirect(&self.hit.args, SEAMS),
                         "resolve" => pass.dispatch_workgroups_indirect(&self.hit.args, ENDS),
@@ -1347,60 +1478,66 @@ impl Solver {
                     }
                 }
             }
-            d += runs.len();
-            self.cut(device, queue, enc);
-        }
-        let near_all = if let Plan::Full { near_all } = self.plan { near_all } else { 0 };
-        // (a LOD frame's near fields fit one chunk)
-        let chunks: Vec<_> = if lod { vec![(0, 0)] } else { self.hit.chunks(near_all * 64, near_all as u64 * 64).collect() };
-        for (rays, at) in chunks {
+        };
+        // the near fields of `rays` / 64 coarse probes of the list, from a chunk's first on (None: those the schedule listed, which fit one)
+        let near = |enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, rays: Option<u32>, at: u32| {
             serial_barrier(enc);
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("near field"),
-                timestamp_writes: timer.writes("near field"),
-            });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near field"), timestamp_writes: timer.writes("near field") });
             self.hit.start(&mut pass, &words);
             pass.set_pipeline(&near_pipe);
             pass.set_bind_group(0, &self.g0, &[]);
             pass.set_bind_group(1, &self.near_bg, &[at]);
-            if lod {
-                pass.dispatch_workgroups_indirect(args, ARGS * A_NEAR);
-            } else {
-                dispatch_1d(&mut pass, rays);
+            match rays {
+                Some(n) => dispatch_1d(&mut pass, n),
+                None => pass.dispatch_workgroups_indirect(args, ARGS * A_NEAR),
             }
             drop(pass);
             self.hit.shade(enc, timer, "near field hits", &shade, &self.g0, &self.hit_bg_near);
+        };
+        if let Plan::Full(now) = &self.plan {
+            if now.start == 0 {
+                // (every slot's links are merged from here on)
+                enc.clear_buffer(&self.work, 4 * self.sched_at.sched_at as u64, Some(4 * self.n_total as u64));
+            }
+            for step in &self.steps[now.clone()] {
+                match step {
+                    Step::Factors => continue,
+                    Step::Cascades(runs, first) => cascades(enc, timer, runs, *first),
+                    &Step::Near(rays, at) => near(enc, timer, Some(rays), at),
+                    &(Step::Irradiance(i, n) | Step::NearIrradiance(i, n)) => {
+                        let (pipe, bg, threads) = if matches!(step, Step::Irradiance(..)) { (&irr_pipe, &self.irr_parts[i], n) } else { (&near_irr_pipe, &self.irr_near_parts[i], n * 64) };
+                        serial_barrier(enc);
+                        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("irradiance"), timestamp_writes: timer.writes("irradiance") });
+                        pass.set_pipeline(pipe);
+                        pass.set_bind_group(0, &self.g0_irr, &[]);
+                        pass.set_bind_group(1, bg, &[]);
+                        dispatch_1d(&mut pass, threads);
+                    }
+                }
+                self.cut(device, queue, enc);
+            }
+            self.turns.ran.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.schedule.encode(enc, timer);
+            cascades(enc, timer, &vec![(0, 0); 1 + self.runs.len()], 0);
             self.cut(device, queue, enc);
-        }
-        serial_barrier(enc);
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("irradiance"), timestamp_writes: timer.writes("irradiance") });
-        if lod {
+            near(enc, timer, None, 0);
+            serial_barrier(enc);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("irradiance"), timestamp_writes: timer.writes("irradiance") });
             // (sized now that the cascades listed the probes that changed)
             self.schedule.after(&mut pass);
-        }
-        pass.set_bind_group(0, &self.g0_irr, &[]);
-        pass.set_pipeline(&irr_pipe);
-        if lod {
-            pass.set_bind_group(1, &self.irr_bg_lod, &[]);
-            pass.dispatch_workgroups_indirect(args, ARGS * A_IRR);
-            pass.set_bind_group(1, &self.irr_bg_near_lod, &[]);
-        } else {
-            pass.set_bind_group(1, &self.irr_bg, &[]);
-            dispatch_1d(&mut pass, self.n_total);
-            pass.set_bind_group(1, &self.irr_bg_near, &[]);
-        }
-        pass.set_pipeline(&near_irr_pipe);
-        if lod {
-            pass.dispatch_workgroups_indirect(args, ARGS * (A_IRR + 1));
-        } else {
-            dispatch_1d(&mut pass, near_all * 64);
-        }
-        drop(pass);
-        if !lod {
-            // (every slot's links are merged now)
-            enc.clear_buffer(&self.work, 4 * self.sched_at.sched_at as u64, Some(4 * self.n_total as u64));
+            pass.set_bind_group(0, &self.g0_irr, &[]);
+            for (i, (pipe, bg)) in [(&irr_pipe, &self.irr_bg_lod), (&near_irr_pipe, &self.irr_bg_near_lod)].into_iter().enumerate() {
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(1, bg, &[]);
+                pass.dispatch_workgroups_indirect(args, ARGS * (A_IRR + i as u64));
+            }
         }
         self.movers.encode(enc, timer, &self.g0, &self.g0_irr, &self.hit);
+        if let (Plan::Full(now), Some(_)) = (&self.plan, self.turns.under_way.filter(|_| self.lod_wanted)) {
+            crate::gpu_util::submit_so_far(device, queue, enc);
+            self.turns.pace.sent(queue, Some(now.len()));
+        }
     }
 }
 
