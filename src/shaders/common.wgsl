@@ -49,16 +49,20 @@ struct Frame {
 }
 
 // coat: how much clear coat lies over the rest (glTF KHR_materials_clearcoat), coat_rough its roughness
-struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32, coat: f32, coat_rough: f32 }
+// spec: how much of a dielectric's 4 % reflection the surface has (glTF KHR_materials_specular)
+struct Material { alb: vec3f, em: vec3f, rough: f32, metal: f32, coat: f32, coat_rough: f32, spec: f32 }
 // whether any of the scene's materials has a coat: the passes' sources are rewritten for a scene with one (solver.rs Prelude)
 const COATS: bool = false;
 fn coated(mat: Material) -> bool { return COATS && mat.coat > 0.; }
 // a material from its row of the scene's table (mesh.rs MeshMaterial::row)
 fn table_material(a: vec4f, e: vec4f) -> Material {
-  if (!COATS) { return Material(a.rgb, e.rgb, a.a, e.a, 0., 0.); }
-  let c = floor(vec2f(a.a, e.a) * .5);
-  return Material(a.rgb, e.rgb, a.a - 2. * c.x, e.a - 2. * c.y, c.x / 255., c.y / 255.);
+  let m = floor(e.a * .5); let dull = floor(m / 256.); let metal = e.a - 2. * m; let spec = 1. - dull / 64.;
+  if (!COATS) { return Material(a.rgb, e.rgb, a.a, metal, 0., 0., spec); }
+  let c = floor(a.a * .5);
+  return Material(a.rgb, e.rgb, a.a - 2. * c, metal, c / 255., (m - 256. * dull) / 255., spec);
 }
+// How much of its specular lobe a surface has: a metal all of it. 0: its diffuse lobe alone
+fn gloss(mat: Material) -> f32 { return mix(mat.spec, 1., mat.metal); }
 // The split-sum environment BRDF of the GGX lobe: spec = F0*x + y, the directional albedo for a white specular
 // colour split into its F0 and Fresnel parts (single scattering, separable Smith G as in the reference). A least-squares
 // fit, polynomial in roughness (degree 5) and sqrt(NoV) (degree 4), to the integral over roughness 0.02-1, NoV 0.02-1;
@@ -89,12 +93,11 @@ fn coat_albedo(mat: Material, NoV: f32) -> f32 { let ab = env_brdf(mat.coat_roug
 // The share of light a ray hit (normal n, met along rd) reflects back along the ray: the pixel's BRDF (view.wgsl
 // shade) with the light around the hit taken as uniform, so its radiance is albedo / π × irradiance. The diffuse lobe
 // kd plus the specular lobe's albedo (spec_albedo): a metal has no diffuse lobe and reflects by its Fresnel colour.
-// Rough dielectrics are plain Lambert, as in the reference.
 fn hit_albedo(mat: Material, n: vec3f, rd: vec3f) -> vec3f {
   var a = mat.alb; let NoV = max(-dot(n, rd), 1e-3);
-  if (mat.metal >= .01 || mat.rough <= .95) {
+  if (gloss(mat) > 0.) {
     let ab = env_brdf(mat.rough, NoV); let F0 = mix(vec3f(.04), mat.alb, mat.metal);
-    a = mat.alb * (1. - mat.metal) * (1. - (.04 * ab.x + ab.y)) + spec_albedo(F0, ab);
+    a = mat.alb * (1. - mat.metal) * (1. - mat.spec * (.04 * ab.x + ab.y)) + gloss(mat) * spec_albedo(F0, ab);
   }
   if (coated(mat)) { let c = coat_albedo(mat, NoV); a = a * (1. - c) + c; }
   return a;
