@@ -523,6 +523,22 @@ impl FieldLib {
         })
     }
 
+    /// The boxes (of the field's frame) of the bricks that field `f`'s level k stores: every surface of it lies in them.
+    pub fn stored(&self, f: usize, k: usize) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+        let f = &self.fields[f];
+        let k = k.min(f.levels.len() - 1);
+        let np = level_np(level_nb(f.nb(), k));
+        let side = B as f32 * f.h * (1 << k) as f32;
+        let at = |i: usize, n: [usize; 3]| Vec3::new((i % n[0]) as f32, (i / n[0] % n[1]) as f32, (i / (n[0] * n[1])) as f32);
+        (0..np.iter().product::<usize>()).filter_map(move |i| Some((i, self.codes.get(self.pages[f.levels[k].page + i].kind as usize)?))).flat_map(move |(i, c)| {
+            (0..PB3).filter(|b| c[b / 4] >> (2 * (b % 4)) & 3 == 2).map(move |b| {
+                // (the samples' box: sample j's centre is min + (j + ½)·h)
+                let lo = f.min + 0.5 * f.h + side * (PB as f32 * at(i, np) + at(b, [PB; 3]));
+                (lo, lo + side)
+            })
+        })
+    }
+
     /// Page pi decoded (not wholly empty): its bricks' distinct bricks.
     pub fn decode_page(&self, pi: usize) -> PageData {
         let pg = self.pages[pi];

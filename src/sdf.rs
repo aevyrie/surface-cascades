@@ -506,7 +506,7 @@ impl ClipPlan {
             raster: self.raster,
             fields: Some(FieldsInit {
                 lib,
-                clip: Some(ClipCfg { h0, levels: nl, movers_in_clip: self.movers_in_clip, sharp: self.sharp, cam0: self.cam0, world, cap_mb: self.clip_mb, pool: None }),
+                clip: Some(ClipCfg { h0, levels: nl, movers_in_clip: self.movers_in_clip, sharp: self.sharp, cam0: self.cam0, world, cap_mb: self.clip_mb, need: 0, pool: None }),
                 movers: mv.into_iter().map(|m| m.0).collect(),
                 bodies,
                 meshes,

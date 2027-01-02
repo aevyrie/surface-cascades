@@ -512,10 +512,11 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, queue: Res<RenderQueue
     gi.solver.fields.encode(device.wgpu_device(), &queue, enc, &mut gi.timer);
     if !gi.frame.freeze {
         gi.solver.encode_place(enc, &mut gi.timer);
+        gi.solver.cut(device.wgpu_device(), &queue, enc);
     }
     gi.solver.encode_lights(enc, &mut gi.timer);
     if !gi.frame.freeze {
-        gi.solver.encode(enc, &mut gi.timer);
+        gi.solver.encode(device.wgpu_device(), &queue, enc, &mut gi.timer);
     }
     if gi.have_image {
         gi.view.encode(enc, &mut gi.timer, &gi.solver, &gi.frame);

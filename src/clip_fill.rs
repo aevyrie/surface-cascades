@@ -2,9 +2,9 @@
 //! camera (clipmap.rs) and hands over the boxes of bricks that entered; the GPU measures the static instances' distance
 //! there (a tree over their boxes, uploaded once), gives the brick pool's slots to the bricks near a surface by rank,
 //! and composites those that got one. It happens in the frame the windows move, before any pass that reads the field, so
-//! what enters is there at once. Each level's window is a run of its own, the coarsest first, and where several levels
-//! have bricks to fill each run is a submission of its own: a slow GPU's driver takes back a GPU that one piece of work
-//! holds too long, and what one level's window holds bounds a piece. Where the slots don't
+//! what enters is there at once. It goes in runs of one level's bricks, the coarsest level first, at most RUN bricks each, and
+//! where there are several each is a submission of its own: a slow GPU's driver takes back a GPU that one piece of work
+//! holds too long. At the start the runs are spread over frames, as many a frame as the GPU gets through (`Pace`). Where the slots don't
 //! hold every brick, the coarsest level's and the nearest have them, and the coarser levels answer for the others.
 
 use crate::clipmap::{pool_format, CAP, DENSE, MAXL, NB};
@@ -14,12 +14,20 @@ use crate::perf::GpuTimer;
 use crate::shaders::src;
 use bevy::math::{IVec3, Vec3};
 use bytemuck::{Pod, Zeroable};
-use std::sync::atomic::{AtomicBool, Ordering};
+use bevy::platform::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 
 /// page words looked through together for bricks that wait (clip_fill.wgsl PAGE), and the words before the groups'
 const PAGE: u32 = 256;
 const HEAD: u32 = 16 + 2 * 256;
 const MAX_GROUPS: u32 = 65535;
+/// bricks a run fills at most: a layer of a window one group thick, more than a moving window takes in along an axis
+const RUN: i32 = 4 * NB * NB;
+/// most runs of a level: its window's, in up to three boxes
+const LEVEL_RUNS: usize = 3 * (NB / 4) as usize;
+/// ms of work the GPU gets at once at the start (web/pipelines.js LAG)
+const AHEAD: f32 = 60.0;
 /// the page table's format: one a shader may write
 const PAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 /// bytes of a row of the dense samples' buffer: what a copy to a texture needs, a multiple of 256
@@ -78,6 +86,59 @@ pub fn tree(lib: &FieldLib, light: &[bool]) -> (Vec<[f32; 4]>, u32) {
     (out, at)
 }
 
+/// How many runs of the start go to the GPU at once: twice as many as the last time while they take it less than AHEAD,
+/// fewer where they take longer. The next go once it is done with those before.
+struct Pace {
+    runs: usize,
+    sent: Option<Instant>,
+    /// ms the GPU took for them, as f32 bits; NONE: it isn't done
+    took: Arc<AtomicU32>,
+}
+const NONE: u32 = u32::MAX;
+
+impl Pace {
+    fn new() -> Self {
+        Self { runs: 1, sent: None, took: Arc::new(AtomicU32::new(NONE)) }
+    }
+
+    /// The runs that may go now.
+    fn next(&mut self) -> usize {
+        if self.sent.is_some() {
+            let took = self.took.load(Ordering::Acquire);
+            if took == NONE {
+                return 0;
+            }
+            self.sent = None;
+            self.runs = ((self.runs as f32 * (AHEAD / f32::from_bits(took).max(1e-3)).min(2.0)) as usize).max(1);
+        }
+        self.runs
+    }
+
+    /// They were submitted.
+    fn sent(&mut self, queue: &wgpu::Queue) {
+        let (t, took) = (Instant::now(), self.took.clone());
+        took.store(NONE, Ordering::Release);
+        self.sent = Some(t);
+        queue.on_submitted_work_done(move || took.store((t.elapsed().as_secs_f32() * 1e3).to_bits(), Ordering::Release));
+    }
+}
+
+/// A box of bricks in boxes of at most RUN, cut across its longest axis between groups.
+fn parts(b: Entered, out: &mut Vec<Entered>) {
+    if b.n.element_product() <= RUN {
+        out.push(b);
+        return;
+    }
+    let k = b.n.max_position();
+    let half = (b.n[k] / 2 + 3) / 4 * 4;
+    let (mut lo, mut hi) = (b, b);
+    lo.n[k] = half;
+    hi.lo[k] += half;
+    hi.n[k] -= half;
+    parts(lo, out);
+    parts(hi, out);
+}
+
 /// What the passes read and write beside their own buffers.
 pub struct Targets<'a> {
     pub samp: &'a wgpu::Sampler,
@@ -109,8 +170,9 @@ pub struct ClipFill {
     /// in the order of PASSES
     pipes: Vec<Pipe<wgpu::ComputePipeline>>,
     slots: u32,
-    /// the windows still to fill at the start, one a frame: the coarsest (the last) first
+    /// the windows' parts still to fill at the start: the coarsest level's (the last) first
     start: Vec<Entered>,
+    pace: Pace,
     /// what entered and was not handed over yet, in groups of 4³ bricks; whether `encode` ran since it was
     entered: Vec<Entered>,
     /// per run its workgroups over the bricks that entered
@@ -135,13 +197,12 @@ impl ClipFill {
         let stride = size.next_multiple_of(device.limits().min_uniform_buffer_offset_alignment as u64);
         let u = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("clip fill"),
-            size: stride * levels as u64,
+            size: stride * (levels * LEVEL_RUNS) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let st = storage_zeroed(device, "clip slots", (list + groups) as u64 * 4);
-        // (a move takes at most three boxes in a level's window)
-        tree.resize(tree.len() + 2 * 3 * levels, [0.0; 4]);
+        tree.resize(tree.len() + 2 * LEVEL_RUNS * levels, [0.0; 4]);
         let tree = storage_init(device, "static instances", &tree);
         // (no page has a slot, and none waits)
         let pg = storage_init(device, "clip page words", &vec![crate::clipmap::NO_SLOT; pages as usize]);
@@ -193,8 +254,9 @@ impl ClipFill {
                 compute_pipeline_entry(device, &format!("clip fill {entry}"), code, entry, &l)
             })
             .collect();
-        let start: Vec<_> = (0..levels).map(|li| Entered { li, lo: IVec3::ZERO, n: IVec3::splat(NB) }).collect();
-        Self { u, stride, uni, st, args, tree, dense, g0, g1, g2, pipes, slots, start, entered: vec![], runs_of: vec![], ran: AtomicBool::new(false), runs: false, settled: false }
+        let mut start = vec![];
+        (0..levels).for_each(|li| parts(Entered { li, lo: IVec3::ZERO, n: IVec3::splat(NB) }, &mut start));
+        Self { u, stride, uni, st, args, tree, dense, g0, g1, g2, pipes, slots, start, pace: Pace::new(), entered: vec![], runs_of: vec![], ran: AtomicBool::new(false), runs: false, settled: false }
     }
 
     /// Whether the windows may move: what entered before is filled, and the passes that fill are there.
@@ -221,7 +283,10 @@ impl ClipFill {
         if !new.is_empty() {
             self.entered = new;
         } else if self.entered.is_empty() {
-            self.entered.extend(self.start.pop());
+            if !self.start.is_empty() {
+                let at = self.start.len() - self.pace.next().min(self.start.len());
+                self.entered = self.start.split_off(at);
+            }
         }
         let cap = cap.min(self.slots);
         // (a brick that waits gets a slot when a window moves, and with it the order changes)
@@ -232,6 +297,8 @@ impl ClipFill {
         }
         // (the coarsest first; a run's boxes lie together, and count their workgroups from its first)
         self.entered.sort_by_key(|b| std::cmp::Reverse(b.li));
+        let mut boxes = vec![];
+        self.entered.iter().for_each(|&b| parts(b, &mut boxes));
         for (l, &(h, o)) in lv.iter().enumerate() {
             self.uni.lv[l] = [h, CAP * h, 0.0, 0.0];
             self.uni.o[l] = o.extend(0).to_array();
@@ -241,8 +308,13 @@ impl ClipFill {
         let base = self.uni.at2[3];
         let (mut rows, mut data) = (Vec::<[i32; 4]>::new(), vec![]);
         self.runs_of.clear();
-        let runs: Vec<&[Entered]> = if self.entered.is_empty() { vec![&[]] } else { self.entered.chunk_by(|a, b| a.li == b.li).collect() };
-        for run in runs {
+        let mut left = &boxes[..];
+        loop {
+            // (as many boxes of a level as a run holds)
+            let mut bricks = 0;
+            let n = left.iter().take_while(|b| b.li == left[0].li && { bricks += b.n.element_product(); bricks <= RUN }).count();
+            let (run, rest) = left.split_at(n);
+            left = rest;
             let mut uni = self.uni;
             uni.n[3] = run.len() as u32;
             uni.at2[3] = base + rows.len() as u32;
@@ -254,6 +326,9 @@ impl ClipFill {
             data.resize(self.runs_of.len() * self.stride as usize, 0u8);
             data.extend_from_slice(bytemuck::bytes_of(&uni));
             self.runs_of.push(at as u32);
+            if left.is_empty() {
+                break;
+            }
         }
         queue.write_buffer(&self.u, 0, &data);
         if !rows.is_empty() {
@@ -262,7 +337,7 @@ impl ClipFill {
     }
 
     /// Before every pass that reads the field. `tex`: the dense samples' texture.
-    pub fn encode(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, tex: &wgpu::Texture) {
+    pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, tex: &wgpu::Texture) {
         let Some(pipes) = self.pipes.iter().map(|p| p.get()).collect::<Option<Vec<_>>>().filter(|_| self.runs) else { return };
         for (k, &groups) in self.runs_of.iter().enumerate() {
             enc.clear_buffer(&self.st, 0, Some(HEAD as u64 * 4));
@@ -296,9 +371,12 @@ impl ClipFill {
                     }
                 }
             }
-            if self.runs_of.len() > 1 {
-                queue.submit([std::mem::replace(enc, device.create_command_encoder(&Default::default())).finish()]);
+            if self.runs_of.len() > 1 || !self.settled {
+                submit_so_far(device, queue, enc);
             }
+        }
+        if !self.settled {
+            self.pace.sent(queue);
         }
         for b in &self.entered {
             self.copy_dense(enc, tex, b);
@@ -364,6 +442,21 @@ fn dense_boxes(b: IVec3, n: IVec3) -> Vec<(bevy::math::UVec3, bevy::math::UVec3)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The parts of a box hold each of its bricks once, none more than a run's, and a window's moves fit LEVEL_RUNS.
+    #[test]
+    fn parts_fill_the_box() {
+        for n in [IVec3::splat(NB), IVec3::new(3, NB, NB), IVec3::new(63, 61, NB), IVec3::new(NB, NB, 1), IVec3::ONE] {
+            let mut p = vec![];
+            parts(Entered { li: 0, lo: IVec3::new(1, 2, 3), n }, &mut p);
+            assert_eq!(p.iter().map(|b| b.n.element_product()).sum::<i32>(), n.element_product());
+            assert!(p.iter().all(|b| b.n.min_element() > 0 && b.n.element_product() <= RUN && b.lo.cmpge(IVec3::new(1, 2, 3)).all() && (b.lo + b.n).cmple(n + IVec3::new(1, 2, 3)).all()));
+            for (i, a) in p.iter().enumerate() {
+                assert!(p[..i].iter().all(|b| (a.lo + a.n).cmple(b.lo).any() || (b.lo + b.n).cmple(a.lo).any()), "{n}: overlap");
+            }
+            assert!(3 * p.len() <= LEVEL_RUNS, "{n}: {} parts", p.len());
+        }
+    }
 
     /// The boxes of the store hold each of a box of bricks' samples once.
     #[test]

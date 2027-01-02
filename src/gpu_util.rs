@@ -226,6 +226,11 @@ pub fn serial_barrier(enc: &mut wgpu::CommandEncoder) {
     }
 }
 
+/// Submits what `enc` holds; what follows is a submission of its own.
+pub fn submit_so_far(device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder) {
+    queue.submit([std::mem::replace(enc, device.create_command_encoder(&Default::default())).finish()]);
+}
+
 /// Compute pipeline with entry point `main` from a composed source (see `shaders::Pipe`), of which the module holds what the
 /// entry point reaches (`shader_registry::prune`).
 pub fn compute_pipeline(

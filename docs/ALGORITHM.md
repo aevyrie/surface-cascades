@@ -68,7 +68,7 @@ first, finds the union's distance at its centre and at its dense samples. Where 
 its radii from every surface, the distance at its centre bounds all of it. A brick with no point in the band holds that
 bound; any other waits for a slot, and until it has one lookups take the next coarser level. Every brick that gets a
 slot is composited in the same frame, so the field is whole again in the frame the camera moves or jumps in. At the start the
-windows fill one a frame, the coarsest first, and the first lit frame comes when all are filled.
+windows fill in parts, the coarsest first, as many a frame as the GPU gets through, and the first lit frame comes when all are filled.
 
 The bricks that need a slot (those within the band of a surface) share a brick cache of fixed memory, a plain cap
 (`--clip-mb`, setting clipMB at run time; by default 1/32 of the GPU's memory, from 128 to 512 MB, and 128 MB where

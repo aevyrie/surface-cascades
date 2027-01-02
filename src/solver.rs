@@ -1115,6 +1115,13 @@ impl Solver {
         self.fields.settled() && self.place.ready() && self.lists.ready()
     }
 
+    /// Between the parts of a full update, which are submissions of their own (clip_fill.rs says why).
+    pub fn cut(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder) {
+        if !matches!(self.plan, Plan::Lod) {
+            crate::gpu_util::submit_so_far(device, queue, enc);
+        }
+    }
+
     /// The probes' placement of this frame: after the passes that fill the field, before every pass that reads a probe.
     pub fn encode_place(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         self.place.encode(enc, timer);
@@ -1270,7 +1277,7 @@ impl Solver {
 
     /// Encode one solver update: cascades top-down, then probe integration (and, with LOD, the near field of the
     /// coarse probes).
-    pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
+    pub fn encode(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         let get4 = |[a, b, c, d]: &[Pipe<wgpu::ComputePipeline>; 4]| Some([a.get()?, b.get()?, c.get()?, d.get()?]);
         let (Some(words), Some(casc), Some(shade), Some(irr_pipe), Some(near_pipe), Some(near_irr_pipe), true) =
             (self.hit.words.pipe(), get4(&self.casc_pipe), self.hit.pipe.get(), self.irr_pipe.get(), self.near_pipe.get(), self.near_irr_pipe.get(), self.schedule.ready())
@@ -1281,6 +1288,7 @@ impl Solver {
             return;
         }
         let lod = matches!(self.plan, Plan::Lod);
+        self.cut(device, queue, enc);
         let args = &self.schedule.args;
         if let Some((v, scan, march)) = self.vis.as_ref().and_then(|v| Some((v, v.scan.0.get()?, v.march.0.get()?))) {
             serial_barrier(enc);
@@ -1297,6 +1305,7 @@ impl Solver {
                 pass.dispatch_workgroups_indirect(&v.args, at);
             }
         }
+        self.cut(device, queue, enc);
         if lod {
             self.schedule.encode(enc, timer);
         }
@@ -1335,6 +1344,7 @@ impl Solver {
                 }
             }
             d += runs.len();
+            self.cut(device, queue, enc);
         }
         let near_all = if let Plan::Full { near_all } = self.plan { near_all } else { 0 };
         // (a LOD frame's near fields fit one chunk)
@@ -1356,6 +1366,7 @@ impl Solver {
             }
             drop(pass);
             self.hit.shade(enc, timer, "near field hits", &shade, &self.g0, &self.hit_bg_near);
+            self.cut(device, queue, enc);
         }
         serial_barrier(enc);
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("irradiance"), timestamp_writes: timer.writes("irradiance") });
