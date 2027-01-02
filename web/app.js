@@ -13,8 +13,8 @@
 // The UI has no keys (keys fly the camera), and every UI click hands the keyboard focus back to the canvas.
 // The pkg is loaded with a build id in its URLs (web/build.sh writes pkg/build-id.txt), so a browser can never pair a
 // cached old surface-rc.js with a new wasm (or the reverse), whatever cache headers the server sends.
-import { leaveScene, pipelineProgress } from './pipelines.js';
-import { hasGpu, onGpuLost, startScene, take } from './early.js';
+import { gpuFrames, leaveScene, pipelineProgress } from './pipelines.js';
+import { given, hasGpu, onGpuLost, startScene, take } from './early.js';
 import { dropTextures, textureWasm } from './textures.js';
 
 // `ui=hitch`, `ui=cost`: recorders of the scene's frames, in place before anything asks for one (hitch.js)
@@ -98,7 +98,7 @@ const init = () => ready ??= (async () => {
 // The parameters that leave the recorded pipelines the ones a scene needs, whatever their value: its own and the panel's settings.
 const SAME = new Set(('scene ui cam room textures fullRes gi direct skip bounce light expo flare flareI flareBlades flareFireflies taa motionBlur lod lodPx '
   + 'lodHit shadowQuality contactDetail giQuality history temporal near nearRays movers freezeCascades freeze diff diffScale split '
-  + 'probes probeAge hud clipMB rainbow').split(' '));
+  + 'probes probeAge hud clipMB rainbow compiles').split(' '));
 // The others change the view's shaders (the slowest to compile: the recorded ones would only delay them) unless they are as recorded.
 const RECORDED = { refl: 'high', debug: '', primary: 'exact', view: 'rc' };
 // the scene's file, its baked fields, and its pipelines unless a parameter may change them (early.js), ahead of load()
@@ -132,9 +132,14 @@ window.rc = { set: (k, v) => wasm?.rc_set(String(k), String(v)), state: () => wa
 
 const NO_GPU = 'error: the browser gives this page no GPU. Browsers turn it off after their graphics process has crashed: quit the browser completely (Cmd+Q on a Mac) and open it again.';
 // (after what the renderer says of it as it stops)
-onGpuLost(() => setTimeout(showStatus, 500, 'error: the browser\'s graphics process stopped. Reload the page; if that doesn\'t help, quit the browser completely and open it again.', true));
+onGpuLost(i => {
+  const at = [`build ${V}`, `scene ${params.get('scene') ?? defaults.get('scene') ?? cat?.default}`, `${(performance.now() / 1e3).toFixed(0)} s after opening`, window.rcStarting ? 'starting' : window.rcCompiling ? 'compiling' : 'running',
+    given(), gpuFrames(), `${canvas.width}x${canvas.height}`, `memory ${navigator.deviceMemory ?? '?'} GB`, i.message].filter(Boolean).join('; ');
+  console.error(at);
+  setTimeout(showStatus, 500, `error: the browser's graphics process stopped. Reload the page; if that doesn't help, quit the browser completely and open it again. (${at})`, true);
+});
 
-// Load the scene of the current parameters: the page's defaults, then the URL's (but `ui`, which is the page's).
+// Load the scene of the current parameters: the page's defaults, then the URL's (but `ui` and `compiles`, which are the page's).
 async function load() {
   resetPanel();
   if (missing) { showStatus(missing, true); return; }
@@ -143,7 +148,7 @@ async function load() {
   try { await init(); } catch (e) { showStatus('error: ' + e, true); return; }
   // (finding the GPU can take seconds the first time, which the scene's start needn't wait for)
   if (!await Promise.race([hasGpu(), new Promise(f => setTimeout(f, 1000, true))])) { showStatus(NO_GPU, true); return; }
-  const q = new URLSearchParams(params); q.delete('ui');
+  const q = new URLSearchParams(params); q.delete('ui'); q.delete('compiles');
   loadN = wasm.rc_load([PHONE ? new URLSearchParams(QUALITY.low).toString() : TOUCH ? 'clipMB=128' : '', root.dataset.args || '', q.toString()].filter(Boolean).join('&'));
 }
 

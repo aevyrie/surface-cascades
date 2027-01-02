@@ -40,10 +40,13 @@ function request(id, a) {
     }
   });
 }
+let frames = 0;   // finished
+/// The frames finished, those not, and for how long the GPU has been at the first of these.
+export const gpuFrames = () => `frames ${frames} done, ${ahead} under way${ahead ? ` for ${((performance.now() - last) / 1e3).toFixed(1)} s` : ''}`;
 function frameDone() {
   const now = performance.now();
   each = Math.max(each + .1 * (Math.min(now - last, 200) - each), .5); last = now;   // (several can be reported at once)
-  ahead--; release();
+  ahead--; frames++; release();
 }
 window.requestAnimationFrame = f => { const a = { f, raw: 0 }; asked.set(++lastId, a); request(lastId, a); return lastId; };
 window.cancelAnimationFrame = id => { const a = asked.get(id); if (a?.raw) caf0(a.raw); asked.delete(id); };

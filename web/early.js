@@ -4,6 +4,21 @@
 // device, pipelines and files as always, and gets these. Whatever it asks for that isn't here (other settings, a
 // scene without a recording) is made or fetched then.
 
+// ---- what the GPU has been given, for the message when it goes away -------------------------------------------------
+const held = [0, 0];   // bytes of the buffers and of the textures made and not destroyed
+function texBytes({ size, format, mipLevelCount = 1, sampleCount = 1 }) {
+  const [w, h = 1, n = 1] = Symbol.iterator in size ? size : [size.width, size.height, size.depthOrArrayLayers];
+  const packed = /^(bc|etc2|eac|astc)/.test(format) ? 8 : /^(rg11b10|rgb10a2|rgb9e5|depth24|depth32)/.test(format) ? 32 : 0;
+  const [, c = 'r', bits = 8] = format.match(/^([a-z]+?)(\d+)/) ?? [];
+  return w * h * n * sampleCount * (packed || (c === 'depth' ? 1 : c.length) * bits) / 8 * (mipLevelCount > 1 ? 4 / 3 : 1);
+}
+/// The compiles (finished, asked for, under way with their seconds) and the memory asked for.
+export function given() {
+  const now = performance.now(), all = [...jobs.values()], on = all.filter(j => j.since && !j.over);
+  return `shaders ${all.filter(j => j.over).length} of ${all.length}` + (on.length ? `, compiling ${on.map(j => `${j.label} ${((now - j.since) / 1e3).toFixed(1)} s`).join(', ')}` : '')
+    + `; buffers ${Math.round(held[0] / 1e6)} MB, textures ${Math.round(held[1] / 1e6)} MB`;
+}
+
 // ---- pipelines by content ------------------------------------------------------------------------------------------
 // A pipeline's key: everything its descriptor says, the objects in it (shader modules, layouts) by their own
 // descriptors, which `remember` keeps. Two pipelines of one key are interchangeable (WebGPU compares bind group
@@ -12,6 +27,15 @@ const made = new WeakMap();   // shader module -> code; bind group layout -> its
 const modules = new Map();    // a recorded pipeline's code -> its module, once made
 export function remember(device) {
   const { createShaderModule, createBindGroupLayout, createPipelineLayout } = device;
+  for (const [name, bytes, at] of [['createBuffer', d => d.size, 0], ['createTexture', texBytes, 1]]) {
+    const make = device[name];
+    device[name] = function (d) {
+      const o = make.call(this, d), n = bytes(d), { destroy } = o;
+      held[at] += n;
+      o.destroy = function () { if (o.destroy !== destroy) { held[at] -= n; o.destroy = destroy; } return destroy.call(this); };
+      return o;
+    };
+  }
   device.createShaderModule = function (d) {
     const m = modules.get(d.code) ?? createShaderModule.call(this, d);
     if (modules.has(d.code)) modules.set(d.code, m);
@@ -52,7 +76,8 @@ let running = 0, queued = false, taken = 0;
 // Left alone, a browser compiles on all cores but one, and the page's own thread, which shares that one with the rest of
 // the browser, hardly runs until the last is done. One core more is left free for it, so that the page answers and the
 // start view moves meanwhile.
-const most = Math.max(2, (navigator.hardwareConcurrency || 4) - 2);
+// (`compiles=n` in the URL: n at a time, each of which takes the GPU process memory)
+const most = +new URLSearchParams(location.search).get('compiles') || Math.max(2, (navigator.hardwareConcurrency || 4) - 2);
 /// `n` cores are for work that the scene's build waits for (textures.js): that many compiles fewer start meanwhile.
 export function take(n) { taken = n; next(); }
 // The browser's GPU process parses a pipeline's shader (up to 0.1 s) on the thread that draws, so while another scene is on
@@ -80,13 +105,15 @@ function next() {
 export function compile(device, k, label, desc, asked) {
   let j = jobs.get(k);
   if (!j) {
-    j = { key: k, rank: rank(label), asked: false };
+    j = { key: k, label, rank: rank(label), asked: false };
     j.pipeline = new Promise((done, failed) => { j.start = async () => {
+      j.since = performance.now();
       try {
         const d = desc();
         j.module = d.compute.module;
         done(await device.createComputePipelineAsync(d));
       } catch (e) { failed(e); }
+      j.over = true;
     }; });
     jobs.set(k, j);
     waiting.add(j);
