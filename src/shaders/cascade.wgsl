@@ -160,7 +160,8 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   find(t, o, x);
 }
 
-// Whether probe g has no parents and none to come (rings.rs NO_LINK): past its own reach it has no light.
+// Whether probe g has no parents and none to come (the last stack's top, and one beside cells without a probe or a slot): it merges into
+// none, so its rays go on to the end of the last stack's top's.
 fn lone(g: i32) -> bool { return all(c_par[g].idx[0] == vec4i(-1)) && all(c_par[g].idx[1] == vec4i(-1)); }
 // Whether texel t's probe merges into others that are still to come, none of which has a slot now: it waits for its first update until one has.
 fn no_parents(t: Tx) -> bool {
@@ -372,7 +373,8 @@ fn seam_at(o: u32, id: u32) -> Seam {
 fn find(tx: Tx, o: u32, x: u32) {
   let A = lvx.a[casc.lv]; let C = lvx.c[casc.lv]; let r = tx.r; let uv = tx.uv; let g = A.z + i32(tx.k);
   g_cone = CONE_K * 1.7725 / f32(r);
-  let d = tx_dir(tx); let P = g_pn[g].xyz; let start = C.y; let end = C.z;
+  let alone = lone(g);
+  let d = tx_dir(tx); let P = g_pn[g].xyz; let start = C.y; let end = select(C.z, lvx.c[lvl.num.x - 1].z, alone);
   // This texel's seam for its children (entry lv - 1 of the stack merges into this one at half the resolution, its
   // interval ending at this one's start): from Q+d_c*start, d_c the child texel's direction, to Q+d*start, where no
   // moving object is near it; its code, sc (0: not cached). A cached code holds until the slot takes in a new cell.
@@ -399,7 +401,7 @@ fn find(tx: Tx, o: u32, x: u32) {
   // A parent whose ray for d starts inside solid holds no radiance along d: the others share its weight. Only when every
   // parent's start is inside solid does the texel take the radiance of the occluder its (fallback) seam meets.
   var live = 0u; var cen = 0u; var qm = 0u; var kn = 0u; var fb = -1;
-  let U = lvx.a[casc.ulv]; let ur = u32(U.x); let m = max(ur / r, 1u); let puv = uv * m; let up = t < 0. && casc.has_upper != 0u;
+  let U = lvx.a[casc.ulv]; let ur = u32(U.x); let m = max(ur / r, 1u); let puv = uv * m; let up = t < 0. && !alone;
   if (up) {
     let e = P + d * end; let de = map(e).x;
     let pl = c_par[g];

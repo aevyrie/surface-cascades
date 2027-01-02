@@ -322,8 +322,10 @@ depends only on the geometry at it and at its neighbour along the normal). Nothi
 A probe whose parents change, because one took a slot or gave it up, or got its first light, runs whole again, and so do the
 probes that merge it: a neighbour with other parents would else differ from it until the sweep has passed both. A merge takes only
 parents that have run in their slot: the light a scene starts with is irradiance, and their radiance is not theirs until then.
-Where a probe's parents are all still to come (without a slot: the links say so), it waits for one with its first update; one that has light goes on within its rays' reach. Where there are none and none will
-come (no surface in the parent level's cells around it, or outside that level's window), it runs on its own, without light from past its reach.
+Where a probe's parents are all still to come (without a slot: the links say so), it waits for one with its first update; one that has light goes on within its rays' reach. A cell counts as to come only while
+its level has a slot left for it in the order the slots are given in; past that it is no parent, and the others around the child share its weight. Where there are none and none will
+come (no surface in the parent level's cells around it, outside that level's window, or no slot for any), the probe merges into none: its rays go on to where the last
+stack's top's end, and what they hit is lit by the finest level that has probes there. A moving object past its level's reach changes it with its next turn in the sweep.
 The start light is stored for the cells of the coarsest spacings only. A finer probe is not given any from them: it waits for its first update like any other, and lookups
 read the coarser probes in its place, by the side and the normal of the surface they light. The first probes of a scene are new ones too.
 
@@ -332,7 +334,7 @@ stack's top, by their link weights. Each slice keeps its own share (cascade.wgsl
 weighs a parent by what it misses in the texel's directions, and what reads all directions at once by the slice that misses most (lookup.wgsl `probe_miss`).
 While more parents are missing than when a slice's share was taken, what it holds stands in for those that went: with a share b stored and a there now, its light from
 beyond its rays' reach is (a · the parents' + (b − a) · what it holds) / b. Each update replaces a part, so a still scene ends at the light of the parents left; without any it keeps what it holds.
-A texel that holds light from within its own ray's reach, a hit's or an emitter's, has a bit that says so beside its seam code: when its ray meets nothing any more, none of that stands in for the parents. Where the next level has no probes around it and none to come, nothing is missing: the probe runs on its own, without light from past its reach.
+A texel that holds light from within its own ray's reach, a hit's or an emitter's, has a bit that says so beside its seam code: when its ray meets nothing any more, none of that stands in for the parents. Where the next level has no probes around it and none to come, nothing is missing: the probe's own rays go on.
 Merges, rays and the eye weigh it by what is left (`probe_in`), and its level covers as much less, so the coarser levels give the rest.
 
 What the eye sees of a new probe fades in with the light of its updates (`probe_in`): the pixel's irradiance, its

@@ -47,7 +47,7 @@ const L_OUT: u32 = 2u;     // slots that the cut bin has to give up
 const L_GONE: u32 = 3u;    // it gave up
 const L_FREE: u32 = 4u;    // free slots listed
 const L_TOOK: u32 = 5u;    // taken by the bins before the cut, and by the cut bin
-const L_MOVED: u32 = 7u;   // (level 0's) a cell entered, or a slot was freed
+const L_MOVED: u32 = 7u;   // (level 0's) a cell entered, a slot was freed, or the slots were ranked
 const L_REACH: u32 = 8u;   // (level 0's) the last bin of this part
 const L_CLAIM: u32 = 9u;   // (level 0's) cells that this part took on
 const L_PART: u32 = 10u;   // (level 0's) parts so far
@@ -189,9 +189,10 @@ fn pages(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x < pu.at2.z && atomicLoad(&st[pu.at.y + gid.x]) > 0u) { atomicStore(&st[pu.at2.y + atomicAdd(&st[0], 1u)], gid.x); }
 }
 fn put_args(at: u32, n: u32) { pl_args[at] = min(n, MAX_GROUPS); pl_args[at + 1u] = (n + MAX_GROUPS - 1u) / MAX_GROUPS; pl_args[at + 2u] = 1u; }
-// (the slots are ranked, and given up, only for cells that wait)
+// (the slots are ranked, and given up, only for cells that wait; the links follow each ranking: it settles which cells are to come)
 @compute @workgroup_size(1) fn page_args() {
   let met = atomicExchange(&st[pu.work.w], 0u) > 0u; let n = select(0u, atomicLoad(&st[0]), met || pu.f.z > 0.);
+  if (n > 0u) { atomicStore(&st[lv_at(0, L_MOVED)], 1u); }
   put_args(0u, n); put_args(8u, select(0u, (pu.n.w + 63u) / 64u, n > 0u)); put_args(12u, select(0u, u32(nls()), n > 0u));
 }
 @compute @workgroup_size(1) fn fresh_args() {
@@ -291,6 +292,13 @@ fn give(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @
 // The entry whose probes entry e's merge into (rings.rs parent_entry); -1: none
 fn parent_entry(e: i32) -> i32 { let p = select(e + nls(), e + 1, e % nls() + 1 < nls()); return select(-1, p, p < lvl.num.x); }
 
+// Whether the waiting cell c of entry e is to come: its level has a slot left for it (cut_levels). One that the slots don't reach is no
+// parent, as a cell without a probe.
+fn to_come(e: i32, c: vec3i) -> bool {
+  let l = e % nls(); let b = bin_of(e, c); let cut = atomicLoad(&st[lv_at(l, L_CUT)]);
+  return b < cut || (b == cut && atomicLoad(&st[lv_at(l, L_BELOW)]) + atomicLoad(&st[lv_at(l, L_TOOK + 1u)]) < atomicLoad(&st[lv_at(l, L_FREE)]));
+}
+
 // A probe's parents: the 8 cells of the parent entry about it, slots from their level's first, with their trilinear
 // weights, among those there and those to come: a sum below 1 is what is missing. WAITS for one still to come; all -1 where there are none, nor any to come.
 @compute @workgroup_size(64)
@@ -305,7 +313,8 @@ fn link_slots(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
     for (var j = 0u; j < 8u; j++) {
       let o = vec3u(j & 1u, (j >> 1u) & 1u, j >> 2u); let c = c0 + vec3i(o); let t = select(1. - f, f, o == vec3u(1u));
       if (any(c < vec3i(0)) || any(c >= lvx.b[up].xyz)) { continue; }
-      let k = g_index(cell_off(up, c)); let w = t.x * t.y * t.z;
+      var k = g_index(cell_off(up, c)); let w = t.x * t.y * t.z;
+      if (k == WAITS && !to_come(up, c)) { k = -1; }
       if (k != -1 && w > 0.) { any_ = true; sum += w; }
       if (k >= 0) { idx[j] = k - lvx.a[up].z; ws[j] = w; } else { idx[j] = k; }
     }
