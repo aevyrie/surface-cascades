@@ -346,15 +346,15 @@ fn mark_below(g: u32) {
 fn bit(i: u32, c: u32, k: u32) -> bool { return ((wl(mask_at(i, c, k / 32u)) >> (k % 32u)) & 1u) != 0u; }
 
 // A workgroup per pose and block: the probes the pose reaches. One within whose near field it comes integrates again, as it may be
-// buried now, and its near field is due; one whose interval it reaches goes to the list of `reach`, three words per 64 slices. (A
-// fine probe that nothing visible reads waits for the sweep, or until something does.)
+// buried now, and its near field is due; one whose interval it reaches goes to the list of `reach`, three words per 64 slices. (The
+// slices of a fine probe that nothing visible reads wait for the sweep, or until something does. Near fields have no sweep.)
 @compute @workgroup_size(64)
 fn cells(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, @builtin(local_invocation_index) li: u32) {
   let j = flat_wg(wid, nwg); if (j >= min(wl(one_at(C_CELLS)), su.more.w)) { return; }
   let w = wl(su.more.y + 2u * j); let p = w >> 6u; let e = w & 63u;
   let g0 = block_probe(i32(e), place_at(wl(su.more.y + 2u * j + 1u)), li); if (g0 < 0) { return; }
   let g = u32(g0); let i = run_of(e); let R = su.run[i]; let k = g - R.a.x; let st = su.n.y;
-  if (!is_lit(g) || !(bit(i, READ, k) || (R.b.w & FINE) == 0u)) { return; }
+  if (!is_lit(g)) { return; }
   let o = pose_at(p); let P = pn[g].xyz; let ends = reach_ends(e, emits(p));
   let d = length(t3(o) - P); let rr = tab[o + 3u] + moved_tol(e);
   let q = P - t3(o + 4u); let l = vec3f(dot(q, t3(o + 7u)), dot(q, t3(o + 10u)), dot(q, t3(o + 13u)));
@@ -364,6 +364,7 @@ fn cells(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
     if ((R.b.w & COARSE) != 0u) { ws(state(g, AROUND), st); near_late(g); integrate(g); }
     if (d + rr < ends.x) { return; }
   }
+  if (!(bit(i, READ, k) || (R.b.w & FINE) == 0u)) { return; }
   let m = (R.d.z + 63u) / 64u; let n = atomicAdd(&work[one_at(C_REACH)], m);
   for (var x = 0u; x < m && n + x < su.more.w; x++) { let at = su.more.z + 3u * (n + x); ws(at, g); ws(at + 1u, p); ws(at + 2u, (x << 6u) | e); }
 }
@@ -509,7 +510,7 @@ fn probe(i: u32, k: u32) -> u32 {
       around = max(around, pa);
     }
   }
-  if (!ready && !lone) { return 0u; }   // (its parents are still to come, or to get light)
+  if (!ready && !lone && !is_lit(g)) { return 0u; }   // (its parents are still to come, or to get light. One that has light goes on within its rays' reach)
   let direct = u32(px) << DIRECT;
   if (!is_lit(g)) { return direct | (1u << select(LATER, NEW, rd)); }
   let idle = (R.b.w & FINE) != 0u;

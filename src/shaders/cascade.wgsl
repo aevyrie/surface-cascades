@@ -55,7 +55,9 @@ fn is_top(lv: i32) -> bool { return lv % lvx.st.x + 1 == lvx.st.x; }
 // Seam code of a texel of a level entry above a stack's level 0: the seam of length l its children's merge takes to its
 // start (find()). 0 = not cached, SEAM_CLEAR = clear, c otherwise = blocked at l·(c − 1) / (SEAM_CLEAR − 2). A slot
 // that takes in a new cell loses its codes (place.wgsl), so a child that merges it before it stores its own traces.
-const SEAM_CLEAR: u32 = 0xffffu;
+const SEAM_CLEAR: u32 = 0x7fffu;
+// beside the code in a texel's high half: its radiance has light from within its ray's own reach, a hit's or an emitter's (merge)
+const OWN_LIGHT: u32 = 1u << 15u;
 // Seam codes are cached where the static distance never changes and trace() marches it as map_static (solver.rs).
 const SEAM_CACHE: bool = true;
 // A seam of length l from qs marches the static field alone when the moving one exceeds it by SEAM_GAP·l at qs: along
@@ -90,6 +92,7 @@ const BOUNCE_MARK_LV: i32 = 0;
 var<workgroup> w_acc: array<atomic<u32>, 128>;
 const ACC_Q: f32 = 4096.;
 var<workgroup> w_miss: array<u32, 64>;   // per run: what its slice misses now (miss_now), and HELD
+var<workgroup> w_keep: array<f32, 64>;   // per run: the part of its light from beyond its rays' reach that stays
 const HELD: u32 = 256u;
 const SUB_TEXELS: u32 = 8u;   // = schedule.rs SUB_TEXELS
 const DIRS: u32 = 16u;   // = schedule.wgsl DIRS
@@ -153,13 +156,13 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
   pick(wg);
   let t = texel_id((wg - casc.wg0) * 64u + li);
   let x = b * 64u + li; let o = disp.d.z + x * SCR_WORDS;
-  if (!t.ok || (frame.lod2.w > 0. && no_parents(t))) { atomicStore(&work[o + 3u], 0u); return; }
+  if (!t.ok || (frame.lod2.w > 0. && no_parents(t) && !has_light(lvx.a[casc.lv].z + i32(t.k)))) { atomicStore(&work[o + 3u], 0u); return; }
   find(t, o, x);
 }
 
 // Whether probe g has no parents and none to come (rings.rs NO_LINK): past its own reach it has no light.
 fn lone(g: i32) -> bool { return all(c_par[g].idx[0] == vec4i(-1)) && all(c_par[g].idx[1] == vec4i(-1)); }
-// Whether texel t's probe merges into others that are still to come, none of which has a slot now: what it holds stays.
+// Whether texel t's probe merges into others that are still to come, none of which has a slot now: it waits for its first update until one has.
 fn no_parents(t: Tx) -> bool {
   if (casc.has_upper == 0u) { return false; }
   let g = lvx.a[casc.lv].z + i32(t.k);
@@ -239,12 +242,15 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
   let unit = select(select(span, casc.list.w, casc.list.w != 0u), span / DIRS, swp);
   let slot = li / unit;
   let A = lvx.a[casc.lv]; let C = lvx.c[casc.lv];
-  // What the slice misses now, and whether it holds light that misses less: then that from beyond its rays' reach stays, as what
-  // the parents left to it would give in its place is worse, and so does its share. It goes on once they are back.
+  // What the slice misses now, and whether it holds light that misses less (HELD): then what it holds stands in for the parents that
+  // went, by their part of its share, and its share stays. The parents left give the rest, so each update replaces a part of what it holds, and
+  // where nothing changes any more it ends at their light, whatever it held. Without any it stays. Light from within a texel's own reach
+  // (OWN_LIGHT) stands in for none of it: what its ray hit, or the emitter it went to, may have left.
   let mu = miss_at(u32(C.w) + t.s / span);
   if (t.ok && li % unit == 0u) {
     let g = A.z + i32(t.k); let m = miss_now(g, t.s % rr - t.s % span, span, t.r);
-    w_miss[slot] = m | select(0u, HELD, has_light(g) && !t.fresh && frame.lod2.w > 0. && g_need[mu] < m);
+    let had = g_need[mu]; let held = has_light(g) && !t.fresh && frame.lod2.w > 0. && had < m;
+    w_miss[slot] = m | select(0u, HELD, held); w_keep[slot] = select(0., f32(m - min(had, m)) / f32(255u - min(had, 254u)), held);
   }
   workgroupBarrier();
   if (t.ok) {
@@ -253,14 +259,13 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
     let gi = u32(A.y) + t.i;
     let ow = c_rad[gi];
     let old = vec3f(unpack2x16float(ow.x), unpack2x16float(ow.y).x);
-    if ((pk & BEYOND) != 0u && (w_miss[slot] & HELD) != 0u) { L = old; }
-    else {
-      if (ps != 0u) { L = parents(t, ps, atomicLoad(&work[o + 6u]), L); }
-      L += rad_unpack(vec2u(atomicLoad(&work[o + 13u]), atomicLoad(&work[o + 10u]))).rgb;
-    }
+    if (ps != 0u) { L = parents(t, ps, atomicLoad(&work[o + 6u]), L); }
+    let em = rad_unpack(vec2u(atomicLoad(&work[o + 13u]), atomicLoad(&work[o + 10u]))).rgb; L += em;
+    if ((pk & BEYOND) != 0u && ((ow.y >> 16u) & OWN_LIGHT) == 0u) { L = mix(L, old, w_keep[slot]); }
+    let own = select(0u, OWN_LIGHT, (pk & BEYOND) == 0u || any(em > vec3f(0.)));
     let nw = mix(L, old, select(frame.temporal, 0., t.fresh));
     let pw = rad_pack(vec4f(nw, 0.));
-    c_rad[gi] = vec2u(pw.x, (pw.y & 0xffffu) | ((pk & 0xffffu) << 16u));
+    c_rad[gi] = vec2u(pw.x, (pw.y & 0xffffu) | (((pk & SEAM_CLEAR) | own) << 16u));
     // the texel's change, summed per slice below. The rays
     // are deterministic, so any change beyond the rgba16f rounding is a change of the probe's inputs.
     let lo = dot(old, vec3f(.2126, .7152, .0722)); let ln = dot(nw, vec3f(.2126, .7152, .0722));
@@ -373,7 +378,7 @@ fn find(tx: Tx, o: u32, x: u32) {
   // moving object is near it; its code, sc (0: not cached). A cached code holds until the slot takes in a new cell.
   var sc = 0u; var own = false;
   if (SEAM_CACHE && casc.lv % lvx.st.x != 0) {
-    sc = c_rad[u32(A.y) + tx.i].y >> 16u;
+    sc = (c_rad[u32(A.y) + tx.i].y >> 16u) & SEAM_CLEAR;
     if (sc == 0u) {
       let qs = P + oct_dec((vec2f(uv / 2u) + .5) / f32(r / 2u) * 2. - 1.) * start;
       let len = length(P + oct_texel((vec2f(uv) + .5) / f32(r) * 2. - 1.).xyz * start - qs);
@@ -412,7 +417,7 @@ fn find(tx: Tx, o: u32, x: u32) {
         if (len <= dq) { continue; }
         let b = 1u << (4u * j + i);
         if (SEAM_CACHE && m == 2u && dd - ds >= SEAM_GAP * len) {
-          let c = c_rad[u32(U.y) + u32(pk) * ur * ur + c2.y * ur + c2.x].y >> 16u;
+          let c = (c_rad[u32(U.y) + u32(pk) * ur * ur + c2.y * ur + c2.x].y >> 16u) & SEAM_CLEAR;
           if (c == SEAM_CLEAR) { continue; }
           if (c != 0u) { kn |= b; }
         }
@@ -459,7 +464,7 @@ fn find(tx: Tx, o: u32, x: u32) {
           let id = 5u * j + 1u + i; var v = w | id;
           if ((kn & b) != 0u) {
             let c2 = puv + vec2u(i % m, i / m);
-            let c = c_rad[u32(U.y) + u32(c_par[g].idx[j / 4u][j % 4u]) * ur * ur + c2.y * ur + c2.x].y >> 16u;
+            let c = (c_rad[u32(U.y) + u32(c_par[g].idx[j / 4u][j % 4u]) * ur * ur + c2.y * ur + c2.x].y >> 16u) & SEAM_CLEAR;
             v = bitcast<u32>(seam_len(g, U.z + c_par[g].idx[j / 4u][j % 4u], d, c2, ur, end) * f32(c - 1u) / f32(SEAM_CLEAR - 2u));
           }
           atomicStore(&work[l0 + at], v); at++;
