@@ -614,11 +614,11 @@ back, and the CPU gives it only the camera, the poses of what moved and the fram
 
 What a probe is due for is worked out only where it may have changed. Each level entry's window is cut into blocks of 4³ cells, aligned to
 the world; 4³ blocks make a node, 4³ nodes a top (`blocks.wgsl`). Each block, node and top keeps, per kind of change, the newest frame in
-which one happened in it: a cell got a probe, a probe's light changed, a probe is read again, its parents are others, started or saw light change. Whoever makes
+which one happened in it: a cell got a probe, a probe is read again or started, its parents are others or started. Whoever makes
 the change marks the block and what is above it, and the changes a probe passes on mark the blocks of its parents, or of the
-probes that merge it. The schedule starts at the tops and goes down only into what has a mark newer than its last look, or what a
-moving object came near. What changes with time alone (marks run out after 16 frames and more, the camera moves away) is
-found by turns: every node that holds a probe is looked at once in 8 frames. A mark made after the look of a frame counts in the next.
+probes that merge it. The schedule starts at the tops and goes down only into what has a mark newer than its last look. What changes with time alone (marks run out after 16 frames and more, the camera moves away), and that light changed
+around a probe's parents, is found by turns: every node that holds a probe is looked at once in 8 frames. A coarse probe whose own light changed has its near field's bit set at
+once, without a look. Each moving object goes down the same tree by itself, to the nodes, blocks and probes it reaches. A mark made after the look of a frame counts in the next.
 
 Per level it keeps a bit per probe for each
 kind of update, from frame to frame, and the number of bits per node of 1024 probes; one thread shares the work out from those numbers and finds by them
