@@ -3,7 +3,7 @@
 
 /// blocks.wgsl
 pub const BLOCK: i32 = 4;
-const MARK_WORDS: u32 = 10;
+const MARK_WORDS: u32 = 8;
 const TREE: usize = 3;
 
 /// The blocks that a window of these sizes (cells) touches along each axis, wherever it starts.
@@ -77,7 +77,7 @@ mod tests {
     #[test]
     fn marks_lie_one_after_the_other() {
         let m = Marks::new(&[[16; 3], [9, 5, 9]], 100);
-        assert_eq!(m.first, [[100, 1530, 1620], [1350, 1610, 1630]]);
-        assert_eq!((m.words, m.count), (1540, [143, 9, 2]));
+        assert_eq!(m.first, [[100, 1387, 1468], [1225, 1459, 1477]]);
+        assert_eq!((m.words, m.count), (1386, [143, 9, 2]));
     }
 }

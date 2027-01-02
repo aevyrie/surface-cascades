@@ -1116,7 +1116,7 @@ impl Solver {
     }
 
     /// The probes' placement of this frame: after the passes that fill the field, before every pass that reads a probe.
-    pub fn encode_place(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
+    pub fn encode_place(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         self.place.encode(enc, timer);
     }
 

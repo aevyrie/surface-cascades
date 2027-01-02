@@ -13,7 +13,8 @@ use crate::rings::{Entered, RingSet, View, MAX_STACKS};
 use crate::scenes::Bounds;
 use bevy::math::{IVec3, Vec3};
 use bytemuck::{Pod, Zeroable};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Arc;
 
 /// words of the index that are looked through together for cells that wait (place.wgsl PAGE), ranks (BINS), a level's words (LV)
 const PAGE: u32 = 256;
@@ -80,7 +81,22 @@ pub struct Place {
     /// the windows follow
     active: bool,
     view: Option<View>,
+    /// whether the last run left cells without a probe, whose slots others may take: read back when it comes, without a wait.
+    /// The runs so far, and of them the last whose windows or view had moved and the one being read back
+    back: wgpu::Buffer,
+    back_at: Arc<AtomicU8>,
+    runs: u64,
+    moved_run: u64,
+    back_run: u64,
+    /// the runs after the last move have settled: none follows until the next
+    rest: bool,
 }
+
+/// `back_at`: free, copied to (the frame is on its way), being mapped, there to read
+const B_FREE: u8 = 0;
+const B_COPIED: u8 = 1;
+const B_MAPPING: u8 = 2;
+const B_THERE: u8 = 3;
 
 struct Pipes {
     enter: Pipe<wgpu::ComputePipeline>,
@@ -213,6 +229,17 @@ impl Place {
             groups: 0,
             active: false,
             view: None,
+            back: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cells left without a probe"),
+                size: 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            back_at: Arc::new(AtomicU8::new(B_FREE)),
+            runs: 0,
+            moved_run: 0,
+            back_run: 0,
+            rest: false,
         }
     }
 
@@ -245,6 +272,7 @@ impl Place {
         if self.ran.swap(false, Ordering::Relaxed) {
             self.entered.clear();
         }
+        self.look_back();
         let first = self.view.is_none();
         if !first && !self.entered.is_empty() {
             // (the last frame was not encoded: its step is still to be taken, where the windows are)
@@ -257,7 +285,11 @@ impl Place {
         }
         // (the order changes with the cells that enter and with the way the camera looks)
         let moved = !self.entered.is_empty() || self.view.map(|v| View { eye: view.eye, ..v }) != Some(view);
-        self.active = true;
+        if moved {
+            self.rest = false;
+            self.moved_run = self.runs + 1;
+        }
+        self.active = !self.rest;
         self.view = Some(view);
         if moved || self.uni.f[2] > 0.0 {
             self.uni.f[2] = moved as u32 as f32;
@@ -269,8 +301,26 @@ impl Place {
         }
     }
 
+    /// What the runs say of themselves: with no cell left without a probe since the last move, they rest.
+    fn look_back(&mut self) {
+        match self.back_at.load(Ordering::Acquire) {
+            B_COPIED => {
+                self.back_at.store(B_MAPPING, Ordering::Release);
+                let at = self.back_at.clone();
+                self.back.slice(..).map_async(wgpu::MapMode::Read, move |r| at.store(if r.is_ok() { B_THERE } else { B_FREE }, Ordering::Release));
+            }
+            B_THERE => {
+                let met = self.back.slice(..).get_mapped_range().map_or(true, |v| v.iter().any(|&b| b != 0));
+                self.back.unmap();
+                self.back_at.store(B_FREE, Ordering::Release);
+                self.rest = !met && self.back_run >= self.moved_run;
+            }
+            _ => {}
+        }
+    }
+
     /// Before every pass that reads a probe.
-    pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
+    pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         if !self.active {
             return;
         }
@@ -318,6 +368,12 @@ impl Place {
         set(&mut pass, &p.reset, Some(2));
         pass.dispatch_workgroups_indirect(&self.args, 16);
         drop(pass);
+        self.runs += 1;
+        if self.back_at.load(Ordering::Acquire) == B_FREE {
+            enc.copy_buffer_to_buffer(&self.st, self.uni.work[3] as u64 * 4, &self.back, 0, 4);
+            self.back_run = self.runs;
+            self.back_at.store(B_COPIED, Ordering::Release);
+        }
         self.ran.store(true, Ordering::Relaxed);
     }
 
