@@ -2138,13 +2138,12 @@ fn near_emit_main(@builtin(global_invocation_id) gid: vec3u) {
 // interpolated linearly between its places and all weigh alike everywhere, so neither a pattern nor its places show.
 // The points also count by the probes that face them (NearT.c; at least .05, or a shadow whose points have none would
 // end in a step where the first that has some takes over), and in the irradiance by their probes' coverage: one
-// without probes knows none, and its share of the coverage goes to the probes' irradiance at the point (irr_at).
-@compute @workgroup_size(8, 8)
-fn near_filter_main(@builtin(global_invocation_id) gid: vec3u) {
+// without probes knows none (T.a: the share of it known). -1: nothing to write.
+fn near_filter(gid: vec3u) -> vec4f {
   let nq = vec2i(near_grid());
-  if (any(vec2i(gid.xy) >= nq)) { return; }
+  if (any(vec2i(gid.xy) >= nq)) { return vec4f(-1.); }
   let t = hist[near_raw(gid.xy) + 1u];
-  if (t.x > 1e29) { return; }   // no pixel reads it
+  if (t.x > 1e29) { return vec4f(-1.); }   // no pixel reads it
   let n = unpack_n(t.w); let fp = near_fp(t.xyz);
   var acc = vec3f(0.); var wc = 0.; var ws = 0.;
   for (var j = 0; j < 25; j++) {
@@ -2157,10 +2156,18 @@ fn near_filter_main(@builtin(global_invocation_id) gid: vec3u) {
     let w = m * f32((3 - a.x) * (3 - a.y)) * (c.x + .05);
     ws += w; wc += w * c.y; acc += w * c.y * v.rgb;
   }
-  var T = vec4f(acc / max(wc, 1e-9), min(wc / ws * 1.001, 1.));   // (full coverage exactly 1, whatever the mean rounds to)
+  return vec4f(acc / max(wc, 1e-9), min(wc / ws * 1.001, 1.));   // (full coverage exactly 1, whatever the mean rounds to)
+}
+@compute @workgroup_size(8, 8)
+fn near_filter_main(@builtin(global_invocation_id) gid: vec3u) { let T = near_filter(gid); if (T.a >= 0.) { hist[near_flt(gid.xy)] = T; } }
+// The same for the short pass (quick_main): the share its probes don't cover is the probes' irradiance at the point, which
+// else the pixels there each read for themselves (near_indirect).
+@compute @workgroup_size(8, 8)
+fn near_full_main(@builtin(global_invocation_id) gid: vec3u) {
+  var T = near_filter(gid); if (T.a < 0.) { return; }
   if (T.a < 1.) {
-    g_mark = select(0u, 1u, frame.lod2.w > 0.);   // the probes the point reads, marked for the LOD as main marks its own
-    T = vec4f(mix(irr_terms(t.xyz, n, false, false), T.rgb, T.a), 1.);
+    let t = hist[near_raw(gid.xy) + 1u]; g_mark = select(0u, 1u, frame.lod2.w > 0.);   // the probes the point reads, marked for the LOD as main marks its own
+    T = vec4f(mix(irr_terms(t.xyz, unpack_n(t.w), false, false), T.rgb, T.a), 1.);
   }
   hist[near_flt(gid.xy)] = T;
 }

@@ -71,7 +71,7 @@ export const key = ({ label, entry, constants, groups, code }) => {
 // the start view, which the first picture waits for.
 const ORDER = ['start view', 'hit shade', 'view', 'direct light', 'light vis', 'cascade trace', 'direct light fill', 'reflections',
   'near trace', 'near trace glow', 'cascade resolve', 'cascade march', 'shadow marches', 'mover cascade', 'tile lights', 'direct light sum', 'near irradiance', 'mover link', 'near field', 'tile bounds', 'light vis scan', 'near filter'];
-const LAST = ['view from grids'];   // after all others: no picture waits for it (viewer.rs quick)
+const LAST = ['near filter full', 'view from grids'];   // after all others: no picture waits for them (viewer.rs quick)
 const rank = label => { const i = ORDER.indexOf(label); return LAST.includes(label) ? ORDER.length + 1 : i < 0 ? ORDER.length : i; };
 const jobs = new Map();   // key -> {key, rank, load, asked, start, pipeline}: every pipeline asked for, kept for later scenes
 const waiting = new Set();   // the jobs not started

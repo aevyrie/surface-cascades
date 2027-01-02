@@ -956,8 +956,9 @@ serve both lobes, and both take a rectangle through one call.
 The view itself runs in two passes. Most pixels need no probe and no ray of their own: the near trace's points around them
 cover their whole irradiance, and the reflections traced at quarter rate give their lobe's light. A short pass
 (`quick_main`) writes these and lists the others per tile of 8x8 pixels, and the full pass (`main`) goes over the list. One program
-for both would hold the registers of its rarest path at every pixel. Until the short pass has compiled, the full one goes over every
-pixel; the picture is the same.
+for both would hold the registers of its rarest path at every pixel. For the short pass the near trace's filter (`near_full_main`)
+gives a point the probes' irradiance for the share of its own that no probe covers, instead of each pixel there. Both
+compile last, and until they have, the full pass goes over every pixel: no picture waits for them.
 
 A pixel takes each light's factor from the four grid pixels at the corners of its cell, weighted bilinearly, over the
 corners on its own surface (within the stride's pixel footprints of its plane, normals within 25°); a pixel

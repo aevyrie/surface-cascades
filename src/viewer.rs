@@ -173,8 +173,8 @@ pub struct ViewPasses {
     /// marches, their sum), the quarter-rate reflections'
     /// passes (their list, their rays) where the source reflects at quarter rate (view.wgsl REFL_HALF), and the direct pass's filled pixels
     view_pipes: std::collections::HashMap<(u32, u32, bool, u8), (Pipe<wgpu::ComputePipeline>, [Pipe<wgpu::ComputePipeline>; 3], Option<[Pipe<wgpu::ComputePipeline>; 2]>, [Pipe<wgpu::ComputePipeline>; 2])>,
-    /// near trace, the small glowing solids' light in it and its filter (view.wgsl near_main, near_emit_main, near_filter_main) per (primary mode, B), compiled with its first view pipeline
-    near_pipe: std::collections::HashMap<(u32, bool), [Pipe<wgpu::ComputePipeline>; 3]>,
+    /// near trace, the small glowing solids' light in it and its filter (view.wgsl near_main, near_emit_main, near_filter_main), and the filter that the short pass reads (near_full_main), per (primary mode, B), compiled with its first view pipeline
+    near_pipe: std::collections::HashMap<(u32, bool), [Pipe<wgpu::ComputePipeline>; 4]>,
     /// screen-tile shadow clearance (view.wgsl tile_main, tile_light_main, tile_mask_main), compiled with the first view
     /// pipeline of each A/B variant
     tile_pipe: [Option<[Pipe<wgpu::ComputePipeline>; 3]>; 2],
@@ -404,11 +404,12 @@ impl ViewPasses {
             }
             let layouts = [&solver.g0_layout, &self.trace_layout];
             self.near_pipe.entry((key.1, b)).or_insert_with(|| {
-                let (s, s2) = (source.clone(), source.clone());
+                let (s, s2, s3) = (source.clone(), source.clone(), source.clone());
                 [
                     compute_pipeline_entry(device, "near trace", move || source(), "near_main", &layouts),
                     compute_pipeline_entry(device, "near trace glow", move || s2(), "near_emit_main", &layouts),
                     compute_pipeline_entry(device, "near filter", move || s(), "near_filter_main", &layouts),
+                    compute_pipeline_entry(device, "near filter full", move || s3(), "near_full_main", &layouts),
                 ]
             });
             info!("view pipeline (debug {}, primary {}{}{}) compiled in {:.0} ms", key.0, key.1, ["", ", reflections medium", ", reflections quarter rate", ""][key.3 as usize], if b { ", B" } else { "" }, t0.elapsed().as_secs_f64() * 1e3);
@@ -418,10 +419,10 @@ impl ViewPasses {
 
     /// Whether the view goes over all pixels in a short pass first, which leaves to the full one those that need probes or
     /// rays of their own (view.wgsl quick_main): where it has the near trace's points and the quads' reflections to go by,
-    /// and once the short pass has compiled, which no picture waits for
+    /// and once it and the filter that gives it all of their light (near_full_main) have compiled, which no picture waits for
     fn quick(&self, f: &FrameState) -> bool {
         let wg = if self.view_b { self.view_ab.as_ref().unwrap().1 } else { self.view_wg };
-        let ready = || { let (debug, primary, refl) = self.view_key; self.view_pipes.get(&(debug, primary, self.view_b, refl)).is_some_and(|p| p.3[1].get().is_some()) };
+        let ready = || { let (debug, primary, refl) = self.view_key; self.view_pipes.get(&(debug, primary, self.view_b, refl)).is_some_and(|p| p.3[1].get().is_some()) && self.near_pipe.get(&(primary, self.view_b)).is_some_and(|p| p[3].get().is_some()) };
         self.direct_pass(f) && f.near == 1 && f.gi && refl_key(f.refl) == 2 && wg == (8, 8) && ready()
     }
     /// Whether the direct light has passes of its own (view.wgsl DL_PASS)
@@ -705,10 +706,10 @@ impl ViewPasses {
             let [Some(ask), Some(march), Some(gather)] = dl.each_ref().map(|p| p.get()) else { return };
             let Some(words) = solver.hit.words.pipe() else { return };
             // the near trace (view.wgsl near_main) at its grid's pixels of this frame's G-buffer, its hits' light, and the
-            // filter of its points (near_filter_main), which the view pass reads
+            // filter of its points, which the view pass reads
             if f.near == 1 {
-                let Some([near, glow, filter]) = self.near_pipe.get(&(f.primary, b)) else { return };
-                let (Some(near), Some(glow), Some(filter)) = (near.get(), glow.get(), filter.get()) else { return };
+                let Some([near, glow, filter, full]) = self.near_pipe.get(&(f.primary, b)) else { return };
+                let (Some(near), Some(glow), Some(filter)) = (near.get(), glow.get(), if self.view_quick { full } else { filter }.get()) else { return };
                 let (_, g) = near_grid(t.res, f.near_detail);
                 serial_barrier(enc);
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("near trace"), timestamp_writes: timer.writes(if b { "near trace B" } else { "near trace" }) });
