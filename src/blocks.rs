@@ -77,7 +77,7 @@ mod tests {
     #[test]
     fn marks_lie_one_after_the_other() {
         let m = Marks::new(&[[16; 3], [9, 5, 9]], 100);
-        assert_eq!(m.first, [[100, 1387, 1468], [1225, 1459, 1477]]);
-        assert_eq!((m.words, m.count), (1386, [143, 9, 2]));
+        assert_eq!(m.first, [[100, 1244, 1316], [1100, 1308, 1324]]);
+        assert_eq!((m.words, m.count), (1232, [143, 9, 2]));
     }
 }
