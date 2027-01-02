@@ -2,7 +2,7 @@
 // what its record (light_map.wgsl) gives to whatever reads lights. The probes' own marches test them all. A probe sees a light where the
 // static field alone leaves some of it: what moves only adds
 // shadow, so nothing that moves brings a light back into view. A light stays in the record if it moves, if a
-// probe in the block hasn't tested it since the lights last changed, if there is no probe there, and if a moving object
+// probe in the block or in a cell around it hasn't tested it since the lights last changed, if there is no probe there, and if a moving object
 // touches the block. Of light_lists.wgsl's pass, for the blocks with a mark (light_used.wgsl) and those whose record it made anew.
 
 // the slot that light id had at probe k; REST: none
@@ -26,8 +26,8 @@ fn mover_near(e: i32, c0: vec3i) -> bool {
 
 const S_ANY: u32 = 1u << 30u;    // a probe is in the block
 const S_REST: u32 = 1u << 29u;   // one hasn't tested the lights past the slots
-// What the probes in the block and in the cells around it say of its lights (g_lm: all of them): the slots that one sees or, in the
-// block, hasn't tested
+// What the probes in the block and in the cells around it say of its lights (g_lm: all of them): the slots that one
+// sees or hasn't tested
 fn asked(e: i32, c0: vec3i) -> u32 {
   var v = 0u; let want = g_lm.on & ~g_lm.moving; let rho = 2. * lvx.c[e].x; let side = BLOCK + 2;
   for (var i = 0; i < side * side * side; i++) {
@@ -37,7 +37,7 @@ fn asked(e: i32, c0: vec3i) -> u32 {
     let k = g_index(cell_off(e, c)); if (k < 0) { continue; }
     let n = g_pn[lvl.num.y + k].xyz; if (dot(n, n) <= 0.) { continue; }
     let mine = all(q >= vec3i(0)) && all(q < vec3i(BLOCK)); if (mine) { v |= S_ANY; }
-    if (g_need[vis_at(k, 1)] == 0u) { if (mine) { v |= ALL_SLOTS | S_REST; } continue; }
+    if (g_need[vis_at(k, 1)] == 0u) { v |= ALL_SLOTS | S_REST; continue; }
     // the lights by its slots: those it has tested, those of them that it sees
     var f = Words(); for (var w = 0u; w < S_WORDS; w++) { set_word(&f, w, g_need[vis_at(k, VIS_SFAC + i32(w))]); }
     let known = g_need[vis_at(k, VIS_SMASK)]; let lit = lit_slots(f);
