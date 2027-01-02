@@ -89,10 +89,8 @@ const BOUNCE_MARK_LV: i32 = 0;
 // merge: per run of a slice, a sub-unit or a slice's texels of a sweep step in the workgroup (at most 64) Σ|Δ luminance|, Σ luminance (fixed point)
 var<workgroup> w_acc: array<atomic<u32>, 128>;
 const ACC_Q: f32 = 4096.;
-const SLICE: u32 = 64u;   // = schedule.rs SLICE
-const SLICE_WORDS: u32 = 3u;   // = schedule.rs SLICE_WORDS: per slice, behind the probes' words in g_need, the frame it last updated, its luminance, and that when it last counted as changed
-// slices per probe of an r x r map (= schedule.rs units_per_probe): at most SLICE texels each, at least r / 4
-fn slices(r: u32) -> u32 { return max(max(r * r / SLICE, r / 4u), 1u); }
+var<workgroup> w_miss: array<u32, 64>;   // per run: what its slice misses now (miss_now), and HELD
+const HELD: u32 = 256u;
 const SUB_TEXELS: u32 = 8u;   // = schedule.rs SUB_TEXELS
 const DIRS: u32 = 16u;   // = schedule.wgsl DIRS
 // The texel j of an r x r map (r a power of two) in the order slices and sub-units count them in: along a Z curve (=
@@ -171,27 +169,56 @@ fn no_parents(t: Tx) -> bool {
 // keeps its light). The light a probe starts with (light.rs) is irradiance alone, for hits to read, and nothing to merge.
 fn has_light(g: i32) -> bool { return g_need[4 * g + 3] != 1u; }
 
-// The merged parents' radiance along texel t's direction: per parent its texels' weighted mean, the blocked ones black
-// (their occluder is in the texel's hit), over the parents that have light and hold radiance along it. w: 0 where there are none.
-fn parents(t: Tx, st: u32, bl: u32) -> vec4f {
+// The slice (of a parent) that holds the directions of the texel at place s in the order of an r x r map's, which merges into it.
+fn up_slice(s: u32, r: u32) -> u32 {
+  let ur = u32(lvx.a[casc.ulv].x); let m = max(ur / r, 1u);
+  return s * m * m / (ur * ur / slices(ur));
+}
+// What parent j of probe g counts in the merge of a texel whose directions its slice us holds (up_slice): its link weight, less the
+// share of its light there that is missing; 0 if it has none. (Never 0 if it has any: where no other parent is there it gives all.)
+fn parent_w(g: i32, j: u32, us: u32) -> f32 {
+  let w = c_par[g].w[j / 4u][j % 4u]; if (w <= 0.) { return 0.; }
+  let pk = c_par[g].idx[j / 4u][j % 4u]; let U = lvx.a[casc.ulv]; if (!has_light(U.z + pk)) { return 0.; }
+  let m = g_need[miss_at(u32(lvx.c[casc.ulv].w) + u32(pk) * slices(u32(U.x)) + us)];
+  return w * max(1. - f32(m) / 255., 1. / 256.);
+}
+// The share of its light that the slice of probe g misses now, in 1/255, whose texels are the n from place s on in the order of an r x r
+// map's: that of its parents without a slot (their links' weights lack it, place.wgsl link_slots) or without light, and what the others
+// miss of theirs in its directions, up to the last stack's top. Nothing for a lone one.
+fn miss_now(g: i32, s: u32, n: u32, r: u32) -> u32 {
+  if (casc.has_upper == 0u || lone(g)) { return 0u; }
+  var c = 1.;
+  for (var us = up_slice(s, r); us <= up_slice(s + n - 1u, r); us++) {
+    var h = 0.; for (var j = 0u; j < 8u; j++) { h += parent_w(g, j, us); }
+    c = min(c, h);
+  }
+  return u32(round(255. * clamp(1. - c, 0., 1.)));
+}
+
+// The merged parents' radiance along texel t's direction: per parent its texels' weighted mean, the blocked ones at the radiance H of
+// their occluder (the texel's hit), over the parents that have light and hold radiance along it; black where there are none. What a
+// parent weighs is settled here, after its own update, not where the seams are found (find, resolve): it may get its first light this frame.
+fn parents(t: Tx, st: u32, bl: u32, H: vec3f) -> vec3f {
   let U = lvx.a[casc.ulv]; let ur = u32(U.x); let m = max(ur / t.r, 1u); let puv = t.uv * m;
   var Q = quad_of(ur, puv, m, quad_normal(t.k));
-  let pl = c_par[lvx.a[casc.lv].z + i32(t.k)];
-  var L = vec3f(0.); var wt = 0.;
-  for (var j = 0u; j < 8u; j++) {
-    let s = (st >> (2u * j)) & 3u; if (s == 0u) { continue; }
-    let pk = pl.idx[j / 4u][j % 4u]; if (!has_light(U.z + pk)) { continue; }
-    let w = pl.w[j / 4u][j % 4u]; wt += w;
-    if (s == 1u) { continue; }
+  let g = lvx.a[casc.lv].z + i32(t.k); let pl = c_par[g];
+  var L = vec3f(0.); var wt = 0.; let us = up_slice(t.s % (t.r * t.r), t.r);
+  // k = 1: no parent with light starts in the open, so those that start inside solid give theirs: that of the face around them (hit.wgsl trace_i)
+  for (var n = 0u; n < 16u; n++) {   // (one loop: the compilers inline its body once)
+    let j = n & 7u; let k = n >> 3u; if (k == 1u && j == 0u && wt > 0.) { break; }
+    let s = (st >> (2u * j)) & 3u; if ((s == 0u) != (k == 1u)) { continue; }
+    let pk = pl.idx[j / 4u][j % 4u]; let w = parent_w(g, j, us); if (w <= 0.) { continue; }
+    wt += w;
+    if (s == 1u) { L += w * H; continue; }
     let pb = u32(U.y) + u32(pk) * ur * ur;
     for (var i = 0u; i < 4u; i++) {
       if (i >= Q.n) { break; }
-      if (((bl >> (4u * j + i)) & 1u) != 0u) { continue; }
+      if (((bl >> (4u * j + i)) & 1u) != 0u) { L += w * Q.w[i] * H; continue; }
       let c = puv + vec2u(i % m, i / m); let v = c_rad[pb + c.y * ur + c.x];
       L += w * Q.w[i] * vec3f(unpack2x16float(v.x), unpack2x16float(v.y).x);
     }
   }
-  return select(vec4f(0.), vec4f(L / wt, 1.), wt > 0.);
+  return select(vec3f(0.), L / wt, wt > 0.);
 }
 
 @compute @workgroup_size(64)
@@ -212,16 +239,25 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
   let unit = select(select(span, casc.list.w, casc.list.w != 0u), span / DIRS, swp);
   let slot = li / unit;
   let A = lvx.a[casc.lv]; let C = lvx.c[casc.lv];
+  // What the slice misses now, and whether it holds light that misses less: then that from beyond its rays' reach stays, as what
+  // the parents left to it would give in its place is worse, and so does its share. It goes on once they are back.
+  let mu = miss_at(u32(C.w) + t.s / span);
+  if (t.ok && li % unit == 0u) {
+    let g = A.z + i32(t.k); let m = miss_now(g, t.s % rr - t.s % span, span, t.r);
+    w_miss[slot] = m | select(0u, HELD, has_light(g) && !t.fresh && frame.lod2.w > 0. && g_need[mu] < m);
+  }
+  workgroupBarrier();
   if (t.ok) {
     var L = vec3f(bitcast<f32>(atomicLoad(&work[o])), bitcast<f32>(atomicLoad(&work[o + 1u])), bitcast<f32>(atomicLoad(&work[o + 2u])));
-    L += rad_unpack(vec2u(atomicLoad(&work[o + 13u]), atomicLoad(&work[o + 10u]))).rgb;
     let ps = atomicLoad(&work[o + 5u]);
     let gi = u32(A.y) + t.i;
     let ow = c_rad[gi];
     let old = vec3f(unpack2x16float(ow.x), unpack2x16float(ow.y).x);
-    // (with no parent to read, the texel keeps what it holds; a new probe's holds the light of the slot's former one and takes
-    // its own rays' alone until a parent has light, upon which the schedule runs it again)
-    if (ps != 0u) { let P = parents(t, ps, atomicLoad(&work[o + 6u])); L = select(old, L + P.rgb, P.w > 0. || t.fresh || casc.list.z == 0u); }
+    if ((pk & BEYOND) != 0u && (w_miss[slot] & HELD) != 0u) { L = old; }
+    else {
+      if (ps != 0u) { L = parents(t, ps, atomicLoad(&work[o + 6u]), L); }
+      L += rad_unpack(vec2u(atomicLoad(&work[o + 13u]), atomicLoad(&work[o + 10u]))).rgb;
+    }
     let nw = mix(L, old, select(frame.temporal, 0., t.fresh));
     let pw = rad_pack(vec4f(nw, 0.));
     c_rad[gi] = vec2u(pw.x, (pw.y & 0xffffu) | ((pk & 0xffffu) << 16u));
@@ -260,6 +296,8 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
     let base = max(f32(max(lu, had)), tot / f32(upl)); let lim = CHANGE_REL * base;
     let moved = select(max(dl, abs(f32(lu) - f32(g_need[gu + 2u]))), dl, part);
     var changed = false; var rel = 0.;
+    // (what it misses moved: a change to those that read it, which weigh it by that; a part of a slice leaves its other texels as they were)
+    let m = w_miss[slot]; if (!part && (m & HELD) == 0u && g_need[mu] != m) { g_need[mu] = m; g_need[gk + 2u] = st; }
     if (t.fresh) { g_need[gu + 2u] = lu; g_need[gk + 2u] = st; }
     else if (moved > lim) {
       changed = true; rel = min(moved / max(base, 1.), 1.); g_need[gk + 2u] = st;
@@ -293,6 +331,7 @@ const SEAM_OWN: u32 = 40u;
 const FALLBACK: u32 = 1u << 16u;
 const LISTED_OWN: u32 = 1u << 21u;
 const LISTED_UP: u32 = 1u << 22u;
+const BEYOND: u32 = 1u << 23u;   // the texel's ray met nothing, and there is a level to go on into
 const PER_THREAD: u32 = 16u;   // seams a thread marches, about, where the list is long enough to fill the GPU with
 const MIN_GROUPS: u32 = 512u;  // this many workgroups; in a shorter list fewer, down to one
 fn march_groups(n: u32) -> u32 { return max(min((n + 63u) / 64u, MIN_GROUPS), (n + 64u * PER_THREAD - 1u) / (64u * PER_THREAD)); }
@@ -388,7 +427,7 @@ fn find(tx: Tx, o: u32, x: u32) {
   let nu = n; if (own) { n++; }
   // a listed own seam's code is resolve's
   var fl = select(sc, 0u, own) | RAN;
-  if (own) { fl |= LISTED_OWN; } if (nu > 0u) { fl |= LISTED_UP; }
+  if (own) { fl |= LISTED_OWN; } if (nu > 0u) { fl |= LISTED_UP; } if (up) { fl |= BEYOND; }
   g_mark = tx.mark;
   if (nu == 0u) {
     // the parents' texels are all reached (none, where the ray hit or meets the sky)
@@ -476,8 +515,8 @@ fn resolve(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) l
   let fall = (lm & FALLBACK) != 0u; let cen = select((lm >> 8u) & 0xffu, 0u, !up); let live = select(lm & 0xffu, 0u, !up);
   let h = texel_at(o); let g = h.g; let ur = u32(lvx.a[h.ulv].x); let m = max(ur / h.r, 1u);
   casc.lv = h.lv; var Q = quad_of(ur, h.uv * m, m, quad_normal(u32(g - lvx.a[h.lv].z)));
-  // Blocked seams are shaded once, by their total weight bw, at the first one's hit
-  var st = 0u; var bl = 0u; var wt = 0.; var bw = 0.; var bid = 0u; var bts = 0.; var tid = 0u; var tts = 0.;
+  // Blocked seams are shaded once, at the first one's hit (bw: their total weight by the links); merge weighs it (parents)
+  var st = 0u; var bl = 0u; var bw = 0.; var bid = 0u; var bts = 0.; var tid = 0u; var tts = 0.;
   // the seams in their order: s = 0 the central one of parent j, else its texel s - 1's (one call site of the march)
   for (var id = 0u; id <= SEAM_OWN; id++) {
     let j = id / 5u; let s = id % 5u;
@@ -486,7 +525,7 @@ fn resolve(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) l
     else if (!up) { continue; }
     else {
       if (s == 0u) {
-        if (((live >> j) & 1u) != 0u) { wt += c_par[g].w[j / 4u][j % 4u]; st |= 2u << (2u * j); }
+        if (((live >> j) & 1u) != 0u) { st |= 2u << (2u * j); }
         on = ((cen >> j) & 1u) != 0u;
       } else { on = ((qm >> (4u * j + s - 1u)) & 1u) != 0u && !fall; }
     }
@@ -497,7 +536,7 @@ fn resolve(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) l
       atomicOr(&work[o + 3u], sc); if (!up) { atomicStore(&work[o + 6u], 0u); }
       break;
     }
-    if (fall) { bid = id; bts = max(ts, 0.); bw = 1.; wt = 1.; continue; }
+    if (fall) { bid = id; bts = max(ts, 0.); bw = 1.; continue; }
     // (the texels of a parent whose central seam is blocked are not read)
     if (((st >> (2u * j)) & 3u) == 1u || ts < 0.) { continue; }
     let w = c_par[g].w[j / 4u][j % 4u];
@@ -510,7 +549,7 @@ fn resolve(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) l
   if (!up) { return; }
   atomicStore(&work[o + 5u], st); atomicStore(&work[o + 6u], bl);
   g_mark = (fl >> HIT_MARK) & 3u;
-  let f3 = atomicLoad(&work[o + 3u]) & (0xffffu | RAN);
-  if (bw > 0.) { let S = seam_at(o, bid); let q = S.o + S.v * bts; hit_put(x, q, get3(o + 7u), bw / wt, ray_gap(g_pn[g].xyz, q, h.r), HIT_HERE, f3); }
+  let f3 = atomicLoad(&work[o + 3u]) & (0xffffu | RAN | BEYOND);
+  if (bw > 0.) { let S = seam_at(o, bid); let q = S.o + S.v * bts; hit_put(x, q, get3(o + 7u), 1., ray_gap(g_pn[g].xyz, q, h.r), HIT_HERE, f3); }
   else { put3(o, vec3f(0.)); atomicStore(&work[o + 3u], f3); }
 }

@@ -67,8 +67,23 @@ fn mark_read(k: i32, lv: i32, c0: vec3i) {
 fn cell_probe(lv: i32, c0: vec3i) -> i32 { let k = cell_k(lv, c0); mark_read(k, lv, c0); return k; }
 // a probe's mark (probe_mark), and how far its light has moved from what the last update found to what it gave: the
 // solver's own reads take the new light, the eye's what has come in
-fn probe_state(g: i32) -> f32 { return bitcast<f32>(g_irr[g * 5].w); }
-fn probe_ease(g: i32) -> f32 { return select(1., ease_at(g_irr[g * 5 + 1].w), g_fade); }
+fn probe_state(g: i32) -> u32 { return g_irr[g * 5].w; }
+fn mark_ease(g: i32) -> f32 { return select(1., ease_at(g_irr[g * 5 + 1].w), g_fade); }
+fn probe_ease(g: i32) -> f32 { return share_ease(probe_state(g), mark_ease(g)); }
+const SLICE: u32 = 64u;   // = schedule.rs SLICE
+const SLICE_WORDS: u32 = 4u;   // = schedule.rs SLICE_WORDS: per slice, behind the probes' words in g_need, the frame it last updated, its luminance, that when it last counted as changed, and the share of its light it misses, in 1/255 (cascade.wgsl miss_now)
+// slices per probe of an r x r map (= schedule.rs units_per_probe): at most SLICE texels each, at least r / 4
+fn slices(r: u32) -> u32 { return max(max(r * r / SLICE, r / 4u), 1u); }
+// The word of g_need with what slice u (of all levels') misses
+fn miss_at(u: u32) -> u32 { return 4u * u32(lvl.num.y) + SLICE_WORDS * u + 3u; }
+// What probe g misses: as much as the slice that misses most, for what reads all of its directions at once. MISS_DARK before its first update.
+const MISS_DARK: u32 = 1u << 31u;
+fn probe_miss(g: i32) -> u32 {
+  if (g_need[4 * g + 3] == 1u) { return MISS_DARK; }
+  let e = entry_of(g); let A = lvx.a[e]; let n = slices(u32(A.x)); let u = u32(lvx.c[e].w) + u32(g - A.z) * n;
+  var m = 0u; for (var s = 0u; s < n; s++) { m = max(m, g_need[miss_at(u + s)]); }
+  return m;
+}
 fn probe_cos(g: i32) -> vec3f { return pd_at(g_irr[g * 5], probe_ease(g)); }
 // Irradiance about normal n from a probe's band 0 (ΣL dω) and band 1 (ΣL d dω): ∫L (1 + n·d)/4 dω. The kernel
 // (1 + n·d)/4 is the sharpest of a + b n·d that is never negative (b <= a) and integrates to π like max(n·d, 0), so the
@@ -96,19 +111,23 @@ fn probe_side(lv: i32, pp: vec3f, p: vec3f, n: vec3f) -> f32 {
 // the LOD). A buried probe (inside solid or a moving object, irradiance.wgsl) is no probe,
 // nor is one that a body holds now, nor a new one that no update has traced yet (place.wgsl).
 struct ProbeW { k: i32, w: f32, tri: f32, f: f32, y: f32 }
-// How far a probe has come in, for what the eye reads (g_fade): a new one, or one that was buried, joins its level over
-// FADE_S seconds. Until then it weighs that much less against its neighbours (probe_w: all its weights are scaled by
-// it), and its level as a whole covers that much less (level_in), so the coarser levels go on giving the rest of the
-// light. Never 0: where no other probe is there it counts in full. Exactly 1 once in, so nothing changes from then on.
-// The solver's own reads take every probe in full. a: the alpha of its cosine irradiance (irradiance.wgsl): minus its
-// arrival on the clock frame.static_lights.w (s).
+// How much a probe's light counts: the share of it that is there (its mark). What the eye reads (g_fade) moves to it with the light itself
+// (ease_at), from 0 for a new probe, or one that was buried; the solver's own reads take it at once. A probe weighs that
+// much less against its neighbours (probe_w: all its weights are scaled by it), and its level as a whole covers that much less
+// (level_in), so the coarser levels give the rest. Never 0: where no other probe is there it counts in full. Exactly 1 once all its light is in.
 var<private> g_fade: bool = false;
-// The alpha of a probe's cosine irradiance after an update, from what it was: 1 where the probe is buried (inside
-// something solid: no probe), else minus its arrival; one that was buried, or had no light yet (2, place.wgsl),
-// arrives now
-fn probe_mark(was: f32, buried: bool) -> f32 { return select(select(was, -bitcast<f32>(frame.static_lights.w), was > .5), 1., buried); }
-const FADE_S: f32 = .25;
-fn probe_in(a: f32) -> f32 { return select(1., clamp((bitcast<f32>(frame.static_lights.w) + a) / FADE_S, 1. / 256., 1.), g_fade); }
+// A probe's mark after an update, from what it was, k: how far its light had come in (ease_at), miss: its probe_miss. One that was buried,
+// or had no light yet, comes in now.
+fn probe_mark(was: u32, k: f32, buried: bool, miss: u32) -> u32 {
+  if (buried) { return MARK_BURIED; }
+  if (miss >= MISS_DARK && was >= MARK_BURIED) { return MARK_DARK; }
+  let m = miss & 255u;
+  return m | (select(u32(round(mix(f32(was >> 8u), f32(was & 255u), k))), 255u, was >= MARK_BURIED) << 8u);
+}
+fn probe_in(a: u32, g: i32) -> f32 {
+  if (a == 0u || a >= MARK_BURIED) { return 1.; }
+  return max(1. - mix(f32(a >> 8u), f32(a & 255u), mark_ease(g)) / 255., 1. / 256.);
+}
 // The share of its coverage a level has, whose probes read weigh ws in all: all of it from where they are half in on
 // average (so a cell with old probes among the new needs no coarser level), below that in proportion; wy the sum of their
 // weights times what each still lacks (ProbeW.y)
@@ -119,10 +138,10 @@ fn probe_w(lv: i32, p: vec3f, n: vec3f, j: i32, rad: bool) -> ProbeW {
   let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
   let k = cell_k(lv, b + o); if (rad) { mark_read(k, lv, b + o); }
   if (k < 0) { return ProbeW(-1, 0., 0., 0., 0.); }
-  let a = probe_state(k); if (a > .5) { return ProbeW(-1, 0., 0., 0., 0.); }
+  let a = probe_state(k); if (a >= MARK_BURIED) { return ProbeW(-1, 0., 0., 0., 0.); }
   let pp = g_pn[k].xyz; let pn = g_pn[lvl.num.y + k].xyz;
   if (body_holds(pp)) { return ProbeW(-1, 0., 0., 0., 0.); }
-  let came = probe_in(a);
+  let came = probe_in(a, k);
   let tw = mix(1. - f, f, vec3f(o)); let tri = came * (tw.x * tw.y * tw.z);
   let nd = max(dot(n, pn), 0.);
   let fr = tri * smoothstep(-.75 * s0, -.25 * s0, dot(pp - p, n));
@@ -1104,11 +1123,11 @@ fn rad_level(lv: i32, p: vec3f, n: vec3f, dir: vec3f) -> vec4f {
   for (var j = 0; j < 8; j++) {
     let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
     let gk = cell_probe(lv, b + o); if (gk < 0) { continue; }
-    let a = probe_state(gk); if (a > 1.5) { continue; }   // (no light yet)
+    let a = probe_state(gk); if (a == MARK_DARK) { continue; }   // (no light yet)
     let base = A.y + (gk - A.z) * r * r;
     let tw = mix(1. - f, f, vec3f(o)); let tri = tw.x * tw.y * tw.z;
     let nd = max(dot(n, g_pn[lvl.num.y + gk].xyz), 0.);
-    let came = probe_in(a);
+    let came = probe_in(a, gk);
     let w = came * (tri * probe_side(lv, g_pn[gk].xyz, p, n) * (nd * nd + 1e-4));
     var s = vec3f(0.);
     for (var k = 0; k < 9; k++) {

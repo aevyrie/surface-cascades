@@ -265,8 +265,8 @@ fn give(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @
 // The entry whose probes entry e's merge into (rings.rs parent_entry); -1: none
 fn parent_entry(e: i32) -> i32 { let p = select(e + nls(), e + 1, e % nls() + 1 < nls()); return select(-1, p, p < lvl.num.x); }
 
-// A probe's parents: the 8 cells of the parent entry about it, slots from their level's first, with the trilinear weights of
-// those there. WAITS for one still to come; all -1 where there are none, nor any to come.
+// A probe's parents: the 8 cells of the parent entry about it, slots from their level's first, with their trilinear
+// weights, among those there and those to come: a sum below 1 is what is missing. WAITS for one still to come; all -1 where there are none, nor any to come.
 @compute @workgroup_size(64)
 fn link_slots(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: vec3u) {
   let g = gid.x + gid.y * nw.x * 64u; if (g >= pu.n.w) { return; }
@@ -280,8 +280,8 @@ fn link_slots(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
       let o = vec3u(j & 1u, (j >> 1u) & 1u, j >> 2u); let c = c0 + vec3i(o); let t = select(1. - f, f, o == vec3u(1u));
       if (any(c < vec3i(0)) || any(c >= lvx.b[up].xyz)) { continue; }
       let k = g_index(cell_off(up, c)); let w = t.x * t.y * t.z;
-      if (k != -1 && w > 0.) { any_ = true; }
-      if (k >= 0) { idx[j] = k - lvx.a[up].z; ws[j] = w; sum += w; } else { idx[j] = k; }
+      if (k != -1 && w > 0.) { any_ = true; sum += w; }
+      if (k >= 0) { idx[j] = k - lvx.a[up].z; ws[j] = w; } else { idx[j] = k; }
     }
   }
   if (!any_) { for (var j = 0u; j < 8u; j++) { idx[j] = -1; ws[j] = 0.; } }
@@ -308,7 +308,7 @@ fn light_row(e: i32, c: vec3i) -> i32 {
 
 // A slot with a new probe: nothing has read it, its shadow factors, seam codes (cascade.wgsl) and schedule are the old
 // probe's. It waits for its first update, which traces all of it (g_need word 3); until then it has the light that is
-// stored for its cell (light.rs), or is no probe to any lookup (lookup.wgsl probe_mark: 2).
+// stored for its cell (light.rs), or is no probe to any lookup (common.wgsl MARK_DARK).
 @compute @workgroup_size(64)
 fn reset_slots(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw: vec3u) {
   let i = gid.x + gid.y * nw.x * 64u; if (i >= atomicLoad(&st[1])) { return; }
@@ -333,8 +333,8 @@ fn reset_slots(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroup
     pl_rad[t0 + t] = rad_pack(vec4f(sum * max(1. + 1.5 * dot(d, w), 0.) / (4. * PI), 0.));
   }
   for (var j = 0; j < 5; j++) { pl_irr[5 * g + j] = vec4u(0u); }
-  if (row < 0) { pl_irr[5 * g].w = bitcast<u32>(2.); return; }
-  if (buried) { pl_irr[5 * g].w = bitcast<u32>(1.); return; }
+  if (row < 0) { pl_irr[5 * g].w = MARK_DARK; return; }
+  if (buried) { pl_irr[5 * g].w = MARK_BURIED; return; }
   let E = max(.25 * sum * (1. + dot(d, pl_pn[pu.n.w + u32(g)].xyz)), vec3f(0.));
   pl_irr[5 * g] = pd_pack(E, E, 0u); pl_irr[5 * g + 1] = pd_pack(sum, sum, 0u);
   for (var j = 0; j < 3; j++) { let m = sum * d[j]; pl_irr[5 * g + 2 + j] = pd_pack(m, m, pack2x16float(vec2f(E[j]))); }

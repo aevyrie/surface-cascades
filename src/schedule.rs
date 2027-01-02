@@ -15,7 +15,7 @@ pub const LATENCY: u32 = 4;
 const SLICE: u32 = 64;
 pub const SUB_TEXELS: u32 = 8;
 /// Words per slice in `need` (cascade.wgsl)
-pub const SLICE_WORDS: u32 = 3;
+pub const SLICE_WORDS: u32 = 4;
 /// The waiting slices (waits.wgsl): in a node, and a node's words
 const WAIT_NODE: u32 = 1024;
 const WAIT_WORDS: u32 = (WAIT_NODE / 32 + 1) * KEYS + 2;
@@ -439,7 +439,11 @@ mod tests {
         for (n, v) in all.into_iter().chain([("MASKS", MASKS), ("CLASSES", CLASSES), ("GRANT", GRANT), ("LISTS", LISTS), ("NODE", NODE), ("NEAR_KEYS", NEAR_KEYS)]) {
             assert!(s.contains(&format!("const {n}: u32 = {v}u;")), "schedule.wgsl {n}");
         }
-        for (n, v) in all.into_iter().chain([("SLICE", SLICE), ("SLICE_WORDS", SLICE_WORDS)]) {
+        let l = read("lookup.wgsl");
+        for (n, v) in [("SLICE", SLICE), ("SLICE_WORDS", SLICE_WORDS)] {
+            assert!(l.contains(&format!("const {n}: u32 = {v}u;")), "lookup.wgsl {n}");
+        }
+        for (n, v) in all {
             assert!(c.contains(&format!("const {n}: u32 = {v}u;")), "cascade.wgsl {n}");
         }
         for (n, v) in [("A_CELLS", A_CELLS), ("A_REACH", A_REACH), ("A_NODES", A_NODES), ("A_LOOK", A_LOOK), ("A_MEET", A_MEET), ("A_CASC", A_CASC), ("A_NEAR", A_NEAR), ("A_IRR", A_IRR), ("A_MERGE", A_MERGE)] {

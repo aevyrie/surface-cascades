@@ -29,6 +29,8 @@ pub struct MeshMaterial {
     /// clear coat over the whole (KHR_materials_clearcoat): how much of it there is, and its roughness
     pub coat: f32,
     pub coat_rough: f32,
+    /// how much of a dielectric's reflection it has (KHR_materials_specular's factor; 1 where the file names none)
+    pub spec: f32,
     /// raster data (viewer G-buffer): linear baseColorFactor, base-colour image index, TEXCOORD set,
     /// alpha cutoff (MASK: alphaCutoff, BLEND: 0.5, OPAQUE: -1)
     pub base_color: [f32; 4],
@@ -132,23 +134,25 @@ pub const GLOW_DIRECT: f32 = 2.0;
 
 impl MeshMaterial {
     /// Its row of the shaders' table (common.wgsl `table_material`): albedo, roughness, emission, metal, facing, whose its
-    /// glow is (GLOW_*; set by solver.rs build_init). The coat and its roughness are packed into the roughness and the metal (`pack`).
+    /// glow is (GLOW_*; set by solver.rs build_init). The coat, its roughness and the specular factor are packed into the
+    /// roughness and the metal (`pack`).
     pub fn row(&self) -> MatRow {
         let (a, e, f) = (self.albedo, self.emission, self.facing);
-        let [rough, metal] = Self::pack([self.rough, self.metal, self.coat, self.coat_rough]);
+        let [rough, metal] = Self::pack([self.rough, self.metal, self.coat, self.coat_rough, self.spec]);
         [a.x, a.y, a.z, rough, e.x, e.y, e.z, metal, f.x, f.y, f.z, 0.0]
     }
-    /// A row's packed roughness and metal, of (roughness, metal, coat, coat roughness): the coat and its roughness, in
-    /// 255ths, are added twice over to the roughness and to the metal, which are at most 1. Packed values have no mean:
-    /// take them apart first (`unpack`).
-    pub fn pack([rough, metal, coat, coat_rough]: [f32; 4]) -> [f32; 2] {
+    /// A row's packed roughness and metal, of (roughness, metal, coat, coat roughness, specular factor): the coat and its
+    /// roughness, in 255ths, are added twice over to the roughness and to the metal, which are at most 1, and what the
+    /// factor lacks of 1, in 64ths, 512 times to the metal. Packed values have no mean: take them apart first (`unpack`).
+    pub fn pack([rough, metal, coat, coat_rough, spec]: [f32; 5]) -> [f32; 2] {
         let add = |x: f32| if coat > 0.0 { 2.0 * (x * 255.0).round() } else { 0.0 };
-        [rough + add(coat.max(1.0 / 255.0)), metal + add(coat_rough)]
+        [rough + add(coat.max(1.0 / 255.0)), metal + add(coat_rough) + 512.0 * ((1.0 - spec) * 64.0).round()]
     }
-    /// (roughness, metal, coat, coat roughness) of a row; without a coat its roughness is 0.
-    pub fn unpack(row: &MatRow) -> [f32; 4] {
-        let [c, cr] = [row[3], row[7]].map(|x| (x * 0.5).floor());
-        [row[3] - 2.0 * c, row[7] - 2.0 * cr, c / 255.0, cr / 255.0]
+    /// (roughness, metal, coat, coat roughness, specular factor) of a row; without a coat its roughness is 0.
+    pub fn unpack(row: &MatRow) -> [f32; 5] {
+        let [c, m] = [row[3], row[7]].map(|x| (x * 0.5).floor());
+        let dull = (m / 256.0).floor();
+        [row[3] - 2.0 * c, row[7] - 2.0 * m, c / 255.0, (m - 256.0 * dull) / 255.0, 1.0 - dull / 64.0]
     }
     /// Whether a row is a coated material's.
     pub fn coated(row: &MatRow) -> bool {
@@ -440,6 +444,11 @@ async fn flatten(
             if coat > 0.0 && coating.is_some_and(|c| ["clearcoatTexture", "clearcoatRoughnessTexture", "clearcoatNormalTexture"].iter().any(|t| c.get(t).is_some())) {
                 eprintln!("glTF: material {:?}: its clear coat's textures are left out", m.name());
             }
+            let specular = m.specular();
+            let spec = specular.as_ref().map_or(1.0, |s| s.specular_factor()).clamp(0.0, 1.0);
+            if spec > 0.0 && specular.is_some_and(|s| s.specular_texture().is_some() || s.specular_color_texture().is_some() || s.specular_color_factor() != [1.0; 3]) {
+                eprintln!("glTF: material {:?}: its specular colour and textures are left out", m.name());
+            }
             let alpha_cut = match m.alpha_mode() {
                 gltf::material::AlphaMode::Mask => m.alpha_cutoff().unwrap_or(0.5),
                 gltf::material::AlphaMode::Blend => 0.5,
@@ -454,6 +463,7 @@ async fn flatten(
                 metal,
                 coat,
                 coat_rough: of_coat("clearcoatRoughnessFactor").clamp(0.02, 1.0),
+                spec,
                 base_color: f,
                 base_tex: bct.as_ref().map(|t| t.texture().source().index()),
                 tex_coord: bct.as_ref().map_or(0, |t| t.tex_coord()),
@@ -471,6 +481,7 @@ async fn flatten(
         metal: 0.0,
         coat: 0.0,
         coat_rough: 0.0,
+        spec: 1.0,
         base_color: [0.8, 0.8, 0.8, 1.0],
         base_tex: None,
         tex_coord: 0,
@@ -595,14 +606,24 @@ mod tests {
     /// common.wgsl `table_material` takes a row apart as `row` made it.
     #[test]
     fn a_row_holds_the_coat() {
-        for (coat, coat_rough) in [(0.0, 0.5), (1.0, 0.04), (0.35, 1.0)] {
-            let m = MeshMaterial { name: String::new(), albedo: Vec3::ONE, emission: Vec3::ZERO, facing: Vec3::ZERO, rough: 0.7029344, metal: 1.0, coat, coat_rough, base_color: [1.0; 4], base_tex: None, tex_coord: 0, alpha_cut: -1.0 };
+        for (coat, coat_rough, spec) in [(0.0, 0.5, 1.0), (1.0, 0.04, 1.0), (0.35, 1.0, 0.5), (0.0, 0.5, 0.0)] {
+            let m = MeshMaterial { name: String::new(), albedo: Vec3::ONE, emission: Vec3::ZERO, facing: Vec3::ZERO, rough: 0.7029344, metal: 1.0, coat, coat_rough, spec, base_color: [1.0; 4], base_tex: None, tex_coord: 0, alpha_cut: -1.0 };
             let r = m.row();
-            let [rough, metal, c, cr] = MeshMaterial::unpack(&r);
+            let [rough, metal, c, cr, s] = MeshMaterial::unpack(&r);
             assert_eq!(MeshMaterial::coated(&r), coat > 0.0);
-            assert!((rough - m.rough).abs() < 4e-5 && metal == m.metal);
+            assert!((rough - m.rough).abs() < 4e-5 && metal == m.metal && s == spec);
             assert!(coat == 0.0 && [c, cr] == [0.0; 2] || (c - coat).abs() < 0.002 && (cr - coat_rough).abs() < 0.002);
         }
+    }
+
+    /// The Cornell box's matte walls name a specular factor of 0, its metal block none.
+    #[test]
+    fn a_file_names_its_specular_factor() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/scenes/cornell.glb");
+        let mesh = crate::job::now(load_gltf(&path, None, Mat4::IDENTITY, 1.0, &async || ())).unwrap();
+        let of = |name: &str| mesh.materials.iter().find(|m| m.name == name).unwrap().spec;
+        assert_eq!(of("back"), 0.0);
+        assert!(mesh.materials.iter().any(|m| m.spec == 1.0 && m.name != "default"));
     }
 
     /// A box whose underside glows sends its light down; one that glows all over, or a glowing sheet, no one way.
@@ -611,7 +632,7 @@ mod tests {
         let corner = |i: u32| Vec3::new((i & 1) as f32, (i >> 1 & 1) as f32 * 0.04, (i >> 2) as f32);
         let faces = [[0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5], [0, 2, 3, 1], [4, 5, 7, 6]];
         let facing = |n: usize, glows: &dyn Fn(usize) -> bool| {
-            let dull = MeshMaterial { name: String::new(), albedo: Vec3::ONE, emission: Vec3::ZERO, facing: Vec3::ZERO, rough: 1.0, metal: 0.0, coat: 0.0, coat_rough: 0.0, base_color: [1.0; 4], base_tex: None, tex_coord: 0, alpha_cut: -1.0 };
+            let dull = MeshMaterial { name: String::new(), albedo: Vec3::ONE, emission: Vec3::ZERO, facing: Vec3::ZERO, rough: 1.0, metal: 0.0, coat: 0.0, coat_rough: 0.0, spec: 1.0, base_color: [1.0; 4], base_tex: None, tex_coord: 0, alpha_cut: -1.0 };
             let lit = MeshMaterial { emission: Vec3::ONE, ..dull.clone() };
             // every face with corners of its own, as exporters write them
             let positions: Vec<Vec3> = faces[..n].iter().flatten().map(|&i| corner(i)).collect();

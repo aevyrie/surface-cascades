@@ -19,7 +19,7 @@ wgpu = { version = "30", default-features = false, features = ["wgsl"] }
 bytemuck = { version = "1", features = ["derive"] }
 # Mesh scenes: glTF parsing, texture averaging, CPU SDF bake (all already in bevy's dependency tree).
 serde_json = "1"
-gltf = { version = "1.4", features = ["KHR_materials_emissive_strength", "KHR_materials_transmission", "KHR_lights_punctual", "extras", "extensions"] }
+gltf = { version = "1.4", features = ["KHR_materials_emissive_strength", "KHR_materials_specular", "KHR_materials_transmission", "KHR_lights_punctual", "extras", "extensions"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rayon = "1"
 half = { version = "2", features = ["bytemuck"] }

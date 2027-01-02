@@ -766,7 +766,7 @@ impl Solver {
         if let Some(m) = init.movers.as_ref() {
             index_all.extend_from_slice(&m.cells);
         }
-        // need stamps (4 per probe, then 3 per probe slice, cascade.wgsl), the light visibility cache's words
+        // need stamps (4 per probe, then SLICE_WORDS per probe slice, lookup.wgsl), the light visibility cache's words
         // per world and mover probe (common.wgsl vis_at) and the cell index in one buffer
         // (common.wgsl g_need): one storage binding fewer, so the cascade pass stays within WebGPU's 10 storage
         // buffers per stage
