@@ -90,6 +90,7 @@ const BOUNCE_MARK_LV: i32 = 0;
 var<workgroup> w_acc: array<atomic<u32>, 128>;
 const ACC_Q: f32 = 4096.;
 var<workgroup> w_miss: array<u32, 64>;   // per run: what its slice misses now (miss_now), and HELD
+var<workgroup> w_keep: array<f32, 64>;   // per run: the part of its light from beyond its rays' reach that stays
 const HELD: u32 = 256u;
 const SUB_TEXELS: u32 = 8u;   // = schedule.rs SUB_TEXELS
 const DIRS: u32 = 16u;   // = schedule.wgsl DIRS
@@ -239,12 +240,14 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
   let unit = select(select(span, casc.list.w, casc.list.w != 0u), span / DIRS, swp);
   let slot = li / unit;
   let A = lvx.a[casc.lv]; let C = lvx.c[casc.lv];
-  // What the slice misses now, and whether it holds light that misses less: then that from beyond its rays' reach stays, as what
-  // the parents left to it would give in its place is worse, and so does its share. It goes on once they are back.
+  // What the slice misses now, and whether it holds light that misses less (HELD): then what it holds stands in for the parents that
+  // went, by their part of its share, and its share stays. The parents left give the rest, so each update replaces a part of what it holds, and
+  // where nothing changes any more it ends at their light, whatever it held (a texel may hold its own hit on an object that has left). Without any it stays.
   let mu = miss_at(u32(C.w) + t.s / span);
   if (t.ok && li % unit == 0u) {
     let g = A.z + i32(t.k); let m = miss_now(g, t.s % rr - t.s % span, span, t.r);
-    w_miss[slot] = m | select(0u, HELD, has_light(g) && !t.fresh && frame.lod2.w > 0. && g_need[mu] < m);
+    let had = g_need[mu]; let held = has_light(g) && !t.fresh && frame.lod2.w > 0. && had < m;
+    w_miss[slot] = m | select(0u, HELD, held); w_keep[slot] = select(0., f32(m - min(had, m)) / f32(255u - min(had, 254u)), held);
   }
   workgroupBarrier();
   if (t.ok) {
@@ -253,11 +256,9 @@ fn merge(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u,
     let gi = u32(A.y) + t.i;
     let ow = c_rad[gi];
     let old = vec3f(unpack2x16float(ow.x), unpack2x16float(ow.y).x);
-    if ((pk & BEYOND) != 0u && (w_miss[slot] & HELD) != 0u) { L = old; }
-    else {
-      if (ps != 0u) { L = parents(t, ps, atomicLoad(&work[o + 6u]), L); }
-      L += rad_unpack(vec2u(atomicLoad(&work[o + 13u]), atomicLoad(&work[o + 10u]))).rgb;
-    }
+    if (ps != 0u) { L = parents(t, ps, atomicLoad(&work[o + 6u]), L); }
+    L += rad_unpack(vec2u(atomicLoad(&work[o + 13u]), atomicLoad(&work[o + 10u]))).rgb;
+    if ((pk & BEYOND) != 0u) { L = mix(L, old, w_keep[slot]); }
     let nw = mix(L, old, select(frame.temporal, 0., t.fresh));
     let pw = rad_pack(vec4f(nw, 0.));
     c_rad[gi] = vec2u(pw.x, (pw.y & 0xffffu) | ((pk & 0xffffu) << 16u));

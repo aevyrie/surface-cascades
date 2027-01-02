@@ -329,8 +329,8 @@ read the coarser probes in its place, by the side and the normal of the surface 
 A probe's light can miss some: that of its parents without a slot or without light, and what the others miss of theirs, up to the last
 stack's top, by their link weights. Each slice keeps its own share (cascade.wgsl `miss_now`), as its probe's slices update at different times: a merge
 weighs a parent by what it misses in the texel's directions, and what reads all directions at once by the slice that misses most (lookup.wgsl `probe_miss`).
-Light never gives way to less of it: while more parents are missing than when a slice was last updated, it keeps what it holds from beyond its rays' reach, and
-traces on only within it. Where the next level has no probes around it and none to come, nothing is missing: the probe runs on its own, without light from past its reach.
+While more parents are missing than when a slice's share was taken, what it holds stands in for those that went: with a share b stored and a there now, its light from
+beyond its rays' reach is (a · the parents' + (b − a) · what it holds) / b. Each update replaces a part, so a still scene ends at the light of the parents left; without any it keeps what it holds. Where the next level has no probes around it and none to come, nothing is missing: the probe runs on its own, without light from past its reach.
 Merges, rays and the eye weigh it by what is left (`probe_in`), and its level covers as much less, so the coarser levels give the rest.
 
 What the eye sees of a new probe fades in with the light of its updates (`probe_in`): the pixel's irradiance, its
