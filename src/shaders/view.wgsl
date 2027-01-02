@@ -1385,6 +1385,7 @@ fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
   var sp = vec3f(1., 0., -1.);                                                    // the field's level stretch (march_level)
   var d = 0.; var solid = false; var inside = false;                              // the last sample: its distance, an occluder's, inside it
   var n = 0;                                                                      // samples taken
+  var rx = false; var cp = 0.; var st_p = 0.;                                     // the last step was a longer one; the last sample's clearance, its plain step
   // the run's escape: the next tap (-1: none, the ray's samples), their number, the cross-sections' t, the distance
   // of the moving objects at the section's centre, the direction's distance at the rim, the exits
   var tap = -1; var taps = 0; var tc = vec2f(0.); var dyn_m = 1e9; var dr = 0.; var ex = vec4f(0.);
@@ -1407,7 +1408,7 @@ fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
     let L = march_level(q, ro, rd, t, mt, &sp);
     var ds = 1e9; if (!g_sh_dyn && (mt || k >= 0 || !lit)) { ds = march_static(q, L); }
     // the moving objects only where the bound their last distance gives (lb) doesn't keep them farther
-    var lb = select(dyn_m - l, dyn.x - (t - t_e), mt); if (select(k < 0 && !g_sh_static, legacy, mt)) { lb = -1e9; }
+    var lb = select(dyn_m - l, dyn.x - abs(t - t_e), mt); if (select(k < 0 && !g_sh_static, legacy, mt)) { lb = -1e9; }
     let near = lb <= ds; var dy = vec2f(1e9, -1e9);
     if (near) { dy = march_dyn_px(q, L); if (SH_COUNT) { g_sh_stat.y += 1.; } }
     if (mt) {
@@ -1417,6 +1418,8 @@ fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
       if (near && dy.x <= ds) { h = dy; }                                         // dynamic is (or may be) nearest
       else if (legacy || (static_lights() && ds < max(.01, res * tan_a * t))) { h.y = march_static_id(q, L, ds); if (SH_COUNT) { g_sh_stat.z += 1.; } }
       d = h.x;
+      // a longer step whose two samples' clear stretches don't meet: back to the plain one (trace, sdf_clip.wgsl)
+      if (rx) { rx = false; if (cp + (SH_LIP * d - tan_a * t) / (1. + tan_a) < t - t_p) { t = t_p + st_p; n++; continue; } }
       solid = h.y == -1e9 || !is_direct_light(h.y);
       inside = solid && d < .001;
       if (inside) {
@@ -1486,11 +1489,15 @@ fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
       t_p = t; d_p = d;
       var st = max(clamp(d, clamp(.5 * tan_a * t, .002, SH_WALL), .5), (SH_LIP * d - tan_a * t) / (1. + tan_a));
       if (legacy) { st = clamp(d, .002, .5); }
+      cp = (SH_LIP * d - tan_a * t) / (1. + tan_a); st_p = st; let sr = SH_RELAX * cp;
+      rx = solid && !legacy && sr > st && t + sr < tmax && (t >= sk.y || t + sr < sk.x || t + st >= sk.x); if (rx) { st = sr; }
       t += st;
       // across sk every sample keeps the cone's radius: none of them could change res, vis or C, unless a
       // minimum below 1 is being tracked (it may end at one of them)
-      if (t >= sk.x && t < sk.y && (xc >= 1. || xc < 0.)) { t = sk.y; xs = 1.; x_p = 1.; }
+      if (t >= sk.x && t < sk.y && (xc >= 1. || xc < 0.)) { t = sk.y; xs = 1.; x_p = 1.; rx = false; }
     }
+    // out of samples in the open (SH_STEPS)
+    n++; if (n >= SH_STEPS) { if (t_in >= 0.) { break; } t = tmax; }
     if (t >= tmax) {
       // the last minimum: on its own it is res
       if (!done && C.z > 0. && t_in < 0. && xc >= 0. && xc < 1.) {
@@ -1500,7 +1507,6 @@ fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
       }
       return min(min(smoothstep(-1., 1., res), vis), 1. - C.z);
     }
-    n++; if (n >= 128) { break; }
   }
   return 0.;
 }

@@ -798,7 +798,9 @@ otherwise the cones of four sub-discs (radius 0.675 of the disc's, centres at 0.
 close approach, are averaged. They skip the longest stretch of the ray over which the main march proves, from its own
 samples and the field's Lipschitz bound, that every point of theirs keeps its radius (and 1 mm) of distance.
 In the open the march steps by the distance, but at least half of the cone's radius (2 mm to 3 cm): closer samples
-would resolve an occluder's edge finer than the cone is wide.
+would resolve an occluder's edge finer than the cone is wide. Where it has more clearance than the cone's radius it steps 1.5 times
+the excess, and goes back to the plain step where the next sample's excess doesn't reach back over the rest. A ray
+at a small angle a to a surface takes about 1 / a samples however it steps; after 128 in the open, what it hasn't reached counts as open.
 Inside solid the march steps at most 3 cm, under half of an open surface's slab in the fields (1.75 voxels, 7 cm at a
 4 cm voxel) and half the thinnest closed wall scenes are built with (`scene_lib.min_thickness`, at least 6.25 cm), so
 a run through either keeps a sample inside it. A point deeper inside solid than the cone's radius blocks the whole disc.
