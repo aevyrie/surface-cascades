@@ -34,10 +34,11 @@ fn index_cell(e: i32, i: i32) -> vec3i {
 // The places of level t (0: blocks, 1: nodes, 2: tops) along each axis, and where the words of one are
 fn tree_dims(e: i32, t: i32) -> vec3i { let w = 1 << u32(2 * t); return (block_dims(e) + w - 1) / w; }
 fn tree_at(e: i32, t: i32, m: vec3i) -> i32 { let D = tree_dims(e, t); return lvx.marks[e][t] + MARK_WORDS * (m.x + D.x * (m.y + D.y * m.z)); }
-// Something of this kind happened in the block at place m of entry e in frame F: it, its node and its top, up to one that has it already
+// Something of this kind happened in the block at place m of entry e in frame F: it, its node and its top. (A block that has it
+// already has told them. No loop: one that a thread may leave by a return keeps Chrome's compiler for D3D12 from ending.)
 fn mark_block(e: i32, m: vec3i, kind: i32, F: u32) {
-  var q = m;
-  for (var t = 0; t < TREE; t++) { let at = tree_at(e, t, q) + kind; if (need_at(at) == F) { return; } need_put(at, F); q = q / 4; }
+  let a = tree_at(e, 0, m) + kind; if (need_at(a) == F) { return; }
+  need_put(a, F); need_put(tree_at(e, 1, m / 4) + kind, F); need_put(tree_at(e, 2, m / 16) + kind, F);
 }
 // The newest frame in which something of these kinds (bit k: kind k) happened in the block, node or top whose words start at `at`. A
 // walk in frame F that last went through it in frame S has something to do where this is S or later: some of S's marks came after it.
