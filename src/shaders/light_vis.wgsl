@@ -136,7 +136,7 @@ fn vis_point(k: i32) -> VisProbe {
     return VisProbe(g_pn[k].xyz, nrm, -1, dot(nrm, nrm) > 0.);
   }
   let i = k - lvl.num.y; let p = mv_loc(2 * i); let n = mv_loc(2 * i + 1); let m = i32(p.w + .5);
-  let ok = mu.a.y != 0u && mu.info[m].y != 0 && i32(n.w + .5) >= mv_lv(m) && mv_dat(i, 0).w <= .5;
+  let ok = mu.a.y != 0u && mu.info[m].y != 0 && i32(n.w + .5) >= mv_lv(m) && mv_dat(i, 0).w < MV_BURIED;
   return VisProbe(mu.pos[m].xyz + mu.rot[m] * p.xyz, normalize(mu.rot[m] * n.xyz), m, ok);
 }
 // Tells the blocks that hold world probe k's cell or one around it, whose lights its factors speak for (light_sight.wgsl): that a hit read the

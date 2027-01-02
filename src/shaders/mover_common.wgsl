@@ -26,8 +26,16 @@ fn mv_cell(m: i32, j: i32, c: vec3i) -> i32 {
 // probe k's data i (g_irr after the world probes, 5 per probe): cosine irradiance + L1 SH (local); written for the
 // probes of the level their mover is read at (mover_irr.wgsl), slot 0's w for the coarser ones' too
 fn mv_dat(k: i32, i: i32) -> vec4f { return bitcast<vec4f>(g_irr[(i32(mu.off.y) + k) * 5 + i]); }
+// The alpha of a probe's radiance texels where they hold none, as it was inside another solid at its last update (mover_casc.wgsl).
+// Nothing takes such a texel for black: neither the level below, nor the irradiance, nor the texel's own history.
+const MV_VOID: f32 = -1.;
+// Slot 0's w of a probe's data: 0 it has light; MV_WAITS it is in the open but has none yet; MV_BURIED it is inside another solid.
+const MV_WAITS: f32 = 1.;
+const MV_BURIED: f32 = 2.;
 // the level mover m is read at: its LOD level, at most its top level (movers.rs schedule). Below it nothing is traced.
 fn mv_lv(m: i32) -> i32 { return min(mu.info[m].x, i32(mu.c.z) - 1); }
+// whether probe k had light after the last frame
+fn mv_lit(k: i32) -> bool { return mv_dat(k, 0).w == 0.; }
 // whether texel i of mover m's level j (counted over the level's probes, r² each) updates this frame: every
 // 2^(max(j, L) + z) frames (the world cascade's default rate; L: the mover's LOD level, z: what its readers and the
 // texel budget slow it by, movers.rs schedule), round robin over the probes, those of a cascade workgroup together;
