@@ -76,11 +76,12 @@ fn bin_of(e: i32, c: vec3i) -> u32 {
   return 128u + min(u32(8. * log2(1. + out / pu.f.x)), 127u);
 }
 
-// The static field's distance, and its normal: from points far less than a voxel apart, as across a corner they would mix
-// the slopes of its two faces
+// The static field's distance, and its normal: from points an eighth of the voxel read here to each side. Wider ones would
+// mix the slopes of a corner's two faces; much closer ones read the same value, as textures are filtered in steps of 1/256
+// of a voxel, and a coarse level's cells would find no slope, so no probe.
 fn pl_d(p: vec3f) -> f32 { var h: f32; return near_static_d(p, &h); }
 fn pl_normal(p: vec3f) -> vec3f {
-  let e = pu.f.y / 10.; var g = vec3f(0.);
+  var h: f32; _ = near_static_d(p, &h); let e = max(h / 8., .002); var g = vec3f(0.);
   for (var i = 0; i < 3; i++) { let ax = vec3f(vec3i(i) == vec3i(0, 1, 2)); g += ax * (pl_d(p + e * ax) - pl_d(p - e * ax)); }
   return grad_dir(g);
 }
