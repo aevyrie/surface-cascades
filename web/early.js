@@ -12,10 +12,12 @@ function texBytes({ size, format, mipLevelCount = 1, sampleCount = 1 }) {
   const [, c = 'r', bits = 8] = format.match(/^([a-z]+?)(\d+)/) ?? [];
   return w * h * n * sampleCount * (packed || (c === 'depth' ? 1 : c.length) * bits) / 8 * (mipLevelCount > 1 ? 4 / 3 : 1);
 }
-/// The compiles (finished, asked for, under way with their seconds) and the memory asked for.
+/// The compiles (finished, asked for; those under way, which a lost GPU may have ended just now, with their seconds; the last
+/// few before them) and the memory asked for.
 export function given() {
-  const now = performance.now(), all = [...jobs.values()], on = all.filter(j => j.since && !j.over);
-  return `shaders ${all.filter(j => j.over).length} of ${all.length}` + (on.length ? `, compiling ${on.map(j => `${j.label} ${((now - j.since) / 1e3).toFixed(1)} s`).join(', ')}` : '')
+  const now = performance.now(), all = [...jobs.values()].filter(j => j.since), on = all.filter(j => !j.over || now - j.over < 300);
+  const over = all.filter(j => !on.includes(j)).sort((a, b) => a.over - b.over), list = l => l.map(j => `${j.label} ${(((j.over || now) - j.since) / 1e3).toFixed(1)} s`).join(', ');
+  return `shaders ${over.length} of ${jobs.size}, ${most} at a time` + (on.length ? `, compiling ${list(on)}` : '') + (over.length && over.length < jobs.size ? `, before that ${list(over.slice(-4))}` : '')
     + `; buffers ${Math.round(held[0] / 1e6)} MB, textures ${Math.round(held[1] / 1e6)} MB`;
 }
 
@@ -113,7 +115,7 @@ export function compile(device, k, label, desc, asked) {
         j.module = d.compute.module;
         done(await device.createComputePipelineAsync(d));
       } catch (e) { failed(e); }
-      j.over = true;
+      j.over = performance.now();
     }; });
     jobs.set(k, j);
     waiting.add(j);
