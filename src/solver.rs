@@ -984,7 +984,7 @@ impl Solver {
         });
         let casc_pipe = [("cascade trace", "main"), ("cascade march", "march"), ("cascade resolve", "resolve"), ("cascade merge", "merge")].map(|(l, e)| compute_pipeline_entry(device, l, casc_src.clone(), e, &[&g0_layout, &casc_layout]));
         let p = prelude.clone();
-        let lists = crate::lights::ListPass::new(device, &blocks, &dims, &g0_layout, move |file| format!("{}\n{}\n{}", p.text(), src("light_used.wgsl"), src(file)));
+        let lists = crate::lights::ListPass::new(device, &blocks, &dims, &g0_layout, move |file| format!("{}\n{}\n{}\n{}", p.text(), src("light_used.wgsl"), if file == "light_lists.wgsl" { src("light_sight.wgsl") } else { Default::default() }, src(file)));
         let p = prelude.clone();
         let vis = prelude.vis_cache().then(|| {
             // the marches and the probes with work, written by the scan (VisArgs: per dispatch [workgroups, 1, 1, count,
@@ -1105,7 +1105,7 @@ impl Solver {
     }
 
     /// The lists of the lights that reach each block of the world, as its windows and the lights are this frame: after
-    /// the passes that fill the field, before every pass that looks a light up.
+    /// the passes that fill the field and place the probes, before every pass that looks a light up.
     pub fn encode_lights(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         self.lists.encode(enc, timer, &self.g0);
     }
@@ -1296,8 +1296,6 @@ impl Solver {
                 pass.set_bind_group(1, bg, &[]);
                 pass.dispatch_workgroups_indirect(&v.args, at);
             }
-            drop(pass);
-            self.lists.drop_dark(enc, timer, &self.g0);
         }
         if lod {
             self.schedule.encode(enc, timer);

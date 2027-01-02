@@ -207,30 +207,30 @@ impl Blocks {
         self.count * (self.rec + 2 * self.mask)
     }
 
-    /// Where light_used.wgsl `used` has the records' words, its two lists of nodes (`nodes` of them, and the world), and its end.
-    fn used(&self, nodes: u32) -> [u32; 4] {
+    /// Where light_used.wgsl `used` has the records' words, its list of nodes (`nodes` of them, and the world), and its end.
+    fn used(&self, nodes: u32) -> [u32; 3] {
         let recs = WAS_AT + WAS * self.lamps;
         let first = recs + self.count * (2 + 2 * self.mask);
-        [recs, first, first + 1 + nodes, first + 2 * (1 + nodes)]
+        [recs, first, first + 1 + nodes]
     }
 }
 
 /// light_used.wgsl: the words per light that changed, and where the first's are
 const WAS: u32 = 5;
-const WAS_AT: u32 = 7;
+const WAS_AT: u32 = 6;
 
-/// Keeps what lamps reach each block of the world (light_lists.wgsl), and which of them its probes see (light_sight.wgsl), each
-/// for the nodes of blocks where something changed (light_walk.wgsl).
+/// Keeps what lamps reach each block of the world (light_lists.wgsl), and which of them its probes see (light_sight.wgsl), for
+/// the nodes of blocks where something changed (light_walk.wgsl).
 pub struct ListPass {
-    /// for the lists, for the sight: the walk over the nodes, and the pass over those it found
-    pipes: [[Pipe<wgpu::ComputePipeline>; 2]; 2],
+    /// the walk over the nodes, and the pass over those it found
+    pipes: [Pipe<wgpu::ComputePipeline>; 2],
     walk_bg: wgpu::BindGroup,
     bg: wgpu::BindGroup,
     pub used: wgpu::Buffer,
-    sizes: wgpu::Buffer,
+    size: wgpu::Buffer,
     nodes: u32,
-    at: [u32; 4],
-    /// the last frame whose changes both passes took in, by the number that marks go by, and each entry's window then
+    at: [u32; 3],
+    /// the last frame whose changes the passes took in, by the number that marks go by, and each entry's window then
     done: std::sync::atomic::AtomicU32,
     frame: u32,
     windows: Vec<[i32; 3]>,
@@ -243,19 +243,20 @@ impl ListPass {
         let lw = layout(device, "light walk", &[storage_entry(0, false), storage_entry(1, false)]);
         let nodes: u32 = dims.iter().map(|d| crate::blocks::block_dims(*d).map(|b| (b + 3) / 4).iter().product::<i32>() as u32).sum();
         let at = blocks.used(nodes);
-        let used = storage_zeroed(device, "light lists used", 4 * at[3] as u64);
-        let sizes = storage_init_usage(device, "light walk sizes", &SIZES, wgpu::BufferUsages::INDIRECT);
-        let walk_bg = bind_group(device, "light walk", &lw, &[used.as_entire_binding(), sizes.as_entire_binding()]);
+        let used = storage_zeroed(device, "light lists used", 4 * at[2] as u64);
+        let size = storage_init_usage(device, "light lists size", &SIZE, wgpu::BufferUsages::INDIRECT);
+        let walk_bg = bind_group(device, "light walk", &lw, &[used.as_entire_binding(), size.as_entire_binding()]);
         let bg = bind_group(device, "light lists", &l, &[used.as_entire_binding()]);
-        let pipes = [("light walk", "lists", "light lists", "light_lists.wgsl"), ("light sight walk", "sight", "light sight", "light_sight.wgsl")].map(|(walk, entry, label, file)| {
-            let (w, s) = (source.clone(), source.clone());
-            [compute_pipeline_entry(device, walk, move || w("light_walk.wgsl"), entry, &[g0, &lw]), compute_pipeline(device, label, move || s(file), &[g0, &l])]
-        });
-        Self { pipes, walk_bg, bg, used, sizes, nodes, at, done: Default::default(), frame: 0, windows: vec![[i32::MIN; 3]; dims.len()] }
+        let walk = source.clone();
+        let pipes = [
+            compute_pipeline(device, "light walk", move || walk("light_walk.wgsl"), &[g0, &lw]),
+            compute_pipeline(device, "light lists", move || source("light_lists.wgsl"), &[g0, &l]),
+        ];
+        Self { pipes, walk_bg, bg, used, size, nodes, at, done: Default::default(), frame: 0, windows: vec![[i32::MIN; 3]; dims.len()] }
     }
 
     pub fn ready(&self) -> bool {
-        self.pipes.iter().flatten().all(|p| p.get().is_some())
+        self.pipes.iter().all(|p| p.get().is_some())
     }
 
     /// This frame's: its number for the marks (0: it has none), where each entry's window starts (cells), and the numbers of the lamps
@@ -263,11 +264,11 @@ impl ListPass {
     pub fn changed(&mut self, uploads: &mut Uploads, frame: u32, windows: impl Iterator<Item = [i32; 3]>, ids: impl Iterator<Item = u32>, lamps: &Lamps) {
         let every = frame == 0 || *self.done.get_mut() == 0 || *self.done.get_mut() + 1 != frame;
         self.frame = frame;
-        let mut w = vec![lamps.was.len() as u32, every as u32, self.at[0], self.at[1], self.at[2], 0, 0];
+        let mut w = vec![lamps.was.len() as u32, every as u32, self.at[0], self.at[1], 0, 0];
         for (e, (o, was)) in windows.zip(&mut self.windows).enumerate() {
             if o != *was {
                 *was = o;
-                w[5 + e / 32] |= 1 << (e % 32);
+                w[4 + e / 32] |= 1 << (e % 32);
             }
         }
         for (i, b) in ids.zip(&lamps.was) {
@@ -275,37 +276,28 @@ impl ListPass {
             w.extend(b.map(f32::to_bits));
         }
         uploads.write_buffer(&self.used, 0, bytemuck::cast_slice(&w));
-        uploads.write_buffer(&self.sizes, 0, bytemuck::cast_slice(&SIZES));
+        uploads.write_buffer(&self.size, 0, bytemuck::cast_slice(&SIZE));
     }
 
     /// Before every pass that looks a light up.
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup) {
-        // (the nodes, and the world)
-        self.run(enc, timer, g0, 0, "light lists", 1 + self.nodes);
-    }
-
-    /// Takes the lights that none of a block's probes sees out of its record, after the probes' shadow factors.
-    pub fn drop_dark(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup) {
-        self.run(enc, timer, g0, 1, "light sight", self.nodes);
-        self.done.store(self.frame, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn run(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup, i: usize, label: &'static str, threads: u32) {
-        let [Some(walk), Some(pipe)] = self.pipes[i].each_ref().map(|p| p.get()) else { return };
+        let [Some(walk), Some(pipe)] = self.pipes.each_ref().map(|p| p.get()) else { return };
         serial_barrier(enc);
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: timer.writes(label) });
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("light lists"), timestamp_writes: timer.writes("light lists") });
         pass.set_bind_group(0, g0, &[]);
         pass.set_bind_group(1, &self.walk_bg, &[]);
         pass.set_pipeline(&walk);
-        dispatch_1d(&mut pass, threads);
+        // (the nodes, and the world)
+        dispatch_1d(&mut pass, 1 + self.nodes);
         pass.set_bind_group(1, &self.bg, &[]);
         pass.set_pipeline(&pipe);
-        pass.dispatch_workgroups_indirect(&self.sizes, 12 * i as u64);
+        pass.dispatch_workgroups_indirect(&self.size, 0);
+        self.done.store(self.frame, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-/// The two passes' dispatches before the walks have counted their nodes
-const SIZES: [u32; 6] = [0, 1, 1, 0, 1, 1];
+/// The pass's dispatch before the walk has counted its nodes
+const SIZE: [u32; 3] = [0, 1, 1];
 
 #[cfg(test)]
 mod tests {
