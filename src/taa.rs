@@ -117,7 +117,7 @@ impl Taa {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let source = || format!("{}\n{}", src("camera.wgsl"), src("taa.wgsl"));
+        let source = || format!("{}\n{}\n{}", src("camera.wgsl"), src("glare_up.wgsl"), src("taa.wgsl"));
         let pipe = compute_pipeline(device, "taa", source, &[&layout]);
         // (only with TAA off)
         let copy = lazy_compute_pipeline(device, "taa copy", source, "copy_main", &[&layout]);

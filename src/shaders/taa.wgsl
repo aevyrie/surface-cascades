@@ -33,7 +33,7 @@ struct TaaU {
 @group(0) @binding(3) var hist: texture_2d<f32>;
 @group(0) @binding(7) var hist_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var out_tex: texture_storage_2d<rgba16float, write>;
-// the lens glare over the image (flare.rs), bilinear
+// the lens glare over the image (flare.rs; glare_up.wgsl)
 @group(0) @binding(5) var glare_tex: texture_2d<f32>;
 @group(0) @binding(6) var samp: sampler;
 // how far the surface at the pixel moved since the last frame, in pixels of the last image (raster.wgsl)
@@ -98,7 +98,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (f32(gid.x) >= tu.res.x || f32(gid.y) >= tu.res.y) { return; }
   let ip = vec2i(gid.xy); let last = vec2i(tu.res) - 1;
   var glare = vec3f(0.);
-  if (tu.glare > 0.) { glare = tu.glare * textureSampleLevel(glare_tex, samp, (vec2f(ip) + .5) / tu.res, 0.).rgb; }
+  if (tu.glare > 0.) { glare = tu.glare * glare_up(glare_tex, samp, (vec2f(ip) + .5) / tu.res); }
   let depth = depth_at(ip);
   var color = sample_at(ip, glare);
   var confidence = 1. / MIN_HISTORY_BLEND_RATE;

@@ -129,7 +129,7 @@ impl Flare {
             ],
         );
         let source = || {
-            src("flare.wgsl")
+            format!("{}\n{}", src("glare_up.wgsl"), src("flare.wgsl"))
                 .replace("const N: u32 = 256u;", &format!("const N: u32 = {N}u;"))
                 .replace("const LOG2_N: u32 = 8u;", &format!("const LOG2_N: u32 = {}u;", N.trailing_zeros()))
         };
