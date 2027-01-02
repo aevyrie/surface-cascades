@@ -293,6 +293,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
   var sp = vec3f(1., 0., -1.);                                                    // the field's level stretch (march_level)
   var d = 0.; var solid = false; var inside = false;                              // the last sample: its distance, an occluder's, inside it
   var n = 0;                                                                      // samples taken
+  var rx = false; var cp = 0.; var st_p = 0.;                                     // the last step was a longer one; the last sample's clearance, its plain step
   var met = false; g_sh_at = t;
   // the run's escape: the next tap (-1: none, the ray's samples), their number, the cross-sections' t, the distance
   // of the moving objects at the section's centre, the direction's distance at the rim, the exits
@@ -312,7 +313,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
     let L = march_level(q, ro, rd, t, mt, &sp);
     var ds = 1e9; if (!g_sh_dyn && (mt || k >= 0)) { ds = march_static(q, L); }
     // the moving objects only where the bound their last distance gives (lb) doesn't keep them farther
-    var lb = select(dyn_m - l, dyn.x - (t - t_e), mt); if (select(k < 0, legacy, mt)) { lb = -1e9; }
+    var lb = select(dyn_m - l, dyn.x - abs(t - t_e), mt); if (select(k < 0, legacy, mt)) { lb = -1e9; }
     let near = lb <= ds; var dy = vec2f(1e9, -1e9);
     if (near) { dy = march_dyn(q, L); if (SH_COUNT) { g_sh_stat.y += 1.; } }
     if (mt) {
@@ -322,6 +323,8 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
       if (near && dy.x <= ds) { h = dy; }                                         // dynamic is (or may be) nearest
       else if (legacy || (static_lights() && ds < max(.01, res * tan_a * t))) { h.y = march_static_id(q, L, ds); if (SH_COUNT) { g_sh_stat.z += 1.; } }
       d = h.x;
+      // a longer step whose two samples' clear stretches don't meet: back to the plain one (trace, sdf_clip.wgsl)
+      if (rx) { rx = false; if (cp + (SH_LIP * d - tan_a * t) / (1. + tan_a) < t - t_p) { t = t_p + st_p; n++; continue; } }
       solid = h.y == -1e9 || !is_direct_light(h.y);
       inside = solid && d < .001;
       if (inside) {
@@ -377,21 +380,23 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
       t_p = t; d_p = d;
       var st = max(clamp(d, clamp(.5 * tan_a * t, .002 * g_sh_u, SH_WALL * g_sh_u), .5 * g_sh_u), (SH_LIP * d - tan_a * t) / (1. + tan_a));
       // near surfaces that a blurred reflection's cone (g_sh_w) meets, metres wide in a large scene, steps of half a metre
-      // at most would run out, which counts as occluded
+      // at most would run out
       if (g_sh_w > 0.) { st = max(st, SH_LIP * d); }
       if (legacy) { st = clamp(d, .002, .5); }
       if (g_sub_k > 0.) { let m = SH_LIP * d - (g_sub_k * t + .001); run_add(&rs, solid && m >= 0., t, m, g_sub_k); }
+      cp = (SH_LIP * d - tan_a * t) / (1. + tan_a); st_p = st; let sr = SH_RELAX * cp;
+      rx = solid && !legacy && sr > st && t + sr < tmax && (t >= sk.y || t + sr < sk.x || t + st >= sk.x); if (rx) { st = sr; }
       t += st;
       // across sk every sample keeps the cone's radius: none of them could change res, vis, oc or t_f, unless a
       // minimum below 1 is being tracked (one of them may rise SH_SPLIT above it)
-      if (t >= sk.x && t < sk.y && xc >= 1.) { t = sk.y; run_close(&rs); }
+      if (t >= sk.x && t < sk.y && xc >= 1.) { t = sk.y; rx = false; run_close(&rs); }
     }
+    n++; if (n >= SH_STEPS) { if (t_in >= 0.) { break; } t = tmax; }   // out of samples in the open
     if (t >= tmax) {
       if (t_in < 0. && xc >= 0. && xc < 1.) { oc += 1. - smoothstep(-1., 1., xc); }
       run_close(&rs); g_sub_sk = rs.b;
       return vec3f(min(smoothstep(-1., 1., res), vis), oc, t_f);
     }
-    n++; if (n >= 128) { break; }
   }
   return vec3f(0.);
 }
@@ -414,6 +419,12 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
 // the thinnest closed wall scenes are built with (tools/scenes scene_lib.min_thickness, at least 6.25 cm), so a run
 // through either keeps a sample inside it.
 const SH_WALL: f32 = .03;
+// A march's samples at most. Along a surface at the angle a to the ray the distance grows by sin a of the way, so the samples it
+// takes grow as 1 / a, whatever the steps. One that runs out in the open has met what it has met: the rest counts as open.
+// As blocked it would turn a lit surface black at the angle where the samples run out, which shifts with every sample's place.
+const SH_STEPS: i32 = 128;
+// Steps in the open are this times the clearance beyond the cone's radius, where the next sample's clearance reaches back over the rest
+const SH_RELAX: f32 = 1.5;
 // soft_shadow: the widest gap between the bounds on several occluders' combined share of the disc that their middle
 // stands for it, instead of the sub-disc split
 const SH_GAP: f32 = .2;
