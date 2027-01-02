@@ -34,6 +34,8 @@ const MV_WAITS: f32 = 1.;
 const MV_BURIED: f32 = 2.;
 // the level mover m is read at: its LOD level, at most its top level (movers.rs schedule). Below it nothing is traced.
 fn mv_lv(m: i32) -> i32 { return min(mu.info[m].x, i32(mu.c.z) - 1); }
+// whether probe k had light after the last frame
+fn mv_lit(k: i32) -> bool { return mv_dat(k, 0).w == 0.; }
 // whether texel i of mover m's level j (counted over the level's probes, r² each) updates this frame: every
 // 2^(max(j, L) + z) frames (the world cascade's default rate; L: the mover's LOD level, z: what its readers and the
 // texel budget slow it by, movers.rs schedule), round robin over the probes, those of a cascade workgroup together;

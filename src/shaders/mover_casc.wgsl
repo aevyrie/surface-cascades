@@ -9,8 +9,8 @@
 // Mover levels read the level above from the previous frame (the other half of mv_rad): one dispatch instead of one per
 // level (each is small and latency-bound); far-field changes reach level 0 within J updates. Temporal blend. A mover
 // updates from the level it is read at (mv_lv) up, each level at the rate movers.rs schedule sets. A probe that has come out of another
-// solid has no radiance (MV_VOID) until its first update. Those below it leave it out, and one whose parents all have none traces its
-// rays to the end of the world's last interval, so its first update gives it all of its light, whenever the levels above have theirs.
+// solid has no radiance (MV_VOID) until its first update. Those below it leave it out, and one whose parents all have none merges the
+// world's probes in their place (link pass), so its first update gives it all of its light, whenever the levels above have theirs.
 @group(1) @binding(0) var<storage, read> link: array<vec4f>;
 @group(1) @binding(1) var<storage, read_write> mv_rad: array<vec4f>;   // from texel mu.off.z this frame's radiance, from mu.off.w last frame's
 @group(1) @binding(2) var<storage, read_write> work: array<atomic<u32>>;
@@ -75,11 +75,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   // the levels finer than those the mover kept current start without history
   let back = j < mu.info[m].w;
   let d = normalize(R * oct_dec(uv / rf * 2. - 1.));
-  // a probe without parents (a top-level one: without world parents, link pass) traces to the end of the world's last interval
-  let top = j >= J - 1;
-  var orphan = top && link[8 * k + 6].y > .5;
-  // parents: mover level j + 1 around the probe (trilinear in the local frame x facing the same way), or for the
-  // top mover level the world probes of level J (link pass)
+  // a probe without parents (link pass) traces to the end of the world's last interval
+  let top = link[8 * k + 6].z > .5;
+  let orphan = top && link[8 * k + 6].y > .5;
+  // parents: mover level j + 1 around the probe (trilinear in the local frame x facing the same way), or the
+  // world probes of the level after its own: for the top mover level, and where none of those has light (link pass: top)
   var pk = array<i32, 8>(-1, -1, -1, -1, -1, -1, -1, -1); var pw: array<f32, 8>;
   if (top) {
     let i0 = link[8 * k + 2]; let i1 = link[8 * k + 3]; let w0 = link[8 * k + 4]; let w1 = link[8 * k + 5];
@@ -87,18 +87,18 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     pw = array<f32, 8>(w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w);
   } else {
     let G = mu.grid[m * MAXML + j + 1]; let pl = mv_loc(2 * k).xyz; let nl = mv_loc(2 * k + 1).xyz;
-    let g = (pl - G.xyz) / G.w - .5; let b = vec3i(floor(g)); let f = g - floor(g); let U = mu.lv[j + 1];
+    let g = (pl - G.xyz) / G.w - .5; let b = vec3i(floor(g)); let f = g - floor(g);
     // parents facing away (the far side of a thin object) only when no parent faces the same way: their rays
     // start behind the object, and their seams would cross it. Those inside another solid (link pass) or without radiance yet not at all.
-    var tri: array<f32, 8>; var sf = 0.; var st = 0.;
+    var tri: array<f32, 8>; var sf = 0.;
     for (var c = 0; c < 8; c++) {
       let o = vec3i(c & 1, (c >> 1) & 1, c >> 2);
       pk[c] = mv_cell(m, j + 1, b + o); if (pk[c] < 0) { continue; }
-      if (link[8 * pk[c] + 7].x > .5 || mv_prev(U.z + (u32(pk[c]) - U.x) * U.w * U.w).a == MV_VOID) { pk[c] = -1; continue; }
-      let tw = mix(1. - f, f, vec3f(o)); tri[c] = tw.x * tw.y * tw.z; st += tri[c];
+      if (!mv_lit(pk[c])) { pk[c] = -1; continue; }
+      let tw = mix(1. - f, f, vec3f(o)); tri[c] = tw.x * tw.y * tw.z;
       pw[c] = tri[c] * max(dot(nl, mv_loc(2 * pk[c] + 1).xyz), 0.); sf += pw[c];
     }
-    if (sf <= 0.) { pw = tri; orphan = st <= 0.; }
+    if (sf <= 0.) { pw = tri; }
   }
   let tmin = select(lvx.c[j].y, 0., j == mv_lv(m)); let tmax = select(lvx.c[j].z, lvx.c[lvl.num.x - 1].z, orphan);
   var L3 = vec3f(0.); var a = 0.; var q: vec3f;

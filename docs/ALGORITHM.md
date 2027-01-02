@@ -491,8 +491,8 @@ sees, and a probe that sees none traces its rays to the end of the world's last 
 the other side of a wall or of the mover itself. A probe that lies inside another solid (a sliding door's back face
 where it overlaps the wall, a box's underside on the floor) is buried: its rays would start inside that solid, so
 neither lookups nor the mover's finer levels read it. Out in the open again it has no light until its next update, and none is not black: until then
-lookups and the finer levels take their other probes, and where a pixel has none the world's. A probe whose parents all have none traces its rays to
-the end of the world's last interval, so its first update gives it its light without waiting for the levels above, which update more rarely. So with world probes inside a moving object (a closed door
+lookups and the finer levels take their other probes, and where a pixel has none the world's. A probe whose parents all have none merges
+the world's probes of the same level in their place, as the top level always does, so its first update gives it its light without waiting for the levels above, which update more rarely. So with world probes inside a moving object (a closed door
 over the floor's probes) or inside static solid (snapped where a partition's end runs into a wall): lookups skip them, decided each time the probe integrates. A mover that reflects nothing
 (every material black, such as a moving sphere light) gets no probes: its radiance is its emission.
 
