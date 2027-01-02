@@ -10,7 +10,7 @@
 // too, integrates in near_irr.wgsl.
 // LOD: integrate only the listed probes (list.z = 1). The schedule's list (cascade.wgsl integrate) has its count in
 // its buffer itself, at near.y - 1 (at most list.y).
-struct IrrU { list: vec4u, near: vec4u }   // list: offset, count, use list
+struct IrrU { list: vec4u, near: vec4u }   // list: offset, count, use list (else every probe from offset on)
 @group(1) @binding(0) var<storage, read_write> irr_out: array<vec4u>;
 @group(1) @binding(1) var<uniform> iu: IrrU;
 @group(1) @binding(2) var<storage, read> work: array<u32>;
@@ -22,7 +22,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
     var cnt = iu.list.y; if (iu.near.y != 0u) { cnt = min(work[iu.near.y - 1u], cnt); }
     if (u32(g) >= cnt) { return; }
     g = i32(work[iu.list.x + u32(g)] >> 1u);
-  } else if (g >= lvl.num.y) { return; }
+  } else { g += i32(iu.list.x); if (g >= lvl.num.y) { return; } }
   let lv = entry_of(g);
   let A = lvx.a[lv]; let r = A.x; let base = A.y + (g - A.z) * r * r;
   let n = g_pn[lvl.num.y + g].xyz;

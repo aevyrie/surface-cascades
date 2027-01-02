@@ -9,6 +9,7 @@
 // parameters override them.
 // The page's own parameter `ui` picks the mode: absent = minimal (scene and the main settings), `advanced` = full
 // (every control and the timing HUD), `hidden` = canvas only. `ui=advanced,hidden` is hidden, returning to full.
+// `last` beside them shows where the last visit stopped, if it didn't end by leaving (last.js), and loads nothing.
 // `hitch` beside them records the late frames, `cost` what a frame takes with each setting (hitch.js).
 // The UI has no keys (keys fly the camera), and every UI click hands the keyboard focus back to the canvas.
 // The pkg is loaded with a build id in its URLs (web/build.sh writes pkg/build-id.txt), so a browser can never pair a
@@ -16,6 +17,7 @@
 import { gpuFrames, leaveScene, pipelineProgress } from './pipelines.js';
 import { given, hasGpu, onGpuLost, startScene, take } from './early.js';
 import { dropTextures, textureWasm } from './textures.js';
+import { gpuWork, keep, lastVisit } from './last.js';
 
 // `ui=hitch`, `ui=cost`: recorders of the scene's frames, in place before anything asks for one (hitch.js)
 if ((new URLSearchParams(location.search).get('ui') ?? '').split(',').some(u => u === 'hitch' || u === 'cost')) await import('./hitch.js');
@@ -95,6 +97,7 @@ const init = () => ready ??= (async () => {
   textureWasm(js, module, take);
   wasm = g;
 })();
+const LAST = (params.get('ui') ?? '').split(',').includes('last');
 // The parameters that leave the recorded pipelines the ones a scene needs, whatever their value: its own and the panel's settings.
 const SAME = new Set(('scene ui cam room textures fullRes gi direct skip bounce light expo flare flareI flareBlades flareFireflies taa motionBlur lod lodPx '
   + 'lodHit shadowQuality contactDetail giQuality history temporal near nearRays movers freezeCascades freeze diff diffScale split '
@@ -112,7 +115,7 @@ function early() {
   }
 }
 // the wasm downloads and compiles while the browser finds the GPU (its first time takes seconds); load() reports a failure
-if (!missing) {
+if (!missing && !LAST) {
   init().catch(() => {});
   early();
 }
@@ -131,10 +134,13 @@ window.rc = { set: (k, v) => wasm?.rc_set(String(k), String(v)), state: () => wa
   lit: () => { const s = wasm?.rc_state(); if (!s) return false; const { load, lit } = JSON.parse(s); return load === loadN && lit; } };
 
 const NO_GPU = 'error: the browser gives this page no GPU. Browsers turn it off after their graphics process has crashed: quit the browser completely (Cmd+Q on a Mac) and open it again.';
+// what the page is at, for the message of a lost GPU and for the next visit (`ui=last`: last.js)
+const standing = () => [`build ${V}`, `scene ${params.get('scene') ?? defaults.get('scene') ?? cat?.default}`, `${(performance.now() / 1e3).toFixed(0)} s after opening`, window.rcStarting ? 'starting' : window.rcCompiling ? 'compiling' : 'running', $('status').classList.contains('err') ? '' : $('status').textContent,
+  given(), gpuFrames(), gpuWork(), `${canvas.width}x${canvas.height}`, `memory ${navigator.deviceMemory ?? '?'} GB`].filter(Boolean).join('; ');
+if (!LAST) keep(standing);
 // (after what the renderer says of it as it stops)
 onGpuLost(i => {
-  const at = [`build ${V}`, `scene ${params.get('scene') ?? defaults.get('scene') ?? cat?.default}`, `${(performance.now() / 1e3).toFixed(0)} s after opening`, window.rcStarting ? 'starting' : window.rcCompiling ? 'compiling' : 'running',
-    given(), gpuFrames(), `${canvas.width}x${canvas.height}`, `memory ${navigator.deviceMemory ?? '?'} GB`, i.message].filter(Boolean).join('; ');
+  const at = [standing(), i.message].filter(Boolean).join('; ');
   console.error(at);
   setTimeout(showStatus, 500, `error: the browser's graphics process stopped. Reload the page; if that doesn't help, quit the browser completely and open it again. (${at})`, true);
 });
@@ -142,6 +148,7 @@ onGpuLost(i => {
 // Load the scene of the current parameters: the page's defaults, then the URL's (but `ui` and `compiles`, which are the page's).
 async function load() {
   resetPanel();
+  if (LAST) { showStatus(lastVisit()); return; }
   if (missing) { showStatus(missing, true); return; }
   // after an error the renderer may have stopped (a panic ends the instance): a fresh page loads the scene
   if (wasm && $('status').classList.contains('err')) { location.search = params.toString(); return; }

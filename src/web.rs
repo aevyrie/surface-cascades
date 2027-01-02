@@ -6,7 +6,8 @@ pub fn status(msg: &str) {
     set_status(msg);
 }
 
-fn set_status(msg: &str) {
+/// Show a status line that changes often.
+pub fn set_status(msg: &str) {
     if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("status")) {
         el.set_text_content(Some(msg));
         let _ = el.class_list().toggle_with_force("err", msg.starts_with("error"));
@@ -171,6 +172,14 @@ function patch() {
       return r;
     };
   }
+  // A bind group keeps the GPU's memory but not these objects, without which nothing can destroy it: it holds on to them.
+  const { createBindGroup } = GPUDevice.prototype, { createView } = GPUTexture.prototype, of = new WeakMap();
+  GPUTexture.prototype.createView = function (d) { const v = createView.call(this, d); of.set(v, this); return v; };
+  GPUDevice.prototype.createBindGroup = function (d) {
+    const g = createBindGroup.call(this, d);
+    of.set(g, [...d.entries].map(({ resource: r }) => r.buffer ?? of.get(r) ?? r));
+    return g;
+  };
 }
 export function gpu_scope_new() { patch(); const id = next++; scopes.set(id, []); return id; }
 export function gpu_scope_enter(id) { open = scopes.get(id) ?? null; }

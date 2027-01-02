@@ -60,6 +60,7 @@ const W_OUT: u32 = 3u;        // slots it has to give up
 const W_GONE: u32 = 4u;       // it gave up
 const W_BELOW: u32 = 6u;      // bricks waiting in the bins before it
 const W_FREE: u32 = 7u;       // free slots listed
+const W_NEXT: u32 = 5u;       // the next job to composite
 const W_TOOK: u32 = 8u;       // taken by the bins before the last, and by the last
 const W_COUNTS: u32 = 16u;
 
@@ -304,10 +305,11 @@ fn voxel(job: Job, l: vec3i, h: f32, cap: f32) -> u32 {
 
 var<workgroup> w_go: u32;
 @compute @workgroup_size(64)
-fn composite(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_index) li: u32) {
-  // (job_args: the groups' last row may go past the jobs; all threads of a group know it alike)
-  let j = wid.x + wid.y * nw.x; if (li == 0u) { w_go = u32(j < atomicLoad(&st[W_JOBS])); }
-  if (workgroupUniformLoad(&w_go) == 0u) { return; }
+fn composite(@builtin(local_invocation_index) li: u32) {
+  // (each group takes the next job: a run's are composited in parts (clip_fill.rs PART), and a dispatch may have more groups than jobs are left)
+  // (none: 2^32 - 1; all threads of a group know it alike)
+  if (li == 0u) { let n = atomicAdd(&st[W_NEXT], 1u); w_go = select(0xffffffffu, n, n < atomicLoad(&st[W_JOBS])); }
+  let j = workgroupUniformLoad(&w_go); if (j == 0xffffffffu) { return; }
   let job = jobs[j]; let s = u32(job.b.x);
   brick(job, li, s);
   // layer z of the slot: the voxels' layers z and z + 4 (sdf_clip.wgsl clip_vol)

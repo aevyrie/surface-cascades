@@ -76,7 +76,8 @@ fn bodies_moved() -> bool {
 // marches' factors (one light a thread: a probe's lights marched in turn make the pass as long as the longest probe's sum, however
 // few probes there are). Per dispatch (mode 0 the marches, 1 the probes) its size, the entries' count and the first word of
 // them in vq (solver.rs clears x and n before the scan). room: the marches that the list holds, asked: those asked for.
-struct VisArgs { x: u32, y: u32, z: u32, n: u32, mode: u32, at: u32 }
+// first: the entry a dispatch begins at, where several share the marches (a full update, solver.rs Step::Factors).
+struct VisArgs { x: u32, y: u32, z: u32, n: u32, mode: u32, at: u32, room: u32, asked: u32, first: u32 }
 struct VisCount { x: atomic<u32>, y: u32, z: u32, n: atomic<u32>, mode: u32, at: u32, room: u32, asked: atomic<u32>, _p: array<u32, 56> }
 @group(1) @binding(0) var<storage, read_write> vq_n: array<VisCount, 2>;
 @group(1) @binding(1) var<storage, read_write> vq: array<u32>;
@@ -211,7 +212,8 @@ fn vis_need(k: i32, q: VisProbe) -> VisNeed {
     return r;
   }
   r.read = true; r.rho = 2. * vis_spacing(k, q);
-  let turn = (u32(k) + F) % VIS_PERIOD == 0u;
+  // (in a full update a probe without factors gets them at once)
+  let turn = (u32(k) + F) % VIS_PERIOD == 0u || (!(frame.lod2.x > 0.) && sf == 0u);
   let last = sf != 0u && sf + 1u >= F;
   r.cur = sf != 0u;
   let old = !r.cur || sf + VIS_PERIOD <= F;
@@ -233,8 +235,10 @@ fn vis_need(k: i32, q: VisProbe) -> VisNeed {
 
 @compute @workgroup_size(64)
 fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
-  let k = i32(flat_id(gid, nwg));
-  if (k >= lvl.num.y + lvl.a[0].y) { return; }
+  // (the scan starts at another probe each frame, far from the last ones' starts: where not all marches fit, every probe gets its
+  // turn. 2654435769: 2^32 times the golden ratio's fraction)
+  let n = u32(lvl.num.y + lvl.a[0].y); let id = flat_id(gid, nwg); if (id >= n) { return; }
+  let k = i32((id + u32(f32(u32(frame.sun_col.w) * 2654435769u) / 4294967296. * f32(n))) % n);
   let q = vis_point(k); if (!q.ok) { return; }
   let r = vis_need(k, q); if (!r.read) { return; }
   let F = u32(frame.sun_col.w);
@@ -246,7 +250,7 @@ fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   if (r.due && !held) { for (var o = vis_still(); o != 0u; o &= o - 1u) { let i = firstTrailingBit(o); if (!light_ends(q.P, r.rho, slot_light(i))) { m |= 1u << i; } } }
   // The lights past the slots: their factor anew, all of them in turn, with a refresh, as the moving lights' factors, on the
   // probe's turn while something moves or it isn't known, and where the slots' lights changed, as then theirs did
-  var rest = false; let turn = (u32(k) + F) % VIS_PERIOD == 0u; let known = (g_need[vis_at(k, VIS_SMASK)] & VIS_ASKED) != 0u;
+  var rest = false; let turn = (u32(k) + F) % VIS_PERIOD == 0u || (!(frame.lod2.x > 0.) && !r.cur); let known = (g_need[vis_at(k, VIS_SMASK)] & VIS_ASKED) != 0u;
   if (rest_n() > 0u) {
     rest = odd != 0u || r.stale || (r.due && !held) || (r.dyn && g_need[g_lm.at + REC_MOVED] != 0u) || (turn && (!known || frame.static_lights.y + VIS_PERIOD > F));
   }
@@ -277,9 +281,9 @@ fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
-  if (gid.x >= va.n) { return; }
+  let t = va.first + gid.x; if (t >= va.n) { return; }
   let store = va.mode == 1u;
-  let at = va.at + select(VQ_M, VQ_P, store) * gid.x;
+  let at = va.at + select(VQ_M, VQ_P, store) * t;
   let e = vq[at]; let i = vq[at + 1u];   // (i: a march's light)
   let past = !store && (i & VJ_REST) != 0u;
   let k = i32(e & VJ_K); let q = vis_point(k); let P = q.P; let nrm = q.nrm; g_lm = vis_map(k, q);

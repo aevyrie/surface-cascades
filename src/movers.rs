@@ -472,6 +472,11 @@ impl MoverGpu {
         uploads.write_buffer(&self.u, 0, bytemuck::bytes_of(&self.uni));
     }
 
+    /// The scene has no light yet, and this frame updates none of them: the first that does starts over.
+    pub fn wait(&mut self) {
+        (self.last_key, self.due, self.active) = (None, 0, false);
+    }
+
     /// How often each mover's probes update (call every frame, after `prepare`).
     /// Camera-relative LOD as the world's (schedule.rs): `lod_r` is the distance where the world's level-0 spacing `s0`
     /// projects to lodPx pixels (None: LOD off), so a mover's level-0 spacing s does at R = lod_r · s / s0. At a
