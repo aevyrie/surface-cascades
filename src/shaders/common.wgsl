@@ -12,6 +12,7 @@ const MAX_RECTS: u32 = 12u;
 const N_SLOTS: u32 = 23u;
 const SLOT_WORDS: u32 = (N_SLOTS + 1u) / 4u;
 const S_SLOTS: u32 = N_SLOTS;
+const CROWDED: bool = true;   // the scene has room for more lights than slots: else none is ever past them, and slot i is light i everywhere
 const S_WORDS: u32 = (S_SLOTS + 1u) / 4u;
 const REST: u32 = S_SLOTS;
 const REST_BIT: u32 = 1u << REST;
@@ -41,7 +42,7 @@ struct Frame {
   bias: f32, t_max: f32, refl: f32,     // viewer: primary-hit offset into the GI field, primary ray length, reflection rays on/off
   lod: vec4f,                           // camera-relative LOD: camera xyz, level-0 range R
   lod2: vec4f,                          // x = LOD on, y = blend band, z = bounce at hits reads cascade 0 (lodHit c0)
-  num_rects: vec4u,                     // x = rectangle lights; y = 1 if a light moves; z, w: lights.rs Lamps::step
+  num_rects: vec4u,                     // x = rectangle lights
   sun_ext: vec4f,                       // x = tan of the sun's angular radius (its soft-shadow cone)
   static_lights: vec4u,                 // x = 1 if a static surface can be a direct light (solver.rs static_lights), y = the frame the moving geometry last changed (vis_stamps), z = 1 if it moves other than as the mesh movers su.mv lists
   // rectangle lights: per light corner, e1, e2 (emitting toward e1 × e2), radiance (its w = frame the rectangle last moved)

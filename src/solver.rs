@@ -99,7 +99,9 @@ impl Prelude {
         let s = sky_consts(s, self.sky.as_ref());
         let s = s.replace("const VIS_CACHE: bool = true;", &format!("const VIS_CACHE: bool = {};", self.vis_cache()));
         // the passes' per-slot arrays hold the scene's slots only (common.wgsl S_SLOTS)
-        s.replace("const S_SLOTS: u32 = N_SLOTS;", &format!("const S_SLOTS: u32 = {}u;", crate::scenes::slots(self.lights)))
+        let slots = crate::scenes::slots(self.lights);
+        let s = s.replace("const S_SLOTS: u32 = N_SLOTS;", &format!("const S_SLOTS: u32 = {slots}u;"));
+        s.replace("const CROWDED: bool = true;", &format!("const CROWDED: bool = {};", self.lights > slots))
     }
     /// The viewer passes' prelude: `text` with the mover probes' lookup, and the pixels' shadow marches reading the thin
     /// movers' own fields (sdf_clip.wgsl MOVER_FINE).
@@ -1215,20 +1217,18 @@ impl Solver {
     }
 
     /// Brings the lamps' records to this frame's lights. Frame number for the light visibility cache (common.wgsl Frame:
-    /// sun_col.w = this frame), whether a light moves (num_rects.y), the frame since which a cached static or dynamic
-    /// shadow factor is current (z, w), the frame the moving geometry last changed (static_lights.y), and whether it
+    /// sun_col.w = this frame), the frame the moving geometry last changed (static_lights.y), and whether it
     /// changes other than as the mesh movers list (z).
     pub fn vis_stamps(&mut self, uploads: &mut crate::gpu_util::Uploads, u: &mut crate::gpu_util::FrameUniform, lights: &crate::scenes::Lights) {
         self.vis_frame += 1;
         let f = self.vis_frame;
         let at = self.mats_at + 3 * self.mats.len() as u64 + 4 * self.lights.len() as u64;
-        let (changed, stamps) = self.lamps.step(lights, f);
+        let changed = self.lamps.step(lights, f);
         let windows = self.rings.entries.iter().map(|e| e.org.to_array());
         self.lists.changed(uploads, self.lod_u[1][3] as u32, windows, changed.iter().map(|c| c.0 as u32), &self.lamps);
         for (i, r) in changed {
             uploads.write_buffer(&self.pn_buf, (at + 4 * i as u64) * 16, bytemuck::cast_slice(&r));
         }
-        u.num_rects[1..].copy_from_slice(&stamps);
         u.sun_col[3] = self.vis_frame as f32;
         // a mover moved, turned on or off (the fields' list, posed earlier this frame), or the time changed where
         // scene_dynamic reads it

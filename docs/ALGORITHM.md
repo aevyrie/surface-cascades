@@ -838,7 +838,7 @@ a changed light reaches it or did, and whether its probes
 found a light in sight for the first time. Only then the block ranks its lights anew, from a mask it keeps with a bit per light. So while
 the lights and the camera stand still no block is looked at, whatever the number of lights, and a moving light costs the blocks it reaches. Hits, probes and visible pixels all read the record of the finest block they lie in.
 A block's record gives the lights slots, the bit or byte by which the shadow masks and factors know them: as many as the
-scene has lights, at most 23 (compiled in, so the passes' per-light arrays hold no more). Where more lights reach a
+scene has lights, at most 23 (compiled in, so the passes' per-light arrays hold no more, and where a slot for each is enough, no pass looks for lights past them). Where more lights reach a
 block, the strongest of those in sight take the slots and the rest stand past them. A light is in sight of a block once a march from one of its
 probes has found it so, since the block came into its window, and always while it moves; the marches note it, a bit per block and
 light. It only orders the lights: one behind a wall, which would fill a slot with zeros, leaves it to a fainter one that shines there. Each of those is evaluated on its own, and they share one shadow
@@ -1011,7 +1011,8 @@ quantity, so hits don't march shadow rays: every probe stores each light's soft-
 light, below its surface's horizon too; movers included). While hits read a probe, each frame checks what changed for
 it: a light whose cones a moving object that occludes moved within reach of (its bounding
 sphere grown by how far it moved, against the cones' widest radius about the axis) has its factor marched again, and
-so has a light that moves and reaches the probe, on the probe's turn, one frame in 4; the others hold as they are. The marches go on a list, one per probe and light, that a pass runs in parallel; then each
+so has a light that moves and reaches the probe, on the probe's turn, one frame in 4, and once more when it comes to rest; the others hold as they are.
+A block's record says when a light that reaches it last moved or came to rest, so a light costs only the probes of the blocks that it reaches. The marches go on a list, one per probe and light, that a pass runs in parallel; then each
 probe with work takes in its factors. A probe that
 comes to be read (new, or not read for 16 frames) has all its factors refreshed, spread over 4 frames.
 At such a refresh, the distance field of the moving objects that occlude (moving direct lights don't: the march steps

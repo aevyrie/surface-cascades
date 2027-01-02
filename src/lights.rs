@@ -86,11 +86,9 @@ fn lamp(p: Vec3, kind: f32, [e1, e2]: [Vec3; 2], range: f32, col: Vec3, r: f32) 
 /// is not there this frame has no kind.
 pub struct Lamps {
     sent: Vec<Record>,
-    /// each one's place and shape (all of its record but its range and colour), the frame that last changed, and the
-    /// frame since which it has been moving
+    /// each one's place and shape (all of its record but its range and colour), and the frame that last changed
     shape: Vec<[f32; 11]>,
     moved: Vec<u32>,
-    since: Vec<u32>,
     /// of those that the last `step` found changed, in its order: each one's ball before
     was: Vec<[f32; 4]>,
 }
@@ -111,7 +109,7 @@ impl Lamps {
     }
 
     pub fn new(room: usize) -> Self {
-        Self { sent: vec![NONE; room], shape: vec![[0.0; 11]; room], moved: vec![0; room], since: vec![0; room], was: vec![] }
+        Self { sent: vec![NONE; room], shape: vec![[0.0; 11]; room], moved: vec![0; room], was: vec![] }
     }
 
     /// The light slots of the scene (common.wgsl S_SLOTS).
@@ -119,10 +117,10 @@ impl Lamps {
         crate::scenes::slots(self.sent.len()) as u32
     }
 
-    /// Brings the records to this frame's lights: those that changed, each with its number, and for the frame uniform
-    /// whether any moves, and the frame since which a cached shadow factor of a light that stands still, and of one that
-    /// moves, is current.
-    pub fn step(&mut self, l: &Lights, f: u32) -> (Vec<(usize, Record)>, [u32; 3]) {
+    /// Brings the records to this frame's lights: those that changed, each with its number. A record says 1 of a
+    /// lamp that moves, which it does until DYN_HOLD frames after its last move, and of one at rest, negative, the frame since which
+    /// it has been.
+    pub fn step(&mut self, l: &Lights, f: u32) -> Vec<(usize, Record)> {
         let none = [Vec3::ZERO; 2];
         let sphere = |s: &crate::scenes::SphereLight| if s.r > 0.0 { lamp(s.pos, SPHERE, none, s.range, s.col, s.r) } else { NONE };
         let sun = if l.sun_col.element_sum() > 0.0 { lamp(l.sun_dir, SUN, none, 0.0, l.sun_col, (0.5 * l.sun_angle).tan()) } else { NONE };
@@ -134,38 +132,28 @@ impl Lamps {
         now.resize(balls, NONE);
         now.extend(l.shot.iter().map(|s| s.as_ref().map_or(NONE, sphere)));
 
-        // A cached sum is current once it postdates every change of its set of lights (a light turns dynamic when it
-        // moves, static DYN_HOLD frames after its last move) and every move of a light in it.
-        let (mut any, mut still, mut moving) = (0, 1, 1);
         let mut changed = vec![];
         self.was.clear();
         for (i, mut r) in now.into_iter().enumerate() {
             let [a, b, c, d] = r;
             let shape = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], c[0], c[1], c[2], d[3]];
             if shape != self.shape[i] {
-                if f - self.moved[i] >= DYN_HOLD {
-                    self.since[i] = f;
-                }
                 self.shape[i] = shape;
                 self.moved[i] = f;
             }
             let m = self.moved[i];
-            if f - m < DYN_HOLD {
-                any = 1;
-                still = still.max(self.since[i]);
-                moving = moving.max(m);
-                r[2][3] = 1.0;
-            } else {
-                still = still.max(m + DYN_HOLD);
-                moving = moving.max(m + DYN_HOLD);
-            }
+            r[2][3] = match m {
+                0 => 0.0,
+                _ if f - m < DYN_HOLD => 1.0,
+                _ => -((m + DYN_HOLD) as f32),
+            };
             if r != self.sent[i] {
                 self.was.push(ball(&self.sent[i]));
                 self.sent[i] = r;
                 changed.push((i, r));
             }
         }
-        (changed, [any, still, moving])
+        changed
     }
 }
 
@@ -174,7 +162,7 @@ pub const SEEN_STUB: &str = "fn rest_seen(id: u32) {}\nfn rest_unseen(id: u32) -
 
 /// light_map.wgsl REC_WORDS with that many light slots
 const fn rec_words(slots: usize) -> u32 {
-    10 + (slots as u32 + 1) / 2 + 8
+    12 + (slots as u32 + 1) / 2 + 8
 }
 
 /// Where the blocks' records lie in g_need (words).
@@ -327,16 +315,14 @@ mod tests {
         let mut s = Lamps::new(3 + crate::orb::MAX_ORBS);
         let ids = |c: &[(usize, Record)]| c.iter().map(|c| c.0).collect::<Vec<_>>();
         // (no sun, no balls)
-        assert_eq!(ids(&s.step(&l, 100).0), [1, 2]);
-        assert_eq!(s.step(&l, 101).1, [1, 100, 100]);
-        let (c, stamps) = s.step(&l, 108);
-        assert_eq!((ids(&c), stamps), (vec![1, 2], [0, 108, 108]));
+        assert_eq!(ids(&s.step(&l, 100)), [1, 2]);
+        assert_eq!((s.step(&l, 107).len(), s.sent[1][2][3]), (0, 1.0));
+        assert_eq!((ids(&s.step(&l, 108)), s.sent[1][2][3]), (vec![1, 2], -108.0));
         let range = s.sent[1][1][3];
         l.spheres[0].col *= 0.01;
         l.shot[2] = Some(SphereLight::new(Vec3::Z, 0.2, Vec3::ONE));
-        let (c, stamps) = s.step(&l, 200);
-        assert_eq!((ids(&c), stamps), (vec![1, 5], [1, 200, 200]));
-        assert_eq!((s.sent[1][1][3], s.sent[1][2][3], s.sent[5][2][3]), (range, 0.0, 1.0));
+        assert_eq!(ids(&s.step(&l, 200)), [1, 5]);
+        assert_eq!((s.sent[1][1][3], s.sent[1][2][3], s.sent[5][2][3]), (range, -108.0, 1.0));
     }
 
     /// Every block has its own record.
@@ -345,8 +331,8 @@ mod tests {
         let dims = [[16, 8, 16], [9, 5, 9], [5, 3, 5]];
         let b = Blocks::new(&dims, 40, 1000);
         // (a window of 16 cells touches 5 blocks wherever it starts, one of 5 two)
-        assert_eq!((b.first[0] - b.at, b.first[1] - b.first[0], b.first[2] - b.first[1]), (30, 75 * 30, 3 * 2 * 3 * 30));
+        assert_eq!((b.first[0] - b.at, b.first[1] - b.first[0], b.first[2] - b.first[1]), (32, 75 * 32, 3 * 2 * 3 * 32));
         assert_eq!(b.count, 1 + 75 + 18 + 8);
-        assert_eq!(b.words(), b.count * (30 + 2 * 2));
+        assert_eq!(b.words(), b.count * (32 + 2 * 2));
     }
 }

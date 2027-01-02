@@ -37,7 +37,7 @@ fn asked(e: i32, c0: vec3i) -> u32 {
     let k = g_index(cell_off(e, c)); if (k < 0) { continue; }
     let n = g_pn[lvl.num.y + k].xyz; if (dot(n, n) <= 0.) { continue; }
     let mine = all(q >= vec3i(0)) && all(q < vec3i(BLOCK)); if (mine) { v |= S_ANY; }
-    if (g_need[vis_at(k, 1)] < max(frame.num_rects.z, 1u)) { if (mine) { v |= ALL_SLOTS | S_REST; } continue; }
+    if (g_need[vis_at(k, 1)] == 0u) { if (mine) { v |= ALL_SLOTS | S_REST; } continue; }
     // the lights by its slots: those it has tested, those of them that it sees
     var f = Words(); for (var w = 0u; w < S_WORDS; w++) { set_word(&f, w, g_need[vis_at(k, VIS_SFAC + i32(w))]); }
     let known = g_need[vis_at(k, VIS_SMASK)]; let lit = lit_slots(f);

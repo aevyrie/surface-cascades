@@ -57,19 +57,14 @@ fn cell_k(lv: i32, c0: vec3i) -> i32 {
   if (any(c < vec3i(0)) || any(c >= B.xyz)) { return -1; }
   return g_index(cell_off(lv, c));
 }
-// a probe (-1: none) whose radiance the caller reads: marked for the LOD (g_mark)
-fn mark_read(k: i32) {
+// a probe (-1: none), of cell c0 of level entry lv (cell_k), whose radiance the caller reads: marked for the LOD (g_mark)
+fn mark_read(k: i32, lv: i32, c0: vec3i) {
   if (k < 0) { return; }
   if (g_mark == 0u) { return; }
   let at = 4 * k + i32(g_mark) - 1; let F = u32(frame.lod2.w); let was = g_need[at]; if (was == F) { return; }
-  g_need[at] = F; if (was == 0u || was + HOLD <= F) { mark_probe(k, M_READ); }
+  g_need[at] = F; if (was == 0u || was + HOLD <= F) { mark_block(lv, cell_block(lv, clamp(c0, lvx.lo[lv].xyz, lvx.hi[lv].xyz)), M_READ, F); }
 }
-// something of this kind happened to world probe k (blocks.wgsl)
-fn mark_probe(k: i32, kind: i32) {
-  let F = u32(frame.lod2.w); if (F == 0u) { return; }
-  let e = entry_of(k); mark_block(e, cell_block(e, index_cell(e, i32(g_pn[lvl.num.y + k].w))), kind, F);
-}
-fn cell_probe(lv: i32, c0: vec3i) -> i32 { let k = cell_k(lv, c0); mark_read(k); return k; }
+fn cell_probe(lv: i32, c0: vec3i) -> i32 { let k = cell_k(lv, c0); mark_read(k, lv, c0); return k; }
 // a probe's mark (probe_mark), and how far its light has moved from what the last update found to what it gave: the
 // solver's own reads take the new light, the eye's what has come in
 fn probe_state(g: i32) -> u32 { return g_irr[g * 5].w; }
@@ -141,7 +136,7 @@ fn probe_w(lv: i32, p: vec3f, n: vec3f, j: i32, rad: bool) -> ProbeW {
   let s0 = lvx.c[lv].x;
   let g = (p - lvx.d[lv].xyz) / s0 - .5; let b = vec3i(floor(g)); let f = g - floor(g);
   let o = vec3i(j & 1, (j >> 1) & 1, j >> 2);
-  let k = cell_k(lv, b + o); if (rad) { mark_read(k); }
+  let k = cell_k(lv, b + o); if (rad) { mark_read(k, lv, b + o); }
   if (k < 0) { return ProbeW(-1, 0., 0., 0., 0.); }
   let a = probe_state(k); if (a >= MARK_BURIED) { return ProbeW(-1, 0., 0., 0., 0.); }
   let pp = g_pn[k].xyz; let pn = g_pn[lvl.num.y + k].xyz;
@@ -608,12 +603,12 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
         var sh = 1.;
         let bt = 1u << slot;
         if (g_sh_w > 0.) { mw = smoothstep(SH_EDGE_CUT, 2. * SH_EDGE_CUT, s * light_lum(K) / max(g_sh_ref, 1e-6)); }
-        if ((g_vis_use & bt) != 0u || mw <= 0.) { if (slot == REST) { sh = rest_factor(); } else { sh = factor(g_vis_in, slot); } }
+        if ((g_vis_use & bt) != 0u || mw <= 0.) { if (CROWDED && slot == REST) { sh = rest_factor(); } else { sh = factor(g_vis_in, slot); } }
         else if (!skip) {
           g_sh_static = (g_vis_stat & bt) != 0u; g_sh_dyn = (g_vis_dyn & bt) != 0u; found = true; break;
         }
         E += K * (s * sh);
-        if (slot == REST) { rest_add(id, s * light_lum(K), sh); }
+        if (CROWDED && slot == REST) { rest_add(id, s * light_lum(K), sh); }
         else if (g_vis_rec) { g_vis[slot] = sh; }
       }
       if (!found) { break; }
@@ -652,7 +647,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       if (!g_vis_all) { sh = min(sh / hz, 1.); }
       if (mw < 1.) { sh = mix(factor(g_vis_in, slot), sh, mw); }
       E += K * (s * sh);
-      if (slot == REST) { rest_add(id, s * light_lum(K), sh); if (sh > 0.) { rest_seen(id); } }
+      if (CROWDED && slot == REST) { rest_add(id, s * light_lum(K), sh); if (sh > 0.) { rest_seen(id); } }
       else if (g_vis_rec) { g_vis[slot] = sh; }
       j = -2;
     }
@@ -852,11 +847,11 @@ const VIS_ACC: u32 = S_WORDS + 1u;
 var<private> g_pf_odd: u32 = 0u;
 fn vis_lights(k: i32, w: f32, acc: ptr<function, array<vec4f, VIS_ACC>>) {
   g_pf_odd |= odd_probe(k) & g_lm.on;
-  if (g_lm.n > 0u) { (*acc)[S_WORDS].w += w * f32(g_need[vis_at(k, VIS_SMASK)] >> 31u); }
+  if (rest_n() > 0u) { (*acc)[S_WORDS].w += w * f32(g_need[vis_at(k, VIS_SMASK)] >> 31u); }
 }
 // REST's factor as the mean of the probes that know it (cov: the weight of all)
 fn vis_rest(V: ptr<function, array<vec4f, VIS_ACC>>, cov: f32) {
-  if (g_lm.n == 0u) { return; }
+  if (rest_n() == 0u) { return; }
   let r = (*V)[S_WORDS].w; if (r <= 0.) { g_pf_odd |= REST_BIT; return; }
   (*V)[S_WORDS - 1u].w *= cov / r;
 }
@@ -868,10 +863,9 @@ const READ_ALL: vec3f = vec3f(.1, .15, -1.);
 const READ_NEAR: vec2f = vec2f(.01, .015);
 var<private> g_read: vec3f = READ_ALL;
 fn vis_probe(q: ProbeW, lv: i32, ro: vec3f, n: vec3f, tier: i32, acc: ptr<function, array<vec4f, VIS_ACC>>, ws: ptr<function, vec2f>) {
-  let k = q.k; let F = u32(frame.sun_col.w); let dm = frame.num_rects.y;
+  let k = q.k; let F = u32(frame.sun_col.w);
   if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
-  let sd = g_need[vis_at(k, 2)];
-  let cur = g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && (dm == 0u || sd >= max(frame.num_rects.w, 1u) || (sd != 0u && sd + VIS_PERIOD > F));
+  let cur = g_need[vis_at(k, 1)] != 0u && g_need[vis_at(k, 2)] != 0u;
   var w = q.w;
   if (tier == 1) { let pp = g_pn[k].xyz; w = q.tri * probe_side(lv, pp, ro, n) * probe_side(lv, ro, pp, g_pn[lvl.num.y + k].xyz); }
   w = select(0., w, cur);
@@ -932,9 +926,9 @@ fn vis_cell(ro: vec3f, n: vec3f) -> i32 {
   let e = i32(ring_pick(ro).x) * nls(); let s = lvx.c[e].x;
   let k = cell_k(e, vec3i(floor((ro - lvx.d[e].xyz) / s))); if (k < 0) { return -1; }
   if (dot(n, g_pn[lvl.num.y + k].xyz) < .7 || abs(dot(g_pn[k].xyz - ro, n)) > .25 * s) { return -1; }
-  let F = u32(frame.sun_col.w); let dm = frame.num_rects.y; let sd = g_need[vis_at(k, 2)];
+  let F = u32(frame.sun_col.w);
   if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
-  return select(-1, k, g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && (dm == 0u || sd >= max(frame.num_rects.w, 1u) || (sd != 0u && sd + VIS_PERIOD > F)));
+  return select(-1, k, g_need[vis_at(k, 1)] != 0u && g_need[vis_at(k, 2)] != 0u);
 }
 // The distance to the hits of the neighbouring probe rays (hit_put.wgsl ray_gap; 0: none). A ray's hit stands for the light
 // on the surface up to where theirs take over, so the shadow factors are the mean of those at the hit and at four points
@@ -968,7 +962,7 @@ fn hit_light(p: vec3f, n: vec3f, mover: bool, on: i32, bounce: bool, base: bool)
         for (var w = 0u; w < S_WORDS; w++) { V[w] += unpack4x8unorm(word(f, w)); }
       } else {
         let k = vis_cell(q, n); if (k < 0) { continue; }
-        if (g_lm.n > 0u && (g_need[vis_at(k, VIS_SMASK)] >> 31u) == 0u) { continue; }
+        if (rest_n() > 0u && (g_need[vis_at(k, VIS_SMASK)] >> 31u) == 0u) { continue; }
         odd |= odd_probe(k) & g_lm.on;
         for (var w = 0u; w < S_WORDS; w++) { V[w] += unpack4x8unorm(g_need[vis_at(k, 4 + i32(w))]); }
       }
@@ -1016,7 +1010,7 @@ var<private> g_pf_ed: vec3f;
 // Where none of them faces the point's way (nd = 0 for all: edges, undersides, small parts), a second tier weighs each
 // probe by its trilinear weight alone, among those that see the point: in front of the point's surface plane and the
 // point in front of the probe's (probe_side, both ways, at the stack's base spacing, so never across a wall).
-// Only probes whose cache is current count (static lights since frame.num_rects.z, dynamic ones since .w), and every
+// Only probes whose cache is current count (light_vis.wgsl vis_need), and every
 // probe read is stamped (vis_at(k, 3), every VIS_HOLD / 2 frames: fewer writes) so light_vis keeps it current.
 // A stack's finest level is the first both read where the point lies within its LOD range (or with base): there one
 // read of its 8 probes serves both.

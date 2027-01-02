@@ -98,7 +98,7 @@ fn mover_factors(m: i32, p: vec3f, n: vec3f) -> Words {
       let k = lvl.num.y + i;
       if (g_need[vis_at(k, 3)] + VIS_HOLD / 2u < F) { g_need[vis_at(k, 3)] = F; }
       let sf = g_need[vis_at(k, 1)];
-      if (sf < max(frame.num_rects.z, 1u) || sf + VIS_PERIOD <= F) { continue; }
+      if (sf == 0u || sf + VIS_PERIOD <= F) { continue; }
       let pd = mv_loc(2 * i).xyz - pl; let pn = mv_loc(2 * i + 1).xyz;
       let tw = mix(1. - t, t, vec3f(o)); let nd = max(dot(nl, pn), 0.); let tol = select(sb, s, facing);
       let w = tw.x * tw.y * tw.z * smoothstep(-.75 * tol, -.25 * tol, dot(pd, nl))
