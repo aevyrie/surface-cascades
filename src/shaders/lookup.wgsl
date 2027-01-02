@@ -391,8 +391,10 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
       // minimum below 1 is being tracked (one of them may rise SH_SPLIT above it)
       if (t >= sk.x && t < sk.y && xc >= 1.) { t = sk.y; rx = false; run_close(&rs); }
     }
-    n++; if (n >= SH_STEPS) { if (t_in >= 0.) { break; } t = tmax; }   // out of samples in the open
-    if (t >= tmax) {
+    // its end, or out of samples in the open (SH_STEPS): by the count, whatever t and tmax are
+    n++; let out = n >= SH_STEPS && !(t >= tmax);
+    if (out && (t_in >= 0. || !(t < tmax))) { break; }
+    if (t >= tmax || out) {
       if (t_in < 0. && xc >= 0. && xc < 1.) { oc += 1. - smoothstep(-1., 1., xc); }
       run_close(&rs); g_sub_sk = rs.b;
       return vec3f(min(smoothstep(-1., 1., res), vis), oc, t_f);

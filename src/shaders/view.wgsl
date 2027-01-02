@@ -1496,9 +1496,10 @@ fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
       // minimum below 1 is being tracked (it may end at one of them)
       if (t >= sk.x && t < sk.y && (xc >= 1. || xc < 0.)) { t = sk.y; xs = 1.; x_p = 1.; rx = false; }
     }
-    // out of samples in the open (SH_STEPS)
-    n++; if (n >= SH_STEPS) { if (t_in >= 0.) { break; } t = tmax; }
-    if (t >= tmax) {
+    // its end, or out of samples in the open (SH_STEPS): by the count, whatever t and tmax are
+    n++; let out = n >= SH_STEPS && !(t >= tmax);
+    if (out && (t_in >= 0. || !(t < tmax))) { break; }
+    if (t >= tmax || out) {
       // the last minimum: on its own it is res
       if (!done && C.z > 0. && t_in < 0. && xc >= 0. && xc < 1.) {
         pc = edge_cover(xc); tc = vec2f(tm); done = true;
