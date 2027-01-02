@@ -103,7 +103,7 @@ impl PerfData {
     /// Per pass, then the summaries, over the frames that ran it: those logged from `from` (0..1) of the way on.
     pub fn run_stats(&self, from: f64) -> Vec<RunStat> {
         let Some(run) = &self.run else { return vec![] };
-        let total = |k: &(String, usize)| k.0 == "total" || k.0 == "frame" || k.0 == "interval" || k.0.starts_with("cpu ");
+        let total = |k: &(String, usize)| matches!(k.0.as_str(), "total" | "frame" | "total B" | "frame B") || k.0 == "interval" || k.0.starts_with("cpu ");
         run.iter()
             .filter(|(k, _)| !total(k))
             .chain(run.iter().filter(|(k, _)| total(k)))
@@ -355,12 +355,14 @@ impl GpuTimer {
                     let frame = frame[1].saturating_sub(frame[0]) as f64 * self.period_ns as f64 / 1e6;
                     p.frame_ms += (frame - p.frame_ms) * a;
                     p.trace = slot.labels.iter().enumerate().map(|(i, l)| (l.clone(), ms_of(ticks[2 * i]), ms_of(ticks[2 * i + 1]))).collect();
+                    // (a frame of the view's changed side, viewer.rs VIEW_AB, whose passes are " B", goes under a label of its own)
+                    let b = if slot.labels.iter().any(|l| l.ends_with(" B")) { " B" } else { "" };
                     if let (Some(log), 2) = (p.log.as_mut(), slot.bench) {
                         let mut v: Vec<(String, f64)> = slot.labels.iter().enumerate().map(|(i, l)| {
                             (l.clone(), ticks[2 * i + 1].saturating_sub(ticks[2 * i]) as f64 * self.period_ns as f64 / 1e6)
                         }).collect();
-                        v.push(("total".into(), total));
-                        v.push(("frame".into(), frame));
+                        v.push((format!("total{b}"), total));
+                        v.push((format!("frame{b}"), frame));
                         v.extend(slot.cpu.iter().map(|(l, ms)| (format!("cpu {l}"), *ms)));
                         log.push(v);
                     }
@@ -369,8 +371,8 @@ impl GpuTimer {
                             let nth = slot.labels[..i].iter().filter(|l| *l == label).count();
                             p.log_run(label.clone(), nth, ticks[2 * i + 1].saturating_sub(ticks[2 * i]) as f64 * self.period_ns as f64 / 1e6);
                         }
-                        p.log_run("total".into(), 0, total);
-                        p.log_run("frame".into(), 0, frame);
+                        p.log_run(format!("total{b}"), 0, total);
+                        p.log_run(format!("frame{b}"), 0, frame);
                     }
                     p.samples += 1;
                     if slot.bench == 1 {

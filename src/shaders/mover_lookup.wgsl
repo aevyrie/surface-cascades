@@ -23,6 +23,11 @@ fn mv_irr(m: i32, pl: vec3f, nl: vec3f, sh: bool, wr: ptr<function, f32>) -> vec
   }
   return select(vec3f(0.), acc / ws, ws > 0.);
 }
+// the active mover with probes that a point may be on where scene_dynamic is d, by the distance alone (-1: none)
+fn mover_within(d: vec2f) -> i32 {
+  if (mu.a.y == 0u) { return -1; }
+  let m = mover_of(d.y); return select(-1, m, m >= 0 && d.x < max(.1, mu.grid[max(m, 0) * MAXML].w));
+}
 // Index of the active mover whose surface p (normal n) is on, else -1: the nearest scene_dynamic surface is within
 // max(.1 m, s), has the mover's material id, and its gradient agrees with n. dy = scene_dynamic(p). find false: p is
 // known to be on none, and only dy is read.
@@ -34,8 +39,7 @@ fn mover_index(p: vec3f, n: vec3f, find: bool, dy: ptr<function, vec2f>) -> i32 
     let d = scene_dynamic(p + ax * s);
     if (i < 0) {
       *dy = d; if (!find) { return -1; }
-      m = mover_of(d.y);
-      if (mu.a.y == 0u || m < 0 || d.x >= max(.1, mu.grid[m * MAXML].w)) { return -1; }
+      m = mover_within(d); if (m < 0) { return -1; }
     } else { g += select(vec3f(0.), vec3f(s * d.x), ax > vec3f(0.)); }
   }
   return select(-1, m, dot(g, n) > .7 * length(g));

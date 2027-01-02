@@ -60,7 +60,7 @@ const MOVER_PROBE_COLOR: [f32; 3] = [1.0, 0.2, 0.85];
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ViewU {
-    /// near mode, rays, level, -
+    /// near mode, rays, level, 1 where the short pass goes first (view_quick)
     near: [u32; 4],
     /// near distance factor, the near trace's grid stride in pixels, its columns and rows (near_grid)
     near_dist: [f32; 4],
@@ -172,7 +172,7 @@ pub struct ViewPasses {
     /// per (debug, primary, B, reflections: refl_key): the view pass, the direct pass's three (what needs no march, the
     /// marches, their sum), the quarter-rate reflections'
     /// passes (their list, their rays) where the source reflects at quarter rate (view.wgsl REFL_HALF), and the direct pass's filled pixels
-    view_pipes: std::collections::HashMap<(u32, u32, bool, u8), (Pipe<wgpu::ComputePipeline>, [Pipe<wgpu::ComputePipeline>; 3], Option<[Pipe<wgpu::ComputePipeline>; 2]>, Pipe<wgpu::ComputePipeline>)>,
+    view_pipes: std::collections::HashMap<(u32, u32, bool, u8), (Pipe<wgpu::ComputePipeline>, [Pipe<wgpu::ComputePipeline>; 3], Option<[Pipe<wgpu::ComputePipeline>; 2]>, [Pipe<wgpu::ComputePipeline>; 2])>,
     /// near trace, the small glowing solids' light in it and its filter (view.wgsl near_main, near_emit_main, near_filter_main) per (primary mode, B), compiled with its first view pipeline
     near_pipe: std::collections::HashMap<(u32, bool), [Pipe<wgpu::ComputePipeline>; 3]>,
     /// screen-tile shadow clearance (view.wgsl tile_main, tile_light_main, tile_mask_main), compiled with the first view
@@ -203,6 +203,8 @@ pub struct ViewPasses {
     mover_n: u32,
     target: Option<Target>,
     view_u: wgpu::Buffer,
+    /// whether this frame's view has the short pass (quick), as its uniform says
+    view_quick: bool,
     frame_no: u32,
     raster: Option<RasterPass>,
     /// path-traced reference + reference/split/diff composite, once one of its views is shown (select_reference)
@@ -258,6 +260,7 @@ impl ViewPasses {
                 gtex(7),
                 storage_tex_entry(8, wgpu::TextureFormat::Rgba16Float),
                 storage_entry(9, true),
+                storage_entry(10, false),
             ],
         );
         let trace_layout = layout(device, "view trace group1", &[uniform_entry(2), storage_entry(3, false), gtex(5), gtex(6), gtex(7), storage_entry(11, false), storage_entry(12, false)]);
@@ -311,7 +314,7 @@ impl ViewPasses {
             let sub = std::env::var("VIEW_AB").ok().map(|s| s.split("&&&").map(|p| { let (a, b) = p.split_once("=>").expect("VIEW_AB='from=>to'"); (a.to_string(), b.to_string()) }).collect::<Vec<_>>());
             let wb = wg("VIEW_WG_B");
             (sub.is_some() || wb.is_some() || std::env::var("VIEW_SHADOW_B").is_ok()).then(|| (sub.unwrap_or_default(), wb.or(wg("VIEW_WG")).unwrap_or((8, 8))))
-        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, frame_no: 0, raster, reference: None, ref_init, time_dep, flare: crate::flare::Flare::new(device), taa: crate::taa::Taa::new(device), motion_blur: crate::motion_blur::MotionBlur::new(device), orb: crate::orb::OrbPass::new(device), sh_count: vskip & 256 != 0 }
+        }, view_wg: std::env::var("VIEW_WG").ok().and_then(|s| { let (a, b) = s.split_once('x')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or((8, 8)), ov_pipe, ov_uniforms, mover_age: 0, ov_mover_u, mover_n: solver.movers.m, target: None, view_u, view_quick: false, frame_no: 0, raster, reference: None, ref_init, time_dep, flare: crate::flare::Flare::new(device), taa: crate::taa::Taa::new(device), motion_blur: crate::motion_blur::MotionBlur::new(device), orb: crate::orb::OrbPass::new(device), sh_count: vskip & 256 != 0 }
     }
 
     /// Build the reference (its BVH over every triangle, its buffers) if this frame is the first to show one of its views.
@@ -385,6 +388,8 @@ impl ViewPasses {
             });
             let s = source.clone();
             let fill = compute_pipeline_entry(device, "direct light fill", move || s(), "dl_fill_main", &[&solver.g0_layout, &self.edge_layout]);
+            let s = source.clone();
+            let quick = compute_pipeline_entry(device, "view from grids", move || s(), "quick_main", &[&solver.g0_layout, &self.view_layout]);
             if self.tile_pipe[b as usize].is_none() {
                 let (s, s2, s3) = (source.clone(), source.clone(), source.clone());
                 self.tile_pipe[b as usize] = Some([
@@ -407,8 +412,21 @@ impl ViewPasses {
                 ]
             });
             info!("view pipeline (debug {}, primary {}{}{}) compiled in {:.0} ms", key.0, key.1, ["", ", reflections medium", ", reflections quarter rate", ""][key.3 as usize], if b { ", B" } else { "" }, t0.elapsed().as_secs_f64() * 1e3);
-            self.view_pipes.insert(key, (pipe, dl, sp, fill));
+            self.view_pipes.insert(key, (pipe, dl, sp, [fill, quick]));
         }
+    }
+
+    /// Whether the view goes over all pixels in a short pass first, which leaves to the full one those that need probes or
+    /// rays of their own (view.wgsl quick_main): where it has the near trace's points and the quads' reflections to go by,
+    /// and once the short pass has compiled, which no picture waits for
+    fn quick(&self, f: &FrameState) -> bool {
+        let wg = if self.view_b { self.view_ab.as_ref().unwrap().1 } else { self.view_wg };
+        let ready = || { let (debug, primary, refl) = self.view_key; self.view_pipes.get(&(debug, primary, self.view_b, refl)).is_some_and(|p| p.3[1].get().is_some()) };
+        self.direct_pass(f) && f.near == 1 && f.gi && refl_key(f.refl) == 2 && wg == (8, 8) && ready()
+    }
+    /// Whether the direct light has passes of its own (view.wgsl DL_PASS)
+    fn direct_pass(&self, f: &FrameState) -> bool {
+        f.primary == 2 && !self.sh_count && (f.debug == 0 || f.debug == 4) && f.skip & 1 == 0
     }
 
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, uploads: &mut crate::gpu_util::Uploads, f: &FrameState, perf: &crate::perf::SharedPerf) {
@@ -432,8 +450,9 @@ impl ViewPasses {
         let jit = self.taa.prepare(uploads, f, self.frame_no, taa, glare, keep, blur && self.motion_blur.blurs(f, moves));
         self.motion_blur.prepare(uploads, f, blur, moves, jit);
         self.orb.prepare(uploads, f, jit);
+        self.view_quick = self.quick(f);
         let u = ViewU {
-            near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), 0],
+            near: [f.near, f.near_rays.clamp(1, 16), f.near_lv.max(1), self.view_quick as u32],
             near_dist: { let (s, g) = near_grid(f.res, f.near_detail); [f.near_dist, s, g[0] as f32, g[1] as f32] },
             jit: [jit.x, jit.y, taa as u32 as f32, 0.0],
             dl: { let q = self.shadow_q(f); [q.1, q.0 as f32, self.tile_stride(f) as f32, q.2 as f32] },
@@ -553,6 +572,17 @@ impl ViewPasses {
         let raw = half_texture_for(device, "view samples", res, wgpu::TextureUsages::RENDER_ATTACHMENT);
         // LTC LUTs for rectangle-light highlights (view.wgsl ltc_lut)
         let ltc = storage_init(device, "ltc luts", &ltc_luts());
+        // the direct pass's lists: 8 words, two per refined cell (at most those of a grid of stride 2), and from stride 4 on
+        // a word per march: a grid pixel or refined sample asks for at most DL_MOST, and the cells have DL_REFINE_MAX samples or
+        // four for each of the grid's pixels, at most view.wgsl dl_room's (where that is more than the clamp's 520,000, the
+        // first term holds them), or every pixel of a small image
+        let marches = DL_MOST as u64 * if small { (64 * ntile).max(131_072) } else { (4 * ngrid).clamp(131_072, 4 * SHADOW_QUALITY[0].3 as u64) };
+        let edges = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow edges"),
+            size: (8 + (2 * nquad).max(2 * ngrid + marches)) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         let bg_view = bind_group_skip(
             device,
             "view",
@@ -568,20 +598,10 @@ impl ViewPasses {
                 wgpu::BindingResource::TextureView(&gbuf.views[2]),
                 wgpu::BindingResource::TextureView(&raw),
                 ltc.as_entire_binding(),
+                edges.as_entire_binding(),
             ],
             &[1, 4],
         );
-        // the direct pass's lists: 8 words, two per refined cell (at most those of a grid of stride 2), and from stride 4 on
-        // a word per march: a grid pixel or refined sample asks for at most DL_MOST, and the cells have DL_REFINE_MAX samples or
-        // four for each of the grid's pixels, at most view.wgsl dl_room's (where that is more than the clamp's 520,000, the
-        // first term holds them), or every pixel of a small image
-        let marches = DL_MOST as u64 * if small { (64 * ntile).max(131_072) } else { (4 * ngrid).clamp(131_072, 4 * SHADOW_QUALITY[0].3 as u64) };
-        let edges = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("shadow edges"),
-            size: (8 + (2 * nquad).max(2 * ngrid + marches)) * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
         let args = storage_init_usage(device, "view dispatch args", &[[0u32; 3], [0; 3], [0; 3], [0, 4, 1], [0, 4, 1]], wgpu::BufferUsages::INDIRECT);
         let edge_moves = solver.hit.words.moves(device, &edges, &args, &edge_moves());
         let bg_edge = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -680,7 +700,7 @@ impl ViewPasses {
         }
         {
             let b = self.view_b;
-            let Some((pipe, dl, sp, fill)) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b, self.view_key.2)) else { return };
+            let Some((pipe, dl, sp, [fill, quick])) = self.view_pipes.get(&(self.view_key.0, self.view_key.1, b, self.view_key.2)) else { return };
             let (Some(pipe), Some(fill), Some(shade), Some(sum)) = (pipe.get(), fill.get(), solver.hit.pipe.get(), solver.hit.sum.get()) else { return };
             let [Some(ask), Some(march), Some(gather)] = dl.each_ref().map(|p| p.get()) else { return };
             let Some(words) = solver.hit.words.pipe() else { return };
@@ -740,7 +760,7 @@ impl ViewPasses {
             // the direct pass (view.wgsl DL_PASS: shaded views on the G-buffer): the marched pixels' shadow factors (dl_main,
             // dl_ray_main, dl_sum_main), then every pixel's light through them (dl_fill_main). The pixels whose
             // marched ones can't tell it are then marched themselves, by the same passes
-            if f.primary == 2 && !self.sh_count && (f.debug == 0 || f.debug == 4) && f.skip & 1 == 0 {
+            if self.direct_pass(f) {
                 let s = self.shadow_q(f).0.max(1);
                 let marched = [t.res.x.div_ceil(s).div_ceil(8), t.res.y.div_ceil(s).div_ceil(8), 1];
                 let every = [t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1];
@@ -788,13 +808,30 @@ impl ViewPasses {
                     }
                 }
             }
+            let quick = quick.get().filter(|_| self.view_quick);
+            if let Some(quick) = &quick {
+                serial_barrier(enc);
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("view from grids"), timestamp_writes: timer.writes(if b { "view from grids B" } else { "view from grids" }) });
+                t.edge_moves.run(&mut pass, &words, NEW_CELLS);
+                pass.set_pipeline(quick);
+                pass.set_bind_group(0, &solver.g0, &[]);
+                pass.set_bind_group(1, &t.bg_view, &[]);
+                pass.dispatch_workgroups(t.res.x.div_ceil(8), t.res.y.div_ceil(8), 1);
+            }
             serial_barrier(enc);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("view"), timestamp_writes: timer.writes(if b { "view B" } else { "view" }) });
+            if quick.is_some() {
+                t.edge_moves.run(&mut pass, &words, TO_CELLS);
+            }
             pass.set_pipeline(&pipe);
             pass.set_bind_group(0, &solver.g0, &[]);
             pass.set_bind_group(1, &t.bg_view, &[]);
             let wg = if b { self.view_ab.as_ref().unwrap().1 } else { self.view_wg };
-            pass.dispatch_workgroups(t.res.x.div_ceil(wg.0), t.res.y.div_ceil(wg.1), 1);
+            if quick.is_some() {
+                pass.dispatch_workgroups_indirect(&t.args, CELLS);
+            } else {
+                pass.dispatch_workgroups(t.res.x.div_ceil(wg.0), t.res.y.div_ceil(wg.1), 1);
+            }
         }
         self.orb.encode(enc, timer);
         // lens glare from the samples, before TAA, which adds it (with TAA off, the glare's composite does)

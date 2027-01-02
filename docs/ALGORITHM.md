@@ -953,6 +953,12 @@ factors in vectors, picks bytes by shifts, and reads the LTC table once per pixe
 and the spheres go through one call (GPU compilers inline each); under a clear coat a light's direction and half vector
 serve both lobes, and both take a rectangle through one call.
 
+The view itself runs in two passes. Most pixels need no probe and no ray of their own: the near trace's points around them
+cover their whole irradiance, and the reflections traced at quarter rate give their lobe's light. A short pass
+(`quick_main`) writes these and lists the others per tile of 8x8 pixels, and the full pass (`main`) goes over the list. One program
+for both would hold the registers of its rarest path at every pixel. Until the short pass has compiled, the full one goes over every
+pixel; the picture is the same.
+
 A pixel takes each light's factor from the four grid pixels at the corners of its cell, weighted bilinearly, over the
 corners on its own surface (within the stride's pixel footprints of its plane, normals within 25°); a pixel
 with none is marched itself (below). A marched factor is divided by the share of the cone above the receiver's plane, which

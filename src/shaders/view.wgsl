@@ -3,7 +3,7 @@
 // 5 cascade-0 probe normals, 6 valid probe count, 7 surface normals, 8 near-field occlusion, 9 probe levels and cells.
 @group(1) @binding(0) var out_tex: texture_storage_2d<rgba16float, write>;
 struct ViewU {
-  near: vec4u,       // mode (0 off, 1 trace, 2 SDF AO), rays, level, -
+  near: vec4u,       // mode (0 off, 1 trace, 2 SDF AO), rays, level, 1 where quick_main runs before main, which then goes over its list
   near_dist: vec4f,  // x = near distance factor, y = the near trace's grid stride in pixels, zw = its columns and rows
   jit: vec4f,        // xy: this frame's sub-pixel offset of the primary rays (TAA, taa.rs), in pixels; z: 1 where TAA makes the image
   dl: vec4f,         // shadow quality (viewer.rs SHADOW_QUALITY): x the weak-light share DL_WEAK, y the grid stride (dl_main),
@@ -784,17 +784,21 @@ fn shade(p: vec3f, rd: vec3f, n: vec3f, id: f32, spec_out: ptr<function, vec3f>)
   if (!DIRECT_ONLY) { E = near_indirect(p, pn, n, Ls.a > 0. || bm > 0. || (coated(mat) && (Lc.a > 0. || cm > 0.))); }
   if (!gi) { E = vec3f(0.); }
   if (DL_PASS) { E += g_dl_e; } else { E += direct_px(p, n); }
+  var Sd = vec3f(0.);   // (under a coat both lobes' highlights in one: spec_surf)
+  if (spec) { if (DL_PASS) { Sd = g_dl_s; } else { Sd = direct_spec(p, spec_surf(n, V, mat, vec2f(bt, ct))); } }
+  let Li = spec_mix(Ls, g_spec_e); g_lobe_m = cm;
+  return shade_sum(mat, rd, n, spec, E, Li, spec_mix(Lc, g_spec_e), Sd, spec_out);
+}
+// The surface's radiance from its irradiance E, its lobe's light Li (under a coat also the coat's, Lc) and the lights' highlights Sd
+fn shade_sum(mat: Material, rd: vec3f, n: vec3f, spec: bool, E: vec3f, Li: vec3f, Lc: vec3f, Sd: vec3f, spec_out: ptr<function, vec3f>) -> vec3f {
   *spec_out = vec3f(0.);
   if (!spec) { return mat.em + hit_albedo(mat, n, rd) / PI * E; }
-  let NoV = max(dot(n, V), 1e-3);
+  let NoV = max(dot(n, -rd), 1e-3);
   let F0 = mix(vec3f(.04), mat.alb, mat.metal);
   let ab = env_brdf(mat.rough, NoV); let spec_w = gloss(mat) * spec_albedo(F0, ab);
   let kd = mat.alb * (1. - mat.metal) * (1. - mat.spec * (.04 * ab.x + ab.y));    // energy left for the diffuse lobe
-  let Li = spec_mix(Ls, g_spec_e);
-  var Sd: vec3f;   // (under a coat both lobes' highlights in one: spec_surf)
-  if (DL_PASS) { Sd = g_dl_s; } else { Sd = direct_spec(p, spec_surf(n, V, mat, vec2f(bt, ct))); }
   if (coated(mat)) {
-    let a = coat_albedo(mat, NoV); g_lobe_m = cm; let S = (1. - a) * spec_w * Li + a * spec_mix(Lc, g_spec_e);
+    let a = coat_albedo(mat, NoV); let S = (1. - a) * spec_w * Li + a * Lc;
     *spec_out = S + Sd;
     return (1. - a) * (mat.em + kd / PI * E) + *spec_out;
   }
@@ -827,8 +831,10 @@ fn spec_at(q: u32) -> u32 {
   let nq = quads(); let nt = (vec2u(frame.res) + 7u) / 8u;
   return 2u * npx() + 3u * nq.x * nq.y + TILE_N * nt.x * nt.y + 2u * q;
 }
-fn spec_half(pn: vec3f, n: vec3f, R: vec3f, rough: f32, mat: Material) -> vec4f {
-  let coat = coated(mat); g_base = vec4f(0.); g_base_m = 0.; var base = vec3f(0.);
+// What the quads around a pixel and its own point give: the traced lobe, the lobe under a coat, whether the first is the pixel's own, whether both are there
+struct SpecQ { L: vec3f, base: vec3f, own: bool, ok: bool }
+fn spec_quads(pn: vec3f, n: vec3f, mat: Material) -> SpecQ {
+  let coat = coated(mat); var base = vec3f(0.);
   let w = u32(frame.res.x); let s = vec2f(f32(g_di % w), f32(g_di / w)) * .5;
   let q0 = vec2i(floor(s)); let f = s - vec2f(q0); let nq = vec2i(quads());
   let fp = 2. * length(pn - frame.eye.xyz) * frame.tan_h / frame.res.y;
@@ -858,12 +864,16 @@ fn spec_half(pn: vec3f, n: vec3f, R: vec3f, rough: f32, mat: Material) -> vec4f 
     }
     if (!own) { acc += wb * s0.rgb; ws += wb; }
   }
-  if (ws > 0. && (!coat || wb0 > 0.)) { g_base = vec4f(base / max(wb0, 1e-6), 0.); return vec4f(acc / ws, 0.); }
+  return SpecQ(acc / max(ws, 1e-6), base / max(wb0, 1e-6), own, ws > 0. && (!coat || wb0 > 0.));
+}
+fn spec_half(pn: vec3f, n: vec3f, R: vec3f, rough: f32, mat: Material) -> vec4f {
+  let Q = spec_quads(pn, n, mat); let coat = coated(mat); g_base_m = 0.;
+  g_base = vec4f(Q.base, 0.); if (Q.ok) { return vec4f(Q.L, 0.); }
   // (both of a coated pixel's lobes through one call: GPU compilers inline every call)
   var L = vec4f(0.);
   for (var j = select(1, 0, coat); j < 2; j++) {
     if (coat && j == 1) { g_base = L; g_base_m = g_lobe_m; }
-    if (own && j == 1) { g_lobe_m = 0.; return vec4f(acc, 0.); }
+    if (Q.own && j == 1) { g_lobe_m = 0.; return vec4f(Q.L, 0.); }
     L = spec_radiance(pn, n, R, select(mat.rough, rough, j == 1));
   }
   return L;
@@ -992,8 +1002,9 @@ fn lod_cells(p: vec3f, n: vec3f, pix: vec2i) -> vec3f {
 }
 
 @compute @workgroup_size(8, 8)   // the viewer rewrites this line (VIEW_WG)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let res = frame.res;
+fn main(@builtin(global_invocation_id) at: vec3u, @builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  let res = frame.res; var gid = at.xy;
+  if (vu.near.w != 0u) { gid = quick_left(wid.y * 256u + wid.x, li); }
   if (f32(gid.x) >= res.x || f32(gid.y) >= res.y) { return; }
   let pix = vec2i(gid.xy);
   // contribution marks from one pixel per 2×2 block per frame, rotating (schedule.wgsl holds marks over several frames)
@@ -1041,6 +1052,47 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (SH_COUNT) { c = g_sh_stat.xyz; c.z += 1e4 * g_sh_stat.w; textureStore(out_tex, pix, vec4f(g_sh_stat)); }
   else if (vu.jit.z == 0.) { textureStore(out_tex, pix, vec4f(tonemap(c), 1.)); }
   textureStore(samples, pix, min(vec4f(c, t), vec4f(SAMPLE_MAX)));
+}
+
+// The pixels that need no probe and no ray of their own, which are most: the near trace's points around them stand for their
+// irradiance (near_from_grid at full coverage), and the quads' reflections (spec_quads) for their lobe's light. What main would
+// write for them this writes; the others it lists, per tile of 8x8 pixels that has any (the tile, then a mask of its pixels), and
+// main goes over that list (256 workgroups at a time: more in a row may be over the limit). Pixels on moving objects read probes (near_indirect).
+var<workgroup> w_left: array<atomic<u32>, 2>;
+@compute @workgroup_size(8, 8)
+fn quick_main(@builtin(global_invocation_id) gid: vec3u, @builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
+  if (all(gid.xy < vec2u(frame.res)) && !quick(gid.xy)) { atomicOr(&w_left[li >> 5u], 1u << (li & 31u)); }
+  workgroupBarrier();
+  if (li != 0u) { return; }
+  let m = vec2u(atomicLoad(&w_left[0]), atomicLoad(&w_left[1])); if (all(m == vec2u(0u))) { return; }
+  let e = atomicAdd(&edges[0], 1u); let k = 8u + 3u * e;
+  atomicStore(&edges[k], (wid.y << 16u) | wid.x); atomicStore(&edges[k + 1u], m.x); atomicStore(&edges[k + 2u], m.y);
+  if (e == 0u) { atomicStore(&edges[1], 256u); atomicStore(&edges[3], 1u); }
+  if (e % 256u == 0u) { atomicAdd(&edges[2], 1u); }
+}
+fn quick(px: vec2u) -> bool {
+  let pix = vec2i(px); let rd = px_ray(vec2f(px)); g_di = px.y * u32(frame.res.x) + px.x;
+  let hit = primary_hit(frame.eye.xyz, rd, pix); var c: vec3f; var t = SAMPLE_MAX;
+  if (hit.ok) {
+    let p = hit.p; let dy = scene_dynamic(p); if (nls() < 2 || dy.x < .01 || mover_within(dy) >= 0) { return false; }
+    let n = hit.n; let pn = p + n * g_bias;
+    let N = near_from_grid(pn, n, near_reach(near_levels(pn, i32(vu.near.z)))); if (N.cov < 1.) { return false; }
+    let mat = surf_mat(p, hit.id); let spec = !lambert(mat); var Q: SpecQ;
+    if (spec) { Q = spec_quads(pn, n, mat); if (!Q.ok) { return false; } }
+    let D = dl_unpack(hist[g_di]); var sp: vec3f;
+    c = shade_sum(mat, rd, n, spec, max(N.T, vec3f(0.)) + D.E, select(Q.L, Q.base, coated(mat)), Q.L, D.S, &sp);
+    if (DBG == 4u) { c = sp; }
+    t = length(p - frame.eye.xyz);
+  } else { c = select(vec3f(.05, 0., .05), sky_seen(rd), DBG == 0u); }
+  if (vu.jit.z == 0.) { textureStore(out_tex, pix, vec4f(tonemap(c), 1.)); }
+  textureStore(samples, pix, min(vec4f(c, t), vec4f(SAMPLE_MAX)));
+  return true;
+}
+// pixel i of the list's e-th tile, if it is one of those left (else one past the image)
+fn quick_left(e: u32, i: u32) -> vec2u {
+  let none = vec2u(1u << 20u); if (e >= lists[0]) { return none; }
+  let k = 8u + 3u * e; if (((lists[k + 1u + (i >> 5u)] >> (i & 31u)) & 1u) == 0u) { return none; }
+  let w = lists[k]; return 8u * vec2u(w & 0xffffu, w >> 16u) + vec2u(i & 7u, i >> 3u);
 }
 
 // The picture until the page's shaders have compiled (web; viewer.rs encode_start): the raster G-buffer's colours under
