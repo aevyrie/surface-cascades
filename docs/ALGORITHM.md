@@ -67,7 +67,9 @@ For each, in the frame it enters and before any pass reads the field, a walk of 
 first, finds the union's distance at its centre and at its dense samples. Where a group of 4³ bricks, or one brick, is 7 of
 its radii from every surface, the distance at its centre bounds all of it. A brick with no point in the band holds that
 bound; any other waits for a slot, and until it has one lookups take the next coarser level. Every brick that gets a
-slot is composited in the same frame, so the field is whole again in the frame the camera moves or jumps in. At the start the
+slot is composited in the same frame, so the field is whole again in the frame the camera moves in. What a jump brings in is
+spread over frames, as many bricks at once as the GPU gets through: until a brick is measured lookups take the next coarser
+level there too, and the probe windows follow the camera once the field is whole. At the start the
 windows fill in parts, the coarsest first, as many a frame as the GPU gets through, and the first lit frame comes when all are filled.
 
 The bricks that need a slot (those within the band of a surface) share a brick cache of fixed memory, a plain cap

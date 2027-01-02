@@ -4,7 +4,10 @@
 //! and composites those that got one. It happens in the frame the windows move, before any pass that reads the field, so
 //! what enters is there at once. It goes in runs of one level's bricks, the coarsest level first, at most RUN bricks each, and
 //! where there are several each is a submission of its own: a slow GPU's driver takes back a GPU that one piece of work
-//! holds too long. At the start the runs are spread over frames, as many a frame as the GPU gets through (`Pace`). Where the slots don't
+//! holds too long. At the start the runs are spread over frames, as many a frame as the GPU gets through (`Pace`).
+//! After that a move that brings in more than such a share (a camera jump) is spread the same way: what entered is marked as
+//! not known, the next coarser level answers there, and the probes stay where they are until all is filled (`filling`). The
+//! coarsest level, which nothing stands in for, is filled at once. Where the slots don't
 //! hold every brick, the coarsest level's and the nearest have them, and the coarser levels answer for the others.
 
 use crate::clipmap::{pool_format, CAP, DENSE, MAXL, NB};
@@ -86,11 +89,13 @@ pub fn tree(lib: &FieldLib, light: &[bool]) -> (Vec<[f32; 4]>, u32) {
     (out, at)
 }
 
-/// How many runs of the start go to the GPU at once: twice as many as the last time while they take it less than AHEAD,
-/// fewer where they take longer. The next go once it is done with those before.
+/// How many runs go to the GPU at once: the next go once it is done with those before. At the start, when it has little
+/// else to do, it learns what the GPU gets through in AHEAD: twice as many as the last time while they take it less, fewer
+/// where they take longer.
 struct Pace {
     runs: usize,
-    sent: Option<Instant>,
+    /// whether some were sent, and how many where it learns from them
+    sent: Option<Option<usize>>,
     /// ms the GPU took for them, as f32 bits; NONE: it isn't done
     took: Arc<AtomicU32>,
 }
@@ -108,17 +113,20 @@ impl Pace {
             if took == NONE {
                 return 0;
             }
-            self.sent = None;
-            self.runs = ((self.runs as f32 * (AHEAD / f32::from_bits(took).max(1e-3)).min(2.0)) as usize).max(1);
+            if let Some(n) = self.sent.take().flatten() {
+                let more = AHEAD / f32::from_bits(took).max(1e-3);
+                let fit = (n as f32 * more.min(2.0)) as usize;
+                self.runs = if more < 1.0 { fit.max(1) } else { self.runs.max(fit) };
+            }
         }
         self.runs
     }
 
-    /// They were submitted.
-    fn sent(&mut self, queue: &wgpu::Queue) {
+    /// They were submitted. `learn`: how many, at the start.
+    fn sent(&mut self, queue: &wgpu::Queue, learn: Option<usize>) {
         let (t, took) = (Instant::now(), self.took.clone());
         took.store(NONE, Ordering::Release);
-        self.sent = Some(t);
+        self.sent = Some(learn);
         queue.on_submitted_work_done(move || took.store((t.elapsed().as_secs_f32() * 1e3).to_bits(), Ordering::Release));
     }
 }
@@ -151,7 +159,7 @@ pub struct Targets<'a> {
     pub corners: Option<(&'a wgpu::Buffer, &'a wgpu::TextureView)>,
 }
 
-const PASSES: [&str; 10] = ["enter", "pages", "page_args", "rank_slots", "rank_bricks", "cut_ranks", "evict", "give", "job_args", "composite"];
+const PASSES: [&str; 11] = ["mark", "enter", "pages", "page_args", "rank_slots", "rank_bricks", "cut_ranks", "evict", "give", "job_args", "composite"];
 
 pub struct ClipFill {
     /// a `FillU` per run, `stride` bytes apart
@@ -170,13 +178,17 @@ pub struct ClipFill {
     /// in the order of PASSES
     pipes: Vec<Pipe<wgpu::ComputePipeline>>,
     slots: u32,
-    /// the windows' parts still to fill at the start: the coarsest level's (the last) first
-    start: Vec<Entered>,
+    /// the windows' parts still to fill, at the start and after a jump: the coarsest level's (the last) first
+    todo: Vec<Entered>,
+    /// what this frame marks as not known
+    marked: Vec<Entered>,
+    /// this frame's runs are a share of `todo`
+    paced: bool,
     pace: Pace,
     /// what entered and was not handed over yet, in groups of 4³ bricks; whether `encode` ran since it was
     entered: Vec<Entered>,
-    /// per run its workgroups over the bricks that entered
-    runs_of: Vec<u32>,
+    /// per run its workgroups over the bricks that entered, and whether it marks them
+    runs_of: Vec<(u32, bool)>,
     ran: AtomicBool,
     /// whether this frame runs, and whether every window is filled
     runs: bool,
@@ -197,12 +209,13 @@ impl ClipFill {
         let stride = size.next_multiple_of(device.limits().min_uniform_buffer_offset_alignment as u64);
         let u = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("clip fill"),
-            size: stride * (levels * LEVEL_RUNS) as u64,
+            size: stride * (1 + levels * LEVEL_RUNS) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let st = storage_zeroed(device, "clip slots", (list + groups) as u64 * 4);
-        tree.resize(tree.len() + 2 * LEVEL_RUNS * levels, [0.0; 4]);
+        // (and the boxes to mark: a move takes at most three in a level's window)
+        tree.resize(tree.len() + 2 * (LEVEL_RUNS + 3) * levels, [0.0; 4]);
         let tree = storage_init(device, "static instances", &tree);
         // (no page has a slot, and none waits)
         let pg = storage_init(device, "clip page words", &vec![crate::clipmap::NO_SLOT; pages as usize]);
@@ -254,20 +267,21 @@ impl ClipFill {
                 compute_pipeline_entry(device, &format!("clip fill {entry}"), code, entry, &l)
             })
             .collect();
-        let mut start = vec![];
-        (0..levels).for_each(|li| parts(Entered { li, lo: IVec3::ZERO, n: IVec3::splat(NB) }, &mut start));
-        Self { u, stride, uni, st, args, tree, dense, g0, g1, g2, pipes, slots, start, pace: Pace::new(), entered: vec![], runs_of: vec![], ran: AtomicBool::new(false), runs: false, settled: false }
+        let mut todo = vec![];
+        (0..levels).for_each(|li| parts(Entered { li, lo: IVec3::ZERO, n: IVec3::splat(NB) }, &mut todo));
+        Self { u, stride, uni, st, args, tree, dense, g0, g1, g2, pipes, slots, todo, marked: vec![], paced: false, pace: Pace::new(), entered: vec![], runs_of: vec![], ran: AtomicBool::new(false), runs: false, settled: false }
     }
 
     /// Whether the windows may move: what entered before is filled, and the passes that fill are there.
     pub fn ready(&mut self) -> bool {
         if self.ran.swap(false, Ordering::Relaxed) {
             self.entered.clear();
+            self.marked.clear();
             self.uni.eye[3] = 0.0;
-            self.settled |= self.start.is_empty();
+            self.settled |= self.todo.is_empty();
         }
         self.runs = false;
-        self.pipes.iter().all(|p| p.get().is_some()) && self.entered.is_empty() && self.start.is_empty()
+        self.pipes.iter().all(|p| p.get().is_some()) && self.entered.is_empty() && self.todo.is_empty()
     }
 
     /// Whether the bricks around the start camera are all there.
@@ -275,23 +289,37 @@ impl ClipFill {
         self.settled
     }
 
+    /// Whether bricks that entered stay unknown after this frame.
+    pub fn filling(&self) -> bool {
+        !self.todo.is_empty()
+    }
+
     /// A frame's step before its passes: `new` bricks entered the windows, which lie at `lv` (voxel, origin).
     pub fn follow(&mut self, queue: &wgpu::Queue, lv: &[(f32, IVec3)], new: Vec<Entered>, eye: Vec3, cap: u32) {
         if !self.pipes.iter().all(|p| p.get().is_some()) {
             return;
         }
-        if !new.is_empty() {
+        if self.entered.is_empty() {
             self.entered = new;
-        } else if self.entered.is_empty() {
-            if !self.start.is_empty() {
-                let at = self.start.len() - self.pace.next().min(self.start.len());
-                self.entered = self.start.split_off(at);
+            let mut all = vec![];
+            self.entered.iter().for_each(|&b| parts(b, &mut all));
+            if all.iter().map(|b| b.n.element_product()).sum::<i32>() > self.pace.runs as i32 * RUN {
+                let top = lv.len() - 1;
+                (self.entered, self.marked) = self.entered.iter().partition(|b| b.li == top);
+                all.retain(|b| b.li < top);
+                all.sort_by_key(|b| b.li);
+                self.todo = all;
+            }
+            self.paced = !self.todo.is_empty();
+            if self.paced {
+                let at = self.todo.len() - self.pace.next().min(self.todo.len());
+                self.entered.extend(self.todo.split_off(at));
             }
         }
         let cap = cap.min(self.slots);
         // (a brick that waits gets a slot when a window moves, and with it the order changes)
         let recap = cap != self.uni.n[2] || self.uni.eye[3] > 0.0;
-        self.runs = !self.entered.is_empty() || recap;
+        self.runs = !self.entered.is_empty() || !self.marked.is_empty() || recap;
         if !self.runs {
             return;
         }
@@ -308,13 +336,23 @@ impl ClipFill {
         let base = self.uni.at2[3];
         let (mut rows, mut data) = (Vec::<[i32; 4]>::new(), vec![]);
         self.runs_of.clear();
+        let mut runs = vec![];
+        if !self.marked.is_empty() {
+            runs.push((&self.marked[..], true));
+        }
         let mut left = &boxes[..];
         loop {
             // (as many boxes of a level as a run holds)
             let mut bricks = 0;
             let n = left.iter().take_while(|b| b.li == left[0].li && { bricks += b.n.element_product(); bricks <= RUN }).count();
             let (run, rest) = left.split_at(n);
+            runs.push((run, false));
             left = rest;
+            if left.is_empty() {
+                break;
+            }
+        }
+        for (run, mark) in runs {
             let mut uni = self.uni;
             uni.n[3] = run.len() as u32;
             uni.at2[3] = base + rows.len() as u32;
@@ -325,10 +363,7 @@ impl ClipFill {
             }
             data.resize(self.runs_of.len() * self.stride as usize, 0u8);
             data.extend_from_slice(bytemuck::bytes_of(&uni));
-            self.runs_of.push(at as u32);
-            if left.is_empty() {
-                break;
-            }
+            self.runs_of.push((at as u32, mark));
         }
         queue.write_buffer(&self.u, 0, &data);
         if !rows.is_empty() {
@@ -339,7 +374,7 @@ impl ClipFill {
     /// Before every pass that reads the field. `tex`: the dense samples' texture.
     pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer, tex: &wgpu::Texture) {
         let Some(pipes) = self.pipes.iter().map(|p| p.get()).collect::<Option<Vec<_>>>().filter(|_| self.runs) else { return };
-        for (k, &groups) in self.runs_of.iter().enumerate() {
+        for (k, &(groups, mark)) in self.runs_of.iter().enumerate() {
             enc.clear_buffer(&self.st, 0, Some(HEAD as u64 * 4));
             serial_barrier(enc);
             let enter = groups > 0;
@@ -349,12 +384,12 @@ impl ClipFill {
                 pass.set_bind_group(1, &self.g1, &[(k as u64 * self.stride) as u32]);
                 let over = |n: u32| (n.min(MAX_GROUPS), n.div_ceil(MAX_GROUPS));
                 for (pipe, name) in pipes.iter().zip(PASSES) {
-                    if name == "enter" && !enter {
+                    if mark != (name == "mark") || name == "enter" && !enter {
                         continue;
                     }
                     pass.set_pipeline(pipe);
                     match name {
-                        "enter" => {
+                        "mark" | "enter" => {
                             let (x, y) = over(groups);
                             pass.dispatch_workgroups(x, y, 1);
                         }
@@ -371,14 +406,14 @@ impl ClipFill {
                     }
                 }
             }
-            if self.runs_of.len() > 1 || !self.settled {
+            if self.runs_of.len() > 1 || self.paced {
                 submit_so_far(device, queue, enc);
             }
         }
-        if !self.settled {
-            self.pace.sent(queue);
+        if self.paced {
+            self.pace.sent(queue, (!self.settled).then_some(self.runs_of.len()));
         }
-        for b in &self.entered {
+        for b in self.marked.iter().chain(&self.entered) {
             self.copy_dense(enc, tex, b);
         }
         self.ran.store(true, Ordering::Relaxed);

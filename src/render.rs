@@ -369,9 +369,6 @@ fn prepare_gi(
     let gi = &mut *gi;
     let st = f.scene_time();
     gi.solver.place_lights(&mut gi.uploads, &st);
-    if !f.freeze {
-        gi.solver.follow_rings(ring_view(&f), &mut gi.uploads);
-    }
     {
         // the clipmap's windows follow the camera, mesh-mover poses (before the solver: its schedule reads which movers moved)
         let t0 = Instant::now();
@@ -383,6 +380,9 @@ fn prepare_gi(
                 gi.timer.cpu(&format!("clipmap {p}"), ms);
             }
         }
+    }
+    if !f.freeze {
+        gi.solver.follow_rings(ring_view(&f), &mut gi.uploads);
     }
     // the movers' probes, before the solver, whose texel budget they take their share of
     if !f.freeze {

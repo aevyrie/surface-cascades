@@ -1,5 +1,6 @@
 // Fills the clipmap's static bricks (clip_fill.rs), after fields.wgsl; what the corners' records need (clip_sharp.wgsl)
 // follows it. The CPU moves the levels' windows with the camera and lists the boxes of bricks that entered. Here, in order:
+//   mark        where a move brings in more than goes in a frame: the bricks that entered are CF_UNKNOWN until `enter`
 //   enter       a brick that entered frees the slot of the brick whose page it takes. Its page holds the static
 //               instances' distance at its centre where no point of it comes within the band of a surface, else it waits
 //               for a slot; its dense samples go to a buffer, from which the CPU's copies put them in their texture
@@ -11,7 +12,8 @@
 //   give        gives them to the waiting bricks, the lowest ranks first, a job each
 //   composite   a job: the brick's 9³ voxels (it and its neighbours' first layer) into its slot, and its corners' record
 // A page word is a slot (with CF_LIGHT where it may hold a direct light's id), CF_NO_SLOT | the centre's distance (f16),
-// or CF_UNFILLED: the brick waits, and every reader takes the next coarser level there (sdf_clip.wgsl).
+// or CF_UNFILLED: the brick waits, and every reader takes the next coarser level there (sdf_clip.wgsl). CF_UNKNOWN is in the
+// buffer only, where a brick that entered is not measured yet: the readers' table has CF_UNFILLED, its dense samples are 0.
 @group(0) @binding(7) var sdf_samp: sampler;
 struct FillU {
   lv: array<vec4f, 8>,  // per level: voxel h, cap
@@ -40,6 +42,7 @@ struct Job { a: vec4i, b: vec4i }   // a: world brick, level; b: slot
 const CF_NO_SLOT: u32 = 0x80000000u;
 const CF_LIGHT: u32 = 0x40000000u;
 const CF_UNFILLED: u32 = 0x80007fffu;
+const CF_UNKNOWN: u32 = 0x8000ffffu;
 const NB: i32 = 64;           // clipmap.rs NB
 const DENSE: i32 = 128;       // clipmap.rs DENSE
 const POOL_XY: u32 = 64u;     // clipmap.rs POOL_XY
@@ -126,24 +129,44 @@ fn nearest(p: vec3f, li: i32, h: f32, cap: f32, up: ptr<function, f32>, mc: ptr<
 
 fn free_slot(s: u32) { atomicStore(&st[cu.at.y + s], 0u); }
 fn box_row(i: u32) -> vec4i { return bitcast<vec4i>(tree[cu.at2.w + i]); }
+// the group of bricks i of those that entered
+struct Group { here: bool, li: i32, g: vec3i, n: vec3i, b0: vec3i }   // whether there is one; in its box, whose size is n; its first brick
+fn group_at(i: i32) -> Group {
+  var lo = 0u; var hi = cu.n.w;   // the last box that starts at i or before
+  while (hi - lo > 1u) { let m = (lo + hi) / 2u; if (box_row(2u * m + 1u).w <= i) { lo = m; } else { hi = m; } }
+  let A = box_row(2u * lo); let N = box_row(2u * lo + 1u); let ng = (N.xyz + 3) / 4; let k = i - N.w;
+  let g = vec3i(k % ng.x, (k / ng.x) % ng.y, k / (ng.x * ng.y)) * 4;
+  return Group(cu.n.w > 0u && k < ng.x * ng.y * ng.z, A.w, g, N.xyz, cu.o[A.w].xyz + A.xyz + g);
+}
+// page e's brick is no longer the one it held
+fn leave(e: u32) {
+  let old = pg[e];
+  if (old == CF_UNFILLED) { atomicSub(&st[cu.at.x + e / PAGE], 1u); } else if (old < CF_NO_SLOT) { free_slot(old & ~CF_LIGHT); }
+}
+fn dense_word(b: vec3i, li: i32, j: i32) -> i32 {
+  let s = (b * 2 + vec3i(0, j & 1, j >> 1u)) & vec3i(DENSE - 1); return (s.x + DENSE * (s.y + DENSE * (s.z + DENSE * li))) / 2;
+}
+@compute @workgroup_size(4, 4, 4)
+fn mark(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let G = group_at(i32(wid.x + wid.y * nw.x)); if (!G.here || any(G.g + vec3i(lid) >= G.n)) { return; }
+  let b = G.b0 + vec3i(lid); let e = page_of(G.li, b);
+  leave(e); set_page(e, CF_UNFILLED); pg[e] = CF_UNKNOWN;
+  for (var j = 0; j < 4; j++) { dense[dense_word(b, G.li, j)] = 0u; }
+}
+
 var<workgroup> w_far: f32;
 var<workgroup> w_up: f32;
 @compute @workgroup_size(4, 4, 4)
 fn enter(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(local_invocation_index) ix: u32) {
-  let i = i32(wid.x + wid.y * nw.x); var lo = 0u; var hi = cu.n.w;   // the last box that starts at i or before
-  while (hi - lo > 1u) { let m = (lo + hi) / 2u; if (box_row(2u * m + 1u).w <= i) { lo = m; } else { hi = m; } }
-  let A = box_row(2u * lo); let N = box_row(2u * lo + 1u); let ng = (N.xyz + 3) / 4; let k = i - N.w;
-  let g = vec3i(k % ng.x, (k / ng.x) % ng.y, k / (ng.x * ng.y)) * 4; let li = A.w; let h = level_h(li);
-  let here = cu.n.w > 0u && k < ng.x * ng.y * ng.z; let b0 = cu.o[li].xyz + A.xyz + g;
+  let G = group_at(i32(wid.x + wid.y * nw.x)); let li = G.li; let h = level_h(li); let here = G.here; let b0 = G.b0;
   // the group's bricks at once, where nothing is near
   let p0 = dense_at(b0, vec3i(0), h); let p1 = dense_at(b0 + 3, vec3i(1), h); let c = .5 * (p0 + p1); let r = .5 * length(p1 - p0);
   var mc: vec4i; var up: f32;
   if (ix == 0u && here) { w_far = nearest(c, li, h, 1e9, &up, &mc); w_up = up; }
   workgroupBarrier();
-  let q = g + vec3i(lid); if (!here || any(q >= N.xyz)) { return; }
+  if (!here || any(G.g + vec3i(lid) >= G.n)) { return; }
   let b = b0 + vec3i(lid); let m = centre(b, h); let e = page_of(li, b);
-  let old = pg[e]; let grp = cu.at.x + e / PAGE;
-  if (old == CF_UNFILLED) { atomicSub(&st[grp], 1u); } else if (old < CF_NO_SLOT) { free_slot(old & ~CF_LIGHT); }
+  leave(e);
   // bounds from the distance `d` at `at`, if it is far enough; else the samples
   var d = w_far; var at = c; var far = d >= FAR * SLOPE * r;
   // (what is known at one point caps the search at the next: the tree drops all that lies farther)
@@ -157,10 +180,9 @@ fn enter(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, 
   }
   band = band && !clear;
   for (var j = 0; j < 4; j++) {
-    let s = (b * 2 + vec3i(0, j & 1, j >> 1u)) & vec3i(DENSE - 1);
-    dense[(s.x + DENSE * (s.y + DENSE * (s.z + DENSE * li))) / 2] = f16_bound(ds[2 * j]) | (f16_bound(ds[2 * j + 1]) << 16u);
+    dense[dense_word(b, li, j)] = f16_bound(ds[2 * j]) | (f16_bound(ds[2 * j + 1]) << 16u);
   }
-  if (band) { set_page(e, CF_UNFILLED); atomicAdd(&st[grp], 1u); } else { set_page(e, CF_NO_SLOT | f16_bound(dc)); }
+  if (band) { set_page(e, CF_UNFILLED); atomicAdd(&st[cu.at.x + e / PAGE], 1u); } else { set_page(e, CF_NO_SLOT | f16_bound(dc)); }
 }
 
 @compute @workgroup_size(64)

@@ -1095,10 +1095,14 @@ impl Solver {
     }
 
     /// A frame's first step for the probes: the rings' windows and boxes follow the camera, and what entered the windows is
-    /// placed before this frame's passes (place.rs).
-    pub fn follow_rings(&mut self, view: crate::rings::View, uploads: &mut crate::gpu_util::Uploads) {
+    /// placed before this frame's passes (place.rs). After the field's step (FieldGpu::prepare): while it fills after a jump they
+    /// stay, as probes are placed by it.
+    pub fn follow_rings(&mut self, mut view: crate::rings::View, uploads: &mut crate::gpu_util::Uploads) {
         self.cpu_ms.clear();
         let t0 = bevy::platform::time::Instant::now();
+        if let Some(eye) = self.place.eye().filter(|_| self.fields.filling()) {
+            view.eye = eye;
+        }
         self.place.follow(&mut self.rings, view, uploads);
         // (the boxes lie in the windows: both follow the same camera)
         self.lx.windows(&self.rings, self.place.eye().unwrap_or(view.eye));

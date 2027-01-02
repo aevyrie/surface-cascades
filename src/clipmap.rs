@@ -500,6 +500,11 @@ impl FieldGpu {
         s
     }
 
+    /// Whether the field still waits for bricks that entered with a jump (the coarser levels answer there).
+    pub fn filling(&self) -> bool {
+        self.clip.as_ref().is_some_and(|c| c.fill.filling())
+    }
+
     /// Whether the field is whole around the start camera (probes are placed by it).
     pub fn settled(&self) -> bool {
         self.clip.as_ref().is_none_or(|c| c.fill.settled())
