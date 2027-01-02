@@ -80,7 +80,7 @@ let running = 0, queued = false, taken = 0;
 // start view moves meanwhile.
 // Each compile under way takes memory in the browser's GPU process and its driver, which a phone stops for it: two at a time on
 // touch devices. `compiles=n` in the URL: n.
-const most = +new URLSearchParams(location.search).get('compiles') || (matchMedia('(pointer:coarse)').matches ? 2 : Math.max(2, (navigator.hardwareConcurrency || 4) - 2));
+const most = +new URLSearchParams(location.search).get('compiles') || (globalThis.matchMedia?.('(pointer:coarse)').matches ? 2 : Math.max(2, (navigator.hardwareConcurrency || 4) - 2));
 /// `n` cores are for work that the scene's build waits for (textures.js): that many compiles fewer start meanwhile.
 export function take(n) { taken = n; next(); }
 // The browser's GPU process parses a pipeline's shader (up to 0.1 s) on the thread that draws, so while another scene is on
