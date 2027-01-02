@@ -312,8 +312,8 @@ fn prepare_gi(
         let gi = &mut *gi;
         gi.view.select_pipeline(wdev, &gi.solver, &snap.0);
     }
-    // A scene starts with its field: the GPU fills it around the camera (clipmap.rs), then places the probes by it, in the
-    // first lit frame, which traces them all. Until then the web shows the scene's G-buffer in even light (viewer.rs
+    // A scene starts with its field: once all has compiled, the GPU fills it around the camera (clipmap.rs), then places the
+    // probes by it, in the first lit frame, which traces them all. Until then the web shows the scene's G-buffer in even light (viewer.rs
     // encode_start); later frames that wait for a pipeline are held by the page (web/pipelines.js).
     {
         let gi = &mut *gi;
@@ -329,8 +329,11 @@ fn prepare_gi(
         if gi.waiting {
             gi.have_image = false;
             if gi.starting {
-                gi.solver.fields.set_cap_mb(f.clip_mb);
-                gi.solver.fields.prepare(wdev, &queue, &f.scene_time(), f.eye);
+                // (the page skips the dispatches of a pipeline that hasn't compiled)
+                if !compiling {
+                    gi.solver.fields.set_cap_mb(f.clip_mb);
+                    gi.solver.fields.prepare(wdev, &queue, &f.scene_time(), f.eye);
+                }
                 #[cfg(target_arch = "wasm32")]
                 if let Some((h, img)) = f.image.as_ref().filter(|_| gi.view.can_start(f)).and_then(|h| Some((h, images.get(h)?))) {
                     gi.view.set_target(wdev, &gi.solver, h.id(), &img.texture_view, f);
