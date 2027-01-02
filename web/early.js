@@ -31,6 +31,7 @@ export function remember(device) {
   const { createShaderModule, createBindGroupLayout, createPipelineLayout } = device;
   for (const [name, bytes, at] of [['createBuffer', d => d.size, 0], ['createTexture', texBytes, 1]]) {
     const make = device[name];
+    if (!make) continue;   // (record.mjs's device)
     device[name] = function (d) {
       const o = make.call(this, d), n = bytes(d), { destroy } = o;
       held[at] += n;

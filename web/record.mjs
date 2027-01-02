@@ -3,7 +3,7 @@
 // Writes <site>/pkg/scenes/<scene>.json, the compute pipelines the renderer creates for the scene, and .fields, its
 // baked fields and what its start computes (src/stored.rs) in one file. The wasm builds the scene as in the browser and creates its passes (web.rs rc_record) on a
 // stand-in for WebGPU that keeps the pipelines' descriptors; no GPU is used. A scene that can't be recorded (its
-// baked fields missing, say) is left out, with a warning: the page then works without its recording.
+// baked fields missing, say) is an error, so that no site goes out without it: the page works without a recording, but starts slowly.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
@@ -22,7 +22,7 @@ else {
       const env = { ...process.env, RECORD_SCENE: scene };
       const code = await new Promise(done => spawn(process.execPath, [fileURLToPath(import.meta.url), site], { env, stdio: 'inherit' })
         .on('close', done).on('error', done));
-      if (code !== 0) console.warn(`WARNING: scene '${scene}' not recorded`);
+      if (code !== 0) { console.error(`ERROR: scene '${scene}' not recorded`); process.exitCode = 1; }
     }
   };
   await Promise.all(Array.from({ length: Math.min(4, availableParallelism()) }, next));
