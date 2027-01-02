@@ -446,6 +446,11 @@ fn march_level(p: vec3f, o: vec3f, r: vec3f, t: f32, on_ray: bool, sp: ptr<funct
   if (on_ray) { *sp = vec3f(clip_span(L, o, r, t), f32(L)); }
   return L;
 }
+// how far apart samples may lie at level L (SH_WALL: none jumps a solid), and the level where that is as far as f, L at least
+fn march_wall(L: i32) -> f32 { return .75 * su.clip_lv[max(L, 0)].x; }
+fn march_coarser(L: i32, f: f32) -> i32 {
+  return select(min(max(L, i32(ceil(log2(f / march_wall(0))))), i32(su.clip.x) - 1), L, L < 0);
+}
 fn march_static(p: vec3f, L: i32) -> f32 { var h: f32; var lv: i32; return clip_dh_l(p, L, &h, &lv); }
 // a shadow march's: the moving objects that occlude
 fn march_dyn(p: vec3f, L: i32) -> vec2f { sdf_movers_solid = true; let r = clip_dyn_l(p, L); sdf_movers_solid = false; return r; }

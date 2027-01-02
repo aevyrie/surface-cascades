@@ -292,7 +292,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
   var rs = ShRun(-1., 0., 0., vec2f(0.)); g_sub_sk = vec2f(0.);                  // the sub-cones' stretch
   var sp = vec3f(1., 0., -1.);                                                    // the field's level stretch (march_level)
   var d = 0.; var solid = false; var inside = false;                              // the last sample: its distance, an occluder's, inside it
-  var n = 0;                                                                      // samples taken
+  var n = 0; var least = 0.;                                                      // samples taken, the last step's least length (sh_least)
   var rx = false; var cp = 0.; var st_p = 0.;                                     // the last step was a longer one; the last sample's clearance, its plain step
   var met = false; g_sh_at = t;
   // the run's escape: the next tap (-1: none, the ray's samples), their number, the cross-sections' t, the distance
@@ -310,7 +310,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
       let e1 = normalize(cross(rd, up)); let e2 = cross(rd, e1);
       q += select(e1, e2, (j & 1) == 1) * select(l, -l, j >= 2);
     }
-    let L = march_level(q, ro, rd, t, mt, &sp);
+    var L = march_level(q, ro, rd, t, mt, &sp); if (n > SH_FINE) { L = march_coarser(L, least); }
     var ds = 1e9; if (!g_sh_dyn && (mt || k >= 0)) { ds = march_static(q, L); }
     // the moving objects only where the bound their last distance gives (lb) doesn't keep them farther
     var lb = select(dyn_m - l, dyn.x - abs(t - t_e), mt); if (select(k < 0, legacy, mt)) { lb = -1e9; }
@@ -338,7 +338,7 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
         run_close(&rs);
         if (t_in < 0.) { t_in = mix(t_p, t, clamp(d_p / max(d_p - d, 1e-6), 0., 1.)); xc = 1.; if (t_f < 0.) { t_f = t_p; } if (!met) { met = true; g_sh_at = t_in; } }
         t_p = t; d_p = d;
-        t += max(-d, clamp(.25 * tan_a * t, .01 * g_sh_u, SH_WALL * g_sh_u));
+        least = max(sh_least(.25 * tan_a * t, n, L), .01 * g_sh_u); t += max(-d, least);
       }
       // a solid run ends, at this open sample or at the ray's end: its escape
       if (t_in >= 0. && (!inside || t >= tmax)) {
@@ -378,7 +378,8 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
         x_p = x;
       } else { d = max(d, .01); }
       t_p = t; d_p = d;
-      var st = max(clamp(d, clamp(.5 * tan_a * t, .002 * g_sh_u, SH_WALL * g_sh_u), .5 * g_sh_u), (SH_LIP * d - tan_a * t) / (1. + tan_a));
+      least = sh_least(.5 * tan_a * t, n, L);
+      var st = max(max(min(d, .5 * g_sh_u), least), (SH_LIP * d - tan_a * t) / (1. + tan_a));
       // near surfaces that a blurred reflection's cone (g_sh_w) meets, metres wide in a large scene, steps of half a metre
       // at most would run out
       if (g_sh_w > 0.) { st = max(st, SH_LIP * d); }
@@ -411,8 +412,8 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
 // longest stretch over which the main cone's march proved every point of theirs clear (g_sub_sk).
 // The main cone skips the stretch sk of t (tile_light), over which every sample is known to keep the cone's radius
 // (and 1 mm) of distance. This is soft_shadow, the shadow factor direct_light_m computes per light.
-// In the open the march steps by the distance, at least half of the cone's radius clamped to [.002, SH_WALL]: samples
-// closer than that would resolve an occluder's edge finer than the cone is wide.
+// In the open the march steps by the distance, at least half of the cone's radius clamped to [.002, SH_WALL] (sh_least):
+// samples closer than that would resolve an occluder's edge finer than the cone is wide.
 // A receiver lies on a surface, so outside every solid. A ray that starts inside one starts in the margin by which the
 // field there is wider than the scene: a thin solid's slab, or a coarse level's error (a window's bar far away). The
 // march goes on .7 of that level's voxel along the ray (march_skip); a solid that reaches so far covers it still.
@@ -421,10 +422,18 @@ fn soft_shadow_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, t0: f32, sk:
 // the thinnest closed wall scenes are built with (tools/scenes scene_lib.min_thickness, at least 6.25 cm), so a run
 // through either keeps a sample inside it.
 const SH_WALL: f32 = .03;
-// A march's samples at most. Along a surface at the angle a to the ray the distance grows by sin a of the way, so the samples it
-// takes grow as 1 / a, whatever the steps. One that runs out in the open has met what it has met: the rest counts as open.
-// As blocked it would turn a lit surface black at the angle where the samples run out, which shifts with every sample's place.
-const SH_STEPS: i32 = 128;
+// A step's least length in the open, r half the cone's radius (inside solid: a quarter, at least .01): in a field of voxels h
+// samples closer than h / 16 find nothing more, for its error between two that lie s apart is s^2 / 8h.
+// Along a surface at the angle a to the ray the distance grows by sin a of the way, so at the distance's steps the samples
+// grow as 1 / a without an end, and a march that stopped at a count of them would have to guess the rest. From its
+// SH_FINE-th sample on the least length doubles every 16, and the field is read at the level where solids are still wider than that
+// (march_coarser): every march reaches its end, over what its first samples left at the accuracy that is left for it.
+const SH_FINE: i32 = 64;
+fn sh_least(r: f32, n: i32, L: i32) -> f32 {
+  return max(clamp(r, .002 * g_sh_u, SH_WALL * g_sh_u) * exp2(f32(max(n - SH_FINE, 0)) / 16.), march_wall(L) / 12.);
+}
+// A march's samples at most: the least length is 4096 times its own by then
+const SH_STEPS: i32 = 256;
 // Steps in the open are this times the clearance beyond the cone's radius, where the next sample's clearance reaches back over the rest
 const SH_RELAX: f32 = 1.5;
 // soft_shadow: the widest gap between the bounds on several occluders' combined share of the disc that their middle
@@ -812,10 +821,10 @@ fn tile_light(b: u32, c: vec3f, rho: f32, lift: f32, B: array<vec4f, 4>) -> vec2
 // Whether light slot b's march returns 0 for every ray of the tile: some axis point q(s) inside static solid at depth
 // dq has every pixel's ray point at that s (t_j = s D_j / D) at depth d0 >= dq - rho (1 - s / D) (the sun: dq - rho),
 // and its cone's longer radius there is at most r = Kr s / D (the sun: T s), with slopes floored at .004. The march returns 0 at
-// the first solid sample deeper than its cone's radius; inside solid it steps less than max(r, .03) (more only from a
-// sample that deep), and outside it never steps past a point that deep. So the samples just before and after the point
-// are less than max(r, .03) apart, one of them within half that of it, at depth > d0 - max(r, .03) / 2, and its
-// radius is below r + T max(r, .03): d0 >= r + (.5 + T) max(r, .03) makes it return there, if the later sample lies
+// the first solid sample deeper than its cone's radius; inside solid it steps less than w = max(r, SH_WALL, a sixteenth of a voxel) (sh_least; more only from a
+// sample that deep, and after its SH_FINE-th), and outside it never steps past a point that deep. So the samples just before and after the point
+// are less than w apart, one of them within half that of it, at depth > d0 - w / 2, and its
+// radius is below r + T w: d0 >= r + (.5 + T) w makes it return there, if the later sample lies
 // short of the ray's end (fend) and within the march. The point is static solid, not a light's (its id), with no
 // moving object within the samples' reach (they read the static field there).
 // The walk starts at pixel t t0 (where tile_light's clear proof ended: no solid before it), past the stretch a ray that
@@ -833,7 +842,7 @@ fn tile_blocked(b: u32, c: vec3f, rho: f32, lift: f32, t0: f32) -> bool {
     } else {
       inside = true;
       let f = select(1., t / A.D, A.conv);
-      let r = select(T * t, K * f, A.conv); let w = max(r, .03);
+      let r = select(T * t, K * f, A.conv); let w = max(max(r, SH_WALL), start_skip(q) / 11.2);
       let need = select(rho, rho * (1. - f), A.conv) + r + (.5 + T) * w;
       // the later sample short of the ray's end, and the point past the march's start (.01)
       let fits = select(t + w < A.fend, f + w / A.Dn < A.fend && t * A.Dn / A.D > .01, A.conv);
