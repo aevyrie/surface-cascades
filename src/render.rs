@@ -313,7 +313,7 @@ fn prepare_gi(
         gi.view.select_pipeline(wdev, &gi.solver, &snap.0);
     }
     // A scene starts with its field: once all has compiled, the GPU fills it around the camera (clipmap.rs), then places the
-    // probes by it, in the first lit frame, which traces them all. Until then the web shows the scene's G-buffer in even light (viewer.rs
+    // probes by it (place.rs). The first lit frame traces them all. Until then the web shows the scene's G-buffer in even light (viewer.rs
     // encode_start); later frames that wait for a pipeline are held by the page (web/pipelines.js).
     {
         let gi = &mut *gi;
@@ -333,6 +333,10 @@ fn prepare_gi(
                 if !compiling {
                     gi.solver.fields.set_cap_mb(f.clip_mb);
                     gi.solver.fields.prepare(wdev, &queue, &f.scene_time(), f.eye);
+                    if gi.solver.fields.settled() {
+                        gi.uploads.write_buffer(&gi.solver.frame, 0, bytemuck::bytes_of(&frame_uniform(&gi.solver, f)));
+                        gi.solver.follow_rings(ring_view(f), &mut gi.uploads);
+                    }
                 }
                 #[cfg(target_arch = "wasm32")]
                 if let Some((h, img)) = f.image.as_ref().filter(|_| gi.view.can_start(f)).and_then(|h| Some((h, images.get(h)?))) {
@@ -492,6 +496,7 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, queue: Res<RenderQueue
             gi.timer.frame_begin(enc, false);
             gi.uploads.flush(device.wgpu_device(), &queue, enc);
             gi.solver.fields.encode(device.wgpu_device(), &queue, enc, &mut gi.timer);
+            gi.solver.encode_place(device.wgpu_device(), &queue, enc, &mut gi.timer);
             #[cfg(target_arch = "wasm32")]
             if gi.have_image {
                 gi.view.encode_start(enc, &mut gi.timer, &gi.solver);
@@ -511,7 +516,7 @@ fn run_gi(mut ctx: RenderContext, gi: Option<ResMut<Gi>>, queue: Res<RenderQueue
     gi.uploads.flush(device.wgpu_device(), &queue, enc);
     gi.solver.fields.encode(device.wgpu_device(), &queue, enc, &mut gi.timer);
     if !gi.frame.freeze {
-        gi.solver.encode_place(enc, &mut gi.timer);
+        gi.solver.encode_place(device.wgpu_device(), &queue, enc, &mut gi.timer);
         gi.solver.cut(device.wgpu_device(), &queue, enc);
     }
     gi.solver.encode_lights(enc, &mut gi.timer);

@@ -1116,9 +1116,9 @@ impl Solver {
         self.lists.encode(enc, timer, &self.g0);
     }
 
-    /// Whether the field around the start camera is whole and the probes can be placed by it: the first lit frame may come.
+    /// Whether the field around the start camera is whole and the probes are placed by it: the first lit frame may come.
     pub fn can_light(&self) -> bool {
-        self.fields.settled() && self.place.ready() && self.lists.ready()
+        self.fields.settled() && self.place.placed() && self.lists.ready()
     }
 
     /// Between the parts of a full update, which are submissions of their own (clip_fill.rs says why).
@@ -1129,8 +1129,8 @@ impl Solver {
     }
 
     /// The probes' placement of this frame: after the passes that fill the field, before every pass that reads a probe.
-    pub fn encode_place(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
-        self.place.encode(enc, timer);
+    pub fn encode_place(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
+        self.place.encode(device, queue, enc, timer);
     }
 
     /// Decide this frame's update: everything where `Turns::is_full` says so, else what the schedule chooses on the GPU

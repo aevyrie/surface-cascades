@@ -272,7 +272,8 @@ reach waits for a slot.
 Each level's slots are one pool shared by all stacks, a cache over those cells. Cells and slots are ranked: the coarsest
 stack's come first, whatever the view; then those in view, the larger the cell looks; then the others, the nearer to the
 view. Counts by rank give the rank at which the slots run out. Slots past it are freed, and the
-waiting cells before it get the free ones, the lowest ranks first. So what lies farthest out of view gives way first, and the last stack always has
+waiting cells before it get the free ones, the lowest ranks first. They get them 4096 at a time, each time a submission of its own, as
+many a frame as the GPU gets through; the others wait for a later frame. The first lit frame comes once the first placement is done. So what lies farthest out of view gives way first, and the last stack always has
 all its probes. The ranks are taken anew when cells enter a window and when the camera turns. A cell without a slot is marked, and lookups there fall
 back to the coarser levels. Slots that changed, and the probes whose parents did, then get their links anew, and a new
 slot's light starts empty; the schedule (below) updates those first.

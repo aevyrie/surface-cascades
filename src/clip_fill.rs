@@ -92,7 +92,7 @@ pub fn tree(lib: &FieldLib, light: &[bool]) -> (Vec<[f32; 4]>, u32) {
 /// How many runs go to the GPU at once: the next go once it is done with those before. At the start, when it has little
 /// else to do, it learns what the GPU gets through in AHEAD: twice as many as the last time while they take it less, fewer
 /// where they take longer.
-struct Pace {
+pub struct Pace {
     runs: usize,
     /// whether some were sent, and how many where it learns from them
     sent: Option<Option<usize>>,
@@ -102,12 +102,12 @@ struct Pace {
 const NONE: u32 = u32::MAX;
 
 impl Pace {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self { runs: 1, sent: None, took: Arc::new(AtomicU32::new(NONE)) }
     }
 
     /// The runs that may go now.
-    fn next(&mut self) -> usize {
+    pub fn next(&mut self) -> usize {
         if self.sent.is_some() {
             let took = self.took.load(Ordering::Acquire);
             if took == NONE {
@@ -123,7 +123,7 @@ impl Pace {
     }
 
     /// They were submitted. `learn`: how many, at the start.
-    fn sent(&mut self, queue: &wgpu::Queue, learn: Option<usize>) {
+    pub fn sent(&mut self, queue: &wgpu::Queue, learn: Option<usize>) {
         let (t, took) = (Instant::now(), self.took.clone());
         took.store(NONE, Ordering::Release);
         self.sent = Some(learn);

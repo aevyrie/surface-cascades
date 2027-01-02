@@ -7,6 +7,7 @@
 //! every place falls back on), then those in view, the larger they look the earlier, then the others, the nearer to the view
 //! the earlier. A cell without a slot waits, and the lookups read the coarser levels there.
 
+use crate::clip_fill::Pace;
 use crate::gpu_util::{layout, src, storage_entry, storage_init, storage_zeroed, uniform_entry, uniform_init, Pipe, Uploads};
 use crate::perf::GpuTimer;
 use crate::rings::{Entered, RingSet, View, MAX_STACKS};
@@ -19,7 +20,11 @@ use std::sync::Arc;
 /// words of the index that are looked through together for cells that wait (place.wgsl PAGE), ranks (BINS), a level's words (LV)
 const PAGE: u32 = 256;
 const BINS: u32 = 256;
-const LV: u32 = 8;
+const LV: u32 = 11;
+/// cells that `give` takes on at once: each may read the field hundreds of times, so they go to the GPU in submissions of so many
+const PART: usize = 4096;
+/// place.wgsl LEFT
+const LEFT: u8 = 2;
 /// most levels of a stack (place.wgsl PlaceU)
 const MAX_LEVELS: usize = 16;
 /// spacings s0·2^i that the start light may be stored for
@@ -77,11 +82,17 @@ pub struct Place {
     entered: Vec<Entered>,
     ran: AtomicBool,
     groups: u32,
+    /// how many parts the GPU gets through (clip_fill.rs `Pace`), this frame's, and whether their time is taken; the cells
+    /// that may still wait at most
+    pace: Pace,
+    parts: usize,
+    timed: bool,
+    left: usize,
     /// whether this frame runs (the GPU decides how much there is to do: place.wgsl); the view of the last run, whose eye
     /// the windows follow
     active: bool,
     view: Option<View>,
-    /// whether the last run left cells without a probe, whose slots others may take: read back when it comes, without a wait.
+    /// what the last run left to the next (place.wgsl MET, LEFT): read back when it comes, without a wait.
     /// The runs so far, and of them the last whose windows or view had moved and the one being read back
     back: wgpu::Buffer,
     back_at: Arc<AtomicU8>,
@@ -90,6 +101,8 @@ pub struct Place {
     back_run: u64,
     /// the runs after the last move have settled: none follows until the next
     rest: bool,
+    /// the first placement is done
+    placed: bool,
 }
 
 /// `back_at`: free, copied to (the frame is on its way), being mapped, there to read
@@ -106,6 +119,7 @@ struct Pipes {
     rank_cells: Pipe<wgpu::ComputePipeline>,
     cut: Pipe<wgpu::ComputePipeline>,
     evict: Pipe<wgpu::ComputePipeline>,
+    part: Pipe<wgpu::ComputePipeline>,
     give: Pipe<wgpu::ComputePipeline>,
     fresh_args: Pipe<wgpu::ComputePipeline>,
     links: Pipe<wgpu::ComputePipeline>,
@@ -113,8 +127,8 @@ struct Pipes {
 }
 
 impl Pipes {
-    fn all(&self) -> [&Pipe<wgpu::ComputePipeline>; 11] {
-        [&self.enter, &self.pages, &self.page_args, &self.rank_slots, &self.rank_cells, &self.cut, &self.evict, &self.give, &self.fresh_args, &self.links, &self.reset]
+    fn all(&self) -> [&Pipe<wgpu::ComputePipeline>; 12] {
+        [&self.enter, &self.pages, &self.page_args, &self.rank_slots, &self.rank_cells, &self.cut, &self.evict, &self.part, &self.give, &self.fresh_args, &self.links, &self.reset]
     }
 }
 
@@ -208,6 +222,7 @@ impl Place {
             rank_cells: pipe("rank_cells", None),
             cut: pipe("cut_levels", None),
             evict: pipe("evict", None),
+            part: pipe("part", Some(0)),
             give: pipe("give", None),
             fresh_args: pipe("fresh_args", Some(0)),
             links: pipe("link_slots", Some(1)),
@@ -227,6 +242,10 @@ impl Place {
             entered: rings.all(),
             ran: AtomicBool::new(false),
             groups: 0,
+            pace: Pace::new(),
+            parts: 1,
+            timed: false,
+            left: 0,
             active: false,
             view: None,
             back: device.create_buffer(&wgpu::BufferDescriptor {
@@ -240,6 +259,7 @@ impl Place {
             moved_run: 0,
             back_run: 0,
             rest: false,
+            placed: false,
         }
     }
 
@@ -258,6 +278,11 @@ impl Place {
         self.pipes.all().iter().all(|p| p.get().is_some())
     }
 
+    /// Whether the first placement is done.
+    pub fn placed(&self) -> bool {
+        self.placed
+    }
+
     /// Where the camera was when the windows last followed it.
     pub fn eye(&self) -> Option<Vec3> {
         self.view.map(|v| v.eye)
@@ -269,14 +294,20 @@ impl Place {
         if !self.ready() {
             return;
         }
+        self.look_back();
+        let most = self.pace.next();
+        if most == 0 && !self.placed {
+            return;
+        }
         if self.ran.swap(false, Ordering::Relaxed) {
             self.entered.clear();
+            self.left = self.left.saturating_sub(self.parts * PART);
         }
-        self.look_back();
         let first = self.view.is_none();
         if !first && !self.entered.is_empty() {
             // (the last frame was not encoded: its step is still to be taken, where the windows are)
             self.active = true;
+            self.share(most);
             return;
         }
         let entered = rings.follow(view.eye);
@@ -284,6 +315,9 @@ impl Place {
             self.entered = entered;
         }
         // (the order changes with the cells that enter and with the way the camera looks)
+        let slots = self.uni.n[3] as usize;
+        self.left = (self.left + self.entered.iter().map(|b| b.n.element_product() as usize).sum::<usize>()).min(slots);
+        self.share(most);
         let moved = !self.entered.is_empty() || self.view.map(|v| View { eye: view.eye, ..v }) != Some(view);
         if moved {
             self.rest = false;
@@ -301,7 +335,13 @@ impl Place {
         }
     }
 
-    /// What the runs say of themselves: with no cell left without a probe since the last move, they rest.
+    /// This frame's parts: those that may be needed, at most as many as the GPU gets through, and one while it is busy.
+    fn share(&mut self, most: usize) {
+        self.parts = self.left.div_ceil(PART).clamp(1, most.max(1));
+        self.timed = most > 0 && (self.parts > 1 || !self.placed);
+    }
+
+    /// What the runs say of themselves: with nothing left to the next since the last move, they rest.
     fn look_back(&mut self) {
         match self.back_at.load(Ordering::Acquire) {
             B_COPIED => {
@@ -310,17 +350,18 @@ impl Place {
                 self.back.slice(..).map_async(wgpu::MapMode::Read, move |r| at.store(if r.is_ok() { B_THERE } else { B_FREE }, Ordering::Release));
             }
             B_THERE => {
-                let met = self.back.slice(..).get_mapped_range().map_or(true, |v| v.iter().any(|&b| b != 0));
+                let left = self.back.slice(..).get_mapped_range().map_or(LEFT, |v| v[0]);
                 self.back.unmap();
                 self.back_at.store(B_FREE, Ordering::Release);
-                self.rest = !met && self.back_run >= self.moved_run;
+                self.placed |= left & LEFT == 0;
+                self.rest = left == 0 && self.back_run >= self.moved_run;
             }
             _ => {}
         }
     }
 
     /// Before every pass that reads a probe.
-    pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
+    pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         if !self.active {
             return;
         }
@@ -336,6 +377,13 @@ impl Place {
                 pass.set_bind_group(2, &self.g2[i], &[]);
             }
         };
+        let (g0, g1) = (&self.g0, &self.g1);
+        fn begin_pass<'a>(enc: &'a mut wgpu::CommandEncoder, timer: &mut GpuTimer, g0: &wgpu::BindGroup, g1: &wgpu::BindGroup) -> wgpu::ComputePass<'a> {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("give probes"), timestamp_writes: timer.writes("give probes") });
+            pass.set_bind_group(0, g0, &[]);
+            pass.set_bind_group(1, g1, &[]);
+            pass
+        }
         let over = |n: u32| (n.min(MAX_GROUPS), n.div_ceil(MAX_GROUPS));
         if self.groups > 0 {
             set(&mut pass, &p.enter, None);
@@ -348,9 +396,7 @@ impl Place {
         pass.dispatch_workgroups(1, 1, 1);
         drop(pass);
         // (the sizes are read from here on: no group that writes them stays bound)
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("give probes"), timestamp_writes: timer.writes("give probes") });
-        pass.set_bind_group(0, &self.g0, &[]);
-        pass.set_bind_group(1, &self.g1, &[]);
+        let mut pass = begin_pass(enc, timer, g0, g1);
         set(&mut pass, &p.rank_slots, None);
         pass.dispatch_workgroups_indirect(&self.args, 32);
         set(&mut pass, &p.rank_cells, None);
@@ -359,8 +405,22 @@ impl Place {
         pass.dispatch_workgroups_indirect(&self.args, 48);
         set(&mut pass, &p.evict, None);
         pass.dispatch_workgroups_indirect(&self.args, 32);
-        set(&mut pass, &p.give, None);
-        pass.dispatch_workgroups_indirect(&self.args, 0);
+        for i in 0..self.parts {
+            set(&mut pass, &p.part, Some(0));
+            pass.dispatch_workgroups(1, 1, 1);
+            drop(pass);
+            pass = begin_pass(enc, timer, g0, g1);
+            set(&mut pass, &p.give, None);
+            pass.dispatch_workgroups_indirect(&self.args, 0);
+            if self.timed {
+                drop(pass);
+                crate::gpu_util::submit_so_far(device, queue, enc);
+                if i + 1 == self.parts {
+                    self.pace.sent(queue, (!self.placed).then_some(self.parts));
+                }
+                pass = begin_pass(enc, timer, g0, g1);
+            }
+        }
         set(&mut pass, &p.fresh_args, Some(0));
         pass.dispatch_workgroups(1, 1, 1);
         set(&mut pass, &p.links, Some(1));

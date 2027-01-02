@@ -7,18 +7,19 @@
 //   rank_cells  its waiting cells, by rank (bin_of)
 //   cut_levels  finds the rank at which the level's slots run out
 //   evict       frees the slots past it, and lists the free ones
-//   give        gives them to the waiting cells before it, and snaps their probes
+//   part        how far down the order the next PART cells lie, whatever their level, and
+//   give        gives them their slots, and snaps their probes: as often in a frame as the GPU keeps up with (place.rs)
 //   link_slots  every probe's links to its parents, where a cell entered or a slot changed hands
 //   reset_slots a slot that took in a probe starts over
-// Which cells have no probe is found as they get their slots, so a run that met some is followed by another, which gives
-// those slots to cells that wait. Once none is met, the next changes nothing, and it rests until the windows or the view change.
+// Which cells have no probe is found as they get their slots, so a run that met some, or left some waiting for a later part, is
+// followed by another, which gives slots to cells that wait. Once none is met, the next changes nothing, and it rests until the windows or the view change.
 // A cell of the index is a global probe, -1 (no probe there) or WAITS.
 struct PlaceU {
   at: vec4u,    // st: the counts by rank, the pages' waiting cells, the slots' cells, the free slots
   at2: vec4u,   // st: the fresh slots, the listed pages; then the pages, the boxes
   n: vec4u,     // cells of the index, the first probe volume in pl_boxes, volumes, slots
   f: vec4f,     // level 0's spacing, the probes' offset, 1 if the windows or the view changed
-  work: vec4u,  // schedule.rs: the word that says a slot's links changed (+ slot), a slot's own words: first, how many; st: the word that says the last run met cells without a probe
+  work: vec4u,  // schedule.rs: the word that says a slot's links changed (+ slot), a slot's own words: first, how many; st: the word that says what the last run left (MET, LEFT)
   cap: array<vec4u, 16>,     // per level: slots that may be used
   spans: array<vec4u, 32>,   // per spacing (s0 2^i): the start light's first row in pl_boxes, rows, cells along x and y
 }
@@ -39,7 +40,7 @@ const BINS: u32 = 256u;
 const FAR: vec3f = vec3f(1e9);   // rings.rs FAR: a free slot's position
 const MAX_GROUPS: u32 = 65535u;
 // a level's words
-const LV: u32 = 8u;
+const LV: u32 = 11u;
 const L_CUT: u32 = 0u;     // the first bin that the slots don't hold whole (BINS: they hold all)
 const L_BELOW: u32 = 1u;   // cells waiting in the bins before it
 const L_OUT: u32 = 2u;     // slots that the cut bin has to give up
@@ -47,6 +48,13 @@ const L_GONE: u32 = 3u;    // it gave up
 const L_FREE: u32 = 4u;    // free slots listed
 const L_TOOK: u32 = 5u;    // taken by the bins before the cut, and by the cut bin
 const L_MOVED: u32 = 7u;   // (level 0's) a cell entered, or a slot was freed
+const L_REACH: u32 = 8u;   // (level 0's) the last bin of this part
+const L_CLAIM: u32 = 9u;   // (level 0's) cells that this part took on
+const L_PART: u32 = 10u;   // (level 0's) parts so far
+const PART: u32 = 4096u;   // place.rs PART
+// bits of the word that says what a run leaves to the next: it met cells without a probe; left some for a later part
+const MET: u32 = 1u;
+const LEFT: u32 = 2u;      // place.rs LEFT
 fn lv_at(l: i32, k: u32) -> u32 { return 2u + LV * u32(l) + k; }
 fn count_at(l: i32, waits: u32, b: u32) -> u32 { return pu.at.x + (2u * u32(l) + waits) * BINS + b; }
 
@@ -242,6 +250,23 @@ fn evict(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw:
   if (!past) { atomicStore(&st[pu.at.w + base + atomicAdd(&st[lv_at(l, L_FREE)], 1u)], g); }
 }
 
+// The cells before the cut, and as many of the cut's as there are slots for: each gets a slot, or is found to have no probe
+@compute @workgroup_size(1)
+fn part() {
+  let done = PART * atomicAdd(&st[lv_at(0, L_PART)], 1u); var sum = 0u; var b = 0u;
+  for (; b < BINS; b++) {
+    for (var l = 0; l < nls(); l++) {
+      let cut = atomicLoad(&st[lv_at(l, L_CUT)]); if (b > cut) { continue; }
+      var w = atomicLoad(&st[count_at(l, 1u, b)]);
+      if (b == cut) { let free = atomicLoad(&st[lv_at(l, L_FREE)]); w = min(w, free - min(free, atomicLoad(&st[lv_at(l, L_BELOW)]))); }
+      sum += w;
+    }
+    if (sum >= done + PART) { break; }
+  }
+  atomicStore(&st[lv_at(0, L_REACH)], b); atomicStore(&st[lv_at(0, L_CLAIM)], 0u);
+  put_args(0u, select(0u, atomicLoad(&st[0]), sum > done));
+}
+
 @compute @workgroup_size(256)
 fn give(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_index) li: u32) {
   let w = waiting(wid, nw, li); if (w < 0) { return; }
@@ -250,8 +275,9 @@ fn give(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nw: vec3u, @
   // (no slot left: not worth finding its probe)
   let free = atomicLoad(&st[lv_at(l, L_FREE)]);
   if (b == cut && atomicLoad(&st[lv_at(l, L_BELOW)]) + atomicLoad(&st[lv_at(l, L_TOOK + 1u)]) >= free) { return; }
+  if (b > atomicLoad(&st[lv_at(0, L_REACH)]) || atomicAdd(&st[lv_at(0, L_CLAIM)], 1u) >= PART) { atomicOr(&st[pu.work.w], LEFT); return; }
   let page = pu.at.y + u32(w) / PAGE; let q = probe_of(a.e, a.c);
-  if (!q.ok) { g_need[lvl.num.w + w] = bitcast<u32>(-1); atomicSub(&st[page], 1u); atomicStore(&st[pu.work.w], 1u); return; }
+  if (!q.ok) { g_need[lvl.num.w + w] = bitcast<u32>(-1); atomicSub(&st[page], 1u); atomicOr(&st[pu.work.w], MET); return; }
   var t = 0u;
   if (b < cut) { t = atomicAdd(&st[lv_at(l, L_TOOK)], 1u); } else { t = atomicLoad(&st[lv_at(l, L_BELOW)]) + atomicAdd(&st[lv_at(l, L_TOOK + 1u)], 1u); }
   if (t >= free) { return; }
