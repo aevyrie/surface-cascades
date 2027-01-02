@@ -23,6 +23,10 @@
   [headers.values]
     Cache-Control = "no-cache"
 [[headers]]
+  for = "/last.js"
+  [headers.values]
+    Cache-Control = "no-cache"
+[[headers]]
   for = "/textures.js"
   [headers.values]
     Cache-Control = "no-cache"
