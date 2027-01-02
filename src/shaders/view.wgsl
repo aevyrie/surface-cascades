@@ -1122,8 +1122,7 @@ fn dl_refined(px: vec2u) -> u32 {
 // factors are one byte of each component; m: the lights each corner evaluated; b: the corners' weights
 // alone: none of them lies on the pixel's surface, b is that of the one nearest its plane
 // odd: the lights here (g_lm) whose slot is another light's at a corner
-// even: all four lie on the pixel's own plane
-struct DlCorners { w0: vec4u, w1: vec4u, w2: vec4u, w3: vec4u, w4: vec4u, w5: vec4u, m: vec4u, b: vec4f, alone: bool, odd: u32, even: bool }
+struct DlCorners { w0: vec4u, w1: vec4u, w2: vec4u, w3: vec4u, w4: vec4u, w5: vec4u, m: vec4u, b: vec4f, alone: bool, odd: u32 }
 // from the grid (at: the cell's entry in the list plus 1, 0: none), or in a refined cell from the samples around px, the
 // next cell's first ones past its last
 fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
@@ -1135,7 +1134,6 @@ fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
   let fr = vec2f(px - c0) / vec2f(st);
   let fp = 2. * frame.tan_h / frame.res.y * dot(p - frame.eye.xyz, frame.fw.xyz);   // a pixel's footprint at p
   var C = DlCorners(); var dn = 1e30; var near = vec4f(0.);   // the corner nearest p's plane
-  var same = 0u;
   for (var j = 0u; j < 4u; j++) {
     let o = vec2u(j & 1u, j >> 1u); let q = c0 + o * st;
     if (any(vec2f(q) >= frame.res) || (s == 1u && j > 0u)) { continue; }
@@ -1156,9 +1154,8 @@ fn dl_corners(px: vec2u, p: vec3f, n: vec3f, at: u32) -> DlCorners {
     if (d < dn) { dn = d; near = select(vec4f(0.), vec4f(1.), e); }
     if (dot(gn.xyz, n) < .9 || d > max(f32(s), 2.) * fp) { continue; }
     let b = select(1. - fr, fr, o == vec2u(1u));
-    C.b = select(C.b, vec4f(max(b.x * b.y, 1e-4)), e); if (dot(gn.xyz, n) > .9999 && d < fp) { same++; }
+    C.b = select(C.b, vec4f(max(b.x * b.y, 1e-4)), e);
   }
-  C.even = same == 4u;
   if (all(C.b == vec4f(0.))) { C.b = near; C.alone = true; }
   return C;
 }
@@ -1173,15 +1170,15 @@ fn dl_corner_fac(C: DlCorners, i: u32) -> f32 {
   let b = C.b * vec4f((C.m >> vec4u(i)) & vec4u(1u)); let s = dot(b, vec4f(1.));
   return select(-1., dot(b, dl_corner_facs(C, i)) / s, s > 0.);
 }
-// The slots that may light the pixel: one whose factor is 0 at every corner that knows it doesn't. Nor does one that reaches
-// none of the corners, if they lie around the pixel on its own plane (even): above that plane at the pixel, a light is above it at a corner.
+// The slots that may light the pixel: one whose factor is 0 at every corner that knows it doesn't. (One that no corner knows may: in a
+// refined cell those are lights whose factor the samples don't tell, not lights that don't reach them.)
 fn dl_may(C: DlCorners) -> u32 {
   let on = select(vec4u(0u), vec4u(0xffffffffu), C.b > vec4f(0.)); let k = C.m & on; let known = k.x | k.y | k.z | k.w;
   var f = Words(); for (var i = 0u; i < S_WORDS; i++) {
     var w = select(select(C.w0, C.w1, (i & 1u) != 0u), select(C.w2, C.w3, (i & 1u) != 0u), i >= 2u); if (i >= 4u) { w = select(C.w4, C.w5, i == 5u); }
     w &= on; set_word(&f, i, w.x | w.y | w.z | w.w);
   }
-  return (lit_slots(f) & known) | select(~known, 0u, C.even);
+  return lit_slots(f) | ~known;
 }
 // The lights that reach a pixel and whose factors its corners can't tell: all, if none of them lies on its surface (a strip narrower
 // than they are apart: they are on other surfaces, and on others in the next frame, as TAA's offset has it); in a

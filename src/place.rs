@@ -80,7 +80,6 @@ pub struct Place {
     /// the windows follow
     active: bool,
     view: Option<View>,
-    levels: u32,
 }
 
 struct Pipes {
@@ -159,7 +158,7 @@ impl Place {
         let boxes = storage_init(device, "entered cells", &boxes);
         let args = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("place dispatch sizes"),
-            size: 48,
+            size: 64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
             mapped_at_creation: false,
         });
@@ -214,7 +213,6 @@ impl Place {
             groups: 0,
             active: false,
             view: None,
-            levels,
         }
     }
 
@@ -308,7 +306,7 @@ impl Place {
         set(&mut pass, &p.rank_cells, None);
         pass.dispatch_workgroups_indirect(&self.args, 0);
         set(&mut pass, &p.cut, None);
-        pass.dispatch_workgroups(self.levels, 1, 1);
+        pass.dispatch_workgroups_indirect(&self.args, 48);
         set(&mut pass, &p.evict, None);
         pass.dispatch_workgroups_indirect(&self.args, 32);
         set(&mut pass, &p.give, None);

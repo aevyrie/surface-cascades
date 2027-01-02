@@ -27,7 +27,7 @@ struct PlaceU {
 @group(1) @binding(1) var<storage, read_write> st: array<atomic<u32>>;
 @group(1) @binding(2) var<storage, read_write> pl_pn: array<vec4f>;   // g_pn
 @group(1) @binding(3) var<storage, read> pl_boxes: array<vec4i>;      // per box: lowest window cell, entry; size, first group. The volumes: lowest and highest corner (f32). The start light (light.rs rows): cell, its 7 bytes
-@group(2) @binding(0) var<storage, read_write> pl_args: array<u32>;   // sizes of the dispatches over the listed pages, the fresh slots, and all slots
+@group(2) @binding(0) var<storage, read_write> pl_args: array<u32>;   // sizes of the dispatches over the listed pages, the fresh slots, and all slots, and the levels
 struct Links { idx: array<vec4i, 2>, w: array<vec4f, 2> }             // cascade.wgsl ParentLink
 @group(2) @binding(1) var<storage, read_write> pl_par: array<Links>;
 @group(2) @binding(2) var<storage, read_write> pl_work: array<u32>;
@@ -183,7 +183,7 @@ fn put_args(at: u32, n: u32) { pl_args[at] = min(n, MAX_GROUPS); pl_args[at + 1u
 // (the slots are ranked, and given up, only for cells that wait)
 @compute @workgroup_size(1) fn page_args() {
   let met = atomicExchange(&st[pu.work.w], 0u) > 0u; let n = select(0u, atomicLoad(&st[0]), met || pu.f.z > 0.);
-  put_args(0u, n); put_args(8u, select(0u, (pu.n.w + 63u) / 64u, n > 0u));
+  put_args(0u, n); put_args(8u, select(0u, (pu.n.w + 63u) / 64u, n > 0u)); put_args(12u, select(0u, u32(nls()), n > 0u));
 }
 @compute @workgroup_size(1) fn fresh_args() {
   let n = atomicLoad(&st[1]); put_args(4u, (n + 63u) / 64u);
