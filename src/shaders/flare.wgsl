@@ -239,7 +239,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.y * fu.res.x + gid.x;
   let s = hdr[i];
   let uv = (vec2f(gid.xy) + .5) / vec2f(fu.res);
-  let glare = textureSampleLevel(glare_tex, samp, uv, 0.).rgb;
+  let glare = glare_up(glare_tex, samp, uv);
   let c = s.rgb * (1. - fu.intensity) + glare * fu.intensity;
   hdr[i] = vec4f(c, s.w);
   textureStore(dst, gid.xy, vec4f(tonemap(c), 1.));
