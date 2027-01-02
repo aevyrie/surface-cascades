@@ -510,7 +510,7 @@ fn probe(i: u32, k: u32) -> u32 {
       around = max(around, pa);
     }
   }
-  if (!ready && !lone) { return 0u; }   // (its parents are still to come, or to get light)
+  if (!ready && !lone && !is_lit(g)) { return 0u; }   // (its parents are still to come, or to get light. One that has light goes on within its rays' reach)
   let direct = u32(px) << DIRECT;
   if (!is_lit(g)) { return direct | (1u << select(LATER, NEW, rd)); }
   let idle = (R.b.w & FINE) != 0u;

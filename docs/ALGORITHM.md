@@ -209,7 +209,7 @@ edge, so surfaces just outside the bounds use the outermost probes.
   empty ball there), blocked ones again taking the occluder's radiance. Without it a parent beside a wall reads the
   far side through the texels whose start the central seam doesn't see. A second seam depends only on the parent
   probe and the child direction, not on the child, so each parent texel's is traced once, in the parent's own pass,
-  and stored in its texel (16 bits: clear, or the hit distance in 1/65533 of the seam's length) for all its
+  and stored in its texel (15 bits: clear, or the hit distance in 1/32765 of the seam's length) for all its
   children. It is traced on the static field where the moving objects' distance at the seam's start exceeds the
   static one by 3× the seam's length (along the seam the moving field then stays above the static one, so the trace
   is the static field's); it holds until the probe's slot takes in a new cell. A child reads it where the same holds
@@ -321,7 +321,7 @@ depends only on the geometry at it and at its neighbour along the normal). Nothi
 A probe whose parents change, because one took a slot or gave it up, or got its first light, runs whole again, and so do the
 probes that merge it: a neighbour with other parents would else differ from it until the sweep has passed both. A merge takes only
 parents that have run in their slot: the light a scene starts with is irradiance, and their radiance is not theirs until then.
-Where a probe's parents are all still to come (without a slot: the links say so), it waits for one. Where there are none and none will
+Where a probe's parents are all still to come (without a slot: the links say so), it waits for one with its first update; one that has light goes on within its rays' reach. Where there are none and none will
 come (no surface in the parent level's cells around it, or outside that level's window), it runs on its own, without light from past its reach.
 The start light is stored for the cells of the coarsest spacings only. A finer probe is not given any from them: it waits for its first update like any other, and lookups
 read the coarser probes in its place, by the side and the normal of the surface they light. The first probes of a scene are new ones too.
@@ -330,7 +330,8 @@ A probe's light can miss some: that of its parents without a slot or without lig
 stack's top, by their link weights. Each slice keeps its own share (cascade.wgsl `miss_now`), as its probe's slices update at different times: a merge
 weighs a parent by what it misses in the texel's directions, and what reads all directions at once by the slice that misses most (lookup.wgsl `probe_miss`).
 While more parents are missing than when a slice's share was taken, what it holds stands in for those that went: with a share b stored and a there now, its light from
-beyond its rays' reach is (a · the parents' + (b − a) · what it holds) / b. Each update replaces a part, so a still scene ends at the light of the parents left; without any it keeps what it holds. Where the next level has no probes around it and none to come, nothing is missing: the probe runs on its own, without light from past its reach.
+beyond its rays' reach is (a · the parents' + (b − a) · what it holds) / b. Each update replaces a part, so a still scene ends at the light of the parents left; without any it keeps what it holds.
+A texel that holds light from within its own ray's reach, a hit's or an emitter's, has a bit that says so beside its seam code: when its ray meets nothing any more, none of that stands in for the parents. Where the next level has no probes around it and none to come, nothing is missing: the probe runs on its own, without light from past its reach.
 Merges, rays and the eye weigh it by what is left (`probe_in`), and its level covers as much less, so the coarser levels give the rest.
 
 What the eye sees of a new probe fades in with the light of its updates (`probe_in`): the pixel's irradiance, its
