@@ -141,8 +141,9 @@ nearest the surface normal has one). A cell's surface point is found in the stat
 (`place.wgsl` `near_surface`): down its slope from the centre. That ends on no surface where the distance has no slope: in the
 middle of a slab, or between the bars of a railing finer than the field's voxels, which the field holds as a dip that reaches no
 surface. Then it is the nearest surface along the axes from the centre, so that a floor beside a railing has its probes. The
-normal is the field's slope there, from points far less than a voxel apart: wider ones would span a concave edge (a wall
-meeting the floor) and mix its two faces. The probe sits where the field's free space begins in front of the point, plus the
+normal is the field's slope there, from points an eighth of a voxel to each side: wider ones would span a concave edge (a wall
+meeting the floor) and mix its two faces; closer ones read the same value, as textures are filtered in steps of 1/256 of a
+voxel, and the cell would have no probe. The probe sits where the field's free space begins in front of the point, plus the
 offset. Where a surface meets another in a concave corner (an object
 resting on a floor), that column's empty cell is nearer the other surface; the column's cell on the solid side, within sᵢ of the
 surface, then takes the probe, when the empty cell one step along its normal holds none facing the same way (within
