@@ -1384,7 +1384,7 @@ fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
   var t_in = -1.;                                                                 // entry crossing of the current solid run
   var sp = vec3f(1., 0., -1.);                                                    // the field's level stretch (march_level)
   var d = 0.; var solid = false; var inside = false;                              // the last sample: its distance, an occluder's, inside it
-  var n = 0;                                                                      // samples taken
+  var n = 0; var least = 0.;                                                      // samples taken, the last step's least length (sh_least)
   var rx = false; var cp = 0.; var st_p = 0.;                                     // the last step was a longer one; the last sample's clearance, its plain step
   // the run's escape: the next tap (-1: none, the ray's samples), their number, the cross-sections' t, the distance
   // of the moving objects at the section's centre, the direction's distance at the rim, the exits
@@ -1405,7 +1405,7 @@ fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
       let e1 = normalize(cross(rd, up)); let e2 = cross(rd, e1);
       q += select(select(e1, e2, odd), select(g_ax[0] / max(ax.x, 1e-6), g_ax[1] / max(ax.y, 1e-6), odd), rect) * select(l, -l, j >= 2);
     }
-    let L = march_level(q, ro, rd, t, mt, &sp);
+    var L = march_level(q, ro, rd, t, mt, &sp); if (n > SH_FINE) { L = march_coarser(L, least); }
     var ds = 1e9; if (!g_sh_dyn && (mt || k >= 0 || !lit)) { ds = march_static(q, L); }
     // the moving objects only where the bound their last distance gives (lb) doesn't keep them farther
     var lb = select(dyn_m - l, dyn.x - abs(t - t_e), mt); if (select(k < 0 && !g_sh_static, legacy, mt)) { lb = -1e9; }
@@ -1431,7 +1431,7 @@ fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
         }
         if (t_in < 0.) { t_in = mix(t_p, t, clamp(d_p / max(d_p - d, 1e-6), 0., 1.)); xc = 1.; }
         t_p = t; d_p = d;
-        t += max(-d, clamp(.25 * tan_a * t, .01, SH_WALL));
+        least = max(sh_least(.25 * tan_a * t, n, L), .01); t += max(-d, least);
       }
       // a solid run ends, at this open sample or at the ray's end: its escape
       if (t_in >= 0. && (!inside || t >= tmax)) {
@@ -1487,7 +1487,8 @@ fn dl_cone(ro: vec3f, rd: vec3f, tmax: f32, tan_a_in: f32, sk: vec2f) -> f32 {
         x_p = x;
       } else { d = max(d, .01); }
       t_p = t; d_p = d;
-      var st = max(clamp(d, clamp(.5 * tan_a * t, .002, SH_WALL), .5), (SH_LIP * d - tan_a * t) / (1. + tan_a));
+      least = sh_least(.5 * tan_a * t, n, L);
+      var st = max(max(min(d, .5), least), (SH_LIP * d - tan_a * t) / (1. + tan_a));
       if (legacy) { st = clamp(d, .002, .5); }
       cp = (SH_LIP * d - tan_a * t) / (1. + tan_a); st_p = st; let sr = SH_RELAX * cp;
       rx = solid && !legacy && sr > st && t + sr < tmax && (t >= sk.y || t + sr < sk.x || t + st >= sk.x); if (rx) { st = sr; }

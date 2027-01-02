@@ -36,6 +36,8 @@ fn static_end(o: vec3f, r: vec3f) -> f32 { return 1e9; }
 fn march_level(p: vec3f, o: vec3f, r: vec3f, t: f32, on_ray: bool, sp: ptr<function, vec3f>) -> i32 { return 0; }
 fn march_static(p: vec3f, L: i32) -> f32 { return scene_static(p).x; }
 fn march_skip(L: i32) -> f32 { return 0.; }
+fn march_wall(L: i32) -> f32 { return 0.; }
+fn march_coarser(L: i32, f: f32) -> i32 { return L; }
 fn start_skip(p: vec3f) -> f32 { return 0.; }
 fn shadow_slack(p: vec3f) -> f32 { return 0.; }
 fn march_dyn(p: vec3f, L: i32) -> vec2f { return scene_dynamic(p); }
