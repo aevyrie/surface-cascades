@@ -3,7 +3,7 @@
 
 /// blocks.wgsl
 pub const BLOCK: i32 = 4;
-const MARK_WORDS: u32 = 9;
+const MARK_WORDS: u32 = 8;
 const TREE: usize = 3;
 
 /// The blocks that a window of these sizes (cells) touches along each axis, wherever it starts.

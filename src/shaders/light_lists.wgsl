@@ -1,6 +1,7 @@
 // The lights that reach each block of the world (light_map.wgsl), kept from frame to frame: a thread per block of the nodes
 // that light_walk.wgsl listed looks whether its block came into the window, whether a light that changed reaches it or did, and
-// whether its probes found one in sight for the first time; only then it ranks its lights anew, and marks the block (M_LAMPS).
+// whether its probes found one in sight for the first time; only then it ranks its lights anew. Then it takes those out that none of
+// its probes sees (light_sight.wgsl), by the factors of the last frame.
 // Record 0 is the world's, which every light reaches.
 //
 // Per record it keeps in `used` (light_used.wgsl used_at) which place of the world it is for, whether its probes found a light in
@@ -29,7 +30,7 @@ fn sig_mix(x: u32) -> u32 { var h = x * 0x9E3779B1u; h = (h ^ (h >> 15u)) * 0x85
 
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
-  let node = atomicLoad(&used[node_list(0u) + wid.x]); let world = node == THE_WORLD; if (world && li != 0u) { return; }
+  let node = atomicLoad(&used[node_list() + wid.x]); let world = node == THE_WORLD; if (world && li != 0u) { return; }
   // the block: its entry, its place among that one's, its place in the world (key), its box
   var at = lvx.st.w; var c = vec3f(0.); var h = 0.; var key = 1u; var e = 0; var m0 = vec3i(0);
   if (!world) {
@@ -58,9 +59,13 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: 
       dirty = true; if (now) { atomicOr(&used[w], b); } else { atomicAnd(&used[w], ~b); }
     }
   }
-  if (!dirty) { return; }
-  if (!world) { mark_block(e, m0, M_LAMPS, u32(frame.lod2.w)); }
+  if (dirty) { rank(at, c, h); }
+  if (!world) { sight(e, m0, at, dirty); }
+}
 
+// Makes the record at `at` from the lights that reach its box (c, h; h 0: the world)
+fn rank(at: i32, c: vec3f, h: f32) {
+  let U = used_at(at); let mw = mask_words(); let world = h == 0.;
   // the strongest, at most S_SLOTS: each its number, and 1 << 16 if it moves; k: the weakest of them, once all are taken
   var id = array<u32, S_SLOTS>(); var str = array<f32, S_SLOTS>(); var n = 0u; var got = 0u; var k = 0u;
   for (var w = 0u; w < mw; w++) {

@@ -1,9 +1,9 @@
-// Which of a block's lights no probe in it sees, after the probes' shadow factors (light_vis.wgsl): they leave
+// Which of a block's lights no probe in it sees, by the probes' shadow factors of the last frame (light_vis.wgsl): they leave
 // what its record (light_map.wgsl) gives to whatever reads lights. The probes' own marches test them all. A probe sees a light where the
 // static field alone leaves some of it: what moves only adds
 // shadow, so nothing that moves brings a light back into view. A light stays in the record if it moves, if a
 // probe in the block hasn't tested it since the lights last changed, if there is no probe there, and if a moving object
-// touches the block. A thread per block of the nodes that light_walk.wgsl listed, which leaves alone those without a mark (light_used.wgsl).
+// touches the block. Of light_lists.wgsl's pass, for the blocks with a mark (light_used.wgsl) and those whose record it made anew.
 
 // the slot that light id had at probe k; REST: none
 fn slot_at(k: i32, id: u32) -> u32 {
@@ -53,15 +53,13 @@ fn asked(e: i32, c0: vec3i) -> u32 {
   return v;
 }
 
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: u32) {
-  let T = node_unpack(atomicLoad(&used[node_list(1u) + wid.x])); let e = T.w; let m0 = node_block(T.xyz, li);
-  if (any(m0 >= block_dims(e))) { return; }
+// Takes them out of the record (at) of block m0 of entry e, which was made anew (fresh) or not
+fn sight(e: i32, m0: vec3i, at: i32, fresh: bool) {
   let c0 = BLOCK * block_here(e, m0) - block_org(e); let near = mover_near(e, c0);
-  if (!(near || all_due() || sight_due(tree_at(e, 0, m0)))) { return; }
+  if (!(near || fresh || all_due() || sight_due(tree_at(e, 0, m0)))) { return; }
   // (the next frame looks again, for when the object has gone)
   if (near) { mark_block(e, m0, M_FACTORS, u32(frame.lod2.w)); }
-  let at = rec_at(e, m0); g_lm = map_full(at);
+  g_lm = map_full(at);
   var on = g_lm.on; var list = g_lm.list; var n = g_lm.n; var v = 0u;
   if (!near && frame.direct != 0u && frame.static_lights.z == 0u && (n > 0u || (on & ~g_lm.moving) != 0u)) { v = asked(e, c0); }
   if ((v & S_ANY) != 0u) {

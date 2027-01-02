@@ -487,15 +487,16 @@ struct IrrUniform {
 /// The light visibility cache's passes (light_vis.wgsl): the sizes of this frame's work, and per entry point its pipeline
 /// and list binding (`march`: for the marches, then for the probes).
 struct VisPasses {
+    slots: u32,
     args: wgpu::Buffer,
     scan: (Pipe<wgpu::ComputePipeline>, wgpu::BindGroup),
     march: (Pipe<wgpu::ComputePipeline>, [wgpu::BindGroup; 2]),
 }
 
-/// `VisPasses::args` as a frame starts, for n probes
-fn vis_sizes(n: u32) -> [u32; 128] {
+/// `VisPasses::args` as a frame starts, for n probes and that many light slots
+fn vis_sizes(n: u32, slots: u32) -> [u32; 128] {
     let mut v = [0; 128];
-    v[..6].copy_from_slice(&[0, 1, 1, 0, 0, 3 * n]);
+    v[..7].copy_from_slice(&[0, 1, 1, 0, 0, 3 * n, n * (slots + 1) / 2]);
     v[64..70].copy_from_slice(&[0, 1, 1, 0, 1, 0]);
     v
 }
@@ -983,14 +984,15 @@ impl Solver {
         });
         let casc_pipe = [("cascade trace", "main"), ("cascade march", "march"), ("cascade resolve", "resolve"), ("cascade merge", "merge")].map(|(l, e)| compute_pipeline_entry(device, l, casc_src.clone(), e, &[&g0_layout, &casc_layout]));
         let p = prelude.clone();
-        let lists = crate::lights::ListPass::new(device, &blocks, &dims, &g0_layout, move |file| format!("{}\n{}\n{}", p.text(), src("light_used.wgsl"), src(file)));
+        let lists = crate::lights::ListPass::new(device, &blocks, &dims, &g0_layout, move |file| format!("{}\n{}\n{}\n{}", p.text(), src("light_used.wgsl"), if file == "light_lists.wgsl" { src("light_sight.wgsl") } else { Default::default() }, src(file)));
         let p = prelude.clone();
         let vis = prelude.vis_cache().then(|| {
             // the marches and the probes with work, written by the scan (VisArgs: per dispatch [workgroups, 1, 1, count,
-            // mode, first word]), and the lists: 3 words per probe, then a march per probe and light
+            // mode, first word, marches it holds]), and the lists: 3 words per probe, then 2 per march, with room for one march
+            // per two of the probes' factors
             let n = n_total + n_mv;
-            let args = storage_init_usage(device, "light vis sizes", &vis_sizes(n), wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::UNIFORM);
-            let list = storage_zeroed(device, "light vis list", 4 * n as u64 * (3 + slots as u64));
+            let args = storage_init_usage(device, "light vis sizes", &vis_sizes(n, slots as u32), wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::UNIFORM);
+            let list = storage_zeroed(device, "light vis list", 4 * n as u64 * (4 + slots as u64));
             let src = std::sync::Arc::new(move || format!("{}\n{}", p.text().replace(crate::lights::SEEN_STUB, ""), src("light_vis.wgsl")));
             let part = |at: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &args, offset: at, size: wgpu::BufferSize::new(256) });
             let ls = layout(device, "light vis scan", &[storage_entry(0, false), storage_entry(1, false)]);
@@ -1000,7 +1002,7 @@ impl Solver {
             let s = src.clone();
             let scan = (compute_pipeline_entry(device, "light vis scan", move || s(), "scan", &[&g0_layout, &ls]), scan_bg);
             let march = (compute_pipeline_entry(device, "light vis", move || src(), "main", &[&g0_layout, &lm]), main_bg);
-            VisPasses { args, scan, march }
+            VisPasses { slots: slots as u32, args, scan, march }
         });
         let p = prelude.clone();
         let irr_pipe = compute_pipeline(device, "irradiance", move || format!("{}\n{}", p.text(), src("irradiance.wgsl")), &[&g0_layout, &irr_layout]);
@@ -1103,7 +1105,7 @@ impl Solver {
     }
 
     /// The lists of the lights that reach each block of the world, as its windows and the lights are this frame: after
-    /// the passes that fill the field, before every pass that looks a light up.
+    /// the passes that fill the field and place the probes, before every pass that looks a light up.
     pub fn encode_lights(&self, enc: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
         self.lists.encode(enc, timer, &self.g0);
     }
@@ -1123,7 +1125,7 @@ impl Solver {
     /// [0, start) only through it (near_field.wgsl), and lookups read coarse levels with LOD off too (the irradiance fallback).
     pub fn prepare(&mut self, device: &wgpu::Device, uploads: &mut crate::gpu_util::Uploads, bounce: bool, light_on: bool, lp: &LodParams) {
         if let Some(v) = &self.vis {
-            uploads.write_buffer(&v.args, 0, bytemuck::cast_slice(&vis_sizes(self.n_total + self.movers.probes())));
+            uploads.write_buffer(&v.args, 0, bytemuck::cast_slice(&vis_sizes(self.n_total + self.movers.probes(), v.slots)));
         }
         let want = lp.on && self.cascades.len() > 1;
         let key = (bounce, light_on);
@@ -1294,8 +1296,6 @@ impl Solver {
                 pass.set_bind_group(1, bg, &[]);
                 pass.dispatch_workgroups_indirect(&v.args, at);
             }
-            drop(pass);
-            self.lists.drop_dark(enc, timer, &self.g0);
         }
         if lod {
             self.schedule.encode(enc, timer);

@@ -556,9 +556,7 @@ var<private> g_dark: bool;   // hit_shade.wgsl: no direct light at this hit (the
 // of the lights past the slots (luminance): what came through, what would come unshadowed but for those that no probe of the
 // block sees, and with them
 var<private> g_rest: vec3f;
-fn rest_add(id: u32, x: f32, sh: f32) {
-  g_rest += x * vec3f(sh, select(1., 0., sh <= 0. && rest_unseen(id)), 1.); if (sh > 0.) { rest_seen(id); }
-}
+fn rest_add(id: u32, x: f32, sh: f32) { g_rest += x * vec3f(sh, select(1., 0., sh <= 0. && rest_unseen(id)), 1.); }
 fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
   g_rest = vec3f(0.);
   if (frame.direct == 0u || g_dark || mask == 0u) { return vec3f(0.); }
@@ -610,7 +608,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
         var sh = 1.;
         let bt = 1u << slot;
         if (g_sh_w > 0.) { mw = smoothstep(SH_EDGE_CUT, 2. * SH_EDGE_CUT, s * light_lum(K) / max(g_sh_ref, 1e-6)); }
-        if ((g_vis_use & bt) != 0u || mw <= 0.) { sh = factor(g_vis_in, slot); }
+        if ((g_vis_use & bt) != 0u || mw <= 0.) { if (slot == REST) { sh = rest_factor(); } else { sh = factor(g_vis_in, slot); } }
         else if (!skip) {
           g_sh_static = (g_vis_stat & bt) != 0u; g_sh_dyn = (g_vis_dyn & bt) != 0u; found = true; break;
         }
@@ -654,7 +652,7 @@ fn direct_light_m(p: vec3f, n: vec3f, lift: f32, mask: u32) -> vec3f {
       if (!g_vis_all) { sh = min(sh / hz, 1.); }
       if (mw < 1.) { sh = mix(factor(g_vis_in, slot), sh, mw); }
       E += K * (s * sh);
-      if (slot == REST) { rest_add(id, s * light_lum(K), sh); }
+      if (slot == REST) { rest_add(id, s * light_lum(K), sh); if (sh > 0.) { rest_seen(id); } }
       else if (g_vis_rec) { g_vis[slot] = sh; }
       j = -2;
     }

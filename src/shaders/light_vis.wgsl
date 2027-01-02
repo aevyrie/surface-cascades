@@ -71,13 +71,13 @@ fn bodies_moved() -> bool {
   return false;
 }
 
-// The frame's work, listed by `scan`: marches, one per light whose factor a probe has marched, and the probes with work.
-// `main` runs over both, one thread each: over the marches, then over the probes, which take in their marches' factors
-// (one light a thread: a probe's lights marched in turn made the pass as long as the longest probe's sum, however few
-// probes there were). Per dispatch (mode 0 the marches, 1 the probes) its size, the entries' count and the first word of
-// them in vq (solver.rs clears x and n before the scan).
+// The frame's work, listed by `scan`: marches, one per light whose factor a probe has marched, those past the slots too, and
+// the probes with work. `main` runs over both, one thread each: over the marches, then over the probes, which take in their
+// marches' factors (one light a thread: a probe's lights marched in turn make the pass as long as the longest probe's sum, however
+// few probes there are). Per dispatch (mode 0 the marches, 1 the probes) its size, the entries' count and the first word of
+// them in vq (solver.rs clears x and n before the scan). room: the marches that the list holds, asked: those asked for.
 struct VisArgs { x: u32, y: u32, z: u32, n: u32, mode: u32, at: u32 }
-struct VisCount { x: atomic<u32>, y: u32, z: u32, n: atomic<u32>, mode: u32, at: u32, _p: array<u32, 58> }
+struct VisCount { x: atomic<u32>, y: u32, z: u32, n: atomic<u32>, mode: u32, at: u32, room: u32, asked: atomic<u32>, _p: array<u32, 56> }
 @group(1) @binding(0) var<storage, read_write> vq_n: array<VisCount, 2>;
 @group(1) @binding(1) var<storage, read_write> vq: array<u32>;
 @group(1) @binding(2) var<uniform> va: VisArgs;
@@ -89,13 +89,20 @@ fn rest_seen(id: u32) {
     let B = rec_block(g_lm.at); mark_block(B.w, B.xyz, M_FACTORS, u32(frame.lod2.w));
   }
 }
+// the store's: each light past the slots by its own march, where they were marched (g_rest_at: the first), else their shared factor
+var<private> g_rest_at: u32 = NO_LIGHT;
+fn rest_factor() -> f32 {
+  if (g_rest_at == NO_LIGHT) { return factor(g_vis_in, REST); }
+  return f32(vq[g_rest_at + VQ_M * (g_rest_i - 1u)] & 255u) / 255.;
+}
 fn rest_unseen(id: u32) -> bool {
   return ((atomicLoad(&used[g_need[g_lm.at + 5] + 2u + mask_words() + id / 32u]) >> (id & 31u)) & 1u) == 0u;
 }
-// A march: its probe (VJ_K), its light, and of its probe's need whether the light is dynamic, whether the probe's
-// kept factors are current and whether this is a full refresh; its thread writes the result over it: the light's
-// factor and its static-only one (8 bits each), which of them it marched, and whether the light was proved clear of the
-// moving objects. A probe: VQ_P words, itself with its need's bits, its first march and its marches' lights (in order).
+// A march, VQ_M words: its probe (VJ_K) with, of the probe's need, whether the light is dynamic, whether the probe's
+// kept factors are current and whether this is a full refresh; then its light's slot, or VJ_REST and the number of one past the
+// slots. Its thread writes the result over the first: the light's factor and its static-only one (8 bits each), which of them it
+// marched, and whether the light was proved clear of the moving objects. A probe: VQ_P words, itself with its need's bits, its
+// first march and the slots it marches (in order), after which come all lights past the slots (VP_REST), in rest_next's order.
 const VJ_K: u32 = 0xffffffu;
 const VJ_DYN: u32 = 1u << 29u;
 const VJ_CUR: u32 = 1u << 30u;
@@ -105,9 +112,13 @@ const VP_REST: u32 = 1u << 24u;
 const VP_TRACKED: u32 = 1u << 28u;
 const VP_HELD: u32 = 1u << 29u;
 const VQ_P: u32 = 3u;
+const VQ_M: u32 = 2u;
+const VJ_REST: u32 = 1u << 31u;
 const VR_FAC: u32 = 1u << 16u;
 const VR_STAT: u32 = 1u << 17u;
 const VR_CLEAR: u32 = 1u << 18u;
+// whether the list has room for n more marches; a probe whose marches have none stays as it is and asks again
+fn vq_fits(n: u32) -> bool { return n == 0u || atomicAdd(&vq_n[0].asked, n) + n <= vq_n[0].room; }
 // n more entries of dispatch m: the first one's index
 fn vq_add(m: u32, n: u32) -> u32 {
   let i = atomicAdd(&vq_n[m].n, n);
@@ -167,9 +178,9 @@ fn vis_map(k: i32, q: VisProbe) -> LightMap {
   var e: i32; if (q.mv < 0) { e = entry_of(k); } else { e = i32(ring_pick(q.P).x) * nls(); }
   return map_full(block_from(e, q.P, select(vis_spacing(k, q), 0., q.mv < 0)));
 }
-// Probe k's factors now go by the slots of its block: of a slot that stood for another light it forgets all. Returns those
-fn vis_take(k: i32) -> u32 {
-  let sg = g_need[vis_at(k, VIS_SIG)]; if (sg == g_lm.sig) { return 0u; }
+// Probe k's factors now go by the slots of its block: of a slot that stood for another light it forgets all
+fn vis_take(k: i32) {
+  let sg = g_need[vis_at(k, VIS_SIG)]; if (sg == g_lm.sig) { return; }
   let odd = odd_slots(sg, vis_at(k, VIS_IDS));
   for (var w = 0u; w < ID_WORDS; w++) { g_need[vis_at(k, VIS_IDS + i32(w))] = select(0u, g_need[g_lm.at + REC_IDS + i32(w)], g_lm.sig != 0u); }
   g_need[vis_at(k, VIS_SIG)] = g_lm.sig;
@@ -179,7 +190,6 @@ fn vis_take(k: i32) -> u32 {
     let keep = select(vec4u(0u, 0u, 0u, 0u), vec4u(0xffu, 0xff00u, 0xff0000u, 0xff000000u), (vec4u(b) & vec4u(1u, 2u, 4u, 8u)) == vec4u(0u));
     g_need[vis_at(k, 4 + i32(w))] &= keep.x | keep.y | keep.z | keep.w;
   }
-  return odd & g_lm.on;
 }
 fn vis_need(k: i32, q: VisProbe) -> VisNeed {
   var r = VisNeed(false, 0u, 0u, 0u, false, false, false, false, 0.);
@@ -218,12 +228,10 @@ fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   let q = vis_point(k); if (!q.ok) { return; }
   let r = vis_need(k, q); if (!r.read) { return; }
   let F = u32(frame.sun_col.w);
-  if (r.dyn && frame.num_rects.y != 0u) { g_need[vis_at(k, 2)] = F; }
   // a full refresh takes every static light present, unless nothing moving changed since the last one: then every
   // factor holds as it is
   let held = r.due && r.cur && frame.static_lights.y <= g_need[vis_at(k, 1)];
-  if (q.mv < 0 && g_need[vis_at(k, VIS_SIG)] != g_lm.sig) { tell_blocks(k, true); }
-  let odd = vis_take(k);
+  let odd = odd_slots(g_need[vis_at(k, VIS_SIG)], vis_at(k, VIS_IDS)) & g_lm.on;
   var m = r.m | odd;
   if (r.due && !held) { for (var o = vis_still(); o != 0u; o &= o - 1u) { let i = firstTrailingBit(o); if (!light_ends(q.P, r.rho, slot_light(i))) { m |= 1u << i; } } }
   // The lights past the slots: their factor anew, all of them in turn, with a refresh, as the moving lights' factors, on the
@@ -231,18 +239,26 @@ fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   var rest = false; let turn = (u32(k) + F) % VIS_PERIOD == 0u; let known = (g_need[vis_at(k, VIS_SMASK)] & VIS_ASKED) != 0u;
   if (g_lm.n > 0u) {
     rest = odd != 0u || (r.due && !held) || (r.dyn && frame.num_rects.y != 0u) || (turn && (!known || frame.static_lights.y + VIS_PERIOD > F));
-  } else if (known) { g_need[vis_at(k, VIS_SMASK)] &= ALL_SLOTS; g_need[vis_at(k, 4 + i32(S_WORDS) - 1)] &= 0xffffffu; }
+  }
+  let nm = countOneBits(m); let nr = select(0u, g_lm.n, rest);
+  if (!vq_fits(nm + nr)) { return; }
+  if (r.dyn && frame.num_rects.y != 0u) { g_need[vis_at(k, 2)] = F; }
+  if (q.mv < 0 && g_need[vis_at(k, VIS_SIG)] != g_lm.sig) { tell_blocks(k, true); }
+  vis_take(k);
+  if (g_lm.n == 0u && known) { g_need[vis_at(k, VIS_SMASK)] &= ALL_SLOTS; g_need[vis_at(k, 4 + i32(S_WORDS) - 1)] &= 0xffffffu; }
   if (m == 0u && !r.due && !rest) {
     if (r.tracked) { g_need[vis_at(k, 1)] = F; }
     return;
   }
   let need = select(0u, VJ_CUR, r.cur) | select(0u, VJ_DUE, r.due);
-  let j0 = vq_n[0].at + vq_add(0u, countOneBits(m));
+  let j0 = vq_n[0].at + VQ_M * vq_add(0u, nm + nr);
   var j = j0;
   for (var i = 0u; i < S_SLOTS; i++) {
     if ((m & (1u << i)) == 0u) { continue; }
-    vq[j] = u32(k) | (i << 24u) | need | select(0u, VJ_DYN, (g_lm.moving & (1u << i)) != 0u); j++;
+    vq[j] = u32(k) | need | select(0u, VJ_DYN, (g_lm.moving & (1u << i)) != 0u); vq[j + 1u] = i; j += VQ_M;
   }
+  rest_begin(rest);
+  for (var i = 0u; i < nr; i++) { vq[j] = u32(k) | need; vq[j + 1u] = VJ_REST | rest_next(); j += VQ_M; }
   let p = vq_n[1].at + VQ_P * vq_add(1u, 1u);
   vq[p] = u32(k) | need | select(0u, VP_TRACKED, r.tracked) | select(0u, VP_HELD, held) | select(0u, VP_REST, rest);
   vq[p + 1u] = j0; vq[p + 2u] = m;
@@ -252,8 +268,10 @@ fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= va.n) { return; }
   let store = va.mode == 1u;
-  let at = va.at + select(1u, VQ_P, store) * gid.x;
-  let e = vq[at]; let k = i32(e & VJ_K); let q = vis_point(k); let P = q.P; let nrm = q.nrm; g_lm = vis_map(k, q);
+  let at = va.at + select(VQ_M, VQ_P, store) * gid.x;
+  let e = vq[at]; let i = vq[at + 1u];   // (i: a march's light)
+  let past = !store && (i & VJ_REST) != 0u;
+  let k = i32(e & VJ_K); let q = vis_point(k); let P = q.P; let nrm = q.nrm; g_lm = vis_map(k, q);
   let cur = (e & VJ_CUR) != 0u; let due = (e & VJ_DUE) != 0u; let F = u32(frame.sun_col.w);
   // the lights marched on both fields or the static one (st), then on the moving objects alone (sp)
   var st = 0u; var sp = 0u; var out = 0u; var vs = 0.;
@@ -270,7 +288,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       var v = g_need[vis_at(k, 4 + i32(w))]; var s = g_need[vis_at(k, VIS_SFAC + i32(w))];
       for (var c = 0u; c < 4u; c++) {
         let b = (1u << (4u * w)) << c; if ((m & b) == 0u) { continue; }
-        let r = vq[j]; j++; let sh = 8u * c;
+        let r = vq[j]; j += VQ_M; let sh = 8u * c;
         if ((r & VR_FAC) != 0u) { v = insertBits(v, r & 255u, sh, 8u); }
         if ((r & VR_STAT) != 0u) {
           let f = (r >> 8u) & 255u; told |= (SM & b) == 0u || (((s >> sh) & 255u) != 0u) != (f != 0u);
@@ -286,8 +304,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     if (due) { g_need[vis_at(k, 1)] = F; g_need[vis_at(k, VIS_STATIC)] = ex; }
     // a factor marched again with the moving objects is no longer a kept static-only one
     else { g_need[vis_at(k, VIS_STATIC)] &= ~m; }
-    // (the lights past the slots are marched here, one after the other, when their factor is due)
-    g_vis_use = select(ALL_LIGHTS, ALL_SLOTS, (e & VP_REST) != 0u); st = ALL_LIGHTS;
+    if ((e & VP_REST) != 0u) { g_rest_at = j; }
+    g_vis_use = ALL_LIGHTS; st = ALL_LIGHTS;
+  } else if (past) {
+    // (on both fields at once)
+    g_rest_one = i & 0xffffu; st = REST_BIT;
   } else {
     // A static light marched with the moving objects is marched in two parts: on the static field alone (kept in
     // VIS_SFAC while the cache is current; marched now where not kept) and on the moving objects alone along the same
@@ -295,7 +316,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     // past both where one's occluders lie within the other's shadow. The static part's march is the bare one
     // (g_vis_all), whose receiver plane covers the disc's lower side, where the moving objects' shadows over the
     // probes' surfaces fall too.
-    let i = (e >> 24u) & 31u; let b = 1u << i;
+    let b = 1u << i;
     if ((e & VJ_DYN) != 0u) { st = b; }
     else {
       let clear = due && vis_clear(P, nrm, slot_light(i));
@@ -328,7 +349,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       }
       return;
     }
-    let V = g_vis[(e >> 24u) & 31u]; if (V > 0. || ps == 1u) { rest_seen(slot_id((e >> 24u) & 31u)); }
+    // (0 too where the light is below the probe's horizon or past its range)
+    if (past) { out = u32(round(g_rest.x / max(g_rest.z, 1e-30) * 255.)); continue; }
+    let V = g_vis[i]; if (V > 0. || ps == 1u) { rest_seen(slot_id(i)); }
     if (ps == 1u) { out |= VR_FAC | u32(round(min(vs, V) * 255.)); }
     else {
       vs = V; if ((e & VJ_DYN) == 0u) { out |= VR_STAT | (u32(round(V * 255.)) << 8u); }

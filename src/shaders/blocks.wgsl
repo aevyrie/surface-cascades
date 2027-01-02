@@ -6,16 +6,15 @@
 // Needs lvx (entries.wgsl) and g_need's words as need_at, need_put.
 const BLOCK: i32 = 4;      // = blocks.rs
 const TREE: i32 = 3;
-const MARK_WORDS: i32 = 9;
+const MARK_WORDS: i32 = 8;
 const M_PLACED: i32 = 0;   // a cell got a probe
 const M_READ: i32 = 1;     // a probe is read that wasn't for HOLD frames
 const M_LINKS: i32 = 2;    // a probe started, or its parents are others or started
 const M_MOVER: i32 = 3;    // it holds a probe, and an object that moved this frame touches it, where it was or where it is
 const M_STANDS: i32 = 4;   // an object that can move touches it
-const M_LAMPS: i32 = 5;    // a light that changed reaches it or did, or its record (light_map.wgsl) was made anew
-const M_FACTORS: i32 = 6;  // a probe in or next to it has new shadow factors
-const M_HAS: i32 = 7;      // (no frame) 1: it holds a probe
-const M_SEEN: i32 = 8;     // schedule.wgsl last went through it
+const M_FACTORS: i32 = 5;  // a probe in or next to it has new shadow factors
+const M_HAS: i32 = 6;      // (no frame) 1: it holds a probe
+const M_SEEN: i32 = 7;     // schedule.wgsl last went through it
 const HOLD: u32 = 16u;     // frames for which a probe counts as read after it was
 // how many blocks entry e's window touches along each axis; how far its first cell lies into its first block; and the place of
 // that block (blocks.rs window)
