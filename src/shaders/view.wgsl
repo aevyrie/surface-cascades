@@ -2138,7 +2138,7 @@ fn near_emit_main(@builtin(global_invocation_id) gid: vec3u) {
 // interpolated linearly between its places and all weigh alike everywhere, so neither a pattern nor its places show.
 // The points also count by the probes that face them (NearT.c; at least .05, or a shadow whose points have none would
 // end in a step where the first that has some takes over), and in the irradiance by their probes' coverage: one
-// without probes knows none, and its share of the coverage goes to irr_at (near_indirect).
+// without probes knows none, and its share of the coverage goes to the probes' irradiance at the point (irr_at).
 @compute @workgroup_size(8, 8)
 fn near_filter_main(@builtin(global_invocation_id) gid: vec3u) {
   let nq = vec2i(near_grid());
@@ -2157,5 +2157,10 @@ fn near_filter_main(@builtin(global_invocation_id) gid: vec3u) {
     let w = m * f32((3 - a.x) * (3 - a.y)) * (c.x + .05);
     ws += w; wc += w * c.y; acc += w * c.y * v.rgb;
   }
-  hist[near_flt(gid.xy)] = vec4f(acc / max(wc, 1e-9), wc / ws);
+  var T = vec4f(acc / max(wc, 1e-9), min(wc / ws * 1.001, 1.));   // (full coverage exactly 1, whatever the mean rounds to)
+  if (T.a < 1.) {
+    g_mark = select(0u, 1u, frame.lod2.w > 0.);   // the probes the point reads, marked for the LOD as main marks its own
+    T = vec4f(mix(irr_terms(t.xyz, n, false, false), T.rgb, T.a), 1.);
+  }
+  hist[near_flt(gid.xy)] = T;
 }
