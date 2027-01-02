@@ -170,7 +170,7 @@ impl Lamps {
 }
 
 /// light_map.wgsl's note of a listed light in sight, which does nothing; the probes' marches swap in their own (light_vis.wgsl).
-pub const SEEN_STUB: &str = "fn rest_seen(id: u32) {}\nfn rest_unseen(id: u32) -> bool { return false; }\n";
+pub const SEEN_STUB: &str = "fn rest_seen(id: u32) {}\nfn rest_unseen(id: u32) -> bool { return false; }\nfn rest_factor() -> f32 { return factor(g_vis_in, REST); }\n";
 
 /// light_map.wgsl REC_WORDS with that many light slots
 const fn rec_words(slots: usize) -> u32 {

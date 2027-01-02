@@ -851,6 +851,8 @@ A light takes the slot of its number modulo their count unless a stronger one ha
 record's signature differs, and a reader takes from a probe, a corner of the shadow grid or a tile's proof only the slots
 that stand for the same light there; a light whose factor it can't get that way is marched. A probe whose block gives a slot to
 another light forgets the old one's factor and marches the new one's.
+Every march is a thread of its own, those to the lights past the slots too, and the list of a frame's marches is bounded (one per two
+factors that the probes keep). A probe whose marches find no room in it keeps what it has, and asks again.
 A rectangle's unoccluded irradiance is Lambert's closed form for a polygon clipped to the receiver's hemisphere (each
 edge's θ/sin θ from Hill and Heitz's fit, as the highlights' LTC integral takes it, within 1e-4 of the exact form; a
 rectangle wholly above the horizon, the common case, needs no clip); its

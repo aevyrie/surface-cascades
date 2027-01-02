@@ -85,12 +85,15 @@ fn rest_at(at: i32) -> u32 {
 // The lights past the slots (g_lm.n of them), one after the other: NO_LIGHT after the last
 const NO_LIGHT: u32 = 0xffffffffu;
 var<private> g_rest_w: u32; var<private> g_rest_end: u32; var<private> g_rest_m: u32;
+var<private> g_rest_one: u32 = NO_LIGHT;   // a light to visit alone
+var<private> g_rest_i: u32;                // those visited
 fn rest_begin(on: bool) {
-  g_rest_w = 0u; g_rest_end = 0u; g_rest_m = 0u; if (!on || g_lm.n == 0u) { return; }
+  g_rest_w = 0u; g_rest_end = 0u; g_rest_m = 0u; g_rest_i = 0u; if (!on || g_lm.n == 0u) { return; }
   if (g_lm.list == REST_LIST) { g_rest_end = g_lm.n; return; }
   let s = g_need[g_lm.at + REC_SPAN]; g_rest_w = s & 0xffffu; g_rest_end = s >> 16u; g_rest_m = g_need[g_lm.list + g_rest_w];
 }
 fn rest_next() -> u32 {
+  g_rest_i++; if (g_rest_one != NO_LIGHT) { return select(NO_LIGHT, g_rest_one, g_rest_i == 1u); }
   if (g_lm.list == REST_LIST) {
     if (g_rest_w >= g_rest_end) { return NO_LIGHT; }
     let i = g_rest_w; g_rest_w++; return (g_need[g_lm.at + REC_NEAR + i32(i >> 1u)] >> (16u * (i & 1u))) & 0xffffu;
@@ -101,9 +104,11 @@ fn rest_next() -> u32 {
   }
   let b = firstTrailingBit(g_rest_m); g_rest_m &= g_rest_m - 1u; return 32u * g_rest_w + b;
 }
-// a march to light id found it in sight; whether none of the block's has (light_vis.wgsl has its own; to the others these say nothing)
+// a march to light id found it in sight; whether none of the block's has; the factor of the one visited
+// (light_vis.wgsl has its own; to the others the first two say nothing)
 fn rest_seen(id: u32) {}
 fn rest_unseen(id: u32) -> bool { return false; }
+fn rest_factor() -> f32 { return factor(g_vis_in, REST); }
 // light_lists.wgsl `used`, a record's second word: a light came in sight of the block for the first time
 const SIGHT_NEW: u32 = 1u;
 // the record of the block of entry e that holds p; -1: p is outside its window
