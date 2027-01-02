@@ -320,23 +320,6 @@ pub struct FieldLib {
     chunk_cache: Cache<Vec<[u8; 2]>>,
 }
 
-/// Where a read finds the decoded pages and chunks: the library's caches (`FieldLib`).
-trait Decoded {
-    /// brick i of page pi (PageData::table)
-    fn entry(&mut self, pi: usize, i: usize) -> u32;
-    /// distinct brick id's distance channel at t (`slot_read`)
-    fn texel(&mut self, id: usize, t: Vec3) -> f32;
-}
-
-impl Decoded for &FieldLib {
-    fn entry(&mut self, pi: usize, i: usize) -> u32 {
-        self.page(pi).table[i]
-    }
-    fn texel(&mut self, id: usize, t: Vec3) -> f32 {
-        slot_read(&self.chunk(id / CHUNK), id % CHUNK, t)
-    }
-}
-
 pub fn inv_rigid(r: Mat3, t: Vec3) -> [[f32; 4]; 3] {
     let rt = r.transpose();
     let o = -(rt * t);
@@ -428,13 +411,6 @@ impl FieldLib {
 
     /// CPU sample of field f at local q from level k0 (clamped to its levels), as fields.wgsl field_d.
     pub fn sample_mip(&self, fi: usize, q: Vec3, k0: usize) -> f32 {
-        self.sample_with(&mut &*self, fi, q, k0, 0.0).0
-    }
-
-    /// `sample_mip` through `dec`, where the field's distance at q is known to be at least `least`, inside or out: the
-    /// levels whose bands end short of that hold no more than its sign there, which the others hold too, and are not
-    /// read. Also a bound from below on the distance's size.
-    fn sample_with(&self, dec: &mut impl Decoded, fi: usize, q: Vec3, k0: usize, least: f32) -> (f32, f32) {
         let f = &self.fields[fi];
         let n = Vec3::new(f.dims[0] as f32, f.dims[1] as f32, f.dims[2] as f32);
         let g = (q - f.min) / f.h - 0.5;
@@ -445,38 +421,32 @@ impl FieldLib {
         // so far out that |d(l)| - o, at most the largest distance a level holds less o, is no more than o: the distance
         // to the bounds, which are within the samples' box, is the greater, whatever the field reads
         if o > 0.0 && 2.0 * o >= f.levels.iter().fold(0.0, |a, l| l.range.max(a)) {
-            let d = bounds.max(o);
-            return (d, d);
+            return bounds.max(o);
         }
-        let (d, low) = self.sample_in(dec, f, l, k0, least - o);
-        let (d, low) = if o > 0.0 { (o.max(d.abs() - o), o.max(low - o)) } else { (d, low) };
-        if d > 0.0 { (d.max(bounds), low.max(bounds)) } else { (d, low) }
+        let d = self.sample_in(f, l, k0);
+        let d = if o > 0.0 { o.max(d.abs() - o) } else { d };
+        if d > 0.0 { d.max(bounds) } else { d }
     }
 
     /// At l (level-0 sample units, within the samples' box), from level k0: the first level that stores the point and
-    /// reads below its band's edge, at least the floor of each level read, with the first one's sign. Levels whose range
-    /// is at most `least`, but the coarsest, are passed over. Also a bound from below on the distance's size (`sure`).
-    fn sample_in(&self, dec: &mut impl Decoded, f: &Field, l: Vec3, k0: usize, least: f32) -> (f32, f32) {
+    /// reads below its band's edge, at least the floor of each level read, with the first one's sign.
+    fn sample_in(&self, f: &Field, l: Vec3, k0: usize) -> f32 {
         let p = (l + 0.5) * f.h;
-        let (mut s, mut lo, mut low) = (0.0f32, 0.0f32, 0.0f32);
+        let (mut s, mut lo) = (0.0f32, 0.0f32);
         let top = f.levels.len() - 1;
         for k in k0.min(top)..=top {
             let lv = &f.levels[k];
-            if k < top && lv.range <= least {
-                continue;
-            }
             let hk = f.h * (1u32 << k) as f32;
             let nbk = level_nb(f.nb(), k);
             let g = p / hk - 0.5;
             let gl = g.clamp(Vec3::ZERO, UVec3::from_array(nbk.map(|b| (b * B) as u32)).as_vec3());
-            match self.read(dec, lv, nbk, gl) {
+            match self.read(lv, nbk, gl) {
                 Ok(v) => {
                     if s == 0.0 {
                         s = if v < 0.0 { -1.0 } else { 1.0 };
                     }
                     let off = (g - gl).length() * hk;
                     lo = lo.max(v.abs() - off);
-                    low = low.max(sure(v.abs(), lv.range, gl, hk) - off);
                     // below the band's edge no sample of the read is clamped: the distance
                     if v.abs() < lv.range - DIAG * hk {
                         break;
@@ -487,27 +457,27 @@ impl FieldLib {
                         s = if e == EMPTY_IN { -1.0 } else { 1.0 };
                     }
                     let d = if e == EMPTY_NEAR { lv.floor - SHELL * f.h } else { lv.floor };
-                    (lo, low) = (lo.max(d), low.max(d));
+                    lo = lo.max(d);
                 }
             }
         }
-        (s * lo, low)
+        s * lo
     }
 
     /// Level lv's read at g (its sample units, within its samples): the stored brick's trilinear distance, or the
     /// empty brick's EMPTY_OUT / EMPTY_IN / EMPTY_NEAR.
-    fn read(&self, dec: &mut impl Decoded, lv: &Level, nbk: [usize; 3], g: Vec3) -> Result<f32, u32> {
+    fn read(&self, lv: &Level, nbk: [usize; 3], g: Vec3) -> Result<f32, u32> {
         let bi = [0, 1, 2].map(|a| ((g[a] / B as f32) as usize).min(nbk[a] - 1));
         let np = level_np(nbk);
         let pi = lv.page + bi[0] / PB + np[0] * (bi[1] / PB + np[1] * (bi[2] / PB));
         if self.pages[pi].kind >= EMPTY_OUT {
             return Err(self.pages[pi].kind);
         }
-        match dec.entry(pi, bi[0] % PB + PB * (bi[1] % PB + PB * (bi[2] % PB))) {
+        match self.page(pi).table[bi[0] % PB + PB * (bi[1] % PB + PB * (bi[2] % PB))] {
             e if e >= EMPTY_NEAR => Err(e),
             id => {
                 let t = g - UVec3::from_array(bi.map(|b| (b * B) as u32)).as_vec3();
-                Ok((dec.texel(id as usize, t) * 2.0 - 1.0) * lv.range)
+                Ok((slot_read(&self.chunk(id as usize / CHUNK), id as usize % CHUNK, t) * 2.0 - 1.0) * lv.range)
             }
         }
     }
@@ -673,18 +643,6 @@ static UNORM: [f32; 256] = {
     }
     t
 };
-
-/// What a trilinear read v of a level's distances says for sure: samples a voxel hk apart, 8 bits over ±range, at g (in
-/// samples). From a point's nearest place on the surface, at distance D, each sample around it is at most its own way
-/// w: the read is at most the mean of those ways, and the mean of w² is D² plus the samples' variance about the point,
-/// t (1 - t) voxels² an axis. So D² is at least the read's square less that. The read alone exceeds D beside edges and
-/// thin things, by up to 0.87 voxels.
-fn sure(v: f32, range: f32, g: Vec3, hk: f32) -> f32 {
-    let t = g.fract();
-    // (a sample rounded to 8 bits is up to half a step off)
-    let v = (v - range / 255.0).max(0.0);
-    (v * v - (t * (1.0 - t)).element_sum() * hk * hk).max(0.0).sqrt()
-}
 
 /// Trilinear read of slot `slot` of `slots`' distance channel at t (0 ..= 8 per axis), in 0 ..= 1 (the GPU's filtering
 /// of RG8Unorm).

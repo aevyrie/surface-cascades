@@ -1,8 +1,8 @@
 // The movers' bricks (clip_movers.rs, clipmap.rs): one workgroup per brick job. A job computes its brick's 9³ voxels (the
 // brick and its neighbours' first layer): per voxel the least distance over the movers and bones listed for the brick,
-// beyond the band no more than the fields' reads say for sure, since a ray steps by it, clamped to the cap, and the
-// material id at the nearest one's voxel. They go to the brick's slot in the movers' pool as sdf_clip.wgsl clip_dec reads
-// them: the distance over the cap, 0 at 128; the id + 1, 0 for none. clip_plain.wgsl or clip_sharp.wgsl follows (`brick`).
+// clamped to the cap, and the material id at the nearest one's voxel. They go to the brick's slot in the movers' pool
+// as sdf_clip.wgsl clip_dec reads them: the distance over the cap, 0 at 128; the id + 1, 0 for none. clip_plain.wgsl
+// or clip_sharp.wgsl follows (`brick`).
 @group(0) @binding(7) var sdf_samp: sampler;
 struct CompU { lv: array<vec4f, 8>, pool: vec4u }   // per level (voxel h, cap); -, first bone's job
 struct Job { a: vec4i, b: vec4i }                    // a: world brick, level; b: pool slot, list offset, count
@@ -35,8 +35,7 @@ fn voxel(job: Job, l: vec3i, h: f32, cap: f32) -> u32 {
     if (c < 0) { var m: f32; let d = bone_d(-1 - c, p, &m); if (d < best) { best = d; bm = m; } continue; }
     // a static instance's field from the job's level (fields read at their voxel times 2^level), a mover's from 0
     var q: vec3f; var mover: bool; let f = inst_local(c, p, &q, &mover);
-    var mc: vec4i; var sure: f32; var d = field_ds(f, q, select(job.a.w, 0, mover), &mc, &sure);
-    if (d > BAND * h) { d = max(sure, BAND * h); }
+    var mc: vec4i; var d = field_d(f, q, select(job.a.w, 0, mover), &mc);
     if (d < best) { best = d; bmc = mc; bm = -1.; }
   }
   var id = 0u;
