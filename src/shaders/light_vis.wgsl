@@ -1,8 +1,8 @@
 // Shadow factors (probe-ray hits, lookup.wgsl hit_light): every probe's soft shadow toward each light, from its
 // position, below its surface's horizon too (direct_light_m with g_vis_all), movers included, for probes read at
-// hits within VIS_HOLD frames, the static and the dynamic lights apart (solver.rs vis_stamps): a moving light costs a
-// refresh of its own factor, every VIS_PERIOD frames, and a static light's factor is marched when a probe comes to be read, and again
-// when a skinned mesh's body moves within reach of its cones (vis_need). A mover's own probes (movers.rs) keep factors the same
+// hits within VIS_HOLD frames, the static and the dynamic lights apart: a moving light costs a
+// refresh of its own factor, every VIS_PERIOD frames, and a static light's factor is marched when a probe comes to be read, once the
+// light has come to rest, and when a skinned mesh's body moves within reach of its cones (vis_need). A mover's own probes (movers.rs) keep factors the same
 // way, for hits on the mover, marched again every VIS_PERIOD frames while it moves. Where at a full refresh the moving objects that occlude are proved clear of its cones (vis_clear), its march reads the static field only: the factor then depends
 // only on the probe's slot, the light and the static field, none of which changed while the cache stays current, so a
 // factor marched that way (bit i of vis_at(k, VIS_STATIC)) is kept as long as they stay clear, and marched again only once
@@ -83,7 +83,7 @@ struct VisCount { x: atomic<u32>, y: u32, z: u32, n: atomic<u32>, mode: u32, at:
 @group(1) @binding(2) var<uniform> va: VisArgs;
 @group(1) @binding(3) var<storage, read_write> used: array<atomic<u32>>;   // the lights that each block's probes see (light_lists.wgsl)
 fn rest_seen(id: u32) {
-  if (n_lights() <= S_SLOTS) { return; }
+  if (!CROWDED) { return; }
   let U = g_need[g_lm.at + 5]; let w = U + 2u + mask_words() + id / 32u; let b = 1u << (id & 31u);
   if ((atomicLoad(&used[w]) & b) == 0u) { atomicOr(&used[w], b); atomicOr(&used[U + 1u], SIGHT_NEW);
     let B = rec_block(g_lm.at); mark_block(B.w, B.xyz, M_FACTORS, u32(frame.lod2.w));
@@ -155,19 +155,22 @@ fn tell_blocks(k: i32, told: bool) {
 // What probe k needs this frame:
 // - m: the lights whose shadow factors to march, for probes read at probe-ray hits recently (hits don't read them without
 //   direct light: read). The dynamic lights' (Light.moving) on the probe's turn (dyn), one frame in VIS_PERIOD, if
-//   one moved since it last did, or at once where they are older than that; of those that reach a hit reading the
+//   one that reaches its block moved since it last did, or at once where they are older than that; of those that reach a hit reading the
 //   probe (dm; within two spacings: past its range a hit takes nothing from it). The static lights' when a
-//   skinned mesh's body moved within reach of their cones (sw).
-// - due: a full refresh, for a probe not checked last frame (new, or read again), or whose lights changed set (cur
+//   skinned mesh's body moved within reach of their cones (sw), and those that came to rest since its last refresh (late; stale:
+//   one that reaches its block did, in a slot or past them).
+// - due: a full refresh, for a probe not checked last frame (new, or read again), or without factors that hold (cur
 //   false), or where geometry moves other than as su.mv lists (frame.static_lights.z). New probes spread it over
 //   VIS_PERIOD frames, hits reading coarser levels meanwhile. The factors kept from before (cur) hold for the static
 //   field at the probe's position, so a mover's probes keep none across a move or a gap: while it moves they are
 //   refreshed in full, on their turn as the dynamic lights' factors.
+// A probe that keeps factors which no longer hold forgets its stamp, [1] the static lights' or [2] the dynamic ones': what reads it
+// goes by these alone.
 // read: a hit read it. Its lights are its block's, which this sets (g_lm; a mover's probe: the block of the world where it is,
 // with cells no finer than its own), and rho, two spacings.
 // Or its block was read lately, as its neighbours were, and it has no current factors: a block's lights in the dark are left out
 // only by the word of all of its probes (light_sight.wgsl).
-struct VisNeed { dyn: bool, dm: u32, m: u32, sw: u32, due: bool, cur: bool, tracked: bool, read: bool, rho: f32 }
+struct VisNeed { late: u32, stale: bool, dyn: bool, dm: u32, m: u32, sw: u32, due: bool, cur: bool, tracked: bool, read: bool, rho: f32 }
 // the slots at hand (g_lm) whose lights stand still
 fn vis_still() -> u32 { return g_lm.on & ~g_lm.moving; }
 fn vis_spacing(k: i32, q: VisProbe) -> f32 {
@@ -192,32 +195,39 @@ fn vis_take(k: i32) {
   }
 }
 fn vis_need(k: i32, q: VisProbe) -> VisNeed {
-  var r = VisNeed(false, 0u, 0u, 0u, false, false, false, false, 0.);
+  var r = VisNeed(0u, false, false, 0u, 0u, 0u, false, false, false, false, 0.);
   let F = u32(frame.sun_col.w); let world = q.mv < 0;
   let recent = !(frame.lod2.x > 0.) || u32(frame.lod2.w) <= VIS_HOLD;
   let asked = (recent && world) || g_need[vis_at(k, 3)] + VIS_HOLD >= F;
   if ((!asked && !world) || frame.direct == 0u) { return r; }
   if (asked && world) { tell_blocks(k, false); }
   g_lm = vis_map(k, q);
-  if (!asked && (g_need[g_lm.at + REC_READ] + VIS_HOLD < F || (g_need[vis_at(k, 1)] >= max(frame.num_rects.z, 1u) && g_need[vis_at(k, VIS_SIG)] == g_lm.sig))) { return r; }
+  let sf = g_need[vis_at(k, 1)]; let moved = max(g_need[g_lm.at + REC_MOVED], 1u); var sd = g_need[vis_at(k, 2)];
+  r.stale = sf != 0u && sf < g_need[g_lm.at + REC_SINCE];
+  if (sd != 0u && sd < moved && sd + VIS_PERIOD <= F) { sd = 0u; g_need[vis_at(k, 2)] = 0u; }
+  let unread = g_need[g_lm.at + REC_READ] + VIS_HOLD < F;
+  if (!asked && (unread || (sf != 0u && !r.stale && g_need[vis_at(k, VIS_SIG)] == g_lm.sig))) {
+    if (r.stale) { g_need[vis_at(k, 1)] = 0u; }
+    return r;
+  }
   r.read = true; r.rho = 2. * vis_spacing(k, q);
   let turn = (u32(k) + F) % VIS_PERIOD == 0u;
-  let sf = g_need[vis_at(k, 1)]; let last = sf != 0u && sf + 1u >= F;
-  r.cur = sf >= max(frame.num_rects.z, 1u);
+  let last = sf != 0u && sf + 1u >= F;
+  r.cur = sf != 0u;
   let old = !r.cur || sf + VIS_PERIOD <= F;
   if (!world) { r.cur = r.cur && last && (mu.a.w & (1u << u32(q.mv))) == 0u; }
   r.tracked = r.cur && last && frame.static_lights.z == 0u;
-  r.due = !r.tracked && (turn || select(old, sf != 0u && !r.cur, world));
+  r.due = !r.tracked && (turn || (old && !world));
   // (sd = F: the scan listed it for them this frame)
-  let sd = g_need[vis_at(k, 2)];
-  r.dyn = asked && (sd == F || (sd < max(frame.num_rects.w, 1u) && (turn || sd + VIS_PERIOD <= F)) || (!world && r.due));
-  if (r.dyn && frame.num_rects.y != 0u) {
+  r.dyn = (asked && (sd == F || (sd < moved && (turn || sd + VIS_PERIOD <= F)))) || (r.due && (!world || sd < moved));
+  if (r.dyn) {
     for (var m = g_lm.moving; m != 0u; m &= m - 1u) { let i = firstTrailingBit(m); if (!light_ends(q.P, r.rho, slot_light(i))) { r.dm |= 1u << i; } }
   }
   if (!r.due && r.cur && bodies_moved()) {
     for (var m = vis_still(); m != 0u; m &= m - 1u) { let i = firstTrailingBit(m); if (vis_moved_reach(q.P, q.nrm, slot_light(i))) { r.sw |= 1u << i; } }
   }
-  r.m = r.dm | r.sw;
+  if (r.stale) { for (var m = vis_still(); m != 0u; m &= m - 1u) { let i = firstTrailingBit(m); if (light_since(slot_id(i)) > sf) { r.late |= 1u << i; } } }
+  r.m = r.dm | r.sw | r.late;
   return r;
 }
 
@@ -237,15 +247,16 @@ fn scan(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   // The lights past the slots: their factor anew, all of them in turn, with a refresh, as the moving lights' factors, on the
   // probe's turn while something moves or it isn't known, and where the slots' lights changed, as then theirs did
   var rest = false; let turn = (u32(k) + F) % VIS_PERIOD == 0u; let known = (g_need[vis_at(k, VIS_SMASK)] & VIS_ASKED) != 0u;
-  if (g_lm.n > 0u) {
-    rest = odd != 0u || (r.due && !held) || (r.dyn && frame.num_rects.y != 0u) || (turn && (!known || frame.static_lights.y + VIS_PERIOD > F));
+  if (rest_n() > 0u) {
+    rest = odd != 0u || r.stale || (r.due && !held) || (r.dyn && g_need[g_lm.at + REC_MOVED] != 0u) || (turn && (!known || frame.static_lights.y + VIS_PERIOD > F));
   }
-  let nm = countOneBits(m); let nr = select(0u, g_lm.n, rest);
-  if (!vq_fits(nm + nr)) { return; }
-  if (r.dyn && frame.num_rects.y != 0u) { g_need[vis_at(k, 2)] = F; }
+  let nm = countOneBits(m); let nr = select(0u, rest_n(), rest);
+  if (!vq_fits(nm + nr)) { if (r.stale) { g_need[vis_at(k, 1)] = 0u; } return; }
+  if (r.dyn) { g_need[vis_at(k, 2)] = F; }
   if (q.mv < 0 && g_need[vis_at(k, VIS_SIG)] != g_lm.sig) { tell_blocks(k, true); }
   vis_take(k);
-  if (g_lm.n == 0u && known) { g_need[vis_at(k, VIS_SMASK)] &= ALL_SLOTS; g_need[vis_at(k, 4 + i32(S_WORDS) - 1)] &= 0xffffffu; }
+  if (r.late != 0u) { g_need[vis_at(k, VIS_STATIC)] &= ~r.late; g_need[vis_at(k, VIS_SMASK)] &= ~r.late; }
+  if (rest_n() == 0u && known) { g_need[vis_at(k, VIS_SMASK)] &= ALL_SLOTS; g_need[vis_at(k, 4 + i32(S_WORDS) - 1)] &= 0xffffffu; }
   if (m == 0u && !r.due && !rest) {
     if (r.tracked) { g_need[vis_at(k, 1)] = F; }
     return;

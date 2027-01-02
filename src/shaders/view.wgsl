@@ -1265,7 +1265,7 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, mat: Material, at: u32, C0: DlCorne
   var miss = 0u; var fr = 0.; var probes = false;
   for (var t = 0u; t < 3u; t++) {
     var todo = g_lm.on & select(miss, ALL_SLOTS, t == 0u) & (dl_may(C) | own); miss = 0u;
-    if (probes || (t == 0u && g_lm.n > 0u)) {
+    if (probes || (t == 0u && rest_n() > 0u)) {
       let g = dl_probes(p, n, ro);
       if (t == 0u) { fr = dl_rest(g); }
       else {
@@ -1289,7 +1289,7 @@ fn dl_fill_px(px: vec2u, p: vec3f, n: vec3f, mat: Material, at: u32, C0: DlCorne
       if (L.s > 0.) {
         if (f < 0.) { miss |= 1u << i; continue; }
         // (the probes' factor of the lights past the slots is a share already)
-        dl_add(L, select(f, f * plane_share(px_lift(), L.tmax, n, L.l, L.tan_a), i == REST), n);
+        dl_add(L, select(f, f * plane_share(px_lift(), L.tmax, n, L.l, L.tan_a), CROWDED && i == REST), n);
       } else if (Q.kind != LIGHT_RECT) { continue; }
       if (spec) { g_dl.S += spec_light(S, p, Q, g_dl_sh); }
     }
@@ -1629,7 +1629,7 @@ fn dl_known(px: vec2u, p: vec3f, n: vec3f, mask: u32, weak_share: f32) -> DlKnow
     open |= b; if ((tm.x & b) == 0u && g_dl_lum[i] <= weak) { wk |= b; }
   }
   var f = Words(); g_pf_ok = false; var moves = false;
-  if ((wk | part) != 0u || g_lm.n > 0u) { moves = px_moves(px, p); if (!moves || g_lm.n > 0u) { f = dl_probes(p, n, ro); } }
+  if ((wk | part) != 0u || rest_n() > 0u) { moves = px_moves(px, p); if (!moves || rest_n() > 0u) { f = dl_probes(p, n, ro); } }
   let pf = g_pf_ok && !moves; let fr = select(-1., dl_rest(f), g_pf_ok && (g_pf_odd & REST_BIT) == 0u);   // (-1: not known)
   // (one whose slot is another light's at a probe is marched whole)
   if (pf) { wk &= ~g_pf_odd; for (var m = part & g_pf_odd; m != 0u; m &= m - 1u) { g_dl_w[firstTrailingBit(m)] = 1.; } }
@@ -1843,7 +1843,7 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
   var hi = array<vec4f, 6>(); var lo = array<vec4f, 6>(); for (var k = 0u; k < 6u; k++) { lo[k] = vec4f(1.); }
   var m = vec4u(0u);
   // (the slots as the cell's first corner on a surface has them)
-  for (var j = 0u; j < 4u; j++) {
+  for (var j = 0u; j < 4u && CROWDED; j++) {
     let q = vec2i(c0 + vec2u(j & 1u, j >> 1u) * s); if (any(vec2f(q) >= frame.res)) { continue; }
     if (gb_normal(q).w > 0.) { g_lm = light_map(gb_point(q)); break; }
   }
@@ -1851,7 +1851,7 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
     let o = vec2i(j & 3, j >> 2u) - 1; let q = vec2i(c0) + o * i32(s);
     if (any(q < vec2i(0)) || any(vec2f(q) >= frame.res)) { continue; }
     let at = dl_fac_at(vec2u(q)); var h = bitcast<vec4u>(hist[at.y]); if (h.w == 0u) { continue; }
-    if (n_lights() > S_SLOTS) { h.w &= ~odd_at(gb_point(q)); }
+    if (CROWDED) { h.w &= ~odd_at(gb_point(q)); }
     let f = bitcast<vec4u>(hist[at.x]); let words = array<u32, 6>(f.x, f.y, f.z, f.w, h.x, h.y);
     if (all(o >= vec2i(0)) && all(o < vec2i(2))) { m[o.y * 2 + o.x] = h.w; }
     for (var k = 0u; k < S_WORDS; k++) {
@@ -1859,9 +1859,8 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
       hi[k] = max(hi[k], select(vec4f(0.), x, on)); lo[k] = min(lo[k], select(vec4f(1.), x, on));
     }
   }
-  var any_m = m.x | m.y | m.z | m.w; var seen = 0u;   // (but those in the dark here)
+  var any_m = m.x | m.y | m.z | m.w; var seen = 0u;   // (seen: but those in the dark here)
   for (var k = 0u; k < S_WORDS; k++) { seen |= dot(select(vec4u(0u), vec4u(1u, 2u, 4u, 8u), hi[k] > vec4f(0.)), vec4u(1u)) << (4u * k); }
-  any_m &= seen | g_lm.on;
   // do the own corners lie on different surfaces? is the light the same all over the cell?
   var n0 = vec4f(0.); var p0 = vec3f(0.); var crease = false; var on = 0u; var bend = 1.; var e0 = 1e9; var e1 = 0.;
   for (var j = 0u; j < 4u; j++) {
@@ -1879,6 +1878,7 @@ fn dl_edge_main(@builtin(global_invocation_id) gid: vec3u) {
     sharp |= dot(select(vec4u(0u), vec4u(1u, 2u, 4u, 8u), hi[k] - lo[k] > vec4f(DL_EDGE)), vec4u(1u)) << (4u * k);
   }
   sharp &= any_m; if (sharp == 0u) { if (even) { hist[k0 + 1u].w = 1.; } return; }
+  if (!CROWDED) { g_lm = light_map(p0); } any_m &= seen | g_lm.on;
   // what each adds, at the first own corner that knows it
   var tot = 0.; var all = 0.; var lum = array<f32, S_SLOTS>(); var moves = false;
   for (var b = any_m; b != 0u; b &= b - 1u) {

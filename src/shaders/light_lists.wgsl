@@ -44,22 +44,27 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_index) li: 
   }
   let U = used_at(at); let mw = mask_words();
   var dirty = atomicLoad(&used[U + 1u]) != 0u; if (dirty) { atomicStore(&used[U + 1u], 0u); }
-  let other = atomicLoad(&used[U]) != key;
+  let other = atomicLoad(&used[U]) != key; let F = u32(frame.sun_col.w);
+  var since = select(g_need[at + REC_SINCE], 0u, other); var moved = select(g_need[at + REC_MOVED], 0u, other);
   if (other || every()) {
     atomicStore(&used[U], key); dirty = true;
     for (var w = 0u; w < mw; w++) {
       var m = 0u;
-      for (var b = 0u; b < 32u; b++) { let l = 32u * w + b; if (l >= n_lights()) { break; } if (world || reaches(light_at(l), c, h)) { m |= 1u << b; } }
+      for (var b = 0u; b < 32u; b++) { let l = 32u * w + b; if (l >= n_lights()) { break; }
+        let Q = light_at(l); if (!world && !reaches(Q, c, h)) { continue; }
+        m |= 1u << b; since = max(since, light_since(l)); if (Q.moving) { moved = F; }
+      }
       atomicStore(&used[U + 2u + w], m); if (other) { atomicStore(&used[U + 2u + mw + w], 0u); }
     }
   } else {
     for (var j = 0u; j < n_changed(); j++) {
       let l = atomicLoad(&used[WAS_AT + WAS * j]); let w = U + 2u + l / 32u; let b = 1u << (l & 31u);
-      let was = (atomicLoad(&used[w]) & b) != 0u; let now = world || reaches(light_at(l), c, h); if (!was && !now) { continue; }
-      dirty = true; if (now) { atomicOr(&used[w], b); } else { atomicAnd(&used[w], ~b); }
+      let was = (atomicLoad(&used[w]) & b) != 0u; let Q = light_at(l); let now = world || reaches(Q, c, h); if (!was && !now) { continue; }
+      dirty = true; if (Q.moving) { moved = F; }
+      if (now) { atomicOr(&used[w], b); since = max(since, light_since(l)); } else { atomicAnd(&used[w], ~b); }
     }
   }
-  if (dirty) { rank(at, c, h); }
+  if (dirty) { g_need[at + REC_SINCE] = since; g_need[at + REC_MOVED] = moved; rank(at, c, h); }
   if (!world) { sight(e, m0, at, dirty); }
 }
 
@@ -69,7 +74,7 @@ fn rank(at: i32, c: vec3f, h: f32) {
   // the strongest, at most S_SLOTS: each its number, and 1 << 16 if it moves; k: the weakest of them, once all are taken
   var id = array<u32, S_SLOTS>(); var str = array<f32, S_SLOTS>(); var n = 0u; var got = 0u; var k = 0u;
   for (var w = 0u; w < mw; w++) {
-    let seen = select(atomicLoad(&used[U + 2u + mw + w]), 0xffffffffu, world || n_lights() <= S_SLOTS);
+    let seen = select(atomicLoad(&used[U + 2u + mw + w]), 0xffffffffu, world || !CROWDED);
     for (var m = atomicLoad(&used[U + 2u + w]); m != 0u; m &= m - 1u) {
       let b = firstTrailingBit(m); let l = 32u * w + b; let Q = light_at(l); if (Q.kind == LIGHT_NONE) { continue; }
       var x = strength(Q, c, h); if (!Q.moving && ((seen >> b) & 1u) == 0u) { x = min(x, 1e10) * 1e-20; }

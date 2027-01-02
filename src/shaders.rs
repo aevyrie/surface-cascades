@@ -306,6 +306,7 @@ pub mod tests {
         for (lights, slots) in [(5, 7), (7, 7), (8, 11), (23, 23), (1000, 23)] {
             let t = crate::solver::Prelude { scene, sdf: "sdf_clip.wgsl", fixed: true, lights, movers_in_clip: true, mover_fine: false, coats: false, sharp: false, sky: None }.text();
             assert!(t.contains(&format!("const S_SLOTS: u32 = {slots}u;")), "{lights} lights");
+            assert!(t.contains(&format!("const CROWDED: bool = {};", lights > slots)), "{lights} lights");
             let t = format!("{t}\n@compute @workgroup_size(VIS_WORDS) fn words() {{}}");
             let m = naga::front::wgsl::parse_str(&t).unwrap();
             assert_eq!(m.entry_points.iter().find(|e| e.name == "words").unwrap().workgroup_size[0], crate::solver::vis_words(slots) as u32);
