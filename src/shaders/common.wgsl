@@ -107,8 +107,8 @@ fn hit_albedo(mat: Material, n: vec3f, rd: vec3f) -> vec3f {
 // its merged radiance changed or, of a coarse probe, its light with its near field (near_irr.wgsl), [4k+3] that light's
 // luminance when it last counted as changed (f32 bits), or 1 while the probe waits for its first update
 // (place.wgsl). Then per slice u (64 directions of a probe, lvl.c[lv].w = the level's first slice),
-// (cascade.wgsl): [4N + 3u] the stamp of its last update, [4N + 3u + 1] its total luminance (fixed point), [4N + 3u + 2] its
-// total when it last counted as changed.
+// (cascade.wgsl): [4N + 4u] the stamp of its last update, [4N + 4u + 1] its total luminance (fixed point), [4N + 4u + 2] its
+// total when it last counted as changed, [4N + 4u + 3] the share of its light that it misses (lookup.wgsl probe_miss).
 // Then, after the slices, VIS_WORDS per probe (vis_at(k, j);
 // light_vis.wgsl): 0 is free, 1 and 2 the frames its shadow factors of the
 // static and of the dynamic lights (Light.moving) were computed, 3 the frame a probe-ray hit last read them,
@@ -186,7 +186,7 @@ fn grad_dir(g: vec3f) -> vec3f { return g * inverseSqrt(max(dot(g, g), 1e-30)); 
 fn rad_pack(v: vec4f) -> vec2u { return vec2u(pack2x16float(v.xy), pack2x16float(v.zw)); }
 // A probe's light (irradiance.wgsl), 5 words of 4 per probe. Each holds one sum as it stands since the last update and as
 // it was shown when that came, between which what the eye reads moves (probe_ease): xyz = the new rgb, then the old, as
-// halves. w: of 0 the mark (probe_mark, a float), of 1 the update's time (ease_stamp), of 2..4 the r, g, b of the merged
+// halves. w: of 0 the mark (probe_mark), of 1 the update's time (ease_stamp), of 2..4 the r, g, b of the merged
 // radiance's cosine irradiance, new and old.
 fn pd_new(q: vec4u) -> vec3f { return vec3f(unpack2x16float(q.x), unpack2x16float(q.y).x); }
 fn pd_old(q: vec4u) -> vec3f { return vec3f(unpack2x16float(q.y).y, unpack2x16float(q.z)); }
@@ -196,12 +196,24 @@ fn pd_pack(now: vec3f, was: vec3f, w: u32) -> vec4u {
   let a = clamp(now, vec3f(-65504.), vec3f(65504.)); let b = clamp(was, vec3f(-65504.), vec3f(65504.));
   return vec4u(pack2x16float(a.rg), pack2x16float(vec2f(a.b, b.r)), pack2x16float(b.gb), w);
 }
+// A probe's mark: the share of its light that is missing (lookup.wgsl probe_miss), in 1/255, as the last update found it and, from
+// bit 8 on, as it was shown when that came. Or that it is no probe: buried (inside something solid), or without light yet.
+const MARK_BURIED: u32 = 1u << 30u;
+const MARK_DARK: u32 = 2u << 30u;
 // The time of an update: ms on the clock frame.static_lights.w (22 bits), and the ms over which its light comes in (10
 // bits): as long as the update took to come, so the light has just arrived when the next one does. An update after
 // a rest (nothing had changed) takes EASE_REST. Updates come in bursts with pauses between: a burst hardly shortens it.
 const EASE_REST: u32 = 120u;
 fn ease_now() -> u32 { return u32(max(bitcast<f32>(frame.static_lights.w), 0.) * 1000.) & 0x3fffffu; }
 fn ease_at(t: u32) -> f32 { return min(f32((ease_now() - (t >> 10u)) & 0x3fffffu) / f32(max(t & 1023u, 1u)), 1.); }
+// How far what the eye sees of a probe's light has moved (e: ease_at) from what was shown of it to what its last update found: each counts by
+// how much of it is there (the probe's mark m), as the probe itself does meanwhile. So what an update without lit parents finds doesn't darken what it
+// fades out, nor does what a first such update found darken what comes.
+fn share_ease(m: u32, e: f32) -> f32 {
+  if (m == 0u || m >= MARK_BURIED) { return e; }
+  let a = (1. - e) * max(1. - f32(m >> 8u) / 255., 1. / 256.); let b = e * max(1. - f32(m & 255u) / 255., 1. / 256.);
+  return b / (a + b);
+}
 fn ease_stamp(t: u32) -> u32 {
   let d = (ease_now() - (t >> 10u)) & 0x3fffffu;
   let ms = select(clamp(max(d, (t & 1023u) * 15u / 16u), 16u, 500u), EASE_REST, d > 600u);

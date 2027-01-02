@@ -322,17 +322,24 @@ come (no surface in the parent level's cells around it, or outside that level's 
 The start light is stored for the cells of the coarsest spacings only. A finer probe is not given any from them: it waits for its first update like any other, and lookups
 read the coarser probes in its place, by the side and the normal of the surface they light. The first probes of a scene are new ones too.
 
-What the eye sees of a new probe fades in over a quarter of a second of real time (`probe_in`): the pixel's irradiance, its
+A probe's light can miss some: that of its parents without a slot or without light, and what the others miss of theirs, up to the last
+stack's top, by their link weights. Each slice keeps its own share (cascade.wgsl `miss_now`), as its probe's slices update at different times: a merge
+weighs a parent by what it misses in the texel's directions, and what reads all directions at once by the slice that misses most (lookup.wgsl `probe_miss`).
+Light never gives way to less of it: while more parents are missing than when a slice was last updated, it keeps what it holds from beyond its rays' reach, and
+traces on only within it. Where the next level has no probes around it and none to come, nothing is missing: the probe runs on its own, without light from past its reach.
+Merges, rays and the eye weigh it by what is left (`probe_in`), and its level covers as much less, so the coarser levels give the rest.
+
+What the eye sees of a new probe fades in with the light of its updates (`probe_in`): the pixel's irradiance, its
 near trace's merged light, the reflections, and the light of the surfaces both traces hit. A slot that takes in a new
-probe is marked as without light (the alpha of its cosine irradiance, which also marks buried probes), and no lookup
+probe is marked as without light (the last word of its cosine irradiance, which also marks buried probes), and no lookup
 reads it, the solver's own included, until its first update: that traces the whole probe, all its slices in one frame,
-and writes the time of arrival in the mark's place. A probe that stops being buried arrives then too; one that has light
+and writes in the mark's place how much of its light is missing, and that all of it was so far (so a parent that arrives later comes in the same way). A probe that stops being buried arrives then too; one that has light
 already, the scene's stored start light, arrives as its slot is reset. A probe that is a share r of the way in weighs r times as much as it will against the other
 probes of its level, and the level covers twice the weighted mean of those shares of what it will cover, at most all of it (so a
 cell with old probes among the new needs no coarser level, and reads none), so the picture
 goes over from what the coarser levels, or the neighbours that were there, showed. Where no other probe is there, the
-new one counts in full at once: the fallback divides by what it found. Once in, the factor is exactly 1. The solver's own
-rays and merges read every probe that has light in full, so the light it settles to does not depend on when probes arrived. Not faded: probes that go,
+new one counts in full at once: the fallback divides by what it found. Once all its light is in, the factor is exactly 1. The solver's own
+rays and merges take what there is of a probe's light at once, without the fade, so the light it settles to does not depend on when probes arrived. Not faded: probes that go,
 shadow factors a new probe gets later than its light, and changes of the
 distance field.
 A probe that has light goes over to each update's light in the time that update took to come (common.wgsl `ease_at`): beside

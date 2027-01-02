@@ -17,14 +17,17 @@ pub fn path(name: &blake3::Hash) -> std::path::PathBuf {
     std::path::Path::new("assets").join(DIR).join(format!("{}.light", &name.to_hex()[..32]))
 }
 
-/// The irradiance data of a probe: the cosine irradiance and the L1 radiance (irradiance.wgsl), with the alphas the mark
-/// (0), 0, and the merged radiance's cosine irradiance (2..4).
+/// The irradiance data of a probe: the cosine irradiance and the L1 radiance (irradiance.wgsl), with the alphas whether it is
+/// buried (0), 0, and the merged radiance's cosine irradiance (2..4).
 pub type ProbeData = [[f32; 4]; 5];
 /// The same as the shaders keep it (common.wgsl pd_pack): with what was last shown beside each value.
 pub type ProbeWords = [[u32; 4]; 5];
 
-/// Of a probe that waits for its first update (place.wgsl).
-pub const WAITS: ProbeWords = [[0, 0, 0, 2f32.to_bits()], [0; 4], [0; 4], [0; 4], [0; 4]];
+/// common.wgsl MARK_BURIED
+#[cfg(not(target_arch = "wasm32"))]
+const BURIED: u32 = 1 << 30;
+/// Of a probe that waits for its first update (place.wgsl, common.wgsl MARK_DARK).
+pub const WAITS: ProbeWords = [[0, 0, 0, 2 << 30], [0; 4], [0; 4], [0; 4], [0; 4]];
 
 /// The new values of the shaders' words.
 #[cfg(not(target_arch = "wasm32"))]
@@ -32,7 +35,7 @@ fn values(w: &ProbeWords) -> ProbeData {
     let half = |v: u32| half::f16::from_bits(v as u16).to_f32();
     std::array::from_fn(|i| {
         let [a, b, _, c] = w[i];
-        [half(a), half(a >> 16), half(b), match i { 0 => f32::from_bits(c), 1 => 0.0, _ => half(c) }]
+        [half(a), half(a >> 16), half(b), match i { 0 => (c == BURIED) as u8 as f32, 1 => 0.0, _ => half(c) }]
     })
 }
 /// the version of the file's layout and of the light the solver makes: a new one where the settled light changes

@@ -52,14 +52,14 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
     S += c * d.w * w_l[i]; M += w_m[i];
   }
   let o = g * 5 + i32(li); let q = irr_out[o];
-  let was = bitcast<f32>(w_t.x); let k = ease_at(w_t.y); let first = was > .5;   // as in irradiance.wgsl
+  let was = w_t.x; let k = ease_at(w_t.y); let kv = share_ease(was, k); let first = was >= MARK_BURIED;   // as in irradiance.wgsl
   let V = select(S * 4. * PI / W, select(vec3f(0.), S * PI / W, W > 0.), li == 0u);
   var w = 0u;
-  if (li == 0u) { w = bitcast<u32>(probe_mark(was, map_d(g_pn[g].xyz) < .002)); }
+  if (li == 0u) { w = probe_mark(was, k, map_d(g_pn[g].xyz) < .002, probe_miss(g)); }
   else if (li == 1u) { w = ease_stamp(w_t.y); }
   else {
     let em = clamp(select(vec3f(0.), M.rgb * PI / M.w, M.w > 0.), vec3f(0.), vec3f(65504.))[li - 2u];
-    w = pack2x16float(vec2f(em, select(pd_w(q, k), em, first)));
+    w = pack2x16float(vec2f(em, select(pd_w(q, kv), em, first)));
   }
   // light that what its near field holds changed is a change its readers have to see (cascade.wgsl marks the slices')
   if (li == 1u && frame.lod2.w > 0.) {
@@ -67,5 +67,5 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(num_workgroups) nwg: vec3u, 
     // (a probe that waits for its first update stays marked so)
     if (g_need[at] != 1u && abs(a - b) > CHANGE_REL * max(a, b)) { g_need[at] = bitcast<u32>(b); g_need[at - 1] = u32(frame.lod2.w); }
   }
-  irr_out[o] = pd_pack(V, select(pd_at(q, k), V, first), w);
+  irr_out[o] = pd_pack(V, select(pd_at(q, kv), V, first), w);
 }
